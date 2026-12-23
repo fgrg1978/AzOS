@@ -2,17 +2,20 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Fair-class load balance. [`pull`] runs when a CPU is about to idle and stops at the first level that gave a task. [`push`] runs from a busy CPU's tick: an idle CPU is tickless.
 //! A move must leave the receiver strictly below the sender: `scaled(dst) + w * (1 + hop) < scaled(src)`, `hop` 0 within the cache. The reverse never qualifies, and `w + 0 < w` is false, so the last runnable task stays. At most [`Params::moves`] tasks and [`Params::scan`] entries per call.
-//! `eligible` leaves out offline CPUs and CPUs with real-time state. Weight is the runnable fair tasks, running one included, read unlocked. The sender's lock decides at `take`.
+//! `eligible` leaves out offline CPUs and CPUs with band work in hand. A CPU that only holds an admission stays in, with its capacity cut by the admitted density ([`fair_capacity`]). Weight is the runnable fair tasks, running one included, read unlocked. The sender's lock decides at `take`.
 
-/// Bit `n` is CPU `n`.
-pub type Mask = u64;
+use azos_percpu::{CpuSet, MASK_WORDS, NR_CPUS};
 
 /// Capacity of the largest CPU.
 pub const CAPACITY_SCALE: u64 = 1024;
 
+const PPM: u64 = 1_000_000;
+
+/// What the fair class keeps of a CPU of `capacity` when `admitted_ppm` of it is admitted to real-time tasks. Never 0.
 #[inline]
-const fn bit(cpu: usize) -> Mask {
-    1u64 << cpu
+pub fn fair_capacity(capacity: u16, admitted_ppm: u32) -> u16 {
+    let left = PPM.saturating_sub(admitted_ppm as u64);
+    ((capacity as u64 * left / PPM) as u16).max(1)
 }
 
 /// One CPU, read unlocked. `capacity` 0 is read as 1.
@@ -39,16 +42,13 @@ pub fn improves(src: &Load, dst: &Load, w: u32, hop: u32) -> bool {
 }
 
 /// Biggest idle CPU in `eligible` that is bigger than `me`, the first of equals. Every other CPU is read once.
-pub fn misfit_target<R: Rq>(rq: &mut R, me: usize, eligible: Mask) -> Option<usize> {
-    if eligible >> me & 1 == 0 {
+pub fn misfit_target<R: Rq, const W: usize, const N: usize>(rq: &mut R, me: usize, eligible: CpuSet<W, N>) -> Option<usize> {
+    if !eligible.test(me) {
         return None;
     }
     let mut best = rq.load(me).capacity;
     let mut to = None;
-    let mut rest = eligible & !(1 << me);
-    while rest != 0 {
-        let c = rest.trailing_zeros() as usize;
-        rest &= rest - 1;
+    for c in (eligible & !CpuSet::of(me)).iter() {
         let l = rq.load(c);
         if l.weight == 0 && l.capacity > best {
             best = l.capacity;
@@ -91,8 +91,8 @@ pub trait Rq {
 
 /// CPUs at one topology level. `level` 0 is the last-level cache, 1 the node, 2 the package, and it stays when an equal level before it was dropped.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Ring {
-    pub mask: Mask,
+pub struct Ring<const W: usize = MASK_WORDS, const N: usize = NR_CPUS> {
+    pub mask: CpuSet<W, N>,
     pub level: u32,
 }
 
@@ -105,17 +105,15 @@ pub struct Moved {
     pub busy: u32,
     pub scanned: u32,
 }
-fn pick(
+
+fn pick<const W: usize, const N: usize>(
     rq: &mut impl Rq,
-    mut ring: Mask,
-    tried: Mask,
+    ring: CpuSet<W, N>,
+    tried: CpuSet<W, N>,
     better: impl Fn(&Load, &Load) -> bool,
 ) -> Option<(usize, Load)> {
-    ring &= !tried;
     let mut best: Option<(usize, Load)> = None;
-    while ring != 0 {
-        let c = ring.trailing_zeros() as usize;
-        ring &= ring - 1;
+    for c in (ring & !tried).iter() {
         let l = rq.load(c);
         if best.as_ref().is_none_or(|(_, b)| better(&l, b)) {
             best = Some((c, l));
@@ -125,17 +123,17 @@ fn pick(
 }
 
 /// `levels` nearest first, each a superset of the one before.
-pub fn pull<R: Rq>(rq: &mut R, me: usize, levels: &[Ring], eligible: Mask, p: &Params) -> Moved {
+pub fn pull<R: Rq, const W: usize, const N: usize>(rq: &mut R, me: usize, levels: &[Ring<W, N>], eligible: CpuSet<W, N>, p: &Params) -> Moved {
     let mut out = Moved::default();
-    if eligible & bit(me) == 0 {
+    if !eligible.test(me) {
         return out;
     }
-    let mut seen = bit(me);
+    let mut seen = CpuSet::of(me);
     let mut scan = p.scan;
     for &Ring { mask, level } in levels {
         let ring = mask & eligible & !seen;
         seen |= mask;
-        let mut tried: Mask = 0;
+        let mut tried = CpuSet::EMPTY;
         while out.moved < p.moves && scan > 0 {
             let mine = rq.load(me);
             let Some((src, sl)) = pick(rq, ring, tried, |a, b| a.scaled(0) > b.scaled(0)) else { break };
@@ -153,10 +151,10 @@ pub fn pull<R: Rq>(rq: &mut R, me: usize, levels: &[Ring], eligible: Mask, p: &P
                     out.moved += 1;
                     out.hop = out.hop.max(level);
                 }
-                Take::Nothing => tried |= bit(src),
+                Take::Nothing => tried |= CpuSet::of(src),
                 Take::Busy => {
                     out.busy += 1;
-                    tried |= bit(src);
+                    tried |= CpuSet::of(src);
                 }
             }
         }
@@ -169,17 +167,17 @@ pub fn pull<R: Rq>(rq: &mut R, me: usize, levels: &[Ring], eligible: Mask, p: &P
 }
 
 /// Hand work to the least loaded CPU of the nearest level where it helps.
-pub fn push<R: Rq>(rq: &mut R, me: usize, levels: &[Ring], eligible: Mask, p: &Params) -> Moved {
+pub fn push<R: Rq, const W: usize, const N: usize>(rq: &mut R, me: usize, levels: &[Ring<W, N>], eligible: CpuSet<W, N>, p: &Params) -> Moved {
     let mut out = Moved::default();
-    if eligible & bit(me) == 0 {
+    if !eligible.test(me) {
         return out;
     }
-    let mut seen = bit(me);
+    let mut seen = CpuSet::of(me);
     let mut scan = p.scan;
     for &Ring { mask, level } in levels {
         let ring = mask & eligible & !seen;
         seen |= mask;
-        let mut tried: Mask = 0;
+        let mut tried = CpuSet::EMPTY;
         while out.moved < p.moves && scan > 0 {
             let mine = rq.load(me);
             let Some((dst, dl)) = pick(rq, ring, tried, |a, b| a.scaled(0) < b.scaled(0)) else { break };
@@ -196,10 +194,10 @@ pub fn push<R: Rq>(rq: &mut R, me: usize, levels: &[Ring], eligible: Mask, p: &P
                     out.moved += 1;
                     out.hop = out.hop.max(level);
                 }
-                Take::Nothing => tried |= bit(dst),
+                Take::Nothing => tried |= CpuSet::of(dst),
                 Take::Busy => {
                     out.busy += 1;
-                    tried |= bit(dst);
+                    tried |= CpuSet::of(dst);
                 }
             }
         }
@@ -211,9 +209,9 @@ pub fn push<R: Rq>(rq: &mut R, me: usize, levels: &[Ring], eligible: Mask, p: &P
 }
 
 /// Nearest first. A level equal to the previous one is dropped, but each keeps its index in `masks`, so a move is charged at the level it crosses. Returns how many entries of `out` are set.
-pub fn distinct_levels(masks: &[Mask], online: Mask, out: &mut [Ring]) -> usize {
+pub fn distinct_levels<const W: usize, const N: usize>(masks: &[CpuSet<W, N>], online: CpuSet<W, N>, out: &mut [Ring<W, N>]) -> usize {
     let mut n = 0;
-    let mut last: Mask = 0;
+    let mut last = CpuSet::EMPTY;
     for (level, &m) in masks.iter().enumerate() {
         let m = m & online;
         if m != last && n < out.len() {

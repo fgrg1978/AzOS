@@ -60,16 +60,34 @@ fn an_unrecorded_boot_is_confirmed_only_for_the_slot_that_ran() {
 fn a_receive_during_a_trial_is_refused() {
     let mut meta = booted_a();
     meta.active_slot = SLOT_B; // B on trial, A (the inactive one) is last_good
-    assert_eq!(ota_recv_allowed_pure(&meta, false, 3, Some(meta.active_slot)), Err(RecvRefusal::TrialPending));
+    assert_eq!(ota_recv_allowed_pure(&meta, false, 3, Some(meta.active_slot), true), Err(RecvRefusal::TrialPending));
     meta.last_good = SLOT_B;
-    assert_eq!(ota_recv_allowed_pure(&meta, false, 3, Some(meta.active_slot)), Ok(()));
+    assert_eq!(ota_recv_allowed_pure(&meta, false, 3, Some(meta.active_slot), true), Ok(()));
+}
+
+#[test]
+fn no_fallback_trial_allows_receive() {
+    let mut meta = booted_a();
+    meta.active_slot = SLOT_B;
+    assert_eq!(ota_recv_allowed_pure(&meta, false, 3, Some(meta.active_slot), false), Ok(()));
+    assert_eq!(ota_recv_allowed_pure(&meta, true, 3, Some(meta.active_slot), false), Err(RecvRefusal::BootUnconfirmed));
+}
+
+#[test]
+fn hold_announced_once_per_reason() {
+    let note = HoldNote::new();
+    let up = BootHold { component: "A.ELF", why: "did not start" };
+    let gone = BootHold { component: "A.ELF", why: "is not running" };
+    let other = BootHold { component: "B.ELF", why: "did not start" };
+    let announced: Vec<bool> = [up, up, up, gone, gone, other, up].iter().map(|h| note.changed(h)).collect();
+    assert_eq!(announced, [true, false, false, true, false, true, true]);
 }
 
 #[test]
 fn a_receive_before_the_boot_is_confirmed_is_refused() {
     let meta = booted_a();
-    assert_eq!(ota_recv_allowed_pure(&meta, true, 3, Some(meta.active_slot)), Err(RecvRefusal::BootUnconfirmed));
-    assert_eq!(ota_recv_allowed_pure(&meta, false, 3, Some(meta.active_slot)), Ok(()));
+    assert_eq!(ota_recv_allowed_pure(&meta, true, 3, Some(meta.active_slot), true), Err(RecvRefusal::BootUnconfirmed));
+    assert_eq!(ota_recv_allowed_pure(&meta, false, 3, Some(meta.active_slot), true), Ok(()));
 }
 
 #[test]
@@ -78,7 +96,7 @@ fn a_receive_in_safe_mode_is_allowed() {
     let mut meta = booted_a();
     meta.boot_count = 4;
     assert!(ota_boot_exhausted(&meta, 3));
-    assert_eq!(ota_recv_allowed_pure(&meta, true, 3, Some(meta.active_slot)), Ok(()));
+    assert_eq!(ota_recv_allowed_pure(&meta, true, 3, Some(meta.active_slot), true), Ok(()));
 }
 
 #[test]
@@ -141,7 +159,7 @@ fn a_receive_on_a_boot_whose_record_did_not_run_is_refused() {
     meta.last_good = SLOT_B;
     let attested = ota_running_slot_pure(meta.active_slot, Some(SLOT_A), false);
     assert_eq!(
-        ota_recv_allowed_pure(&meta, false, 3, attested.confirmable()),
+        ota_recv_allowed_pure(&meta, false, 3, attested.confirmable(), true),
         Err(RecvRefusal::RecordNotRunning)
     );
     let before = meta;
@@ -158,6 +176,47 @@ fn a_silent_loader_is_a_mismatch_where_the_build_requires_it() {
     assert_eq!(r, RunningSlot::Missing(SLOT_A));
     assert_eq!(r.confirmable(), None);
     assert_eq!(ota_running_slot_pure(SLOT_A, None, false).confirmable(), Some(SLOT_A));
+}
+
+#[test]
+fn own_kernel_slot_by_content() {
+    let holds = |slots: &'static [u8]| move |s: u8| slots.contains(&s);
+    assert_eq!(ota_own_kernel_slot_pure(SLOT_B, holds(&[SLOT_A, SLOT_B])), Some(SLOT_B), "the record's slot first");
+    assert_eq!(ota_own_kernel_slot_pure(SLOT_B, holds(&[SLOT_A])), Some(SLOT_A));
+    assert_eq!(ota_own_kernel_slot_pure(SLOT_A, holds(&[SLOT_R])), Some(SLOT_R));
+    assert_eq!(ota_own_kernel_slot_pure(SLOT_A, holds(&[])), None);
+}
+
+#[test]
+fn only_silence_needs_belief() {
+    for trusted in [false, true] {
+        for r in [
+            RunningSlot::Attested(SLOT_B),
+            RunningSlot::Missing(SLOT_A),
+            RunningSlot::Mismatch { loader: SLOT_A, record: SLOT_B },
+        ] {
+            assert_eq!(r.believed(trusted), r);
+        }
+    }
+    assert_eq!(RunningSlot::Unattested(SLOT_B).believed(true), RunningSlot::Unattested(SLOT_B));
+    let unknown = RunningSlot::Unattested(SLOT_B).believed(false);
+    assert_eq!((unknown, unknown.confirmable()), (RunningSlot::Unnamed(SLOT_B), None));
+}
+
+#[test]
+fn unknown_slot_never_confirms() {
+    let mut meta = booted_a();
+    meta.boot_count = 1;
+    let before = meta;
+    let mark = Some((meta.active_slot, 1));
+    assert_eq!(ota_confirm_boot_pure(&mut meta, mark, None), Err(ConfirmRefusal::UnknownRunning));
+    assert_eq!(meta, before);
+    let slot = meta.active_slot;
+    assert!(!ota_settle_unnamed_pure(&mut meta, Some((slot, 2))), "another boot's mark");
+    assert!(!ota_settle_unnamed_pure(&mut meta, None));
+    assert_eq!(meta, before);
+    assert!(ota_settle_unnamed_pure(&mut meta, mark));
+    assert_eq!(meta, BootMeta { boot_count: 0, ..before });
 }
 
 #[test]

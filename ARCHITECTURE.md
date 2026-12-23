@@ -287,8 +287,8 @@ vDSO clock. `libsys` is the native Rust library over the trap ABI: its
 modules (`fs`, `caps`, `ipc`, `ring`, `device` and the rest) take typed
 capability handles and return `Result<_, Status>`, and a process finds what its
 spawner lent by role name (`azos_abi::ushell::Role`), never by a handle
-number. Integer-handle calls for the POSIX layers live apart in `libsys::posix`,
-which native programs do not import, and descriptor numbers such as `dup2`
+number. Integer-handle calls for the POSIX layers live apart in the crate
+`azos_posix_compat`, which native programs do not link, and descriptor numbers such as `dup2`
 exist only in the relibc overlay. C programs are
 ported through a relibc overlay.
 

@@ -46,15 +46,12 @@ fn connect() -> Option<Client> {
     use azos_abi::cap::CapPerms;
     // Pool index, as the kernel numbers endpoints. At most 255.
     (0..256u32).find_map(|i| {
-        let h = sys::cap_lookup(sys::ty::ENDPOINT.raw(), i);
-        if h <= 0 {
-            return None;
-        }
-        let info = sys::cap_info(h as u32).ok()?;
+        let h = sys::caps::find::<sys::targets::Endpoint>(i).ok()?;
+        let info = sys::caps::info(h).ok()?;
         if info.rights & CapPerms::WRITE.bits() == 0 {
             return None;
         }
-        let c = InputClient::new(Ep(h as u32));
+        let c = InputClient::new(Ep(h.raw()));
         matches!(c.status(), Ok(o) if o.is_ok()).then_some(c)
     })
 }
@@ -163,12 +160,12 @@ fn watch(c: &mut Client) -> i32 {
         fail(b"input", b"the server lent no ring or no warrant");
         return 1;
     };
-    let va = sys::shm_map_typed(ring_cap.raw());
-    if va <= 0 {
+    // The server takes the ring back when the focus moves: a loan, or the next look would end this program.
+    let Some(loan) = sys::CapRef::from_raw(ring_cap.raw()).and_then(|r| sys::mem::borrow(r).ok()) else {
         fail(b"input", b"the event ring cannot be mapped");
         return 1;
-    }
-    let ring = SpscRing { base: va as usize, cap: RING_SLOTS };
+    };
+    let ring = SpscRing { base: loan.base(), cap: RING_SLOTS };
     text(Role::Out, &[b"input: focus granted, generation "]);
     put_num(Role::Out, lease.generation as u64);
     text(Role::Out, &[b"\n"]);
@@ -177,7 +174,7 @@ fn watch(c: &mut Client) -> i32 {
     'look: loop {
         // Sample `closed`, then drain. Events published before the close are
         // already in the ring, so this pass collects them.
-        let closed = EventRing::closed(ring.base);
+        let closed = EventRing::closed(ring.base) || sys::caps::describe(ring_cap.raw()).is_err();
         loop {
             let (step, w) = ring.try_pop();
             if step == RingStep::Blocked {
@@ -247,17 +244,16 @@ fn sak(c: &mut Client) -> i32 {
         fail(b"input", b"the server lent no trusted-path page");
         return 1;
     };
-    let va = sys::shm_map_typed(page.raw());
-    if va <= 0 {
+    let Some(loan) = sys::CapRef::from_raw(page.raw()).and_then(|p| sys::mem::borrow(p).ok()) else {
         fail(b"input", b"the trusted-path page cannot be mapped");
         return 1;
-    }
-    let count = TrustedPage::count(va as usize);
+    };
+    let count = TrustedPage::count(loan.base());
     text(Role::Out, &[b"sak "]);
     put_num(Role::Out, count as u64);
     if count != 0 {
         text(Role::Out, &[b" last at "]);
-        put_num(Role::Out, TrustedPage::at_ns(va as usize));
+        put_num(Role::Out, TrustedPage::at_ns(loan.base()));
         text(Role::Out, &[b" ns"]);
     }
     text(Role::Out, &[b"\n"]);

@@ -36,7 +36,9 @@ self_test() {
     t "arch/riscv: riscv64 only" 0 '^cell riscv64 generic' '!^cell (aarch64|x86_64)' -- arch/riscv
     t "crate name resolves" 0 '^azos_abi -> crates/core/abi/$' '^cell x86_64 generic' -- azos_abi
     t "host suite dir" 0 '^host tests/host/abi-tests: ' '!^cell' -- tests/host/abi-tests
-    t "docs plan nothing" 3 'nothing type-checked here' -- Documentation
+    t "userspace program" 0 '^user aarch64' -- userspace/services/reflex
+    t "ISA word restricts user" 0 '!^user ' -- userspace/services/reflex x86_64
+    t "docs plan nothing" 3 'nothing type-checked here' -- CHANGELOG.md
     t "unknown arg" 2 '^usage: ' -- no-such-crate-or-path
     t "never queues" 0 '^cell riscv64 generic: make BUILDQ=0 ' '!^cell [a-z0-9_]+ [a-z]+: make ARCH' -- arch/riscv
     [ "$bad" = 0 ] && echo "check_compile self-test: ok"
@@ -63,7 +65,7 @@ for a in "$@"; do
     [ -n "$plan" ] || { echo "no kernel cell or host suite reaches $a: nothing type-checked here"; empty=1; }
     units="$units$plan"$'\n'
 done
-units="$(printf '%s' "$units" | awk 'NF && !seen[$0]++' | { if [ -n "$isa" ]; then awk -v i="$isa" '$1 != "cell" || $2 == i'; else cat; fi; })"
+units="$(printf '%s' "$units" | awk 'NF && !seen[$0]++' | { if [ -n "$isa" ]; then awk -v i="$isa" '$1 == "host" || $2 == i'; else cat; fi; })"
 [ -n "$units" ] || { [ "$empty" = 1 ] || echo "no unit left for $isa: nothing type-checked here"; exit 3; }
 
 . tools/gate/validate_env.sh
@@ -77,7 +79,8 @@ fail=0
 while read -r kind a b; do
     case "$kind" in
         cell) cmd="make BUILDQ=0 ARCH=$a CHECK_PRESET=$b CHECK_PROFILE=validate check"; name="cell $a $b" ;;
-        host) cmd="cd $a && CARGO_TARGET_DIR=$AZOS_OUT/tgt/tests/host/shared cargo check --tests --profile validate"; name="host $a" ;;
+        user) cmd="bash tools/build/userspace_check.sh $a"; name="user $a" ;;
+        host) cmd="cd $a && AZOS_TYPECHECK=1 CARGO_TARGET_DIR=$AZOS_OUT/tgt/tests/host/shared cargo check --tests --profile validate"; name="host $a" ;;
     esac
     if [ "${CHECK_COMPILE_DRY:-0}" = 1 ]; then echo "$name: $cmd"; continue; fi
     printf "  %-34s" "$name..."

@@ -364,6 +364,71 @@ fn any_other_system_register_is_for_the_monitor() {
     assert_eq!(b.pc, 0x4008_1000);
 }
 
+const EL0: u64 = 0;
+const EL0_A32: u64 = 0x10;
+const EL1T: u64 = 0x4;
+const EL1H: u64 = 0x5;
+const VBAR: u64 = 0xFFFF_8000_1000_0000;
+const NZ_DIT: u64 = 0b11 << 30 | 1 << 24;
+
+fn trapped_at(esr: u64, pstate: u64) -> Box<Block> {
+    let mut b = with_exit(esr);
+    b.pstate = pstate;
+    b.guest.vbar = VBAR;
+    b.guest.sctlr = 1 << 23;
+    b
+}
+
+/// **Canary** `canary-guest-sve-fatal`: an SVE instruction ends the vCPU.
+#[test]
+fn guest_sve_is_undefined_there() {
+    for (pstate, vector) in [(EL0, 0x400), (EL0_A32, 0x600), (EL1T, 0), (EL1H, 0x200)] {
+        for ec in [0x19, 0x1D, 0x09, 0x0A, 0x07] {
+            let mut b = trapped_at(esr(ec, 0), pstate | NZ_DIT);
+            assert_eq!(step(&mut b).0, Step::Resume, "EC {ec:#x}: the vCPU runs on");
+            assert_eq!(b.pc, VBAR + vector, "PSTATE {pstate:#x}");
+            assert_eq!((b.guest.elr_el1, b.guest.spsr_el1), (0x4008_1000, pstate | NZ_DIT));
+            assert_eq!(b.guest.esr, 1 << 25, "EC 0: unknown reason");
+            assert_eq!(b.pstate, 0x3C5 | NZ_DIT, "EL1h, masked, the flags kept");
+        }
+    }
+}
+
+#[test]
+fn undefined_entry_follows_sctlr() {
+    let mut b = trapped_at(esr(0x19, 0), EL0);
+    b.guest.sctlr = 1 << 44;
+    step(&mut b);
+    assert_eq!(b.pstate, 0x3C5 | 1 << 22 | 1 << 12, "SPAN clear sets PAN, DSSBS sets SSBS");
+}
+
+/// A guest program's own system-register trap is its kernel's; the kernel's is the monitor's to see.
+#[test]
+fn el0_sysreg_is_undefined_there() {
+    let cntp = sysreg(3, 3, 14, 2, 1, 4, false);
+    let mut b = trapped_at(cntp, EL0);
+    assert_eq!(step(&mut b).0, Step::Resume);
+    assert_eq!(b.pc, VBAR + 0x400);
+    let mut b = trapped_at(cntp, EL1H);
+    assert_eq!(step(&mut b).0, Step::Report(Exit::SysReg { write: true }));
+    // The performance monitor still reads as one with no counters.
+    let mut b = trapped_at(sysreg(3, 3, 9, 13, 0, 5, true), EL0);
+    assert_eq!((step(&mut b).0, b.pc), (Step::Resume, 0x4008_1004));
+    // An AArch32 trap comes with no syndrome.
+    let mut b = trapped_at(0, EL0_A32);
+    assert_eq!((step(&mut b).0, b.pc, b.guest.esr), (Step::Resume, VBAR + 0x600, 1 << 25));
+}
+
+#[test]
+fn abort_still_ends_vcpu() {
+    let sync_external = esr(EC_DABT, 1 << 24 | 0x10);
+    for (raw, pstate) in [(sync_external, EL0), (esr(EC_IABT, 0x10), EL0), (0, EL1H), (esr(0x2F, 0), EL0)] {
+        let mut b = trapped_at(raw, pstate);
+        assert_eq!(step(&mut b).0, Step::Report(Exit::Other(raw)));
+        assert_eq!(b.pc, 0x4008_1000);
+    }
+}
+
 #[derive(Default)]
 struct Vm {
     running: Vec<bool>,

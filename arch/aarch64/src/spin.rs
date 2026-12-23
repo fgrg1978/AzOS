@@ -194,6 +194,28 @@ macro_rules! cas_by_policy {
     }};
 }
 
+/// One wait with no deadline of its own: until a store to `a`, an interrupt or another event, unless `a` no longer holds `expected`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub fn wfe_while32(a: &AtomicU32, expected: u32) {
+    // SAFETY: `a` is a valid, aligned word. A monitor left armed is cleared by the next exclusive or exception.
+    unsafe {
+        core::arch::asm!(
+            "sevl",
+            "wfe",
+            "ldaxr {t:w}, [{addr}]",
+            "eor {t:w}, {t:w}, {e:w}",
+            "cbnz {t:w}, 2f",
+            "wfe",
+            "2:",
+            addr = in(reg) a.as_ptr(),
+            e = in(reg) expected,
+            t = out(reg) _,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
 impl SpinWait for crate::api_impl::Aarch64 {
     #[inline(always)]
     fn cas32(&self, a: &AtomicU32, current: u32, new: u32, order: CasOrder) -> Result<u32, u32> {
@@ -418,22 +440,7 @@ impl SpinWait for crate::api_impl::Aarch64 {
             }
             return;
         }
-        // SAFETY: `a` is a valid, aligned word. A monitor left armed is cleared by the next exclusive or exception.
-        unsafe {
-            core::arch::asm!(
-                "sevl",
-                "wfe",
-                "ldaxr {t:w}, [{addr}]",
-                "eor {t:w}, {t:w}, {e:w}",
-                "cbnz {t:w}, 2f",
-                "wfe",
-                "2:",
-                addr = in(reg) a.as_ptr(),
-                e = in(reg) expected,
-                t = out(reg) _,
-                options(nostack, preserves_flags),
-            );
-        }
+        wfe_while32(a, expected);
     }
 
     #[cfg(target_arch = "aarch64")]

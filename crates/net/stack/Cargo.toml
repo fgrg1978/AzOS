@@ -107,18 +107,84 @@ ipv6-echo-short-buffer-canary = []
 # but under what remains is lowered to two hours (RFC 4862 §5.5.3 (e) read
 # wrong). Never in a real build.
 slaac-two-hours-canary = []
+# Canary (host suite `net-tests`): the interface id of every IPv6 address is
+# the MAC's EUI-64 again, not an RFC 7217 opaque identifier. Never in a real build.
+slaac-eui64-canary = []
 # Canary (host suite `net-tests`): the ISN secret is drawn from the entropy pool
 # at `init` only, never when the pool is seeded later. Never in a real build.
 tcp-isn-static-canary = []
 # Canary (host suite `net-tests`): SYN cookies are made and accepted while the
 # secret is still the published default. Never in a real build.
 tcp-cookie-unseeded-canary = []
+# Canary (host suite `net-tests`): accept takes any connection on the listener's
+# port, one this node opened included. Never in a real build.
+tcp-accept-by-port-canary = []
+# Canary (host suite `net-tests`): a closed listener leaves what nobody accepted
+# to the next listener on its port. Never in a real build.
+tcp-orphan-children-canary = []
+# Canary (host suite `net-tests`): a closed UDP socket still reaches its table
+# entry, whoever bound it since. Never in a real build.
+udp-handle-gen-canary = []
+# Canary (host suite `net-tests`): a second bind of a UDP socket takes another
+# entry and loses the first. Never in a real build.
+udp-rebind-leak-canary = []
+# Canary (host suite `net-tests`): a listening socket listens again elsewhere
+# and loses its first listener. Never in a real build.
+tcp-relisten-leak-canary = []
+# Canary (host suite `net-tests`): accept takes a connection off the queue with no
+# socket to hold it. Never in a real build.
+tcp-accept-loses-canary = []
+# Canary (host suite `net-tests`): sendto with an address on a stream does not ask
+# the egress envelope. Never in a real build.
+sendto-stream-ungated-canary = []
+# Canary (host suites `net-tests`, `syscall-tests`): a socket number reaches whichever
+# socket has its index now. Never in a real build.
+socket-gen-ignored-canary = []
+# Canary (host suite `net-tests`): an index starts its numbers again with the
+# capabilities of the last round still held. Never in a real build.
+socket-wrap-no-sweep-canary = []
+# Canary (host suite `syscall-tests`): a holder's close ends another task's socket.
+# Never in a real build.
+socket-guest-closes-canary = []
+# Canary (host suites `net-tests`, `syscall-tests`): only the socket owner's egress
+# envelope is asked, not the caller's. Never in a real build.
+egress-guest-unasked-canary = []
+# Canary (host suite `net-tests`): a socket keeps the clearance of one holder beside its
+# owner. Never in a real build.
+egress-one-guest-canary = []
+# Canary (host suite `net-tests`): the lowest free index is always the one used.
+# Never in a real build.
+socket-lowest-index-canary = []
+# Canary (host suite `net-tests`): a port bound to localhost is open to the network.
+loopback-bind-open-canary = []
+# Canary (host suite `net-tests`): a port is bound to another host's address.
+foreign-bind-canary = []
 # Canary (host suite `net-tests`): a listener's accept queue is unbounded.
 # Never in a real build.
 tcp-accept-backlog-canary = []
+# Canary (host suite `net-tests`): every listener takes the Kconfig default
+# backlog, not the one its application asked. Never in a real build.
+tcp-backlog-global-canary = []
+# Canary (host suite `net-tests`): a backlog above TCP_LISTEN_BACKLOG_MAX is
+# kept. Never in a real build.
+tcp-backlog-ceiling-canary = []
+# Canary (host suite `net-tests`): a datagram longer than the receive buffer is
+# cut short and passed off as whole. Never in a real build.
+udp-truncate-canary = []
+# Canary (host suite `net-tests`): a zero IPv4 UDP checksum is accepted whatever
+# NET_UDP_ZERO_CSUM_V4 says. Never in a real build.
+udp-zero-csum-canary = []
+# Canary (host suite `net-tests`): a UDP datagram leaves with a zero checksum.
+# Never in a real build.
+udp-send-zero-csum-canary = []
 # Canary (host suite `net-tests`): peers' handshakes may take the last free
 # connection slots. Never in a real build.
 tcp-outbound-reserve-canary = []
+# Canary (host suite `net-tests`): a reopened slot keeps its old index entry.
+# Never in a real build.
+tcp-index-stale-canary = []
+# Canary (host suite `net-tests`): the index takes a key before the pool is seeded.
+tcp-index-unseeded-canary = []
 # Canary (host suite `net-tests`): a UDP socket takes a datagram whatever its
 # source, and an IPv6 one lands on an IPv4 socket. Never in a real build.
 udp-any-source-canary = []
@@ -164,10 +230,16 @@ estop-udp-bind-canary = []
 martian-source-canary = []
 # Gate canary (host suite `net-tests`): our own addresses and the link broadcast pass as a source. Never in a real build.
 martian-link-terms-canary = []
+# Gate canary (host suite `net-tests`): a frame not unicast to our MAC is routed. Never in a real build.
+forward-l2-dst-canary = []
 # Gate canary (host suite `net-tests`): a SYN to a broadcast or multicast address is answered. Never in a real build.
 tcp-non-unicast-dst-canary = []
 # Gate canary (host suite `net-tests`): an IPv6 frame from ::1 is accepted. Never in a real build.
 ipv6-loopback-src-canary = []
+# Gate canary (host suite `net-tests`): an IPv6 frame from an IPv4-mapped source is accepted. Never in a real build.
+ipv6-mapped-src-canary = []
+# Gate canary (host suite `net-tests`): IP options are accepted on local delivery. Never in a real build.
+ip-options-local-canary = []
 # Enables `[TCP-RX]` / `[TCP-TX]` per-segment trace probes in `tcp.rs`.
 # Propagated from the kernel's `qemu` feature.  Free in production builds.
 qemu = []
@@ -193,3 +265,6 @@ azos_crypto = { workspace = true }
 azos_decision = { workspace = true }
 wcet-macro = { path = "../../core/wcet-macro" }
 azos_wcet = { workspace = true }
+
+[lints]
+workspace = true

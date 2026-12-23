@@ -31,7 +31,7 @@ static CALLS: CallTask<CALLERS, false, false> = CallTask::new("rtc-call", serve,
 
 /// One call, made by the call task as the kernel (`kcall::call_named`): no task's table gets a capability on `endpoint.rtc`, and a restarted driver is found by its name.
 /// A read is an observation, a set an act (what containment lets through).
-fn serve(_: Option<u32>, msg: &mut MsgDesc) -> IdlResult {
+fn serve(_: Option<azos_abi::cap::HandleWord>, msg: &mut MsgDesc) -> IdlResult {
     let observes = msg.n_words > 0 && request_observes(msg.words[0]);
     KernelNamed(ENDPOINT_NAME.as_bytes(), if observes { Purpose::Observe } else { Purpose::Act }).call(msg)
 }

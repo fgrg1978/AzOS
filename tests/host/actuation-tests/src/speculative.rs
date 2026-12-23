@@ -240,7 +240,7 @@ fn a_hundred_held_effects_leave_nothing_until_commit_then_issue_in_order() {
     let holds = azos_decision::total() - base;
     assert_eq!(holds, 100, "one decision record per hold");
 
-    let report = effect_spec::commit(1, T0 + MS, |e, t| match effect_gate::issue(e, t, || {
+    let report = effect_spec::commit(1, T0 + MS, |e, t, _| match effect_gate::issue(e, t, || {
         writes.lock().unwrap().push(e.a0);
         ((), true)
     }) {
@@ -268,7 +268,7 @@ fn a_tightened_envelope_or_a_latched_stop_refuses_a_held_effect_at_commit() {
     // The data behind the effects now carries the agent's slow envelope (30 %).
     MEET.store(2, Ordering::SeqCst);
     let writes = AtomicU32::new(0);
-    let step = |e: &Effect, t: &Timing| match effect_gate::issue(e, t, || {
+    let step = |e: &Effect, t: &Timing, _: azos_common::order::Permit| match effect_gate::issue(e, t, || {
         writes.fetch_add(1, Ordering::SeqCst);
         ((), true)
     }) {
@@ -289,7 +289,7 @@ fn a_tightened_envelope_or_a_latched_stop_refuses_a_held_effect_at_commit() {
     for i in 0..2 {
         effect_spec::hold(2, &wheel(6, Class::Reversible, i, 50), &Timing::NONE, T0).expect("held");
     }
-    let report = effect_spec::commit(2, T0 + MS, |_, _| Replay::Halted);
+    let report = effect_spec::commit(2, T0 + MS, |_, _, _| Replay::Halted);
     assert_eq!((report.issued, report.dropped), (0, 1));
     let (at, id) = report.stopped.expect("refused");
     assert_eq!(at, 0);
@@ -336,7 +336,7 @@ fn the_limit_refuses_the_next_hold_and_keeps_the_chain() {
     assert_eq!((rec.rule, rec.verdict, rec.n[0], rec.n[2]), (Rule::Speculative as u8, Verdict::Refuse as u8, effect_spec::PHASE_LIMIT, HELD_MAX as u64));
     assert_eq!(effect_spec::held_count(4), HELD_MAX);
     let mut tags = Vec::new();
-    effect_spec::commit(4, T0 + MS, |e, _| {
+    effect_spec::commit(4, T0 + MS, |e, _, _| {
         tags.push(e.a0);
         Replay::Issued
     });
@@ -376,7 +376,7 @@ fn a_chain_past_its_deadline_is_dropped_with_a_record() {
         effect_spec::hold(5, &wheel(8, Class::Reversible, i, 20), &Timing::NONE, T0).expect("held");
     }
     let ran = AtomicU32::new(0);
-    let report = effect_spec::commit(5, T0 + (WINDOW_MS + 1) * MS, |_, _| {
+    let report = effect_spec::commit(5, T0 + (WINDOW_MS + 1) * MS, |_, _, _| {
         ran.fetch_add(1, Ordering::SeqCst);
         Replay::Issued
     });
@@ -396,7 +396,7 @@ fn a_denied_step_has_a_receipt_and_a_hold_during_a_commit_is_not_lost() {
     for i in 0..2 {
         effect_spec::hold(6, &wheel(8, Class::Reversible, i, 20), &Timing::NONE, T0).expect("held");
     }
-    let report = effect_spec::commit(6, T0 + MS, |_, _| Replay::Denied);
+    let report = effect_spec::commit(6, T0 + MS, |_, _, _| Replay::Denied);
     assert_eq!((report.issued, report.dropped), (0, 1));
     let (_, id) = report.stopped.expect("denied");
     let rec = azos_decision::lookup(id).expect("a receipt");
@@ -404,7 +404,7 @@ fn a_denied_step_has_a_receipt_and_a_hold_during_a_commit_is_not_lost() {
 
     effect_spec::hold(6, &wheel(8, Class::Reversible, 0, 20), &Timing::NONE, T0).expect("held");
     let mut seen = Vec::new();
-    let report = effect_spec::commit(6, T0 + MS, |e, _| {
+    let report = effect_spec::commit(6, T0 + MS, |e, _, _| {
         seen.push(e.a0);
         if e.a0 == 0 {
             effect_spec::hold(6, &wheel(8, Class::Reversible, 1, 20), &Timing::NONE, T0).expect("held late");
@@ -414,4 +414,63 @@ fn a_denied_step_has_a_receipt_and_a_hold_during_a_commit_is_not_lost() {
     assert_eq!(seen, [0, 1], "an effect held during the commit was lost");
     assert_eq!(report.issued, 2);
     assert_eq!(effect_spec::held_count(6), 0);
+}
+
+/// **Canary** `spec-chain-survives-stop-canary`: a chain held before a stop is committed after it, though the latch reads clear again.
+#[test]
+fn chain_held_across_stop_dropped() {
+    let _g = fresh();
+    let _scene = scene();
+    for i in 0..3 {
+        effect_spec::hold(5, &wheel(8, Class::Reversible, i, 40), &Timing::NONE, T0).expect("held");
+    }
+    crate::estop::estop_activate();
+    crate::estop::estop_release(crate::estop::ReleaseAuthority::for_test());
+    let writes = AtomicU32::new(0);
+    let report = effect_spec::commit(5, T0 + MS, |e, t, _| match effect_gate::issue(e, t, || {
+        writes.fetch_add(1, Ordering::SeqCst);
+        ((), true)
+    }) {
+        Ok(()) => Replay::Issued,
+        Err(r) => Replay::Refused(r.receipt),
+    });
+    assert_eq!((report.issued, report.dropped, report.expired), (0, 3, true));
+    assert_eq!(writes.load(Ordering::SeqCst), 0, "a chain held before the stop reached the device after it");
+    assert_eq!(effect_spec::held_count(5), 0);
+}
+
+/// **Canary** `spec-chain-survives-stop-canary`: the sweep leaves the chain.
+#[test]
+fn sweep_drops_stopped_chain() {
+    let _g = fresh();
+    let _scene = scene();
+    effect_spec::hold(6, &wheel(9, Class::Reversible, 0, 40), &Timing::NONE, T0).expect("held");
+    crate::estop::estop_activate();
+    crate::estop::estop_release(crate::estop::ReleaseAuthority::for_test());
+    assert_eq!(effect_spec::sweep(T0 + 1), 1);
+    assert_eq!(effect_spec::held_count(6), 0);
+}
+
+/// **Canary** `spec-chain-survives-stop-canary`: a stop and its release between two steps of a commit are not seen, and the next step is issued.
+#[test]
+fn stop_between_commit_steps() {
+    let _g = fresh();
+    let _scene = scene();
+    for i in 0..3 {
+        effect_spec::hold(5, &wheel(8, Class::Reversible, i, 40), &Timing::NONE, T0).expect("held");
+    }
+    let writes = AtomicU32::new(0);
+    let report = effect_spec::commit(5, T0 + MS, |e, t, _| match effect_gate::issue(e, t, || {
+        if writes.fetch_add(1, Ordering::SeqCst) == 0 {
+            crate::estop::estop_activate();
+            crate::estop::estop_release(crate::estop::ReleaseAuthority::for_test());
+        }
+        ((), true)
+    }) {
+        Ok(()) => Replay::Issued,
+        Err(r) => Replay::Refused(r.receipt),
+    });
+    assert_eq!(writes.load(Ordering::SeqCst), 1, "a step after the stop reached the device");
+    assert_eq!((report.issued, report.dropped), (1, 1));
+    assert_eq!(report.stopped.map(|s| s.0), Some(1));
 }

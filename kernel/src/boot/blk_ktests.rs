@@ -25,7 +25,7 @@ azos_ktest::ktest_late! {
         for _ in 0..ROUNDS {
             let t0 = ARCH.now_ticks();
             // SAFETY: `BUF` is one sector, owned by this test, and untouched until `wait_raw` returns for the ticket.
-            let t = unsafe { blkdev::submit_raw(azos_devif::block::OWNER_KERNEL, false, 0, 1, buf) };
+            let t = unsafe { blkdev::submit_raw(azos_devif::block::OWNER_KERNEL, false, 0, 1, 0, buf) };
             let dt = ARCH.now_ticks().wrapping_sub(t0);
             blkdev::wait_raw(t.map_err(|()| "the submit was refused")?).map_err(|()| "the read failed")?;
             sum += dt;

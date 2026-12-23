@@ -28,13 +28,13 @@ tests/host/hv-tests/src/x86_guest.rs	56
 tests/host/vmmd-tests/src/blk_tests.rs	13
 tests/host/vmmd-tests/src/budget_tests.rs	7
 tests/host/vmmd-tests/src/console_tests.rs	12
-tests/host/vmmd-tests/src/ctl_tests.rs	39
+tests/host/vmmd-tests/src/ctl_tests.rs	38
 tests/host/vmmd-tests/src/guest_boot.rs	33
 tests/host/vmmd-tests/src/life_tests.rs	12
 tests/host/vmmd-tests/src/machine_tests.rs	13
 tests/host/vmmd-tests/src/monitor_tests.rs	7
 tests/host/vmmd-tests/src/net_tests.rs	13
-tests/host/vmmd-tests/src/proto_tests.rs	18
+tests/host/vmmd-tests/src/proto_tests.rs	17
 tests/host/vmmd-tests/src/queue_tests.rs	9
 tests/host/vmmd-tests/src/segram_tests.rs	5
 tests/host/vmmd-tests/src/transport_tests.rs	16

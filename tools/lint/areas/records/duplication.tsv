@@ -6,5 +6,4 @@
 # appear; when one shrinks or goes, lower it in the same commit with
 # `python3 tools/lint/duplication_lint.py --update`.
 # tokens	file	file
-395	userspace/services/audref/src/main.rs	userspace/services/logd/src/main.rs
-244	kernel/src/ktest.rs	kernel/src/ktest.rs
+244	kernel/src/ktest/mm_late.rs	kernel/src/ktest/mm_late.rs

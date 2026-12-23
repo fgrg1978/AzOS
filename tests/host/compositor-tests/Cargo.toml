@@ -12,6 +12,7 @@ description = "Host-side tests for the compositor: the Compositor object and its
 # Canaries: each removes one check of the server and exactly its test must fail
 # (tools/gate/ci_check.sh, rows compositor-tests).
 canary-no-rw-check = []
+canary-lost-window-stays = []
 canary-lock-leaks-on-unwind = []
 canary-no-safety-reserve = []
 canary-no-class-raise = []

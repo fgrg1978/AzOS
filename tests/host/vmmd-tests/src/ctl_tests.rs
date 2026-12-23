@@ -34,7 +34,7 @@ struct Model {
     fail_boot: Option<Fail>,
     fail_console: Option<Fail>,
     halt_ok_not: bool,
-    handle: u32,
+    handle: azos_abi::cap::HandleWord,
     fail_pause: Option<Fail>,
     fail_resume: Option<Fail>,
     /// `paused()` answers `true` from this many looks on.
@@ -84,7 +84,7 @@ impl Host for Model {
         !self.halt_ok_not
     }
 
-    fn console(&mut self) -> Result<u32, Fail> {
+    fn console(&mut self) -> Result<azos_abi::cap::HandleWord, Fail> {
         self.calls.push("console".into());
         match self.fail_console {
             Some(f) => Err(f),
@@ -330,6 +330,7 @@ fn a_refused_kernel_names_the_loader_error_in_its_receipt() {
     assert_eq!(refusal_code(&PrepareError::Tree(DtbError::Full)), 12);
     assert_eq!(refusal_code(&PrepareError::Pvh(PvhError::Full)), 12);
     assert_eq!(refusal_code(&PrepareError::NoRoom), 13);
+    assert_eq!(refusal_code(&PrepareError::Args), 14);
     // Every loader error has its own number, so a receipt can tell them apart.
     let all = [
         LoadError::Read,
@@ -450,7 +451,9 @@ impl Wake for Spin {
 fn the_service_thread_posts_the_loop_runs_it_and_the_answer_comes_back() {
     static BOX: Mailbox = Mailbox::new();
     let w = Arc::new(Spin { monitor_woken: AtomicBool::new(false) });
-    assert!(BOX.take().is_none(), "nothing is pending at first");
+    let (mut caller, mut answerer) = BOX.ends().unwrap();
+    assert!(BOX.ends().is_none(), "each end exists once");
+    assert!(!answerer.serve(&*w, |_| unreachable!("nothing is pending at first")));
     let svc = {
         let w = w.clone();
         std::thread::spawn(move || {
@@ -459,7 +462,7 @@ fn the_service_thread_posts_the_loop_runs_it_and_the_answer_comes_back() {
                 let mut req = MsgDesc::default();
                 req.words[0] = i;
                 req.badge = 9;
-                let rep = BOX.call(&*w, &req);
+                let rep = caller.call(&*w, &req);
                 assert_eq!(rep.words[0], i * 2 + 1);
                 sum += rep.words[0];
             }
@@ -468,11 +471,13 @@ fn the_service_thread_posts_the_loop_runs_it_and_the_answer_comes_back() {
     };
     let mut served = 0;
     while served < 200 {
-        if let Some(req) = BOX.take() {
+        let answered = answerer.serve(&*w, |req| {
             assert_eq!(req.badge, 9);
             let mut rep = MsgDesc::default();
             rep.words[0] = req.words[0] * 2 + 1;
-            BOX.answer(&*w, &rep);
+            rep
+        });
+        if answered {
             served += 1;
         } else {
             std::thread::yield_now();
@@ -480,7 +485,7 @@ fn the_service_thread_posts_the_loop_runs_it_and_the_answer_comes_back() {
     }
     assert_eq!(svc.join().unwrap(), (0..200u64).map(|i| i * 2 + 1).sum::<u64>());
     assert!(w.monitor_woken.load(Ordering::SeqCst), "each post wakes the loop that sleeps on the trap port");
-    assert!(BOX.take().is_none(), "and the box is empty again");
+    assert!(!answerer.serve(&*w, |_| unreachable!("the box is empty again")));
 }
 
 #[derive(Default)]
@@ -848,7 +853,7 @@ fn the_table_is_not_paused_while_a_vcpu_still_enters_and_the_late_one_is_asked()
 }
 
 #[test]
-fn a_resume_goes_on_past_a_refusal_and_reports_the_first() {
+fn refused_resume_holds_guest_again() {
     let mut cpus = [
         Some(Cpu { state: Some(RUN_RUNNING | RUN_PAUSED), refuse_resume: Some(outcome::REFUSED), ..Cpu::default() }),
         Some(Cpu { state: Some(RUN_RUNNING | RUN_PAUSED), ..Cpu::default() }),
@@ -856,7 +861,10 @@ fn a_resume_goes_on_past_a_refusal_and_reports_the_first() {
     ];
     let f = resume_all(&mut cpus, 3).unwrap_err();
     assert_eq!((f.cause, f.arg), (cause::PAUSE_REFUSED, outcome::REFUSED as u64));
-    assert_eq!(cpus[1].as_ref().unwrap().state, Some(RUN_RUNNING), "the others were released all the same");
+    let second = cpus[1].as_ref().unwrap();
+    assert_eq!((second.released, second.asked), (1, 1), "let go, then asked to hold again");
+    assert_eq!(second.state, Some(RUN_RUNNING | RUN_PAUSED));
+    assert_eq!(cpus[2].as_ref().unwrap().asked, 0, "one that was not held is not asked by a resume");
     // A vCPU that was not held answers `BUSY`, and that is not a failure.
     let mut cpus = [Cpu::on()];
     assert!(resume_all(&mut cpus, 1).is_ok());
@@ -869,4 +877,17 @@ fn the_guest_volume_carries_the_image_the_monitor_starts() {
     let name = String::from_utf8_lossy(DEFAULT_IMAGE);
     assert!(mk.contains(&format!("::VM/{name}\n")), "the volume has no VM/{name}");
     assert!(!mk.contains("::VM/GUEST.BIN"), "a flat image the monitor never loads");
+}
+
+/// The table says paused only once every vCPU let go by a refused resume holds again.
+#[test]
+fn refused_resume_reads_as_pausing() {
+    let (mut ctl, mut m) = (Control::new(ROW), Model { fail_resume: Some(Fail::new(cause::PAUSE_REFUSED, 3)), ..Model::default() });
+    running(&mut ctl, &mut m);
+    ctl.pause(&mut m, 0).unwrap();
+    (m.held_after, m.looks) = (1, 0);
+    ctl.resume(&mut m, 0).unwrap_err();
+    assert_eq!(ctl.info(0).unwrap().state, STATE_PAUSING);
+    ctl.settle(&mut m);
+    assert_eq!(ctl.info(0).unwrap().state, STATE_PAUSED);
 }

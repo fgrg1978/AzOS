@@ -9,7 +9,8 @@ the ISA) is expanded with kconfiglib, as `olddefconfig` does, and handed to
 tools/build/kconfig_to_cargo.py (the cargo arguments and the baseline rustflags).
 A pair fails when:
 
-  * the expansion warns (a value assigned and ignored: a `depends on` ate it);
+  * the expansion warns (a value assigned and ignored: a `depends on` ate it), or the tree
+    names a symbol no Kconfig file defines (KCONFIG_WARN_UNDEF);
   * the preset is not the one that came out, or an axis has no value;
   * kconfig_to_cargo.py fails, or names another target than the ISA's;
   * the QoS timer tolerance is not what the owner decided for the preset
@@ -34,6 +35,10 @@ The robot extension records its motor commands and user faults in the record
 region (robot_sink_violations below), whose only sink is `logd`: USE_ROBOT without
 KLOG would record them nowhere. Checked on every expansion and every defconfig; a
 canary (the robot extension with the structured log forced off) must trip it.
+
+A preset is built and booted only through its cells, the files of config/defconfigs
+(missing_cells below): PRESET_CELLS says which presets have one on every ISA. A canary
+(the aarch64 desktop cell taken away) must trip the same function.
 
 The kernels are not built; that is `make check` / the gate. Usage:
 
@@ -71,17 +76,36 @@ AXIS_MEMBERS = {
 }
 
 
-# QoS timer tolerance: on for every task of the desktop, IoT
+# QoS timer tolerance: on for every task of the desktop, server, IoT
 # and wearable presets; opt-in per topology row on robot and industrial (and
 # automotive, which is industrial); off elsewhere. (QOS_TIMER_TOLERANCE,
 # QOS_TIMER_TOLERANCE_ROWS_ONLY) per preset.
 _ALL, _ROWS, _OFF = ("y", "n"), ("y", "y"), ("n", "n")
 QOS_TOLERANCE = {
-    "PRESET_DESKTOP": _ALL, "PRESET_IOT_HMI": _ALL, "PRESET_WEARABLE": _ALL,
+    "PRESET_DESKTOP": _ALL, "PRESET_SERVER": _ALL, "PRESET_IOT_HMI": _ALL, "PRESET_WEARABLE": _ALL,
     "PRESET_ROBOT": _ROWS, "PRESET_INDUSTRIAL": _ROWS, "PRESET_AUTOMOTIVE": _ROWS,
-    "PRESET_GENERIC": _OFF, "PRESET_GATEWAY": _OFF, "PRESET_SERVER": _OFF, "PRESET_FIRMWARE": _OFF,
-    "PRESET_MICROVM": _OFF,
+    "PRESET_GENERIC": _OFF, "PRESET_GATEWAY": _OFF, "PRESET_FIRMWARE": _OFF,
+    "PRESET_MICROVM": _OFF, "PRESET_IA": _OFF,
 }
+
+
+# Timer slack of a task with no QoS hint (QOS_SLACK_DEFAULT_US), us.
+QOS_SLACK_DEFAULT = {"PRESET_DESKTOP": "50", "PRESET_SERVER": "50"}
+
+
+# Clock step budget (owner 21-12; CLOCK_FIRST_STEP_MAX_S in crates/drivers/rtc/Kconfig.rtc): an
+# unauthenticated source may step the wall clock one day per window, a node
+# whose clock only a trusted source or the operator sets (robot, industrial, automotive) none,
+# and a development build any amount. The window is one day in every preset.
+CLOCK_STEP_NONE = ("PRESET_ROBOT", "PRESET_INDUSTRIAL", "PRESET_AUTOMOTIVE")
+CLOCK_STEP_UNLIMITED = "4294967295"
+
+
+def clock_step_violations(kconf, preset, dev):
+    """The step budget and window of the loaded config against the decision for `preset`, in a development build or not."""
+    want = (CLOCK_STEP_UNLIMITED if dev else "0" if preset in CLOCK_STEP_NONE else "86400", "86400")
+    got = (kconf.syms["CLOCK_FIRST_STEP_MAX_S"].str_value, kconf.syms["CLOCK_STEP_WINDOW_S"].str_value)
+    return [] if got == want else [f"CLOCK_FIRST_STEP_MAX_S / CLOCK_STEP_WINDOW_S are {got}, the decision is {want}"]
 
 
 # Hardware bus policy (HWBUS_AUTOBIND, crates/drivers/hwbus/Kconfig.hwbus): the presets that
@@ -90,7 +114,7 @@ QOS_TOLERANCE = {
 # detect everything and bind only what the signed topology admits.
 HWBUS_POLICY = {
     "PRESET_GENERIC": "AUTO", "PRESET_DESKTOP": "AUTO", "PRESET_SERVER": "AUTO",
-    "PRESET_IOT_HMI": "AUTO", "PRESET_GATEWAY": "AUTO", "PRESET_MICROVM": "AUTO",
+    "PRESET_IOT_HMI": "AUTO", "PRESET_GATEWAY": "AUTO", "PRESET_MICROVM": "AUTO", "PRESET_IA": "AUTO",
     "PRESET_ROBOT": "TOPOLOGY", "PRESET_INDUSTRIAL": "TOPOLOGY", "PRESET_AUTOMOTIVE": "TOPOLOGY",
     "PRESET_FIRMWARE": "TOPOLOGY", "PRESET_WEARABLE": "TOPOLOGY",
 }
@@ -105,6 +129,7 @@ HWBUS_POLICY = {
 # image's `start` condition (its program metadata: the rows the topology
 # starts) holds, and is on whenever that condition holds and the config does
 # not say otherwise.
+EMBEDDED_REFUSED = ("PRESET_IA",)
 SMALL_BOARD_ALWAYS_OFF = ("FOREIGN_DRIVERS_LX", "PERSONALITY_LINUX_RUNTIME")
 SMALL_BOARD_ALWAYS_OFF_PREFIXES = ("LX_",)
 SMALL_BOARD_NAMED_ONLY_PREFIXES = ("DRV_", "FB_", "USB_", "HID_", "SND_", "AUDIO_")
@@ -164,8 +189,7 @@ def small_board_violations(kconf):
 
 @cache
 def console_members():
-    expected = gus.FIXED_CHOICES | {stem for _, stem in gus.console_candidates(gus.scan(ROOT))}
-    return expected if gus.busybox_present(ROOT) else expected - {"BUSYBOX_SH"}
+    return gus.FIXED_CHOICES | {stem for _, stem in gus.console_candidates(gus.scan(ROOT))}
 
 
 def console_violations(kconf):
@@ -196,6 +220,18 @@ def robot_sink_violations(kconf):
     if kconf.syms["KLOG"].str_value != "y":
         bad.append("USE_ROBOT is on and KLOG is off: motor commands and user faults are recorded nowhere")
     return bad, {"robot": 1}
+
+
+def tcp_table_violations(kconf):
+    """The TCP table is made from the kernel heap's pages, so its rings (2 x TCP_BUF_SIZE per entry, a bound under
+    the table) must pass at most TCP_HEAP_SHARE_PCT percent of KERNEL_HEAP_SIZE: boot stops at the first cache
+    otherwise. The build checks the exact size (crates/net/stack/src/tcp.rs)."""
+    n, buf, heap, pct = (int(kconf.syms[k].str_value) for k in
+                         ("TCP_MAX_CONNS", "TCP_BUF_SIZE", "KERNEL_HEAP_SIZE", "TCP_HEAP_SHARE_PCT"))
+    rings = n * 2 * buf
+    if rings * 100 > heap * 1024 * pct:
+        return [f"the TCP rings alone are {rings} B ({n} x 2 x {buf}), over {pct}% of the {heap} KiB heap"]
+    return []
 
 
 def topology_source_violations(kconf):
@@ -294,17 +330,47 @@ def _console_sweep(kconf, td, archs, failures):
     return done
 
 
-def _dropped_sweep(kconf, failures):
+# Whether a preset has a defconfig on every ISA. The others are only expanded.
+PRESET_CELLS = {
+    "PRESET_GENERIC": True, "PRESET_ROBOT": True, "PRESET_DESKTOP": True, "PRESET_SERVER": True,
+    "PRESET_MICROVM": True,
+    "PRESET_INDUSTRIAL": False, "PRESET_AUTOMOTIVE": False, "PRESET_FIRMWARE": False, "PRESET_IOT_HMI": False,
+    "PRESET_WEARABLE": False, "PRESET_GATEWAY": False, "PRESET_IA": False,
+}
+
+
+def missing_cells(cells, names, archs):
+    """What PRESET_CELLS asks for and `cells`, a set of (preset, ISA), lacks."""
+    bad = [f"{p} has no decision in PRESET_CELLS" for p in names if p not in PRESET_CELLS]
+    return bad + [f"{p} has no defconfig on {a.removeprefix('CONFIG_ARCH_').lower()}"
+                  for p in names if PRESET_CELLS.get(p) for a in archs if (p, a) not in cells]
+
+
+def _cell_sweep(cells, names, archs, failures):
+    bad = missing_cells(cells, names, archs)
+    if bad:
+        failures.append(("preset cells", bad))
+    gone = ("PRESET_DESKTOP", "CONFIG_ARCH_AARCH64")
+    if missing_cells(cells - {gone}, names, archs) == missing_cells(cells | {gone}, names, archs):
+        failures.append(("preset cells canary", ["the rule did not flag a missing aarch64 desktop cell"]))
+
+
+def _dropped_sweep(kconf, names, archs, failures):
     """No defconfig asks for a symbol the tree refuses (olddefconfig would drop it
-    silently). Returns the number of defconfigs read."""
+    silently). Returns the number of defconfigs read and their (preset, ISA) set."""
+    cells = set()
     defdir = os.path.join(ROOT, "config", "defconfigs")
-    names = sorted(os.listdir(defdir))
-    for fname in names:
+    files = sorted(os.listdir(defdir))
+    for fname in files:
         kconf.load_config(os.path.join(defdir, fname))
+        cells |= {(p, a) for p in names for a in archs
+                  if kconf.syms[p].str_value == "y" and kconf.syms[a.removeprefix("CONFIG_")].str_value == "y"}
         bad = [f"CONFIG_{n}=y is refused (depends on {dep})" for n, dep in kconfig_dropped.dropped(kconf)]
+        bad += [f"CONFIG_{n}=n is refused (n needs {cond})" for n, cond in kconfig_dropped.forced(kconf)]
+        bad += tcp_table_violations(kconf)
         if bad:
             failures.append((f"defconfig {fname}", bad))
-    return len(names)
+    return len(files), cells
 
 
 def presets(kconf):
@@ -324,6 +390,43 @@ def _expand(kconf, path, lines):
     kconf.load_config(path)
 
 
+def _clock_step_sweep(kconf, td, names, archs, failures):
+    """Every preset on every ISA, as a development and as a release build, has the step budget the owner decided, and the
+    canary: the rule flags the robot preset against the general decision. Returns the number of expansions."""
+    cfg = os.path.join(td, "clockstep.config")
+    done = 0
+    for preset in names:
+        for arch in archs:
+            for dev in (False, True):
+                build = "CONFIG_BUILD_TYPE_DEV=y" if dev else "CONFIG_BUILD_TYPE_RELEASE=y"
+                _expand(kconf, cfg, [f"CONFIG_{preset}=y", f"{arch}=y", build])
+                done += 1
+                bad = clock_step_violations(kconf, preset, dev)
+                if bad:
+                    failures.append((f"{preset} on {arch.removeprefix('CONFIG_ARCH_').lower()} ({'dev' if dev else 'release'}) clock step", bad))
+    for arch in archs:
+        _expand(kconf, cfg, ["CONFIG_PRESET_ROBOT=y", f"{arch}=y", "CONFIG_BUILD_TYPE_RELEASE=y"])
+        done += 1
+        if clock_step_violations(kconf, "PRESET_GENERIC", False) == []:
+            failures.append((f"clock step canary on {arch.removeprefix('CONFIG_ARCH_').lower()}",
+                             ["the clock step rule did not flag the robot preset against the general decision"]))
+    return done
+
+
+def _tcp_canary(kconf, td, archs, failures):
+    """A small board with the 128 KiB rings of the larger classes must trip the TCP rule, and with its own default must not."""
+    cfg = os.path.join(td, "tcp.config")
+    for arch in archs:
+        tag = f"tcp canary on {arch.removeprefix('CONFIG_ARCH_').lower()}"
+        base = ["CONFIG_PRESET_FIRMWARE=y", f"{arch}=y"]
+        _expand(kconf, cfg, [*base, "CONFIG_TCP_BUF_SIZE=131072"])
+        if not tcp_table_violations(kconf):
+            failures.append((tag, ["the TCP rule did not flag 4 rings of 128 KiB in a 512 KiB heap"]))
+        _expand(kconf, cfg, base)
+        if tcp_table_violations(kconf):
+            failures.append((tag, [f"the TCP rule flags the firmware default: {tcp_table_violations(kconf)}"]))
+
+
 def _small_board_sweep(kconf, td, names, archs, failures):
     """The small-board rule beyond the presets' own HWCLASS: every preset on every
     ISA with HWCLASS_EMBEDDED forced and the Linux layers asked for, every defconfig that is a small board, and
@@ -334,8 +437,12 @@ def _small_board_sweep(kconf, td, names, archs, failures):
         for arch in archs:
             _expand(kconf, cfg, [f"CONFIG_{preset}=y", f"{arch}=y", "CONFIG_HWCLASS_EMBEDDED=y", *ASKED_LINUX])
             done += 1
-            bad = [] if kconf.syms["HWCLASS_EMBEDDED"].str_value == "y" else ["HWCLASS_EMBEDDED did not stay on"]
-            bad += small_board_violations(kconf)[0]
+            embedded = kconf.syms["HWCLASS_EMBEDDED"].str_value == "y"
+            if preset in EMBEDDED_REFUSED:
+                bad = ["HWCLASS_EMBEDDED stayed on: the profile does not exist on a small board"] if embedded else []
+            else:
+                bad = [] if embedded else ["HWCLASS_EMBEDDED did not stay on"]
+                bad += small_board_violations(kconf)[0]
             if bad:
                 failures.append((f"{preset} on {arch.removeprefix('CONFIG_ARCH_').lower()} forced to HWCLASS_EMBEDDED", bad))
     defdir = os.path.join(ROOT, "config", "defconfigs")
@@ -393,19 +500,23 @@ def main() -> int:
     from kconfiglib import Kconfig
 
     os.chdir(ROOT)
+    os.environ["KCONFIG_WARN_UNDEF"] = "y"
     kconf = Kconfig("Kconfig", warn_to_stderr=False)
     names = presets(kconf)
     if "--list" in sys.argv[1:]:
         print("\n".join(names))
         return 0
     archs = sorted(k2c.ARCH_TO_TARGET)
-    failures = []
+    failures = [("Kconfig tree", [w.splitlines()[0] for w in kconf.warnings])] if kconf.warnings else []
     with tempfile.TemporaryDirectory() as td:
         small_boards = _small_board_sweep(kconf, td, names, archs, failures)
         console_expansions = _console_sweep(kconf, td, archs, failures)
         robot_expansions = _robot_sweep(kconf, td, archs, failures)
         topology_expansions = _topology_sweep(kconf, td, archs, failures)
-        defconfigs = _dropped_sweep(kconf, failures)
+        clock_expansions = _clock_step_sweep(kconf, td, names, archs, failures)
+        defconfigs, cells = _dropped_sweep(kconf, names, archs, failures)
+        _cell_sweep(cells, names, archs, failures)
+        _tcp_canary(kconf, td, archs, failures)
         for preset in names:
             for arch in archs:
                 tag = f"{preset} on {arch.removeprefix('CONFIG_ARCH_').lower()}"
@@ -420,6 +531,11 @@ def main() -> int:
                     bad += small_board_violations(kconf)[0]
                 bad += console_violations(kconf)[0]
                 bad += robot_sink_violations(kconf)[0]
+                bad += tcp_table_violations(kconf)
+                expected = "y" if preset in ("PRESET_ROBOT", "PRESET_INDUSTRIAL", "PRESET_AUTOMOTIVE") else "n"
+                actual = kconf.syms["ENTROPY_UNSEEDED_FAIL_CLOSED"].str_value
+                if actual != expected:
+                    bad.append(f"ENTROPY_UNSEEDED_FAIL_CLOSED is {actual}, expected {expected}")
                 kconf.write_config(cfg)
                 bad += list(kconf.warnings[before:])
                 if kconf.syms[preset].str_value != "y":
@@ -432,6 +548,10 @@ def main() -> int:
                            kconf.syms["QOS_TIMER_TOLERANCE_ROWS_ONLY"].str_value)
                     if got != want:
                         bad.append(f"QOS_TIMER_TOLERANCE / _ROWS_ONLY are {got}, the decision is {want}")
+                want_slack = QOS_SLACK_DEFAULT.get(preset, "0")
+                got_slack = kconf.syms["QOS_SLACK_DEFAULT_US"].str_value
+                if got_slack != want_slack:
+                    bad.append(f"QOS_SLACK_DEFAULT_US is {got_slack}, the decision is {want_slack}")
                 want_bus = HWBUS_POLICY.get(preset)
                 if want_bus is None:
                     bad.append(f"{preset} has no hardware bus policy decision in HWBUS_POLICY")
@@ -440,11 +560,9 @@ def main() -> int:
                           if kconf.syms["HWBUS_AUTOBIND_" + m].str_value == "y"]
                     if on != [want_bus]:
                         bad.append(f"HWBUS_AUTOBIND is {on}, the decision is {want_bus}")
-                # The posture table: SYSCALL_VDSO_ONLY on Hardened and above, off on General.
-                strict = any(kconf.syms[m].str_value == "y" for m in
-                             ("SECURITY_HARDENED", "SECURITY_SEPARATION_STATIC", "SECURITY_CONFIDENTIAL"))
-                if kconf.syms["SYSCALL_VDSO_ONLY"].str_value != ("y" if strict else "n"):
-                    bad.append(f"SYSCALL_VDSO_ONLY is {kconf.syms['SYSCALL_VDSO_ONLY'].str_value} under this posture")
+                want_vdso = "n" if kconf.syms["MICRO"].str_value == "y" else "y"
+                if kconf.syms["SYSCALL_VDSO_ONLY"].str_value != want_vdso:
+                    bad.append(f"SYSCALL_VDSO_ONLY is {kconf.syms['SYSCALL_VDSO_ONLY'].str_value}, a non-micro build wants y")
                 want_use = "USE_" + preset.removeprefix("PRESET_")
                 has_use = want_use in kconf.syms and bool(kconf.syms[want_use].nodes)
                 if has_use and kconf.syms[want_use].str_value != "y":
@@ -471,7 +589,8 @@ def main() -> int:
     print(f"check-presets: ok ({len(names)} presets x {len(archs)} ISAs, "
           f"{small_boards} small-board expansions, {console_expansions} console-program expansions, "
           f"{robot_expansions} robot-sink expansions, {topology_expansions} topology-source expansions, "
-          f"{defconfigs} defconfigs with no refused ask)")
+          f"{clock_expansions} clock-step expansions, "
+          f"{defconfigs} defconfigs with no refused ask, {len(cells)} preset cells)")
     return 0
 
 

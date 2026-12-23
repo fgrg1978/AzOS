@@ -33,6 +33,9 @@ mod sig_tests;
 mod keyset_tests;
 
 #[cfg(test)]
+mod fuzz_entry;
+
+#[cfg(test)]
 mod keystore_tests;
 #[cfg(test)]
 mod hkdf_kat;

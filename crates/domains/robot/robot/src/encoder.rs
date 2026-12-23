@@ -32,29 +32,33 @@ pub fn set_wheel_base_mm(v: u32) {
 
 #[cfg(target_pointer_width = "64")]
 mod inner {
-    use core::sync::atomic::{AtomicI64, Ordering};
+    use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
     static TICKS_L: AtomicI64 = AtomicI64::new(0);
     static TICKS_R: AtomicI64 = AtomicI64::new(0);
+    static LAST_TICK: AtomicU64 = AtomicU64::new(0);
 
-    pub fn encoder_tick(speed_l: i32, speed_r: i32) {
+    /// Integrate one command at timebase counter `at`; the counts are as old as the last call.
+    pub fn encoder_tick(speed_l: i32, speed_r: i32, at: u64) {
         TICKS_L.fetch_add(speed_l as i64, Ordering::Relaxed);
         TICKS_R.fetch_add(speed_r as i64, Ordering::Relaxed);
+        LAST_TICK.store(at, Ordering::Release);
     }
 
     pub fn encoder_read() -> (i64, i64) {
         (TICKS_L.load(Ordering::Relaxed), TICKS_R.load(Ordering::Relaxed))
     }
 
-    /// Reading the counters is the measurement (a quadrature counter is read, not polled for news), so the stamp is the timebase counter right after the two loads.
+    /// The stamp is the last `encoder_tick` (0 = never): the counts are the integral of the command, so a reader sees their real age when the integrator stops.
     pub fn encoder_read_stamped() -> ((i64, i64), u64) {
-        let v = encoder_read();
-        (v, azos_time::now())
+        let at = LAST_TICK.load(Ordering::Acquire);
+        (encoder_read(), at)
     }
 
     pub fn encoder_reset() {
         TICKS_L.store(0, Ordering::Relaxed);
         TICKS_R.store(0, Ordering::Relaxed);
+        LAST_TICK.store(0, Ordering::Release);
     }
 }
 
@@ -63,7 +67,7 @@ pub use inner::{encoder_tick, encoder_read, encoder_read_stamped, encoder_reset}
 
 // RV32 stubs. The encoder is not available (`AtomicI64` is not lock-free).
 #[cfg(target_pointer_width = "32")]
-pub fn encoder_tick(_speed_l: i32, _speed_r: i32) {}
+pub fn encoder_tick(_speed_l: i32, _speed_r: i32, _at: u64) {}
 #[cfg(target_pointer_width = "32")]
 pub fn encoder_read() -> (i64, i64) { (0, 0) }
 #[cfg(target_pointer_width = "32")]

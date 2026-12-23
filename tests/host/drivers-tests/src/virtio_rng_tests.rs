@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Virtio-mmio entropy model, legacy and modern, as QEMU's: the queue is served at the programmed bus addresses and the interrupt is raised.
 
+use azos_dma::order::trace::{count, Barrier};
 use azos_drvkit::fake::FakeMmio;
 use azos_drvkit::{Mmio, Width};
 use azos_virtio_proto::*;
@@ -181,8 +182,10 @@ fn read_once(version: u32) -> (Vec<u8>, Vec<(u64, u32)>) {
     assert_eq!(rng.complete(), None, "nothing in flight");
     rng.request(48).unwrap();
     assert_eq!(rng.request(8), Err(Error::Busy), "one request at a time");
+    let before = count(Barrier::AckMb);
     assert_eq!(rng.ack_interrupt(), VIRTIO_MMIO_INT_VRING, "the used-buffer interrupt");
     assert_eq!(dev.isr.get(), 0, "acknowledged at the device");
+    assert_eq!(count(Barrier::AckMb), before + 1, "ordered before the used ring is read");
     let n = rng.complete().expect("the device used the request");
     let mut out = vec![0u8; n];
     rng.copy_out(&mut out);

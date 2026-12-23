@@ -66,6 +66,8 @@ fn canary_gen_retire_loses_the_slot() {
     let t = wtask(WARRANT_SLOT0);
     one_free_slot(&t);
     crate::cap::canary_gen_retire(true);
+    // A parallel test can still restart its own parked slot.
+    assert!(!std::thread::spawn(crate::cap::gen_retire_armed).join().unwrap());
     let mut refused_at = None;
     for i in 0..CYCLE + 5 {
         match cap_store::grant::<Port>(t.tid, CapPerms::RW, i) {
@@ -114,6 +116,38 @@ fn a_stale_handle_is_refused_across_the_old_limit_and_the_restart() {
     assert_eq!(cap_store::get(t.tid, ch(first_raw), CapPerms::READ), Ok(9), "the documented recurrence");
 }
 
+// Exercise the receiver install used by IPC while every other slot stays occupied.
+#[test]
+fn ipc_slot_recurrence() {
+    let _g = wguard();
+    let (sender, receiver) = (wtask(WARRANT_SLOT0), wtask(WARRANT_SLOT0 + 1));
+    one_free_slot(&receiver);
+    let source = root(&sender, CapPerms::RW_DELEGATE, 7);
+    let since = last_seq();
+    let first = dup(&sender, &receiver, source).unwrap();
+    let start = std::time::Instant::now();
+    let mut previous = first;
+    for _ in 1..CYCLE {
+        close(&receiver, ch(previous));
+        let next = dup(&sender, &receiver, source).unwrap();
+        assert_eq!(next.slot(), first.slot());
+        assert_eq!(next.generation(), previous.generation() + 1);
+        previous = next;
+    }
+    close(&receiver, ch(previous));
+    let repeated = dup(&sender, &receiver, source).unwrap();
+    let elapsed = start.elapsed().as_secs_f64();
+    assert_eq!(repeated, first);
+    let mut restarts = records(Rule::CapSlotRestart, since);
+    restarts.retain(|r| r.subject == key(&receiver));
+    assert_eq!(restarts.len(), 1);
+    assert_eq!(restarts[0].n[..2], [u64::from(first.slot()), 1]);
+    eprintln!(
+        "{} slots, one free: {CYCLE} IPC installs between equal handles, {elapsed:.6} s, {:.0} installs/s, {:.2} restarts/s",
+        crate::cap::MAX_CAPS_PER_TASK, f64::from(CYCLE) / elapsed, 1.0 / elapsed,
+    );
+}
+
 // REQ-001
 #[test]
 fn a_warrant_does_not_revive_across_a_restart() {
@@ -125,7 +159,7 @@ fn a_warrant_does_not_revive_across_a_restart() {
     let copy = dup(&a, &b, parent.raw()).unwrap();
     close(&a, parent);
     assert!(live(&b, copy), "a delete keeps what was derived");
-    assert_ne!(warrant(&b, copy).parent, azos_decision::warrant_ref(key(&a), slot, gen));
+    assert_ne!(warrant(&b, copy).parent, azos_decision::warrant_ref(key(&a), u16::try_from(slot).unwrap(), u16::try_from(gen).unwrap()));
     let mut again = None;
     for i in 0..CYCLE + 1 {
         let c = open(&a, 100 + i);

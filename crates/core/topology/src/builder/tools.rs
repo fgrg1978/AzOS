@@ -4,9 +4,6 @@
 
 use super::*;
 
-/// Frame budget of `POWER.ELF`: a small image with no buffers to speak of.
-pub(super) const POWER_MEM_PAGES: u32 = 32;
-
 /// `POWER.ELF`'s authority: the `power` endpoint, `WRITE` for every operation
 /// and `READ` for `power sched_hz` with no argument, and `READ` of the power
 /// monitor (`sensor.9`) whose samples the battery model is made from, and the
@@ -29,12 +26,12 @@ pub(super) const POWER_CAPS_ALL_BUT_INA: [CapSpec; 3] = [
     CapSpec {
         kind: CapKind::Endpoint,
         perms: if cfg!(feature = "power-cap-canary") { CapPerms::READ } else { CapPerms::RW },
-        target: MaybeStr::from_bytes(b"power"), transfer: false, ops: 0,
+        target: MaybeStr::from_bytes(b"power"), transfer: false, actuator: false, ops: 0,
     },
     CapSpec {
         kind: CapKind::Endpoint,
         perms: CapPerms::READ,
-        target: MaybeStr::from_bytes(b"sensor.9"), transfer: false, ops: 0,
+        target: MaybeStr::from_bytes(b"sensor.9"), transfer: false, actuator: false, ops: 0,
     },
     // The `DevicePower` endpoints of the devices it manages: the calling
     // grant, `EXEC` (control: `set_idle_timeout`, `suspend`, `resume`), which
@@ -44,22 +41,15 @@ pub(super) const POWER_CAPS_ALL_BUT_INA: [CapSpec; 3] = [
     CapSpec {
         kind: CapKind::Endpoint,
         perms: CapPerms::EXEC,
-        target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_PM_GPIO), transfer: false, ops: 0,
+        target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_PM_GPIO), transfer: false, actuator: false, ops: 0,
     },
 ];
 
 pub(super) const POWER_PM_INA: CapSpec = CapSpec {
     kind: CapKind::Endpoint,
     perms: CapPerms::EXEC,
-    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_PM_INA), transfer: false, ops: 0,
+    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_PM_INA), transfer: false, actuator: false, ops: 0,
 };
-
-/// Frame budget of `TRACECTL.ELF`: image, stack, its record batch and the
-/// trace region's mapping (at most `MAX_MEMOBJ_PAGES`, 64 pages, booked to the
-/// region, not here); 64 pages: the aarch64 image (hard-float userspace, a
-/// page-aligned segment per permission) needs 55 at its spawn, and 48, the
-/// `TOOLBOX.ELF` budget it was copied from, refused it.
-pub(super) const TRACECTL_MEM_PAGES: u32 = 64;
 
 /// Live `TRACECTL.ELF` instances: the one reader (`stream`, the rings' only
 /// consumer) and one controller (`start`/`stop`/`info`, which consume
@@ -77,7 +67,7 @@ pub(super) const TRACECTL_CAPS: &[CapSpec] = &[
     CapSpec {
         kind: CapKind::Log,
         perms: CapPerms::RW,
-        target: MaybeStr::from_bytes(b"trace"), transfer: false, ops: 0,
+        target: MaybeStr::from_bytes(b"trace"), transfer: false, actuator: false, ops: 0,
     },
     FAT_RW,
 ];
@@ -89,7 +79,7 @@ pub(super) const TRACECTL_CAPS: &[CapSpec] = &[FAT_RW];
 pub(super) const FAT_RW: CapSpec = CapSpec {
     kind: CapKind::Node,
     perms: CapPerms::RW,
-    target: MaybeStr::from_bytes(FAT_TREE), transfer: false, ops: 0,
+    target: MaybeStr::from_bytes(FAT_TREE), transfer: false, actuator: false, ops: 0,
 };
 
 /// The `/fat` tree, read-only: the own directory of a service that reads
@@ -100,21 +90,8 @@ pub(super) const FAT_RO: CapSpec = CapSpec {
     perms: CapPerms::READ,
     target: MaybeStr::from_bytes(if cfg!(feature = "narrowed-root-canary") { b"/" } else { FAT_TREE }),
     transfer: false,
-    ops: 0,
+    actuator: false, ops: 0,
 };
-
-/// Frame budget of `SH.ELF`: image, stack, page tables and its static
-/// buffers (history, line, environment); it has no heap.
-pub(super) const SH_MEM_PAGES: u32 = 64;
-
-/// Frame budget of `TOOLBOX.ELF`: the image, its stack, its page tables and
-/// the frames `beep` makes for its stream: two queue pages and a 16 KiB arena,
-/// six pages on a 4 KiB granule (the budget grew from 48 by 16: the six and
-/// headroom for a longer period).
-pub(super) const TOOLBOX_MEM_PAGES: u32 = 64;
-
-/// Frame budget of `EXT4D.ELF`: Kconfig `FS_EXT4_RING3_MEM_PAGES`.
-pub(super) const EXT4D_MEM_PAGES: u32 = azos_limits::FS_EXT4_RING3_MEM_PAGES as u32;
 
 /// The ext4 volume's partition (1-based, as a `[volume.NAME]` row spells
 /// it): Kconfig `FS_EXT4_RING3_PARTITION`.
@@ -140,11 +117,6 @@ pub(super) const fn block_part_target(partition: u8) -> &'static [u8] {
     ];
     T[(partition as usize).saturating_sub(1) % 16]
 }
-
-/// Frame budget of `COREUTIL.ELF`: the image (about 14 pages), its stack (4),
-/// its page tables (about 4) and the 16 KiB memory object `sort` and `tail`
-/// work in (4): about 26, so 48 leaves room for a longer image.
-pub(super) const COREUTIL_MEM_PAGES: u32 = 48;
 
 /// Live `COREUTIL.ELF` instances: Kconfig `COREUTIL_INSTANCES`.
 pub(super) const COREUTIL_INSTANCES: u16 = azos_limits::COREUTIL_INSTANCES as u16;
@@ -181,7 +153,7 @@ pub(super) const SH_CAPS_WITH_USB: [CapSpec<'static>; SH_CAPS_BASE.len() + 1] = 
 pub(super) const USB_RW: CapSpec = CapSpec {
     kind: CapKind::Node,
     perms: CapPerms::RW,
-    target: MaybeStr::from_bytes(crate::types::USB_VOLUME_PATH), transfer: false, ops: 0,
+    target: MaybeStr::from_bytes(crate::types::USB_VOLUME_PATH), transfer: false, actuator: false, ops: 0,
 };
 
 /// `a` followed by `b`, as one array of exactly that length.
@@ -271,7 +243,7 @@ pub(super) const TOOLBOX_IMPORTS: &[MaybeStr<'static>] = &[MaybeStr::from_bytes(
 pub(super) const TERM_SERVE: CapSpec = CapSpec {
     kind: CapKind::Endpoint,
     perms: CapPerms::READ,
-    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_TERM), transfer: false, ops: 0,
+    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_TERM), transfer: false, actuator: false, ops: 0,
 };
 
 /// The source of the call right badged with a job's id that `TERMD.ELF` lends
@@ -281,5 +253,5 @@ pub(super) const TERM_SERVE: CapSpec = CapSpec {
 pub(super) const TERM_JOB_SOURCE: CapSpec = CapSpec {
     kind: CapKind::Endpoint,
     perms: CapPerms::WRITE,
-    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_TERM), transfer: true, ops: 0,
+    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_TERM), transfer: true, actuator: false, ops: 0,
 };

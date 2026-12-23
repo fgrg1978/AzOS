@@ -87,8 +87,15 @@ fn scenario() -> Result<(), &'static str> {
     let stray_full = freezer::full_requested();
     freezer::irq_delivered(CALLER);
     let caller_full = freezer::full_requested();
-    freezer::set_full_waker(0);
     freezer::thaw_all();
+    // The next suspend: the interrupt comes before the freeze.
+    freezer::set_full_waker(CALLER);
+    let kept_old = freezer::full_requested();
+    freezer::irq_delivered(CALLER);
+    freezer::freeze();
+    let early_full = freezer::full_requested() && freezer::wake_seen();
+    freezer::thaw_all();
+    freezer::set_full_waker(0);
 
     if t1 <= t0 {
         return Err("the timer row did not run while frozen: its wake did not thaw it");
@@ -107,6 +114,12 @@ fn scenario() -> Result<(), &'static str> {
     }
     if !caller_full {
         return Err("an interrupt on the caller's line did not end the sleep");
+    }
+    if kept_old {
+        return Err("the last suspend's wake ended the next one");
+    }
+    if !early_full {
+        return Err("an interrupt on the caller's line just before the freeze was lost");
     }
     crate::ktest::wait("the other row did not run after the thaw", || counts().1 > o1)?;
     crate::kprintln!("[KTEST] freezer: timer row ran {} time(s) frozen, the other row parked at {}", t1 - t0, o1);

@@ -15,6 +15,9 @@ pub mod scheduler {
         }
         pub fn irq_delivered(_owner: u32) {}
     }
+    pub mod irq_time {
+        pub fn note(_owner: u32) {}
+    }
 }
 
 pub fn current_task_tid() -> u32 {
@@ -141,14 +144,6 @@ pub fn task_priority(_tid: u32) -> Option<u32> {
     None
 }
 
-pub fn boost_ready_task(_tid: u32, _new_prio: u32) {
-    todo!("not reached by any test in this crate")
-}
-
-pub fn restore_ready_task(_tid: u32) {
-    todo!("not reached by any test in this crate")
-}
-
 
 pub fn shim_port_waiter_wakes() -> Vec<(u32, u32)> {
     PORT_WAITER_WAKES.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -224,6 +219,10 @@ pub mod domain {
     pub const NONE: u32 = 0;
     pub const fn index(key: u32) -> usize {
         (key & 0xFFFF) as usize
+    }
+    /// Members of the domain `key`: 0 once another took its index.
+    pub fn live(key: u32) -> u32 {
+        u32::from(key != NONE && super::task_domain(index(key)) == key)
     }
 }
 

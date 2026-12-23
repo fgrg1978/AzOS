@@ -59,15 +59,13 @@ const EFI_ST_SIGNATURE: u64 = 0x5453_5953_2049_4249;
 pub const EFI_RANDOM_SEED_GUID: [u8; 16] =
     [0xbc, 0xe5, 0xe1, 0x1c, 0xeb, 0x7c, 0xf2, 0x42, 0x81, 0xe5, 0x8a, 0xad, 0xf1, 0x80, 0xf5, 0x7b];
 const MAX_CONFIG_TABLES: u64 = 512;
-/// The HHDM always maps the first 4 GiB; a table above it may be unmapped, so it is not read.
-const HHDM_ALWAYS_MAPPED: u64 = 1 << 32;
 
 /// How far below the link address the loader's virtual base may sit. The ELF headers live in front of the first section.
 pub const MAX_HEADERS_BEFORE_IMAGE: u64 = 0x10_0000;
 
 /// Headroom over what QEMU's loader actually returns: a few dozen entries.
 pub const MAX_MMAP: usize = 256;
-pub const MAX_CPUS: usize = 64;
+pub const MAX_CPUS: usize = azos_limits::NR_CPUS;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MmapEntry {
@@ -106,6 +104,19 @@ pub struct SmpInfo {
     pub count: u64,
     /// LAPIC ids for the first `min(count, MAX_CPUS)` CPUs, in the loader's order.
     pub lapic_ids: [u32; MAX_CPUS],
+}
+
+impl SmpInfo {
+    pub const EMPTY: SmpInfo = SmpInfo { bsp_lapic_id: 0, x2apic: false, count: 0, lapic_ids: [0; MAX_CPUS] };
+
+    pub fn listed(&self) -> &[u32] {
+        &self.lapic_ids[..self.count.min(MAX_CPUS as u64) as usize]
+    }
+
+    /// Reported past `MAX_CPUS`: neither read nor listed.
+    pub fn over_limit(&self) -> u64 {
+        self.count.saturating_sub(MAX_CPUS as u64)
+    }
 }
 
 /// Copied out of bootloader memory. Boot later gives that memory back, or reserves it.
@@ -235,6 +246,25 @@ pub fn normalize_pa(addr: u64, hhdm: u64) -> u64 {
     if addr != 0 && hhdm != 0 && addr >= hhdm { addr - hhdm } else { addr }
 }
 
+/// Whether the loader maps a memory-map region of this type into the HHDM. At base revision 3 only these four
+/// types are mapped, and nothing else, not even below 4 GiB. Firmware tables usually sit in the others.
+pub const fn hhdm_maps(kind: u64) -> bool {
+    matches!(kind, MEMMAP_USABLE | MEMMAP_BOOTLOADER_RECLAIMABLE | MEMMAP_EXECUTABLE_AND_MODULES | MEMMAP_FRAMEBUFFER)
+}
+
+/// True when every byte of `[pa, pa + len)` lies in memory-map regions the loader maps into the HHDM.
+/// Regions may be adjacent; the range may span several.
+pub fn hhdm_covers(map: &[MmapEntry], pa: u64, len: u64) -> bool {
+    let Some(end) = pa.checked_add(len) else { return false };
+    let mut at = pa;
+    while at < end {
+        let region = map.iter().find(|e| hhdm_maps(e.kind) && e.base <= at && at - e.base < e.length);
+        let Some(e) = region else { return false };
+        at = e.base + e.length;
+    }
+    true
+}
+
 /// Bootloader-reclaimable, executable-and-modules, and framebuffer stay reserved.
 /// Parked APs are still running in the first two, and the framebuffer is device memory.
 pub fn e820_kind(kind: u64) -> u32 {
@@ -352,9 +382,10 @@ fn parse_framebuffer<M: VirtMem>(m: &M, resp: u64, hhdm: u64, snap: &mut Snapsho
     Ok(())
 }
 
-fn parse_smp<M: VirtMem>(m: &M, resp: u64) -> Result<SmpInfo, Error> {
+/// Writes in place: `lapic_ids` is `NR_CPUS` words.
+fn parse_smp<M: VirtMem>(m: &M, resp: u64, info: &mut SmpInfo) -> Result<(), Error> {
     // smp response: revision at 0, flags (u32) at 8, bsp_lapic_id (u32) at 12, cpu_count at 16,
-    // cpu pointer array at 24. mp_info: processor_id (u32) at 0, lapic_id (u32) at 4. [verify]
+    // cpu pointer array at 24. smp info: processor_id (u32) at 0, lapic_id (u32) at 4.
     let flags = u32_at(m, resp + 8).ok_or(Error::Bad("smp response"))?;
     let bsp = u32_at(m, resp + 12).ok_or(Error::Bad("smp response"))?;
     let count = u64_at(m, resp + 16).ok_or(Error::Bad("smp response"))?;
@@ -362,12 +393,12 @@ fn parse_smp<M: VirtMem>(m: &M, resp: u64) -> Result<SmpInfo, Error> {
     if count == 0 || arr == 0 {
         return Err(Error::Bad("smp cpu count"));
     }
-    let mut info = SmpInfo { bsp_lapic_id: bsp, x2apic: flags & 1 != 0, count, lapic_ids: [0; MAX_CPUS] };
+    (info.bsp_lapic_id, info.x2apic, info.count) = (bsp, flags & 1 != 0, count);
     for i in 0..count.min(MAX_CPUS as u64) {
         let p = u64_at(m, arr + i * 8).filter(|&p| p != 0).ok_or(Error::Bad("smp cpu pointer"))?;
         info.lapic_ids[i as usize] = u32_at(m, p + 4).ok_or(Error::Bad("smp cpu"))?;
     }
-    Ok(info)
+    Ok(())
 }
 
 fn parse_modules<M: VirtMem>(m: &M, resp: u64, hhdm: u64, snap: &mut Snapshot) -> Result<(), Error> {
@@ -394,46 +425,55 @@ fn parse_modules<M: VirtMem>(m: &M, resp: u64, hhdm: u64, snap: &mut Snapshot) -
     Ok(())
 }
 
+/// `len` bytes at physical `pa` through the loader's HHDM, only where the loader maps it.
+fn hhdm_read<'a, M: VirtMem>(m: &'a M, map: &[MmapEntry], hhdm: u64, pa: u64, len: u64) -> Result<&'a [u8], Error> {
+    if !hhdm_covers(map, pa, len) {
+        return Err(Error::Bad("efi table not mapped by the loader"));
+    }
+    let va = hhdm.checked_add(pa).ok_or(Error::Bad("efi table address"))?;
+    m.read(va, len as usize).ok_or(Error::Bad("efi table"))
+}
+
 /// The loader's EFI system table, then its configuration tables, then the Linux random-seed table.
-/// `Ok(None)` when the firmware lists no such table. A table above 4 GiB is not read: the HHDM may not map it.
-fn parse_efi_seed<M: VirtMem>(m: &M, resp: u64, hhdm: u64) -> Result<Option<EfiSeed>, Error> {
+/// `Ok(None)` when the firmware lists no such table. Each range is read only where the loader maps the HHDM
+/// (`hhdm_covers`): firmware tables normally sit in reserved or runtime memory, which it leaves unmapped.
+fn parse_efi_seed<M: VirtMem>(m: &M, map: &[MmapEntry], resp: u64, hhdm: u64) -> Result<Option<EfiSeed>, Error> {
+    let read = |pa: u64, len: u64| hhdm_read(m, map, hhdm, pa, len);
+    let word = |pa: u64| read(pa, 8).map(|b| u64::from_le_bytes(b.try_into().unwrap_or([0; 8])));
     // efi system table response: revision at 0, address at 8
     let st = normalize_pa(u64_at(m, resp + 8).ok_or(Error::Bad("efi system table response"))?, hhdm);
-    if st == 0 || st >= HHDM_ALWAYS_MAPPED {
+    if st == 0 {
         return Err(Error::Bad("efi system table address"));
     }
-    let at = |pa: u64| hhdm.checked_add(pa).ok_or(Error::Bad("efi table address"));
-    let sv = at(st)?;
     // system table: signature at 0, NumberOfTableEntries at 104, ConfigurationTable at 112
-    if u64_at(m, sv) != Some(EFI_ST_SIGNATURE) {
+    if word(st)? != EFI_ST_SIGNATURE {
         return Err(Error::Bad("efi system table signature"));
     }
-    let n = u64_at(m, sv + 104).ok_or(Error::Bad("efi system table"))?;
-    let tables = u64_at(m, sv + 112).ok_or(Error::Bad("efi system table"))?;
-    if n == 0 || n > MAX_CONFIG_TABLES || tables == 0 || tables > HHDM_ALWAYS_MAPPED - n * 24 {
+    let n = word(st + 104)?;
+    let tables = word(st + 112)?;
+    if n == 0 || n > MAX_CONFIG_TABLES || tables == 0 {
         return Ok(None);
     }
     // configuration table entry: GUID at 0, VendorTable at 16, 24 bytes each
-    for i in 0..n {
-        let e = at(tables + i * 24)?;
-        let Some(guid) = m.read(e, 16) else { return Err(Error::Bad("efi configuration table")) };
-        if guid != EFI_RANDOM_SEED_GUID {
+    let entries = read(tables, n * 24).map_err(|_| Error::Bad("efi configuration table"))?;
+    for e in entries.chunks_exact(24) {
+        if e[..16] != EFI_RANDOM_SEED_GUID {
             continue;
         }
-        let vendor = u64_at(m, e + 16).ok_or(Error::Bad("efi configuration table"))?;
-        if vendor == 0 || vendor >= HHDM_ALWAYS_MAPPED - 4 - EFI_SEED_WIPE_MAX as u64 {
+        let vendor = u64::from_le_bytes(e[16..24].try_into().unwrap_or([0; 8]));
+        if vendor == 0 {
             return Err(Error::Bad("efi random seed table address"));
         }
         // linux_efi_random_seed: size (u32) at 0, bits at 4
-        let t = at(vendor)?;
-        let size = u32_at(m, t).ok_or(Error::Bad("efi random seed table"))?.min(EFI_SEED_WIPE_MAX);
+        let head = read(vendor, 4).map_err(|_| Error::Bad("efi random seed table"))?;
+        let size = u32::from_le_bytes(head.try_into().unwrap_or([0; 4])).min(EFI_SEED_WIPE_MAX);
         let take = (size as usize).min(EFI_SEED_MAX);
         if take == 0 {
             return Ok(None);
         }
-        let bits = m.read(t + 4, size as usize).ok_or(Error::Bad("efi random seed table"))?;
+        let all = read(vendor, 4 + size as u64).map_err(|_| Error::Bad("efi random seed table"))?;
         let mut bytes = [0u8; EFI_SEED_MAX];
-        bytes[..take].copy_from_slice(&bits[..take]);
+        bytes[..take].copy_from_slice(&all[4..4 + take]);
         return Ok(Some(EfiSeed { bytes, len: take, bits_phys: vendor + 4, wipe_len: size }));
     }
     Ok(None)
@@ -441,8 +481,9 @@ fn parse_efi_seed<M: VirtMem>(m: &M, resp: u64, hhdm: u64) -> Result<Option<EfiS
 
 /// The memory map, the HHDM, and the kernel address are required. Anything else stays empty when the loader omitted it.
 /// `link_virt` is `_text_start`: `KERNEL_VA_OFFSET` plus the link base from the script.
-pub fn parse<M: VirtMem>(m: &M, r: &Responses, link_virt: u64) -> Result<Snapshot, Error> {
-    let mut snap = Snapshot::EMPTY;
+/// Fills `snap` in place, which is partial on an error: by value it would be copied on the boot stack.
+pub fn parse_into<M: VirtMem>(m: &M, r: &Responses, link_virt: u64, snap: &mut Snapshot) -> Result<(), Error> {
+    *snap = Snapshot::EMPTY;
     snap.loaded_revision = check_base_revision(r.base_revision)?;
 
     if r.hhdm == 0 {
@@ -466,7 +507,7 @@ pub fn parse<M: VirtMem>(m: &M, r: &Responses, link_virt: u64) -> Result<Snapsho
     if r.memmap == 0 {
         return Err(Error::NoMemmap);
     }
-    parse_memmap(m, r.memmap, &mut snap)?;
+    parse_memmap(m, r.memmap, snap)?;
 
     if r.rsdp != 0 {
         // rsdp response: revision at 0, address at 8
@@ -482,30 +523,31 @@ pub fn parse<M: VirtMem>(m: &M, r: &Responses, link_virt: u64) -> Result<Snapsho
     }
     // A bad optional answer is dropped. The reason string is kept for the log.
     if r.framebuffer != 0 {
-        if let Err(Error::Bad(why)) = parse_framebuffer(m, r.framebuffer, snap.hhdm, &mut snap) {
+        if let Err(Error::Bad(why)) = parse_framebuffer(m, r.framebuffer, snap.hhdm, snap) {
             snap.fb = None;
             snap.fb_error = Some(why);
         }
     }
     if r.smp != 0 {
-        match parse_smp(m, r.smp) {
-            Ok(s) => snap.smp = Some(s),
-            Err(Error::Bad(why)) => snap.smp_error = Some(why),
-            Err(_) => {}
+        if let Err(e) = parse_smp(m, r.smp, snap.smp.insert(SmpInfo::EMPTY)) {
+            snap.smp = None;
+            if let Error::Bad(why) = e {
+                snap.smp_error = Some(why);
+            }
         }
     }
     if r.module != 0 {
-        if let Err(Error::Bad(why)) = parse_modules(m, r.module, snap.hhdm, &mut snap) {
+        if let Err(Error::Bad(why)) = parse_modules(m, r.module, snap.hhdm, snap) {
             snap.n_modules = 0;
             snap.module_error = Some(why);
         }
     }
     if r.efi_system_table != 0 {
-        match parse_efi_seed(m, r.efi_system_table, snap.hhdm) {
+        match parse_efi_seed(m, snap.memmap(), r.efi_system_table, snap.hhdm) {
             Ok(seed) => snap.efi_seed = seed,
             Err(Error::Bad(why)) => snap.efi_seed_error = Some(why),
             Err(_) => {}
         }
     }
-    Ok(snap)
+    Ok(())
 }

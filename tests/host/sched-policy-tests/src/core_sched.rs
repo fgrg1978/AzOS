@@ -153,7 +153,7 @@ impl M {
         }
         self.q[cpu] = q;
         for h in 0..self.run.len() {
-            if p.kick & (1 << h) != 0 {
+            if p.kick.test(h) {
                 self.kicks.push((cpu, h));
             }
         }
@@ -195,7 +195,7 @@ impl M {
 fn co_runs_incompatible(m: &M) -> bool {
     for cpu in 0..m.run.len() {
         for other in 0..m.run.len() {
-            if cpu != other && m.smt(cpu) & (1 << other) != 0 {
+            if cpu != other && m.smt(cpu).test(other) {
                 if let (Some(a), Some(b)) = (m.running(cpu), m.running(other)) {
                     if a != b {
                         return true;
@@ -210,8 +210,8 @@ fn co_runs_incompatible(m: &M) -> bool {
 #[test]
 fn the_topology_the_model_uses_pairs_the_threads() {
     let m = M::new(4);
-    assert_eq!(m.smt(0), 0b0011);
-    assert_eq!(m.smt(3), 0b1100);
+    assert_eq!(m.smt(0), Mask::from_low(0b0011));
+    assert_eq!(m.smt(3), Mask::from_low(0b1100));
 }
 
 #[test]
@@ -387,7 +387,7 @@ fn a_fair_task_never_displaces_a_strong_one() {
     // holds no reservation that would keep other Domains off it.
     assert!(m.kicks.is_empty());
     let c = Claim::task(2, false);
-    assert_eq!(m.core.admit(m.smt(1), 1, c, m.now + 1, PATIENCE), Admit::Refuse { kick: 0, drain: false });
+    assert_eq!(m.core.admit(m.smt(1), 1, c, m.now + 1, PATIENCE), Admit::Refuse { kick: Mask::EMPTY, drain: false });
     assert_eq!(m.running(0), Some(1));
     assert!(!co_runs_incompatible(&m));
 }
@@ -485,13 +485,34 @@ fn the_idle_task_claims_nothing_and_never_blocks_a_sibling() {
     drop(m);
 }
 
+/// The core's lock is spun on with interrupts off: lockdep has to know it as a lock no shootdown may be sent under.
+#[test]
+fn lockdep_hears_the_core_lock() {
+    let c = CoreSched::new();
+    let smt = Mask::from_low(0b11);
+    let heard = azos_sync::lockdep::heard(|| {
+        assert!(matches!(c.admit(smt, 0, Claim::task(3, false), 1, 10), Admit::Run { .. }));
+    });
+    assert_eq!(heard, [("raw", "acquire"), ("raw", "release")]);
+}
+
+/// The CPU ceiling of a Domain and its pressure cell, by the same rule.
+#[test]
+fn lockdep_hears_domain_locks() {
+    let pair = [("raw", "acquire"), ("raw", "release")];
+    let pool = crate::domain_cbs::Pool::new();
+    assert_eq!(azos_sync::lockdep::heard(|| pool.set(1, 2)), pair);
+    let cell = crate::psi::Cell::<crate::psi::NoIrq>::new();
+    assert_eq!(azos_sync::lockdep::heard(|| cell.reset()), pair);
+}
+
 #[test]
 fn force_records_the_first_task_of_a_hart() {
     let c = CoreSched::new();
-    let smt = 0b11;
-    assert_eq!(c.force(smt, 0, Claim::task(3, false)), 0);
+    let smt = Mask::from_low(0b11);
+    assert!(c.force(smt, 0, Claim::task(3, false)).is_empty());
     // The sibling now sees it.
-    assert_eq!(c.admit(smt, 1, Claim::task(4, false), 1, 10), Admit::Refuse { kick: 0, drain: false });
+    assert_eq!(c.admit(smt, 1, Claim::task(4, false), 1, 10), Admit::Refuse { kick: Mask::EMPTY, drain: false });
     assert!(matches!(c.admit(smt, 1, Claim::task(3, false), 1, 10), Admit::Run { .. }));
 }
 
@@ -562,7 +583,7 @@ fn two_threads_racing_for_a_core_never_run_both_cookies() {
     use std::sync::Arc;
     let core = Arc::new(CoreSched::new());
     let live = Arc::new([AtomicU32::new(0), AtomicU32::new(0)]);
-    let smt = 0b11;
+    let smt = Mask::from_low(0b11);
     let hs: Vec<_> = (0..2usize)
         .map(|cpu| {
             let (core, live) = (core.clone(), live.clone());

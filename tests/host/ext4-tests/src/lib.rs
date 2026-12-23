@@ -37,10 +37,60 @@ pub struct Spec {
     pub htree: bool,
 }
 
+/// Every geometry and feature set the suite reads.
+pub const SPECS: &[Spec] = &[
+    Spec { name: "ext4-4k-htree", block: 4096, inode: 256, features: EXT4, extended: "", mib: 8, htree: true },
+    Spec { name: "ext4-1k-htree", block: 1024, inode: 256, features: EXT4, extended: "", mib: 8, htree: true },
+    Spec {
+        name: "ext3-htree-1k",
+        block: 1024,
+        inode: 128,
+        features: "has_journal,filetype,sparse_super,large_file,dir_index",
+        extended: "",
+        mib: 8,
+        htree: true,
+    },
+    Spec { name: "ext4-4k", block: 4096, inode: 256, features: EXT4, extended: "", mib: 8, htree: false },
+    Spec { name: "ext4-1k", block: 1024, inode: 256, features: EXT4, extended: "", mib: 8, htree: false },
+    Spec { name: "ext4-2k", block: 2048, inode: 512, features: EXT4, extended: "", mib: 8, htree: false },
+    Spec {
+        name: "ext4-seed",
+        block: 4096,
+        inode: 256,
+        features: "filetype,extent,64bit,flex_bg,sparse_super,dir_index,extra_isize,metadata_csum,metadata_csum_seed",
+        extended: "",
+        mib: 8,
+        htree: false,
+    },
+    Spec {
+        name: "ext4-32bit-nocsum",
+        block: 4096,
+        inode: 256,
+        features: "has_journal,filetype,extent,flex_bg,sparse_super,large_file,dir_index,uninit_bg",
+        extended: "",
+        mib: 8,
+        htree: false,
+    },
+    Spec {
+        name: "ext3-blockmap-1k",
+        block: 1024,
+        inode: 128,
+        features: "has_journal,filetype,sparse_super,large_file,dir_index",
+        extended: "",
+        mib: 8,
+        htree: false,
+    },
+    Spec { name: "ext2-4k", block: 4096, inode: 256, features: "filetype,sparse_super", extended: "", mib: 8, htree: false },
+    Spec { name: "ext2-nofiletype-1k", block: 1024, inode: 128, features: "sparse_super", extended: "", mib: 8, htree: false },
+];
+
 /// The long directory name a slow symlink's target goes through.
 pub fn long_dir() -> String {
     "x".repeat(60)
 }
+
+/// `jail/hello.txt`: a file of the volume root's name and other contents, where a link resolved with `jail` as its root lands.
+pub const JAIL_HELLO: &[u8] = b"jail's own hello\n";
 
 /// Contents of `big.bin`: no two blocks alike.
 pub fn big() -> Vec<u8> {
@@ -72,6 +122,7 @@ pub fn fixture(root: &Path) {
     symlink("deep/a", root.join("dirlink")).unwrap();
     fs::create_dir_all(root.join("jail/sub")).unwrap();
     fs::write(root.join("jail/data.txt"), b"jail data\n").unwrap();
+    fs::write(root.join("jail/hello.txt"), JAIL_HELLO).unwrap();
     symlink("data.txt", root.join("jail/in")).unwrap();
     symlink("../data.txt", root.join("jail/sub/up_in")).unwrap();
     symlink("../hello.txt", root.join("jail/out")).unwrap();
@@ -84,12 +135,37 @@ pub fn fixture(root: &Path) {
     symlink("private", root.join("grant")).unwrap();
     symlink("loop2", root.join("loop1")).unwrap();
     symlink("loop1", root.join("loop2")).unwrap();
+    // `image` gives these two the owners and modes no host user can.
+    fs::create_dir_all(root.join("owners")).unwrap();
+    fs::write(root.join("owners/setid.bin"), b"same bytes\n").unwrap();
+    fs::write(root.join("owners/plain.bin"), b"same bytes\n").unwrap();
 }
 
-/// First directory on PATH with both `mke2fs` and `e2fsck`, else Homebrew's keg (`brew --prefix e2fsprogs`), which is not linked onto PATH.
+/// `owners/setid.bin` is set-id 06755, uid 1234, gid 4321; `owners/plain.bin` is 0644 root's; both have the same times.
+fn set_owners(tools: &Path, dir: &Path, img: &Path) {
+    let files = [("setid.bin", "0106755", "06755", 1234, 4321), ("plain.bin", "0100644", "0644", 0, 0)];
+    let mut cmds = String::new();
+    for (f, mode, _, uid, gid) in files {
+        cmds += &format!("sif /owners/{f} mode {mode}\nsif /owners/{f} uid {uid}\nsif /owners/{f} gid {gid}\n");
+        for t in ["atime", "mtime", "ctime"] {
+            cmds += &format!("sif /owners/{f} {t} @1700000000\n");
+        }
+    }
+    let file = dir.join("owners.debugfs");
+    std::fs::write(&file, cmds).unwrap();
+    let debugfs = Command::new(tools.join("debugfs")).arg("-w").arg("-f").arg(&file).arg(img).output().expect("run debugfs");
+    assert!(debugfs.status.success(), "debugfs: {}", String::from_utf8_lossy(&debugfs.stderr));
+    for (f, _, shown, uid, gid) in files {
+        let out = Command::new(tools.join("debugfs")).arg("-R").arg(format!("stat /owners/{f}")).arg(img).output().expect("run debugfs");
+        let stat = String::from_utf8_lossy(&out.stdout);
+        assert!(stat.contains(&format!("Mode:  {shown} ")) && stat.contains(&format!("User: {uid:5}   Group: {gid:5}")), "{f}: {stat}");
+    }
+}
+
+/// First directory on PATH with `mke2fs`, `e2fsck` and `debugfs`, else Homebrew's keg (`brew --prefix e2fsprogs`), which is not linked onto PATH.
 fn e2fsprogs() -> PathBuf {
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let has = |d: &Path| d.join("mke2fs").is_file() && d.join("e2fsck").is_file();
+    let has = |d: &Path| ["mke2fs", "e2fsck", "debugfs"].iter().all(|t| d.join(t).is_file());
     if let Some(d) = std::env::split_paths(&path).find(|d| has(d)) {
         return d;
     }
@@ -100,7 +176,7 @@ fn e2fsprogs() -> PathBuf {
             return d;
         }
     }
-    panic!("e2fsprogs (mke2fs and e2fsck) is neither on PATH nor a Homebrew keg: these tests make their images with it")
+    panic!("e2fsprogs (mke2fs, e2fsck, debugfs) is neither on PATH nor a Homebrew keg: these tests make their images with it")
 }
 
 pub fn image(dir: &Path, spec: &Spec) -> Vec<u8> {
@@ -132,6 +208,7 @@ pub fn image(dir: &Path, spec: &Spec) -> Vec<u8> {
         .output()
         .expect("run mke2fs");
     assert!(out.status.success(), "mke2fs {}: {}", spec.name, String::from_utf8_lossy(&out.stderr));
+    set_owners(&tools, dir, &img);
     if spec.htree {
         let out = Command::new(tools.join("e2fsck"))
             .env("E2FSPROGS_FAKE_TIME", "1700000000")

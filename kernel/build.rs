@@ -41,6 +41,35 @@ fn main() {
     refuse_test_hooks_outside_dev();
     ram_region(&out);
     kaslr_link();
+    linux_images();
+}
+
+/// The per-ISA Linux objects the kernel embeds; `kernel/src/boot/seams.rs` reads them through `env!`.
+fn linux_images() {
+    println!("cargo:rerun-if-env-changed=AZOS_OUT");
+    let wants = |f: &str| env::var_os(format!("CARGO_FEATURE_{f}")).is_some();
+    let (vdso, runtime) = (wants("PERSONALITY_LINUX"), wants("PERSONALITY_LINUX_RUNTIME"));
+    if !vdso && !runtime {
+        return;
+    }
+    let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let out = env::var("AZOS_OUT").expect("AZOS_OUT");
+    // riscv64 objects sit in `<out>/build/`, the others in `<out>/build/<isa>/`.
+    let dir = match arch.as_str() {
+        "riscv64" => format!("{out}/build"),
+        "aarch64" | "x86_64" => format!("{out}/build/{arch}"),
+        _ => panic!("Kconfig PERSONALITY_LINUX hosts the Linux personality on riscv64, aarch64 and x86_64 only, not {arch}"),
+    };
+    for (on, var, file) in [
+        (vdso, "AZOS_LINUX_VDSO_SO", format!("linux-vdso-{arch}.so")),
+        (runtime, "AZOS_LINUX_RUNTIME_ELF", "linux_rt.elf".to_string()),
+    ] {
+        if on {
+            let path = format!("{dir}/{file}");
+            println!("cargo:rerun-if-changed={path}");
+            println!("cargo:rustc-env={var}={path}");
+        }
+    }
 }
 
 fn track_linker_scripts() {
@@ -51,6 +80,7 @@ fn track_linker_scripts() {
         Ok("x86_64") => &[
             "arch/x86_64/boot/linker-x86_64.ld",
             "arch/x86_64/boot/linker-x86_64-limine.ld",
+            "arch/x86_64/boot/linker-x86_64-efi.ld",
             "arch/x86_64/boot/boot-pa-x86_64.ld",
         ],
         Ok("riscv64") => &[
@@ -70,8 +100,12 @@ fn track_linker_scripts() {
     }
 }
 
-/// A `*-canary` feature or a test hook of `tools/lint/areas/*/compile_time_hooks.tsv` breaks or
-/// bypasses a mechanism on purpose, so a bare-metal build that is not BUILD_TYPE_DEV refuses it.
+/// Features that add a demo grant, a test key or a test scenario without being a canary by name.
+const DEV_ONLY_FEATURES: &[&str] = &["qemu-demo-grants", "qemu-dev-keys", "qemu-dev-scenarios"];
+
+/// A `*-canary` feature, a `DEV_ONLY_FEATURES` one or a test hook of
+/// `tools/lint/areas/*/compile_time_hooks.tsv` breaks or bypasses a mechanism or grants what no
+/// product holds, so a bare-metal build that is not BUILD_TYPE_DEV refuses it.
 fn refuse_test_hooks_outside_dev() {
     let Some(text) = bare_kconfig() else { return };
     if text.lines().any(|l| l.trim() == "CONFIG_BUILD_TYPE_DEV=y") {
@@ -80,7 +114,7 @@ fn refuse_test_hooks_outside_dev() {
     let hooks = compile_time_hooks();
     let mut refused: Vec<String> = env::vars()
         .filter_map(|(k, _)| Some(k.strip_prefix("CARGO_FEATURE_")?.to_lowercase().replace('_', "-")))
-        .filter(|f| f.ends_with("-canary") || hooks.contains(f))
+        .filter(|f| f.ends_with("-canary") || DEV_ONLY_FEATURES.contains(&f.as_str()) || hooks.contains(f))
         .collect();
     if !refused.is_empty() {
         refused.sort();

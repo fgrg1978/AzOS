@@ -78,6 +78,12 @@ pub(crate) fn call(num: u64, a: [u64; 6]) -> (i64, [u64; 7]) {
     call_regs(num, a, false)
 }
 
+/// A register-form call of `cap` with the word `w`: the answer's first word, or the refusal.
+pub(crate) fn call_word(cap: u64, w: u64) -> i64 {
+    let (rc, r) = call(SYS_IPC_CALL, [cap, 0, w, 0, 0, 0]);
+    if rc == 0 { r[1] as i64 } else { rc }
+}
+
 /// Like [`call`], but leaves a resume point when `point` is set.
 fn call_regs(num: u64, a: [u64; 6], point: bool) -> (i64, [u64; 7]) {
     let mut r = Regs([a[0], a[1], a[2], a[3], a[4], a[5], 0], point);
@@ -98,25 +104,25 @@ fn call_regs(num: u64, a: [u64; 6], point: bool) -> (i64, [u64; 7]) {
 }
 
 /// Waits until server `tid` is parked in its accept. Only that state deposits on the fast path these tests count.
-fn until_parked(tid: u32) {
+pub(crate) fn until_parked(tid: u32) {
     crate::ktest::until(|| {
         azos_sched::idx_for_tid(tid)
             .is_some_and(|i| azos_sched::scheduler::ipc_fast_parked(i, tid, azos_sched::WaitReason::FastIpcServer(tid)))
     });
 }
 
-fn my_slot() -> usize {
+pub(crate) fn my_slot() -> usize {
     azos_sched::current_task_slot().map_or(usize::MAX, |(i, _)| i)
 }
 
 /// Returns endpoint `name` as a client handle with WRITE permission.
-fn client_cap(name: &[u8]) -> Option<u64> {
+pub(crate) fn client_cap(name: &[u8]) -> Option<u64> {
     let me = azos_sched::current_task_tid();
-    azos_ipc::endpoint::endpoint_named_cap(me, CapPerms::WRITE, name).map(|c| c.raw().0 as u64)
+    azos_ipc::endpoint::endpoint_named_cap(me, CapPerms::WRITE, name).map(|c| azos_syscall::caps::seal_handle(azos_sched::current_task_tid(), c.raw()))
 }
 
 /// Claims endpoint `name` for this task as the server, with READ permission.
-fn serve(name: &[u8]) -> bool {
+pub(crate) fn serve(name: &[u8]) -> bool {
     let me = azos_sched::current_task_tid();
     azos_ipc::endpoint::endpoint_named_cap(me, CapPerms::READ, name).is_some()
 }
@@ -193,8 +199,7 @@ fn hit_client(n: usize) {
     let c0 = census();
     for k in 0..ROUNDS {
         let w = 0x500 + k;
-        let (rc, _) = call(SYS_IPC_CALL, [cap, 0, w, 0, 0, 0]);
-        if rc == (w + 1) as i64 {
+        if call_word(cap, w) == (w + 1) as i64 {
             s.right.fetch_add(1, Ordering::AcqRel);
         }
     }
@@ -232,6 +237,64 @@ azos_ktest::ktest_late! {
             return Ok(());
         }
         hit_rounds(PARKED).map(|_| ())
+    }
+}
+
+const WORD_EP: &[u8] = b"fp.word";
+/// Answers that read as a kernel status, or as negative, when the status shares their register.
+const WORDS_LIKE_ERRORS: [u64; 4] = [
+    azos_abi::error::Status::PeerDied.to_syscall_ret() as u64,
+    azos_abi::error::Status::Deadline.to_syscall_ret() as u64,
+    u64::MAX,
+    1 << 63,
+];
+static WORD_SRV_TID: AtomicU32 = AtomicU32::new(0);
+static WORD_READY: AtomicBool = AtomicBool::new(false);
+static WORD_DONE: AtomicBool = AtomicBool::new(false);
+static WORD_WRONG: AtomicU32 = AtomicU32::new(0);
+
+/// Echo two calls for each word, one a path.
+fn word_server(_: usize) {
+    if !serve(WORD_EP) {
+        return;
+    }
+    WORD_SRV_TID.store(azos_sched::current_task_tid(), Ordering::Release);
+    WORD_READY.store(true, Ordering::Release);
+    for _ in 0..2 * WORDS_LIKE_ERRORS.len() {
+        let (h, r) = call(SYS_IPC_ACCEPT, [0; 6]);
+        if h < 0 {
+            return;
+        }
+        call(SYS_IPC_REPLY, [h as u64, 0, r[2], r[3], r[4], r[5]]);
+    }
+}
+
+fn word_client(_: usize) {
+    let Some(cap) = client_cap(WORD_EP) else { return };
+    for w in WORDS_LIKE_ERRORS {
+        let args = [cap, 0, w, 2, 3, 4];
+        until_parked(WORD_SRV_TID.load(Ordering::Acquire));
+        let (rc, r) = call(SYS_IPC_CALL, args);
+        let mut out = SyscallOut::new();
+        let slow = azos_syscall::syscall_dispatch_out(
+            SYS_IPC_CALL, args[0], args[1], args[2], args[3], args[4], args[5], 0, 0, &azos_sched::UserRegs::default(), &mut out);
+        if (rc, &r[1..5]) != (0, &args[2..]) || (slow, &out.regs[..4]) != (0, &args[2..]) {
+            WORD_WRONG.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+    WORD_DONE.store(true, Ordering::Release);
+}
+
+azos_ktest::ktest_late! {
+    fn ipc_reply_word_not_status() {
+        azos_sched::task_create_affinity("fp-word-srv", word_server, 0, PRIO, -1);
+        crate::ktest::wait("the server never claimed its endpoint", || WORD_READY.load(Ordering::Acquire))?;
+        azos_sched::task_create_affinity("fp-word-cli", word_client, 0, PRIO, -1);
+        crate::ktest::wait("the calls were not answered", || WORD_DONE.load(Ordering::Acquire))?;
+        if WORD_WRONG.load(Ordering::Acquire) != 0 {
+            return Err("a word the server sent did not come back whole beside a 0 status");
+        }
+        Ok(())
     }
 }
 
@@ -340,8 +403,7 @@ fn q_client(k: usize) {
     let before = fastpath::hits_of(my_slot()).0;
     Q_QUEUED.fetch_add(1, Ordering::AcqRel);
     let w = 0x700 + k as u64;
-    let (rc, _) = call(SYS_IPC_CALL, [cap, 0, w, 0, 0, 0]);
-    if rc == (w + 1) as i64 {
+    if call_word(cap, w) == (w + 1) as i64 {
         Q_RIGHT.fetch_add(1, Ordering::AcqRel);
     }
     Q_CALL_HITS.fetch_add(fastpath::hits_of(my_slot()).0.wrapping_sub(before), Ordering::AcqRel);
@@ -438,7 +500,7 @@ fn rc_server_b(_: usize) {
 
 /// True when both calls to `cap` are answered with the word plus `add`.
 fn rc_calls(cap: u64, base: u64, add: u64) -> bool {
-    (0..2).all(|k| call(SYS_IPC_CALL, [cap, 0, base + k, 0, 0, 0]).0 == (base + k + add) as i64)
+    (0..2).all(|k| call_word(cap, base + k) == (base + k + add) as i64)
 }
 
 /// Runs the client's steps. `Err(k)` is the step that failed.
@@ -446,7 +508,9 @@ fn rc_steps() -> Result<(), usize> {
     use azos_ipc::endpoint::resolve_cache;
     let cap = client_cap(RC_EP).ok_or(1usize)?;
     let me = azos_sched::current_task_tid();
-    let kept = || !resolve_cache::ENABLED || resolve_cache::cached(my_slot()) == Some((me, cap as u32));
+    // The cache keeps the opened handle, not the word this task holds.
+    let held = azos_syscall::caps::open_handle(me, cap).map_err(|_| 1usize)?;
+    let kept = || !resolve_cache::ENABLED || resolve_cache::cached(my_slot()) == Some((me, held.to_word()));
     until_parked(RC_SRV_TID.load(Ordering::Acquire));
     if !rc_calls(cap, 0x900, 1) {
         return Err(2);
@@ -454,7 +518,7 @@ fn rc_steps() -> Result<(), usize> {
     if !kept() {
         return Err(3);
     }
-    if call(SYS_IPC_CALL, [cap, 0, RC_STOP, 0, 0, 0]).0 != RC_STOP as i64 {
+    if call_word(cap, RC_STOP) != RC_STOP as i64 {
         return Err(4);
     }
     // The test body starts B once A is gone.
@@ -465,14 +529,12 @@ fn rc_steps() -> Result<(), usize> {
     if !rc_calls(cap, 0xA00, 2) || !kept() {
         return Err(6);
     }
-    let held: azos_caps::cap::Cap<azos_caps::cap::targets::Endpoint> =
-        azos_caps::cap::Cap::from_raw(azos_abi::cap::CapHandle(cap as u32));
-    azos_caps::cap_store::revoke(me, held);
-    if call(SYS_IPC_CALL, [cap, 0, 0xB00, 0, 0, 0]).0 != -1 {
+    azos_caps::cap_store::revoke(me, azos_caps::cap::Cap::<azos_caps::cap::targets::Endpoint>::from_raw(held));
+    if call_word(cap, 0xB00) != -1 {
         return Err(7);
     }
     let stop = client_cap(RC_EP).ok_or(8usize)?;
-    if call(SYS_IPC_CALL, [stop, 0, RC_STOP, 0, 0, 0]).0 != RC_STOP as i64 {
+    if call_word(stop, RC_STOP) != RC_STOP as i64 {
         return Err(9);
     }
     Ok(())
@@ -488,7 +550,12 @@ azos_ktest::ktest_late! {
         azos_sched::task_create_affinity("rc-srv-a", rc_server_a, 0, PRIO, 0);
         crate::ktest::wait("the first server never claimed its endpoint", || RC_A_READY.load(Ordering::Acquire))?;
         azos_sched::task_create_affinity("rc-cli", rc_client, 0, PRIO, 0);
-        crate::ktest::wait("the first server did not stop", || RC_A_GONE.load(Ordering::Acquire))?;
+        // A client that gave up stops nobody: its step is the verdict.
+        crate::ktest::wait("the first server did not stop",
+            || RC_A_GONE.load(Ordering::Acquire) || RC_DONE.load(Ordering::Acquire))?;
+        if let k @ 1..=4 = RC_FAIL.load(Ordering::Acquire) {
+            return Err(RC_WHY[k]);
+        }
         azos_sched::task_create_affinity("rc-srv-b", rc_server_b, 0, PRIO, 0);
         crate::ktest::wait("the client did not finish its calls", || RC_DONE.load(Ordering::Acquire))?;
         match RC_FAIL.load(Ordering::Acquire) {
@@ -682,11 +749,11 @@ fn rp_client(_: usize) {
     rcall(SYS_IPC_CALL, [cap, 0, 0x600, 0, 0, 0], rp_client_next, 0);
 }
 
-fn rp_client_next(_: usize, rc: i64, _: [u64; 7], at: bool) {
+fn rp_client_next(_: usize, rc: i64, r: [u64; 7], at: bool) {
     if at {
         RP_CLI_AT.fetch_add(1, Ordering::AcqRel);
     }
-    if rc == 0x601 {
+    if rc == 0 && r[1] == 0x601 {
         RP_RIGHT.fetch_add(1, Ordering::AcqRel);
     }
     // The reply woke this task before the server's REPLY_ACCEPT parked it.
@@ -694,7 +761,7 @@ fn rp_client_next(_: usize, rc: i64, _: [u64; 7], at: bool) {
         return;
     }
     let cap = RP_CAP.load(Ordering::Acquire) as u64;
-    if call(SYS_IPC_CALL, [cap, 0, 0x602, 0, 0, 0]).0 == 0x603 {
+    if call_word(cap, 0x602) == 0x603 {
         RP_RIGHT.fetch_add(1, Ordering::AcqRel);
     }
     RP_CLI_DONE.store(true, Ordering::Release);
@@ -853,7 +920,7 @@ fn pk_client(k: usize) {
     if k == DRAIN {
         rcall(SYS_IPC_CALL, [cap, 0, 0x800, 0, 0, 0], pk_back, k);
     } else {
-        p.cli_rc.store(call(SYS_IPC_CALL, [cap, 0, 0x800, 0, 0, 0]).0, Ordering::Release);
+        p.cli_rc.store(call_word(cap, 0x800), Ordering::Release);
     }
     p.cli_done.store(true, Ordering::Release);
 }
@@ -868,7 +935,7 @@ fn pk_ordinary_client(k: usize) {
     let regs = azos_sched::UserRegs::default();
     let mut out = SyscallOut::new();
     let rc = azos_syscall::syscall_dispatch_out(SYS_IPC_CALL, cap, 0, 0x900, 0, 0, 0, 0, 0, &regs, &mut out);
-    p.cli_rc.store(rc, Ordering::Release);
+    p.cli_rc.store(super::ipc_endpoint::answered(rc, &out), Ordering::Release);
 }
 
 /// Starts the pair. For DRAIN the server checks the caller's point, otherwise this waits for the server's point.
@@ -1042,7 +1109,7 @@ fn wb_client(_: usize) {
     };
     until_parked(WB_SRV_TID.load(Ordering::Acquire));
     let before = fastpath::hits_of(my_slot()).0;
-    let (rc, _) = call(SYS_IPC_CALL, [cap, 0, 0x7A, 0, 0, 0]);
+    let rc = call_word(cap, 0x7A);
     WB_CALL_HITS.store(i64::from(fastpath::hits_of(my_slot()).0.wrapping_sub(before)), Ordering::Release);
     WB_RC.store(rc, Ordering::Release);
     // Parked again after its reply: its boost has ended.
@@ -1136,7 +1203,7 @@ fn we_client(_: usize) {
     until_parked(WE_SRV_TID.load(Ordering::Acquire));
     WE_OBJ.set_owner(Some(slot as waitgraph::TaskId));
     let before = fastpath::hits_of(slot).0;
-    let (rc, _) = call(SYS_IPC_CALL, [cap, 0, 0x7C, 0, 0, 0]);
+    let rc = call_word(cap, 0x7C);
     WE_HITS.store(i64::from(fastpath::hits_of(slot).0.wrapping_sub(before)), Ordering::Release);
     WE_OBJ.set_owner(None);
     WE_RC.store(rc, Ordering::Release);

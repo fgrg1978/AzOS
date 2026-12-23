@@ -2,11 +2,15 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # Tools of this area: role, TAB, entry, TAB, state, TAB, why (tools/lint/tools_layout.py).
 build	export_kernel_consts.py	placed	-
+build	gen_abi_tables.py	placed	-
 build	syscall_defs.py	placed	-
+lint	abi_numbers_lint.py	placed	-
 lint	abi_snapshot.py	placed	-
 lint	abi_snapshot.tsv	placed	-
+lint	handle_cast_lint.py	placed	-
 lint	service_edges.baseline	placed	-
 lint	service_hot.baseline	placed	-
 lint	service_hot_lint.py	placed	-
 lint	service_map.baseline	placed	-
 lint	service_map_lint.py	placed	-
+lint	abi_stride_lint.py	placed	-

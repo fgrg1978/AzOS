@@ -126,6 +126,18 @@ impl<S: BlockStore, L: Link, T: Term> Machine<S, L, T> {
         (0..MAX_DEVICES).filter(|&i| self.has_model(i)).map(|i| (window_base(i), WINDOW, i))
     }
 
+    /// Register every window. The devices that have one, for the guest's description; `None` when a window was refused.
+    pub fn register_windows(&self, mut register: impl FnMut(u64, u64, usize) -> bool) -> Option<[Option<Kind>; MAX_DEVICES]> {
+        let mut devices = [None; MAX_DEVICES];
+        for (base, len, i) in self.windows() {
+            if !register(base, len, i) {
+                return None;
+            }
+            devices[i] = self.kinds[i];
+        }
+        Some(devices)
+    }
+
     /// Does device `i` have a model instance behind its row? A blk row whose disk file is missing has none and reads as an empty bus.
     fn has_model(&self, i: usize) -> bool {
         if cfg!(feature = "canary-vmmd-window-without-model") {

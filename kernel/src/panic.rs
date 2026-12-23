@@ -86,7 +86,7 @@ fn capture(hart: usize, tid: u32) -> PanicContext {
         irqs_were_enabled: azos_sync::preempt::irqs_enabled(),
         // Locks nobody else would release: held `Mutex`es, FAT-sector claims (not a mutex, same rule), and claims held across device waits (flight-recorder flush, exec bounce buffer, file-descriptor I/O).
         mutex_held: azos_sync::held::held_by(tid)
-            .saturating_add(azos_fs::fat32::fat32_claims_held_by(tid))
+            .saturating_add(azos_fs::fs_claims_held_by(tid))
             .saturating_add(azos_sync::claim::held_by(tid)),
         already_panicked: azos_common::is_panicked(),
         culprit,
@@ -174,6 +174,15 @@ fn panic(info: &PanicInfo) -> ! {
     // After the hart/task line: rows read a fixed window below the banner.
     if let Some(stop) = stop {
         stop.report();
+    }
+    let mut taint = [0u8; 64];
+    let n = azos_recovery::taint::pmm_bad_free(&mut taint, refused_frees());
+    if let Ok(field) = core::str::from_utf8(&taint[..n]) {
+        if !field.is_empty() {
+            out(" ");
+            out(field);
+            out("\n");
+        }
     }
     // `canary=panic-nested`: a panic here, inside the report.
     #[cfg(feature = "panic-splice-smoke")]
@@ -447,7 +456,7 @@ fn contain(info: &PanicInfo, hart: usize, tid: u32) -> ! {
 /// Append `build_entry`'s line to `/fat/CRASH.LOG`. When `in_pstore` is set, this hart's RAM record is cleared once the write is confirmed.
 /// No heap, and it must not block. If the VFS `FS` lock or the FAT32 locks are held, skip and say so on the UART. Another hart can still take a lock before `vfs_open`, `vfs_write`, and `vfs_close`, which acquire each lock more than once.
 fn write_crash_log(in_pstore: bool) {
-    if !azos_fs::vfs_fs_lock_available() {
+    if !azos_fs::vfs_fs_lock_available(&[azos_fs::CRASH_LOG_PATH, azos_fs::CRASH_LOG_OLD_PATH]) {
         azos_console::uart::puts(
             "[PANIC] FS lock busy — skipping crash log dump to /fat/CRASH.LOG\n");
         return;
@@ -507,59 +516,26 @@ fn entry() -> &'static [u8] {
     unsafe { &(&*(&raw const CRASH_BUF))[..n] }
 }
 
-/// `[t=..] hart=.. task=.. [CONTAINED ]at file:line message\n` into `buf`. Returns the length. No lock, no allocation.
+/// `[t=..] hart=.. task=.. [CONTAINED][ taint=..] at file:line message\n` into `buf`. Returns the length. No lock, no allocation.
 /// Only a contained panic formats a message with arguments: on the reset path other CPUs are parked.
 fn build_entry(buf: &mut [u8; CRASH_ENTRY_MAX], info: &PanicInfo, hart: usize,
                task_name: &str, contained: bool) -> usize {
-    let mut pos = 0usize;
-
-    let ts = azos_time::now();
-    pos += copy_str(buf, pos, b"[t=");
-    pos += copy_u64(buf, pos, ts);
-    pos += copy_str(buf, pos, b"] hart=");
-    pos += copy_usize(buf, pos, hart);
-    pos += copy_str(buf, pos, b" task=");
-    pos += copy_str(buf, pos, task_name.as_bytes());
-    if contained {
-        pos += copy_str(buf, pos, b" CONTAINED");
-    }
-
+    let pos = entry_head(buf, hart, task_name, contained);
     pos + azos_recovery::panicmsg::tail(buf, pos, info.location(), &info.message(), contained)
 }
 
-fn copy_str(buf: &mut [u8], pos: usize, s: &[u8]) -> usize {
-    // Every prefix field must leave room for build_entry's final newline.
-    let n = s.len().min(buf.len().saturating_sub(1).saturating_sub(pos));
-    buf[pos..pos + n].copy_from_slice(&s[..n]);
-    n
+/// The entry up to the location: time, hart, task, and the faults this boot already refused (`PMM_BAD_FREE_HALT` off).
+pub(crate) fn entry_head(buf: &mut [u8], hart: usize, task_name: &str, contained: bool) -> usize {
+    azos_recovery::panicmsg::head(buf, azos_time::now(), hart, task_name, contained, refused_frees())
 }
 
-fn copy_u64(buf: &mut [u8], pos: usize, mut val: u64) -> usize {
-    let mut tmp = [0u8; 20];
-    if val == 0 {
-        return copy_str(buf, pos, b"0");
+/// Frame frees refused this boot, as the crash entry and the console report name them: the count, and the managed-RAM offset of the
+/// last one only where `PMM_BAD_FREE_RECORD_OFFSET` allows it, never the raw address.
+fn refused_frees() -> (usize, Option<u64>) {
+    if cfg!(feature = "crash-report-omits-bad-frees-canary") {
+        return (0, None);
     }
-    let mut i = 20;
-    while val > 0 {
-        i -= 1;
-        tmp[i] = b'0' + (val % 10) as u8;
-        val /= 10;
-    }
-    copy_str(buf, pos, &tmp[i..])
-}
-
-fn copy_usize(buf: &mut [u8], pos: usize, mut val: usize) -> usize {
-    let mut tmp = [0u8; 20];
-    if val == 0 {
-        return copy_str(buf, pos, b"0");
-    }
-    let mut i = 20;
-    while val > 0 {
-        i -= 1;
-        tmp[i] = b'0' + (val % 10) as u8;
-        val /= 10;
-    }
-    copy_str(buf, pos, &tmp[i..])
+    (azos_mm::pmm::bad_frees().0, azos_mm::pmm::last_bad_free_offset())
 }
 
 fn fmt_u32(mut val: u32, buf: &mut [u8; 10]) -> &str {

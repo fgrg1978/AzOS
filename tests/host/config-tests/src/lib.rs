@@ -3,22 +3,23 @@
 //! Host-side tests for `azos_config` (INI parser + runtime
 //! atomic config).
 //!
-//! The config crate keeps its entries in a `static mut` table —
-//! by design, because it's read by the kernel boot path before
-//! the heap exists.  That means our tests share state, so each
-//! one grabs `TEST_LOCK` and calls `cfg_load(b"")` first to start
-//! from a clean table.
+//! The config crate keeps its entries in one lock-guarded static table,
+//! because the kernel boot path reads it before the heap exists.  Our
+//! tests share that table, so each one grabs `TEST_LOCK` and calls
+//! `cfg_load(b"")` first to start from a clean table.
 
 // W2-B5: the authority-checked-load tests live in their own file so they
 // don't collide with concurrent edits to `mod tests` below.
 #[cfg(test)]
 mod signed_tests;
+#[cfg(test)]
+mod sizing_tests;
 
 // `pub(crate)` on the module and on `TEST_LOCK` only (no test body
 // touched) so `signed_tests.rs`'s tests — a separate file, so they don't
 // collide with other edits to this `mod tests` block — can
 // share the SAME lock instead of racing it: this crate's tests all touch
-// one `static mut` table inside `azos_config`, so two files with two
+// one static table inside `azos_config`, so two files with two
 // independent locks would let a `signed_tests` test and a `tests` test run
 // concurrently and corrupt each other's view of that table.
 #[cfg(test)]
@@ -30,7 +31,7 @@ pub(crate) mod tests {
         unpack_ip, MAX_ENTRIES, MAX_KEY, MAX_VAL,
     };
 
-    /// Tests touch a static-mut table inside `azos_config`, so
+    /// Tests share the one table inside `azos_config`, so
     /// they must run serialised.  Each test acquires this lock for
     /// its whole body.
     pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -62,7 +63,7 @@ pub(crate) mod tests {
     fn loads_single_kv_pair() {
         let _g = fresh();
         cfg_load(b"name=value\n").unwrap();
-        assert_eq!(cfg_get(b"name"), Some(b"value".as_slice()));
+        assert_eq!(cfg_get(b"name").as_deref(), Some(b"value".as_slice()));
         assert_eq!(cfg_count(), 1);
     }
 
@@ -70,9 +71,9 @@ pub(crate) mod tests {
     fn loads_multiple_kv_pairs() {
         let _g = fresh();
         cfg_load(b"a=1\nb=2\nc=3\n").unwrap();
-        assert_eq!(cfg_get(b"a"), Some(b"1".as_slice()));
-        assert_eq!(cfg_get(b"b"), Some(b"2".as_slice()));
-        assert_eq!(cfg_get(b"c"), Some(b"3".as_slice()));
+        assert_eq!(cfg_get(b"a").as_deref(), Some(b"1".as_slice()));
+        assert_eq!(cfg_get(b"b").as_deref(), Some(b"2".as_slice()));
+        assert_eq!(cfg_get(b"c").as_deref(), Some(b"3".as_slice()));
         assert_eq!(cfg_count(), 3);
     }
 
@@ -80,7 +81,7 @@ pub(crate) mod tests {
     fn skips_blank_lines() {
         let _g = fresh();
         cfg_load(b"\n\nfoo=bar\n\n").unwrap();
-        assert_eq!(cfg_get(b"foo"), Some(b"bar".as_slice()));
+        assert_eq!(cfg_get(b"foo").as_deref(), Some(b"bar".as_slice()));
         assert_eq!(cfg_count(), 1);
     }
 
@@ -88,7 +89,7 @@ pub(crate) mod tests {
     fn skips_comments() {
         let _g = fresh();
         cfg_load(b"# this is a comment\nkey=val\n# another\n").unwrap();
-        assert_eq!(cfg_get(b"key"), Some(b"val".as_slice()));
+        assert_eq!(cfg_get(b"key").as_deref(), Some(b"val".as_slice()));
         assert_eq!(cfg_count(), 1);
     }
 
@@ -96,15 +97,15 @@ pub(crate) mod tests {
     fn handles_crlf_line_endings() {
         let _g = fresh();
         cfg_load(b"k1=v1\r\nk2=v2\r\n").unwrap();
-        assert_eq!(cfg_get(b"k1"), Some(b"v1".as_slice()));
-        assert_eq!(cfg_get(b"k2"), Some(b"v2".as_slice()));
+        assert_eq!(cfg_get(b"k1").as_deref(), Some(b"v1".as_slice()));
+        assert_eq!(cfg_get(b"k2").as_deref(), Some(b"v2".as_slice()));
     }
 
     #[test]
     fn skips_lines_without_equals() {
         let _g = fresh();
         cfg_load(b"no_equals_here\nkey=val\n").unwrap();
-        assert_eq!(cfg_get(b"key"), Some(b"val".as_slice()));
+        assert_eq!(cfg_get(b"key").as_deref(), Some(b"val".as_slice()));
         assert_eq!(cfg_count(), 1);
     }
 
@@ -112,7 +113,7 @@ pub(crate) mod tests {
     fn skips_lines_with_empty_key() {
         let _g = fresh();
         cfg_load(b"=lonely_value\nkey=val\n").unwrap();
-        assert_eq!(cfg_get(b"key"), Some(b"val".as_slice()));
+        assert_eq!(cfg_get(b"key").as_deref(), Some(b"val".as_slice()));
         assert_eq!(cfg_count(), 1);
     }
 
@@ -126,7 +127,7 @@ pub(crate) mod tests {
         line.extend_from_slice(b"v\n");
         cfg_load(&line).unwrap();
         let key_24 = vec![b'x'; MAX_KEY];
-        assert_eq!(cfg_get(&key_24), Some(b"v".as_slice()),
+        assert_eq!(cfg_get(&key_24).as_deref(), Some(b"v".as_slice()),
             "first MAX_KEY ({}) bytes of key must round-trip", MAX_KEY);
     }
 
@@ -143,7 +144,7 @@ pub(crate) mod tests {
         line.push(b'\n');
         cfg_load(&line).unwrap();
         let want = vec![b'V'; MAX_VAL];
-        assert_eq!(cfg_get(b"k"), Some(want.as_slice()),
+        assert_eq!(cfg_get(b"k").as_deref(), Some(want.as_slice()),
             "a value longer than MAX_VAL ({}) must be cut to exactly MAX_VAL",
             MAX_VAL);
     }
@@ -177,7 +178,7 @@ pub(crate) mod tests {
         line.push(b'\n');
         cfg_load(&line).unwrap();
         let want = vec![b'V'; MAX_VAL];
-        assert_eq!(cfg_get(b"k"), Some(want.as_slice()));
+        assert_eq!(cfg_get(b"k").as_deref(), Some(want.as_slice()));
         assert_eq!(azos_config::cfg_truncated_count(), 0,
             "a value of exactly MAX_VAL is not truncated");
     }
@@ -195,9 +196,9 @@ pub(crate) mod tests {
             "must stop at MAX_ENTRIES (={}), got {}",
             MAX_ENTRIES, cfg_count());
         // First entry kept, post-cap entry dropped.
-        assert_eq!(cfg_get(b"k00"), Some(b"v".as_slice()));
+        assert_eq!(cfg_get(b"k00").as_deref(), Some(b"v".as_slice()));
         let beyond_cap = format!("k{:02}", MAX_ENTRIES);
-        assert_eq!(cfg_get(beyond_cap.as_bytes()), None);
+        assert_eq!(cfg_get(beyond_cap.as_bytes()).as_deref(), None);
         // Dropping is half the contract: the 10 lines that did not fit must
         // be COUNTED, for the same reason a truncated value is. See
         // `a_key_pushed_out_of_the_table_is_reported`.
@@ -223,7 +224,7 @@ pub(crate) mod tests {
         blob.extend_from_slice(b"autorun=/fat/GPIODRV.ELF\n");
         cfg_load(&blob).unwrap();
         // The premise: it really was pushed out.
-        assert_eq!(cfg_get(b"autorun"), None,
+        assert_eq!(cfg_get(b"autorun").as_deref(), None,
             "the table is full, so the last line cannot have been stored");
         // The contract: and boot can say so.
         assert_eq!(azos_config::cfg_dropped_count(), 1,
@@ -252,7 +253,7 @@ pub(crate) mod tests {
         cfg_load(b"key   =  val   \n").unwrap();
         // Leading whitespace in value is NOT trimmed by this impl
         // (only trailing); pin behaviour so we notice if it changes.
-        assert_eq!(cfg_get(b"key"), Some(b"  val".as_slice()));
+        assert_eq!(cfg_get(b"key").as_deref(), Some(b"  val".as_slice()));
     }
 
     // ── Typed getters ──────────────────────────────────────────
@@ -292,7 +293,7 @@ pub(crate) mod tests {
     fn cfg_set_inserts_new_key() {
         let _g = fresh();
         assert!(cfg_set(b"hello", b"world"));
-        assert_eq!(cfg_get(b"hello"), Some(b"world".as_slice()));
+        assert_eq!(cfg_get(b"hello").as_deref(), Some(b"world".as_slice()));
     }
 
     #[test]
@@ -300,8 +301,52 @@ pub(crate) mod tests {
         let _g = fresh();
         cfg_load(b"x=old\n").unwrap();
         assert!(cfg_set(b"x", b"new"));
-        assert_eq!(cfg_get(b"x"), Some(b"new".as_slice()));
+        assert_eq!(cfg_get(b"x").as_deref(), Some(b"new".as_slice()));
         assert_eq!(cfg_count(), 1, "update must not add a row");
+    }
+
+    #[test]
+    fn taken_value_ignores_later_writes() {
+        let _g = fresh();
+        cfg_load(b"x=old\ny=keep\n").unwrap();
+        let held = cfg_get(b"x").unwrap();
+        let (k0, v0) = azos_config::cfg_iter(0).unwrap();
+        assert!(cfg_set(b"x", b"new"));
+        assert_eq!(&*held, b"old", "a copy does not follow a later set");
+        cfg_load(b"x=other\n").unwrap();
+        azos_config::cfg_defaults();
+        assert_eq!((&*k0, &*v0), (b"x".as_slice(), b"old".as_slice()));
+        assert_eq!(&*held, b"old", "nor a load or the defaults");
+    }
+
+    #[test]
+    fn readers_see_no_torn_value() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let _g = fresh();
+        let (a, b) = (vec![b'a'; MAX_VAL], vec![b'b'; MAX_VAL]);
+        assert!(cfg_set(b"k", &a));
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for i in 0..20_000 {
+                    assert!(cfg_set(b"k", if i % 2 == 0 { &b } else { &a }));
+                }
+                stop.store(true, Ordering::Relaxed);
+            });
+            for _ in 0..3 {
+                s.spawn(|| {
+                    while !stop.load(Ordering::Relaxed) {
+                        let gave_up = azos_config::cfg_read_gave_up_count();
+                        let Some(v) = cfg_get(b"k") else {
+                            assert!(azos_config::cfg_read_gave_up_count() > gave_up, "the key stays stored");
+                            continue;
+                        };
+                        assert_eq!(v.len(), MAX_VAL);
+                        assert!(v.iter().all(|&c| c == v[0]), "a value mixed two writes");
+                    }
+                });
+            }
+        });
     }
 
     #[test]
@@ -332,9 +377,9 @@ pub(crate) mod tests {
         // survived.
         let serialised = &buf[..n];
         cfg_load(serialised).unwrap();
-        assert_eq!(cfg_get(b"a"), Some(b"1".as_slice()));
-        assert_eq!(cfg_get(b"b"), Some(b"hello".as_slice()));
-        assert_eq!(cfg_get(b"c"), Some(b"42".as_slice()));
+        assert_eq!(cfg_get(b"a").as_deref(), Some(b"1".as_slice()));
+        assert_eq!(cfg_get(b"b").as_deref(), Some(b"hello".as_slice()));
+        assert_eq!(cfg_get(b"c").as_deref(), Some(b"42".as_slice()));
     }
 
     // ── cfg_apply IP parsing ───────────────────────────────────
@@ -368,6 +413,55 @@ pub(crate) mod tests {
         let after = BEHAVIOR_SERVER_IP.load(Ordering::Acquire);
         assert_eq!(unpack_ip(after), [10, 0, 0, 1],
             "malformed IP must not clobber the previous value");
+    }
+
+    /// A read that gave up says nothing about the key, so what is in force stays; an absent key is the default.
+    #[test]
+    fn a_lost_read_keeps_settings() {
+        use azos_config::*;
+        use std::sync::atomic::Ordering::Acquire;
+        let _g = fresh();
+        let numbers = [
+            (&CFG_ESTOP_GPIO_PIN, "estop_gpio_pin", 255), (&CFG_WATCHDOG_MS, "watchdog_ms", 500),
+            (&CFG_MOTOR_MAX_SPEED, "motor_max_speed", 100), (&CFG_PANIC_REBOOT_DELAY_MS, "panic_reboot_ms", 0),
+            (&CFG_PID_KP, "pid_kp", 1), (&CFG_WHEEL_BASE_MM, "wheel_base_mm", 200),
+            (&BEHAVIOR_SERVER_PORT, "behavior_server_port", 0), (&CFG_OTA_AUTO_RECV_PORT, "ota_auto_recv_port", 0),
+            (&CFG_IMU_OFFSET_AX, "imu_offset_ax", 0),
+        ];
+        let ini: String = numbers.iter().map(|(_, k, _)| format!("{k}={}\n", if *k == "watchdog_ms" { WATCHDOG_MS_FLOOR } else { 7 })).collect();
+        cfg_load(format!("{ini}net_ip=10.0.0.7\nbehavior_l1_enabled=0\n").as_bytes()).unwrap();
+        cfg_apply();
+        cfg_apply_from(|_| Err(ReadGaveUp));
+        for (now, key, _) in numbers {
+            assert_eq!(now.load(Acquire), if key == "watchdog_ms" { WATCHDOG_MS_FLOOR } else { 7 }, "{key}");
+        }
+        assert_eq!(unpack_ip(CFG_NET_IP.load(Acquire)), [10, 0, 0, 7]);
+        assert!(!BEHAVIOR_L1_ENABLED.load(Acquire));
+        cfg_apply_from(|_| Ok(None));
+        for (now, key, default) in numbers {
+            assert_eq!(now.load(Acquire), default, "{key}");
+        }
+        assert!(BEHAVIOR_L1_ENABLED.load(Acquire));
+    }
+
+    /// With DHCP on, the built-in address stands in for the lease, also when CONFIG.INI repeats it, as the one of a built image does. An address somebody chose does not, nor does any without DHCP.
+    ///
+    /// Mutant `built-in-address-given`.
+    #[test]
+    fn built_in_address_stands_in() {
+        use azos_config::*;
+        let _g = fresh();
+        for (ini, stands_in) in [
+            ("dhcp=1\nnet_ip=10.0.2.15\n", true), ("dhcp=1\nnet_ip=10.0.0.7\n", false),
+            ("dhcp=0\nnet_ip=10.0.2.15\n", false), ("dhcp=1\nnet_ip=10.0.2.15\n", true),
+        ] {
+            cfg_load(ini.as_bytes()).unwrap();
+            cfg_apply();
+            assert_eq!(cfg_net_ip_stands_in(), stands_in, "{ini}");
+        }
+        cfg_load(b"").unwrap();
+        cfg_apply();
+        assert!(!cfg_net_ip_stands_in());
     }
 
     // ── Q4.2: CONFIG.INI may only LOWER
@@ -483,7 +577,7 @@ pub(crate) mod tests {
         assert!(matches!(err, CfgError::DuplicateKey { .. }));
         assert_eq!(err.key(), b"autorun", "the error names the repeated key");
         assert_eq!(cfg_count(), 0, "a refused file stores nothing");
-        assert_eq!(cfg_get(b"a"), None, "not even the lines before the repeat");
+        assert_eq!(cfg_get(b"a").as_deref(), None, "not even the lines before the repeat");
     }
 
     /// Same value twice is still a repeat (it is the same mistake), and so is
@@ -514,10 +608,10 @@ pub(crate) mod tests {
         let _g = fresh();
         cfg_load(b"net_ip=1\nnet_ip2=2\nNET_IP=3\nnet=4\n").unwrap();
         assert_eq!(cfg_count(), 4);
-        assert_eq!(cfg_get(b"net_ip"), Some(b"1".as_slice()));
-        assert_eq!(cfg_get(b"net_ip2"), Some(b"2".as_slice()));
-        assert_eq!(cfg_get(b"NET_IP"), Some(b"3".as_slice()));
-        assert_eq!(cfg_get(b"net"), Some(b"4".as_slice()));
+        assert_eq!(cfg_get(b"net_ip").as_deref(), Some(b"1".as_slice()));
+        assert_eq!(cfg_get(b"net_ip2").as_deref(), Some(b"2".as_slice()));
+        assert_eq!(cfg_get(b"NET_IP").as_deref(), Some(b"3".as_slice()));
+        assert_eq!(cfg_get(b"net").as_deref(), Some(b"4".as_slice()));
     }
 
     /// A refused file leaves the running configuration as it was, so a failed
@@ -528,9 +622,9 @@ pub(crate) mod tests {
         cfg_load(b"keep=me\nn=7\n").unwrap();
         assert!(cfg_load(b"keep=other\nkeep=again\nnew=1\n").is_err());
         assert_eq!(cfg_count(), 2);
-        assert_eq!(cfg_get(b"keep"), Some(b"me".as_slice()));
+        assert_eq!(cfg_get(b"keep").as_deref(), Some(b"me".as_slice()));
         assert_eq!(cfg_get_u32(b"n", 0), 7);
-        assert_eq!(cfg_get(b"new"), None);
+        assert_eq!(cfg_get(b"new").as_deref(), None);
     }
 
     /// A repeat among lines that would be dropped past MAX_ENTRIES is still a
@@ -544,5 +638,35 @@ pub(crate) mod tests {
         }
         blob.extend_from_slice(b"late=1\nlate=2\n");
         assert!(cfg_load(&blob).is_err());
+    }
+
+    #[test]
+    fn watchdog_below_floor_is_refused() {
+        let _g = fresh();
+        assert!(!cfg_set(b"watchdog_ms", b"99"));
+        assert!(!cfg_set(b"watchdog_ms", b"x"));
+        assert_eq!(cfg_get(b"watchdog_ms").as_deref(), None);
+        assert!(cfg_set(b"watchdog_ms", b"100"));
+        assert_eq!(cfg_get_u32(b"watchdog_ms", 0), 100);
+    }
+
+    #[test]
+    fn other_keys_have_no_floor() {
+        let _g = fresh();
+        assert!(cfg_set(b"pid_kp", b"0"));
+        assert!(azos_config::cfg_value_admitted(b"pid_kp", b"0"));
+    }
+
+    #[test]
+    fn apply_refuses_low_watchdog() {
+        let _g = fresh();
+        cfg_load(b"watchdog_ms=50\n").unwrap();
+        cfg_apply();
+        assert_eq!(azos_config::CFG_WATCHDOG_MS.load(std::sync::atomic::Ordering::Relaxed), azos_config::WATCHDOG_MS_DEFAULT);
+        assert_eq!(azos_config::cfg_watchdog_refused_ms(), Some(50));
+        cfg_load(b"watchdog_ms=250\n").unwrap();
+        cfg_apply();
+        assert_eq!(azos_config::CFG_WATCHDOG_MS.load(std::sync::atomic::Ordering::Relaxed), 250);
+        assert_eq!(azos_config::cfg_watchdog_refused_ms(), None);
     }
 }

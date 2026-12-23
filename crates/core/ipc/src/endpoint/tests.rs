@@ -24,7 +24,47 @@ fn setup() -> std::sync::MutexGuard<'static, ()> {
         resolve_cache::clear(tid as usize);
     }
     glue::refuse_rebind(None);
+    glue::GRACE.store(0, Ordering::SeqCst);
     g
+}
+
+/// Every slot of a fresh pool holds an endpoint nobody serves.
+fn full_pool() -> Vec<u32> {
+    (0..MAX_ENDPOINTS).map(|i| create_core(UNCLAIMED, Some(format!("full{i}").as_bytes()), false).expect("a fresh pool has room").0).collect()
+}
+
+/// Every slot waits out a grace period of `looks` looks.
+fn pool_in_grace(looks: u64) {
+    glue::GRACE.store(looks, Ordering::SeqCst);
+    for r in full_pool() {
+        destroy_ref(r).expect("live");
+    }
+    assert!((0..MAX_ENDPOINTS).all(slot_held));
+}
+
+/// **A create that finds only slots in their grace period waits for one.** Servers that come and go faster than a grace
+/// period are not told the pool is full, whoever they are.
+#[test]
+fn create_awaits_returning_slot() {
+    let _g = setup();
+    pool_in_grace(3);
+    let made = endpoint_create(SERVER);
+    glue::GRACE.store(0, Ordering::SeqCst);
+    assert!(made.is_some(), "refused with every endpoint destroyed");
+}
+
+/// A grace period that does not end, or a pool of live endpoints, still refuses.
+#[test]
+fn create_awaits_no_live_slot() {
+    let _g = setup();
+    pool_in_grace(u64::MAX);
+    assert!(endpoint_create(SERVER).is_none(), "a slot in its grace period was handed out");
+    __endpoint_reset_for_tests();
+    glue::GRACE.store(1, Ordering::SeqCst);
+    full_pool();
+    let full = endpoint_create(SERVER);
+    glue::GRACE.store(0, Ordering::SeqCst);
+    assert!(full.is_none(), "a pool of live endpoints");
 }
 
 /// Canaries: skip the walk in `CapTable::clear_all` and the count stays 2 after `reset(THIRD)`. Count `RW` as a sender and the first count reads 1.
@@ -125,23 +165,23 @@ fn any_right_calls_a_kernel_hosted_endpoint_and_a_task_hosted_one_needs_write() 
     let _g = setup();
     crate::cap::degraded_set(false);
     let host = kernel_endpoint_cap(CLIENT, CapPerms::READ, 3, 5).unwrap();
-    let d = endpoint_resolve(CLIENT, host.raw().as_raw()).expect("READ alone calls it");
+    let d = endpoint_resolve(CLIENT, host.raw().to_word()).expect("READ alone calls it");
     assert_eq!(host_key(d.owner), Some(3));
     let ex = kernel_endpoint_cap(CLIENT, CapPerms::EXEC, 3, 6).unwrap();
-    assert!(endpoint_resolve(CLIENT, ex.raw().as_raw()).is_ok(), "EXEC alone calls it");
+    assert!(endpoint_resolve(CLIENT, ex.raw().to_word()).is_ok(), "EXEC alone calls it");
     let none = kernel_endpoint_cap(CLIENT, CapPerms::NONE, 3, 7).unwrap();
-    assert!(endpoint_resolve(CLIENT, none.raw().as_raw()).is_err(), "no right, no call");
+    assert!(endpoint_resolve(CLIENT, none.raw().to_word()).is_err(), "no right, no call");
 
     let rw = kernel_endpoint_cap(CLIENT, CapPerms::RW, 3, 8).unwrap();
     crate::cap::degraded_set(true);
-    let contained = endpoint_resolve(CLIENT, rw.raw().as_raw());
+    let contained = endpoint_resolve(CLIENT, rw.raw().to_word());
     crate::cap::degraded_set(false);
     assert_eq!(host_key(contained.expect("containment does not stop the call").owner), Some(3));
 
     let r = endpoint_create(SERVER).unwrap();
     let ro = objref::grant_packed::<crate::cap::targets::Endpoint>(CLIENT, CapPerms::READ, r).unwrap();
     assert_eq!(
-        endpoint_resolve(CLIENT, ro.raw().as_raw()),
+        endpoint_resolve(CLIENT, ro.raw().to_word()),
         Err(EndpointCapError::Cap(CapError::MissingPerms)),
     );
 }
@@ -189,7 +229,7 @@ fn a_badge_cannot_be_minted_on_a_kernel_hosted_endpoint() {
 /// Canary: drop the principal test in `mint_badged_issued` and the agent row mints, red.
 #[test]
 fn only_a_user_principal_issues_a_declassify_warrant() {
-    use crate::cap::{caveat, Caveats};
+    use crate::cap::{caveat, Caveats, Stamp};
     use azos_abi::ipc_msg::{LABEL_AGENT, LABEL_SERVICE, LABEL_USER};
     let _g = setup();
     if !crate::cap::SLOT_EXT {
@@ -198,7 +238,7 @@ fn only_a_user_principal_issues_a_declassify_warrant() {
     let r = endpoint_create(SERVER).unwrap();
     let own = objref::grant_packed::<crate::cap::targets::Endpoint>(CLIENT, CapPerms::RW_DELEGATE, r).unwrap();
     let none = Caveats::NONE;
-    let ask = |who: u32| mint_badged_issued(who, own.raw(), 9, CapPerms::READ, 0, &none, LABEL_AGENT);
+    let ask = |who: u32| mint_badged_issued(who, own.raw(), 9, CapPerms::READ, 0, &none, Stamp { declassify: LABEL_AGENT, ..Stamp::NONE });
     let held = |h: azos_abi::cap::CapHandle| {
         crate::cap_store::with_table(CLIENT, |t| t.warrant_of(h).map(|w| w.caveats.as_slice().to_vec())).flatten()
     };
@@ -212,14 +252,14 @@ fn only_a_user_principal_issues_a_declassify_warrant() {
 
     assert!(label::set_principal(CLIENT, USER_KIND));
     assert_eq!(
-        mint_badged_issued(CLIENT, own.raw(), 9, CapPerms::READ, 0, &none, 1 << 5),
+        mint_badged_issued(CLIENT, own.raw(), 9, CapPerms::READ, 0, &none, Stamp { declassify: 1 << 5, ..Stamp::NONE }),
         Err(CapError::MissingPerms),
         "a bit that is no kind"
     );
     let w = ask(CLIENT).expect("a user principal issues");
     let list = held(w).unwrap();
     assert_eq!(list.last().map(|c| (c.kind, c.arg)), Some((caveat::DECLASSIFY, LABEL_AGENT as u64)));
-    let plain = mint_badged_issued(CLIENT, own.raw(), 10, CapPerms::READ, 0, &none, 0).unwrap();
+    let plain = mint_badged_issued(CLIENT, own.raw(), 10, CapPerms::READ, 0, &none, Stamp::NONE).unwrap();
     assert!(held(plain).unwrap().iter().all(|c| c.kind != caveat::DECLASSIFY));
 
     let t = crate::cap_store::with_table(CLIENT, |t| {
@@ -361,6 +401,22 @@ fn the_per_task_quota_refuses_the_next_one_and_leaves_room_for_another_task() {
 }
 
 #[test]
+fn threads_share_endpoint_quota() {
+    let _g = setup();
+    azos_sched::shim_join_domain(THIRD, SERVER);
+    let granted = (0..MAX_ENDPOINTS_PER_TASK).all(|i| endpoint_create(if i % 2 == 0 { SERVER } else { THIRD }).is_some());
+    let refused = [SERVER, THIRD].map(|tid| endpoint_create(tid).is_none());
+    let other = endpoint_create(CLIENT).is_some();
+    endpoint_release_all(THIRD);
+    let returned = endpoint_create(SERVER).is_some();
+    azos_sched::shim_join_domain(THIRD, 0);
+    assert!(granted, "the Domain's own slots");
+    assert_eq!(refused, [true, true], "a second thread brings no quota of its own");
+    assert!(other, "another Domain keeps its own");
+    assert!(returned, "a dead thread's endpoints leave the Domain's count");
+}
+
+#[test]
 fn release_all_frees_only_the_dying_tasks_endpoints() {
     let _g = setup();
     let mine = endpoint_create(SERVER).unwrap();
@@ -440,13 +496,13 @@ fn a_holder_reaches_the_server_and_a_task_with_no_capability_reaches_nothing() {
     let client_ep = endpoint_named_cap(CLIENT, CapPerms::WRITE, b"chat").unwrap();
 
     assert_eq!(
-        endpoint_dest_for(CLIENT, client_ep.raw().as_raw()),
+        endpoint_dest_for(CLIENT, client_ep.raw().to_word()),
         Ok(SERVER),
         "a WRITE holder could not reach the server",
     );
     crate::cap_store::reset(THIRD);
     assert_eq!(
-        endpoint_dest_for(THIRD, client_ep.raw().as_raw()),
+        endpoint_dest_for(THIRD, client_ep.raw().to_word()),
         Err(EndpointCapError::Cap(CapError::Stale)),
         "a task holding nothing reached the server by reusing a handle value",
     );
@@ -458,7 +514,7 @@ fn read_alone_does_not_authorise_a_call() {
     let _g = setup();
     let ep = endpoint_named_cap(SERVER, CapPerms::READ, b"chat").unwrap();
     assert_eq!(
-        endpoint_dest_for(SERVER, ep.raw().as_raw()),
+        endpoint_dest_for(SERVER, ep.raw().to_word()),
         Err(EndpointCapError::Cap(CapError::MissingPerms)),
         "a READ-only capability authorised a call",
     );
@@ -469,12 +525,12 @@ fn a_call_to_an_unserved_endpoint_reaches_nobody() {
     let _g = setup();
     let ep = endpoint_named_cap(CLIENT, CapPerms::WRITE, b"chat").unwrap();
     assert_eq!(
-        endpoint_dest_for(CLIENT, ep.raw().as_raw()),
+        endpoint_dest_for(CLIENT, ep.raw().to_word()),
         Err(EndpointCapError::Unserved),
         "unserved endpoint answered",
     );
     assert!(endpoint_named_cap(SERVER, CapPerms::READ, b"chat").is_some());
-    assert_eq!(endpoint_dest_for(CLIENT, ep.raw().as_raw()), Ok(SERVER));
+    assert_eq!(endpoint_dest_for(CLIENT, ep.raw().to_word()), Ok(SERVER));
 }
 
 #[test]
@@ -482,18 +538,18 @@ fn a_clients_capability_stops_resolving_when_its_server_exits() {
     let _g = setup();
     assert!(endpoint_named_cap(SERVER, CapPerms::READ, b"chat").is_some());
     let ep = endpoint_named_cap(CLIENT, CapPerms::WRITE, b"chat").unwrap();
-    assert_eq!(endpoint_dest_for(CLIENT, ep.raw().as_raw()), Ok(SERVER));
+    assert_eq!(endpoint_dest_for(CLIENT, ep.raw().to_word()), Ok(SERVER));
 
     endpoint_release_all(SERVER);
 
     assert_eq!(
-        endpoint_dest_for(CLIENT, ep.raw().as_raw()),
+        endpoint_dest_for(CLIENT, ep.raw().to_word()),
         Err(EndpointCapError::Cap(CapError::Stale)),
         "the capability still resolved after its server died",
     );
     assert!(endpoint_named_cap(THIRD, CapPerms::READ, b"other").is_some());
     assert_eq!(
-        endpoint_dest_for(CLIENT, ep.raw().as_raw()),
+        endpoint_dest_for(CLIENT, ep.raw().to_word()),
         Err(EndpointCapError::Cap(CapError::Stale)),
         "the dead capability followed its slot to the next service",
     );
@@ -506,19 +562,19 @@ fn a_supervised_servers_named_endpoint_survives_it_for_the_successor() {
     assert!(endpoint_named_cap(SERVER, CapPerms::READ, b"svc").is_some());
     let ep = endpoint_named_cap(CLIENT, CapPerms::WRITE, b"svc").unwrap();
     let anon = endpoint_create(SERVER).unwrap();
-    assert_eq!(endpoint_dest_for(CLIENT, ep.raw().as_raw()), Ok(SERVER));
+    assert_eq!(endpoint_dest_for(CLIENT, ep.raw().to_word()), Ok(SERVER));
 
     assert_eq!(endpoint_orphan_all(SERVER), 1, "the named endpoint was not kept");
 
     assert_eq!(
-        endpoint_dest_for(CLIENT, ep.raw().as_raw()),
+        endpoint_dest_for(CLIENT, ep.raw().to_word()),
         Err(EndpointCapError::Unserved),
         "the client's capability did not survive its server",
     );
     assert_eq!(endpoint_owner_ref(anon), Err(EndpointCapError::Cap(CapError::Stale)),
         "an anonymous endpoint outlived its server");
     assert!(endpoint_named_cap(HEIR, CapPerms::READ, b"svc").is_some());
-    assert_eq!(endpoint_dest_for(CLIENT, ep.raw().as_raw()), Ok(HEIR));
+    assert_eq!(endpoint_dest_for(CLIENT, ep.raw().to_word()), Ok(HEIR));
     assert!(endpoint_named_cap(THIRD, CapPerms::READ, b"svc").is_none(), "a second server");
     crate::cap_store::reset(HEIR);
 }
@@ -552,7 +608,7 @@ fn closed_handle_refuses_badge_lookup() {
     if !crate::cap::SLOT_EXT { return; }
     endpoint_named_cap(SERVER, CapPerms::READ, b"svc").unwrap();
     let cap = endpoint_named_cap_badged(CLIENT, CapPerms::WRITE, b"svc", 7).unwrap();
-    assert_eq!(endpoint_resolve(CLIENT, cap.raw().0).unwrap().owner, SERVER);
+    assert_eq!(endpoint_resolve(CLIENT, cap.raw().to_word()).unwrap().owner, SERVER);
     assert_eq!(label::call_metadata(CLIENT, cap.raw(), 0), Some((7, 0)));
     crate::cap_store::revoke(CLIENT, cap);
     endpoint_named_cap(CLIENT, CapPerms::WRITE, b"svc").unwrap();
@@ -571,8 +627,8 @@ fn resolved_dest_carries_badge() {
         return;
     }
     endpoint_named_cap(SERVER, CapPerms::READ, b"svc").unwrap();
-    let badged = endpoint_named_cap_badged(CLIENT, CapPerms::WRITE, b"svc", 7).unwrap().raw().as_raw();
-    let plain = endpoint_named_cap(THIRD, CapPerms::WRITE, b"svc").unwrap().raw().as_raw();
+    let badged = endpoint_named_cap_badged(CLIENT, CapPerms::WRITE, b"svc", 7).unwrap().raw().to_word();
+    let plain = endpoint_named_cap(THIRD, CapPerms::WRITE, b"svc").unwrap().raw().to_word();
     assert_eq!(endpoint_resolve(CLIENT, badged).map(|d| d.badge), Ok(7));
     assert_eq!(endpoint_resolve(THIRD, plain).map(|d| d.badge), Ok(0));
     if !resolve_cache::ENABLED {
@@ -600,7 +656,7 @@ fn a_calls_quota_is_taken_by_the_caller_after_the_resolve() {
     })
     .unwrap()
     .unwrap()
-    .as_raw();
+    .to_word();
     for _ in 0..5 {
         assert_eq!(endpoint_resolve(CLIENT, raw).map(|d| d.charge), Ok(raw), "the call owes its use");
     }
@@ -612,11 +668,50 @@ fn a_calls_quota_is_taken_by_the_caller_after_the_resolve() {
     assert_eq!(charge_dest(CLIENT, &d), Ok(()));
     assert_eq!(charge_dest(CLIENT, &d), Ok(()));
     assert_eq!(charge_dest(CLIENT, &d), Err(crate::cap::CapError::Revoked), "two uses were all there was");
-    assert_eq!(endpoint_resolve(CLIENT, plain.as_raw()).map(|d| d.charge), Ok(0), "no quota, nothing owed");
+    assert_eq!(endpoint_resolve(CLIENT, plain.to_word()).map(|d| d.charge), Ok(0), "no quota, nothing owed");
+}
+
+fn quota_dest(uses: u64) -> Dest {
+    use crate::cap::{caveat, CapExt, Caveat, Caveats, Warrant};
+    assert!(endpoint_named_cap(SERVER, CapPerms::READ, b"svc").is_some());
+    let plain = endpoint_named_cap(CLIENT, CapPerms::WRITE, b"svc").unwrap().raw();
+    let res = crate::cap_store::with_table(CLIENT, |t| t.peek_raw(plain).unwrap().2).unwrap();
+    let caveats = Caveats::NONE.with(Caveat::new(caveat::QUOTA, uses)).unwrap();
+    let raw = crate::cap_store::with_table(CLIENT, |t| {
+        t.grant_warranted(crate::cap::ty::ENDPOINT, CapPerms::WRITE, res, CapExt::NONE, Warrant { caveats, ..Warrant::ROOT })
+    })
+    .unwrap()
+    .unwrap()
+    .to_word();
+    endpoint_resolve(CLIENT, raw).unwrap()
+}
+
+/// The refund every call entry (`fastcall::call`, `call_v2_msg`) goes through. Canaries: no refund and the second charge of the loop fails; a second refund and the third charge after it succeeds.
+#[test]
+fn refused_call_returns_quota_once() {
+    let _g = setup();
+    let d = quota_dest(2);
+    for _ in 0..4 {
+        assert_eq!(charge_dest(CLIENT, &d), Ok(()));
+        assert_eq!(refund_if_refused::<(), ()>(CLIENT, &d, Err(())), Err(()));
+    }
+    assert_eq!(charge_dest(CLIENT, &d), Ok(()));
+    assert_eq!(charge_dest(CLIENT, &d), Ok(()));
+    assert_eq!(charge_dest(CLIENT, &d), Err(crate::cap::CapError::Revoked), "the refunds gave back more than the uses taken");
+}
+
+#[test]
+fn made_call_keeps_quota_charge() {
+    let _g = setup();
+    let d = quota_dest(2);
+    assert_eq!(charge_dest(CLIENT, &d), Ok(()));
+    assert_eq!(refund_if_refused::<u64, ()>(CLIENT, &d, Ok(7)), Ok(7));
+    assert_eq!(charge_dest(CLIENT, &d), Ok(()));
+    assert_eq!(charge_dest(CLIENT, &d), Err(crate::cap::CapError::Revoked), "an accepted call was refunded");
 }
 
 // `azos_syscall` is not compiled here. Hit, else the full resolution and a fill. Slot is the TID, as `setup` binds them.
-fn resolve(tid: u32, raw: u32) -> Result<Dest, EndpointCapError> {
+fn resolve(tid: u32, raw: azos_abi::cap::HandleWord) -> Result<Dest, EndpointCapError> {
     if let Some(d) = resolve_cache::hit(tid as usize, tid, raw) {
         return Ok(d);
     }
@@ -625,9 +720,9 @@ fn resolve(tid: u32, raw: u32) -> Result<Dest, EndpointCapError> {
     Ok(d)
 }
 
-fn cached_client() -> u32 {
+fn cached_client() -> azos_abi::cap::HandleWord {
     assert!(endpoint_named_cap(SERVER, CapPerms::READ, b"svc").is_some());
-    let raw = endpoint_named_cap(CLIENT, CapPerms::WRITE, b"svc").unwrap().raw().as_raw();
+    let raw = endpoint_named_cap(CLIENT, CapPerms::WRITE, b"svc").unwrap().raw().to_word();
     assert_eq!(resolve(CLIENT, raw).map(|d| d.owner), Ok(SERVER));
     raw
 }
@@ -657,9 +752,9 @@ fn a_descendant_of_a_revoked_capability_misses_before_the_sweep() {
     assert!(endpoint_named_cap(SERVER, CapPerms::READ, b"svc").is_some());
     let root = endpoint_named_cap(CLIENT, CapPerms::WRITE.union(CapPerms::DELEGATE), b"svc").unwrap().raw();
     let x = crate::cap_store::CapXfer::new(root, true);
-    let mut out = [azos_abi::cap::CapHandle::from_raw(0); 1];
+    let mut out = [azos_abi::cap::CAP_NULL; 1];
     crate::cap_store::move_caps(CLIENT, THIRD, &[x], true, &mut out).expect("derive");
-    let child = out[0].as_raw();
+    let child = out[0].to_word();
     assert_eq!(resolve(THIRD, child).map(|d| d.owner), Ok(SERVER));
     assert!(resolve_cache::hit(THIRD as usize, THIRD, child).is_some(), "precondition: a hit");
 
@@ -677,13 +772,13 @@ fn a_descendant_of_a_revoked_capability_misses_before_the_sweep() {
 }
 
 // Sweep and confirm whatever earlier tests left in flight.
-fn derived_and_settled() -> (azos_abi::cap::CapHandle, u32) {
+fn derived_and_settled() -> (azos_abi::cap::CapHandle, azos_abi::cap::HandleWord) {
     assert!(endpoint_named_cap(SERVER, CapPerms::READ, b"svc").is_some());
     let root = endpoint_named_cap(CLIENT, CapPerms::WRITE.union(CapPerms::DELEGATE), b"svc").unwrap().raw();
     let x = crate::cap_store::CapXfer::new(root, true);
-    let mut out = [azos_abi::cap::CapHandle::from_raw(0); 1];
+    let mut out = [azos_abi::cap::CAP_NULL; 1];
     crate::cap_store::move_caps(CLIENT, THIRD, &[x], true, &mut out).expect("derive");
-    let child = out[0].as_raw();
+    let child = out[0].to_word();
     assert_eq!(resolve(THIRD, child).map(|d| d.owner), Ok(SERVER));
     crate::cap::sweep_owed();
     crate::cap_store::sweep();
@@ -722,7 +817,7 @@ fn a_lock_free_resolve_refuses_a_slot_swept_between_its_test_and_its_word_load()
     let _g = setup();
     let (root, child) = derived_and_settled();
     let cap: crate::cap::Cap<crate::cap::targets::Endpoint> =
-        crate::cap::Cap::from_raw(azos_abi::cap::CapHandle(child));
+        crate::cap::Cap::from_raw(azos_abi::cap::CapHandle::from_word(child).unwrap_or(azos_abi::cap::CAP_NULL));
     assert!(crate::cap_store::read_table(THIRD, |t| t.get(cap, CapPerms::WRITE)).unwrap().is_ok(), "precondition");
     revoke_and_sweep_between_the_loads(root);
     let got = crate::cap_store::read_table(THIRD, |t| t.get(cap, CapPerms::WRITE)).unwrap();
@@ -739,11 +834,11 @@ fn a_revoked_capability_misses_after_a_hit() {
     let _g = setup();
     let raw = cached_client();
     let cap: crate::cap::Cap<crate::cap::targets::Endpoint> =
-        crate::cap::Cap::from_raw(azos_abi::cap::CapHandle(raw));
+        crate::cap::Cap::from_raw(azos_abi::cap::CapHandle::from_word(raw).unwrap_or(azos_abi::cap::CAP_NULL));
     crate::cap_store::revoke(CLIENT, cap);
     assert_eq!(resolve_cache::hit(CLIENT as usize, CLIENT, raw), None, "a revoked capability hit");
     assert_eq!(resolve(CLIENT, raw), Err(EndpointCapError::Cap(CapError::Stale)));
-    let again = endpoint_named_cap(CLIENT, CapPerms::WRITE, b"svc").unwrap().raw().as_raw();
+    let again = endpoint_named_cap(CLIENT, CapPerms::WRITE, b"svc").unwrap().raw().to_word();
     assert_ne!(again, raw, "precondition: a new generation");
     assert_eq!(resolve_cache::hit(CLIENT as usize, CLIENT, raw), None, "the old handle hit after a re-grant");
     assert_eq!(resolve(CLIENT, again).map(|d| d.owner), Ok(SERVER));
@@ -776,7 +871,7 @@ fn a_rebind_changes_the_owner_and_keeps_the_endpoint() {
     let _g = setup();
     assert!(endpoint_named_cap(SERVER, CapPerms::READ, b"svc").is_some());
     let ep = endpoint_named_cap(CLIENT, CapPerms::WRITE, b"svc").unwrap();
-    let raw = ep.raw().as_raw();
+    let raw = ep.raw().to_word();
     let r = endpoint_ref_by_name(b"svc").unwrap();
     let anon = endpoint_create(SERVER).unwrap();
     assert!(endpoint_named_cap(THIRD, CapPerms::READ, b"svc").is_none());
@@ -896,12 +991,12 @@ fn a_server_giving_up_one_endpoint_ends_its_calls_peer_died() {
     let slot = LAYOUT.idx(named) as usize;
     assert_eq!(glue::drained(), vec![(slot, PEER_DIED, SERVER)]);
     assert_eq!(endpoint_owner_ref(named), Ok(UNCLAIMED));
-    assert_eq!(endpoint_dest_for(CLIENT, client.raw().as_raw()), Err(EndpointCapError::Unserved));
+    assert_eq!(endpoint_dest_for(CLIENT, client.raw().to_word()), Err(EndpointCapError::Unserved));
     assert_eq!(endpoint_owner_ref(anon), Ok(SERVER));
     assert_eq!(endpoint_owner_ref(other), Ok(SERVER));
     assert!(!endpoint_orphan_ref(named, SERVER), "it no longer serves it");
     assert!(endpoint_named_cap(HEIR, CapPerms::READ, b"give").is_some());
-    assert_eq!(endpoint_dest_for(CLIENT, client.raw().as_raw()), Ok(HEIR));
+    assert_eq!(endpoint_dest_for(CLIENT, client.raw().to_word()), Ok(HEIR));
 
     assert!(endpoint_orphan_ref(anon, SERVER));
     assert_eq!(glue::drained(), vec![(LAYOUT.idx(anon) as usize, PEER_DIED, SERVER)]);
@@ -973,7 +1068,7 @@ fn a_cancelled_swap_leaves_the_server_in_place() {
     let _ = azos_sched::shim_take_server_wakes();
     assert_eq!(endpoint_swap_cancel(SERVER), 1);
     assert_eq!(azos_sched::shim_take_server_wakes(), [SERVER], "calls queued in the handover are its again: it is told");
-    assert_eq!(endpoint_dest_for(CLIENT, ep.raw().as_raw()), Ok(SERVER));
+    assert_eq!(endpoint_dest_for(CLIENT, ep.raw().to_word()), Ok(SERVER));
     assert_eq!(endpoint_rebind_all(SERVER, HEIR), Ok(0), "cancelled: nothing to rebind");
     assert!(endpoint_named_cap(THIRD, CapPerms::READ, b"svc").is_none());
     crate::cap_store::reset(HEIR);
@@ -1007,10 +1102,10 @@ fn a_fill_after_a_change_keeps_nothing() {
     }
     let _g = setup();
     assert!(endpoint_named_cap(SERVER, CapPerms::READ, b"svc").is_some());
-    let raw = endpoint_named_cap(CLIENT, CapPerms::WRITE, b"svc").unwrap().raw().as_raw();
+    let raw = endpoint_named_cap(CLIENT, CapPerms::WRITE, b"svc").unwrap().raw().to_word();
     let d = endpoint_resolve(CLIENT, raw).unwrap();
     let cap: crate::cap::Cap<crate::cap::targets::Endpoint> =
-        crate::cap::Cap::from_raw(azos_abi::cap::CapHandle(raw));
+        crate::cap::Cap::from_raw(azos_abi::cap::CapHandle::from_word(raw).unwrap_or(azos_abi::cap::CAP_NULL));
     crate::cap_store::revoke(CLIENT, cap);
     resolve_cache::fill(CLIENT as usize, CLIENT, raw, d);
     assert_eq!(resolve_cache::cached(CLIENT as usize), None, "a stale resolution was kept");
@@ -1147,6 +1242,21 @@ fn the_meet_is_the_most_restrictive_envelope_of_the_kinds_in_the_label() {
     assert_eq!(label::provenance_of(CLIENT), (LABEL_AGENT | LABEL_SERVICE, 2), "what the effect gate asks");
 }
 
+/// Canary `exec-principal-lost-canary`.
+#[test]
+fn principal_survives_thread_exec() {
+    let _g = setup();
+    let slot = |tid| azos_sched::idx_for_tid(tid).unwrap();
+    assert!(label::set_principal(SERVER, AGENT_KIND));
+    assert!(label::set_principal(CLIENT, SERVICE_KIND));
+    label::absorb(SERVER, LABEL_USER);
+    label::carry(slot(SERVER), slot(CLIENT));
+    assert_eq!(label::principal_of(CLIENT), LABEL_AGENT | LABEL_SERVICE, "an agent's thread shed the agent by an exec");
+    assert_eq!(label::effective(CLIENT) & LABEL_USER, LABEL_USER, "what the thread had read is not on what the image sends");
+    label::carry(slot(THIRD), slot(CLIENT));
+    assert_eq!(label::principal_of(CLIENT), LABEL_AGENT | LABEL_SERVICE);
+}
+
 #[test]
 fn a_principal_follows_the_task_through_fork_and_exit() {
     let _g = setup();
@@ -1161,4 +1271,125 @@ fn a_principal_follows_the_task_through_fork_and_exit() {
     endpoint_release_all(SERVER);
     assert_eq!(label::effective(SERVER), 0, "the task's principal and scope go with it");
     assert_eq!(label::principal_of(HEIR), LABEL_AGENT);
+}
+
+/// **A refused grant's rollback destroys the endpoint it created and no other.** The creator's
+/// reference is `(slot 0, last generation)`. Before the grant resolves, that endpoint goes, the
+/// slot wraps, and another task draws the same packed reference under the next epoch: the
+/// rollback must leave that endpoint alone.
+///
+/// **Canary** `create-rollback-epochless-canary`: the rollback compares the generation alone and
+/// destroys the other task's endpoint.
+#[test]
+fn grant_rollback_spares_wrapped_endpoint() {
+    let _g = setup();
+    __endpoint_set_next_gen_for_tests(0, LAYOUT.gen_max());
+    let mut theirs = 0;
+    let made = create_granted(SERVER, |r| {
+        assert_eq!((LAYOUT.idx(r), LAYOUT.gen(r)), (0, LAYOUT.gen_max()), "precondition: the last generation of slot 0");
+        assert!(destroy_ref(r).is_ok());
+        let wrapped = endpoint_create(CLIENT).expect("the slot wraps and is reused");
+        assert_eq!(LAYOUT.gen(wrapped), 1);
+        assert!(destroy_ref(wrapped).is_ok());
+        __endpoint_set_next_gen_for_tests(0, LAYOUT.gen_max());
+        theirs = endpoint_create(CLIENT).expect("create");
+        assert_eq!(theirs, r, "precondition: the same packed reference again");
+        None
+    });
+    assert!(made.is_none());
+    assert_eq!(endpoint_owner_ref(theirs), Ok(CLIENT), "the other task's endpoint survived the rollback");
+}
+
+/// The rollback still frees the endpoint when nothing intervened.
+#[test]
+fn refused_grant_destroys_its_endpoint() {
+    let _g = setup();
+    let mut made_ref = 0;
+    let made = create_granted(SERVER, |r| {
+        made_ref = r;
+        None
+    });
+    assert!(made.is_none());
+    assert_eq!(endpoint_owner_ref(made_ref), Err(EndpointCapError::Cap(CapError::Stale)));
+    assert_eq!(endpoint_live_count(), 0);
+}
+
+/// **A device bump between the generation the grant reads and the capability's birth makes the
+/// capability stale**, as a bump just after the grant would. The generation is read before the
+/// grant, so the capability carries no newer one than the bump has seen.
+///
+/// **Canary** `endpoint-device-gen-after-grant-canary`: the generation is read after the grant
+/// and stamped, so the bump no longer revokes the capability.
+#[test]
+fn device_bump_leaves_grant_stale() {
+    use azos_common::devgen;
+    let _g = setup();
+    if !crate::cap::SLOT_EXT {
+        return;
+    }
+    let (key, badge) = (devgen::KEY_MOTOR, 0x5e17);
+    let (r, _, _) = create_or_find(kernel_host(key), None, false, true).expect("endpoint");
+    let gen_of = |cap: crate::cap::Cap<crate::cap::targets::Endpoint>| {
+        crate::cap_store::with_table(CLIENT, |t| t.ext_of(cap.raw()).map(|e| e.gen)).flatten()
+    };
+    let raced = grant_device_cap(CLIENT, CapPerms::READ, key, badge, 0, r, || {
+        devgen::bump(key, badge).unwrap();
+    })
+    .expect("grant");
+    let now = devgen::current(key, badge);
+    assert_ne!(now, 0);
+    assert_ne!(gen_of(raced), Some(now), "a capability born across a bump is stale");
+    let after = grant_device_cap(CLIENT, CapPerms::READ, key, badge, 0, r, || {}).expect("grant");
+    assert_eq!(gen_of(after), Some(now), "one granted after the bump is current");
+}
+
+/// **A capability for a named endpoint found by name is not granted once the endpoint is gone**, even
+/// when its slot drew the same packed reference again after a wrap. The endpoint is found, then
+/// destroyed and the slot wraps and is reused (the wrap sweep finds no capability yet); the late
+/// grant must not land a capability on the other task's endpoint.
+///
+/// **Canary** `named-grant-unguarded-canary`: the grant does not look at the endpoint under the
+/// table lock, so the capability lands.
+#[test]
+fn named_grant_across_wrap_refused() {
+    let _g = setup();
+    __endpoint_set_next_gen_for_tests(0, LAYOUT.gen_max());
+    let (found, _) = create_core(UNCLAIMED, Some(b"wrapnamed"), false).expect("named endpoint");
+    assert_eq!((LAYOUT.idx(found), LAYOUT.gen(found)), (0, LAYOUT.gen_max()), "precondition: the last generation of slot 0");
+    let mut theirs = 0;
+    let granted = named_cap_in(CLIENT, CapPerms::WRITE, b"wrapnamed", 0, false, || {
+        assert!(destroy_ref(found).is_ok());
+        let wrapped = endpoint_create(THIRD).expect("the slot wraps and is reused");
+        assert_eq!(LAYOUT.gen(wrapped), 1);
+        assert!(destroy_ref(wrapped).is_ok());
+        __endpoint_set_next_gen_for_tests(0, LAYOUT.gen_max());
+        theirs = endpoint_create(THIRD).expect("create");
+        assert_eq!(theirs, found, "precondition: the same packed reference again");
+    });
+    assert!(granted.is_none(), "no capability lands on the endpoint that took the slot");
+    assert_eq!(endpoint_owner_ref(theirs), Ok(THIRD));
+}
+
+/// The claim of a refused server grant is given back only on the incarnation it was made on. A
+/// server that claimed an endpoint found by name, whose endpoint was destroyed and whose slot was
+/// taken again by that same task after a wrap, must not lose the new endpoint to the rollback.
+///
+/// **Canary** `serves-rollback-epochless-canary`: the rollback finds the endpoint by generation
+/// alone and clears the owner of the other incarnation.
+#[test]
+fn server_rollback_spares_wrapped_endpoint() {
+    let _g = setup();
+    __endpoint_set_next_gen_for_tests(0, LAYOUT.gen_max());
+    let (found, _) = create_core(UNCLAIMED, Some(b"wrapserve"), false).expect("named endpoint");
+    let mut theirs = 0;
+    let granted = named_cap_in(SERVER, CapPerms::RW, b"wrapserve", 0, false, || {
+        assert!(destroy_ref(found).is_ok());
+        let wrapped = endpoint_create(CLIENT).expect("the slot wraps and is reused");
+        assert!(destroy_ref(wrapped).is_ok());
+        __endpoint_set_next_gen_for_tests(0, LAYOUT.gen_max());
+        theirs = endpoint_create(SERVER).expect("create");
+        assert_eq!(theirs, found, "precondition: the same packed reference again");
+    });
+    assert!(granted.is_none());
+    assert_eq!(endpoint_owner_ref(theirs), Ok(SERVER), "the owner of the new endpoint is untouched");
 }

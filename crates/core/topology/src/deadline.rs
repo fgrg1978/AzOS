@@ -55,6 +55,10 @@ impl SchedProfile {
     /// No profile declared.
     pub const NONE: Self = Self { period_us: 0, runtime_us: 0, deadline_us: 0, cpu_mask: 0, core_class: None };
 
+    pub(crate) const fn relative_deadline_us(&self) -> u32 {
+        if self.deadline_us == 0 { self.period_us } else { self.deadline_us }
+    }
+
     /// Whether any field is set. A partly filled profile counts as declared, so
     /// that it is rejected as malformed and not silently ignored.
     #[inline]
@@ -149,8 +153,19 @@ pub enum DeadlineRefusal {
         /// Index of the task in the topology.
         task: u16,
     },
+    /// A row of a class with `policy = edf` declares no profile: nothing would
+    /// be analysed for it and it would run in the fair class.
+    EdfWithoutProfile {
+        /// Index of the task in the topology.
+        task: u16,
+    },
     /// More profiled tasks than one admission run will consider.
     TooManyProfiles,
+    /// The kernel's own interrupt threads do not fit CPU `cpu` together: `[irq_thread.CLASS]` rows and the shared thread.
+    KernelShare {
+        /// The CPU they are pinned to.
+        cpu: u8,
+    },
 }
 
 impl DeadlineRefusal {
@@ -166,8 +181,9 @@ impl DeadlineRefusal {
             | DeadlineRefusal::BandCap { task }
             | DeadlineRefusal::BandNotLocked { task }
             | DeadlineRefusal::CoreClass { task }
+            | DeadlineRefusal::EdfWithoutProfile { task }
             | DeadlineRefusal::Levels { task, .. } => Some(task),
-            DeadlineRefusal::TooManyProfiles => None,
+            DeadlineRefusal::TooManyProfiles | DeadlineRefusal::KernelShare { .. } => None,
         }
     }
 
@@ -235,7 +251,10 @@ pub struct Item {
     pub profile: SchedProfile,
 }
 
-/// A reservation the kernel itself takes on one CPU (the IRQ thread's), booked
+/// The kernel's own reservations one run books: its interrupt threads (Kconfig `IRQ_THREADS_MAX`).
+pub const MAX_BOOKINGS: usize = azos_limits::IRQ_THREADS_MAX;
+
+/// A reservation the kernel itself takes on one CPU (an interrupt thread's), booked
 /// before any row is placed: its share is in that CPU's load, its band
 /// density in the band's, and its level in the cross-level rule, so no row
 /// order can take the room it will ask for at run time.
@@ -273,8 +292,8 @@ pub struct Report {
     /// to the CPU admission gave it (`Report::cpu_of`), which is what keeps
     /// the partitioned check sound.
     pub placement: [(u16, u8); MAX_PROFILED],
-    /// The booking the load already holds, if any.
-    pub booking: Option<Booking>,
+    /// The bookings the load already holds.
+    pub bookings: [Option<Booking>; MAX_BOOKINGS],
 }
 
 impl Report {
@@ -296,8 +315,8 @@ impl Report {
         band_limit_ppm: u32,
     ) -> Result<(), DeadlineRefusal> {
         let mut band = [0u64; MAX_ADMISSION_CPUS];
-        if let Some(b) = self.booking.filter(|b| b.band) {
-            band[(b.cpu as usize).min(MAX_ADMISSION_CPUS - 1)] = b.density_ppm() as u64;
+        for b in self.bookings.iter().flatten().filter(|b| b.band) {
+            band[(b.cpu as usize).min(MAX_ADMISSION_CPUS - 1)] += b.density_ppm() as u64;
         }
         for &(task, cpu) in &self.placement[..(self.placed as usize).min(MAX_PROFILED)] {
             if !in_band(task) {
@@ -345,7 +364,7 @@ fn validate(p: &SchedProfile, ncpus: usize) -> Result<u32, ProfileFault> {
     if p.runtime_us == 0 {
         return Err(ProfileFault::ZeroRuntime);
     }
-    let deadline = if p.deadline_us == 0 { p.period_us } else { p.deadline_us };
+    let deadline = p.relative_deadline_us();
     if deadline > p.period_us {
         return Err(ProfileFault::DeadlineExceedsPeriod);
     }
@@ -374,17 +393,18 @@ pub fn admit(
     class_budget_ppm: &[u32; MAX_CLASSES],
     order: LevelOrder,
 ) -> Result<Report, DeadlineRefusal> {
-    admit_booked(items, ncpus, class_budget_ppm, order, None)
+    admit_booked(items, ncpus, class_budget_ppm, order, &[])
 }
 
-/// [`admit`] with `booking` already on its CPU before the first item is
-/// placed. A booking on a CPU that does not exist books nothing.
+/// [`admit`] with `bookings` (at most [`MAX_BOOKINGS`]) already on their CPUs before the first item is
+/// placed. A booking on a CPU that does not exist books nothing; bookings that together do not fit a CPU
+/// are refused whatever the items are.
 pub fn admit_booked(
     items: &[Item],
     ncpus: usize,
     class_budget_ppm: &[u32; MAX_CLASSES],
     order: LevelOrder,
-    booking: Option<Booking>,
+    bookings: &[Booking],
 ) -> Result<Report, DeadlineRefusal> {
     if items.len() > MAX_PROFILED {
         return Err(DeadlineRefusal::TooManyProfiles);
@@ -403,9 +423,17 @@ pub fn admit_booked(
     // over a `placed` set: O(n^2) with n <= MAX_PROFILED, and no sort buffer.
     let mut placed_flag = [false; MAX_PROFILED];
     let mut cpu_load = [0u32; MAX_ADMISSION_CPUS];
-    let booking = booking.filter(|b| (b.cpu as usize) < ncpus);
-    if let Some(b) = booking {
-        cpu_load[b.cpu as usize] = b.density_ppm();
+    if bookings.len() > MAX_BOOKINGS {
+        return Err(DeadlineRefusal::KernelShare { cpu: 0 });
+    }
+    let mut booked = [None; MAX_BOOKINGS];
+    for (slot, b) in booked.iter_mut().zip(bookings.iter().filter(|b| (b.cpu as usize) < ncpus)) {
+        let load = &mut cpu_load[b.cpu as usize];
+        *load = load.saturating_add(b.density_ppm());
+        if *load > DL_CAP_PPM {
+            return Err(DeadlineRefusal::KernelShare { cpu: b.cpu });
+        }
+        *slot = Some(*b);
     }
     let mut class_load = [[0u32; MAX_CLASSES]; MAX_ADMISSION_CPUS];
     let mut placed: u16 = 0;
@@ -445,7 +473,7 @@ pub fn admit_booked(
             if class_load[cpu][class].saturating_add(d) > class_budget_ppm[class] {
                 continue;
             }
-            if let Err(l) = levels_on(items, &density, &item_cpu, cpu, pick, order, booking) {
+            if let Err(l) = levels_on(items, &density, &item_cpu, cpu, pick, order, &booked) {
                 levels = Some((cpu as u8, l));
                 continue;
             }
@@ -470,7 +498,7 @@ pub fn admit_booked(
             }),
         }
     }
-    Ok(Report { cpu_load_ppm: cpu_load, placed, placement, booking })
+    Ok(Report { cpu_load_ppm: cpu_load, placed, placement, bookings: booked })
 }
 
 /// The cross-level check (`azos_abi::rt_levels::levels_check`) for `cpu`'s
@@ -484,17 +512,17 @@ fn levels_on(
     cpu: usize,
     cand: usize,
     order: LevelOrder,
-    booking: Option<Booking>,
+    bookings: &[Option<Booking>; MAX_BOOKINGS],
 ) -> Result<(), u32> {
     use azos_abi::rt_levels::{levels_check, Booked};
     let booked = |i: usize| {
         let p = &items[i].profile;
-        let d = if p.deadline_us == 0 { p.period_us } else { p.deadline_us };
+        let d = p.relative_deadline_us();
         Booked { level: items[i].level, q: p.runtime_us as u64, d: d as u64, density_ppm: density[i] }
     };
-    let mut b = [booked(cand); MAX_PROFILED + 2];
+    let mut b = [booked(cand); MAX_PROFILED + 1 + MAX_BOOKINGS];
     let mut n = 1;
-    if let Some(k) = booking.filter(|k| k.cpu as usize == cpu) {
+    for k in bookings.iter().flatten().filter(|k| k.cpu as usize == cpu) {
         b[n] = Booked { level: k.level, q: k.runtime_us as u64, d: k.period_us as u64, density_ppm: k.density_ppm() };
         n += 1;
     }

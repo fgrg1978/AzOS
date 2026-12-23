@@ -39,14 +39,14 @@ fn install_input_ring() {
         None
     };
     // SAFETY: fresh, zeroed, page-aligned kernel-owned regions, never freed; the consumers' mappings of them are shared memory by design.
-    // The input server sleeps on a word of the region; the producers wake it through the futex key the region's reference names.
-    let fbase = focus.map_or(0, |(_, b)| b);
-    if unsafe { azos_drv_input::events::install(base as usize, fbase, obj, azos_syscall::vdso_notify::notify_wake_kernel) } {
+    // The input server sleeps on a word of the focus page; the producers wake it through the futex key that page's reference names.
+    let (fobj, fbase) = focus.unwrap_or((0, 0));
+    if unsafe { azos_drv_input::events::install(base as usize, fbase, fobj, azos_syscall::vdso_notify::notify_wake_kernel) } {
         azos_ipc::kregion::publish(azos_ipc::kregion::Region::InputEvents, obj);
         azos_records::kprintln!("[INPUT] event ring {} slots, granted as MemObj input.events", azos_input_wire::event::RING_CAP);
-        if let Some((fobj, _)) = focus {
+        if focus.is_some() {
             azos_ipc::kregion::publish(azos_ipc::kregion::Region::InputFocus, fobj);
-            azos_records::kprintln!("[INPUT] focus word, granted as MemObj input.focus");
+            azos_records::kprintln!("[INPUT] focus word and stream ring, granted as MemObj input.focus");
         }
     }
 }

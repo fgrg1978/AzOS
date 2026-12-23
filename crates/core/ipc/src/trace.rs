@@ -30,7 +30,7 @@ pub fn init(ncpu: usize, ts_hz: u64, text: (usize, usize)) {
     }
     let ncpu = ncpu.clamp(1, azos_trace::MAX_CPUS) as u32;
     let page = azos_arch::PAGE_SIZE;
-    let cap_bytes = memobj::MAX_MEMOBJ_PAGES * page;
+    let cap_bytes = memobj::MEMOBJ_RUN_PAGES * page;
     let mut entries = azos_trace::RING_ENTRIES;
     while entries > 64 && azos_rings::region::trace::region_bytes(ncpu, entries) > cap_bytes {
         entries /= 2;

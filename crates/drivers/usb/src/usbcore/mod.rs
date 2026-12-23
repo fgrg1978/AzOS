@@ -270,6 +270,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
     pub fn init_controller<'a>(
         slot: &'a mut core::mem::MaybeUninit<Self>,
         regs: R,
+        window: usize,
         mem: M,
         clock: C,
         dma_mask: u64,
@@ -277,7 +278,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         rings: &'q [PipeRings; MAX_PIPES],
         events: Producer<'q, UsbEvent, EVENT_DEPTH>,
     ) -> Result<&'a mut Self, UsbError> {
-        Hc::init_xhci(Self::hc_slot(slot), regs, mem, clock, dma_mask, irq)?;
+        Hc::init_xhci(Self::hc_slot(slot), regs, window, mem, clock, dma_mask, irq)?;
         Self::init_rest(slot, rings, events)
     }
 

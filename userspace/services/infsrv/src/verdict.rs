@@ -3,7 +3,8 @@
 //! Latest-verdict cell for one context, lent to that client read-only.
 //!
 //! Each context has its own object, and the service is the only writer, so a
-//! lease shows nothing of any other context. Check the [`Header`] (magic,
+//! lease shows nothing of any other context. When a context ends, its object gets a last
+//! verdict with code [`ENDED`] and no more: a reader that sees it asks for its log again. Check the [`Header`] (magic,
 //! version, cell size, alignment) before trusting the cell.
 
 use crate::config::CONTEXTS;
@@ -11,8 +12,10 @@ use azos_rings::{Log, Writer};
 use core::mem::{align_of, size_of};
 
 pub const MAGIC: u32 = u32::from_le_bytes(*b"IFVL");
+/// `code` of the last verdict of a context that ended.
+pub const ENDED: u32 = azos_devif::outcome::NO_RESOURCE;
 /// Layout version of the object.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
@@ -30,7 +33,10 @@ pub struct Verdict {
     pub at_ns: u64,
 }
 
-type Cell = Log<Verdict, 1>;
+/// Two slots: ring 3 cannot mask preemption, and a reader of one slot would wait for a writer
+/// preempted, or killed, in its store. This one takes the verdict before it.
+const SLOTS: usize = 2;
+type Cell = Log<Verdict, SLOTS>;
 
 /// Readers check this before trusting the cell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,7 +80,7 @@ fn header() -> Header {
 }
 
 pub struct Publisher {
-    writers: [Option<Writer<'static, Verdict, 1>>; CONTEXTS],
+    writers: [Option<Writer<'static, Verdict, SLOTS>>; CONTEXTS],
 }
 
 impl Publisher {
@@ -85,8 +91,8 @@ impl Publisher {
     /// # Safety
     ///
     /// `base .. base + len` is memory this program may write, aligned to
-    /// [`region_align`], that stays mapped for the life of the program and that
-    /// nothing else in it refers to.
+    /// [`region_align`], that stays mapped until [`Publisher::end`] of `slot` returns and
+    /// that nothing else in it refers to.
     pub unsafe fn add(&mut self, slot: usize, base: *mut u8, len: usize) -> bool {
         if slot >= CONTEXTS || self.writers[slot].is_some() || len < region_bytes() || base as usize % region_align() != 0 {
             return false;
@@ -99,6 +105,14 @@ impl Publisher {
             self.writers[slot] = (*cell).writer();
         }
         self.writers[slot].is_some()
+    }
+
+    /// Publish the last verdict of `slot` and let go of its region.
+    pub fn end(&mut self, slot: usize, at_ns: u64) {
+        let _ = self.publish(slot, Verdict { code: ENDED, at_ns, ..Verdict::default() });
+        if let Some(w) = self.writers.get_mut(slot) {
+            *w = None;
+        }
     }
 
     pub fn publish(&mut self, slot: usize, v: Verdict) -> Option<u64> {

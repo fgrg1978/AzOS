@@ -47,7 +47,9 @@ fn calls() -> Vec<(u8, usize)> {
 }
 
 fn reg() -> &'static Registry {
-    Box::leak(Box::new(Registry::new(host_alloc, host_free)))
+    let r: &'static Registry = Box::leak(Box::new(Registry::new(host_alloc, host_free)));
+    r.set_main(MAIN_SP - 0x1_0000, MAIN_SP + 0x1000);
+    r
 }
 
 unsafe extern "C" fn dtor_a(v: *mut u8) {
@@ -73,6 +75,15 @@ fn v(n: usize) -> *mut u8 {
     n as *mut u8
 }
 
+/// One worker a CPU, counted over every word of the mask, and never more than half the threads a process may have.
+#[test]
+fn parallelism_counts_and_stops() {
+    use azos_stdrt::tls::parallelism;
+    let half = azos_stdrt::tls::MAX_THREADS / 2;
+    assert_eq!((parallelism(&[]), parallelism(&[0b1011]), parallelism(&[1, 0, 1 << 63])), (0, 3, 2));
+    assert_eq!(parallelism(&[u64::MAX; 16]), half);
+}
+
 #[test]
 fn a_stack_pointer_finds_its_own_block() {
     let r = reg();
@@ -86,12 +97,65 @@ fn a_stack_pointer_finds_its_own_block() {
     assert_eq!(r.key_get(A.0, k), v(0xa1));
     assert_eq!(r.key_get(A.0 + A.1 - 1, k), v(0xa1));
     assert_eq!(r.key_get(B.0 + 0x3fff, k), v(0xb1));
-    // One byte below `lo` and `hi` itself are the main thread's.
-    assert_eq!(r.key_get(A.0 - 1, k), v(0x11));
-    assert_eq!(r.key_get(A.0 + A.1, k), v(0x11));
-    assert_eq!(r.key_get(0, k), v(0x11));
-    assert_eq!(r.key_get(usize::MAX, k), v(0x11));
+    // One byte below `lo` and `hi` itself belong to no thread the registry knows.
+    for sp in [A.0 - 1, A.0 + A.1, 0, usize::MAX] {
+        assert!(r.key_get(sp, k).is_null(), "{sp:#x}");
+    }
     assert_eq!(live_blocks(), 3);
+}
+
+/// **A stack the registry does not know is no thread of it:** it has no value, cannot set one, runs no
+/// destructor and is not `knows`; the main stack and a claimed one are. Without a main range even the
+/// main thread's stack is unknown.
+///
+/// **Canary** `tls-foreign-main-canary`: an unknown stack resolves to the main thread's block.
+#[test]
+fn foreign_stack_has_no_block() {
+    let r = reg();
+    let k = r.key_create(Some(dtor_a as Dtor)).unwrap();
+    r.claim(A.0, A.1).unwrap();
+    assert!(r.key_set(MAIN_SP, k, v(0x11)));
+    for sp in [B.0, MAIN_SP + 0x1000, MAIN_SP - 0x1_0001, 0, usize::MAX] {
+        assert!(!r.knows(sp), "{sp:#x}");
+        assert!(r.key_get(sp, k).is_null(), "{sp:#x} read the main thread's value");
+        assert!(!r.key_set(sp, k, v(0x99)), "{sp:#x}");
+    }
+    r.run_dtors(B.0);
+    assert!(calls().is_empty(), "a foreign stack ran the main thread's destructor");
+    assert_eq!(r.key_get(MAIN_SP, k), v(0x11));
+    assert!(r.knows(MAIN_SP) && r.knows(MAIN_SP - 0x1_0000) && r.knows(A.0 + 8));
+    let none: &'static Registry = Box::leak(Box::new(Registry::new(host_alloc, host_free)));
+    assert!(!none.knows(MAIN_SP));
+}
+
+/// **The thread pointer answers as the stack pointer does,** for a slot and for the main thread, and a value
+/// that is not one of the registry's cells is refused: an address inside a slot that is not its cell, one
+/// past the last slot, a cell of another registry, 0.
+///
+/// **Canary** `tls-tp-unchecked-canary`: any address inside the slot table is believed.
+#[test]
+fn thread_pointer_is_a_cell() {
+    let r = reg();
+    let other = reg();
+    let k = r.key_create(None).unwrap();
+    let a = r.claim(A.0, A.1).unwrap();
+    let (tp_a, tp_main) = (r.tp_of(Some(a)), r.tp_of(None));
+    assert!(r.owns_tp(tp_a) && r.owns_tp(tp_main) && tp_a != tp_main);
+    assert!(r.key_set_tp(tp_a, k, v(0xa1)));
+    assert!(r.key_set_tp(tp_main, k, v(0x11)));
+    assert_eq!(r.key_get(A.0 + 8, k), v(0xa1));
+    assert_eq!(r.key_get(MAIN_SP, k), v(0x11));
+    assert_eq!(r.key_get_tp(tp_a, k), v(0xa1));
+    assert_eq!(r.key_get_tp(tp_main, k), v(0x11));
+    for bad in [0, tp_a + 1, other.tp_of(Some(a)), other.tp_of(None), usize::MAX] {
+        assert!(!r.owns_tp(bad), "{bad:#x}");
+        assert!(r.key_get_tp(bad, k).is_null(), "{bad:#x}");
+        assert!(!r.key_set_tp(bad, k, v(0x77)), "{bad:#x}");
+    }
+    let stride = r.tp_of(Some(1)) - r.tp_of(Some(0));
+    let past = r.tp_of(Some(0)) + stride * MAX_THREADS;
+    assert!(past == tp_main || !r.owns_tp(past), "one past the last slot");
+    assert!(r.owns_tp(r.tp_of(Some(0)) + stride * (MAX_THREADS - 1)));
 }
 
 #[test]
@@ -105,7 +169,7 @@ fn a_thread_that_never_set_sees_null_and_costs_no_block() {
 }
 
 #[test]
-fn a_reused_slot_starts_empty_and_the_old_range_is_main() {
+fn reused_slot_starts_empty() {
     let r = reg();
     let k = r.key_create(Some(dtor_a as Dtor)).unwrap();
     let s = r.claim(A.0, A.1).unwrap();
@@ -115,8 +179,8 @@ fn a_reused_slot_starts_empty_and_the_old_range_is_main() {
     assert_eq!(calls(), vec![(b'a', 0x1)]);
     assert_eq!(live_blocks(), 0);
     assert!(r.key_get(A.0 + 8, k).is_null());
-    assert!(r.key_set(A.0 + 8, k, v(0x2)));
-    assert!(r.key_get(MAIN_SP, k) == v(0x2));
+    assert!(!r.key_set(A.0 + 8, k, v(0x2)), "a released range belongs to nobody");
+    assert!(r.key_set(MAIN_SP, k, v(0x2)));
     assert_eq!(r.claim(B.0, B.1), Some(s));
     assert!(r.key_get(B.0 + 8, k).is_null());
     assert!(r.key_set(B.0 + 8, k, v(0x3)));
@@ -290,7 +354,7 @@ fn an_allocation_failure_is_a_false_not_a_crash() {
 
 #[test]
 fn slot_churn_keeps_every_range() {
-    // If a release wiped the `hi` of a claim that took the slot, that sp would resolve to the main block.
+    // If a release wiped the `hi` of a claim that took the slot, that sp would be a stack the registry does not know, and its set would fail.
     let r: &'static Registry = reg();
     let k = r.key_create(None).unwrap();
     let hs: Vec<_> = (0..8usize)

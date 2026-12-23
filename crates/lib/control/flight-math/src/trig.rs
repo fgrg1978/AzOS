@@ -47,3 +47,46 @@ pub fn sin1000(cdeg: i32) -> i32 {
 pub fn cos1000(cdeg: i32) -> i32 {
     sin1000(cdeg + QUARTER_CIRCLE_CDEG)
 }
+
+/// Integer square root, rounded down.
+pub const fn isqrt(n: u64) -> u64 {
+    if n <= 1 {
+        return n;
+    }
+    let mut x = n;
+    let mut y = n.div_ceil(2);
+    while y < x {
+        x = y;
+        y = (x + n / x) / 2;
+    }
+    x
+}
+
+/// Roll and pitch scaled together so that the lean they make as one stays within `full_cdeg`: two axes at their own limit lean a vehicle further than either.
+/// The heading of the lean is kept. For the angles a vehicle is asked to hold, the lean is at most the length of the pair.
+pub const fn lean_capped(roll_cdeg: i32, pitch_cdeg: i32, full_cdeg: i32) -> [i32; 2] {
+    let (roll, pitch) = (roll_cdeg as i64, pitch_cdeg as i64);
+    // Rounded up. Unsigned: two extreme squares overflow an i64.
+    let lean = isqrt((roll * roll) as u64 + (pitch * pitch) as u64) as i64 + 1;
+    if lean <= full_cdeg as i64 {
+        return [roll_cdeg, pitch_cdeg];
+    }
+    [(roll * full_cdeg as i64 / lean) as i32, (pitch * full_cdeg as i64 / lean) as i32]
+}
+
+/// Angle of the vector (`x`, `y`) from the x axis, centidegrees, -18000 to 18000. Within 30 of the true angle. (0, 0) gives 0.
+pub const fn atan2_cdeg(y: i32, x: i32) -> i32 {
+    /// One radian: `atan(r)` is close to `r / (1 + 0.28 r^2)` radians for a ratio up to 1.
+    const RADIAN_CDEG: i64 = 5_730;
+    if x == 0 && y == 0 {
+        return 0;
+    }
+    let (across, along) = (y.unsigned_abs() as i64, x.unsigned_abs() as i64);
+    let steep = across > along;
+    let ratio = if steep { along * 1_000 / across } else { across * 1_000 / along };
+    let acute = ratio * RADIAN_CDEG / (1_000 + 280 * (ratio * ratio / 1_000) / 1_000);
+    let quarter = QUARTER_CIRCLE_CDEG as i64;
+    let first = if steep { quarter - acute } else { acute };
+    let upper = if x < 0 { 2 * quarter - first } else { first };
+    (if y < 0 { -upper } else { upper }) as i32
+}

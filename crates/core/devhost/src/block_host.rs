@@ -8,7 +8,7 @@ use azos_abi::error::Status;
 use azos_devif::block::SECTOR_BYTES;
 use azos_drv_api::block::partition_of_badge;
 use azos_devif::{outcome, Out};
-use azos_ipc::io_ring::{OpResult, IO_ERR_PERM};
+use azos_ipc::io_ring::{OpResult, SharedWindow, IO_ERR_PERM};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::caller::Caller;
@@ -140,8 +140,9 @@ pub fn scope(badge: u32, write: bool, sector: u64, len: usize) -> Result<(u64, u
     Ok((lba, count as u32))
 }
 
-/// Inline read or write when the entry cannot be queued: `len` whole-sector bytes at the relative `sector`, then wait. [`scope`] checks the run. A real-time caller gets `Refused` before anything is billed or sent. `buf` is the ring's data page, copied once through the bounce buffer.
-pub fn block_io(badge: u32, write: bool, sector: u64, buf: *mut u8, len: usize) -> OpResult {
+/// Inline read or write when the entry cannot be queued: the whole-sector bytes of `buf` at the relative `sector`, then wait. [`scope`] checks the run. A real-time caller gets `Refused` before anything is billed or sent. `buf` is copied once, through the bounce buffer.
+pub fn block_io(badge: u32, write: bool, sector: u64, buf: SharedWindow<'_>) -> OpResult {
+    let len = buf.len();
     let (lba, count) = scope(badge, write, sector, len)?;
     let op = if write { azos_drv_block::blkdev::RT_OP_WRITE } else { azos_drv_block::blkdev::RT_OP_READ };
     if azos_drv_block::blkdev::rt_io_check(op, lba).is_err() {
@@ -151,8 +152,7 @@ pub fn block_io(badge: u32, write: bool, sector: u64, buf: *mut u8, len: usize) 
         return Err(Status::NoMemory.to_syscall_ret() as i32);
     };
     if write {
-        // SAFETY: `dispatch_sqe` bounded `[buf, buf + len)` inside the ring's data buffer. Copied once, as payload.
-        unsafe { core::ptr::copy_nonoverlapping(buf as *const u8, kbuf.as_mut_ptr(), len) };
+        buf.copy_out(&mut kbuf);
         let r = azos_drv_block::blkdev::write_raw(lba, count, &kbuf);
         // The block cache may hold these sectors: tell it after the device answers, whatever it answered. The cache lock is a leaf.
         azos_drv_block::blkdev::note_external_write(lba, count);
@@ -162,8 +162,7 @@ pub fn block_io(badge: u32, write: bool, sector: u64, buf: *mut u8, len: usize) 
         azos_drv_block::blkdev::note_external_read(lba, count);
         match azos_drv_block::blkdev::read_raw(lba, count, &mut kbuf) {
             Ok(()) => {
-                // SAFETY: as above.
-                unsafe { core::ptr::copy_nonoverlapping(kbuf.as_ptr(), buf, len) };
+                buf.copy_in(&kbuf);
                 Ok(len as i32)
             }
             Err(()) => Err(Status::Io.to_syscall_ret() as i32),

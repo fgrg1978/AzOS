@@ -121,6 +121,12 @@ pub fn eoi() {
     write(LAPIC_EOI, 0);
 }
 
+/// End of a line interrupt: the local APIC first, then the IOAPIC for a remapped level pin.
+pub fn eoi_line(line: u32) {
+    eoi();
+    super::ioapic::eoi(line);
+}
+
 /// `false` when `dest` does not fit this mode (above 255 in xAPIC).
 pub fn send_raw(dest: u32, low: u32) -> bool {
     if x2apic() {
@@ -191,8 +197,9 @@ static MSI_USED: AtomicU8 = AtomicU8::new(0);
 /// Index is `vector - first`.
 static MSI_HITS: [AtomicU32; MSI_MAX] = [const { AtomicU32::new(0) }; MSI_MAX];
 
-/// First of `n` consecutive vectors. `None` if the block is spent or no IOAPIC is registered yet.
-pub fn msi_alloc(n: u8) -> Option<u8> {
+/// First of `n` consecutive vectors: a run of returned ones first, else new ones. `None` if the block is spent or no IOAPIC is
+/// registered yet. A returned vector is passed over until `settled(vector)`: no call of its last handler is inside.
+pub fn msi_alloc(n: u8, settled: impl Fn(u8) -> bool) -> Option<u8> {
     if MSI_FIRST.load(Ordering::Acquire) == 0 {
         let limit = super::ioapic::gsi_limit();
         if limit == 0 {
@@ -204,6 +211,9 @@ pub fn msi_alloc(n: u8) -> Option<u8> {
     }
     let first = MSI_FIRST.load(Ordering::Acquire);
     let room = MSI_ROOM.load(Ordering::Relaxed);
+    if let Some(v) = take_freed(first, n, settled) {
+        return Some(v);
+    }
     MSI_USED
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
             (n as u16 + used as u16 <= room as u16).then_some(used + n)
@@ -215,22 +225,27 @@ pub fn msi_alloc(n: u8) -> Option<u8> {
 /// Bit `vector - first`, for [`msi_alloc_one`] to hand out again.
 static MSI_FREED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// A freed vector first, else a new one. Returned when the binding goes, so a restart does not spend the block.
-pub fn msi_alloc_one() -> Option<u8> {
-    let first = MSI_FIRST.load(Ordering::Acquire);
-    if first != 0 {
-        for (w, freed) in MSI_FREED.iter().enumerate() {
-            let mut cur = freed.load(Ordering::Acquire);
-            while cur != 0 {
-                let bit = cur.trailing_zeros();
-                match freed.compare_exchange(cur, cur & !(1u64 << bit), Ordering::AcqRel, Ordering::Acquire) {
-                    Ok(_) => return Some(first + (w as u32 * 64 + bit) as u8),
-                    Err(now) => cur = now,
-                }
+/// `n` returned and settled vectors in a row inside one word of [`MSI_FREED`], taken whole.
+fn take_freed(first: u8, n: u8, settled: impl Fn(u8) -> bool) -> Option<u8> {
+    if first == 0 {
+        return None;
+    }
+    for (w, freed) in MSI_FREED.iter().enumerate() {
+        let mut cur = freed.load(Ordering::Acquire);
+        while let Some(at) = encode::take_run(encode::settled_bits(cur, |b| settled(first + (w as u32 * 64 + b) as u8)), n as u32) {
+            let mask = encode::run_mask(at, n as u32);
+            match freed.compare_exchange(cur, cur & !mask, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(first + (w as u32 * 64 + at) as u8),
+                Err(now) => cur = now,
             }
         }
     }
-    msi_alloc(1)
+    None
+}
+
+/// A returned vector first, else a new one. Returned when the binding goes, so a restart does not spend the block.
+pub fn msi_alloc_one(settled: impl Fn(u8) -> bool) -> Option<u8> {
+    msi_alloc(1, settled)
 }
 
 /// A vector outside the block is ignored.

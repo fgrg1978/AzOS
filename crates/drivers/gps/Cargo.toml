@@ -16,3 +16,6 @@ azos_sync    = { workspace = true }
 # A fixed position reported as a fix from `gps_init`, for QEMU, which has no
 # receiver. Enabled by the kernel's `qemu` feature and by nothing a board builds.
 simulated-fix = []
+
+[lints]
+workspace = true

@@ -297,13 +297,11 @@ pub const MIC_ADMITTED: u32 = 0;
 pub const MIC_NO_GRANT: u32 = 1;
 /// [`capture_reason`]: the indicator that a microphone is live is not available.
 pub const MIC_NO_INDICATOR: u32 = 2;
-/// [`capture_reason`]: another task holds the device exclusively.
-pub const MIC_HELD: u32 = 3;
 /// Before [`capture_reason`] has a subject. `on_behalf` does not name a call this caller is serving. See [`capture_subject`].
 pub const MIC_NO_REQUEST: u32 = 4;
 /// The gate admitted the open and a later check or the device refused it: no stream, no indicator. Recorded as a refusal.
 pub const MIC_OPEN_FAILED: u32 = 5;
-/// A capture stream closed (`close`, a stop the stream does not survive, or its holder's exit). Pairs with the `MIC_ADMITTED` record of the same subject; the record timestamps give the duration.
+/// A capture stream closed (`close`, a stop the stream does not survive, or its holder's exit). Pairs with the `MIC_ADMITTED` record of the same subject; its first number is the nanoseconds the stream was open.
 pub const MIC_ENDED: u32 = 6;
 
 /// Whose `mic` effect decides, and whom the record and indicator name. `None` is [`MIC_NO_REQUEST`]. `served` maps `on_behalf` to the task behind that call.
@@ -315,14 +313,12 @@ pub fn capture_subject(caller: u32, on_behalf: u64, served: impl FnOnce(u64) -> 
     }
 }
 
-/// Reason word of the `audio-capture` record. No grant is reported before a missing indicator, and that before a held device, so a task without the effect learns nothing about the device. A capture never opens while the person cannot be told it is live.
-pub const fn capture_reason(mic_effect: bool, indicator: bool, held_by_other: bool) -> u32 {
+/// Reason word of the `audio-capture` record. No grant is reported before a missing indicator, so a task without the effect learns nothing about the device. A capture never opens while the person cannot be told it is live.
+pub const fn capture_reason(mic_effect: bool, indicator: bool) -> u32 {
     if !mic_effect {
         MIC_NO_GRANT
     } else if !indicator {
         MIC_NO_INDICATOR
-    } else if held_by_other {
-        MIC_HELD
     } else {
         MIC_ADMITTED
     }

@@ -10,6 +10,7 @@ description = "Ring-3 memory pressure driver: fills past RAM under a frame budge
 azos_libsys = { path = "../../../crates/core/libsys" }
 azos_abi = { path = "../../../crates/core/abi" }
 azos_idl = { path = "../../../crates/core/idl" }
+azos_inspect_lib = { path = "../../lib/inspect" }
 
 [profile.release]
 opt-level = "s"

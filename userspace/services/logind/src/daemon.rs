@@ -8,6 +8,21 @@ use azos_login::{ended, state, status, unpack_name, Login, NAME_MAX, NAME_WORDS,
 pub mod outcome {
     /// The kernel cannot verify: it holds no root.
     pub const NOT_READY: u32 = 3;
+    /// This build opens a console nobody can log in to.
+    pub const UNSUPPORTED: u32 = 5;
+    /// The device has a user already.
+    pub const NO_RESOURCE: u32 = 7;
+}
+
+/// Who the console is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Who {
+    /// Nobody can log in and the build opens the console: the session is the system's.
+    System,
+    /// Nobody can log in yet, and only the first user can be made.
+    First,
+    /// Whoever logs in.
+    Users,
 }
 
 pub trait Kernel {
@@ -15,6 +30,8 @@ pub trait Kernel {
     fn enrolled(&mut self) -> bool;
     /// The kernel's `login` op of `keys`: `Ok(owner_root)` when the credential verifies and the one-shot grant is armed, else the interface's outcome code.
     fn verify(&mut self, user: [u64; NAME_WORDS], credential: &[u64; CREDENTIAL_WORDS]) -> Result<u32, u32>;
+    /// The kernel's `first_user` op of `keys`, with an empty `user` the question whether one can be made: `Ok(owner_root)` (0 for the question), else the outcome code.
+    fn make_first(&mut self, user: [u64; NAME_WORDS], credential: &[u64; CREDENTIAL_WORDS], code: u64) -> Result<u32, u32>;
     /// Start the shell for `name` as a session (`SPAWN_F_USER`, spending the grant): the shell's TID, else a negative errno.
     fn start_session(&mut self, name: &[u8]) -> Result<u32, isize>;
     /// Drop the one-shot grant `verify` armed and the shell did not spend (`login_drop`): an admitted credential whose shell did not start must not leave a grant for a later spawn to find.
@@ -28,21 +45,29 @@ pub trait Kernel {
 
 pub struct Daemon<K: Kernel> {
     pub k: K,
-    enrolled: bool,
+    who: Who,
     session: Option<u32>,
 }
 
 impl<K: Kernel> Daemon<K> {
-    /// With nobody enrolled, ask the kernel once, with no name, so the console session is a `login` decision record (`Admit`, root 0).
+    /// With nobody enrolled the kernel says what the console is for. Where it opens, ask it once more with no name, so the console session is a `login` decision record (`Admit`, root 0). An answer that is none of the three keeps the console shut.
     pub fn new(mut k: K) -> Self {
-        let enrolled = k.enrolled();
-        if enrolled {
-            k.say("[logind] users are enrolled: the console waits for a secure-attention login\n");
-        } else {
-            k.say("[logind] nobody is enrolled: the console session is the system's\n");
-            let _ = k.verify([0; NAME_WORDS], &[0; CREDENTIAL_WORDS]);
+        let asked = if k.enrolled() { Err(outcome::NO_RESOURCE) } else { k.make_first([0; NAME_WORDS], &[0; CREDENTIAL_WORDS], 0) };
+        let who = match asked {
+            Ok(_) => Who::First,
+            Err(outcome::UNSUPPORTED) => Who::System,
+            Err(_) => Who::Users,
+        };
+        match who {
+            Who::Users if asked == Err(outcome::NO_RESOURCE) => k.say("[logind] users are enrolled: the console waits for a secure-attention login\n"),
+            Who::Users => k.say("[logind] nobody is enrolled and the device does not vouch for that: the console stays shut\n"),
+            Who::First => k.say("[logind] no user yet: the console takes the device's code and its first user, nothing else\n"),
+            Who::System => {
+                k.say("[logind] nobody is enrolled: the console session is the system's\n");
+                let _ = k.verify([0; NAME_WORDS], &[0; CREDENTIAL_WORDS]);
+            }
         }
-        Self { k, enrolled, session: None }
+        Self { k, who, session: None }
     }
 
     fn reap(&mut self) {
@@ -65,11 +90,30 @@ impl<K: Kernel> Daemon<K> {
     /// [`Login::login`] on a credential the service owns. Overwritten before return, whatever the verdict, so the words do not stay on the stack or in the request buffer.
     pub fn login_from(&mut self, user: [u64; NAME_WORDS], credential: &mut [u64; CREDENTIAL_WORDS]) -> u32 {
         self.reap();
-        if !self.enrolled || self.session.is_some() {
+        if self.who != Who::Users || self.session.is_some() {
             wipe(credential);
             return status::NOT_NOW;
         }
         let verdict = self.k.verify(user, credential);
+        self.settle(user, credential, verdict)
+    }
+
+    /// [`Login::first`] on a credential the service owns, overwritten before return like [`Daemon::login_from`]'s.
+    pub fn first_from(&mut self, user: [u64; NAME_WORDS], credential: &mut [u64; CREDENTIAL_WORDS], code: u64) -> u32 {
+        if self.who != Who::First || user == [0; NAME_WORDS] {
+            wipe(credential);
+            return status::NOT_NOW;
+        }
+        let verdict = self.k.make_first(user, credential, code);
+        // Made now, or made already by a service that ended before it could say so: from here on people log in.
+        if matches!(verdict, Ok(_) | Err(outcome::NO_RESOURCE)) {
+            self.who = Who::Users;
+        }
+        self.settle(user, credential, verdict)
+    }
+
+    /// Forget the credential and act on the kernel's verdict: the grant it armed is spent on the user's shell, or dropped.
+    fn settle(&mut self, user: [u64; NAME_WORDS], credential: &mut [u64; CREDENTIAL_WORDS], verdict: Result<u32, u32>) -> u32 {
         wipe(credential);
         // The frames the verdict's call used held copies of the words.
         if !cfg!(feature = "logind-keep-credential-canary") {
@@ -99,15 +143,20 @@ impl<K: Kernel> Daemon<K> {
 
 impl<K: Kernel> Login for Daemon<K> {
     fn state(&self) -> u32 {
-        match (self.enrolled, self.session) {
-            (false, _) => state::OPEN,
-            (true, None) => state::LOCKED,
-            (true, Some(_)) => state::SESSION,
+        match (self.who, self.session) {
+            (Who::System, _) => state::OPEN,
+            (Who::First, _) => state::FIRST_USER,
+            (Who::Users, None) => state::LOCKED,
+            (Who::Users, Some(_)) => state::SESSION,
         }
     }
 
     fn login(&mut self, user: [u64; NAME_WORDS], mut credential: [u64; CREDENTIAL_WORDS]) -> u32 {
         self.login_from(user, &mut credential)
+    }
+
+    fn first(&mut self, user: [u64; NAME_WORDS], mut credential: [u64; CREDENTIAL_WORDS], code: u64) -> u32 {
+        self.first_from(user, &mut credential, code)
     }
 
     fn end(&mut self) -> u32 {

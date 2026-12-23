@@ -40,6 +40,14 @@ Checks (exit 1 on any ERROR; REPORT lines never fail):
             choice member, or listed in SHARED_MODULE_SYMBOLS with its reason.
   cost      a help `Cost` figure is computed (tools/lint/kconfig_cost.py) or
             listed in its known file (the follow-ups per owner).
+  tiers     a desktop or server never gets the SBC's capacity numbers
+            (tools/lint/kconfig_tiers.py).
+  posture   the options whose default follows SECURITY_* have the value of
+            tools/lint/kconfig_posture.tsv under each posture and preset.
+  undef     no expression names a symbol no Kconfig file defines (a typo'd
+            condition silently turns a default off; kconfiglib's KCONFIG_WARN_UNDEF).
+  fit       an aggregate ceiling fits the memory it is taken from, per class and
+            ISA (tools/lint/kconfig_fit.py: tmpfs data in the kernel heap).
   once      no symbol is defined in two places (kconfiglib merges them
             silently).
   inert     no visible symbol's help has a line that opens "Not implemented": an option
@@ -55,8 +63,6 @@ Checks (exit 1 on any ERROR; REPORT lines never fail):
 Usage: python3 tools/lint/kconfig_lint.py [--self-test]
 """
 
-import area_tables
-
 import os
 import re
 import subprocess
@@ -64,8 +70,12 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
 import azos_tools  # noqa: E402,F401
+import area_tables  # noqa: E402
 import kconfig_to_cargo as k2c  # noqa: E402
 import kconfig_cost  # noqa: E402
+import kconfig_posture  # noqa: E402
+import kconfig_tiers  # noqa: E402
+import kconfig_fit  # noqa: E402
 
 _CONFIG_RE = re.compile(r"^\s*(?:menu)?config\s+(\w+)\s*$")
 _PROMPT_RE = re.compile(r'^\s*(?:(?:bool|tristate|int|hex|string)\s+"|prompt\s+")')
@@ -75,7 +85,7 @@ _KEYWORD_RE = re.compile(r"^\s*(?:choice|endchoice|menu|endmenu|if|endif|comment
 
 
 _MODULE_WORD_RE = re.compile(r"(?:^|_)(?:MODULES?|KMODS?|KMODULES?)(?:_|$)")
-_MODULE_NS_RE = re.compile(r"^(?:AZ_|LX_|DRV_\w+_PLACEMENT_)")
+_MODULE_NS_RE = re.compile(r"^(?:SECURITY_WEAKER_)?(?:AZ_|LX_|DRV_\w+_PLACEMENT_)")
 SHARED_MODULE_SYMBOLS = {
     "MODULE_TOKENS": "one token table shared by the native .az hosts and the Linux-driver environments",
 }
@@ -278,10 +288,17 @@ def kconfig_checks(root, tags):
     errors = []
     here = os.getcwd()
     os.chdir(root)
+    os.environ["KCONFIG_WARN_UNDEF"] = "y"
     try:
         kconf = Kconfig("Kconfig", warn_to_stderr=False)
     finally:
         os.chdir(here)
+
+    # undef
+    for w in kconf.warnings:
+        m = re.match(r"warning: undefined symbol (\w+):.*?Referenced at ([^:]+:\d+)", w, re.S)
+        if m:
+            errors.append(f"undef: {m.group(2)}: {m.group(1)} is referenced and no Kconfig file defines it")
 
     # once
     for sym in kconf.unique_defined_syms:
@@ -423,6 +440,43 @@ def read_hooks(path):
     return out
 
 
+_DEV_ONLY_RE = re.compile(r"DEV_ONLY_FEATURES:\s*&\[&str\]\s*=\s*&\[(.*?)\]", re.S)
+
+
+def dev_only_features(root):
+    """The features kernel/build.rs refuses outside BUILD_TYPE_DEV without a canary name."""
+    path = os.path.join(root, "kernel", "build.rs")
+    if not os.path.exists(path):
+        return set()
+    with open(path, encoding="utf-8") as fh:
+        m = _DEV_ONLY_RE.search(fh.read())
+    return set(re.findall(r'"([^"]+)"', m.group(1))) if m else set()
+
+
+def unrefused_canaries(feats, refused):
+    """`(feature, entry)` for a kernel feature that turns on a dependency's test entry (a `-canary`, a
+    TEST key, a simulated sensor: `k2c.is_test_entry`) and that kernel/build.rs does not refuse outside
+    BUILD_TYPE_DEV, directly or through a feature it does."""
+    out = []
+    for f in sorted(feats):
+        if f in refused or f.endswith("-canary"):
+            continue
+        seen, todo = set(), [f]
+        while todo:
+            cur = todo.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            for e in feats.get(cur, []):
+                if e.startswith("dep:") or e in refused or e.endswith("-canary") and "/" not in e:
+                    continue
+                if k2c.is_test_entry(e):
+                    out.append((f, e))
+                elif "/" not in e:
+                    todo.append(e)
+    return out
+
+
 def lint(root=k2c.REPO_ROOT, cargo_toml=k2c.KERNEL_CARGO_TOML, generate=True, kconfig=True):
     errors, report = [], []
     if generate:
@@ -454,6 +508,9 @@ def lint(root=k2c.REPO_ROOT, cargo_toml=k2c.KERNEL_CARGO_TOML, generate=True, kc
 
     if kconfig:
         errors += kconfig_cost.lint(root)
+        errors += kconfig_tiers.lint(root, report)
+        errors += kconfig_posture.lint(root, report)
+        errors += kconfig_fit.lint(root)
         errors += apply_known(kconfig_checks(root, {sym: feat for sym, feat, _ in tags}), root)
 
     # The feature set comes from Kconfig alone: no cargo `default`.
@@ -474,6 +531,16 @@ def lint(root=k2c.REPO_ROOT, cargo_toml=k2c.KERNEL_CARGO_TOML, generate=True, kc
     for f in untagged:
         errors.append(f"source: kernel feature `{f}` is neither a Kconfig symbol's (no "
                       f"`# cargo-feature: {f}` tag) nor a test hook by name: a build could only name it by hand")
+
+    # --- a feature that grants what no product holds is refused outside DEV ---
+    listed_hooks = read_hooks(os.path.join(root, HOOKS_FILE)) or {}
+    refused = dev_only_features(root) | set(listed_hooks)
+    for f, e in unrefused_canaries(feats, refused):
+        errors.append(f"demo: kernel feature `{f}` turns on `{e}` and kernel/build.rs does not refuse it outside "
+                      f"BUILD_TYPE_DEV: name it `*-canary`, list it as a test hook, or add it to DEV_ONLY_FEATURES")
+    for e in sorted(k2c.test_entries(["qemu"], feats, k2c.TEST_ENTRY_LEAVES | k2c.SCENARIO_LEAVES)):
+        errors.append(f"demo: the board feature `qemu` turns on `{e}`: a release QEMU image would carry it; "
+                      f"put it behind a BUILD_TYPE_DEV symbol (QEMU_DEV_KEYS, QEMU_DEV_SCENARIOS, QEMU_DEMO_GRANTS)")
 
     # --- the compile-time test hooks, one reviewed list (F6) ---
     hooks = sorted(f for f in feats if f != "default" and f not in by_feat and k2c.TEST_HOOK_RE.search(f))
@@ -519,16 +586,23 @@ def self_test():
             'config MODULE_TOKENS\n\tint\nconfig DRV_X_PLACEMENT_MODULE\n\tbool\nconfig MODULATION\n\tbool\n')
         ct = os.path.join(d, "Cargo.toml")
         open(ct, "w").write('[features]\ndefault = ["fa"]\nfa = []\npolicy-x = []\nx-canary = []\n'
-                            'y-smoke = []\n[dependencies]\n')
+                            'y-smoke = []\nleak = ["dep_a/g-canary"]\nvia-leak = ["leak"]\n'
+                            'grants = ["dep_a/h-canary"]\nvia-grants = ["grants"]\n'
+                            'qemu = ["dep_a/dev-key", "dep_b/profile-actuation"]\n[dependencies]\n')
+        os.makedirs(os.path.join(d, "kernel"))
+        open(os.path.join(d, "kernel", "build.rs"), "w").write('const DEV_ONLY_FEATURES: &[&str] = &["grants"];\n')
         os.makedirs(os.path.dirname(os.path.join(d, HOOKS_FILE)))
         open(os.path.join(d, HOOKS_FILE), "w").write("x-canary\tpending\t\ngone-canary\thot\tx\n")
         errors, _ = lint(d, ct, generate=False, kconfig=False)
         want = ["module-ns: PLAIN_MODULE ", "owned by 2 symbols", "not a feature", "outside a config block",
                 "selects the visible symbol A", "is not empty", "feature `policy-x` is neither",
-                "hook `y-smoke` is not in", "lists `gone-canary`"]
+                "hook `y-smoke` is not in", "lists `gone-canary`",
+                "demo: kernel feature `leak` turns on `dep_a/g-canary`", "demo: kernel feature `via-leak`",
+                "demo: kernel feature `qemu` turns on `dep_a/dev-key`", "demo: the board feature `qemu` turns on `dep_b/profile-actuation`"]
         miss = [w for w in want if not any(w in e for e in errors)]
         if miss or any(w in e for e in errors for w in ("HIDDEN", "x-canary", "AZ_MODULES", "LX_MODULE_X",
-                                                      "MODULE_TOKENS", "DRV_X_", "MODULATION")):
+                                                      "MODULE_TOKENS", "DRV_X_", "MODULATION",
+                                                      "demo: kernel feature `grants`", "demo: kernel feature `via-grants`")):
             print("kconfig_lint self-test FAILED:", miss, errors)
             return 1
     # The reader / tautology / once checks, on a tree kconfiglib parses. Each
@@ -577,7 +651,8 @@ def self_test():
             'config TU_A\n\tbool "read"\nconfig TU_B\n\tbool "unread"\nconfig TU_C\n\tbool "unread"\n'
             'config TU_D\n\tbool "acts"\n\timply BY_KCONFIG\nendchoice\n'
             'config BY_IDS_DMA\n\tbool "an ids dma="\nconfig BY_IDS_IF\n\tbool "an ids if="\n'
-            'config IDS_COMMENT\n\tbool "an ids comment"\nconfig IDS_PLAIN\n\tbool "an ids word"\n')
+            'config IDS_COMMENT\n\tbool "an ids comment"\nconfig IDS_PLAIN\n\tbool "an ids word"\n'
+            'config TYPO\n\tint "reads a symbol nobody defines"\n\tdefault 4 if NO_SUCH_SYMBOL\n\tdefault 8\n')
         os.makedirs(os.path.join(d, "crates", "x"))
         open(os.path.join(d, "crates", "x", "hwbus.ids"), "w").write(
             "# dma=IDS_COMMENT\nd pci:1:2 IDS_PLAIN dma=BY_IDS_DMA if=TU_A|BY_IDS_IF # if=IDS_COMMENT\n")
@@ -596,6 +671,7 @@ def self_test():
                'choice "a dead choice" has 2 defaults', "ONLY_TEST has no reader",
                "choice: config/Kconfig.a:", "TU_B, TU_C have no reader",
                "IDS_COMMENT has no reader", "IDS_PLAIN has no reader",
+               "undef: config/Kconfig.a:", "NO_SUCH_SYMBOL is referenced and no Kconfig file defines it",
                "place: kernel/src/Kconfig:3: NEAR_LOST is named by no file under kernel/src/",
                "orphan: crates/y/Kconfig is a Kconfig file",
                "make: KCONFIG_FILES (mk/vars.mk) lacks kernel/src/Kconfig"]
@@ -608,8 +684,16 @@ def self_test():
             print("kconfig_lint self-test FAILED (reader/tautology/once): missed", miss,
                   "flagged", wrong, errors)
             return 1
+    _, report = lint(generate=False)
+    want = ["posture: confidential "]
+    if not os.path.exists(os.path.join(k2c.REPO_ROOT, kconfig_tiers.MARKS_FILE)):
+        want.append(f"{kconfig_tiers.MARKS_FILE} is absent")
+    silent = [w for w in want if not any(w in r for r in report)]
+    if silent:
+        print("kconfig_lint self-test FAILED (a lint skip is not reported): missed", silent)
+        return 1
     print("kconfig_lint self-test ok")
-    return kconfig_cost.self_test()
+    return kconfig_cost.self_test() or kconfig_tiers.self_test() or kconfig_posture.self_test() or kconfig_fit.self_test()
 
 
 def main():

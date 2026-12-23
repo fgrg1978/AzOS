@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # `tp` is the hart id. This file never saves it: under rvv nothing writes it after boot.
-# s0 keeps the new task across `rvv_ctx_switch`, s1 the old. Both are stored before that and reloaded from the new context.
+# s0 keeps the new task across `rvv_ctx_switch`, s1 the old (0: none), which moves to t6 for the release at the end.
 
 .option arch, +m, +a, +c, +zicsr, +zifencei, +zaamo, +zalrsc, +zmmul
 
@@ -67,16 +67,12 @@ save_old_task:
     lw  a3, TASK_TID_OFFSET(s0)
     call rvv_ctx_switch
     mv  a1, s0
-
-    # After the last call, before `sp` comes from the new task. A later call would use a stack another hart may reuse.
-    # `fence rw, w` puts the vector save ahead of the byte store.
-    fence rw, w
-    sb   zero, TASK_CTX_SAVING_OFFSET(s1)
     j   restore_new_task
 
 rvv_restore_only:
     # `old` is null. Slot -1 is past the vector table, so only the new state is loaded.
     mv  s0, a1
+    li  s1, 0
     li  a0, -1
     li  a1, 0
     ld  a2, TASK_SLOT_OFFSET(s0)
@@ -85,6 +81,7 @@ rvv_restore_only:
     mv  a1, s0
 
 restore_new_task:
+    mv   t6, s1
     # A UserAccess window never outlives its task: the next one starts with user memory closed.
 .if SUM_SWITCH_CANARY == 0
     li   t3, SSTATUS_SUM_BIT
@@ -143,6 +140,12 @@ rvv_do_pt_switch:
     sfence.vma zero, zero
 
 rvv_skip_pt_switch:
+    # Release old only once this hart is off its root: another hart may then run it, end it and free that root.
+    beqz t6, 3f
+    # `io` too: old may resume elsewhere and free a mutex it wrote a device register under.
+    fence iorw, w
+    sb   zero, TASK_CTX_SAVING_OFFSET(t6)
+3:
     jr t0
 
 .size context_switch, . - context_switch

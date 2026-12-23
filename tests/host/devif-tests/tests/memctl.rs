@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! `MemCtl`: registry row, one capability entry per op, and the generated client over a mock.
 
+use azos_abi::cap::HandleWord;
 use azos_devif::memctl::VolatileMem;
 use azos_devif::{
     by_key, by_name, key, outcome, parse_target, Cap, MemCtl, MemCtlCall, MemCtlClient, MemCtlIdl, Out, MEMCTL_ID,
@@ -24,7 +25,7 @@ impl Transport for &Loop<'_> {
 /// Handle 7 is volatile and was purged, handle 8 is volatile and whole. Every other handle is no volatile object.
 #[derive(Default)]
 struct Mock {
-    seen: Vec<(&'static str, u32)>,
+    seen: Vec<(&'static str, HandleWord)>,
 }
 
 impl Mock {

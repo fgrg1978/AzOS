@@ -27,3 +27,6 @@ canary-free-before-rdy = []
 canary-copy-span = []
 # A submission rings its doorbell while the controller is being reset.
 canary-ring-while-resetting = []
+
+[lints]
+workspace = true

@@ -51,15 +51,10 @@ pub(crate) fn check_vdso() {
     // interrupt fires many times during a 50 ms sleep.
     expect_true(b"vdso uptime_ticks advanced during sleep", t1 > t0);
 
-    // DOMAIN_UPTIME is the raw CLINT mtime counter (~10 MHz) while the vDSO
-    // tick field counts interrupts, so the ecall value is necessarily the
-    // larger of the two. This pins the fact that they are DIFFERENT clocks —
-    // a caller cannot substitute one for the other.
-    let ecall = sys::uptime_ecall();
-    expect_true(
-        b"uptime_ecall() is CLINT ticks, not vdso interrupt count",
-        ecall > 0 && (ecall as u64) > t1,
-    );
+    // `DOMAIN_UPTIME` counts nanoseconds of the clock whose milliseconds the
+    // page carries: raw ticks, or the interrupt count, fall outside the window.
+    let ms = sys::uptime_ecall() / 1_000_000;
+    expect_true(b"uptime_ecall() counts nanoseconds", ms >= ms1 && ms < ms1 + 10_000);
 }
 
 /// The vDSO hwcap word (`sys::vdso_hwcap`, the AT_HWCAP analogue): printed
@@ -98,10 +93,13 @@ pub(crate) fn check_hwcap() {
     expect_true(b"hwcap: every set bit is one this ISA defines", h & !all == 0);
     #[cfg(not(target_arch = "x86_64"))]
     pmu_user_reads(h);
-    // 1.1 as its word (`azos_abi::vdso::VDSO_LAYOUT`); a literal so that a layout change must be
+    // 1.4 as its word (`azos_abi::vdso::VDSO_LAYOUT`); a literal so that a layout change must be
     // made here on purpose.
-    expect_true(b"vdso layout version is 1.1", sys::vdso_layout_version() == 0x0001_0001);
+    expect_true(b"vdso layout version is 1.4", sys::vdso_layout_version() == 0x0004_0001);
+    check_cpu_words();
+    check_domain_label();
     expect_true(b"vdso publishes the ABI version this program was built against", sys::abi_matches());
+    expect_true(b"vdso page word is a page this build runs on", sys::page_size() >= sys::PAGE_SIZE && sys::page_size().is_power_of_two());
     expect_true(b"vdso hwcap2 (reserved) reads 0", sys::vdso_hwcap2() == 0);
     // arch-only: x86_64 cross-checks hwcap against CPUID (legal in ring 3); aarch64's ID registers and riscv64's ISA string are not readable from ring 3.
     #[cfg(target_arch = "x86_64")]
@@ -110,6 +108,30 @@ pub(crate) fn check_hwcap() {
         let ran = x86_hwcap_run(h);
         expect_true(b"hwcap: the instruction behind every set bit ran in ring 3", ran == (h & sys::hwcap::HWCAP_X86_ALL).count_ones());
     }
+}
+
+/// The CPUs online are some of the machine's, and the published words hold them all.
+fn check_cpu_words() {
+    let mut mask = [0u64; azos_abi::vdso::VDSO_ONLINE_MASK_MAX / 8];
+    let words = sys::online_cpus(&mut mask);
+    let online: usize = mask.iter().map(|w| w.count_ones() as usize).sum();
+    out(b"[ABITEST] cpus=");
+    print_i(sys::cpu_count() as isize);
+    out(b" online=");
+    print_i(online as isize);
+    out(b"\n");
+    expect_true(b"vdso online mask covers every CPU", words >= 1 && words * 64 >= sys::cpu_count());
+    expect_true(b"vdso online mask: this CPU at least, never more than the machine has", (1..=sys::cpu_count()).contains(&online));
+}
+
+/// The label is a number, not a name: the calls that take a handle refuse it.
+fn check_domain_label() {
+    let page = sys::vdso_task_map().ok();
+    let label = page.and_then(|p| p.domain_label()).unwrap_or(0);
+    expect_true(b"vdso: this Domain has a label", label != 0);
+    let (wait, _) = sys::invoke(label as azos_abi::cap::HandleWord, sys::invoke_abi::DOMAIN_WAIT, [0; 4]);
+    let (info, _) = sys::invoke(label as azos_abi::cap::HandleWord, sys::invoke_abi::DOMAIN_INFO, [0; 4]);
+    expect_true(b"vdso: no op takes the label for a Domain", wait < 0 && info < 0);
 }
 
 /// The counters the hwcap PMU bits publish are readable from ring 3: a read
@@ -289,8 +311,7 @@ fn x86_hwcap_run(h: u64) -> u32 {
     ran
 }
 
-/// `uptime()` reads the counter without a trap where `rdtime` is native
-///.
+/// `uptime()` reads the counter without a trap where `rdtime` is native.
 ///
 /// Three claims, each caught by a different mistake:
 ///
@@ -302,7 +323,7 @@ fn x86_hwcap_run(h: u64) -> u32 {
 ///     lies between them. `uptime()` wired to the page's `uptime_ticks` — an
 ///     interrupt count, orders of magnitude smaller — fails the lower bound.
 ///   * **No trap.** The bracket passes just as well against an `uptime()`
-///     that still issues the `ecall`, since it returns the same counter. What
+///     that still issues the `ecall`, since both read the same clock. What
 ///     a trap changes from ring 3 is the cost, so the cheapest of eight
 ///     batches of each is compared: under QEMU TCG a trapped read costs tens
 ///     of times an `rdtime`, and the check asks only for half. The minimum
@@ -312,12 +333,12 @@ pub(crate) fn check_uptime_without_a_trap() {
     expect_true(b"vdso flags bit 0: rdtime native (the time probe passed)", native);
 
     let lo = sys::uptime_ecall();
-    let mid = sys::uptime();
+    let mid = azos_abi::time::ticks_to_ns(sys::uptime() as u64, sys::vdso_timebase_hz());
     let hi = sys::uptime_ecall();
     report(
         b"uptime_ecall() <= uptime() <= uptime_ecall() (one counter)",
         lo > 0 && lo <= mid && mid <= hi,
-        mid,
+        mid as isize,
     );
 
     if !native {
@@ -329,7 +350,7 @@ pub(crate) fn check_uptime_without_a_trap() {
     let mut best_trap = u64::MAX;
     for _ in 0..BATCHES {
         let t0 = sys::vdso_now_ns();
-        for _ in 0..CALLS { core::hint::black_box(sys::uptime()); }
+        for _ in 0..CALLS { core::hint::black_box(sys::uptime() as isize); }
         let t1 = sys::vdso_now_ns();
         for _ in 0..CALLS { core::hint::black_box(sys::uptime_ecall()); }
         let t2 = sys::vdso_now_ns();
@@ -356,11 +377,6 @@ fn voluntary_switches() -> u64 {
         return 0;
     }
     u64::from_le_bytes([ti[16], ti[17], ti[18], ti[19], ti[20], ti[21], ti[22], ti[23]])
-}
-
-/// One exit-path counter, or its refusal as the negative errno the rows compare.
-pub(crate) fn exit_stat(which: u64) -> isize {
-    sys::domain::exit_stat(which).map_or_else(|e| -(e.code() as isize), |n| n as isize)
 }
 
 fn sleep_rc(r: Result<sys::time::Sleep, sys::call_error::SleepError>) -> isize {

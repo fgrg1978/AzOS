@@ -45,31 +45,30 @@ mod ota;
           feature = "orderly-drain-smoke"))]
 pub(crate) use ota::*;
 
-/// Front rangefinder at 300 mm (turn zone, outside the stop zone) then 100 mm: the engine publishes a turn, then a stop.
-/// Both come off the drivetrain command channel, which only a commander writes. The engine needs seconds to come up.
+/// Without an upstream command, neither rangefinder reading may start motion.
 #[cfg(all(feature = "qemu", feature = "use-robot"))]
 pub(crate) fn behave_smoke_task(_arg: usize) {
     use azos_drv_sensor::rangefinder;
     use azos_syscall::sleep::sleep_ms;
     use azos_records::kprintln;
-    // A right turn is the left wheel faster and neither backward, then a stop, at whatever speeds the engine picks.
-    let seen = |want: fn(i32, i32) -> bool| {
-        (0..40).any(|_| {
+
+    // Give the autorun engine time to read its layer switches.
+    sleep_ms(20_000);
+    let still = |distance| {
+        rangefinder::us_set_distance(0, distance);
+        (0..40).all(|_| {
             sleep_ms(250);
             let c = azos_robot::motor_cmd_read();
-            want(c.speed_l, c.speed_r)
+            (c.speed_l, c.speed_r) == (0, 0)
         })
     };
-    // The autorun program is up by then on a loaded host.
-    sleep_ms(20_000);
-    rangefinder::us_set_distance(0, 300);
-    let turned = seen(|l, r| l > r && r >= 0);
-    rangefinder::us_set_distance(0, 100);
-    let stopped = seen(|l, r| (l, r) == (0, 0));
+    let still_at_300 = still(300);
+    let still_at_100 = still(100);
     rangefinder::us_set_distance(0, 1500);
-    match (turned, stopped) {
-        (true, true) => kprintln!("[BEHAVESMOKE] PASS: the engine turned at 300 mm and stopped at 100 mm"),
-        _ => kprintln!("[BEHAVESMOKE] FAIL: turn at 300 mm {}, stop at 100 mm {}", turned, stopped),
+    if still_at_300 && still_at_100 {
+        kprintln!("[BEHAVESMOKE] PASS: no motion without upstream command");
+    } else {
+        kprintln!("[BEHAVESMOKE] FAIL: stationary at 300 mm {}, at 100 mm {}", still_at_300, still_at_100);
     }
 }
 
@@ -88,25 +87,45 @@ pub(crate) fn rtwd_flap_task(_arg: usize) {
 }
 #[cfg(any(feature = "reflex-smoke", feature = "envelope-smoke", feature = "geofence-smoke",
           feature = "companion-lies-smoke", feature = "cap-deny-smoke", feature = "disk-part-row",
-          feature = "rc-failsafe-smoke", feature = "fence-refuse-smoke",
+          feature = "rc-failsafe-smoke", feature = "loop-stall-smoke", feature = "fence-refuse-smoke",
           all(feature = "ktest", feature = "use-robot")))]
 mod safety;
 #[cfg(any(feature = "reflex-smoke", feature = "envelope-smoke",
           all(feature = "geofence-smoke", not(feature = "ktest")),
           feature = "companion-lies-smoke", feature = "cap-deny-smoke", feature = "disk-part-row",
-          feature = "rc-failsafe-smoke", feature = "fence-refuse-smoke"))]
+          feature = "rc-failsafe-smoke", feature = "loop-stall-smoke", feature = "fence-refuse-smoke"))]
 pub(crate) use safety::*;
 // One property per boot.
-#[cfg(any(feature = "rc-failsafe-smoke", feature = "rc-stick-smoke", feature = "fence-refuse-smoke"))]
+#[cfg(any(feature = "rc-failsafe-smoke", feature = "loop-stall-smoke", feature = "rc-stick-smoke", feature = "fence-refuse-smoke"))]
 mod rc_fence;
-#[cfg(any(feature = "rc-failsafe-smoke", feature = "rc-stick-smoke", feature = "fence-refuse-smoke"))]
+#[cfg(any(feature = "rc-failsafe-smoke", feature = "loop-stall-smoke", feature = "rc-stick-smoke", feature = "fence-refuse-smoke"))]
 pub(crate) use rc_fence::*;
 
-#[cfg(all(feature = "use-robot", any(feature = "rt-panic-canary", feature = "rc-failsafe-smoke")))]
+#[cfg(all(feature = "use-robot", any(feature = "rt-panic-canary", feature = "rc-failsafe-smoke", feature = "loop-stall-smoke", feature = "fence-refuse-smoke")))]
 type WheelsSetup = Result<(), &'static str>;
+/// The button of a drone board, released: without it nothing arms. Active low, and a simulated pin reads 0, so it is driven high before the kill-switch task is told of it.
+#[cfg(all(feature = "use-robot", any(feature = "rt-panic-canary", feature = "rc-failsafe-smoke", feature = "loop-stall-smoke", feature = "fence-refuse-smoke")))]
+pub(crate) fn wire_the_stop_pin() -> WheelsSetup {
+    use azos_drv_gpio::gpio::{gpio_inject, gpio_set_direction, GpioDir};
+    const PIN: u32 = 30;
+    if azos_behavior::landing::is_drone() && azos_behavior::landing::arm_refusal(false) != Some(azos_behavior::landing::ArmRefusal::NoStopPin) {
+        return Err("a drone with no stop pin read is not refused for it");
+    }
+    gpio_set_direction(PIN, GpioDir::Input);
+    gpio_inject(PIN, true);
+    azos_config::CFG_ESTOP_GPIO_PIN.store(PIN, core::sync::atomic::Ordering::Relaxed);
+    let end = azos_time::now() + 3 * azos_time::TIMER_FREQ;
+    while !azos_actuation::estop::stop_pin_is_read() || azos_actuation::estop::stop_reader_missing() {
+        if azos_time::now() > end {
+            return Err("the kill-switch task did not take the stop pin, or the signed stop has no reader");
+        }
+        azos_sched::task_block(azos_sched::WaitReason::Timer(azos_time::now() + azos_time::TIMER_FREQ / 100));
+    }
+    Ok(())
+}
 /// The robot cell drives its wheels on PWM 0 and 1, which a quad's mixer writes as ESC 0 and 1, and the ESC refuses a wheel's channel.
 /// A drone board has those channels free: the wheels move to the last two, past the ESCs, the payload gripper (4) and the buzzer (5).
-#[cfg(all(feature = "use-robot", any(feature = "rt-panic-canary", feature = "rc-failsafe-smoke")))]
+#[cfg(all(feature = "use-robot", any(feature = "rt-panic-canary", feature = "rc-failsafe-smoke", feature = "loop-stall-smoke", feature = "fence-refuse-smoke")))]
 pub(crate) fn wheels_off_the_esc_channels() -> WheelsSetup {
     use azos_drv_actuator::pwm::PWM_MAX_CHANNELS;
     /// `(pwm channel, dir_a, dir_b)` by wheel id. The direction pins are `robot_init`'s.
@@ -199,6 +218,8 @@ pub(crate) mod kcall;
 // An endpoint changes server under load and no call is lost.
 #[cfg(feature = "ktest")]
 pub(crate) mod ipc_handover;
+#[cfg(feature = "ktest")]
+pub(crate) mod ipc_reply_caps;
 // A descriptor-form call that carries a deadline waits on the timer.
 #[cfg(feature = "ktest")]
 pub(crate) mod ipc_user_deadline;
@@ -206,6 +227,9 @@ pub(crate) mod ipc_user_deadline;
 pub(crate) mod irqoff_bounds;
 #[cfg(feature = "ktest")]
 pub(crate) mod ipc_fastpath;
+// A descriptor-form call goes to a parked server as a register-form call does, and meets the same checks.
+#[cfg(feature = "ktest")]
+pub(crate) mod ipc_fastpath_desc;
 // A wake of a task on another hart rings that hart.
 #[cfg(feature = "ktest")]
 pub(crate) mod wake_ipi;
@@ -239,6 +263,8 @@ pub(crate) mod timer_heap_smoke;
 pub(crate) mod preempt_account_smoke;
 #[cfg(all(feature = "ktest", feature = "use-robot"))]
 pub(crate) mod commander_exit;
+#[cfg(all(feature = "ktest", feature = "use-robot"))]
+pub(crate) mod wheel_guard;
 #[cfg(all(feature = "ktest", feature = "use-robot", feature = "effect-gate"))]
 mod held_wheel;
 #[cfg(feature = "ktest")]
@@ -305,6 +331,13 @@ pub(crate) fn spawn_sched_smokes(num_cpus: usize) {
     smokes::thermal_smoke::spawn();
 }
 
+fn power_off_once_armed_task(_: usize) {
+    while azos_wdt::armed_timeout_ms() == 0 {
+        azos_syscall::sleep::sleep_ms(100);
+    }
+    let _ = azos_syscall::handlers::power_off_orderly();
+}
+
 /// `kernel_main`'s ring-3 driver, safety and refusal smokes, in its order. Inlined, as every boot phase.
 #[inline(always)]
 pub(crate) fn spawn_system_smokes() {
@@ -317,6 +350,9 @@ pub(crate) fn spawn_system_smokes() {
     #[cfg(feature = "power-off-durability-smoke")]
     azos_sched::task_create_affinity("durable-smoke", power_off_durability_smoke_task, 0,
                                          azos_sched::DEFAULT_PRIORITY, 1);
+    if canary!("power-off-once-armed") {
+        azos_sched::task_create("wdt-off-smoke", power_off_once_armed_task, 0, azos_sched::DEFAULT_PRIORITY);
+    }
     #[cfg(feature = "orderly-drain-smoke")]
     azos_sched::task_create("drain-smoke", orderly_drain_smoke_task, 0, azos_sched::DEFAULT_PRIORITY);
 
@@ -399,6 +435,9 @@ pub(crate) fn spawn_system_smokes() {
 
     #[cfg(feature = "rc-failsafe-smoke")]
     azos_sched::task_create("rc-failsafe-smoke", rc_failsafe_smoke_task, 0,
+                            azos_sched::DEFAULT_PRIORITY);
+    #[cfg(feature = "loop-stall-smoke")]
+    azos_sched::task_create("loop-stall-smoke", loop_stall_smoke_task, 0,
                             azos_sched::DEFAULT_PRIORITY);
     #[cfg(feature = "rc-stick-smoke")]
     azos_sched::task_create("rc-stick-smoke", rc_stick_smoke_task, 0,

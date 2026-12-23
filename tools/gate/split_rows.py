@@ -9,6 +9,7 @@ the original branch point, then runs the migration with TARGET's own reader.
 Use --prove to compare the live dry-run before and after and run the guards;
 with --base it also runs tools/gate/split_equiv.py against that checkout.
 """
+import os
 import argparse
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -18,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "."))
 import gate_rows
 import row_layout as layout
 

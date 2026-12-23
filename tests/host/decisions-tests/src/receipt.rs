@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 // Offsets are written out here, apart from the crate's constants, so a change on either side goes red.
 
-use azos_decision::{Cite, ProvError, PRESENT_ROW, ProvenanceRecord, PROVENANCE_SIZE, PROVENANCE_VERSION, PROVENANCE_WORDS};
+use azos_decision::{origin, tier, Cite, ProvError, PRESENT_ROW, ProvenanceRecord, PROVENANCE_SIZE, PROVENANCE_VERSION, PROVENANCE_WORDS};
 use azos_decision::{PRESENT_AUTHORITY, PRESENT_CLOCK, PRESENT_IMAGE, PRESENT_SITE, PRESENT_SLACK};
 use core::mem::offset_of;
 
@@ -57,7 +57,7 @@ fn receipt_full_form_matches_the_design_table() {
     assert_eq!(le64(&b, 80), 0x6162_6364_6566_6768);
     assert_eq!((le32(&b, 88), le32(&b, 92)), (0x7172_7374, 0x8182_8384));
     assert_eq!((le16(&b, 96), le16(&b, 98)), (0x9192, 0x01FF));
-    assert_eq!((b[100], b[101], le16(&b, 102)), (0xB1, 0xB2, 0));
+    assert_eq!((b[100], b[101], b[102], b[103]), (0xB1, 0xB2, 0, 0));
     assert_eq!((le16(&b, 104), le16(&b, 106), le32(&b, 108), le32(&b, 112), le32(&b, 116)), (0xC1C2, 0, 0xC3C4_C5C6, 0xC7C8_C9CA, 0));
     assert_eq!(le64(&b, 120), 0xCBCC_CDCE_CFD0_D1D2);
     assert_eq!((le16(&b, 128), le32(&b, 132), le32(&b, 136)), (0xE1E2, 0xE3E4_E5E6, 0xE7E8_E9EA));
@@ -100,11 +100,12 @@ fn receipt_decoder_refuses_another_version_and_reserved_bytes() {
         b[2] = v;
         assert_eq!(ProvenanceRecord::from_bytes(&b), Err(ProvError::Version { form: "decision/full", reader: (1, 0), record: (v & 0xF, v >> 4) }), "version {v}");
     }
-    for at in [102usize, 103] {
-        let mut b = good;
-        b[at] = 1;
-        assert_eq!(ProvenanceRecord::from_bytes(&b), Err(ProvError::Reserved), "reserved byte {at}");
-    }
+    let mut b = good;
+    b[102] = origin::LAST + 1;
+    assert_eq!(ProvenanceRecord::from_bytes(&b), Err(ProvError::Origin(origin::LAST + 1)));
+    let mut b = good;
+    b[103] = tier::LAST + 1;
+    assert_eq!(ProvenanceRecord::from_bytes(&b), Err(ProvError::Tier(tier::LAST + 1)));
     assert_eq!(ProvenanceRecord::from_bytes(&good[..151]), Err(ProvError::Short));
 }
 
@@ -203,4 +204,26 @@ fn receipt_provenance_follows_the_symbol() {
         assert_eq!(p.present & bits, 0);
         assert_eq!((p.topology_row_id, p.present & PRESENT_ROW), (4, PRESENT_ROW));
     }
+}
+
+#[test]
+fn prov_origin_tier_are_fields() {
+    let mut p = sentinel();
+    (p.origin, p.tier) = (origin::AGENT_COMPOSED, tier::PERSONAL);
+    let b = p.to_bytes();
+    assert_eq!((b[102], b[103]), (5, 2));
+    assert_eq!(ProvenanceRecord::from_bytes(&b), Ok(p));
+    assert_eq!(ProvenanceRecord::from_words(&p.to_words()), p);
+    assert_eq!(offset_of!(ProvenanceRecord, origin), 102);
+    assert_eq!(offset_of!(ProvenanceRecord, tier), 103);
+    assert_eq!(le64(&b, 96) >> 48, 5 | 2 << 8, "origin and tier are the top bytes of word 12");
+}
+
+#[test]
+fn new_rule_id_is_additive() {
+    let mut p = ProvenanceRecord::new(0xEE, 1, 7, [1, 2, 3]);
+    p.present = 0xFF00;
+    let b = p.to_bytes();
+    assert_eq!(ProvenanceRecord::from_bytes(&b), Ok(p), "an unknown rule id and unknown present bits decode at the same minor");
+    assert!(azos_decision::rule_info(0xEE).is_none());
 }

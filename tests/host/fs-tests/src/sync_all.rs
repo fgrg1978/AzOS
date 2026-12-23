@@ -40,6 +40,7 @@ impl FileSystem for Fake {
     fn unlink(&self, _: &InodeKey) -> Result<(), FsErr> { Err(FsErr::Io) }
     fn read_at(&self, _: &InodeKey, _: u64, _: &mut [u8]) -> Result<usize, FsErr> { Ok(0) }
     fn write_at(&self, _: &InodeKey, _: u64, _: &[u8]) -> Result<usize, FsErr> { Err(FsErr::Io) }
+    fn write_inside(&self, _: &InodeKey, _: u64, _: &[u8]) -> Result<usize, FsErr> { Err(FsErr::Io) }
     fn flush_request(&self) -> Option<u64> { self.ticket.then_some(7) }
     fn flush_done(&self, t: u64) -> Option<Result<(), FsErr>> {
         assert_eq!(t, 7, "the ticket asked for is the one waited on");
@@ -131,6 +132,7 @@ fn a_ticket_nobody_answers_for_is_a_failure() {
         fn unlink(&self, _: &InodeKey) -> Result<(), FsErr> { Err(FsErr::Io) }
         fn read_at(&self, _: &InodeKey, _: u64, _: &mut [u8]) -> Result<usize, FsErr> { Ok(0) }
         fn write_at(&self, _: &InodeKey, _: u64, _: &[u8]) -> Result<usize, FsErr> { Err(FsErr::Io) }
+        fn write_inside(&self, _: &InodeKey, _: u64, _: &[u8]) -> Result<usize, FsErr> { Err(FsErr::Io) }
         fn flush_request(&self) -> Option<u64> { Some(1) }
     }
     static N: NoDone = NoDone;

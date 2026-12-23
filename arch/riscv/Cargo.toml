@@ -36,6 +36,12 @@ irq-nomem-canary = []
 # stand-in for a reset value that opens U-mode's cache-block instructions.
 # The ktest `user_visible_state_is_set_on_every_cpu` must go red.
 el0-state-canary = []
+# Host-test canary of `ext/hv` (tests/host/hv-tests, arch-tests): an illegal instruction in a guest ends its vCPU.
+canary-guest-illegal-fatal = []
+# Host-test canary of `ext/hv` (tests/host/hv-tests): two vCPUs of a VM on one hart keep each other's translations.
+canary-guest-tlb-shared = []
+# The previous vCPU's `vsatp` stays on while the hart takes the next VM.
+canary-stale-vsatp = []
 
 [dependencies]
 azos_limits = { package = "azos_limits_core", path = "../../crates/core/limits/core" }

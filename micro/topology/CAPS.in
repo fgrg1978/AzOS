@@ -30,7 +30,7 @@ mem_pages = 2
 start = true
 caps = [
     { kind = "endpoint", target = "endpoint.echo", perm = "w" },
-    { kind = "device", target = "mmio.0", perm = "w" },
+    { kind = "device", target = "mmio.0", perm = "rw" },
     { kind = "memobj", target = "pipeline.cam", perm = "rw" },
     { kind = "node", target = "SPAWNEE.ELF", perm = "x" },
     { kind = "node", target = "FAULTER.ELF", perm = "x" },

@@ -181,6 +181,41 @@ class SplitRows(GateCase):
         src.write_text("")
         self.assert_rejected("belongs in rows/beta")
 
+    def move_loop_to_alpha(self, deps):
+        """The `loop` rows in alpha.sh, their manifest lines still in beta.tsv."""
+        src, dst = (self.parts / p for p in ("beta.sh", "alpha.sh"))
+        dst.write_text(dst.read_text() + src.read_text())
+        src.write_text("")
+        table = self.parts / "beta.tsv"
+        table.write_text(table.read_text().replace("kernel/b.rs", deps))
+
+    def write_tables(self):
+        old = gate_rows.read_manifest(self.root)
+        with patch.object(gate_rows.azos_tools, "ROOT", str(self.root)), patch.multiple(
+                gate_rows, ROOT=str(self.root), required_deps=lambda r: {}, read_manifest=lambda: old):
+            gate_rows.write_manifest()
+
+    def test_row_stays_with_an_owner(self):
+        self.move_loop_to_alpha("kernel/b.rs kernel/a.rs")
+        self.assert_rejected("belongs in rows/alpha")
+        self.write_tables()
+        self.assertIn("loop rv", (self.parts / "alpha.tsv").read_text())
+        self.assertEqual(gate_rows.check_areas(self.root), 0)
+
+    def test_row_leaves_a_non_owner(self):
+        self.move_loop_to_alpha("kernel/b.rs")
+        self.write_tables()
+        self.assert_rejected("belongs in rows/beta")
+
+    def test_mutant_row_follows_the_file_it_breaks(self):
+        table = self.root / "tools/test/mutants.tsv"
+        table.parent.mkdir(parents=True)
+        table.write_text("broken\tkernel/b.rs\tx\ty\tsome-tests\ta_test\t-\n")
+        row = {"line": 1, "key": "m", "fn": "mutant_row", "args": ["m", "broken"], "body": ""}
+        manifest = {"m": ("n1", "kernel/a.rs")}
+        self.assertEqual(row_layout.row_areas(self.root, [row], manifest), {1: "beta"})
+        self.assertEqual(row_layout.row_areas(self.root, [row], manifest, {1: "alpha"}), {1: "alpha"})
+
     def test_source_order(self):
         a, b = map(row_layout.source, ("alpha", "beta"))
         self.main.write_text(self.main.read_text().replace(a + b, b + a))

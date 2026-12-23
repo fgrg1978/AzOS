@@ -6,8 +6,8 @@
 # appear; when one shrinks or goes, lower it in the same commit with
 # `python3 tools/lint/duplication_lint.py --update`.
 # tokens	file	file
-2289	crates/core/libsys/src/lib.rs	crates/core/libsys/src/lib.rs
-1657	crates/core/libsys/src/lib.rs	crates/core/stdrt/src/sys.rs
+1813	crates/core/rt-core/src/trap.rs	crates/core/rt-core/src/trap.rs
+454	crates/core/libsys/src/lib.rs	crates/core/libsys/src/lib.rs
+231	crates/core/libsys/src/lib.rs	crates/core/rt-core/src/trap.rs
 286	crates/core/stdrt/src/net.rs	crates/core/stdrt/src/net.rs
-220	crates/core/stdrt/src/sys.rs	crates/core/stdrt/src/sys.rs
 155	crates/core/stdrt/src/alloc.rs	userspace/lib/ualloc/src/native.rs

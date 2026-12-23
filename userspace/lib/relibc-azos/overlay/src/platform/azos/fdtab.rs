@@ -18,11 +18,15 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 
-use super::{errno_code, pure::DirEntry};
+use azos_libsys::{pipe::PipeEnd, targets::File, CapRef};
+
+use azos_abi::fs::Cursor;
+
+use super::{errno_of, pure::DirEntry};
 use crate::{
     error::{Errno, Result},
     header::{
-        errno::{EBADF, EINVAL, EMFILE},
+        errno::{EBADF, EINVAL, EMFILE, ENOMEM},
         fcntl::{
             F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL, FD_CLOEXEC, O_ACCMODE,
             O_APPEND, O_CLOEXEC, O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY,
@@ -49,12 +53,12 @@ pub(crate) enum Kind {
 }
 
 /// `OpenFile::handle` of the console's input stream.
-pub(crate) const STDIN_STREAM: u32 = 0;
+pub(crate) const STDIN_STREAM: azos_abi::cap::HandleWord = 0;
 
 /// An open file description.
 pub(crate) struct OpenFile {
     pub kind: Kind,
-    pub handle: u32,
+    pub handle: azos_abi::cap::HandleWord,
     /// Absolute path at open, NUL-terminated. `F_GETPATH` only.
     /// A later rename changes this report, not the object the fd acts on.
     pub opened_as: Option<Box<[u8]>>,
@@ -64,11 +68,13 @@ pub(crate) struct OpenFile {
     pub status: AtomicI32,
     /// Index of the next directory entry.
     pub dpos: AtomicU64,
+    /// A file's place. Held across a read or a write, so two threads never take the same bytes.
+    pub cursor: Mutex<Cursor>,
     gone: AtomicBool,
 }
 
 impl OpenFile {
-    pub(crate) fn new(kind: Kind, handle: u32, opened_as: Option<Box<[u8]>>, status: c_int) -> Arc<Self> {
+    pub(crate) fn new(kind: Kind, handle: azos_abi::cap::HandleWord, opened_as: Option<Box<[u8]>>, status: c_int) -> Arc<Self> {
         Arc::new(Self {
             kind,
             handle,
@@ -76,6 +82,7 @@ impl OpenFile {
             entries: Box::default(),
             status: AtomicI32::new(status),
             dpos: AtomicU64::new(0),
+            cursor: Mutex::new(Cursor::new(0, status & O_APPEND != 0)),
             gone: AtomicBool::new(false),
         })
     }
@@ -89,8 +96,19 @@ impl OpenFile {
             entries,
             status: AtomicI32::new(O_RDONLY),
             dpos: AtomicU64::new(0),
+            cursor: Mutex::new(Cursor::new(0, false)),
             gone: AtomicBool::new(false),
         })
+    }
+
+    /// The file capability, `EBADF` for anything else.
+    pub(crate) fn file(&self) -> Result<CapRef<'_, File>> {
+        CapRef::from_raw(self.handle).filter(|_| self.kind == Kind::File).ok_or(Errno(EBADF))
+    }
+
+    /// The pipe end, `EBADF` for anything else.
+    pub(crate) fn pipe(&self) -> Result<PipeEnd> {
+        PipeEnd::from_word(self.handle).filter(|_| self.kind == Kind::Pipe).ok_or(Errno(EBADF))
     }
 
     /// Lent to a child. Drop must not close it.
@@ -116,7 +134,7 @@ impl OpenFile {
 impl Drop for OpenFile {
     fn drop(&mut self) {
         if matches!(self.kind, Kind::File | Kind::Pipe) && !self.gone.load(Ordering::Acquire) {
-            let _ = azos_libsys::close_typed(self.handle);
+            let _ = azos_posix_compat::close_typed(self.handle);
         }
     }
 }
@@ -201,12 +219,16 @@ pub(crate) fn fcntl(fd: c_int, cmd: c_int, arg: c_ulonglong) -> Result<c_int> {
 }
 
 pub(crate) fn pipe2(mut fildes: Out<[c_int; 2]>, flags: c_int) -> Result<()> {
-    // A pipe is a byte ring in a shared mapping. Each end is a token.
+    // A pipe is a byte ring in a shared mapping. Each end is a `PipeEnd`.
     // `dup` shares it. The last close releases it.
-    let ends = azos_libsys::pipe::create().map_err(|e| errno_code(e.code()))?;
+    // `pipe` has no EDQUOT: a spent budget is no memory for it.
+    let ends = azos_libsys::pipe::create().map_err(|e| match e {
+        azos_libsys::call_error::MemError::Quota => Errno(ENOMEM),
+        e => errno_of(e),
+    })?;
     let cloexec = flags & O_CLOEXEC != 0;
     let status = flags & O_NONBLOCK;
-    let r = match install(OpenFile::new(Kind::Pipe, ends[0], None, O_RDONLY | status), cloexec, 0) {
+    let r = match install(OpenFile::new(Kind::Pipe, ends[0].to_word(), None, O_RDONLY | status), cloexec, 0) {
         Ok(r) => r,
         Err(e) => {
             let _ = azos_libsys::pipe::close(ends[0]);
@@ -214,7 +236,7 @@ pub(crate) fn pipe2(mut fildes: Out<[c_int; 2]>, flags: c_int) -> Result<()> {
             return Err(e);
         }
     };
-    let w = match install(OpenFile::new(Kind::Pipe, ends[1], None, O_WRONLY | status), cloexec, 0) {
+    let w = match install(OpenFile::new(Kind::Pipe, ends[1].to_word(), None, O_WRONLY | status), cloexec, 0) {
         Ok(w) => w,
         Err(e) => {
             let _ = close(r);
@@ -228,36 +250,31 @@ pub(crate) fn pipe2(mut fildes: Out<[c_int; 2]>, flags: c_int) -> Result<()> {
 
 /// Install the roles the spawner lent. `libsys` already read the startup block.
 /// `In` is 0, `Out` is 1, `Log` is 2, `Grant(n)` is 3+n: a file handle or a
-/// pipe token whose region `libsys` adopted. If the console was lent and no
+/// pipe end whose region `libsys` mapped. If the console was lent and no
 /// handle took `Out` or `Log`, those two are the console. `In` is never the
 /// console; input is the `In` lend, or absent. Two roles on one handle
 /// (`2>&1`) share a description, so closing one leaves the other open.
 pub(crate) fn init_stdio() {
     use azos_libsys::roles::{role, Lent, Role};
-    use azos_libsys::{cap_info, pipe, STDERR, STDOUT};
+    use azos_libsys::{caps, STDERR, STDOUT};
     let console = role(Role::Console).is_some();
-    let mut seen: Vec<(u32, Arc<OpenFile>)> = Vec::new();
+    let mut seen: Vec<(azos_abi::cap::HandleWord, Arc<OpenFile>)> = Vec::new();
     for fd in 0..super::pure::CHILD_FDS {
-        let Some(r) = Role::from_linux_fd(fd) else { continue };
-        let file = match role(r).map(|l| l.what) {
+        let Some(r) = azos_linux_abi::startup::role_of(fd) else { continue };
+        let lent = role(r);
+        let file = match lent.map(|l| l.what) {
             None if console && matches!(r, Role::Out | Role::Log) => {
                 // `libsys` console streams are write-only.
                 let stream = if r == Role::Log { STDERR } else { STDOUT };
-                OpenFile::new(Kind::Console, stream as u32, None, O_WRONLY)
+                OpenFile::new(Kind::Console, stream as azos_abi::cap::HandleWord, None, O_WRONLY)
             }
             None | Some(Lent::Console) => continue,
-            Some(Lent::Pipe(tok)) => {
-                let status = match pipe::end_of(tok) {
-                    Some(azos_libsys::pipe::End::Read) => O_RDONLY,
-                    _ => O_WRONLY,
-                };
-                OpenFile::new(Kind::Pipe, tok, None, status)
-            }
+            Some(Lent::Pipe(end)) => OpenFile::new(Kind::Pipe, end.to_word(), None, if end.writes() { O_WRONLY } else { O_RDONLY }),
             Some(Lent::Handle(h)) => {
                 if let Some((_, f)) = seen.iter().find(|(k, _)| *k == h) {
                     f.clone()
                 } else {
-                    let Ok(info) = cap_info(h) else { continue };
+                    let Ok(info) = caps::describe(h) else { continue };
                     let read = info.rights & 1 != 0;
                     let write = info.rights & 2 != 0;
                     let status = match (read, write) {
@@ -266,6 +283,9 @@ pub(crate) fn init_stdio() {
                         _ => O_RDONLY,
                     };
                     let f = OpenFile::new(Kind::File, h, None, status);
+                    // An unanswered question is a handle that only adds: it loses nothing of the file.
+                    let adds = write && f.file().ok().is_none_or(|c| azos_libsys::fs::only_adds(c).unwrap_or(true));
+                    *f.cursor.lock() = Cursor::new(lent.map_or(0, |l| l.at), adds);
                     seen.push((h, f.clone()));
                     f
                 }
@@ -275,10 +295,9 @@ pub(crate) fn init_stdio() {
     }
 }
 
-/// What spawn would hand over: role-numbered fds that are not `FD_CLOEXEC`.
-pub(crate) fn inheritable() -> Vec<Option<Arc<OpenFile>>> {
-    let t = TABLE.lock();
-    (0..super::pure::CHILD_FDS)
-        .map(|i| t[i].as_ref().filter(|s| !s.cloexec).map(|s| s.file.clone()))
+/// File actions run before close-on-exec and may close a high descriptor.
+pub(crate) fn spawn_slots() -> Vec<Option<(Arc<OpenFile>, bool)>> {
+    TABLE.lock().iter()
+        .map(|entry| entry.as_ref().map(|slot| (slot.file.clone(), slot.cloexec)))
         .collect()
 }

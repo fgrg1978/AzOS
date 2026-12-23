@@ -66,6 +66,9 @@ ignore  = [
     { id = "RUSTSEC-2024-0436", reason = "paste is a build-time proc-macro of the vendored TLS provider; it is unmaintained, not vulnerable, and no code of it is linked." },
     { id = "RUSTSEC-2026-0387", reason = "P-256/P-384 and ECDSA disabled in every TLS/QUIC config (X25519 + Ed25519 only); unreachable. Drop it with the RustCrypto 0.7 migration." },
     { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend only; every target build forces the serial backend (mk/vars.mk). Drop it in the change that moves curve25519-dalek to >= 5.1." },
+    { id = "CVE-2026-29007", reason = "PROT_TCP: u-boot 2026.10, fixed only in 2027.01: the netboot build has it off and tools/gate/netboot/uboot_build.sh refuses a config with it" },
+    { id = "CVE-2026-29008", reason = "PROT_TCP: u-boot 2026.10, fixed only in 2027.01: the netboot build has it off and tools/gate/netboot/uboot_build.sh refuses a config with it" },
+    { id = "CVE-2026-71972", reason = "VIDEO_BMP_RLE8: u-boot 2026.10, fixed only in 2027.01: the netboot build has it off and tools/gate/netboot/uboot_build.sh refuses a config with it" },
 ]
 
 # ── Licenses: AzOS is "Apache-2.0 OR GPL-2.0-only", so every dependency

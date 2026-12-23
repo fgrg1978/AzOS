@@ -28,13 +28,16 @@ fn min_hold_ms() -> u64 {
 }
 
 static DRIVES: std::sync::Mutex<Vec<(u16, u8)>> = std::sync::Mutex::new(Vec::new());
+/// How many drives the wheel takes before it refuses.
+static TAKEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
 static RELEASES: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
 /// When set, the next release driver call lets wheel 1 miss a deadline again.
 static MISS_DURING_RELEASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn mock_drive(subject: u16, op: u8) -> bool {
-    DRIVES.lock().unwrap_or_else(|e| e.into_inner()).push((subject, op));
-    true
+    let mut drives = DRIVES.lock().unwrap_or_else(|e| e.into_inner());
+    drives.push((subject, op));
+    drives.len() <= TAKEN.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 fn mock_release(subject: u16) -> bool {
@@ -90,6 +93,7 @@ impl Scene {
         DRIVES.lock().unwrap_or_else(|e| e.into_inner()).clear();
         RELEASES.lock().unwrap_or_else(|e| e.into_inner()).clear();
         MISS_DURING_RELEASE.store(false, std::sync::atomic::Ordering::SeqCst);
+        TAKEN.store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
         at(T0);
         safe_state::clear_holds_for_test();
         estop::test_reset_operator_authority();
@@ -365,4 +369,23 @@ fn a_release_lifts_the_device_layers_hold_and_a_returning_hold_is_driven_again()
     assert!(safe_state::held(KIND_MOTOR, 1), "the new miss's hold was lost");
     assert_eq!(drives(), vec![(1, OP_COAST), (1, OP_COAST), (1, OP_COAST)],
         "the hold that came back during the release was not driven again");
+}
+
+/// The wheel refuses the drive of the hold that came back, and keeps turning under the command of the new miss: the machine stops.
+///
+/// Mutant `release-refusal-dropped`.
+#[test]
+fn refused_redrive_stops() {
+    let _g = fresh();
+    let s = Scene::new();
+    let since = stall_wheel_1();
+    at(since + (min_hold_ms() + 1) * MS);
+    MISS_DURING_RELEASE.store(true, std::sync::atomic::Ordering::SeqCst);
+    TAKEN.store(2, std::sync::atomic::Ordering::SeqCst);
+    assert!(!estop::estop_is_active());
+    assert_eq!(safe_state::release(KIND_MOTOR, 1, 3, &sign(&s.key, 3)), Ok(()));
+    assert_eq!(drives().len(), 3);
+    assert!(estop::estop_is_active(), "a wheel that refused its safe state keeps turning");
+    TAKEN.store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+    estop::estop_release(estop::ReleaseAuthority::for_test());
 }

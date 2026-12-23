@@ -172,10 +172,11 @@ pub trait Env {
     /// Monotonic time, ns.
     fn now_ns(&mut self) -> u64;
     /// Map the memory object behind a capability this task holds.
-    fn map(&mut self, cap: u32) -> Option<Mapped>;
-    /// Unmap `cap` and drop it. Also used when `open` was refused and the object
-    /// was never mapped.
-    fn release(&mut self, cap: u32);
+    fn map(&mut self, cap: azos_abi::cap::HandleWord) -> Option<Mapped>;
+    /// Unmap what [`Env::map`] mapped.
+    fn unmap(&mut self, m: &Mapped);
+    /// Close the handle `cap`. Another stream may map the same object through its own handle: that stays.
+    fn release(&mut self, cap: azos_abi::cap::HandleWord);
     /// Wake the sleeper on the ring index word at `addr`.
     fn wake(&mut self, addr: usize);
     /// Write one console line.
@@ -193,7 +194,7 @@ pub trait Env {
     fn dev_close(&mut self);
     /// Open capture on the device with the client's three objects, for the task
     /// `on_behalf` names. Resolved in this task's table; `Ok` leaves them there.
-    fn lease_open(&mut self, params: Params, ready: u32, done: u32, arena: u32, on_behalf: u64) -> Result<Opened, u32>;
+    fn lease_open(&mut self, params: Params, ready: azos_abi::cap::HandleWord, done: azos_abi::cap::HandleWord, arena: azos_abi::cap::HandleWord, on_behalf: u64) -> Result<Opened, u32>;
     fn lease_start(&mut self) -> Result<(), u32>;
     fn lease_stop(&mut self) -> Result<(), u32>;
     fn lease_drain(&mut self) -> Result<(), u32>;
@@ -231,7 +232,8 @@ struct Cur {
 struct Stream {
     badge: u32,
     geo: snd::Geometry,
-    caps: [u32; 3],
+    caps: [azos_abi::cap::HandleWord; 3],
+    maps: [Mapped; 3],
     ready: SpscSlots<SLOT_WORDS>,
     done: SpscSlots<SLOT_WORDS>,
     arena: usize,
@@ -313,8 +315,8 @@ impl Stream {
             // take` is within the period's `frames`, which are within
             // `period_frames`, and `open` mapped an arena of at least
             // `arena_bytes`. The memory is the client's, shared with it: a
-            // sample it changes while this reads is a torn sample, not a
-            // fault. In the language's terms that is a data race, so nothing
+            // sample it changes while this reads is a torn sample, and an arena
+            // it takes back reads as zeros (`Env::map`). In the language's terms that is a data race, so nothing
             // may index, branch or size by a sample's value: `accumulate` only
             // adds each sample into the mix once.
             let src = unsafe { core::slice::from_raw_parts((self.arena + off) as *const u8, take as usize * fb) };
@@ -349,7 +351,7 @@ impl Stream {
 /// Capture stream lent through to one client.
 struct Lease {
     badge: u32,
-    caps: [u32; 3],
+    caps: [azos_abi::cap::HandleWord; 3],
     xruns_seen: u32,
     polled_ns: u64,
 }
@@ -415,21 +417,36 @@ fn out_err<T: Default>(code: u32) -> Out<T> {
 }
 
 impl<E: Env> Server<E> {
-    pub fn new(env: E, limits: Limits) -> Server<E> {
-        Server {
-            env,
-            limits,
-            caller: 0,
-            call: 0,
-            streams: [const { None }; STREAMS_MAX],
-            lease: None,
-            lease_cache: None,
-            dev: None,
-            info: None,
-            retry_at: 0,
-            acc: [0; ACC_MAX],
-            playback: false,
+    /// Construct directly in the server's permanent storage before either thread can use it.
+    pub fn init_in(dst: &mut core::mem::MaybeUninit<Self>, env: E, limits: Limits) {
+        let p = dst.as_mut_ptr();
+        // SAFETY: dst is exclusive and aligned. Initialize each field before the caller
+        // publishes the server. Raw field pointers never reference an uninitialized Stream.
+        unsafe {
+            (&raw mut (*p).env).write(env);
+            (&raw mut (*p).limits).write(limits);
+            (&raw mut (*p).caller).write(0);
+            (&raw mut (*p).call).write(0);
+            let slots = (&raw mut (*p).streams).cast::<Option<Stream>>();
+            for i in 0..STREAMS_MAX {
+                slots.add(i).write(None);
+            }
+            (&raw mut (*p).lease).write(None);
+            (&raw mut (*p).lease_cache).write(None);
+            (&raw mut (*p).dev).write(None);
+            (&raw mut (*p).info).write(None);
+            (&raw mut (*p).retry_at).write(0);
+            (&raw mut (*p).acc).write_bytes(0, 1);
+            (&raw mut (*p).playback).write(false);
         }
+    }
+
+    #[cfg(test)]
+    pub fn new(env: E, limits: Limits) -> Self {
+        let mut dst = core::mem::MaybeUninit::uninit();
+        Self::init_in(&mut dst, env, limits);
+        // SAFETY: init_in initialized every field.
+        unsafe { dst.assume_init() }
     }
 
     /// Playback serving on or off. The mixer thread reports this once, after
@@ -480,10 +497,32 @@ impl<E: Env> Server<E> {
         self.lease.as_ref().is_some_and(|l| l.badge == self.caller)
     }
 
-    fn release_all(&mut self, caps: [u32; 3]) {
+    fn release_all(&mut self, caps: [azos_abi::cap::HandleWord; 3]) {
         for c in caps {
             self.env.release(c);
         }
+    }
+
+    fn unmap_all(&mut self, maps: &[Mapped]) {
+        for m in maps {
+            self.env.unmap(m);
+        }
+    }
+
+    /// All three objects, or none left mapped.
+    fn map_all(&mut self, caps: [azos_abi::cap::HandleWord; 3]) -> Option<[Mapped; 3]> {
+        let mut maps = [Mapped { va: 0, bytes: 0, rw: false }; 3];
+        for (i, cap) in caps.into_iter().enumerate() {
+            match self.env.map(cap) {
+                Some(m) => maps[i] = m,
+                None => {
+                    let mapped = if cfg!(feature = "canary-audiod-refused-open-kept") { 0 } else { i };
+                    self.unmap_all(&maps[..mapped]);
+                    return None;
+                }
+            }
+        }
+        Some(maps)
     }
 
     /// Device playback parameters: its rate and channels, s16, a period no
@@ -692,6 +731,7 @@ impl<E: Env> Server<E> {
     fn drop_stream(&mut self, slot: usize) {
         if let Some(s) = self.streams[slot].take() {
             self.release_all(s.caps);
+            self.unmap_all(&s.maps);
         }
     }
 
@@ -871,7 +911,7 @@ impl<E: Env> Server<E> {
         self.lease_cache = if self.lease_of_caller() { self.env.lease_status().ok() } else { None };
     }
 
-    fn open_inner(&mut self, params: Params, caps: [u32; 3]) -> Out<Opened> {
+    fn open_inner(&mut self, params: Params, caps: [azos_abi::cap::HandleWord; 3]) -> Out<Opened> {
         if self.caller == 0 {
             return out_err(outcome::DENIED);
         }
@@ -913,10 +953,9 @@ impl<E: Env> Server<E> {
         let Some(slot) = self.streams.iter().take(table).position(Option::is_none) else {
             return out_err(outcome::BUSY);
         };
-        let (Some(r), Some(d), Some(a)) = (self.env.map(caps[0]), self.env.map(caps[1]), self.env.map(caps[2])) else {
-            return out_err(outcome::BAD_ARGUMENT);
-        };
-        let (Some(rs), Some(ds)) = (slots_for(r.bytes), slots_for(d.bytes)) else { return out_err(outcome::BAD_ARGUMENT) };
+        let Some(maps @ [r, d, a]) = self.map_all(caps) else { return out_err(outcome::BAD_ARGUMENT) };
+        // Too small for two slots is too small for the periods.
+        let (rs, ds) = (slots_for(r.bytes).unwrap_or(0), slots_for(d.bytes).unwrap_or(0));
         // Each queue fits the periods and the end marker, the three objects are
         // distinct, and the arena holds every period.
         // Both ends write a queue (the consumer moves the tail). A read-only
@@ -930,6 +969,7 @@ impl<E: Env> Server<E> {
             || d.va == a.va
             || (a.bytes as u64) < geo.arena_bytes
         {
+            self.unmap_all(&maps);
             return out_err(outcome::BAD_ARGUMENT);
         }
         let now = self.env.now_ns();
@@ -937,6 +977,7 @@ impl<E: Env> Server<E> {
             badge: self.caller,
             geo,
             caps,
+            maps,
             ready: SpscSlots { base: r.va, cap: rs },
             done: SpscSlots { base: d.va, cap: ds },
             arena: a.va,
@@ -953,7 +994,7 @@ impl<E: Env> Server<E> {
     }
 
     /// Capture. The kernel's gate decides, on the client's own objects.
-    fn open_capture(&mut self, params: Params, caps: [u32; 3], info: &Info) -> Out<Opened> {
+    fn open_capture(&mut self, params: Params, caps: [azos_abi::cap::HandleWord; 3], info: &Info) -> Out<Opened> {
         if !self.limits.capture || info.dirs & DIR_CAPTURE == 0 {
             return out_err(outcome::UNSUPPORTED);
         }
@@ -971,7 +1012,7 @@ impl<E: Env> Server<E> {
         }
         // Ask even when a lease is already held. The kernel refuses a task that
         // lacks the effect before it says the device is busy, and it records
-        // every attempt under the client's name.
+        // every refusal under the client's name.
         let r = self.env.lease_open(params, caps[0], caps[1], caps[2], self.call);
         self.log_capture_attempt(r.as_ref().err().copied());
         match r {

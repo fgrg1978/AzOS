@@ -24,8 +24,6 @@ tools/dev/rename_tests.py.
   test_names.py --self-test   canaries on fixtures and a throwaway git repo
 """
 
-import area_tables
-
 import collections
 import contextlib
 import os
@@ -36,6 +34,7 @@ import tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
 import azos_tools  # noqa: E402
+import area_tables  # noqa: E402
 
 ROOT = azos_tools.ROOT
 BASELINE = "tools/lint/test_names.tsv"

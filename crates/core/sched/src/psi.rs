@@ -1,0 +1,341 @@
+// SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+// SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+//! CPU pressure of a Domain: how long some of its tasks waited for a CPU.
+
+use core::marker::PhantomData;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+
+use azos_sync::lockdep::OrderClass;
+
+pub(crate) static ORDER: OrderClass = OrderClass::raw();
+
+/// How a cell keeps interrupts off while it holds its lock: `off` returns what `on` needs to put them back as they were.
+pub trait Irq {
+    type Saved: Copy;
+    fn off() -> Self::Saved;
+    fn on(saved: Self::Saved);
+}
+
+/// No interrupt state: for a caller that has already masked them, and for the host.
+pub struct NoIrq;
+
+impl Irq for NoIrq {
+    type Saved = ();
+    fn off() {}
+    fn on(_: ()) {}
+}
+
+/// What a Domain's cells add up to, in timer counts.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Sample {
+    /// Time with at least one task of the Domain ready and not running.
+    pub some: u64,
+    /// Time with at least one task of the Domain running.
+    pub run: u64,
+    /// Time with a task of the Domain ready or running: what the share is taken of.
+    pub busy: u64,
+}
+
+/// The cell of one Domain: a count of its ready tasks, a count of its running tasks, and the time of the states. A CPU takes the cell for a few instructions, with interrupts off, so contention is only between CPUs that change the same Domain at once.
+pub struct Cell<I: Irq = NoIrq> {
+    lock: AtomicU32,
+    ready: AtomicU32,
+    running: AtomicU32,
+    reported: [AtomicU64; 3],
+    some_since: AtomicU64,
+    run_since: AtomicU64,
+    busy_since: AtomicU64,
+    some: AtomicU64,
+    run: AtomicU64,
+    busy: AtomicU64,
+    irq: PhantomData<fn() -> I>,
+}
+
+impl<I: Irq> Cell<I> {
+    pub const fn new() -> Self {
+        Self {
+            lock: AtomicU32::new(0),
+            ready: AtomicU32::new(0),
+            running: AtomicU32::new(0),
+            reported: [const { AtomicU64::new(0) }; 3],
+            some_since: AtomicU64::new(0),
+            run_since: AtomicU64::new(0),
+            busy_since: AtomicU64::new(0),
+            some: AtomicU64::new(0),
+            run: AtomicU64::new(0),
+            busy: AtomicU64::new(0),
+            irq: PhantomData,
+        }
+    }
+
+    /// Interrupts are off while the lock is held, so an interrupt on the holder's CPU cannot wait for the holder, and the state they had comes back after.
+    fn with<R>(&self, f: impl FnOnce(&Self) -> R) -> R {
+        let saved = I::off();
+        ORDER.acquire(&self.lock);
+        while self.lock.swap(1, Acquire) != 0 {
+            core::hint::spin_loop();
+        }
+        let r = f(self);
+        ORDER.release(&self.lock);
+        self.lock.store(0, Release);
+        I::on(saved);
+        r
+    }
+
+    fn idle(&self) -> bool {
+        self.ready.load(Relaxed) == 0 && self.running.load(Relaxed) == 0
+    }
+
+    fn open_busy(&self, now: u64) {
+        if self.idle() {
+            self.busy_since.store(now, Relaxed);
+        }
+    }
+
+    fn close_busy(&self, now: u64) {
+        if self.idle() {
+            self.busy.store(self.busy.load(Relaxed) + now.saturating_sub(self.busy_since.load(Relaxed)), Relaxed);
+        }
+    }
+
+    /// Charges the open interval once per ready task, the sum of the waits: what "some" is not.
+    fn fold_per_task(&self, n: u32, now: u64) {
+        let span = now.saturating_sub(self.some_since.load(Relaxed));
+        self.some.store(self.some.load(Relaxed) + span * u64::from(n), Relaxed);
+        self.some_since.store(now, Relaxed);
+    }
+
+    /// A task of the Domain became ready.
+    pub fn ready(&self, now: u64) {
+        self.with(|c| {
+            c.open_busy(now);
+            let n = c.ready.load(Relaxed);
+            if n == 0 {
+                c.some_since.store(now, Relaxed);
+            } else if cfg!(feature = "psi-some-double-count-canary") {
+                c.fold_per_task(n, now);
+            }
+            c.ready.store(n + 1, Relaxed);
+        });
+    }
+
+    /// A ready task of the Domain left the queue, to run or to go away.
+    pub fn unready(&self, now: u64) {
+        self.with(|c| {
+            let n = c.ready.load(Relaxed);
+            if n == 0 {
+                return;
+            }
+            c.ready.store(n - 1, Relaxed);
+            if n == 1 {
+                c.some.store(c.some.load(Relaxed) + now.saturating_sub(c.some_since.load(Relaxed)), Relaxed);
+            } else if cfg!(feature = "psi-some-double-count-canary") {
+                c.fold_per_task(n, now);
+            }
+            c.close_busy(now);
+        });
+    }
+
+    /// A task of the Domain got a CPU.
+    pub fn run_start(&self, now: u64) {
+        self.with(|c| {
+            c.open_busy(now);
+            let n = c.running.load(Relaxed);
+            if n == 0 {
+                c.run_since.store(now, Relaxed);
+            }
+            c.running.store(n + 1, Relaxed);
+        });
+    }
+
+    /// A task of the Domain left its CPU.
+    pub fn run_stop(&self, now: u64) {
+        self.with(|c| {
+            let n = c.running.load(Relaxed);
+            if n == 0 {
+                return;
+            }
+            c.running.store(n - 1, Relaxed);
+            if n == 1 {
+                c.run.store(c.run.load(Relaxed) + now.saturating_sub(c.run_since.load(Relaxed)), Relaxed);
+            }
+            c.close_busy(now);
+        });
+    }
+
+    /// Back to zero for a Domain slot taken again. Nothing of the old Domain is ready or running.
+    pub fn reset(&self) {
+        self.with(|c| {
+            for w in [&c.ready, &c.running] {
+                w.store(0, Relaxed);
+            }
+            for w in &c.reported { w.store(0, Relaxed); }
+            for w in [&c.some_since, &c.run_since, &c.busy_since, &c.some, &c.run, &c.busy] {
+                w.store(0, Relaxed);
+            }
+        });
+    }
+
+    /// The counters at `now`, with the intervals still open counted to it.
+    pub fn read(&self, now: u64) -> Sample {
+        self.with(|c| {
+            let (ready, running) = (c.ready.load(Relaxed), c.running.load(Relaxed));
+            let open = |on: bool, since: &AtomicU64| if on { now.saturating_sub(since.load(Relaxed)) } else { 0 };
+            let weight = if cfg!(feature = "psi-some-double-count-canary") { u64::from(ready) } else { 1 };
+            // A tick can be sampled before a concurrent edge takes the cell.
+            // Preserve the published totals without changing the durations charged by edges.
+            let publish = |i: usize, total: u64| {
+                let value = total.max(c.reported[i].load(Relaxed));
+                c.reported[i].store(value, Relaxed);
+                value
+            };
+            Sample {
+                some: publish(0, c.some.load(Relaxed) + open(ready != 0, &c.some_since) * weight),
+                run: publish(1, c.run.load(Relaxed) + open(running != 0, &c.run_since)),
+                busy: publish(2, c.busy.load(Relaxed) + open(ready != 0 || running != 0, &c.busy_since)),
+            }
+        })
+    }
+}
+
+/// Cells for `D` Domain slots, the Domain each of `C` CPUs runs, and the cell each of `T` tasks joined.
+pub struct Table<const C: usize, const D: usize, const T: usize, I: Irq = NoIrq> {
+    cells: [Cell<I>; D],
+    /// The Domain slot, plus one, a queued task was counted ready under; 0 for a task not counted. Written by whoever queues or dequeues the task.
+    counted: [AtomicU32; T],
+    /// The Domain slot each CPU runs, plus one; 0 for none. Written only by that CPU.
+    running: [AtomicU32; C],
+}
+
+impl<const C: usize, const D: usize, const T: usize, I: Irq> Table<C, D, T, I> {
+    pub const fn new() -> Self {
+        Self { cells: [const { Cell::new() }; D], counted: [const { AtomicU32::new(0) }; T], running: [const { AtomicU32::new(0) }; C] }
+    }
+
+    #[inline(always)]
+    pub fn ready(&self, dom: usize, now: u64) {
+        if let Some(c) = self.cells.get(dom) {
+            c.ready(now);
+        }
+    }
+
+    #[inline(always)]
+    pub fn unready(&self, dom: usize, now: u64) {
+        if let Some(c) = self.cells.get(dom) {
+            c.unready(now);
+        }
+    }
+
+    /// Task `task` joined a ready queue while in Domain slot `dom`. It leaves the cell it joined, whatever Domain it is in by then.
+    #[inline(always)]
+    pub fn task_ready(&self, task: usize, dom: usize, now: u64) {
+        if let (Some(c), Some(rec)) = (self.cells.get(dom), self.counted.get(task)) {
+            rec.store(dom as u32 + 1, Relaxed);
+            c.ready(now);
+        }
+    }
+
+    /// Task `task` left a ready queue, to run or to go away.
+    #[inline(always)]
+    pub fn task_unready(&self, task: usize, now: u64) {
+        let Some(rec) = self.counted.get(task) else { return };
+        let joined = rec.swap(0, Relaxed);
+        if joined != 0 {
+            if let Some(c) = self.cells.get(joined as usize - 1) {
+                c.unready(now);
+            }
+        }
+    }
+
+    /// `cpu` now runs a task of Domain slot `next` (`None`: no Domain).
+    #[inline(always)]
+    pub fn switched(&self, cpu: usize, next: Option<usize>, now: u64) {
+        let Some(slot) = self.running.get(cpu) else { return };
+        let prev = slot.load(Relaxed);
+        let want = next.filter(|&d| d < D).map_or(0, |d| d as u32 + 1);
+        if prev == want {
+            return;
+        }
+        if prev != 0 {
+            self.cells[prev as usize - 1].run_stop(now);
+        }
+        if want != 0 {
+            self.cells[want as usize - 1].run_start(now);
+        }
+        slot.store(want, Relaxed);
+    }
+
+    pub fn reset(&self, dom: usize) {
+        if let Some(c) = self.cells.get(dom) {
+            c.reset();
+        }
+    }
+
+    pub fn sample(&self, dom: usize, now: u64) -> Sample {
+        self.cells.get(dom).map_or_else(Sample::default, |c| c.read(now))
+    }
+}
+
+/// Share of the Domain's busy time spent with a task waiting, in per mille. Zero when it was never busy in the window.
+pub const fn permille(some: u64, busy: u64) -> u16 {
+    if busy == 0 {
+        return 0;
+    }
+    let p = some as u128 * 1000 / busy as u128;
+    if p > 1000 { 1000 } else { p as u16 }
+}
+
+/// Level 0 normal, 1 warning, 2 critical. A level is left only after the value is `hyst` below the mark that raised it, so a value hovering at a mark does not flap.
+pub const fn level_after(cur: u8, p: u16, warn: u16, crit: u16, hyst: u16) -> u8 {
+    let up = if p >= crit { 2 } else if p >= warn { 1 } else { 0 };
+    if up >= cur {
+        return up;
+    }
+    let hold = if cur == 2 { crit.saturating_sub(hyst) } else { warn.saturating_sub(hyst) };
+    if p >= hold {
+        return cur;
+    }
+    if cur == 2 && p >= warn.saturating_sub(hyst) { 1 } else { 0 }
+}
+
+/// What the poll keeps for one Domain between two looks: who it is, what its counters were, and its level.
+#[derive(Clone, Copy)]
+pub struct Tracker {
+    key: u32,
+    last: Sample,
+    level: u8,
+}
+
+pub const NO_KEY: u32 = u32::MAX;
+
+pub struct Marks {
+    pub warn: u16,
+    pub crit: u16,
+    pub hyst: u16,
+}
+
+impl Tracker {
+    pub const fn new() -> Self {
+        Self { key: NO_KEY, last: Sample { some: 0, run: 0, busy: 0 }, level: 0 }
+    }
+
+    /// One look at the Domain `key` with its counters `s`. `Some((level, per mille))` when the level changed. A key other than the last one is a slot taken again: it starts from the counters it has now, at level 0.
+    pub fn look(&mut self, key: u32, s: Sample, marks: &Marks) -> Option<(u8, u16)> {
+        if key != self.key {
+            *self = Self { key, last: s, level: 0 };
+            return None;
+        }
+        let p = permille(s.some.saturating_sub(self.last.some), s.busy.saturating_sub(self.last.busy));
+        self.last = s;
+        let to = level_after(self.level, p, marks.warn, marks.crit, marks.hyst);
+        (to != self.level).then(|| {
+            self.level = to;
+            (to, p)
+        })
+    }
+
+    /// The Domain at `key` is gone: forget it, so a slot taken again starts clean.
+    pub fn forget(&mut self) {
+        *self = Self::new();
+    }
+}

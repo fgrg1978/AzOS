@@ -97,7 +97,7 @@ pub struct Warrant {
     pub iface: u32,
     pub caveats: [Caveat; CAVEATS_MAX],
     pub n_caveats: u8,
-    pub handle: u32,
+    pub handle: azos_abi::cap::HandleWord,
     pub expiry_ns: u64,
 }
 
@@ -152,12 +152,14 @@ pub enum Refusal {
     Spent,
     NoOps,
     Declassify,
+    ReservedKind,
+    TooManyLocalCaveats,
 }
 
 #[derive(Clone, Copy)]
 pub struct Minted {
     pub live: bool,
-    pub handle: u32,
+    pub handle: azos_abi::cap::HandleWord,
     pub expiry_ns: u64,
 }
 
@@ -440,15 +442,18 @@ impl Session {
                 cav::OP_MASK => mask &= c.arg,
                 // Declassification is a local user's warrant. A peer carrying one could wash a label.
                 cav::DECLASSIFY => return Err(Refusal::Declassify),
-                // RECEIPT and CONFIRM are carried through. `get_token` and `attenuate` admit no other kind.
-                _ => {
+                cav::RECEIPT | cav::CONFIRM => {
                     kept[m] = *c;
                     m += 1;
                 }
+                _ => return Err(Refusal::ReservedKind),
             }
         }
         if mask == 0 {
             return Err(Refusal::NoOps);
+        }
+        if m + usize::from(mask != u64::MAX) > azos_abi::cap::caveat::CAVEATS_PER_DERIVE_MAX {
+            return Err(Refusal::TooManyLocalCaveats);
         }
         // The narrowing mask used up one of the token's caveats, so the ones kept plus this mask still fit.
         let mut r = Remint { iface: tok.iface, expiry_ns: 0, budgets, n_budgets: nb as u8, caveats: kept, n_caveats: m as u8 };

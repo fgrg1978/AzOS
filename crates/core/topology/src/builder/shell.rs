@@ -17,7 +17,7 @@ use super::*;
 pub(super) const ROOT_RO: CapSpec = CapSpec {
     kind: CapKind::Node,
     perms: CapPerms::READ,
-    target: MaybeStr::from_bytes(b"/"), transfer: false, ops: 0,
+    target: MaybeStr::from_bytes(b"/"), transfer: false, actuator: false, ops: 0,
 };
 
 /// The `/tmp` tree, read-write: with Kconfig `SHARED_TMP` the scratch the rows
@@ -26,7 +26,7 @@ pub(super) const ROOT_RO: CapSpec = CapSpec {
 pub(super) const TMP_RW: CapSpec = CapSpec {
     kind: CapKind::Node,
     perms: CapPerms::RW,
-    target: MaybeStr::from_bytes(SCRATCH_ROOT), transfer: false, ops: 0,
+    target: MaybeStr::from_bytes(SCRATCH_ROOT), transfer: false, actuator: false, ops: 0,
 };
 
 /// A row's scratch, read-write: `own`, its directory beneath [`SCRATCH_ROOT`]
@@ -38,7 +38,7 @@ pub(super) const fn scratch(own: &'static [u8]) -> CapSpec<'static> {
         perms: CapPerms::RW,
         target: MaybeStr::from_bytes(if PRIVATE_SCRATCH { own } else { SCRATCH_ROOT }),
         transfer: false,
-        ops: 0,
+        actuator: false, ops: 0,
     }
 }
 
@@ -51,8 +51,6 @@ pub(super) const KIBI_SCRATCH: CapSpec = scratch(b"/tmp/KIBI");
 
 #[cfg(feature = "linux-abi-test")]
 pub(super) const LXHELLO_SCRATCH: CapSpec = scratch(b"/tmp/LXHELLO");
-
-pub(super) const BUSYBOX_SCRATCH: CapSpec = scratch(b"/tmp/BUSYBOX");
 
 #[cfg(feature = "linux-threads-test")]
 pub(super) const LXTHR_SCRATCH: CapSpec = scratch(b"/tmp/LXTHR");
@@ -69,40 +67,23 @@ pub(super) const SH_CAPS_UNLOCKED: &[CapSpec] = &SH_CAPS_WITH_HELLOC;
 pub(super) const SH_CAPS_WITH_HELLOC: [CapSpec<'static>; SH_CAPS_ROWS.len() + 1] = caps_concat(SH_CAPS_ROWS, &[CapSpec {
     kind: CapKind::Node,
     perms: CapPerms::EXEC,
-    target: MaybeStr::from_bytes(TASK_HELLOC_IMAGE), transfer: false, ops: 0,
+    target: MaybeStr::from_bytes(TASK_HELLOC_IMAGE), transfer: false, actuator: false, ops: 0,
 }]);
 
-/// [`SH_CAPS`], plus the right to start `BUSYBOX.ELF` when the topology
-/// carries its row ([`BUSYBOX_ROW`]), plus (gate only, `linux-abi-test`) the
-/// right to start `LXHELLO.ELF`.
+/// [`SH_CAPS`], plus the right to start `PKG.ELF` when the topology carries
+/// its row, plus (gate only, `linux-abi-test`) the right to start
+/// `LXHELLO.ELF`.
 #[cfg(not(feature = "linux-abi-test"))]
-pub(super) const SH_CAPS_ROWS: &[CapSpec] = match (BUSYBOX_ROW, PKGD_ROW) {
-    (false, false) => SH_CAPS,
-    (true, false) => &SH_CAPS_WITH_BUSYBOX,
-    (false, true) => &SH_CAPS_WITH_PKG,
-    (true, true) => &SH_CAPS_WITH_BUSYBOX_PKG,
-};
-
-#[cfg(not(feature = "linux-abi-test"))]
-pub(super) const SH_CAPS_WITH_BUSYBOX: [CapSpec<'static>; SH_CAPS.len() + 1] = sh_caps_plus(&[BUSYBOX_LAUNCH]);
+pub(super) const SH_CAPS_ROWS: &[CapSpec] = if PKGD_ROW { &SH_CAPS_WITH_PKG } else { SH_CAPS };
 
 #[cfg(not(feature = "linux-abi-test"))]
 pub(super) const SH_CAPS_WITH_PKG: [CapSpec<'static>; SH_CAPS.len() + 1] = sh_caps_plus(&[PKG_LAUNCH]);
-
-#[cfg(not(feature = "linux-abi-test"))]
-pub(super) const SH_CAPS_WITH_BUSYBOX_PKG: [CapSpec<'static>; SH_CAPS.len() + 2] = sh_caps_plus2(&[BUSYBOX_LAUNCH], &[PKG_LAUNCH]);
-
-pub(super) const BUSYBOX_LAUNCH: CapSpec = CapSpec {
-    kind: CapKind::Node,
-    perms: CapPerms::EXEC,
-    target: MaybeStr::from_bytes(TASK_BUSYBOX_IMAGE), transfer: false, ops: 0,
-};
 
 #[cfg(feature = "linux-abi-test")]
 pub(super) const LXHELLO_LAUNCH: CapSpec = CapSpec {
     kind: CapKind::Node,
     perms: CapPerms::EXEC,
-    target: MaybeStr::from_bytes(TASK_LXHELLO_IMAGE), transfer: false, ops: 0,
+    target: MaybeStr::from_bytes(TASK_LXHELLO_IMAGE), transfer: false, actuator: false, ops: 0,
 };
 
 /// Gate builds: the launch grants of the Linux test rows this build carries,
@@ -111,17 +92,7 @@ pub(super) const LXHELLO_LAUNCH: CapSpec = CapSpec {
 const _: () = assert!(PKGD_ROW, "linux-abi-test: the shell's launch list below includes PKG.ELF");
 
 #[cfg(feature = "linux-abi-test")]
-pub(super) const SH_CAPS_ROWS: &[CapSpec] = if BUSYBOX_ROW && !cfg!(feature = "linux-busybox-test") {
-    &SH_CAPS_UNLOCKED_BB
-} else {
-    &SH_CAPS_UNLOCKED_LX
-};
-
-/// A `.config` with `BUSYBOX` (a deployment's row) in a gate build
-/// without `linux-busybox-test`: the gate's grants plus BusyBox's.
-#[cfg(feature = "linux-abi-test")]
-pub(super) const SH_CAPS_UNLOCKED_BB: [CapSpec<'static>; SH_CAPS.len() + LX_LAUNCHES.len() + 1] =
-    sh_caps_plus2(LX_LAUNCHES, &[BUSYBOX_LAUNCH]);
+pub(super) const SH_CAPS_ROWS: &[CapSpec] = &SH_CAPS_UNLOCKED_LX;
 
 /// [`SH_CAPS`] followed by `extra`, as one array of exactly that length. It
 /// replaced a list that copied `SH_CAPS[0]`, `SH_CAPS[1]`, ... by index,
@@ -139,28 +110,6 @@ pub(super) const fn sh_caps_plus<const N: usize>(extra: &[CapSpec<'static>]) -> 
     while j < extra.len() {
         out[SH_CAPS.len() + j] = extra[j];
         j += 1;
-    }
-    out
-}
-
-/// [`sh_caps_plus`] with two lists of extra grants, in order.
-pub(super) const fn sh_caps_plus2<const N: usize>(a: &[CapSpec<'static>], b: &[CapSpec<'static>]) -> [CapSpec<'static>; N] {
-    assert!(N == SH_CAPS.len() + a.len() + b.len(), "sh_caps_plus2: N is SH_CAPS plus both lists");
-    let mut out = [SH_CAPS[0]; N];
-    let mut i = 0;
-    while i < SH_CAPS.len() {
-        out[i] = SH_CAPS[i];
-        i += 1;
-    }
-    let mut j = 0;
-    while j < a.len() {
-        out[SH_CAPS.len() + j] = a[j];
-        j += 1;
-    }
-    let mut k = 0;
-    while k < b.len() {
-        out[SH_CAPS.len() + a.len() + k] = b[k];
-        k += 1;
     }
     out
 }

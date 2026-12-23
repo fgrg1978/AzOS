@@ -1,20 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `format` is the major (`CAPS_FORMAT_MAX`), `format_minor` the minor (`CAPS_FORMAT_MINOR`). A later major is refused by name.
+//! `format = "major.minor"` carries the major (`CAPS_FORMAT_MAX`) and the minor (`CAPS_FORMAT_MINOR`). A later major is refused by name.
 //! A later minor skips one plain `opt_` scalar and refuses every other unknown key. The reader's own version is read exactly, from the constants.
 
 use crate::topo_rows::{parse_with, SCHED};
 use azos_topology::emit::{emit_caps, emit_sched};
-use azos_topology::parser::{CAPS_FORMAT_MAX, CAPS_FORMAT_MINOR, SURFACE, VERSION_OF};
+use azos_topology::parser::{CAPS_FORMAT_MAX, CAPS_FORMAT_MINOR, LEGACY_PEER_MEASUREMENT_BELOW, SURFACE, VERSION_OF};
 use azos_topology::signed::{SignedFile, SignedRefusal};
 use azos_topology::{parse_binding, Binding, ParseError, Topology};
 
 fn exact(body: &str) -> String {
-    format!("format = {CAPS_FORMAT_MAX}\nformat_minor = {CAPS_FORMAT_MINOR}\n{body}")
+    format!("format = \"{CAPS_FORMAT_MAX}.{CAPS_FORMAT_MINOR}\"\n{body}")
 }
 
 fn newer_minor(body: &str) -> String {
-    format!("format = {CAPS_FORMAT_MAX}\nformat_minor = {}\n{body}", CAPS_FORMAT_MINOR + 1)
+    format!("format = \"{CAPS_FORMAT_MAX}.{}\"\n{body}", CAPS_FORMAT_MINOR + 1)
 }
 
 fn parsed(caps: &str) -> Result<Vec<String>, ParseError> {
@@ -136,22 +136,21 @@ fn the_same_version_is_read_exactly() {
 
 #[test]
 fn an_older_format_is_refused() {
-    for caps in ["format = 0\n[task.A.ELF]\ncaps = []\n", "format = 0\nformat_minor = 1\n", "format = 0\ncolour = 1\n"] {
+    for caps in ["format = 0\n[task.A.ELF]\ncaps = []\n", "format = \"0.1\"\n", "format = 0\ncolour = 1\n"] {
         assert_eq!(parsed(caps), Err(ParseError::UnsupportedFormat), "{caps}");
         assert_eq!(parse_binding(caps.as_bytes()), Err(ParseError::UnsupportedFormat), "{caps}");
     }
 }
 
 #[test]
-fn the_minor_follows_the_major() {
+fn the_header_is_one_line() {
     let max = CAPS_FORMAT_MAX;
     for (caps, want) in [
-        (format!("format_minor = 0\nformat = {max}\n"), ParseError::UnsupportedFormat),
-        (format!("format = {max}\nformat_minor = 0\nformat_minor = 0\n"), ParseError::UnsupportedFormat),
-        ("format_minor = 1\n".to_string(), ParseError::UnsupportedFormat),
-        (format!("format = {max}\nformat_minor = one\n"), ParseError::BadValue),
-        (format!("format = {max}\nformat_minor = 70000\n"), ParseError::BadValue),
-        (format!("format = {max}\nformat_minor = 1 2\n"), ParseError::BadValue),
+        (format!("format = {max}\nformat = {max}\n"), ParseError::UnsupportedFormat),
+        (format!("format = \"{max}.0\"\nformat = \"{max}.0\"\n"), ParseError::UnsupportedFormat),
+        (format!("format = {max}\nformat_minor = 0\n"), ParseError::UnknownField),
+        ("format_minor = 1\n".to_string(), ParseError::UnknownField),
+        (format!("format = \"{max}.0\"\nformat = {max}\n"), ParseError::UnsupportedFormat),
     ] {
         assert_eq!(parsed(&caps), Err(want), "{caps}");
         assert_eq!(parse_binding(caps.as_bytes()), Err(want), "{caps}");
@@ -168,8 +167,34 @@ fn the_emitter_writes_the_reader_version() {
     emit_sched(&t, &mut sched).unwrap();
     let mut caps = String::new();
     emit_caps(&t, &Binding::default(), &mut caps).unwrap();
-    assert!(caps.contains(&exact("")), "{caps}");
+    assert!(caps.contains(&format!("format = \"{CAPS_FORMAT_MAX}.{CAPS_FORMAT_MINOR}\"\n")), "{caps}");
     assert_eq!(parse_binding(caps.as_bytes()).map(|b| (b.format, b.minor)), Ok((CAPS_FORMAT_MAX, CAPS_FORMAT_MINOR)));
+}
+
+/// A version written as a number is a float to a TOML reader (1.10 reads as 1.1): refused, with the error that names the fix.
+/// **Mutation:** accept the dotted number again and every case here is `Ok`.
+#[test]
+fn float_format_is_refused() {
+    for text in ["format = 1.6\n", "format = 1.10\n", "format = 1.0\n", "format=2.0\n", "format = 1.\n"] {
+        assert_eq!(parse_binding(text.as_bytes()), Err(ParseError::FormatWriteAsString), "{text}");
+    }
+    assert_eq!(ParseError::FormatWriteAsString.code() >> 16, 28);
+}
+
+#[test]
+fn string_format_reads_both_numbers() {
+    let read = |t: &str| parse_binding(t.as_bytes()).map(|b| (b.format, b.minor));
+    assert_eq!(read("format = \"1.6\"\n"), Ok((1, 6)));
+    assert_eq!(read("format = \"1.10\"\n"), Ok((1, 10)));
+    assert_eq!(read("format = \"1.0\"  \n"), Ok((1, 0)));
+    assert_eq!(read("format = 1\n"), Ok((1, 0)));
+}
+
+#[test]
+fn malformed_format_string_refused() {
+    for text in ["format = \"1\"\n", "format = \"1.\"\n", "format = \".6\"\n", "format = \"1.x\"\n", "format = \"1.6.1\"\n", "format = \"\"\n", "format = \"1.6\" 2\n", "format = \"1.70000\"\n"] {
+        assert!(matches!(parse_binding(text.as_bytes()), Err(ParseError::BadValue | ParseError::UnterminatedString)), "{text}: {:?}", parse_binding(text.as_bytes()));
+    }
 }
 
 fn hex(b: &[u8]) -> String {
@@ -183,7 +208,7 @@ fn signed_peer_file(minor: u16, extra: &str) -> Result<Option<u64>, SignedRefusa
     use azos_topology::signed::{load_signed, DeviceContext, SignedFiles};
     use ed25519_dalek::Signer;
     let caps = format!(
-        "format = {CAPS_FORMAT_MAX}\nformat_minor = {minor}\ndevice = \"{}\"\ncounter = 1\nsched_sha256 = \"{}\"\n[peer.fleet]\nnodes = [2]\nnoise_pk = [\"{PK}\"]\n{extra}",
+        "format = \"{CAPS_FORMAT_MAX}.{minor}\"\ndevice = \"{}\"\ncounter = 1\nsched_sha256 = \"{}\"\n[peer.fleet]\nnodes = [2]\nnoise_pk = [\"{PK}\"]\n{extra}",
         hex(&DEV),
         hex(&azos_crypto::sha256::sha256(SCHED.as_bytes())),
     );
@@ -203,11 +228,13 @@ fn signed_peer_file(minor: u16, extra: &str) -> Result<Option<u64>, SignedRefusa
 #[test]
 fn older_minor_file_still_loads() {
     let m = format!("measurement = \"{PK}\"\n");
-    for older in 0..CAPS_FORMAT_MINOR {
+    for older in 0..LEGACY_PEER_MEASUREMENT_BELOW {
         assert_eq!(signed_peer_file(older, &m), Ok(Some(1)), "minor {older}");
     }
     let unknown = Err(SignedRefusal::Parse(SignedFile::Caps, ParseError::UnknownField));
-    assert_eq!(signed_peer_file(CAPS_FORMAT_MINOR, &m), unknown);
+    for minor in LEGACY_PEER_MEASUREMENT_BELOW..=CAPS_FORMAT_MINOR {
+        assert_eq!(signed_peer_file(minor, &m), unknown, "minor {minor}");
+    }
     assert_eq!(signed_peer_file(CAPS_FORMAT_MINOR + 1, &m), unknown, "a newer minor skips only opt_ keys");
     let bad = Err(SignedRefusal::Parse(SignedFile::Caps, ParseError::BadValue));
     assert_eq!(signed_peer_file(1, &format!("{m}{m}")), bad);

@@ -130,6 +130,40 @@ fn the_lean_ipc_entry_skips_the_shortcut_and_takes_the_fast_branch() {
     assert_eq!(with(|s| s.dispatches.clone()), vec![(SYS_IPC_CALL, true), (SYS_CAP_INFO, false)]);
 }
 
+/// A register the call does not name refuses it before anything runs, the register-only calls and the fast
+/// calls included. Canary `unused-args-ignored-canary`: they run.
+#[test]
+fn unnamed_register_refuses_the_call() {
+    reset();
+    let invalid = azos_abi::error::Status::Invalid.to_syscall_ret() as u64;
+    let mut f = rv_call(SYS_YIELD, [0, 1]);
+    enter::<_, false>(&mut f);
+    let mut g = arm_call(SYS_CAP_CLOSE, [7, 1]);
+    enter::<_, false>(&mut g);
+    let mut h = x86_call(SYS_IPC_REPLY_ACCEPT, [7, 1]);
+    enter::<_, true>(&mut h);
+    assert_eq!((f.regs[10], g.regs[0], h.rax), (invalid, invalid, invalid));
+    assert!(with(|s| s.dispatches.is_empty()) && !saw("shortcut"), "{:?}", logged());
+
+    let mut fast = x86_call(SYS_IPC_REPLY_ACCEPT, [7, 0]);
+    enter::<_, true>(&mut fast);
+    let mut desc = x86_call(SYS_IPC_CALL, [7, 4096]);
+    enter::<_, true>(&mut desc);
+    let mut exit = rv_call(SYS_EXIT, [0, 1]);
+    enter::<_, false>(&mut exit);
+    assert_eq!(with(|s| s.dispatches.len()), 3, "the controls run, and an exit always does");
+}
+
+/// A personality's registers are its own ABI's.
+#[test]
+fn personality_registers_are_not_judged() {
+    reset();
+    with(|s| s.kind = EntryKind::Personality);
+    let mut f = arm_call(SYS_YIELD, [1, 1]);
+    enter::<_, false>(&mut f);
+    assert_eq!(with(|s| s.dispatches.len()), 1);
+}
+
 #[test]
 fn the_probe_number_answers_first() {
     reset();
@@ -142,7 +176,7 @@ fn the_probe_number_answers_first() {
 #[test]
 fn an_exec_returns_the_new_address_space() {
     reset();
-    with(|s| s.exec = Some(0xA5A5));
+    publish_exec(0xA5A5);
     let mut f = x86_call(SYS_SPAWN_EX, [0, 0]);
     assert_eq!(enter::<_, false>(&mut f), 0xA5A5);
     assert_eq!(f.rax, 1000, "the call's result is written before the frame is replaced");
@@ -159,7 +193,7 @@ fn signal_and_foreign_work_runs_at_the_return_when_pending() {
     let mut f = rv_call(SYS_CAP_INFO, [0, 0]);
     enter::<_, false>(&mut f);
     assert!(!saw("return_work"), "one load when none is pending");
-    with(|s| s.work = true);
+    add_work();
     enter::<_, false>(&mut f);
     assert!(at("return_work").unwrap() < logged().iter().rposition(|l| l == "census_exit").unwrap());
 }
@@ -167,7 +201,7 @@ fn signal_and_foreign_work_runs_at_the_return_when_pending() {
 #[test]
 fn freeze_point_ends_the_return() {
     reset();
-    with(|s| s.freezing = true);
+    freezing(true);
     let mut f = rv_call(SYS_CAP_INFO, [0, 0]);
     enter::<_, false>(&mut f);
     let log = logged();

@@ -193,7 +193,7 @@ net_tx_batch_row() { # net_tx_batch_row <label> <rv|arm> <PASS|FAIL> [kernel com
     fi
     par_ready
     if [ "$isa" = rv ]; then
-        "$QEMU" -machine virt -nographic -bios default -kernel "$img" ${app:+-append "$app"} \
+        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$img" ${app:+-append "$app"} \
             -netdev user,id=net0 -device virtio-net-device,netdev=net0 </dev/null >"$log" 2>&1 &
     else
         "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic \
@@ -347,13 +347,13 @@ udp_empty_canary_row() { # <label> <isa: rv|arm>
         make_disk $AZOS_OUT/build/disk-abitest.img
         cp "$KERNEL" "$kcopy"; cp $AZOS_OUT/build/disk-abitest.img "$dcopy"
         par_ready
-        "$QEMU" -machine virt -nographic -bios default -kernel "$kcopy" -smp 4 \
+        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kcopy" -smp 4 \
             -global virtio-mmio.force-legacy=false \
             -drive file="$dcopy",if=none,format=raw,id=hd0 \
             -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
     else
         if ! a64_kbuild "$feats"; then bad; echo "      aarch64 kernel ($feats) did not build"; return; fi
-        if ! make $AZOS_OUT/build/disk-aarch64-abitest.img >/dev/null 2>&1; then
+        if ! logged make $AZOS_OUT/build/disk-aarch64-abitest.img; then
             bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-abitest.img"; return
         fi
         cp "$A64_IMG" "$kcopy"; cp $AZOS_OUT/build/disk-aarch64-abitest.img "$dcopy"
@@ -393,13 +393,13 @@ tcp_accept_ring_row() { # <label> <isa: rv|arm>
         cp "$KERNEL" "$kcopy"; cp $AZOS_OUT/build/disk-abitest.img "$dcopy"
         tcp_ring_mark "$dcopy" || { bad; echo "      could not put the mode marker on the disk copy"; return; }
         par_ready
-        "$QEMU" -machine virt -nographic -bios default -kernel "$kcopy" -smp 4 \
+        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kcopy" -smp 4 \
             -global virtio-mmio.force-legacy=false \
             -drive file="$dcopy",if=none,format=raw,id=hd0 \
             -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
     else
         if ! a64_kbuild "$feats"; then bad; echo "      aarch64 kernel ($feats) did not build"; return; fi
-        if ! make $AZOS_OUT/build/disk-aarch64-abitest.img >/dev/null 2>&1; then
+        if ! logged make $AZOS_OUT/build/disk-aarch64-abitest.img; then
             bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-abitest.img"; return
         fi
         cp "$A64_IMG" "$kcopy"; cp $AZOS_OUT/build/disk-aarch64-abitest.img "$dcopy"
@@ -427,7 +427,7 @@ tcp_accept_ring_row() { # <label> <isa: rv|arm>
     elif grep -aq '\[ABITEST\]  FAIL  tcp: accept via ring: ' "$log"; then
         why="$(grep -a -m1 '\[ABITEST\]  FAIL  tcp: accept via ring: ' "$log" | tr -d '\r')"
     else
-        for w in "a listener bound at create" "the listener listens" "both entries queued" "the connect completed" \
+        for w in "the listener listens" "the entry queued" "the connect completed" \
                  "the client sends a byte" "the accept's completion carries a handle" "it arrives on the accepted handle"; do
             grep -aqF "[ABITEST]   ok   tcp: accept via ring: $w" "$log" || { why="tcp: accept via ring: $w did not print ok"; break; }
         done
@@ -462,7 +462,7 @@ panic_splice_row() { # panic_splice_row <label> <isa: rv|arm> <want: pass|stop|s
     while [ "$try" -le "$tries" ]; do
         rm -f "$log"; : >"$log"
         if [ "$isa" = rv ]; then
-            "$QEMU" -machine virt -nographic -bios default -kernel "$kimg" -smp 3 \
+            "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp 3 \
                 ${app:+-append "$app"} </dev/null >"$log" 2>&1 &
         else
             "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 3 -nographic \
@@ -569,7 +569,7 @@ behavior_arp_sleep_row() { # behavior_arp_sleep_row rv|a64
         make_disk $AZOS_OUT/build/disk.img
         kern="$CI_LOG_DIR/behavior-arp-sleep-rv.elf"
         cp "$KERNEL" "$kern"; cp $AZOS_OUT/build/disk.img "$disk"
-        "$QEMU" -machine virt -nographic -bios default -smp 4 -kernel "$kern" \
+        "$QEMU_RV" -machine virt -nographic -bios default -smp 4 -kernel "$kern" \
             -global virtio-mmio.force-legacy=false \
             -drive file="$disk",if=none,format=raw,id=hd0 \
             -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
@@ -684,7 +684,7 @@ crash_log_rotation_row() {
     crashlog_bg_boot() {
         local out="$1" secs="$2"
         par_ready
-        "$QEMU" -machine virt -nographic -bios default -kernel "$KERNEL" \
+        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$KERNEL" \
             -smp 4 -global virtio-mmio.force-legacy=false \
             -drive file="$disk_copy",if=none,format=raw,id=hd0 \
             -device virtio-blk-device,drive=hd0 >"$out" 2>&1 &
@@ -794,17 +794,16 @@ gate_rows_rt7_row() {
 # heartbeat and flight-ctrl's ticks over 500 ms, then creates a culprit kernel
 # task on hart 0 — the control hart — that panics (kernel/src/smokes/
 # rt_panic_smoke.rs). Each row builds its own `.config` (the qemu defconfig
-# plus the policy) in the shared target dir, so the order below flips the
+# plus the policy and the drone type, the only one that arms) in the shared target dir, so the order below flips the
 # config twice per ISA, not four times. Modes:
 #   contain — Contain, no lock held: the handler prints `verdict=contain`,
 #             parks the culprit (exit note `Faulted(Kernel)`, isolation #1), and no panic
-#             banner follows; flight-ctrl prints its own `contained kernel
-#             panic #1: Land` and, PANIC_CONTAIN_LAND_MS (5 s) later, `Land
-#             done ... Disarm`; the observer prints `[RT7-SMOKE] PASS` (one
+#             banner follows; flight-ctrl asks for a landing and takes it;
+#             the observer prints `[RT7-SMOKE] PASS` (one
 #             isolation, culprit slot gone, global flag clear, both loops
 #             at >= half their pre-panic rate, heartbeat never still > 50 ms,
-#             Land seen, disarmed); /fat/CRASH.LOG holds exactly the
-#             CONTAINED entry.
+#             Land seen, the motors still on); /fat/CRASH.LOG holds exactly
+#             the CONTAINED entry.
 #   spin    — Contain, the culprit holds a SpinLock (`lock()`, interrupts
 #             on): `verdict=reset reason=spinlock-held`, one banner, no
 #             containment, the observer never prints a verdict.
@@ -842,6 +841,7 @@ rt7_row() { # rt7_row <isa: rv|arm> <mode: contain|spin|reset>
     cp "${REPO_ROOT}/config/defconfigs/${defc}.config" "$cfg"
     printf '# CONFIG_PANIC_POLICY_RESET is not set\n# CONFIG_PANIC_POLICY_CONTAIN is not set\nCONFIG_PANIC_POLICY_%s=y\n' \
         "$policy" >>"$cfg"
+    printf 'CONFIG_ROBOT_DRONE=y\nCONFIG_ESTOP_STALL_FLIGHT_MS=1000\n' >>"$cfg"
     (cd "$REPO_ROOT" && KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1) \
         || { bad; echo "      olddefconfig failed on $cfg"; return; }
     if ! grep -q "^CONFIG_PANIC_POLICY_${policy}=y$" "$cfg"; then
@@ -861,7 +861,7 @@ rt7_row() { # rt7_row <isa: rv|arm> <mode: contain|spin|reset>
     # A fresh image each row, as the pstore rows do: the contain row asserts
     # that CRASH.LOG holds exactly one entry.
     rm -f "$src_disk"
-    if ! make "$src_disk" >/dev/null 2>&1; then
+    if ! logged make "$src_disk"; then
         bad; echo "      make $src_disk failed"; return
     fi
     cp "$src_disk" "$disk"
@@ -869,7 +869,7 @@ rt7_row() { # rt7_row <isa: rv|arm> <mode: contain|spin|reset>
     while [ $(qemu_count) -ge 4 ]; do sleep 2; done
     if [ "$isa" = rv ]; then
         par_ready
-        "$QEMU" -machine virt -nographic -bios default -kernel "$kimg" -smp 2 \
+        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp 2 \
             -icount shift=0,sleep=off -global virtio-mmio.force-legacy=false \
             -drive file="$disk",if=none,format=raw,id=hd0 \
             -device virtio-blk-device,drive=hd0 </dev/null >"$log" 2>&1 &
@@ -886,7 +886,7 @@ rt7_row() { # rt7_row <isa: rv|arm> <mode: contain|spin|reset>
     # verdict does not depend on it (virtual time). 120 s was too short in the
     # Integration gate, where the eight rows run as parallel jobs next
     # to builds: `rt7: panic contain (rv)` was cut ~2.5 s of virtual time
-    # before its Disarm line, with nothing wrong in what it had printed.
+    # before its verdict, with nothing wrong in what it had printed.
     local pid=$! i=0
     while [ "$i" -lt 1200 ]; do
         grep -aq "RT7-SMOKE\] \(PASS\|FAIL\)" "$log" 2>/dev/null && break
@@ -921,8 +921,8 @@ rt7_row() { # rt7_row <isa: rv|arm> <mode: contain|spin|reset>
                     "[PANIC]   rt-panic-canary: deliberate panic in a non-safety kernel task" \
                     "[PANIC] contained: crash log written to /fat/CRASH.LOG" \
                     "parked, exit status 0x20050000; isolation #1; control loop untouched" \
-                    "[FLIGHT] contained kernel panic #1: Land" \
-                    "[FLIGHT] contained kernel panic: Land done after 5000 ms, Disarm" \
+                    "[FLIGHT] contained kernel panic #1: landing asked for" \
+                    "[FLIGHT] landing asked for: Land" \
                     "[RT7-SMOKE] PASS"; do
             if ! grep -aqF "$want" "$log"; then
                 bad; echo "      did not print: $want"
@@ -934,13 +934,12 @@ rt7_row() { # rt7_row <isa: rv|arm> <mode: contain|spin|reset>
             bad; echo "      a contained panic took the reset path ($n banners) or raised the crash counter"
             echo "      log kept: $log"; return
         fi
-        # Land after the containment, Disarm after the Land.
-        local lc ll ld
+        # The landing after the containment.
+        local lc ll
         lc="$(grep -anF "verdict=contain task=rt7-culprit" "$log" | sed -n '1s/:.*//p')"
-        ll="$(grep -anF "[FLIGHT] contained kernel panic #1: Land" "$log" | sed -n '1s/:.*//p')"
-        ld="$(grep -anF "[FLIGHT] contained kernel panic: Land done" "$log" | sed -n '1s/:.*//p')"
-        if [ -z "$lc" ] || [ -z "$ll" ] || [ -z "$ld" ] || [ "$ll" -le "$lc" ] || [ "$ld" -le "$ll" ]; then
-            bad; echo "      out of order: contain line $lc, Land line $ll, Disarm line $ld"
+        ll="$(grep -anF "[FLIGHT] contained kernel panic #1: landing asked for" "$log" | sed -n '1s/:.*//p')"
+        if [ -z "$lc" ] || [ -z "$ll" ] || [ "$ll" -le "$lc" ]; then
+            bad; echo "      out of order: contain line $lc, landing line $ll"
             echo "      log kept: $log"; return
         fi
         local crash
@@ -1041,9 +1040,18 @@ host_job estop_udp_canary_row "net: e-stop UDP fragment canary" estop-udp-fragme
 host_job estop_udp_canary_row "net: e-stop UDP filter canary" estop-udp-unfiltered-canary filter_drop_stops_and_counts
 host_job estop_udp_canary_row "net: e-stop UDP bind canary" estop-udp-bind-canary no_socket_binds_ingress_port
 host_job host_canary_row "net: martian source canary" net-tests martian-source-canary martian_source_reaches_nothing
+host_job host_canary_row "net: forward L2 destination canary" net-tests forward-l2-dst-canary foreign_l2_not_routed
+# A port bound to localhost is closed to the wire (ip.rs `hidden`), and the wire does not speak as us.
+host_job host_canary_row "net: localhost bind canary" net-tests loopback-bind-open-canary loopback_listener_is_private
+host_job host_canary_row "net: localhost datagram canary" net-tests loopback-bind-open-canary loopback_datagrams_are_private
+host_job host_canary_row "net: IPv6 localhost bind canary" net-tests loopback-bind-open-canary ipv6_loopback_bind_is_private
+host_job host_canary_row "net: foreign bind canary" net-tests foreign-bind-canary foreign_address_is_not_bound
+host_job host_canary_row "net: IPv6 own source canary" net-tests ipv6-loopback-src-canary wire_cannot_speak_as_us
 host_job host_canary_row "net: martian link terms canary" net-tests martian-link-terms-canary broadcast_and_own_source_dropped
 host_job host_canary_row "net: TCP to non-unicast canary" net-tests tcp-non-unicast-dst-canary syn_to_non_unicast_unanswered
 host_job host_canary_row "net: IPv6 loopback source canary" net-tests ipv6-loopback-src-canary ipv6_loopback_source_dropped
+host_job host_canary_row "net: IPv6 mapped source canary" net-tests ipv6-mapped-src-canary ipv6_martian_source_dropped
+host_job host_canary_row "net: IP options local canary" net-tests ip-options-local-canary ip_options_refused_locally
 } # gate rows
 
 # gate-slot: host_cfg_row 970
@@ -1081,6 +1089,7 @@ host_job net_batch_bound_row "net queue: batch bound fits every ring"
 gate_rows_mcpd_proposal_ignores_the_effect_class_canary() {
 host_job host_canary_row "mcpd: proposal ignores the effect class canary" mcpd-tests proposed-once-only-canary effect_class_decides_proposal
 host_job host_canary_row "mcpd: undeclared effect safe canary" mcpd-tests undeclared-effect-safe-canary undeclared_effect_is_proposed
+host_job mutant_row "rpc receipt: truncated identity canary" rpc-receipt-truncated
 } # gate rows
 
 # gate-slot: pid_max_dt_row 340
@@ -1100,6 +1109,10 @@ host_job host_canary_row "ipv6: unspecified TCP source canary" net-tests ipv6-un
 host_job host_canary_row "ipv6: unspecified UDP source canary" net-tests ipv6-unspecified-src-canary a_udp_datagram_from_the_unspecified_address_is_dropped
 # A UDP port has one owner (udp.rs `bind`; std's `UdpSocket::bind` of a taken port is `AddrInUse`).
 host_job host_canary_row "udp: duplicate bind canary" net-tests udp-dup-bind-canary a_taken_udp_port_is_refused_to_a_second_bind
+# A datagram is never handed over cut short without saying so, and a zero IPv4 checksum is the posture's decision (udp.rs `pop`, `handle_ingress_with`).
+host_job host_canary_row "udp: short buffer canary" net-tests udp-truncate-canary short_buffer_refused_and_counted
+host_job host_canary_row "udp: zero checksum posture canary" net-tests udp-zero-csum-canary no_checksum_dropped_when_refused
+host_job host_canary_row "udp: send checksum canary" net-tests udp-send-zero-csum-canary sent_datagram_carries_checksum
 # NAT (nat.rs, behind NET_NAT): a SYN on a closing flow is new to the forward hook, and an
 # adjusted checksum never stores 0x0000 where only 0xFFFF verifies or "none" would be said.
 host_job host_canary_row "net: arp emit unsolicited canary" net-tests arp-emit-unsolicited-canary planted_binding_carries_nothing
@@ -1119,6 +1132,8 @@ host_job host_canary_row "nat: all-zero echo canary" net-tests nat-zero-checksum
 host_job host_canary_row "ipv6: no DAD canary" net-tests slaac-no-dad-canary the_advertisement_slirp_sends_forms_its_address_through_duplicate_address_detection
 host_job host_canary_row "ipv6: claim ignored canary" net-tests slaac-no-dad-canary a_tentative_address_is_not_ours_and_an_advertisement_for_it_leaves_it_unassigned
 host_job host_canary_row "ipv6: two hours canary" net-tests slaac-two-hours-canary a_refresh_over_two_hours_is_taken_as_it_is_even_when_it_lowers_what_remains
+host_job host_canary_row "ipv6: EUI-64 address canary" net-tests slaac-eui64-canary no_address_carries_mac
+host_job host_canary_row "ipv6: EUI-64 prefixes linked canary" net-tests slaac-eui64-canary two_prefixes_unrelated_iids
 # The ISN/cookie secret (tcp.rs `isn_secret_ready`): drawn when the pool is seeded after init, and no
 # SYN cookie is made or accepted while it is still the published default.
 host_job host_canary_row "tcp: late-seeded ISN secret canary" net-tests tcp-isn-static-canary a_pool_seeded_after_init_rekeys_the_isn_and_enables_cookies
@@ -1126,7 +1141,31 @@ host_job host_canary_row "tcp: unseeded cookie canary" net-tests tcp-cookie-unse
 host_job host_canary_row "tcp: key draw lock canary" net-tests tcp-isn-draw-under-lock-canary the_isn_key_is_drawn_before_connect_takes_the_table_lock
 # The connection table is not for peers to fill (tcp.rs `accept_queue_full`, `has_inbound_slot`).
 host_job host_canary_row "tcp: accept backlog canary" net-tests tcp-accept-backlog-canary a_listener_holds_its_backlog_and_no_more
+host_job host_canary_row "tcp: asked backlog canary" net-tests tcp-backlog-global-canary listener_holds_the_asked_backlog
+host_job host_canary_row "tcp: backlog ceiling canary" net-tests tcp-backlog-ceiling-canary backlog_is_lowered_to_ceiling
+# A connection is accepted by the listener that received it (tcp.rs `accept_from`), and dies with it (`reset_unaccepted`).
+host_job host_canary_row "tcp: accept by port canary" net-tests tcp-accept-by-port-canary accept_ignores_outbound_connection
+host_job host_canary_row "tcp: accept without socket canary" net-tests tcp-accept-loses-canary full_share_keeps_connection_queued
+host_job host_canary_row "tcp: orphan connections canary" net-tests tcp-orphan-children-canary closed_listener_resets_its_children
+# A socket holds one port, and a closed one holds nothing (udp.rs `UdpHandle`, socket.rs `udp_bind_socket`, `holds_connection`).
+host_job host_canary_row "udp: stale handle canary" net-tests udp-handle-gen-canary closed_datagram_port_is_unreachable
+host_job host_canary_row "udp: second bind leak canary" net-tests udp-rebind-leak-canary second_bind_keeps_the_first
+host_job host_canary_row "tcp: second listen leak canary" net-tests tcp-relisten-leak-canary second_listen_keeps_the_first
+# A socket number carries the generation of its socket, compared where the table is locked to act (socket.rs `SocketTable::index`).
+host_job host_canary_row "net: closed number datagram canary" net-tests socket-gen-ignored-canary closed_number_reaches_no_datagrams
+host_job host_canary_row "net: closed number listener canary" net-tests socket-gen-ignored-canary closed_number_reaches_no_listener
+host_job host_canary_row "net: late listener canary" net-tests socket-gen-ignored-canary late_listener_lands_nowhere
+host_job host_canary_row "net: index rotation canary" net-tests socket-lowest-index-canary indexes_are_used_in_turn
+# A socket used by a holder that does not own it is held to both envelopes (socket.rs `egress_due`).
+host_job host_canary_row "envelope: holder unasked canary" net-tests egress-guest-unasked-canary guest_needs_both_envelopes
+host_job host_canary_row "envelope: one holder kept canary" net-tests egress-one-guest-canary holders_in_turns_record_once
+host_job host_canary_row "envelope: holder peer canary" net-tests egress-guest-unasked-canary guest_asked_for_connected_peer
+host_job host_canary_row "envelope: listener owner canary" net-tests egress-guest-unasked-canary accept_asks_the_listeners_owner
+host_job host_canary_row "net: index wrap sweep canary" net-tests socket-wrap-no-sweep-canary last_generation_is_swept_first
 host_job host_canary_row "tcp: outbound reserve canary" net-tests tcp-outbound-reserve-canary a_flood_of_inbound_handshakes_leaves_a_slot_for_a_dial
+# The demux index (tcp/index.rs): a reopened slot's old entry must go, or the index drifts from the table.
+host_job host_canary_row "tcp: demux index stale canary" net-tests tcp-index-stale-canary index_matches_linear_search
+host_job host_canary_row "tcp: demux index unseeded key canary" net-tests tcp-index-unseeded-canary index_key_requires_seeded_pool
 host_job host_canary_row "tcp: inbound drop record canary" net-tests tcp-inbound-drop-silent-canary inbound_resource_drops_are_counted_and_recorded
 host_job host_canary_row "tcp: cookie budget canary" net-tests tcp-cookie-unbudgeted-canary cookie_work_is_budgeted_per_window
 host_job host_canary_row "tcp: time-wait FIN canary" net-tests tcp-timewait-any-fin-canary a_fin_at_another_sequence_in_time_wait_draws_nothing_and_pins_nothing
@@ -1140,6 +1179,7 @@ host_job host_canary_row "ip: forwarded options canary" net-tests forward-ip-opt
 # The egress gate is asked again when the owner's envelope level is tighter than when a destination was
 # cleared, and for a connection a peer opened (socket.rs `egress_owner`, `socket_accept_owned`).
 host_job host_canary_row "envelope: level change canary" net-tests egress-level-cache-canary a_tighter_envelope_level_asks_the_gate_again
+host_job host_canary_row "envelope: stream sendto canary" net-tests sendto-stream-ungated-canary sendto_on_stream_asks_envelope
 host_job host_canary_row "envelope: accept canary" net-tests accept-ungated-canary an_accepted_connection_is_held_to_the_owners_envelope
 } # gate rows
 
@@ -1292,8 +1332,8 @@ gate_rows_network_dhcp_lease() {
         x86)
             par_shared "x86_64 kernel estop-udp" || return
             { cat "${REPO_ROOT}/config/defconfigs/${GATE_ROBOT_DEFC_X86}.config"; printf '%s\n' CONFIG_ESTOP_INGRESS=y CONFIG_ESTOP_INGRESS_UDP=y; } >"$cfg"
-            make x86_64 X86_64_SELECT="" X86_64_DEFCONFIG="$cfg" X86_64_KCONFIG="$AZOS_OUT/build/x86_64-estop-udp.config" \
-                X86_64_TARGET_DIR="$AZOS_OUT/target/x86_64-estop-udp" X86_64_IMG="$AZOS_OUT/build/kernel-x86_64-estop-udp.elf" >/dev/null 2>&1 \
+            logged make x86_64 X86_64_SELECT="" X86_64_DEFCONFIG="$cfg" X86_64_KCONFIG="$AZOS_OUT/build/x86_64-estop-udp.config" \
+                X86_64_TARGET_DIR="$AZOS_OUT/target/x86_64-estop-udp" X86_64_IMG="$AZOS_OUT/build/kernel-x86_64-estop-udp.elf" \
                 || { bad; echo "      the x86_64 kernel with ESTOP_INGRESS_UDP=y did not build"; return; }
             grep -q '^CONFIG_ESTOP_INGRESS_UDP=y$' "$AZOS_OUT/build/x86_64-estop-udp.config" \
                 || { bad; echo "      the x86_64 configuration lost ESTOP_INGRESS_UDP=y"; return; } ;;
@@ -1325,10 +1365,11 @@ gate_rows_pci_net_dhcp_row_aarch64() {
             && grep -aqF "[PCI] host bridge: ECAM 0x4010000000 (dtb), mem32 0x10000000+0x2eff0000 (dtb)" "$log" \
             && grep -aqE "NET\] msix counts \(before dhcp\): config=0 rx=[01] tx=[01]([^0-9]|$)" "$log" \
             && grep -aqF "[DHCPSMOKE] PASS" "$log" \
+            && grep -aqE "PCI\] [1-9][0-9]* function\(s\) master the bus with no IOMMU to confine them: recorded" "$log" \
             && grep -aqE "NET\] msix counts \(after dhcp\): config=[0-9]+ rx=([2-9]|[1-9][0-9]+)" "$log"; then
             ok; rm -f "$log"
         else
-            bad; echo "      expected mode=irq msix=y, DTB-sourced host bridge, rx<=1 before (the Router Advertisement), DHCPSMOKE PASS, rx>1 after — log kept: $log"
+            bad; echo "      expected mode=irq msix=y, DTB-sourced host bridge, rx<=1 before (the Router Advertisement), DHCPSMOKE PASS, the NIC recorded as an unconfined master, rx>1 after — log kept: $log"
         fi
     }
     par "aarch64 network: DHCP (pci)" pci_net_dhcp_row_aarch64
@@ -1478,15 +1519,15 @@ gate_rows_x86_panic_splice_row() {
             if [ "$isa" = rv ]; then
                 elf="$dir/riscv64imac-unknown-none-elf/release/kernel"; rm -f "$elf"
                 rf="$(cd "$REPO_ROOT" && python3 tools/build/kconfig_to_cargo.py --rustflags --toml --skip-base "$cfg")"
-                KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$dir" "$CARGO" build --release --select "qemu,use-robot,panic-splice-smoke" \
-                    ${rf:+--config "target.riscv64imac-unknown-none-elf.rustflags=[$rf]"} >/dev/null 2>&1
+                KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$dir" logged "$CARGO" build --release --select "qemu,use-robot,panic-splice-smoke" \
+                    ${rf:+--config "target.riscv64imac-unknown-none-elf.rustflags=[$rf]"}
                 img="$elf"
             else
                 elf="$dir/aarch64-unknown-none-softfloat/release/kernel"; img="$dir/kernel.img"; rm -f "$elf" "$img"
                 rf="$(cd "$REPO_ROOT" && python3 tools/build/kconfig_to_cargo.py --rustflags "$cfg")"
-                env -u CARGO_BUILD_RUSTFLAGS KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$dir" \
+                logged env -u CARGO_BUILD_RUSTFLAGS KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$dir" \
                     RUSTFLAGS="-C link-arg=-Tarch/aarch64/boot/linker-aarch64.ld $rf" \
-                    "$CARGO" build --release --target aarch64-unknown-none-softfloat -p azos_kernel --select "qemu,use-robot,panic-splice-smoke" >/dev/null 2>&1
+                    "$CARGO" build --release --target aarch64-unknown-none-softfloat -p azos_kernel --select "qemu,use-robot,panic-splice-smoke"
                 objcopy="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/llvm-objcopy"
                 [ -f "$elf" ] && "$objcopy" -O binary "$elf" "$img" 2>/dev/null
             fi
@@ -1495,7 +1536,7 @@ gate_rows_x86_panic_splice_row() {
         par_ready
         case "$isa" in
         rv)
-            "$QEMU" -machine virt -nographic -bios default -kernel "$img" -smp 3 </dev/null >"$log" 2>&1 &
+            "$QEMU_RV" -machine virt -nographic -bios default -kernel "$img" -smp 3 </dev/null >"$log" 2>&1 &
             pid=$!; i=0
             while [ "$i" -lt 120 ]; do
                 grep -aq 'Crash counter = \|\[TRACE\] cpu0' "$log" 2>/dev/null && { sleep 1; break; }
@@ -1972,7 +2013,7 @@ gate_rows_link_auth_accepts_valid_key() {
             grep -a "FAIL\|Error" "$blog" | sed -n "1,3p" | sed "s|^|      |"
             echo "      log kept: $blog"; return
         fi
-        if ! kbuild "qemu,use-robot,actuation-smoke" >/dev/null 2>&1; then
+        if ! logged kbuild "qemu,use-robot,actuation-smoke"; then
             bad; echo "      kernel build with actuation-smoke failed; not booting the"
             echo "      previous binary in its place."; return
         fi
@@ -2011,7 +2052,7 @@ gate_rows_link_auth_accepts_valid_key() {
             grep -a "\[link-peer\] FAIL" "$blog" 2>/dev/null | sed -n "1,3p" | sed "s|^|      |"
             echo "      log kept: $blog"; return
         fi
-        "$QEMU" -machine virt -nographic -bios default -kernel "$KERNEL" \
+        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$KERNEL" \
             -smp 4 -global virtio-mmio.force-legacy=false \
             -drive file="$img",if=none,format=raw,id=hd0 \
             -device virtio-blk-device,drive=hd0 \
@@ -2216,7 +2257,7 @@ gate_rows_netpoll_irq_idle_row() {
         fi
         local log="$CI_LOG_DIR/netpoll-irq-idle-$want.log"
         rm -f "$log"
-        "$QEMU" -machine virt,aia=aplic-imsic -nographic -bios default -kernel "$KERNEL" \
+        "$QEMU_RV" --no-zkr -machine virt,aia=aplic-imsic -nographic -bios default -kernel "$KERNEL" \
             -smp 1 -m 128M -gdb "tcp::${port}" \
             -device virtio-net-pci,netdev=n0,disable-legacy=on -netdev user,id=n0,ipv6=off >"$log" 2>&1 </dev/null &
         local qpid=$! i=0
@@ -2305,10 +2346,11 @@ gate_rows_pci_net_dhcp_row_riscv64() {
             && grep -aqF "[PCI] host bridge: ECAM 0x30000000 (dtb), mem32 0x40000000+0x40000000 (dtb)" "$log" \
             && grep -aqE "NET\] msix counts \(before dhcp\): config=0 rx=[01] tx=[01]([^0-9]|$)" "$log" \
             && grep -aqF "[DHCPSMOKE] PASS" "$log" \
+            && grep -aqE "PCI\] [1-9][0-9]* function\(s\) master the bus with no IOMMU to confine them: recorded" "$log" \
             && grep -aqE "NET\] msix counts \(after dhcp\): config=[0-9]+ rx=([2-9]|[1-9][0-9]+)" "$log"; then
             ok; rm -f "$log"
         else
-            bad; echo "      expected mode=irq msix=y, DTB-sourced host bridge, rx<=1 before (the Router Advertisement), DHCPSMOKE PASS, rx>1 after — log kept: $log"
+            bad; echo "      expected mode=irq msix=y, DTB-sourced host bridge, rx<=1 before (the Router Advertisement), DHCPSMOKE PASS, the NIC recorded as an unconfined master, rx>1 after — log kept: $log"
         fi
     }
     par "network: DHCP lease (pci)" pci_net_dhcp_row_riscv64
@@ -2352,7 +2394,7 @@ gate_rows_pci_net_rx_wake_riscv64() {
         kbuild "qemu,pci" || return
         local log="$CI_LOG_DIR/pci-net-rxwake-riscv64.log"
         rm -f "$log"
-        "$QEMU" -machine virt,aia=aplic-imsic -nographic -bios default -kernel "$KERNEL" \
+        "$QEMU_RV" -machine virt,aia=aplic-imsic -nographic -bios default -kernel "$KERNEL" \
             -netdev user,id=net0,hostfwd=udp:127.0.0.1:"$port"-:7777 \
             -device virtio-net-pci,netdev=net0,disable-legacy=on \
             </dev/null >"$log" 2>&1 &
@@ -2504,7 +2546,7 @@ gate_rows_net_lane_row() {
         par_ready
         while [ $(qemu_count) -ge 4 ]; do sleep 2; done
         if [ "$isa" = rv ]; then
-            "$QEMU" -machine virt -nographic -bios default -smp 1 -icount shift=0,sleep=off \
+            "$QEMU_RV" -machine virt -nographic -bios default -smp 1 -icount shift=0,sleep=off \
                 -kernel "$kimg" -global virtio-mmio.force-legacy=false \
                 -drive "file=$disk,if=none,format=raw,id=hd0" \
                 -device virtio-blk-device,drive=hd0 </dev/null >"$log" 2>&1 &
@@ -2626,4 +2668,69 @@ gate_rows_iommu_groups_row_aarch64() {
         iommu_groups_verdict "$log" "AARCH64-TRAP\] unhandled"
     }
     par "aarch64 iommu: functions of one slot share a group" iommu_groups_row_aarch64 "aarch64 iommu: functions of one slot share a group"
+} # gate rows
+
+# gate-slot: network_dhcp_lease 20
+gate_rows_tcp_table_ram() {
+    tcp_table_ram_row() {
+        printf "  %-26s" "kernel: TCP table sized from RAM..."
+        mkdir -p "$ROW_DIR"
+        local cfg="$ROW_DIR/tcp-table.config" kimg="$ROW_DIR/tcp-table.kernel"
+        local ram log pid i marker mode
+        # Keep the square-root curve below both the RAM-share cap and MAX at
+        # both boot sizes; the same kernel is then used for the refusal probe.
+        { cat "$REPO_ROOT/config/defconfigs/${GATE_DEFC_RV}.config"; printf '%s\n' \
+            CONFIG_TCP_SIZING=y CONFIG_TCP_SIZING_PER_ISQRT=4 CONFIG_TCP_SIZING_RAM_SHARE=8 \
+            CONFIG_TCP_MAX_CONNS=128 CONFIG_MAX_SOCKETS=132 CONFIG_TCP_BUF_SIZE=16384 \
+            CONFIG_CANARY_RUNTIME=y; } >"$cfg"
+        KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1 || { bad; return; }
+        KCONFIG_CONFIG="$cfg" kbuild "qemu" || return
+        cp "$KERNEL" "$kimg" || { bad; return; }
+        par_ready
+        for mode in 64 512 fail; do
+            ram="$mode"; local -a extra=()
+            marker='[MM] TCP table:'
+            if [ "$mode" = fail ]; then
+                ram=64; extra=(-append canary=tcp-table-alloc-fail)
+                marker='[MM] FAILED: no memory for the TCP connection table'
+            fi
+            log="$ROW_DIR/tcp-table-$mode.log"
+            "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -m "$ram" \
+                -smp 2 ${extra[@]+"${extra[@]}"} </dev/null >"$log" 2>&1 &
+            pid=$!
+            for ((i=0; i<120; i++)); do
+                grep -aqF "$marker" "$log" && break
+                kill -0 "$pid" 2>/dev/null || break
+                sleep 0.5
+            done
+            if [ "$mode" = fail ]; then sleep 2; fi
+            kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+            if ! grep -aqF "$marker" "$log"; then
+                bad; echo "      missing '$marker' in $log"; return
+            fi
+            if [ "$mode" = fail ] && grep -aqE 'TCP table:|Starting scheduler on boot CPU' "$log"; then
+                bad; echo "      boot continued after refused TCP allocation: $log"; return
+            fi
+        done
+        if python3 - "$ROW_DIR/tcp-table-64.log" "$ROW_DIR/tcp-table-512.log" <<'PY'
+import math
+import re
+import sys
+
+counts = []
+for path, ram in zip(sys.argv[1:], (64, 512)):
+    match = re.search(rb'\[MM\] TCP table: (\d+) of (\d+) connections \((\d+) MiB RAM\)', open(path, 'rb').read())
+    if match is None:
+        sys.exit(f'{path}: missing TCP table dimensions')
+    n, maximum, mib = map(int, match.groups())
+    if not (ram - 4 <= mib <= ram and maximum == 128 and n == 4 * math.isqrt(mib)):
+        sys.exit(f'{path}: unexpected table dimensions {n}/{maximum} at {mib} MiB')
+    counts.append(n)
+if not counts[0] < counts[1] < 8 * counts[0]:
+    sys.exit(f'not sublinear: {counts}')
+PY
+        then ok; rm -f "$kimg" "$cfg" "$ROW_DIR"/tcp-table-{64,512,fail}.log
+        else bad; echo "      TCP sizing logs kept in $ROW_DIR"; fi
+    }
+    par "kernel: TCP table sized from RAM" tcp_table_ram_row
 } # gate rows

@@ -85,7 +85,7 @@ fn controller_starts_and_runs_a_command() {
 #[test]
 fn command_ring_wraps_over_the_link_trb() {
     let hw = Hw::new(cfg());
-    let mut x = Xhci::new(hw.regs(), hw.mem(), hw.clock(), u64::MAX, false).unwrap();
+    let mut x = Xhci::new(hw.regs(), hw.window(), hw.mem(), hw.clock(), u64::MAX, false).unwrap();
     // A one-page ring holds 255 TRBs and a Link: 700 commands wrap it twice.
     for i in 0..700 {
         x.command(Trb::noop_cmd()).unwrap_or_else(|e| panic!("command {i}: {e:?}"));
@@ -97,7 +97,7 @@ fn command_ring_wraps_over_the_link_trb() {
 #[test]
 fn event_handler_busy_is_cleared_after_each_drain() {
     let hw = Hw::new(cfg());
-    let mut x = Xhci::new(hw.regs(), hw.mem(), hw.clock(), u64::MAX, true).unwrap();
+    let mut x = Xhci::new(hw.regs(), hw.window(), hw.mem(), hw.clock(), u64::MAX, true).unwrap();
     let before = hw.interrupts();
     for _ in 0..5 {
         x.command(Trb::noop_cmd()).unwrap();
@@ -148,7 +148,7 @@ fn scratchpad_count_is_the_split_field() {
 #[test]
 fn an_untranslating_controller_never_runs() {
     let hw = Hw::new(Config { scratch: 4, refuse_dma: true, ..cfg() });
-    assert!(matches!(Xhci::new(hw.regs(), hw.mem(), hw.clock(), u64::MAX, false), Err(azos_usb::xhci::Error::Dma)));
+    assert!(matches!(Xhci::new(hw.regs(), hw.window(), hw.mem(), hw.clock(), u64::MAX, false), Err(azos_usb::xhci::Error::Dma)));
     assert_eq!(hw.fault(), None);
     assert!(!hw.running());
     assert_eq!(hw.live_regions(), 0);
@@ -955,7 +955,7 @@ fn noncoherent() -> Config {
 #[test]
 fn a_noncoherent_controller_starts_and_wraps_its_command_ring() {
     let hw = Hw::new(Config { scratch: 4, ..noncoherent() });
-    let mut x = Xhci::new(hw.regs(), hw.mem(), hw.clock(), u64::MAX, false).unwrap();
+    let mut x = Xhci::new(hw.regs(), hw.window(), hw.mem(), hw.clock(), u64::MAX, false).unwrap();
     for i in 0..700 {
         x.command(Trb::noop_cmd()).unwrap_or_else(|e| panic!("command {i}: {e:?}"));
     }

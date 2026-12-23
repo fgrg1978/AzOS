@@ -4,9 +4,12 @@
 //! [`online`] is its own mask: a CPU can be taken offline without a hotplug path.
 #![no_std]
 
-use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
 pub mod place;
+
+mod mask;
+pub use mask::{AtomicCpuMask, AtomicCpuSet, CpuMask, CpuSet};
 
 mod current;
 pub use current::CurrentTask;
@@ -26,128 +29,6 @@ pub const AREA_ALIGN: usize = 4096;
 #[inline(always)]
 const fn align_up(x: usize, a: usize) -> usize {
     (x + a - 1) & !(a - 1)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct CpuMask([u64; MASK_WORDS]);
-
-impl CpuMask {
-    pub const EMPTY: Self = Self([0; MASK_WORDS]);
-
-    /// `n` is cut to [`NR_CPUS`].
-    pub const fn first_n(n: usize) -> Self {
-        let n = if n > NR_CPUS { NR_CPUS } else { n };
-        let mut w = [0u64; MASK_WORDS];
-        let mut i = 0;
-        while i < MASK_WORDS {
-            let lo = i * 64;
-            w[i] = if n >= lo + 64 {
-                u64::MAX
-            } else if n > lo {
-                (1u64 << (n - lo)) - 1
-            } else {
-                0
-            };
-            i += 1;
-        }
-        Self(w)
-    }
-
-    pub fn set(&mut self, cpu: usize) -> bool {
-        if cpu >= NR_CPUS {
-            return false;
-        }
-        self.0[cpu / 64] |= 1 << (cpu % 64);
-        true
-    }
-
-    pub fn clear(&mut self, cpu: usize) {
-        if cpu < NR_CPUS {
-            self.0[cpu / 64] &= !(1 << (cpu % 64));
-        }
-    }
-
-    #[inline]
-    pub fn test(&self, cpu: usize) -> bool {
-        cpu < NR_CPUS && self.0[cpu / 64] & (1 << (cpu % 64)) != 0
-    }
-
-    pub fn weight(&self) -> usize {
-        self.0.iter().map(|w| w.count_ones() as usize).sum()
-    }
-
-    pub fn first(&self) -> Option<usize> {
-        self.0
-            .iter()
-            .enumerate()
-            .find(|(_, w)| **w != 0)
-            .map(|(i, w)| i * 64 + w.trailing_zeros() as usize)
-    }
-
-    pub fn last(&self) -> Option<usize> {
-        self.0
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, w)| **w != 0)
-            .map(|(i, w)| i * 64 + 63 - w.leading_zeros() as usize)
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
-        (0..NR_CPUS).filter(move |&c| self.test(c))
-    }
-
-    pub fn words(&self) -> &[u64; MASK_WORDS] {
-        &self.0
-    }
-}
-
-pub struct AtomicCpuMask([AtomicU64; MASK_WORDS]);
-
-impl AtomicCpuMask {
-    pub const fn new() -> Self {
-        Self([const { AtomicU64::new(0) }; MASK_WORDS])
-    }
-
-    pub fn set(&self, cpu: usize) -> bool {
-        if cpu >= NR_CPUS {
-            return false;
-        }
-        self.0[cpu / 64].fetch_or(1 << (cpu % 64), Ordering::AcqRel);
-        true
-    }
-
-    pub fn clear(&self, cpu: usize) {
-        if cpu < NR_CPUS {
-            self.0[cpu / 64].fetch_and(!(1 << (cpu % 64)), Ordering::AcqRel);
-        }
-    }
-
-    #[inline]
-    pub fn test(&self, cpu: usize) -> bool {
-        cpu < NR_CPUS && self.0[cpu / 64].load(Ordering::Acquire) & (1 << (cpu % 64)) != 0
-    }
-
-    /// Word by word: not atomic across words.
-    pub fn load(&self) -> CpuMask {
-        let mut m = CpuMask::EMPTY;
-        for (d, s) in m.0.iter_mut().zip(self.0.iter()) {
-            *d = s.load(Ordering::Acquire);
-        }
-        m
-    }
-
-    pub fn store(&self, m: &CpuMask) {
-        for (d, s) in self.0.iter().zip(m.0.iter()) {
-            d.store(*s, Ordering::Release);
-        }
-    }
-}
-
-impl Default for AtomicCpuMask {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 static POSSIBLE: AtomicCpuMask = AtomicCpuMask::new();
@@ -290,19 +171,23 @@ pub fn hw_groups(hw: &[HwId], mut f: impl FnMut(usize, usize)) {
 }
 
 /// [`hw_groups`] over logical CPUs. A CPU the map lacks is skipped.
-pub fn for_each_hw_group(cpus: usize, f: impl FnMut(usize, usize)) {
-    let mut hw = [0usize; usize::BITS as usize];
+pub fn for_each_hw_group(cpus: &CpuMask, mut f: impl FnMut(usize, usize)) {
+    const CHUNK: usize = usize::BITS as usize;
+    let mut hw = [0usize; CHUNK];
     let mut n = 0;
-    let mut rest = cpus;
-    while rest != 0 {
-        let cpu = rest.trailing_zeros() as usize;
-        rest &= rest - 1;
+    for cpu in cpus.iter() {
         if let Some(h) = hw_id(cpu) {
             hw[n] = h;
             n += 1;
+            if n == CHUNK {
+                hw_groups(&hw, &mut f);
+                n = 0;
+            }
         }
     }
-    hw_groups(&hw[..n], f);
+    if n != 0 {
+        hw_groups(&hw[..n], f);
+    }
 }
 
 /// Filled by the boot hooks. This crate does not parse firmware tables.

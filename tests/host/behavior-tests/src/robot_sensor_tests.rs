@@ -5,6 +5,9 @@ use azos_abi::sensor_sample::instance;
 use azos_drv_base::sensors::{self, value, Sensor};
 use azos_robot_sensors as robot;
 use std::panic::catch_unwind;
+use std::sync::Mutex;
+
+static ENCODER: Mutex<()> = Mutex::new(());
 
 /// **Canary:** swap two entries of `register`'s table (the IMU's and the
 /// odometry's): the sensor at `sensor.0` is the odometry and the first assertion fails. Drop one entry: its number reads nothing.
@@ -56,4 +59,36 @@ fn an_unread_battery_is_no_sample_and_the_lines_pack_to_their_bits() {
         let f = robot::flags_sample(p, so, ir, 1);
         assert_eq!(value(robot::FLAGS_SENSOR.channels(), &f, 0), Some(bits));
     }
+}
+
+/// **Canary:** stamp `encoder_read_stamped` with the time of the read (not the last tick): the second assertion sees the stamp move.
+#[test]
+fn encoder_stamp_stops_with_ticks() {
+    use azos_abi::sensor_sample::sample_is_fresh_ns;
+    use azos_robot::encoder::{encoder_read_stamped, encoder_reset, encoder_tick};
+    let _g = ENCODER.lock().unwrap_or_else(|e| e.into_inner());
+    encoder_reset();
+    assert_eq!(encoder_read_stamped(), ((0, 0), 0), "never ticked: the stamp is unknown");
+    encoder_tick(10, -4, 1_000);
+    encoder_tick(10, -4, 2_000);
+    let (counts, stamp) = encoder_read_stamped();
+    assert_eq!((counts, stamp), ((20, -8), 2_000));
+    assert_eq!(encoder_read_stamped().1, 2_000, "a read does not renew the stamp");
+    assert!(sample_is_fresh_ns(stamp, 2_500, 1_000));
+    assert!(!sample_is_fresh_ns(stamp, 3_000, 1_000), "the integrator stopped: the counts age out");
+    encoder_reset();
+    assert_eq!(encoder_read_stamped().1, 0, "a reset forgets the stamp");
+}
+
+/// **Canary:** pack the odometry or the encoder with flags 0: the dead-reckoned stream reads as a measured one.
+#[test]
+fn dead_reckoning_is_flagged_synthetic() {
+    use azos_abi::sensor_sample::SENSOR_SAMPLE_FLAG_SYNTHETIC as SYN;
+    let o = robot::odom_sample(1200, -450, 7);
+    let e = robot::encoder_sample(30, -30, 7);
+    assert_eq!(o.flags, SYN as u32);
+    assert_eq!(e.flags, SYN as u32);
+    assert_eq!(value(robot::ODOM_SENSOR.channels(), &o, 1), Some(-450));
+    assert_eq!(value(robot::ENCODER_SENSOR.channels(), &e, 0), Some(30));
+    assert_eq!((o.acq_ns, e.acq_ns), (7, 7));
 }

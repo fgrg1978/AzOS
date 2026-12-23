@@ -21,41 +21,29 @@ use sys::dev::{MemCtlCall, MemCtlClient};
 use crate::out::Line;
 
 struct BlobMem {
-    cap: Option<u32>,
+    cap: Option<azos_abi::cap::HandleWord>,
     /// Droppable (`set_volatile`) and not held again yet.
     droppable: bool,
 }
 
 pub struct SysPlatform {
     /// Verdict-log memory object and its size, one pair per context.
-    pub logs: [Option<(u32, u32)>; CONTEXTS],
+    pub logs: [Option<(azos_abi::cap::HandleWord, u32)>; CONTEXTS],
     blobs: BlobMem,
     /// Kernel `memctl` endpoint. None if the row grants none; the arena then stays held and is never taken back.
-    memctl: Option<u32>,
+    memctl: Option<azos_abi::cap::HandleWord>,
     /// Pressure port for this Domain, kept for the life of the program. Last level is `level`: 0 normal, 1 warning, 2 critical.
     pressure: Option<sys::Cap<sys::targets::Port>>,
     level: u8,
 }
 
-struct Mapped {
-    base: *mut u8,
-    len: usize,
-}
-
-fn map(cap: u32, need_write: bool) -> Result<Mapped, TensorError> {
-    let mut info = [0u8; sys::SHM_INFO_BYTES];
-    if sys::shm_acquire_typed(cap, &mut info) < 0 {
-        return Err(TensorError::Unmappable);
-    }
-    let pages = u32::from_le_bytes([info[0], info[1], info[2], info[3]]) as usize;
-    if need_write && info[4] == 0 {
+/// Map a client's tensor. The client can take it back during the inference: its own answer is then wrong, and nothing else.
+fn map(cap: azos_abi::cap::HandleWord, need_write: bool) -> Result<sys::mem::Loan, TensorError> {
+    let loan = sys::CapRef::from_raw(cap).and_then(|c| sys::mem::borrow(c).ok()).ok_or(TensorError::Unmappable)?;
+    if need_write && !loan.writable() {
         return Err(TensorError::ReadOnly);
     }
-    let va = sys::shm_map_typed(cap);
-    if va <= 0 {
-        return Err(TensorError::Unmappable);
-    }
-    Ok(Mapped { base: va as *mut u8, len: pages * sys::PAGE_SIZE })
+    Ok(loan)
 }
 
 impl Platform for SysPlatform {
@@ -65,35 +53,32 @@ impl Platform for SysPlatform {
 
     fn with_tensors(
         &mut self,
-        input: u32,
-        output: u32,
+        input: azos_abi::cap::HandleWord,
+        output: azos_abi::cap::HandleWord,
         f: &mut dyn FnMut(&[u8], &mut [u8], &dyn Fn() -> u64),
     ) -> Result<(), TensorError> {
         let i = map(input, false);
         let o = if i.is_ok() { map(output, true) } else { Err(TensorError::Unmappable) };
         let r = match (&i, &o) {
             (Ok(i), Ok(o)) => {
-                // SAFETY: both regions are mapped until the releases below and are two different regions (the second map of one region fails).
+                // SAFETY: both regions are mapped until `i` and `o` drop below and are two different regions (the second map of one region fails).
                 // A peer that still holds the memory may change it under us. That corrupts its own tensor and nothing else.
                 let (inp, outp) = unsafe {
-                    (core::slice::from_raw_parts(i.base, i.len), core::slice::from_raw_parts_mut(o.base, o.len))
+                    (core::slice::from_raw_parts(i.base() as *const u8, i.bytes()), core::slice::from_raw_parts_mut(o.base() as *mut u8, o.bytes()))
                 };
                 f(inp, outp, &sys::vdso_now_ns);
                 Ok(())
             }
             (Err(e), _) | (_, Err(e)) => Err(*e),
         };
-        // Release returns the mapping and revokes the capability. A cap that was never mapped is closed the same way.
-        let _ = sys::shm_release_typed(input);
-        let _ = sys::shm_release_typed(output);
+        self.drop_cap(input);
+        self.drop_cap(output);
+        drop((i, o));
         r
     }
 
-    fn drop_cap(&mut self, cap: u32) {
-        // A memory object is released with its mapping. Any other kind is closed.
-        if sys::shm_release_typed(cap) as i64 == azos_abi::error::Status::CapKind.to_syscall_ret() {
-            let _ = sys::close_typed(cap);
-        }
+    fn drop_cap(&mut self, cap: azos_abi::cap::HandleWord) {
+        let _ = sys::caps::close(cap);
     }
 
     fn log_region(&mut self, slot: usize) -> Option<LogObject> {
@@ -101,19 +86,17 @@ impl Platform for SysPlatform {
             return Some(LogObject { cap, bytes, fresh: None });
         }
         let pages = verdict::region_bytes().div_ceil(sys::PAGE_SIZE);
-        let cap = sys::shm_create_typed(pages as u64, sys::SHM_RW);
-        if cap < 0 {
-            return None;
+        let (cap, va) = sys::mem::create_mapped(pages as u64, sys::SHM_RW).ok()?;
+        let (cap, bytes) = (cap.into_raw(), (pages * sys::PAGE_SIZE) as u32);
+        self.logs[slot] = Some((cap, bytes));
+        // Ours alone so far: nothing else holds the capability. Writable, page-aligned, mapped until `drop_log`.
+        Some(LogObject { cap, bytes, fresh: Some(va.as_ptr()) })
+    }
+
+    fn drop_log(&mut self, slot: usize) {
+        if let Some((cap, _)) = self.logs.get_mut(slot).and_then(Option::take) {
+            let _ = sys::mem::release(cap);
         }
-        let va = sys::shm_map_typed(cap as u32);
-        if va <= 0 {
-            let _ = sys::shm_release_typed(cap as u32);
-            return None;
-        }
-        let bytes = (pages * sys::PAGE_SIZE) as u32;
-        self.logs[slot] = Some((cap as u32, bytes));
-        // Ours alone so far: nothing else holds the capability. Writable, page-aligned, mapped for the life of the program.
-        Some(LogObject { cap: cap as u32, bytes, fresh: Some(va as *mut u8) })
     }
 
     fn blobs_resume(&mut self) -> Blobs {
@@ -194,8 +177,8 @@ impl SysPlatform {
     }
 
     /// Give the object back. The mapping goes with it.
-    fn drop_blobs(&mut self, cap: u32) {
-        let _ = sys::shm_release_typed(cap);
+    fn drop_blobs(&mut self, cap: azos_abi::cap::HandleWord) {
+        let _ = sys::mem::release(cap);
         self.blobs = BlobMem { cap: None, droppable: false };
     }
 
@@ -203,19 +186,11 @@ impl SysPlatform {
     /// Created held. `blobs_resume` and `blobs_park` mark it droppable after the first call.
     pub fn make_blobs(&mut self) -> Option<&'static mut [u8]> {
         let pages = BLOB_BYTES.div_ceil(sys::PAGE_SIZE);
-        let cap = sys::shm_create_typed(pages as u64, sys::SHM_RW | SHM_ATTR_VOLATILE << SHM_CREATE_ATTR_SHIFT);
-        if cap < 0 {
-            return None;
-        }
-        let va = sys::shm_map_typed(cap as u32);
-        if va <= 0 {
-            let _ = sys::shm_release_typed(cap as u32);
-            return None;
-        }
-        self.blobs = BlobMem { cap: Some(cap as u32), droppable: false };
+        let (cap, va) = sys::mem::create_mapped(pages as u64, sys::SHM_RW | SHM_ATTR_VOLATILE << SHM_CREATE_ATTR_SHIFT).ok()?;
+        self.blobs = BlobMem { cap: Some(cap.into_raw()), droppable: false };
         // SAFETY: `BLOB_BYTES <= pages * PAGE_SIZE` bytes at `va` are mapped writable and are ours alone: nothing else holds the capability.
         // The mapping goes only when `drop_blobs` releases the object, which `Service::resume_blobs` follows with `Arena::reset` before any read of the arena, and a volatile object that reclaim took is unmapped by the kernel the same way: `blobs_resume` finds it out (`true`) before the next call reads the slice.
-        Some(unsafe { core::slice::from_raw_parts_mut(va as *mut u8, BLOB_BYTES) })
+        Some(unsafe { core::slice::from_raw_parts_mut(va.as_ptr(), BLOB_BYTES) })
     }
 }
 

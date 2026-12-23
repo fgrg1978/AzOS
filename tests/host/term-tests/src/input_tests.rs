@@ -789,10 +789,10 @@ mod served {
         fn refresh(&mut self) {
             self.refreshes += 1;
         }
-        fn mint_job(&mut self, _: u32) -> Option<u32> {
+        fn mint_job(&mut self, _: u32) -> Option<azos_abi::cap::HandleWord> {
             None
         }
-        fn revoke_job(&mut self, _: u32) {}
+        fn revoke_job(&mut self, _: azos_abi::cap::HandleWord) {}
     }
 
     fn raw_service(rig: &Rig, v: Option<Viewer>) -> Service<Fake> {

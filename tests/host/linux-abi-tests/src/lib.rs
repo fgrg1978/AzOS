@@ -256,6 +256,17 @@ mod tests {
         assert_eq!(errno_from_native(-(N::Deadlock as i64), errno::EIO), -errno::EDEADLK);
     }
 
+    /// `mmap` documents `ENOMEM` for every limit, so a spent budget and a full object table are that, and the rest is the table's.
+    #[test]
+    fn mapping_past_limit_is_enomem() {
+        use azos_abi::error::Status as N;
+        for (native, want) in [(N::Quota, errno::ENOMEM), (N::TableFull, errno::ENOMEM), (N::NoMemory, errno::ENOMEM),
+                               (N::Refused, errno::ENOMEM), (N::Exists, errno::EEXIST), (N::Invalid, errno::EINVAL)] {
+            assert_eq!(azos_linux_abi::map_from_native(native.to_syscall_ret()), -want, "{native:?}");
+        }
+        assert_eq!(azos_linux_abi::map_from_native(0x4000_0000), 0x4000_0000);
+    }
+
     /// Every native status has a real Linux errno (1..=133), and `errno_from_native` agrees with the table.
     #[test]
     fn every_native_status_maps_to_a_linux_errno() {
@@ -294,7 +305,22 @@ mod tests {
     #[test]
     fn the_reviewed_rows_hold() {
         use azos_abi::error::Status as N;
-        for (s, e) in [(N::Auth, errno::EPERM), (N::Admission, errno::EAGAIN), (N::Revoked, errno::EBADF), (N::PeerDied, errno::EPIPE)] {
+        for (s, e) in [
+            (N::Auth, errno::EPERM),
+            (N::Admission, errno::EAGAIN),
+            (N::Revoked, errno::EBADF),
+            (N::PeerDied, errno::EPIPE),
+            (N::MessageTooLong, errno::EMSGSIZE),
+            (N::Medium, errno::EIO),
+            (N::DataCheck, errno::EIO),
+            (N::IsaFeature, errno::ENOSYS),
+            (N::Contained, errno::EPERM),
+            (N::CrossDevice, 18),
+            (N::FileTooLarge, 27),
+            (N::LinkLoop, 40),
+            (N::PeerReset, 104),
+            (N::Unreachable, 113),
+        ] {
             assert_eq!(errno_of_status(s), e, "{s:?}");
         }
     }
@@ -314,7 +340,7 @@ mod tests {
             assert!(seen.insert(n), "{name} ({n}) listed twice");
             assert_eq!(number_of(name), Some(n));
         }
-        // The numbers the personality's first stage needs, plus the BusyBox set.
+        // The numbers the personality's first stage needs, plus a static shell's.
         for n in [nr::READ, nr::WRITE, nr::OPENAT, nr::CLOSE, nr::FSTAT, nr::LSEEK, nr::MMAP,
                   nr::MUNMAP, nr::BRK, nr::EXIT_GROUP, nr::WAIT4, nr::PIPE2, nr::DUP3,
                   nr::GETDENTS64, nr::IOCTL, nr::RT_SIGACTION, nr::RT_SIGPROCMASK, nr::UNAME,
@@ -395,7 +421,7 @@ mod tests {
         w.iter().flat_map(|v| v.to_le_bytes()).collect()
     }
 
-    /// Offsets measured with `zig cc` for riscv64/aarch64-linux-musl, the toolchain BusyBox is built with.
+    /// Offsets measured with `zig cc` for riscv64/aarch64-linux-musl, the toolchain `LXTHR.ELF` is built with.
     #[test]
     fn frame_layout_is_musls() {
         assert_eq!(sg::SIGINFO_SIZE, 128);
@@ -635,10 +661,10 @@ mod wait4_codes {
         let forced = ExitNote::Stopped { forced: true, reason: StopReason::SUPERVISOR };
         let breach = ExitNote::Breach { kind: BreachKind::Syscall, what: 64 };
         for (c, shell, sig) in [
-            (code::FAULT_SEGV, 139, 11),
-            (code::FAULT_ILL, 132, 4),
-            (code::FAULT_ALIGN, 135, 7),
-            (code::FAULT_TRAP, 133, 5),
+            (code::FAULT_ACCESS, 139, 11),
+            (code::FAULT_INSTRUCTION, 132, 4),
+            (code::FAULT_ALIGNMENT, 135, 7),
+            (code::FAULT_DEBUG, 133, 5),
             (code::FAULT_KERNEL, 134, 6),
             (forced.code(), 137, 9),
             (code::LIMIT_PAGES, 137, 9),
@@ -648,7 +674,7 @@ mod wait4_codes {
             assert_eq!(wtermsig(wait_status(c)), Some(sig), "{c:#x}");
         }
         assert_eq!(signal_of(ExitNote::Limit(LimitKind::Pages)), Some(9));
-        assert_eq!(signal_of(ExitNote::Faulted(FaultKind::Segv)), Some(11));
+        assert_eq!(signal_of(ExitNote::Faulted(FaultKind::Access)), Some(11));
         for c in [0, 3, 255] {
             assert_eq!(shell_code(c), c);
             assert_eq!(wait_status(c), c << 8);
@@ -1141,15 +1167,15 @@ mod clock_ids {
     /// **Canary.** TAI and BOOTTIME read on MONO would ignore the leap offset and the suspend time.
     #[test]
     fn each_served_linux_clock_maps_to_a_native_one() {
-        assert_eq!(ClockId::from_posix(clock::TAI), Some(ClockId::TAI));
-        assert_eq!(ClockId::from_posix(clock::BOOTTIME), Some(ClockId::BOOT));
-        assert_eq!(ClockId::from_posix(clock::REALTIME), Some(ClockId::REAL));
-        assert_eq!(ClockId::from_posix(clock::REALTIME_COARSE), Some(ClockId::REAL));
+        assert_eq!(clock::to_native(clock::TAI), Some(ClockId::TAI));
+        assert_eq!(clock::to_native(clock::BOOTTIME), Some(ClockId::BOOT));
+        assert_eq!(clock::to_native(clock::REALTIME), Some(ClockId::REAL));
+        assert_eq!(clock::to_native(clock::REALTIME_COARSE), Some(ClockId::REAL));
         for m in [clock::MONOTONIC, clock::MONOTONIC_RAW, clock::MONOTONIC_COARSE] {
-            assert_eq!(ClockId::from_posix(m), Some(ClockId::MONO));
+            assert_eq!(clock::to_native(m), Some(ClockId::MONO));
         }
-        for none in [2, 3, 8, 9, 10, 12, 100] {
-            assert_eq!(ClockId::from_posix(none), None, "{none}");
+        for none in [2, 3, 8, 9, 10, 12, 100, u64::MAX] {
+            assert_eq!(clock::to_native(none), None, "{none}");
         }
     }
 }
@@ -1164,7 +1190,8 @@ mod file_mmap_args {
         use azos_linux_abi::mman::*;
         let einval = Err(-azos_linux_abi::errno::EINVAL);
         assert_eq!(file_map_flags(4096, PROT_READ, MAP_SHARED | MAP_FIXED), einval, "MAP_FIXED");
-        assert_eq!(file_map_flags(4096, PROT_READ | PROT_EXEC, MAP_PRIVATE), einval, "W^X");
+        assert_eq!(file_map_flags(4096, PROT_READ | PROT_EXEC, MAP_PRIVATE), Err(-azos_linux_abi::errno::EACCES), "W^X");
+        assert_eq!(file_map_flags(0, PROT_EXEC, MAP_PRIVATE), einval, "empty before W^X");
         assert_eq!(file_map_flags(0, PROT_READ, MAP_SHARED), einval, "empty");
         assert_eq!(file_map_flags(4096, PROT_READ, MAP_SHARED), Ok((P::READ, M::SHARED)));
         assert_eq!(file_map_flags(4096, PROT_READ | PROT_WRITE, MAP_PRIVATE), Ok((P::READ_WRITE, M::PRIVATE)));
@@ -1199,7 +1226,8 @@ mod file_mmap_args {
         let einval = Err(-azos_linux_abi::errno::EINVAL);
         let anon = MAP_PRIVATE | MAP_ANONYMOUS;
         assert_eq!(anon_map_flags(4096, PROT_READ, anon | MAP_FIXED), einval, "MAP_FIXED");
-        assert_eq!(anon_map_flags(4096, PROT_READ | PROT_EXEC, anon), einval, "W^X");
+        assert_eq!(anon_map_flags(4096, PROT_READ | PROT_EXEC, anon), Err(-azos_linux_abi::errno::EACCES), "W^X");
+        assert_eq!(anon_map_flags(4096, PROT_EXEC | 8, anon), einval, "an undefined bit beside exec");
         assert_eq!(anon_map_flags(0, PROT_READ, anon), einval, "empty");
         assert_eq!(anon_map_flags(4096, PROT_READ, anon), Ok((P::READ, M::NONE)));
         assert_eq!(anon_map_flags(4096, PROT_READ, anon | MAP_FIXED_NOREPLACE), Ok((P::READ, M::EXACT)));
@@ -1600,6 +1628,8 @@ mod table_drift {
             ("clone", "SYS_CAP_CLOSE", "the failed child's descriptors are closed after the fork, no reach"),
             ("execve", "SYS_CAP_CLOSE", "the close-on-exec descriptors close through sys_close's own reach"),
             ("execve", "SYS_SPAWN_EX", "the exec hands the image to the scheduler, no native entry"),
+            ("execve", "SYS_MO_MAP", "the runtime maps scratch for large contiguous requests"),
+            ("execve", "SYS_MO_UNMAP", "the runtime releases its exec scratch"),
             ("execve", "SYS_CAP_INFO", "the ring-3 runtime finds the image's launch grant; the in-kernel exec names it itself"),
         ];
         let mut checked = 0;
@@ -1775,38 +1805,115 @@ mod net {
 /// Both personalities build their descriptor tables from `azos_linux_abi::startup`.
 #[cfg(test)]
 mod startup_fds {
-    use azos_abi::ushell::{Role, RoleEntry, SPAWN_F_CONSOLE_IN, STARTUP_ROLES};
-    use azos_linux_abi::startup::{fds_from_roles, FdSource};
+    use azos_abi::ushell::{Role, RoleEntry, SPAWN_F_CONSOLE_IN};
+    use azos_linux_abi::startup::{fd_of, fds_from_roles, role_of, FdSource};
+
+    #[test]
+    fn role_number_round_trips() {
+        assert_eq!([Role::In, Role::Out, Role::Log].map(fd_of), [Some(0), Some(1), Some(2)]);
+        assert_eq!(fd_of(Role::Console), None);
+        assert_eq!(fd_of(Role::Dir), None, "a directory is no descriptor");
+        assert_eq!(fd_of(Role::Grant(4)), Some(7));
+        for fd in 0..11 {
+            assert_eq!(role_of(fd).and_then(fd_of), Some(fd));
+        }
+        assert_eq!(role_of(3 + azos_abi::ushell::ROLE_GRANTS as usize), None);
+    }
+
+    mod lx_spawn_carries_the_cwd_subtree_only {
+        use super::*;
+
+        #[test]
+        fn cwd_authority() {
+            use azos_abi::cap::CapPerms;
+            use azos_linux_abi::startup::{cwd_move, CwdDir};
+            let resolve = |_: &[u8]| Ok::<_, ()>(CwdDir { handle: 1, rights: CapPerms::READ, relative: b"fat/work\0" });
+            let m = cwd_move(b"/fat/work\0", resolve, |dir| {
+                assert_eq!(dir.relative, b"fat/work\0");
+                assert_eq!(dir.handle, 1);
+                Ok(17)
+            }).unwrap().unwrap();
+            assert_eq!(m.role(), Some(Role::Dir));
+            assert_eq!(m.handle, 17);
+            assert_eq!(m.perms, u16::from(CapPerms::READ.bits()));
+            assert!(!m.same_rights());
+            assert_eq!(cwd_move::<()>(b"/\0", |_| panic!("root resolved"), |_| panic!("root lent")), Ok(None));
+            assert_eq!(cwd_move(b"/fat/work\0", resolve, |_| Err(())), Err(()));
+        }
+    }
+
+    #[test]
+    fn linux_string_page_limit() {
+        use azos_linux_abi::startup::string_count;
+        for page in [4096, 16384, 65536] {
+            let mut s = vec![b'x'; 32 * page];
+            assert_eq!(string_count(&s, page), None);
+            *s.last_mut().unwrap() = 0;
+            assert_eq!(string_count(&s, page), Some(1));
+            s.push(0);
+            assert_eq!(string_count(&s, page), Some(2));
+            s[32 * page - 1] = b'x';
+            assert_eq!(string_count(&s, page), None);
+        }
+    }
+
+    mod three_hundred_args_and_an_overflowing_count {
+        use super::*;
+
+        #[test]
+        fn linux_stack_counts() {
+            use azos_linux_abi::{initial_stack_size, layout_initial_stack};
+            let args = b"a\0".repeat(300);
+            let env = b"HOME=/fat\0";
+            let size = initial_stack_size(300, 1, args.len() + env.len()).unwrap();
+            let mut out = vec![0; size];
+            let base = 0x10000;
+            let sp = layout_initial_stack(&mut out, base, &args, 300, env, 1, &[19; 16], &Default::default()).unwrap();
+            let word = |n: usize| {
+                let at = (sp - base) as usize + n * 8;
+                u64::from_le_bytes(out[at..at + 8].try_into().unwrap())
+            };
+            assert_eq!(word(0), 300);
+            assert_eq!(word(300) - word(1), 598);
+            assert_eq!(word(301), 0);
+            let at = (word(302) - base) as usize;
+            assert_eq!(&out[at..at + env.len()], env);
+            assert_eq!(word(303), 0);
+            assert!(initial_stack_size(usize::MAX / 8 + 1, 0, 0).is_none());
+        }
+    }
 
     /// The fd follows the role, not its slot.
     /// **Canary.** `role-index-as-fd-canary` (`azos_abi`): `Out` at slot 0 is not found; fd 1 falls to the console.
     #[test]
     fn the_roles_number_as_linux_reads_them() {
-        let mut roles = [RoleEntry::default(); STARTUP_ROLES];
+        let mut roles = [RoleEntry::default(); 8];
         roles[0] = RoleEntry::new(Role::Out, 0x20);
         roles[1] = RoleEntry::new(Role::Console, 0);
         roles[2] = RoleEntry::new(Role::Grant(4), 0x70);
         roles[5] = RoleEntry::new(Role::In, 0x10);
+        roles[6] = RoleEntry::new(Role::Grant(12), 0x90);
         let fds = fds_from_roles(&roles, 0);
         assert_eq!(fds[0], FdSource::Handle(0x10));
         assert_eq!(fds[1], FdSource::Handle(0x20), "a lent Out is not the console");
         assert_eq!(fds[2], FdSource::Console, "the console, lent, takes the Log no handle took");
         assert_eq!(fds[7], FdSource::Handle(0x70));
+        assert_eq!(fds[15], FdSource::Handle(0x90));
         assert!(fds[3..7].iter().all(|f| *f == FdSource::Closed));
         // Console input lent, no `In`: 0 is the console; without the console
         // role, 1 and 2 stay closed.
-        let mut roles = [RoleEntry::default(); STARTUP_ROLES];
+        let mut roles = [RoleEntry::default(); 8];
         roles[0] = RoleEntry::new(Role::Out, 0x20);
         let fds = fds_from_roles(&roles, SPAWN_F_CONSOLE_IN);
         assert_eq!((fds[0], fds[1], fds[2]), (FdSource::Console, FdSource::Handle(0x20), FdSource::Closed));
         // The console program: the console lent and input lent, 0..=2 the console.
-        let mut roles = [RoleEntry::default(); STARTUP_ROLES];
+        let mut roles = [RoleEntry::default(); 8];
         roles[0] = RoleEntry::new(Role::Console, 0);
         let fds = fds_from_roles(&roles, SPAWN_F_CONSOLE_IN);
         assert!(fds[..3].iter().all(|f| *f == FdSource::Console));
         assert!(fds[3..].iter().all(|f| *f == FdSource::Closed));
         // Nothing lent, nothing flagged: everything closed.
-        assert!(fds_from_roles(&[RoleEntry::default(); STARTUP_ROLES], 0).iter().all(|f| *f == FdSource::Closed));
+        assert!(fds_from_roles(&[RoleEntry::default(); 8], 0).iter().all(|f| *f == FdSource::Closed));
     }
 }
 

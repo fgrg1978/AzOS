@@ -119,6 +119,26 @@ par -n 2 -s "$dynamic_key" row input
                 self.assertEqual(gate_rows.check_row_paths(source.replace(private, shared), baseline), 1)
                 self.assertIn(shared.split()[-1], out.getvalue())
 
+    def test_lint_follows_a_name_of_the_row_directory(self):
+        row = '''
+row() {
+    local work="$ROW_DIR/held" base=$ROW_DIR/boot
+    echo boot >"$work/boot.log"; cp input "$base.img"; cp "${base:?}.img" copy
+}
+par "row" row
+'''
+        baseline = self.work / "baseline.tsv"
+        baseline.write_text("")
+        self.assertEqual(gate_rows.check_row_paths(row, baseline), 0)
+        for own, other in (('work="$ROW_DIR/held"', 'work="$CI_LOG_DIR/held"'),
+                           ('base=$ROW_DIR/boot', 'base=$ROW_DIR/boot; base=/tmp/boot'),
+                           ('base=$ROW_DIR/boot', 'base=$ROW_DIR/../boot'),
+                           ('echo boot', 'for work in /tmp/a; do :; done; echo boot'),
+                           ('$work/boot.log', '$work/../boot.log')):
+            with self.subTest(other=other), contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(gate_rows.check_row_paths(row.replace(own, other), baseline), 1)
+                self.assertIn("shared row artifact", out.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

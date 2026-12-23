@@ -5,8 +5,8 @@ use crate::approval::Approval;
 use crate::measurement::KernelSource;
 use crate::policy::{self, Digest, Name};
 use crate::session::Ticket;
-use crate::tpm::{Adopted, Auth, NvPublic, Tpm, PCR_COUNT, SECRET_ATTRS, SECRET_BYTES, SECRET_INDEX,
-                 NV_WRITTEN, UNDELETABLE_ATTRS};
+use crate::tpm::{Adopted, Auth, Bound, NvPublic, Tpm, DIGEST_BYTES, PCR_COUNT, SECRET_ATTRS, SECRET_BYTES,
+                 SECRET_INDEX, NV_WRITTEN, UNDELETABLE_ATTRS};
 use crate::{wire, Error, Transport};
 
 pub struct Release {
@@ -17,9 +17,10 @@ pub struct Release {
 }
 
 /// The PCR the firmware extends with the boot code it starts (boot manager, loaded images). PCR 7 (Secure Boot
-/// policy) reads the same for any OS under one authority; PCRs 8 to 10 are the kernel's own stages by default.
+/// policy) reads the same for any OS under one authority; PCRs 8 to 11 are the kernel's own stages by default.
 pub const LOADER_PCRS: u32 = 1 << 4;
 
+#[derive(Clone, Copy)]
 pub struct Binding {
     mask: u32,
     values: Digest,
@@ -32,6 +33,30 @@ impl Binding {
     #[must_use]
     pub fn admits(&self, strict: bool) -> bool {
         self.measured && (self.loader || !strict)
+    }
+
+    pub fn mask(&self) -> u32 {
+        self.mask
+    }
+
+    /// The policy of an index of `kind` at today's PCR values.
+    pub fn nv_policy(&self, kind: Bound) -> Result<Digest, Error> {
+        policy::bound(kind.command(), self.mask, &self.values)
+    }
+
+    /// Define the owner-hierarchy index of `kind` (empty auth value, policy from [`Self::nv_policy`]), or adopt what is
+    /// there when that is exactly this definition. Any other index, such as an earlier password one, is `NvMismatch`:
+    /// it is neither trusted nor undefined here.
+    pub fn provision<T: Transport>(&self, t: &mut Tpm<T>, index: u32, kind: Bound) -> Result<Adopted, Error> {
+        t.nv_adopt(&[], index, kind.attrs(), kind.size(), &[], &self.nv_policy(kind)?)
+    }
+
+    /// The index has the shape [`Self::provision`] defines and another binding's policy: the PCRs it was bound to have changed.
+    pub fn rebound<T: Transport>(&self, t: &mut Tpm<T>, index: u32, kind: Bound) -> bool {
+        let Ok(p) = t.nv_read_public(index) else { return false };
+        let ours = self.nv_policy(kind).is_ok_and(|d| p.policy == d);
+        p.size == kind.size() && p.name_alg == wire::ALG_SHA256 && usize::from(p.policy_len) == DIGEST_BYTES && !ours
+            && p.attrs & !crate::tpm::nv_state(kind.attrs()) & !UNDELETABLE_ATTRS == kind.attrs()
     }
 
     pub fn read<T: Transport>(t: &mut Tpm<T>, mask: u32, own: u32) -> Result<Self, Error> {

@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
 use azos_ext4::{BlockSource, DirEntry, Error, IoError, Volume, PATH_MAX, ROOT_INO};
-use azos_ext4_tests::{image, Mem, Spec, EXT4};
-use std::cell::RefCell;
+use azos_ext4_tests::{big, image, Mem, Spec, EXT4};
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -30,6 +30,44 @@ impl BlockSource for Rec {
     }
     fn len(&self) -> u64 {
         self.0.len()
+    }
+}
+
+/// Reads work until the budget is spent, then all fail.
+struct Failing(Mem, Rc<Cell<u32>>);
+
+impl BlockSource for Failing {
+    fn read_at(&mut self, off: u64, buf: &mut [u8]) -> Result<(), IoError> {
+        let left = self.1.get().checked_sub(1).ok_or(IoError)?;
+        self.1.set(left);
+        self.0.read_at(off, buf)
+    }
+    fn len(&self) -> u64 {
+        self.0.len()
+    }
+}
+
+/// A device error at any read of a lookup and a whole-file read is `Io`: never `NotFound`, never a prefix.
+#[test]
+fn ext4_failed_read_is_io() {
+    for spec in SPECS {
+        let img = image(&dir(), spec);
+        let mut failures = 0;
+        for budget in 0.. {
+            let left = Rc::new(Cell::new(u32::MAX));
+            let mut v = Volume::mount(Failing(Mem(img.clone()), left.clone())).unwrap();
+            left.set(budget);
+            let mut out = vec![0u8; big().len() + 10];
+            match v.resolve(b"big.bin", true).and_then(|i| v.read(&i, 0, &mut out)) {
+                Ok(n) => {
+                    assert!(out[..n] == big()[..], "{}: budget {budget} served {n} bytes", spec.name);
+                    break;
+                }
+                Err(e) => assert!(matches!(e, Error::Io), "{}: budget {budget}: {e:?}", spec.name),
+            }
+            failures += 1;
+        }
+        assert!(failures > 3, "{}: the reads reach the device ({failures})", spec.name);
     }
 }
 

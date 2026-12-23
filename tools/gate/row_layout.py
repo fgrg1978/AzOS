@@ -12,6 +12,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
 import azos_tools  # noqa: E402
 import maintainers_lint  # noqa: E402
+import mutate  # noqa: E402
 
 MAIN = azos_tools.GATE_MAIN
 ROWS = "tools/gate/rows"
@@ -100,14 +101,17 @@ def path_owner(root):
     return owner
 
 
-def row_areas(root, rows, manifest):
+def row_areas(root, rows, manifest, placed=None):
     """Resolve the path tested by a call through the same rules as the file lint.
 
-    Prefer its host suite, then a row-specific gate script, then the first
-    owned manifest dependency common to all iterations of its shell template.
-    The manifest orders broad subsystem deps before the inferred closure.
+    `placed` ({line: area}) is where each call is written: that area keeps the row when it owns a
+    dependency common to all iterations of its shell template. Several areas may own one, and which
+    comes first changes with the inferred closure, so the order must not move a row.
+    Otherwise prefer the file a mutant row breaks and that mutant's suite, then the row's host suite, then a
+    row-specific gate script, then the first owned dependency.
     """
     owner = path_owner(root)
+    mutants = mutate.group(mutate.read_mutants(root))
     by_line = defaultdict(list)
     for row in rows:
         by_line[row["line"]].append(row)
@@ -119,14 +123,19 @@ def row_areas(root, rows, manifest):
         suite_paths = ["tests/host/" + a + "/Cargo.toml" for a in row["args"]
                        if re.fullmatch(r"[\w-]+-tests|flight-sim", a)]
         shared = [p for p in deps[0] if p in common]
-        paths = (suite_paths + [p for p in shared if p.startswith("tests/host/")] +
+        broken = mutants.get(row["args"][1], []) if row["fn"] == "mutant_row" and len(row["args"]) > 1 else []
+        broken_paths = [m["file"] for m in broken] + [
+            (m["suite"] if "/" in m["suite"] else "tests/host/" + m["suite"]) + "/Cargo.toml" for m in broken]
+        paths = (broken_paths + suite_paths + [p for p in shared if p.startswith("tests/host/")] +
                  [p for p in shared if p.startswith("tools/gate/") and p in row["body"]
                   and (owner(p) != "gate" or p.endswith(("_row.py", "_row.sh")))] + shared)
         # Some legacy records carry only '-' but their runner names its suite.
         if not any(p != "-" for p in paths):
             paths += ["tests/host/" + p + "/Cargo.toml"
                       for p in re.findall(r"\b([\w-]+-tests)\b", row["body"])]
-        result[line] = next((owner(p) for p in paths if owner(p)), "gate")
+        owners = [area for area in map(owner, paths) if area]
+        here = (placed or {}).get(line)
+        result[line] = here if here in owners else next(iter(owners), "gate")
     return result
 
 

@@ -105,6 +105,173 @@ fn the_second_reg_entry_is_the_cpu_interface_and_goes_through_ranges() {
     assert_eq!(one.3, None, "one entry, no second");
 }
 
+/// Every `reg` entry is reported by its number, through `ranges`; one no `ranges` covers keeps its number and has no size; a node with
+/// more than [`azos_dtb::DT_REGS`] says so.
+///
+/// Canary: stop `reg_entries` after two, or answer `whole: true` always.
+#[test]
+fn every_reg_entry_is_reported() {
+    use azos_dtb::DT_REGS;
+    let mut b = B::new();
+    b.begin("").prop("#address-cells", &be32(2)).prop("#size-cells", &be32(2));
+    b.begin("soc").prop("#address-cells", &be32(1)).prop("#size-cells", &be32(1))
+        .prop("ranges", &[be32(0x7c00_0000), be64(0x10_7c00_0000), be32(0x0400_0000)].concat());
+    let entry = |base: u32| [be32(base), be32(0x1000)].concat();
+    b.begin("gic@7fff9000").prop("compatible", &cstr("arm,gic-400"))
+        .prop("reg", &[0x7fff_9000, 0x7fff_a000, 0x1000, 0x7fff_e000].map(entry).concat()).end();
+    let row = |n: usize| (0..n as u32).map(|i| entry(0x7c00_0000 + i * 0x1000)).collect::<Vec<_>>().concat();
+    b.begin("full@7c000000").prop("compatible", &cstr("arm,gic-v3")).prop("reg", &row(DT_REGS)).end();
+    b.begin("more@7c000000").prop("compatible", &cstr("arm,gic-v3")).prop("reg", &row(DT_REGS + 1)).end();
+    b.end().end();
+    let blob = b.blob();
+    let mut seen = Vec::new();
+    unsafe { dtb_devices(blob.as_ptr(), &mut |d: &DtDevice<'_>| seen.push(d.regs)) }.expect("walks");
+    let [gic, full, more] = seen[..] else { panic!("{} nodes", seen.len()) };
+    let want = [(0x10_7fff_9000, 0x1000), (0x10_7fff_a000, 0x1000), (0, 0), (0x10_7fff_e000, 0x1000), (0, 0)];
+    assert_eq!(gic.entries[..5], want);
+    assert_eq!(full.entries[DT_REGS - 1], (0x10_7c00_0000 + (DT_REGS as u64 - 1) * 0x1000, 0x1000));
+    assert_eq!([gic.whole, full.whole, more.whole], [true, true, false]);
+}
+
+fn frames(blob: &[u8]) -> (Option<bool>, Vec<(String, u64, Option<azos_dtb::CoreBlock>)>) {
+    let mut seen = Vec::new();
+    let all = unsafe {
+        azos_dtb::dtb_frames(blob.as_ptr(), &mut |compatible, regs, marks| {
+            let first = compatible.split(|&b| b == 0).next().unwrap_or(&[]);
+            seen.push((String::from_utf8_lossy(first).into_owned(), regs.entries[0].0, marks.core()));
+        })
+    };
+    (all, seen)
+}
+
+/// A core block is one by its own properties, disabled, under a disabled bus or with no `compatible`; a GPIO controller, whose
+/// interrupts are its pins', is none.
+///
+/// Canary: skip a node that is not enabled in `dtb_frames`, or drop the `gpio` test of `Marks::core`.
+#[test]
+fn disabled_core_blocks_are_reported() {
+    use azos_dtb::CoreBlock::{Interrupts, Iommu};
+    let mut b = B::new();
+    b.begin("").prop("#address-cells", &be32(1)).prop("#size-cells", &be32(1));
+    let reg = |base: u32| [be32(base), be32(0x1000)].concat();
+    b.begin("a@1000").prop("compatible", &cstr("x,irq")).prop("status", &cstr("disabled")).prop("interrupt-controller", &[])
+        .prop("reg", &reg(0x1000)).end();
+    b.begin("bus").prop("status", &cstr("disabled")).prop("ranges", &[]).prop("#address-cells", &be32(1)).prop("#size-cells", &be32(1));
+    b.begin("b@2000").prop("reg", &reg(0x2000)).prop("msi-controller", &[]).end();
+    b.end();
+    b.begin("c@3000").prop("compatible", &cstr("x,mmu")).prop("#iommu-cells", &be32(1)).prop("reg", &reg(0x3000)).end();
+    b.begin("d@4000").prop("compatible", &cstr("arm,pl061")).prop("gpio-controller", &[]).prop("interrupt-controller", &[])
+        .prop("reg", &reg(0x4000)).end();
+    b.begin("e").prop("compatible", &cstr("x,cpu-intc")).prop("interrupt-controller", &[]).end();
+    b.end();
+    let blob = b.blob();
+    let (all, seen) = frames(&blob);
+    assert_eq!(all, Some(true));
+    let seen: Vec<_> = seen.iter().map(|(c, base, core)| (c.as_str(), *base, *core)).collect();
+    assert_eq!(seen, [("x,irq", 0x1000, Some(Interrupts)), ("", 0x2000, Some(Interrupts)), ("x,mmu", 0x3000, Some(Iommu)), ("arm,pl061", 0x4000, None)]);
+    let mut listed = 0;
+    unsafe { dtb_devices(blob.as_ptr(), &mut |_| listed += 1) }.expect("walks");
+    assert_eq!(listed, 2, "the device walk still skips the disabled ones");
+}
+
+/// A GPIO controller another node takes an interrupt from is a core block: named by phandle in any of the three properties, or
+/// the inherited parent of a node below it. Its own `interrupts`, and a child that names another parent, do not count.
+///
+/// Canary: leave `feeds` false, or drop the `names_parent` test.
+#[test]
+fn gpio_feeding_others_is_core() {
+    use azos_dtb::CoreBlock::Interrupts;
+    let core = |inside: &dyn Fn(&mut B), beside: &dyn Fn(&mut B)| {
+        let mut b = B::new();
+        b.begin("").prop("#address-cells", &be32(1)).prop("#size-cells", &be32(1)).prop("interrupt-parent", &be32(1));
+        b.begin("gpio@1000").prop("gpio-controller", &[]).prop("interrupt-controller", &[]).prop("phandle", &be32(7))
+            .prop("interrupts", &be32(3)).prop("reg", &[be32(0x1000), be32(0x1000)].concat());
+        inside(&mut b);
+        b.end();
+        b.begin("dev");
+        beside(&mut b);
+        b.end();
+        b.end();
+        frames(&b.blob()).1[0].2
+    };
+    let none = |_: &mut B| {};
+    assert_eq!(core(&none, &|b| { b.prop("interrupts", &be32(7)); }), None, "a line number is no parent");
+    for name in ["interrupt-parent", "interrupts-extended", "interrupt-map"] {
+        assert_eq!(core(&none, &|b| { b.prop(name, &[be32(7), be32(2)].concat()); }), Some(Interrupts), "{name}");
+    }
+    let hog = |b: &mut B| { b.begin("hog").prop("gpio-hog", &[]).end(); };
+    let child = |b: &mut B| { b.begin("bus").begin("c").prop("interrupts", &be32(2)).end().end(); };
+    let elsewhere = |b: &mut B| { b.begin("c").prop("interrupt-parent", &be32(1)).prop("interrupts", &be32(2)).end(); };
+    assert_eq!(core(&hog, &none), None);
+    assert_eq!(core(&child, &none), Some(Interrupts), "inherited through a bus");
+    assert_eq!(core(&elsewhere, &none), None);
+}
+
+/// Every bank and every region the firmware keeps is reported: each entry of each memory node, a disabled one too, the regions
+/// with cells of their own, and the reservation block. A size-only region (the kernel picks its place) has no range.
+///
+/// Canary: stop at the first entry of `reg`, skip `/reserved-memory`, or skip the reservation block.
+#[test]
+fn every_memory_range_is_reported() {
+    let memory = |blob: &[u8]| {
+        let mut seen = Vec::new();
+        let read = unsafe { azos_dtb::dtb_memory(blob.as_ptr(), &mut |b, z| seen.push((b, z))) };
+        (read, seen)
+    };
+    let mut b = B::new();
+    b.begin("").prop("#address-cells", &be32(2)).prop("#size-cells", &be32(2));
+    let bank = |base: u64, size: u64| [be64(base), be64(size)].concat();
+    b.begin("memory@80000000").prop("reg", &[bank(0x8000_0000, 0x1000_0000), bank(0x1_0000_0000, 0x4000_0000)].concat()).end();
+    b.begin("memory@200000000").prop("status", &cstr("disabled")).prop("reg", &bank(0x2_0000_0000, 0x1000)).end();
+    b.begin("reserved-memory").prop("#address-cells", &be32(1)).prop("#size-cells", &be32(1)).prop("ranges", &[]);
+    b.begin("mmode@7ff00000").prop("reg", &[be32(0x7ff0_0000), be32(0x8_0000)].concat()).end();
+    b.begin("cma").prop("size", &be32(0x10_0000)).end();
+    b.end();
+    b.begin("soc").begin("memory@1000").prop("reg", &bank(0x1000, 0x1000)).end().end();
+    b.end();
+    let mut blob = b.blob();
+    let named = [(0x8000_0000, 0x1000_0000), (0x1_0000_0000, 0x4000_0000), (0x2_0000_0000, 0x1000), (0x7ff0_0000, 0x8_0000)];
+    assert_eq!(memory(&blob), (Some(()), named.to_vec()));
+
+    let at = blob.len() as u32;
+    blob.extend([be64(0x4_0000_0000), be64(0x2000), be64(0), be64(0)].concat());
+    let total = blob.len() as u32;
+    blob[4..8].copy_from_slice(&total.to_be_bytes());
+    blob[16..20].copy_from_slice(&at.to_be_bytes());
+    let (read, seen) = memory(&blob);
+    assert_eq!((read, seen.len(), seen[0]), (Some(()), 5, (0x4_0000_0000, 0x2000)));
+    blob[4..8].copy_from_slice(&(total - 16).to_be_bytes());
+    assert_eq!(memory(&blob).0, None, "the reservation block does not end");
+
+    let mut b = B::new();
+    b.begin("").prop("#address-cells", &be32(3)).begin("memory").prop("reg", &[0; 16]).end().end();
+    assert_eq!(memory(&b.blob()).0, None, "cells it cannot read");
+    let mut b = B::new();
+    b.begin("").begin("memory").end();
+    assert_eq!(memory(&b.blob()).0, None, "cut short");
+}
+
+/// A tree that nests past the walk says so, and one cut short is refused.
+///
+/// Canary: answer `Some(true)` whatever the depth.
+#[test]
+fn deep_tree_is_not_whole() {
+    let tree = |levels: usize| {
+        let mut b = B::new();
+        b.begin("");
+        for _ in 1..levels {
+            b.begin("bus").prop("ranges", &[]);
+        }
+        for _ in 0..levels {
+            b.end();
+        }
+        b.blob()
+    };
+    assert_eq!(frames(&tree(15)).0, Some(true));
+    assert_eq!(frames(&tree(16)).0, Some(false));
+    assert_eq!(unsafe { dtb_devices(tree(16).as_ptr(), &mut |_| {}) }, Some(0), "the device walk is as it was");
+}
+
 /// **A master with no IOMMU is a hole, and one that names an IOMMU is not.**
 /// Two virtio windows (one behind `iommus`), a PCI host with `iommu-map` and
 /// one without, a gigabit controller, a UART (no master) and a controller

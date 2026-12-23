@@ -258,16 +258,20 @@ static void leader_exit(void)
  * condition wait with no deadline, one in a timed sleep loop -- has a fourth
  * thread exec this image (`lxthr exec-image <pid>`). The new image checks it
  * runs under the PID the parent forked, as the process's only thread
- * (gettid() == getpid(): the exec'ing thread took the PID), and that it can
- * still create and join a thread; it exits EXEC_OK | a bit per failed
+ * (gettid() == getpid(): the leader runs it), and that it can
+ * still create and join a thread, then has a thread exec it again, EXEC_ROUNDS
+ * times: the leader's kernel stack does not get shorter. The last one exits
+ * EXEC_OK | a bit per failed
  * property, and the parent reaps it under the forked PID. The kernel prints
- * that it ended 3 other threads. Canary `exec-no-dethread-canary`: the other
+ * that the first ended 3 other threads. Canary `exec-no-dethread-canary`: the other
  * threads run on across the exec and the exec'ing thread keeps its own TID. */
 #define EXEC_OK 0x40
+#define EXEC_ROUNDS 24
 extern char **environ;
 static pthread_mutex_t ex_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t ex_cv = PTHREAD_COND_INITIALIZER;
 static pid_t ex_pid;
+static int ex_left = EXEC_ROUNDS;
 
 static void *ex_parked(void *a)
 {
@@ -287,19 +291,21 @@ static void *ex_napper(void *a)
 static void *ex_execer(void *a)
 {
     (void)a;
-    char pid[16];
+    char pid[16], left[16];
     snprintf(pid, sizeof pid, "%d", (int)ex_pid);
-    char *argv[] = { "lxthr", "exec-image", pid, 0 };
+    snprintf(left, sizeof left, "%d", ex_left);
+    char *argv[] = { "lxthr", "exec-image", pid, left, 0 };
     nap_ms(20); /* the others reach their waits first */
     execve("/proc/self/exe", argv, environ);
     _exit(3);
 }
 
-static int exec_image(const char *forked)
+static int exec_image(const char *forked, int left)
 {
     int bits = 0;
     pid_t me = getpid(), tid = (pid_t)syscall(SYS_gettid);
-    printf("lxthr: exec-image pid=%d tid=%d (forked pid %s)\n", (int)me, (int)tid, forked);
+    if (left == EXEC_ROUNDS || left == 0)
+        printf("lxthr: exec-image pid=%d tid=%d (forked pid %s)\n", (int)me, (int)tid, forked);
     if (me != (pid_t)atoi(forked))
         bits |= 1;
     if (tid != me)
@@ -311,6 +317,15 @@ static int exec_image(const char *forked)
     if (bits || pthread_create(&t, 0, noop, 0) != 0 || pthread_join(t, 0) != 0)
         bits |= 4;
     fflush(stdout);
+    if (!bits && left > 0) {
+        ex_pid = me;
+        ex_left = left - 1;
+        if (pthread_create(&t, 0, ex_execer, 0) != 0)
+            return EXEC_OK | 4;
+        for (int i = 0; i < 300; i++)
+            nap_ms(10);
+        return 9;
+    }
     return EXEC_OK | bits;
 }
 
@@ -641,10 +656,89 @@ static void cond_pi_mutex(void)
           joined == NT - 1 && all_ok && rqpi_owned == NT - 1 && !rqpi_overlap && rqpi_mutex == 0);
 }
 
+/*
+ * `lxthr fork [SECONDS [SEED]]`: fork while two threads store, so every fork shares pages that are being written and every
+ * child's exit gives one back while its last holder writes. A thread's count is its own: a value it did not write is a
+ * store lost to a copy. A child's copy is the child's: it holds both words of one round and stands still.
+ */
+static volatile unsigned long cells[2][512] __attribute__((aligned(4096)));
+static volatile int storm_over, storm_lost;
+
+static void *storm_store(void *arg)
+{
+    volatile unsigned long *c = cells[(long)arg];
+    for (unsigned long n = 1; !storm_over; n++) {
+        if (c[0] != n - 1 || c[256] != n - 1)
+            storm_lost = 1;
+        c[0] = n;
+        c[256] = n;
+    }
+    return 0;
+}
+
+static int storm_child(void)
+{
+    struct timespec ms = {0, 1000000};
+    unsigned long seen[2];
+    for (int i = 0; i < 2; i++) {
+        seen[i] = cells[i][0];
+        if (seen[i] != cells[i][256] && seen[i] != cells[i][256] + 1)
+            return 1;
+    }
+    nanosleep(&ms, 0);
+    for (int i = 0; i < 2; i++) {
+        if (cells[i][0] != seen[i])
+            return 2;
+        cells[i][0] = 0;
+        cells[i][256] = 0;
+    }
+    return 0;
+}
+
+static int fork_storm(long seconds, unsigned long seed)
+{
+    pthread_t t[2];
+    long forks = 0, refused = 0;
+    int bad = 0;
+    time_t end = time(0) + seconds;
+    printf("lxthr: fork storm seconds=%ld seed=%lu\n", seconds, seed);
+    for (long i = 0; i < 2; i++)
+        if (pthread_create(&t[i], 0, storm_store, (void *)i))
+            return 1;
+    while (time(0) < end && !bad && !storm_lost) {
+        struct timespec nap = {0, 0};
+        int st = 0;
+        pid_t p = fork();
+        if (p == 0)
+            _exit(storm_child());
+        if (p < 0) {
+            refused++;
+            sched_yield();
+            continue;
+        }
+        forks++;
+        if (waitpid(p, &st, 0) != p || !WIFEXITED(st) || WEXITSTATUS(st))
+            bad = WIFEXITED(st) && WEXITSTATUS(st) ? WEXITSTATUS(st) : 3;
+        seed = seed * 6364136223846793005UL + 1442695040888963407UL;
+        nap.tv_nsec = (long)(seed >> 44);
+        nanosleep(&nap, 0);
+    }
+    storm_over = 1;
+    for (int i = 0; i < 2; i++)
+        pthread_join(t[i], 0);
+    printf("lxthr: fork storm forks=%ld refused=%ld child=%d\n", forks, refused, bad);
+    check("fork storm: no store of a thread was lost", !storm_lost && cells[0][0] && cells[1][0]);
+    check("fork storm: every child kept its own copy", !bad && forks > 1);
+    printf("lxthr: done failures=%d\n", fails);
+    return fails != 0;
+}
+
 int main(int argc, char **argv)
 {
-    if (argc == 3 && strcmp(argv[1], "exec-image") == 0)
-        return exec_image(argv[2]);
+    if (argc >= 2 && strcmp(argv[1], "fork") == 0)
+        return fork_storm(argc > 2 ? atol(argv[2]) : 20, argc > 3 ? strtoul(argv[3], 0, 10) : 1);
+    if (argc == 4 && strcmp(argv[1], "exec-image") == 0)
+        return exec_image(argv[2], atoi(argv[3]));
     pthread_t t[NT];
     int created = 0, joined = 0, tls_ok = 1;
     tls_var = 1;

@@ -15,7 +15,7 @@ pub(crate) fn await_server(caller_idx: usize, caller_tid: u32, ep_raw: u64, dead
     if !azos_limits::LAZY_START {
         return Err(REFUSED);
     }
-    let raw = u32::try_from(ep_raw).map_err(|_| REFUSED)?;
+    let raw = crate::caps::open_handle(caller_tid, ep_raw).map_err(|_| REFUSED)?.to_word();
     let (ep, name, n) = azos_ipc::endpoint::unserved_name(caller_tid, raw).ok_or(REFUSED)?;
     let topo = azos_topology::get().ok_or(REFUSED)?;
     let LazyGate::Wake(row) = topo.lazy_call_gate(&name[..n], deadline_ns) else { return Err(REFUSED) };
@@ -45,7 +45,7 @@ pub(crate) fn await_server(caller_idx: usize, caller_tid: u32, ep_raw: u64, dead
 /// The sender `tid` lends the capability `handle` (a copy of its own) to
 /// another task: when it is the call right on a dormant lazy row's endpoint,
 /// wake the row. The name server lends one for a lookup.
-pub(crate) fn note_lend(tid: u32, handle: u32) {
+pub(crate) fn note_lend(tid: u32, handle: azos_abi::cap::HandleWord) {
     if !azos_limits::LAZY_START {
         return;
     }

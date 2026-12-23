@@ -23,8 +23,9 @@ pub trait Host {
     fn now(&self) -> u64;
     /// Copies, and what the cap held back, both by class, plus the subjects held most often as `(subject, count)`.
     fn tally(&self) -> ([u32; CLASSES], [u32; CLASSES], [(u32, u32); Held::SUBJECTS]);
-    /// Publish one record of `kind` on the security ring. Returns its sequence number.
-    fn publish(&mut self, kind: u16, payload: &[u8]) -> u64;
+    /// Publish one record of `kind` on the security ring. Returns its sequence number, or `None`
+    /// when the ring had to drop it: a slow producer holds the slot.
+    fn publish(&mut self, kind: u16, payload: &[u8]) -> Option<u64>;
     /// A seal was taken. The host prints the console line.
     fn sealed(&mut self, seal: &Seal, hardware: bool);
     fn note(&mut self, n: Note);
@@ -42,6 +43,19 @@ pub enum Note {
     ClaimsLapped,
     /// An urgent seal was due, and today's budget is already spent.
     UrgentBudget,
+    /// The ring dropped a seal or a declaration on every try: the log lacks it.
+    Unrecorded,
+}
+
+/// Publish a record the verifier needs: a log without a seal or a declaration reads as edited.
+/// One the ring drops goes out again on the next index, up to `tries` times. The next pass
+/// declares each index it could not use.
+pub fn land(host: &mut dyn Host, tries: usize, kind: u16, payload: &[u8]) -> Option<u64> {
+    let seq = (0..tries).find_map(|_| host.publish(kind, payload));
+    if seq.is_none() {
+        host.note(Note::Unrecorded);
+    }
+    seq
 }
 
 /// Periods and budgets for one pass (`SEC_LOG_SEAL_S`, `SEC_LOG_SEAL_URGENT_S`, `SEC_LOG_URGENT_PER_DAY`, plus the declaration budget), and the timebase rate.
@@ -284,7 +298,7 @@ impl<const LOG: usize> Pass<LOG> {
             by_class[c] = copied[c].saturating_sub(self.folded[c]).saturating_sub(self.declared[c]);
             self.declared[c] += by_class[c];
         }
-        host.publish(kind::LOSS, &Loss { first, count, by_class, sink_alive: false }.encode());
+        land(host, LOG, kind::LOSS, &Loss { first, count, by_class, sink_alive: false }.encode());
     }
 
     /// Publish this pass's loss, what the cap held back, and any sink claims. A sink loss records whether the heartbeat moved within `stall`. Returns whether a loss was declared.
@@ -298,7 +312,7 @@ impl<const LOG: usize> Pass<LOG> {
         }
         if delta.iter().any(|&d| d != 0) {
             self.held_seen = held;
-            host.publish(kind::HELD, &Held { by_class: delta, subjects }.encode());
+            land(host, LOG, kind::HELD, &Held { by_class: delta, subjects }.encode());
         }
         let Some(page) = sink else { return declared };
         let b = page.beat.load(core::sync::atomic::Ordering::Relaxed);
@@ -366,7 +380,7 @@ impl<const LOG: usize> Pass<LOG> {
         }
         by_class[0] = by_class[0].saturating_add((count - known).min(u32::MAX as u64) as u32);
         self.s.sink_lost(first, count, &by_class, sink_alive);
-        host.publish(kind::SINK_LOSS, &Loss { first, count, by_class, sink_alive }.encode());
+        land(host, LOG, kind::SINK_LOSS, &Loss { first, count, by_class, sink_alive }.encode());
     }
 
     /// Take a seal. Returns the record's sequence, or `None` while a retry is still due: nothing is published, and the failed extend keeps its counter.
@@ -410,9 +424,11 @@ impl<const LOG: usize> Pass<LOG> {
         if seal.flags & FLAG_DIVERGED != 0 {
             host.note(Note::Diverged);
         }
-        let seq = host.publish(kind::SEAL, &seal.encode());
+        let seq = land(host, LOG, kind::SEAL, &seal.encode());
         host.sealed(&seal, hardware);
         (self.last_seal, self.sealed) = (now, true);
-        Some(seq)
+        // The seal was taken even when the log lacks it. No sink gets past this sequence, so who
+        // waits for one reports that only the console has the seal.
+        Some(seq.unwrap_or(u64::MAX))
     }
 }

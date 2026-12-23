@@ -187,7 +187,7 @@ struct Win(UnsafeCell<Option<Window>>);
 unsafe impl Sync for Win {}
 static WINDOW: Win = Win(UnsafeCell::new(None));
 
-/// Text and data go in `LX_MODULE_WINDOW_*`. A `LX_MODULE_MAP_PER_ID` slot
+/// Text and data go in `AZ_MODULE_WINDOW_*`. A `LX_MODULE_MAP_PER_ID` slot
 /// (the text and data base from the kernel's map) stays fixed whatever else
 /// loads; with no slot, take the next free span. Claim it before verify and
 /// keep it if verify refuses. Modules were hashed at their load-order
@@ -382,8 +382,10 @@ fn read_file(path: &[u8], buf: &mut [u8]) -> Option<usize> {
     let file = sys::fs::open_own(sys::name_beneath(b"/fat", path)?, sys::OpenFlags::READ).ok()?;
     let mut n = 0;
     while n < buf.len() {
-        let Ok(r @ 1..) = sys::fs::read(file.as_ref(), &mut buf[n..]) else { break };
-        n += r;
+        match sys::fs::read_at(file.as_ref(), n as u64, &mut buf[n..]).ok()? {
+            0 => break,
+            r => n += r,
+        }
     }
     Some(n)
 }
@@ -515,7 +517,7 @@ fn lx_load(listed: &Listed, loaded: &[Option<LxModule>]) -> Option<LxModule> {
             }
         }
     }
-    let token = sys::module_verify(file, name);
+    let token = sys::call_error::word_of(sys::module_verify(file, name));
     if token <= 0 {
         line(&[b"[LX] module ", name, b" verify REFUSED by the kernel: rc ", dec(token as i64, &mut d)]);
         return None;
@@ -558,7 +560,7 @@ fn lx_load(listed: &Listed, loaded: &[Option<LxModule>]) -> Option<LxModule> {
         }
     };
     let t_reloc = counter();
-    let r = sys::module_map_x(token as u64, tb, tl);
+    let r = sys::call_error::word_of(sys::module_map_x(token as u64, tb, tl));
     if r != 0 {
         line(&[b"[LX] module ", name, b" FAIL: map_x refused, rc ", dec(r as i64, &mut d)]);
         return None;
@@ -643,7 +645,7 @@ fn probe_unlisted(list: &[Listed]) {
     path[..5].copy_from_slice(b"/fat/");
     path[5..5 + UNLISTED_PROBE.len()].copy_from_slice(UNLISTED_PROBE);
     let Some(file) = read_static(&path[..6 + UNLISTED_PROBE.len()]) else { return };
-    let rc = sys::module_verify(file, UNLISTED_PROBE);
+    let rc = sys::call_error::word_of(sys::module_verify(file, UNLISTED_PROBE));
     line(&[b"[LXSRV] probe unlisted module ", UNLISTED_PROBE, b": rc ", dec(rc as i64, &mut [0u8; 21])]);
 }
 
@@ -796,7 +798,7 @@ fn run(test: &Listed) {
 
     // Probe 1: a token the kernel never issued.
     let probe = mmap_pages(PAGE).unwrap_or(0);
-    let r = sys::module_map_x(0x0000_0001_4c58_0001, probe, PAGE);
+    let r = sys::call_error::word_of(sys::module_map_x(0x0000_0001_4c58_0001, probe, PAGE));
     line(&[b"[LXSRV] probe forged token: rc ", dec(r as i64, &mut d)]);
     let forged_ok = r < 0;
 
@@ -810,7 +812,7 @@ fn run(test: &Listed) {
     };
 
     // The kernel's verdict on these file bytes. The tamper row keys on it.
-    let token = sys::module_verify(file, MODULE_NAME);
+    let token = sys::call_error::word_of(sys::module_verify(file, MODULE_NAME));
     if token <= 0 {
         line(&[b"[LXSRV] module LXTEST.KO verify REFUSED by the kernel: rc ", dec(token as i64, &mut d)]);
         return;
@@ -833,21 +835,21 @@ fn run(test: &Listed) {
     };
 
     // Probe 2: more pages than the verified module may make executable. The attempt spends the token, so verify again before the real call.
-    let r = sys::module_map_x(token as u64, text_base, text_len + 64 * PAGE);
+    let r = sys::call_error::word_of(sys::module_map_x(token as u64, text_base, text_len + 64 * PAGE));
     line(&[b"[LXSRV] probe oversized range: rc ", dec(r as i64, &mut d)]);
     let oversized_ok = r < 0;
-    let token = sys::module_verify(file, MODULE_NAME);
+    let token = sys::call_error::word_of(sys::module_verify(file, MODULE_NAME));
     if token <= 0 {
         line(&[b"[LXSRV] module LXTEST.KO verify REFUSED by the kernel: rc ", dec(token as i64, &mut d)]);
         return;
     }
-    let r = sys::module_map_x(token as u64, text_base, text_len);
+    let r = sys::call_error::word_of(sys::module_map_x(token as u64, text_base, text_len));
     if r != 0 {
         line(&[b"[LXSRV] module LXTEST.KO FAIL: map_x refused, rc ", dec(r as i64, &mut d)]);
         return;
     }
     // Probe 3: the same token a second time. It is one-shot.
-    let r = sys::module_map_x(token as u64, text_base, text_len);
+    let r = sys::call_error::word_of(sys::module_map_x(token as u64, text_base, text_len));
     line(&[b"[LXSRV] probe token reuse: rc ", dec(r as i64, &mut d)]);
     let reuse_ok = r < 0;
 

@@ -4,4 +4,4 @@
 pub mod apic;
 pub mod ioapic;
 pub mod encode;
-pub mod remap;
+pub(crate) mod remap;

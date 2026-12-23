@@ -2,55 +2,9 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The host fixture tree from `mke2fs -d` is the oracle.
 
-use azos_ext4::{Error, Volume, PATH_MAX};
-use azos_ext4_tests::{big, image, list, long_dir, mount, read_all, Mem, Spec, EXT4};
+use azos_ext4::{Error, Inode, Volume, PATH_MAX};
+use azos_ext4_tests::{big, image, list, long_dir, mount, read_all, Mem, Spec, JAIL_HELLO, SPECS};
 use std::path::{Path, PathBuf};
-
-const SPECS: &[Spec] = &[
-    Spec { name: "ext4-4k-htree", block: 4096, inode: 256, features: EXT4, extended: "", mib: 8, htree: true },
-    Spec { name: "ext4-1k-htree", block: 1024, inode: 256, features: EXT4, extended: "", mib: 8, htree: true },
-    Spec {
-        name: "ext3-htree-1k",
-        block: 1024,
-        inode: 128,
-        features: "has_journal,filetype,sparse_super,large_file,dir_index",
-        extended: "",
-        mib: 8,
-        htree: true,
-    },
-    Spec { name: "ext4-4k", block: 4096, inode: 256, features: EXT4, extended: "", mib: 8, htree: false },
-    Spec { name: "ext4-1k", block: 1024, inode: 256, features: EXT4, extended: "", mib: 8, htree: false },
-    Spec { name: "ext4-2k", block: 2048, inode: 512, features: EXT4, extended: "", mib: 8, htree: false },
-    Spec {
-        name: "ext4-seed",
-        block: 4096,
-        inode: 256,
-        features: "filetype,extent,64bit,flex_bg,sparse_super,dir_index,extra_isize,metadata_csum,metadata_csum_seed",
-        extended: "",
-        mib: 8,
-        htree: false,
-    },
-    Spec {
-        name: "ext4-32bit-nocsum",
-        block: 4096,
-        inode: 256,
-        features: "has_journal,filetype,extent,flex_bg,sparse_super,large_file,dir_index,uninit_bg",
-        extended: "",
-        mib: 8,
-        htree: false,
-    },
-    Spec {
-        name: "ext3-blockmap-1k",
-        block: 1024,
-        inode: 128,
-        features: "has_journal,filetype,sparse_super,large_file,dir_index",
-        extended: "",
-        mib: 8,
-        htree: false,
-    },
-    Spec { name: "ext2-4k", block: 4096, inode: 256, features: "filetype,sparse_super", extended: "", mib: 8, htree: false },
-    Spec { name: "ext2-nofiletype-1k", block: 1024, inode: 128, features: "sparse_super", extended: "", mib: 8, htree: false },
-];
 
 fn dir() -> PathBuf {
     let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join("read");
@@ -144,6 +98,26 @@ fn symlinks_resolve_beneath_the_root() {
         assert_eq!(v.resolve(b"nope", true).err(), Some(Error::NotFound), "{n}");
         let slow = v.resolve(b"slow", false).unwrap();
         assert!(slow.size >= 60, "{n}: the slow symlink is in a block");
+    }
+}
+
+/// Resolved at a floor, the floor is the root: an absolute target starts again there and `..` stays there, so the file of the same name at the volume's root is never read.
+/// **Canary.** `escape-canary`: a restart or a `..` at the floor lands on the volume's root.
+#[test]
+fn symlinks_resolve_at_the_floor() {
+    for spec in SPECS {
+        let mut v = mounted(spec);
+        let n = spec.name;
+        let jail = v.resolve_plain(b"jail").unwrap();
+        let sub = v.resolve_plain(b"jail/sub").unwrap();
+        let mut at = |floor: &Inode, p: &str| v.resolve_at(floor, p.as_bytes(), true).and_then(|i| read_all(&mut v, &i));
+        for p in ["abs", "out", "sub/out2", "/hello.txt", "../hello.txt", "sub/../../hello.txt"] {
+            assert_eq!(at(&jail, p).unwrap(), JAIL_HELLO, "{n}: {p}");
+        }
+        assert_eq!(at(&jail, "sub/up_in").unwrap(), b"jail data\n", "{n}");
+        assert_eq!(at(&sub, "up_in").err(), Some(Error::NotFound), "{n}: ../data.txt at jail/sub is jail/sub/data.txt");
+        assert_eq!(at(&jail, "outdir/b/c/leaf.txt").err(), Some(Error::NotFound), "{n}: ../deep/a at jail is jail/deep/a");
+        assert_eq!(v.resolve_plain(b"grant").err(), Some(Error::Escape), "{n}: a link among the floor's components");
     }
 }
 

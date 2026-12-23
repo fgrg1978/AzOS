@@ -74,6 +74,9 @@ mod filter_semantics;
 mod bitmap_equivalence;
 
 #[cfg(test)]
+mod exec_filter_carry;
+
+#[cfg(test)]
 mod profiles;
 
 #[cfg(test)]

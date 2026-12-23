@@ -4,7 +4,7 @@
 crates/drivers/{rc-esc,kill-switch}/**	actuation-domains
 crates/core/actuation/**	actuation-domains
 crates/core/syscall/src/{effect,motor_host,motor_commander,authority_host,power,power_assert}.rs	actuation-domains
-kernel/src/boot/{robot,effect_ktests}.rs	actuation-domains
+kernel/src/boot/{robot,effect_ktests,manager_lost,safety_authority}.rs	actuation-domains
 kernel/src/powermon.rs	actuation-domains
 crates/domains/robot/Kconfig.{estop,robot}	actuation-domains
 tests/host/{actuation,behavior,panic-policy,estop-ingress}-tests/**	actuation-domains

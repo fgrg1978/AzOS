@@ -3,6 +3,7 @@
 
 # gate-slot: host_cfg_row 370
 gate_rows_exit_note_wait4_codes_canary() {
+host_job host_canary_row "spawn-argc-unchecked-canary" linux-abi-tests spawn-argc-unchecked-canary three_hundred_args_and_an_overflowing_count::linux_stack_counts
 host_job host_canary_row "exit note: wait4 codes canary" linux-abi-tests faulted-reads-as-exited-canary notes_read_as_the_linux_codes
 } # gate rows
 
@@ -15,6 +16,7 @@ host_job host_value_row "linux-rt: children table of 2" linux-rt-tests LINUX_RT_
 host_job host_value_row "linux-rt: children table of 2 canary" linux-rt-tests LINUX_RT_CHILD_HANDLES=2 canary-fork-unbounded fork_when_full_is_eagain
 host_job host_canary_row "linux-rt: fork past the table canary" linux-rt-tests canary-fork-unbounded fork_when_full_is_eagain
 host_job host_canary_row "linux-rt: a pipe call waits by its descriptor canary" linux-rt-tests canary-pipe-always-waits setfl_on_a_pipe_end_makes_its_calls_not_wait
+host_job host_canary_row "linux-rt: a path past the stack buffer refused canary" linux-rt-tests canary-path-stack-only long_paths_reach_the_kernel
 } # gate rows
 
 # gate-slot: host_cfg_row 490
@@ -148,33 +150,108 @@ gate_rows_vsbench_row() {
     par -s "bench: vsbench vs Linux" vsbench_row   # wall-clock lanes, two kernels
 } # gate rows
 
-# gate-slot: linux_off_no_linux_code_no_busybox_lo_isa 20
-gate_rows_linux_off_canary_the_linux_kernel_is_flagged_lo_isa() {
-        host_job linux_off_row "linux off: canary, the Linux kernel is flagged ($lo_isa)" "$lo_isa" FAIL
+# gate-slot: linux_off_row 10
+gate_rows_linux_off_proof_row() {
+# With PERSONALITY_LINUX, PERSONALITY_FOREIGN and FOREIGN_DRIVERS_LX off nothing of Linux is
+# left (`make linux-off-proof-<isa>`, tools/lint/linux_off_proof.py): the native microvm kernel,
+# its .config and its system volume against the same configuration with the three on, by name and
+# by ON's call graph; an exception is a row of tools/lint/linux_off_proof.tsv, never a count.
+    linux_off_proof_row() { # linux_off_proof_row <riscv64|aarch64|x86_64>
+        local log="$ROW_DIR/linux-off-proof.log"
+        printf "  %-26s" "linux off proof ($1)..."
+        if make "linux-off-proof-$1" >"$log" 2>&1; then
+            ok
+        else
+            bad; echo "      make linux-off-proof-$1 (log: $log):"
+            grep -E "^linux-off-proof|linux_off_proof|native_lx_free|^  |^error|\*\*\*" "$log" | sed -n 1,16p | sed 's/^/      /'
+        fi
+    }
+    par -h "linux off proof (riscv64)" linux_off_proof_row riscv64
+    par -h "linux off proof (aarch64)" linux_off_proof_row aarch64
+    par -h "linux off proof (x86_64)" linux_off_proof_row x86_64
 } # gate rows
 
 # gate-slot: foreign_off_row 10
 gate_rows_foreign_off_row() {
-    foreign_off_row() { # foreign_off_row <label> <rv|arm|x86> <foff|fonly|FAIL>
-        local label="$1" isa="$2" mode="$3" on_elf elf nf nl
-        printf "  %-26s" "${label}..."
-        on_elf="$(lo_kernel "$isa" on)"
-        [ -n "$on_elf" ] || { bad; echo "      the Linux-ON kernel did not build (log: $AZOS_OUT/target/linux-on-$isa/build.log)"; return; }
-        nf="$("$lo_nm" -C "$on_elf" 2>/dev/null | grep -cE "$fo_re")"
-        nl="$("$lo_nm" -C "$on_elf" 2>/dev/null | grep -cE "$lo_re")"
-        if [ "${nf:-0}" -eq 0 ] || [ "${nl:-0}" -eq 0 ]; then
-            bad; echo "      the Linux-ON kernel has $nf foreign and $nl Linux symbols: a query is blind"; return
-        fi
-        if [ "$mode" = FAIL ]; then ok; return; fi
-        elf="$(lo_kernel "$isa" "$mode")"
-        [ -n "$elf" ] || { bad; echo "      the $mode kernel did not build (log: $AZOS_OUT/target/linux-$mode-$isa/build.log)"; return; }
-        nf="$("$lo_nm" -C "$elf" 2>/dev/null | grep -cE "$fo_re")"
-        nl="$("$lo_nm" -C "$elf" 2>/dev/null | grep -cE "$lo_re")"
-        case "$mode" in
-        foff) [ "${nf:-0}" -eq 0 ] && [ "${nl:-0}" -ne 0 ] || { bad; echo "      foreign off, Linux on: $nf foreign and $nl Linux symbols ($elf)"; return; } ;;
-        fonly) [ "${nf:-0}" -ne 0 ] && [ "${nl:-0}" -eq 0 ] || { bad; echo "      foreign on, Linux off: $nf foreign and $nl Linux symbols ($elf)"; return; } ;;
+# PERSONALITY_FOREIGN is its own option, not a part of PERSONALITY_LINUX: Linux on with it off links
+# no `foreign::` symbol of the kernel's (the family's calls, the per-thread entry, the trap return's
+# reflect and resume) and keeps the Linux ones; Linux off with it on, the native preset, links no
+# Linux symbol. Both queries first run on the Linux preset (both on), where each must find some, so a
+# blind query cannot pass; the canary row asks both verdicts about that kernel, which must refuse it.
+    lo_nm="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/llvm-nm"
+    lo_re='(^|[^[:alnum:]])(linux|lx)([^[:alnum:]]|_|$)|_(linux|lx)_|azos_(linux|lx)'
+    fo_re='azos_sched::foreign::|azos_syscall::foreign::|::foreign_return'
+    lo_symbols() { # lo_symbols <rv|arm|x86> <on|foff|fonly>: LO_NF and LO_NL, the kernel's foreign and Linux symbols
+        # On failure LO_STEP is the step and LO_LOG its log.
+        local isa="$1" mode="$2" dir cfg so elf sel
+        dir="$AZOS_OUT/target/linux-$mode-$isa"; mkdir -p "$dir"
+        case "$isa" in
+        rv) cfg="$LX_PRIMARY_CONFIG" so=linux-vdso-riscv64.so elf="$dir/riscv64imac-unknown-none-elf/release/kernel" ;;
+        arm) cfg="$LX_AARCH64_CONFIG" so=aarch64/linux-vdso-aarch64.so elf="$dir/aarch64-unknown-none-softfloat/release/kernel" ;;
+        *) cfg="$REPO_ROOT/config/defconfigs/${GATE_LX_DEFC_X86}.config" so=x86_64/linux-vdso-x86_64.so elf="$dir/kernel-x86_64.elf" ;;
         esac
-        ok
+        # The selection names both options, so a preset that cannot hold one is refused by the option's name.
+        case "$mode" in
+        on) sel=qemu,CONFIG_PERSONALITY_LINUX=y,CONFIG_PERSONALITY_FOREIGN=y ;;
+        foff) sel=qemu,CONFIG_PERSONALITY_LINUX=y,CONFIG_PERSONALITY_FOREIGN=n ;;
+        *)
+            sel=qemu,CONFIG_PERSONALITY_LINUX=n,CONFIG_PERSONALITY_FOREIGN=y so=""
+            case "$isa" in
+            rv) cfg="$PRIMARY_CONFIG" ;;
+            arm) cfg="$GATE_AARCH64_CONFIG" ;;
+            *) cfg="$REPO_ROOT/config/defconfigs/${GATE_DEFC_X86}.config" ;;
+            esac ;;
+        esac
+        if [ -n "$so" ]; then
+            # The kernel with the personality includes the vDSO object, which no disk of the gate asks for.
+            LO_STEP="$mode kernel ($isa), the vDSO object $so" LO_LOG="$ROW_DIR/$mode-vdso.log"
+            make "$AZOS_OUT/build/$so" >"$LO_LOG" 2>&1 || return 1
+        fi
+        LO_STEP="$mode kernel ($isa), the build with $sel" LO_LOG="$ROW_DIR/$mode-build.log"
+        rm -f "$elf"
+        case "$isa" in
+        rv)
+            KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$dir" "$CARGO" build --release --select "$sel" >"$LO_LOG" 2>&1 ;;
+        arm)
+            env -u RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$dir" \
+                "$CARGO" build --release --target aarch64-unknown-none-softfloat -p azos_kernel \
+                --select "$sel" --config 'build.rustflags=["-C","link-arg=-Tarch/aarch64/boot/linker-aarch64.ld"]' >"$LO_LOG" 2>&1 ;;
+        *)
+            make x86_64 X86_64_DEFCONFIG="$cfg" X86_64_KCONFIG="$dir/x86_64.config" X86_64_TARGET_DIR="$dir" \
+                X86_64_IMG="$elf" X86_64_SELECT="$sel" >"$LO_LOG" 2>&1 ;;
+        esac || return 1
+        LO_STEP="$mode kernel ($isa), llvm-nm on $elf" LO_LOG="$ROW_DIR/$mode-nm.log"
+        "$lo_nm" -C "$elf" >"$ROW_DIR/$mode.symbols" 2>"$LO_LOG" && [ -s "$ROW_DIR/$mode.symbols" ] || return 1
+        LO_NF="$(grep -cE "$fo_re" "$ROW_DIR/$mode.symbols")"
+        LO_NL="$(grep -cE "$lo_re" "$ROW_DIR/$mode.symbols")"
+        return 0
+    }
+    lo_verdict() { # lo_verdict <foff|fonly>: do LO_NF and LO_NL hold what the mode promises?
+        case "$1" in
+        foff) [ "$LO_NF" -eq 0 ] && [ "$LO_NL" -ne 0 ] ;;
+        *) [ "$LO_NF" -ne 0 ] && [ "$LO_NL" -eq 0 ] ;;
+        esac
+    }
+    lo_step_red() {
+        bad; echo "      $LO_STEP failed (log: $LO_LOG):"
+        grep -E "^error|\*\*\*|kconfig_to_cargo:|ci_cargo:|FAIL" "$LO_LOG" | sed -n 1,6p | sed 's/^/        /'
+    }
+    foreign_off_row() { # foreign_off_row <label> <rv|arm|x86> <foff|fonly|FAIL>
+        local label="$1" isa="$2" mode="$3" LO_NF=0 LO_NL=0 LO_STEP="" LO_LOG="" re
+        printf "  %-26s" "${label}..."
+        lo_symbols "$isa" on || { lo_step_red; return; }
+        if [ "$LO_NF" -eq 0 ] || [ "$LO_NL" -eq 0 ]; then
+            bad; echo "      the Linux preset's kernel has $LO_NF foreign and $LO_NL Linux symbols: a query is blind"; return
+        fi
+        if [ "$mode" = FAIL ]; then
+            if lo_verdict foff || lo_verdict fonly; then bad; echo "      a kernel with both options passed as one without"; else ok; fi
+            return
+        fi
+        lo_symbols "$isa" "$mode" || { lo_step_red; return; }
+        if lo_verdict "$mode"; then ok; return; fi
+        re="$lo_re"; [ "$mode" = foff ] && re="$fo_re"
+        bad; echo "      the $mode kernel has $LO_NF foreign and $LO_NL Linux symbols ($ROW_DIR/$mode.symbols):"
+        grep -E "$re" "$ROW_DIR/$mode.symbols" | sed 's/^[0-9a-f]* . //' | sed -n 1,8p | sed 's/^/        /'
     }
 } # gate rows
 

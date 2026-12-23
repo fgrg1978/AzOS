@@ -7,15 +7,12 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use azos_arch::cpu::ucode::{self, Choice};
 use azos_arch::firmware::platform::platform;
-use azos_decision::{Rule, Verdict};
+use azos_decision::Verdict;
 use azos_records::kprintln;
 use azos_sync::SpinLock;
 
 /// Is the loader built in?
 const ON: bool = azos_limits::X86_UCODE_LOAD;
-
-/// The boot-chain stage a microcode record names.
-pub(crate) const STAGE: u32 = 6;
 
 /// What a record says happened (its `reason`, bits 0..8).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -57,7 +54,7 @@ static SIGNER: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64
 static AP_LOAD: SpinLock<()> = SpinLock::new(());
 
 fn record(verdict: Verdict, cpu: usize, outcome: Outcome, before: u32, after: u32) {
-    azos_decision::record(Rule::BootChain, verdict, STAGE,
+    azos_decision::numbers::record_boot_stage(verdict, azos_decision::numbers::BootStage::Microcode,
                           [after as u64, before as u64, outcome as u64 | (cpu as u64) << 8]);
 }
 

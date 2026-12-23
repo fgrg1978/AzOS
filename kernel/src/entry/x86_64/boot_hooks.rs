@@ -7,7 +7,7 @@ use azos_records::{kprintln, kwarn};
 use azos_arch::firmware::platform::{platform, Source};
 
 /// The ISA name the scheduler smoke lines print.
-#[cfg(any(feature = "lat-smoke", feature = "sched-rt-smoke", feature = "sched-rt-util"))]
+#[cfg(any(feature = "lat-smoke", feature = "pifast-smoke", feature = "sched-rt-smoke", feature = "sched-rt-util"))]
 pub(crate) const ISA: &str = "x86_64";
 
 fn source_name(s: Source) -> &'static str {
@@ -15,6 +15,7 @@ fn source_name(s: Source) -> &'static str {
         Source::None => "none",
         Source::Pvh => "PVH start_info",
         Source::Limine => "Limine responses",
+        Source::Efi => "UEFI configuration table",
         Source::Scan => "BIOS-area scan",
         Source::Madt => "MADT",
         Source::Fallback => "fallback",
@@ -38,7 +39,7 @@ pub fn trap_init() {
 
 /// The protocol the kernel was entered through (a build-time fact).
 const fn boot_protocol() -> &'static str {
-    if cfg!(feature = "x86-limine") { "Limine" } else { "PVH" }
+    if cfg!(feature = "x86-efi") { "EFI" } else if cfg!(feature = "x86-limine") { "Limine" } else { "PVH" }
 }
 
 /// The banner and the entry facts.
@@ -95,6 +96,20 @@ pub fn firmware_table(_hart_id: usize, fw_table: usize, _dt: Option<azos_dtb::Dt
     #[cfg(feature = "x86-limine")]
     crate::entry::x86_64::ext::limine::log_boot_info();
     let p = platform();
+    // Both entries start the one kernel they were installed with, whatever slot BOOTMETA names. Only the EFI
+    // application knows the image's digest.
+    #[cfg(all(feature = "boot-slots", any(feature = "x86-efi", feature = "x86-limine")))]
+    azos_ota::ota_set_boot_entry(azos_ota::BootEntry::OwnKernel(p.efi.map(|e| e.image_sha256)));
+    #[cfg(feature = "x86-efi")]
+    {
+        let Some(info) = p.efi else { panic!("[EFI] missing handoff") };
+        assert!(p.acpi_err.is_none() && p.n_memmap != 0 && p.memmap_dropped == 0, "[EFI] invalid boot information");
+        kprintln!("[EFI] Secure Boot: {}", info.secure_boot.label());
+        kprintln!("[EFI] SMBIOS entry points 32-bit {:#x}, 64-bit {:#x}", info.smbios32, info.smbios64);
+        if info.gop.base != 0 {
+            kprintln!("[EFI] GOP {}x{} pitch {} at {:#x}", info.gop.width, info.gop.height, info.gop.pitch, info.gop.base);
+        }
+    }
     match p.start_info {
         None => azos_records::kwarn!("[BOOT] {} start_info at {:#x}: bad magic (want {:#x})",
                                      boot_protocol(), fw_table, azos_arch::firmware::bootinfo::PVH_MAGIC),
@@ -175,7 +190,7 @@ pub fn firmware_table(_hart_id: usize, fw_table: usize, _dt: Option<azos_dtb::Dt
     if p.acpi.dmar.is_some_and(|d| d.malformed + d.skipped != 0) || p.acpi.ivrs.is_some_and(|i| i.malformed + i.skipped != 0) {
         azos_records::kwarn!("[ACPI] IOMMU table: malformed or surplus entries were skipped");
     }
-    intr_remap_policy(p.acpi.intr_remap_offer());
+    intr_remap_policy(p.acpi.intr_remap_offer(), p.acpi.iommu().map(|(name, _)| name));
     if p.virtio_bad != 0 {
         azos_records::kwarn!("[VIRTIO] {} malformed virtio_mmio.device= entries ignored", p.virtio_bad);
     }
@@ -285,7 +300,7 @@ pub fn cpu_features(_fw: &()) {
         e("rdseed", "X86_RDSEED", p::RDSEED, f.rdseed),
         e("adx", "X86_ADX", p::ADX, f.adx),
         e("fsgsbase", "X86_FSGSBASE", p::FSGSBASE, f.fsgsbase),
-        e("pcid", "X86_PCID", p::PCID, f.pcid),
+        e("pcid", "X86_PCID", p::PCID, f.pcid && !pcid_withheld()),
         e("invpcid", "X86_INVPCID", p::INVPCID, f.invpcid),
         e("invlpgb", "X86_INVLPGB", p::INVLPGB, f.invlpgb),
         guards[0], guards[1], guards[2],
@@ -707,12 +722,49 @@ pub fn kernel_mmio_windows() -> impl Iterator<Item = (usize, usize)> {
     w.into_iter().take(n)
 }
 
+/// The INVLPG erratum as the boot CPU found it: 0 not asked yet, 1 no reason to keep PCID off, 2 it stays off.
+static PCID_VERDICT: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+/// The microcode revision that kept it off, for the record.
+static PCID_REVISION: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// One answer for every CPU, the boot CPU's after its microcode load: PCID on some CPUs and off on others is no address-space tag.
+fn pcid_withheld() -> bool {
+    use azos_arch::cpu::{errata, features, ucode};
+    use core::sync::atomic::Ordering;
+    match PCID_VERDICT.load(Ordering::Acquire) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    let mut id = features::detect().ident;
+    let forced = canary!("x86-pcid-erratum");
+    if forced {
+        id = features::CpuIdent { vendor: features::Vendor::Intel, family: 6, model: 0xBE, stepping: 0 };
+    }
+    let refused = errata::pcid_refused(&id, || if forced { 0x10 } else { ucode::revision(id.vendor) });
+    if let Some((runs, needs)) = refused {
+        PCID_REVISION.store(runs, Ordering::Relaxed);
+        azos_records::kwarn!("[MM] PCID stays off: microcode {:#x} on model {:#x} may keep a global TLB entry past INVLPG (fixed in {:#x})",
+                             runs, id.model, needs);
+    }
+    PCID_VERDICT.store(if refused.is_some() { 2 } else { 1 }, Ordering::Release);
+    refused.is_some()
+}
+
+/// The record of that, for when the decision sink exists.
+fn pcid_erratum_record() {
+    use core::sync::atomic::Ordering;
+    if PCID_VERDICT.load(Ordering::Acquire) == 2 {
+        crate::boot::isa::record_hardening(azos_decision::Guard::PcidErratum, PCID_REVISION.load(Ordering::Relaxed).into(), false);
+    }
+}
+
 /// The paging choices: each extension's Kconfig policy over the probe.
 pub(crate) fn paging_caps() -> azos_arch::mmu::PagingCaps {
     use azos_arch_api::isa::x86_64 as p;
     let f = azos_arch::cpu::features::detect();
     azos_arch::mmu::PagingCaps {
-        pcid: p::PCID.gate(f.pcid),
+        pcid: p::PCID.gate(f.pcid && !pcid_withheld()),
         // Its own policy (Kconfig `X86_INVPCID`); `mmu` also needs PCIDE
         // before it names a PCID.
         invpcid: p::INVPCID.gate(f.invpcid),
@@ -963,6 +1015,13 @@ pub fn kernel_line_enable(gsi: u32) -> Option<u32> {
     azos_arch::irq::ioapic::set_masked(gsi, false).then_some(0)
 }
 
+/// The message that raises vector `token` of the function with requester id `route` on `cpu`: the vector is the same on every CPU (one IDT
+/// layout), so only the destination changes.
+#[cfg(feature = "nvme")]
+pub fn retarget_vector(route: u32, _vec: u16, token: u32, cpu: u32) -> Option<Option<(u64, u32)>> {
+    azos_arch::irq::apic::msi_for(route, cpu as usize, u8::try_from(token).ok()?).map(Some)
+}
+
 /// Give back a line [`kernel_line_enable`] enabled: masked and no longer the
 /// kernel's.
 pub fn kernel_line_release(gsi: u32, _: u32) {
@@ -1023,12 +1082,11 @@ fn tlb_no_preempt(body: &mut dyn FnMut()) {
     body();
 }
 
-fn send_tlb_ipi(mut mask: usize) {
-    while mask != 0 {
-        let cpu = mask.trailing_zeros() as usize;
-        mask &= mask - 1;
+fn send_tlb_ipi(mask: &azos_percpu::CpuMask) {
+    for cpu in mask.iter() {
         if !azos_arch::irq::apic::send_ipi(cpu, azos_arch::irq::encode::TLB_VECTOR) {
-            azos_records::kerr!("[TLB] CPU {} has no reachable APIC ID: shootdown IPI not sent", cpu);
+            // Its translations are live and the sender would wait for an answer that cannot come.
+            panic!("[TLB] CPU {cpu} has no reachable APIC ID: shootdown IPI not sent");
         }
     }
 }
@@ -1042,20 +1100,30 @@ fn serve_tlb_ipi() {
 /// on aarch64.
 pub fn irq_enable_early() {}
 
+/// COM1's receive: the FIFO emptied into the console ring; whether a reader was woken. The line is edge: a cause still pending gets a fresh edge.
+pub fn console_line() -> bool {
+    let woke = crate::trap::Kernel::console_rx().1;
+    azos_console::uart::irq_rearm();
+    woke
+}
+
 /// COM1 (ISA IRQ 4, or its MADT override) through the IOAPIC to this CPU:
 /// RX interrupts on, and console output through the TX ring, fed by the
 /// THR-empty interrupt on the same line (`uart::enable_tx_irq`).
 pub fn console_irq(_hart_id: usize, _fw_table: usize) {
     let p = platform();
     let (gsi, level, active_low) = p.isa_irq(4);
+    if !crate::boot::line_handlers::bind(gsi, crate::boot::line_handlers::console, azos_irq::desc::THREADABLE) {
+        return;
+    }
     if azos_arch::irq::ioapic::route(gsi, azos_arch::irq::apic::id(), level, active_low, false) {
         azos_irq::user_irq::mark_kernel(gsi);
-        crate::entry::x86_64::irq::COM1_GSI.store(gsi, core::sync::atomic::Ordering::Relaxed);
         azos_console::uart::enable_irq();
         kprintln!("[UART] COM1 RX interrupt on GSI {} ({}, active-{})", gsi,
                   if level { "level" } else { "edge" }, if active_low { "low" } else { "high" });
         // The same line now feeds COM1 from the console's TX ring.
         azos_console::uart::enable_tx_irq();
+        crate::irq_thread::register(gsi, azos_topology::IrqLineClass::Console);
     } else {
         azos_records::kwarn!("[UART] COM1 GSI {} not routable: console stays polled", gsi);
     }
@@ -1074,7 +1142,7 @@ pub fn irq_triggers(_triggers: Option<azos_dtb::IrqTriggers>) {}
 pub fn msi_hooks() -> azos_arch_api::MsiHooks {
     azos_arch_api::MsiHooks {
         supported: crate::boot::dma::ring3_msi_allowed,
-        alloc: || azos_arch::irq::apic::msi_alloc_one().map(u32::from),
+        alloc: || azos_arch::irq::apic::msi_alloc_one(|v| azos_irq::desc::settled(v.into())).map(u32::from),
         free: |v| azos_arch::irq::apic::msi_free(v as u8),
         enable: |_, _| true,
         message: |v, cpu, rid| azos_arch::irq::apic::msi_for(rid, cpu as usize, v as u8),
@@ -1242,16 +1310,58 @@ fn intr_remap_report(table: &str, policy: azos_arch_api::isa::ExtPolicy) {
     }
 }
 
-/// Kconfig `X86_INTR_REMAP` against what the firmware offers, at platform init. A DMAR offer is left to
-/// [`intr_remap_verdict`] when the VT-d driver is built (it may enable remapping); any other offer is judged here.
-fn intr_remap_policy(offer: Option<&'static str>) {
-    use azos_arch_api::isa::ExtPolicy;
-    let Some(table) = offer else { return };
+/// The `why` to record once the decision sink exists: 0 none, 1 no IOMMU, 2 an IOMMU that offers no remapping.
+static IR_FALLBACK_WHY: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// Kconfig `X86_INTR_REMAP` and `X86_IOMMU_REQUIRED` against what the firmware tables say, at platform init
+/// (`ir_verdict`). A DMAR offer is left to [`intr_remap_verdict`] when the VT-d driver is built (it may enable remapping).
+fn intr_remap_policy(offer: Option<&'static str>, iommu: Option<&'static str>) {
+    use azos_arch::firmware::ir_policy::{ir_verdict, IrNote};
+    use core::fmt::Write;
     let policy = intr_remap_kconfig();
-    if cfg!(feature = "iommu-vtd") && table == "DMAR" && policy != ExtPolicy::Never {
-        return;
+    let v = ir_verdict(offer, iommu, policy, azos_limits::X86_IOMMU_REQUIRED, cfg!(feature = "iommu-vtd"));
+    let why = match v.note {
+        IrNote::Silent | IrNote::Deferred => return,
+        IrNote::OfferNotTaken(table) => return intr_remap_report(table, policy),
+        IrNote::NoRemapping(_) => 2,
+        IrNote::NoIommu => 1,
+    };
+    if v.refuse {
+        crate::boot::isa::refuse(|w| match v.note {
+            IrNote::NoRemapping(name) => write!(w, "[IR] FATAL: the {} lists no interrupt remapping and Kconfig X86_INTR_REMAP_REQUIRE is set: \
+                                                    refusing to boot", name),
+            _ => w.write_str("[IR] FATAL: the firmware tables list no IOMMU and Kconfig X86_IOMMU_REQUIRED is set: refusing to boot"),
+        });
     }
-    intr_remap_report(table, policy);
+    match v.note {
+        IrNote::NoRemapping(name) => azos_records::kwarn!("[IR] the {} lists no interrupt remapping: a PCI function picks the vector \
+                                                           and delivery mode of its MSIs", name),
+        _ => azos_records::kwarn!("[IR] no IOMMU: interrupts are not remapped and a PCI function picks the vector and delivery mode \
+                                   of its MSIs (Kconfig X86_IOMMU_REQUIRED is off)"),
+    }
+    IR_FALLBACK_WHY.store(why, core::sync::atomic::Ordering::Release);
+}
+
+/// The record of a boot that went on without remapping, for when the decision sink exists.
+fn intr_remap_record() {
+    let why = IR_FALLBACK_WHY.load(core::sync::atomic::Ordering::Acquire);
+    if why != 0 {
+        crate::boot::isa::record_hardening(azos_decision::Guard::InterruptRemapping, why.into(), false);
+    }
+}
+
+#[cfg(feature = "ktest")]
+azos_ktest::ktest! {
+    fn x86_ir_absence_is_recorded() {
+        let why = u64::from(IR_FALLBACK_WHY.load(core::sync::atomic::Ordering::Acquire));
+        if why == 0 || !azos_decision::ON {
+            return Ok(());
+        }
+        (1..=azos_decision::total()).filter_map(azos_decision::get)
+            .find(|r| r.rule == azos_decision::Rule::HardeningFallback as u8 && r.subject == azos_decision::Guard::InterruptRemapping as u32 && r.n[1] == why)
+            .map(|_| ())
+            .ok_or("the boot went on without interrupt remapping and left no record")
+    }
 }
 
 /// After the VT-d unit had its chance: a DMAR offer that stayed off gets the verdict [`intr_remap_policy`] deferred.
@@ -1276,9 +1386,30 @@ pub fn interrupt_remapping() -> azos_dma::InterruptRemapping {
 /// The register bases of the IOMMU units the ACPI tables name: VT-d (DMAR)
 /// and AMD-Vi (IVRS), for PCI segment 0.
 #[cfg(any(feature = "iommu-vtd", feature = "iommu-amdvi"))]
-pub fn iommu_unit_bases() -> (Option<u64>, Option<u64>) {
+pub fn iommu_unit_bases() -> (Option<u64>, Option<(u64, u16)>) {
     let a = &platform().acpi;
     (a.dmar.as_ref().and_then(|d| d.segment0_unit()), a.ivrs.as_ref().and_then(|v| v.segment0_unit()))
+}
+
+/// The requesters behind the unit at `base` among the units of its table (`vtd`: DMAR, else IVRS). A table not read whole puts
+/// none behind it.
+#[cfg(any(feature = "iommu-vtd", feature = "iommu-amdvi"))]
+pub fn iommu_coverage(vtd: bool, base: u64, bridges: azos_arch::firmware::acpi::Bridges<'_>) -> azos_iommu::cover::Covers {
+    let a = &platform().acpi;
+    let mut out = azos_iommu::cover::Covers::NONE;
+    let mut sink = |own, ids| out.add(own, ids);
+    let read = if vtd {
+        a.dmar.as_ref().and_then(|d| d.coverage(base, bridges, &mut sink))
+    } else {
+        a.ivrs.as_ref().and_then(|v| v.coverage(base, &mut sink))
+    };
+    match read {
+        Some(rest) => out.or_rest(rest),
+        None => {
+            azos_records::kerr!("[IOMMU] the ACPI table was not read whole: no function is known to be behind the unit");
+            azos_iommu::cover::Covers::NONE
+        }
+    }
 }
 
 /// The legacy config port pair is one shared resource: an access is an
@@ -1356,6 +1487,8 @@ pub fn pci_port_indirect_read32(bus: u8, device: u8, function: u8, index_off: u8
 /// not (the SMN reads of an AMD root complex use it): no ring-3 grant may
 /// open it.
 pub fn arch_map_late_mmio() {
+    intr_remap_record();
+    pcid_erratum_record();
     #[cfg(feature = "pci")]
     azos_arch::ioport::reserve(PCI_ADDR, PCI_DATA + 3);
     #[cfg(feature = "pci")]
@@ -1464,7 +1597,9 @@ mod tlb_request_ktests {
         azos_arch::ARCH.enable_all();
         // Any other online CPU: its vector or this CPU's wait serves it.
         let other = if me == 0 { 1 } else { 0 };
-        let window = azos_arch::tlb::ktest_request_window(1 << other);
+        let mut target = azos_percpu::CpuMask::EMPTY;
+        target.set(other);
+        let window = azos_arch::tlb::ktest_request_window(&target);
         azos_arch::ARCH.restore(irq);
         Some(window)
     }
@@ -1514,7 +1649,9 @@ mod tlb_request_ktests {
                 let me = azos_sched::smp::current_cpu_id();
                 azos_sync::isr_depth::enter(me);
                 let other = if me == 0 { 1 } else { 0 };
-                azos_arch::tlb::ktest_request_window(1 << other);
+                let mut target = azos_percpu::CpuMask::EMPTY;
+                target.set(other);
+                azos_arch::tlb::ktest_request_window(&target);
                 azos_sync::isr_depth::exit(me);
             }
             if super::TLB_REQUESTS_IN_IRQ.load(core::sync::atomic::Ordering::Relaxed) != 0 {

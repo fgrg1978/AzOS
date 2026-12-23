@@ -315,6 +315,10 @@ fn parse_method(tf: &syn::TraitItemFn, errs: &mut Vec<syn::Error>) -> Option<Met
     let mut params = Vec::new();
     for a in inputs {
         match a {
+            FnArg::Typed(pt) if !pt.attrs.is_empty() && !cfg!(feature = "param-attr-ignored-canary") => errs.push(syn::Error::new_spanned(
+                &pt.attrs[0],
+                "azos_interface: a parameter takes no attribute; `#[label(..)]` is reserved for the per-parameter label policy and is refused until labels are evaluated",
+            )),
             FnArg::Typed(pt) => match &*pt.pat {
                 Pat::Ident(pi) if pi.by_ref.is_none() && pi.subpat.is_none() => {
                     errs.extend(lint::check_param(&pi.ident, &pt.ty));
@@ -541,6 +545,7 @@ fn generate(args: &Args, tr: &ItemTrait, methods: &[Method]) -> TokenStream {
                 let mut msg = ::azos_idl::MsgDesc::default();
                 msg.version = ::azos_idl::MSG_VERSION;
                 msg.deadline = self.deadline_ns;
+                msg.reply_caps = #idl_ty::#rep_caps_c as u8;
                 {
                     let mut w = ::azos_idl::Writer::new(&mut msg);
                     w.word(::azos_idl::header(#idl_ty::ID, #idl_ty::LEVEL, #idl_ty::#op_const));
@@ -628,14 +633,18 @@ fn generate(args: &Args, tr: &ItemTrait, methods: &[Method]) -> TokenStream {
             /// The op table: one row per method, in method order.
             pub const OPS: [::azos_idl::OpInfo; #n_ops] = [ #(#op_rows),* ];
             /// Does any op carry capability entries in its request?
-            pub const TAKES_CAPS: bool = {
+            pub const TAKES_CAPS: bool = Self::REQ_CAPS_MAX != 0;
+            /// The most capabilities one request carries: what the server's accept declares.
+            pub const REQ_CAPS_MAX: u8 = {
                 let mut i = 0;
-                let mut any = false;
+                let mut most = 0;
                 while i < #n_ops {
-                    any |= Self::OPS[i].req_caps != 0;
+                    if Self::OPS[i].req_caps > most {
+                        most = Self::OPS[i].req_caps;
+                    }
                     i += 1;
                 }
-                any
+                most
             };
 
             /// The server dispatcher: decode the request in `req`, call the

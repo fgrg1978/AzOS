@@ -23,9 +23,16 @@ pub fn is_image_va(va: usize) -> bool {
     ARCH.is_image_va(va)
 }
 
-/// Physical address a device must be handed. An image address uses the recorded slide, not the RAM offset.
+/// A heap pointer carries its memory tag in bits 59:56 (Kconfig `KHEAP_MTE_*`, `kheap_tags.rs`). The address is the pointer with bits 63:60 copied over them, which is the pointer a kernel address has without a tag.
+#[inline(always)]
+pub const fn untag(va: usize) -> usize {
+    (va & !(0xF << 56)) | (((va >> 60) & 0xF) << 56)
+}
+
+/// Physical address a device must be handed. An image address uses the recorded slide, not the RAM offset. A tagged heap pointer is accepted.
 #[inline(always)]
 pub fn virt_to_phys(va: usize) -> usize {
+    let va = if azos_limits::KHEAP_MTE_SYNC || azos_limits::KHEAP_MTE_ASYNC { untag(va) } else { va };
     // A task stack is not in the linear map: no stack buffer has a physical
     // address to hand a device (Kconfig BUILD_TYPE_DEV checks every call).
     #[cfg(target_os = "none")]

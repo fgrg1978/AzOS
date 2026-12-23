@@ -15,9 +15,11 @@ mod der;
 pub mod client;
 pub mod http;
 pub mod pin;
+pub mod pq;
 #[cfg(feature = "packages")]
 pub mod remote;
 pub mod rows;
+pub mod seed;
 pub mod server;
 pub mod time;
 pub mod verify;
@@ -26,7 +28,7 @@ pub mod verify;
 /// (RUSTSEC-2026-0387), and its RSA keys fall under RUSTSEC-2023-0071.
 pub fn provider() -> Arc<CryptoProvider> {
     let p = rustls_rustcrypto::provider();
-    if cfg!(feature = "canary-nist") {
+    if cfg!(any(feature = "canary-nist", feature = "canary-pq-groups")) {
         return Arc::new(CryptoProvider { key_provider: &Ed25519Keys, ..p });
     }
     let ed25519 = p.signature_verification_algorithms.mapping.iter().find(|(s, _)| *s == SignatureScheme::ED25519).expect("the provider verifies Ed25519");

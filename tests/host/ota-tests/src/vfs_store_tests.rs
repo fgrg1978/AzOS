@@ -12,9 +12,11 @@ use azos_fs::tmpfs::TmpFs;
 use azos_fs::vfs::{self, FileStat, FileSystem, FsErr, InodeKey};
 
 use super::update::{IoErr, Store, NAME_BUF};
-use super::vfs_store::{replace_file, VfsStore};
+use super::vfs_store::{replace_file, write_file_at, VfsStore};
 
 static TMP: TmpFs = TmpFs::new(false);
+/// A volume that answers for no file, mounted at `/bad`.
+static BAD: Volume = Volume { syncs: AtomicU32::new(0), fails: true };
 
 fn mounted() -> MutexGuard<'static, ()> {
     static ONE: Mutex<()> = Mutex::new(());
@@ -23,12 +25,13 @@ fn mounted() -> MutexGuard<'static, ()> {
     ONCE.call_once(|| {
         vfs::init();
         vfs::vfs_mount_fs(b"/fat", &TMP).expect("the mount table has room");
+        vfs::vfs_mount_fs(b"/bad", &BAD).expect("the mount table has room");
     });
     g
 }
 
 /// The volume as the store syncs it: tmpfs's own answers, the syncs counted,
-/// and a sync that fails when asked to.
+/// and a sync and a stat that fail when asked to.
 struct Volume {
     syncs: AtomicU32,
     fails: bool,
@@ -42,12 +45,13 @@ impl FileSystem for Volume {
         if self.fails { Err(FsErr::Io) } else { TMP.sync() }
     }
     fn key_for(&self, name: &[u8]) -> Option<InodeKey> { TMP.key_for(name) }
-    fn stat(&self, key: &InodeKey) -> Result<FileStat, FsErr> { TMP.stat(key) }
+    fn stat(&self, key: &InodeKey) -> Result<FileStat, FsErr> { if self.fails { Err(FsErr::Io) } else { TMP.stat(key) } }
     fn read_all(&self, key: &InodeKey, st: &FileStat, dst: &mut [u8]) -> Result<usize, FsErr> { TMP.read_all(key, st, dst) }
     fn write_all(&self, key: &InodeKey, src: &[u8]) -> Result<(), FsErr> { TMP.write_all(key, src) }
     fn unlink(&self, key: &InodeKey) -> Result<(), FsErr> { TMP.unlink(key) }
     fn read_at(&self, key: &InodeKey, off: u64, dst: &mut [u8]) -> Result<usize, FsErr> { TMP.read_at(key, off, dst) }
     fn write_at(&self, key: &InodeKey, off: u64, src: &[u8]) -> Result<usize, FsErr> { TMP.write_at(key, off, src) }
+    fn write_inside(&self, key: &InodeKey, off: u64, src: &[u8]) -> Result<usize, FsErr> { TMP.write_inside(key, off, src) }
 }
 
 fn volume(fails: bool) -> Volume {
@@ -68,6 +72,20 @@ fn read_back(store: &mut VfsStore<'_>, path: &[u8]) -> Result<Vec<u8>, IoErr> {
     Ok(out)
 }
 
+/// Writing in place keeps what is before it, never leaves a hole, and refuses a volume that would write the file back whole.
+#[test]
+fn write_in_place_keeps_prefix() {
+    let _g = mounted();
+    replace_file(&TMP, b"/fat/CHAIN", b"first+tail").unwrap();
+    assert_eq!(write_file_at(&TMP, b"/fat/CHAIN", 5, b"SECOND"), Ok(()));
+    let mut s = VfsStore::new(&TMP);
+    assert_eq!(read_back(&mut s, b"/fat/CHAIN").unwrap(), b"firstSECOND");
+    assert!(write_file_at(&TMP, b"/fat/CHAIN", 12, b"x").is_err());
+    assert!(write_file_at(&TMP, b"/fat/NONE", 0, b"x").is_err());
+    assert!(write_file_at(&volume(false), b"/fat/CHAIN", 5, b"x").is_err());
+    assert_eq!(read_back(&mut s, b"/fat/CHAIN").unwrap(), b"firstSECOND");
+}
+
 #[test]
 fn a_written_file_is_synced_on_its_volume_and_reads_back() {
     let _g = mounted();
@@ -81,11 +99,21 @@ fn a_written_file_is_synced_on_its_volume_and_reads_back() {
     assert_eq!(read_back(&mut s, b"/fat/PKG/ONE").unwrap(), b"slot image");
     assert_eq!(v.syncs.load(SeqCst), 1, "a read is not synced");
     let mut name = [0u8; NAME_BUF];
-    let n = s.entry(b"/fat/PKG", 0, &mut name).expect("the directory lists the file");
+    let n = s.entry(b"/fat/PKG", 0, &mut name).unwrap().expect("the directory lists the file");
     assert_eq!(&name[..n], b"ONE");
     s.remove(b"/fat/PKG/ONE").unwrap();
     assert_eq!(s.open_read(b"/fat/PKG/ONE"), Err(IoErr::Missing));
     assert_eq!(s.remove(b"/fat/PKG/ONE"), Err(IoErr::Missing));
+}
+
+/// Canary (by hand): `VfsStore::missing` answering `Missing` for every failed open.
+#[test]
+fn unread_file_is_not_missing() {
+    let _g = mounted();
+    let v = volume(false);
+    let mut s = VfsStore::new(&v);
+    assert_eq!(s.open_read(b"/bad/ONE"), Err(IoErr::Io), "no one can say");
+    assert_eq!(s.open_read(b"/fat/NONE"), Err(IoErr::Missing));
 }
 
 #[test]

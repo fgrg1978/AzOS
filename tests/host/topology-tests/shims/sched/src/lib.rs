@@ -7,7 +7,7 @@ use std::sync::Mutex;
 /// `cap_store.rs` uses `azos_sched::task::MAX_TASKS`: the `.config` value, or
 /// more when the suites' never-reused TIDs (one slot each) need more.
 pub mod task {
-    const SUITE_TIDS: usize = 128;
+    const SUITE_TIDS: usize = 256;
     pub const MAX_TASKS: usize = if azos_limits::MAX_TASKS > SUITE_TIDS { azos_limits::MAX_TASKS } else { SUITE_TIDS };
 }
 
@@ -111,18 +111,38 @@ pub mod group {
     pub fn mm_lock() -> MmGuard { MmGuard }
 }
 
-/// D2 (domains): every task is its own domain here, and its capability table
+/// `(thread, leader)` of the Domains a test made of several tasks.
+static JOINED: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
+
+/// Make `tid` a thread of `leader`'s Domain; `leader == 0` takes it out.
+pub fn shim_join_domain(tid: u32, leader: u32) {
+    let mut joined = JOINED.lock().unwrap_or_else(|e| e.into_inner());
+    joined.retain(|&(t, _)| t != tid);
+    if leader != 0 {
+        joined.push((tid, leader));
+    }
+}
+
+fn leader_of(tid: u32) -> u32 {
+    let joined = JOINED.lock().unwrap_or_else(|e| e.into_inner());
+    joined.iter().find(|&&(t, _)| t == tid).map_or(tid, |&(_, l)| l)
+}
+
+/// D2 (domains): every task is its own domain unless [`shim_join_domain`] said so, and its capability table
 /// is the one at its pool slot, so the table index a test sees is the slot.
 /// The key's generation is the TID bound there, so a TID bound at a slot a
 /// dead one held is a new domain, as the kernel's `domain::create` makes it.
 pub fn task_domain(idx: usize) -> u32 {
     let tid = with(|p| p.live.iter().rev().find(|(_, s)| *s == idx).map(|(t, _)| *t)).unwrap_or(0);
-    ((tid & 0xFFFF).max(1) << 16) | idx as u32
+    let lead = leader_of(tid);
+    let slot = if lead == tid { idx } else { with(|p| p.live.iter().find(|(t, _)| *t == lead).map(|(_, s)| *s)).unwrap_or(lead as usize) };
+    ((lead & 0xFFFF).max(1) << 16) | slot as u32
 }
 
-/// D2: no task shares a domain in this world.
-pub fn domain_shared(_tid: u32) -> bool {
-    false
+/// D2: does the Domain of `tid` have another member?
+pub fn domain_shared(tid: u32) -> bool {
+    let lead = leader_of(tid);
+    JOINED.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(_, l)| l == lead)
 }
 
 /// The slice of `azos_sched::domain` the capability store reads.
@@ -130,6 +150,10 @@ pub mod domain {
     pub const NONE: u32 = 0;
     pub const fn index(key: u32) -> usize {
         (key & 0xFFFF) as usize
+    }
+    /// Members of the domain `key`: 0 once another took its index.
+    pub fn live(key: u32) -> u32 {
+        u32::from(key != NONE && super::task_domain(index(key)) == key)
     }
 }
 

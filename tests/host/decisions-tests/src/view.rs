@@ -30,7 +30,8 @@ fn random_record(g: &mut Rng) -> ProvenanceRecord {
     p.present = g.next() as u16;
     p.cite_count = g.next() as u8;
     p.site = g.next() as u8;
-    p.reserved = g.next() as u16;
+    p.origin = g.next() as u8;
+    p.tier = g.next() as u8;
     for c in p.cites.iter_mut() {
         *c = Cite { stream: g.next() as u16, pad0: g.next() as u16, generation: g.next() as u32, seq: g.next() as u32, pad1: g.next() as u32, ts_ns: g.next() };
     }

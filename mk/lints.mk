@@ -33,15 +33,21 @@ else
 check_seed = $(PYTHON) tools/build/gen_defconfigs.py --print "$(CHECK_PRESET)-$(CHECK_PRESET)-$(ARCH)-dev+$(CHECK_OVERLAYS)" > "$(CHECK_KCONFIG)"
 endif
 CHECK_KCONFIG := $(OUT_BUILD)/check-$(ARCH)-$(CHECK_PRESET).config
-# The image table the kernel `include!`s, made only when missing: a type-check
-# never waits for a userspace rebuild (`make` refreshes the table). An order-only
-# prerequisite alone is still remade when out of date, which rebuilt the ring-3
-# images and SDK programs for the cell's selection on every check, and the next
-# host-image-table rebuilt them back. Without it a fresh worktree's `make check0`
-# failed in azos_sched.
+# The image table the kernel `include!`s. A type-check builds no userspace image: a missing table is made from the ELFs that
+# exist, a program that is not built takes a stand-in (crates/core/topology/build.rs), and the cargo line below says AZOS_TYPECHECK=1.
+# A crate type-checked that way cannot be built: `make build` and the other image targets refuse the variable (mk/vars.mk).
 CHECK_TABLE_riscv64 := $(IMAGE_HASHES)
 CHECK_TABLE_aarch64 := $(IMAGE_HASHES_AARCH64)
-CHECK_TABLE_x86_64  := $(OUT_BUILD)/image_hashes_x86_64.rs $(THIRDPARTY_HASHES_X86_64)
+CHECK_TABLE_x86_64  := $(OUT_BUILD)/image_hashes_x86_64.rs
+CHECK_ELFS_riscv64  := $(IMAGE_ELFS)
+CHECK_ELFS_aarch64  := $(IMAGE_ELFS_AARCH64)
+CHECK_ELFS_x86_64   := $(IMAGE_ELFS_X86_64)
+CHECK_THIRD_riscv64 = $(THIRDPARTY_HASHES)
+CHECK_THIRD_aarch64 = $(THIRDPARTY_HASHES_AARCH64)
+CHECK_THIRD_x86_64  = $(THIRDPARTY_HASHES_X86_64)
+CHECK_THIRDELFS_riscv64 = $(THIRDPARTY_ELFS_RISCV64)
+CHECK_THIRDELFS_aarch64 = $(THIRDPARTY_ELFS_AARCH64)
+CHECK_THIRDELFS_x86_64  = $(THIRDPARTY_ELFS_X86_64)
 # The Linux vDSO object the kernel embeds under PERSONALITY_LINUX (every cell the overlays name has it): made when missing.
 CHECK_VDSO_riscv64 := $(LXVDSO_SO)
 CHECK_VDSO_aarch64 := $(LXVDSO_SO_AARCH64)
@@ -75,16 +81,18 @@ CHECK_SHARED := $(and $(SHARED_TARGET),$(filter validate,$(CHECK_PROFILE)))
 AZOS_WT_TAG ?= $(notdir $(realpath $(CURDIR)))-$(shell printf %s '$(realpath $(CURDIR))' | shasum | cut -c1-8)
 CHECK_TARGET_DIR ?= $(if $(CHECK_SHARED),$(SHARED_TARGET)/check-$(ARCH)-$(CHECK_PRESET),$(OUT_TARGET)/check-$(CHECK_PRESET))
 CHECK_CARGO_CONFIG = $(if $(CHECK_SHARED),-Zprofile-rustflags --config 'profile.validate.rustflags=["--cfg"$(comma)"azos_wt=\"$(AZOS_WT_TAG)\""]' --config 'profile.validate.package."*".rustflags=[]')
-check: | $(filter-out $(wildcard $(CHECK_TABLE_$(ARCH)) $(CHECK_VDSO_$(ARCH))),$(CHECK_TABLE_$(ARCH)) $(CHECK_VDSO_$(ARCH)))
+check: | $(filter-out $(wildcard $(CHECK_VDSO_$(ARCH))),$(CHECK_VDSO_$(ARCH)))
 	@test -n "$(filter riscv64 aarch64 x86_64,$(ARCH))" || { echo "[CHECK] unknown ARCH=$(ARCH) (riscv64, aarch64, x86_64)"; exit 1; }
 	@mkdir -p $(OUT_BUILD)
+	@test -f "$(CHECK_TABLE_$(ARCH))" || $(PYTHON) userspace/image_hashes.py --skip-missing "$(CHECK_TABLE_$(ARCH))" $(CHECK_ELFS_$(ARCH))
+	@test -f "$(CHECK_THIRD_$(ARCH))" || $(PYTHON) userspace/image_hashes.py --const THIRDPARTY_SHA256 --skip-missing "$(CHECK_THIRD_$(ARCH))" $(CHECK_THIRDELFS_$(ARCH))
 	$(check_seed)
 	@if [ -n "$(CHECK_APPEND)" ]; then printf '%s\n' "$(CHECK_APPEND)" >> "$(CHECK_KCONFIG)"; fi
 	KCONFIG_CONFIG="$(CHECK_KCONFIG)" $(PYTHON) -m olddefconfig
 	$(call kernel_select,$(CHECK_KCONFIG),$(CHECK_SELECT),$(CHECK_KCONFIG:.config=-sel.config)); \
 	rf="$$(python3 tools/build/kconfig_to_cargo.py --rustflags "$(CHECK_KCONFIG)")"; \
 	if [ -n "$$rf" ]; then export RUSTFLAGS="$$rf"; else unset RUSTFLAGS; fi; \
-	env -u CARGO_BUILD_RUSTFLAGS CARGO_TARGET_DIR="$(CHECK_TARGET_DIR)" KCONFIG_CONFIG="$(CHECK_KCONFIG:.config=-sel.config)" \
+	env -u CARGO_BUILD_RUSTFLAGS AZOS_TYPECHECK=1 CARGO_TARGET_DIR="$(CHECK_TARGET_DIR)" KCONFIG_CONFIG="$(CHECK_KCONFIG:.config=-sel.config)" \
 	    $(BUILDQ_BIN) $(CARGO) check $(CHECK_PROFILE_FLAG) $(CHECK_CARGO_CONFIG) -p azos_kernel $$args
 
 .PHONY: check-image-id
@@ -143,6 +151,12 @@ check0-nocompanion:
 check-compile:
 	@env -u CARGO_TARGET_DIR bash tools/gate/gate_tier.sh compile
 
+# Every distinct gate smoke selection on the ISA its row builds, without booting.
+.PHONY: check-smokes
+check-smokes:
+	@$(PYTHON) tools/build/gen_userspace_kconfig.py
+	@$(BUILDQ_BIN) $(PYTHON) tools/lint/gate_select_lint.py --compile-smokes
+
 # The iteration check of a batch of edits: `cargo check` of the kernel cells and host suites that own
 # the given paths or crate names (tools/gate/check_compile.sh), not queued.
 #   make check-crate CHECK_FOR="kernel/src/sched azos_abi" [CHECK_ISA=aarch64]
@@ -200,9 +214,31 @@ unsafe-budget:
 # symbol check (tools/lint/kernel_symbols.py: the asm entries and the context switch
 # survive LTO on every ISA): `make size-check` for riscv64, `make size-check-microvm`
 # for the other two. A link that breaks under thin LTO fails these rows.
+# One riscv64 kernel cell with a private output root, target dir and kconfig: its defconfig
+# (P_DEFCONFIG) plus the line P_EXTRA adds, olddefconfig, the image-hash table of that
+# configuration, then the kernel. $(call kernel_cell,P,target) defines the rules of target.
+define kernel_cell
+$$($(1)_KCONFIG): $$($(1)_DEFCONFIG) FORCE
+	@mkdir -p $$(dir $$@)
+	@cp $$($(1)_DEFCONFIG) $$@.new
+	$$($(1)_EXTRA)
+	@KCONFIG_CONFIG=$$@.new $$(PYTHON) -m olddefconfig >/dev/null
+	@if cmp -s $$@.new $$@; then $$(RM) $$@.new; else mv $$@.new $$@; fi
+
+$(2): $$($(1)_KCONFIG)
+	KCONFIG_CONFIG="$$($(1)_KCONFIG)" $$(MAKE) --no-print-directory AZOS_OUT=$$($(1)_OUT) $$($(1)_OUT)/build/image_hashes.rs
+	rf="$$$$(python3 tools/build/kconfig_to_cargo.py --rustflags --toml --skip-base $$($(1)_KCONFIG))"; \
+	isa=""; [ -z "$$$$rf" ] || isa="target.$$(RISCV64_TARGET).rustflags=[$$$$rf]"; \
+	env -u RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS KCONFIG_CONFIG="$$($(1)_KCONFIG)" AZOS_OUT=$$($(1)_OUT) \
+	    $$(BUILDQ_BIN) $$(CARGO) build --release --target-dir $$($(1)_DIR) -p azos_kernel \
+	    $$$${isa:+--config "$$$$isa"} $$$$(python3 tools/build/kconfig_to_cargo.py $$($(1)_KCONFIG))
+	$$(EMBED_IMAGE_ID) $$($(1)_ELF)
+	@$$(MAKE) --no-print-directory prune
+endef
+
 # The size budget (tools/lint/size_budget.py, baseline tools/lint/size_budget.tsv): the
-# .text/.rodata/.data/.bss of the kernel `make build` makes, built from
-# config/defconfigs/robot-sbc-riscv64-dev+qemu+linux+gui.config as shipped (neither the developer's .config nor
+# .text/.rodata/.data/.bss of the kernel the product runs, built from
+# config/defconfigs/robot-sbc-riscv64-dev+qemu+native+gui.config as shipped (neither the developer's .config nor
 # qemu-dev.config's log level) and from no caller RUSTFLAGS, into a target dir
 # of its own so it never invalidates the development build. The config is
 # rewritten only when its text changes: a fresh mtime would rebuild every
@@ -210,14 +246,15 @@ unsafe-budget:
 # userspace images the configuration enables, so the table is made from this
 # configuration too: its rows are .rodata, and what the last `make` here left
 # (no .config: none; the gate's: all) moved the measure by a page. Build only;
-# nothing boots.
+# nothing boots. The Linux personality has no budget: the product does not carry it.
 # `make size-update REASON=".."` moves the baseline (in the commit that grows
 # or shrinks the image).
-SIZE_DEFCONFIG  := config/defconfigs/robot-sbc-riscv64-dev+qemu+linux+gui.config
-SIZE_KCONFIG    := $(OUT_BUILD)/size-riscv64.config
-SIZE_TARGET_DIR := $(AZOS_OUT)/target/size
-SIZE_ELF        := $(SIZE_TARGET_DIR)/$(RISCV64_TARGET)/release/kernel
-SIZE_LABEL      := riscv64-qemu
+SIZE_DEFCONFIG := config/defconfigs/robot-sbc-riscv64-dev+qemu+native+gui.config
+SIZE_KCONFIG   := $(OUT_BUILD)/size-riscv64.config
+SIZE_DIR       := $(AZOS_OUT)/target/size
+SIZE_ELF       := $(SIZE_DIR)/$(RISCV64_TARGET)/release/kernel
+SIZE_LABEL     := riscv64-qemu
+SIZE_EXTRA      = @echo CONFIG_KERNEL_LTO_THIN=y >> $@.new
 # The size kernels (and the native riscv64 one below) build their ring-3 images,
 # SDK and image table from a configuration other than the gate's, each in an
 # output root of its own: in $(AZOS_OUT) they rewrote the shared ELFs and
@@ -227,22 +264,7 @@ SIZE_LABEL      := riscv64-qemu
 SIZE_OUT        := $(AZOS_OUT)/sel-size
 SIZE_MV_OUT     := $(AZOS_OUT)/sel-size-microvm
 .PHONY: size-kernel size-check size-update
-$(SIZE_KCONFIG): $(SIZE_DEFCONFIG) FORCE
-	@mkdir -p $(dir $@)
-	@cp $(SIZE_DEFCONFIG) $@.new
-	@echo CONFIG_KERNEL_LTO_THIN=y >> $@.new
-	@KCONFIG_CONFIG=$@.new $(PYTHON) -m olddefconfig >/dev/null
-	@if cmp -s $@.new $@; then rm -f $@.new; else mv $@.new $@; fi
-
-size-kernel: $(SIZE_KCONFIG)
-	KCONFIG_CONFIG="$(SIZE_KCONFIG)" $(MAKE) --no-print-directory AZOS_OUT=$(SIZE_OUT) $(SIZE_OUT)/build/image_hashes.rs
-	rf="$$(python3 tools/build/kconfig_to_cargo.py --rustflags --toml --skip-base $(SIZE_KCONFIG))"; \
-	isa=""; [ -z "$$rf" ] || isa="target.$(RISCV64_TARGET).rustflags=[$$rf]"; \
-	env -u RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS KCONFIG_CONFIG="$(SIZE_KCONFIG)" AZOS_OUT=$(SIZE_OUT) \
-	    $(BUILDQ_BIN) $(CARGO) build --release --target-dir $(SIZE_TARGET_DIR) -p azos_kernel \
-	    $${isa:+--config "$$isa"} $$(python3 tools/build/kconfig_to_cargo.py $(SIZE_KCONFIG))
-	$(EMBED_IMAGE_ID) $(SIZE_ELF)
-	@$(MAKE) --no-print-directory prune
+$(eval $(call kernel_cell,SIZE,size-kernel))
 
 size-check: size-kernel
 	@$(PYTHON) tools/lint/size_budget.py --self-test
@@ -311,34 +333,67 @@ size-update-microvm: size-kernel-microvm
 
 # The native-not-Unix ratchets (tools/lint/native_not_unix.py): the symbol and data denylist
 # reads the USERLAND_NATIVE kernel of each ISA. x86_64 and aarch64 are the microvm size cells
-# above; riscv64 is built here from its microvm defconfig the way size-kernel builds the dev
-# cell. The dev cell itself (size-kernel: PERSONALITY_LINUX and PERSONALITY_FOREIGN on) is the control:
-# every marker must find its symbols there.
+# above; riscv64 is built here from its microvm defconfig the way size-kernel builds the product
+# cell. The control is the robot cell with the Linux personality on (control-kernel-riscv64,
+# thin LTO as the size cell is): every marker must find its symbols there.
 NATIVE_RV_DEFCONFIG := config/defconfigs/microvm-sbc-riscv64-dev+qemu.config
 NATIVE_RV_KCONFIG   := $(OUT_BUILD)/native-riscv64.config
 NATIVE_RV_DIR       := $(AZOS_OUT)/target/native-riscv64
 NATIVE_RV_ELF       := $(NATIVE_RV_DIR)/$(RISCV64_TARGET)/release/kernel
 NATIVE_RV_OUT       := $(AZOS_OUT)/sel-native
-.PHONY: native-kernel-riscv64 native-not-unix
-$(NATIVE_RV_KCONFIG): $(NATIVE_RV_DEFCONFIG) FORCE
-	@mkdir -p $(dir $@)
-	@cp $(NATIVE_RV_DEFCONFIG) $@.new
-	@KCONFIG_CONFIG=$@.new $(PYTHON) -m olddefconfig >/dev/null
-	@if cmp -s $@.new $@; then $(RM) $@.new; else mv $@.new $@; fi
+NATIVE_RV_EXTRA     :=
+CONTROL_DEFCONFIG := config/defconfigs/robot-sbc-riscv64-dev+qemu+linux+gui.config
+CONTROL_KCONFIG   := $(OUT_BUILD)/control-riscv64.config
+CONTROL_DIR       := $(AZOS_OUT)/target/control-riscv64
+CONTROL_ELF       := $(CONTROL_DIR)/$(RISCV64_TARGET)/release/kernel
+CONTROL_OUT       := $(AZOS_OUT)/sel-control
+CONTROL_EXTRA      = $(SIZE_EXTRA)
+.PHONY: native-kernel-riscv64 control-kernel-riscv64 native-not-unix
+$(eval $(call kernel_cell,NATIVE_RV,native-kernel-riscv64))
+$(eval $(call kernel_cell,CONTROL,control-kernel-riscv64))
 
-native-kernel-riscv64: $(NATIVE_RV_KCONFIG)
-	KCONFIG_CONFIG="$(NATIVE_RV_KCONFIG)" $(MAKE) --no-print-directory AZOS_OUT=$(NATIVE_RV_OUT) $(NATIVE_RV_OUT)/build/image_hashes.rs
-	rf="$$(python3 tools/build/kconfig_to_cargo.py --rustflags --toml --skip-base $(NATIVE_RV_KCONFIG))"; \
-	isa=""; [ -z "$$rf" ] || isa="target.$(RISCV64_TARGET).rustflags=[$$rf]"; \
-	env -u RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS KCONFIG_CONFIG="$(NATIVE_RV_KCONFIG)" AZOS_OUT=$(NATIVE_RV_OUT) \
-	    $(BUILDQ_BIN) $(CARGO) build --release --target-dir $(NATIVE_RV_DIR) -p azos_kernel \
-	    $${isa:+--config "$$isa"} $$(python3 tools/build/kconfig_to_cargo.py $(NATIVE_RV_KCONFIG))
-	$(EMBED_IMAGE_ID) $(NATIVE_RV_ELF)
-	@$(MAKE) --no-print-directory prune
-
-native-not-unix: size-kernel-microvm native-kernel-riscv64 size-kernel
+native-not-unix: size-kernel-microvm native-kernel-riscv64 control-kernel-riscv64
 	@$(PYTHON) tools/lint/native_not_unix.py --self-test
-	@$(PYTHON) tools/lint/native_not_unix.py --require-elf riscv64=$(NATIVE_RV_ELF) x86_64=$(SIZE_MV_ELF_x86_64) aarch64=$(SIZE_MV_ELF_aarch64) control=$(SIZE_ELF)
+	@$(PYTHON) tools/lint/native_not_unix.py --require-elf riscv64=$(NATIVE_RV_ELF) x86_64=$(SIZE_MV_ELF_x86_64) aarch64=$(SIZE_MV_ELF_aarch64) control=$(CONTROL_ELF)
+
+# The Linux-off proof (tools/lint/linux_off_proof.py): per ISA, `make build` of the native microvm
+# preset with PERSONALITY_LINUX, PERSONALITY_FOREIGN and FOREIGN_DRIVERS_LX off (OFF) and of the same
+# preset with the three on (ON), each in an output of its own; the proof reads OFF's kernel, .config
+# and system volume against ON's kernel and .config. `linux-off-proof` also holds every exception row
+# to a finding on one of the three ISAs. Build only; nothing boots. A step that fails names itself and
+# its log (lxoff-<isa>-<side>/<step>.log).
+LXOFF_ISAS := riscv64 aarch64 x86_64
+LXOFF_OFF  := CONFIG_PERSONALITY_LINUX=n,CONFIG_PERSONALITY_FOREIGN=n,CONFIG_FOREIGN_DRIVERS_LX=n
+LXOFF_ON   := CONFIG_USERLAND_BOTH=y,CONFIG_PERSONALITY_LINUX=y,CONFIG_PERSONALITY_FOREIGN=y,CONFIG_FOREIGN_DRIVERS_LX=y,CONFIG_LX_SERVER_SKELETON=y,CONFIG_USERSPACE_LXSRV=y
+LXOFF_ARG   = v() { KCONFIG_CONFIG="$(AZOS_OUT)/lxoff-$$1-$$2/lxoff.config" $(MAKE) -s --no-print-directory \
+                AZOS_OUT="$(AZOS_OUT)/lxoff-$$1-$$2" print-$$3; }; \
+              arg() { o="$(AZOS_OUT)/lxoff-$$1"; printf '%s=%s,%s,%s,%s,%s ' "$$1" "$$(v $$1 off KERNEL_ELF)" \
+                "$$(v $$1 on KERNEL_ELF)" "$$o-off/lxoff.config" "$$o-on/lxoff.config" "$$(v $$1 off SYSTEM_VOLUME)"; }
+.PHONY: linux-off-proof $(addprefix linux-off-proof-build-,$(LXOFF_ISAS)) $(addprefix linux-off-proof-,$(LXOFF_ISAS))
+$(addprefix linux-off-proof-build-,$(LXOFF_ISAS)): linux-off-proof-build-%:
+	@step() { l="$$o/$$1.log"; s="$$1"; shift; "$$@" > "$$l" 2>&1 && return 0; \
+	    echo "linux-off-proof: $* $$side: step $$s failed (log: $$l)"; \
+	    grep -E "^error|\*\*\*|kconfig_to_cargo:" "$$l" | sed -n 1,8p | sed 's/^/  /'; exit 1; }; \
+	for side in off on; do \
+	    o="$(AZOS_OUT)/lxoff-$*-$$side"; k="$$o/lxoff.config"; mkdir -p "$$o"; \
+	    if [ $$side = off ]; then sel="$(LXOFF_OFF)"; else sel="$(LXOFF_ON)"; fi; \
+	    step preset cp "config/defconfigs/microvm-sbc-$*-dev+qemu.config" "$$o/preset.config"; \
+	    step expand env KCONFIG_CONFIG="$$o/preset.config" $(PYTHON) -m olddefconfig; \
+	    step options $(PYTHON) tools/build/kconfig_to_cargo.py --select "$$sel" --out "$$k" "$$o/preset.config"; \
+	    [ $$side = off ] || step modules env KCONFIG_CONFIG="$$k" $(MAKE) --no-print-directory AZOS_OUT="$$o" \
+	        "$$o/build/module_hashes$(if $(filter riscv64,$*),,_$*).rs"; \
+	    step build env KCONFIG_CONFIG="$$k" $(MAKE) --no-print-directory AZOS_OUT="$$o" build; \
+	done
+
+$(addprefix linux-off-proof-,$(LXOFF_ISAS)): linux-off-proof-%: linux-off-proof-build-%
+	@$(PYTHON) tools/lint/native_lx_free_lint.py
+	@$(PYTHON) tools/lint/linux_off_proof.py --self-test
+	@$(LXOFF_ARG); $(PYTHON) tools/lint/linux_off_proof.py $$(arg $*)
+
+linux-off-proof: $(addprefix linux-off-proof-build-,$(LXOFF_ISAS))
+	@$(PYTHON) tools/lint/native_lx_free_lint.py
+	@$(PYTHON) tools/lint/linux_off_proof.py --self-test
+	@$(LXOFF_ARG); $(PYTHON) tools/lint/linux_off_proof.py $(foreach i,$(LXOFF_ISAS),$$(arg $(i)))
 
 # RustSec advisories against the snapshot in third_party/advisory-db (tools/lint/advisories.sh).
 .PHONY: advisories advisories-update

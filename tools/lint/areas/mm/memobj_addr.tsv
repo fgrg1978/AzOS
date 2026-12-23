@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# pub fns of the memory-object table that turn a frame into a kernel address with no Paged refusal and no kernel_store: NAME, TAB, why a store cannot lose a file page (tools/lint/memobj_addr_lint.py).
+memobj_cow_break	only an Anon or Contig clone has cow_shared set; Paged is refused by memobj_clone
+memobj_paged_writeback_ref	the write-back only reads the frame it copies out

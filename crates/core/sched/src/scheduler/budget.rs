@@ -34,6 +34,8 @@ pub struct VdsoFacts {
     pub tid: u32,
     pub switches_voluntary: u64,
     pub switches_preempted: u64,
+    /// `domain::calls` of the slot.
+    pub syscalls: u64,
     pub ready_site: crate::task::ready_site::Tag,
     pub hart: usize,
 }
@@ -48,6 +50,7 @@ pub fn current_task_vdso_facts() -> Option<VdsoFacts> {
             tid: t.tid(),
             switches_voluntary: t.switches_voluntary.load(Ordering::Relaxed),
             switches_preempted: t.switches_preempted.load(Ordering::Relaxed),
+            syscalls: crate::domain::calls(idx),
             ready_site: t.ready_site.load(Ordering::Relaxed),
             hart: cpu,
         })
@@ -100,6 +103,21 @@ pub fn current_task_base_priority() -> u32 {
             TASKS[idx].base_priority.load(Ordering::Relaxed)
         }
     }
+}
+
+/// The current task's class and live priority (its base held up by a graph boost), from slot atomics, no lock. `None` with no task.
+pub fn current_class_priority() -> Option<(crate::sc::Class, u32)> {
+    let idx = my_idx();
+    if idx >= MAX_TASKS {
+        return None;
+    }
+    Some((classes::class_of(idx)?, TASKS[idx].priority.load(Ordering::Relaxed)))
+}
+
+/// The class and base priority of the task in slot `idx`, from slot atomics, no lock: what the task is, not what a wait-graph boost or a lend holds it at. `None` for a slot no task holds.
+pub fn slot_class_base_priority(idx: usize) -> Option<(crate::sc::Class, u32)> {
+    tid_for_idx(idx)?;
+    Some((classes::class_of(idx)?, TASKS[idx].base_priority.load(Ordering::Relaxed)))
 }
 
 /// [`PARENT_TID`], not a `Task` field: `Task` is layout-frozen against `TASK_SATP_OFFSET`.
@@ -180,24 +198,6 @@ pub fn domain_shared(tid: u32) -> bool {
         DEPART_NONE => crate::domain::shared(task_domain(idx)),
         d => d == DEPART_SHARED,
     })
-}
-
-/// `tid` takes `of`'s domain, handle for handle. A charge past the new limit is left uncharged. Discharge saturates. `false` changes nothing.
-#[cfg(feature = "driver-swap")]
-pub fn task_adopt_domain(tid: u32, of: u32) -> bool {
-    let (Some(idx), Some(of_idx)) = (idx_for_tid(tid), idx_for_tid(of)) else { return false };
-    let key = task_domain(of_idx);
-    if idx == of_idx || !crate::domain::join(key) {
-        return false;
-    }
-    // SAFETY: `idx` names a live task (`idx_for_tid`); the key is an atomic.
-    let old = TASKS[idx].domain.swap(key, Ordering::Relaxed);
-    let (used, _) = crate::domain::used_limit(old);
-    if used != 0 {
-        let _ = crate::domain::charge(key, used);
-    }
-    crate::domain::leave(old);
-    true
 }
 
 /// Inlined: this is the whole of `getpid`, and a non-inline `current_slot` from another crate costs a second bounds check.
@@ -298,6 +298,11 @@ fn table_hook(root: usize, what: azos_mm::vmm::TableCharge) -> bool {
     // A frame and kernel memory (`kmem_kib`). Either refusal fails the mapping. A frame charged first goes back. The ledger records a refusal without the durable sink: the path may hold a spinlock.
     let page = azos_arch_api::PAGE_SIZE as u64;
     let d = task.domain();
+    if what == TableCharge::Slot {
+        let Some(used) = crate::domain::charge_slot_frame(d, page) else { return false };
+        MM_PEAK_GLOBAL.fetch_max(used, Ordering::Relaxed);
+        return true;
+    }
     if what != TableCharge::Return {
         // The first touch of a reserved page cannot be refused: charged past the limit, as a restore is.
         if what == TableCharge::Promised {
@@ -459,14 +464,21 @@ pub fn set_task_partition(idx: usize, partition: u16) {
     }
 }
 
-pub fn set_task_mem(idx: usize, limit: u32, ceiling: u32, locked: bool, frames: u32) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemRefusal {
+    OverBudget,
+    NoTask,
+}
+
+/// Nothing is installed on a refusal: the caller undoes the task it built.
+pub fn set_task_mem(idx: usize, limit: u32, ceiling: u32, locked: bool, frames: u32) -> Result<(), MemRefusal> {
     if limit != 0 && frames > limit {
         MM_QUOTA_REFUSALS.fetch_add(1, Ordering::Relaxed);
-        return false;
+        return Err(MemRefusal::OverBudget);
     }
-    if !TASKS.valid(idx, Ordering::Relaxed) { return false; }
+    if !TASKS.valid(idx, Ordering::Relaxed) { return Err(MemRefusal::NoTask); }
     install_domain_mem(TASKS[idx].domain(), limit, ceiling, locked, frames, false);
-    true
+    Ok(())
 }
 
 pub fn note_mm_quota_refusal() {
@@ -474,7 +486,9 @@ pub fn note_mm_quota_refusal() {
 }
 
 /// A fork child counts as one instance. The claim is a compare-exchange, so two harts cannot both take the last one. Rows are stored as index + 1.
-pub use crate::row_gate::{row_cap, row_claim, row_claim_for_fork, row_live, row_release};
+pub use crate::row_gate::{row_claim, row_done, row_end, row_live, row_note_start, row_release, row_since, row_started};
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
+pub use crate::row_gate::{row_cap, row_claim_for_fork};
 
 const ROW_SLOTS: usize = azos_limits::MAX_TASKS;
 static MM_INSTANCE_REFUSALS: AtomicU32 = AtomicU32::new(0);
@@ -755,6 +769,11 @@ pub fn task_switches_at(i: usize) -> Option<(u32, u64, u64)> {
     ))
 }
 
+/// The task of slot `i` is past its teardown: only its kernel stack is left, and its exit may be reaped at any moment.
+pub fn task_ended_at(i: usize) -> bool {
+    slot_is_exiting(i) && TASKS.get(i, Ordering::Acquire).is_some_and(|t| t.aspace.is_none())
+}
+
 pub fn task_row_at(i: usize) -> Option<TaskRow> {
     TASKS.get(i, Ordering::Acquire).and_then(|t| {
         let state = match t.state_acquire() {
@@ -859,7 +878,12 @@ pub fn task_cpu_affinity(tid: u32) -> Option<i8> {
 }
 
 pub fn set_task_cpu_affinity(tid: u32, cpu: i8) -> bool {
-    idx_for_tid(tid).map(|i| TASKS[i].set_affinity(cpu)).is_some()
+    idx_for_tid(tid)
+        .map(|i| {
+            TASKS[i].set_affinity(cpu);
+            band_reaccount(i);
+        })
+        .is_some()
 }
 
 /// Read in place. Copying the 132-byte filter sat on every ring-3 syscall. `num` past `u16::MAX` is refused. No current task is `Allow`.

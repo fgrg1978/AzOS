@@ -18,6 +18,7 @@ export CARGO_NET_OFFLINE=true
 self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")" || exit 2
 repo="$(git rev-parse --show-toplevel)" || exit 2
 cd "$repo" || exit 2
+. tools/lib/kconfiglib.sh
 usage() { sed -n 7,9p "$self" | sed 's/^# *//'; exit 2; }
 rev=main other="" cell=gate
 while [ $# -gt 0 ]; do
@@ -52,7 +53,7 @@ run_baseline() { # <sha> <dir>; the cell is --cell's
     kc="$work/build/baseline-$cell.config"
     if [ "$cell" = gate ]; then
         # ci_check.sh gate_config of the robot cell, with REV's own GATE_KCONFIG_EXTRA.
-        defc="$(sed -n 's/^GATE_ROBOT_DEFC_RV=//p' tools/gate/ci_check.sh)"
+        defc="$(for v in GATE_LX_ROBOT_DEFC_RV GATE_ROBOT_DEFC_RV; do sed -n "s/^$v=//p" tools/gate/ci_check.sh; done | sed -n 1p)"
         extra="$(sed -n '/^GATE_KCONFIG_EXTRA="/,/"$/p' tools/gate/ci_check.sh)"
         [ -n "$extra" ] || { echo "baseline: no GATE_KCONFIG_EXTRA in $sha's ci_check.sh" >&2; return 1; }
         local REPO_ROOT="$tree" GATE_KCONFIG_EXTRA=""
@@ -79,7 +80,7 @@ rows += re.findall(r'^\s*host_job host_features_row\s+"[^"]*"\s+([\w-]+)\s+(\S+)
 for r in dict.fromkeys(rows):
     print("\t".join(r))
 PY
-    for p in micro-config host-image-table lx-modules "az MOD=ina219"; do
+    for p in micro-config "host-image-table PROGRAMS_CHECK=0" lx-modules "az MOD=ina219"; do
         make $p </dev/null >"$dir.tmp/logs/prereq-${p%% *}.log" 2>&1 || echo "prereq make $p failed" >>"$dir.tmp/prereq-failed"
     done
     while IFS="$(printf '\t')" read -r s feats; do

@@ -9,7 +9,7 @@
 compile_error!("hyp-mon requires overflow checks");
 
 use azos_hyp_api::{Kind, Ring, Violation};
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::AtomicU32;
 
 mod arch;
 mod state;
@@ -25,19 +25,6 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
 }
 
 pub(crate) static PES_UP: AtomicU32 = AtomicU32::new(0);
-static PES_SEEN: AtomicU64 = AtomicU64::new(0);
-
-#[no_mangle]
-pub extern "C" fn hyp_cpu_up(slot: u64, primary: u64) {
-    if primary != 0 {
-        HYP.init_once();
-    }
-    // A PE counts once, however many times it comes back through the monitor.
-    let bit = 1u64 << (slot & 63);
-    if PES_SEEN.fetch_or(bit, Ordering::AcqRel) & bit == 0 {
-        PES_UP.fetch_add(1, Ordering::AcqRel);
-    }
-}
 
 /// Synchronous exception from EL1, or the monitor's own fault. `regs` is x0..x17 saved by the vector stub; x0..x3 may be rewritten. Returns by `eret` to the trapping PC.
 #[no_mangle]

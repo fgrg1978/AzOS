@@ -8,7 +8,7 @@ entropy_firmware_dtb() { # <isa> <path> <firmware|missing>
     local isa="$1" dtb="$2" mode="$3"
     local -a machine nic=(-netdev user,id=n0 -device virtio-net-device,netdev=n0)
     if [ "$isa" = riscv64 ]; then
-        machine=("$QEMU" -machine "virt,dumpdtb=$dtb" -bios default)
+        machine=("$QEMU_RV" -machine "virt,dumpdtb=$dtb" -bios default)
     else
         machine=("$QEMU_A64" -M "virt,gic-version=3,dumpdtb=$dtb" -cpu max,pauth=on)
     fi
@@ -120,27 +120,27 @@ hyp_halt_row() { # hyp_halt_row <label> <fake> <want: pass|canary> <marker>
 pkgup_volume() { # <isa> <disk> <work>
     local isa="$1" disk="$2" work="$3" k="$3/tftp" tisa=riscv64 v elf="$AZOS_OUT/build/hello.elf"
     [ "$isa" = aarch64 ] && { tisa=aarch64; elf="$AZOS_OUT/build/aarch64/hello.elf"; }
-    [ -f "$elf" ] || return 1
+    [ -f "$elf" ] || { echo "missing $elf"; return 1; }
     par_shared "make topo-volume" || return 1
     make topo-volume TOPO_IMAGE="$disk" TOPO_ISA="$tisa" TOPO_KCONFIG_RISCV64="$PRIMARY_CONFIG" \
-        TOPO_KCONFIG_AARCH64="$AARCH64_CONFIG" TOPO_SELECT="${PKGUP_SELECT:-}" >"$work/topo.log" 2>&1 || return 1
-    python3 tools/image/azpkg.py keygen "$work/author" >"$work/author.id" 2>&1 || return 1
+        TOPO_KCONFIG_AARCH64="$AARCH64_CONFIG" TOPO_SELECT="${PKGUP_SELECT:-}" >"$work/topo.log" 2>&1 || { tail -5 "$work/topo.log"; return 1; }
+    pkgup_tool tools/image/azpkg.py keygen "$work/author" >"$work/author.id" || return 1
     local kid; kid="$(sed -n 's/.*"\([0-9a-f]\{64\}\)".*/\1/p' "$work/author.id" | sed -n 1p)"
-    [ -n "$kid" ] || return 1
-    mcopy -n -i "$disk" ::CAPS.TOM "$work/CAPS.TOM" 2>/dev/null || return 1
+    [ -n "$kid" ] || { echo "azpkg keygen returned no author id"; return 1; }
+    mcopy -n -i "$disk" ::CAPS.TOM "$work/CAPS.TOM" || return 1
     printf '\n[signer.acme]\nkey_id = "%s"\nmem_pages_max = 64\nwarrants = ["endpoint:endpoint.acme"]\n' "$kid" >>"$work/CAPS.TOM"
-    python3 tools/sign/gen_config_sig.py "$work/CAPS.TOM" --priv "$OTAE2E_PRIV" --out "$work/CAPS.SIG" >/dev/null 2>&1 || return 1
-    mcopy -o -i "$disk" "$work/CAPS.TOM" ::CAPS.TOM 2>/dev/null && mcopy -o -i "$disk" "$work/CAPS.SIG" ::CAPS.SIG 2>/dev/null || return 1
+    pkgup_tool tools/sign/gen_config_sig.py "$work/CAPS.TOM" --priv "$OTAE2E_PRIV" --out "$work/CAPS.SIG" || return 1
+    mcopy -o -i "$disk" "$work/CAPS.TOM" ::CAPS.TOM && mcopy -o -i "$disk" "$work/CAPS.SIG" ::CAPS.SIG || return 1
     for v in 1.0.0 2.0.0; do
         mkdir -p "$work/p$v"
         { cat "$elf"; printf 'pkg-hello %s' "$v"; } >"$work/p$v/pkghello.elf"
         printf 'format = 1\n[task.PKGHELLO.ELF]\nclass = "best_effort"\npriority = 20\nmem_pages = 32\nstart = true\ncaps = [\n    { kind = "endpoint", target = "endpoint.acme", perm = "rw" },\n]\n' >"$work/p$v/rows.toml"
         printf '[package]\nname = "pkg-hello"\nversion = "%s"\nhardware = ["sbc"]\nlicence = "Apache-2.0"\nrows = "rows.toml"\n[image."PKGHELLO.ELF"]\npath = "pkghello.elf"\nlicence = "Apache-2.0"\n' "$v" >"$work/p$v/package.toml"
-        python3 tools/image/azpkg.py build "$work/p$v/package.toml" -o "$work/p$v/p.azpkg" >/dev/null 2>&1 \
-          && python3 tools/image/azpkg.py sign "$work/p$v/p.azpkg" --key "$work/author.priv" >/dev/null 2>&1 || return 1
+        pkgup_tool tools/image/azpkg.py build "$work/p$v/package.toml" -o "$work/p$v/p.azpkg" \
+          && pkgup_tool tools/image/azpkg.py sign "$work/p$v/p.azpkg" --key "$work/author.priv" || return 1
     done
-    cp "$work/p1.0.0/p.azpkg" "$k/ACMEV1.PKG"; cp "$work/p2.0.0/p.azpkg" "$k/ACMEV2.PKG"
-    python3 tools/image/azpkg.py index "$k/ACMEV2.PKG" --key "$work/author.priv" --serial 1 --floor pkg-hello=1.5.0 -o "$k/INDEX.AZX" >/dev/null 2>&1 || return 1
+    cp "$work/p1.0.0/p.azpkg" "$k/ACMEV1.PKG" && cp "$work/p2.0.0/p.azpkg" "$k/ACMEV2.PKG" || return 1
+    pkgup_tool tools/image/azpkg.py index "$k/ACMEV2.PKG" --key "$work/author.priv" --serial 1 --floor pkg-hello=1.5.0 -o "$k/INDEX.AZX" || return 1
     printf 'tftp=10.0.2.2\nfile=ACMEV1.PKG\n' >"$work/SOURCE.CFG"
-    mcopy -o -i "$disk" "$work/SOURCE.CFG" ::PKG/SOURCE.CFG 2>/dev/null
+    mcopy -o -i "$disk" "$work/SOURCE.CFG" ::PKG/SOURCE.CFG
 }

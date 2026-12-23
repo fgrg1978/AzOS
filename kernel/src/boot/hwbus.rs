@@ -459,7 +459,7 @@ pub(super) fn attach_spi_node(dev: &Device, base: usize) -> Result<(), hwbus::Pr
 /// A device-tree watchdog: the VF2's WDT-L or an SBSA Generic Watchdog,
 /// whichever the node's `compatible` names (the id table bound only the ones
 /// this image compiles).
-#[cfg(any(feature = "starfive", feature = "wdt-sbsa", feature = "wdt-sp5100"))]
+#[cfg(any(feature = "starfive", feature = "wdt-sbsa", feature = "wdt-sp5100", feature = "wdt-i6300esb", feature = "wdt-itco"))]
 pub(super) fn attach_wdt(dev: &Device) -> Result<(), hwbus::ProbeError> {
     #[cfg(feature = "starfive")]
     if dev.compatible().any(|c| c == "starfive,jh7110-wdt") {
@@ -515,6 +515,118 @@ pub(crate) fn attach_sp5100(vendor: u16, device: u16, revision: u8) -> Result<()
         Err(t::Refused::Busy) => Err(hwbus::ProbeError::Busy),
         Err(e) => {
             azos_records::kerr!("[WDT] FCH watchdog: {:?}", e);
+            Err(hwbus::ProbeError::Failed)
+        }
+    }
+}
+
+/// The Intel 6300ESB function: BAR 0 mapped, and its configuration-space page
+/// (the enable bit is written there), handed to `azos_wdt::wdt_i6300esb`.
+/// Without ECAM the page cannot be written at the width the device wants.
+#[cfg(all(feature = "wdt-i6300esb", feature = "pci"))]
+pub(crate) fn attach_i6300esb(
+    dev: &Device,
+    cfg: &mut super::pci::KernelConfigSpace,
+    f: &azos_pci::FunctionInfo,
+    window: &mut azos_pci::BarWindow,
+) -> Result<(), hwbus::ProbeError> {
+    use azos_wdt::wdt_i6300esb as t;
+    let Some(page) = cfg.ecam_function(f.bdf) else {
+        azos_records::kerr!("[WDT] 6300ESB {}: configuration space is not ECAM, watchdog not driven", f.bdf);
+        return Err(hwbus::ProbeError::Failed);
+    };
+    let bars = azos_drv_virtio::virtio::pci::msix_selftest::map_bars(cfg, f, window).map_err(|e| {
+        azos_records::kerr!("[WDT] 6300ESB {}: BAR 0 not mapped: {:?}", f.bdf, e);
+        hwbus::ProbeError::Failed
+    })?;
+    let bar0 = bars[0];
+    let sized = f.bars[..f.bar_count].iter().flatten().any(|b| b.index == 0 && b.size >= t::BAR0_BYTES);
+    if bar0 == 0 || !sized {
+        azos_records::kerr!("[WDT] 6300ESB {}: BAR 0 is not a memory BAR of {} bytes", f.bdf, t::BAR0_BYTES);
+        return Err(hwbus::ProbeError::Failed);
+    }
+    match azos_wdt::i6300esb_attach(page, bar0) {
+        Ok(fired) => {
+            kprintln!("[WDT] Intel 6300ESB watchdog {} at {:#x}{}", dev.name.as_str(), bar0,
+                      if fired { "; the last reset was the watchdog's" } else { "" });
+            Ok(())
+        }
+        Err(t::Refused::Busy) => Err(hwbus::ProbeError::Busy),
+        Err(e) => {
+            azos_records::kerr!("[WDT] 6300ESB {}: {:?}", f.bdf, e);
+            Err(hwbus::ProbeError::Failed)
+        }
+    }
+}
+
+/// The TCO block's registers over the I/O ports from this one on. Only an x86_64 kernel has the feature.
+#[cfg(all(feature = "wdt-itco", feature = "pci"))]
+struct TcoPorts(core::sync::atomic::AtomicU16);
+
+#[cfg(all(feature = "wdt-itco", feature = "pci"))]
+static TCO: TcoPorts = TcoPorts(core::sync::atomic::AtomicU16::new(0));
+
+#[cfg(all(feature = "wdt-itco", feature = "pci"))]
+impl azos_drvkit::Mmio for TcoPorts {
+    fn load(&self, off: usize, w: azos_drvkit::Width) -> u64 {
+        use azos_drvkit::Width;
+        let port = (self.base() + off) as u16;
+        match w {
+            Width::W8 => azos_arch::cpu::inb(port) as u64,
+            Width::W16 => azos_arch::cpu::inw(port) as u64,
+            Width::W32 => azos_arch::cpu::inl(port) as u64,
+            Width::W64 => u64::MAX,
+        }
+    }
+    fn store(&self, off: usize, w: azos_drvkit::Width, v: u64) {
+        use azos_drvkit::Width;
+        let port = (self.base() + off) as u16;
+        match w {
+            Width::W8 => azos_arch::cpu::outb(port, v as u8),
+            Width::W16 => azos_arch::cpu::outw(port, v as u16),
+            Width::W32 => azos_arch::cpu::outl(port, v as u32),
+            Width::W64 => {}
+        }
+    }
+    fn base(&self) -> usize {
+        self.0.load(core::sync::atomic::Ordering::Acquire) as usize
+    }
+}
+
+/// The ICH9 LPC bridge's TCO block: the ACPI base and the root-complex base the firmware
+/// programmed give the I/O ports and the GCS dword, which is mapped and handed to
+/// `azos_wdt::wdt_itco`.
+#[cfg(all(feature = "wdt-itco", feature = "pci"))]
+pub(crate) fn attach_itco(
+    dev: &Device,
+    cfg: &super::pci::KernelConfigSpace,
+    f: &azos_pci::FunctionInfo,
+) -> Result<(), hwbus::ProbeError> {
+    use azos_pci::ConfigSpace;
+    use azos_wdt::wdt_itco as t;
+    let pm = ConfigSpace::read32(cfg, f.bdf, t::CFG_PMBASE);
+    let rcba = ConfigSpace::read32(cfg, f.bdf, t::CFG_RCBA);
+    let (Some(port), Some(gcs)) = (t::pm_base(pm).and_then(t::tco_port), t::gcs_phys(rcba)) else {
+        azos_records::kerr!("[WDT] iTCO {}: ACPI base {:#x} or root-complex base {:#x} not programmed, watchdog not driven",
+                            f.bdf, pm, rcba);
+        return Err(hwbus::ProbeError::Failed);
+    };
+    if !super::map_mmio_region((gcs & !0xfff) as usize, 0x1000) {
+        return Err(hwbus::ProbeError::Failed);
+    }
+    use core::sync::atomic::Ordering;
+    if TCO.0.compare_exchange(0, port, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return Err(hwbus::ProbeError::Busy);
+    }
+    match azos_wdt::itco_attach(&TCO, gcs as usize) {
+        Ok(fired) => {
+            kprintln!("[WDT] Intel iTCO watchdog {} at port {:#x}{}", dev.name.as_str(), port,
+                      if fired { "; the last reset was the watchdog's" } else { "" });
+            Ok(())
+        }
+        Err(t::Refused::Busy) => Err(hwbus::ProbeError::Busy),
+        Err(e) => {
+            azos_records::kerr!("[WDT] iTCO {}: {:?}", f.bdf, e);
             Err(hwbus::ProbeError::Failed)
         }
     }
@@ -765,11 +877,13 @@ fn ident_key(d: &Device) -> u64 {
 }
 
 fn bus_code(d: &Device) -> u64 {
+    use azos_decision::numbers::DeviceBus;
     match d.kind {
-        hwbus::BusKind::Pci => 0,
-        hwbus::BusKind::Dt => 1,
-        hwbus::BusKind::VirtioMmio => 2,
+        hwbus::BusKind::Pci => DeviceBus::Pci,
+        hwbus::BusKind::Dt => DeviceBus::DeviceTree,
+        hwbus::BusKind::VirtioMmio => DeviceBus::VirtioMmio,
     }
+    .code()
 }
 
 struct Console;
@@ -845,7 +959,7 @@ const MAX_ROWS: usize = azos_topology::MAX_DEVICE_ROWS;
 fn current_rows() -> ([Row<'static>; MAX_ROWS], usize) {
     let mut out = [Row { select: Pattern::Virtio(0), admit: true, driver: None }; MAX_ROWS];
     let mut n = 0;
-    match azos_topology::get() {
+    match azos_topology::peek() {
         Some(t) => {
             for d in t.devices() {
                 let Some(select) = Pattern::parse(d.select.as_str()) else { continue };
@@ -900,10 +1014,9 @@ static VIRTIO_IN_TREE: core::sync::atomic::AtomicBool = core::sync::atomic::Atom
 /// late windows are mapped.
 #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
 pub(crate) fn note_firmware_virtio(dtb_ptr: usize) {
-    // arch-only: x86_64's firmware table is no device tree.
-    #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64")))]
+    #[cfg(not(feature = "fw-device-tree"))]
     let _ = dtb_ptr;
-    #[cfg(any(target_arch = "riscv64", target_arch = "aarch64"))]
+    #[cfg(feature = "fw-device-tree")]
     if dtb_ptr != 0 {
         let mut named = false;
         let blob = azos_mm::addr::phys_to_virt(dtb_ptr) as *const u8;
@@ -920,49 +1033,123 @@ pub(crate) fn note_firmware_virtio(dtb_ptr: usize) {
     }
 }
 
-/// Mark the RAM and the kernel image as ranges no device window may overlap, and how ring 3 maps windows.
-fn protect_memory_windows() {
+/// Every range of memory the firmware names, the kernel's or not. `false`: the list is not whole.
+#[cfg(feature = "fw-device-tree")]
+fn firmware_memory(dtb_ptr: usize, f: &mut dyn FnMut(u64, u64)) -> bool {
+    if dtb_ptr == 0 {
+        return false;
+    }
+    // SAFETY: the firmware's pointer, which `early_main` already parsed; the walk bounds every read by the blob's own header.
+    unsafe { azos_dtb::dtb_memory(azos_mm::addr::phys_to_virt(dtb_ptr) as *const u8, f).is_some() }
+}
+#[cfg(not(feature = "fw-device-tree"))]
+fn firmware_memory(_: usize, f: &mut dyn FnMut(u64, u64)) -> bool {
+    let p = azos_arch::firmware::platform::platform();
+    azos_arch::firmware::bootinfo::for_each_memory(p.memmap(), f);
+    p.memmap_dropped == 0 && !p.memmap().is_empty()
+}
+
+/// Mark all memory and the kernel image as ranges no device window may overlap, and how ring 3 maps windows. Memory that
+/// cannot be listed or recorded costs ring 3 every window.
+fn protect_memory_windows(dtb_ptr: usize) {
     use azos_drv_bus::hwbus::WindowRefusal;
     // SAFETY: linker symbols; only their addresses are taken.
     let (start, end) = unsafe {
         (azos_mm::addr::virt_to_phys(&crate::_text_start as *const u8 as usize),
          azos_mm::addr::virt_to_phys(&crate::_kernel_end as *const u8 as usize))
     };
-    let (ram, ram_len) = azos_mm::pmm::managed_range();
-    let fail_closed = super::dma::fail_closed();
     let ok = hwbus::with(|b| {
         b.set_user_pages(azos_arch::PAGE_SIZE as u64, super::dma::ring3_unconfined());
         b.set_confinement(super::dma::device_confinable);
         b.set_group_peers(super::dma::same_group);
-        let ok = b.protect(start as u64, end.saturating_sub(start) as u64, WindowRefusal::KernelImage)
-            & b.protect(ram as u64, ram_len as u64, WindowRefusal::Ram);
-        if !ok && fail_closed {
+        let mut ok = b.protect(start as u64, end.saturating_sub(start) as u64, WindowRefusal::KernelImage);
+        let listed = firmware_memory(dtb_ptr, &mut |base, size| ok &= b.protect(base, size, WindowRefusal::Ram));
+        ok &= listed;
+        if !ok {
             b.refuse_every_window();
         }
         ok
     });
-    match (ok, fail_closed) {
-        (true, _) => {}
-        (false, true) => azos_records::kerr!(
-            "[HWBUS] the protected-range table is full: every device window is refused to ring 3 (DEVICE_FAIL_CLOSED)"),
-        (false, false) => {
-            azos_records::kwarn!("[HWBUS] the protected-range table is full: a device window is not checked against RAM")
-        }
+    if !ok {
+        azos_records::kerr!("[HWBUS] the machine's memory is not all known (HWBUS_PROTECTED_RANGES {}): every device window is refused to ring 3",
+                            hwbus::PROTECTED_RANGES);
     }
 }
 
-fn report_refused_windows() {
+/// Mark every frame of every interrupt controller and IOMMU of the tree, a disabled one too, as one no device window may show. A
+/// tree that cannot be read to its end may hold one that is not marked, so ring 3 gets no window.
+#[cfg(feature = "fw-device-tree")]
+fn protect_core_blocks(blob: *const u8) {
+    use azos_drv_bus::hwbus::WindowRefusal;
+    // SAFETY: as `enumerate_firmware`'s own walk: the firmware's pointer, which `early_main` already parsed.
+    let read = unsafe {
+        azos_dtb::dtb_frames(blob, &mut |compatible, regs, marks| {
+            let marked = marks.core().map(|c| match c {
+                azos_dtb::CoreBlock::Interrupts => WindowRefusal::InterruptController,
+                azos_dtb::CoreBlock::Iommu => WindowRefusal::Iommu,
+            });
+            hwbus::with(|b| b.protect_block(compatible, marked, &regs.entries, regs.whole));
+        })
+    };
+    if read != Some(true) {
+        hwbus::with(|b| b.refuse_every_window());
+        azos_records::kerr!("[HWBUS] the device tree is damaged or nests too deep: every device window is refused to ring 3");
+    }
+}
+
+/// [`protect_core_blocks`] of a PC: by its ACPI tables, and what its memory map calls reserved and is no memory.
+#[cfg(not(feature = "fw-device-tree"))]
+fn protect_core_blocks_acpi() {
+    use azos_arch::firmware::acpi::CoreBlock;
+    use azos_drv_bus::hwbus::WindowRefusal;
+    let p = azos_arch::firmware::platform::platform();
+    let whole = hwbus::with(|b| {
+        let mut whole = p.acpi.for_each_core_block(|block, base, len| {
+            let role = match block {
+                CoreBlock::Interrupts => WindowRefusal::InterruptController,
+                CoreBlock::Iommu => WindowRefusal::Iommu,
+                CoreBlock::Timer => WindowRefusal::OtherDevice,
+                CoreBlock::PciConfig => WindowRefusal::PciHost,
+            };
+            b.protect_block(b"", Some(role), &[(base, len)], true);
+        });
+        azos_arch::firmware::bootinfo::for_each_fixed(p.memmap(), |base, len| whole &= b.protect(base, len, WindowRefusal::OtherDevice));
+        // One Kconfig names is in no table: every bus of its segment.
+        #[cfg(feature = "pci")]
+        if let Some((base, _)) = crate::boot_hooks::pci_ecam_bus0().filter(|e| !p.acpi.mcfg().iter().any(|m| m.base == e.0 as u64)) {
+            b.protect_block(b"", Some(WindowRefusal::PciHost), &[(base as u64, 256 << 20)], true);
+        }
+        if !whole {
+            b.refuse_every_window();
+        }
+        whole
+    });
+    if !whole {
+        azos_records::kerr!("[HWBUS] the platform's own registers are not all known: every device window is refused to ring 3");
+    }
+}
+
+/// Say which windows ring 3 does not get, or gets only in part. The PCI stage says its own.
+fn report_refused_windows(pci: bool) {
     let mut n = 0;
-    while let Some((name, base, size, why)) = hwbus::with(|b| {
+    while let Some((name, base, size, clear, why)) = hwbus::with(|b| {
         b.iter()
-            .filter_map(|(h, s)| b.window_refusal(h).map(|w| (s.dev.name, s.dev.base, s.dev.size, w)))
+            .filter(|(_, s)| (s.dev.kind == hwbus::BusKind::Pci) == pci)
+            .map(|(h, s)| (s.dev.name, s.dev.base, s.dev.size, b.clear_window(&s.dev), b.window_refusal(h)))
+            .filter(|&(_, _, size, clear, why)| why.is_some() || clear != size)
             .nth(n)
     }) {
-        azos_records::kwarn!(
-            "[HWBUS] {} window {:#x}+{:#x} is refused to ring 3: it is or overlaps {:?}", name.as_str(), base, size, why);
+        match why {
+            Some(why) => azos_records::kwarn!(
+                "[HWBUS] {} window {:#x}+{:#x} is refused to ring 3: it is or overlaps {:?}", name.as_str(), base, size, why),
+            None => kprintln!(
+                "[HWBUS] {} window {:#x}+{:#x} ends at +{:#x} for ring 3: interrupt messages follow", name.as_str(), base, size, clear),
+        }
         n += 1;
     }
 }
+
+const _: () = assert!(azos_dtb::DT_REGS <= hwbus::WINDOWS, "the bus keeps every reg entry the tree walk reports");
 
 /// Enumerate what the firmware describes: the device tree's nodes (riscv64,
 /// aarch64) and the populated virtio-mmio windows, then bind the kernel's own
@@ -981,10 +1168,13 @@ pub(crate) fn enumerate_firmware(dtb_ptr: usize) {
     #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
     #[allow(unused_mut)]
     let mut virtio_coherent_n = 0usize;
-    protect_memory_windows();
-    #[cfg(any(target_arch = "riscv64", target_arch = "aarch64"))]
+    protect_memory_windows(dtb_ptr);
+    #[cfg(not(feature = "fw-device-tree"))]
+    protect_core_blocks_acpi();
+    #[cfg(feature = "fw-device-tree")]
     if dtb_ptr != 0 {
         let blob = azos_mm::addr::phys_to_virt(dtb_ptr) as *const u8;
+        protect_core_blocks(blob);
         // SAFETY: the pointer is the one the firmware handed the kernel and
         // `early_main` already parsed; `dtb_devices` bounds every read by the
         // blob's own header.
@@ -1001,8 +1191,13 @@ pub(crate) fn enumerate_firmware(dtb_ptr: usize) {
                     return;
                 }
                 let name = core::str::from_utf8(d.name).unwrap_or("?");
+                if !d.regs.whole {
+                    azos_records::kwarn!("[HWBUS] {} has more than {} register windows: refused to ring 3",
+                                         name, azos_dtb::DT_REGS);
+                }
                 add(Device::dt(name, d.compatible, d.base, d.size, d.irq)
                     .with_reg2(d.reg2)
+                    .with_regs(&d.regs.entries, d.regs.whole)
                     .with_dma_mask(d.dma_mask)
                     .with_dma_offset(d.dma_offset)
                     .with_dma_coherence(d.dma_coherent, d.dma_coherent_own)
@@ -1014,7 +1209,7 @@ pub(crate) fn enumerate_firmware(dtb_ptr: usize) {
             azos_records::kwarn!("[HWBUS] the device tree is malformed: its nodes up to the damage are listed");
         }
     }
-    #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64")))]
+    #[cfg(not(feature = "fw-device-tree"))]
     let _ = dtb_ptr;
 
     #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
@@ -1058,8 +1253,33 @@ pub(crate) fn enumerate_firmware(dtb_ptr: usize) {
         }
     }
 
-    report_refused_windows();
+    report_refused_windows(false);
     run_stage(&super::driver_records::pinned, KernelEnv::plain());
+}
+
+/// The device of PCI function `f` at the addresses `f` says. `window` gives the CPU address of a bus address the host bridge
+/// forwards; one nothing forwards is granted nowhere.
+#[cfg(feature = "pci")]
+fn pci_device(f: &azos_pci::FunctionInfo, window: &azos_pci::BarWindow, dma_mask: u64) -> Device {
+    let mut d = Device::pci(hwbus::PciId {
+        bus: f.bdf.bus,
+        device: f.bdf.device,
+        function: f.bdf.function,
+        vendor: f.vendor,
+        device_id: f.device,
+        class: f.class,
+    });
+    let cpu = |(at, len)| window.bar_cpu_addr(at, len).map(|cpu| (cpu, len));
+    d = d
+        .with_messages(f.message_ranges().into_iter().flatten().filter_map(cpu))
+        .with_clear_window(f.memory_bars().map(|b| (b.address, b.size)).filter_map(cpu), azos_arch::PAGE_SIZE as u64);
+    for bar in f.bars[..f.bar_count].iter().flatten().filter(|b| matches!(b.kind, azos_pci::BarKind::Io)) {
+        d = d.with_io_bar(bar.address, bar.size);
+    }
+    if f.msix_unplaced {
+        azos_records::kwarn!("[HWBUS] {}: its MSI-X table is not where it can be told: no BAR of it is ring 3's", d.name.as_str());
+    }
+    d.with_dma_mask(dma_mask)
 }
 
 /// Add the PCI/PCIe functions the bring-up enumerated. The first assigned
@@ -1070,27 +1290,27 @@ pub(crate) fn enumerate_firmware(dtb_ptr: usize) {
 #[cfg(feature = "pci")]
 pub(crate) fn add_pci(funcs: &[Option<azos_pci::FunctionInfo>], window: &azos_pci::BarWindow, dma_mask: u64) {
     for f in funcs.iter().flatten() {
-        let mut d = Device::pci(hwbus::PciId {
-            bus: f.bdf.bus,
-            device: f.bdf.device,
-            function: f.bdf.function,
-            vendor: f.vendor,
-            device_id: f.device,
-            class: f.class,
+        add(pci_device(f, window, dma_mask));
+    }
+    report_refused_windows(true);
+}
+
+/// Tell the bus where the kernel's drivers left their functions' BARs, before ring 3 is given any window: a function answers its
+/// own BARs, so one of a ring-3 driver could name registers that had no address yet when it was added.
+#[cfg(feature = "pci")]
+pub(crate) fn note_placed<C: azos_pci::ConfigSpace>(
+    cfg: &C, funcs: &[Option<azos_pci::FunctionInfo>], window: &azos_pci::BarWindow, dma_mask: u64,
+) {
+    for f in funcs.iter().flatten() {
+        let now = pci_device(&azos_pci::placed_now(cfg, f), window, dma_mask);
+        let at = (f.bdf.bus, f.bdf.device, f.bdf.function);
+        hwbus::with(|b| {
+            let h = b.iter()
+                .find(|(_, s)| s.dev.kind == hwbus::BusKind::Pci && (s.dev.pci.bus, s.dev.pci.device, s.dev.pci.function) == at)
+                .filter(|(_, s)| !s.user_settled())
+                .map(|(h, _)| h);
+            h.is_some_and(|h| b.refresh(h, now))
         });
-        if let Some(bar) = f.bars[..f.bar_count].iter().flatten()
-            .find(|b| !matches!(b.kind, azos_pci::BarKind::Io) && b.address != 0)
-        {
-            // The window is the CPU address the host bridge translates the
-            // BAR's bus address to; one nothing forwards is granted nowhere.
-            if let Some(cpu) = window.bar_cpu_addr(bar.address, bar.size) {
-                d = d.with_window(cpu, bar.size);
-            }
-        }
-        for bar in f.bars[..f.bar_count].iter().flatten().filter(|b| matches!(b.kind, azos_pci::BarKind::Io)) {
-            d = d.with_io_bar(bar.address, bar.size);
-        }
-        add(d.with_dma_mask(dma_mask));
     }
 }
 
@@ -1279,7 +1499,7 @@ pub(crate) fn sync_volumes() {
 
 /// The device step of a system suspend. The mounted volumes are made durable
 /// first (FAT32's flush runs on `fs-wb`, so before it is held), then FAT32's
-/// write-back is held so nothing is written while the disk is down, then every
+/// write-back and swap are held so nothing is written while the disk is down, then every
 /// kernel device goes down through its record, newest bind first, all or
 /// nothing (`Access::quiesce`: what each was given finishes first; `Err(n)`
 /// with the ones already down back up). A volume that would not sync keeps its
@@ -1290,9 +1510,13 @@ pub(crate) fn quiesce() -> Result<(), u32> {
     if !super::fs_wb_hold(true) {
         azos_records::kwarn!("[PM] suspend: the write-back pass did not end in time: its writes wait for the disk");
     }
+    if !super::swap::hold_for_suspend() {
+        azos_records::kwarn!("[PM] suspend: a swap step did not end in time: it waits for the disk");
+    }
     let mut env = KernelEnv::plain();
     let downed = hwbus::Locked.quiesce(&mut Records { records: &RECORDS, env: &mut env }, &mut Console);
     if downed.is_err() {
+        super::swap::release_after_suspend();
         super::fs_wb_hold(false);
     }
     downed
@@ -1304,6 +1528,7 @@ pub(crate) fn quiesce() -> Result<(), u32> {
 pub(crate) fn unquiesce() -> u32 {
     let mut env = KernelEnv::plain();
     let failed = hwbus::Locked.unquiesce(&mut Records { records: &RECORDS, env: &mut env }, &mut Console);
+    super::swap::release_after_suspend();
     super::fs_wb_hold(false);
     failed
 }
@@ -1433,7 +1658,7 @@ impl Short {
 
 /// `devices/<handle>/{name, identity, state, driver, base, size, irq}`, one
 /// directory per device the bus holds when the tree is built: the handle is
-/// what `DOMAIN_MMIO_MAP` takes, the identity says what the device is
+/// the device's bus number, the identity says what the device is
 /// (`pci:1af4:1041`, `dt:ns16550a`, `virtio:2`). `state` and `driver` are
 /// rewritten at each refresh.
 #[cfg(feature = "inspect")]

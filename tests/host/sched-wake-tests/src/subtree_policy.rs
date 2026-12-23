@@ -168,15 +168,35 @@ fn nesting_stops_at_walk_max() {
 #[test]
 fn any_ancestor_narrow_binds_deepest() {
     let _s = serial();
-    let root = domain::create().unwrap();
-    let v = chain(root, WALK_MAX);
-    let deepest = v[WALK_MAX];
-    for (up, &a) in v[..WALK_MAX].iter().enumerate().rev() {
+    for up in 0..WALK_MAX {
+        let v = chain(domain::create().unwrap(), WALK_MAX);
+        let deepest = v[WALK_MAX];
         assert_eq!(refused(deepest, Create::MemObj(17)), None);
-        domain::set_policy(a, Limits::NONE, ceiling(16));
-        assert_eq!(refused(deepest, Create::MemObj(17)), Some((a, (WALK_MAX - up) as u8)), "ancestor {up}");
-        domain::set_policy(a, Limits::NONE, Limits::NONE);
+        domain::set_policy(v[up], Limits::NONE, ceiling(16));
+        assert_eq!(refused(deepest, Create::MemObj(17)), Some((v[up], (WALK_MAX - up) as u8)), "ancestor {up}");
+        free_all(&v);
     }
+}
+
+/// An exec replaces a parent's rows. The children its old image left alive stay under the old subtree row, one of the new image is
+/// under the new row alone. Mutant `exec-frees-children`.
+#[test]
+fn exec_keeps_children_bound() {
+    let _s = serial();
+    let a = domain::create().unwrap();
+    domain::set_policy(a, Limits::NONE, NO_PORTS);
+    let v = chain(a, 2);
+    domain::set_policy(a, Limits::NONE, ceiling(64));
+    assert_eq!(refused(a, Create::Port), None, "its own image's rows are the new ones");
+    assert_eq!(refused(v[1], Create::Port), Some((v[1], 0)));
+    assert_eq!(refused(v[2], Create::Port), Some((v[1], 1)), "and what is beneath the child");
+    assert_eq!(refused(v[1], Create::MemObj(65)), Some((a, 1)), "the new row binds them too");
+    let young = domain::create_child(a).unwrap();
+    assert_eq!(refused(young, Create::Port), None);
+    domain::set_policy(a, Limits::NONE, Limits::NONE);
+    assert_eq!(refused(young, Create::MemObj(65)), Some((young, 0)));
+    assert_eq!(refused(v[1], Create::Port), Some((v[1], 0)), "a second exec loosens nothing");
+    free(young);
     free_all(&v);
 }
 
@@ -263,4 +283,54 @@ fn a_reused_slot_carries_nothing_over() {
     assert_eq!(domain::info(r).unwrap().parent, NONE);
     assert_eq!(domain::refusal(r, Create::Port), None);
     free(r);
+}
+
+/// The limits a walk finds are never fewer than those in force at some moment of it: another CPU ends an ancestor, takes its slot
+/// again or replaces its rows before any step. Mutants `walk-reads-as-it-climbs`, `walk-stops-at-the-ended`.
+#[test]
+fn walk_misses_no_limit() {
+    let _s = serial();
+    /// What it does to the parent, given a Domain of nobody's line; the Domains it made.
+    type Meanwhile = fn(Key, Key) -> Vec<Key>;
+    let changes: [(&str, Meanwhile); 3] = [
+        ("the parent execs", |a, _| {
+            domain::set_policy(a, Limits::NONE, Limits::NONE);
+            vec![a]
+        }),
+        ("the parent ends", |a, _| {
+            free(a);
+            vec![]
+        }),
+        ("the parent ends and its slot, the first free one, is taken", |a, other| {
+            free(a);
+            vec![domain::create_child(other).unwrap()]
+        }),
+    ];
+    for (what, change) in changes {
+        for at in 0..64 {
+            let other = domain::create().unwrap();
+            let root = domain::create().unwrap();
+            domain::set_policy(root, Limits::NONE, NO_ENDPOINTS);
+            let parent = domain::create_child(root).unwrap();
+            domain::set_policy(parent, Limits::NONE, NO_PORTS);
+            let kid = domain::create_child(parent).unwrap();
+            let (mut step, mut left) = (0, vec![parent]);
+            for asked in [Create::Port, Create::Endpoint] {
+                let r = domain::refusal_in(kid, asked, || {
+                    if step == at {
+                        left = change(parent, other);
+                    }
+                    step += 1;
+                });
+                assert!(r.is_some(), "{what} before step {at}: {asked:?} passed");
+            }
+            assert_eq!(domain::refusal_in(kid, Create::MemObj(1), || {}), None);
+            free_all(&left);
+            free_all(&[other, root, kid]);
+            if step <= at {
+                break;
+            }
+            assert!(at < 63, "the walk has more steps than the test tries");
+        }
+    }
 }

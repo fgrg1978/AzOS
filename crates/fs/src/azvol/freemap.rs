@@ -3,6 +3,7 @@
 //! One bit per volume block, in `bitmap_start..+bitmap_blocks`. Each block is `4092` bytes of bits plus a crc32c trailer.
 //! A cache of the trees, not the source of truth. Rebuilt at mount (`Volume::mount`) on a bad checksum or a `used_blocks` mismatch.
 //! No journal. Commit keeps the stored map a SUPERSET of the live blocks: allocations hit disk before the superblock that names them, frees after.
+//! Runs held for swap are set in memory and never stored, so a power cut frees them.
 
 use alloc::collections::BTreeSet;
 use alloc::vec;
@@ -16,6 +17,7 @@ pub struct FreeMap {
     blocks: u64,
     hint: u64,
     dirty: BTreeSet<u64>,
+    held: Vec<(u64, u32)>,
 }
 
 impl FreeMap {
@@ -26,7 +28,37 @@ impl FreeMap {
             blocks: geo.block_count,
             hint: geo.data_start,
             dirty: BTreeSet::new(),
+            held: Vec::new(),
         }
+    }
+
+    /// Runs `(first block, blocks)` held for swap, ascending and disjoint.
+    pub fn held(&self) -> &[(u64, u32)] {
+        &self.held
+    }
+
+    pub fn held_count(&self) -> u64 {
+        self.held.iter().map(|&(_, n)| n as u64).sum()
+    }
+
+    pub fn is_held(&self, b: u64) -> bool {
+        let i = self.held.partition_point(|&(s, n)| s + n as u64 <= b);
+        self.held.get(i).is_some_and(|&(s, _)| s <= b)
+    }
+
+    pub(super) fn set_held(&mut self, mut runs: Vec<(u64, u32)>, max_run: u32) {
+        runs.sort_unstable();
+        self.held.clear();
+        for (s, n) in runs {
+            match self.held.last_mut() {
+                Some(r) if r.0 + r.1 as u64 == s && r.1 + n <= max_run => r.1 += n,
+                _ => self.held.push((s, n)),
+            }
+        }
+    }
+
+    pub(super) fn take_held(&mut self) -> Vec<(u64, u32)> {
+        core::mem::take(&mut self.held)
     }
 
     pub fn set_static(&mut self, geo: &Geometry) {
@@ -117,10 +149,17 @@ impl FreeMap {
         }
     }
 
-    /// Serialise bitmap block `idx` into `out` (`BLOCK_SIZE` bytes).
+    /// Serialise bitmap block `idx` into `out` (`BLOCK_SIZE` bytes), held runs written free.
     pub fn encode_block(&self, idx: u64, out: &mut [u8]) {
         let o = idx as usize * BITMAP_PAYLOAD;
         out[..BITMAP_PAYLOAD].copy_from_slice(&self.bits[o..o + BITMAP_PAYLOAD]);
+        let (lo, hi) = (idx * BITMAP_BITS_PER_BLOCK, (idx + 1) * BITMAP_BITS_PER_BLOCK);
+        let first = self.held.partition_point(|&(s, n)| s + n as u64 <= lo);
+        for &(s, n) in self.held[first..].iter().take_while(|&&(s, _)| s < hi) {
+            for b in s.max(lo)..(s + n as u64).min(hi) {
+                out[((b - lo) / 8) as usize] &= !(1u8 << (b % 8));
+            }
+        }
         let crc = crc32c(&out[..BITMAP_PAYLOAD]);
         wr32(out, BITMAP_PAYLOAD, crc);
     }

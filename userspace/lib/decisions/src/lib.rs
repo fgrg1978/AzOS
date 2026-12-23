@@ -61,9 +61,10 @@ pub enum Mark {
     Gone,
     /// Record `at` of the log, in the chain and not sealed yet.
     Pending { at: u64 },
-    /// Seal count is scoped to this boot. `hardware` means the backend took the commit;
-    /// otherwise the seal is advisory.
+    /// Seal count is scoped to this boot; the seal is advisory unless `hardware` (the backend took the commit).
     Sealed { at: u64, seal: u32, backend: u8, hardware: bool },
+    /// The event the decision cites was forgotten: its content is gone and its digest stays in the chain.
+    Forgotten { at: u64 },
 }
 
 impl Mark {
@@ -75,6 +76,7 @@ impl Mark {
             Mark::NotCarried => w[0] = 2,
             Mark::Gone => w[0] = 3,
             Mark::Pending { at } => (w[0], w[1]) = (4, at),
+            Mark::Forgotten { at } => (w[0], w[1]) = (6, at),
             Mark::Sealed { at, seal, backend, hardware } => {
                 (w[0], w[1], w[2], w[3]) = (5, at, seal as u64, backend as u64 | (hardware as u64) << 8)
             }
@@ -90,6 +92,7 @@ impl Mark {
             2 => Mark::NotCarried,
             3 => Mark::Gone,
             4 => Mark::Pending { at: w[1] },
+            6 => Mark::Forgotten { at: w[1] },
             5 => Mark::Sealed { at: w[1], seal: w[2] as u32, backend: w[3] as u8, hardware: w[3] >> 8 & 1 != 0 },
             _ => return None,
         })

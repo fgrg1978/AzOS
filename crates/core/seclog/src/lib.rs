@@ -205,10 +205,15 @@ pub enum Reason {
     Configured = 1,
     /// Boot found no TPM.
     NoTpm = 2,
-    /// The anchor or counter index is already there, with some other attributes, size, policy, or password.
+    /// An index of another definition holds the anchor's or counter's handle, such as an earlier build's password
+    /// index. The kernel neither trusts nor undefines it.
     IndexUnusable = 3,
     /// Defining the indexes failed, or reading them did.
     ReadFailed = 4,
+    /// The PCR binding holds no external measurement and the build refuses that, so the indexes were not defined.
+    Unmeasured = 5,
+    /// An index of the kernel's definition is bound to other PCR values. It stays unusable until reprovisioned.
+    BindingChanged = 6,
 }
 
 impl Reason {
@@ -219,6 +224,8 @@ impl Reason {
             2 => Reason::NoTpm,
             3 => Reason::IndexUnusable,
             4 => Reason::ReadFailed,
+            5 => Reason::Unmeasured,
+            6 => Reason::BindingChanged,
             _ => return None,
         })
     }
@@ -230,6 +237,8 @@ impl Reason {
             Reason::NoTpm => "no-tpm",
             Reason::IndexUnusable => "index-unusable",
             Reason::ReadFailed => "read-failed",
+            Reason::Unmeasured => "unmeasured",
+            Reason::BindingChanged => "binding-changed",
         }
     }
 }
@@ -635,6 +644,11 @@ const _: () = assert!(
         && Held::LEN <= PAYLOAD
 );
 
+/// The CPU as the canonical form and the exported line carry it, one byte: 255 stands for 255 and above.
+pub(crate) fn cpu_byte(env: &Envelope) -> u8 {
+    u8::try_from(env.cpu).unwrap_or(u8::MAX)
+}
+
 /// Write one record's canonical bytes into `out` and return how many were written. A payload longer than [`PAYLOAD`] is cut the way the ring cuts it. The version byte is the major.
 pub fn canon(env: &Envelope, payload: &[u8], out: &mut [u8; CANON_MAX]) -> usize {
     let len = (env.len as usize).min(PAYLOAD).min(payload.len());
@@ -643,7 +657,7 @@ pub fn canon(env: &Envelope, payload: &[u8], out: &mut [u8; CANON_MAX]) -> usize
     out[9..17].copy_from_slice(&env.ts.to_le_bytes());
     out[17] = env.clock;
     out[18..20].copy_from_slice(&env.kind.to_le_bytes());
-    (out[20], out[21]) = (env.cpu, env.flags);
+    (out[20], out[21]) = (cpu_byte(env), env.flags);
     out[22..24].copy_from_slice(&(len as u16).to_le_bytes());
     out[CANON_HDR..CANON_HDR + len].copy_from_slice(&payload[..len]);
     CANON_HDR + len

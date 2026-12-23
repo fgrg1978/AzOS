@@ -4,15 +4,19 @@
 //! parse goes through [`wire::Reader`], so a size on the wire cannot read past the response.
 //!
 //! * `pcr_*`: measured boot submits one event per stage. The TPM hashes it for each allocated bank.
-//! * `floor_*`: the anti-rollback floor, the highest set bit of a `TPM_NT_BITS` index. The TPM
-//!   only lets such an index gain bits, so the floor only rises, by any jump in one command, up
-//!   to [`FLOOR_MAX`]. An existing index is adopted only if `NV_ReadPublic` shows exactly the
-//!   driver's definition, so an earlier build's ordinary index fails closed. A holder of the auth
-//!   can raise the floor (refusing images) but never lower it; an owner-hierarchy index can still
-//!   be undefined and redefined at zero, and only the platform's undeletable variant keeps it.
-//! * `chain_*` and `counter_*`: the sealed security log's anchor (`azos_seclog`), an extend index
-//!   and a counter adopted under the floor's rule. A redefined extend index can be replayed to
-//!   any value of a public chain; the counter never goes back.
+//! * The kernel's three NV index kinds ([`Bound`]) are the anti-rollback floor (the highest set bit
+//!   of a `TPM_NT_BITS` index: the TPM only lets it gain bits, so it only rises, by any jump in one
+//!   command, up to [`FLOOR_MAX`]), the sealed security log's anchor (an extend index) and its
+//!   counter. Each is defined in the owner hierarchy with an empty auth value and a policy that
+//!   allows its one write command (`PolicyCommandCode`) once the board PCRs of a
+//!   [`crate::root::Binding`] hold their values (`PolicyPCR`): software that can only send commands
+//!   cannot write them, and a password derived from public inputs opens nothing. An existing index
+//!   is adopted only if `NV_ReadPublic` shows exactly that definition, so an earlier build's
+//!   password index fails closed. An owner-hierarchy index can still be undefined and redefined
+//!   at zero, and only the platform's undeletable variant keeps it.
+//! * `floor_*`, `chain_*` and `counter_*` on [`Tpm`]: the same commands under a password, for the
+//!   earlier password definition ([`FLOOR_ATTRS`], [`CHAIN_ATTRS`], [`COUNTER_ATTRS`]), which the
+//!   kernel no longer defines or adopts.
 //! * In a salted session, [`crate::salted::Sealed`] authenticates successful NV reads and mutations,
 //!   encrypts read and extend payloads, and authenticates the visible set-bits mask.
 //! * [`crate::root`] protects the keystore NV index with a PCR policy and locks it until reset.
@@ -42,9 +46,12 @@ pub const ORDINARY_ATTRS: u32 = (1 << 2) | (1 << 18) | (1 << 25);
 pub const NV_NT_BITS: u32 = 2 << 4;
 pub const FLOOR_ATTRS: u32 = ORDINARY_ATTRS | NV_NT_BITS;
 /// `POLICYWRITE | AUTHREAD | NO_DA`, defined with an empty auth value: anyone reads the floor,
-/// only a session satisfying its policy ([`crate::policy::floor_names`]) raises it.
+/// only a session satisfying its policy ([`crate::policy::bound`], [`crate::policy::floor_names`]) raises it.
 pub const FLOOR_POLICY_ATTRS: u32 = NV_POLICYWRITE | (1 << 18) | (1 << 25) | NV_NT_BITS;
+pub const CHAIN_POLICY_ATTRS: u32 = NV_POLICYWRITE | (1 << 18) | (1 << 25) | NV_NT_EXTEND;
+pub const COUNTER_POLICY_ATTRS: u32 = NV_POLICYWRITE | (1 << 18) | (1 << 25) | NV_NT_COUNTER;
 pub const NV_NT_EXTEND: u32 = 4 << 4;
+/// The earlier password definition of the three kinds below: refused at adoption, kept for the tests that must show it.
 pub const CHAIN_ATTRS: u32 = ORDINARY_ATTRS | NV_NT_EXTEND;
 pub const CHAIN_BYTES: u16 = DIGEST_BYTES as u16;
 pub const CHAIN_INDEX: u32 = 0x0150_0003;
@@ -112,10 +119,48 @@ pub const NV_WRITTEN: u32 = 1 << 29;
 const NV_WRITELOCKED: u32 = 1 << 11;
 const NV_READLOCKED: u32 = 1 << 28;
 
-const fn nv_state(attrs: u32) -> u32 {
+pub(crate) const fn nv_state(attrs: u32) -> u32 {
     NV_WRITTEN
         | if attrs & NV_WRITE_STCLEAR != 0 { NV_WRITELOCKED } else { 0 }
         | if attrs & NV_READ_STCLEAR != 0 { NV_READLOCKED } else { 0 }
+}
+
+/// The three NV index kinds the kernel defines under a [`crate::root::Binding`], each written by one command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bound {
+    /// `NV_SetBits`: the anti-rollback floor and the key set's floors.
+    Floor,
+    /// `NV_Extend`: the security log's anchor.
+    Chain,
+    /// `NV_Increment`: the security log's counter.
+    Counter,
+}
+
+impl Bound {
+    pub const fn attrs(self) -> u32 {
+        match self {
+            Bound::Floor => FLOOR_POLICY_ATTRS,
+            Bound::Chain => CHAIN_POLICY_ATTRS,
+            Bound::Counter => COUNTER_POLICY_ATTRS,
+        }
+    }
+
+    pub const fn size(self) -> u16 {
+        match self {
+            Bound::Floor => FLOOR_BYTES,
+            Bound::Chain => CHAIN_BYTES,
+            Bound::Counter => COUNTER_BYTES,
+        }
+    }
+
+    /// The only command its policy allows.
+    pub const fn command(self) -> u32 {
+        match self {
+            Bound::Floor => wire::CC_NV_SET_BITS,
+            Bound::Chain => wire::CC_NV_EXTEND,
+            Bound::Counter => wire::CC_NV_INCREMENT,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -457,6 +502,8 @@ impl<T: Transport> Tpm<T> {
         wire::session_params(body).map(|_| ())
     }
 
+    /// The kernel does not call this; it is the platform-hierarchy form that board provisioning and the tests use.
+    ///
     /// The undeletable variant in the platform hierarchy (empty platform password): no policy
     /// session gives [`UNDELETABLE_POLICY`], and the owner's commands do not reach a platform
     /// index. Firmware that disabled the platform hierarchy makes the TPM refuse it. An index

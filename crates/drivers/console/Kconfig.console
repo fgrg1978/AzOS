@@ -31,8 +31,7 @@ config CONSOLE_LOGIN
       Default y outside the development profile (DEV_RELAXED_ACCESS) where the
       native shell is the console program: a console that anyone at a keyboard
       or a serial line can type into is a door. With no [login.NAME] row
-      nobody is enrolled and the shell starts as with this off, so the default
-      locks nothing out until a signed topology enrols a user.
+      nobody is enrolled: CONSOLE_FIRST_USER says what the console does then.
 
       The console is entered through LOGIND.ELF (userspace/services/logind)
       and the terminal server's secure-attention chord (Ctrl+Alt+Del on a
@@ -57,9 +56,9 @@ config CONSOLE_LOGIN
       y: when the topology has at least one `[login.NAME]` row the kernel does
       not start SH.ELF at boot; LOGIND.ELF starts it after a login. Every
       attempt is a `login` decision record, durable whatever the verdict. With NO
-      `[login.NAME]` row nobody is enrolled: the shell starts as it does
-      with this off (the component manager starts it) and LOGIND.ELF records
-      that the console session is the system's. The terminal server gets its
+      `[login.NAME]` row and CONSOLE_FIRST_USER off, the shell starts as it
+      does with this off (the component manager starts it) and LOGIND.ELF
+      records that the console session is the system's. The terminal server gets its
       call right on the login service only for a console behind a login: there a
       service that does not answer keeps the console locked; without it a
       service that is down cannot take the console.
@@ -70,6 +69,25 @@ config CONSOLE_LOGIN
       The rows of `[login.NAME]` are also the SSH server's accounts: a
       credential key listed there logs in on the console, an ssh key logs in
       over SSH, and the row may list both.
+
+config CONSOLE_FIRST_USER
+    bool "Console login with no user: only the first user can be made, with the device's code"
+    depends on CONSOLE_LOGIN
+    default y if !SECURITY_GENERAL
+    default n
+    help
+      What a console behind a login does while nobody can log in: the signed
+      topology has no [login.NAME] row and the device made no user. y: the
+      console stays shut, and after the secure-attention key it takes one
+      thing, the device's code, a name and a passphrase, which make the
+      first user and start its session. The code comes from the board's
+      secret: tools/sign/companion_pin_provision.py --user-code-out prints
+      it for the device's label, and the device never shows it. The user is
+      kept on the device, sealed with the board's secret. LOGIN_MAX_FAILURES
+      wrong codes in a row lock it for LOGIN_LOCKOUT_S. A board with no
+      secret (none provisioned) makes no user and stays shut. n: the shell
+      opens with no credential, and the boot records it. On in every posture
+      above General. Cost: none.
 
 config LOGIN_SAK_SERIAL_BYTE
     int "Console login: the byte that is the secure-attention key on a serial console"
@@ -117,7 +135,7 @@ config DRIVER_SWAP
       crates/core/recovery (`swap <image>`), kernel/src/drv_supervisor.rs
       (`swap`), crates/core/sched/src/supervisor.rs (the swap requests of the
       supervisor table), task_adopt_domain, and memobj_domains_share and
-      memobj_rekey (crates/core/mm/src/memobj.rs). The supervisor creates a
+      memobj_rekey (crates/core/mm/src/memobj/transfer.rs). The supervisor creates a
       successor from the same signed row, lets the old server finish its
       calls, hands its endpoints over without draining them, makes the
       successor join the old server's Domain (its memory objects rekeyed to
@@ -151,7 +169,8 @@ config FB_CONSOLE_ROWS_MAX
 
 config KERNEL_CMDLINE_INIT
     bool "Honour init=/fat/NAME.ELF on the kernel command line (development, secure boot off)"
-    default y
+    default y if SECURITY_GENERAL
+    default n
     help
       The kernel command line (the device tree's /chosen/bootargs; QEMU
       -append) may name the console program for one boot:
@@ -166,7 +185,9 @@ config KERNEL_CMDLINE_INIT
       of what the signed configuration decides. Costs one device-tree walk
       at boot.
 
-      n: init= is ignored on every build (the log says so).
+      Off by default above the General posture: whoever writes the command
+      line would choose the console program. n: init= is ignored on every
+      build (the log says so).
 
 # ---------------------------------------------------------------------------
 # Console login (the `login` op of the `keys` interface; userspace/services/logind)

@@ -47,7 +47,7 @@ impl ForeignServices for Fake {
         })
     }
     fn kill_fault() -> ! {
-        std::panic::panic_any(Killed(es::FAULT_SEGV))
+        std::panic::panic_any(Killed(es::FAULT_ACCESS))
     }
 }
 
@@ -134,9 +134,9 @@ fn a_resume_loads_the_frame_it_names() {
 #[test]
 fn a_request_that_cannot_be_finished_ends_the_thread() {
     reset(Some(Pending::Reflect { num: 1, arg0: 2 }));
-    assert!(matches!(ends(|| { run(&mut Regs::new()); }), Ended::Killed(s) if s == es::FAULT_SEGV));
+    assert!(matches!(ends(|| { run(&mut Regs::new()); }), Ended::Killed(s) if s == es::FAULT_ACCESS));
     reset(Some(Pending::Resume { frame: 8 }));
-    assert!(matches!(ends(|| { run(&mut Regs::new()); }), Ended::Killed(s) if s == es::FAULT_SEGV));
+    assert!(matches!(ends(|| { run(&mut Regs::new()); }), Ended::Killed(s) if s == es::FAULT_ACCESS));
 }
 
 #[test]

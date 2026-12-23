@@ -48,11 +48,11 @@ pub(crate) fn resolve(tid: u32, raw: u64) -> Result<u32, i64> {
             }
         }
     }
-    let Ok(raw) = u32::try_from(raw) else {
+    let Some(handle) = crate::caps::open_handle(tid, raw).ok() else {
         crate::handlers::note_typed_denial_for(tid, ty::THREAD, CapError::Stale);
         return Err(Status::CapStale.to_syscall_ret());
     };
-    let cap: Cap<targets::Thread> = Cap::from_raw(CapHandle::from_raw(raw));
+    let cap: Cap<targets::Thread> = Cap::from_raw(handle);
     let r = azos_caps::cap_store::read_table(tid, |t| t.get_op(cap, CapPerms::WRITE, class_op(ty::THREAD, CLASS_CTL)))
         .unwrap_or(Err(CapError::Stale));
     let e = match r {
@@ -100,7 +100,7 @@ pub fn sys_ipc_reply_delegate(handle: u64, thread: u64) -> i64 {
         Delegated::Moved => {
             // The thread that now holds the warrant works under it.
             if let (Some((from_idx, _)), Some(to_idx)) = (azos_sched::current_task_slot(), azos_sched::idx_for_tid(to)) {
-                fastcall::move_hold(from_idx, to_idx, to, handle);
+                fastcall::move_hold(from_idx, tid, to_idx, to, handle);
             }
             0
         }

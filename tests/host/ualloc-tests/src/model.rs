@@ -71,11 +71,14 @@ impl Sys for Model {
     }
 
     fn entropy(&mut self, out: &mut [u8]) -> SeedStatus {
+        assert_eq!(out.len(), 32, "one header key and one placement key");
         let Some(mut s) = self.entropy else { return SeedStatus::None };
         for b in out.iter_mut() {
             s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             *b = (s >> 33) as u8;
         }
+        #[cfg(feature = "ualloc-csum-unkeyed-canary")]
+        out[..16].fill(0);
         self.seed_status
     }
 

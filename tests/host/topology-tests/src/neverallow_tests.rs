@@ -5,11 +5,11 @@ use azos_abi::cap::{CapKind, CapPerms};
 use azos_topology::neverallow::{self, Env, NeverallowRefusal, RULES};
 use azos_topology::{default_minimal, AdmissionError, CapSpec, MaybeStr, Topology};
 
-const SERVER: Env = Env { desktop: false };
-const DESKTOP: Env = Env { desktop: true };
+const SERVER: Env = Env { desktop: false, certifiable: false };
+const DESKTOP: Env = Env { desktop: true, certifiable: false };
 
 fn cap(kind: CapKind, perms: CapPerms, target: &'static [u8]) -> CapSpec<'static> {
-    CapSpec { kind, perms, target: MaybeStr::from_bytes(target), transfer: false, ops: 0 }
+    CapSpec { kind, perms, target: MaybeStr::from_bytes(target), transfer: false, actuator: false, ops: 0 }
 }
 
 /// A topology of exactly one row.
@@ -18,6 +18,9 @@ fn one_row(name: &'static [u8], caps: &[CapSpec<'static>]) -> Box<Topology<'stat
     t.push_task(MaybeStr::from_bytes(name), MaybeStr::from_bytes(b"best_effort"), 0, caps).unwrap();
     t
 }
+
+/// An agent row passes `agent-row-needs-egress-limit` with this row beside it.
+const EGRESS_LIMIT: &str = "[envelope.e]\nkind = \"egress\"\nclass = \"best_effort\"\nlevel = \"contained\"\n";
 
 fn rule(id: &str) -> u8 {
     RULES.iter().position(|r| r.id == id).unwrap_or_else(|| panic!("no rule {id}")) as u8
@@ -45,6 +48,8 @@ fn a_keys_grant_is_masked_and_the_session_ops_are_the_ssh_servers() {
     assert_eq!(refused(b"SSHD.ELF", SSH_OPS), None);
     assert_eq!(refused(b"LOGIND.ELF", LOGIN_OPS), None);
     assert_eq!(refused(b"LOGIND.ELF", 1 << op::LOGIN_GRANT), Some(rule_id));
+    assert_eq!(refused(b"SSHD.ELF", 1 << op::FIRST_USER), Some(rule_id), "the first user is made at the console");
+    assert_eq!(refused(b"OTHER.ELF", 1 << op::FIRST_USER), Some(rule_id));
     assert_eq!(refused(b"SSHD.ELF", 0), Some(rule_id), "the server's grant is masked too");
     assert_ne!(neverallow::check(&default_minimal(), &Env::BUILD).err().map(|r| r.rule), Some(rule_id));
 }
@@ -63,7 +68,7 @@ fn ssh_starts_only_with_login() {
         let text = format!(
             "[task.SSHD.ELF]\n{}caps = [ {{ kind = \"node\", target = \"/fat\", perm = \"r\" }} ]\n{}",
             if start { "start = true\n" } else { "" },
-            if login { "\n[login.alice]\nssh_key = [\"1111111111111111111111111111111111111111111111111111111111111111\"]\n" } else { "" },
+            if login { "\n[login.alice]\nid = 1\nssh_key = [\"1111111111111111111111111111111111111111111111111111111111111111\"]\n" } else { "" },
         );
         let mut t = Box::new(Topology::empty());
         parse_caps(text.as_bytes(), &mut t).unwrap();
@@ -87,7 +92,7 @@ fn a_linux_class_row_is_native_only() {
     use azos_topology::parse_caps;
     let id = rule("linux-row-native-only");
     let found = |abi: &str, principal: &str, caps: &str| {
-        let text = format!("format = 1\n[task.L.ELF]\nabi = \"{abi}\"\n{principal}{caps}");
+        let text = format!("format = 1\n[task.L.ELF]\nabi = \"{abi}\"\nclass = \"best_effort\"\n{principal}{caps}{EGRESS_LIMIT}");
         let mut t = Box::new(Topology::empty());
         parse_caps(text.as_bytes(), &mut t).unwrap();
         neverallow::check_always(&t, &SERVER).err().map(|r| (r.rule, r.row))
@@ -110,7 +115,7 @@ fn a_linux_driver_server_row_is_native_only() {
     use azos_topology::parse_caps;
     let id = rule("linux-row-native-only");
     let found = |principal: &str| {
-        let text = format!("format = 1\n[task.LXUSB.ELF]\nlx_class = \"usb\"\n{principal}");
+        let text = format!("format = 1\n[task.LXUSB.ELF]\nlx_class = \"usb\"\nclass = \"best_effort\"\n{principal}{EGRESS_LIMIT}");
         let mut t = Box::new(Topology::empty());
         parse_caps(text.as_bytes(), &mut t).unwrap();
         neverallow::check_always(&t, &SERVER).err().map(|r| r.rule)
@@ -293,7 +298,7 @@ fn a_desktop_image_grants_no_motor() {
     let t = one_row(b"autorun", &[cap(CapKind::Endpoint, CapPerms::RW, b"motor.0")]);
     assert_eq!(refusal(&t, &SERVER), None);
     assert_eq!(refusal(&t, &DESKTOP).map(|r| r.rule), Some(rule("desktop-grants-no-motor")));
-    let t = one_row(b"autorun", &[cap(CapKind::Endpoint, CapPerms::RW, b"pwm.4")]);
+    let t = one_row(b"autorun", &[cap(CapKind::Endpoint, CapPerms::RW, b"pwm.6")]);
     assert_eq!(refusal(&t, &DESKTOP), None, "a PWM channel is not a motor");
 }
 
@@ -308,10 +313,10 @@ fn an_exception_covers_its_rule_its_row_and_its_grants_only() {
     assert!(!r0.exceptions.is_empty());
     let leak = |s: &str| -> &'static [u8] { Box::leak(s.as_bytes().to_vec().into_boxed_slice()) };
     // Every actuator of every kind that is not among a row's permits.
-    let actuators: [(CapKind, &'static [u8]); 7] = [
+    let actuators: [(CapKind, &'static [u8]); 9] = [
         (CapKind::Endpoint, b"motor.0"), (CapKind::Endpoint, b"motor.1"), (CapKind::Endpoint, b"motor.2"),
-        (CapKind::Endpoint, b"pwm.4"), (CapKind::Endpoint, b"pwm.5"),
-        (CapKind::Endpoint, b"gpio.20"), (CapKind::Endpoint, b"gpio.21"),
+        (CapKind::Endpoint, b"pwm.4"), (CapKind::Endpoint, b"pwm.5"), (CapKind::Endpoint, b"pwm.6"),
+        (CapKind::Endpoint, b"gpio.20"), (CapKind::Endpoint, b"gpio.21"), (CapKind::Endpoint, b"gpio.22"),
     ];
     for e in r0.exceptions {
         let neverallow::Holder::Row(row) = e.holder else { panic!("rule 0's exceptions are rows") };
@@ -358,7 +363,9 @@ fn the_listed_rows_hold_only_their_own_actuators() {
         (b"FLIGHT.ELF", CapKind::Endpoint, b"motor.1", false),
         (b"FLIGHT.ELF", CapKind::Endpoint, b"motor.2", true),
         (b"FLIGHT.ELF", CapKind::Endpoint, b"pwm.5", true),
-        (b"autorun", CapKind::Endpoint, b"gpio.20", false),
+        (b"autorun", CapKind::Endpoint, b"gpio.22", false),
+        (b"autorun", CapKind::Endpoint, b"gpio.20", true),
+        (b"autorun", CapKind::Endpoint, b"pwm.4", true),
         (b"autorun", CapKind::Endpoint, b"pwm.5", true),
         (b"autorun", CapKind::Endpoint, b"motor.2", true),
     ] {
@@ -402,6 +409,86 @@ fn the_record_objects_go_to_their_designated_rows_only() {
     let err = Err(AdmissionError::Neverallow(NeverallowRefusal { rule: r, row, kind: CapKind::MemObj.denial_code(), grant: 0 }));
     assert_eq!(t.admission_check(), err);
     assert_eq!(t.neverallow_admission(&SERVER, false), err, "an always-on rule");
+}
+
+/// **The input regions go to their designated rows only:** the console's ring
+/// to the terminal server, the focus page (the focus word and the stream the
+/// input server takes for the drivers') to the input server. The terminal server
+/// asking for the focus page, a package row asking for either, and the input
+/// server asking for the console's ring are refused, by admission too and by the
+/// always-on rules alone; another object or kind is no business of the rule.
+///
+/// **Canary** `input-regions-any-row-canary`: the rule finds nothing, and the
+/// terminal server holding `input.focus` is accepted.
+#[test]
+fn stream_page_is_inputds_alone() {
+    let r = rule("input-regions-designated-rows");
+    let rwm = CapPerms::READ.union(CapPerms::WRITE).union(CapPerms::MAP);
+    let (focus, events) = (cap(CapKind::MemObj, rwm, b"input.focus"), cap(CapKind::MemObj, rwm, b"input.events"));
+    let refused = |name: &'static [u8], caps: &[CapSpec<'static>]| refusal(&one_row(name, caps), &SERVER);
+    let want = |grant: u16| Some(NeverallowRefusal { rule: r, row: 0, kind: CapKind::MemObj.denial_code(), grant });
+    assert_eq!(refused(b"TERMD.ELF", &[focus]), want(0), "the console forges the stream");
+    assert_eq!(refused(b"APP.PKG", &[focus]), want(0), "a package row");
+    assert_eq!(refused(b"APP.PKG", &[events]), want(0), "a package row");
+    assert_eq!(refused(b"INPUTD.ELF", &[events]), want(0), "the input server maps no ring of the console's");
+    assert_eq!(refused(b"INPUTD.ELF", &[focus]), None);
+    assert_eq!(refused(b"TERMD.ELF", &[events]), None);
+    assert_eq!(refused(b"TERMD.ELF", &[events, focus]), want(1), "the second grant is the one refused");
+    assert_eq!(refused(b"APP.PKG", &[cap(CapKind::MemObj, rwm, b"console.screen")]), None, "another object");
+    assert_eq!(refused(b"APP.PKG", &[cap(CapKind::Endpoint, rwm, b"input.focus")]), None, "another kind");
+
+    assert_eq!(default_minimal().admission_check(), Ok(()));
+    let mut t = default_minimal();
+    let row = t.tasks_len() as u16;
+    t.push_task(MaybeStr::from_bytes(b"APP.PKG"), MaybeStr::from_bytes(b"best_effort"), 0, &[focus]).unwrap();
+    let err = Err(AdmissionError::Neverallow(NeverallowRefusal { rule: r, row, kind: CapKind::MemObj.denial_code(), grant: 0 }));
+    assert_eq!(t.admission_check(), err);
+    assert_eq!(t.neverallow_admission(&SERVER, false), err, "an always-on rule");
+}
+
+/// **A row that acts as an agent needs an egress limit:** an `[envelope.NAME]`
+/// row of kind `egress` for its class at a level below `full`, since a class
+/// with no row, or one at `full`, lets the effect gate pass the agent's first
+/// packet off the node. The principal is the row's own or, when it names none,
+/// its class's. Another kind of envelope, another class's row and a row that
+/// acts as a user need nothing.
+///
+/// **Canary** `agent-envelope-canary`: the rule finds nothing, and an agent row
+/// with no envelope is accepted.
+#[test]
+fn agent_row_needs_envelope() {
+    use crate::topo_rows::parse_with;
+    let id = rule("agent-row-needs-egress-limit");
+    let sched = "[class.agents]\ncpu_budget_min_pct = 5\npolicy = \"fair\"\nprincipal = \"agent\"\n[class.plain]\ncpu_budget_min_pct = 5\npolicy = \"fair\"\n";
+    let found = |row: &str, envelope: &str| {
+        let caps = format!("format = 1\n[task.A.ELF]\n{row}caps = []\n{envelope}");
+        let (t, r) = parse_with(sched, &caps);
+        assert_eq!(r, Ok(()), "{caps}");
+        neverallow::check_always(&t, &SERVER).err().map(|r| (r.rule, r.row))
+    };
+    let env = |kind: &str, class: &str, level: &str| format!("[envelope.e]\nkind = \"{kind}\"\nclass = \"{class}\"\nlevel = \"{level}\"\n");
+    let own = "class = \"plain\"\nprincipal = \"agent\"\n";
+    assert_eq!(found(own, ""), Some((id, 0)), "no envelope row");
+    assert_eq!(found(own, &env("egress", "plain", "full")), Some((id, 0)), "a row at full limits nothing");
+    assert_eq!(found(own, &env("ota", "plain", "contained")), Some((id, 0)), "another kind");
+    assert_eq!(found(own, &env("egress", "agents", "contained")), Some((id, 0)), "another class's row");
+    for level in ["cautious", "slow", "contained"] {
+        assert_eq!(found(own, &env("egress", "plain", level)), None, "{level}");
+    }
+    assert_eq!(found("class = \"agents\"\n", ""), Some((id, 0)), "the class's principal");
+    assert_eq!(found("class = \"agents\"\n", &env("egress", "agents", "slow")), None);
+    assert_eq!(found("class = \"agents\"\nprincipal = \"user\"\n", ""), None, "the row's word wins");
+    assert_eq!(found("class = \"plain\"\nprincipal = \"user\"\n", ""), None);
+    assert_eq!(found("class = \"plain\"\n", ""), None);
+
+    let caps = format!("format = 1\n[task.A.ELF]\n{own}caps = []\n");
+    let (t, _) = parse_with(sched, &caps);
+    assert_eq!(
+        t.neverallow_admission(&SERVER, false),
+        Err(AdmissionError::Neverallow(NeverallowRefusal { rule: id, row: 0, kind: CapKind::Null.denial_code(), grant: 0 })),
+        "an always-on rule"
+    );
+    assert_eq!(default_minimal().admission_check(), Ok(()));
 }
 
 /// **Only the decision server, the named readers and the auditor role

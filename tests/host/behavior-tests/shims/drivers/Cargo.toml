@@ -7,6 +7,7 @@ publish = false
 description = "Host stand-in for the driver class crates (azos_drv_*), reduced to the clock, kprintln, GPIO and PWM the pulled-in behavior modules use. Excluded from workspace."
 
 [dependencies]
+azos_config = { path = "../../../../../crates/core/config" }
 # `azos_drv_base::sensors` is pulled in verbatim (the sensor bus reads its streams).
 azos_abi = { path = "../../../../../crates/core/abi" }
 azos_devif = { path = "../../../../../crates/core/devif" }

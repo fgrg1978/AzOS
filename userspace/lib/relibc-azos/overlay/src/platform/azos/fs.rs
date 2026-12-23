@@ -22,8 +22,12 @@ use core::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
+use azos_abi::error::Status;
+use azos_abi::fs::{Place, RenameMode};
+use azos_libsys::{call_error::IoError, targets::File, CapRef};
+
 use super::{
-    check, errno_of, io_check, nosys, read_check,
+    errno_of, nosys, read_count,
     fdtab::{self, Kind, OpenFile, STDIN_STREAM},
     pure::{self, DirEntry},
 };
@@ -41,14 +45,15 @@ use crate::{
         sys_statvfs::statvfs,
         sys_uio::iovec,
         sys_utsname::utsname,
+        time::timespec,
     },
     out::Out,
-    platform::types::{c_char, c_int, mode_t, off_t},
+    platform::types::{c_char, c_int, c_uint, mode_t, off_t},
     sync::Mutex,
 };
 
-/// Kernel path buffer (`PATH_MAX_BYTES`), NUL included.
-const PATH_MAX: usize = 256;
+/// Longest path the kernel copies (`azos_abi::syscall_nr::PATH_MAX_BYTES`), NUL included.
+const PATH_MAX: usize = azos_libsys::PATH_MAX_BYTES;
 
 /// Max bytes in one node op. Longer buffers are split.
 const CHUNK: usize = azos_libsys::IO_MAX_BYTES;
@@ -100,26 +105,26 @@ fn resolve(dirfd: c_int, path: &[u8]) -> Result<Vec<u8>> {
 
 /// Root `Cap<Dir>`, and `abs` named beneath it.
 fn beneath_root(abs: &[u8]) -> Result<(u32, &[u8])> {
-    azos_libsys::posix::beneath_root(abs).map_err(|e| errno_of(e.to_syscall_ret() as isize))
+    azos_posix_compat::beneath_root(abs).map_err(errno_of)
 }
 
 fn native(r: core::result::Result<(), azos_libsys::Status>) -> Result<()> {
-    r.map_err(|e| errno_of(e.to_syscall_ret() as isize))
+    r.map_err(errno_of)
 }
 
 type Native = azos_abi::fs::Stat;
 
 fn native_stat(path: &[u8]) -> Result<Native> {
     let (root, name) = beneath_root(path)?;
-    azos_libsys::posix::stat_at(root, name).map_err(|e| errno_of(e.to_syscall_ret() as isize))
+    azos_posix_compat::stat_at(root, name).map_err(errno_of)
 }
 
 fn is_dir(n: &Native) -> bool {
     n.is_dir()
 }
 
-/// `AT_EMPTY_PATH` can describe the console and a pipe. A file handle has no
-/// stat op, and the path it was opened by is not the file.
+/// `AT_EMPTY_PATH` describes what the descriptor holds. A directory is a list of
+/// entries here, and the path it was opened by may be another one now.
 pub(crate) fn fstatat(dirfd: c_int, path: Option<CStr>, mut buf: Out<stat>, flags: c_int) -> Result<()> {
     let empty = path.is_none_or(|p| p.to_bytes().is_empty());
     let mut st = stat::default();
@@ -128,7 +133,8 @@ pub(crate) fn fstatat(dirfd: c_int, path: Option<CStr>, mut buf: Out<stat>, flag
         match f.kind {
             Kind::Console => st.st_mode = S_IFCHR | 0o620,
             Kind::Pipe => st.st_mode = S_IFIFO | 0o600,
-            Kind::File | Kind::Dir => return nosys(),
+            Kind::File => fill(&mut st, &azos_libsys::fs::stat(f.file()?).map_err(errno_of)?),
+            Kind::Dir => return nosys(),
         }
     } else {
         let p = path.ok_or(Errno(EFAULT))?;
@@ -150,9 +156,11 @@ fn fill(st: &mut stat, n: &Native) {
     st.st_ctim.tv_sec = n.ctime as _;
 }
 
-pub(crate) fn access(dirfd: c_int, path: CStr, _mode: c_int) -> Result<()> {
-    // Existence is all the native stat can tell; rights are the handle's.
-    native_stat(&resolve(dirfd, path.to_bytes())?).map(|_| ())
+/// The answer is what the caller's trees allow on the name now. It grants nothing: the kernel decides again at the open.
+pub(crate) fn access(dirfd: c_int, path: CStr, mode: c_int) -> Result<()> {
+    let need = pure::access_rights(mode).map_err(Errno)?;
+    let node = native_stat(&resolve(dirfd, path.to_bytes())?)?;
+    pure::access_granted(need, node.rights).map_err(Errno)
 }
 
 pub(crate) fn chdir(path: CStr) -> Result<()> {
@@ -202,7 +210,7 @@ pub(crate) fn openat(dirfd: c_int, path: CStr, oflag: c_int, _mode: mode_t) -> R
                 if oflag & O_ACCMODE != O_RDONLY {
                     return Err(Errno(EISDIR));
                 }
-                let f = OpenFile::dir(abs.as_slice().into(), snapshot(&abs));
+                let f = OpenFile::dir(abs.as_slice().into(), snapshot(&abs)?);
                 return fdtab::install(f, cloexec, 0);
             }
             if want_dir {
@@ -224,12 +232,12 @@ pub(crate) fn openat(dirfd: c_int, path: CStr, oflag: c_int, _mode: mode_t) -> R
         Ok(f) => f.into_raw(),
         // A refused open carries no reason.
         Err(azos_libsys::call_error::FsError::Refused) => return Err(Errno(if create { EACCES } else { ENOENT })),
-        Err(e) => return Err(super::errno_code(e.code())),
+        Err(e) => return Err(errno_of(e)),
     };
     let status = oflag & (O_ACCMODE | O_APPEND | O_NONBLOCK);
     let f = OpenFile::new(Kind::File, h, Some(abs.into()), status);
     fdtab::install(f, cloexec, 0).inspect_err(|_| {
-        let _ = azos_libsys::close_typed(h);
+        let _ = azos_libsys::caps::close(h);
     })
 }
 
@@ -245,11 +253,15 @@ pub(crate) fn read(fd: c_int, buf: &mut [u8]) -> Result<usize> {
     let n = &mut buf[..len];
     match f.kind {
         Kind::Console if f.handle == STDIN_STREAM => {
-            check(azos_libsys::console_wait(n, azos_libsys::CONSOLE_WAIT_FOREVER))
+            azos_libsys::console_wait(n, azos_libsys::CONSOLE_WAIT_FOREVER).map_err(errno_of)
         }
-        Kind::File => read_check(azos_libsys::posix::file_read_typed(f.handle, n)),
-        Kind::Pipe if f.nonblocking() => io_check(azos_libsys::pipe::try_read(f.handle, n)),
-        Kind::Pipe => io_check(azos_libsys::pipe::read(f.handle, n)),
+        Kind::File => {
+            let file = f.file()?;
+            let r = f.cursor.lock().read(|| size_of(file), |at| azos_libsys::fs::read_at(file, at, n).map_err(Status::from));
+            read_count(r)
+        }
+        Kind::Pipe if f.nonblocking() => read_count(azos_libsys::pipe::try_read(f.pipe()?, n)),
+        Kind::Pipe => read_count(azos_libsys::pipe::read(f.pipe()?, n)),
         Kind::Dir => Err(Errno(EISDIR)),
         Kind::Console => Err(Errno(EBADF)),
     }
@@ -260,14 +272,21 @@ pub(crate) fn write(fd: c_int, buf: &[u8]) -> Result<usize> {
     if !f.writable() {
         return Err(Errno(EBADF));
     }
+    // One hold for the whole buffer: two writers' bytes do not mix.
+    let mut cursor = (f.kind == Kind::File).then(|| f.cursor.lock());
+    let append = f.status.load(Ordering::Relaxed) & O_APPEND != 0;
     let mut done = 0;
     while done < buf.len() {
         let chunk = &buf[done..buf.len().min(done + CHUNK)];
         let r = match f.kind {
-            Kind::Console if f.handle != STDIN_STREAM => check(azos_libsys::console_write(f.handle as u64, chunk)),
-            Kind::File => check(azos_libsys::posix::file_write_typed(f.handle, chunk)),
-            Kind::Pipe if f.nonblocking() => io_check(azos_libsys::pipe::try_write(f.handle, chunk)),
-            Kind::Pipe => io_check(azos_libsys::pipe::write(f.handle, chunk)),
+            Kind::Console if f.handle != STDIN_STREAM => azos_libsys::console_write(f.handle as u64, chunk).map_err(errno_of),
+            Kind::File => {
+                let file = f.file()?;
+                let Some(c) = cursor.as_mut() else { return Err(Errno(EBADF)) };
+                c.write(append, || size_of(file), |place| write_place(file, place, chunk).map_err(Status::from)).map_err(errno_of)
+            }
+            Kind::Pipe if f.nonblocking() => azos_libsys::pipe::try_write(f.pipe()?, chunk).map_err(errno_of),
+            Kind::Pipe => azos_libsys::pipe::write(f.pipe()?, chunk).map_err(errno_of),
             Kind::Dir => return Err(Errno(EISDIR)),
             Kind::Console => return Err(Errno(EBADF)),
         };
@@ -320,27 +339,69 @@ pub(crate) unsafe fn writev(fd: c_int, iov: *const iovec, iovcnt: c_int) -> Resu
     Ok(total)
 }
 
-/// Node ops take no offset, so nothing here is seekable yet.
-pub(crate) fn lseek(fd: c_int, _offset: off_t, _whence: c_int) -> Result<off_t> {
-    fdtab::get(fd)?;
-    Err(Errno(ESPIPE))
+fn size_of(file: CapRef<'_, File>) -> core::result::Result<u64, Status> {
+    azos_libsys::fs::stat(file).map(|st| st.size).map_err(Status::from)
+}
+
+fn write_place(file: CapRef<'_, File>, place: Place, buf: &[u8]) -> core::result::Result<usize, IoError> {
+    match place {
+        Place::At(at) => azos_libsys::fs::write_at(file, at, buf),
+        _ => azos_libsys::fs::append(file, buf),
+    }
+}
+
+pub(crate) fn lseek(fd: c_int, offset: off_t, whence: c_int) -> Result<off_t> {
+    let f = fdtab::get(fd)?;
+    let file = f.file().map_err(|_| Errno(ESPIPE))?;
+    let whence = u32::try_from(whence).map_err(|_| Errno(EINVAL))?;
+    let at = f.cursor.lock().seek(offset as i64, whence, || size_of(file)).map_err(errno_of)?;
+    Ok(at as off_t)
+}
+
+fn offset_of_call(offset: off_t) -> Result<u64> {
+    u64::try_from(offset).map_err(|_| Errno(EINVAL))
+}
+
+/// Leaves the place of the description alone.
+pub(crate) fn pread(fd: c_int, buf: &mut [u8], offset: off_t) -> Result<usize> {
+    let f = fdtab::get(fd)?;
+    let file = f.file().map_err(|_| Errno(ESPIPE))?;
+    if !f.readable() {
+        return Err(Errno(EBADF));
+    }
+    read_count(azos_libsys::fs::read_at(file, offset_of_call(offset)?, buf))
+}
+
+/// `EINVAL` on a file opened `O_APPEND`: its handle only adds.
+pub(crate) fn pwrite(fd: c_int, buf: &[u8], offset: off_t) -> Result<usize> {
+    let f = fdtab::get(fd)?;
+    let file = f.file().map_err(|_| Errno(ESPIPE))?;
+    if !f.writable() {
+        return Err(Errno(EBADF));
+    }
+    azos_libsys::fs::write_at(file, offset_of_call(offset)?, buf).map_err(errno_of)
+}
+
+/// Where a program the handle is handed to goes on.
+pub(crate) fn place_of(f: &OpenFile) -> u64 {
+    let Ok(file) = f.file() else { return 0 };
+    f.cursor.lock().seek(0, 1, || size_of(file)).unwrap_or(0)
 }
 
 pub(crate) fn fsync(fd: c_int) -> Result<()> {
     let f = fdtab::get(fd)?;
     match f.kind {
-        Kind::File => check(azos_libsys::posix::fsync_typed(f.handle)).map(|_| ()),
+        Kind::File => azos_libsys::fs::fsync(f.file()?).map_err(errno_of),
         _ => Err(Errno(EINVAL)),
     }
 }
 
-/// Truncate is a path op. The handle has none, and the path from open must not be reused.
 pub(crate) fn ftruncate(fd: c_int, length: off_t) -> Result<()> {
     let f = fdtab::get(fd)?;
     if !f.writable() || f.kind != Kind::File || length < 0 {
         return Err(Errno(EINVAL));
     }
-    nosys()
+    azos_libsys::fs::set_size(f.file()?, length as u64).map_err(errno_of)
 }
 
 /// Path recorded at open (`F_GETPATH`). A rename makes the report stale.
@@ -355,7 +416,7 @@ pub(crate) fn fpath(fd: c_int, out: &mut [u8]) -> Result<usize> {
 pub(crate) fn mkdirat(dirfd: c_int, path: CStr) -> Result<()> {
     let abs = resolve(dirfd, path.to_bytes())?;
     let (root, name) = beneath_root(&abs)?;
-    native(azos_libsys::posix::mkdir_at(root, name))
+    native(azos_posix_compat::mkdir_at(root, name))
 }
 
 pub(crate) fn unlinkat(dirfd: c_int, path: CStr, flags: c_int) -> Result<()> {
@@ -366,22 +427,50 @@ pub(crate) fn unlinkat(dirfd: c_int, path: CStr, flags: c_int) -> Result<()> {
             return Err(Errno(ENOTDIR));
         }
         let (root, name) = beneath_root(&abs)?;
-        native(azos_libsys::posix::rmdir_at(root, name))
+        native(azos_posix_compat::rmdir_at(root, name))
     } else if dir {
         // Native unlink removes a directory. POSIX `unlink` does not.
         Err(Errno(EISDIR))
     } else {
         let (root, name) = beneath_root(&abs)?;
-        native(azos_libsys::posix::unlink_at(root, name))
+        native(azos_posix_compat::unlink_at(root, name))
     }
 }
 
-pub(crate) fn renameat(old_dir: c_int, old: CStr, new_dir: c_int, new: CStr) -> Result<()> {
+/// `flags` are Linux's: `RENAME_NOREPLACE` 1, `RENAME_EXCHANGE` 2, which are the native modes' numbers, and not both.
+pub(crate) fn renameat(old_dir: c_int, old: CStr, new_dir: c_int, new: CStr, flags: c_uint) -> Result<()> {
+    let Some(mode) = RenameMode::from_word(flags.into()) else { return Err(Errno(EINVAL)) };
     let from = resolve(old_dir, old.to_bytes())?;
     let to = resolve(new_dir, new.to_bytes())?;
-    let (root, from) = beneath_root(&from)?;
+    let (root, from) = azos_libsys::fs::beneath_root(&from).map_err(errno_of)?;
     let (_, to) = beneath_root(&to)?;
-    native(azos_libsys::posix::rename_at(root, from, to))
+    azos_libsys::fs::rename_as(root, from, to, mode).map_err(errno_of)
+}
+
+/// `times` null: both are now. `UTIME_NOW` and `UTIME_OMIT` stand for one of them.
+pub(crate) unsafe fn utimensat(dirfd: c_int, path: CStr, times: *const timespec) -> Result<()> {
+    const UTIME_NOW: i64 = 0x3fff_ffff;
+    const UTIME_OMIT: i64 = 0x3fff_fffe;
+    let now = || azos_libsys::clock_now(azos_abi::time::ClockId::REAL).map_err(|_| Errno(EINVAL));
+    let one = |t: &timespec| match i64::from(t.tv_nsec) {
+        UTIME_NOW => now().map(Some),
+        UTIME_OMIT => Ok(None),
+        ns @ 0..=999_999_999 => {
+            let s = u64::try_from(t.tv_sec).map_err(|_| Errno(EINVAL))?;
+            Ok(Some(s.checked_mul(1_000_000_000).and_then(|s| s.checked_add(ns as u64)).ok_or(Errno(EINVAL))?))
+        }
+        _ => Err(Errno(EINVAL)),
+    };
+    let (atime, mtime) = if times.is_null() {
+        let t = now()?;
+        (Some(t), Some(t))
+    } else {
+        // SAFETY: the caller's `times` points at two records, as `utimensat` says.
+        unsafe { (one(&*times)?, one(&*times.add(1))?) }
+    };
+    let abs = resolve(dirfd, path.to_bytes())?;
+    let (root, name) = azos_libsys::fs::beneath_root(&abs).map_err(errno_of)?;
+    azos_libsys::fs::set_times_at(root, name, atime, mtime).map_err(errno_of)
 }
 
 /// `statfs` is a path op. The handle has none, and the path from open must not be reused.
@@ -400,22 +489,17 @@ const _: () = {
     assert!(DT_REG as u8 == pure::DT_REG && DT_DIR as u8 == pure::DT_DIR);
 };
 
-/// Entries at open time. A refusal ends the list early. A name the buffer
-/// cut short is dropped: the prefix would be a different file.
-fn snapshot(abs: &[u8]) -> Box<[DirEntry]> {
+/// Entries at open time. A listing that fails part way fails the open: a
+/// program that copies or deletes by it would miss files.
+fn snapshot(abs: &[u8]) -> Result<Box<[DirEntry]>> {
     let mut entries = Vec::new();
-    let Ok((root, dir)) = beneath_root(abs) else { return entries.into() };
-    let mut name = [0u8; azos_libsys::READDIR_NAME_BYTES];
-    let mut index = 0u32;
-    while let Ok(Some(e)) = azos_libsys::posix::readdir_at(root, dir, index, &mut name) {
-        index += 1;
-        if e.cut {
-            continue;
-        }
-        let len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
-        entries.push(DirEntry { name: name[..len].into(), is_dir: e.is_dir });
+    let failed = |e: azos_libsys::call_error::FsError| errno_of(e);
+    let (root, dir) = azos_libsys::fs::beneath_root(abs).map_err(failed)?;
+    let mut list = azos_libsys::fs::list::<2048>(root, dir).map_err(failed)?;
+    while let Some(e) = list.next().map_err(failed)? {
+        entries.push(DirEntry { name: e.name.into(), is_dir: e.kind == azos_libsys::NodeKind::Dir });
     }
-    entries.into()
+    Ok(entries.into())
 }
 
 fn read_entries(f: &OpenFile, buf: &mut [u8], first: u64) -> Result<usize> {

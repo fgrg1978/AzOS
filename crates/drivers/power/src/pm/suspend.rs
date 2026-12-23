@@ -79,7 +79,8 @@ pub enum Reason {
     /// effect in flight, or an effect lease it must renew. Blockers are
     /// those rows.
     EffectLive = 14,
-    /// A wake source fired on the way down. Steps already taken are undone
+    /// A wake source fired before the suspend and its line is not acknowledged (one blocker, the line in
+    /// `detail`), or fired on the way down. Steps already taken are undone
     /// and the machine stays up.
     WakePending = 15,
 }
@@ -129,7 +130,7 @@ impl Reason {
             Reason::InProgress => "another suspend is running",
             Reason::Asserted => "a task holds a power assertion",
             Reason::EffectLive => "a row to freeze holds a live effect",
-            Reason::WakePending => "a wake source fired on the way down",
+            Reason::WakePending => "a wake source fired",
         }
     }
 }
@@ -241,12 +242,22 @@ pub trait Platform {
     /// Each one is a task asking to keep the machine awake.
     fn assertions(&self) -> u32;
 
-    /// CPUs online, including the caller.
+    /// No CPU goes offline or comes online until [`release_cpus`](Platform::release_cpus). `false` while one is changing.
+    fn hold_cpus(&self) -> bool;
+
+    /// Reverse of [`hold_cpus`](Platform::hold_cpus).
+    fn release_cpus(&self);
+
+    /// CPUs online, including the caller. Asked with the CPUs held.
     fn online_cpus(&self) -> u32;
 
     /// Wake sources that can end the sleep: interrupt capabilities `caller`
     /// holds. Topology sources (`thaws`, `wakes`) only thaw their own sets.
     fn wake_sources(&self, caller: u32) -> u32;
+
+    /// A wake line of `caller` that fired and is not acknowledged: masked, so it cannot end the sleep. Asked after
+    /// [`wake_sources`](Platform::wake_sources), from which on an interrupt is seen by [`wake_pending`](Platform::wake_pending).
+    fn masked_wake_line(&self, caller: u32) -> Option<u32>;
 
     /// Rows a freeze would stop while a live effect is still held: a non-Safe
     /// effect in flight, or an effect lease to renew.
@@ -365,6 +376,16 @@ pub fn run<P: Platform + ?Sized>(p: &P, caller: u32, subject: u32) -> Outcome {
     if held > 0 {
         return refuse(p, subject, Refusal { reason: Reason::Asserted, blockers: held, detail: 0 });
     }
+    if !p.hold_cpus() {
+        return refuse(p, subject, Refusal { reason: Reason::CpusOnline, blockers: 1, detail: 0 });
+    }
+    let out = run_held(p, caller, subject);
+    p.release_cpus();
+    out
+}
+
+/// The rest of [`run`], with the CPUs held: the count taken here is the one the machine sleeps with.
+fn run_held<P: Platform + ?Sized>(p: &P, caller: u32, subject: u32) -> Outcome {
     let others = p.online_cpus().saturating_sub(1);
     if others > 0 {
         return refuse(p, subject, Refusal { reason: Reason::CpusOnline, blockers: others, detail: 0 });
@@ -375,6 +396,9 @@ pub fn run<P: Platform + ?Sized>(p: &P, caller: u32, subject: u32) -> Outcome {
     }
     if p.wake_sources(caller) == 0 {
         return refuse(p, subject, Refusal { reason: Reason::NoWakeSource, blockers: 1, detail: 0 });
+    }
+    if let Some(line) = p.masked_wake_line(caller) {
+        return refuse(p, subject, Refusal { reason: Reason::WakePending, blockers: 1, detail: line as i32 });
     }
 
     p.record(subject, Record { verdict: Verdict::Admit, state: STATE_ENTER, blockers: 0, reason: 0 });

@@ -14,7 +14,7 @@ pub enum ServedError {
     /// The task serves no endpoint.
     NoEndpoint,
     /// The endpoint behind `handle` would not bind (another live port has its calls, the port is full).
-    Refused { handle: u32, error: PortError },
+    Refused { handle: azos_abi::cap::HandleWord, error: PortError },
 }
 
 /// Backoff in milliseconds after a refused port wait.
@@ -42,9 +42,8 @@ impl Port {
         let read = azos_abi::cap::CapPerms::READ.bits();
         let mut n = 0;
         for i in 0..azos_limits::IPC_ENDPOINTS as u32 {
-            let h = sys::cap_lookup(sys::ty::ENDPOINT.raw(), i);
-            let Some(ep) = CapRef::<targets::Endpoint>::from_raw(h.max(0) as u32) else { continue };
-            if !sys::cap_info(ep.raw()).is_ok_and(|c| c.rights & read != 0 && c.badge == 0) {
+            let Ok(ep) = sys::caps::find::<targets::Endpoint>(i) else { continue };
+            if !sys::caps::info(ep).is_ok_and(|c| c.rights & read != 0 && c.badge == 0) {
                 continue;
             }
             match self.bind_calls(ep, key) {
@@ -75,7 +74,7 @@ impl Kernel for Port {
         accept_blocking(req)
     }
 
-    fn reply(&mut self, handle: u64, rep: &MsgDesc) -> Result<(), IpcError> {
+    fn reply(&mut self, handle: u64, rep: &mut MsgDesc) -> Result<(), IpcError> {
         reply(handle, rep)
     }
 

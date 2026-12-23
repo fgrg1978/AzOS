@@ -4,14 +4,18 @@
 //! ELF the kernel starts, native or Linux. Pure, so a kernel with no
 //! personality still links it and the host suites can check it.
 //!
-//! A native image is `ET_DYN` or `ET_EXEC`, and neither has `PT_INTERP`.
+//! A native image is `ET_DYN` or `ET_EXEC`, and no image, native or foreign, has `PT_INTERP`.
 //! `ET_DYN` carries only its machine's `R_*_RELATIVE` (RISC-V 3, AArch64
-//! 1027, x86_64 8), each on a word of a writable segment. The loader may
-//! place it anywhere below `USER_LOW_MAX`; startup adds the displacement.
-//! An image that names a system image keeps that same displacement between
-//! the two. `ET_EXEC` loads where it was linked, is never relocated, and
+//! 1027, x86_64 8), as an `Elf64_Rela` or a `DT_RELR` entry, each on a word of a writable segment. The loader may
+//! place it anywhere below `USER_LOW_MAX` ([`elf_bounds::aslr_steps`]) and relocates it
+//! itself ([`elf_bounds::apply_relocs`]). An image that names a system image is not moved.
+//! `ET_EXEC` loads where it was linked, is never relocated, and
 //! cannot use a system image. Anything else is refused
 //! ([`elf_bounds::check_native_layout`], [`elf_bounds::check_relocs`]).
+//!
+//! A foreign `ET_DYN` (a static PIE, linked from address 0) is loaded at the
+//! fixed base the Linux personality names, every address of the image shifted
+//! by it ([`elf_bounds::load_bias`]); the program relocates itself.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -57,13 +61,19 @@ pub struct ImageAux {
 /// whose file range holds them, or 0 if none does. Also `e_phentsize`,
 /// `e_phnum`, and `e_entry`. `None` when the header is malformed.
 pub fn image_aux(elf: &[u8], pagesz: u64) -> Option<ImageAux> {
+    image_aux_at(elf, pagesz, 0)
+}
+
+/// [`image_aux`] for an image loaded `bias` bytes above where it is linked
+/// ([`elf_bounds::load_bias`]): the program headers and the entry shift by it.
+pub fn image_aux_at(elf: &[u8], pagesz: u64, bias: u64) -> Option<ImageAux> {
     if elf.len() < 64 || &elf[0..4] != b"\x7fELF" || elf[4] != 2 || elf[5] != 1 {
         return None;
     }
     let r16 = |at: usize| u16::from_le_bytes([elf[at], elf[at + 1]]) as u64;
     let r32 = |at: usize| u32::from_le_bytes([elf[at], elf[at + 1], elf[at + 2], elf[at + 3]]) as u64;
     let r64 = |at: usize| r32(at) | (r32(at + 4) << 32);
-    let entry = r64(24);
+    let entry = r64(24).checked_add(bias)?;
     let phoff = r64(32);
     let phent = r16(54);
     let phnum = r16(56);
@@ -90,9 +100,9 @@ pub fn image_aux(elf: &[u8], pagesz: u64) -> Option<ImageAux> {
             // `p_vaddr` cannot hold the header offset, so report 0, as when
             // no segment covers the headers.
             from_load = if cfg!(feature = "image-aux-unchecked-canary") {
-                p_vaddr + (phoff - p_offset)
+                p_vaddr + (phoff - p_offset) + bias
             } else {
-                p_vaddr.checked_add(phoff - p_offset).unwrap_or(0)
+                p_vaddr.checked_add(phoff - p_offset).and_then(|v| v.checked_add(bias)).unwrap_or(0)
             };
         }
     }
@@ -101,8 +111,17 @@ pub fn image_aux(elf: &[u8], pagesz: u64) -> Option<ImageAux> {
     Some(ImageAux { phdr: from_load, phent, phnum, entry, pagesz, sysinfo_ehdr: 0 })
 }
 
-/// Cap on argv and environment strings, from `SYS_SPAWN_EX`.
-pub const STACK_STRINGS_MAX: usize = 32;
+/// Space for both string vectors, their terminators, the largest auxv,
+/// AT_RANDOM and the two downward 16-byte alignments.
+pub fn initial_stack_size(argc: usize, envc: usize, strings: usize) -> Option<usize> {
+    let count = argc.checked_add(envc)?;
+    let ptrs = if cfg!(feature = "spawn-argc-unchecked-canary") {
+        count.wrapping_mul(8)
+    } else {
+        count.checked_mul(8)?
+    };
+    strings.checked_add(ptrs)?.checked_add((3 + 2 * 18) * 8 + 16 + 30)
+}
 
 /// System V initial stack for a static `_start`, written into `out` at user
 /// addresses `[base, base + out.len())`. The stack grows down from the top.
@@ -124,7 +143,8 @@ pub fn layout_initial_stack(
     random: &[u8; 16],
     aux: &ImageAux,
 ) -> Option<u64> {
-    if base % 16 != 0 || argc > STACK_STRINGS_MAX || envc > STACK_STRINGS_MAX {
+    base.checked_add(out.len() as u64)?;
+    if base % 16 != 0 {
         return None;
     }
     let count = |blob: &[u8]| -> Option<usize> {
@@ -140,7 +160,7 @@ pub fn layout_initial_stack(
         return None;
     }
     let top = out.len();
-    let argv_at = top.checked_sub(argv.len() + env.len())?;
+    let argv_at = top.checked_sub(argv.len().checked_add(env.len())?)?;
     let env_at = argv_at + argv.len();
     let random_at = (argv_at.checked_sub(16)?) & !15;
     // argc, argv, NULL, envp, NULL, then two words per auxv pair.
@@ -174,8 +194,8 @@ pub fn layout_initial_stack(
         push(at::EXECFN, base + argv_at as u64);
     }
     push(at::NULL, 0);
-    let words = 1 + argc + 1 + envc + 1 + 2 * na;
-    let block = words * 8;
+    let words = argc.checked_add(envc)?.checked_add(3 + 2 * na)?;
+    let block = words.checked_mul(8)?;
     let sp_at = (random_at.checked_sub(block)?) & !15;
 
     out.fill(0);

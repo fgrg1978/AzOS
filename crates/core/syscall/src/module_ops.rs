@@ -63,9 +63,14 @@
 
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU32, Ordering};
+#[cfg(feature = "az-modules")]
+use core::sync::atomic::AtomicBool;
 
 use azos_abi::error::Status;
 use azos_abi::syscall_nr::{MODULE_ARG_MAX, MODULE_MAX_BYTES};
+#[cfg(feature = "az-modules")]
+use azos_azmod::binding;
+use azos_crypto::sha256;
 use azos_records::kprintln;
 use azos_arch::{ArchPlatform, ARCH};
 
@@ -113,7 +118,7 @@ enum Bind {
     Table,
     /// A native module's signed binding record: the text of this slot.
     #[cfg(feature = "az-modules")]
-    Az(azos_azmod::binding::Slot),
+    Az(binding::Slot),
 }
 
 // `MODULE_POSTRELOC: &[module_postreloc::Row]`, in the same generated file.
@@ -137,7 +142,7 @@ pub const PER_SERVER: usize = ENV.modules_per_server;
 #[cfg(not(feature = "lx-loader"))]
 pub const PER_SERVER: usize = 0;
 #[cfg(feature = "lx-loader")]
-const _: () = assert!(PER_SERVER >= 1 && PER_SERVER < azos_abi::ushell::SPAWN_ARGC_MAX);
+const _: () = assert!(PER_SERVER >= 1);
 #[cfg(feature = "lx-map-per-id")]
 const MAX_LEAVES: usize = PER_SERVER;
 
@@ -162,10 +167,19 @@ static TOKENS: azos_sync::SpinLock<crate::module_tokens::Tokens<SLOTS>> =
 /// token slot: copied from the bytes VERIFY hashed, never read again from
 /// the caller's memory.
 #[cfg(feature = "az-modules")]
-static AZ_BOUND: azos_sync::SpinLock<[Option<(azos_azmod::binding::Binding, u32)>; SLOTS]> = azos_sync::SpinLock::new([None; SLOTS]);
+static AZ_BOUND: azos_sync::SpinLock<[Option<(binding::Binding, u32)>; SLOTS]> = azos_sync::SpinLock::new([None; SLOTS]);
 /// The leaf each server has verified first (Kconfig `LX_SERVER_PER_DEVICE`).
 #[cfg(feature = "lx-server-per-device")]
 static PINS: azos_sync::SpinLock<module_map::Pins<FOREIGN_TOKENS>> = azos_sync::SpinLock::new(module_map::Pins::new());
+/// Native modules made executable whose host has not said its entry returned success: two texts per host (the running module's and its replacement's).
+#[cfg(feature = "az-modules")]
+static AZ_STARTING: azos_sync::SpinLock<azos_azmod::starting::Starting<{ 2 * SLOTS }>> = azos_sync::SpinLock::new(azos_azmod::starting::Starting::new());
+/// Set once a module ran whose rollback floor could not be kept. Never cleared.
+#[cfg(feature = "az-modules")]
+static FLOOR_UNKEPT: AtomicBool = AtomicBool::new(false);
+/// Kconfig `AZ_MODULE_FLOOR_STRICT`: a module whose floor could not be kept is stopped, not run on.
+#[cfg(feature = "az-modules")]
+pub const FLOOR_STRICT: bool = azos_limits::AZ_MODULE_FLOOR_STRICT;
 static NONCE: AtomicU32 = AtomicU32::new(0x4c58_0001);
 static REFUSALS: AtomicU32 = AtomicU32::new(0);
 /// Kconfig `CANARY_RUNTIME` (cargo feature `canary-runtime`): the gate
@@ -224,6 +238,12 @@ pub fn arm_postreloc_canaries(tamper: bool, skip: bool, commit_first: bool, unju
 pub fn module_tokens_release(tid: u32) -> usize {
     #[cfg(feature = "lx-server-per-device")]
     PINS.lock().release(tid);
+    #[cfg(feature = "az-modules")]
+    crate::exec_grant::record_unconfirmed(tid, || {
+        let (name, n, epoch) = AZ_STARTING.lock().release(tid)?;
+        azos_records::kwarn!("[AZ] module {} epoch {}: its host exited before it confirmed the start", core::str::from_utf8(&name[..n]).unwrap_or("?"), epoch);
+        Some(epoch)
+    });
     TOKENS.lock().release_all(tid)
 }
 
@@ -366,7 +386,7 @@ pub fn sys_module_verify(buf: u64, len: u64, name_ptr: u64, name_len: u64) -> i6
 
     // Hash straight from user memory in bounded chunks: no kernel buffer the
     // size of the module, and an unreadable page anywhere fails the call.
-    let mut h = azos_crypto::sha256::Sha256::new();
+    let mut h = sha256::Sha256::new();
     let mut chunk = [0u8; 256];
     let mut done = 0u64;
     while done < len {
@@ -445,9 +465,9 @@ pub struct AzTrust {
     /// `azos_azmod::kernel_verdict` with this device's module keys and the
     /// keys of the other roles (topology, update) a module may never be
     /// signed by: `(head, length, payload digest) -> epoch`.
-    pub verdict: fn(&[u8], u64, &azos_crypto::sha256::Digest) -> Result<u32, azos_azmod::Refusal>,
+    pub verdict: fn(&[u8], u64, &sha256::Digest) -> Result<u32, azos_azmod::Refusal>,
     /// The rollback floor of a module name (BOOTMETA's, Kconfig BOOT_SLOTS):
-    /// `None` when none can be kept for it.
+    /// `None` when none can be kept for it, `azos_azmod::FLOOR_UNKNOWN` with no boot record.
     pub floor: fn(&[u8]) -> Option<u32>,
     /// Raise a module name's floor to an epoch that is now running.
     pub raise_floor: fn(&[u8], u32) -> bool,
@@ -495,10 +515,10 @@ fn verify_az(buf: u64, len: u64, name: &[u8]) -> i64 {
         return err(Status::Fault);
     }
     let wire = azos_crypto::sig::Rsig::parse(&head[..head_len]).map_or(len, |r| r.wire_len() as u64);
-    let mut h = azos_crypto::sha256::Sha256::new();
+    let mut h = sha256::Sha256::new();
     let mut chunk = [0u8; 256];
     // The binding record starts the payload: kept from the bytes hashed.
-    let mut bind = [0u8; azos_azmod::binding::LEN];
+    let mut bind = [0u8; binding::LEN];
     let mut done = wire.min(len);
     while done < len {
         let n = (len - done).min(chunk.len() as u64) as usize;
@@ -542,29 +562,26 @@ fn az_judge(
     head: &[u8],
     len: u64,
     wire: u64,
-    digest: &azos_crypto::sha256::Digest,
-    bind: &[u8; azos_azmod::binding::LEN],
+    digest: &sha256::Digest,
+    bind: &[u8; binding::LEN],
     name: &[u8],
-) -> Result<(azos_azmod::binding::Binding, u32), azos_azmod::Refusal> {
+) -> Result<(binding::Binding, u32), azos_azmod::Refusal> {
     let epoch = AZ_TRUST.get().map_or(Err(azos_azmod::Refusal::BadSignature), |t| (t.verdict)(head, len, digest))?;
-    let b = (len - wire.min(len) >= bind.len() as u64).then(|| azos_azmod::binding::Binding::decode(bind)).flatten();
+    let b = (len - wire.min(len) >= bind.len() as u64).then(|| binding::Binding::decode(bind)).flatten();
     let b = match b {
         None => return Err(azos_azmod::Refusal::Binding),
         Some(b) if name.strip_suffix(azos_azmod::SUFFIX) != Some(b.name()) => return Err(azos_azmod::Refusal::Name),
         Some(b) => b,
     };
     // The floor of the signed name: the file's name only says which one.
-    match AZ_TRUST.get().map_or(Some(0), |t| (t.floor)(b.name())) {
-        None if epoch > 0 => Err(azos_azmod::Refusal::FloorsFull),
-        Some(floor) if !azos_azmod::floor_admits(floor, epoch) => Err(azos_azmod::Refusal::Rollback(epoch, floor)),
-        _ => Ok((b, epoch)),
-    }
+    azos_azmod::judge_floor(AZ_TRUST.get().map_or(Some(0), |t| (t.floor)(b.name())), epoch)?;
+    Ok((b, epoch))
 }
 
 /// A refused `.az`: recorded against `tid` (0: the kernel's own load) with
 /// the first bytes of its payload's SHA-256, and said on the console.
 #[cfg(feature = "az-modules")]
-fn az_refused(tid: u32, name: &[u8], why: azos_azmod::Refusal, digest: &azos_crypto::sha256::Digest) {
+fn az_refused(tid: u32, name: &[u8], why: azos_azmod::Refusal, digest: &sha256::Digest) {
     let prior = REFUSALS.fetch_add(1, Ordering::Relaxed);
     crate::exec_grant::record_module_refusal(
         tid,
@@ -576,6 +593,10 @@ fn az_refused(tid: u32, name: &[u8], why: azos_azmod::Refusal, digest: &azos_cry
             "[AZ] module verify REFUSED: tid {} {} {:?} (refusal {} RECORDED)",
             tid, core::str::from_utf8(name).unwrap_or("?"), why, prior + 1
         );
+        if why == azos_azmod::Refusal::FloorUnknown {
+            azos_records::kwarn!("[AZ] a module needs a rollback floor to be judged, and there is no boot record: \
+                                  no boot volume, or BOOTMETA is lost");
+        }
     }
 }
 
@@ -589,8 +610,8 @@ pub fn verify_az_kernel(file: &[u8], name: &[u8]) -> Result<u32, azos_azmod::Ref
     let head = &file[..file.len().min(azos_crypto::sig::RSIG_FILE_MAX)];
     let wire = azos_crypto::sig::Rsig::parse(head).map_or(len, |r| r.wire_len() as u64).min(len);
     let payload = &file[wire as usize..];
-    let digest = azos_crypto::sha256::sha256(payload);
-    let mut bind = [0u8; azos_azmod::binding::LEN];
+    let digest = sha256::sha256(payload);
+    let mut bind = [0u8; binding::LEN];
     let n = payload.len().min(bind.len());
     bind[..n].copy_from_slice(&payload[..n]);
     let judged = az_judge(head, len, wire, &digest, &bind, name);
@@ -610,10 +631,25 @@ pub fn verify_az_kernel(file: &[u8], name: &[u8]) -> Result<u32, azos_azmod::Ref
 }
 
 /// Raise the rollback floor of the module `name` to `epoch`, now that its
-/// text runs (in ring 0; ring 3's is raised by MAP_X).
+/// entry returned success (ring 0's host calls it; ring 3's goes through
+/// [`sys_module_started`]).
 #[cfg(feature = "az-modules")]
 pub fn raise_az_floor(name: &[u8], epoch: u32) -> bool {
     AZ_TRUST.get().map_or(true, |t| (t.raise_floor)(name, epoch))
+}
+
+/// A module's rollback floor could not be kept: a refusal record on `tid` (0: the kernel's own load) with the epoch, a console line, and the sticky mark [`az_floor_unkept`].
+#[cfg(feature = "az-modules")]
+pub fn note_floor_unkept(tid: u32, name: &[u8], epoch: u32) {
+    FLOOR_UNKEPT.store(true, Ordering::Release);
+    crate::exec_grant::record_module_refusal(tid, crate::exec_grant::Basis::ModuleFloor, u64::from(epoch));
+    azos_records::kwarn!("[AZ] module {} epoch {}: its rollback floor was not kept", core::str::from_utf8(name).unwrap_or("?"), epoch);
+}
+
+/// Whether a module has run since boot without its floor kept.
+#[cfg(feature = "az-modules")]
+pub fn az_floor_unkept() -> bool {
+    FLOOR_UNKEPT.load(Ordering::Acquire)
 }
 
 /// `DOMAIN_MODULE_MAP_X`: see `azos_abi::syscall_nr::DOMAIN_MODULE_MAP_X`.
@@ -751,22 +787,47 @@ pub fn sys_module_map_x(token: u64, addr: u64, len: u64) -> i64 {
     }
     sync_icache(pt, addr as usize, end as usize);
     kprintln!("[LX] module text mapped RX: tid {} {:#x}..{:#x} ({} pages, W^X read back)", tid, addr, end, pages);
-    // A native module that is now executable raises its name's rollback
-    // floor; the store is written outside the address-space lock.
+    // A native module that is now executable waits for its host to say the
+    // entry returned success ([`sys_module_started`]): its floor rises then.
     drop(_mm);
     drop(_reclaim_off);
     #[cfg(feature = "az-modules")]
-    if let (Some((b, epoch)), Some(t)) = (az_granted, AZ_TRUST.get()) {
-        if !(t.raise_floor)(b.name(), epoch) {
-            azos_records::kwarn!("[AZ] module {} epoch {}: its rollback floor was not kept", core::str::from_utf8(b.name()).unwrap_or("?"), epoch);
+    if let Some((b, epoch)) = az_granted {
+        if !AZ_STARTING.lock().arm(tid, addr, b.name(), epoch) {
+            note_floor_unkept(tid, b.name(), epoch);
+            if FLOOR_STRICT {
+                azos_records::kerr!("[AZ] module map_x ENDED the host: tid {} has no slot to wait for its entry", tid);
+                azos_sched::task_exit_with_code(module_postreloc::TAMPER_EXIT_STATUS);
+            }
         }
     }
     0
 }
 
+/// `DOMAIN_MODULE_STARTED`: the entry of the native module made executable at `addr` returned success, and its name's rollback floor rises to its epoch. `0` when kept;
+/// `1` when the store could not keep it and the posture lets the module run (recorded, and [`az_floor_unkept`] set); `Refused` when it could not and the posture
+/// stops the module (Kconfig `AZ_MODULE_FLOOR_STRICT`: the host unloads it); `Invalid` when no module of the caller waits at `addr`, or after the first call for it.
+pub fn sys_module_started(addr: u64) -> i64 {
+    #[cfg(feature = "az-modules")]
+    {
+        let tid = azos_sched::current_task_tid();
+        let Some((name, n, epoch)) = AZ_STARTING.lock().take(tid, addr) else { return err(Status::Invalid) };
+        if raise_az_floor(&name[..n], epoch) {
+            return 0;
+        }
+        note_floor_unkept(tid, &name[..n], epoch);
+        if FLOOR_STRICT { err(Status::Refused) } else { 1 }
+    }
+    #[cfg(not(feature = "az-modules"))]
+    {
+        let _ = addr;
+        err(Status::Unsupported)
+    }
+}
+
 /// The slot of a native module's binding record whose text is `[addr, addr + len)`.
 #[cfg(feature = "az-modules")]
-fn az_slot(b: &Option<azos_azmod::binding::Binding>, addr: u64, len: u64) -> Option<Bind> {
+fn az_slot(b: &Option<binding::Binding>, addr: u64, len: u64) -> Option<Bind> {
     b.as_ref().and_then(|b| b.slot_at(addr, len)).map(|s| Bind::Az(*s))
 }
 #[cfg(not(feature = "az-modules"))]
@@ -800,7 +861,7 @@ fn text_verdict(pt: usize, module: &str, bind: Bind, start: usize, end: usize) -
             unsafe { k.write_volatile(k.read_volatile() ^ 1) };
         }
     }
-    let mut h = azos_crypto::sha256::Sha256::new();
+    let mut h = sha256::Sha256::new();
     let mut va = start;
     while va < end {
         let Some(pa) = azos_mm::vmm::translate_user(pt, va, false) else { return Reloc::Tampered };
@@ -816,7 +877,7 @@ fn text_verdict(pt: usize, module: &str, bind: Bind, start: usize, end: usize) -
     let got = h.finalize();
     match bind {
         #[cfg(feature = "az-modules")]
-        Bind::Az(slot) => if azos_azmod::binding::text_matches(&slot, &got) { Reloc::Match } else { Reloc::Tampered },
+        Bind::Az(slot) => if binding::text_matches(&slot, &got) { Reloc::Match } else { Reloc::Tampered },
         _ => module_postreloc::judge(MODULE_POSTRELOC, module.as_bytes(), &got),
     }
 }
@@ -842,5 +903,5 @@ fn sync_icache(pt: usize, start: usize, end: usize) {
     }
     // riscv64: local `fence.i` + SBI remote fence.i to every hart;
     // aarch64: the broadcast I-cache invalidate.
-    ARCH.icache_sync_all();
+    azos_mm::shoot::code();
 }

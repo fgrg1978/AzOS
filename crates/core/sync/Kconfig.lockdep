@@ -17,7 +17,11 @@ choice
       `#[track_caller]`, no call site changes). Every acquisition checks
       the calling CPU's held-lock stack against a global table of "A was
       held when B was taken" edges and reports, once each:
-        * an inversion (B taken under A after A was taken under B: ABBA);
+        * an inversion (B taken under A after A was taken under B: ABBA),
+          or a longer cycle of orders, each seen on its own;
+        * a TLB shootdown under a raw lock (one spun on with interrupts
+          off), or under a lock taken while a raw one was held: the CPU
+          that spins on the raw lock never answers it;
         * a lock taken again by its holder;
         * a sleep or a device wait (`might_sleep`: WaitQueue waits, Mutex
           acquisition, the block layer and the virtio-blk
@@ -78,7 +82,7 @@ config LOCKDEP_EDGES
     default 4096
     help
       Slots of the lock-free open-addressed table of "A held, B taken"
-      class pairs: 24 bytes each when lockdep is compiled in. A full table
+      class pairs: 41 bytes each when lockdep is compiled in. A full table
       is a violation (the checker stopped seeing new orders): raise it,
       never ignore it. A QEMU ktest kernel records a few hundred edges.
 
@@ -104,7 +108,8 @@ config LOCKDEP_REPORTS
       Distinct violations kept, with both classes and acquisition sites,
       until the ktest runner prints them (never printed from inside a lock
       path: the console takes locks). Later ones are counted and fail the
-      run but are not described. About 150 bytes each when compiled in.
+      run but are not described. Notes (a lock held long) take at most half.
+      About 330 bytes each when compiled in.
 
 config LOCK_MAX_HOLD_US
     int "Longest a SpinLock may be held (us): the IRQs-off bound"
@@ -156,6 +161,8 @@ config LOCKDEP_CLASSES
       hold histogram. 64 + 4 x LOCKDEP_HOLD_BUCKETS bytes per slot when
       lockdep is compiled in. A class that finds the table full is not
       inferred or timed, and the summary counts it: raise this then.
+      It also bounds the classes one search for a cycle may reach (16
+      bytes more per slot and CPU). A search that runs out is a violation.
 
 config LOCKDEP_HOLD_BUCKETS
     int "Lockdep: hold-time histogram buckets per class"

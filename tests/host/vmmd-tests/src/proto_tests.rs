@@ -7,7 +7,7 @@ use crate::harness::*;
 use crate::mmio::Transport;
 use crate::net::{Link, FRAME_MAX};
 use crate::ringlink::{Peer, RingLink, REGION_BYTES, SLOTS, SLOT_BYTES};
-use crate::store::{SeqFile, SeqStore, WORK_BYTES};
+use crate::store::{Edge, SeqFile, SeqStore, WORK_BYTES};
 use crate::trap::{Completion, Rings, Trap, PAGE_BYTES, TRAPS};
 
 fn trap(seq: u32) -> Trap {
@@ -159,12 +159,11 @@ fn a_length_the_other_end_lied_about_is_skipped_not_read() {
     assert_eq!(guest.recv(&mut buf), None);
 }
 
-/// A file with a position and no seek, over a Vec; it counts what happens.
+/// An open file over a Vec, which reads and writes short; it counts what happens.
 struct Seq {
     data: Vec<u8>,
     pos: usize,
     reads: u32,
-    rewinds: u32,
     syncs: u32,
     fail_after: Option<u32>,
     /// Bytes read from the file so far, including bytes skipped over.
@@ -175,7 +174,7 @@ struct Seq {
 impl Seq {
     fn new(sectors: usize) -> Seq {
         let data = (0..sectors * SECTOR).map(|i| (i / SECTOR) as u8 ^ (i % 13) as u8).collect();
-        Seq { data, pos: 0, reads: 0, rewinds: 0, syncs: 0, fail_after: None, bytes_read: 0, refuse_writes: None }
+        Seq { data, pos: 0, reads: 0, syncs: 0, fail_after: None, bytes_read: 0, refuse_writes: None }
     }
 
     fn tick(&mut self) -> Result<(), IoError> {
@@ -209,10 +208,9 @@ impl SeqFile for Seq {
         Ok(n)
     }
 
-    fn rewind(&mut self) -> Result<(), IoError> {
-        self.rewinds += 1;
-        self.pos = 0;
-        Ok(())
+    fn seek_edge(&mut self, edge: Edge) -> Result<u64, IoError> {
+        self.pos = if edge == Edge::Start { 0 } else { self.data.len() };
+        Ok(self.pos as u64)
     }
 
     fn sync(&mut self) -> Result<(), IoError> {
@@ -238,7 +236,7 @@ fn a_sequential_scan_never_rewinds() {
 }
 
 #[test]
-fn going_backward_reopens_and_going_forward_reads_through() {
+fn backward_rewinds_forward_reads_through() {
     let mut s = store(32);
     let want = Seq::new(32).data;
     let mut buf = vec![0u8; SECTOR];
@@ -305,7 +303,8 @@ fn statuses_mean_what_the_authority_and_the_medium_mean() {
         (-1, IoError::Denied),
         (w(S::Denied), IoError::Denied),
         (w(S::CapPerms), IoError::Denied),
-        (w(S::Again), IoError::Contained),
+        (w(S::Contained), IoError::Contained),
+        (w(S::Again), IoError::Device),
         (w(S::Io), IoError::Device),
         (w(S::NotFound), IoError::Device),
         (-13, IoError::Device),
@@ -348,7 +347,7 @@ fn a_budget_that_ends_in_a_backward_jump_does_not_rewind_twice() {
         s.refill();
     }
     let before = s.rewinds;
-    // Back to sector 10: one reopen, then forward in pieces.
+    // Back to sector 10: one rewind, then forward in pieces.
     while s.read(10, &mut buf) == Err(IoError::Again) {
         s.refill();
     }
@@ -443,4 +442,46 @@ fn containment_is_counted_apart_from_a_failing_medium() {
     kick(&mut d.t, &mut d.ram, 0);
     assert_eq!(d.ram.get(st2, 1), [1]);
     assert_eq!((d.t.dev.contained, d.t.dev.errors), (1, 1));
+}
+
+/// The driver replaces the queue between two passes: the parked read writes neither its buffer nor the new used ring.
+#[test]
+fn replaced_queue_drops_parked_read() {
+    let mut d = seq_disk(1024);
+    let (st, data) = d.post_read(1000);
+    kick(&mut d.t, &mut d.ram, 0);
+    assert!(d.t.busy());
+    w(&mut d.t, &mut d.ram, r::QUEUE_READY, 0);
+    let replacement = Queue::new(1, 16);
+    set_queue(&mut d.t, &mut d.ram, 0, &replacement);
+    w(&mut d.t, &mut d.ram, r::QUEUE_READY, 1);
+    kick(&mut d.t, &mut d.ram, 0);
+    for _ in 0..16 {
+        d.t.poll(&mut d.ram);
+    }
+    assert!(!d.t.busy());
+    assert_eq!((d.ram.get(st, 1), d.ram.get(data, SECTOR)), (vec![0xEE], vec![0xAA; SECTOR]));
+    assert_eq!(replacement.used_idx(&d.ram), 0);
+}
+
+#[test]
+fn queue_error_keeps_completion_interrupt() {
+    let mut d = seq_disk(16);
+    d.post_read(0);
+    d.q.publish(&mut d.ram, d.q.num); // a descriptor index past the queue
+    kick(&mut d.t, &mut d.ram, 0);
+    assert_eq!(d.q.used_idx(&d.ram), 1);
+    assert_eq!(rd(&mut d.t, &mut d.ram, r::INTERRUPT_STATUS), 1 | 2, "a used buffer, and the configuration change");
+}
+
+/// The size comes from the file that is open, and a backward read stays in it.
+#[test]
+fn disk_is_the_open_file() {
+    let mut s = SeqStore::open(Seq::new(3), false).unwrap();
+    assert_eq!(s.capacity(), 3);
+    let (mut last, mut first) = (vec![0; SECTOR], vec![0; SECTOR]);
+    s.read(2, &mut last).unwrap();
+    s.read(0, &mut first).unwrap();
+    let want = Seq::new(3).data;
+    assert_eq!((&first[..], &last[..], s.rewinds), (&want[..SECTOR], &want[2 * SECTOR..], 1));
 }

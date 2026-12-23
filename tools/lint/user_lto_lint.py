@@ -21,9 +21,8 @@ KERNELS = {"KERNEL.ELF", "azos-micro.elf", "kernel-x86_64.elf"}
 def ring3_elfs():
     with tempfile.TemporaryDirectory() as work:
         plan = subprocess.check_output(
-            ["make", "-np", "help", f"AZOS_OUT={work}", f"BUSYBOX_WORK={work}/busybox",
-             "KCONFIG_CONFIG=/dev/null", "LX_LINUX_RELEASE=", "BUSYBOX_URL=",
-             "BUSYBOX_TAG=", "BUSYBOX_COMMIT="],
+            ["make", "-np", "help", f"AZOS_OUT={work}",
+             "KCONFIG_CONFIG=/dev/null", "LX_LINUX_RELEASE="],
             cwd=ROOT, text=True,
         )
     targets = re.findall(rf"^{re.escape(work)}/([^ :%]+\.(?:elf|ELF)):", plan, re.M)

@@ -121,11 +121,6 @@ save_old_task:
 
     // `CTX_TP` is not hart identity. Leave `TPIDR_EL1` as `boot.S` published it.
 
-    // Last touch of old, and inline: a call would run on old's stack after another core was told it is free.
-    dmb ish
-    mov x9, #0
-    strb w9, [x0, #TASK_CTX_SAVING_OFFSET]
-
 restore_new_task:
     ldp x19, x20, [x1, #CTX_X19]
     ldp x21, x22, [x1, #CTX_X21]
@@ -168,14 +163,14 @@ ctx_have_satp:
     b.ne ctx_skip_pt_switch
     b    4f
 3:
-    // Publish, fenced, before the write: a freer either sees this root or this PE's walks see the freer's stores.
+    // Publish before the write. DSB: a DMB does not order the store before the table walks of the new root.
     cmp  x12, #TLB_MAX_HARTS
     b.hs .Lctx_published
     adrp x15, AZOS_HART_TTBR0
     add  x15, x15, :lo12:AZOS_HART_TTBR0
-    and  x16, x10, #0x0000fffffffffffe
+    and  x16, x10, #{baddr_mask}
     str  x16, [x15, x12, lsl #3]
-    dmb  ish
+    dsb  ish
 .Lctx_published:
     msr TTBR0_EL1, x10
     isb
@@ -186,6 +181,11 @@ ctx_have_satp:
     isb
 
 ctx_skip_pt_switch:
+    // Release old only once this PE is off its root: another PE may then run it, end it and free that root.
+    cbz  x0, 5f
+    dmb  ish
+    strb wzr, [x0, #TASK_CTX_SAVING_OFFSET]
+5:
     // The caller's next instruction has no landing pad. `ret` is not BTI-checked; `br` would be.
     ret x9              // jump to new task's PC
 

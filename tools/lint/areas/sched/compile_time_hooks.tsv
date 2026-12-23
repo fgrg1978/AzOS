@@ -100,3 +100,5 @@ group-member-scan-canary	pending	crates/core/sched/src/group.rs (any_member): th
 pin-effective-priority-canary	pending	crates/core/sched/src/scheduler/mod.rs (thread_pins_memory): the ktest a_boosted_thread_does_not_pin_memory goes red with it
 pi-name-no-generation-canary	host-shared	crates/core/sync/src/pi_names.rs (the PI owner lookup under the futex table), also built by tests/host/sync-tests with this feature
 tp-no-record-canary	hot	crates/core/sched/src/timeprot.rs record_once, on the context-switch path (asid::tp_protect) with interrupts masked, in a crate `canary!` does not reach
+ring-claim-audit-overflow-canary	host-shared	crates/core/sched/src/slot_bitmap.rs: sched-policy-tests builds the same source with this feature
+ring-claim-audit-probe	host-shared	crates/core/sched/src/slot_bitmap.rs: sched-policy-tests builds the same source with this feature

@@ -8,7 +8,7 @@
 # change). Nothing fetched is run here: only `git fetch`, `git checkout` and,
 # for relibc, `git submodule update` of the one submodule its build needs.
 #
-#   tools/build/third_party_fetch.sh <name>...   busybox limine linux lvgl relibc u-boot
+#   tools/build/third_party_fetch.sh <name>...   limine linux lvgl relibc u-boot
 #   tools/build/third_party_fetch.sh --all
 #   add --force-icloud to fetch into a checkout inside iCloud Drive anyway
 #
@@ -20,8 +20,8 @@
 # iCloud checkout: fetch in a worktree outside it. Builds read the trees in
 # place and never write into them (they copy, or build out of tree).
 #
-# A tree with a `tag` in .gitmodules is fetched by that tag (git.busybox.net
-# serves no commit by id) and the tag must peel to the gitlink; one without
+# A tree with a `tag` in .gitmodules is fetched by that tag (a server
+# may serve no commit by id) and the tag must peel to the gitlink; one without
 # (relibc, a commit of `master`) is fetched by commit.
 #
 # LVGL is sparse too (third_party/lvgl: src/, lvgl.h, lv_conf_template.h, the licence files).

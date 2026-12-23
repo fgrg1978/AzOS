@@ -39,6 +39,45 @@ config WDT_SP5100_TCO
       (index/data ports) are not driven. QEMU models no FCH. n: such a
       machine has the software watchdog only.
 
+config WDT_I6300ESB
+    # cargo-feature: wdt-i6300esb
+    bool "Intel 6300ESB watchdog (PCI), QEMU's `-device i6300esb`"
+    default n
+    depends on DRV_PCI
+    help
+      Kernel feature `wdt-i6300esb` (crates/drivers/wdt/src/wdt_i6300esb.rs,
+      crates/drivers/wdt/src/lib.rs). The 6300ESB watchdog, found by the
+      hardware bus as PCI 8086:25ab. It becomes the hardware watchdog
+      sys-wdt arms and the RT tick kicks: two stages of about 1 ms counts
+      (the timeout split between them, 2047 s at most), the second one
+      resets the machine; no stage-1 interrupt is used. The enable bit is
+      written in the function's configuration space, so the PCI host must
+      give ECAM (the arm and riscv `virt` machines and the x86_64 q35 do;
+      a port-only x86_64 host leaves the watchdog unused). QEMU models it
+      on all three of these machines, which is how the reset is exercised
+      in the gate. n: such a machine has the software watchdog only.
+
+config WDT_ITCO
+    # cargo-feature: wdt-itco
+    bool "Intel ICH9 iTCO watchdog (LPC bridge), QEMU q35's"
+    default n
+    depends on ARCH_X86_64 && DRV_PCI
+    help
+      Kernel feature `wdt-itco` (crates/drivers/wdt/src/wdt_itco.rs,
+      crates/drivers/wdt/src/lib.rs). The TCO block of the ICH9 LPC bridge,
+      found by the hardware bus as PCI 8086:2918 (the bridge QEMU's q35
+      always has, with no `-device`). The ACPI base and the root-complex base
+      the firmware programmed in the bridge's configuration space give its
+      I/O ports and the GCS register: NO_REBOOT is cleared there and read
+      back, and a bridge whose bases are unprogrammed is left unused. It
+      becomes the hardware watchdog sys-wdt arms and the RT tick kicks: a
+      count of 0.6 s ticks (4 to 1023, so 2.4 s at least, 613 s at most),
+      armed for the first expiry; QEMU resets at the second. Other ICH and PCH
+      bridge ids are not bound until a board confirms them. QEMU's q35 with
+      this on arms a watchdog every boot, so the gate rows that stall the
+      kernel on purpose build it only where they expect the reset. n: such a
+      machine has the software watchdog only.
+
 config WDT_BCM2835_PM
     # cargo-feature: wdt-bcm2835-pm
     bool "Raspberry Pi PM block: hardware watchdog, reboot and power-off (BCM2835/6/7)"

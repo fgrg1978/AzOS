@@ -328,6 +328,24 @@ impl SyscallFilter {
         }
     }
 
+    /// What `self` and `by` both list. A filter that is not enabled lists everything; one that only audits stays so only if both do.
+    pub fn narrowed(&self, by: &Self) -> Self {
+        if !by.enabled {
+            return *self;
+        }
+        if !self.enabled {
+            return *by;
+        }
+        let mut out = Self { enabled: true, audit: self.audit && by.audit, ifaces: self.ifaces & by.ifaces, ..Self::disabled() };
+        for &n in self.allowed[..(self.count as usize).min(SYSCALL_FILTER_MAX)].iter().filter(|&&n| by.is_allowed(n)) {
+            out.allow(n);
+        }
+        for (o, (a, b)) in out.ops.iter_mut().zip(self.ops.iter().zip(&by.ops)) {
+            *o = a & b;
+        }
+        out
+    }
+
     /// The bit is set in the same capacity guard as the list entry, so a dropped entry is missing from both.
     pub fn allow(&mut self, syscall_num: u16) {
         if (self.count as usize) < SYSCALL_FILTER_MAX {

@@ -13,7 +13,7 @@ const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow che
 
 use core::sync::atomic::AtomicU32;
 
-use azos_abi::cap::SHM_USB_HID;
+use azos_abi::cap::SHM_USB_CLASS;
 use azos_libsys as sys;
 use azos_rings::region::atomic_at;
 use azos_usb::class::UsbClass;
@@ -33,33 +33,25 @@ const IDLE_PARK_MS: u64 = 500;
 
 static RINGS: [PipeRings; MAX_PIPES] = [const { PipeRings::new() }; MAX_PIPES];
 
+static HID: sys::Claim<HidClass<'static>> = sys::Claim::new(HidClass::new(&RINGS, POLICY));
+
 struct Doors {
     busy: bool,
 }
 
 impl Sys for Doors {
     fn wake(&mut self, addr: usize) {
-        let _ = sys::futex_wake(atomic_at::<AtomicU32>(addr, 0), 1);
+        let _ = sys::futex::wake(atomic_at::<AtomicU32>(addr, 0), 1);
     }
 
     fn park(&mut self, view: &View, seen: u32) -> bool {
         let ms = if self.busy { BUSY_PARK_MS } else { IDLE_PARK_MS };
-        sys::futex_wait(view.driver_door_word(), seen, ms * 1_000_000) == 0
+        sys::futex::wait(view.driver_door_word(), seen, ms * 1_000_000).is_ok()
     }
 }
 
 fn map_region() -> Option<(usize, usize)> {
-    let cap = sys::cap_lookup(sys::ty::SHM.raw(), SHM_USB_HID);
-    if cap < 0 {
-        return None;
-    }
-    let mut info = [0u8; sys::SHM_INFO_BYTES];
-    if sys::shm_acquire_typed(cap as u32, &mut info) < 0 {
-        return None;
-    }
-    let pages = u32::from_le_bytes([info[0], info[1], info[2], info[3]]) as usize;
-    let va = sys::shm_map_typed(cap as u32);
-    (va > 0).then_some((va as usize, pages * sys::PAGE_SIZE))
+    sys::map_region(SHM_USB_CLASS).ok().map(|(va, bytes)| (va as usize, bytes))
 }
 
 fn now_ms() -> u64 {
@@ -87,7 +79,7 @@ fn main() -> ! {
         log(b"[HIDDRV] the kernel did not answer\n");
         sys::exit(1);
     }
-    let mut hid = HidClass::new(&RINGS, POLICY);
+    let Some(hid) = HID.take() else { sys::exit(1) };
     let mut sink = RingSink::new(view.upper());
     log(b"[HIDDRV] serving\n");
     loop {

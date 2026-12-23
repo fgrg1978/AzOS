@@ -31,13 +31,14 @@ fn one(row: &str, target: &str) -> Box<Topology<'static>> {
 /// **Canary.** `safety-read-neverallow-canary`: the rule finds nothing.
 #[test]
 fn a_ring3_row_holds_no_window_of_a_safety_read_device() {
-    let env = Env { desktop: false };
+    let env = Env { desktop: false, certifiable: false };
     let id = RULES.iter().position(|r| r.id == "safety-read-device-not-ring3").expect("the rule") as u8;
     assert!(RULES[id as usize].always && RULES[id as usize].exceptions.is_empty());
     assert!(SAFETY_READ_IDS.iter().all(|&(sel, d)| safety_read(d) && azos_hwbus::Pattern::parse(sel).is_some()));
     for (target, driver) in [
         ("mmio.dt:starfive,jh7110-wdt", "WDT"),
         ("mmio.pci:1022:790b", "WDT"),
+        ("irqs.pci:1022:790b", "WDT"),
         ("mmio.dt:ns16550a", "UART"),
         ("irq.dt:arm,pl011", "UART"),
         ("mmio.virtio:2", "VIRTIO_BLK"),

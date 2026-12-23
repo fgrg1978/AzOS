@@ -9,6 +9,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use super::plic_map::{ContextMap, NO_CONTEXT, UNRESOLVED};
 use crate::api_impl::RISCV64 as ARCH;
 use crate::Interrupts;
+use azos_arch_api::SpinWait as _;
 
 /// QEMU `virt`'s PLIC window (the JH7110's too), until [`configure`].
 const DEFAULT_BASE: usize = 0x0C00_0000;
@@ -97,12 +98,14 @@ fn claim_addr_of(base: usize, context: usize) -> usize {
 
 #[inline(always)]
 fn mmio_read32(addr: usize) -> u32 {
-    unsafe { core::ptr::read_volatile(addr as *const u32) }
+    // SAFETY: a register of the mapped PLIC window.
+    unsafe { azos_arch_api::mmio::read32(addr) }
 }
 
 #[inline(always)]
 fn mmio_write32(addr: usize, val: u32) {
-    unsafe { core::ptr::write_volatile(addr as *mut u32, val) }
+    // SAFETY: as `mmio_read32`.
+    unsafe { azos_arch_api::mmio::write32(addr, val) }
 }
 
 /// Sources this kernel tracks (`PLIC_MAX_SOURCES`). The tables are that big;
@@ -188,6 +191,7 @@ fn with_enable_lock<R>(f: impl FnOnce() -> R) -> R {
         core::hint::spin_loop();
     }
     let r = f();
+    ARCH.order_device_writes(true);
     ENABLE_LOCK.store(false, Ordering::Release);
     ARCH.restore(saved);
     r

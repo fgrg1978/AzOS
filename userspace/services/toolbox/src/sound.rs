@@ -20,23 +20,28 @@ const STALL_NS: u64 = 2_000_000_000;
 const SLEEP_NS: u64 = 50_000_000;
 
 struct Region {
-    cap: u32,
+    cap: azos_abi::cap::HandleWord,
     va: usize,
 }
 
-/// `kind` is `SHM_KIND_ANON` or `SHM_KIND_CONTIG`, packed into the creation word.
-fn make(pages: usize, kind: u64) -> Option<Region> {
+/// `kind` is `SHM_KIND_ANON` or `SHM_KIND_CONTIG`, packed into the creation word. A refusal is printed with the object's
+/// name and the call that gave it.
+fn make(what: &str, pages: usize, kind: u64) -> Option<Region> {
+    let refused = |call: &str, status: isize| {
+        let mut l = crate::Line { b: [0; 256], n: 0 };
+        let _ = beep::write_no_memory(&mut l, what, pages, call, status);
+        let _ = put(Role::Log, &l.b[..l.n]);
+    };
     let word = sys::SHM_RW | kind << SHM_CREATE_KIND_SHIFT;
-    let cap = sys::shm_create_typed(pages as u64, word);
-    if cap <= 0 {
-        return None;
+    let cap = sys::mem::create(pages as u64, word).inspect_err(|e| refused("create", e.word())).ok()?;
+    match sys::mem::map(&cap) {
+        Ok(va) => Some(Region { cap: cap.into_raw(), va: va.as_ptr() as usize }),
+        Err(e) => {
+            let _ = sys::mem::release(cap);
+            refused("map", e.word());
+            None
+        }
     }
-    let va = sys::shm_map_typed(cap as u32);
-    if va <= 0 {
-        let _ = sys::shm_release_typed(cap as u32);
-        return None;
-    }
-    Some(Region { cap: cap as u32, va: va as usize })
 }
 
 struct Stream {
@@ -67,14 +72,14 @@ impl Stream {
         match self.done.try_pop(&mut w) {
             RingStep::Blocked => {
                 if let RingSleep::Wait { addr, expected } = self.done.consumer_sleep() {
-                    let _ = sys::futex_wait_addr(addr, expected, SLEEP_NS);
+                    let _ = sys::futex::wait(addr, expected, SLEEP_NS);
                     self.done.consumer_woke();
                 }
                 None
             }
             step => {
                 if let RingStep::DoneWake { addr } = step {
-                    let _ = sys::futex_wake_addr(addr, 1);
+                    let _ = sys::futex::wake(addr, 1);
                 }
                 Period::from_slot(&w)
             }
@@ -84,26 +89,22 @@ impl Stream {
 
 /// Match the grant shape. Pool indices move with topology order, and there is no name lookup.
 /// Two matches yield `None`: guessing a server would be the wrong call.
-fn audio_endpoint() -> Option<u32> {
+fn audio_endpoint() -> Option<azos_abi::cap::HandleWord> {
     beep::audio_endpoint_of((0..azos_limits::IPC_ENDPOINTS as u32).filter_map(|i| {
-        let h = sys::cap_lookup(sys::ty::ENDPOINT.raw(), i);
-        if h <= 0 {
-            return None;
-        }
-        let info = sys::cap_info(h as u32).ok()?;
-        Some(beep::Held { handle: h as u32, ty: info.ty, rights: info.rights, badge: info.badge, expiry_ns: info.expiry_ns })
+        let h = sys::caps::find::<sys::targets::Endpoint>(i).ok()?;
+        let info = sys::caps::info(h).ok()?;
+        Some(beep::Held { handle: h.raw(), ty: info.ty, rights: info.rights, badge: info.badge, expiry_ns: info.expiry_ns })
     }))
 }
 
 /// Badged audio endpoint, or else `sound.0`. `run` closes the handle this returns.
-fn connect() -> Result<(SoundClient<Ep>, u32), &'static [u8]> {
+fn connect() -> Result<(SoundClient<Ep>, azos_abi::cap::HandleWord), &'static [u8]> {
     if let Some(ep) = audio_endpoint() {
         let badge = beep::stream_badge(sys::vdso_now_ns());
-        let h = sys::cap_derive(ep, u16::from(CapPerms::WRITE.bits()), badge, 0);
-        if h <= 0 {
+        let Ok(h) = sys::caps::derive(ep, CapPerms::WRITE, badge, 0).map(sys::Cap::into_raw) else {
             return Err(b"cannot derive this task's stream capability on the audio server");
-        }
-        return Ok((SoundClient::new(Ep(h as u32)), h as u32));
+        };
+        return Ok((SoundClient::new(Ep(h)), h));
     }
     let Some(ep) = sys::dev::lookup(sys::dev::key::SOUND, snd::device_badge(0)) else {
         return Err(b"no sound endpoint: this image's row does not grant it");
@@ -129,7 +130,7 @@ pub fn run() -> i32 {
     };
     let code = play(client, ms);
     // Close on the failure path too, so the endpoint slot is free before the task exits.
-    let _ = sys::close_typed(handle);
+    let _ = sys::caps::close(handle);
     code
 }
 
@@ -162,9 +163,8 @@ fn play(client: SoundClient<Ep>, ms: u32) -> i32 {
     // Each side sizes its queue from the region.
     let arena_pages = (geo.arena_bytes as usize).div_ceil(sys::PAGE_SIZE);
     let (Some(ready), Some(done), Some(arena)) =
-        (make(1, SHM_KIND_ANON), make(1, SHM_KIND_ANON), make(arena_pages, SHM_KIND_CONTIG))
+        (make("ready queue", 1, SHM_KIND_ANON), make("done queue", 1, SHM_KIND_ANON), make("arena", arena_pages, SHM_KIND_CONTIG))
     else {
-        fail(b"beep", b"cannot make the stream's memory (this task's frame budget, or no contiguous run)");
         return 1;
     };
     let Some(slots) = beep::queue_slots(sys::PAGE_SIZE, SLOT_WORDS) else {

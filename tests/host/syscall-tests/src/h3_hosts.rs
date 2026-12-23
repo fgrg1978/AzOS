@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 // Op class both ways. A refusal is recorded and never reaches the adapter. Containment refuses the acting class only. A `once_only` op is served once.
 
-use super::harness::serial;
+use super::harness::{serial, UserHandle};
 use azos_abi::cap::CapPerms;
 use azos_devif::adc::{self, Record};
 use azos_devif::can::{self, Frame};
@@ -27,7 +27,7 @@ use crate::devices::{
     LINE_PORT_BASE,
 };
 use crate::khost::Caller;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::sync::Mutex;
@@ -55,6 +55,15 @@ const MISSING_PERMS: u32 = 3;
 /// the task and the containment flag.
 struct Scene {
     tid: u32,
+    hosts: RefCell<Vec<u16>>,
+}
+
+impl Scene {
+    fn endpoint(&self, rights: CapPerms, key: u16, badge: u32) -> azos_abi::cap::HandleWord {
+        let cap = azos_ipc::endpoint::kernel_endpoint_cap(self.tid, rights, key, badge).expect("grant");
+        self.hosts.borrow_mut().push(key);
+        cap.raw().to_word()
+    }
 }
 
 impl Drop for Scene {
@@ -63,6 +72,9 @@ impl Drop for Scene {
         // The queue regions a test made: released with their holder, or the
         // region table (shared by the whole suite) fills.
         azos_ipc::memobj::memobj_release_all(self.tid);
+        for key in self.hosts.get_mut().drain(..) {
+            azos_ipc::endpoint::endpoint_release_all(azos_ipc::endpoint::kernel_host(key));
+        }
         ipc_task_pool::shim_kill(self.tid);
     }
 }
@@ -76,7 +88,7 @@ fn scene() -> Scene {
     azos_sched::set_current_user_pt(0xBAD0_0000);
     azos_sched::set_current_task_tid(tid);
     set_cap_deny_typed_recorder(typed_recorder);
-    Scene { tid }
+    Scene { tid, hosts: RefCell::default() }
 }
 
 fn caller(s: &Scene, badge: u32, rights: CapPerms) -> Caller {
@@ -272,7 +284,7 @@ fn containment_refuses_a_can_frame_but_not_listening() {
 struct Wire {
     ops: &'static [OpInfo],
     key: u16,
-    ep: u32,
+    ep: azos_abi::cap::HandleWord,
     tid: u32,
     /// Replies to drop, from the front: the request is delivered and served,
     /// the answer never arrives.
@@ -283,8 +295,8 @@ struct Wire {
 
 impl Wire {
     fn new(s: &Scene, ops: &'static [OpInfo], key: u16, rights: CapPerms, badge: u32) -> Wire {
-        let cap = azos_ipc::endpoint::kernel_endpoint_cap(s.tid, rights, key, badge).expect("grant");
-        Wire { ops, key, ep: cap.raw().0, tid: s.tid, lose: Cell::new(0), delivered: Cell::new(0) }
+        let ep = s.endpoint(rights, key, badge);
+        Wire { ops, key, ep, tid: s.tid, lose: Cell::new(0), delivered: Cell::new(0) }
     }
 
     fn serve_once(&self, msg: &mut MsgDesc) {
@@ -395,16 +407,16 @@ fn a_once_only_op_is_not_retried_and_an_idempotent_one_is() {
 /// A queue region the client made: a zero-filled, physically contiguous,
 /// read-write region (a zero region is an empty ring). The handle carries
 /// every right; `r` is the packed reference the capability stores.
-fn make_queue(s: &Scene) -> (u32, u32) {
+fn make_queue(s: &Scene) -> (azos_abi::cap::HandleWord, u32) {
     let cap = memobj_create_cap(s.tid, 1, &MemSpec::contig(MemPerms::ReadWrite, false)).expect("a region");
     let r = azos_caps::cap_store::get(s.tid, cap, CapPerms::READ).expect("the capability resolves");
-    (cap.raw().0, r)
+    (cap.raw().user_word(s.tid) as usize, r)
 }
 
 /// Another handle on region `r` carrying only `perms` (the attenuated copy
 /// a client moves).
-fn attenuated(s: &Scene, r: u32, perms: CapPerms) -> u32 {
-    azos_caps::cap::objref::grant_packed::<Shm>(s.tid, perms, r).expect("a handle").raw().0
+fn attenuated(s: &Scene, r: u32, perms: CapPerms) -> azos_abi::cap::HandleWord {
+    azos_caps::cap::objref::grant_packed::<Shm>(s.tid, perms, r).expect("a handle").raw().user_word(s.tid) as usize
 }
 
 /// The slots a page of `W`-word slots holds, counted here and not asked of
@@ -540,10 +552,10 @@ fn a_uart_attach_resolves_its_queues_before_the_adapter_sees_them() {
     let (rx_h, rx_r) = make_queue(&s);
     let (tx_h, tx_r) = make_queue(&s);
     let mut u = UartServer(caller(&s, UART_BADGE, CapPerms::ALL));
-    let attach = |u: &mut UartServer, rx: u32, tx: u32| u.attach(Cap::from_raw(rx), Cap::from_raw(tx));
+    let attach = |u: &mut UartServer, rx: azos_abi::cap::HandleWord, tx: azos_abi::cap::HandleWord| u.attach(Cap::from_raw(rx), Cap::from_raw(tx));
 
     assert_eq!(attach(&mut u, 0xDEAD, tx_h), Out::err(outcome::BAD_ARGUMENT), "a handle the table does not hold");
-    let ep = azos_ipc::endpoint::kernel_endpoint_cap(s.tid, CapPerms::ALL, key::UART, 1).expect("an endpoint").raw().0;
+    let ep = s.endpoint(CapPerms::ALL, key::UART, 1);
     assert_eq!(attach(&mut u, rx_h, ep), Out::err(outcome::BAD_ARGUMENT), "a handle that is not a region");
     assert_eq!(attach(&mut u, rx_h, rx_h), Out::err(outcome::BAD_ARGUMENT), "one ring cannot be both directions");
     let rx_read_only = attenuated(&s, rx_r, CapPerms::READ);
@@ -565,7 +577,7 @@ fn a_uart_attach_resolves_its_queues_before_the_adapter_sees_them() {
     // the bridge is then busy.
     let (rx_wo, tx_ro) = (attenuated(&s, rx_r, CapPerms::WRITE), attenuated(&s, tx_r, CapPerms::READ));
     assert_eq!(attach(&mut u, rx_wo, tx_ro), Out::ok(()));
-    assert_eq!(calls(), vec![("uart.attach", UART_BADGE, rx_wo)]);
+    assert_eq!(calls(), vec![("uart.attach", UART_BADGE, u32::try_from(rx_wo).unwrap())]);
     assert_eq!(attach(&mut u, rx_h, tx_h), Out::err(outcome::BUSY));
 
     // Another port has nothing behind it.
@@ -595,7 +607,7 @@ fn a_pass_of_the_pump_moves_chunks_both_ways_and_a_detach_ends_it() {
     assert_eq!(pop_chunk(rx_r), Some(Chunk::new(&[0xB0, UART_BADGE as u8], 0)), "the received chunk is on the ring");
     assert_eq!(pop_chunk(rx_r), None);
     assert_eq!(pop_chunk(tx_r), None, "the transmit chunk was taken off its ring");
-    assert_eq!(calls(), vec![("uart.attach", UART_BADGE, rx_h), ("bridge.tx", UART_BADGE, 4)]);
+    assert_eq!(calls(), vec![("uart.attach", UART_BADGE, u32::try_from(rx_h).unwrap()), ("bridge.tx", UART_BADGE, 4)]);
 
     assert_eq!(u.detach(), Out::ok(()));
     assert_eq!(pump(2_000), None);
@@ -638,7 +650,7 @@ fn a_freed_queue_region_ends_the_attachment_and_nothing_is_written() {
     let cap_rx = memobj_create_cap(s.tid, 1, &MemSpec::contig(MemPerms::ReadWrite, false)).expect("a region");
     let (tx_h, _) = make_queue(&s);
     let mut u = UartServer(caller(&s, UART_BADGE, CapPerms::ALL));
-    assert_eq!(u.attach(Cap::from_raw(cap_rx.raw().0), Cap::from_raw(tx_h)), Out::ok(()));
+    assert_eq!(u.attach(Cap::from_raw(cap_rx.raw().user_word(s.tid) as usize), Cap::from_raw(tx_h)), Out::ok(()));
     azos_caps::cap_store::with_table(s.tid, |t| memobj_release_cap(s.tid, t, cap_rx)).expect("table").expect("freed");
     assert_eq!(pump(1), None, "the attachment ended: nothing to come back for");
     let (rx2, _) = make_queue(&s);
@@ -749,7 +761,7 @@ fn a_batch_into_a_freed_region_stops() {
     let s = queue_scene();
     let cap = memobj_create_cap(s.tid, 1, &MemSpec::contig(MemPerms::ReadWrite, false)).expect("a region");
     let mut a = AdcServer(caller(&s, ADC_BADGE, CapPerms::READ));
-    assert_eq!(a.start_batch(Cap::from_raw(cap.raw().0), 0), Out::ok(()));
+    assert_eq!(a.start_batch(Cap::from_raw(cap.raw().user_word(s.tid) as usize), 0), Out::ok(()));
     azos_caps::cap_store::with_table(s.tid, |t| memobj_release_cap(s.tid, t, cap)).expect("table").expect("freed");
     assert_eq!(pump(1), None);
     let (q2, _) = make_queue(&s);
@@ -855,11 +867,11 @@ fn a_task_exit_ends_the_attachments_it_made_and_only_those() {
     azos_caps::cap_store::reset(other_tid);
     let cap = memobj_create_cap(other_tid, 1, &MemSpec::contig(MemPerms::ReadWrite, false)).expect("a region");
     let mut theirs = AdcServer(Caller { tid: other_tid, badge: 1, rights: CapPerms::READ, ep: 0 });
-    assert_eq!(theirs.start_batch(Cap::from_raw(cap.raw().0), 0), Out::ok(()));
+    assert_eq!(theirs.start_batch(Cap::from_raw(cap.raw().user_word(other_tid) as usize), 0), Out::ok(()));
 
     crate::devices::release_all(s.tid);
     assert_eq!(mine.start_batch(Cap::from_raw(q0), 0), Out::ok(()), "channel 0 is free again");
-    assert_eq!(theirs.start_batch(Cap::from_raw(cap.raw().0), 0), Out::err(outcome::BUSY), "channel 1 is still the other task's");
+    assert_eq!(theirs.start_batch(Cap::from_raw(cap.raw().user_word(other_tid) as usize), 0), Out::err(outcome::BUSY), "channel 1 is still the other task's");
     assert_eq!(u.attach(Cap::from_raw(rx_h), Cap::from_raw(tx_h)), Out::ok(()), "the bridge was released: not BUSY");
 
     crate::devices::release_all(s.tid);

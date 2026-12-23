@@ -23,3 +23,5 @@ proc-macro2 = "1"
 # Canary: `#[effect(..)]` takes two classes, the last winning
 # (`two_effect_classes_are_refused` goes red).
 effect-two-classes-canary = []
+# Canary: a parameter attribute is not refused (`a_parameter_attribute_is_refused` goes red).
+param-attr-ignored-canary = []

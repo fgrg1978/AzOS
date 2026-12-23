@@ -13,8 +13,12 @@ azos_abi = { path = "../../../crates/core/abi" }
 azos_coreutils = { path = "../../../userspace/lib/coreutils" }
 
 [features]
+# Host canary: omit the counted move tail from the encoded request.
+spawn-copy-tail-canary = []
 # `jail.rs`: a jail without `-w` is writable (`jail_defaults_to_read_only` goes red).
 jail-writable-canary = []
+# Host canary (sh-tests `output_redirects_only_add`): `>` lends a handle that overwrites.
+redirect-overwrites-canary = []
 
 [profile.release]
 overflow-checks = true

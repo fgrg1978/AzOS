@@ -20,6 +20,7 @@ pub enum Source {
     None,
     Pvh,
     Limine,
+    Efi,
     Scan,
     Madt,
     Fallback,
@@ -30,6 +31,7 @@ pub enum Source {
 pub struct Platform {
     pub start_info_pa: u64,
     pub start_info: Option<HvmStartInfo>,
+    pub efi: Option<super::efi::Extras>,
     pub memmap: [MemEntry; MAX_MEM_ENTRIES],
     pub n_memmap: usize,
     pub memmap_dropped: usize,
@@ -63,6 +65,7 @@ pub struct Platform {
 static PLATFORM: BootCell<Platform> = BootCell(UnsafeCell::new(Platform {
     start_info_pa: 0,
     start_info: None,
+    efi: None,
     memmap: [MemEntry { addr: 0, size: 0, kind: 0, reserved: 0 }; MAX_MEM_ENTRIES],
     n_memmap: 0,
     memmap_dropped: 0,
@@ -130,7 +133,8 @@ impl Platform {
     /// Ranges the PMM must not hand out, and that the trampoline must not overwrite.
     pub fn for_each_boot_span(&self, mut f: impl FnMut(u64, u64)) {
         if self.start_info_pa != 0 {
-            f(self.start_info_pa, core::mem::size_of::<HvmStartInfo>() as u64);
+            let size = if self.efi.is_some() { core::mem::size_of::<super::efi::EfiBootInfo>() } else { core::mem::size_of::<HvmStartInfo>() };
+            f(self.start_info_pa, size as u64);
         }
         if let Some(si) = self.start_info {
             if si.memmap_paddr != 0 {
@@ -163,7 +167,9 @@ impl PhysMem for BootIdentity {
     }
 }
 
-#[inline]
+/// Not inlined: a generic caller from another crate (the topology reader) would otherwise carry the instruction into whatever symbol it is
+/// inlined into, and `x86_64_simd_free_check` attributes `cpuid` by symbol.
+#[inline(never)]
 pub fn cpuid(leaf: u32, sub: u32) -> (u32, u32, u32, u32) {
     let r = core::arch::x86_64::__cpuid_count(leaf, sub);
     (r.eax, r.ebx, r.ecx, r.edx)
@@ -189,7 +195,7 @@ impl crate::firmware::power::PowerIo for HwPower {
     }
     fn write8(&mut self, pa: u64, v: u8) {
         // SAFETY: a FADT register the kernel maps 1:1 with its device windows (`firmware::power::for_each_mmio_register`).
-        unsafe { core::ptr::write_volatile(pa as usize as *mut u8, v) }
+        unsafe { azos_arch_api::mmio::write8(pa as usize, v) }
     }
     fn delay_us(&mut self, us: u64) {
         crate::timer::udelay(us)
@@ -278,11 +284,27 @@ pub unsafe fn discover(start_info_pa: usize) {
     }
 
     let from_limine = si.is_some_and(|s| s.flags & bootinfo::START_INFO_LIMINE != 0);
+    let from_efi = si.is_some_and(|s| s.flags & bootinfo::START_INFO_EFI != 0);
+    if from_efi && start_info_pa % 4096 == 0 && start_info_pa as u64 + 4096 <= IDENTITY_LIMIT {
+        // SAFETY: EFI hands over its own reserved, identity-mapped page, with the
+        // PVH header first. No other reader accesses this page during discovery.
+        let info = unsafe { &mut *(start_info_pa as *mut super::efi::EfiBootInfo) };
+        p.efi = Some(info.extras);
+        if let Some(seed) = info.seed.get(..info.seed_len as usize) {
+            crate::ext::bootseed::store(seed);
+        }
+        for byte in &mut info.seed {
+            // SAFETY: owned loader page; volatile stores wipe the consumed firmware seed.
+            unsafe { core::ptr::write_volatile(byte, 0) };
+        }
+        info.seed_len = 0;
+    }
     let rsdp = match si.map(|s| s.rsdp_paddr).filter(|&r| r != 0) {
         Some(r) => {
-            p.rsdp_source = if from_limine { Source::Limine } else { Source::Pvh };
+            p.rsdp_source = if from_efi { Source::Efi } else if from_limine { Source::Limine } else { Source::Pvh };
             Some(r)
         }
+        None if from_efi => None,
         None => acpi::find_rsdp(&mem).inspect(|_| p.rsdp_source = Source::Scan),
     };
     p.acpi_err = match rsdp {
@@ -319,8 +341,8 @@ pub unsafe fn discover(start_info_pa: usize) {
     if n != 0 {
         p.n_virtio = n;
         p.virtio_source = Source::Cmdline;
-    } else if VIRTIO_MAX != 0 && !from_limine {
-        // Limine virtio is PCI. The microvm's fixed MMIO window does not apply.
+    } else if VIRTIO_MAX != 0 && !from_limine && !from_efi {
+        // PC virtio is PCI. The microvm's fixed MMIO window does not apply.
         let second = p.madt().is_some_and(|m| m.ioapics().iter().any(|io| io.gsi_base == 24));
         let (gsi0, count) = bootinfo::microvm_virtio_layout(p.acpi_err.is_none(), second);
         p.n_virtio = count.min(VIRTIO_MAX);

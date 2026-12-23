@@ -6,6 +6,10 @@ license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
 
 [features]
+# The CPU pressure cells (psi.rs): every ready task opens and closes its own interval, so two tasks ready together count twice (sched-policy-tests `two_ready_tasks_one_stall` must FAIL). Never in a build.
+psi-some-double-count-canary = []
+# Keep old grants for the entire boot. The spaced-crash test must fail.
+driver-restart-per-boot-canary = []
 # The freezer (freeze_rule.rs): a call from a thawed row does not widen the
 # set (sched-policy-tests `a_call_widens_the_set` must FAIL). Never in a build.
 freeze-no-widen-canary = []
@@ -27,6 +31,11 @@ tp-group-not-inherited-canary = []
 tp-no-flush-canary = []
 tp-no-record-canary = []
 tp-armed-without-kconfig-canary = []
+# Predictor barrier (`barrier_decision_table`, `kernel_task_keeps_last_user`, `opt_out_keeps_held`): looks at the incoming Domain only; treats no Domain as free; a kernel task updates the held Domain; a Domain that did not opt in replaces the held one.
+barrier-next-only-canary = []
+barrier-none-free-canary = []
+barrier-kthread-updates-canary = []
+barrier-opt-out-holds-canary = []
 # Kconfig DRIVER_SWAP: the supervisor table's swap requests (`supervisor.rs`) and
 # `task_adopt_domain`, the live update's Domain join.
 driver-swap = []
@@ -52,6 +61,12 @@ death-notice-on-thread-exit-canary = []
 domain-last-member-snapshot-canary = []
 # Gate canary (sched-wake-tests `domain_death`): the exit code is read only while the Domain has a member (`exit_code`), so a binder after the last leave hears nothing.
 domain-exit-code-through-get-canary = []
+# Gate canary (trap-tests `entry_fold`): an exiting task does not fold its entries into its Domain.
+entry-fold-lost-canary = []
+# Gate canary (trap-tests `entry_fold`): an exit leaves a task's call count to the slot's next task.
+calls-kept-canary = []
+# Gate canary (trap-tests `entry_fold`): a read does not check that no fold overlapped it.
+entry-fold-no-seq-canary = []
 # Gate canary (sched-wake-tests `domain_narrow`): a Domain created beneath a narrowed one starts without its page limit (`create_child`).
 narrow-cap-not-inherited-canary = []
 # Gate canaries (sched-wake-tests `domain_tests`): a slot's generation wraps without revoking its handles;
@@ -59,6 +74,9 @@ narrow-cap-not-inherited-canary = []
 domain-wrap-no-sweep-canary = []
 domain-nest-past-walk-canary = []
 domain-orphan-root-canary = []
+# Gate canary (sched-wake-tests `domain_tests`): a handle's claim or give-back is not checked again under the lock (`claim_handle_in`), so a
+# Domain that ended in between marks or clears the one that took its slot.
+domain-claim-unlocked-canary = []
 # Gate canary: the tasks come from a cache of another type, so the ktest that a
 # reused slot keeps a Task must fail. Never in a shipped build.
 task-cross-type-canary = []
@@ -82,7 +100,7 @@ spawn-log = []
 # (`cpuid_probe.rs`). The canary makes the id register lie on the boot hart
 # and forks there, which the probe must report. Never in a real build.
 cpuid-probe = []
-cpuid-probe-canary = ["cpuid-probe"]
+cpuid-probe-canary = ["cpuid-probe", "personality-foreign"]
 # Canaries, never in a real build: a futex wake that wakes
 # nobody; a thread exit that never clears its clear-tid word; a new thread
 # that keeps its creator's thread pointer.
@@ -101,15 +119,21 @@ exec-regs-canary = []
 # is never walked at its exit. (The signal retarget canary is the runtime
 # `canary=sig-exit-drop`.)
 robust-list-canary = []
+# Host canary (sync-tests, futex_requeue_names.rs): the walk gives a PI word up when its page goes out under it, and
+# the waiter of a leader that outlives its threads sleeps for good.
+robust-pi-one-try-canary = []
 # `eevdf_core.rs` host canaries (`tests/host/sched-policy-tests`), declared so
 # the file compiles here without `unexpected_cfgs`; never enabled in a build.
 eevdf-weight-canary = []
 eevdf-eligible-canary = []
 eevdf-fifo-canary = []
+fair-wake-preempt-canary = []
 # `tid_scan.rs`: a TID match is not confirmed after the acquire fence; the host test `a_reallocated_slot_never_matches` must go red.
 tid-noconfirm-canary = []
-# `Task::exchange_tid` leaves both TIDs where they were; `exec_exchanges_the_two_tids` (sched-wake-tests) must go red.
-tid-exchange-canary = []
+# The exec hand-over drops the stops asked of the process; `stop_follows_exec` (sched-wake-tests) must go red.
+exec-stop-dropped-canary = []
+# `group_table.rs`: a slot's entry is trusted without its leader; `stale_slot_finds_no_group` (sched-wake-tests) must go red.
+group-entry-unchecked-canary = []
 # `eevdf_tree.rs` host canary: a node's least `v` is never recomputed once linked.
 eevdf-tree-canary = []
 # The removal releases `queued` before unlinking the node: ktest `fair_unlink_keeps_the_claim`.
@@ -147,6 +171,15 @@ qos-rt-slack-canary = ["azos_sched_core/qos-rt-slack-canary"]
 # Host test `a_reservation_the_row_holds_is_refused_and_leaves_one_record`
 # (tests/host/sched-policy-tests) must go red.
 rt-envelope-canary = []
+# Gate canary, never in a real build: `FreePool::give` does not set the freed
+# slot's bit. Host test `a_freed_slot_is_reused` must go red.
+slot-bitmap-stale-canary = []
+# Gate canary, never in a real build: `BoundBand` never debits the CPU a slot
+# leaves. Host test `leaving_the_band_uncounts` must go red.
+bound-band-drift-canary = []
+# Gate canary, never in a real build: `hart_set::has` holds 32 harts. Host test
+# `cpu_past_31_stays_parked` must go red.
+park-mask32-canary = []
 # Gate canary, never in a real build: `rt_core::first_fit_by` cuts the CPU mask
 # to 32 bits. Host test `a_reservation_lands_on_cpu_40` must go red.
 rt-mask32-canary = ["azos_sched_core/rt-mask32-canary"]
@@ -191,9 +224,15 @@ elf-mixed-page-canary = ["azos_image/elf-mixed-page-canary"]
 elf-machine-canary = ["azos_image/elf-machine-canary"]
 elf-entry-align-canary = ["azos_image/elf-entry-align-canary"]
 elf-page-copy-canary = ["azos_image/elf-page-copy-canary"]
+aslr-fixed-seed-canary = ["azos_image/aslr-fixed-seed-canary"]
+vdso-fixed-canary = ["azos_abi/vdso-fixed-canary"]
+# `aslr-no-seed-smoke`: the boot generator never seeds, so every native image stays at its link address.
+aslr-no-seed-smoke = []
 # `elf_bounds::fill_runs` (the streamed fill): the canary fills every `PT_LOAD`
 # header's file bytes, including a segment the walk skipped for `p_memsz == 0`.
 elf-fill-canary = ["azos_image/elf-fill-canary"]
+# The loader finds no RELRO range, so nothing is sealed (abitest's `relro:` checks).
+relro-writable-canary = ["azos_image/relro-writable-canary"]
 # The IPC fast path's claim trusts its `context_saving` read from before its
 # CAS (`task::sched_word::fast_claim`): host row "sched: fast claim stale
 # save canary (host)" must fail.
@@ -207,9 +246,9 @@ tid-stamp-canary = []
 tid-reuse-gen-canary = []
 donation-stale-slot-canary = []
 rodata-exec-canary = []
-# An exec from a thread that is not the leader drops the
-# leader's pending signals instead of handing them to the exec'ing thread
-# (signal_state::hand_over). Gate rows: LXHELLO's `exec-sig:` checks.
+# An exec from a thread that is not the leader drops the thread's mask and the
+# signals sent to it alone, instead of giving them to the leader that runs the
+# image (signal_state::carry). Gate rows: LXHELLO's `exec-sig:` checks.
 exec-sig-handover-canary = []
 # One sender cell serves every signal of a slot, overwritten by each post, so a
 # pending signal is taken with the sender of the latest post of any signal
@@ -240,8 +279,8 @@ percpu-hazard-canary = []
 # Gate canary, never in a real build: an exec from a
 # process with threads leaves the other threads running across it.
 exec-no-dethread-canary = []
-# ... and one where a thread that is not the leader is refused its exec, as
-# before the PID hand-over (`scheduler::exec_take_over`).
+# ... and one where a thread that is not the leader is refused its exec
+# (`scheduler::exec_enter`).
 exec-no-pid-swap-canary = []
 # Gate canary: a native thread's argument is not written into its
 # third argument register (aarch64 then reads 0).
@@ -275,8 +314,8 @@ threads-private-table-canary = []
 # Canary: a Linux task's filter word never carries the Linux bit, so
 # its Linux numbers are read against the native table. The gate's `linux:` rows
 # must fail with it. Never in a real build.
-# Kconfig PERSONALITY_LINUX: the Linux rows can be spawned and their robust list walked.
-personality-linux = ["dep:azos_linux_abi", "personality-state", "azos_mm/sealed"]
+# Kconfig PERSONALITY_LINUX: the Linux rows can be spawned and their robust list walked, through the points `linux_hooks` takes.
+personality-linux = ["personality-state", "azos_mm/sealed", "azos_mm/personality-linux"]
 # A personality that keeps state per task is built (with personality-linux):
 # each task slot carries one word for it (`task::PersonalityState`), which the
 # scheduler stores and never reads. Off, the slot has none.
@@ -296,10 +335,14 @@ sysimage = ["azos_mm/sealed"]
 hosted-refusal-native-word-canary = []
 # Kconfig PERSONALITY_FOREIGN: `src/foreign.rs`, the per-thread foreign entry, the
 # pending reflect and resume, and the ring-3 runtime's mapping.
-personality-foreign = []
+personality-foreign = ["azos_mm/personality-foreign"]
+# azos_syscall's canaries of the same names: the wait by task id and the child's Domain handle
+# reach `take_exit_note_for` and `exit_note_domain` with neither personality built.
+wait-by-tid-canary = []
+domain-child-cap-canary = []
 linux-abi-tag-canary = []
 # Canary: a Linux task's riscv64 FP file and aarch64
-# TPIDR_EL0 are not switched with it. The FP and BusyBox fork rows must fail.
+# TPIDR_EL0 are not switched with it. The FP rows must fail.
 linux-abi-fp-canary = []
 # Canary: aarch64 TPIDR_EL0 is kept per task only for a Linux task, the old
 # rule (fp::switch_thread_pointer). ktests `native_tasks_keep_tpidr_el0` and
@@ -325,10 +368,12 @@ orphan-reparent-canary = []
 # (`row_gate::row_claim_for_fork`). The host row and the Linux fork row go red.
 # Never in a real build.
 fork-row-instance-canary = []
+# Host canary: a failed end counts as a success (`row_gate::row_end`). Never in a real build.
+row-failure-done-canary = []
 # Canary: an exec leaves a task pinned to hart 0 (`row_gate::exec_pin`). Never in a real build.
 exec-pin-kept-canary = []
 # Canary: `DOMAIN_SUBREAPER` / `PR_SET_CHILD_SUBREAPER` never set
-# the mark. The shell's orphan rows must fail with it. Never in a real build.
+# the mark. `lxhello`'s orphan line must fail with it. Never in a real build.
 subreaper-mark-canary = []
 # Canary: the exit notice taken by a Domain's key is any notice of the parent
 # (`exit_note::take_of_domain`). sched-wake-tests' row goes red. Never in a real build.
@@ -410,6 +455,9 @@ rt-exempt-canary = []
 # returns zeros from code that does not exist -- which already invalidated
 # two measurements.
 ipc-census = []
+# Gate-only timer audit and a canary that skips the bitmap's slot bound.
+ring-claim-audit-probe = []
+ring-claim-audit-overflow-canary = ["ring-claim-audit-probe"]
 # Per-phase instruction census of a yield that switches
 # (`swcensus.rs`). Measurement only; nothing without it.
 switch-census = []
@@ -486,9 +534,6 @@ azos_decision = { workspace = true }
 azos_trace = { workspace = true }
 # The image loader's facts and initial stack (native and Linux images).
 azos_image = { workspace = true }
-# The Linux personality's numbers and layouts (pure, no state), with Kconfig
-# PERSONALITY_LINUX only.
-azos_linux_abi = { workspace = true, optional = true }
 azos_drv_base = { workspace = true }
 # The clock, the kernel log (no console named: `azos_records::log`) and the
 # WCET points `#[wcet]` expands to.

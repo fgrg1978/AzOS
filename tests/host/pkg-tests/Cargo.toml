@@ -16,6 +16,10 @@ description = "Host-side tests for signed application packages (crates/core/pkg)
 #   cargo test --offline --features pkg-import-canary
 #   cargo test --offline --features pkg-receive-canary
 #   cargo test --offline --features pkg-auditor-ceiling-canary   (with AUDIT on)
+#   cargo test --offline --features pkg-filler-canary
+#   cargo test --offline --features pkg-row-any-image-canary
+#   cargo test --offline --features pkg-manifest-floor-canary
+#   cargo test --offline --features pkg-fill-ceiling-canary
 #   cargo test --offline --features pkg-epoch-canary
 #   cargo test --offline --features pkg-trial-canary
 #   cargo test --offline --features pkg-parse-bounds-canary
@@ -33,16 +37,30 @@ description = "Host-side tests for signed application packages (crates/core/pkg)
 #   cargo test --offline --features update-canary-hash
 
 [features]
+# Signed topology parser features selected from the kernel build (mk/images.mk).
+cap-refusal-canary = ["azos_topology/cap-refusal-canary"]
+profile-actuation = ["azos_topology/profile-actuation"]
+foreign-drivers-lx = ["azos_topology/foreign-drivers-lx"]
+effect-leases = ["azos_topology/effect-leases"]
+effect-freshness = ["azos_topology/effect-freshness"]
+energy = ["azos_topology/energy"]
 version-newer-served-canary = ["azos_abi/version-newer-served-canary"]
-default = ["dev-key"]
+default = ["dev-key", "builtin-images"]
+builtin-images = ["azos_topology/builtin-images"]
 dev-key = ["azos_topology/dev-key"]
 pkg-verify-skip-canary = ["azos_pkg/pkg-verify-skip-canary"]
 pkg-rows-reason-canary = ["azos_pkg/pkg-rows-reason-canary"]
+pkg-fill-ceiling-canary = ["azos_pkg/pkg-fill-ceiling-canary"]
 pkg-signer-canary = ["azos_pkg/pkg-signer-canary"]
 pkg-image-canary = ["azos_pkg/pkg-image-canary"]
 pkg-import-canary = ["azos_pkg/pkg-import-canary"]
 pkg-receive-canary = ["azos_pkg/pkg-receive-canary"]
 pkg-auditor-ceiling-canary = ["azos_pkg/pkg-auditor-ceiling-canary"]
+pkg-required-row-canary = ["azos_pkg/pkg-required-row-canary"]
+pkg-filler-canary = ["azos_pkg/pkg-filler-canary"]
+pkg-row-any-image-canary = ["azos_pkg/pkg-row-any-image-canary"]
+pkg-long-name-any-minor-canary = ["azos_pkg/pkg-long-name-any-minor-canary"]
+pkg-manifest-floor-canary = ["azos_pkg/pkg-manifest-floor-canary"]
 pkg-epoch-canary = ["azos_pkg/pkg-epoch-canary"]
 pkg-trial-canary = ["azos_pkg/pkg-trial-canary"]
 pkg-parse-bounds-canary = ["azos_pkg/pkg-parse-bounds-canary"]
@@ -73,14 +91,21 @@ pkg-supersede-canary = ["azos_packages/pkg-supersede-canary"]
 pkg-park-canary = []
 # The installer's store (`pkgd/src/stage.rs`, included) asks no envelope: any caller stages.
 pkg-stage-gate-canary = []
+# Mirrors pkgd's (the pulled-in stage.rs): `wide_handles_stage_an_update` goes red.
+pkg-handle-narrow-canary = []
 # A refusal whose journal record failed is answered as a plain refusal.
 pkg-unrecorded-canary = ["azos_packages/pkg-unrecorded-canary"]
+pkg-listing-end-canary = ["azos_packages/pkg-listing-end-canary"]
+pkg-staged-unread-canary = ["azos_packages/pkg-staged-unread-canary"]
+pkg-unread-stays-canary = ["azos_packages/pkg-unread-stays-canary"]
+pkg-apply-unread-canary = []
+pkg-reinstate-silent-canary = []
 # The topology is verified against no device and no floor.
 pkg-topology-context-canary = ["azos_packages/pkg-topology-context-canary"]
-# The drivetrain exists: a motor grant parses and the rules refuse it.
-profile-actuation = ["azos_topology/profile-actuation"]
 # Pulled in by #[path] from crates/fs/src/azvol/group.rs.
 azvol-abort-igen-canary = []
+# Pulled in by #[path] from crates/fs/src/azvol/snap.rs.
+azvol-swap-snapshot-canary = []
 
 [dependencies]
 azos_pkg = { path = "../../../crates/core/pkg" }
@@ -111,7 +136,7 @@ ed25519-dalek = { version = "2", default-features = false }
 unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(kani)',
     'cfg(loom)',
-    'cfg(feature, values("compmgr-args-canary", "compmgr-lazy-nowake-canary", "compmgr-lazy-final-canary", "compmgr-lazy-eager-canary"))',
+    'cfg(feature, values("compmgr-args-canary", "compmgr-lazy-nowake-canary", "compmgr-lazy-final-canary", "compmgr-lazy-eager-canary", "compmgr-mask32-canary", "compmgr-pending-hard-canary", "compmgr-poll-canary"))',
 ] }
 
 [profile.release]

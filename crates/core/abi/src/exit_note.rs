@@ -9,7 +9,7 @@
 //! bits 16..27  detail  Stopped: the reason's tag; Faulted: FaultKind;
 //!                      Breach: BreachKind; Limit: LimitKind
 //! bits  0..16  code    Exited: the exit code; Stopped: the reason;
-//!                      Breach: the refused number
+//!                      Breach: the refused number; Faulted: zero
 //! ```
 //!
 //! `Exited(0)` is the word 0, so every reader that takes 0 for success stays
@@ -27,17 +27,56 @@ use crate::ushell::StopReason;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[non_exhaustive]
 pub enum FaultKind {
-    /// An access no mapping allows.
-    Segv = 1,
+    /// An access the task is not permitted to make.
+    Access = 1,
     /// An undefined or privileged instruction.
-    Ill = 2,
-    /// A breakpoint with no debugger.
-    Trap = 3,
+    Instruction = 2,
+    /// An unhandled debug exception (breakpoint or single-step).
+    Debug = 3,
     /// A misaligned program counter, stack pointer or access.
-    Align = 4,
+    Alignment = 4,
     /// The kernel failed while serving the task and contained it there.
     Kernel = 5,
 }
+
+/// Class of the raw fault detail, including kinds this ABI does not name yet.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FaultClass {
+    /// 1..=63: the task's own instruction stream or access.
+    Program,
+    /// 64..=127: a control-flow or data-integrity check the hardware enforces.
+    Integrity,
+    /// 128..=191: a hardware error not caused by the task.
+    Hardware,
+    /// 0 and 192..=255: never emitted.
+    Reserved,
+}
+
+/// Read the class from the detail byte of a Faulted word, even if it decodes
+/// as [`ExitNote::Other`]. Zero and 192..=255 must not be emitted as faults.
+pub const fn fault_class(detail: u8) -> FaultClass {
+    match detail {
+        1..=63 => FaultClass::Program,
+        64..=127 => FaultClass::Integrity,
+        128..=191 => FaultClass::Hardware,
+        _ => FaultClass::Reserved,
+    }
+}
+
+// Reserved details, not yet FaultKind variants. Typed fault emission cannot
+// name them until the corresponding fault paths are implemented.
+/// Arithmetic exception.
+pub const FAULT_KIND_ARITHMETIC: u8 = 6;
+/// Indirect branch to a non-landing-pad.
+pub const FAULT_KIND_LANDING_PAD: u8 = 64;
+/// Shadow-stack mismatch.
+pub const FAULT_KIND_SHADOW_STACK: u8 = 65;
+/// Pointer authentication failure.
+pub const FAULT_KIND_POINTER_AUTH: u8 = 66;
+/// Memory tag check failure.
+pub const FAULT_KIND_TAG_CHECK: u8 = 67;
+/// Uncorrectable hardware error.
+pub const FAULT_KIND_HARDWARE_ERROR: u8 = 128;
 
 /// What a breach broke: the image's profile did not list it.
 #[repr(u8)]
@@ -89,6 +128,10 @@ pub enum ExitNote {
     /// A note this ABI does not name: the word, kept whole.
     Other(u32),
 }
+
+/// The `SYS_EXIT` code of a program that cannot read its startup block and so
+/// does not run. Above the codes a program returns; its low byte is 122.
+pub const EXIT_STARTUP_REFUSED: u16 = 0x017a;
 
 const KIND_SHIFT: u32 = 28;
 const FORCED: u32 = 1 << 27;
@@ -149,10 +192,10 @@ impl ExitNote {
                 None => None,
             },
             2 if !forced && low == 0 => match detail {
-                1 => Some(Self::Faulted(FaultKind::Segv)),
-                2 => Some(Self::Faulted(FaultKind::Ill)),
-                3 => Some(Self::Faulted(FaultKind::Trap)),
-                4 => Some(Self::Faulted(FaultKind::Align)),
+                1 => Some(Self::Faulted(FaultKind::Access)),
+                2 => Some(Self::Faulted(FaultKind::Instruction)),
+                3 => Some(Self::Faulted(FaultKind::Debug)),
+                4 => Some(Self::Faulted(FaultKind::Alignment)),
                 5 => Some(Self::Faulted(FaultKind::Kernel)),
                 _ => None,
             },
@@ -187,14 +230,14 @@ impl ExitNote {
 /// those paths carry.
 pub mod code {
     use super::{ExitNote, FaultKind, LimitKind};
-    /// [`FaultKind::Segv`].
-    pub const FAULT_SEGV: i32 = ExitNote::Faulted(FaultKind::Segv).code();
-    /// [`FaultKind::Ill`].
-    pub const FAULT_ILL: i32 = ExitNote::Faulted(FaultKind::Ill).code();
-    /// [`FaultKind::Trap`].
-    pub const FAULT_TRAP: i32 = ExitNote::Faulted(FaultKind::Trap).code();
-    /// [`FaultKind::Align`].
-    pub const FAULT_ALIGN: i32 = ExitNote::Faulted(FaultKind::Align).code();
+    /// [`FaultKind::Access`].
+    pub const FAULT_ACCESS: i32 = ExitNote::Faulted(FaultKind::Access).code();
+    /// [`FaultKind::Instruction`].
+    pub const FAULT_INSTRUCTION: i32 = ExitNote::Faulted(FaultKind::Instruction).code();
+    /// [`FaultKind::Debug`].
+    pub const FAULT_DEBUG: i32 = ExitNote::Faulted(FaultKind::Debug).code();
+    /// [`FaultKind::Alignment`].
+    pub const FAULT_ALIGNMENT: i32 = ExitNote::Faulted(FaultKind::Alignment).code();
     /// [`FaultKind::Kernel`].
     pub const FAULT_KERNEL: i32 = ExitNote::Faulted(FaultKind::Kernel).code();
     /// [`LimitKind::Pages`].

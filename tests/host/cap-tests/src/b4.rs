@@ -53,7 +53,7 @@ fn a_declassify_warrant_is_consumed_on_use_and_recorded() {
     let r = declassified_since(before);
     assert_eq!(r.len(), 1, "one use, one record");
     assert_eq!((r[0].verdict, r[0].subject), (azos_decision::Verdict::Admit as u8, 77), "the table's domain");
-    assert_eq!(r[0].n, [from as u64, LABEL_SERVICE as u64, h.0 as u64], "from, to, the warrant");
+    assert_eq!(r[0].n, [from as u64, LABEL_SERVICE as u64, h.to_wire()], "from, to, the warrant");
 
     assert_eq!(t.take_declassify(h, from), None, "spent: a second message gets nothing");
     assert_eq!(declassified_since(before).len(), 1, "a refused take writes no admit record");
@@ -103,7 +103,7 @@ fn only_the_capability_that_carries_a_warrant_spends_it() {
             Warrant { caveats: cav(&[(caveat::QUOTA, 3)]), ..Warrant::ROOT })
         .expect("a slot");
     assert_eq!(t.take_declassify(quota, LABEL_AGENT), None, "a quota is not a declassification");
-    assert_eq!(t.take_declassify(CapHandle((h.0 & !0x1ff) | 40), LABEL_AGENT), None, "an empty slot");
+    assert_eq!(t.take_declassify(CapHandle::from_wire(((h.to_word() & !0x1ff) | 40) as u64).unwrap_or(azos_abi::cap::CAP_NULL), LABEL_AGENT), None, "an empty slot");
     assert_eq!(t.take_declassify(h, LABEL_AGENT), Some(LABEL_AGENT), "the warrant itself was untouched");
 }
 

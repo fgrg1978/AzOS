@@ -6,29 +6,45 @@ use azos_abi::cap::{ty, CapHandle, CapPerms};
 use azos_abi::error::Status;
 use azos_abi::ushell::{stop_args_ok, StopReason, KILL_FORCE, KILL_SUBTREE};
 use azos_abi::invoke::{
-    CLASS_ADMIN, CLASS_CTL, DOMAIN_INFO, DOMAIN_WAIT, DOMAIN_INFO_F_SECURITY_BOUNDARY, DOMAIN_NARROW, DOMAIN_NARROW_NO_ENDPOINTS,
-    DOMAIN_NARROW_NO_PORTS,
+    CLASS_ADMIN, CLASS_CTL, DOMAIN_INFO, DOMAIN_LABEL, DOMAIN_WAIT, DOMAIN_INFO_F_SECURITY_BOUNDARY, DOMAIN_NARROW, DOMAIN_NARROW_NO_ENDPOINTS,
+    DOMAIN_NARROW_NO_PORTS, DOMAIN_TRIM, TRIM_WAIT_MS_MAX,
 };
 use azos_caps::cap::{targets, Cap, CapError};
 use azos_sched::domain::{self, Key};
 
 use crate::invoke::{class_op, errno_cap, Call};
 
-/// One relationship handle, so `DOMAIN_CHILD_CAP` mints none after. Canary `spawn-mint-unclaimed-canary`: the Domain is left unmarked.
-pub(crate) fn mint(me: u32, child: u32) -> Option<CapHandle> {
+/// What a parent holds over a child's Domain unless its spawn asked to lend the handle ([`handed`]).
+const HANDED: CapPerms = CapPerms::RW;
+
+/// The rights of the handle a spawn gives its caller. One that may be lent (`SPAWN_F_DOMAIN_LEND`) names a child of the
+/// caller's own row, or one whose launch row says `transfer`: a child may hold a stronger row than its parent.
+pub(crate) fn handed(lend: bool, own_row: Option<usize>, child_row: Option<usize>, launch_lends: impl FnOnce() -> bool) -> Result<CapPerms, Status> {
+    if !lend {
+        return Ok(HANDED);
+    }
+    if (own_row.is_some() && own_row == child_row) || launch_lends() { Ok(CapPerms::RW_DELEGATE) } else { Err(Status::Denied) }
+}
+
+/// One relationship handle, so `DOMAIN_CHILD_CAP` mints none after. A refused grant gives its claim back.
+/// Canary `spawn-mint-unclaimed-canary`: the Domain is left unmarked.
+/// Canary `spawn-mint-claim-kept-canary`: a refused grant keeps the claim.
+pub(crate) fn mint(me: u32, child: u32, rights: CapPerms) -> Option<CapHandle> {
     let key = azos_sched::idx_for_tid(child).map_or(domain::NONE, azos_sched::task_domain);
     if key == domain::NONE {
         return None;
     }
-    if !cfg!(feature = "spawn-mint-unclaimed-canary") {
-        let _ = domain::claim_handle(key);
+    let claimed = !cfg!(feature = "spawn-mint-unclaimed-canary") && domain::claim_handle(key);
+    let granted = azos_caps::cap_store::grant::<targets::Domain>(me, rights, key);
+    if granted.is_none() && claimed && !cfg!(feature = "spawn-mint-claim-kept-canary") {
+        domain::unclaim_handle(key);
     }
-    azos_caps::cap_store::grant::<targets::Domain>(me, CapPerms::RW, key).map(|c| c.raw())
+    granted.map(|c| c.raw())
 }
 
 /// Refusal is the errno of a typed denial.
-pub(crate) fn resolve(tid: u32, raw: u32, need: CapPerms, op: u16) -> Result<Key, i64> {
-    let cap: Cap<targets::Domain> = Cap::from_raw(CapHandle::from_raw(raw));
+pub(crate) fn resolve(tid: u32, raw: azos_abi::cap::HandleWord, need: CapPerms, op: u16) -> Result<Key, i64> {
+    let cap: Cap<targets::Domain> = Cap::from_raw(CapHandle::from_word(raw).unwrap_or(azos_abi::cap::CAP_NULL));
     let r = azos_caps::cap_store::read_table(tid, |t| t.get_op(cap, need, op)).unwrap_or(Err(CapError::Stale));
     // Canary `domain-cap-no-gen-check-canary`: the handle names its slot, whoever holds it now.
     #[cfg(feature = "domain-cap-no-gen-check-canary")]
@@ -43,13 +59,13 @@ pub(crate) fn resolve(tid: u32, raw: u32, need: CapPerms, op: u16) -> Result<Key
 }
 
 /// The stored key, including after the Domain ended, so a reused slot is not this one.
-fn resolve_end(tid: u32, raw: u64, need: CapPerms, op: u16) -> Result<Key, i64> {
-    let r = match u32::try_from(raw) {
-        Ok(raw) => {
-            let cap: Cap<targets::Domain> = Cap::from_raw(CapHandle::from_raw(raw));
+pub(crate) fn resolve_end(tid: u32, raw: u64, need: CapPerms, op: u16) -> Result<Key, i64> {
+    let r = match crate::caps::open_handle(tid, raw).ok() {
+        Some(h) => {
+            let cap: Cap<targets::Domain> = Cap::from_raw(h);
             azos_caps::cap_store::read_table(tid, |t| t.get_op(cap, need, op)).unwrap_or(Err(CapError::Stale))
         }
-        Err(_) => Err(CapError::Stale),
+        None => Err(CapError::Stale),
     };
     r.map_err(|e| {
         crate::handlers::note_typed_denial_for(tid, ty::DOMAIN, e);
@@ -66,7 +82,7 @@ pub(crate) fn wait(c: &mut Call) -> i64 {
     if c.w[1..4].iter().any(|&x| x != 0) {
         return Status::Invalid.to_syscall_ret();
     }
-    let key = match resolve_end(c.tid, u64::from(c.handle), CapPerms::READ, c.op) {
+    let key = match resolve_end(c.tid, c.word, CapPerms::READ, c.op) {
         Ok(k) => k,
         Err(e) => return e,
     };
@@ -102,7 +118,7 @@ pub(crate) fn give_up(tid: u32, w0: u64) -> i64 {
 
 /// A native program has no child a spawn did not hand a handle for. Canary `child-cap-any-caller-canary`: every caller does.
 /// Canary `child-cap-linux-only-canary`: the foreign entry is not asked.
-#[cfg(any(feature = "personality-linux", feature = "domain-child-cap-canary"))]
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign", feature = "domain-child-cap-canary"))]
 fn hosts_foreign_children() -> bool {
     #[cfg(feature = "personality-foreign")]
     if !cfg!(feature = "child-cap-linux-only-canary") && azos_sched::foreign::current_entry() != 0 {
@@ -115,7 +131,7 @@ fn hosts_foreign_children() -> bool {
 /// Canary `child-cap-ancestry-canary`: any ancestor within the bound mints.
 /// Canary `child-cap-remint-canary`: the mark is not asked.
 /// Canary `child-cap-live-only-canary`: an ended child gets none.
-#[cfg(any(feature = "personality-linux", feature = "domain-child-cap-canary"))]
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign", feature = "domain-child-cap-canary"))]
 pub(crate) fn child_cap(me: u32, tid: u64) -> i64 {
     if !hosts_foreign_children() {
         return Status::Invalid.to_syscall_ret();
@@ -129,8 +145,8 @@ pub(crate) fn child_cap(me: u32, tid: u64) -> i64 {
         }
         // A child that ended and is not reaped: the handle names its Domain for the wait.
         let Some(key) = azos_sched::exit_note_domain(azos_sched::current_proc_tid(), tid) else { return esrch };
-        return match azos_caps::cap_store::grant::<targets::Domain>(me, CapPerms::RW, key) {
-            Some(h) => i64::from(h.raw().as_raw()),
+        return match azos_caps::cap_store::grant::<targets::Domain>(me, HANDED, key) {
+            Some(h) => crate::caps::seal_ret(me, h.raw()),
             None => Status::TableFull.to_syscall_ret(),
         };
     };
@@ -145,8 +161,8 @@ pub(crate) fn child_cap(me: u32, tid: u64) -> i64 {
     if !domain::claim_handle(theirs) && !cfg!(feature = "child-cap-remint-canary") {
         return Status::Denied.to_syscall_ret();
     }
-    match azos_caps::cap_store::grant::<targets::Domain>(me, CapPerms::RW, theirs) {
-        Some(c) => i64::from(c.raw().as_raw()),
+    match azos_caps::cap_store::grant::<targets::Domain>(me, HANDED, theirs) {
+        Some(c) => crate::caps::seal_ret(me, c.raw()),
         None => {
             domain::unclaim_handle(theirs);
             Status::TableFull.to_syscall_ret()
@@ -160,9 +176,9 @@ pub(crate) fn resolve_alert(tid: u32, handle: u64) -> Result<Key, i64> {
     if cfg!(feature = "alert-needs-domain-cap-canary") && !azos_limits::DOMAIN_CAP {
         return Err(Status::Unsupported.to_syscall_ret());
     }
-    let Ok(raw) = u32::try_from(handle) else { return Err(Status::CapStale.to_syscall_ret()) };
+    let handle = crate::caps::open_handle(tid, handle)?;
     let need = if cfg!(feature = "alert-any-domain-canary") { CapPerms::NONE } else { CapPerms::WRITE };
-    let key = resolve(tid, raw, need, class_op(ty::DOMAIN, CLASS_CTL))?;
+    let key = resolve(tid, handle.to_word(), need, class_op(ty::DOMAIN, CLASS_CTL))?;
     if azos_sched::idx_for_tid(tid).map(azos_sched::task_domain) == Some(key) {
         return Err(Status::Invalid.to_syscall_ret());
     }
@@ -184,7 +200,10 @@ pub fn sys_stop(handle: u64, how: u64, reason: u64, flags: u64, a4: u64) -> i64 
     let reason = if cfg!(feature = "stop-reason-unrecorded-canary") { StopReason::OPERATOR } else { reason };
     match azos_sched::scheduler::domain_stop(key, flags & KILL_SUBTREE != 0, how == KILL_FORCE, reason) {
         0 => Status::NoTask.to_syscall_ret(),
-        n => n as i64,
+        n => {
+            crate::victim_cap::note_if_service(me);
+            n as i64
+        }
     }
 }
 
@@ -199,9 +218,28 @@ pub(crate) fn close(raw: CapHandle) -> i64 {
 }
 
 
+/// Ended or not: a parent asks after a short child is gone and its slot taken. Read under the lock of the table that
+/// holds the handle, which the sweep of a wrapped slot needs, so the answer is never the next Domain's.
+fn label(c: &mut Call) -> i64 {
+    let cap: Cap<targets::Domain> = Cap::from_raw(CapHandle::from_word(c.handle).unwrap_or(azos_abi::cap::CAP_NULL));
+    match azos_caps::cap_store::with_table(c.tid, |t| t.get_op(cap, CapPerms::READ, c.op).map(domain::label)).unwrap_or(Err(CapError::Stale)) {
+        Ok(l) => {
+            c.rep[0] = l;
+            c.nrep = 1;
+            0
+        }
+        Err(e) => {
+            crate::handlers::note_typed_denial_for(c.tid, ty::DOMAIN, e);
+            errno_cap(e)
+        }
+    }
+}
+
 pub(crate) fn domain_op(c: &mut Call) -> i64 {
-    if c.op == DOMAIN_WAIT {
-        return wait(c);
+    match c.op {
+        DOMAIN_WAIT => return wait(c),
+        DOMAIN_LABEL => return label(c),
+        _ => {}
     }
     if !azos_limits::DOMAIN_CAP {
         return Status::Unsupported.to_syscall_ret();
@@ -209,6 +247,8 @@ pub(crate) fn domain_op(c: &mut Call) -> i64 {
     let need = match c.op {
         DOMAIN_INFO => CapPerms::READ,
         DOMAIN_NARROW => CapPerms::WRITE,
+        DOMAIN_TRIM if cfg!(feature = "trim-needs-read-canary") => CapPerms::READ,
+        DOMAIN_TRIM => CapPerms::WRITE,
         _ => return crate::invoke::UNKNOWN_OP,
     };
     let key = match resolve(c.tid, c.handle, need, c.op) {
@@ -218,12 +258,15 @@ pub(crate) fn domain_op(c: &mut Call) -> i64 {
     if c.op == DOMAIN_NARROW {
         return narrow(key, c.w);
     }
+    if c.op == DOMAIN_TRIM {
+        return trim(c.tid, key, c.w);
+    }
     let Some(i) = domain::info(key) else { return Status::CapStale.to_syscall_ret() };
     let (used, limit) = domain::used_limit(key);
     let flags = if i.security_boundary { DOMAIN_INFO_F_SECURITY_BOUNDARY } else { 0 };
     c.rep[..4].copy_from_slice(&[
         u64::from(i.live) | u64::from(i.depth) << 32,
-        u64::from(used) | u64::from(limit) << 32,
+        pages_word(used, limit),
         flags | u64::from(i.partition_id) << 32,
         u64::from(i.owner_root),
     ]);
@@ -231,6 +274,60 @@ pub(crate) fn domain_op(c: &mut Call) -> i64 {
     0
 }
 
+/// `DOMAIN_INFO` on `DOMAIN_SELF`: the caller's own members, pages and limit, in every build. The other fields
+/// tell what is above it, and are 0.
+pub(crate) fn own_info(c: &mut Call) -> i64 {
+    let own = azos_sched::scheduler::current_domain().and_then(|k| Some((domain::info(k)?, domain::used_limit(k))));
+    let Some((i, (used, limit))) = own else { return Status::CapStale.to_syscall_ret() };
+    c.rep[..4].copy_from_slice(&[u64::from(i.live), pages_word(used, limit), 0, 0]);
+    c.nrep = 4;
+    0
+}
+
+fn pages_word(used: u32, limit: u32) -> u64 {
+    u64::from(used) | u64::from(limit) << 32
+}
+
+/// [`DOMAIN_TRIM`]: one `PORT_EVENT_TRIM` on the Port the Domain told its pressure to, or the status that says nobody was asked.
+/// A request is recorded either way (`trim-request`).
+/// Canary `trim-no-clamp-canary`: the pages asked for are not held to what the Domain has charged.
+/// Canary `trim-no-listener-ok-canary`: a Domain with no Port is answered 0.
+/// Canary `trim-unused-word-canary`: `w2` and `w3` pass.
+/// Canary `trim-needs-read-canary`: `READ` is enough.
+fn trim(tid: u32, key: Key, w: [u64; azos_abi::ipc_msg::MSG_WORDS_MAX]) -> i64 {
+    use azos_decision::{Rule, Verdict};
+    use azos_ipc::port::{self, PortEvent, PortPost};
+    let (Ok(pages), wait) = (u32::try_from(w[0]), w[1]) else { return Status::Invalid.to_syscall_ret() };
+    let words_ok = w[2] | w[3] == 0 || cfg!(feature = "trim-unused-word-canary");
+    if pages == 0 || wait == 0 || wait > TRIM_WAIT_MS_MAX || !words_ok {
+        return Status::Invalid.to_syscall_ret();
+    }
+    let Some(_) = domain::info(key) else { return Status::CapStale.to_syscall_ret() };
+    let pages = if cfg!(feature = "trim-no-clamp-canary") { pages } else { pages.min(domain::used_limit(key).0.max(1)) };
+    let refusal = match domain::pressure_port(key) {
+        None => Some(Status::NotFound),
+        Some(bind) => {
+            let event = PortEvent { key: bind.key, source_type: azos_abi::syscall_nr::PORT_EVENT_TRIM, source_id: u64::from(pages), code: wait as u16, cpu: 0 };
+            match port::port_post_event_bound(bind.port, bind.epoch, event) {
+                PortPost::Queued => None,
+                PortPost::Full => Some(Status::Again),
+                PortPost::Gone => {
+                    domain::clear_pressure_port(key, |now| *now == bind);
+                    Some(Status::NotFound)
+                }
+            }
+        }
+    };
+    let verdict = if refusal.is_none() { Verdict::Admit } else { Verdict::Deny };
+    let outcome = refusal.map_or(0, |e| e as u64);
+    azos_decision::record_keyed(Rule::TrimRequest, verdict, key, crate::handlers::durable_bucket(tid), [u64::from(pages), wait, outcome]);
+    crate::victim_cap::note_if_service(tid);
+    match refusal {
+        Some(Status::NotFound) if cfg!(feature = "trim-no-listener-ok-canary") => 0,
+        Some(e) => e.to_syscall_ret(),
+        None => 0,
+    }
+}
 
 fn narrow(key: Key, w: [u64; azos_abi::ipc_msg::MSG_WORDS_MAX]) -> i64 {
     use domain::{Narrow, NarrowError};

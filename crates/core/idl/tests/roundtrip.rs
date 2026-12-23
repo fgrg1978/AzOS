@@ -28,7 +28,7 @@ pub trait Calc {
 #[derive(Default)]
 struct CalcImpl {
     calls: u32,
-    seen_motor: Option<u32>,
+    seen_motor: Option<azos_abi::cap::HandleWord>,
 }
 
 impl Calc for CalcImpl {
@@ -89,6 +89,19 @@ fn round_trip_every_shape() {
     assert_eq!(lb.calls.get(), 8);
 }
 
+/// A generated call declares the capabilities its method returns, and no other call declares any.
+#[test]
+fn client_declares_reply_caps() {
+    let lb = Loopback::new();
+    let mut c = CalcClient::new(&lb);
+    let _ = c.add(1, 2);
+    assert_eq!(lb.last_req.borrow().reply_caps, 0);
+    let _ = c.actuate(Cap::from_raw(77), [1, 2, 3]);
+    assert_eq!(lb.last_req.borrow().reply_caps, 0, "a capability in the request is none in the reply");
+    let _ = c.swap_caps(Cap::from_raw(5), Cap::from_raw(6));
+    assert_eq!(lb.last_req.borrow().reply_caps, 1);
+}
+
 #[test]
 fn direct_stub_agrees_with_the_client_stub() {
     let lb = Loopback::new();
@@ -141,7 +154,7 @@ fn the_request_has_the_documented_wire_form() {
     let r = *lb.last_req.borrow();
     assert_eq!((r.n_words, r.n_caps), (4, 1));
     assert_eq!(header_op(r.words[0]), 4);
-    assert_eq!((r.caps[0].handle, r.caps[0].mode), (9, CAP_MODE_MOVE));
+    assert_eq!((r.caps[0].handle, r.caps[0].mode, r.caps[0].rights), (9, CAP_MODE_MOVE | CAP_MODE_SAME_RIGHTS, 0));
     assert_eq!(&r.words[1..4], &[1, 2, 3]);
 }
 
@@ -213,7 +226,7 @@ fn the_remote_failures_are_statuses_and_distinct() {
     let all = [IdlError::NoConnection, IdlError::PeerDied, IdlError::DeadlineExpired, IdlError::Refused, IdlError::Unsupported];
     for (i, e) in all.iter().enumerate() {
         assert_ne!(e.status(), STATUS_OK);
-        assert!(e.status() < 16, "small and non-negative: the fast path shares reply word 0 with its error code");
+        assert!(e.status() < 16, "small and non-negative");
         assert_eq!(IdlError::from_status(e.status()), Some(*e));
         for f in &all[i + 1..] {
             assert_ne!(e.status(), f.status());
@@ -271,9 +284,45 @@ fn the_server_refuses_what_it_cannot_serve() {
     // an error reply is status-only and always a valid reply
     let (rep, _) = dispatch_raw(&req(99, &[]));
     assert_eq!((rep.n_words, rep.words[0]), (1, IdlError::BadOp.status()));
-    // extra words are tolerated (a register transport pads)
-    let (_, r) = dispatch_raw(&req(1, &[1, 2, 0, 0]));
-    assert_eq!(r, Ok(()));
+}
+
+/// A request may be padded with zeros, as a register transport does. A word past the op's own that is set is refused
+/// wherever it sits, by every op, and a word count past the message's too. Mutant `idl-surplus-words-ignored`.
+#[test]
+fn surplus_words_are_refused() {
+    for o in CalcIdl::OPS.iter().filter(|o| o.req_caps == 0) {
+        let own = o.req_words as usize;
+        for n in own..=MsgDesc::default().words.len() {
+            let mut m = MsgDesc::default();
+            m.words[0] = header(CalcIdl::ID, CalcIdl::LEVEL, o.op);
+            m.n_words = n as u8;
+            assert_eq!(dispatch_raw(&m).1, Ok(()), "{} padded to {n} words", o.name);
+            for at in own..n {
+                m.words[at] = 1 << 63;
+                assert_eq!(dispatch_raw(&m).1, Err(IdlError::Malformed), "{} with word {at} of {n} set", o.name);
+                m.words[at] = 0;
+            }
+        }
+        let mut m = req(o.op, &[]);
+        m.n_words = m.words.len() as u8 + 1;
+        assert_eq!(dispatch_raw(&m).1, Err(IdlError::Malformed), "{} with a count past the message", o.name);
+    }
+}
+
+/// **A reply may grow**: a client ignores the words past its op's own, set or not, over a call and over a ring. A short
+/// reply and a surplus capability are refused. Mutant `idl-reply-growth-refused`.
+#[test]
+fn a_longer_reply_is_read() {
+    struct Grown(u8);
+    impl Transport for Grown {
+        fn call(&self, m: &mut MsgDesc) -> Result {
+            *m = MsgDesc { version: MSG_VERSION, n_words: 8, n_caps: self.0, ..MsgDesc::default() };
+            m.words = [0, 3, u64::MAX, 1, u64::MAX, 1, u64::MAX, 1];
+            Ok(())
+        }
+    }
+    assert_eq!(CalcClient::new(Grown(0)).add(1, 2), Ok(3));
+    assert_eq!(CalcClient::new(Grown(1)).add(1, 2), Err(IdlError::Malformed), "a capability nobody reads");
 }
 
 #[test]
@@ -343,7 +392,7 @@ fn cap_is_a_typed_copy_handle() {
     let b = a;
     assert_eq!(a, b);
     assert_eq!(a.raw(), 3);
-    assert_eq!(core::mem::size_of::<Cap<Motor>>(), 4);
+    assert_eq!(core::mem::size_of::<Cap<Motor>>(), core::mem::size_of::<azos_abi::cap::HandleWord>());
 }
 
 #[azos_interface(id = 0x4D54_0002, level = 1)]
@@ -390,7 +439,7 @@ fn a_lent_capability_is_a_dup_entry_with_rights_and_none_is_no_entry() {
     assert_eq!(rep.caps[0].handle, 9);
     // Canary: a MOVE entry (mode 0) here would take the server's own capability.
     assert_eq!(rep.caps[0].mode, CAP_MODE_DUP);
-    // Canary: rights 0 would mean "the sender's own", no attenuation at all.
+    // Canary: rights 0 would be refused by the kernel, so nothing would be lent.
     assert_eq!(rep.caps[0].rights, 0x2);
 
     let mut c = LenderClient::new(LenderLoop);
@@ -446,7 +495,7 @@ fn a_reply_with_more_capabilities_than_the_op_returns_is_refused() {
 
 #[test]
 fn lending_with_no_rights_lends_nothing() {
-    // Rights 0 would cross as "the sender's own": the type refuses to say it.
+    // Rights 0 would be an entry the kernel refuses: the type refuses to say it.
     assert_eq!(Lent::<Motor>::dup(9, 0).get(), None);
     assert_eq!(Lent::<Motor>::dup(9, 0), Lent::none());
 }
@@ -511,4 +560,20 @@ fn the_ring_stub_queues_the_client_stubs_words_and_decodes_the_reply() {
     window[..r.len()].copy_from_slice(&r);
     assert_eq!(ring.add_reply(&window), Ok(42));
     assert_eq!(ring.add_reply(&[]), Err(IdlError::Malformed), "no status word");
+}
+
+#[test]
+fn cap_reader_rejects_high_bits() {
+    use azos_idl::{Reader, Writer};
+    let mut msg = azos_abi::ipc_msg::MsgDesc::default();
+    let mut writer = Writer::new(&mut msg);
+    writer.cap(5);
+    writer.finish();
+    assert_eq!(msg.caps[0].handle, 5);
+    let mut reader = Reader::new(&msg);
+    assert_eq!(reader.cap(), 5);
+    msg.caps[0].handle |= 1 << 40;
+    let mut reader = Reader::new(&msg);
+    assert_eq!(reader.cap(), 0);
+    assert!(reader.finish().is_err());
 }

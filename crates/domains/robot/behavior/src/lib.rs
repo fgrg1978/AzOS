@@ -11,6 +11,7 @@ pub mod containment;
 pub mod link_watch;
 pub mod companion_protocol;
 pub mod safety;
+pub mod landing;
 // Present when Kconfig `RC_INPUT` is on.
 #[cfg(feature = "rc-input")]
 pub mod rc_link;

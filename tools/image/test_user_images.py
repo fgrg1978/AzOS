@@ -13,12 +13,15 @@ the configuration enables, taken from the configuration and from the program
 metadata, not from the Makefile:
 
   1. an image off in the configuration is on no table (three ISAs) and no
-     system volume (three ISAs, nor the BusyBox and signed variants of it);
+     system volume (three ISAs, nor the signed variant of it);
      one on is on both;
   2. the table that lists nothing is written, not refused;
   3. the selection stamp keeps its mtime while the selection is the same and
      changes with it, so the tables and volumes follow Kconfig and not only the
-     ELFs' timestamps.
+     ELFs' timestamps;
+  4. an out dir named in TABLE_KCONFIG_OUT binds the programs of the second
+     configuration too (the gate's robot kernels beside its generic ones), on the
+     tables and on no volume; any other out dir binds its own configuration's.
 """
 
 import os
@@ -45,13 +48,13 @@ VOLUMES = {
     "aarch64": "disk-aarch64-system.img",
     "x86_64": "disk-x86_64-system.img",
 }
-# What SYSTEM_VOLUME names when the configuration has BUSYBOX or enforces secure
+# What SYSTEM_VOLUME names when the configuration enforces secure
 # boot (mk/vars.mk): the system volume plus a file or two, so the images on it
 # are the selection's as well.
 DERIVED = {
-    "riscv64": ["disk-system-busybox.img", "disk-system-signed.img"],
-    "aarch64": ["disk-aarch64-system-busybox.img", "disk-aarch64-system-signed.img"],
-    "x86_64": ["disk-x86_64-system-busybox.img", "disk-x86_64-system-signed.img"],
+    "riscv64": ["disk-system-signed.img"],
+    "aarch64": ["disk-aarch64-system-signed.img"],
+    "x86_64": ["disk-x86_64-system-signed.img"],
 }
 
 
@@ -94,9 +97,11 @@ def enabled(config, images):
     return sorted(n for n in images if n in on)
 
 
-def make_n(config, out, *goals):
+def make_n(config, out, *goals, **also):
     env = dict(os.environ, KCONFIG_CONFIG=config, AZOS_OUT=out)
-    env.pop("MAKEFLAGS", None)
+    for name in ("MAKEFLAGS", "TABLE_KCONFIG_OUT", "TABLE_KCONFIG_ALSO"):
+        env.pop(name, None)
+    env.update(also)
     r = subprocess.run(["make", "-n", *goals], cwd=ROOT, env=env, capture_output=True, text=True)
     return r.stdout, r.stderr, r.returncode
 
@@ -112,7 +117,7 @@ def table_images(out, goal):
 
 
 def volume_images(out):
-    return sorted(set(re.findall(r"mcopy -i \S+ \S+ ::([A-Z0-9_]+)\.ELF", out)) - {"BUSYBOX"})
+    return sorted(set(re.findall(r"mcopy -i \S+ \S+ ::([A-Z0-9_]+)\.ELF", out)))
 
 
 def main():
@@ -144,6 +149,21 @@ def main():
                 stdout, stderr, rc = make_n(cfg, out, f"{out}/build/{vol}")
                 got = volume_images(stdout)
                 check(rc == 0 and got == want, f"{isa}: {vol} carries exactly the enabled images (extra {sorted(set(got) - set(want))}, missing {sorted(set(want) - set(got))}; {stderr.strip()[:80]})")
+
+        # A second configuration in the same out dir: SSHD is on in it alone.
+        second = os.path.join(tmp, "second.config")
+        write_config(second, on=["SSHD"], off=["HELLO"])
+        both = sorted(set(want) | set(enabled(second, images)))
+        check("SSHD" in both and "HELLO" in both, "the two configurations differ in SSHD and HELLO")
+        for named, bound in ((out, both), (out + "-other", want)):
+            also = {"TABLE_KCONFIG_OUT": named, "TABLE_KCONFIG_ALSO": second}
+            for isa, table in TABLES.items():
+                goal = f"{out}/build/{table}"
+                got = table_images(make_n(cfg, out, goal, **also)[0], goal)
+                check(got == bound, f"{isa}: the table of {'this' if named == out else 'another'} out dir binds {len(bound)} images (got {len(got or [])})")
+            for isa, vol in VOLUMES.items():
+                got = volume_images(make_n(cfg, out, f"{out}/build/{vol}", **also)[0])
+                check(got == want, f"{isa}: the volume carries the first configuration's images alone")
 
         # Nothing enabled but what the profile forces: the smallest table, written as it is.
         empty = os.path.join(tmp, "none.config")

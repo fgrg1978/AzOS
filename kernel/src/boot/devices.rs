@@ -30,7 +30,8 @@ pub(crate) fn bring_up_devices(early: &EarlyBoot, dtb_ptr: usize, num_cpus: usiz
     boot::hwbus::attach_uart_bridge();
     #[cfg(feature = "spacemit")]
     boot::hwbus::attach_k1_sdhci();
-    boot::dma_init(early.ram);
+    let mut counts = azos_crypto::measure::DmaCounts::default();
+    boot::dma_init(early.ram, &mut counts);
     boot::hwbus::bind(&["virtio-rng"]);
     // PL022 before a TPM that may sit on it. DesignWare SSIs bind after PCI (`install_board_hw`): the RP1 answers only once its BAR is assigned.
     #[cfg(feature = "spi-pl022")]
@@ -39,7 +40,8 @@ pub(crate) fn bring_up_devices(early: &EarlyBoot, dtb_ptr: usize, num_cpus: usiz
 
     // Before the block device. With Kconfig DRV_NVME an NVMe controller attached here is the disk `blkdev::init` finds.
     #[cfg(feature = "pci")]
-    boot::pci::bring_up(early, num_cpus);
+    boot::pci::bring_up(early, num_cpus, &mut counts);
+    boot::measure::dma(counts);
 
     boot::hwbus::bind(&["virtio-blk", "dw-mshc"]);
     match azos_drv_block::blkdev::init() {

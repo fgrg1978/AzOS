@@ -2,9 +2,15 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Item `s` (1-based; 0 is the initial value) lives in slot `s % N`. Stamp `2s - 1` is mid-store, `2s` is committed. A reader wants `2c`, copies, and reads the stamp again.
 
-use crate::{Doorbell, Pad, CLAIM_PRODUCER};
+use crate::log_slot::{self, oldest, Slots};
+use crate::word::Word;
+use crate::{Doorbell, NoPreempt, Pad, CLAIM_PRODUCER};
 use core::cell::UnsafeCell;
-use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
+use core::mem::MaybeUninit;
+use core::ops::DerefMut;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+pub use crate::log_slot::Next;
 
 pub struct Log<T: Copy, const N: usize, D: Doorbell = ()> {
     /// Items published (the writer owns it), on a line of its own.
@@ -24,7 +30,7 @@ unsafe impl<T: Copy + Send, const N: usize, D: Doorbell + Send> Send for Log<T, 
 /// # Safety
 /// `src` and `dst` are valid for a `T`, do not overlap, and `dst` is writable.
 unsafe fn copy_racing<T>(src: *const T, dst: *mut T) {
-    use core::mem::{align_of, size_of, MaybeUninit};
+    use core::mem::{align_of, size_of};
     // Widest unit the alignment of `T` allows. `size_of::<T>()` is a multiple
     // of that alignment, so it divides into whole units.
     unsafe fn units<U>(s: *const u8, d: *mut u8, n: usize) {
@@ -48,14 +54,23 @@ unsafe fn copy_racing<T>(src: *const T, dst: *mut T) {
     }
 }
 
-enum Try<T> {
-    Got(T),
-    /// Not published yet.
-    Empty,
-    /// The slot has moved on to a newer item.
-    Overrun,
-    /// The writer is mid-store of this very item.
-    Spin,
+impl<T: Copy, const N: usize, D: Doorbell> Slots for Log<T, N, D> {
+    #[inline(always)]
+    fn slots(&self) -> u64 {
+        N as u64
+    }
+    #[inline(always)]
+    fn head_word(&self) -> impl Word<V = u64> {
+        &self.head.0
+    }
+    #[inline(always)]
+    fn stamp_word(&self, slot: usize) -> impl Word<V = u64> {
+        &self.stamps[slot]
+    }
+    #[inline(always)]
+    fn pause(&self) {
+        core::hint::spin_loop();
+    }
 }
 
 impl<T: Copy, const N: usize> Log<T, N, ()> {
@@ -102,72 +117,43 @@ impl<T: Copy, const N: usize, D: Doorbell> Log<T, N, D> {
 
     pub fn reader_oldest(&self) -> Reader<'_, T, N, D> {
         let h = self.head();
-        Reader { log: self, cursor: (h + 1).saturating_sub(N as u64).max(1) }
+        Reader { log: self, cursor: oldest(h, N as u64) }
     }
 
     /// Newest item and its sequence (0 is the initial value).
-    /// Does not block the writer. Retries while a store is in progress.
+    /// Does not block the writer. With one slot, waits while a store is in progress.
     pub fn latest(&self) -> (u64, T) {
-        loop {
-            let h = self.head();
-            match self.try_read(h) {
-                Try::Got(v) => return (h, v),
-                // Mid-store, or already one item behind: look again.
-                _ => core::hint::spin_loop(),
-            }
-        }
+        let mut v = MaybeUninit::uninit();
+        let (h, ()) = log_slot::latest(self, |slot| self.copy(slot, v.as_mut_ptr()));
+        (h, whole(v))
     }
 
     /// Copies once into `out`. A large `T` does not land on this frame first.
     pub fn latest_into(&self, out: &mut T) -> u64 {
-        loop {
-            let h = self.head();
-            match self.try_read_into(h, out) {
-                Try::Got(()) => return h,
-                // Mid-store, or already one item behind: look again.
-                _ => core::hint::spin_loop(),
-            }
-        }
+        log_slot::latest(self, |slot| self.copy(slot, out)).0
     }
 
-    fn try_read(&self, c: u64) -> Try<T> {
-        let mut v = core::mem::MaybeUninit::<T>::uninit();
-        match self.try_read_into(c, v.as_mut_ptr()) {
-            // Safety: `Got` means the whole item was copied in.
-            Try::Got(()) => Try::Got(unsafe { v.assume_init() }),
-            Try::Empty => Try::Empty,
-            Try::Overrun => Try::Overrun,
-            Try::Spin => Try::Spin,
-        }
+    /// `out` is writable for a `T`. What lands there counts only when the slot functions say so.
+    fn copy(&self, slot: usize, out: *mut T) {
+        // Safety: both sides are a `T` and do not overlap. The slot functions catch a store racing this copy.
+        unsafe { copy_racing((self.data.get() as *const T).add(slot), out) }
     }
+}
 
-    fn try_read_into(&self, c: u64, out: *mut T) -> Try<()> {
-        let slot = (c % N as u64) as usize;
-        let s1 = self.stamps[slot].load(Ordering::Acquire);
-        let want = 2 * c;
-        if s1 == want {
-            // Safety: both sides are a `T` and do not overlap. A store racing this copy is caught by the stamp re-read below.
-            unsafe { copy_racing((self.data.get() as *const T).add(slot), out) };
-            #[cfg(not(feature = "canary-no-fence"))]
-            fence(Ordering::Acquire);
-            #[cfg(feature = "canary-no-recheck")]
-            return Try::Got(());
-            #[cfg(not(feature = "canary-no-recheck"))]
-            {
-                // Stamp moved: the slot belongs to a newer item.
-                if self.stamps[slot].load(Ordering::Relaxed) == s1 {
-                    Try::Got(())
-                } else {
-                    Try::Overrun
-                }
-            }
-        } else if c > 0 && s1 == want - 1 {
-            Try::Spin
-        } else if s1 < want {
-            Try::Empty
-        } else {
-            Try::Overrun
-        }
+/// `v` as [`Log::copy`] left it, once the slot functions took the copy as an item.
+fn whole<T: Copy>(v: MaybeUninit<T>) -> T {
+    // Safety: every byte was copied from an item no store raced.
+    unsafe { v.assume_init() }
+}
+
+impl<T: Copy> Log<T, 1> {
+    /// Publish through the one writer, kept behind a lock whose guard masks preemption. The first
+    /// call takes the writer.
+    ///
+    /// # Panics
+    /// When the writer is somewhere else.
+    pub fn publish(&'static self, tx: &mut (impl NoPreempt + DerefMut<Target = Option<Writer<'static, T, 1>>>), v: T) -> u64 {
+        tx.get_or_insert_with(|| self.writer().expect("the log's writer is out")).store(v)
     }
 }
 
@@ -176,17 +162,25 @@ pub struct Writer<'a, T: Copy, const N: usize, D: Doorbell = ()> {
     log: &'a Log<T, N, D>,
 }
 
+impl<T: Copy, D: Doorbell> Writer<'_, T, 1, D> {
+    /// [`publish`](Self::publish) for a log of one slot. `_held` lives across the store.
+    pub fn publish_held(&mut self, v: T, _held: &impl NoPreempt) -> u64 {
+        self.store(v)
+    }
+}
+
 impl<T: Copy, const N: usize, D: Doorbell> Writer<'_, T, N, D> {
+    /// Not for a log of one slot, whose readers wait for a store in progress: see
+    /// [`publish_held`](Writer::publish_held).
     pub fn publish(&mut self, v: T) -> u64 {
+        const { assert!(N > 1, "a log of one slot is published under a NoPreempt guard") };
+        self.store(v)
+    }
+
+    fn store(&mut self, v: T) -> u64 {
         let log = self.log;
-        let s = log.head.0.load(Ordering::Relaxed) + 1;
-        let slot = (s % N as u64) as usize;
-        log.stamps[slot].store(2 * s - 1, Ordering::Relaxed);
-        fence(Ordering::Release);
         // Safety: the only writer. Readers throw away a torn copy.
-        unsafe { core::ptr::write_volatile((log.data.get() as *mut T).add(slot), v) };
-        log.stamps[slot].store(2 * s, Ordering::Release);
-        log.head.0.store(s, Ordering::Release);
+        let s = log_slot::publish(log, |slot| unsafe { core::ptr::write_volatile((log.data.get() as *mut T).add(slot), v) });
         log.bell.ring(s);
         s
     }
@@ -202,14 +196,6 @@ impl<T: Copy, const N: usize, D: Doorbell> Drop for Writer<'_, T, N, D> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Next<T> {
-    Empty,
-    Item(T),
-    /// The cursor has moved to the oldest item still kept.
-    Overrun(u64),
-}
-
 pub struct Reader<'a, T: Copy, const N: usize, D: Doorbell = ()> {
     log: &'a Log<T, N, D>,
     cursor: u64,
@@ -220,32 +206,13 @@ impl<T: Copy, const N: usize, D: Doorbell> Reader<'_, T, N, D> {
         self.cursor
     }
 
+    /// Does not wait: an item mid-store is [`Next::Empty`].
     pub fn next(&mut self) -> Next<T> {
-        loop {
-            match self.log.try_read(self.cursor) {
-                Try::Got(v) => {
-                    self.cursor += 1;
-                    return Next::Item(v);
-                }
-                Try::Empty => return Next::Empty,
-                Try::Spin => core::hint::spin_loop(),
-                Try::Overrun => {
-                    let h = self.log.head();
-                    let oldest = (h + 1).saturating_sub(N as u64).max(1);
-                    let lost = oldest.saturating_sub(self.cursor);
-                    // Mid-store of the head: the cursor is already at `oldest`. Nothing was lost.
-                    if lost == 0 {
-                        core::hint::spin_loop();
-                        continue;
-                    }
-                    self.cursor = oldest;
-                    // Canary: skip ahead silently, the loss goes unreported.
-                    #[cfg(feature = "canary-no-overrun")]
-                    continue;
-                    #[cfg(not(feature = "canary-no-overrun"))]
-                    return Next::Overrun(lost);
-                }
-            }
+        let (log, mut v) = (self.log, MaybeUninit::uninit());
+        match log_slot::next(log, &mut self.cursor, |slot| log.copy(slot, v.as_mut_ptr())) {
+            Next::Item(()) => Next::Item(whole(v)),
+            Next::Empty => Next::Empty,
+            Next::Overrun(n) => Next::Overrun(n),
         }
     }
 }

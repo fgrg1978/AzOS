@@ -3,7 +3,9 @@
 use super::*;
 
 pub use crate::access::Access;
-pub use crate::cow::{fork_cow, fork_cow_shared_held, handle_cow_fault, page_addref, page_decref, page_getref};
+pub use crate::cow::{handle_cow_fault, page_addref, page_decref, page_getref};
+#[cfg(any(test, feature = "ktest", feature = "personality-linux", feature = "personality-foreign"))]
+pub use crate::cow::{fork_cow, fork_cow_shared_held};
 
 /// A null-guard hit is `InvalidArg`, not `NotMapped`. Outside every mapping is `NotMapped`. A parked word is waited out and answers `Ok`.
 pub fn handle_demand_fault(space: crate::aspace::SpaceRef, fault_addr: usize) -> KResult<()> {
@@ -45,7 +47,9 @@ fn access_allowed(pt_phys: usize, va: usize, access: Access) -> bool {
         Access::Write => p.read && p.write,
         Access::Fetch => p.exec,
     };
-    p.user && kind && (hw || p.accessed) && (hw || !write || p.dirty)
+    // A leaf the write-back cleaned, where the handler keeps the state, is that handler's fault, not one that is over by now.
+    let cleaned = write && ARCH.dirty_by_fault() && ARCH.pte_hw_dirty(w) == Some(false);
+    p.user && kind && !cleaned && (hw || p.accessed) && (hw || !write || p.dirty)
 }
 
 pub(super) fn demand_fault(pt: usize, space: Option<crate::aspace::SpaceRef>, fault_addr: usize) -> KResult<()> {
@@ -66,11 +70,21 @@ pub(super) fn demand_fault(pt: usize, space: Option<crate::aspace::SpaceRef>, fa
 
 /// `false` when the CPU keeps Accessed in hardware, or no user leaf here has it clear.
 pub fn handle_accessed_fault(pt: usize, fault_addr: usize) -> bool {
-    if ARCH.accessed_in_hardware() || !ARCH.resolve_accessed_fault(pt, fault_addr) {
-        return false;
+    !ARCH.accessed_in_hardware() && set_leaf_state(|| ARCH.resolve_accessed_fault(pt, fault_addr))
+}
+
+/// `resolve` walks to a leaf and swaps its word with no lock of the space, so it is one read section.
+fn set_leaf_state(resolve: impl FnOnce() -> bool) -> bool {
+    let set = crate::uaccess::walking(resolve);
+    if set {
+        fault_hook();
     }
-    fault_hook();
-    true
+    set
+}
+
+/// A store to a user leaf the write-back cleaned, where the CPU keeps no dirty state ([`Mmu::dirty_by_fault`]): its state is set and the store retries. `false` for a COW share, a read-only leaf, a leaf already dirty (another hart's stale entry, which the caller's spurious check answers) and any other fault.
+pub fn handle_dirty_fault(pt: usize, fault_addr: usize) -> bool {
+    ARCH.dirty_by_fault() && set_leaf_state(|| ARCH.resolve_dirty_fault(pt, fault_addr))
 }
 
 /// After every user mapping. On an empty user PT the wholesale branch shares the kernel L1. Userspace at `0x20_0000` and the CLINT at `0x0200_0000` are both VPN[2]=0, so a later `map` installs USER leaves in the kernel page table. Teardown goes through [`destroy_user_pagetable`].
@@ -127,7 +141,7 @@ pub fn propagate_kernel_entries() -> (usize, usize) {
         let n = merge_kernel_entries(kpt, pt, root_level());
         if n != 0 {
             written += n;
-            ARCH.tlb_shootdown(pt, 0, azos_arch_api::TLB_ALL);
+            crate::shoot::space(pt, 0, azos_arch_api::TLB_ALL);
         }
         Ok::<(), core::convert::Infallible>(())
     })
@@ -169,7 +183,7 @@ fn merge_kernel_upper(kpt: usize, user_pt: usize, level: usize) -> usize {
         let i = next_valid(kpt, next, n);
         if i >= n { break; }
         next = i + 1;
-        let kpte: u64 = unsafe { core::ptr::read_volatile((crate::addr::phys_to_virt(kpt + i * 8)) as *const u64) };
+        let kpte: u64 = pt_read(kpt, i);
         if !ARCH.pte_is_table(kpte, level) { continue; }
         let slot = pt_word(user_pt, i);
         let mut upte = slot.load(Ordering::Relaxed);
@@ -195,9 +209,7 @@ fn merge_kernel_l2(kpt: usize, user_pt: usize) -> usize {
         let vpn2 = next_valid(kpt, vpn2_next, l2_slots());
         if vpn2 >= l2_slots() { break; }
         vpn2_next = vpn2 + 1;
-        let kpte: u64 = unsafe {
-            core::ptr::read_volatile((crate::addr::phys_to_virt(kpt + vpn2 * 8)) as *const u64)
-        };
+        let kpte: u64 = pt_read(kpt, vpn2);
         if !ARCH.pte_is_valid(kpte) {
             continue;
         }
@@ -223,9 +235,7 @@ fn merge_kernel_l2(kpt: usize, user_pt: usize) -> usize {
                 let vpn1 = next_valid(k_l1, vpn1_next, entries_per_table());
                 if vpn1 >= entries_per_table() { break; }
                 vpn1_next = vpn1 + 1;
-                let kl1pte: u64 = unsafe {
-                    core::ptr::read_volatile((crate::addr::phys_to_virt(k_l1 + vpn1 * 8)) as *const u64)
-                };
+                let kl1pte: u64 = pt_read(k_l1, vpn1);
                 if !ARCH.pte_is_valid(kl1pte) {
                     continue;
                 }
@@ -243,13 +253,20 @@ fn merge_kernel_l2(kpt: usize, user_pt: usize) -> usize {
                 if ARCH.pte_is_table(kl1pte, 1) && ARCH.pte_is_table(ul1pte, 1)
                     && ARCH.pte_phys(kl1pte) != ARCH.pte_phys(ul1pte)
                 {
-                    written += crate::pte_install::fill_empty(
-                        table_words(ARCH.pte_phys(ul1pte)),
-                        table_words(ARCH.pte_phys(kl1pte)),
-                        ARCH.pte_empty(),
-                        |w| ARCH.pte_is_valid(w),
-                        |w| ARCH.pte_is_leaf(w, 0) && !ARCH.pte_perms(w).user,
-                    );
+                    // The root's table may be a promotion's to free since the read above: read again in the section that holds it.
+                    written += crate::uaccess::walking(|| {
+                        let now = l1_peek(ul1);
+                        if !ARCH.pte_is_table(now, 1) {
+                            return 0;
+                        }
+                        crate::pte_install::fill_empty(
+                            table_words(ARCH.pte_phys(now)),
+                            table_words(ARCH.pte_phys(kl1pte)),
+                            ARCH.pte_empty(),
+                            |w| ARCH.pte_is_valid(w),
+                            |w| ARCH.pte_is_leaf(w, 0) && !ARCH.pte_perms(w).user,
+                        )
+                    });
                 }
             }
         }
@@ -278,11 +295,8 @@ fn canary_private_l1(_kpt: usize, vpn2: usize, kpte: u64) -> u64 {
         return kpte;
     }
     let Ok(copy) = pmm::alloc_page_zone(Zone::PageTable) else { return kpte };
-    let src = crate::addr::phys_to_virt(ARCH.pte_phys(kpte)) as *const u64;
-    let dst = crate::addr::phys_to_virt(copy.as_usize()) as *mut u64;
     for i in 0..entries_per_table() {
-        // SAFETY: both are whole, mapped page-table frames.
-        unsafe { crate::pt::pt_set(dst.add(i), core::ptr::read_volatile(src.add(i))) };
+        crate::pt::pt_store(pt_word(copy.as_usize(), i), pt_read(ARCH.pte_phys(kpte), i), Ordering::Relaxed);
     }
     ARCH.pte_make_table(copy.as_usize())
 }
@@ -376,11 +390,15 @@ pub fn kernel_half_links_mismatch(root: usize) -> Option<&'static str> {
             // A Linux image at 0x1_0000 beside the low MMIO. `merge_kernel_l2` copies the kernel's leaves in, so each must be there, equal.
             if ARCH.pte_is_table(e, 1) && ARCH.pte_is_table(w, 1) {
                 let (k_l0, u_l0) = (ARCH.pte_phys(e), ARCH.pte_phys(w));
-                for i in 0..entries_per_table() {
-                    let leaf = pt_read(k_l0, i);
-                    if ARCH.pte_is_valid(leaf) && pt_read(u_l0, i) != leaf {
-                        return Some("a kernel page of a merge slot is missing from the root's own L0");
-                    }
+                // A slot that changed is a block of the task's own by now.
+                let missing = crate::uaccess::walking(|| {
+                    pt_read(u_l1, j) == w && (0..entries_per_table()).any(|i| {
+                        let leaf = pt_read(k_l0, i);
+                        ARCH.pte_is_valid(leaf) && pt_read(u_l0, i) != leaf
+                    })
+                });
+                if missing {
+                    return Some("a kernel page of a merge slot is missing from the root's own L0");
                 }
                 continue;
             }
@@ -388,13 +406,6 @@ pub fn kernel_half_links_mismatch(root: usize) -> Option<&'static str> {
         }
     }
     None
-}
-
-/// `t` is a live page-table frame and `i` is below its entry count.
-#[inline(always)]
-fn pt_read(t: usize, i: usize) -> u64 {
-    // SAFETY: the callers' contract above.
-    unsafe { core::ptr::read_volatile(crate::addr::phys_to_virt(t + i * 8) as *const u64) }
 }
 
 /// The first page of the highest empty 2 MiB block (VPN[1] > 0) of a merge slot, chosen under `PT_META`.
@@ -405,23 +416,19 @@ pub fn free_merge_block() -> Option<usize> {
     if from == usize::MAX || kpt == 0 || root_level() > 2 {
         return None;
     }
-    let rd = |t: usize, i: usize| -> u64 {
-        // SAFETY: `t` is a live page-table frame, `i` below its entry count.
-        unsafe { core::ptr::read_volatile(crate::addr::phys_to_virt(t + i * 8) as *const u64) }
-    };
     let meta = PT_META.lock();
     for vpn2 in 0..from.min(l2_slots()) {
-        let k = rd(kpt, vpn2);
+        let k = pt_read(kpt, vpn2);
         if !ARCH.pte_is_table(k, 2) { continue; }
         let k_l1 = ARCH.pte_phys(k);
         'block: for vpn1 in (1..entries_per_table()).rev() {
-            if ARCH.pte_is_valid(rd(k_l1, vpn1)) { continue; }
+            if ARCH.pte_is_valid(pt_read(k_l1, vpn1)) { continue; }
             for m in meta.iter() {
                 if m.pt == 0 || !m.merged || m.pt == kpt { continue; }
-                let u = rd(m.pt, vpn2);
+                let u = pt_read(m.pt, vpn2);
                 if !ARCH.pte_is_table(u, 2) { continue 'block; }
                 let u_l1 = ARCH.pte_phys(u);
-                if u_l1 != k_l1 && ARCH.pte_is_valid(rd(u_l1, vpn1)) { continue 'block; }
+                if u_l1 != k_l1 && ARCH.pte_is_valid(pt_read(u_l1, vpn1)) { continue 'block; }
             }
             return Some((vpn2 << L2_SHIFT) | (vpn1 << L1_SHIFT));
         }
@@ -431,9 +438,10 @@ pub fn free_merge_block() -> Option<usize> {
 
 /// `None` when the kernel has no entry there, or the entry is a gigapage. Teardown and COW treat the table as the kernel's.
 #[inline(never)]
+#[cfg(any(test, feature = "ktest", feature = "personality-linux", feature = "personality-foreign"))]
 pub(crate) fn kernel_l1_in(kpt: usize, vpn2: usize) -> Option<usize> {
     if kpt == 0 || vpn2 >= entries_per_table() { return None; }
-    let kpte: u64 = unsafe { core::ptr::read_volatile((crate::addr::phys_to_virt(kpt + vpn2 * 8)) as *const u64) };
+    let kpte: u64 = pt_read(kpt, vpn2);
     if ARCH.pte_is_valid(kpte) && !ARCH.pte_is_leaf(kpte, 2) { Some(ARCH.pte_phys(kpte)) } else { None }
 }
 
@@ -497,9 +505,9 @@ fn kernel_collision_upper(kpt: usize, user_pt: usize, level: usize) -> Option<(u
         let i = next_valid(kpt, next, n);
         if i >= n { break; }
         next = i + 1;
-        let kpte: u64 = unsafe { core::ptr::read_volatile((crate::addr::phys_to_virt(kpt + i * 8)) as *const u64) };
+        let kpte: u64 = pt_read(kpt, i);
         if !ARCH.pte_is_table(kpte, level) { continue; }
-        let upte: u64 = unsafe { core::ptr::read_volatile((crate::addr::phys_to_virt(user_pt + i * 8)) as *const u64) };
+        let upte: u64 = pt_read(user_pt, i);
         if !ARCH.pte_is_valid(upte) { continue; }
         if !ARCH.pte_is_table(upte, level) { return Some((i, entries_per_table())); }
         if ARCH.pte_phys(upte) == ARCH.pte_phys(kpte) { continue; }
@@ -516,14 +524,10 @@ fn kernel_collision_l2(kpt: usize, user_pt: usize) -> Option<(usize, usize)> {
         let vpn2 = next_valid(kpt, vpn2_next, l2_slots());
         if vpn2 >= l2_slots() { break; }
         vpn2_next = vpn2 + 1;
-        let kpte: u64 = unsafe {
-            core::ptr::read_volatile((crate::addr::phys_to_virt(kpt + vpn2 * 8)) as *const u64)
-        };
+        let kpte: u64 = pt_read(kpt, vpn2);
         if !ARCH.pte_is_valid(kpte) { continue; }
 
-        let upte: u64 = unsafe {
-            core::ptr::read_volatile((crate::addr::phys_to_virt(user_pt + vpn2 * 8)) as *const u64)
-        };
+        let upte: u64 = pt_read(user_pt, vpn2);
         if !ARCH.pte_is_valid(upte) {
             continue;
         }
@@ -539,23 +543,15 @@ fn kernel_collision_l2(kpt: usize, user_pt: usize) -> Option<(usize, usize)> {
             let vpn1 = next_valid(k_l1, vpn1_next, entries_per_table());
             if vpn1 >= entries_per_table() { break; }
             vpn1_next = vpn1 + 1;
-            let kl1: u64 = unsafe {
-                core::ptr::read_volatile((crate::addr::phys_to_virt(k_l1 + vpn1 * 8)) as *const u64)
-            };
+            let kl1: u64 = pt_read(k_l1, vpn1);
             if !ARCH.pte_is_valid(kl1) { continue; }
-            let ul1: u64 = unsafe {
-                core::ptr::read_volatile((crate::addr::phys_to_virt(u_l1 + vpn1 * 8)) as *const u64)
-            };
+            let ul1: u64 = pt_read(u_l1, vpn1);
             if !ARCH.pte_is_valid(ul1) { continue; }
             // Both hold an L0 in this 2 MiB block (a Linux image at 0x1_0000 beside low MMIO, e.g. the goldfish RTC at 0x101000). Only a word both use is lost.
             if ARCH.pte_is_table(kl1, 1) && ARCH.pte_is_table(ul1, 1) {
                 let (k_l0, u_l0) = (ARCH.pte_phys(kl1), ARCH.pte_phys(ul1));
                 let lost = (0..entries_per_table()).any(|i| {
-                    let rd = |t: usize| -> u64 {
-                        // SAFETY: a live page-table frame, `i` below its entry count.
-                        unsafe { core::ptr::read_volatile(crate::addr::phys_to_virt(t + i * 8) as *const u64) }
-                    };
-                    ARCH.pte_is_valid(rd(k_l0)) && ARCH.pte_is_valid(rd(u_l0))
+                    ARCH.pte_is_valid(pt_read(k_l0, i)) && ARCH.pte_is_valid(pt_read(u_l0, i))
                 });
                 if !lost { continue; }
             }

@@ -63,10 +63,7 @@ pub fn measure(idx: usize) {
         else           { B8.fetch_add(1, Ordering::Relaxed); }
         // Racy against a concurrent worse case. Read after the fact: a tear shows as an impossible combination.
         if delay >= MAX_DELAY.load(Ordering::Relaxed) {
-            // SAFETY: `idx < MAX_TASKS` was checked at entry, and this runs
-            // on the dispatch path where the slot is live by construction —
-            // the caller is about to make it `Running`.
-            let t = unsafe { crate::scheduler::task_ref(idx) };
+            let t = crate::scheduler::task_ref(idx);
             MAX_TID.store(t.tid(), Ordering::Relaxed);
             MAX_SITE.store(t.ready_site.load(Ordering::Relaxed) as u32, Ordering::Relaxed);
             // percpu-hint: a diagnostic on the dispatch path, interrupts off

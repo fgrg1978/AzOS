@@ -24,8 +24,13 @@ fn raw(labels: &[(u32, u32, u32, u32, u32)]) -> Vec<CpuRaw> {
         .collect()
 }
 
-fn masks(t: &Topology, level: Level, n: usize) -> Vec<Mask> {
-    (0..n).map(|c| t.mask(level, c)).collect()
+fn masks(t: &Topology, level: Level, n: usize) -> Vec<u64> {
+    (0..n).map(|c| bits(t.mask(level, c))).collect()
+}
+
+/// The first 64 CPUs, all the machines below have.
+fn bits(m: Mask) -> u64 {
+    m.low_word()
 }
 
 #[test]
@@ -117,15 +122,15 @@ fn assert_partitions(t: &Topology, n: usize) {
     for level in Level::ALL {
         for i in 0..n {
             let m = t.mask(level, i);
-            assert_ne!(m & (1 << i), 0, "{} of {i} holds {i}", level.name());
-            for j in (0..n).filter(|j| m & (1 << j) != 0) {
+            assert!(m.test(i), "{} of {i} holds {i}", level.name());
+            for j in (0..n).filter(|&j| m.test(j)) {
                 assert_eq!(t.mask(level, j), m, "{}: {i} and {j} disagree", level.name());
             }
         }
     }
     for (inner, outer) in Level::ALL.iter().zip(&Level::ALL[1..]) {
         for i in 0..n {
-            assert_eq!(t.mask(*inner, i) & !t.mask(*outer, i), 0, "{} in {}", inner.name(), outer.name());
+            assert!((t.mask(*inner, i) & !t.mask(*outer, i)).is_empty(), "{} in {}", inner.name(), outer.name());
         }
     }
 }
@@ -233,14 +238,14 @@ fn cppc_rank_orders_one_class() {
 fn cpus_past_the_ceiling_are_ignored() {
     let r = vec![CpuRaw::UNKNOWN; MAX_CPUS + 8];
     let t = build(&r, Source::None);
-    assert_eq!(t.mask(Level::Package, 0), u64::MAX);
-    assert_eq!(t.mask(Level::Package, MAX_CPUS), 0, "a CPU past the ceiling has no mask");
+    assert_eq!(t.mask(Level::Package, 0), Mask::first_n(MAX_CPUS));
+    assert_eq!(bits(t.mask(Level::Package, MAX_CPUS)), 0, "a CPU past the ceiling has no mask");
 }
 
 #[test]
 fn install_publishes_masks_capacities_and_the_source() {
     assert_eq!(installed(), 0);
-    assert_eq!(mask(Level::Smt, 0), 0, "nothing before install");
+    assert_eq!(bits(mask(Level::Smt, 0)), 0, "nothing before install");
     assert_eq!(capacity(0), CAPACITY_SCALE);
     let r: Vec<CpuRaw> = [(0u32, 100u32), (0, 100), (1, 200), (1, 200)]
         .iter()
@@ -251,11 +256,11 @@ fn install_publishes_masks_capacities_and_the_source() {
     assert_eq!(source(), Source::Dt);
     assert_eq!(capacity_known(), ASYM);
     assert!(!irregular());
-    assert_eq!((mask(Level::Smt, 0), mask(Level::Smt, 3)), (0b0011, 0b1100));
+    assert_eq!((bits(mask(Level::Smt, 0)), bits(mask(Level::Smt, 3))), (0b0011, 0b1100));
     assert_eq!((capacity(0), capacity(2)), if ASYM { (512, 1024) } else { (CAPACITY_SCALE, CAPACITY_SCALE) });
     assert_eq!((class(0), class(2)), if ASYM { (1, 0) } else { (0, 0) });
     assert!(differs(), "the fact is kept with or without SCHED_ASYM_CPUS");
-    assert_eq!(mask(Level::Package, 9), 0, "a CPU it does not describe");
+    assert_eq!(bits(mask(Level::Package, 9)), 0, "a CPU it does not describe");
     assert_eq!(summary(Level::Smt), (2, 2, 2));
     assert_eq!(summary(Level::Package), (1, 4, 4));
 }
@@ -364,9 +369,9 @@ fn intel_die_level_is_the_node() {
         .level(0x1f, 2, 5, 4)
         .level(0x1f, 3, 6, 6);
     let t = from_apic(&c.shape(), 32);
-    assert_eq!(t.mask(Level::Node, 0), 0xff);
-    assert_eq!(t.mask(Level::Node, 8), 0xff00);
-    assert_eq!(t.mask(Level::Package, 0), 0xffff_ffff);
+    assert_eq!(bits(t.mask(Level::Node, 0)), 0xff);
+    assert_eq!(bits(t.mask(Level::Node, 8)), 0xff00);
+    assert_eq!(bits(t.mask(Level::Package, 0)), 0xffff_ffff);
 }
 
 #[test]
@@ -388,7 +393,7 @@ fn amd_zen_ccx_comes_from_the_l3_sharing_count() {
     assert_eq!(summary_of(&t, Level::Llc, 32), (2, 16, 16));
     assert_eq!(summary_of(&t, Level::Package, 32), (1, 32, 32));
     assert_eq!(summary_of(&t, Level::Cluster, 32), (16, 2, 2), "no module level: the core");
-    assert_eq!(t.mask(Level::Node, 0), 0xffff_ffff, "one node: the package");
+    assert_eq!(bits(t.mask(Level::Node, 0)), 0xffff_ffff, "one node: the package");
 }
 
 #[test]
@@ -403,11 +408,11 @@ fn amd_nodes_per_package_split_the_package() {
     let s = c.shape();
     assert_eq!(s.nodes_per_package, 2);
     let t = from_apic(&s, 64);
-    assert_eq!(t.mask(Level::Node, 0), 0xffff);
-    assert_eq!(t.mask(Level::Node, 16), 0xffff_0000);
-    assert_eq!(t.mask(Level::Node, 32), 0xffff_0000_0000);
-    assert_eq!(t.mask(Level::Package, 0), 0xffff_ffff);
-    assert_eq!(t.mask(Level::Package, 63), 0xffff_ffff_0000_0000);
+    assert_eq!(bits(t.mask(Level::Node, 0)), 0xffff);
+    assert_eq!(bits(t.mask(Level::Node, 16)), 0xffff_0000);
+    assert_eq!(bits(t.mask(Level::Node, 32)), 0xffff_0000_0000);
+    assert_eq!(bits(t.mask(Level::Package, 0)), 0xffff_ffff);
+    assert_eq!(bits(t.mask(Level::Package, 63)), 0xffff_ffff_0000_0000);
 }
 
 #[test]

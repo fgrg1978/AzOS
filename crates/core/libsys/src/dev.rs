@@ -10,7 +10,7 @@ use azos_abi::cap::{targets::Endpoint, CapRef};
 
 /// Descriptor-form `SYS_IPC_CALL` on endpoint `.0`.
 #[derive(Clone, Copy, Debug)]
-pub struct Ep(pub u32);
+pub struct Ep(pub azos_abi::cap::HandleWord);
 
 impl Transport for Ep {
     fn call(&self, msg: &mut MsgDesc) -> azos_idl::Result {
@@ -19,7 +19,7 @@ impl Transport for Ep {
 }
 
 /// `CapRef` for an endpoint word. Any other word is `CapKind`, the refusal a call through it would meet.
-fn endpoint(w: u32) -> Result<CapRef<'static, Endpoint>, IdlError> {
+fn endpoint(w: azos_abi::cap::HandleWord) -> Result<CapRef<'static, Endpoint>, IdlError> {
     CapRef::from_raw(w).ok_or(IdlError::Transport(-(azos_abi::error::Status::CapKind as isize)))
 }
 
@@ -32,7 +32,7 @@ fn transport(e: azos_abi::call_error::IpcError) -> IdlError {
 
 /// Register-form `SYS_IPC_CALL` on endpoint `.0`: four words each way, no capability. Only an interface declared `words = 4`.
 #[derive(Clone, Copy, Debug)]
-pub struct Regs(pub u32);
+pub struct Regs(pub azos_abi::cap::HandleWord);
 
 impl Transport for Regs {
     fn call(&self, msg: &mut MsgDesc) -> azos_idl::Result {
@@ -53,9 +53,9 @@ impl Transport for Regs {
 }
 
 /// This task's endpoint for host key `key` (`azos_devif::key`) and `badge`, or `None` if the topology row does not grant it.
-pub fn lookup(key: u16, badge: u32) -> Option<u32> {
+pub fn lookup(key: u16, badge: u32) -> Option<azos_abi::cap::HandleWord> {
     let h = cap_lookup_host(key, badge);
-    (h > 0).then_some(h as u32)
+    (h > 0).then_some(h as azos_abi::cap::HandleWord)
 }
 
 pub fn succeeded<T>(r: azos_idl::Result<Out<T>>) -> bool {
@@ -86,7 +86,7 @@ pub fn reply_value<T: Wire>(words: &[u64; azos_idl::MSG_WORDS_MAX]) -> Result<T,
 }
 
 /// Fill `buf` from the entropy pool behind `ep` (`READ`). `NOT_READY` leaves `buf` untouched (pool unseeded). `DENIED` without `READ`. `NO_SERVER` if the call missed the kernel.
-pub fn entropy_read(ep: u32, buf: &mut [u8]) -> Result<(), u32> {
+pub fn entropy_read(ep: azos_abi::cap::HandleWord, buf: &mut [u8]) -> Result<(), u32> {
     let mut c = EntropyClient::new(Ep(ep));
     let mut done = 0;
     while done < buf.len() {
@@ -111,7 +111,7 @@ pub fn entropy_read(ep: u32, buf: &mut [u8]) -> Result<(), u32> {
 }
 
 /// Mix `bytes` into the pool behind `ep` (`WRITE`), credited. `DENIED` without `WRITE`. `NO_SERVER` if the call missed the kernel.
-pub fn entropy_feed(ep: u32, bytes: &[u8]) -> Result<(), u32> {
+pub fn entropy_feed(ep: azos_abi::cap::HandleWord, bytes: &[u8]) -> Result<(), u32> {
     let mut c = EntropyClient::new(Ep(ep));
     for chunk in bytes.chunks(entropy::FEED_WORDS * 8) {
         let mut words = [0u64; entropy::FEED_WORDS];
@@ -133,7 +133,7 @@ pub fn entropy_feed(ep: u32, bytes: &[u8]) -> Result<(), u32> {
 
 /// `X25519(link static key, peer)` into `shared` through `ep` (`READ`): the kernel's `LinkKey::link_dh`. The key stays in the kernel; the base point as `peer` gives the link's public key.
 /// `NOT_READY` if the kernel holds no key, `BAD_ARGUMENT` for a low-order `peer`, `DENIED` without `READ`, `NO_SERVER` if the call missed the kernel.
-pub fn link_dh(ep: u32, peer: &[u8; linkkey::KEY_WORDS * 8], shared: &mut [u8; linkkey::KEY_WORDS * 8]) -> Result<(), u32> {
+pub fn link_dh(ep: azos_abi::cap::HandleWord, peer: &[u8; linkkey::KEY_WORDS * 8], shared: &mut [u8; linkkey::KEY_WORDS * 8]) -> Result<(), u32> {
     let mut words = [0u64; linkkey::KEY_WORDS];
     for (i, b) in peer.iter().enumerate() {
         words[i / 8] |= (*b as u64) << (8 * (i % 8));
@@ -156,7 +156,7 @@ pub fn link_dh(ep: u32, peer: &[u8; linkkey::KEY_WORDS * 8], shared: &mut [u8; l
 
 /// Pinned companion Noise public key from `ep` (`READ`): `Ok(Some)` is the `Noise_IK` pin, `Ok(None)` is nothing pinned (no link).
 /// `Err` (`DENIED`, `NO_SERVER`) is a failed call, not "nothing pinned".
-pub fn companion_pk_read(ep: u32) -> Result<Option<[u8; linkkey::KEY_WORDS * 8]>, u32> {
+pub fn companion_pk_read(ep: azos_abi::cap::HandleWord) -> Result<Option<[u8; linkkey::KEY_WORDS * 8]>, u32> {
     let mut c = LinkKeyClient::new(Ep(ep));
     let out = match c.companion_pk() {
         Ok(o) => o,
@@ -177,20 +177,20 @@ pub fn companion_pk_read(ep: u32) -> Result<Option<[u8; linkkey::KEY_WORDS * 8]>
 
 /// Read the sensor behind `ep` (`READ`) into `buf`, as far as it fits. The stamp is on [`crate::vdso_now_ns`]'s clock.
 /// `NOT_READY` if the driver has nothing yet. `UNSUPPORTED` for LiDAR and camera. `DENIED` without `READ`. `NO_SERVER` if the call missed the kernel.
-pub fn sensor_read(ep: u32, buf: &mut [u8]) -> Result<Sample, u32> {
+pub fn sensor_read(ep: azos_abi::cap::HandleWord, buf: &mut [u8]) -> Result<Sample, u32> {
     let s = value(SensorClient::new(Ep(ep)).read())?;
     s.copy_to(buf);
     Ok(s)
 }
 
 /// Publish the sensor behind `ep` into this task's vDSO page ([`crate::vdso_task_map`] first). `Ok(false)`: bound, but no interrupt-safe source, so the slot stays unpublished.
-pub fn sensor_bind_vdso(ep: u32) -> Result<bool, u32> {
+pub fn sensor_bind_vdso(ep: azos_abi::cap::HandleWord) -> Result<bool, u32> {
     value(SensorClient::new(Ep(ep)).bind_vdso())
 }
 
 /// Anonymous read-write memory the kernel copies a camera frame into. Released on drop.
 pub struct FrameBuffer {
-    cap: u32,
+    cap: azos_abi::cap::HandleWord,
     base: *const u8,
     bytes: usize,
 }
@@ -206,37 +206,28 @@ impl FrameBuffer {
 /// A [`FrameBuffer`] of at least `bytes` (ask with [`frame_buffer_bytes`]). `FAULT` if the object could not be made or mapped.
 pub fn frame_buffer(bytes: usize) -> Result<FrameBuffer, u32> {
     let pages = bytes.div_ceil(crate::PAGE_SIZE).max(1);
-    let cap = crate::shm_create_typed(pages as u64, crate::SHM_RW);
-    if cap <= 0 {
-        return Err(outcome::FAULT);
-    }
-    let cap = cap as u32;
-    let va = crate::shm_map_typed(cap);
-    if va <= 0 {
-        let _ = crate::shm_release_typed(cap);
-        return Err(outcome::FAULT);
-    }
-    Ok(FrameBuffer { cap, base: va as usize as *const u8, bytes: pages * crate::PAGE_SIZE })
+    let (cap, base) = crate::mem::create_mapped(pages as u64, crate::SHM_RW).map_err(|_| outcome::FAULT)?;
+    Ok(FrameBuffer { cap: cap.into_raw(), base: base.as_ptr(), bytes: pages * crate::PAGE_SIZE })
 }
 
 impl Drop for FrameBuffer {
     fn drop(&mut self) {
-        let _ = crate::shm_release_typed(self.cap);
+        let _ = crate::mem::release(self.cap);
     }
 }
 
 /// Least buffer [`frame_next`] accepts, from `ep` (`READ`). `NO_SERVER` if the call missed the kernel.
-pub fn frame_buffer_bytes(ep: u32) -> Result<u32, u32> {
+pub fn frame_buffer_bytes(ep: azos_abi::cap::HandleWord) -> Result<u32, u32> {
     value(FrameClient::new(Ep(ep)).buffer_bytes())
 }
 
 /// Copy the newest frame this task has not taken into `buf`. The first call joins as a reader.
 /// `NOT_READY` if none yet, `BUSY` if every reader slot is taken, `DENIED` without `READ`, `BAD_ARGUMENT` if too small, `UNSUPPORTED` if the kernel cannot write it, `REFUSED` with no `cam` effect.
-pub fn frame_next(ep: u32, buf: &mut FrameBuffer) -> Result<frame::Meta, u32> {
+pub fn frame_next(ep: azos_abi::cap::HandleWord, buf: &mut FrameBuffer) -> Result<frame::Meta, u32> {
     value(FrameClient::new(Ep(ep)).next(Cap::<frame::FrameBuf>::from_raw(buf.cap)))
 }
 
-pub fn frame_close(ep: u32) -> Result<(), u32> {
+pub fn frame_close(ep: azos_abi::cap::HandleWord) -> Result<(), u32> {
     value(FrameClient::new(Ep(ep)).close())
 }
 
@@ -249,20 +240,20 @@ fn name_words(user: &[u8]) -> Option<[u64; keys::NAME_WORDS]> {
 }
 
 /// Report a login decision to `ep` (`WRITE`). `kind` is a [`keys::report_kind`]. `user` is the name (empty: none).
-pub fn keys_login_report(ep: u32, kind: u32, admitted: bool, attempt: u32, reason: u32, user: &[u8]) -> Result<(), u32> {
+pub fn keys_login_report(ep: azos_abi::cap::HandleWord, kind: u32, admitted: bool, attempt: u32, reason: u32, user: &[u8]) -> Result<(), u32> {
     // A name the interface cannot carry is about nobody. The decision is reported all the same.
     let user = name_words(user).unwrap_or([0; keys::NAME_WORDS]);
     value(KeysClient::new(Ep(ep)).login_report(kind, admitted as u32, attempt, reason, user))
 }
 
 /// Arm this Domain's one-shot grant for `user`, admitted by this task. The next `SPAWN_F_USER` spawn is that user's session.
-pub fn keys_login_grant(ep: u32, user: &[u8]) -> Result<u32, u32> {
+pub fn keys_login_grant(ep: azos_abi::cap::HandleWord, user: &[u8]) -> Result<u32, u32> {
     let user = name_words(user).ok_or(outcome::BAD_ARGUMENT)?;
     value(KeysClient::new(Ep(ep)).login_grant(user))
 }
 
 /// Drop this task's armed grant, and with `end_session` its open key session.
-pub fn keys_login_drop(ep: u32, end_session: bool) -> Result<(), u32> {
+pub fn keys_login_drop(ep: azos_abi::cap::HandleWord, end_session: bool) -> Result<(), u32> {
     value(KeysClient::new(Ep(ep)).login_drop(end_session as u32))
 }
 
@@ -274,31 +265,20 @@ fn with_key_buf<R>(input: &[u8], f: impl FnOnce(*const u8, Cap<keys::KeyBuf>) ->
     }
     let pages = input.len().div_ceil(crate::PAGE_SIZE).max(1);
     let kind = if pages > 1 { SHM_KIND_CONTIG << SHM_CREATE_KIND_SHIFT } else { 0 };
-    let cap = crate::shm_create_typed(pages as u64, crate::SHM_RW | kind);
-    if cap <= 0 {
-        return Err(outcome::FAULT);
-    }
-    let cap = cap as u32;
-    let va = crate::shm_map_typed(cap);
-    let out = if va <= 0 {
-        Err(outcome::FAULT)
-    } else {
-        let base = va as usize as *mut u8;
-        // SAFETY: `base` is the start of a `pages`-page read-write mapping this task owns until `shm_release_typed`, and `input` fits in it.
-        let mapped = unsafe { core::slice::from_raw_parts_mut(base, pages * crate::PAGE_SIZE) };
-        mapped[..input.len()].copy_from_slice(input);
-        let result = f(mapped.as_mut_ptr(), Cap::<keys::KeyBuf>::from_raw(cap));
-        // The exchange input ends with the shared secret, including when signing fails.
-        crate::rand::wipe(&mut mapped[..input.len()]);
-        result
-    };
-    let _ = crate::shm_release_typed(cap);
-    out
+    let (cap, base) = crate::mem::create_mapped(pages as u64, crate::SHM_RW | kind).map_err(|_| outcome::FAULT)?;
+    // SAFETY: `base` is the start of a `pages`-page read-write mapping this task owns until the release below, and `input` fits in it.
+    let mapped = unsafe { core::slice::from_raw_parts_mut(base.as_ptr(), pages * crate::PAGE_SIZE) };
+    mapped[..input.len()].copy_from_slice(input);
+    let result = f(mapped.as_mut_ptr(), Cap::<keys::KeyBuf>::from_raw(cap.raw()));
+    // The exchange input ends with the shared secret, including when signing fails.
+    crate::rand::wipe(&mut mapped[..input.len()]);
+    let _ = crate::mem::release(cap);
+    result
 }
 
 /// Sign `msg` (1..=[`keys::SIGN_MSG_MAX`] bytes) with key `key` on `ep` (`READ`). Ed25519, 64 bytes, through a memory object released before return.
 /// `DENIED` (policy, owner, image, or uses), `NO_RESOURCE` if `key` is not a key, `BAD_ARGUMENT`, `FAULT` if the object failed, `NO_SERVER` if the call missed the interface.
-pub fn keys_sign(ep: u32, key: u32, msg: &[u8]) -> Result<[u8; keys::SIG_BYTES], u32> {
+pub fn keys_sign(ep: azos_abi::cap::HandleWord, key: u32, msg: &[u8]) -> Result<[u8; keys::SIG_BYTES], u32> {
     if msg.is_empty() || msg.len() > keys::SIGN_MSG_MAX {
         return Err(outcome::BAD_ARGUMENT);
     }
@@ -306,7 +286,7 @@ pub fn keys_sign(ep: u32, key: u32, msg: &[u8]) -> Result<[u8; keys::SIG_BYTES],
 }
 
 /// A fresh cookie for this task's next server KEXINIT (`WRITE`); [`keys_sign_kex`] spends it.
-pub fn keys_kex_cookie(ep: u32) -> Result<[u8; keys::COOKIE_BYTES], u32> {
+pub fn keys_kex_cookie(ep: azos_abi::cap::HandleWord) -> Result<[u8; keys::COOKIE_BYTES], u32> {
     let [a, b] = value(KeysClient::new(Ep(ep)).kex_cookie())?;
     let mut c = [0u8; keys::COOKIE_BYTES];
     c[..8].copy_from_slice(&a.to_le_bytes());
@@ -316,7 +296,7 @@ pub fn keys_kex_cookie(ep: u32) -> Result<[u8; keys::COOKIE_BYTES], u32> {
 
 /// Sign the SSH exchange hash of `input` (the RFC 4253 section 8 hash input, 1..=[`keys::KEX_INPUT_MAX`] bytes) with `key` (`READ`): the kernel hashes it, finds this task's cookie in the server KEXINIT, and takes the hash as the session id a login proof may name.
 /// `DENIED` with no cookie or one the input does not carry; otherwise as [`keys_sign`].
-pub fn keys_sign_kex(ep: u32, key: u32, input: &[u8]) -> Result<[u8; keys::SIG_BYTES], u32> {
+pub fn keys_sign_kex(ep: azos_abi::cap::HandleWord, key: u32, input: &[u8]) -> Result<[u8; keys::SIG_BYTES], u32> {
     if input.is_empty() || input.len() > keys::KEX_INPUT_MAX {
         return Err(outcome::BAD_ARGUMENT);
     }
@@ -338,7 +318,7 @@ fn signed(input: &[u8], call: impl FnOnce(Cap<keys::KeyBuf>) -> azos_idl::Result
 
 /// Show the kernel the client's signature of the public-key login of `user` (`WRITE`): the ssh-ed25519 `key`, the SSH session id and the 64-byte signature. Good for the next admitted [`keys_login_report`] of this task, once.
 /// `DENIED` if the key is not the user's or the signature does not verify, `BAD_ARGUMENT` for a name the interface cannot carry.
-pub fn keys_login_prove(ep: u32, user: &[u8], key: &[u8; 32], session_id: &[u8; 32], signature: &[u8; 64]) -> Result<(), u32> {
+pub fn keys_login_prove(ep: azos_abi::cap::HandleWord, user: &[u8], key: &[u8; 32], session_id: &[u8; 32], signature: &[u8; 64]) -> Result<(), u32> {
     let user = name_words(user).ok_or(outcome::BAD_ARGUMENT)?;
     let mut proof = [0u8; keys::PROOF_BYTES];
     proof[..32].copy_from_slice(key);

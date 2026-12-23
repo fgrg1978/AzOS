@@ -1,20 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Slots up to `MAX_SMALL`, then a private mapping. Headers carry a cookie checksum. A freed small chunk waits in quarantine until the budget or a pressure `trim`, and poison is checked when it leaves.
-//! A free is looked up in the mapping table before any read. Blocks stay mapped. Large mappings are unmapped on free. Guard pages sit unmapped on both sides of every mapping.
+//! Slots up to `MAX_SMALL`, then a private mapping. Headers carry a keyed checksum. A freed small chunk waits in quarantine until the budget or a pressure `trim`, and poison is checked when it leaves.
+//! A free is looked up in the mapping table before any read. The table starts inline and moves to mappings of its own as it fills, so no allocation fails for want of a table entry. Blocks stay mapped. Large mappings are unmapped on free. Guard pages sit unmapped on both sides of every mapping.
 
-use core::mem::size_of;
+
+#[path = "sip.rs"]
+mod sip;
+use sip::{header_sum, sip13};
+
+use crate::chunk::{poison, poison_gap, rd, wr};
+use crate::table::{Map, Table};
 
 /// Chunk header size, and the allocator's minimum alignment.
 pub const HDR: usize = 16;
 /// Slot sizes (header included), ascending. Four steps per doubling above 128.
 pub const SLOT: [usize; NCLASS] = [
     32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 640, 768, 896, 1024,
-    1280, 1536, 1792, 2048,
+    1280, 1536, 1792, 2048, 2560, 3072, 3584, 4096, 5120, 6144, 7168, 8192, 10240, 12288, 14336,
+    16384, 20480, 24576, 28672, 32768,
 ];
-pub const NCLASS: usize = 23;
+pub const NCLASS: usize = 39;
 /// Largest slot; a request needing more than this is a large allocation.
-pub const MAX_SMALL: usize = 2048;
+pub const MAX_SMALL: usize = 32768;
+/// Slots a block holds at least, whatever the configured block size.
+const BLOCK_SLOTS: usize = 2;
 /// `class` value of a header (and a mapping) that is a large allocation.
 pub const LARGE: u8 = 0xff;
 /// Free-list hops a random pop chooses among.
@@ -26,9 +35,11 @@ pub const POISON_SPAN: usize = 512;
 /// The fill byte.
 pub const POISON: u8 = 0xa5;
 
-const ST_AVAIL: u8 = 0;
-const ST_ALLOC: u8 = 1;
-const ST_QUAR: u8 = 2;
+pub(crate) const ST_AVAIL: u8 = 0;
+pub(crate) const ST_ALLOC: u8 = 1;
+pub(crate) const ST_QUAR: u8 = 2;
+/// In a thread cache: handed out by the heap and not yet allocated, or freed and not yet returned.
+pub(crate) const ST_CACHED: u8 = 3;
 
 /// What the engine detected. Every one of them is fatal to the program.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -124,6 +135,8 @@ pub struct Stats {
     pub blocks: u32,
     pub large_maps: u32,
     pub large_unmaps: u32,
+    /// Mappings made for the mapping table itself (growth and shrink).
+    pub table_maps: u32,
     /// [`Heap::trim`]s that found something in quarantine, and the chunks they
     /// gave back.
     pub trims: u32,
@@ -131,17 +144,10 @@ pub struct Stats {
     /// Chunks in quarantine now, and their slot bytes.
     pub quarantined: u32,
     pub quarantined_bytes: usize,
-    /// A strong draw keyed the cookie and placement.
+    /// A strong draw keyed the headers and placement.
     pub seeded: bool,
     /// The last fault, set just before [`Sys::fault`] is called.
     pub last_fault: Option<(Fault, usize)>,
-}
-
-#[derive(Clone, Copy)]
-struct Map {
-    base: usize,
-    len: usize,
-    class: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -162,20 +168,40 @@ impl Class {
 }
 
 #[derive(Clone, Copy)]
-struct Hdr {
-    size: usize,
-    class: u8,
-    state: u8,
-    front: u32,
+pub(crate) struct Hdr {
+    pub size: usize,
+    pub class: u8,
+    pub state: u8,
+    pub front: u32,
 }
 
-#[inline]
-fn mix(mut x: u64) -> u64 {
-    x ^= x >> 33;
-    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
-    x ^= x >> 33;
-    x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
-    x ^ (x >> 33)
+pub(crate) fn hdr_write(key: [u64; 2], p: usize, size: usize, class: u8, state: u8, front: u32) {
+    let w0 = size as u64 | (class as u64) << 48 | (state as u64) << 56;
+    let w1 = front as u64 | (header_sum(key, p, w0, front) as u64) << 32;
+    wr(p - HDR, w0);
+    wr(p - HDR + 8, w1);
+}
+
+/// `None`: the checksum is not the header's.
+pub(crate) fn hdr_read(key: [u64; 2], p: usize) -> Option<Hdr> {
+    let (w0, w1) = (rd(p - HDR), rd(p - HDR + 8));
+    let front = w1 as u32;
+    if (w1 >> 32) as u32 != header_sum(key, p, w0, front) {
+        return None;
+    }
+    Some(Hdr { size: (w0 & 0xffff_ffff_ffff) as usize, class: (w0 >> 48) as u8, state: (w0 >> 56) as u8, front })
+}
+
+/// Bytes of a free chunk's body that carry poison, from its second word.
+pub(crate) fn poison_len(c: usize) -> usize {
+    (SLOT[c] - HDR - 8).min(POISON_SPAN)
+}
+
+/// What a thread cache reads from the heap once.
+#[derive(Clone, Copy)]
+pub struct CacheParams {
+    pub key: [u64; 2],
+    pub poison: bool,
 }
 
 #[inline]
@@ -183,18 +209,8 @@ fn align_up(v: usize, a: usize) -> usize {
     (v + a - 1) & !(a - 1)
 }
 
-#[inline]
-unsafe fn rd(a: usize) -> u64 {
-    (a as *const u64).read()
-}
-
-#[inline]
-unsafe fn wr(a: usize, v: u64) {
-    (a as *mut u64).write(v)
-}
-
 /// The smallest class whose slot holds `need` bytes (header included).
-fn class_for(need: usize) -> Option<usize> {
+pub(crate) fn class_for(need: usize) -> Option<usize> {
     if need > MAX_SMALL {
         return None;
     }
@@ -205,12 +221,12 @@ pub struct Heap<S: Sys, const MAPS: usize, const QN: usize> {
     sys: S,
     cfg: Config,
     ready: bool,
-    cookie: u64,
-    rng: [u64; 4],
+    header_key: [u64; 2],
+    placement_key: [u64; 2],
+    placement_counter: u64,
+    link_mask: u64,
     have_entropy: bool,
-    block: usize,
-    maps: [Map; MAPS],
-    nmaps: usize,
+    table: Table<MAPS>,
     classes: [Class; NCLASS],
     q: [usize; QN],
     qn: usize,
@@ -224,12 +240,12 @@ impl<S: Sys, const MAPS: usize, const QN: usize> Heap<S, MAPS, QN> {
             sys,
             cfg,
             ready: false,
-            cookie: 0,
-            rng: [0; 4],
+            header_key: [0; 2],
+            placement_key: [0; 2],
+            placement_counter: 0,
+            link_mask: 0,
             have_entropy: false,
-            block: 0,
-            maps: [Map { base: 0, len: 0, class: 0 }; MAPS],
-            nmaps: 0,
+            table: Table::new(),
             classes: [Class::EMPTY; NCLASS],
             q: [0; QN],
             qn: 0,
@@ -241,6 +257,7 @@ impl<S: Sys, const MAPS: usize, const QN: usize> Heap<S, MAPS, QN> {
                 blocks: 0,
                 large_maps: 0,
                 large_unmaps: 0,
+                table_maps: 0,
                 trims: 0,
                 trimmed: 0,
                 quarantined: 0,
@@ -253,6 +270,7 @@ impl<S: Sys, const MAPS: usize, const QN: usize> Heap<S, MAPS, QN> {
 
     pub fn stats(&self) -> Stats {
         let mut s = self.stats;
+        s.table_maps = self.table.mappings();
         s.quarantined = self.qn as u32;
         s.quarantined_bytes = self.qbytes;
         s
@@ -297,18 +315,14 @@ impl<S: Sys, const MAPS: usize, const QN: usize> Heap<S, MAPS, QN> {
         if self.ready {
             return true;
         }
-        self.block = align_up(self.cfg.block_bytes.max(MAX_SMALL), S::PAGE);
-        let mut seed = [0u8; 40];
+        let mut seed = [0u8; 32];
         match self.sys.entropy(&mut seed) {
             SeedStatus::Busy => return false,
             SeedStatus::Weak | SeedStatus::None if self.cfg.seed_required => self.raise(Fault::SeedMissing, 0),
             status @ (SeedStatus::Strong | SeedStatus::Weak) => {
                 let w = |i: usize| u64::from_le_bytes(seed[i * 8..i * 8 + 8].try_into().unwrap());
-                self.cookie = w(0) | 1;
-                self.rng = [w(1), w(2), w(3), w(4)];
-                if self.rng == [0; 4] {
-                    self.rng[0] = 1;
-                }
+                self.header_key = [w(0), w(1)];
+                self.placement_key = [w(2), w(3)];
                 self.have_entropy = true;
                 self.stats.seeded = status == SeedStatus::Strong;
                 if status == SeedStatus::Weak {
@@ -317,7 +331,7 @@ impl<S: Sys, const MAPS: usize, const QN: usize> Heap<S, MAPS, QN> {
             }
             SeedStatus::None => {
                 // Not secret: the checksum still catches accidents.
-                self.cookie = mix(self as *const Self as usize as u64 ^ 0x4157_4f53_414c_4c43) | 1;
+                self.header_key = [self as *const Self as usize as u64, 0x4157_4f53_414c_4c43];
                 if self.cfg.randomize {
                     self.sys.note(b"[ualloc] no kernel entropy: header key predictable, placement not randomized");
                 } else {
@@ -325,21 +339,17 @@ impl<S: Sys, const MAPS: usize, const QN: usize> Heap<S, MAPS, QN> {
                 }
             }
         }
+        // The link mask can appear in freed slots. Its empty message is distinct
+        // from every three-word header authenticated under the same key.
+        self.link_mask = sip13(self.header_key, &[]);
         self.ready = true;
         true
     }
 
     fn next_u64(&mut self) -> u64 {
-        let s = &mut self.rng;
-        let r = s[0].wrapping_add(s[3]).rotate_left(23).wrapping_add(s[0]);
-        let t = s[1] << 17;
-        s[2] ^= s[0];
-        s[3] ^= s[1];
-        s[1] ^= s[2];
-        s[0] ^= s[3];
-        s[2] ^= t;
-        s[3] = s[3].rotate_left(45);
-        r
+        let counter = self.placement_counter;
+        self.placement_counter = counter.wrapping_add(1);
+        sip13(self.placement_key, &[counter])
     }
 
     /// Shuffle placement when configured and a strong or weak draw supplied the stream.
@@ -356,61 +366,20 @@ impl<S: Sys, const MAPS: usize, const QN: usize> Heap<S, MAPS, QN> {
     }
 
 
-    fn csum(&self, p: usize, w0: u64, front: u32) -> u32 {
-        let h = mix(mix(self.cookie ^ p as u64) ^ w0) ^ (front as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        ((h ^ (h >> 32)) as u32) | 1
-    }
-
     fn put_hdr(&self, p: usize, size: usize, class: u8, state: u8, front: u32) {
-        let w0 = size as u64 | (class as u64) << 48 | (state as u64) << 56;
-        let w1 = front as u64 | (self.csum(p, w0, front) as u64) << 32;
-        // SAFETY: `p - HDR .. p` lies in a mapping the caller found in the table
-        // (or just mapped).
-        unsafe {
-            wr(p - HDR, w0);
-            wr(p - HDR + 8, w1);
-        }
+        hdr_write(self.header_key, p, size, class, state, front)
     }
 
     fn get_hdr(&self, p: usize) -> Option<Hdr> {
-        // SAFETY: as `put_hdr`.
-        let (w0, w1) = unsafe { (rd(p - HDR), rd(p - HDR + 8)) };
-        let front = w1 as u32;
-        if (w1 >> 32) as u32 != self.csum(p, w0, front) {
-            return None;
-        }
-        Some(Hdr { size: (w0 & 0xffff_ffff_ffff) as usize, class: (w0 >> 48) as u8, state: (w0 >> 56) as u8, front })
+        hdr_read(self.header_key, p)
     }
 
-
-    /// Index of the mapping holding `a`.
-    fn find_map(&self, a: usize) -> Option<usize> {
-        let i = self.maps[..self.nmaps].partition_point(|m| m.base <= a);
-        let m = self.maps[i.checked_sub(1)?];
-        (a < m.base + m.len).then_some(i - 1)
-    }
-
-    fn insert_map(&mut self, m: Map) -> bool {
-        if self.nmaps == MAPS {
-            return false;
-        }
-        let i = self.maps[..self.nmaps].partition_point(|x| x.base < m.base);
-        self.maps.copy_within(i..self.nmaps, i + 1);
-        self.maps[i] = m;
-        self.nmaps += 1;
-        true
-    }
-
-    fn remove_map(&mut self, i: usize) {
-        self.maps.copy_within(i + 1..self.nmaps, i);
-        self.nmaps -= 1;
-    }
 
     /// Is `b` the start of a slot of class `c` in one of its blocks?
     fn slot_ok(&self, c: usize, b: usize) -> bool {
-        match self.find_map(b) {
+        match self.table.find(b) {
             Some(i) => {
-                let m = self.maps[i];
+                let m = self.table.get(i);
                 let s = SLOT[c];
                 m.class == c as u8 && (b - m.base) % s == 0 && b + s <= m.base + m.len / s * s
             }
@@ -420,9 +389,8 @@ impl<S: Sys, const MAPS: usize, const QN: usize> Heap<S, MAPS, QN> {
 
 
     /// `size` bytes aligned to `align` (a power of two, at most the page
-    /// size), or null: out of memory, a mapping table full, or a request the
-    /// system refuses. The memory is NOT zeroed (a recycled chunk holds the
-    /// poison or old data).
+    /// size), or null: out of memory or a request the system refuses. The
+    /// memory is NOT zeroed (a recycled chunk holds the poison or old data).
     pub fn alloc(&mut self, size: usize, align: usize) -> *mut u8 {
         if !self.ensure_init() {
             return core::ptr::null_mut();
@@ -479,15 +447,16 @@ impl<S: Sys, const MAPS: usize, const QN: usize> Heap<S, MAPS, QN> {
             if self.sys.pressure() && self.trim() != 0 && self.classes[c].free_len != 0 {
                 return true;
             }
-            let Some(base) = self.sys.map(self.block) else { return false };
-            if !self.insert_map(Map { base, len: self.block, class: c as u8 }) {
-                self.sys.unmap(base, self.block);
+            let len = align_up(self.cfg.block_bytes.max(s * BLOCK_SLOTS), S::PAGE);
+            if !self.table.reserve(&mut self.sys) {
                 return false;
             }
+            let Some(base) = self.sys.map(len) else { return false };
+            self.table.insert(Map { base, len, class: c as u8 });
             self.stats.blocks += 1;
             let cl = &mut self.classes[c];
             cl.cur = base;
-            cl.end = base + self.block / s * s;
+            cl.end = base + len / s * s;
         }
         let n = ((self.classes[c].end - self.classes[c].cur) / s).min(FRESH);
         let cur = self.classes[c].cur;
@@ -507,13 +476,13 @@ impl<S: Sys, const MAPS: usize, const QN: usize> Heap<S, MAPS, QN> {
     }
 
     fn link(&self, next: usize) -> u64 {
-        next as u64 ^ self.cookie.rotate_left(29)
+        next as u64 ^ self.link_mask
     }
 
     /// The slot `node` points to, checked.
     fn next_of(&mut self, c: usize, node: usize) -> usize {
-        // SAFETY: `node` passed `slot_ok`: inside a block of the table.
-        let next = (unsafe { rd(node + HDR) } ^ self.cookie.rotate_left(29)) as usize;
+        // `node` passed `slot_ok`: inside a block of the table.
+        let next = (rd(node + HDR) ^ self.link_mask) as usize;
         if next != 0 && !self.slot_ok(c, next) {
             self.raise(Fault::FreelistCorrupt, node);
         }
@@ -541,15 +510,15 @@ impl<S: Sys, const MAPS: usize, const QN: usize> Heap<S, MAPS, QN> {
             _ => self.raise(Fault::FreelistCorrupt, cur),
         }
         if self.cfg.poison {
-            let n = (SLOT[c] - HDR - 8).min(POISON_SPAN);
+            let n = poison_len(c);
             self.check_poison(cur + HDR + 8, n);
         }
         if prev == 0 {
             self.classes[c].head = next;
         } else {
             let l = self.link(next);
-            // SAFETY: `prev` was checked by `slot_ok` on the way here.
-            unsafe { wr(prev + HDR, l) };
+            // `prev` was checked by `slot_ok` on the way here.
+            wr(prev + HDR, l);
         }
         self.classes[c].free_len -= 1;
         cur
@@ -572,11 +541,11 @@ impl<S: Sys, const MAPS: usize, const QN: usize> Heap<S, MAPS, QN> {
             len = l;
             x_max = (len - room) & !(align - 1);
         }
-        let Some(base) = self.sys.map(len) else { return 0 };
-        if !self.insert_map(Map { base, len, class: LARGE }) {
-            self.sys.unmap(base, len);
+        if !self.table.reserve(&mut self.sys) {
             return 0;
         }
+        let Some(base) = self.sys.map(len) else { return 0 };
+        self.table.insert(Map { base, len, class: LARGE });
         self.stats.large_maps += 1;
         let x = if self.random() {
             x_min + align * self.rand((x_max - x_min) / align + 1)
@@ -594,20 +563,23 @@ impl<S: Sys, const MAPS: usize, const QN: usize> Heap<S, MAPS, QN> {
     /// was allocated with. A pointer this heap did not hand out, or hands out
     /// no more, is a [`Fault`].
     pub fn free(&mut self, p: *mut u8, size: Option<usize>) {
-        let a = p as usize;
+        self.free_state(p as usize, size, ST_ALLOC)
+    }
+
+    fn free_state(&mut self, a: usize, size: Option<usize>, want: u8) {
         if a == 0 {
             return;
         }
         if !self.ensure_init() || a % HDR != 0 {
             self.raise(Fault::InvalidFree, a);
         }
-        let Some(mi) = self.find_map(a) else { self.raise(Fault::InvalidFree, a) };
-        let m = self.maps[mi];
+        let Some(mi) = self.table.find(a) else { self.raise(Fault::InvalidFree, a) };
+        let m = self.table.get(mi);
         if a - m.base < HDR {
             self.raise(Fault::InvalidFree, a);
         }
         let Some(h) = self.get_hdr(a) else { self.raise(Fault::HeaderCorrupt, a) };
-        if h.state != ST_ALLOC {
+        if h.state != want {
             self.raise(Fault::DoubleFree, a);
         }
         if h.class != m.class {
@@ -620,23 +592,82 @@ impl<S: Sys, const MAPS: usize, const QN: usize> Heap<S, MAPS, QN> {
         if m.class == LARGE {
             self.free_large(mi, a, h);
         } else {
-            self.free_small(m, a, h);
+            self.free_small(m, a, h, want == ST_CACHED);
         }
     }
 
+    /// What a thread cache needs to check a header without the heap; `None` while the heap cannot seed itself.
+    pub fn cache_params(&mut self) -> Option<CacheParams> {
+        if !self.ensure_init() {
+            return None;
+        }
+        Some(CacheParams { key: self.header_key, poison: self.cfg.poison })
+    }
+
+    /// Hand up to `out.len()` chunks of class `c` to a thread cache, in the cached state. Returns how many.
+    pub fn cache_refill(&mut self, c: usize, out: &mut [usize]) -> usize {
+        let mut n = 0;
+        while n < out.len() {
+            let Some(b) = self.take_slot(c) else { break };
+            let p = b + HDR;
+            if self.cfg.poison {
+                poison(p + 8, poison_len(c));
+            }
+            self.put_hdr(p, 0, c as u8, ST_CACHED, 0);
+            out[n] = p;
+            n += 1;
+        }
+        self.stats.allocs += n as u64;
+        n
+    }
+
+    /// A freed chunk from a thread cache goes the way of any freed chunk: quarantine first.
+    pub fn cache_free(&mut self, p: usize) {
+        self.free_state(p, None, ST_CACHED);
+    }
+
+    /// A chunk a thread cache never handed out goes back to the free list.
+    pub fn cache_return(&mut self, p: usize) {
+        let Some(mi) = self.table.find(p) else { self.raise(Fault::InvalidFree, p) };
+        let m = self.table.get(mi);
+        if m.class == LARGE || p - m.base < HDR {
+            self.raise(Fault::InvalidFree, p);
+        }
+        match self.get_hdr(p) {
+            Some(h) if h.state == ST_CACHED && h.class == m.class => {}
+            _ => self.raise(Fault::HeaderCorrupt, p),
+        }
+        if self.cfg.poison {
+            self.check_poison(p + 8, poison_len(m.class as usize));
+        }
+        self.stats.allocs -= 1;
+        self.release(m.class as usize, p - HDR);
+    }
+
+    /// The small-class block holding `a`: base, length and class.
+    pub fn block_of(&self, a: usize) -> Option<(usize, usize, u8)> {
+        let m = self.table.get(self.table.find(a)?);
+        (m.class != LARGE).then_some((m.base, m.len, m.class))
+    }
+
+    /// A thread cache found a chunk it cannot trust.
+    pub fn cache_fault(&mut self, kind: Fault, addr: usize) -> ! {
+        self.raise(kind, addr)
+    }
+
     fn free_large(&mut self, mi: usize, a: usize, h: Hdr) {
-        let m = self.maps[mi];
+        let m = self.table.get(mi);
         if h.front as usize != a - HDR - m.base || h.size > m.len {
             self.raise(Fault::HeaderCorrupt, a);
         }
-        self.remove_map(mi);
+        self.table.remove(&mut self.sys, mi);
         self.stats.large_unmaps += 1;
         // The range is never mapped again (the kernel's mmap only moves the
         // break up): a stale pointer into it faults.
         self.sys.unmap(m.base, m.len);
     }
 
-    fn free_small(&mut self, m: Map, a: usize, h: Hdr) {
+    fn free_small(&mut self, m: Map, a: usize, h: Hdr, cached: bool) {
         let c = m.class as usize;
         let s = SLOT[c];
         let front = h.front as usize;
@@ -649,6 +680,9 @@ impl<S: Sys, const MAPS: usize, const QN: usize> Heap<S, MAPS, QN> {
             self.raise(Fault::HeaderCorrupt, a);
         }
         let b = a - HDR - front;
+        if cached && self.cfg.poison {
+            self.check_poison(a, ((b + s - a).min(POISON_SPAN)) & !7);
+        }
         if self.cfg.quarantine_bytes < s || QN == 0 {
             if front != 0 {
                 // `release` writes its header at the slot start; the one at
@@ -661,8 +695,7 @@ impl<S: Sys, const MAPS: usize, const QN: usize> Heap<S, MAPS, QN> {
         }
         if self.cfg.poison {
             let n = ((b + s - a).min(POISON_SPAN)) & !7;
-            // SAFETY: inside the slot.
-            unsafe { core::ptr::write_bytes(a as *mut u8, POISON, n) };
+            poison(a, n);
         }
         self.put_hdr(a, h.size, c as u8, ST_QUAR, h.front);
         while self.qn == QN || self.qbytes + s > self.cfg.quarantine_bytes {
@@ -704,26 +737,18 @@ impl<S: Sys, const MAPS: usize, const QN: usize> Heap<S, MAPS, QN> {
         let p = b + HDR;
         self.put_hdr(p, 0, c as u8, ST_AVAIL, 0);
         if self.cfg.poison {
-            let n = (SLOT[c] - HDR - 8).min(POISON_SPAN);
-            // SAFETY: inside the slot.
-            unsafe { core::ptr::write_bytes((p + 8) as *mut u8, POISON, n) };
+            let n = poison_len(c);
+            poison(p + 8, n);
         }
         let l = self.link(self.classes[c].head);
-        // SAFETY: inside the slot.
-        unsafe { wr(p, l) };
+        wr(p, l);
         self.classes[c].head = b;
         self.classes[c].free_len += 1;
     }
 
     fn check_poison(&mut self, from: usize, n: usize) {
-        const W: u64 = u64::from_ne_bytes([POISON; size_of::<u64>()]);
-        let mut o = 0;
-        while o < n {
-            // SAFETY: `from .. from + n` is inside one slot; 8-aligned.
-            if unsafe { rd(from + o) } != W {
-                self.raise(Fault::UseAfterFree, from + o);
-            }
-            o += 8;
+        if let Some(at) = poison_gap(from, n) {
+            self.raise(Fault::UseAfterFree, at);
         }
     }
 }

@@ -44,6 +44,7 @@ dependencies = [
  "azos_devif",
  "azos_idl",
  "azos_input_wire",
+ "azos_rings",
 ]
 
 [[package]]

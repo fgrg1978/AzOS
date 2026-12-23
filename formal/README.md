@@ -6,7 +6,7 @@ kinds, and they live in different places.
 | What | Where | Tool | Run by the gate |
 |---|---|---|---|
 | Bounded proofs over Rust source | inline in `crates/core/caps/src/cap.rs` and `crates/core/caps/src/objref.rs`, under `#[cfg(kani)]` | Kani | yes, when `cargo kani` is installed |
-| State-machine specs | `formal/tla/` | TLA+ / TLC | `mm` in the gate; `cap_table`, `topology_load` by hand |
+| State-machine specs | `formal/tla/` | TLA+ / TLC | `mm`, `qsbr`, `sched_dispatch`, `pi_graph`, `ipc_call`, `cap_table`, `topology_load`, `estop_gate` when TLC is available; all of them in the nightly row |
 
 The system-wide list of guarantees, with the code that enforces each one and
 the test or proof that checks it, is `formal/INVARIANTS.md`.
@@ -65,23 +65,25 @@ with `#[kani::unwind(N)]`.
 
 ## TLA+ specs
 
-Source: `formal/tla/cap_table.tla`, `formal/tla/topology_load.tla`, `formal/tla/mm.tla`, `crates/core/topology/src/state.rs`, `crates/core/topology/src/signed.rs`.
+Source: `formal/tla/cap_table.tla`, `formal/tla/topology_load.tla`, `formal/tla/mm.tla`, `formal/tla/estop_gate.tla`, `crates/core/topology/src/state.rs`, `crates/core/topology/src/signed.rs`.
 
 | Spec | Config | Invariants checked |
 |---|---|---|
 | `formal/tla/cap_table.tla` | `cap_table.cfg` | `TypeOK`, `AtMostOneValidPerSlot`, `RevokedNeverValid`, `GenInRange`, `RetiredNeverReissued` |
-| `formal/tla/topology_load.tla` | `topology_load.cfg` | `TypeOK`, `SpawnImpliesLoaded` |
+| `formal/tla/topology_load.tla` | `topology_load.cfg` | `TypeOK`, `SpawnImpliesLoaded`, `LoadedIsFinal`, `FailedIsFinal`, `LoadedWasChecked` |
 | `formal/tla/mm.tla` | `mm.cfg` | `TypeOK`, `PteIsCache`, `TlbWritableImpliesSole`, `RefIsHolders`, `NoFreeWhileNamed`, `NoInstallAfterRelease`, `ZeroOnFirstUse`, `MapperIsReverse`, `ChargeAtReserve`, `FrameAccounted`, `DestroyLeavesNothing`, `LockedNeverReclaimed`, `TlbNamesSlotOrPending`, `LockOrder`, `SupplyUnlocked`, `ShootdownAfterRelease`, `FaultNeverTakesMm` |
+| `formal/tla/estop_gate.tla` | `estop_gate.cfg` | `TypeOK`, `NoPowerAfterStop`, `PermitDead`, `ClearNeedsWarrant`, `HeldRelatches`, `VerdictFailsClosed`, `LossEndsInStop`, `StopBounded`, `OnlyPersonCuts`, `LatchCuts`, `GroundHeld`, `StopKept` |
 
 How each model relates to the code:
 
 - `cap_table.tla` models one task's table: per-slot generations that retire
-  at `MaxGen` instead of wrapping. In the code, `CapTable::allocate_slot`
-  skips a slot whose generation is not below `CapHandle::MAX_GENERATION`, and
-  `CapTable::bump_generation` refuses to advance past it; `grant_raw` reaches
-  both through `CapTable::grant_warranted`. It is per slot only. The object generation packed
+  at `MaxGen` instead of wrapping. In the code, `CapTable::place`
+  passes over a slot whose generation is not below `CapHandle::MAX_GENERATION`;
+  `grant_raw` reaches it through `CapTable::grant_warranted`. It is per slot only. The object generation packed
   into the resource of a Port, Shm or IoRing capability (`objref.rs`) is not
-  modelled.
+  modelled. A handle is valid when its slot is occupied at the handle's
+  generation, as in the code; nothing else marks it revoked. The `Mutant`
+  constant and the `cap_table_mut_*.cfg` files work as in `mm.tla`.
 - `topology_load.tla` models an all-or-nothing load with the states `init`,
   `loading`, `loaded` and `failed`. The kernel does not drive that state
   machine step by step. It fills a candidate topology, checks it, and
@@ -89,24 +91,37 @@ How each model relates to the code:
   `crates/core/topology/src/state.rs`; the policy table is
   `signed::decide`). `StartLoading` and `LoadFail` have no direct code
   counterpart. The spec states the property the code is meant to refine: no
-  user-space spawn is accepted before a topology is published.
+  user-space spawn is accepted before a topology is published, and no topology
+  replaces a published one, follows a failed one or skips its check. The
+  `Mutant` constant and the `topology_load_mut_*.cfg` files work as in `mm.tla`.
 - `mm.tla` models user pages: the slot word as the only truth, the PTE and TLB
   as caches, flat COW by refcount, frames released only after the shootdown,
   and the lock order. Its header lists each invariant (the memory model is described in
   `Documentation/memory.md`). The `Mutant` constant injects one defect;
   each `mm_mut_*.cfg` names the invariant TLC must report on its `expect:`
   line.
+- `estop_gate.tla` models the emergency stop against the writers of a wheel:
+  the latch and its arming number, a writer's checks before and after its
+  write, the stop, the signed release, a held stop source, the loss of the
+  enforcement or the control loop, and a drone in the air, where any stop but
+  a person's lands it and is taken once it is disarmed. Its header lists what
+  is left out (the payload path, a dead flight loop, the order of device writes) and the steps the
+  configuration takes as one (`Fine`); the invariants are stated under those
+  assumptions only. The `Mutant` constant and the `estop_gate_mut_*.cfg` files
+  work as in `mm.tla`.
 
-The gate's `formal: TLC mm` row runs `mm.cfg` and every `mm_mut_*.cfg` when TLC
-is available: `tlc` on `PATH`, or `java -jar` on the jar named by
-`TLA2TOOLS_JAR`. Without either it prints `skip: no TLC`. `cap_table` and
-`topology_load` are run with TLC as below. To run a spec, use TLC from
+The gate has a `formal: TLC <spec>` row for every spec. Each runs
+`tools/gate/tlc_models.sh <spec>`: `<spec>.cfg` and every `<spec>_mut_*.cfg`, with
+`tlc` on `PATH` or `java -jar` on the jar named by `TLA2TOOLS_JAR`. Without either
+the row prints `skip: no TLC`; the nightly row (`tools/gate/rows/nightly/formal.tsv`)
+runs every spec with `--require` and is red without a checker. To run a spec by hand, use TLC from
 `tla2tools.jar` (any recent TLA+ tools release; it needs a Java runtime) from
 inside `formal/tla/`:
 
 ```sh
 java -jar /path/to/tla2tools.jar -workers auto -config cap_table.cfg cap_table.tla
 java -jar /path/to/tla2tools.jar -workers auto -config topology_load.cfg topology_load.tla
+java -jar /path/to/tla2tools.jar -workers auto -config estop_gate.cfg estop_gate.tla
 ```
 
 TLC writes `states/` and `*_TTrace_*` files next to the spec while it runs;

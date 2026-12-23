@@ -24,8 +24,8 @@ use azos_crypto::sha256::{sha256, Sha256};
 pub const MAGIC: [u8; 4] = *b"AZPK";
 /// Format major. Readers here know 1.
 pub const FORMAT: u16 = 1;
-/// Format minor. Major 1 has no added fields.
-pub const FORMAT_MINOR: u16 = 0;
+/// Format minor. Major 1 has no added fields. Minor 1: the metadata may give an image a `row`, so one row covers a set of images ([`crate::meta::IMAGE_ROW_META_MINOR`]); a container of minor 0 reads as it did.
+pub const FORMAT_MINOR: u16 = 1;
 /// Fixed header, through the byte before the key.
 pub const HEADER_LEN: usize = 24;
 /// Domain-separation tag, so this key's other signed formats do not verify as a package.

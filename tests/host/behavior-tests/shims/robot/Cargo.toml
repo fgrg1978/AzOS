@@ -15,6 +15,13 @@ description = "Host stand-in for azos_robot, used only by tests/host/behavior-te
 # alone (true only for the crate `cargo test` targets) would not include
 # them. `feature = "test-util"`, defaulted on, is the substitute.
 [features]
+# motor.rs: a wheel a stop holds refuses Brake.
+held-brake-refused-canary = []
+# motor.rs: a hold re-taken after the signed release lifted them stays.
+held-reheld-canary = []
+# motor.rs: a wheel with refused pins or channel is wired; a refused pin write is recorded as driven.
+motor-init-ignores-setup-canary = []
+motor-write-failure-ignored-canary = []
 test-util = []
 default = ["test-util"]
 

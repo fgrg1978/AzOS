@@ -5,37 +5,38 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 #[path = "../../../../crates/core/sched/src/scheduler/table.rs"]
 mod table;
 
-const MAX_TASKS: usize = 2;
+/// Slot 1 is the writer test's, 2 and 3 are the exec's; 0 stays empty.
+const MAX_TASKS: usize = 4;
 const MAX_CPUS: usize = 2;
 #[expect(dead_code, unexpected_cfgs, reason = "the module is the real source file; the table test drives part of it")]
 #[path = "../../../../crates/core/sched/src/filter.rs"]
 mod filter;
-use filter::SlotFilter;
+use filter::{FilterVerdict, SlotFilter, SyscallFilter};
 struct Task { syscall_filter: SlotFilter }
 struct PerCpuSched { current_idx: AtomicUsize, current_filter: AtomicUsize }
 
-static mut PER_CPU: [PerCpuSched; MAX_CPUS] = [const {
+static PER_CPU: [PerCpuSched; MAX_CPUS] = [const {
     PerCpuSched { current_idx: AtomicUsize::new(0), current_filter: AtomicUsize::new(0) }
 }; MAX_CPUS];
-static mut TASK_VALID: [AtomicBool; MAX_TASKS] = [const { AtomicBool::new(false) }; MAX_TASKS];
-static LOCKED: AtomicBool = AtomicBool::new(false);
+static TASK_VALID: [AtomicBool; MAX_TASKS] = [const { AtomicBool::new(false) }; MAX_TASKS];
+static LOCKED: [AtomicBool; MAX_TASKS] = [const { AtomicBool::new(false) }; MAX_TASKS];
 mod donation {
     pub trait DonationCell {
         fn lock(&self);
         fn unlock(&self);
     }
 }
-struct TaskDonation;
+struct TaskDonation(usize);
 impl TaskDonation {
     fn new(idx: usize, tid: u32) -> Self {
         assert!(idx < MAX_TASKS);
         assert_eq!(tid, 0);
-        Self
+        Self(idx)
     }
 }
 impl donation::DonationCell for TaskDonation {
-    fn lock(&self) { assert!(!LOCKED.swap(true, Ordering::Acquire)); }
-    fn unlock(&self) { assert!(LOCKED.swap(false, Ordering::Release)); }
+    fn lock(&self) { assert!(!LOCKED[self.0].swap(true, Ordering::Acquire)); }
+    fn unlock(&self) { assert!(LOCKED[self.0].swap(false, Ordering::Release)); }
 }
 fn task_source() -> *mut Task { Box::into_raw(Box::new(Task { syscall_filter: SlotFilter::disabled() })) }
 fn on_this_hart<R>(read: impl FnOnce(usize) -> R) -> R { read(1) }
@@ -49,12 +50,11 @@ fn filter_writes_require_live_slots() {
         assert_eq!(TASKS.addr(idx), None);
     }
     let slot = TASKS.ensure(1).unwrap();
-    // SAFETY: the fixture only changes validity through this atomic.
-    let live = unsafe { &TASK_VALID[1] };
+    let live = &TASK_VALID[1];
     live.store(true, Ordering::Release);
     assert_eq!(TASKS.get(1, Ordering::Acquire).map(std::ptr::from_ref), Some(slot.cast_const()));
     TASKS.with_filter(1, |f| {
-        assert!(LOCKED.load(Ordering::Relaxed));
+        assert!(LOCKED[1].load(Ordering::Relaxed));
         f.force_stop();
     });
     assert!(TASKS[1].syscall_filter.enabled());
@@ -63,7 +63,13 @@ fn filter_writes_require_live_slots() {
     assert!(TASKS.get(1, Ordering::Relaxed).is_none());
     assert_eq!(TASKS.addr(1), Some(slot as usize));
     assert_eq!(TASKS.get_mut(1), slot);
-    assert!(!LOCKED.load(Ordering::Relaxed));
+    assert!(!LOCKED[1].load(Ordering::Relaxed));
+}
+
+#[test]
+fn empty_read_keeps_slot_vacant() {
+    assert!(!table::TASKS[0].syscall_filter.enabled());
+    assert_eq!(table::TASKS.addr(0), None);
 }
 
 #[test]
@@ -75,4 +81,41 @@ fn current_filter_follows_hart() {
     assert!(table::with_current_filter(|f| f.is_none()));
     hart.current_filter.store(std::ptr::from_ref(&FILTER) as usize, Ordering::Relaxed);
     assert!(table::with_current_filter(|f| f.is_some_and(|f| std::ptr::eq(f, &FILTER))));
+}
+
+/// The leader runs the image a thread gave it, so it ends with the thread's filter, whole, and nothing of its own wider one.
+/// Mutants `exec-filter-not-carried`, `exec-filter-from-leader`.
+#[test]
+fn exec_carries_the_threads_filter() {
+    use table::TASKS;
+    const THREAD: usize = 2;
+    const LEADER: usize = 3;
+    let filter = |numbers: &[u16], iface: u16, op: u16| {
+        let mut f = SyscallFilter::disabled();
+        f.enabled = true;
+        numbers.iter().for_each(|&n| f.allow(n));
+        f.allow_iface(iface);
+        f.allow_op(op);
+        f
+    };
+    let (narrow, wide) = (filter(&[2, 600], 3, 0x2101), filter(&[1, 2, 40, 600], 31, 0xf700));
+    for (idx, f) in [(THREAD, &narrow), (LEADER, &wide)] {
+        TASKS.ensure(idx).unwrap();
+        TASK_VALID[idx].store(true, Ordering::Release);
+        TASKS.with_filter(idx, |slot| slot.store(f)).unwrap();
+    }
+
+    TASKS.carry_filter(THREAD, LEADER);
+    let held = |idx| TASKS.with_filter(idx, SlotFilter::snapshot).unwrap();
+    assert_eq!(held(LEADER), narrow, "the leader holds the thread's filter, whole");
+    assert_eq!(held(THREAD), narrow, "the thread's own filter is read, not moved");
+    assert_eq!(TASKS[LEADER].syscall_filter.verdict_for(40), FilterVerdict::Deny, "a call only the leader had");
+    assert_eq!(TASKS[LEADER].syscall_filter.verdict_for(600), FilterVerdict::Allow);
+
+    TASKS.with_filter(LEADER, SlotFilter::force_stop).unwrap();
+    let stopped = held(LEADER);
+    TASK_VALID[THREAD].store(false, Ordering::Release);
+    TASKS.carry_filter(THREAD, LEADER);
+    assert_eq!(held(LEADER), stopped, "with no thread to read, the leader's stop holds");
+    assert!(LOCKED.iter().skip(2).all(|l| !l.load(Ordering::Relaxed)));
 }

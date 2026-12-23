@@ -3,6 +3,7 @@
 //! The last [`TAIL_SECTORS`] sectors, past the filesystem. [`read`] and [`write`] refuse unless no partition, GPT backup, or FAT32 volume reaches the tail: filesystem data taken for a key is not safe, a missing key is.
 //! On a GPT medium the records live in the records partition (`GPT_RECORDS_GUID`), and only after the backup GPT matches the primary. A GPT without one keeps the tail rules.
 
+use azos_crypto::ct;
 use azos_crypto::entropy::{seed_tail_check, SeedTail};
 use azos_records::kprintln;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -95,14 +96,59 @@ pub fn read(offset: u32, out: &mut [u8]) -> Result<(), ()> {
     let mut sector = [0u8; 512];
     azos_drv_block::blkdev::read(lba, 1, &mut sector)?;
     out.copy_from_slice(&sector[..out.len()]);
-    azos_crypto::ct::secure_zero(&mut sector);
+    ct::secure_zero(&mut sector);
     Ok(())
 }
 
+/// First of the sectors the package index marks and floors span: the last two banks of `PKG_INDEX_MARK_SECTORS` sectors.
+pub const PKG_MARK_FIRST: u32 = TAIL_SECTORS - 2 * azos_limits::PKG_INDEX_MARK_SECTORS as u32;
+
+/// The sectors a single owner writes whole. The topology floor's sector is not here: it shares its bytes with the account record, so
+/// [`rewrite_floor_sector`] is the only way to write it, and a caller that names it does not compile.
+#[derive(Clone, Copy, Debug)]
+pub enum Whole {
+    Device,
+    EntropySeed,
+    /// Sector `n` of the package index marks, counted from [`PKG_MARK_FIRST`].
+    PkgMark(u32),
+}
+
+impl Whole {
+    fn offset(self) -> Result<u32, ()> {
+        match self {
+            Whole::Device => Ok(DEVICE),
+            Whole::EntropySeed => Ok(ENTROPY_SEED),
+            Whole::PkgMark(n) if n < 2 * azos_limits::PKG_INDEX_MARK_SECTORS as u32 => Ok(PKG_MARK_FIRST + n),
+            Whole::PkgMark(_) => Err(()),
+        }
+    }
+}
+
 /// Same refusals as [`read`]. The rest of the sector is zeroed so a shorter write cannot leave a stale fragment.
-pub fn write(offset: u32, data: &[u8]) -> Result<(), ()> {
+pub fn write(sector: Whole, data: &[u8]) -> Result<(), ()> {
+    write_at(sector.offset()?, data)
+}
+
+fn write_at(offset: u32, data: &[u8]) -> Result<(), ()> {
     let lba = lba(offset, data.len())?;
     let mut sector = [0u8; 512];
     sector[..data.len()].copy_from_slice(data);
-    azos_drv_block::blkdev::write(lba, 1, &sector)
+    let done = azos_drv_block::blkdev::write(lba, 1, &sector);
+    ct::secure_zero(&mut sector);
+    done
+}
+
+const FLOOR_SECTOR: u32 = azos_limits::TOPOLOGY_FLOOR_SECTOR as u32;
+
+/// Read the floor sector, change it and write it back, flushed. A sector that does not read is not written: it would lose the other record.
+pub(crate) fn rewrite_floor_sector(change: impl FnOnce(&mut [u8; 512])) -> azos_drv_block::blkdev::Durability {
+    use azos_drv_block::blkdev::Durability;
+    let mut sector = [0u8; 512];
+    if read(FLOOR_SECTOR, &mut sector).is_err() {
+        return Durability::Failed;
+    }
+    change(&mut sector);
+    let wrote = write_at(FLOOR_SECTOR, &sector).is_ok();
+    azos_crypto::ct::secure_zero(&mut sector);
+    if wrote { Durability::of(true, azos_drv_block::blkdev::flush()) } else { Durability::Failed }
 }

@@ -7,6 +7,7 @@
 #![cfg(test)]
 
 use super::{fat32, image::*, pagecache::FsPageBacking, serial, tmpfs, tmpfs_h, vfs, vfs_open_close, vfs_p2};
+use azos_common::caller_mem::Move;
 use azos_mm::pager::{fill_page, write_back_page, PageKey};
 use fs_test_drivers::{disk_durable_image, disk_stats, disk_take_log, disk_write_fail_after, disk_write_fail_clear,
                       disk_writeback, LogEntry};
@@ -112,14 +113,14 @@ impl Store {
     }
 }
 
-fn h_read(fs: &'static dyn FileSystem, key: &InodeKey, size: u64, off: u64, dst: &mut [u8]) -> Option<usize> {
+fn h_read(fs: &'static dyn FileSystem, key: &InodeKey, size: u64, off: u64, len: usize, put: &mut Move<'_>) -> Option<usize> {
     let mut s = store();
     if s.decline {
         return None;
     }
     let i = s.attach(fs, key, size);
     let page = s.page as u64;
-    let end = (off + dst.len() as u64).min(size);
+    let end = (off + len as u64).min(size);
     let mut done = 0usize;
     let mut pos = off;
     while pos < end {
@@ -127,35 +128,41 @@ fn h_read(fs: &'static dyn FileSystem, key: &InodeKey, size: u64, off: u64, dst:
         s.ensure(i, idx);
         let at = (pos % page) as usize;
         let n = ((page as usize - at) as u64).min(end - pos) as usize;
-        dst[done..done + n].copy_from_slice(&s.files[i].pages[&idx][at..at + n]);
-        done += n;
+        let m = put(done, &mut s.files[i].pages.get_mut(&idx).unwrap()[at..at + n]);
+        done += m;
+        if m < n {
+            break;
+        }
         pos += n as u64;
     }
     s.served += 1;
     Some(done)
 }
 
-fn h_write(fs: &'static dyn FileSystem, key: &InodeKey, size: u64, off: u64, src: &[u8]) -> Option<(usize, usize)> {
+fn h_write(fs: &'static dyn FileSystem, key: &InodeKey, size: u64, off: u64, len: usize, take: &mut Move<'_>) -> Option<(usize, usize)> {
     let mut s = store();
     if s.decline {
         return None;
     }
-    assert!(off + src.len() as u64 <= size, "the file layer sent an extension to the cache");
+    assert!(off + len as u64 <= size, "the file layer sent an extension to the cache");
     let i = s.attach(fs, key, size);
     let page = s.page as u64;
     let mut done = 0usize;
     let mut pos = off;
     let mut newly = 0usize;
-    while done < src.len() {
+    while done < len {
         let idx = pos / page;
         s.ensure(i, idx);
         let at = (pos % page) as usize;
-        let n = (page as usize - at).min(src.len() - done);
-        s.files[i].pages.get_mut(&idx).unwrap()[at..at + n].copy_from_slice(&src[done..done + n]);
-        if s.files[i].dirty.insert(idx) {
+        let n = (page as usize - at).min(len - done);
+        let m = take(done, &mut s.files[i].pages.get_mut(&idx).unwrap()[at..at + n]);
+        if m > 0 && s.files[i].dirty.insert(idx) {
             newly += 1;
         }
-        done += n;
+        done += m;
+        if m < n {
+            break;
+        }
         pos += n as u64;
     }
     s.served += 1;
@@ -203,8 +210,21 @@ fn h_drop(fs: &'static dyn FileSystem, key: Option<&InodeKey>, from: u64) {
     }
 }
 
+fn h_rekey(fs: &'static dyn FileSystem, to: &dyn Fn(&InodeKey) -> Option<InodeKey>) {
+    for f in store().files.iter_mut() {
+        if core::ptr::addr_eq(f.fs as *const dyn FileSystem, fs as *const dyn FileSystem) {
+            if let Some(k) = to(&f.key) { f.key = k; }
+        }
+    }
+}
+
 fn h_capacity() -> usize {
     store().cap
+}
+
+/// Nothing is in flight here, so what is old goes at once.
+fn h_expire(fs: &'static dyn FileSystem, key: Option<&InodeKey>) {
+    if key.is_some() { h_drop(fs, key, 0); }
 }
 
 fn h_domain() -> u32 {
@@ -216,7 +236,7 @@ fn h_budget(domain: u32) -> usize {
 }
 
 static HOOKS: PageCacheHooks = PageCacheHooks {
-    read: h_read, write: h_write, writeback: h_writeback, flush_fs: h_flush_fs, drop: h_drop,
+    read: h_read, write: h_write, writeback: h_writeback, flush_fs: h_flush_fs, drop: h_drop, expire: h_expire, rekey: h_rekey,
     capacity_pages: h_capacity, domain: h_domain, domain_budget: h_budget, now_ms: clock, wake,
 };
 
@@ -229,9 +249,9 @@ fn wake() {
 }
 
 /// The cache installed for the length of a row; removed (and emptied) on drop.
-struct Installed;
+pub(super) struct Installed;
 
-fn install(page: usize, cap: usize) -> Installed {
+pub(super) fn install(page: usize, cap: usize) -> Installed {
     *store() = Store {
         files: Vec::new(), page, cap, budgets: Vec::new(), fills: 0, written: 0, served: 0, decline: false,
         fail: Vec::new(), writebacks: 0,
@@ -515,6 +535,67 @@ fn an_extending_write_keeps_the_dirty_pages_before_it() {
     assert_eq!(on_volume(b"dirtyapp"), want);
     assert_eq!(vfs_read_at(&p, 0, 2004), want);
     assert_eq!(dirty_pages(), 0);
+    vfs::vfs_close(&mut t, fd);
+}
+
+/// A write that starts inside a cached file and ends past it: read back, then dirtied again and written back.
+fn cross_the_end(p: &[u8], raw: &dyn Fn(usize) -> Vec<u8>) {
+    const OLD: usize = 8292;
+    const AT: usize = 8092;
+    let _c = install(4096, 64);
+    let mut want = pat(OLD, 3);
+    assert_eq!(vfs_read_at(p, 0, OLD), want, "every page is cached");
+    let mut t = vfs::ScratchFds::new();
+    let fd = vfs::vfs_open(&mut t, p, O_RDWR);
+    assert!(fd >= 0);
+    let new = pat(4096, 101);
+    assert_eq!(vfs_write_at(&mut t, fd, AT as i64, &new), 4096);
+    want.truncate(AT);
+    want.extend_from_slice(&new);
+    assert_eq!(raw(want.len()), want, "on the volume");
+    assert_eq!(vfs_read_at(p, 0, want.len()), want, "through the cache");
+    assert_eq!(vfs_write_at(&mut t, fd, 5000, b"later"), 5);
+    want[5000..5005].copy_from_slice(b"later");
+    assert_eq!(vfs::vfs_fsync(&mut t, fd), Ok(()));
+    assert_eq!(raw(want.len()), want, "the write-back of that page keeps the new bytes");
+    vfs::vfs_close(&mut t, fd);
+}
+
+/// **Canary** `cache-old-end-canary`: the old bytes are read, and then written back over the new ones.
+#[test]
+fn write_across_the_end_stays() {
+    let _g = serial();
+    volume_with(&[(b"CROSS   BIN", &pat(8292, 3))]);
+    cross_the_end(&path("CROSS.BIN"), &|_| on_volume(b"cross.bin"));
+    vfs_p2::tmp_once();
+    vfs_p2::clear_tmpfs();
+    tmpfs_h::write(b"cross", &pat(8292, 3)).unwrap();
+    cross_the_end(b"/tmp/cross", &|len| {
+        let mut b = vec![0u8; len];
+        assert_eq!(tmpfs_h::read(b"cross", &mut b), Ok(len));
+        b
+    });
+    vfs_p2::clear_tmpfs();
+}
+
+/// A write-back that fails in the middle of such a write: the count says what was taken, and none of it is lost.
+/// Canary (by hand): `cache_write` answering the error, or the whole length.
+#[test]
+fn failed_write_across_is_short() {
+    let _g = serial();
+    let mut want = pat(1500, 5);
+    volume_with(&[(b"SHORT   BIN", &want)]);
+    let _c = install(1024, 64);
+    let p = path("SHORT.BIN");
+    let mut t = vfs::ScratchFds::new();
+    let fd = vfs::vfs_open(&mut t, &p, O_RDWR);
+    store().fail.push(key(b"short.bin"));
+    let new = pat(600, 90);
+    assert_eq!(vfs_write_at(&mut t, fd, 1400, &new), 100, "the bytes before the old end");
+    store().fail.clear();
+    want[1400..].copy_from_slice(&new[..100]);
+    assert_eq!(vfs::vfs_fsync(&mut t, fd), Ok(()));
+    assert_eq!(on_volume(b"short.bin"), want);
     vfs::vfs_close(&mut t, fd);
 }
 
@@ -882,8 +963,31 @@ fn a_failed_write_back_keeps_the_page_dirty() {
     let r = vfs::vfs_fsync(&mut t, fd);
     fs_test_drivers::disk_flush_mode(fs_test_drivers::FlushMode::Ok);
     assert!(r.is_err(), "a flush that failed is the fsync's verdict");
-    assert_eq!(vfs::vfs_fsync(&mut t, fd), Ok(()));
+    assert!(vfs::vfs_fsync(&mut t, fd).is_err(), "what the device lost is not known, so nothing is durable until the next mount");
+    vfs::vfs_close(&mut t, fd);
+    super::swap_medium(fs_test_drivers::disk_image());
+    assert_eq!(fat32::fat32_mount(), Ok(()));
     assert_eq!(on_volume(b"fail.bin"), want);
+}
+
+/// A flush fails under an open file, and the volume takes no more: a write it can never store is refused, not cached.
+///
+/// Mutant: `cache-write-to-a-read-only-volume`.
+#[test]
+fn stranded_volume_caches_no_write() {
+    let _g = serial();
+    volume_with(&[(b"OPEN    BIN", &pat(2048, 5))]);
+    let _c = install(1024, 64);
+    let mut t = vfs::ScratchFds::new();
+    let fd = vfs::vfs_open(&mut t, &path("OPEN.BIN"), O_RDWR);
+    assert_eq!(vfs_write_at(&mut t, fd, 7, b"before"), 6);
+    fs_test_drivers::disk_flush_mode(fs_test_drivers::FlushMode::Io);
+    assert!(vfs::vfs_fsync(&mut t, fd).is_err());
+    fs_test_drivers::disk_flush_mode(fs_test_drivers::FlushMode::Ok);
+    assert!(fat32::fat32_read_only(), "premise");
+    let dirty = dirty_pages();
+    assert!(vfs_write_at(&mut t, fd, 100, b"after") < 0, "Ok for bytes no pass will ever write");
+    assert_eq!(dirty_pages(), dirty);
     vfs::vfs_close(&mut t, fd);
 }
 
@@ -1207,9 +1311,10 @@ fn a_read_only_stream_does_not_read_a_replaced_name_through_the_cache() {
     let new = pat(3000, 90);
     assert_eq!(vfs::vfs_replace_file(&p, &new), Ok(()));
     assert_eq!(vfs::vfs_lseek(&mut t, fd, 0, vfs::SEEK_SET), 0);
-    assert_eq!(vfs::vfs_read(&mut t, fd, buf.as_mut_ptr(), 100), 100);
-    assert_eq!(buf, new[..100], "the name's file now");
+    assert_eq!(vfs::vfs_read(&mut t, fd, buf.as_mut_ptr(), 100), azos_abi::error::Status::CapStale.to_syscall_ret() as i32);
+    assert_eq!(buf, old[..100], "the stale read delivered no bytes");
     assert_eq!(store().served, served, "and the cache was not asked");
+    assert_eq!(vfs_read_at(&p, 0, 100), new[..100], "a fresh open sees the replacement");
     vfs::vfs_close(&mut t, fd);
 }
 
@@ -1323,4 +1428,150 @@ fn a_write_back_failure_is_reported_by_its_own_filesystem() {
     assert_eq!(vfs::vfs_fsync(&mut t, a), Ok(()));
     vfs::vfs_close(&mut t, a);
     vfs::vfs_close(&mut t, o);
+}
+
+/// Which hook another task's write comes in: the write-back of a file, of a volume, the drop. 0 is none.
+static LATE: AtomicU32 = AtomicU32::new(0);
+
+/// Dirties page 1 of `LATE.BIN` once the hook `now` has done its work and before the file layer has noted it.
+fn late_page(now: u32) {
+    if LATE.compare_exchange(now, 0, Ordering::SeqCst, Ordering::SeqCst).is_err() { return; }
+    let mut t = vfs::ScratchFds::new();
+    let fd = vfs::vfs_open(&mut t, &path("LATE.BIN"), O_RDWR);
+    assert_eq!(vfs_write_at(&mut t, fd, 2000, b"L"), 1);
+    assert_eq!(vfs::vfs_close(&mut t, fd), 0);
+}
+
+static LATE_HOOKS: PageCacheHooks = PageCacheHooks {
+    read: h_read, write: h_write,
+    writeback: |fs, key| { let r = h_writeback(fs, key); late_page(1); r },
+    flush_fs: |fs| { let r = h_flush_fs(fs); late_page(2); r },
+    drop: |fs, key, from| { h_drop(fs, key, from); late_page(3); },
+    expire: h_expire, rekey: h_rekey,
+    capacity_pages: h_capacity, domain: h_domain, domain_budget: h_budget, now_ms: clock, wake,
+};
+
+/// `LATE.BIN` has a dirty page, `act` cleans it, and another page is dirtied at the moment `late` names: the flusher writes that one at its age.
+fn late_page_is_written(late: u32, act: fn()) {
+    volume_with(&[(b"LATE    BIN", &pat(3000, 1))]);
+    let _c = install(1024, 64);
+    vfs::vfs_page_cache_hooks(Some(&LATE_HOOKS));
+    let mut t = vfs::ScratchFds::new();
+    let fd = vfs::vfs_open(&mut t, &path("LATE.BIN"), O_RDWR);
+    NOW.store(4000, Ordering::SeqCst);
+    assert_eq!(vfs_write_at(&mut t, fd, 10, b"D"), 1);
+    LATE.store(late, Ordering::SeqCst);
+    act();
+    assert_eq!(LATE.load(Ordering::SeqCst), 0, "premise: the write came in between");
+    assert_eq!(dirty_pages(), 1);
+    fat32::fat32_writeback_tick(4000 + azos_limits::FS_WRITEBACK_MAX_AGE_MS as u64);
+    assert_eq!(on_volume(b"late.bin")[2000], b'L', "a dirty page nobody knows of");
+    vfs::vfs_close(&mut t, fd);
+}
+
+/// Mutant: `dirty-page-joins-the-flush`.
+#[test]
+fn page_after_flush_stays_known() {
+    let _g = serial();
+    late_page_is_written(1, || assert_eq!(vfs::page_cache_flush_file(&FAT, &key(b"late.bin")), Ok(())));
+    late_page_is_written(2, || assert_eq!(vfs::page_cache_flush_fs(&FAT), Ok(())));
+}
+
+/// Mutant: `dirty-rows-cleared-after-the-drop`.
+#[test]
+fn page_after_drop_stays_known() {
+    let _g = serial();
+    // Not through a cut: it has the file's turn, which the other task's write waits for.
+    late_page_is_written(3, || vfs::page_cache_drop(&FAT, Some(&key(b"late.bin")), 0));
+}
+
+/// One of two volumes of one type, with one file each.
+struct Twin(Mutex<Vec<u8>>);
+
+static TWINS: [Twin; 2] = [const { Twin(Mutex::new(Vec::new())) }; 2];
+
+impl FileSystem for Twin {
+    fn fs_type(&self) -> u32 { 20 }
+    fn mount(&self) -> Result<(), FsErr> { Ok(()) }
+    fn sync(&self) -> Result<(), FsErr> { Ok(()) }
+    fn follows_links(&self) -> bool { false }
+    fn streaming(&self) -> bool { true }
+    fn page_cached(&self) -> bool { true }
+    fn key_for(&self, name: &[u8]) -> Option<InodeKey> {
+        let mut k = vfs::ZEROED_KEY;
+        k.bytes[..name.len()].copy_from_slice(name);
+        Some(k)
+    }
+    fn stat(&self, _: &InodeKey) -> Result<vfs::FileStat, FsErr> { Ok(vfs::FileStat::file(self.0.lock().unwrap().len() as u64, 0)) }
+    fn read_all(&self, k: &InodeKey, _: &vfs::FileStat, dst: &mut [u8]) -> Result<usize, FsErr> { self.read_at(k, 0, dst) }
+    fn write_all(&self, _: &InodeKey, _: &[u8]) -> Result<(), FsErr> { Err(FsErr::Io) }
+    fn unlink(&self, _: &InodeKey) -> Result<(), FsErr> { Err(FsErr::Io) }
+    fn read_at(&self, _: &InodeKey, off: u64, dst: &mut [u8]) -> Result<usize, FsErr> {
+        let d = self.0.lock().unwrap();
+        let n = dst.len().min(d.len().saturating_sub(off as usize));
+        dst[..n].copy_from_slice(&d[off as usize..off as usize + n]);
+        Ok(n)
+    }
+    fn write_at(&self, _: &InodeKey, off: u64, src: &[u8]) -> Result<usize, FsErr> {
+        self.0.lock().unwrap()[off as usize..off as usize + src.len()].copy_from_slice(src);
+        Ok(src.len())
+    }
+    fn write_inside(&self, k: &InodeKey, off: u64, src: &[u8]) -> Result<usize, FsErr> { self.write_at(k, off, src) }
+}
+
+/// A write-back that failed on one volume is not another's failure, though both are of one type.
+///
+/// Mutant: `write-back-failure-by-type`.
+#[test]
+fn failure_stays_with_its_volume() {
+    let _g = serial();
+    crate::vfs_root_once();
+    // Two paths of other tests: a retired path keeps its place in the table, so new ones would fill it. Those tests mount again.
+    for at in [&b"/lnk"[..], b"/ep"] { let _ = vfs::vfs_unmount(at, false); }
+    for (t, at) in TWINS.iter().zip([&b"/lnk"[..], b"/ep"]) {
+        *t.0.lock().unwrap() = pat(2048, 3);
+        vfs::vfs_mount_fs(at, t).expect("the mount table has room");
+    }
+    let c = install(1024, 64);
+    let mut t = vfs::ScratchFds::new();
+    let (a, b) = (vfs::vfs_open(&mut t, b"/lnk/a", O_RDWR), vfs::vfs_open(&mut t, b"/ep/b", O_RDWR));
+    NOW.store(7000, Ordering::SeqCst);
+    assert_eq!(vfs_write_at(&mut t, a, 0, b"a"), 1);
+    store().fail.push(TWINS[0].key_for(b"a").unwrap());
+    vfs::page_cache_writeback_due(7000 + azos_limits::FS_WRITEBACK_MAX_AGE_MS as u64);
+    store().fail.clear();
+    let said = (vfs::vfs_fsync(&mut t, b), vfs::vfs_fsync(&mut t, a), vfs::vfs_fsync(&mut t, a));
+    for fd in [a, b] { vfs::vfs_close(&mut t, fd); }
+    drop(c);
+    for at in [&b"/lnk"[..], b"/ep"] { vfs::vfs_unmount(at, false).expect("unmount"); }
+    assert_eq!(said, (Ok(()), Err(FsErr::Io), Ok(())));
+}
+
+/// A read the cache declines goes to the volume only once the dirty pages are there.
+/// **Mutant** `vfs-read-after-failed-flush`: the failed write-back is dropped, and the read answers the volume's older bytes.
+#[test]
+fn failed_writeback_never_reads_older() {
+    let _g = serial();
+    let old = pat(2048, 11);
+    volume_with(&[(b"RWB     BIN", &old)]);
+    let _c = install(1024, 64);
+    let mut t = vfs::ScratchFds::new();
+    let fd = vfs::vfs_open(&mut t, &path("RWB.BIN"), O_RDWR);
+    assert!(fd >= 0);
+    assert_eq!(vfs_write_at(&mut t, fd, 0, b"accepted"), 8);
+    assert_eq!(dirty_pages(), 1, "precondition: the write sits in the cache");
+    store().fail.push(key(b"rwb.bin"));
+    store().decline = true;
+    assert_eq!(vfs::vfs_lseek(&mut t, fd, 0, vfs::SEEK_SET), 0);
+    let mut buf = vec![0u8; 8];
+    let r = vfs::vfs_read(&mut t, fd, buf.as_mut_ptr(), 8);
+    assert!(r < 0, "the read answered {r} bytes {buf:?}: the volume's, older than the accepted write");
+    assert_eq!(buf, [0u8; 8], "no byte was delivered");
+    assert_eq!(dirty_pages(), 1, "the accepted write is still held");
+    store().fail.clear();
+    assert_eq!(vfs::vfs_lseek(&mut t, fd, 0, vfs::SEEK_SET), 0);
+    assert_eq!(vfs::vfs_read(&mut t, fd, buf.as_mut_ptr(), 8), 8);
+    assert_eq!(&buf[..], b"accepted", "once the write-back lands, the volume answers the accepted bytes");
+    store().decline = false;
+    vfs::vfs_close(&mut t, fd);
 }

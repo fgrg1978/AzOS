@@ -34,9 +34,9 @@ pub mod addr {
 pub const PAGE_SIZE: usize = 4096;
 #[cfg(feature = "page-16k")]
 pub const PAGE_SIZE: usize = 16384;
-/// `MAX_IO_RINGS` is 16; a couple spare so exhaustion tests hit the ring
-/// table's limit rather than the allocator's.
-pub const SHIM_PAGES: usize = 24;
+/// More than a Domain's share of the ring table and of the object table, so
+/// exhaustion tests hit those limits rather than the allocator's.
+pub const SHIM_PAGES: usize = 288;
 
 #[cfg_attr(not(feature = "page-16k"), repr(C, align(4096)))]
 #[cfg_attr(feature = "page-16k", repr(C, align(16384)))]
@@ -97,8 +97,16 @@ pub mod pmm {
     use super::*;
     pub use crate::addr::PhysAddr;
 
-    /// A zoned page is a page here: the shim pool has no types to keep apart.
-    pub fn alloc_page_zone(_z: crate::zone::Zone) -> Result<PhysAddr, ()> { alloc_page() }
+    /// A zoned page is a page here: the shim pool has no types to keep apart, it only counts ring-zone pages.
+    pub fn alloc_page_zone(z: crate::zone::Zone) -> Result<PhysAddr, ()> { alloc_run_zone(z, 1) }
+
+    pub fn alloc_run_zone(z: crate::zone::Zone, n: usize) -> Result<PhysAddr, ()> {
+        let a = if n == 1 { alloc_page() } else { alloc_contiguous(n) }?;
+        if z == crate::zone::Zone::Ring {
+            crate::RING_ZONE_PAGES.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(a)
+    }
 
     /// The real signature is `KResult<PhysAddr>`; `io_ring.rs` only ever calls
     /// `.ok()?` on it, so any `Result` with the same shape works.
@@ -144,9 +152,54 @@ pub mod pmm {
         s.used[i] = false;
     }
 
+    pub fn free_run(a: PhysAddr, n: usize) {
+        (0..n).for_each(|k| free_page(PhysAddr::new(a.as_usize() + k * PAGE_SIZE)));
+    }
     pub fn free_pages() -> usize {
         let s = state();
         SHIM_PAGES - s.used.iter().filter(|u| **u).count()
+    }
+
+    /// The real one's contract, for what `memobj` uses of it: frames nobody else reaches, given back when dropped.
+    pub struct NewFrames { first: usize, n: usize }
+
+    impl NewFrames {
+        pub fn zeroed(n: usize) -> Result<Self, ()> {
+            let first = if n == 1 { alloc_page()? } else { alloc_contiguous(n)? };
+            Ok(NewFrames { first: first.as_usize(), n })
+        }
+
+        pub fn bytes(&mut self) -> &mut [u8] {
+            // SAFETY: whole pool pages only `self` reaches.
+            unsafe { std::slice::from_raw_parts_mut(self.first as *mut u8, self.n * PAGE_SIZE) }
+        }
+
+        pub fn hand_over(self) -> PhysAddr {
+            PhysAddr::new(std::mem::ManuallyDrop::new(self).first)
+        }
+    }
+
+    impl Drop for NewFrames {
+        fn drop(&mut self) {
+            free_run(PhysAddr::new(self.first), self.n);
+        }
+    }
+
+    /// The real one refuses a frame the allocator does not describe, and so does this.
+    pub fn copy_frame(from: PhysAddr, to: PhysAddr) {
+        let (from, to) = (from.as_usize(), to.as_usize());
+        assert!(from != to && index_of(from).is_some() && index_of(to).is_some(), "a copy between frames that are not two of the pool's");
+        // SAFETY: two whole pool pages (above).
+        unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, PAGE_SIZE) };
+    }
+
+    /// The real one's contract: a 4-aligned word of a pool page, else `None` with `f` not run.
+    pub fn with_frame_word<R>(phys: usize, f: impl FnOnce(&core::sync::atomic::AtomicU32) -> R) -> Option<R> {
+        if phys % 4 != 0 || index_of(phys & !(PAGE_SIZE - 1)).is_none() {
+            return None;
+        }
+        // SAFETY: an aligned word of a pool page the caller keeps; the borrow ends with `f`.
+        Some(f(unsafe { &*(phys as *const core::sync::atomic::AtomicU32) }))
     }
 }
 
@@ -163,6 +216,9 @@ mod page_backing;
 
 pub mod pager {
     pub use crate::page_backing::*;
+
+    /// `mapping::NO_LEASE`.
+    pub const NO_LEASE: u32 = u32::MAX;
 
     /// No compressed pool here: the pages of an ended object have no entries.
     pub fn forget_object(_container: u64) {}
@@ -195,6 +251,9 @@ pub mod aspace {
     }
 }
 
+#[path = "../../../../../../crates/core/mm/src/held_frame.rs"]
+mod held_frame;
+
 /// The COW share count (`cow_table.rs`), over the pool: `0` is untracked, the
 /// first `addref` takes a page to `2`, a `decref` from `1` or `0` answers
 /// "free it". The same rules as the real table, one counter per pool page.
@@ -202,12 +261,19 @@ pub mod cow {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
 
+    pub use crate::held_frame::HeldFrame;
+
     static REFS: [AtomicU32; SHIM_PAGES] = [const { AtomicU32::new(0) }; SHIM_PAGES];
 
     pub fn page_addref(phys: usize) -> Result<(), ()> {
         let i = index_of(phys).ok_or(())?;
         let _ = REFS[i].fetch_update(Ordering::AcqRel, Ordering::Relaxed, |c| Some(if c == 0 { 2 } else { c.saturating_add(1) }));
         Ok(())
+    }
+
+    pub fn page_addref_shared(phys: usize) -> bool {
+        let Some(i) = index_of(phys) else { return false };
+        REFS[i].fetch_update(Ordering::AcqRel, Ordering::Relaxed, |c| (c > 1).then_some(c.saturating_add(1))).is_ok()
     }
 
     pub fn page_decref(phys: usize) -> bool {
@@ -261,6 +327,13 @@ pub fn shim_free_count(addr: usize) -> u32 {
 }
 
 /// Pages currently checked out of the pool.
+static RING_ZONE_PAGES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Pages handed out by a `Zone::Ring` allocation since the start.
+pub fn shim_ring_zone_pages() -> usize {
+    RING_ZONE_PAGES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn shim_pages_in_use() -> usize {
     state().used.iter().filter(|u| **u).count()
 }

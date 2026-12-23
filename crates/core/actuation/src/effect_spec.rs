@@ -37,10 +37,12 @@ struct Chain {
     n: usize,
     /// When the first effect was held, timer ticks.
     since: u64,
+    /// The e-stop arming number when the first effect was held. A stop since drops the chain: what it admitted was judged before the stop.
+    arming: u64,
     items: [Held; HELD_MAX],
 }
 
-const FREE: Chain = Chain { domain: 0, n: 0, since: 0, items: [EMPTY; HELD_MAX] };
+const FREE: Chain = Chain { domain: 0, n: 0, since: 0, arming: 0, items: [EMPTY; HELD_MAX] };
 
 static CHAINS: azos_sync::SpinLock<[Chain; DOMAINS]> = azos_sync::SpinLock::new([FREE; DOMAINS]);
 
@@ -50,6 +52,19 @@ fn window_ticks() -> u64 {
 
 fn expired(c: &Chain, now: u64) -> bool {
     c.n != 0 && now.wrapping_sub(c.since) > window_ticks()
+}
+
+/// A stop landed since the chain's first hold, whether or not the latch is clear again. The stop path takes no lock of the chains: the chain finds out here.
+fn stopped_since(c: &Chain) -> bool {
+    #[cfg(not(feature = "spec-chain-survives-stop-canary"))]
+    {
+        c.n != 0 && c.arming != crate::estop::estop_arming()
+    }
+    #[cfg(feature = "spec-chain-survives-stop-canary")]
+    {
+        let _ = c;
+        false
+    }
 }
 
 fn effect_word(e: &Effect) -> u64 {
@@ -76,6 +91,8 @@ pub fn hold(domain: u32, e: &Effect, t: &Timing, now: u64) -> Result<usize, Hold
     if e.class == Class::Safe {
         return Err(HoldError::Straight);
     }
+    // Before the dry run: what it admits is judged at this number, and a stop and its signed release during the judging leave the chain at a number the stop has passed.
+    let arming = crate::estop::estop_arming();
     let effect = effect_word(e);
     let dry = effect_gate::dry_run(e, t);
     if dry.verdict == Verdict::Refuse && e.class != Class::Safe {
@@ -92,7 +109,10 @@ pub fn hold(domain: u32, e: &Effect, t: &Timing, now: u64) -> Result<usize, Hold
             Some(i) => {
                 let c = &mut chains[i];
                 if expired(c, now) {
-                    dropped = Some((c.items[0].e.tid, c.n));
+                    dropped = Some((c.items[0].e.tid, c.n, PHASE_DEADLINE));
+                    c.n = 0;
+                } else if stopped_since(c) {
+                    dropped = Some((c.items[0].e.tid, c.n, PHASE_HALTED));
                     c.n = 0;
                 }
                 if c.n >= HELD_MAX && !cfg!(feature = "spec-limit-canary") {
@@ -101,6 +121,7 @@ pub fn hold(domain: u32, e: &Effect, t: &Timing, now: u64) -> Result<usize, Hold
                     c.domain = domain;
                     if c.n == 0 {
                         c.since = now;
+                        c.arming = arming;
                     }
                     let slot = c.n.min(HELD_MAX - 1);
                     c.items[slot] = Held { e: *e, t: *t };
@@ -110,8 +131,8 @@ pub fn hold(domain: u32, e: &Effect, t: &Timing, now: u64) -> Result<usize, Hold
             }
         }
     };
-    if let Some((tid, n)) = dropped {
-        note(Verdict::Refuse, tid, PHASE_DEADLINE, 0, n as u64);
+    if let Some((tid, n, phase)) = dropped {
+        note(Verdict::Refuse, tid, phase, 0, n as u64);
     }
     match outcome {
         Ok(n) => {
@@ -141,21 +162,21 @@ pub struct Report {
     pub dropped: u32,
     /// The step the chain stopped at and its receipt (a decision record id).
     pub stopped: Option<(u32, u64)>,
-    /// The chain's deadline had passed: nothing was issued.
+    /// The chain's deadline had passed, or a stop landed since it was held: nothing was issued.
     pub expired: bool,
 }
 
-fn peek(domain: u32) -> Option<(u64, usize, u32)> {
+fn peek(domain: u32) -> Option<(u64, usize, u32, bool)> {
     let chains = CHAINS.lock();
     let c = chains.iter().find(|c| c.domain == domain && c.n != 0)?;
-    Some((c.since, c.n, c.items[0].e.tid))
+    Some((c.since, c.n, c.items[0].e.tid, stopped_since(c)))
 }
 
-/// One copy of one effect, so a long chain is never copied whole onto the caller's stack.
-fn item(domain: u32, i: usize) -> Option<(Held, usize)> {
+/// One copy of one effect, so a long chain is never copied whole onto the caller's stack. With the chain's arming number and whether a stop has landed since it was taken.
+fn item(domain: u32, i: usize) -> Option<(Held, usize, azos_common::order::Permit, bool)> {
     let chains = CHAINS.lock();
     let c = chains.iter().find(|c| c.domain == domain && c.n > i)?;
-    Some((c.items[i], c.n))
+    Some((c.items[i], c.n, azos_common::order::Permit::at(c.arming), stopped_since(c)))
 }
 
 fn clear(domain: u32) -> usize {
@@ -182,22 +203,22 @@ fn finish(domain: u32, step: usize) -> bool {
     }
 }
 
-/// Issue `domain`'s chain in order. A refusal or a halted machine ends the chain there. Nothing held: an empty report.
+/// Issue `domain`'s chain in order. A refusal or a halted machine ends the chain there, and so does a stop that lands between two steps. `replay` writes under the chain's arming number. Nothing held: an empty report.
 /// An effect held by another task of the Domain while the commit runs is one more step (the chain is bounded by [`HELD_MAX`] either way).
-pub fn commit(domain: u32, now: u64, mut replay: impl FnMut(&Effect, &Timing) -> Replay) -> Report {
+pub fn commit(domain: u32, now: u64, mut replay: impl FnMut(&Effect, &Timing, azos_common::order::Permit) -> Replay) -> Report {
     let mut r = Report { issued: 0, dropped: 0, stopped: None, expired: false };
-    let Some((since, n, tid)) = peek(domain) else { return r };
-    if now.wrapping_sub(since) > window_ticks() {
+    let Some((since, n, tid, stopped)) = peek(domain) else { return r };
+    if now.wrapping_sub(since) > window_ticks() || stopped {
         clear(domain);
-        note(Verdict::Refuse, tid, PHASE_DEADLINE, 0, n as u64);
+        note(Verdict::Refuse, tid, if stopped { PHASE_HALTED } else { PHASE_DEADLINE }, 0, n as u64);
         r.dropped = n as u32;
         r.expired = true;
         return r;
     }
     let mut step = 0;
-    while let Some((h, n)) = item(domain, step) {
+    while let Some((h, n, permit, stopped)) = item(domain, step) {
         let effect = effect_word(&h.e);
-        let res = replay(&h.e, &h.t);
+        let res = if stopped { Replay::Halted } else { replay(&h.e, &h.t, permit) };
         // Canary: the hold's admission is trusted, so a step the gate now refuses is counted as issued.
         #[cfg(feature = "spec-commit-trusts-hold-canary")]
         let res = Replay::Issued;
@@ -234,30 +255,30 @@ pub fn commit(domain: u32, now: u64, mut replay: impl FnMut(&Effect, &Timing) ->
 }
 
 pub fn abort(domain: u32) -> u32 {
-    let Some((_, _, tid)) = peek(domain) else { return 0 };
+    let Some((_, _, tid, _)) = peek(domain) else { return 0 };
     let n = clear(domain);
     note(Verdict::Admit, tid, PHASE_ABORT, 0, n as u64);
     n as u32
 }
 
-/// Drop every chain held past its deadline, one record each.
+/// Drop every chain held past its deadline or across a stop, one record each.
 pub fn sweep(now: u64) -> u32 {
     if cfg!(feature = "spec-no-abort-canary") {
         return 0;
     }
-    let mut gone = [(0u32, 0usize); DOMAINS];
+    let mut gone = [(0u32, 0usize, 0u64); DOMAINS];
     let mut k = 0;
     {
         let mut chains = CHAINS.lock();
-        for c in chains.iter_mut().filter(|c| expired(c, now)) {
-            gone[k] = (c.items[0].e.tid, c.n);
+        for c in chains.iter_mut().filter(|c| expired(c, now) || stopped_since(c)) {
+            gone[k] = (c.items[0].e.tid, c.n, if expired(c, now) { PHASE_DEADLINE } else { PHASE_HALTED });
             k += 1;
             c.n = 0;
             c.domain = 0;
         }
     }
-    for &(tid, n) in &gone[..k] {
-        note(Verdict::Refuse, tid, PHASE_DEADLINE, 0, n as u64);
+    for &(tid, n, phase) in &gone[..k] {
+        note(Verdict::Refuse, tid, phase, 0, n as u64);
     }
     k as u32
 }

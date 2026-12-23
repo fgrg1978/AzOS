@@ -6,6 +6,7 @@ crates/core/{sched,sched-core,sync,percpu}/**	sched
 kernel/src/boot/{sched_init,smp,sched_ktests,freezer_ktests,percpu,sysimage}.rs	sched
 kernel/src/boot/{sched,sync,rt}/**	sched
 kernel/src/tasks/{create,place,system}.rs	sched
+tools/lint/slot_tables_lint*	sched
 tools/lint/task_place_lint*	sched
 tests/host/{sched-policy,sched-wake,sync,percpu,micro}-tests/**	sched
 kernel/src/tasks/Kconfig.tasks	sched

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Calls the libsys wrappers and checks the kernel's answer. A denial is any negative `rc`: handler-side `cap_check` returns `-99` and dispatch returns `-1`.
+//! Calls the libsys wrappers and checks the kernel's answer. A denial is any negative `rc`.
 //! No `shutdown`, `reboot`, `unlink`, or `kill`. The filter op is irreversible. A stop request to this test's own orphan only ends its wait. Nothing here needs a disk or a NIC.
 
 #![no_std]
@@ -25,13 +25,15 @@ use sys::dev::{MotorCall, MotorClient, Regs};
 #[expect(dead_code, reason = "The parent probe shares the task and spawn helpers used by the child")]
 #[path = "../../abichild/src/shared.rs"]
 mod shared;
-use shared::{children_of, dec, reap_by_tid, release_orphan, spawn_child, task_rows, Deadline};
+use shared::{children_of, dec, handle_of, reap_by_tid, release_orphan, spawn_child, spawn_child_lent, spawn_child_to_lend, task_rows, wait_handle, Deadline};
 
 mod caps;
 // arch-only: riscv64 images use no FP registers
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 mod fpu;
+mod file;
 mod io;
+mod lent_wait;
 mod memory;
 mod net;
 mod process;
@@ -43,6 +45,7 @@ use caps::*;
 // arch-only: riscv64 images use no FP registers
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 use fpu::*;
+use file::*;
 use io::*;
 use memory::*;
 use net::*;
@@ -129,9 +132,30 @@ fn expect_eq(name: &[u8], rc: isize, want: isize) {
     report(name, rc == want, rc);
 }
 
-/// Free physical pages, or the negative status of the refusal.
+/// The counters `paths` of the introspection tree, all from one refresh that began after this call, so they count
+/// everything done before it. -1 for a node that is not there, or with no refresh in time.
+fn counters<const N: usize>(paths: [&str; N]) -> [isize; N] {
+    use azos_inspect_lib::Source;
+    let read = || {
+        let tree = shared::tree()?;
+        let begun = tree.read_u64("inspect/refreshes").ok()??;
+        let period = tree.read_u64("inspect/refresh_ms").ok()??;
+        let mut deadline = Deadline::in_ms(2 * period + 10_000);
+        // The admin region is stamped last.
+        while tree.reader(Source::Admin)?.stamp() <= begun {
+            if deadline.expired() {
+                return None;
+            }
+            sys::sleep(5);
+        }
+        Some(paths.map(|p| tree.read_u64(p).ok().flatten().map_or(-1, |n| n as isize)))
+    };
+    read().unwrap_or([-1; N])
+}
+
+/// Free physical pages of the machine.
 fn free_pages() -> isize {
-    sys::meminfo().map_or_else(|e| -(e.code() as isize), |n| n as isize)
+    counters(["memory/pages_free"])[0]
 }
 
 /// A count the caller's Domain answered, or the negative status.
@@ -151,7 +175,7 @@ fn expect_pos(name: &[u8], rc: isize) {
 
 /// This task's id, or the negative status of the refusal.
 fn self_tid() -> isize {
-    sys::domain::self_id().map_or_else(|e| -(e.code() as isize), |t| t.raw() as isize)
+    sys::domain::task_id().map_or_else(|e| -(e.code() as isize), |t| t.raw() as isize)
 }
 
 /// The domain wait's word for a child that has not ended yet.
@@ -172,7 +196,7 @@ fn domain_wait(tid: u32, status: *mut i32) -> isize {
 
 /// The subreaper op's word: the mark after `op`, or the negative status.
 fn task_subreaper(op: u64) -> isize {
-    sys::invoke(sys::invoke_abi::DOMAIN_SELF.as_raw(), sys::invoke_abi::DOMAIN_SUBREAPER, [op, 0, 0, 0]).0
+    sys::invoke(sys::invoke_abi::DOMAIN_SELF.to_word(), sys::invoke_abi::DOMAIN_SUBREAPER, [op, 0, 0, 0]).0
 }
 
 /// **A refused task reads its own receipt** (`VTP_LAST_DECISION`): a child
@@ -208,8 +232,8 @@ fn abitest_main() -> ! {
     let entropy = open_root(b"/fat/ENTROPY.TST\0", sys::OpenFlags::READ);
     if entropy >= 0 {
         let mut mode = [0];
-        let count = sys::posix::file_read_typed(entropy as u32, &mut mode);
-        sys::close_typed(entropy as u32);
+        let count = read_at_word(entropy as azos_abi::cap::HandleWord, 0, &mut mode);
+        let _ = sys::caps::close(entropy as azos_abi::cap::HandleWord);
         expect_true(b"entropy test mode", count == 1 && matches!(mode[0], b'S' | b'W'));
         check_process_streams(mode[0] == b'S');
         finish();
@@ -220,6 +244,7 @@ fn abitest_main() -> ! {
     if tcp_ring_mode() {
         outln(b"[ABITEST] mode: tcp accept via ring");
         check_tcp_accept_via_ring();
+        check_net_grant();
         finish();
     }
 
@@ -253,13 +278,16 @@ fn abitest_main() -> ! {
     // breaks one and reaps it by TID.
     check_code_is_read_only();
     check_rodata_not_executable();
+    check_relro_sealed();
     check_mmap_prot();
+    check_aslr_places();
     // Native threads. They reap their own children.
     check_thread_storm();
     check_threads();
     // After the thread checks (their rows stop reading
     // at the last of them), and reaping only their own children by TID.
     check_thread_objects();
+    check_parked_walk();
     check_orphans();
     // D6: the foreign-ABI family (trap reflect and resume), a child process.
     check_foreign_abi();
@@ -279,6 +307,8 @@ fn abitest_main() -> ! {
     check_endpoint_cap();
     check_entropy_read();
     check_spawn();
+    check_wait_is_lent_apart();
+    check_child_reads_from_the_offset();
     // The four user-shell calls' refusals. Right after
     // `check_spawn`, while this task has no live child: 611's ancestor check
     // must find nothing below it.
@@ -288,6 +318,7 @@ fn abitest_main() -> ! {
     // one child: a second live child during those assertions would be a
     // second thing `wait()` could reap.
     check_endpoint_exchange();
+    check_file_runs();
     // LAST, and it must stay last: this one LATCHES the machine's e-stop, so
     // every motor write for the rest of the boot is clamped to zero. Any check
     // placed after it would be running on a robot that has been shut down.
@@ -310,7 +341,7 @@ fn tcp_ring_mode() -> bool {
     if h < 0 {
         return false;
     }
-    sys::close_typed(h as u32);
+    let _ = sys::caps::close(h as azos_abi::cap::HandleWord);
     true
 }
 
@@ -346,9 +377,17 @@ fn open_root(path: &[u8], flags: sys::OpenFlags) -> isize {
     sys::fs::open_root(path, flags).map_or_else(|e| e.word(), |f| f.into_raw() as isize)
 }
 
-/// The root directory's handle word, 0 without one.
-fn root_dir() -> u32 {
-    sys::fs::root().map_or(0, |d| d.raw())
+/// A file handle word as the borrowed handle its kind tag names: a closed one too, which the kernel refuses.
+fn file_of(c: azos_abi::cap::HandleWord) -> Result<sys::CapRef<'static, sys::targets::File>, isize> {
+    sys::CapRef::from_raw(c).ok_or(-(sys::Status::CapKind as isize))
+}
+
+fn read_at_word(c: azos_abi::cap::HandleWord, at: u64, buf: &mut [u8]) -> isize {
+    file_of(c).and_then(|f| sys::fs::read_at(f, at, buf).map(|n| n as isize).map_err(|e| e.word())).unwrap_or_else(|e| e)
+}
+
+fn write_at_word(c: azos_abi::cap::HandleWord, at: u64, buf: &[u8]) -> isize {
+    file_of(c).and_then(|f| sys::fs::write_at(f, at, buf).map(|n| n as isize).map_err(|e| e.word())).unwrap_or_else(|e| e)
 }
 
 /// `sys::mem::map_anon` as the word these checks compare: the address, or the

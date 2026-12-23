@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The real allocator, against the kernel's own `PAGE_SIZE`.
 
+extern crate alloc;
+
 #[expect(dead_code, reason = "the host allocator tests use only selected address operations")]
 #[path = "../../../../crates/core/mm/src/addr.rs"]
 mod addr;
@@ -9,6 +11,9 @@ mod addr;
 #[expect(dead_code, reason = "the host allocator tests use only selected frame operations")]
 #[path = "../../../../crates/core/mm/src/frame.rs"]
 mod frame;
+#[allow(dead_code, reason = "the suite builds node maps by hand, as the firmware's tables would")]
+#[path = "../../../../crates/core/mm/src/numa.rs"]
+mod numa;
 #[expect(dead_code, reason = "the suite exercises the buddy allocator without kernel allocation callers")]
 #[path = "../../../../crates/core/mm/src/buddy.rs"]
 mod buddy;
@@ -16,9 +21,21 @@ mod buddy;
 #[path = "../../../../crates/core/mm/src/zone.rs"]
 mod zone;
 
+#[allow(dead_code, reason = "the suite reads the owner without the kernel's hook or Domains")]
+#[path = "../../../../crates/core/mm/src/page_owner.rs"]
+mod page_owner;
 #[expect(dead_code, reason = "the suite exercises physical allocation without kernel boot")]
 #[path = "../../../../crates/core/mm/src/pmm.rs"]
 mod pmm;
+#[allow(dead_code, reason = "the suite exercises the heap's page count without the heap")]
+#[path = "../../../../crates/core/mm/src/kheap_pages.rs"]
+mod kheap_pages;
+
+#[path = "../../../../crates/core/mm/src/retire.rs"]
+mod retire;
+
+#[path = "../../../../crates/core/mm/src/scrub.rs"]
+mod scrub;
 
 // No page table and no dereference, so the host can run the real rule.
 #[allow(dead_code, reason = "cfg(test) exercises write and execute permissions on host")]
@@ -29,6 +46,12 @@ mod wx;
 #[path = "../../../../crates/core/mm/src/cow_table.rs"]
 mod cow_table;
 
+#[allow(dead_code, reason = "the suite tags blocks on a model of the CPU's tag memory")]
+#[path = "../../../../crates/core/mm/src/kheap_tags.rs"]
+mod kheap_tags;
+#[allow(dead_code, reason = "the suite reads the stall clock without the kernel's waits")]
+#[path = "../../../../crates/core/mm/src/stall.rs"]
+mod stall;
 #[expect(dead_code, reason = "the suite exercises allocation budgets without kernel task accounting")]
 #[path = "../../../../crates/core/mm/src/budget.rs"]
 mod budget;
@@ -65,6 +88,35 @@ mod slab;
 mod slab_tests;
 #[cfg(test)]
 mod slab_harden;
+
+#[path = "../../../../crates/core/mm/src/path_reserve.rs"]
+mod path_reserve;
+#[cfg(test)]
+mod spill_tests;
+
+#[allow(dead_code, reason = "the suite drives the retry, not the reclaim task's wake")]
+#[path = "../../../../crates/core/mm/src/assist.rs"]
+mod assist;
+#[cfg(test)]
+mod reclaim_assist;
+#[cfg(test)]
+mod numa_tests;
+
+#[allow(dead_code, reason = "the suite drives the choice of block and the order of a move, not the pager's holders")]
+#[path = "../../../../crates/core/mm/src/compact.rs"]
+mod compact;
+#[cfg(test)]
+mod compaction;
+#[cfg(test)]
+mod stall_tests;
+#[cfg(test)]
+mod kheap_tags_tests;
+
+#[cfg(test)]
+#[path = "../../../../crates/core/mm/src/last_resort.rs"]
+mod last_resort_rule;
+#[cfg(test)]
+mod last_resort;
 
 #[path = "../../../../crates/core/mm/src/boot_cache.rs"]
 mod boot_cache;
@@ -422,6 +474,8 @@ mod buddy_tests;
 mod zone_tests;
 #[cfg(test)]
 mod ro_hooks;
+#[cfg(test)]
+mod seal_set;
 
 /// The verifier reads the same ranges the enforcer writes.
 #[cfg(test)]
@@ -685,8 +739,8 @@ mod cow_table_tests {
 
     /// Managed frames in the test window.
     const FRAMES: usize = 4096;
-    /// `FRAMES + ARRAY` descriptors of 32 bytes, rounded up to whole frames.
-    const ARRAY: usize = 33;
+    /// The descriptors (and with `page-owner` the site table), rounded up to whole frames, and one spare.
+    const ARRAY: usize = super::frame::table_bytes(FRAMES) / PAGE_SIZE + 1;
 
     /// `init` writes the frame descriptors into the RAM it manages.
     fn base() -> usize {
@@ -1340,6 +1394,13 @@ mod swap;
 #[expect(dead_code, reason = "the swap fixture reuses partition parsing without boot discovery")]
 #[path = "../../../../crates/drivers/block/src/partition.rs"]
 mod partition;
+#[allow(dead_code, reason = "cfg(test) exercises the extents area with a simulated medium")]
+#[path = "../../../../crates/core/mm/src/swap_extents.rs"]
+mod swap_extents;
+#[path = "../../../../crates/core/mm/src/swap_hold.rs"]
+mod swap_hold;
+#[cfg(test)]
+mod swap_hold_tests;
 #[cfg(test)]
 #[path = "swap.rs"]
 mod swap_rows;
@@ -1363,3 +1424,15 @@ mod pgsz;
 mod marker_pte;
 #[cfg(test)]
 mod reclaim_pin_sources;
+
+#[cfg(test)]
+mod ram_sweep;
+
+#[cfg(test)]
+#[allow(dead_code, reason = "the loader map converter shares the boot seed module")]
+#[path = "../../../../arch/x86_64/src/ext/bootseed.rs"]
+mod bootseed;
+#[cfg(test)]
+mod ext {
+    pub(crate) use super::bootseed;
+}

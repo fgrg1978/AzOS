@@ -6,7 +6,7 @@
 #![forbid(unsafe_code)]
 
 use seclog_verify::measure::{self, parse_pcr, parse_reference, Replay};
-use seclog_verify::{check_receipts, hex32, parse_witness, recorder_receipts, render, render_receipts, verify_files, Options};
+use seclog_verify::{check_receipts, hex32, parse_witness, recorder_receipts, render, render_receipts, take_seed, verify_files, Options};
 use std::path::Path;
 
 fn usage(why: &str) -> ! {
@@ -46,6 +46,7 @@ fn main() {
     let mut opts = Options::default();
     let mut boot = Replay { reference: Vec::new(), seed: None, pcrs: Vec::new(), pcr_base: azos_limits::TPM_PCR_BASE as u8, no_tpm: false };
     let mut with_boot_options = false;
+    let mut seed_file: Option<String> = None;
     let mut files = Vec::new();
     let mut receipts = Vec::new();
     let mut args = std::env::args().skip(1);
@@ -75,7 +76,7 @@ fn main() {
             }
             "--seed" => {
                 let v = args.next().unwrap_or_else(|| usage("--seed needs a file"));
-                boot.seed = Some(hex32(&text(&v)).unwrap_or_else(|| usage("--seed holds 64 hex digits")));
+                seed_file = Some(v);
                 with_boot_options = true;
             }
             "--pcr" => {
@@ -105,6 +106,12 @@ fn main() {
     if files.is_empty() {
         usage("no export given");
     }
+    if let Some(path) = &seed_file {
+        let mut raw = std::fs::read(path).unwrap_or_else(|e| usage(&format!("cannot read {path}: {e}")));
+        if !take_seed(&mut raw, boot.seed.insert([0; 32])) {
+            usage("--seed holds 64 hex digits");
+        }
+    }
     let r = verify_files(files.iter().map(|(path, data)| (path.clone(), data.as_slice())), &opts);
     print!("{}", render(&r));
     if !receipts.is_empty() {
@@ -112,7 +119,7 @@ fn main() {
     }
     let mut verdict = r.verdict;
     if !boot.reference.is_empty() {
-        let o = measure::check(r.sealed(), &boot);
+        let o = measure::check(r.sealed(), &mut boot);
         for l in &o.lines {
             println!("measured boot: {l}");
         }

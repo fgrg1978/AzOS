@@ -6,7 +6,7 @@
 # target_os = "azos" takes the Linux flavour of every constant and layout that the
 # Linux platform shares with the header modules (errno, open flags, mman, termios,
 # signal numbers): the platform module translates the native result codes into those
-# errno values (overlay pure.rs, STATUS_ERRNO), and the Linux personality runs the
+# errno values (azos_linux_abi::STATUS_ERRNO), and the Linux personality runs the
 # same programs. Syscall use stays Linux-only. The rest
 # selects the azos platform module, its startup and TLS activation, the libsys
 # dependency, and a 128 KiB default thread stack (the kernel charges mapped pages).
@@ -15,10 +15,14 @@ diff --git a/Cargo.lock b/Cargo.lock
 index 7fed717..d56aaeb 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -26,6 +26,61 @@ version = "1.5.1"
+@@ -26,6 +26,80 @@ version = "1.5.1"
  source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
  
++[[package]]
++name = "azos-config"
++version = "0.1.0"
++
 +[[package]]
 +name = "azos_abi"
 +version = "1.0.0"
@@ -63,11 +67,26 @@ index 7fed717..d56aaeb 100644
 +]
 +
 +[[package]]
++name = "azos_limits_core"
++version = "0.1.0"
++dependencies = [
++ "azos-config",
++]
++
++[[package]]
 +name = "azos_linux_abi"
 +version = "0.1.0"
 +dependencies = [
 + "azos_abi",
 + "azos_image",
++]
++
++[[package]]
++name = "azos_posix_compat"
++version = "0.1.0"
++dependencies = [
++ "azos_abi",
++ "azos_libsys",
 +]
 +
 +[[package]]
@@ -77,12 +96,13 @@ index 7fed717..d56aaeb 100644
  [[package]]
  name = "base64ct"
  version = "1.8.3"
-@@ -528,6 +583,9 @@ version = "0.2.5"
+@@ -528,6 +594,11 @@ version = "0.2.5"
  dependencies = [
   "argon2",
   "arrayvec",
 + "azos_abi",
 + "azos_libsys",
++ "azos_limits_core",
 + "azos_linux_abi",
   "base64ct",
   "bcrypt-pbkdf",
@@ -91,14 +111,16 @@ diff --git a/Cargo.toml b/Cargo.toml
 index e82c390..ac9f407 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -127,6 +127,11 @@ features = ["elf", "read_core"]
+@@ -127,6 +127,13 @@ features = ["elf", "read_core"]
  [target.'cfg(target_os = "linux")'.dependencies]
  sc = "0.2.7"
  
 +[target.'cfg(target_os = "azos")'.dependencies]
 +azos_abi = { path = "@AZOS_ROOT@/crates/core/abi" }
 +azos_libsys = { path = "@AZOS_ROOT@/crates/core/libsys" }
++azos_posix_compat = { path = "@AZOS_ROOT@/userspace/lib/posix-compat" }
 +azos_linux_abi = { path = "@AZOS_ROOT@/crates/core/linux-abi" }
++azos_limits = { package = "azos_limits_core", path = "@AZOS_ROOT@/crates/core/limits/core" }
 +
  [target.'cfg(target_os = "redox")'.dependencies]
  redox_syscall.workspace = true

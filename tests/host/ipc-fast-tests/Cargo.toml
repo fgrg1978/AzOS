@@ -26,8 +26,9 @@ ipc-delegate-dead-canary = []
 # `ep_queue.rs` deadline chain: a ceiling outlives its call, read through the
 # stale handle (`a_ceiling_is_the_ceiling_of_its_call_only` goes red).
 ipc-ceiling-stale-canary = []
-# `ep_queue.rs` deadline chain: a server holding two live warrants is not
-# ambiguous (`two_live_deadline_warrants_bind_the_server_to_the_earliest_ceiling` goes red).
+# `ep_queue.rs` deadline chain: the hold word names the last warrant taken, whatever its
+# ceiling, and a release does not name the next earliest
+# (`two_live_deadline_warrants_bind_the_server_to_the_earliest_ceiling` goes red).
 ipc-hold-count-canary = []
 # `ep_queue.rs` deadline chain: a rescan stores its stale result over a hold that landed
 # meanwhile (`held_survives_a_stale_rescan` and `rescan_keeps_a_raced_count` go red).
@@ -49,9 +50,17 @@ ipc-flag-drop-canary = []
 call-abandon-answered-canary = []
 # `ep_queue.rs` `abandon_unanswered`: a call a server holds is left in place, so its late reply is delivered to the caller that left (`a_late_reply_is_dropped` goes red).
 call-abandon-keeps-served-canary = []
+ipc-withdraw-drops-ceiling-canary = []
+# `ep_queue.rs`: the caller's wait edge is dropped after its answer is published (sync-tests `next_call_edge`).
+ipc-late-retire-canary = []
+ipc-refused-reply-keeps-canary = []
+ipc-retain-single-canary = []
+ipc-retain-after-exit-canary = []
 # `ep_queue.rs` `keep_link_for`'s canary: a change of owner always drops the
 # call link (a live update's successor loses it; a same-owner grant unbinds).
 call-link-drop-canary = []
+# `ep_queue.rs` `release_image`: an exec leaves the calls the old image accepted; `exec_answers_accepted_calls` (ipc-fast-tests) must go red.
+exec-accepted-kept-canary = []
 # Pulled in by #[path] from crates/core/abi/src/ipc_msg.rs.
 chain-deadline-canary = []
 # Pulled in by #[path] from crates/core/abi/src/version.rs.
@@ -69,5 +78,11 @@ accel-kind-live-canary = []
 reserved-domain-class-live-canary = []
 # Pulled in by #[path] from crates/core/abi/src/ipc_msg.rs.
 msg-tail-ignored-canary = []
+msg-read-whole-canary = []
+msg-header-reread-canary = []
+# Pulled in by #[path] from crates/core/abi/src/ipc_msg.rs.
+msg-handover-known-canary = []
 # Pulled in by #[path] from crates/core/abi/src/ipc_msg.rs.
 label-remote-unknown-canary = []
+# Pulled in by #[path] from crates/core/abi/src/cap.rs.
+cap-open-truncates-canary = []

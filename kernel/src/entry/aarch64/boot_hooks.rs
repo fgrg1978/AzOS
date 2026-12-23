@@ -5,7 +5,7 @@
 use azos_arch_api::isa::aarch64 as policy;
 
 /// The ISA name the scheduler smoke lines print.
-#[cfg(any(feature = "lat-smoke", feature = "sched-rt-smoke", feature = "sched-rt-util"))]
+#[cfg(any(feature = "lat-smoke", feature = "pifast-smoke", feature = "sched-rt-smoke", feature = "sched-rt-util"))]
 pub(crate) const ISA: &str = "aarch64";
 use core::sync::atomic::{AtomicU64, Ordering};
 use azos_records::kprintln;
@@ -180,7 +180,7 @@ pub fn kernel_cmdline(dtb_ptr: usize, out: &mut [u8]) -> Option<usize> {
 pub fn firmware_table(_hart_id: usize, dtb_ptr: usize, dt: Option<azos_dtb::DtbInfo>) -> Firmware {
     // The boot PE is CPU 0. Each `/cpus` node's `reg` is an MPIDR affinity.
     let boot = azos_arch::cpu::read_mpidr().affinity_key() as usize;
-    let cpus = crate::boot::dtb_cpu_map(if dt.is_some() { dtb_ptr } else { 0 }, boot,
+    let cpus = crate::boot::dtb_cpu_map(if dt.is_some() { dtb_ptr } else { 0 }, boot, &[],
         |reg| azos_arch::cpu::mpidr_affinity_key(reg) as usize);
     #[cfg(feature = "hyp-monitor")]
     crate::entry::aarch64::ext::hyp_monitor::report_dma_hole(dtb_ptr, dt.is_some());
@@ -307,7 +307,10 @@ pub fn cpu_features(_fw: &Firmware) {
     // registers (`n` touches nothing); A64_SPECRES: the ID register alone.
     let mpam_id = azos_arch::ext::qos::mpam_present(regs.pfr0, regs.pfr1);
     let specres = azos_arch::ext::qos::specres(regs.isar1);
-    azos_arch::ext::qos::select(policy::MPAM.allowed(), mpam_id, azos_arch::ext::qos::probe, policy::SPECRES.allowed(), specres);
+    let csv2 = azos_arch::ext::qos::csv2(regs.pfr0);
+    let branch = azos_arch::ext::qos::select(policy::MPAM.allowed(), mpam_id, azos_arch::ext::qos::probe,
+        policy::SPECRES.allowed(), specres, csv2, azos_arch::ext::qos::scxt_probe);
+    kprintln!("[QOS] predictor barrier: {} (csv2={})", branch.label(), csv2);
     let mpam = if policy::MPAM.allowed() { azos_arch::ext::qos::max_partition() != 0 } else { mpam_id };
     if azos_arch::ext::qos::max_partition() != 0 {
         kprintln!("[QOS] MPAM: PARTID 1..={}", azos_arch::ext::qos::max_partition());
@@ -355,6 +358,21 @@ pub fn cpu_features(_fw: &Firmware) {
         false
     };
     kprintln!("[MM] aarch64 HA={} (Access flag set {})", ha, if ha { "by the PE" } else { "by the fault path" });
+    // Kconfig A64_HW_DIRTY: the PE records a store in the DBM leaf. Needs HA, HAFDBS level 2 and no DBM erratum.
+    let hd = if azos_limits::A64_HW_DIRTY && ha && azos_arch::cpu::hd_usable_here() {
+        // SAFETY: EL1, HA on, FEAT_HAFDBS with the dirty state and no erratum core (`hd_usable_here`), TCR_BOOT_VALUE published.
+        unsafe { azos_arch::mmu::setup::enable_hd() }
+    } else {
+        false
+    };
+    kprintln!("[MM] aarch64 HD={} (dirty state {})", hd, if hd { "set by the PE" } else { "not tracked" });
+    // Kconfig KHEAP_MTE_*: this CPU's `MAIR_EL1` already holds the Tagged attribute (`mmu::mte::mair`); the tag controls go on here and `TCR_BOOT_VALUE` carries them to the secondaries.
+    // SAFETY: EL1 on the boot CPU, after the MMU is on and `TCR_BOOT_VALUE` is published; the trampoline set `HCR_EL2.ATA` for an image that asks for tags.
+    let tags = unsafe { azos_arch::mmu::mte::enable_this_cpu(true) };
+    if azos_limits::KHEAP_MTE_SYNC || azos_limits::KHEAP_MTE_ASYNC {
+        kprintln!("[MM] aarch64 heap tags={} ({})", tags,
+            if !tags { "FEAT_MTE2 absent or A64_MTE n: the heap is untagged" } else if azos_limits::KHEAP_MTE_ASYNC { "asynchronous checks" } else { "synchronous checks" });
+    }
     // Kconfig A64_PAUTH / A64_BTI: boot.S turned SCTLR_EL1.EnIA on before it
     // entered Rust (`cpu::cfi`); the BTI pads are in the code, but the kernel
     // text has no GP pages, so nothing is enforced. The line prints the readback.
@@ -867,6 +885,11 @@ fn pmu_irq(dtb_ptr: usize) {
     }
 }
 
+/// The PL011's FIFO emptied into the console ring; whether a reader was woken.
+pub fn console_line() -> bool {
+    crate::entry::aarch64::irq::pl011_rx()
+}
+
 /// The PL011's receive/transmit interrupt.
 #[inline(always)]
 pub fn console_irq(_hart_id: usize, dtb_ptr: usize) {
@@ -894,6 +917,9 @@ pub fn console_irq(_hart_id: usize, dtb_ptr: usize) {
         };
         match found {
             Some(p) if p.base == hw::UART_BASE => {
+                if !crate::boot::line_handlers::bind(p.intid, crate::boot::line_handlers::console, azos_irq::desc::THREADABLE) {
+                    return;
+                }
                 crate::entry::aarch64::PL011_RX_INTID.store(p.intid, AOrdering::Release);
                 let mpidr = azos_arch::cpu::read_mpidr().raw;
                 gic::route_spi(p.intid, mpidr, p.edge);
@@ -913,7 +939,7 @@ pub fn console_irq(_hart_id: usize, dtb_ptr: usize) {
                     azos_console::uart::enable_tx_irq();
                     // Kconfig IRQ_THREADED: the SPI's handler may move to the
                     // IRQ thread.
-                    crate::irq_thread::register(p.intid);
+                    crate::irq_thread::register(p.intid, azos_topology::IrqLineClass::Console);
                 }
                 #[cfg(feature = "pl011-rx-irq-canary")]
                 kprintln!("[IRQ] PL011 RX interrupt LEFT MASKED (pl011-rx-irq-canary): console polled");
@@ -945,7 +971,7 @@ fn gic_name() -> &'static str {
     if bcm2836::active() { "BCM2836" } else if gicv2::active() { "GICv2" } else { "GICv3" }
 }
 
-/// Trigger types for ring-3 SPIs: `gic::user_spi_bind`
+/// Trigger types for ring-3 SPIs: `Gic::route_user`
 /// programs ICFGR from these instead of always level. The boot line names
 /// two lines QEMU `virt` describes with opposite triggers (the PL031's SPI 2
 /// level, the first virtio-mmio slot's SPI 16 edge). Noting them only fills
@@ -1016,7 +1042,20 @@ pub fn irq_routing_init(hart_id: usize) {
     #[cfg(not(feature = "hyp-monitor"))]
     let Some(owner) = azos_arch::irq::its::DirectIts::take() else { return };
     #[cfg(not(feature = "hyp-monitor"))]
-    let mut its = owner.bind(ITS_BASE, its_rd_base);
+    // SAFETY: PMM hands out exclusive, zeroed, physically contiguous and aligned RAM.
+    let mut its = unsafe { owner.bind(ITS_BASE, its_rd_base, azos_arch::irq::its::ItsMemory {
+        allocate: |bytes, align| {
+            let page = azos_arch::PAGE_SIZE;
+            let pa = azos_mm::pmm::alloc_contiguous_aligned(bytes.div_ceil(page), align.max(page)).ok()?;
+            Some((pa.as_usize() as u64, azos_mm::addr::phys_to_virt(pa.as_usize())))
+        },
+        release: |pa, bytes| {
+            let page = azos_arch::PAGE_SIZE;
+            for i in 0..bytes.div_ceil(page) {
+                azos_mm::pmm::free_page(azos_mm::addr::PhysAddr::new(pa as usize + i * page));
+            }
+        },
+    }) };
     #[cfg(feature = "hyp-monitor")]
     let mut its = azos_arch::irq::its::ItsDriver::with_remote(
         ITS_BASE, &crate::entry::aarch64::ext::hyp_monitor::ItsCalls,
@@ -1024,6 +1063,8 @@ pub fn irq_routing_init(hart_id: usize) {
     match its.init(its_rd_base) {
         Ok(()) => {
             *ITS.lock() = Some(its);
+            #[cfg(feature = "pci")]
+            crate::entry::aarch64::ext::its_route::open_lpi_pool();
             ITS_READY.store(true, core::sync::atomic::Ordering::Release);
             kprintln!("[ITS] enabled: base={:#x} rd_base(cpu0)={:#x}",
                 azos_arch::irq::its::ITS_BASE, its_rd_base);
@@ -1035,6 +1076,8 @@ pub fn irq_routing_init(hart_id: usize) {
 /// The PSCI conduit.
 #[inline(always)]
 pub fn smp_probe(dtb_ptr: usize) {
+    #[cfg(all(feature = "pci", feature = "fw-device-tree", not(feature = "hyp-monitor")))]
+    crate::entry::aarch64::ext::its_route::note_firmware(dtb_ptr);
     let entry_el_2 = entered_at_el2();
     // PSCI conduit — must be selected before ANY `cpu_on` (Phase 4's
     // `wake_harts`, near the end of this function). Prefer the FDT's
@@ -1088,6 +1131,7 @@ pub fn timer_init() {
     // `secondary_irq_init` does the same for every secondary, since these
     // are per-PE registers.
     azos_arch::sysregs::init_el0_state();
+    azos_arch::cpu::features::init_ras();
     let period_ticks = if live_hz == 0 { 1 } else { core::cmp::max(1, live_hz / AARCH64_SCHED_HZ) };
     crate::entry::aarch64::irq::arm_periodic_timer(period_ticks);
     kprintln!("[TIMER] periodic tick armed: period={} ticks (~{} Hz)", period_ticks, AARCH64_SCHED_HZ);
@@ -1153,10 +1197,36 @@ pub fn with_its<R>(f: impl FnOnce(&mut azos_arch::irq::its::ItsDriver) -> R) -> 
     ITS.lock().as_mut().map(f)
 }
 
+/// This PE gets a collection of its own, so a queue's vector may land here. A refusal leaves every vector on the boot CPU.
+pub fn its_attach_cpu(_cpu: usize, _rd_base: usize) {
+    #[cfg(feature = "pci")]
+    if its_ready() && _rd_base != 0 {
+        if let Some(Err(e)) = with_its(|its| its.attach_cpu(_cpu, _rd_base)) {
+            azos_records::kwarn!("[ITS] CPU {} has no collection ({:?}): no vector moves there", _cpu, e);
+        }
+    }
+}
+
+/// Message vector `vec` of the function mapped in ITS slot `route` lands on `cpu` from now on. The message in the device stays: the ITS
+/// translates it.
+#[cfg(feature = "nvme")]
+pub fn retarget_vector(route: u32, vec: u16, _token: u32, cpu: u32) -> Option<Option<(u64, u32)>> {
+    with_its(|its| its.move_event(route as usize, u32::from(vec), cpu))?.ok().map(|()| None)
+}
+
 /// Did `ItsDriver::init` succeed? `false` on a machine without an ITS.
 pub fn its_ready() -> bool {
     ITS_READY.load(core::sync::atomic::Ordering::Acquire)
 }
+
+/// No legacy port pair: without an ECAM window every function reads as absent.
+#[cfg(feature = "pci")]
+pub fn pci_port_read32(_bus: u8, _device: u8, _function: u8, _offset: u16) -> u32 {
+    u32::MAX
+}
+
+#[cfg(feature = "pci")]
+pub fn pci_port_write32(_bus: u8, _device: u8, _function: u8, _offset: u16, _val: u32) {}
 
 /// The saved-context path (CPU hotplug, power-down idle states): hands the
 /// arch crate its resume hook and the save slots. Boot CPU, before the

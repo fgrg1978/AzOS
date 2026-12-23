@@ -36,6 +36,7 @@ class CostBuildTests(unittest.TestCase):
         run = subprocess.run(
             ["bash", "-uo", "pipefail", "-c", "\n".join(functions) + """
 bad() { echo FAIL; }
+logged() { "$@"; }
 a64_kbuild() { echo kernel; return 1; }
 hyp_monitor_row split hyp-mmu-off canary
 """],

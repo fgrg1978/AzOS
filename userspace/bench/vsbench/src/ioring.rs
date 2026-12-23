@@ -132,6 +132,53 @@ pub(crate) fn ioring_lanes(abi: &impl Abi, floor_ns: u64) {
     abi.write(b"\n");
 }
 
+/// Ops per `ioring-deep` point and its batches, shared with the Linux twin: each batch divides the count.
+pub(crate) const N_DEEP_OPS: u64 = 8192;
+pub(crate) const DEEP_BATCHES: [u32; 6] = [32, 64, 128, 256, 512, 1024];
+
+/// `ioring-deep xN`: the NOP batch of [`ioring_lanes`] on one ring of 1024 entries, N entries per enter. What the queue costs once it is larger than one page, and what a larger batch still saves.
+/// A kernel that serves less (Kconfig `IORING_SQ_MAX`) gets the largest ring it serves, and the batches past it are not run.
+#[cfg(feature = "azos")]
+pub(crate) fn ioring_deep_lanes(abi: &impl Abi, floor_ns: u64) {
+    use azos_libsys as sys;
+
+    let largest = DEEP_BATCHES.iter().rev().find_map(|&n| sys::ring::setup_sized(n).ok().map(|r| (r, n)));
+    let Some((ring, most)) = largest else {
+        abi.write(b"[VSBENCH] ioring-deep: FAIL rc=-1 (create)\n");
+        return;
+    };
+    for &n in DEEP_BATCHES.iter().filter(|&&n| n <= most) {
+        let (mut bad, mut last) = (0u32, 0i64);
+        let iters = N_DEEP_OPS / n as u64;
+        let t = batch(iters, || {
+            for i in 0..n {
+                if !ring.nop(i as u64) { bad += 1; }
+            }
+            match sys::ring::enter(&ring) {
+                Ok(c) if c == n => {}
+                Ok(c) => { bad += 1; last = c as i64; }
+                Err(e) => { bad += 1; last = ring_err_word(e); }
+            }
+            let mut got = 0;
+            while let Some(c) = ring.pop() {
+                if c.refused() || c.result() != Ok(0) { bad += 1; last = cqe_word(&c); }
+                got += 1;
+            }
+            if got != n { bad += 1; }
+        });
+        if bad != 0 {
+            abi.write(b"[VSBENCH] ioring-deep: FAIL rc=");
+            put_i(abi, last);
+            abi.write(b" in ");
+            put_u(abi, bad as u64);
+            abi.write(b" batches\n");
+            continue;
+        }
+        let (label, len) = label_n(b"ioring-deep x", n);
+        report(abi, &label[..len], t, N_DEEP_OPS, floor_ns);
+    }
+}
+
 /// `ioring-idl xN`: N `Sensor::read` calls on the encoder's kernel-hosted endpoint as N `OP_CALL` entries through one `SYS_RING_ENTER`, against N register-form `SYS_IPC_CALL`s (`sensor-read-call`, timed again here for the break-even).
 /// Each entry has its own message window. Completions are checked after the batch (served, not refused, the call's outcome) and a wrong one prints `FAIL rc=`.
 #[cfg(feature = "azos")]
@@ -226,51 +273,49 @@ pub(crate) fn ioring_recv_lanes(abi: &(impl Abi + Net), floor_ns: u64) {
         put_i(abi, rc);
         abi.write(b"\n");
     };
-    let ip = (sys::net_getip() as u32).to_be_bytes();
-    let sock = sys::socket_typed(sys::SocketKind::UDP4, None);
+    let ip = (sys::net::address().unwrap_or(0)).to_be_bytes();
+    let sock = sys::call_error::word_of(sys::net::datagram(&sys::SockAddr::v4(ip, RECV_LANE_PORT)));
     if sock < 0 {
         return fail(b"(socket)", sock as i64);
     }
-    let sock = sock as u32;
-    let rb = sys::bind_typed(sock, &sys::SockAddr::v4(ip, RECV_LANE_PORT));
-    if rb != 0 {
-        sys::close_typed(sock);
-        return fail(b"(bind)", rb as i64);
-    }
-    let Some(sock_ref) = sys::CapRef::<sys::targets::Socket>::from_raw(sock) else {
-        sys::close_typed(sock);
+    let sock = sock as sys::HandleWord;
+    let Some(sock_ref) = sys::CapRef::<sys::targets::NetDatagram>::from_raw(sock) else {
+        let _ = sys::caps::close(sock);
         return fail(b"(socket)", -1);
     };
     let ring = match sys::ring::setup() {
         Ok(r) => r,
         Err(e) => {
-            sys::close_typed(sock);
+            let _ = sys::caps::close(sock);
             return fail(b"(ring)", -(e.code() as i64));
         }
     };
     // Registered buffer: one page of a MemObj this task maps, the first `RECV_LANE_BYTES` pinned as slot 0.
-    let shm = sys::shm_create_typed(1, sys::SHM_RW);
-    let va = if shm > 0 { sys::shm_map_typed(shm as u32) } else { shm };
+    let shm = sys::call_error::word_of(sys::mem::create(1, sys::SHM_RW));
+    let va = if shm > 0 { sys::call_error::word_of(sys::mem::map(shm as azos_libsys::HandleWord)) } else { shm };
     let registered = va > 0
-        && sys::CapRef::<sys::targets::Shm>::from_raw(shm as u32)
+        && sys::CapRef::<sys::targets::Shm>::from_raw(shm as azos_libsys::HandleWord)
             .is_some_and(|s| ring.register(s, 0, RECV_LANE_BYTES as u32, 0, 0xB0F))
         && sys::ring::enter(&ring) == Ok(1)
         && ring.pop().is_some_and(|c| c.tag() == 0xB0F && c.result() == Ok(0) && !c.refused());
     // The ring goes first: it holds a pin on the registered buffer.
     let cleanup = |ring: sys::ring::Ring| {
         drop(ring);
-        sys::close_typed(sock);
-        if shm > 0 { let _ = sys::shm_release_typed(shm as u32); }
+        let _ = sys::caps::close(sock);
+        if shm > 0 { let _ = sys::mem::release(shm as azos_libsys::HandleWord); }
     };
-    if !registered {
+    if va <= 0 {
         cleanup(ring);
-        return fail(b"(register)", if va > 0 { -1 } else { va as i64 });
+        return fail(b"(register)", va as i64);
+    }
+    if !registered {
+        abi.write(b"[VSBENCH] ioring-rfix: off, the kernel takes no registered buffer (Kconfig IORING_REGBUFS)\n");
     }
 
     let mut buf = [0u8; RECV_LANE_BYTES];
     let mut twin_bad = 0u32;
     let t_call = batch(N_IORING_OPS, || {
-        if sys::recv_typed(sock, &mut buf) != -(sys::Status::Again as isize) { twin_bad += 1; }
+        if sys::call_error::word_of(sys::net::recv_from(sock, &mut buf, None)) != -(sys::Status::Again as isize) { twin_bad += 1; }
     });
     if twin_bad != 0 {
         cleanup(ring);
@@ -281,6 +326,7 @@ pub(crate) fn ioring_recv_lanes(abi: &(impl Abi + Net), floor_ns: u64) {
     for &n in IORING_BATCHES.iter() {
         let iters = N_IORING_OPS / n as u64;
         for (k, prefix) in [&b"ioring-recv x"[..], b"ioring-rfix x"].iter().enumerate() {
+            if k == 1 && !registered { continue; }
             let (mut bad, mut last) = (0u32, 0i64);
             let t = batch(iters, || {
                 for i in 0..n {
@@ -367,7 +413,7 @@ pub(crate) fn sqpoll_lanes(abi: &impl Abi, floor_ns: u64) {
         Some(c) => {
             abi.write(b"[VSBENCH] sqpoll: off, START answered ");
             put_i(abi, cqe_word(&c));
-            abi.write(b" (no sqpoll_idle_ms in the topology row, or refused on a one-hart machine)\n");
+            abi.write(b" (Kconfig IORING_SQPOLL off, no sqpoll_idle_ms in the topology row, or a one-hart machine)\n");
             return;
         }
         None => {
@@ -381,8 +427,10 @@ pub(crate) fn sqpoll_lanes(abi: &impl Abi, floor_ns: u64) {
     // The refusal, through the poller: a read of the word 0, which names no file.
     let _ = ring.push_raw(sys::ring::OP_FILE_READ, 0, [0, 0, 16], 0, 0x0F);
     if kick() { syscalls += 1; }
+    let mut sink = [0u8; 16];
+    let direct = sys::invoke(0, sys::invoke_abi::NODE_READ, [sink.as_mut_ptr() as u64, 16, 0, 0]).0;
     match wait_one(&mut syscalls) {
-        Some(c) if c.tag() == 0x0F && c.refused() && cqe_word(&c) as isize == sys::posix::file_read_typed(0, &mut [0u8; 16]) => {
+        Some(c) if c.tag() == 0x0F && c.refused() && cqe_word(&c) as isize == direct => {
             abi.write(b"[VSBENCH] sqpoll: forged Cap<File> read refused by the poller, rc=");
             put_i(abi, cqe_word(&c));
             abi.write(b" (the syscall's answer)\n");

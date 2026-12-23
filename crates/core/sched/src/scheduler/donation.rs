@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Where a wait-graph boost lands: the slot's donation lock, a ready task's boost and restore, and the ring-3 floor.
+//! Where a wait-graph boost lands: the slot lock, the one priority write, the CallTask edge and the ring-3 floor.
 
 use super::*;
 
-/// Slot `idx` through its donation lock, while it still holds `tid`. `0` means whoever holds it, for slot reuse.
+/// Slot `idx` through its slot lock, while it still holds `tid`. `0` means whoever holds it, for slot reuse.
 pub(super) struct TaskDonation {
     idx: usize,
     tid: u32,
@@ -20,6 +20,7 @@ impl TaskDonation {
 impl crate::donation::DonationCell for TaskDonation {
     fn lock(&self) {
         let prev = azos_arch::ARCH.disable_all();
+        DONATION_ORDER.acquire(&DONATION_LOCKS[self.idx]);
         while DONATION_LOCKS[self.idx]
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
@@ -33,33 +34,26 @@ impl crate::donation::DonationCell for TaskDonation {
         self.tid == 0 || cfg!(feature = "donation-stale-slot-canary") || slot_holds(self.idx, self.tid)
     }
     fn unlock(&self) {
+        DONATION_ORDER.release(&DONATION_LOCKS[self.idx]);
         DONATION_LOCKS[self.idx].store(false, Ordering::Release);
         if let Some(prev) = self.irq.take() {
             azos_arch::ARCH.restore(prev);
         }
     }
-    fn count(&self) -> u32 {
-        unsafe { task_ref(self.idx) }.donation_count.load(Ordering::Relaxed)
-    }
-    fn set_count(&self, c: u32) {
-        unsafe { task_ref(self.idx) }.donation_count.store(c, Ordering::Relaxed)
-    }
     fn prio(&self) -> u32 {
-        unsafe { task_ref(self.idx) }.priority.load(Ordering::Relaxed)
+        task_ref(self.idx).priority.load(Ordering::Relaxed)
     }
-    /// The base, held up by the lenders and the wait graph's boost (`classes::pi_floor`).
+    /// The base, held up by the wait graph's boost (`classes::pi_floor`).
     fn base(&self) -> u32 {
-        let b = unsafe { task_ref(self.idx) }.base_priority.load(Ordering::Relaxed);
-        b.min(classes::pi_floor(self.idx)).min(classes::lent_floor(self.idx))
-    }
-    fn lent(&self) -> u32 {
-        classes::lent_count(self.idx)
+        let b = task_ref(self.idx).base_priority.load(Ordering::Relaxed);
+        b.min(classes::pi_floor(self.idx))
     }
     fn apply_prio(&self, p: u32) {
         unsafe {
             let idx = self.idx;
             let task = task_ref(idx);
-            let old = prio_bucket(task.priority.load(Ordering::Relaxed));
+            let was = task.priority.load(Ordering::Relaxed);
+            let old = prio_bucket(was);
             // Only Ready sits in a priority queue. A blocked lessee still needs the field written, or it wakes at its old priority.
             let mut removed_from = if task.state() == TaskState::Ready {
                 cpu_remove_anywhere(idx)
@@ -70,6 +64,9 @@ impl crate::donation::DonationCell for TaskDonation {
             ktest_boost_window(idx);
             task.priority.store(p, Ordering::Relaxed);
             hist_reaccount(idx);
+            if is_rt_priority(was) != is_rt_priority(p) {
+                band_reaccount(idx);
+            }
             // An enqueue in progress read the old priority and linked the old bucket. Its queue lock is taken after the store, so a miss here reads the new priority.
             if removed_from.is_none()
                 && prio_bucket(p) != old
@@ -79,7 +76,7 @@ impl crate::donation::DonationCell for TaskDonation {
             }
             if let Some(q) = removed_from {
                 // Same queue it left. `cpu_enqueue_locked` wakes that hart.
-                if !cpu_enqueue_locked(q, idx) {
+                if !cpu_enqueue_locked::<false>(q, idx) {
                     SCHED_ENQ_REFUSED.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -99,10 +96,10 @@ pub fn canary_boost_stale_bucket() {
 static KTEST_BOOST_WAKE: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(feature = "ktest")]
-unsafe fn ktest_boost_window(idx: usize) {
+fn ktest_boost_window(idx: usize) {
     if KTEST_BOOST_WAKE.load(Ordering::Relaxed) == idx + 1 {
         KTEST_BOOST_WAKE.store(0, Ordering::Relaxed);
-        wq_wake_by_tid(unsafe { task_ref(idx) }.tid());
+        wq_wake_by_tid(task_ref(idx).tid());
     }
 }
 
@@ -110,11 +107,19 @@ unsafe fn ktest_boost_window(idx: usize) {
 #[cfg(feature = "ktest")]
 pub fn ktest_parked(tid: u32) -> bool {
     let Some(idx) = idx_for_tid(tid) else { return false };
-    let t = unsafe { task_ref(idx) };
+    let t = task_ref(idx);
     t.state_acquire() == TaskState::Blocked && !t.context_saving.load(Ordering::Acquire)
 }
 
-/// Wake inside `apply_prio`'s window. The caller has interrupts masked, so nothing dispatches here. True if the task was in `to`'s list.
+/// The floor of a waiter on `tid`, written as the graph writes it (`u32::MAX` takes it away).
+#[cfg(feature = "ktest")]
+pub fn ktest_graph_boost(tid: u32, prio: u32) {
+    if let Some(idx) = idx_for_tid(tid) {
+        classes::ktest_floor(idx, prio);
+    }
+}
+
+/// A floor of `to` on `tid` with its wake inside `apply_prio`'s window. The caller has interrupts masked, so nothing dispatches here. True if the task was in `to`'s list.
 #[cfg(feature = "ktest")]
 pub fn ktest_boost_during_wake(tid: u32, to: u32) -> bool {
     let Some(idx) = idx_for_tid(tid) else { return false };
@@ -123,7 +128,7 @@ pub fn ktest_boost_during_wake(tid: u32, to: u32) -> bool {
         let task = task_ref(idx);
         let before = task.priority.load(Ordering::Relaxed);
         KTEST_BOOST_WAKE.store(idx + 1, Ordering::Relaxed);
-        boost_ready_task(tid, to);
+        classes::ktest_floor(idx, to);
         let _g = CpuLockIrqsOff::acquire(cpu);
         let found = cpu_remove(cpu, idx);
         if !found {
@@ -134,34 +139,88 @@ pub fn ktest_boost_during_wake(tid: u32, to: u32) -> bool {
     }
 }
 
-/// `between` runs after the slot is resolved and before the donation lock.
+/// A floor write that resolved `tid`'s slot before `between` ran: a stale writer. `between` runs after the slot is resolved and before the slot lock.
 #[cfg(feature = "ktest")]
-pub fn ktest_boost_between(tid: u32, new_prio: u32, between: impl FnOnce()) {
+pub fn ktest_stale_floor(tid: u32, prio: u32, between: impl FnOnce()) {
     if let Some(idx) = idx_for_tid(tid) {
         between();
-        crate::donation::boost_locked(&TaskDonation::new(idx, tid), new_prio, || {});
+        classes::ktest_floor_raw(idx, prio);
+        crate::donation::settle_locked(&TaskDonation::new(idx, tid));
+        classes::ktest_floor_raw(idx, u32::MAX);
     }
 }
 
-pub fn boost_ready_task(tid: u32, new_prio: u32) {
-    // The donor's hart is not this task's queue. Count, priority and re-bucketing happen under the target's donation lock.
-    if let Some(idx) = idx_for_tid(tid) {
-        crate::donation::boost_locked(&TaskDonation::new(idx, tid), new_prio, || {});
+/// An asynchronous publisher (`source`: a port, ring or request word) lends `server` its urgency, as priority only.
+/// The level is held back by `port_ceiling` and by the server's floor (`classes::async_floor`): a server outside the real-time band is
+/// never lent a level inside it, and one inside it is lent nothing. A fair publisher lends nothing. The lend ends at [`async_unlend`]
+/// or after `bound_ns` (`0` = one fair slice), whichever comes first. A lend the source already holds on `server` keeps its first bound.
+pub fn async_lend(
+    server: u32,
+    source: usize,
+    publisher: azos_sync::waitgraph::PiAttr,
+    port_ceiling: u32,
+    bound_ns: u64,
+) -> Result<(), azos_sync::waitgraph::AsyncError> {
+    use azos_arch::Interrupts;
+    use azos_sync::waitgraph::{self, AsyncError};
+
+    let idx = live_idx_for_tid(server).ok_or(AsyncError::NoServer)?;
+    let Some(attr) = classes::async_attr(idx, publisher, port_ceiling) else { return Ok(()) };
+    let bound_ns = azos_sched_core::pi_attr::lend_bound_ns(bound_ns, azos_limits::FAIR_SLICE_US * 1000);
+    let ticks = (bound_ns as u128 * azos_time::TIMER_FREQ as u128 / 1_000_000_000) as u64;
+    let until = azos_time::now().saturating_add(ticks.max(1));
+    waitgraph::async_lend_to(idx as u32, source, attr, until, || slot_holds(idx, server))?;
+    let irq = azos_arch::ARCH.disable_all();
+    let _ = azos_time::arm_if_earlier(until);
+    azos_arch::ARCH.restore(irq);
+    Ok(())
+}
+
+/// The server is back on `source`: the lend ends. True if `source` held one on it.
+pub fn async_unlend(server: u32, source: usize) -> bool {
+    match idx_for_tid(server) {
+        Some(idx) => azos_sync::waitgraph::async_unlend(idx as u32, source),
+        None => false,
     }
 }
 
-/// The graph reads `prio` as part of `tid`'s own attribute until [`unlend_ready_task`].
-pub fn lend_ready_task(tid: u32, prio: u32) {
-    if let Some(idx) = idx_for_tid(tid) {
-        crate::donation::boost_locked(&TaskDonation::new(idx, tid), prio, || classes::lent_add(idx, prio));
-        classes::lent_changed(idx);
-    }
+/// Ends the lends whose bound has passed. Each hart's tick calls it.
+#[inline]
+pub(crate) fn async_expire(now_ticks: u64) {
+    azos_sync::waitgraph::async_expire(now_ticks);
 }
 
-pub fn unlend_ready_task(tid: u32, prio: u32) {
-    if let Some(idx) = idx_for_tid(tid) {
-        crate::donation::restore_locked(&TaskDonation::new(idx, tid), || classes::lent_remove(idx, prio));
-        classes::lent_changed(idx);
+/// Lend the current client's effective attribute to a live CallTask worker.
+/// The caller keeps this edge across timer wakes, without holding any lock,
+/// and retires it before starting another graph wait or returning. A client
+/// still queued on another object is refused (`WaitError::Queued`, with a record).
+#[inline]
+pub fn lend_edge(task: u32, client: u32) -> Result<(), azos_sync::waitgraph::WaitError> {
+    use azos_sync::waitgraph::{self, WaitError};
+
+    let (client_idx, tid) = current_task_slot().ok_or(WaitError::NoOwner)?;
+    if tid != client {
+        return Err(WaitError::NoOwner);
+    }
+    let task_idx = live_idx_for_tid(task).ok_or(WaitError::NoOwner)?;
+    azos_sync::lockdep::might_sleep("CallTask lend");
+    waitgraph::lend_edge(&classes::PI_INLINE, task_idx as u32, client_idx as u32)?;
+    // Exit can race the publication of a quiet edge.
+    if slot_is_exiting(task_idx) || !slot_holds(task_idx, task) {
+        waitgraph::unlend_edge(&classes::PI_INLINE, client_idx as u32);
+        return Err(WaitError::NoOwner);
+    }
+    Ok(())
+}
+
+/// Retire the current client's CallTask edge, including after worker exit.
+#[inline]
+pub fn unlend_edge(client: u32) {
+    if let Some((idx, tid)) = current_task_slot() {
+        debug_assert_eq!(tid, client, "CallTask lend retired by another client");
+        if tid == client {
+            azos_sync::waitgraph::unlend_edge(&classes::PI_INLINE, idx as u32);
+        }
     }
 }
 
@@ -170,7 +229,7 @@ pub(crate) fn ring3_floor_at(idx: usize) -> u32 {
     if idx >= MAX_TASKS {
         return 0;
     }
-    if unsafe { task_ref(idx).aspace.is_some() } || ktest_ring3(idx) {
+    if task_ref(idx).aspace.is_some() || ktest_ring3(idx) {
         crate::task::RT_PRIORITY_THRESHOLD
     } else {
         0
@@ -204,18 +263,11 @@ pub(super) fn note_pi_boost(idx: usize, floored: bool) {
     if !floored {
         return;
     }
-    let target = unsafe { task_ref(idx) }.tid();
+    let target = task_ref(idx).tid();
     if !slot_holds(idx, target) || FLOOR_RECORDED_TID[idx].swap(target, Ordering::Relaxed) == target {
         return;
     }
     if let Some(f) = PI_FLOOR_RECORDER.get() {
         f(target);
-    }
-}
-
-pub fn restore_ready_task(tid: u32) {
-    // Saturating count, so an unbalanced restore cannot wrap and pin the task. Under the donation lock, so a boost cannot land between the count write and the priority write.
-    if let Some(idx) = idx_for_tid(tid) {
-        crate::donation::restore_locked(&TaskDonation::new(idx, tid), || {});
     }
 }

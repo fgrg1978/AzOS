@@ -18,6 +18,7 @@ azos_srv = { path = "../../../userspace/lib/srv", features = ["libsys"] }
 [features]
 # Canary of tests/host/audiod-tests: the stream table's size is not looked at.
 canary-audiod-no-slot-limit = []
+canary-audiod-refused-open-kept = []
 
 [profile.release]
 opt-level = "s"

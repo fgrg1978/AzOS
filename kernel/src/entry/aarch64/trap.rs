@@ -12,6 +12,7 @@ use super::irq::irq_arm;
 use azos_arch_api::{Frame, SyscallFrame, TrapClass};
 use azos_syscall_api::services::{Disposition, KernelFault};
 use crate::trap::{ArchFrame, Kernel};
+use azos_arch::sysregs::{el0_abort, serror_verdict, El0Abort, SerrorVerdict, SCTLR_EL1_IESB};
 
 // R — O3.1 nested-trap probe, aarch64 side. Mirrors riscv64's
 // `PROBE_IRQ_IN_SYSCALL_NR`/`probe_irq_in_syscall` (`kernel/src/entry/riscv64/trap.rs`):
@@ -153,11 +154,26 @@ const ESR_ISS_CM: u64 = 1 << 8;
 /// vectors. An IRQ or FIQ does not write the register (ARM ARM D1.10): its
 /// `esr_el1` is the previous exception's syndrome, usually an `svc`'s, so
 /// decoding it ran the user's x8 as a syscall at an arbitrary instruction, or
-/// a page fault at a stale FAR (K1 M3). SError, the SP0 group and AArch32
-/// are not decoded either: they take the fatal path (`user_kill_status`).
+/// a page fault at a stale FAR (K1 M3). An SError does write the register
+/// (EC 0x2F) but is not a synchronous syndrome: `serror_verdict_of` reads it.
+/// The SP0 group and AArch32 are not decoded.
 #[inline(always)]
 fn syndrome_is_live(frame: &TrapFrame) -> bool {
     frame.vector == VEC_SYNC_CURRENT_EL_SP0 || frame.vector == VEC_SYNC_LOWER_EL
+}
+
+fn is_serror(frame: &TrapFrame) -> bool {
+    frame.vector == VEC_SERROR_LOWER_EL || frame.vector == VEC_SERROR_CURRENT_EL_SPX
+}
+
+/// The ESR of an SError against this PE's FEAT_RAS and `SCTLR_EL1.IESB`
+/// (`sysregs::serror_verdict`). The vector says where it was taken; the
+/// `SPSR_EL1` of the frame agrees or the verdict is `Fatal`.
+fn serror_verdict_of(frame: &TrapFrame) -> SerrorVerdict {
+    let from_el0 = frame.vector == VEC_SERROR_LOWER_EL && frame.came_from_user();
+    let sctlr = azos_arch::sysregs::read_sctlr_el1();
+    let ras = azos_arch::cpu::features::read_id_regs().ras();
+    serror_verdict(frame.esr_el1, ras, sctlr & SCTLR_EL1_IESB != 0, from_el0)
 }
 
 /// `ESR_EL1.EC` -> the exit status of a user task whose exception is not a
@@ -165,9 +181,14 @@ fn syndrome_is_live(frame: &TrapFrame) -> bool {
 fn kill_status_of(esr: u64) -> i32 {
     use azos_abi::exit_note::code as es;
     match (esr >> ESR_EC_SHIFT) & ESR_EC_MASK {
-        0x22 | 0x26 => es::FAULT_ALIGN,   // PC / SP alignment
-        0x3C => es::FAULT_TRAP,         // BRK
-        _ => es::FAULT_ILL,             // 0x00 unknown (`udf`), trapped sysreg, rest
+        0x22 | 0x26 => es::FAULT_ALIGNMENT,   // PC / SP alignment
+        // An EL0 abort that no page-table update resolves (`class()` sends the paged ones to the fault path).
+        EC_INSTR_ABORT_EL0 | EC_DATA_ABORT_EL0 => match el0_abort(esr) {
+            El0Abort::Alignment => es::FAULT_ALIGNMENT,
+            _ => es::FAULT_ACCESS,
+        },
+        0x3C => es::FAULT_DEBUG,         // BRK
+        _ => es::FAULT_INSTRUCTION,             // 0x00 unknown (`udf`), trapped sysreg, rest
     }
 }
 
@@ -184,6 +205,7 @@ impl Frame for TrapFrame {
         let ec = (self.esr_el1 >> ESR_EC_SHIFT) & ESR_EC_MASK;
         match ec {
             EC_SVC64 => TrapClass::Syscall,
+            EC_INSTR_ABORT_EL0 | EC_DATA_ABORT_EL0 if el0_abort(self.esr_el1) != El0Abort::Paged => TrapClass::OtherException,
             EC_INSTR_ABORT_EL0 | EC_INSTR_ABORT_EL1 | EC_DATA_ABORT_EL0 | EC_DATA_ABORT_EL1 => TrapClass::PageFault,
             _ => TrapClass::OtherException,
         }
@@ -222,10 +244,17 @@ impl Frame for TrapFrame {
     }
 
     /// A synchronous exception from EL0 is the task's fault (an undefined
-    /// instruction, a misaligned SP/PC, a BRK, a trapped system register). SError
-    /// and FIQ are not, and take the fatal path.
+    /// instruction, a misaligned SP/PC, a BRK, a trapped system register, an
+    /// abort no page table resolves). An SError is only when
+    /// [`serror_verdict_of`] attributes it to the task; FIQ never is.
     fn user_kill_status(&self) -> Option<i32> {
-        (self.vector == VEC_SYNC_LOWER_EL).then(|| kill_status_of(self.esr_el1))
+        match self.vector {
+            VEC_SYNC_LOWER_EL => Some(kill_status_of(self.esr_el1)),
+            VEC_SERROR_LOWER_EL => {
+                (serror_verdict_of(self) == SerrorVerdict::KillTask).then_some(azos_abi::exit_note::code::FAULT_ACCESS)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -351,7 +380,7 @@ impl ArchFrame for TrapFrame {
         self.spsr_el1 = 0; // EL0t, DAIF clear
         self.sp_el0 = ctx.user_sp;
         self.regs[2] = ctx.seed_word;
-        ctx.satp
+        0
     }
 
     #[cfg(feature = "personality-linux")]
@@ -399,6 +428,10 @@ impl ArchFrame for TrapFrame {
     /// whole arm). An EC 0x07 from EL1 is a kernel FP use outside the allowed
     /// save/restore code and stays fatal.
     fn arch_exception(&mut self) -> Disposition {
+        if is_serror(self) && serror_verdict_of(self) == SerrorVerdict::Log {
+            azos_records::kerr!("[RAS] SError esr={:#x} elr={:#x}: corrected or not consumed, resumed", self.esr_el1, self.elr_el1);
+            return Disposition::Resume;
+        }
         // A stale EC 0x07 (an FIQ after an FP trap) must not load FP state.
         if !syndrome_is_live(self) || (self.esr_el1 >> ESR_EC_SHIFT) & ESR_EC_MASK != EC_FP_ACCESS || !self.came_from_user() {
             return Disposition::Default;
@@ -426,9 +459,8 @@ impl ArchFrame for TrapFrame {
 /// kernel stack.
 ///
 /// **Return value**: the `TTBR0_EL1` physical address `trap_entry.S` must
-/// switch to before the `eret`, or `0` to keep whatever is installed. The only
-/// nonzero case is an exec hand-off consumed on this same syscall
-/// (`take_current_task_exec_ctx`).
+/// switch to before the `eret`, or `0` to keep whatever is installed (an exec
+/// hand-off too: its root is loaded as it is taken).
 #[unsafe(no_mangle)]
 pub extern "C" fn aarch64_trap_entry(frame: &mut TrapFrame) -> u64 {
     // Masked-window tracer (`lat-trace`): an exception from a context with

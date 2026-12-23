@@ -202,3 +202,7 @@ fn a_board_that_does_not_fit_takes_no_instance() {
     assert_eq!(t.register_boards(&THERMOMETERS[..2]), Ok(0));
     assert_eq!(t.register_boards(&THERMOMETERS[..1]), Err(RegisterError::Full), "the table is full");
 }
+
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
+#[path = "../../../../crates/drivers/gps/src/nmea.rs"]
+mod gps_nmea;

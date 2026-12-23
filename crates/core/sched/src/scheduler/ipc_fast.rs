@@ -11,9 +11,7 @@ pub fn ipc_wake_then_block(
 ) {
     #[cfg(feature = "sched-ipc-affinity")]
     if !azos_sync::preempt::disabled() {
-        // IRQs off from the hart read to the switch: a migration before the
-        // claim would claim for another hart, a tick after it would run
-        // `do_schedule` here with the claimed task in no queue.
+        // IRQs off from the hart read to the switch: a migration before the claim would claim for another hart, and a tick after it would run `do_schedule` here with the claimed task in no queue.
         let sstatus = azos_arch::ARCH.disable_all();
         let cpu = current_cpu_id();
         if cpu < MAX_CPUS {
@@ -54,7 +52,6 @@ pub fn fast_ipc_reply_handoff(caller_tid: u32, handle: u64, server_tid: u32) {
 
 /// A failed claim stamps nothing. A resume point rewrites `sp`/`pc` only while the task is claimed, so the next switch starts at the syscall exit. Any other wake finds the context the task saved. A point is spent on the hand-off's return, including a hand-off that did not sleep.
 
-/// The direct switch this reuses is `sched-ipc-affinity`'s.
 pub const IPC_FAST: bool = cfg!(feature = "sched-ipc-affinity");
 
 /// Off with `switch-census` or `ipc-census`: those counters sit on the return path a point skips.
@@ -74,14 +71,10 @@ pub struct FastResume {
 }
 
 impl FastResume {
-    /// No resume point: resume where the task blocked.
     pub const NONE: Self = Self { sp: 0, pc: 0 };
 }
 
-/// What a spent resume point's `pc` becomes: 0, or with the runtime canary
-/// `ipc-resume-stale` 1 (a task resumed where it blocked is left holding a
-/// point, one no claim can use: the break the resume-point ktests must see).
-/// A load and not a test, so the spend is three instructions. Boot only.
+/// What a spent resume point's `pc` becomes: 0, or with the runtime canary `ipc-resume-stale` 1 (a task resumed where it blocked is left holding a point no claim can use, the break the resume-point ktests must see). A load, not a test, so the spend is three instructions. Boot only.
 static RESUME_SPENT: AtomicUsize = AtomicUsize::new(0);
 
 /// Arm the runtime canary `ipc-resume-stale`.
@@ -89,92 +82,63 @@ pub fn canary_ipc_resume_stale() {
     RESUME_SPENT.store(1, Ordering::Relaxed);
 }
 
-/// The current task, in slot `ti`, is about to block in [`ipc_fast_handoff`]
-/// and leaves `point` (`pc != 0`) for the claim that may finish its syscall.
-/// Written before the hand-off publishes its saved context
-/// (`context_saving`'s release), so a hart that claims it reads it; until the
-/// task is `Blocked` and saved no claim can take it.
+/// The current task, in slot `ti`, is about to block in [`ipc_fast_handoff`] and leaves `point` (`pc != 0`) for the claim that may finish its syscall. Written before the hand-off publishes its saved context (`context_saving`'s release), so a hart that claims it reads it; no claim can take the task until it is `Blocked` and saved.
 #[inline(always)]
 pub fn ipc_fast_leave(ti: usize, point: FastResume) {
     if IPC_FAST_RESUME && ti < MAX_TASKS {
-        // SAFETY: `ti < MAX_TASKS`, the current task's own slot.
-        unsafe {
-            let t = task_mut(ti);
-            t.fast_resume_sp = point.sp;
-            t.fast_resume_pc = point.pc;
-        }
+        let t = task_ref(ti);
+        t.fast_resume_sp.store(point.sp, Ordering::Relaxed);
+        t.fast_resume_pc.store(point.pc, Ordering::Relaxed);
     }
 }
 
-/// Task `me` is back from [`ipc_fast_handoff`]'s `block_current`, perhaps on
-/// another hart: a resume point it left is spent.
+/// Task `me` is back from [`ipc_fast_handoff`]'s `block_current`, perhaps on another hart: a resume point it left is spent.
 #[cfg(feature = "sched-ipc-affinity")]
 #[inline(always)]
 fn ipc_fast_spend(me: usize) {
     if IPC_FAST_RESUME && me < MAX_TASKS {
-        // SAFETY: `me < MAX_TASKS`; the calling task's own slot.
-        unsafe {
-            task_mut(me).fast_resume_pc = RESUME_SPENT.load(Ordering::Relaxed);
-        }
+        task_ref(me).fast_resume_pc.store(RESUME_SPENT.load(Ordering::Relaxed), Ordering::Relaxed);
     }
 }
 
-/// Does the task in slot `ti` hold a resume point? A hint, read without the
-/// claim (the fast path's choice of claim); [`ipc_fast_take_resume`] decides.
+/// Does the task in slot `ti` hold a resume point? A hint, read without the claim (the fast path's choice of claim); [`ipc_fast_take_resume`] decides.
 #[inline(always)]
 pub fn ipc_fast_marked(ti: usize) -> bool {
-    // SAFETY: `ti < MAX_TASKS`; a word-sized read of a hint.
-    IPC_FAST_RESUME && ti < MAX_TASKS && unsafe { core::ptr::read_volatile(&task_ref(ti).fast_resume_pc) } != 0
+    IPC_FAST_RESUME && ti < MAX_TASKS && task_ref(ti).fast_resume_pc.load(Ordering::Relaxed) != 0
 }
 
-/// Does the task in slot `ti` hold a resume point (it is blocked in the fast
-/// path's hand-off, or the canary left one)? For the ktests.
+/// Does the task in slot `ti` hold a resume point (it is blocked in the fast path's hand-off, or the canary left one)? For the ktests.
 pub fn ipc_fast_resume_held(ti: usize) -> bool {
-    // SAFETY: `ti < MAX_TASKS`; a word-sized read for a test's verdict.
-    ti < MAX_TASKS && unsafe { core::ptr::read_volatile(&task_ref(ti).fast_resume_pc) } != 0
+    ti < MAX_TASKS && task_ref(ti).fast_resume_pc.load(Ordering::Relaxed) != 0
 }
 
-/// Is the task in slot `ti` blocked, on anything? For the ktests: a task's
-/// point is written before it reads as blocked.
+/// Is the task in slot `ti` blocked, on anything? For the ktests: a task's point is written before it reads as blocked.
 pub fn ipc_fast_blocked(ti: usize) -> bool {
     use crate::task::sched_word::{pack, STATE_MASK};
-    // SAFETY: `ti < MAX_TASKS`; a word-sized read for a test's verdict.
     ti < MAX_TASKS
-        && unsafe { task_ref(ti).state_word.load(Ordering::Acquire) } & STATE_MASK == pack(TaskState::Blocked)
+        && task_ref(ti).state_word.load(Ordering::Acquire) & STATE_MASK == pack(TaskState::Blocked)
 }
 
-/// Take the resume point of the task in slot `ti`, which the caller claimed
-/// with [`ipc_fast_claim`] (interrupts off, the task in
-/// no queue, no hart saving its registers): the point
-/// it left, or [`FastResume::NONE`] when it left none or its syscall has exit
-/// work of its own (an exec hand-off). The point is spent either way: the
-/// caller starts the task there ([`ipc_fast_start_at`]) once it has finished
-/// the task's syscall for it, or leaves it to resume where it blocked.
+/// Take the resume point of the task in slot `ti`, which the caller claimed with [`ipc_fast_claim`] (interrupts off, the task in no queue, no hart saving its registers): the point it left, or [`FastResume::NONE`] when it left none or its syscall has exit work of its own (an exec hand-off). The point is spent either way: the caller starts the task there ([`ipc_fast_start_at`]) once it has finished the task's syscall for it, or leaves it to resume where it blocked.
 #[inline(always)]
 pub fn ipc_fast_take_resume(ti: usize) -> FastResume {
     if !IPC_FAST_RESUME || ti >= MAX_TASKS {
         return FastResume::NONE;
     }
-    // SAFETY: `ti < MAX_TASKS`, claimed by the caller: no CPU runs it, and
-    // its point was written before its saved context was published (the
-    // claim read `context_saving` false with Acquire, of this same block).
-    unsafe {
-        let t = task_mut(ti);
-        let point = FastResume { sp: t.fast_resume_sp, pc: t.fast_resume_pc };
-        if point.pc == 0 {
-            return FastResume::NONE;
-        }
-        t.fast_resume_pc = 0;
-        if t.exec_ctx_ready.load(Ordering::Relaxed) {
-            return FastResume::NONE;
-        }
-        point
+    // The point was written before the task's saved context was published: the claim read `context_saving` false with Acquire.
+    let t = task_ref(ti);
+    let point = FastResume { sp: t.fast_resume_sp.load(Ordering::Relaxed), pc: t.fast_resume_pc.load(Ordering::Relaxed) };
+    if point.pc == 0 {
+        return FastResume::NONE;
     }
+    t.fast_resume_pc.store(0, Ordering::Relaxed);
+    if t.exec_ctx_ready.load(Ordering::Relaxed) {
+        return FastResume::NONE;
+    }
+    point
 }
 
-/// Start the claimed task in slot `ti` at `point` (one [`ipc_fast_take_resume`]
-/// returned for it) whenever it next runs: its syscall is over, its registers
-/// written. The caller then dispatches it as before.
+/// Start the claimed task in slot `ti` at `point` (one [`ipc_fast_take_resume`] returned for it) whenever it next runs: its syscall is over and its registers written. The caller then dispatches it as before.
 #[inline(always)]
 pub fn ipc_fast_start_at(ti: usize, point: FastResume) {
     if !IPC_FAST_RESUME || ti >= MAX_TASKS || point.pc == 0 {
@@ -189,21 +153,14 @@ pub fn ipc_fast_start_at(ti: usize, point: FastResume) {
     }
 }
 
-/// A user task started at its resume point (an ISA's resume stub), on its
-/// way to the syscall exit: [`azos_ipc_fast_resumed`], then the check the
-/// trap handler's return to user mode makes in this build (lockdep's no lock
-/// held). Called when `reap_on_resume` is set, or always with
-/// [`IPC_FAST_EXIT_CALL`]; interrupts off, on the task's own stack.
+/// A user task started at its resume point (an ISA's resume stub), on its way to the syscall exit: [`azos_ipc_fast_resumed`], then the check the trap handler's return to user mode makes in this build (lockdep's no lock held). Called when `reap_on_resume` is set, or always with [`IPC_FAST_EXIT_CALL`]; interrupts off, on the task's own stack.
 #[unsafe(no_mangle)]
 pub extern "C" fn azos_ipc_fast_exit() {
     azos_ipc_fast_resumed();
     azos_sync::lockdep::user_return();
 }
 
-/// What a task started at its resume point owes before anything else: the
-/// switch's own return path's step (`finish_switch`: the reap of a Zombie
-/// the switch left, and `ctx-probe`'s check), which its resume point skips.
-/// On the task's own stack, interrupts off.
+/// What a task started at its resume point owes first: the switch's own return-path step (`finish_switch`: the reap of a Zombie the switch left, and `ctx-probe`'s check), which its resume point skips.
 #[unsafe(no_mangle)]
 pub extern "C" fn azos_ipc_fast_resumed() {
     let cpu = current_cpu_id();
@@ -219,9 +176,7 @@ pub extern "C" fn azos_ipc_fast_resumed() {
     }
 }
 
-/// `a == b` for the two reasons the fast path parks on, written out: the
-/// derived `PartialEq` was an out-of-line call on every claim. Any other
-/// reason compares unequal (the fast path never asks for one).
+/// `a == b` for the two reasons the fast path parks on, written out: the derived `PartialEq` was an out-of-line call on every claim. Any other reason compares unequal.
 #[inline(always)]
 fn same_ipc_wait(a: &WaitReason, b: &WaitReason) -> bool {
     match (a, b) {
@@ -231,66 +186,40 @@ fn same_ipc_wait(a: &WaitReason, b: &WaitReason) -> bool {
     }
 }
 
-/// Is the task in slot `ti`, TID `tid`, parked on exactly `want`: `Blocked`
-/// with no stamp, and its registers saved? A lock-free hint the fast path
-/// reads before it takes the endpoint lock; [`ipc_fast_claim`] decides.
+/// Is the task in slot `ti`, TID `tid`, parked on exactly `want`: `Blocked` with no stamp and its registers saved? A lock-free hint read before the endpoint lock; [`ipc_fast_claim`] decides.
 #[inline(always)]
 pub fn ipc_fast_parked(ti: usize, tid: u32, want: WaitReason) -> bool {
     use crate::task::sched_word::{pack, WAKE_STAMP};
     if ti >= MAX_TASKS {
         return false;
     }
-    // SAFETY: `ti < MAX_TASKS`; read only. `wait_reason` is read only under
-    // an observed `Blocked` (Acquire), as every waker's predicate reads it.
-    unsafe {
-        let t = task_ref(ti);
-        TASK_VALID[ti].load(Ordering::Relaxed)
-            && t.tid() == tid
-            && t.state_word.load(Ordering::Acquire) & (crate::task::sched_word::STATE_MASK | WAKE_STAMP)
-                == pack(TaskState::Blocked)
-            && same_ipc_wait(&t.wait_reason.load(), &want)
-            && !t.context_saving.load(Ordering::Acquire)
-    }
+    let t = task_ref(ti);
+    TASK_VALID[ti].load(Ordering::Relaxed)
+        && t.tid() == tid
+        && t.state_word.load(Ordering::Acquire) & (crate::task::sched_word::STATE_MASK | WAKE_STAMP)
+            == pack(TaskState::Blocked)
+        && same_ipc_wait(&t.wait_reason.load(), &want)
+        && !t.context_saving.load(Ordering::Acquire)
 }
 
-/// Claim the task in slot `ti` for the fast path: its `Blocked -> Ready`
-/// CAS, taken only when it is `Blocked` on exactly `want` with no stamp and
-/// its registers saved (`task::sched_word::fast_claim`). On `true` the
-/// caller owns its dispatch exactly as a waker that won `wake_transition`'s
-/// CAS does, and must call [`ipc_fast_handoff`] (interrupts stay off from here
-/// to there). On `false` nothing was written: unlike
-/// `wake_transition`, a task that is not parked is not stamped, because the
-/// fast path then leaves the call to the ordinary path, which wakes it.
-///
+/// Claim the task in slot `ti` for the fast path: its `Blocked -> Ready` CAS, taken only when it is `Blocked` on exactly `want` with no stamp and its registers saved (`task::sched_word::fast_claim`). On `true` the caller owns its dispatch as a waker that won `wake_transition`'s CAS does, and must call [`ipc_fast_handoff`] (interrupts stay off until then). On `false` nothing was written: unlike `wake_transition`, a task that is not parked is not stamped, since the fast path then leaves the call to the ordinary path, which wakes it.
 #[inline(always)]
 pub fn ipc_fast_claim(ti: usize, want: WaitReason) -> bool {
     if ti >= MAX_TASKS {
         return false;
     }
-    // SAFETY: `ti < MAX_TASKS`. The fields read are the ones every waker
-    // reads (see `ipc_fast_parked`); the only write is the CAS.
-    unsafe {
-        let t = task_ref(ti);
-        crate::task::sched_word::fast_claim(
-            &t.state_word, || same_ipc_wait(&t.wait_reason.load(), &want), &t.context_saving, || {},
-        )
-    }
+    let t = task_ref(ti);
+    crate::task::sched_word::fast_claim(
+        &t.state_word, || same_ipc_wait(&t.wait_reason.load(), &want), &t.context_saving, || {},
+    )
 }
 
-/// The fast path's hand-off: `ti` was claimed on hart `cpu` with
-/// [`ipc_fast_claim`] (interrupts off since before the claim, `irq` the state
-/// to put back); dispatch it and block the current task on `reason`. This is
-/// [`ipc_wake_then_block`] from its claim on: `dispatched` (the wake's own
-/// bookkeeping and the `ipc_direct::refusal` decision) and then the direct
-/// switch, or the enqueue and an ordinary `block_current`. Returns when the
-/// current task runs again where it blocked (or, when it left a resume
-/// point, [`ipc_fast_leave`], perhaps never: see [`FastResume`]).
+/// The fast path's hand-off: `ti` was claimed on hart `cpu` with [`ipc_fast_claim`] (interrupts off since before the claim, `irq` the state to put back); dispatch it and block the current task on `reason`. This is [`ipc_wake_then_block`] from its claim on: `dispatched` (the wake's own bookkeeping and the `ipc_direct::refusal` decision), then the direct switch, or the enqueue and an ordinary `block_current`. Returns when the current task runs again where it blocked (or, when it left a resume point, [`ipc_fast_leave`], perhaps never: see [`FastResume`]).
 #[cfg(feature = "sched-ipc-affinity")]
 #[inline(never)]
 pub fn ipc_fast_handoff(cpu: usize, ti: usize, reason: WaitReason, irq: azos_arch_api::InterruptState) {
     if cpu >= MAX_CPUS || ti >= MAX_TASKS {
-        // Unreachable: the claim bounds `ti` and the fast path read `cpu`
-        // as `current_cpu_id()`. A claimed task is still never dropped.
+        // Unreachable: the claim bounds `ti` and the fast path read `cpu` as `current_cpu_id()`. A claimed task is still never dropped.
         if ti < MAX_TASKS {
             // SAFETY: `ti < MAX_TASKS`, claimed by this hart.
             unsafe { direct_claim_enqueue(ti) };
@@ -315,8 +244,7 @@ pub fn ipc_fast_handoff(cpu: usize, ti: usize, reason: WaitReason, irq: azos_arc
     azos_arch::ARCH.restore(irq);
 }
 
-/// Without `sched-ipc-affinity` there is no fast path ([`IPC_FAST`] is false
-/// and `azos_syscall::fastpath` is compiled out); this keeps the name.
+/// Without `sched-ipc-affinity` there is no fast path ([`IPC_FAST`] is false and `azos_syscall::fastpath` is compiled out); this keeps the name.
 #[cfg(not(feature = "sched-ipc-affinity"))]
 pub fn ipc_fast_handoff(_cpu: usize, _ti: usize, reason: WaitReason, irq: azos_arch_api::InterruptState) {
     azos_arch::ARCH.restore(irq);
@@ -365,48 +293,36 @@ pub fn ktest_direct_census(cpu: usize) -> (u32, [u32; ipc_direct::Refusal::COUNT
     direct_census::read(cpu)
 }
 
-/// Outcomes 3 and 4 of [`ipc_wake_then_block`]. Called with IRQs masked and
-/// `ti` claimed (`Ready`, `wait_reason` cleared, `tp == cpu`, in no queue,
-/// histogram key not yet re-accounted).
-///
-/// `FAST`: the IPC fast path's own hand-off ([`ipc_fast_handoff`]); the task
-/// spends a resume point it left (Kconfig IPC_FASTPATH_RESUME, see
-/// [`FastResume`]) whenever it returns from here, slept or not.
+/// Outcomes 3 and 4 of [`ipc_wake_then_block`], called with IRQs masked and `ti` claimed (`Ready`, `wait_reason` cleared, `tp == cpu`, in no queue, histogram key not yet re-accounted). `FAST`: the IPC fast path's own hand-off ([`ipc_fast_handoff`]); the task spends a resume point it left (Kconfig `IPC_FASTPATH_RESUME`, see [`FastResume`]) whenever it returns from here, slept or not.
 #[cfg(feature = "sched-ipc-affinity")]
 #[inline(always)]
 unsafe fn direct_switch_block<const FAST: bool>(cpu: usize, ti: usize, reason: WaitReason) {
     unsafe {
         let cur = PER_CPU[cpu].current_idx.load(Ordering::Relaxed);
-        // `wake_by_slot` only claims with a valid current (it read its
-        // priority); `< MAX_TASKS` again lets the index below be proven.
+        // `wake_by_slot` only claims with a valid current (it read its priority); `< MAX_TASKS` again lets the index below be proven.
         if cur >= MAX_TASKS {
             direct_claim_enqueue(ti);
             return;
         }
         let task = task_mut(cur);
-        // Same three steps, same order, as `block_current`: in-transit mark,
-        // reason, then the commit CAS that publishes `Blocked`.
+        // Same three steps, same order, as `block_current`: in-transit mark, reason, then the commit CAS that publishes `Blocked`.
         task.context_saving.store(true, Ordering::Relaxed);
         task.wait_reason.store(reason);
         let committed = crate::task::sched_word::commit_blocked_or_consume_wake(&task.state_word);
         if !committed {
             hist_reaccount(cur);
-            // Outcome 3. We never became Blocked; undo the mark, and give the
-            // claimed task to the run queue the ordinary wake would have used.
+            // Outcome 3. We never became Blocked; undo the mark, and give the claimed task to the run queue the ordinary wake would have used.
             #[cfg(feature = "ipc-census")]
             unswitched::bump(&unswitched::BLOCK_SKIPPED);
             task.context_saving.store(false, Ordering::Relaxed);
             direct_claim_enqueue(ti);
             if IPC_FAST_RESUME && FAST {
-                task.fast_resume_pc = RESUME_SPENT.load(Ordering::Relaxed);
+                task.fast_resume_pc.store(RESUME_SPENT.load(Ordering::Relaxed), Ordering::Relaxed);
             }
             return;
         }
 
-        // K-C24 rescue, as in `do_schedule`'s `Blocked` arm: a waker on
-        // another hart that saw us `Blocked` with `context_saving` still set
-        // stamped instead of dispatching. Consume that stamp into a normal
-        // `Ready` + enqueue here, or it waits for the periodic reaper.
+        // Rescue, as in `do_schedule`'s `Blocked` arm: a waker on another hart that saw us `Blocked` with `context_saving` still set stamped instead of dispatching. Consume that stamp into a normal `Ready` + enqueue here, or it waits for the periodic reaper.
         loop {
             use crate::task::sched_word::{moved, WAKE_STAMP};
             let curw = task.state_word.load(Ordering::Acquire);
@@ -425,18 +341,16 @@ unsafe fn direct_switch_block<const FAST: bool>(cpu: usize, ti: usize, reason: W
                     crate::task::ready_site::at(crate::task::ready_site::KC24_RESCUE, cpu),
                     Ordering::Relaxed,
                 );
-                if !cpu_enqueue_locked(cpu, cur) {
+                if !cpu_enqueue_locked::<false>(cpu, cur) {
                     SCHED_ENQ_REFUSED.fetch_add(1, Ordering::Relaxed);
                 }
                 break;
             }
         }
 
-        // Outcome 4: `do_schedule`'s dispatch tail for `next = ti`. The steps
-        // it has that are absent here are excluded by `ipc_direct::refusal`
-        // (the tickless re-arm on an idle switch) or do
-        // not apply (the old task is not `Running` or `Zombie`).
+        // Outcome 4: `do_schedule`'s dispatch tail for `next = ti`. The steps it has that are absent here are excluded by `ipc_direct::refusal` (the tickless re-arm on an idle switch) or do not apply (the old task is not `Running` or `Zombie`).
         let next = task_mut(ti);
+        wake_counts_on(cpu).direct(cpu, cpu);
         #[cfg(feature = "ipc-census")]
         {
             wakelat::measure(ti);
@@ -447,12 +361,9 @@ unsafe fn direct_switch_block<const FAST: bool>(cpu: usize, ti: usize, reason: W
         #[cfg(feature = "ktest")]
         direct_census::switched(cpu);
         next.set_state(TaskState::Running);
-        // One paired re-account for both transitions (this task's `Blocked`
-        // commit above, the claimed task's `Running` here): on a same-hart,
-        // same-bucket hand-off they cancel and the histogram is not touched.
+        // One paired re-account for both transitions (this task's `Blocked` commit, the claimed task's `Running`): on a same-hart, same-bucket hand-off they cancel and the histogram is not touched.
         hist_reaccount_pair(cur, ti);
         set_current_task(cpu, ti, false);
-        // As in `do_schedule`: the switching hart's id is the last `tp` store.
         next.context.tp = cpu as CtxReg;
         if azos_sync::preempt::disabled() {
             preempt_audit::bump(&preempt_audit::SWITCH_WHILE_ATOMIC);
@@ -461,42 +372,28 @@ unsafe fn direct_switch_block<const FAST: bool>(cpu: usize, ti: usize, reason: W
         if azos_limits::SCHED_SWITCH_COUNTERS {
             task.switches_voluntary.fetch_add(1, Ordering::Relaxed);
         }
-        // This hand-off bypasses `do_schedule`'s dispatch tail,
-        // so it closes and opens the two signals itself.
+        // This hand-off bypasses `do_schedule`'s dispatch tail, so it closes and opens the two signals itself.
         #[cfg(feature = "energy")]
         energy::on_switch(cpu, cur, ti);
-        // The direct IPC hand-off is a switch too (reason 2).
-        // The state is an atomic load: read it only when recording, or the
-        // compiled-out build would still pay it.
+        // The direct IPC hand-off is a switch too (reason 2). The state is an atomic load: read it only when recording, or the compiled-out build would still pay it.
         if azos_trace::sched_on() {
             azos_trace::raw::sched_switch(task.tid(), next.tid(), task.state() as u32, 2);
         }
         #[cfg(feature = "ctx-probe")]
         ctx_probe::check_dispatch(ctx_probe::DIRECT, cpu, ti);
-        // Lockdep: as in `do_schedule`'s tail (the blocked task runs again).
         azos_sync::lockdep::switch(Some(cur), ti);
         azos_sync::qsbr::switch();
-        // as in `do_schedule`'s tail.
         crate::asid::prepare_switch(next as *mut Task);
         context_switch(task as *mut Task, next as *mut Task);
-        // Resumed: woken and dispatched like any other blocked task. Where it
-        // blocked, so a resume point it left is spent (see `FastResume`).
+        // Resumed: woken and dispatched like any other blocked task. Where it blocked, so a resume point it left is spent (see `FastResume`).
         if IPC_FAST_RESUME && FAST {
-            task.fast_resume_pc = RESUME_SPENT.load(Ordering::Relaxed);
+            task.fast_resume_pc.store(RESUME_SPENT.load(Ordering::Relaxed), Ordering::Relaxed);
         }
         finish_switch(task as *mut Task);
     }
 }
 
-/// Hand a claimed-but-unused task to the queue the ordinary IPC wake would
-/// have chosen (outcome 3 of [`ipc_wake_then_block`]).
-///
-/// The waker did not block here (its block consumed a wake that was already
-/// pending, or there is no current task to block), so unlike the synchronous
-/// hand-off it keeps running: the enqueue goes through the wake-preemption
-/// check (`wake_enqueue_preempting`), or a server of a better class queued on
-/// this CPU would wait for the next tick behind its own client. The direct
-/// switch, where the server runs at once, needs no check and has none.
+/// Hand a claimed-but-unused task to the queue the ordinary IPC wake would have chosen (outcome 3 of [`ipc_wake_then_block`]). The waker did not block here (its block consumed a pending wake, or there is no current task), so it keeps running: the enqueue goes through the wake-preemption check (`wake_enqueue_preempting`), or a server of a better class queued on this CPU would wait for the next tick behind its own client. The direct switch needs no check.
 #[cfg(feature = "sched-ipc-affinity")]
 #[inline(never)]
 unsafe fn direct_claim_enqueue(ti: usize) {

@@ -10,6 +10,9 @@ pub mod task {
     pub use azos_limits::MAX_TASKS;
 }
 
+#[path = "../../../../crates/core/sched/src/work_word.rs"]
+pub mod work_word;
+
 pub mod trap;
 
 #[cfg(test)]
@@ -20,6 +23,8 @@ mod case_tests;
 #[cfg(test)]
 mod crashdump_tests;
 #[cfg(test)]
+mod entry_fold;
+#[cfg(test)]
 mod fault_tests;
 #[cfg(all(test, feature = "personality-foreign"))]
 mod foreign_tests;
@@ -29,3 +34,7 @@ mod irq_tests;
 mod pledge;
 #[cfg(test)]
 mod syscall_tests;
+#[cfg(test)]
+mod work_word_tests;
+#[cfg(test)]
+mod refusal_order_tests;

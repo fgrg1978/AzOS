@@ -10,7 +10,15 @@ description = "Host-side tests for the hardened ring-3 allocator (userspace/lib/
 # Micro-benchmark (not a test):
 #   cd tests/host/ualloc-tests && cargo test --release bench -- --ignored --nocapture
 
+[features]
+ualloc-csum-unkeyed-canary = []
+ualloc-spin-only-canary = ["azos_ualloc/lock-spin-only-canary"]
+ualloc-fixed-maps-canary = ["azos_ualloc/table-fixed-canary"]
+ualloc-tcache-no-check-canary = ["azos_ualloc/tcache-no-check-canary"]
+ualloc-tcache-exit-canary = ["azos_ualloc/tcache-exit-canary"]
+
 [dependencies]
+azos_rt_core = { path = "../../../crates/core/rt-core" }
 azos_abi = { path = "../../../crates/core/abi" }
 azos_crng = { path = "../../../crates/core/crypto/crng" }
 azos_ualloc = { path = "../../../userspace/lib/ualloc" }

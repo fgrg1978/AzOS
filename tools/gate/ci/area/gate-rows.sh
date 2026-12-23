@@ -9,9 +9,10 @@ host_cargo() {
     local __var="$1" __dir="$2" __f __rc
     shift 2
     # The host suites read the robot cell's constants, as before the gate's
-    # kernels moved to the generic image; a suite given its own KCONFIG_CONFIG
-    # (micro-tests) keeps it.
-    [ "${KCONFIG_CONFIG:-}" = "$PRIMARY_CONFIG" ] && local -x KCONFIG_CONFIG="$ROBOT_PRIMARY_CONFIG"
+    # kernels moved to the generic image, with the Linux personality: the suites of
+    # the personality and of the topology rows it adds read its constants. A suite
+    # given its own KCONFIG_CONFIG (micro-tests) keeps it.
+    [ "${KCONFIG_CONFIG:-}" = "$PRIMARY_CONFIG" ] && local -x KCONFIG_CONFIG="$LX_ROBOT_PRIMARY_CONFIG"
     __f="$(mktemp "${GATE_PGROUP_DIR}/../host-cargo.XXXXXX")" || return 1
     gate_pgroup_run "$__f" "$__dir" "$CARGO" "$@"
     __rc=$?
@@ -19,6 +20,10 @@ host_cargo() {
     rm -f "$__f"
     return "$__rc"
 }
+
+# log_lines <console log> <ERE>: the lines that match, `^` and `$` at the ends of what the guest printed. The console ends
+# a line with `\n\r`, so in the raw log every line starts with a carriage return and `^` meets no text.
+log_lines() { LC_ALL=C tr -d '\r' <"$1" | LC_ALL=C qgrep -aE -- "$2"; }
 
 # Run one host test crate.
 #
@@ -192,6 +197,14 @@ ci_isa_wanted() {
     printf '%s\n' "${CI_ROWS_ISA:-}" | qgrep -qE "^($1)	"
 }
 
+# ci_table_wanted rv|arm: does a kept row need this ISA's image table
+# (gate_rows.py --tables)? Always, outside CI_TIER=rows.
+ci_table_wanted() {
+    [ "${CI_TIER:-full}" = rows ] || return 0
+    case " ${CI_ROWS_TABLES:-} " in *" $1 "*) return 0 ;; esac
+    return 1
+}
+
 ci_key_isa() { awk -F'\t' -v k="$1" '$2 == k {print $1; exit}' <<<"${CI_ROWS_ISA:-}"; }
 
 ci_table_dropped() { # ci_table_dropped <table>: not made by this rows run
@@ -240,6 +253,37 @@ par_row() {
 host_job() {
     local key="$2"
     par -a -h "$key" host_job_run "$@"
+}
+
+# A row that needs relibc, on a host without its checkout or zig, is a recorded skip whichever row it
+# is. 0 when it was skipped.
+relibc_missing() { # relibc_missing <label>
+    local why
+    why="$(make -s relibc-check 2>&1)" && return 1
+    skip_row "$1..."
+    printf "  %-26s%s\n" "$1..." "SKIP ($(printf '%s\n' "$why" | sed -n 1p))"
+}
+
+# A QEMU whose amd-iommu lists no `dma-remap` property cannot remap DMA: the row that asks for it is a
+# recorded skip (0). A QEMU that lists no amd-iommu at all is no skip: the row runs, and fails.
+amd_vi_missing() { # amd_vi_missing <label> <the row's QEMU IOMMU device, or "">
+    local props
+    case "$2" in amd-iommu*dma-remap=on*) ;; *) return 1 ;; esac
+    props="$(qemu-system-x86_64 -device amd-iommu,help 2>/dev/null)"
+    case "$props" in *dma-remap=*) return 1 ;; *"amd-iommu options"*) ;; *) return 1 ;; esac
+    skip_row "$1..."
+    printf "  %-26s%s\n" "$1..." "SKIP (this QEMU's amd-iommu has no dma-remap property)"
+}
+
+# A QEMU monitor of this run alone: its socket is in a directory made for it, short enough for a
+# socket path (103 bytes). QEMU gets QEMU_MON_ARGS; after it ended, `rm -rf "${QEMU_MON_DIR:?}"`.
+qemu_mon_open() {
+    QEMU_MON_DIR="$(mktemp -d "${TMPDIR:-/tmp}/azmon.XXXXXX")" || return 1
+    QEMU_MON_ARGS=(-qmp "unix:$QEMU_MON_DIR/qmp,server=on,wait=off")
+}
+
+qemu_mon() { # qemu_mon <qemu_monitor.py's arguments after the socket>
+    python3 tools/gate/qemu_monitor.py "$QEMU_MON_DIR/qmp" "$@"
 }
 
 # Two NICs and one driver: the second function's driver gives up, and it must
@@ -294,7 +338,7 @@ hyp_mon_blob() { # hyp_mon_blob <variant-feature|""> [extra-feature]  -> builds 
     esac
     if [ -n "$extra" ]; then name="$name-$extra"; feat="${feat:+$feat,}$extra"; fi
     out="$AZOS_OUT/build/aarch64/$name.bin"
-    AZOS_OUT="$AZOS_OUT" bash "$REPO_ROOT/tools/build/hyp_mon.sh" aarch64 "$out" "$feat" >/dev/null 2>&1
+    AZOS_OUT="$AZOS_OUT" logged bash "$REPO_ROOT/tools/build/hyp_mon.sh" aarch64 "$out" "$feat"
 }
 
 otae2e_free_port() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
@@ -313,7 +357,7 @@ otae2e_qemu() {
             netargs=(-netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${OTAE2E_PORT}-:8080" -device virtio-net-device,netdev=net0)
         fi
         if [ "$isa" = riscv64 ]; then
-            "$QEMU" -machine virt -nographic -bios default -kernel "$kernel" -no-reboot -smp 4 \
+            "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kernel" -no-reboot -smp 4 \
                 -global virtio-mmio.force-legacy=false \
                 -drive file="$disk",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 \
                 ${OTAE2E_APPEND:+-append "$OTAE2E_APPEND"} ${netargs[@]+"${netargs[@]}"} </dev/null >"$log" 2>&1 &
@@ -427,7 +471,7 @@ otae2e_trap() { grep -aqE '!!! KERNEL PANIC !!!|AARCH64-TRAP\] unhandled|\[FATAL
 records_files_check() { # records_files_check <disk> <pass|stale> <boot log>: 0 and quiet when the files hold what the row wants
     local disk="$1" mode="$2" log="$3" files="$1.klog.txt" n
     : >"$files"
-    for n in 0 1 2 3 4 5 6 7 8 9 A B C D E F; do mtype -i "$disk" "::KLOG$n.TXT" >>"$files" 2>/dev/null; done
+    for n in 0 1 2 3 4 5 6 7 8 9 A B C D E F; do mtype -i "$disk" "::LOG/KLOG$n.TXT" >>"$files" 2>/dev/null; done
     tr -d '\r' <"$files" >"$files.lf"
     if ! grep -aqE '^[0-9]+ [0-9]+ [0-9]+ [EWID?]\+? [^ @]+ \[KLOG\] record region' "$files.lf" \
        || ! grep -aqE '^[0-9]+ [0-9]+ [0-9]+ I @decision id=[0-9]+ rule=[0-9]+ verdict=[0-9]+ ' "$files.lf" \
@@ -479,7 +523,7 @@ otabun_cmd() {
 otabun_qemu() {
     local isa="$1" kernel="$2" disk="$3" log="$4" in="$5" tftp="$6"
     if [ "$isa" = riscv64 ]; then
-        "$QEMU" -machine virt -nographic -bios default -kernel "$kernel" -no-reboot -smp 4 \
+        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kernel" -no-reboot -smp 4 \
             -global virtio-mmio.force-legacy=false \
             -drive file="$disk",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 \
             -netdev "user,id=net0,tftp=$tftp" -device virtio-net-device,netdev=net0 -device virtio-rng-device <"$in" >"$log" 2>&1 &
@@ -505,7 +549,8 @@ otabun_qemu() {
 # and no summary may come, with the autorun task started on the program (its
 # `[AUTORUN]` line names it) so the red is the canary's and not a boot that never
 # got there.
-sdktest_judge() { # sdktest_judge <log> <PASS|CANARY> <trap ERE>
+# The PROCESS row is a kernel whose autorun row may start ABICHILD.ELF: there the log must say that `std::process` started one.
+sdktest_judge() { # sdktest_judge <log> <PASS|CANARY|PROCESS> <trap ERE>
     local log="$1" expect="$2" trap_re="$3" why="" n ok_lines
     # Under the canary the program dies of the memory it is refused (a user
     # fault on x86_64): only a kernel panic is a boot that proves nothing.
@@ -534,6 +579,7 @@ sdktest_judge() { # sdktest_judge <log> <PASS|CANARY> <trap ERE>
         elif [ "$ok_lines" -ne "$n" ]; then why="the summary counts $n tests and the log has $ok_lines 'ok' lines"
         elif ! grep -aqE '^ok [0-9]+ - std_random_draws_are_fresh$' "$log"; then why="missing SDK random draw"
         elif grep -aq '^not ok' "$log"; then why="a 'not ok' line: $(grep -a '^not ok' "$log" | tr -d '\r' | sed -n 1p)"
+        elif [ "$expect" = PROCESS ] && ! grep -aqF "[sdktest] process: spawn, pipe, wait, kill" "$log"; then why="no child was started: $(grep -aF '[sdktest] process:' "$log" | sed -n 1p)"
         fi
     fi
     if [ -z "$why" ]; then ok; rm -f "$log"; return; fi
@@ -583,7 +629,7 @@ sdktest_judge() { # sdktest_judge <log> <PASS|CANARY> <trap ERE>
 # config, hence the removal.
 sup_table() { # sup_table <config>
     rm -f $AZOS_OUT/build/compmgr.elf $AZOS_OUT/build/image_hashes.rs
-    KCONFIG_CONFIG="$1" make $AZOS_OUT/build/compmgr.elf $AZOS_OUT/build/image_hashes.rs >/dev/null 2>&1
+    KCONFIG_CONFIG="$1" logged make $AZOS_OUT/build/compmgr.elf $AZOS_OUT/build/image_hashes.rs
 }
 
 # The canary of a captest log row: the same boot with a runtime canary armed. Its log must not hold <gone> and must
@@ -599,23 +645,22 @@ captest_canary_verdict() { # captest_canary_verdict <label> <log> <gone> <note> 
 # IRQ5, both ISAs: captest binds a line the capability range admits
 # and QEMU `virt`'s controller does not implement (riscv64 source 100: PLIC
 # 1..=95, APLIC 1..=96; aarch64 SPI 1000: past GICD_TYPER.ITLinesNumber) with
-# 510 and with 575. Both must answer -ENODEV, and the kernel reads back, after
-# its undo, how many bindings of the line are left: 0. Before, both answered
+# 510 and with 575. Both must answer -ENODEV. A line the controller refuses to
+# hold is refused before a binding is stored; one refused at routing is undone, and
+# the kernel then says how many bindings are left: 0. Before, both answered
 # 0 and kept a binding no interrupt could reach. Prints the reason and
 # returns 1 when the evidence is missing. Canary (hand-run): drop the
 # `irq_unbind` in `handlers::route_stored_binding_with` -> "bindings left on
 # the line: 1" and this check fails on it.
 irq_refusal_evidence() { # irq_refusal_evidence <log> <line>
-    local log="$1" line="$2" n
+    local log="$1" line="$2"
     if ! grep -aqF "[CAPTEST]   ok   irq: irq_bind(absent line) -> -ENODEV" "$log"; then
         echo "      captest did not see the bind of the absent line $line refused with -ENODEV:"
         grep -a "absent line" "$log" | tr -d '\r' | sed 's|^|        |'
         return 1
     fi
-    n="$(grep -a "\[IRQ\] ring-3 line $line refused by the interrupt controller" "$log" \
-        | tr -d '\r' | grep -c "bindings left on the line: 0$")"
-    if [ "$n" != "1" ]; then
-        echo "      the kernel did not read back 0 bindings of line $line after the undo:"
+    if grep -a "\[IRQ\] ring-3 line $line refused by the interrupt controller" "$log" | tr -d '\r' | grep -qv "bindings left on the line: 0$"; then
+        echo "      a refused bind left a binding of line $line behind:"
         grep -a "ring-3 line $line refused" "$log" | tr -d '\r' | sed 's|^|        |'
         return 1
     fi
@@ -644,11 +689,11 @@ sysabi_canary_judge() {
     else
         fails="$(grep -a '\[ABITEST\]  FAIL  sysabi: ' "$log" | tr -d '\r')"
         oks="$(grep -a '\[ABITEST\]   ok   sysabi: ' "$log" | tr -d '\r')"
-        for w in "survive getpid" "survive yield" "survive cap_info"; do
+        for w in "survive cap_info"; do
             printf '%s\n' "$fails" | qgrep -qF "$w" || { why="the canary did not turn red: $w"; break; }
         done
         if [ -z "$why" ]; then
-            for w in "clobbered registers come back zero or as passed"; do
+            for w in "survive getpid" "survive yield" "clobbered registers come back zero or as passed"; do
                 printf '%s\n' "$oks" | qgrep -qF "$w" || { why="not the canary's failure alone: $w did not pass"; break; }
             done
         fi
@@ -759,7 +804,7 @@ suspend_host_cfg() { # suspend_host_cfg <file> <y|n> [isa: riscv64|aarch64]
 # The suite's thp_vmm tests pass without testing anything on a cell with MM_THP_RESV off,
 # which the host suites' robot cell is: these rows run them with it on.
 thp_host_cfg() { # thp_host_cfg <file>
-    cp "${REPO_ROOT}/config/defconfigs/${GATE_ROBOT_DEFC_RV}.config" "$1"
+    cp "${REPO_ROOT}/config/defconfigs/${GATE_LX_ROBOT_DEFC_RV}.config" "$1"
     echo 'CONFIG_MM_THP_RESV=y' >>"$1"
     (cd "$REPO_ROOT" && KCONFIG_CONFIG="$1" python3 -m olddefconfig >/dev/null 2>&1) && grep -q '^CONFIG_MM_THP_RESV=y$' "$1"
 }
@@ -769,7 +814,7 @@ thp_host_cfg() { # thp_host_cfg <file>
 # rows run under the robot preset with MM_RECLAIM_COMPRESS on.
 # as-key-no-gen-canary: the key is the object alone and the page is lost.
 zpool_host_cfg() { # zpool_host_cfg <file>
-    cp "${REPO_ROOT}/config/defconfigs/${GATE_ROBOT_DEFC_RV}.config" "$1"
+    cp "${REPO_ROOT}/config/defconfigs/${GATE_LX_ROBOT_DEFC_RV}.config" "$1"
     printf 'CONFIG_MM_RECLAIM_COMPRESS=y\n# CONFIG_MM_RECLAIM_OFF is not set\n' >>"$1"
     (cd "$REPO_ROOT" && KCONFIG_CONFIG="$1" python3 -m olddefconfig >/dev/null 2>&1) && grep -q '^CONFIG_MM_RECLAIM_COMPRESS=y$' "$1"
 }
@@ -787,7 +832,7 @@ hv_host_cfg() { # hv_host_cfg <file>
 # CAP_SLOT_EXT off (the default of most configs): no capability carries a device
 # stamp, so a wheel wired again must not stale them. The plain row and its canary.
 noext_host_cfg() { # noext_host_cfg <file>
-    cp "${REPO_ROOT}/config/defconfigs/${GATE_ROBOT_DEFC_RV}.config" "$1"
+    cp "${REPO_ROOT}/config/defconfigs/${GATE_LX_ROBOT_DEFC_RV}.config" "$1"
     echo '# CONFIG_CAP_SLOT_EXT is not set' >>"$1"
     (cd "$REPO_ROOT" && KCONFIG_CONFIG="$1" python3 -m olddefconfig >/dev/null 2>&1) && grep -q '^# CONFIG_CAP_SLOT_EXT is not set$' "$1"
 }
@@ -830,3 +875,24 @@ test_host_features() { # test_host_features <label> <crate-dir> <features>
 # so the rows are serial and come last. PRESET_BOOT_LIMIT is the seconds a cell
 # has to reach its prompt (default 240).
 hvf_host() { [ "$AZOS_HVF_OK" = 1 ]; }
+
+thread_object_verdict() {
+    local want=9 oks
+    [ "$2" = x86_64 ] && want=10
+    oks="$(grep -acE '\[ABITEST\]   ok   (proc objects|thread handle|tls|args): ' "$1")"
+    if [ "$oks" != "$want" ]; then echo "want $want successful thread object checks, read $oks"; fi
+}
+
+# What is wrong with an abitest boot, or nothing: on aarch64 exactly as many checks ran as `want` says, and every one passed.
+# A check added, removed or no longer reached changes the number: the row goes red and names both, and `want` changes in the
+# same commit as the check. The Generic riscv64 boot requires a nonzero count of its own.
+abitest_verdict() { # abitest_verdict <log> [arm|rv]
+    local log="$1" isa="${2:-arm}" want=317 ran fails
+    ran="$(grep -aoE '\[ABITEST\] [0-9]+ check\(s\) run' "$log" 2>/dev/null | sed -n '1s/[^0-9]*\([0-9]*\).*/\1/p')"
+    if [ -z "$ran" ]; then echo "abitest never printed its own summary line"; return; fi
+    if [ "$ran" -eq 0 ]; then echo "abitest ran no check"; return; fi
+    fails="$(grep -a '\[ABITEST\]  FAIL  ' "$log" | tr -d '\r' | sed 's/^\[ABITEST\]  FAIL  //')"
+    if [ -n "$fails" ]; then echo "abitest reported failures: $(printf '%s' "$fails" | tr '\n' ';')"; return; fi
+    if [ "$isa" != rv ] && [ "$ran" != "$want" ]; then echo "abitest ran $ran checks, this row states $want: a check is new, gone or no longer reached"; return; fi
+    if ! grep -aqF '[ABITEST] ALL PASSED' "$log"; then echo "no '[ABITEST] ALL PASSED' after the summary"; fi
+}

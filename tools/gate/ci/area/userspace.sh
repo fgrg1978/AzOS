@@ -35,21 +35,25 @@ a64_hello_reaped() { # <log>: HELLO's own task was reaped
 # `install_board_hw`'s GPIO/PWM/I2C + motor-binding boot step. Full parity:
 # ALL PASSED, same as riscv64 — no known gap on this one.
 aarch64_captest_row() {
-    local label="aarch64 captest"
+    local label="${1:-aarch64 captest}"
+    local AARCH64_CONFIG="$AARCH64_CONFIG"
+    if [ "$label" != "aarch64 captest" ]; then
+        cap_mask_cfg "$ROBOT_AARCH64_CONFIG" "$ROW_DIR/aarch64-cap-mask.config" || { bad; return; }
+        AARCH64_CONFIG="$ROW_DIR/aarch64-cap-mask.config"
+    fi
     printf "  %-26s" "${label}..."
-    mkdir -p "$CI_LOG_DIR"
-    local log="$CI_LOG_DIR/aarch64-captest.log"
+    local log="$ROW_DIR/aarch64-captest.log"
     rm -f "$log"
     if ! a64_kbuild "qemu,captest-row"; then
         bad; echo "      aarch64 kernel (--features qemu,captest-row) did not build"; return
     fi
-    if ! make $AZOS_OUT/build/disk-aarch64-captest.img >/dev/null 2>&1; then
+    if ! logged make $AZOS_OUT/build/disk-aarch64-captest.img; then
         bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-captest.img"; return
     fi
-    local img_copy="$CI_LOG_DIR/kernel-aarch64-captest.img"
-    local disk_copy="$CI_LOG_DIR/disk-aarch64-captest-run.img"
-    cp "$A64_IMG" "$img_copy"
-    cp $AZOS_OUT/build/disk-aarch64-captest.img "$disk_copy"
+    local img_copy="$ROW_DIR/kernel.img"
+    local disk_copy="$ROW_DIR/disk.img"
+    cp "$A64_IMG" "$img_copy" || { bad; echo "      could not copy the kernel image"; return; }
+    cp "$AZOS_OUT/build/disk-aarch64-captest.img" "$disk_copy" || { bad; echo "      could not copy the disk image"; return; }
     par_ready
     "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 4 -nographic \
         -kernel "$img_copy" \
@@ -103,7 +107,7 @@ sensor_ts_captest_row() { # sensor_ts_captest_row <label> <log>
         grep -aE "CAPTEST\]  FAIL  sensor_read_ts|CAPTEST\] sensorts" "$log" | tr -d '\r' | sed 's|^|        |'
         return
     fi
-    if ! grep -aqF "[CAPTEST] sensorts: 4 sensors stamped on the vDSO clock, acquired within their bound before the call (IMU ODOM ENCODER RANGE), monotonic" "$log" \
+    if ! grep -aqF "[CAPTEST] sensorts: IMU and RANGE stamped, ODOM and ENCODER stamped or not ready, samples within bound and monotonic" "$log" \
         || ! grep -aqF "[CAPTEST]   ok   sensor read(IMU, 23-byte buffer) reports the 24-byte record" "$log"; then
         bad; echo "      captest never printed the stamped-read summary and the short-buffer report:"
         grep -a "sensorts\|sensor_read_ts" "$log" | tr -d '\r' | sed 's|^|        |'
@@ -144,7 +148,7 @@ captest_log_rows() { # captest_log_rows <prefix> <log>
 # 100 ms); after RTCICR + `DEVICE_IRQ_ACK`, a second alarm delivered. Then an
 # alarm raised BEFORE the poll must be waiting on the port (a delivery is
 # queued, never lost). Also the boot line of the DTB trigger map
-# `gic::user_spi_bind` programs ICFGR from: QEMU `virt` describes the PL031 as
+# `Gic::route_user` programs ICFGR from: QEMU `virt` describes the PL031 as
 # level (`<0 2 4>`) and the first virtio-mmio slot as edge (`<0 16 1>`).
 # The kernel side: `handle_irq`'s ring-3 arm (mask via GICD_ICENABLER, EOI,
 # `irq_dispatch`) and the ACK's unmask (GICD_ISENABLER).
@@ -156,7 +160,7 @@ captest_log_rows() { # captest_log_rows <prefix> <log>
 aarch64_ring3_irq_row() {
     local label="aarch64 ring-3 irq"
     printf "  %-26s" "${label}..."
-    local log="$CI_LOG_DIR/aarch64-captest.log"
+    local log="$ROW_DIR/aarch64-captest.log"
     if [ ! -s "$log" ]; then
         bad; echo "      no captest log to read (the captest row did not boot)"; return
     fi

@@ -14,19 +14,9 @@
 /// Order every earlier memory write before the next MMIO write. Call it immediately before a doorbell.
 #[inline(always)]
 pub fn io_wmb() {
-    #[cfg(target_arch = "riscv64")]
-    // SAFETY: `fence w, o` only orders. No operands, and it does not change architectural state.
-    // Not `nomem`: adding that option would let the compiler sink the ring stores under the doorbell.
-    unsafe {
-        core::arch::asm!("fence w, o", options(nostack, preserves_flags))
-    }
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: `dmb oshst` orders stores in the outer shareable domain, which is where the device sits. No operands.
-    unsafe {
-        core::arch::asm!("dmb oshst", options(nostack, preserves_flags))
-    }
-    #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64")))]
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    #[cfg(not(any(target_os = "none", target_os = "azos")))]
+    trace::ran(trace::Barrier::IoWmb);
+    azos_common::order_insn!("fence w, o", "dmb oshst", core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst));
 }
 
 /// Order every earlier memory write before every later one, as a device reading that memory sees them.
@@ -38,18 +28,9 @@ pub fn io_wmb() {
 /// The compiler is still kept from moving them.
 #[inline(always)]
 pub fn dma_wmb() {
-    #[cfg(target_arch = "riscv64")]
-    // SAFETY: `fence w, w` keeps the descriptor body ahead of the word that publishes it. No operands.
-    unsafe {
-        core::arch::asm!("fence w, w", options(nostack, preserves_flags))
-    }
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: `dmb oshst` is the store barrier a device can see. `dmb ish` stops at inner-shareable and misses it.
-    unsafe {
-        core::arch::asm!("dmb oshst", options(nostack, preserves_flags))
-    }
-    #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64")))]
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    #[cfg(not(any(target_os = "none", target_os = "azos")))]
+    trace::ran(trace::Barrier::DmaWmb);
+    azos_common::order_insn!("fence w, w", "dmb oshst", core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst));
 }
 
 /// Order the read of the word the device wrote last before later reads of the descriptor and its buffer.
@@ -60,16 +41,57 @@ pub fn dma_wmb() {
 /// The compiler is still kept from doing it.
 #[inline(always)]
 pub fn dma_rmb() {
-    #[cfg(target_arch = "riscv64")]
-    // SAFETY: `fence r, r` keeps the ownership load ahead of later loads of the buffer it describes. No operands.
-    unsafe {
-        core::arch::asm!("fence r, r", options(nostack, preserves_flags))
+    #[cfg(not(any(target_os = "none", target_os = "azos")))]
+    trace::ran(trace::Barrier::DmaRmb);
+    azos_common::order_insn!("fence r, r", "dmb oshld", core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst));
+}
+
+/// Order the register read that saw the device finish before the CPU reads what it wrote to memory. `fence(Acquire)` is `fence r,rw` on
+/// riscv64: a device read is not in it. aarch64 `dsb ld`; x86_64 does not reorder a load with an older one.
+#[inline(always)]
+pub fn io_rmb() {
+    #[cfg(not(any(target_os = "none", target_os = "azos")))]
+    trace::ran(trace::Barrier::IoRmb);
+    azos_common::order_insn!("fence i, r", "dsb ld", core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst));
+}
+
+/// Order an interrupt acknowledge (a register write) before the CPU looks at the ring in memory again. Without it the look can miss an entry
+/// whose interrupt the late acknowledge then clears. x86_64 lets a load pass an older store, so it needs the full fence too.
+#[inline(always)]
+pub fn ack_mb() {
+    #[cfg(not(any(target_os = "none", target_os = "azos")))]
+    trace::ran(trace::Barrier::AckMb);
+    azos_common::order_insn!("fence o, rw", "dmb osh", core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst));
+}
+
+/// Host suites: how many of each barrier the calling thread ran.
+#[cfg(not(any(target_os = "none", target_os = "azos")))]
+pub mod trace {
+    extern crate std;
+    use core::cell::Cell;
+
+    #[derive(Clone, Copy, Debug)]
+    pub enum Barrier {
+        IoWmb,
+        DmaWmb,
+        DmaRmb,
+        IoRmb,
+        AckMb,
     }
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: `dmb oshld` orders outer-shareable loads so the buffer is not read before the word that says it is ready.
-    unsafe {
-        core::arch::asm!("dmb oshld", options(nostack, preserves_flags))
+
+    std::thread_local! {
+        static RAN: Cell<[u32; 5]> = const { Cell::new([0; 5]) };
     }
-    #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64")))]
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+
+    pub(super) fn ran(b: Barrier) {
+        RAN.with(|r| {
+            let mut n = r.get();
+            n[b as usize] += 1;
+            r.set(n);
+        });
+    }
+
+    pub fn count(b: Barrier) -> u32 {
+        RAN.with(|r| r.get()[b as usize])
+    }
 }

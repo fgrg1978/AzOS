@@ -32,6 +32,8 @@ const LEASE_INFINITE: u32 = 0xFFFF_FFFF;
 
 /// Floor, in seconds, on retrying an unanswered REQUEST (RFC 2131 §4.4.5).
 pub const RETRY_MIN_S: u64 = 60;
+/// Least time from an ACK to the next REQUEST, whatever lease the server grants.
+const ASK_GAP_S: u64 = 10;
 
 const MAGIC_COOKIE: [u8; 4] = [99, 130, 83, 99];
 
@@ -219,6 +221,7 @@ pub fn dhcp_discover() {
     // Fresh XID, and drop the previous server. The OFFER for this DISCOVER picks the server.
     let xid = new_xid();
     clear_server_id();
+    ASKED_AT_DISCOVER.store(ASKED.load(Ordering::Acquire), Ordering::Release);
     let mut msg = [0u8; DHCP_MSG_SIZE];
     build_base_msg(&mut msg, &mac, xid, None);
 
@@ -448,7 +451,14 @@ pub fn dhcp_handle_ack(data: &[u8]) -> bool {
         return false;
     }
 
-    crate::net_set_ip(info.offered_ip, info.subnet, info.gateway);
+    // Refused: a lease in hand runs on and is renewed. With none, the address is asked for again.
+    if !crate::net_set_ip(info.offered_ip, info.subnet, info.gateway) {
+        if LEASE.lock().is_none() { ask(); }
+        azos_records::kwarn!("[DHCP] {}.{}.{}.{} not taken: asked for again after the next stop",
+            info.offered_ip[0], info.offered_ip[1], info.offered_ip[2], info.offered_ip[3]);
+        return false;
+    }
+    ANSWERED.store(ASKED_AT_DISCOVER.load(Ordering::Acquire), Ordering::Release);
     if info.dns != [0, 0, 0, 0] {
         crate::dns::set_dns_server(info.dns);
         azos_records::kprintln!(
@@ -523,7 +533,8 @@ impl Lease {
             }
         };
         let (next, t2, end) = match secs {
-            Some((l, t1, t2)) => (at(t1), at(t2), at(l)),
+            // A lease of no time, which any host on the link can grant, is not renewed without a pause.
+            Some((l, t1, t2)) => (at(t1).max(now.saturating_add(ASK_GAP_S * f)), at(t2), at(l)),
             None => (u64::MAX, u64::MAX, u64::MAX),
         };
         Lease { ip: info.offered_ip, mask: info.subnet, server: info.server_id, secs, t2, end, next }
@@ -531,6 +542,36 @@ impl Lease {
 }
 
 static LEASE: SpinLock<Option<Lease>> = SpinLock::new(None);
+
+/// Times a DISCOVER was asked for. [`dhcp_maintain`] sends one until an ACK answers the last, so a NIC that comes during an exchange is asked for too.
+static ASKED: AtomicU32 = AtomicU32::new(0);
+/// [`ASKED`] at the last DISCOVER, and at the last one an ACK answered.
+static ASKED_AT_DISCOVER: AtomicU32 = AtomicU32::new(0);
+static ANSWERED: AtomicU32 = AtomicU32::new(0);
+
+/// A lease is wanted: at the boot, for a NIC that came, or after a refusal or the end of the last one. A live machine that has an address keeps it, and the DISCOVER waits for its stop.
+pub fn ask() {
+    ASKED.fetch_add(1, Ordering::AcqRel);
+}
+
+fn wanted() -> bool {
+    ASKED.load(Ordering::Acquire) != ANSWERED.load(Ordering::Acquire)
+}
+
+/// Set the configured address, `stands_in` when it is only there until a lease. A lease in hand stays: the configuration does not know its address.
+pub fn configured_address(ip: [u8; 4], mask: [u8; 4], gw: [u8; 4], stands_in: bool) {
+    let leased = LEASE.lock().is_some();
+    if !leased && crate::net_set_ip(ip, mask, gw) && stands_in {
+        super::ip::iface_assume(super::ip::PRIMARY_IF);
+    }
+}
+
+/// DHCP was switched off: nothing is asked, and the lease in hand is nobody's.
+pub fn forget() {
+    *LEASE.lock() = None;
+    ANSWERED.store(ASKED.load(Ordering::Acquire), Ordering::Release);
+    set_dhcp_state(DhcpState::Idle);
+}
 
 /// Next tick [`dhcp_maintain`] has work. `None` with no lease, or one that does not end.
 pub fn lease_deadline() -> Option<u64> {
@@ -577,24 +618,63 @@ fn lease_exchange(l: &Lease, rebinding: bool, yield_fn: fn()) -> Reply {
     reply
 }
 
-/// Stop using the address (RFC 2131 §4.4.5) and discover again.
+/// The image takes a person's stop by UDP, so silence alone never takes the address that stop comes in by.
+const STOP_BY_UDP: bool = cfg!(feature = "estop-ingress-udp");
+
+/// The lease is over and the address stays. It is looked at again after [`RETRY_MIN_S`].
+fn keep_address(l: &Lease, why: &str) {
+    let now = azos_time::now();
+    *LEASE.lock() = Some(Lease { end: l.end.min(now), next: now.saturating_add(RETRY_MIN_S * azos_time::TIMER_FREQ), ..*l });
+    azos_records::kwarn!("[DHCP] lease of {}.{}.{}.{} {}: address kept, and asked for each {} s",
+                         l.ip[0], l.ip[1], l.ip[2], l.ip[3], why, RETRY_MIN_S);
+}
+
+/// Past the end of `l`. A live machine keeps the address, and so does any whose stop comes in by UDP: another server may lease the same one again, or another with this one still in place.
+fn lease_ended(l: &Lease, stop_by_udp: bool, yield_fn: fn()) {
+    let held = crate::net_address_held();
+    if !held && !stop_by_udp {
+        lease_lost(l, "expired", yield_fn);
+        return;
+    }
+    keep_address(l, "expired");
+    set_dhcp_state(DhcpState::Rebinding);
+    match lease_exchange(l, true, yield_fn) {
+        Reply::Nak if !held => lease_lost(l, "refused (NAK)", yield_fn),
+        Reply::Nothing if !held => { let _ = dhcp_start(yield_fn); }
+        _ => {}
+    }
+}
+
+/// Stop using the address (RFC 2131 §4.4.5) and discover again. A live machine keeps it.
 fn lease_lost(l: &Lease, why: &str, yield_fn: fn()) {
+    if !crate::net_set_ip([0; 4], l.mask, [0; 4]) {
+        keep_address(l, why);
+        return;
+    }
     *LEASE.lock() = None;
     set_dhcp_state(DhcpState::Idle);
     azos_records::kwarn!("[DHCP] lease of {}.{}.{}.{} {}: address dropped, discovering again",
                          l.ip[0], l.ip[1], l.ip[2], l.ip[3], why);
-    crate::net_set_ip([0; 4], l.mask, [0; 4]);
+    ask();
     let _ = dhcp_start(yield_fn);
 }
 
 /// At T1 ask the lease's server, at T2 any server, at the end start over (RFC 2131 §4.4.5).
-/// An unanswered REQUEST waits half the time left, at least [`RETRY_MIN_S`]. `yield_fn` runs while that exchange waits.
+/// An unanswered REQUEST waits half the time left, at least [`RETRY_MIN_S`]. `yield_fn` runs while an exchange waits.
 pub fn dhcp_maintain(yield_fn: fn()) {
+    maintain(STOP_BY_UDP, yield_fn)
+}
+
+pub(crate) fn maintain(stop_by_udp: bool, yield_fn: fn()) {
+    if wanted() && !crate::net_address_held() && dhcp_start(yield_fn) {
+        return;
+    }
     let now = azos_time::now();
-    let Some(l) = *LEASE.lock() else { return };
+    let lease = *LEASE.lock();
+    let Some(l) = lease else { return };
     if now < l.next { return; }
     if now >= l.end {
-        lease_lost(&l, "expired", yield_fn);
+        lease_ended(&l, stop_by_udp, yield_fn);
         return;
     }
     let rebinding = now >= l.t2;

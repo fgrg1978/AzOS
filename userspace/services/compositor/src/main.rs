@@ -66,7 +66,7 @@ use windows::{Host, Mapped, Service, BANNER_LAYER, PANEL_LAYER};
 
 /// Rights a window cap is derived with. `transfer = true` on the grant makes
 /// the call right lendable (`DUP` and `TRANSFER`).
-const SOURCE_RIGHTS: u8 = azos_abi::cap::CapPerms::WRITE.union(azos_abi::cap::CapPerms::DELEGATE).bits();
+const SOURCE_RIGHTS: azos_abi::cap::CapPerms = azos_abi::cap::CapPerms::WRITE.union(azos_abi::cap::CapPerms::DELEGATE);
 
 /// Milliseconds the painter waits between damage and trusted-page checks.
 const FRAME_MS: u64 = azos_limits::COMPOSITOR_FRAME_MS as u64;
@@ -79,7 +79,7 @@ const LOG_EVERY: u64 = 64;
 
 struct Sys {
     /// Call right on this server's endpoint. Window rights are derived from it.
-    source: u32,
+    source: azos_abi::cap::HandleWord,
 }
 
 impl Host for Sys {
@@ -87,33 +87,28 @@ impl Host for Sys {
         sys::PAGE_SIZE
     }
 
-    fn map_window(&mut self, cap: u32) -> Option<Mapped> {
-        let mut info = [0u8; sys::SHM_INFO_BYTES];
-        if sys::shm_acquire_typed(cap, &mut info) < 0 {
-            let _ = sys::close_typed(cap);
+    fn map_window(&mut self, cap: azos_abi::cap::HandleWord) -> Option<Mapped> {
+        let Some(loan) = sys::CapRef::from_raw(cap).and_then(|c| sys::mem::borrow(c).ok()) else {
+            self.close(cap);
             return None;
-        }
-        let pages = u32::from_le_bytes([info[0], info[1], info[2], info[3]]) as u64;
-        // `info[4]` is the object's access: 0 read-only, 1 read-write. The
-        // mapping is read-only as well when the lent cap lacks `WRITE`
-        // (`cap_info`). The painter stores the damage-ring tail, so a
-        // read-only window would fault. `attach` refuses one.
-        let lent_write = sys::cap_info(cap).is_ok_and(|i| i.rights & azos_abi::cap::CapPerms::WRITE.bits() != 0);
-        let rw = info[4] == 1 && lent_write;
-        let va = sys::shm_map_typed(cap);
-        if va <= 0 {
-            let _ = sys::close_typed(cap);
-            return None;
-        }
-        Some(Mapped { cap, base: va as usize, pages, rw })
+        };
+        let rw = loan.writable();
+        let (base, bytes) = loan.into_parts();
+        Some(Mapped { cap, base, pages: (bytes / sys::PAGE_SIZE) as u64, rw })
     }
 
     fn unmap_window(&mut self, m: &Mapped) {
-        let _ = sys::shm_release_typed(m.cap);
+        self.close(m.cap);
+        // SAFETY: the pair `map_window` took apart. The window left its slot, and no frame borrows it (both under the server lock).
+        drop(unsafe { sys::mem::Loan::from_parts(m.base, m.pages as usize * sys::PAGE_SIZE) });
     }
 
-    fn close(&mut self, cap: u32) {
-        let _ = sys::close_typed(cap);
+    fn lent(&self, m: &Mapped) -> bool {
+        sys::caps::describe(m.cap).is_ok()
+    }
+
+    fn close(&mut self, cap: azos_abi::cap::HandleWord) {
+        let _ = sys::caps::close(cap);
     }
 
     fn pixels(&self, m: &Mapped, bytes: usize) -> &[u8] {
@@ -123,12 +118,11 @@ impl Host for Sys {
         unsafe { core::slice::from_raw_parts(m.base as *const u8, len) }
     }
 
-    fn derive_right(&mut self, badge: u32) -> Option<u32> {
-        let h = sys::endpoint_derive(self.source, SOURCE_RIGHTS, badge, 0, &[]);
-        (h > 0).then_some(h as u32)
+    fn derive_right(&mut self, badge: u32) -> Option<azos_abi::cap::HandleWord> {
+        sys::caps::derive_with(self.source, SOURCE_RIGHTS, badge, 0, &[]).ok().map(sys::Cap::into_raw)
     }
 
-    fn revoke(&mut self, right: u32) {
+    fn revoke(&mut self, right: azos_abi::cap::HandleWord) {
         // Revoke drops every derivation, the client's copy included. The
         // replacement handle is discarded; dropping `r` closes it.
         if let Some(mut r) = sys::Cap::<sys::targets::Endpoint>::from_raw(right) {
@@ -181,7 +175,7 @@ struct State {
     why_up: bool,
     display: Option<Display>,
     /// The trusted surface's call right on `endpoint.input` (0: none).
-    input: u32,
+    input: azos_abi::cap::HandleWord,
     /// Where the trusted-path page is mapped (0: none).
     page: usize,
 }
@@ -219,16 +213,16 @@ fn with<R>(f: impl FnOnce(&mut State, &mut Panels) -> R) -> R {
 static WHY_WANT: AtomicU32 = AtomicU32::new(0);
 static WHY_DONE: AtomicU32 = AtomicU32::new(0);
 /// The decision server's call right (0: none), set before the threads start.
-static DECISIONS: AtomicU32 = AtomicU32::new(0);
+static DECISIONS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// The row's endpoint capabilities, told apart by what they carry.
 struct Found {
     /// `READ` + the lendable call right, unbadged: the grant of `endpoint.compositor`.
-    source: u32,
+    source: azos_abi::cap::HandleWord,
     /// The call right with the trusted badge.
-    input: u32,
+    input: azos_abi::cap::HandleWord,
     /// The plain call right on the decision server.
-    decisions: u32,
+    decisions: azos_abi::cap::HandleWord,
 }
 
 fn find_caps() -> Found {
@@ -236,34 +230,23 @@ fn find_caps() -> Found {
     let serve = CapPerms::READ.union(CapPerms::WRITE).union(CapPerms::DELEGATE).bits();
     let mut f = Found { source: 0, input: 0, decisions: 0 };
     for i in 0..azos_limits::IPC_ENDPOINTS as u32 {
-        let h = sys::cap_lookup(sys::ty::ENDPOINT.raw(), i);
-        if h <= 0 {
-            continue;
-        }
-        let Ok(info) = sys::cap_info(h as u32) else { continue };
+        let Ok(h) = sys::caps::find::<sys::targets::Endpoint>(i) else { continue };
+        let Ok(info) = sys::caps::info(h) else { continue };
         if info.badge == TRUSTED_BADGE {
-            f.input = h as u32;
+            f.input = h.raw();
         } else if info.badge == 0 && info.rights & serve == serve {
-            f.source = h as u32;
+            f.source = h.raw();
         } else if info.badge == 0 && info.rights == CapPerms::WRITE.bits() {
-            f.decisions = h as u32;
+            f.decisions = h.raw();
         }
     }
     f
 }
 
 /// A new physically contiguous object of `pages` pages, mapped here.
-fn make_band(pages: u64) -> Option<(u32, usize)> {
-    let cap = sys::shm_create_typed(pages, sys::SHM_RW | SHM_KIND_CONTIG << SHM_CREATE_KIND_SHIFT);
-    if cap <= 0 {
-        return None;
-    }
-    let va = sys::shm_map_typed(cap as u32);
-    if va <= 0 {
-        let _ = sys::shm_release_typed(cap as u32);
-        return None;
-    }
-    Some((cap as u32, va as usize))
+fn make_band(pages: u64) -> Option<(azos_abi::cap::HandleWord, usize)> {
+    let (cap, va) = sys::mem::create_mapped(pages, sys::SHM_RW | SHM_KIND_CONTIG << SHM_CREATE_KIND_SHIFT).ok()?;
+    Some((cap.into_raw(), va.as_ptr() as usize))
 }
 
 /// Claim the screen and build its surface. On failure, `Err` is the console line.
@@ -316,7 +299,7 @@ fn bring_up_display() -> Result<(Display, u32, u32), &'static [u8]> {
 /// Take focus as the trusted surface, which opens the input server's gate,
 /// then give it straight back so a plain caller may take it. `true` when
 /// that happened.
-fn hand_on(input: u32) -> bool {
+fn hand_on(input: azos_abi::cap::HandleWord) -> bool {
     let mut client = InputClient::new(Ep(input));
     let lease = match client.take_focus() {
         Ok(o) if o.is_ok() => o.value,
@@ -325,16 +308,16 @@ fn hand_on(input: u32) -> bool {
     if let Some(w) = lease.warrant.get() {
         // Release through the warrant, so the plain call right is left with no holder.
         let _ = InputClient::new(Ep(w.raw())).release();
-        let _ = sys::close_typed(w.raw());
+        let _ = sys::caps::close(w.raw());
     }
     if let Some(r) = lease.ring.get() {
-        let _ = sys::close_typed(r.raw());
+        let _ = sys::caps::close(r.raw());
     }
     true
 }
 
 /// Is the input gate closed? Attention is pending, and only this caller may take focus.
-fn gate_closed(input: u32) -> bool {
+fn gate_closed(input: azos_abi::cap::HandleWord) -> bool {
     matches!(InputClient::new(Ep(input)).status(), Ok(o) if o.is_ok() && o.value.pending != 0)
 }
 
@@ -466,7 +449,7 @@ extern "C" fn painter(_: u64, _: u64, _: u64) -> ! {
 }
 
 /// Ask the input server for the trusted-path page and map the lent object read-only.
-fn map_trusted_page(input: u32) -> usize {
+fn map_trusted_page(input: azos_abi::cap::HandleWord) -> usize {
     let mut client = InputClient::new(Ep(input));
     let page = match client.trusted() {
         Ok(o) if o.is_ok() => o.value.page.get(),
@@ -476,15 +459,16 @@ fn map_trusted_page(input: u32) -> usize {
         log(b"[compsrv] no trusted-path page: the input server did not lend it\n");
         return 0;
     };
-    let va = sys::shm_map_typed(page.raw());
-    if va <= 0 {
+    let Some(loan) = sys::CapRef::from_raw(page.raw()).and_then(|p| sys::mem::borrow(p).ok()) else {
         log(b"[compsrv] the trusted-path page cannot be mapped\n");
         return 0;
-    }
-    va as usize
+    };
+    // Mapped, and the handle held (nothing closes it), for the life of this server. A page the input server takes
+    // back reads as count 0: one more banner.
+    loan.into_parts().0
 }
 
-fn fetch_refusals(ep: u32, why: &mut Why) {
+fn fetch_refusals(ep: azos_abi::cap::HandleWord, why: &mut Why) {
     use azos_decisions::{fetch, list};
     let client = DecisionsClient::new(Ep(ep));
     // Ids increase with decision order, and the list comes back oldest first.
@@ -553,7 +537,7 @@ extern "C" fn why_thread(_: u64, _: u64, _: u64) -> ! {
 fn serve() -> ! {
     loop {
         let mut req = MsgDesc::default();
-        let Ok(Some(call)) = sys::ipc::accept_msg(&mut req) else {
+        let Ok(Some(call)) = sys::ipc::accept_msg_taking(&mut req, CompositorIdl::REQ_CAPS_MAX) else {
             // Spurious wake, nothing to read. Sleep briefly instead of spinning.
             sys::sleep(10);
             continue;
@@ -563,9 +547,14 @@ fn serve() -> ! {
             // Badge on the capability the call came in on. A window right carries
             // its badge; the plain call right does not, so this is 0.
             st.svc.caller = if req.flags & azos_abi::ipc_msg::MSG_BADGED != 0 { req.badge as u32 } else { 0 };
-            let _ = CompositorIdl::dispatch(&mut st.svc, &req, &mut rep);
+            if CompositorIdl::dispatch(&mut st.svc, &req, &mut rep).is_err() {
+                // No method took them: a message its interface does not name leaves nothing in the table.
+                for c in req.caps.iter().take(req.n_caps as usize) {
+                    let _ = sys::caps::close(c.handle_word().unwrap_or(0));
+                }
+            }
         });
-        let _ = sys::ipc::reply_msg(call, &rep);
+        let _ = sys::ipc::reply_msg(call, &mut rep);
     }
 }
 

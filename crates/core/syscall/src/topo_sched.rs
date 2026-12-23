@@ -200,29 +200,41 @@ pub fn exec_may_enter(row: &str) -> bool {
     !matches!(resolve(row.as_bytes()), TopoSched::Apply { rt: Some(_), .. })
 }
 
+/// What the row of `profile`'s image, whose budget is `mem`, asks of the task `tid` of row `own`, which would exec into it and keep
+/// `kept`: what a spawn refuses of the row, and what only a spawn can give.
+#[cfg(feature = "personality-linux")]
+pub(crate) fn exec_asks(
+    tid: u32, own: &str, mem: azos_sched::MemSpec, profile: &azos_caps::seccomp::ImageProfile, kept: &crate::row_seed::Kept<'_>,
+) -> crate::exec_grant::RowAsks {
+    let key = azos_sched::tid_domain(tid).unwrap_or(azos_sched::domain::NONE);
+    crate::exec_grant::RowAsks {
+        reserved: !exec_may_enter(profile.image),
+        other_trust: !crate::families::exec_keeps_trust(key, profile.image),
+        shadow: azos_topology::get().is_some_and(|t| crate::row_seed::any_shadow(t, &[own, profile.image])),
+        locked_forks: !mem_row_admissible(mem, profile),
+        partition: !partition_admissible(mem),
+        no_room: !crate::spawn::caps_fit(tid, profile.image, kept),
+    }
+}
+
 /// The task `tid`, which has just exec'd into row `row`, runs as the row says
 /// and not as the row it left: the reservation it held and the hart it pinned
 /// go (`exec_pin`: a row with no reservation pins nothing); its class, priority, timer slack and call budget are the row's, as a
 /// spawn of the row gives them. A row the topology does not name, or no
 /// topology, changes nothing; a class this build does not schedule leaves the
 /// default priority, as a spawn does.
-///
-/// Canary `exec-row-sched-canary`: the caller's row keeps its class, priority
-/// and slack.
 pub fn apply_exec_row(tid: u32, row: &str) {
-    if cfg!(feature = "exec-row-sched-canary") {
-        return;
-    }
     let Some(idx) = azos_sched::idx_for_tid(tid) else { return };
     let (params, slack, budget) = match resolve(row.as_bytes()) {
         TopoSched::NoRow => return,
         TopoSched::Refused => ((azos_sched::DEFAULT_PRIORITY, azos_sched::task::DEFAULT_SCHED_CLASS_RAW), false, 0),
         TopoSched::Apply { priority, class, .. } => {
             let topo = azos_topology::get();
+            let place = topo.and_then(|t| t.row_place(row.as_bytes()));
             (
                 (priority, class as u8),
                 topo.is_some_and(|t| t.row_timer_slack(row.as_bytes())),
-                topo.and_then(|t| t.row_place(row.as_bytes())).map_or(0, |p| p.call_budget_us as u64),
+                place.map_or(0, |p| p.call_budget_us as u64),
             )
         }
     };
@@ -259,15 +271,10 @@ pub fn apply_timer_slack(tid: u32, row: &str) {
 /// context the `call_budget_us` of its row (`row`, as for
 /// [`apply_timer_slack`]), the budget a call with a deadline is admitted
 /// against when the task holds no reservation of its own
-/// (`ipc_deadline::admit`). No topology, no row, no budget declared, or no
+/// (`ipc_deadline::admit`), and the most each call then spends on its caller's reservation (`rt::call_is_over`). No topology, no row, no budget declared, or no
 /// such task: nothing recorded (a slot's reuse clears it).
 pub fn apply_call_budget(tid: u32, row: &str) {
-    // The scheduler's donation budget is recorded for every task, 0 when the row has
-    // none: a slot's next occupant must not inherit the last one's.
     let place = azos_topology::get().and_then(|t| t.row_place(row.as_bytes()));
-    if let Some(idx) = azos_sched::idx_for_tid(tid) {
-        azos_sched::rt::set_donate_budget(idx, place.map_or(0, |p| p.donate_budget_us));
-    }
     let Some(us) = place.map(|p| p.call_budget_us).filter(|&us| us != 0) else { return };
     if let Some(sc) = azos_sched::idx_for_tid(tid).and_then(azos_sched::classes::sc_of) {
         sc.set_call_budget(us as u64);
@@ -304,20 +311,23 @@ pub fn apply_principal(tid: u32, row: &str, spawner: Option<u32>) {
     for c in topo.classes() {
         label::set_envelope(c.principal as u8, c.envelope as u8);
     }
-    let class = topo
-        .tasks()
-        .iter()
-        .find(|t| t.name.as_bytes() == row.as_bytes())
-        .and_then(|t| topo.find_class(&t.class_name));
-    let declared = topo.row_principal(row.as_bytes()).map(|k| k as u8);
-    let class_kind = class.map(|c| c.principal as u8).filter(|&k| k != PrincipalKind::System as u8);
+    let class = topo.row_class(row.as_bytes());
+    let named = topo.named_principal(row.as_bytes()).map(|k| k as u8);
     let inherited = || spawner.and_then(|p| azos_abi::ipc_msg::inherited_principal(label::principal_of(p)));
     // A class that declares `System` (the default) says nothing: the row is
     // then the spawner's. No row and no class, no principal.
-    let kind = declared.or(class_kind).or_else(inherited).or(class.map(|c| c.principal as u8));
+    let kind = named.or_else(inherited).or(class.map(|c| c.principal as u8));
     if let Some(kind) = kind {
         label::set_principal(tid, kind);
     }
+}
+
+/// The principal the row named `row` names, for an exec into it (`exec_grant::principal_check`); `None` too in a build that labels nobody.
+pub fn exec_principal(row: &str) -> Option<u8> {
+    if !azos_ipc::endpoint::label::ENABLED {
+        return None;
+    }
+    azos_topology::get()?.named_principal(row.as_bytes()).map(|k| k as u8)
 }
 
 /// The class name a task's raw discriminant stands for, for log lines.

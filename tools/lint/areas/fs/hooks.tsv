@@ -2,3 +2,4 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # Runtime hooks defined in files of this area (tools/lint/hooks_lint.py).
 crates/fs/src/vfs.rs	DELETE_GATE	-	trait-pending	FileSystem/BlockDev contract
+crates/fs/src/vfs.rs	NAME_GATE	-	trait-pending	FileSystem/BlockDev contract

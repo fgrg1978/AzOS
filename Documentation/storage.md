@@ -36,7 +36,8 @@ open-file table (one inode per open file); it holds no directory tree.
 
 `crates/fs/src/tmpfs.rs` is one fixed table of `TMPFS_MAX_FILES` entries (files
 and directories) per instance, with file data on the kernel heap. The bounds
-(Kconfig `TMPFS_MAX_FILES`, `TMPFS_MAX_KB`) apply to each instance:
+(Kconfig `TMPFS_MAX_FILES`, `TMPFS_MAX_KB`) apply to each instance, and
+`TMPFS_TOTAL_KB` to the data of all of them together:
 
 * A full entry table refuses the next create or `mkdir` with `NoSpace`;
   nothing is evicted for a slot.
@@ -47,8 +48,12 @@ and directories) per instance, with file data on the kernel heap. The bounds
   being written and never a file that is open (a descriptor follows its file),
   and is refused when none is left. One file cannot be larger than the bound
   on either.
+* A write that would pass `TMPFS_TOTAL_KB` meets the same rule: `/tmp` evicts
+  its own files, never one of `/`, and `/` refuses. The last eighth of the
+  total stays for `/`: a full `/tmp` never keeps it from writing. `statfs`
+  answers the room left under all of these bounds.
 * A name is at most 63 bytes (`NameTooLong`). A path inside the mount is
-  limited only by the VFS (`MAX_PATH`, 512 bytes with its NUL).
+  limited only by the VFS (`MAX_PATH`, 4096 bytes).
 
 A file is named to the VFS by its entry: the key holds the entry's slot and
 id, so it follows the file through a rename and names nothing once the file is
@@ -63,6 +68,13 @@ A directory is never the target of a rename, cannot move into itself, and is
 removed only by `rmdir` when empty. `open` and `unlink` refuse a directory
 (`IsDir`), as on FAT32; the shell's `rm` falls back to `rmdir`, and relibc and
 the Linux personality list a directory through `readdir` and never open it.
+
+A listing hands on as many entries as the reader has room for, in one pass over
+the directory, each with a cookie that continues after it. A cookie is a place
+that does not move (the 32-byte slot on FAT32, the record's byte on azvol, the
+slot in tmpfs), so an entry there throughout is listed once whatever is made or
+removed meanwhile. A cookie comes back from ring 3: a backend goes on from the
+first whole entry at or after it, ends, or refuses it.
 
 ## Block layer and queues
 
@@ -83,7 +95,7 @@ below are its synchronous helpers.
 |---------|-------|-------|
 | `Queued` | `blkdev::Queued`, over `crates/drivers/block/src/queue.rs` | Default backend: the device bound to the block request layer. Every method is a request for the caller's Domain that waits for its outcome. |
 | virtio-blk | `crates/drivers/virtio/src/virtio/blk.rs` | A hardware queue (`HwQueue`, `crates/drivers/api/src/block.rs`) the layer is bound to when no NVMe controller or AHCI disk was attached. |
-| NVMe | `crates/drivers/block/src/nvme.rs` | Cargo feature `nvme` (Kconfig `DRV_NVME`), a hardware queue too; bound first when a controller was attached before `blkdev::init`. |
+| NVMe | `crates/drivers/block/src/nvme.rs` | Cargo feature `nvme` (Kconfig `DRV_NVME`), a hardware queue too; bound first when a controller was attached before `blkdev::init`. One disk is bound: a controller that finds another disk bound (AHCI, or an NVMe controller up first) is refused (`AlreadyBound`) and left stopped, and the bound disk stays. |
 | AHCI | `crates/drivers/block/src/ahci.rs` | Cargo feature `ahci` (Kconfig `DRV_AHCI`), a hardware queue too: a SATA disk behind an AHCI 1.3 host (PCI class 01:06:01). Bound when no NVMe controller was attached first. READ/WRITE FPDMA QUEUED when the disk and the HBA have NCQ (READ/WRITE DMA EXT one at a time otherwise), through a PRDT over `AHCI_XFER_KB` of staging per slot; FUA where IDENTIFY word 84 has it, TRIM by DATA SET MANAGEMENT where word 169 has it; FLUSH CACHE EXT, or FLUSH CACHE on a disk with only the 28-bit command (a disk with a write cache and neither fails the flush, one without a cache answers `Unsupported`, an aborted flush is an I/O error). The HBA reaches only pages mapped through its function's DMA domain and is told their bus addresses; the domain is enabled before the port's FIS receiver starts. Completes by MSI, polled without a route. |
 | `Mmc` | `crates/drivers/block/src/mmc.rs`, `blkdev::Mmc` | SDHCI SD/eMMC controller driver (the SpacemiT K1, feature `k1`; QEMU's `sdhci-pci` under `mmc-pci`). Data moves by ADMA2 (one descriptor per bounce page, up to 128 sectors per command) and completes by the controller's interrupt through the `irq-thread`; until the line is routed it polls. |
 | `DwMshc` | `crates/drivers/block/src/dwmshc.rs`, `blkdev::DwMshc` | Synopsys DesignWare MSHC SD driver (the VisionFive 2's microSD socket, `starfive,jh7110-mmc`, feature `vf2`), bound from the device-tree node by the hardware bus (`dw-mshc`). Data moves by the controller's IDMAC over a chain of descriptors (one per bounce page, up to 128 sectors per command; the bounce pages and the chain sit below 4 GiB and are bracketed with the DMA domain's cache maintenance); multi-block transfers are closed with an explicit CMD12. The card is identified at 400 kHz, takes 4-bit mode and 25 MHz, then high speed (50 MHz) when CMD6 says it has it; its capacity is read from the CSD. Completion is by the controller's interrupt (the waiter lists itself in a `DeviceWait`, looks again, then sleeps for at most one slice); until the line is routed it polls. Not driven: the eMMC (`non-removable`), UHS modes, tuning. |
@@ -115,7 +127,7 @@ The class driver is in [drivers.md](drivers.md).
 | `read`, `write` | Run the real-time check, then the device. `read` first calls the read observer, so a write-back cache owner flushes dirty sectors in the range before the read. `read_would_wait` asks the observer's probe whether that flush has anything to write, for a caller that must not wait for the device (the io_ring submit). `write` calls the write observer afterwards, whether or not the write succeeded (a failed multi-sector write may have landed in part). |
 | `read_quiet`, `write_quiet` | The same without the observers. For the cache owner itself, and for the swap area. |
 | `read_raw`, `write_raw` | Straight to the backend: no fault injection, no real-time check, no observers. For the ring-3 block entry, which calls `note_external_read` / `note_external_write` itself. |
-| `submit_raw`, `wait_raw`, `raw_max_sectors` | The queued form of a raw transfer, for the io_ring block entries (Kconfig `IORING_ASYNC`): `submit_raw` puts a request in the request layer and returns at once, `wait_raw` runs the device and collects it. `raw_max_sectors` is `None` on a board whose disk is not behind the layer (SD/eMMC), where the entry falls back to `read_raw` / `write_raw`. |
+| `submit_raw`, `wait_raw`, `raw_max_sectors` | The queued form of a raw transfer, for the io_ring block entries (Kconfig `IORING_ASYNC`): `submit_raw` puts a request in the request layer, with the time in which the device must have started it (0: none), and returns at once, `wait_raw` runs the device and collects it. `raw_max_sectors` is `None` on a board whose disk is not behind the layer (SD/eMMC), where the entry falls back to `read_raw` / `write_raw`. |
 | `write_run`, `fua_commit` | The write-back cache owner's write with `PREFLUSH` and/or `FUA` (below); `fua_commit` says whether a commit may use FUA: Kconfig `BLK_FUA` on and a bound device with a native FUA. |
 | `flush` | `BlockDev::flush` after the real-time check. |
 | `set_read_observer`, `set_write_observer` | Install the single `fn(u64, u32)` observer of each kind (`write_observer.rs`). The FAT32 block cache registers both. |
@@ -213,11 +225,16 @@ waited for without it.
   split and several chunks go out together before the first wait. Completion
   is by MSI-X where a route exists: queue `q`'s vector is delivered to CPU
   `q` (each hart's IMSIC file on riscv64, which that hart enables when it
-  comes up; each CPU's local APIC on x86_64; aarch64's ITS maps one
-  collection, bound to the boot CPU, so every vector goes there), and the one reaper sleeps until any of them
-  wakes it, then drains every queue. A queue whose CPU is not running (never
-  started, or offline) raises no interrupt: its slots are taken last, and a
-  command on it is noticed by the reap that ends the reaper's 1 ms slice.
+  comes up; each CPU's local APIC on x86_64; on aarch64 each CPU's own ITS
+  collection, which it maps when it comes up), and the one reaper sleeps
+  until any of them wakes it, then drains every queue. The affinity is
+  managed (`azos_irq::managed`, `IRQ_MANAGED_VECTORS`): while CPU `q` is not
+  running, or is one of the topology's `[sched] isolcpus`, the vector lands
+  on another of the controller's CPUs, and it goes home when that CPU is
+  back. If none of them may take it, the vector is held masked in the MSI-X
+  table (a `msi-vector` record, why 5) and the queue is polled: its slots are
+  taken last, and a command on it is noticed by the reap that ends the
+  reaper's 1 ms slice. The admin queue's vector stays on the boot CPU.
   Without a route the waiter polls the completion queues' phase tags. A
   command that misses its deadline disables the controller (which stops the
   DMA of every queue), waits for `CSTS.RDY` to drop and brings it up again
@@ -229,7 +246,7 @@ waited for without it.
   Kconfig symbol and an IOMMU unit, the boot gives each controller's PCI
   function a translating domain of its own, and the controller reaches only
   the pages its driver mapped through it, by the bus addresses it is told
-  (`dma_pages::alloc_mapped`). With `DEVICE_FAIL_CLOSED` the function is
+  (`dma_pages::alloc_mapped`). The function is
   `Block` from `iommu_init` until the driver enables the domain
   (`DmaDomain::enable`), so no DMA passes untranslated during bring-up. NVMe
   maps its admin and I/O queues, every slot's bounce and PRP-list pages and
@@ -243,8 +260,7 @@ waited for without it.
   allocated, and a page the domain may still map after a refused map never
   goes back to the allocator. Without the symbol the function has no domain
   of its own: the controller is told physical addresses and the function is
-  unconfined (blocked with `DEVICE_FAIL_CLOSED`, in pass-through without it;
-  see `Documentation/drivers.md`). Without an IOMMU unit nothing translates
+  unconfined, so an IOMMU blocks it: Kconfig offers that only with `IOMMU_BYPASS` (see `Documentation/drivers.md`). Without an IOMMU unit nothing translates
   the controller's DMA.
 
 ### The request layer's scheduler (`BLK_IOSCHED`)
@@ -422,12 +438,13 @@ the file exactly this long, every block allocated, durable) and `swap_runs`
 (the device sectors under its first bytes), and the VFS's `vfs_swapfile_open`,
 `vfs_swapfile_resize` and `vfs_swapfile_runs`. FAT32 grows the file by
 writing zeros and shrinks it by cutting the chain in place
-(`fat32_trim_file`: new end of chain, then the entry's size, then the tail
-freed once both are durable); azvol writes zeroed blocks through the engine and
+(`fat32_trim_file`: the entry's size, then the new end of chain, then the tail
+freed, each durable before the one after it); azvol writes zeroed blocks through the engine and
 commits, so the blocks are fixed before anything is written to them directly.
 While it is the swap file, `vfs_open`, `vfs_unlink`, `vfs_truncate`,
 `vfs_replace_file` and `vfs_rename` answer `Busy` for it, and `vfs_rename` and
-`vfs_rmdir` for a directory above it.
+`vfs_rmdir` for a directory above it. An azvol volume also hands out its swap
+area as an object, by row name and with no path (see "Swap extents" below).
 
 Ring 3 reaches raw sectors only through the `Block` interface the kernel hosts
 on the endpoint `block.part.<n>` (`crates/core/devhost/src/block_host.rs`). The
@@ -458,6 +475,9 @@ Source: `crates/drivers/api/src/block.rs`,
 cache (`bcache.rs`) and is mounted through the `FileSystem` trait
 (`crates/fs/src/vfs.rs`). A FAT handle names a path, not a file, and may go stale: once
 the path is unlinked or replaced it names whatever file holds the path then.
+A directory that cannot be read to its end is an I/O error, not an empty one: a
+create, a rename or an `rmdir` that depends on it is refused, and a listing ends
+in the error.
 
 ### The journal
 
@@ -477,14 +497,30 @@ offset it concerns.
 |-----------|-----------|-------------------|
 | `JOURNAL_OP_WRITE_DIR` (3) | Creating a file | PENDING is discarded: nothing names the chain yet. |
 | `JOURNAL_OP_UNLINK` (4) | Removing a file's directory entry (any directory) | PENDING is discarded. |
-| `JOURNAL_OP_OVERWRITE` (5) | Overwriting a file: one record for new chain and old dirent | PENDING is replayed (dirent pointed at the new chain, old chain freed), after checking that the dirent it names currently shows the old or the new first cluster; otherwise discarded. |
-| `JOURNAL_OP_RENAME` (6) | Rename over an existing file | PENDING is replayed whole (`journal_replay_rename`); discarded if the dirents do not hold what it says. |
+| `JOURNAL_OP_OVERWRITE` (5) | Overwriting a file: one record for new chain and old dirent | PENDING is replayed (dirent pointed at the new chain) if it fits the volume, below; otherwise discarded. |
+| `JOURNAL_OP_RENAME` (6) | Rename over an existing file | PENDING is replayed whole (`replay_rename`) if it fits the volume and the source still has its name and chain, or is deleted already; otherwise discarded. |
 | 1 and 2 | Reserved, never written | Reserved numbers are never reassigned. |
 
 A COMMITTED entry is simply cleared. The journal sector comes off a volume that
 anyone with the medium can rewrite, so recovery never acts on a field it has
 not bounded: `dir_sector` must lie in the data region, and an unknown or
-discard-only operation is cleared without touching the FAT.
+discard-only operation is cleared without touching the FAT. A directory entry
+that cannot be read is not a mismatch: the record stays.
+
+Another system may have used, or repaired, the volume since the record was
+written, and knows nothing of it. So recovery (`fat32_replay.rs`) replays a record
+only onto a slot that still holds the 8.3 name the record keeps, over the old or
+the new first cluster, and only with a new chain that ends and has room for the
+size. While no name reaches that chain yet, the directory tree is walked first: a
+chain some file has by now is not given to a second one. If the walk cannot
+finish, an overwrite is discarded (the old file is whole) and a rename replayed
+(the file has no other name). Recovery frees nothing: the old chain may be another
+file's too. The check that follows every record finds out, and gives the chain
+back if nothing names it.
+
+Recovery never costs the volume. A record that cannot be read, replayed or
+cleared is kept, and the volume is served read-only for that mount (or refused,
+Kconfig `FS_CHECK_FAILED`); the next mount replays it.
 
 ### Write order
 
@@ -504,15 +540,44 @@ Create (`write_file_journaled`):
 
 Overwrite builds the entire new chain first (the old file is untouched), then
 runs a barrier, writes the `OVERWRITE` record, runs a barrier, repoints the
-dirent in place and frees the old chain, runs a third barrier, and then writes
-`COMMITTED` and clears. Unlink journals, marks the entry deleted, and frees the
-chain only after the unlink returns, so the dirent is gone from the medium
-before its clusters can be handed out again.
+dirent in place, runs a third barrier, writes `COMMITTED` and clears. The old
+chain is freed after one more barrier: no `PENDING` record may be left on the
+medium once other operations can change what it names. A
+truncating open and a rename over a file go the same way. Unlink journals,
+marks the entry deleted, and frees the chain only after the unlink returns, so
+the dirent is gone from the medium before its clusters can be handed out again.
 
 `journal_barrier` is `order_barrier`: a device flush, or in write-back mode an
 epoch boundary (below). It fails closed: anything but a confirmed flush fails
 the operation, including `FsError::Unsupported` (the fat32 layer's form of `FlushError::Unsupported`), because a device that
 cannot flush gives no ordering and the journal's guarantees would not hold.
+
+An operation that fails before it touches anything takes its record back. One
+that fails later (`journal_strand`) leaves the record and makes the volume
+read-only until the next mount, so no other operation writes over the record or
+over the chains it names. A rename that fails takes back the empty entry it made
+for itself in another directory.
+
+A device flush that fails with an I/O error does the same, in both modes: a
+device may drop the writes it had acknowledged, while the cache still shows them
+and a later flush passes. The volume is then as a power cut leaves it, so nothing
+more is written, `fsync` and `sync` keep failing, and the next mount replays and
+checks. One flush runs at a time, so none can pass after another one failed. A
+write to a file that was open then answers `ReadOnly`; no page of it is cached.
+
+Two errors are not that. A caller the block layer refuses (a real-time task,
+`VolDev::refused`) is refused before a flush or a record: its call fails and
+nothing else changes. And a write error is not a flush error
+(`BlockError::PreFlush` names the second, for a write that carries its flush): the
+sectors are sent again one by one, and stay queued while the device takes no write
+at all. A sector that fails while the device takes another one is bad. If it holds
+a file's bytes they are given up, the next `sync` or `fsync` of the volume answers
+`Io` once, the volume is not marked clean, and later writes go on. If it holds a
+FAT, a directory or the journal, the volume's writes end as after a failed flush.
+
+A truncate to a length writes the size, then the new end of the chain, then
+frees the tail, with a barrier between each: a cut leaves a tail past the size,
+never a size over a shorter chain.
 The other ordering barriers (a directory extension, `mkdir`, a truncate or a
 free made at once, and the first flush of `fat32_fsync`) let `Unsupported`
 pass: a device that cannot flush orders nothing, and an I/O error still fails
@@ -558,26 +623,33 @@ hard-error bit asks for the check as well. Mount does, in order:
    (Kconfig `FS_CHECK_FAILED`); leaked clusters and differing FAT copies are
    not damage. A read-only mount refuses every write (`write_sector_in`,
    `write_sector_direct`, the swap file's sector runs) and is never marked
-   dirty, so it stays unclean and the next mount checks it again. The kernel
+   dirty, so it stays unclean and the next mount checks it again. A journal record
+   recovery could not finish gives the same verdict. The kernel
    prints the counts and, for a failed check, a decision record
    (`device-admission`, bus 4, partition 0, why 5 read-only or 6 refused).
 4. Mark the volume **dirty for this mount, durably, before the first write**:
    `mark_volume_dirty` flushes the cache, writes the state straight to the
    device (`write_sector_direct`), and flushes again so the flag reaches the
-   medium ahead of every later write. That second flush's answer is not
-   checked: a device that cannot flush orders nothing, and one whose flush
-   fails refuses every later journal barrier, so the first structural write
-   of the mount fails.
+   medium ahead of every later write. A device that cannot flush orders
+   nothing; one whose flush fails is served read-only.
 
 `fat32_unmount` closes open files, syncs (writing the page cache's dirty pages
 back first), flushes once more if anything is dirty, and only if every step
-succeeded, no chain is still held for a deferred free, and the journal is idle
-does it clear the flag, as the last write, followed by a flush. Anything short
-of that (a cut, a crash, a halt that never gets there) leaves the volume dirty
-and the next mount runs the check. A medium that refuses the flag write
-(write-protected) still mounts, and the unmount then has nothing to clear.
+succeeded, no chain is still held for a deferred free, the journal is idle and
+nothing was lost (a chain that leaked, an entry that could not be written, lost
+clusters the check counted and left) does it clear the flag, as the last write,
+followed by a flush. Anything short of that (a cut, a crash, a halt that never
+gets there) leaves the volume dirty and the next mount runs the check. A medium that refuses the flag write
+(write-protected) still mounts, and the unmount then has nothing to clear; if
+something is lost later, the flag is written then.
 The clean mark also sets the hard-error bit again: the mount that marked the
 volume dirty passed its check.
+
+The unmount's answer tells the two losses apart. `FsError::Io`: something given
+to the volume may not be on the medium (a failed write-back or flush, an entry
+that could not be written). `FsError::LeftDirty`: everything is written, and the
+volume is left dirty for space that leaked or a record that waits. A USB stick's
+eject (`usbvol::eject`) passes them on as a failure and as `Ejected::Dirty`.
 
 The same walk runs by hand, counting only (`fat32_check`: nothing repaired or
 written, so it is safe beside the volume's users; a write in flight shows as a
@@ -638,7 +710,7 @@ and `write` go to the volume and not through the cache, so a mapping would not
 see them. A backend must also be `streaming()`.
 
 The cache is the one `mmap` maps (see [memory.md](memory.md#page-cache-as-a-paged-memobj)):
-one `MemKind::Paged` MemObj per aligned 64-page window of a file, filled and
+one `MemKind::Paged` MemObj per file (per window of `MM_MEMOBJ_MAX_PAGES` pages of a larger one), filled and
 written back through `FsPageBacking` (`crates/fs/src/pagecache.rs`), which
 wraps the filesystem's `read_at` and `write_at`. One `FsPageBacking` exists per
 filesystem (`backing_of`, at most 8 distinct), so a `write` and a store through a
@@ -652,7 +724,7 @@ With none installed every path falls back to the backend's own `read_at` and
 
 | Hook | Role |
 |------|------|
-| `read`, `write` | Serve bytes through the cache objects (`file_map::cache_read`, `cache_write`). `None` means "cannot serve now" and the caller uses the backend. |
+| `read`, `write` | Serve bytes through the cache objects (`file_map::cache_read_with`, `cache_write_with`), handing each run of a page to a copy of the caller's. `None` means "cannot serve now" and the caller uses the backend. |
 | `writeback` | Write every dirty page of one file back, mapped pages included. |
 | `flush_fs` | The same for every file of a filesystem. |
 | `drop` | Forget pages from a byte offset on, dirty ones too (the file changed or is gone); `key: None` is every file (unmount). |
@@ -660,16 +732,99 @@ With none installed every path falls back to the backend's own `read_at` and
 | `domain`, `domain_budget` | The calling task's Domain, and the dirty pages it may hold: `FS_WRITEBACK_WATERMARK_PCT` of its frame budget, or of the cache capacity when it has none. |
 | `now_ms`, `wake` | The `fs-wb` task's clock and waker. |
 
+**One copy.** A read or write from ring 3 copies between the file's memory (a cache
+page) and the program's own, with no kernel buffer between. The copy runs under the
+lock that keeps the page, so it never resolves a fault: at a program page that is
+not there it stops, the lock is released, the page is brought in
+(`CallerMem::resolve`) and the transfer goes on from that byte. A page taken away
+again three times in a row before a byte moves goes through a 4 KiB kernel buffer,
+which always makes progress, and so does a page that is itself the file page being
+read. tmpfs copies the same way from its own memory with no cache, and FAT32 takes a
+write that lengthens a file from the program. Both ask for the first bytes before
+they make room for them: no cluster is linked and no file is evicted for a write that
+gets none. An append goes through the kernel's buffer, so a step is one record and
+another writer's never lands inside it. What only fills or
+empties a buffer always goes through the kernel's (`FileSystem::read_with` and
+`write_with` answer `None`): a FAT32 read the cache does not serve (the device fills
+it), azvol (it opens and seals whole blocks), a file system served from ring 3 (its
+bytes cross in a shared region), and a write to a backend that is not `streaming()`,
+which rewrites the whole file at close.
+
+A FAT32 write gathers up to `FAT32_WRITE_RUN_KB`, hangs every cluster those bytes need
+on the file, and only then writes them. Neighbouring clusters are one run: their
+entries go out in one write of each FAT copy, as a chain that ends, and the link from
+the file's last cluster comes after it (a barrier in between when the two are in
+different FAT sectors). On a write-through volume neighbouring sectors are one device
+command. A power cut in the middle of a run leaves a run nobody names, which the check
+at the next mount gives back, or a sound chain longer than the size, which the file's
+next growth uses.
+
+**One writer at a time per file.** A write, an append, a cut, an unlink or a rename of a
+file on a device takes the file's turn (`vfs_writers.rs`): a write from the size it reads
+to the end of its backend write, whoever makes it (a call, a run or an io_ring entry).
+Turns go in the order they were asked for, a waiter lends its priority to the writer in
+turn, and nothing in a turn waits for a program's memory. An open file is asked for its
+name again once the turn has come: whoever had it before may have unlinked or renamed
+it, and the name is then another file's. Different files do not wait for
+each other, up to 16 of a device written at one instant. A FAT32 volume has turns of its
+own, so a stuck stick does not stop the boot volume; other devices share theirs. A
+read-only file system has none. A rename has the turns of both names, and one
+of a directory waits for every writer and keeps the rest out. Reads take no turn:
+one that is under way when its file is unlinked can still get bytes of a file made under
+that name meanwhile. RAM files are written under the descriptor table's lock instead.
+
+The write-back of cached pages, a mapping's included, takes no turn either, because a
+writer in turn waits for it. A FAT32 volume has a second turn for each raw write, cut,
+unlink and rename, so a file's clusters are not freed or moved while a page is written to
+them.
+
+That write-back never makes a file and never lengthens one. `FileSystem::write_inside` is
+the contract, and it has no default: the size and the write are one step inside the
+backend, which only it can make so. A server in ring 3 that gets a write operation gets
+this one as another. `page_write_contract` (tests/host/fs-tests) is the check each file
+system that takes writes passes.
+
+Kernel code writes files through the VFS, with one exception. The flight recorder writes
+its log through the volume's own handles (`fat32_write`), because the record must not need
+a mount in the VFS, or the leave of the task that happens to flush it. Those writes take
+the volume's turn and never the file's: a refused delete is recorded, and may be flushed,
+by a task that has some file's turn. The handle goes on from the size it knows, so the
+log has no other writer, and a cut or an unlink of it ends the handle. The crash log of a panic goes through the VFS and is skipped when a turn it needs
+is taken, since a panic waits for nobody.
+
+**A file whose name goes.** tmpfs and azvol know an open file by itself: it lives until
+its last close whatever happens to its name. FAT32 has nothing but the name. After an
+unlink, or when another file is renamed onto its name, an open FAT32 file is gone: reads,
+writes and new mappings answer `Stale`, its dirty pages are dropped, and a file made later
+under that name is never touched by it. After a rename, its own or of a directory above
+it, the open file and its mappings go on under the new name.
+
 Rules of the path (`vfs.rs`, "The page cache seam"):
 
-* **Writes inside the file dirty pages.** A write that reaches past the end of
-  the file does not go through the cache: a cached object clamps to the size it
-  was made with and never lengthens a file. The file's dirty pages are written
-  back first and the extension is a plain `write_at`, so it keeps the backend's
+* **Writes inside the file dirty pages.** The bytes of a write that lie past the
+  end of the file do not go through the cache: a cached object clamps to the size it
+  was made with and never lengthens a file. The ones before the end do, so no page
+  keeps old bytes. The file's dirty pages are then written
+  back and the extension is a plain `write_at`, so it keeps the backend's
   ordered path (data and chain, then the directory entry in a later epoch). An
   append therefore holds no dirty page and gets no write-behind. The cache is
   told the new length by the next call and re-attaches the file at it, keeping
-  every page except the one that held the old end.
+  every page except the one that held the old end. On a device the writers of a file take turns (including a write past its end,
+  truncate, unlink and rename). An open descriptor rechecks its key once its
+  turn comes.
+* **A FAT32 file whose name goes.** FAT32 knows a file by its name only. A write
+  never makes a file: after an unlink, or when another file is renamed onto the
+  name, a write through a descriptor fails with `Stale`. After a rename the
+  descriptors of the file and of files under a moved directory follow their
+  new names. The volume's raw write turn protects shared data sectors.
+* **A failed read is an error.** `read_at` answers fewer bytes than asked only
+  at the end of the file; a sector, a chain or a server that fails is `Err`,
+  whatever was copied before it. `FsPageBacking` checks a short page against the
+  file's size and refuses one that ends early, so a page that did not load has no
+  frame, is never dirty, and a fault on it is a fault. A `read` call that fails
+  after some of its steps answers the bytes it delivered, and the call that starts
+  at the bad place answers the error. Inside the kernel (page cache, exec, whole
+  files) any failure is the error of the whole read.
 * **Coherence.** Everything that reads or discards a file's bytes behind the
   cache settles it first: `fsync` and `sync` write back; unlink, truncate,
   rename, replace and `O_TRUNC` write back or drop; a content stamp of an image
@@ -740,7 +895,13 @@ Blocks are 4096 bytes and all fields are little-endian.
   of 127 extents, index nodes of 127 `{key, child, child_gen}`, depth up to
   three above the leaves). A node names its own block, its owner inode and its
   generation, so a misdirected or stale node is refused. A directory is a file
-  of name records (`dir.rs`), scanned linearly.
+  of name records (`dir.rs`), scanned linearly. Directory sizes are whole
+  blocks. At extent-tree load, directories, inode tables (including snapshots),
+  the snapshot table and the dead list must have contiguous file-block coverage
+  through their size. Sparse regular files remain supported. Block counts in
+  each extent list, each checked tree and the dead list are bounded by the data
+  area; inconsistent metadata returns `Error::Corrupt`. `mkazvol.py verify`
+  refuses the same images.
 
 ### Copy on write and the commit order
 
@@ -864,6 +1025,31 @@ tree is a wrapper device, `VerityDev`, between the engine and the partition.
   reserved blocks, free space) is checked only when something reads it, or by
   `mkazvol.py verify --verity-root`, which recomputes the whole tree.
 
+### Swap extents
+
+A served row hands out its swap area as an object, never through a path:
+`azvol_mount::swap_extents_open(row_name, sectors)` returns a `SwapExtents`
+for the row the topology named, `sectors` rounded up to whole blocks, every
+block allocated. `SwapExtents::runs` gives the blocks as device sectors,
+ascending and joined where adjacent (more runs than the caller has room for
+is `NoSpace`; a device that is not a plain window onto the medium is
+`Unsupported`). `SwapExtents::release`, and dropping the object, frees the
+blocks; the holder calls it once no write to them is in flight. The object is
+not `Clone` and has no public field.
+
+The engine holds the blocks in memory only (`Volume::swap_hold`). The
+free-space map counts them as used, but the stored bitmap and the superblock's
+`used_blocks` leave them out, so no commit records them: after a power cut the
+next mount finds them free, with no orphan list to replay. No tree names them,
+so nothing moves them by copy on write or checksums them, and `check` and the
+scrub neither read them nor report them as leaked; a held block that a tree
+names is a check problem. A discarded change group keeps them. While they are
+held, a second hold answers `Busy` (`Error::SwapHeld`) and so does
+`snapshot_create`, which takes no snapshot over blocks that raw writes
+change. The engine has no defrag, balance or shrink. A read-only row and a
+sealed one answer `Unsupported`: a raw block cannot carry its seal. The hold
+keeps the reserve that lets a full volume still delete.
+
 ### Mounting into the VFS
 
 Each `[volume.NAME]` row of the topology (`VolumeSpec`: `name`, `partition`, `mount`,
@@ -920,7 +1106,7 @@ Source: `crates/fs/src/azvol/mod.rs`, `crates/fs/src/azvol/layout.rs`,
 `crates/fs/src/azvol/group.rs`, `crates/fs/src/azvol/snap.rs`,
 `crates/fs/src/azvol/seal.rs`, `crates/fs/src/azvol/check.rs`,
 `crates/fs/src/azvol/mount.rs`, `crates/fs/src/azvol/dev.rs`,
-`crates/fs/src/azvol/verity.rs`,
+`crates/fs/src/azvol/verity.rs`, `crates/fs/src/azvol/swap.rs`,
 `crates/fs/src/probe.rs`, `kernel/src/boot/azvol.rs`, `crates/fs/src/azvol/key.rs`,
 `crates/core/topology/src/types.rs`, `tools/image/mkazvol.py`.
 
@@ -936,8 +1122,8 @@ two cannot leave that directory. (This is the property Linux calls
 A directory is a tree `Cap<File>` (`crates/core/caps/src/file_cap.rs`): the same
 capability kind as an open file, with a resource number at or above
 `TREE_RESOURCE_BASE` that indexes a table of interned absolute paths. A file
-descriptor's resource is always below `MAX_FDS`, and the two ranges
-cannot meet (checked at compile time); every place that turns a `Cap<File>`
+descriptor's resource (its number and the count of its opens, `objref::FILE`) is
+always below that base, and the two ranges cannot meet (checked at compile time); every place that turns a `Cap<File>`
 into a descriptor refuses a tree resource as the wrong kind of object.
 
 * **The only minter is the topology.** A `cap_seed` entry of kind `"node"`
@@ -980,7 +1166,7 @@ be two definitions of "beneath".
 * `..` pops the component before it and is refused when there is none, so `..`
   and `a/../..` escape and `a/../b` does not.
 * The result is the root plus the normalised components, and must fit
-  `MAX_PATH` (512) bytes, or the join is `JoinError::TooLong`. Every escape and
+  `MAX_PATH` (4096) bytes, or the join is `JoinError::TooLong`. Every escape and
   malformed input is `JoinError::Invalid`, without saying which.
 
 The join is lexical, which is exact here: the native namespace has no symlinks
@@ -990,25 +1176,29 @@ A volume served from ring 3 can hold symlinks, so for it the join is not enough.
 The `Dir` operations that take a name (`openat`, `statat`, `readdir`, `statfs`)
 carry a `floor`: how many leading components of the name are the directory the
 caller holds. The syscall layer passes that directory's root to the filesystem
-(`FileOps::open_at`, `stat_beneath`, `readdir_beneath`, `statfs_beneath`;
-`vfs_stat_beneath`, `vfs_readdir_beneath`, `vfs_statfs_beneath`), and
+(`FileOps::open_at`, `stat_beneath`, `list`, `statfs_beneath`;
+`vfs_stat_beneath`, `vfs_readdir_each`, `vfs_statfs_beneath`), and
 `EndpointFs` sends it as the floor, so a link never resolves above the directory
-the caller was granted: an open of a link that leads out of it is refused, and a
-listing shows a link that leaves it as the link itself. `EXT4D.ELF` also refuses a
-symlink among the components that make that directory itself (a grant made through
-a link is refused, not followed).
+the caller was granted. There is one resolution mode, for every floor including
+the volume's root: the floor is the root of every symlink (`openat2`'s
+RESOLVE_IN_ROOT). An absolute target starts again at the floor, a `..` at the
+floor stays there, and a file of the same name above the floor is never reached;
+a listing shows a link that names nothing at the floor as the link itself. A
+request name that climbs lexically above its floor is malformed and refused.
+`EXT4D.ELF` also refuses a symlink among the components that make that directory
+itself (a grant made through a link is refused, not followed).
 
 ### The calls
 
 | Layer | Item |
 |-------|------|
-| Invoke op | `NODE_OPENAT` (`sys_file_openat_typed`): `a0` is the directory capability, `a1` a NUL-terminated relative name, `a2` the flags. It checks `READ` on the directory, copies the name from user space, checks write authority if the flags change the tree, joins, opens, and mints a `Cap<File>` naming the descriptor in the caller's own table. Errors: `CapKind` for a handle that is not a directory, `CapPerms` when no held tree with `WRITE` covers the result. |
-| Seam | `FileOps::open_at(root, rel, flags)` in `crates/core/syscall/src/file_ops.rs` |
-| VFS | `vfs_open_at(table, root, rel, flags)` joins and opens the resolved path. `vfs_open(table, path, flags)` is `vfs_open_at(ROOT_DIR, ...)` for the kernel's own boot, recovery and spawn reads. |
+| Invoke op | `NODE_OPENAT` (`sys_file_openat_typed`): `a0` is the directory capability, `a1` a NUL-terminated relative name, `a2` the flags. It checks `READ` on the directory, copies the name from user space, joins it to the directory's path, checks write authority over the result if the flags change the tree, opens that same path, and mints a `Cap<File>` naming the descriptor in the caller's own table. Errors: `Invalid` for a name that leaves the directory, `NameTooLong`, `CapKind` for a handle that is not a directory, `CapPerms` when no held tree with `WRITE` covers the result. |
+| Seam | `FileOps::open_at(root, path, flags)`, `path` the joined one, in `crates/core/syscall/src/file_ops.rs` |
+| VFS | `vfs_open_beneath(table, root, path, flags)` opens a joined path and refuses one that is not beneath `root` (`azos_common::path::is_beneath`). `vfs_open_at(table, root, rel, flags)` joins a short name of the kernel's own first. `vfs_open(table, path, flags)` opens from `ROOT_DIR`, for the kernel's own boot, recovery and spawn reads. |
 | User library | `azos_libsys::fs::open_at(dir: CapRef<Dir>, rel, flags) -> Result<Cap<File>, FsError>` and `fs::root()` in `crates/core/libsys/src/fs.rs` |
 
 The kernel's own files (boot files, the crash log, an image to spawn) are opened
-from `ROOT_DIR`; ring 3 reaches the VFS only through `vfs_open_at` with its own
+from `ROOT_DIR`; ring 3 reaches the VFS only through `vfs_open_beneath` with its own
 `Cap<Dir>`. Kernel code that writes on a task's behalf, such as the crash dump
 for a faulting task, writes beneath that Domain's write tree
 (`crates/fs/src/crash_log.rs`).
@@ -1050,8 +1240,8 @@ volume read-only. The image is untrusted data, so the kernel never parses it:
 
 | Part | What it does | Where |
 |------|--------------|-------|
-| The parser | Superblock and group descriptors; inodes; files mapped by extents (depth at most 5) or the legacy block map (direct to triple indirect), holes and unwritten extents read as zeros; directories read linearly (an htree's index blocks hold no names); fast and slow symlinks, followed beneath the volume's root (`..` never climbs above it, at most 8 links); resolved beneath a directory (`Volume::resolve_beneath`), a `..` past it or an absolute target is `Error::Escape`, and so is a symlink among the components that make the directory itself (a grant is refused, not followed, through a link); 1, 2 and 4 KiB blocks, 128 to 1024-byte inodes; `64bit`; with `metadata_csum` the checksums of the superblock, every descriptor, every inode read, every extent block and every directory leaf. no_std, no alloc, no unsafe; every on-disk number is checked before it addresses anything and a damaged structure is a typed `Error::Corrupt` | `userspace/lib/ext4` |
-| The server | `EXT4D.ELF`: serves `Dir` to the kernel's capability on `endpoint.ext4` alone (badge `DIR_BADGE`; the volume's root) and `Node` (each open file a right derived with a badge of its own, its slot and an open sequence that starts at the server's incarnation, checked on every call, and lent to the opener; 32 slots, the oldest revoked when they run out, a slot whose revoke failed never reused). A block completion of an earlier entry is dropped. Every change is refused `READ_ONLY`. Reads its partition through the io_ring's block entries; caches metadata blocks (16 windows of 4 KiB), not file data | `userspace/services/ext4d` |
+| The parser | Superblock and group descriptors; inodes; files mapped by extents (depth at most 5) or the legacy block map (direct to triple indirect), holes and unwritten extents read as zeros; directories read linearly (an htree's index blocks hold no names); fast and slow symlinks, followed with a floor as their root (`Volume::resolve_at`; `Volume::resolve` is the volume's root as the floor): an absolute target starts again at the floor, `..` never climbs above it, at most 8 links; a symlink among the components that make the floor itself is `Error::Escape` (`Volume::resolve_plain`: a grant is refused, not followed, through a link); an inode's mode yields only its file type: owner, group and permission bits, set-id and sticky included, are foreign metadata the parser does not keep; 1, 2 and 4 KiB blocks, 128 to 1024-byte inodes; `64bit`; with `metadata_csum` the checksums of the superblock, every descriptor, every inode read, every extent block and every directory leaf. no_std, no alloc, no unsafe; every on-disk number is checked before it addresses anything and a damaged structure is a typed `Error::Corrupt` | `userspace/lib/ext4` |
+| The server | `EXT4D.ELF`: serves `Dir` to the kernel's capability on `endpoint.ext4` alone (badge `DIR_BADGE`; the volume's root) and `Node` (each open file a right derived with a badge of its own, its slot and an open sequence that starts at the server's incarnation, checked on every call, and lent to the opener; 32 slots, the oldest revoked when they run out, a slot whose revoke failed never reused). One block entry is in flight at a time: a read that gives up (`FS_EXT4_RING3_REPLY_MS`) leaves the ring's data window to its entry, and the next read waits for that entry's completion, inside its own wait, before it queues anything. Every change is refused `READ_ONLY`. Reads its partition through the io_ring's block entries; caches metadata blocks (16 windows of 4 KiB), not file data | `userspace/services/ext4d` |
 | The mount | `EndpointFs` behind the VFS: names go to the server and records and data come back in the region `MemObj fs.share`, which the kernel creates at boot and grants to the server's row alone; each answer is copied out before it is checked; a read shorter than asked that does not say the file ended is refused (`read_checked`) and reaches the client as an I/O error, never as the end of the file (`FileSystem::read_at_checked`), and the next read seeks again; a listed name that is empty, `.`, `..`, or holds `/` or NUL is refused here and in the parser; the opens the mount keeps are dropped when the server restarts (its endpoint's owner changes), and every capability an answer carries beyond the one an open lends is closed. The calls are made by the kernel task `ext4-call` with capabilities in its own table, so the client that reads the mount never holds one on the server; a client waits at most `FS_EXT4_RING3_REPLY_MS` | `crates/fs/src/endpoint.rs`, `kernel/src/boot/ext4.rs` |
 | The rows | A `[volume.NAME]` row with `format = "ext4"` (it must say `read_only = true` and carries no `aead` or `verity_root`); the built-in topology declares `[volume.ext4]` at `FS_EXT4_RING3_PARTITION` (default 2) and `FS_EXT4_RING3_MOUNT` (default `/ext4`). `EXT4D.ELF`'s row holds `READ` on that partition (`block.part.<n - 1>`), `endpoint.ext4` (`READ`, and `WRITE` with `transfer` to lend) and `fs.share`, nothing else; its seccomp profile lists the block ring, the calls and the region | `crates/core/topology/src/builder.rs`, `crates/core/caps/src/seccomp.rs` |
 

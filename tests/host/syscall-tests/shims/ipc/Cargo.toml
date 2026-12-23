@@ -7,6 +7,10 @@ publish = false
 description = "Host stand-in for azos_ipc, used only by tests/host/syscall-tests. NOT part of the kernel."
 
 [features]
+# Mirrors azos_caps's (the pulled-in cap_store.rs): the Linux fork copies its descriptors through it.
+default = ["personality-linux"]
+personality-linux = []
+personality-foreign = []
 # Kconfig DRIVER_SWAP, for the object table (`azos_mm`).
 driver-swap = ["azos_mm/driver-swap"]
 # Declared for the pulled `mmio_cap.rs`'s canary.
@@ -21,6 +25,12 @@ ioport-open-silent-canary = []
 line-grant-silent-canary = []
 # Host canary (tests/host/ipc-tests): a given-back MSI vector returns to the pool.
 msi-reissue-canary = []
+msi-dispatch-takes-sharer-canary = []
+intx-eject-by-owner-canary = []
+intx-eject-one-per-tick-canary = []
+intx-serve-by-function-canary = []
+intx-failed-bind-frees-place-canary = []
+intx-ack-ignores-owner-canary = []
 # Host canary (tests/host/ipc-tests): one slot may take every vector of the pool.
 msi-slot-unbounded-canary = []
 # Host canary (tests/host/ipc-tests): a slot's entry in the issued-vector table outlives its last vector.
@@ -33,6 +43,8 @@ msi-arrival-canary = []
 msi-bound-canary = []
 # Host canary (tests/host/ipc-tests): an exec into another row leaves the interrupt bindings.
 exec-keeps-binding-canary = []
+irq-binding-uncharged-canary = []
+irq-rebind-rekeys-early-canary = []
 # Host canary (tests/host/syscall-tests `mmio_map.rs`): a refused ring-3 map writes no decision record.
 dma-refusal-silent-canary = []
 # Declared for the pulled `dma_bind.rs`'s canary.
@@ -46,14 +58,18 @@ minted-pkg-write-canary = []
 scratch-reach-canary = []
 minted-tree-never-freed-canary = []
 minted-exit-kept-canary = []
+mint-share-ignored-canary = []
 stale-mask-canary = []
 subtree-root-warrant-canary = []
 # Pulled-in source declares it (cap_store.rs `cell_source`); the cfg is kernel-only.
 cap-table-cross-type-canary = []
 # Gate canary (ipc-tests `port`): SYS_CAP_CLOSE of the last READ handle raises no capability event (`cap_store::close`), so a port binding made through it stays.
 cap-close-no-event-canary = []
-# Pulled-in source declares it (cap_store.rs `grant_like`); only cap-tests uses it.
+cap-close-mapping-kept-canary = []
+# Pulled-in source declares them (cap_store.rs); only cap-tests uses them.
 fork-revoke-canary = []
+handle-mask-not-inherited-canary = []
+handle-mask-kept-canary = []
 # `crates/core/ipc/src/irq_bind.rs` gates its in-kernel-test hooks on
 # `any(test, feature = "ktest")`; declared so that cfg is a known one here.
 ktest = ["azos_irq/ktest"]
@@ -61,6 +77,8 @@ ktest = ["azos_irq/ktest"]
 # capability derived from a revoked one is not refused before the sweep frees
 # it. Never in a real build.
 revoke-chain-canary = []
+claim-from-live-canary = []
+claim-owner-first-canary = []
 # `inspect_region.rs`'s gate canary: every view region granted with the public
 # one. Declared so the cfg is known; the kernel's gate rows act on it.
 inspect-view-canary = []
@@ -74,6 +92,8 @@ ioring-regbuf-leak-canary = []
 port-recheck-canary = []
 # And for its `cfg(feature = "port-revoke-canary")`.
 port-revoke-canary = []
+# `port.rs`: a drained port owes no overflow event for the events its full queue dropped. Host suite only.
+port-overflow-silent-canary = []
 # And for its call-source and doorbell canaries.
 port-calls-canary = []
 ipc-delegate-dead-canary = []
@@ -81,6 +101,16 @@ call-link-drop-canary = []
 calls-any-binder-canary = []
 io-ring-exit-keeps-charge-canary = []
 port-doorbell-canary = []
+port-bound-post-fifo-canary = []
+port-ready-scan-canary = []
+port-timer-drift-canary = []
+ioring-timer-once-canary = []
+ioring-timer-gen-canary = []
+port-timer-cancel-skip-canary = []
+port-lend-forever-canary = []
+port-lend-unbounded-canary = []
+port-lend-ring-worker-canary = []
+port-lend-queue-shared-canary = []
 # Gate canary (ipc-tests `port`): a Domain's end is queued on the port's bounded queue, where a full one drops it, not kept in the binding's slot.
 domain-gone-queued-canary = []
 port-bell-leak-canary = []
@@ -96,6 +126,7 @@ port-bells-shared-canary = []
 memobj-move-keeps-map-canary = ["azos_mm/memobj-move-keeps-map-canary"]
 memobj-share-no-narrow-canary = ["azos_mm/memobj-share-no-narrow-canary"]
 memobj-charge-stays-canary = ["azos_mm/memobj-charge-stays-canary"]
+memobj-move-refusal-ignored-canary = ["azos_mm/memobj-move-refusal-ignored-canary"]
 memobj-protect-max-canary = ["azos_mm/memobj-protect-max-canary"]
 file-private-lease-ignored-canary = ["azos_mm/file-private-lease-ignored-canary"]
 file-lease-child-unshared-canary = ["azos_mm/file-lease-child-unshared-canary"]
@@ -131,13 +162,15 @@ forward-full-silent-canary = []
 forward-full-per-slot-canary = []
 file-lease-not-swept-canary = []
 file-lease-parent-lost-canary = []
-file-lease-bounded-cap-canary = []
 file-lease-reparent-eager-canary = []
 hooks-inflight-ignored-canary = []
 hooks-inflight-armed-late-canary = []
+file-lease-bounded-cap-canary = []
 cap-refusal-consumes-always-canary = []
 memobj-sweep-no-retain-canary = ["azos_mm/memobj-sweep-no-retain-canary"]
 memobj-sweep-every-domain-canary = ["azos_mm/memobj-sweep-every-domain-canary"]
+memobj-sweep-rights-ignored-canary = ["azos_mm/memobj-sweep-rights-ignored-canary"]
+memobj-sweep-max-write-kept-canary = ["azos_mm/memobj-sweep-max-write-kept-canary"]
 memobj-purge-held-canary = ["azos_mm/memobj-purge-held-canary"]
 memobj-purge-kernel-held-canary = ["azos_mm/memobj-purge-kernel-held-canary"]
 memobj-purge-locked-canary = ["azos_mm/memobj-purge-locked-canary"]
@@ -161,6 +194,8 @@ booking-wake-skipped-canary = ["azos_mm/booking-wake-skipped-canary"]
 clone-install-ignored-canary = ["azos_mm/clone-install-ignored-canary"]
 swap-exec-stale-canary = ["azos_mm/swap-exec-stale-canary"]
 swappable-volatile-canary = ["azos_mm/swappable-volatile-canary"]
+# Gate canary (syscall-tests mo_create_refusals): every reason a create or a MOVE is refused for reads as the allocator's (memobj.rs, refused).
+memobj-refusals-alike-canary = ["azos_mm/memobj-refusals-alike-canary"]
 swap-transit-ignored-canary = ["azos_mm/swap-transit-ignored-canary"]
 swap-put-back-lost-canary = ["azos_mm/swap-put-back-lost-canary"]
 swap-discharge-all-canary = ["azos_mm/swap-discharge-all-canary"]
@@ -187,6 +222,8 @@ quota-window-no-refill-canary = []
 quota-window-index-unmasked-canary = []
 quota-hosted-eager-canary = []
 quota-charge-at-resolve-canary = []
+# Canary of `label::carry` (endpoint.rs): `principal_survives_thread_exec` (ipc-tests) must go red.
+exec-principal-lost-canary = []
 quota-copy-no-debit-canary = []
 quota-idempotent-charged-canary = []
 move-lifts-depth-canary = []
@@ -196,21 +233,66 @@ stamped-move-canary = []
 ring-deadline-canary = []
 ioring-sqe-flags-unchecked-canary = []
 ioring-sqe-params-unchecked-canary = []
+ioring-admit-skipped-canary = []
 # Pulled in by #[path] from crates/core/caps/src/cap.rs.
 cap-close-no-gen-canary = []
 # Pulled in by #[path] from crates/core/ipc/src/io_ring.rs.
 ioring-unknown-op-invalid-canary = []
 # The pulled-in io_ring.rs's block gate (its canary runs in ipc-tests).
 ioring-block-gate-skipped-canary = []
+# The pulled-in io_ring's window (its canary runs in ipc-tests).
+ioring-window-double-copy-canary = []
+# Gate canaries (run in ipc-tests): the worker sweeps the rings by slot; it is lent nothing for a ring's owner.
+ioring-sweep-by-index-canary = []
+ioring-worker-unlent-canary = []
+# Gate canary (run in ipc-tests): the poller's and the registered buffers' opcodes are admitted whatever Kconfig says.
+ioring-options-ignored-canary = []
+# Gate canary (run in ipc-tests): a retired poller runs one pass and leaves what was published during it.
+ioring-retire-leaves-entry-canary = []
+ring-reserved-op-honoured-canary = []
+ioring-vacate-keeps-handoff-canary = []
 # Pulled in by #[path] from crates/core/caps/src/cap.rs.
 confirm-evaluated-canary = []
 # Pulled in by #[path] from crates/core/caps/src/cap.rs.
 sticky-badge-dropped-canary = []
+files-right-widened-canary = []
+# Host canary (syscall-tests `swap_ctl`): a minted `Cap<Swap>` may also be handed on.
+swap-grant-lendable-canary = []
+# Pulled in by #[path] from crates/core/caps/src/cap.rs.
+install-at-swept-canary = []
+# Pulled in by #[path] from crates/core/caps/src/cap.rs.
+fork-reserve-live-canary = []
 # Pulled in by #[path] from crates/core/ipc/src/endpoint.rs.
 endpoint-find-then-create-canary = []
+endpoint-device-gen-after-grant-canary = []
+create-rollback-epochless-canary = []
+# Gate canary (ipc-tests): a capability for a named endpoint is granted without checking, under the table lock, that the endpoint is still the one found.
+named-grant-unguarded-canary = []
+# Gate canary (ipc-tests): the claim rollback of a refused server grant names the endpoint by generation alone.
+serves-rollback-epochless-canary = []
+# Gate canary (ipc-tests): the admin inspect region is granted after the task view is checked in a hold of its own.
+inspect-admin-check-apart-canary = []
+# Gate canary (topology-tests): a mint refused with the table full is reported as a plain decline.
+seed-room-ignored-canary = []
 # Pulled in by #[path] from crates/core/caps/src/authority_policy.rs.
 console-authority-canary = []
+# Pulled in by #[path] from crates/core/caps/src/cap.rs.
+caveat-read-no-recheck-canary = []
+caveat-block-reused-canary = []
+quota-move-copies-canary = []
+escape-class-open-canary = []
+# Pulled in by #[path] from crates/core/caps/src/cap_store.rs.
+quota-charge-lockfree-canary = []
 console-unlisted-proceeds-canary = []
+# Pulled in by #[path] from crates/core/caps/src/cap_store.rs.
+io-resolve-quota-lockfree-canary = []
+# Pulled in by #[path] from crates/core/caps/src/cap_store.rs.
+sweep-mapped-deferred-canary = []
+# Pulled in by #[path] from crates/core/caps/src/cap_store.rs.
+file-move-no-release-canary = []
+file-move-no-reserve-canary = []
+file-push-unsolicited-canary = []
+reply-count-unchecked-canary = []
 
 [dependencies]
 azos_caps_ipc_api = { path = "../../../../../crates/core/caps-ipc-api" }

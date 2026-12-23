@@ -21,3 +21,8 @@ canary-rd-lpi-open = []
 canary-pool-unaligned = []
 canary-device-map-open = []
 canary-rd-vlpi-open = []
+# A change the SMMU has not taken reads as one that was not made.
+canary-dma-stale-refused = []
+
+[lints]
+workspace = true

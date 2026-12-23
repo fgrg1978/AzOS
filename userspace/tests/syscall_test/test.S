@@ -3,7 +3,7 @@
 # Syscall test — exercises multiple system calls from user-space.
 #
 # Tests:
-#   1. SYS_GETPID — returns current task TID
+#   1. SYS_GETPID — a foreign runtime's call: refused with Unsupported (-4)
 #   2. the console handle (SYS_CAP_INFO), then its WRITE op (SYS_INVOKE):
 #      write the banner
 #   3. SYS_MO_MAP — one anonymous read-write page, then a store and a load
@@ -14,7 +14,7 @@
 # Syscall ABI:
 #   a7 = syscall number
 #   a0..a5 = arguments
-#   jalr to the number's vDSO entry (VDSO_ENTRY_<NAME>), which traps
+#   jalr to the number's vDSO entry (the vDSO base in s11 plus VDSO_ENTRY_<NAME>), which traps
 #   a0 = return value
 #
 # The numbers are not restated here: the Makefile assembles this file with
@@ -27,29 +27,48 @@
 .global _azos_entry
 
 # console_write MSG, LEN: the console handle, then the WRITE op on it. Leaves
-# the bytes taken in a0; clobbers a1..a3 and a7.
+# the bytes taken in a0; clobbers a1..a5 and a7.
 .macro console_write msg, len
     li   a7, SYS_CAP_INFO
     li   a0, 0
     li   a1, 0               # CAP_INFO_LOOKUP
     li   a2, CONSOLE_TYPE
     li   a3, 0
+    li   a4, 0               # a register the call does not name is zero
+    li   a5, 0
     li   t1, VDSO_ENTRY_SYS_CAP_INFO
+    add  t1, t1, s11
     jalr t1
     li   a7, SYS_INVOKE
     li   a1, INVOKE_CONSOLE_WRITE
     la   a2, \msg
     li   a3, \len
     li   t1, VDSO_ENTRY_SYS_INVOKE
+    add  t1, t1, s11
     jalr t1
 .endm
 
 _azos_entry:
+    # --- the vDSO base: the startup block's (a1), the default without a block ---
+    li   s11, VDSO_BASE_DEFAULT
+    beqz a1, 9f
+    li   t1, STARTUP_VDSO_BASE
+    add  t1, t1, a1
+    ld   s11, 0(t1)
+9:
     # ── Test 1: SYS_GETPID ───────────────────────────────────────────
     li   a7, SYS_GETPID
+    li   a0, 0
+    li   a1, 0
+    li   a2, 0
+    li   a3, 0
+    li   a4, 0
+    li   a5, 0
     li   t1, VDSO_ENTRY_SYS_GETPID
+    add  t1, t1, s11
     jalr t1
-    mv   s0, a0              # save TID in s0
+    li   t0, -4
+    bne  a0, t0, fail
 
     # ── Test 2: SYS_WRITE (banner) ────────────────────────────────────
     console_write msg_banner, 30
@@ -64,7 +83,9 @@ _azos_entry:
     li   a2, 4096            # length
     li   a3, 3               # PROT_READ | PROT_WRITE
     li   a4, 0
+    li   a5, 0
     li   t1, VDSO_ENTRY_SYS_MO_MAP
+    add  t1, t1, s11
     jalr t1
     mv   s1, a0              # the page's address in s1
     blez s1, fail            # an address, not -1
@@ -82,6 +103,7 @@ _azos_entry:
     li   a7, SYS_EXIT
     li   a0, 0               # exit code 0 = success
     li   t1, VDSO_ENTRY_SYS_EXIT
+    add  t1, t1, s11
     jalr t1
     j    spin                # should not reach here
 
@@ -93,6 +115,7 @@ fail:
     li   a7, SYS_EXIT
     li   a0, 1               # exit code 1 = failure
     li   t1, VDSO_ENTRY_SYS_EXIT
+    add  t1, t1, s11
     jalr t1
 
 spin:

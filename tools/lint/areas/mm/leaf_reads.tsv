@@ -1,0 +1,90 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Functions that walk a leaf table outside a read section (tools/lint/leaf_reads_lint.py): path, function, raw walks, why nothing frees the table, a line.
+crates/core/mm/src/cow.rs	break_in_place	1	section	called by cow_break_once through uaccess::walking
+crates/core/mm/src/cow.rs	fork_cow_l2	7	hold	the parent is held by pager::fork_begin from before the walk; the child runs nowhere
+crates/core/mm/src/cow.rs	fork_share_range	2	hold	the parent is held by pager::fork_begin from before the walk; the child runs nowhere
+crates/core/mm/src/image_frames.rs	user_leaf	1	private	the root the loader is building
+crates/core/mm/src/kstack.rs	init	1	kernel	kernel stacks
+crates/core/mm/src/kstack.rs	unmap_pages	1	kernel	kernel stacks
+crates/core/mm/src/pager_fault.rs	walk_installing	1	caller	the installs look the entry up again under the lock (leaf0_again, map_empty_run)
+crates/core/mm/src/pager_ops.rs	clone_objects	1	private	the fork child
+crates/core/mm/src/pager_ops.rs	leaf_tables	2	hold	the parent is held for the fork; the child runs nowhere
+crates/core/mm/src/pager_reclaim.rs	age_objects	1	record	runs under MEMOBJS on the holders of a shared object, whose record keeps the block from being anonymous
+crates/core/mm/src/pager_reclaim.rs	leaf_of	1	lock	taken by the caller or by the function itself
+crates/core/mm/src/pager_reclaim.rs	look_window	2	lock	taken by the caller or by the function itself
+crates/core/mm/src/pager_reclaim.rs	take_out_locked	2	lock	taken by the caller or by the function itself
+crates/core/mm/src/text_poke.rs	alias_mapped	1	kernel	kernel text and its alias
+crates/core/mm/src/text_poke.rs	init	1	kernel	kernel text and its alias
+crates/core/mm/src/text_poke.rs	text_is_rx	2	kernel	kernel text and its alias
+crates/core/mm/src/text_poke.rs	write_bytes	1	kernel	kernel text and its alias
+crates/core/mm/src/text_poke.rs	write_impl	2	kernel	kernel text and its alias
+crates/core/mm/src/vmm.rs	l2_table_alloc_upper	1	upper	levels above 2
+crates/core/mm/src/vmm.rs	l2_table_upper	1	upper	levels above 2
+crates/core/mm/src/vmm.rs	leaf_table_present	1	caller	host suites only: is the table hooked, no entry read
+crates/core/mm/src/vmm.rs	user_l2_upper	1	upper	levels above 2
+crates/core/mm/src/vmm.rs	user_may_modify	1	kernel	the kernel translation of the same address
+crates/core/mm/src/vmm_boot.rs	engage_pt_protection	2	kernel	boot-time change or check of the kernel table
+crates/core/mm/src/vmm_boot.rs	for_each_leaf_outside_image	1	kernel	boot-time change or check of the kernel table
+crates/core/mm/src/vmm_boot.rs	guard_range	1	kernel	boot-time change or check of the kernel table
+crates/core/mm/src/vmm_boot.rs	map_framebuffer	1	kernel	boot-time change or check of the kernel table
+crates/core/mm/src/vmm_boot.rs	mmio_page_collision	1	private	asked of an image before it runs
+crates/core/mm/src/vmm_boot.rs	pool_leaf	1	kernel	boot-time change or check of the kernel table
+crates/core/mm/src/vmm_boot.rs	rehome_pool_leaf_tables	1	kernel	boot-time change or check of the kernel table
+crates/core/mm/src/vmm_boot.rs	remap_range	1	kernel	boot-time change or check of the kernel table
+crates/core/mm/src/vmm_boot.rs	split_mega_range	1	kernel	boot-time change or check of the kernel table
+crates/core/mm/src/vmm_boot.rs	verify_guarded	1	kernel	boot-time change or check of the kernel table
+crates/core/mm/src/vmm_boot.rs	verify_pt_pool	1	kernel	boot-time change or check of the kernel table
+crates/core/mm/src/vmm_boot.rs	verify_ranges	1	kernel	boot-time change or check of the kernel table
+crates/core/mm/src/vmm_fault.rs	heap_floor	1	kernel	the kernel table
+crates/core/mm/src/vmm_fault.rs	kernel_collision_l2	4	private	asked of an image or a fork child before it runs
+crates/core/mm/src/vmm_fault.rs	kernel_collision_upper	1	upper	levels above 1 of both tables
+crates/core/mm/src/vmm_fault.rs	kernel_leaves_mismatch	1	kernel	the kernel table
+crates/core/mm/src/vmm_fault.rs	merge_kernel_l2	2	upper	the kernel level-2 and level-1 tables; the leaf table of the root is walked in a section
+crates/core/mm/src/vmm_fault.rs	merge_kernel_upper	1	upper	levels above 1 of both tables
+crates/core/mm/src/vmm_fault.rs	va_is_kernel_mapped	1	kernel	the kernel table
+crates/core/mm/src/vmm_kmod.rs	kmod_set_exec	1	kernel	the module window
+crates/core/mm/src/vmm_kmod.rs	leaf0	1	kernel	the module window
+crates/core/mm/src/vmm_user.rs	change_user_write	1	hold	sys_mprotect pauses the space; a shared object is under MEMOBJS, a loader and a fork child on a root nobody runs
+crates/core/mm/src/vmm_user.rs	commit	1	hold	ExecFreeze holds pager::reclaim_pause from the first look to the commit
+crates/core/mm/src/vmm_user.rs	demote_all_user_megas	2	upper	splits level-1 leaves
+crates/core/mm/src/vmm_user.rs	destroy_user_pagetable	4	private	no CPU is on the root: root_holders
+crates/core/mm/src/vmm_user.rs	freeze_user_range	2	hold	ExecFreeze holds pager::reclaim_pause from the first look to the commit
+crates/core/mm/src/vmm_user.rs	harvest_user_dirty	1	record	the dirty hook of a shared object, under MEMOBJS
+crates/core/mm/src/vmm_user.rs	promote_user_block	1	lock	every caller takes the lock of the space for the promotion
+crates/core/mm/src/vmm_user.rs	split_user_mega	1	private	the new table, before it is hooked
+crates/core/mm/src/vmm_user.rs	take_leaf0	1	record	munmap cuts the records first and holds mm_lock; the take hook runs under MEMOBJS
+crates/core/mm/src/vmm_user.rs	unhook_blank_table	1	hold	the fork holds the parent, and it alone unhooks a blank table
+crates/core/mm/src/vmm_user.rs	user_l0_leaf	1	caller	the freeze and its commit
+crates/core/mm/src/vmm_user.rs	user_runs	1	upper	the level-2 table; the leaf tables are scanned in a section
+crates/core/mm/src/vmm_walk.rs	add_user_leaf_perms	1	private	the loader of an image
+crates/core/mm/src/vmm_walk.rs	break_contig_run	2	caller	splits the run the caller found
+crates/core/mm/src/vmm_walk.rs	for_each_leaf_in	1	private	a fork child
+crates/core/mm/src/vmm_walk.rs	leaf	1	caller	the kernel table, or a user root under the lock or private
+crates/core/mm/src/vmm_walk.rs	leaf0_again	1	lock	the function that finds the entry again
+crates/core/mm/src/vmm_walk.rs	leaf_level	1	caller	the kernel table, or a user root under the lock or private
+crates/core/mm/src/vmm_walk.rs	look	4	section	the walk of every section
+crates/core/mm/src/vmm_walk.rs	map_contig_run	1	record	mm_lock is held and the range has no anonymous record yet
+crates/core/mm/src/vmm_walk.rs	map_empty_run	1	lock	the fault install and the reclaimer hold it
+crates/core/mm/src/vmm_walk.rs	map_user_mega_range	1	record	mm_lock is held and the range has no anonymous record yet
+crates/core/mm/src/vmm_walk.rs	map_with	2	record	mm_lock is held and the range has no anonymous record yet
+crates/core/mm/src/vmm_walk.rs	split_contig_deferred	1	lock	the fault install and the reclaimer hold it
+crates/core/mm/src/vmm_walk.rs	table_frames_at	1	upper	counts the leaf tables and reads none
+crates/core/mm/src/vmm_walk.rs	translate	4	kernel	a running space is asked through user_frame or translate_user
+crates/core/mm/src/vmm_walk.rs	unmap_inner	2	record	the kernel table, a fork child, or pages mapped by the same call under mm_lock
+crates/core/mm/src/vmm_walk.rs	user_leaf_nowait	1	section	the walk of every section
+crates/core/mm/src/vmm_walk.rs	walk	1	caller	reads the words above the leaf table and answers the entry
+crates/core/mm/src/vmm_walk.rs	walk_charged	1	caller	reads the words above the leaf table and answers the entry
+crates/core/mm/src/vmm_walk.rs	walk_level	4	caller	reads the words above the leaf table and answers the entry
+crates/core/sched/src/linux_vdso.rs	with_vdso	1	private	the image being started
+crates/core/sched/src/process.rs	map_vdso	2	private	the image being started
+crates/core/sched/src/process.rs	report_locked_arena	1	private	the image being started
+crates/core/sched/src/scheduler/mod.rs	stack_guard_readback	1	kernel	the guard page of a kernel stack
+crates/core/sched/src/sysimage.rs	map_into	1	private	the image being started
+kernel/src/boot/early.rs	mapped_pages	1	kernel	boot checks
+kernel/src/boot/early.rs	mm_image_data_alias_unmapped	1	kernel	boot checks
+kernel/src/entry/aarch64/boot_hooks.rs	verify_guards	1	kernel	boot checks
+kernel/src/entry/aarch64/ext/hyp_monitor.rs	pt_probe	2	kernel	a probe page of the kernel table
+kernel/src/entry/x86_64/boot_hooks.rs	unmap_direct_map_holes	1	kernel	boot checks
+kernel/src/entry/x86_64/boot_hooks.rs	verify_guards	1	kernel	boot checks
+kernel/src/entry/x86_64/boot_hooks.rs	x86_low_half_maps_no_ram	2	private	a root made for the check

@@ -56,9 +56,25 @@ fn now_ns() -> u64 {
 
 #[repr(C, align(16))]
 struct Stack([u8; 8192]);
-static mut PM_STACK: Stack = Stack([0; 8192]);
+static mut CLOCK_STACK: Stack = Stack([0; 8192]);
 
-extern "C" fn pm_thread(_: u64, _: u64, _: u64) -> ! {
+/// Longest sleep of the idle clock with nothing timed.
+const IDLE_PARK_MS: u64 = 1_000;
+
+/// Sleep until the idle clock or a wakelock is due, at most the park.
+extern "C" fn clock_thread(_: u64, _: u64, _: u64) -> ! {
+    loop {
+        let ms = with(|st| {
+            st.pm.tick(&mut st.gate, now_ns());
+            st.pm.next_deadline_ns().map_or(IDLE_PARK_MS, |d| d.saturating_sub(now_ns()).div_ceil(1_000_000).clamp(1, IDLE_PARK_MS))
+        });
+        sys::sleep(ms);
+    }
+}
+
+/// Serve `DevicePower`. Only the thread the program started as may: the kernel stamps the row's endpoint with it and
+/// delivers the calls to no other.
+fn serve() -> ! {
     loop {
         let mut req = MsgDesc::default();
         let Ok(Some(call)) = sys::ipc::accept_msg(&mut req) else {
@@ -76,31 +92,21 @@ extern "C" fn pm_thread(_: u64, _: u64, _: u64) -> ! {
             };
             let _ = sys::dev::power::DevicePowerIdl::dispatch(&mut srv, &req, &mut rep);
         });
-        let _ = sys::ipc::reply_msg(call, &rep);
+        let _ = sys::ipc::reply_msg(call, &mut rep);
     }
 }
-
-/// Longest sleep of the idle clock with nothing timed.
-const IDLE_PARK_MS: u64 = 1_000;
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     let quota = sys::dev::power::runtime::Quota::new(azos_limits::DEVICE_WAKELOCKS as u32, azos_limits::DEVICE_WAKELOCK_TTL_MAX_MS as u32);
     *SHARED.lock() = Some(State { pm: Pm::new(quota, now_ns()), gate: Gate { gated: false } });
-    // The stack is the endpoint thread's alone, and its top is 16-aligned.
-    let top = core::ptr::addr_of_mut!(PM_STACK) as usize + core::mem::size_of::<Stack>();
-    if sys::thread::create(pm_thread, top, 0, core::ptr::null_mut()).is_err() {
-        sys::println(b"[gpio_drv] no thread for DevicePower; the driver never autosuspends");
+    // The stack is the clock thread's alone, and its top is 16-aligned.
+    let top = core::ptr::addr_of_mut!(CLOCK_STACK) as usize + core::mem::size_of::<Stack>();
+    if sys::thread::create(clock_thread, top, 0, core::ptr::null_mut()).is_err() {
+        sys::println(b"[gpio_drv] no thread for the idle clock; the driver never autosuspends");
     }
     sys::println(b"[gpio_drv] serving DevicePower");
-    loop {
-        // Sleep until the idle clock or a wakelock is due, at most the park.
-        let ms = with(|st| {
-            st.pm.tick(&mut st.gate, now_ns());
-            st.pm.next_deadline_ns().map_or(IDLE_PARK_MS, |d| d.saturating_sub(now_ns()).div_ceil(1_000_000).clamp(1, IDLE_PARK_MS))
-        });
-        sys::sleep(ms);
-    }
+    serve()
 }
 
 #[panic_handler]

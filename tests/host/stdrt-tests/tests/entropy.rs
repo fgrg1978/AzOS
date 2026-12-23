@@ -3,6 +3,7 @@
 //! The std build cannot use the IDL proc macro. The generated Entropy
 //! dispatcher checks the handwritten client's wire format.
 
+use azos_abi::error::Status;
 use azos_devif::entropy::{Entropy, EntropyIdl, DRAW_WORDS};
 use azos_devif::outcome::{Out, NOT_READY, NO_SERVER, OK};
 use azos_idl::MsgDesc;
@@ -32,13 +33,13 @@ impl Entropy for Pool {
     }
 }
 
-fn through(pool: &mut Pool) -> impl FnMut(&mut MsgDesc) -> isize + '_ {
+fn through(pool: &mut Pool) -> impl FnMut(&mut MsgDesc) -> Result<(), Status> + '_ {
     move |m: &mut MsgDesc| {
         let req = *m;
         let mut reply = MsgDesc::default();
         EntropyIdl::dispatch(pool, &req, &mut reply).unwrap();
         *m = reply;
-        0
+        Ok(())
     }
 }
 
@@ -79,7 +80,7 @@ fn an_unseeded_pool_is_refused() {
 #[test]
 fn a_failed_call_is_refused() {
     let mut buf = [0u8; 8];
-    assert_eq!(azos_stdrt::entropy::fill(&mut |_m: &mut MsgDesc| -1, &mut buf), Err(NO_SERVER));
+    assert_eq!(azos_stdrt::entropy::fill(&mut |_m: &mut MsgDesc| Err(Status::Refused), &mut buf), Err(NO_SERVER));
 }
 
 #[test]
@@ -87,7 +88,7 @@ fn a_bad_status_is_refused() {
     let mut buf = [0u8; 8];
     let mut bad = |m: &mut MsgDesc| {
         m.words[0] = 2;
-        0
+        Ok(())
     };
     assert_eq!(azos_stdrt::entropy::fill(&mut bad, &mut buf), Err(NO_SERVER));
 }
@@ -98,7 +99,7 @@ fn short_read_installs_no_key() {
     let mut truncated = |m: &mut MsgDesc| {
         m.words = [0; azos_abi::ipc_msg::MSG_WORDS_MAX];
         m.n_words = 2;
-        0
+        Ok(())
     };
     assert_eq!(azos_stdrt::entropy::fill(&mut truncated, &mut buf), Err(NO_SERVER));
     assert_eq!(buf, [0xaa; azos_crng::KEY_BYTES]);

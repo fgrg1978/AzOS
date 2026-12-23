@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Builtins, then applets, then `PATH`.
+//! Builtins, then applets, then images in the shell’s search directory.
 //! The child's profile and topology are taken from the image bytes.
 
 /// Longest absolute path the shell builds.
@@ -9,12 +9,12 @@ pub const PATH_MAX: usize = 128;
 pub const TOOLBOX: &[u8] = b"/fat/TOOLBOX.ELF";
 /// Basic utilities image (`azos_coreutils`).
 pub const COREUTIL: &[u8] = b"/fat/COREUTIL.ELF";
-/// The search path when `PATH` is unset.
-pub const DEFAULT_PATH: &[u8] = b"/fat";
+/// Image search directory of the native shell.
+pub const IMAGE_DIR: &[u8] = b"/fat";
 
 /// Names `TOOLBOX.ELF` dispatches from `argv[0]`. Core utilities come from `COREUTIL.ELF`.
 pub const APPLETS: &[&[u8]] = &[
-    b"args", b"beep", b"cat", b"echo", b"false", b"fsck", b"host", b"input", b"inspect", b"log", b"ls", b"ntp", b"ps", b"sleep", b"spin", b"true", b"vm", b"wc", b"window",
+    b"args", b"beep", b"cat", b"clock", b"echo", b"false", b"fsck", b"host", b"input", b"inspect", b"log", b"ls", b"ntp", b"ps", b"sleep", b"spin", b"swapoff", b"swapon", b"true", b"vm", b"wc", b"window",
     b"yes",
 ];
 
@@ -37,7 +37,7 @@ pub fn is_applet(name: &[u8]) -> bool {
 /// Why a name or path did not resolve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PathError {
-    /// No file of that name in any `PATH` directory.
+    /// No file of that name in any image search directory.
     NotFound,
     /// More than 8 characters before `.ELF`. FAT names are 8.3.
     NameTooLong,
@@ -125,12 +125,12 @@ pub fn join(cwd: &[u8], path: &[u8], out: &mut [u8; PATH_MAX]) -> Result<usize, 
     Ok(n)
 }
 
-/// A name containing `/` is joined to `cwd`. A bare name is tried as `<dir>/<NAME>.ELF`, in colon-separated `PATH` order.
+/// A name containing `/` is joined to `cwd`. A bare name is tried as `<dir>/<NAME>.ELF`, in the explicitly supplied search directories.
 /// The caller resolves builtins and applets before this.
 pub fn resolve(
     name: &[u8],
     cwd: &[u8],
-    path_var: &[u8],
+    search_dirs: &[u8],
     exists: &mut dyn FnMut(&[u8]) -> bool,
     out: &mut [u8; PATH_MAX],
 ) -> Result<usize, PathError> {
@@ -140,7 +140,7 @@ pub fn resolve(
     }
     let mut file = [0u8; 12];
     let flen = elf_name(name, &mut file)?;
-    for dir in path_var.split(|&b| b == b':') {
+    for dir in search_dirs.split(|&b| b == b':') {
         if dir.is_empty() {
             continue;
         }

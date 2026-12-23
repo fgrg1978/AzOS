@@ -178,7 +178,8 @@ impl<D: BlockDev> Core<D> {
                 exts.push(Extent::decode(&d.root[i * ENTRY_SIZE..]));
             }
         } else {
-            let mut budget = self.geo.block_count;
+            // Every node and every extent holds at least one data block of its own.
+            let mut budget = self.geo.block_count - self.geo.data_start;
             for i in 0..d.count as usize {
                 let ie = IndexEnt::decode(&d.root[i * ENTRY_SIZE..]);
                 self.read_subtree(ie, d.level - 1, owner, &mut exts, &mut nodes, &mut budget)?;
@@ -186,6 +187,25 @@ impl<D: BlockDev> Core<D> {
         }
         // A committed tree never carries the open transaction's generation.
         extent::validate(&exts, &self.geo, self.gen)?;
+        let end = exts.last().map_or(0, |e| e.file_end());
+        if d.size > MAX_FILE_BYTES || end.checked_mul(BS).map_or(true, |b| b > MAX_FILE_BYTES) {
+            return Err(Error::Corrupt("file too large"));
+        }
+        if matches!(d.kind, Kind::Dir | Kind::Table) {
+            if d.kind == Kind::Dir && d.size % BS != 0 {
+                return Err(Error::Corrupt("directory size"));
+            }
+            let mut backed = 0;
+            for e in &exts {
+                if e.file_blk != backed {
+                    return Err(Error::Corrupt("metadata file hole"));
+                }
+                backed = e.file_end();
+            }
+            if backed != d.size.div_ceil(BS) {
+                return Err(Error::Corrupt("metadata file length"));
+            }
+        }
         Ok((exts, nodes))
     }
 
@@ -198,10 +218,7 @@ impl<D: BlockDev> Core<D> {
         nodes: &mut Vec<(u64, u64)>,
         budget: &mut u64,
     ) -> Result<(), Error> {
-        if *budget == 0 {
-            return Err(Error::Corrupt("extent tree larger than the volume"));
-        }
-        *budget -= 1;
+        *budget = budget.checked_sub(1).ok_or(Error::Corrupt("extent tree larger than the volume"))?;
         let mut buf = vec![0u8; BLOCK_SIZE];
         self.read_run(ie.child, &mut buf)?;
         let h = NodeHdr::decode(&buf)?;
@@ -216,6 +233,9 @@ impl<D: BlockDev> Core<D> {
             return Err(Error::Corrupt("tree node header"));
         }
         nodes.push((ie.child, h.gen));
+        if level == 0 {
+            *budget = budget.checked_sub(h.count as u64).ok_or(Error::Corrupt("extent tree larger than the volume"))?;
+        }
         for i in 0..h.count as usize {
             let ent = &buf[NODE_HDR + i * ENTRY_SIZE..NODE_HDR + (i + 1) * ENTRY_SIZE];
             if level == 0 {

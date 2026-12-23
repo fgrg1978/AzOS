@@ -105,7 +105,7 @@ azos_ktest::ktest_late! {
         // DL only once RT was refused: a canary boot must not leave the
         // runner holding a reservation.
         let dl = if rt < 0 {
-            azos_syscall::schedctl::sys_schedctl(0, SCHEDCTL_CLASS_DL, 1, 1_000, 10_000, 0)
+            azos_syscall::schedctl::sys_schedctl(0, SCHEDCTL_CLASS_DL, 1, 1_000_000, 10_000_000, 0)
         } else {
             -1
         };
@@ -257,11 +257,11 @@ azos_ktest::ktest_late! {
                 if seen == e { self.0 = n; }
                 Ok(seen)
             }
-            fn owner_task(&self, tid: u32) -> Option<u32> {
-                azos_sched::scheduler::live_idx_for_tid(tid).map(|i| i as u32)
+            fn owner_task(&self, name: PiName) -> Option<u32> {
+                azos_sched::scheduler::live_idx_for_tid(name.raw()).map(|i| i as u32)
             }
-            fn name_of(&self, t: u32) -> Option<u32> {
-                azos_sched::scheduler::tid_for_idx(t as usize)
+            fn name_of(&self, t: u32) -> Option<PiName> {
+                azos_sched::scheduler::tid_for_idx(t as usize).and_then(PiName::new)
             }
         }
         let tid = azos_sched::scheduler::current_task_tid();

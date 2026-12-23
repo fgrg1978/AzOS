@@ -90,9 +90,9 @@ fn placement_keys_are_per_row_and_round_trip() {
     use azos_topology::Binding;
     let mut topo = Topology::empty();
     parse_caps(b"format = 1\n[task.A.ELF]\nplace = \"kernel\"\nstateless = true\ncall_budget_us = 250\ncaps = []\n[task.B.ELF]\ncaps = []\n[task.C.ELF]\nstateless = true # last row\n", &mut topo).unwrap();
-    assert_eq!(topo.tasks()[0].place, PlaceSpec { host: Host::Kernel, stateless: true, call_budget_us: 250, donate_budget_us: 0 });
+    assert_eq!(topo.tasks()[0].place, PlaceSpec { host: Host::Kernel, stateless: true, call_budget_us: 250 });
     assert_eq!(topo.tasks()[1].place, PlaceSpec::DEFAULT, "B inherited A's placement");
-    assert_eq!(topo.row_place(b"C.ELF"), Some(PlaceSpec { host: Host::Ring3, stateless: true, call_budget_us: 0, donate_budget_us: 0 }), "the last row's value was dropped");
+    assert_eq!(topo.row_place(b"C.ELF"), Some(PlaceSpec { host: Host::Ring3, stateless: true, call_budget_us: 0 }), "the last row's value was dropped");
     assert_eq!(topo.row_place(b"NONE.ELF"), None);
     assert!(PlaceSpec::DEFAULT.is_default() && !PlaceSpec::DEFAULT.elastic());
     assert!(topo.tasks()[0].place.elastic() && !topo.tasks()[0].place.is_default());
@@ -156,6 +156,8 @@ fn only_the_ring3_driver_rows_start_and_only_under_qemu() {
     let zenoh: &[&str] = if azos_topology::builder::ZENOH_GW_ROW { &["ZENOHD.ELF"] } else { &[] };
     // The PTP daemon has a row, and starts, only with Kconfig `PTPD`.
     let ptpd: &[&str] = if azos_topology::builder::PTPD_ROW { &["PTPD.ELF"] } else { &[] };
+    // The NTP daemon has a row, and starts, only with Kconfig `NTPD`.
+    let ntpd: &[&str] = if azos_topology::builder::NTPD_ROW { &["NTPD.ELF"] } else { &[] };
     // The audio server has a row, and starts, only with Kconfig `AUDIOD`.
     let audiod: &[&str] = if azos_topology::builder::AUDIOD_ROW { &["AUDIOD.ELF"] } else { &[] };
     // The relay of the QUIC link has a row, and starts, only with Kconfig `RPC_QUIC`.
@@ -184,7 +186,7 @@ fn only_the_ring3_driver_rows_start_and_only_under_qemu() {
     want.extend_from_slice(rpc);
     if cfg!(feature = "lx-server") { want.push("LXSRV.ELF"); }
     if azos_topology::builder::VMMD_ROW { want.push("VMMD.ELF"); }
-    for service in [zenoh, ptpd, audiod, rpcquic, mcp, sshd, logind, klog] {
+    for service in [zenoh, ptpd, ntpd, audiod, rpcquic, mcp, sshd, logind, klog] {
         want.extend_from_slice(service);
     }
     if azos_topology::builder::INPUTD_ROW { want.push("INPUTD.ELF"); }

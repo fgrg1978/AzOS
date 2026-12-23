@@ -17,3 +17,6 @@ azos_limits_storage = { path = "../storage" }
 
 [build-dependencies]
 azos-config = { path = "../../azos-config" }
+
+[lints]
+workspace = true

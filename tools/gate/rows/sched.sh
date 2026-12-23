@@ -119,20 +119,28 @@ gate_rows_native_pi_row() {
 # its name, an uncontended lock writes it, another thread's trylock and unlock are
 # refused, a stale and a forged name boost nobody, a foreign name is the caller's.
 # Canary pi-name-no-generation-canary: the stale name gives the slot's next thread.
-native_pi_row() { # <label> <isa: rv|arm> <features> <ok|stale>
-    local label="$1" isa="$2" feats="$3" want="$4" log oks fails
+# The PI condition variable and the requeue (abitest `pi condvar:` lines, `check_pi_condvar`): a
+# signal hands the lock to its waiter over the real calls, PiCondvar loses no waiter and
+# FUTEX_OP_REQUEUE answers its woken and moved counts. Runtime canary futex-requeue-pi-plain:
+# the requeue wakes plain, so the waiter returns Again owning nothing.
+native_pi_row() { # <label> <isa: rv|arm> <features> <ok|stale|cv|cv-plain>
+    local label="$1" isa="$2" feats="$3" want="$4" log oks fails pfx="pi lock: " n=7 app=""
+    case "$want" in cv|cv-plain) pfx="pi condvar: " n=4 ;; esac
+    [ "$want" = cv-plain ] && app="canary=futex-requeue-pi-plain"
     log="$CI_LOG_DIR/$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-' | sed 's/--*/-/g; s/^-//; s/-$//').log"
     # A build that failed is counted by thread_objects_row, which leaves no log.
-    thread_objects_row "$label" "$isa" "$feats" boot >/dev/null
+    thread_objects_row "$label" "$isa" "$feats" boot "$app" >/dev/null
     [ -s "$log" ] || return
-    oks="$(grep -aE '\[ABITEST\]   ok   pi lock: ' "$log" 2>/dev/null | wc -l | tr -d ' ')"
-    fails="$(grep -aE '\[ABITEST\]  FAIL  pi lock: ' "$log" 2>/dev/null | tr -d '\r')"
+    oks="$(grep -aE "\[ABITEST\]   ok   $pfx" "$log" 2>/dev/null | wc -l | tr -d ' ')"
+    fails="$(grep -aE "\[ABITEST\]  FAIL  $pfx" "$log" 2>/dev/null | tr -d '\r')"
     printf "  %-26s" "${label}..."
     case "$want" in
-    ok) if [ "$oks" = 7 ] && [ -z "$fails" ]; then ok; rm -f "$log"; return; fi
-        bad; echo "      want 7 ok and no FAIL; read $oks ok" ;;
+    ok|cv) if [ "$oks" = "$n" ] && [ -z "$fails" ]; then ok; rm -f "$log"; return; fi
+        bad; echo "      want $n ok and no FAIL; read $oks ok" ;;
     stale) if printf '%s\n' "$fails" | qgrep -qF "pi lock: a stale name boosts nobody"; then ok; rm -f "$log"; return; fi
         bad; echo "      the canary ($feats) still passed the stale line; read $oks ok" ;;
+    cv-plain) if printf '%s\n' "$fails" | qgrep -qF "pi condvar: a signal hands the lock to its waiter"; then ok; rm -f "$log"; return; fi
+        bad; echo "      the canary ($app) still passed the signal line; read $oks ok" ;;
     esac
     [ -n "$fails" ] && printf '%s\n' "$fails" | sed -n '1,6s|^|        |p'
     echo "      log kept: $log"
@@ -140,6 +148,9 @@ native_pi_row() { # <label> <isa: rv|arm> <features> <ok|stale>
 par_row native_pi_row "native pi names"                     rv  qemu ok
 par_row native_pi_row "aarch64 native pi names"             arm qemu ok
 par_row native_pi_row "native pi names: stale slot canary"  rv  qemu,pi-name-no-generation-canary stale
+par_row native_pi_row "native pi condvar"                   rv  qemu cv
+par_row native_pi_row "aarch64 native pi condvar"           arm qemu cv
+par_row native_pi_row "native pi condvar: plain requeue canary" rv qemu cv-plain
 } # gate rows
 
 # gate-slot: elfperm_row 10
@@ -153,7 +164,7 @@ gate_rows_elfperm_row() {
 # (`elf_bounds::check_page_sharing`, host tests in sched-wake-tests); every
 # `userspace/*/user*.ld` starts `.rodata` on a page of its own. abitest's
 # `check_rodata_not_executable`: a child process calls a `ret` held in `.rodata`
-# and dies with `Faulted(Segv)` (`elfperm:`). Canary `rodata-exec-canary` (read-only
+# and dies with `Faulted(Access)` (`elfperm:`). Canary `rodata-exec-canary` (read-only
 # segments mapped read-execute, the old split): the child returns, exits 0x66.
 # The lint reads every built user ELF's program headers: no page is touched
 # by two segments mapped differently (cargo does not relink on a `.ld` edit);
@@ -162,8 +173,11 @@ gate_rows_elfperm_row() {
 # `.rodata` or other non-code section lies in an executable segment (GR3:
 # the riscv64 assembly tests' GNU ld script put `.rodata` in RX). The
 # granule rows run it on the 16/64 KiB images at their page size.
-elfperm_row() { # <label> <isa: rv|arm> <features> <ok|canary>
+elfperm_row() { # <label> <isa: rv|arm> <features> <ok|canary> [last [ok line [canary line]]]
     local label="$1" isa="$2" feats="$3" want="$4"
+    local last="${5:-elfperm: a call into .rodata faults}"
+    local okline="${6:-[ABITEST]   ok   elfperm: a call into .rodata faults (fault segv)}"
+    local canline="${7:-[ABITEST] elfperm: the .rodata call child status=102}"
     printf "  %-26s" "${label}..."
     mkdir -p "$CI_LOG_DIR"
     local slug log kcopy dcopy
@@ -176,13 +190,13 @@ elfperm_row() { # <label> <isa: rv|arm> <features> <ok|canary>
         make_disk $AZOS_OUT/build/disk-abitest.img
         cp "$KERNEL" "$kcopy"; cp $AZOS_OUT/build/disk-abitest.img "$dcopy"
         par_ready
-        "$QEMU" -machine virt -nographic -bios default -kernel "$kcopy" -smp 4 \
+        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kcopy" -smp 4 \
             -global virtio-mmio.force-legacy=false \
             -drive file="$dcopy",if=none,format=raw,id=hd0 \
             -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
     else
         if ! a64_kbuild "$feats"; then bad; echo "      aarch64 kernel ($feats) did not build"; return; fi
-        if ! make $AZOS_OUT/build/disk-aarch64-abitest.img >/dev/null 2>&1; then
+        if ! logged make $AZOS_OUT/build/disk-aarch64-abitest.img; then
             bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-abitest.img"; return
         fi
         cp "$A64_IMG" "$kcopy"; cp $AZOS_OUT/build/disk-aarch64-abitest.img "$dcopy"
@@ -192,7 +206,7 @@ elfperm_row() { # <label> <isa: rv|arm> <features> <ok|canary>
             -drive file="$dcopy",if=none,format=raw,id=hd0 \
             -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
     fi
-    local pid=$! i=0 fault='panic|\[FATAL\]|AARCH64-TRAP\] unhandled|AUTORUN\] REFUSED' last="elfperm: a call into .rodata faults"
+    local pid=$! i=0 fault='panic|\[FATAL\]|AARCH64-TRAP\] unhandled|AUTORUN\] REFUSED'
     while [ "$i" -lt 240 ]; do
         grep -aqF "$last" "$log" 2>/dev/null && break
         grep -aqiE "$fault" "$log" 2>/dev/null && break
@@ -211,23 +225,34 @@ elfperm_row() { # <label> <isa: rv|arm> <features> <ok|canary>
     fi
     case "$want" in
     ok)
-        if grep -aqF "[ABITEST]   ok   elfperm: a call into .rodata faults (fault segv)" "$log"; then
-            ok; rm -f "$log"; return
+        if grep -aqF "$okline" "$log"; then
+            ok; rm -f "${log:?}"; return
         fi
-        bad; echo "      a call into .rodata did not die with fault segv:" ;;
+        bad; echo "      the check did not pass: $okline" ;;
     canary)
-        if grep -aqF "[ABITEST] elfperm: the .rodata call child status=102" "$log"; then
-            ok; rm -f "$log"; return
+        if grep -aqF "$canline" "$log"; then
+            ok; rm -f "${log:?}"; return
         fi
-        bad; echo "      the canary (read-only mapped read-execute) did not run .rodata:" ;;
+        bad; echo "      the canary did not show: $canline" ;;
     esac
-    grep -a "elfperm:" "$log" | tr -d '\r' | sed -n '1,4s|^|        |p'
+    grep -a "${last%%:*}:" "$log" | tr -d '\r' | sed -n '1,4s|^|        |p'
     echo "      log kept: $log"
 }
 par_row elfperm_row "elf: .rodata not executable"         rv  qemu ok
 par_row elfperm_row "aarch64 elf: .rodata not executable" arm qemu ok
 par_row elfperm_row "elf: rodata-exec canary"             rv  qemu,rodata-exec-canary canary
 par_row elfperm_row "aarch64 elf: rodata-exec canary"     arm qemu,rodata-exec-canary canary
+# A native image's RELRO is sealed by the loader (`pager::seal_range`): abitest's `check_relro_sealed` finds
+# mprotect, PROT_NONE and munmap of its RELRO page refused and a child's store to its own faulting.
+# Canary `relro-writable-canary`: the loader seals nothing and the child's store goes through (status 0x77).
+par_row elfperm_row "loader: RELRO is read-only"            rv  qemu ok "relro: a store to the RELRO page faults" \
+    "[ABITEST]   ok   relro: a store to the RELRO page faults (fault segv)" "[ABITEST] relro: the store child status=119"
+par_row elfperm_row "aarch64 loader: RELRO is read-only"    arm qemu ok "relro: a store to the RELRO page faults" \
+    "[ABITEST]   ok   relro: a store to the RELRO page faults (fault segv)" "[ABITEST] relro: the store child status=119"
+par_row elfperm_row "loader: RELRO writable canary"         rv  qemu,relro-writable-canary canary "relro: a store to the RELRO page faults" \
+    "[ABITEST]   ok   relro: a store to the RELRO page faults (fault segv)" "[ABITEST] relro: the store child status=119"
+par_row elfperm_row "aarch64 loader: RELRO writable canary" arm qemu,relro-writable-canary canary "relro: a store to the RELRO page faults" \
+    "[ABITEST]   ok   relro: a store to the RELRO page faults (fault segv)" "[ABITEST] relro: the store child status=119"
 } # gate rows
 
 # gate-slot: console_splice_row 10
@@ -266,7 +291,7 @@ console_splice_row() { # <label> <isa: rv|arm> <smp>
         fi
         cp "$KERNEL" "$kcopy"
         par_ready
-        "$QEMU" -machine virt -nographic -bios default -kernel "$kcopy" -smp "$smp" \
+        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kcopy" -smp "$smp" \
             >"$log" 2>&1 &
     else
         if ! a64_kbuild "qemu,console-splice-smoke"; then
@@ -346,6 +371,11 @@ gate_rows_drvcontain_row() {
 drvcontain_row() { # drvcontain_row <label> <isa: rv|arm> [features] [PASS|FAIL-record|deadline]
     local label="$1" isa="$2" feats="${3:-qemu,drv-contain-smoke,buzzer-kernel}" expect="${4:-PASS}"
     printf "  %-26s" "${label}..."
+    if [ "$isa" = rv ] && [ "$expect" = deadline ]; then
+        # This launcher runs RV under TCG wall time. The 30 us budget must
+        # separate kernel and ring-3 call costs, which depend on host load.
+        skip_row; echo "skipped (RV TCG wall time cannot establish the 30 us placement budget)"; return
+    fi
     mkdir -p "$CI_LOG_DIR"
     local defc src_disk="$AZOS_OUT/build/disk-drv.img"
     [ "$isa" = arm ] && src_disk="$AZOS_OUT/build/disk-aarch64-drv.img"
@@ -385,7 +415,7 @@ drvcontain_row() { # drvcontain_row <label> <isa: rv|arm> [features] [PASS|FAIL-
     [ "$isa" = arm ] && { image_dir="$AZOS_OUT/build/aarch64"; base_disk="$AZOS_OUT/build/disk-aarch64-drvbase.img"; }
     if volume_stale "$src_disk" "$image_dir"; then
         rm -f "$base_disk" "$src_disk"
-        if ! make "$src_disk" >/dev/null 2>&1; then
+        if ! logged make "$src_disk"; then
             bad; echo "      make $src_disk failed"; return
         fi
     fi
@@ -393,7 +423,7 @@ drvcontain_row() { # drvcontain_row <label> <isa: rv|arm> [features] [PASS|FAIL-
     par_ready
     while [ $(qemu_count) -ge 4 ]; do sleep 2; done
     if [ "$isa" = rv ]; then
-        "$QEMU" -machine virt -nographic -bios default -kernel "$kimg" -smp 2 \
+        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp 2 \
             -global virtio-mmio.force-legacy=false \
             -drive file="$disk",if=none,format=raw,id=hd0 \
             -device virtio-blk-device,drive=hd0 </dev/null >"$log" 2>&1 &
@@ -471,7 +501,7 @@ theap_row() { # theap_row <isa: rv|arm> [features]
     par_ready
     while [ $(qemu_count) -ge 4 ]; do sleep 2; done
     if [ "$isa" = rv ]; then
-        "$QEMU" -machine virt -nographic -bios default -kernel "$kimg" -smp 4 </dev/null >"$log" 2>&1 &
+        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp 4 </dev/null >"$log" 2>&1 &
     else
         "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 4 -nographic \
             -kernel "$kimg" </dev/null >"$log" 2>&1 &
@@ -542,7 +572,7 @@ nrcpus_row() { # nrcpus_row <isa: rv|arm> <NR_CPUS> <smp> <features> <expect: PA
     par_ready
     while [ $(qemu_count) -ge 4 ]; do sleep 2; done
     if [ "$isa" = rv ]; then
-        "$QEMU" -machine virt -nographic -bios default -kernel "$kimg" -smp "$smp" </dev/null >"$log" 2>&1 &
+        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp "$smp" </dev/null >"$log" 2>&1 &
     else
         "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp "$smp" -nographic \
             -kernel "$kimg" </dev/null >"$log" 2>&1 &
@@ -619,12 +649,12 @@ cpuid_probe_row() { # <label> <isa: rv|arm> <smp>
         if ! kbuild "qemu,cpuid-probe"; then
             bad; echo "      riscv64 kernel (qemu,cpuid-probe) did not build"; return
         fi
-        if ! make $AZOS_OUT/build/disk-ipctest.img >/dev/null 2>&1; then
+        if ! logged make $AZOS_OUT/build/disk-ipctest.img; then
             bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-ipctest.img"; return
         fi
         cp $AZOS_OUT/build/disk-ipctest.img "$disk"
         par_ready
-        "$QEMU" -machine virt -nographic -bios default -kernel "$KERNEL" -smp "$smp" \
+        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$KERNEL" -smp "$smp" \
             -global virtio-mmio.force-legacy=false \
             -drive file="$disk",if=none,format=raw,id=hd0 \
             -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
@@ -632,7 +662,7 @@ cpuid_probe_row() { # <label> <isa: rv|arm> <smp>
         if ! a64_kbuild "qemu,cpuid-probe"; then
             bad; echo "      aarch64 kernel (qemu,cpuid-probe) did not build"; return
         fi
-        if ! make $AZOS_OUT/build/disk-aarch64-ipctest.img >/dev/null 2>&1; then
+        if ! logged make $AZOS_OUT/build/disk-aarch64-ipctest.img; then
             bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-ipctest.img"; return
         fi
         cp $AZOS_OUT/build/disk-aarch64-ipctest.img "$disk"
@@ -700,6 +730,11 @@ par "cpuid matches hardware" cpuid_probe_row "cpuid matches hardware" rv 4
 par "aarch64 cpuid matches hw" cpuid_probe_row "aarch64 cpuid matches hw" arm 4
 } # gate rows
 
+# gate-slot: host_value_row 20
+gate_rows_driver_restart_window() {
+host_job host_value_row "driver registry: per boot canary" syscall-tests DRIVER_RESTART_PER_BOOT=n driver-restart-per-boot-canary driver_spaced_crashes_follow_policy
+} # gate rows
+
 # gate-slot: host_cfg_row 60
 gate_rows_qos_unplanned_id_tagged_canary() {
 host_job host_canary_row "qos: unplanned id tagged canary" sched-wake-tests qos-unplanned-tag-canary effective_tag_refuses_unfit_ids
@@ -711,6 +746,10 @@ host_job host_canary_row "tp: group not inherited canary" sched-wake-tests tp-gr
 host_job host_canary_row "tp: no flush canary" sched-wake-tests tp-no-flush-canary protect_runs_flush_and_pad
 host_job host_canary_row "tp: no record canary" sched-wake-tests tp-no-record-canary record_once_per_mechanism_set
 host_job host_canary_row "tp: armed without Kconfig canary" sched-wake-tests tp-armed-without-kconfig-canary armed_needs_kconfig_opt_in
+host_job host_canary_row "barrier: next only canary" sched-wake-tests barrier-next-only-canary barrier_decision_table
+host_job host_canary_row "barrier: no Domain free canary" sched-wake-tests barrier-none-free-canary barrier_decision_table
+host_job host_canary_row "barrier: kernel task holds canary" sched-wake-tests barrier-kthread-updates-canary kernel_task_keeps_last_user
+host_job host_canary_row "barrier: opt-out holds canary" sched-wake-tests barrier-opt-out-holds-canary opt_out_keeps_held
 host_job host_value_row "tp: armed with TIME_PROTECTION" sched-wake-tests TIME_PROTECTION=y
 } # gate rows
 
@@ -726,11 +765,15 @@ micro_canary_row() { (export KCONFIG_CONFIG="$AZOS_OUT/build/micro.config"; host
 # gate-slot: host_cfg_row 460
 gate_rows_micro_spawn_by_any_held_grant_canary() {
 host_job micro_canary_row "micro: spawn by any held grant canary" micro-tests spawn-launch-unchecked-canary spawn_names_its_launch_handle
+host_job micro_canary_row "micro: handle word past 32 bits canary" micro-tests micro-handle-truncates-canary micro_wide_word_no_handle
+host_job micro_canary_row "micro: write-only window canary" micro-tests pmp-cost-any-perm-canary write_only_window_refused
+host_job micro_canary_row "micro: unnamed register ignored canary" micro-tests micro-unused-args-ignored-canary micro_refuses_set_unnamed_register
 } # gate rows
 
 # gate-slot: host_cfg_row 570
 gate_rows_linux_exec_pin_canary_sched() {
 host_job host_canary_row "linux: exec pin canary (sched)" sched-policy-tests exec-pin-kept-canary an_exec_pins_to_the_rows_hart_or_to_none
+host_job host_canary_row "boot-good: failed run done canary" sched-policy-tests row-failure-done-canary failed_run_is_not_done
 host_job host_canary_row "linux: fork past instances canary (sched)" sched-policy-tests fork-row-instance-canary a_fork_child_is_refused_past_its_rows_instances
 } # gate rows
 
@@ -771,6 +814,9 @@ host_job host_canary_row "ready site narrow canary" sched-wake-tests ready-site-
 gate_rows_envelope_reserve_canary() {
 host_job host_canary_row "envelope: reserve canary" sched-policy-tests rt-envelope-canary a_reservation_the_row_holds_is_refused_and_leaves_one_record
 host_job host_canary_row "rt: CPU mask 32-bit canary" sched-policy-tests rt-mask32-canary a_reservation_lands_on_cpu_40
+host_job host_canary_row "slot pool: freed slot canary" sched-policy-tests slot-bitmap-stale-canary a_freed_slot_is_reused
+host_job host_canary_row "idle: bound band drift canary" sched-wake-tests bound-band-drift-canary leaving_the_band_uncounts
+host_job host_canary_row "idle: parked mask 32-bit canary" sched-wake-tests park-mask32-canary cpu_past_31_stays_parked
 # Core classes, capacities and preferred-core ranks from the firmware's
 # performance levels (AMD CPPC, Intel HWP): a gap splits classes, capacity is
 # scaled to the machine's best, ranks order one class.
@@ -780,6 +826,7 @@ host_job host_canary_row "topo: levels rank canary" sched-policy-tests cppc-rank
 # A hard reservation that ran out is exhausted once, not at every accounting
 # point before its switch-out; admission stops at RT_DL_CAP_PCT of a hart.
 host_job host_canary_row "rt: CBS overrun recount canary" sched-policy-tests cbs-recount-canary cbs_overrun_is_counted_once
+host_job host_canary_row "rt: interrupted task pays canary" sched-policy-tests irq-charge-interrupted-canary storm_spares_interrupted_budget
 host_job host_canary_row "rt: DL admission cap canary" sched-policy-tests rt-dl-cap-canary admission_stops_at_the_dl_cap
 # The server the kernel admits is hard.
 host_job host_canary_row "rt: admitted CBS soft canary" sched-policy-tests rt-soft-canary an_admitted_overrun_throttles
@@ -831,6 +878,52 @@ gate_rows_wait_graph_heap_shape_canary() {
 # waiter returns 0 with the edge in place.
 host_job host_canary_row "wait graph: heap shape canary" sync-tests pi-heap-no-swap-canary \
     heap_matches_a_sorted_model_and_keeps_its_spine_logarithmic --test=waitgraph_heaps
+# A slot already in a heap is linked again: a task queued twice becomes its own
+# ancestor, and the next repair climbs for ever with the graph lock held.
+host_job host_canary_row "wait graph: linked twice canary" sync-tests pi-heap-twice-canary \
+    member_is_not_linked_twice --test=waitgraph_heaps
+# A call's wait edge is dropped after its answer is published: the caller has
+# collected and called again, and it is the next call's edge that goes.
+host_job host_canary_row "wait graph: late answer canary" sync-tests ipc-late-retire-canary \
+    answer_spares_next_calls_edge --test=next_call_edge
+host_job host_canary_row "wait graph: late completion canary" sync-tests ipc-late-retire-canary \
+    completion_spares_next_calls_edge --test=next_call_edge
+# A server's exec and its live update (sync-tests tests/fastcall_exec.rs: the kernel's
+# fast call over its queues and its wait graph): calls, lent priority and callers.
+host_job mutant_row "fast call: rebind keeps the old edge canary" fastcall-rebind-old-edge-kept
+host_job mutant_row "fast call: exec'd caller asleep canary" fastcall-exec-caller-asleep
+host_job mutant_row "fast call: exec'd call keeps its edge canary" fastcall-exec-ended-edge-kept
+host_job mutant_row "threads: refused exit ends process canary" refused-thread-ends-process
+host_job mutant_row "threads: a refused thread is counted in its group canary" group-admit-counts-refused
+host_job mutant_row "threads: a thread with no slot keeps its group's count canary" thread-refusal-keeps-count
+host_job host_canary_row "fast call: deposited call kept across an exec canary" sync-tests exec-accepted-kept-canary \
+    exec_ends_deposited_call --test=fastcall_exec
+host_job mutant_row "fast call: missed claim keeps its edge canary" fastcall-miss-keeps-edge
+host_job mutant_row "fast call: exec keeps the declared caps canary" fastcall-exec-takes-kept
+host_job mutant_row "timer heap: offline CPU keeps its sleepers canary" timer-move-lost
+host_job mutant_row "timer heap: woken sleeper moves canary" timer-move-stale
+host_job mutant_row "hotplug: takeover CPU not rung canary" offline-timers-unrung
+host_job mutant_row "sched: offline ignores refusal canary" offline-ignores-refusal
+host_job mutant_row "sched: offline undo forgets lines canary" offline-undo-forgets-lines
+host_job mutant_row "sched: offline samples rt once canary" offline-samples-rt-once
+host_job mutant_row "sched: admission books a gone cpu canary" admission-books-a-gone-cpu
+host_job mutant_row "sched: park looks unfenced canary" park-looks-unfenced
+host_job mutant_row "sched: thaw looks unfenced canary" thaw-looks-unfenced
+host_job mutant_row "sched: stamp comes back canary" stamp-comes-back
+host_job mutant_row "sched: stamp of a queued task canary" stamp-of-a-queued-task
+host_job mutant_row "sched: offline keeps frame cache canary" offline-keeps-frame-cache
+host_job mutant_row "sched: online frame cache off canary" online-frame-cache-off
+host_job mutant_row "sched: fair runner pays interrupt canary" fair-runner-pays-interrupt
+host_job mutant_row "sched: fair remote pays interrupt canary" fair-remote-pays-interrupt
+# A stop is counted before its mark: a racer that takes the mark back never lowers the count by another task's.
+host_job mutant_row "stop: counted after it can be taken canary" forced-counted-late
+host_job mutant_row "threads: created while the process ends canary" late-thread-runs
+host_job mutant_row "freezer: freeze forgets a wake canary" full-wake-cleared-by-freeze
+host_job mutant_row "freezer: wake told only once frozen canary" full-wake-only-frozen
+host_job mutant_row "asid: root entered as of a later generation canary" asid-entered-as-of-later
+host_job mutant_row "records: owned number given again canary" record-number-reused
+host_job mutant_row "spawn: request buffer unbilled canary" spawn-buffer-unbilled
+host_job mutant_row "stack: failed growth keeps its charge canary" stack-extension-keeps-charge
 host_job host_canary_row "timer heap: rank canary" sched-wake-tests timer-rank-canary wake_due_pops_the_urgent_class_first
 } # gate rows
 
@@ -859,6 +952,8 @@ host_job host_canary_row "pi futex: heir state leak canary" sync-tests pi-state-
     a_heir_with_no_waiter_behind_it_drops_the_state --test=pi_futex_graph
 host_job host_canary_row "pi futex: stale edge canary" sync-tests pi-keep-edge-canary \
     a_word_naming_its_waiter_ends_the_edge --test=pi_futex_graph
+host_job host_canary_row "pi futex: robust one try canary" sync-tests robust-pi-one-try-canary \
+    owner_death_survives_page_out --test=futex_requeue_names
 # A wait behind more than PI_MAX_DEPTH owners (sync-tests tests/wait_depth.rs): a PI
 # futex or IPC call is refused with Deadlock, a wait at the bound is admitted, a
 # kernel mutex waits on and records. pi-depth-admit-canary admits the user wait;
@@ -870,6 +965,14 @@ host_job host_canary_row "wait depth: bound one short canary" sync-tests pi-dept
     waits_at_the_bound_succeed --test=wait_depth
 host_job host_canary_row "wait depth: kernel record canary" sync-tests pi-depth-no-record-canary \
     deep_kernel_mutex_wait_records --test=wait_depth
+host_job host_canary_row "calltask: sticky lend canary" sync-tests lend-edge-sticky-canary \
+    calltask_retains_other_boost --test=waitgraph
+host_job host_canary_row "calltask: cycle record canary" sync-tests lend-edge-no-cycle-canary \
+    calltask_cycle_records_kind --test=waitgraph
+host_job host_canary_row "calltask: double edge canary" sync-tests calltask-double-edge-canary \
+    calltask_rejects_second_edge --test=waitgraph
+host_job host_canary_row "calltask: exited worker canary" sync-tests pi-exited-owner-canary \
+    calltask_rejects_exited_owner --test=waitgraph
 # A PI word's owner name is looked up in the caller's process only (sync-tests
 # tests/pi_owner_names.rs, through pi_names.rs, the PI ops and the wait graph).
 # pi-name-any-process-canary: a native name is looked up in every process, so a
@@ -893,7 +996,7 @@ pi_names_off_row() { # <label>
     local out cfg="$AZOS_OUT/build/pi-off-host.config"
     ci_tier_skips "$1" && return 0
     printf "  %-26s" "${1}..."
-    { cat "$KCONFIG_CONFIG" 2>/dev/null || cat "${REPO_ROOT}/config/defconfigs/${GATE_ROBOT_DEFC_RV}.config"; echo 'CONFIG_FUTEX_PI=n'; } >"$cfg"
+    { cat "$LX_PRIMARY_CONFIG" 2>/dev/null || cat "${REPO_ROOT}/config/defconfigs/${GATE_LX_DEFC_RV}.config"; echo 'CONFIG_FUTEX_PI=n'; } >"$cfg"
     (cd "$REPO_ROOT" && KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1)
     grep -q '^# CONFIG_FUTEX_PI is not set$' "$cfg" || { bad; echo "      $cfg kept FUTEX_PI"; return; }
     KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/sync-tests-pi-off" \
@@ -954,6 +1057,10 @@ host_job domain_host_canary_row "domain nest: past the walk bound canary" sched-
     nesting_stops_at_walk_max
 host_job domain_host_canary_row "domain parent: dead parent makes a root canary" sched-wake-tests domain-orphan-root-canary \
     dead_parents_have_no_children
+host_job domain_host_canary_row "domain handle: stale claim canary" sched-wake-tests domain-claim-unlocked-canary \
+    stale_claim_spares_new_domain
+host_job domain_host_canary_row "domain handle: stale unclaim canary" sched-wake-tests domain-claim-unlocked-canary \
+    stale_unclaim_spares_new_domain
 } # gate rows
 
 # gate-slot: domain_host_row 110
@@ -967,6 +1074,15 @@ host_job domain_host_canary_row "domain death: last member snapshot canary" sche
     two_members_exiting_at_once_are_one_last_member_and_one_notice
 host_job domain_host_canary_row "domain death: exit code through get canary" sched-wake-tests domain-exit-code-through-get-canary \
     the_exit_code_outlives_the_last_leave_until_the_slot_is_taken_again
+} # gate rows
+
+# gate-slot: domain_host_row 115
+gate_rows_domain_entry_fold() {
+# A task counts its syscall entries on its own line; the Domain reads them folded.
+host_job host_group_row "domain: entry fold" trap-tests entry_fold::
+host_job host_canary_row "domain: entry fold lost canary" trap-tests entry-fold-lost-canary exit_keeps_the_entries
+host_job host_canary_row "domain: calls kept canary" trap-tests calls-kept-canary calls_outlive_folds_not_exits
+host_job host_canary_row "domain: entry fold unchecked canary" trap-tests entry-fold-no-seq-canary a_fold_makes_reads_retry
 } # gate rows
 
 # gate-slot: domain_host_row 360
@@ -1083,6 +1199,18 @@ host_job host_canary_row "elf: native e_type canary (host)" sched-wake-tests elf
     other_elf_types_are_refused
 host_job host_canary_row "elf: relocation type canary (host)" sched-wake-tests elf-reloc-type-canary \
     absolute_relocation_is_refused
+host_job host_feature_row "elf: foreign interpreter refused (host)" sched-wake-tests "" foreign_interpreter_is_refused
+# `foreign-interp-canary`: a foreign image may ask for a dynamic linker.
+host_job host_canary_row "elf: foreign interpreter canary (host)" sched-wake-tests foreign-interp-canary \
+    foreign_interpreter_is_refused
+# A foreign static PIE loads at the personality's fixed base (`elf_bounds::load_bias`):
+# `lx-dyn-bias-canary` gives it no bias, `elf-span-mmap-canary` leaves the mmap
+# area out of the ceiling its span is held to.
+host_job host_feature_row "elf: static-PIE placed (host)" sched-wake-tests "" pie_loads_above_the_guard
+host_job host_canary_row "elf: static-PIE bias canary (host)" sched-wake-tests lx-dyn-bias-canary \
+    pie_loads_above_the_guard
+host_job host_canary_row "elf: static-PIE span canary (host)" sched-wake-tests elf-span-mmap-canary \
+    pie_span_over_mmap_refused
 # The ABI note (`elf_bounds::abi_served`): an image built before the ABI froze
 # (note type 1) is refused by name. `abi-pre-v1-loaded-canary` reads its note
 # as one of this ABI's.
@@ -1114,6 +1242,12 @@ host_job host_canary_row "sched: fair weight canary (host)" sched-policy-tests e
     vdelta_scales_with_weight
 host_job host_canary_row "sched: fair eligible canary (host)" sched-policy-tests eevdf-eligible-canary \
     a_runner_ahead_of_its_share_yields
+host_job host_canary_row "sched: fair wake rule canary (host)" sched-policy-tests fair-wake-preempt-canary \
+    fair_wake_truth_table
+host_job host_canary_row "sched: fair wake asks canary (host)" sched-wake-tests fair-wake-preempt-canary \
+    earlier_fair_wake_owes_resched
+host_job host_canary_row "sched: cpu pressure canary (host)" sched-policy-tests psi-some-double-count-canary \
+    two_ready_tasks_one_stall
 host_job host_canary_row "sched: fair fifo canary (host)" sched-policy-tests eevdf-fifo-canary \
     an_earlier_deadline_wins_among_the_eligible
 host_job host_canary_row "sched: fair lag clamp canary (host)" sched-policy-tests eevdf-noclamp-canary \
@@ -1126,12 +1260,73 @@ host_job host_canary_row "sched: fair tree augmentation canary (host)" sched-pol
     the_tree_picks_what_the_list_picks_over_random_sequences
 host_job host_canary_row "sched: tid lookup confirm canary (host)" sched-policy-tests tid-noconfirm-canary \
     a_reallocated_slot_never_matches
-host_job host_canary_row "sched: exec tid exchange canary (host)" sched-wake-tests tid-exchange-canary \
-    exec_exchanges_the_two_tids
+# An exec by a thread: the leader runs the image (exec_turn.rs), with the thread's signals.
+host_job mutant_row "cpu sets: CPUs past 63 dropped canary" cpumask-one-word
+host_job mutant_row "cpu sets: complement keeps padding canary" cpumask-not-padding
+host_job mutant_row "domain cap: budget not refilled canary" cap-no-refill
+host_job mutant_row "domain cap: debt forgiven canary" cap-debt-forgiven
+host_job mutant_row "domain cap: idle time buys a burst canary" cap-idle-burst
+host_job mutant_row "domain cap: held group picked canary" cap-held-competes
+host_job mutant_row "domain share: weight ignored canary" group-weight-ignored
+host_job mutant_row "domain share: sleeping group saves time canary" group-lag-ignored
+host_job mutant_row "domain share: waiting group left out canary" group-not-relinked
+host_job mutant_row "domain share: slot keeps old numbers canary" share-holder-kept
+host_job mutant_row "domain share: child without a share canary" share-not-inherited
+host_job mutant_row "fair class: hint raises the weight canary" qos-slice-weight
+host_job mutant_row "fair class: hint ignored canary" qos-slice-ignored
+host_job mutant_row "fair class: lone task's slice armed canary" slice-end-lone-armed
+host_job mutant_row "fair class: slice end ignores the weight canary" slice-left-unweighted
+host_job mutant_row "fair class: dispatch arms twice canary" slice-end-armed-twice
+host_job mutant_row "exec: thread's filter not asked for canary" exec-carry-skips-filter
+host_job mutant_row "wake place: tie leaves the previous CPU canary" wake-place-tie-moves
+host_job mutant_row "wake place: low CPUs first canary" wake-place-cpu0-first
+host_job mutant_row "wake place: every CPU read canary" wake-place-reads-all
+host_job mutant_row "wake place: parked behind real time canary" wake-place-behind-rt
+host_job mutant_row "doorbell: cover left up canary" doorbell-cover-left-up
+host_job mutant_row "idle word: kept while a task runs canary" idle-word-kept
+host_job mutant_row "idle word: asked wake not drained canary" idle-word-ask-lost
+host_job mutant_row "idle word: awake CPU not rung canary" idle-word-awake-asked
+host_job mutant_row "idle word: wait that never sleeps kept canary" idle-word-spins
+host_job mutant_row "doorbell: tickless hart not rung canary" doorbell-tickless-elided
+host_job mutant_row "doorbell: every deferred push rings canary" doorbell-every-push
+host_job mutant_row "doorbell: no deferred push rings canary" doorbell-defer-elided
+host_job mutant_row "sched: empty task read allocates canary" sched-empty-read-allocates
+host_job mutant_row "sched: slot bound removed canary" sched-slot-unbounded
+host_job mutant_row "fork: published twice canary" sched-fork-stays-published
+host_job mutant_row "exec: published twice canary" sched-exec-stays-published
+host_job mutant_row "sched: fork entry symbol missing canary" sched-entry-symbol-missing
+host_job mutant_row "exec: killed thread loses the image canary" exec-turn-image-kept
+host_job mutant_row "exec: claimed image taken back canary" exec-turn-claimed-abandoned
+host_job mutant_row "exec: image claimed too early canary" exec-turn-claim-early
+host_job mutant_row "exec: second exec starts canary" exec-turn-steals
+host_job mutant_row "exec: old image keeps its PI futexes canary" exec-keeps-pi-futex
+host_job mutant_row "exec: new image keeps the old boost canary" exec-keeps-boost
+host_job mutant_row "exec: other waits lose their owner canary" exec-releases-all
+host_job mutant_row "exec: old image keeps its locks canary" exec-locks-kept
+host_job mutant_row "exec: a stop does not reach the image canary" exec-stop-ignored
+host_job mutant_row "exec: a thread's end wakes nobody canary" exec-waiter-unwoken
+host_job mutant_row "exec: the thread wakes itself canary" exec-waiter-wakes-itself
+host_job mutant_row "async lend: slot reused before the lend canary" async-lend-stale-slot
+# A count goes up before its mark: a racer that takes the mark back never lowers it by another task's.
+host_job mutant_row "idle: pinned task counted late canary" band-counted-late
+host_job mutant_row "freezer: newest event lost canary" freezer-event-newest-lost
+host_job mutant_row "freezer: caller's interrupt not kept canary" full-wake-late
+host_job mutant_row "hotplug: sleeper moved for an old instant canary" timer-moved-for-old-instant
+host_job host_canary_row "sched: thread's signals lost in its exec canary (host)" sched-wake-tests exec-sig-handover-canary \
+    thread_signals_follow_exec
+host_job host_canary_row "sched: stop across an exec canary (host)" sched-wake-tests exec-stop-dropped-canary \
+    stop_follows_exec
+host_job host_canary_row "sched: switch early release canary (host)" regression-tests switch-early-release-canary \
+    release_follows_root_install
+host_job host_canary_row "sched: group entry unchecked canary (host)" sched-wake-tests group-entry-unchecked-canary \
+    stale_slot_finds_no_group
 } # gate rows
 
 # gate-slot: noext_host_row 610
 gate_rows_sched_state_word_generation_canary_claim_host() {
+host_job host_feature_row "sched: ring claim audit limits (host)" sched-policy-tests "" audit_full_bitmap_at_limit
+host_job host_canary_row "sched: ring claim audit limit canary (host)" sched-policy-tests ring-claim-audit-overflow-canary audit_full_bitmap_at_limit
+host_job host_feature_row "sched: ring claim audit walk limits (host)" sched-wake-tests "" audit_walk_at_word_limits
 # `state-gen-canary`: a commit to `Blocked` does not move the word's
 # generation, so a word read before a wake, a run and a new block matches the
 # new block (`task::sched_word`): the fast claim takes a task still being saved
@@ -1377,11 +1572,16 @@ gate_rows_ktest_wake_ipi_row() {
     # built with SCHED_CLASS_DL=n and with SCHED_CLASS_RT=n.
     ktest_row_dloff() { KCFG_TAG=dloff KCFG_LINE="CONFIG_SCHED_CLASS_DL=n" KCFG_GREP="# CONFIG_SCHED_CLASS_DL is not set" ktest_row_cfgline "$@"; }
     ktest_row_rtoff() { KCFG_TAG=rtoff KCFG_LINE="CONFIG_SCHED_CLASS_RT=n" KCFG_GREP="# CONFIG_SCHED_CLASS_RT is not set" ktest_row_cfgline "$@"; }
+    # Fair wakes wait for the slice end or the tick: the fair hogs still trade by the slice, and every wake rings.
+    KTEST_FWOFF_RE=$'^ok [0-9]+ - fair_wake_takes_the_cpu # SKIP the fair wake rule is off$\n^ok [0-9]+ - fair_slice_ends_by_timer$'
+    ktest_row_fwoff() { KCFG_TAG=fwoff KCFG_LINE="CONFIG_SCHED_FAIR_WAKE_PREEMPT=n" KCFG_GREP="# CONFIG_SCHED_FAIR_WAKE_PREEMPT is not set" ktest_row_cfgline "$@"; }
+    x86_ktest_row_fwoff() { KCFG_TAG=fwoff KCFG_LINE="CONFIG_SCHED_FAIR_WAKE_PREEMPT=n" x86_ktest_row_cfgline "$@"; }
     x86_ktest_row_dloff() { KCFG_TAG=dloff KCFG_LINE="CONFIG_SCHED_CLASS_DL=n" x86_ktest_row_cfgline "$@"; }
     x86_ktest_row_rtoff() { KCFG_TAG=rtoff KCFG_LINE="CONFIG_SCHED_CLASS_RT=n" x86_ktest_row_cfgline "$@"; }
     for isa in rv arm; do
         par "ktest DL class off ($isa)" ktest_row_dloff "ktest DL class off ($isa)" "$isa" ""
         par "ktest RT class off ($isa)" ktest_row_rtoff "ktest RT class off ($isa)" "$isa" ""
+        par "ktest fair wake rule off ($isa)" ktest_row_fwoff "ktest fair wake rule off ($isa)" "$isa" "" "" "" "$KTEST_FWOFF_RE"
     done
 } # gate rows
 
@@ -1554,6 +1754,7 @@ gate_rows_x86_64_ina219_idle_wake_up_canary() {
     par "x86_64 INA219 idle wake-up canary" x86_drvplace_row "x86_64 INA219 idle wake-up canary" "ring3-drv-smoke" ina-idle
     par "ktest DL class off (x86)" x86_ktest_row_dloff "ktest DL class off (x86)" ""
     par "ktest RT class off (x86)" x86_ktest_row_rtoff "ktest RT class off (x86)" ""
+    par "ktest fair wake rule off (x86)" x86_ktest_row_fwoff "ktest fair wake rule off (x86)" "" "" "" "" "$KTEST_FWOFF_RE"
 } # gate rows
 
 # gate-slot: toposign_row 20
@@ -1635,7 +1836,7 @@ gate_rows_tickless_idle_wakeups_row() {
         fi
         local log="$CI_LOG_DIR/tickless-idle${mode:+-$mode}.log"
         rm -f "$log"
-        "$QEMU" -machine virt -nographic -bios default -kernel "$KERNEL" \
+        "$QEMU_RV" --no-zkr -machine virt -nographic -bios default -kernel "$KERNEL" \
             -smp 1 -m 128M -s >"$log" 2>&1 </dev/null &
         local qpid=$!
         sleep 10
@@ -1867,12 +2068,9 @@ gate_rows_sched_rt_row() {
     # prints one verdict line per check, `[SCHEDRT] <check> PASS|FAIL <isa>`,
     # FAIL only from the failure path:
     #   band  — a band task (prio 10) that never blocks runs 3 s (three 1 s
-    #           windows); the non-band task beside it must get >= 2 % and the
-    #           runaway <= the 95 % cap + 2 %.
-    #   exempt — during that run the non-band task watches rt-motor's
-    #           heartbeat while the band is throttled: the kernel safety loops
-    #           are exempt from the cap, so it may stand still for at most 5 ms
-    #           of the observer's running (rt-motor's period is 1 ms).
+    #           windows); the runaway must get >= 99 % and the fair task <= 1 %.
+    #   exempt — the stop-class probe below the runaway must beat at least
+    #           750 times and have the exemption on every beat while alive.
     #   edf   — two reservations from the signed topology's rows `rt-edf-a`/
     #           `rt-edf-b` (boot admission placed them on CPU 0) share level 4
     #           under a CPU hog and a console spammer; B is released first and
@@ -1889,8 +2087,8 @@ gate_rows_sched_rt_row() {
     #           (80 % in all): the dispatch is EDF across levels, so the
     #           cross-level rule (rt_core::levels_check) does not bind.
     #   ring3 — the row lookup SYS_SPAWN_EX/autorun apply keeps a profiled
-    #           band row's priority with its reservation and raises a band
-    #           row without one to the ring-3 floor (12).
+    #           band row's priority with its reservation; a refused one
+    #           goes to the ring-3 floor (12).
     # The PASS row also prints `[SCHEDRT] cost`: instructions per comparator
     # write through `arm_if_earlier`, and per call that does not write.
     # Canary rows: each breaks one property and the matching check must print
@@ -1912,7 +2110,7 @@ gate_rows_sched_rt_row() {
         if [ "$isa" = rv ]; then
             kimg="$CI_LOG_DIR/${slug}-kernel.elf"; cp "$KERNEL" "$kimg"
             par_ready
-            "$QEMU" -machine virt -nographic -bios default -smp 1 -icount shift=0,sleep=off \
+            "$QEMU_RV" -machine virt -nographic -bios default -smp 1 -icount shift=0,sleep=off \
                 -kernel "$kimg" >"$log" 2>&1 &
         elif [ "$isa" = arm ]; then
             if ! a64_kbuild "$feats"; then
@@ -2005,6 +2203,8 @@ gate_rows_sched_rt_row() {
     # to what run-time admission accepts and counts every late job, under
     # `-icount shift=0,sleep=off`. One verdict line per phase,
     # `[RTUTIL] <phase> PASS|FAIL <isa>`, FAIL only from the failure path.
+    # The deadlines are in virtual instruction time. Host speed changes the
+    # time needed to finish a row, not the deadline it judges.
     # `-smp 1`: `u70-h1`/`u93-h1` (four hard-CBS reservations at 70 % and
     # 93 % density, each job computing 95 % of its budget: zero misses; the
     # hart already holds the IRQ thread's band reservation with IRQ_THREADED,
@@ -2047,7 +2247,7 @@ gate_rows_sched_rt_row() {
         if [ "$isa" = rv ]; then
             kimg="$CI_LOG_DIR/${slug}-kernel.elf"; cp "$KERNEL" "$kimg"
             par_ready
-            "$QEMU" -machine virt -nographic -bios default -smp "$smp" -icount shift=0,sleep=off \
+            "$QEMU_RV" -machine virt -nographic -bios default -smp "$smp" -icount shift=0,sleep=off \
                 -kernel "$kimg" ${app[@]+"${app[@]}"} >"$log" 2>&1 &
         elif [ "$isa" = arm ]; then
             if ! a64_kbuild "$feats"; then
@@ -2174,7 +2374,7 @@ gate_rows_sched_rt_row() {
     # priority-24 server through SYS_IPC_CALL (582, the real dispatch
     # arms) once per 1.3 ms while a priority-18 hog computes in 2 ms bursts on
     # the same hart, and times every call. `-smp 1 -icount shift=0,sleep=off`,
-    # the LAT rows' setup. The kernel prints the verdict: `[PIFAST] PASS` when
+    # the LAT rows' setup, measures virtual instruction time. The kernel prints the verdict: `[PIFAST] PASS` when
     # the worst of 1000 loaded calls is <= 100 us AND the server was seen
     # serving at the client's 13 (the donation is why), `[PIFAST] FAIL`
     # otherwise — a line only that path prints.
@@ -2188,7 +2388,7 @@ gate_rows_sched_rt_row() {
     # Canary rows build `pifast-donation-canary` (the call never donates): the
     # row must print `[PIFAST] FAIL` with `server_prio_seen=24`. A build
     # failure is its own FAIL line (compile-error bucket).
-    pifast_row() { # pifast_row <label> <isa: rv|arm> <features> <expect: PASS|CANARY>
+    pifast_row() { # pifast_row <label> <isa: rv|arm|x86> <features> <expect: PASS|CANARY>
         local label="$1" isa="$2" feats="$3" expect="$4"
         if [ "$isa" = rv ]; then kbuild "$feats" || return; fi
         printf "  %-26s" "${label}..."
@@ -2202,15 +2402,15 @@ gate_rows_sched_rt_row() {
             cp $AZOS_OUT/build/disk-ipctest.img.pristine "$disk"
             kimg="$CI_LOG_DIR/${slug}-kernel.elf"; cp "$KERNEL" "$kimg"
             par_ready
-            "$QEMU" -machine virt -nographic -bios default -smp 1 -icount shift=0,sleep=off \
+            "$QEMU_RV" -machine virt -nographic -bios default -smp 1 -icount shift=0,sleep=off \
                 -kernel "$kimg" -global virtio-mmio.force-legacy=false \
                 -drive file="$disk",if=none,format=raw,id=hd0 \
                 -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
-        else
+        elif [ "$isa" = arm ]; then
             if ! a64_kbuild "$feats"; then
                 bad; echo "      the aarch64 kernel (--features $feats) did not build"; return
             fi
-            if ! make $AZOS_OUT/build/disk-aarch64-ipctest.img >/dev/null 2>&1; then
+            if ! logged make $AZOS_OUT/build/disk-aarch64-ipctest.img; then
                 bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-ipctest.img"; return
             fi
             cp $AZOS_OUT/build/disk-aarch64-ipctest.img "$disk"
@@ -2221,21 +2421,29 @@ gate_rows_sched_rt_row() {
                 -global virtio-mmio.force-legacy=false \
                 -drive file="$disk",if=none,format=raw,id=hd0 \
                 -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
+        else
+            kimg="$ROW_DIR/kernel.x86"
+            x86_kbuild "$feats" "$kimg" || { bad; echo "      the x86_64 kernel (--features $feats) did not build"; return; }
+            par_ready
+            X86_CPU="max,-x2apic" x86_qemu "$kimg" "$log" 240 '\[PIFAST\] (PASS|FAIL)' -smp 1 -icount shift=0,sleep=off
+            rm -f "$kimg.features"
         fi
-        local pid=$! i=0
-        while [ "$i" -lt 480 ]; do
-            grep -aqE '\[PIFAST\] (PASS|FAIL)' "$log" 2>/dev/null && { sleep 1; break; }
-            grep -aqiE 'panic|\[FATAL\]|AARCH64-TRAP\] unhandled' "$log" 2>/dev/null && break
-            kill -0 "$pid" 2>/dev/null || break
-            i=$((i + 1)); sleep 0.5
-        done
-        kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+        if [ "$isa" != x86 ]; then
+            local pid=$! i=0
+            while [ "$i" -lt 480 ]; do
+                grep -aqE '\[PIFAST\] (PASS|FAIL)' "$log" 2>/dev/null && { sleep 1; break; }
+                grep -aqiE 'panic|\[FATAL\]|AARCH64-TRAP\] unhandled' "$log" 2>/dev/null && break
+                kill -0 "$pid" 2>/dev/null || break
+                i=$((i + 1)); sleep 0.5
+            done
+            kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+        fi
         rm -f "$disk" "$kimg"
         # Anchor on a copy without the console's bare CRs.
         local clean="$log.txt"
         tr -d '\r' <"$log" >"$clean"
         local loaded
-        loaded="$(grep -a '^\[PIFAST\] isa=[a-z0-9]* loaded calls=' "$clean" | sed -n 1p)"
+        loaded="$(grep -a '^\[PIFAST\] isa=[a-z0-9_]* loaded calls=' "$clean" | sed -n 1p)"
         if grep -aqiE 'panic|\[FATAL\]|AARCH64-TRAP\] unhandled' "$clean"; then
             bad; echo "      the kernel stopped:"; grep -aiE -m3 'panic|\[FATAL\]|AARCH64-TRAP' "$clean" | sed 's/^/      /'
             echo "      log kept: $log"; return
@@ -2271,6 +2479,85 @@ gate_rows_sched_rt_row() {
     par_row pifast_row "pifast: riscv64 no-donation canary" rv "qemu,pifast-donation-canary" CANARY
     par_row pifast_row "pifast: aarch64 inversion" arm "qemu,pifast-smoke" PASS
     par_row pifast_row "pifast: aarch64 no-donation canary" arm "qemu,pifast-donation-canary" CANARY
+    par_row pifast_row "pifast: riscv64 descriptor inversion" rv "qemu,pifast-desc-smoke" PASS
+    par_row pifast_row "pifast: riscv64 descriptor canary" rv "qemu,ipc-desc-no-lend-canary" CANARY
+    par_row pifast_row "pifast: aarch64 descriptor inversion" arm "qemu,pifast-desc-smoke" PASS
+    par_row pifast_row "pifast: aarch64 descriptor canary" arm "qemu,ipc-desc-no-lend-canary" CANARY
+    par_row pifast_row "pifast: x86_64 descriptor inversion" x86 "qemu,pifast-desc-smoke" PASS
+    par_row pifast_row "pifast: x86_64 descriptor canary" x86 "qemu,ipc-desc-no-lend-canary" CANARY
+
+    # Four simultaneously running CPUs, with the shared timer audit enabled.
+    ring_claim_audit_row() {
+        local label="$1" isa="$2" expect="$3" feats="qemu,bench-minimal,ring-claim-audit-probe"
+        local log="$ROW_DIR/console.log" disk="$ROW_DIR/disk.img" kimg="$ROW_DIR/kernel" src_name src
+        local stop='\[VSBENCH\] side=azos done|ring claim audit slot bound|\[FATAL\]|KERNEL PANIC'
+        printf "  %-26s" "${label}..."
+        if [ "$expect" = canary ]; then
+            feats="$feats,ring-claim-audit-overflow-canary"
+            stop='ring claim audit slot bound'
+        fi
+        case "$isa" in
+            rv) src_name=disk-vsbench.img.pristine ;;
+            arm) src_name=disk-aarch64-vsbench.img.pristine ;;
+            x86) src_name=disk-x86_64-vsbench.img.pristine ;;
+        esac
+        src="$AZOS_OUT/build/$src_name"
+        pristine_disk "${src%.pristine}" && cp "$src" "$disk" || { bad; return; }
+        printf 'ipc\n' >"$ROW_DIR/lanes.txt"
+        mcopy -o -i "$disk" "$ROW_DIR/lanes.txt" ::VSBLANES.TXT || { bad; return; }
+        case "$isa" in
+            rv) kbuild "$feats" && cp "$KERNEL" "$kimg" || { bad; return; } ;;
+            arm) a64_kbuild "$feats" && cp "$A64_IMG" "$kimg" || { bad; return; } ;;
+            x86) x86_kbuild "$feats" "$kimg" || { bad; return; } ;;
+        esac
+        par_ready
+        local drive=(-drive "file=$disk,if=none,format=raw,id=hd0" -device virtio-blk-device,drive=hd0)
+        if [ "$isa" = x86 ]; then
+            X86_CPU="max,-x2apic" x86_qemu "$kimg" "$log" 180 "$stop" -smp 4 "${drive[@]}" || { bad; return; }
+        else
+            while [ "$(qemu_count)" -ge 4 ]; do sleep 2; done
+            if [ "$isa" = rv ]; then
+                "$QEMU_RV" -machine virt -bios default -smp 4 -accel tcg,thread=multi -nographic \
+                    -kernel "$kimg" -global virtio-mmio.force-legacy=false "${drive[@]}" </dev/null >"$log" 2>&1 &
+            else
+                "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 4 -nographic \
+                    -kernel "$kimg" -global virtio-mmio.force-legacy=false "${drive[@]}" </dev/null >"$log" 2>&1 &
+            fi
+            local pid=$! i=0
+            while [ "$i" -lt 360 ] && kill -0 "$pid" 2>/dev/null; do
+                grep -aqE "$stop" "$log" && break
+                i=$((i + 1)); sleep 0.5
+            done
+            kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+        fi
+        rm -f "$kimg" "$kimg.features" "$disk"
+        local clean="$ROW_DIR/console.txt" passes
+        tr -d '\r' <"$log" >"$clean"
+        if [ "$expect" = canary ]; then
+            if grep -aqF 'ring claim audit slot bound' "$clean" && grep -aqF 'KERNEL PANIC' "$clean"; then
+                ok; return
+            fi
+        else
+            passes=$(awk '
+                /\[VSBENCH\] azos tail yield/ { load=1 }
+                /\[VSBENCH\] side=azos done/ { exit }
+                load && /\[RING-CLAIM-AUDIT\] pass cpus=4$/ { ++n }
+                load && /\[VSBENCH\] azos (ipc-|ring-|frame-|notify-).* ns\/op/ { last=n }
+                END { print last+0 }
+            ' "$clean")
+            if [ "$passes" -gt 0 ] && grep -aqE '\[VSBENCH\] azos ipc-roundtrip = [0-9]+ ns/op' "$clean" \
+                && grep -aqF '[VSBENCH] side=azos done' "$clean" \
+                && ! grep -aqE 'KERNEL PANIC|\[PANIC\]|\[FATAL\]|AARCH64-TRAP\] unhandled' "$clean"; then
+                ok; echo "      audit passes during IPC lanes: $passes"; return
+            fi
+        fi
+        bad; echo "      audit/IPC verdict failed; log kept: $log"
+    }
+    par_row ring_claim_audit_row "sched: ring claim audit under IPC load (rv)" rv pass
+    par_row ring_claim_audit_row "sched: ring claim audit under IPC load (arm)" arm pass
+    par_row ring_claim_audit_row "sched: ring claim audit under IPC load (x86)" x86 pass
+    par_row ring_claim_audit_row "sched: ring claim audit overflow canary (rv)" rv canary
+    par_row ring_claim_audit_row "sched: ring claim audit overflow canary (arm)" arm canary
 } # gate rows
 
 # gate-slot: portwait_row 10
@@ -2287,7 +2574,7 @@ gate_rows_portwait_row() {
     # canary 5.002 s and 5.003 s). Compile-error bucket: a build failure is
     # its own FAIL.
     portwait_row() { # portwait_row <label> <isa: rv|arm> <features> <expect: PASS|CANARY>
-        local label="$1" isa="$2" feats="$3" expect="$4" P_VERDICTS=5
+        local label="$1" isa="$2" feats="$3" expect="$4" P_VERDICTS=6
         if [ "$isa" = rv ]; then kbuild "$feats" || return; fi
         printf "  %-26s" "${label}..."
         mkdir -p "$CI_LOG_DIR"
@@ -2300,7 +2587,7 @@ gate_rows_portwait_row() {
             cp $AZOS_OUT/build/disk-ipctest.img.pristine "$disk"
             kimg="$CI_LOG_DIR/${slug}-kernel.elf"; cp "$KERNEL" "$kimg"
             par_ready
-            "$QEMU" -machine virt -nographic -bios default -smp 4 -kernel "$kimg" \
+            "$QEMU_RV" -machine virt -nographic -bios default -smp 4 -kernel "$kimg" \
                 -global virtio-mmio.force-legacy=false \
                 -drive file="$disk",if=none,format=raw,id=hd0 \
                 -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
@@ -2308,7 +2595,7 @@ gate_rows_portwait_row() {
             if ! a64_kbuild "$feats"; then
                 bad; echo "      the aarch64 kernel (--features $feats) did not build"; return
             fi
-            if ! make $AZOS_OUT/build/disk-aarch64-ipctest.img >/dev/null 2>&1; then
+            if ! logged make $AZOS_OUT/build/disk-aarch64-ipctest.img; then
                 bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-ipctest.img"; return
             fi
             cp $AZOS_OUT/build/disk-aarch64-ipctest.img "$disk"
@@ -2341,7 +2628,7 @@ gate_rows_portwait_row() {
         fails="$(grep -a '^\[IPCTEST\]  FAIL  P/' "$clean")"
         if [ "$expect" = PASS ]; then
             if [ "$oks" = "$P_VERDICTS" ] && [ -z "$fails" ]; then
-                ok; grep -a '^\[IPCTEST\] P: \(timer\|timeout\) wait' "$clean" | sed 's/^\[IPCTEST\] /      /'
+                ok; grep -a '^\[IPCTEST\] P: \(timer\|timeout\|periodic\)' "$clean" | sed 's/^\[IPCTEST\] /      /'
                 rm -f "$log" "$clean"
             else
                 bad; echo "      phase P: ${oks} of ${P_VERDICTS} verdicts ok"
@@ -2429,18 +2716,6 @@ tracectl stream -n 20000 -t 60000 -q
 tracectl stream -n 40 -c sched,irq" 240 \
             "[TRACE] tracer on: 4 CPUs" "tracectl: read 20000 records from 4 cpus" "drops=0 lost=0" \
             "tracectl: classes sched=" " sched_switch prev=" " irq_entry irq=" "tracectl: read 40 records from 4 cpus"
-} # gate rows
-
-# gate-slot: linux_execve_into_another_row_ush_isa 20
-gate_rows_linux_execve_row_scheduling_canary_ush_isa() {
-                # The exec'd image runs at its own row's class and priority
-                # (BUSYBOX.ELF's row is a notch away from LXHELLO.ELF's under
-                # this test). Canary `exec-row-sched-canary`: the caller row's
-                # priority stays, and the line reads prio=25.
-                USH_DISK=busybox USH_FAULTS=3 USH_FORBID="$RECOVERY_PROMPT_RE" par_row ushell_row "linux: execve row scheduling canary ($ush_isa)" "$ush_isa" "$ush_feat,exec-row-sched-canary" FAIL \
-                    "busybox sh -c 'echo x > /fat/BBX.TXT && echo bb-fat-ok; exec /fat/LXHELLO.ELF from-bb'
-echo after-x \$?" 180 \
-                    "bb-fat-ok" "execve into row LXHELLO.ELF (from row BUSYBOX.ELF)" "class=best_effort prio=27"
 } # gate rows
 
 # gate-slot: prof_pmu_overflow_samples_ush_isa 20
@@ -2553,4 +2828,285 @@ gate_rows_energy_en_name_i3_canary() {
 # gate-slot: thermal_th_name_throttle_degrade_recover 20
 gate_rows_thermal_th_name_tick_canary() {
         par_row thermal_row "thermal: $th_name tick canary" "$th_isa" "qemu,thermal-tick-canary" throttle
+} # gate rows
+
+# gate-slot: ktest_ipc_timing_icount_rv 50
+gate_rows_ktest_resv_balance_rv() {
+    # ENERGY off and IRQ_THREADED on: every hart holds the irq thread's reservation, and the density word the balancer reads
+    # exists without the energy build. `canary=resv-out-of-balance`: an admission keeps its hart out of balancing.
+    ktest_row_resv() {
+        local isa="$2" defc cfg
+        defc="$(gate_defc "$([ "$isa" = arm ] && echo a64 || echo rv)" "$KTEST_FEATS")"
+        mkdir -p "$CI_LOG_DIR"
+        cfg="$(cd "$CI_LOG_DIR" && pwd)/ktest-resv-${isa}.config"
+        { grep -v -E '^(# )?CONFIG_(ENERGY|IRQ_THREADED)[= ]' "${REPO_ROOT}/config/defconfigs/${defc}.config"; echo "# CONFIG_ENERGY is not set"; echo "CONFIG_IRQ_THREADED=y"; } >"$cfg" \
+            && (cd "$REPO_ROOT" && KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1) \
+            && grep -q "^CONFIG_IRQ_THREADED=y" "$cfg" && ! grep -q "^CONFIG_ENERGY=y" "$cfg" \
+            || { printf "  %-26s" "$1..."; bad; echo "      could not make a Kconfig with ENERGY off and IRQ_THREADED on ($cfg)"; return; }
+        if [ "$isa" = rv ]; then KCONFIG_CONFIG="$cfg" ktest_row "$@"; else AARCH64_CONFIG="$cfg" ktest_row "$@"; fi
+    }
+    par "ktest resv balance (rv)" ktest_row_resv "ktest resv balance (rv)" rv "" "" "" '^ok [0-9]+ - reservation_keeps_hart_in_balance$'
+    par "ktest resv balance canary (rv)" ktest_row_resv "ktest resv balance canary (rv)" rv "" "reservation_keeps_hart_in_balance" "canary=resv-out-of-balance"
+    par "ktest resv balance (arm)" ktest_row_resv "ktest resv balance (arm)" arm "" "" "" '^ok [0-9]+ - reservation_keeps_hart_in_balance$'
+    par "ktest resv balance canary (arm)" ktest_row_resv "ktest resv balance canary (arm)" arm "" "reservation_keeps_hart_in_balance" "canary=resv-out-of-balance"
+} # gate rows
+
+# gate-slot: ktest_x86 50
+gate_rows_ktest_resv_balance_canary_x86() {
+    # The reservation is the test's own.
+    par "ktest resv balance canary (x86)" x86_ktest_row "ktest resv balance canary (x86)" "" "reservation_keeps_hart_in_balance" "canary=resv-out-of-balance"
+} # gate rows
+
+# gate-slot: ktest_ipc_timing_icount_rv 60
+gate_rows_ktest_fair_wake_rv() {
+    # `canary=fair-wake-preempt`: a fair wake never asks the waking CPU to reschedule.
+    par "ktest fair wake (rv)" ktest_row "ktest fair wake (rv)" rv "" "" "" '^ok [0-9]+ - fair_wake_takes_the_cpu$'
+    par "ktest fair wake canary (rv)" ktest_row "ktest fair wake canary (rv)" rv "" "fair_wake_takes_the_cpu" "canary=fair-wake-preempt"
+    par "ktest fair wake (arm)" ktest_row "ktest fair wake (arm)" arm "" "" "" '^ok [0-9]+ - fair_wake_takes_the_cpu$'
+    par "ktest fair wake canary (arm)" ktest_row "ktest fair wake canary (arm)" arm "" "fair_wake_takes_the_cpu" "canary=fair-wake-preempt"
+} # gate rows
+
+# gate-slot: ktest_ipc_timing_icount_rv 66
+gate_rows_ktest_domain_runnable_rv() {
+    # `canary=runnable-lost-leave`: a task that stops competing stays in its Domain's count.
+    par "ktest domain runnable (rv)" ktest_row "ktest domain runnable (rv)" rv "" "" "" '^ok [0-9]+ - domain_runnable_follows_the_pool$'
+    par "ktest domain runnable canary (rv)" ktest_row "ktest domain runnable canary (rv)" rv "" "domain_runnable_follows_the_pool" "canary=runnable-lost-leave"
+    par "ktest domain runnable (arm)" ktest_row "ktest domain runnable (arm)" arm "" "" "" '^ok [0-9]+ - domain_runnable_follows_the_pool$'
+    par "ktest domain runnable canary (arm)" ktest_row "ktest domain runnable canary (arm)" arm "" "domain_runnable_follows_the_pool" "canary=runnable-lost-leave"
+} # gate rows
+
+# gate-slot: ktest_x86 66
+gate_rows_ktest_domain_runnable_x86() {
+    par "ktest domain runnable (x86)" x86_ktest_row "ktest domain runnable (x86)" "" "" "" "" '^ok [0-9]+ - domain_runnable_follows_the_pool$'
+    par "ktest domain runnable canary (x86)" x86_ktest_row "ktest domain runnable canary (x86)" "" "domain_runnable_follows_the_pool" "canary=runnable-lost-leave"
+} # gate rows
+
+# gate-slot: ktest_ipc_timing_icount_rv 65
+gate_rows_ktest_cpu_pressure_rv() {
+    # `canary=psi-lost-unready`: a task off a ready queue stays in its Domain's ready count.
+    par "ktest cpu pressure (rv)" ktest_row "ktest cpu pressure (rv)" rv "" "" "" '^ok [0-9]+ - cpu_pressure_counts_a_stall_once$'
+    par "ktest cpu pressure canary (rv)" ktest_row "ktest cpu pressure canary (rv)" rv "" "cpu_pressure_counts_a_stall_once" "canary=psi-lost-unready"
+    par "ktest cpu pressure (arm)" ktest_row "ktest cpu pressure (arm)" arm "" "" "" '^ok [0-9]+ - cpu_pressure_counts_a_stall_once$'
+    par "ktest cpu pressure canary (arm)" ktest_row "ktest cpu pressure canary (arm)" arm "" "cpu_pressure_counts_a_stall_once" "canary=psi-lost-unready"
+} # gate rows
+
+# gate-slot: ktest_x86 65
+gate_rows_ktest_cpu_pressure_x86() {
+    par "ktest cpu pressure (x86)" x86_ktest_row "ktest cpu pressure (x86)" "" "" "" "" '^ok [0-9]+ - cpu_pressure_counts_a_stall_once$'
+    par "ktest cpu pressure canary (x86)" x86_ktest_row "ktest cpu pressure canary (x86)" "" "cpu_pressure_counts_a_stall_once" "canary=psi-lost-unready"
+} # gate rows
+
+# gate-slot: ktest_x86 60
+gate_rows_ktest_fair_wake_x86() {
+    par "ktest fair wake (x86)" x86_ktest_row "ktest fair wake (x86)" "" "" "" "" '^ok [0-9]+ - fair_wake_takes_the_cpu$'
+    par "ktest fair wake canary (x86)" x86_ktest_row "ktest fair wake canary (x86)" "" "fair_wake_takes_the_cpu" "canary=fair-wake-preempt"
+} # gate rows
+
+# gate-slot: ktest_ipc_timing_icount_rv 70
+gate_rows_ktest_async_lend_rv() {
+    # The lend holds at the port's ceiling, outside the band, and ends with its source or its bound. One canary takes out each rule.
+    local isa c
+    for isa in rv arm; do
+        par "ktest async lend ($isa)" ktest_row "ktest async lend ($isa)" "$isa" "" "" "" '^ok [0-9]+ - async_lend_holds_its_rules$'
+        for c in async-lend-unbounded async-lend-above-ceiling async-lend-into-rt-band; do
+            par "ktest async lend canary $c ($isa)" ktest_row "ktest async lend canary $c ($isa)" "$isa" "" "async_lend_holds_its_rules" "canary=$c"
+        done
+    done
+} # gate rows
+
+# gate-slot: ktest_x86 70
+gate_rows_ktest_async_lend_x86() {
+    local c
+    par "ktest async lend (x86)" x86_ktest_row "ktest async lend (x86)" "" "" "" "" '^ok [0-9]+ - async_lend_holds_its_rules$'
+    for c in async-lend-unbounded async-lend-above-ceiling async-lend-into-rt-band; do
+        par "ktest async lend canary $c (x86)" x86_ktest_row "ktest async lend canary $c (x86)" "" "async_lend_holds_its_rules" "canary=$c"
+    done
+} # gate rows
+
+# gate-slot: ktest_ipc_timing_icount_rv 80
+gate_rows_ktest_slice_timer_rv() {
+    # `canary=slice-timer-off`: no dispatch arms the end of a fair slice, so two hogs trade at the tick, and nothing covers a wake: each one
+    # sends the interrupt.
+    par "ktest slice timer (rv)" ktest_row "ktest slice timer (rv)" rv "" "" "" '^ok [0-9]+ - fair_slice_ends_by_timer$'
+    par "ktest slice timer canary (rv)" ktest_row "ktest slice timer canary (rv)" rv "" "covered_wake_sends_no_ipi fair_slice_ends_by_timer" "canary=slice-timer-off" '^not ok [0-9]+ - fair_slice_ends_by_timer # the hogs traded no faster than the tick$'
+    par "ktest slice timer (arm)" ktest_row "ktest slice timer (arm)" arm "" "" "" '^ok [0-9]+ - fair_slice_ends_by_timer$'
+    par "ktest slice timer canary (arm)" ktest_row "ktest slice timer canary (arm)" arm "" "covered_wake_sends_no_ipi fair_slice_ends_by_timer" "canary=slice-timer-off" '^not ok [0-9]+ - fair_slice_ends_by_timer # the hogs traded no faster than the tick$'
+} # gate rows
+
+# gate-slot: ktest_x86 80
+gate_rows_ktest_slice_timer_x86() {
+    par "ktest slice timer (x86)" x86_ktest_row "ktest slice timer (x86)" "" "" "" "" '^ok [0-9]+ - fair_slice_ends_by_timer$'
+    par "ktest slice timer canary (x86)" x86_ktest_row "ktest slice timer canary (x86)" "" "covered_wake_sends_no_ipi fair_slice_ends_by_timer" "canary=slice-timer-off" "" '^not ok [0-9]+ - fair_slice_ends_by_timer # the hogs traded no faster than the tick$'
+} # gate rows
+
+# gate-slot: ktest_ipc_timing_icount_rv 80
+gate_rows_ktest_doorbell_rv() {
+    # `canary=doorbell-every-wake`: every wake on another CPU sends the interrupt, so none is skipped.
+    par "ktest doorbell (rv)" ktest_row "ktest doorbell (rv)" rv "" "" "" '^ok [0-9]+ - covered_wake_sends_no_ipi$'
+    par "ktest doorbell canary (rv)" ktest_row "ktest doorbell canary (rv)" rv "" "covered_wake_sends_no_ipi" "canary=doorbell-every-wake"
+    par "ktest doorbell (arm)" ktest_row "ktest doorbell (arm)" arm "" "" "" '^ok [0-9]+ - covered_wake_sends_no_ipi$'
+    par "ktest doorbell canary (arm)" ktest_row "ktest doorbell canary (arm)" arm "" "covered_wake_sends_no_ipi" "canary=doorbell-every-wake"
+} # gate rows
+
+# gate-slot: ktest_x86 80
+gate_rows_ktest_doorbell_x86() {
+    par "ktest doorbell (x86)" x86_ktest_row "ktest doorbell (x86)" "" "" "" "" '^ok [0-9]+ - covered_wake_sends_no_ipi$'
+    par "ktest doorbell canary (x86)" x86_ktest_row "ktest doorbell canary (x86)" "" "covered_wake_sends_no_ipi" "canary=doorbell-every-wake"
+} # gate rows
+
+# gate-slot: ktest_ipc_timing_icount_rv 80
+gate_rows_ktest_idle_word_rv() {
+    # `canary=idle-word-ignored`: a waker never uses the word an idle CPU watches, so it sends the interrupt.
+    par "ktest idle word (rv)" ktest_row "ktest idle word (rv)" rv "" "" "" '^ok [0-9]+ - polling_idle_wakes_without_ipi$'
+    par "ktest idle word canary (rv)" ktest_row "ktest idle word canary (rv)" rv "" "polling_idle_wakes_without_ipi" "canary=idle-word-ignored"
+    par "ktest idle word (arm)" ktest_row "ktest idle word (arm)" arm "" "" "" '^ok [0-9]+ - polling_idle_wakes_without_ipi$'
+    par "ktest idle word canary (arm)" ktest_row "ktest idle word canary (arm)" arm "" "polling_idle_wakes_without_ipi" "canary=idle-word-ignored"
+} # gate rows
+
+# gate-slot: ktest_x86 80
+gate_rows_ktest_idle_word_x86() {
+    par "ktest idle word (x86)" x86_ktest_row "ktest idle word (x86)" "" "" "" "" '^ok [0-9]+ - polling_idle_wakes_without_ipi$'
+    par "ktest idle word canary (x86)" x86_ktest_row "ktest idle word canary (x86)" "" "polling_idle_wakes_without_ipi" "canary=idle-word-ignored"
+} # gate rows
+
+# gate-slot: ktest_ipc_timing_icount_rv 80
+gate_rows_ktest_wake_place_rv() {
+    # `canary=wake-place-by-residents`: a fair wake goes where the fewest tasks live, asleep or not, so it leaves its idle CPU.
+    par "ktest wake place (rv)" ktest_row "ktest wake place (rv)" rv "" "" "" '^ok [0-9]+ - idle_previous_cpu_keeps_the_task$'
+    par "ktest wake place canary (rv)" ktest_row "ktest wake place canary (rv)" rv "" "idle_previous_cpu_keeps_the_task" "canary=wake-place-by-residents" '^not ok [0-9]+ - idle_previous_cpu_keeps_the_task # a task left the idle CPU it ran on$'
+    par "ktest wake place (arm)" ktest_row "ktest wake place (arm)" arm "" "" "" '^ok [0-9]+ - idle_previous_cpu_keeps_the_task$'
+    par "ktest wake place canary (arm)" ktest_row "ktest wake place canary (arm)" arm "" "idle_previous_cpu_keeps_the_task" "canary=wake-place-by-residents" '^not ok [0-9]+ - idle_previous_cpu_keeps_the_task # a task left the idle CPU it ran on$'
+} # gate rows
+
+# gate-slot: ktest_x86 80
+gate_rows_ktest_wake_place_x86() {
+    par "ktest wake place (x86)" x86_ktest_row "ktest wake place (x86)" "" "" "" "" '^ok [0-9]+ - idle_previous_cpu_keeps_the_task$'
+    par "ktest wake place canary (x86)" x86_ktest_row "ktest wake place canary (x86)" "" "idle_previous_cpu_keeps_the_task" "canary=wake-place-by-residents" "" '^not ok [0-9]+ - idle_previous_cpu_keeps_the_task # a task left the idle CPU it ran on$'
+} # gate rows
+
+# gate-slot: ktest_ipc_timing_icount_rv 80
+gate_rows_ktest_qos_slice_rv() {
+    # `canary=qos-hint-weighs`: a latency hint also quadruples the weight, so the task takes more than its share.
+    par "ktest qos slice (rv)" ktest_row "ktest qos slice (rv)" rv "" "" "" '^ok [0-9]+ - latency_hint_keeps_the_share$'
+    par "ktest qos slice canary (rv)" ktest_row "ktest qos slice canary (rv)" rv "" "latency_hint_keeps_the_share" "canary=qos-hint-weighs"
+    par "ktest qos slice (arm)" ktest_row "ktest qos slice (arm)" arm "" "" "" '^ok [0-9]+ - latency_hint_keeps_the_share$'
+    par "ktest qos slice canary (arm)" ktest_row "ktest qos slice canary (arm)" arm "" "latency_hint_keeps_the_share" "canary=qos-hint-weighs"
+} # gate rows
+
+# gate-slot: ktest_x86 80
+gate_rows_ktest_qos_slice_x86() {
+    par "ktest qos slice (x86)" x86_ktest_row "ktest qos slice (x86)" "" "" "" "" '^ok [0-9]+ - latency_hint_keeps_the_share$'
+    par "ktest qos slice canary (x86)" x86_ktest_row "ktest qos slice canary (x86)" "" "latency_hint_keeps_the_share" "canary=qos-hint-weighs"
+} # gate rows
+
+# gate-slot: ktest_ipc_timing_icount_rv 80
+gate_rows_ktest_domain_share_rv() {
+    # `canary=domain-share-flat`: declared shares are ignored, so the Domain with more tasks gets more CPU.
+    par "ktest domain share (rv)" ktest_row "ktest domain share (rv)" rv "" "" "" '^ok [0-9]+ - domains_share_a_cpu_evenly$'
+    par "ktest domain share canary (rv)" ktest_row "ktest domain share canary (rv)" rv "" "domains_share_a_cpu_evenly" "canary=domain-share-flat"
+    par "ktest domain share (arm)" ktest_row "ktest domain share (arm)" arm "" "" "" '^ok [0-9]+ - domains_share_a_cpu_evenly$'
+    par "ktest domain share canary (arm)" ktest_row "ktest domain share canary (arm)" arm "" "domains_share_a_cpu_evenly" "canary=domain-share-flat"
+} # gate rows
+
+# gate-slot: ktest_x86 80
+gate_rows_ktest_domain_share_x86() {
+    par "ktest domain share (x86)" x86_ktest_row "ktest domain share (x86)" "" "" "" "" '^ok [0-9]+ - domains_share_a_cpu_evenly$'
+    par "ktest domain share canary (x86)" x86_ktest_row "ktest domain share canary (x86)" "" "domains_share_a_cpu_evenly" "canary=domain-share-flat"
+} # gate rows
+
+# gate-slot: ktest_ipc_timing_icount_rv 80
+gate_rows_ktest_domain_cap_rv() {
+    # `canary=domain-cap-off`: a Domain past its ceiling runs on. `canary=domain-cap-holds-owner`: a lock owner held back before its
+    # waiter came stays held back until the budget returns.
+    par "ktest domain cap (rv)" ktest_row "ktest domain cap (rv)" rv "" "" "" '^ok [0-9]+ - capped_domain_keeps_to_its_ceiling$
+^ok [0-9]+ - held_back_owner_runs_for_its_waiter$'
+    par "ktest domain cap canary off (rv)" ktest_row "ktest domain cap canary off (rv)" rv "" "capped_domain_keeps_to_its_ceiling" "canary=domain-cap-off"
+    par "ktest domain cap canary owner (rv)" ktest_row "ktest domain cap canary owner (rv)" rv "" "held_back_owner_runs_for_its_waiter" "canary=domain-cap-holds-owner"
+    par "ktest domain cap (arm)" ktest_row "ktest domain cap (arm)" arm "" "" "" '^ok [0-9]+ - capped_domain_keeps_to_its_ceiling$
+^ok [0-9]+ - held_back_owner_runs_for_its_waiter$'
+    par "ktest domain cap canary off (arm)" ktest_row "ktest domain cap canary off (arm)" arm "" "capped_domain_keeps_to_its_ceiling" "canary=domain-cap-off"
+    par "ktest domain cap canary owner (arm)" ktest_row "ktest domain cap canary owner (arm)" arm "" "held_back_owner_runs_for_its_waiter" "canary=domain-cap-holds-owner"
+} # gate rows
+
+# gate-slot: ktest_x86 80
+gate_rows_ktest_domain_cap_x86() {
+    par "ktest domain cap (x86)" x86_ktest_row "ktest domain cap (x86)" "" "" "" "" '^ok [0-9]+ - capped_domain_keeps_to_its_ceiling$
+^ok [0-9]+ - held_back_owner_runs_for_its_waiter$'
+    par "ktest domain cap canary off (x86)" x86_ktest_row "ktest domain cap canary off (x86)" "" "capped_domain_keeps_to_its_ceiling" "canary=domain-cap-off"
+    par "ktest domain cap canary owner (x86)" x86_ktest_row "ktest domain cap canary owner (x86)" "" "held_back_owner_runs_for_its_waiter" "canary=domain-cap-holds-owner"
+} # gate rows
+
+# gate-slot: asym_y_asym_isa 50
+gate_rows_asym_eas_asym_isa() {
+    # The energy model of the asymmetric DTB's two clusters, on the energy build. QEMU's CPUs do not differ in speed or power:
+    # the row proves the placement logic on the installed model, not the energy it saves. The built-in topology's mode is
+    # `performance`, so wake-up placement does not consult the model here; the test asks `eas_place` itself.
+    eas_row() { ASYM_EXTRA=",CONFIG_ENERGY=y" asym_row "$@"; }
+    par "asym eas ($asym_isa)" eas_row "asym eas ($asym_isa)" "$asym_isa" y "" "" '^\[ENERGY\] dtb: 6 cpu node(s), 2 OPP table(s)
+^ok [0-9]+ - asym_eas_light_task_on_little$
+^ok [0-9]+ - asym_eas_overutilised_falls_back$'
+    par "asym eas canary ($asym_isa)" eas_row "asym eas canary ($asym_isa)" "$asym_isa" y "asym_eas_light_task_on_little asym_eas_overutilised_falls_back" "eas-place-ignores-model"
+} # gate rows
+
+# gate-slot: aslr_places_row 10
+gate_rows_aslr_places_row() {
+# Native image placement (Kconfig USER_ASLR, crates/core/sched/src/aslr_draw.rs): abitest starts abichild six times for
+# each of the image (`aslr-where`: the page of a static, and whether it is below 4 MiB, the link address area), the stack
+# (a local), the mmap area (the vDSO task page) and the vDSO, and prints `[ABITEST] aslr: places seen=<distinct images>
+# near=<at the link address> spawns=<reaped> stack=<distinct> mmap=<distinct> vdso=<distinct>`. Measured in the guest,
+# judged here: one boot knows which of three outcomes is right.
+#   ok       the draws move all four: more than one place each, six reaped.
+#   noseed   `aslr-no-seed-smoke` (the generator never seeds): one place each, all six images at the link address.
+#   canary   `aslr-fixed-seed-canary` (image, stack and mmap draw the same word every time): one place each, no image at
+#            the link address.
+#   vdso     `vdso-fixed-canary` (every vDSO draw takes the fixed slot): the image moves, one vDSO base.
+# A child of the vDSO probe counts only once it read a moving time from its own vDSO.
+aslr_places_row() { # <label> <features> <ok|noseed|canary|vdso>
+    local label="$1" feats="$2" want="$3"
+    printf "  %-26s" "${label}..."
+    local log kcopy dcopy
+    log="$ROW_DIR/boot.log"; kcopy="$ROW_DIR/kernel"; dcopy="$ROW_DIR/disk.img"
+    if ! a64_kbuild "$feats"; then bad; echo "      aarch64 kernel ($feats) did not build"; return; fi
+    if ! logged make $AZOS_OUT/build/disk-aarch64-abitest.img; then
+        bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-abitest.img"; return
+    fi
+    cp "$A64_IMG" "$kcopy"; cp $AZOS_OUT/build/disk-aarch64-abitest.img "$dcopy"
+    par_ready
+    "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic \
+        -kernel "$kcopy" -global virtio-mmio.force-legacy=false \
+        -drive file="$dcopy",if=none,format=raw,id=hd0 \
+        -device virtio-blk-device,drive=hd0 -device virtio-rng-device >"$log" 2>&1 &
+    local pid=$! i=0 fault='panic|\[FATAL\]|AARCH64-TRAP\] unhandled|AUTORUN\] REFUSED' last='aslr: places seen=.* vdso=[0-9]'
+    while [ "$i" -lt 240 ]; do
+        grep -aqE "$last" "$log" 2>/dev/null && break
+        grep -aqiE "$fault" "$log" 2>/dev/null && break
+        kill -0 "$pid" 2>/dev/null || break
+        i=$((i + 1)); sleep 1
+    done
+    kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+    rm -f "$kcopy" "$dcopy"
+    if grep -aqiE "$fault" "$log" 2>/dev/null; then
+        bad; echo "      the kernel faulted or refused abitest:"
+        grep -aiE -m3 "$fault" "$log" | tr -d '\r' | sed 's|^|        |'
+        echo "      log kept: $log"; return
+    fi
+    local line got
+    line="$(grep -a "\[ABITEST\] aslr: places seen=" "$log" | tr -d '\r' | sed -n '1p')"
+    if [ -z "$line" ]; then bad; echo "      abitest never reached its aslr check"; echo "      log kept: $log"; return; fi
+    # "<seen> <near> <spawns> <stack> <mmap> <vdso>"
+    got="$(printf '%s' "$line" | sed 's/.*places//; s/[a-z]*=//g; s/^ *//; s/ *$//')"
+    case "$want:$got" in
+    "noseed:1 6 6 1 1 1" | "canary:1 0 6 1 1 "[1-6] | "ok:"[2-6]" "[0-6]" 6 "[2-6]" "[2-6]" "[2-6] | "vdso:"[2-6]" "[0-6]" 6 "[2-6]" "[2-6]" 1") ok; rm -f "${log:?}"; return ;;
+    esac
+    bad; echo "      not the outcome of '$want': $line"; echo "      log kept: $log"
+}
+par_row aslr_places_row "aarch64 aslr: image moves per spawn"       qemu                        ok
+par_row aslr_places_row "aarch64 aslr: no seed stays at the link"   qemu,aslr-no-seed-smoke     noseed
+par_row aslr_places_row "aarch64 aslr: fixed seed canary"           qemu,aslr-fixed-seed-canary canary
+par_row aslr_places_row "aarch64 aslr: fixed vDSO canary"           qemu,vdso-fixed-canary      vdso
+} # gate rows
+
+# gate-slot: orphan_row 40
+gate_rows_rv_refused_stop_stale_canary() {
+host_job mutant_row "rv: refused stop keeps a stale entry canary" rv-refused-stop-stale
 } # gate rows

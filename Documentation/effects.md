@@ -15,6 +15,17 @@ that principal is allowed. Every refusal leaves a decision record that
 
 ## Effect gate and actuation authority
 
+**Bus actuators.** A device on an I2C or SPI bus that moves something (a motor controller, a servo driver) is marked
+`class = "actuator"` in the grant that names it. Only an actuation row may write it: the topology refuses any other
+ring-3 row a `WRITE` grant of it, and the kernel's I2C and SPI servers refuse and record a write from a caller whose row
+is not one, whatever its capability says. The record names the row, the device and the operation, never the bytes.
+A row that runs on a period declares `period_us`, `stale_after_us` and `safe_op`; a periodic row with no safe operation
+is not admitted. Each admitted write of such a row to a marked device stamps the row. When `stale_after_us` pass with
+no write, the system watchdog's pass finds the output stale and the flusher runs the row's `safe_op` on each marked device
+the row may write, once per stale output, and records each with `Rule::SafeState` (cause 6, stale output). Which function
+a `safe_op` name runs is the device driver's to register; a name nobody registered is refused and recorded, and the
+device stays as it was.
+
 **Who may cause an effect.** The caller first resolves a capability. For the
 kernel-hosted `Motor` interface, one wheel is one endpoint (`motor.0`,
 `motor.1`); the wheel is the endpoint's badge, so there is no wheel argument that
@@ -38,7 +49,9 @@ reaches the loop only with both admitted; neither op can fail once admitted,
 so the gate never compensates (a compensation would put the kernel's hold on a
 wheel for a command that moved nothing). Each wheel then names its caller, and
 the caller's exit puts a stop on the loop's channel as well as on the wheels
-(`motor_commander::exit_stop`). It is the ring-3 behaviour engine's way to command
+(`motor_commander::exit_stop`). A wheel that refuses that stop is a refused safe state:
+the machine stops, or a drone in the air lands. A wheel that refuses the stop of the
+motor-command watchdog is asked again on every tick until it takes it. It is the ring-3 behaviour engine's way to command
 the robot (`COMPCLI.ELF`).
 
 **The gate.** `azos_actuation::effect_gate` is the second check. It is built with
@@ -55,7 +68,8 @@ interface: the same op as the call, through the gate.
 An effect is described by an `Effect`: a kind, a class, a subject (the device;
 for a motor, the wheel), the asking task id, and two kind-specific arguments (for
 a motor, direction and duty percent). Its 20-byte payload is what the flight
-recorder stores.
+recorder stores: bytes 0..16 hold those words and bytes 16..20 the permit id
+(see below), zero.
 
 | Kind constant      | Value | Effect                      |
 |--------------------|-------|-----------------------------|
@@ -71,7 +85,7 @@ recorder stores.
 | `KIND_OTA_APPLY`   | 10    | a step of applying an update: staging, the slot switch |
 | `KIND_RT_TIME`     | 11    | a real-time (deadline) reservation |
 | `KIND_PAYLOAD`     | 12    | a payload actuator command (spray pump, gripper, camera shutter) from the companion link; pump off and gripper at rest are `Safe` |
-| `KIND_ESC`         | 13    | one ESC channel written by the flight mixer; a throttle of 0 is `Safe`, a channel a wheel owns is refused, and a move is recorded when it is 5 % or more from the last recorded throttle |
+| `KIND_ESC`         | 13    | one ESC channel written by the flight mixer; a throttle below the last recorded one is `Safe` (0 is the ESC's safe state), a channel a wheel owns is refused, and a move is recorded when it is 5 % or more from the last recorded throttle. A raise that finds no room for its record is not made: the motor gets the part of it that needs none (under 5 %), and a warning counts it. While the recorder stays full a motor that made a large correction comes back only that far, which costs a multirotor balance |
 
 | `Class`      | Meaning                                                            | Refused when it cannot be recorded |
 |--------------|--------------------------------------------------------------------|------------------------------------|
@@ -89,6 +103,24 @@ medium opened); the op does not run and the
 medium is untouched. With the option off these three effects are `Reversible`:
 queued, not flushed, and not recorded at all under a `full` row. `class_of`
 chooses the class; the class byte 2 appears only in a build with the option.
+
+**The once-only permit (reserved).** A later version lets one approved physical
+or external effect run exactly once: a permit is an id and the hash of the
+intent it allows, and a replay of the same permit is refused. Nothing mints or
+consumes a permit yet; the room for it is fixed so that a record written then
+cannot be read as a record without one. The id is a little-endian `u32` in
+bytes 16..20 of the effect record's payload (`azos_abi::permit`), and 0 means no
+permit, which is every effect today. A reader that finds any other value
+refuses the record (`Effect::from_payload` returns `None`, the Perfetto export
+shows it undecoded): it never skips the word and reads the effect as unpermitted,
+because a record whose permit was dropped would look like an effect nothing
+approved. The intent hash is 32 bytes of SHA-256, held by the permit; a second
+record of kind `LOG_EVT_EFFECT_INTENT` (reserved, no writer) will carry the id
+and the first 16 bytes of the hash, so the two records pair by the id. A record
+that carries an id belongs to a flight-recorder file of version 3 or later
+(`EFFECT_RECORD_RESERVED_PERMIT`); version 2, the current one, never has one. The
+decision record needs no new field for it: the capability a decision is about
+already has its own word (`warrant`).
 
 A task entitled to switch something on must always be able to switch it off, so
 the safe class is never refused. The SoC resource managers (`azos_soc`) hand
@@ -108,13 +140,256 @@ shared by every domain with an actuator.
   and the stop.
 - `gate::latch_and_stop` is the sequence the e-stop sources end in (ring 3,
   the companion's `PKT_ESTOP` (through `Authority` or the UART bridge), the RC link, the kill switch and the system
-  watchdog): it latches, then runs the stop of every effect provider the
+  watchdog), for a drone in the air only once it has landed unless a person asked (below): it latches, then runs the stop of every effect provider the
   extensions installed (`providers::install`, the contract in
-  `crates/core/ext-api`), in installation order. A geofence breach and the boot's
-  lost-config-authority latch call `estop_activate` alone; the clamp stops the
-  wheels at their next write. Each provider also has a lock-free stop for the
+  `crates/core/ext-api`), in installation order. The boot's lost-config-authority
+  latch calls `estop_activate` alone; the clamp stops the wheels at their next
+  write. A geofence breach that latches (any robot but a drone) runs the whole stop, through `Held::Geofence`, so a
+  running pump or an armed ESC does not outlast the latch. Each provider also has a lock-free stop for the
   panic path (`gate::run_panic_stops`), which the panic handler and the timer
   interrupt run.
+- **A write is looked at twice.** A writer reads the **arming number** once,
+  before it decides, and that number is its permit (`azos_common::order::Permit`).
+  It writes, orders the write with the device-order barrier
+  (`azos_common::order::device_mb`: `fence iorw,iorw` on riscv64, `dsb sy` on
+  aarch64, a full fence elsewhere; a plain `SeqCst` fence does not order device
+  I/O on riscv64), and looks again: the latch bit, and the arming number against
+  the permit. If a stop landed in between, the writer puts the output back to its
+  safe level, last. The write and the look run with preemption off, so a writer
+  switched out between them cannot leave the write standing. The stop orders its
+  latch store with the same barrier before it runs the providers, so either the
+  writer sees the latch or the stop's writes come after its own. The permit is
+  carried, never read again to decide with: a write granted before a stop and its
+  signed release is refused though the latch reads clear again, whatever happened
+  between the decision and the write. The wheels (`motor_set_reporting_at`), the
+  ESC throttle and the payload go through the one helper
+  (`azos_common::order::write_fenced`), and so does a replayed step of a
+  speculative chain. A published drivetrain command carries, in the same channel
+  value, the arming number it was granted at, and a command of another number
+  reads as a stop. A stop of one wheel also zeroes that wheel's half of the
+  published command, because the control loop rewrites the wheel from it within
+  a tick. A speculative chain carries the arming number read before its first
+  hold was judged; it is dropped at commit, or by the watchdog's pass, when a
+  stop landed since, and each step of a commit looks again.
+- **An output that can act on the world is the kernel's to gate.** The pump
+  and shutter pins, the gripper channel and the ESC channels are claimed when
+  their driver initialises (`azos_drv_gpio::claim`, `azos_drv_actuator::pwm_claim`),
+  so the generic `Gpio` and `Pwm` endpoints refuse them to every holder,
+  whatever capability a ring-3 program has been granted. Only the actuator's
+  own driver reaches them, through the helper above. An image that adds an
+  actuator output on a pin or channel claims it the same way; an output nobody
+  claimed is a plain port, and a ring-3 grant on it is outside the e-stop. The
+  neverallow and the topology builder keep the claimed numbers out of the
+  grants the other way round.
+- **A stop holds the outputs until the release.** Every stop first holds the
+  wheels, the ESC channels and the pump pin with the lock-free hold variants
+  (`motor_safe_state`, `esc_disarm_panic`, `payload_emergency_stop_panic`), then
+  runs the stops that take driver locks. A writer stalled inside a driver lock
+  therefore cannot keep an output on while the stop waits. The holds are lifted
+  by the operator's signed release (the provider's stop-release hook), not by a
+  later command, and not while a watcher still sees a loop stalled. A hold a
+  safe-state deadline took has its own release and is left alone.
+- **A stop is done when the output took it.** What the kernel keeps for a wheel or
+  an ESC is what its pins and channel hold: a refused write leaves the old level,
+  the old duty or the old throttle standing in the table, and the stop answers an
+  error. It is asked again through the holding write. A ring-3 program that is
+  refused twice asks for the e-stop. An ESC of a flight that is over is asked on
+  every tick of the flight loop until its channel reads 0, and the first refusal
+  takes the e-stop. The ESCs do not arm while a stop holds one of their channels,
+  or while a channel refuses its zero. A hold that no stop stands behind, left by a
+  disarm that only the holding write carried out, is lifted by the next arm
+  (`esc_rule::arm_past_own_holds`). A channel of a controller the board does not have
+  drives nothing: it counts as stopped, and no drone arms with it.
+- **A stop the timer takes is said.** The interrupt keeps one word: the loop, the CPU it
+  last ran on, how long it stood, the CPU that judged it, whether it latched, and how
+  long the loop's CPU had left its own timer interrupt untaken
+  (`liveness::Stall`). The wheel loop and the system watchdog, on different CPUs, both
+  look for it, so the one that is left writes one console line and one
+  `SAFETY_LOOP_STALL` record per stall (and one more if a hold becomes a latch). When the
+  loops beat again a line says what is still held. A hold with no latch lifts itself
+  then; if the CPU that found the stall takes no tick any more, the other watcher drops
+  its finding after `ESTOP_STALL_GROUND_MS` (and at least two idle keepalives), and only
+  while it sees every judged loop beat within its bound: a loop it merely has not looked
+  at often enough yet keeps the hold. A CPU stopped from outside (a virtual CPU
+  the host does not run) for longer than the bound stops the machine like any other
+  stall: nobody drove the outputs meanwhile.
+- **A dead control loop is stopped by the timer.** A timer interrupt on hart 0,
+  and another on hart 1 where there is one, judge the wheel, enforcement and flight
+  heartbeats; hart 0 also feeds the hardware watchdog. A stall of the wheel or
+  enforcement loop (`ESTOP_STALL_GROUND_MS`, 400 ms is for wheels) latches with
+  atomics alone (`estop_latch_from_isr`: no stamp, hook, record or lock) and runs
+  the lock-free panic stops on every tick of the stall. Each tick moves the
+  arming number, so a release signed before it, or one racing it, does not take
+  while the stall lasts. Task context writes a `SAFETY_ESTOP` record, action
+  `ESTOP_ACTION_LOOP_STALL`, durably at the logger flusher's next pass (about
+  every 500 ms) or at the next release; a cut that stops the hardware watchdog
+  can be followed by a reset before that pass reaches the medium, so the record
+  is best effort and the outputs are off either way; every tick that cuts is marked, so one
+  that follows a landing is recorded too; the boot replay reads it as any latch. In flight the outputs
+  differ. "In flight" means the ESCs are armed: the flight loop beats on every
+  robot image and is judged only while armed. A stalled wheel or enforcement
+  loop while the ESCs are armed holds the wheels and the pump at once, and asks
+  the flight loop to land. No clock cuts a drone that is still flown: a person's
+  stop ends that landing, and each is read outside the loop that died. The stop pin
+  has its own task, the flight loop reads the receiver's kill switch every tick as
+  the enforcement task does (`rc_link::kill_step`), and the signed stop has its own
+  task (`estop-ingress`), which the enforcement task watches in turn: a reader that
+  stands still stops a ground robot and lands a drone (`fault_stop::watch_signed_stop`,
+  `SAFETY_ESTOP` action 16, detail 1). Until the boot has ended and that task has begun its first pass nothing moves
+  (`estop::stop_reader_missing`): no drone arms, the wheels' cap is 0 and the payload takes
+  only a command toward its safe state. So the wait for it bounds no motion, and it is a
+  fixed 10 s (`fault_stop::SIGNED_STOP_START_MS`) counted from the end of the boot, not from
+  the first look: the boot CPU may still be waiting for a CPU that says nothing, and any wake may put the task, begun or not, in the
+  queue of one that runs nothing yet. Past it, or at
+  once when the task could not be created, the machine latches, and a release does not hold
+  while there is no task. A stall
+  that ends lifts the wheel and pump holds, unless a landing for another
+  cause keeps them, and the landing goes on. A stalled flight loop (`ESTOP_STALL_FLIGHT_MS`) latches
+  and cuts the ESCs by default (`ESTOP_STALL_FLIGHT_CUT`), because a dead loop
+  leaves the last throttle on them, and an image may choose to keep them and let
+  the hardware watchdog decide. It is the one exception to the rule below: the
+  loop that lands a drone is the one that died, and until the image carries a
+  reserve lander nothing else can fly the descent. With one CPU, or when the hart-0 timer itself
+  stops, only the hardware watchdog sees the stall. The flight controller arms
+  only with a receiver frame no older than 200 ms and the throttle stick down; a
+  receiver that falls silent is a lost link after one second, whatever its last
+  sticks were, and the simulated receiver exists only on a QEMU image. The wheel loop discards its
+  PID state when the arming number moves or the latch holds. A stop command
+  (Brake or Coast) to a wheel a stop holds moves the hold to that level, 0 %
+  duty, so a robot on a slope can still brake; motion stays refused.
+- **A drone in the air lands; it is not cut.** Every cause that stops or
+  caps a ground robot, other than the latch, brings a flying drone down with its
+  motors on (`azos_behavior::landing`). The exceptions are a person's e-stop, a stalled
+  loop (above), and a drone that lies overturned and still for three seconds
+  (`landing::answer`), whose motors are cut. In the air a command to cut is a
+  person's: the stop pin, the receiver's kill switch, or an AZES STOP frame whose
+  tag verified (`ESTOP_INGRESS`). The tag decides, not who carried the frame: a STOP
+  a companion relays cuts, and nothing the companion writes in a frame of its own
+  makes its stop a person's. The last two are radio stops and go with their link, so
+  a drone always has the first: an image without the stop pin's driver (`KILL_SWITCH`)
+  does not build (`azos_config::limits::drone_stop_refusal`), and a board where no pin
+  is read, because CONFIG.INI names none (`estop_gpio_pin`) or the controller did not
+  take it, does not arm (`landing::ArmRefusal::NoStopPin`, answered `NO_RESOURCE`).
+  No program takes that stop away from a machine that is live, whatever right it holds.
+  A drone is live while it flies; any machine is, from the first write that moves a
+  wheel or the payload to the next time the latch is taken, the pauses between two moves
+  included (`fault_stop::live`). While it is, the configuration keys a person's stop depends on (`envelope::is_stop_key`:
+  the pin, the address, the tick rate), the defaults, `Power::set_sched_hz` and the
+  hand-over of a network interface are refused with `Denied` or `REFUSED` and a
+  `safety-line` record (`fault_stop::holds_setting`), and another key applies without
+  touching the address or the tick rate. To change one, press the stop first: the
+  settings are open while the latch holds, and after the operator's signed release until
+  something moves. The kill-switch task goes on reading the pin
+  the machine armed with, however the setting changed (`estop_pin::wanted`). The address
+  is held where it is written (`Iface::held`), so a DHCP exchange that began at
+  rest, a renewal and the end of a lease ask too, and what was refused is asked for again after
+  the stop ([network](network.md#tcp-and-udp)). No
+  `Gpio` op reaches that line. The polarity comes from the device tree and the
+  receiver's channels from the build; an update or a topology takes a reboot, which
+  is refused in the air. A stop asked by the companion (`PKT_ESTOP`, over the
+  link or the UART line, or the emergency flag of its actuator command) or by a
+  program (`Motor::estop`) lands the drone with its motors on, and the latch is
+  taken once it is disarmed (`fault_stop::by_companion`, `fault_stop::by_program`).
+  No time limit ends that landing. On the ground, and on any robot type without
+  flight, the same stop latches at once; a drone that is armed and never left the
+  ground is disarmed at the flight loop's next tick, and latches there. The caller
+  is told which it was: `Motor::estop` and `Authority::frame` answer
+  `StopTaken::Stopped` or `StopTaken::Landing`, the behaviour engine answers the
+  companion with a status frame whose mode byte is `STATUS_MODE_STOPPED` or
+  `STATUS_MODE_LANDING` (no answer: the kernel took no stop), and the AZES STATUS
+  carries the flag `status::LANDING` while the drone comes down, whatever asked for it. The legacy
+  UART line has no answer of its own. A disarm that a program (`Flight::disarm`) or
+  the console asks for while the drone flies is a landing too, answered
+  `StopTaken::Landing` and recorded once (45); a drone that never left the ground
+  since its arm disarms at once. The look at the flight and the disarm are one atomic
+  step (`flight_disarm_grounded`), and one arm or disarm runs at a time
+  (`esc_rule::alone`), so an op that was switched out after its look never writes 0 to
+  a drone that took off meanwhile; an arm that has to be backed out in the air is a
+  landing too. A stop takes no lock of these: a person's stop cuts under an op that is
+  half done, and that op finds the arming number moved and arms nothing. The record of the
+  landing is written after the op's lock is let go, so a disk that does not answer keeps no
+  later arm or disarm waiting. A software
+  stop and a power-off look and latch with preemption off (`fault_stop::unless_flying`),
+  for the same reason. However low the throttle is, neither may take the
+  drone to be down. Only the pilot may, who sees it: the receiver's sticks, throttle
+  down and yaw at its left end, held for five seconds on a fresh link while the pilot
+  flies (`failsafe::StickDisarm`), disarm it. Nothing reads the ground, so after a
+  landing the kernel flew, where the sticks do not fly, the
+  motors turn until a person stops them. A fault of the machine that latches a ground
+  robot goes the same way (`azos_actuation::fault_stop`): the component manager lost, a hung task under
+  `HUNG_ACTION_SAFE_STOP`, a broken stack canary, a frozen timer count, the
+  operator's silence under `ESTOP_DEADMAN_LATCH`, an ESC that refuses its throttle in
+  the air. Each asks the flight loop to land and writes a `SAFETY_LANDING` record under
+  its own `SAFETY_ESTOP` number; the flight loop takes the stop it asked for when it
+  finds the vehicle disarmed. A robot type without flight never lands: it stops at
+  once, and it does not arm for flight (`landing::ArmRefusal::NotADrone`, answered
+  `UNSUPPORTED`). After a refused throttle the other motors are still
+  driven. When a frozen timer took the flight loop with it, nobody flies the landing
+  and the system watchdog takes the stop under `ESTOP_STALL_FLIGHT_CUT`. A lost receiver link under `RC_FAILSAFE_ESTOP` latches
+  a drone only once it is down. Two of them take the machine down
+  afterwards, the lost manager (safe mode or a reset) and a critical temperature (a
+  power-off): both wait until the vehicle is disarmed. While a cause stands, the enforcement task
+  holds the wheels and the pump and asks the flight loop to land, and writes one
+  `SAFETY_LANDING` record per cause and flight: the action byte is the cause and
+  the detail what it measured. It is not a latch, and replay takes none from it.
+  The causes are a geofence breach (8, metres beyond the fence), a degrade order or a semantic level
+  (32, the level), a command the companion marked low-confidence (33), a low or
+  critical battery (34 and 35, millivolts), a spin or a tilt past
+  `DRONE_TILT_LAND_DEG` (37 and 38), overheating (39), an inertial sensor gone
+  silent (40), an overturned vehicle (43) and a contained kernel panic (44). The
+  companion's doubt, and the first semantic level, count only while the companion
+  flies the drone: they take none from a pilot on the sticks. A battery must stay
+  low for five seconds, a spin or a tilt for one, the rest for 300 ms, each on its
+  own count. In the air the tilt is the attitude the flight loop holds, on the ground
+  the accelerometer's: in flight that one reads thrust and drag. The
+  sticks cannot ask for a lean that lands it (`DRONE_STICK_LEAN_DEG`, checked at
+  build time). An armed drone whose throttle never left the ground's range is
+  disarmed, not landed, whatever asks: the landing's throttle would spin it up.
+  Nothing in this landing cuts the motors: there is
+  no ground detector, so
+  the motors stay on until the vehicle is disarmed or stopped. A cause that ends
+  does not end the landing. In the air a companion that flies the drone gets no
+  less throttle than `DRONE_COMPANION_THROTTLE_PCT`: a throttle of 0 there would be
+  a cut by a program. The pilot's stick has no such floor.
+  While no person's stick flies it (a landing, a lost link, the companion), a correction
+  neither adds lift nor takes it: the mean of the motors is the asked throttle up to three
+  quarters of full, none of them is under the idle floor, and the corrections share the
+  room that leaves, roll and pitch before yaw (`azos_flight::steer`, `keep_thrust`). Past
+  three quarters a correction that needs the rest may lower the mean as far as there. At
+  the landing's throttle the room is half of a full roll or pitch correction, so a drone
+  that was thrown takes longer to come level, and its heading may turn meanwhile. On the
+  pilot's sticks a correction is flown whole, and at a low throttle it adds lift: with the
+  stick low the drone sinks more slowly than the stick asks.
+  An attitude older than 50 ms lands the drone and is not steered by. While the IMU's own
+  task still gives fresh rates, the vehicle is kept from turning and holds the lean it had.
+  Without them every motor turns alike at the landing's throttle, which holds nothing.
+  The first sample back is taken for the whole gap, up to a second, and the landing goes
+  on from there and comes level again. After more than a second without samples the lean
+  is not known: in a landing the accelerometer reads thrust and does not correct it, so
+  the lean of the gap may stay.
+  The descent is a fixed throttle at level attitude, and
+  a lost receiver link holds a fixed throttle too; nothing reads the altitude and
+  there is no home position, so a drone image for a real board does not build
+  without `FLIGHT_CONTROL_UNPROVEN`. On the ground the same causes refuse the arm,
+  and the console says which one (`landing::arm_refusal`): a drone outside its
+  fence does not arm. With no safety layer to ask, no arm is granted. Every other robot type latches at a breach, and a drone
+  configured to (`GEOFENCE_BREACH_LATCH`) is refused by name.
+- **A stop ends the flight.** The flight controller disarms when it finds the latch,
+  or finds its ESCs disarmed by a stop that was released again, and latches nothing
+  of its own: the operator's plain release leaves a disarmed vehicle, and flying
+  again takes a new arm. A throttle refused with no stop behind it is a flight
+  failure (`Held::FlightFailsafe`), which stops holding a release back once the
+  vehicle is disarmed.
+- **A receipt follows the op.** The gate writes the receipt of a stop (the
+  index of [Receipt-conditioned warrants](#receipt-conditioned-warrants)) after
+  the op ran and its second look stood, never at the record's commit; a stop that
+  did not land leaves none. A move is noted before its op, so a stop's receipt
+  checked while the move runs is already contradicted. While a remote-control
+  stick overrides, the control loop may drive the wheels again after a stop with
+  no "moved" receipt, so there a `RECEIPT` caveat on a stop does not say that the
+  wheels still stand. A drivetrain stop is
+  carried out by its own op (the wheel's half of the command is zeroed, then the
+  wheel is coasted), so its receipt follows a stop that happened.
 - `gate::gate_installed` is false until `install` has run and while any
   provider's readiness check says its own gate is not in place. The loader and
   the driver supervisor refuse to start ring-3 images while it is false.
@@ -124,7 +399,10 @@ shared by every domain with an actuator.
   wheels). An effect of a kind no installed provider owns is refused with a
   `Rule::EffectUnserved` receipt (`effect::admit_kind`): on an image without
   the robot extension a `Motor` op answers `UNSUPPORTED` and an io_ring motor
-  entry `NoDevice`, before the effect gate or the motor layer is reached.
+  entry `NoDevice`, before the effect gate or the motor layer is reached. A wheel
+  that was never wired answers the same, a stop included: there is nothing to
+  stop, so no caller goes on to the e-stop for it. A wheel whose setup was refused
+  is not wired, and its pins and channel are claimed from the generic ports.
 - A manifest also declares boot hooks at named phases (`ext_api::BootHook`):
   after CONFIG.INI is loaded, at the effects phase, with the board's devices
   (the extension attaches what it produces to the instance numbers the base
@@ -156,8 +434,9 @@ shared by every domain with an actuator.
   battery) and publishes it as a cap the drivetrain loop applies to every
   command before the envelope (`enforce::l0_cap`: 0 stops, a speed limit
   bounds); it retires the payload pulse, latches the e-stop on an RC link
-  loss or kill switch (Kconfig `RC_INPUT`) and arms and latches the geofence
-  (Kconfig `GEOFENCE`).
+  loss or kill switch (Kconfig `RC_INPUT`) and arms the geofence and acts on a
+  breach: a latch, or a landing for a drone (Kconfig `GEOFENCE`,
+  `GEOFENCE_BREACH_LAND`).
 - A frame of the companion protocol that asks for authority is answered in the
   kernel (`azos_safety_core::frames`): the behaviour engine hands it over (in
   ring 3 through the `Authority` interface: `put` the payload in 48-byte
@@ -199,7 +478,7 @@ shared by every domain with an actuator.
   back), absent (no bridge hardware in the build) or dead (the e-stop is
   latched and recorded, and the signed release lifts it; the far-side ESP32 is
   not probed); the robot enforcer reads the line and every
-  `PKT_ESTOP` frame latches straight in the kernel; it takes no other frame, and the `Uart` interface refuses to
+  `PKT_ESTOP` frame stops straight in the kernel, or lands a drone in the air; it takes no other frame, and the `Uart` interface refuses to
   attach the claimed line.
 - Every motor write is capped by the safety layer's fresh verdict
   (`enforce::l0_cap`, two enforcer periods): the drivetrain loop's, a ring-3
@@ -241,13 +520,18 @@ shared by every domain with an actuator.
   durable recorder active the release **fails closed**: it is refused with a
   `Rule::EstopRelease` receipt (`ReleaseDenial::NoDurableRecorder`) and the latch
   stays engaged, because an unpersisted floor would let the captured proof replay
-  after a reset. Only a development build (Kconfig `BUILD_TYPE_DEV`, the QEMU
-  default) proceeds without a recorder. A recorder that is active but cannot take
+  after a reset. Only a build with Kconfig `ESTOP_DEV_RELEASE` (a development
+  build of the General posture) proceeds without a recorder. A recorder that is active but cannot take
   the write refuses the same way in every build.
-- In a release build the release key comes only from the signed topology's
-  `[operator]` section; a release build never reads the loose
-  `/fat/OPERATOR.PUB`, which a development build reads only when the topology
-  declares no key, and installs unpinned. The first topology key a robot
+- The boot installs the release key right after the topology, from the installed
+  topology's `[operator]` section (`install_safety_authority`, which also takes the
+  fence's position sources). A release build never reads the loose
+  `/fat/OPERATOR.PUB`; a development build reads it only when the topology
+  declares no key, installs it unpinned and writes a `Rule::EstopRelease` receipt
+  (`RELEASE_CAUSE_UNSIGNED_KEY`, admitted) with its fingerprint. It does not read
+  it at all, and writes the same cause refused, when the robot ever pinned a signed
+  key or when the volume's signed topology was refused in this boot: spoiling
+  `CAPS.SIG` must not make the volume's writer the operator. The first topology key a robot
   installs is pinned in the flight recorder (`SAFETY_OPERATOR_KEY`, a 16-byte
   SHA-256 fingerprint), written again by every boot that installs the key and
   carried into every log file a rotation opens, so the log-serial wrap (which
@@ -256,6 +540,55 @@ shared by every domain with an actuator.
   receipt (`RELEASE_CAUSE_KEY_CHANGED`). An active recorder that cannot take
   the first pin installs nothing (`RELEASE_CAUSE_KEY_NOT_DURABLE`). There is no
   key-rotation path: a deliberate key change needs the recorder reprovisioned.
+- The recorder's own names are its own: `/LOG/LOGnnnnn.BIN`, the directory
+  `/LOG`, and the stop state's two files `STOPST.A` and `STOPST.B` at the root
+  of the boot volume. Opening one of them for write or create, cutting it,
+  renaming it (either name of a rename), removing it, making a directory of
+  that name, and removing or renaming the directory, is refused in the file
+  layer (`FsErr::Denied`) whatever right the task holds, and the refusal is
+  recorded (`SAFETY_LOG_NAME_REFUSED`: the operation and the serial named; the
+  1st, 2nd, 4th, 8th ... refusal, so a loop cannot fill the queue). The gate is
+  asked with the name the volume resolves, so `LOG.` and `LOG` are one name, and
+  it covers the boot volume only. Reading stays allowed, and so does every other
+  name in the directory: the log service keeps its `KLOGn.TXT` files beside
+  them.
+- What a boot trusts for the stop is not in the log. The latch, the
+  release-nonce floor, the pinned release key and the serial the recorder opens
+  next are kept in two fixed-size files, each with a sequence number and a
+  checksum, overwritten in place (both are made at full size before the first
+  write, so a full volume still takes a stop). A change of the latch, the floor
+  or the pin goes to both copies, one after the other, each synced, before the
+  records of that flush; a change of the serial alone goes to one, and the file
+  of a serial is created only after the state naming it is on the medium. The
+  latch is written as held when the recorder's carry says so or the e-stop word
+  does, the floor never goes down and a pin never goes away. A change that has not
+  reached the medium keeps the stop record from being reported durable, and the
+  flusher writes it with an empty queue, with no file open and outside the
+  back-offs of a failing log. Boot reads both copies: the newer valid one is the
+  whole answer, with no listing and no walk. A copy that does not check out next
+  to a good one moves the serial one on; one that cannot be read after a second
+  try starts the boot latched. With no valid copy and no log file the medium is
+  blank. With no valid copy and log files, the state was lost: the boot starts
+  latched, the serial follows the highest name, and the floor and the pin are
+  what the newest file carries. A source that keeps no stop state decides from
+  the log files, newest first.
+- The recorder's current file can still end under it (a medium that went, a
+  handle the file layer ended). The next write or sync answers
+  `LogStorageError::Gone`, and the recorder goes on in the next serial in the
+  same flush: the records it had staged are written there, and
+  `SAFETY_LOG_HANDLE_ENDED` (detail = the serial that ended) is queued with
+  them. A caller waiting on a durable record is not told it failed for a file
+  that was already gone. A write that stops inside a record leaves that file
+  ending in half a record: the recorder closes it there and goes on in the next
+  file, up to three files in one flush, then waits for the next flush.
+- The recorder with no file open (an open that failed, or a file closed after a
+  tear) opens one at the start of every flush, under the same serial: the serial
+  moves on only once a file is open, so a refused open leaves no gap. A durable
+  caller asks every time; the flusher asks on every pass at first and then on
+  every 2nd, 4th ... 64th. The first failure is recorded
+  (`SAFETY_LOG_OPEN_FAILED`, the serial it keeps trying) and so is the recovery
+  (`SAFETY_LOG_OPEN_RECOVERED`: the failed asks and the records lost meanwhile);
+  both reach the next file. A file whose header cannot be written is closed.
 
 Source: `crates/core/actuation/src/effect_gate.rs` (`Effect`, `Class`,
 `KIND_*`, `record`, `issue`), `crates/core/actuation/src/gate.rs`
@@ -429,11 +762,33 @@ Only the motor kind has a safe state (`safe_state::MAX_KINDS`). One
 `Rule::SafeState` record is written, admit if the drive worked and refuse if it
 could not be done.
 
+The first miss of a hold is one console line: the device, the task, how late its op was
+and whether it had returned, and that the operator's signed release of this hold is the
+way out. It also says whether the op's CPU had left its timer interrupt untaken, which is
+a CPU that stood still. The line comes after every overdue device is driven. A console line is never written between the admission of an effect and its op,
+nor before a stop: with no recorder, the warning that an effect went unrecorded comes
+after the op, or it would spend the deadline it is watched against.
+
+**A refused safe state.** The device keeps what the missed op left on it, so the
+machine stops: the e-stop latches with atomics and the lock-free stops
+(`fault_stop::stop_lock_free`), and a `SAFETY_ESTOP` record, action 24
+(`ESTOP_ACTION_SAFE_STATE_REFUSED`), names the device. A drone in the air lands with
+its motors on, and the latch is taken once it is disarmed. The drive after an op that
+returned late and the drive of a hold that came back during a release are answered the
+same way.
+
+A wheel's row (`[device.motor.N]`) may name `coast`, `stop` (the same) or `brake`; with
+no name it is `coast`. The brake is a safe state like the others: both direction pins are
+held at the brake's level with duty 0, without a lock, and the machine is not stopped. A
+stop coasts every wheel, and so does the end of a commander; the control loop puts a wheel
+that is held at its brake back there on its next tick, in every mode, so it does not roll
+on a slope while the hold stands. Any other name can only be refused: the boot says it
+(`motor_host::say_unknown_safe_states`), and the first missed deadline stops the machine.
+
 **The hold.** From the drive on, the device is **held**. A further reversible
 effect through the gate is refused with a receipt (`Why::Held`,
-`Rule::SafeState`) and only stops pass; the motor writes of the kernel's control loop
-are made under the enforcer and do not consult the
-hold. A stop does not lift the hold, from whichever path: a device that stalled
+`Rule::SafeState`) and only stops pass; the kernel's control loop writes a held wheel its
+safe state and nothing else (`rt_motor::control_command`). A stop does not lift the hold, from whichever path: a device that stalled
 once is not trusted again because somebody told it to stop. The hold is a time,
 not a bit: it records when the device was last driven, and lasts at least
 `B2_HOLD_MIN_MS` from then (Kconfig, 0 to 60000, default 500). After that only
@@ -559,8 +914,8 @@ Source: `crates/core/actuation/src/effect_spec.rs`,
 
 ## Receipt-conditioned warrants
 
-A committed effect record is the device's receipt: the gate issues the op only
-after it. A warrant can be made conditional on one with the `RECEIPT` caveat
+A committed effect record is the device's receipt once the op has run: the gate
+issues the op only after the record, and notes the receipt only after the op landed. A warrant can be made conditional on one with the `RECEIPT` caveat
 ([capabilities.md](capabilities.md#caveats)), so the kernel can ask at the point
 of use "did this device stop in the last 200 ms, and has nothing moved it since".
 Only effect records the gate commits are receipts: a caveat is satisfied or
@@ -649,11 +1004,13 @@ The row's `level` is a ceiling (`azos_common::envelope`):
   asks nothing.
 * **Egress** is a socket's first packet to a destination that is not this node
   (never asked about: for IPv4 loopback and the node's own addresses, for IPv6
-  `::1` and `::`): the connect, or an unconnected `sendto` once per change of
+  `::1`): the connect, or an unconnected `sendto` once per change of
   destination (the socket remembers the last destination it was cleared to); an
   IPv6 socket is asked once, at its connect. The destination class is
-  link (link-local, multicast, broadcast), private (RFC 1918, 100.64/10) or
-  public (`classify_v4`, `classify_v6`). The answer is `Denied`. The packet
+  link (link-local, link-scoped multicast, limited broadcast), private
+  (RFC 1918, 100.64/10), public, or special (multicast a router forwards,
+  240/4, the unspecified address), which only a `full` row reaches
+  (`classify_v4`, `classify_v6`). The answer is `Denied`. The packet
   is the Domain's own start: replies on an accepted TCP stream are not gated,
   and the kernel's own traffic (ARP, DHCP) and a kernel-owned socket (the
   OTA, TFTP, every `AF_PACKET` socket, which only the kernel may
@@ -754,8 +1111,8 @@ Source: `crates/core/common/src/envelope.rs` (`ConfigOp`, `OtaOp`,
 
 ## Provenance labels and the envelope meet
 
-A **label** is a set of principal kinds that a piece of data has passed through.
-It is a `u32` with one bit per kind (`azos_abi::ipc_msg`):
+A **label** records the principal kinds that a piece of data has passed through
+and whether it crossed a node boundary. It is a `u32` (`azos_abi::ipc_msg`):
 
 | Bit | Constant        | Principal kind (`PrincipalKind`)                         |
 |-----|-----------------|----------------------------------------------------------|
@@ -763,11 +1120,19 @@ It is a `u32` with one bit per kind (`azos_abi::ipc_msg`):
 | 1   | `LABEL_SERVICE` | `Service`: an application service                        |
 | 2   | `LABEL_USER`    | `User`: a human user's session                           |
 | 3   | `LABEL_AGENT`   | `Agent`: an AI agent, untrusted ring-3 code held to an envelope |
+| 4   | `LABEL_REMOTE`  | External data (node crossing); no principal kind |
 
 `LABEL_KNOWN` is the union. A descriptor that sets any other bit is refused
 (`Invalid`), so a later kind cannot be mistaken for nothing; with `IPC_LABELS`
 off a descriptor that sets any label bit is refused, since nothing would
 enforce it (`label_mask`, `crates/core/syscall/src/ipc_v2.rs`).
+
+`LABEL_REMOTE` alone denotes external data; producers at the node boundary
+are implemented separately (distributed-01). The wide label's integrity
+and secrecy ranges are named in [the ABI](abi.md#the-message-descriptor),
+and both remain unserved. Labels are defence in depth. The request's warrant
+determines its authority (`CEILING` caveat), while the producer records the
+request's origin (voice, network, user) in the provenance record.
 
 **How labels travel** (Kconfig `IPC_LABELS`; with it off every function is a
 no-op and no label is ever set). The kernel keeps two small tables per task and
@@ -935,11 +1300,11 @@ The rules this document touches:
 | `EffectRecord`       | gate, ring or watch table full              | task    | effect (`kind << 8 \| class`), reason, ring length   |
 | `EffectDeadline`     | gate, deadline cannot be met                | task    | effect, `deadline_ns`, `needed_ns`                  |
 | `SafeState`          | miss, held refusal, release                 | device (`kind << 16 \| subject`) | from state, to state, cause (and the asking task or held time above the cause byte) |
-| `EstopRelease`       | e-stop release refused (no durable recorder, or the write failed), the topology's release key differs from the pinned one, or the first pin could not be written | -       | cause, nonce floor, nonce offered (key changed: pinned and offered fingerprint words) |
+| `EstopRelease`       | e-stop release refused (no durable recorder, or the write failed), the topology's release key differs from the pinned one, the first pin could not be written, or an unsigned key off the volume was accepted (admitted, development build) | -       | cause, nonce floor, nonce offered (key changed: pinned and offered fingerprint words) |
 | `Compensation`       | failed effect                               | task    | effect, action (compensating op), status            |
 | `ProvenanceMeet`     | gate, envelope meet                         | task    | kinds in the label, label, meet                     |
 | `EnvelopeDelete`     | gate, `storage_delete` refused by the Domain's `delete` row | task | op (1 cut, 2 rename over, 3 unlink, 4 snapshot drop), volume, level |
-| `EnvelopeEgress`     | gate, `net_egress` refused by the Domain's `egress` row     | task | destination, class (1 link, 2 private, 3 public), level |
+| `EnvelopeEgress`     | gate, `net_egress` refused by the Domain's `egress` row     | task | destination, class (1 link, 2 private, 3 public, 4 special), level |
 | `EnvelopeConfig`     | gate, `config_write` refused by the Domain's `config` row   | task | op (1 tuning key, 2 arms a guard, 3 opens a way in), key (first 8 bytes), level |
 | `EnvelopeOta`        | gate, `ota_apply` refused by the Domain's `ota` row         | task | step (1 stage, 2 switch), slot, level |
 | `EnvelopeRtTime`     | gate, `rt_time` refused by the Domain's `rt_time` row       | task | asked (ppm of a hart), ceiling (ppm), level |

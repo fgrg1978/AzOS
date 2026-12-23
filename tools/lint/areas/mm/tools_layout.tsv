@@ -6,3 +6,8 @@ lint	pt_writes_lint.py	placed	-
 lint	pt_writes.tsv	placed	-
 lint	unsafe_budget.py	placed	-
 lint	unsafe_location.py	placed	-
+lint	unsafe_rule.py	placed	-
+lint	uaccess_wait_lint.py	placed	-
+lint	memobj_addr_lint.py	placed	-
+lint	shootdown_lint.py	placed	-
+lint	leaf_reads_lint.py	placed	-

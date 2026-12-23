@@ -64,7 +64,10 @@ fn to_peer() -> socket::WireAddr {
 fn reuse_the_socket() {
     let fd = FD.load(Relaxed);
     socket::socket_close(fd);
-    assert_eq!(socket::socket_create(SocketKind::TCP4), fd, "the new socket has the same index");
+    socket::reuse_index_for_test(fd);
+    let new = socket::socket_create(SocketKind::TCP4);
+    assert!(super::same_index(new, fd), "the new socket has the same index");
+    FD.store(new, Relaxed);
 }
 
 fn fresh_socket() -> i32 {
@@ -74,7 +77,8 @@ fn fresh_socket() -> i32 {
     fd
 }
 
-fn nothing_handed_over(fd: i32, how: &str) {
+fn nothing_handed_over(how: &str) {
+    let fd = FD.load(Relaxed);
     assert!(socket::socket_tcp_conn(fd).is_none(), "{how}: the new socket holds a connection it never asked for");
     assert_eq!(count_in(tcp::TcpState::SynSent) + count_in(tcp::TcpState::Established), 0,
         "{how}: nobody holds the connection, and it was given up");
@@ -88,12 +92,12 @@ fn remade_socket_in_syn_nothing() {
     let fd = fresh_socket();
     on_send(reuse_the_socket);
     assert_eq!(socket::socket_connect_start(fd, &to_peer()), -1, "the ring's connect lost its socket");
-    nothing_handed_over(fd, "ring connect");
+    nothing_handed_over("ring connect");
 
     let fd = fresh_socket();
     on_send(reuse_the_socket);
     assert_eq!(socket::socket_connect(fd, &socket::SockAddr::v4(PEER_IP, PEER_PORT), 0), -1);
-    nothing_handed_over(fd, "kernel connect");
+    nothing_handed_over("kernel connect");
 
     let fd = fresh_socket();
     on_send(|| {
@@ -103,7 +107,7 @@ fn remade_socket_in_syn_nothing() {
     let rc = socket::socket_connect_with_yield(fd, &socket::SockAddr::v4(PEER_IP, PEER_PORT), 0,
         socket::NO_DEADLINE, || panic!("the handshake ended inside the send"));
     assert_eq!(rc, -1, "the blocking connect lost its socket");
-    nothing_handed_over(fd, "blocking connect");
+    nothing_handed_over("blocking connect");
 }
 
 #[test]

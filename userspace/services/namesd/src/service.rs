@@ -33,7 +33,7 @@ pub trait Host {
     fn export(&mut self, name: &[u8], server: &mut [u8; NAME_MAX]) -> Option<(u32, usize)>;
     /// The handle in this task's table of the endpoint at pool index `index`
     /// (`SYS_CAP_INFO`), if it holds one.
-    fn handle(&mut self, index: u32) -> Option<u32>;
+    fn handle(&mut self, index: u32) -> Option<azos_abi::cap::HandleWord>;
     /// A line for the console.
     fn log(&mut self, line: &[u8]);
     /// The monotonic clock in nanoseconds: the one the kernel reads a

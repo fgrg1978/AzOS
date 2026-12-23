@@ -1,0 +1,37 @@
+[package]
+name = "ntpd"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+description = "The AzOS NTP daemon (ring 3): an NTPv4 client of the servers its Kconfig names, over UDP with a random source port and a random transmit timestamp. It checks each reply against the request (RFC 5905 section 8), selects the servers that agree with the intersection algorithm of section 11.2.1 so that a server that lies is outvoted, and offers the result to the kernel's Clock interface (SOURCE_NTP), which filters, slews or steps the wall clock within its bounds. The kernel parses no NTP."
+
+[dependencies]
+azos_libsys = { path = "../../../crates/core/libsys" }
+azos_abi = { path = "../../../crates/core/abi" }
+# `NTPD_SERVERS`, `NTPD_INTERVAL_S`, `NTPD_MIN_SOURCES` and the ephemeral port range.
+azos_limits = { path = "../../../crates/core/limits" }
+
+[features]
+# Gate canaries (tests/host/ntpd-tests).
+ntpd-no-intersection-canary = []
+ntp-origin-ts-skip-canary = []
+ntp-dhcp-majority-canary = []
+ntpd-min-sources-ignored-canary = []
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+
+# Prevents Cargo from merging this crate into the workspace above (see
+# userspace/services/reflex/Cargo.toml).
+[workspace]
+
+# The FAT32 image(s) this crate builds and their board-volume defaults
+# (tools/build/gen_userspace_kconfig.py -> make config, "Userspace programs"). The
+# built-in topology has a row for it, and the kernel starts it at boot, only
+# when Kconfig NTPD is on.
+[package.metadata.azos]
+default = "NTPD"
+start = "NTPD"

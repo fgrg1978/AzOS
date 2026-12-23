@@ -18,6 +18,8 @@ extern crate alloc;
 
 mod api;
 mod auditor;
+mod required;
+mod step_registry;
 #[macro_use]
 #[path = "../../fs-tests/src/blk_units.rs"]
 mod blk_units;
@@ -25,7 +27,9 @@ mod apply;
 mod azvol_mount;
 mod binding;
 mod build;
+mod calls;
 mod cases;
+mod deferred;
 mod format;
 mod fuzz_entry;
 mod index;
@@ -34,6 +38,7 @@ mod python;
 mod rows_version;
 mod service;
 mod service_owner;
+mod set_rows;
 mod tftp_source;
 mod tool;
 mod update;
@@ -126,7 +131,7 @@ impl Device0 {
 pub const API: &[(&str, u32)] = &[("Names", 1), ("Decisions", 2)];
 
 pub fn device() -> Device<'static> {
-    Device { hwclass: HwClass::Sbc, abi: azos_abi::ABI_VERSION, epoch_floor: 0, api: API }
+    Device { hwclass: HwClass::Sbc, abi: azos_abi::ABI_VERSION, epoch_floor: 0, api: API, floor: None }
 }
 
 /// Verify then admit, as the installer does, returning the first refusal.

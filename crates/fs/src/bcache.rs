@@ -70,9 +70,11 @@ struct Tag {
     shadow: bool,
     /// Shadow parked outside its set. Scans find it. Counted in `naway`.
     away: bool,
+    /// A file's bytes, not the volume's structure ([`CacheMut::write_dirty_data`]).
+    data: bool,
 }
 
-const EMPTY_TAG: Tag = Tag { block: 0, epoch: 0, last_use: 0, gen: 0, dirty: false, dseq: 0, shadow: false, away: false };
+const EMPTY_TAG: Tag = Tag { block: 0, epoch: 0, last_use: 0, gen: 0, dirty: false, dseq: 0, shadow: false, away: false, data: false };
 
 /// What [`BlockCache::write_dirty`] did.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -733,7 +735,7 @@ impl CacheMut<'_> {
     fn fill_at(&mut self, i: usize, block: u64, src: &[u8], dirty: bool, epoch: u64) {
         self.line_mut(i).copy_from_slice(src);
         let dseq = if dirty { self.next_dseq() } else { 0 };
-        self.tags[i] = Tag { block, epoch, last_use: 0, gen: self.c.gen, dirty, dseq, shadow: false, away: false };
+        self.tags[i] = Tag { block, epoch, last_use: 0, gen: self.c.gen, dirty, dseq, shadow: false, away: false, data: false };
         if dirty { self.c.ndirty += 1; }
         self.touch(i);
     }
@@ -839,16 +841,21 @@ impl CacheMut<'_> {
     /// Dirty `block` with `src`. No device I/O.
     /// [`Dirty::NeedWriteback`] when the line holds an older epoch, or the set has no clean line. Write-through never keeps a dirty line.
     pub fn write_dirty(&mut self, block: u64, src: &[u8]) -> Dirty {
-        self.write_dirty_in(block, src, false)
+        self.write_dirty_in(block, src, false, false)
     }
 
     /// [`write_dirty`](Self::write_dirty) into the next epoch, without closing the current one.
     /// The block stays after every current-epoch block, including writes after this call, until the next [`barrier`](Self::barrier).
     pub fn write_dirty_ahead(&mut self, block: u64, src: &[u8]) -> Dirty {
-        self.write_dirty_in(block, src, true)
+        self.write_dirty_in(block, src, true, false)
     }
 
-    fn write_dirty_in(&mut self, block: u64, src: &[u8], ahead: bool) -> Dirty {
+    /// [`write_dirty`](Self::write_dirty) of a file's bytes, which [`give_up`](Self::give_up) may forget.
+    pub fn write_dirty_data(&mut self, block: u64, src: &[u8]) -> Dirty {
+        self.write_dirty_in(block, src, false, true)
+    }
+
+    fn write_dirty_in(&mut self, block: u64, src: &[u8], ahead: bool, data: bool) -> Dirty {
         if src.len() != self.c.block || self.c.lines == 0 || self.c.mode == Mode::WriteThrough {
             return Dirty::Uncached;
         }
@@ -873,6 +880,7 @@ impl CacheMut<'_> {
                     self.c.wseq = self.c.wseq.wrapping_add(1);
                     self.tags[i].shadow = true;
                     self.fill_at(v, block, src, true, te);
+                    self.tags[v].data = data;
                     return Dirty::Done { first };
                 }
                 // The set is all dirty. Park the old contents in another set and update this line in place.
@@ -886,6 +894,7 @@ impl CacheMut<'_> {
                 self.c.naway += 1;
                 self.c.ndirty += 1;
                 self.line_mut(i).copy_from_slice(src);
+                self.tags[i].data = data;
                 self.tags[i].epoch = te;
                 self.tags[i].dseq = self.next_dseq();
                 self.touch(i);
@@ -895,6 +904,7 @@ impl CacheMut<'_> {
             self.line_mut(i).copy_from_slice(src);
             if !t.dirty { self.c.ndirty += 1; }
             self.tags[i].dirty = true;
+            self.tags[i].data = data;
             self.tags[i].epoch = te;
             self.tags[i].dseq = self.next_dseq();
             self.touch(i);
@@ -907,6 +917,7 @@ impl CacheMut<'_> {
         if ahead { self.c.ahead = self.c.ahead.max(te); }
         self.c.wseq = self.c.wseq.wrapping_add(1);
         self.fill_at(v, block, src, true, te);
+        self.tags[v].data = data;
         Dirty::Done { first }
     }
 
@@ -970,22 +981,34 @@ impl CacheMut<'_> {
             return false;
         }
         let Some(blk) = run.block.checked_add(n as u64) else { return false };
-        let g = self.c.gen;
-        let i = if n == 0 {
-            let t = self.tags[run.idx0];
-            if t.gen == g && t.block == blk && t.dirty && t.epoch == run.epoch {
-                Some(run.idx0)
-            } else {
-                self.find_dirty_epoch(blk, run.epoch)
-            }
-        } else {
-            self.find_dirty_epoch(blk, run.epoch)
-        };
-        let Some(i) = i else { return false };
+        let Some(i) = self.run_line(run, blk) else { return false };
         buf[n * b..(n + 1) * b].copy_from_slice(&self.data[i * b..(i + 1) * b]);
         run.blocks += 1;
         run.sectors += self.sectors();
         true
+    }
+
+    /// The dirty line of `blk`, a block of `run`. The first one's may be a shadow parked in another set.
+    fn run_line(&self, run: &Run, blk: u64) -> Option<usize> {
+        let t = self.tags[run.idx0];
+        if t.gen == self.c.gen && t.block == blk && t.dirty && t.epoch == run.epoch {
+            return Some(run.idx0);
+        }
+        self.find_dirty_epoch(blk, run.epoch)
+    }
+
+    /// The device cannot store the first block of `run`. A file's bytes are forgotten, unless they were written again since: a read then asks
+    /// the device. `false`: it is not a file's, and stays.
+    pub fn give_up(&mut self, run: &Run) -> bool {
+        let Some(i) = self.run_line(run, run.block) else { return true };
+        let t = self.tags[i];
+        if t.data && t.dseq <= run.seq {
+            if t.away { self.c.naway -= 1; }
+            self.c.ndirty -= 1;
+            self.c.wseq = self.c.wseq.wrapping_add(1);
+            self.tags[i] = EMPTY_TAG;
+        }
+        t.data
     }
 
     /// The owner wrote `run` (`ok`) or failed. Success cleans lines not dirtied since checkout and marks the epoch pending a flush.
@@ -994,20 +1017,8 @@ impl CacheMut<'_> {
         if !ok {
             return;
         }
-        let g = self.c.gen;
         for k in 0..run.blocks as u64 {
-            let blk = run.block + k;
-            let i = if k == 0 {
-                let t = self.tags[run.idx0];
-                if t.gen == g && t.block == blk && t.dirty && t.epoch == run.epoch {
-                    Some(run.idx0)
-                } else {
-                    self.find_dirty_epoch(blk, run.epoch)
-                }
-            } else {
-                self.find_dirty_epoch(blk, run.epoch)
-            };
-            if let Some(i) = i {
+            if let Some(i) = self.run_line(run, run.block + k) {
                 let t = self.tags[i];
                 if t.dseq <= run.seq {
                     self.c.ndirty -= 1;

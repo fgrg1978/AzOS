@@ -40,6 +40,7 @@ fn the_op_constants_are_the_traits_order() {
         ("login_prove", op::LOGIN_PROVE),
         ("kex_cookie", op::KEX_COOKIE),
         ("sign_kex", op::SIGN_KEX),
+        ("first_user", op::FIRST_USER),
     ];
     assert_eq!(KeysIdl::OPS.len(), want.len());
     for (name, n) in want {
@@ -74,16 +75,18 @@ fn only_buffer_ops_carry_caps() {
     assert_eq!((by("unwrap").req_words, by("wrap").rep_words), (8, 8));
 }
 
-/// `LOGIN_OPS` admits `login` and the drop of its grant, and nothing else: it makes, uses, wraps and destroys no key.
+/// `LOGIN_OPS` admits `login`, the making of the first user and the drop of a grant, and nothing else: it makes, uses, wraps and destroys no key.
 /// **Canary.** Add an op to `LOGIN_OPS`: red.
 #[test]
 fn the_login_mask_is_login_alone() {
-    assert_eq!(LOGIN_OPS, 1u64 << op::LOGIN | 1u64 << op::LOGIN_DROP);
+    assert_eq!(LOGIN_OPS, 1u64 << op::LOGIN | 1u64 << op::LOGIN_DROP | 1u64 << op::FIRST_USER);
     assert_eq!(LOGIN_OPS & SIGNER_OPS, 0, "the signer cannot log anyone in, the login service cannot sign");
     // header + the user's name (2 words) + the credential (4 words) = 7 words;
     // status + outcome + the root.
     let by = KeysIdl::OPS.iter().find(|o| o.name == "login").unwrap();
     assert_eq!((by.req_words, by.req_caps), (7, 0));
+    let first = KeysIdl::OPS.iter().find(|o| o.name == "first_user").unwrap();
+    assert_eq!((first.req_words, first.req_caps), (8, 0), "and the device's code");
 }
 
 fn encode(p: &Policy) -> MsgDesc {

@@ -38,6 +38,27 @@ pub const COMPACT_MAJOR: u8 = 1;
 pub const COMPACT_MINOR: u8 = 0;
 /// The compact layout's version, in the high nibble of every payload's byte 3.
 pub const COMPACT_VERSION: u8 = COMPACT_MINOR << 2 | COMPACT_MAJOR;
+/// Who caused the decision. Closed list: the renderer sets an element's origin from the capability label it arrived by, never from a claim of the app.
+pub mod origin {
+    pub const UNSET: u8 = 0;
+    pub const USER_TOUCH: u8 = 1;
+    pub const USER_KEY: u8 = 2;
+    pub const VOICE: u8 = 3;
+    pub const APP: u8 = 4;
+    pub const AGENT_COMPOSED: u8 = 5;
+    pub const EXTERNAL: u8 = 6;
+    pub const LAST: u8 = EXTERNAL;
+}
+
+/// Sensitivity of the content a record points to. The record itself holds no content.
+pub mod tier {
+    pub const NONE: u8 = 0;
+    pub const ROUTINE: u8 = 1;
+    pub const PERSONAL: u8 = 2;
+    pub const SECRET: u8 = 3;
+    pub const LAST: u8 = SECRET;
+}
+
 /// A later minor's part with this bit set refuses the receipt; otherwise the reader skips that part.
 pub const PART_CRITICAL: u8 = 8;
 /// Payloads of one compact receipt, at most (the image part is optional).
@@ -48,6 +69,12 @@ const PART_CLOCK: u8 = 3;
 const PART_IMAGE: u8 = 4;
 /// Flight-recorder payload size (`azos_actuation::logger::LOG_PAYLOAD_BYTES`, asserted equal there).
 pub const COMPACT_BYTES: usize = 20;
+
+/// Bits `warrant_ref` keeps for the slot. A receipt names a capability in 64 bits (domain key 32, slot 16,
+/// generation 16): a handle whose slot field is wider could not be named in it without a new layout, and a
+/// narrowed slot would name another capability's revocation.
+pub const WARRANT_SLOT_BITS: u32 = 16;
+const _: () = assert!(WARRANT_SLOT_BITS == u16::BITS);
 
 /// Domain key in the high 32 bits, slot in 16..32, generation in the low 16.
 /// 0 names nothing (a root warrant's parent).
@@ -111,7 +138,9 @@ pub struct ProvenanceRecord {
     /// Which writer of the rule wrote this record; 0 none.
     pub site: u8,
     /// 0. A reader refuses another value in this version.
-    pub reserved: u16,
+    pub origin: u8,
+    /// Sensitivity of the content the record points to, one of [`tier`].
+    pub tier: u8,
     pub cites: [Cite; 2],
 }
 const _: () = assert!(core::mem::size_of::<ProvenanceRecord>() == SIZE);
@@ -140,8 +169,10 @@ pub enum ProvError {
     Mismatch,
     /// A part the layout requires is missing (a receipt cut by a reset).
     Incomplete,
-    /// The reserved bytes are not 0.
-    Reserved,
+    /// `origin` is not in the closed list [`origin`].
+    Origin(u8),
+    /// `tier` is not in the closed list [`tier`].
+    Tier(u8),
 }
 
 // Full-form offsets, written out so another language can read them. The test checks them against the struct.
@@ -164,7 +195,8 @@ pub const OFF_SIGNER: usize = 96;
 pub const OFF_PRESENT: usize = 98;
 pub const OFF_CITE_COUNT: usize = 100;
 pub const OFF_SITE: usize = 101;
-pub const OFF_RESERVED: usize = 102;
+pub const OFF_ORIGIN: usize = 102;
+pub const OFF_TIER: usize = 103;
 pub const OFF_CITES: usize = 104;
 
 /// The full form's major.
@@ -248,7 +280,8 @@ impl ProvenanceRecord {
             present: 0,
             cite_count: 0,
             site: 0,
-            reserved: 0,
+            origin: 0,
+            tier: 0,
             cites: [Cite { stream: 0, pad0: 0, generation: 0, seq: 0, pad1: 0, ts_ns: 0 }; 2],
         }
     }
@@ -331,7 +364,8 @@ impl ProvenanceRecord {
         put16(&mut b, OFF_PRESENT, self.present);
         b[OFF_CITE_COUNT] = self.cite_count;
         b[OFF_SITE] = self.site;
-        put16(&mut b, OFF_RESERVED, self.reserved);
+        b[OFF_ORIGIN] = self.origin;
+        b[OFF_TIER] = self.tier;
         for i in 0..2 {
             self.cites[i].put(&mut b, OFF_CITES + CITE_SIZE * i);
         }
@@ -344,7 +378,7 @@ impl ProvenanceRecord {
             OFF_SUBJECT == 4 && OFF_SEQ == 8 && OFF_CLOCK == 16 && OFF_N == 24 && OFF_SLACK == 48
                 && OFF_WARRANT == 56 && OFF_PARENT == 64 && OFF_IMAGE == 72 && OFF_SESSION == 80
                 && OFF_TOPOLOGY_ROW == 88 && OFF_NODE == 92 && OFF_SIGNER == 96 && OFF_PRESENT == 98
-                && OFF_CITE_COUNT == 100 && OFF_SITE == 101 && OFF_RESERVED == 102 && OFF_CITES == 104
+                && OFF_CITE_COUNT == 100 && OFF_SITE == 101 && OFF_ORIGIN == 102 && OFF_TIER == 103 && OFF_CITES == 104
                 && CITE_SIZE == 24
         );
         let mut w = [0u64; WORDS];
@@ -372,7 +406,8 @@ impl ProvenanceRecord {
             | (self.present as u64) << 16
             | (self.cite_count as u64) << 32
             | (self.site as u64) << 40
-            | (self.reserved as u64) << 48;
+            | (self.origin as u64) << 48
+            | (self.tier as u64) << 56;
         for (i, c) in self.cites.iter().enumerate() {
             let at = 13 + 3 * i;
             w[at] = c.stream as u64 | (c.pad0 as u64) << 16 | (c.generation as u64) << 32;
@@ -382,15 +417,22 @@ impl ProvenanceRecord {
         w
     }
 
-    /// [`Self::to_words`] undone, unchecked: the journal wrote these words in this build.
+    /// [`Self::to_words`] undone, version unchecked: the journal wrote these words in this build.
     pub fn from_words(w: &[u64; WORDS]) -> Self {
         let mut b = [0u8; SIZE];
         for (k, v) in w.iter().enumerate() {
             put64(&mut b, 8 * k, *v);
         }
         let mut p = Self::decode(&b);
-        p.reserved = 0;
+        p.unset_unknown_labels();
         p
+    }
+
+    /// An origin or tier outside its closed list reads as unset, never as a label this reader does not know.
+    fn unset_unknown_labels(&mut self) {
+        if self.origin > origin::LAST || self.tier > tier::LAST {
+            (self.origin, self.tier) = (origin::UNSET, tier::NONE);
+        }
     }
 
     fn decode(b: &[u8]) -> Self {
@@ -414,12 +456,13 @@ impl ProvenanceRecord {
             present: get16(b, OFF_PRESENT),
             cite_count: b[OFF_CITE_COUNT],
             site: b[OFF_SITE],
-            reserved: get16(b, OFF_RESERVED),
+            origin: b[OFF_ORIGIN],
+            tier: b[OFF_TIER],
             cites: [Cite::get(b, OFF_CITES), Cite::get(b, OFF_CITES + CITE_SIZE)],
         }
     }
 
-    /// First [`SIZE`] bytes. Another major is refused; a non-zero reserved field is refused only at this minor.
+    /// First [`SIZE`] bytes. Another major is refused; an origin or tier outside its list is refused only at this minor.
     pub fn from_bytes(b: &[u8]) -> Result<Self, ProvError> {
         if b.len() < SIZE || (cfg!(feature = "canary-decision-exact-length") && b.len() != SIZE) {
             return Err(ProvError::Short);
@@ -429,12 +472,16 @@ impl ProvenanceRecord {
             check_version(FULL_FORM, (FULL_MAJOR, FULL_MINOR), (v & 0xF, v >> 4))?;
         }
         let mut p = Self::decode(b);
-        if p.reserved != 0 && v >> 4 == FULL_MINOR {
-            return Err(ProvError::Reserved);
+        if v >> 4 == FULL_MINOR {
+            if p.origin > origin::LAST {
+                return Err(ProvError::Origin(p.origin));
+            }
+            if p.tier > tier::LAST {
+                return Err(ProvError::Tier(p.tier));
+            }
         }
-        // A later minor decodes to this layout: its minor and reserved bytes are not kept.
         p.version = FULL_VERSION;
-        p.reserved = 0;
+        p.unset_unknown_labels();
         Ok(p)
     }
 
@@ -855,7 +902,7 @@ mod tests {
         assert_eq!(get64(&b, OFF_SESSION), 0xBBBB);
         assert_eq!((get32(&b, OFF_TOPOLOGY_ROW), get32(&b, OFF_NODE)), (0x55, 0x66));
         assert_eq!((get16(&b, OFF_SIGNER), get16(&b, OFF_PRESENT)), (0x77, 0xFF));
-        assert_eq!((b[OFF_CITE_COUNT], b[OFF_SITE], get16(&b, OFF_RESERVED)), (3, 9, 0));
+        assert_eq!((b[OFF_CITE_COUNT], b[OFF_SITE], b[OFF_ORIGIN], b[OFF_TIER]), (3, 9, 0, 0));
         assert_eq!((get16(&b, OFF_CITES), get32(&b, OFF_CITES + 4), get32(&b, OFF_CITES + 8)), (1, 2, 3));
         assert_eq!(get64(&b, OFF_CITES + 16), 0xAAAA_BBBB_CCCC);
         assert_eq!((get16(&b, OFF_CITES + CITE_SIZE), get64(&b, OFF_CITES + CITE_SIZE + 16)), (4, 0x1234));
@@ -878,7 +925,8 @@ mod tests {
         assert_eq!(off!(ProvenanceRecord, present), OFF_PRESENT);
         assert_eq!(off!(ProvenanceRecord, cite_count), OFF_CITE_COUNT);
         assert_eq!(off!(ProvenanceRecord, site), OFF_SITE);
-        assert_eq!(off!(ProvenanceRecord, reserved), OFF_RESERVED);
+        assert_eq!(off!(ProvenanceRecord, origin), OFF_ORIGIN);
+        assert_eq!(off!(ProvenanceRecord, tier), OFF_TIER);
         assert_eq!(off!(ProvenanceRecord, cites), OFF_CITES);
     }
 

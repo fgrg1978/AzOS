@@ -17,8 +17,8 @@ fn target(handle: u64) -> Target {
     if handle == 0 {
         return Target::Anonymous;
     }
-    let Some(h) = crate::invoke::handle_word(handle) else { return Target::Other };
-    match CapType::from_raw(h.kind()) {
+    let Some(kind) = crate::caps::wire_kind(handle) else { return Target::Other };
+    match CapType::from_raw(kind) {
         Some(t) if t == ty::SHM => Target::Region,
         _ => Target::Other,
     }

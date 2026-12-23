@@ -89,9 +89,9 @@ Source: `crates/core/topology/src/builder.rs` (the `*_CAPS` constants and the `p
 | `TRACECTL.ELF` | `userspace/services/tracectl` | by the shell | nothing | `trace` | RW `trace` log, RW `/fat` (its own directory: a path it is given must be beneath it) |
 | `FLIGHT.ELF`, `BEHAVIOR.ELF`, `CONFIG.ELF`, `OTA.ELF` | `userspace/services/famtools` | by the shell | nothing | `flight`, `behavior`, `config`, `ota` | see [famtools](#famtools); `FLIGHT.ELF` and `BEHAVIOR.ELF` exist only in the robot domain (Kconfig `USE_ROBOT`) |
 | `DECISD.ELF` | `userspace/services/decisd` | with Kconfig `DECISION_REFUSALS_DURABLE` or `DECISION_RECORDS_DEV` | `endpoint.decisions` (`Decisions`) | | R `endpoint.decisions`; with Kconfig `INSPECT` and an admin region: `tasks` view, R+M `MemObj inspect.public`, R+M `MemObj inspect.admin`; with `DECISD_SEAL_MARK`: R+M `MemObj klog.sec` |
-| `LOGD.ELF` | `userspace/services/logd` | with Kconfig `KLOG` | nothing | | R+M `MemObj klog.ring`, RW+M `MemObj klog.ack` (with `SEC_LOG`), RW `/fat` (its own directory) |
+| `LOGD.ELF` | `userspace/services/logd` | with Kconfig `KLOG` | nothing | | R+M `MemObj klog.ring`, RW+M `MemObj klog.ack` (with `SEC_LOG`), RW `/fat/LOG` (its own directory, which the volume carries) |
 | `AUDREF.ELF` | `userspace/services/audref` | with Kconfig `USERSPACE_AUDREF` | nothing | | the auditor role; R+M `MemObj klog.sec`, RW `/fat/AUDIT` (its own directory) |
-| `INPUTD.ELF` | `userspace/services/inputd` | with Kconfig `INPUTD` | `endpoint.input` (`Input`) | | RW+transfer `endpoint.input` (R serves it; W+transfer is the source of its warrants), RWM `MemObj input.events` |
+| `INPUTD.ELF` | `userspace/services/inputd` | with Kconfig `INPUTD` | `endpoint.input` (`Input`) | | RW+transfer `endpoint.input` (R serves it; W+transfer is the source of its warrants), RWM `MemObj input.focus` |
 | `COMPSRV.ELF` | `userspace/services/compositor` | with Kconfig `COMPOSITOR` | `endpoint.compositor` (`Compositor`) | `display.0`, `endpoint.input` (trusted), `endpoint.decisions` | R+W+transfer `endpoint.compositor` (R serves it; W+transfer is the source of its windows' rights), RWX `display.0`, WX `endpoint.input` (the kernel badges it as the trusted surface's), W `endpoint.decisions` (where `DECISD.ELF` runs) |
 | `WHY.ELF` | `userspace/services/why` | by the shell | nothing | `endpoint.decisions`, `endpoint.rpc-decisions` | W both, R `entropy`, R `/fat` (its own directory: the crash dumps on the volume), R+M `MemObj inspect.public` (Kconfig `INSPECT`, not under `CONSOLE_LOCKDOWN`) |
 | `PKGD.ELF` | `userspace/services/pkgd` | every hardware class but embedded | `endpoint.packages` (`Packages`) | `ota`, a pinned HTTPS source (a TCP socket, by its seccomp profile) | R `endpoint.packages`, RW `/fat/PKG`, R `ota`, R `entropy`, R `/fat` (its own directory: the signed topology it judges a package against; `/fat/PKG` beneath it is its write tree) |
@@ -100,9 +100,9 @@ Source: `crates/core/topology/src/builder.rs` (the `*_CAPS` constants and the `p
 | `RPCQUIC.ELF` | `userspace/services/rpcquic` | with Kconfig `RPC_QUIC` | nothing | UDP to `rpcsrv`, QUIC to the peer | R `entropy` |
 | `ZENOHD.ELF` | `userspace/services/zenohd` | Kconfig `ZENOH_GW` | Zenoh queryables | `endpoint.decisions` | W+transfer `endpoint.decisions` (export-only), R `entropy` and `linkkey` (`node_dh`, `peer_pk`); `export_decisions = true` |
 | `MCPD.ELF` | `userspace/services/mcpd` | Kconfig `MCP_BRIDGE` | MCP tools | `endpoint.decisions` and the endpoints it fronts | W+transfer `endpoint.decisions` (export-only), R `entropy`, R `linkkey` (`node_dh`, `peer_pk`), R+M `MemObj inspect.mcp`; `export_decisions = true` |
-| `PTPD.ELF` | `userspace/services/ptpd` | Kconfig `PTPD` | nothing | `clock` | W `clock`, R+M `MemObj inspect.clock` |
+| `PTPD.ELF` | `userspace/services/ptpd` | Kconfig `PTPD` | nothing | `clock` | W `clock.ptp`, R+M `MemObj inspect.clock` |
 | `SSHD.ELF` | `userspace/services/sshd` | Kconfig `SSHD` (default n in every profile); admitted only in a topology with a `[login.NAME]` row | nothing; listens on TCP `SSHD_PORT` | `keys` (the host key's signatures) | R `entropy`, RW `keys` masked to `generate`, `public`, `sign`, `login_report`, `login_grant`, `login_drop` (its decisions, as the kernel's `login` records, and the grant to start a command as the user it let in), RW `/fat` (its own directory), X `TOOLBOX.ELF`, R+M `MemObj inspect.logins`; principal `user` |
-| `LOGIND.ELF` | `userspace/services/logind` | Kconfig `CONSOLE_LOGIN` (default y outside the development profile, where the native shell is the console program) | `Login` on `endpoint.login` | `TERMD.ELF` calls it | `READ` `endpoint.login`, `EXEC` `keys` masked to `login`, launch `SH.ELF`, R+M `MemObj inspect.logins` |
+| `LOGIND.ELF` | `userspace/services/logind` | Kconfig `CONSOLE_LOGIN` (default y outside the development profile, where the native shell is the console program) | `Login` on `endpoint.login` | `TERMD.ELF` calls it | `READ` `endpoint.login`, `EXEC` `keys` masked to `login`, `first_user` and `login_drop`, launch `SH.ELF`, R+M `MemObj inspect.logins` |
 | `AUDIOD.ELF` | `userspace/services/audiod` | Kconfig `AUDIOD` | `endpoint.audio` (`Sound`) | `sound.0` | R `endpoint.audio`, RW `sound.0`, W `time` (the mixer thread's own deadline reservation, Kconfig `AUDIOD_PUMP_*`); the row itself is best effort, its calls served on `azos_srv` |
 | `VMMD.ELF` | `userspace/services/vmmd` | wherever the hypervisor core is built (Kconfig `HV`) | `endpoint.vmctl` (`VmCtl`) | `Vm`, `Vcpu` | RX `vm.0`, RWX `vcpu.0.k`, R `endpoint.vmctl`, RW `/fat/VM` (its own directory: the disk, the guest kernels, the command line) |
 | `LXSRV.ELF` | `userspace/services/lxsrv` | `lx-server` builds | nothing | | R `entropy`, R `/fat` (its own directory: the modules it loads) |
@@ -117,7 +117,7 @@ The interfaces the services share, from `userspace/lib/`:
 | `Names` | `0x4E41_4D45` | `userspace/lib/names` | `lookup`, `who_serves` |
 | `Terminal` | `0x5445_524D` | `userspace/lib/term` | `size`, `set_size`, `set_mode`, `set_echo`, `set_foreground`, `set_prompt`, `begin_line`, `redraw`, `read_event`, `line_chunk`, `history`, `hangup` |
 | `Decisions` | `0x4445_4349` | `userspace/lib/decisions` | `query`, `get`, `sealed`, `resolve` |
-| `Login` | `0x4C4F_474E` | `userspace/lib/login` | `state`, `login`, `end` |
+| `Login` | `0x4C4F_474E` | `userspace/lib/login` | `state`, `login`, `end`, `first` |
 | `Packages` | `0x504B_4753` | `userspace/lib/packages` | `admit`, `install`, `remove`, `installed`, `update`, `fetch`, `fetch_update` |
 | `Input` | `0x494E_5054` | `crates/core/devif/src/input.rs` | `take_focus`, `release`, `trusted`, `status` |
 | `Compositor` | `0x434D_5053` | `userspace/lib/compositor` | `attach`, `detach`, `status` |
@@ -234,7 +234,7 @@ rights on `TOOLBOX.ELF` and `COREUTIL.ELF`, its scratch read-write and `ROOT_RO`
 | `spin` | computes forever without a system call |
 | `ps` | the task list from the introspection tree |
 | `inspect` | the kernel's introspection tree, a subtree such as `metrics`, or `-j` for a Perfetto counter trace |
-| `log [-n N] [-l LEVEL] [-m MODULE]` | the kernel log `logd` keeps in `KLOGn.TXT`: the last N lines (20; 0 for all) at or below LEVEL (`e`, `w`, `i`, `d`) from modules starting with MODULE, oldest first |
+| `log [-n N] [-l LEVEL] [-m MODULE]` | the kernel log `logd` keeps in `/fat/LOG/KLOGn.TXT`: the last N lines (20; 0 for all) at or below LEVEL (`e`, `w`, `i`, `d`) from modules starting with MODULE, oldest first |
 | `host NAME` | the A and AAAA records of a name, from the stack's resolver (`Net::resolve`) |
 | `ntp` | the SNTP client's server and last exchange (`Net::ntp_status`) and, from `Clock::status`, the clock discipline's state |
 | `beep [MS]` | a short tone, through `audiod` or straight on `sound.0` (see [audiod](#audiod)) |
@@ -250,10 +250,10 @@ rights on `TOOLBOX.ELF` and `COREUTIL.ELF`, its scratch read-write and `ROOT_RO`
 | `chmod`, `chown`, `chgrp`, `umask`, `ln`, `kill`, `mkfifo` | refused with what the system has instead (status 126): no mode bits, owners, links or signals |
 
 It reads and writes the descriptors the shell moved to it and opens files beneath
-`ROOT_RO`. The row holds no write tree: the tools that change files are `COREUTIL.ELF`'s. Its row grants the full task view (for `ps`), `READ` on the `net` and `clock`
-endpoints (`host`, `ntp`) and, with Kconfig `INSPECT`, the `inspect.public` and
-`inspect.admin` regions, and imports `vmctl` where the monitor's row exists; under
-`CONSOLE_LOCKDOWN` it holds `ROOT_RO` alone. A stop request ends its waits and it exits 130.
+`ROOT_RO`. Its row holds the write trees `/fat` and its scratch `/tmp/COREUTIL`
+(the tools that change files are `COREUTIL.ELF`'s) and no endpoint, region or task view;
+under `CONSOLE_LOCKDOWN` it holds its scratch and `ROOT_RO` alone. A stop request ends
+its waits and it exits 130.
 
 ## logind
 
@@ -262,8 +262,9 @@ Source: `userspace/services/logind/src/main.rs`, `userspace/services/logind/src/
 `Keys::login` in `crates/core/syscall/src/keys.rs`. Host tests `tests/host/logind-tests`.
 
 The console's way in (Kconfig `CONSOLE_LOGIN`, default y outside the development profile; the row needs the image too,
-`USERSPACE_LOGIND`). The accounts are the signed topology's `[login.NAME]` rows; with none
-the console is the system's, the service asks the kernel once with no name (an `Admit`
+`USERSPACE_LOGIND`). The accounts are the signed topology's `[login.NAME]` rows; with none and
+Kconfig `CONSOLE_FIRST_USER` on, the service answers `state::FIRST_USER` and takes `Login::first` alone
+(`Documentation/security.md`, "The first user"); with none and the option off the console is the system's, the service asks the kernel once with no name (an `Admit`
 record) and the component manager starts the shell as before. With users enrolled the
 manager does not start `SH.ELF`: the shell is the login service's to start.
 
@@ -275,7 +276,7 @@ manager does not start `SH.ELF`: the shell is the login service's to start.
   and calls `Login::login` on `endpoint.login`. The kernel mints `termd`'s call right only on
   a gated console (`login_call_withheld`), so a login service that is down cannot lock a
   console nobody can log in to; on a gated one an unreachable service keeps it locked.
-* **The kernel decides.** `logind` holds `EXEC` on `keys` masked to the `login` op and passes
+* **The kernel decides.** `logind` holds `EXEC` on `keys` masked to `login`, `first_user` and `login_drop`, and passes
   the words through. The kernel derives a verifier from the credential with the board's
   boot root and compares it in constant time with every key of the named row (a name no row
   lists is checked against no key). `LOGIN_MAX_FAILURES` (5) wrong credentials in a row lock
@@ -334,7 +335,7 @@ console command through its family's typed call, under the capability its own ro
 
 | Image | Usage | Row capability |
 |---|---|---|
-| `FLIGHT.ELF` | `flight arm`, `flight disarm` | none in the default topology; the `flight-tool-drivetrain` feature gives it the drivetrain motor capabilities and RW `flight` |
+| `FLIGHT.ELF` | `flight arm` (a drone only), `flight disarm` (in the air it lands, and says so) | none in the default topology; the `flight-tool-drivetrain` feature gives it the drivetrain motor capabilities and RW `flight` |
 | `BEHAVIOR.ELF` | `behavior status`, `behavior enable LAYER`, `behavior disable LAYER` | `FAMILY_PERMS` on `behavior` |
 | `CONFIG.ELF` | `config get KEY`, `config set KEY VALUE` | `FAMILY_PERMS` on `config` |
 | `OTA.ELF` | `ota status`, `ota rollback`, `ota switch` | `FAMILY_PERMS` on `ota` |
@@ -353,11 +354,12 @@ to the one task that holds the focus, and to the console while nobody does. It s
 `Input` object on `endpoint.input`. **`termd` has the console while nobody holds the focus**:
 typed bytes reach it through the console, it drains the first ring of the drivers' region
 (arrows, F-keys, the mouse on the framebuffer console), and a build with no graphical client
-sees no change on the shell. With `INPUTD` on, the drivers also write a second ring of the same
-region, the *stream* (`STREAM_CAP` slots, `azos_input_wire::event`): every event of every input
-device, keys that made console bytes included. `INPUTD.ELF` maps the region (`MemObj input.events`,
-`READ|WRITE|MAP`, the object `termd` maps too: each reads and moves the tail of its own
-ring) and reads the stream.
+sees no change on the shell. With `INPUTD` on, the drivers also write a second ring, the *stream*
+(`STREAM_CAP` slots, `azos_input_wire::event`): every event of every input device, keys that made
+console bytes included. It sits on the focus page (`MemObj input.focus`, `READ|WRITE|MAP`), which
+only the drivers and `INPUTD.ELF` map, so `termd`, which maps `MemObj input.events`, cannot forge a
+key or the Secure Attention chord into it. The server does not trust the indices: a fill above
+`STREAM_CAP` is skipped to the head and counted as a drop.
 
 **Focus is a warrant.** `take_focus` derives a capability on the server's own endpoint with a
 badge only the server names (`WARRANT_BADGE | generation`) and lends it with the call right
@@ -499,7 +501,7 @@ actuation telemetry event is module `@telemetry`, `kind=K flags=F payload=<hex>`
 the newest record a budget held back written at the period's end with the count, none when it is
 0) to the
 open file of a ring of
-`KLOGn.TXT`: one append and one `fsync` per period, never one per line. A file that would
+`LOG/KLOGn.TXT`: one append and one `fsync` per period, never one per line. A file that would
 pass `LOGD_FILE_KB` is followed by the next of `LOGD_FILES_KEEP`, which is truncated, so
 the log takes at most `LOGD_FILES_KEEP x LOGD_FILE_KB` of the volume. Each file opens
 with a line `file N`, N one more than the file before it: the sequence numbers start
@@ -521,8 +523,8 @@ capability beyond the root directory.
 Source: `userspace/services/audref/src/main.rs`, `userspace/services/audref/src/sink.rs`,
 `userspace/lib/audit/src/lib.rs`, `userspace/lib/logstore/src/store.rs`.
 
-The reference auditor (Kconfig `USERSPACE_AUDREF`, on with the server, desktop and industrial
-presets): the auditor contract's first client, built against what a certified vendor's auditor
+The reference auditor (Kconfig `USERSPACE_AUDREF`, on with the server, desktop, industrial and
+automotive presets): the auditor contract's first client, built against what a certified vendor's auditor
 gets, the SDK (`userspace/lib/audit`) and libsys. Its row has the auditor role
 (`auditor = true`) and the grant a vendor's row asks for: `MemObj klog.sec` (`READ|MAP`), its
 tree `/fat/AUDIT` and the read-only root. Every `AUDREF_PERIOD_MS` it reads the security ring
@@ -588,13 +590,16 @@ row's private scratch is not its to read.
 Exit status: 0, 1 when the decision or dump is not held, 2 on a usage error or no endpoint,
 3 when the server failed.
 
-**pkgd** is the package installer and serves `Packages` on `endpoint.packages`:
+**pkgd** is the package installer and serves `Packages` on `endpoint.packages`. Installing a
+package on a device is not available in this release: `install`, `fetch`, `refresh`, `outdated` and
+`upgrade` need a package volume, which the images do not carry, and without it nothing is installed.
+`admit` and the whole-system `update` and `fetch_update` do not need it. The operations are:
 
 | Op | What |
 |---|---|
 | `admit` | would the device take the package in the memory object? Changes nothing. |
 | `install` | admit and stage the package and journal the decision; `#[once_only]`, `on_failure(degrade)` |
-| `remove` | unstage a package by id; `#[once_only]`, `on_failure(degrade)` |
+| `remove` | unstage a package by id, or delete a staged file that cannot be read by its name (`pkg remove XXXXXXXX.PKG`): while one is there nothing else is installed or removed; `#[once_only]`, `on_failure(degrade)` |
 | `installed` | the id of the `index`-th staged package file; `#[idempotent]` |
 | `update` | stage a signed whole-system update (kernel, userspace images, topology, configuration) into the inactive boot slot's directory under `/fat/PKG`, and read it back; nothing switches; `#[once_only]`, `on_failure(degrade)` |
 | `fetch` | get the package from the source the rows in `/fat/PKG/SOURCE.CFG` describe (a pinned HTTPS server; in a development build also a TFTP server, below) and install it as `install` does; `#[once_only]`, `on_failure(degrade)` |
@@ -610,12 +615,15 @@ the two together durable or not at all. The kernel applies packages from that vo
 so without it an install is refused rather than staged on the boot volume (`stage.rs`). The verdict is not a trust anchor:
 a consumer verifies the package again. It holds no authority over the boot record; `ota switch` and the
 kernel own the switch. `PKG.ELF` is its client (`pkg admit FILE`, `pkg install FILE`,
-`pkg fetch`, `pkg update FILE`, `pkg fetch-update`, `pkg list`, `pkg remove ID`,
+`pkg fetch`, `pkg update FILE`, `pkg fetch-update`, `pkg list`, `pkg remove ID`, `pkg remove FILE.PKG`,
 `pkg outdated`, `pkg upgrade [NAME | --all]`): it reads the file into a memory object, hands the installer
 that capability and the length, and prints the answer; `pkg fetch`, `pkg fetch-update`,
 `pkg outdated` and `pkg upgrade` hand it nothing, the installer dials the source itself.
 
 ### Updates and advisories: `pkg outdated`, `pkg upgrade`
+
+Not available on a device in this release (they need the package volume, above). This section
+describes the protocol and what the commands print when the volume is there.
 
 The source (`SOURCE.CFG`, HTTPS or, in a development build, TFTP) names one file, the
 package `pkg fetch` gets. The repository is the directory that file is in: the installer
@@ -785,8 +793,9 @@ and `file=NAME`, and `pkg fetch` reads the file from that TFTP server with the
 `azos_tftp` client (`crates/net/tftp`) over a UDP socket of its own: on the development
 host, `python3 tools/dev/tftp_serve.py --dir DIR --port 6969`, or QEMU's
 `-netdev user,tftp=DIR` (the server is 10.0.2.2). A package built and signed on the host
-reaches the device without a disk cycle or a TLS server. TFTP authenticates nothing and
-the installer asks it for nothing: it only delivers bytes, and the package is installed
+reaches the installer without a disk cycle or a TLS server; in this release the installer then refuses to
+install it, for want of the package volume. TFTP authenticates nothing and
+the installer asks it for nothing: it only delivers bytes, and a package is admitted
 because its own signature verifies against the device's signers, so a fetched package
 has no more authority than one on the disk and a forged one is refused and journalled
 (`tests/host/pkg-tests`, `tftp_source`; the gate rows `network: TFTP package install`
@@ -891,7 +900,7 @@ when the signed topology has a `[login.NAME]` row: a topology that starts its ro
 is refused at admission (`ssh-row-needs-login`; the built-in topology enrols nobody, so a build
 with `SSHD` boots a signed topology that enrols a user), and the server exits without binding
 when it finds none. Its row is its whole authority (see the table);
-the socket is its seccomp profile's. The row's principal is `user`, inherited by the images
+its network is one listening port (`net`, `listen`). The row's principal is `user`, inherited by the images
 it starts, so a login is held to a human session's envelope.
 
 * **Algorithms.** `curve25519-sha256` (and its `@libssh.org` name) with OpenSSH's strict key
@@ -931,8 +940,9 @@ An IEEE 1588 slave over UDP (multicast group 224.0.1.129, ports 319 and 320) wit
 timestamps. It follows the best master it hears, measures the wall clock against it, and
 offers each measurement to the kernel's `Clock` interface (`Clock::sample`, source PTP);
 the kernel's discipline decides whether to filter, slew or step. The row grants `W` on
-`clock` and its view of the `[clock]` row (`MemObj inspect.clock`). The domain is the `ptp_domain` of the
-topology's `[clock]` row; a node whose row declares none takes no part and the program
+`clock.ptp` and `clock.ptp.pinned` and its view of the `[clock]` row (`MemObj inspect.clock`). The domain is the `ptp_domain` of the
+topology's `[clock]` row, whose `masters` list names the grandmasters it may follow and `trusted` the ones whose
+samples go out under `clock.ptp.pinned`; a node whose row declares none takes no part and the program
 says so and ends. 802.1AS over raw Ethernet is not served, because a packet socket belongs
 to the kernel.
 
@@ -1084,7 +1094,21 @@ receipt is read back with `azos_decisions::fetch`. The energy of the chosen vari
 when it is admitted; a run that took longer than its signed worst case is charged the excess at
 the variant's own rate, and the energy the caller is told is what it was charged. The queue form
 of the interface is not served: `attach` drops the three capabilities and answers
-`UNSUPPORTED`, and `detach` answers success with nothing to stop.
+`UNSUPPORTED`; `detach` has no queue to stop and gives the caller's context back.
+
+The badge is the client's own: the kernel stamps each topology row's call right with the row's number
+(`azos_ipc::cap_seed::seed_row_cap_ops`), the client cannot choose or change it, a restart of the row
+keeps it, and a call right that names no row is not minted. Two rows that call a model never share a
+quota, a verdict log or receipts; the instances of one row do.
+
+A context is given out at a badge's first call and kept while its client calls. When every
+context is held, a new badge is told `BUSY` until one is free: a context whose client has made no
+call for `INFSRV_CONTEXT_IDLE_MS`, and whose energy window is over when there is a quota, goes to
+the new badge, the longest unused first, so clients that ended do not fill the table and a flood of
+badges resets no account that still counts. What a client spent stays charged to its badge until the
+window ends, also after `detach`. The verdict log does not pass on: the old object gets a last
+verdict with code `NO_RESOURCE` (`infsrv::verdict::ENDED`) and the new client a new, empty one. A
+client that was only quiet keeps the old mapping, sees that verdict, and asks for its log again.
 
 The blob arena is a volatile memory object (`SHM_ATTR_VOLATILE`, `Documentation/memory.md`), not
 `.bss`: the weights are files on the volume, so the service can make them again. Between calls
@@ -1100,14 +1124,14 @@ start and reads where a call ends: a rise of the level (warning, or warning to c
 arena back at once, and the next call loads it again. A rise is reported once, so a level that
 stays up does not make every call reload. An idle service hears it at its next call.
 
-The latest verdict of each context (`azos_rings::Log<Verdict, 1>`) is published in a memory
+The latest verdict of each context (`azos_rings::Log<Verdict, 2>`) is published in a memory
 object the service makes; `InferLog::log` lends it read-only and names the caller's cell, and a
 real-time reader polls it with no call (`infsrv::verdict::LogReader`).
 
-**Started by its own row** (`start`, Kconfig `USERSPACE_MLSRV`), by the component manager. Its client is the behaviour engine (`COMPCLI.ELF`): the autorun row's `WRITE` grant on `endpoint.infer` carries a badge the kernel stamps (`azos_devif::infer::CALLER_BADGE`), is withheld from every image whose seccomp profile does not list `azos_devif::key::INFER`, and only the engine's does.
+**Started by its own row** (`start`, Kconfig `USERSPACE_MLSRV`), by the component manager. Its client is the behaviour engine (`COMPCLI.ELF`): the autorun row's `WRITE` grant on `endpoint.infer` carries a badge the kernel stamps, is withheld from every image whose seccomp profile does not list `azos_devif::key::INFER`, and only the engine's does.
 The start-up self-test classifies the policy file
 `/fat/POLICY.GGF` only once its signature `/fat/POLICY.SIG` (a `DSIG`) verifies; there is no
-switch to skip it. Its row is `hard_rt` at priority 15, one above the `autorun` row, and grants `READ` on
+switch to skip it. Its row is `soft_rt` at priority 16, one above the `autorun` row, holds no reservation (the engine takes a late verdict as a missing one), and grants `READ` on
 `endpoint.infer`, `WRITE` on `memctl` and `READ` on `/fat`, its own directory; it serves on its main thread. It runs
 hard-float on aarch64.
 
@@ -1139,7 +1163,9 @@ nothing asked publishes nothing, and the watchdog stops the wheels. The companio
 that ask for authority (e-stop, degraded mode, the semantic level, a mode change with the
 operator's signed release, payload and configuration effects, an actuator command's
 confidence, any unknown type) go to the kernel through `endpoint.authority`; an emergency
-flag is a `Motor::estop`. An e-stop replaces the companion's standing command with a stop, so
+flag is a `Motor::estop`. A stop the companion asks for lands a drone in the air instead of
+cutting its motors, and the engine answers with a status frame that says stopped or landing
+([effects.md](effects.md)). An e-stop replaces the companion's standing command with a stop, so
 clearing the latch does not resume it. The operator's RC override is the kernel's and
 outranks the engine.
 
@@ -1189,7 +1215,7 @@ its posture, which with no posture code stops its joints through the same degrad
 reconnect lifts none of it, and containment does not close the link: the engine's socket to the configured companion is exempt from the untyped socket refusal (the grant is the `authority` endpoint, so no other task and no other socket of the engine), so the operator's clear can arrive and a lost session can be dialled again. The operator's signed degrade clear lifts the ground profiles'
 stop, and a drone's handoff lapses on a new session after one that ended or went silent, or on
 the operator's clear, and when the drone is disarmed (a landing begun continues; a missing
-verdict coming back lifts nothing). An e-stop still cuts under every profile.
+verdict coming back lifts nothing). A person's e-stop still cuts under every profile.
 
 `REFLEX.ELF` reads the rangefinder and the IMU and overrides motor commands when danger is
 detected (extreme tilt, then an obstacle too close, then a warning distance), whether or not

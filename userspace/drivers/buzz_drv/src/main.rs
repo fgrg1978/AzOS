@@ -186,7 +186,7 @@ extern "C" fn timer_thread(_: u64, _: u64, _: u64) -> ! {
             st.drv.player.park_ms()
         });
         let ms = if park == 0 { IDLE_PARK_MS } else { park };
-        let _ = sys::futex_wait(&CHANGED, seen, ms as u64 * 1_000_000);
+        let _ = sys::futex::wait(&CHANGED, seen, ms as u64 * 1_000_000);
         // Without a clock, only a completed timeout advances the sound by the requested park duration.
         if clock_ms().is_none() {
             HOST.with(|st| st.drv.elapse(ms));
@@ -229,7 +229,7 @@ pub extern "C" fn _start() -> ! {
         || {
             // Wake the timer thread to recompute its park when a new sound may be due sooner.
             CHANGED.fetch_add(1, Ordering::Release);
-            let _ = sys::futex_wake(&CHANGED, 1);
+            let _ = sys::futex::wake(&CHANGED, 1);
         },
     )
 }

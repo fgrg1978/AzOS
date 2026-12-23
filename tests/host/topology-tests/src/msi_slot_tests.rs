@@ -6,7 +6,7 @@ use azos_topology::neverallow::{self, Env, RULES};
 use azos_topology::{CapSpec, MaybeStr, SchedProfile, Topology};
 
 fn dev(target: &'static [u8]) -> CapSpec<'static> {
-    CapSpec { kind: CapKind::Device, perms: CapPerms::RW, target: MaybeStr::from_bytes(target), transfer: false, ops: 0 }
+    CapSpec { kind: CapKind::Device, perms: CapPerms::RW, target: MaybeStr::from_bytes(target), transfer: false, actuator: false, ops: 0 }
 }
 
 fn two(a: &[CapSpec<'static>], b: &[CapSpec<'static>]) -> Box<Topology<'static>> {
@@ -19,7 +19,7 @@ fn two(a: &[CapSpec<'static>], b: &[CapSpec<'static>]) -> Box<Topology<'static>>
 
 #[test]
 fn two_rows_of_one_msi_slot_drive_one_device() {
-    let env = Env { desktop: false };
+    let env = Env { desktop: false, certifiable: false };
     let id = RULES.iter().position(|r| r.id == "msi-slot-one-device").expect("the rule") as u8;
     let (slot0, slot1) = (dev(b"msi.0"), dev(b"msi.1"));
     let (nic, disk) = (dev(b"mmio.pci:8086:100e"), dev(b"mmio.pci:1b36:0010"));
@@ -43,7 +43,7 @@ fn two_rows_of_one_msi_slot_drive_one_device() {
 /// transfer rule: drop the `grant_perms` test.
 #[test]
 fn an_msi_slot_cannot_be_handed_on_and_its_rules_hold_with_the_option_off() {
-    let env = Env { desktop: false };
+    let env = Env { desktop: false, certifiable: false };
     let id = RULES.iter().position(|r| r.id == "msi-grant-not-transferable").expect("the rule") as u8;
     let slot = dev(b"msi.0");
     let nic = dev(b"mmio.pci:8086:100e");
@@ -57,7 +57,7 @@ fn an_msi_slot_cannot_be_handed_on_and_its_rules_hold_with_the_option_off() {
     assert_eq!(refused(&row(&[slot, nic])), None);
     // The `always` rules are the safety ones.
     let always: Vec<_> = RULES.iter().filter(|r| r.always).map(|r| r.id).collect();
-    assert_eq!(always, ["msi-slot-one-device", "msi-grant-not-transferable", "safety-read-device-not-ring3", "record-objects-designated-rows", "decision-records-readers", "ssh-row-needs-login", "linux-row-native-only", "projection-endpoint-reserved"]);
+    assert_eq!(always, ["msi-slot-one-device", "msi-grant-not-transferable", "safety-read-device-not-ring3", "record-objects-designated-rows", "decision-records-readers", "ssh-row-needs-login", "linux-row-native-only", "projection-endpoint-reserved", "input-regions-designated-rows", "agent-row-needs-egress-limit", "safe-row-minimal-authority", "required-row-system", "bus-actuator-outside-actuation-row", "device-allow-not-on-certifiable", "net-grant-stays"]);
     let bad = two(&[slot, nic], &[slot, dev(b"mmio.pci:1b36:0010")]);
     assert!(neverallow::check_always(&bad, &env).is_err(), "the always-on rules alone refuse it");
     assert!(neverallow::check_always(&row(&[slot, nic]), &env).is_ok());
@@ -71,7 +71,7 @@ fn an_msi_slot_cannot_be_handed_on_and_its_rules_hold_with_the_option_off() {
 /// registers are held to it.
 #[test]
 fn a_device_register_grant_is_not_transferable_while_any_row_holds_a_slot() {
-    let env = Env { desktop: false };
+    let env = Env { desktop: false, certifiable: false };
     let id = RULES.iter().position(|r| r.id == "msi-grant-not-transferable").expect("the rule") as u8;
     let (slot, nic) = (dev(b"msi.0"), dev(b"mmio.pci:8086:100e"));
     let with = |c: CapSpec<'static>, transfer: bool| CapSpec { perms: CapPerms::RW, transfer, ..c };
@@ -108,7 +108,7 @@ fn a_topology_names_no_more_msi_slots_than_the_kernel_keeps_vectors_for() {
 /// **Canary.** `admission-always-skip-canary`: that arm checks nothing.
 #[test]
 fn admission_with_the_option_off_applies_the_always_rules_only() {
-    let env = Env { desktop: false };
+    let env = Env { desktop: false, certifiable: false };
     let (slot, nic) = (dev(b"msi.0"), dev(b"mmio.pci:8086:100e"));
     let handed = CapSpec { perms: CapPerms::RW, transfer: true, ..slot };
     let always = two(&[handed, nic], &[]);
@@ -122,7 +122,7 @@ fn admission_with_the_option_off_applies_the_always_rules_only() {
     };
     assert_eq!(rule(&always), Some("msi-grant-not-transferable"), "refused by the always-on rules");
     let mut t = Box::new(Topology::empty());
-    let motor = CapSpec { kind: CapKind::Endpoint, perms: CapPerms::WRITE, target: MaybeStr::from_bytes(b"motor.0"), transfer: false, ops: 0 };
+    let motor = CapSpec { kind: CapKind::Endpoint, perms: CapPerms::WRITE, target: MaybeStr::from_bytes(b"motor.0"), transfer: false, actuator: false, ops: 0 };
     t.push_task_profiled(MaybeStr::from_bytes(b"STRAY.ELF"), MaybeStr::from_bytes(b"best_effort"), 0, &[motor], SchedProfile::NONE).unwrap();
     assert!(t.neverallow_admission(&env, true).is_err(), "every rule refuses it");
     assert_eq!(rule(&t), None, "the always-on rules do not");

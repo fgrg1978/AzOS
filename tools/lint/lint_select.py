@@ -43,6 +43,7 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "../gate"))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "."))
 import area_tables  # noqa: E402
 import rows_for_diff  # noqa: E402
 
@@ -380,6 +381,15 @@ def check(rows, gate):
     return errors
 
 
+def dead_globs(rows, every, tracked):
+    """Row globs that name one file or directory by its literal path and match nothing tracked."""
+    files = set(tracked)
+    dirs = {f.rsplit("/", 1)[0] + "/" for f in tracked if "/" in f}
+    return ["lint_paths.tsv row %r: %s names no tracked file" % (k, g)
+            for k, globs in sorted(dict(rows, **{"*": every}).items()) for g in globs
+            if not WILD.search(g) and g not in files and not any(d.startswith(g.rstrip("/") + "/") for d in dirs)]
+
+
 def lint_subject(root, gate):
     """The files a lint_paths.tsv row is about: the scripts of its lint; none for a set or the `*` row."""
     tracked = subprocess.run(["git", "ls-files", "tools"], cwd=root, capture_output=True, text=True).stdout.split()
@@ -429,6 +439,8 @@ def load(deps=True):
     with open(GATE_TIER) as f:
         gate = gate_lints(f.read(), blocks)
     errors += check(rows, gate)
+    tracked = subprocess.run(["git", "ls-files"], cwd=ROOT, capture_output=True, text=True).stdout.split()
+    errors += dead_globs(rows, every, tracked)
     if deps and not errors:
         errors += ["%r does not declare what %s %s" % u for u in undeclared(rows, every, gate, blocks)]
     return rows, every, gate, errors
@@ -496,6 +508,11 @@ def self_test():
     expect("the * row selects every lint", sel(["tools/lib/azos_tools.py"]) == ["a", "b"])
     expect("an unmapped path selects none", sel(["README.md"]) == [])
     expect("the check passes on a matching table", check(rows, gate) == [])
+    tracked = ["kernel/x.c", "tools/lint/a_lint.py", "docs/y.md"]
+    expect("dead globs: a literal path no file has is named; files, dirs and wildcards are not",
+           dead_globs({"a": ["kernel/x.c", "kernel", "docs/", "tools/*/a_lint.py", "tools/lint/gone.py"]}, ["docs/y.md"], tracked)
+           == ["lint_paths.tsv row 'a': tools/lint/gone.py names no tracked file"]
+           and dead_globs({}, ["no/such.c"], tracked) == ["lint_paths.tsv row '*': no/such.c names no tracked file"])
     expect("canary: an emptied table fails the check", len(check(load_table([])[0], gate)) == 2)
     expect("canary: an undefined set, a row with no globs", len(load_table(text_table("a\t@x\nb\t\n"))[2]) == 2)
 
@@ -539,6 +556,11 @@ def self_test():
         r = subprocess.run([sys.executable, __file__, "--check", "--table", cut], capture_output=True, text=True)
         expect("canary: %s cut from %r, --check exits 2 naming it" % (path, label),
                r.returncode == 2 and "%r" % label in r.stderr and path in r.stderr)
+        with open(cut, "w") as o:
+            o.write(re.sub(r"(?m)^(%s\t.*)$" % re.escape(label), r"\1 tools/zz_no_such_file.py", table, count=1))
+        r = subprocess.run([sys.executable, __file__, "--check", "--table", cut], capture_output=True, text=True)
+        expect("canary: a glob naming no file added to %r, --check exits 2 naming it" % label,
+               r.returncode == 2 and "tools/zz_no_such_file.py names no tracked file" in r.stderr)
     with tempfile.TemporaryDirectory() as tmp:
         for rel, text in (("MAINTAINERS.tsv", "**\tbuild-gate\ntools/zz/**\tzz\n"),
                           ("tools/lint/areas/build-gate/lint_paths.tsv", "b\t*.rs\n"),

@@ -19,10 +19,10 @@ allocation and no I/O. The steps, in order:
    `crates/core/actuation/src/estop.rs`), return `(0, 0)`. This overrides
    everything.
 2. **Robot-type cap.** For wheeled and Ackermann robots the cap is
-   `SAFETY_WHEELED_MAX_SPEED_PCT` (80). Other robot types start at 100 here: their
-   per-type limits are handled on their own paths (the flight loop in
-   `crates/domains/robot/safety-core/src/flight_ctrl.rs` reads the same e-stop latch
-   every tick). The robot type is a build-time choice
+   `SAFETY_WHEELED_MAX_SPEED_PCT` (80). Other robot types start at 100 here. The
+   motors of a drone in the air are not under this envelope: only the e-stop latch
+   stops them, and a cause that would cap them lands the drone instead
+   (`landing::esc_bounds`, [effects.md](../../effects.md)). The robot type is a build-time choice
    (`ROBOT_TYPE_ID`, Kconfig `crates/domains/robot/Kconfig.robot`).
 3. **Confidence cap.** If the most recent companion command was marked
    low-confidence, the cap becomes `min(cap, SAFETY_LOW_CONFIDENCE_CAP_PCT)` (40).
@@ -84,7 +84,8 @@ actuator-command record (`set_motor_recorder`, `record_motor_change` in
 second; the value a window suppressed is written at the next window's first
 change. With Kconfig `MOTOR_COMMANDER_EXIT_STOP` (default `y` with the robot
 domain) a ring-3 task that leaves a wheel at a non-zero duty through the
-`Motor` interface and then exits has that wheel stopped (coast, duty 0) and a
+`Motor` interface and then exits, or loses its motor capability in an `execve`
+into another row, has that wheel stopped (coast, duty 0) and a
 durable `SAFETY_ESTOP` record written that does not latch
 (`crates/core/devhost/src/motor_commander.rs`).
 

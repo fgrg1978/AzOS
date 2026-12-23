@@ -4,27 +4,19 @@
 # tools/lint/unsafe_core.tsv and their sites. Rows only shrink or go:
 # python3 tools/lint/unsafe_location.py --update-debt
 # path	sites
-crates/core/mm/src/anon_obj.rs	15
+crates/core/mm/src/anon_obj.rs	7
 crates/core/mm/src/aspace.rs	6
 crates/core/mm/src/cache.rs	11
-crates/core/mm/src/cow.rs	18
-crates/core/mm/src/image_frames.rs	7
-crates/core/mm/src/kheap_guard.rs	16
-crates/core/mm/src/kheap_leaks.rs	9
-crates/core/mm/src/memobj.rs	12
-crates/core/mm/src/pager.rs	10
-crates/core/mm/src/pager_fault.rs	7
-crates/core/mm/src/pager_ops.rs	12
-crates/core/mm/src/pager_reclaim.rs	4
-crates/core/mm/src/sealed.rs	2
-crates/core/mm/src/swap.rs	4
-crates/core/mm/src/vdso.rs	13
-crates/core/mm/src/vmm.rs	14
-crates/core/mm/src/vmm_fault.rs	14
-crates/core/mm/src/vmm_kmod.rs	2
-crates/core/mm/src/vmm_user.rs	22
-crates/core/mm/src/zpool.rs	8
-kernel/src/boot/stacks.rs	6
-userspace/lib/ualloc/src/engine.rs	10
+crates/core/mm/src/kheap_guard.rs	3
+crates/core/mm/src/kheap_leaks.rs	4
+crates/core/mm/src/memobj/paged.rs	4
+crates/core/mm/src/memobj/pipe.rs	1
+crates/core/mm/src/memobj/share.rs	1
+crates/core/mm/src/pager.rs	3
+crates/core/mm/src/pager_fault.rs	1
+crates/core/mm/src/pager_ops.rs	3
+crates/core/mm/src/vdso.rs	1
+crates/core/mm/src/vmm_kmod.rs	1
+kernel/src/boot/stacks.rs	3
 userspace/lib/ualloc/src/native.rs	7
-userspace/tests/mempress/src/main.rs	16
+userspace/tests/mempress/src/main.rs	4

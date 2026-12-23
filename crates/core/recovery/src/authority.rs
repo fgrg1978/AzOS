@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Recovery-console authority. `handlers::cap_check` lets every kernel task through (`current_user_pt() == 0`), so this consults the console's `CapTable`. `reboot`, `shutdown`, `config set`, `ota rollback`, `ota recv` and `ota keys apply` are checked on every build. Ring-3 `power`, `ota` and `config` use the caller's capability.
+//! Recovery-console authority. The console is a kernel task, which the file gates let through (`current_user_pt() == 0`), so this consults the console's `CapTable`. `reboot`, `shutdown`, `config set`, `ota rollback`, `ota recv` and `ota keys apply` are checked on every build. Ring-3 `power`, `ota` and `config` use the caller's capability.
 
 use azos_abi::cap::{CapKind, CapPerms};
 use azos_caps::cap::CapError;

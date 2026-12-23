@@ -43,13 +43,14 @@ cd "$root" || exit 1
 
 env AZOS_OUT="$out" KCONFIG_CONFIG="$cfg" make "defconfig-$defc" >"$out/defconfig.log" 2>&1 \
     || { echo "vmmd withhold: make defconfig-$defc failed, log: $out/defconfig.log"; exit 1; }
-for want in CONFIG_ARCH_AARCH64=y CONFIG_HV=y CONFIG_USERSPACE_VMMD=y; do
+for want in CONFIG_ARCH_AARCH64=y CONFIG_HV=y CONFIG_USERSPACE_VMMD=y CONFIG_USERLAND_NATIVE=y CONFIG_CONSOLE_PROGRAM_SH=y; do
     grep -qx "$want" "$cfg" || { echo "vmmd withhold: $defc does not hold $want: the row would prove nothing"; exit 1; }
 done
 env AZOS_OUT="$out" KCONFIG_CONFIG="$cfg" make build >"$out/build.log" 2>&1 \
     || { echo "vmmd withhold: make build failed, log: $out/build.log"; exit 1; }
 kernel="$out/build/kernel-aarch64.img"
-volume="$out/build/disk-aarch64-system.img"
+signed=""; grep -qx 'CONFIG_SECURE_BOOT_ENFORCED=y' "$cfg" && signed=-signed
+volume="$out/build/disk-aarch64-system$signed.img"
 [ -f "$kernel" ] && [ -f "$volume" ] || { echo "vmmd withhold: make build left no kernel or volume under $out/build"; exit 1; }
 cp "$volume" "$out/boot.img"
 
@@ -63,7 +64,7 @@ pid=$!
 i=0
 while [ "$i" -lt $((secs * 2)) ] && kill -0 "$pid" 2>/dev/null; do
     grep -aqE "!!! KERNEL PANIC !!!|AARCH64-TRAP\] unhandled" "$log" 2>/dev/null && break
-    grep -aqE "\[CONSOLE\] user shell tid=[0-9]+ has the console" "$log" 2>/dev/null && [ "$i" -ge 60 ] && break
+    grep -aqE "\[CONSOLE\] user shell tid=[0-9]+ has the console|\[logind\] (no user yet|nobody is enrolled and)" "$log" 2>/dev/null && [ "$i" -ge 60 ] && break
     i=$((i + 1)); sleep 0.5
 done
 # Run on after the console is up: a restart or a stall line comes later.
@@ -87,7 +88,7 @@ forbid "a component was given up on or blocked" "\[compmgr\] (give-up|blocked) "
 forbid "the monitor was started with nothing to serve" "\[vmmd\] "
 forbid "the stall credit was fed by an idle disk" "guest did not run for"
 forbid "the kernel panicked or trapped" "!!! KERNEL PANIC !!!|AARCH64-TRAP\] unhandled"
-grep -aqE "\[CONSOLE\] user shell tid=[0-9]+ has the console" "$log" \
+grep -aqE "\[CONSOLE\] user shell tid=[0-9]+ has the console|\[logind\] (no user yet|nobody is enrolled and)" "$log" \
     || { echo "vmmd withhold: the console program never took the console"; fail=1; }
 [ "$fail" -eq 0 ] && { echo "vmmd withhold ($defc): ok"; rm -f "$log"; exit 0; }
 echo "vmmd withhold: log kept: $log"

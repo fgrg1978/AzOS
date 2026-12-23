@@ -5,12 +5,12 @@
 //! tests/host/relibc-azos-tests compiles this file on the host.
 
 use alloc::{boxed::Box, vec::Vec};
-use azos_abi::ushell::Role;
+use azos_abi::{cap::CapPerms, error::Status, ushell::Role};
 
 /// How a child fd shows up in a spawn lend list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChildFd {
-    /// Lent as this role (`Role::from_linux_fd`).
+    /// Lent as this role (`azos_linux_abi::startup::role_of`).
     Role(Role),
     /// Console on fd 0: input, via `SPAWN_F_CONSOLE_IN`.
     ConsoleIn,
@@ -21,7 +21,7 @@ pub enum ChildFd {
 /// Lend entry for child fd `fd`. `console` marks the console.
 /// `None` once a spawn can no longer hand the fd over.
 pub fn child_fd(fd: usize, console: bool) -> Option<ChildFd> {
-    let role = Role::from_linux_fd(fd)?;
+    let role = azos_linux_abi::startup::role_of(fd)?;
     Some(match (console, role) {
         (false, r) => ChildFd::Role(r),
         (true, Role::In) => ChildFd::ConsoleIn,
@@ -30,7 +30,9 @@ pub fn child_fd(fd: usize, console: bool) -> Option<ChildFd> {
 }
 
 /// How many descriptors a spawn can hand a child: 0..=2 and the grants.
-pub const CHILD_FDS: usize = 3 + azos_abi::ushell::ROLE_GRANTS as usize;
+pub const CHILD_FDS: usize = azos_linux_abi::startup::STARTUP_FDS;
+
+pub type ChildMoves = azos_linux_abi::startup::MoveList<{ azos_limits::SPAWN_MOVES_MAX }>;
 
 /// Why a path could not be made absolute.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,10 +95,10 @@ pub fn wait_status(code: i32) -> i32 {
             0 => 15,
             t => t as i32,
         },
-        ExitNote::Faulted(FaultKind::Segv) => 11,
-        ExitNote::Faulted(FaultKind::Ill) => 4,
-        ExitNote::Faulted(FaultKind::Trap) => 5,
-        ExitNote::Faulted(FaultKind::Align) => 7,
+        ExitNote::Faulted(FaultKind::Access) => 11,
+        ExitNote::Faulted(FaultKind::Instruction) => 4,
+        ExitNote::Faulted(FaultKind::Debug) => 5,
+        ExitNote::Faulted(FaultKind::Alignment) => 7,
         ExitNote::Faulted(FaultKind::Kernel) => 6,
         ExitNote::Breach { .. } => 31,
         ExitNote::Limit(_) => 9,
@@ -183,18 +185,20 @@ pub fn cstr_blob<'a>(
     let mut out = Vec::new();
     let mut n = 0u32;
     for s in items {
-        out.extend_from_slice(s);
-        out.push(0);
-        n += 1;
-        if n as usize > max_n || out.len() > max_bytes {
+        n = n.checked_add(1).ok_or(TooBig)?;
+        let len = out.len().checked_add(s.len()).and_then(|n| n.checked_add(1)).ok_or(TooBig)?;
+        if n as usize > max_n || len > max_bytes || s.contains(&0) {
             return Err(TooBig);
         }
+        out.try_reserve(s.len() + 1).map_err(|_| TooBig)?;
+        out.extend_from_slice(s);
+        out.push(0);
     }
     Ok((out, n))
 }
 
 /// Relative timeout for an absolute futex deadline. `None` if that deadline
-/// has already passed. Zero would mean "no limit" to the kernel, so it is never returned.
+/// has already passed.
 pub fn futex_timeout(deadline_ns: u64, now_ns: u64) -> Option<u64> {
     match deadline_ns.checked_sub(now_ns) {
         None | Some(0) => None,
@@ -202,51 +206,9 @@ pub fn futex_timeout(deadline_ns: u64, now_ns: u64) -> Option<u64> {
     }
 }
 
-/// POSIX errno for each native status, in `Status::ALL` order. Same rows as
-/// `azos_linux_abi::STATUS_ERRNO`. This crate cannot depend on that one; the host tests compare them.
-#[rustfmt::skip]
-pub const STATUS_ERRNO: [(azos_abi::error::Status, i32); azos_abi::error::Status::ALL.len()] = {
-    use azos_abi::error::Status as N;
-    const EPERM: i32 = 1; const ENOENT: i32 = 2; const ESRCH: i32 = 3; const EINTR: i32 = 4;
-    const EIO: i32 = 5; const ENOEXEC: i32 = 8; const EBADF: i32 = 9; const ECHILD: i32 = 10;
-    const EAGAIN: i32 = 11; const ENOMEM: i32 = 12; const EACCES: i32 = 13; const EFAULT: i32 = 14;
-    const EBUSY: i32 = 16; const EEXIST: i32 = 17; const ENODEV: i32 = 19; const ENOTDIR: i32 = 20;
-    const EISDIR: i32 = 21; const EINVAL: i32 = 22; const EMFILE: i32 = 24; const ENOSPC: i32 = 28;
-    const EROFS: i32 = 30; const EPIPE: i32 = 32; const EDEADLK: i32 = 35; const ENAMETOOLONG: i32 = 36;
-    const ENOSYS: i32 = 38; const ENOTEMPTY: i32 = 39; const ETIMEDOUT: i32 = 110; const EDQUOT: i32 = 122;
-    const ECANCELED: i32 = 125;
-    [
-        (N::Refused, EPERM), (N::Invalid, EINVAL), (N::Fault, EFAULT), (N::Unsupported, ENOSYS),
-        (N::NoMemory, ENOMEM), (N::Again, EAGAIN), (N::Busy, EBUSY), (N::Interrupted, EINTR),
-        (N::TimedOut, ETIMEDOUT), (N::Canceled, ECANCELED), (N::Deadline, ETIMEDOUT), (N::Deadlock, EDEADLK),
-        (N::Quota, EDQUOT), (N::AbiVersion, ENOEXEC), (N::BadHandle, EBADF), (N::CapKind, EBADF),
-        (N::CapPerms, EACCES), (N::CapStale, EBADF), (N::Revoked, EBADF), (N::TableFull, EMFILE),
-        (N::Denied, EACCES), (N::NotOwner, EPERM), (N::NotFound, ENOENT), (N::Exists, EEXIST),
-        (N::NotDir, ENOTDIR), (N::IsDir, EISDIR), (N::NotEmpty, ENOTEMPTY), (N::NameTooLong, ENAMETOOLONG),
-        (N::NoSpace, ENOSPC), (N::ReadOnly, EROFS), (N::Io, EIO), (N::NoDevice, ENODEV),
-        (N::BrokenPipe, EPIPE), (N::Eof, EIO), (N::Purged, EIO), (N::NoTask, ESRCH),
-        (N::NotChild, ECHILD), (N::PeerDied, EPIPE), (N::NoSenders, EPIPE), (N::Over, EIO),
-        (N::MsgForm, EIO), (N::RtProxy, EIO), (N::Admission, EAGAIN), (N::Topology, EACCES),
-        (N::Safety, EPERM), (N::Auth, EPERM), (N::Replay, EPERM), (N::Signature, EPERM),
-        (N::Rollback, EPERM),
-    ]
-};
-
-const _: () = {
-    let all = azos_abi::error::Status::ALL;
-    let mut i = 0;
-    while i < all.len() {
-        assert!(STATUS_ERRNO[i].0 as i64 == all[i] as i64, "STATUS_ERRNO is not in Status::ALL order");
-        i += 1;
-    }
-};
-
-/// Errno for a failing native word (`ret < 0`). An unknown status becomes `EIO`, not the raw number.
-pub fn errno_of_native(ret: isize) -> i32 {
-    match azos_abi::error::Status::from_syscall_ret(ret as i64) {
-        Some(s) => STATUS_ERRNO[s.index()].1,
-        None => 5,
-    }
+/// The errno of a native status, from the personality's table.
+pub fn errno_of(s: Status) -> i32 {
+    azos_linux_abi::errno_of_status(s) as i32
 }
 
 /// One step of `waitpid`, from a single domain-wait answer.
@@ -258,28 +220,64 @@ pub enum WaitStep {
     NotYet,
     /// None ended yet: ask again.
     Again,
-    /// No child, or the call failed. Native word for `errno_of`.
-    Fail(isize),
+    /// No child, or the call failed.
+    Fail(Status),
 }
 
-/// Map a domain-wait word onto a `waitpid` step. `TimedOut` means the child is still running.
-pub fn wait_step(word: isize, nohang: bool) -> WaitStep {
-    const RUNNING: isize = azos_abi::error::Status::TimedOut.to_syscall_ret() as isize;
-    match word {
-        RUNNING if nohang => WaitStep::NotYet,
-        RUNNING => WaitStep::Again,
-        w if w < 0 => WaitStep::Fail(w),
-        w => WaitStep::Reaped(w as u32),
+/// Map a domain wait's answer, the task it reaped, onto a `waitpid` step. `TimedOut` means the child is still running.
+pub fn wait_step(reaped: Result<u32, Status>, nohang: bool) -> WaitStep {
+    match reaped {
+        Ok(task) => WaitStep::Reaped(task),
+        Err(Status::TimedOut) if nohang => WaitStep::NotYet,
+        Err(Status::TimedOut) => WaitStep::Again,
+        Err(s) => WaitStep::Fail(s),
     }
 }
 
-/// Native read word as a POSIX read: a byte count, 0 on a clean `Eof`, or the errno.
-pub fn read_of_native(ret: isize) -> Result<usize, i32> {
-    if ret >= 0 {
-        return Ok(ret as usize);
+/// Rights a node must report for `access` mode `mode`: `R_OK` 4, `W_OK` 2, `X_OK` 1, none for `F_OK`. `EINVAL` for any other bit.
+///
+/// `X_OK` asks for `READ`: a directory that can be read can be searched, and a file has no right of its own that says
+/// "program". Who may launch one is a `Cap<Launch>`, asked at the spawn.
+pub fn access_rights(mode: i32) -> Result<CapPerms, i32> {
+    if mode & !7 != 0 {
+        return Err(azos_linux_abi::errno::EINVAL as i32);
     }
-    if ret as i64 == azos_abi::error::Status::Eof.to_syscall_ret() {
-        return Ok(0);
+    let read = if mode & (4 | 1) != 0 { CapPerms::READ } else { CapPerms::NONE };
+    let write = if mode & 2 != 0 { CapPerms::WRITE } else { CapPerms::NONE };
+    Ok(read.union(write))
+}
+
+/// `EACCES` when `rights` lacks part of `need`. The native record does not tell a read-only volume from a missing right, so there is no `EROFS`.
+pub fn access_granted(need: CapPerms, rights: CapPerms) -> Result<(), i32> {
+    if rights.contains(need) { Ok(()) } else { Err(azos_linux_abi::errno::EACCES as i32) }
+}
+
+/// The pid of the process whose Domain has `label`: what it calls itself and what its parent calls it. Positive, and two live
+/// processes differ (by their slot).
+pub const fn pid_of(label: u64) -> i32 {
+    match label as i32 & i32::MAX {
+        0 => i32::MAX,
+        pid => pid,
     }
-    Err(errno_of_native(ret))
+}
+
+/// An unreaped child: the pid C code knows it by, the task id the kernel's any-child wait answers, and the handle to its Domain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Child {
+    pub pid: i32,
+    pub task: u32,
+    pub handle: azos_abi::cap::HandleWord,
+}
+
+/// The pid of the child whose task the kernel says it reaped. A child this process did not spawn keeps the task id.
+pub fn reaped_pid(kids: &[Child], task: u32) -> i32 {
+    kids.iter().find(|c| c.task == task).map_or(task as i32, |c| c.pid)
+}
+
+/// A native read as a POSIX one: a byte count, 0 on a clean `Eof`, or the errno.
+pub fn read_count(r: Result<usize, Status>) -> Result<usize, i32> {
+    match r {
+        Err(Status::Eof) => Ok(0),
+        r => r.map_err(errno_of),
+    }
 }

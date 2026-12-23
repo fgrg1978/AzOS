@@ -2,11 +2,13 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 #![no_std]
 
+pub mod caller_mem;
 pub mod crc32c;
 pub mod devgen;
 pub mod envelope;
 pub mod error;
 pub mod hook;
+pub mod order;
 pub mod panic_policy;
 pub mod path;
 pub mod slot_ref;

@@ -46,10 +46,10 @@ fn a_fresh_domain_has_counted_nothing() {
 fn entries_are_counted_by_case_and_a_number_with_no_case_goes_to_slot_0() {
     let _d = domains();
     let k = domain::create().unwrap();
-    domain::count_entry(k, CASE_AUTHORITY);
-    domain::count_entry(k, CASE_BLOCK_WAKE);
-    domain::count_entry(k, CASE_BLOCK_WAKE);
-    domain::count_entry(k, 0);
+    domain::count_entry(0, k, CASE_AUTHORITY);
+    domain::count_entry(0, k, CASE_BLOCK_WAKE);
+    domain::count_entry(0, k, CASE_BLOCK_WAKE);
+    domain::count_entry(0, k, 0);
     let want = if azos_limits::DOMAIN_ENTRY_COUNTERS { [1, 1, 2] } else { [0; ENTRY_SLOTS] };
     assert_eq!(domain::entries(k), want);
     domain::leave(k);
@@ -58,7 +58,7 @@ fn entries_are_counted_by_case_and_a_number_with_no_case_goes_to_slot_0() {
 #[test]
 fn a_key_that_names_no_domain_counts_nothing() {
     let _d = domains();
-    domain::count_entry(NONE, CASE_AUTHORITY);
+    domain::count_entry(0, NONE, CASE_AUTHORITY);
     assert_eq!(domain::entries(NONE), [0; ENTRY_SLOTS], "a kernel task has no Domain");
     let k = domain::create().unwrap();
     domain::leave(k);
@@ -69,7 +69,7 @@ fn a_key_that_names_no_domain_counts_nothing() {
 fn a_reused_slot_starts_clean() {
     let _d = domains();
     let k = domain::create().unwrap();
-    domain::count_entry(k, CASE_AUTHORITY);
+    domain::count_entry(0, k, CASE_AUTHORITY);
     domain::leave(k);
     // Lowest free slot: spin until this index comes back under a new generation.
     let mut held = Vec::new();

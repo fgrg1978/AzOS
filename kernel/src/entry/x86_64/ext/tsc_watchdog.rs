@@ -87,7 +87,7 @@ fn demote(ppm: i64) -> bool {
     let Some(clock) = timer::demote() else {
         return false;
     };
-    azos_mm::vdso::vdso_clear_flags(azos_mm::vdso::VDSO_FLAG_RDTIME_NATIVE);
+    azos_mm::vdso::vdso_drop_counter();
     let bound = timer::watch_bound_ppm();
     azos_records::kwarn!("[TIMER] TSC demoted: it ran {:+} ppm from the {} (bound {} ppm); the clock is the {} from now on",
         ppm, clock.name(), bound, clock.name());

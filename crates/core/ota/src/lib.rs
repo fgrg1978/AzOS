@@ -44,6 +44,7 @@ pub use trust::Judged as KeySetDecision;
 #[cfg(feature = "boot-slots")]
 pub mod recovery;
 mod boot_trust;
+mod root_file;
 pub mod secure_boot;
 #[cfg(feature = "boot-slots")]
 mod slots;
@@ -60,7 +61,7 @@ use azos_fs::azvol as engine;
 pub mod pkg_apply;
 
 pub use pure::{
-    BootMeta, BootMetaRecord, BootValidateOutcome, Crc32State, OtaHeader,
+    BootHold, BootMeta, BootMetaRecord, BootValidateOutcome, Crc32State, HoldNote, OtaHeader,
     StagedSet, SwitchRefusal, KnownFloors, RepairRefusal, ota_install_refused_pure, ota_kernel_install_pure, ota_switch_pure, ota_update_allowed_pure,
     OTA_FLAG_COMPRESSED, OTA_FLAG_SIGNED, OTA_HEADER_SIZE, OTA_HEADER_VERSION, OTA_MAGIC,
     OTA_PLATFORM_K1, OTA_PLATFORM_QEMU, OTA_PLATFORM_VF2,
@@ -72,7 +73,8 @@ pub use pure::{
     ota_encode_header, ota_inactive_slot_pure, ota_sidecar_verdict, ota_split_stream, ota_stream_len, ota_stream_refused_pure, SidecarVerdict,
     ota_mark_boot_good_pure, ota_next_seq, ota_parse_header, ota_slot_char,
     ota_pick_boot_meta_record, ota_pick_meta_write_slot, ota_validate_header,
-    boot_meta_format_ok, ota_boot_meta_state, ota_meta_write_target, read_boot_meta_file, MetaFile, MetaState,
+    boot_meta_file, boot_meta_format_ok, ota_boot_meta_state, ota_meta_write_target, ota_new_volume_pure, ota_stored_meta_pure,
+    read_boot_meta_file, FileRead, MetaFile, MetaLoss, MetaState,
     parse_boot_meta, parse_boot_meta_record, serialize_boot_meta,
     serialize_boot_meta_record,
 };
@@ -129,11 +131,20 @@ pub const OTA_RECV_BUF_SIZE: usize = 4096;
 
 /// Uptime, in seconds, before a boot counts as good.
 pub const OTA_BOOT_GOOD_DELAY_S: u32 = azos_limits::OTA_BOOT_GOOD_DELAY_S as u32;
+/// May a boot whose loader names no slot take the record's word for it? Only in a development build, which QEMU starts
+/// with no loader at all.
+#[cfg(feature = "boot-slots")]
+fn silent_loader_trusted() -> bool {
+    azos_limits::BUILD_TYPE_DEV
+}
 
-/// 0 until [`ota_read_boot_meta`] has warned about the legacy file. Once per boot.
-static LEGACY_META_WARNED: AtomicU32 = AtomicU32::new(0);
-/// 0 until [`ota_read_boot_meta`] has warned that BOOTMETA was refused.
-static REFUSED_META_WARNED: AtomicU32 = AtomicU32::new(0);
+/// Seconds a required component has run since its last start before it counts.
+pub const OTA_BOOT_GOOD_STEADY_S: u64 = azos_limits::OTA_BOOT_GOOD_STEADY_S as u64;
+/// When a boot whose required components started within [`OTA_BOOT_GOOD_DELAY_S`] is confirmed at the latest.
+pub const OTA_BOOT_GOOD_BY_S: u64 = OTA_BOOT_GOOD_DELAY_S as u64 + OTA_BOOT_GOOD_STEADY_S;
+
+/// The first [`MetaLoss`] a read met, 0 until then.
+static META_LOSS: AtomicU32 = AtomicU32::new(0);
 
 pub const OTA_SLOT_A_PATH: &[u8] = b"/fat/KERN_A.BIN";
 pub const OTA_SLOT_B_PATH: &[u8] = b"/fat/KERN_B.BIN";
@@ -149,26 +160,20 @@ pub const OTA_SLOT_B_TMP_PATH: &[u8] = b"/fat/KERN_B.TMP";
 pub const OTA_META_PATH_A: &[u8] = b"/fat/BOOTMETA.A";
 pub const OTA_META_PATH_B: &[u8] = b"/fat/BOOTMETA.B";
 
-/// The file U-Boot imports: a projection of `.A`/`.B`, and the fallback when both records are missing.
+/// The file U-Boot imports: a projection of `.A`/`.B`. On a new volume it is the recipe's and says `factory=1`.
 pub const OTA_META_PATH:   &[u8] = b"/fat/BOOTMETA";
 
 /// Largest BOOTMETA record this build reads. [`pure`] sizes it for the fields plus one line per module floor.
 pub const OTA_META_RECORD_MAX_BYTES: usize = pure::META_RECORD_MAX_BYTES;
 
-/// One BOOTMETA file. Missing, empty, or a bad CRC is unusable (a torn write).
 fn fs_read_meta_record(path: &[u8]) -> MetaFile {
-    let mut fd_table = azos_fs::ScratchFds::new();
-    let fd = azos_fs::vfs_open(&mut fd_table, path, azos_fs::O_RDONLY);
-    if fd < 0 {
-        return MetaFile::Unusable;
-    }
     let mut buf = [0u8; OTA_META_RECORD_MAX_BYTES];
-    let n = azos_fs::vfs_read(&mut fd_table, fd, buf.as_mut_ptr(), buf.len());
-    azos_fs::vfs_close(&mut fd_table, fd);
-    if n <= 0 {
-        return MetaFile::Unusable;
-    }
-    read_boot_meta_file(&buf[..n as usize])
+    boot_meta_file(root_file::read_root_file(on_root(path), &mut buf), &buf)
+}
+
+/// `path` without the mount point's name.
+fn on_root(path: &[u8]) -> &[u8] {
+    path.strip_prefix(b"/fat").unwrap_or(path)
 }
 
 /// `(BOOTMETA.A, BOOTMETA.B)`, each a record or why it holds none.
@@ -186,71 +191,44 @@ pub fn ota_floor() -> Option<u32> {
     floor::trusted(read_boot_meta_stored().min_sec_epoch, cfg!(feature = "boot-slots"))
 }
 
-/// BOOTMETA as stored, before the hardware floor is applied.
+/// BOOTMETA as stored, before the hardware floor is applied. With no record to go by it is [`BootMeta::refused`].
 pub(crate) fn read_boot_meta_stored() -> BootMeta {
-    let (rec_a, rec_b) = ota_read_boot_meta_records();
-    match ota_boot_meta_state(rec_a, rec_b) {
-        MetaState::Record(picked) => return picked.meta,
-        MetaState::Refused => return refused_boot_meta(),
-        MetaState::Nothing => {}
-    }
-
-    // No `crc=` line, and the card is removable, so `min_fw_version` here can wipe the floor. A hard reject still lands
-    // on `BootMeta::default()` (floor zero too) and drops boards that boot from this file. Secure boot is the gate; the
-    // warning shows the downgrade in the boot log.
-    let mut fd_table = azos_fs::ScratchFds::new();
-    let fd = azos_fs::vfs_open(&mut fd_table, OTA_META_PATH,
-                                    azos_fs::O_RDONLY);
-    if fd >= 0 {
+    let (a, b) = ota_read_boot_meta_records();
+    ota_stored_meta_pure(a, b, || {
         let mut buf = [0u8; OTA_META_RECORD_MAX_BYTES];
-        let n = azos_fs::vfs_read(&mut fd_table, fd, buf.as_mut_ptr(), buf.len());
-        azos_fs::vfs_close(&mut fd_table, fd);
-        if n > 0 && !boot_meta_format_ok(&buf[..n as usize], false) {
-            return refused_boot_meta();
-        }
-        if n > 0 {
-            let meta = parse_boot_meta(&buf[..n as usize]);
-            // Once per boot. The QEMU image has a plain BOOTMETA, and an unlatched warning would bury the console.
-            if LEGACY_META_WARNED
-                .compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-            {
-                azos_records::kwarn!(
-                "[OTA] WARNING: both BOOTMETA.A/.B are missing or failed CRC — \
-                 falling back to the UNAUTHENTICATED legacy /fat/BOOTMETA \
-                 (active_slot={}, min_fw_version={}). Anti-rollback floor from \
-                 this file is NOT trustworthy; secure boot is the only gate \
-                 left. Expected once after upgrade — otherwise investigate.",
-                    ota_slot_char(meta.active_slot),
-                    meta.min_fw_version);
-            }
-            return meta;
-        }
-    }
-
-    BootMeta::default()
+        let plain = root_file::read_root_file(on_root(OTA_META_PATH), &mut buf);
+        ota_new_volume_pure(plain, &buf, azos_limits::OTA_BLANK_BOOT_RECORD)
+    })
+    .unwrap_or_else(refused_boot_meta)
 }
 
 /// Plain `/fat/BOOTMETA`, the file U-Boot imports, when this build can read it.
 #[cfg(feature = "boot-slots")]
 pub(crate) fn read_plain_boot_meta() -> Option<BootMeta> {
-    let mut fd_table = azos_fs::ScratchFds::new();
-    let fd = azos_fs::vfs_open(&mut fd_table, OTA_META_PATH, azos_fs::O_RDONLY);
-    if fd < 0 {
-        return None;
-    }
     let mut buf = [0u8; OTA_META_RECORD_MAX_BYTES];
-    let n = azos_fs::vfs_read(&mut fd_table, fd, buf.as_mut_ptr(), buf.len());
-    azos_fs::vfs_close(&mut fd_table, fd);
-    let text = buf.get(..usize::try_from(n).ok()?)?;
+    let FileRead::Read(n) = root_file::read_root_file(on_root(OTA_META_PATH), &mut buf) else { return None };
+    let text = &buf[..n];
     (!text.is_empty() && boot_meta_format_ok(text, false)).then(|| parse_boot_meta(text))
 }
 
+/// Why this boot has no record to go by, once a read found it so.
+#[must_use]
+pub fn ota_meta_loss() -> Option<MetaLoss> {
+    [MetaLoss::Format, MetaLoss::Unreadable, MetaLoss::Gone]
+        .into_iter()
+        .find(|&l| l as u32 == META_LOSS.load(Ordering::Relaxed))
+}
+
 /// [`BootMeta::refused`], and say so once per boot.
-fn refused_boot_meta() -> BootMeta {
-    if REFUSED_META_WARNED.compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
-        azos_records::kerr!("[OTA] BOOTMETA is of a format this build does not read: every floor is held at its maximum, \
-                             nothing is written, no update or key record is applied");
+fn refused_boot_meta(why: MetaLoss) -> BootMeta {
+    if META_LOSS.compare_exchange(0, why as u32, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        azos_records::kerr!("[OTA] BOOTMETA {}: every floor is held at its maximum, nothing is written, no boot is \
+                             confirmed, no update or key record is applied",
+            match why {
+                MetaLoss::Format => "is of a format this build does not read",
+                MetaLoss::Unreadable => "cannot be read",
+                MetaLoss::Gone => "holds no record and this is not a new volume",
+            });
     }
     BootMeta::refused()
 }

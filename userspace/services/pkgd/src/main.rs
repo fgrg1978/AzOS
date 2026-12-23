@@ -14,6 +14,7 @@
 const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 mod snap;
 mod stage;
@@ -22,7 +23,7 @@ mod tftp;
 use azos_idl::Cap;
 use azos_inspect_lib::{Inspector, Value};
 use azos_libsys as sys;
-use azos_packages::update::{IoErr, Source, NAME_BUF};
+use azos_packages::update::{FileHandle, IoErr, Source, NAME_BUF};
 use azos_packages::{PackagesIdl, PkgMem, Service, VolErr, Work};
 use azos_tls::remote::HttpsRemote;
 use stage::{Files, Paths, Platform, Stage, Unlinked, PATH_MAX};
@@ -64,40 +65,32 @@ const _: () = {
     assert!(u.terminal == azos_term::TerminalIdl::LEVEL as u32);
 };
 
-/// Map the memory object `cap` names and check it holds at least `len` bytes: the address it is mapped at. The mapping lasts until the capability is released.
-fn map_region(cap: u32, len: usize) -> Result<usize, VolErr> {
-    let mut info = [0u8; sys::SHM_INFO_BYTES];
-    if sys::shm_acquire_typed(cap, &mut info) < 0 {
+/// Map the memory object `cap` names, lent or given by a client, and check it holds at least `len` bytes.
+/// The client can take it back at any moment: the bytes then read as zeros, and fail their checks like any other wrong bytes.
+fn map_region(cap: sys::HandleWord, len: usize) -> Result<sys::mem::Loan, VolErr> {
+    let loan = sys::CapRef::from_raw(cap).and_then(|c| sys::mem::borrow(c).ok()).ok_or(VolErr::Io)?;
+    if loan.bytes() < len {
         return Err(VolErr::Io);
     }
-    // The geometry counts pages of at least 4 KiB: the object holds at least this many bytes, and a client that asked for fewer than `len` is lying.
-    let pages = u32::from_le_bytes([info[0], info[1], info[2], info[3]]) as usize;
-    if pages.saturating_mul(4096) < len {
-        return Err(VolErr::Io);
-    }
-    let va = sys::shm_map_typed(cap);
-    if va <= 0 {
-        return Err(VolErr::Io);
-    }
-    Ok(va as usize)
+    Ok(loan)
 }
 
 /// The first `len` bytes of the memory object `cap` names, into `buf`. The client keeps its own mapping and can change it under us, so the bytes are copied once, here, and everything after works on the copy.
-fn copy_region(cap: u32, len: usize, buf: &mut [u8]) -> Result<usize, VolErr> {
+fn copy_region(cap: sys::HandleWord, len: usize, buf: &mut [u8]) -> Result<usize, VolErr> {
     if len > buf.len() {
         return Err(VolErr::TooLarge);
     }
-    let va = map_region(cap, len)?;
-    // SAFETY: the kernel mapped the object at `va` for at least `len` bytes, readable (`map_region` checked the geometry). The mapping lasts until the release that follows, and the slice is dropped before it.
-    let src = unsafe { core::slice::from_raw_parts(va as *const u8, len) };
+    let loan = map_region(cap, len)?;
+    // SAFETY: the object is mapped for at least `len` readable bytes (`map_region`) until `loan` drops, after the slice.
+    let src = unsafe { core::slice::from_raw_parts(loan.base() as *const u8, len) };
     buf[..len].copy_from_slice(src);
     Ok(len)
 }
 
 /// An update bundle: the client's memory object, mapped, read in place. The installer owns the capability and releases it (which unmaps it) when this is dropped.
 struct Mapped {
-    cap: u32,
-    va: usize,
+    cap: sys::HandleWord,
+    loan: sys::mem::Loan,
     len: usize,
 }
 
@@ -112,15 +105,15 @@ impl Source for Mapped {
             return Err(IoErr::Io);
         }
         let n = buf.len().min(self.len - off);
-        // SAFETY: `va..va+len` is mapped readable for as long as `self` lives (`map_region`). The client can write the same pages while we read, so the bytes are copied through raw pointers, never viewed as a slice, and the stager hashes the copy, not the object.
-        unsafe { core::ptr::copy_nonoverlapping((self.va + off) as *const u8, buf.as_mut_ptr(), n) };
+        // SAFETY: the loan's first `len` bytes are mapped readable for as long as `self` lives (`map_region`). The client can write the same pages while we read, so the bytes are copied through raw pointers, never viewed as a slice, and the stager hashes the copy, not the object.
+        unsafe { core::ptr::copy_nonoverlapping((self.loan.base() + off) as *const u8, buf.as_mut_ptr(), n) };
         Ok(n)
     }
 }
 
 impl Drop for Mapped {
     fn drop(&mut self) {
-        let _ = sys::shm_release_typed(self.cap);
+        let _ = sys::caps::close(self.cap);
     }
 }
 
@@ -135,8 +128,25 @@ struct SysFiles {
 }
 
 /// The open file the installer names by `h`, borrowed.
-fn file(h: u32) -> Result<sys::CapRef<'static, sys::targets::File>, ()> {
+fn file(h: FileHandle) -> Result<sys::CapRef<'static, sys::targets::File>, ()> {
     sys::Cap::<sys::targets::File>::from_raw(h).map(sys::Cap::leak).ok_or(())
+}
+
+/// Where the next call on an open file begins. The stores share `SysFiles` by copy, so this is the process's; it has one thread.
+struct Place {
+    /// The handle, 0 for a free slot.
+    file: AtomicUsize,
+    at: AtomicU64,
+}
+
+/// The place of a file opened to append.
+const AT_END: u64 = u64::MAX;
+
+/// A step of the installer holds two files open at most.
+static PLACES: [Place; 8] = [const { Place { file: AtomicUsize::new(0), at: AtomicU64::new(0) } }; 8];
+
+fn place(h: FileHandle) -> Result<&'static AtomicU64, ()> {
+    PLACES.iter().find(|p| h != 0 && p.file.load(Relaxed) == h).map(|p| &p.at).ok_or(())
 }
 
 impl SysFiles {
@@ -160,27 +170,44 @@ impl SysFiles {
 }
 
 impl Files for SysFiles {
-    fn open(&mut self, path: &[u8], flags: stage::OpenFlags) -> Option<u32> {
+    fn open(&mut self, path: &[u8], flags: stage::OpenFlags) -> Option<FileHandle> {
         let (p, n) = Self::cstr(path)?;
-        sys::fs::open_at(self.root, &p[..n], flags).ok().map(sys::Cap::into_raw)
+        let slot = PLACES.iter().find(|p| p.file.load(Relaxed) == 0)?;
+        let file = sys::fs::open_at(self.root, &p[..n], flags).ok()?.into_raw();
+        slot.at.store(if flags.contains(stage::OpenFlags::APPEND) { AT_END } else { 0 }, Relaxed);
+        slot.file.store(file, Relaxed);
+        Some(file)
     }
 
-    fn read(&mut self, h: u32, buf: &mut [u8]) -> Result<usize, ()> {
-        sys::fs::read(file(h)?, buf).map_err(|_| ())
+    fn read(&mut self, h: FileHandle, buf: &mut [u8]) -> Result<usize, ()> {
+        let place = place(h)?;
+        let mut at = place.load(Relaxed);
+        let n = sys::fs::read_next(file(h)?, &mut at, buf).map_err(|_| ())?;
+        place.store(at, Relaxed);
+        Ok(n)
     }
 
-    fn write(&mut self, h: u32, data: &[u8]) -> Result<usize, ()> {
-        match sys::fs::write(file(h)?, data) {
+    fn write(&mut self, h: FileHandle, data: &[u8]) -> Result<usize, ()> {
+        let place = place(h)?;
+        let mut at = place.load(Relaxed);
+        let wrote = if at == AT_END { sys::fs::append(file(h)?, data) } else { sys::fs::write_next(file(h)?, &mut at, data) };
+        match wrote {
             Ok(0) | Err(_) => Err(()),
-            Ok(n) => Ok(n),
+            Ok(n) => {
+                place.store(at, Relaxed);
+                Ok(n)
+            }
         }
     }
 
-    fn sync(&mut self, h: u32) -> Result<(), ()> {
+    fn sync(&mut self, h: FileHandle) -> Result<(), ()> {
         sys::fs::fsync(file(h)?).map_err(|_| ())
     }
 
-    fn close(&mut self, h: u32) -> Result<(), ()> {
+    fn close(&mut self, h: FileHandle) -> Result<(), ()> {
+        if let Some(p) = PLACES.iter().find(|p| p.file.load(Relaxed) == h) {
+            p.file.store(0, Relaxed);
+        }
         sys::caps::close(sys::Cap::<sys::targets::File>::from_raw(h).ok_or(())?).map_err(|_| ())
     }
 
@@ -190,12 +217,16 @@ impl Files for SysFiles {
             return Unlinked::Done;
         }
         // Say "missing" only when the file is not there.
-        if self.exists(path) { Unlinked::Failed } else { Unlinked::Missing }
+        if self.exists(path) == Ok(false) { Unlinked::Missing } else { Unlinked::Failed }
     }
 
-    fn exists(&mut self, path: &[u8]) -> bool {
-        let Some((p, n)) = Self::cstr(path) else { return false };
-        sys::fs::stat_at(self.root, &p[..n]).is_ok()
+    fn exists(&mut self, path: &[u8]) -> Result<bool, ()> {
+        let Some((p, n)) = Self::cstr(path) else { return Ok(false) };
+        match sys::fs::stat_at(self.root, &p[..n]) {
+            Ok(_) => Ok(true),
+            Err(sys::call_error::FsError::NotFound | sys::call_error::FsError::NotDir) => Ok(false),
+            Err(_) => Err(()),
+        }
     }
 
     fn mkdir(&mut self, path: &[u8]) -> bool {
@@ -203,11 +234,18 @@ impl Files for SysFiles {
         sys::fs::mkdir_at(self.root, &p[..n]).is_ok()
     }
 
-    fn entry(&mut self, dir: &[u8], index: usize, name: &mut [u8; NAME_BUF]) -> Option<usize> {
+    fn entry(&mut self, dir: &[u8], index: usize, name: &mut [u8; NAME_BUF]) -> Result<Option<usize>, ()> {
         const _: () = assert!(NAME_BUF == sys::READDIR_NAME_BYTES);
-        let (p, n) = Self::cstr(dir)?;
-        sys::fs::readdir_at(self.root, &p[..n], u32::try_from(index).ok()?, name).ok()??;
-        Some(name.iter().position(|&b| b == 0).unwrap_or(name.len()))
+        let (p, n) = Self::cstr(dir).ok_or(())?;
+        let mut list = sys::fs::list::<1024>(self.root, &p[..n]).map_err(|_| ())?;
+        for _ in 0..index {
+            if list.next().map_err(|_| ())?.is_none() {
+                return Ok(None);
+            }
+        }
+        let Some(e) = list.next().map_err(|_| ())? else { return Ok(None) };
+        name[..e.name.len()].copy_from_slice(e.name);
+        Ok(Some(e.name.len()))
     }
 }
 
@@ -243,15 +281,15 @@ impl Platform for SysPlatform {
     fn read_package(&mut self, cap: Cap<PkgMem>, len: usize, buf: &mut [u8]) -> Result<usize, VolErr> {
         let r = copy_region(cap.raw(), len, buf);
         // The object is the installer's now: unmapped and released whatever happened, so a client cannot fill the capability table.
-        let _ = sys::shm_release_typed(cap.raw());
+        let _ = sys::caps::close(cap.raw());
         r
     }
 
     fn open_bundle(&mut self, cap: Cap<PkgMem>, len: usize) -> Result<Mapped, VolErr> {
         match map_region(cap.raw(), len) {
-            Ok(va) => Ok(Mapped { cap: cap.raw(), va, len }),
+            Ok(loan) => Ok(Mapped { cap: cap.raw(), loan, len }),
             Err(e) => {
-                let _ = sys::shm_release_typed(cap.raw());
+                let _ = sys::caps::close(cap.raw());
                 Err(e)
             }
         }
@@ -282,15 +320,16 @@ impl Platform for SysPlatform {
 /// The device the signed topology must name and the counter floor it must meet, from the kernel's device view (`MemObj inspect.device`).
 /// A view that cannot be read leaves the id and the floor unknown, and every topology is then refused.
 fn device_context() -> azos_topology::signed::DeviceContext {
+    use azos_topology::device_record::FLOOR_UNKNOWN;
     let mut id = None;
-    let mut floor = 0;
+    let mut floor = FLOOR_UNKNOWN;
     if let Ok(m) = sys::inspect_map(azos_abi::cap::SHM_INSPECT_DEVICE) {
         // SAFETY: the mapping lives as long as the task, read-only, and the kernel writes it only with aligned 64-bit stores.
         if let Ok(mut view) = unsafe { Inspector::from_mapped(m, None) } {
             if let Ok(Some((_, Value::Bytes(b)))) = view.read("device/id") {
                 id = <[u8; azos_topology::device_record::DEVICE_ID_LEN]>::try_from(b.as_bytes()).ok();
             }
-            floor = view.read_u64("device/topology_floor").ok().flatten().unwrap_or(0);
+            floor = view.read_u64("device/topology_floor").ok().flatten().unwrap_or(FLOOR_UNKNOWN);
         }
     }
     azos_topology::signed::DeviceContext::bound(id, floor)
@@ -326,7 +365,7 @@ fn main() -> ExitCode {
 
     loop {
         let mut req = sys::MsgDesc::default();
-        let Ok(Some(call)) = sys::ipc::accept_msg(&mut req) else {
+        let Ok(Some(call)) = sys::ipc::accept_msg_taking(&mut req, PackagesIdl::REQ_CAPS_MAX) else {
             // Nothing arrived (a spurious wake): wait again.
             sys::yield_now();
             continue;
@@ -337,9 +376,9 @@ fn main() -> ExitCode {
         let _ = PackagesIdl::dispatch(&mut svc, &req, &mut rep);
         // A request that carried a memory object the installer did not read (a malformed one, a refused level) leaves it in the table: release what came in. The ones it did read are released already. Releasing a stale handle is harmless (`CapStale`).
         for c in &req.caps[..(req.n_caps as usize).min(req.caps.len())] {
-            let _ = sys::shm_release_typed(c.handle);
+            let _ = sys::caps::close(c.handle_word().unwrap_or(0));
         }
-        let _ = sys::ipc::reply_msg(call, &rep);
+        let _ = sys::ipc::reply_msg(call, &mut rep);
         drop(awake);
         // An install or a removal changes what the next boot applies: keep the restore points to the retention.
         let _ = snap::prune(&mut snaps, snap::KEPT, buf);

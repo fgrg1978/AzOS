@@ -10,7 +10,7 @@ tools/gate/rows/arch-aarch64.sh	elif ! grep -aqE 'FATAL.*(write|data abort).*0xf
 tools/gate/rows/arch-aarch64.sh	elif ! grep -aqE '^\[MM\] RAM detected via DTB: 0x40000000 - 0x180000000 \(5120 MiB\)$' "$log"; then why="the guest did not see 5120 MiB of RAM"
 tools/gate/rows/arch-aarch64.sh	gicm=("[GIC] device tree names a GICv2: GICD=0x8000000 (+0x10000) GICC=0x8010000 (+0x10000)" \
 tools/gate/rows/arch-aarch64.sh	local gicm=("[GIC] MMIO mapped: GICD=0x8000000 GICR=0x80a0000")
-tools/gate/rows/arch-hal.sh	grep -aq "\[SMP\] CPU 3 refused: ASID bits differs" "$log" && grep -aq "\[SMP\] 1 CPU(s) refused" "$log" && refused=1
+tools/gate/rows/arch-hal.sh	grep -aq "\[SMP\] CPU 3 refused: $fact differs" "$log" && grep -aq "\[SMP\] 1 CPU(s) refused" "$log" && refused=1
 tools/gate/rows/arch-x86_64.sh	"$X86_PC_NO_ARCH_CAPS|[MITIGATE] cpu Intel family 6 model 0x86 stepping 0, no ARCH_CAPABILITIES|$X86_PC_RETPOLINE|$X86_PC_NO_LOOP" "$X86_PC_NOT_EIBRS"
 tools/gate/rows/arch-x86_64.sh	"$X86_PC_NO_ARCH_CAPS|[MITIGATE] cpu Intel family 6 model 0x8f stepping 4, no ARCH_CAPABILITIES|$X86_PC_RETPOLINE|$X86_PC_NO_LOOP" "$X86_PC_NOT_EIBRS"
 tools/gate/rows/arch-x86_64.sh	"${X86_PC_TCG_DROP}[eax=80000021h].EAX.auto-ibrs [bit 8]|[MITIGATE] cpu AMD family 25 model 0x11 stepping 0, no ARCH_CAPABILITIES|spectre_v2=retpoline bhi=not-affected|retbleed=not-affected|$X86_PC_NO_LOOP" "$X86_PC_NOT_EIBRS"

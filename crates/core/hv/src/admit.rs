@@ -3,10 +3,22 @@
 //! Can this machine, in this role, host the topology's guest rows? [`admit`] answers once, before any VM exists.
 
 use azos_arch_api::HvStatus;
-use azos_topology::GuestSpec;
+use azos_topology::{AdmissionError, GuestSpec, TaskSpec, Topology};
 
 use crate::backend::Backend;
 use crate::vm::{MAX_VCPUS, MAX_VMS};
+
+/// MiB guests may take of `free` topology pages (4 KiB), `reserve` kept for the kernel. Ring-3 need counts every row as forking but the
+/// monitor's, whose budget holds the guests' own RAM: that part is added back. A need the machine does not cover is a refusal, not a zero.
+pub fn guest_capacity_mib(
+    topo: &Topology<'_>,
+    free: u64,
+    reserve: u64,
+    is_monitor: &dyn Fn(&TaskSpec<'_>) -> bool,
+) -> Result<u64, AdmissionError> {
+    let report = topo.memory_admission(free, reserve, azos_topology::RING3_DEFAULT_PAGES, &|t| !is_monitor(t))?;
+    Ok(report.headroom / 256 + topo.guests().iter().map(|g| u64::from(g.mem_mib)).sum::<u64>())
+}
 
 pub fn is_known_device(name: &[u8]) -> bool {
     Backend::from_name(name).is_some()

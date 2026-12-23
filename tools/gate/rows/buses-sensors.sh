@@ -62,6 +62,26 @@ host_job mutant_row "tpm: configured EK pin canary" tpm-ek-kernel-unpinned
 host_job mutant_row "tpm: pinned EK refuses the password fallback canary" tpm-ek-unseeded-plain
 host_job mutant_row "tpm: malformed EK pin canary" tpm-ek-malformed-pin
 host_job mutant_row "tpm: PCR_Extend empty parameters canary" tpm-pcr-extend-params
+host_job mutant_row "tpm: response tag unread canary" tpm-salted-response
+host_job mutant_row "tpm: salted write in the clear canary" tpm-salted-write
+host_job mutant_row "tpm: startup keeps the pinned primary canary" tpm-salted-pin-reset
+host_job mutant_row "tpm: other primary taken canary" tpm-salted-pin
+host_job mutant_row "tpm: primary pinned before its point canary" tpm-salted-pin-order
+host_job mutant_row "tpm: unwritten index binds its reads canary" tpm-nv-unwritten-read-adopted
+host_job mutant_row "tpm: bound index takes the old attributes canary" tpm-bound-password-attrs
+host_job mutant_row "tpm: policy names another command canary" tpm-bound-command
+host_job mutant_row "tpm: policy without its PCRs canary" tpm-bound-no-pcr
+host_job mutant_row "tpm: policy without its command canary" tpm-bound-no-command
+host_job mutant_row "tpm: floor write not read back canary" tpm-floor-no-readback
+host_job mutant_row "tpm: plain session on a bound index canary" tpm-bound-plain-session
+host_job mutant_row "tpm: changed binding taken as ours canary" tpm-bound-rebound
+host_job mutant_row "tpm: unmeasured floor admitted canary" tpm-floor-vacuous
+host_job mutant_row "tpm: seclog rebinding unsaid canary" tpm-seclog-rebound-map
+host_job mutant_row "tpm: seclog unmeasured read as a failure canary" tpm-seclog-unmeasured-map
+host_job mutant_row "tpm: floor gate ignores the chain canary" tpm-floor-chain-ignored
+host_job mutant_row "tpm: floor gate not strict canary" tpm-floor-not-strict
+host_job mutant_row "tpm: dropped increment taken canary" tpm-counter-no-check
+host_job mutant_row "tpm: seclog refusal misnamed canary" tpm-seclog-refused-subject
 swtpm_root_row() {
     local label="$1" suite="${REPO_ROOT}/tests/host/tpm-tests" out
     if command -v swtpm >/dev/null 2>&1; then
@@ -123,9 +143,9 @@ gate_rows_x86_tpm_crb_row() {
         [ "$expect" = FAIL ] && feats=tpm-crb-canary
         if [ "$expect" = REFUSE ] || [ "$expect" = ADVISORY ] || [ "$expect" = UNCHAINED ]; then
             local def="$CI_LOG_DIR/$tag.defconfig"
-            cp "config/defconfigs/$(gate_defc x86 '').config" "$def" || { bad; return; }
+            if [ "$expect" = ADVISORY ]; then cp "config/defconfigs/$(gate_defc x86 '').config" "$def" || { bad; return; }
+            else gate_hardened_defconfig "$(gate_defc x86 "")" "$def" || { bad; return; }; fi
             printf 'CONFIG_KEYSTORE_TPM_NV_PCRS=0x100\n' >> "$def"
-            [ "$expect" = ADVISORY ] || printf 'CONFIG_SECURITY_HARDENED=y\n' >> "$def"
             [ "$expect" = REFUSE ] && printf 'CONFIG_KEYSTORE_TPM_CHAIN=y\n' >> "$def"
             local X86_KBUILD_ARGS="X86_64_DEFCONFIG=$def X86_64_KCONFIG=$CI_LOG_DIR/$tag.config"
             stop='\[KEYS\] roots:|KERNEL PANIC'

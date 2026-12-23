@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Shared by every GPIO backend. The stop takes no lock, so a writer that already passed its checks can still store and re-drive the pin. Until the operator's signed release, a change off the held level is refused. Writing the held level is not a change, so a later stop still goes through.
-//! The stop publishes the hold, then stores the pin. The writer checks, stores, then checks again. A sequentially consistent fence sits between each side's steps. The writer refuses, the stop's store lands last, or the second check writes that level back.
+//! The stop publishes the hold, then stores the pin. The writer checks, stores, then checks again. A device-order fence (`azos_common::order::device_mb`: on riscv64 `fence rw,rw` leaves device I/O out) sits between each side's steps. The writer refuses, the stop's store lands last, or the second check writes that level back.
 
-use core::sync::atomic::{fence, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
+use azos_common::order::device_mb;
 
 use crate::gpio::GPIO_MAX_PINS;
 
@@ -29,7 +30,7 @@ impl PinHold {
             self.level.fetch_and(!bit, Ordering::SeqCst);
         }
         self.held.fetch_or(bit, Ordering::SeqCst);
-        fence(Ordering::SeqCst);
+        device_mb();
     }
 
     /// Drop the hold. The pin stays where it is until a later command.
@@ -53,7 +54,7 @@ impl PinHold {
 
     /// Fence, then the level a stop grabbed while the caller was mid-update. `Some` means that update has to be undone.
     pub fn held_after(&self, pin: u32) -> Option<u32> {
-        fence(Ordering::SeqCst);
+        device_mb();
         self.held(pin)
     }
 
@@ -70,7 +71,7 @@ impl PinHold {
 
     /// After a read-modify-write of a word several pins share. Fence, then write every held pin back through `put`, lowest pin first.
     pub fn reassert_all(&self, mut put: impl FnMut(u32, u32)) {
-        fence(Ordering::SeqCst);
+        device_mb();
         let mut pend = self.held.load(Ordering::SeqCst);
         let level = self.level.load(Ordering::SeqCst);
         while pend != 0 {

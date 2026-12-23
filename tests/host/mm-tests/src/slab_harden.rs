@@ -335,7 +335,7 @@ fn bx(n: usize, flags: u32) -> Bx {
 /// so none merges): `n / 2` blocks on the order-0 list.
 fn comb(n: usize) -> (Bx, Buddy) {
     let f = bx(n, F_ALLOCATED);
-    let mut b = Buddy::new();
+    let b = Buddy::new();
     for i in (0..n).step_by(2) {
         f.t.at(i).flags.store(F_FREE, std::sync::atomic::Ordering::Relaxed);
         b.release(&f.t, Pfn(i), 0);
@@ -343,7 +343,7 @@ fn comb(n: usize) -> (Bx, Buddy) {
     (f, b)
 }
 
-fn drain(f: &Bx, b: &mut Buddy) -> Vec<usize> {
+fn drain(f: &Bx, b: &Buddy) -> Vec<usize> {
     let mut v = Vec::new();
     while let Some(p) = b.alloc(&f.t, 0) { v.push(p.0); }
     v
@@ -353,9 +353,9 @@ fn drain(f: &Bx, b: &mut Buddy) -> Vec<usize> {
 fn buddy_list_order_follows_the_seed() {
     if !azos_limits::ALLOC_RANDOM { return; }
     let order = |seed: u64| {
-        let (f, mut b) = comb(128);
+        let (f, b) = comb(128);
         if seed != 0 { b.reseed(&f.t, seed); }
-        let v = drain(&f, &mut b);
+        let v = drain(&f, &b);
         let mut s = v.clone();
         s.sort_unstable();
         s.dedup();
@@ -375,7 +375,7 @@ fn buddy_list_order_follows_the_seed() {
 #[test]
 fn a_new_seed_on_the_allocation_path_walks_no_list() {
     if !azos_limits::ALLOC_RANDOM { return; }
-    let (f, mut b) = comb(128);
+    let (f, b) = comb(128);
     b.observe(&f.t, 0x1234_5678_9abc_def1);
     assert_eq!(b.rotation_steps(), 0, "an allocation's seed check rotated the lists");
     b.reseed(&f.t, 0x0fed_cba9_8765_4321);
@@ -390,7 +390,7 @@ fn buddy_random_placement_loses_nothing_and_merges_back() {
     if !azos_limits::ALLOC_RANDOM { return; }
     let n = 1usize << MAX_ORDER.min(8);
     let f = bx(n, F_FREE);
-    let mut b = Buddy::new();
+    let b = Buddy::new();
     b.release_range(&f.t, Pfn(0), Pfn(n));
     b.reseed(&f.t, 0xabcdef);
     let mut r = Lcg(99);
@@ -427,7 +427,7 @@ fn buddy_random_placement_loses_nothing_and_merges_back() {
 }
 
 fn unlink_panic(damage: impl FnOnce(&Bx)) -> Option<String> {
-    let (f, mut b) = comb(64);
+    let (f, b) = comb(64);
     damage(&f);
     let m = panic_of(|| { b.alloc(&f.t, 0); });
     std::mem::forget(b);
@@ -452,7 +452,7 @@ fn buddy_unlink_of_a_damaged_list_panics() {
     assert!(unlink_panic(|f| f.t.at(h).next.store(100_000, Relaxed)).is_some());
     // An unlink in the middle: block `h2` found by merging is not the head
     // its predecessor claims.
-    let (f, mut b) = comb(64);
+    let (f, b) = comb(64);
     let mid = f.t.at(h).next.load(Relaxed) as usize;
     let after = f.t.at(mid).next.load(Relaxed) as usize;
     f.t.at(after).prev.store(h as u32, Relaxed);

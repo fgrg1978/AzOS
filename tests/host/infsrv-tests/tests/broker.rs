@@ -63,7 +63,7 @@ fn a_call_that_cannot_make_its_deadline_is_refused_with_a_receipt() {
         assert_eq!(rec.seq, f.receipt);
         assert_eq!(rec.image_hash_prefix, m, "the model");
         assert_eq!(f.candidate, Some((1, 1)));
-        assert_eq!(rec.n, [1 << 32 | 1, 8, 16 | (reason::DEADLINE as u64) << 32]);
+        assert_eq!(rec.n, [1 << 63 | 1 << 32 | 1, 8, 16 | (reason::DEADLINE as u64) << 32]);
         assert_eq!(rec.clock_ns, T0);
     }
 }
@@ -129,7 +129,7 @@ fn a_contexts_energy_quota_degrades_then_refuses_then_renews() {
     let f = refused(b.admit(&req(m, 7, None)));
     assert_eq!((f.code, f.reason), (REFUSED, reason::ENERGY));
     let rec = b.journal.view(Some(7)).lookup(f.receipt).unwrap();
-    assert_eq!(rec.n[0], 1 << 32 | 1, "the publisher's first choice: the first to get as far as the energy check");
+    assert_eq!(rec.n[0], 1 << 63 | 1 << 32 | 1, "the publisher's first choice: the first to get as far as the energy check");
 
     let verdicts: Vec<u8> = (1..=b.journal.total()).map(|i| b.journal.view(Some(7)).lookup(i).unwrap().verdict).collect();
     let a = Verdict::Admit as u8;
@@ -149,8 +149,8 @@ fn contexts_do_not_share_a_quota() {
     assert_eq!(refused(b.admit(&req(m, 1, None))).reason, reason::ENERGY);
     let a = ok(b.admit(&req(m, 2, None)));
     assert_eq!(a.slot.v.id, 1);
-    assert_eq!(b.context(1), b.context(1));
-    assert!(b.context(1) != b.context(2));
+    assert_eq!(b.context(1, T0), b.context(1, T0));
+    assert!(b.context(1, T0) != b.context(2, T0));
 }
 
 /// **Canary.** Return `extra = 0` from `settle`: the overrun row reports 120
@@ -200,6 +200,79 @@ fn a_full_context_table_refuses_a_new_badge_and_keeps_the_others() {
     for badge in 0..CONTEXTS as u32 {
         ok(b.admit(&req(m, 100 + badge, None)));
     }
+}
+
+fn at(model_ref: u64, badge: u32, now_ns: u64) -> Request {
+    Request { now_ns, ..req(model_ref, badge, None) }
+}
+
+/// Clients that ended make no more calls: their contexts serve as many new clients again, the longest unused first.
+/// **Canary.** Look for a free slot only: the table stays full and the first new badge is refused.
+#[test]
+fn unused_contexts_serve_new_clients() {
+    let (mut b, m) = broker(limits());
+    let idle = limits().idle_ns;
+    let n = CONTEXTS as u64;
+    let slots: Vec<usize> = (0..n).map(|i| ok(b.admit(&at(m, i as u32, T0 + i))).ctx).collect();
+    assert_eq!(refused(b.admit(&at(m, 900, T0 + idle - 1))).reason, reason::CONTEXTS, "every context is still held");
+    assert_eq!(b.take_reused(), None);
+    for i in 0..n {
+        assert_eq!(ok(b.admit(&at(m, 1000 + i as u32, T0 + idle + i))).ctx, slots[i as usize]);
+        assert_eq!(b.take_reused(), Some(slots[i as usize]), "the old client's log has to go");
+    }
+    assert_eq!(refused(b.admit(&at(m, 0, T0 + idle + n))).reason, reason::CONTEXTS);
+}
+
+/// A client that keeps calling keeps its context, however old it is.
+/// **Canary.** Set the hold only when the slot is given out: the caller's context goes to the new badge.
+#[test]
+fn context_in_use_kept() {
+    let (mut b, m) = broker(limits());
+    let idle = limits().idle_ns;
+    let mine = ok(b.admit(&at(m, 7, T0))).ctx;
+    for i in 1..CONTEXTS as u32 {
+        ok(b.admit(&at(m, 100 + i, T0 + 1)));
+    }
+    ok(b.admit(&at(m, 7, T0 + idle - 1)));
+    for i in 1..CONTEXTS as u32 {
+        assert_ne!(ok(b.admit(&at(m, 200 + i, T0 + idle + 1))).ctx, mine);
+    }
+    assert_eq!(refused(b.admit(&at(m, 300, T0 + idle + 1))).reason, reason::CONTEXTS);
+    assert_eq!(ok(b.admit(&at(m, 7, T0 + idle + 1))).ctx, mine);
+}
+
+/// **Canary.** Hold a context for `idle_ns` alone: a new badge takes an account whose window still counts, and the old one comes back with a new quota.
+#[test]
+fn counting_account_not_taken() {
+    let lim = Limits { quota_uj: 400, idle_ns: 1, ..limits() };
+    let (mut b, m) = broker(lim);
+    for i in 0..CONTEXTS as u32 {
+        ok(b.admit(&at(m, i, T0)));
+    }
+    assert_eq!(refused(b.admit(&at(m, 900, T0 + lim.window_ns - 1))).reason, reason::CONTEXTS);
+    assert_eq!(refused(b.admit(&at(m, 0, T0 + lim.window_ns - 1))).reason, reason::ENERGY);
+    ok(b.admit(&at(m, 900, T0 + lim.window_ns)));
+}
+
+/// **Canary.** Free the slot in `release` whatever it spent: the badge that comes back is served from a new quota.
+#[test]
+fn released_context_keeps_spent() {
+    let lim = Limits { quota_uj: 400, ..limits() };
+    let (mut b, m) = broker(lim);
+    for i in 0..CONTEXTS as u32 {
+        ok(b.admit(&at(m, i, T0)));
+    }
+    let slot = b.release(0).expect("it had a context");
+    assert_eq!(refused(b.admit(&at(m, 900, T0))).reason, reason::CONTEXTS);
+    let end = T0 + lim.window_ns;
+    assert_eq!(ok(b.admit(&at(m, 900, end))).ctx, slot, "its window is over, long before the idle time");
+    assert_eq!(refused(b.admit(&at(m, 901, end))).reason, reason::CONTEXTS, "the others are still held");
+
+    let (mut b, m) = broker(lim);
+    ok(b.admit(&at(m, 1, T0)));
+    b.release(1);
+    assert_eq!(refused(b.admit(&at(m, 1, T0))).reason, reason::ENERGY);
+    assert_eq!(b.release(2), None, "a badge with no context has nothing to release");
 }
 
 /// **Canary.** Index the ring by `id` instead of `id - 1`: the first record

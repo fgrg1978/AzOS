@@ -244,12 +244,12 @@ fn igc_on_an_82576_uses_the_igb_interrupt_block() {
 /// Short on purpose: the host clock is real time.
 const TX_BUDGET_MS: u64 = 30;
 
-/// What `restart` does after reset: prime the same buffers, `go_live` again, and count it.
+/// What `restart` does after reset: prime the same buffers, go live again, and count it.
 fn relive<W: Wire>(nic: &KNic<W>, mem: &'static Mem, count: &core::sync::atomic::AtomicU32) -> bool {
     count.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
     let rings = Rings::alloc(&KernelDma::new(Dma::fallback(), mem), N, N).unwrap();
     nic.prime(&rings);
-    nic.go_live(rings, MAC, 0, false);
+    nic.relive(rings, false);
     true
 }
 
@@ -286,12 +286,16 @@ fn tx_timeout_scenario<W: Wire>(nic: &'static KNic<W>, mem: &'static Mem, restar
 
     let waited = send_until_wedged(nic);
     assert!(waited.as_millis() as u64 >= TX_BUDGET_MS - 5, "declared wedged after {waited:?}");
+    assert_eq!(count.load(core::sync::atomic::Ordering::SeqCst), 0, "the sender ran the reset");
+    assert_eq!(nic.reap_tx(), None);
     assert_eq!(count.load(core::sync::atomic::Ordering::SeqCst), 1);
     assert!(nic.is_ready() && !nic.is_dead());
     assert_eq!(nic.resets(), 1);
     assert_eq!(nic.send(&[0u8; 60]), Ok(60), "the NIC did not carry on after its reset");
 
     send_until_wedged(nic);
+    assert!(!nic.is_dead(), "the sender latched the NIC");
+    assert_eq!(nic.reap_tx(), None);
     assert_eq!(count.load(core::sync::atomic::Ordering::SeqCst), 1, "reset twice");
     assert!(nic.is_dead() && !nic.is_ready());
     assert_eq!(nic.send(&[0u8; 60]), Err(NetError::NotReady));
@@ -346,6 +350,90 @@ fn igc_wedged_transmit_ring_is_reset_once_then_latched() {
         relive(nic, &MEM, &COUNT)
     }
     tx_timeout_scenario(&NIC, &MEM, restart, &COUNT);
+}
+
+thread_local! {
+    static KICKS: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+}
+
+/// The poller's wake the tests install: counted per test thread, so tests that run side by side do not see each other's.
+pub(crate) fn kick() {
+    KICKS.with(|k| k.set(k.get() + 1));
+}
+
+pub(crate) fn kicks() -> u32 {
+    KICKS.with(|k| k.get())
+}
+
+/// A send that finds the ring past its budget answers `NotReady` at once and leaves the reset to `reap_tx` (the poller).
+/// The controller comes back with its link down and does not wait for it: the link's return is an event the next send samples.
+/// Canary `nic-tx-reset-inline-canary`: the sender's call runs the reset.
+fn reset_left_to_worker<W: Wire>(nic: &'static KNic<W>, mem: &'static Mem, restart: fn(&KNic<W>) -> bool, count: &core::sync::atomic::AtomicU32) {
+    use core::sync::atomic::Ordering::SeqCst;
+    use std::time::{Duration, Instant};
+    crate::net_queue::set_tx_kick(kick);
+    let rig = bring_up(nic, mem, None, W::IRQ);
+    nic.set_restart(restart);
+    assert_eq!(nic.send(&[0u8; 60]), Ok(60));
+    // The cable is pulled with a frame in the ring: the controller takes no more.
+    rig.regs.set(REG_STATUS, 0);
+
+    let t0 = Instant::now();
+    let found = loop {
+        let t = Instant::now();
+        match nic.send(&[0u8; 60]) {
+            Err(NetError::NotReady) => break t.elapsed(),
+            Ok(_) | Err(NetError::QueueFull) => {}
+            Err(e) => panic!("send answered {e:?}"),
+        }
+        assert!(t0.elapsed().as_secs() < 5, "a ring that never moves was never declared wedged");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(count.load(SeqCst), 0, "the sender ran the reset");
+    assert!(found < Duration::from_millis(500), "the send that found the ring wedged took {found:?}");
+    assert!(kicks() >= 1, "the poller was not woken");
+    assert_eq!(nic.send(&[0u8; 60]), Err(NetError::NotReady));
+    assert_eq!(count.load(SeqCst), 0, "a second sender ran the reset");
+
+    let t = Instant::now();
+    assert_eq!(nic.reap_tx(), None);
+    let took = t.elapsed();
+    assert_eq!(count.load(SeqCst), 1, "the poller did not reset the controller");
+    assert!(took < Duration::from_millis(500), "the reset waited {took:?} for a link that is down");
+    assert!(nic.is_ready() && !nic.is_dead());
+    assert_eq!(nic.send(&[0u8; 60]), Err(NetError::NotReady), "a frame was taken with the link down");
+    rig.regs.set(REG_STATUS, STATUS_LU);
+    assert_eq!(nic.send(&[0u8; 60]), Ok(60), "the link came back and the NIC did not carry on");
+
+    // The next wedge wakes the poller again, which latches the NIC with its resets spent.
+    let before = kicks();
+    rig.regs.set(REG_STATUS, 0);
+    send_until_wedged(nic);
+    assert!(kicks() > before, "the second wedge did not wake the poller");
+    assert_eq!(nic.reap_tx(), None);
+    assert!(nic.is_dead(), "the poller did not latch the NIC");
+}
+
+#[test]
+fn e1000e_reset_left_to_worker() {
+    static MEM: Mem = Mem::new();
+    static NIC: KNic<E1000eWire> = Nic::with_tx_budget(KernelBuf::IDLE, MsiIrq::new(), TX_BUDGET_MS);
+    static COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    fn restart(nic: &KNic<E1000eWire>) -> bool {
+        relive(nic, &MEM, &COUNT)
+    }
+    reset_left_to_worker(&NIC, &MEM, restart, &COUNT);
+}
+
+#[test]
+fn igc_reset_left_to_worker() {
+    static MEM: Mem = Mem::new();
+    static NIC: KNic<IgcWire> = Nic::with_tx_budget(KernelBuf::IDLE, MsiIrq::new(), TX_BUDGET_MS);
+    static COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    fn restart(nic: &KNic<IgcWire>) -> bool {
+        relive(nic, &MEM, &COUNT)
+    }
+    reset_left_to_worker(&NIC, &MEM, restart, &COUNT);
 }
 
 /// A controller that completes a descriptor it was never handed (posted, doorbell not rung) is not following the ring: the NIC goes

@@ -100,11 +100,14 @@ SAFETY = {0x01: "envelope_refused", 0x02: "estop", 0x03: "degrade", 0x04: "cap_d
           0x11: "release_nonce", 0x12: "sensor_incoherent", 0x13: "payload_refused",
           0x14: "entropy_unseeded_refused", 0x16: "topo_class_refused",
           0x17: "driver_supervisor", 0x18: "ml_absent", 0x19: "rt_watchdog", 0x1A: "topo_source",
-          0x1B: "decision_refused", 0x1C: "decision_provenance", 0x1F: "mm_quota_fault"}
+          0x1B: "decision_refused", 0x1C: "decision_provenance", 0x1F: "mm_quota_fault", 0x20: "landing", 0x21: "handle_ended", 0x22: "log_name_refused", 0x23: "log_open_failed", 0x24: "log_open_recovered",
+          0x25: "loop_stall"}
 DECISION_BASE, DECISION_EXT = 0x1B, 0x1C
 # logger.rs `LOG_FLAG_EFFECT`: an `actuator_cmd` record that is a write-ahead
 # effect record (effect_gate.rs): payload `[kind u8][class u8][subject u16]
-# [tid u32][a0 u32][a1 u32]`, not `log_actuator_cmd`'s channel values.
+# [tid u32][a0 u32][a1 u32][permit u32]`, not `log_actuator_cmd`'s channel values.
+# A record with a permit id is not decoded as an effect: no id is served yet.
+EFFECT_PERMIT = slice(16, 20)
 FLAG_EFFECT = 0x01
 EFFECT_KINDS = {1: "motor"}
 EFFECT_CLASSES = {0: "safe", 1: "reversible", 2: "irreversible"}
@@ -314,8 +317,10 @@ def export(recorders=(), decisions=(), traces=(), hz=10_000_000, telemetry=()):
                 code = payload[0]
                 name = f"safety {SAFETY.get(code, hex(code))}"
                 args = {"code": code, "action": payload[1], "detail": struct.unpack_from("<I", payload, 4)[0]}
+                if code == 0x0D and payload[1] == 10:
+                    args["count"] = struct.unpack_from("<I", payload, 8)[0]
                 tid, cat = 100 + kind, "safety"
-            elif kind == 2 and flags & FLAG_EFFECT:
+            elif kind == 2 and flags & FLAG_EFFECT and not any(payload[EFFECT_PERMIT]):
                 ekind, eclass, subject, tid_asked, a0, a1 = struct.unpack_from("<BBHIII", payload, 0)
                 kname = EFFECT_KINDS.get(ekind, f"kind{ekind}")
                 name = f"effect {kname} {EFFECT_CLASSES.get(eclass, f'class{eclass}')}"
@@ -515,6 +520,10 @@ def self_test(root=None):
     a = r[1]["args"]
     assert (a["receipt_id"], a["boot"], a["clock_ns"], a["topology_row"], a["image_hash_prefix"]) == \
         (5, 3, 7_000_000_000, 3, "000000000000feed"), a
+    payload = struct.pack("<BB2xII", 0x0D, 10, 0x12345678, 20)
+    f = b"RBL1" + bytes(12) + log_record(1, 3, payload)
+    a = next(e["args"] for e in export(recorders=[f])["traceEvents"] if e["ph"] == "i")
+    assert (a["code"], a["action"], a["detail"], a["count"]) == (0x0D, 10, 0x12345678, 20), a
     # A time past 32 bits survives; a receipt cut by a reset is reported as such.
     day = 86_400_000_000_000
     parts = receipt(RULES.index("deadline-expired"), 1, 9, (day, day + 5, 2), seq=6)
@@ -531,6 +540,10 @@ def self_test(root=None):
     assert [e["name"] for e in r] == ["effect motor reversible"], r
     a = r[0]["args"]
     assert (a["subject"], a["tid"], a["a0"], a["a1"]) == (1, 7, 3, 50) and "payload" not in a, a
+    # A permit id is not read as an effect.
+    f = b"RBL1" + bytes(12) + log_record(40_000_000, 2, eff + struct.pack("<I", 9), FLAG_EFFECT)
+    r = [e for e in export(recorders=[f], hz=10_000_000)["traceEvents"] if e["ph"] == "i"]
+    assert [e["name"] for e in r] == ["actuator_cmd"] and "payload" in r[0]["args"], r
     # The trace.
     tr = "[cpu1] 0.000001500 sched_switch prev=3 next=4 reason=preempted\nnoise\n[cpu0] 2.000000000 irq_entry irq=5\n"
     t = export(traces=[tr])

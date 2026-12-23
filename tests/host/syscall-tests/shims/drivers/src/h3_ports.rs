@@ -188,7 +188,7 @@ impl azos_devif::Uart for BridgePort {
         if self.port != BRIDGE_PORT {
             return Out::err(outcome::NO_RESOURCE);
         }
-        let code = note("uart.attach", self.port, rx.raw());
+        let code = note("uart.attach", self.port, u32::try_from(rx.raw()).unwrap());
         if code != outcome::OK {
             return Out::err(code);
         }
@@ -260,7 +260,7 @@ impl azos_devif::Adc for AdcPort {
         out(note("adc.rate", self.channel as u32, 0), 128)
     }
     fn start_batch(&mut self, queue: Cap<SampleQueue>, count: u32) -> Out<()> {
-        let code = note("adc.start_batch", self.channel as u32, queue.raw());
+        let code = note("adc.start_batch", self.channel as u32, u32::try_from(queue.raw()).unwrap());
         if code != outcome::OK {
             return Out::err(code);
         }

@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::cap::targets::{Endpoint, Port};
-use crate::cap::{caveat, Caveat, Caveats, NO_RECEIPT};
+use crate::cap::{caveat, Caveat, Caveats, Stamp, NO_RECEIPT};
 use azos_abi::cap::CapKind;
 use azos_abi::invoke::EndpointDerive;
 use std::sync::atomic::AtomicU64;
@@ -103,6 +103,18 @@ fn a_use_is_valid_while_the_receipt_is_young() {
     assert_eq!(use_plain(&t, h), Ok(7), "exactly max_age old still holds");
     Index::set(0, NO_RECEIPT);
     assert_eq!(use_plain(&t, h), Ok(7), "a receipt of this instant");
+}
+
+#[test]
+fn later_step_needs_live_receipt() {
+    let _g = wguard();
+    let (t, h) = table_with(&[(caveat::RECEIPT, ARG)]);
+    let _index = Index::with(0, NO_RECEIPT);
+    let port = Cap::<Port>::from_raw(h);
+    assert_eq!(t.get_op(port, CapPerms::READ, 0), Ok(7));
+    assert!(t.continues_op(port, 7, CapPerms::READ, 0));
+    Index::set(u64::from(MAX_MS) + 1, NO_RECEIPT);
+    assert!(!t.continues_op(port, 7, CapPerms::READ, 0));
 }
 
 /// A receipt older than the caveat allows refuses the use, and the refusal
@@ -427,7 +439,7 @@ fn a_caveated_derive_refuses_what_a_derive_refuses() {
         return;
     }
     let srv = fresh_task();
-    let w = Warrant { caveats: cav(&[(caveat::OP_MASK, 0b1)]), ..Warrant::ROOT };
+    let w = Warrant { caveats: cav(&[(caveat::OP_MASK, 0b1); 5]), ..Warrant::ROOT };
     let ep = cap_store::with_table(srv.tid, |t| t.grant_warranted(ty::ENDPOINT, CapPerms::RW_DELEGATE, 3, CapExt::NONE, w))
         .unwrap()
         .unwrap();
@@ -437,15 +449,20 @@ fn a_caveated_derive_refuses_what_a_derive_refuses() {
     };
     let held = cap_store::occupied(srv.tid);
 
-    // Three beside the source's one fill the list (four).
+    // Three more fill the source's five-caveat chain.
     let three = cav(&[(caveat::QUOTA, 1), (caveat::QUOTA, 1), (caveat::QUOTA, 1)]);
-    let full = m(ep, CapPerms::RW_DELEGATE, &three).expect("the list has room for four");
+    let full = m(ep, CapPerms::RW_DELEGATE, &three).expect("room for three more");
     assert_eq!(cap_store::occupied(srv.tid), held + 1);
     let one = cav(&[(caveat::QUOTA, 1)]);
     assert_eq!(m(full, CapPerms::READ, &one), Err(CapError::MissingPerms), "a badge is set once");
-    // The source's one caveat leaves room for three: four do not fit.
+    // Four would exceed the chain limit.
     let four = cav(&[(caveat::QUOTA, 1); 4]);
     assert_eq!(m(ep, CapPerms::WRITE, &four), Err(CapError::NoSpace));
+    let plain = cap_store::grant::<Endpoint>(srv.tid, CapPerms::RW_DELEGATE, 4).unwrap().raw();
+    let issued = cap_store::with_table(srv.tid, |t| {
+        t.mint_badged_issued(1, plain, 5, CapPerms::WRITE, 0, &four, Stamp { declassify: azos_abi::ipc_msg::LABEL_AGENT, ..Stamp::NONE })
+    }).unwrap();
+    assert_eq!(issued, Err(CapError::NoSpace), "the issued warrant also counts toward the four");
     // Rights the source lacks.
     let src = cap_store::with_table(srv.tid, |t| t.grant_warranted(ty::ENDPOINT, CapPerms::from_bits_truncate(CapPerms::READ.bits() | CapPerms::DUP.bits()), 4, CapExt::NONE, Warrant::ROOT))
         .unwrap()
@@ -476,6 +493,7 @@ fn the_derive_words_decode_and_refuse_stray_bits() {
         EndpointDerive {
             rights: 0x0F,
             badge: 0xB3,
+            files: false,
             expiry_ns: 9_000,
             n: 2,
             kinds: [caveat::RECEIPT, caveat::QUOTA, 0, 0],
@@ -483,9 +501,11 @@ fn the_derive_words_decode_and_refuse_stray_bits() {
         }
     );
     let none = EndpointDerive::decode(&words(0x3 | 0x11u64 << 32, 0, 0, [0; 4], 0)).unwrap();
-    assert_eq!((none.n, none.rights, none.badge), (0, 3, 0x11), "no caveat is a plain derive");
+    assert_eq!((none.n, none.rights, none.badge, none.files), (0, 3, 0x11, false), "no caveat is a plain derive");
+    let files = EndpointDerive::decode(&words(w0 | azos_abi::invoke::ENDPOINT_DERIVE_FILES, 9_000, kinds, [ARG, 4, 0, 0], 0));
+    assert_eq!(files.map(|d| (d.files, d.rights, d.badge)), Some((true, 0x0F, 0xB3)), "bit 16 is the files word");
     let bad = [
-        words(w0 | 1 << 16, 9_000, kinds, [ARG, 4, 0, 0], 0),
+        words(w0 | 1 << 17, 9_000, kinds, [ARG, 4, 0, 0], 0),
         words(w0 | 5 << 8 & 0xFF00, 9_000, kinds, [ARG, 4, 0, 0], 0),
         words(0x0F | 5 << 8 | 0xB3u64 << 32, 0, kinds, [ARG, 4, 0, 0], 0),
         words(w0, 9_000, kinds | 3 << 16, [ARG, 4, 0, 0], 0),
@@ -513,4 +533,216 @@ fn skipping_the_caveat_walk_lets_a_stale_receipt_through() {
         assert_eq!(r, Ok(7), "with the walk skipped nothing is checked");
     }
     assert_eq!(use_plain(&t, h), Err(CapError::MissingPerms), "disarmed");
+}
+
+/// **A lock-free resolve that races the free of the slot it reads is refused,
+/// not answered `Ok` on wiped or reused caveat words.** The slot is deleted
+/// (and, in the second case, re-granted with a mask that allows the op) after
+/// `gate` checked the block's owner tag and before it reads the words: the
+/// words read are then no longer the occupant's, and the use of the old handle
+/// must not pass.
+///
+/// **Canary** `caveat-read-no-recheck-canary`: `gate` does not re-check the
+/// slot word after the reads; the use of the old handle answers `Ok`.
+#[test]
+fn a_racing_free_is_refused() {
+    let _g = wguard();
+    for regrant in [false, true] {
+        let (t, h) = table_with(&[(caveat::OP_MASK, 0b0110)]);
+        for _ in 0..t.free_slots() {
+            t.grant::<Port>(CapPerms::READ, 0).unwrap();
+        }
+        let t: &'static crate::cap::CapTable = Box::leak(t);
+        assert_eq!(use_op(t, h, 0), Err(CapError::MissingPerms), "class 0 is outside the mask");
+        crate::cap::between_loads::set_late(move || {
+            assert!(t.revoke_raw(h));
+            if regrant {
+                let w = Warrant { caveats: cav(&[(caveat::OP_MASK, 0xFFFF)]), ..Warrant::ROOT };
+                let h2 = t.grant_warranted(ty::PORT, CapPerms::RW_DELEGATE, 8, CapExt::NONE, w).expect("the slot is free");
+                assert_eq!(h2.slot(), h.slot(), "the only free slot is reused");
+            }
+        });
+        let r = use_op(t, h, 0);
+        assert!(crate::cap::between_loads::ran_late(), "the free did not land inside the resolve");
+        assert!(r.is_err(), "regrant={regrant}: the use of a freed slot passed without the mask: {r:?}");
+    }
+}
+
+/// **A charge that races the free of its slot takes nothing from the block's
+/// next owner.** Between the look at the counts and the take, the slot is
+/// deleted and re-granted with a quota of its own: the old handle's charge is
+/// refused and the new capability keeps every count.
+///
+/// **Canary** `caveat-read-no-recheck-canary`: the charge is not re-checked
+/// and takes a count from the new occupant.
+#[test]
+fn a_racing_charge_spares_others() {
+    let _g = wguard();
+    let (t, h) = table_with(&[(caveat::QUOTA, crate::cap::quota::count(5).unwrap())]);
+    let t: &'static crate::cap::CapTable = Box::leak(t);
+    let next = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let slot = next.clone();
+    crate::cap::between_loads::set(move || {
+        assert!(t.revoke_raw(h));
+        let w = Warrant { caveats: cav(&[(caveat::QUOTA, crate::cap::quota::count(5).unwrap())]), ..Warrant::ROOT };
+        let h2 = t.grant_warranted(ty::PORT, CapPerms::RW_DELEGATE, 8, CapExt::NONE, w).expect("the slot is free");
+        *slot.lock().unwrap() = Some(h2);
+    });
+    let r = t.charge_use(h);
+    assert!(crate::cap::between_loads::ran());
+    let h2 = next.lock().unwrap().expect("re-granted");
+    let left = crate::cap::quota::left(t.warrant_of(h2).expect("live").caveats.as_slice()[0].arg, 0);
+    assert!(r.is_err(), "the freed handle was charged: {r:?}");
+    assert_eq!(left, 5, "the next owner paid for the freed handle's use");
+}
+
+/// **What is taken with no lock is never another capability's.** After the
+/// charge saw its slot unchanged and before it takes, the slot is freed and a
+/// capability with an op mask is granted: the mask keeps its value (one less
+/// would allow other ops), the charge finds nothing, and the block is free again
+/// when it is over.
+///
+/// **Canary** `caveat-block-reused-canary`: the grant gets the block and the
+/// charge turns its mask `0b1000` into `0b0111`.
+#[test]
+fn busy_block_is_not_refilled() {
+    let _g = wguard();
+    type Take = fn(&crate::cap::CapTable, CapHandle) -> Result<(), CapError>;
+    let takes: [(&str, Take); 2] = [("a charge", |t, h| t.charge_use(h)), ("a resolve", |t, h| use_plain(t, h).map(|_| ()))];
+    for (what, take) in takes {
+        let (t, h) = table_with(&[(caveat::QUOTA, crate::cap::quota::count(5).unwrap())]);
+        let t: &'static crate::cap::CapTable = Box::leak(t);
+        let blocks = t.free_caveat_blocks() + 1;
+        let next = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let slot = next.clone();
+        crate::cap::between_loads::set_held(move || {
+            assert!(t.revoke_raw(h));
+            let w = Warrant { caveats: cav(&[(caveat::OP_MASK, 0b1000)]), ..Warrant::ROOT };
+            *slot.lock().unwrap() = t.grant_warranted(ty::PORT, CapPerms::RW_DELEGATE, 8, CapExt::NONE, w);
+        });
+        let r = take(t, h);
+        assert!(crate::cap::between_loads::ran_held());
+        let masked = next.lock().unwrap().take();
+        assert_eq!(masked.is_some(), blocks > 1, "{what}: only a table of one block has none for the new capability");
+        if let Some(h2) = masked {
+            let mask = t.warrant_of(h2).expect("live").caveats.as_slice()[0].arg;
+            assert_eq!(mask, 0b1000, "{what} was taken from another capability's op mask");
+        }
+        assert!(r.is_err(), "{what} of a freed quota passed: {r:?}");
+        assert_eq!(t.free_caveat_blocks(), blocks - usize::from(masked.is_some()), "{what}: the block stayed busy");
+    }
+}
+
+/// **A MOVE takes the whole count from its source**, so a use that comes
+/// between the copy and the free finds it spent; a move that is not made puts it
+/// back.
+///
+/// **Canary** `quota-move-copies-canary`: the use passes and the destination
+/// has the count too.
+#[test]
+fn moved_quota_leaves_none_behind() {
+    let _g = wguard();
+    let (t, h) = table_with(&[(caveat::QUOTA, crate::cap::quota::count(1).unwrap())]);
+    let source = t.move_source(h).expect("a live capability");
+    let mut moved = t.warrant_of(h).expect("live").caveats;
+    source.refresh(&mut moved);
+    assert_eq!(moved.as_slice()[0].arg, 1, "the destination gets the count");
+    assert_eq!(t.charge_use(h), Err(CapError::Revoked), "the source still had it");
+    source.restore(&moved);
+    assert_eq!(t.charge_use(h), Ok(()), "a move that was not made lost the count");
+}
+
+/// **A call's quota is charged under the table's lock**, so a free of the
+/// slot cannot reuse its caveat block between the look and the take and have
+/// another capability pay.
+///
+/// **Canary** `quota-charge-lockfree-canary`: the charge goes through the
+/// lock-free read, the lock is free inside it and the assertion goes red.
+#[test]
+fn a_charge_takes_the_lock() {
+    let _g = wguard();
+    let srv = wtask(WARRANT_SLOT0);
+    let w = Warrant { caveats: cav(&[(caveat::QUOTA, crate::cap::quota::count(3).unwrap())]), ..Warrant::ROOT };
+    let h = cap_store::with_table(srv.tid, |t| t.grant_warranted(ty::PORT, CapPerms::RW_DELEGATE, 3, CapExt::NONE, w))
+        .unwrap()
+        .unwrap();
+    let held = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = held.clone();
+    let tid = srv.tid;
+    crate::cap::between_loads::set(move || seen.store(!cap_store::table_lock_is_free(tid), std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(cap_store::charge_call(srv.tid, h), Ok(()));
+    assert!(crate::cap::between_loads::ran());
+    assert!(held.load(std::sync::atomic::Ordering::SeqCst), "the charge ran without the table's lock");
+    let left = cap_store::with_table(srv.tid, |t| t.warrant_of(h)).flatten().unwrap().caveats.as_slice()[0].arg;
+    assert_eq!(crate::cap::quota::left(left, 0), 2);
+}
+
+fn io_op() -> u16 {
+    azos_abi::invoke::op(CapKind::Port, 0, 0)
+}
+
+/// **The I/O resolve takes the table's lock for a slot with a warrant gate**,
+/// where a use may take a `QUOTA` count, and spends exactly its counts.
+///
+/// **Canary** `io-resolve-quota-lockfree-canary`: the resolve reads the table
+/// lock-free whatever the slot holds; the lock is free inside it.
+#[test]
+fn io_gated_slot_locks() {
+    let _g = wguard();
+    let srv = wtask(WARRANT_SLOT0 + 1);
+    let w = Warrant { caveats: cav(&[(caveat::QUOTA, crate::cap::quota::count(3).unwrap())]), ..Warrant::ROOT };
+    let h = cap_store::with_table(srv.tid, |t| t.grant_warranted(ty::PORT, CapPerms::RW_DELEGATE, 3, CapExt::NONE, w))
+        .unwrap()
+        .unwrap();
+    let held = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = held.clone();
+    let tid = srv.tid;
+    crate::cap::between_loads::set_late(move || seen.store(!cap_store::table_lock_is_free(tid), std::sync::atomic::Ordering::SeqCst));
+    let cap = Cap::<Port>::from_raw(h);
+    assert_eq!(cap_store::get_op_read(srv.tid, cap, CapPerms::READ, io_op()), Some(Ok(3)));
+    assert!(crate::cap::between_loads::ran_late());
+    assert!(held.load(std::sync::atomic::Ordering::SeqCst), "the gate ran without the table's lock");
+    for _ in 0..2 {
+        assert_eq!(cap_store::get_op_read(srv.tid, cap, CapPerms::READ, io_op()), Some(Ok(3)));
+    }
+    assert!(matches!(cap_store::get_op_read(srv.tid, cap, CapPerms::READ, io_op()), Some(Err(_))), "a fourth use passed a quota of 3");
+}
+
+/// **A slot with no warrant gate is resolved without the table's lock.**
+#[test]
+fn io_ungated_slot_lock_free() {
+    let _g = wguard();
+    let srv = wtask(WARRANT_SLOT0 + 1);
+    let h = cap_store::with_table(srv.tid, |t| t.grant_warranted(ty::PORT, CapPerms::RW_DELEGATE, 9, CapExt::NONE, Warrant::ROOT))
+        .unwrap()
+        .unwrap();
+    let free = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = free.clone();
+    let tid = srv.tid;
+    crate::cap::between_loads::set(move || seen.store(cap_store::table_lock_is_free(tid), std::sync::atomic::Ordering::SeqCst));
+    let r = cap_store::get_op_read(srv.tid, Cap::<Port>::from_raw(h), CapPerms::READ, io_op());
+    assert_eq!(r, Some(Ok(9)));
+    assert!(crate::cap::between_loads::ran());
+    assert!(free.load(std::sync::atomic::Ordering::SeqCst), "an ungated resolve took the lock");
+}
+
+/// **The lock-free I/O resolve refuses what a locked one refuses**: a stale
+/// handle, and an op the mask of a gated slot does not name.
+#[test]
+fn io_refusals_match_get_op() {
+    let _g = wguard();
+    let srv = wtask(WARRANT_SLOT0 + 1);
+    let w = Warrant { caveats: cav(&[(caveat::OP_MASK, 0b0110)]), ..Warrant::ROOT };
+    let (gated, plain) = cap_store::with_table(srv.tid, |t| {
+        (
+            t.grant_warranted(ty::PORT, CapPerms::RW_DELEGATE, 3, CapExt::NONE, w).unwrap(),
+            t.grant_warranted(ty::PORT, CapPerms::RW_DELEGATE, 4, CapExt::NONE, Warrant::ROOT).unwrap(),
+        )
+    })
+    .unwrap();
+    let rd = |h| cap_store::get_op_read(srv.tid, Cap::<Port>::from_raw(h), CapPerms::READ, io_op());
+    assert_eq!(rd(gated), Some(Err(CapError::MissingPerms)), "class 0 is outside the mask");
+    assert_eq!(rd(plain), Some(Ok(4)));
+    cap_store::with_table(srv.tid, |t| assert!(t.revoke_raw(plain)));
+    assert!(matches!(rd(plain), Some(Err(CapError::Stale | CapError::Revoked))));
 }

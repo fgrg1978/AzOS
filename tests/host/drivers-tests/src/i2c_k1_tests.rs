@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Offsets and bits are this file's copy of Linux `drivers/i2c/busses/i2c-k1.c` (v7.2.9), not the driver's.
+//! Offsets and bits are this file's copy of Linux `drivers/i2c/busses/i2c-k1.c` (v7.3.10), not the driver's.
 //! A board still has to confirm a NACK as `BED` with `ACKNAK`, as `BED` alone, or as `ACKNAK` alone.
 //! Same for whether `MSD` rises while polling with no interrupt enabled, and when `ITE` rises relative to the ACK.
 
@@ -8,7 +8,7 @@ use super::i2c_k1::*;
 use super::i2c_txn::{Completion, I2cBus, SubmitError};
 use std::cell::{Cell, RefCell};
 
-// The model's own copy of the reference's offsets and bits (i2c-k1.c:16-89).
+// The model's own copy of the reference's offsets and bits (i2c-k1.c).
 const M_ICR: usize = 0x00;
 const M_ISR: usize = 0x04;
 const M_IDBR: usize = 0x0c;
@@ -35,7 +35,7 @@ const M_ITE: u32 = 1 << 19;
 const M_IRF: u32 = 1 << 20;
 const M_BED: u32 = 1 << 22;
 const M_MSD: u32 = 1 << 26;
-/// Write-one-to-clear event bits (i2c-k1.c:62-75).
+/// Write-one-to-clear event bits (i2c-k1.c).
 const M_EVENTS: u32 = (1 << 18) | (1 << 19) | (1 << 20) | (1 << 21) | (1 << 22) | (1 << 23)
     | (1 << 24) | (1 << 26) | (1 << 27) | (1 << 28) | (1 << 29) | (1 << 30) | (1 << 31);
 

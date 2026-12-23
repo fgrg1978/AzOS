@@ -23,7 +23,7 @@ fn the_bridge_row_calls_decisions_and_reads_its_two_secrets() {
     assert_eq!(row.is_some(), azos_topology::builder::MCP_BRIDGE_ROW, "a row exactly when Kconfig MCP_BRIDGE");
     let Some(row) = row else { return };
     let caps = t.caps_of(row);
-    assert_eq!(caps.len(), 4, "decisions, entropy, linkkey and the inspect view");
+    assert_eq!(caps.len(), 5, "decisions, entropy, linkkey, the inspect view and the network");
     assert!(t.row_lends(row, b"decisions"), "the lend right on decisions");
     assert_eq!((caps[1].kind, caps[1].perms, caps[1].target.as_bytes(), caps[1].transfer), (CapKind::Endpoint, CapPerms::READ, &b"entropy"[..], false));
     assert_eq!(caps[2].ops, super::linkkey_mask_seed_tests::linkkey_ops(row.name.as_bytes()));
@@ -55,7 +55,7 @@ fn the_ssh_row_reads_entropy_and_the_keystore_writes_the_volume_and_starts_only_
     let caps = t.caps_of(row);
     let coreutil = azos_limits::SSHD_COREUTIL_EXEC;
     let n = 5 + coreutil as usize;
-    assert_eq!(caps.len(), n, "entropy, the keystore, the volume, the tool launch(es), the logins view");
+    assert_eq!(caps.len(), n + 1, "entropy, the keystore, the volume, the tool launch(es), the logins view, the network");
     assert_eq!((caps[0].kind, caps[0].perms, caps[0].target.as_bytes()), (CapKind::Endpoint, CapPerms::READ, &b"entropy"[..]));
     assert_eq!(
         (caps[1].kind, caps[1].perms, caps[1].target.as_bytes(), caps[1].transfer, caps[1].ops),
@@ -180,21 +180,21 @@ fn the_builders_signer_mask_is_the_interfaces() {
     );
 }
 
-/// **The builder's copy of the login mask is the interface's**: one op,
-/// `login`, and nothing a signer or a key user needs.
+/// **The builder's copy of the login mask is the interface's**: `login`,
+/// `login_drop` and `first_user`, and nothing a signer or a key user needs.
 ///
 /// **Canary.** Move `login` in the trait (or change the builder's constant): red.
 #[test]
 fn the_builders_login_mask_is_the_interfaces() {
     assert_eq!(azos_topology::builder::KEYS_LOGIN_OPS, azos_devif::keys::LOGIN_OPS);
     let bit = |name: &str| azos_devif::KeysIdl::OPS.iter().find(|o| o.name == name).map(|o| 1u64 << o.op).expect("an op of that name");
-    assert_eq!(azos_devif::keys::LOGIN_OPS, bit("login") | bit("login_drop"));
+    assert_eq!(azos_devif::keys::LOGIN_OPS, bit("login") | bit("login_drop") | bit("first_user"));
     assert_eq!(azos_devif::keys::LOGIN_OPS & azos_devif::keys::SIGNER_OPS, 0);
 }
 
 /// **The login service's row is the whole of its authority, and the terminal
-/// server calls it.** Serve `endpoint.login`, `login` on `keys` and no other
-/// op, the right to start the shell, the read-only root: no file tree, no
+/// server calls it.** Serve `endpoint.login`, the login ops on `keys`,
+/// the right to start the shell, the read-only root: no file tree, no
 /// entropy, no device. The terminal server's row serves `endpoint.term`
 /// first and calls `endpoint.login` second (`READ` and `WRITE`), so ring 3
 /// can tell them apart by the rights in the handles. Without a console
@@ -250,14 +250,14 @@ fn a_login_row_appended_to_the_emitted_topology_parses_and_changes_only_the_logi
     let mut text = String::new();
     emit_caps(&topo, &Binding::default(), &mut text).unwrap();
     let key = "11".repeat(32);
-    text.push_str(&format!("\n[login.alice]\nssh_key = [\"{key}\"]\n"));
+    text.push_str(&format!("\n[login.alice]\nid = 1\nssh_key = [\"{key}\"]\n"));
     let mut back = Topology::empty();
     parse_caps(text.as_bytes(), &mut back).expect("the emitted file plus a login row parses");
     assert_eq!(back.logins().len(), 1);
     assert_eq!(back.logins()[0].name.as_str(), "alice");
     assert_eq!(back.logins()[0].keys()[0], [0x11u8; 32]);
     assert_eq!(back.tasks_len(), topo.tasks_len());
-    assert_eq!(azos_topology::builder::console_gated(back.logins().len()), azos_topology::builder::LOGIND_ROW);
+    assert_eq!(azos_topology::builder::console_gated(1), azos_topology::builder::LOGIND_ROW || azos_limits::CONSOLE_FIRST_USER);
 }
 
 /// **The component manager starts the shell unless the console is gated.**
@@ -266,17 +266,20 @@ fn a_login_row_appended_to_the_emitted_topology_parses_and_changes_only_the_logi
 /// enrolled and the shell never starts.
 #[test]
 fn the_console_is_gated_only_with_the_service_and_a_user() {
-    assert!(!azos_topology::builder::console_gated(0), "nobody enrolled: the shell starts as it always did");
-    assert_eq!(azos_topology::builder::console_gated(1), azos_topology::builder::LOGIND_ROW);
-    assert_eq!(azos_topology::builder::console_gated(8), azos_topology::builder::LOGIND_ROW);
+    use azos_topology::builder::{console_gated_under, LOGIND_ROW};
+    assert!(!console_gated_under(false, true, 0), "nobody enrolled: the shell starts as it always did");
+    assert!(console_gated_under(true, true, 0), "a console that takes only a first user is shut until there is one");
+    assert!(console_gated_under(true, false, 0) && console_gated_under(true, false, 1), "with no login service too: nobody is let in");
+    assert!(!console_gated_under(false, false, 1), "General without the service opens, as before");
+    assert_eq!(azos_topology::builder::console_gated(0), console_gated_under(azos_limits::CONSOLE_FIRST_USER, LOGIND_ROW, 0));
+    assert_eq!(azos_topology::builder::console_gated(1), console_gated_under(azos_limits::CONSOLE_FIRST_USER, LOGIND_ROW, 1));
+    assert_eq!(azos_topology::builder::console_gated(8), console_gated_under(azos_limits::CONSOLE_FIRST_USER, LOGIND_ROW, 8));
 }
 
 /// **The terminal server's call right on the login service is minted only for
-/// a gated console.** Withheld with nobody enrolled whatever the build, kept
-/// (with the service in the build and a user enrolled) otherwise; the right to
-/// serve the endpoint, and every other capability, are never withheld. The
-/// topology decides what a login service that does not answer means: no right,
-/// no question, so a console nobody can log in to is not locked by it.
+/// a gated console.** The call right follows the console's policy, including
+/// first-user enrollment. The right to serve the endpoint and every other
+/// capability are kept.
 ///
 /// **Canary.** Drop the `console_gated` clause of `login_call_withheld`: the
 /// first assertion is red; drop the `READ` clause: the serving half is withheld.
@@ -285,9 +288,9 @@ fn the_login_call_right_is_minted_only_for_a_gated_console() {
     use azos_abi::cap::{CapKind, CapPerms};
     use azos_topology::builder::{console_gated, login_call_withheld};
     use azos_topology::{CapSpec, MaybeStr};
-    let cap = |kind, perms, target: &'static [u8]| CapSpec { kind, perms, target: MaybeStr::from_bytes(target), transfer: false, ops: 0 };
+    let cap = |kind, perms, target: &'static [u8]| CapSpec { kind, perms, target: MaybeStr::from_bytes(target), transfer: false, actuator: false, ops: 0 };
     let call = cap(CapKind::Endpoint, CapPerms::WRITE, b"endpoint.login");
-    assert!(login_call_withheld(&call, 0), "nobody enrolled: no right to ask");
+    assert_eq!(login_call_withheld(&call, 0), !console_gated(0), "nobody enrolled: a right to ask only to make the first user");
     assert_eq!(login_call_withheld(&call, 1), !console_gated(1), "a user enrolled: kept exactly when the build gates");
     let serve = cap(CapKind::Endpoint, CapPerms::READ, b"endpoint.login");
     assert!(!login_call_withheld(&serve, 0) && !login_call_withheld(&serve, 1), "the service's own half");

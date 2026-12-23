@@ -14,6 +14,7 @@ mod pure;
 mod tests {
     use super::pure::*;
     use alloc::vec::Vec;
+    use azos_abi::error::Status;
 
     type Norm = fn(&[u8], &[u8], usize) -> Result<Vec<u8>, PathError>;
 
@@ -131,10 +132,10 @@ mod tests {
             assert_eq!(wexitstatus(s), code);
         }
         let kills = [
-            (ExitNote::Faulted(FaultKind::Segv), 11),
-            (ExitNote::Faulted(FaultKind::Ill), 4),
-            (ExitNote::Faulted(FaultKind::Align), 7),
-            (ExitNote::Faulted(FaultKind::Trap), 5),
+            (ExitNote::Faulted(FaultKind::Access), 11),
+            (ExitNote::Faulted(FaultKind::Instruction), 4),
+            (ExitNote::Faulted(FaultKind::Alignment), 7),
+            (ExitNote::Faulted(FaultKind::Debug), 5),
             (ExitNote::Limit(LimitKind::Pages), 9),
             (ExitNote::Breach { kind: BreachKind::Syscall, what: 64 }, 31),
             (ExitNote::Stopped { forced: true, reason: StopReason::SUPERVISOR }, 9),
@@ -150,24 +151,22 @@ mod tests {
         assert_eq!(wexitstatus(wait_status(ExitNote::exited(0x1_0107).code())), 7);
     }
 
-    type Step = fn(isize, bool) -> WaitStep;
+    type Step = fn(Result<u32, Status>, bool) -> WaitStep;
 
     /// `waitpid` over the domain wait: a pid is a reap, `TimedOut` is "not yet" (0 under `WNOHANG`, ask again otherwise), and any other status is a failure whose errno is the status table's, never a pid.
     fn check_wait_step(step: Step) -> Result<(), &'static str> {
-        let not_child = azos_abi::error::Status::NotChild.to_syscall_ret() as isize;
-        let interrupted = azos_abi::error::Status::Interrupted.to_syscall_ret() as isize;
-        let running = azos_abi::error::Status::TimedOut.to_syscall_ret() as isize;
-        if step(42, false) != WaitStep::Reaped(42) || step(42, true) != WaitStep::Reaped(42) {
-            return Err("a pid is a reap");
+        let (not_child, interrupted, running) = (Err(Status::NotChild), Err(Status::Interrupted), Err(Status::TimedOut));
+        if step(Ok(42), false) != WaitStep::Reaped(42) || step(Ok(42), true) != WaitStep::Reaped(42) {
+            return Err("a task is a reap");
         }
         if step(running, true) != WaitStep::NotYet || step(running, false) != WaitStep::Again {
             return Err("TimedOut is not yet");
         }
-        if !matches!(step(-1, false), WaitStep::Fail(-1)) {
-            return Err("-1 is a refusal, not a child still running");
+        if step(Err(Status::Refused), false) != WaitStep::Fail(Status::Refused) {
+            return Err("a refusal is not a child still running");
         }
         let errno = |s| match s {
-            WaitStep::Fail(w) => Some(errno_of_native(w)),
+            WaitStep::Fail(s) => Some(errno_of(s)),
             _ => None,
         };
         if errno(step(not_child, false)) != Some(10) || errno(step(not_child, true)) != Some(10) {
@@ -180,18 +179,31 @@ mod tests {
     }
 
     #[test]
-    fn waitpid_reads_the_domain_wait_word() {
+    fn waitpid_reads_the_domain_wait() {
         assert_eq!(check_wait_step(wait_step), Ok(()));
-        // Canary: every negative word read as "not yet" polls forever on a
+        // Canary: every refusal read as "not yet" polls forever on a
         // pid that is nobody's child.
-        fn polls_on_everything(word: isize, nohang: bool) -> WaitStep {
-            match word {
-                w if w < 0 && nohang => WaitStep::NotYet,
-                w if w < 0 => WaitStep::Again,
-                w => WaitStep::Reaped(w as u32),
+        fn polls_on_everything(reaped: Result<u32, Status>, nohang: bool) -> WaitStep {
+            match reaped {
+                Ok(task) => WaitStep::Reaped(task),
+                Err(_) if nohang => WaitStep::NotYet,
+                Err(_) => WaitStep::Again,
             }
         }
         assert!(check_wait_step(polls_on_everything).is_err());
+    }
+
+    /// The pid a child gives itself is the one its parent got from the spawn and gets from a wait for any child: positive,
+    /// and another for each slot. A child nobody here spawned keeps its task id.
+    #[test]
+    fn pid_labels_both_sides() {
+        use super::pure::{pid_of, reaped_pid, Child};
+        let label = 3u64 << 32 | 0x9000_0041;
+        assert_eq!(pid_of(label), 0x1000_0041);
+        assert_ne!(pid_of(label + 1), pid_of(label));
+        assert_eq!(pid_of(0x8000_0000), i32::MAX);
+        let kids = [Child { pid: 7, task: 40, handle: 1 }, Child { pid: pid_of(label), task: 41, handle: 2 }];
+        assert_eq!((reaped_pid(&kids, 41), reaped_pid(&kids, 40), reaped_pid(&kids, 99)), (pid_of(label), 7, 99));
     }
 
     #[test]
@@ -286,6 +298,7 @@ mod tests {
         assert!(cstr_blob([&s[..], &s[..]].into_iter(), 16, 1024).is_ok());
         let t = alloc::vec![b'x'; 512];
         assert_eq!(cstr_blob([&t[..], &s[..]].into_iter(), 16, 1024), Err(TooBig));
+        assert_eq!(cstr_blob([&b"a\0b"[..]].into_iter(), 16, 1024), Err(TooBig));
     }
 
     #[test]
@@ -298,38 +311,43 @@ mod tests {
         assert_eq!(futex_timeout(u64::MAX, 0), Some(u64::MAX));
     }
 
-    /// Every native status has the errno the Linux personality gives it. One translation, kept in two crates because relibc cannot depend on the personality's.
+    /// Both compatibility boundaries translate every native status identically.
     #[test]
-    fn the_errno_of_every_status_is_the_linux_personalitys() {
-        use azos_abi::error::Status;
-        assert_eq!(STATUS_ERRNO.len(), azos_linux_abi::STATUS_ERRNO.len());
-        for (i, s) in Status::ALL.into_iter().enumerate() {
-            assert_eq!(STATUS_ERRNO[i].0, s);
-            assert_eq!(STATUS_ERRNO[i].1 as i64, azos_linux_abi::errno_of_status(s), "{s:?}");
-            assert_eq!(errno_of_native(s.to_syscall_ret() as isize) as i64, azos_linux_abi::errno_of_status(s));
+    fn errno_views_agree() {
+        use azos_linux_abi::{errno, errno_from_native};
+        for s in Status::ALL {
+            assert_eq!(i64::from(errno_of(s)), -errno_from_native(s.to_syscall_ret(), errno::EPERM), "{s:?}");
         }
-        // The bare -1 (`Refused`): EPERM here, and EPERM from the personality's
-        // read and write, which name it as their generic errno.
-        assert_eq!(errno_of_native(-1), 1);
-        assert_eq!(azos_linux_abi::errno_from_native(-1, 1), -(errno_of_native(-1) as i64));
+        assert_eq!(errno_of(Status::Refused), 1);
     }
 
-    /// A word that names no native status is `EIO`, not the errno of that same number.
+    /// Every native status takes the errno of the personality's table, which relibc no longer copies.
     #[test]
-    fn an_unmapped_native_word_is_eio() {
-        use azos_abi::error::Status;
-        for w in (Status::LAST as isize + 1..=Status::RESERVED_MAX as isize).chain([65_535, isize::MAX]) {
-            assert_eq!(errno_of_native(-w), 5, "-{w}");
+    fn errno_is_the_status_table() {
+        for (s, errno) in azos_linux_abi::STATUS_ERRNO {
+            assert_eq!(i64::from(errno_of(s)), errno, "{s:?}");
+        }
+        assert_eq!(azos_linux_abi::STATUS_ERRNO.len(), Status::ALL.len());
+    }
+
+    /// A call's error whose number names no status is `EIO`, not the errno of that same number.
+    /// **Canary.** Answer `Refused` for it in `From` (`azos_abi::call_error`): `EPERM`.
+    #[test]
+    fn unknown_status_is_eio() {
+        use azos_abi::call_error::{FsError, IoError};
+        use azos_linux_abi::{errno, errno_from_native};
+        for w in (Status::LAST as isize + 1..=Status::RESERVED_MAX as isize).chain([65_535, isize::MAX]).map(|w| -w).chain([isize::MIN]) {
+            assert_eq!(errno_of(IoError::from_word(w).into()), 5, "{w}");
+            assert_eq!(i64::from(errno_of(FsError::from_word(w).into())), -errno_from_native(w as i64, errno::EPERM), "{w}");
         }
     }
 
     /// A read at the end of a stream is a clean end (0), as the personality's.
     #[test]
     fn a_read_at_the_end_of_a_stream_is_a_clean_end() {
-        use azos_abi::error::Status;
-        assert_eq!(read_of_native(Status::Eof.to_syscall_ret() as isize), Ok(0));
-        assert_eq!(read_of_native(5), Ok(5));
-        assert_eq!(read_of_native(Status::Io.to_syscall_ret() as isize), Err(5));
+        assert_eq!(read_count(Err(Status::Eof)), Ok(0));
+        assert_eq!(read_count(Ok(5)), Ok(5));
+        assert_eq!(read_count(Err(Status::Io)), Err(5));
         assert_eq!(azos_linux_abi::read_from_native(Status::Eof.to_syscall_ret(), 5), 0);
     }
 }
@@ -341,9 +359,21 @@ mod child_roles {
     use crate::pure::{child_fd, ChildFd, CHILD_FDS};
     use azos_abi::ushell::Role;
 
+    #[test]
+    fn child_moves_count_the_directory_and_console() {
+        use azos_abi::{error::Status, ushell::Move};
+        let mut moves = crate::pure::ChildMoves::new();
+        moves.push(Move::handle(Role::Dir, 1)).unwrap();
+        for fd in 1..azos_limits::SPAWN_MOVES_MAX {
+            moves.push(Move::handle(azos_linux_abi::startup::role_of(fd).unwrap(), 1)).unwrap();
+        }
+        assert_eq!(moves.push(Move::console()), Err(Status::TableFull));
+        assert_eq!(moves.as_slice().len(), azos_limits::SPAWN_MOVES_MAX);
+    }
+
     /// **Canary.** Mapping descriptor 0 with the console to `Console` instead of `ConsoleIn` hands a reading child only the write streams, and the first assertion goes red.
     #[test]
-    fn descriptors_become_roles_and_the_console_becomes_a_lend_or_a_flag() {
+    fn descriptors_map_to_startup_roles() {
         assert_eq!(child_fd(0, true), Some(ChildFd::ConsoleIn));
         assert_eq!(child_fd(1, true), Some(ChildFd::Console));
         assert_eq!(child_fd(2, true), Some(ChildFd::Console));
@@ -352,11 +382,11 @@ mod child_roles {
         assert_eq!(child_fd(1, false), Some(ChildFd::Role(Role::Out)));
         assert_eq!(child_fd(2, false), Some(ChildFd::Role(Role::Log)));
         assert_eq!(child_fd(3, false), Some(ChildFd::Role(Role::Grant(0))));
-        assert_eq!(child_fd(CHILD_FDS - 1, false), Some(ChildFd::Role(Role::Grant(7))));
+        assert_eq!(child_fd(CHILD_FDS - 1, false), Some(ChildFd::Role(Role::Grant(azos_abi::ushell::ROLE_GRANTS - 1))));
         assert_eq!(child_fd(CHILD_FDS, false), None, "past the last grant nothing is handed over");
         for fd in 0..CHILD_FDS {
             let Some(ChildFd::Role(r)) = child_fd(fd, false) else { panic!("fd {fd}") };
-            assert_eq!(r.linux_fd(), Some(fd), "the runtime numbers it back");
+            assert_eq!(azos_linux_abi::startup::fd_of(r), Some(fd), "the runtime numbers it back");
         }
     }
 }
@@ -452,6 +482,54 @@ mod getrandom_tests {
                     Err(EINVAL as i32),
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod access_tests {
+    use super::pure::{access_granted, access_rights};
+    use azos_abi::cap::CapPerms;
+    use azos_linux_abi::errno::{EACCES, EINVAL};
+
+    type Access = fn(i32, CapPerms) -> Result<(), i32>;
+
+    fn shipped(mode: i32, rights: CapPerms) -> Result<(), i32> {
+        access_granted(access_rights(mode)?, rights)
+    }
+
+    /// Every mode of `access` against every pair of rights a node reports.
+    fn check(access: Access) -> bool {
+        let (none, r, w, rw) = (CapPerms::NONE, CapPerms::READ, CapPerms::WRITE, CapPerms::RW);
+        // The rights that satisfy modes 0..=7 (R_OK 4, W_OK 2, X_OK 1).
+        let enough: [&[CapPerms]; 8] = [
+            &[none, r, w, rw], &[r, rw], &[w, rw], &[rw], &[r, rw], &[r, rw], &[rw], &[rw],
+        ];
+        let modes = (0..8).all(|mode| {
+            [none, r, w, rw].iter().all(|&rights| {
+                let want = if enough[mode as usize].contains(&rights) { Ok(()) } else { Err(EACCES as i32) };
+                access(mode, rights) == want
+            })
+        });
+        let unknown = [8, 1 << 30, -1].iter().all(|&mode| access(mode, rw) == Err(EINVAL as i32));
+        modes && unknown
+    }
+
+    #[test]
+    fn access_asks_the_nodes_rights() {
+        assert!(check(shipped));
+    }
+
+    /// Existence alone, writing forgotten, and unknown bits let through.
+    #[test]
+    fn wrong_access_answers_are_caught() {
+        let wrong: [Access; 3] = [
+            |_, _| Ok(()),
+            |mode, rights| shipped(mode & !2, rights),
+            |mode, rights| shipped(mode & 7, rights),
+        ];
+        for (i, access) in wrong.into_iter().enumerate() {
+            assert!(!check(access), "wrong implementation {i} passed");
         }
     }
 }

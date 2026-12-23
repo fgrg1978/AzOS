@@ -63,9 +63,20 @@ type Host = RtcChipHost<Chip, Shared>;
 
 static HOST: Host = RtcChipHost::new(Shared(sys::Lock::new(None)));
 
+fn log_line(parts: &[&[u8]]) {
+    let mut line = [0u8; 128];
+    let prefix = b"[rtcdrv] ";
+    line[..prefix.len()].copy_from_slice(prefix);
+    let mut n = prefix.len();
+    for part in parts {
+        line[n..n + part.len()].copy_from_slice(part);
+        n += part.len();
+    }
+    sys::println(&line[..n]);
+}
+
 fn fail(why: &[u8]) -> ! {
-    sys::print(b"[rtcdrv] FAIL: ");
-    sys::println(why);
+    log_line(&[b"FAIL: ", why]);
     sys::exit(1);
 }
 
@@ -95,16 +106,13 @@ fn open_chip() -> Option<Chip> {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     let Some(chip) = open_chip() else { fail(b"no RTC window the row grants answers as a chip") };
-    let name = chip.name().as_bytes();
+    let name = chip.name();
     *HOST.lock().0.lock() = Some(chip);
     if HOST.bind(None, &PlaceSpec::DEFAULT).is_err() {
         fail(b"the host refused its row");
     }
-    sys::print(b"[rtcdrv] ");
-    sys::print(name);
-    sys::println(b": serving the RtcChip interface on endpoint.rtc");
-    sys::print(b"[rtcdrv] ");
-    sys::println(&SOURCE_MARKER);
+    log_line(&[name.as_bytes(), b": serving the RtcChip interface on endpoint.rtc"]);
+    log_line(&[&SOURCE_MARKER]);
     serve(&HOST, || {}, || {})
 }
 

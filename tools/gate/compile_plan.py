@@ -6,6 +6,7 @@
   compile_plan.py [--base REV] [--files PATH...] [--explain]   one line per unit of work:
       cell <isa> <preset>     `make ARCH=<isa> CHECK_PRESET=<preset> check` (the kernel, no codegen)
       host <tests/host/dir>   `cargo check --tests` of the host suite
+      user <isa>              tools/build/userspace_check.sh: every ring-3 program the Makefile builds, type-checked
   compile_plan.py --self-test
 
 The diff is the working tree against REV (default HEAD), as in rows_for_diff.py,
@@ -29,6 +30,9 @@ toolchain pin). Then:
     virtio-input and -sound, PS/2, the SBSA and BCM2835 watchdogs, the Raspberry
     Pi firmware).
 A diff outside the kernel's closure (userspace/, tests/, tools/, docs) plans no cell.
+
+Ring-3 programs. A path in the closure of a program under userspace/ or sdk/, or in the Makefile or their build tools, plans `user`
+for the ISA it names, or aarch64 when it names none.
 """
 import os
 import re
@@ -44,6 +48,7 @@ ROOT = gate_rows.ROOT
 ISAS = {"riscv64": "riscv64", "aarch64": "aarch64", "x86_64": "x86_64"}
 BUILD_WIDE = ["Cargo.toml", "Cargo.lock", "Kconfig", "config/**", "*/Kconfig*", ".cargo/**", "rust-toolchain.toml",
               "kernel/Cargo.toml", "kernel/build.rs", "kernel/linker-common.ld", "tools/build/kconfig_to_cargo.py", "tools/build/limits_split.py"]
+USER_WIDE = ["userspace/**", "sdk/**", "Makefile", "tools/build/userspace_*", "tools/build/sdk_*"]
 ROBOT_RE = re.compile(r"use[-_]robot|domains/robot")
 MICROVM_RE = re.compile(r'microvm|boot[-_]slots|pkg[-_]boot[-_]apply|'
                         r'feature = "(tpm|usb-host|personality-linux|virtio-input|virtio-snd|ps2|wdt-sbsa|wdt-bcm2835-pm|rpi-firmware)"')
@@ -66,6 +71,27 @@ def in_kernel(path, closure):
     if c and c in closure:
         return True
     return path in {x[5:] for x in closure if x.startswith("file:")} or rows_for_diff.match(path, BUILD_WIDE)
+
+
+def user_closure():
+    """The crates of every ring-3 program (userspace/, sdk/) and what they depend on."""
+    out = set()
+    for c in gate_rows.repo_files()[3]:
+        if c.startswith(("userspace/", "sdk/")):
+            out |= gate_rows.crate_closure(c)
+    return out
+
+
+def user_plan(paths, closure=None):
+    """The ISAs `userspace_check.sh` runs for: the changed paths a ring-3 program is built from."""
+    closure = user_closure() if closure is None else closure
+    isas = set()
+    for p in paths:
+        c = gate_rows.owning_crate(p)
+        if (c and c in closure) or p in {x[5:] for x in closure if x.startswith("file:")} \
+                or rows_for_diff.match(p, USER_WIDE) or rows_for_diff.match(p, BUILD_WIDE):
+            isas.add(isa_of(p) or "aarch64")
+    return [i for i in ("riscv64", "aarch64", "x86_64") if i in isas]
 
 
 def _text(path, text):
@@ -140,6 +166,18 @@ def self_test():
     t(["crates/core/ipc/src/slots.rs"], [(i, p) for p in ("generic", "microvm") for i in ISAS], "a microvm-off feature: both presets")
     t(["crates/core/ipc/src/ps.rs"], [(i, p) for p in ("generic", "microvm") for i in ISAS], "a driver microvm turns off: both presets")
     t(["arch/riscv/a.rs", "arch/aarch64/b.rs"], [("riscv64", "generic"), ("aarch64", "generic")], "union of two ISAs")
+    uclo = {"userspace/services/a", "crates/core/libsys", "file:crates/core/libsys/inc.rs"}
+    for paths, want, what in [
+            (["userspace/services/a/src/main.rs"], ["aarch64"], "a program: aarch64"),
+            (["crates/core/libsys/src/dev.rs"], ["aarch64"], "a crate a program links"),
+            (["crates/core/libsys/inc.rs"], ["aarch64"], "a file a program includes"),
+            (["mk/userspace.mk"], ["aarch64"], "the build rules"),
+            (["userspace/services/a/src/x86_64/entry.rs"], ["x86_64"], "a path that names its ISA"),
+            (["Cargo.lock"], ["aarch64"], "build-wide"),
+            (["docs/x.md", "tests/host/x/src/lib.rs"], [], "nothing a program is built from")]:
+        got = user_plan(paths, uclo)
+        if got != want:
+            bad.append("user %s: %r != %r" % (what, got, want))
     for b in bad:
         print("compile_plan self-test: FAIL " + b)
     if not bad:
@@ -161,6 +199,8 @@ def main(argv):
     cells, suites, why = plan(paths)
     for c in cells:
         print("cell %s %s" % c)
+    for i in user_plan(paths):
+        print("user " + i)
     for s in suites:
         print("host " + s)
     if "--explain" in argv:

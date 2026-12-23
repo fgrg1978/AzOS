@@ -99,6 +99,8 @@ pub fn vfs_mount(path: &[u8], fs_type: u32) -> Result<(), ()> {
 /// Register a mount served by `fs`.
 pub fn vfs_mount_fs(path: &[u8], fs: &'static dyn FileSystem) -> Result<(), ()> {
     let fs_type = fs.fs_type();
+    // A write-back that ended after an earlier unmount is not this mount's failure.
+    let _ = cache::wb_take_failed(fs);
     vfs_mount_inner(path, fs_type, Some(fs))
 }
 
@@ -148,11 +150,12 @@ impl FileSystem for GoneFs {
     fn sync(&self) -> Result<(), FsErr> { Err(FsErr::Io) }
     fn key_for(&self, _name: &[u8]) -> Option<InodeKey> { None }
     fn stat(&self, _key: &InodeKey) -> Result<FileStat, FsErr> { Err(FsErr::NotFound) }
-    fn read_all(&self, _key: &InodeKey, _st: &FileStat, _dst: &mut [u8]) -> Result<usize, FsErr> { Ok(0) }
+    fn read_all(&self, _key: &InodeKey, _st: &FileStat, _dst: &mut [u8]) -> Result<usize, FsErr> { Err(FsErr::Io) }
     fn write_all(&self, _key: &InodeKey, _src: &[u8]) -> Result<(), FsErr> { Err(FsErr::Io) }
     fn unlink(&self, _key: &InodeKey) -> Result<(), FsErr> { Err(FsErr::Io) }
-    fn read_at(&self, _key: &InodeKey, _offset: u64, _dst: &mut [u8]) -> Result<usize, FsErr> { Ok(0) }
+    fn read_at(&self, _key: &InodeKey, _offset: u64, _dst: &mut [u8]) -> Result<usize, FsErr> { Err(FsErr::Io) }
     fn write_at(&self, _key: &InodeKey, _offset: u64, _src: &[u8]) -> Result<usize, FsErr> { Err(FsErr::Io) }
+    fn write_inside(&self, _key: &InodeKey, _offset: u64, _src: &[u8]) -> Result<usize, FsErr> { Err(FsErr::Io) }
 }
 
 pub(super) fn is_gone(b: &dyn FileSystem) -> bool {
@@ -178,6 +181,7 @@ pub fn vfs_unmount(path: &[u8], writeback: bool) -> Result<(), ()> {
     };
     let r = if writeback { page_cache_flush_fs(backend).map_err(|_| ()) } else { Ok(()) };
     page_cache_drop(backend, None, 0);
+    let _ = cache::wb_take_failed(backend);
     r
 }
 
@@ -336,22 +340,13 @@ fn mount_end(path: &[u8], mp: &[u8]) -> Option<usize> {
 }
 
 /// Open `path` as a proxy inode with the file loaded in. Freed on the last close.
-pub(super) fn try_backend_open(path: &[u8], floor: usize) -> u32 {
-    let (backend, sub) = match backend_for_path(path) {
-        Some(v) => v,
-        None    => return NO_IDX,
-    };
-
-    let key = match backend.key_for_beneath(sub, floor) {
-        Some(k) => k,
-        None    => return NO_IDX,
-    };
+pub(super) fn try_backend_open(path: &[u8], floor: usize) -> Result<u32, FsErr> {
+    let (backend, sub) = backend_for_path(path).ok_or(FsErr::NotFound)?;
+    let key = backend.key_for_beneath(sub, floor).ok_or(FsErr::NotFound)?;
 
     let t_stat = crate::census::now();
-    let st = match backend.stat(&key) {
-        Ok(s) => s,
-        Err(_) => return NO_IDX,
-    };
+    let st = backend.stat(&key)?;
+    if st.is_dir && !cfg!(feature = "dir-opens-as-file-canary") { return Err(FsErr::IsDir); }
     let t_alloc = crate::census::now();
     crate::census::add(crate::census::STAT, t_stat, t_alloc);
     let file_size = st.size;
@@ -359,7 +354,7 @@ pub(super) fn try_backend_open(path: &[u8], floor: usize) -> u32 {
     // The size comes from the directory entry. On FAT32 that entry is attacker-writable and reaches `alloc_raw` with nothing between.
     // The cap bounds this allocation, not the file. A larger file is not loaded through the proxy.
     if file_size > MAX_FAT32_PROXY_BYTES as u64 {
-        return NO_IDX;
+        return Err(FsErr::Unsupported);
     }
     let file_size = file_size as u32;
 
@@ -368,32 +363,27 @@ pub(super) fn try_backend_open(path: &[u8], floor: usize) -> u32 {
         fs: Some(backend), dirty: false, key, streaming: false, size: 0,
         ro_stream: false, handle: 0,
     });
-    if inode_idx == NO_IDX { return NO_IDX; }
+    if inode_idx == NO_IDX { return Err(FsErr::TableFull); }
 
     if file_size > 0 {
         if inode_resize(inode_idx, file_size).is_err() {
             inode_free(inode_idx);
-            return NO_IDX;
+            return Err(FsErr::NoMemory);
         }
         let data_ptr = FS.lock().inodes[inode_idx as usize].data;
         // Safety: inode_resize guarantees data != null and capacity >= file_size.
         let buf = unsafe { core::slice::from_raw_parts_mut(data_ptr, file_size as usize) };
         let t_fill = crate::census::now();
         crate::census::add(crate::census::ALLOC, t_alloc, t_fill);
-        let _ = backend.read_all(&key, &st, buf);
+        let filled = backend.read_all(&key, &st, buf);
         crate::census::add(crate::census::FILL, t_fill, crate::census::now());
-    }
-    inode_idx
-}
-
-/// Whether a backend already holds `path`. One stat, no allocation, so a failed proxy load is not mistaken for a missing file.
-pub(super) fn backend_file_exists(path: &[u8], floor: usize) -> bool {
-    match backend_for_path(path) {
-        Some((backend, sub)) => {
-            backend.key_for_beneath(sub, floor).is_some_and(|k| backend.stat(&k).is_ok())
+        // Bytes that could not be read are not zeros: a close would write them over the file.
+        if let Err(e) = filled.and_then(|n| if n == file_size as usize { Ok(()) } else { Err(FsErr::Io) }) {
+            inode_free(inode_idx);
+            return Err(e);
         }
-        None => false,
     }
+    Ok(inode_idx)
 }
 
 /// Size of `path`, or `None` if it is missing or under no mount. One stat, no proxy load.
@@ -403,58 +393,62 @@ pub fn vfs_file_size(path: &[u8]) -> Option<u64> {
     backend.stat(&key).ok().map(|st| st.size)
 }
 
-/// Empty proxy inode for a file a mounted backend can name. `None` otherwise.
-pub(super) fn try_backend_create(path: &[u8], floor: usize) -> Option<u32> {
-    let (backend, sub) = backend_for_path(path)?;
-    let key = backend.key_for_beneath(sub, floor)?;
+/// Empty proxy inode for a file a mounted backend can name.
+pub(super) fn try_backend_create(path: &[u8], floor: usize) -> Result<u32, FsErr> {
+    let (backend, sub) = backend_for_path(path).ok_or(FsErr::NotFound)?;
+    let key = backend.key_for_beneath(sub, floor).ok_or(FsErr::Invalid)?;
 
     let inode_idx = inode_alloc(InodeBacking {
         fs: Some(backend), dirty: false, key, streaming: false, size: 0,
         ro_stream: false, handle: 0,
     });
-    if inode_idx == NO_IDX { return None; }
-    Some(inode_idx)
+    if inode_idx == NO_IDX { return Err(FsErr::TableFull); }
+    Ok(inode_idx)
 }
 
 /// Open on a [`FileSystem::streaming`] backend. The inode holds no data. Reads and writes hit the backend at the descriptor's offset.
-/// `None` when the backend does not stream. `Some(NO_IDX)` when the open failed.
+/// `None` when the backend does not stream.
 pub(super) fn try_backend_stream_open_at(
     (backend, sub): (&'static dyn FileSystem, &[u8]),
     flags: u32,
     floor: usize,
-) -> Option<u32> {
+) -> Option<Result<u32, FsErr>> {
     let writes = flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND) != 0;
     if !backend.streaming() || (!writes && backend.ro_handles()) {
         return try_backend_ro_stream_open(backend, sub, flags, floor);
     }
-    let mut key = match backend.key_for_beneath(sub, floor) {
-        Some(k) => k,
-        None => return Some(NO_IDX),
-    };
-    let size = match backend.stat(&key).ok() {
-        Some(st) if st.is_dir && !cfg!(feature = "dir-opens-as-file-canary") => return Some(NO_IDX),
-        Some(st) => st.size,
-        None => {
-            if flags & O_CREAT == 0 { return Some(NO_IDX); }
-            if backend.create(&key).is_err() { return Some(NO_IDX); }
+    Some(stream_open(backend, sub, flags, floor))
+}
+
+fn stream_open(backend: &'static dyn FileSystem, sub: &[u8], flags: u32, floor: usize) -> Result<u32, FsErr> {
+    // A name the backend cannot hold names no file, and none can be made by it.
+    let unnamed = if flags & O_CREAT == 0 { FsErr::NotFound } else { FsErr::Invalid };
+    let named = || backend.key_for_beneath(sub, floor).ok_or(unnamed);
+    let mut key = named()?;
+    // Where an open file is known by its path, an unlink may not come between the file found or made here and the descriptor that is
+    // to hear of it. Never beside the cut's turn below: one that has a turn and waits for another stops a directory's rename.
+    let turn = if backend.handle_key(&key).is_ok_and(|k| k == key) { writers::hold(backend, &key) } else { None };
+    let size = match backend.stat(&key) {
+        Ok(st) if st.is_dir && !cfg!(feature = "dir-opens-as-file-canary") => return Err(FsErr::IsDir),
+        Ok(st) => st.size,
+        Err(e) if flags & O_CREAT == 0 => return Err(e),
+        // Only a name that is absent may be created. One that could not be read may be there.
+        Err(e) if e != FsErr::NotFound && !cfg!(feature = "create-on-stat-error-canary") => return Err(e),
+        Err(_) => {
+            backend.create(&key)?;
             // The file exists now, under the key it keeps.
-            key = match backend.key_for_beneath(sub, floor) {
-                Some(k) => k,
-                None => return Some(NO_IDX),
-            };
+            key = named()?;
             0
         }
     };
-    let key = match backend.handle_key(&key) {
-        Ok(k) => k,
-        Err(_) => return Some(NO_IDX),
-    };
+    let key = backend.handle_key(&key)?;
     let size = if flags & O_TRUNC != 0 && size != 0 {
         // Truncating the open cuts the file to zero.
-        if delete_ok(backend, DeleteOp::Truncate).is_err() { return Some(NO_IDX); }
+        delete_ok(backend, DeleteOp::Truncate)?;
+        let _cut = if turn.is_none() { writers::hold(backend, &key) } else { None };
         // Those bytes are not the file. Their dirty pages must not be written back over what is written next.
         page_cache_drop(backend, Some(&key), 0);
-        if backend.truncate(&key, 0).is_err() { return Some(NO_IDX); }
+        backend.truncate(&key, 0)?;
         0
     } else {
         size
@@ -462,13 +456,14 @@ pub(super) fn try_backend_stream_open_at(
     let idx = inode_alloc(InodeBacking {
         fs: Some(backend), dirty: false, key, streaming: true, size, ro_stream: false, handle: 0,
     });
-    if idx != NO_IDX { backend.opened(&key); }
-    Some(idx)
+    if idx == NO_IDX { return Err(FsErr::TableFull); }
+    backend.opened(&key);
+    Ok(idx)
 }
 
 /// Read-only open on a [`FileSystem::stream_reads`] backend. The inode holds no bytes, so a short read does not load the file.
 /// `None` for a flag that may write, a directory, or a name the backend does not have.
-fn try_backend_ro_stream_open(backend: &'static dyn FileSystem, sub: &[u8], flags: u32, floor: usize) -> Option<u32> {
+fn try_backend_ro_stream_open(backend: &'static dyn FileSystem, sub: &[u8], flags: u32, floor: usize) -> Option<Result<u32, FsErr>> {
     if cfg!(feature = "ro-stream-off-canary") { return None; }
     if flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND) != 0 || !backend.stream_reads() {
         return None;
@@ -487,5 +482,5 @@ fn try_backend_ro_stream_open(backend: &'static dyn FileSystem, sub: &[u8], flag
     };
     let inode_idx = inode_alloc(backing);
     crate::census::add(crate::census::INODE, t_inode, crate::census::now());
-    Some(inode_idx)
+    Some(if inode_idx == NO_IDX { Err(FsErr::TableFull) } else { Ok(inode_idx) })
 }

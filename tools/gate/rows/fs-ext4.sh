@@ -11,8 +11,9 @@ host_job host_canary_row "ext4: a short read as success canary" ext4-tests short
 
 # gate-slot: host_cfg_row 270
 gate_rows_ext4_a_link_out_of_the_caller_s_directory_canary() {
-host_job host_canary_row "ext4: a link out of the caller's directory canary" ext4-tests escape-canary a_link_out_of_the_callers_directory_is_refused
-host_job host_canary_row "ext4: stat, listing and statfs out of the caller's directory canary" ext4-tests escape-canary stat_listing_and_statfs_refuse_a_link_out_of_the_callers_directory
+host_job host_canary_row "ext4: a link out of the caller's directory canary" ext4-tests escape-canary link_escape_resolves_at_floor
+host_job host_canary_row "ext4: stat, listing and statfs out of the caller's directory canary" ext4-tests escape-canary stat_statfs_resolve_at_floor
+host_job host_canary_row "ext4: a link resolves at the floor in the library canary" ext4-tests escape-canary symlinks_resolve_at_the_floor --test=read
 } # gate rows
 
 # gate-slot: host_cfg_row 290

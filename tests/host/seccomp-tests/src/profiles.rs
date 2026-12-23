@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 use crate::{filter::SYSCALL_FILTER_MAX, row};
 use crate::seccomp::*;
-use azos_abi::invoke::{op_class, op_kind, DOMAIN_SOCKET};
+use azos_abi::invoke::{op_class, op_kind, DOMAIN_SOCKET, NET_ACCEPT, NET_CONNECT, NET_DGRAM, NET_LISTEN};
 use azos_syscall_numbers::numbers as real;
 
 /// A profile that cannot copy its address space (`SYS_FOREIGN_FORK`).
@@ -17,7 +17,7 @@ fn assert_no_process_ops(f: &crate::task::SyscallFilter, who: &str) {
 /// **real** number from `crates/core/syscall/src/numbers.rs`.
 fn common() -> Vec<u16> {
     vec![
-        real::SYS_EXIT, real::SYS_GETPID, real::SYS_YIELD, real::SYS_SLEEP_UNTIL,
+        real::SYS_EXIT, real::SYS_YIELD, real::SYS_SLEEP_UNTIL,
         real::SYS_INVOKE,
     ].into_iter().map(|n| n as u16).collect()
 }
@@ -50,8 +50,7 @@ fn no_role_profile_grants_a_cap_typed_syscall() {
 /// for the image, which only QEMU topologies grant it). No role profile
 /// lists any of the three.
 ///
-/// A Linux image's row lists 609 and 611 too (`LXHELLO.ELF`, and
-/// the third-party BusyBox row), because seccomp runs after translation
+/// A Linux image's row lists 609 and 611 too (`LXHELLO.ELF`), because seccomp runs after translation
 /// and its `read` and `kill` reach them. A Linux task cannot issue a
 /// native number itself: its 609 is a `read` of a console the shell LENT
 /// it (the kernel's lend is the authority), its 611 a `kill` of its own
@@ -66,6 +65,8 @@ fn no_role_profile_grants_a_cap_typed_syscall() {
 /// `ABICHILD.ELF` lists 611 too, for the orphan tests: the adopter of an
 /// orphan (a subreaper) asks it to stop once it has listed it, which ends
 /// the orphan's futex wait (a request, not a kill; the same ancestry check).
+///
+/// `STRESS.ELF` starts and stops copies of itself: its row lists both.
 ///
 /// Console input (the console handle's `WAIT` op) is no longer a number of
 /// its own: it is an op of `SYS_INVOKE`, whose per-image gate is the row's
@@ -85,8 +86,9 @@ fn only_the_shell_profile_lists_the_shell_calls() {
             match n {
                 // LXHELLO.ELF: the ring-3 runtime's `execve` starts the image with it
                 // (a Linux row's `execve` reaches it, still behind `Cap<Launch>` `EXEC`).
-                SYS_SPAWN_EX => &["SH.ELF", "VSBENCH.ELF", "ABICHILD.ELF", "COMPMGR.ELF", "SSHD.ELF", "LOGIND.ELF", "LXHELLO.ELF"],
-                _ => &["SH.ELF", "LXHELLO.ELF", "IPCTEST.ELF", "COMPMGR.ELF", "SSHD.ELF", "LOGIND.ELF"],
+                // SDKTEST.ELF: the std port's own test starts a child through `std::process`.
+                SYS_SPAWN_EX => &["SDKTEST.ELF", "SH.ELF", "VSBENCH.ELF", "ABICHILD.ELF", "STRESS.ELF", "COMPMGR.ELF", "SSHD.ELF", "LOGIND.ELF", "LXHELLO.ELF", "NTEST.ELF"],
+                _ => &["SDKTEST.ELF", "SH.ELF", "LXHELLO.ELF", "IPCTEST.ELF", "STRESS.ELF", "COMPMGR.ELF", "SSHD.ELF", "LOGIND.ELF", "PRESSD.ELF", "NTEST.ELF"],
             };
         let n = n as u16;
         for ip in IMAGE_PROFILES {
@@ -235,7 +237,7 @@ fn each_family_interface_is_its_tools_alone() {
             assert!(!f.is_allowed(m as u16), "{img} lists {m}");
         }
         assert_no_process_ops(&f, img);
-        assert!(!f.op_listed(op_kind(DOMAIN_SOCKET), op_class(DOMAIN_SOCKET)), "{img} lists the network");
+        assert!(!lists_network(&f), "{img} lists the network");
         assert!(!row.audit, "{img}'s row is enforcing, not audit");
     }
 }
@@ -272,7 +274,7 @@ fn only_the_linux_server_lists_the_module_calls() {
     let f = image_filter(lx);
     assert!(!f.is_allowed(nr::SYS_SPAWN_EX as u16), "LXSRV.ELF lists spawn_ex");
     assert_no_process_ops(&f, "LXSRV.ELF");
-    assert!(lx.ifaces.is_empty(), "a Linux server calls no kernel-hosted interface: its allocator keys itself from the start seed");
+    assert_eq!(lx.ifaces, &[azos_devif::key::ENTROPY], "the allocator rekeys through the entropy endpoint");
     assert!(!lx.audit, "the Linux server's row is enforcing, not audit");
 }
 
@@ -280,22 +282,33 @@ fn only_the_linux_server_lists_the_module_calls() {
 /// runs inside the Linux image's process, under that image's row. Every
 /// Linux image's row lists what it calls for a child's handle and its
 /// close (`DOMAIN_CHILD_CAP`, `SYS_CAP_CLOSE`), and the rows of the images
-/// that signal a child (`kill`: LXHELLO, BUSYBOX's ash) list `SYS_STOP`.
+/// that signal a child (`kill`: LXHELLO) list `SYS_STOP`.
 /// `LXTHR.ELF` signals only itself (`kill(getpid())`, answered in ring 3).
 ///
-/// **Canary.** Drop `SYS_STOP` from `BUSYBOX.ELF`'s row: red, naming it.
+/// **Canary.** Drop `SYS_STOP` from `LXHELLO.ELF`'s row: red, naming it.
 #[test]
 fn the_linux_images_rows_list_what_the_runtime_calls_for_a_child() {
     use azos_abi::invoke::DOMAIN_CHILD_CAP;
     use azos_abi::syscall_nr as nr;
     let (k, c) = (op_kind(DOMAIN_CHILD_CAP), op_class(DOMAIN_CHILD_CAP));
-    for img in ["LXHELLO.ELF", "BUSYBOX.ELF", "LXTHR.ELF"] {
+    for img in ["LXHELLO.ELF", "LXTHR.ELF"] {
         let f = image_filter(row(img));
         assert!(f.op_listed(k, c), "{img} lists DOMAIN_CHILD_CAP");
         assert!(f.is_allowed(nr::SYS_CAP_CLOSE as u16), "{img} lists SYS_CAP_CLOSE");
     }
-    for img in ["LXHELLO.ELF", "BUSYBOX.ELF"] {
-        assert!(image_filter(row(img)).is_allowed(nr::SYS_STOP as u16), "{img} lists SYS_STOP");
+    assert!(image_filter(row("LXHELLO.ELF")).is_allowed(nr::SYS_STOP as u16), "LXHELLO.ELF lists SYS_STOP");
+}
+
+/// Does filter `f` list any op of the network, in either form?
+fn lists_network(f: &crate::task::SyscallFilter) -> bool {
+    [DOMAIN_SOCKET, NET_CONNECT, NET_LISTEN, NET_DGRAM, NET_ACCEPT].iter().any(|&op| f.op_listed(op_kind(op), op_class(op)))
+}
+
+/// No image makes a socket without a grant of its row. Mutant `profile-lists-ambient-socket`.
+#[test]
+fn no_profile_lists_ambient_sockets() {
+    for p in IMAGE_PROFILES {
+        assert!(!image_filter(p).op_listed(op_kind(DOMAIN_SOCKET), op_class(DOMAIN_SOCKET)), "{} lists `DOMAIN_SOCKET`", p.image);
     }
 }
 
@@ -306,7 +319,7 @@ fn the_shell_profile_has_no_hardware_power_or_exec_call() {
     let sh = row("SH.ELF");
     let f = image_filter(sh);
     assert_no_process_ops(&f, "SH.ELF");
-    assert!(!f.op_listed(op_kind(DOMAIN_SOCKET), op_class(DOMAIN_SOCKET)), "SH.ELF lists the network");
+    assert!(!lists_network(&f), "SH.ELF lists the network");
     assert!(sh.ifaces.is_empty(), "the shell calls no kernel-hosted interface itself");
     assert!(!sh.audit, "the shell's row is enforcing, not audit");
 }

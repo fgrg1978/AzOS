@@ -50,6 +50,7 @@ dependencies = [
  "azos_common",
  "azos_crypto",
  "azos_limits",
+ "azos_percpu",
  "mm_test_arch",
  "syscall_test_arch",
  "syscall_test_mm",
@@ -160,6 +161,7 @@ version = "0.1.0"
 dependencies = [
  "azos_common",
  "azos_limits",
+ "azos_rings",
 ]
 
 [[package]]
@@ -454,6 +456,7 @@ dependencies = [
  "azos_decision",
  "azos_limits",
  "azos_memory_api",
+ "azos_percpu",
  "cap_test_sync",
  "syscall_test_arch",
 ]

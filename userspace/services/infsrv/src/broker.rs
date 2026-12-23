@@ -1,20 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
-use crate::config::{CONTEXTS, ENERGY_QUOTA_UJ, ENERGY_WINDOW_NS, JOURNAL_ENTRIES, MODELS, WORK_BYTES};
+use crate::config::{CONTEXTS, CONTEXT_IDLE_NS, ENERGY_QUOTA_UJ, ENERGY_WINDOW_NS, JOURNAL_ENTRIES, MODELS, WORK_BYTES};
 use crate::load::{Model, Slot};
-use azos_decision::{ProvenanceRecord, Rule, Verdict as Decision};
+use azos_decision::numbers::{accel_admission, Accel, AccelWhy};
+use azos_decision::{ProvenanceRecord, Verdict as Decision};
 use azos_decisions::{Filter, Source};
 use azos_devif::outcome::{BUSY, REFUSED, UNSUPPORTED};
 use azos_ml::bundle::Variant;
 
 pub mod reason {
-    pub const ADMITTED: u32 = 0;
-    pub const NO_BACKEND: u32 = 1;
-    pub const NO_MEMORY: u32 = 2;
-    pub const DEADLINE: u32 = 3;
-    pub const ENERGY: u32 = 4;
-    pub const CONTEXTS: u32 = 5;
+    use azos_decision::numbers::AccelWhy;
+    pub const ADMITTED: AccelWhy = AccelWhy::Admitted;
+    pub const NO_BACKEND: AccelWhy = AccelWhy::NoBackend;
+    pub const NO_MEMORY: AccelWhy = AccelWhy::DeviceMemory;
+    pub const DEADLINE: AccelWhy = AccelWhy::Deadline;
+    pub const ENERGY: AccelWhy = AccelWhy::Energy;
+    pub const CONTEXTS: AccelWhy = AccelWhy::NoContext;
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -22,11 +24,18 @@ pub struct Limits {
     pub work_bytes: u32,
     pub quota_uj: u64,
     pub window_ns: u64,
+    /// How long a context is kept for a client that makes no call.
+    pub idle_ns: u64,
 }
 
 impl Limits {
     pub const fn from_config() -> Limits {
-        Limits { work_bytes: WORK_BYTES, quota_uj: ENERGY_QUOTA_UJ, window_ns: ENERGY_WINDOW_NS }
+        Limits { work_bytes: WORK_BYTES, quota_uj: ENERGY_QUOTA_UJ, window_ns: ENERGY_WINDOW_NS, idle_ns: CONTEXT_IDLE_NS }
+    }
+
+    /// Never less than a counted energy window, so a flood of new badges resets no account.
+    const fn hold_ns(&self) -> u64 {
+        if self.quota_uj != 0 && self.window_ns > self.idle_ns { self.window_ns } else { self.idle_ns }
     }
 }
 
@@ -116,25 +125,58 @@ struct Account {
     live: bool,
     used_uj: u64,
     window_start_ns: u64,
+    held_until_ns: u64,
 }
 
 struct Ledger {
     acct: [Account; CONTEXTS],
+    /// The slot last taken from a lapsed account, until [`Broker::take_reused`] reads it.
+    reused: Option<usize>,
 }
 
 impl Ledger {
     const fn new() -> Ledger {
-        Ledger { acct: [Account { badge: 0, live: false, used_uj: 0, window_start_ns: 0 }; CONTEXTS] }
+        Ledger { acct: [Account { badge: 0, live: false, used_uj: 0, window_start_ns: 0, held_until_ns: 0 }; CONTEXTS], reused: None }
     }
 
-    /// `None` when every slot is some other badge. Slots are not evicted: a flood
-    /// of new badges would wipe the other accounts.
-    fn slot_of(&mut self, badge: u32) -> Option<usize> {
-        if let Some(i) = self.acct.iter().position(|a| a.live && a.badge == badge) {
-            return Some(i);
+    fn find(&self, badge: u32) -> Option<usize> {
+        self.acct.iter().position(|a| a.live && a.badge == badge)
+    }
+
+    /// The account to give a new badge: a free one, else the one that lapsed first.
+    fn vacant(&self, now_ns: u64) -> Option<usize> {
+        self.acct.iter().position(|a| !a.live).or_else(|| {
+            (0..CONTEXTS).filter(|&i| self.acct[i].held_until_ns <= now_ns).min_by_key(|&i| self.acct[i].held_until_ns)
+        })
+    }
+
+    /// `None` when every slot is another badge's and none has lapsed. No event tells the service that a client
+    /// ended, so an account no call has used for [`Limits::hold_ns`] is taken for a new badge.
+    fn slot_of(&mut self, badge: u32, now_ns: u64, lim: &Limits) -> Option<usize> {
+        let i = match self.find(badge) {
+            Some(i) => i,
+            None => {
+                let i = self.vacant(now_ns)?;
+                if self.acct[i].live {
+                    self.reused = Some(i);
+                }
+                self.acct[i] = Account { badge, live: true, used_uj: 0, window_start_ns: 0, held_until_ns: 0 };
+                i
+            }
+        };
+        self.acct[i].held_until_ns = now_ns.saturating_add(lim.hold_ns());
+        Some(i)
+    }
+
+    /// What the badge spent stays charged until its window ends: leaving and coming back is no new quota.
+    fn release(&mut self, badge: u32, lim: &Limits) -> Option<usize> {
+        let i = self.find(badge)?;
+        let a = &mut self.acct[i];
+        if a.used_uj == 0 {
+            a.live = false;
+        } else {
+            a.held_until_ns = a.window_start_ns.saturating_add(lim.window_ns);
         }
-        let i = self.acct.iter().position(|a| !a.live)?;
-        self.acct[i] = Account { badge, live: true, used_uj: 0, window_start_ns: 0 };
         Some(i)
     }
 
@@ -183,7 +225,7 @@ pub struct Admitted {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Refusal {
     pub code: u32,
-    pub reason: u32,
+    pub reason: AccelWhy,
     pub receipt: u64,
     pub ctx: Option<usize>,
     pub candidate: Option<(u32, u32)>,
@@ -237,19 +279,25 @@ impl Broker {
         self.models.iter().enumerate().find_map(|(i, m)| m.as_ref().filter(|m| m.model_ref == model_ref).map(|m| (i, m)))
     }
 
-    pub fn context(&mut self, badge: u32) -> Option<usize> {
-        self.ledger.slot_of(badge)
+    pub fn context(&mut self, badge: u32, now_ns: u64) -> Option<usize> {
+        self.ledger.slot_of(badge, now_ns, &self.lim)
     }
 
-    fn record(&mut self, verdict: Decision, r: &Request, model_ref: u64, cand: &Variant, why: u32) -> u64 {
+    /// The slot that passed to another badge since the last ask: what it held of the old one must go.
+    pub fn take_reused(&mut self) -> Option<usize> {
+        self.ledger.reused.take()
+    }
+
+    /// The client is done with its context. The slot it had, if any.
+    pub fn release(&mut self, badge: u32) -> Option<usize> {
+        self.ledger.release(badge, &self.lim)
+    }
+
+    fn record(&mut self, verdict: Decision, r: &Request, model_ref: u64, cand: &Variant, why: AccelWhy) -> u64 {
         // Free room rounds down, the need rounds up, so the figures lean toward a refusal.
         let free_kib = self.lim.work_bytes as u64 / 1024;
-        let mut rec = ProvenanceRecord::new(
-            Rule::AccelAdmission as u8,
-            verdict as u8,
-            r.badge,
-            [(cand.backend as u64) << 32 | cand.id as u64, kib(cand.mem_bytes), free_kib | (why as u64) << 32],
-        );
+        let accel = Accel::Bundle { backend: cand.backend, variant: cand.id };
+        let mut rec = accel_admission(verdict, r.badge, accel, kib(cand.mem_bytes), free_kib, why);
         rec.image_hash_prefix = model_ref;
         rec.clock_ns = r.now_ns;
         self.journal.push(rec)
@@ -258,7 +306,7 @@ impl Broker {
     pub fn admit(&mut self, r: &Request) -> Result<Admitted, Option<Refusal>> {
         let Some((mi, model)) = self.find(r.model_ref) else { return Err(None) };
         let model = *model;
-        let Some(ctx) = self.ledger.slot_of(r.badge) else {
+        let Some(ctx) = self.ledger.slot_of(r.badge, r.now_ns, &self.lim) else {
             let cand = model.variants()[0].v;
             let receipt = self.record(Decision::Refuse, r, model.model_ref, &cand, reason::CONTEXTS);
             return Err(Some(Refusal {

@@ -7,9 +7,8 @@ license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
 
 [features]
-# Canary: `^C` on a console lent to a Linux job is queued as a byte,
-# not turned into SIGINT. Never in a real build.
-console-isig-canary = []
+# Gate canary: a console program that cannot be read opens the recovery console.
+console-unread-image-canary = []
 # Gate-only: registers a `Console` that PREFIXES every write with `CANARY>`.
 # Exists because the console abstraction cannot otherwise be tested — an
 # unapplied registration falls back to the direct path and produces

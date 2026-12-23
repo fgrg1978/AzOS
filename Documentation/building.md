@@ -14,12 +14,18 @@ Source: `rust-toolchain.toml`, `.cargo/config.toml`, `Makefile`, `mk/vars.mk`,
 | Tool | Used for |
 |---|---|
 | Rust nightly with `rust-src` and `llvm-tools-preview` | Everything. `rust-toolchain.toml` pins a dated nightly, so every build uses one compiler. Kernel and ring-3 builds use `-Zbuild-std` (`.cargo/config.toml`), so no prebuilt target is needed. |
-| Python 3 with `kconfiglib` | `make config` and every `olddefconfig` step; the build tools under `tools/`. The `PYTHON` make variable names the interpreter (default: the newest on `PATH` with `kconfiglib` and `tomllib`, `mk/kernel.mk`). |
+| Python 3.11 or later with `cryptography` (the Ed25519 signing of every disk image; the gate refuses to start without it when a row builds one; version and wheel hashes in `tools/build/requirements-build.txt`, which `make fetch` installs into `$AZOS_OUT/venv/build`) | `make config` and every `olddefconfig` step; the build tools under `tools/`. The `PYTHON` make variable names the interpreter (default: the newest on `PATH` that `tools/build/python_ok.py` accepts: it has `tomllib`; `tools/build/pick_python.sh` picks it, for `mk/kernel.mk` and for `tools/gate/gate_tier.sh`). Every make recipe runs with `KCONFIG_WARN_UNDEF=y`: a Kconfig reference to an undefined symbol is a warning of `olddefconfig` and an error of `make check-presets` and the Kconfig lint. `kconfiglib` and its menu are in the tree (`third_party/kconfiglib`, digests in `third_party/MANIFEST.json`): every tool reads that copy, never an installed one. |
 | QEMU: `qemu-system-riscv64`, `qemu-system-aarch64`, `qemu-system-x86_64` | `make qemu*` targets and the QEMU scenarios of the gate. |
-| `zig`, `cbindgen` | `make relibc` and `make busybox` (C programs): `zig` is the C compiler and linker, `cbindgen` generates relibc's headers. |
+| riscv64 binutils: `riscv64-unknown-elf-as`, `riscv64-unknown-elf-objcopy` | On every host: the hand-assembled riscv64 test programs whose digests `build/image_hashes.rs` holds, which every kernel build and host suite reads; `objcopy` makes the VF2 and U-Boot kernel binaries. |
+| `mkfs.fat` (dosfstools) and mtools (`mcopy`) | Every FAT volume and disk image. Homebrew installs `mkfs.fat` in an `sbin` directory, which must be on `PATH`. |
+| `zig`, `cbindgen` | `make relibc` and `make lxthreads` (C programs): `zig` is the C compiler and linker, `cbindgen` generates relibc's headers. |
 | A Linux-targeting `clang` (`LX_CC`) | The Linux module fixtures (`LXTEST.KO`) and the static Linux test program. |
 | A container runtime | `make lx-kbuild`, which builds Linux modules with Linux's own Kbuild in a pinned container. Without one the target prints `SKIP: <reason>`. |
 | `cargo-deny` | The supply-chain check of the N0 tier, offline. |
+
+`tools/gate/ci_check.sh` looks for the tools its selected rows need before its first build and
+refuses to start (exit 2) when one is missing, naming it, the `tools/build/fetch.py` inventory
+item that provides it and the install command.
 
 The ISA targets are `riscv64imac-unknown-none-elf`, `aarch64-unknown-none-softfloat` (the
 kernel) and `x86_64-unknown-none`. Every ring-3 image, `std` or not, is built for the one
@@ -36,8 +42,8 @@ Source: `mk/fetch.mk`, `tools/build/fetch.py`, `tools/build/third_party_fetch.sh
 `third_party/MANIFEST.json`, `third_party/known_cves.tsv`.
 
 `make build` never downloads. `make fetch` is the one target that does, and it fetches
-everything the build takes from outside the checkout: the six pinned source trees
-(`busybox`, `limine`, `linux`, `lvgl` (sparse; no build consumes it yet), `relibc`, `u-boot`, through `third_party_fetch.sh`), the dated
+everything the build takes from outside the checkout: the five pinned source trees
+(`limine`, `linux`, `lvgl` (sparse; no build consumes it yet), `relibc`, `u-boot`, through `third_party_fetch.sh`), the dated
 Rust toolchain with `rust-src` and `llvm-tools-preview`, the host tools the recipes call
 (Homebrew on macOS: the exact `brew install` line is printed and run; on Linux the apt or dnf
 line is printed and not run), `cbindgen` at its pinned version, the Python packages
@@ -52,7 +58,7 @@ installed or already OK. The vendored crates are in the tree and need no network
 |---|---|
 | `make fetch` | Everything above. A tree is skipped when its `HEAD` is the pinned gitlink. |
 | `make fetch ADVISORIES=1` | Also rewrites the tracked RustSec snapshot (`third_party/advisory-db`) when it is older than its 45-day limit. Without it `make fetch` changes no tracked file; `fetch-check` shows the snapshot's age. |
-| `make fetch CONFIG=1` | Only the trees the `.config` consumes: `BUSYBOX` gives `busybox`, `RELIBC` gives `relibc`, `X86_BOOT_LIMINE` gives `limine`, `FOREIGN_DRIVERS_LX` gives `linux`. `u-boot` has no symbol (only the riscv64 netboot gate row builds it) and comes with plain `make fetch`. |
+| `make fetch CONFIG=1` | Only the trees the `.config` consumes: `RELIBC` gives `relibc`, `X86_BOOT_LIMINE` gives `limine`, `FOREIGN_DRIVERS_LX` gives `linux`. `u-boot` has no symbol (only the riscv64 netboot gate row builds it) and comes with plain `make fetch`. |
 | `make fetch COMPANION=1` | Also the optional companion peer's venv from its hashed lock files; `COMPANION_OPTIONAL=1` adds matplotlib, Pillow, scipy, opencv-python and astropy. |
 | `make fetch-check` | Read-only. For each tree: the pin, the checkout state, the newest stable upstream tag (`git ls-remote --tags`; `OFFLINE=1` skips it), the CVEs of `known_cves.tsv` and whether an update exists; the RustSec result for the lockfiles; every inventory item with its state, where it is used, its pinned version, source and checksum. |
 | `make fetch-update NAME=<tree> [VERSION=<tag>]` | Moves one pin: the `tag` in `.gitmodules`, the gitlink, `third_party/MANIFEST.json`; fetches the tree (which verifies the tag peels to the gitlink); prints what changed and what to rebuild and test. It does not commit. `relibc` is a commit pin: `VERSION` is a full commit id, default the upstream `HEAD`. |
@@ -88,7 +94,7 @@ tools/lib/out_dir.py` prints it; the `AZOS_OUT` environment variable overrides i
 | `$AZOS_OUT/target/` | The cargo target directory of the root workspace (`CARGO_TARGET_DIR`); `make check` uses `target/check-<preset>/`, one per preset, so the cells do not rebuild each other |
 | `$AZOS_OUT/tgt/user-<isa>/` | The one cargo target directory of every ring-3 image of that ISA (`user-aarch64` carries the granule suffix, `-16k`, `-64k`): `core`, `alloc` and the shared crates are built once per ISA and profile, and each ELF is at `<triple>/release/<bin>` |
 | `$AZOS_OUT/tgt/<dir>/` | The cargo target directory of the standalone crate at `<dir>` (every suite under `tests/host/`) |
-| `$AZOS_OUT/sel-<name>/` | The output roots of the size-budget kernels (`sel-size`, `sel-size-microvm`, `sel-native`): their ring-3 images, SDK and image tables come from another configuration than the gate's, and kept apart they never rewrite the shared ones |
+| `$AZOS_OUT/sel-<name>/` | The output roots of the size-budget kernels (`sel-size`, `sel-size-microvm`, `sel-native`, `sel-control`): their ring-3 images, SDK and image tables come from another configuration than the gate's, and kept apart they never rewrite the shared ones |
 
 Rust sources `include!` generated tables from `$AZOS_OUT/build`, so `AZOS_OUT` is exported
 to every command. To run a bare `cargo` command, export `AZOS_OUT` and point
@@ -105,6 +111,21 @@ one (cargo decides freshness by comparing mtimes). `AZOS_SHARED_TARGET=<dir>` mo
 `AZOS_SHARED_TARGET=0` turns it off. The tag changes the code, so only the validate profile
 uses it: release builds, images, ring-3 ELFs and the release-profile `make check` keep their
 target directories under `$AZOS_OUT`. Two cargo runs on the same cell wait for its file lock.
+A type-check builds no userspace image. `make check` makes a missing image table from the ELFs that exist, and a missing
+program takes a one-page stand-in for its memory budget (`AZOS_TYPECHECK=1`, set only on the cargo command of the
+type-checks). A present image that does not fit still fails the check. A bare-metal or emitter crate type-checked
+with stand-ins names a static library that does not exist, so no build links it, and every `make` target refuses
+`AZOS_TYPECHECK` in the environment. A table written before image layouts existed is treated the same way. A host test
+build never becomes an image and stands in for a program the host table lacks; a real budget test reads `built_layout`.
+
+The ring-3 programs are type-checked apart from any configuration: `tools/build/userspace_check.sh <isa>...`
+(after the image table in `make host-image-table`, and the gate row "userspace: every program compiles") takes the
+cargo line of every program rule on each ISA under a configuration that turns every program on, so a program only an
+option builds is checked too. A Cargo feature that is off by default and is not a canary is a build of its own: the
+crate names it in `[package.metadata.azos]`, `check_variants = ["az"]` (checked alone, `--no-default-features`) or
+`check_addons = ["fork-bomb"]` (added to the rule's features). The C test programs are compiled by their own rules;
+a C directory that no rule compiles gives its reason in `azos.toml` (`check_skip = "..."`). A program directory no
+rule builds, or a feature named nowhere, is red (`tools/build/optional_programs.py`).
 `make prune` (`tools/build/prune_build.py`) also trims the shared directory: it drops old
 variants and never another checkout's crates.
 
@@ -119,7 +140,10 @@ Source: `Makefile`, `mk/vars.mk` ("The configured system"), `mk/kernel.mk`, `mk/
 
 `make defconfig`, `make config` (or `make defconfig-<name>`) selects; `make build` builds exactly that;
 `make qemu` boots exactly that. The ISA is the configuration's (`CONFIG_ARCH_*`, the
-ARCH choice in `config/arch/Kconfig.isa`). `make build` builds the native Rust
+ARCH choice in `config/arch/Kconfig.isa`). `make defconfig` defaults to native generic on the host ISA,
+with `make defconfig PRESET=desktop ARCH=aarch64` selecting a preset without questions and
+`make defconfig-generic-sbc-aarch64-dev+qemu+linux-dev` explicitly requesting Linux compatibility.
+`make build` builds the native Rust
 standard library for the selected ISA's SDK, the kernel, the ring-3 images
 the `.config` enables and the system volume that
 carries exactly those, then prints where they are. An image is enabled by its Kconfig
@@ -135,9 +159,27 @@ builds"); the kernel boots without it. The gate asks for all of them
 | Kernel | `$AZOS_OUT/target/riscv64imac-unknown-none-elf/release/kernel` | `$AZOS_OUT/build/kernel-aarch64.img`, the arm64 Image (`-16k`/`-64k` with another granule) | `$AZOS_OUT/build/kernel-x86_64.elf` |
 | System volume | `$AZOS_OUT/build/disk-system.img` | `$AZOS_OUT/build/disk-aarch64-system.img` | `$AZOS_OUT/build/disk-x86_64-system.img` |
 | SDK target, built SDK | `sdk/targets/riscv64imac-unknown-azos.json`, `$AZOS_OUT/sdk/riscv64` | `sdk/targets/aarch64-unknown-azos.json`, `$AZOS_OUT/sdk/aarch64` | `sdk/targets/x86_64-unknown-azos.json`, `$AZOS_OUT/sdk/x86_64` |
-| `make qemu` (a copy of the system volume on virtio-blk, `-m` from Kconfig `RAM_SIZE`) | QEMU `virt` | QEMU `virt`, GICv3, entered at EL1 (`qemu-aarch64-el2`: at EL2) | QEMU `microvm`, PVH entry |
+| `make qemu` (a copy of the system volume on virtio-blk or NVMe (EFI x86_64), `-m` from Kconfig `RAM_SIZE`, `-smp` from `QEMU_SMP`; a desktop or server image also gets a virtio NIC with its ssh port forwarded to `QEMU_SSH_PORT` on the host (2222), and an image with a framebuffer source a display window with virtio keyboard and mouse; x86_64 defaults to a headless microvm) | QEMU `virt` | QEMU `virt`, GICv3, entered at EL1 (`qemu-aarch64-el2`: at EL2) | QEMU `microvm`, PVH entry (or q35 + OVMF with `X86_BOOT_EFI`) |
 | Variants | `build-rvv`, `build-pci`, `qemu-smp`, `qemu-full-smp`, `qemu-rvv`, `qemu-full-smp-rvv`, `qemu-pci` | | `qemu-pci-x86_64`, `run-x86-pc` (each from its own defconfig; q35 with OVMF, booted by Limine; needs `LIMINE_DIR`, `OVMF_CODE`, `OVMF_VARS`) |
 | Type-check only | `make ARCH=riscv64 check` | `make ARCH=aarch64 check` | `make ARCH=x86_64 check` |
+
+For the native EFI path, select `X86_BOOT_EFI` in `make config` and build
+with `make build`. The x64 PE/COFF application contains the kernel's measured
+load segments, including its embedded image ID. The build stages it as
+`x86-efi-esp/EFI/BOOT/BOOTX64.EFI` under the build output directory. `make qemu`
+uses q35, `OVMF_CODE` and a private copy of `OVMF_VARS`, with the system volume
+on NVMe. The EFI choice turns the PCI and NVMe drivers on for QEMU unless the
+configuration says otherwise; without NVMe `make qemu` refuses to start. The stub reserves
+the kernel at its linked physical address, validates the memory map and RSDP,
+obtains optional GOP, SMBIOS and RNG data (mixed with zero entropy credit),
+and retries ExitBootServices with a fresh map if the key changes. Firmware
+must be able to allocate the linked extent at 16 MiB. The EFI interface is
+64-bit only. Initrd and firmware command-line loading are unsupported.
+This QEMU firmware setup has no enrolled Secure Boot keys.
+
+The development-only `X86_EFI_CORRUPT_MAP_CANARY` truncates a descriptor and
+must print `[EFI] refusing to boot: invalid memory map` before the kernel starts.
+The Limine PC target remains available with its own configuration.
 
 An aarch64 `make qemu` runs under HVF on an Apple silicon host whose QEMU can use
 it, and under TCG otherwise; every other ISA runs under TCG. An image that enters
@@ -153,8 +195,7 @@ the ELF's addresses match the running image only after `azos-slide 0x<base>`, th
 `python3 tools/dev/symbolize_bt.py <kernel ELF> <console log>`. `make qemu-gdb` is the same target;
 the `az-*` commands the script loads (task table, capabilities, kernel log) are in [debugging.md](debugging.md).
 Use `make build` for all three ISAs. The gate's kernel-only `x86_64` alias
-is available for one release. If `CONFIG_BUSYBOX=y`, the configured build
-also builds BusyBox for the selected ISA and adds it to the system volume.
+is available for one release.
 
 The build expands its configuration with `olddefconfig` into a file under
 `$AZOS_OUT/build/`, builds with the target and `--features` that `tools/build/kconfig_to_cargo.py`
@@ -178,7 +219,7 @@ Other targets:
 |---|---|
 | `make sdk`, `make sdk-check` | The SDK of the `.config` ISA; the port layer's checks ([sdk.md](sdk.md)) |
 | `make ports` | ripgrep (`rg`), fd (`fd`) and kibi (`kibi`) for the three ISAs from `third_party/ports` and the vendored crates; all three are system-volume images (Kconfig `USERSPACE_RG`, `USERSPACE_FD`, `USERSPACE_KIBI`) |
-| `make relibc`, `make busybox` | C programs against relibc; BusyBox for the three ISAs (needs `zig` and the fetched tree, `tools/build/third_party_fetch.sh busybox`) |
+| `make relibc`, `make lxthreads` | C programs against relibc (needs `zig` and the fetched tree, `tools/build/third_party_fetch.sh relibc`); the pthreads test of the Linux personality, linked with musl by `zig` |
 | `make micro-config`, `micro-topology`, `micro-check`, `micro`, `micro-test`, `micro-qemu` | The MCU kernel (`micro/`): riscv32imac, M-mode, PMP |
 | `make vf2`, `flash-vf2`, `vf2-console`, `vf2-ktest`, `vf2-pstore` | The VisionFive 2 image, writing it to an SD card (`VF2_SD`), its serial console (`VF2_SERIAL`), and the board-farm rows (`tools/dev/farm/README.md`) |
 | `make k1`, `flash-k1`, `k1-console` | The same for the SpacemiT K1 (`K1_SD`, `K1_SERIAL`) |
@@ -212,7 +253,7 @@ sabotage the fetch and pass only on the loader's named refusal.
 |---|---|---|---|
 | x86_64 | OVMF (QEMU's edk2) on q35 | UEFI PXE: DHCP names `BOOTX64.EFI` (Limine), TFTP serves it; Limine reads its configuration and the kernel from the same server | `x86-pxe` |
 | x86_64 | OVMF | UEFI HTTP Boot: the DHCP bootfile is an `http://` URL of an ESP image, served by a host HTTP server on a port of the row's own; the firmware registers it as a RAM disk and runs the Limine in it | `x86-http` |
-| riscv64 | OpenSBI, then U-Boot 2025.07 (`qemu-riscv64_smode`) | a boot script runs `dhcp` + `tftpboot` of a signed FIT image, then `bootm` | `riscv64-tftp` |
+| riscv64 | OpenSBI, then U-Boot 2026.10 (`qemu-riscv64_smode`) | a boot script runs `dhcp` + `tftpboot` of a signed FIT image, then `bootm` | `riscv64-tftp` |
 | aarch64 | | none: the kernel is an arm64 `Image` without a PE/COFF header, which edk2's PXE and HTTP Boot cannot run | none |
 
 ```sh

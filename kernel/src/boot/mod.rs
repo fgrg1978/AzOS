@@ -3,6 +3,7 @@
 //! Steps `kernel_main` calls, in order. Each is `#[inline(always)]` so the boot stays one frame on the boot stack.
 
 mod early;
+mod dtb_placement;
 pub(crate) mod caches;
 pub(crate) mod isa;
 pub(crate) mod spin_patch;
@@ -30,7 +31,12 @@ pub(crate) mod dt_tree;
 mod config_auth;
 pub(crate) use config_auth::*;
 pub(crate) mod entropy_pool;
+mod accounts;
+mod weaker;
+mod safety_authority;
+pub(crate) use safety_authority::install_safety_authority;
 mod topology;
+mod floors;
 pub(crate) use topology::*;
 #[cfg(feature = "sysimage")]
 mod sysimage;
@@ -56,6 +62,8 @@ mod inspect_metrics;
 mod inspect_views;
 #[cfg(feature = "inspect")]
 pub(crate) use inspect::install_inspect;
+#[cfg(all(feature = "inspect", feature = "ktest"))]
+pub(crate) use inspect::bad_free_metric;
 #[cfg(all(feature = "inspect", feature = "lat-trace", feature = "lat-smoke"))]
 pub(crate) use inspect::refresh_now as inspect_refresh_now;
 #[cfg(all(feature = "inspect", feature = "lat-trace"))]
@@ -78,12 +86,15 @@ mod caps;
 mod fs;
 #[cfg(any(feature = "system-suspend", feature = "ktest"))]
 pub(crate) use fs::fs_wb_hold;
-pub(crate) use fs::{create_fs_writeback_task, fs_wb_now_ms, fs_wb_wake};
+pub(crate) use fs::{create_fs_writeback_task, create_readahead_task, fs_wb_now_ms, fs_wb_wake};
 mod rt;
 mod sched_init;
 pub(crate) use sched_init::init_scheduler;
+mod manager_lost;
+pub(crate) use manager_lost::{manager_lost, manager_lost_in_the_air};
 mod launch;
 pub(crate) use launch::*;
+pub(crate) mod safe_set;
 pub(crate) mod pagecache;
 mod blk_irq;
 pub(crate) use blk_irq::*;
@@ -104,10 +115,28 @@ mod input_irq;
 pub(crate) use input_irq::*;
 #[cfg(feature = "virtio-snd")]
 pub(crate) mod snd_irq;
+#[cfg(feature = "pci")]
+pub(crate) mod intx_pci;
+pub(crate) mod line_handlers;
 #[cfg(feature = "ps2")]
 mod ps2_irq;
 #[cfg(feature = "ps2")]
 pub(crate) use ps2_irq::*;
+
+/// Start a kernel task a machine has at most one of, at the boot or once it runs. `false`: the task pool has no room, and the next call tries again.
+#[cfg(feature = "net")]
+pub(crate) fn start_once(started: &core::sync::atomic::AtomicBool, name: &str, entry: fn(usize), priority: u32, cpu: i8) -> bool {
+    use core::sync::atomic::Ordering;
+
+    if started.swap(true, Ordering::AcqRel) {
+        return true;
+    }
+    let made = azos_sched::task_create_if_room(name, entry, 0, priority, cpu).is_some();
+    if !made {
+        started.store(false, Ordering::Release);
+    }
+    made
+}
 
 /// Interrupt context. Returns whether a task was woken.
 #[cfg(any(feature = "virtio-input", feature = "ps2", feature = "usb-hid", feature = "usb-cdc-console"))]
@@ -117,6 +146,7 @@ pub(crate) fn console_rx_wake() -> bool {
         tid, &|r| matches!(r, azos_sched::WaitReason::Timer(_)))
 }
 pub(crate) mod swap;
+pub(crate) mod numa;
 #[cfg(feature = "hv")]
 mod hv;
 #[cfg(feature = "hv")]
@@ -147,12 +177,15 @@ compile_error!("Kconfig PKG_BOOT_APPLY needs BOOT_SLOTS: its trial reads the boo
 pub(crate) mod pci;
 pub(crate) mod dma;
 pub(crate) use dma::*;
+mod fd_claim;
 mod seams;
 pub(crate) use seams::*;
 // command line, canaries, ktests.
 pub(crate) mod chaos;
 #[cfg(feature = "ktest")]
 mod asym_ktests;
+#[cfg(feature = "ktest")]
+mod pt_ktests;
 #[cfg(feature = "ktest")]
 mod freezer_ktests;
 #[cfg(feature = "ktest")]
@@ -182,7 +215,7 @@ pub(crate) use stacks::*;
 // `.data.ro_after_init` becomes read-only here, after the last hook write.
 mod seal;
 pub(crate) use seal::seal_ro_after_init;
-#[cfg(feature = "pt-protection")]
+#[cfg(any(feature = "pt-protection", feature = "pt-protection-asked"))]
 pub(crate) use seal::lock_pt_pool;
 
 /// `false` when refused. The first full record is printed. Later ones are only counted. A page that could not be mapped leaves the window unusable.

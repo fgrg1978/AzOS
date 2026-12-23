@@ -7,3 +7,4 @@ sched_core	1	band window: band_window_free, resv_window_ticks, band_cap_unreserv
 sched_core	1	sole_hart_pin: the affinity a spawned child is created with (+1 -0 ~0)
 sched_core	2	fixed-priority declarations: response-time analysis (rta_response, rta_ok, FpDecl, Interf, envelope), the per-task Budget and Refusal::Unschedulable replace the band window (Band, band_*, resv_window_ticks) (+20 -18 ~1)
 sched_core	3	declared-task budget per period, due set, unbook check, analysis inputs (+14 -1 ~3)
+sched_core	4	L2: module and device contracts, IRQ time and removal of take_row, topology floor and launch changes (+24 -1 ~1)

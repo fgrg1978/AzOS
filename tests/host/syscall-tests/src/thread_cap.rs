@@ -69,7 +69,7 @@ fn delegate(to: u64) -> i64 {
 }
 
 fn word(h: CapHandle) -> u64 {
-    u64::from(h.as_raw())
+    crate::caps::seal_handle(azos_sched::current_task_tid(), h)
 }
 
 fn mint(me: u32, thread: u32) -> CapHandle {
@@ -97,7 +97,7 @@ fn a_task_id_is_no_thread_handle() {
     let worker = thread_of(me, dom);
     let _held = mint(me, worker);
     assert_eq!(delegate(u64::from(worker)), errno(Status::CapStale), "the worker's task id");
-    assert_eq!(delegate(word(CapHandle::pack(ty::THREAD, 1, 900))), errno(Status::CapStale), "a forged word");
+    assert_eq!(delegate(word(CapHandle::pack_checked(ty::THREAD, 1, 900).expect("handle fields fit"))), errno(Status::CapStale), "a forged word");
     assert_eq!(delegate(u64::MAX), errno(Status::CapStale), "a word past 32 bits");
     let other: Cap<DomainTarget> = azos_caps::cap_store::grant(me, CapPerms::RW, dom).unwrap();
     assert_eq!(delegate(word(other.raw())), errno(Status::CapKind), "a Domain handle");
@@ -110,7 +110,7 @@ fn a_task_id_is_no_thread_handle() {
 fn the_process_id_is_no_handle_of_any_call() {
     let _g = serial();
     let (me, dom) = server();
-    let pid = crate::handlers::sys_getpid();
+    let pid = i64::from(azos_sched::current_proc_tid());
     assert_eq!(pid, i64::from(me), "the leader's own id");
     let pid = pid as u64;
     assert_eq!(delegate(pid), errno(Status::CapStale), "delegate");
@@ -122,7 +122,7 @@ fn the_process_id_is_no_handle_of_any_call() {
     assert!(crate::handlers::sys_close_typed(pid) < 0, "close");
     const NO_CLASS: u64 = 99;
     let own = crate::schedctl::sys_schedctl(0, NO_CLASS, 0, 0, 0, 0);
-    assert_eq!(own, errno(Status::Invalid), "schedctl: the caller, as 0");
+    assert_eq!(own, errno(Status::Unsupported), "schedctl: the caller, as 0");
     assert!(crate::schedctl::sys_schedctl(pid, NO_CLASS, 0, 0, 0, 0) < 0, "schedctl: its own id is no target");
     assert_ne!(crate::schedctl::sys_schedctl(pid, NO_CLASS, 0, 0, 0, 0), own, "schedctl: not taken as the caller");
     let mut out = SyscallOut::new();
@@ -142,16 +142,16 @@ fn schedctl_on_another_task_is_refused() {
     const NO_CLASS: u64 = 99;
     let sc = |a0: u64| crate::schedctl::sys_schedctl(a0, NO_CLASS, 0, 0, 0, 0);
     let own = sc(0);
-    assert_eq!(own, errno(Status::Invalid), "the caller: its class is looked at");
+    assert_eq!(own, errno(Status::Unsupported), "the caller: its class is looked at");
     let self_h: Cap<ThreadTarget> = azos_caps::cap_store::grant(me, CapPerms::WRITE, me).unwrap();
     assert_eq!(sc(word(self_h.raw())), own, "a Thread handle to the caller is the caller");
     assert_eq!(sc(word(mint(me, worker))), errno(Status::Refused), "another thread of the process");
-    let child_h = crate::domain_cap::mint(me, child).unwrap();
+    let child_h = crate::domain_cap::mint(me, child, CapPerms::RW).unwrap();
     assert_eq!(sc(word(child_h)), errno(Status::Refused), "a child's Domain");
     let read_only: Cap<DomainTarget> = azos_caps::cap_store::grant(me, CapPerms::READ, cd).unwrap();
     assert_eq!(sc(word(read_only.raw())), errno(Status::CapPerms), "a Domain handle without WRITE");
-    assert_eq!(sc(word(CapHandle::pack(ty::THREAD, 1, 900))), errno(Status::CapStale), "a forged Thread word");
-    assert_eq!(sc(u64::from(CapHandle::pack(ty::PORT, 1, 900).as_raw())), errno(Status::CapKind), "another type");
+    assert_eq!(sc(word(CapHandle::pack_checked(ty::THREAD, 1, 900).expect("handle fields fit"))), errno(Status::CapStale), "a forged Thread word");
+    assert_eq!(sc(CapHandle::pack_checked(ty::PORT, 1, 900).expect("handle fields fit").to_wire()), errno(Status::CapKind), "another type");
     done(&[me, worker, child], &[cd, dom]);
 }
 

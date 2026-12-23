@@ -15,8 +15,7 @@ use infsrv::load::{self, Arena, Fate, LoadError};
 const SCAN_MAX: u32 = 256;
 
 fn is_bundle(name: &[u8]) -> bool {
-    let n = name.iter().position(|&c| c == 0).unwrap_or(name.len());
-    let name = &name[..n];
+    let n = name.len();
     n > 4 && name[n - 4..].eq_ignore_ascii_case(b".MBL")
 }
 
@@ -34,22 +33,31 @@ fn fate_text(f: Fate) -> &'static [u8] {
 pub fn load_all(broker: &mut Broker, arena: &mut Arena<'_>) {
     let mut held = 0u32;
     let Ok(root) = sys::fs::own_dir() else { return };
-    for index in 0..SCAN_MAX {
-        let mut name = [0u8; sys::READDIR_NAME_BYTES];
-        let Ok(Some(entry)) = sys::fs::readdir_at(root, b".\0", index, &mut name) else { break };
-        if entry.is_dir || !is_bundle(&name) {
+    let incomplete = || Line::new(b"[infsrv] the directory cannot be read to its end: bundles may be missing").print();
+    let Ok(mut list) = sys::fs::list::<1024>(root, b".\0") else { return incomplete() };
+    for _ in 0..SCAN_MAX {
+        let entry = match list.next() {
+            Ok(Some(entry)) => entry,
+            Ok(None) => break,
+            Err(_) => {
+                incomplete();
+                break;
+            }
+        };
+        if entry.kind == sys::NodeKind::Dir || !is_bundle(entry.name) {
             continue;
         }
-        let n = name.iter().position(|&c| c == 0).unwrap_or(name.len());
-        let mut path = [0u8; sys::READDIR_NAME_BYTES + 1];
-        path[..n].copy_from_slice(&name[..n]);
+        let n = entry.name.len();
+        let mut path = [0u8; sys::READDIR_NAME_BYTES];
+        path[..n].copy_from_slice(entry.name);
         let label = &path[..n];
 
-        let Ok(file) = sys::fs::open_at(root, &path[..n + 1], sys::OpenFlags::READ) else {
+        let Ok(file) = sys::fs::open_to_read(root, &path[..n + 1]) else {
             Line::new(b"[infsrv] ").push(label).push(b": cannot be opened").print();
             continue;
         };
-        let mut read = |buf: &mut [u8]| sys::fs::read(file.as_ref(), buf).unwrap_or(0);
+        let mut at = 0;
+        let mut read = |buf: &mut [u8]| sys::fs::read_next(file.as_ref(), &mut at, buf).unwrap_or(0);
         let loaded = load::load(
             &mut read,
             arena,

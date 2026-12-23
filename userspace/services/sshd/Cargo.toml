@@ -31,6 +31,8 @@ sshd-admit-canary = []
 sshd-flush-canary = []
 # policy.rs: the server listens with no login row (tests/host/sshd-tests); never in a build.
 sshd-listen-canary = []
+# policy.rs: the host key is made without waiting for the entropy seed (tests/host/sshd-tests); never in a build.
+sshd-unseeded-canary = []
 
 [dependencies]
 azos_libsys = { path = "../../../crates/core/libsys" }

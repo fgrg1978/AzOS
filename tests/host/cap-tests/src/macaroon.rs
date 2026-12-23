@@ -3,7 +3,7 @@
 // Caveats on a warrant: `narrow_warrant` and `CapTable::gate`. Included first from `cap_store_tests`, so the caveat clock is never swapped under a running test. The last test arms the caveat-walk canary.
 
 use super::*;
-use crate::cap::targets::Port;
+use crate::cap::targets::{Endpoint, Mmio, NicQueue, Port};
 use crate::cap::{caveat, narrow_warrant, Caveat, Caveats, DeriveSpec, CAVEATS_MAX};
 use azos_abi::cap::CapKind;
 
@@ -35,6 +35,19 @@ fn use_plain(t: &crate::cap::CapTable, h: CapHandle) -> Result<u32, CapError> {
     t.get(Cap::<Port>::from_raw(h), CapPerms::READ)
 }
 
+/// The kernel uses the ABI's kind numbers and chain limit.
+#[test]
+fn caveat_kinds_are_one_table() {
+    use azos_abi::cap::caveat as table;
+    assert_eq!(
+        [caveat::EXPIRY, caveat::QUOTA, caveat::NODE, caveat::OP_MASK, caveat::RECEIPT, caveat::DECLASSIFY,
+         caveat::CONFIRM, caveat::RANGE, caveat::CEILING, caveat::PLAN, caveat::WINDOW, caveat::NET, caveat::METHOD_MASK],
+        [table::EXPIRY, table::QUOTA, table::NODE, table::OP_MASK, table::RECEIPT, table::DECLASSIFY,
+         table::CONFIRM, table::RANGE, table::CEILING, table::PLAN, table::WINDOW, table::NET, table::METHOD_MASK]
+    );
+    assert_eq!(CAVEATS_MAX, table::CAVEATS_MAX);
+}
+
 /// Disarms the caveat-walk canary when the test ends, however it ends.
 struct Armed;
 
@@ -52,10 +65,7 @@ impl Drop for Armed {
 }
 
 /// The list only grows: `narrow_warrant` returns the source's caveats followed
-/// by the ones asked, never fewer, never reordered; a full list takes no more
-/// (`NoSpace`). **Canary.** In `narrow_warrant` build the result from
-/// `spec.caveats` alone: the prefix assertion goes red; drop the `append`
-/// error (`unwrap_or(src.caveats)`): the full-list assertion goes red.
+/// by the ones asked, never fewer or reordered.
 #[test]
 fn caveats_are_append_only() {
     let _g = wguard();
@@ -74,13 +84,46 @@ fn caveats_are_append_only() {
     let (_, w2) = narrow_warrant(CapPerms::RW_DELEGATE, &w, &DeriveSpec { caveats: cav(&[(caveat::NODE, 3)]), ..DeriveSpec::SAME }).unwrap();
     assert_eq!(w2.caveats.len(), 4);
     assert_eq!(&w2.caveats.as_slice()[..3], w.caveats.as_slice());
-    // Full: one more is refused, and the list is unchanged.
-    assert_eq!(w2.caveats.len(), CAVEATS_MAX);
-    assert_eq!(
-        narrow_warrant(CapPerms::RW_DELEGATE, &w2, &DeriveSpec { caveats: ask, ..DeriveSpec::SAME }).map(|_| ()),
-        Err(CapError::NoSpace),
-    );
-    assert_eq!(Caveats::NONE.with(Caveat::new(caveat::QUOTA, 1)).and_then(|c| c.append(&cav(&[(caveat::QUOTA, 1); 4]))), Err(CapError::NoSpace));
+}
+
+#[test]
+fn eight_caveats_are_admitted() {
+    let derive = |src: &Warrant, count: usize| {
+        let added = cav(&[(caveat::EXPIRY, u64::MAX); 5][..count]);
+        crate::cap::derive_warrant(1, CapPerms::RW_DELEGATE, src, &DeriveSpec { caveats: added, ..DeriveSpec::SAME })
+            .map(|(_, w)| w)
+    };
+    let four = derive(&Warrant::ROOT, 4).unwrap();
+    let eight = derive(&four, 4).unwrap();
+    assert_eq!(eight.caveats.len(), 8);
+    assert_eq!(derive(&eight, 1), Err(CapError::NoSpace));
+    assert_eq!(derive(&Warrant::ROOT, 5), Err(CapError::NoSpace));
+    let six = derive(&four, 2).unwrap();
+    assert_eq!(derive(&six, 4), Err(CapError::NoSpace));
+}
+
+#[test]
+fn eight_kinds_preserve_count() {
+    let _g = wguard();
+    let list = core::array::from_fn::<_, 8, _>(|i| (caveat::NET, 100 + i as u64));
+    let w = with_caveats(&list);
+    let (t, h) = table_with(w);
+    assert_eq!(t.warrant_of(h).unwrap().caveats.as_slice(), w.caveats.as_slice());
+}
+
+#[test]
+fn eighth_caveat_controls_use() {
+    let _g = wguard();
+    let mut list = [(caveat::QUOTA, 1); 8];
+    list[7] = (caveat::OP_MASK, 1 << 2);
+    let (t, h) = table_with(with_caveats(&list));
+    assert_eq!(use_op(&t, h, 1), Err(CapError::MissingPerms));
+    assert_eq!(use_op(&t, h, 2), Ok(7), "the refusal spent no quota");
+
+    list.swap(0, 7);
+    let (t, h) = table_with(with_caveats(&list));
+    assert_eq!(use_op(&t, h, 2), Ok(7));
+    assert_eq!(t.warrant_of(h).unwrap().caveats.as_slice()[7], Caveat::new(caveat::QUOTA, 0));
 }
 
 /// A kind the kernel does not know is refused where a list is built and where
@@ -89,11 +132,11 @@ fn caveats_are_append_only() {
 #[test]
 fn an_unknown_caveat_kind_is_refused() {
     let _g = wguard();
-    for kind in [0u8, 8, 0x40, 0xff] {
+    for kind in [0u8, 14, 0x40, 0xff] {
         assert_eq!(Caveats::NONE.with(Caveat::new(kind, 1)), Err(CapError::MissingPerms), "kind {kind}");
     }
-    assert!(!caveat::known(0) && !caveat::known(8));
-    for kind in [caveat::EXPIRY, caveat::QUOTA, caveat::NODE, caveat::OP_MASK, caveat::RECEIPT, caveat::DECLASSIFY, caveat::CONFIRM] {
+    assert!(!caveat::known(0) && !caveat::known(14));
+    for kind in [caveat::EXPIRY, caveat::QUOTA, caveat::NODE, caveat::OP_MASK, caveat::RECEIPT, caveat::DECLASSIFY, caveat::CONFIRM, caveat::METHOD_MASK] {
         assert!(Caveats::NONE.with(Caveat::new(kind, 1)).is_ok(), "reserved or evaluated kind {kind}");
     }
     // The derive cannot be handed an unknown one either: the list a spec carries
@@ -119,7 +162,7 @@ fn an_op_mask_refuses_an_op() {
     assert_eq!(use_plain(&t, h), Err(CapError::MissingPerms), "a resolve that names no op cannot discharge the mask");
     // Presence is not a use.
     assert!(t.holds_kind_with(ty::PORT, CapPerms::READ));
-    // A capability without caveats takes any op.
+    // A capability without caveats takes every global class.
     let (p, ph) = table_with(Warrant::ROOT);
     assert_eq!(use_op(&p, ph, 9), Ok(7));
     assert_eq!(use_plain(&p, ph), Ok(7));
@@ -127,6 +170,135 @@ fn an_op_mask_refuses_an_op() {
     let (m, mh) = table_with(with_caveats(&[(caveat::OP_MASK, 0b0110), (caveat::OP_MASK, 0b0100)]));
     assert_eq!(use_op(&m, mh, 1), Err(CapError::MissingPerms));
     assert_eq!(use_op(&m, mh, 2), Ok(7));
+}
+
+/// Removing any of the default refusals opens a Device class without its mask.
+/// **Canary** `escape-class-open-canary`: class 15 opens without a mask again.
+#[test]
+fn maskless_cap_misses_kind_class() {
+    use azos_abi::cap::registry::op_class::device;
+    use azos_abi::invoke::op;
+    let _g = wguard();
+    let t = Box::new(crate::cap::CapTable::empty());
+    crate::cap::set_clock(clock);
+    let grant = |w| t.grant_warranted(ty::MMIO, CapPerms::READ, 7, CapExt::NONE, w).unwrap();
+    let resolve = |h, class| t.get_op(Cap::<Mmio>::from_raw(h), CapPerms::READ, op(CapKind::Device, class, 1));
+    let plain = grant(Warrant::ROOT);
+    for class in 10..=15 {
+        assert_eq!(resolve(plain, class), Err(CapError::MissingPerms), "class {class}");
+    }
+    assert!(!t.use_kind_resource_uncontained(ty::MMIO, 7, CapPerms::READ, Some(op(CapKind::Device, device::RESET, 1))));
+    assert_eq!(resolve(plain, 9), Ok(7));
+    let deadline = grant(Warrant { expiry_ns: u64::MAX, ..Warrant::ROOT });
+    assert_eq!(resolve(deadline, device::RESET), Err(CapError::MissingPerms));
+    assert_eq!(resolve(deadline, device::ESCAPE), Err(CapError::MissingPerms));
+    let quota = grant(with_caveats(&[(caveat::QUOTA, 1)]));
+    assert_eq!(resolve(quota, device::RESET), Err(CapError::MissingPerms));
+    assert_eq!(resolve(quota, device::ESCAPE), Err(CapError::MissingPerms));
+    assert_eq!(resolve(quota, 1), Ok(7), "the refused use took no quota");
+    assert_eq!(resolve(quota, 1), Err(CapError::Revoked));
+    let masked = grant(with_caveats(&[(caveat::OP_MASK, (1 << device::RESET) | (1 << 3))]));
+    assert_eq!(resolve(masked, device::RESET), Ok(7));
+    assert_eq!(resolve(masked, device::PM), Err(CapError::MissingPerms));
+    assert_eq!(resolve(masked, device::ESCAPE), Err(CapError::MissingPerms));
+    let escape = grant(with_caveats(&[(caveat::OP_MASK, 1 << device::ESCAPE)]));
+    assert_eq!(resolve(escape, device::ESCAPE), Ok(7), "a mask that names 15 opens it");
+    assert!(t.use_kind_resource_uncontained(ty::MMIO, 7, CapPerms::READ, Some(op(CapKind::Device, device::RESET, 1))));
+}
+
+#[test]
+fn other_kinds_class_is_refused() {
+    use azos_abi::cap::registry::op_class::{device, queue};
+    use azos_abi::invoke::op;
+    let _g = wguard();
+    let t = Box::new(crate::cap::CapTable::empty());
+    let w = with_caveats(&[(caveat::OP_MASK, u64::MAX)]);
+    let cap = t.grant_warranted(ty::MMIO, CapPerms::READ, 7, CapExt::NONE, w).unwrap();
+    let resolve = |kind, class| t.get_op(Cap::<Mmio>::from_raw(cap), CapPerms::READ, op(kind, class, 1));
+    assert_eq!(resolve(CapKind::Device, device::RESET), Ok(7));
+    assert_eq!(resolve(CapKind::Device, device::ESCAPE), Ok(7));
+    assert_eq!(resolve(CapKind::Queue, queue::PROMISC), Err(CapError::MissingPerms));
+    assert!(!t.use_kind_resource_uncontained(ty::MMIO, 7, CapPerms::READ, Some(op(CapKind::Queue, queue::PROMISC, 1))));
+    let cap = t.grant_warranted(ty::NIC_QUEUE, CapPerms::READ, 8, CapExt::NONE, w).unwrap();
+    assert_eq!(t.get_op(Cap::<NicQueue>::from_raw(cap), CapPerms::READ, op(CapKind::Queue, device::PCI_CFG, 1)), Err(CapError::MissingPerms));
+    let (p, ph) = table_with(Warrant::ROOT);
+    assert_eq!(use_op(&p, ph, device::ESCAPE), Err(CapError::MissingPerms), "Port has no escape assignment");
+}
+
+#[test]
+fn transfer_adds_no_kind_authority() {
+    use azos_abi::cap::registry::op_class::device;
+    let _g = wguard();
+    let (a, b) = (wtask(44), wtask(45));
+    let h = cap_store::grant::<Mmio>(a.tid, CapPerms::RW_DELEGATE, 7).unwrap().raw();
+    for class in [device::RESET, device::ESCAPE] {
+        let mask = cav(&[(caveat::OP_MASK, 1 << class)]);
+        for dup in [true, false] {
+            let x = CapXfer { caveats: mask, ..CapXfer::new(h, dup) };
+            assert_eq!(dup_x(&a, &b, x), Err(CapError::MissingPerms), "class {class}");
+        }
+    }
+    let read = cav(&[(caveat::OP_MASK, 1)]);
+    assert!(dup_x(&a, &b, CapXfer { caveats: read, ..CapXfer::new(h, true) }).is_ok());
+}
+
+/// A copy in the holder's own table is minted of a Domain and of no kind whose
+/// close ends the object, and a revoke of the source takes it.
+#[test]
+fn copy_of_a_domain_only() {
+    use crate::cap::targets::{Domain, Shm};
+    let _g = wguard();
+    let a = wtask(46);
+    let ports = cap_store::grant::<Port>(a.tid, CapPerms::RW_DELEGATE, 3).unwrap().raw();
+    let shm = cap_store::grant::<Shm>(a.tid, CapPerms::RW_DELEGATE, 3).unwrap().raw();
+    let copy = |h| cap_store::derive_copy(a.tid, h, CapPerms::READ, 0, &Caveats::NONE);
+    assert_eq!(copy(ports), Err(CapError::WrongKind));
+    assert_eq!(copy(shm), Err(CapError::WrongKind));
+    let dom = cap_store::grant::<Domain>(a.tid, CapPerms::RW_DELEGATE, 3).unwrap().raw();
+    let c = copy(dom).unwrap();
+    let held = || cap_store::read_table(a.tid, |t| t.peek_raw(c).is_some() && !t.is_void(c)).unwrap();
+    assert!(held());
+    cap_store::revoke_derived(a.tid, dom).unwrap();
+    assert!(!held(), "revoked with its source");
+}
+
+/// The serve class of an endpoint comes with a grant: a derive of a holder that
+/// has it keeps it or drops it, and one of a holder without it cannot ask for it.
+#[test]
+fn derive_keeps_or_drops_serve() {
+    use azos_abi::cap::registry::op_class::endpoint::SERVE;
+    use azos_abi::invoke::op;
+    let _g = wguard();
+    if !crate::cap::SLOT_EXT {
+        return;
+    }
+    let t = Box::new(crate::cap::CapTable::empty());
+    crate::cap::set_clock(clock);
+    let grant = |w| t.grant_warranted(ty::ENDPOINT, CapPerms::RW_DELEGATE, 3, CapExt::NONE, w).unwrap();
+    let mint = |src, mask: u64| t.mint_badged_caveated(1, src, 5, CapPerms::RW, 0, &cav(&[(caveat::OP_MASK, mask)]));
+    let serves = |h| t.get_op(Cap::<Endpoint>::from_raw(h), CapPerms::READ, op(CapKind::Endpoint, SERVE, 1)).is_ok();
+    let plain = grant(Warrant::ROOT);
+    assert!(!serves(plain));
+    assert!(serves(mint(plain, 1 << SERVE).unwrap()), "the endpoint owner issues serve authority");
+    let limited = grant(with_caveats(&[(caveat::OP_MASK, 1)]));
+    assert!(!serves(mint(limited, 1 << SERVE).unwrap()), "the inherited mask still denies serve");
+    let write_only = t.grant_warranted(ty::ENDPOINT, CapPerms::WRITE.union(CapPerms::DUP), 3, CapExt::NONE, Warrant::ROOT).unwrap();
+    assert_eq!(t.mint_badged_caveated(1, write_only, 5, CapPerms::WRITE, 0, &cav(&[(caveat::OP_MASK, 1 << SERVE)])), Err(CapError::MissingPerms));
+    let server = grant(with_caveats(&[(caveat::OP_MASK, 1 << SERVE | 1)]));
+    assert!(serves(server));
+    assert!(serves(mint(server, 1 << SERVE).unwrap()), "kept");
+    assert!(!serves(mint(server, 1).unwrap()), "dropped");
+}
+
+#[test]
+fn method_mask_known_but_refused() {
+    let _g = wguard();
+    let t = Box::new(crate::cap::CapTable::empty());
+    let w = with_caveats(&[(caveat::METHOD_MASK, u64::MAX)]);
+    let h = t.grant_warranted(ty::ENDPOINT, CapPerms::READ, 7, CapExt::NONE, w).unwrap();
+    assert!(!caveat::evaluated(caveat::METHOD_MASK));
+    assert_eq!(t.get_hosted_uncontained(Cap::<Endpoint>::from_raw(h), CapPerms::READ), Err(CapError::MissingPerms));
+    assert_eq!(t.get_op(Cap::<Endpoint>::from_raw(h), CapPerms::READ, azos_abi::invoke::op(CapKind::Endpoint, 0, 1)), Err(CapError::MissingPerms));
 }
 
 /// An expiry caveat is a deadline: a use at or after it is `Revoked`, the
@@ -194,7 +366,8 @@ fn a_quota_caveat_counts_uses() {
 #[test]
 fn a_reserved_kind_is_carried_but_never_discharged() {
     let _g = wguard();
-    for kind in [caveat::NODE, caveat::CONFIRM] {
+    for kind in [caveat::NODE, caveat::CONFIRM, caveat::RANGE, caveat::CEILING, caveat::PLAN, caveat::NET] {
+        assert!(caveat::known(kind));
         assert!(!caveat::evaluated(kind));
         let (t, h) = table_with(with_caveats(&[(kind, 42)]));
         assert_eq!(t.warrant_of(h).unwrap().caveats.as_slice(), &[Caveat::new(kind, 42)], "carried");
@@ -262,6 +435,9 @@ fn derive_and_move_keep_the_caveats() {
 fn a_freed_slots_caveats_do_not_come_back() {
     let _g = wguard();
     let (t, h) = table_with(with_caveats(&[(caveat::OP_MASK, 0b10), (caveat::QUOTA, 2)]));
+    for _ in 0..t.free_slots() {
+        t.grant::<Port>(CapPerms::READ, 0).unwrap();
+    }
     let total = t.free_caveat_blocks() + 1;
     t.revoke_raw(h);
     assert_eq!(t.free_caveat_blocks(), total, "the block is free again");
@@ -272,6 +448,7 @@ fn a_freed_slots_caveats_do_not_come_back() {
     assert_eq!(use_op(&t, again, 0), Ok(7), "nothing of the old mask");
     assert_eq!(t.free_caveat_blocks(), total);
     // A wipe of the table frees the pool as well.
+    assert!(t.revoke_raw(again));
     let _ = t.grant_warranted(ty::PORT, CapPerms::RW_DELEGATE, 8, CapExt::NONE, with_caveats(&[(caveat::QUOTA, 1)])).unwrap();
     assert_eq!(t.free_caveat_blocks(), total - 1);
     t.clear_all();
@@ -287,7 +464,7 @@ fn an_installed_copy_keeps_the_caveats() {
     let (t, h) = table_with(with_caveats(&[(caveat::OP_MASK, 0b10)]));
     let w = t.warrant_of(h).unwrap();
     let child = crate::cap::CapTable::empty();
-    let at = CapHandle::pack(ty::PORT, 1, 3);
+    let at = CapHandle::pack_checked(ty::PORT, 1, 3).expect("handle fields fit");
     assert!(child.install_at(at, CapPerms::RW_DELEGATE, 7, &w));
     assert_eq!(child.warrant_of(at).unwrap().caveats, w.caveats);
     assert_eq!(use_op(&child, at, 0), Err(CapError::MissingPerms));
@@ -295,10 +472,10 @@ fn an_installed_copy_keeps_the_caveats() {
     // A full pool refuses the copy rather than install it unrestricted.
     let n = child.free_caveat_blocks();
     for i in 0..n {
-        let hh = CapHandle::pack(ty::PORT, 1, 10 + i as u16);
+        let hh = CapHandle::pack_checked(ty::PORT, 1, (10 + i as u16) as u32).expect("handle fields fit");
         assert!(child.install_at(hh, CapPerms::RW_DELEGATE, 1, &w));
     }
-    assert!(!child.install_at(CapHandle::pack(ty::PORT, 1, 4), CapPerms::RW_DELEGATE, 7, &w));
+    assert!(!child.install_at(CapHandle::pack_checked(ty::PORT, 1, 4).expect("handle fields fit"), CapPerms::RW_DELEGATE, 7, &w));
 }
 
 // ── A call to an endpoint the kernel hosts: the mask is over IDL ops ─────────
@@ -327,7 +504,7 @@ fn a_hosted_call_passes_an_op_mask_and_reports_it() {
     let (u, uh) = table_with(Warrant::ROOT);
     assert_eq!(hosted_resolve(&u, uh), Ok(7));
     assert_eq!(u.hosted_op_mask(uh), u64::MAX, "no caveat, every op");
-    assert_eq!(u.hosted_op_mask(CapHandle::pack(ty::PORT, 9, 200)), 0, "not a live handle: no op");
+    assert_eq!(u.hosted_op_mask(CapHandle::pack_checked(ty::PORT, 9, 200).expect("handle fields fit")), 0, "not a live handle: no op");
 }
 
 /// Passing the mask passes nothing else: a hosted call is a use, so a deadline

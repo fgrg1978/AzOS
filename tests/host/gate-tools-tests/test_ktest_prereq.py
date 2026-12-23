@@ -81,6 +81,7 @@ class KtestPrereq(unittest.TestCase):
     def test_both_ktest_rows_use_the_guards(self):
         text = (REPO / "tools/gate/rows/records.sh").read_text()
         self.assertEqual(len(re.findall(r'ktest_cpu_skip "\$log"', text)), 2)
+        self.assertEqual(len(re.findall(r'ktest_host_skip "\$log" "\$\{KTEST_QEMU_EXTRA:-\}"', text)), 2)
         self.assertEqual(len(re.findall(r'ktest_isa_absent "\$log"', text)), 1)
 
     def test_the_poe_rows_name_the_field(self):

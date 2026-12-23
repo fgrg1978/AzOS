@@ -58,7 +58,7 @@ pub trait Sys {
     fn wait(&self, addr: usize, expected: u32) -> Slept;
     /// Wakes every waiter on `addr`: a lock taken after a sleep does not keep the waiters bit.
     fn wake(&self, addr: usize);
-    /// 0 names nobody and is never recovered.
+    /// The caller's Domain ([`owner_of`]). 0 names nobody and is never recovered.
     fn me(&self) -> u32;
     /// True once the caller's task is being stopped. A peer can keep any wait loop going, so each retry asks;
     /// a process needs none, the kernel tears it down.
@@ -69,6 +69,15 @@ pub trait Sys {
 
 /// Above the two flag bits.
 pub const MAX_OWNER: u32 = u32::MAX >> LOCK_OWNER_SHIFT;
+
+/// The owner a lock word records for a Domain, by its label or by its key, which is the label's low half: a process and
+/// the kernel that opens its locks after it name it alike. Two live Domains differ here, by their slot. 0 is nobody.
+pub const fn owner_of(domain: u64) -> u32 {
+    match domain as u32 & MAX_OWNER {
+        0 if domain != 0 => MAX_OWNER,
+        owner => owner,
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct BytePipe {
@@ -170,6 +179,8 @@ impl BytePipe {
     /// # Safety
     /// `base` starts a writable mapping of [`BytePipe::region_bytes`]`(cap)` that no one
     /// uses yet. Only the header is written, so a creator may pass the first frame alone.
+    // `inline`: a kernel where nothing calls it carries no copy of it.
+    #[inline]
     pub unsafe fn init(base: usize, cap: u32) -> Option<BytePipe> {
         if base % 64 != 0 || !cap.is_power_of_two() || (cap as usize) < PIPE_BUF || cap > 1 << 30 {
             return None;

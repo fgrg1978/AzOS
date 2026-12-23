@@ -451,6 +451,7 @@ _BLOCK_START_RE = re.compile(r"^\s*(?:menu)?config\s+(\w+)\s*$")
 _OTHER_KEYWORD_RE = re.compile(
     r"^\s*(?:choice|endchoice|menu|endmenu|if|endif|comment|source|mainmenu)\b")
 _SOURCE_RE = re.compile(r'^\s*source\s+"([^"]+)"')
+_MADE_BY = {os.path.join("config", "Kconfig.userspace"): "python3 tools/build/gen_userspace_kconfig.py"}
 
 
 def kconfig_files(root: str = REPO_ROOT) -> list[str]:
@@ -462,6 +463,10 @@ def kconfig_files(root: str = REPO_ROOT) -> list[str]:
         if path in out:
             continue
         out.append(path)
+        rel = os.path.relpath(path, root)
+        if rel in _MADE_BY and not os.path.isfile(path):
+            raise SystemExit(f"kconfig_to_cargo: {rel} is generated, not committed, and this checkout has none yet: "
+                             f"run `{_MADE_BY[rel]}`")
         with open(path, encoding="utf-8") as fh:
             for line in fh:
                 m = _SOURCE_RE.match(line)
@@ -619,6 +624,42 @@ _SELECT_LINE_RE = re.compile(r"^(CONFIG_[A-Z0-9_]+)=(\S+)$")
 
 class SelectError(Exception):
     """A build selection that cannot be built from the configuration."""
+
+
+# The entries (a kernel feature, or a dependency's `crate/feature`) that only a development
+# image may turn on, by the last word of their name: a `-canary`, the TEST keys, a simulated
+# sensor. SCENARIO_LEAVES are the ones a deployment may still choose outside BOARD_QEMU
+# (a drivetrain), so a QEMU image alone refuses them outside BUILD_TYPE_DEV.
+TEST_ENTRY_LEAVES = frozenset({"dev-key", "dev-module-key", "simulated-fix"})
+SCENARIO_LEAVES = frozenset({"profile-actuation", "ring3-driver-start"})
+
+
+def is_test_entry(entry: str, leaves: frozenset = TEST_ENTRY_LEAVES) -> bool:
+    leaf = entry.rsplit("/", 1)[-1]
+    return leaf.endswith("-canary") or leaf in leaves
+
+
+def test_entries(names: list[str], feats: dict[str, list[str]], leaves: frozenset = TEST_ENTRY_LEAVES) -> set[str]:
+    """The test entries cargo turns on for `names`: the closure of their lists in
+    kernel/Cargo.toml, each entry for which `is_test_entry` holds."""
+    out: set[str] = set()
+    seen: set[str] = set()
+    todo = list(names)
+    while todo:
+        f = todo.pop()
+        if f in seen:
+            continue
+        seen.add(f)
+        if is_test_entry(f, leaves):
+            out.add(f)
+        for e in feats.get(f, []):
+            if e.startswith("dep:"):
+                continue
+            if is_test_entry(e, leaves):
+                out.add(e)
+            if "/" not in e:
+                todo.append(e)
+    return out
 
 
 def hook_symbols(hook: str, feats: dict[str, list[str]], sym_of: dict[str, str]) -> list[str]:
@@ -849,8 +890,8 @@ def enabled_features(cfg: dict[str, str]) -> list[str]:
 # at build time: `make sdk` exports each as AZOS_<SYMBOL> (a bool as 0 or 1).
 SDK_ENV_SYMBOLS = (
     "USER_ALLOC_QUARANTINE_KB", "USER_ALLOC_QUARANTINE_SLOTS", "USER_ALLOC_BLOCK_KB",
-    "USER_ALLOC_MAX_MAPS", "USER_ALLOC_RANDOMIZE", "USER_ALLOC_SEED_REQUIRED",
-    "USER_ALLOC_POISON_FREED", "SDK_THREAD_STACK_KB",
+    "USER_ALLOC_MAX_MAPS", "USER_ALLOC_THREAD_CACHE_KB", "USER_ALLOC_RANDOMIZE", "USER_ALLOC_SEED_REQUIRED",
+    "USER_ALLOC_POISON_FREED", "SDK_THREAD_STACK_KB", "USER_STACK_MAX_KB",
     "ENTROPY_UNSEEDED_FAIL_CLOSED", "ENTROPY_UNSEEDED_WAIT_MS",
 )
 

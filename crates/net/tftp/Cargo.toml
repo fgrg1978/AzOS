@@ -11,3 +11,6 @@ repository = "https://github.com/azos-project/azos"
 name = "azos_tftp"
 
 [dependencies]
+
+[lints]
+workspace = true

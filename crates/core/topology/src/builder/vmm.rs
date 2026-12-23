@@ -35,7 +35,7 @@ pub(super) fn example_guest() -> crate::types::GuestSpec<'static> {
 pub(super) const VMMD_VM: CapSpec = CapSpec {
     kind: CapKind::Endpoint,
     perms: CapPerms::READ.union(CapPerms::EXEC),
-    target: MaybeStr::from_bytes(b"vm.0"), transfer: false, ops: 0,
+    target: MaybeStr::from_bytes(b"vm.0"), transfer: false, actuator: false, ops: 0,
 };
 
 /// The vCPU endpoints the built-in row grants: `vcpu.0.k` for each vCPU the
@@ -59,7 +59,7 @@ pub(super) const fn vmmd_vcpu(k: usize) -> CapSpec<'static> {
     CapSpec {
         kind: CapKind::Endpoint,
         perms: CapPerms::READ.union(CapPerms::WRITE).union(CapPerms::EXEC),
-        target: MaybeStr::from_bytes(VMMD_VCPU_NAMES[k]), transfer: false, ops: 0,
+        target: MaybeStr::from_bytes(VMMD_VCPU_NAMES[k]), transfer: false, actuator: false, ops: 0,
     }
 }
 
@@ -67,13 +67,13 @@ pub(super) const fn vmmd_vcpu(k: usize) -> CapSpec<'static> {
 pub(super) const VMMD_CTL: CapSpec = CapSpec {
     kind: CapKind::Endpoint,
     perms: CapPerms::READ,
-    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_VMCTL), transfer: false, ops: 0,
+    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_VMCTL), transfer: false, actuator: false, ops: 0,
 };
 
 pub(super) const VMMD_DISK_TREE: CapSpec = CapSpec {
     kind: CapKind::Node,
     perms: CapPerms::RW,
-    target: MaybeStr::from_bytes(VMMD_TREE), transfer: false, ops: 0,
+    target: MaybeStr::from_bytes(VMMD_TREE), transfer: false, actuator: false, ops: 0,
 };
 
 /// `VMMD.ELF`'s authority: its VM and its vCPUs, the endpoint it serves

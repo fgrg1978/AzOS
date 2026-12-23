@@ -4,10 +4,23 @@
 # and PC boots, and the smoke runs.
 # Included by the top-level Makefile; the order of the includes there is part of the contract.
 
+# The volume a boot writes to: a copy of the built one. A configuration that asks for the board's secret (the code of the
+# first user, the companion link) gets one per copy, as each device has its own, and the text of its label is printed.
+define qemu_volume
+cp $(SYSTEM_VOLUME) $(QEMU_VOLUME)
+	@if grep -qsxE 'CONFIG_(CONSOLE_FIRST_USER|LINK_PROVISIONING_ENFORCED)=y' '$(SYSTEM_KCONFIG)'; then \
+		code="$$(python3 $(PIN_TOOL) $(QEMU_VOLUME) random --user-code-out -)" && \
+		echo "[QEMU] this device's label, asked of its first user: $$code"; fi
+endef
+
 # The system `make build` built, for the ISA $(KCONFIG_CONFIG) selects, with
 # its system volume (mk/vars.mk, "The configured system").
 qemu: build
-	cp $(SYSTEM_VOLUME) $(QEMU_VOLUME)
+	$(qemu_volume)
+	@$(if $(filter y,$(call QEMU_CONFIG,X86_BOOT_EFI)),test -z "$(QEMU_CMDLINE)$(QEMU_X86_64_UCODE)" || { echo "[EFI] cmdline and initrd are unsupported"; exit 1; },:)
+	@$(if $(filter y,$(call QEMU_CONFIG,X86_BOOT_EFI)),test "$(call QEMU_CONFIG,DRV_NVME)" = y || { echo "[EFI] the system volume is on NVMe: set DRV_NVME"; exit 1; },:)
+	@$(if $(filter y,$(call QEMU_CONFIG,X86_BOOT_EFI)),test -f "$(OVMF_CODE)" -a -f "$(OVMF_VARS)" || { echo "[EFI] set OVMF_CODE and OVMF_VARS"; exit 1; },:)
+	$(if $(filter y,$(call QEMU_CONFIG,X86_BOOT_EFI)),cp "$(OVMF_VARS)" $(X86_EFI_VARS))
 	$(QEMU_SYSTEM_$(KCONFIG_ISA)) $(if $(QEMU_CMDLINE),-append "$(QEMU_CMDLINE)")
 
 # Gate 4: native PCI enumeration on QEMU `virt`.
@@ -92,7 +105,7 @@ qemu-full-smp: build userspace $(OUT_BUILD)/disk.img
 		-global virtio-mmio.force-legacy=false \
 		-drive file=$(OUT_BUILD)/disk.img,if=none,format=raw,id=hd0 \
 		-device virtio-blk-device,drive=hd0 \
-		-netdev user,id=net0,hostfwd=udp::5555-:5555,hostfwd=tcp::8080-:8080 \
+		-netdev user,id=net0,hostfwd=udp:127.0.0.1:5555-:5555,hostfwd=tcp:127.0.0.1:8080-:8080 \
 		-device virtio-net-device,netdev=net0
 
 # Boot with a disk whose CONFIG.INI autoruns SYSTEST.ELF instead of the GPIO
@@ -127,7 +140,7 @@ qemu-full-smp-rvv: build-rvv userspace $(OUT_BUILD)/disk.img
 		-global virtio-mmio.force-legacy=false \
 		-drive file=$(OUT_BUILD)/disk.img,if=none,format=raw,id=hd0 \
 		-device virtio-blk-device,drive=hd0 \
-		-netdev user,id=net0,hostfwd=udp::5555-:5555,hostfwd=tcp::8080-:8080 \
+		-netdev user,id=net0,hostfwd=udp:127.0.0.1:5555-:5555,hostfwd=tcp:127.0.0.1:8080-:8080 \
 		-device virtio-net-device,netdev=net0 \
 		-kernel $(RISCV64_KERNEL_ELF)
 
@@ -147,7 +160,7 @@ debug: build
 	echo "[DEBUG] stopped at reset, gdbstub on 127.0.0.1:$(DEBUG_PORT); attach with:"; echo "[DEBUG]   $$cmd"; \
 	echo "[DEBUG] a slid kernel: azos-slide 0x<base> from the console's '[KASLR] image slid to 0x<base>'"; \
 	echo "[DEBUG] then: az-tasks, az-cpus, az-caps <tid>, az-dmesg [n], az-config [pattern] (Documentation/debugging.md)"
-	cp $(SYSTEM_VOLUME) $(QEMU_VOLUME)
+	$(qemu_volume)
 	$(QEMU_SYSTEM_$(KCONFIG_ISA)) -gdb tcp:127.0.0.1:$(DEBUG_PORT) -S
 
 # `make qemu` under the stall watcher (tools/dev/stall_attach.py): the console goes
@@ -161,7 +174,7 @@ STALL_MARKER ?= azos[$$]
 STALL_LIMIT ?= 300
 .PHONY: stall
 stall: build
-	cp $(SYSTEM_VOLUME) $(QEMU_VOLUME)
+	$(qemu_volume)
 	python3 tools/dev/stall_attach.py run --isa $(KCONFIG_ISA) --elf $(KERNEL_ELF) --marker '$(STALL_MARKER)' \
 		--out-dir $(OUT_BUILD)/stall-$(KCONFIG_ISA) --limit $(STALL_LIMIT) -- $(QEMU_SYSTEM_$(KCONFIG_ISA))
 
@@ -232,6 +245,15 @@ OVMF_CODE ?= $(firstword $(wildcard \
     $(addsuffix /edk2-x86_64-code.fd,$(shell qemu-system-x86_64 -L help 2>/dev/null)) \
     /usr/share/OVMF/OVMF_CODE.fd))
 OVMF_VARS ?= $(firstword $(wildcard $(dir $(OVMF_CODE))edk2-i386-vars.fd $(dir $(OVMF_CODE))OVMF_VARS.fd))
+# Own EFI: the PE32+ application already contains the measured kernel.
+X86_EFI_QEMU_ARGS = -M q35 -cpu $(QEMU_X86_64_CPU) -m $(QEMU_RAM) -smp $(QEMU_SMP) -display none -no-reboot \
+    -serial stdio -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+    -drive if=pflash,format=raw,unit=0,readonly=on,file=$(OVMF_CODE) \
+    -drive if=pflash,format=raw,unit=1,file=$(X86_EFI_VARS) \
+    -drive file=fat:$(X86_EFI_ESP),format=raw,if=none,id=esp -device ide-hd,drive=esp,bootindex=1 \
+    -drive file=$(QEMU_VOLUME),format=raw,if=none,id=efi-nvme -device nvme,serial=azos-efi,drive=efi-nvme \
+    $(subst virtio-net-device,virtio-net-pci$(comma)disable-legacy=on,$(QEMU_NIC))
+
 X86_PC_ESP := $(OUT_BUILD)/x86-pc-esp
 X86_PC_VARS := $(OUT_BUILD)/x86-pc-vars.fd
 QEMU_X86_PC_FLAGS := -M q35 -cpu $(QEMU_X86_64_CPU) -m 256M -display none -no-reboot \
@@ -300,7 +322,7 @@ qemu-aarch64-el2:
 # cases and what each judges are listed at the top of tools/gate/netboot/row.sh
 # (`x86-pxe`, `x86-http`, `riscv64-tftp`, and for each a canary that
 # sabotages the fetch and must be refused). `make netboot-uboot` builds the
-# U-Boot the riscv64 cases boot, from the owner-approved tarball, under
+# U-Boot the riscv64 cases boot, from the pinned third_party/u-boot, under
 # $(AZOS_OUT)/netboot (never in the checkout).
 NETBOOT_CASE ?= x86-pxe
 

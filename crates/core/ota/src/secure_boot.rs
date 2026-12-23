@@ -4,6 +4,7 @@
 //! An all-zero key is no trusted key. A missing file is `Unverified`, and fatal when `REQUIRE_SIG` is set.
 
 use crate::boot_trust::{BootTrust, REQUIRE_SIG};
+use crate::pure::SidecarFile;
 use azos_crypto::sha256::Sha256;
 use azos_crypto::sig::{key_array, KEY_LEN, RSIG_FILE_MAX};
 
@@ -77,6 +78,8 @@ pub enum BootTrustReason {
     NoTrustedKey,
     /// No readable `.SIG` for this slot.
     SignatureAbsent,
+    /// The volume does not say whether the slot is signed. Not the same as unsigned.
+    SignatureUnreadable,
     /// Not an `RSIG` of the configured algorithm.
     SignatureMalformed,
     /// Signer id is not the trusted key's.
@@ -100,6 +103,7 @@ impl BootTrustReason {
             BootTrustReason::Verified            => "verified",
             BootTrustReason::NoTrustedKey         => "no trusted signing key embedded (dev build)",
             BootTrustReason::SignatureAbsent      => "signature file absent",
+            BootTrustReason::SignatureUnreadable  => "signature file unreadable from disk",
             BootTrustReason::SignatureMalformed   => "signature file malformed",
             BootTrustReason::PubkeyMismatch       => "signature key does not match trusted key",
             BootTrustReason::ImageUnreadable      => "kernel image unreadable from disk",
@@ -121,25 +125,6 @@ pub fn secure_boot_sig_path(slot: u8) -> &'static [u8] {
         crate::SLOT_R => SECURE_BOOT_SIG_PATH_R,
         _             => SECURE_BOOT_SIG_PATH_A,
     }
-}
-
-/// Length of the sidecar, or 0 if it could not be opened. Padding may follow the `RSIG`.
-fn read_sig_file(path: &[u8], out: &mut [u8]) -> usize {
-    use azos_fs::{
-        fat32_mount_volume, fat32_open, fat32_read, fat32_close, open_flags,
-    };
-
-    let vol = match fat32_mount_volume() {
-        Ok(v)  => v,
-        Err(_) => return 0,
-    };
-    let file = match fat32_open(vol, path, open_flags::READ) {
-        Ok(f)  => f,
-        Err(_) => return 0,
-    };
-    let n = fat32_read(file, out).unwrap_or(0);
-    let _ = fat32_close(file);
-    n
 }
 
 /// Digest and length of the image at `path`, or `None` if it could not be read. The manifest signs the digest.
@@ -260,12 +245,12 @@ fn verify_signed_image(
     }
 
     let mut sig_buf = [0u8; SECURE_BOOT_SIG_FILE_MAX];
-    let n = read_sig_file(sig_path, &mut sig_buf);
-    if n == 0 {
-        return (BootTrust::Unverified, BootTrustReason::SignatureAbsent, 0);
+    // Padding may follow the `RSIG`.
+    match crate::pure::ota_sidecar_read(crate::root_file::read_root_file(sig_path, &mut sig_buf)) {
+        SidecarFile::Bytes(n) => verify_sidecar(&sig_buf[..n], image),
+        SidecarFile::Absent => (BootTrust::Unverified, BootTrustReason::SignatureAbsent, 0),
+        SidecarFile::Unreadable => (BootTrust::Failed, BootTrustReason::SignatureUnreadable, 0),
     }
-
-    verify_sidecar(&sig_buf[..n], image)
 }
 
 /// Shape, then signer, then length, then the signature. The signer id is compared in constant time.

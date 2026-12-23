@@ -21,10 +21,11 @@ fn flight_tick() {
     }
 }
 
-fn arm_escs() {
+fn arm_escs() -> bool {
     ESC_ARMS.fetch_add(1, SeqCst);
-    esc_arm();
+    let armed = esc_arm();
     flight_tick();
+    armed
 }
 
 fn arm_flight() -> bool {
@@ -40,13 +41,22 @@ fn disarm_flight() {
     FLIGHT_ON.store(false, SeqCst);
 }
 
-fn steps() -> ArmSteps {
-    ArmSteps { arm_escs, disarm_escs: esc_disarm, arm_flight, disarm_flight, latched: estop_is_active }
+fn end_flight() -> bool {
+    disarm_flight();
+    true
 }
 
-fn arm_as_the_latch_lands() {
-    esc_arm();
+fn steps() -> ArmSteps {
+    ArmSteps {
+        arm_escs, disarm_escs: esc_disarm, arm_flight, end_flight, refused: estop_is_active, arming: estop_arming,
+        armed: || FLIGHT_ON.load(SeqCst) && esc_is_armed(),
+    }
+}
+
+fn arm_as_the_latch_lands() -> bool {
+    let armed = esc_arm();
     estop_activate();
+    armed
 }
 
 fn start() {
@@ -101,6 +111,24 @@ fn latch_during_arm_disarms() {
     estop_release(ReleaseAuthority::for_test());
 }
 
+fn arm_across_a_stop_and_release() -> bool {
+    let armed = esc_arm();
+    estop_activate();
+    estop_release(ReleaseAuthority::for_test());
+    armed
+}
+
+/// **Canary** (`esc-arm-recheck-canary`): a stop and its release during the arm leave the latch clear, and only the arming number shows it.
+#[test]
+fn arm_across_stop_release() {
+    let _g = super::envelope::serial();
+    start();
+    let mut s = steps();
+    s.arm_escs = arm_across_a_stop_and_release;
+    assert!(!arm_escs_then_flight(&s), "an arm granted before a stop and its release stood");
+    nothing_armed();
+}
+
 /// **Canary** (`esc-arm-order-canary`): the controller arms first, so the tick between the two steps is refused its throttle.
 #[test]
 fn mid_arm_tick_skips_failsafe() {
@@ -113,6 +141,37 @@ fn mid_arm_tick_skips_failsafe() {
     esc_disarm();
     disarm_flight();
     estop_release(ReleaseAuthority::for_test());
+}
+
+/// Mutant `arm-step-ignores-escs`: the controller is armed over ESCs that refused.
+#[test]
+fn refused_escs_refuse_arm() {
+    let _g = super::envelope::serial();
+    start();
+    let held = azos_drv_actuator::pwm::hold_channel_for_test(1);
+    assert!(!console_arm(), "a drone with a held motor armed");
+    nothing_armed();
+    drop(held);
+    assert!(console_arm());
+    esc_disarm();
+    disarm_flight();
+}
+
+/// Mutant `arm-step-rearms-in-flight`: a second arm writes 0 to the ESCs of a drone that flies.
+#[test]
+fn second_arm_leaves_throttles() {
+    let _g = super::envelope::serial();
+    start();
+    clear_hooks_for_test();
+    assert!(console_arm());
+    assert!(esc_set_throttle(3, 600));
+    let held = azos_drv_actuator::pwm::hold_channel_for_test(1);
+    assert!(console_arm(), "a repeated arm was refused, and a refused arm disarms");
+    drop(held);
+    assert_eq!(azos_drv_actuator::pwm::pwm_duty_pct(3), Some(60), "a repeated arm cut a flying drone");
+    assert_eq!(ESC_ARMS.load(SeqCst), 1);
+    esc_disarm();
+    disarm_flight();
 }
 
 #[test]

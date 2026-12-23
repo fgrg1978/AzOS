@@ -103,6 +103,15 @@ pub fn nv(old: &Digest, operand: &[u8], offset: u16, op: u16, index: &Name) -> D
     hash(&[old, &wire::CC_POLICY_NV.to_be_bytes(), &args, index])
 }
 
+pub fn command_code(old: &Digest, cc: u32) -> Digest {
+    hash(&[old, &wire::CC_POLICY_COMMAND_CODE.to_be_bytes(), &cc.to_be_bytes()])
+}
+
+/// The policy of a bound NV index: its one command, then the board PCRs `mask` at `values`.
+pub fn bound(cc: u32, mask: u32, values: &Digest) -> Result<Digest, Error> {
+    pcr(&command_code(&ZERO, cc), mask, values)
+}
+
 pub fn or(branches: &[Digest]) -> Digest {
     let mut h = Sha256::new();
     h.update(&ZERO);
@@ -131,7 +140,7 @@ pub fn approved_branches(stage: &Digest, epoch: u32, key: &Name) -> [Digest; 8] 
     let checked = or(&floor_branches(stage, epoch, key));
     let mut branches = [ZERO; 8];
     for (branch, cc) in branches.iter_mut().zip(ROOT_COMMANDS) {
-        *branch = hash(&[&checked, &wire::CC_POLICY_COMMAND_CODE.to_be_bytes(), &cc.to_be_bytes()]);
+        *branch = command_code(&checked, cc);
     }
     let written = floor_names(key, true).map(|name| (name, floor_bits(epoch)));
     let unwritten = floor_names(key, false).map(|name| (name, 0));

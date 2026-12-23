@@ -17,6 +17,8 @@ azos_drv_api = { path = "../../../../../crates/drivers/api" }
 # `const` asserts. Same "real crate, not a
 # shim" treatment as `azos_drv_api` above.
 azos_abi = { path = "../../../../../crates/core/abi" }
+# The device-order barrier `hold.rs` and `pwm_hold.rs` (pulled in verbatim) call.
+azos_common = { path = "../../../../../crates/core/common" }
 # The `Spi`, `Can`, `Uart` and `Adc` traits the port stand-ins in `h3_ports.rs`
 # implement (real, pure, host-buildable).
 azos_devif = { path = "../../../../../crates/core/devif" }
@@ -40,4 +42,4 @@ azos_hwbus = { path = "../../../../../crates/drivers/hwbus" }
 # the condition stays visible in the source. Same treatment, and the same
 # reason, as tests/host/drivers-tests/Cargo.toml.
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("starfive", "spacemit", "instances-reuse-canary", "instances-no-drain-canary", "sensor-drop-canary", "sensor-reserve-canary", "pid-no-rebaseline-canary", "pid-max-dt-fixed-canary"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("starfive", "spacemit", "instances-reuse-canary", "instances-no-drain-canary", "sensor-drop-canary", "sensor-reserve-canary", "pid-no-rebaseline-canary", "pid-max-dt-fixed-canary", "clock-first-step-unbounded-canary", "clock-step-window-reset-canary", "clock-floor-skip-canary", "clock-delay-floor-skip-canary", "clock-pending-reset-canary"))'] }

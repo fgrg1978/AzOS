@@ -26,6 +26,7 @@
 //! The table and the dead list are held whole in memory.
 //! Rewriting a record rewrites its file from the first changed entry.
 //! `check` and the bitmap rebuild walk every retained tree.
+//! No snapshot is taken while blocks are held for swap ([`super::swap`]): the state it retains would have no swap object.
 
 use alloc::collections::BTreeMap;
 use alloc::vec;
@@ -189,6 +190,7 @@ pub(super) fn load_aux<D: BlockDev>(core: &mut Core<D>, sb: &Superblock) -> Resu
         if raw.len() % DEAD_REC_SIZE != 0 {
             return Err(Error::Corrupt("dead list size"));
         }
+        let mut remaining = core.geo.block_count - core.geo.data_start;
         for c in raw.chunks(DEAD_REC_SIZE) {
             let e = DeadEnt::decode(c);
             let end = e.disk_blk.checked_add(e.nblocks as u64).ok_or(Error::Corrupt("dead run"))?;
@@ -205,6 +207,7 @@ pub(super) fn load_aux<D: BlockDev>(core: &mut Core<D>, sb: &Superblock) -> Resu
             if !held(&core.snaps, e.born, e.died) {
                 return Err(Error::Corrupt("dead run no snapshot names"));
             }
+            remaining = remaining.checked_sub(e.nblocks as u64).ok_or(Error::Corrupt("dead blocks exceed volume"))?;
             core.dead.push(e);
         }
     }
@@ -274,11 +277,15 @@ impl<D: BlockDev> Volume<D> {
     }
 
     /// Retain the current state. Commit the open transaction first, so the snapshot is durable data.
-    /// Then commit the new record. Returns the generation it retains. Refused while a change group is open.
+    /// Then commit the new record. Returns the generation it retains.
+    /// Refused, with nothing committed, while a change group is open or blocks are held for swap ([`Error::SwapHeld`]).
     pub fn snapshot_create(&mut self, label: &[u8]) -> Result<u64, Error> {
         self.begin()?;
         if self.in_group() {
             return Err(Error::GroupOpen);
+        }
+        if !self.core.bitmap.held().is_empty() && !cfg!(feature = "azvol-swap-snapshot-canary") {
+            return Err(Error::SwapHeld);
         }
         self.commit()?;
         let id = self.core.gen;

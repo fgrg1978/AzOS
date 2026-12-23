@@ -5,7 +5,11 @@
 # register the ISA crate or the EL2 monitor reaches itself; a driver's register
 # goes through azos_drvkit::Mmio instead.
 3	crates/core/libsys/src/dev.rs	secrets zeroed on the stack
-24	crates/core/libsys/src/lib.rs	the vDSO and task pages, in RAM
-4	crates/core/libsys/src/ring.rs	a shared ring window
+8	crates/core/libsys/src/lib.rs	the vDSO page, in RAM
+5	crates/core/libsys/src/ring.rs	a shared ring window
+2	crates/core/libsys/src/task_page.rs	the calling thread's vDSO page, in RAM
 1	crates/core/stdrt/src/entropy.rs	a message zeroed on the stack
-7	crates/core/stdrt/src/time.rs	the vDSO page
+1	crates/core/stdrt/src/identity.rs	the task page's domain label, in RAM
+5	crates/core/stdrt/src/time.rs	the vDSO page
+1	userspace/tests/stress/src/life.rs	static image data
+3	userspace/tests/stress/src/map.rs	user mapped pages

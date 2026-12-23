@@ -105,7 +105,7 @@ fn root_and_tmp_are_two_file_systems() {
     assert_eq!(get(b"/same").as_deref(), Some(&b"root"[..]));
     assert_eq!(get(b"/tmp/same").as_deref(), Some(&b"tmp"[..]));
     assert_eq!(tmpfs_h::size(b"same"), Some(3), "/tmp/same is the /tmp instance's");
-    assert_eq!(vfs::vfs_rename(b"/same", b"/tmp/moved"), Err(FsErr::Invalid), "no rename across mounts");
+    assert_eq!(vfs::vfs_rename(b"/same", b"/tmp/moved"), Err(FsErr::CrossDevice), "no rename across mounts");
     assert_eq!(vfs::vfs_unlink(b"/same"), Ok(()));
     assert_eq!(vfs::vfs_unlink(b"/tmp/same"), Ok(()));
     assert_eq!(vfs::vfs_statfs(b"/").unwrap().fs_type, tmpfs::FS_TYPE_TMPFS);
@@ -193,6 +193,26 @@ fn only_tmp_evicts_and_root_refuses() {
     let root = vfs::vfs_statfs(b"/").unwrap();
     assert_eq!(root.blocks_free, root.blocks, "nothing is left on /");
     tmpfs_h::clear();
+}
+
+/// Another open cuts or grows the file: the end is where the file ends now.
+/// Canary `seek-end-cached-canary`: a write after `lseek(0, SEEK_END)` leaves a hole.
+#[test]
+fn seek_finds_the_current_end() {
+    let _g = serial();
+    setup();
+    let mut t = ScratchFds::new();
+    assert!(put(b"/tmp/e", b"0123456789"));
+    let fd = vfs::vfs_open(&mut t, b"/tmp/e", O_RDWR);
+    assert_eq!(vfs::vfs_lseek(&mut t, fd, 0, vfs::SEEK_END), 10);
+    assert_eq!(vfs::vfs_truncate(b"/tmp/e", 4), Ok(()));
+    assert_eq!(vfs::vfs_lseek(&mut t, fd, 0, vfs::SEEK_END), 4, "cut by its name");
+    let other = vfs::vfs_open(&mut t, b"/tmp/e", vfs::O_WRONLY | vfs::O_APPEND);
+    assert_eq!(vfs::vfs_write(&mut t, other, b"abc".as_ptr(), 3), 3);
+    assert_eq!(vfs::vfs_lseek(&mut t, fd, -1, vfs::SEEK_END), 6, "grown by another open");
+    vfs::vfs_close(&mut t, other);
+    vfs::vfs_close(&mut t, fd);
+    assert_eq!(vfs::vfs_unlink(b"/tmp/e"), Ok(()));
 }
 
 /// **Canary.** `State::remove` freeing a file that is still open: the descriptor's write after the unlink fails and its bytes are gone.
@@ -294,8 +314,8 @@ fn names_have_a_bound_and_paths_are_the_vfs_limit() {
     assert!(put(file.as_bytes(), b"deep"), "a file 8 directories down");
     assert_eq!(get(file.as_bytes()).as_deref(), Some(&b"deep"[..]));
     assert_eq!(vfs::vfs_stat(file.as_bytes()).map(|s| s.size), Some(4));
-    let over = format!("{dir}/{comp}");
-    assert!(over.len() - "/tmp".len() >= vfs::MAX_PATH);
+    let over = format!("/tmp{}", format!("/{comp}").repeat(vfs::MAX_PATH / (comp.len() + 1) + 1));
+    assert!(over.len() - "/tmp".len() > vfs::MAX_PATH);
     assert_eq!(vfs::vfs_mkdir(over.as_bytes()), Err(FsErr::NameTooLong));
     assert!(!put(format!("{over}/f").as_bytes(), b"x"));
     assert_eq!(vfs::vfs_rename(file.as_bytes(), over.as_bytes()), Err(FsErr::NameTooLong));
@@ -315,9 +335,8 @@ fn a_doubled_slash_routes_to_the_same_mount() {
     assert_eq!(vfs::vfs_unlink(b"/tmp//dd/g"), Ok(()));
     assert_eq!(vfs::vfs_rmdir(b"//tmp//dd"), Ok(()));
     // Nothing went into `/`'s own `tmp` directory (the one the mount shadows).
-    use vfs::FileSystem as _;
     let mut e = DirEnt::new();
-    assert_eq!(tmpfs::TMPFS_ROOT.readdir(b"tmp", 0, &mut e), Ok(None));
+    assert_eq!(vfs::entry_from(&tmpfs::TMPFS_ROOT, b"tmp", 0, 0, &mut e), Ok(None));
     tmpfs_h::clear();
 }
 
@@ -398,4 +417,50 @@ fn there_is_no_dev_tree() {
     assert!(vfs::vfs_open(&mut t, b"/dev/stdin", O_RDONLY) < 0, "no /dev/stdin");
     assert!(vfs::vfs_open(&mut t, b"/dev/null", O_WRONLY | O_CREAT) < 0, "no /dev to create in");
     assert!(vfs::vfs_stat(b"/dev").is_none());
+}
+
+/// Every instance counts in one budget: what one holds the other cannot take, `/tmp` makes room only from its own files and never
+/// takes the last eighth, which stays for `/`, and a file that shrinks, goes or is not written gives its bytes back.
+///
+/// Mutants `tmpfs-total-ignored`, `tmpfs-total-kept`, `tmpfs-scratch-takes-all`, `tmpfs-inside-write-counted`.
+#[test]
+fn instances_share_one_total() {
+    use vfs::FileSystem;
+    const KB: usize = 1024;
+    static BUDGET: tmpfs::Budget = tmpfs::Budget::new(160 * KB);
+    static KEEPS: tmpfs::TmpFs = tmpfs::TmpFs::sharing(false, &BUDGET);
+    static SCRATCH: tmpfs::TmpFs = tmpfs::TmpFs::sharing(true, &BUDGET);
+    let write = |fs: &tmpfs::TmpFs, name: &[u8], at: usize, len: usize| -> Result<usize, FsErr> {
+        let key = fs.key_for(name).unwrap();
+        fs.create(&key)?;
+        fs.write_at(&fs.key_for(name).unwrap(), at as u64, &vec![7u8; len])
+    };
+    let gone = |fs: &tmpfs::TmpFs, name: &[u8]| fs.unlink(&fs.key_for(name).unwrap()).unwrap();
+    let blocks = || (KEEPS.statfs().unwrap().blocks as usize / KB, SCRATCH.statfs().unwrap().blocks as usize / KB);
+    let free = || (KEEPS.statfs().unwrap().blocks_free as usize / KB, SCRATCH.statfs().unwrap().blocks_free as usize / KB);
+    assert_eq!((blocks(), free()), ((160, 140), (160, 140)), "less than one instance's own bound");
+
+    assert_eq!(write(&KEEPS, b"a", 0, 100 * KB), Ok(100 * KB));
+    assert_eq!(free(), (60, 40));
+    assert_eq!(write(&SCRATCH, b"x", 0, 41 * KB), Err(FsErr::NoSpace), "the other instance holds the rest");
+    assert_eq!(write(&SCRATCH, b"x", 0, 30 * KB), Ok(30 * KB));
+    assert_eq!(write(&KEEPS, b"b", 0, 31 * KB), Err(FsErr::NoSpace), "scratch files are not evicted for /");
+    assert_eq!(write(&SCRATCH, b"y", 0, 40 * KB), Ok(40 * KB), "its own oldest file made room");
+    assert_eq!(SCRATCH.stat(&SCRATCH.key_for(b"x").unwrap()).err(), Some(FsErr::NotFound));
+
+    // `/tmp` is full, and `/` still has its share.
+    assert_eq!(free(), (20, 0));
+    assert_eq!(write(&KEEPS, b"b", 0, 20 * KB), Ok(20 * KB), "a full /tmp blocks /");
+    assert_eq!(free(), (0, 0));
+
+    // A write inside a file takes nothing, one that grows it does.
+    assert_eq!(write(&KEEPS, b"a", 10, KB), Ok(KB));
+    assert_eq!(write(&SCRATCH, b"y", 10, KB), Ok(KB), "the total is past what /tmp may bring it to, and this adds nothing");
+    assert_eq!(write(&KEEPS, b"a", 100 * KB, 1), Err(FsErr::NoSpace));
+    KEEPS.truncate(&KEEPS.key_for(b"a").unwrap(), 20 * KB as u64).unwrap();
+    assert_eq!(free(), (80, 60));
+    gone(&KEEPS, b"a");
+    gone(&KEEPS, b"b");
+    gone(&SCRATCH, b"y");
+    assert_eq!(free(), (160, 140));
 }

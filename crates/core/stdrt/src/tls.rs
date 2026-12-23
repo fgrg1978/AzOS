@@ -2,12 +2,17 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Thread registry, and the keyed thread-local storage `std` uses.
 //!
-//! Keyed, not segment-based. The image has no `PT_TLS`, and an x86_64 main thread
-//! has no call that sets a thread pointer. The running thread's block is found from
-//! its stack pointer, in a registry of stack ranges: one range per live thread
-//! `crate::thread` started, and a pointer outside every range is the main thread.
-//! One registry per process, at most [`MAX_THREADS`] entries. The kernel allows 16
-//! live threads of a process.
+//! Keyed, not segment-based. The image has no `PT_TLS`, so the thread pointer holds no
+//! segment. The running thread's block is found from its stack pointer, in a registry
+//! of stack ranges: one range per live thread `crate::thread` started, and the range
+//! of the main stack. A stack pointer outside every range belongs to a thread this
+//! layer did not start: it has no block and no cache.
+//! One registry per process, at most [`MAX_THREADS`] entries.
+//!
+//! A thread this layer started or adopted also carries the address of its own cell in
+//! its thread pointer ([`Registry::tp_of`]), and [`Registry::key_get_tp`] answers from
+//! that in constant time. The thread pointer is a shortcut: a value that is not one of
+//! this registry's cells is not believed, and the stack pointer decides.
 //!
 //! A key carries a generation. The value handed out is `generation << 8 | (index + 1)`,
 //! and that generation moves when the key is destroyed. A stored value keeps the
@@ -21,8 +26,15 @@
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
-/// Registry capacity. The kernel allows 16 live threads of a process.
+/// Registry capacity, and so the most live threads of a program on this SDK: a create past it is `Again`, whatever the kernel allows (Kconfig `GROUP_THREADS_MAX`).
 pub const MAX_THREADS: usize = 32;
+/// The parallelism `std` reports on a machine with these CPUs online: at most half the threads a process may have,
+/// since a program starts that many workers beside its own threads. 0 only for an empty mask.
+pub fn parallelism(online: &[u64]) -> usize {
+    let cpus: u32 = online.iter().map(|w| w.count_ones()).sum();
+    (cpus as usize).min(MAX_THREADS / 2)
+}
+
 /// How many keys one process can create.
 pub const KEYS_MAX: usize = 128;
 /// Destructor rounds at thread exit before giving up on a value that keeps
@@ -49,12 +61,17 @@ struct Slot {
     tls: AtomicPtr<Block>,
 }
 
+const SLOT_SIZE: usize = core::mem::size_of::<Slot>();
+const TLS_AT: usize = core::mem::offset_of!(Slot, tls);
+
 const EMPTY_SLOT: Slot = Slot { lo: AtomicUsize::new(0), hi: AtomicUsize::new(0), tls: AtomicPtr::new(ptr::null_mut()) };
 
 /// The registry, the key table, and the block allocator.
 pub struct Registry {
     slots: [Slot; MAX_THREADS],
     main: AtomicPtr<Block>,
+    main_lo: AtomicUsize,
+    main_hi: AtomicUsize,
     key_used: [AtomicBool; KEYS_MAX],
     /// Destructor stored as a usize, 0 for none, so the table stays atomic.
     key_dtor: [AtomicUsize; KEYS_MAX],
@@ -79,6 +96,8 @@ impl Registry {
         Registry {
             slots: [EMPTY_SLOT; MAX_THREADS],
             main: AtomicPtr::new(ptr::null_mut()),
+            main_lo: AtomicUsize::new(0),
+            main_hi: AtomicUsize::new(0),
             key_used: [const { AtomicBool::new(false) }; KEYS_MAX],
             key_dtor: [const { AtomicUsize::new(0) }; KEYS_MAX],
             key_gen: [const { AtomicU32::new(0) }; KEYS_MAX],
@@ -106,13 +125,19 @@ impl Registry {
         self.slots[i].lo.store(0, Ordering::Release);
     }
 
-    /// Cell for the block of the thread whose stack pointer is `sp`.
+    /// The main thread's stack, `[lo, hi)`. Until it is set no stack pointer is the main thread's.
+    pub fn set_main(&self, lo: usize, hi: usize) {
+        self.main_lo.store(lo, Ordering::Release);
+        self.main_hi.store(hi, Ordering::Release);
+    }
+
+    /// Cell for the block of the thread whose stack pointer is `sp`; `None` for a stack this registry does not know.
     ///
     /// `lo` and `hi` are separate words, so a reader can pair the `lo` of a thread
     /// that already released the slot with the `hi` of the next claim. That range
     /// covers neither stack. `lo` is read again after `hi`. It moves on every release
     /// and every claim, and a moved `lo` is not a match.
-    fn cell(&self, sp: usize) -> &AtomicPtr<Block> {
+    fn cell(&self, sp: usize) -> Option<&AtomicPtr<Block>> {
         for s in self.slots.iter() {
             let lo = s.lo.load(Ordering::Acquire);
             if lo == 0 || sp < lo {
@@ -120,14 +145,43 @@ impl Registry {
             }
             let hi = s.hi.load(Ordering::Acquire);
             if sp < hi && s.lo.load(Ordering::Acquire) == lo {
-                return &s.tls;
+                return Some(&s.tls);
             }
         }
-        &self.main
+        let (lo, hi) = (self.main_lo.load(Ordering::Acquire), self.main_hi.load(Ordering::Acquire));
+        if cfg!(feature = "tls-foreign-main-canary") {
+            return Some(&self.main);
+        }
+        (sp >= lo && sp < hi).then_some(&self.main)
     }
 
-    fn block(&self, sp: usize, create: bool) -> *mut Block {
-        let cell = self.cell(sp);
+    /// Whether the thread at `sp` is the main thread or one this registry holds a slot for.
+    pub fn knows(&self, sp: usize) -> bool {
+        self.cell(sp).is_some()
+    }
+
+    /// The value for a thread pointer: the address of the cell of slot `slot`, or of the main thread's with `None`.
+    pub fn tp_of(&self, slot: Option<usize>) -> usize {
+        match slot {
+            Some(i) => ptr::addr_of!(self.slots[i].tls) as usize,
+            None => ptr::addr_of!(self.main) as usize,
+        }
+    }
+
+    fn cell_at_tp(&self, tp: usize) -> Option<&AtomicPtr<Block>> {
+        if tp == ptr::addr_of!(self.main) as usize {
+            return Some(&self.main);
+        }
+        let off = tp.wrapping_sub(self.slots.as_ptr() as usize);
+        (off < MAX_THREADS * SLOT_SIZE && (cfg!(feature = "tls-tp-unchecked-canary") || off % SLOT_SIZE == TLS_AT)).then(|| &self.slots[off / SLOT_SIZE].tls)
+    }
+
+    /// Whether `tp` is one of this registry's cells.
+    pub fn owns_tp(&self, tp: usize) -> bool {
+        self.cell_at_tp(tp).is_some()
+    }
+
+    fn block_in(&self, cell: &AtomicPtr<Block>, create: bool) -> *mut Block {
         let b = cell.load(Ordering::Acquire);
         if !b.is_null() || !create {
             return b;
@@ -171,10 +225,20 @@ impl Registry {
         self.key_used[i].load(Ordering::Acquire) && self.key_gen[i].load(Ordering::Acquire) == g
     }
 
-    /// Value of the thread at `sp` under `k`. Null if never set, or if `k` is not live.
+    /// Value of the thread at `sp` under `k`. Null if never set, if `k` is not live, or if `sp` is a stack this registry does not know.
     pub fn key_get(&self, sp: usize, k: usize) -> *mut u8 {
+        self.get_in(self.cell(sp), k)
+    }
+
+    /// [`Registry::key_get`] for the thread whose thread pointer is `tp` (a cell of this registry; anything else answers null).
+    pub fn key_get_tp(&self, tp: usize, k: usize) -> *mut u8 {
+        self.get_in(self.cell_at_tp(tp), k)
+    }
+
+    fn get_in(&self, cell: Option<&AtomicPtr<Block>>, k: usize) -> *mut u8 {
         let Some((i, g)) = split(k) else { return ptr::null_mut() };
-        let b = self.block(sp, false);
+        let Some(cell) = cell else { return ptr::null_mut() };
+        let b = self.block_in(cell, false);
         if b.is_null() || !self.live(i, g) {
             return ptr::null_mut();
         }
@@ -189,18 +253,28 @@ impl Registry {
     }
 
     /// Set the value of the thread at `sp` under `k`. `false` if the block could
-    /// not be allocated, or if `k` is not live. A value left under a destroyed key
-    /// at this index is overwritten, not destroyed.
+    /// not be allocated, if `k` is not live, or if `sp` is a stack this registry does not know.
+    /// A value left under a destroyed key at this index is overwritten, not destroyed.
     pub fn key_set(&self, sp: usize, k: usize, v: *mut u8) -> bool {
+        self.set_in(self.cell(sp), k, v)
+    }
+
+    /// [`Registry::key_set`] for the thread whose thread pointer is `tp`.
+    pub fn key_set_tp(&self, tp: usize, k: usize, v: *mut u8) -> bool {
+        self.set_in(self.cell_at_tp(tp), k, v)
+    }
+
+    fn set_in(&self, cell: Option<&AtomicPtr<Block>>, k: usize, v: *mut u8) -> bool {
         let Some((i, g)) = split(k) else { return false };
+        let Some(cell) = cell else { return false };
         if !self.live(i, g) {
             return false;
         }
-        let b = self.block(sp, true);
+        let b = self.block_in(cell, true);
         if b.is_null() {
             return false;
         }
-        // SAFETY: as in `key_get`.
+        // SAFETY: as in `get_in`.
         unsafe {
             (*b).vals[i].store(v, Ordering::Relaxed);
             (*b).gens[i].store(g, Ordering::Relaxed);
@@ -211,7 +285,7 @@ impl Registry {
     /// Run destructors for the thread at `sp`, then free its block. A value whose
     /// key is gone, or has been reused, is dropped with no destructor.
     pub fn run_dtors(&self, sp: usize) {
-        let cell = self.cell(sp);
+        let Some(cell) = self.cell(sp) else { return };
         let b = cell.load(Ordering::Acquire);
         if b.is_null() {
             return;

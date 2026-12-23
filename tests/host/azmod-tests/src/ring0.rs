@@ -36,6 +36,14 @@ struct FakeKernel {
     /// What the kernel was built with: by default what `make az` builds a
     /// module of its ISA with.
     hardening: u8,
+    /// The entry returns this.
+    entry_returns: i32,
+    /// The floor store cannot keep a new epoch.
+    store_fails: bool,
+    /// The posture stops a module whose floor was not kept.
+    strict: bool,
+    /// How many floors were held when the entry ran.
+    floors_at_entry: usize,
 }
 
 impl FakeKernel {
@@ -51,6 +59,10 @@ impl FakeKernel {
             seals: Vec::new(),
             unseals: Vec::new(),
             hardening: built_hardening(isa),
+            entry_returns: 0,
+            store_fails: false,
+            strict: false,
+            floors_at_entry: usize::MAX,
         }
     }
 
@@ -83,9 +95,15 @@ impl Kernel for FakeKernel {
         }
     }
     fn raise_floor(&mut self, name: &[u8], epoch: u32) -> bool {
+        if self.store_fails {
+            return false;
+        }
         let f = self.floors.entry(name.to_vec()).or_insert(0);
         *f = (*f).max(epoch);
         true
+    }
+    fn strict_floor(&self) -> bool {
+        self.strict
     }
     fn slot(&mut self, slot: usize) -> Option<(u64, u64)> {
         (slot < SLOTS).then(|| (POOL + slot as u64 * SLOT_BYTES, SLOT_BYTES))
@@ -131,7 +149,8 @@ impl Kernel for FakeKernel {
     }
     fn enter(&mut self, _addr: u64, _grants: &[Grant]) -> i32 {
         self.entered += 1;
-        0
+        self.floors_at_entry = self.floors.len();
+        self.entry_returns
     }
     fn hardening(&self) -> u8 {
         self.hardening
@@ -350,7 +369,7 @@ fn ring0_refuses_weaker_module() {
         assert_eq!(h.load(&file, b"INA219.AZ", &EXPORTS).err(), Some(Refusal::Hardening(missing)), "{name}");
         let k = &h.platform.kernel;
         assert!(k.seals.is_empty() && k.mem.iter().all(|&b| b == 0xa5) && k.entered == 0, "{name}: nothing written");
-        assert!(super::host(isa).load(&file, b"INA219.AZ", &EXPORTS).is_ok(), "{name}: ring 3 requires none");
+        assert!(super::host(isa).load(&file, b"INA219.AZ", &EXPORTS).is_ok(), "{name}: a ring-3 host built without defences requires none");
     }
 }
 
@@ -366,6 +385,42 @@ fn ring0_riscv64_has_no_pads() {
     assert!(k.seals.is_empty() && k.mem.iter().all(|&b| b == 0xa5) && k.entered == 0, "nothing written");
     h.platform.kernel.hardening = 0;
     assert!(h.load(&file, b"INA219.AZ", &EXPORTS).is_ok());
+}
+
+/// The kernel raises the floor only once the module's entry returned success: none is held while the entry runs, a failed entry leaves none and unseals the text,
+/// and a load that follows at a lower epoch is still admitted.
+/// **Canary** `floor-before-entry-canary`.
+#[test]
+fn ring0_floor_follows_the_entry() {
+    for (name, isa) in ISAS {
+        let p = payload(&module(name));
+        let mut h = host(isa, KIT_NEAR);
+        h.platform.kernel.entry_returns = 1;
+        assert_eq!(h.load(&sign(&p, RsigKind::Module, 4), b"INA219.AZ", &EXPORTS).err(), Some(Refusal::Entry), "{name}");
+        assert!(h.platform.kernel.floors.is_empty(), "{name}: a failed entry raised nothing");
+        assert!(!h.platform.kernel.seals.is_empty() && h.platform.kernel.unseals.len() == h.platform.kernel.seals.len(), "{name}: and left nothing executable");
+        h.platform.kernel.entry_returns = 0;
+        h.load(&sign(&p, RsigKind::Module, 2), b"INA219.AZ", &EXPORTS).unwrap();
+        assert_eq!(h.platform.kernel.floors_at_entry, 0, "{name}: none held while the entry ran");
+        assert_eq!(h.platform.kernel.floors.get(&b"INA219".to_vec()), Some(&2), "{name}");
+    }
+}
+
+/// A floor that could not be kept stops the module in a strict posture (refused, text unsealed, grants taken back), and elsewhere lets it run with the mark set.
+/// **Canary** `unkept-floor-ignored-canary`.
+#[test]
+fn ring0_unkept_floor_by_posture() {
+    for (name, isa) in ISAS {
+        let file = module(name);
+        let mut h = host(isa, KIT_NEAR);
+        h.platform.kernel.store_fails = true;
+        h.platform.kernel.strict = true;
+        assert_eq!(h.load(&file, b"INA219.AZ", &EXPORTS).err(), Some(Refusal::Floor), "{name}");
+        let k = &h.platform.kernel;
+        assert!(h.running().is_none() && k.bound == 0 && k.unseals.len() == k.seals.len() && !k.exec.iter().any(|&e| e), "{name}: nothing left running");
+        h.platform.kernel.strict = false;
+        assert!(h.load(&file, b"INA219.AZ", &EXPORTS).is_ok() && h.floor_unkept(), "{name}: runs, marked");
+    }
 }
 
 /// The INA219.AZ of x86_64 with its retpoline renamed away, rebound and

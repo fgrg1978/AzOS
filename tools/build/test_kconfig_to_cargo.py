@@ -399,9 +399,10 @@ def test_embedded_ram_size_comes_through() -> None:
         # feature, the always-on base features and no robot one. A small board
         # starts only the drivers its topology names: no virtio-input and no
         # virtio-snd. A
-        # board is a release build: secure boot is enforced by default.
+        # board is a release build: secure boot is enforced by default, and the
+        # update key set is on with the boot slots.
         want = sorted([f for f in ALWAYS_BASE if f not in ("virtio-input", "virtio-snd", "rtc")]
-                      + ["secure-boot-enforced", "fw-device-tree"])
+                      + ["secure-boot-enforced", "fw-device-tree", "key-rotation"])
         assert sorted(features) == want, (
             f"expanded embedded config emitted features {features}; expected {want}"
         )
@@ -447,6 +448,8 @@ def test_limits_that_do_not_fit_the_ram_are_refused() -> None:
     The kernel heap (KERNEL_HEAP_SIZE, a ceiling the heap takes pages under on
     demand) above RAM_SIZE is refused, and so are kernel stacks for MAX_TASKS
     tasks (4096 x 32 KiB = 128 MiB) that reach RAM_SIZE, each with its message.
+    The tmpfs data of every instance plus one instance's growth copy (TMPFS_TOTAL_KB + TMPFS_MAX_KB)
+    may take 3/4 of the heap: the bound itself builds, one KiB over is refused.
     """
     import tempfile
 
@@ -461,12 +464,11 @@ def test_limits_that_do_not_fit_the_ram_are_refused() -> None:
         base = server.read_text(encoding="utf-8").splitlines()
         assert "CONFIG_RAM_SIZE=1024" in base, "the server preset lost its RAM_SIZE"
 
-        def build_limits(ram_mib: int, heap_kib: Optional[int], name: str) -> subprocess.CompletedProcess:
-            keep = [l for l in base if not l.startswith("CONFIG_RAM_SIZE=")
-                    and not (heap_kib is not None and l.startswith("CONFIG_KERNEL_HEAP_SIZE="))]
-            keep.append(f"CONFIG_RAM_SIZE={ram_mib}")
-            if heap_kib is not None:
-                keep.append(f"CONFIG_KERNEL_HEAP_SIZE={heap_kib}")
+        def build_limits(ram_mib: int, heap_kib: Optional[int], name: str,
+                         **set_kib: int) -> subprocess.CompletedProcess:
+            set_kib.update(RAM_SIZE=ram_mib, **({} if heap_kib is None else {"KERNEL_HEAP_SIZE": heap_kib}))
+            keep = [l for l in base if l.split("=")[0] not in {f"CONFIG_{k}" for k in set_kib}]
+            keep += [f"CONFIG_{k}={v}" for k, v in set_kib.items()]
             cfg = Path(td) / name
             cfg.write_text("\n".join(keep) + "\n", encoding="utf-8")
             env = dict(os.environ, KCONFIG_CONFIG=str(cfg), CARGO_TARGET_DIR=str(Path(td) / "target"),
@@ -480,10 +482,51 @@ def test_limits_that_do_not_fit_the_ram_are_refused() -> None:
         assert heap.returncode != 0 and "a heap ceiling above the RAM bounds nothing" in heap.stderr, (
             f"a 256 MiB heap ceiling with RAM_SIZE 200 was not refused:\n{heap.stderr[-800:]}"
         )
-        stacks = build_limits(120, 65536, "stacks.config")
+        stacks = build_limits(120, 65536, "stacks.config", TMPFS_TOTAL_KB=1024, TMPFS_MAX_KB=1024)
         assert stacks.returncode != 0 and "128 MiB of kernel stacks" in stacks.stderr, (
             f"MAX_TASKS 4096 x 32 KiB of stacks with RAM_SIZE 120 was not refused:\n{stacks.stderr[-800:]}"
         )
+        heap_max = int(next(l for l in base if l.startswith("CONFIG_KERNEL_HEAP_SIZE=")).split("=")[1])
+        tmpfs_max = int(next(l for l in base if l.startswith("CONFIG_TMPFS_MAX_KB=")).split("=")[1])
+        edge = heap_max * 3 // 4 - tmpfs_max
+        assert build_limits(1024, None, "edge.config", TMPFS_TOTAL_KB=edge).returncode == 0, "tmpfs exactly at 3/4 of the heap was refused"
+        over = build_limits(1024, None, "over.config", TMPFS_TOTAL_KB=edge + 1)
+        assert over.returncode != 0 and "pass 3/4 of KERNEL_HEAP_SIZE" in over.stderr, (
+            f"tmpfs one KiB over 3/4 of the heap was not refused:\n{over.stderr[-800:]}"
+        )
+
+
+def test_a_kept_heap_size_gets_a_tmpfs_default_that_fits() -> None:
+    """An expanded .config keeps its KERNEL_HEAP_SIZE and TMPFS_MAX_KB when a newer tree adds TMPFS_TOTAL_KB.
+
+    A desktop-class .config that kept the 32 MiB heap and 2 MiB mount ceiling of an older tree must get a
+    TMPFS_TOTAL_KB that passes the limits validation, not the 32 MiB a 128 MiB desktop heap takes.
+    """
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        cfg = Path(td) / "kept.config"
+        made = subprocess.run(
+            ["make", "-s", "defconfig", "ARCH=riscv64", "PRESET=desktop"], cwd=REPO_ROOT,
+            env=dict(os.environ, KCONFIG_CONFIG=str(cfg), AZOS_OUT=td),
+            capture_output=True, text=True, stdin=subprocess.DEVNULL,
+        )
+        assert made.returncode == 0, f"make defconfig PRESET=desktop failed:\n{made.stderr[-500:]}"
+        kept = {"CONFIG_KERNEL_HEAP_SIZE": "32768", "CONFIG_TMPFS_MAX_KB": "2048"}
+        old = [l for l in cfg.read_text(encoding="utf-8").splitlines()
+               if l.split("=")[0] not in kept and not l.startswith("CONFIG_TMPFS_TOTAL_KB=")]
+        cfg.write_text("\n".join(old + [f"{k}={v}" for k, v in kept.items()]) + "\n", encoding="utf-8")
+        env = dict(os.environ, KCONFIG_CONFIG=str(cfg), CARGO_TARGET_DIR=str(Path(td) / "target"),
+                   CARGO_NET_OFFLINE="true")
+        expanded = subprocess.run([sys.executable, "-m", "olddefconfig"], cwd=REPO_ROOT, env=env,
+                                  capture_output=True, text=True)
+        assert expanded.returncode == 0, f"olddefconfig failed:\n{expanded.stderr[-500:]}"
+        total = int(next(l for l in cfg.read_text(encoding="utf-8").splitlines()
+                         if l.startswith("CONFIG_TMPFS_TOTAL_KB=")).split("=")[1])
+        assert (total + 2048) * 4 <= 32768 * 3, f"TMPFS_TOTAL_KB {total} does not fit a 32 MiB heap with 2 MiB mounts"
+        built = subprocess.run(["cargo", "build", "--release", "-p", "azos_limits"],
+                               cwd=REPO_ROOT, env=env, capture_output=True, text=True)
+        assert built.returncode == 0, f"the kept-heap configuration's limits do not build:\n{built.stderr[-800:]}"
 
 
 def test_the_ota_crate_embeds_a_key_only_a_dev_build_may_trust() -> None:
@@ -602,6 +645,41 @@ def test_domain_defaults_to_generic_and_robot_type_is_wired() -> None:
         )
 
 
+def test_drone_names_its_stall_bound() -> None:
+    """A drone has no default for the flight stall bound (0 stops the
+    build, limits/build.rs); every other robot type keeps its default, and a value set is kept."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        out = _expand(["CONFIG_PRESET_ROBOT=y", "CONFIG_ROBOT_DRONE=y"], t)
+        assert "CONFIG_ESTOP_STALL_FLIGHT_MS=0" in out, \
+            "a drone took a default for an airframe limit"
+        out = _expand(["CONFIG_PRESET_ROBOT=y", "CONFIG_ROBOT_DRONE=y", "CONFIG_ESTOP_STALL_FLIGHT_MS=40"], t, "set.config")
+        assert "CONFIG_ESTOP_STALL_FLIGHT_MS=40" in out
+        out = _expand(["CONFIG_PRESET_ROBOT=y"], t, "wheels.config")
+        assert "CONFIG_ESTOP_STALL_FLIGHT_MS=50" in out, \
+            "a robot that is not a drone lost its default"
+
+
+def test_board_drone_says_unproven() -> None:
+    """FLIGHT_CONTROL_UNPROVEN is offered to a drone on a real board only, off until the builder
+    sets it (limits/build.rs refuses the build without it)."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        opt = "CONFIG_FLIGHT_CONTROL_UNPROVEN"
+        drone = ["CONFIG_PRESET_ROBOT=y", "CONFIG_ROBOT_DRONE=y"]
+        out = _expand(drone + ["CONFIG_BOARD_VF2=y"], t, "board.config")
+        assert "CONFIG_BOARD_VF2=y" in out and f"# {opt} is not set" in out, "a board drone is offered no choice, or takes one"
+        out = _expand(drone + ["CONFIG_BOARD_VF2=y", f"{opt}=y"], t, "said.config")
+        assert f"{opt}=y" in out, "the builder's word was dropped"
+        for name, lines in (("qemu", drone), ("wheels", ["CONFIG_PRESET_ROBOT=y", "CONFIG_BOARD_VF2=y"])):
+            out = _expand(lines + [f"{opt}=y"], t, f"{name}.config")
+            assert not any(opt in line for line in out), f"{name}: no such option there"
+
+
 def test_threat_profile_implies_never_forces() -> None:
     """The physical-access security posture (separation-static: the threat
     model is the SECURITY axis) turns CONSOLE_LOCKDOWN on by default, a
@@ -624,9 +702,9 @@ def test_threat_profile_implies_never_forces() -> None:
         assert "CONFIG_SECURITY_CONFIDENTIAL=y" not in conf, "confidential was selectable without a monitor"
         assert "CONFIG_CONSOLE_LOCKDOWN=y" not in conf, "a refused posture implied the lockdown"
         hard = _expand(["CONFIG_PRESET_ROBOT=y", "CONFIG_SECURITY_HARDENED=y"], t, "h.config")
-        assert "# CONFIG_SECURE_BOOT_ENFORCED is not set" in _expand(
-            ["CONFIG_PRESET_ROBOT=y", "CONFIG_SECURITY_HARDENED=y", "CONFIG_BUILD_TYPE_DEV=y"], t, "h2.config"
-        ), "hardened implied the physical-access set"
+        hard_dev = _expand(["CONFIG_PRESET_ROBOT=y", "CONFIG_SECURITY_HARDENED=y", "CONFIG_BUILD_TYPE_DEV=y"], t, "h2.config")
+        for sym in ("SECURE_BOOT_ENFORCED", "OTA_SIG_MANDATORY", "LINK_PROVISIONING_ENFORCED", "KEY_ROTATION"):
+            assert f"CONFIG_{sym}=y" in hard and f"CONFIG_{sym}=y" in hard_dev, f"the build type decided {sym} in a Hardened image"
         assert "CONFIG_DEV_RELAXED_ACCESS=y" not in hard
         # The companion-link switch exists only in the Robot domain.
         gen = _expand(["CONFIG_SECURITY_SEPARATION_STATIC=y"], t, "g.config")
@@ -837,8 +915,7 @@ def test_no_defconfig_enables_unimplemented_options() -> None:
             cfg = Path(td) / d.name
             shutil.copyfile(d, cfg)
             out = _expand(cfg.read_text(encoding="utf-8").splitlines(), Path(td), d.name)
-            on = [l for l in out if (l.startswith("CONFIG_LX_") or l.startswith("CONFIG_FOREIGN_DRIVERS_LX")
-                                     or l.startswith("CONFIG_USERSPACE_GPL")) and l.endswith("=y")]
+            on = [l for l in out if (l.startswith("CONFIG_LX_") or l.startswith("CONFIG_FOREIGN_DRIVERS_LX")) and l.endswith("=y")]
             assert not on, f"{d.name} enables {on}"
 
 
@@ -1172,15 +1249,15 @@ def test_profile_defconfigs_generic_robot_variants_robot() -> None:
     """The profile defconfigs are Generic, and the
     robot twin of each (`robot-` in place of `generic-`, assembled from the
     same fragments by tools/build/gen_defconfigs.py) differs from it in the preset
-    line only. Every committed defconfig is Generic exactly when its name
-    says so: a robot- cell links the robot crates, a generic- (or microvm-)
-    cell does not."""
+    line only. A committed defconfig links the robot crates exactly when its
+    name says so: a robot- cell does, a cell of any other preset does not."""
     import shutil
     import tempfile
 
     sys.path.insert(0, str(TOOLS_DIR))
     import gen_defconfigs
 
+    presets = {p.stem for p in (REPO_ROOT / "config/fragments/presets").glob("*.frag")}
     with tempfile.TemporaryDirectory() as td:
         t = Path(td)
         expanded = {}
@@ -1191,11 +1268,11 @@ def test_profile_defconfigs_generic_robot_variants_robot() -> None:
             if d.stem in OTHER_KERNEL_DEFCONFIGS:
                 continue
             feats = _bridge_args(cfg)
-            if d.stem.startswith(("generic-", "microvm-")):
-                assert "use-robot" not in feats, f"{d.name}: {feats}"
-            else:
-                assert d.stem.startswith("robot-"), d.name
+            assert d.stem.split("-")[0] in presets, f"{d.name}: no preset of config/fragments/presets"
+            if d.stem.startswith("robot-"):
                 assert "use-robot" in feats, f"{d.name}: no use-robot in {feats}"
+            else:
+                assert "use-robot" not in feats, f"{d.name}: {feats}"
         # "Differs in the domain only" is a property of what each file SETS,
         # plus: the domain switch alone explains every expanded value. It is
         # not "no expanded value outside the Robot menu changes": a symbol may
@@ -1314,6 +1391,34 @@ def test_the_estop_ingress_defaults() -> None:
         assert "estop-legacy-uart" not in _bridge_args(t / "none.config")
         _expand(["CONFIG_ESTOP_LEGACY_UART=y"], t, "g.config")
         assert "estop-legacy-uart" not in _bridge_args(t / "g.config"), "robot domain only"
+
+
+def test_the_geofence_breach_choice() -> None:
+    """A drone lands on a geofence breach and every other robot latches; a drone
+    that asks for the latch is refused by name, not mended in silence.
+    Canary: drop `depends on !ROBOT_DRONE` -> the refusal goes away."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        drone = ["CONFIG_PRESET_ROBOT=y", "CONFIG_ROBOT_DRONE=y"]
+        exp = _expand(drone, t, "d.config")
+        assert "CONFIG_GEOFENCE_BREACH_LAND=y" in exp, "a drone lands by default"
+        assert "CONFIG_GEOFENCE_BREACH_LATCH=y" not in exp
+        for robot in ("NONE", "WHEELED", "HUMANOID", "ACKERMANN"):
+            exp = _expand(["CONFIG_PRESET_ROBOT=y", f"CONFIG_ROBOT_{robot}=y"], t, f"{robot}.config")
+            assert "CONFIG_GEOFENCE_BREACH_LATCH=y" in exp, f"{robot} does not latch"
+            assert "CONFIG_GEOFENCE_BREACH_LAND=y" not in exp, robot
+        asks = t / "l.config"
+        for robot, refused in (("DRONE", True), ("WHEELED", False)):
+            asks.write_text(f"CONFIG_PRESET_ROBOT=y\nCONFIG_ROBOT_{robot}=y\nCONFIG_GEOFENCE_BREACH_LATCH=y\n", encoding="utf-8")
+            r = subprocess.run([sys.executable, "tools/build/kconfig_dropped.py", str(asks)], cwd=REPO_ROOT,
+                               capture_output=True, text=True)
+            said = "CONFIG_GEOFENCE_BREACH_LATCH=y is refused" in r.stderr
+            assert (r.returncode != 0, said) == (refused, refused), f"{robot}: {r.stderr}"
+        exp = _expand(drone + ["# CONFIG_GEOFENCE is not set"], t, "n.config")
+        assert "CONFIG_GEOFENCE_BREACH_LAND=y" not in exp, "no fence, no breach choice"
+        assert "CONFIG_GEOFENCE_BREACH_LATCH=y" not in exp
 
 
 def test_virtio_input_follows_its_symbol() -> None:
@@ -1568,6 +1673,73 @@ def test_presets_set_the_axes_and_certifiable_forces_signing() -> None:
         assert "CONFIG_BUILD_TYPE_CERTIFIABLE=y" not in q, "CERTIFIABLE on the QEMU board"
         n = _expand(["CONFIG_PRESET_ROBOT=y", "# CONFIG_MM_PRECOMMIT_RT is not set"], t, "n.config")
         assert "CONFIG_RT_HARD=y" not in n, "RT hard with demand paging and no RT pre-commit"
+
+
+def test_ia_profile_sets_the_desktop_class_axes() -> None:
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        ia = _expand(["CONFIG_PRESET_IA=y", "CONFIG_ARCH_X86_64=y"], t, "ia.config")
+        for want in ("CONFIG_PRESET_IA=y", "CONFIG_HWCLASS_DESKTOP=y", "CONFIG_SECURITY_HARDENED=y",
+                     "CONFIG_VIRT_HOSTED=y", "CONFIG_RT_SOFT=y", "CONFIG_USERLAND_NATIVE=y"):
+            assert want in ia, f"PRESET_IA: {want} missing"
+        assert "CONFIG_PRESET_DESKTOP=y" not in ia, "PRESET_IA is exclusive of the other presets"
+
+
+def test_ia_profile_refuses_embedded_hwclass() -> None:
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        out = _expand(["CONFIG_PRESET_IA=y", "CONFIG_HWCLASS_EMBEDDED=y"], Path(td), "emb.config")
+        assert "CONFIG_HWCLASS_EMBEDDED=y" not in out, "the IA profile was built on a small board"
+
+
+IA_OPTION_PREFIXES = ("IA_", "AGENT")
+
+
+def _ia_options_visible_outside_ia(root: Path, filename: str = "Kconfig") -> list[str]:
+    """IA_*/AGENT* symbols of the Kconfig at root/filename that a preset other than PRESET_IA can see."""
+    from kconfiglib import Kconfig
+
+    saved, here = os.environ.pop("KCONFIG_CONFIG", None), os.getcwd()
+    os.chdir(root)
+    try:
+        kconf = Kconfig(filename, warn=False)
+    finally:
+        os.chdir(here)
+        if saved is not None:
+            os.environ["KCONFIG_CONFIG"] = saved
+    ia = [s for s in kconf.unique_defined_syms if s.name.startswith(IA_OPTION_PREFIXES)]
+    presets = [s for s in kconf.syms["PRESET_IA"].nodes[0].parent.item.syms if s.name != "PRESET_IA"]
+    leaked = []
+    for preset in presets:
+        assert preset.set_value("y"), f"{preset.name} cannot be selected in {filename}"
+        leaked += [f"{s.name} under {preset.name}" for s in ia if s.visibility]
+    return leaked
+
+
+def test_ia_options_exist_only_under_ia() -> None:
+    assert _ia_options_visible_outside_ia(REPO_ROOT) == []
+
+
+def test_the_ia_rule_catches_an_option_outside_the_ia_block() -> None:
+    import tempfile
+
+    fixture = (
+        'choice\n\tprompt "preset"\n\tdefault PRESET_A\n\tconfig PRESET_A\n\t\tbool "a"\n'
+        '\tconfig PRESET_IA\n\t\tbool "ia"\nendchoice\n'
+        'if PRESET_IA\nconfig IA_INSIDE\n\tbool "inside"\nconfig AGENT_INSIDE\n\tbool "inside"\nendif\n'
+    )
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        (t / "inside.kconfig").write_text(fixture, encoding="utf-8")
+        assert _ia_options_visible_outside_ia(t, "inside.kconfig") == [], "options under PRESET_IA were refused"
+        (t / "outside.kconfig").write_text(fixture + 'config IA_OUTSIDE\n\tbool "outside"\n', encoding="utf-8")
+        assert _ia_options_visible_outside_ia(t, "outside.kconfig") == ["IA_OUTSIDE under PRESET_A"]
+        (t / "agent.kconfig").write_text(fixture + 'config AGENT_OUTSIDE\n\tbool "outside"\n\tdepends on PRESET_IA || PRESET_A\n',
+                                         encoding="utf-8")
+        assert _ia_options_visible_outside_ia(t, "agent.kconfig") == ["AGENT_OUTSIDE under PRESET_A"]
 
 
 def test_driver_placement_reaches_the_build() -> None:
@@ -1844,6 +2016,74 @@ def test_no_defconfig_builds_a_self_test() -> None:
     assert not bad, "defconfigs that build a self-test: " + ", ".join(bad)
 
 
+def test_a_non_dev_image_carries_no_demo_grants() -> None:
+    """Nothing a development image needs reaches a release one: the demo grants (`pwm.0`/`gpio.0`,
+    `endpoint.demo`/`endpoint.bench`), the TEST keys (`dev-key`, `dev-module-key`), a simulated GPS fix
+    and, on a QEMU board, the drivetrain and the ring-3 driver starts. They come only through
+    QEMU_DEMO_GRANTS, QEMU_DEV_KEYS and QEMU_DEV_SCENARIOS, which need BUILD_TYPE_DEV and BOARD_QEMU.
+    Every shipped defconfig, as it is and with its build type turned to release, is expanded and its
+    features followed through kernel/Cargo.toml: a non-DEV image reaches no canary or test-key entry
+    (and a QEMU one no scenario entry), a development QEMU image of the General posture reaches all of them,
+    one above it the TEST keys alone, and a selection
+    cannot add any of the three features to a release build.
+    Canary: put any of those entries back into `qemu` in kernel/Cargo.toml and the release QEMU cells fail."""
+    import tempfile
+
+    sys.path.insert(0, str(TOOLS_DIR))
+    import kconfig_to_cargo as k2c
+
+    feats = k2c.cargo_features(str(KERNEL_CARGO_TOML))
+    needed = {"azos_topology/cap-refusal-canary", "azos_topology/ipc-endpoint-canary", "azos_topology/dev-key",
+              "azos_ota/dev-module-key", "azos_topology/profile-actuation", "azos_topology/ring3-driver-start",
+              "azos_ipc/profile-actuation"}
+    symbols = ("qemu-demo-grants", "qemu-dev-keys", "qemu-dev-scenarios")
+    scenario = k2c.TEST_ENTRY_LEAVES | k2c.SCENARIO_LEAVES
+    script = TOOLS_DIR / "kconfig_to_cargo.py"
+    bad, non_dev, release_qemu, dev_qemu = [], 0, 0, 0
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        for d in sorted(DEFCONFIGS_DIR.glob("*.config")):
+            text = d.read_text(encoding="utf-8")
+            cells = {"as shipped": text}
+            if "CONFIG_BUILD_TYPE_DEV=y" in text:
+                cells["as release"] = text.replace("CONFIG_BUILD_TYPE_DEV=y", "CONFIG_BUILD_TYPE_RELEASE=y")
+            for how, body in cells.items():
+                _expand(body.splitlines(), t, "cell.config")
+                cfg = k2c.read_dot_config(str(t / "cell.config"))
+                on = k2c.enabled_features(cfg)
+                qemu = cfg.get("CONFIG_BOARD_QEMU") == "y"
+                reached = k2c.test_entries(on, feats, scenario if qemu else k2c.TEST_ENTRY_LEAVES)
+                cell = f"{d.stem} {how}"
+                if cfg.get("CONFIG_BUILD_TYPE_DEV") != "y":
+                    non_dev += 1
+                    release_qemu += qemu
+                    if reached or set(symbols) & set(on):
+                        bad.append(f"{cell}: {sorted(reached) or sorted(set(symbols) & set(on))}")
+                elif qemu:
+                    dev_qemu += 1
+                    # Above General the posture decides: the TEST keys alone, no demo grant and no scenario.
+                    general = cfg.get("CONFIG_SECURITY_GENERAL") == "y"
+                    want = needed if general else {"azos_topology/dev-key", "azos_ota/dev-module-key"}
+                    if not want <= reached or (not general and reached & (needed - want)):
+                        bad.append(f"{cell}: a development QEMU image reaches {sorted(reached & needed)}, not {sorted(want)}")
+    assert not bad, "test machinery in a non-DEV image (or missing in a DEV QEMU one):\n  " + "\n  ".join(bad)
+    assert non_dev > 0 and release_qemu > 0 and dev_qemu > 0, (non_dev, release_qemu, dev_qemu)
+
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+
+        def sel(base: Path, feature: str) -> subprocess.CompletedProcess:
+            return subprocess.run([sys.executable, str(script), "--select", feature,
+                                   "--out", str(t / "s.config"), str(base)], capture_output=True, text=True)
+
+        _expand(["CONFIG_BOARD_QEMU=y", "CONFIG_BUILD_TYPE_RELEASE=y"], t, "r.config")
+        _expand(["CONFIG_BOARD_QEMU=y", "CONFIG_BUILD_TYPE_DEV=y"], t, "d.config")
+        for feature, symbol in zip(symbols, ("QEMU_DEMO_GRANTS", "QEMU_DEV_KEYS", "QEMU_DEV_SCENARIOS")):
+            r = sel(t / "r.config", feature)
+            assert r.returncode == 1 and symbol in r.stderr, (feature, r)
+            assert sel(t / "d.config", feature).returncode == 0, feature
+
+
 def test_defconfig_features_match_the_golden_file() -> None:
     """What each defconfig builds, in one reviewed file: a Kconfig change that
     moves a defconfig's cargo features shows up as a diff of
@@ -1852,6 +2092,26 @@ def test_defconfig_features_match_the_golden_file() -> None:
     got = _golden_lines()
     diff = [l for l in got if l not in want] + [f"(gone) {l}" for l in want if l not in got]
     assert not diff, "tools/build/kconfig_to_cargo.golden is stale (run tools/build/test_kconfig_to_cargo.py --update-golden):\n  " + "\n  ".join(diff)
+
+
+def test_a_missing_generated_kconfig_names_its_generator() -> None:
+    import tempfile
+
+    sys.path.insert(0, str(TOOLS_DIR))
+    import kconfig_to_cargo as k2c
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "config").mkdir()
+        (root / "Kconfig").write_text('source "config/Kconfig.userspace"\n', encoding="utf-8")
+        try:
+            k2c.kconfig_files(td)
+        except SystemExit as e:
+            assert "gen_userspace_kconfig.py" in str(e), e
+        else:
+            raise AssertionError("a tree without config/Kconfig.userspace was read")
+        (root / "config/Kconfig.userspace").write_text("", encoding="utf-8")
+        assert len(k2c.kconfig_files(td)) == 2
 
 
 # ---------------------------------------------------------------------------
@@ -1863,6 +2123,8 @@ def _run_all_tests() -> int:
     tests = [
         test_a_module_has_every_kernel_defence,
         test_kernel_lto_choice_reaches_cargo,
+        test_camera_needs_no_robot,
+        test_camera_feature_chain,
         test_kernel_features_parseable,
         test_no_phantom_features,
         test_all_emitted_features_are_valid,
@@ -1910,7 +2172,9 @@ def _run_all_tests() -> int:
         test_without_boot_slots_nothing_judges_by_an_untrusted_floor,
         test_driver_swap_is_off_by_default_and_needs_the_recovery_console,
         test_a_release_without_slots_says_who_vouches_for_the_image,
+        test_a_non_dev_image_carries_no_demo_grants,
         test_defconfig_features_match_the_golden_file,
+        test_a_missing_generated_kconfig_names_its_generator,
         test_no_defconfig_builds_a_self_test,
     ]
 
@@ -1961,6 +2225,43 @@ def _expanded(defconfig: str, tmp: Path, extra: str = "") -> Path:
                        capture_output=True, text=True)
     assert r.returncode == 0, r.stderr[:300]
     return out
+
+
+def test_camera_needs_no_robot() -> None:
+    """CAMERA_PIPELINE emits `camera` and no `use-robot`; USB_UVC rides on it; the robot extension
+    brings `camera` along; without either a build has no camera feature."""
+    import tempfile
+
+    desktop, robot = "generic-sbc-aarch64-dev+qemu+linux+gui", "robot-sbc-aarch64-dev+qemu+linux+gui"
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+
+        def feats(name: str, extra: str = "") -> set:
+            return set(parse_output(run_bridge(_expanded(name, tmp, extra)))[1])
+
+        plain = feats(desktop)
+        assert not plain & {"camera", "usb-uvc", "use-robot"}, f"a desktop turned the camera on by itself: {sorted(plain)}"
+        cam = feats(desktop, "CONFIG_CAMERA_PIPELINE=y\nCONFIG_USB_XHCI=y\n")
+        assert {"camera", "usb-uvc"} <= cam and "use-robot" not in cam, f"camera on a desktop: {sorted(cam)}"
+        assert {"camera", "use-robot", "usb-uvc"} <= feats(robot), "the robot extension lost the camera"
+        no_cam = feats(desktop, "CONFIG_USB_XHCI=y\nCONFIG_USB_UVC=y\n")
+        assert "usb-uvc" not in no_cam, "USB_UVC took effect without CAMERA_PIPELINE"
+
+
+def test_camera_feature_chain() -> None:
+    """`camera` reaches azos_syscall and azos_devhost from the kernel, and `use-robot` implies it in each,
+    so the syscall/devhost build-time assert on `camera` can never see a half-turned chain."""
+    def members(manifest: str, feature: str) -> str:
+        text = (REPO_ROOT / manifest).read_text(encoding="utf-8")
+        m = re.search(rf"^{re.escape(feature)}\s*=\s*\[(.*?)\]", text, re.M | re.S)
+        assert m, f"{manifest}: no feature {feature}"
+        return m.group(1)
+
+    assert '"azos_syscall/camera"' in members("kernel/Cargo.toml", "camera")
+    assert '"azos_devhost/camera"' in members("crates/core/syscall/Cargo.toml", "camera")
+    for manifest in ("kernel/Cargo.toml", "crates/core/syscall/Cargo.toml", "crates/core/devhost/Cargo.toml"):
+        assert '"camera"' in members(manifest, "use-robot"), f"{manifest}: use-robot does not imply camera"
+    assert '"camera"' in members("kernel/Cargo.toml", "usb-uvc"), "usb-uvc does not imply camera"
 
 
 def test_kernel_lto_choice_reaches_cargo() -> None:

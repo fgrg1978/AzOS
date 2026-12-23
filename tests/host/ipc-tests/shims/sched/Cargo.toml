@@ -10,3 +10,32 @@ description = "Host stand-in for azos_sched, used only by tests/host/ipc-tests. 
 azos_limits = { path = "../../../../../crates/core/limits" }
 # `futex_table.rs` (pulled by path) takes its lock from here.
 azos_sync = { path = "../sync", package = "ipc_test_sync" }
+
+# The driver-swap tests run the kernel Domain table and adoption over real budgets.
+azos_abi = { path = "../../../../../crates/core/abi", optional = true }
+azos_common = { path = "../../../../../crates/core/common", optional = true }
+azos_decision = { path = "../../../../../crates/core/decision", optional = true }
+azos_mm = { path = "../../../sched-wake-tests/shims/mm", package = "sched_wake_test_mm", optional = true }
+
+[features]
+driver-swap = ["dep:azos_abi", "dep:azos_common", "dep:azos_decision", "dep:azos_mm"]
+# Declared for the real Domain table pulled in by the swap tests.
+ktest = []
+domain-wrap-no-sweep-canary = []
+domain-orphan-root-canary = []
+domain-nest-past-walk-canary = []
+tp-group-not-inherited-canary = []
+narrow-cap-not-inherited-canary = []
+domain-last-member-snapshot-canary = []
+death-notice-on-thread-exit-canary = []
+domain-exit-code-through-get-canary = []
+exec-admit-ignores-objects-canary = []
+fresh-reset-walks-hook-canary = []
+kmem-default-off-canary = []
+narrow-widens-canary = []
+entry-fold-lost-canary = []
+calls-kept-canary = []
+pledge-per-tid-canary = []
+receipt-global-id-canary = []
+entry-fold-no-seq-canary = []
+domain-claim-unlocked-canary = []

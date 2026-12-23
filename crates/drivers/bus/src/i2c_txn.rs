@@ -6,6 +6,9 @@
 
 use azos_drvkit::Mmio;
 
+#[path = "i2c_slots.rs"]
+mod slots;
+
 /// Largest inline write (a register address and a few bytes).
 pub const TXN_WR_MAX: usize = 4;
 /// Largest inline read (the IMU burst is 14).
@@ -39,7 +42,7 @@ pub const STATUS_RFNE: u32 = 1 << 3;
 pub const CMD_READ: u32 = 1 << 8;
 pub const CMD_STOP: u32 = 1 << 9;
 
-/// Caller buffers for [`I2cBus::submit_ext`]. Valid until that ticket completes.
+/// Caller buffers for [`I2cBus::submit_ext`]. Valid until that ticket is claimed or withdrawn.
 #[derive(Clone, Copy, Debug)]
 pub struct ExtBuf {
     pub wr: *const u8,
@@ -106,6 +109,8 @@ impl Completion {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubmitError {
     Full,
+    /// Every completion slot holds a result nobody has claimed yet.
+    Unclaimed,
     /// Inline part above [`TXN_WR_MAX`] / [`TXN_RD_MAX`], an `ext` part above `u16::MAX`, or nothing to transfer.
     BadLength,
 }
@@ -121,14 +126,14 @@ struct Active {
     armed: bool,
 }
 
-/// Queue, the wire transaction, and `D` completion slots. A result stays until `D` later transactions finish.
+/// Queue, the wire transaction, and `D` completion slots. A ticket owns its slot from submit until
+/// [`claim`](I2cBus::claim) or [`withdraw`](I2cBus::withdraw); with every slot owned, submit refuses.
 pub struct I2cBus<const D: usize> {
     queue: [BusTxn; D],
     head: usize,
     len: usize,
     active: Option<Active>,
-    done: [Completion; D],
-    next_ticket: u32,
+    slots: slots::Slots<D>,
     /// RX FIFO depth. Reads in flight never exceed it. TX checks `TFNF` instead.
     fifo_depth: usize,
     pub refused: u32,
@@ -136,6 +141,8 @@ pub struct I2cBus<const D: usize> {
     pub aborts: u32,
     pub timeouts: u32,
     pub completed: u32,
+    /// Queued transactions their waiter gave up on before they reached the wire.
+    pub withdrawn: u32,
 }
 
 impl<const D: usize> I2cBus<D> {
@@ -146,14 +153,20 @@ impl<const D: usize> I2cBus<D> {
             head: 0,
             len: 0,
             active: None,
-            done: [Completion::NONE; D],
-            next_ticket: 1,
+            slots: slots::Slots::new(),
             fifo_depth: if fifo_depth < 2 { 2 } else { fifo_depth },
             refused: 0,
             aborts: 0,
             timeouts: 0,
             completed: 0,
+            withdrawn: 0,
         }
+    }
+
+    /// Longest a submitted transaction takes to finish: those queued ahead and the one on the wire,
+    /// each ended by `timeout` and seen by a step within `poll`.
+    pub const fn wait_bound(timeout: u64, poll: u64) -> u64 {
+        (D as u64 + 1).saturating_mul(timeout.saturating_add(poll))
     }
 
     /// RX FIFO depth from bring-up, at least 2. Set while nothing is on the wire.
@@ -174,11 +187,7 @@ impl<const D: usize> I2cBus<D> {
         if wr.len() > TXN_WR_MAX || rd_len > TXN_RD_MAX || wr.len() + rd_len == 0 {
             return Err(SubmitError::BadLength);
         }
-        if self.len == D {
-            self.refused = self.refused.wrapping_add(1);
-            return Err(SubmitError::Full);
-        }
-        let ticket = self.alloc_ticket();
+        let ticket = self.reserve()?;
         let mut t = BusTxn { addr, wr: [0; TXN_WR_MAX], wr_len: wr.len() as u16, rd_len: rd_len as u16, ticket, ext: None };
         t.wr[..wr.len()].copy_from_slice(wr);
         self.queue[(self.head + self.len) % D] = t;
@@ -190,26 +199,63 @@ impl<const D: usize> I2cBus<D> {
     ///
     /// # Safety
     ///
-    /// `wr` is readable for `wr_len` and `rd` writable for `rd_len`, and neither is used otherwise, until [`take`](Self::take) returns this ticket. A timeout finishes it too.
+    /// `wr` is readable for `wr_len` and `rd` writable for `rd_len`, and neither is used otherwise, until
+    /// [`claim`](Self::claim) or [`withdraw`](Self::withdraw) returns this ticket's completion. A timeout finishes it too.
     pub unsafe fn submit_ext(&mut self, addr: u8, wr: *const u8, wr_len: usize, rd: *mut u8, rd_len: usize) -> Result<u32, SubmitError> {
         if wr_len > u16::MAX as usize || rd_len > u16::MAX as usize || wr_len + rd_len == 0 {
             return Err(SubmitError::BadLength);
         }
-        if self.len == D {
-            self.refused = self.refused.wrapping_add(1);
-            return Err(SubmitError::Full);
-        }
-        let ticket = self.alloc_ticket();
+        let ticket = self.reserve()?;
         let t = BusTxn { addr, wr: [0; TXN_WR_MAX], wr_len: wr_len as u16, rd_len: rd_len as u16, ticket, ext: Some(ExtBuf { wr, rd }) };
         self.queue[(self.head + self.len) % D] = t;
         self.len += 1;
         Ok(ticket)
     }
 
-    /// Result of `ticket` if it has finished and not been overwritten. Left in place.
+    fn reserve(&mut self) -> Result<u32, SubmitError> {
+        if self.len == D {
+            self.refused = self.refused.wrapping_add(1);
+            return Err(SubmitError::Full);
+        }
+        self.alloc_ticket().ok_or_else(|| {
+            self.refused = self.refused.wrapping_add(1);
+            SubmitError::Unclaimed
+        })
+    }
+
+    /// Result of `ticket` if it has finished. Left in place.
     pub fn take(&self, ticket: u32) -> Option<Completion> {
-        let c = &self.done[ticket as usize % D];
-        if c.ticket == ticket && ticket != 0 { Some(*c) } else { None }
+        self.slots.take(ticket)
+    }
+
+    /// Result of `ticket` if it has finished, freeing its slot.
+    pub fn claim(&mut self, ticket: u32) -> Option<Completion> {
+        self.slots.claim(ticket)
+    }
+
+    /// A waiter's round: [`claim`](Self::claim) before `deadline`, [`withdraw`](Self::withdraw) from it on.
+    pub fn wait_round(&mut self, ticket: u32, now: u64, deadline: u64) -> Option<Completion> {
+        if now >= deadline { self.withdraw(ticket, now) } else { self.claim(ticket) }
+    }
+
+    /// For a waiter past its deadline: the completion if finished, a failed one if still queued (dequeued,
+    /// so its buffers are free) or unknown. `None` while on the wire: the engine's own timeout ends it.
+    pub fn withdraw(&mut self, ticket: u32, now: u64) -> Option<Completion> {
+        if let Some(c) = self.claim(ticket) {
+            return Some(c);
+        }
+        let failed = Completion { ticket, ok: false, rd: [0; TXN_RD_MAX], rd_len: 0, at: now };
+        if !self.slots.owns(ticket) {
+            return Some(failed);
+        }
+        let k = (0..self.len).find(|&k| self.queue[(self.head + k) % D].ticket == ticket)?;
+        for j in k..self.len - 1 {
+            self.queue[(self.head + j) % D] = self.queue[(self.head + j + 1) % D];
+        }
+        self.len -= 1;
+        self.slots.release(ticket);
+        self.withdrawn = self.withdrawn.wrapping_add(1);
+        Some(failed)
     }
 
     /// One controller step. `now` and `timeout` share a clock. The ticket finished here, if any.
@@ -326,8 +372,7 @@ impl<const D: usize> I2cBus<D> {
         let _ = r.read32(IC_CLR_INTR);
         let a = self.active.take().expect("finish with no active transaction");
         let ticket = a.txn.ticket;
-        self.done[ticket as usize % D] = Completion { ticket, ok, rd: a.rx, rd_len: a.txn.rd_len, at: now };
-        self.completed = self.completed.wrapping_add(1);
+        self.store(Completion { ticket, ok, rd: a.rx, rd_len: a.txn.rd_len, at: now });
         ticket
     }
 
@@ -346,19 +391,24 @@ impl<const D: usize> I2cBus<D> {
     pub fn complete_now(&mut self, ticket: u32, ok: bool, rd: &[u8], now: u64) {
         let mut c = Completion { ticket, ok, rd: [0; TXN_RD_MAX], rd_len: rd.len().min(TXN_RD_MAX) as u16, at: now };
         c.rd[..c.rd_len as usize].copy_from_slice(&rd[..c.rd_len as usize]);
-        self.done[ticket as usize % D] = c;
-        self.completed = self.completed.wrapping_add(1);
+        self.store(c);
     }
 
-    /// A ticket for a transaction finished later with [`complete_now`](Self::complete_now).
-    pub fn alloc_ticket(&mut self) -> u32 {
-        let ticket = self.next_ticket;
-        self.next_ticket = self.next_ticket.wrapping_add(1).max(1);
-        ticket
+    fn store(&mut self, c: Completion) {
+        if self.slots.store(c) {
+            self.completed = self.completed.wrapping_add(1);
+        }
+    }
+
+    /// A ticket that owns a free completion slot, for a transaction finished later with
+    /// [`complete_now`](Self::complete_now). `None` while every slot holds an unclaimed result.
+    pub fn alloc_ticket(&mut self) -> Option<u32> {
+        self.slots.alloc()
     }
 }
 
-/// `sleep` returns false when this context cannot sleep; the caller then spins. Every transaction finishes.
+/// `sleep` returns false when this context cannot sleep; the caller then spins. A `step` that
+/// calls [`wait_round`](I2cBus::wait_round) with a deadline ends the wait.
 pub fn wait_completion(mut step: impl FnMut() -> Option<Completion>, mut sleep: impl FnMut() -> bool) -> Completion {
     loop {
         if let Some(c) = step() {
@@ -367,5 +417,55 @@ pub fn wait_completion(mut step: impl FnMut() -> Option<Completion>, mut sleep: 
         if !sleep() {
             core::hint::spin_loop();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stuck_wait_ends_at_deadline() {
+        const TIMEOUT: u64 = 50;
+        const POLL: u64 = 5;
+        let mut bus = I2cBus::<2>::new(8);
+        let ahead = bus.submit(0x68, &[0x75], 1).unwrap();
+        let t = bus.submit(0x68, &[0x3B], 14).unwrap();
+        let deadline = I2cBus::<2>::wait_bound(TIMEOUT, POLL);
+        let bus = core::cell::RefCell::new(bus);
+        let clock = core::cell::Cell::new(0u64);
+        let mut rounds = 0;
+        let c = wait_completion(
+            || {
+                rounds += 1;
+                assert!(rounds <= deadline / POLL + 2, "the wait outlived its bound");
+                bus.borrow_mut().wait_round(t, clock.get(), deadline)
+            },
+            || {
+                clock.set(clock.get() + POLL);
+                true
+            },
+        );
+        assert!(!c.ok && c.ticket == t);
+        assert!(clock.get() <= deadline);
+        let mut bus = bus.into_inner();
+        assert_eq!(bus.withdrawn, 1);
+        assert_eq!(bus.pop_next().map(|x| x.ticket), Some(ahead));
+        assert!(bus.pop_next().is_none());
+    }
+
+    #[test]
+    fn unclaimed_result_never_overwritten() {
+        let mut bus = I2cBus::<1>::new(8);
+        let t = bus.submit(0x68, &[0x75], 1).unwrap();
+        assert_eq!(bus.pop_next().map(|x| x.ticket), Some(t));
+        bus.complete_now(t, true, &[0xAA], 7);
+        assert_eq!(bus.submit(0x68, &[0x75], 1), Err(SubmitError::Unclaimed));
+        assert_eq!(bus.alloc_ticket(), None);
+        bus.complete_now(t.wrapping_add(1), false, &[0x55], 8);
+        let c = bus.claim(t).expect("result lost");
+        assert!(c.ok && c.rd[0] == 0xAA && c.at == 7);
+        assert!(bus.claim(t).is_none());
+        assert!(bus.submit(0x68, &[0x75], 1).is_ok());
     }
 }

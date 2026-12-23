@@ -15,13 +15,13 @@ pub(crate) fn check_paths_and_nul() {
     // `copy_cstr_from_user` scans for a NUL and never sees the slice length.
     // The wrapper rejects a path with no terminator before the ecall.
     expect_eq(
-        b"open(unterminated) -> E_INVAL from libsys",
+        b"open(unterminated) -> Invalid from libsys",
         open_root(b"/fat/NOT_TERMINATED", sys::OpenFlags::READ),
         sys::E_INVAL,
     );
     expect_eq(
-        b"mkdir_at(unterminated) -> EINVAL from libsys",
-        sys::posix::mkdir_at(root_dir(), b"nope").err().map_or(0, |e| e.to_syscall_ret() as isize),
+        b"mkdir_at(unterminated) -> Invalid from libsys",
+        sys::fs::root().and_then(|d| sys::fs::mkdir_at(d, b"nope")).err().map_or(0, |e| e.word()),
         sys::E_INVAL,
     );
 
@@ -58,7 +58,7 @@ pub(crate) fn check_paths_and_nul() {
 /// it looks at the handle), the handle's refusal where there is one. x86_64:
 /// a child whose row grants the POST port 0x80 (`ioport.128.1`) reads it in
 /// ring 3 (exit 0); a read of 0x84, which no range opens, kills it with #GP as
-/// its own fault (`Faulted(Segv)`); so does a read of 0x80 by a child that never
+/// its own fault (`Faulted(Access)`); so does a read of 0x80 by a child that never
 /// opened it, and one by a child that opened it, read it, and closed its
 /// capability (the revocation takes the open port back). This task's row
 /// grants no port: `ioport_open` finds nothing.
@@ -71,9 +71,9 @@ pub(crate) fn check_ioports() {
     const E_NOENT: isize = -(sys::Status::NotFound as isize);
     const E_NODEV: isize = -(sys::Status::NoDevice as isize);
     const E_CAPSTALE: isize = -(sys::Status::CapStale as isize);
-    let forged = azos_abi::cap::CapHandle::pack(sys::ty::IOPORT, 0x3F, 0x1FF).as_raw();
+    let forged = azos_abi::cap::CapHandle::pack_checked(sys::ty::IOPORT, 0x3F, 0x1FF).expect("a slot that fits").to_word();
     let has_ports = cfg!(target_arch = "x86_64");
-    expect_eq(b"ioport: enable on a forged port handle [ENODEV without a port space]",
+    expect_eq(b"ioport: enable on a forged port handle [NoDevice without a port space]",
               word(sys::device::ioport_enable(sys::CapRef::from_raw(forged).expect("an IOPORT word"))),
               if has_ports { E_CAPSTALE } else { E_NODEV });
     expect_eq(b"ioport: open a range this row does not grant",
@@ -83,9 +83,9 @@ pub(crate) fn check_ioports() {
     }
     for (mode, want, what) in [
         (&b"granted"[..], 0isize, &b"ioport: a granted port reads in ring 3"[..]),
-        (b"stray", azos_abi::exit_note::code::FAULT_SEGV as isize, b"ioport: a port outside the grant faults, the child's fault (fault segv)"),
-        (b"closed", azos_abi::exit_note::code::FAULT_SEGV as isize, b"ioport: a granted port never opened faults (fault segv)"),
-        (b"revoked", azos_abi::exit_note::code::FAULT_SEGV as isize, b"ioport: a port whose capability was closed faults (fault segv)"),
+        (b"stray", azos_abi::exit_note::code::FAULT_ACCESS as isize, b"ioport: a port outside the grant faults, the child's fault (fault segv)"),
+        (b"closed", azos_abi::exit_note::code::FAULT_ACCESS as isize, b"ioport: a granted port never opened faults (fault segv)"),
+        (b"revoked", azos_abi::exit_note::code::FAULT_ACCESS as isize, b"ioport: a port whose capability was closed faults (fault segv)"),
     ] {
         let pid = spawn_child(&[b"ioport", mode]);
         if pid <= 0 {

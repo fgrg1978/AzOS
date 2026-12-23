@@ -38,6 +38,8 @@ pub mod op {
     pub const KEX_COOKIE: u64 = 16;
     /// `sign_kex`.
     pub const SIGN_KEX: u64 = 17;
+    /// `first_user`.
+    pub const FIRST_USER: u64 = 18;
 }
 
 /// `OP_MASK` for a holder that opens a named key, reads its public part and signs, and does nothing else (the SSH server's host key). Bit n is op n.
@@ -47,5 +49,5 @@ pub const SIGNER_OPS: u64 = 1 << op::GENERATE | 1 << op::PUBLIC | 1 << op::SIGN;
 pub const SSH_OPS: u64 =
     SIGNER_OPS | 1 << op::LOGIN_REPORT | 1 << op::LOGIN_GRANT | 1 << op::LOGIN_DROP | 1 << op::LOGIN_PROVE | 1 << op::KEX_COOKIE | 1 << op::SIGN_KEX;
 
-/// `OP_MASK` for `login`, and the drop of its grant when the shell did not start, and nothing else. Held with `EXEC` on `keys`, so it cannot make, use, wrap or destroy a key.
-pub const LOGIN_OPS: u64 = 1 << op::LOGIN | 1 << op::LOGIN_DROP;
+/// `OP_MASK` for `login`, the making of the first user, and the drop of a grant when the shell did not start, and nothing else. Held with `EXEC` on `keys`, so it cannot make, use, wrap or destroy a key.
+pub const LOGIN_OPS: u64 = 1 << op::LOGIN | 1 << op::LOGIN_DROP | 1 << op::FIRST_USER;

@@ -526,14 +526,15 @@ fn requests_that_are_not_offered_are_refused_and_recorded() {
         assert_eq!((d.rule, d.verdict), (Rule::Session, Verdict::Refuse));
         assert_eq!(d.subject, kind);
     }
-    // `env` is not honored, and that is no reason to record anything.
+    // Native sessions refuse environment requests through the same audit path.
     let n = env.decisions.len();
     let mut r = Writer::default();
     r.string(b"LANG").string(b"C");
     cl.channel_request(0, b"env", true, &r.buf);
     exchange(&mut cl, &mut srv, &mut env);
     cl.take_type(MSG_CHANNEL_FAILURE);
-    assert_eq!(env.decisions.len(), n);
+    assert_eq!(env.decisions.len(), n + 1);
+    assert_eq!(env.decisions.last().unwrap().subject, b"env");
     // A request that wants no reply gets none.
     cl.channel_request(0, b"signal", false, &[]);
     cl.channel_request(0, b"subsystem", false, &[]);

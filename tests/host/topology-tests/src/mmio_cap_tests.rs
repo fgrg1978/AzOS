@@ -4,15 +4,13 @@
 use crate::cap::{targets, Cap, CapPerms};
 use crate::cap_seed::seed_one_cap;
 use crate::cap_store;
-use crate::mmio_cap::{mmio_grant_cap, mmio_resolve, MmioMapError};
+use crate::mmio_cap::{mmio_access, mmio_claim, mmio_grant_cap};
 use azos_abi::cap::CapKind;
 use azos_drv_bus::hwbus;
 
 use super::cap_seed_bridge_tests::fresh_tid;
 use crate::host_machine::machine;
 
-const ACCESS_READ: u64 = CapPerms::READ.bits() as u64;
-const ACCESS_RW: u64 = CapPerms::RW.bits() as u64;
 
 const RTC: &str = "dt:google,goldfish-rtc";
 
@@ -76,6 +74,27 @@ fn a_writable_window_on_an_unclassified_or_known_dt_master_needs_the_policy() {
     crate::mmio_cap::set_writable_master_policy(|_| true);
     assert!(seed_one_cap(tid, CapKind::Device, CapPerms::RW, "mmio.dt:spacemit,k1-dwc3").is_some(), "the policy admits it");
     crate::mmio_cap::set_writable_master_policy(|_| false);
+}
+
+/// A window whose first page holds an MSI-X table is no row's, read-only or not, and the refusal is recorded with what it shows.
+///
+/// **Canary.** Drop the `record` of `mmio_grant_cap`, or hwbus's `window-messages-canary`: the grant is made.
+#[test]
+fn message_window_refusal_is_recorded() {
+    let _g = crate::harness::serial();
+    machine();
+    let tid = fresh_tid();
+    crate::mmio_cap::set_writable_master_policy(|_| true);
+    for perms in [CapPerms::READ, CapPerms::RW] {
+        assert!(seed_one_cap(tid, CapKind::Device, perms, "mmio.pci:1b36:0010").is_none(), "{perms:?}");
+    }
+    crate::mmio_cap::set_writable_master_policy(|_| false);
+    let mut n = 0;
+    azos_decision::for_each(|r| {
+        let shows = [u64::from(tid), hwbus::WindowRefusal::Messages as u64, azos_decision::numbers::DmaWhy::WindowShows.code()];
+        n += u32::from(r.rule == azos_decision::Rule::Ring3Dma as u8 && r.n == shows);
+    });
+    crate::assert_recorded(n, 2, "each refusal is recorded");
 }
 
 /// **A port grant over the I/O BAR of a bus master needs the same policy
@@ -194,8 +213,7 @@ fn a_topology_irq_grant_by_selector_refuses_a_line_a_kernel_device_shares() {
 }
 
 /// A topology `mmio.<selector>` grant mints a capability whose resource is
-/// the device's HANDLE, with the permission declared, found by the same
-/// presence test `cap_check` runs for `DOMAIN_MMIO_MAP`.
+/// the device's HANDLE, with the permission declared.
 #[test]
 fn a_topology_grant_mints_the_devices_handle_as_its_resource() {
     let tid = fresh_tid();
@@ -291,41 +309,21 @@ fn minting_refuses_a_permission_no_mapping_could_honour() {
     assert!(mmio_grant_cap(tid, RTC, CapPerms::RW).is_some());
 }
 
-/// `DOMAIN_MMIO_MAP`'s argument check: the window to map and whether it is
-/// writable, or the errno. Asserted on the syscall return values, since
-/// those are the ABI.
+/// `DEVICE_MMIO_MAP`'s access word: `READ` or `READ|WRITE`, nothing above the low nibble.
 #[test]
-fn map_arguments_resolve_to_the_window_or_the_errno() {
-    let rtc = handle(RTC);
-    assert_eq!(mmio_resolve(rtc as u64, ACCESS_READ), Ok((rtc, (0x10_1000, 0x1000), false)));
-    assert_eq!(mmio_resolve(rtc as u64, ACCESS_RW), Ok((rtc, (0x10_1000, 0x1000), true)),
-               "writing is the capability's to allow, not the device's");
-
-    // A handle no live device has (past the table), one a kernel driver owns,
-    // one with no window.
-    for bad in [handle("dt:ns16550a"), handle("virtio:2"), handle("dt:vendor,nowindow"), hwbus::MAX_DEVICES as u32, u32::MAX] {
-        assert_eq!(mmio_resolve(bad as u64, ACCESS_READ), Err(MmioMapError::BadIndex), "handle {bad:#x}");
-    }
-    assert_eq!(MmioMapError::BadIndex.status(), azos_abi::error::Status::Invalid);
-
-    // Only READ and READ|WRITE: not zero, not WRITE alone, no EXEC or
-    // DUP, nothing above the low nibble.
+fn access_word_names_two_modes() {
+    assert_eq!(mmio_access(CapPerms::READ.bits() as u64), Some(false));
+    assert_eq!(mmio_access(CapPerms::RW.bits() as u64), Some(true));
     for bad in [0u64, 0b0010, 0b0100, 0b0101, 0b0111, 0b1001, 0b1111, (1 << 32) | 1, u64::MAX] {
-        assert_eq!(mmio_resolve(rtc as u64, bad), Err(MmioMapError::BadAccess), "access {bad:#x}");
+        assert_eq!(mmio_access(bad), None, "access {bad:#x}");
     }
-    assert_eq!(MmioMapError::BadAccess.status(), azos_abi::error::Status::Invalid);
 }
 
-/// **The alias the width closes.** The call takes a 64-bit register, and
-/// a handle 4 GiB above a live one must name nothing.
-///
-/// **Canary.** Narrow `handle` to `u32` before the range check in
-/// `mmio_resolve`: `rtc + 2^32` resolves to the RTC and this goes red.
+/// Only a device ring 3 may map is booked: not one past the table, one a
+/// kernel driver owns, or one with no window.
 #[test]
-fn a_handle_above_32_bits_names_no_device() {
-    let rtc = handle(RTC) as u64;
-    for high in [1u64 << 32, (1 << 32) | rtc, rtc + (1 << 33), (1u64 << 63) | rtc] {
-        assert_eq!(mmio_resolve(high, ACCESS_READ), Err(MmioMapError::BadIndex), "{high:#x}");
-        assert_eq!(mmio_resolve(high, ACCESS_RW), Err(MmioMapError::BadIndex));
+fn unmappable_devices_are_not_booked() {
+    for bad in [handle("dt:ns16550a"), handle("virtio:2"), handle("dt:vendor,nowindow"), hwbus::MAX_DEVICES as u32, u32::MAX] {
+        assert_eq!(mmio_claim(bad), None, "device {bad:#x}");
     }
 }

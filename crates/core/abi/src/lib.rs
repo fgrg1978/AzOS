@@ -12,10 +12,10 @@
 //!
 //! # How it changes
 //!
-//! Every surface froze at [`version::ABI_V1`] (1.0). From there it only grows
-//! by adding: a new number, op, field at the end or variant, with its
-//! surface's minor raised in the same commit. Nothing is renumbered, moved or
-//! removed (`tools/lint/abi_snapshot.py` refuses it). What keeps the two sides
+//! Surfaces started at [`version::ABI_V1`] (1.0). Once frozen, a surface only
+//! grows by adding: a new number, op, field at the end or variant, with its
+//! minor raised in the same commit. `tools/lint/abi_snapshot.py` distinguishes
+//! frozen and provisional surfaces. What keeps the two sides
 //! of the boundary equal:
 //!
 //! - [`ABI`] (below): the loader and the vDSO refuse a program built against
@@ -54,6 +54,7 @@ pub mod cap;
 /// The typed errors of the native calls, one enum per call family.
 pub mod call_error;
 pub mod error;
+mod fixed;
 pub mod foreign;
 /// How a task ended: the exit note `DOMAIN_WAIT`, the death notice and the exit record carry.
 pub mod exit_note;
@@ -68,9 +69,12 @@ pub mod keys_ops;
 pub mod mem;
 pub mod mobility;
 pub mod net;
+pub mod package;
 pub mod nic_queue;
+pub mod permit;
 pub mod personality;
 pub mod power;
+pub mod registry;
 /// The cross-level admission rule boot and run-time admission share.
 pub mod rt_levels;
 /// The flight, behavior, config and OTA typed calls (615..=618).
@@ -81,7 +85,6 @@ pub mod syscall_nr;
 pub mod time;
 /// The kernel tracer's control call (632), classes and event ids.
 pub mod trace;
-pub mod types;
 pub mod ushell;
 pub mod vdso;
 /// The version header of the structs that cross the boundary whole.
@@ -107,7 +110,7 @@ pub mod version;
 ///    `vdso::VDSO_ABI_VERSION_OFFSET`; `libsys::abi_matches` asks it to serve
 ///    the version the program was built against.
 pub const ABI: version::Version = version::Version::new(1, 0);
-/// [`ABI`] as the word the ELF note, the vDSO page, `RobotInfo` and a
+/// [`ABI`] as the word the ELF note, the vDSO page and a
 /// package's `abi` carry ([`version::Version::to_word`]).
 pub const ABI_VERSION: u32 = ABI.to_word();
 
@@ -133,12 +136,18 @@ pub const SYSIMAGE_NOTE_DESC_LEN: usize = 48;
 /// bit set may be ignored.
 pub const NOTE_TYPE_OPTIONAL: u32 = 1 << 31;
 
-// Every surface with a struct header froze at the major of ABI_V1, and an
-// addition never moves it.
+/// Bits of an address the kernel gives a program: bits 47..63 of every user
+/// address are zero, on every ISA, unless the image carries [`WIDE_VA_NOTE_TYPE`].
+pub const USER_VA_BITS: u32 = 47;
+/// Reserved: the note (name `AZOS`, no descriptor) of an image that takes user
+/// addresses past [`USER_VA_BITS`]. It is optional ([`NOTE_TYPE_OPTIONAL`]): a
+/// kernel that does not serve it runs the image with 47 bits, as every kernel does today.
+pub const WIDE_VA_NOTE_TYPE: u32 = NOTE_TYPE_OPTIONAL | 4;
+
+// The v1 surfaces retain their major. Spawn remains provisional until its
+// counted request and startup layouts are frozen.
 const _: () = assert!(
     ABI.major == version::ABI_V1.major
-        && ushell::SPAWN_REQ_MAJOR == version::ABI_V1.major
-        && ushell::STARTUP_MAJOR == version::ABI_V1.major
         && ipc_msg::MSG_MAJOR == version::ABI_V1.major
         && io_ring::IO_RING_MAJOR == version::ABI_V1.major
         && error::STATUS_VERSION.major == version::ABI_V1.major

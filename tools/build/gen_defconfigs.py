@@ -16,6 +16,9 @@ overlay overlays/<overlay>.frag and overlays/<overlay>-<arch>.frag, whichever
 exist (at least one must). Later fragments win; two axis fragments (preset,
 hwclass, arch, build) that set one symbol differently, or two overlays that do,
 are refused, so an overlay is the only thing that overrides an axis.
+Overlays are explicit: `generic-sbc-aarch64-dev+qemu` keeps the native
+userland Kconfig defaults; append `+linux-dev` for Linux compatibility or
+`+linux` for the gate's pinned Linux cell.
 
 The committed config/defconfigs/<name>.config files are this script's output
 for the cells something builds (the gate, the boards, `make build-fleet`, the
@@ -35,6 +38,9 @@ guest images). Any other cell is made the same way without a file:
 import os
 import re
 import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
+import azos_tools  # noqa: E402,F401  (the vendored kconfiglib)
 
 REPO = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../.."))
 FRAG = os.path.join(REPO, "config", "fragments")
@@ -189,6 +195,9 @@ def self_test():
             except Refused:
                 pass
             t = assemble("p-g-x+o")
+            native = assemble("p-g-x")
+            if "CONFIG_A=1" not in native or "config/fragments/overlays/" in native:
+                fails.append("an unnamed overlay changed the axis value")
             if "CONFIG_A=3" not in t or "# (A: set by config/fragments/overlays/o.frag)" not in t:
                 fails.append("an overlay did not override the axis value with a note")
             try:
@@ -211,7 +220,7 @@ def self_test():
     for f in fails:
         print("gen_defconfigs self-test: FAIL", f)
     if not fails:
-        print("gen_defconfigs self-test: ok (5 rules)")
+        print("gen_defconfigs self-test: ok (6 rules)")
     return 1 if fails else 0
 
 

@@ -39,7 +39,7 @@ impl Region {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DomainError {
-    /// Unaligned, empty, or wrapped. The hart cannot express it.
+    /// Unaligned, empty, wrapped, or write without read. The hart cannot express it.
     Unencodable,
     NoEntries,
     TooMany,
@@ -68,7 +68,7 @@ impl Domain {
         if self.n >= MAX_REGIONS {
             return Err(DomainError::TooMany);
         }
-        let cost = pmp_core::entries_needed(region.base, region.size, self.grain_log2)
+        let cost = pmp_core::entries_needed(region.base, region.size, region.perm, self.grain_log2)
             .ok_or(DomainError::Unencodable)?;
         if self.used + cost > self.budget {
             return Err(DomainError::NoEntries);

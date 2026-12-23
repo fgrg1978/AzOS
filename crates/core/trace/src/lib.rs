@@ -8,7 +8,7 @@
 //! CSR, DAIF, and RFLAGS are touched directly, so the tracer does not trip `LAT_TRACE`.
 
 use azos_abi::trace::*;
-use azos_rings::region::trace::{region_init, TraceProducer, TraceRecord, POLICY_DROP, POLICY_OVERWRITE, TS_CYCLES, TS_TIMEBASE};
+use azos_rings::region::trace::{entries_fit, region_init, TraceProducer, TraceRecord, POLICY_DROP, POLICY_OVERWRITE, TS_CYCLES, TS_TIMEBASE};
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
@@ -246,11 +246,11 @@ mod isa {
 /// Call once at boot, while only the boot CPU runs.
 /// `base` is a kernel address covering `region_bytes(ncpu, entries)` bytes. It need not be zeroed.
 pub fn install(base: usize, ncpu: u32, entries: u32, ts_hz: u64) {
-    if !ENABLED || ncpu == 0 || ncpu as usize > MAX_CPUS || !entries.is_power_of_two() {
+    let policy = if OVERWRITE { POLICY_OVERWRITE } else { POLICY_DROP };
+    if !ENABLED || ncpu == 0 || ncpu as usize > MAX_CPUS || !entries_fit(entries, policy) {
         return;
     }
-    let (policy, src, hz) = (
-        if OVERWRITE { POLICY_OVERWRITE } else { POLICY_DROP },
+    let (src, hz) = (
         if TS_IS_CYCLES { TS_CYCLES } else { TS_TIMEBASE },
         if TS_IS_CYCLES { 0 } else { ts_hz },
     );

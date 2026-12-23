@@ -145,6 +145,13 @@ Source: `crates/domains/robot/behavior/src/safety.rs`, `crates/domains/robot/saf
 
 Two mechanisms apply a level, and neither replaces the other.
 
+A drone in the air is the exception to the first: a cut or a cap of its motors drops
+it, so a level lands it with the motors on (`azos_behavior::landing`, cause
+`Degrade` in its `SAFETY_LANDING` record), and on the ground any level above full
+refuses the arm. The first level does not land a drone its pilot flies by stick
+(`landing::degrade_lands`). Its wheels, if it has any, are capped
+like a ground robot's.
+
 ### Speed ceiling at the motor write
 
 `motor_envelope(speed_l, speed_r)` in `crates/domains/robot/behavior/src/safety.rs`

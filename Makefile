@@ -5,7 +5,7 @@
 
 # This file holds the includes and the top-level targets. The rest is in mk/:
 #   vars.mk       variables (read first; it defines no rule)
-#   userspace.mk  ring-3 ELFs, SDK, Linux personality binaries, BusyBox, relibc
+#   userspace.mk  ring-3 ELFs, SDK, Linux personality binaries, relibc
 #   images.mk     image-hash tables, disk images, fixtures, board volumes, topology files
 #   system.mk     the images the .config enables and the system volume of each ISA
 #   firmware.mk   firmware the kernel loads into the hardware (the x86 microcode image)
@@ -26,7 +26,7 @@
 # configuration goals and help name no checkout path in a rule (they read and
 # write its own .config, relative) and stay.
 empty :=
-SPACE_SAFE_GOALS := config menuconfig nconfig oldconfig olddefconfig savedefconfig defconfig defconfigs defconfig-% help
+SPACE_SAFE_GOALS := config menuconfig nconfig oldconfig olddefconfig savedefconfig defconfig defconfigs defconfig-% randconfig help
 ifneq ($(findstring $(empty) $(empty),$(AZOS_OUT)),)
 $(error build outside iCloud: path has spaces)
 endif
@@ -35,6 +35,12 @@ ifneq ($(and $(MAKECMDGOALS),$(if $(filter-out $(SPACE_SAFE_GOALS),$(MAKECMDGOAL
 $(error build outside iCloud: path has spaces)
 endif
 endif
+
+# A reference to a symbol no Kconfig file defines is a warning of every kconfiglib tool, and
+# check-presets and the Kconfig lint fail on it.
+export KCONFIG_WARN_UNDEF := y
+# `python3 -m olddefconfig` and every `import kconfiglib` read third_party/kconfiglib.
+export PYTHONPATH := $(CURDIR)/third_party/kconfiglib$(if $(PYTHONPATH),:$(PYTHONPATH))
 
 include mk/vars.mk
 

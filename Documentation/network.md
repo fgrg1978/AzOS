@@ -95,6 +95,15 @@ any other NIC is polled every `NET_POLL_PERIOD_US`. The NIC drivers themselves (
 the DesignWare MAC, USB CDC-ECM/NCM) and their DMA are described
 in [drivers.md](drivers.md).
 
+Under `IRQ_MODERATION` the virtio NIC's receive interrupts are moderated. One
+controller (`azos_irq::moderation`) measures the frame rate over 5 ms windows and
+picks how many frames the device collects before it interrupts (1 to 32, armed
+through `used_event`): the count that arrives within `IRQ_MODERATION_US`. While it
+is above 1 the poller also looks after that time, so no frame waits longer, and a
+quiet NIC is back to an interrupt per frame within two windows per step. It needs
+`VIRTIO_F_EVENT_IDX`, and never runs in a boot whose signed topology has real-time
+rows.
+
 Only one pass runs at a time (`rx_owner::PassOwner`). A caller that finds a
 pass in progress leaves a request and returns; the owner runs one more pass
 for it.
@@ -106,6 +115,44 @@ true calls `WaitQueue::notify` after dropping its lock. The crate does not
 link the scheduler; it waits on the `azos_sync::wait_seam` the kernel installs,
 and `wait::enable` opens it. With the seam off, the caller's own yield function is
 the wait.
+
+## Rates, interrupts and frame sizes
+
+What the network path promises under load, and what it does not. Each line
+is a property of the code named above, not a target.
+
+- **One receive context.** A NIC has one queue pair (`QUEUES_PER_NIC` is 1)
+  and the receive pass is one task, `net-poll`, at fair class on one hart.
+  There is no per-CPU receive queue, no receive-side scaling and no steering
+  of a flow to the hart that reads it. The measured lanes (`nic-egress`,
+  `tcp-bulk-tx`, `tcp-bulk-rx`) are the figures of that one context.
+- **Bounded passes.** A pass reads at most `NET_RX_DRAIN_PER_POLL` frames from
+  each interface and answers `true` when the budget ran out, so a flood on one
+  link delays the others by one budget, not by the flood.
+- **Interrupts only wake.** A receive interrupt (virtio-pci with MSI, e1000e
+  with MSI, the virtio-mmio line and the VisionFive 2 MAC with `NET_RX_IRQ`)
+  wakes `net-poll` and does no protocol work. No driver programs interrupt
+  moderation, so a burst costs a wake-up per interrupt the device raises, and
+  no vector is steered to a hart by queue. A NIC with no interrupt that
+  reaches the task is polled every `NET_POLL_PERIOD_US`. There is no busy-poll
+  mode.
+- **A ring-3 queue owns its rate.** A taken NIC queue (below) moves frames
+  between the NIC and two rings with no call per received frame; the kernel
+  pays one wake-up per pass and one kick per transmit batch. Mapping a
+  queue's interrupt to a ring-3 slot (an interrupt-remapping entry or an
+  ITS translation per program) and mediating legacy INTx for a program are
+  not provided.
+- **Frame sizes.** The stack's MTU is 1,500 bytes (`ip::ETH_MTU`), a driver
+  frame at most 1,514, and a frame on a ring-3 queue at most 1,518 (`nic_queue::FRAME_MAX`,
+  a VLAN tag included) in a 1,544-byte slot. Jumbo frames are not carried
+  anywhere: the slot size is a build constant on both ends of a ring (the
+  kernel lays rings out with it, `nic_queue::ring_bytes` sizes a program's
+  regions by it), although each ring header records its own slot size and the
+  attach reply states the longest frame, so a larger slot is a change of those
+  constants and of the stack's MTU together, not of the ring format.
+- **Measurement.** The lanes above have a baseline and a threshold per ISA
+  where the gate has a NIC for the ISA (x86_64 has none yet), and the TCP lanes
+  run beside a host peer, so they carry a wider tolerance.
 
 ## Interfaces and routes
 
@@ -152,7 +199,19 @@ destination directly when it has no gateway.
 `net_set_ip` changes the primary interface's address and mask (it refuses a
 mask with a hole in it), updates the address TCP uses for its checksums, and
 pre-resolves the gateway with an ARP request so the first binding is a
-solicited one.
+solicited one. On a machine that is live (see [effects](effects.md)) an interface that has an
+address keeps it, with its mask and gateway: a signed stop comes in by it.
+`ip::iface_configure` refuses another, or none, and the refusal is a `safety-line` record. The
+same setting again is accepted, and so is the first address of an interface that has none.
+One rule decides (`Iface::held`), for the table, the DHCP client and the console. The
+built-in address (`azos_config::NET_IP_BUILT_IN`, 10.0.2.15) with `dhcp=1` counts as none
+(`Iface::assumed`): it stands in until the lease and nobody was told of it, so a machine that moved
+before its first DHCP answer still takes that answer.
+
+An address that was given is defended (RFC 5227 sections 2.4 and 2.5). A host that asks whether it is free,
+an ARP request with sender 0.0.0.0, gets a reply. When another host claims it, the
+stack broadcasts one ARP announcement for each 10 s of claims and warns. Neither is learned. A NIC attached
+while the system runs is announced too, since a USB adapter may come back with another MAC.
 
 ## IPv4
 
@@ -165,6 +224,17 @@ fragment is dropped, and a forwarded packet longer than the egress MTU draws
 ICMP "fragmentation needed" whether or not DF is set. TCP segments leave with
 Don't Fragment set.
 
+This departs from RFC 1122 section 3.3.2, which asks a host to reassemble, on
+purpose: a reassembly buffer is memory an off-path sender can fill and a
+cache a forged fragment can poison, and a fragment parsed without its
+siblings would be read as a fresh transport header. The consequences are the
+contract. A UDP datagram that does not fit the link MTU after the IP and UDP
+headers (1,472 bytes at an MTU of 1,500) is refused at the send (`sendto`
+answers -1), never fragmented. A peer's datagram that arrives in fragments
+is dropped whole, first fragment included, and is not
+counted apart from other dropped packets. A
+service that needs messages larger than the path allows runs over TCP.
+
 A packet is accepted for local delivery when its destination is the
 interface's unicast address, the limited broadcast, the subnet's directed
 broadcast, a multicast group the host has joined (checked at the IP level,
@@ -172,11 +242,18 @@ not left to the NIC), or any address while the host is unconfigured (so a
 DHCP client can hear its server). TCP is unicast only: a segment to a
 broadcast or multicast destination is dropped (RFC 1122 section 4.2.3.10).
 
+A port bound to a loopback address (`127.x.y.z` or `::1`) is closed to the
+wire: a SYN is answered with a reset and a datagram is dropped. Nothing is
+delivered to `127.0.0.0/8` or `::1` inside the node either: a program of the node
+reaches an IPv4 port bound there by the node's own address, and an IPv6 one is
+reached by nobody. A bind to one of the node's addresses does not narrow a port,
+and one to another host's address is refused.
+
 A frame from the wire is dropped when its source address cannot be a peer
 (RFC 1122 section 3.2.1.3): loopback, multicast, class E, the limited or the
 subnet broadcast, an address of one of our interfaces, or `0.0.0.0` (except UDP
 to port 67, the DHCP server's, and IGMP, whose proxy queries a snooping switch
-sends from `0.0.0.0`, RFC 4541 section 2.1.1). An IPv6 source of `::1` is dropped too.
+sends from `0.0.0.0`, RFC 4541 section 2.1.1). An IPv6 source of `::1`, or one of ours, is dropped too, and so is a packet to `127.0.0.0/8`.
 `ip::handle_wire` makes the check, not `ip::handle`, because loopback delivery
 re-enters `ip::handle` with our own address as source. `ip::martian_drops`
 counts the drops.
@@ -205,7 +282,9 @@ socket operations `NODE_MCAST_JOIN` and `NODE_MCAST_LEAVE`.
 ### Forwarding
 
 When Kconfig `NET_IP_FORWARD` is on, a unicast packet addressed to an address
-no interface holds is routed instead of dropped. Forwarded packets skip the
+no interface holds is routed instead of dropped, provided the frame was
+addressed to the receiving interface's MAC (a broadcast, multicast or flooded
+foreign frame is dropped and counted by `ip::foreign_l2_drops`). Forwarded packets skip the
 ingress and egress filter hooks and meet the forward hook, in this order:
 
 1. Checks: multicast is dropped silently; with the masquerade on, a packet
@@ -230,13 +309,26 @@ Source: `crates/net/stack/src/ipv6.rs`, `crates/net/stack/src/socket.rs`.
 
 | Feature | State in the tree |
 |---------|-------------------|
-| Link-local address from the MAC (EUI-64) | Yes |
+| Link-local address | Yes; RFC 7217 stable opaque interface identifier (RFC 8064 §3), never the MAC |
 | Neighbour solicitation and advertisement | Yes |
-| Router solicitation (sent once at init) and router advertisement (SLAAC prefix, default router) | Yes; one global `/64` address, EUI-64 interface id |
+| Router solicitation (sent once at init) and router advertisement (SLAAC prefix, default router) | Yes; one global `/64` address, RFC 7217 opaque interface identifier, a different one for each prefix |
 | ICMPv6 echo | Yes |
 | UDP over IPv6 | `ipv6::udpv6_send` and the kernel's own ICMPv6; no UDP socket type over IPv6 |
 | TCP over IPv6 | Yes: `AF_INET6` stream sockets listen, accept and connect over IPv6 only. From ring 3 such a socket can be bound (port only), listen and accept; the connect op reads a 16-byte IPv4 address and refuses it |
-| Duplicate address detection, neighbour cache, DHCPv6 | No |
+| Duplicate address detection | The global address: one probe (RFC 4862 §5.4); a duplicate moves to the next RFC 7217 `DAD_Counter`, up to `IDGEN_RETRIES` (3) more identifiers. Not the link-local |
+| Neighbour cache, DHCPv6 | No |
+
+The RFC 7217 identifier is the first 64 bits of HMAC-SHA256 over the prefix,
+the interface's MAC, an empty Network_ID and the `DAD_Counter`, keyed by a
+secret drawn once from the seeded entropy pool and held in RAM. Reserved
+identifiers (RFC 5453) are skipped like a duplicate. The stack has no
+persistent store, so the identifiers are stable while the system runs, across
+a restart of the stack, and change at each boot. Until the pool is seeded no
+IPv6 address is formed and no Router Solicitation is sent; the stack tries
+again each second.
+
+A live machine keeps its global address past the valid lifetime, a minute at a time and each
+recorded; once it stops the address goes and a Router Solicitation asks for the next.
 
 The IPv6 stack is one global address on the primary interface. A frame
 arriving on another interface is not handed to it. With no neighbour cache, a
@@ -257,8 +349,14 @@ answers `Unsupported`).
 
 Source: `crates/net/stack/src/tcp.rs`, `crates/net/stack/src/udp.rs`.
 
-The TCP implementation (`TCP_MAX_CONNS` connections, Kconfig-sized per
-profile) provides:
+The TCP implementation provisions a contiguous, zeroed connection table at
+boot, charged to the kernel heap. With `TCP_SIZING` enabled, its capacity `n`
+is computed from detected RAM using `TCP_SIZING_PER_ISQRT` times the integer
+square root of RAM in MiB, capped by `TCP_SIZING_RAM_SHARE`, with a floor of
+four (or the configured ceiling if smaller). Otherwise `n = TCP_MAX_CONNS`.
+The capacity is fixed before the first TCP lock. Provisioning failure halts
+boot. Every scan is bounded by `n <= TCP_MAX_CONNS`; WCET analysis uses
+`TCP_MAX_CONNS`. The stack provides:
 
 - initial sequence numbers (RFC 6528): HMAC-SHA256 of the 4-tuple under a
   256-bit kernel generator draw, plus the clock. A weak boot key is replaced
@@ -283,30 +381,78 @@ profile) provides:
 - sequence-number validation, a reset accepted only at exactly `RCV.NXT`
   (RFC 5961 section 3.2; no challenge ACK), keep-alive probes, simultaneous
   open;
-- a cap of `TCP_MAX_CONNS / 2` half-open connections per listener; beyond it,
+- a backlog per listener: established connections nobody has accepted are held
+  to the backlog the application named at `NODE_LISTEN` (0 is Kconfig
+  `TCP_ACCEPT_BACKLOG`), lowered to Kconfig `TCP_LISTEN_BACKLOG_MAX` and to the
+  table less `TCP_OUTBOUND_RESERVE`; a SYN past it is dropped and counted, and
+  the peer retries. A listener is a connection slot, and the receive and send
+  buffers of that slot are not used by it: a listening port costs the memory of
+  one connection, not of a smaller object;
+- a cap of `n / 2` half-open connections per listener; beyond it,
   or with the table full, a SYN is answered with a cookie (RFC 4987, Kconfig
   `TCP_SYNCOOKIES`), and without cookies it takes the slot of the oldest
   half-open one;
 - a connection address that is IPv4 or IPv6 (`tcp::IpAddr`); the state machine
   does not look at the family.
 
+A segment finds its connection, and a SYN its listener, through an index made
+with the table (`tcp/index.rs`): at least twice `TCP_MAX_CONNS` entries in
+buckets of 16, two buckets per key, so a lookup reads at most 32 entries
+whatever the table size, and an open whose two buckets are full is refused.
+The buckets come from SipHash-2-4 of the 4-tuple (or of the listening port and
+family) under a 128-bit key drawn once from the kernel generator before the
+first entry, so a peer cannot aim its tuples at one bucket. The key waits for a
+seeded entropy pool: until then every listen and connect is refused.
+
 Sequence arithmetic is in `crates/net/stack/src/seq.rs` so a host test suite can
 reach it.
 
-UDP has a fixed table of `UDP_MAX_SOCKETS` (8, a constant in `udp.rs`) bound
-ports, each with a receive ring of `UDP_RX_SLOTS` datagrams (Kconfig), each
-slot sized for a full-MTU datagram. This table is separate from the socket
-table (`MAX_SOCKETS`).
+UDP has a fixed table of `UDP_MAX_SOCKETS` bound ports (Kconfig: 8 on a
+board, 16 on a desktop, 32 on a server), each with a receive ring of
+`UDP_RX_SLOTS` datagrams, each slot sized for a full-MTU datagram. The
+kernel's own clients (DHCP, DNS, NTP, TFTP, PTP) bind from it too. This table
+is separate from the socket table (`MAX_SOCKETS`).
+
+A receive answers one of: the bytes copied (0 for an empty datagram), `Again`
+when nothing is queued, or `MessageTooLong` when the next datagram is longer
+than the caller's buffer. In that last case the datagram is consumed, nothing
+of it is copied, and `rx_drop_stats` counts it: a cut-short copy is never
+handed over as if it were whole, and the socket is not left blocked behind a
+datagram the caller can never read. A buffer of the datagram's size always
+fits it, and the stack never queues one longer than a full-MTU datagram
+(longer ones are counted as oversize and dropped). The ring drops its oldest
+datagram when full and counts that too.
+
+The UDP checksum is mandatory over IPv6 (RFC 8200 section 8.1): a zero field
+is dropped, and so is a datagram that does not sum, whatever the build. Over
+IPv4 a zero field means the sender computed none (RFC 768), and RFC 1122
+section 4.1.3.4 lets a receiver discard such datagrams, so Kconfig
+`NET_UDP_ZERO_CSUM_V4` decides: on by default, so a DHCP or TFTP server that
+leaves the sum to hardware is heard, and off by default on a gateway, which
+takes traffic from segments it does not control. A nonzero IPv4 checksum that
+does not sum is always dropped. The stack's own IPv4 datagrams carry their
+checksum (RFC 1122 section 4.1.3.4), so a peer on the strict posture takes them.
 
 DHCP (`dhcp.rs`) is a client with a bounded wait per phase and a bounded option
 walk. On a lease it sets the interface address, the DNS server (option 6) and
 the NTP server (option 42); the request carries a parameter request list for
 those options and the mask and router, since a server sends option 42 only when
-asked. The lease is kept (RFC 2131 §4.4.5) by the `net-clients` task
-(`dhcp::dhcp_maintain`): at T1 (option 58, or half the lease) a REQUEST is
+asked. The `net-clients` task is the only one that asks, whichever NIC the machine has: at the boot,
+and when a USB adapter comes (`dhcp::ask`), until a server answers. It keeps the lease (RFC 2131 §4.4.5,
+`dhcp::dhcp_maintain`): at T1 (option 58, or half the lease) a REQUEST is
 unicast to the lease's server, at T2 (option 59, or 7/8) broadcast to any, and
 at the lease's end, or on a NAK, the address is dropped and the client starts
-over with a DISCOVER. SNTP (`ntp.rs`) sends a unicast request and hands the four timestamps of
+over with a DISCOVER, again each minute while no server answers. A live machine keeps
+its address past the end of the lease or a NAK. Each minute it asks any server to lease the same address again, so
+a server that was away for a while does not give it to another host, and
+the first look after the machine stops drops an address still without a lease and asks for another. An image
+that takes the signed stop by UDP (Kconfig `ESTOP_INGRESS_UDP`) never drops an address because no server
+answers, live or not: each minute it asks for the same one and then sends a DISCOVER with it in place, and
+only another lease or a NAK takes it away. Whatever lease a server grants, the next REQUEST waits at least 10 s
+(`ASK_GAP_S`). A
+setting changed at run time does not write the configured address over a lease. A lease with
+another setting is refused in the same way and asked for again after the stop; the lease in
+hand runs on. SNTP (`ntp.rs`) sends a unicast request and hands the four timestamps of
 each exchange to the clock discipline through `ntp::set_exchange_sink`; the
 `net-clients` task starts the exchanges (see [SNTP](time.md#sntp)).
 
@@ -322,6 +468,12 @@ invoked on the caller's own domain handle, creates a socket and returns a
 (`CapPerms::RW_DELEGATE`). If the capability table is full, the socket is
 closed again so no slot leaks.
 
+With `NET_CAP_REQUIRED` disabled, the caller's own Domain handle and the
+profile's `CLASS_NET` admit this provisional operation. With it enabled,
+`DOMAIN_SOCKET` is refused and the topology grants kind 11, `Net`, with rights
+for each role (connect, listen, datagram, raw). Its role-specific objects serve
+the network ([abi.md](abi.md#allocation-table)).
+
 Operations on the handle (`SYS_INVOKE` with the handle and an op from
 `azos_abi::invoke`):
 
@@ -331,12 +483,12 @@ Operations on the handle (`SYS_INVOKE` with the handle and an op from
 | `NODE_CONNECT` | `WRITE` | Connect; for TCP waits for the handshake, sleeping between polls |
 | `NODE_SEND` | `WRITE` | Send on a connected socket |
 | `NODE_SENDTO` | `WRITE` | Send to an explicit address (unconnected UDP); address 0 means the connected peer |
-| `NODE_RECV` | `READ` | Receive without blocking (0: nothing yet); a TCP stream that ended answers `Eof` |
+| `NODE_RECV` | `READ` | Receive without blocking: a stream answers 0 when nothing is queued and `Eof` once it ended; a datagram socket answers `Again` when nothing is queued, 0 for an empty datagram and `MessageTooLong` for one longer than the buffer (consumed, not copied) |
 | `NODE_RECVFROM` | `READ` | Receive and report the sender's address |
 | `NODE_MCAST_JOIN` | `WRITE` | Join an IPv4 group on a UDP socket |
 | `NODE_MCAST_LEAVE` | a live handle | Leave a group; containment does not keep a group joined |
-| `NODE_LISTEN` | `WRITE` | Listen on the TCP port `NODE_BIND` gave the socket; -1 for no port, a port taken or no connection slot |
-| `NODE_ACCEPT` | `READ` | Take one established connection without blocking (`Again`: none waiting) as a new `ty::SOCKET` handle with `READ \| WRITE \| DUP \| TRANSFER`, owned by the caller; `TableFull` (connection closed) when the capability table is full |
+| `NODE_LISTEN` | `WRITE` | Listen on the TCP port `NODE_BIND` gave the socket, holding the backlog in `w0` (0: `TCP_ACCEPT_BACKLOG`; more than `TCP_LISTEN_BACKLOG_MAX` is lowered to it); -1 for no port, a port taken or no connection slot |
+| `NODE_ACCEPT` | `READ` | Take one established connection without blocking (`Again`: none waiting) as a new `ty::SOCKET` handle with `READ \| WRITE \| DUP \| TRANSFER`, owned by the caller; `TableFull` when the capability table is full (connection closed) or the caller holds its share of sockets (connection still waiting) |
 
 Choosing where a socket talks to counts as a write. While degraded-mode
 containment is armed, the operations that need `WRITE`, and `NODE_ACCEPT`,
@@ -353,7 +505,8 @@ asks the effect gate (`KIND_NET_EGRESS`, the Domain's `egress` envelope row;
 see [effects.md](effects.md#storage-and-network-envelopes)) before a socket
 talks to a destination off the node; a refusal answers `Denied`. Loopback,
 the node's own addresses and kernel-owned sockets are not asked about, and
-with no gate installed every destination is admitted.
+with no gate installed every destination is admitted, and the first one of each
+socket leaves a record that says so (`envelope-egress`, verdict `Admit`).
 
 IPv4 delivers local packets inside the send call. Replies generated during
 delivery enter a bounded queue, each tagged with the CPU whose delivery made
@@ -364,6 +517,21 @@ drops only the remaining replies from the draining CPU. TCP replies from
 the local destination address, using the primary address for broadcasts.
 When the handshake with a local listener finishes in the call, `OP_NET_CONNECT` completes in the
 same ring pass. A local TCP reset can also complete the request in that pass.
+
+A connection belongs to the listener that received it. `NODE_ACCEPT` hands out
+only those: not a connection some program dialled from the same port, not
+another listener's, and nothing on a socket that is bound but does not listen.
+A listener may share its port number with a dialled connection; the 4-tuple
+keeps their segments apart. When a listener closes or its Domain ends, the
+connections it received and nobody accepted are reset, so the next listener on
+the port starts empty. An accepted connection outlives its listener, and counts
+against `MAX_SOCKETS_PER_TASK` as a socket the program made.
+
+A socket holds one port from its bind to its close: a second bind of a
+datagram socket, and a second listen of a listening one, answer -1. Each bind
+of a UDP table entry has its own generation, so an operation that was running
+when its socket closed cannot send from, read from or release the port bound
+there next.
 
 A connect claims its socket before the SYN leaves, and the connection is
 handed to the socket only while that claim still holds it: a close, or a new
@@ -380,18 +548,35 @@ ephemeral port: if the socket is closed or made again while the port is being
 bound, the port is released and the new socket gets neither it nor the peer.
 A second `connect` on a socket whose connect is running fails.
 
-Two checks apply, and both are load-bearing:
+The capability is the whole authority. It is resolved in the caller's own
+capability table with the needed right, and whoever holds it may use the
+socket, also when another task made it. A handle whose socket closed, before
+the call or while it runs, answers `CapStale`, from a ring entry too.
 
-1. The capability is resolved in the caller's own capability table, with the
-   needed right.
-2. The socket table is flat and the descriptor is an index into it, so each
-   socket also carries an **owner stamp**: the task id taken when the socket
-   was created or accepted. `socket_access_ok` compares it with the caller
-   before every operation, `NODE_MCAST_JOIN` and `NODE_MCAST_LEAVE` included
-   (the capability is resolved first, then the owner stamp). A `Cap<Socket>`
-   that was transferred to another task still names the sender's socket
-   index, so the receiver's handle resolves but the owner check refuses it,
-   a multicast join or leave among the operations.
+Each socket also has an **owner**: the process that created or accepted it, or
+the one a move gave it to. The owner's exit closes the socket, its quota counts
+it, and only its close ends it: any other holder's close gives up the handle and
+leaves the socket open. A move of the capability makes its receiver the owner
+in the same step.
+
+Both egress envelopes hold: a connect or a send leaves only if the envelope of
+the Domain that calls and the envelope of the socket's owner both admit the
+destination. A connection taken from another Domain's listener is shown to both
+as well.
+A socket keeps the last admitted destination of its owner and of the two other
+Domains that used it last, so users in turns are not asked, or recorded, again.
+With three or more such Domains in turns, each send is asked and recorded.
+
+A `Cap<Socket>` stores a socket number: the table index and the generation of
+the socket made there. The table is unlocked between the resolution and the
+operation, so the operation compares the generation again in each lock hold
+in which it reads or changes the entry. A socket closed in between is refused,
+and the one that took its index since is not reached: a port taken for a
+listener is given back if its socket closed meanwhile. An operation that is
+running when its caller moves the capability away may finish on the socket it
+gave away. Indexes are used in turn, and a generation is handed out once per
+index; before an index starts its generations again, every socket capability at
+it is revoked in every table, and with no sweep installed the index is retired.
 
 Sockets created from kernel context carry `SOCK_OWNER_KERNEL`, which no task
 id equals, so ring 3 cannot reach them. A task may hold at most
@@ -405,11 +590,175 @@ Kernel tasks (for example the OTA listener) use `socket_listen` and
 and accept ops: `std::net::TcpListener` answers `Unsupported`.
 An io_ring submission can also send or receive on a socket capability: the
 capability is resolved in the ring owner's table with `WRITE` (send) or `READ`
-(receive), the owner stamp is checked, and the bytes are queued or taken
+(receive), as the typed call does it, and the bytes are queued or taken
 without waiting.
 
-The raw descriptor-style calls (`sys_socket`, `sys_bind`, ...) are in
-`handlers.rs` behind the same owner check; the typed ones wrap them.
+The raw descriptor-style functions (`sys_socket`, `sys_bind`, ...) in
+`handlers.rs` check no authority: only the typed ones, which resolve the
+capability first, call them.
+
+## Native network objects: one object per role
+
+This section is the contract of the native network surface that replaces the
+`ty::SOCKET` handle above. `ty::SOCKET` and the `NODE_*` socket ops keep working
+where Kconfig `NET_CAP_REQUIRED` is off. The parts not served say so. Nothing in it is shaped like BSD sockets; the Linux shape lives only
+in the Linux personality (see [linux.md](linux.md)).
+
+**Rule.** An object has one role from the call that makes it to its close. No
+op changes the role, the address family or the transport of an object that
+exists: there is no `socket()` that is later told to listen or connect, no
+`listen` on a connected object, no family switch. A role is made by a
+constructor and a different role is a different object.
+
+### Kind and classes
+
+One kind, `Net`, with four classes (the class field of a handle's type is two
+bits, so the four are all it holds):
+
+| Class | Object | Made by | Holds |
+|-------|--------|---------|-------|
+| 0 `Net` | the network capability of the Domain | the signed topology | the right to make the other three, within its caveats |
+| 1 `Listener` | a bound TCP port accepting connections | `NET_LISTEN` on a `Net` | the bound local address |
+| 2 `Stream` | one TCP connection | `NET_CONNECT` on a `Net`, `NET_ACCEPT` on a `Listener` | both endpoints |
+| 3 `Datagram` | a UDP port | `NET_DGRAM` on a `Net` | the bound local address |
+
+A Domain reaches the network only through the `Net` capability its topology
+row grants (`{ kind = "net", target = "connect+dgram", perm = "rw" }`: the
+constructors it opens); with none, none of the constructors exist for it. The
+grant stays in its row: it is minted without `DUP` and `TRANSFER`, and the
+admission rule `net-grant-stays` refuses a topology that asks for them. The
+program finds it with `CAP_INFO_LOOKUP` (`ty::NET`, resource 0). The node's own
+address is `NET_GETIP` on it: an address identifies the node.
+
+The rows of the built-in topology that have a network, and for what. Every other
+row has none:
+
+| Row | `target` | Why |
+|-----|----------|-----|
+| `PKGD.ELF` | `connect` | a fetch dials its HTTPS source (a development build with `PKG_FETCH_TFTP` adds `dgram`) |
+| `RPCSRV.ELF` | `dgram:` and `RPC_UDP_PORT` | the link to the peer node |
+| `RPCQUIC.ELF` | `dgram` | the relay of that link |
+| `ZENOHD.ELF` | `connect` | the router |
+| `MCPD.ELF` | `connect` | the client over the link |
+| `SSHD.ELF` | `listen:` and `SSHD_PORT` | the login port; it dials nobody |
+| `PTPD.ELF` | `dgram:319-320>224.0.1.129:319-320` | the event and general ports, sending to the PTP group; none with a NIC queue |
+| `NTPD.ELF` | `dgram` | the UDP port its requests leave from |
+| `autorun` | `connect` | the companion's client, on a build that carries it |
+
+### Rights
+
+Rights of the constructors are per-kind op classes 10 to 13 of kind `Net`. A
+capability reaches them only through an `OP_MASK` caveat that names the class
+(`INVOKE_OP_MASK`, `CLASS_PER_KIND`), so a `Net` capability with no mask cannot
+make anything. No bit of `CapPerms` is added.
+
+| Class | Right | Constructors it opens |
+|-------|-------|-----------------------|
+| 10 | `CONNECT` | `NET_CONNECT` |
+| 11 | `LISTEN` | `NET_LISTEN` |
+| 12 | `DGRAM` | `NET_DGRAM` |
+| 13 | `RAW` | none: the class is reserved, no op of it is served and no word of a row's grant opens it |
+
+A raw endpoint (whole IP packets of one IP protocol) is not served to ring 3;
+layer 2 is not reachable from a `Net` capability (a whole NIC queue is a
+`NicQueue`, above).
+
+A capability derived from a `Net` capability narrows it: the `OP_MASK` can only
+lose classes, and the network caveat (ports to bind, destination prefixes and
+ports to reach) can only shrink. The caveat kind `NET` has its number reserved
+in the shared caveat-kind table; its argument is the number of a scope the
+row's `target` declares:
+
+| `target` | Reach |
+|----------|-------|
+| `connect` | any peer |
+| `connect>10.0.0.0/8:443` | port 443 of that network |
+| `connect>*:53` | port 53 of any peer |
+| `connect>[fd00::]/8` | an IPv6 network, in brackets |
+| `listen:22` | that local port |
+| `listen:22>10.0.0.0/8` | that port, and connections from that network alone |
+| `dgram:319-320>224.0.1.129:319-320` | those local ports, and datagrams to those ports of that address alone |
+
+Ports are a number or a range, a prefix has no bit past its length, and a dial
+has no local port to name. The constructor checks what it is asked for. A
+`Datagram` and a `Listener` carry the scope of the grant that made them, also
+after they are handed on: each `NET_SENDTO` and `NET_MCAST_JOIN` is held to it,
+and `NET_ACCEPT` closes a connection from outside it. A `Stream` has one peer,
+judged when it was made, and carries none. What is out of scope answers
+`CapPerms` and is recorded as a denial of kind `Net`. Received datagrams are not
+filtered by the scope: the receive names the sender. A grant without a limit has
+no scope and its ops stay off the table's lock. Rows with the same limit share
+one of the `NET_SCOPES_MAX` entries; a grant that finds none free is refused.
+
+### Constructors and ops
+
+The constructors take a `SockAddr` (`azos_abi::net`: family, port, 16 address
+bytes, a scope index for link-local), read once, and return a new capability. One
+that fails leaves no socket behind.
+
+| Op | On | Class of the op | Right | Effect |
+|----|----|-----------------|-------|--------|
+| `NET_CONNECT(addr, deadline)` | `Net` | 10 | `CONNECT` | Handshake to `addr`; returns a `Stream` |
+| `NET_LISTEN(addr, backlog)` | `Net` | 11 | `LISTEN` | Bind and listen; returns a `Listener` |
+| `NET_DGRAM(bind)` | `Net` | 12 | `DGRAM` | Bind; returns a `Datagram` |
+| `NET_GETIP` | `Net` | `CLASS_READ` | the grant | The node's IPv4 address |
+| `NET_ACCEPT` | `Listener` | `CLASS_NET` | the `Listener` capability | Takes one connection the listener received as a `Stream`; what nobody accepted is reset when it closes |
+| `NET_SEND(buf)` | `Stream` | `CLASS_NET` | the `Stream` capability | What the window takes, and the count |
+| `NET_RECV(buf)` | `Stream` | `CLASS_NET` | the `Stream` capability | Up to `buf` bytes; `Eof` at the peer's end |
+| `NET_SENDTO(addr, buf)` | `Datagram` | `CLASS_NET` | the `Datagram` capability | One datagram to `addr` |
+| `NET_RECVFROM(buf)` | `Datagram` | `CLASS_NET` | the `Datagram` capability | One datagram and its sender |
+| `NET_MCAST_JOIN(group)`, `NET_MCAST_LEAVE(group)` | `Datagram` | `CLASS_NET` | the `Datagram` capability | Group membership, ended with the object |
+
+Every op is named by its kind, class and index in the op number, and the call
+refuses a handle whose kind or class does not match, so a `Listener` handle can
+never be sent `NET_SEND`. The object's capability, not a flag word, is the
+right to use it: an object made with `CONNECT` stays usable after the
+constructor's right is gone. `CapPerms::TRANSFER` moves an object to another
+Domain, which then holds the same authority and no more.
+
+The numbers are in [abi.md](abi.md). Containment refuses every constructor and
+`NET_ACCEPT` with `Contained`; the holder of the companion-link grant may still
+dial the companion's address.
+
+### Whole messages
+
+- A datagram is sent whole or not at all. One longer than the route's MTU less
+  the headers (the stack does not fragment) is refused with `MessageTooLong`;
+  it is never cut.
+- A datagram is received whole or not at all. One longer than the buffer is
+  consumed and answered `MessageTooLong`; nothing of it is copied, and it is
+  counted. A buffer of one full-MTU datagram always suffices.
+- `NET_SEND` on a `Stream` goes in steps inside the op, preemptible between
+  them, and asks the capability again before each; it answers the bytes the
+  window took.
+- `NET_RECV` on a `Stream` is a byte stream: it answers with what is there, 0
+  for nothing yet, or `Eof`.
+
+### Asynchronous form
+
+On an `io_ring`, the send of a ring entry acts on a `Stream` as `NET_SEND`, the
+receive on a `Stream` or a `Datagram` as `NET_RECV` or `NET_RECVFROM` (whose
+sender it does not tell), and the accept on a `Listener` as `NET_ACCEPT`; the completion of an accept carries the new `Stream`. The owner's
+profile must list the class of the op on `Net`. A dial has no entry: only the authority makes a stream, with
+`NET_CONNECT`, which waits up to its deadline. No other direct form sleeps.
+
+### Authority and the object's life
+
+The socket table entry has its own generation, checked on every op, so a
+capability to a closed object never reaches a new object in the same slot.
+Authority is the capability held in the caller's own table; there is no owner
+stamp to compare. The per-Domain count of live objects is a topology quota.
+
+### What the Linux personality does
+
+`socket()` allocates a descriptor with a pending record (family, type,
+protocol, options, a bound address). `bind` fills the record. `listen` makes
+`NET_LISTEN`, `connect` makes `NET_CONNECT` (or, for a datagram, records the
+peer), the first datagram call makes `NET_DGRAM`. Options that the native
+objects do not have (`IPV6_ADDRFORM`, switching family or protocol on a made
+socket, `listen` on a connected socket) answer the Linux error in the
+personality; the kernel never sees them. The pending record never reaches the
+native ABI.
 
 ## Packet filter hooks
 
@@ -695,6 +1044,8 @@ port's sockets (`std::net`), built on rustls with the `rustls-rustcrypto`
 provider (no aws-lc-rs, no ring).
 `azos_tls::provider()`, which QUIC also uses, keeps only X25519 key exchange and Ed25519 signatures and loads only Ed25519 keys, so `pkgd` reaches only pinned servers holding Ed25519 keys and never a server with a public-CA web certificate, because public CAs do not issue Ed25519 web certificates.
 
+No hybrid post-quantum key exchange is implemented. The identifiers are reserved (`azos_tls::pq`, also `azos_quic::pq`): the TLS named groups `X25519MLKEM768` (0x11EC), `SecP256r1MLKEM768` (0x11EB), `SecP384r1MLKEM1024` (0x11ED) and the obsolete `X25519Kyber768Draft00` (0x6399) and `SecP256r1Kyber768Draft00` (0x639A), and for the Noise sessions of the companion link and the RPC transport the `hfs` pattern modifier with a KEM after the DH name in the protocol name. None is offered or accepted: the provider holds X25519 alone, and `noise::Pattern::from_protocol_name` answers `Unsupported` to a hybrid name instead of running its classical part. A handshake with a peer that only speaks a hybrid group fails; one that also speaks X25519 falls back to it, so the exchange is not post-quantum until a hybrid group is implemented.
+
 **`azos_tls`** (`userspace/lib/tls`):
 
 - `client`: a client whose only trust is a list of pins, the SHA-256 of the
@@ -711,7 +1062,8 @@ provider (no aws-lc-rs, no ring).
 - `time`: `DeviceTime` returns no time until the system clock has been set, and
   no time means no handshake, rather than trusting a wrong clock.
 - `remote` (feature `packages`): the package source of the installer
-  (`HttpsRemote`). `pkgd` links it and `Packages::fetch` (`pkg fetch`) runs it;
+  (`HttpsRemote`). `pkgd` links it and `Packages::fetch` (`pkg fetch`) runs it, though installing what
+  it gets is not available in this release ([services.md](services.md));
   `tests/host/tls-tests` drives the installer's fetch over it against a pinned
   server on loopback.
 - The program that links the crate registers the entropy hook for `getrandom`;

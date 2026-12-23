@@ -4,7 +4,7 @@
 //! A reaped stack stays mapped in a per-CPU cache. Past that it is unmapped here and its frames return at once, but the slot waits: another CPU may still hold the translations. Half full, with interrupts on, those slots are invalidated on every CPU with no lock held. A full list keeps the stack mapped as a spare.
 
 use core::sync::atomic::{AtomicUsize, Ordering};
-use azos_arch::{ArchPlatform, ARCH};
+use azos_arch::ARCH;
 use azos_arch_api::{Cpu, Mmu, PagePerms, PAGE_SIZE};
 use azos_sync::SpinLock;
 use crate::addr::PhysAddr;
@@ -187,7 +187,7 @@ fn park(slot: u32) {
 fn invalidate(slot: u32) {
     let base = slot_base(slot);
     for i in 0..STRIDE / PAGE_SIZE {
-        ARCH.flush_tlb_page_all(base + i * PAGE_SIZE);
+        crate::shoot::kernel_page(base + i * PAGE_SIZE);
     }
 }
 

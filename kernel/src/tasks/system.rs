@@ -2,30 +2,25 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Always-on tasks: one idle task per hart, and the shell.
 
-use azos_arch::{ArchEntry as _, Cpu as _};
+use azos_arch::ArchEntry as _;
 // Only `idle_task`'s `ipc-census` block names a crate-root item (`kprintln!`).
 #[cfg(all(target_arch = "riscv64", feature = "ipc-census"))]
 use crate::*;
 
-/// Bare wait. The next armed timer is read only when the governor asks for it.
+/// The next armed timer is read only when the governor asks for it.
 #[cfg(not(feature = "energy"))]
 #[inline(always)]
 fn idle_wait() {
-    match azos_energy::seams::IDLE_GOVERNOR
-        .select_state(azos_sched::smp::current_cpu_id, azos_sched::nearest_timer_deadline)
-    {
-        azos_energy::IdleChoice::Shallow => azos_arch::ARCH.wait_for_interrupt(),
-        deep @ azos_energy::IdleChoice::Deep(_) => {
-            azos_arch::ARCH.cpu_idle(deep.depth());
-        }
-    }
+    let choice = azos_energy::seams::IDLE_GOVERNOR
+        .select_state(azos_sched::smp::current_cpu_id, azos_sched::nearest_timer_deadline);
+    azos_sched::scheduler::idle_enter(choice.depth());
 }
 
 /// Governor chosen at boot. The measured sleep feeds the next choice.
 #[cfg(feature = "energy")]
 #[inline(always)]
 fn idle_wait() {
-    azos_sched::energy::idle_wait(azos_sched::smp::current_cpu_id(), |depth| azos_arch::ARCH.cpu_idle(depth));
+    azos_sched::energy::idle_wait(azos_sched::smp::current_cpu_id(), azos_sched::scheduler::idle_enter);
 }
 
 /// After an IPI or a device interrupt. Hart 0 has no keepalive unless a watchdog is armed, so the page must not keep the previous timer interrupt.
@@ -120,5 +115,42 @@ pub(crate) fn bench_boot_task(_arg: usize) {
         azos_sched::task_block(azos_sched::WaitReason::Timer(dl));
         azos_wcet::wcet_report();
         azos_wcet::jitter_report();
+    }
+}
+
+/// Looks at every counted Domain's CPU pressure once a window and tells the Port it bound when the level changed (`SCHED_PSI`).
+pub(crate) fn psi_task(_arg: usize) {
+    use azos_caps_ipc_api::{BoundPortEvents, PortEvent};
+    use azos_sched::domain;
+    use azos_sched::psi::{Marks, Tracker};
+
+    let marks = Marks {
+        warn: azos_limits::SCHED_PSI_WARN_PERMILLE as u16,
+        crit: azos_limits::SCHED_PSI_CRIT_PERMILLE as u16,
+        hyst: azos_limits::SCHED_PSI_HYST_PERMILLE as u16,
+    };
+    let window = azos_limits::SCHED_PSI_POLL_MS as u64 * (azos_time::TIMER_FREQ / 1000).max(1);
+    let mut tracks = alloc::vec![Tracker::new(); domain::DOMAINS_MAX];
+    loop {
+        azos_sched::task_block(azos_sched::WaitReason::Timer(azos_time::now() + window));
+        let now = azos_time::now();
+        for (slot, track) in tracks.iter_mut().enumerate() {
+            let Some((key, sample)) = azos_sched::scheduler::cpu_pressure_at(slot, now) else {
+                track.forget();
+                continue;
+            };
+            let Some((level, per_mille)) = track.look(key, sample, &marks) else { continue };
+            let Some(bind) = domain::pressure_port(key) else { continue };
+            let event = PortEvent {
+                key: bind.key,
+                source_type: azos_abi::syscall_nr::PORT_EVENT_PRESSURE_CPU,
+                source_id: u64::from(level),
+                code: per_mille,
+                cpu: 0,
+            };
+            if !azos_ipc::port::BoundPort::queue_event_bound(bind.port, bind.epoch, event) {
+                domain::clear_pressure_port(key, |now| *now == bind);
+            }
+        }
     }
 }

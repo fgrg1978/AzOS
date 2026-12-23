@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Block allocation of [`Core`]: runs out of the free-space map, the deferred and snapshot-held frees, and the undo of an open transaction.
 //! A block freed in the open transaction is free at once, one a snapshot names goes to the dead list, any other waits for the commit that stops naming it.
+//! Blocks held for swap are used in memory only and outside every transaction: a rollback never frees them.
 
 use alloc::vec::Vec;
 
@@ -36,6 +37,50 @@ impl<D: BlockDev> Core<D> {
             u.push((s, l));
         }
         Ok((s, l))
+    }
+
+    /// Hold `blocks` free blocks for swap, all or none, always leaving the delete reserve. Next-fit runs of at most `MAX_RUN`.
+    pub fn hold(&mut self, blocks: u64) -> Result<(), Error> {
+        debug_assert!(self.bitmap.held().is_empty());
+        let free = self.geo.block_count - self.used;
+        if blocks > free.saturating_sub(self.reserve) {
+            return Err(Error::NoSpace);
+        }
+        let mut runs: Vec<(u64, u32)> = Vec::new();
+        let mut left = blocks;
+        while left > 0 {
+            let want = left.min(MAX_RUN as u64) as u32;
+            let Some((s, l)) = self.bitmap.find_run(want, self.geo.data_start) else {
+                for (s, l) in runs {
+                    for b in s..s + l as u64 {
+                        self.bitmap.clear(b);
+                    }
+                    self.used -= l as u64;
+                }
+                return Err(Error::NoSpace);
+            };
+            for b in s..s + l as u64 {
+                self.bitmap.set(b);
+            }
+            self.used += l as u64;
+            runs.push((s, l));
+            left -= l as u64;
+        }
+        self.bitmap.set_held(runs, MAX_RUN);
+        Ok(())
+    }
+
+    /// Give back every held block; returns the runs, each at most `MAX_RUN`, for the device to discard.
+    pub fn unhold(&mut self) -> Vec<(u64, u32)> {
+        let runs = self.bitmap.take_held();
+        for &(s, n) in &runs {
+            for b in s..s + n as u64 {
+                if self.bitmap.clear(b) {
+                    self.used -= 1;
+                }
+            }
+        }
+        runs
     }
 
     /// `born` is the generation that wrote the run. The open transaction's blocks are freed at once.
@@ -77,7 +122,7 @@ impl<D: BlockDev> Core<D> {
         if let Some(runs) = self.undo.as_mut() {
             for (s, l) in core::mem::take(runs) {
                 for b in s..s + l as u64 {
-                    if self.bitmap.clear(b) {
+                    if !self.bitmap.is_held(b) && self.bitmap.clear(b) {
                         self.used -= 1;
                     }
                 }

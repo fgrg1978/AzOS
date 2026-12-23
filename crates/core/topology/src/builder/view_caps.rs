@@ -9,7 +9,7 @@ use super::*;
 pub(super) const TOOLBOX_NET_CAP: CapSpec = CapSpec {
     kind: CapKind::Endpoint,
     perms: CapPerms::READ,
-    target: MaybeStr::from_bytes(RESOURCE_NET), transfer: false, ops: 0,
+    target: MaybeStr::from_bytes(RESOURCE_NET), transfer: false, actuator: false, ops: 0,
 };
 
 /// `READ` on the kernel's `clock` endpoint: `ntp` shows how the discipline
@@ -18,7 +18,17 @@ pub(super) const TOOLBOX_NET_CAP: CapSpec = CapSpec {
 pub(super) const TOOLBOX_CLOCK_CAP: CapSpec = CapSpec {
     kind: CapKind::Endpoint,
     perms: CapPerms::READ,
-    target: MaybeStr::from_bytes(RESOURCE_CLOCK), transfer: false, ops: 0,
+    target: MaybeStr::from_bytes(RESOURCE_CLOCK), transfer: false, actuator: false, ops: 0,
+};
+
+/// `WRITE` on the kernel's `clock.step` endpoint: `clock step` moves the wall
+/// clock as the operator, past the budget and the floor an unauthenticated
+/// source meets (`Clock::operator_step`). The one way to set a clock whose
+/// posture admits no unauthenticated step. Not transferable.
+pub(super) const TOOLBOX_CLOCK_STEP_CAP: CapSpec = CapSpec {
+    kind: CapKind::Endpoint,
+    perms: CapPerms::WRITE,
+    target: MaybeStr::from_bytes(RESOURCE_CLOCK_STEP), transfer: false, actuator: false, ops: 0,
 };
 
 /// `WRITE` on the boot volume's `volume.0` endpoint: `fsck` runs the check
@@ -28,7 +38,7 @@ pub(super) const TOOLBOX_CLOCK_CAP: CapSpec = CapSpec {
 pub(super) const TOOLBOX_VOLUME_CAP: CapSpec = CapSpec {
     kind: CapKind::Endpoint,
     perms: CapPerms::WRITE,
-    target: MaybeStr::from_bytes(RESOURCE_VOLUME_BOOT), transfer: false, ops: 0,
+    target: MaybeStr::from_bytes(RESOURCE_VOLUME_BOOT), transfer: false, actuator: false, ops: 0,
 };
 
 /// `READ|WRITE` on the kernel's `sound.0` endpoint (Kconfig DRV_VIRTIO_SND):
@@ -38,7 +48,7 @@ pub(super) const TOOLBOX_VOLUME_CAP: CapSpec = CapSpec {
 pub(super) const TOOLBOX_SOUND_CAP: CapSpec = CapSpec {
     kind: CapKind::Endpoint,
     perms: CapPerms::RW,
-    target: MaybeStr::from_bytes(RESOURCE_SOUND), transfer: false, ops: 0,
+    target: MaybeStr::from_bytes(RESOURCE_SOUND), transfer: false, actuator: false, ops: 0,
 };
 
 /// The call right on the audio server's endpoint (Kconfig AUDIOD), lent
@@ -50,20 +60,21 @@ pub(super) const TOOLBOX_SOUND_CAP: CapSpec = CapSpec {
 pub(super) const TOOLBOX_AUDIO_CAP: CapSpec = CapSpec {
     kind: CapKind::Endpoint,
     perms: CapPerms::WRITE,
-    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_AUDIO), transfer: true, ops: 0,
+    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_AUDIO), transfer: true, actuator: false, ops: 0,
 };
 
 /// `TOOLBOX.ELF`'s authority outside `CONSOLE_LOCKDOWN`, in order: the full
 /// task view, for `ps`; the introspection regions (Kconfig INSPECT), the admin
 /// one after the task view, whose grant asks the table for it (the admin
-/// warrant); `READ` on the `net` and `clock` endpoints (`host`, `ntp`) and
+/// warrant); `READ` on the `net` and `clock` endpoints (`host`, `ntp`),
+/// `WRITE` on `clock.step` (`clock step`) and
 /// `WRITE` on `volume.0` (`fsck`); the
 /// audio server's endpoint when the build has it (Kconfig AUDIOD), else the
 /// sound endpoint when the build has the device (`beep`); the read-only root
 /// directory ([`ROOT_RO`]); and the call rights on the input server's and the
 /// compositor's endpoints with their rows.
-pub(super) const TOOLBOX_CAPS_BUILT: ([CapSpec<'static>; 11], usize) = {
-    let mut caps = [ROOT_RO; 11];
+pub(super) const TOOLBOX_CAPS_BUILT: ([CapSpec<'static>; 12], usize) = {
+    let mut caps = [ROOT_RO; 12];
     let mut n = 0;
     caps[n] = TASK_VIEW_CAP;
     n += 1;
@@ -77,8 +88,9 @@ pub(super) const TOOLBOX_CAPS_BUILT: ([CapSpec<'static>; 11], usize) = {
     }
     caps[n] = TOOLBOX_NET_CAP;
     caps[n + 1] = TOOLBOX_CLOCK_CAP;
-    caps[n + 2] = TOOLBOX_VOLUME_CAP;
-    n += 3;
+    caps[n + 2] = TOOLBOX_CLOCK_STEP_CAP;
+    caps[n + 3] = TOOLBOX_VOLUME_CAP;
+    n += 4;
     if AUDIOD_ROW {
         caps[n] = TOOLBOX_AUDIO_CAP;
         n += 1;
@@ -116,7 +128,7 @@ pub(super) const TOOLBOX_CAPS: &[CapSpec] = TOOLBOX_CAPS_BUILT.0.split_at(TOOLBO
 pub(super) const INSPECT_PUBLIC_CAP: CapSpec = CapSpec {
     kind: CapKind::MemObj,
     perms: CapPerms::READ.union(CapPerms::MAP),
-    target: MaybeStr::from_bytes(b"inspect.public"), transfer: false, ops: 0,
+    target: MaybeStr::from_bytes(b"inspect.public"), transfer: false, actuator: false, ops: 0,
 };
 
 /// The admin introspection region, `READ|MAP`: the tasks' names and states.
@@ -124,14 +136,14 @@ pub(super) const INSPECT_PUBLIC_CAP: CapSpec = CapSpec {
 pub(super) const INSPECT_ADMIN_CAP: CapSpec = CapSpec {
     kind: CapKind::MemObj,
     perms: CapPerms::READ.union(CapPerms::MAP),
-    target: MaybeStr::from_bytes(b"inspect.admin"), transfer: false, ops: 0,
+    target: MaybeStr::from_bytes(b"inspect.admin"), transfer: false, actuator: false, ops: 0,
 };
 
 /// A view region of the introspection tree (`azos_ipc::inspect_region`):
 /// `READ|MAP` on `inspect.<view>`, the signed topology's wiring one service
 /// needs, granted only to the rows that declare it.
 pub(super) const fn inspect_view(target: &'static [u8]) -> CapSpec<'static> {
-    CapSpec { kind: CapKind::MemObj, perms: CapPerms::READ.union(CapPerms::MAP), target: MaybeStr::from_bytes(target), transfer: false, ops: 0 }
+    CapSpec { kind: CapKind::MemObj, perms: CapPerms::READ.union(CapPerms::MAP), target: MaybeStr::from_bytes(target), transfer: false, actuator: false, ops: 0 }
 }
 
 /// The name server's view: the rows' imports, the endpoints it holds.

@@ -4,9 +4,7 @@ use super::budget::used_at_least;
 use super::swap::{slots_for, swap_in, swap_out_storm, Locked, Policy, Stop, Swap, SwapDev, SwapError, SwapRecord, SECTOR};
 use super::zpool::{Backing, Codec, Packed, Pool};
 use azos_arch_api::PAGE_SIZE;
-use std::alloc::{alloc, dealloc, Layout};
 use std::cell::{Cell, RefCell};
-use std::ptr::NonNull;
 use std::rc::Rc;
 
 
@@ -30,13 +28,11 @@ type S = Swap<'static, SW, SEG>;
 struct Heap;
 
 impl Backing for Heap {
-    fn alloc(&self, bytes: usize) -> Option<NonNull<u8>> {
-        // SAFETY: a non-zero size.
-        NonNull::new(unsafe { alloc(Layout::from_size_align(bytes, 4096).unwrap()) })
+    fn alloc(&self, bytes: usize) -> Option<&'static mut [u8]> {
+        Some(super::zpool_rows::segment(bytes))
     }
-    fn free(&self, p: NonNull<u8>, bytes: usize) {
-        // SAFETY: `p` came from `alloc` above with this layout.
-        unsafe { dealloc(p.as_ptr(), Layout::from_size_align(bytes, 4096).unwrap()) }
+    fn free(&self, seg: &'static mut [u8]) {
+        super::zpool_rows::drop_segment(seg);
     }
 }
 

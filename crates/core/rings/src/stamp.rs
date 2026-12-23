@@ -3,7 +3,7 @@
 //! The consumer can forge a slot header. The stamp the effect gate trusts is in a kernel-only [`StampBook`].
 //! `ts_ns` is monotonic nanoseconds. 0 means the clock was not running, and that sample does not age.
 
-use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{fence, AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stamp {
@@ -11,38 +11,6 @@ pub struct Stamp {
     pub gen: u32,
     pub seq: u32,
     pub ts_ns: u64,
-}
-
-/// Starts at 1. A rebind or reset advances it, and the counter skips 0.
-pub struct GenCounter(AtomicU32);
-
-impl GenCounter {
-    pub const fn new() -> Self {
-        Self::at(1)
-    }
-
-    pub const fn at(gen: u32) -> Self {
-        GenCounter(AtomicU32::new(if gen == 0 { 1 } else { gen }))
-    }
-
-    pub fn current(&self) -> u32 {
-        self.0.load(Ordering::Acquire)
-    }
-
-    pub fn bump(&self) -> u32 {
-        let mut next = self.0.load(Ordering::Relaxed).wrapping_add(1);
-        if next == 0 {
-            next = 1;
-        }
-        self.0.store(next, Ordering::Release);
-        next
-    }
-}
-
-impl Default for GenCounter {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 /// Last `K` stamps. `K` is a power of two. Only the stream's producer writes.

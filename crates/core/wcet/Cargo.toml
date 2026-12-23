@@ -28,3 +28,6 @@ azos_records  = { workspace = true }
 [build-dependencies]
 # No external deps — build.rs uses only std: it reads wcet_points.json
 # (tools/build/wcet_points.py writes it from the #[wcet(...)] annotations).
+
+[lints]
+workspace = true

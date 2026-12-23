@@ -8,20 +8,23 @@
 
 mod deny;
 mod journal;
+pub mod numbers;
 pub mod owned;
 mod query;
 pub mod receipt;
 pub mod rederive;
+mod short;
 pub mod slack;
 mod gate;
 
 mod prov;
 pub use prov::{
-    compact_key, warrant_ref, Cite, Compact, ProvError, ProvenanceRecord, COMPACT_BASE_CODE, COMPACT_BYTES,
+    compact_key, origin, tier, warrant_ref, Cite, Compact, ProvError, ProvenanceRecord, COMPACT_BASE_CODE, COMPACT_BYTES,
     COMPACT_EXT_CODE, COMPACT_PARTS_MAX, COMPACT_VERSION, FULL_VERSION as PROVENANCE_VERSION, PRESENT_AUTHORITY,
     PRESENT_BOOT, PRESENT_CITES, PRESENT_CLOCK, PRESENT_IMAGE, PRESENT_ROW, PRESENT_SITE, PRESENT_SLACK,
-    SIZE as PROVENANCE_SIZE, WORDS as PROVENANCE_WORDS,
+    SIZE as PROVENANCE_SIZE, WARRANT_SLOT_BITS, WORDS as PROVENANCE_WORDS,
 };
+pub use short::set_irqs_off;
 pub use slack::Slack;
 pub use gate::{record_dma_gate, DmaGate};
 pub use prov::{
@@ -261,6 +264,24 @@ pub enum Rule {
     RtOverrun,
     /// A real-time task's block request was refused at the block layer: a disk wait has no bound.
     RtBlockIo,
+    /// PMM refused to return frames to the allocator.
+    BadFree,
+    /// The image of a required topology row is not on the volume at boot.
+    ImageMissing,
+    /// A frame was taken out of service (`azos_mm::retire`), or refused at the retirement cap.
+    FrameRetired,
+    /// A call that would unmap, remap or make writable a range the loader sealed (an image's RELRO) was refused.
+    SealedRange,
+    /// A holder of a Domain's capability asked it to give memory back (`DOMAIN_TRIM`): posted (Admit) or refused (Deny).
+    TrimRequest,
+    /// A native image was placed at spawn (Kconfig `USER_ASLR`), or could have been and ran at its linked address for want of an entropy seed.
+    AslrSpawn,
+    /// The pressure service was late or dead while a listed Domain stayed `Critical`: the kernel ended the listed Domain with the most stall.
+    LastResort,
+    /// A native image's vDSO was placed in a 2 MiB slot of its new address space (Kconfig `USER_ASLR`), or stayed at its fixed base for want of a seed or of a free slot.
+    VdsoPlace,
+    /// A native image's stack and mmap area were placed below their fixed tops (Kconfig `USER_ASLR`), or stayed there for want of a seed.
+    AslrAreas,
 }
 
 /// The rules [`Rule::is_safety`] names.
@@ -324,7 +345,7 @@ impl Rule {
         }
         matches!(self, Rule::Pledge | Rule::CapDenial | Rule::DeadlineExpired | Rule::CallAdmission | Rule::WaitCycle | Rule::WaitDepth | Rule::ExecGrant
             | Rule::EffectUnserved | Rule::Speculative | Rule::BudgetGrow | Rule::SafetyLine | Rule::Ring3Dma
-            | Rule::LineGrant | Rule::MsiVector | Rule::CamCapture)
+            | Rule::LineGrant | Rule::MsiVector | Rule::CamCapture | Rule::SealedRange | Rule::TrimRequest)
     }
 }
 
@@ -336,6 +357,49 @@ pub enum MemKillReason {
     CowOom = 1,
     /// The first touch of a reserved page needed kernel memory the Domain had no room for.
     Quota = 2,
+}
+
+/// The subject of a [`Rule::HardeningFallback`]: which defence the boot goes on without. One list, so no two share a number.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u32)]
+pub enum Guard {
+    Smep = 1,
+    Smap = 2,
+    Pan = 3,
+    /// The OTA floor's TPM index is not the undeletable one (advisory).
+    FloorAdvisory = 4,
+    /// The TPM root's binding holds nothing external measured: used all the same.
+    RootVacuous = 6,
+    /// ... and refused.
+    RootVacuousRefused = 7,
+    /// TPM commands use password authorization until the entropy pool is seeded.
+    NvPassword = 8,
+    /// The kernel's page-table pool. Also written as an admit, when its protection holds.
+    PageTablePool = 9,
+    /// x86_64 interrupt remapping.
+    InterruptRemapping = 10,
+    /// A floor the PCR binding cannot protect: no index is defined.
+    FloorUnmeasured = 11,
+    /// The security log's indexes on a PCR set nothing external measured (advisory).
+    SeclogAdvisory = 12,
+    /// ... its seal refused for it: the seals are forward-only.
+    SeclogRefused = 13,
+    /// The handle mask came from the clock: the entropy pool was unseeded.
+    HandleMaskUnseeded = 14,
+    /// The boot record is lost.
+    BootRecordLost = 15,
+    /// The key set's floors are only in `BOOTMETA`, on the volume.
+    KeyFloorOnVolume = 16,
+    /// x86_64 PCID, off for the INVLPG erratum.
+    PcidErratum = 17,
+    /// A trust policy set weaker than the SECURITY posture's default (`kernel/src/boot/weaker.rs`): the posture, then how many.
+    BelowLevel = 23,
+}
+
+/// Write a [`Rule::HardeningFallback`]. Nothing else writes one: a number that is not a [`Guard`] has no owner.
+#[inline(always)]
+pub fn record_fallback(guard: Guard, verdict: Verdict, n: [u64; 3]) -> u64 {
+    record_receipt(Rule::HardeningFallback, verdict, guard as u32, n)
 }
 
 /// Record that memory ran out under `victim` and it was killed. `charge` is the Domain's frames, `step` its pressure level.
@@ -401,12 +465,13 @@ pub const RULES: &[RuleInfo] = &[
     RuleInfo {
         name: "cap-denial",
         subject: "tid",
-        // `?dropped` prints only when not zero: denials the rate limit dropped since the last record written.
+        // `reason` is `CapError::code`, or a [`numbers::DenialWhy`] from 32 on. `?dropped` prints only when not zero: denials the rate limit dropped since the last record written.
         fields: ["kind", "reason", "?dropped"],
         rejected_if_yes: "-",
-        rejected_if_no: "grant: the handle is stale (1), of another kind (2), lacks the rights (3) or names a revoked or expired warrant (6), or the caller is real-time and the endpoint a proxy (7)",
+        rejected_if_no: "grant: the handle is stale (1), of another kind (2), lacks the rights (3) or names a revoked or expired warrant (6), a quota is spent (7), or the caller is real-time and the endpoint a proxy (32)",
     },
     RuleInfo {
+        // `clock` is the clock of a call's deadline, or [`numbers::expired_handle`] when the deadline was a capability's.
         name: "deadline-expired",
         subject: "tid",
         fields: ["deadline_ns", "now_ns", "clock"],
@@ -429,6 +494,7 @@ pub const RULES: &[RuleInfo] = &[
         rejected_if_no: "-",
     },
     RuleInfo {
+        // `descendant` is [`numbers::Revoked`].
         name: "cap-revoke",
         subject: "domain",
         fields: ["-", "-", "descendant"],
@@ -445,7 +511,7 @@ pub const RULES: &[RuleInfo] = &[
     },
     RuleInfo {
         // Subject is the bus handle. `bus` 0 PCI, 1 device tree, 2 virtio-mmio, 3 platform. `id` is vendor<<16|device, the virtio id, or FNV-1a of the first `compatible`. `why` 1 no row, 2 a row refuses it, 3 a Linux driver and the device may master the bus, 4 another device of its class has the one server (`LX_SERVER_PER_DEVICE`), 5 the module list is longer than one server (`LX_MODULES_PER_SERVER`).
-        // Bus 4 is a `[volume.NAME]` row (subject and `id` are its partition, 0 the FAT32 boot volume). `why` 3 sealed and no key, 4 the key does not open it, 5 unclean-mount damage and read-only, 6 the same and not mounted (`FS_CHECK_FAILED`).
+        // Bus 4 is a `[volume.NAME]` row (subject and `id` are its partition, 0 the FAT32 boot volume). `why` is [`numbers::VolumeWhy`].
         name: "device-admission",
         subject: "device",
         fields: ["bus", "id", "why"],
@@ -469,7 +535,7 @@ pub const RULES: &[RuleInfo] = &[
         rejected_if_no: "move the driver: the other host's measured cost does not fit the row's admitted budget, the row does not allow the move (not stateless, or flapping), or a safety decision reads the driver",
     },
     RuleInfo {
-        // Subject is the rows added. `image_hash_prefix` is the first 8 bytes of the package id, `topology_row_id` the first row added. `signer` is the signer's topology index plus one (0: none). `reason` is `Refusal::code` (0: admitted).
+        // Subject is the rows added. `image_hash_prefix` is the first 8 bytes of the package id, `topology_row_id` the first row added. `signer` is the signer's topology index plus one (0: none). `reason` is 0 for an admit, and for a refusal a step in bits 24 on with its own detail below: 1 to 27 `azos_pkg::Refusal::code`, 32 to 42 the installer's `step`, 48 on `update::Refusal::code`. An update admitted has no signer and `epoch << 8 | slot + 1`; a launch grant has bit 32 set (`azos_ota::pkg_apply::LAUNCH_GRANT`).
         name: "package-install",
         subject: "rows",
         fields: ["images", "signer", "reason"],
@@ -477,7 +543,7 @@ pub const RULES: &[RuleInfo] = &[
         rejected_if_no: "add the package's rows: it is unsigned, signed by a key the device does not admit, asks for more than its signer's ceiling, or the merged topology breaks a rule",
     },
     RuleInfo {
-        // Subject is the waiter's task slot. `kind` is the `EdgeKind`. `owner` is the slot that closes the cycle. `links` is how many owner links the walk followed.
+        // Subject is the waiter's task slot. `kind` is the `EdgeKind`. `owner` is the slot that closes the cycle. `links` is how many owner links the walk followed, 0 when the task was queued already.
         name: "wait-cycle",
         subject: "task",
         fields: ["kind", "owner", "links"],
@@ -580,6 +646,7 @@ pub const RULES: &[RuleInfo] = &[
         rejected_if_no: "deliver the packet: it breaks a rule the stack enforces for its interface",
     },
     RuleInfo {
+        // `kind` is `azos_hv::backend::Backend`, `target` the guest-physical address (0 when attaching), `reason` the envelope that refused (`azos_topology::Envelope`).
         name: "guest-egress",
         subject: "guest",
         fields: ["kind", "target", "reason"],
@@ -638,11 +705,11 @@ pub const RULES: &[RuleInfo] = &[
         rejected_if_no: "halt the boot: a TPM that fails would make the board unbootable; the stage stays out of the PCR, so a quote no longer matches the expected value",
     },
     RuleInfo {
-        // Once per absent guard, after the decision sink is installed. Subject 1 smep, 2 smap, 3 pan, 4 the OTA floor's TPM index is not the undeletable one (advisory). `isa` 0 riscv64, 1 aarch64, 2 x86_64.
+        // Once per absent guard, after the decision sink is installed. The subject is a [`Guard`]. `isa` 0 riscv64, 1 aarch64, 2 x86_64.
         name: "hardening-fallback",
         subject: "guard",
         fields: ["isa", "-", "-"],
-        rejected_if_yes: "n/a: the rule only ever refuses (a CPU that has the guard writes no record)",
+        rejected_if_yes: "n/a: a guard the CPU lacks is refused; the page-table pool (subject 9) also writes an admit when its protection holds",
         rejected_if_no: "refuse the boot (Kconfig `require`): a `probe` kernel is meant to run on CPUs without the guard, such as an Armv8.0 Cortex-A53 without PAN, with kernel accesses to user memory unchecked by hardware",
     },
     RuleInfo {
@@ -654,9 +721,9 @@ pub const RULES: &[RuleInfo] = &[
         rejected_if_no: "refuse the call at the door: the Domain gave the class up, whichever door (trap or ring) it came through",
     },
     RuleInfo {
-        // `accel` is the device id. `need` is the job's memory in KiB, `free` what the accelerator had left.
+        // `accel` is a [`numbers::Accel`], which says whether the subject is a Domain or a client's badge. `free` is bits 0 to 31, a [`numbers::AccelWhy`] above.
         name: "accel-admission",
-        subject: "tid",
+        subject: "domain|badge",
         fields: ["accel", "need_kib", "free_kib"],
         rejected_if_yes: "run the job: it fits the accelerator's budget next to the jobs it already holds",
         rejected_if_no: "refuse the job: one tenant's job could starve the accelerator's other tenants or its real-time work",
@@ -798,7 +865,7 @@ pub const RULES: &[RuleInfo] = &[
         rejected_if_no: "give no quote: a quote of a state that does not match, or to a caller without the right, would vouch for a machine it should not",
     },
     RuleInfo {
-        // Subject is the stage (1 loader, 2 kernel, 3 configuration, 4 topology, 5 service image, 6 CPU microcode). `version` is the stage's version, `floor` the rollback floor. `reason` 0 verified, 1 bad signature, 2 version below the floor, 3 digest differs from the one the previous stage signed. Stage 6: `version` is the revision after, `floor` the one before. `reason` bits 0..8 are 0 applied, 1 bad signature, 4 no patch for the CPU, 5 written and not taken, 6 malformed container, 7 a hypervisor owns the microcode, 8 up to date, 9 a secondary unlike the boot CPU. The logical CPU is above those bits.
+        // Subject is a [`numbers::BootStage`]. `version` is the stage's version, `floor` the rollback floor. `reason` 0 verified, 1 bad signature, 2 version below the floor, 3 digest differs from the one the previous stage signed. Stage 6: `version` is the revision after, `floor` the one before. `reason` bits 0..8 are 0 applied, 1 bad signature, 4 no patch for the CPU, 5 written and not taken, 6 malformed container, 7 a hypervisor owns the microcode, 8 up to date, 9 a secondary unlike the boot CPU. The logical CPU is above those bits. Stage `SystemImage`: the file's digest prefix, the sealed one, and 1 not built, 2 missing, 3 another digest, 4 a bad layout. Stage `PageTables`: 1 W^X, 2 NX, 3 the read-only alias, 4 the data alias; the first bad page and how many.
         name: "boot-chain",
         subject: "stage",
         fields: ["version", "floor", "reason"],
@@ -838,7 +905,7 @@ pub const RULES: &[RuleInfo] = &[
         rejected_if_no: "keep the focus: a task that grabs the input could read what is typed for another",
     },
     RuleInfo {
-        // Subject is the port. `vid_pid` is `vendor << 16 | product`. `class` is the device's class code. `reason` 0 authorized, 1 no row admits the class, 2 the hub is not trusted, 3 a composite whose class set differs from the row.
+        // Subject is the port. `vid_pid` is `vendor << 16 | product`. `class` is the device's class code. `reason` is [`numbers::UsbWhy`].
         name: "usb-authorize",
         subject: "port",
         fields: ["vid_pid", "class", "reason"],
@@ -894,7 +961,7 @@ pub const RULES: &[RuleInfo] = &[
         rejected_if_no: "reset again: the device wedged once more after a clean reset, and a NIC that keeps half-working is worse than one that is plainly gone",
     },
     RuleInfo {
-        // Subject is the controller (topology row id). `cause_trb`'s second byte is `azos_usb::xhci::Fault`: 1 a command timed out, 2 USBSTS.HSE, 3 USBSTS.HCE. On a timeout the first byte is the unanswered command (xHCI 1.2 table 6-91: 9 Enable Slot, 11 Address Device, 12 Configure Endpoint, ...). `waited_ms` is 0 when the controller reported the error. `action` 2 reset (devices enumerated again), 5 latched dead, 6 the reset did not bring it back (`azos_drv_api::recovery::Action`).
+        // Subject is the controller (topology row id). `cause_trb`'s second byte is `azos_usb::xhci::Fault`: 1 a command timed out, 2 USBSTS.HSE, 3 USBSTS.HCE, 4 a command that releases an endpoint was refused. On 1 and 4 the first byte is the unanswered command (xHCI 1.2 table 6-91: 9 Enable Slot, 11 Address Device, 12 Configure Endpoint, ...). `waited_ms` is 0 when the controller reported the error. `action` 2 reset (devices enumerated again), 5 latched dead, 6 the reset did not bring it back (`azos_drv_api::recovery::Action`).
         name: "usb-host-fault",
         subject: "device",
         fields: ["cause_trb", "waited_ms", "action"],
@@ -998,7 +1065,7 @@ pub const RULES: &[RuleInfo] = &[
         rejected_if_no: "refuse: the task named no class and may have been moved before it asked",
     },
     RuleInfo {
-        // Refuse: `boot::smp`, the CPU stays offline.
+        // Refuse: `boot::smp`, the CPU stays offline. `fact` is [`numbers::CpuFact`].
         name: "cpu-refused",
         subject: "cpu",
         fields: ["fact", "boot_value", "this_cpu_value"],
@@ -1028,7 +1095,7 @@ pub const RULES: &[RuleInfo] = &[
         rejected_if_no: "-",
     },
     RuleInfo {
-        // `basis` 1 image grant, 2 package grant, 3 the caller's own row (admitted), 4 no grant, 5 bytes bound to no row, 6 not a Linux row, 7 no topology row, 8 the package is below its security floor (refused). `site` 0 SYS_SPAWN_EX, 1 execve, 2 a Linux module (basis 9 not in the module table, 10 too many pages, 11 outside the module window, 12 not the caller's private RW memory, 13 writable after the flip). `digest_prefix` is then the module's digest prefix (basis 9) or the address asked.
+        // `basis` is [`numbers::ExecBasis`], which says what `digest_prefix` is, and `site` [`numbers::ExecSite`].
         name: "exec-grant",
         subject: "tid",
         fields: ["digest_prefix", "basis", "site"],
@@ -1067,7 +1134,7 @@ pub const RULES: &[RuleInfo] = &[
         rejected_if_no: "let a holder of the line's capability drive it: an output on the kill switch's input makes the switch read what the holder drives",
     },
     RuleInfo {
-        // `why` 0 admitted without an IOMMU (DMA_RING3_WITHOUT_IOMMU), 1 refused without one, 2 an earlier binding's pages are kept, 3 kept: the device could not be shown stopped, the unmap failed, or the flush after the map was not confirmed, 4 a writable window refused (it masters the bus), 5 an I/O port range over a bus master's I/O BAR or the ISA DMA ports (`bytes` is `first | last << 16`). A map refused: 6 a kernel driver owns the device or may still take it, 7 no domain ring 3 may map, 8 the object or the device is bound or being ended, 9 no free record or the caller's share is held, 10 the object may not be given to a device, 11 the domain refused (`bytes` is the object's), 12 an unmap the caller does not hold.
+        // `why` is [`numbers::DmaWhy`]; for `Ports` `bytes` is `first | last << 16`.
         name: "ring3-dma",
         subject: "device",
         fields: ["tid", "bytes", "why"],
@@ -1075,7 +1142,7 @@ pub const RULES: &[RuleInfo] = &[
         rejected_if_no: "let a ring-3 driver program a device that reaches any physical address: the kernel's memory is the driver's to write",
     },
     RuleInfo {
-        // `why` 0 `irq.<N>` a device ring 3 may not have raises the line, 1 `irq.<selector>` the device is not one ring 3 may have, 2 `irq.<selector>` its line is shared with one, 3 no device matches the selector, 4 the device has no line known, 5 `irq.<N>` past the controller's lines, 6 `msi.<k>` where the platform has no MSI for ring 3 (x86_64 without interrupt remapping or the acceptance, riscv64 behind an IOMMU) or past 16 bits, 7 no hard reservation, 8 not the reservation's CPU, 9 another task binds the line, 10 the table is full.
+        // `why` is [`numbers::LineWhy`].
         name: "line-grant",
         subject: "tid",
         fields: ["line", "-", "why"],
@@ -1083,7 +1150,7 @@ pub const RULES: &[RuleInfo] = &[
         rejected_if_no: "grant a line a kernel device shares: the ring-3 holder takes interrupts of a device it does not drive",
     },
     RuleInfo {
-        // `why` 0 a vector kept for its slot at unbind or exit (a Place), 1 a bind refused at IRQ_MSI_PER_SLOT, 2 a bind refused at IRQ_MSI_SLOTS. 3 a device's registers or ports refused in a task that holds a slot (the vector word is the capability's resource, the subject the receiving task).
+        // `why` is [`numbers::MsiWhy`].
         name: "msi-vector",
         subject: "tid",
         fields: ["vector", "slot", "why"],
@@ -1163,7 +1230,7 @@ pub const RULES: &[RuleInfo] = &[
         rejected_if_no: "keep the arming: a release signed before this stop would still clear the latch",
     },
     RuleInfo {
-        // `op` 1 add, 2 rotate, 3 revoke, 4 raise (0: the record did not parse that far), plus 0x100 when it retires a key and was admitted with no recovery signature (secure boot is not enforced). `key` is the first eight bytes of the key id. `result` is the epoch floor after it, or `azos_crypto::keyset::Refusal`.
+        // `op` 1 add, 2 rotate, 3 revoke, 4 raise (0: the record did not parse that far), plus 0x100 when it retires a key and was admitted with no recovery signature (secure boot is not enforced) and 0x200 when one mirror of the chain only holds it (with `op` 0: a boot found it so). `key` is the first eight bytes of the key id. `result` is the epoch floor after it, or `azos_crypto::keyset::Refusal`.
         name: "key-rotation",
         subject: "seq",
         fields: ["op", "key", "result"],
@@ -1211,11 +1278,11 @@ pub const RULES: &[RuleInfo] = &[
         rejected_if_no: "claim the partition isolated: the hardware cannot keep another Domain out of its cache share",
     },
     RuleInfo {
-        // Subject is the requester id. `gate` 0 bus master cleared before the drivers bind, 1 after they settled, 2 placed into IOMMU Block. `why` is `azos_iommu::Why` for gate 2, else 0. `standing` (gates 0, 1) bit 0 an IOMMU unit is up, bit 1 the unit holds it blocked or translating, bit 2 a kernel driver bound it.
+        // Subject is the requester id. `gate` 0 bus master cleared before the drivers bind, 1 after they settled, 2 placed into IOMMU Block, 3 (Admit) left mastering with nothing to confine it, 4 (Admit) left unconfined by a signed allowance. `why` is `azos_iommu::Why` for gate 2, else 0. `standing` (gates 0, 1, 3, 4) bit 0 an IOMMU unit is up, bit 1 the unit holds it blocked or translating, bit 2 a kernel driver bound it.
         name: "dma-gate",
         subject: "rid",
         fields: ["gate", "why", "standing"],
-        rejected_if_yes: "-",
+        rejected_if_yes: "keep the function off the bus: no IOMMU can confine it, and the posture accepts its driver as kernel-trust",
         rejected_if_no: "leave the function mastering the bus: no domain confines its DMA, so it could write any memory",
     },
     RuleInfo {
@@ -1234,6 +1301,78 @@ pub const RULES: &[RuleInfo] = &[
         rejected_if_yes: "-",
         rejected_if_no: "let the task wait on the disk: a block request has no time bound, so a real-time task would miss its deadline",
     },
+    RuleInfo {
+        // subject is the Domain that allocated the frame, 0 for none. site_omitted is the allocating site's hash << 32 | bit 31 when the frame was free and the subject and site are its last owner | refusals omitted since the last record; 0 for no site. offset is bytes from the managed RAM base, or u64::MAX when withheld or unmanaged.
+        name: "bad-free",
+        subject: "domain",
+        fields: ["total", "site_omitted", "offset"],
+        rejected_if_yes: "-",
+        rejected_if_no: "return the frames to the allocator: another owner could still hold them",
+    },
+    RuleInfo {
+        // Subject is the topology row index. `action` 0 warning, 1 safe mode entered, 2 row refused with an alarm (the build has no safe set), `hardened` 1 for a build of the hardened, static or confidential posture, `start` the row's `start` flag.
+        name: "image-missing",
+        subject: "row",
+        fields: ["action", "hardened", "start"],
+        rejected_if_yes: "-",
+        rejected_if_no: "start the row from an image that is not there: the plan would list a component nothing can run",
+    },
+    RuleInfo {
+        // Subject is the Domain that holds the frame, 0 for none or for a free frame. offset is bytes from the managed RAM base, never an address. total is the frames retired so far. cause is 0 reported, 1 patrol, 2 immutable frame changed. Deny is the first retirement refused at the cap (`MM_RETIRE_MAX`): an alarm, recorded once.
+        name: "frame-retired",
+        subject: "domain",
+        fields: ["offset", "total", "cause"],
+        rejected_if_yes: "-",
+        rejected_if_no: "keep using the frame: a cell with an error corrupts the next owner's data",
+    },
+    RuleInfo {
+        // Subject is the task that made the call. op is 1 `mprotect`, 2 `munmap`. start is the first byte of the range asked for, pages its length.
+        name: "sealed-range",
+        subject: "tid",
+        fields: ["op", "start", "pages"],
+        rejected_if_yes: "-",
+        rejected_if_no: "change the range: the relocation table the loader sealed read-only would be writable again, or gone",
+    },
+    RuleInfo {
+        // Subject is the Domain asked to trim. `pages` the pages wanted (clamped to what it holds), `wait_ms` the wait it was given, `outcome` 0 posted, else the status that refused it (`NotFound` no pressure port, `Again` its queue was full).
+        name: "trim-request",
+        subject: "domain",
+        fields: ["pages", "wait_ms", "outcome"],
+        rejected_if_yes: "-",
+        rejected_if_no: "post the request: the Domain would never be asked to release before it is stopped",
+    },
+    RuleInfo {
+        // Subject is the low half of the spawn count of this boot. Admit: `displacement` is the bytes the image sits above its linked address (a multiple of the placement step), `places` how many displacements the image had room for, `spawn` the count. Deny: the boot had no seed, `displacement` is 0 and `places` is the reason (1 no seed); the image ran at its linked address. The key never appears.
+        name: "aslr-spawn",
+        subject: "spawn",
+        fields: ["displacement", "places", "spawn"],
+        rejected_if_yes: "-",
+        rejected_if_no: "place the image from a seeded draw: without it the image runs at a known address",
+    },
+    RuleInfo {
+        // Subject is the Domain ended. `stall` its stalled share (per mille), `place` its place in the service's list (0 the most expendable), `tasks` how many of its tasks were stopped.
+        name: "last-resort",
+        subject: "domain",
+        fields: ["stall", "place", "tasks"],
+        rejected_if_yes: "-",
+        rejected_if_no: "keep waiting for the pressure service: a dead or stuck service would leave the system stalled with no bound",
+    },
+    RuleInfo {
+        // Subject is the low half of the count of vDSO placements this boot. Admit: `base` is where the data page is (a 2 MiB slot of the window), `free` the slots the draw chose among, `count` the count. Deny: `base` is the fixed base and `free` the reason (1 no seed, 2 no free slot or every slot drawn was occupied). The key never appears.
+        name: "vdso-place",
+        subject: "count",
+        fields: ["base", "free", "count"],
+        rejected_if_yes: "-",
+        rejected_if_no: "place the vDSO from a seeded draw: without it its sigreturn and syscall entries sit at a known address",
+    },
+    RuleInfo {
+        // Subject is the low half of the count of native images placed this boot. Admit: `stack_top` is where the stack ends, `mmap_base` where the mmap area starts going down, `count` the count. Deny: both stayed at their fixed places, `stack_top` is 0 and `mmap_base` the reason (1 no seed, 2 a device window in each place drawn for the stack). The key never appears.
+        name: "aslr-areas",
+        subject: "count",
+        fields: ["stack_top", "mmap_base", "count"],
+        rejected_if_yes: "-",
+        rejected_if_no: "place the stack and the mmap area from a seeded draw: without it they sit at known addresses",
+    },
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1247,7 +1386,7 @@ pub struct Record {
     pub ts: u64,
 }
 
-/// Numbers from [`reserved_rule::FIRST`] for move, lend, confirm and forget (`Declassify` already has its number). No variant and no [`RULES`] row yet, so [`rule_info`] is `None`.
+/// Numbers from [`reserved_rule::FIRST`] for move, lend, confirm, forget and handover (`Declassify` already has its number). No variant and no [`RULES`] row yet, so [`rule_info`] is `None`.
 /// The block sits at the top of the byte, away from where [`Rule`] grows by position.
 pub mod reserved_rule {
     pub const FIRST: u8 = 240;
@@ -1273,7 +1412,17 @@ pub mod reserved_rule {
     pub const FORGOTTEN: u8 = FIRST + 12;
     /// A person confirmed an irreversible effect.
     pub const CONFIRM: u8 = FIRST + 13;
-    pub const LAST: u8 = CONFIRM;
+    /// A service's state was handed to its successor, or the handover was stopped: the reason is the first word, one of [`handover_reason`].
+    pub const HANDOVER: u8 = FIRST + 14;
+    pub const LAST: u8 = HANDOVER;
+
+    /// First-word reasons of a [`HANDOVER`] record.
+    pub mod handover_reason {
+        /// The successor was refused and the old instance keeps serving.
+        pub const REFUSED: u64 = 1;
+        /// The successor had taken over and the old instance was put back.
+        pub const ROLLED_BACK: u64 = 2;
+    }
 }
 
 const _: () = assert!(RULES.len() < reserved_rule::FIRST as usize);
@@ -1340,26 +1489,11 @@ pub fn set_clock_flags(f: fn() -> u8) {
 
 static DENY_DROPPED: AtomicU64 = AtomicU64::new(0);
 
-/// A denial is a slow path, and the update is a few loads and stores.
-struct Buckets {
-    busy: AtomicBool,
-    l:    core::cell::UnsafeCell<deny::Limiter>,
-}
-// SAFETY: `l` is touched only with `busy` held (`with`).
-unsafe impl Sync for Buckets {}
-static BUCKETS: Buckets = Buckets { busy: AtomicBool::new(false), l: core::cell::UnsafeCell::new(deny::Limiter::new()) };
+static BUCKETS: short::Short<deny::Limiter> = short::Short::new(deny::Limiter::new());
 
-impl Buckets {
-    fn with<R>(&self, f: impl FnOnce(&mut deny::Limiter) -> R) -> R {
-        while self.busy.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-            core::hint::spin_loop();
-        }
-        // SAFETY: `busy` is held.
-        let r = f(unsafe { &mut *self.l.get() });
-        self.busy.store(false, Ordering::Release);
-        r
-    }
-}
+/// Drops made while [`BUCKETS`] could not be had, by rule, and whether there are any. Their Domain is not known.
+static UNBUCKETED: [core::sync::atomic::AtomicU32; RULES.len()] = [const { core::sync::atomic::AtomicU32::new(0) }; RULES.len()];
+static UNBUCKETED_ANY: AtomicBool = AtomicBool::new(false);
 
 /// Install the clock at boot: `now` in ticks, `hz` ticks a second. Buckets refill on it and every stored record is stamped with it.
 /// Without it time stays 0, a subject keeps only its burst, and records carry no clock.
@@ -1373,6 +1507,15 @@ pub(crate) fn clock_now() -> u64 {
         Some(f) => f(),
         None => 0,
     }
+}
+
+/// Monotonic nanoseconds for pacing reports, once the decision clock runs at its stated rate.
+pub fn pacing_time_ns() -> Option<u64> {
+    let now = CLOCK_NOW.get()?;
+    if CLOCK_FLAGS.get().is_some_and(|flags| flags() != 0) {
+        return None;
+    }
+    Some(ticks_to_ns(now()))
 }
 
 /// Timebase ticks to nanoseconds with the installed clock (0 without one).
@@ -1398,13 +1541,13 @@ fn scale_ns(t: u64, hz: u64) -> u64 {
 }
 
 azos_common::ro_hook! {
-    /// TAI-minus-monotonic offset in nanoseconds (unset means none yet): the vDSO's `ClockOffsets::tai`.
-    static TAI_OFFSET: fn() -> u64;
+    /// TAI-minus-monotonic offset in nanoseconds at a monotonic instant (0: none yet): the vDSO's `ClockOffsets::tai_offset`.
+    static TAI_OFFSET: fn(u64) -> u64;
 }
 
-/// Install the TAI source at boot: TAI-minus-monotonic nanoseconds (`azos_abi::time::ClockOffsets::tai`), 0 until PTP or NTP sets it.
-/// A stamp is the timebase plus that offset, applied when the record is widened, so one written before the first sync reads on TAI like one written after.
-pub fn set_tai_offset(offset: fn() -> u64) {
+/// Install the TAI source at boot: TAI-minus-monotonic nanoseconds at a monotonic instant (`azos_abi::time::ClockOffsets::tai_offset`), 0 until PTP or NTP sets it.
+/// A stamp is the timebase plus that offset at the stamp's own instant, applied when the record is widened, so one written before the first sync reads on TAI like one written after.
+pub fn set_tai_offset(offset: fn(u64) -> u64) {
     TAI_OFFSET.set(offset);
 }
 
@@ -1412,7 +1555,7 @@ pub fn set_tai_offset(offset: fn() -> u64) {
 pub fn ticks_to_tai_ns(t: u64) -> u64 {
     let ns = ticks_to_ns(t);
     match TAI_OFFSET.get() {
-        Some(f) if ns != 0 => ns.saturating_add(f()),
+        Some(f) if ns != 0 => ns.saturating_add(f(ns)),
         _ => ns,
     }
 }
@@ -1427,7 +1570,13 @@ pub fn deny_dropped_total() -> u64 {
 #[inline(never)]
 fn paced_admit(rule: Rule, bucket: u32) -> Option<u32> {
     let (now, hz) = (clock_now(), CLOCK_HZ.load(Ordering::Relaxed));
-    let o = BUCKETS.with(|l| l.admit(bucket, rule as u8, now, DENY_DURABLE_PER_SEC, DENY_DURABLE_BURST, hz));
+    let Some(o) = BUCKETS.with(|l| l.admit(bucket, rule as u8, now, DENY_DURABLE_PER_SEC, DENY_DURABLE_BURST, hz)) else {
+        DENY_DROPPED.fetch_add(1, Ordering::Relaxed);
+        UNBUCKETED[rule as usize].fetch_add(1, Ordering::Relaxed);
+        UNBUCKETED_ANY.store(true, Ordering::Release);
+        return None;
+    };
+    report_unbucketed();
     if let Some(r) = o.evicted {
         report_limited(r.key, r.rule, r.count, false);
     }
@@ -1454,6 +1603,19 @@ fn report_limited(key: u32, rule: u8, held: u32, started: bool) {
     Receipt::new(Rule::RefusalLimited, Verdict::Refuse, key, [rule as u64, held as u64, started as u64]).write();
 }
 
+/// The drops [`paced_admit`] made without a bucket, reported under key 0 (no Domain).
+fn report_unbucketed() {
+    if !UNBUCKETED_ANY.load(Ordering::Relaxed) || !UNBUCKETED_ANY.swap(false, Ordering::Acquire) {
+        return;
+    }
+    for (rule, n) in UNBUCKETED.iter().enumerate() {
+        let n = n.swap(0, Ordering::Relaxed);
+        if n > 0 {
+            report_limited(0, rule as u8, n, false);
+        }
+    }
+}
+
 /// Report every (Domain, rule) pair that dropped and has been quiet for a second, so a stopped flood leaves its count without waiting for the next record.
 pub fn flush_limited() {
     if !DURABLE || DENY_DURABLE_PER_SEC == 0 || !SINK.is_set() {
@@ -1462,12 +1624,14 @@ pub fn flush_limited() {
     let (now, hz) = (clock_now(), CLOCK_HZ.load(Ordering::Relaxed));
     let mut runs = [deny::Run { key: 0, rule: 0, count: 0 }; deny::SLOTS];
     let mut n = 0;
+    // Busy: the pairs stay in their buckets for the next flush.
     BUCKETS.with(|l| {
         l.idle(now, hz, |r| {
             runs[n] = r;
             n += 1;
         })
     });
+    report_unbucketed();
     for r in &runs[..n] {
         report_limited(r.key, r.rule, r.count, false);
     }
@@ -1541,7 +1705,7 @@ pub fn record_receipt(rule: Rule, verdict: Verdict, subject: u32, n: [u64; 3]) -
 }
 
 /// [`record`] with the durable bucket keyed by `bucket`, so one Domain's threads share a bucket.
-/// Only a [`Rule::caller_paced`] rule uses it. A [`Rule::CapRevoke`] `Deny` stays in the ring, unlimited. Its third number is the slots revoked.
+/// Only a [`Rule::caller_paced`] rule uses it. A [`Rule::CapRevoke`] `Deny` stays in the ring, unlimited.
 #[inline(always)]
 pub fn record_keyed(rule: Rule, verdict: Verdict, subject: u32, bucket: u32, n: [u64; 3]) -> u64 {
     let r = Receipt::new(rule, verdict, subject, n).bucket(bucket);
@@ -1679,7 +1843,7 @@ fn record_full(r: Receipt) -> u64 {
     let mut to_sink = DURABLE
         && !paced
         && (matches!(verdict, Verdict::Refuse)
-            || matches!(rule, Rule::Login)
+            || matches!(rule, Rule::Login | Rule::DmaGate)
             || (matches!(verdict, Verdict::Place) && matches!(rule, Rule::Placement)));
     // Held back: counted in the next `RefusalLimited` report. A rate of 0 writes no report, so the security ring still takes it.
     let mut held = false;

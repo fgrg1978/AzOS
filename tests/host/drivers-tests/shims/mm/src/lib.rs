@@ -56,12 +56,33 @@ pub mod pmm {
 
     /// Records the run, and each of its 4 KiB pages in `freed_pages`.
     pub fn try_free_run(pa: PhysAddr, n: usize) -> Result<(), ()> {
+        TRIES.with(|t| t.set(t.get() + 1));
         if n == 0 {
             return Err(());
         }
         RUNS.with(|r| r.borrow_mut().push((pa.0, n)));
         FREED.with(|f| f.borrow_mut().extend((0..n).map(|i| pa.0 + i * PAGE)));
         Ok(())
+    }
+
+    thread_local! {
+        static BAD: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
+        static TRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub fn free_run(pa: PhysAddr, n: usize) {
+        if try_free_run(PhysAddr(pa.0), n).is_err() {
+            BAD.with(|b| b.borrow_mut().push((pa.0, n)));
+        }
+    }
+
+    /// Times a run was offered back, refused ones included.
+    pub fn free_tries() -> usize {
+        TRIES.with(|t| t.get())
+    }
+
+    pub fn reported_bad_frees() -> Vec<(usize, usize)> {
+        BAD.with(|b| b.borrow().clone())
     }
 
     pub fn freed_pages() -> Vec<usize> {
@@ -97,6 +118,15 @@ pub mod pmm {
 
     pub fn alloc_page() -> Result<PhysAddr, ()> {
         alloc_contiguous(1)
+    }
+
+    /// `n` pages ending at or below `top`: one ask, refused when the run lands above it.
+    pub fn alloc_contiguous_below(n: usize, top: u64) -> Result<PhysAddr, ()> {
+        let run = alloc_contiguous(n)?;
+        if (run.0 as u64).saturating_add((n * PAGE) as u64 - 1) > top {
+            return Err(());
+        }
+        Ok(run)
     }
 
     /// `n` physically contiguous pages. Consecutive `alloc_page` calls are not contiguous.

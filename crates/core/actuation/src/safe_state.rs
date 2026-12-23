@@ -3,6 +3,7 @@
 //! If the op has not returned by `deadline_ns`, the kernel drives the device to its declared safe state and holds it. Only [`release`] lifts the hold, after `B2_HOLD_MIN_MS`, with the operator's signed warrant.
 //! A late return is a miss too: the device is driven after the op, so the stop is the last write. [`sweep`] drives a stall within `deadline + one pass`, not at the deadline.
 
+use azos_arch::Cpu as _;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use azos_decision::{Rule, Verdict};
@@ -84,12 +85,17 @@ pub fn held(kind: u8, subject: u16) -> bool {
     matches!(held_cell(kind, subject), Some(c) if c.load(Ordering::Acquire) != 0)
 }
 
-/// (Re)start the minimum hold and note the op, before the kernel drives it, so no effect is admitted in between.
-fn hold(w: &Watched) {
-    if let Some(c) = held_cell(w.kind, w.subject) {
+/// The safe-state op the device is held with, `None` when it is not held.
+pub fn held_op(kind: u8, subject: u16) -> Option<u8> {
+    held(kind, subject).then(|| HELD_OP[kind as usize][subject as usize].load(Ordering::Relaxed))
+}
+
+/// (Re)start the minimum hold and note the op, before the kernel drives it, so no effect is admitted in between. `true` when the device was not held.
+fn hold(w: &Watched) -> bool {
+    held_cell(w.kind, w.subject).is_some_and(|c| {
         HELD_OP[w.kind as usize][w.subject as usize].store(w.safe_op, Ordering::Relaxed);
-        c.store(now().max(1), Ordering::SeqCst);
-    }
+        c.swap(now().max(1), Ordering::SeqCst) == 0
+    })
 }
 
 /// The minimum hold, timer ticks (Kconfig `B2_HOLD_MIN_MS`).
@@ -146,7 +152,10 @@ pub fn release(kind: u8, subject: u16, nonce: u64, sig: &[u8; RELEASE_SIG_BYTES]
     release_device(kind, subject);
     if held(kind, subject) {
         let op = HELD_OP[kind as usize][subject as usize].load(Ordering::Relaxed);
-        drive_safe(&Watched { kind, class: 0, subject, tid: 0, safe_op: op, deadline: 0 });
+        let w = Watched { kind, class: 0, subject, tid: 0, safe_op: op, cpu: 0, deadline: 0 };
+        if drive_or_stop(&w).1 {
+            say_refused(&w);
+        }
     }
     azos_decision::record_receipt(
         Rule::SafeState,
@@ -228,6 +237,8 @@ struct Watched {
     subject: u16,
     tid: u32,
     safe_op: u8,
+    /// The CPU that armed the watch.
+    cpu: u16,
     deadline: u64,
 }
 
@@ -242,6 +253,7 @@ impl Watched {
             subject: (who >> 32) as u16,
             tid: who as u32,
             safe_op: op as u8,
+            cpu: (op >> 8) as u16,
             deadline,
         }
     }
@@ -295,6 +307,8 @@ pub fn arm(e: &Effect, deadline_ns: u64, safe_op: u8) -> Option<Ticket> {
         subject: e.subject,
         tid: e.tid,
         safe_op,
+        // percpu-hint: a stale CPU only names whose timer a miss is judged by
+        cpu: azos_arch::ARCH.hart_id() as u16,
         deadline: now().saturating_add(ns_to_ticks(deadline_ns)),
     };
     for (i, s) in TABLE.iter().enumerate() {
@@ -308,7 +322,7 @@ pub fn arm(e: &Effect, deadline_ns: u64, safe_op: u8) -> Option<Ticket> {
         }
         s.deadline.store(w.deadline, Ordering::Relaxed);
         s.who.store(w.pack(), Ordering::Relaxed);
-        s.op.store(safe_op as u64, Ordering::Relaxed);
+        s.op.store(safe_op as u64 | (w.cpu as u64) << 8, Ordering::Relaxed);
         s.state.store(gen << 2 | ARMED, Ordering::Release);
         return Some(Ticket { slot: i, gen, w });
     }
@@ -332,13 +346,16 @@ pub fn complete(t: Ticket) -> bool {
         }
         // The sweep took it between the clock read and here: a miss it handled.
     } else if s.state.compare_exchange(armed, t.gen << 2 | DRIVING, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
-        handle_miss(&t.w);
+        let said = handle_miss(&t.w, true);
         s.state.store((t.gen + 1) << 2 | FREE, Ordering::Release);
+        said.say();
         return false;
     }
     // Someone else handled the miss, possibly BEFORE this op's last write: the op could have landed after the drive, so the device is driven again, with no new record, and the minimum hold counts from this drive.
-    hold(&t.w);
-    drive_safe(&t.w);
+    let _ = hold(&t.w);
+    if drive_or_stop(&t.w).1 {
+        say_refused(&t.w);
+    }
     false
 }
 
@@ -346,6 +363,8 @@ pub fn complete(t: Ticket) -> bool {
 /// Drive every device whose watched effect is overdue at `now` (timer ticks). Called from the watchdog's task, never from an interrupt.
 pub fn sweep(now: u64) -> u32 {
     let mut n = 0;
+    // Said after the loop: a console line between two drives would delay the next device's safe state.
+    let mut said = [Said::NONE; SLOTS];
     for s in TABLE.iter() {
         let st = s.state.load(Ordering::Acquire);
         if st & 3 != ARMED || now <= s.deadline.load(Ordering::Relaxed) {
@@ -357,9 +376,12 @@ pub fn sweep(now: u64) -> u32 {
         let w = Watched::unpack(
             s.who.load(Ordering::Relaxed), s.op.load(Ordering::Relaxed),
             s.deadline.load(Ordering::Relaxed));
-        handle_miss(&w);
+        said[n as usize] = handle_miss(&w, false);
         s.state.store(((st >> 2) + 1) << 2 | FREE, Ordering::Release);
         n += 1;
+    }
+    for s in &said[..n as usize] {
+        s.say();
     }
     n
 }
@@ -377,16 +399,93 @@ fn drive_safe(w: &Watched) -> bool {
     }
 }
 
-/// Hold the device, drive it, record. Called by exactly one party per effect.
-fn handle_miss(w: &Watched) {
-    hold(w);
-    let driven = drive_safe(w);
+/// [`drive_safe`]. A device that refuses keeps what the missed op left on it, so the machine stops, or a drone in the air lands. Lock-free: the op that missed may be stalled inside a driver's lock.
+/// Whether it was driven, and whether this refusal stopped the machine, for the caller to say once its drives are done.
+fn drive_or_stop(w: &Watched) -> (bool, bool) {
+    if drive_safe(w) {
+        return (true, false);
+    }
+    let did = crate::fault_stop::stop_lock_free(crate::fault_stop::Fault {
+        source: crate::estop::ESTOP_ACTION_SAFE_STATE_REFUSED, detail: w.device(), durable: true,
+    });
+    (false, did.is_new())
+}
+
+fn say_refused(w: &Watched) {
+    azos_records::kerr!("[SAFETY] kind {} device {} refused its safe state: the machine stops, a drone in the air lands first (SAFETY_ESTOP action {})",
+        w.kind, w.subject, crate::estop::ESTOP_ACTION_SAFE_STATE_REFUSED);
+}
+
+/// Timer ticks as microseconds, saturating at `u32::MAX`.
+fn us32(ticks: u64) -> u32 {
+    (u128::from(ticks) * 1_000_000 / u128::from(azos_time::TIMER_FREQ)).min(u32::MAX as u128) as u32
+}
+
+/// The miss that holds each device: how late it was, and how long the op's CPU had then gone without its timer interrupt (`late_us << 32 | overdue_us`).
+static MISSED: [[AtomicU64; MAX_SUBJECTS as usize]; MAX_KINDS] =
+    [const { [const { AtomicU64::new(0) }; MAX_SUBJECTS as usize] }; MAX_KINDS];
+
+/// The device is held, and the miss came while the op's CPU took no timer interrupt for at least half of the lateness: that CPU stood still (taken away by a host, or run masked), not the op alone.
+pub fn held_on_stopped_cpu(kind: u8, subject: u16) -> bool {
+    let Some(m) = MISSED.get(kind as usize).and_then(|k| k.get(subject as usize)) else { return false };
+    let m = m.load(Ordering::Acquire);
+    held(kind, subject) && cpu_stopped((m >> 32) as u32, m as u32)
+}
+
+fn cpu_stopped(late_us: u32, overdue_us: u32) -> bool {
+    overdue_us != 0 && u64::from(overdue_us) * 2 >= u64::from(late_us)
+}
+
+/// What a handled miss has to say once the drives are done.
+#[derive(Clone, Copy)]
+struct Said {
+    w: Option<Watched>,
+    first: bool,
+    refused: bool,
+    returned: bool,
+    late_us: u32,
+    overdue_us: u32,
+}
+
+impl Said {
+    const NONE: Said = Said { w: None, first: false, refused: false, returned: false, late_us: 0, overdue_us: 0 };
+
+    fn say(&self) {
+        let Some(w) = self.w else { return };
+        if self.refused {
+            say_refused(&w);
+        }
+        if !self.first {
+            return;
+        }
+        let op = if self.returned { "returned" } else { "had not returned" };
+        if cpu_stopped(self.late_us, self.overdue_us) {
+            azos_records::kerr!("[SAFETY] kind {} device {} is held in its safe state: the op of task {} {} {} us past its deadline, and its CPU {} took no timer interrupt for {} us; moves are refused until the operator's signed release of this hold",
+                w.kind, w.subject, w.tid, op, self.late_us, w.cpu, self.overdue_us);
+        } else {
+            azos_records::kerr!("[SAFETY] kind {} device {} is held in its safe state: the op of task {} {} {} us past its deadline on CPU {}, which left no timer interrupt untaken; moves are refused until the operator's signed release of this hold",
+                w.kind, w.subject, w.tid, op, self.late_us, w.cpu);
+        }
+    }
+}
+
+/// Hold the device, drive it, record. Called by exactly one party per effect, which says the result after its drives. `returned`: the op was back by then.
+fn handle_miss(w: &Watched, returned: bool) -> Said {
+    let t = now();
+    let late_us = us32(t.saturating_sub(w.deadline));
+    let overdue_us = us32(azos_time::timer_overdue(w.cpu as usize, t));
+    let first = hold(w);
+    if first {
+        MISSED[w.kind as usize][w.subject as usize].store(u64::from(late_us) << 32 | u64::from(overdue_us), Ordering::Release);
+    }
+    let (driven, refused) = drive_or_stop(w);
     azos_decision::record_receipt(
         Rule::SafeState,
         if driven { Verdict::Admit } else { Verdict::Refuse },
         w.device(),
         [STATE_COMMANDED, STATE_SAFE, (w.tid as u64) << 8 | CAUSE_DEADLINE],
     );
+    Said { w: Some(*w), first, refused, returned, late_us, overdue_us }
 }
 
 // REQ: SC-GATE-007

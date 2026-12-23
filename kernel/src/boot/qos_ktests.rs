@@ -6,7 +6,7 @@ use azos_arch::Cpu;
 use azos_arch_api::qos::{self, mech};
 use azos_decision::{Rule, Verdict};
 use azos_sched::domain;
-use azos_sched::timeprot::{self, Held};
+use azos_sched::timeprot::{self, Ctx, Held, Policy};
 
 azos_ktest::ktest! {
     fn qos_partition_not_isolated_here() {
@@ -52,13 +52,49 @@ azos_ktest::ktest! {
         while domain::live(d) != 0 {
             domain::leave(d);
         }
-        if ran != caps & mech::FLUSH {
+        if ran != caps & mech::L1D {
             return Err("the switch ran other flushes than the CPU has");
         }
         let want = if ran != 0 { Verdict::Admit } else { Verdict::Deny } as u8;
         if !wrote || found != Some((want, ran as u64)) {
             return Err("the protected switch's record does not name what ran");
         }
+        Ok(())
+    }
+}
+
+azos_ktest::ktest! {
+    fn predictor_barrier_follows_cpu() {
+        let arch = &azos_arch::ARCH;
+        let caps = arch.time_protect_caps();
+        let (a, b) = (domain::create().ok_or("no free Domain")?, domain::create().ok_or("no free Domain")?);
+        let (prev, next) = (Ctx::of(a), Ctx::of(b));
+        if !timeprot::needs_barrier(Policy::All, prev, next) || timeprot::needs_barrier(Policy::All, next, next) {
+            return Err("the all policy does not tell two Domains from one");
+        }
+        let ran = timeprot::barrier(prev, next, |m| arch.time_protect_into(m, b));
+        let mut found = None;
+        azos_decision::for_each(|r| {
+            if r.rule == Rule::TimeProtection as u8 && r.subject == b {
+                found = Some((r.verdict, r.n[2]));
+            }
+        });
+        for k in [b, a] {
+            while domain::live(k) != 0 {
+                domain::leave(k);
+            }
+        }
+        if caps & mech::BRANCH != 0 && ran != mech::BRANCH {
+            return Err("a CPU with the branch barrier did not run it");
+        }
+        if ran & !mech::BRANCH != 0 {
+            return Err("the barrier ran more than the branch barrier");
+        }
+        let want = if ran != 0 { Verdict::Admit } else { Verdict::Deny } as u8;
+        if found != Some((want, ran as u64)) {
+            return Err("the barrier's record does not name what ran");
+        }
+        crate::kprintln!("[TP] predictor barrier on this CPU: {:#x} (2 branch)", ran);
         Ok(())
     }
 }

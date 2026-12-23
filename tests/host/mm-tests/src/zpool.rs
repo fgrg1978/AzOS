@@ -17,10 +17,18 @@
 
 use super::zpool::{fill_page, same_filled, Backing, Codec, Error, Fetched, Packed, Pool};
 use azos_arch_api::PAGE_SIZE;
-use std::alloc::{alloc, dealloc, Layout};
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::ptr::NonNull;
+
+/// A segment from the heap, for every pool of these suites. What the pool never wrote reads as `0x5A`.
+pub fn segment(bytes: usize) -> &'static mut [u8] {
+    Box::leak(vec![0x5A; bytes].into_boxed_slice())
+}
+
+pub fn drop_segment(seg: &'static mut [u8]) {
+    // SAFETY: `segment` leaked this box, and this is the one reference to it.
+    drop(unsafe { Box::from_raw(seg) });
+}
 
 /// Segments from the heap, counting the ones outstanding.
 struct Heap {
@@ -34,15 +42,13 @@ impl Heap {
 }
 
 impl Backing for Heap {
-    fn alloc(&self, bytes: usize) -> Option<NonNull<u8>> {
+    fn alloc(&self, bytes: usize) -> Option<&'static mut [u8]> {
         self.out.set(self.out.get() + 1);
-        // SAFETY: a non-zero size.
-        NonNull::new(unsafe { alloc(Layout::from_size_align(bytes, 4096).unwrap()) })
+        Some(segment(bytes))
     }
-    fn free(&self, p: NonNull<u8>, bytes: usize) {
+    fn free(&self, seg: &'static mut [u8]) {
         self.out.set(self.out.get() - 1);
-        // SAFETY: `p` came from `alloc` above with this layout.
-        unsafe { dealloc(p.as_ptr(), Layout::from_size_align(bytes, 4096).unwrap()) }
+        drop_segment(seg);
     }
 }
 
@@ -568,13 +574,13 @@ fn a_replaced_entry_has_a_new_generation_and_a_fork_keeps_its_sources() {
 #[test]
 fn the_kconfig_cost_lines_are_the_size_of_the_tables() {
     // MM_ZPOOL_ENTRIES says 88 B per entry (a 32 B entry in twice as many
-    // slots, a 24 B blob record), MM_ZPOOL_SEGMENTS 16 B per segment and
+    // slots, a 24 B blob record), MM_ZPOOL_SEGMENTS 24 B per segment and
     // MM_ZPOOL_DOMAIN_KIB 8 B per Domain slot; what is left is a few counters.
     type Edge = Pool<Heap, 2048, 4096, 64, 64, SEG, 0>;
-    let fixed = std::mem::size_of::<Edge>() - (88 * 2048 + 16 * 64 + 8 * 64);
+    let fixed = std::mem::size_of::<Edge>() - (88 * 2048 + 24 * 64 + 8 * 64);
     assert!(fixed < 128, "{fixed} bytes of fixed state");
     type Embedded = Pool<Heap, 256, 512, 16, 32, SEG, 0>;
-    assert_eq!(std::mem::size_of::<Embedded>() - fixed, 88 * 256 + 16 * 16 + 8 * 32);
+    assert_eq!(std::mem::size_of::<Embedded>() - fixed, 88 * 256 + 24 * 16 + 8 * 32);
 }
 
 /// **Same-filled pages cost quota.** One owner storing zero pages is stopped by

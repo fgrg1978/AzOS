@@ -10,6 +10,9 @@ bench	net_lane_gate_selftest.py	placed	-
 bench	vsbench_aarch64.sh	placed	-
 bench	vsbench_compare.sh	placed	-
 bench	vsbench_cost.sh	placed	-
+bench	vsbench_domain_gate.py	placed	-
+bench	vsbench_idle_gate.py	placed	-
+bench	vsbench_idle.py	placed	-
 bench	vsbench_linux.conf	placed	-
 bench	vsbench_linux_image.sh	placed	-
 bench	vsbench_linux_in.sh	placed	-

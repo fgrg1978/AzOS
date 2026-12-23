@@ -6,6 +6,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use alloc::vec::Vec;
+use azos_abi::ipc_msg::{MsgDesc, MSG_VERSION};
 use azos_abi::syscall_nr::{SYS_IPC_ACCEPT, SYS_IPC_CALL, SYS_IPC_REPLY_ACCEPT};
 use azos_records::kprintln;
 use azos_time::{now, TIMER_FREQ};
@@ -32,7 +33,7 @@ const HOG_REST_US: u64 = 1_000;
 /// A few microseconds of service, so a hog waking during it can matter too.
 const SERVER_WORK: u32 = 400;
 
-/// 100 us of `-icount shift=0` virtual time, both ISAs. A quiet round trip is a few microseconds. An inverted call waits for up to one hog burst ([`HOG_BURST_US`] = 2 ms), twenty times this bound.
+/// 100 us of `-icount shift=0` virtual time. A quiet round trip is a few microseconds. An inverted call waits for up to one hog burst ([`HOG_BURST_US`] = 2 ms), twenty times this bound.
 const BOUND_NS: u64 = 100_000;
 
 static SERVER_TID: AtomicU32 = AtomicU32::new(0);
@@ -45,7 +46,7 @@ static SERVED: AtomicU32 = AtomicU32::new(0);
 static SERVER_BEST_PRIO: AtomicU64 = AtomicU64::new(u64::MAX);
 
 fn isa() -> &'static str {
-    if cfg!(target_arch = "riscv64") { "riscv64" } else { "aarch64" }
+    crate::boot_hooks::ISA
 }
 
 fn us_to_ticks(us: u64) -> u64 {
@@ -148,10 +149,17 @@ fn run_phase(cap: u64, calls: usize, seq0: u64) -> Option<Vec<u64>> {
         block_until(deadline);
         let seq = seq0 + i as u64;
         let t0 = now();
-        let rc = dispatch(SYS_IPC_CALL, [cap, 0, seq, 0, 0, 0], &mut out);
+        let rc = if cfg!(feature = "pifast-desc-smoke") {
+            let mut msg = MsgDesc { version: MSG_VERSION, n_words: 1, ..MsgDesc::default() };
+            msg.words[0] = seq;
+            let rc = dispatch(SYS_IPC_CALL, [cap, &mut msg as *mut MsgDesc as u64, 0, 0, 0, 0], &mut out);
+            if rc == 0 { msg.words[0] as i64 } else { rc }
+        } else {
+            dispatch(SYS_IPC_CALL, [cap, 0, seq, 0, 0, 0], &mut out)
+        };
         let t1 = now();
-        if rc as u64 != seq ^ 0x5A5A {
-            kprintln!("[PIFAST] FAIL reply: call {} answered {} (expected {})", seq, rc, seq ^ 0x5A5A);
+        if (rc, out.regs[0]) != (0, seq ^ 0x5A5A) {
+            kprintln!("[PIFAST] FAIL reply: call {} ended {} with {} (expected {})", seq, rc, out.regs[0], seq ^ 0x5A5A);
             return None;
         }
         lat.push(ticks_to_ns(t1.saturating_sub(t0)));
@@ -186,7 +194,7 @@ fn client_task(_: usize) {
         return;
     }
     let cap = match azos_ipc::endpoint::endpoint_named_cap(me, CapPerms::WRITE, ENDPOINT) {
-        Some(c) => c.raw().0 as u64,
+        Some(c) => azos_syscall::caps::seal_handle(azos_sched::current_task_tid(), c.raw()),
         None => {
             kprintln!("[PIFAST] FAIL setup: the client got no capability to the endpoint");
             return;

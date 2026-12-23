@@ -31,6 +31,7 @@ fd-private-offset-canary = []
 fd-skip-stdio-canary = []
 # Gate canary (crates/fs): the delete gate is never asked.
 envelope-delete-canary = []
+name-gate-canary = []
 # Mirrors crates/fs's: the `*_beneath` defaults of `FileSystem` drop the floor
 # (`beneath_defaults` goes red).
 beneath-default-open-canary = []
@@ -42,6 +43,17 @@ dir-cursor-canary = []
 mutate-floor-canary = []
 # Canary: no per-description position lock (see crates/fs).
 fd-pos-lock-canary = []
+# Canaries of a file reference (see crates/fs).
+file-no-gen-canary = []
+file-tid-authority-canary = []
+file-restamp-quota-canary = []
+file-place-moves-cursor-canary = []
+file-append-rewrites-canary = []
+# Gate canary (fs-tests `entry_ops`): a FAT32 rename asked not to replace does.
+rename-noreplace-canary = []
+seek-end-cached-canary = []
+open-id-per-fd-canary = []
+file-io-bounce-always-canary = []
 # Canary: per-sector `fat32_read_chain` (see crates/fs).
 read-chain-sector-canary = []
 # Canaries for the FAT32 chain walkers; the fs-tests chain-walk
@@ -159,8 +171,26 @@ overlay-raw-compare-canary = []
 # The low-severity hardening is off (`fat_lows`,
 # `the_check_verdict_follows_the_policy`).
 fat-low-hardening-canary = []
-# A mount that fails after publishing its geometry stays mounted (`fat_lows`).
-fat-mount-leak-canary = []
+# A FAT32 read answers the bytes before an unreadable sector as if the file ended there (`fat_read_errors`).
+fat-short-read-ok-canary = []
+# A directory sector or chain that cannot be read is the end of the directory (`fat_read_errors`).
+fat-dir-error-empty-canary = []
+# `vfs_read` answers 0 for a failed read (`fat_read_errors`).
+vfs-read-error-eof-canary = []
+# A page that came short before its file's end is taken, zeros and all (`fat_read_errors`).
+page-short-fill-canary = []
+# A whole-file read answers the prefix before a failed read (`fat_read_errors`).
+whole-read-prefix-canary = []
+# `O_CREAT` creates over a name whose stat failed (`fat_read_errors`).
+create-on-stat-error-canary = []
+# Writers of one file do not wait for each other (`fat_read_errors`, `file_writers`).
+append-unclaimed-canary = []
+# An open file whose name went keeps the path, and a write makes the name again (`gone_name`).
+gone-name-comes-back-canary = []
+# A write inside a FAT32 file puts the size it found back in the directory entry (`file_writers`).
+fat-inside-write-entry-canary = []
+# A write across the end of a file leaves the cached page before the end as it was (`l11b`).
+cache-old-end-canary = []
 # `Fat32Fs::unlink` keeps the file's cluster chain allocated
 # (`crash_log_and_staged_ota_files_leave_by_their_fat_path`).
 fat-unlink-no-free-canary = []
@@ -177,6 +207,8 @@ usb-volume-stale-fd-canary = []
 ktest = []
 fat-mutate-pi-canary = []
 fat-pi-io-probe = []
+# Mirrors crates/fs's: `every_device_read_is_counted` goes red.
+fat-pi-run-unprobed-canary = []
 
 # Power-loss safety (S3) canaries, each must turn a fs-tests `s3` test red.
 #   fat-dirty-bit-canary:       the mount never sets the volume dirty flag
@@ -232,7 +264,11 @@ azvol-handle-path-canary = []
 azvol-handle-free-canary = []
 azvol-read-eof-canary = []
 azvol-abort-igen-canary = []
+# A snapshot is taken while blocks are held for swap (`snapshot_refused_while_swap`).
+azvol-swap-snapshot-canary = []
 ro-open-canary = []
+# An open of a joined path is not checked against its root (capdir).
+open-unchecked-join-canary = []
 # A directory opens as a file (capdir).
 dir-opens-as-file-canary = []
 # A full tmpfs entry table hands out slot 0 instead of refusing (tmpfs_rows).

@@ -53,12 +53,12 @@ impl Aplic {
     fn write(&self, off: usize, val: u32) {
         // SAFETY: `base` is the mapped S-domain APLIC (constructor
         // contract); every offset used here is inside its 32 KiB window.
-        unsafe { core::ptr::write_volatile((self.base + off) as *mut u32, val) }
+        unsafe { azos_arch_api::mmio::write32(self.base + off, val) }
     }
 
     fn read(&self, off: usize) -> u32 {
         // SAFETY: as for `write`.
-        unsafe { core::ptr::read_volatile((self.base + off) as *const u32) }
+        unsafe { azos_arch_api::mmio::read32(self.base + off) }
     }
 
     /// MSI delivery on, and the domain enabled. Call this before configuring

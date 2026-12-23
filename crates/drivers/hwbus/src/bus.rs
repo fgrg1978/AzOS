@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Device capabilities carry a slot index. Unbinding releases the driver and leaves the device in its slot.
 
-use crate::device::{BusKind, Device, Name};
+use crate::device::{BusKind, Device, Name, WINDOWS};
 use crate::pattern::Pattern;
 #[cfg(feature = "foreign")]
 use crate::policy::natural;
@@ -249,24 +249,37 @@ pub enum AddError {
     Full,
 }
 
-/// What a register window that ring 3 may not map overlaps (or is).
+/// What a register window that ring 3 may not map overlaps (or is). The number is in the decision record of a refused grant.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
 pub enum WindowRefusal {
-    Ram,
-    KernelImage,
-    InterruptController,
-    Iommu,
+    Ram = 1,
+    KernelImage = 2,
+    InterruptController = 3,
+    Iommu = 4,
     /// A page ring 3 would map holds another device's registers.
-    SharedPage,
-    /// The protected ranges could not all be recorded, so no window is checked against them.
-    Unchecked,
+    SharedPage = 5,
+    /// Not every range it must not show could be recorded (the protected ranges, the frames of a core block, or the device's own
+    /// windows), so it is not checked against them.
+    Unchecked = 6,
+    /// A PCI host bridge: its window is, or moves, the configuration space of every function behind it.
+    PciHost = 7,
+    /// Its first page holds interrupt messages (an MSI-X table or its pending bits), its own or another function's.
+    Messages = 8,
+    /// Registers another device has, or that the firmware keeps: the address comes from the device tree or from the function
+    /// itself, which can name any.
+    OtherDevice = 9,
 }
 
-/// Ranges the kernel marks with [`Bus::protect`].
-pub const PROTECTED_RANGES: usize = 8;
+/// Ranges the kernel marks with [`Bus::protect`], after merging.
+pub const PROTECTED_RANGES: usize = azos_limits::HWBUS_PROTECTED_RANGES;
 
-/// The block a `compatible` string names, when it is an interrupt controller
-/// or an IOMMU: a window that is one, or overlaps one, is not ring 3's.
+/// Register frames of core blocks the kernel marks with [`Bus::protect_block`].
+pub const BLOCK_FRAMES: usize = 64;
+
+/// The block a `compatible` string names, when it is an interrupt controller,
+/// an IOMMU or a PCI host bridge: a window that is one, or overlaps one, is not
+/// ring 3's.
 fn block_of(c: &str) -> Option<WindowRefusal> {
     let mut found = None;
     for t in c.split(|ch| ch == ',' || ch == '-') {
@@ -277,6 +290,9 @@ fn block_of(c: &str) -> Option<WindowRefusal> {
         }
         if ["iommu", "smmu"].contains(&t) {
             found = Some(WindowRefusal::Iommu);
+        }
+        if ["pci", "pcie"].contains(&t) && !cfg!(feature = "window-messages-canary") {
+            found = found.or(Some(WindowRefusal::PciHost));
         }
     }
     found
@@ -293,6 +309,8 @@ fn overlaps(a: u64, asz: u64, b: u64, bsz: u64) -> bool {
 pub struct Bus {
     slots: [Slot; MAX_DEVICES],
     protected: [Option<(u64, u64, WindowRefusal)>; PROTECTED_RANGES],
+    /// Every frame of every core block of the machine, one that is disabled or in no slot too.
+    frames: [Option<(u64, u64, WindowRefusal)>; BLOCK_FRAMES],
     /// Devices refused because every slot was taken.
     refused: u32,
     /// The next bind's [`Slot::seq`].
@@ -305,7 +323,7 @@ pub struct Bus {
     confined: fn(&Device) -> bool,
     /// Do two devices share an isolation group? Set by the kernel; it must not take the bus lock.
     grouped: fn(&Device, &Device) -> bool,
-    /// Every window is refused: [`Bus::refuse_every_window`].
+    /// Every window is refused: [`Bus::refuse_every_window`], or a core block whose frames are not all in `frames`.
     unchecked: bool,
 }
 
@@ -327,6 +345,7 @@ impl Bus {
         Bus {
             slots: [FREE; MAX_DEVICES],
             protected: [None; PROTECTED_RANGES],
+            frames: [None; BLOCK_FRAMES],
             refused: 0,
             next_seq: 0,
             page: 1,
@@ -381,6 +400,8 @@ impl Bus {
     pub fn insert(&mut self, dev: Device) -> Result<Handle, AddError> {
         let Some(i) = self.slots.iter().position(|s| s.state == State::Free) else {
             self.refused = self.refused.saturating_add(1);
+            // No window can be checked against registers that are in no slot.
+            self.unchecked |= dev.windows().next().is_some();
             return Err(AddError::Full);
         };
         let s = &mut self.slots[i];
@@ -394,6 +415,13 @@ impl Bus {
         s.suspended = false;
         s.generation = s.generation.wrapping_add(1);
         Ok(Handle::new(i))
+    }
+
+    /// Take `dev` as what is now known of the device in `h`: its BARs were placed after it was added. `false`, and nothing changes,
+    /// for one a task has.
+    pub fn refresh(&mut self, h: Handle, dev: Device) -> bool {
+        let open = |s: &&mut Slot| s.user_maps == 0 && s.dma_claims == 0;
+        self.slot_mut(h).filter(open).map(|s| s.dev = dev).is_some()
     }
 
     /// The live slot `h` names, `None` for a free slot or a handle past the table.
@@ -419,47 +447,102 @@ impl Bus {
 
     /// Only settled devices with an eligible window can be mapped. A failed probe may
     /// have programmed DMA queues, so its registers remain off limits to ring 3.
+    /// The window ends before the first page that holds interrupt messages ([`Self::clear_window`]).
     pub fn user_window(&self, h: Handle) -> Option<(u64, u64)> {
         let s = self.get(h)?;
         if !s.user_settled() || s.dev.size == 0 || self.window_refusal(h).is_some() {
             return None;
         }
-        Some((s.dev.base, s.dev.size))
+        Some((s.dev.base, self.clear_window(&s.dev)))
     }
 
-    /// Mark `base..base+size` as memory or a block no register window of a
-    /// device may overlap (RAM, the kernel image). `false` when the table is full.
-    pub fn protect(&mut self, base: u64, size: u64, why: WindowRefusal) -> bool {
-        match self.protected.iter_mut().find(|r| r.is_none()) {
-            Some(r) => {
-                *r = Some((base, size, why));
-                true
-            }
-            None => false,
+    /// Bytes of the window of `dev` before the first page that holds interrupt messages of any device: a page is shown whole, so
+    /// the registers beside a message in one are not shown either. 0 when that is its first page.
+    pub fn clear_window(&self, dev: &Device) -> u64 {
+        if cfg!(feature = "window-messages-canary") {
+            return dev.size;
         }
+        self.iter().map(|(_, s)| s.dev.clear_of_messages(dev.base, dev.size, self.page)).min().unwrap_or(dev.size)
     }
 
-    /// Refuse ring 3 every window ([`WindowRefusal::Unchecked`]): what a kernel that fails closed does
-    /// when [`protect`](Self::protect) could not record a range.
+    /// Mark `base..base+size` as memory no register window of any device may overlap (RAM, the kernel image). Ranges of one kind
+    /// that touch share an entry. `false` when the table is full: every window is then refused, since none can be checked
+    /// against this range.
+    pub fn protect(&mut self, base: u64, size: u64, why: WindowRefusal) -> bool {
+        let (mut lo, mut hi) = (base, base.saturating_add(size));
+        if lo == hi {
+            return true;
+        }
+        // The union can touch an entry the range alone did not.
+        while let Some(r) = self.protected.iter_mut().find(|r| {
+            r.is_some_and(|(b, z, w)| w == why && b <= hi && lo <= b.saturating_add(z))
+        }) {
+            let (b, z, _) = r.take().unwrap_or((lo, 0, why));
+            (lo, hi) = (lo.min(b), hi.max(b.saturating_add(z)));
+        }
+        let free = self.protected.iter_mut().find(|r| r.is_none());
+        let kept = free.is_some();
+        if let Some(r) = free {
+            *r = Some((lo, hi - lo, why));
+        }
+        self.unchecked |= !kept;
+        kept
+    }
+
+    /// Keep every window clear of `regs`, the registers of a node that is a core block by its properties (`marked`) or by its
+    /// `compatible` list, whatever its status. Any other node is ignored. When a frame is missing (`whole` is `false`: the node
+    /// has more) or has no room in the table, no window can be checked against it, so every one is refused.
+    pub fn protect_block(&mut self, compatible: &[u8], marked: Option<WindowRefusal>, regs: &[(u64, u64)], whole: bool) {
+        let mut names = compatible.split(|&b| b == 0).filter_map(|s| core::str::from_utf8(s).ok());
+        let Some(role) = marked.or_else(|| names.find_map(block_of)).filter(|_| !cfg!(feature = "window-blocks-canary")) else { return };
+        let mut kept = whole;
+        for &(base, size) in regs.iter().filter(|r| r.1 != 0) {
+            match self.frames.iter_mut().find(|f| f.is_none()) {
+                Some(f) => *f = Some((base, size, role)),
+                None => kept = false,
+            }
+        }
+        self.unchecked |= !kept;
+    }
+
+    /// Refuse ring 3 every window ([`WindowRefusal::Unchecked`]): the machine's memory or its core blocks could not all be read.
     pub fn refuse_every_window(&mut self) {
         self.unchecked = true;
     }
 
-    /// Why the window of `h` is not ring 3's regardless of its life: the pages
+    /// Why the window of `h` is not ring 3's regardless of its life: it
+    /// lies over another device's registers; the pages
     /// it is mapped in are, or overlap, a protected range, an interrupt
-    /// controller or an IOMMU, or hold another device's registers; or every
-    /// window is refused.
+    /// controller, an IOMMU or a PCI host bridge, or hold another device's
+    /// registers; its first page holds interrupt messages; or every window is
+    /// refused.
     pub fn window_refusal(&self, h: Handle) -> Option<WindowRefusal> {
         let s = self.get(h)?;
         let (base, size) = (s.dev.base, s.dev.size);
         if size == 0 {
             return None;
         }
-        if self.unchecked && !cfg!(feature = "window-unchecked-canary") {
+        if (self.unchecked && !cfg!(feature = "window-unchecked-canary")) || s.dev.windows_cut {
             return Some(WindowRefusal::Unchecked);
         }
         let (lo, len) = self.pages_of(base, size);
-        let others = || self.iter().filter(move |&(o, _)| o != h).map(|(_, o)| &o.dev);
+        if let Some(&(_, _, why)) = self.frames.iter().flatten().find(|&&(b, z, _)| overlaps(lo, len, b, z)) {
+            return Some(why);
+        }
+        if self.clear_window(&s.dev) == 0 {
+            return Some(WindowRefusal::Messages);
+        }
+        let memory = s.dev.kind == BusKind::Dt || !cfg!(feature = "window-bus-canary");
+        if memory && !cfg!(feature = "window-overlap-canary") {
+            if let Some(&(_, _, why)) = self.protected.iter().flatten().find(|&&(b, z, _)| overlaps(lo, len, b, z)) {
+                return Some(why);
+            }
+        }
+        let slots = || self.iter().filter(move |&(o, _)| o != h).map(|(_, o)| o);
+        let others = || slots().map(|o| &o.dev);
+        fn windows(o: &Device) -> impl Iterator<Item = (u64, u64)> + '_ {
+            o.windows().take(if cfg!(feature = "window-frames-canary") { 1 } else { WINDOWS })
+        }
         if s.dev.kind == BusKind::Dt {
             if let Some(r) = block_role(&s.dev) {
                 return Some(r);
@@ -467,14 +550,19 @@ impl Bus {
             if cfg!(feature = "window-overlap-canary") {
                 return None;
             }
-            if let Some(&(_, _, why)) = self.protected.iter().flatten().find(|&&(b, z, _)| overlaps(lo, len, b, z)) {
-                return Some(why);
-            }
-            if let Some(r) = others().find_map(|o| block_role(o).filter(|_| overlaps(lo, len, o.base, o.size))) {
+            if let Some(r) = others().find_map(|o| block_role(o).filter(|_| windows(o).any(|(b, z)| overlaps(lo, len, b, z)))) {
                 return Some(r);
             }
         }
-        let neighbour = |o: &Device| overlaps(lo, len, o.base, o.size) && !overlaps(base, size, o.base, o.size);
+        // A device-tree node can hold its children's registers (a bus, a system controller): that is refused only when the kernel
+        // drives the other one. Between any other two devices one of the addresses is wrong, whoever gave it.
+        let driven = |o: &Slot| !o.user_settled() && (o.state != State::Detected || s.user_settled());
+        let nested = |o: &Slot| s.dev.kind == BusKind::Dt && o.dev.kind == BusKind::Dt && !driven(o);
+        let taken = |o: &Slot| !nested(o) && windows(&o.dev).any(|(b, z)| overlaps(base, size, b, z));
+        if slots().any(taken) && !cfg!(feature = "window-other-canary") {
+            return Some(WindowRefusal::OtherDevice);
+        }
+        let neighbour = |o: &Device| windows(o).any(|(b, z)| overlaps(lo, len, b, z) && !overlaps(base, size, b, z));
         let trusted = self.shared_masters && s.dev.may_master_bus() && !(self.confined)(&s.dev);
         let shared = others().any(|o| neighbour(o) && (block_role(o).is_some() || !trusted));
         shared.then_some(WindowRefusal::SharedPage)
@@ -482,7 +570,7 @@ impl Bus {
 
     /// Reserve the window against native binds. Undo the claim with
     /// [`Self::unclaim_user_window`] only if the mapping fails.
-    pub fn claim_user_window(&mut self, h: Handle) -> Option<(u64, u64)> {
+    fn claim_user_window(&mut self, h: Handle) -> Option<(u64, u64)> {
         let window = self.user_window(h)?;
         let s = self.slot_mut(h)?;
         s.user_maps = s.user_maps.saturating_add(1);
@@ -526,7 +614,7 @@ impl Bus {
         }
     }
 
-    /// Give back one booking of [`claim_user_window`](Self::claim_user_window)
+    /// Give back one booking of [`claim_user_window_by`](Self::claim_user_window_by)
     /// whose mapping failed.
     pub fn unclaim_user_window(&mut self, h: Handle) {
         if let Some(s) = self.slot_mut(h) {
@@ -537,7 +625,7 @@ impl Bus {
         }
     }
 
-    /// [`Self::claim_user_window`], and `tid` is noted as holding the registers.
+    /// Reserve the window as [`Self::claim_user_window`] does, and `tid` is noted as holding the registers.
     pub fn claim_user_window_by(&mut self, h: Handle, tid: u32) -> Option<(u64, u64)> {
         if self.get(h).is_some_and(|s| !s.dma.open_to(tid)) || self.group_held(h, tid) {
             return None;

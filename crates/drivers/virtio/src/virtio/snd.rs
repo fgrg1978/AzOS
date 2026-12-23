@@ -67,9 +67,9 @@ use azos_sync::SpinLock;
 
 use super::snd_proto as p;
 use super::{
-    DmaPages, init_with, mmio_read, mmio_write, probe, virtq_alloc_desc, virtq_device_wants_kick, virtq_free_desc,
+    DmaPages, init_with, mmio_ack_irq, mmio_read, mmio_write, probe, virtq_alloc_desc, virtq_device_wants_kick, virtq_free_desc,
     virtq_has_used, virtq_init_sized, virtq_link, virtq_notify_mmio, virtq_reclaim_chain, virtq_poll_with_len, virtq_publish, Dma, VirtioDev, Virtq,
-    VIRTIO_DEV_SND, VIRTIO_MMIO_INTERRUPT_ACK, VIRTIO_MMIO_INTERRUPT_STATUS, VIRTIO_MMIO_STATUS,
+    VIRTIO_DEV_SND, VIRTIO_MMIO_STATUS,
     VIRTIO_STATUS_DRIVER_OK, VIRTQ_CAPACITY, VIRTQ_DESC_F_WRITE,
 };
 
@@ -1328,9 +1328,7 @@ pub fn set_irq_line(line: u32) -> bool {
     }
     // SAFETY: `base` is the device's mapped virtio-mmio window; the two registers are the interrupt status and acknowledge.
     unsafe {
-        let b = base as *mut u32;
-        let status = mmio_read(b, VIRTIO_MMIO_INTERRUPT_STATUS);
-        mmio_write(b, VIRTIO_MMIO_INTERRUPT_ACK, status);
+        mmio_ack_irq(base as *mut u32);
     }
     IRQ_LINE.store(line, Ordering::Release);
     IRQ_ARMED.store(true, Ordering::Release);
@@ -1366,10 +1364,14 @@ pub fn irq(line: u32) -> Option<bool> {
     let base = MMIO_BASE.load(Ordering::Acquire) as *mut u32;
     // SAFETY: as in `set_irq_line`.
     unsafe {
-        let status = mmio_read(base, VIRTIO_MMIO_INTERRUPT_STATUS);
-        mmio_write(base, VIRTIO_MMIO_INTERRUPT_ACK, status);
+        mmio_ack_irq(base);
     }
     Some(on_interrupt())
+}
+
+/// The vector the device armed: what [`msi_irq`] answers for.
+pub fn msi_token() -> Option<u32> {
+    MSI_ARMED.load(Ordering::Acquire).then(|| MSI_TOKEN.load(Ordering::Relaxed))
 }
 
 /// The virtio-pci arm: `token` is what the interrupt controller reported (`MsiRoute::isr_token`). `None` when it is not this
@@ -1379,6 +1381,12 @@ pub fn msi_irq(token: u32) -> Option<bool> {
         return None;
     }
     Some(on_interrupt())
+}
+
+/// The device no longer answers for its vector: its identity goes back to the pool, so the next holder is not matched by this one.
+pub fn disarm() {
+    MSI_ARMED.store(false, Ordering::Release);
+    IRQ_ARMED.store(false, Ordering::Release);
 }
 
 /// Interrupts taken since boot.
@@ -1503,7 +1511,10 @@ where
     C: azos_pci::ConfigSpace,
     R: super::pci::msix_selftest::MsiRoute,
 {
-    let r = init_pci_on(&DEVICE, cfg, info, window, route);
+    use super::pci::msix_selftest::{settle, Lease};
+    let mut lease = Lease::new(route, R::release_quiesced).disarmed_by(disarm);
+    let r = init_pci_on(&DEVICE, cfg, info, window, &mut lease);
+    settle(&mut lease, cfg, info, r.is_ok());
     if let Err(e) = r {
         kprintln!("[VIRTIO-SND] virtio-pci {} not used: {:?}", info.bdf, e);
     }
@@ -1516,7 +1527,7 @@ fn init_pci_on<C, R>(
     cfg: &mut C,
     info: &azos_pci::FunctionInfo,
     window: &mut azos_pci::BarWindow,
-    route: &mut R,
+    route: &mut super::pci::msix_selftest::Lease<'_, R>,
 ) -> Result<(), InitError>
 where
     C: azos_pci::ConfigSpace,
@@ -1611,6 +1622,7 @@ where
             MSI_TOKEN.store(route.isr_token(0), Ordering::Relaxed);
             MSI_ARMED.store(true, Ordering::Release);
             IRQ_ARMED.store(true, Ordering::Release);
+            route.running();
         }
         p::Config::parse(&raw).ok_or(InitError::Query("config"))?
     };
@@ -2486,6 +2498,8 @@ mod tests {
         drop((held, held2));
         assert!(irq_count() >= 2);
         assert_eq!(irq(3), None, "no virtio-mmio line is wired");
+        disarm();
+        assert_eq!((msi_irq(7), IRQ_ARMED.load(Ordering::Acquire)), (None, false), "a device that gave its vector back answers for none");
     }
 
     #[test]

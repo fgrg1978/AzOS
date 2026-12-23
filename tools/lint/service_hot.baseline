@@ -78,7 +78,8 @@ trap	arch/x86_64/src/ext/hv/vmx_hw.rs	dyn	1
 trap	arch/x86_64/src/tlb.rs	call	1
 trap	arch/x86_64/src/tlb.rs	fnptr	2
 trap	crates/core/ipc/src/irq_bind.rs	call	2
-trap	crates/core/mm/src/memobj.rs	dyn	2
+trap	crates/core/mm/src/memobj.rs	dyn	1
+trap	crates/core/mm/src/memobj/paged.rs	dyn	1
 trap	crates/core/mm/src/page_backing.rs	dyn	2
 trap	crates/core/mm/src/pager_fault.rs	dyn	1
 trap	crates/core/mm/src/swap.rs	call	1

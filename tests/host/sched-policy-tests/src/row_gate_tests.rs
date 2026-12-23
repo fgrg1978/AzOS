@@ -56,3 +56,73 @@ fn an_exec_pins_to_the_rows_hart_or_to_none() {
     assert_eq!(exec_pin(Some(0b1000)), 3);
     assert_eq!(exec_pin(Some(0b1100)), -1, "a mask of several harts pins none");
 }
+
+#[test]
+fn finished_run_stays_done() {
+    const ROW: u16 = 8;
+    assert!(!row_done(ROW));
+    assert!(row_claim(ROW, 1));
+    assert!(!row_done(ROW), "still running");
+    row_end(ROW, true);
+    assert_eq!((row_live(ROW), row_done(ROW)), (0, true));
+    assert!(row_claim(ROW, 1), "the flags take no instance");
+    row_end(ROW, false);
+    assert!(row_done(ROW), "a later run takes nothing back");
+}
+
+#[test]
+fn failed_run_is_not_done() {
+    const ROW: u16 = 9;
+    assert!(row_claim(ROW, 1));
+    row_end(ROW, false);
+    assert!(!row_done(ROW));
+    assert!(row_claim(ROW, 2));
+    assert!(row_claim_for_fork(ROW));
+    row_end(ROW, false);
+    row_end(ROW, true);
+    assert_eq!((row_live(ROW), row_done(ROW)), (0, false), "one of its instances failed");
+    assert!(row_claim(ROW, 1));
+    row_end(ROW, true);
+    assert!(row_done(ROW), "the failure belonged to the run before");
+}
+
+#[test]
+fn released_claim_is_no_run() {
+    const ROW: u16 = 10;
+    assert!(row_claim(ROW, 1));
+    row_release(ROW);
+    assert_eq!((row_live(ROW), row_done(ROW)), (0, false));
+    row_end(ROW, true);
+    assert_eq!((row_live(ROW), row_done(ROW)), (0, false), "nothing was running");
+    assert!(!row_done(0));
+}
+
+#[test]
+fn restart_starts_the_time_again() {
+    const ROW: u16 = 11;
+    assert_eq!((row_started(ROW), row_since(ROW)), (false, None));
+    assert!(row_claim(ROW, 1));
+    assert_eq!(row_since(ROW), Some(0), "claimed, not yet running");
+    row_note_start(ROW, 100);
+    assert_eq!((row_started(ROW), row_since(ROW), row_live(ROW)), (true, Some(100), 1));
+    row_end(ROW, false);
+    assert_eq!((row_started(ROW), row_since(ROW)), (true, None));
+    assert!(row_claim(ROW, 1));
+    assert_eq!(row_since(ROW), Some(0), "never the time of the run before");
+    row_note_start(ROW, 900);
+    assert_eq!(row_since(ROW), Some(900));
+    row_end(ROW, true);
+}
+
+#[test]
+fn forks_keep_the_servers_time() {
+    const ROW: u16 = 12;
+    assert!(row_claim(ROW, 2));
+    row_note_start(ROW, 50);
+    assert!(row_claim_for_fork(ROW));
+    row_end(ROW, false);
+    assert_eq!(row_since(ROW), Some(50), "a client cannot reset a server by ending its child");
+    row_end(ROW, false);
+    row_note_start(0, 1);
+    assert_eq!((row_started(0), row_since(0)), (false, None));
+}

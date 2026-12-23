@@ -275,6 +275,28 @@ fn event_idx_irq_follows_used() {
     }
 }
 
+/// A moderated queue is raised by the `n`th completion from the arming, not before, and never waits for more than half the ring. Without
+/// EVENT_IDX the device counts nothing: the next completion is armed, and the answer says so.
+///
+/// Mutation: write `last_used_idx + events` (one frame too many), or drop the clamp.
+#[test]
+fn moderated_queue_waits_for_n() {
+    unsafe {
+        let mut vq = queue(16);
+        vq.event_idx = true;
+        vq.last_used_idx = 0xFFFE;
+        let used_event = (vq.avail as *mut u8).add(4 + 2 * 16) as *mut u16;
+        assert!(super::virtio::virtq_interrupt_after(&mut vq, 4));
+        let raised = |done: u16| super::virtio::vring_need_event(*used_event, 0xFFFEu16.wrapping_add(done), 0xFFFE);
+        assert!(!raised(3) && raised(4), "across the wrap of the index");
+        assert!(super::virtio::virtq_interrupt_after(&mut vq, 100));
+        assert_eq!(*used_event, 0xFFFEu16.wrapping_add(7), "half of 16");
+        vq.event_idx = false;
+        assert!(!super::virtio::virtq_interrupt_after(&mut vq, 4));
+        assert_eq!({ (*vq.avail).flags }, 0);
+    }
+}
+
 /// arrays `VIRTQ_CAPACITY` sizes. Canary: size the ring arrays by
 #[test]
 fn net_queue_publishes_and_wraps() {

@@ -16,7 +16,7 @@ fn expected_keys() -> Vec<u16> {
         .filter(|&k| cfg!(feature = "board-io") || k != key::ADC)
         .filter(|&k| cfg!(feature = "virtio-snd") || k != key::SOUND)
         .filter(|&k| cfg!(feature = "hv") || (k != key::VM && k != key::VCPU))
-        .filter(|&k| cfg!(feature = "use-robot") || k != key::FRAME)
+        .filter(|&k| cfg!(feature = "camera") || k != key::FRAME)
         .collect()
 }
 

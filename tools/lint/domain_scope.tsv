@@ -1,7 +1,7 @@
 # Domain families, read by tools/lint/domain_scope_lint.py.
 # family<TAB>mode<TAB>symbol glob<TAB>domains<TAB>why
 # mode only:    the symbol is available only in the listed domains
-# mode default: available everywhere, on by default only in the listed domains
+# mode default: available everywhere, on by default in exactly the listed domains
 # mode common:  available in every domain (the listed domains are the ones that use it)
 # A glob is matched against the whole symbol name (fnmatch). A glob that matches
 # nothing yet is a note, not a failure. Domains are the names of Documentation/domain-matrix.md.
@@ -29,13 +29,28 @@ physical-estop	only	ESTOP_INGRESS*	robot,industrial	the TCP-independent e-stop i
 # robot-default rows wait for the dual-use driver split: USB_UVC and FRAME_POOL_* are unavailable outside the robot
 # domain today (their kernel features close over use-robot); the IMU, barometer, GPS and camera drivers get
 # their own symbols there, then rows here: `robot-default<TAB>default<TAB>DRV_GPS<TAB>robot<TAB>why`.
+robot-default	default	EFFECT_WRITE_AHEAD	robot	write-ahead receipts default on for robot motor operations
+robot-default	default	EFFECT_IRREVERSIBLE_DURABLE	robot	durable receipts before irreversible effects default on for robot
+fault-reaction	default	HUNG_ACTION_SAFE_STOP	robot,industrial	a hung task latches the e-stop on a machine that must not keep moving
+fault-reaction	default	HUNG_ACTION_RESTART	server,gateway,automotive	a hung server is restarted; a vehicle degrades instead of latching an e-stop
+safe-mode-set	default	SAFE_MODE_SET_SIGNED_MINIMAL	server,gateway,desktop,iot-hmi	the name server and the log sink run in safe mode where an operator or a BMC repairs the machine; a robot, an industrial controller or a vehicle keeps services out of its safe state, and firmware and wearable have no repair network
+audio	default	AUDIOD	generic,iot-hmi,desktop	the mixer runs where a speaker is shared; a headless or hard-real-time image gets no deadline reservation for it
+sealed-log	default	SEC_LOG	robot,industrial,automotive,iot-hmi,gateway,desktop,ia,server,microvm	the sealed security log follows the machine classes that expose a remote or local attacker
 common	common	TASK_SYS_WDT_PLACE	robot	the system watchdog is in every domain
 common	common	DECISION_REFUSALS_DURABLE	robot	the durable refusal receipt is in every domain
 common	common	HUNG_DETECT	robot	the hung-task detector is in every domain
-common	common	EFFECT_WRITE_AHEAD	robot	the effect gate and its write-ahead receipts are in every domain
 common	common	EFFECT_WATCH_SLOTS	robot	the deadline watch table belongs to the gate
-common	common	EFFECT_IRREVERSIBLE_DURABLE	robot	the durable record before an irreversible effect belongs to the gate
 common	common	EFFECT_LEASE*	robot	effect leases ride on the gate
 common	common	EFFECT_FRESHNESS	robot	freshness at actuation is checked by the gate
 common	common	EFFECT_SPEC*	robot	speculative effects ride on the gate
 common	common	B2_HOLD_MIN_MS	robot	the safe-state hold belongs to the gate
+# mode optin: a symbol with a `default y` that no preset turns on, on purpose (globs separated by commas, domains column `-`).
+# A new symbol in that state fails the lint until it is listed here with the reason, or a domain turns it on.
+# A glob here that matches no such symbol fails too.
+dev-diagnostics	optin	CANARY_RUNTIME,CHAOS,DEV_RELAXED_ACCESS,EFFECT_SPECULATION,KHEAP_LEAKS,KHEAP_SLAB_DEBUG,KTEST_SEMIHOSTING_EXIT,KTRACE,KTRACE_*,MCP_OPERATOR_WARRANT_CONSOLE,NET_TX_BATCH_SELFCHECK,PMU_USER,PROFILER_PMU,RT_CONSOLE_WIRE_CHECK,SDK_TEST_PROGRAMS,USB_ADMIT_WITHOUT_ROWS,X86_SPLIT_LOCK_KERNEL_PANIC,PKG_FETCH_TFTP,QEMU_DEMO_GRANTS,QEMU_DEV_KEYS,QEMU_DEV_SCENARIOS	-	needs a development build, debug logging or the test harness; no release preset runs it
+board-bound	optin	CAN_MCP2515,DMA_NONCOHERENT,GPIO_SOFT_EXPANDER,I2C_DESIGNWARE,I2C_K1_FAST_MODE,IOMMU_AMDVI,IOMMU_RISCV,IOMMU_SMMUV3,IOMMU_STORAGE_TRANSLATE,IOMMU_VTD,OTA_LOADER_ATTESTS_SLOT,PCI_SOC_HOST,RV_NO_BITMANIP,SOC_*,SPI_BUS_WAIT,SPI_CLOCK_FLOOR,SPI_CONTROLLER_DRIVEN,SPI_DESIGNWARE,SPI_PL022,WDT_SP5100_TCO,HAS_RVV	-	on for a named board or silicon; the board axis stays at its default in this analysis
+opt-in-feature	optin	ACCEL_BACKEND_SOFT,AZ_MODULE_FLOOR_STRICT,ESTOP_INGRESS_RELEASE,HYP_MONITOR,LX_MODULE_MAP_PER_ID,LX_MODULE_POSTRELOC_DIGEST,LX_SERVER_PER_DEVICE,PERSONALITY_FOREIGN,PERSONALITY_LINUX,PERSONALITY_LINUX_RUNTIME,SSHD_LOG_RETRY,SSHD_REQUIRE_STRICT_KEX,SSHD_SEALED_REFUSALS,SSHD_USER_SESSION,SYSIMAGE_LX_CORE,USERSPACE_ACCEL,USERSPACE_COMPSRV,USERSPACE_INPUTD,USERSPACE_MCPD,USERSPACE_NTPD,USERSPACE_PTPD,USERSPACE_RPCQUIC,USERSPACE_SSHD,USERSPACE_STRESS,USERSPACE_ZENOHD	-	follows a feature, extension or overlay (Linux personality, accelerator, e-stop ingress, ssh, compositor, split virtualization, native modules) that no preset turns on
+ring3-placement	optin	USERSPACE_HIDDRV,USERSPACE_RNGDRV,USERSPACE_RTCDRV,USB_RING3	-	the ring-3 placement of a driver is chosen by hand; no preset places one there
+posture-only	optin	X86_IOMMU_REQUIRED	-	default y under the Confidential posture, which no preset reaches
+posture-general-dev	optin	BUILTIN_EFFECTS_FULL,ESTOP_DEV_RELEASE,KASLR_PRINT_SLIDE,OTA_BLANK_BOOT_RECORD	-	default y under the General posture of a development build, which no preset takes: the relaxation is chosen by hand
+posture-hardened-dev	optin	PMM_PAGE_OWNER	-	default y in a hardened development build and in a ktest build; no preset is either

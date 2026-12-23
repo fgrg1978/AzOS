@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Badge `motor.0` is the left wheel and `motor.1` the right. A per-wheel op needs `WRITE` on that wheel. `pid_*` and `command` need `WRITE` on both, and containment refuses them. `pid_enabled` needs `READ` on any wheel. A stop is always carried out. Any other motion is `REFUSED` while halted. `estop` needs `WRITE` on any wheel and is never refused for containment.
+//! Badge `motor.0` is the left wheel and `motor.1` the right. A per-wheel op needs `WRITE` on that wheel. `pid_*` and `command` need `WRITE` on both, and containment refuses them. `pid_enabled` needs `READ` on any wheel. A stop is always carried out, and `UNSUPPORTED` says that the wheel is not wired: there is nothing to stop. Any other motion is `REFUSED` while halted. `estop` needs `WRITE` on any wheel and is never refused for containment.
 //! `angle` is accumulated encoder ticks. `pid_target` is -100 to 100 percent, or `BAD_ARGUMENT`. `pid_tick` takes `now` on the caller's clock and returns duty `(left, right)`. `pid_reset` clears the integrator and the previous error. `words = 4`, so `speed` and `pid_tick` are one call with no message descriptor. `command` is a percent per wheel, negative backward, -100 to 100, published to the effect loop, which stops the wheels when its watchdog expires. `(0, 0)` is always carried out.
 
 use crate::outcome::Out;
+use crate::stop::StopTaken;
 use azos_idl::azos_interface;
 
 pub const MOTOR_ID: u32 = 0x4D4F_5452;
@@ -17,7 +18,7 @@ pub const DIR_BRAKE: u32 = 2;
 /// Coast: both pins low.
 pub const DIR_COAST: u32 = 3;
 
-#[azos_interface(id = 0x4D4F_5452, level = 1, words = 4)]
+#[azos_interface(id = 0x4D4F_5452, level = 2, words = 4)]
 pub trait Motor {
     /// `pct` percent. 0 stops, above 100 is `BAD_ARGUMENT`. `REFUSED` for a nonzero speed while halted.
     #[on_failure(safe_state)]
@@ -68,12 +69,12 @@ pub trait Motor {
     #[deadline_ns = 2_000_000]
     #[budget_us = 200]
     fn pid_reset(&mut self) -> Out<()>;
-    /// Latch the e-stop, stop both wheels, disarm the ESC, and write the durable safety record. Needs `WRITE` on any wheel. Not refused for containment.
+    /// Latch the e-stop, stop both wheels, disarm the ESCs, and write the durable safety record: [`StopTaken::Stopped`]. A program does not cut the motors of a drone in the air: it lands, and the latch follows once it is disarmed ([`StopTaken::Landing`]). Needs `WRITE` on any wheel. Not refused for containment.
     #[on_failure(escalate)]
     #[effect(safe, physical)]
     #[deadline_ns = 5_000_000]
     #[budget_us = 1_000]
-    fn estop(&mut self) -> Out<()>;
+    fn estop(&mut self) -> Out<StopTaken>;
     #[on_failure(safe_state)]
     #[deadline_ns = 2_000_000]
     #[budget_us = 200]

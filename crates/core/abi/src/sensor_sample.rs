@@ -41,6 +41,11 @@ pub const fn sample_is_fresh_ns(acq_ns: u64, now_ns: u64, max_age_ns: u64) -> bo
     acq_ns != 0 && acq_ns <= now_ns && now_ns - acq_ns < max_age_ns
 }
 
+/// Encoder counts and their derived odometry have no reading until the first integration tick.
+pub fn wheel_reading(reading: ((i64, i64), u64)) -> Option<((i64, i64), u64)> {
+    (reading.1 != 0).then_some(reading)
+}
+
 /// The sensor instances a topology names (`sensor.<n>`), by number: the one
 /// place the numbering is written. The first [`COUNT`] numbers are reserved
 /// for them on every image (`azos_drv_base::sensors::reserve_board_block`):

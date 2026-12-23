@@ -1,24 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 use super::budget::{watermarks_for, NoStorm, PageBudget, StormOutcome};
-use super::zpool::{fill_page, run_storm, Backing, Codec, Error, Fetched, Packed, Pool, Reclaimee};
+use super::zpool::{fill_page, run_global_storm, run_storm, Backing, Codec, Error, Fetched, Packed, Pool, Reclaimee};
 use azos_arch_api::PAGE_SIZE;
 
 const HIGH: u32 = 85;
 const LOW: u32 = 65;
-use std::alloc::{alloc, dealloc, Layout};
-use std::ptr::NonNull;
 
 struct Heap;
 
 impl Backing for Heap {
-    fn alloc(&self, bytes: usize) -> Option<NonNull<u8>> {
-        // SAFETY: a non-zero size.
-        NonNull::new(unsafe { alloc(Layout::from_size_align(bytes, 4096).unwrap()) })
+    fn alloc(&self, bytes: usize) -> Option<&'static mut [u8]> {
+        Some(super::zpool_rows::segment(bytes))
     }
-    fn free(&self, p: NonNull<u8>, bytes: usize) {
-        // SAFETY: `p` came from `alloc` above with this layout.
-        unsafe { dealloc(p.as_ptr(), Layout::from_size_align(bytes, 4096).unwrap()) }
+    fn free(&self, seg: &'static mut [u8]) {
+        super::zpool_rows::drop_segment(seg);
     }
 }
 
@@ -540,4 +536,41 @@ fn watermarks_follow_the_limit() {
         assert_eq!(watermarks_for(limit, 0, 0), (0, 0), "reclaim off: no watermark");
     }
     assert_eq!(watermarks_for(1000, HIGH, LOW), (10 * LOW, 10 * HIGH));
+}
+
+/// System-wide pressure asks a Domain with no limit for a quota of pages; its own limit would never have.
+#[test]
+fn global_storm_ignores_own_limit() {
+    let b = PageBudget::new();
+    assert!(b.charge(17));
+    let mut m = roomy(17);
+    assert_eq!(run_storm(&b, &mut m, false, false, 1000, P), Err(NoStorm::BelowHigh));
+    let rec = run_global_storm(&b, &mut m, false, false, 5, 1000, P).unwrap();
+    assert_eq!(rec.pages, 5, "the quota, no more");
+    assert_eq!(b.used(), 12);
+    assert_eq!(m.freed, vec![0, 1, 2, 3, 4]);
+    assert_eq!(b.storm_end(P), None, "the storm is closed");
+}
+
+/// The Domain's own `low` still holds: a Domain at or below it is not asked.
+#[test]
+fn global_storm_keeps_low() {
+    let b = budget(20, 10, 16, 12);
+    let mut m = roomy(12);
+    let rec = run_global_storm(&b, &mut m, false, false, 100, 1000, P).unwrap();
+    assert_eq!((rec.pages, b.used()), (2, 10));
+    let again = run_global_storm(&b, &mut m, false, false, 100, 1000, P).unwrap();
+    assert_eq!(again.pages, 0);
+}
+
+#[test]
+fn locked_domain_never_picked() {
+    let b = PageBudget::new();
+    assert!(b.charge(8));
+    let mut m = roomy(8);
+    assert_eq!(run_global_storm(&b, &mut m, true, false, 4, 1000, P), Err(NoStorm::Locked));
+    assert_eq!(run_global_storm(&b, &mut m, false, true, 4, 1000, P), Err(NoStorm::RtHart));
+    assert!(m.unmapped.is_empty() && m.freed.is_empty() && m.pool.held() == 0);
+    assert_eq!(b.used(), 8);
+    assert_eq!(run_global_storm(&b, &mut m, false, false, 4, 1000, P).unwrap().pages, 4, "a refusal opens no storm");
 }

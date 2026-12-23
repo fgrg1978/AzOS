@@ -38,7 +38,6 @@ energy-i3-canary	pending
 energy-validate-canary	pending	
 exec-regs-canary	hot	a site on kernel/src/entry/aarch64/trap.rs, kernel/src/entry/riscv64/trap.rs, kernel/src/entry/x86_64/trap.rs
 fat-barrier-smoke	pending	a smoke kernel_main starts (kernel/src/smokes/): its task, a runtime smoke= name
-fd-private-offset-busybox-canary	pending	
 hyp-hole-mapped-canary	const	kernel/src/entry/aarch64/ext/hyp_monitor.rs: which separately built monitor image is `.incbin`'d (a link-time choice, no runtime site)
 hyp-mmu-off-canary	const	kernel/src/entry/aarch64/ext/hyp_monitor.rs: which separately built monitor image is `.incbin`'d (a link-time choice, no runtime site)
 hyp-monitor-row	const	kernel/src/entry/aarch64/ext/hyp_monitor.rs: which separately built monitor image is `.incbin`'d (a link-time choice, no runtime site)
@@ -62,9 +61,6 @@ irq-nomem-canary	pending
 kheap-census	hot	a site on crates/core/mm/src/kheap.rs, crates/core/syscall/src/dispatch.rs, crates/core/syscall/src/fastpath.rs
 lat-irqsoff-canary	pending	
 lat-smoke	pending	a smoke kernel_main starts (kernel/src/smokes/): its task, a runtime smoke= name
-linux-busybox-fork-canary	pending	
-linux-stream-tamper-canary	pending	
-linux-stream-tamper-test	pending	
 mmc-flush-smoke	hot	a site on kernel/src/entry/riscv64/irq.rs
 net-smoke	pending	a smoke kernel_main starts (kernel/src/smokes/): its task, a runtime smoke= name
 nicq-cost-probe	pending	

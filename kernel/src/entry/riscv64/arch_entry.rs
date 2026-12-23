@@ -90,8 +90,14 @@ impl ArchEntry for Entry {
         crate::boot::spin_patch::patch(text_start, text_end)
     }
     fn cpu_commitments(&self) -> (u64, u64) {
+        let mut have = azos_arch::ext::commit::selected_on_this_hart();
+        // Canary `canary=rv-last-hart-lacks-ext`: the last hart does not run one selected extension.
+        let cpu = { use azos_arch::Cpu as _; azos_arch::ARCH.percpu_base() };
+        if canary!("rv-last-hart-lacks-ext") && cpu != crate::boot::BOOT_CPU && cpu + 1 == azos_percpu::nr_cpu_ids() {
+            have &= have.wrapping_sub(1);
+        }
         // The vector save area is sized from the boot hart's `vlenb`.
-        (azos_arch::fp::vlen_commitment() as u64, 0)
+        (azos_arch::fp::vlen_commitment() as u64, have)
     }
 
     fn wake_secondaries(&self, num_cpus: usize) {
@@ -106,7 +112,10 @@ impl ArchEntry for Entry {
     /// A hart that was not started must still be in the shootdown scan before it publishes a root.
     #[inline(always)]
     fn secondary_tlb_online(&self, cpu: usize) {
-        azos_arch::tlb::note_hart_online(cpu);
+        if !azos_arch::tlb::note_hart_online(cpu) {
+            use azos_arch::{Cpu, ARCH};
+            ARCH.halt();
+        }
     }
 
     /// OpenSBI leaves the S-context threshold at 7. Every hart claims `SEIE`: a ring-3 line is pinned to one hart.
@@ -135,8 +144,9 @@ impl ArchEntry for Entry {
 
     #[inline(always)]
     fn vdso_counter_scale(&self) -> Option<(u64, u64, u64)> {
-        // `rdtime` already counts at `TIMER_FREQ`.
-        None
+        // `rdtime` already counts at `TIMER_FREQ`; `None` where it traps.
+        let native = !cfg!(feature = "vdso-force-syscall") && azos_arch::cpu::time_readable();
+        native.then_some((0, 0, azos_abi::time::COUNTER_MULT_ONE))
     }
 
     fn vdso_clock(&self) -> Option<(u64, u64)> {

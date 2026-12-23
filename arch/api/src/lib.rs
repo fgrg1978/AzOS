@@ -43,7 +43,9 @@
 
 #![no_std]
 
-pub const API_LEVEL: u16 = 5;
+pub const API_LEVEL: u16 = 9;
+
+pub use azos_percpu::CpuMask;
 
 // ──────────────────────────────────────────────────────────────────────────
 // Cpu
@@ -114,6 +116,19 @@ pub trait Cpu: Send + Sync {
     /// value is what the governor learns from, so it is measured whatever the
     /// depth. Like [`Self::wait_for_interrupt`], it returns when any interrupt is pending.
     fn cpu_idle(&self, depth: u8) -> u64;
+
+    /// Can this CPU wait in the state of index `depth` so that another CPU's store to a word ends the wait?
+    fn idle_watches(&self, depth: u8) -> bool {
+        let _ = depth;
+        false
+    }
+
+    /// [`Self::cpu_idle`] that also returns when another CPU stores to `word`, and at once when the word no longer holds `expected`.
+    /// It may return early for no reason. Only where [`Self::idle_watches`] says so: elsewhere it is `cpu_idle` and the store ends nothing.
+    fn cpu_idle_on(&self, depth: u8, word: &core::sync::atomic::AtomicU32, expected: u32) -> u64 {
+        let _ = (word, expected);
+        self.cpu_idle(depth)
+    }
 
     /// Park this hart forever (used in panic-handler paths). Does
     /// not return.
@@ -238,6 +253,12 @@ pub trait Cpu: Send + Sync {
     /// time-protected Domains; the bits that ran.
     fn time_protect(&self, _mask: u8) -> u8 {
         0
+    }
+
+    /// The predictor barrier into user Domain `domain`: [`Self::time_protect`] unless the hart separates
+    /// branch prediction per Domain context instead of flushing it.
+    fn time_protect_into(&self, mask: u8, _domain: u32) -> u8 {
+        self.time_protect(mask)
     }
 }
 
@@ -634,14 +655,14 @@ pub trait Mmu: Send + Sync {
     /// none can use one. Frames the old PTEs named may be freed after it
     /// returns, not before.
     ///
-    /// Returns the mask of remote harts that had to be interrupted (riscv64:
-    /// the SBI `remote_sfence_vma` hart mask; 0 when no IPI was sent, and
-    /// always 0 on aarch64, where `TLBI ...IS` is a hardware broadcast).
+    /// Returns how many remote harts were interrupted: a count, not a mask,
+    /// so it fits any `NR_CPUS`. 0 when no IPI was sent, and always 0 on
+    /// aarch64 and with x86_64 INVLPGB, which broadcast in hardware.
     fn tlb_shootdown(&self, root_phys: usize, va: usize, len: usize) -> usize;
 
     /// Harts that still translate through the table rooted at `root_phys`,
-    /// as a hart bit mask, this one included. A page table may be freed only
-    /// while this is 0: a hart that still names the root walks frames the
+    /// this one included. A page table may be freed only while this is
+    /// empty: a hart that still names the root walks frames the
     /// allocator is about to reissue, and when one of them comes back as
     /// someone else's page the walk fails on kernel text (the trap vector
     /// itself, in the one fault this was found by).
@@ -649,7 +670,7 @@ pub trait Mmu: Send + Sync {
     /// Exact on every ISA, from the root each CPU publishes before it
     /// installs one (riscv64 `tlb::AZOS_HART_SATP`, x86_64
     /// `tlb::AZOS_HART_CR3`, aarch64 `tlb::AZOS_HART_TTBR0`).
-    fn root_holders(&self, root_phys: usize) -> usize;
+    fn root_holders(&self, root_phys: usize) -> CpuMask;
 
     // ── Page aging (MM-MGLRU): the Accessed bit ─────────────────────────
 
@@ -724,6 +745,103 @@ pub trait Mmu: Send + Sync {
     /// returns `false`: one extra fault, no loop.
     fn resolve_accessed_fault(&self, root_phys: usize, va: usize) -> bool {
         aging::resolve(self, root_phys, va)
+    }
+
+    // ── Hardware dirty state ───────────────────────────────────────────
+
+    /// Does this CPU record a store in the leaf itself, with no fault, so that
+    /// [`Self::harvest_dirty`] tells written pages from unwritten ones?
+    /// x86_64: always (D, bit 6). riscv64: Svadu on (D, bit 7; Svade has the
+    /// store fault and keeps no state a harvest could trust). aarch64:
+    /// FEAT_HAFDBS with `TCR_EL1.HD` set (Kconfig `A64_HW_DIRTY`), on a leaf
+    /// that carries DBM: dirty is AP\[2\] clear.
+    ///
+    /// `false` is the software model: a writable mapping's pages are all
+    /// taken to be dirty, and no leaf is ever changed.
+    fn dirty_in_hardware(&self) -> bool { false }
+
+    /// Is the dirty state kept by the fault handler instead, where the CPU keeps
+    /// none ([`Self::dirty_in_hardware`] false)? A writable leaf whose state
+    /// reads clean ([`Self::pte_hw_dirty`] `Some(false)`) faults on a store
+    /// (riscv64 under Svade: W set, D clear; aarch64 without HD: AP\[2\] set on
+    /// a DBM leaf), and [`Self::resolve_dirty_fault`] sets the state and retries.
+    /// Kconfig `RV_DIRTY_FAULT`, `A64_DIRTY_FAULT`; never true where the CPU keeps
+    /// the state itself.
+    fn dirty_by_fault(&self) -> bool { false }
+
+    /// Does a store through a user leaf leave that leaf's dirty state set, by
+    /// the CPU or by the fault handler? The question every reader and writer of
+    /// the state asks: [`Self::harvest_dirty`] answers `Some` only when it is
+    /// true, and the kernel's own stores through the direct map set the state
+    /// ([`Self::mark_user_written`]) only when it is true.
+    fn store_marks_dirty(&self) -> bool { self.dirty_in_hardware() || self.dirty_by_fault() }
+
+    /// The software half of dirty state, for [`Self::dirty_by_fault`]: if the
+    /// user leaf that maps `va` in the table rooted at `root_phys` is writable by
+    /// its own permissions, is not a copy-on-write share, and reads clean, set
+    /// its dirty state (and A, which a CPU that faults on D faults on too), invalidate
+    /// this hart's entry for `va` and return `true`: the store can be retried.
+    /// `false`: there is no such leaf (a leaf already dirty is a stale entry
+    /// of another hart's TLB, which the fault path's spurious check answers), so
+    /// the fault is something else.
+    ///
+    /// The word is changed by a compare-and-swap that re-checks it is still that
+    /// leaf, so a harvest that cleared the state meanwhile, or an unmap, is never
+    /// overwritten by an older word.
+    fn resolve_dirty_fault(&self, root_phys: usize, va: usize) -> bool {
+        aging::resolve_dirty(self, root_phys, va)
+    }
+
+    /// The dirty state of one leaf word: `Some(true)` written since it was last
+    /// cleaned, `Some(false)` not, `None` when this leaf carries no hardware
+    /// dirty state (a leaf without DBM on aarch64). `None` is read as dirty
+    /// and the leaf is never cleaned. Called only when
+    /// [`Self::store_marks_dirty`].
+    fn pte_hw_dirty(&self, _word: u64) -> Option<bool> { None }
+
+    /// `word` with its dirty state cleared, for a word [`Self::pte_hw_dirty`]
+    /// reported `Some(true)`. The permissions are unchanged: the next store
+    /// sets the state again with no fault.
+    fn pte_clear_dirty(&self, word: u64) -> u64 { word }
+
+    /// `word` with its dirty state set, for a word [`Self::pte_hw_dirty`]
+    /// reported `Some(false)`: what the hardware does on a store through the
+    /// leaf. The kernel does it for a store of its own through the direct map
+    /// (`azos_mm::vmm::translate_user_writable_nofault`), which no walker sees.
+    fn pte_set_dirty(&self, word: u64) -> u64 { word }
+
+    /// Set the dirty state of the user leaf at `slot` (a level-`level` entry of
+    /// a live table) with an atomic update that retries when the walker or a
+    /// harvest changes the word, if this CPU keeps the state
+    /// ([`Self::dirty_in_hardware`]) and the leaf reads clean. A word that is
+    /// no longer a valid user leaf is left alone.
+    fn mark_user_written(&self, slot: *const core::sync::atomic::AtomicU64, level: usize) {
+        if self.store_marks_dirty() {
+            // SAFETY: the caller's contract: `slot` is an aligned entry of a live table.
+            aging::mark_written(self, unsafe { &*slot }, level);
+        }
+    }
+
+    /// Clear-and-collect the dirty state of up to [`aging::HARVEST_MAX_PAGES`]
+    /// pages from `va` in the table rooted at `root_phys`: bit `i` is set when
+    /// the page at `va + i * PAGE_SIZE` may have been written since the last
+    /// harvest (a leaf with no dirty state reads as written), and the state of
+    /// a tracked page is cleared. `None`: no dirty state kept
+    /// ([`Self::store_marks_dirty`] false), nothing read, nothing changed.
+    ///
+    /// * The clear is an atomic read-modify-write that retries when the hardware
+    ///   sets the state meanwhile: a store the walker is recording is never
+    ///   lost.
+    /// * **The clear does not reach a TLB.** A hart that cached the leaf with
+    ///   the state already set stores without touching the word, so a store can
+    ///   still land in the page until the caller's shootdown completes. The
+    ///   caller therefore shoots the range down and only then reads the page:
+    ///   every store before the shootdown is in the copy, every store after it
+    ///   walks again and sets the state for the next harvest.
+    /// * A block, a contiguous run and a non-user leaf follow
+    ///   [`Self::harvest_accessed`].
+    fn harvest_dirty(&self, root_phys: usize, va: usize, pages: usize) -> Option<u64> {
+        aging::harvest_dirty(self, root_phys, va, pages)
     }
 }
 
@@ -823,7 +941,7 @@ impl PagePerms {
         read: true, write: false, exec: false, user: true, mem: MemType::WB,
         accessed: false, dirty: false,
     };
-    /// A device window mapped into a USER driver (`DOMAIN_MMIO_MAP`): R/W,
+    /// A device window mapped into a USER driver (`DEVICE_MMIO_MAP`): R/W,
     /// uncached, never exec, A+D preset. The first mapper used `USER_RW`,
     /// which is `MemType::WB` — on aarch64 that is MAIR Normal write-back,
     /// so device registers could be speculatively read, merged and cached.
@@ -1406,10 +1524,20 @@ pub mod ioport;
 pub mod mmio;
 pub use ioport::{IoPorts, PortGrant};
 
+/// The IOMMU interrupt-remapping seam of the interrupt controller.
+pub mod intr_remap;
+pub use intr_remap::{IntrRemap, RemapMsg, RemapRoute, RemapUnroute};
+
+/// The wired lines of the interrupt controller.
+pub mod lines;
+pub use lines::WiredLines;
+
 /// Virtual KASLR (the Kconfig choice `KASLR_NEVER` / `KASLR_PROBE` /
 /// `KASLR_REQUIRE`): policy, slide choice, relocation walk and
 /// device-tree seed, the parts every ISA shares.
 pub mod kaslr;
+
+pub mod power_refused;
 
 pub mod syscall_frame;
 pub use syscall_frame::SyscallFrame;

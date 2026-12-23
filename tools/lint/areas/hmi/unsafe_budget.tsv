@@ -17,5 +17,5 @@ crates/drivers/input	3	1	0	0	0	33
 crates/drivers/input/wire	3	2	2	0	0	80
 userspace/lib/compose	0	0	0	0	1	-
 userspace/lib/compositor	1	0	0	0	0	-
-userspace/services/compositor	4	0	2	0	0	-
+userspace/services/compositor	5	0	2	0	0	-
 userspace/services/inputd	2	0	0	0	0	-

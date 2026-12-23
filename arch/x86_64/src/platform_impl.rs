@@ -32,17 +32,15 @@ impl ArchPlatform for X86_64 {
     }
     #[inline]
     fn tlb_join(&self, cpu: usize) {
-        tlb::note_hart_online(cpu)
+        assert!(tlb::note_hart_online(cpu), "boot CPU outside the TLB table");
     }
     #[inline]
     fn tlb_leave(&self, cpu: usize) -> usize {
-        let old = tlb::AZOS_HART_CR3[cpu].load(core::sync::atomic::Ordering::Relaxed);
-        tlb::publish(cpu, 0);
-        old
+        tlb::leave(cpu)
     }
     #[inline]
     fn tlb_return(&self, cpu: usize, word: usize) {
-        tlb::publish(cpu, word)
+        tlb::stay(cpu, word)
     }
     #[inline]
     fn cpu_stop_available(&self, _cpu: usize) -> bool {
@@ -52,6 +50,17 @@ impl ArchPlatform for X86_64 {
     unsafe fn cpu_stop_current(&self) -> isize {
         // SAFETY: the caller's contract.
         on_x86!(unsafe { crate::smp::stop_current() }, "x86_64: cpu_stop_current: park in hlt")
+    }
+    /// `trap_return` writes the end of the frame it leaves by to `TSS.RSP0` and to the syscall entry's stack word.
+    unsafe fn restart_stack(&self, _top: usize, _f: extern "C" fn() -> !) -> ! {
+        // SAFETY: the caller's contract. `ret`, as `context_switch` enters a new task: IBT does not track it and it needs
+        // no retpoline. The 0 under it is the return address, so `f` starts with `rsp` 8 mod 16. `rbp` 0 ends a frame walk.
+        on_x86!(unsafe {
+            core::arch::asm!(
+                "mov rsp, {top}", "xor ebp, ebp", "push 0", "push {f}", "ret",
+                top = in(reg) _top, f = in(reg) _f, options(noreturn),
+            )
+        }, "x86_64: restart_stack")
     }
     #[inline]
     fn cpu_stop_resumed(&self, _r: isize) -> bool {
@@ -174,6 +183,12 @@ impl ArchPlatform for X86_64 {
             azos_arch_api::tlb_gen::mark_stale(self.hart_id());
         }, "x86_64: install_user_root_local: mov cr3")
     }
+
+    fn leave_user_root_local(&self, _word: usize, _published: usize) {
+        // percpu-hint: the arch contract: called on the exit path with interrupts off
+        on_x86!(tlb::leave_word(self.hart_id(), _word as u64), "x86_64: leave_user_root_local: mov cr3")
+    }
+
     type CalleeSaved = CalleeSaved;
     /// SysV has no callee-saved FP/SIMD register: the ring-3 XMM/YMM state
     /// is the FPU path's (saved at the switch, restored on the way to ring 3).

@@ -9,6 +9,13 @@ tagged; this file records changes on the main branch. The ABI crate keeps its ow
 
 ### Changed
 
+- A capability that comes back after a failed `SYS_IPC_CALL`, `SYS_IPC_REPLY` or `SYS_SPAWN_EX`
+  has a new handle, which the kernel writes over its entry in the caller's descriptor or request; one it
+  cannot write there is closed and the call answers `Fault`. `SYS_IPC_REPLY` takes a writable
+  descriptor (`ipc::reply_msg(call, &mut msg)`, `azos_srv::Kernel::reply`), and `ipc::call_moving`
+  hands back the handle the capability has now
+  ([Documentation/ipc.md](Documentation/ipc.md)).
+
 - The ABI froze at v1. Every surface is 1.0, `CAPS.TOML` included (was 9.1; its parser
   reads only 1.0 and refuses an older format with one error), though
   `CAPS.TOML` is tracked and not yet frozen (the security log is 1.0, was 6; the
@@ -23,6 +30,13 @@ tagged; this file records changes on the main branch. The ABI crate keeps its ow
   refuses any change to a frozen surface that is not an addition with its
   minor raised; `libsys`'s signatures and the Kconfig names are reported, not
   frozen.
+
+- While no person's stick flies a drone (a landing, a lost link, the companion), its corrections
+  neither add lift nor take it: the mean of the motors is the asked throttle up to three quarters
+  of full, and roll and pitch are flown before yaw. A stale attitude is no longer steered by. The
+  loop takes the IMU's axes as x to the nose, y to the left and z up, a positive pitch target leans
+  forward on every airframe, and `DRONE_COMPANION_THROTTLE_PCT` starts at 20
+  ([Documentation/effects.md](Documentation/effects.md)).
 
 ### Added
 
@@ -52,8 +66,8 @@ tagged; this file records changes on the main branch. The ABI crate keeps its ow
 
 - `make fetch`, `make fetch-check` and `make fetch-update`: the one target that
   downloads (pinned source trees, toolchain, host tools; `make build` never does),
-  its read-only report, and a pin mover. Pins: BusyBox 1_38_0, Limine v11.4.1,
-  LVGL v9.6.0. `make ports` builds the ported rg, fd and kibi.
+  its read-only report, and a pin mover. Pins: Limine v11.4.1,
+  Linux v7.2.9, LVGL v9.6.1, U-Boot v2026.10. `make ports` builds the ported rg, fd and kibi.
 
 - The shared kernel call task (`kernel/src/call_task.rs`) carries the calls the ext4
   mount and the power monitor make to their ring-3 servers: one call in flight, a
@@ -254,6 +268,8 @@ tagged; this file records changes on the main branch. The ABI crate keeps its ow
   of a package installed below its floor, with a `Rule::ExecGrant` record. The
   `Packages` interface is at level 2
   ([Documentation/services.md](Documentation/services.md)).
+  Installing a package on a device is not available in this
+  release: it needs a package volume, which the images do not carry.
 - The compositor (Kconfig `COMPOSITOR`, `COMPSRV.ELF`, the `Compositor`
   interface): the sole holder of the kernel's `Display` interface. Clients attach
   windows (a memory object with a damage ring in its first page; the attach lends
@@ -315,6 +331,8 @@ tagged; this file records changes on the main branch. The ABI crate keeps its ow
   ([Documentation/services.md](Documentation/services.md)). The installer
   verifies it exactly as a package on the disk. The kernel's own boot-time
   TFTP smoke is gone: the client now runs in `pkgd`, in ring 3.
+  Installing a package on a device is not available in this
+  release: it needs a package volume, which the images do not carry.
 - Kernel image randomization on aarch64, riscv64 and x86_64 (Kconfig `KASLR`
   n/probe/require; [Documentation/security.md](Documentation/security.md)),
   with allocator hardening (`SLAB_HARDENED`, `ALLOC_RANDOM`), set-once hooks in

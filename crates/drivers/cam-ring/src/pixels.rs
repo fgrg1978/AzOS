@@ -2,9 +2,10 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
 /// Luma of a `w` x `h` YUY2 frame into `dst`, decimated by the smallest step that fits `max_w` x `max_h`.
-/// `None` if the frame is not `w * h` pixels or `dst` is short. Chroma is dropped, not converted: perception and the link are grayscale.
+/// `None` if the frame is not `w * h` pixels, its size overflows `usize`, or `dst` is short. Chroma is dropped, not converted: perception and the link are grayscale.
 pub fn yuyv_luma(yuyv: &[u8], w: usize, h: usize, dst: &mut [u8], max_w: usize, max_h: usize) -> Option<(usize, usize)> {
-    if w == 0 || h == 0 || max_w == 0 || max_h == 0 || yuyv.len() < 2 * w * h {
+    let bytes = w.checked_mul(h)?.checked_mul(2)?;
+    if w == 0 || h == 0 || max_w == 0 || max_h == 0 || yuyv.len() < bytes {
         return None;
     }
     let step = w.div_ceil(max_w).max(h.div_ceil(max_h));

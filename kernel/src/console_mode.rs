@@ -6,11 +6,12 @@
 //! Input is `CONSOLE_RX`, claimed once. The user shell claims it on its first `LOG_CONSOLE_WAIT`, recovery here before its first `readline`. A second claim is refused, so the two never both read.
 //! The kernel shell tries at once in safe mode, with `CONSOLE_PROGRAM_NONE`, when the topology does not start the program, or when the volume does not carry it. The program is `CONSOLE_PROGRAM` (`SH.ELF` by default), or `init=` with secure boot off.
 //! It tries again after an exit [`restart_expected`] does not restart (`restart = no`, or `on-failure` and exit 0), and when input is not taken within `SH_START_TIMEOUT_S` of boot or of the last death. The manager's budget is its own. The kernel only waits.
+//! A program that cannot be read is a required one that is missing: no recovery console, a record, and the boot is not confirmed.
 //! `CONSOLE_LOCKDOWN`, or `RECOVERY_CONSOLE=n`, does not create the kernel shell (`kernel_main`).
 
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use azos_console::console_rx::{Claim, RX_OWNER_KERNEL, RX_OWNER_NONE};
+use azos_console::console_rx::{recovery_may_take, Claim, ConsoleImage, RX_OWNER_KERNEL, RX_OWNER_NONE};
 use azos_records::kprintln;
 use azos_time::{now, TIMER_FREQ};
 use azos_console::uart::CONSOLE_RX;
@@ -21,6 +22,23 @@ const RESTARTING: u8 = 2;
 const RECOVERY: u8 = 3;
 
 static MODE: AtomicU8 = AtomicU8::new(PENDING);
+
+/// The console program could not be read, and none has run since.
+static UNREADABLE: AtomicBool = AtomicBool::new(false);
+
+/// `row`'s image cannot be read: put it on record, the console program's once.
+pub(crate) fn note_unreadable(row: &[u8]) {
+    if console_path().is_some_and(|c| c.name() == row) && UNREADABLE.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    crate::boot::refuse_unreadable(row);
+}
+
+/// A boot whose console program cannot be read is not confirmed, whatever its row says.
+#[cfg(feature = "boot-slots")]
+pub(crate) fn boot_hold() -> Option<azos_ota::BootHold<'static>> {
+    UNREADABLE.load(Ordering::Acquire).then_some(azos_ota::BootHold { component: "console program", why: "cannot be read" })
+}
 
 /// When the component manager last started the console program, in timebase ticks. 0 means not yet.
 /// The start timeout runs from here as well as from boot, so a slow boot does not hand the console over while the image is still loading.
@@ -38,7 +56,7 @@ pub(crate) fn note_spawn_ex(image: &[u8], tid: u32) {
 
 /// `Some(args)` when the component manager starts the console program. It gets the console the kernel loader gave it before the manager existed: argv and descriptors 0-2 for a Linux program, input claimed and lent, and the same startup block for a native one with arguments.
 /// `args` is `CONSOLE_ARGS`, or the image name alone when that is empty. `None` for any other spawn.
-/// Gate canary `console-spawn-canary`: the console program is started as any other row, with no argv and no console (the BusyBox-console rows fail).
+/// Gate canary `console-spawn-canary`: the console program is started as any other row, with no argv and no console (the row that waits for its console fails).
 pub(crate) fn console_start(image: &[u8], caller: u32) -> Option<&'static [u8]> {
     if cfg!(feature = "console-spawn-canary") || !is_console_path(image) {
         return None;
@@ -162,14 +180,35 @@ fn console_row_starts(c: &ConsolePath) -> bool {
     })
 }
 
-fn console_on_volume(c: &ConsolePath) -> bool {
+/// What the volume's directory says of the console program.
+fn listed_image(c: &ConsolePath) -> ConsoleImage {
+    match crate::boot::on_volume(c.path()) {
+        Ok(true) => ConsoleImage::Present,
+        Ok(false) => ConsoleImage::Absent,
+        Err(_) => ConsoleImage::Unreadable,
+    }
+}
+
+/// Read the image to its end. Only for a program that did not come up: a sector that fails keeps it from starting too.
+fn read_image(c: &ConsolePath) -> ConsoleImage {
+    let listed = listed_image(c);
+    if listed != ConsoleImage::Present {
+        return listed;
+    }
     let mut fds = azos_fs::ScratchFds::new();
     let fd = azos_fs::vfs_open(&mut fds, c.path(), azos_fs::O_RDONLY);
     if fd < 0 {
-        return false;
+        return ConsoleImage::Unreadable;
     }
+    let mut buf = [0u8; 512];
+    let end = loop {
+        let n = azos_fs::vfs_read(&mut fds, fd, buf.as_mut_ptr(), buf.len());
+        if n <= 0 {
+            break n;
+        }
+    };
     azos_fs::vfs_close(&mut fds, fd);
-    true
+    if end < 0 { ConsoleImage::Unreadable } else { ConsoleImage::Present }
 }
 
 /// Why the kernel shell takes the console at boot, or `None` when the user shell is expected. The flag means the console program is to blame.
@@ -177,14 +216,16 @@ fn recovery_reason_at_boot() -> Option<(bool, &'static str)> {
     let Some(c) = console_path() else {
         return Some((false, "no console program (CONSOLE_PROGRAM_NONE)"));
     };
-    if azos_actuation::estop::safe_mode_active() {
+    if !crate::boot::safe_set::admits_row(c.name()) {
         Some((false, "safe mode"))
     } else if !console_row_starts(&c) {
         Some((true, "the topology does not start it"))
-    } else if !console_on_volume(&c) {
-        Some((true, "it is not on this volume"))
     } else {
-        None
+        let image = listed_image(&c);
+        if image == ConsoleImage::Unreadable {
+            note_unreadable(c.name());
+        }
+        recovery_may_take(image, false).then_some((true, "it is not on this volume"))
     }
 }
 
@@ -255,6 +296,7 @@ pub(crate) fn wait_for_recovery() {
                 azos_records::kwarn!("[CONSOLE] recovery console: {}", why);
             }
         }
+        None if UNREADABLE.load(Ordering::Acquire) => {}
         None => kprintln!("[CONSOLE] user shell pending (recovery console after {} s without it)",
                           azos_limits::SH_START_TIMEOUT_S),
     }
@@ -273,10 +315,17 @@ pub(crate) fn wait_for_recovery() {
         if owner != RX_OWNER_NONE && owner != RX_OWNER_KERNEL {
             if mode != USER_UP {
                 MODE.store(USER_UP, Ordering::Release);
+                UNREADABLE.store(false, Ordering::Release);
                 kprintln!("[CONSOLE] user shell tid={} has the console", owner);
             }
             since = now();
         } else if mode != RECOVERY && now().saturating_sub(since) > timeout {
+            if let Some(c) = console_path().filter(|c| !recovery_may_take(read_image(c), true)) {
+                note_unreadable(c.name());
+                // Asked again after another timeout.
+                since = now();
+                continue;
+            }
             MODE.store(RECOVERY, Ordering::Release);
             gave_up(format_args!("it did not take the console within {} s", azos_limits::SH_START_TIMEOUT_S));
             continue;

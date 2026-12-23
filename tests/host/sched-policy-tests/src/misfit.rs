@@ -5,7 +5,13 @@
 #[path = "../../../../crates/core/sched/src/misfit_rule.rs"]
 mod subject;
 
-use subject::*;
+use subject::{advance, after_switch, tick_yields};
+
+type Set = azos_percpu::CpuSet<2, 128>;
+
+fn eligible(cpu: usize, online: usize, isolated: u64, rt: u64, reserve_running: bool) -> Option<u64> {
+    subject::eligible(cpu, online, Set::from_low(isolated), Set::from_low(rt), reserve_running).map(|m| m.low_word())
+}
 
 const WINDOW: u32 = 4;
 const HOG: usize = 5;
@@ -108,7 +114,7 @@ fn band_cpu_not_target() {
 }
 
 #[test]
-fn held_reservations_veto_the_source() {
+fn running_reservation_vetoes_source() {
     assert_eq!(eligible(2, 4, 0, 0, true), None);
 }
 
@@ -157,6 +163,14 @@ fn fairq_uses_misfit_rule() {
     assert!(body("pub(super) unsafe fn misfit_take(").contains("misfit_rule::after_switch("));
     let look = body("unsafe fn misfit_look(");
     assert!(look.contains("misfit_rule::eligible("));
-    assert!(look.contains("rt::active(cpu)"), "the source is vetoed by held reservations");
+    assert!(look.contains("rt::busy(cpu)"), "the source is vetoed only by a reservation that runs or is charged");
+    assert!(!look.contains("rt::active(cpu)"), "a held, idle reservation vetoes the source: it costs capacity, not the CPU");
     assert!(!look.contains("rt_cpu(cpu)"), "the source is vetoed by a ready band task");
+}
+
+#[test]
+fn misfit_goes_past_a_word() {
+    let m = subject::eligible(64, 128, Set::of(127), Set::of(100), false).unwrap();
+    assert!(m.test(64) && m.test(126) && !m.test(127) && !m.test(100));
+    assert_eq!(subject::eligible(64, 128, Set::of(64), Set::EMPTY, false), None);
 }

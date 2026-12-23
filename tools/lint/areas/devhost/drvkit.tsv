@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # drvkit: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
-# api_level 1
+# api_level 2
 az::class::const BEFORE_DEVHOST	const BEFORE_DEVHOST: u8 = 2
 az::class::const NORMAL	const NORMAL: u8 = 0
 az::class::const RT	const RT: u8 = 1
@@ -52,7 +52,7 @@ az::place::const STATIC	const STATIC: u8 = 1 <<0
 az::struct Grant	#[repr(C)] struct Grant
 az::struct Note	struct Note @opaque
 az::struct Symbol	struct Symbol
-crate::const API_LEVEL	const API_LEVEL: u16 = 1
+crate::const API_LEVEL	const API_LEVEL: u16 = 2
 crate::enum Width	enum Width
 crate::enum Width/W16	
 crate::enum Width/W32	
@@ -156,7 +156,7 @@ ring3::enum Event/Other
 ring3::field Bound.bus	u64
 ring3::field Bound.coherent	bool
 ring3::field Bound.cpu	*mut u8
-ring3::field Bound.handle	u32
+ring3::field Bound.handle	usize
 ring3::field Bound.len	usize
 ring3::fn PortIrq::new	const fn new(sys: S) -> Self
 ring3::fn Ring3Dma::new	const fn new(sys: S) -> Self
@@ -170,7 +170,7 @@ ring3::struct Ring3Dma	struct Ring3Dma<S: DmaSys> @opaque
 ring3::trait DmaSys	trait DmaSys
 ring3::trait DmaSys/fn bind	fn bind(&self, pages: usize, dir: Direction) -> Result<Bound, DmaError> @req
 ring3::trait DmaSys/fn page	fn page(&self) -> usize @req
-ring3::trait DmaSys/fn unbind	fn unbind(&self, handle: u32) -> Result<(), DmaError> @req
+ring3::trait DmaSys/fn unbind	fn unbind(&self, handle: usize) -> Result<(), DmaError> @req
 ring3::trait IrqSys	trait IrqSys
 ring3::trait IrqSys/fn ack	fn ack(&self) -> Result<Ack, ()> @req
 ring3::trait IrqSys/fn next	fn next(&self, deadline_ns: u64) -> Option<Event> @req

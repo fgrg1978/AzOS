@@ -25,20 +25,52 @@ const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow che
 #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64")))]
 compile_error!("lxrt: riscv64, aarch64 or x86_64 only (the ISAs that host the Linux personality)");
 
+use azos_abi::error::Status;
 use azos_abi::foreign::{ForeignFrame, REG_SP};
 use azos_libsys as sys;
 use azos_linux_abi::at;
 use azos_abi::ushell::{StartupBlock, STARTUP_BLOCK_SIZE};
-use azos_linux_rt::{Native, NativeIds, NativeMem, PipeReady, Runtime, Startup, NAME_BYTES};
+use azos_linux_rt::{Native, NativeIds, NativeMem, PipeReady, Runtime, Startup};
 
 struct Sys;
+
+use azos_abi::cap::{targets::Dir, CapPerms, CapRef};
+type DirRef = CapRef<'static, Dir>;
+
+// Absolute display name of the inherited cwd, and the authority for names beneath it.
+static INHERITED_DIR: sys::Lock<Option<(DirRef, [u8; azos_linux_rt::CWD_MAX], usize)>> = sys::Lock::new(None);
+
+fn path_dir(path: &[u8]) -> Result<(DirRef, &[u8]), i64> {
+    if let Some((dir, name, len)) = *INHERITED_DIR.lock() {
+        if let Some(rest) = path.strip_prefix(&name[..len]) {
+            if rest == b"\0" { return Ok((dir, b".\0")); }
+            if let Some(relative) = rest.strip_prefix(b"/") { return Ok((dir, relative)); }
+        }
+    }
+    sys::fs::beneath_root(path).map_err(|e| e.word() as i64)
+}
+
+fn private_buffer(len: usize, use_buf: &mut dyn FnMut(&mut [u8]) -> i64) -> Result<i64, ()> {
+    let mut local = [0; 512];
+    if len <= local.len() { return Ok(use_buf(&mut local[..len])); }
+    let at = sys::mem::map_anon(len, sys::Prot::READ_WRITE).map_err(|_| ())?;
+    // SAFETY: this new private mapping covers len writable bytes for the closure's lifetime.
+    let result = use_buf(unsafe { core::slice::from_raw_parts_mut(at.as_ptr(), len) });
+    let _ = sys::mem::unmap_anon(at, len);
+    Ok(result)
+}
+
+/// The pipe end a descriptor's word names.
+fn pipe_end(h: u32) -> Option<sys::pipe::PipeEnd> {
+    sys::pipe::PipeEnd::from_word(h as azos_abi::cap::HandleWord)
+}
 
 /// `wait4`'s words: the child's id, `TimedOut` while it runs, another negative status when it can never answer.
 /// A pid is this personality's name: `tid` 0 is any child, another is waited on through its Domain handle ([`child_domain`]).
 fn domain_wait(tid: u32, code: &mut i32, timeout_ns: u64) -> isize {
     use azos_abi::invoke::{DOMAIN_SELF, DOMAIN_WAIT};
     let (handle, kept) = if tid == 0 {
-        (DOMAIN_SELF.as_raw(), true)
+        (DOMAIN_SELF.to_word(), true)
     } else {
         match child_domain(tid) {
             Ok(h) => h,
@@ -47,7 +79,7 @@ fn domain_wait(tid: u32, code: &mut i32, timeout_ns: u64) -> isize {
     };
     let (r, rep) = sys::invoke(handle, DOMAIN_WAIT, [timeout_ns, 0, 0, 0]);
     if !kept {
-        let _ = sys::close_typed(handle);
+        let _ = sys::caps::close(handle);
     }
     if r > 0 {
         *code = rep[0] as u32 as i32;
@@ -57,15 +89,15 @@ fn domain_wait(tid: u32, code: &mut i32, timeout_ns: u64) -> isize {
 
 /// Domain handle of `tid`: the one its spawn gave, else the kernel's for a fork (also once that child has ended and waits to be reaped), kept for the next call.
 /// `false` when the table is full: the caller uses it once and closes it.
-fn child_domain(tid: u32) -> Result<(u32, bool), isize> {
+fn child_domain(tid: u32) -> Result<(azos_abi::cap::HandleWord, bool), isize> {
     if let Some(h) = CHILDREN.lock().iter().find(|c| c.0 == tid).map(|c| c.1) {
         return Ok((h, true));
     }
-    let h = sys::domain_child_cap(tid);
+    let h = azos_lx_sys::domain_child_cap(tid);
     if h < 0 {
         return Err(h);
     }
-    Ok((h as u32, hold_child(tid, h as u32)))
+    Ok((h as azos_abi::cap::HandleWord, hold_child(tid, h as azos_abi::cap::HandleWord)))
 }
 
 impl NativeMem for Sys {
@@ -107,7 +139,7 @@ fn io_word(r: Result<usize, sys::call_error::IoError>) -> i64 {
 
 impl Native for Sys {
     fn getpid(&self) -> i64 {
-        sys::domain::self_id().map_or_else(|e| -(e.code() as i64), |t| t.raw() as i64)
+        azos_lx_sys::foreign_getpid()
     }
     fn now_ns(&self) -> u64 {
         sys::vdso_now_ns()
@@ -117,56 +149,56 @@ impl Native for Sys {
     }
     fn console_write(&self, buf: &[u8]) -> i64 {
         // The console itself, or whatever the spawner lent as `Out`.
-        sys::console_write(sys::STDOUT, buf) as i64
+        sys::call_error::word_of(sys::console_write(sys::STDOUT, buf)) as i64
     }
     fn file_open(&self, path: &[u8], flags: sys::OpenFlags) -> i64 {
         // The runtime's POSIX paths resolve against the task's root `Cap<Dir>`.
-        match sys::fs::open_root(path, flags) {
-            Ok(f) => f.into_raw() as i64,
+        let (dir, name) = match path_dir(path) { Ok(d) => d, Err(e) => return e };
+        match sys::fs::open_at(dir, name, flags) {
+            Ok(f) => azos_abi::cap::CapHandle::from_wire(f.into_raw() as u64).expect("minted handle").to_ret(),
             Err(e) => e.word() as i64,
         }
     }
     fn handle_read(&self, h: u32, buf: &mut [u8]) -> i64 {
-        sys::posix::file_read_typed(h, buf) as i64
+        azos_posix_compat::file_read_typed(h as azos_abi::cap::HandleWord, buf) as i64
     }
     fn handle_write(&self, h: u32, buf: &[u8]) -> i64 {
-        sys::posix::file_write_typed(h, buf) as i64
+        azos_posix_compat::file_write_typed(h as azos_abi::cap::HandleWord, buf) as i64
     }
     fn handle_close(&self, h: u32) -> i64 {
-        sys::close_typed(h) as i64
+        azos_posix_compat::close_typed(h as azos_abi::cap::HandleWord) as i64
     }
     // Pipes are byte rings in shared regions; an end is a token, which `handle_close` already routes.
     fn pipe(&self, ends: &mut [u32; 2]) -> i64 {
         match sys::pipe::create() {
             Ok(t) => {
-                *ends = t;
+                *ends = t.map(|end| end.token());
                 0
             }
             Err(e) => -(e.code() as i64),
         }
     }
     fn pipe_read(&self, h: u32, buf: &mut [u8], nonblock: bool) -> i64 {
-        io_word(if nonblock { sys::pipe::try_read(h, buf) } else { sys::pipe::read(h, buf) })
+        let Some(end) = pipe_end(h) else { return Status::BadHandle.to_syscall_ret() };
+        io_word(if nonblock { sys::pipe::try_read(end, buf) } else { sys::pipe::read(end, buf) })
     }
     fn pipe_write(&self, h: u32, buf: &[u8], nonblock: bool) -> i64 {
-        io_word(if nonblock { sys::pipe::try_write(h, buf) } else { sys::pipe::write(h, buf) })
+        let Some(end) = pipe_end(h) else { return Status::BadHandle.to_syscall_ret() };
+        io_word(if nonblock { sys::pipe::try_write(end, buf) } else { sys::pipe::write(end, buf) })
     }
     fn handle_is_pipe(&self, h: u32) -> bool {
-        sys::pipe::is_token(h)
+        pipe_end(h).is_some()
     }
     fn pipe_ready(&self, h: u32) -> Option<PipeReady> {
-        sys::pipe::ready(h).map(|r| PipeReady { write_end: r.end == sys::pipe::End::Write, ready: r.ready, hup: r.hup })
+        sys::pipe::ready(pipe_end(h)?).map(|r| PipeReady { write_end: r.end == sys::pipe::End::Write, ready: r.ready, hup: r.hup })
     }
     fn stat(&self, path: &[u8]) -> Result<sys::Stat, i64> {
-        let (root, name) = sys::posix::beneath_root(path).map_err(|e| e.to_syscall_ret())?;
-        sys::posix::stat_at(root, name).map_err(|e| e.to_syscall_ret())
+        let (root, name) = path_dir(path)?;
+        azos_posix_compat::stat_at(root.raw(), name).map_err(|e| e.to_syscall_ret())
     }
-    fn readdir(&self, dir: &[u8], idx: u32, name: &mut [u8; NAME_BYTES]) -> Result<Option<(u32, bool)>, i64> {
-        let (root, dir) = sys::posix::beneath_root(dir).map_err(|e| e.to_syscall_ret())?;
-        match sys::posix::readdir_at(root, dir, idx, name) {
-            Ok(e) => Ok(e.map(|e| (e.size, e.is_dir))),
-            Err(e) => Err(e.to_syscall_ret()),
-        }
+    fn read_dir(&self, dir: &[u8], cookie: u64, buf: &mut [u8]) -> Result<usize, i64> {
+        let (root, dir) = path_dir(dir)?;
+        sys::fs::read_dir(root, dir, cookie, buf).map(|r| r.used).map_err(|e| e.word() as i64)
     }
     fn page_size(&self) -> u64 {
         sys::PAGE_SIZE as u64
@@ -193,7 +225,7 @@ impl Native for Sys {
     }
     // The child holds every pipe end the parent does and shares the regions (fork of a `Cap<Shm>` counts the child's ends in that step).
     fn fork(&self) -> i64 {
-        sys::foreign_fork() as i64
+        azos_lx_sys::foreign_fork() as i64
     }
     fn waitpid(&self, tid: u32, code: &mut i32) -> i64 {
         let r = domain_wait(tid, code, 0);
@@ -215,32 +247,33 @@ impl Native for Sys {
         sys::exit(code)
     }
     fn handle_seek(&self, h: u32, offset: i64, whence: u32) -> i64 {
-        sys::posix::file_seek_typed(h, offset, u64::from(whence)) as i64
+        azos_posix_compat::file_seek_typed(h as azos_abi::cap::HandleWord, offset, u64::from(whence)) as i64
     }
     fn mprotect(&self, addr: u64, len: u64, prot: sys::Prot) -> i64 {
-        sys::mprotect(addr, len, prot) as i64
+        sys::invoke(sys::invoke_abi::DOMAIN_SELF.to_word(), sys::invoke_abi::DOMAIN_MPROTECT, [addr, len, prot.bits(), 0]).0 as i64
     }
     fn futex_wait(&self, addr: u64, expected: u32, timeout_ns: u64) -> i64 {
-        sys::futex_wait_addr(addr as usize, expected, timeout_ns) as i64
+        sys::call_error::word_of(sys::futex::wait(addr as usize, expected, timeout_ns)) as i64
     }
     fn futex_wake(&self, addr: u64, n: u32) -> i64 {
-        sys::futex_wake_addr(addr as usize, n) as i64
+        sys::call_error::word_of(sys::futex::wake(addr as usize, n)) as i64
     }
     fn futex_lock_pi(&self, addr: u64, timeout_ns: u64, try_only: bool) -> i64 {
-        status_word(sys::futex_lock_pi_foreign_addr(addr as usize, timeout_ns, try_only))
+        status_word(azos_lx_sys::futex_lock_pi_foreign_addr(addr as usize, timeout_ns, try_only))
     }
     fn futex_unlock_pi(&self, addr: u64) -> i64 {
-        status_word(sys::futex_unlock_pi_foreign_addr(addr as usize))
+        status_word(azos_lx_sys::futex_unlock_pi_foreign_addr(addr as usize))
     }
     fn pi_name(&self, name: u32) -> i64 {
-        status_word(sys::futex_pi_name(name))
+        status_word(azos_lx_sys::futex_pi_name(name))
     }
     fn alert(&self, tid: u32, how: u64, reason: azos_abi::ushell::StopReason) -> i64 {
         match child_domain(tid) {
             Ok((handle, kept)) => {
-                let r = sys::domain_stop(handle, how, reason, 0) as i64;
+                let how = sys::domain::Stop::new(how == sys::KILL_FORCE, reason);
+                let r = sys::call_error::word_of(sys::domain::stop(handle, how)) as i64;
                 if !kept {
-                    let _ = sys::close_typed(handle);
+                    let _ = sys::caps::close(handle);
                 }
                 r
             }
@@ -260,7 +293,7 @@ impl Native for Sys {
         // SAFETY: the new thread's stack, which nothing runs on yet.
         unsafe { core::ptr::write(at as *mut ThreadStart, ThreadStart { frame: *start, tid, settid }) };
         match sys::thread::create_with_tls(lxrt_thread_start, at as usize, at, clear_tid as *mut u32, tls) {
-            Ok(t) => i64::from(t.into_raw()),
+            Ok(t) => azos_abi::cap::CapHandle::from_wire(t.into_raw() as u64).expect("minted handle").to_ret(),
             Err(e) => -i64::from(e.code()),
         }
     }
@@ -268,7 +301,7 @@ impl Native for Sys {
         sys::thread_exit(code)
     }
     fn set_clear_tid(&self, addr: u64) -> i64 {
-        sys::set_clear_tid(addr) as i64
+        azos_lx_sys::foreign_set_clear_tid(addr) as i64
     }
     fn thread_pointer(&self) -> u64 {
         let tp: u64;
@@ -291,64 +324,85 @@ impl Native for Sys {
     // Pipe ends are shared (the region cap goes in the list; the kernel counts the end the role names: a read end only as `In`, a write end as any other role) and the files are moved.
     // Console fd 0 is input lent (`SPAWN_F_CONSOLE_IN`), fd 1 or 2 the console lent (`Role::Console`): the personality's numbering, undone here.
     fn spawn_image(&self, img: &azos_linux_rt::SpawnImage) -> i64 {
-        use azos_abi::ushell::{Move, Role, SpawnReq, SPAWN_F_CONSOLE_IN, SPAWN_F_DIE_WITH_PARENT, SPAWN_F_DOMAIN_CAP, SPAWN_REQ_VERSION};
-        let mut req = SpawnReq {
-            version: SPAWN_REQ_VERSION,
-            // A signal that ends this process (the pid the caller's parent knows) ends the image with it.
-            flags: SPAWN_F_DIE_WITH_PARENT | SPAWN_F_DOMAIN_CAP,
-            argv_ptr: if img.argv.is_empty() { 0 } else { img.argv.as_ptr() as u64 },
-            argv_bytes: img.argv.len() as u32,
-            argc: img.argc,
-            env_ptr: if img.env.is_empty() { 0 } else { img.env.as_ptr() as u64 },
-            env_bytes: img.env.len() as u32,
-            envc: img.envc,
-            cwd_ptr: img.cwd.as_ptr() as u64,
-            ..SpawnReq::default()
-        };
+        use azos_abi::ushell::{Move, Role, SPAWN_F_CONSOLE_IN, SPAWN_F_DIE_WITH_PARENT, SPAWN_F_DOMAIN_CAP, SPAWN_REQ_SIZE};
+        let mut moves = azos_linux_rt::ExecMoves::new();
+        let mut flags = SPAWN_F_DIE_WITH_PARENT | SPAWN_F_DOMAIN_CAP;
         let mut console = false;
         for (fd, f) in img.fds.iter().enumerate() {
-            let Some(role) = Role::from_linux_fd(fd) else { continue };
+            let Some(role) = azos_linux_abi::startup::role_of(fd) else { continue };
             let handle = match *f {
                 azos_linux_rt::ExecFd::Closed => continue,
                 azos_linux_rt::ExecFd::Console => {
                     match role {
-                        Role::In => req.flags |= SPAWN_F_CONSOLE_IN,
+                        Role::In => flags |= SPAWN_F_CONSOLE_IN,
                         _ => console = true,
                     }
                     continue;
                 }
-                azos_linux_rt::ExecFd::File(h) => h,
+                azos_linux_rt::ExecFd::File(h) => h as azos_abi::cap::HandleWord,
                 azos_linux_rt::ExecFd::Pipe(tok) => {
-                    match (sys::pipe::end_of(tok), role.reads()) {
-                        (Some(sys::pipe::End::Read), true) | (Some(sys::pipe::End::Write), false) => {}
-                        _ => return azos_abi::error::Status::Invalid.to_syscall_ret(),
-                    }
-                    match sys::pipe::region_of(tok) {
+                    let Some(end) = pipe_end(tok).filter(|end| end.writes() != role.reads()) else {
+                        return azos_abi::error::Status::Invalid.to_syscall_ret();
+                    };
+                    match sys::pipe::region_of(end) {
                         Ok((cap, _)) => cap,
                         Err(e) => return -(e.code() as i64),
                     }
                 }
             };
-            let n = req.nmoves as usize;
-            req.moves[n] = Move::handle(role, handle);
-            req.nmoves += 1;
+            let at = match *f {
+                azos_linux_rt::ExecFd::File(_) => u64::try_from(azos_posix_compat::file_seek_typed(handle, 0, 1)).unwrap_or(0),
+                _ => 0,
+            };
+            if let Err(e) = moves.push(Move::handle(role, handle as u64).starting_at(at)) { return e.to_syscall_ret(); }
         }
-        if console {
-            let n = req.nmoves as usize;
-            if n == req.moves.len() {
-                return azos_abi::error::Status::TableFull.to_syscall_ret();
-            }
-            req.moves[n] = Move::console();
-            req.nmoves += 1;
+        if console && moves.push(Move::console()).is_err() { return Status::TableFull.to_syscall_ret(); }
+        let mut minted = None;
+        let dir = azos_linux_abi::startup::cwd_move(img.cwd, |cwd| {
+            let (parent, name) = path_dir(cwd)?;
+            let info = sys::caps::info(parent).map_err(|e| e.word() as i64)?;
+            Ok(azos_linux_abi::startup::CwdDir {
+                handle: parent.raw() as u64,
+                rights: CapPerms::from_bits_truncate(info.rights).intersection(CapPerms::RW),
+                relative: if name == b".\0" { &[] } else { name },
+            })
+        }, |d| {
+            let parent = DirRef::from_raw(d.handle as usize).ok_or(Status::CapKind.to_syscall_ret())?;
+            let cap = sys::fs::subdir(parent, d.relative, d.rights).map_err(|e| e.word() as i64)?;
+            let handle = cap.raw();
+            minted = Some(cap);
+            Ok(handle as u64)
+        });
+        match dir {
+            Ok(Some(m)) => if let Err(e) = moves.push(m) { return e.to_syscall_ret(); },
+            Ok(None) => {}
+            Err(e) => return e,
         }
-        let tid = match sys::domain::launch_for(img.path) {
-            Ok(launch) => sys::spawn_ex(launch, img.path, Some(&mut req)),
-            Err(e) => e.word(),
+        let moves = moves.as_slice();
+        let Some(size) = SPAWN_REQ_SIZE.checked_add(core::mem::size_of_val(moves))
+            .and_then(|v| v.checked_add(img.argv.len())).and_then(|v| v.checked_add(img.env.len())) else {
+            return Status::Invalid.to_syscall_ret();
         };
-        if tid > 0 && req.domain_cap != 0 && !hold_child(tid as u32, req.domain_cap) {
-            let _ = sys::close_typed(req.domain_cap);
+        let launch = match sys::domain::launch_for(img.path) { Ok(l) => l, Err(e) => return e.word() as i64 };
+        let tid = private_buffer(size, &mut |buf| {
+            let Some(req) = sys::spawn::encode(buf, flags, moves, img.argv, img.env) else { return Status::Invalid.to_syscall_ret() };
+            match sys::domain::spawn(launch, img.path, Some(req)) {
+                Ok(child) => {
+                    if let Some(h) = child.task.map(sys::Cap::into_raw) {
+                        if !hold_child(child.id, h) { let _ = sys::caps::close(h); }
+                    }
+                    i64::from(child.id)
+                }
+                Err(e) => e.word() as i64,
+            }
+        }).unwrap_or_else(|_| Status::NoMemory.to_syscall_ret());
+        if tid > 0 {
+            if let Some(cap) = minted { cap.into_raw(); }
         }
-        tid as i64
+        tid
+    }
+    fn with_buffer(&self, len: usize, use_buf: &mut dyn FnMut(&mut [u8]) -> i64) -> i64 {
+        private_buffer(len, use_buf).unwrap_or(-azos_linux_abi::errno::ENOMEM)
     }
     fn resume_with_thread_pointer(&self, frame: &ForeignFrame, tp: u64) -> i64 {
         #[cfg(target_arch = "x86_64")]
@@ -403,7 +457,7 @@ mod successor {
     pub(super) fn start(frame: &ForeignFrame, tp: u64) -> i64 {
         let top = STACK.0.get() as usize + STACK_BYTES;
         // The program's thread moves to the successor, and its PI name with it.
-        let _ = sys::futex_pi_name(0);
+        let _ = azos_lx_sys::futex_pi_name(0);
         let r: i64;
         // SAFETY: SYS_THREAD_CREATE(entry, stack, arg = the frame, no
         // clear-tid word, tls); on success the loop never ends, so the
@@ -411,7 +465,7 @@ mod successor {
         // the call's clobbers changed.
         unsafe {
             // The vDSO entries return through r12: no stack is touched.
-            core::arch::asm!(
+            azos_abi::syscall_asm!(x86_64;
                 "lea r12, [rip + 4f]",
                 "jmp {create}",
                 "4:",
@@ -421,6 +475,9 @@ mod successor {
                 "mov eax, {sleep}",
                 "mov rdi, {hour}",
                 "mov esi, {rel}",
+                "xor edx, edx",
+                "xor r10d, r10d",
+                "xor r8d, r8d",
                 "lea r12, [rip + 2b]",
                 "jmp {sleep_entry}",
                 "3:",
@@ -435,12 +492,12 @@ mod successor {
                 in("rdx") frame as *const ForeignFrame as u64,
                 in("r10") 0u64,
                 in("r8") tp,
+                in("r9") 0u64,
                 out("rcx") _, out("r11") _, out("r12") _,
-                options(nostack),
             );
         }
         // No successor: the program's thread keeps its name.
-        let _ = sys::futex_pi_name(sys::domain::self_id().map_or(0, |t| t.raw()));
+        let _ = azos_lx_sys::futex_pi_name(u32::try_from(azos_lx_sys::foreign_getpid()).unwrap_or(0));
         r
     }
 
@@ -451,9 +508,9 @@ mod successor {
     /// took it never returns to user mode.
     #[unsafe(no_mangle)]
     unsafe extern "C" fn lxrt_successor(_zero: u64, _stack: u64, frame: *const ForeignFrame) -> ! {
-        let _ = sys::futex_pi_name(sys::domain::self_id().map_or(0, |t| t.raw()));
+        let _ = azos_lx_sys::futex_pi_name(u32::try_from(azos_lx_sys::foreign_getpid()).unwrap_or(0));
         // SAFETY: as above.
-        unsafe { sys::foreign_resume(frame) };
+        unsafe { azos_lx_sys::foreign_resume(frame) };
         sys::exit(121)
     }
 }
@@ -481,7 +538,7 @@ extern "C" fn lxrt_thread_start(_zero: u64, _stack: u64, start: u64) -> ! {
         }
     }
     // SAFETY: the frame is the creator's, copied.
-    unsafe { sys::foreign_resume(&st.frame) };
+    unsafe { azos_lx_sys::foreign_resume(&st.frame) };
     sys::exit(121)
 }
 
@@ -494,10 +551,10 @@ fn status_word(r: Result<(), azos_abi::error::Status>) -> i64 {
 
 /// Domain handle of each child this process spawned or forked and has not reaped, by TID: a stop (`SYS_STOP`) and a wait name a Domain.
 /// A forked child's is asked for at the first stop or wait. Fork is refused while every slot is taken, so a live child always has one.
-static CHILDREN: sys::Lock<[(u32, u32); azos_linux_rt::CHILDREN]> = sys::Lock::new([(0, 0); azos_linux_rt::CHILDREN]);
+static CHILDREN: sys::Lock<[(u32, azos_abi::cap::HandleWord); azos_linux_rt::CHILDREN]> = sys::Lock::new([(0, 0); azos_linux_rt::CHILDREN]);
 
 /// Remember the handle of child `tid`. `false` when the table is full: the handle stays the caller's.
-fn hold_child(tid: u32, handle: u32) -> bool {
+fn hold_child(tid: u32, handle: azos_abi::cap::HandleWord) -> bool {
     match CHILDREN.lock().iter_mut().find(|c| c.0 == 0) {
         Some(slot) => {
             *slot = (tid, handle);
@@ -514,7 +571,7 @@ fn forget_child(tid: u32) {
         let handle = slot.1;
         *slot = (0, 0);
         drop(t);
-        let _ = sys::close_typed(handle);
+        let _ = sys::caps::close(handle);
     }
 }
 
@@ -597,6 +654,8 @@ unsafe extern "C" {
 /// address of the spawn request's startup block, or 0.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn lxrt_start(sp: *const u64, startup: u64) -> ! {
+    // The runtime is entered at `_start`, not through libsys's entry.
+    sys::adopt_vdso(startup as usize);
     // SAFETY: the kernel laid the stack out; argc, argv, envp and the
     // auxiliary vector are walked up to their terminators.
     let (entry, execfn) = unsafe {
@@ -633,35 +692,38 @@ unsafe extern "C" fn lxrt_start(sp: *const u64, startup: u64) -> ! {
         }
     }
     // The spawn request's descriptors and working directory. A block this ABI did not write is the kernel's bug, not a reason to run the program on descriptors it did not ask for.
-    let block = if startup == 0 {
+    let mut entries = [azos_abi::ushell::RoleEntry::EMPTY; azos_abi::ushell::STARTUP_ROLES];
+    const REFUSED: i32 = azos_abi::exit_note::EXIT_STARTUP_REFUSED as i32;
+    let given = if startup == 0 {
         None
     } else {
-        // SAFETY: the kernel wrote the block (and the strings it points at)
-        // on this stack before the first instruction.
-        let b = unsafe { StartupBlock::from_bytes(core::slice::from_raw_parts(startup as *const u8, STARTUP_BLOCK_SIZE)) };
-        match b {
-            Some(b) if b.validate() => Some(b),
-            _ => sys::exit(122),
+        // SAFETY: the kernel mapped the startup region there; `len` is its fixed prefix, then the length the prefix declares.
+        let first = |len: usize| unsafe { core::slice::from_raw_parts(startup as *const u8, len) };
+        let Some(len) = StartupBlock::region_len(first(STARTUP_BLOCK_SIZE), startup) else { sys::exit(REFUSED) };
+        let region = first(len);
+        let Some(b) = StartupBlock::read(region, startup, &mut entries) else { sys::exit(REFUSED) };
+        let Some(cwd) = StartupBlock::tail(region, startup, b.pers, b.pers_bytes as usize) else { sys::exit(REFUSED) };
+        let roles = &mut entries[..b.nroles as usize];
+        if let Some(r) = azos_abi::ushell::role_entry(roles, azos_abi::ushell::Role::Dir) {
+            let Some(dir) = DirRef::from_raw(r.handle as usize) else { sys::exit(122) };
+            let mut name = [0; azos_linux_rt::CWD_MAX];
+            if cwd.len() > name.len() || !cwd.starts_with(b"/") { sys::exit(122); }
+            name[..cwd.len()].copy_from_slice(cwd);
+            *INHERITED_DIR.lock() = Some((dir, name, cwd.len()));
         }
+        azos_posix_compat::adopt_startup(roles);
+        Some(Startup { roles, flags: b.flags, cwd })
     };
-    // SAFETY: `cwd` names `cwd_bytes` bytes beside the block.
-    let cwd = match &block {
-        Some(b) if b.cwd != 0 => unsafe { core::slice::from_raw_parts(b.cwd as *const u8, b.cwd_bytes as usize) },
-        _ => &[][..],
-    };
-    // A pipe end the spawn shared arrives as a region: map it as the end its role names.
-    let mut roles = block.as_ref().map_or([azos_abi::ushell::RoleEntry::default(); azos_abi::ushell::STARTUP_ROLES], |b| b.roles);
-    sys::pipe::adopt_startup(&mut roles);
-    let given = block.as_ref().map(|b| Startup { roles: &roles, flags: b.flags, cwd });
-    RT.init(&name[..n], given.as_ref(), sp as u64);
-    if sys::foreign_entry(lxrt_trap_entry as *const () as usize as u64) != 0 {
+    // First: the process id is served only to a thread that hosts a foreign program.
+    if azos_lx_sys::foreign_entry(lxrt_trap_entry as *const () as usize as u64) != 0 {
         sys::exit(126);
     }
+    RT.init(&name[..n], given.as_ref(), sp as u64);
     let mut frame = ForeignFrame::ZERO;
     frame.pc = entry;
     frame.gpr[REG_SP] = sp as u64;
     // SAFETY: `frame` is the state a Linux process starts in.
-    unsafe { sys::foreign_resume(&frame) };
+    unsafe { azos_lx_sys::foreign_resume(&frame) };
     sys::exit(125)
 }
 
@@ -679,7 +741,7 @@ unsafe extern "C" fn lxrt_trap(frame: *mut ForeignFrame) -> ! {
     #[cfg(not(target_arch = "x86_64"))]
     RT.dispatch(f);
     // SAFETY: the frame, with the result in it.
-    unsafe { sys::foreign_resume(frame) };
+    unsafe { azos_lx_sys::foreign_resume(frame) };
     sys::exit(124)
 }
 

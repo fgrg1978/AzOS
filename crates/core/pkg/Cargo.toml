@@ -33,6 +33,18 @@ pkg-receive-canary = []
 # Skips the auditor certification: a row takes the auditor role under a signer
 # whose ceiling does not certify auditors.
 pkg-auditor-ceiling-canary = []
+# Skips the filler check: any signer's image takes the name of a deferred row.
+pkg-filler-canary = []
+# An image may name the row of any image, of this package or not: the row a set shares is no longer the package's own.
+pkg-row-any-image-canary = []
+# A long image name is read at every format minor (`src/meta.rs`).
+pkg-long-name-any-minor-canary = []
+# Admits a package whose version is below the floor the device remembers for it.
+pkg-manifest-floor-canary = []
+# Holds only the appended rows to the signer's ceilings: a row a package fills in keeps what its slot allows.
+pkg-fill-ceiling-canary = []
+# Host canary: a package's row may hold back the boot confirmation (`required = true`).
+pkg-required-row-canary = []
 # Skips the epoch floor: a package signed against a security epoch below the
 # device's confirmed floor is still admitted.
 pkg-epoch-canary = []

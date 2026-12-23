@@ -39,6 +39,16 @@ impl SyscallOut {
     }
 }
 
+impl SyscallOut {
+    /// The answer of a register-form call: `words` in `a1`..`a4`, and the 0 its `a0` takes. The status has a register
+    /// of its own, so no word a server sends reads as a refusal of the kernel's.
+    #[inline(always)]
+    pub fn answer(&mut self, words: [u64; 4]) -> i64 {
+        self.set_no_cap([words[0], words[1], words[2], words[3], 0]);
+        0
+    }
+}
+
 impl Default for SyscallOut {
     fn default() -> Self { Self::new() }
 }

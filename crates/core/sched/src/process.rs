@@ -1,153 +1,48 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// Process management: ELF loader, exec, SRET to U-mode.
-// Phase 7 — enables kernel to launch RISC-V 64-bit ELF user programs.
 
 use azos_arch::{ArchPlatform, ARCH};
 use azos_arch::PAGE_SIZE;
 use azos_arch_api::{MemType, PagePerms};
 
-/// O3.2 (PAN/SUM): one name for the RAII "I am about to
-/// touch user-tagged memory on purpose" guard on either ISA —
-/// `arch-aarch64::sysregs::UserAccess` (`msr PAN, #0/#1`) or
-/// `arch-riscv64::cpu::UserAccess` (`csrs`/`csrc sstatus.SUM`). Construct
-/// it immediately before, and let it drop immediately after, the ONE
-/// access that legitimately reaches user-tagged memory in each of this
-/// module's copy_* routines — see [`copy_from_user`]'s own doc for why
-/// today's access (`phys_to_virt`) does not actually NEED it, and why the
-/// guard is placed here anyway.
-
-// The address-space-activation value this crate's `satp`/`task_satp` fields
-// carry is the ISA's user-root word with its ASID
-// (`crate::asid::new_root_word`, `ArchPlatform::user_root_word`): riscv64 a
-// Sv39 `satp` word, aarch64 `TTBR0_EL1` (ASID | table PA, `0` meaning "keep
-// the kernel's own table"), x86_64 CR3 (PML4 | PCID).
-use azos_mm::{pmm, vmm, vdso};
-
-// ── User-space memory layout ──────────────────────────────────────────────────
+use azos_mm::{aspace, pmm, vmm, vdso};
 
 use azos_limits::USER_STACK_SIZE_BYTES as USER_STACK_SIZE;
 use azos_limits::USER_STACK_MAX_BYTES as USER_STACK_MAX;
 use azos_drv_base::platform::hw::RAM_BASE;
 
-// Kconfig allows any KiB value in 4..=1024. A size that is not a whole number
-// of pages makes `USER_STACK_TOP - USER_STACK_SIZE` unaligned, `vmm::map`
-// answers `NotAligned` for the first stack page, and every exec fails at run
-// time. Refuse the build instead. The ceiling is the same, and the default
-// must fit under it.
 const _: () = assert!(USER_STACK_SIZE % PAGE_SIZE == 0, "USER_STACK_SIZE_KB must be a multiple of 4");
 const _: () = assert!(USER_STACK_MAX % PAGE_SIZE == 0, "USER_STACK_MAX_KB must be a multiple of 4");
 const _: () = assert!(USER_STACK_SIZE <= USER_STACK_MAX, "USER_STACK_SIZE_KB must not exceed USER_STACK_MAX_KB");
 
-/// Top of user virtual stack, and the ceiling of the *entire* user address
-/// space (mirrored as `USER_VA_TOP` in `crates/core/syscall/src/handlers.rs` via
-/// `azos_sched::process::USER_STACK_TOP` — one definition now, not two
-/// hand-kept-in-sync literals; see that file's former comment on the
-/// duplication this replaces).
-///
-/// Derived from the platform's own [`RAM_BASE`], not hardcoded to `0x8000_0000`.
-/// Why the derivation must exist at all: `vmm::init` identity-maps physical
-/// RAM starting at `RAM_BASE` with 2 MiB megapages, so every VA at or above
-/// `RAM_BASE` is a kernel-owned megapage the moment the board has enough RAM
-/// to reach it. `USER_STACK_TOP` used to be the literal `0x8000_0000`, which
-/// is exactly QEMU's `RAM_BASE` — the two have always had to be the same
-/// number, they were just never written as the same *expression*. On the VF2
-/// (`RAM_BASE = 0x4000_0000`), the literal put the user stack and the whole
-/// locked rows' region (`LOCKED_ARENA_VA = 0x6000_0000`) *inside* VPN[2]=1, which
-/// is entirely kernel RAM there on any board with >=1 GiB installed (VF2
-/// ships with 2/4/8 GiB) — so `vmm::kernel_entry_collision` refused every
-/// `exec`, unconditionally, on real VF2 hardware. Deriving from `RAM_BASE`
-/// reproduces today's QEMU value exactly (no behaviour change there) and
-/// gives VF2 a ceiling that sits below its own RAM instead of inside it.
-///
-/// K1 (`RAM_BASE == 0`) cannot be solved by any value of this constant: RAM
-/// starting at VA 0 means the kernel's identity map already owns everything
-/// from 0 upward, so there is no positive ceiling that keeps the user AS out
-/// of kernel RAM — the image itself (linked at `0x1_0000`) is already inside
-/// it. That is a pre-existing, already-documented condition (see
-/// [`vmm::kernel_entry_collision`]'s own doc comment on the K1 case) that
-/// needs relocating the user image, not a ceiling constant, so K1 keeps the
-/// historical `0x8000_0000` value below rather than folding to 0: it does not
-/// fix K1, but it also does not make an already-broken board fail in a new
-/// way (a 0-sized address space instead of a merge collision).
+/// User VA ceiling below identity-mapped RAM. Boards with RAM at zero retain the legacy ceiling.
 pub const USER_STACK_TOP: usize = if RAM_BASE == 0 { 0x8000_0000 } else { RAM_BASE };
 
-// The whole point of deriving the constant above: it must never claim more
-// VA than the platform actually reserves for the kernel's identity map.
-// Every board except K1 (handled by the special case in the definition
-// itself, and asserted separately in `vmm.rs`'s own K1 note) must satisfy
-// this trivially, by construction — this assertion exists to catch a future
-// edit that reintroduces a literal here, not because the `if` above can fail.
 const _: () = assert!(RAM_BASE == 0 || USER_STACK_TOP <= RAM_BASE);
+const _: () = assert!((USER_STACK_TOP as u64) <= 1 << azos_abi::USER_VA_BITS, "a user address has 47 bits");
 
-/// Whether the vDSO page (`vdso::VDSO_USER_BASE`, defined in
-/// `crates/core/abi/src/vdso.rs` and re-exported from `crates/core/mm/src/vdso.rs` —
-/// ring 3 also reads it directly, via `crates/core/libsys/src/lib.rs`; none of
-/// those three files is owned here) has room below [`USER_STACK_TOP`] on the
-/// board this binary is built for.
-///
-/// `VDSO_USER_BASE` is a fixed address, untouched by the derivation above.
-/// As of the fix (`VDSO_USER_BASE = 0x2000_0000`, VPN[2]=0 on
-/// every board) this is true everywhere `USER_STACK_TOP` is derived from
-/// `RAM_BASE` — every board's `RAM_BASE` is at least `0x4000_0000` — so the
-/// flag is now a defence-in-depth check rather than a live skip: kept
-/// rather than removed, because it is the one runtime guard that would
-/// still catch a future board whose `RAM_BASE` drops below the vDSO's own
-/// ceiling. Before the fix, `0x5000_0000` sat inside VPN[2]=1 — the slot
-/// VF2's and aarch64's own RAM identity maps claim — and this flag was the
-/// only thing standing between that collision and a corrupted kernel page
-/// table; see `crates/core/abi/src/vdso.rs`'s module doc for the full mechanism
-/// and `crates/drivers/base/src/platform.rs`'s per-board `const` asserts for the
-/// compile-time proof that replaced relying on this flag alone.
+/// Room below its fixed top that a moved stack, or a moved mmap area, is placed in (Kconfig `USER_ASLR`); 0 when off.
+pub(crate) const ASLR_STACK_SPAN: usize = if crate::aslr_draw::STEP_BYTES == 0 { 0 } else { 64 * crate::aslr::BLOCK };
+pub(crate) const ASLR_MMAP_SPAN: usize = ASLR_STACK_SPAN;
+
+/// Whether the fixed vDSO fits below this board's stack ceiling.
 const VDSO_FITS_BELOW_USER_CEILING: bool =
     vdso::VDSO_USER_BASE + PAGE_SIZE <= USER_STACK_TOP;
 
-// ── ELF constants ─────────────────────────────────────────────────────────────
-
+use crate::aslr_draw::Areas;
 use elf_bounds::PT_LOAD;
 
-/// Ceiling for everything userspace places in the low VA region: the loaded
-/// image and the `brk` heap.
-///
-/// Every user page table carries the kernel's own mappings, merged in by
-/// [`vmm::copy_kernel_entries_to_user`] at VPN[1] granularity for VPN[2]=0.
-/// The lowest address the kernel identity-maps on the RV64 boards this OS
-/// targets is the CLINT at `0x0200_0000`; PLIC (`0x0C00_0000`), UART
-/// (`0x1000_0000`) and the rest sit above it, and RAM is at `0x8000_0000`.
-/// Keeping the image and the heap strictly below the CLINT means user VPN[1]
-/// slots (0..=15) and kernel VPN[1] slots (16, 96, 128, …) never collide, so
-/// the merge never has to choose between a user mapping and a kernel one.
-///
-/// It also keeps the image clear of the two other things that live in a user
-/// address space — the vDSO at `vdso::VDSO_USER_BASE` (`0x2000_0000`;
-/// `crates/core/abi/src/vdso.rs`) and the stack just below
-/// `USER_STACK_TOP` — whose overlap was previously swallowed by an ignored
-/// `vmm::map` result.
-///
-/// [`vmm::kernel_entry_collision`] is the platform-independent backstop for
-/// this constant: if some board maps something lower, exec fails loudly
-/// instead of silently losing a kernel mapping.
+/// Image and break ceiling below the first identity-mapped device on RV64.
 pub const USER_LOW_MAX: usize = 0x0200_0000; // 32 MiB — CLINT base
 
-/// The highest end a foreign driver server's module window may have: below
-/// the vDSO page and within an aarch64 direct branch (128 MiB, the shortest
-/// reach of the three ISAs' relocations) of the lowest user address, so a
-/// module's branch to the server image or to another module always reaches.
-/// `crates/core/syscall/src/module_window.rs` checks every window against it
-/// and [`USER_LOW_MAX`] (the break stops there, so it never grows into one).
+/// Upper limit for module windows within a direct aarch64 branch of the server image.
 pub const MODULE_WINDOW_CEILING: usize = {
     let reach = vmm::USER_GUARD_LIMIT + (1 << 27);
     if reach < vdso::VDSO_USER_BASE { reach } else { vdso::VDSO_USER_BASE }
 };
 
-/// Pure `PT_LOAD` bounds checks: the loader's facts crate, which the host
-/// suites and the fuzz target build as is; the rest of this module cannot
-/// leave the target.
 pub use azos_image::elf_bounds;
 
-/// The address limits `elf_bounds` enforces, taken from their real
-/// definitions. This is the only place they are named together; `elf_bounds`
-/// declares none of them itself, so there is nothing to drift.
 #[inline]
 pub(crate) const fn seg_limits() -> elf_bounds::SegLimits {
     elf_bounds::SegLimits {
@@ -157,19 +52,17 @@ pub(crate) const fn seg_limits() -> elf_bounds::SegLimits {
     }
 }
 
-/// The `e_machine` this kernel binary runs. Host builds (`cargo test` on
-/// aarch64-apple-darwin, where `target_arch = "aarch64"` but `target_os !=
-/// "none"`) compile this module and exercise it for real:
-/// `tests/host/syscall-tests`' `exec_binding` suite feeds the real
-/// `$AZOS_OUT/build/uhello.elf` (RISC-V bytes) through the loader to test
-/// seccomp image binding, so a host build expects EM_RISCV. A "matches
-/// neither ISA" value turned that test's real machine-check pass into a
-/// rejection before the loader got to the check the test is about.
+/// Host loader tests use RISC-V images regardless of the host ISA.
 pub(crate) const EXPECTED_MACHINE: u16 = <azos_arch::ArchImpl as ArchPlatform>::ELF_MACHINE;
 const _: () = assert!(matches!(EXPECTED_MACHINE, elf_bounds::EM_RISCV | elf_bounds::EM_AARCH64 | elf_bounds::EM_X86_64));
 
-/// Everything the header walk is told ([`elf_bounds::ImageParams`]).
+/// Everything the header walk is told ([`elf_bounds::ImageParams`]), for an image not moved.
 fn image_params() -> elf_bounds::ImageParams {
+    image_params_at(0)
+}
+
+/// [`image_params`] for a native image moved by `delta` from its linked address (the `ExecContext::aslr_delta` it loaded at).
+fn image_params_at(delta: usize) -> elf_bounds::ImageParams {
     elf_bounds::ImageParams {
         machine: EXPECTED_MACHINE,
         limits: seg_limits(),
@@ -179,7 +72,28 @@ fn image_params() -> elf_bounds::ImageParams {
         abi: azos_abi::ABI,
         sysimage_note_type: azos_abi::SYSIMAGE_NOTE_TYPE,
         sysimage: crate::sysimage::loaded(),
+        foreign_dyn: azos_limits::PERSONALITY_LINUX.then_some(FOREIGN_DYN),
+        aslr_delta: delta,
     }
+}
+
+/// Load address and ceiling for a foreign position-independent image.
+const FOREIGN_DYN: elf_bounds::DynPlacement = elf_bounds::DynPlacement {
+    base: azos_limits::LX_ET_DYN_BASE,
+    ceiling: elf_bounds::span_ceiling(USER_MMAP_FLOOR, USER_STACK_FLOOR, vdso::VDSO_USER_BASE),
+};
+const _: () = assert!(
+    !azos_limits::PERSONALITY_LINUX
+        || (FOREIGN_DYN.base % 0x1_0000 == 0 && FOREIGN_DYN.base >= vmm::USER_GUARD_LIMIT && FOREIGN_DYN.base < FOREIGN_DYN.ceiling),
+    "LX_ET_DYN_BASE must be a multiple of 64 KiB, above the null guard and below the mmap area"
+);
+
+/// Initial auxiliary vector with the image's load bias applied.
+pub(crate) fn image_aux_of(hdr: &[u8], delta: usize) -> azos_image::ImageAux {
+    let bias = elf_bounds::parse_header(hdr, EXPECTED_MACHINE)
+        .and_then(|h| elf_bounds::load_bias(hdr, h, &image_params_at(delta)).ok())
+        .unwrap_or(0);
+    azos_image::image_aux_at(hdr, PAGE_SIZE as u64, bias as u64).unwrap_or_default()
 }
 
 /// Why an image did not load. Nothing it allocated is left behind.
@@ -187,34 +101,50 @@ fn image_params() -> elf_bounds::ImageParams {
 pub enum LoadError {
     /// Its ABI note names an ABI this kernel does not serve.
     Abi(elf_bounds::AbiRefusal),
+    /// A native image asks for a dynamic linker.
+    Interp,
+    /// A foreign image asks for a dynamic linker.
+    ForeignInterp,
     /// Any other refusal of its headers, or no memory for its address space.
     Image,
+}
+
+azos_common::ro_hook! {
+    static FOREIGN_INTERP_RECORDER: fn(&[u8; 32]);
+}
+
+/// Install the recorder shared by all foreign interpreter refusals before ring 3 starts.
+pub fn set_foreign_interp_recorder(record: fn(&[u8; 32])) {
+    FOREIGN_INTERP_RECORDER.set(record);
 }
 
 #[path = "start_seed.rs"]
 pub(crate) mod start_seed;
 
-// ── ExecContext ────────────────────────────────────────────────────────────────
-
-/// Loader output: everything `exec_user` needs to install the new address
-/// space on the current task. Internal to the loader — the hand-off to the
-/// consumption sites travels on the task's own `exec_*` fields and
-/// comes back out as an [`ExecHandoff`].
+/// New address space and register values prepared by the loader.
 pub struct ExecContext {
     pub satp:    u64, // new user SATP
     pub entry:   u64, // ELF entry point virtual address
     pub user_sp: u64, // user stack pointer (aligned)
-    /// Bytes of user stack mapped below [`USER_STACK_TOP`]: the image's own
-    /// request ([`elf_bounds::stack_bytes`]) or `USER_STACK_SIZE_KB`. Kept
-    /// with a cached image, whose frames do not say.
+    /// Mapped stack size, retained with cached images.
     pub stack:   usize,
+    /// Where the stack and the mmap area were placed (Kconfig `USER_ASLR`); the fixed places for a foreign image.
+    pub(crate) areas: Areas,
     pub sstatus: u64, // SSTATUS to restore: SPP=0, SPIE=1
     pub user_pt: u64, // physical address of user page table
     pub brk:     u64, // initial brk (= end of last loaded segment, page-aligned)
-    /// Frames this address space holds when it is handed over —
-    /// image pages, stack pages, the root and every page table under it. The
-    /// task that receives it is charged exactly this.
+    /// Frames charged on hand-off, including the root and page tables.
     pub frames:  u32,
+    /// Whole pages to seal read-only after loading. An empty range disables the seal.
+    pub relro:   (usize, usize),
+    /// How far the image sits from its linked address (Kconfig `USER_ASLR`); 0 when it was not moved.
+    pub aslr_delta: usize,
+}
+
+/// Seal the image's RELRO pages for the lifetime of the mapping.
+pub(crate) fn seal_relro(space: azos_mm::aspace::SpaceRef, ctx: &ExecContext) -> bool {
+    let (start, end) = ctx.relro;
+    start == end || azos_mm::pager::seal_range(space, start, end).is_ok()
 }
 
 /// The budget an exec installs. `None` keeps the task's own.
@@ -224,32 +154,21 @@ pub struct MemSpec {
     pub limit: u32,
     /// `mem = "locked"`.
     pub locked: bool,
-    /// The topology row the budget came from, as index + 1; `0` = no row
-    /// (nothing is counted against any row's `instances`).
+    /// One-based topology row, or zero for an uncounted instance.
     pub row: u16,
     /// That row's `instances` (live spawned/exec'd instances allowed).
     pub instances: u16,
-    /// That row's `mem_huge_mib` (Kconfig `LOCKED_HUGE_LEAVES`): MiB of its
-    /// boot-reserved region, mapped with 2 MiB leaves at [`LOCKED_ARENA_VA`]
-    /// by exec. `0` = none.
+    /// MiB of boot-reserved memory to map with huge leaves.
     pub huge_mib: u16,
-    /// That row's `kmem_kib` (KMEM-CHARGE): the kernel memory, in KiB, the
-    /// Domain's objects may hold at once. `0` = no ceiling of its own.
+    /// Kernel object budget in KiB. Zero leaves the Domain without its own ceiling.
     pub kmem_kib: u32,
-    /// That row's `mem_pages_max`, in frames: how far requests may grow `limit`
-    /// (`0` = never).
+    /// Maximum frame limit after growth. Zero forbids growth.
     pub ceiling: u32,
-    /// That row's `partition_id`: the hardware resource partition (cache and
-    /// bandwidth share, Ssqosid RCID) the Domain's tasks run under
-    /// (`scheduler::set_task_partition`). `0` = the row declares none, and the
-    /// Domain stays in its creator's partition.
+    /// Hardware resource partition. Zero inherits the creator's partition.
     pub partition: u16,
 }
 
-/// What [`take_current_task_exec_ctx`] hands the consumption sites: the
-/// register-visible half of the exec (the address space and `brk` were already applied to
-/// the task by `exec_user`, and the old address space is already gone by the
-/// time this struct exists).
+/// Register values consumed after the address-space switch.
 pub struct ExecHandoff {
     pub entry:   u64,
     pub user_sp: u64,
@@ -258,59 +177,18 @@ pub struct ExecHandoff {
     pub seed_word: u64,
 }
 
-// K-A15: the parent's ecall sepc/user_sp used to be captured into a global
-// (`ECALL_SEPC`/`ECALL_USER_SP`, set by the trap handler before every
-// syscall dispatch) and the fork hand-off into another global
-// (`FORK_CHILD_CTX`) — both raced against concurrent syscalls/forks on
-// other harts. sepc/user_sp
-// are now threaded through as plain function parameters (hart-local, no
-// shared state, no race possible) all the way from the trap handler down to
-// `sys_fork_impl`; the fork hand-off itself now lives on the child's own
-// Task struct (`fork_entry`/`fork_user_sp`/`fork_satp`/`fork_ctx_ready` —
-// see their doc in `crates/core/sched/src/task.rs`) instead of a single shared
-// slot, via `scheduler::set_task_fork_ctx`/`take_current_task_fork_ctx`.
-//
-// the exec hand-off (`PENDING_EXEC`, a global
-// `SpinLock<Option<ExecContext>>` drained at the end of every U-mode ecall
-// on every hart) was the last survivor of that same class, and it raced the
-// same way: another hart finishing any syscall in the window SRET'd into
-// the exec'er's fresh address space while the exec'er resumed its old sepc
-// under the new page table. It now lives on the exec'ing task's own slot
-// (`exec_entry`/`exec_user_sp`/`exec_sstatus`/`exec_satp`/`exec_old_space`/
-// `exec_ctx_ready` — see their doc in `crates/core/sched/src/task.rs`).
-
-// ── ELF loader ────────────────────────────────────────────────────────────────
-
-/// Load a RISC-V ELF64 binary into a new Sv39 user address space.
-///
-/// On success: publishes the hand-off on the CURRENT task (consumed by the
-/// same task via [`take_current_task_exec_ctx`]) and returns 0.
-/// On failure: returns -1.
-///
-/// The task's seccomp filter (`syscall_filter`) is not touched here: exec keeps
-/// it, as Linux keeps a seccomp filter across `execve` (see `SyscallFilter` in
-/// `filter.rs`). The kernel exec sites that start a program on an unconfined
-/// kernel task install the image's own profile after this returns 0
-/// (`seccomp::install_image_profile`).
+/// Replace the current image, preserving its syscall filter. Returns zero on success or -1 on refusal.
+/// The caller consumes the register hand-off with [`take_current_task_exec_ctx`].
 pub fn exec_user(elf: &[u8]) -> i64 {
     exec_user_mem(elf, None)
 }
 
-/// [`exec_user`] that also installs the budget `mem` (the image's topology
-/// row); `None` keeps the task's current limit and lock.
-///
-/// The new address space is charged in full — image, stack, page tables — and
-/// an image that does not fit its budget is REFUSED here, before the task
-/// gives up the image it is running: the new address space is torn down and
-/// `-1` returned, and the refusal is counted with every other budget refusal.
+/// Charge the new image before replacing the old one. An absent budget keeps the current policy.
 pub fn exec_user_mem(elf: &[u8], mem: Option<MemSpec>) -> i64 {
     exec_install(load_elf(elf).ok(), mem, None)
 }
 
-/// Linux `execve`: exec `img` (a whole image, or one too large for
-/// the bounce buffer, streamed and digest-checked by its filler), then let
-/// `stack(user_pt, aux)` lay out the new image's initial stack and return its
-/// stack pointer. `-1` and the old image kept on any failure.
+/// Install the image and its caller-built initial stack. Failure preserves the current image.
 pub fn exec_user_image(
     img: crate::spawn::ElfImage<'_>,
     mem: Option<MemSpec>,
@@ -320,15 +198,17 @@ pub fn exec_user_image(
     exec_install(ctx, mem, Some((&aux, stack)))
 }
 
-/// Load `img` into a new address space: its context and its auxiliary
-/// vector, or `None` (nothing left behind) when it does not load.
 fn load_image(img: crate::spawn::ElfImage<'_>) -> (Option<ExecContext>, azos_image::ImageAux) {
-    let aux_of = |hdr: &[u8]| azos_image::image_aux(hdr, PAGE_SIZE as u64).unwrap_or_default();
+    let aux_of = image_aux_of;
     match img {
-        crate::spawn::ElfImage::Bytes(b) => (load_elf(b).ok(), aux_of(b)),
-        crate::spawn::ElfImage::Streamed { hdr, len, fill } => {
-            let ctx = match load_elf_hdr(hdr, len) {
-                Ok(c) if fill(c.user_pt as usize) => {
+        crate::spawn::ElfImage::Bytes(b) => {
+            let ctx = load_elf(b).ok();
+            let delta = ctx.as_ref().map_or(0, |c| c.aslr_delta);
+            (ctx, aux_of(b, delta))
+        }
+        crate::spawn::ElfImage::Streamed { hdr, len, digest, fill } => {
+            let ctx = match load_elf_hdr(hdr, len, digest) {
+                Ok(c) if fill(c.user_pt as usize, c.aslr_delta) => {
                     sync_loaded_text(&c, hdr);
                     Some(c)
                 }
@@ -338,18 +218,16 @@ fn load_image(img: crate::spawn::ElfImage<'_>) -> (Option<ExecContext>, azos_ima
                 }
                 Err(_) => None,
             };
-            (ctx, aux_of(hdr))
+            let delta = ctx.as_ref().map_or(0, |c| c.aslr_delta);
+            (ctx, aux_of(hdr, delta))
         }
         crate::spawn::ElfImage::Cached { pages, kept } => (
-            load_elf_cached(pages, kept.entry, kept.brk, kept.stack),
+            load_elf_cached(pages, kept.entry, kept.brk, kept.stack, kept.relro),
             crate::spawn::kept_aux(&kept),
         ),
     }
 }
 
-/// The second half of every exec: admission against the row's budget, then
-/// the address-space switch is published for the trap return. With `stack`,
-/// the initial stack is laid out first and its pointer replaces the image's.
 #[allow(clippy::type_complexity, reason = "the optional stack-setup pair reads better inline than behind an alias")]
 fn exec_install(
     ctx: Option<ExecContext>,
@@ -362,30 +240,20 @@ fn exec_install(
     }
 }
 
-/// An exec admitted but not yet committed (plan 4a): the new address
-/// space is built, its budget and row instance checked and claimed, its stack
-/// laid out; the caller's image is untouched. Everything that can refuse an
-/// exec has run. [`exec_commit`] switches to it (it cannot fail);
-/// [`exec_abort`] gives it back. Between the two the caller ends its other
-/// threads (`scheduler::exec_end_other_threads`), so an exec that fails
-/// leaves the process and its threads as they were.
+/// Owns the admitted image and its row claim until commit or abort.
 pub struct PreparedExec {
     seed_word: u64,
     ctx: ExecContext,
     /// The address space made over `ctx.user_pt`, the object the task takes.
-    space: azos_mm::aspace::SpaceRef,
+    space: aspace::SpaceRef,
     spec: MemSpec,
-    /// The process's row when the exec was admitted, and whether the image's
-    /// row differs from it (an instance of `spec.row` was then claimed).
     cur_row: u16,
     row_change: bool,
-    /// The exec locked its Domain at admission ([`admit_domain_lock`]);
-    /// [`exec_abort`] unlocks it.
+    /// Abort releases a Domain lock acquired during admission.
     locked_domain: bool,
 }
 
-/// [`exec_user_mem`] up to the commit: `None` when the image does not load or
-/// is refused (nothing is left behind).
+/// Prepare an image without replacing the caller's address space.
 pub fn exec_prepare_mem(elf: &[u8], mem: Option<MemSpec>) -> Option<PreparedExec> {
     exec_admit(load_elf(elf).ok(), mem, None)
 }
@@ -394,15 +262,23 @@ pub fn exec_prepare_mem(elf: &[u8], mem: Option<MemSpec>) -> Option<PreparedExec
 pub fn exec_prepare_image(
     img: crate::spawn::ElfImage<'_>,
     mem: Option<MemSpec>,
+    stack_bytes: usize,
     stack: &mut dyn FnMut(usize, &azos_image::ImageAux) -> Option<u64>,
 ) -> Option<PreparedExec> {
-    let (ctx, aux) = load_image(img);
+    let top = USER_STACK_TOP as u64;
+    let pages = crate::spawn::stack::extra_stack_pages(USER_STACK_TOP, crate::spawn::linux_stack_base(top, stack_bytes)?);
+    let (mut ctx, aux) = load_image(img);
+    let image = ctx.as_mut()?;
+    let root = image.user_pt as usize;
+    let Some(tables) = crate::spawn::stack::extend_stack(root, USER_STACK_TOP, image.stack, 0, pages) else {
+        vmm::destroy_user_pagetable(root);
+        return None;
+    };
+    image.frames += pages as u32 + tables;
     exec_admit(ctx, mem, Some((&aux, stack)))
 }
 
-/// Admission: everything an exec checks before it may replace the caller's
-/// image. The process's limit, lock and row are read through its leader's
-/// slot (`proc_slot`): the caller may be any of its threads.
+/// Check the process leader's policy before replacing any image shared by its threads.
 #[allow(clippy::type_complexity, reason = "the optional stack-setup pair reads better inline than behind an alias")]
 fn exec_admit(
     ctx: Option<ExecContext>,
@@ -417,26 +293,29 @@ fn exec_admit(
         kmem_kib: crate::scheduler::current_kmem_kib(), partition: 0,
         ceiling: crate::scheduler::current_mem_ceiling(),
     });
-    // The address space exists from here: what the loader left out of the page
-    // table (the vDSO, a locked row's region) is recorded in it, and every
-    // refusal below ends it with its records.
-    let Some(space) = azos_mm::aspace::create(ctx.user_pt as usize) else {
+    let Some(space) = aspace::create(ctx.user_pt as usize) else {
         azos_records::kwarn!("[MEM] exec REFUSED: no memory for its address space object");
         vmm::destroy_user_pagetable(ctx.user_pt as usize);
         return None;
     };
-    ctx.frames = ctx.frames.saturating_add(map_vdso(space));
+    if !seal_relro(space, &ctx) {
+        azos_records::kwarn!("[EXEC] image REFUSED: its RELRO range could not be sealed");
+        azos_mm::aspace::destroy(space);
+        return None;
+    }
+    // An exec hands the image no startup block, so its vDSO stays at the fixed base.
+    let Some(built) = map_vdso(space, vdso::VDSO_USER_BASE) else {
+        azos_mm::aspace::destroy(space);
+        return None;
+    };
+    ctx.frames = ctx.frames.saturating_add(built);
     // Only the Linux execve passes a stack builder: the tag of the Linux vDSO goes with its auxiliary vector.
     let stack = stack.map(|(aux, fill)| {
         let (with, built) = crate::linux_vdso::with_vdso(ctx.user_pt as usize, aux);
         ctx.frames = ctx.frames.saturating_add(built);
         (with, fill)
     });
-    // Kconfig LOCKED_HUGE_LEAVES: the row's region, mapped now that
-    // the address space exists and before anything is charged or
-    // claimed, so a refusal leaves nothing behind but the new table.
-    // The tables the mapping hung (one level-1 table at most) are
-    // charged with the rest of the address space.
+    // Map the row's arena during admission. Zeroing it must wait for commit.
     if spec.huge_mib != 0 {
         match install_locked_arena(space, &spec) {
             Ok((va, bytes)) => {
@@ -446,13 +325,11 @@ fn exec_admit(
             Err(why) => {
                 let _ = crate::scheduler::take_current_pt_build();
                 azos_records::kwarn!("[MEM] exec REFUSED: the row's 2 MiB-leaf region: {}", why);
-                azos_mm::aspace::destroy(space);
+                aspace::destroy(space);
                 return None;
             }
         }
     }
-    // The exec keeps what the Domain's objects hold in the count, so the image
-    // is admitted beside them: the install after the commit cannot be refused.
     let cur_domain = crate::scheduler::current_domain();
     let held = cur_domain.map_or(0, crate::domain::retained_pages);
     let fits = match cur_domain {
@@ -465,25 +342,31 @@ fn exec_admit(
             ctx.frames, held, spec.limit,
         );
         crate::scheduler::note_mm_quota_refusal();
-        azos_mm::aspace::destroy(space);
+        aspace::destroy(space);
         return None;
     }
     let lazy_stack = cfg!(feature = "mem-locked-canary") && ctx.stack > PAGE_SIZE;
     // Canary: the task starts below the eager top page, so its first push faults on a reserved page.
-    let native_sp = if lazy_stack { (USER_STACK_TOP - PAGE_SIZE) as u64 } else { ctx.user_sp };
+    let stack_top = ctx.areas.stack_top;
+    let native_sp = if lazy_stack { (stack_top - PAGE_SIZE) as u64 } else { ctx.user_sp };
     let entry_stack = match stack {
         Some((aux, fill)) => fill(ctx.user_pt as usize, &aux).map(|sp| (sp, 0)),
-        None => start_seed::write_start_seed(ctx.user_pt as usize).map(|word| (native_sp, word)),
+        None => start_seed::write_start_seed(ctx.user_pt as usize, stack_top).map(|word| (native_sp, word)),
     };
     let Some((sp, seed_word)) = entry_stack else {
-        azos_mm::aspace::destroy(space);
+        aspace::destroy(space);
         return None;
     };
     ctx.user_sp = sp;
-    // An exec into a different row becomes one of that row's
-    // live instances, refused past its `instances` before the task
-    // gives up the image it is running. The count taken here is given
-    // back by `exec_abort`, or (the one the process held) by the commit.
+    // The lazy part of the stack (`finish_user_space`), charged with the image. Reserved before any claim, so a refusal only drops the space.
+    if lazy_stack {
+        if let Err(why) = azos_mm::pager::reserve(space, stack_top - ctx.stack, stack_top - PAGE_SIZE, true) {
+            azos_records::kwarn!("[MEM] exec REFUSED: its stack could not be reserved: {:?}", why);
+            crate::scheduler::note_mm_quota_refusal();
+            aspace::destroy(space);
+            return None;
+        }
+    }
     let row_change = spec.row != cur_row;
     if row_change && !crate::scheduler::row_claim(spec.row, spec.instances) {
         let live = crate::scheduler::row_live(spec.row);
@@ -492,12 +375,8 @@ fn exec_admit(
             "[MEM] exec REFUSED: its row already has {} of {} live instance(s) (instance refusals: {})",
             live, spec.instances, n,
         );
-        azos_mm::aspace::destroy(space);
+        aspace::destroy(space);
         return None;
-    }
-    if lazy_stack {
-        // The lazy part of the stack (`finish_user_space`), charged with the image.
-        let _ = azos_mm::pager::reserve(space, USER_STACK_TOP - ctx.stack, USER_STACK_TOP - PAGE_SIZE, true);
     }
     let locked_domain = spec.locked && !cur_locked;
     if locked_domain && !admit_domain_lock() {
@@ -505,21 +384,13 @@ fn exec_admit(
         if row_change {
             crate::scheduler::row_release(spec.row);
         }
-        azos_mm::aspace::destroy(space);
+        aspace::destroy(space);
         return None;
     }
     Some(PreparedExec { ctx, seed_word, space, spec, cur_row, row_change, locked_domain })
 }
 
-/// An exec into a `mem = "locked"` row locks its Domain, whose live processes
-/// pin what they hold from then on: the lock lands first, then every page they
-/// have out comes back (`pager::admit_domain_lock` has the order). The
-/// admission pays for the restore, not a later fault on a real-time path; such
-/// an exec may wait on the swap device, before it is certain. `false`, with the
-/// Domain unlocked again and a `pin-restore` record (site 4), when a page cannot
-/// come back.
-///
-/// Canary `exec-domain-lock-skipped-canary`: the Domain is not locked here.
+/// Lock the Domain before restoring its swapped pages. A failed restore releases the lock.
 pub fn admit_domain_lock() -> bool {
     if cfg!(feature = "exec-domain-lock-skipped-canary") {
         return true;
@@ -528,10 +399,9 @@ pub fn admit_domain_lock() -> bool {
     azos_mm::pager::admit_domain_lock(d, crate::current_task_tid(), &|locked| crate::domain::set_mem_locked(d, locked)).is_ok()
 }
 
-/// Give back an admitted exec that will not run: its address space and
-/// the row instance it claimed. The caller keeps its image.
+/// Discard the prepared address space and release its claims.
 pub fn exec_abort(p: PreparedExec) {
-    azos_mm::aspace::destroy(p.space);
+    aspace::destroy(p.space);
     if p.row_change {
         crate::scheduler::row_release(p.spec.row);
     }
@@ -542,41 +412,31 @@ pub fn exec_abort(p: PreparedExec) {
     }
 }
 
-/// Switch the current task to an admitted exec. Cannot fail: returns 0.
-/// The current task must be its process's only thread by now (after
-/// `scheduler::exec_end_other_threads`, whose PID hand-over put the process's
-/// state on this slot when a thread that was not the leader execs).
+/// Commit after the caller has become the group's sole thread.
 pub fn exec_commit(p: PreparedExec) -> i64 {
     let PreparedExec { ctx, seed_word, space, spec, cur_row, row_change, .. } = p;
-    // K-C22(A): capture the address space this task is abandoning
-    // BEFORE `set_current_user_info` overwrites `aspace` with the
-    // new one — this is the only moment the old space is still
-    // reachable. It rides in the hand-off because it must be
-    // destroyed by the CONSUMER, after satp points at the new page
-    // table: right now this hart is still fetching kernel code
-    // through the old PT's kernel entries.
+    // Its words are only reachable through the root that goes below.
+    crate::scheduler::release_image_locks();
+    // Keep the old space alive until this CPU installs the new root.
     let old = crate::scheduler::current_aspace();
-    // Store user PT info into the current task so context_switch.S can
-    // write the correct SATP on every subsequent context switch.
     crate::scheduler::set_current_user_info(ctx.satp, Some(space), ctx.brk);
     crate::scheduler::mm_install_frames(spec.limit, spec.ceiling, spec.locked, ctx.frames);
     crate::scheduler::set_current_kmem_kib(spec.kmem_kib);
     crate::scheduler::set_current_partition(spec.partition);
+    crate::group::on_exec();
+    crate::scheduler::update_user_mmap_low(ctx.areas.mmap_low);
     // The old image's foreign-ABI registration goes with it.
     #[cfg(feature = "personality-foreign")]
     crate::foreign::on_exec();
-    // The old image's shared-memory mapping records name page tables that are
-    // about to go.
     crate::scheduler::invoke_task_exec_hook(crate::scheduler::current_proc_tid(), old.map_or(0, |s| s.root()));
-    // A locked row's region starts from zeros for this instance. Not before the
-    // exec is certain: every instance of the row maps the same frames, and a
-    // refused exec must leave a live one's bytes alone.
+    // A refused exec must leave the previous instance's arena intact.
     if spec.huge_mib != 0 {
         zero_locked_region(spec.row);
     }
     if row_change {
         crate::scheduler::row_release(cur_row);
         crate::scheduler::set_current_mem_row(spec.row);
+        crate::scheduler::row_note_start(spec.row, azos_time::now());
     }
     crate::scheduler::set_current_task_exec_slots(
         ctx.entry, ctx.user_sp, ctx.sstatus, ctx.satp, seed_word, old,
@@ -584,43 +444,8 @@ pub fn exec_commit(p: PreparedExec) -> i64 {
     0
 }
 
-/// consume the exec hand-off published by [`exec_user`] on the
-/// CURRENT task, install the new address space, and destroy the old one.
-///
-/// Every consumption site (the tail of the U-mode ecall arm in the kernel's
-/// trap handler; the shell and autorun kernel tasks just before their
-/// `sret_to_user`) must go through this function — the ordering inside it is
-/// the entire K-C22(A) fix:
-///
-///  1. `csrw satp` to the NEW page table (with full `sfence.vma`). Safe at
-///     any of the call sites: `load_elf_into` finished with
-///     [`vmm::copy_kernel_entries_to_user`], so kernel text, stacks and MMIO
-///     are mapped in the new PT and this function keeps executing across the
-///     switch — the same property every trap from U-mode already relies on.
-///  2. Only THEN destroy the old address space. Destroying before the switch
-///     would free frames — including live page-table frames — that this
-///     hart's satp/TLB still translates through; another hart reallocating
-///     them mid-walk turns that into silent corruption. After the switch the
-///     old root is referenced by nothing: `task_satp`/`aspace` already point
-///     at the new PT (step done in `exec_user`), and no other thread of the
-///     process runs any more (`scheduler::exec_end_other_threads` waits for
-///     each to leave the root, `member_exit`). A hart that ran this PT may
-///     still hold its entries under Kconfig `TLB_RETAIN`, tagged with an
-///     ASID not handed out again before a rollover, which flushes every
-///     hart first (`asid`, `tlb_gen`).
-///
-/// The trap-handler site still returns `satp` for the SRET path's own
-/// `csrw satp`; that re-write of the value already installed here is
-/// harmless, as is the one inside `sret_to_user` for the kernel-task sites.
-///
-/// Same-task-only, like the slot it drains: no TID check is needed (contrast
-/// `set_task_fork_ctx`) because publisher and consumer are one task in one
-/// syscall — the slot cannot be freed, reused, or observed by another hart
-/// in between.
-///
-/// The test is split from the take: every syscall runs the inlined plain-load
-/// test (`current_task_exec_ctx_pending`), and only a pending hand-off reaches
-/// the out-of-line swap, satp switch and teardown below.
+/// Consume this task's hand-off. Install the new root before reclaiming the old space.
+/// Other threads must have left the old root before commit.
 #[inline(always)]
 pub fn take_current_task_exec_ctx() -> Option<ExecHandoff> {
     if !crate::scheduler::current_task_exec_ctx_pending() {
@@ -633,64 +458,32 @@ pub fn take_current_task_exec_ctx() -> Option<ExecHandoff> {
 fn take_current_task_exec_ctx_slow() -> Option<ExecHandoff> {
     let (entry, user_sp, sstatus, satp, seed_word, old) =
         crate::scheduler::take_current_task_exec_slots()?;
-    // Step 1 on both ISAs. aarch64 used to skip it ("no register write here
-    // yet") and leave the switch to `trap_entry.S`'s exec hand-off before
-    // `eret`, so the destroy below freed the old table while this PE's
-    // `TTBR0_EL1` still named it — and the kernel reaches its devices through
-    // the low half on this ISA, so an interrupt taken during the teardown
-    // could walk the table being freed. `satp` is the new root's PA there (see
-    // `make_satp`); the hand-off's later write of the same value is harmless.
-    // riscv64: `csrw satp` + `sfence.vma`; aarch64: TTBR0_EL1 + local flush,
-    // skipped for a zero word (no root lives at PA 0 there). Through the
-    // ASID generation scheme: the hart leaves exec
-    // tracked, and a rollover since exec built the word re-tags it here.
     let satp = crate::asid::install_exec_root(satp as usize) as u64;
     if let Some(old) = old {
-        // A ring-3 task looping on exec used to drain the PMM through the
-        // success path — nothing ever freed the replaced address space.
         destroy_user_address_space(old);
     }
     Some(ExecHandoff { entry, user_sp, sstatus, satp, seed_word })
 }
 
-/// tear down an address space that no hart can still be running on.
-///
-/// This is the teardown for the *post-construction* lifetime (exec replaced
-/// it, or its task exited and the pool slot is being reused) — as opposed to
-/// [`vmm::destroy_user_pagetable`], which the load/fork failure paths call on
-/// page tables that never left their builder. The difference: a live process
-/// may have had frames mapped USER into its PT that are NOT owned by the
-/// address space — a shared object's or a shared file's (other processes may
-/// map them; freeing here is a cross-process use-after-free), MMIO frames
-/// (they belong to the hardware), ring and vDSO pages.
-///
-/// What keeps them out of the sweep: each is a record of the space (a shared
-/// object, a shared file, a physical range), and `aspace::destroy` clears their
-/// leaves first (`pager::unmap_shared`).
-///
-/// Refused, and the address space leaked, when a hart still translates
-/// through it (`vmm::destroy_user_pagetable`). Printed, because
-/// every caller has just argued that cannot happen.
-pub fn destroy_user_address_space(space: azos_mm::aspace::SpaceRef) {
-    let holders = azos_mm::aspace::destroy(space);
-    if holders != 0 {
+/// Release a constructed space. Destruction refuses a root still active on a hart.
+pub fn destroy_user_address_space(space: aspace::SpaceRef) {
+    let holders = aspace::destroy(space);
+    if !holders.is_empty() {
+        let mut first = [0usize; 16];
+        let n = holders.iter().zip(first.iter_mut()).map(|(c, d)| *d = c).count();
         azos_records::kerr!(
-            "[MM] page-table root {:#x} still live on hart mask {:#x}: teardown refused, address space leaked (refusals: {})",
-            space.root(), holders,
+            "[MM] page-table root {:#x} still live on harts {:?} ({} in all): teardown refused, address space leaked (refusals: {})",
+            space.root(), &first[..n], holders.weight(),
             vmm::LIVE_ROOT_REFUSALS.load(core::sync::atomic::Ordering::Relaxed),
         );
     }
 }
 
-/// Copy an image's `PT_LOAD` file bytes into the pages
-/// [`load_elf_hdr`] mapped in `user_pt`, reading the WHOLE file in order
-/// through `read(offset, buf)` (bytes read; short only at the end) and
-/// feeding every byte read to `hasher`. The caller compares the digest with
-/// the one it planned the image by: the bytes in memory are then the bytes
-/// hashed, whatever the file did between the two reads. `buf` is the
-/// caller's scratch (a page or more). `false` on a short or failed read.
+/// Fill the mapped segments and hash the same stream, including bytes outside the segments.
+/// A short read fails the load. Apply native relocations after the last write.
 pub fn fill_elf_segments(
     user_pt: usize,
+    delta: usize,
     hdr: &[u8],
     file_len: usize,
     buf: &mut [u8],
@@ -711,26 +504,17 @@ pub fn fill_elf_segments(
         let chunk = &buf[..n];
         hasher.update(chunk);
         // The segments the loader mapped, by the walk that mapped them.
-        let filled = elf_bounds::fill_runs(hdr, file_len, header, image_params(), off, n, |page, in_page, src, len| {
+        let filled = elf_bounds::fill_runs(hdr, file_len, header, image_params_at(delta), off, n, |page, in_page, src, len| {
             let Some(phys) = vmm::translate_user(user_pt, page, false) else { return false };
-            // SAFETY: `phys` is a frame `load_elf_hdr` mapped for this
-            // segment in an address space no task runs on yet; it is
-            // reached through the kernel's own mapping of RAM.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    chunk.as_ptr().add(src),
-                    (azos_mm::addr::phys_to_virt(phys) + in_page) as *mut u8,
-                    len,
-                );
-            }
-            true
+            // `phys` is a frame `load_elf_hdr` mapped for this segment in an address space no task runs on yet.
+            src.checked_add(len).and_then(|end| chunk.get(src..end)).is_some_and(|bytes| crate::uptr::frame_write(phys, in_page, bytes))
         });
         if !filled {
             return false;
         }
         off += n;
     }
-    let mut walk = elf_bounds::SegWalk::new(hdr, file_len, header, image_params());
+    let mut walk = elf_bounds::SegWalk::new(hdr, file_len, header, image_params_at(delta));
     if (&mut walk).any(|s| s.is_err()) {
         return false;
     }
@@ -738,75 +522,72 @@ pub fn fill_elf_segments(
         return true;
     }
     let mut read = |va: usize, out: &mut [u8]| -> bool {
-        let mut done = 0usize;
-        while done < out.len() {
-            let Some(at) = va.checked_add(done) else { return false };
-            let Some(phys) = vmm::translate_user(user_pt, at & !(PAGE_SIZE - 1), false) else { return false };
-            let in_page = at & (PAGE_SIZE - 1);
-            let n = (PAGE_SIZE - in_page).min(out.len() - done);
-            // SAFETY: a frame `load_elf_hdr` mapped for this image, read
-            // through the kernel's own mapping of RAM; `n` stays in it.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    (azos_mm::addr::phys_to_virt(phys) + in_page) as *const u8,
-                    out[done..].as_mut_ptr(),
-                    n,
-                );
-            }
-            done += n;
-        }
-        true
+        va.checked_add(delta).is_some_and(|at| user_bytes(user_pt, at, out, None))
     };
-    match elf_bounds::check_relocs(hdr, header, EXPECTED_MACHINE, true, &mut read) {
+    if let Err(r) = elf_bounds::check_relocs(hdr, header, EXPECTED_MACHINE, true, &mut read) {
+        azos_records::kwarn!("[EXEC] image REFUSED: {} (a native image may be relocated)", r);
+        return false;
+    }
+    let mut write = |at: usize, word: u64| user_bytes(user_pt, at, &mut [0u8; 0], Some(&word.to_le_bytes()));
+    match elf_bounds::apply_relocs(hdr, header, EXPECTED_MACHINE, delta, &mut read, &mut write) {
         Ok(_) => true,
         Err(r) => {
-            azos_records::kwarn!("[EXEC] image REFUSED: {} (a native image may be relocated)", r);
+            azos_records::kwarn!("[EXEC] image REFUSED: {} (relocating a moved image)", r);
             false
         }
     }
 }
 
+fn user_bytes(user_pt: usize, va: usize, out: &mut [u8], put: Option<&[u8]>) -> bool {
+    let len = put.map_or(out.len(), <[u8]>::len);
+    let mut done = 0usize;
+    while done < len {
+        let Some(at) = va.checked_add(done) else { return false };
+        let Some(phys) = vmm::translate_user(user_pt, at & !(PAGE_SIZE - 1), false) else { return false };
+        let in_page = at & (PAGE_SIZE - 1);
+        let n = (PAGE_SIZE - in_page).min(len - done);
+        let moved = match put {
+            Some(src) => crate::uptr::frame_write(phys, in_page, &src[done..done + n]),
+            None => crate::uptr::frame_read(phys, in_page, &mut out[done..done + n]),
+        };
+        if !moved {
+            return false;
+        }
+        done += n;
+    }
+    true
+}
+
 pub(crate) fn load_elf(elf: &[u8]) -> Result<ExecContext, LoadError> {
-    let ctx = load_elf_impl(elf, elf.len(), true)?;
+    let ctx = load_elf_impl(elf, elf.len(), None)?;
     sync_loaded_text(&ctx, elf);
     Ok(ctx)
 }
 
-/// [`sync_image_text`] over the image range of the headers `hdr`.
 pub(crate) fn sync_loaded_text(ctx: &ExecContext, hdr: &[u8]) {
-    if let Some((lo, hi)) = image_page_range(hdr) {
+    if let Some((lo, hi)) = image_page_range(hdr, ctx.aslr_delta) {
         sync_image_text(ctx.user_pt as usize, lo, hi);
     }
 }
 
-/// Build the address space of an image larger than the
-/// exec bounce buffer from its first bytes only. `hdr` holds the ELF header
-/// and every program header (the caller refuses an image whose table lies
-/// past it); `file_len` is the whole file's length, which every `PT_LOAD`
-/// is bounded by. The segments' pages are mapped and left zeroed: the caller
-/// fills them with [`fill_elf_segments`], hashing the bytes it copies.
-pub(crate) fn load_elf_hdr(hdr: &[u8], file_len: usize) -> Result<ExecContext, LoadError> {
-    load_elf_impl(hdr, file_len, false)
+/// Map zeroed segments from the headers. The caller fills them from the verified stream.
+pub(crate) fn load_elf_hdr(hdr: &[u8], file_len: usize, digest: &[u8; 32]) -> Result<ExecContext, LoadError> {
+    load_elf_impl(hdr, file_len, Some(digest))
 }
 
-/// Build the address space of an image the
-/// verified-image cache kept (`azos_mm::image_frames`): its executable
-/// frames shared read-execute, every other page a fresh copy, then the same
-/// stack, vDSO and kernel entries as [`load_elf`]. `entry` and `brk` are the
-/// ones the first load of those bytes produced. `frames` counts every image
-/// page, shared or not, as [`load_elf`] does: a row's budget admits the same
-/// image the same way whether or not it was cached.
+/// Reuse cached executable frames and charge the full image, including shared pages.
 pub(crate) fn load_elf_cached(
     pages: &azos_mm::image_frames::ImagePages,
     entry: u64,
     brk: u64,
     stack: usize,
+    relro: (usize, usize),
 ) -> Option<ExecContext> {
     let _ = crate::scheduler::take_current_pt_build();
     let user_pt = vmm::create_pagetable().ok()?;
     let built = azos_mm::image_frames::map_into(pages, user_pt)
         .filter(|_| pages.sealed() == 0 || crate::sysimage::map_into(user_pt).is_some())
-        .and_then(|n| finish_user_space(user_pt, entry, brk as usize, n, stack));
+        .and_then(|n| finish_user_space(user_pt, entry, brk as usize, n, stack, relro, Areas::FIXED));
     match built {
         Some(mut ctx) => {
             ctx.frames = ctx.frames
@@ -822,10 +603,8 @@ pub(crate) fn load_elf_cached(
     }
 }
 
-/// The page range `[lo, hi)` the `PT_LOAD` segments of
-/// the image whose headers are `hdr` occupy (headers [`load_elf`] or
-/// [`load_elf_hdr`] already accepted). `None` without a loaded segment.
-pub(crate) fn image_page_range(hdr: &[u8]) -> Option<(usize, usize)> {
+/// Half-open page range of the loadable segments after relocation.
+pub(crate) fn image_page_range(hdr: &[u8], delta: usize) -> Option<(usize, usize)> {
     if hdr.len() < 64 { return None; }
     let e_phoff = r64(hdr, 32) as usize;
     let e_phentsize = r16(hdr, 54) as usize;
@@ -841,31 +620,14 @@ pub(crate) fn image_page_range(hdr: &[u8]) -> Option<(usize, usize)> {
         lo = lo.min(p_vaddr & !(PAGE_SIZE - 1));
         hi = hi.max(p_vaddr.checked_add(p_memsz)?.checked_add(PAGE_SIZE - 1)? & !(PAGE_SIZE - 1));
     }
+    let header = elf_bounds::parse_header(hdr, EXPECTED_MACHINE)?;
+    let bias = elf_bounds::load_bias(hdr, header, &image_params_at(delta)).ok()?;
+    let (lo, hi) = (lo.checked_add(bias)?, hi.checked_add(bias)?);
     if hi > lo && hi <= USER_LOW_MAX { Some((lo, hi)) } else { None }
 }
 
-/// Make every hart's instruction fetch see the image text the
-/// loader just wrote into the frames of `user_pt` over `[lo, hi)`, before any
-/// task runs in it (it may run on any hart, and a frame may have held other
-/// code before). Called once per load that WROTE executable frames: a fresh
-/// load ([`load_elf`]) and a streamed fill. A kept image's shared text
-/// ([`load_elf_cached`]) is not written again (it was synchronised when it
-/// was loaded) and its copied pages are never executable, and a copy-on-write
-/// break never produces an executable page (`handle_cow_fault` refuses one),
-/// so neither path needs this.
-///
-/// * riscv64: `fence rw, rw` (the copies are visible), `fence.i` here, and
-///   the SBI remote `fence.i` on every other hart (the sequence
-///   `DOMAIN_MODULE_MAP_X` uses; Zifencei has no range form).
-/// * aarch64: clean each executable frame to the point of unification by
-///   the kernel's alias of it (the D-cache is PIPT, any alias cleans the
-///   line; no EL1 maintenance on an EL0 mapping), `DSB ISH`, then
-///   `IC IALLUIS` + `DSB ISH` + `ISB` (`cache::icache_invalidate_all`): one
-///   broadcast invalidate instead of `IC IVAU` per line, which on a
-///   multi-page image costs more instructions and needs the user VA.
+/// Synchronise instruction fetch on every hart after writing executable frames.
 pub(crate) fn sync_image_text(user_pt: usize, lo: usize, hi: usize) {
-    // `icache_needs_dcache_clean` is a constant per ISA (false on riscv64,
-    // whose `fence.i` needs no clean): the loop folds away there.
     if ARCH.icache_needs_dcache_clean() {
         let mut va = lo;
         while va < hi {
@@ -879,32 +641,21 @@ pub(crate) fn sync_image_text(user_pt: usize, lo: usize, hi: usize) {
             va += PAGE_SIZE;
         }
     }
-    ARCH.icache_sync_all();
+    azos_mm::shoot::code();
 }
 
-/// The loader behind [`load_elf`] and [`load_elf_hdr`]: `elf` is the whole
-/// image when `copy`, else its header bytes, and `file_len` the image length.
-fn load_elf_impl(elf: &[u8], file_len: usize, copy: bool) -> Result<ExecContext, LoadError> {
+fn load_elf_impl(elf: &[u8], file_len: usize, stream_digest: Option<&[u8; 32]>) -> Result<ExecContext, LoadError> {
     let hdr = elf_bounds::parse_header(elf, EXPECTED_MACHINE).ok_or(LoadError::Image)?;
 
-    // Tables this task allocated for some earlier, abandoned
-    // build are not this address space's; start the count clean.
     let _ = crate::scheduler::take_current_pt_build();
     let user_pt = vmm::create_pagetable().map_err(|_| LoadError::Image)?;
 
-    // Every failure inside `load_elf_into` leaves behind a root page table,
-    // the L1/L0 tables built for it, and every data page copied so far.
-    // `exec` is reachable from ring 3, so a loop of malformed images used to
-    // drain the PMM one image at a time until the kernel could no longer
-    // allocate anything — a slow, silent death rather than a rejected exec.
-    // Funnelling the whole build through one call gives a single teardown
-    // point that covers all of them.
-    let mut abi = None;
-    match load_elf_into(elf, file_len, copy, user_pt, hdr, &mut abi) {
+    // On refusal the caller still owns every mapping installed in the new root.
+    let mut why = None;
+    let delta = crate::aslr_draw::delta_for(elf, hdr, &image_params());
+    match load_elf_into(elf, file_len, stream_digest.is_none(), user_pt, hdr, delta, &mut why) {
         Some(mut ctx) => {
-            // The root, plus every table `vmm::walk` hung under it while the
-            // image, the stack and the vDSO were mapped (counted by the
-            // scheduler's table hook, since `user_pt` is not this task's own).
+            ctx.aslr_delta = delta;
             ctx.frames = ctx.frames
                 .saturating_add(1)
                 .saturating_add(crate::scheduler::take_current_pt_build());
@@ -913,55 +664,39 @@ fn load_elf_impl(elf: &[u8], file_len: usize, copy: bool) -> Result<ExecContext,
         None => {
             let _ = crate::scheduler::take_current_pt_build();
             vmm::destroy_user_pagetable(user_pt);
-            Err(abi.map_or(LoadError::Image, LoadError::Abi))
+            if why == Some(LoadError::ForeignInterp) {
+                if let Some(record) = FOREIGN_INTERP_RECORDER.get() {
+                    match stream_digest {
+                        Some(digest) => record(digest),
+                        None => record(&azos_crypto::sha256::sha256(elf)),
+                    }
+                }
+            }
+            Err(why.unwrap_or(LoadError::Image))
         }
     }
 }
 
-/// Build the address space for `user_pt`. Returns `None` on any rejection;
-/// the caller owns the teardown.
-///
-/// Ordering is load-bearing (see [`vmm::copy_kernel_entries_to_user`]): all
-/// user mappings go in first, and the kernel entries are merged in as the
-/// very last step. Consequently **there is no failure path after the merge** —
-/// every `return None` below happens while `user_pt` still contains nothing
-/// but tables this function allocated, which is exactly what
-/// [`vmm::destroy_user_pagetable`] needs in order to free them safely.
+/// Build user mappings in the supplied root. The caller reclaims partial mappings on failure.
 fn load_elf_into(
     elf: &[u8],
     file_len: usize,
     copy: bool,
     user_pt: usize,
     hdr: elf_bounds::ElfHeader,
-    abi: &mut Option<elf_bounds::AbiRefusal>,
+    delta: usize,
+    why: &mut Option<LoadError>,
 ) -> Option<ExecContext> {
-    // Track the highest mapped virtual address for initial brk.
     let mut brk_va: usize = 0;
-    // Data frames allocated (image and stack); the caller adds
-    // the page tables.
     let mut frames: u32 = 0;
 
-    // Every header check lives in `elf_bounds::SegWalk`, so the fuzz target
-    // reads the same code (`tests/fuzz/elf-fuzz`). A refusal fails the whole
-    // build: breaking out instead would SRET into a half-built address space.
-    //
-    // Without bounds on user-supplied ELF fields a malicious ELF could:
-    //   - set p_vaddr = 0 -> the null-guard page mapped for real, which
-    //     un-does `handle_demand_fault`/`handle_cow_fault`'s refusal to
-    //     resolve anything below `vmm::USER_GUARD_LIMIT`
-    //   - set p_vaddr over kernel MMIO or over the stack/vDSO (see
-    //     USER_LOW_MAX) -> S-mode mappings clobbered in the user PT
-    //   - set p_memsz huge -> infinite alloc loop / OOM kernel
-    //   - set p_offset+p_filesz > file_len -> OOB read
-    //   - emit segments out of vaddr order -> a later segment's file bytes
-    //     rewritten over an earlier segment's already-mapped page
-    let mut walk = elf_bounds::SegWalk::new(elf, file_len, hdr, image_params());
+    let mut walk = elf_bounds::SegWalk::new(elf, file_len, hdr, image_params_at(delta));
     for seg in &mut walk {
         let elf_bounds::Segment { flags: p_flags, offset: p_offset, vaddr: p_vaddr, filesz: p_filesz, range } = match seg {
             Ok(s) => s,
             Err(elf_bounds::WalkReject::Abi(r)) => {
                 azos_records::kwarn!("[EXEC] image REFUSED: {} (this kernel serves ABI {})", r, azos_abi::ABI);
-                *abi = Some(r);
+                *why = Some(LoadError::Abi(r));
                 return None;
             }
             Err(elf_bounds::WalkReject::SysImage(r)) => {
@@ -976,28 +711,6 @@ fn load_elf_into(
         };
         let (va_start, va_end) = (range.va_start, range.va_end);
 
-        // W^X, in both directions.
-        //
-        // This used to be a two-way split: writable → RW, everything else →
-        // **RX**. So a plain read-only segment (`p_flags = PF_R`, no PF_X) was
-        // mapped executable, and that was not merely loose — it was an RWX
-        // hole reachable from ring 3. A crafted image with a writable segment
-        // followed by an `R`-only segment sharing its page hit the reuse
-        // branch below with `add = USER_RX`; `add_user_leaf_perms` only
-        // refuses WRITE-onto-EXEC, so EXEC-onto-WRITE went through and the
-        // page ended up R+W+X. Ring 3 could then write instructions into it
-        // and jump there, with the entry-point check satisfied by a separate,
-        // well-formed PF_X segment.
-        //
-        // Three-way now (`elf_bounds::seg_perms`), and `.rodata` loses the X
-        // bit it never needed. A page two segments share used to take the
-        // union of their permissions, so `.rodata` on the last `.text` page
-        // stayed executable; such an image is refused now unless both are
-        // mapped alike (`check_page_sharing` above), and every
-        // native image (lld, sdk/targets) starts `.rodata` on a page of its own.
-        //
-        // Canary `rodata-exec-canary`: the old two-way split (read-only maps
-        // read-execute); abitest's `elfperm:` check then runs its `.rodata`.
         let flags = match elf_bounds::seg_perms(p_flags) {
             elf_bounds::SegPerms::ReadWrite => {
                 PagePerms { accessed: true, dirty: true, ..PagePerms::USER_RW }
@@ -1012,50 +725,10 @@ fn load_elf_into(
 
         let mut va = va_start;
         while va < va_end {
-            // A previous PT_LOAD segment may already have mapped this page:
-            // Rust ELFs emit separate RX (.text) / R (.rodata) / RW (.data)
-            // LOAD segments that frequently share a boundary page. Mapping a
-            // fresh page per segment let the later segment clobber the earlier
-            // one — e.g. an R-only .rodata page overwriting the RX .text page,
-            // silently dropping the X bit so the very first user instruction
-            // faulted. Reuse the existing physical page instead; segments are
-            // ordered by ascending vaddr so the executable text maps first and
-            // its RX flags (which already permit reads) cover the shared page.
-            //
-            // The reuse lookup uses `translate_user`, not the permission-blind
-            // `translate`: the latter resolves *any* valid PTE, including the
-            // kernel's identity-mapped MMIO. An ELF with `p_vaddr =
-            // 0x0200_4000` therefore got the CLINT's physical address handed
-            // back and the memcpy below wrote attacker-chosen file bytes into
-            // CLINT registers in S-mode. `translate_user` requires
-            // VALID + USER + READ at every leaf level, so a kernel/MMIO leaf
-            // resolves to `None` and never becomes a memcpy destination.
-            //
-            // `write = false` is deliberate. The page being reused is
-            // typically the RX `.text` page a following `.rodata` segment
-            // shares; asking for WRITE would reject it and defeat the whole
-            // reuse branch. Write permission is not the question here — these
-            // are pages this function allocated moments ago and still owns,
-            // and their final PTE flags are what user mode will be held to.
+            // Adjacent segments can share a page. Merge permissions without replacing its frame.
             let phys = match vmm::translate_user(user_pt, va, false) {
                 Some(existing) => {
-                    // The page is already mapped by the previous segment,
-                    // which `check_page_sharing` above required to be mapped
-                    // exactly like this one: the widening below finds the
-                    // permissions already there and changes nothing. It
-                    // stays as the backstop it was before that check (an
-                    // `.rodata`/`.data` page widened, a `.text`/`.data` one
-                    // refused rather than made writable-executable).
-                    //
-                    // The other half of W^X is ours: `add_user_leaf_perms`
-                    // refuses WRITE onto an EXEC leaf, but nothing there
-                    // refuses EXEC onto a WRITE leaf. An executable segment
-                    // therefore never gets to reuse a page some earlier
-                    // segment already mapped — it must own its first page
-                    // outright. Real images satisfy this trivially (lld starts
-                    // the RX segment on the page after the read-only one, and
-                    // a writable one only after it); a crafted one that puts a
-                    // writable segment first fails closed.
+                    // An executable segment may not acquire a frame already used by another segment.
                     if flags.exec {
                         return None;
                     }
@@ -1065,13 +738,7 @@ fn load_elf_into(
                     existing
                 }
                 None => {
-                    // A page the segment's file bytes cover whole is
-                    // overwritten by the copy below before any task runs on
-                    // this table, so its zero-fill would be discarded
-                    // (~1,500 instructions a page, rv64). The test is the
-                    // copy's own: `copy_start == va`, `copy_end == page_end`
-                    // and the source in bounds, so the copy is certain to
-                    // run over all of it. Any other page is zeroed as before.
+                    // Skip zero-fill only when the file copy below covers this entire page.
                     let full = copy
                         && va >= p_vaddr
                         && p_vaddr.saturating_add(p_filesz) >= va.saturating_add(PAGE_SIZE)
@@ -1089,11 +756,6 @@ fn load_elf_into(
                     };
                     frames = frames.saturating_add(1);
                     let p = page.as_usize();
-                    // A map failure here means the VA is already occupied by
-                    // something we cannot write through (only reachable if the
-                    // ordering invariant above is ever broken). Ignoring it
-                    // used to leak `page` *and* leave the copy below writing
-                    // into a frame that is in no page table at all.
                     if vmm::map(user_pt, va, p, flags).is_err() {
                         let _ = pmm::free_page(page);
                         return None;
@@ -1102,22 +764,13 @@ fn load_elf_into(
                 }
             };
 
-            // The intersection of this page with the segment's file-backed
-            // range, at its offset in the page (`elf_bounds::page_copy`).
             if copy {
                 if let elf_bounds::PageCopy::Copy { dest, src, n } =
                     elf_bounds::page_copy(va, p_vaddr, p_offset, p_filesz, PAGE_SIZE, elf.len())
                 {
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            elf.as_ptr().add(src),
-                            // The allocator hands back a PHYSICAL page;
-                            // the kernel reaches it through its own
-                            // mapping. Identity on riscv64, the upper
-                            // half on aarch64.
-                            (azos_mm::addr::phys_to_virt(phys) + dest) as *mut u8,
-                            n,
-                        );
+                    let bytes = src.checked_add(n).and_then(|end| elf.get(src..end))?;
+                    if !crate::uptr::frame_write(phys, dest, bytes) {
+                        return None;
                     }
                 }
             }
@@ -1125,8 +778,6 @@ fn load_elf_into(
         }
     }
 
-    // An entry point the walk cannot vouch for is refused: off the ISA's
-    // instruction alignment, or not in a file-backed executable segment.
     let end = walk.finish();
     if !end.entry_ok {
         return None;
@@ -1136,16 +787,43 @@ fn load_elf_into(
         return None;
     }
     let (stack_req, native) = (end.stack_req, end.native);
+    let relro = match elf_bounds::relro_range(elf, hdr, PAGE_SIZE, native)
+        .and_then(|r| r.map_or(Ok((0, 0)), |r| r.placed(delta)))
+    {
+        Ok(range) => range,
+        Err(r) => {
+            azos_records::kwarn!("[EXEC] image REFUSED: {}", r);
+            return None;
+        }
+    };
     let relocatable = elf_bounds::check_native_layout(elf, hdr, native).and_then(|()| {
         // A streamed image's relocations are read once it is filled (`fill_elf_segments`).
         elf_bounds::check_relocs(elf, hdr, EXPECTED_MACHINE, copy && native, &mut |va, out| elf_bounds::read_loaded(elf, hdr, va, out))
     });
     if let Err(r) = relocatable {
-        azos_records::kwarn!("[EXEC] image REFUSED: {} (a native image may be relocated)", r);
+        azos_records::kwarn!("[EXEC] image REFUSED: {}", r);
+        *why = Some(match r {
+            elf_bounds::RelocReject::Interp => LoadError::Interp,
+            elf_bounds::RelocReject::ForeignInterp => LoadError::ForeignInterp,
+            _ => LoadError::Image,
+        });
         return None;
     }
-    // Canary (`user-stack-request-canary`): the request is not read, and every
-    // image gets the default stack. Never in a normal build.
+    // Relocated before the image is sealed and before any task runs in it. A streamed image is relocated once it is filled (`fill_elf_segments`).
+    if copy && native && delta != 0 {
+        let relocated = elf_bounds::apply_relocs(
+            elf,
+            hdr,
+            EXPECTED_MACHINE,
+            delta,
+            &mut |va, out| elf_bounds::read_loaded(elf, hdr, va, out),
+            &mut |at, word| user_bytes(user_pt, at, &mut [0u8; 0], Some(&word.to_le_bytes())),
+        );
+        if let Err(r) = relocated {
+            azos_records::kwarn!("[EXEC] image REFUSED: {} (relocating a moved image)", r);
+            return None;
+        }
+    }
     #[cfg(feature = "user-stack-request-canary")]
     let stack_req = {
         let _ = stack_req;
@@ -1155,9 +833,6 @@ fn load_elf_into(
         Ok(b) => b,
         Err(_) if !native => elf_bounds::foreign_stack_bytes(stack_req, PAGE_SIZE, USER_STACK_SIZE, USER_STACK_MAX),
         Err(elf_bounds::StackReject::OverMax(bytes)) => {
-            // The ceiling is the build's (Kconfig USER_STACK_MAX_KB): an image
-            // that needs more is built for another configuration, and a
-            // smaller stack than it asked for would be a fault at run time.
             azos_records::kwarn!(
                 "[LOAD] REFUSED: the image asks for a {} KiB stack, the build allows {} KiB (USER_STACK_MAX_KB)",
                 bytes / 1024, USER_STACK_MAX / 1024,
@@ -1165,35 +840,37 @@ fn load_elf_into(
             return None;
         }
     };
-    finish_user_space(user_pt, hdr.entry, brk_va, frames, stack)
+    let areas = if native { crate::aslr_draw::areas_for(stack) } else { Areas::FIXED };
+    finish_user_space(user_pt, end.entry, brk_va, frames, stack, relro, areas)
 }
 
-/// Is `va` in the area a user stack can occupy: from `USER_STACK_MAX` below
-/// [`USER_STACK_TOP`] up to it. Used to say so in the report of a user fault
-/// nothing resolved ([`finish_user_space`] maps only what the image asked for).
+/// Whether a fault falls where a user stack may be, moved or not.
 pub fn in_stack_area(va: usize) -> bool {
-    (USER_STACK_TOP - USER_STACK_MAX..USER_STACK_TOP).contains(&va)
+    (USER_STACK_FLOOR..USER_STACK_TOP).contains(&va)
 }
 
-/// The part of an address space every image gets — the stack, the vDSO and
-/// sigreturn pages, the kernel's entries, the SATP — after its segments are
-/// mapped in `user_pt`: the tail of [`load_elf_into`], and of
-/// [`load_elf_cached`] (SPAWNCACHE). `frames` counts the image's
-/// data frames so far; the stack's are added. Same teardown rule as
-/// [`load_elf_into`]: on `None` the caller destroys `user_pt`.
-fn finish_user_space(user_pt: usize, e_entry: u64, brk_va: usize, mut frames: u32, stack: usize) -> Option<ExecContext> {
-    // User stack: `stack` bytes (a whole number of pages, at most
-    // USER_STACK_MAX), eagerly. The gap between its bottom and
-    // USER_STACK_FLOOR stays unmapped, which is the guard below it: an
-    // overflow past the request faults instead of running into a mapping.
-    let stack_bottom = USER_STACK_TOP - stack;
-    let mut va = stack_bottom;
-    while va < USER_STACK_TOP {
+/// Finish the stack and merge kernel mappings last. On failure the caller owns the root.
+fn finish_user_space(
+    user_pt: usize,
+    e_entry: u64,
+    brk_va: usize,
+    mut frames: u32,
+    stack: usize,
+    relro: (usize, usize),
+    areas: Areas,
+) -> Option<ExecContext> {
+    // Leave the unused part of the maximum stack range unmapped as a guard.
+    let top = areas.stack_top;
+    // Noted first: a window recorded since the draw is found here, and a later one is refused. The fixed top is no draw.
+    vmm::note_stack(user_pt, top - stack, top);
+    if top != USER_STACK_TOP && vmm::device_window_in(top - stack, top) {
+        azos_records::kwarn!("[EXEC] refused: a device window was mapped where the stack was drawn");
+        return None;
+    }
+    let mut va = top - stack;
+    while va < top {
         frames = frames.saturating_add(1);
-        // Canary: every stack page but the top one (start seed and arguments)
-        // is left to the reservation `exec_admit` makes, so a `mem = "locked"`
-        // task faults and its gate row fails. Never in a normal build.
-        if cfg!(feature = "mem-locked-canary") && va < USER_STACK_TOP - PAGE_SIZE {
+        if cfg!(feature = "mem-locked-canary") && va < top - PAGE_SIZE {
             va += PAGE_SIZE;
             continue;
         }
@@ -1208,31 +885,7 @@ fn finish_user_space(user_pt: usize, e_entry: u64, brk_va: usize, mut frames: u3
         va += PAGE_SIZE;
     }
 
-    // The vDSO code page, read-execute (`vdso::VDSO_CODE_VA`; the data page
-    // is `map_vdso`'s, once the address space exists): every native syscall
-    // entry and the riscv64 Linux sigreturn trampoline. Shared, never written
-    // by a task: a fork shares the leaf as it is (`cow::fork_cow`), teardown
-    // never frees it, and under SYSCALL_VDSO_ONLY no task can unmap it. An
-    // image without it could not make one native call, so it is refused.
-    let code = vdso::code_page_phys();
-    let code_mapped = code != 0
-        && VDSO_FITS_BELOW_USER_CEILING
-        && vdso::VDSO_CODE_VA + PAGE_SIZE <= USER_STACK_TOP
-        && vmm::map(user_pt, vdso::VDSO_CODE_VA, code, PagePerms { accessed: true, ..PagePerms::USER_RX }).is_ok();
-    if !code_mapped {
-        azos_records::kwarn!("[EXEC] refused: the vDSO code page is not mapped at {:#x}", vdso::VDSO_CODE_VA);
-        return None;
-    }
-
-    // ── Kernel entries — LAST, and after this point nothing may fail ────────
-    //
-    // Refuse the image if merging the kernel's mappings would have to drop one
-    // of them because a user mapping already owns the slot. Losing, say, the
-    // CLINT in this address space is not a load-time error: the process starts
-    // and then the first timer interrupt taken under its SATP faults in S-mode
-    // on an address the kernel believes is identity-mapped. Checking before
-    // the copy also keeps the teardown above valid — it must never see a page
-    // table holding pointers into the kernel's own tables.
+    // Refuse collisions before grafting shared kernel tables into the root.
     if let Some((vpn2, vpn1)) = vmm::kernel_entry_collision(user_pt) {
         azos_records::kwarn!(
             "[EXEC] refused: image occupies kernel slot VPN2={} VPN1={}",
@@ -1241,15 +894,10 @@ fn finish_user_space(user_pt: usize, e_entry: u64, brk_va: usize, mut frames: u3
         return None;
     }
 
-    // Copy kernel L2/L1 entries into the user PT so that the trap handler
-    // (trap_vector at ~0x80200000) and MMIO (UART, CLINT, etc.) are
-    // reachable in S-mode when an ecall fires with the user PT active.
-    // Kernel pages have no USER bit — U-mode cannot access them directly.
     vmm::copy_kernel_entries_to_user(user_pt);
 
     let user_satp = crate::asid::new_root_word(user_pt) as u64;
-    let user_sp   = start_seed::START_SEED_VA as u64;
-    // sstatus: SPP=0 (U-mode), SPIE=1 (enable interrupts after SRET), SIE=0
+    let user_sp   = start_seed::seed_va(top) as u64;
     let sstatus   = 1u64 << 5; // SPIE
 
     Some(ExecContext {
@@ -1257,76 +905,40 @@ fn finish_user_space(user_pt: usize, e_entry: u64, brk_va: usize, mut frames: u3
         entry:   e_entry,
         user_sp,
         stack,
+        areas,
         sstatus,
         user_pt: user_pt as u64,
         brk:     vmm::heap_floor(brk_va) as u64,
         frames,
+        relro,
+        aslr_delta: 0,
     })
 }
 
-// ── SRET to user mode ─────────────────────────────────────────────────────────
-
-/// The tag slot of a user trap frame ([`ArchPlatform::user_frame_tag`]), for
-/// the `tag_off` asm operands below.
 #[cfg(target_arch = "riscv64")]
 const USER_FRAME_TAG_OFF: isize = <azos_arch::ArchImpl as ArchPlatform>::USER_FRAME_TAG_OFF;
 
-/// Switch from kernel S-mode to user U-mode.  Never returns.
-///
-/// Sets sscratch = current kernel SP (so the next U-mode trap can find the
-/// kernel stack), switches to the user page table, then SRETs to `entry`.
+/// Enter the initial user image on the current hart.
 ///
 /// # Safety
 /// Caller must guarantee `entry` and `user_sp` are valid user-space addresses.
 #[cfg(target_arch = "riscv64")]
 pub unsafe fn sret_to_user(entry: usize, user_sp: usize, satp: usize, seed_word: u64) -> ! {
+    crate::asid::enter_user_barrier();
+    let satp = crate::asid::enter_user_root(satp);
     let tag = ARCH.user_frame_tag(crate::scheduler::current_is_foreign());
     ARCH.user_entry_prepare(satp);
     let sspie: usize = 1 << 5; // SPIE bit — interrupts enabled in U-mode
     core::arch::asm!(
-        // `sstatus` first: it clears SIE, and an interrupt taken after `sepc`
-        // is set but before interrupts are off overwrites `sepc` with kernel
-        // text, sending the `sret` below into U-mode at a kernel address.
-        // See the long note in `sret_to_user_forked`, where the same ordering
-        // was measured killing a forked child before its first instruction.
-        // This path runs once per exec rather than once per fork, so its
-        // exposure was far lower -- not absent.
+        // Mask interrupts before writing sepc so an intervening trap cannot overwrite it.
         "csrw  sstatus, {sspie}",   // SPP=0 (U-mode), SPIE=1, SIE=0
         "csrw  sepc, {entry}",      // sepc = user entry point
         "csrw  sscratch, sp",       // sscratch = kernel SP (for re-entry)
-        // Chain E commit 8: the tag of every U-mode trap frame this task
-        // will have (they all sit at sscratch - frame size): see
-        // `ArchPlatform::user_frame_tag`. Below sp, dead stack, interrupts off.
         "sd    {tag}, {tag_off}(sp)",
         "csrw  satp, {satp}",       // switch page table
         "sfence.vma zero, zero",
         "mv    sp, {user_sp}",      // switch to user stack
-        // Clear the register file except for the entry arguments and tp.
-        //
-        // **WHY the old version was a live kernel-pointer leak.** Only the
-        // argument registers were cleared, so a fresh process entered its ELF
-        // entry point with `ra`, `gp`, `t0..t6` and `s0..s11` still holding
-        // whatever the kernel task that ran the loader had left in them.
-        // Observed in a real run: `regs[1] (ra) = 0x8020198a`, a kernel text
-        // address, handed to ring 3 at every exec. That defeats any layout
-        // randomisation and gives an unprivileged task a free oracle.
-        //
-        // It was also a crash. Nothing in the RISC-V ELF entry ABI defines
-        // these registers, so a program is entitled to `ret` from a leaf that
-        // never set `ra` — and that jumps straight into kernel text. Measured:
-        // `[PAGE FAULT] Instruction page fault at 0x80244110` (inside
-        // `_start`..`_text_end`), task killed. The guard held, so this was
-        // never an escalation, but the pointer had no business being there.
-        //
-        // **And K-C11 made it inheritable.** Now that fork faithfully copies
-        // the parent's whole register file to the child, a parent that never
-        // overwrote its garbage `ra` passes it on. Fixing the loader is what
-        // stops the garbage existing in the first place; the fork path is
-        // correct to copy whatever it finds.
-        //
-        // `sp` is set above and `tp` is deliberately left holding the kernel's
-        // hart id — see `sret_to_user_forked` for why touching it is the one
-        // change that would reintroduce K-A11.
+        // Only sp, tp and the seed argument survive entry into the new image.
         "li ra,0", "li gp,0",
         "li t0,0","li t1,0","li t2,0","li t3,0","li t4,0","li t5,0","li t6,0",
         "li s0,0","li s1,0","li s2,0","li s3,0","li s4,0","li s5,0",
@@ -1345,43 +957,31 @@ pub unsafe fn sret_to_user(entry: usize, user_sp: usize, satp: usize, seed_word:
     )
 }
 
-/// aarch64: a task's first entry into a fresh EL0 image — the ISA
-/// counterpart of the RISC-V `sret` body above.
-///
-/// Delegates to the kernel's `aarch64_enter_user`
-/// (`kernel/src/entry/aarch64.rs`), which builds an ordinary `TrapFrame`
-/// (only the seed argument populated — no kernel register value reaches
-/// ring 3, `x18` included; `SPSR_EL1` = EL0t with DAIF clear; `ELR_EL1` =
-/// `entry`; `SP_EL0` = `user_sp`), drops the task's lazy FP state, and
-/// returns through the same `trap_return` tail every trap uses
-/// (`kernel/src/entry/aarch64/asm/trap_entry.S`): DAIF masked before
-/// `ELR_EL1`/`SPSR_EL1`/`SP_EL0`/`TTBR0_EL1` are written (the ordering this
-/// function used to carry its own copy of), `TTBR0_EL1` switched only when
-/// `satp != 0`. One EL0-return sequence instead of three.
-///
-/// # Safety
-/// Caller must guarantee `entry` and `user_sp` are valid user-space
-/// addresses and `satp` (a `TTBR0_EL1` physical address, or `0` to keep the
-/// table already installed) names a page table that maps `entry` as
-/// EL0+executable and `user_sp`'s page as EL0+writable.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-pub unsafe fn sret_to_user(entry: usize, user_sp: usize, satp: usize, seed_word: u64) -> ! {
-    unsafe extern "C" {
-        fn aarch64_enter_user(entry: u64, user_sp: u64, ttbr0: u64, seed_word: u64) -> !;
-    }
-    unsafe { aarch64_enter_user(entry as u64, user_sp as u64, satp as u64, seed_word) }
+unsafe extern "C" {
+    #[link_name = "aarch64_enter_user"]
+    fn enter_user(entry: u64, user_sp: u64, root: u64, seed_word: u64) -> !;
+    #[link_name = "aarch64_enter_user_forked"]
+    fn enter_user_forked(entry: u64, root: u64, regs: *const crate::task::UserRegs) -> !;
 }
 
-/// x86_64: delegates to the kernel's `x86_64_enter_user`
-/// (`kernel/src/entry/x86_64.rs`), which builds a `TrapFrame` (seed in RDX, user selectors, IF set) and returns through `trap_entry.S`'s
-/// `trap_return` like every trap: CR3 when `satp != 0`, the initial FP
-/// state, then `iretq`.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+unsafe extern "C" {
+    #[link_name = "x86_64_enter_user"]
+    fn enter_user(entry: u64, user_sp: u64, root: u64, seed_word: u64) -> !;
+    #[link_name = "x86_64_enter_user_forked"]
+    fn enter_user_forked(entry: u64, root: u64, regs: *const crate::task::UserRegs) -> !;
+}
+
+/// # Safety
+/// The selected table must map the entry executable and stack writable in user mode.
+/// A zero root keeps the installed table.
+#[cfg(all(target_os = "none", any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub unsafe fn sret_to_user(entry: usize, user_sp: usize, satp: usize, seed_word: u64) -> ! {
-    unsafe extern "C" {
-        fn x86_64_enter_user(entry: u64, user_sp: u64, cr3: u64, seed_word: u64) -> !;
-    }
-    unsafe { x86_64_enter_user(entry as u64, user_sp as u64, satp as u64, seed_word) }
+    crate::asid::enter_user_barrier();
+    let satp = crate::asid::enter_user_root(satp);
+    // SAFETY: the caller supplies the executable entry and writable stack in this root.
+    unsafe { enter_user(entry as u64, user_sp as u64, satp as u64, seed_word) }
 }
 
 /// Any further ISA: not ported.
@@ -1390,64 +990,21 @@ pub unsafe fn sret_to_user(_entry: usize, _user_sp: usize, _satp: usize, _seed_w
     todo!("sret_to_user: not ported to this ISA")
 }
 
-/// SRET into user mode restoring a forked child's **complete** register file
-///. Fork-only; a fresh `exec` still uses [`sret_to_user`].
-///
-/// `regs` is the parent's trap frame in `x0..x31` order. It must point at
-/// memory reachable *after* `satp` is switched — in practice the caller's
-/// kernel stack; see `scheduler::take_current_task_fork_ctx`.
-///
-/// ## What is deliberately NOT restored
-///
-/// **`tp` (x4) IS restored**: the child gets its
-/// parent's thread pointer, which a Linux (musl) child dereferences at once
-/// for its thread descriptor. This was skipped while `trap_entry.S` ran the
-/// kernel on the user's `tp`; since K-C16 every trap from U-mode re-derives the
-/// kernel `tp` (the hart id) from `stvec`, so a user `tp` never reaches kernel
-/// context and the K-A11 concern no longer applies.
-///
-/// **`x0`** is hardwired zero, and **`a0`** is forced to 0 last: `fork()`
-/// returns 0 in the child, and that must survive the restore.
+/// Restore the child's user registers, with zero as the fork result.
 ///
 /// # Safety
-/// Switches `satp` and never returns. `entry`, `satp` and `regs` must all
-/// describe the same, fully-published child context.
+/// The entry, root and registers must describe the same published child.
+/// The register image must remain readable after switching roots.
 #[cfg(target_arch = "riscv64")]
 pub unsafe fn sret_to_user_forked(entry: usize, satp: usize, regs: &crate::task::UserRegs) -> ! {
+    crate::asid::enter_user_barrier();
+    let satp = crate::asid::enter_user_root(satp);
     let tag = ARCH.user_frame_tag(crate::scheduler::current_is_foreign());
     ARCH.user_entry_prepare(satp);
     let sspie: usize = 1 << 5; // SPIE — interrupts enabled in U-mode, SPP=0
     let base = regs.as_ptr();
     core::arch::asm!(
-        // **`sstatus` BEFORE `sepc`, and the order is the whole point.**
-        //
-        // `sspie` clears SIE, so this write is what closes the door on S-mode
-        // interrupts. Writing `sepc` first left exactly one instruction
-        // boundary during which interrupts were still enabled and `sepc`
-        // already held the user entry point. An interrupt taken there makes
-        // the hardware overwrite `sepc` with the address of the very next
-        // instruction; the trap handler saves and restores that value and
-        // returns here in S-mode, so the CSR now points at kernel text
-        // instead of the user program. Execution then walks on through
-        // `satp`, restores the register block and `sret`s -- straight to a
-        // kernel address in U-mode. Instruction page fault, "Killing user
-        // task", and a forked child that never executed one byte of its own
-        // code.
-        //
-        // Measured, not theorised: one run in a hundred of the ring-3
-        // `ipctest` scenario lost a phase-A child this way. `tid=129` appears
-        // nowhere in 56,509 lines of that log, the only `[PAGE FAULT]` in two
-        // hundred captured runs sits between two forks, and its address --
-        // 0x80240b52 in that build -- disassembles to exactly the
-        // `csrw sstatus` that followed the `csrw sepc`. The parent then
-        // blocked forever in `fast_ipc_accept` waiting for two hundred calls
-        // from a task the kernel had killed at birth, which is what the
-        // scenario reported as an unexplained wedge.
-        //
-        // With SIE cleared first, every CSR write and the whole register
-        // restore below are atomic with respect to interrupts.
-        //
-        // CSRs first: every asm input is consumed before any GPR is clobbered.
+        // Mask interrupts before setting sepc. A trap would replace the child's resume PC.
         "csrw  sstatus, {sspie}",
         "csrw  sepc, {entry}",
         "csrw  sscratch, sp",        // kernel SP, for the next trap's re-entry
@@ -1500,54 +1057,14 @@ pub unsafe fn sret_to_user_forked(entry: usize, satp: usize, regs: &crate::task:
     )
 }
 
-/// aarch64 counterpart of the riscv64 `sret_to_user_forked` above — a
-/// forked child's first entry into EL0 with the parent's **complete**
-/// AArch64 EL0 context (31 GPRs, `SP_EL0`, `SPSR_EL1`, `TPIDR_EL0`, the FP
-/// state) from `regs` ([`crate::task::UserRegs`],
-/// `azos_arch::fork_regs::ForkRegs` on this ISA — see that struct's
-/// module doc for why it is not `[u64; 32]`), x0 = 0, resuming at `entry`.
-///
-/// Delegates to the kernel's `aarch64_enter_user_forked`
-/// (`kernel/src/entry/aarch64.rs`), which makes the parent's FP state the
-/// child's saved lazy-FP state, builds a `TrapFrame` from `regs` and
-/// returns through the same `trap_return` tail every trap uses
-/// (`kernel/src/entry/aarch64/asm/trap_entry.S`), `TPIDR_EL0` written with
-/// IRQs masked just before it.
-///
-/// `entry` is the child's `ELR_EL1` — already the correct "instruction
-/// after the parent's `svc`" value computed by `sys_fork_impl`'s
-/// `child_resume_pc` (aarch64's raw `ELR_EL1`, UNCHANGED — the ARM ARM
-/// already leaves it past the `svc`, unlike RISC-V's `sepc`). `SPSR_EL1` is
-/// restored verbatim from `regs`: NZCV/DAIF at the instant of the parent's
-/// `svc` are part of what the child clones.
-///
 /// # Safety
-/// Switches `TTBR0_EL1` and never returns. `entry`, `satp` and `regs` must
-/// all describe the same, fully-published child context — same contract as
-/// riscv64's `sret_to_user_forked`.
-#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+/// The entry, root and saved registers must describe the same published child.
+#[cfg(all(target_os = "none", any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub unsafe fn sret_to_user_forked(entry: usize, satp: usize, regs: &crate::task::UserRegs) -> ! {
-    unsafe extern "C" {
-        fn aarch64_enter_user_forked(
-            entry: u64,
-            ttbr0: u64,
-            regs: *const crate::task::UserRegs,
-        ) -> !;
-    }
-    unsafe { aarch64_enter_user_forked(entry as u64, satp as u64, regs) }
-}
-
-/// x86_64: delegates to the kernel's `x86_64_enter_user_forked`
-/// (`kernel/src/entry/x86_64.rs`): the child's registers from `regs`
-/// (`azos_arch::fork_regs::ForkRegs`, with its XSAVE image), rax = 0, FS/GS
-/// bases, then `trap_return`'s `iretq`. `entry` is the parent's RIP after
-/// its `syscall`, unchanged (`child_resume_pc`).
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
-pub unsafe fn sret_to_user_forked(entry: usize, satp: usize, regs: &crate::task::UserRegs) -> ! {
-    unsafe extern "C" {
-        fn x86_64_enter_user_forked(entry: u64, cr3: u64, regs: *const crate::task::UserRegs) -> !;
-    }
-    unsafe { x86_64_enter_user_forked(entry as u64, satp as u64, regs) }
+    crate::asid::enter_user_barrier();
+    let satp = crate::asid::enter_user_root(satp);
+    // SAFETY: the caller supplies the published register image for this entry and root.
+    unsafe { enter_user_forked(entry as u64, satp as u64, regs) }
 }
 
 /// Any further ISA: not ported.
@@ -1556,41 +1073,16 @@ pub unsafe fn sret_to_user_forked(_entry: usize, _satp: usize, _regs: &crate::ta
     todo!("sret_to_user_forked: not ported to this ISA")
 }
 
-// ── User-space memory access ──────────────────────────────────────────────────
-
-/// Lowest address a task WITHOUT a user page table may hand the copy helpers
-/// below. A kernel task (the boot hart before the scheduler, `autorun`, the
-/// kernel side of `kcall`) legitimately passes kernel pointers (a MsgDesc on
-/// its own stack, a heap buffer) through the same syscall handlers a ring-3
-/// task reaches, and those pointers sit at and above the user ceiling
-/// ([`USER_STACK_TOP`]: RAM on riscv64 and aarch64's identity range, the
-/// higher half on x86_64 and aarch64's kernel half). An address BELOW it is a
-/// user address, and a task with no user page table has no mapping for it: the
-/// raw copy the helpers used to do there stored through a VA the hart's
-/// translation root does not map (`SUM=0` on riscv64, no `TTBR0` entry on
-/// aarch64) and ended the machine in `[FATAL] Kernel page fault` (seen once,
-/// riscv64 `-smp 4`, host load 17-25: task `thread`, store to `0x14fb8`,
-/// on the GPIO driver's volume). It is a refusal now,
-/// `false` (Fault to the caller), and logged with the task's identity.
-///
-/// K1 (riscv64 with RAM at 0) is the one layout with kernel memory below the
-/// ceiling (see [`USER_STACK_TOP`]); it keeps the old, unchecked behaviour,
-/// which is no worse than it was.
+/// Lowest kernel-context address accepted by the user-copy routines.
 const KERNEL_CTX_FLOOR: usize = kernel_ctx::floor(RAM_BASE, USER_STACK_TOP, <azos_arch::ArchImpl as ArchPlatform>::KERNEL_BELOW_USER_CEILING);
 
-/// The pure half of the rule (floor and test), in its own file so the host
-/// tests (`tests/host/sched-wake-tests`) compile it as it is.
 #[path = "kernel_ctx.rs"]
 pub mod kernel_ctx;
 
-/// Calls refused by [`kernel_ctx_addr_ok`], since boot. Read by the ktest that
-/// pins the refusal (`copyout_refused_in_kernel_context`).
 static KERNEL_CTX_REFUSALS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 /// Refusals that were also printed: the first few say who, the rest only count.
 const KERNEL_CTX_REFUSALS_LOGGED: u32 = 4;
 
-/// ktest canary (`copyout-raw-kernel-ctx`): the floor is not enforced, as
-/// before the refusal existed.
 #[cfg(feature = "ktest")]
 static KTEST_RAW_KERNEL_CTX: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
@@ -1605,22 +1097,7 @@ pub fn kernel_ctx_refusals() -> u32 {
     KERNEL_CTX_REFUSALS.load(core::sync::atomic::Ordering::Relaxed)
 }
 
-/// May a task with no user page table name `addr` to a copy helper (`op`)?
-/// `true` for a kernel address. `false`, counted and (the first few) logged
-/// with the task's identity, for a user-range one: such a task has nothing to
-/// translate it with, so it is a kernel task holding a user pointer that is
-/// not its own.
-///
-/// The other way to get here, a ring-3 task whose `current_user_pt()` read
-/// `0` because the lookup landed on another hart's slot (the id read and the
-/// slot load are two steps, and a tick between them could move the task), is
-/// closed at its source: `current_user_pt()` masks interrupts across the pair
-/// (`scheduler/budget.rs`), so the answer is always the running task's own.
-/// What is left to reach this branch with a ring-3 task is a slot that really
-/// holds `user_pt == 0` while the task runs on a user root, an inconsistency
-/// that is a bug of its own and must not pass as a refusal: the log carries
-/// the slot's `satp` against the kernel root's, and `user_pt` read again, so
-/// a refusal with `satp != kernel root` is that bug, not a kernel caller.
+/// Reject user-range pointers when the caller has no user page table.
 #[inline(always)]
 fn kernel_ctx_addr_ok(addr: usize, len: usize, op: &'static str) -> bool {
     #[cfg(feature = "ktest")]
@@ -1651,55 +1128,17 @@ fn kernel_ctx_refuse(addr: usize, len: usize, op: &'static str) -> bool {
     false
 }
 
-/// Copy `len` bytes FROM user virtual address `user_src` INTO kernel buffer `kernel_dst`.
-///
-/// When the current task has a user PT (user_pt != 0), each source page is
-/// resolved with `VALID + USER + READ` (kernel/MMIO addresses rejected; a
-/// reserved page committed through [`vmm::translate_user`]) and copied from
-/// the kernel's map of its frame, the walk and the copy in one access section
-/// (`azos_mm::uaccess`: no concurrent unmap frees the frame under the copy).  For kernel tasks (user_pt == 0) a kernel
-/// pointer ([`KERNEL_CTX_FLOOR`] and above) is used directly and a user-range
-/// one is REFUSED; a ring-3 task never gets here (a task that ran an ELF via
-/// `exec_user`, or a forked child or thread, has `user_pt != 0` set before it
-/// can issue a syscall), and one that does is refused, not written through.
-///
-/// Hostile-input handling (must never panic under `overflow-checks = true`):
-///   - `len == 0` → success, no walk.
-///   - `user_src + len` wrapping the address space → reject.
-///   - a range that starts in valid user memory and crosses into an unmapped
-///     or non-USER page → reject at that page (whole-range validation).
-///   - NULL / near-NULL → the zero page is not USER-mapped → reject.
-///
-/// Returns `true` on success, `false` on any unmapped/forbidden page.
-///
-/// **O3.2 (PAN/SUM) — why the [`UserAccess`] guard around
-/// this function's own access does not protect THIS access.** The
-/// per-page read (`azos_mm::uaccess`) goes through `azos_mm::addr::phys_to_virt(pa)`
-/// — the kernel's OWN mapping of that physical frame (`U=0`/no `AP_EL0` on
-/// aarch64; a plain kernel VA on riscv64), never the user's own `U=1`/
-/// `AP_EL0` mapping of the same page. Neither PAN nor `SUM=0` gates a
-/// `U=0` translation at all, so `translate_user`'s own permission check
-/// (`VALID + USER + READ`) is what makes this specific line safe, not the
-/// guard. The guard is placed here anyway, matching the coordinator's
-/// explicit instruction, as the narrow, auditable window this codebase's
-/// ONE legitimate user-memory reader opens — so a FUTURE change to this
-/// function (or a different function that copies its shape) which starts
-/// dereferencing the user's own VA directly, instead of going through
-/// `phys_to_virt`, still faults outside this window instead of silently
-/// working. The bug PAN/SUM catch lives in code that skips this function
-/// entirely.
+/// Copy readable user pages into a kernel buffer. The walk and copy share a pin on each frame.
+/// A caller without a user root may supply kernel addresses only.
+/// A failed copy can leave a prefix in the destination.
 pub fn copy_from_user(kernel_dst: *mut u8, user_src: usize, len: usize) -> bool {
     if len == 0 { return true; }
-    // Reject a length that wraps `user_src` past the end of the address space.
-    // Once this holds, every `user_src + done` below (done < len) is provably
-    // non-overflowing.
     if user_src.checked_add(len).is_none() { return false; }
 
     let user_pt = crate::scheduler::current_user_pt();
     if user_pt == 0 {
-        // Kernel task: a kernel pointer is used as it is, a user-range one is
-        // refused ([`KERNEL_CTX_FLOOR`]).
         if !kernel_ctx_addr_ok(user_src, len, "copy_from_user") { return false; }
+        // SAFETY: kernel-context callers supply disjoint live buffers of at least len bytes.
         unsafe { core::ptr::copy_nonoverlapping(user_src as *const u8, kernel_dst, len); }
         return true;
     }
@@ -1709,73 +1148,26 @@ pub fn copy_from_user(kernel_dst: *mut u8, user_src: usize, len: usize) -> bool 
     azos_mm::uaccess::copy_in(user_pt, kernel_dst, user_src, len)
 }
 
-/// [`copy_from_user`] that never faults a page in: `true` only when every byte
-/// was resident and readable. Takes no lock and allocates nothing.
+/// Copy only resident, readable bytes without faulting or taking a lock.
 pub fn copy_from_user_resident(kernel_dst: *mut u8, user_src: usize, len: usize) -> bool {
     let user_pt = crate::scheduler::current_user_pt();
     if user_pt == 0 {
-        // Kernel task: a kernel pointer, nothing to fault in.
         return copy_from_user(kernel_dst, user_src, len);
     }
     azos_mm::uaccess::copy_in_resident(user_pt, kernel_dst, user_src, len) == len
 }
 
-/// Copy `len` bytes FROM kernel buffer `kernel_src` INTO user virtual address `user_dst`.
-///
-/// Each destination page is validated via [`vmm::translate_user`] with
-/// `write = true`, which enforces `VALID + USER + WRITE` and rejects
-/// kernel/MMIO addresses. A copy-on-write page (shared read-only after
-/// `fork`) is broken into a private copy before the write, so a legitimate
-/// post-fork write lands in the caller's own page instead of the previously
-/// unchecked path silently writing the page still shared with the parent.
-///
-/// Same hostile-input handling as [`copy_from_user`]: `len == 0` → success,
-/// wrapping range → reject, cross into non-USER/unmapped page → reject,
-/// NULL → reject. Never panics.
-///
-/// Returns `true` on success, `false` on any forbidden/unmapped page.
-/// Can `len` bytes be written at `user_dst` right now?
-///
-/// **NO PRODUCTION CALLER TODAY, and that is deliberate.**
-/// All three callers this was written for
-/// (`sys_port_wait_typed`, `sys_driver_poll_event`, `sys_driver_fetch_request`)
-/// moved to [`user_range_prepare_write`], because each of them CONSUMES
-/// something it cannot put back and therefore needs a guarantee rather than an
-/// answer: a copy-on-write leaf reports writable here and can still fail in
-/// `copy_to_user` when the COW break finds no free page.
-///
-/// Kept rather than deleted, by the owner's call: this is the honest
-/// non-mutating query that decision 100c produced, and the rule it embodies —
-/// a function named as a question must not allocate — is the reason
-/// `user_range_prepare_write` had to be a separate, differently-named
-/// function instead of this one quietly regaining its side effect.
-///
-/// **If you are about to use this: are you sure you do not want
-/// `user_range_prepare_write`?** Anything that consumes state before copying
-/// out does.
-///
-/// The check a syscall needs BEFORE it does something it cannot undo.
-///
-/// `copy_to_user` reports failure after the fact, which is fine when the
-/// syscall has only read state — it returns an error and nothing is lost. It is
-/// not fine when the syscall has already consumed something. Two handlers were
-/// found doing exactly that: `sys_driver_fetch_request` POPS a client's request
-/// off the queue and then copies it out, and `sys_driver_poll_event` clears the
-/// latched IRQ flag and then copies. A destination whose base is mapped but
-/// whose tail runs into an unmapped page — the narrowest possible bad pointer,
-/// and one a buggy driver hits by accident — makes the copy fail, the syscall
-/// return -1, and the request or the interrupt is gone. No other consumer will
-/// ever see it and the client waits forever.
-///
-/// Walks the same pages, with the same write permission, that `copy_to_user`
-/// would. The answer is a snapshot: another thread of the process (`munmap`,
-/// `mprotect`), the reclaimer or a fork can change the table right after it,
-/// and the copy that follows then fails cleanly (each of its pages is walked
-/// again inside an access section, `azos_mm::uaccess`).
-///
-/// In kernel context (no user page table) the answer is the one `copy_to_user`
-/// gives: yes for a kernel address, no for a user-range one
-/// ([`KERNEL_CTX_FLOOR`]).
+/// Copy the resident prefix without taking a lock. A kernel task has no user pages.
+pub fn user_copy_resident(user: usize, kernel: *mut u8, len: usize, to_user: bool) -> usize {
+    match crate::scheduler::current_user_pt() {
+        0 => 0,
+        pt if to_user => azos_mm::uaccess::copy_out_resident(pt, user, kernel, len),
+        pt => azos_mm::uaccess::copy_in_resident(pt, kernel, user, len),
+    }
+}
+
+/// Sample write permission without breaking copy-on-write or committing reserved pages.
+/// Concurrent mapping changes can invalidate the result before the copy.
 pub fn user_range_writable(user_dst: usize, len: usize) -> bool {
     if len == 0 { return true; }
     if user_dst.checked_add(len).is_none() { return false; }
@@ -1785,105 +1177,14 @@ pub fn user_range_writable(user_dst: usize, len: usize) -> bool {
     let mut done = 0usize;
     while done < len {
         let va = user_dst + done;
-        // **A question, not an action**.
-        //
-        // This used to call `translate_user(.., true)`, which on a COW leaf
-        // runs `handle_cow_fault` and ALLOCATES a private copy. So a range
-        // that was only being CHECKED got its pages copied, and a check that
-        // then failed for another reason had already paid for them — a
-        // function named as a query, mutating the address space.
-        //
-        // The probe reports a COW leaf as writable, because a write to it will
-        // succeed: `copy_to_user` breaks the COW at the moment it is needed.
-        //
-        // **NO TEST PROVES THIS, and here is what one would need.** A test was
-        // written and withdrawn because its canary did not discriminate: a
-        // freshly mapped COW page has refcount 1, so `handle_cow_fault` takes
-        // its sole-owner path and flips `WRITE` in place WITHOUT allocating —
-        // the page count a test watches never moves, with or without this fix.
-        // A real test has to build a page with refcount >= 2 (via the COW
-        // refcount table, `crates/core/mm/src/cow_table.rs`) so the handler must
-        // copy, and then assert the leaf still lacks `WRITE` afterwards, which
-        // needs a flags accessor this crate does not have today.
-        // Every caller of this function validates a fixed, small output buffer
-        // (8 bytes, a `PortEvent`, a `DriverRequest`) — none takes a length
-        // from ring 3 — so this was never the memory-amplification vector it
-        // first looked like. It is a correctness-of-naming fix, priced as one.
         if !vmm::user_write_would_be_permitted(user_pt, va) { return false; }
         done += (PAGE_SIZE - (va & (PAGE_SIZE - 1))).min(len - done);
     }
     true
 }
 
-/// Make `len` bytes at `user_dst` writable NOW, so the `copy_to_user` that
-/// follows cannot fail for a permission or allocation reason.
-///
-/// **This is an action, and it is named as one.** The COW break was removed
-/// from `user_range_writable` because a function named as a
-/// query must not mutate the address space — that stands. What 100c left
-/// behind is that the three callers never wanted a query: each of them
-/// CONSUMES something it cannot put back (`sys_port_wait_typed` dequeues an
-/// event, `sys_driver_poll_event` clears a latched IRQ,
-/// `sys_driver_fetch_request` pops a request) and then copies out. A query
-/// cannot give them what they need.
-///
-/// **The gap it closes, verified rather than reasoned:** a copy-on-write leaf
-/// answers `true` to `user_range_writable`, because a write to it *will*
-/// succeed — normally. `translate_user(.., true)` breaks the COW through
-/// `handle_cow_fault`, whose first act is `pmm::alloc_page()?`
-/// (`crates/core/mm/src/cow.rs:245`). Under memory exhaustion that returns `None`,
-/// `copy_to_user` answers `false`, and the event, the interrupt or the request
-/// is gone — the exact loss `user_range_writable` was introduced to prevent,
-/// reachable whenever the destination sits in a page the task has not written
-/// since it forked. Ring 3 can drive the allocator toward that state.
-///
-/// After this returns `true`, only another actor can revoke the permission
-/// before the copy: another thread of the process (`munmap`, `mprotect`), the
-/// reclaimer taking the page out, a fork write-protecting it. Each is a
-/// layout change the caller's own program raced or a page the copy commits
-/// again (`azos_mm::uaccess` faults a reclaimed page back in); this task's
-/// own fault handler is not the only writer of the table, as this comment
-/// used to say.
-///
-/// On a partial failure the pages already broken stay broken. That is the cost
-/// 100c objected to when a *check* paid it; here the caller was going to write
-/// every one of those pages anyway, and the failure path is an allocator that
-/// is already out of memory.
-///
-/// # NO TEST PROVES THIS, and here is what one would need
-///
-/// Three were written and withdrawn, each failing differently, which is why
-/// the reasons are recorded instead of the tests:
-///
-///  1. **Assert the destination's physical address moved by the end of the
-///     syscall.** It moves either way — `copy_to_user` breaks the COW a few
-///     lines after the pop. The canary passed 252/252 against the reverted
-///     fix. An end-state observable cannot separate "prepared before the pop"
-///     from "broken after it".
-///  2. **Drain the page allocator so the break must fail, then assert the
-///     request survived.** That genuinely discriminates, and it is the shape a
-///     real test wants — but `syscall-tests`' `serial()` does not cover
-///     `mmap_guards.rs`, whose tests compare frame identity and free-page
-///     counts and run concurrently. One new test became three red ones;
-///     restoring the arena in LIFO order did not fix it.
-///  3. **Test the two functions directly** (probe leaves the COW, preparation
-///     breaks it). It passed — and its canary turned those same two
-///     `mmap_guards` tests red, which showed they were passing only because of
-///     how many pages the new test happened to allocate. A test that holds two
-///     unrelated ones hostage to its allocation count is worse than none.
-///
-/// What is actually needed is per-test allocator isolation: `azos_mm` has
-/// `shim_reset`, but nothing gives one test its own arena. Until that exists,
-/// this function is held by reading — `handle_cow_fault`'s first statement is
-/// `pmm::alloc_page()?` at `crates/core/mm/src/cow.rs:245` — and not by the suite.
-/// Refcount 2 is the other half a real test must get right: at refcount 1 the
-/// handler flips `WRITE` in place without allocating, and nothing observable
-/// moves for either function.
-///
-/// In kernel context (no user page table) the answer is the one `copy_to_user`
-/// gives: `true` for a kernel address, `false` for a user-range one
-/// ([`KERNEL_CTX_FLOOR`]), so a prepare that said yes is never followed by a
-/// copy that refuses after the caller consumed something.
+/// Resolve every page for writing before consuming data that cannot be put back.
+/// May allocate and invalidate translations. The caller must be able to fault.
 pub fn user_range_prepare_write(user_dst: usize, len: usize) -> bool {
     if len == 0 { return true; }
     if user_dst.checked_add(len).is_none() { return false; }
@@ -1899,15 +1200,15 @@ pub fn user_range_prepare_write(user_dst: usize, len: usize) -> bool {
     true
 }
 
+/// Copy into writable user pages. Earlier pages may be written if a later page faults.
 pub fn copy_to_user(user_dst: usize, kernel_src: *const u8, len: usize) -> bool {
     if len == 0 { return true; }
     if user_dst.checked_add(len).is_none() { return false; }
 
     let user_pt = crate::scheduler::current_user_pt();
     if user_pt == 0 {
-        // Kernel task: see [`KERNEL_CTX_FLOOR`]. A user-range destination is
-        // refused, never stored through.
         if !kernel_ctx_addr_ok(user_dst, len, "copy_to_user") { return false; }
+        // SAFETY: kernel-context callers supply disjoint live buffers of at least len bytes.
         unsafe { core::ptr::copy_nonoverlapping(kernel_src, user_dst as *mut u8, len); }
         return true;
     }
@@ -1915,13 +1216,7 @@ pub fn copy_to_user(user_dst: usize, kernel_src: *const u8, len: usize) -> bool 
     azos_mm::uaccess::copy_out(user_pt, user_dst, kernel_src, len)
 }
 
-/// Compare-and-swap the current task's 32-bit user word at `user_addr`
-/// (4-aligned): `old` becomes `new` atomically against every other thread of
-/// the process, as a futex word needs (the robust list walk at a thread's
-/// exit). `Ok(())` on success, `Err(Some(current))` when the word held
-/// another value, `Err(None)` when it is not a writable user word. The page
-/// is validated as [`copy_to_user`]'s (`VALID + USER + WRITE`), and the CAS
-/// goes through the kernel's own mapping of the frame.
+/// Atomically replace an aligned user word. Report the observed value on mismatch or None on fault.
 pub fn user_cas_u32(user_addr: usize, old: u32, new: u32) -> Result<(), Option<u32>> {
     if user_addr & 3 != 0 {
         return Err(None);
@@ -1933,11 +1228,7 @@ pub fn user_cas_u32(user_addr: usize, old: u32, new: u32) -> Result<(), Option<u
     azos_mm::uaccess::cas_u32(user_pt, user_addr, old, new, true)
 }
 
-/// [`user_cas_u32`] that never faults: the page must already be writable
-/// (`vmm::translate_user_writable_nofault`), so a copy-on-write or not yet
-/// committed page answers `Err(None)` with nothing allocated and no TLB
-/// shootdown. For a caller under a spinlock (the PI futex table),
-/// which then drops it, calls [`fault_in_user_writable`] and retries.
+/// Attempt the CAS without resolving faults, including copy-on-write.
 pub fn user_cas_u32_nofault(user_addr: usize, old: u32, new: u32) -> Result<(), Option<u32>> {
     if user_addr & 3 != 0 {
         return Err(None);
@@ -1949,38 +1240,23 @@ pub fn user_cas_u32_nofault(user_addr: usize, old: u32, new: u32) -> Result<(), 
     azos_mm::uaccess::cas_u32(user_pt, user_addr, old, new, false)
 }
 
-/// Make the current task's user word at `user_addr` writable now, as a
-/// store from ring 3 would (break copy-on-write, commit a reserved page):
-/// `true` when it is. No lock may be held (it allocates and may shoot TLBs
-/// down). Linux `fault_in_user_writeable`.
+/// Resolve a write fault before retrying the CAS. The caller must hold no spinlock.
 pub fn fault_in_user_writable(user_addr: usize) -> bool {
     let user_pt = crate::scheduler::current_user_pt();
     user_pt != 0 && vmm::translate_user(user_pt, user_addr, true).is_some()
 }
 
-/// Copy a NUL-terminated C string from user space into `dst` (at most
-/// `dst.len()` bytes including the NUL). Returns the number of bytes copied
-/// (excluding the NUL) on success, or `None` on fault / missing terminator /
-/// forbidden address.
-///
-/// For user tasks this walks the page table **once per page** (not once per
-/// byte): a page is resolved via [`vmm::translate_user`] (enforcing
-/// `VALID + USER + READ`, so kernel/MMIO source addresses are rejected), then
-/// scanned for the NUL up to the page boundary, re-walking only when the
-/// scan crosses into the next page. `user_ptr + len` is guarded with
-/// `checked_add` so a near-`usize::MAX` pointer rejects instead of panicking
-/// under `overflow-checks = true`.
+/// Copy through the first NUL and return its offset. Faults and missing terminators return None.
 pub fn copy_cstr_from_user(dst: &mut [u8], user_ptr: usize) -> Option<usize> {
     let user_pt = crate::scheduler::current_user_pt();
     let mut len = 0usize;
 
     if user_pt == 0 {
-        // Kernel task: a kernel pointer, bounded by `dst`; a user-range one is
-        // refused ([`KERNEL_CTX_FLOOR`]).
         if !kernel_ctx_addr_ok(user_ptr, dst.len(), "copy_cstr_from_user") { return None; }
         loop {
             if len >= dst.len() { return None; }
             let va = user_ptr.checked_add(len)?;
+            // SAFETY: the kernel caller supplies a readable string through its NUL or the copy limit.
             let b = unsafe { *(va as *const u8) };
             dst[len] = b;
             if b == 0 { return Some(len); }
@@ -1988,69 +1264,18 @@ pub fn copy_cstr_from_user(dst: &mut [u8], user_ptr: usize) -> Option<usize> {
         }
     }
 
-    // User task — resolve and scan one page at a time, each page in one
-    // access section (uaccess-pin, see `copy_from_user`).
     azos_mm::uaccess::cstr_in(user_pt, dst, user_ptr)
 }
 
-// ── fork() ──────────────────────────────────────────────────────────────────
-
-/// The address the CHILD must resume at — "the instruction after the
-/// parent's syscall" — computed from the raw `sepc`/`ELR_EL1` this ISA's
-/// trap entry handed to `syscall_dispatch_out`.
-///
-/// **The two ISAs disagree about what that raw value already points at,
-/// and this is the one place fork's shared code must know it.** RISC-V's
-/// `kernel/src/entry/riscv64/trap.rs` passes `frame.sepc` UNADJUSTED — the hardware
-/// leaves `sepc` pointing AT the `ecall` itself, and the trap handler's own
-/// normal-return path only does `frame.sepc += 4` AFTER this call, on ITS
-/// copy of the frame (see that call site's own comment) — so the fork path
-/// must add the 4 bytes of `ecall`'s own encoding to land past it.
-/// aarch64's `kernel/src/entry/aarch64.rs` passes `frame.elr_el1`, and the
-/// ARM ARM (§D1.10, "Exceptions from an SVC, HVC, or SMC instruction")
-/// already defines `ELR_ELx` as the address AFTER the `svc` by the time any
-/// handler runs — `aarch64_trap_entry` never adds 4 to it, for the exact
-/// same self-test-observed reason documented on that function's SVC arm.
-///
-/// **Getting this wrong is silent, not a crash.** Before this function
-/// existed, `sys_fork_impl` did `sepc + 4` unconditionally — correct for
-/// RISC-V, but on aarch64 (where `sepc` here is already `ELR_EL1`,
-/// post-`svc`) it would have handed every forked child an entry PC one
-/// instruction PAST the one the parent's `svc` actually returns to,
-/// skipping whatever real instruction sits there — the same class of bug
-/// `aarch64_trap_entry`'s own SVC arm found and fixed for the non-fork
-/// return path, not yet fixed here because this path had no aarch64
-/// implementation to expose it until now.
 #[inline]
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 fn child_resume_pc(sepc: u64) -> u64 {
     ARCH.syscall_resume_pc(sepc)
 }
 
-// ── Fork-refusal diagnostics ────────────────────────────────────────────
-//
-// `sys_fork_impl` returns the ABI-frozen wire value `-1` from SIX distinct
-// sites, not five: `crates/core/libsys::fork` documents "negative on error" and
-// every userspace caller (`crates/core/libsys`, `userspace/*`) treats any
-// negative return as failure without inspecting a specific code, so
-// changing the wire value is a real ABI question this fix does not need to
-// answer -- `-1` stays. But that also means a `rc=-1` in a log cannot say
-// which of the six fired, which is exactly what mis-filed an aarch64
-// `fork+exit` failure as a known gap for a week. These counters make the
-// next occurrence name itself.
-//
-// Not extracted into its own file or crate: `crates/core/sched/src/lib.rs`'s
-// `mod` list is out of scope for this change (owned edit list), and
-// `crates/core/abi`'s own charter ("Pure types only -- no kernel internals, no
-// allocator") rules it out as a home for mutable runtime diagnostic state.
-// It stays inline where all six call sites already are. That also means it
-// is NOT reachable by any host `#[path]` pull -- `process.rs` is the
-// RV64+aarch64 task-table/ELF-loader module `tests/host/syscall-tests/shims/
-// sched/src/lib.rs` already documents as un-pullable to the host (it pulls
-// in `azos_mm`, `azos_arch`, `azos_arch_api`, none of which
-// build for the host target). No host test below duplicates this logic as
-// a twin; the QEMU row is the proof (see `row-fork-refusal-sites.sh`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 pub enum ForkRefusalSite {
     /// Parent is a kernel task (`current_user_pt() == 0`) — cannot fork.
     KernelTask = 0,
@@ -2058,17 +1283,8 @@ pub enum ForkRefusalSite {
     CowFailed = 1,
     /// The child's user layout collides with a kernel page-table slot.
     KernelSlotCollision = 2,
-    /// `try_task_create_affinity` returned `None` — the fork-bomb guard:
-    /// the task pool (`MAX_TASKS`) is exhausted.
     PoolExhausted = 3,
-    /// `tid_for_idx` returned `None` for the slot claimed lines earlier in
-    /// this same call. Documented unreachable ("the slot was just
-    /// allocated"); defensive only.
     TidLookupMiss = 4,
-    /// `set_task_fork_ctx`'s identity check failed: the child's slot
-    /// stopped being the child's between claim and publish. Documented
-    /// unreachable while the child is waiting ("it never exits before
-    /// consuming"); defensive only, a slot-reuse race guard.
     ForkCtxIdentityMiss = 5,
     /// The parent is `mem = "locked"`; a locked task never forks.
     MemLocked = 6,
@@ -2076,16 +1292,14 @@ pub enum ForkRefusalSite {
     /// inherit.
     MemBudget = 7,
     SpaceExhausted = 8,
-    /// The clone of the parent's mappings found them inconsistent (a resident
-    /// page with no leaf): refused, not an out-of-memory.
     CloneInvariant = 9,
-    /// The parent's row already has `instances` live processes: a fork child
-    /// is one more, refused past the cap.
     Instances = 10,
 }
 
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 const FORK_REFUSAL_SITES: usize = 11;
 
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 static FORK_REFUSAL_COUNTS: [core::sync::atomic::AtomicU32; FORK_REFUSAL_SITES] = [
     core::sync::atomic::AtomicU32::new(0),
     core::sync::atomic::AtomicU32::new(0),
@@ -2100,6 +1314,7 @@ static FORK_REFUSAL_COUNTS: [core::sync::atomic::AtomicU32; FORK_REFUSAL_SITES] 
     core::sync::atomic::AtomicU32::new(0),
 ];
 
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 fn fork_refusal_site_name(site: ForkRefusalSite) -> &'static str {
     match site {
         ForkRefusalSite::KernelTask => "kernel-task",
@@ -2116,43 +1331,9 @@ fn fork_refusal_site_name(site: ForkRefusalSite) -> &'static str {
     }
 }
 
-/// Record a refusal at `site`; always returns `-1`, so call sites read
-/// `return note_fork_refusal(ForkRefusalSite::X);` in place of `return -1;`.
-///
-/// Saturating: this profile is `panic = "abort"` + `overflow-checks = true`,
-/// and atomics bypass overflow checks entirely, so a bare `fetch_add` would
-/// silently wrap to 0 at `u32::MAX` instead of panicking or saturating --
-/// exactly backwards for a diagnostic counter. The pattern (load ->
-/// saturating_add -> store) matches `Liveness::alive`
-/// (`crates/core/actuation/src/liveness.rs`) and `note_cow_break`
-/// (`crates/core/mm/src/cow_table.rs`).
-///
-/// Unlike `Liveness::alive` (hart-0-owned by construction), fork can run
-/// concurrently on any hart, so two simultaneous refusals at the same site
-/// can race the load and lose an increment. Accepted for a best-effort
-/// diagnostic: nothing downstream needs an exact count, only "did this ever
-/// fire" and "roughly how often" — the same standard `mm_quota_refusals`
-/// and `cow_break_frames` already hold to.
-///
-/// Cost on the four sites that are already error paths (`CowFailed`,
-/// `KernelSlotCollision`, `PoolExhausted`, `TidLookupMiss`) is a load, a
-/// saturating add and a store on a path that was about to return anyway —
-/// nearly free per the design brief. `KernelTask` is the one call site NOT
-/// already on an error path (it is the entry check), so this is the one
-/// site where the load/store is pure added cost on `sys_fork_impl`'s
-/// measured path — still a handful of instructions, not a lock or a scan.
-///
-/// Prints a ONE-SHOT `[FORK]` line the first time a given site is EVER hit
-/// (the 0 -> 1 transition), so the next real occurrence names itself in the
-/// serial log without a `kprintln!` on every fork failure. This is the
-/// both-ISA reader: `kprintln!` via `azos_records` builds for riscv64
-/// and aarch64 alike, unlike `kernel/src/entry/riscv64/irq.rs`'s periodic census dump,
-/// which is riscv64-only and `ipc-census`-gated (see that file's own
-/// `#[cfg(target_arch = "riscv64")]` note on `dump_sched_counters`). The
-/// census dump also gets a line reading these same counters back, as a
-/// second, coarser reader for builds that have it — but this one-shot print
-/// is what actually reaches aarch64 by default.
+/// Count this refusal and log the first occurrence at its site. Returns -1.
 #[inline]
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 fn note_fork_refusal(site: ForkRefusalSite) -> i64 {
     let c = &FORK_REFUSAL_COUNTS[site as usize];
     let prev = c.load(core::sync::atomic::Ordering::Relaxed);
@@ -2166,13 +1347,10 @@ fn note_fork_refusal(site: ForkRefusalSite) -> i64 {
     -1
 }
 
-/// Warnings of [`note_clone_invariant`] printed before it goes quiet; the
-/// counter keeps every refusal.
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 const CLONE_INVARIANT_WARNINGS: u32 = 4;
 
-/// The fork's clone of the parent's mappings was refused because its records
-/// and leaves disagree (a resident page with no leaf that maps its frame, a
-/// page in transit, a block leaf, a frame the allocator does not manage).
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 pub fn note_clone_invariant() {
     let seen = FORK_REFUSAL_COUNTS[ForkRefusalSite::CloneInvariant as usize].load(core::sync::atomic::Ordering::Relaxed);
     if seen < CLONE_INVARIANT_WARNINGS {
@@ -2181,48 +1359,21 @@ pub fn note_clone_invariant() {
     note_fork_refusal(ForkRefusalSite::CloneInvariant);
 }
 
-/// Current counts, indexed by `ForkRefusalSite as usize`. Read by
-/// `kernel/src/entry/riscv64/irq.rs`'s census dump (riscv64 + `ipc-census` only); the
-/// one-shot print in [`note_fork_refusal`] is what reaches every build.
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 pub fn fork_refusal_counts() -> [u32; FORK_REFUSAL_SITES] {
     core::array::from_fn(|i| {
         FORK_REFUSAL_COUNTS[i].load(core::sync::atomic::Ordering::Relaxed)
     })
 }
 
-/// Implement fork(): create a child process that is a copy of the parent.
-///
-/// Returns child TID to the parent (>0), 0 to the child, or -1 on error.
-///
-/// Implementation:
-///  1. Duplicate the parent's user page table (deep copy: new physical pages).
-///  2. Create a new kernel task with name "forked".
-///  3. The child's a0 register (return value) is set to 0.
-///  4. The parent receives the child's TID.
-///
-/// Limitations:
-///  - Only works for user-mode tasks (user_pt != 0).
-///  - A shared object's mapping, a device window and a ring page are not
-///    inherited by the walk: the child holds a record of them only when the
-///    fork gives it one (`pager::fork_clone`, `foreign_fork::inherit_shm`).
-///  - Descriptors and capabilities are not this function's: the caller's
-///    `before_release` hook gives the child its own (a native child's
-///    descriptors and row, `azos_syscall::foreign_fork`; a Linux child's,
-///    `azos_syscall::linux`). Without a hook the child holds none.
-///
-/// K-A15: `sepc`/`user_sp` are the trap-time values from the parent's own
-/// ecall — passed as plain parameters (not read back from shared state) so
-/// they're inherently hart-local: the value this specific `sys_fork_impl`
-/// call sees can never be another hart's concurrent syscall's sepc/user_sp.
+/// Fork the current user process. The child resumes with zero as its syscall result.
+#[cfg(feature = "personality-foreign")]
 pub fn sys_fork_impl(sepc: u64, user_sp: u64, regs: &crate::task::UserRegs) -> i64 {
     sys_fork_impl_hooked(sepc, user_sp, regs, &mut |_| Ok(()))
 }
 
-/// [`sys_fork_impl`] with `before_release(child_tid)` run after the child
-/// exists and before it can run its first instruction (a Linux
-/// child is reseeded from its row and given its descriptors there). An
-/// `Err(rc)` ends the child before its first instruction, with no exit notice
-/// to the parent, and the fork answers `rc`. A Linux parent makes a Linux child.
+/// Run the setup hook before publishing the child. A refused setup returns the hook's error.
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 pub fn sys_fork_impl_hooked(
     sepc: u64,
     user_sp: u64,
@@ -2235,37 +1386,25 @@ pub fn sys_fork_impl_hooked(
     r
 }
 
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 fn fork_hooked_inner(
     sepc: u64,
     user_sp: u64,
     regs: &crate::task::UserRegs,
     before_release: &mut dyn FnMut(u32) -> Result<(), i64>,
 ) -> i64 {
-    // kernel task can't fork
     let Some(parent) = crate::scheduler::current_aspace() else {
         return note_fork_refusal(ForkRefusalSite::KernelTask);
     };
 
-    // AQ9: Copy-on-Write fork — share all user pages read-only instead of
-    // copying them eagerly.  The COW fault handler allocates new pages on write.
-    // The mappings of other owners' frames are left out of the child by the walk.
-    // A `mem = "locked"` task is born by exec and never forks —
-    // a fork would put its every page under copy-on-write, and the break is a
-    // fault a locked task must never take. Checked here, not only by its
-    // seccomp profile, because an audit-mode profile lets unlisted calls run.
     if crate::scheduler::current_mem_locked() {
         return note_fork_refusal(ForkRefusalSite::MemLocked);
     }
 
-    // The child's page tables are allocated by this task under a
-    // root that is not its own; `fork_cow` leaves the count in `pt_build`.
     let _ = crate::scheduler::take_current_pt_build();
     let t_ph = crate::prof::t();
-    // A thread group's other members may fault on the parent's
-    // entries while they are walked (`fork_cow_shared_held`).
     let concurrent = crate::scheduler::current_slot().is_some_and(|i| crate::group::lead_of_idx(i) != 0);
-    // The hold on the parent lasts until `before_release` has cloned its
-    // mappings into the child's (`azos_mm::pager::ForkHold`).
+    // Hold the parent's mappings stable through descriptor setup in before_release.
     let (child_pt, fork_hold) = match vmm::fork_cow_shared_held(parent, concurrent) {
         Ok(r) => r,
         Err(_) => {
@@ -2273,13 +1412,7 @@ fn fork_hooked_inner(
             return note_fork_refusal(ForkRefusalSite::CowFailed);
         }
     };
-    // The root and every table under it. The data pages stay shared
-    // copy-on-write: their breaks are observed, not charged (P3 -- the row's
-    // admission paid for one full copy).
     crate::prof::add(1, t_ph);
-    // The anonymous mappings' pages are shared, and what they reserve
-    // charged, when the mappings are cloned (`fork_regions_to_child`), as the
-    // parent's were at reservation; the walk passed them.
     let child_charge = 1u32.saturating_add(crate::scheduler::take_current_pt_build());
     let (parent_limit, _) = crate::scheduler::current_mem_policy();
     if parent_limit != 0 && child_charge > parent_limit {
@@ -2288,20 +1421,7 @@ fn fork_hooked_inner(
         return note_fork_refusal(ForkRefusalSite::MemBudget);
     }
 
-    // Copy kernel entries so traps work in the child.
-    //
-    // Ordering here is already the correct one and must stay that way:
-    // `fork_cow` has populated the child's own L1/L0 tables for every user
-    // page no anonymous mapping holds, so this merges into a PT that owns its
-    // tables (see the ordering invariant on `vmm::copy_kernel_entries_to_user`
-    // and the matching tail of `load_elf_into`). The anonymous mappings' tables
-    // are built after it, by their clone (`fork_regions_to_child`): an
-    // allocating walk refuses to descend into a table the kernel shares
-    // (`vmm::walk_level`), and the parent faulted the same addresses after its
-    // own merge. The collision check is a formality — the child's user
-    // layout is a copy of the parent's, which passed the same check at exec —
-    // but a dropped kernel entry would be just as fatal here, and refusing the
-    // fork is recoverable where a child with no CLINT is not.
+    // Detect collisions before sharing the kernel tables, as at exec.
     let t_ph = crate::prof::t();
     if let Some((vpn2, vpn1)) = vmm::kernel_entry_collision(child_pt) {
         azos_records::kwarn!(
@@ -2313,41 +1433,21 @@ fn fork_hooked_inner(
     }
     vmm::copy_kernel_entries_to_user(child_pt);
     crate::prof::add(2, t_ph);
-    let Some(child_space) = azos_mm::aspace::create(child_pt) else {
+    let Some(child_space) = aspace::create(child_pt) else {
         vmm::destroy_user_pagetable(child_pt);
         return note_fork_refusal(ForkRefusalSite::SpaceExhausted);
     };
+    if let Some(p) = crate::scheduler::current_aspace() {
+        child_space.set_vdso_base(p.vdso_base());
+    }
 
-    // Get parent's brk and mmap cursor to set in child.
     let parent_brk = crate::scheduler::update_user_brk(0);
     let parent_mmap_low = crate::scheduler::update_user_mmap_low(0);
 
-    // Create child task. We use a trampoline that just yields forever — the real
-    // entry will be set via the pending exec mechanism when we SRET.
-    //
-    // K-A13: fork() is reachable from unprivileged userspace in an unbounded
-    // loop (fork-bomb). `task_create` panics — a full board reset under this
-    // profile's `panic = "abort"` — when the task pool is exhausted, so this
-    // MUST use the fallible variant and report -1 (matches the existing
-    // fork-failure convention just above), not let the kernel abort.
-    //
-    // Both failure exits below still own `child_pt` outright (nothing
-    // references it until `set_task_user_info` publishes it), so they must
-    // release it — otherwise a fork-bomb that exhausts the task pool leaks a
-    // full COW page table per attempt and turns a bounded, recoverable denial
-    // into permanent PMM exhaustion.
-    // The child runs in its parent's class at its parent's BASE priority
-    // As a Linux fork child keeps its parent's policy and nice.
-    // It used to be `DEFAULT_PRIORITY` whatever the parent was: harmless while
-    // every ring-3 task ran at the default, an escalation once the topology is
-    // applied — a `best_effort` program at 24 could fork itself a child at 16.
-    // The base, not a donated boost: a donation belongs to the parent's
-    // critical section, not to a new process.
+    // The child inherits base priority and scheduling class. A temporary donation stays with the parent.
     let t_ph = crate::prof::t();
     let (child_prio, child_class) = crate::scheduler::current_sched_params();
-    // The child is one of its row's live instances (see `row_claim`), refused
-    // past the row's `instances` before any task exists for it. Given back on
-    // the failure exits below; from `set_task_mem_row` on, its exit does.
+    // Claim the row before allocating a task. Once published, the child's exit releases the claim.
     let parent_row = crate::scheduler::current_proc_mem_row();
     if !crate::scheduler::row_claim_for_fork(parent_row) {
         let live = crate::scheduler::row_live(parent_row);
@@ -2356,11 +1456,9 @@ fn fork_hooked_inner(
             "[MEM] fork REFUSED: its row already has {} of {} live instance(s) (instance refusals: {})",
             live, crate::scheduler::row_cap(parent_row), n,
         );
-        azos_mm::aspace::destroy(child_space);
+        aspace::destroy(child_space);
         return note_fork_refusal(ForkRefusalSite::Instances);
     }
-    // Who created whom, so `wait` knows who to notify: set with the slot, under
-    // the exit-notice admission.
     let child_idx = match crate::try_task_create_init(
         "forked", fork_child_entry, 0, child_prio, -1,
         crate::filter::TaskInit {
@@ -2373,27 +1471,17 @@ fn fork_hooked_inner(
     ) {
         Some(idx) => idx,
         None => {
-            azos_mm::aspace::destroy(child_space);
+            aspace::destroy(child_space);
             crate::scheduler::row_release(parent_row);
             return note_fork_refusal(ForkRefusalSite::PoolExhausted);
         }
     };
 
-    // Capture the child's TID immediately. Safe against slot reuse: the child
-    // cannot have exited yet — `fork_child_entry` never exits before consuming
-    // the fork context, which is only published below — so the slot still
-    // belongs to it. The TID is what identifies the child from here on
-    // (`set_task_fork_ctx` re-checks it under POOL_LOCK) and is also the
-    // correct return value: the pool INDEX (returned previously) can
-    // legitimately be 0 for a reused slot 0, which the parent would
-    // misinterpret as "I am the child" — and it also disagreed with
-    // `sys_getpid`, which reports TIDs.
+    // The child cannot leave its trampoline before receiving the hand-off.
     let child_tid = match crate::tid_for_idx(child_idx) {
         Some(tid) => tid,
         None => {
-            // Unreachable: the slot was just allocated. Still release the
-            // address space — it is not yet published on any task.
-            azos_mm::aspace::destroy(child_space);
+            aspace::destroy(child_space);
             crate::scheduler::row_release(parent_row);
             return note_fork_refusal(ForkRefusalSite::TidLookupMiss);
         }
@@ -2402,42 +1490,25 @@ fn fork_hooked_inner(
 
     crate::prof::add(3, t_ph);
     let t_ph = crate::prof::t();
-    // Apply the child's user page table so context_switch.S writes the
-    // correct SATP when the child is scheduled.
     let child_satp = crate::asid::new_root_word(child_pt) as u64;
     crate::scheduler::set_task_user_info(child_idx, child_satp, Some(child_space), parent_brk, parent_mmap_low);
-    // The child runs under its parent's budget limit (it has no
-    // row of its own) and starts charged for its page tables. It is never
-    // locked: a locked parent cannot get here.
-    // `child_charge <= parent_limit` was checked before the child existed.
-    let _ = crate::scheduler::set_task_mem(child_idx, parent_limit, crate::scheduler::current_mem_ceiling(), false, child_charge);
+    // A refused charge ends the child as a refused setup does: its slot already owns the space and the row.
+    let charged = crate::scheduler::set_task_mem(child_idx, parent_limit, crate::scheduler::current_mem_ceiling(), false, child_charge)
+        .map_err(|why| note_fork_refusal(match why {
+            crate::scheduler::MemRefusal::OverBudget => ForkRefusalSite::MemBudget,
+            crate::scheduler::MemRefusal::NoTask => ForkRefusalSite::TidLookupMiss,
+        }));
     crate::scheduler::set_task_kmem_kib(child_idx, crate::scheduler::current_kmem_kib());
 
-    // AQ11: Inherit parent's syscall filter — child cannot be less restricted.
     let parent_filter = crate::scheduler::current_syscall_filter();
     crate::scheduler::set_task_syscall_filter(child_idx, parent_filter);
     #[cfg(feature = "personality-foreign")]
     crate::foreign::inherit_from_current(child_idx);
     crate::prof::add(4, t_ph);
 
-    // Publish the hand-off on the child's OWN task slot — the instruction
-    // AFTER the parent's syscall as its entry PC (see `child_resume_pc`,
-    // which is where the two ISAs' "skip the syscall instruction" actually
-    // differs), the parent's user SP, and the child's own SATP. See the
-    // K-A15 doc above and on `Task::fork_ctx_ready`. Identity-checked
-    // against `child_tid` under POOL_LOCK; failure means the slot no
-    // longer belongs to our child, which cannot happen while the child is
-    // waiting (it never exits before consuming) — defensive only.
-
-    // The caller's setup of the child (a Linux child's
-    // descriptors and row, a native child's descriptors at the parent's
-    // exact handles and its row); refused, the child ends at its first
-    // scheduling (the forced stop is checked before its `sret`) and no
-    // `wait` of the parent sees it. FIRST into
-    // the child's empty table: a native child's inherited descriptors must
-    // land on the parent's slots, which a grant made before could take.
+    // Inherited descriptors must get the parent's exact slots before any new grants.
     let t_ph = crate::prof::t();
-    let refused = before_release(child_tid).err();
+    let refused = charged.and_then(|()| before_release(child_tid)).err();
     drop(fork_hold);
     if refused.is_some() {
         crate::scheduler::task_abandon_unstarted(child_tid);
@@ -2445,15 +1516,6 @@ fn fork_hooked_inner(
     crate::prof::add(5, t_ph);
     let t_ph = crate::prof::t();
 
-    // Bootstrap capability grant. Still running as the
-    // PARENT here — no context switch has happened — so `current_task_tid()`
-    // is the parent's own identity and needs no lookup. Fires before
-    // `set_task_fork_ctx` below publishes the child's entry point, so the
-    // grant is in the child's cap table before the child can ever run a
-    // single user instruction. Through `TaskHooks::fork` (`crates/core/ipc`
-    // depends on `crates/core/sched`, so this crate cannot call `azos_ipc`
-    // directly): `kernel/src/boot/sched/task.rs` installs `azos_ipc::task_fork_grant`.
-    // Before the install it is a silent no-grant, never a failed fork.
     crate::scheduler::invoke_task_fork_hook(crate::current_task_tid(), child_tid);
     crate::prof::add(6, t_ph);
     let t_ph = crate::prof::t();
@@ -2465,20 +1527,7 @@ fn fork_hooked_inner(
     if !crate::scheduler::set_task_fork_ctx(
         child_idx, child_tid, child_resume_pc(sepc), user_sp, child_satp, regs,
     ) {
-        // Reachable only if the child's slot stopped being the child's
-        // (defensive — see above). `child_pt` is NOT destroyed here, unlike
-        // the earlier failure exits, because at this point it has already
-        // been PUBLISHED on the slot by `set_task_user_info`, and the
-        // identity check failing means the slot moved on without us — in one
-        // of two states we cannot tell apart:
-        //  (a) the child exited with it (its exit path destroyed it,
-        //      K-C22(C)), or the slot was already reused and the claim in
-        //      `try_task_create_affinity` destroyed it (K-C22(B)) —
-        //      destroying again here would be a double-free;
-        //  (b) freed but not yet reused: `aspace` still holds the child's space on
-        //      the dead slot, and the next claim of that slot destroys it.
-        // Either way the reuse-time reclaim owns the teardown; abandoning
-        // the PT here leaks nothing.
+        // The child's root was published. Slot teardown owns it even if the TID no longer matches.
         return note_fork_refusal(ForkRefusalSite::ForkCtxIdentityMiss);
     }
 
@@ -2486,24 +1535,9 @@ fn fork_hooked_inner(
     refused.unwrap_or(child_tid as i64)
 }
 
-/// Create a thread of the calling task's process.
-///
-/// The new task runs on its creator's address space (same root and
-/// translation word: no copy, no COW), joins its domain (capability table
-/// and frame budget), shares the descriptor table through the group leader
-/// (`group`), and starts at `entry` with the
-/// creator's registers at the call except: the stack pointer `stack`, the
-/// thread pointer `tls` (riscv64 `tp`, aarch64 `TPIDR_EL0`, x86_64 FS base)
-/// when given, and the return register 0. `tls = None` keeps the thread
-/// pointer of `regs`: the creator's for a Linux `clone` without
-/// `CLONE_SETTLS` (its snapshot has it on every ISA); the native call always
-/// gives one (`SYS_THREAD_CREATE`'s 0 is a zero thread pointer). `ctid` (0: none) is the word its exit clears and
-/// wakes. `before_release(child)` runs before it can run (the Linux clone's
-/// `CLONE_PARENT_SETTID` store); `false` stops it at birth.
-///
-/// Returns the new TID, `Again` when the group, the group table or the
-/// task pool is full or the group is ending, `-1` for a caller with no user
-/// address space or a zero `stack` (x86_64: also a non-canonical entry or tls).
+/// Create a thread sharing its process's address space, Domain and descriptor table.
+/// An absent TLS value preserves the saved thread pointer. Run before_release before first user entry.
+/// A refused hook stops the child. On success return its TID. If ctid is set, exit clears and wakes that word.
 pub fn thread_create_impl(
     entry: u64,
     stack: u64,
@@ -2545,9 +1579,6 @@ pub fn thread_create_impl(
             #[cfg(feature = "personality-state")]
             personality_state: crate::scheduler::current_personality_state(),
             syscall_filter: Some(crate::scheduler::current_syscall_filter()),
-            // D2: a thread joins its creator's domain, and with it the
-            // capability table and the frame budget. Gate canary only
-            // (`threads-private-table-canary`): it gets a domain of its own.
             domain: if cfg!(feature = "threads-private-table-canary") {
                 None
             } else {
@@ -2566,26 +1597,14 @@ pub fn thread_create_impl(
         crate::group::unadmit(leader, leader_idx);
         return AGAIN;
     };
-    // A member the group's list could not take would be invisible to the
-    // memory pin (`group::any_member`): it is stopped before it runs, as a
-    // refused hook stops it below.
     let unlisted = !crate::group::join(child_idx, leader);
-    // The thread is already queued and may be running on another hart, with
-    // no `aspace` yet and its `task_satp` still `kernel_task_satp()` (every
-    // new task starts on the kernel's root, `try_task_create_init`), which
-    // `asid::prepare_switch` leaves alone: a switch to it in this window
-    // writes nothing these stores race with. Nor can it be seen to matter:
-    // its only way out of `fork_child_entry`'s wait loop is
-    // `take_current_task_fork_ctx`, which `set_task_fork_ctx` publishes
-    // (Release) at the end of this function, after these stores; and a stop
-    // request (`task_stop`) is recorded, never acted on by another hart, so
-    // the thread cannot be ended or reaped (its slot reused under these
-    // stores) before it reaches `exit_if_forced`, which comes after that
-    // hand-off. Pinned by the host test `thread_user_pt_is_set_before_its_hand_off`.
+    // Publish the shared root before the register hand-off releases the thread from its trampoline.
     crate::scheduler::set_task_thread_info(child_idx, satp, space);
     crate::group::set_clear_tid(child_idx, ctid);
     let refused = !before_release(child) || unlisted;
     if refused {
+        // It ends alone: an exit of its own that is not marked so ends the process.
+        crate::group::mark_thread_only(child_idx);
         crate::scheduler::task_stop(child, true, azos_abi::ushell::StopReason::RESOURCE);
     }
     crate::fp::fork_copy(child_idx, child);
@@ -2594,16 +1613,8 @@ pub fn thread_create_impl(
     // A thread shares its process's address space, so its PAC keys.
     crate::pac::inherit_from_current(child_idx);
     let mut r = *regs;
-    // Gate canary only: the new thread keeps its creator's thread pointer
-    // (musl's thread-local storage is then the creator's).
     let tls = if cfg!(feature = "threads-tls-canary") { None } else { tls };
-    // A native thread's argument, in its third argument register.
-    // aarch64's trap path hands this call no register snapshot (`regs` is
-    // zeroed there: copying the creator's file, its 528-byte FP state
-    // included, cost every create about 1,000 instructions), so the one
-    // register the thread is promised is written here; the rest start
-    // zeroed, the FP file clean. Gate canary `thread-regs-canary` leaves it
-    // out (the argument then reads 0 on aarch64).
+    // On aarch64 the creator supplies no register snapshot. Set the native thread argument explicitly.
     let arg = if cfg!(feature = "thread-regs-canary") { None } else { arg };
     ARCH.fork_regs_thread_start(&mut r, stack, tls, arg);
     if !crate::scheduler::set_task_fork_ctx(child_idx, child, entry, stack, satp, &r) {
@@ -2612,40 +1623,15 @@ pub fn thread_create_impl(
     if refused { AGAIN } else { child as i64 }
 }
 
-/// The user PC after the trapping instruction at `sepc` (the Linux clone's
-/// child resumes there with a 0 return).
+#[cfg(feature = "personality-linux")]
 pub fn resume_pc_after(sepc: u64) -> u64 {
     child_resume_pc(sepc)
 }
 
-/// How long `fork_child_entry` waits for its hand-off before it says so, in
-/// milliseconds. A log threshold, NOT an exit bound: exiting here would leak
-/// the child's COW page table and break fork's contract (the parent has
-/// already been promised a child TID).
-///
-/// **A clock, not a yield count**. The threshold
-/// used to be 1000 `task_yield`s. A child dispatched onto an idle hart burns
-/// those in about a millisecond, and the parent's window from task creation
-/// to the publish is about that long on QEMU: `SYS_SPAWN_EX`/`SYS_SPAWN_EX` print
-/// the `[SPAWN][PRIO]` line, seed the capabilities and (608) write the startup
-/// block and move descriptors inside it. Measured (riscv64, -smp 4,
-/// gate rows): the line fired on most spawns, and every one of those children
-/// was published 1.7-2.0 ms after it started waiting (1001-1913 yields) — a
-/// bounded window, not a stalled parent. 100 ms is fifty times that window,
-/// so the line now means what it says.
+/// Diagnostic threshold for waiting on a hand-off. Timing out does not release the child's space.
 const FORK_CTX_WAIT_DIAG_MS: u64 = 100;
 
-/// Fork child entry point.  Reads the saved context and SRETs to user
-/// mode with a0=0 (the fork return value for the child process).
 pub(crate) fn fork_child_entry(_arg: usize) {
-    // K-A15: the parent may not have finished publishing our fork context
-    // yet if we were dispatched on another (idle) hart immediately after
-    // try_task_create_affinity() enqueued us — yield until it lands. This
-    // wait terminates: the parent's path from task creation to
-    // `set_task_fork_ctx` is straight-line, non-blocking code with no early
-    // return, and while we wait our slot stays valid with our TID, so the
-    // identity-checked publish is guaranteed to reach us. Yielding keeps the
-    // hart available to other work in the meantime.
     let t_entry = crate::prof::t();
     let started = azos_time::now();
     let diag_after = azos_time::TIMER_FREQ * FORK_CTX_WAIT_DIAG_MS / 1000;
@@ -2654,10 +1640,6 @@ pub(crate) fn fork_child_entry(_arg: usize) {
         if let Some((entry, _user_sp, satp, regs)) =
             crate::scheduler::take_current_task_fork_ctx()
         {
-            // Gate canary only: a thread (not a forked process) first runs
-            // user code 100 ms after it started, as one does on a loaded
-            // host. Checked after the hand-off, which `group::join` precedes.
-            // Yields, so the rest of the machine runs on.
             #[cfg(feature = "threads-late-start-canary")]
             if crate::domain_shared(crate::current_task_tid()) {
                 let late = azos_time::TIMER_FREQ / 10;
@@ -2665,20 +1647,10 @@ pub(crate) fn fork_child_entry(_arg: usize) {
                     crate::task_yield();
                 }
             }
-            // A spawn aborted after the child existed (its move
-            // list failed) releases it with a forced stop pending; it ends
-            // here, before its first user instruction, by the normal exit.
             crate::scheduler::exit_if_forced();
             crate::prof::add(16, t_entry);
-            // SRET into user mode restoring the parent's *whole*
-            // register file, not just pc/sp. `regs` is a by-value copy living
-            // on this function's kernel stack — see
-            // `take_current_task_fork_ctx` for why it must not be a pointer
-            // into `TASKS`.
-            //
-            // `user_sp` is deliberately unused: the stack pointer is `regs[2]`
-            // and comes back with everything else. Restoring it from a second,
-            // independent source is how the two quietly drift apart.
+            // The saved stack pointer is part of the copied register file.
+            // SAFETY: the child consumed its published context and copied the registers onto its stack.
             unsafe { sret_to_user_forked(entry as usize, satp as usize, &regs); }
         }
         if !said && azos_time::now().wrapping_sub(started) > diag_after {
@@ -2692,54 +1664,37 @@ pub(crate) fn fork_child_entry(_arg: usize) {
     }
 }
 
-/// The mmap area of a Linux task, `[USER_MMAP_FLOOR, USER_MMAP_CEILING)`:
-/// `sys_mmap` places its mappings top-down from the ceiling, as Linux places
-/// them below its mmap base, and apart from the program break. The floor is
-/// the break's own ceiling ([`USER_LOW_MAX`], where `sys_brk` stops), so
-/// the break can never grow into a mapping and no mapping sits where it
-/// grows. The ceiling is the vDSO page, below the Linux runtime's window. A
-/// shared object, a file window and a physical range (a device's registers, a
-/// ring page) are placed in the area as well. What the kernel maps into the area
-/// on a board (riscv64's CLINT, PLIC and UART slots) is not restated here:
-/// the placement asks the page table and steps over it.
+/// Linux mmap window between the break ceiling and the vDSO.
 pub(crate) const USER_MMAP_FLOOR: usize = USER_LOW_MAX;
 pub(crate) const USER_MMAP_CEILING: usize = vdso::VDSO_USER_BASE;
-const _: () = assert!(USER_MMAP_FLOOR < USER_MMAP_CEILING);
+const _: () = assert!(USER_MMAP_FLOOR + ASLR_MMAP_SPAN < USER_MMAP_CEILING);
 const _: () = assert!(USER_MMAP_CEILING + PAGE_SIZE <= azos_abi::foreign::RUNTIME_BASE);
 
-/// The bottom of the largest user stack an image may ask for
-/// (`USER_STACK_MAX_KB`): nothing is mapped at or above it but the stack. A
-/// smaller stack leaves the difference unmapped, a guard below it.
-///
-/// Past it lies the user stack, and past that `0x8000_0000` — the VPN[2]=2 slot
-/// that [`vmm::copy_kernel_entries_to_user`] grafts in wholesale, meaning the L2
-/// entry there points at the *kernel's own* L1 table. A `vmm::map` at such a
-/// VA would allocate an L0 table inside the kernel page table and publish
-/// USER leaves in it: the same address-space corruption the loader ordering
-/// fix removes, arriving through a different door.
-const USER_STACK_FLOOR: usize = USER_STACK_TOP - USER_STACK_MAX;
+/// Lowest address reserved for the largest permitted stack, at the lowest place `USER_ASLR` gives it.
+const USER_STACK_FLOOR: usize = USER_STACK_TOP - ASLR_STACK_SPAN - USER_STACK_MAX;
 
-/// Map the vDSO page read-only at [`vdso::VDSO_USER_BASE`] so user space can
-/// read the kernel's time data without an `ecall`, as a physical range of
-/// `space` that a fork gives its child. Returns the page-table frames the
-/// mapping built, for the caller to charge with the image.
-///
-/// Not fatal on any failure: the vDSO is an optimisation and userspace falls
-/// back to the `ecall` path. The record comes first, so a refusal after it
-/// takes the leaf with it. Mapped after the loader merged the kernel's entries
-/// (the page is out of reach where a kernel table is shared, which the
-/// per-board asserts of `VDSO_FITS_BELOW_USER_CEILING` rule out), and read
-/// back: `translate` walks the table `map` just wrote and reports what is there,
-/// which tells a mapping at the address from one that landed elsewhere.
-pub(crate) fn map_vdso(space: azos_mm::aspace::SpaceRef) -> u32 {
-    let vdso_phys = vdso::vdso_phys();
-    if vdso_phys == 0 || !VDSO_FITS_BELOW_USER_CEILING {
-        return 0;
-    }
-    let (root, va) = (space.root(), vdso::VDSO_USER_BASE);
+/// Install the executable vDSO and record its base. A missing data page permits syscall fallback.
+pub(crate) fn map_vdso(space: azos_mm::aspace::SpaceRef, base: usize) -> Option<u32> {
+    let root = space.root();
     let _ = crate::scheduler::take_current_pt_build();
-    // The record's release clears whatever leaf is at its address, so the
-    // address is vacant before the record is made.
+    let code = vdso::code_page_phys();
+    let code_va = base.wrapping_add(azos_abi::vdso::VDSO_CODE_OFFSET);
+    let code_mapped = code != 0
+        && azos_abi::vdso::is_vdso_base(base)
+        && VDSO_FITS_BELOW_USER_CEILING
+        && vmm::user_range_vacant(root, code_va, code_va + PAGE_SIZE)
+        && vmm::map(root, code_va, code, PagePerms { accessed: true, ..PagePerms::USER_RX }).is_ok();
+    if !code_mapped {
+        let _ = crate::scheduler::take_current_pt_build();
+        azos_records::kwarn!("[EXEC] refused: the vDSO code page is not mapped at {:#x}", code_va);
+        return None;
+    }
+    space.set_vdso_base(base);
+    let vdso_phys = vdso::vdso_phys();
+    if vdso_phys == 0 {
+        return Some(crate::scheduler::take_current_pt_build());
+    }
+    let va = base;
     let recorded = if vmm::user_range_vacant(root, va, va + PAGE_SIZE) {
         azos_mm::pager::reserve_phys(space, va, va + PAGE_SIZE, false, vdso_phys, MemType::WB, true)
     } else {
@@ -2751,26 +1706,28 @@ pub(crate) fn map_vdso(space: azos_mm::aspace::SpaceRef) -> u32 {
         if cfg!(feature = "spawn-log") {
             azos_records::kprintln!("[VDSO] mapped: user VA {:#x} -> PA {:#x} (readback OK)", va, vdso_phys);
         }
-        return built;
+        return Some(built);
     }
     azos_records::kwarn!(
         "[VDSO] not mapped at user VA {:#x} (record {:?}, readback {:?}) -- falling back to the ecall path",
         va, recorded, vmm::translate(root, va),
     );
     let _ = azos_mm::pager::release_range(space, va, va + PAGE_SIZE);
-    built
+    Some(built)
 }
+
+const _: () = assert!(
+    USER_LOW_MAX <= azos_abi::vdso::VDSO_WINDOW_BASE
+        && MODULE_WINDOW_CEILING <= azos_abi::vdso::VDSO_WINDOW_BASE
+        && vdso::VDSO_USER_BASE + (1 << azos_abi::vdso::VDSO_SLOT_SHIFT) <= USER_STACK_FLOOR
+);
 
 /// The largest region a row may declare, in bytes (Kconfig `LOCKED_HUGE_MAX_MIB`).
 const MAX_HUGE_BYTES: usize = azos_limits::LOCKED_HUGE_MAX_MIB as usize * 1024 * 1024;
 
-/// Kconfig `LOCKED_HUGE_LEAVES`: where exec maps a locked row's boot-reserved
-/// region (`mem_huge_mib`): the first level-1 leaf boundary (2 MiB) at or above
-/// twice the largest region below the user stack, and above the Linux
-/// runtime's window. Derived from the stack, so it follows every board's
-/// `RAM_BASE`. Above the mmap area, so `sys_brk` and `sys_mmap` never reach it.
+/// Huge-leaf-aligned base for boot-reserved arenas, below the stack and above the mmap window.
 pub const LOCKED_ARENA_VA: usize = {
-    let raw = USER_STACK_TOP - 2 * MAX_HUGE_BYTES;
+    let raw = USER_STACK_TOP - ASLR_STACK_SPAN - 2 * MAX_HUGE_BYTES;
     let floor = azos_abi::foreign::RUNTIME_LIMIT;
     let base = if raw < floor { floor } else { raw };
     (base + vmm::MEGA_SIZE - 1) & !(vmm::MEGA_SIZE - 1)
@@ -2780,13 +1737,8 @@ const _: () = assert!(
     "the largest mem_huge_mib region must fit between the Linux runtime's window and the user stack: lower LOCKED_HUGE_MAX_MIB",
 );
 
-/// Map the row's 2 MiB-leaf region into the address space exec just built
-/// (Kconfig `LOCKED_HUGE_LEAVES`), zeroed, at [`LOCKED_ARENA_VA`], read-write
-/// and never executable, with A/D preset (a locked task must take no fault), as
-/// a physical range of the space: its record first, then the level-1 leaves, so
-/// a refusal after the record takes the leaves with it. Returns `(va, bytes)`;
-/// the reason as text when refused, with nothing mapped and no record kept.
-pub fn install_locked_arena(space: azos_mm::aspace::SpaceRef, spec: &MemSpec) -> Result<(usize, usize), &'static str> {
+/// Install the row's arena with huge writable, non-executable leaves. Roll back the record on refusal.
+pub fn install_locked_arena(space: aspace::SpaceRef, spec: &MemSpec) -> Result<(usize, usize), &'static str> {
     if !azos_limits::LOCKED_HUGE_LEAVES {
         return Err("this kernel was built without LOCKED_HUGE_LEAVES");
     }
@@ -2801,13 +1753,9 @@ pub fn install_locked_arena(space: azos_mm::aspace::SpaceRef, spec: &MemSpec) ->
     if va.checked_add(bytes).map_or(true, |end| end > USER_STACK_FLOOR) {
         return Err("the region does not fit below the user stack");
     }
-    // The record's release clears whatever leaf is in its range, so the range
-    // is vacant before the record is made.
     if !vmm::user_range_vacant(space.root(), va, va + bytes) {
         return Err("something is mapped where the region goes");
     }
-    // Canary `arena-zero-early`: the bytes are zeroed here, before the exec is
-    // certain, and a refused exec wipes a live instance's region.
     if CANARY_ARENA_ZERO_EARLY.load(core::sync::atomic::Ordering::Relaxed) {
         zero_locked_region(spec.row);
     }
@@ -2816,8 +1764,6 @@ pub fn install_locked_arena(space: azos_mm::aspace::SpaceRef, spec: &MemSpec) ->
     let flags = vmm::phys_leaf_perms(true, MemType::WB);
     #[cfg(not(feature = "huge-leaves-canary"))]
     let mapped = vmm::map_user_mega_range(space.root(), va, pa, bytes, flags);
-    // Canary: the same frames as page leaves. The exec-time walk must then
-    // report page-mapped slots, and the gate row must fail.
     #[cfg(feature = "huge-leaves-canary")]
     let mapped = {
         let mut r = Ok(());
@@ -2835,13 +1781,9 @@ pub fn install_locked_arena(space: azos_mm::aspace::SpaceRef, spec: &MemSpec) ->
     Ok((va, bytes))
 }
 
-/// Runtime canary `arena-zero-early` (`kernel/src/canary_rt.rs`), see
-/// [`install_locked_arena`].
 pub static CANARY_ARENA_ZERO_EARLY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// Zero the row's region: the frames are the row's for the whole boot, and the
-/// previous instance's data must not reach the next one. The exec's commit does
-/// it, once nothing can refuse the exec any more.
+/// Clear the previous instance's bytes only once exec can no longer fail.
 fn zero_locked_region(row: u16) {
     if let Some((pa, bytes)) = crate::scheduler::row_arena(row) {
         // SAFETY: the row's pinned region, in the kernel's map of RAM.
@@ -2849,10 +1791,7 @@ fn zero_locked_region(row: u16) {
     }
 }
 
-/// The exec-time evidence for [`install_locked_arena`], from the page table
-/// itself: how many of the region's 2 MiB slots a level-1 leaf maps, how many
-/// are page-mapped instead, and whether a user-permission walk resolves the
-/// first, a middle and the last byte to the reserved frames.
+/// Count huge leaves and page mappings and check translations at the start, middle and end.
 fn report_locked_arena(user_pt: usize, row: u16, va: usize, bytes: usize) {
     let pa = crate::scheduler::row_arena(row).map_or(0, |r| r.0);
     let (mut leaves, mut paged, mut other) = (0usize, 0usize, 0usize);
@@ -2875,11 +1814,8 @@ fn report_locked_arena(user_pt: usize, row: u16, va: usize, bytes: usize) {
     );
 }
 
-/// Map a shared memory region's frames at `va` of the current task's page
-/// table, an address its caller placed and recorded (`pager::reserve_obj`).
-/// Nothing is reserved here. A 0 entry of `phys_pages` gets no leaf. `false` for
-/// a kernel caller, no pages, or a leaf that could not be made; the pages done stay mapped, for the pager's release
-/// of the record to take back.
+/// Map the recorded shared frames. On failure the caller's record owns any partial mappings.
+/// Leave zero frame entries unmapped for fault-time restoration.
 pub fn shm_map_at(va: usize, phys_pages: &[usize], rw: bool) -> bool {
     let user_pt = crate::scheduler::current_user_pt();
     if user_pt == 0 || phys_pages.is_empty() {
@@ -2894,10 +1830,7 @@ fn shm_map_leaves(user_pt: usize, va: usize, phys_pages: &[usize], rw: bool) -> 
     } else {
         PagePerms { accessed: true, dirty: true, ..PagePerms::USER_RO }
     };
-    // Contiguous runs where the frames and the address allow one
-    // (`vmm::map_contig_range`); plain 4 KiB leaves elsewhere. A 0 entry is a
-    // page of a swappable object that is out: it gets no leaf, its first access
-    // restores it.
+    // Skip swapped-out frames. Their first access restores them.
     let mut i = 0;
     while i < phys_pages.len() {
         if phys_pages[i] == 0 {
@@ -2912,8 +1845,6 @@ fn shm_map_leaves(user_pt: usize, va: usize, phys_pages: &[usize], rw: bool) -> 
     }
     true
 }
-
-// ── Little-endian helpers ─────────────────────────────────────────────────────
 
 #[inline] fn r16(d: &[u8], off: usize) -> u16 {
     u16::from_le_bytes([d[off], d[off+1]])

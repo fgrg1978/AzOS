@@ -34,12 +34,30 @@ impl Cpu for X86_64 {
                 // `mwait` is entered with `sti`, so an IF-clear wait is `hlt`.
                 Some(s) if cpu::rflags() & cpu::RFLAGS_IF != 0 => {
                     // percpu-hint: the idle task is pinned to its CPU
-                    cpu::idle::enter(ladder.wait(), s.hint, cpu::percpu_area(cpu::percpu_id()) as *const u8)
+                    let id = cpu::percpu_id();
+                    // SAFETY: the first word of this CPU's own area is its id. It never changes, so only an interrupt ends the wait.
+                    let word = unsafe { &*(cpu::percpu_area(id) as *const core::sync::atomic::AtomicU32) };
+                    cpu::idle::enter_while(ladder.wait(), s.hint, word, id as u32)
                 }
                 _ => self.wait_for_interrupt(),
             }
             azos_arch_api::ticks_to_us(timer::now_ticks().wrapping_sub(t0), timer::TICK_HZ)
         }, "x86_64: cpu_idle: hlt, or mwait at the depth the idle governor picked")
+    }
+    /// Every `mwait` state keeps the monitor armed. Depth 0 then waits in C1 by `mwait` hint 0, the state `hlt` enters.
+    #[inline]
+    fn idle_watches(&self, _depth: u8) -> bool {
+        on_x86!(!cpu::idle::ladder().states().is_empty() && cpu::rflags() & cpu::RFLAGS_IF != 0, "x86_64: idle_watches: mwait")
+    }
+    #[inline]
+    fn cpu_idle_on(&self, _depth: u8, _word: &core::sync::atomic::AtomicU32, _expected: u32) -> u64 {
+        on_x86!({
+            let t0 = timer::now_ticks();
+            let ladder = cpu::idle::ladder();
+            let hint = ladder.pick(_depth.min(cpu::idle::depth_cap())).map_or(0, |s| s.hint);
+            cpu::idle::enter_while(ladder.wait(), hint, _word, _expected);
+            azos_arch_api::ticks_to_us(timer::now_ticks().wrapping_sub(t0), timer::TICK_HZ)
+        }, "x86_64: cpu_idle_on: mwait on the caller's word")
     }
     #[inline]
     fn halt(&self) -> ! {
@@ -212,12 +230,12 @@ impl Mmu for X86_64 {
             azos_arch_api::tlb_gen::mark_all_stale(usize::MAX);
         }, "x86_64: flush_tlb_page: invlpg")
     }
-    /// No broadcast invalidate. An IPI runs `invlpg` on each CPU that holds the root.
+    /// INVLPGB when probed (0 CPUs interrupted), else an IPI runs `invlpg` on each CPU that holds the root.
     fn tlb_shootdown(&self, _root_phys: usize, _va: usize, _len: usize) -> usize {
         on_x86!(tlb::shootdown(_root_phys, _va, _len), "x86_64: tlb_shootdown: IPI to holders + invlpg each")
     }
     #[inline]
-    fn root_holders(&self, root_phys: usize) -> usize { tlb::holders(root_phys) }
+    fn root_holders(&self, root_phys: usize) -> azos_arch_api::CpuMask { tlb::holders(root_phys) }
     /// The A bit, bit 5 of every paging-structure entry.
     #[inline]
     fn pte_accessed_bit(&self) -> u64 { mmu::A }
@@ -232,6 +250,16 @@ impl Mmu for X86_64 {
     /// The walker always sets A. There is no mode to turn off, so a harvest never faults.
     #[inline]
     fn accessed_in_hardware(&self) -> bool { true }
+
+    /// D, bit 6: the walker sets it with an atomic update on the first store through a leaf that has it clear.
+    #[inline]
+    fn dirty_in_hardware(&self) -> bool { true }
+    #[inline]
+    fn pte_hw_dirty(&self, word: u64) -> Option<bool> { Some(word & mmu::D != 0) }
+    #[inline]
+    fn pte_clear_dirty(&self, word: u64) -> u64 { word & !mmu::D }
+    #[inline]
+    fn pte_set_dirty(&self, word: u64) -> u64 { word | mmu::D }
 }
 
 impl Boot for X86_64 {
@@ -242,6 +270,7 @@ impl Boot for X86_64 {
             cpu::cli();
             cpu::qemu_debug_exit(0);
             let _ = firmware::power::power_off(firmware::platform::platform().acpi.fadt.as_ref(), &mut firmware::platform::HwPower);
+            azos_arch_api::power_refused::power_off_refused();
             cpu::halt_forever()
         }, "x86_64: shutdown: ACPI S5 via FADT PM1a_CNT")
     }
@@ -282,5 +311,41 @@ impl Drop for UserAccess {
         if mmu::smap_on() {
             mmu::cpu::clac();
         }
+    }
+}
+
+impl azos_arch_api::IntrRemap for X86_64 {
+    const SUPPORTED: bool = true;
+    #[inline]
+    fn intr_remap_install(&self, _route: azos_arch_api::RemapRoute, _unroute: azos_arch_api::RemapUnroute) -> bool {
+        on_x86!(
+            {
+                irq::remap::install(_route, _unroute);
+                true
+            },
+            "x86_64: intr_remap_install: the remap seam of arch/x86_64/src/irq/remap.rs"
+        )
+    }
+    #[inline]
+    fn intr_remap_set_on(&self) -> bool {
+        on_x86!(
+            {
+                irq::remap::set_on();
+                irq::remap::on()
+            },
+            "x86_64: intr_remap_set_on: the remap seam of arch/x86_64/src/irq/remap.rs"
+        )
+    }
+    #[inline]
+    fn intr_remap_on(&self) -> bool {
+        on_x86!(irq::remap::on(), "x86_64: intr_remap_on: the remap seam of arch/x86_64/src/irq/remap.rs")
+    }
+    #[inline]
+    fn intr_remap_wide_ids(&self) -> bool {
+        on_x86!(irq::apic::x2apic(), "x86_64: intr_remap_wide_ids: x2APIC mode")
+    }
+    #[inline]
+    fn intr_remap_sources_closed(&self) -> bool {
+        on_x86!(irq::ioapic::remap_live(), "x86_64: intr_remap_sources_closed: IOAPIC remap_live")
     }
 }

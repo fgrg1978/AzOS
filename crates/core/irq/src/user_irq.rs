@@ -1,249 +1,300 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Claim, mask, and complete a ring-3 line before queueing delivery or waking the driver.
-//! PLIC masks by priority and leaves the enable set, because completion needs that bit.
 //! A line goes to one ready hart. A later bind moves it. Task migration does not.
 //! An APLIC MSI already pending on the old hart may still be delivered there.
 //! Ring 3 cannot bind a line the kernel owns.
 
-use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+
+use azos_percpu::{AtomicCpuMask, CpuMask, CpuSet};
+
+use crate::IrqChip as _;
 
 /// Written once at boot. Kernel lines and the ring-3 fallback both route here.
 /// UART and virtio MSI handlers run on the boot hart.
 static EXT_HART: AtomicU32 = AtomicU32::new(0);
 
-/// One bit per hart id below 32. Only those harts may receive a routed line.
-static EXT_READY: AtomicU32 = AtomicU32::new(0);
+/// The harts that may receive a routed line, by logical CPU.
+static EXT_READY: AtomicCpuMask = AtomicCpuMask::new();
 
-/// No hart, for [`ROUTE`] and [`TAKEN`].
-const NO_HART: u8 = u8::MAX;
+/// No hart, for the route and first-delivery tables.
+const NO_HART: u16 = u16::MAX;
+const _: () = assert!(azos_percpu::NR_CPUS < NO_HART as usize, "a hart index must fit the route tables");
 
-/// PLIC's largest source count (256 on K1).
-const LINES: u32 = 256;
-const WORDS: usize = (LINES / 32) as usize;
+/// Lines the tables hold (Kconfig `IRQ_LINES_MAX`). What the controller has, found at boot, bounds ring 3 below this ([`limit`]).
+const LINES: usize = azos_limits::IRQ_LINES_MAX;
+const WORDS: usize = LINES.div_ceil(32);
+const _: () = assert!(LINES <= 1 << crate::lines::IRQ_LINE_BITS, "a line index must fit a binding capability");
 
-static KERNEL: [AtomicU32; WORDS] = [const { AtomicU32::new(0) }; WORDS];
-/// Lock-free. The handler reads ownership on every external interrupt.
-static USER: [AtomicU32; WORDS] = [const { AtomicU32::new(0) }; WORDS];
-/// Kept across release so the next bind can clear the old enable.
-static ROUTE: [AtomicU8; LINES as usize] = [const { AtomicU8::new(NO_HART) }; LINES as usize];
-/// Hart that last took the line. Cleared on bind.
-static TAKEN: [AtomicU8; LINES as usize] = [const { AtomicU8::new(NO_HART) }; LINES as usize];
-/// First delivery since this bind has already been reported.
-static REPORTED: [AtomicU32; WORDS] = [const { AtomicU32::new(0) }; WORDS];
-/// Device-tree triggers. Only APLIC reads them. PLIC has no trigger configuration.
-static DTB_DESCRIBED: [AtomicU32; WORDS] = [const { AtomicU32::new(0) }; WORDS];
-static DTB_EDGE: [AtomicU32; WORDS] = [const { AtomicU32::new(0) }; WORDS];
+/// The tables of `L` lines held in `W` words of 32.
+pub struct LineTable<const L: usize, const W: usize> {
+    kernel: [AtomicU32; W],
+    /// Lock-free. The handler reads ownership on every external interrupt.
+    user: [AtomicU32; W],
+    /// Kept across release so the next bind can clear the old enable.
+    route: [AtomicU16; L],
+    /// Hart that last took the line. Cleared on bind.
+    taken: [AtomicU16; L],
+    /// First delivery since this bind has already been reported.
+    reported: [AtomicU32; W],
+    /// Device-tree triggers. Only APLIC reads them. PLIC has no trigger configuration.
+    dtb_described: [AtomicU32; W],
+    dtb_edge: [AtomicU32; W],
+}
 
-fn set(map: &[AtomicU32; WORDS], irq: u32) {
+fn set(map: &[AtomicU32], irq: u32) {
     if let Some(w) = map.get((irq / 32) as usize) {
         w.fetch_or(1 << (irq % 32), Ordering::AcqRel);
     }
 }
 
-fn clear(map: &[AtomicU32; WORDS], irq: u32) {
+fn clear(map: &[AtomicU32], irq: u32) {
     if let Some(w) = map.get((irq / 32) as usize) {
         w.fetch_and(!(1 << (irq % 32)), Ordering::AcqRel);
     }
 }
 
-fn test(map: &[AtomicU32; WORDS], irq: u32) -> bool {
+fn test(map: &[AtomicU32], irq: u32) -> bool {
     match map.get((irq / 32) as usize) {
         Some(w) => w.load(Ordering::Acquire) & (1 << (irq % 32)) != 0,
         None => false,
     }
 }
 
-#[cfg(target_arch = "riscv64")]
-fn limit() -> u32 {
-    azos_arch::irq::plic::MAX_IRQS
+/// A hart as the route tables store it. One they cannot hold reads back as no route.
+fn slot(hart: u32) -> u16 {
+    if cfg!(feature = "irq-route-u8-canary") {
+        return hart.min(u8::MAX as u32 - 1) as u16;
+    }
+    u16::try_from(hart).ok().filter(|h| *h != NO_HART).unwrap_or(NO_HART)
 }
-#[cfg(not(target_arch = "riscv64"))]
+
+impl<const L: usize, const W: usize> LineTable<L, W> {
+    const FITS: () = assert!(L <= W * 32, "L lines need L.div_ceil(32) words");
+
+    pub const fn new() -> Self {
+        let () = Self::FITS;
+        LineTable {
+            kernel: [const { AtomicU32::new(0) }; W],
+            user: [const { AtomicU32::new(0) }; W],
+            route: [const { AtomicU16::new(NO_HART) }; L],
+            taken: [const { AtomicU16::new(NO_HART) }; L],
+            reported: [const { AtomicU32::new(0) }; W],
+            dtb_described: [const { AtomicU32::new(0) }; W],
+            dtb_edge: [const { AtomicU32::new(0) }; W],
+        }
+    }
+
+    pub fn note_dtb_trigger(&self, irq: u32, edge: bool) {
+        set(&self.dtb_described, irq);
+        if edge {
+            set(&self.dtb_edge, irq);
+        } else {
+            clear(&self.dtb_edge, irq);
+        }
+    }
+
+    pub fn dtb_trigger(&self, irq: u32) -> Option<bool> {
+        if test(&self.dtb_described, irq) {
+            Some(test(&self.dtb_edge, irq))
+        } else {
+            None
+        }
+    }
+
+    pub fn mark_kernel(&self, irq: u32) {
+        set(&self.kernel, irq);
+    }
+
+    pub fn unmark_kernel(&self, irq: u32) {
+        clear(&self.kernel, irq);
+    }
+
+    /// Nonzero, under `limit` and the table, and not kept by the kernel.
+    pub fn bindable(&self, irq: u32, limit: u32) -> bool {
+        irq != 0 && irq < limit.min(L as u32) && !test(&self.kernel, irq)
+    }
+
+    #[inline]
+    pub fn owned(&self, irq: u32) -> bool {
+        test(&self.user, irq)
+    }
+
+    pub fn mark(&self, irq: u32, limit: u32) -> bool {
+        if !self.bindable(irq, limit) {
+            return false;
+        }
+        set(&self.user, irq);
+        true
+    }
+
+    /// `false` if it was free.
+    pub fn unmark(&self, irq: u32) -> bool {
+        if !self.owned(irq) {
+            return false;
+        }
+        clear(&self.user, irq);
+        true
+    }
+
+    /// Hart the line is routed to, or `None` if it has never been bound.
+    pub fn routed_hart(&self, irq: u32) -> Option<u32> {
+        match self.route.get(irq as usize).map(|r| r.load(Ordering::Acquire)) {
+            Some(h) if h != NO_HART => Some(h as u32),
+            _ => None,
+        }
+    }
+
+    /// Publish the route after the controller accepts it, and clear the first-delivery observation.
+    pub fn set_route(&self, irq: u32, hart: u32) {
+        if let Some(r) = self.route.get(irq as usize) {
+            r.store(slot(hart), Ordering::Release);
+        }
+        if let Some(t) = self.taken.get(irq as usize) {
+            t.store(NO_HART, Ordering::Relaxed);
+        }
+        clear(&self.reported, irq);
+    }
+
+    /// From the external-interrupt handler, and only for a line ring 3 owns.
+    #[inline]
+    pub fn note_taken(&self, irq: u32, hart: u32) {
+        if let Some(t) = self.taken.get(irq as usize) {
+            t.store(slot(hart), Ordering::Relaxed);
+        }
+    }
+
+    /// First delivery hart of this bind, once. `None` before that delivery and after it has been read.
+    pub fn first_delivery(&self, irq: u32) -> Option<u32> {
+        let h = self.taken.get(irq as usize)?.load(Ordering::Relaxed);
+        if h == NO_HART {
+            return None;
+        }
+        let w = self.reported.get((irq / 32) as usize)?;
+        if w.fetch_or(1 << (irq % 32), Ordering::AcqRel) & (1 << (irq % 32)) != 0 {
+            return None;
+        }
+        Some(h as u32)
+    }
+}
+
+static TABLE: LineTable<LINES, WORDS> = LineTable::new();
+
+/// Lines ring 3 may bind: what the controller has, at most the table.
 fn limit() -> u32 {
-    LINES
+    crate::CHIP.line_limit().min(LINES as u32)
 }
 
 /// Device-tree trigger for `irq`, recorded at boot.
 pub fn note_dtb_trigger(irq: u32, edge: bool) {
-    set(&DTB_DESCRIBED, irq);
-    if edge {
-        set(&DTB_EDGE, irq);
-    } else {
-        clear(&DTB_EDGE, irq);
-    }
+    TABLE.note_dtb_trigger(irq, edge);
 }
 
 /// `Some(true)` is edge, `Some(false)` level, `None` if the device tree never described it.
 pub fn dtb_trigger(irq: u32) -> Option<bool> {
-    if test(&DTB_DESCRIBED, irq) {
-        Some(test(&DTB_EDGE, irq))
-    } else {
-        None
-    }
+    TABLE.dtb_trigger(irq)
 }
 
 /// Kernel owns the line, so ring 3 cannot bind it.
 pub fn mark_kernel(irq: u32) {
-    set(&KERNEL, irq);
+    TABLE.mark_kernel(irq);
 }
 
 /// Kernel gives the line up. Ring 3 may bind it afterwards.
 pub fn unmark_kernel(irq: u32) {
-    clear(&KERNEL, irq);
+    TABLE.unmark_kernel(irq);
 }
 
-/// Nonzero, under the controller's limit, and not kept by the kernel.
+/// Nonzero, under the controller's count, and not kept by the kernel.
 pub fn bindable(irq: u32) -> bool {
-    irq != 0 && irq < limit() && !test(&KERNEL, irq)
+    TABLE.bindable(irq, limit())
 }
 
 #[inline]
 pub fn owned(irq: u32) -> bool {
-    test(&USER, irq)
+    TABLE.owned(irq)
 }
 
 /// Ring-3 ownership without touching the controller. Host tests only.
 pub fn mark(irq: u32) -> bool {
-    if !bindable(irq) {
-        return false;
-    }
-    set(&USER, irq);
-    true
+    TABLE.mark(irq, limit())
 }
 
 /// Drop ring-3 ownership without touching the controller. `false` if it was free. Host tests only.
 pub fn unmark(irq: u32) -> bool {
-    if !owned(irq) {
-        return false;
-    }
-    clear(&USER, irq);
-    true
+    TABLE.unmark(irq)
 }
 
-/// A ready pinned hart, else the current hart, else `boot`. A negative `pin` means unpinned.
-pub fn route_for(pin: i8, current: u32, ready: u32, boot: u32) -> u32 {
-    let want = if pin >= 0 { pin as u32 } else { current };
-    if want < 32 && ready & (1 << want) != 0 {
+/// A ready pinned hart, else the current hart, else `boot`. No pin means the current hart.
+pub fn route_for<const W: usize, const N: usize>(pin: Option<u32>, current: u32, ready: &CpuSet<W, N>, boot: u32) -> u32 {
+    let want = pin.unwrap_or(current);
+    if ready.test(want as usize) && !(cfg!(feature = "ext-ready-u32-canary") && want >= 32) {
         want
     } else {
         boot
     }
 }
 
-pub fn target_hart(pin: i8, current: u32) -> u32 {
-    route_for(pin, current, EXT_READY.load(Ordering::Acquire), boot_hart())
+pub fn target_hart(pin: Option<u32>, current: u32) -> u32 {
+    route_for(pin, current, &EXT_READY.load(), boot_hart())
 }
 
 /// Ready bit only. Kernel callers use [`hart_ready`], which also prepares the controller.
 pub fn note_hart_ready(hart: u32) {
-    if hart < 32 {
-        EXT_READY.fetch_or(1 << hart, Ordering::AcqRel);
-    }
+    EXT_READY.set(hart as usize);
 }
 
-/// One bit per hart id, as [`note_hart_ready`] published it.
-pub fn ready_mask() -> u32 {
-    EXT_READY.load(Ordering::Acquire)
+/// The harts [`note_hart_ready`] published.
+pub fn ready_mask() -> CpuMask {
+    EXT_READY.load()
 }
 
 /// Hart the line is routed to, or `None` if it has never been bound.
 pub fn routed_hart(irq: u32) -> Option<u32> {
-    match ROUTE.get(irq as usize).map(|r| r.load(Ordering::Acquire)) {
-        Some(h) if h != NO_HART => Some(h as u32),
-        _ => None,
-    }
+    TABLE.routed_hart(irq)
 }
 
 /// Publish the route after the controller accepts it, and clear the first-delivery observation.
 pub fn set_route(irq: u32, hart: u32) {
-    if let Some(r) = ROUTE.get(irq as usize) {
-        r.store(hart.min(NO_HART as u32 - 1) as u8, Ordering::Release);
-    }
-    if let Some(t) = TAKEN.get(irq as usize) {
-        t.store(NO_HART, Ordering::Relaxed);
-    }
-    clear(&REPORTED, irq);
+    TABLE.set_route(irq, hart);
 }
 
 /// From the external-interrupt handler, and only for a line ring 3 owns.
 #[inline]
 pub fn note_taken(irq: u32, hart: u32) {
-    if let Some(t) = TAKEN.get(irq as usize) {
-        t.store(hart.min(NO_HART as u32 - 1) as u8, Ordering::Relaxed);
-    }
+    TABLE.note_taken(irq, hart);
 }
 
 /// First delivery hart of this bind, once. `None` before that delivery and after it has been read.
 pub fn first_delivery(irq: u32) -> Option<u32> {
-    let h = TAKEN.get(irq as usize)?.load(Ordering::Relaxed);
-    if h == NO_HART {
-        return None;
-    }
-    let w = REPORTED.get((irq / 32) as usize)?;
-    if w.fetch_or(1 << (irq % 32), Ordering::AcqRel) & (1 << (irq % 32)) != 0 {
-        return None;
-    }
-    Some(h as u32)
+    TABLE.first_delivery(irq)
 }
 
 /// Record the boot hart and mark it ready. Call from that hart.
-#[cfg(target_arch = "riscv64")]
 pub fn set_boot_hart(hart: u32) {
     EXT_HART.store(hart, Ordering::Release);
     hart_ready(hart);
 }
 
-#[cfg(all(target_os = "none", not(any(target_arch = "riscv64", target_arch = "aarch64"))))]
-pub fn set_boot_hart(hart: u32) {
-    EXT_HART.store(hart, Ordering::Release);
-    hart_ready(hart)
-}
-
-/// On `hart`, after `irqchip::init`. AIA enables here because IMSIC enables are CSR writes.
-/// A PLIC hart with no S-mode context is left not ready.
-#[cfg(target_arch = "riscv64")]
+/// On `hart`, once its controller is up. A hart that can take no line is left not ready.
 pub fn hart_ready(hart: u32) {
-    if crate::irqchip::is_aia() {
-        for id in 1..=crate::irqchip::aia_num_sources().min(LINES - 1) {
-            azos_arch::irq::imsic::enable(id);
-        }
-    } else if !azos_arch::irq::plic::has_s_context(hart) {
-        return;
+    if crate::CHIP.open_cpu(hart, limit()) {
+        note_hart_ready(hart);
     }
-    note_hart_ready(hart);
-}
-
-#[cfg(all(target_os = "none", not(any(target_arch = "riscv64", target_arch = "aarch64"))))]
-pub fn hart_ready(hart: u32) {
-    note_hart_ready(hart)
 }
 
 pub fn boot_hart() -> u32 {
     EXT_HART.load(Ordering::Acquire)
 }
 
-/// Clear the old PLIC enable first. APLIC requires delegation and defaults to level.
-/// A rebind enables a masked line. Failure leaves the route intact and clears ownership.
-#[cfg(target_arch = "riscv64")]
-pub fn bind(irq: u32, hart: u32, edge: Option<bool>) -> bool {
+/// Take `irq` for ring 3 and give it to `hart`: `route` programs the controller, given the hart the line went to before.
+/// A rebind opens a line left masked. A refusal leaves the recorded route as it was and drops the ownership.
+pub fn bind(irq: u32, hart: u32, route: impl FnOnce(Option<u32>) -> bool) -> bool {
     if !mark(irq) {
         return false;
     }
-    let routed = if crate::irqchip::is_aia() {
-        crate::irqchip::wire_aia_user_source(irq, hart, edge.unwrap_or(false)).is_some()
-    } else if azos_arch::irq::plic::implemented(irq) && azos_arch::irq::plic::has_s_context(hart) {
-        if let Some(old) = routed_hart(irq) {
-            if old != hart {
-                azos_arch::irq::plic::disable_irq(old, irq);
-            }
-        }
-        azos_arch::irq::plic::set_priority(irq, 1);
-        azos_arch::irq::plic::enable_irq(hart, irq);
-        true
-    } else {
-        false
-    };
-    if !routed {
+    if !route(routed_hart(irq)) {
         let _ = unmark(irq);
         return false;
     }
@@ -251,76 +302,11 @@ pub fn bind(irq: u32, hart: u32, edge: Option<bool>) -> bool {
     true
 }
 
-/// IOAPIC vector is `IRQ_VECTOR_BASE + GSI`. Destination is that hart's APIC id.
-/// Trigger is the caller's, or else the MADT override / platform default.
-#[cfg(all(target_os = "none", not(any(target_arch = "riscv64", target_arch = "aarch64"))))]
-pub fn bind(irq: u32, hart: u32, edge: Option<bool>) -> bool {
-    use azos_arch::irq::ioapic;
-    if !mark(irq) {
-        return false;
-    }
-    let dest = azos_arch::firmware::platform::platform().apic_id(hart as usize);
-    let (level, active_low) = ioapic::default_trigger(irq);
-    let level = edge.map_or(level, |e| !e);
-    let routed = dest.is_some_and(|d| ioapic::route(irq, d, level, active_low, false));
-    if !routed {
-        let _ = unmark(irq);
-        return false;
-    }
-    set_route(irq, hart);
-    true
-}
-
-/// Mask before completion. PLIC priority is global, so an ACK on any hart can unmask.
-/// The context that completes has to keep its enable bit.
-#[cfg(target_arch = "riscv64")]
-#[inline]
-pub fn mask(irq: u32) {
-    if crate::irqchip::is_aia() {
-        crate::irqchip::aia_source_enable(irq, false);
-    } else {
-        azos_arch::irq::plic::set_priority(irq, 0);
-    }
-}
-
-#[cfg(all(target_os = "none", not(any(target_arch = "riscv64", target_arch = "aarch64"))))]
-#[inline]
-pub fn mask(irq: u32) {
-    azos_arch::irq::ioapic::set_masked(irq, true);
-}
-
-/// ACK unmasks, and an asserted level line is delivered again at once.
-/// APLIC's enable is domain-wide and rearms level sources on the unmask.
-#[cfg(target_arch = "riscv64")]
-pub fn unmask(irq: u32) {
-    if crate::irqchip::is_aia() {
-        crate::irqchip::aia_source_enable(irq, true);
-    } else {
-        azos_arch::irq::plic::set_priority(irq, 1);
-    }
-}
-
-#[cfg(all(target_os = "none", not(any(target_arch = "riscv64", target_arch = "aarch64"))))]
-pub fn unmask(irq: u32) {
-    azos_arch::irq::ioapic::set_masked(irq, false);
-}
-
-/// Last binding: mask, then drop ownership. Leave an unowned line alone.
-#[cfg(target_arch = "riscv64")]
-pub fn release(irq: u32) {
+/// Last binding: `mask`, then drop ownership. Leave an unowned line alone.
+pub fn release(irq: u32, mask: impl FnOnce()) {
     if !owned(irq) {
         return;
     }
-    mask(irq);
-    let _ = unmark(irq);
-}
-
-/// Owned GSI back to masked and unrouted. Leave an unowned line alone.
-#[cfg(all(target_os = "none", not(any(target_arch = "riscv64", target_arch = "aarch64"))))]
-pub fn release(irq: u32) {
-    if !owned(irq) {
-        return;
-    }
-    azos_arch::irq::ioapic::release(irq);
+    mask();
     let _ = unmark(irq);
 }

@@ -33,6 +33,8 @@ update-canary-epoch = []
 update-canary-hash = []
 update-canary-stale-epoch = []
 update-canary-root-files = []
+update-canary-listing = []
+update-canary-sidecar-unread = []
 update-canary-apply-gate = []
 update-canary-expiry-skip = []
 # Boot confirmation, the kernel-only receive's guards, the loader's slot attestation and
@@ -42,10 +44,21 @@ update-canary-recv-guards = []
 update-canary-running-slot = []
 update-canary-boot-floor = []
 update-canary-mod-floor = []
+mod-floor-early-canary = []
+mod-floor-refused-commit-canary = []
+update-canary-failed-boot = []
+update-canary-silent-loader = []
+update-canary-own-kernel = []
 # The release-key policy of the build scripts (`release_key.rs`).
 update-canary-release-key = []
 # A refusal whose journal record failed is answered as a plain refusal (host suite only).
 pkg-unrecorded-canary = []
+# A listing of the staged packages that fails is taken as its end (host suite only).
+pkg-listing-end-canary = []
+# A staged package that cannot be read is skipped (host suite only).
+pkg-staged-unread-canary = []
+# Gate canary: a staged file that cannot be read cannot be discarded by its name.
+pkg-unread-stays-canary = []
 # The signed topology is verified against no device and no counter floor (host suite only).
 pkg-topology-context-canary = []
 # The staged kernel signature and the in-stream sidecar (`src/update.rs`, `src/pure.rs`).
@@ -63,6 +76,10 @@ update-canary-proof-head = []
 update-canary-refused-floors = []
 update-canary-refused-slot = []
 update-canary-repair-floor = []
+update-canary-prefix-read = []
+update-canary-meta-lost-open = []
+update-canary-factory-mark = []
+update-canary-lost-steer = []
 
 # Standalone, like the userspace images (see Cargo.toml's exclude list).
 [workspace]

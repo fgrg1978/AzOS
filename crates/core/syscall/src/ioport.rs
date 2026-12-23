@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Opens the capability's whole port range to the calling thread. Any other port is `#GP` (`Faulted(Segv)`). `PORTS == 0` (riscv64, aarch64) answers `NoDevice` before the handle is read.
+//! Opens the capability's whole port range to the calling thread. Any other port is `#GP` (`Faulted(Access)`). `PORTS == 0` (riscv64, aarch64) answers `NoDevice` before the handle is read.
 //! The ports close when the capability leaves the table. The open takes the same table lock as revocation, so a thread cannot open a range that is already gone.
 
 use azos_abi::cap::{ioport_bounds, ty, CapHandle, CapPerms};
@@ -25,12 +25,12 @@ pub(crate) fn open_ports(c: &mut Call) -> i64 {
     if c.w[..azos_abi::invoke::INVOKE_REG_WORDS].iter().any(|&w| w != 0) {
         return Status::Invalid.to_syscall_ret();
     }
-    let cap: Cap<targets::IoPorts> = Cap::from_raw(CapHandle::from_raw(c.handle));
+    let cap: Cap<targets::IoPorts> = Cap::from_raw(CapHandle::from_word(c.handle).unwrap_or(azos_abi::cap::CAP_NULL));
     let Some(table) = azos_caps::cap_store::table_slot(c.tid) else { return errno_cap(CapError::Stale) };
     // A port write reaches the machine: a contained program is refused. The check and the open hold the table lock, as a revocation does.
     let r = azos_caps::cap_store::with_table(c.tid, |t| {
         let range = t.get_op(cap, CapPerms::RW, c.op)?;
-        // A bus master whose I/O BAR holds one of the ports is booked like `DOMAIN_MMIO_MAP`. An owner already bound refuses the open.
+        // A bus master whose I/O BAR holds one of the ports is booked like `DEVICE_MMIO_MAP`. An owner already bound refuses the open.
         Ok(ioport_bounds(range).map(|(first, last)| {
             if let Err(dev) = azos_drv_bus::hwbus::claim_user_ports(first, last, azos_sched::group::proc_tid(c.tid)) {
                 if !cfg!(feature = "ioport-open-unrecorded-canary") {

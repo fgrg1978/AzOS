@@ -71,6 +71,10 @@ canary-xhci-hse-latches = []
 # A reset leaves the event ring's cursor where it was, while the controller
 # starts writing at the first entry: the reset's own command never completes.
 canary-xhci-reset-event-ring = []
+# A transfer event that names no queued descriptor completes the oldest one.
+canary-xhci-stray-completes = []
+# The controller's own capability offsets are trusted: no bound by the size of its window.
+canary-xhci-window-unbounded = []
 # Mass storage: a transport error fails the disk, no Reset Recovery.
 canary-msc-no-recovery = []
 # A medium change under an I/O is retried like a reset (USB_MSC_MEDIUM_CHANGE is ignored).

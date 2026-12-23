@@ -32,6 +32,8 @@ pub(super) fn params(machine: u16, refuse_exec_headers: bool) -> ImageParams {
         abi: ABI,
         sysimage_note_type: SYSIMAGE_TYPE,
         sysimage: None,
+        foreign_dyn: None,
+        aslr_delta: 0,
     }
 }
 
@@ -378,8 +380,8 @@ fn relocation_into_text_is_refused() {
 #[test]
 fn other_relocation_forms_are_refused() {
     let m = EM_RISCV;
-    // DT_NEEDED, DT_PLTRELSZ, DT_REL, DT_RELSZ, DT_TEXTREL, DT_JMPREL, DT_RELRSZ, DT_RELR.
-    for tag in [1u64, 2, 17, 18, 22, 23, 35, 36] {
+    // DT_NEEDED, DT_PLTRELSZ, DT_REL, DT_RELSZ, DT_TEXTREL, DT_JMPREL.
+    for tag in [1u64, 2, 17, 18, 22, 23] {
         let img = pie(m, ET_DYN, &[], &[(tag, 0x20_0000)], false);
         assert_eq!(relocatable(&img, m), Err(RelocReject::Form(tag)), "tag {tag}");
     }
@@ -427,6 +429,40 @@ fn other_elf_types_are_refused() {
         }
         for et in [ET_DYN, ET_EXEC] {
             assert_eq!(relocatable(&pie(m, et, &[], &[], true), m), Err(RelocReject::Interp), "e_type {et}");
+        }
+    }
+}
+
+fn foreign_image(m: u16, et: u16, interp: bool) -> Vec<u8> {
+    let mut phs = vec![(PT_LOAD, RX, 0x1000, TEXT_VA, 16, 16)];
+    if interp {
+        phs.push((PT_INTERP, R, 0x800, 0, 7, 7));
+    }
+    let mut img = image(m, TEXT_VA, &phs, 0x2000);
+    img[16..18].copy_from_slice(&et.to_le_bytes());
+    if interp {
+        img[0x800..0x807].copy_from_slice(b"/ld.so\0");
+    }
+    img
+}
+
+/// Canary `foreign-interp-canary` admits the image that lacks the native ABI note.
+#[test]
+fn foreign_interpreter_is_refused() {
+    for m in MACHINES {
+        for et in [ET_DYN, ET_EXEC] {
+            assert_eq!(relocatable(&foreign_image(m, et, true), m), Err(RelocReject::ForeignInterp), "e_type {et}");
+            assert_eq!(relocatable(&pie(m, et, &[], &[], true), m), Err(RelocReject::Interp), "e_type {et}");
+        }
+    }
+    assert_eq!(RelocReject::ForeignInterp.to_string(), "a foreign image asks for a dynamic linker; only static foreign images run");
+}
+
+#[test]
+fn static_foreign_image_still_loads() {
+    for m in MACHINES {
+        for et in [ET_DYN, ET_EXEC] {
+            assert_eq!(relocatable(&foreign_image(m, et, false), m), Ok(0), "e_type {et}");
         }
     }
 }

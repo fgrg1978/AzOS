@@ -159,9 +159,12 @@ rtc3_verdict() {
 #   retext   the module's text changed after relocation (runtime canary
 #            `lx-postreloc-tamper` flips a bit of it): MAP_X hashes it against
 #            the binding record, unmaps it and ends the host, and no reading.
-#   rollback with BOOT_SLOTS, two boots of one disk: the module re-signed at
-#            epoch 2 loads and raises its floor in BOOTMETA; the same module
-#            at epoch 1 is then refused (`Rollback(1, 2)`), and no reading.
+#   rollback with BOOT_SLOTS, four boots of one disk. The module re-signed at
+#            epoch 2 loads and the machine stops before boot-good: its floor
+#            did not rise, so epoch 1 still loads. Epoch 1 and epoch 2 are then
+#            each confirmed, which raises the floor in BOOTMETA, and epoch 1 is
+#            refused (`Rollback(1, 2)`), with no reading. Boots 2 and 4 differ
+#            in the confirmations alone: each is the other's canary.
 drvaz_resign() { # drvaz_resign <img> <work> <key file> <epoch>: INA219.AZ on <img> re-signed
     mcopy -o -i "$1" ::INA219.AZ "$2/INA219.AZ.orig" \
         && python3 -c 'import sys; sys.path[:0] = [sys.argv[1] + "/tools/lib", sys.argv[1] + "/tools/sign"]; import sigalg
@@ -174,7 +177,7 @@ Path(sys.argv[4]).write_bytes(sigalg.rsig(s, payload, int(sys.argv[5]), kind="mo
 }
 
 drvaz_boot() { # drvaz_boot <kernel> <img> <log> <append> [until]: one boot, until a reading or a refusal
-    "$QEMU" -machine virt -nographic -bios default -kernel "$1" -smp 4 \
+    "$QEMU_RV" -machine virt -nographic -bios default -kernel "$1" -smp 4 \
         ${4:+-append "$4"} \
         -global virtio-mmio.force-legacy=false \
         -drive file="$2",if=none,format=raw,id=hd0 \

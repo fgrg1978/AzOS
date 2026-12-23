@@ -46,7 +46,7 @@ fn heap_matches_a_sorted_model_and_keeps_its_spine_logarithmic() {
             clock += 1;
             joined[t as usize] = clock;
             let first = |x: u32, y: u32| (key[x as usize], joined[x as usize]) < (key[y as usize], joined[y as usize]);
-            root = pi_heap::insert(&mut nodes, root, t, &first);
+            root = pi_heap::insert(&mut nodes, root, t, &first).expect("a slot in no heap");
             model.push(t);
         } else if !model.is_empty() {
             let t = model.swap_remove(rng.next() as usize % model.len());
@@ -60,6 +60,26 @@ fn heap_matches_a_sorted_model_and_keeps_its_spine_logarithmic() {
         assert_eq!(if root == NIL { None } else { Some(root) }, top, "step {step}: wrong top");
         let bound = (usize::BITS - model.len().leading_zeros()) as usize;
         assert!(spine(&nodes, root) <= bound, "step {step}: spine {} past {bound} with {} nodes", spine(&nodes, root), model.len());
+    }
+}
+
+/// A slot that is in the heap is refused and nothing moves. Linked again it is its own ancestor, and the repair after
+/// the merge climbs for ever.
+///
+/// **Canary.** `pi-heap-twice-canary`.
+#[test]
+fn member_is_not_linked_twice() {
+    let _armed = azos_sync_tests::watchdog::arm();
+    let first = |x: u32, y: u32| x < y;
+    for members in 1..=8u32 {
+        for again in 0..members {
+            let mut nodes = [Node::EMPTY; 8];
+            let root = (0..members).fold(NIL, |r, t| pi_heap::insert(&mut nodes, r, t, &first).expect("a new slot"));
+            let shape = |n: &[Node]| n.iter().map(|n| (n.in_heap(), n.right())).collect::<Vec<_>>();
+            let before = shape(&nodes);
+            assert_eq!(pi_heap::insert(&mut nodes, root, again, &first), None, "slot {again} of {members}");
+            assert_eq!(shape(&nodes), before, "slot {again} of {members}: a refused insert moved a link");
+        }
     }
 }
 

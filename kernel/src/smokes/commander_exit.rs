@@ -53,6 +53,7 @@ azos_ktest::ktest_late! {
         crate::ktest::wait("the commander probe never ran", || TID.load(Ordering::Acquire) != 0)?;
         let tid = TID.load(Ordering::Acquire);
         if !NOTED.load(Ordering::Acquire) {
+            crate::smokes::wheel_guard::wheel_is_free(WHEEL)?;
             return Err("the probe's 30 % command named no commander (refused, or it skipped the typed op's path)");
         }
         crate::ktest::wait("the commander's exit never took its wheel", || {

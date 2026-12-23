@@ -2,3 +2,5 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # Runtime hooks defined in files of this area (tools/lint/hooks_lint.py).
 crates/core/common/src/envelope.rs	ASK_GATE	-	trait-pending	azos_ext_api provider
+crates/core/common/src/envelope.rs	SETTING_HOLD	-	trait-pending	azos_ext_api provider
+crates/core/common/src/order.rs	CRITICAL	-	const	preemption-off section: a function pointer the kernel installs before any task runs; a trait would add a type parameter to every lock user

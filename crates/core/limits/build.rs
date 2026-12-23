@@ -205,6 +205,17 @@ fn check_target_features(workspace_root: &std::path::Path, config_path: &std::pa
 }
 
 fn run_validations(cfg: &ConfigMap) {
+    // A hand-edited .config can bypass the Kconfig ranges.
+    for (name, min, max) in [
+        ("EXEC_BOUNCE_KB", 8, 1024),
+        ("EXEC_BOUNCE_SLOTS", 1, 64),
+        ("EXEC_STREAM_MAX_MB", 1, 256),
+        ("EXEC_DIGEST_SLOTS", 2, 256),
+        ("EXEC_FRAME_SLOTS", 2, 64),
+    ] {
+        let value = get_u64_required(cfg, name);
+        assert!((min..=max).contains(&value), "{name} ({value}) outside {min}..={max}");
+    }
     if (get_bool(cfg, "VIRT_SPLIT") || get_bool(cfg, "SECURITY_CONFIDENTIAL"))
         && !get_bool(cfg, "ARCH_HAS_HYP_MONITOR")
     {
@@ -287,6 +298,19 @@ fn run_validations(cfg: &ConfigMap) {
              estimated minimum {min_heap} bytes \
              (MAX_TASKS*{TCB_BYTES} + MAX_CAPS_TOTAL*{CAP_BYTES} + {SLOP_BYTES}). \
              Fix: increase KERNEL_HEAP_SIZE in .config, or reduce MAX_TASKS."
+        );
+    }
+
+    // tmpfs file data lives in this heap: every instance together, plus the
+    // transient second copy of the one file being grown. A quarter stays for
+    // the kernel's caches.
+    let tmpfs_total_kib = get_u64_required(cfg, "TMPFS_TOTAL_KB");
+    let tmpfs_max_kib   = get_u64_required(cfg, "TMPFS_MAX_KB");
+    if (tmpfs_total_kib + tmpfs_max_kib) * 4 > heap_size_kib * 3 {
+        panic!(
+            "validation FAIL: TMPFS_TOTAL_KB ({tmpfs_total_kib} KiB) + TMPFS_MAX_KB ({tmpfs_max_kib} KiB) \
+             pass 3/4 of KERNEL_HEAP_SIZE ({heap_size_kib} KiB): tmpfs could take the kernel's own caches. \
+             Fix: lower TMPFS_TOTAL_KB or TMPFS_MAX_KB, or raise KERNEL_HEAP_SIZE in .config."
         );
     }
 
@@ -574,6 +598,19 @@ fn run_validations(cfg: &ConfigMap) {
                     console line would be deferred (LINE_RESERVE is 256).");
         }
     }
+    // It depends on the airframe: a drone has no default for it, and a value the Kconfig range lets through as "not set" must not build.
+    if let Some(v) = get_u64(cfg, "ESTOP_STALL_FLIGHT_MS") {
+        if !(10..=1_000).contains(&v) {
+            if get_bool(cfg, "ROBOT_DRONE") && v == 0 {
+                panic!("validation FAIL: a drone must set ESTOP_STALL_FLIGHT_MS (10..=1000): how long its flight loop may stand \
+                        still depends on the airframe and has no default. Fix: set CONFIG_ESTOP_STALL_FLIGHT_MS in the preset.");
+            }
+            panic!("validation FAIL: ESTOP_STALL_FLIGHT_MS ({v}) outside 10..=1000.");
+        }
+    }
+    if let Some(why) = azos_config::limits::drone_board_refusal(cfg).or_else(|| azos_config::limits::drone_stop_refusal(cfg)) {
+        panic!("validation FAIL: {why}");
+    }
     // safety.rs narrows ROBOT_TYPE_ID to u8 before its own assert.
     if let Some(id) = get_u64(cfg, "ROBOT_TYPE_ID") {
         if id > 3 {
@@ -608,9 +645,22 @@ fn run_validations(cfg: &ConfigMap) {
     }
 
     if let Some(objs) = get_u64(cfg, "MAX_MEMOBJS") {
-        if !(4..=256).contains(&objs) {
-            panic!("validation FAIL: MAX_MEMOBJS ({objs}) outside 4..=256 \
-                    (one task may own half; a Cap<Shm> packs the index in 8 bits).");
+        if !(4..=4096).contains(&objs) {
+            panic!("validation FAIL: MAX_MEMOBJS ({objs}) outside 4..=4096 \
+                    (one task may own half; a Cap<Shm> packs the index in 12 bits).");
+        }
+    }
+
+    let sizing = get_bool(cfg, "TCP_SIZING");
+    let sizing_key = |k: &str| if sizing { Some(get_u64_required(cfg, k)) } else { get_u64(cfg, k) };
+    if let Some(per) = sizing_key("TCP_SIZING_PER_ISQRT") {
+        if per < 1 {
+            panic!("validation FAIL: TCP_SIZING_PER_ISQRT ({per}) < 1: the budget would be the floor at any RAM.");
+        }
+    }
+    if let Some(share) = sizing_key("TCP_SIZING_RAM_SHARE") {
+        if share < 8 {
+            panic!("validation FAIL: TCP_SIZING_RAM_SHARE ({share}) < 8: TCP objects could take over 1/8 of RAM.");
         }
     }
 

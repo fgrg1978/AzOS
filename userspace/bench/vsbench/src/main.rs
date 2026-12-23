@@ -24,16 +24,20 @@ mod bench_core;
 /// Wire protocol shared with `userspace/bench/vssrv` via `#[path]`. The server loop stays in `ipc_proto.rs`.
 mod ipc_proto;
 use bench_core::{batch, batch_tail, ns_per_op, rel_x100, ticks_to_ns, Abi, Handles, Ipc, Mem, Net, Proc, Shell, Tail,
-    Threads, Uaccess, Scale, Vdso, Random, N, N_SLOW};
+    Threads, Uaccess, Scale, Sched, Vdso, Random, Domains, N, N_SLOW};
 #[cfg(feature = "linux")]
 use bench_core::N_VDSO;
 
+mod domains;
 mod ioring;
 mod ipc;
 mod mem;
 mod net;
+mod periodic;
 mod proc;
 mod scale;
+mod sched;
+mod sched_stats;
 mod shell;
 mod threads;
 mod vdso;
@@ -42,6 +46,8 @@ mod vdso;
 mod abi_azos;
 #[cfg(feature = "linux")]
 mod abi_linux;
+#[cfg(feature = "linux")]
+mod idle;
 
 #[cfg(all(feature = "azos", feature = "linux"))]
 compile_error!("pick exactly one of `azos` / `linux`: the point is one core, one ABI");
@@ -135,7 +141,7 @@ fn fail_line(abi: &impl Abi, what: &[u8], rc: i64) {
     abi.write(b"\n");
 }
 
-fn run<A: Abi + Handles + Ipc + Mem + Net + Proc + Shell + Vdso + Random + Threads + Uaccess + Scale>(abi: &A) {
+fn run<A: Abi + Handles + Ipc + Mem + Net + Proc + Shell + Vdso + Random + Threads + Uaccess + Scale + Sched + Domains>(abi: &A) {
     abi.write(b"[VSBENCH] side=");
     abi.write(SIDE);
     abi.write(b" start\n");
@@ -224,6 +230,10 @@ fn run<A: Abi + Handles + Ipc + Mem + Net + Proc + Shell + Vdso + Random + Threa
     #[cfg(feature = "linux")]
     if lanes.on(b"ioring") { abi_linux::ioring_lanes(abi, floor_ns); }
     #[cfg(feature = "azos")]
+    if lanes.on(b"ioring") { ioring::ioring_deep_lanes(abi, floor_ns); }
+    #[cfg(feature = "linux")]
+    if lanes.on(b"ioring") { abi_linux::ioring_deep_lanes(abi, floor_ns); }
+    #[cfg(feature = "azos")]
     if lanes.on(b"ioring") { ioring::ioring_recv_lanes(abi, floor_ns); }
     #[cfg(feature = "linux")]
     if lanes.on(b"ioring") { abi_linux::ioring_recv_lanes(abi, floor_ns); }
@@ -245,11 +255,21 @@ fn run<A: Abi + Handles + Ipc + Mem + Net + Proc + Shell + Vdso + Random + Threa
     #[cfg(feature = "linux")]
     if lanes.on(b"chain") { proc::chain_late_lane(abi); }
 
-    // Periodic timer wake jitter, before the closing floor so no lane above moves.
-    if lanes.on(b"timer") { vdso::timer_periodic_lane(abi); }
+    // Periodic timer wake jitter (sleeps to deadlines, then a timer the kernel re-arms), before the closing floor so no lane above moves.
+    if lanes.on(b"timer") {
+        vdso::timer_periodic_lane(abi);
+        periodic::periodic_lane(abi);
+    }
+
+    // Wake latency under load and the pipe groups: every thread is joined before the section ends. `cyclic` (real-time threads) runs only when named: AzOS needs the row's `time` endpoint to declare the class.
+    if lanes.on(b"sched") { sched::sched_lanes(abi, floor_ns); }
+    if !lanes.is_all() && lanes.on(b"cyclic") { sched::cyclic_lane(abi, floor_ns); }
 
     // Only when named: two time-protected processes (own kernel on AzOS, `l1d_flush=on` on Linux). Before the closing floor.
     if !lanes.is_all() && lanes.on(b"tp") { proc::tp_pingpong_lane(abi, floor_ns); }
+
+    // Only when named: it sleeps for a 30 s window.
+    if !lanes.is_all() && lanes.on(b"idle") { vdso::idle_wakeups_lane(abi); }
 
     // The floor again. Its spread against the first measurement is this run's noise. A difference smaller than that spread is not a conclusion: host load would otherwise read as a kernel difference.
     let t_floor2 = batch(N, || abi.null_syscall());
@@ -264,6 +284,9 @@ fn run<A: Abi + Handles + Ipc + Mem + Net + Proc + Shell + Vdso + Random + Threa
     if lanes.on(b"tcp") { net::tcp_bulk_lanes(abi, floor_ns); }
 
     if lanes.on(b"switch") { proc::loaded_switch_lane(abi, floor_ns, unloaded_yield_ns); }
+
+    // Only when named: it forks hogs that fill every hart for about a second.
+    if !lanes.is_all() && lanes.on(b"domain") { domains::domain_lanes(abi, floor_ns); }
 
     // Reserved: socketpair and futex on the Linux side, to bracket the pipe number.
     let _ = N_SLOW;

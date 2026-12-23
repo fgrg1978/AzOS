@@ -53,13 +53,13 @@ pub(crate) fn report_map_growth() {
 /// where it changes: the two task-list lines about the child go red.
 pub(crate) fn check_views() {
     use azos_abi::cap::*;
-    let public = sys::cap_lookup(sys::ty::SHM.raw(), SHM_INSPECT_PUBLIC);
-    let admin = sys::cap_lookup(sys::ty::SHM.raw(), SHM_INSPECT_ADMIN);
+    let public = sys::call_error::word_of(sys::caps::find::<sys::targets::Shm>(SHM_INSPECT_PUBLIC));
+    let admin = sys::call_error::word_of(sys::caps::find::<sys::targets::Shm>(SHM_INSPECT_ADMIN));
     let keys = [
         SHM_INSPECT_NAMES, SHM_INSPECT_RPC, SHM_INSPECT_MCP, SHM_INSPECT_COMPONENTS, SHM_INSPECT_LOGINS, SHM_INSPECT_CLOCK,
         SHM_INSPECT_DEVICE,
     ];
-    let granted = keys.iter().filter(|&&k| sys::cap_lookup(sys::ty::SHM.raw(), k) > 0).count();
+    let granted = keys.iter().filter(|&&k| sys::call_error::word_of(sys::caps::find::<sys::targets::Shm>(k)) > 0).count();
     out(b"[ABITEST] views: public=");
     print_i((public > 0) as isize);
     out(b" admin=");
@@ -78,7 +78,7 @@ pub(crate) fn check_views() {
         b"views: inspect.clock is not granted",
         b"views: inspect.device is not granted",
     ]) {
-        expect_true(name, sys::cap_lookup(sys::ty::SHM.raw(), *k) < 0);
+        expect_true(name, sys::call_error::word_of(sys::caps::find::<sys::targets::Shm>(*k)) < 0);
     }
     let tasks = shared::tree()
         .map(|v| v.with(azos_inspect_lib::Source::Public, |r| r.lookup("sched/tasks")).ok().flatten().is_some());
@@ -99,7 +99,7 @@ pub(crate) fn check_views() {
 }
 
 /// W^X (security): a process's store to its own code or read-only
-/// data faults (`Faulted(Segv)`) and changes nothing. A copy-on-write copy once
+/// data faults (`Faulted(Access)`) and changes nothing. A copy-on-write copy once
 /// handed a forked child a private WRITABLE copy that kept the execute bit:
 /// writable code (the fork is the Linux personality's now; its row is
 /// `lxhello`'s). Canary `cow-ro-canary` (gate row): the stores and the read
@@ -108,7 +108,7 @@ pub(crate) fn check_code_is_read_only() {
     for (what, mode) in [(0u8, &b"store-code"[..]), (1u8, &b"store-rodata"[..])] {
         let pid = spawn_child(&[mode]);
         let (got, st) = if pid > 0 { reap_by_tid(pid) } else { (-1, -1) };
-        let ok = got == pid && st == azos_abi::exit_note::code::FAULT_SEGV;
+        let ok = got == pid && st == azos_abi::exit_note::code::FAULT_ACCESS;
         if what == 0 {
             expect_true(b"wx: a process's store to its code faults (fault segv)", ok);
         } else {
@@ -129,7 +129,7 @@ pub(crate) fn check_code_is_read_only() {
 /// segment's permissions only (and refuses an image whose segments mapped
 /// differently share a page), and `user*.ld` starts `.rodata` on a page of
 /// its own. A child process calls a `ret` instruction held in `.rodata`: it
-/// dies with `Faulted(Segv)`. Canary `rodata-exec-canary` (gate row): read-only
+/// dies with `Faulted(Access)`. Canary `rodata-exec-canary` (gate row): read-only
 /// segments map read-execute, the call returns and the child exits 0x66.
 pub(crate) fn check_rodata_not_executable() {
     let pid = spawn_child(&[b"call-rodata"]);
@@ -137,11 +137,79 @@ pub(crate) fn check_rodata_not_executable() {
     out(b"[ABITEST] elfperm: the .rodata call child status=");
     print_i(st as isize);
     outln(b"");
-    expect_true(b"elfperm: a call into .rodata faults (fault segv)", got == pid && st == azos_abi::exit_note::code::FAULT_SEGV);
+    expect_true(b"elfperm: a call into .rodata faults (fault segv)", got == pid && st == azos_abi::exit_note::code::FAULT_ACCESS);
+}
+
+/// A word the linker places in the RELRO segment.
+#[link_section = ".data.rel.ro"]
+static RELRO_WORD: u64 = 0x5245_4c52_4f5f_5744;
+
+/// An image's RELRO is read-only for good (security). Its page cannot be made writable, set `PROT_NONE` (which
+/// would free it for a writable zero page) or unmapped, and a store to it faults. Canary `relro-writable-canary`
+/// (gate row): the loader seals nothing, the calls succeed and the child's store goes through (status 0x77).
+pub(crate) fn check_relro_sealed() {
+    use azos_abi::call_error::MemError;
+    let word = core::hint::black_box(&RELRO_WORD as *const u64 as usize);
+    let Some(page) = core::ptr::NonNull::new((word & !(sys::PAGE_SIZE - 1)) as *mut u8) else { return };
+    let denied = Err(MemError::Denied);
+    expect_true(b"relro: mprotect to read-write is refused", sys::mem::protect(page, sys::PAGE_SIZE, sys::Prot::READ_WRITE) == denied);
+    expect_true(b"relro: PROT_NONE is refused", sys::mem::protect(page, sys::PAGE_SIZE, sys::Prot::NONE) == denied);
+    expect_true(b"relro: munmap is refused", sys::mem::unmap_anon(page, sys::PAGE_SIZE) == denied);
+    expect_true(b"relro: the word is still there", unsafe { core::ptr::read_volatile(word as *const u64) } == RELRO_WORD);
+    let pid = spawn_child(&[b"store-relro"]);
+    let (got, st) = if pid > 0 { reap_by_tid(pid) } else { (-1, -1) };
+    out(b"[ABITEST] relro: the store child status=");
+    print_i(st as isize);
+    outln(b"");
+    expect_true(b"relro: a store to the RELRO page faults (fault segv)", got == pid && st == azos_abi::exit_note::code::FAULT_ACCESS);
+}
+
+/// Where six spawns of the same native image land: the image, the stack, the mmap area and the vDSO, each asked of six
+/// children of its own. Measured, not asserted: the number of distinct places and how many images stayed at the link
+/// address depend on `USER_ASLR` and on the boot's seed, and the gate row that booted the build knows which it wants (a
+/// moved image, a fixed draw, a boot without a seed). `spawns` is the fewest any of the four reaped.
+pub(crate) fn check_aslr_places() {
+    let image = aslr_probe(b"aslr-where");
+    let stack = aslr_probe(b"aslr-stack");
+    let mmap = aslr_probe(b"aslr-mmap");
+    let vdso = aslr_probe(b"aslr-vdso");
+    let spawns = image.spawns.min(stack.spawns).min(mmap.spawns).min(vdso.spawns);
+    let fields: [(&[u8], usize); 6] = [
+        (b"[ABITEST] aslr: places seen=", image.distinct), (b" near=", image.near), (b" spawns=", spawns),
+        (b" stack=", stack.distinct), (b" mmap=", mmap.distinct), (b" vdso=", vdso.distinct),
+    ];
+    for (label, n) in fields {
+        out(label);
+        print_i(n as isize);
+    }
+    outln(b"");
+}
+
+struct Places {
+    distinct: usize,
+    near: usize,
+    spawns: usize,
+}
+
+/// Six children in `mode`, each of which exits with 7 bits of the address it was asked for.
+fn aslr_probe(mode: &[u8]) -> Places {
+    let mut codes = [0i32; 6];
+    let mut spawns = 0;
+    for _ in 0..codes.len() {
+        let pid = spawn_child(&[mode]);
+        let (reaped, st) = if pid > 0 { reap_by_tid(pid) } else { (-1, -1) };
+        if reaped == pid && (0..128).contains(&st) {
+            codes[spawns] = st;
+            spawns += 1;
+        }
+    }
+    let codes = &codes[..spawns];
+    let distinct = (0..spawns).filter(|&i| !codes[..i].contains(&codes[i])).count();
+    Places { distinct, near: codes.iter().filter(|c| **c & 0x40 != 0).count(), spawns }
 }
 
 /// `mmap`'s `prot` is honoured (security): a store to a
-/// `PROT_READ` mapping faults (`Faulted(Segv)`) and a `read()` into it is
+/// `PROT_READ` mapping faults (`Faulted(Access)`) and a `read()` into it is
 /// refused; a `PROT_READ | PROT_WRITE` mapping takes stores; `0` maps
 /// nothing (a store faults). Canary `mmap-prot-canary`: every mapping is
 /// read-write again and these checks fail.
@@ -155,13 +223,13 @@ pub(crate) fn check_mmap_prot() {
         let pid = spawn_child(&[mode]);
         if pid > 0 { reap_by_tid(pid).1 } else { -1 }
     };
-    expect_eq(b"mprot: a store to PROT_READ memory faults (fault segv)", store(b"mmap-ro") as isize, azos_abi::exit_note::code::FAULT_SEGV as isize);
+    expect_eq(b"mprot: a store to PROT_READ memory faults (fault segv)", store(b"mmap-ro") as isize, azos_abi::exit_note::code::FAULT_ACCESS as isize);
     expect_eq(b"mprot: PROT_READ memory reads zero", unsafe { core::ptr::read_volatile(ro as *const u8) } as isize, 0);
     let f = open_root(sys::cstr!(b"/fat/CONFIG.INI"), sys::OpenFlags::READ);
     let r = if f >= 0 {
-        sys::posix::file_read_typed(f as u32, unsafe { core::slice::from_raw_parts_mut(ro as *mut u8, 4) })
+        read_at_word(f as azos_abi::cap::HandleWord, 0, unsafe { core::slice::from_raw_parts_mut(ro as *mut u8, 4) })
     } else { 0 };
-    if f >= 0 { sys::close_typed(f as u32); }
+    if f >= 0 { let _ = sys::caps::close(f as azos_abi::cap::HandleWord); }
     expect_true(b"mprot: a read() into PROT_READ memory is refused", f >= 0 && r < 0);
     let rw = map_word(4096, sys::Prot::READ_WRITE);
     let ok = rw > 0 && unsafe {
@@ -172,7 +240,7 @@ pub(crate) fn check_mmap_prot() {
     let none = map_word(4096, sys::Prot::NONE);
     expect_true(b"mprot: mmap(PROT_NONE) reserves", none > 0);
     if none > 0 {
-        expect_eq(b"mprot: a store to PROT_NONE memory faults (fault segv)", store(b"mmap-none") as isize, azos_abi::exit_note::code::FAULT_SEGV as isize);
+        expect_eq(b"mprot: a store to PROT_NONE memory faults (fault segv)", store(b"mmap-none") as isize, azos_abi::exit_note::code::FAULT_ACCESS as isize);
     }
     // Not unmapped: the row stays one call short of a quarter of the
     // filter's room (`seccomp-tests`); the pages go with the task.

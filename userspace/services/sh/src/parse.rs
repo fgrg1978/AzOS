@@ -19,6 +19,20 @@
 //! `$?` expand. Single quotes expand nothing. An unset variable expands to
 //! empty. `;`, `&&`, `||`, and `$(..)` are refused rather than guessed.
 
+use azos_abi::fs::OpenFlags;
+
+/// How a redirection opens its file. Output is always lent as a handle that only adds, also after `>` emptied the file:
+/// the programs that share it, or follow one another on it, each write past what is there.
+/// Host canary `redirect-overwrites-canary`: `>` lends a handle that writes from the start.
+pub fn redirect_flags(write: bool, append: bool) -> OpenFlags {
+    match (write, append) {
+        (false, _) => OpenFlags::READ,
+        (true, false) if cfg!(feature = "redirect-overwrites-canary") => OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE,
+        (true, false) => OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::APPEND,
+        (true, true) => OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::APPEND,
+    }
+}
+
 /// Commands one pipeline may hold.
 pub const MAX_STAGES: usize = 4;
 /// Words one command may hold, its name included.

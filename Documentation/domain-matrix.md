@@ -16,6 +16,13 @@ Which options exist in which domain, and which of them a domain turns on.
   dead-man, the actuation and motor control, flight) exist only in the robot
   domain. `tools/lint/domain_scope_lint.py` checks the families listed in
   `tools/lint/domain_scope.tsv` against this analysis.
+- A default names the domains that get a feature (`default y if USE_DESKTOP`), never
+  the ones that do not (`default y if !USE_ROBOT`): a domain added later would get it.
+  A `default y` that no preset turns on, on any ISA, is listed as opt-in in
+  `domain_scope.tsv` or the lint fails (`tools/lint/domain_scope_defaults.py`).
+- A numeric limit belongs to one axis: a per-program ceiling follows `USE_*`, machine
+  capacity `HWCLASS_*` and the RAM size, a timing bound `RT_*`
+  (`tools/lint/domain_scope_limits.tsv`).
 
 ## How to read it
 
@@ -62,1611 +69,1974 @@ how options and presets work is in [config.md](config.md).
 | gateway | PRESET_GATEWAY | HWCLASS_SBC |
 | desktop | PRESET_DESKTOP | HWCLASS_DESKTOP |
 | server | PRESET_SERVER | HWCLASS_SERVER |
+| ia | PRESET_IA | HWCLASS_DESKTOP |
 | microvm | PRESET_MICROVM | HWCLASS_SBC |
 
-Options and choices: 1027. Domains: 11.
+Options and choices: 1101. Domains: 12.
 
 ## Summary per domain
 
 | Domain | Available | On by default | Not available | Only here |
 |---|---|---|---|---|
-| generic | 990 | 259 | 37 | 0 |
-| robot | 1023 | 297 | 4 | 32 |
-| industrial | 991 | 286 | 36 | 0 |
-| automotive | 990 | 288 | 37 | 0 |
-| firmware | 943 | 213 | 84 | 0 |
-| iot-hmi | 990 | 289 | 37 | 0 |
-| wearable | 943 | 227 | 84 | 0 |
-| gateway | 990 | 282 | 37 | 0 |
-| desktop | 990 | 295 | 37 | 0 |
-| server | 990 | 289 | 37 | 0 |
-| microvm | 990 | 245 | 37 | 0 |
+| generic | 1064 | 283 | 37 | 0 |
+| robot | 1097 | 324 | 4 | 32 |
+| industrial | 1065 | 310 | 36 | 0 |
+| automotive | 1064 | 310 | 37 | 0 |
+| firmware | 1016 | 235 | 85 | 0 |
+| iot-hmi | 1064 | 317 | 37 | 0 |
+| wearable | 1016 | 248 | 85 | 0 |
+| gateway | 1064 | 305 | 37 | 0 |
+| desktop | 1064 | 323 | 37 | 0 |
+| server | 1064 | 316 | 37 | 0 |
+| ia | 1064 | 292 | 37 | 0 |
+| microvm | 1064 | 270 | 37 | 0 |
 
 ### Domain-specific features
 
 Available in exactly one domain:
 
-- robot (32): `ESTOP_DEADMAN_CONTAIN`, `ESTOP_DEADMAN_LATCH`, `ESTOP_DEADMAN_OFF`, `ESTOP_INGRESS`, `ESTOP_INGRESS_ETH`, `ESTOP_INGRESS_RELEASE`, `ESTOP_INGRESS_UART`, `ESTOP_INGRESS_UDP`, `ESTOP_LEGACY_UART`, `EXT_ROBOT`, `FLIGHT_TOOL_DRIVETRAIN`, `FRAME_POOL_BACKPRESSURE`, `FRAME_POOL_OVERWRITE_OLDEST`, `GEOFENCE`, `LINK_PROVISIONING_ENFORCED`, `MOTOR_COMMANDER_EXIT_STOP`, `RC_FAILSAFE_ESTOP`, `RC_INPUT`, `ROBOT_ACKERMANN`, `ROBOT_DRONE`, `ROBOT_HUMANOID`, `ROBOT_NONE`, `ROBOT_WHEELED`, `TOPOLOGY_DRIVETRAIN`, `USB_UVC`, `USERSPACE_BEHAVIOR`, `USERSPACE_COMPCLI`, `USERSPACE_FLIGHT`, `USERSPACE_REFLEX`, choice Dead-man: what silence of the operator does, choice FRAME_POOL_POLICY, choice Robot type
+- robot (32): `ESTOP_DEADMAN_CONTAIN`, `ESTOP_DEADMAN_LATCH`, `ESTOP_DEADMAN_OFF`, `ESTOP_INGRESS`, `ESTOP_INGRESS_ETH`, `ESTOP_INGRESS_RELEASE`, `ESTOP_INGRESS_UART`, `ESTOP_INGRESS_UDP`, `ESTOP_LEGACY_UART`, `EXT_ROBOT`, `FLIGHT_CONTROL_UNPROVEN`, `FLIGHT_TOOL_DRIVETRAIN`, `GEOFENCE`, `GEOFENCE_BREACH_LAND`, `GEOFENCE_BREACH_LATCH`, `LINK_PROVISIONING_ENFORCED`, `MOTOR_COMMANDER_EXIT_STOP`, `RC_FAILSAFE_ESTOP`, `RC_INPUT`, `ROBOT_ACKERMANN`, `ROBOT_DRONE`, `ROBOT_HUMANOID`, `ROBOT_NONE`, `ROBOT_WHEELED`, `TOPOLOGY_DRIVETRAIN`, `USERSPACE_BEHAVIOR`, `USERSPACE_COMPCLI`, `USERSPACE_FLIGHT`, `USERSPACE_REFLEX`, choice Dead-man: what silence of the operator does, choice Geofence breach, choice Robot type
 
 On by default in exactly one domain, available in others:
 
-- robot (4): `EFFECT_IRREVERSIBLE_DURABLE`, `EFFECT_WRITE_AHEAD`, `ENTROPY_UNSEEDED_FAIL_CLOSED`, `KILL_SWITCH`
+- robot (7): `CAMERA_PIPELINE`, `EFFECT_IRREVERSIBLE_DURABLE`, `EFFECT_WRITE_AHEAD`, `FRAME_POOL_OVERWRITE_OLDEST`, `KILL_SWITCH`, `USB_UVC`, choice FRAME_POOL_POLICY
 - iot-hmi (2): `DRV_DISPLAY_RAMFB`, `FB_GENERIC`
 - wearable (1): `USERSPACE_MEMPRESS`
 - gateway (3): `FIREWALL_INBOUND_DROP`, `NET_IP_FORWARD`, `NET_NAT`
 - server (1): `MM_SWAP_BACKEND_PARTITION`
 - microvm (2): `IMAGE_TRUST_LOADER`, `SEC_LOG_SEAL_FORWARD`
 
+## Limits
+
+Every numeric limit of `config/limits/Kconfig.limits` with its axis and the value each
+domain's preset yields. A cell with three values is riscv64 / aarch64 / x86_64 where the
+ISA changes it. Axis: program = `USE_*`, machine = `HWCLASS_*` and the RAM size, timing = `RT_*`
+(`tools/lint/domain_scope_limits.tsv`).
+
+### Server ceilings
+
+Ceilings that have to move together for a large machine (`tools/lint/domain_scope_scale.tsv`).
+A target is the range maximum a server build must be able to configure; `gap` means the range
+does not reach it yet.
+
+| Symbol | Area | Server default (riscv64) | Range max | Target | Status | Basis |
+|---|---|---|---|---|---|---|
+| `NR_CPUS` | sched | 64 | 64 | 1024 | gap | owner 07-12 |
+| `RAM_SIZE` | mm | 4096 | 16777216 | 4194304 | ok | owner 07-12 |
+| `IOMMU_DOMAINS` | pci-virtio | 16 | 16 | 256 | gap | proposed |
+| `NVME_QUEUES` | block | 4 | 8 | 64 | gap | proposed |
+| `NVME_QUEUE_DEPTH` | block | 16 | 64 | 1024 | gap | proposed |
+| `MAX_TASKS` | sched | 4096 | 16384 | 65536 | gap | proposed |
+| `IPC_ENDPOINTS` | ipc | 128 | 255 | open | gap | - |
+| `MAX_MEMOBJS` | mm | 2048 | 4096 | open | gap | - |
+| `MM_REGIONS_PER_SPACE` | mm | 256 | 256 | open | ok | - |
+| `TCP_MAX_CONNS` | net-stack | 1024 | 65536 | 65536 | ok | proposed |
+| `MAX_SOCKETS` | net-stack | 2048 | 65536 | 65536 | ok | proposed |
+| `PT_POOL_PAGES` | mm | 8192 | 8192 | 8192 | ok | proposed |
+
+### Defaults per domain
+
+| Symbol | Axis | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `AHCI_NCQ_DEPTH` | machine | 32 | 32 | 32 | 32 | 4 | 32 | 4 | 32 | 32 | 32 | 32 | 32 |
+| `AHCI_XFER_KB` | machine | 64 | 64 | 64 | 64 | 16 | 64 | 16 | 64 | 64 | 64 | 64 | 64 |
+| `ASYNC_LEND_EDGES` | machine | 64 | 64 | 64 | 64 | 8 | 64 | 8 | 64 | 64 | 128 | 64 | 64 |
+| `AUTORUN_MEM_PAGES` | program | 2048 | 2048 | 2048 | 2048 | 256 | 2048 | 256 | 2048 | 2048 | 2048 | 2048 | 2048 |
+| `CANARY_RUNTIME_MAX` | machine | 256 | 256 | 256 | 256 | 256 | 256 | 256 | 256 | 256 | 256 | 256 | 256 |
+| `CAP_CHUNK_SLOTS` | machine | 64 | 1024 | 1024 | 1024 | 32 | 64 | 32 | 64 | 64 | 64 | 64 | 64 |
+| `CAP_LOOKUP_CACHE` | machine | 8 | 8 | 8 | 8 | 4 | 8 | 4 | 8 | 8 | 16 | 8 | 8 |
+| `CAP_SWEEP_BUDGET` | timing | 8192 | 1024 | 1024 | 1024 | 8192 | 8192 | 8192 | 8192 | 8192 | 8192 | 8192 | 8192 |
+| `COREUTIL_INSTANCES` | program | 8 | 8 | 8 | 8 | 4 | 8 | 4 | 8 | 8 | 8 | 8 | 8 |
+| `DEVICE_TIMEOUT_RESETS` | timing | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 |
+| `DMA_POOL_FLOOR_KB` | machine | 2048 | 2048 | 2048 | 2048 | 256 | 2048 | 256 | 2048 | 2048 | 2048 | 2048 | 2048 |
+| `DWMAC_RX_DESCS` | machine | 32 | 32 | 32 | 32 | 16 | 32 | 16 | 32 | 32 | 64 | 32 | 32 |
+| `DWMAC_TX_DESCS` | machine | 32 | 32 | 32 | 32 | 8 | 32 | 8 | 32 | 32 | 128 | 32 | 32 |
+| `E1000E_RX_DESCS` | machine | 64 | 64 | 64 | 64 | 32 | 64 | 32 | 64 | 64 | 64 | 64 | 64 |
+| `E1000E_TX_DESCS` | machine | 32 | 32 | 32 | 32 | 16 | 32 | 16 | 32 | 32 | 32 | 32 | 32 |
+| `EXEC_BOUNCE_KB` | machine | 128 | 128 | 128 | 128 | 128 | 128 | 128 | 128 | 128 | 128 | 128 | 128 |
+| `EXEC_BOUNCE_SLOTS` | machine | 2 | 2 | 2 | 2 | 1 | 2 | 1 | 2 | 4 | 8 | 4 | 2 |
+| `EXEC_DIGEST_SLOTS` | machine | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 |
+| `EXEC_FRAME_SLOTS` | machine | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 |
+| `EXEC_IMAGE_CACHE_KB` | machine | 512 | 512 | 512 | 512 | 64 | 512 | 64 | 512 | 4096 | 4096 | 4096 | 512 |
+| `EXEC_STREAM_MAX_MB` | machine | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 |
+| `FAT32_SECTOR_CLAIM_SLOTS` | machine | 64 | 64 | 64 | 64 | 64 | 64 | 64 | 64 | 64 | 64 | 64 | 64 |
+| `FAT_PI_IO_SITES` | machine | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 |
+| `FB_CONSOLE_SCROLLBACK` | machine | 200 | 200 | 200 | 200 | 0 | 200 | 0 | 200 | 200 | 200 | 200 | 200 |
+| `FS_BLOCK_CACHE_KB` | machine | 512 | 512 | 512 | 512 | 64 | 512 | 64 | 512 | 4096 | 4096 | 4096 | 512 |
+| `FS_DEFERRED_FREE_SLOTS` | machine | 32 | 32 | 32 | 32 | 8 | 32 | 8 | 32 | 32 | 32 | 32 | 32 |
+| `FS_WRITEBACK_RUN_KB` | machine | 64 | 64 | 64 | 64 | 16 | 64 | 16 | 64 | 64 | 64 | 64 | 64 |
+| `FUTEX_DOMAIN_BANKS` | machine | 16 | 16 | 16 | 16 | 8 | 16 | 8 | 16 | 16 | 64 | 16 | 16 |
+| `FUTEX_PRIVATE_BUCKETS` | machine | 8 | 8 | 8 | 8 | 4 | 8 | 4 | 8 | 8 | 16 | 8 | 8 |
+| `FUTEX_SHARED_BUCKETS` | machine | 32 | 32 | 32 | 32 | 8 | 32 | 8 | 32 | 32 | 64 | 32 | 32 |
+| `GROUPS_MAX` | machine | 16 | 16 | 16 | 16 | 8 | 16 | 8 | 16 | 256 | 512 | 256 | 16 |
+| `GROUP_THREADS_MAX` | machine | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 64 | 64 | 64 | 16 |
+| `HWBUS_MAX_DEVICES` | machine | 64 | 64 | 64 | 64 | 32 | 64 | 32 | 64 | 256 | 256 | 256 | 64 |
+| `HWBUS_PROTECTED_RANGES` | machine | 32 | 32 | 32 | 32 | 16 | 32 | 16 | 32 | 64 | 64 | 64 | 32 |
+| `IGC_RX_DESCS` | machine | 64 | 64 | 64 | 64 | 32 | 64 | 32 | 64 | 64 | 64 | 64 | 64 |
+| `IGC_TX_DESCS` | machine | 32 | 32 | 32 | 32 | 16 | 32 | 16 | 32 | 32 | 32 | 32 | 32 |
+| `INFSRV_BLOB_KIB` | machine | 64 | 64 | 64 | 64 | 16 | 64 | 16 | 64 | 64 | 64 | 64 | 64 |
+| `INFSRV_CONTEXTS` | machine | 8 | 8 | 8 | 8 | 4 | 8 | 4 | 8 | 8 | 8 | 8 | 8 |
+| `INFSRV_CONTEXT_IDLE_MS` | timing | 10000 | 10000 | 10000 | 10000 | 10000 | 10000 | 10000 | 10000 | 10000 | 10000 | 10000 | 10000 |
+| `INFSRV_MODELS` | machine | 4 | 4 | 4 | 4 | 2 | 4 | 2 | 4 | 4 | 4 | 4 | 4 |
+| `INFSRV_WORK_KIB` | machine | 16 | 16 | 16 | 16 | 4 | 16 | 4 | 16 | 16 | 16 | 16 | 16 |
+| `INTERRUPT_STACK_SIZE_KB` | machine | 8/8/20 | 8/8/20 | 8/8/20 | 8/8/20 | 8/8/20 | 8/8/20 | 8/8/20 | 8/8/20 | 8/8/20 | 8/8/20 | 8/8/20 | 8/8/20 |
+| `IORING_MAX_PARKED` | machine | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 |
+| `IORING_MAX_REGBUFS` | machine |  |  |  |  |  |  |  |  |  |  |  |  |
+| `IORING_MAX_SLOTS` | machine | 8 | 8 | 8 | 8 | 4 | 8 | 4 | 8 | 8 | 16 | 8 | 8 |
+| `IORING_SQ_MAX` | machine | 256 | 256 | 256 | 256 | 32 | 256 | 32 | 256 | 1024 | 1024 | 1024 | 256 |
+| `IO_CALL_MAX_KIB` | machine | 1024 | 1024 | 1024 | 1024 | 64 | 1024 | 64 | 1024 | 1024 | 1024 | 1024 | 1024 |
+| `IPC_CALL_WAKE_RETRIES` | timing | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 |
+| `IPC_ENDPOINTS` | machine | 32 | 32 | 32 | 32 | 32 | 32 | 32 | 32 | 32 | 128 | 32 | 32 |
+| `IPC_ENDPOINTS_PER_TASK` | program | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 16 | 8 | 8 |
+| `IPC_GROUP_MAX` | machine | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 |
+| `IPC_MSG_INLINE_WORDS` | machine | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 |
+| `IPC_MSG_MAX_CAPS` | machine | 4 | 4 | 4 | 4 | 2 | 4 | 2 | 4 | 4 | 4 | 4 | 4 |
+| `KERNEL_CMDLINE_MAX` | machine | 256 | 256 | 256 | 256 | 256 | 256 | 256 | 256 | 256 | 256 | 256 | 256 |
+| `KERNEL_HEAP_SIZE` | machine | 32768 | 32768 | 32768 | 32768 | 512 | 32768 | 512 | 32768 | 131072 | 262144 | 131072 | 32768 |
+| `KERNEL_STACK_SIZE_KB` | machine | 32 | 32 | 32 | 32 | 32 | 32 | 32 | 32 | 32 | 32 | 32 | 32 |
+| `KHEAP_GUARD_QUARANTINE_KB` | machine | 256 | 256 | 256 | 256 | 256 | 256 | 256 | 256 | 256 | 256 | 256 | 256 |
+| `KHEAP_GUARD_QUARANTINE_SLOTS` | machine | 1024 | 1024 | 1024 | 1024 | 1024 | 1024 | 1024 | 1024 | 1024 | 1024 | 1024 | 1024 |
+| `KHEAP_GUARD_REDZONE` | machine | 32 | 32 | 32 | 32 | 32 | 32 | 32 | 32 | 32 | 32 | 32 | 32 |
+| `KHEAP_LEAKS_FRAMES` | machine | 6 | 6 | 6 | 6 | 6 | 6 | 6 | 6 | 6 | 6 | 6 | 6 |
+| `KHEAP_SLAB_BYTES` | machine | 4096 | 4096 | 4096 | 4096 | 4096 | 4096 | 4096 | 4096 | 4096 | 8192 | 4096 | 4096 |
+| `KHEAP_SLAB_CPU_CACHE_KB` | machine | 32 | 32 | 32 | 32 | 2 | 32 | 2 | 32 | 32 | 128 | 32 | 32 |
+| `KHEAP_SLAB_DEPOT_MAGS` | machine | 4 | 4 | 4 | 4 | 1 | 4 | 1 | 4 | 4 | 8 | 4 | 4 |
+| `KHEAP_SLAB_KEEP_EMPTY` | machine | 1 | 1 | 1 | 1 | 0 | 1 | 0 | 1 | 1 | 2 | 1 | 1 |
+| `KHEAP_SLAB_MAG_DEPTH` | machine | 32 | 32 | 32 | 32 | 8 | 32 | 8 | 32 | 32 | 64 | 32 | 32 |
+| `KHEAP_SLAB_MAX_CLASS` | machine | 2048 | 2048 | 2048 | 2048 | 256 | 2048 | 256 | 2048 | 2048 | 2048 | 2048 | 2048 |
+| `KHEAP_SLAB_MIN_OBJS` | machine | 8 | 8 | 8 | 8 | 4 | 8 | 4 | 8 | 8 | 8 | 8 | 8 |
+| `KMEM_DEFAULT_KIB` | machine | 96 | 96 | 96 | 96 | 32 | 96 | 32 | 96 | 384 | 384 | 384 | 96 |
+| `KMEM_DEFAULT_PAGES_DIV` | program | 64 | 64 | 64 | 64 | 64 | 64 | 64 | 64 | 64 | 64 | 64 | 64 |
+| `KMUTEX_PARK_BUCKETS` | machine | 32 | 32 | 32 | 32 | 8 | 32 | 8 | 32 | 32 | 32 | 32 | 32 |
+| `LINUX_SIGINFO_SLOTS` | program |  |  |  |  |  |  |  |  |  |  |  |  |
+| `LOCKED_HUGE_MAX_MIB` | program | 256 | 256 | 256 | 256 | 256 | 256 | 256 | 256 | 256 | 256 | 256 | 256 |
+| `LOG_FLUSHER_JOBS` | machine | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 |
+| `LOG_QUEUES` | machine | 16 | 16 | 16 | 16 | 4 | 16 | 4 | 16 | 16 | 16 | 16 | 16 |
+| `LOG_QUEUE_ENTRIES` | machine | 128 | 128 | 128 | 128 | 64 | 128 | 64 | 128 | 128 | 128 | 128 | 128 |
+| `LOG_QUEUE_SAFETY_RESERVE` | machine | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 |
+| `MAX_CAPS_PER_TASK` | program | 256 | 256 | 256 | 256 | 32 | 256 | 32 | 256 | 256 | 1024 | 256 | 256 |
+| `MAX_CAPS_TOTAL` | machine | 1024 | 1024 | 1024 | 1024 | 256 | 1024 | 256 | 1024 | 8192 | 65536 | 8192 | 1024 |
+| `MAX_FDS` | machine | 16 | 16 | 16 | 16 | 8 | 16 | 8 | 16 | 4096 | 4096 | 4096 | 16 |
+| `MAX_IO_RINGS` | machine | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 |
+| `MAX_MEMOBJS` | machine | 128 | 128 | 128 | 128 | 8 | 128 | 8 | 128 | 512 | 2048 | 512 | 128 |
+| `MAX_MEMOBJ_HOLDERS` | machine | 16 | 16 | 16 | 16 | 8 | 16 | 8 | 16 | 16 | 16 | 16 | 16 |
+| `MAX_MMIO_REGIONS` | machine | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 |
+| `MAX_PORTS` | machine | 32 | 32 | 32 | 32 | 8 | 32 | 8 | 32 | 32 | 512 | 32 | 32 |
+| `MAX_PORT_SOURCES` | machine | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 |
+| `MAX_SOCKETS` | machine | 16 | 16 | 16 | 16 | 8 | 16 | 8 | 128 | 1024 | 2048 | 1024 | 16 |
+| `MAX_TASKS` | machine | 64 | 64 | 64 | 64 | 32 | 64 | 32 | 64 | 1024 | 4096 | 1024 | 64 |
+| `MEMOBJ_RESOLVE_WAYS` | machine | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 |
+| `MEM_KERNEL_RESERVE_KB` | machine | 2048 | 2048 | 2048 | 2048 | 256 | 2048 | 256 | 2048 | 8192 | 16384 | 8192 | 2048 |
+| `MM_AGING_CHUNKS` | machine | 16384 | 16384 | 16384 | 16384 | 256 | 16384 | 256 | 16384 | 131072 | 524288 | 131072 | 16384 |
+| `MM_MEMOBJ_MAX_PAGES` | machine | 65536 | 65536 | 65536 | 65536 | 64 | 65536 | 64 | 65536 | 262144 | 1048576 | 262144 | 65536 |
+| `MM_REGIONS_PER_SPACE` | machine | 42 | 42 | 140 | 140 | 30 | 42 | 30 | 42 | 256 | 256 | 256 | 42 |
+| `MM_SLOTS_INLINE` | machine | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 |
+| `MM_SWAP_DOMAIN_KIB` | program | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| `MM_SWAP_FILE_GROW_SEGMENTS` | machine | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 |
+| `MM_SWAP_FILE_RUNS` | machine | 32 | 32 | 32 | 32 | 32 | 32 | 32 | 32 | 32 | 32 | 32 | 32 |
+| `MM_SWAP_SEGMENTS` | machine | 512 | 512 | 512 | 512 | 64 | 512 | 64 | 512 | 2048 | 4096 | 2048 | 512 |
+| `MM_ZPOOL_DOMAIN_KIB` | machine | 4096 | 4096 | 4096 | 4096 | 1024 | 4096 | 1024 | 4096 | 16384 | 0 | 16384 | 4096 |
+| `MM_ZPOOL_ENTRIES` | machine | 2048 | 2048 | 2048 | 2048 | 256 | 2048 | 256 | 2048 | 8192 | 16384 | 8192 | 2048 |
+| `MM_ZPOOL_SEGMENTS` | machine | 64 | 64 | 64 | 64 | 16 | 64 | 16 | 64 | 128 | 256 | 128 | 64 |
+| `MM_ZPOOL_SEGMENT_PAGES` | machine | 16 | 16 | 16 | 16 | 4 | 16 | 4 | 16 | 16 | 16 | 16 | 16 |
+| `NET_SCOPES_MAX` | machine | 16 | 16 | 16 | 16 | 4 | 16 | 4 | 16 | 16 | 64 | 16 | 16 |
+| `NR_CPUS` | machine | 64 | 64 | 64 | 64 | 4 | 64 | 4 | 64 | 64 | 64 | 64 | 64 |
+| `NVME_INFLIGHT` | machine | 4 | 4 | 4 | 4 | 2 | 4 | 2 | 4 | 4 | 4 | 4 | 4 |
+| `NVME_QUEUES` | machine | 4 | 4 | 4 | 4 | 2 | 4 | 2 | 4 | 4 | 4 | 4 | 4 |
+| `NVME_QUEUE_DEPTH` | machine | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 |
+| `NVME_SLOT_KB` | machine | 64 | 64 | 64 | 64 | 16 | 64 | 16 | 64 | 64 | 64 | 64 | 64 |
+| `PI_MAX_DEPTH` | timing | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 |
+| `PI_TRACE_DEPTH` | machine | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 |
+| `PMM_MAX_ORDER` | machine | 14 | 14 | 14 | 14 | 14 | 14 | 14 | 14 | 14 | 14 | 14 | 14 |
+| `PMM_PCP_BATCH` | machine | 16 | 16 | 16 | 16 | 4 | 16 | 4 | 16 | 16 | 16 | 16 | 16 |
+| `PMM_PCP_HIGH` | machine | 64 | 64 | 64 | 64 | 8 | 64 | 8 | 64 | 64 | 64 | 64 | 64 |
+| `PMM_ZONE_MAX_PAGES` | machine | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| `PORT_DOMAIN_CHUNKS` | machine | 8 | 8 | 8 | 8 | 1 | 8 | 1 | 8 | 64 | 256 | 64 | 8 |
+| `PORT_SOURCES_MAX` | machine | 64 | 64 | 64 | 64 | 16 | 64 | 16 | 64 | 1024 | 4096 | 1024 | 64 |
+| `PORT_SOURCE_CHUNKS` | machine | 32 | 32 | 32 | 32 | 0 | 32 | 0 | 32 | 256 | 1024 | 256 | 32 |
+| `PORT_TIMER_MIN_INTERVAL_US` | machine | 100 | 100 | 100 | 100 | 250 | 100 | 250 | 100 | 50 | 50 | 50 | 100 |
+| `RING3_MEM_PAGES_DEFAULT` | machine | 1024 | 1024 | 1024 | 1024 | 64 | 1024 | 64 | 1024 | 4096 | 4096 | 4096 | 1024 |
+| `SDK_THREAD_STACK_KB` | program | 128 | 128 | 128 | 128 | 128 | 128 | 128 | 128 | 128 | 128 | 128 | 128 |
+| `SECONDARY_STACK_SIZE_KB` | machine | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 |
+| `SPAWN_ARGS_MAX` | program | 262144 | 262144 | 262144 | 262144 | 262144 | 262144 | 262144 | 262144 | 262144 | 262144 | 262144 | 262144 |
+| `SPAWN_MOVES_MAX` | machine | 32 | 32 | 32 | 32 | 8 | 32 | 8 | 32 | 32 | 32 | 32 | 32 |
+| `SYSCALL_FILTER_MAX` | program | 128 | 128 | 128 | 128 | 128 | 128 | 128 | 128 | 128 | 128 | 128 | 128 |
+| `SYSIMAGE_WINDOW_KIB` | machine |  |  |  |  |  |  |  |  | 1024 | 1024 | 1024 |  |
+| `TCP_MAX_CONNS` | machine | 8 | 8 | 8 | 8 | 4 | 8 | 4 | 64 | 512 | 1024 | 512 | 8 |
+| `TCP_SIZING_PER_ISQRT` | machine |  |  |  |  |  |  |  |  | 16 | 16 | 16 |  |
+| `TCP_SIZING_RAM_SHARE` | machine |  |  |  |  |  |  |  |  | 64 | 64 | 64 |  |
+| `TMPFS_MAX_FILES` | machine | 64 | 64 | 64 | 64 | 64 | 64 | 64 | 64 | 1024 | 1024 | 1024 | 64 |
+| `TMPFS_MAX_KB` | machine | 2048 | 2048 | 2048 | 2048 | 128 | 2048 | 128 | 2048 | 32768 | 65536 | 32768 | 2048 |
+| `TMPFS_TOTAL_KB` | machine | 4096 | 4096 | 4096 | 4096 | 128 | 4096 | 128 | 4096 | 32768 | 65536 | 32768 | 4096 |
+| `TOOLBOX_INSTANCES` | program | 8 | 8 | 8 | 8 | 4 | 8 | 4 | 8 | 8 | 8 | 8 | 8 |
+| `USB_BIND_MAX_TIER` | machine | 5 | 5 | 5 | 5 | 5 | 5 | 5 | 5 | 5 | 5 | 5 | 5 |
+| `USB_CDC_BUFS` | machine | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 |
+| `USB_CDC_CONSOLE_BYTES` | machine | 4096 | 4096 | 4096 | 4096 | 4096 | 4096 | 4096 | 4096 | 4096 | 4096 | 4096 | 4096 |
+| `USB_CDC_NTB_KB` | machine | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 |
+| `USB_HID_MAX_IFACES` | machine | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 |
+| `USB_MAX_DEVICES` | machine | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 |
+| `USB_MAX_PIPES` | machine | 32 | 32 | 32 | 32 | 32 | 32 | 32 | 32 | 32 | 32 | 32 | 32 |
+| `USB_MSC_XFER_KB` | machine | 64 | 64 | 64 | 64 | 64 | 64 | 64 | 64 | 64 | 64 | 64 | 64 |
+| `USB_PIPE_DEPTH` | machine | 8 | 32 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 |
+| `USER_STACK_MAX_KB` | machine | 256 | 256 | 256 | 256 | 256 | 256 | 256 | 256 | 4096 | 4096 | 4096 | 256 |
+| `USER_STACK_SIZE_KB` | program | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 |
+| `VFS_MAX_FILES` | machine | 128 | 128 | 128 | 128 | 128 | 128 | 128 | 128 | 4096 | 4096 | 4096 | 128 |
+| `VFS_MAX_MOUNTS` | machine | 10 | 10 | 10 | 10 | 9 | 10 | 9 | 10 | 10 | 10 | 10 | 9 |
+| `VIRTIO_BLK_INFLIGHT` | machine | 4 | 4 | 4 | 4 | 2 | 4 | 2 | 4 | 4 | 4 | 4 | 4 |
+| `VIRTIO_BLK_QUEUES` | machine | 2 | 2 | 2 | 2 | 1 | 2 | 1 | 2 | 2 | 2 | 2 | 2 |
+| `VIRTIO_BLK_SLOT_KB` | machine | 32 | 32 | 32 | 32 | 4 | 32 | 4 | 32 | 32 | 32 | 32 | 32 |
+| `WARRANT_DEPTH_MAX` | program | 8 | 8 | 8 | 8 | 4 | 8 | 4 | 8 | 8 | 8 | 8 | 8 |
+| `WCET_MAX_POINTS` | machine | 128 | 128 | 128 | 128 | 32 | 128 | 32 | 128 | 128 | 512 | 128 | 128 |
+
+Columns of the ISA variants: riscv64 / aarch64 / x86_64.
+
+### Board differences
+
+Limits whose default differs from the QEMU board of the same ISA, for the generic preset.
+
+| Board | ISA | Symbol | QEMU | Board |
+|---|---|---|---|---|
+| BOARD_VF2 | riscv64 | `MAX_MMIO_REGIONS` | 16 | 32 |
+| BOARD_VF2 | riscv64 | `NR_CPUS` | 64 | 4 |
+| BOARD_VF2 | riscv64 | `RAM_SIZE` | 256 | 8192 |
+| BOARD_K1 | riscv64 | `MAX_MMIO_REGIONS` | 16 | 32 |
+| BOARD_K1 | riscv64 | `NR_CPUS` | 64 | 8 |
+| BOARD_K1 | riscv64 | `RAM_SIZE` | 256 | 4096 |
+| BOARD_RPI5 | aarch64 | `NR_CPUS` | 64 | 4 |
+
+## Constraints
+
+What each domain says about the constraints that decide its defaults
+(`tools/lint/domain_constraints.tsv`). Each value names the Kconfig defaults it needs, and the lint
+fails a preset that stops yielding them.
+
+| Domain | Profiles | update | energy | assurance | trust | fault | connectivity | override | recovery | floor |
+|---|---|---|---|---|---|---|---|---|---|---|
+| generic | P2 | ab-slots | mixed | none | vendor-signed | report-only | lan-wan | console-lockdown | none | tpm-nv |
+| robot | P7 | ab-slots | mixed | functional-safety | vendor-signed | safe-stop | intermittent | physical-estop | none | tpm-nv |
+| industrial | P8 | ab-slots | mains | safety-separation | vendor-signed | safe-stop | lan-wan | physical-estop-by-board | none | tpm-nv |
+| automotive | P7 | ab-slots | mains | safety-separation | vendor-signed | restart-server | intermittent | console-lockdown | none | tpm-nv |
+| firmware | P1 | ab-slots | mains | security-baseline | vendor-signed | report-only | lan-wan | local-console | none | bootmeta-only |
+| iot-hmi | P1, P2 | ab-slots | battery-first | security-baseline | vendor-signed | report-only | intermittent | console-lockdown | signed-minimal | tpm-nv |
+| wearable | P1 | ab-slots | battery-first | security-baseline | vendor-signed | report-only | intermittent | local-console | none | bootmeta-only |
+| gateway | P6 | ab-slots | mains | security-baseline | vendor-signed | restart-server | lan-wan | console-lockdown | signed-minimal | tpm-nv |
+| desktop | P2 | ab-slots | mixed | security-baseline | vendor-signed | report-only | lan-wan | console-lockdown | signed-minimal | tpm-nv |
+| ia | P2 | ab-slots | mixed | security-baseline | vendor-signed | report-only | lan-wan | console-lockdown | none | tpm-nv |
+| server | P3 | ab-slots | mains | security-baseline | vendor-signed | restart-server | lan-wan | console-lockdown | signed-minimal | tpm-nv |
+| microvm | P3 | host-replaced | mains | security-baseline | host-vouched | report-only | host-virtual | console-lockdown | none | bootmeta-only |
+
+Profiles with no preset of their own: P4, P5, P9, P10, P11.
+
+## Page-table protection
+
+Whether the kernel's page-table pool is write-protected by a hardware key (`PT_PROTECTION`), per domain
+and ISA (`ptprot` rows of `tools/lint/domain_constraints.tsv`): `key` the preset builds it and the CPU
+protects the tables when it has the key, `none-isa` the ISA has no key, `none-hv` the hypervisor
+excludes the key, `off` not asked. Where there is no key the boot records it. The key exists on x86_64 CPUs with
+PKS (Sapphire Rapids and later Xeon) and aarch64 CPUs with FEAT_S1POE (Armv8.9). This is bug hardening, not a
+boundary: user roots and DMA are not covered.
+
+| Domain | riscv64 | aarch64 | x86_64 |
+|---|---|---|---|
+| generic | off | off | off |
+| robot | off | off | off |
+| industrial | off | off | off |
+| automotive | off | off | off |
+| firmware | none-isa | key | key |
+| iot-hmi | none-isa | key | key |
+| wearable | none-isa | key | key |
+| gateway | none-isa | key | key |
+| desktop | none-isa | none-hv | key |
+| ia | none-isa | none-hv | key |
+| server | none-isa | none-hv | key |
+| microvm | none-isa | key | key |
+
+Per board (the hardware key, whatever the preset):
+
+| Board | ISA | Coverage | Why |
+|---|---|---|---|
+| BOARD_VF2 | riscv64 | none-isa | JH7110 is riscv64: no supervisor key hardware |
+| BOARD_K1 | riscv64 | none-isa | SpacemiT K1 is riscv64: no supervisor key hardware |
+| BOARD_RPI5 | aarch64 | none-cpu | Cortex-A76 is Armv8.2; FEAT_S1POE is Armv8.9 |
+| BOARD_QEMU | aarch64 | by-cpu | the emulated CPU model decides |
+| BOARD_QEMU | x86_64 | by-cpu | the emulated CPU model decides; PKS is a model feature |
+| BOARD_GENERIC | x86_64 | by-cpu | PKS is on Sapphire Rapids and later Xeon only |
+| BOARD_GENERIC | aarch64 | by-cpu | FEAT_S1POE is Armv8.9 |
+
+Most RAM the default pool maps where the preset builds it (GiB; the boot refuses a bigger machine, with or without a key),
+against the RAM the domain is built for (`ptram` rows; the server's is the RAM target of the scale table):
+
+| Domain | riscv64 | aarch64 | x86_64 | Target (GiB) | Why |
+|---|---|---|---|---|---|
+| generic | - | - | - | - | - |
+| robot | - | - | - | - | - |
+| industrial | - | - | - | - | - |
+| automotive | - | - | - | - | - |
+| firmware | - | 440 | 438 | 64 | embedded class; an x86 or arm firmware box of up to 64 GiB |
+| iot-hmi | - | 431 | 429 | 256 | SBC class; boards stop at tens of GiB, an edge box at a few hundred |
+| wearable | - | 440 | 438 | 64 | embedded class; no wearable carries more than a few GiB |
+| gateway | - | 431 | 429 | 256 | SBC class; an edge or telecom box of up to 256 GiB |
+| desktop | - | - | 8064 | 4096 | desktop class; Xeon 600 and Xeon W-3500 take 4 TiB, Threadripper PRO 9000 and Xeon W-2500 2 TiB (vendor spec pages) |
+| ia | - | - | 8064 | 4096 | desktop class; Xeon 600 and Xeon W-3500 take 4 TiB, Threadripper PRO 9000 and Xeon W-2500 2 TiB (vendor spec pages) |
+| server | - | - | 7968 | 4096 | RAM_SIZE target of the scale table |
+| microvm | - | 431 | 429 | 256 | SBC class; a guest is never larger than a host of that size |
+
 ## config/Kconfig.userspace
 
 ### Userspace programs
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `CONSOLE_PROGRAM_BUSYBOX_SH` | BusyBox sh (BUSYBOX.ELF, Linux personality, GPL-2.0-only) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `CONSOLE_PROGRAM_HELLO` | HELLO.ELF | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `CONSOLE_PROGRAM_NONE` | None (the in-kernel shell has the console) | ○ | ○ | ○ | ○ | ● | ○ | ● | ○ | ○ | ○ | ○ |
-| `CONSOLE_PROGRAM_SH` | Native shell (SH.ELF, served by TERMD.ELF, named by NAMESD.ELF) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| choice `CONSOLE_PROGRAM` | Console program (started on the console at boot) | ● SH | ● SH | ● SH | ● SH | ● NONE | ● SH | ● NONE | ● SH | ● SH | ● SH | ● SH |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `CONSOLE_PROGRAM_HELLO` | HELLO.ELF | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `CONSOLE_PROGRAM_NONE` | None (the in-kernel shell has the console) | ○ | ○ | ○ | ○ | ● | ○ | ● | ○ | ○ | ○ | ○ | ○ |
+| `CONSOLE_PROGRAM_SH` | Native shell (SH.ELF, served by TERMD.ELF, named by NAMESD.ELF) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● |
+| choice `CONSOLE_PROGRAM` | Console program (started on the console at boot) | ● SH | ● SH | ● SH | ● SH | ● NONE | ● SH | ● NONE | ● SH | ● SH | ● SH | ● SH | ● SH |
 
 ### Userspace programs / bench
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `USERSPACE_LATBENCH` | LATBENCH.ELF (userspace/bench/latbench) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `USERSPACE_VSBENCH` | VSBENCH.ELF (userspace/bench/vsbench) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `USERSPACE_VSSRV` | VSSRV.ELF (userspace/bench/vssrv) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `USERSPACE_LATBENCH` | LATBENCH.ELF (userspace/bench/latbench) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USERSPACE_MALLOCBE` | MALLOCBE.ELF (userspace/bench/mallocbench) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USERSPACE_VSBENCH` | VSBENCH.ELF (userspace/bench/vsbench) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USERSPACE_VSSRV` | VSSRV.ELF (userspace/bench/vssrv) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 
 ### Userspace programs / drivers
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `USERSPACE_BUZZDRV` | BUZZDRV.ELF (userspace/drivers/buzz_drv) | ○ | ● | ● | ● | ○ | ● | ○ | ○ | ○ | ○ | ○ |
-| `USERSPACE_GPIODRV` | GPIODRV.ELF (userspace/drivers/gpio_drv) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `USERSPACE_HIDDRV` | HIDDRV.ELF (userspace/drivers/hid_drv) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-| `USERSPACE_INADRV` | INADRV.ELF (userspace/drivers/ina_drv) | ○ | ● | ● | ● | ○ | ● | ○ | ○ | ○ | ○ | ○ |
-| `USERSPACE_RNGDRV` | RNGDRV.ELF (userspace/drivers/rng_drv) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `USERSPACE_RTCDRV` | RTCDRV.ELF (userspace/drivers/rtc_drv) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `USERSPACE_BUZZDRV` | BUZZDRV.ELF (userspace/drivers/buzz_drv) | ○ | ● | ● | ● | ○ | ● | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USERSPACE_GPIODRV` | GPIODRV.ELF (userspace/drivers/gpio_drv) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● |
+| `USERSPACE_HIDDRV` | HIDDRV.ELF (userspace/drivers/hid_drv) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ |
+| `USERSPACE_INADRV` | INADRV.ELF (userspace/drivers/ina_drv) | ○ | ● | ● | ● | ○ | ● | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USERSPACE_RNGDRV` | RNGDRV.ELF (userspace/drivers/rng_drv) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USERSPACE_RTCDRV` | RTCDRV.ELF (userspace/drivers/rtc_drv) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 
 ### Userspace programs / services
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `USERSPACE_AUDIOD` | AUDIOD.ELF (userspace/services/audiod) | ● | ○ | ○ | ● | ○ | ● | ○ | ● | ● | ● | ○ |
-| `USERSPACE_AUDREF` | AUDREF.ELF (userspace/services/audref) | ○ | ○ | ● | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ |
-| `USERSPACE_BEHAVIOR` | BEHAVIOR.ELF (userspace/services/famtools) | — | ● | — | — | — | — | — | — | — | — | — |
-| `USERSPACE_COMPCLI` | COMPCLI.ELF (userspace/services/companion_client) | — | ● | — | — | — | — | — | — | — | — | — |
-| `USERSPACE_COMPMGR` | COMPMGR.ELF (userspace/services/compmgr) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `USERSPACE_COMPSRV` | COMPSRV.ELF (userspace/services/compositor) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `USERSPACE_CONFIG` | CONFIG.ELF (userspace/services/famtools) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `USERSPACE_COREUTIL` | COREUTIL.ELF (userspace/services/coreutil) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `USERSPACE_DECISD` | DECISD.ELF (userspace/services/decisd) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `USERSPACE_EXT4D` | EXT4D.ELF (userspace/services/ext4d) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ |
-| `USERSPACE_FLIGHT` | FLIGHT.ELF (userspace/services/famtools) | — | ● | — | — | — | — | — | — | — | — | — |
-| `USERSPACE_INPUTD` | INPUTD.ELF (userspace/services/inputd) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `USERSPACE_LOGD` | LOGD.ELF (userspace/services/logd) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `USERSPACE_LOGIND` | LOGIND.ELF (userspace/services/logind) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `USERSPACE_LXSRV` | LXSRV.ELF (userspace/services/lxsrv) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `USERSPACE_MCPD` | MCPD.ELF (userspace/services/mcpd) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `USERSPACE_MLSRV` | MLSRV.ELF (userspace/services/infsrv) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `USERSPACE_NAMESD` | NAMESD.ELF (userspace/services/namesd) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `USERSPACE_OTA` | OTA.ELF (userspace/services/famtools) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `USERSPACE_PKG` | PKG.ELF (userspace/services/pkg) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ○ |
-| `USERSPACE_PKGD` | PKGD.ELF (userspace/services/pkgd) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ○ |
-| `USERSPACE_POWER` | POWER.ELF (userspace/services/power) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `USERSPACE_PTPD` | PTPD.ELF (userspace/services/ptpd) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `USERSPACE_REFLEX` | REFLEX.ELF (userspace/services/reflex) | — | ● | — | — | — | — | — | — | — | — | — |
-| `USERSPACE_RPCQUIC` | RPCQUIC.ELF (userspace/services/rpcquic) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `USERSPACE_RPCSRV` | RPCSRV.ELF (userspace/services/rpcsrv) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `USERSPACE_SH` | SH.ELF (userspace/services/sh) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `USERSPACE_SSHD` | SSHD.ELF (userspace/services/sshd) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `USERSPACE_TERMD` | TERMD.ELF (userspace/services/termd) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `USERSPACE_TOOLBOX` | TOOLBOX.ELF (userspace/services/toolbox) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `USERSPACE_TRACECTL` | TRACECTL.ELF (userspace/services/tracectl) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `USERSPACE_VMMD` | VMMD.ELF (userspace/services/vmmd) | ○ | ○ | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `USERSPACE_WHY` | WHY.ELF (userspace/services/why) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `USERSPACE_ZENOHD` | ZENOHD.ELF (userspace/services/zenohd) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `USERSPACE_AUDIOD` | AUDIOD.ELF (userspace/services/audiod) | ● | ○ | ○ | ○ | ○ | ● | ○ | ○ | ● | ○ | ○ | ○ |
+| `USERSPACE_AUDREF` | AUDREF.ELF (userspace/services/audref) | ○ | ○ | ● | ● | ○ | ○ | ○ | ○ | ● | ● | ○ | ○ |
+| `USERSPACE_BEHAVIOR` | BEHAVIOR.ELF (userspace/services/famtools) | — | ● | — | — | — | — | — | — | — | — | — | — |
+| `USERSPACE_COMPCLI` | COMPCLI.ELF (userspace/services/companion_client) | — | ● | — | — | — | — | — | — | — | — | — | — |
+| `USERSPACE_COMPMGR` | COMPMGR.ELF (userspace/services/compmgr) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `USERSPACE_COMPSRV` | COMPSRV.ELF (userspace/services/compositor) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USERSPACE_CONFIG` | CONFIG.ELF (userspace/services/famtools) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● |
+| `USERSPACE_COREUTIL` | COREUTIL.ELF (userspace/services/coreutil) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● |
+| `USERSPACE_DECISD` | DECISD.ELF (userspace/services/decisd) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `USERSPACE_EXT4D` | EXT4D.ELF (userspace/services/ext4d) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ | ○ |
+| `USERSPACE_FLIGHT` | FLIGHT.ELF (userspace/services/famtools) | — | ● | — | — | — | — | — | — | — | — | — | — |
+| `USERSPACE_INPUTD` | INPUTD.ELF (userspace/services/inputd) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USERSPACE_LOGD` | LOGD.ELF (userspace/services/logd) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● |
+| `USERSPACE_LOGIND` | LOGIND.ELF (userspace/services/logind) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● |
+| `USERSPACE_LXSRV` | LXSRV.ELF (userspace/services/lxsrv) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USERSPACE_MCPD` | MCPD.ELF (userspace/services/mcpd) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USERSPACE_MLSRV` | MLSRV.ELF (userspace/services/infsrv) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● |
+| `USERSPACE_NAMESD` | NAMESD.ELF (userspace/services/namesd) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● |
+| `USERSPACE_NTPD` | NTPD.ELF (userspace/services/ntpd) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USERSPACE_OTA` | OTA.ELF (userspace/services/famtools) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● |
+| `USERSPACE_PKG` | PKG.ELF (userspace/services/pkg) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ○ |
+| `USERSPACE_PKGD` | PKGD.ELF (userspace/services/pkgd) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ○ |
+| `USERSPACE_POWER` | POWER.ELF (userspace/services/power) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● |
+| `USERSPACE_PRESSD` | PRESSD.ELF (userspace/services/pressd) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USERSPACE_PTPD` | PTPD.ELF (userspace/services/ptpd) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USERSPACE_REFLEX` | REFLEX.ELF (userspace/services/reflex) | — | ● | — | — | — | — | — | — | — | — | — | — |
+| `USERSPACE_RPCQUIC` | RPCQUIC.ELF (userspace/services/rpcquic) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USERSPACE_RPCSRV` | RPCSRV.ELF (userspace/services/rpcsrv) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● |
+| `USERSPACE_SH` | SH.ELF (userspace/services/sh) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● |
+| `USERSPACE_SSHD` | SSHD.ELF (userspace/services/sshd) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USERSPACE_TERMD` | TERMD.ELF (userspace/services/termd) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● |
+| `USERSPACE_TOOLBOX` | TOOLBOX.ELF (userspace/services/toolbox) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● |
+| `USERSPACE_TRACECTL` | TRACECTL.ELF (userspace/services/tracectl) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● |
+| `USERSPACE_VMMD` | VMMD.ELF (userspace/services/vmmd) | ○ | ○ | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USERSPACE_WHY` | WHY.ELF (userspace/services/why) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● |
+| `USERSPACE_ZENOHD` | ZENOHD.ELF (userspace/services/zenohd) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 
 ### Userspace programs / tests
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `USERSPACE_ABICHILD` | ABICHILD.ELF (userspace/tests/abichild) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `USERSPACE_ABITEST` | ABITEST.ELF (userspace/tests/abitest) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `USERSPACE_ACCEL` | ACCEL.ELF (userspace/tests/accel) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `USERSPACE_CAPTEST` | CAPTEST.ELF (userspace/tests/captest) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `USERSPACE_EPSRV` | EPSRV.ELF (userspace/tests/epsrv) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `USERSPACE_HELLO` | HELLO.ELF (userspace/tests/hello) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `USERSPACE_IPCTEST` | IPCTEST.ELF (userspace/tests/ipctest) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `USERSPACE_LXHELLO` | LXHELLO.ELF (userspace/tests/lxhello) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `USERSPACE_LXTHR` | LXTHR.ELF (userspace/tests/lxthreads) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `USERSPACE_MEMPRESS` | MEMPRESS.ELF (userspace/tests/mempress) | ○ | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ | ○ | ○ |
-| `USERSPACE_SDKTEST` | SDKTEST.ELF (userspace/tests/sdktest) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `USERSPACE_SYSTEST` | SYSTEST.ELF (userspace/tests/syscall_test) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `USERSPACE_UHELLO` | UHELLO.ELF (userspace/tests/uhello) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `USERSPACE_ABICHILD` | ABICHILD.ELF (userspace/tests/abichild) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USERSPACE_ABITEST` | ABITEST.ELF (userspace/tests/abitest) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USERSPACE_ACCEL` | ACCEL.ELF (userspace/tests/accel) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USERSPACE_CAPTEST` | CAPTEST.ELF (userspace/tests/captest) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USERSPACE_EPSRV` | EPSRV.ELF (userspace/tests/epsrv) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USERSPACE_HELLO` | HELLO.ELF (userspace/tests/hello) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USERSPACE_IPCTEST` | IPCTEST.ELF (userspace/tests/ipctest) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USERSPACE_LXHELLO` | LXHELLO.ELF (userspace/tests/lxhello) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USERSPACE_LXTHR` | LXTHR.ELF (userspace/tests/lxthreads) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USERSPACE_MEMPRESS` | MEMPRESS.ELF (userspace/tests/mempress) | ○ | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ | ○ | ○ | ○ |
+| `USERSPACE_NTEST` | NTEST.ELF (userspace/tests/ntest) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USERSPACE_SDKTEST` | SDKTEST.ELF (userspace/tests/sdktest) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USERSPACE_STRESS` | STRESS.ELF (userspace/tests/stress) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USERSPACE_SYSTEST` | SYSTEST.ELF (userspace/tests/syscall_test) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USERSPACE_UHELLO` | UHELLO.ELF (userspace/tests/uhello) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 
 ## config/arch/Kconfig.isa
 
 ### Architecture
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `AARCH64_PAGE_16K` | 16 KiB (39-bit VA, 3 levels) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `AARCH64_PAGE_4K` | 4 KiB (39-bit VA, 3 levels) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `AARCH64_PAGE_64K` | 64 KiB (48-bit VA, 3 levels) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `ARCH_AARCH64` | AArch64 (Armv8.0-A and later) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `ARCH_RISCV64` | RISC-V 64-bit (rv64imac / rv64gc) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `ARCH_X86_64` | x86_64 | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `FP_HARDFLOAT_D` | RISC-V D extension (32 × f64 = 256 B, default rv64) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `FP_NEON` | Aarch64 NEON (32 × 128-bit q-regs = 512 B) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `FP_RVV` | RISC-V V extension (32 × vlen-bit + control regs) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `FP_SVE` | Aarch64 SVE (variable-length, up to 2048-bit per reg) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `PMU_USER` | Let ring 3 read the cycle and instruction counters | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | Floating-point context save format | ● HARDFLOAT_D | ● HARDFLOAT_D | ● HARDFLOAT_D | ● HARDFLOAT_D | ● HARDFLOAT_D | ● HARDFLOAT_D | ● HARDFLOAT_D | ● HARDFLOAT_D | ● HARDFLOAT_D | ● HARDFLOAT_D | ● HARDFLOAT_D |
-| choice | Instruction Set Architecture | ● RISCV64 | ● RISCV64 | ● RISCV64 | ● RISCV64 | ● RISCV64 | ● RISCV64 | ● RISCV64 | ● RISCV64 | ● RISCV64 | ● RISCV64 | ● RISCV64 |
-| choice | Page size (aarch64 translation granule) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `AARCH64_PAGE_16K` | 16 KiB (39-bit VA, 3 levels) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `AARCH64_PAGE_4K` | 4 KiB (39-bit VA, 3 levels) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `AARCH64_PAGE_64K` | 64 KiB (48-bit VA, 3 levels) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ARCH_AARCH64` | AArch64 (Armv8.0-A and later) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ARCH_RISCV64` | RISC-V 64-bit (rv64imac / rv64gc) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `ARCH_X86_64` | x86_64 | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `FP_HARDFLOAT_D` | RISC-V D extension (32 × f64 = 256 B, default rv64) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `FP_NEON` | Aarch64 NEON (32 × 128-bit q-regs = 512 B) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `FP_RVV` | RISC-V V extension (32 × vlen-bit + control regs) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `FP_SVE` | Aarch64 SVE (variable-length, up to 2048-bit per reg) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `PMU_USER` | Let ring 3 read the cycle and instruction counters | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | Floating-point context save format | ● HARDFLOAT_D | ● HARDFLOAT_D | ● HARDFLOAT_D | ● HARDFLOAT_D | ● HARDFLOAT_D | ● HARDFLOAT_D | ● HARDFLOAT_D | ● HARDFLOAT_D | ● HARDFLOAT_D | ● HARDFLOAT_D | ● HARDFLOAT_D | ● HARDFLOAT_D |
+| choice | Instruction Set Architecture | ● RISCV64 | ● RISCV64 | ● RISCV64 | ● RISCV64 | ● RISCV64 | ● RISCV64 | ● RISCV64 | ● RISCV64 | ● RISCV64 | ● RISCV64 | ● RISCV64 | ● RISCV64 |
+| choice | Page size (aarch64 translation granule) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 
 ## config/arch/Kconfig.isa-aarch64
 
 ### Architecture
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `A64_AES_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_AES_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_AES_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_BTI_ENFORCE` | Enforce BTI on the kernel's text (guarded pages) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_BTI_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_BTI_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_BTI_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_CONTIG_HINT` | Contiguous hint: 64 KiB runs of 16 pages (4 KiB granule) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_CRC32_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_CRC32_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_CRC32_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_E0PD_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_E0PD_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_E0PD_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_GCS_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_GCS_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_GCS_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_HAFDBS_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_HAFDBS_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_HAFDBS_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_LSE_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_LSE_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_LSE_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_MPAM_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_MPAM_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_MPAM_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_MTE_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_MTE_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_MTE_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_PAN_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_PAN_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_PAN_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_PAUTH_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_PAUTH_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_PAUTH_PROC_KEYS` | Per-process pointer-authentication keys (APIA, APIB, APDA, APDB, APGA) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_PAUTH_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_PMULL_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_PMULL_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_PMULL_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_PMU_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_PMU_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_PMU_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_POE_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_POE_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_POE_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_RNG_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_RNG_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_RNG_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_S1PIE_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_S1PIE_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_S1PIE_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_SHA2_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_SHA2_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_SHA2_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_SPECRES_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_SPECRES_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_SPECRES_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_SVE_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_SVE_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_SVE_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_TLBIRANGE_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_TLBIRANGE_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_TLBIRANGE_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_WFXT_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_WFXT_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_WFXT_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `AARCH64_LEVEL_8_0` | Armv8.0 (Cortex-A53/A72, QEMU virt; the default) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `AARCH64_LEVEL_8_1` | Armv8.1 (+ LSE atomics, CRC32, RDM, PAN, VHE) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `AARCH64_LEVEL_8_2` | Armv8.2 (+ PAN2, DC CVAP, UAO: Cortex-A55/A76, Raspberry Pi 5) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `AARCH64_LEVEL_8_3` | Armv8.3 (+ PAuth, RCpc, JSCVT, FCMA) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `AARCH64_LEVEL_8_4` | Armv8.4 (+ DIT, FlagM, RCpc2, DotProd) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `AARCH64_LEVEL_8_5` | Armv8.5 (+ BTI, SB, FlagM2, FRINTTS) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | 64-bit polynomial multiply (FEAT_PMULL) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | AES instructions (FEAT_AES) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | Branch target identification (FEAT_BTI) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | CRC32 instructions (FEAT_CRC32) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | EL0 kernel-half access disable (FEAT_E0PD) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | FEAT_SPECRES prediction restriction (CFP/DVP/CPP RCTX) for time protection | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | Guarded control stack (FEAT_GCS) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | Hardware Access flag update (FEAT_HAFDBS) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | LSE atomics (FEAT_LSE) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | MPAM partition id (MPAM0_EL1/MPAM1_EL1 PARTID) and MSC cache portions | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | Memory tagging (FEAT_MTE) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | POE (stage-1 permission overlays, FEAT_S1POE) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | Performance Monitors (PMUv3: cycle counter, instructions, one event) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | Pointer authentication (FEAT_PAuth) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | Privileged Access Never (FEAT_PAN) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | Random number instructions (FEAT_RNG) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | S1PIE (stage-1 indirect permissions, FEAT_S1PIE) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | SHA-256 instructions (FEAT_SHA256) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | Scalable vectors (FEAT_SVE) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | TLB range invalidation (FEAT_TLBIRANGE) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | Wait-for-event with timeout (FEAT_WFxT) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | aarch64 baseline architecture level | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `A64_AES_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_AES_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_AES_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_BTI_ENFORCE` | Enforce BTI on the kernel's text (guarded pages) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_BTI_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_BTI_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_BTI_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_CONTIG_HINT` | Contiguous hint: 64 KiB runs of 16 pages (4 KiB granule) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_CRC32_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_CRC32_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_CRC32_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_DIRTY_FAULT` | Dirty state by page fault where TCR_EL1.HD is off | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_E0PD_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_E0PD_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_E0PD_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_GCS_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_GCS_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_GCS_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_HAFDBS_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_HAFDBS_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_HAFDBS_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_HW_DIRTY` | Hardware dirty state (TCR_EL1.HD, DBM leaves) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_LSE_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_LSE_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_LSE_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_MPAM_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_MPAM_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_MPAM_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_MTE_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_MTE_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_MTE_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_PAN_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_PAN_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_PAN_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_PAUTH_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_PAUTH_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_PAUTH_PROC_KEYS` | Per-process pointer-authentication keys (APIA, APIB, APDA, APDB, APGA) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_PAUTH_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_PMULL_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_PMULL_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_PMULL_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_PMU_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_PMU_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_PMU_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_POE_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_POE_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_POE_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_RNG_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_RNG_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_RNG_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_S1PIE_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_S1PIE_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_S1PIE_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_SHA2_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_SHA2_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_SHA2_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_SPECRES_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_SPECRES_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_SPECRES_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_SVE_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_SVE_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_SVE_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_TLBIRANGE_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_TLBIRANGE_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_TLBIRANGE_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_WFXT_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_WFXT_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_WFXT_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `AARCH64_LEVEL_8_0` | Armv8.0 (Cortex-A53/A72, QEMU virt; the default) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `AARCH64_LEVEL_8_1` | Armv8.1 (+ LSE atomics, CRC32, RDM, PAN, VHE) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `AARCH64_LEVEL_8_2` | Armv8.2 (+ PAN2, DC CVAP, UAO: Cortex-A55/A76, Raspberry Pi 5) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `AARCH64_LEVEL_8_3` | Armv8.3 (+ PAuth, RCpc, JSCVT, FCMA) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `AARCH64_LEVEL_8_4` | Armv8.4 (+ DIT, FlagM, RCpc2, DotProd) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `AARCH64_LEVEL_8_5` | Armv8.5 (+ BTI, SB, FlagM2, FRINTTS) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | 64-bit polynomial multiply (FEAT_PMULL) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | AES instructions (FEAT_AES) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | Branch target identification (FEAT_BTI) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | CRC32 instructions (FEAT_CRC32) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | EL0 kernel-half access disable (FEAT_E0PD) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | FEAT_SPECRES prediction restriction (CFP/DVP/CPP RCTX) for time protection | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | Guarded control stack (FEAT_GCS) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | Hardware Access flag update (FEAT_HAFDBS) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | LSE atomics (FEAT_LSE) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | MPAM partition id (MPAM0_EL1/MPAM1_EL1 PARTID) and MSC cache portions | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | Memory tagging (FEAT_MTE) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | POE (stage-1 permission overlays, FEAT_S1POE) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | Performance Monitors (PMUv3: cycle counter, instructions, one event) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | Pointer authentication (FEAT_PAuth) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | Privileged Access Never (FEAT_PAN) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | Random number instructions (FEAT_RNG) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | S1PIE (stage-1 indirect permissions, FEAT_S1PIE) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | SHA-256 instructions (FEAT_SHA256) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | Scalable vectors (FEAT_SVE) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | TLB range invalidation (FEAT_TLBIRANGE) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | Wait-for-event with timeout (FEAT_WFxT) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | aarch64 baseline architecture level | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 
 ## config/arch/Kconfig.isa-riscv64
 
 ### Architecture
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `LOCKED_HUGE_LEAVES` | Explicit 2 MiB leaves for big fixed regions of locked rows | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RISCV64_LEVEL_RV64GC` | rv64gc (+ F, D, Zicsr, Zifencei: JH7110 / VisionFive 2) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RISCV64_LEVEL_RV64GCV` | rv64gcv (+ V 1.0: SpacemiT K1 / X60) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RISCV64_LEVEL_RV64IMAC` | rv64imac (QEMU virt, any RV64 with atomics and C) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `RV_AIA_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_AIA_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `RV_AIA_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_CBQRI_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_CBQRI_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `RV_CBQRI_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_H_NEVER` | n: never use it | ● | ● | ○ | ○ | ● | ● | ● | ● | ● | ● | ● |
-| `RV_H_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_H_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_KERNEL_GLOBAL` | Global (G) bit on the kernel half's leaves | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `RV_NO_BITMANIP` | No bit-manipulation instruction anywhere in the kernel image | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_PMU_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_PMU_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `RV_PMU_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_SENVCFG_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_SENVCFG_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `RV_SENVCFG_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_SSCOFPMF_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_SSCOFPMF_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `RV_SSCOFPMF_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_SSQOSID_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_SSQOSID_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `RV_SSQOSID_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_SSTC_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_SSTC_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `RV_SSTC_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_SVADU_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_SVADU_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `RV_SVADU_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_SVINVAL_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_SVINVAL_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `RV_SVINVAL_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_SVNAPOT_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_SVNAPOT_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `RV_SVNAPOT_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_SVPBMT_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_SVPBMT_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `RV_SVPBMT_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_V_NEVER` | n: never use it | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `RV_V_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_V_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_ZACAS_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_ZACAS_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `RV_ZACAS_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_ZAWRS_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_ZAWRS_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `RV_ZAWRS_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_ZBA_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_ZBA_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `RV_ZBA_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_ZBB_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_ZBB_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `RV_ZBB_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_ZBS_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_ZBS_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `RV_ZBS_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_ZICBOM_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_ZICBOM_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `RV_ZICBOM_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_ZICBOZ_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_ZICBOZ_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `RV_ZICBOZ_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_ZICFILP_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_ZICFILP_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `RV_ZICFILP_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_ZICFISS_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_ZICFISS_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `RV_ZICFISS_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_ZIHINTPAUSE_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_ZIHINTPAUSE_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `RV_ZIHINTPAUSE_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_ZKR_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_ZKR_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `RV_ZKR_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | AIA (APLIC + IMSIC interrupt controller) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
-| choice | CBQRI capacity controllers (cache block masks per RCID) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
-| choice | H (hypervisor extension) | ● NEVER | ● NEVER | ● PROBE | ● PROBE | ● NEVER | ● NEVER | ● NEVER | ● NEVER | ● NEVER | ● NEVER | ● NEVER |
-| choice | Performance counters (SBI PMU, Zicntr cycle and instret) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
-| choice | Sscofpmf (counter-overflow interrupt) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
-| choice | Ssqosid (srmcfg: resource-partition tag per context) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
-| choice | Sstc (S-mode stimecmp timer) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
-| choice | Svadu (hardware update of the Accessed and Dirty bits) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
-| choice | Svinval (fine-grained TLB invalidation) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
-| choice | Svnapot (64 KiB NAPOT leaves) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
-| choice | Svpbmt (page-based memory types) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
-| choice | V 1.0 (vector) | ● NEVER | ● NEVER | ● NEVER | ● NEVER | ● NEVER | ● NEVER | ● NEVER | ● NEVER | ● NEVER | ● NEVER | ● NEVER |
-| choice | Zacas (atomic compare-and-swap: amocas.w/.d) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
-| choice | Zawrs (wait-on-reservation-set: wrs.nto) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
-| choice | Zba (address-generation bit-manipulation) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
-| choice | Zbb (basic bit-manipulation) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
-| choice | Zbs (single-bit instructions) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
-| choice | Zicbom (cbo.clean / cbo.flush cache maintenance for DMA) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
-| choice | Zicboz (cbo.zero page zeroing) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
-| choice | Zicfilp (landing pads) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
-| choice | Zicfiss (shadow stack) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
-| choice | Zihintpause (pause: the spin-loop hint) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
-| choice | Zkr (seed CSR: the entropy source) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
-| choice | riscv64 baseline ISA | ● RV64IMAC | ● RV64IMAC | ● RV64IMAC | ● RV64IMAC | ● RV64IMAC | ● RV64IMAC | ● RV64IMAC | ● RV64IMAC | ● RV64IMAC | ● RV64IMAC | ● RV64IMAC |
-| choice | senvcfg (U-mode environment: cbo.\*, pointer masking; Priv 1.12) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `LOCKED_HUGE_LEAVES` | Explicit 2 MiB leaves for big fixed regions of locked rows | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RISCV64_LEVEL_RV64GC` | rv64gc (+ F, D, Zicsr, Zifencei: JH7110 / VisionFive 2) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RISCV64_LEVEL_RV64GCV` | rv64gcv (+ V 1.0: SpacemiT K1 / X60) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RISCV64_LEVEL_RV64IMAC` | rv64imac (QEMU virt, any RV64 with atomics and C) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `RV_AIA_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_AIA_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `RV_AIA_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_CBQRI_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_CBQRI_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `RV_CBQRI_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_DIRTY_FAULT` | Dirty state by page fault where the hart does not set D (Svade) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_H_NEVER` | n: never use it | ● | ● | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● |
+| `RV_H_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_H_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_KERNEL_GLOBAL` | Global (G) bit on the kernel half's leaves | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `RV_NO_BITMANIP` | No bit-manipulation instruction anywhere in the kernel image | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_PMU_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_PMU_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `RV_PMU_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_SENVCFG_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_SENVCFG_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `RV_SENVCFG_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_SSCOFPMF_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_SSCOFPMF_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `RV_SSCOFPMF_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_SSQOSID_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_SSQOSID_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `RV_SSQOSID_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_SSTC_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_SSTC_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `RV_SSTC_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_SVADU_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_SVADU_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `RV_SVADU_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_SVINVAL_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_SVINVAL_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `RV_SVINVAL_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_SVNAPOT_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_SVNAPOT_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `RV_SVNAPOT_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_SVPBMT_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_SVPBMT_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `RV_SVPBMT_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_V_NEVER` | n: never use it | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `RV_V_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_V_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_ZACAS_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_ZACAS_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `RV_ZACAS_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_ZAWRS_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_ZAWRS_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `RV_ZAWRS_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_ZBA_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_ZBA_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `RV_ZBA_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_ZBB_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_ZBB_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `RV_ZBB_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_ZBS_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_ZBS_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `RV_ZBS_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_ZICBOM_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_ZICBOM_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `RV_ZICBOM_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_ZICBOZ_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_ZICBOZ_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `RV_ZICBOZ_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_ZICFILP_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_ZICFILP_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `RV_ZICFILP_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_ZICFISS_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_ZICFISS_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `RV_ZICFISS_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_ZIHINTPAUSE_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_ZIHINTPAUSE_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `RV_ZIHINTPAUSE_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_ZKR_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_ZKR_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `RV_ZKR_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | AIA (APLIC + IMSIC interrupt controller) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
+| choice | CBQRI capacity controllers (cache block masks per RCID) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
+| choice | H (hypervisor extension) | ● NEVER | ● NEVER | ● PROBE | ● PROBE | ● NEVER | ● NEVER | ● NEVER | ● NEVER | ● NEVER | ● NEVER | ● NEVER | ● NEVER |
+| choice | Performance counters (SBI PMU, Zicntr cycle and instret) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
+| choice | Sscofpmf (counter-overflow interrupt) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
+| choice | Ssqosid (srmcfg: resource-partition tag per context) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
+| choice | Sstc (S-mode stimecmp timer) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
+| choice | Svadu (hardware update of the Accessed and Dirty bits) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
+| choice | Svinval (fine-grained TLB invalidation) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
+| choice | Svnapot (64 KiB NAPOT leaves) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
+| choice | Svpbmt (page-based memory types) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
+| choice | V 1.0 (vector) | ● NEVER | ● NEVER | ● NEVER | ● NEVER | ● NEVER | ● NEVER | ● NEVER | ● NEVER | ● NEVER | ● NEVER | ● NEVER | ● NEVER |
+| choice | Zacas (atomic compare-and-swap: amocas.w/.d) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
+| choice | Zawrs (wait-on-reservation-set: wrs.nto) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
+| choice | Zba (address-generation bit-manipulation) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
+| choice | Zbb (basic bit-manipulation) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
+| choice | Zbs (single-bit instructions) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
+| choice | Zicbom (cbo.clean / cbo.flush cache maintenance for DMA) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
+| choice | Zicboz (cbo.zero page zeroing) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
+| choice | Zicfilp (landing pads) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
+| choice | Zicfiss (shadow stack) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
+| choice | Zihintpause (pause: the spin-loop hint) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
+| choice | Zkr (seed CSR: the entropy source) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
+| choice | riscv64 baseline ISA | ● RV64IMAC | ● RV64IMAC | ● RV64IMAC | ● RV64IMAC | ● RV64IMAC | ● RV64IMAC | ● RV64IMAC | ● RV64IMAC | ● RV64IMAC | ● RV64IMAC | ● RV64IMAC | ● RV64IMAC |
+| choice | senvcfg (U-mode environment: cbo.\*, pointer masking; Priv 1.12) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
 
 ## config/arch/Kconfig.isa-x86_64
 
 ### Architecture
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `X86_64_LEVEL_V1` | x86-64 (v1: SSE2) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_64_LEVEL_V2` | x86-64-v2 (SSE4.2, POPCNT, CMPXCHG16B) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_64_LEVEL_V3` | x86-64-v3 (AVX, AVX2, BMI1/2, F16C, FMA, LZCNT, MOVBE, XSAVE) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_64_LEVEL_V4` | x86-64-v4 (+ AVX-512 F, BW, CD, DQ, VL) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_ADX_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_ADX_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_ADX_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_AES_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_AES_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_AES_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_AVX2_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_AVX2_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_AVX2_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_AVX512BW_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_AVX512BW_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_AVX512BW_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_AVX512CD_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_AVX512CD_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_AVX512CD_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_AVX512DQ_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_AVX512DQ_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_AVX512DQ_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_AVX512F_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_AVX512F_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_AVX512F_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_AVX512VL_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_AVX512VL_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_AVX512VL_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_AVX_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_AVX_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_AVX_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_BMI1_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_BMI1_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_BMI1_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_BMI2_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_BMI2_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_BMI2_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_CET_IBT_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_CET_IBT_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_CET_IBT_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_CET_SHSTK_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_CET_SHSTK_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_CET_SHSTK_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_CPPC_CAPACITY` | Core capacity from the firmware's performance levels (AMD CPPC, Intel HWP) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_FMA_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_FMA_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_FMA_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_FSGSBASE_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_FSGSBASE_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_FSGSBASE_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_GBPAGES_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_GBPAGES_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_GBPAGES_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_IBPB_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_IBPB_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_IBPB_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_INTR_REMAP_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_INTR_REMAP_PROBE` | probe: warn when offered and not enabled | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_INTR_REMAP_REQUIRE` | require: refuse to boot when offered and not enabled | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_INVARIANT_TSC_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_INVARIANT_TSC_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_INVARIANT_TSC_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_INVLPGB_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_INVLPGB_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_INVLPGB_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_INVPCID_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_INVPCID_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_INVPCID_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_KERNEL_GLOBAL_PAGES` | Global (G) kernel leaves | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_L1D_FLUSH_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_L1D_FLUSH_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_L1D_FLUSH_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_LA57_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_LA57_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_LA57_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_MOVBE_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_MOVBE_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_MOVBE_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_PCID_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_PCID_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_PCID_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_PCLMULQDQ_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_PCLMULQDQ_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_PCLMULQDQ_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_PKS_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_PKS_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_PKS_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_PKU_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_PKU_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_PKU_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_PMU_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_PMU_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_PMU_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_POPCNT_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_POPCNT_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_POPCNT_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_RDRAND_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_RDRAND_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_RDRAND_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_RDSEED_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_RDSEED_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_RDSEED_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_RDT_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_RDT_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_RDT_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_SHA_NI_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_SHA_NI_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_SHA_NI_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_SMAP_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_SMAP_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_SMAP_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_SMEP_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_SMEP_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_SMEP_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_SPLIT_LOCK_KERNEL_PANIC` | x86_64: a split lock in the kernel panics (development) instead of warning | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_SPLIT_LOCK_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_SPLIT_LOCK_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_SPLIT_LOCK_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_SSE4_2_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_SSE4_2_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_SSE4_2_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_SVM_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_SVM_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_SVM_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_SYSRET` | Return from system calls with sysretq | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_TSC_DEADLINE_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_TSC_DEADLINE_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_TSC_DEADLINE_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_UMIP_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_UMIP_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_UMIP_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_VMX_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_VMX_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_VMX_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_WAITPKG_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_WAITPKG_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_WAITPKG_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_X2APIC_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_X2APIC_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_X2APIC_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_XSAVEOPT_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_XSAVEOPT_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_XSAVEOPT_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_XSAVES_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_XSAVES_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_XSAVES_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_XSAVE_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_XSAVE_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_XSAVE_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | 1 GiB pages (PDPE1GB) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | ADX (ADCX/ADOX) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | AES-NI | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | AMD SVM hypervisor primitives (EFER.SVME, VMRUN, NPT) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | AVX (256-bit SIMD, YMM state) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | AVX-512 Byte and Word | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | AVX-512 Conflict Detection | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | AVX-512 Doubleword and Quadword | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | AVX-512 Foundation | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | AVX-512 Vector Length (128/256-bit forms) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | AVX2 (256-bit integer SIMD) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | BMI1 (ANDN, BEXTR, BLSI, BLSR, TZCNT) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | BMI2 (BZHI, PDEP, PEXT, SHLX/SHRX, MULX) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | CET indirect-branch tracking | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | CET shadow stack | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | FMA3 (fused multiply-add) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | FSGSBASE (rd/wrgsbase) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | IBPB (indirect branch prediction barrier) for time protection | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | INVLPGB (broadcast TLB invalidation) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | INVPCID (targeted TLB invalidation) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | Intel VMX hypervisor (VMX, EPT, VMLAUNCH) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | Interrupt remapping (VT-d IR, AMD-Vi interrupt tables) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | Invariant TSC | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | L1D flush (IA32_FLUSH_CMD) for time protection | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | LA57 (5-level paging) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | LAPIC TSC-deadline timer | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | MOVBE (byte-swapping load/store) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | PCID (tagged TLB) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | PCLMULQDQ (carry-less multiply) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | PKS (protection keys for supervisor pages) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | PKU (protection keys for user pages) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | POPCNT | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | Performance counters (Intel architectural PMU, AMD core counters) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | RDRAND (DRBG output) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | RDSEED (conditioned entropy) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | RDT allocation (CAT L3 masks, MBA, IA32_PQR_ASSOC CLOS) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | SHA-NI (SHA-1/SHA-256 instructions) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | SMAP (supervisor-mode access prevention) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | SMEP (supervisor-mode execution prevention) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | SSE4.2 (with SSE3, SSSE3, SSE4.1) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | Split-lock detection (IA32_CORE_CAPABILITIES, MSR_TEST_CTRL) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | UMIP (user-mode instruction prevention) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | WAITPKG (UMONITOR/UMWAIT/TPAUSE) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | XSAVE (XSAVE/XRSTOR, XCR0) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | XSAVEOPT (modified-only FP save) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | XSAVES (compact, supervisor-state FP save) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | x2APIC (MSR-mapped LAPIC) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | x86_64 baseline micro-architecture level | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `X86_64_LEVEL_V1` | x86-64 (v1: SSE2) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_64_LEVEL_V2` | x86-64-v2 (SSE4.2, POPCNT, CMPXCHG16B) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_64_LEVEL_V3` | x86-64-v3 (AVX, AVX2, BMI1/2, F16C, FMA, LZCNT, MOVBE, XSAVE) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_64_LEVEL_V4` | x86-64-v4 (+ AVX-512 F, BW, CD, DQ, VL) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_ADX_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_ADX_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_ADX_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_AES_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_AES_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_AES_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_AVX2_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_AVX2_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_AVX2_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_AVX512BW_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_AVX512BW_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_AVX512BW_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_AVX512CD_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_AVX512CD_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_AVX512CD_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_AVX512DQ_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_AVX512DQ_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_AVX512DQ_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_AVX512F_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_AVX512F_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_AVX512F_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_AVX512VL_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_AVX512VL_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_AVX512VL_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_AVX_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_AVX_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_AVX_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_BMI1_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_BMI1_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_BMI1_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_BMI2_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_BMI2_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_BMI2_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_CET_IBT_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_CET_IBT_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_CET_IBT_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_CET_SHSTK_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_CET_SHSTK_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_CET_SHSTK_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_CPPC_CAPACITY` | Core capacity from the firmware's performance levels (AMD CPPC, Intel HWP) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_FMA_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_FMA_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_FMA_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_FSGSBASE_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_FSGSBASE_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_FSGSBASE_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_GBPAGES_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_GBPAGES_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_GBPAGES_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_IBPB_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_IBPB_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_IBPB_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_INTR_REMAP_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_INTR_REMAP_PROBE` | probe: warn when offered and not enabled | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_INTR_REMAP_REQUIRE` | require: refuse to boot when an IOMMU is present and remapping is not enabled | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_INVARIANT_TSC_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_INVARIANT_TSC_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_INVARIANT_TSC_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_INVLPGB_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_INVLPGB_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_INVLPGB_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_INVPCID_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_INVPCID_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_INVPCID_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_IOMMU_REQUIRED` | Refuse to boot with no IOMMU (no DMAR unit and no AMD-Vi unit) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_KERNEL_GLOBAL_PAGES` | Global (G) kernel leaves | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_L1D_FLUSH_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_L1D_FLUSH_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_L1D_FLUSH_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_LA57_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_LA57_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_LA57_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_MOVBE_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_MOVBE_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_MOVBE_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_PCID_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_PCID_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_PCID_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_PCLMULQDQ_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_PCLMULQDQ_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_PCLMULQDQ_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_PKS_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_PKS_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_PKS_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_PKU_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_PKU_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_PKU_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_PMU_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_PMU_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_PMU_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_POPCNT_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_POPCNT_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_POPCNT_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_RDRAND_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_RDRAND_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_RDRAND_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_RDSEED_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_RDSEED_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_RDSEED_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_RDT_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_RDT_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_RDT_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_SHA_NI_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_SHA_NI_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_SHA_NI_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_SMAP_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_SMAP_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_SMAP_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_SMEP_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_SMEP_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_SMEP_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_SPLIT_LOCK_KERNEL_PANIC` | x86_64: a split lock in the kernel panics (development) instead of warning | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_SPLIT_LOCK_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_SPLIT_LOCK_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_SPLIT_LOCK_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_SSE4_2_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_SSE4_2_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_SSE4_2_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_SVM_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_SVM_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_SVM_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_SYSRET` | Return from system calls with sysretq | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_TSC_DEADLINE_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_TSC_DEADLINE_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_TSC_DEADLINE_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_UMIP_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_UMIP_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_UMIP_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_VMX_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_VMX_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_VMX_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_WAITPKG_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_WAITPKG_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_WAITPKG_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_X2APIC_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_X2APIC_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_X2APIC_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_XSAVEOPT_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_XSAVEOPT_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_XSAVEOPT_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_XSAVES_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_XSAVES_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_XSAVES_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_XSAVE_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_XSAVE_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_XSAVE_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | 1 GiB pages (PDPE1GB) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | ADX (ADCX/ADOX) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | AES-NI | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | AMD SVM hypervisor primitives (EFER.SVME, VMRUN, NPT) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | AVX (256-bit SIMD, YMM state) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | AVX-512 Byte and Word | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | AVX-512 Conflict Detection | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | AVX-512 Doubleword and Quadword | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | AVX-512 Foundation | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | AVX-512 Vector Length (128/256-bit forms) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | AVX2 (256-bit integer SIMD) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | BMI1 (ANDN, BEXTR, BLSI, BLSR, TZCNT) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | BMI2 (BZHI, PDEP, PEXT, SHLX/SHRX, MULX) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | CET indirect-branch tracking | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | CET shadow stack | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | FMA3 (fused multiply-add) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | FSGSBASE (rd/wrgsbase) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | IBPB (indirect branch prediction barrier) for time protection | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | INVLPGB (broadcast TLB invalidation) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | INVPCID (targeted TLB invalidation) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | Intel VMX hypervisor (VMX, EPT, VMLAUNCH) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | Interrupt remapping (VT-d IR, AMD-Vi interrupt tables) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | Invariant TSC | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | L1D flush (IA32_FLUSH_CMD) for time protection | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | LA57 (5-level paging) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | LAPIC TSC-deadline timer | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | MOVBE (byte-swapping load/store) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | PCID (tagged TLB) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | PCLMULQDQ (carry-less multiply) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | PKS (protection keys for supervisor pages) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | PKU (protection keys for user pages) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | POPCNT | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | Performance counters (Intel architectural PMU, AMD core counters) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | RDRAND (DRBG output) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | RDSEED (conditioned entropy) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | RDT allocation (CAT L3 masks, MBA, IA32_PQR_ASSOC CLOS) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | SHA-NI (SHA-1/SHA-256 instructions) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | SMAP (supervisor-mode access prevention) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | SMEP (supervisor-mode execution prevention) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | SSE4.2 (with SSE3, SSSE3, SSE4.1) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | Split-lock detection (IA32_CORE_CAPABILITIES, MSR_TEST_CTRL) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | UMIP (user-mode instruction prevention) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | WAITPKG (UMONITOR/UMWAIT/TPAUSE) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | XSAVE (XSAVE/XRSTOR, XCR0) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | XSAVEOPT (modified-only FP save) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | XSAVES (compact, supervisor-state FP save) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | x2APIC (MSR-mapped LAPIC) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | x86_64 baseline micro-architecture level | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 
 ## config/arch/Kconfig.platform
 
 ### Platform / Board
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `BOARD_GENERIC` | Generic / custom (manually specify all addresses) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `BOARD_IMAGE` | Board volume image table (the board's own seccomp image hashes) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `BOARD_K1` | SpacemiT K1 / BananaPi BPI-F3 (RISC-V + RVV 1.0) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `BOARD_QEMU` | QEMU virt (riscv64/aarch64/x86_64 simulation) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `BOARD_RPI5` | Raspberry Pi 5 (BCM2712, aarch64) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `BOARD_VF2` | StarFive VisionFive 2 (JH7110, RISC-V) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `CPU_HOTPLUG` | CPU hotplug: take a CPU offline and bring it back at run time | ● | ○ | ○ | ○ | ○ | ● | ● | ● | ● | ● | ○ |
-| `CPU_IDLE_POWERDOWN` | Non-retentive CPU idle states (power-down) with a resume entry | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ | ● | ● | ○ |
-| `SOC_FRAMEWORKS` | SoC resource frameworks: clocks, resets, regulators, power domains from the device tree | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-| `SOC_JH7110` | StarFive JH7110 providers: clock and reset controllers, power management unit, pad controllers | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-| `SOC_K1` | SpacemiT K1 providers: CPU cluster clocks with their PLL tree | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-| `SOC_SPACEMIT` | SpacemiT SoC drivers (K1) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `SOC_STARFIVE` | StarFive SoC drivers (JH7110) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `SUSPEND_FREEZER` | System suspend: the freezer | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ | ● | ○ | ○ |
-| `SUSPEND_TO_IDLE` | System suspend: suspend to idle | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ | ● | ○ | ○ |
-| `SYSTEM_SUSPEND` | System suspend to RAM | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ | ● | ○ | ○ |
-| choice | Target board | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `BOARD_GENERIC` | Generic / custom (manually specify all addresses) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `BOARD_IMAGE` | Board volume image table (the board's own seccomp image hashes) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `BOARD_K1` | SpacemiT K1 / BananaPi BPI-F3 (RISC-V + RVV 1.0) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `BOARD_QEMU` | QEMU virt (riscv64/aarch64/x86_64 simulation) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `BOARD_RPI5` | Raspberry Pi 5 (BCM2712, aarch64) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `BOARD_VF2` | StarFive VisionFive 2 (JH7110, RISC-V) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `CPU_HOTPLUG` | CPU hotplug: take a CPU offline and bring it back at run time | ● | ○ | ○ | ○ | ○ | ● | ● | ● | ● | ● | ○ | ○ |
+| `CPU_IDLE_POWERDOWN` | Non-retentive CPU idle states (power-down) with a resume entry | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ | ● | ● | ○ | ○ |
+| `SOC_FRAMEWORKS` | SoC resource frameworks: clocks, resets, regulators, power domains from the device tree | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ |
+| `SOC_JH7110` | StarFive JH7110 providers: clock and reset controllers, power management unit, pad controllers | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ |
+| `SOC_K1` | SpacemiT K1 providers: CPU cluster clocks with their PLL tree | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ |
+| `SOC_SPACEMIT` | SpacemiT SoC drivers (K1) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SOC_STARFIVE` | StarFive SoC drivers (JH7110) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SUSPEND_FREEZER` | System suspend: the freezer | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ | ● | ○ | ○ | ○ |
+| `SUSPEND_TO_IDLE` | System suspend: suspend to idle | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ | ● | ○ | ○ | ○ |
+| `SYSTEM_SUSPEND` | System suspend to RAM | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ | ● | ○ | ○ | ○ |
+| choice | Target board | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU |
 
 ### x86_64 platform (ACPI, APIC, timer, SMP)
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `X86_BOOT_LIMINE` | Limine boot protocol (a PC: UEFI or BIOS through Limine) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_BOOT_PVH` | PVH (QEMU microvm -kernel, Xen PVH) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_HPET` | Calibrate the TSC against the HPET | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_PMTIMER` | Calibrate the TSC against the ACPI PM timer when there is no HPET | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_TSC_CLOCK_ALWAYS` | always: the TSC is the clock, invariant or not (Linux) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_TSC_CLOCK_INVARIANT` | invariant: only an invariant TSC is the clock | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_TSC_FREQ_CPUID` | Trust the TSC rate CPUID reports (leaf 15H, hypervisor leaf) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_TSC_WATCHDOG` | Watch the TSC against the HPET or the ACPI PM timer | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | The TSC as the clock | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | x86_64 boot protocol | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `X86_BOOT_EFI` | UEFI x64 (AzOS EFI application) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_BOOT_LIMINE` | Limine boot protocol (a PC: UEFI or BIOS through Limine) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_BOOT_PVH` | PVH (QEMU microvm -kernel, Xen PVH) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_EFI_CORRUPT_MAP_CANARY` | Gate canary: truncate the EFI memory map | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_HPET` | Calibrate the TSC against the HPET | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_PMTIMER` | Calibrate the TSC against the ACPI PM timer when there is no HPET | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_TSC_CLOCK_ALWAYS` | always: the TSC is the clock, invariant or not (Linux) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_TSC_CLOCK_INVARIANT` | invariant: only an invariant TSC is the clock | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_TSC_FREQ_CPUID` | Trust the TSC rate CPUID reports (leaf 15H, hypervisor leaf) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_TSC_WATCHDOG` | Watch the TSC against the HPET or the ACPI PM timer | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | The TSC as the clock | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | x86_64 boot protocol | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 
 ## config/axes/Kconfig.build
 
 ### Preset and profile axes
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `BENCH_MINIMAL` | Benchmark kernel: boot only the idle and autorun tasks (vsbench) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `BOOT_SELFTESTS` | Boot self-tests: start the demo, stress and probe work at boot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `BUILD_TYPE_CERTIFIABLE` | Certifiable: release, with secure boot and signed OTA forced on | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `BUILD_TYPE_DEV` | Development: test machinery and the TEST key allowed | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `BUILD_TYPE_RELEASE` | Release: test machinery forced off, TEST key refused | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `CANARY_RUNTIME` | Runtime gate canaries: canary=&lt;name&gt;\[,&lt;name&gt;\] on the kernel command line | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `CAP_REVOKE_CHAIN_CANARY` | Canary: skip the revoked-ancestor check on a capability's use | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `CHAOS` | Fault injection (chaos=&lt;point&gt;:&lt;rate&gt; on the kernel command line) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `FLIGHT_TOOL_DRIVETRAIN` | Gate kernel: the drivetrain belongs to FLIGHT.ELF | — | ○ | — | — | — | — | — | — | — | — | — |
-| `KERNEL_LTO_FAT` | Fat: one merged module (a measurement, not a release) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `KERNEL_LTO_OFF` | Off: per-crate optimisation | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `KERNEL_LTO_THIN` | Thin: cross-crate inlining, one codegen unit per crate | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `KTEST` | In-kernel tests (ktest): run every registered test at boot, then power off | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `KTEST_BENCH` | In-kernel microbenchmarks in ktest (spin lock, decision record, IPC across CPUs, ports, wakes) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `KTEST_SEMIHOSTING_EXIT` | ktest runner leaves QEMU through semihosting SYS_EXIT (aarch64) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `LAT_FAT_SMOKE` | Gate kernel: the latency smoke with its disk load through FAT32 | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `PROFILER_PMU` | Profiler: sample on a PMU cycle-counter overflow | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `SCHED_RT_UTIL_SMOKE` | Gate kernel: the RT utilisation smoke (sched-rt-util rows) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `SCHED_WAKE_PREEMPT_CANARY` | Canary: a wake-up does not ask the waking CPU to reschedule for a better class | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `SPAWN_LOG` | Debug output: a line per spawn and per vDSO mapping | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `SWITCH_CENSUS` | Census of the yield-and-switch path, phase by phase | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `TIMER_SBI_ONLY` | Gate kernel: program the timer through SBI even with Sstc (riscv64) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `TLB_LOCAL_ONLY` | Gate canary: no remote half in a TLB shootdown | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `USER_LTO_DRIVERS_HOT_OFF` | Hot drivers: off | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `USER_LTO_DRIVERS_HOT_THIN` | Hot drivers: thin | ● | ● | ● | ● | ● | ● | ● | ● | ○ | ○ | ● |
-| `USER_LTO_HMI_OFF` | HMI: off | ● | ● | ● | ● | ● | ● | ● | ● | ○ | ○ | ● |
-| `USER_LTO_HMI_THIN` | HMI: thin | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `USER_LTO_NET_STACK_OFF` | Network stack: off | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `USER_LTO_NET_STACK_THIN` | Network stack: thin | ● | ● | ● | ● | ● | ● | ● | ● | ○ | ○ | ● |
-| `USER_LTO_OTHER_OFF` | Other programs: off | ● | ● | ● | ● | ● | ● | ● | ● | ○ | ○ | ● |
-| `USER_LTO_OTHER_THIN` | Other programs: thin | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `VDSO_FORCE_SYSCALL` | Gate kernel: the vDSO clock is never readable from user mode | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_QEMU_DEBUG_EXIT` | Power-off and reset leave QEMU through isa-debug-exit (x86_64) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | Build type | ● RELEASE | ● RELEASE | ● RELEASE | ● RELEASE | ● RELEASE | ● RELEASE | ● RELEASE | ● RELEASE | ● RELEASE | ● RELEASE | ● RELEASE |
-| choice | Kernel LTO | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN |
-| choice | Ring-3 LTO: HMI | ● OFF | ● OFF | ● OFF | ● OFF | ● OFF | ● OFF | ● OFF | ● OFF | ○ | ○ | ● OFF |
-| choice | Ring-3 LTO: hot drivers | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ○ | ○ | ● THIN |
-| choice | Ring-3 LTO: network stack | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ○ | ○ | ● THIN |
-| choice | Ring-3 LTO: other programs | ● OFF | ● OFF | ● OFF | ● OFF | ● OFF | ● OFF | ● OFF | ● OFF | ○ | ○ | ● OFF |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `BENCH_MINIMAL` | Benchmark kernel: boot only the idle and autorun tasks (vsbench) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `BOOT_SELFTESTS` | Boot self-tests: start the demo, stress and probe work at boot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `BUILD_TYPE_CERTIFIABLE` | Certifiable: release, with secure boot and signed OTA forced on | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `BUILD_TYPE_DEV` | Development: test machinery and the TEST key allowed | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `BUILD_TYPE_RELEASE` | Release: test machinery forced off, TEST key refused | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `CANARY_RUNTIME` | Runtime gate canaries: canary=&lt;name&gt;\[,&lt;name&gt;\] on the kernel command line | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `CAP_REVOKE_CHAIN_CANARY` | Canary: skip the revoked-ancestor check on a capability's use | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `CHAOS` | Fault injection (chaos=&lt;point&gt;:&lt;rate&gt; on the kernel command line) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `COMPMGR_POLL_CANARY` | Canary: poll the component manager's event port every 20 ms | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `COMPMGR_SETTLED_LIE_CANARY` | Canary: report one blocked component in a settled plan | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `FLIGHT_TOOL_DRIVETRAIN` | Gate kernel: the drivetrain belongs to FLIGHT.ELF | — | ○ | — | — | — | — | — | — | — | — | — | — |
+| `KERNEL_LTO_FAT` | Fat: one merged module (a measurement, not a release) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `KERNEL_LTO_OFF` | Off: per-crate optimisation | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `KERNEL_LTO_THIN` | Thin: cross-crate inlining, one codegen unit per crate | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `KTEST` | In-kernel tests (ktest): run every registered test at boot, then power off | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `KTEST_BENCH` | In-kernel microbenchmarks in ktest (spin lock, decision record, IPC across CPUs, ports, wakes) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `KTEST_SEMIHOSTING_EXIT` | ktest runner leaves QEMU through semihosting SYS_EXIT (aarch64) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `LAT_FAT_SMOKE` | Gate kernel: the latency smoke with its disk load through FAT32 | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `PROFILER_PMU` | Profiler: sample on a PMU cycle-counter overflow | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `QEMU_DEMO_GRANTS` | QEMU: demo grants the gate's scenarios refuse or call (pwm.0, gpio.0, the demo endpoints) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `QEMU_DEV_KEYS` | QEMU: verify CONFIG.SIG and native modules under the TEST keys | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `QEMU_DEV_SCENARIOS` | QEMU: the gate's drivetrain, ring-3 driver starts and simulated GPS fix | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SCHED_RT_UTIL_SMOKE` | Gate kernel: the RT utilisation smoke (sched-rt-util rows) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SCHED_WAKE_PREEMPT_CANARY` | Canary: a wake-up does not ask the waking CPU to reschedule for a better class | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SPAWN_LOG` | Debug output: a line per spawn and per vDSO mapping | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SWITCH_CENSUS` | Census of the yield-and-switch path, phase by phase | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `TIMER_SBI_ONLY` | Gate kernel: program the timer through SBI even with Sstc (riscv64) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `TLB_LOCAL_ONLY` | Gate canary: no remote half in a TLB shootdown | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USER_LTO_DRIVERS_HOT_OFF` | Hot drivers: off | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USER_LTO_DRIVERS_HOT_THIN` | Hot drivers: thin | ● | ● | ● | ● | ● | ● | ● | ● | ○ | ○ | ○ | ● |
+| `USER_LTO_HMI_OFF` | HMI: off | ● | ● | ● | ● | ● | ● | ● | ● | ○ | ○ | ○ | ● |
+| `USER_LTO_HMI_THIN` | HMI: thin | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USER_LTO_NET_STACK_OFF` | Network stack: off | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USER_LTO_NET_STACK_THIN` | Network stack: thin | ● | ● | ● | ● | ● | ● | ● | ● | ○ | ○ | ○ | ● |
+| `USER_LTO_OTHER_OFF` | Other programs: off | ● | ● | ● | ● | ● | ● | ● | ● | ○ | ○ | ○ | ● |
+| `USER_LTO_OTHER_THIN` | Other programs: thin | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `VDSO_FORCE_SYSCALL` | Gate kernel: the vDSO clock is never readable from user mode | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_QEMU_DEBUG_EXIT` | Power-off and reset leave QEMU through isa-debug-exit (x86_64) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | Build type | ● RELEASE | ● RELEASE | ● RELEASE | ● RELEASE | ● RELEASE | ● RELEASE | ● RELEASE | ● RELEASE | ● RELEASE | ● RELEASE | ● RELEASE | ● RELEASE |
+| choice | Kernel LTO | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN |
+| choice | Ring-3 LTO: HMI | ● OFF | ● OFF | ● OFF | ● OFF | ● OFF | ● OFF | ● OFF | ● OFF | ○ | ○ | ○ | ● OFF |
+| choice | Ring-3 LTO: hot drivers | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ○ | ○ | ○ | ● THIN |
+| choice | Ring-3 LTO: network stack | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ○ | ○ | ○ | ● THIN |
+| choice | Ring-3 LTO: other programs | ● OFF | ● OFF | ● OFF | ● OFF | ● OFF | ● OFF | ● OFF | ● OFF | ○ | ○ | ○ | ● OFF |
 
 ## config/axes/Kconfig.libc
 
 ### C library (relibc)
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `RELIBC` | relibc: libc.a and the test C programs (make relibc) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `RELIBC` | relibc: libc.a and the test C programs (make relibc) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ |
 
 ## config/axes/Kconfig.personality
 
 ### Linux compatibility
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `BUSYBOX` | BusyBox (static, run through the Linux personality) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `PERSONALITY_FOREIGN` | Foreign-ABI family: a ring-3 runtime hosts another system's calls (provisional) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ● | ● | ○ |
-| `PERSONALITY_LINUX` | Linux syscall personality (static Linux binaries) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ |
-| `PERSONALITY_LINUX_RUNTIME` | Host the Linux personality in a ring-3 runtime (trap reflect) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-| `USERLAND_BOTH` | Both: native userland plus a Linux box | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ● | ● | ○ |
-| `USERLAND_LINUX` | Linux: BusyBox through the Linux personality | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-| `USERLAND_NATIVE` | Native: our shell and tools, no Linux personality | ● | ● | ● | ● | ● | ● | ● | ● | ○ | ○ | ● |
-| `USERSPACE_GPL` | Allow third-party GPL userspace programs (e.g. BusyBox) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | Userland (the programs a user finds in the image) | ● NATIVE | ● NATIVE | ● NATIVE | ● NATIVE | ● NATIVE | ● NATIVE | ● NATIVE | ● NATIVE | ● BOTH | ● BOTH | ● NATIVE |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `PERSONALITY_FOREIGN` | Foreign-ABI family: a ring-3 runtime hosts another system's calls (provisional) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ |
+| `PERSONALITY_LINUX` | Linux syscall personality (static Linux binaries) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `PERSONALITY_LINUX_RUNTIME` | Host the Linux personality in a ring-3 runtime (trap reflect) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ |
+| `USERLAND_BOTH` | Both: native userland plus the Linux personality | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ |
+| `USERLAND_NATIVE` | Native: our shell and tools, no Linux personality | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| choice | Userland (the programs a user finds in the image) | ● NATIVE | ● NATIVE | ● NATIVE | ● NATIVE | ● NATIVE | ● NATIVE | ● NATIVE | ● NATIVE | ● NATIVE | ● NATIVE | ● NATIVE | ● NATIVE |
 
 ### Linux compatibility / Foreign driver environments
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `FOREIGN_DRIVERS_LX` | Linux drivers: the lx environment (ring-3 servers) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-| `LX_MODULE_MAP_PER_ID` | A Linux class server loads only what its admitted devices need | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-| `LX_MODULE_POSTRELOC_DIGEST` | MAP_X binds the relocated module text to a build-time digest | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-| `LX_SERVER_PER_DEVICE` | One Linux server per device, not one per driver class | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-| `LX_SERVER_SKELETON` | Server skeleton only (development) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `FOREIGN_DRIVERS_LX` | Linux drivers: the lx environment (ring-3 servers) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ |
+| `LX_MODULE_MAP_PER_ID` | A Linux class server loads only what its admitted devices need | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ |
+| `LX_MODULE_POSTRELOC_DIGEST` | MAP_X binds the relocated module text to a build-time digest | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ |
+| `LX_SERVER_PER_DEVICE` | One Linux server per device, not one per driver class | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ |
+| `LX_SERVER_SKELETON` | Server skeleton only (development) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ |
 
 ## config/axes/Kconfig.rt
 
 ### Preset and profile axes
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `RT_HARD` | Hard | ○ | ● | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RT_MIXED` | Mixed (a hard cluster beside a general cluster) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RT_SOFT` | None or soft | ● | ○ | ○ | ○ | ● | ● | ● | ● | ● | ● | ● |
-| choice | Real-time class (RT) | ● SOFT | ● HARD | ● HARD | ● HARD | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `RT_HARD` | Hard | ○ | ● | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RT_MIXED` | Mixed (a hard cluster beside a general cluster) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RT_SOFT` | None or soft | ● | ○ | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● |
+| choice | Real-time class (RT) | ● SOFT | ● HARD | ● HARD | ● HARD | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT |
 
 ## config/axes/Kconfig.security
 
 ### Preset and profile axes
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `SECURITY_CONFIDENTIAL` | Confidential | — | — | — | — | — | — | — | — | — | — | — |
-| `SECURITY_GENERAL` | General | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `SECURITY_HARDENED` | Hardened | ○ | ○ | ○ | ○ | ● | ● | ● | ● | ● | ● | ● |
-| `SECURITY_SEPARATION_STATIC` | Separation, static | ○ | ○ | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | Security posture (SECURITY) | ● GENERAL | ● GENERAL | ● SEPARATION_STATIC | ● SEPARATION_STATIC | ● HARDENED | ● HARDENED | ● HARDENED | ● HARDENED | ● HARDENED | ● HARDENED | ● HARDENED |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `SECURITY_CONFIDENTIAL` | Confidential | — | — | — | — | — | — | — | — | — | — | — | — |
+| `SECURITY_GENERAL` | General | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SECURITY_HARDENED` | Hardened | ○ | ○ | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● |
+| `SECURITY_SEPARATION_STATIC` | Separation, static | ○ | ○ | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | Security posture (SECURITY) | ● GENERAL | ● GENERAL | ● SEPARATION_STATIC | ● SEPARATION_STATIC | ● HARDENED | ● HARDENED | ● HARDENED | ● HARDENED | ● HARDENED | ● HARDENED | ● HARDENED | ● HARDENED |
 
 ### Preset and profile axes / Mitigations
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `A64_MIT_BHB_NEVER` | n: do not look at it, do nothing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_MIT_BHB_PROBE` | probe: mitigate an affected core; the firmware call, else the largest loop count, for a core on no list | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_MIT_BHB_REQUIRE` | require: refuse a core left vulnerable or on a guessed loop count | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_MIT_SPECTRE_V2_NEVER` | n: do not look at it, do nothing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_MIT_SPECTRE_V2_PROBE` | probe: mitigate when the core is affected, say so when the tree cannot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_MIT_SPECTRE_V2_REQUIRE` | require: refuse to boot on an affected core the tree cannot mitigate | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_MIT_SSB_NEVER` | n: do not look at it, do nothing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_MIT_SSB_PROBE` | probe: mitigate when the core is affected, say so when the tree cannot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_MIT_SSB_REQUIRE` | require: refuse to boot on an affected core the tree cannot mitigate | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `CONSOLE_LOCKDOWN` | Production console lockdown: no kernel console, unprivileged user shell | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `DEV_RELAXED_ACCESS` | Development access: no console lockdown, no console login, the MCP operator warrant on the console | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `ELF_REFUSE_EXEC_HEADERS` | ELF loader: refuse an executable segment that maps the ELF headers | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `MITIGATION_SPECTRE_V1_INDEX` | Spectre v1: mask table indices that come from ring 3 | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `X86_MIT_BHI_NEVER` | n: do not look at it, do nothing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_MIT_BHI_PROBE` | probe: mitigate when the CPU is affected, say so when the tree cannot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_MIT_BHI_REQUIRE` | require: refuse to boot on an affected CPU the tree cannot mitigate | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_MIT_GDS_NEVER` | n: do not look at it, do nothing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_MIT_GDS_PROBE` | probe: mitigate when the CPU is affected, say so when the tree cannot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_MIT_GDS_REQUIRE` | require: refuse to boot on an affected CPU the tree cannot mitigate | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_MIT_L1TF_NEVER` | n: do not look at it, do nothing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_MIT_L1TF_PROBE` | probe: mitigate when the CPU is affected, say so when the tree cannot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_MIT_L1TF_REQUIRE` | require: refuse to boot on an affected CPU the tree cannot mitigate | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_MIT_MDS_TAA_NEVER` | n: do not look at it, do nothing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_MIT_MDS_TAA_PROBE` | probe: mitigate when the CPU is affected, say so when the tree cannot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_MIT_MDS_TAA_REQUIRE` | require: refuse to boot on an affected CPU the tree cannot mitigate | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_MIT_MELTDOWN_NEVER` | n: do not look at it, do nothing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_MIT_MELTDOWN_PROBE` | probe: mitigate when the CPU is affected, say so when the tree cannot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_MIT_MELTDOWN_REQUIRE` | require: refuse to boot on an affected CPU the tree cannot mitigate | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_MIT_RETBLEED_NEVER` | n: do not look at it, do nothing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_MIT_RETBLEED_PROBE` | probe: mitigate when the CPU is affected, say so when the tree cannot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_MIT_RETBLEED_REQUIRE` | require: refuse to boot on an affected CPU the tree cannot mitigate | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_MIT_RFDS_NEVER` | n: do not look at it, do nothing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_MIT_RFDS_PROBE` | probe: mitigate when the CPU is affected, say so when the tree cannot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_MIT_RFDS_REQUIRE` | require: refuse to boot on an affected CPU the tree cannot mitigate | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_MIT_SPECTRE_V2_NEVER` | n: do not look at it, do nothing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_MIT_SPECTRE_V2_PROBE` | probe: mitigate when the CPU is affected, say so when the tree cannot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_MIT_SPECTRE_V2_REQUIRE` | require: refuse to boot on an affected CPU the tree cannot mitigate | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_MIT_SRSO_NEVER` | n: do not look at it, do nothing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_MIT_SRSO_PROBE` | probe: mitigate when the CPU is affected, say so when the tree cannot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_MIT_SRSO_REQUIRE` | require: refuse to boot on an affected CPU the tree cannot mitigate | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_MIT_ZENBLEED_NEVER` | n: do not look at it, do nothing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_MIT_ZENBLEED_PROBE` | probe: mitigate when the CPU is affected, say so when the tree cannot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_MIT_ZENBLEED_REQUIRE` | require: refuse to boot on an affected CPU the tree cannot mitigate | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_UCODE_LOAD` | Load CPU microcode at boot from a signed boot module | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | Branch history injection | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | Gather data sampling (Downfall) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | L1 terminal fault: PTE inversion | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | MDS and TAA: clear the CPU buffers on return to ring 3 | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | Meltdown (rogue data cache load): kernel page-table isolation | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | Register file data sampling | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | Retbleed (return instruction prediction) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | Spectre v2 (branch target injection): CSV2 | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | Spectre v2 (branch target injection): eIBRS, AutoIBRS, else retpoline | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | Spectre v4 (speculative store bypass): SSBS | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | Spectre-BHB (branch history injection) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | Speculative return stack overflow (AMD) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | Zenbleed (AMD Zen 2) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `A64_MIT_BHB_NEVER` | n: do not look at it, do nothing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_MIT_BHB_PROBE` | probe: mitigate an affected core; the firmware call, else the largest loop count, for a core on no list | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_MIT_BHB_REQUIRE` | require: refuse a core left vulnerable or on a guessed loop count | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_MIT_SPECTRE_V2_NEVER` | n: do not look at it, do nothing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_MIT_SPECTRE_V2_PROBE` | probe: mitigate when the core is affected, say so when the tree cannot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_MIT_SPECTRE_V2_REQUIRE` | require: refuse to boot on an affected core the tree cannot mitigate | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_MIT_SSB_NEVER` | n: do not look at it, do nothing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_MIT_SSB_PROBE` | probe: mitigate when the core is affected, say so when the tree cannot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_MIT_SSB_REQUIRE` | require: refuse to boot on an affected core the tree cannot mitigate | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `CONSOLE_LOCKDOWN` | Production console lockdown: no kernel console, unprivileged user shell | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● |
+| `DEV_RELAXED_ACCESS` | Development access: no console lockdown, no console login, the MCP operator warrant on the console | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ELF_REFUSE_EXEC_HEADERS` | ELF loader: refuse an executable segment that maps the ELF headers | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `MITIGATION_SPECTRE_V1_INDEX` | Spectre v1: mask table indices that come from ring 3 | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `X86_MIT_BHI_NEVER` | n: do not look at it, do nothing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_MIT_BHI_PROBE` | probe: mitigate when the CPU is affected, say so when the tree cannot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_MIT_BHI_REQUIRE` | require: refuse to boot on an affected CPU the tree cannot mitigate | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_MIT_GDS_NEVER` | n: do not look at it, do nothing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_MIT_GDS_PROBE` | probe: mitigate when the CPU is affected, say so when the tree cannot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_MIT_GDS_REQUIRE` | require: refuse to boot on an affected CPU the tree cannot mitigate | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_MIT_L1TF_NEVER` | n: do not look at it, do nothing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_MIT_L1TF_PROBE` | probe: mitigate when the CPU is affected, say so when the tree cannot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_MIT_L1TF_REQUIRE` | require: refuse to boot on an affected CPU the tree cannot mitigate | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_MIT_MDS_TAA_NEVER` | n: do not look at it, do nothing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_MIT_MDS_TAA_PROBE` | probe: mitigate when the CPU is affected, say so when the tree cannot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_MIT_MDS_TAA_REQUIRE` | require: refuse to boot on an affected CPU the tree cannot mitigate | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_MIT_MELTDOWN_NEVER` | n: do not look at it, do nothing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_MIT_MELTDOWN_PROBE` | probe: mitigate when the CPU is affected, say so when the tree cannot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_MIT_MELTDOWN_REQUIRE` | require: refuse to boot on an affected CPU the tree cannot mitigate | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_MIT_RETBLEED_NEVER` | n: do not look at it, do nothing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_MIT_RETBLEED_PROBE` | probe: mitigate when the CPU is affected, say so when the tree cannot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_MIT_RETBLEED_REQUIRE` | require: refuse to boot on an affected CPU the tree cannot mitigate | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_MIT_RFDS_NEVER` | n: do not look at it, do nothing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_MIT_RFDS_PROBE` | probe: mitigate when the CPU is affected, say so when the tree cannot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_MIT_RFDS_REQUIRE` | require: refuse to boot on an affected CPU the tree cannot mitigate | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_MIT_SPECTRE_V2_NEVER` | n: do not look at it, do nothing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_MIT_SPECTRE_V2_PROBE` | probe: mitigate when the CPU is affected, say so when the tree cannot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_MIT_SPECTRE_V2_REQUIRE` | require: refuse to boot on an affected CPU the tree cannot mitigate | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_MIT_SRSO_NEVER` | n: do not look at it, do nothing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_MIT_SRSO_PROBE` | probe: mitigate when the CPU is affected, say so when the tree cannot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_MIT_SRSO_REQUIRE` | require: refuse to boot on an affected CPU the tree cannot mitigate | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_MIT_ZENBLEED_NEVER` | n: do not look at it, do nothing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_MIT_ZENBLEED_PROBE` | probe: mitigate when the CPU is affected, say so when the tree cannot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_MIT_ZENBLEED_REQUIRE` | require: refuse to boot on an affected CPU the tree cannot mitigate | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_UCODE_LOAD` | Load CPU microcode at boot from a signed boot module | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | Branch history injection | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | Gather data sampling (Downfall) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | L1 terminal fault: PTE inversion | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | MDS and TAA: clear the CPU buffers on return to ring 3 | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | Meltdown (rogue data cache load): kernel page-table isolation | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | Register file data sampling | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | Retbleed (return instruction prediction) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | Spectre v2 (branch target injection): CSV2 | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | Spectre v2 (branch target injection): eIBRS, AutoIBRS, else retpoline | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | Spectre v4 (speculative store bypass): SSBS | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | Spectre-BHB (branch history injection) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | Speculative return stack overflow (AMD) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | Zenbleed (AMD Zen 2) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 
 ## config/axes/Kconfig.structure
 
 ### Preset and profile axes
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `STRUCTURE_HYBRID` | Hybrid (each driver in the kernel or ring 3, as its own choice says) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `STRUCTURE_RING3_DRIVERS` | Drivers as ring-3 servers | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | Structure (STRUCTURE) | ● HYBRID | ● HYBRID | ● HYBRID | ● HYBRID | ● HYBRID | ● HYBRID | ● HYBRID | ● HYBRID | ● HYBRID | ● HYBRID | ● HYBRID |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `STRUCTURE_HYBRID` | Hybrid (each driver in the kernel or ring 3, as its own choice says) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `STRUCTURE_RING3_DRIVERS` | Drivers as ring-3 servers | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | Structure (STRUCTURE) | ● HYBRID | ● HYBRID | ● HYBRID | ● HYBRID | ● HYBRID | ● HYBRID | ● HYBRID | ● HYBRID | ● HYBRID | ● HYBRID | ● HYBRID | ● HYBRID |
 
 ## config/axes/Kconfig.virt
 
 ### Preset and profile axes
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `VIRT_HOSTED` | Hosted (guests run beside the kernel) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `VIRT_NONE` | None | ● | ● | ○ | ○ | ● | ● | ● | ● | ● | ● | ● |
-| `VIRT_SPLIT` | Split (a resident monitor under the kernel) | — | — | — | — | — | — | — | — | — | — | — |
-| `VIRT_STATIC` | Static partitioning (pinned guests, fixed at build time) | ○ | ○ | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | Virtualization role (VIRT) | ● NONE | ● NONE | ● STATIC | ● STATIC | ● NONE | ● NONE | ● NONE | ● NONE | ● NONE | ● NONE | ● NONE |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `VIRT_HOSTED` | Hosted (guests run beside the kernel) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `VIRT_NONE` | None | ● | ● | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● |
+| `VIRT_SPLIT` | Split (a resident monitor under the kernel) | — | — | — | — | — | — | — | — | — | — | — | — |
+| `VIRT_STATIC` | Static partitioning (pinned guests, fixed at build time) | ○ | ○ | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | Virtualization role (VIRT) | ● NONE | ● NONE | ● STATIC | ● STATIC | ● NONE | ● NONE | ● NONE | ● NONE | ● NONE | ● NONE | ● NONE | ● NONE |
 
 ### Preset and profile axes / Hypervisor
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `HV_EXAMPLE_GUEST` | Declare an example guest in the built-in topology | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `HV_REQUIRE` | Refuse to boot when the CPU cannot host the guests | ○ | ○ | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `HYP_ACCEPT_DMA_HOLE` | Boot a split image on a board with DMA masters outside any IOMMU | — | — | — | — | — | — | — | — | — | — | — |
-| `HYP_ALLOW_DEGRADED` | Boot a split image whose monitor locks were refused (development only) | — | — | — | — | — | — | — | — | — | — | — |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `HV_EXAMPLE_GUEST` | Declare an example guest in the built-in topology | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `HV_REQUIRE` | Refuse to boot when the CPU cannot host the guests | ○ | ○ | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `HYP_ACCEPT_DMA_HOLE` | Boot a split image on a board with DMA masters outside any IOMMU | — | — | — | — | — | — | — | — | — | — | — | — |
+| `HYP_ALLOW_DEGRADED` | Boot a split image whose monitor locks were refused (development only) | — | — | — | — | — | — | — | — | — | — | — | — |
 
 ## config/extensions/Kconfig
 
 ### Extensions
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `EXT_ROBOT` | Robot: motors, sensors, safety envelope and enforcer | — | ● | — | — | — | — | — | — | — | — | — |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `EXT_ROBOT` | Robot: motors, sensors, safety envelope and enforcer | — | ● | — | — | — | — | — | — | — | — | — | — |
 
 ## config/kernel/Kconfig.hardening
 
 ### Hardening
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `ALLOC_RANDOM` | Randomize allocation order (slab carve order, buddy list order) | ● | ● | ○ | ○ | ● | ● | ● | ● | ● | ● | ● |
-| `KASLR_NEVER` | n: link address = run address | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `KASLR_PROBE` | probe: slide when the boot finds a seed, else run at the link address | ● | ● | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `KASLR_REQUIRE` | require: refuse to boot without a seed | ○ | ○ | ○ | ○ | ○ | ● | ○ | ● | ● | ● | ● |
-| `PT_PROTECTION_SOFT` | Page-table pool: software write window where the CPU has no supervisor key | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `QOS_PARTITION_REFUSE` | Refuse a partitioned row the hardware cannot isolate | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `SYSCALL_VDSO_ONLY` | Native syscalls only from their vDSO entry (call-site check) | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `TIME_PROTECTION` | Time protection between opted-in Domains | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `USER_ALLOC_POISON_FREED` | Ring-3 allocator: poison freed chunks and check the poison | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `USER_ALLOC_RANDOMIZE` | Ring-3 allocator: randomize chunk placement | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `USER_ALLOC_SEED_REQUIRED` | Ring-3 allocator: fault when no kernel entropy is available | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| choice | Kernel address-space layout randomization (KASLR) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ○ | ● REQUIRE | ○ | ● REQUIRE | ● REQUIRE | ● REQUIRE | ● REQUIRE |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `ALLOC_RANDOM` | Randomize allocation order (slab carve order, buddy list order) | ● | ● | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● |
+| `CAP_HANDLE_MASK` | Mask capability handles per Domain | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `KASLR_NEVER` | n: link address = run address | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `KASLR_PRINT_SLIDE` | KASLR: print the address the image was slid to | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `KASLR_PROBE` | probe: slide when the boot finds a seed, else run at the link address | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `KASLR_REQUIRE` | require: refuse to boot without a seed | ○ | ○ | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● |
+| `NET_CAP_REQUIRED` | Programs reach the network only through a grant of their topology row | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `PREDICTOR_BARRIER_ALL` | all: on every switch between two Domains | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `PREDICTOR_BARRIER_NEVER` | never: no barrier on any switch | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `PREDICTOR_BARRIER_OPT_IN` | opt-in: between two Domains whose rows set time_protection | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `PREDICTOR_BARRIER_TRUST` | trust: between Domains of different trust class | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `PT_PROTECTION_SOFT` | Page-table pool: software write window where the CPU has no supervisor key | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `QOS_PARTITION_REFUSE` | Refuse a partitioned row the hardware cannot isolate | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `SYSCALL_VDSO_ONLY` | Native syscalls only from their vDSO entry (call-site check) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `TIME_PROTECTION` | Time protection between opted-in Domains | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USER_ALLOC_POISON_FREED` | Ring-3 allocator: poison freed chunks and check the poison | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `USER_ALLOC_RANDOMIZE` | Ring-3 allocator: randomize chunk placement | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `USER_ALLOC_SEED_REQUIRED` | Ring-3 allocator: fault when no kernel entropy is available | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `USER_ASLR_2MIB` | 2mib: a random number of 2 MiB steps | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USER_ASLR_NEVER` | n: images run at their linked address | ○ | ○ | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USER_ASLR_PAGE` | page: a random number of pages | ● | ● | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● |
+| choice | Branch-predictor barrier between user Domains | ● OPT_IN | ● OPT_IN | ● OPT_IN | ● OPT_IN | ● OPT_IN | ● OPT_IN | ● OPT_IN | ● OPT_IN | ● OPT_IN | ● OPT_IN | ● OPT_IN | ● OPT_IN |
+| choice | Kernel address-space layout randomization (KASLR) | ● PROBE | ● PROBE | ● REQUIRE | ● REQUIRE | ○ | ● REQUIRE | ○ | ● REQUIRE | ● REQUIRE | ● REQUIRE | ● REQUIRE | ● REQUIRE |
+| choice `USER_ASLR` | Native programs: randomize where the image is loaded (ASLR) | ● PAGE | ● PAGE | ● NEVER | ● NEVER | ● PAGE | ● PAGE | ● PAGE | ● PAGE | ● PAGE | ● PAGE | ● PAGE | ● PAGE |
 
 ## config/kernel/Kconfig.micro
 
 ### AzOS-micro (MCU kernel)
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `MICRO` | Describe an AzOS-micro build (riscv32, M-mode, PMP) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `MICRO` | Describe an AzOS-micro build (riscv32, M-mode, PMP) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 
 ## config/limits/Kconfig.limits
 
 ### Resource Limits
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `EXEC_REMOVABLE_REHASH` | Hash every image spawned from a removable volume (no digest or kept-frame cache) | ○ | ● | ● | ● | — | ○ | — | ● | ● | ● | ○ |
-| `SDK_TEST_PROGRAMS` | Native SDK: build the SDK's own test and the TLS probe with the system | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `SHARED_SYSIMAGE` | Sealed shared system image: one read-only copy of the leaf crates | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ |
-| `SYSIMAGE_CRYPTO` | Crypto crates in the system image | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ |
-| `SYSIMAGE_LX_CORE` | The lx core (lx_emul, the lx loader) in the system image | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `EXEC_REMOVABLE_REHASH` | Hash every image spawned from a removable volume (no digest or kept-frame cache) | ○ | ● | ● | ● | — | ● | — | ● | ● | ● | ● | ○ |
+| `SDK_TEST_PROGRAMS` | Native SDK: build the SDK's own test and the TLS probe with the system | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SHARED_SYSIMAGE` | Sealed shared system image: one read-only copy of the leaf crates | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ● | ○ |
+| `SYSIMAGE_CRYPTO` | Crypto crates in the system image | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ● | ○ |
+| `SYSIMAGE_LX_CORE` | The lx core (lx_emul, the lx loader) in the system image | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ |
+| `TCP_SIZING` | Size the TCP table from the detected RAM | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ● | ○ |
 
 ## config/subsys/Kconfig.accel
 
 ### Accelerators
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `ACCEL` | Accelerator contract | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `ACCEL_BACKEND_SOFT` | Software backend (CPU) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `ACCEL_EXAMPLE` | Start the accelerator example at boot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `ACCEL` | Accelerator contract | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ACCEL_BACKEND_SOFT` | Software backend (CPU) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ACCEL_EXAMPLE` | Start the accelerator example at boot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 
 ## config/subsys/Kconfig.drivers
 
 ### Drivers
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `AZ_MODULES` | Native driver modules (.az) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-| `AZ_MODULES_KERNEL` | Native driver modules loaded into the kernel (ring 0) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-| `BOARD_IO` | Board I/O: sensors, PWM, motor PID loop, buzzer | ○ | ● | ● | ● | ○ | ● | ● | ○ | ○ | ○ | ○ |
-| `DRV_BUZZER_PLACEMENT_KERNEL` | kernel | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `DRV_BUZZER_PLACEMENT_RING3` | ring3 | ○ | ● | ● | ● | ○ | ● | ● | ○ | ○ | ○ | ○ |
-| `DRV_INA219_PLACEMENT_KERNEL` | kernel | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `DRV_INA219_PLACEMENT_KMODULE` | kmodule (INA219.AZ in ring 0) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-| `DRV_INA219_PLACEMENT_MODULE` | module (INA219.AZ in ring 3) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-| `DRV_INA219_PLACEMENT_RING3` | ring3 | ○ | ● | ● | ● | ○ | ● | ● | ○ | ○ | ○ | ○ |
-| `DRV_RING3_DEFAULT` | Place drivers that support it in ring 3 by default | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice `DRV_BUZZER_PLACEMENT` | Piezo buzzer: starting placement | ○ | ● RING3 | ● RING3 | ● RING3 | ○ | ● RING3 | ● RING3 | ○ | ○ | ○ | ○ |
-| choice `DRV_INA219_PLACEMENT` | INA219 power monitor: placement | ○ | ● RING3 | ● RING3 | ● RING3 | ○ | ● RING3 | ● RING3 | ○ | ○ | ○ | ○ |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `AZ_MODULES` | Native driver modules (.az) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ |
+| `AZ_MODULES_KERNEL` | Native driver modules loaded into the kernel (ring 0) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ |
+| `AZ_MODULE_FLOOR_STRICT` | Stop a native module whose rollback floor could not be kept | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ |
+| `BOARD_IO` | Board I/O: sensors, PWM, motor PID loop, buzzer | ○ | ● | ● | ● | ○ | ● | ● | ○ | ○ | ○ | ○ | ○ |
+| `DRV_BUZZER_PLACEMENT_KERNEL` | kernel | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `DRV_BUZZER_PLACEMENT_RING3` | ring3 | ○ | ● | ● | ● | ○ | ● | ● | ○ | ○ | ○ | ○ | ○ |
+| `DRV_INA219_PLACEMENT_KERNEL` | kernel | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `DRV_INA219_PLACEMENT_KMODULE` | kmodule (INA219.AZ in ring 0) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ |
+| `DRV_INA219_PLACEMENT_MODULE` | module (INA219.AZ in ring 3) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ |
+| `DRV_INA219_PLACEMENT_RING3` | ring3 | ○ | ● | ● | ● | ○ | ● | ● | ○ | ○ | ○ | ○ | ○ |
+| `DRV_RING3_DEFAULT` | Place drivers that support it in ring 3 by default | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice `DRV_BUZZER_PLACEMENT` | Piezo buzzer: starting placement | ○ | ● RING3 | ● RING3 | ● RING3 | ○ | ● RING3 | ● RING3 | ○ | ○ | ○ | ○ | ○ |
+| choice `DRV_INA219_PLACEMENT` | INA219 power monitor: placement | ○ | ● RING3 | ● RING3 | ● RING3 | ○ | ● RING3 | ● RING3 | ○ | ○ | ○ | ○ | ○ |
 
 ## crates/core/actuation/Kconfig.effects
 
 ### Effect gate and receipts
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `EFFECT_FRESHNESS` | Freshness at actuation: refuse an effect that cites a stale or reset sensor's sample | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `EFFECT_IRREVERSIBLE_DURABLE` | Durable record before an irreversible effect (unlink, truncate, replace, snapshot drop, OTA switch) | ○ | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `EFFECT_LEASES` | Effect leases: a non-Safe effect falls back to a Safe op when its holder stops renewing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `EFFECT_SPECULATION` | Speculative effects: ask the gate first, hold a chain, commit or abort | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `EFFECT_WRITE_AHEAD` | Write-ahead receipts: record a ring-3 motor op before it reaches the wheel | ○ | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `EFFECT_FRESHNESS` | Freshness at actuation: refuse an effect that cites a stale or reset sensor's sample | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `EFFECT_IRREVERSIBLE_DURABLE` | Durable record before an irreversible effect (unlink, truncate, replace, snapshot drop, OTA switch) | ○ | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `EFFECT_LEASES` | Effect leases: a non-Safe effect falls back to a Safe op when its holder stops renewing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `EFFECT_SPECULATION` | Speculative effects: ask the gate first, hold a chain, commit or abort | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `EFFECT_WRITE_AHEAD` | Write-ahead receipts: record a ring-3 motor op before it reaches the wheel | ○ | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 
 ## crates/core/decision/Kconfig.decisions
 
 ### Decision records
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `DECISION_OWN_IDS` | Explainable decision records: a refusal hands back its Domain's own id | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `DECISION_RECORDS_CONSOLE` | Print every decision record on the console | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `DECISION_RECORDS_DEV` | Explainable decision records: the ring, every rule | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `DECISION_REFUSALS_DURABLE` | Explainable decision records: durable receipt of every refusal | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `DECISION_SLACK` | Explainable decision records: the slack of a refusal | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RECEIPT_PROVENANCE` | Decision receipts: who held the authority, which row signed, which writer | ○ | ● | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `DECISION_OWN_IDS` | Explainable decision records: a refusal hands back its Domain's own id | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `DECISION_RECORDS_CONSOLE` | Print every decision record on the console | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `DECISION_RECORDS_DEV` | Explainable decision records: the ring, every rule | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● |
+| `DECISION_REFUSALS_DURABLE` | Explainable decision records: durable receipt of every refusal | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `DECISION_SLACK` | Explainable decision records: the slack of a refusal | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RECEIPT_PROVENANCE` | Decision receipts: who held the authority, which row signed, which writer | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 
 ## crates/core/devhost/Kconfig.frame
 
+### Drivers
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `CAMERA_PIPELINE` | Camera pipeline: the frame pool and the Frame interface for a camera | ○ | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+
 ### Drivers / Frame class (the camera's frames)
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `FRAME_POOL_BACKPRESSURE` | Back-pressure (capture waits for the in-order reader) | — | ○ | — | — | — | — | — | — | — | — | — |
-| `FRAME_POOL_OVERWRITE_OLDEST` | Overwrite the oldest frame (the latest frame wins) | — | ● | — | — | — | — | — | — | — | — | — |
-| choice `FRAME_POOL_POLICY` | Frame class: when the in-order reader lags | — | ● OVERWRITE_OLDEST | — | — | — | — | — | — | — | — | — |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `FRAME_POOL_BACKPRESSURE` | Back-pressure (capture waits for the in-order reader) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `FRAME_POOL_OVERWRITE_OLDEST` | Overwrite the oldest frame (the latest frame wins) | ○ | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice `FRAME_POOL_POLICY` | Frame class: when the in-order reader lags | ○ | ● OVERWRITE_OLDEST | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 
 ## crates/core/energy/Kconfig.energy
 
 ### Energy and thermal
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `ENERGY` | Energy-aware scheduling: utilisation tracking and the energy model | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ | ● | ● | ○ |
-| `ENERGY_UTIL_PELT` | PELT-like geometric decay, half-life 32 periods | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `ENERGY_UTIL_WINDOW` | Window (WALT-like): max(last window, mean of the last four) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `FAN` | Thermal framework: fans as cooling devices (pwm-fan) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ |
-| `FAN_TACH` | Fans: tachometer speed and stall detection | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ |
-| `THERMAL` | Thermal framework: zones, trips and cooling by OPP capping | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ | ● | ● | ○ |
-| choice | Utilisation tracker (with ENERGY) | ● WINDOW | ● WINDOW | ● WINDOW | ● WINDOW | ● WINDOW | ● WINDOW | ● WINDOW | ● WINDOW | ● WINDOW | ● WINDOW | ● WINDOW |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `ENERGY` | Energy-aware scheduling: utilisation tracking and the energy model | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ | ● | ● | ○ | ○ |
+| `ENERGY_UTIL_PELT` | PELT-like geometric decay, half-life 32 periods | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ENERGY_UTIL_WINDOW` | Window (WALT-like): max(last window, mean of the last four) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `FAN` | Thermal framework: fans as cooling devices (pwm-fan) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ | ○ |
+| `FAN_TACH` | Fans: tachometer speed and stall detection | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ | ○ |
+| `THERMAL` | Thermal framework: zones, trips and cooling by OPP capping | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ | ● | ● | ○ | ○ |
+| choice | Utilisation tracker (with ENERGY) | ● WINDOW | ● WINDOW | ● WINDOW | ● WINDOW | ● WINDOW | ● WINDOW | ● WINDOW | ● WINDOW | ● WINDOW | ● WINDOW | ● WINDOW | ● WINDOW |
 
 ## crates/core/ipc/Kconfig.ipc
 
 ### IPC and capabilities
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `CAP_SLOT_EXT` | Capability slots are 128 bits: badge and rights width | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `DOMAIN_CAP` | A Cap&lt;Domain&gt; also describes and narrows the child (DOMAIN_INFO, DOMAIN_NARROW) | ● | ● | ● | ● | ● | ○ | ○ | ● | ● | ● | ● |
-| `DOMAIN_DEATH_NOTICE` | A Domain's end is a port source (PORT_SRC_DOMAIN) | ● | ● | ● | ● | ● | ○ | ○ | ● | ● | ● | ● |
-| `IDL_UNSTABLE_OPS` | IDL: serve the ops an interface marks #\[unstable\] | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `IPC_CALL_BUDGET_ENFORCE` | IPC: a server's budget per call bounds the reservation it runs on | ● | ● | ● | ● | ● | ○ | ○ | ● | ● | ● | ● |
-| `IPC_DEADLINE_CHAIN` | IPC: a call made while serving a call with a deadline is held to that deadline | ● | ● | ● | ● | ● | ○ | ○ | ● | ● | ● | ● |
-| `IPC_FASTPATH` | IPC fast path: a call or reply to a parked peer skips the dispatch | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `IPC_FASTPATH_RESUME` | IPC fast path: finish a parked peer's syscall and start it at its exit | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `IPC_LABELS` | IPC: provenance labels, and the effect gate's meet over them | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `IPC_PORT_NOTICES` | Endpoint no-senders and source-gone notices on event ports | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `IPC_RESOLVE_CACHE` | IPC: per-task cache of the last endpoint a fast call resolved | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `LAZY_START` | Lazy start: a row with start = "lazy" is started by its first call | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ |
-| `SYSCALL_LEAN_ENTRY` | Native syscalls save only what the native ABI preserves | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `CAP_SLOT_EXT` | Capability slots are 128 bits: badge and rights width | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `DOMAIN_CAP` | A Cap&lt;Domain&gt; also describes and narrows the child (DOMAIN_INFO, DOMAIN_NARROW) | ● | ● | ● | ● | ● | ○ | ○ | ● | ● | ● | ○ | ● |
+| `DOMAIN_DEATH_NOTICE` | A Domain's end is a port source (PORT_SRC_DOMAIN) | ● | ● | ● | ● | ● | ○ | ○ | ● | ● | ● | ○ | ● |
+| `IDL_UNSTABLE_OPS` | IDL: serve the ops an interface marks #\[unstable\] | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `IORING_BLOCK_OWN_DEADLINE` | io_ring: a ring's own deadline orders its block requests | ○ | ○ | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `IORING_REGBUFS` | io_ring: buffers registered once and named by index | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `IORING_SQPOLL` | io_ring: a kernel task may poll the submission queue | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `IPC_CALL_BUDGET_ENFORCE` | IPC: a server's budget per call bounds the reservation it runs on | ● | ● | ● | ● | ● | ○ | ○ | ● | ● | ● | ○ | ● |
+| `IPC_DEADLINE_CHAIN` | IPC: a call made while serving a call with a deadline is held to that deadline | ● | ● | ● | ● | ● | ○ | ○ | ● | ● | ● | ○ | ● |
+| `IPC_FASTPATH` | IPC fast path: a call or reply to a parked peer skips the dispatch | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `IPC_FASTPATH_RESUME` | IPC fast path: finish a parked peer's syscall and start it at its exit | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `IPC_LABELS` | IPC: provenance labels, and the effect gate's meet over them | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● |
+| `IPC_PORT_NOTICES` | Endpoint no-senders and source-gone notices on event ports | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `IPC_RESOLVE_CACHE` | IPC: per-task cache of the last endpoint a fast call resolved | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `LAZY_START` | Lazy start: a row with start = "lazy" is started by its first call | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ | ○ |
+| `SYSCALL_LEAN_ENTRY` | Native syscalls save only what the native ABI preserves | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 
 ## crates/core/mm/Kconfig.mm
 
 ### Memory management
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `FW_MEM_VET` | Refuse firmware RAM that overlaps device windows or lacks the kernel image | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `KASAN` | Kernel address sanitizer: a shadow byte per 8 bytes of RAM, every load and store checked | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `KHEAP_GUARD_KTEST` | In ktest kernels | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `KHEAP_GUARD_N` | Off | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `KHEAP_GUARD_Y` | In every development kernel | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `KHEAP_LEAKS` | Kernel heap leak tracking: the live blocks, and where each was allocated | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `KHEAP_SLAB_DEBUG` | Poison freed objects and check red zones | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `MM_COMPRESS_ALGO_WKDM` | wkdm | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `MM_DEMAND_PAGING` | Demand-paged anonymous mmap | ● | ● | ○ | ○ | ● | ● | ● | ● | ● | ● | ● |
-| `MM_PRECOMMIT_RT` | Pre-commit mmap for real-time-class tasks | ● | ● | ○ | ○ | ● | ● | ● | ● | ● | ● | ● |
-| `MM_RECLAIM_COMPRESS` | reclaim+compress: anonymous pages are compressed before anything else | ○ | ○ | ○ | ○ | ○ | ● | ● | ● | ● | ● | ○ |
-| `MM_RECLAIM_OFF` | off: no reclaim; admission instead of overcommit | ● | ● | ● | ● | ● | ○ | ○ | ○ | ○ | ○ | ● |
-| `MM_SWAP_BACKEND_FILE` | file: a swap file on FAT32 or azvol (desktop, iot-hmi) | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ | ● | ○ | ○ |
-| `MM_SWAP_BACKEND_OFF` | off: no swap | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ | ○ | ○ |
-| `MM_SWAP_BACKEND_PARTITION` | partition: a swap partition (server) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ○ |
-| `MM_THP_RESV` | Superpage reservations: a 2 MiB run per aligned anonymous region, promoted when full | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ |
-| `PMM_BAD_FREE_HALT` | Halt on a refused frame free (double free, pinned, reserved or unmanaged frame) | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `PMM_TYPE_ZONES` | Type-isolated physical frames (page tables and io_ring pages) | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `TLB_ASID_SCOPED` | ASID-scoped shootdowns: invalidate only the target address space's ASID | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `TLB_RETAIN` | Keep TLB entries across user address-space switches (ASID/PCID tags) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `TLB_SPACE_MASK` | Per-address-space hart mask: a shootdown marks stale only the harts that ran the space | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| choice | Compression algorithm of the compressed-page pool | ● MM_COMPRESS_ALGO_WKDM | ● MM_COMPRESS_ALGO_WKDM | ● MM_COMPRESS_ALGO_WKDM | ● MM_COMPRESS_ALGO_WKDM | ● MM_COMPRESS_ALGO_WKDM | ● MM_COMPRESS_ALGO_WKDM | ● MM_COMPRESS_ALGO_WKDM | ● MM_COMPRESS_ALGO_WKDM | ● MM_COMPRESS_ALGO_WKDM | ● MM_COMPRESS_ALGO_WKDM | ● MM_COMPRESS_ALGO_WKDM |
-| choice | Kernel heap guard: red zones, poison and quarantine | ● N | ● N | ● N | ● N | ● N | ● N | ● N | ● N | ● N | ● N | ● N |
-| choice | Memory reclaim (what the kernel does with anonymous pages under pressure) | ● OFF | ● OFF | ● OFF | ● OFF | ● OFF | ● COMPRESS | ● COMPRESS | ● COMPRESS | ● COMPRESS | ● COMPRESS | ● OFF |
-| choice | Swap: where full compressed segments are written | ○ | ○ | ○ | ○ | ○ | ● FILE | ● OFF | ● OFF | ● FILE | ● PARTITION | ○ |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `FW_MEM_VET` | Refuse firmware RAM that overlaps device windows or lacks the kernel image | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `KASAN` | Kernel address sanitizer: a shadow byte per 8 bytes of RAM, every load and store checked | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `KHEAP_GUARD_KTEST` | In ktest kernels | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `KHEAP_GUARD_N` | Off | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `KHEAP_GUARD_Y` | In every development kernel | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `KHEAP_LEAKS` | Kernel heap leak tracking: the live blocks, and where each was allocated | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `KHEAP_MTE_ASYNC` | Asynchronous | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `KHEAP_MTE_OFF` | Off | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `KHEAP_MTE_SYNC` | Synchronous | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `KHEAP_SLAB_DEBUG` | Poison freed objects and check red zones | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `MM_ANON_RUNS` | 64 KiB runs on a first touch of anonymous memory (contiguous hint, Svnapot) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ | ○ |
+| `MM_COMPRESS_ALGO_WKDM` | wkdm | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `MM_DEMAND_PAGING` | Demand-paged anonymous mmap | ● | ● | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● |
+| `MM_HW_DIRTY` | Write back only the pages a store reached (hardware dirty state) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `MM_PRECOMMIT_RT` | Pre-commit mmap for real-time-class tasks | ● | ● | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● |
+| `MM_RECLAIM_COMPRESS` | reclaim+compress: anonymous pages are compressed before anything else | ○ | ○ | ○ | ○ | ○ | ● | ● | ● | ● | ● | ○ | ○ |
+| `MM_RECLAIM_OFF` | off: no reclaim; admission instead of overcommit | ● | ● | ● | ● | ● | ○ | ○ | ○ | ○ | ○ | ● | ● |
+| `MM_SWAP_BACKEND_EXTENTS` | extents: fixed extents of an azvol volume, by capability (desktop, iot-hmi) | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ | ● | ○ | ○ | ○ |
+| `MM_SWAP_BACKEND_FILE` | file: a swap file on FAT32 or azvol, by path (board option) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `MM_SWAP_BACKEND_OFF` | off: no swap | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ | ○ | ○ | ○ |
+| `MM_SWAP_BACKEND_PARTITION` | partition: a swap partition (server) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ |
+| `MM_THP_RESV` | Superpage reservations: a 2 MiB run per aligned anonymous region, promoted when full | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ | ○ |
+| `PMM_BAD_FREE_HALT` | Halt on a refused frame free (double free, pinned, reserved or unmanaged frame) | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `PMM_BAD_FREE_RECORD_OFFSET` | Include the managed RAM offset in refused-free decision records | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `PMM_COUNTERS` | Count PMM cache refills and buddy lock spins | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `PMM_PAGE_OWNER` | Record the allocating call site and Domain of every frame | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `PMM_TYPE_ZONES` | Type-isolated physical frames (page tables and io_ring pages) | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `TLB_ASID_SCOPED` | ASID-scoped shootdowns: invalidate only the target address space's ASID | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `TLB_RETAIN` | Keep TLB entries across user address-space switches (ASID/PCID tags) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `TLB_SPACE_MASK` | Per-address-space hart mask: a shootdown marks stale only the harts that ran the space | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| choice | Compression algorithm of the compressed-page pool | ● MM_COMPRESS_ALGO_WKDM | ● MM_COMPRESS_ALGO_WKDM | ● MM_COMPRESS_ALGO_WKDM | ● MM_COMPRESS_ALGO_WKDM | ● MM_COMPRESS_ALGO_WKDM | ● MM_COMPRESS_ALGO_WKDM | ● MM_COMPRESS_ALGO_WKDM | ● MM_COMPRESS_ALGO_WKDM | ● MM_COMPRESS_ALGO_WKDM | ● MM_COMPRESS_ALGO_WKDM | ● MM_COMPRESS_ALGO_WKDM | ● MM_COMPRESS_ALGO_WKDM |
+| choice | Kernel heap guard: red zones, poison and quarantine | ● N | ● N | ● N | ● N | ● N | ● N | ● N | ● N | ● N | ● N | ● N | ● N |
+| choice | Kernel heap memory tags (aarch64 MTE) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | Memory reclaim (what the kernel does with anonymous pages under pressure) | ● OFF | ● OFF | ● OFF | ● OFF | ● OFF | ● COMPRESS | ● COMPRESS | ● COMPRESS | ● COMPRESS | ● COMPRESS | ● OFF | ● OFF |
+| choice | Swap: where full compressed segments are written | ○ | ○ | ○ | ○ | ○ | ● EXTENTS | ● OFF | ● OFF | ● EXTENTS | ● PARTITION | ○ | ○ |
 
 ## crates/core/ota/Kconfig.ota
 
 ### OTA Firmware Updates
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `BOOT_SLOTS` | A/B boot slots: slot validation, boot counter, recovery mode, boot confirmation | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ○ |
-| `IMAGE_TRUST_LOADER` | The loader vouches for the kernel image (no slot image check) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● |
-| `KEY_ROTATION` | Update key rotation and revocation (a key set with a key epoch) | ○ | ● | ● | ● | ○ | ● | ● | ● | ○ | ○ | ○ |
-| `OTA_FLOOR_BOOTMETA` | BOOTMETA: the FAT volume's boot record only | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `OTA_FLOOR_TPM_NV` | TPM NV: BOOTMETA and a TPM NV index, the higher wins | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `OTA_LOADER_ATTESTS_SLOT` | The loader always names the slot it loaded (azos.slot=) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `OTA_SIG_MANDATORY` | OTA images must be signed (refuse unsigned updates) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ○ |
-| choice | OTA anti-rollback floor (min_sec_epoch) backend | ● BOOTMETA | ● BOOTMETA | ● BOOTMETA | ● BOOTMETA | ● BOOTMETA | ● BOOTMETA | ● BOOTMETA | ● BOOTMETA | ● BOOTMETA | ● BOOTMETA | ● BOOTMETA |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `BOOT_SLOTS` | A/B boot slots: slot validation, boot counter, recovery mode, boot confirmation | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ○ |
+| `IMAGE_TRUST_LOADER` | The loader vouches for the kernel image (no slot image check) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● |
+| `KEY_ROTATION` | Update key rotation and revocation (a key set with a key epoch) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ○ |
+| `OTA_BLANK_BOOT_RECORD` | Development: a volume with no boot record is a new one | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `OTA_FLOOR_BOOTMETA` | BOOTMETA: the FAT volume's boot record only | ○ | ○ | ○ | ○ | ● | ○ | ● | ○ | ○ | ○ | ○ | ● |
+| `OTA_FLOOR_TPM_NV` | TPM NV: BOOTMETA and a TPM NV index, the higher wins | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ○ |
+| `OTA_LOADER_ATTESTS_SLOT` | The loader always names the slot it loaded (azos.slot=) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `OTA_SIG_MANDATORY` | OTA images must be signed (refuse unsigned updates) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ○ |
+| choice | OTA anti-rollback floor (min_sec_epoch) backend | ● TPM_NV | ● TPM_NV | ● TPM_NV | ● TPM_NV | ● BOOTMETA | ● TPM_NV | ● BOOTMETA | ● TPM_NV | ● TPM_NV | ● TPM_NV | ● TPM_NV | ● BOOTMETA |
 
 ## crates/core/pkg/Kconfig.packages
 
 ### Application packages
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `FS_PKG_DIR_RESERVED` | Only the package installer's own tree may change /fat/PKG | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ○ |
-| `PKG_BOOT_APPLY` | Apply staged packages at boot | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ○ |
-| `PKG_FETCH_TFTP` | Installer may fetch a package from a TFTP server (development builds) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `PKG_SEC_FLOOR_ENFORCE` | Refuse to launch a program of a package installed below its security floor | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ○ |
-| `PKG_TLS13_ONLY` | The installer's HTTPS package source speaks TLS 1.3 only | ○ | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ○ |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `FS_PKG_DIR_RESERVED` | Only the package installer's own tree may change /fat/PKG | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ○ |
+| `PKG_BOOT_APPLY` | Apply staged packages at boot | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ○ |
+| `PKG_FETCH_TFTP` | Installer may fetch a package from a TFTP server (development builds) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `PKG_SEC_FLOOR_ENFORCE` | Refuse to launch a program of a package installed below its security floor | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ○ |
+| `PKG_TLS13_ONLY` | The installer's HTTPS package source speaks TLS 1.3 only | ○ | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ○ |
 
 ## crates/core/sched/Kconfig.sched
 
 ### Scheduler
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `CONTROL_TXN_TICKS` | Control plane: transactional ticks (rollback recoverable faults) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `IRQ_INLINE_REFUSES_RT` | IRQ thread refused: refuse the boot beside real-time rows | ○ | ● | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `IRQ_THREADED` | Interrupts as scheduled objects: the handler runs on a hard reservation | ○ | ● | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `NOHZ_FULL` | Tickless busy CPUs: an isolated CPU running one real-time task stops its tick | ○ | ● | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `QOS_TIMER_TOLERANCE` | QoS timer tolerance: a task's QoS tier lets its timers fire late and share wake-ups | ○ | ● | ● | ● | ○ | ● | ● | ○ | ● | ○ | ○ |
-| `QOS_TIMER_TOLERANCE_ROWS_ONLY` | Only tasks whose topology row says timer_slack = true get slack | ○ | ● | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `SCHED_ASYM_CPUS` | Asymmetric CPUs: capacity-aware scheduling and real-time admission | ○ | ○ | ○ | ○ | ○ | ○ | ● | ○ | ● | ○ | ○ |
-| `SCHED_BALANCE` | Fair class: balance load between CPUs | ● | ● | ○ | ○ | ● | ● | ● | ● | ● | ● | ● |
-| `SCHED_CLASS_DL` | Dispatch class: deadline (EDF + CBS reservations) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `SCHED_CLASS_RT` | Dispatch class: real-time band (fixed priority) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `SCHED_CORE` | Core scheduling: SMT siblings run one Domain at a time | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ |
-| `SCHED_DEFAULT_FAIR` | Fair, unless the priority is the band or idle | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `SCHED_DEFAULT_LEGACY` | By priority (band -&gt; RT, idle -&gt; idle, else fair) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `SCHED_DEFAULT_RT` | RT for every non-idle task (static RT appliances only) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `SCHED_EAS` | Energy-aware wake placement on asymmetric CPUs | ○ | ○ | ○ | ○ | ○ | ○ | ● | ○ | ● | ○ | ○ |
-| `SCHED_IPC_AFFINITY` | Fast-IPC hand-off wakes co-locate on the waker's hart | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `SCHED_O1_PLACEMENT` | O(priorities) wake placement (a per-priority load histogram) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `SCHED_REAP_EVENT` | Event-driven reaper: visit only the slots a waker stamped | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `SCHED_REMOTE_WAKE_DEFER` | Defer a contended wake onto another CPU to that CPU | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `SCHED_SWITCH_COUNTERS` | Count each task's context switches (voluntary / preempted) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `SCHED_TIMER_HEAP_PER_CPU` | One timer-sleeper heap per CPU | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| choice | Default dispatch class of a new task (SCHED_DEFAULT) | ● LEGACY | ● LEGACY | ● LEGACY | ● LEGACY | ● LEGACY | ● LEGACY | ● LEGACY | ● LEGACY | ● LEGACY | ● LEGACY | ● LEGACY |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `CONTROL_TXN_TICKS` | Control plane: transactional ticks (rollback recoverable faults) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `IRQ_INLINE_REFUSES_RT` | IRQ thread refused: refuse the boot beside real-time rows | ○ | ● | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `IRQ_INTX_SHARE` | Shared legacy interrupt lines for ring-3 drivers (kernel-mediated) | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `IRQ_MODERATION` | Adaptive interrupt moderation | ● | ○ | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● |
+| `IRQ_THREADED` | Interrupts as scheduled objects: the handler runs on a hard reservation | ○ | ● | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `IRQ_TIME_CHARGE` | Interrupt time is paid by the task that serves the line | ○ | ● | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `NOHZ_FULL` | Tickless busy CPUs: an isolated CPU running one real-time task stops its tick | ○ | ● | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `QOS_TIMER_TOLERANCE` | QoS timer tolerance: a task's QoS tier lets its timers fire late and share wake-ups | ○ | ● | ● | ● | ○ | ● | ● | ○ | ● | ● | ○ | ○ |
+| `QOS_TIMER_TOLERANCE_ROWS_ONLY` | Only tasks whose topology row says timer_slack = true get slack | ○ | ● | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SCHED_ASYM_CPUS` | Asymmetric CPUs: capacity-aware scheduling and real-time admission | ○ | ○ | ○ | ○ | ○ | ○ | ● | ○ | ● | ○ | ○ | ○ |
+| `SCHED_BALANCE` | Fair class: balance load between CPUs | ● | ● | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● |
+| `SCHED_CLASS_DL` | Dispatch class: deadline (EDF + CBS reservations) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `SCHED_CLASS_RT` | Dispatch class: real-time band (fixed priority) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `SCHED_CORE` | Core scheduling: SMT siblings run one Domain at a time | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ | ○ |
+| `SCHED_DEFAULT_FAIR` | Fair, unless the priority is the band or idle | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SCHED_DEFAULT_LEGACY` | By priority (band -&gt; RT, idle -&gt; idle, else fair) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `SCHED_DEFAULT_RT` | RT for every non-idle task (static RT appliances only) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SCHED_DOMAIN_SHARE` | Fair class: CPU shares by Domain | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● |
+| `SCHED_EAS` | Energy-aware wake placement on asymmetric CPUs | ○ | ○ | ○ | ○ | ○ | ○ | ● | ○ | ● | ○ | ○ | ○ |
+| `SCHED_FAIR_SLICE_TIMER` | Fair class: a one-shot timer at the end of the slice | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● |
+| `SCHED_FAIR_WAKE_PREEMPT` | Fair class: a woken task may take the CPU from the running one | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `SCHED_IDLE_MONITOR_WAIT` | Idle CPUs wait on a word, so a wake is a store and not an interrupt | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `SCHED_IPC_AFFINITY` | Fast-IPC hand-off wakes co-locate on the waker's hart | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `SCHED_O1_PLACEMENT` | O(priorities) wake placement (a per-priority load histogram) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `SCHED_PSI` | CPU pressure per Domain | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ● | ○ |
+| `SCHED_REAP_EVENT` | Event-driven reaper: visit only the slots a waker stamped | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SCHED_REMOTE_WAKE_DEFER` | Defer a contended wake onto another CPU to that CPU | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `SCHED_SWITCH_COUNTERS` | Count each task's context switches (voluntary / preempted) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● |
+| `SCHED_TIMER_HEAP_PER_CPU` | One timer-sleeper heap per CPU | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| choice | Default dispatch class of a new task (SCHED_DEFAULT) | ● LEGACY | ● LEGACY | ● LEGACY | ● LEGACY | ● LEGACY | ● LEGACY | ● LEGACY | ● LEGACY | ● LEGACY | ● LEGACY | ● LEGACY | ● LEGACY |
 
 ## crates/core/sync/Kconfig.lockdep
 
 ### Lock dependency checker
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `LOCKDEP_HOLD_ENFORCE` | Lockdep: a SpinLock held past LOCK_MAX_HOLD_US fails the run | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `LOCKDEP_IRQ_INFERENCE` | Lockdep: infer interrupt safety per class | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `LOCKDEP_KTEST` | In ktest kernels | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `LOCKDEP_N` | Off | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `LOCKDEP_RT_CROSS_CPU` | Lockdep: note a sleeping lock contended by RT tasks on two CPUs | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `LOCKDEP_SCOPE_CHECKS` | Lockdep: check lock scopes (PerCpu, CpuOwned, Object levels) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `LOCKDEP_Y` | In every development kernel | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | Lock dependency checker (lockdep-lite) | ● N | ● N | ● N | ● N | ● N | ● N | ● N | ● N | ● N | ● N | ● N |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `LOCKDEP_HOLD_ENFORCE` | Lockdep: a SpinLock held past LOCK_MAX_HOLD_US fails the run | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `LOCKDEP_IRQ_INFERENCE` | Lockdep: infer interrupt safety per class | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `LOCKDEP_KTEST` | In ktest kernels | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `LOCKDEP_N` | Off | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `LOCKDEP_RT_CROSS_CPU` | Lockdep: note a sleeping lock contended by RT tasks on two CPUs | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `LOCKDEP_SCOPE_CHECKS` | Lockdep: check lock scopes (PerCpu, CpuOwned, Object levels) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `LOCKDEP_Y` | In every development kernel | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | Lock dependency checker (lockdep-lite) | ● N | ● N | ● N | ● N | ● N | ● N | ● N | ● N | ● N | ● N | ● N | ● N |
 
 ## crates/core/sync/Kconfig.sync
 
 ### Synchronization
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `FUTEX_PI` | PI futexes: FUTEX_LOCK_PI/UNLOCK_PI/TRYLOCK_PI and requeue-PI | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `FUTEX_REQUEUE` | FUTEX_REQUEUE and FUTEX_CMP_REQUEUE | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `FUTEX_SHARED` | Linux shared futexes on shm words keyed by (region, offset) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `KMUTEX_STEAL_RULE` | Kernel mutex: after a release only a more urgent task may overtake the top waiter | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `RCU_NOCBS_FROM_CLUSTER` | RCU: the real-time cluster's CPUs are RCU no-callback CPUs | ○ | ● | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RCU_QSBR` | Read-copy-update, quiescent-state based (QSBR) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `SPINLOCK_IMPL_MCS` | mcs: queued (qspinlock), FIFO | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `SPINLOCK_IMPL_TTAS` | ttas: test-and-test-and-set | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `SPINLOCK_MCS_PENDING` | Queued SpinLock: pending bit | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `X86_UMWAIT_C02` | x86_64: UMWAIT may enter C0.2 (deeper, slower wake) | ○ | ○ | ○ | ○ | ● | ○ | ● | ○ | ○ | ○ | ○ |
-| choice | SpinLock implementation | ● MCS | ● MCS | ● MCS | ● MCS | ● MCS | ● MCS | ● MCS | ● MCS | ● MCS | ● MCS | ● MCS |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `FUTEX_PI` | PI futexes: FUTEX_LOCK_PI/UNLOCK_PI/TRYLOCK_PI and requeue-PI | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `FUTEX_REQUEUE` | FUTEX_REQUEUE and FUTEX_CMP_REQUEUE | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `FUTEX_SHARED` | Linux shared futexes on shm words keyed by (region, offset) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `KMUTEX_STEAL_RULE` | Kernel mutex: after a release only a more urgent task may overtake the top waiter | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `RCU_NOCBS_FROM_CLUSTER` | RCU: the real-time cluster's CPUs are RCU no-callback CPUs | ○ | ● | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RCU_QSBR` | Read-copy-update, quiescent-state based (QSBR) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `SPINLOCK_IMPL_MCS` | mcs: queued (qspinlock), FIFO | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `SPINLOCK_IMPL_TTAS` | ttas: test-and-test-and-set | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SPINLOCK_MCS_PENDING` | Queued SpinLock: pending bit | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `X86_UMWAIT_C02` | x86_64: UMWAIT may enter C0.2 (deeper, slower wake) | ○ | ○ | ○ | ○ | ● | ○ | ● | ○ | ○ | ○ | ○ | ○ |
+| choice | SpinLock implementation | ● MCS | ● MCS | ● MCS | ● MCS | ● MCS | ● MCS | ● MCS | ● MCS | ● MCS | ● MCS | ● MCS | ● MCS |
 
 ## crates/core/topology/Kconfig.topology
 
 ### Signed topology
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `TOPOLOGY_DRIVETRAIN` | The built-in topology may declare the drivetrain | — | ● | — | — | — | — | — | — | — | — | — |
-| `TOPOLOGY_INVALID_FALLBACK` | Fall back to the built-in topology | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `TOPOLOGY_INVALID_HALT` | Halt | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `TOPOLOGY_SOURCE_BUILTIN` | Built-in only (never read the volume) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `TOPOLOGY_SOURCE_SIGNED_OR_BUILTIN` | Signed if present and valid, else built-in | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `TOPOLOGY_SOURCE_SIGNED_REQUIRED` | Signed required (halt without it) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | A signed topology that is present but invalid | ● FALLBACK | ● FALLBACK | ● FALLBACK | ● FALLBACK | ● FALLBACK | ● FALLBACK | ● FALLBACK | ● FALLBACK | ● FALLBACK | ● FALLBACK | ● FALLBACK |
-| choice | Capability topology source | ● SIGNED_OR_BUILTIN | ● SIGNED_OR_BUILTIN | ● SIGNED_OR_BUILTIN | ● SIGNED_OR_BUILTIN | ● SIGNED_OR_BUILTIN | ● SIGNED_OR_BUILTIN | ● SIGNED_OR_BUILTIN | ● SIGNED_OR_BUILTIN | ● SIGNED_OR_BUILTIN | ● SIGNED_OR_BUILTIN | ● SIGNED_OR_BUILTIN |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `BUILTIN_EFFECTS_FULL` | Development: the built-in rows may do every gated effect, camera and microphone included | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SAFE_MODE_SET_NONE` | None (no ring-3 program runs in safe mode) | ● | ● | ● | ● | ● | ○ | ● | ○ | ○ | ○ | ● | ● |
+| `SAFE_MODE_SET_SIGNED_MINIMAL` | Signed minimal (the rows the signed topology marks 'safe') | ○ | ○ | ○ | ○ | ○ | ● | ○ | ● | ● | ● | ○ | ○ |
+| `STRESS_RUN` | Start the stress program at boot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `TOPOLOGY_DEFERRED_ROWS` | Accept rows whose image arrives later (install = "deferred") | ● | ● | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● |
+| `TOPOLOGY_DEVICE_ALLOW` | Accept rows that let a PCI function master the bus unconfined (\[device_allow.NAME\]) | ● | ● | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● |
+| `TOPOLOGY_DRIVETRAIN` | The built-in topology may declare the drivetrain | — | ● | — | — | — | — | — | — | — | — | — | — |
+| `TOPOLOGY_EARLY_FLOOR` | Honour a signed early-floor mark (floor_now) | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `TOPOLOGY_FIRMWARE_DTB` | Accept a topology that takes the device tree from the firmware (dtb = firmware) | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `TOPOLOGY_FLOOR_REFUSE_UNREADABLE` | Refuse a signed topology when the device's counter floor cannot be read | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `TOPOLOGY_INVALID_FALLBACK` | Fall back to the built-in topology | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `TOPOLOGY_INVALID_HALT` | Halt | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `TOPOLOGY_MISSING_IMAGE_SAFE_MODE` | A required row without its image: enter safe mode | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `TOPOLOGY_SOURCE_BUILTIN` | Built-in only (never read the volume) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `TOPOLOGY_SOURCE_SIGNED_OR_BUILTIN` | Signed if present and valid, else built-in | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `TOPOLOGY_SOURCE_SIGNED_REQUIRED` | Signed required (halt without it) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | A signed topology that is present but invalid | ● FALLBACK | ● FALLBACK | ● FALLBACK | ● FALLBACK | ● FALLBACK | ● FALLBACK | ● FALLBACK | ● FALLBACK | ● FALLBACK | ● FALLBACK | ● FALLBACK | ● FALLBACK |
+| choice | Capability topology source | ● SIGNED_OR_BUILTIN | ● SIGNED_OR_BUILTIN | ● SIGNED_OR_BUILTIN | ● SIGNED_OR_BUILTIN | ● SIGNED_OR_BUILTIN | ● SIGNED_OR_BUILTIN | ● SIGNED_OR_BUILTIN | ● SIGNED_OR_BUILTIN | ● SIGNED_OR_BUILTIN | ● SIGNED_OR_BUILTIN | ● SIGNED_OR_BUILTIN | ● SIGNED_OR_BUILTIN |
+| choice | Safe mode: what runs in it | ● NONE | ● NONE | ● NONE | ● NONE | ● NONE | ● SIGNED_MINIMAL | ● NONE | ● SIGNED_MINIMAL | ● SIGNED_MINIMAL | ● SIGNED_MINIMAL | ● NONE | ● NONE |
 
 ## crates/core/trace/Kconfig.trace
 
 ### Logging, tracing and inspection
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `CONSOLE_RT_APPEND_ONLY` | Real-time callers of the kernel log only append to the console | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `DECISD_SEAL_MARK` | Sealed security log: why says whether a decision is sealed | ○ | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `DOMAIN_ENTRY_COUNTERS` | Count kernel entries per Domain by foundational case | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `INSPECT` | Introspection tree: kernel state as read-only memory (no /proc, no system call) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `KLOG` | Structured kernel log: every log line as a record in a ring ring 3 reads | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `KTRACE` | Kernel event tracer, read live from ring 3 | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `KTRACE_CLASS_FAULT` | Trace class: page faults | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `KTRACE_CLASS_IPC` | Trace class: fast IPC (call, reply) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `KTRACE_CLASS_IRQ` | Trace class: interrupts (entry, exit) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `KTRACE_CLASS_LAT` | Trace class: masked-window maxima (LAT_TRACE) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `KTRACE_CLASS_PROC` | Trace class: process life cycle (spawn, exit, signal) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `KTRACE_CLASS_SCHED` | Trace class: scheduler (switch, wakeup) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `KTRACE_CLASS_SYSCALL` | Trace class: system calls (entry, exit, seccomp denial) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `KTRACE_POLICY_DROP` | Drop the newest record and count it | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `KTRACE_POLICY_OVERWRITE` | Overwrite the oldest record (flight recorder) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `KTRACE_STATIC_KEYS` | Tracepoints as patched branches (static keys) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `KTRACE_TS_CYCLES` | The CPU cycle counter | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `KTRACE_TS_TIMEBASE` | The monotonic timebase (the clock vDSO's) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `LAT_TRACE` | Interrupts-masked / preemption-disabled window tracer | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `LOGD_DECISIONS_ALL` | logd: write every decision record to the files, not only the refusals | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `LOG_LEVEL_DEBUG` | debug: every kernel line | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `LOG_LEVEL_ERR` | err: errors only | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `LOG_LEVEL_INFO` | info: also boot progress and status lines | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `LOG_LEVEL_WARN` | warn: errors, security refusals, safety warnings | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `PROFILER` | Sampling profiler: timer-driven PC and stack samples | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RT_CONSOLE_WIRE_CHECK` | Panic when a real-time task waits for the console wire | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `SEC_LOG` | Sealed security log: security records hash-chained and sealed | ○ | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `SEC_LOG_IMAGE` | Sealed security log: the full digest of each image a boot admits | ○ | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `SEC_LOG_SEAL_FORWARD` | forward-only: print each seal on the console, local seal advisory | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● |
-| `SEC_LOG_SEAL_TPM_NV` | tpm-nv: a TPM 2.0 extend index and counter index | ○ | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ○ |
-| `WCET` | Per-function WCET telemetry (#\[wcet\] sites) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | Kernel console log level | ● WARN | ● WARN | ● WARN | ● WARN | ● WARN | ● WARN | ● WARN | ● WARN | ● WARN | ● WARN | ● WARN |
-| choice | Sealed security log: where the seals are committed (SEC_LOG_SEAL) | ○ | ● TPM_NV | ● TPM_NV | ● TPM_NV | ○ | ● TPM_NV | ○ | ● TPM_NV | ● TPM_NV | ● TPM_NV | ● FORWARD |
-| choice | Trace ring policy when a ring is full | ● DROP | ● DROP | ● DROP | ● DROP | ● DROP | ● DROP | ● DROP | ● DROP | ● DROP | ● DROP | ● DROP |
-| choice | Trace timestamp source | ● TIMEBASE | ● TIMEBASE | ● TIMEBASE | ● TIMEBASE | ● TIMEBASE | ● TIMEBASE | ● TIMEBASE | ● TIMEBASE | ● TIMEBASE | ● TIMEBASE | ● TIMEBASE |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `CONSOLE_RT_APPEND_ONLY` | Real-time callers of the kernel log only append to the console | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `DECISD_SEAL_MARK` | Sealed security log: why says whether a decision is sealed | ○ | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● |
+| `DOMAIN_ENTRY_COUNTERS` | Count kernel entries per Domain by foundational case | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `INSPECT` | Introspection tree: kernel state as read-only memory (no /proc, no system call) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `KLOG` | Structured kernel log: every log line as a record in a ring ring 3 reads | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● |
+| `KTRACE` | Kernel event tracer, read live from ring 3 | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `KTRACE_CLASS_FAULT` | Trace class: page faults | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `KTRACE_CLASS_IPC` | Trace class: fast IPC (call, reply) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `KTRACE_CLASS_IRQ` | Trace class: interrupts (entry, exit) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `KTRACE_CLASS_LAT` | Trace class: masked-window maxima (LAT_TRACE) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `KTRACE_CLASS_PROC` | Trace class: process life cycle (spawn, exit, signal) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `KTRACE_CLASS_SCHED` | Trace class: scheduler (switch, wakeup) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `KTRACE_CLASS_SYSCALL` | Trace class: system calls (entry, exit, seccomp denial) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `KTRACE_POLICY_DROP` | Drop the newest record and count it | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `KTRACE_POLICY_OVERWRITE` | Overwrite the oldest record (flight recorder) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `KTRACE_STATIC_KEYS` | Tracepoints as patched branches (static keys) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `KTRACE_TS_CYCLES` | The CPU cycle counter | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `KTRACE_TS_TIMEBASE` | The monotonic timebase (the clock vDSO's) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `LAT_TRACE` | Interrupts-masked / preemption-disabled window tracer | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `LOGD_DECISIONS_ALL` | logd: write every decision record to the files, not only the refusals | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `LOG_LEVEL_DEBUG` | debug: every kernel line | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `LOG_LEVEL_ERR` | err: errors only | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `LOG_LEVEL_INFO` | info: also boot progress and status lines | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `LOG_LEVEL_WARN` | warn: errors, security refusals, safety warnings | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `PROFILER` | Sampling profiler: timer-driven PC and stack samples | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RT_CONSOLE_WIRE_CHECK` | Panic when a real-time task waits for the console wire | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SEC_LOG` | Sealed security log: security records hash-chained and sealed | ○ | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● |
+| `SEC_LOG_IMAGE` | Sealed security log: the full digest of each image a boot admits | ○ | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● |
+| `SEC_LOG_SEAL_FORWARD` | forward-only: print each seal on the console, local seal advisory | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● |
+| `SEC_LOG_SEAL_TPM_NV` | tpm-nv: a TPM 2.0 extend index and counter index | ○ | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ○ |
+| `WCET` | Per-function WCET telemetry (#\[wcet\] sites) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | Kernel console log level | ● WARN | ● WARN | ● WARN | ● WARN | ● WARN | ● WARN | ● WARN | ● WARN | ● WARN | ● WARN | ● WARN | ● WARN |
+| choice | Sealed security log: where the seals are committed (SEC_LOG_SEAL) | ○ | ● TPM_NV | ● TPM_NV | ● TPM_NV | ○ | ● TPM_NV | ○ | ● TPM_NV | ● TPM_NV | ● TPM_NV | ● TPM_NV | ● FORWARD |
+| choice | Trace ring policy when a ring is full | ● DROP | ● DROP | ● DROP | ● DROP | ● DROP | ● DROP | ● DROP | ● DROP | ● DROP | ● DROP | ● DROP | ● DROP |
+| choice | Trace timestamp source | ● TIMEBASE | ● TIMEBASE | ● TIMEBASE | ● TIMEBASE | ● TIMEBASE | ● TIMEBASE | ● TIMEBASE | ● TIMEBASE | ● TIMEBASE | ● TIMEBASE | ● TIMEBASE | ● TIMEBASE |
 
 ## crates/domains/robot/Kconfig.estop
 
 ### Remote e-stop
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `ESTOP_DEADMAN_CONTAIN` | Arm the robot type's containment | — | ○ | — | — | — | — | — | — | — | — | — |
-| `ESTOP_DEADMAN_LATCH` | Latch the e-stop | — | ○ | — | — | — | — | — | — | — | — | — |
-| `ESTOP_DEADMAN_OFF` | Off: silence does nothing | — | ○ | — | — | — | — | — | — | — | — | — |
-| `ESTOP_INGRESS` | Remote e-stop ingress: authenticated AZES stop frames, not through TCP | — | ○ | — | — | — | — | — | — | — | — | — |
-| `ESTOP_INGRESS_ETH` | Transport: raw Ethernet frames (EtherType 0x88B5) | — | ○ | — | — | — | — | — | — | — | — | — |
-| `ESTOP_INGRESS_RELEASE` | Release over AZES: the operator's signed warrant in a RELEASE frame | — | ○ | — | — | — | — | — | — | — | — | — |
-| `ESTOP_INGRESS_UART` | Transport: the UART e-stop line | — | ○ | — | — | — | — | — | — | — | — | — |
-| `ESTOP_INGRESS_UDP` | Transport: UDP datagrams to ESTOP_INGRESS_UDP_PORT | — | ○ | — | — | — | — | — | — | — | — | — |
-| `ESTOP_LEGACY_UART` | UART e-stop line: the CRC8 PKT_ESTOP frame latches | — | ● | — | — | — | — | — | — | — | — | — |
-| choice | Dead-man: what silence of the operator does | — | ○ | — | — | — | — | — | — | — | — | — |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `ESTOP_DEADMAN_CONTAIN` | Arm the robot type's containment | — | ○ | — | — | — | — | — | — | — | — | — | — |
+| `ESTOP_DEADMAN_LATCH` | Latch the e-stop | — | ○ | — | — | — | — | — | — | — | — | — | — |
+| `ESTOP_DEADMAN_OFF` | Off: silence does nothing | — | ○ | — | — | — | — | — | — | — | — | — | — |
+| `ESTOP_DEV_RELEASE` | Development: release the emergency stop without a signed key, a device record or a recorder | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ESTOP_INGRESS` | Remote e-stop ingress: authenticated AZES stop frames, not through TCP | — | ○ | — | — | — | — | — | — | — | — | — | — |
+| `ESTOP_INGRESS_ETH` | Transport: raw Ethernet frames (EtherType 0x88B5) | — | ○ | — | — | — | — | — | — | — | — | — | — |
+| `ESTOP_INGRESS_RELEASE` | Release over AZES: the operator's signed warrant in a RELEASE frame | — | ○ | — | — | — | — | — | — | — | — | — | — |
+| `ESTOP_INGRESS_UART` | Transport: the UART e-stop line | — | ○ | — | — | — | — | — | — | — | — | — | — |
+| `ESTOP_INGRESS_UDP` | Transport: UDP datagrams to ESTOP_INGRESS_UDP_PORT | — | ○ | — | — | — | — | — | — | — | — | — | — |
+| `ESTOP_LEGACY_UART` | UART e-stop line: the CRC8 PKT_ESTOP frame stops the robot | — | ● | — | — | — | — | — | — | — | — | — | — |
+| `ESTOP_STALL_FLIGHT_CUT` | A stalled flight loop latches and cuts the ESCs | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| choice | Dead-man: what silence of the operator does | — | ○ | — | — | — | — | — | — | — | — | — | — |
 
 ## crates/domains/robot/Kconfig.robot
 
 ### Robot
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `ROBOT_ACKERMANN` | Ackermann (car-like, 2-channel: throttle + steering) | — | ○ | — | — | — | — | — | — | — | — | — |
-| `ROBOT_DRONE` | Drone (4-channel quadrotor PWM) | — | ○ | — | — | — | — | — | — | — | — | — |
-| `ROBOT_HUMANOID` | Humanoid (N-channel joint angles) | — | ○ | — | — | — | — | — | — | — | — | — |
-| `ROBOT_NONE` | None (no platform chosen at build time) | — | ● | — | — | — | — | — | — | — | — | — |
-| `ROBOT_WHEELED` | Wheeled (2-channel differential drive) | — | ○ | — | — | — | — | — | — | — | — | — |
-| choice | Robot type | — | ● NONE | — | — | — | — | — | — | — | — | — |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `FLIGHT_CONTROL_UNPROVEN` | Build a drone for a real board with a flight control that is not proven | — | ○ | — | — | — | — | — | — | — | — | — | — |
+| `ROBOT_ACKERMANN` | Ackermann (car-like, 2-channel: throttle + steering) | — | ○ | — | — | — | — | — | — | — | — | — | — |
+| `ROBOT_DRONE` | Drone (4-channel quadrotor PWM) | — | ○ | — | — | — | — | — | — | — | — | — | — |
+| `ROBOT_HUMANOID` | Humanoid (N-channel joint angles) | — | ○ | — | — | — | — | — | — | — | — | — | — |
+| `ROBOT_NONE` | None (no platform chosen at build time) | — | ● | — | — | — | — | — | — | — | — | — | — |
+| `ROBOT_WHEELED` | Wheeled (2-channel differential drive) | — | ○ | — | — | — | — | — | — | — | — | — | — |
+| choice | Robot type | — | ● NONE | — | — | — | — | — | — | — | — | — | — |
 
 ### Robot / RC input and geofence
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `GEOFENCE` | On-board geofence armed at the home fix | — | ● | — | — | — | — | — | — | — | — | — |
-| `RC_FAILSAFE_ESTOP` | RC link loss latches the e-stop | — | ● | — | — | — | — | — | — | — | — | — |
-| `RC_INPUT` | RC receiver feeds the safety path | — | ● | — | — | — | — | — | — | — | — | — |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `GEOFENCE` | On-board geofence armed at the home fix | — | ● | — | — | — | — | — | — | — | — | — | — |
+| `GEOFENCE_BREACH_LAND` | Land | — | ○ | — | — | — | — | — | — | — | — | — | — |
+| `GEOFENCE_BREACH_LATCH` | Latch the e-stop | — | ● | — | — | — | — | — | — | — | — | — | — |
+| `RC_FAILSAFE_ESTOP` | RC link loss latches the e-stop | — | ● | — | — | — | — | — | — | — | — | — | — |
+| `RC_INPUT` | RC receiver feeds the safety path | — | ● | — | — | — | — | — | — | — | — | — | — |
+| choice | Geofence breach | — | ● LATCH | — | — | — | — | — | — | — | — | — | — |
 
 ### Robot / Safety layer and motor control
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `MOTOR_COMMANDER_EXIT_STOP` | A dead motor commander's wheels go to a safe stop | — | ● | — | — | — | — | — | — | — | — | — |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `MOTOR_COMMANDER_EXIT_STOP` | A dead motor commander's wheels go to a safe stop | — | ● | — | — | — | — | — | — | — | — | — | — |
 
 ## crates/drivers/block/Kconfig.nvme-ahci
 
 ### Drivers
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `DRV_AHCI` | SATA disk over PCIe (native AHCI 1.3 host) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `DRV_NVME` | NVMe SSD over PCIe (native driver, admin + an I/O queue pair per CPU) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `DRV_AHCI` | SATA disk over PCIe (native AHCI 1.3 host) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `DRV_NVME` | NVMe SSD over PCIe (native driver, admin + an I/O queue pair per CPU) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 
 ## crates/drivers/block/Kconfig.storage
 
 ### Storage
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `BLK_DISCARD_BATCHED` | batched: gather what one flush frees, adjacent runs merged, and discard it together | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `BLK_DISCARD_OFF` | off: never discard | ○ | ○ | ○ | ○ | ● | ○ | ● | ○ | ○ | ○ | ○ |
-| `BLK_DISCARD_ONLINE` | online: discard each freed chain on its own, before it is freed | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `BLK_FUA` | fsync commits with a force-unit-access write where the device has one | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `BLK_IOSCHED_MQ_DEADLINE` | mq-deadline: earliest deadline first | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `BLK_IOSCHED_NONE` | none: arrival order | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `BLK_IOSCHED_RT_DEADLINE` | rt-deadline: mq-deadline plus a reserved real-time request slot | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `FS_CHECK_FAILED_READ_ONLY` | read-only: serve the volume, refuse every write | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `FS_CHECK_FAILED_REFUSE` | refuse: do not mount the volume | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `IORING_ASYNC` | io_ring data entries are queued: no file or block work in a submit | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `IORING_WORKER` | io_ring worker: runs a real-time submitter's file entries outside the RT band | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| choice `BLK_IOSCHED` | Block I/O scheduler | ● RT_DEADLINE | ● RT_DEADLINE | ● RT_DEADLINE | ● RT_DEADLINE | ● RT_DEADLINE | ● RT_DEADLINE | ● RT_DEADLINE | ● RT_DEADLINE | ● RT_DEADLINE | ● RT_DEADLINE | ● RT_DEADLINE |
-| choice | Discard (TRIM) of freed blocks | ● BATCHED | ● BATCHED | ● BATCHED | ● BATCHED | ● OFF | ● BATCHED | ● OFF | ● BATCHED | ● BATCHED | ● BATCHED | ● BATCHED |
-| choice `FS_CHECK_FAILED` | A volume that fails its mount-time check | ● READ_ONLY | ● READ_ONLY | ● READ_ONLY | ● READ_ONLY | ● READ_ONLY | ● READ_ONLY | ● READ_ONLY | ● READ_ONLY | ● READ_ONLY | ● READ_ONLY | ● READ_ONLY |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `BLK_DISCARD_BATCHED` | batched: gather what one flush frees, adjacent runs merged, and discard it together | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● |
+| `BLK_DISCARD_OFF` | off: never discard | ○ | ○ | ○ | ○ | ● | ○ | ● | ○ | ○ | ○ | ○ | ○ |
+| `BLK_DISCARD_ONLINE` | online: discard each freed chain on its own, before it is freed | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `BLK_FUA` | fsync commits with a force-unit-access write where the device has one | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `BLK_IOSCHED_MQ_DEADLINE` | mq-deadline: earliest deadline first | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `BLK_IOSCHED_NONE` | none: arrival order | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `BLK_IOSCHED_RT_DEADLINE` | rt-deadline: mq-deadline plus a reserved real-time request slot | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `FS_CHECK_FAILED_READ_ONLY` | read-only: serve the volume, refuse every write | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `FS_CHECK_FAILED_REFUSE` | refuse: do not mount the volume | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `IORING_ASYNC` | io_ring data entries are queued: no file or block work in a submit | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `IORING_WORKER` | io_ring worker: runs a real-time submitter's file entries outside the RT band | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| choice `BLK_IOSCHED` | Block I/O scheduler | ● RT_DEADLINE | ● RT_DEADLINE | ● RT_DEADLINE | ● RT_DEADLINE | ● RT_DEADLINE | ● RT_DEADLINE | ● RT_DEADLINE | ● RT_DEADLINE | ● RT_DEADLINE | ● RT_DEADLINE | ● RT_DEADLINE | ● RT_DEADLINE |
+| choice | Discard (TRIM) of freed blocks | ● BATCHED | ● BATCHED | ● BATCHED | ● BATCHED | ● OFF | ● BATCHED | ● OFF | ● BATCHED | ● BATCHED | ● BATCHED | ● BATCHED | ● BATCHED |
+| choice `FS_CHECK_FAILED` | A volume that fails its mount-time check | ● READ_ONLY | ● READ_ONLY | ● READ_ONLY | ● READ_ONLY | ● READ_ONLY | ● READ_ONLY | ● READ_ONLY | ● READ_ONLY | ● READ_ONLY | ● READ_ONLY | ● READ_ONLY | ● READ_ONLY |
 
 ## crates/drivers/bus/Kconfig.can
 
 ### Drivers / CAN bus
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `CAN_LOOPBACK` | CAN: loopback controller (no wire) | ○ | ● | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `CAN_MCP2515` | CAN: Microchip MCP2515 on SPI | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `CAN_LOOPBACK` | CAN: loopback controller (no wire) | ○ | ● | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `CAN_MCP2515` | CAN: Microchip MCP2515 on SPI | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 
 ## crates/drivers/bus/Kconfig.i2c
 
 ### Drivers / I2C bus transactions
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `I2C_DESIGNWARE` | I2C: Synopsys DesignWare controllers (VisionFive 2, Raspberry Pi 5 RP1, Intel LPSS) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `I2C_K1_FAST_MODE` | I2C: SpacemiT K1 controllers in fast mode (400 kHz) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `IMU_SAMPLE_POLLED` | Synchronous read in the task | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `IMU_SAMPLE_QUEUED` | Queued read, re-armed from the task's tick (no wait) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| choice | IMU sample source | ● QUEUED | ● QUEUED | ● QUEUED | ● QUEUED | ● QUEUED | ● QUEUED | ● QUEUED | ● QUEUED | ● QUEUED | ● QUEUED | ● QUEUED |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `I2C_DESIGNWARE` | I2C: Synopsys DesignWare controllers (VisionFive 2, Raspberry Pi 5 RP1, Intel LPSS) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `I2C_K1_FAST_MODE` | I2C: SpacemiT K1 controllers in fast mode (400 kHz) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `IMU_SAMPLE_POLLED` | Synchronous read in the task | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `IMU_SAMPLE_QUEUED` | Queued read, re-armed from the task's tick (no wait) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| choice | IMU sample source | ● QUEUED | ● QUEUED | ● QUEUED | ● QUEUED | ● QUEUED | ● QUEUED | ● QUEUED | ● QUEUED | ● QUEUED | ● QUEUED | ● QUEUED | ● QUEUED |
 
 ## crates/drivers/bus/Kconfig.spi
 
 ### Drivers / SPI bus
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `SPI_BUS_WAIT` | SPI: a bounded wait, with priority inheritance, for a bus another transfer owns | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-| `SPI_CLOCK_FLOOR` | SPI: a clock floor, and the controller lock held in bounded steps | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-| `SPI_DESIGNWARE` | SPI: Synopsys DesignWare APB SSI masters (Raspberry Pi 5 RP1) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-| `SPI_PL022` | SPI: ARM PL022 masters (VisionFive 2) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `SPI_BUS_WAIT` | SPI: a bounded wait, with priority inheritance, for a bus another transfer owns | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ |
+| `SPI_CLOCK_FLOOR` | SPI: a clock floor, and the controller lock held in bounded steps | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ |
+| `SPI_DESIGNWARE` | SPI: Synopsys DesignWare APB SSI masters (Raspberry Pi 5 RP1) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ |
+| `SPI_PL022` | SPI: ARM PL022 masters (VisionFive 2) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ |
 
 ## crates/drivers/console/Kconfig.console
 
 ### Console and login
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `CONSOLE_LOGIN` | Console login: the native shell starts only after a secure-attention login | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `DRIVER_SWAP` | Live update of a supervised server: the recovery console's swap command | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `KERNEL_CMDLINE_INIT` | Honour init=/fat/NAME.ELF on the kernel command line (development, secure boot off) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `RECOVERY_CONSOLE` | Recovery console: a kernel console task for when ring 3 cannot start | ○ | ○ | ○ | ○ | ● | ○ | ● | ○ | ○ | ○ | ○ |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `CONSOLE_FIRST_USER` | Console login with no user: only the first user can be made, with the device's code | ○ | ○ | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● |
+| `CONSOLE_LOGIN` | Console login: the native shell starts only after a secure-attention login | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● |
+| `DRIVER_SWAP` | Live update of a supervised server: the recovery console's swap command | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `KERNEL_CMDLINE_INIT` | Honour init=/fat/NAME.ELF on the kernel command line (development, secure boot off) | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RECOVERY_CONSOLE` | Recovery console: a kernel console task for when ring 3 cannot start | ○ | ○ | ○ | ○ | ● | ○ | ● | ○ | ○ | ○ | ○ | ○ |
 
 ## crates/drivers/gpio/Kconfig.gpio
 
 ### Drivers
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `GPIO_SOFT_EXPANDER` | GPIO: a soft 16-line expander as a second controller (test) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `GPIO_SOFT_EXPANDER` | GPIO: a soft 16-line expander as a second controller (test) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 
 ## crates/drivers/hwbus/Kconfig.hwbus
 
 ### Drivers
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `HWBUS_AUTOBIND_AUTO` | Auto: bind every device a driver table matches | ● | ○ | ○ | ○ | ○ | ● | ○ | ● | ● | ● | ● |
-| `HWBUS_AUTOBIND_TOPOLOGY` | Topology only: bind what the signed topology admits | ○ | ● | ● | ● | ● | ○ | ● | ○ | ○ | ○ | ○ |
-| choice `HWBUS_AUTOBIND` | Hardware bus: which detected devices get a driver (HWBUS_AUTOBIND) | ● AUTO | ● TOPOLOGY | ● TOPOLOGY | ● TOPOLOGY | ● TOPOLOGY | ● AUTO | ● TOPOLOGY | ● AUTO | ● AUTO | ● AUTO | ● AUTO |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `HWBUS_AUTOBIND_AUTO` | Auto: bind every device a driver table matches | ● | ○ | ○ | ○ | ○ | ● | ○ | ● | ● | ● | ● | ● |
+| `HWBUS_AUTOBIND_TOPOLOGY` | Topology only: bind what the signed topology admits | ○ | ● | ● | ● | ● | ○ | ● | ○ | ○ | ○ | ○ | ○ |
+| choice `HWBUS_AUTOBIND` | Hardware bus: which detected devices get a driver (HWBUS_AUTOBIND) | ● AUTO | ● TOPOLOGY | ● TOPOLOGY | ● TOPOLOGY | ● TOPOLOGY | ● AUTO | ● TOPOLOGY | ● AUTO | ● AUTO | ● AUTO | ● AUTO | ● AUTO |
 
 ## crates/drivers/input/Kconfig.ps2
 
 ### Drivers
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `DRV_PS2` | PS/2 keyboard and mouse (i8042 controller, PC) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `DRV_PS2` | PS/2 keyboard and mouse (i8042 controller, PC) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 
 ## crates/drivers/iommu/Kconfig.dma-iommu
 
 ### Drivers / DMA and IOMMU
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `DEVICE_FAIL_CLOSED` | Refuse a device that cannot be confined instead of passing it through | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `DMA_DOMAIN_IDENTITY` | identity: the device is handed physical addresses, unchecked | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `DMA_DOMAIN_SOFT` | software-checked: each mapping must lie in RAM and in the device's reach | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `DMA_NONCOHERENT` | Devices are NOT cache-coherent with the CPU (cache maintenance around every DMA transfer) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `DMA_RING3_WITHOUT_IOMMU` | Let ring 3 master the bus without an IOMMU (kernel-trust) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `IOMMU_AMDVI` | AMD-Vi: confine PCI DMA | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `IOMMU_BYPASS` | IOMMU in pass-through: do NOT confine any device's DMA | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `IOMMU_LAZY_INVALIDATION` | Batch the IOMMU flush of unmaps (the device keeps reaching unmapped pages until the flush) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `IOMMU_RISCV` | RISC-V IOMMU (riscv-iommu-pci): confine PCI DMA | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `IOMMU_SMMUV3` | Arm SMMUv3 (QEMU virt iommu=smmuv3): confine PCI DMA | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `IOMMU_STORAGE_TRANSLATE` | Translate NVMe and AHCI DMA through the IOMMU (the controller reaches only the pages its driver mapped) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `IOMMU_VTD` | Intel VT-d (QEMU q35 intel-iommu): confine PCI DMA | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | DMA domain of a device with no IOMMU in front of it | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `DEVICE_FAIL_CLOSED` | Refuse a device that cannot be confined instead of passing it through | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `DMA_DOMAIN_IDENTITY` | identity: the device is handed physical addresses, unchecked | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `DMA_DOMAIN_SOFT` | software-checked: each mapping must lie in RAM and in the device's reach | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `DMA_NONCOHERENT` | Devices are NOT cache-coherent with the CPU (cache maintenance around every DMA transfer) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `DMA_RING3_WITHOUT_IOMMU` | Let ring 3 master the bus without an IOMMU (kernel-trust) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `IOMMU_AMDVI` | AMD-Vi: confine PCI DMA | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `IOMMU_BYPASS` | IOMMU in pass-through: do NOT confine any device's DMA | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `IOMMU_LAZY_INVALIDATION` | Batch the IOMMU flush of unmaps (the device keeps reaching unmapped pages until the flush) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `IOMMU_RISCV` | RISC-V IOMMU (riscv-iommu-pci): confine PCI DMA | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `IOMMU_SMMUV3` | Arm SMMUv3 (QEMU virt iommu=smmuv3): confine PCI DMA | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `IOMMU_STORAGE_TRANSLATE` | Translate NVMe and AHCI DMA through the IOMMU (the controller reaches only the pages its driver mapped) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `IOMMU_VTD` | Intel VT-d (QEMU q35 intel-iommu): confine PCI DMA | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | DMA domain of a device with no IOMMU in front of it | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT |
 
 ## crates/drivers/net/Kconfig.e1000e
 
 ### Drivers
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `DRV_E1000E` | Intel e1000e Ethernet (82574L, I217/I218/I219) over PCIe | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `DRV_E1000E` | Intel e1000e Ethernet (82574L, I217/I218/I219) over PCIe | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 
 ## crates/drivers/net/Kconfig.igc
 
 ### Drivers
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `DRV_IGC` | Intel I225/I226 2.5 GbE Ethernet (igc) over PCIe | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `DRV_IGC` | Intel I225/I226 2.5 GbE Ethernet (igc) over PCIe | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 
 ## crates/drivers/net/Kconfig.nic
 
 ### Drivers
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `E1000E_EXT_DESC` | e1000e extended descriptors (RFCTL.EXTEN receive, DEXT transmit) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `E1000E_EXT_DESC` | e1000e extended descriptors (RFCTL.EXTEN receive, DEXT transmit) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 
 ## crates/drivers/pci/Kconfig.pci
 
 ### Drivers
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `DRV_PCI` | PCI bus: ECAM enumeration, MSI-X, virtio-pci transport | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `PCI_ACS_OVERRIDE` | Take every PCIe port and multi-function device as isolating (ACS override) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `PCI_SOC_HOST` | SoC PCIe host controllers: JH7110 (PLDA) and BCM2712 (brcmstb) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `DRV_PCI` | PCI bus: ECAM enumeration, MSI-X, virtio-pci transport | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `PCI_ACS_OVERRIDE` | Take every PCIe port and multi-function device as isolating (ACS override) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `PCI_SOC_HOST` | SoC PCIe host controllers: JH7110 (PLDA) and BCM2712 (brcmstb) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ |
 
 ## crates/drivers/rtc/Kconfig.rtc
 
 ### Drivers
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `DRV_RTC` | Real-time clock (seeds the wall clock at boot, written back by a reference) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `DRV_RTC_PCF8563` | RTC: NXP PCF8563 on I2C (boards) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `DRV_RTC_PLACEMENT_KERNEL` | kernel | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `DRV_RTC_PLACEMENT_RING3` | ring3 | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice `DRV_RTC_PLACEMENT` | Real-time clock: placement | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ○ | ● KERNEL | ○ | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `DRV_RTC` | Real-time clock (seeds the wall clock at boot, written back by a reference) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● |
+| `DRV_RTC_PCF8563` | RTC: NXP PCF8563 on I2C (boards) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `DRV_RTC_PLACEMENT_KERNEL` | kernel | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● |
+| `DRV_RTC_PLACEMENT_RING3` | ring3 | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice `DRV_RTC_PLACEMENT` | Real-time clock: placement | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ○ | ● KERNEL | ○ | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL |
 
 ## crates/drivers/sensor/Kconfig.ads1115
 
 ### Drivers
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `ADS1115_PIPELINE` | ADS1115 ADC: pipelined battery reading (no conversion polling) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `ADS1115_PIPELINE` | ADS1115 ADC: pipelined battery reading (no conversion polling) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 
 ## crates/drivers/usb/Kconfig.usb
 
 ### USB
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `DRV_USB_HID_PLACEMENT_KERNEL` | kernel | ● | ○ | ○ | ● | — | ● | — | ● | ● | ● | ○ |
-| `DRV_USB_HID_PLACEMENT_RING3` | ring3 | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-| `USB_ADMIT_WITHOUT_ROWS` | USB: devices bind class drivers when the topology has no \[usb.\*\] row | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-| `USB_CDC` | USB CDC devices: network adapters (ECM, NCM) as NICs, serial devices (ACM) as Uart ports | ● | ● | ● | ● | — | ● | — | ● | ● | ● | ○ |
-| `USB_CDC_CONSOLE` | USB serial console: the console on the first CDC-ACM device that comes up | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-| `USB_DWC2` | DesignWare USB 2.0 OTG core as a host (Raspberry Pi; device tree) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-| `USB_FAULT_BAN` | USB: a port whose device keeps breaking its class driver is ignored for a while | ○ | ● | ● | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-| `USB_HID` | USB HID class driver (keyboards and mice) | ● | ○ | ○ | ● | — | ● | — | ● | ● | ● | ○ |
-| `USB_HID_ADMIT` | USB HID: devices may bind without a signed row | ● | ○ | ○ | ○ | — | ● | — | ● | ● | ● | ○ |
-| `USB_HID_REFUSE_COMPOSITE` | USB HID: refuse a keyboard that is also storage or a serial/network port | ● | ○ | ○ | ● | — | ● | — | ● | ● | ● | ○ |
-| `USB_HOST` | USB host stack (core, hubs, class-driver interface) | ● | ● | ● | ● | — | ● | — | ● | ● | ● | ○ |
-| `USB_MSC_MEDIUM_CHANGE` | USB mass storage: a medium change retires the mount and re-identifies the unit | ○ | ● | ● | ● | — | ○ | — | ● | ● | ● | ○ |
-| `USB_SMSC95XX` | USB Ethernet: SMSC LAN95xx (the Raspberry Pi 3 B's on-board Ethernet) as a NIC | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-| `USB_STORAGE` | USB mass storage (bulk-only sticks and disks) as a block device | ● | ● | ● | ● | — | ● | — | ● | ● | ● | ○ |
-| `USB_STORAGE_VOLUME` | Mount the FAT32 volume of a USB stick beside /fat | ● | ● | ● | ● | — | ● | — | ● | ● | ● | ○ |
-| `USB_UVC` | USB video class (UVC webcams) as the perception camera | — | ● | — | — | — | — | — | — | — | — | — |
-| `USB_VOLUME_REPAIR` | USB volume: repair a dirty stick at plug | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-| `USB_XHCI` | xHCI host controller (USB 3.x/2.0/1.1, PCI class 0C0330 and device tree) | ● | ● | ● | ● | — | ● | — | ● | ● | ● | ○ |
-| choice `DRV_USB_HID_PLACEMENT` | USB HID class driver: placement | ● KERNEL | ○ | ○ | ● KERNEL | — | ● KERNEL | — | ● KERNEL | ● KERNEL | ● KERNEL | ○ |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `DRV_USB_HID_PLACEMENT_KERNEL` | kernel | ● | ○ | ○ | ○ | — | ● | — | ● | ● | ● | ● | ○ |
+| `DRV_USB_HID_PLACEMENT_RING3` | ring3 | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ |
+| `USB_ADMIT_WITHOUT_ROWS` | USB: devices bind class drivers when the topology has no \[usb.\*\] row | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ |
+| `USB_CDC` | USB CDC devices: network adapters (ECM, NCM) as NICs, serial devices (ACM) as Uart ports | ● | ● | ● | ● | — | ● | — | ● | ● | ● | ● | ○ |
+| `USB_CDC_CONSOLE` | USB serial console: the console on the first CDC-ACM device that comes up | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ |
+| `USB_DWC2` | DesignWare USB 2.0 OTG core as a host (Raspberry Pi; device tree) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ |
+| `USB_FAULT_BAN` | USB: a port whose device keeps breaking its class driver is ignored for a while | ○ | ● | ● | ● | — | ● | — | ● | ● | ● | ● | ○ |
+| `USB_HID` | USB HID class driver (keyboards and mice) | ● | ○ | ○ | ○ | — | ● | — | ● | ● | ● | ● | ○ |
+| `USB_HID_ADMIT` | USB HID: devices may bind without a signed row | ● | ○ | ○ | ○ | — | ● | — | ● | ● | ● | ● | ○ |
+| `USB_HID_REFUSE_COMPOSITE` | USB HID: refuse a keyboard that is also storage or a serial/network port | ● | ○ | ○ | ○ | — | ● | — | ● | ● | ● | ● | ○ |
+| `USB_HOST` | USB host stack (core, hubs, class-driver interface) | ● | ● | ● | ● | — | ● | — | ● | ● | ● | ● | ○ |
+| `USB_MSC_MEDIUM_CHANGE` | USB mass storage: a medium change retires the mount and re-identifies the unit | ○ | ● | ● | ● | — | ● | — | ● | ● | ● | ● | ○ |
+| `USB_SMSC95XX` | USB Ethernet: SMSC LAN95xx (the Raspberry Pi 3 B's on-board Ethernet) as a NIC | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ |
+| `USB_STORAGE` | USB mass storage (bulk-only sticks and disks) as a block device | ● | ● | ● | ● | — | ● | — | ● | ● | ● | ● | ○ |
+| `USB_STORAGE_VOLUME` | Mount the FAT32 volume of a USB stick beside /fat | ● | ● | ● | ● | — | ● | — | ● | ● | ● | ● | ○ |
+| `USB_UVC` | USB video class (UVC webcams) as the perception camera | ○ | ● | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ |
+| `USB_VOLUME_REPAIR` | USB volume: repair a dirty stick at plug | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ |
+| `USB_XHCI` | xHCI host controller (USB 3.x/2.0/1.1, PCI class 0C0330 and device tree) | ● | ● | ● | ● | — | ● | — | ● | ● | ● | ● | ○ |
+| choice `DRV_USB_HID_PLACEMENT` | USB HID class driver: placement | ● KERNEL | ○ | ○ | ○ | — | ● KERNEL | — | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ○ |
 
 ## crates/drivers/virtio/Kconfig.virtio-input-snd
 
 ### Drivers
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `DRV_VIRTIO_INPUT` | virtio-input keyboards and mice (QEMU) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ○ |
-| `DRV_VIRTIO_SND` | virtio-sound audio device (QEMU) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ○ |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `DRV_VIRTIO_INPUT` | virtio-input keyboards and mice (QEMU) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ○ |
+| `DRV_VIRTIO_SND` | virtio-sound audio device (QEMU) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ○ |
 
 ## crates/drivers/wdt/Kconfig.wdt
 
 ### Drivers
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `RPI_FIRMWARE` | Raspberry Pi VideoCore firmware mailbox (power domains, and thermal) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `WDT_BCM2835_PM` | Raspberry Pi PM block: hardware watchdog, reboot and power-off (BCM2835/6/7) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `WDT_BCM2835_PM_ARM` | Raspberry Pi PM block: arm it as the hardware watchdog | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `WDT_SBSA` | Arm SBSA Generic Watchdog | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `WDT_SP5100_TCO` | AMD FCH watchdog (SP5100 TCO) on Zen chipsets | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `RPI_FIRMWARE` | Raspberry Pi VideoCore firmware mailbox (power domains, and thermal) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `WDT_BCM2835_PM` | Raspberry Pi PM block: hardware watchdog, reboot and power-off (BCM2835/6/7) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `WDT_BCM2835_PM_ARM` | Raspberry Pi PM block: arm it as the hardware watchdog | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `WDT_I6300ESB` | Intel 6300ESB watchdog (PCI), QEMU's '-device i6300esb' | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `WDT_ITCO` | Intel ICH9 iTCO watchdog (LPC bridge), QEMU q35's | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `WDT_SBSA` | Arm SBSA Generic Watchdog | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `WDT_SP5100_TCO` | AMD FCH watchdog (SP5100 TCO) on Zen chipsets | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 
 ## crates/fs/Kconfig.fs
 
 ### File systems
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `FS_DEFERRED_FREE` | FAT32 write-back: free a truncated or replaced chain once its unlinking entry is durable | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `FS_EXT4_RING3` | ext4 volumes, read-only, parsed and served in ring 3 (EXT4D.ELF) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ |
-| `FS_SUBDIR_CAPS` | A task mints a Cap&lt;Dir&gt; for a subdirectory it holds and lends it to a child | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `FS_WRITEBACK` | FAT32 write-back block cache (writes queue in RAM; fsync/sync make them durable) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `SHARED_TMP` | The rows that need scratch share /tmp instead of each holding a private directory | ○ | ○ | ○ | ○ | ● | ○ | ● | ○ | ○ | ○ | ○ |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `FS_DEFERRED_FREE` | FAT32 write-back: free a truncated or replaced chain once its unlinking entry is durable | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `FS_EXT4_RING3` | ext4 volumes, read-only, parsed and served in ring 3 (EXT4D.ELF) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ | ○ |
+| `FS_SUBDIR_CAPS` | A task mints a Cap&lt;Dir&gt; for a subdirectory it holds and lends it to a child | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● |
+| `FS_WRITEBACK` | FAT32 write-back block cache (writes queue in RAM; fsync/sync make them durable) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `SHARED_TMP` | The rows that need scratch share /tmp instead of each holding a private directory | ○ | ○ | ○ | ○ | ● | ○ | ● | ○ | ○ | ○ | ○ | ○ |
 
 ## crates/net/stack/Kconfig.net
 
 ### Network
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `FIREWALL_INBOUND_DROP` | Firewall: drop inbound packets no rule accepts | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ | ○ |
-| `NET` | TCP/IP stack: bring-up, the net-poll task and the network clients | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `NET_IP_FORWARD` | Forward IPv4 packets between interfaces | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ | ○ |
-| `NET_NAT` | NAPT: masquerade forwarded traffic behind the uplink | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ | ○ |
-| `NET_NIC_QUEUES` | Ring-3 packet rings on a NIC queue (Cap&lt;NicQueue&gt;, QUEUE_NICQ_\*) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `NET_RX_IRQ` | NIC RX interrupt instead of timer polling | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `NET_TX_BATCH_SELFCHECK` | Boot self-check of virtio-net TX doorbell batching | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `NET_VIRTIO_EVENT_IDX` | virtio-net: negotiate VIRTIO_F_EVENT_IDX on modern transports | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `TCP_DELACK_PASS_FLUSH` | Flush held ACKs at the end of each network poll pass | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `TCP_ECN` | TCP Explicit Congestion Notification (RFC 3168) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `TCP_SYNCOOKIES` | TCP SYN cookies under a SYN flood (RFC 4987) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `TCP_TIMESTAMPS` | TCP timestamps (RFC 7323): RTT measurement and PAWS | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `FIREWALL_INBOUND_DROP` | Firewall: drop inbound packets no rule accepts | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ | ○ | ○ |
+| `NET` | TCP/IP stack: bring-up, the net-poll task and the network clients | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `NET_IP_FORWARD` | Forward IPv4 packets between interfaces | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ | ○ | ○ |
+| `NET_NAT` | NAPT: masquerade forwarded traffic behind the uplink | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ | ○ | ○ |
+| `NET_NIC_QUEUES` | Ring-3 packet rings on a NIC queue (Cap&lt;NicQueue&gt;, QUEUE_NICQ_\*) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `NET_RX_IRQ` | NIC RX interrupt instead of timer polling | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `NET_TX_BATCH_SELFCHECK` | Boot self-check of virtio-net TX doorbell batching | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `NET_UDP_ZERO_CSUM_V4` | Accept IPv4 UDP datagrams whose checksum field is zero | ● | ● | ● | ● | ● | ● | ● | ○ | ● | ● | ● | ● |
+| `NET_VIRTIO_EVENT_IDX` | virtio-net: negotiate VIRTIO_F_EVENT_IDX on modern transports | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `TCP_DELACK_PASS_FLUSH` | Flush held ACKs at the end of each network poll pass | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `TCP_ECN` | TCP Explicit Congestion Notification (RFC 3168) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `TCP_SYNCOOKIES` | TCP SYN cookies under a SYN flood (RFC 4987) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `TCP_TIMESTAMPS` | TCP timestamps (RFC 7323): RTT measurement and PAWS | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 
 ## kernel/src/boot/Kconfig.entropy
 
 ### Entropy and TPM
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `DRV_VIRTIO_RNG_PLACEMENT_KERNEL` | kernel | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `DRV_VIRTIO_RNG_PLACEMENT_RING3` | ring3 | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `ENTROPY_CPU_SOURCE_CREDIT` | credit: mix and credit (trust the CPU) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `ENTROPY_CPU_SOURCE_MIX` | mix-only: mix, never credit | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `ENTROPY_CPU_SOURCE_OFF` | off: never read the CPU's entropy instruction | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `ENTROPY_DT_SEED_CREDIT` | Mix and credit the boot loader's seed | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `ENTROPY_DT_SEED_MIX` | Mix without credit | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `ENTROPY_DT_SEED_OFF` | Wipe without mixing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `ENTROPY_EFI_SEED_CREDIT` | Mix and credit the loader's seed | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `ENTROPY_EFI_SEED_MIX` | Mix without credit | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `ENTROPY_EFI_SEED_OFF` | Wipe without mixing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `ENTROPY_JITTER_ASSESSED` | Board has an SP 800-90B assessment for execution-time jitter | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `ENTROPY_JITTER_SOURCE_CREDIT` | Mix and credit healthy batches | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `ENTROPY_JITTER_SOURCE_MIX` | Mix without credit | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `ENTROPY_JITTER_SOURCE_OFF` | Skip jitter sampling | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `ENTROPY_RING3_FEED_CREDIT` | credit: counted in full (trust the ring-3 driver as the kernel's) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `ENTROPY_RING3_FEED_MIX` | mix-only: mixed, never credited | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `ENTROPY_SEED_SOURCE_CREDIT` | credit: a provisioned seed may seed the pool after durable rotation | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `ENTROPY_SEED_SOURCE_MIX` | mix-only: mix the persisted seed, never credit | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `ENTROPY_SEED_SOURCE_OFF` | off: leave the seed sector untouched | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `ENTROPY_TPM_SOURCE_CREDIT` | credit: mix and credit (trust the TPM) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ○ |
-| `ENTROPY_TPM_SOURCE_MIX` | mix-only: mix, never credit | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `ENTROPY_TPM_SOURCE_OFF` | off: never ask the TPM for random bytes | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `ENTROPY_UNSEEDED_FAIL_CLOSED` | Require seeded entropy for networking at boot and Linux processes | ○ | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `TPM` | TPM 2.0 (entropy, measured boot, OTA rollback floor) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ○ |
-| `TPM_CREATE_UNDELETABLE` | Create the undeletable TPM indexes in the platform hierarchy (development) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice | CPU entropy instruction as a pool seed source | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT |
-| choice `DRV_VIRTIO_RNG_PLACEMENT` | virtio entropy device (virtio-rng): placement | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL |
-| choice | Device-tree rng-seed as a pool seed source | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT |
-| choice | EFI random-seed table as a pool seed source | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| choice `ENTROPY_JITTER_SOURCE` | Execution-time jitter at early boot | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX |
-| choice `ENTROPY_RING3_FEED` | Entropy fed by a ring-3 driver: credit | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX |
-| choice `ENTROPY_SEED_SOURCE` | Persisted entropy seed at boot | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT |
-| choice | TPM random bytes as a pool seed source | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ○ | ● CREDIT | ○ | ● CREDIT | ● CREDIT | ● CREDIT | ○ |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `DRV_VIRTIO_RNG_PLACEMENT_KERNEL` | kernel | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `DRV_VIRTIO_RNG_PLACEMENT_RING3` | ring3 | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ENTROPY_CPU_SOURCE_CREDIT` | credit: mix and credit (trust the CPU) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `ENTROPY_CPU_SOURCE_MIX` | mix-only: mix, never credit | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ENTROPY_CPU_SOURCE_OFF` | off: never read the CPU's entropy instruction | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ENTROPY_DT_SEED_CREDIT` | Mix and credit the boot loader's seed | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `ENTROPY_DT_SEED_MIX` | Mix without credit | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ENTROPY_DT_SEED_OFF` | Wipe without mixing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ENTROPY_EFI_SEED_CREDIT` | Mix and credit the loader's seed | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ENTROPY_EFI_SEED_MIX` | Mix without credit | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ENTROPY_EFI_SEED_OFF` | Wipe without mixing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ENTROPY_JITTER_ASSESSED` | Board has an SP 800-90B assessment for execution-time jitter | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ENTROPY_JITTER_SOURCE_CREDIT` | Mix and credit healthy batches | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ENTROPY_JITTER_SOURCE_MIX` | Mix without credit | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `ENTROPY_JITTER_SOURCE_OFF` | Skip jitter sampling | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ENTROPY_RING3_FEED_CREDIT` | credit: counted in full (trust the ring-3 driver as the kernel's) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ENTROPY_RING3_FEED_MIX` | mix-only: mixed, never credited | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `ENTROPY_SEED_SOURCE_CREDIT` | credit: a provisioned seed may seed the pool after durable rotation | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `ENTROPY_SEED_SOURCE_MIX` | mix-only: mix the persisted seed, never credit | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ENTROPY_SEED_SOURCE_OFF` | off: leave the seed sector untouched | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ENTROPY_TPM_SOURCE_CREDIT` | credit: mix and credit (trust the TPM) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ○ |
+| `ENTROPY_TPM_SOURCE_MIX` | mix-only: mix, never credit | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ENTROPY_TPM_SOURCE_OFF` | off: never ask the TPM for random bytes | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ENTROPY_UNSEEDED_FAIL_CLOSED` | Require seeded entropy for boot networking and Linux processes (default on for robot and static separation) | ○ | ● | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `TPM` | TPM 2.0 (entropy, measured boot, OTA rollback floor) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ○ |
+| choice | CPU entropy instruction as a pool seed source | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT |
+| choice `DRV_VIRTIO_RNG_PLACEMENT` | virtio entropy device (virtio-rng): placement | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL |
+| choice | Device-tree rng-seed as a pool seed source | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT |
+| choice | EFI firmware seed as a pool seed source | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice `ENTROPY_JITTER_SOURCE` | Execution-time jitter at early boot | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX |
+| choice `ENTROPY_RING3_FEED` | Entropy fed by a ring-3 driver: credit | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX |
+| choice `ENTROPY_SEED_SOURCE` | Persisted entropy seed at boot | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT |
+| choice | TPM random bytes as a pool seed source | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ○ | ● CREDIT | ○ | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ○ |
 
 ## kernel/src/boot/Kconfig.keystore
 
 ### Keystore
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `KEYSTORE_TPM_CHAIN` | A measured boot chain covers the kernel in PCR 4 | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `KEYSTORE_TPM_NV` | Keystore: a secret in a TPM NV index as a root (backend tpm_nv) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ○ |
-| `KEYSTORE_TPM_NV_AUTHORIZE` | Require a signed kernel release approval for the TPM root | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ○ |
-| `KEYSTORE_TPM_NV_VACUOUS_REFUSE` | Refuse a TPM root without an external firmware measurement | ○ | ○ | ● | ● | ○ | ● | ○ | ● | ● | ● | ○ |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `KEYSTORE_TPM_CHAIN` | A measured boot chain covers the kernel in PCR 4 | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `KEYSTORE_TPM_NV` | Keystore: a secret in a TPM NV index as a root (backend tpm_nv) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ○ |
+| `KEYSTORE_TPM_NV_AUTHORIZE` | Require a signed kernel release approval for the TPM root | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ○ |
+| `KEYSTORE_TPM_NV_VACUOUS_REFUSE` | Refuse a TPM root without an external firmware measurement | ○ | ○ | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ○ |
 
 ## kernel/src/boot/Kconfig.livepatch
 
 ### Live update
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `LIVEPATCH` | Signed kernel livepatch of non-sleeping functions | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `LIVEPATCH_FP` | Live-update frame pointers (-C force-frame-pointers=yes) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `LIVEPATCH` | Signed kernel livepatch of non-sleeping functions | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `LIVEPATCH_FP` | Live-update frame pointers (-C force-frame-pointers=yes) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 
 ## kernel/src/boot/Kconfig.secure-boot
 
 ### Secure boot
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `LINK_PROVISIONING_ENFORCED` | Companion link provisioning: no boot without a link key | — | ● | — | — | — | — | — | — | — | — | — |
-| `SECURE_BOOT_ENFORCED` | Enforce Ed25519 signature verification at boot | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ○ |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `LINK_PROVISIONING_ENFORCED` | Companion link provisioning: no boot without a link key | — | ● | — | — | — | — | — | — | — | — | — | — |
+| `SECURE_BOOT_ENFORCED` | Enforce Ed25519 signature verification at boot | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ○ |
 
 ## kernel/src/tasks/Kconfig.ntp
 
 ### Network services
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `NTP_CLIENT` | SNTP client task: keep the wall clock steered from a time server | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `NTP_CLIENT` | SNTP client task: keep the wall clock steered from a time server | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 
 ## kernel/src/tasks/Kconfig.tasks
 
 ### Kernel tasks
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `AUTORUN` | autorun: load and become CONFIG.INI's 'autorun' image at boot | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `HUNG_ACTION_NONE` | None (warning and record only) | ● | ○ | ○ | ● | ● | ● | ● | ○ | ● | ○ | ● |
-| `HUNG_ACTION_RESTART` | Restart the server (stop the task a hung caller waits on) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ○ | ● | ○ |
-| `HUNG_ACTION_SAFE_STOP` | Safe stop (latch the e-stop: actuators to their safe state) | ○ | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `HUNG_DETECT` | Hung task and stuck CPU detector (a step of the sys-wdt pass) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `KILL_SWITCH` | Physical kill switch: a GPIO line whose press latches the e-stop | — | ● | ○ | — | — | — | — | — | — | — | — |
-| choice | Hung task / stuck CPU: action after the report | ● NONE | ● SAFE_STOP | ● SAFE_STOP | ● NONE | ● NONE | ● NONE | ● NONE | ● RESTART | ● NONE | ● RESTART | ● NONE |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `AUTORUN` | autorun: load and become CONFIG.INI's 'autorun' image at boot | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `DRIVER_RESTART_PER_BOOT` | Driver registry: limit restarts per boot | ○ | ● | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `HUNG_ACTION_NONE` | None (warning and record only) | ● | ○ | ○ | ○ | ● | ● | ● | ○ | ● | ○ | ● | ● |
+| `HUNG_ACTION_RESTART` | Restart the server (stop the task a hung caller waits on) | ○ | ○ | ○ | ● | ○ | ○ | ○ | ● | ○ | ● | ○ | ○ |
+| `HUNG_ACTION_SAFE_STOP` | Safe stop (latch the e-stop: actuators to their safe state) | ○ | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `HUNG_DETECT` | Hung task and stuck CPU detector (a step of the sys-wdt pass) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `KILL_SWITCH` | Physical kill switch: a GPIO line whose press latches the e-stop | — | ● | ○ | — | — | — | — | — | — | — | — | — |
+| `MANAGER_LOST_RESET` | Reset the machine | ● | ○ | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ○ |
+| `MANAGER_LOST_SAFE_MODE` | Enter safe mode and stay up | ○ | ● | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● |
+| choice | Hung task / stuck CPU: action after the report | ● NONE | ● SAFE_STOP | ● SAFE_STOP | ● RESTART | ● NONE | ● NONE | ● NONE | ● RESTART | ● NONE | ● RESTART | ● NONE | ● NONE |
+| choice | When the component manager stays down | ● RESET | ● SAFE_MODE | ● SAFE_MODE | ● SAFE_MODE | ● RESET | ● RESET | ● RESET | ● RESET | ● RESET | ● RESET | ● RESET | ● SAFE_MODE |
 
 ## kernel/src/trap/Kconfig.panic
 
 ### Panic and crash dump
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `CRASHDUMP` | Crash dump: a minidump of every ring-3 task a fault kills | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `CRASHDUMP_CORE_KTEST` | In ktest kernels | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `CRASHDUMP_CORE_N` | Off | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `CRASHDUMP_CORE_Y` | In every development kernel | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `PANIC_POLICY_CONTAIN` | Contain (park the culprit task; the control loop keeps running) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `PANIC_POLICY_RESET` | Reset (every panic: safe state, then halt or reboot) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `PANIC_QUIESCE` | Panic: stop the other CPUs and own the console before the report | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| choice | Core file of a ring-3 task a fault kills | ● N | ● N | ● N | ● N | ○ | ● N | ○ | ● N | ● N | ● N | ● N |
-| choice | Panic policy | ● RESET | ● RESET | ● RESET | ● RESET | ● RESET | ● RESET | ● RESET | ● RESET | ● RESET | ● RESET | ● RESET |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `CRASHDUMP` | Crash dump: a minidump of every ring-3 task a fault kills | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● |
+| `CRASHDUMP_CORE_KTEST` | In ktest kernels | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `CRASHDUMP_CORE_N` | Off | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● |
+| `CRASHDUMP_CORE_Y` | In every development kernel | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `PANIC_POLICY_CONTAIN` | Contain (park the culprit task; the control loop keeps running) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `PANIC_POLICY_RESET` | Reset (every panic: safe state, then halt or reboot) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `PANIC_QUIESCE` | Panic: stop the other CPUs and own the console before the report | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| choice | Core file of a ring-3 task a fault kills | ● N | ● N | ● N | ● N | ○ | ● N | ○ | ● N | ● N | ● N | ● N | ● N |
+| choice | Panic policy | ● RESET | ● RESET | ● RESET | ● RESET | ● RESET | ● RESET | ● RESET | ● RESET | ● RESET | ● RESET | ● RESET | ● RESET |
 
 ## third_party/ports/Kconfig
 
 ### Ported programs
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `USERSPACE_FD` | FD.ELF: fd 10.5.2 (third_party/ports/fd-find) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ● | ● | ○ |
-| `USERSPACE_KIBI` | KIBI.ELF: kibi 0.3.3 (third_party/ports/kibi) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ● | ● | ○ |
-| `USERSPACE_RG` | RG.ELF: ripgrep 15.2.0 (third_party/ports/ripgrep) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ● | ● | ○ |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `USERSPACE_FD` | FD.ELF: fd 10.5.2 (third_party/ports/fd-find) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ● | ● | ○ | ○ |
+| `USERSPACE_KIBI` | KIBI.ELF: kibi 0.3.3 (third_party/ports/kibi) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ● | ● | ○ | ○ |
+| `USERSPACE_RG` | RG.ELF: ripgrep 15.2.0 (third_party/ports/ripgrep) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ● | ● | ○ | ○ |
 
 ## userspace/services/audiod/Kconfig.audio
 
 ### Audio
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `AUDIOD` | Audio server (AUDIOD.ELF): mixes the clients' streams into the one device stream | ● | ○ | ○ | ● | ○ | ● | ○ | ● | ● | ● | ○ |
-| `AUDIO_CAPTURE` | Audio server: capture streams (the microphone) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `AUDIOD` | Audio server (AUDIOD.ELF): mixes the clients' streams into the one device stream | ● | ○ | ○ | ○ | ○ | ● | ○ | ○ | ● | ○ | ○ | ○ |
+| `AUDIO_CAPTURE` | Audio server: capture streams (the microphone) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● |
 
 ## userspace/services/audref/Kconfig.audit
 
 ### Security auditors
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `AUDIT` | Auditor contract: rows with the auditor role read the sealed security log | ○ | ○ | ● | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `AUDIT` | Auditor contract: rows with the auditor role read the sealed security log | ○ | ○ | ● | ● | ○ | ○ | ○ | ○ | ● | ● | ○ | ○ |
 
 ## userspace/services/compositor/Kconfig.display
 
 ### Display and input
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `COMPOSITOR` | Compositor (COMPSRV.ELF): the sole holder of the Display interface, the trusted path's banner | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `DRV_DISPLAY_HDMI` | HDMI framebuffer (VF2 DC8200 + HDMI TX) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `DRV_DISPLAY_RAMFB` | QEMU ramfb framebuffer | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ | ○ | ○ | ○ |
-| `FB_CONSOLE` | Framebuffer text console (mirrors the UART console) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `FB_GENERIC` | Generic framebuffer (virtio-gpu, ramfb, Limine, device-tree simple-framebuffer) | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ | ○ | ○ | ○ |
-| `FB_PANIC_SCREEN` | Framebuffer panic screen | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `INPUTD` | Input server (INPUTD.ELF): the focus is a warrant, the Secure Attention Key is a trusted path | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `COMPOSITOR` | Compositor (COMPSRV.ELF): the sole holder of the Display interface, the trusted path's banner | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `DRV_DISPLAY_HDMI` | HDMI framebuffer (VF2 DC8200 + HDMI TX) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `DRV_DISPLAY_RAMFB` | QEMU ramfb framebuffer | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ | ○ | ○ | ○ | ○ |
+| `FB_CONSOLE` | Framebuffer text console (mirrors the UART console) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `FB_GENERIC` | Generic framebuffer (virtio-gpu, ramfb, Limine, device-tree simple-framebuffer) | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ | ○ | ○ | ○ | ○ |
+| `FB_PANIC_SCREEN` | Framebuffer panic screen | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `INPUTD` | Input server (INPUTD.ELF): the focus is a warrant, the Secure Attention Key is a trusted path | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 
 ## userspace/services/mcpd/Kconfig.mcp
 
 ### Network services
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `MCP_BRIDGE` | MCP bridge (MCPD.ELF): the endpoints a row can call as Model Context Protocol tools | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `MCP_OPERATOR_WARRANT_CONSOLE` | MCP bridge: print the operator's warrant on the console at boot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `MCP_BRIDGE` | MCP bridge (MCPD.ELF): the endpoints a row can call as Model Context Protocol tools | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `MCP_OPERATOR_WARRANT_CONSOLE` | MCP bridge: print the operator's warrant on the console at boot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+
+## userspace/services/ntpd/Kconfig.ntpd
+
+### Network services
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `NTPD` | NTP daemon (NTPD.ELF): several servers, RFC 5905 selection, steering the wall clock | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 
 ## userspace/services/ptpd/Kconfig.ptpd
 
 ### Network services
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `PTPD` | PTP daemon (PTPD.ELF): IEEE 1588 slave over UDP or Ethernet steering the wall clock | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `PTPD` | PTP daemon (PTPD.ELF): IEEE 1588 slave over UDP or Ethernet steering the wall clock | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 
 ## userspace/services/rpcsrv/Kconfig.rpc
 
 ### RPC
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `RPC_COOKIE` | Answer Hellos with a cookie under load, not a key agreement | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `RPC_HELLO_MAC1` | Check the mac of every Hello and HelloAck before any key agreement | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `RPC_QUIC` | Carry the RPC link over QUIC (through the rpcquic relay) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `RPC_COOKIE` | Answer Hellos with a cookie under load, not a key agreement | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● |
+| `RPC_HELLO_MAC1` | Check the mac of every Hello and HelloAck before any key agreement | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● |
+| `RPC_QUIC` | Carry the RPC link over QUIC (through the rpcquic relay) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ |
 
 ## userspace/services/sshd/Kconfig.sshd
 
 ### Network services
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `SSHD` | SSH server (SSHD.ELF): remote commands over SSH-2, public-key login only | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `SSHD_COREUTIL_EXEC` | SSH server: a login may run COREUTIL.ELF (cp mv rm mkdir ...) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `SSHD_LOG_RETRY` | SSH server: try the decision log again at the next connection after a failed write | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `SSHD_REQUIRE_STRICT_KEX` | SSH server: refuse a client that does not offer strict key exchange | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `SSHD_SEALED_REFUSALS` | SSH server: key exchange and session refusals go to the kernel's sealed log | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `SSHD_USER_SESSION` | SSH server: a command runs as the user who logged in (a session of that user's Domain) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `SSHD` | SSH server (SSHD.ELF): remote commands over SSH-2, public-key login only | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SSHD_COREUTIL_EXEC` | SSH server: a login may run COREUTIL.ELF (cp mv rm mkdir ...) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SSHD_LOG_RETRY` | SSH server: try the decision log again at the next connection after a failed write | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SSHD_REQUIRE_STRICT_KEX` | SSH server: refuse a client that does not offer strict key exchange | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SSHD_SEALED_REFUSALS` | SSH server: key exchange and session refusals go to the kernel's sealed log | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SSHD_USER_SESSION` | SSH server: a command runs as the user who logged in (a session of that user's Domain) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 
 ## userspace/services/zenohd/Kconfig.zenoh
 
 ### Network services
 
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `ZENOH_GW` | Zenoh gateway (ZENOHD.ELF): the decision records as topics, the Decisions ops as queryables | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `ZENOH_GW` | Zenoh gateway (ZENOHD.ELF): the decision records as topics, the Decisions ops as queryables | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |

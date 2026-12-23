@@ -8,6 +8,9 @@ use crate::parser::Binding;
 use crate::placement::Host;
 use crate::types::{Envelope, FwProto, MaybeStr, PolicyScope, PrincipalKind, RestartPolicy, Topology};
 
+mod capdl;
+pub use capdl::{emit_capdl, emit_grant_schema, CapdlError};
+
 /// The `format` the emitter writes: the one the parser reads
 /// ([`crate::parser::CAPS_FORMAT_MAX`]), so every key it may write is legal.
 pub const EMIT_FORMAT: u8 = crate::parser::CAPS_FORMAT_MAX;
@@ -90,18 +93,10 @@ pub fn emit_sched<W: Write>(topo: &Topology<'_>, out: &mut W) -> Result<(), Emit
     Ok(())
 }
 
-fn perm_letters(p: azos_abi::cap::CapPerms) -> ([u8; 6], usize) {
-    use azos_abi::cap::CapPerms;
-    let mut b = [0u8; 6];
+fn perm_letters(p: azos_abi::cap::CapPerms) -> ([u8; 8], usize) {
+    let mut b = [0u8; 8];
     let mut n = 0;
-    for (bit, ch) in [
-        (CapPerms::READ, b'r'),
-        (CapPerms::WRITE, b'w'),
-        (CapPerms::EXEC, b'x'),
-        (CapPerms::DUP, b'd'),
-        (CapPerms::TRANSFER, b't'),
-        (CapPerms::MAP, b'm'),
-    ] {
+    for &(ch, bit) in crate::parser::perm_letters() {
         if p.contains(bit) {
             b[n] = ch;
             n += 1;
@@ -142,14 +137,26 @@ fn emit_closure<W: Write>(topo: &Topology<'_>, t: &crate::types::TaskSpec<'_>, o
     Ok(())
 }
 
-/// Write `CAPS.TOML`: `format` and `format_minor`, the [`Binding`] keys `binding` carries
-/// (`device`, `counter`, `sched_sha256`; its `format` and `minor` are ignored), one
+/// What the tool that writes a signed set says when nobody could release the emergency stop under it. `robot`: Kconfig `USE_ROBOT`.
+pub fn release_key_warning(topo: &Topology<'_>, robot: bool) -> Option<&'static str> {
+    // **Canary** `topology-no-release-key-canary`: the set is written without a word.
+    if !robot || topo.has_operator_pubkey() || cfg!(feature = "topology-no-release-key-canary") {
+        return None;
+    }
+    Some("WARNING: robot topology without [operator]: a latched emergency stop can never be released; add the section \
+          (pubkey = \"<64 hex>\") and sign the file again")
+}
+
+/// Write `CAPS.TOML`: `format = "major.minor"`, the [`Binding`] keys `binding` carries
+/// (`dtb`, `device`, `counter`, `floor_now`, `sched_sha256`; its `format` and `minor` are ignored), one
 /// `[task.NAME]` per row in order (its grants in order), then
-/// `[pipeline.NAME]`, `[device.NAME]`, `[signer.NAME]`, `[peer.NAME]`, `[policy.NAME]`, `[livepatch.NAME]`, `[degrade.NAME]`, `[swap.NAME]`, `[login.NAME]`, `[volume.NAME]`, `[guest.NAME]`, `[route.NAME]`, `[firewall.NAME]`, `[clock]`, the format-8 rows (`[tsn.NAME]`, `[fieldbus.NAME]`, `[audio.NAME]`, `[display.NAME]`, `[user.NAME]`, `[key.NAME]`, `[mission]`, `[boot_chain.NAME]`, `[island.NAME]`, `[activity.NAME]`, `[numa.NAME]`, `[envelope.NAME]`, `[rtc]`, `[nic.NAME]`, `[model.NAME]`, `[usb.NAME]`) and `[operator]` when declared.
+/// `[pipeline.NAME]`, `[device.NAME]`, `[signer.NAME]`, `[peer.NAME]`, `[policy.NAME]`, `[livepatch.NAME]`, `[degrade.NAME]`, `[swap.NAME]`, `[login.NAME]`, `[volume.NAME]`, `[guest.NAME]`, `[route.NAME]`, `[firewall.NAME]`, `[clock]`, the format-8 rows (`[tsn.NAME]`, `[fieldbus.NAME]`, `[audio.NAME]`, `[display.NAME]`, `[user.NAME]`, `[key.NAME]`, `[mission]`, `[boot_chain.NAME]`, `[island.NAME]`, `[activity.NAME]`, `[numa.NAME]`, `[envelope.NAME]`, `[rtc]`, `[nic.NAME]`, `[model.NAME]`, `[usb.NAME]`, `[device_allow.NAME]`, `[irq_thread.CLASS]`) and `[operator]` when declared.
 pub fn emit_caps<W: Write>(topo: &Topology<'_>, binding: &Binding, out: &mut W) -> Result<(), EmitError> {
     writeln!(out, "# CAPS.TOML, the capability rows of the topology.")?;
-    writeln!(out, "format = {}", EMIT_FORMAT)?;
-    writeln!(out, "format_minor = {}", crate::parser::CAPS_FORMAT_MINOR)?;
+    writeln!(out, "format = \"{}.{}\"", EMIT_FORMAT, crate::parser::CAPS_FORMAT_MINOR)?;
+    if let Some(dtb) = binding.dtb {
+        writeln!(out, "dtb = {}", dtb.word())?;
+    }
     if let Some(d) = binding.device {
         write!(out, "device = \"")?;
         for b in d {
@@ -159,6 +166,9 @@ pub fn emit_caps<W: Write>(topo: &Topology<'_>, binding: &Binding, out: &mut W) 
     }
     if let Some(c) = binding.counter {
         writeln!(out, "counter = {}", c)?;
+    }
+    if binding.floor_now {
+        writeln!(out, "floor_now = true")?;
     }
     if let Some(h) = binding.sched_sha256 {
         write!(out, "sched_sha256 = \"")?;
@@ -173,7 +183,7 @@ pub fn emit_caps<W: Write>(topo: &Topology<'_>, binding: &Binding, out: &mut W) 
         writeln!(out, "class = \"{}\"", quoted(&t.class_name)?)?;
         writeln!(out, "priority = {}", t.priority)?;
         let p = t.profile;
-        if p.period_us != 0 { writeln!(out, "period_us = {}", p.period_us)?; }
+        if p.period_us != 0 && t.periodic.is_none() { writeln!(out, "period_us = {}", p.period_us)?; }
         if p.runtime_us != 0 { writeln!(out, "runtime_us = {}", p.runtime_us)?; }
         if p.deadline_us != 0 { writeln!(out, "deadline_us = {}", p.deadline_us)?; }
         if p.cpu_mask != 0 { writeln!(out, "cpu_mask = {}", p.cpu_mask)?; }
@@ -191,7 +201,6 @@ pub fn emit_caps<W: Write>(topo: &Topology<'_>, binding: &Binding, out: &mut W) 
         if t.place.host != Host::Ring3 { writeln!(out, "place = \"{}\"", t.place.host.as_str())?; }
         if t.place.stateless { writeln!(out, "stateless = true")?; }
         if t.place.call_budget_us != 0 { writeln!(out, "call_budget_us = {}", t.place.call_budget_us)?; }
-        if t.place.donate_budget_us != 0 { writeln!(out, "donate_budget_us = {}", t.place.donate_budget_us)?; }
         if t.shadow { writeln!(out, "shadow = true")?; }
         if t.isolated { writeln!(out, "isolated = true")?; }
         if t.kmem_kib != 0 { writeln!(out, "kmem_kib = {}", t.kmem_kib)?; }
@@ -199,9 +208,31 @@ pub fn emit_caps<W: Write>(topo: &Topology<'_>, binding: &Binding, out: &mut W) 
         if t.security_boundary { writeln!(out, "security_boundary = true")?; }
         if t.partition_id != 0 { writeln!(out, "partition_id = {}", t.partition_id)?; }
         if t.time_protection { writeln!(out, "time_protection = true")?; }
+        if t.trust_class != 0 { writeln!(out, "trust_class = {}", t.trust_class)?; }
+        if t.cpu_weight != 0 { writeln!(out, "cpu_weight = {}", t.cpu_weight)?; }
+        if t.cpu_max_us != 0 { writeln!(out, "cpu_max_us = {}\ncpu_period_us = {}", t.cpu_max_us, t.cpu_period_us)?; }
         if t.mem_pages_max != 0 { writeln!(out, "mem_pages_max = {}", t.mem_pages_max)?; }
         if t.auditor { writeln!(out, "auditor = true")?; }
+        if t.safe { writeln!(out, "safe = true")?; }
+        if !t.image.is_empty() { writeln!(out, "image = \"{}\"", quoted(&t.image)?)?; }
+        if t.install != crate::types::InstallMode::Required { writeln!(out, "install = \"{}\"", t.install.as_str())?; }
+        if let Some(f) = t.filled_by {
+            write!(out, "filled_by = {{")?;
+            let mut sep = " ";
+            if !f.signer.is_empty() {
+                write!(out, "{sep}signer = \"{}\"", quoted(&f.signer)?)?;
+                sep = ", ";
+            }
+            if let Some(d) = f.image_sha256 {
+                write!(out, "{sep}image_sha256 = \"")?;
+                write_hex(out, &d)?;
+                write!(out, "\"")?;
+            }
+            writeln!(out, " }}")?;
+        }
+        if t.required { writeln!(out, "required = true")?; }
         if t.export_decisions { writeln!(out, "export_decisions = true")?; }
+        if t.nodump { writeln!(out, "nodump = true")?; }
         let imports = topo.imports_of(t);
         if !imports.is_empty() {
             write!(out, "imports = [")?;
@@ -219,6 +250,11 @@ pub fn emit_caps<W: Write>(topo: &Topology<'_>, binding: &Binding, out: &mut W) 
             writeln!(out, "]")?;
         }
         if t.receives_dir { writeln!(out, "receives_dir = true")?; }
+        if let Some(p) = t.periodic {
+            writeln!(out, "period_us = {}", p.period_us)?;
+            writeln!(out, "stale_after_us = {}", p.stale_after_us)?;
+            writeln!(out, "safe_op = \"{}\"", quoted(&p.safe_op)?)?;
+        }
         emit_closure(topo, t, out)?;
         let exports = topo.exports_of(t);
         if !exports.is_empty() {
@@ -246,6 +282,9 @@ pub fn emit_caps<W: Write>(topo: &Topology<'_>, binding: &Binding, out: &mut W) 
             }
             if c.ops != 0 {
                 write!(out, ", ops = {}", c.ops)?;
+            }
+            if c.actuator {
+                write!(out, ", class = \"actuator\"")?;
             }
             let thaws = topo.wakes().iter().find(|w| {
                 w.kind != crate::types::WakeKind::Timer && w.holder == t.name && w.target == c.target
@@ -347,11 +386,16 @@ pub fn emit_caps<W: Write>(topo: &Topology<'_>, binding: &Binding, out: &mut W) 
     for sw in topo.swaps() {
         writeln!(out)?;
         writeln!(out, "[swap.{}]", section_name(&sw.name)?)?;
-        writeln!(out, "partition = {}", sw.partition)?;
+        if sw.volume.as_bytes().is_empty() {
+            writeln!(out, "partition = {}", sw.partition)?;
+        } else {
+            writeln!(out, "volume = \"{}\"", quoted(&sw.volume)?)?;
+        }
     }
     for l in topo.logins() {
         writeln!(out)?;
         writeln!(out, "[login.{}]", section_name(&l.name)?)?;
+        writeln!(out, "id = {}", l.id)?;
         write!(out, "ssh_key = [")?;
         for (i, k) in l.keys().iter().enumerate() {
             write!(out, "{}\"", if i == 0 { "" } else { ", " })?;
@@ -359,6 +403,12 @@ pub fn emit_caps<W: Write>(topo: &Topology<'_>, binding: &Binding, out: &mut W) 
             write!(out, "\"")?;
         }
         writeln!(out, "]")?;
+    }
+    for e in topo.erased_logins() {
+        writeln!(out)?;
+        writeln!(out, "[login.{}]", section_name(&e.name)?)?;
+        writeln!(out, "id = {}", e.id)?;
+        writeln!(out, "erased = true")?;
     }
     for v in topo.volumes() {
         writeln!(out)?;
@@ -432,6 +482,8 @@ pub fn emit_caps<W: Write>(topo: &Topology<'_>, binding: &Binding, out: &mut W) 
             }
             writeln!(out, "]")?;
         }
+        emit_identities(out, "masters", clock.masters())?;
+        emit_identities(out, "trusted", clock.trusted())?;
     }
     emit_format8(topo, out)?;
     if topo.has_operator_pubkey() {
@@ -504,12 +556,21 @@ pub fn first_difference(a: &Topology<'_>, b: &Topology<'_>) -> Option<&'static s
         if x.security_boundary != y.security_boundary { return Some("task security_boundary"); }
         if x.partition_id != y.partition_id { return Some("task partition_id"); }
         if x.time_protection != y.time_protection { return Some("task time_protection"); }
+        if x.trust_class != y.trust_class { return Some("task trust_class"); }
+        if x.cpu_weight != y.cpu_weight { return Some("task cpu_weight"); }
+        if (x.cpu_max_us, x.cpu_period_us) != (y.cpu_max_us, y.cpu_period_us) { return Some("task cpu_max_us"); }
         if x.mem_pages_max != y.mem_pages_max { return Some("task mem_pages_max"); }
         if x.auditor != y.auditor { return Some("task auditor"); }
+        if x.safe != y.safe { return Some("task safe"); }
+        if x.image != y.image { return Some("task image"); }
+        if x.install != y.install || x.filled_by != y.filled_by { return Some("task install"); }
+        if x.required != y.required { return Some("task required"); }
         if x.export_decisions != y.export_decisions { return Some("task export_decisions"); }
+        if x.nodump != y.nodump { return Some("task nodump"); }
         if topo_imports_differ(a, b, x, y) { return Some("task imports"); }
         if topo_receives_differ(a, b, x, y) { return Some("task receives"); }
         if x.receives_dir != y.receives_dir { return Some("task receives_dir"); }
+        if x.periodic != y.periodic { return Some("task periodic"); }
         if topo_exports_differ(a, b, x, y) { return Some("task exports"); }
         let (cx, cy) = (a.caps_of(x), b.caps_of(y));
         if cx.len() != cy.len() { return Some("task grant count"); }
@@ -519,6 +580,7 @@ pub fn first_difference(a: &Topology<'_>, b: &Topology<'_>) -> Option<&'static s
             if p.target != q.target { return Some("grant target"); }
             if p.transfer != q.transfer { return Some("grant transfer"); }
             if p.ops != q.ops { return Some("grant ops"); }
+            if p.actuator != q.actuator { return Some("grant class"); }
         }
     }
     if a.pipelines().len() != b.pipelines().len() {
@@ -639,7 +701,7 @@ pub fn first_difference(a: &Topology<'_>, b: &Topology<'_>) -> Option<&'static s
         return Some("swap count");
     }
     for (x, y) in a.swaps().iter().zip(b.swaps()) {
-        if x.name != y.name || x.partition != y.partition {
+        if x.name != y.name || x.partition != y.partition || x.volume != y.volume {
             return Some("swap");
         }
     }
@@ -647,9 +709,13 @@ pub fn first_difference(a: &Topology<'_>, b: &Topology<'_>) -> Option<&'static s
         return Some("login count");
     }
     for (x, y) in a.logins().iter().zip(b.logins()) {
-        if x.name != y.name || x.keys() != y.keys() {
+        if x.name != y.name || x.id != y.id || x.keys() != y.keys() {
             return Some("login");
         }
+    }
+    let (x, y) = (a.erased_logins(), b.erased_logins());
+    if x.len() != y.len() || x.iter().zip(y).any(|(m, n)| m.name != n.name || m.id != n.id) {
+        return Some("erased login");
     }
     if a.volumes().len() != b.volumes().len() {
         return Some("volume count");
@@ -672,6 +738,12 @@ pub fn first_difference(a: &Topology<'_>, b: &Topology<'_>) -> Option<&'static s
     if a.clock().leaps() != b.clock().leaps() {
         return Some("clock leaps");
     }
+    if a.clock().masters() != b.clock().masters() {
+        return Some("clock masters");
+    }
+    if a.clock().trusted() != b.clock().trusted() {
+        return Some("clock trusted");
+    }
     if a.tsns() != b.tsns() { return Some("tsn"); }
     if a.fieldbuses() != b.fieldbuses() { return Some("fieldbus"); }
     if a.audios() != b.audios() { return Some("audio"); }
@@ -679,6 +751,7 @@ pub fn first_difference(a: &Topology<'_>, b: &Topology<'_>) -> Option<&'static s
     if a.users() != b.users() { return Some("user"); }
     if a.keys() != b.keys() { return Some("key"); }
     if a.mission() != b.mission() { return Some("mission"); }
+    if a.pressure_service() != b.pressure_service() { return Some("pressure_service"); }
     if a.geofence() != b.geofence() { return Some("geofence"); }
     if a.boot_chain() != b.boot_chain() { return Some("boot_chain"); }
     if a.islands() != b.islands() { return Some("island"); }
@@ -690,10 +763,27 @@ pub fn first_difference(a: &Topology<'_>, b: &Topology<'_>) -> Option<&'static s
     if a.nics() != b.nics() { return Some("nic"); }
     if a.models() != b.models() { return Some("model"); }
     if a.usb_rules() != b.usb_rules() { return Some("usb"); }
+    if a.device_allows() != b.device_allows() { return Some("device allow"); }
+    if a.irq_threads() != b.irq_threads() { return Some("irq_thread"); }
     if a.operator_pubkey() != b.operator_pubkey() {
         return Some("operator pubkey");
     }
     None
+}
+
+/// `key = ["<16 hex>", ...]`, nothing for an empty list.
+fn emit_identities<W: Write>(out: &mut W, key: &str, ids: &[crate::types::ClockIdentity]) -> Result<(), EmitError> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    write!(out, "{} = [", key)?;
+    for (i, id) in ids.iter().enumerate() {
+        write!(out, "{}\"", if i == 0 { "" } else { ", " })?;
+        write_hex(out, id)?;
+        write!(out, "\"")?;
+    }
+    writeln!(out, "]")?;
+    Ok(())
 }
 
 /// The `Kind8` rows, in the order the parser's table lists them. Each key
@@ -749,6 +839,17 @@ fn emit_format8<W: Write>(topo: &Topology<'_>, out: &mut W) -> Result<(), EmitEr
         writeln!(out, "reserve_mj = {}", m.reserve_mj)?;
         if let Some(t) = &m.task { writeln!(out, "task = \"{}\"", quoted(t)?)?; }
     }
+    if let Some(p) = topo.pressure_service() {
+        writeln!(out)?;
+        writeln!(out, "[pressure_service]")?;
+        writeln!(out, "task = \"{}\"", quoted(&p.task)?)?;
+        writeln!(out, "trim_wait_ms = {}", p.trim_wait_ms)?;
+        write!(out, "terminates = [")?;
+        for (i, n) in p.terminates().iter().enumerate() {
+            write!(out, "{}\"{}\"", if i == 0 { "" } else { ", " }, quoted(n)?)?;
+        }
+        writeln!(out, "]")?;
+    }
     if let Some(g) = topo.geofence() {
         writeln!(out)?;
         writeln!(out, "[geofence]")?;
@@ -796,6 +897,14 @@ fn emit_format8<W: Write>(topo: &Topology<'_>, out: &mut W) -> Result<(), EmitEr
             writeln!(out, "wakes = true")?;
         }
     }
+    for r in topo.irq_threads() {
+        writeln!(out)?;
+        writeln!(out, "[irq_thread.{}]", r.class.as_str())?;
+        writeln!(out, "cpu = {}", r.cpu)?;
+        writeln!(out, "priority = {}", r.priority)?;
+        writeln!(out, "runtime_us = {}", r.runtime_us)?;
+        writeln!(out, "period_us = {}", r.period_us)?;
+    }
     for r in topo.numa_nodes() {
         writeln!(out)?;
         writeln!(out, "[numa.{}]", section_name(&r.name)?)?;
@@ -840,6 +949,17 @@ fn emit_format8<W: Write>(topo: &Topology<'_>, out: &mut W) -> Result<(), EmitEr
         if let Some(c) = r.class { writeln!(out, "class = {}", c)?; }
         if let Some(n) = r.port { writeln!(out, "port = {}", n)?; }
         writeln!(out, "authorize = \"{}\"", r.authorize.as_str())?;
+    }
+    for r in topo.device_allows() {
+        writeln!(out)?;
+        writeln!(out, "[device_allow.{}]", section_name(&r.name)?)?;
+        write!(out, "match = \"pci-id:{:04x}:{:04x}@", r.vendor, r.device)?;
+        for (i, (d, f)) in r.route().iter().enumerate() {
+            write!(out, "{}{:02x}.{:x}", if i == 0 { "" } else { "/" }, d, f)?;
+        }
+        writeln!(out, "\"")?;
+        writeln!(out, "reason = \"{}\"", quoted(&r.reason)?)?;
+        writeln!(out, "mode = \"passthrough\"")?;
     }
     Ok(())
 }

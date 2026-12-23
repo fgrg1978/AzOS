@@ -15,14 +15,11 @@
 # and the boot refuses the guests when the row is short. The built-in
 # topology declares no guest, so its row carries only VMMD.ELF's own frames;
 # the signed CAPS.TOML that declares a guest writes the row. A MemObj holds
-# MAX_MEMOBJ_PAGES (64) pages and the guests may take half of MAX_MEMOBJS
+# MM_MEMOBJ_MAX_PAGES pages and the guests may take half of MAX_MEMOBJS
 # (config/limits/Kconfig.limits), so the rows' mem_mib add up to at most
-# MAX_MEMOBJS / 2 * 256 KiB on a 4 KiB granule (2 MiB at the default 16
-# objects) and the boot refuses rows above it. The qemu-*-hv defconfigs set
-# MAX_MEMOBJS to its maximum, 256: 32 MiB of guest RAM at a 4 KiB granule
-# (at 876 B of static RAM per slot, 219 KiB for the table). A guest that
-# needs more than the table can describe needs a memory object that holds
-# more pages than MAX_MEMOBJ_PAGES allows.
+# that many pages and the boot refuses rows above it. The monitor asks for
+# one object as large as the guest's RAM and halves the size while the
+# kernel refuses it.
 #
 # Nothing below is asked unless VIRT is not none; the integers are always
 # present so the limits crate and the host tests see the same constants.
@@ -34,7 +31,7 @@
 choice
     prompt "Virtualization role (VIRT)"
     default VIRT_STATIC if PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE
-    default VIRT_HOSTED if (PRESET_DESKTOP || PRESET_SERVER) && (ARCH_X86_64 || ARCH_AARCH64)
+    default VIRT_HOSTED if (PRESET_DESKTOP || PRESET_SERVER || PRESET_IA) && (ARCH_X86_64 || ARCH_AARCH64)
     default VIRT_NONE
     help
       The hypervisor role of the image. Anything but `none` builds the
@@ -160,26 +157,33 @@ config HYP_ACCEPT_DMA_HOLE
 
 config HYP_ALLOW_DEGRADED
     bool "Boot a split image whose monitor locks were refused (development only)"
-    depends on HYP_MONITOR
+    depends on HYP_MONITOR && BUILD_TYPE_DEV
     default n
     help
       The boot locks the kernel image, its read-only data and its page tables
       at stage 2 and pins every PE. n: a missing lock, or a PE that cannot be
       pinned, halts the boot. y: the boot names what is missing, tells the
       monitor (`probe` then reports it, the ring holds a record) and goes on
-      without those invariants. For bring-up on a core or a board the monitor
+      without those invariants. An image whose lock was refused before it named
+      the secondary entry (a core without FEAT_XNX) runs on the boot core alone:
+      the monitor starts no other. For bring-up on a core or a board the monitor
       cannot lock yet; never for a deployed image.
 
 config PT_POOL_PAGES
     int "Most pages of kernel-half page tables the pool can hold" if HYP_MONITOR || PT_PROTECTION
-    range 64 1024
+    range 64 1024 if HYP_MONITOR
+    range 64 8192
+    default 8192 if HWCLASS_SERVER || HWCLASS_DESKTOP
     default 512
     help
       The upper bound of the run the kernel half's tables come from. The boot
       sizes the run itself from the RAM it detects (the direct map's tables),
       the kernel stack window (KERNEL_STACK_SIZE_KB, MAX_TASKS, NR_CPUS) and
-      PT_POOL_MARGIN, and refuses to boot when that is more than this. The
-      bound only sizes the pool's bookkeeping. The monitor (HYP_MONITOR) or
+      PT_POOL_MARGIN, and refuses to boot when that is more than this, with
+      or without a supervisor key. The server class starts at the bound a
+      4 TiB machine with the server ceilings needs and the desktop class at
+      the same bound, because a workstation reaches terabytes of RAM; the monitor's pool stops
+      at 1024. The bound only sizes the pool's bookkeeping (3 bytes a page). The monitor (HYP_MONITOR) or
       the kernel's own write window (PT_PROTECTION) takes every later change
       to a kernel-half table through pt_set (I3). Not read with neither.
 
@@ -234,21 +238,16 @@ config HV_EXAMPLE_GUEST
 
 config HV_EXAMPLE_GUEST_MEM_MIB
     int "RAM of the example guest (MiB)"
-    range 1 32
+    range 1 4096
     default 24
     help
       The example guest's `mem_mib`. An AzOS kernel (qemu-*guest defconfigs)
-      boots in 24 MiB. At most 32: a guest's RAM is MemObjs of
-      MAX_MEMOBJ_PAGES pages and the guests may take half of MAX_MEMOBJS (the
-      qemu-*-hv defconfigs set 256, see above).
+      boots in 24 MiB.
 
       VMMD.ELF maps every MemObj of the RAM into its own address space, one
-      mapping record each, and a task maps as many as it may own
-      (MAX_MEMOBJS / 2): 24 MiB is 96 objects at a 4 KiB page (24 at
-      aarch64's 16 KiB granule), so the qemu-*-hv defconfigs' MAX_MEMOBJS of
-      256 holds it, and so does MM_REGIONS_PER_SPACE (its default under HV
-      covers the objects, the monitor's other mappings and 8 of its own).
-      The build refuses a size that would not fit either
+      mapping record each: one object where MM_MEMOBJ_MAX_PAGES allows the
+      whole RAM. The build refuses a size that needs more objects than
+      MAX_MEMOBJS / 2, or more records than MM_REGIONS_PER_SPACE
       (crates/core/mm/src/memobj.rs). The gate has no row that
       boots the guest yet (tools/gate/ci_check.sh, hv_guest_judge, says why).
       x86_64 has no guest entry (mk/images.mk).

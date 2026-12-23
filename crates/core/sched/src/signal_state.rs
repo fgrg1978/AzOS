@@ -12,7 +12,7 @@
 //! action at return to user mode.
 //!
 //! A slot with a posted signal, or a `rt_sigreturn` to apply, is counted in
-//! [`super::return_work::WORK`]. Trap paths call out of line only when that
+//! [`super::return_work`]. Trap paths call out of line only when that
 //! count is not zero, so a task with nothing pending pays one load and a
 //! branch per return.
 //!
@@ -27,7 +27,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use super::return_work::WORK;
+use super::return_work::{work_added, work_done};
 use super::{idx_for_tid, current_slot, wake_task_by_tid, MAX_TASKS};
 use crate::task::WaitReason;
 
@@ -128,22 +128,24 @@ static POSTED: AtomicU32 = AtomicU32::new(0);
 static DELIVERED: AtomicU32 = AtomicU32::new(0);
 
 /// The slot holds 1 when a deliverable signal (pending and not blocked) is
-/// counted in [`WORK`]. A blocked signal is not counted, so it does not
+/// counted in [`super::return_work`]. A blocked signal is not counted, so it does not
 /// force the slow path until the task unblocks it ([`resync`]).
 static COUNTED: [AtomicU32; MAX_TASKS] = [const { AtomicU32::new(0) }; MAX_TASKS];
 
-/// Match slot `idx` in [`WORK`] to its deliverable set. The set is read
+/// Match slot `idx` in [`super::return_work`] to its deliverable set. The set is read
 /// again after the [`COUNTED`] swap, so two racers leave the count matching
-/// the last state either of them saw.
+/// the last state either of them saw. Counted before [`COUNTED`] says so: a racer that takes it back finds it in the count,
+/// and never lowers it by another task's.
 fn resync(idx: usize) {
     loop {
         let d = PENDING[idx].load(Ordering::Acquire) & !BLOCKED[idx].load(Ordering::Acquire) != 0;
         if d {
-            if COUNTED[idx].swap(1, Ordering::AcqRel) == 0 {
-                WORK.fetch_add(1, Ordering::AcqRel);
+            work_added();
+            if COUNTED[idx].swap(1, Ordering::AcqRel) != 0 {
+                work_done();
             }
         } else if COUNTED[idx].swap(0, Ordering::AcqRel) != 0 {
-            WORK.fetch_sub(1, Ordering::AcqRel);
+            work_done();
         }
         let now = PENDING[idx].load(Ordering::Acquire) & !BLOCKED[idx].load(Ordering::Acquire) != 0;
         if now == d {
@@ -206,7 +208,7 @@ fn detach_slot(idx: usize) {
     PROC_PENDING[idx].store(0, Ordering::Release);
     resync(idx);
     if RESTORE[idx].swap(0, Ordering::AcqRel) != 0 {
-        WORK.fetch_sub(1, Ordering::AcqRel);
+        work_done();
     }
     RESTART_SET[idx].store(0, Ordering::Relaxed);
 }
@@ -311,12 +313,7 @@ fn post_one_between(tid: u32, sig: u32, sender: u32, process: Option<u32>, betwe
         return Posted::Discarded;
     }
     if sig == SIGKILL {
-        // Without the personality no task is Linux (`slot_of` found none).
-        #[cfg(feature = "personality-linux")]
-        let reason = azos_linux_abi::stop::reason_of(SIGKILL as u64);
-        #[cfg(not(feature = "personality-linux"))]
-        let reason = super::StopReason::OPERATOR;
-        return if super::task_stop(tid, true, reason) { Posted::Killed } else { Posted::NotLinux };
+        return if super::task_stop(tid, true, super::StopReason::OPERATOR) { Posted::Killed } else { Posted::NotLinux };
     }
     {
         // Preemption stays off: [`quiesce`] spins until this window closes, and that waiter may be this hart.
@@ -441,7 +438,7 @@ pub fn canary_suspend_shared() {
 }
 
 /// Set the current task's mask. `SIGKILL` and `SIGSTOP` stay unblocked. A
-/// signal this unblocks is counted in [`WORK`] and delivered on this return.
+/// signal this unblocks is counted and delivered on this return.
 pub fn set_current_blocked(mask: u64) {
     if let Some(idx) = current_slot() {
         BLOCKED[idx].store(mask & !UNBLOCKABLE, Ordering::Release);
@@ -552,7 +549,7 @@ pub fn set_current_restore(sp: u64) {
     if let Some(idx) = current_slot() {
         RESTORE_SP[idx].store(sp, Ordering::Relaxed);
         if RESTORE[idx].swap(1, Ordering::AcqRel) == 0 {
-            WORK.fetch_add(1, Ordering::AcqRel);
+            work_added();
         }
     }
 }
@@ -561,7 +558,7 @@ pub fn set_current_restore(sp: u64) {
 pub fn take_current_restore() -> Option<u64> {
     let idx = current_slot()?;
     if RESTORE[idx].swap(0, Ordering::AcqRel) != 0 {
-        WORK.fetch_sub(1, Ordering::AcqRel);
+        work_done();
         return Some(RESTORE_SP[idx].load(Ordering::Relaxed));
     }
     None
@@ -589,35 +586,41 @@ pub fn counts() -> (u32, u32) {
     (POSTED.load(Ordering::Relaxed), DELIVERED.load(Ordering::Relaxed))
 }
 
-/// A non-leader exec moves the leader's signal words from `from` to `to` with
-/// the TID. Process-pending signals and the ignored set move. `to` keeps its
-/// own mask and pending signals, and `from` keeps nothing.
-pub(crate) fn hand_over(from: usize, to: usize) {
+/// What the thread in `from`, which execs, gives the leader in `to`, which runs the new image: its mask, and the signals
+/// sent to it alone. A process-directed one it holds is posted to the process again when it ends ([`detach`]). The
+/// leader's pending signals stay its own; the calls it was in end with the old image.
+pub(crate) fn carry(from: usize, to: usize) {
     if from >= MAX_TASKS || to >= MAX_TASKS {
         return;
     }
-    let (ft, tt) = (TID[from].load(Ordering::Acquire), TID[to].load(Ordering::Acquire));
-    TID[to].store(ft, Ordering::Release);
-    TID[from].store(tt, Ordering::Release);
+    SUSPENDED[to].store(0, Ordering::Release);
+    RESTART_SET[to].store(0, Ordering::Relaxed);
+    SIGNALLED[to].store(0, Ordering::Release);
+    if RESTORE[to].swap(0, Ordering::AcqRel) != 0 {
+        work_done();
+    }
     // Canary `exec-sig-handover-canary` (gate rows `linux: exec-sig
-    // handover canary`): the leader's pending set is dropped, not handed over.
-    let moved = PENDING[from].swap(0, Ordering::AcqRel);
-    let moved_proc = PROC_PENDING[from].swap(0, Ordering::AcqRel);
-    if !cfg!(feature = "exec-sig-handover-canary") {
-        let mut from_senders = *SENDER[from].lock_irqsave();
-        SENDER[from].lock_irqsave().forget(!0);
-        let mut to_senders = SENDER[to].lock_irqsave();
-        PROC_PENDING[to].fetch_or(moved_proc & moved, Ordering::AcqRel);
-        let mut m = moved;
-        while m != 0 {
-            let sig = m.trailing_zeros() + 1;
-            m &= m - 1;
-            if PENDING[to].fetch_or(bit(sig), Ordering::AcqRel) & bit(sig) == 0 {
-                to_senders.record(sig, from_senders.take(sig));
+    // handover canary`): the thread's signals and mask end with it.
+    if cfg!(feature = "exec-sig-handover-canary") {
+        return;
+    }
+    let mut own = PENDING[from].load(Ordering::Acquire) & !PROC_PENDING[from].load(Ordering::Acquire);
+    while own != 0 {
+        let sig = own.trailing_zeros() + 1;
+        own &= own - 1;
+        let sender = {
+            let mut senders = SENDER[from].lock_irqsave();
+            if PENDING[from].fetch_and(!bit(sig), Ordering::AcqRel) & bit(sig) == 0 {
+                continue;
             }
+            senders.take(sig)
+        };
+        let mut kept = SENDER[to].lock_irqsave();
+        if PENDING[to].fetch_or(bit(sig), Ordering::AcqRel) & bit(sig) == 0 {
+            kept.record(sig, sender);
         }
     }
-    IGNORED[to].store(IGNORED[from].load(Ordering::Acquire), Ordering::Release);
+    BLOCKED[to].store(BLOCKED[from].load(Ordering::Acquire), Ordering::Release);
     resync(from);
     resync(to);
 }

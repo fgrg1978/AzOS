@@ -83,7 +83,7 @@ impl<P: Pwm, L: HostLock<Played<P>>> Timed for BuzzerHost<P, L> {
 }
 
 /// The buzzer row both harnesses bind. `stateless` is set so the row can move.
-pub const PLACE: PlaceSpec = PlaceSpec { host: Host::Kernel, stateless: true, call_budget_us: 0, donate_budget_us: 0 };
+pub const PLACE: PlaceSpec = PlaceSpec { host: Host::Kernel, stateless: true, call_budget_us: 0 };
 
 /// The caller a request comes from (an endpoint capability that may act).
 pub const WHO: Caller = Caller { tid: 7, badge: 0, rights: CapPerms::RW, ep: 3 };

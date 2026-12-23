@@ -21,7 +21,7 @@ Refuses to overwrite an existing `prod_priv.bin` — if you really want to
 rotate, delete the file manually first AND ensure all signed firmware in
 the field has been rotated to the new key (otherwise rollback breaks).
 
-Requires: pip install cryptography
+Requires: pip install --require-hashes -r tools/build/requirements-build.txt
 """
 
 import os
@@ -35,7 +35,7 @@ try:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from cryptography.hazmat.primitives import serialization
 except ImportError:
-    print("error: install the 'cryptography' package: pip install cryptography",
+    print("error: install the 'cryptography' package: pip install --require-hashes -r tools/build/requirements-build.txt",
           file=sys.stderr)
     sys.exit(1)
 

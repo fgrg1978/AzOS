@@ -9,7 +9,7 @@ gate	ci_check.sh	placed	-
 gate	ci_full.sh	placed	-
 gate	ci_shell.py	placed	-
 gate	ci_split.py	placed	-
-gate	relibc_random_disk.sh	placed	-
+gate	relibc_package_disk.sh	placed	-
 gate	console_allow.tsv	placed	-
 gate	console_judge.py	placed	-
 gate	console_splice_count.sh	placed	-
@@ -21,15 +21,19 @@ gate	gate_needs.tsv	placed	-
 gate	compmgr_up_row.py	placed	-
 gate	sysimage_boot_row.sh	placed	-
 gate	gate_pgroup.sh	placed	-
+gate	disk_lock_selftest.sh	placed	-
 gate	gate_pgroup_selftest.sh	placed	-
 gate	step_timeout.py	placed	-
 gate	step_timeout_selftest.sh	placed	-
+gate	tlc_models.sh	placed	-
+gate	tlc_models_selftest.sh	placed	-
 gate	step_timeouts.tsv	placed	-
 gate	gate_rows.py	placed	-
 gate	row_paths.tsv	placed	-
 gate	gen_driver.py	placed	-
 gate	driver_equiv.py	placed	-
 gate	row_layout.py	placed	-
+gate	row_kernels.py	placed	-
 gate	split_rows.py	placed	-
 gate	split_equiv.py	placed	-
 gate	rows/	placed	-
@@ -45,8 +49,11 @@ gate	nvme_dma_mask_row.sh	placed	-
 gate	preset_boot_green.tsv	placed	-
 gate	qemu_a64.py	placed	-
 gate	qemu_accel.py	placed	-
+gate	qemu_monitor.py	placed	-
 gate	qemu_sendkeys.py	placed	-
+gate	topology_preset_walk.py	manual	run by the nightly row of tools/gate/rows/nightly/topology.tsv
 gate	qemu_tap.py	placed	-
+gate	qemu_rv.py	placed	-
 gate	qemu_x86.py	placed	-
 gate	tables_equiv.py	placed	-
 gate	repro_check.sh	placed	-
@@ -57,7 +64,10 @@ gate	ledger_expect.py	incoming	-
 gate	ledger_multi.tsv	placed	-
 gate	abitest_names.py	placed	-
 gate	sbom.sh	placed	-
+gate	ok_anchor_lint.py	placed	-
 gate	skip_allow.py	placed	-
+gate	zkr_optout.tsv	placed	-
+gate	zkr_optout_lint.py	placed	-
 gate	skip_allow.tsv	placed	-
 gate	text_equiv.py	manual	compares two kernels' .text: an A/B a person picks the two builds for
 gate	triage.py	placed	-
@@ -68,3 +78,9 @@ lint	test_image_lint.py	placed	-
 lint	test_images.tsv	placed	-
 gate	sysnr_scan.sh	placed	-
 gate	sysnr_scan_selftest.sh	placed	-
+gate	linux_native.tsv	placed	-
+gate	nightly_mutants.py	placed	-
+gate	nightly_rows.py	placed	-
+gate	randconfig_nightly.py	placed	-
+gate	randconfig_nightly.sh	manual	run by the nightly row of tools/gate/rows/nightly/randconfig.tsv
+gate	test_randconfig_nightly.py	placed	-

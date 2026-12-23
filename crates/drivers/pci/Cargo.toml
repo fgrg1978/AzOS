@@ -26,3 +26,12 @@ function-is-dev0-canary = []
 # Host canary (tests/host/pci-tests): Bus Master Enable is left on although the build fails closed
 # (`master_cleared_when_closed` goes red).
 master-left-on-canary = []
+# Host canary (tests/host/pci-tests): an IOMMU alone does not make the boot fail closed
+# (`a_unit_closes_every_posture` goes red).
+unit-fails-open-canary = []
+# Host canary (tests/host/pci-tests): `set_command_bits` and `clear_command_bits` read-modify-write the Command register themselves
+# and no longer go through `ConfigSpace::update_command`.
+command-rmw-direct-canary = []
+
+[lints]
+workspace = true

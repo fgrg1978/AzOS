@@ -58,43 +58,50 @@
 #![deny(missing_docs)]
 
 /// The contract's API level: bumped with a removed or changed public item (tools/lint/api_surface.py).
-pub const API_LEVEL: u16 = 16;
+pub const API_LEVEL: u16 = 37;
 
+pub mod accounts;
 pub mod apply;
 pub mod boot_admission;
 pub mod builder;
 pub mod deadline;
 pub mod device_record;
 pub mod emit;
+pub mod first_user;
+pub mod floors;
+pub mod install;
 pub mod loader_admit;
 pub mod memory;
+pub mod minors;
 pub mod neverallow;
 pub mod parser;
 pub mod paths;
 pub mod placement;
 pub mod signed;
 pub mod state;
+mod swap_grants;
 pub mod types;
 pub mod verify;
 
 pub use apply::{ring3_priority, RowSched, ServiceEdge};
 pub use memory::{frames_for, units_for, MemReport, MemoryRefusal, RowMem, AUTORUN_ROW, RING3_DEFAULT_PAGES, TOPOLOGY_PAGE};
+#[cfg(feature = "builtin-images")]
 pub use builder::{default_minimal, fill_default_minimal};
-pub use parser::{parse_binding, parse_caps, parse_sched, Binding, ParseError};
-pub use state::{get, init, init_with, is_ready, try_init_with, InitError, TryInitError};
+pub use parser::{parse_binding, parse_caps, parse_caps_filling, parse_sched, Binding, ParseError};
+pub use state::{early_read, get, init, init_with, installed, is_ready, peek, try_init_with, EarlyRead, InitError, Installed, TryInitError};
 pub use types::{
     CapSpec, Checkpoint, ClassSpec, DeviceSpec, Envelope, MaybeStr, PolicyKind, Preemption, PrincipalKind, RestartPolicy, SchedConfig, SignerSpec, PersonalityId, foreign_row_may_hold,
-    PipelineSpec, TaskSpec, Topology, MAX_CAPS_TOTAL, MAX_CLASSES, MAX_DEVICE_ROWS, MAX_PIPELINES, MAX_SIGNERS,
+    PipelineSpec, PeriodicSpec, TaskSpec, Topology, MAX_CAPS_TOTAL, MAX_CLASSES, MAX_DEVICE_ROWS, MAX_PIPELINES, MAX_SIGNERS,
     SIGNER_WARRANTS_TOTAL,
     MAX_TASKS, MAX_TASK_NAME_LEN, MAX_IMPORTS, IMPORTS_TOTAL, NAMES_ENDPOINT, ExportSpec, PeerSpec,
-    EXPORTS_TOTAL, MAX_PEERS, PEER_NODES, PROXY_PREFIX, RPC_IMAGE, MAX_POLICIES, PolicyScope, PolicySpec, BuildId, LivepatchSpec, PatchIsa, MAX_LIVEPATCHES, DegradeSpec, MAX_DEGRADE_ROWS, ClockSpec, LeapEntry, LEAP_ENTRIES, PTP_DOMAIN_MAX, SwapSpec, VolumeFormat, VolumeSpec, LoginSpec, MAX_LOGINS, LOGIN_KEYS, MAX_SWAPS, MAX_VOLUMES, PARTITION_MAX, GuestSpec, MAX_GUESTS, GUEST_DEVICES, FirewallSpec, FwAction, FwDir, FwProto, IpAddr, IpPrefix, RouteSpec, MAX_FIREWALL_ROWS, MAX_ROUTES,
+    EXPORTS_TOTAL, MAX_PEERS, PEER_NODES, PROXY_PREFIX, RPC_IMAGE, MAX_POLICIES, PolicyScope, PolicySpec, BuildId, LivepatchSpec, PatchIsa, MAX_LIVEPATCHES, DegradeSpec, MAX_DEGRADE_ROWS, ClockSpec, ClockIdentity, CLOCK_IDENTITIES, LeapEntry, LEAP_ENTRIES, PTP_DOMAIN_MAX, SwapSpec, VolumeFormat, VolumeSpec, LoginSpec, ErasedLogin, LOGIN_ID_MAX, LOGIN_NAME_MAX, MAX_LOGINS, LOGIN_KEYS, MAX_SWAPS, MAX_VOLUMES, PARTITION_MAX, GuestSpec, MAX_GUESTS, GUEST_DEVICES, FirewallSpec, FwAction, FwDir, FwProto, IpAddr, IpPrefix, RouteSpec, MAX_FIREWALL_ROWS, MAX_ROUTES,
 };
 pub use types::{
     dev_name_ok, ActivitySpec, ActivityTrigger, AudioDir, AudioSpec, BootChainSpec, DisplaySpec, EffectKind, EnvelopeSpec, LeaseFallback, LeaseRefusal, Axis, lease_fallback_ok,
-    FieldbusKind, FieldbusSpec, GeofenceSpec, IslandSpec, KeyPurpose, KeySource, KeySpec, MissionSpec, ModelSpec, NicSpec, NumaSpec,
+    FieldbusKind, FieldbusSpec, GeofenceSpec, IslandSpec, KeyPurpose, KeySource, KeySpec, MissionSpec, ModelSpec, DeviceAllowSpec, DEVICE_ALLOW_REASON_MAX, DEVICE_ALLOW_ROUTE_MAX, IrqLineClass, IrqThreadSpec, IRQ_THREAD_PERIOD_RANGE_US, MAX_IRQ_THREADS, PressureSpec, PRESSURE_TERMINATES_MAX, VICTIM_PREFIX, NicSpec, NumaSpec,
     GEOFENCE_SOURCE_NAMES,
     RtcSpec, TsnSpec, UsbAuthorize, UsbSpec, UserSpec, USB_VOLUME_PATH, AUDIO_CHANNELS_MAX, AUDIO_RATE_HZ, GUEST_PASSTHROUGH,
-    GUEST_STATIC_ALIGN, ISLAND_WAKE, MAX_ACTIVITIES, MAX_AUDIO, MAX_BOOT_STAGES, MAX_DISPLAYS, MAX_ENVELOPES,
+    GUEST_STATIC_ALIGN, ISLAND_WAKE, MAX_ACTIVITIES, MAX_AUDIO, MAX_DEVICE_ALLOW, MAX_BOOT_STAGES, MAX_DISPLAYS, MAX_ENVELOPES,
     MAX_FIELDBUS, MAX_ISLANDS, MAX_KEYS, MAX_MODELS, MAX_NICS, MAX_NUMA, MAX_TSN, MAX_USB_RULES, MAX_USERS,
     NIC_MTU_DEFAULT, NIC_MTU_RANGE, NUMA_NODE_MAX, TSN_LINK_BUDGET_MAX, TSN_WINDOW_US_MAX,
 };
@@ -139,6 +146,17 @@ pub enum AdmissionError {
     /// The declared real-time tasks cannot all meet their deadlines on the CPUs
     /// they may run on, or a profile is malformed (`deadline::admit`).
     Deadline(DeadlineRefusal),
+    /// A service edge cannot meet the caller's reply wait.
+    EdgeDeadline {
+        /// Server row index.
+        server: usize,
+        /// Caller row index, or `None` for a kernel proxy.
+        caller: Option<usize>,
+        /// Effective relative deadline in microseconds.
+        deadline: u32,
+        /// Reply wait in milliseconds (zero means undeclared).
+        wait: u64,
+    },
     /// The ring-3 rows' frame budgets do not fit the RAM left after the
     /// kernel, or a locked row declares none (`Topology::memory_admission`).
     Memory(MemoryRefusal),
@@ -208,10 +226,8 @@ pub enum AdmissionError {
     /// A row holds a grant a `neverallow` rule forbids
     /// (`neverallow::check`).
     Neverallow(neverallow::NeverallowRefusal),
-    /// The rows name more distinct `msi.<k>` slots than the kernel keeps
-    /// vectors for (Kconfig `IRQ_MSI_SLOTS`): a vector a slot's holder gave
-    /// back is kept for the slot for good, so a slot past the table could
-    /// never bind.
+    /// The rows name more `msi.<k>` slots than admission permits (zero,
+    /// since the slot resource encoding is retired).
     TooManyMsiSlots,
     /// A `wake_closure` lists a row that calls a row outside it: a partial
     /// wake of its root would wait on a frozen server.
@@ -225,6 +241,53 @@ pub enum AdmissionError {
     /// The component manager starts more rows than its table holds
     /// (`builder::MANAGER_CAPS_MAX`).
     TooManyComponents,
+}
+
+impl AdmissionError {
+    /// Low byte of a package admission refusal. Zero is the older, unspecified reason.
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::BudgetOverflow => 1,
+            Self::UnknownClass => 2,
+            Self::DuplicateTask => 3,
+            Self::DuplicateClass => 4,
+            Self::InvalidPriorityRange => 5,
+            Self::UnknownCapKind => 6,
+            Self::MotorWriteConflict => 7,
+            Self::FlightWithoutDrivetrain => 8,
+            Self::Deadline(_) => 9,
+            Self::EdgeDeadline { .. } => 10,
+            Self::Memory(_) => 11,
+            Self::DuplicatePipeline => 12,
+            Self::DuplicateDevice => 13,
+            Self::BadDevice => 14,
+            Self::Lease(_) => 15,
+            Self::ForeignRowHoldsHardware => 16,
+            #[cfg(feature = "foreign-drivers-lx")]
+            Self::LinuxServerRowHoldsEffect => 17,
+            Self::BadImport => 18,
+            Self::TooManyImports => 19,
+            Self::UnknownImport => 20,
+            Self::UnknownReceive => 21,
+            Self::LentLoginCall => 22,
+            Self::BadSigner => 23,
+            Self::TooManySigners => 24,
+            Self::BadExport => 25,
+            Self::TooManyExports => 26,
+            Self::UnknownExport => 27,
+            Self::BadPeer => 28,
+            Self::DuplicatePeer => 29,
+            Self::BadRow(_) => 30,
+            Self::DuplicateRow(_) => 31,
+            Self::Neverallow(_) => 32,
+            Self::TooManyMsiSlots => 33,
+            Self::WakeSetOpen => 34,
+            Self::TooManyClasses => 35,
+            Self::TooManyTasks => 36,
+            Self::TooManyCaps => 37,
+            Self::TooManyComponents => 38,
+        }
+    }
 }
 
 /// The kinds of row [`AdmissionError::BadRow`] and
@@ -248,8 +311,9 @@ pub enum RowKind {
     Degrade,
     /// The `[clock]` row: at most one, its TAI-UTC table consistent.
     Clock,
-    /// A `[swap.NAME]` row: name unique, its partition used by no other swap
-    /// or volume row.
+    /// A `[swap.NAME]` row: name unique, and either a partition used by no
+    /// other swap or volume row or a plain read-write azvol volume row no
+    /// other swap row names.
     Swap,
     /// A `[login.NAME]` row: name unique, at least one key and at most
     /// `LOGIN_KEYS`, no key listed twice in the topology.
@@ -274,6 +338,9 @@ pub enum RowKind {
     /// An `[audio.NAME]` row: name and device unique, rate and channels in
     /// range.
     Audio,
+    /// A `[device_allow.NAME]` row: name and function unique, a route of
+    /// at most `DEVICE_ALLOW_ROUTE_MAX` hops, a reason.
+    DeviceAllow,
     /// A `[display.NAME]` row: name and device unique, one primary at most,
     /// a size and a right-angle rotation.
     Display,
@@ -285,6 +352,9 @@ pub enum RowKind {
     Key,
     /// The `[mission]` row: at most one, a reserve, a task that exists.
     Mission,
+    /// The `[pressure_service]` row: at most one, a task that exists, a wait, and rows to end that
+    /// exist, are ring 3, not real time, not the service and not the component manager.
+    PressureService,
     /// A `[boot_chain.NAME]` row: name and stage unique, stages consecutive
     /// from 0, a digest.
     BootChain,
@@ -309,6 +379,9 @@ pub enum RowKind {
     /// A `[usb.NAME]` row: name unique, no row after a catch-all or with the
     /// selector of an earlier one, a `pid` only with a `vid`.
     Usb,
+    /// An `[irq_thread.CLASS]` row: a class once, a real-time level, a period in range and a runtime within it, a CPU the machine has,
+    /// and a kernel that threads its lines (Kconfig `IRQ_THREADED`).
+    IrqThread,
     /// The `[geofence]` row: at most one, naming at least one known position
     /// source.
     Geofence,

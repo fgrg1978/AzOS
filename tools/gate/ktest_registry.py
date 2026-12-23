@@ -318,16 +318,19 @@ def registry(isa, features, ksrc=None, check_orphans=True):
 
 # ── the configuration's features ──────────────────────────────────────
 
-def route_robot(config, tokens):
-    """The robot cell for a selection that asks for a robot feature (tools/gate/ci_cargo.py)."""
-    robot = {f for f in os.environ.get("CI_ROBOT_FEATS", "").split(",") if f}
-    pairs = dict(p.split("=", 1) for p in os.environ.get("CI_ROBOT_KCONFIG", "").split(";") if "=" in p)
-    return pairs[config] if robot and config in pairs and robot & set(tokens) else config
+def route_cell(config, tokens):
+    """The robot cell, then the Linux cell, for a selection that asks for such a feature (tools/gate/ci_cargo.py)."""
+    for feats, table in (("CI_ROBOT_FEATS", "CI_ROBOT_KCONFIG"), ("CI_LX_FEATS", "CI_LX_KCONFIG")):
+        wanted = {f for f in os.environ.get(feats, "").split(",") if f}
+        pairs = dict(p.split("=", 1) for p in os.environ.get(table, "").split(";") if "=" in p)
+        if wanted and config in pairs and wanted & set(tokens):
+            config = pairs[config]
+    return config
 
 
 def kernel_features(config, select):
     tokens = [t for t in select.replace(",", " ").split() if t]
-    config = route_robot(config, tokens)
+    config = route_cell(config, tokens)
     cache = os.path.join(out_dir.out_root(ROOT), "build", "ktest-registry")
     os.makedirs(cache, exist_ok=True)
     with open(config, "rb") as fh:

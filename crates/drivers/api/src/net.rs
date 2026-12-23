@@ -34,6 +34,22 @@ pub trait NetQueue: Send + Sync {
     }
 }
 
+azos_common::ro_hook! {
+    /// Wakes the task that calls [`NetQueue::reap_tx`]. The kernel parks the network poller's wake here.
+    static TX_KICK: fn();
+}
+
+pub fn set_tx_kick(f: fn()) {
+    TX_KICK.set(f);
+}
+
+/// A NIC has work only [`NetQueue::reap_tx`] does: a reset a sender found due.
+pub fn kick_worker() {
+    if let Some(f) = TX_KICK.get() {
+        f();
+    }
+}
+
 /// When the doorbell rings. One rule for every NIC. With no batch open, a posted frame is announced at once, so it cannot wait on a flush that never comes.
 /// Inside a batch ([`begin`](Self::begin) through [`end`](Self::end)) frames wait until the batch closes or `bound` of them have piled up. A full submission ring is announced too, so the device can drain it. Batches nest, take no lock, and may be open on several harts. Any `end` announces everything posted so far, so a frame does not wait on another hart's batch.
 pub struct TxDoorbell {

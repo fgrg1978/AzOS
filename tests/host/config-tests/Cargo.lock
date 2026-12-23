@@ -45,6 +45,7 @@ name = "azos_config_tests"
 version = "0.1.0"
 dependencies = [
  "azos_config",
+ "azos_limits",
  "azos_topology",
 ]
 
@@ -83,6 +84,15 @@ dependencies = [
 [[package]]
 name = "azos_hwbus_match"
 version = "0.1.0"
+
+[[package]]
+name = "azos_limits"
+version = "0.1.0"
+dependencies = [
+ "azos-config",
+ "azos_limits_core",
+ "sha2",
+]
 
 [[package]]
 name = "azos_limits_core"

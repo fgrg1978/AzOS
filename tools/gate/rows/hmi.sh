@@ -14,6 +14,8 @@ host_job host_canary_row "compose: scale origin canary" compose-tests canary-sca
 # thread that unwinds out of it.
 host_job host_canary_row "compositor: read-only window canary" compositor-tests canary-no-rw-check \
     a_window_the_server_cannot_write_is_refused_at_the_attach
+host_job host_canary_row "compositor: lost window canary" compositor-tests canary-lost-window-stays \
+    lost_buffer_closes_its_window
 host_job host_canary_row "compositor: lock unwind canary" compositor-tests canary-lock-leaks-on-unwind \
     a_thread_that_unwinds_holding_the_lock_does_not_wedge_the_others
 # The input server's rings (tests/host/inputd-tests): a ring lent to a holder is

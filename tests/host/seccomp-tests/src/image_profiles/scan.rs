@@ -83,6 +83,9 @@ pub(super) fn idents(code: &str) -> Vec<(usize, &str)> {
     let mut i = 0;
     while i < b.len() {
         if (b[i].is_ascii_alphabetic() || b[i] == b'_') && (i == 0 || !is_ident(b[i - 1])) {
+            if b[i..].starts_with(b"r#") && b.get(i + 2).is_some_and(|&c| is_ident(c)) {
+                i += 2;
+            }
             let s = i;
             while i < b.len() && is_ident(b[i]) {
                 i += 1;
@@ -101,6 +104,36 @@ pub(super) fn next_non_ws(code: &str, mut at: usize) -> Option<u8> {
         at += 1;
     }
     b.get(at).copied()
+}
+
+/// Split off the last identifier and its trailing path separator.
+fn path_parent(before: &str) -> Option<(&str, &str)> {
+    let before = before.strip_suffix("r#").unwrap_or(before);
+    let head = before.trim_end().strip_suffix("::")?.trim_end();
+    let start = head.bytes().rposition(|c| !is_ident(c)).map_or(0, |i| i + 1);
+    let (parent, name) = head.split_at(start);
+    Some((parent.strip_suffix("r#").unwrap_or(parent), name))
+}
+
+fn libsys_root(before: &str) -> bool {
+    matches!(path_parent(before), Some((_, "sys" | "azos_libsys" | "azos_lx_sys")))
+}
+
+pub(super) fn libsys_module_before(before: &str) -> Option<&str> {
+    let (parent, module) = path_parent(before)?;
+    if module == "azos_posix_compat" {
+        return Some("posix");
+    }
+    (libsys_root(parent) && module != "posix").then_some(module)
+}
+
+pub(super) fn rand_reach(path: &str, id: &str) -> Option<&'static RandReach> {
+    if id == "Error" {
+        return None; // re-exported error type
+    }
+    let (_, reach) = RAND_REACH.iter().find(|r| r.0 == id)
+        .unwrap_or_else(|| panic!("{path}: `sys::rand::{id}` is missing from RAND_REACH"));
+    Some(reach)
 }
 
 /// Is the path that ends at `end` called: `(` next, or a turbofish
@@ -238,9 +271,15 @@ pub(super) fn op_names() -> BTreeMap<String, u16> {
             "Node" => CapKind::Node,
             "Device" => CapKind::Device,
             "Log" => CapKind::Log,
+            "Net" => CapKind::Net,
             other => panic!("invoke.rs: `{name}` names the kind `{other}`"),
         };
         let class = match it.next().unwrap() {
+            "CLASS_CONNECT" => azos_abi::invoke::CLASS_CONNECT,
+            "CLASS_DEBUG" => azos_abi::invoke::reserved_op::CLASS_DEBUG,
+            "CLASS_DGRAM" => azos_abi::invoke::CLASS_DGRAM,
+            "CLASS_LISTEN" => azos_abi::invoke::CLASS_LISTEN,
+            "CLASS_SERVE" => azos_abi::invoke::CLASS_SERVE,
             "CLASS_READ" => CLASS_READ,
             "CLASS_WRITE" => CLASS_WRITE,
             "CLASS_WAIT" => CLASS_WAIT,
@@ -266,17 +305,35 @@ pub(super) fn op_names() -> BTreeMap<String, u16> {
 pub(super) type Fns = BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)>;
 
 /// The type of the `impl Drop for TYPE` the code before a `fn` is inside.
-pub(super) fn drop_target(before: &str) -> Option<&str> {
+pub(super) fn trait_target<'a>(before: &'a str, tr: &str) -> Option<&'a str> {
     let at = before.rfind("impl")?;
     let ids = idents(&before[at..]);
-    let i = ids.iter().position(|(_, id)| *id == "Drop")?;
+    let i = ids.iter().position(|(_, id)| *id == tr)?;
     match (ids.get(i + 1), ids.get(i + 2)) {
         (Some((_, "for")), Some((_, ty))) => Some(ty),
         _ => None,
     }
 }
+/// An owned handle consumed by the sole statement of an if-let success arm has no drop.
+fn returns_raw_handle(before_path: &str, after_name: &str) -> bool {
+    let Some(binding) = before_path.trim_end().strip_suffix('=')
+        .and_then(|s| s.trim_end().strip_suffix(')'))
+        .and_then(|s| s.rsplit_once("if let Ok(").map(|(_, binding)| binding)) else { return false };
+    if binding.is_empty() || !binding.bytes().all(is_ident) || !after_name.starts_with('(') {
+        return false;
+    }
+    let body = after_name[close_of(after_name, 0, b'(', b')')..].trim_start();
+    if !body.starts_with('{') {
+        return false;
+    }
+    body[1..close_of(body, 0, b'{', b'}') - 1].trim() == format!("return {binding}.into_raw();")
+}
+
 pub(super) fn libsys_fns() -> Fns {
     let mut fns = Fns::new();
+    // Re-exported from azos_abi: it loads one word and issues nothing.
+    assert!(LIBSYS[0].contains("pub use azos_abi::vdso::user_base as vdso_user_base;"));
+    fns.insert("vdso_user_base".to_string(), Default::default());
     let ops = op_names();
     let sources = LIBSYS.iter().map(|&s| ("", s)).chain(LIBSYS_MODULES.iter().copied());
     for (module, src) in sources {
@@ -327,12 +384,12 @@ pub(super) fn libsys_fns() -> Fns {
             for (at, id) in idents(body) {
                 if id.starts_with("SYS_") || ops.contains_key(id) {
                     syms.insert(id.to_string());
-                } else if next_non_ws(body, at + id.len()) == Some(b'(')
+                } else if called_at(body, at + id.len())
                     && prev_non_ws(body, at) != Some(b'.')
                 {
                     // `domain::spawn(..)` from another module is kept
                     // qualified; a bare name resolves in `closure`.
-                    let under = TYPED_MODULES.iter().find(|m| {
+                    let under = LIBSYS_MODULES.iter().map(|&(m, _)| m).find(|m| {
                         body[..at].strip_suffix(&format!("{m}::")).is_some_and(|r| r.as_bytes().last().is_none_or(|&c| !is_ident(c)))
                     });
                     calls.insert(match under {
@@ -341,18 +398,31 @@ pub(super) fn libsys_fns() -> Fns {
                     });
                 }
             }
-            // A `Drop` body is keyed by its type: one module may have several.
-            let name = match drop_target(&code[..name_at]) {
-                Some(ty) if name == "drop" => format!("{ty}::drop"),
-                _ => name.to_string(),
+            // A `Drop` or `Default` body is keyed by its type: one module may have several.
+            let tr = match name { "drop" => "Drop", "default" => "Default", _ => "" };
+            let name = match trait_target(&code[..name_at], tr) {
+                Some(ty) => format!("{ty}::{name}"),
+                None => name.to_string(),
             };
             let key = if module.is_empty() { name.clone() } else { format!("{module}::{name}") };
-            assert!(
-                fns.insert(key, (syms, calls)).is_none(),
-                "libsys defines `{name}` more than once; this scanner would merge \
-                 the bodies. Teach it which one the image compiles.",
-            );
+            // Constructors of two types, and the one word of each kind of handle (`caps::Names`, `caps::Handle`), share a bare name. Nothing is lost while neither body issues a call.
+            let issues = !syms.is_empty();
+            if let Some((had, more)) = fns.get_mut(&key) {
+                assert!(
+                    !issues && had.is_empty() && matches!(name.as_str(), "new" | "name" | "give" | "at"),
+                    "libsys defines `{name}` more than once; this scanner would merge \
+                     the bodies. Teach it which one the image compiles.",
+                );
+                more.extend(calls);
+                continue;
+            }
+            fns.insert(key, (syms, calls));
         }
+    }
+    for name in ["arg", "argc", "argv_blob", "personality_blob"] {
+        let target = format!("startup::{name}");
+        assert!(fns.contains_key(&target));
+        assert!(fns.insert(name.into(), (BTreeSet::new(), BTreeSet::from([target]))).is_none());
     }
     assert!(fns.len() > 150, "found only {} libsys fns", fns.len());
     fns
@@ -549,12 +619,36 @@ pub(super) fn derive_files(image: &str, lang: Lang, files: &[(&str, &str)]) -> (
         // the program names `std::net`.
         let net = files.iter().any(|&(_, src)| lex(src, false).contains("std::net"));
         let fs = files.iter().any(|&(_, src)| lex(src, false).contains("std::fs"));
-        for src in STDRT.iter().chain(STDRT_NET.iter().filter(|_| net)).chain(STDRT_FS.iter().filter(|_| fs)) {
+        let id = files.iter().any(|&(_, src)| lex(src, false).contains("process::id("));
+        for src in STDRT.iter().chain(STDRT_NET.iter().filter(|_| net)).chain(STDRT_FS.iter().filter(|_| fs)).chain(STDRT_ID.iter().filter(|_| id)) {
             for (_, id) in idents(&lex(src, false)) {
                 if let Some(&o) = opn.get(id) {
                     ops_out.insert(o);
                 } else if id.starts_with("SYS_") {
                     out.insert(*nrs.get(id).unwrap_or_else(|| panic!("stdrt names {id}, which syscall_nr.rs does not define")));
+                }
+            }
+        }
+    }
+    if lang == Lang::RustStd {
+        let names = |what: &str| files.iter().any(|&(_, src)| lex(src, false).contains(what));
+        let process = names("process::{Command") || names("process::Command");
+        let mut reach: BTreeSet<String> = BTreeSet::new();
+        if process {
+            reach.extend(STD_PROCESS.iter().flat_map(|root| closure(&fns, root)));
+            reach.insert("NODE_SUBDIR".to_string());
+            reach.insert("SYS_CAP_CLOSE".to_string());
+        }
+        if process || names("io::pipe(") {
+            reach.extend(PIPE_REACH.iter().flat_map(|r| r.1).map(|s| s.to_string()));
+        }
+        for s in &reach {
+            match opn.get(s.as_str()) {
+                Some(&o) => {
+                    ops_out.insert(o);
+                }
+                None => {
+                    out.insert(*nrs.get(s).unwrap_or_else(|| panic!("std::process reaches {s}, which neither syscall_nr.rs nor invoke.rs defines")));
                 }
             }
         }
@@ -596,13 +690,18 @@ pub(super) fn derive_files(image: &str, lang: Lang, files: &[(&str, &str)]) -> (
         // A program that holds a `Cap<T>` closes it when it drops it
         // (`azos_cap_close`, `SYS_CAP_CLOSE`).
         let mut holds_cap = names_cap(&code);
-        for prefix in ["use sys::", "use azos_libsys::"] {
+        let mut imported_modules = BTreeSet::new();
+        for prefix in ["use sys::", "use azos_libsys::", "use azos_lx_sys::", "use azos_posix_compat::"] {
             for (at, _) in code.match_indices(prefix) {
                 let tail = &code[at + prefix.len()..];
                 let list = &tail[..tail.find(';').expect("`use` without `;`")];
                 // `use sys::dev::{..}`: the device-interface clients; the
                 // module is not a function, and the names under it are
                 // types and traits.
+                if is_libsys_module(list.trim()) {
+                    imported_modules.insert(list.trim());
+                    continue;
+                }
                 let dev_list = list.strip_prefix("dev::");
                 if let Some(l) = dev_list {
                     for (_, id) in idents(l) {
@@ -612,11 +711,27 @@ pub(super) fn derive_files(image: &str, lang: Lang, files: &[(&str, &str)]) -> (
                     }
                 }
                 let list = dev_list.unwrap_or(list);
+                let group_module = list.split_once("::{").map(|(module, _)| module).filter(|m| is_libsys_module(m));
                 assert!(!list.contains('*'), "{path}: glob import from libsys");
                 for (at, id) in idents(list) {
                     holds_cap |= id == "Cap";
+                    if dev_list.is_some() && id == "outcome" {
+                        // dev::outcome exports status constants.
+                        continue;
+                    }
+                    if id == "self" {
+                        if let Some(module) = group_module {
+                            imported_modules.insert(module);
+                            continue;
+                        }
+                    }
                     // A module on the way to a type (`use sys::domain::Stop`).
                     if is_libsys_module(id) && list[at + id.len()..].starts_with("::") {
+                        continue;
+                    }
+                    // `sys::spawn` is a module that only writes the request's bytes.
+                    if id == "spawn" && !fns.contains_key(id) {
+                        assert!(!include_str!("../../../../../crates/core/libsys/src/spawn.rs").contains("syscall"));
                         continue;
                     }
                     assert!(
@@ -629,6 +744,18 @@ pub(super) fn derive_files(image: &str, lang: Lang, files: &[(&str, &str)]) -> (
         }
         for (at, id) in idents(&code) {
             let before = &code[..at];
+            let after = code[at + id.len()..].trim_start();
+            let qualified = libsys_root(before);
+            let has_member = after.strip_prefix("::").is_some_and(|tail| !tail.trim_start().starts_with('<'));
+            if qualified && has_member && !is_libsys_module(id) && !ROOT_TYPE_PATHS.contains(&id)
+                && !cfg!(feature = "scanner-unknown-module-skip-canary")
+            {
+                panic!("{path}: unknown libsys module `{id}`");
+            }
+            let module = libsys_module_before(before).or_else(|| {
+                let (_, name) = path_parent(before)?;
+                imported_modules.contains(name).then_some(name)
+            });
             // An op the program names itself (a generic wrapper such as
             // `sys::trace_ctl(cap, OP, ..)` takes the op as an argument).
             if let Some(&o) = opn.get(id) {
@@ -636,14 +763,8 @@ pub(super) fn derive_files(image: &str, lang: Lang, files: &[(&str, &str)]) -> (
                 continue;
             }
             // `sys::dev::NAME(..)`: a device-interface client.
-            let prefixes: &[&str] = if path.starts_with("crates/core/libsys/") {
-                &["dev::"]
-            } else {
-                &["azos_libsys::dev::", "sys::dev::"]
-            };
-            let dev = prefixes.iter().any(|q| {
-                before.strip_suffix(q).is_some_and(|rest| rest.as_bytes().last().is_none_or(|&c| !is_ident(c)))
-            });
+            let dev = module == Some("dev") || (path.starts_with("crates/core/libsys/")
+                && matches!(path_parent(before), Some((_, "dev"))));
             if dev && (id == "Ep" || id == "Regs") {
                 dev_transports.push(id);
                 continue;
@@ -658,20 +779,25 @@ pub(super) fn derive_files(image: &str, lang: Lang, files: &[(&str, &str)]) -> (
                 }
                 continue;
             }
-            // `sys::MODULE::NAME(..)`: a typed call, followed through the
-            // module's own body.
-            let typed = TYPED_MODULES.iter().find(|m| {
-                ["azos_libsys::", "sys::"].iter().any(|q| {
-                    before.strip_suffix(&format!("{q}{m}::")).is_some_and(|rest| rest.as_bytes().last().is_none_or(|&c| !is_ident(c)))
-                })
-            });
-            if let Some(m) = typed {
+            if module == Some("rand") {
+                if let Some(reach) = rand_reach(path, id) {
+                    out.extend(reach.syscalls.iter().map(|s| nrs[*s]));
+                }
+                continue;
+            }
+            // Typed calls are followed through the module's own body.
+            if let Some(m) = module.filter(|m| TYPED_MODULES.contains(m)
+                && !matches!(*m, "dev" | "pipe" | "utest")) {
                 if !called_at(&code, at + id.len()) {
                     continue; // a type or a const of the module
                 }
                 let key = format!("{m}::{id}");
                 assert!(fns.contains_key(&key), "{path}: calls `sys::{key}(..)`, which libsys does not define");
-                holds_cap |= typed_returns_cap(m, id);
+                let before_module = path_parent(before).unwrap().0;
+                let before_path = path_parent(before_module).map_or(before_module, |(parent, _)| parent);
+                let ret = typed_return(m, id);
+                let consumed = ret.trim_start().starts_with("Result<Cap<") && returns_raw_handle(before_path, after);
+                holds_cap |= typed_returns_cap(&ret) && !consumed;
                 for s in typed_drops(&fns, m, id).iter().chain([&key]).flat_map(|k| closure(&fns, k)) {
                     if let Some(&o) = opn.get(s.as_str()) {
                         ops_out.insert(o);
@@ -682,14 +808,7 @@ pub(super) fn derive_files(image: &str, lang: Lang, files: &[(&str, &str)]) -> (
                 continue;
             }
             // `sys::pipe::NAME(..)`: the process's POSIX pipe.
-            let pipe = ["azos_libsys::pipe::", "sys::pipe::"].iter().any(|q| {
-                before.strip_suffix(q).is_some_and(|rest| rest.as_bytes().last().is_none_or(|&c| !is_ident(c)))
-            });
-            if pipe && called_at(&code, at + id.len()) {
-                // A `const fn` on the handle's bits: the kernel is not asked.
-                if id == "is_token" {
-                    continue;
-                }
+            if module == Some("pipe") && called_at(&code, at + id.len()) {
                 let reach = PIPE_REACH
                     .iter()
                     .find(|r| r.0 == id)
@@ -703,11 +822,6 @@ pub(super) fn derive_files(image: &str, lang: Lang, files: &[(&str, &str)]) -> (
                 }
                 continue;
             }
-            let qualified = ["azos_libsys::", "sys::"].iter().any(|q| {
-                before.strip_suffix(q).is_some_and(|rest| {
-                    rest.as_bytes().last().is_none_or(|&c| !is_ident(c))
-                })
-            });
             // `sys::Lock<T>` (libsys lock.rs): a type, but its `lock` yields
             // while another thread holds it, so a program that has one
             // issues what `yield_now` does.
@@ -767,7 +881,7 @@ pub(super) fn derive_files(image: &str, lang: Lang, files: &[(&str, &str)]) -> (
             out.extend(resolve_a7(&with_strings, at, &tok, &nrs));
         }
     }
-    if pipe_stages().iter().any(|s| s == image) {
+    if PIPE_CHILDREN.contains(&image) || pipe_stages().iter().any(|s| s == image) {
         for s in PIPE_STAGE_REACH {
             if let Some(&o) = opn.get(*s) {
                 ops_out.insert(o);
@@ -782,8 +896,8 @@ pub(super) fn derive_files(image: &str, lang: Lang, files: &[(&str, &str)]) -> (
 /// A native call site: the raw trap, or the branch to the number's vDSO
 /// entry that replaced it (`azos_abi::vdso::syscall_entry`; the sysabi
 /// probes carry the entry in a fixed register).
-pub(super) const RV_TRAPS: &[&str] = &["\"ecall\"", "\"jalr {entry}\"", "\"jalr a5\""];
-pub(super) const ARM_TRAPS: &[&str] = &["\"svc #0\"", "\"blr {entry}\"", "\"blr x5\""];
+pub(super) const RV_TRAPS: &[&str] = &["\"ecall\"", "\"jalr {entry}\"", "\"jalr a5\"", "\"jalr a6\""];
+pub(super) const ARM_TRAPS: &[&str] = &["\"svc #0\"", "\"blr {entry}\"", "\"blr x5\"", "\"blr x6\""];
 
 pub(super) fn trap_sites(src: &str, traps: &[&str]) -> usize {
     traps.iter().map(|t| src.matches(t).count()).sum()

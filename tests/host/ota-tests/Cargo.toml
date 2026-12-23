@@ -51,6 +51,8 @@ update-canary-epoch = []
 update-canary-hash = []
 update-canary-stale-epoch = []
 update-canary-root-files = []
+update-canary-listing = []
+update-canary-sidecar-unread = []
 update-canary-kernel-sig = []
 update-canary-recv-sidecar = []
 update-canary-bootmeta-format = []
@@ -84,11 +86,40 @@ keyset-canary-prev-ignored = ["azos_crypto/keyset-canary-prev-ignored"]
 update-canary-apply-gate = []
 # A native module's rollback floor in BOOTMETA is never raised (`src/pure.rs`).
 update-canary-mod-floor = []
+mod-floor-early-canary = []
+mod-floor-refused-commit-canary = []
 # Boot confirmation, the kernel-only receive's guards, the loader's slot attestation and
 # the boot's anti-rollback floors (`src/pure.rs`).
 update-canary-confirm-slot = []
+boot-good-unconditional-canary = []
 update-canary-recv-guards = []
 update-canary-running-slot = []
+# A boot entry that carries its own kernel: an image no slot holds confirms the record's slot (`src/pure.rs`), and an
+# install its entry never boots is accepted (`src/slots.rs`).
+update-canary-own-kernel = []
+update-canary-own-kernel-installs = []
+# A boot that fails after its confirmation does not count (`src/pure.rs`).
+update-canary-failed-boot = []
+# A loader that names no slot is believed in every build (`src/pure.rs`).
+update-canary-silent-loader = []
+# Boot records and key chain that cannot be read (`src/pure.rs`, `src/slots.rs`, `src/trust.rs`): what came before a read
+# error is taken for the file, a lost record for a new volume's, a volume without the factory mark for a new one, a
+# raised floor goes into one file, an unreadable chain mirror is a missing one.
+update-canary-prefix-read = []
+update-canary-meta-lost-open = []
+update-canary-factory-mark = []
+update-canary-floor-one-copy = []
+trust-canary-unreadable-absent = []
+# The two mirrors of the key chain (`src/trust.rs`): a record goes into one, the first is not read back before the
+# second is written, one left behind stays so at boot.
+trust-canary-one-mirror = []
+trust-canary-mirror-unread = []
+trust-canary-mirror-left-behind = []
+# With one mirror that cannot be written: a revocation is refused, a record that adds trust is taken.
+trust-canary-lone-mirror-refuses = []
+trust-canary-lone-mirror-adds = []
+# A lost record steers to recovery on every boot, so a loader that cannot start it resets for ever (`src/pure.rs`).
+update-canary-lost-steer = []
 update-canary-boot-floor = []
 # The release-key policy of the build scripts (`release_key.rs`).
 update-canary-release-key = []

@@ -21,7 +21,7 @@ pub(super) fn install_dt_seed(blob: &mut [u8]) {
     }
 }
 
-/// The loader's seed outside the device tree: x86_64 reads the EFI random-seed table (`limine_prepare` took and zeroed it).
+/// The x86_64 loader's seed outside the device tree: EFI RNG or Limine's EFI random-seed table.
 fn install_boot_seed() {
     let mut seed = [0u8; 64];
     let n = azos_arch_api::ArchPlatform::boot_seed(&azos_arch::ARCH, &mut seed);
@@ -74,6 +74,7 @@ pub(super) fn install_jitter() {
 /// Canary `entropy-cpu-skip`: the CPU source is not drawn.
 /// Kconfig `TPM`. A TPM 2.0 found by `boot/tpm.rs` is asked for 48 random bytes (`ENTROPY_TPM_SOURCE`, the same three policies as the CPU's). The same step starts it, extends the kernel image into its PCR and brings up the OTA floor's NV index.
 pub(crate) fn install_entropy(dtb_ptr: usize) {
+    azos_caps::cap_store::set_isa_code(super::isa::ISA_CODE);
     use azos_arch_api::entropy::CpuCredit;
     use azos_drv_virtio::virtio::rng::{read_seed, SeedRead};
     use azos_arch_api::entropy::DRAW_PER_CREDIT;
@@ -135,6 +136,11 @@ pub(crate) fn install_entropy(dtb_ptr: usize) {
     }
     #[cfg(not(feature = "tpm"))]
     let _ = dtb_ptr;
+    #[cfg(feature = "key-rotation")]
+    if !azos_ota::key_floor::keys_active() {
+        azos_records::kwarn!("[OTA] key floor: bootmeta-only: whoever can write the volume can lower the key set's floors");
+        azos_decision::record_fallback(azos_decision::Guard::KeyFloorOnVolume, azos_decision::Verdict::Refuse, [super::isa::ISA_CODE, 0, 0]);
+    }
     crate::boot::measure::kernel();
     if matches!(virtio, SeedRead::NotPresent) && !azos_crypto::entropy::seeded() {
         azos_records::kwarn!("[ENTROPY] pool unseeded: no entropy device or boot source seeded it");
@@ -159,7 +165,9 @@ pub(crate) fn install_entropy(dtb_ptr: usize) {
 static BOOT_UNSEEDED: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn network_allowed() -> bool {
-    !azos_limits::ENTROPY_UNSEEDED_FAIL_CLOSED || !BOOT_UNSEEDED.load(Ordering::Acquire)
+    use azos_crypto::seed_policy::{verdict, Posture, Use, Verdict};
+    let posture = Posture::from_fail_closed(azos_limits::ENTROPY_UNSEEDED_FAIL_CLOSED);
+    verdict(posture, !BOOT_UNSEEDED.load(Ordering::Acquire), Use::BootNetwork) == Verdict::Allowed
 }
 
 pub(crate) fn boot_unseeded() -> bool {
@@ -209,7 +217,7 @@ static ENTROPY_SEED_STORE_USABLE: core::sync::atomic::AtomicBool =
 
 /// Write a seed record to the reserved sector and flush. `Ok(true)`: written and flushed. `Ok(false)`: written, the device cannot confirm a flush. `Err`: the write or the flush failed.
 fn entropy_seed_store(rec: &[u8]) -> Result<bool, ()> {
-    crate::reserved_tail::write(crate::reserved_tail::ENTROPY_SEED, rec)?;
+    crate::reserved_tail::write(crate::reserved_tail::Whole::EntropySeed, rec)?;
     match azos_drv_block::blkdev::flush() {
         Ok(()) => Ok(true),
         Err(azos_drv_api::block::FlushError::Unsupported) => Ok(false),

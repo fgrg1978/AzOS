@@ -130,7 +130,9 @@ rtc3_row "$2" "$2 ring-3 RTC, driver absent" absent
 
     def test_both_guests_have_cpu_entropy_and_the_absent_row_drops_the_driver(self):
         body = function("rtc3_row")
-        self.assertIn("-cpu rv64,zkr=on", body)
+        # tools/gate/qemu_rv.py adds the Zkr hart unless the row passes --no-zkr or a -cpu without it.
+        self.assertIn('"$QEMU_RV" -machine virt', body)
+        self.assertNotRegex(body, r"--no-zkr|zkr=off")
         self.assertIn('"$QEMU_A64" --tcg', body)
         self.assertIn('rtc3_without_driver "$disk"', body)
 

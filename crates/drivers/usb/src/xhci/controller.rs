@@ -3,7 +3,7 @@
 //! xHCI 1.2 host: command ring, interrupter 0, slots, endpoints, ports.
 //! With HCCPARAMS1.AC64 clear, the DMA mask drops to 32 bits ([`Error::Bounce`] above that).
 //! A failed transfer halts the endpoint. [`Xhci::recover_halted`] resets it and points dequeue at enqueue. CLEAR_FEATURE(ENDPOINT_HALT) stays with the class driver.
-//! Command timeouts, and USBSTS.HSE / HCE (§4.10.2.6, §4.24.1), go through `azos_drv_api::recovery`.
+//! Command timeouts, except Address Device's (its device is at fault, and it is aborted), and USBSTS.HSE / HCE (§4.10.2.6, §4.24.1), go through `azos_drv_api::recovery`.
 //! A reset programs the same memory again. Until [`Xhci::ack_reset`], every command is [`Error::Reset`]. The next fault latches the controller dead, and [`Memory::quarantine`] leaks later frees.
 //! A buffer comes back only once the controller can no longer touch it. A refused stop is a timeout.
 
@@ -21,6 +21,8 @@ pub const MAX_TDS: usize = if crate::PIPE_DEPTH > 8 { crate::PIPE_DEPTH } else {
 const EVENT_QUEUE: usize = 128;
 
 const CMD_TIMEOUT_US: u64 = 1_000_000;
+/// How long the controller may take to stop its command ring (xHCI 1.2, 4.6.1.2).
+const ABORT_TIMEOUT_US: u64 = 500_000;
 const RESET_TIMEOUT_US: u64 = 1_000_000;
 const HALT_TIMEOUT_US: u64 = 200_000;
 const HANDOFF_TIMEOUT_US: u64 = 1_000_000;
@@ -242,6 +244,8 @@ pub struct Xhci<R: Regs, M: Memory, C: Clock> {
     ev_head: usize,
     ev_count: usize,
     lost_events: u32,
+    /// Transfer events that named no queued descriptor.
+    stray_events: u32,
     /// Live, mid-reset, or latched dead. The device timeout policy owns this.
     recovery: Recovery,
     /// Reset finished. The core has not yet dropped the devices the controller forgot.
@@ -251,10 +255,10 @@ pub struct Xhci<R: Regs, M: Memory, C: Clock> {
 const NO_EP: u16 = u16::MAX;
 
 impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
-    /// Reset and start the controller at `regs`. `dma_mask` is the DMA ceiling. `irq` arms interrupter 0.
-    pub fn new(regs: R, mem: M, clock: C, dma_mask: u64, irq: bool) -> Result<Self, Error> {
+    /// Reset and start the controller at `regs`, a window of `window` bytes. `dma_mask` is the DMA ceiling. `irq` arms interrupter 0.
+    pub fn new(regs: R, window: usize, mem: M, clock: C, dma_mask: u64, irq: bool) -> Result<Self, Error> {
         let mut slot = core::mem::MaybeUninit::<Self>::uninit();
-        Self::init(&mut slot, regs, mem, clock, dma_mask, irq)?;
+        Self::init(&mut slot, regs, window, mem, clock, dma_mask, irq)?;
         // SAFETY: `init` returned `Ok`, so it wrote every field.
         Ok(unsafe { slot.assume_init() })
     }
@@ -264,11 +268,15 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
     pub fn init<'a>(
         slot: &'a mut core::mem::MaybeUninit<Self>,
         regs: R,
+        window: usize,
         mem: M,
         clock: C,
         dma_mask: u64,
         irq: bool,
     ) -> Result<&'a mut Self, Error> {
+        if window < regs::CAP_MIN_LEN {
+            return Err(Error::BadCaps);
+        }
         let caps = Caps::decode(
             regs.read32(regs::CAPLENGTH),
             regs.read32(regs::HCSPARAMS1),
@@ -277,13 +285,18 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
             regs.read32(regs::DBOFF),
             regs.read32(regs::RTSOFF),
         );
-        if caps.caplength < 0x20 || caps.max_slots == 0 || caps.max_ports == 0 || caps.max_intrs == 0 {
+        if caps.caplength < regs::CAP_MIN_LEN
+            || caps.max_slots == 0
+            || caps.max_ports == 0
+            || caps.max_intrs == 0
+            || !caps.fits(window)
+        {
             return Err(Error::BadCaps);
         }
         let op = caps.op_base();
 
         // Take a firmware-owned controller (BIOS keyboard on SMI) before touching anything else.
-        bios_handoff(&regs, &clock, &caps)?;
+        bios_handoff(&regs, &clock, &caps, window)?;
 
         // Halt first. Resetting a controller that is still running is undefined.
         let cmd = regs.read32(op + regs::USBCMD);
@@ -369,6 +382,7 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
             addr_of_mut!((*p).ev_head).write(0);
             addr_of_mut!((*p).ev_count).write(0);
             addr_of_mut!((*p).lost_events).write(0);
+            addr_of_mut!((*p).stray_events).write(0);
             addr_of_mut!((*p).recovery)
                 .write(Recovery::new(Class::Usb, "xhci", azos_limits::DEVICE_TIMEOUT_RESETS as u8));
             addr_of_mut!((*p).reset_pending).write(false);
@@ -481,6 +495,9 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
     pub fn lost_events(&self) -> u32 {
         self.lost_events
     }
+    pub fn stray_events(&self) -> u32 {
+        self.stray_events
+    }
     pub fn clock(&self) -> &C {
         &self.clock
     }
@@ -550,6 +567,8 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
 
     fn handle_event(&mut self, t: Trb) {
         match t.trb_type() {
+            // An aborted command stopped the ring (xHCI 1.2, 4.6.1.2). What waits behind it goes on.
+            ty::COMMAND_COMPLETION if t.code() == cc::COMMAND_RING_STOPPED => self.doorbell(0, 0),
             ty::COMMAND_COMPLETION => self.cmd_done = Some(t),
             ty::PORT_STATUS_CHANGE => self.push_event(HcEvent::PortChange(t.port_id())),
             ty::TRANSFER_EVENT => self.transfer_event(t),
@@ -575,12 +594,17 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
         if !(self.recovery.live() && azos_chaos::fire(azos_chaos::Point::XhciCommandDrop)) {
             self.doorbell(0, 0);
         }
-        let deadline = self.clock.now_us() + CMD_TIMEOUT_US;
+        let mut deadline = self.clock.now_us() + CMD_TIMEOUT_US;
+        let mut aborting = false;
         loop {
             self.poll();
             if let Some(done) = self.cmd_done.take() {
                 if done.param & !0xf == at {
-                    return if done.code() == cc::SUCCESS { Ok(done) } else { Err(Error::Command(done.code())) };
+                    return match done.code() {
+                        cc::SUCCESS => Ok(done),
+                        cc::COMMAND_ABORTED if aborting => Err(Error::Timeout),
+                        code => Err(Error::Command(code)),
+                    };
                 }
                 // Completion of an older command we already gave up on. Ignore it.
             }
@@ -594,6 +618,12 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
             if self.clock.now_us() >= deadline {
                 // Abort the command ring. A late completion must not be taken for the next command.
                 self.regs.write64_lo_hi(self.op + regs::CRCR, regs::CRCR_CA);
+                // This command waits for the device, so the silence is the device's. The controller answers for the abort alone.
+                if ty == ty::ADDRESS_DEVICE && !aborting {
+                    aborting = true;
+                    deadline = self.clock.now_us() + ABORT_TIMEOUT_US;
+                    continue;
+                }
                 self.fault(Fault::Timeout, ty, CMD_TIMEOUT_US / 1000);
                 return Err(Error::Timeout);
             }
@@ -1087,23 +1117,22 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
         let ix = ix as usize;
         let code = ev.code();
         let ptr = ev.param & !0xf;
-        // The descriptor this event names. Usually the oldest one still in flight.
-        let mut k = 0;
         let count = self.eps[ix].count as usize;
         if count == 0 {
             return;
         }
-        if let Some(ring) = self.eps[ix].ring.as_ref() {
-            if let Some(idx) = ring.index_of(ptr) {
-                for j in 0..count {
-                    let t = self.eps[ix].td(j);
-                    if (idx + RING_TRBS - t.first_idx as usize) % RING_TRBS < t.span as usize {
-                        k = j;
-                        break;
-                    }
-                }
-            }
-        }
+        // The descriptor this event names. Usually the oldest one still in flight.
+        // After a short packet the controller may add an event for the last TRB of a descriptor already completed: it names none.
+        let named = self.eps[ix].ring.as_ref().and_then(|ring| ring.index_of(ptr)).and_then(|idx| {
+            (0..count).find(|&j| {
+                let t = self.eps[ix].td(j);
+                (idx + RING_TRBS - t.first_idx as usize) % RING_TRBS < t.span as usize
+            })
+        });
+        let Some(k) = named.or(cfg!(feature = "canary-xhci-stray-completes").then_some(0)) else {
+            self.stray_events = self.stray_events.saturating_add(1);
+            return;
+        };
         // Descriptors the controller skipped after an error are finished here.
         for _ in 0..k {
             let t = self.eps[ix].pop();
@@ -1309,15 +1338,21 @@ fn split_data(
 
 /// USB Legacy Support. Set the OS-owned semaphore, wait for BIOS-owned to clear, then disable SMIs.
 /// Otherwise a PC BIOS keeps its keyboard SMI path and undoes what the OS just programmed.
-fn bios_handoff<R: Regs, C: Clock>(regs: &R, clock: &C, caps: &Caps) -> Result<(), Error> {
+fn bios_handoff<R: Regs, C: Clock>(regs: &R, clock: &C, caps: &Caps, window: usize) -> Result<(), Error> {
     let mut off = caps.xecp;
     // A damaged extended-capability list is not walked forever.
     for _ in 0..64 {
         if off == 0 {
             return Ok(());
         }
+        if !regs::within(window, off, 4) {
+            return Err(Error::BadCaps);
+        }
         let v = regs.read32(off);
         if v & 0xff == regs::XCAP_LEGACY {
+            if !regs::within(window, off, 8) {
+                return Err(Error::BadCaps);
+            }
             if v & regs::LEGSUP_BIOS_OWNED != 0 {
                 regs.write32(off, v | regs::LEGSUP_OS_OWNED);
                 // Firmware that never lets go is overridden after a second. The controller is reset afterwards anyway.

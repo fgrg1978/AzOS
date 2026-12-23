@@ -75,7 +75,7 @@ def without(path, drop, symbol, out):
 
 
 INPUT_DIRS = ("config/", "mk/", "tools/build/", "tools/lib/", ".cargo/")
-INPUT_NAMES = {"Cargo.toml", "Cargo.lock", "Makefile", "rust-toolchain.toml", "azos.toml", "busybox.fragment", ".config"}
+INPUT_NAMES = {"Cargo.toml", "Cargo.lock", "Makefile", "rust-toolchain.toml", "azos.toml", ".config"}
 
 
 def is_input(rel):

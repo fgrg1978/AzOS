@@ -6,7 +6,6 @@ extern crate alloc;
 
 pub mod bcache;
 pub mod census;
-pub mod dir_cursor;
 pub mod vfs;
 pub mod fat32;
 /// Boot-volume device and knobs. `fat32.rs` reads this sibling so a host suite that pulls the file supplies its own disk.
@@ -75,24 +74,37 @@ pub use vfs::{
     vfs_backend,
     FileSystem, InodeKey, InodeBacking, FileStat, StatFs, DirEnt, FsErr,
     NAME_MAX, S_IFREG, S_IFDIR, S_IFCHR,
+    vfs_read_whole, WholeFile,
     vfs_stat, vfs_statfs, vfs_readdir, vfs_mkdir, vfs_rmdir, vfs_rename, vfs_unlink,
     vfs_unmount,
     vfs_truncate, vfs_fsync,
     SyncAll, sync_volumes, vfs_block_mounts, vfs_sync_all,
     FsCheck, vfs_check,
     DeleteGate, DeleteOp, set_delete_gate, delete_admitted,
-    INODE_KEY_LEN, PATH_KEY_LEN, ZEROED_KEY, NO_BACKING, FAT32_FS,
-    fd_alloc, fd_free, fd_get, fd_dup,
+    NameGate, NameOp, set_name_gate,
+    INODE_KEY_LEN, PATH_KEY_LEN, ZEROED_KEY, GONE_KEY, NO_BACKING, FAT32_FS,
+    fd_alloc, fd_free, fd_get, fd_dup, fd_ref, fd_live, fd_take_spent, fd_restart, fd_claim_with, FILE_REF,
     LoneFd, fd_streams, fd_lend, fd_settle, fd_adopt, fd_detach, fd_stream_transfer,
+    fd_transfer, fd_transfer_run,
     FsyncWork, fd_fsync_begin, fd_fsync_finish, fd_file_backing,
-    fd_set_owner, fd_owner, fd_count_owned, fd_release_owned,
+    vfs_open_beneath, fd_open_file, fd_open_id, OpenFile, fd_set_owner, fd_restamp, Restamp, fd_owner, fd_count_owned, fd_release_owned,
     FD_NO_OWNER, FDS_PER_TASK,
     vfs_open, vfs_close, vfs_read, vfs_write, vfs_lseek,
-    vfs_fs_lock_available, vfs_file_size,
+    vfs_fs_lock_available, vfs_writes_held_by, vfs_file_size,
     ContentStamp, STAMP_FS_FAT32, vfs_content_stamp,
     vfs_set_root_overlay,
     SectorRun, vfs_swapfile_open, vfs_swapfile_resize, vfs_swapfile_runs,
 };
+
+/// Claims of any mounted file system that `tid` holds. The panic path counts them with held mutexes: a contained task would never
+/// give one back.
+pub fn fs_claims_held_by(tid: u32) -> u32 {
+    #[cfg(feature = "usb-volume")]
+    let removable = fat32::fat32_claims_held_by_on(&usbvol::USB, tid);
+    #[cfg(not(feature = "usb-volume"))]
+    let removable = 0;
+    vfs_writes_held_by(tid) + fat32::fat32_claims_held_by(tid) + removable
+}
 
 pub use crash_log::{
     CRASH_LOG_PATH, CRASH_LOG_OLD_PATH, CRASH_LOG_CAP,

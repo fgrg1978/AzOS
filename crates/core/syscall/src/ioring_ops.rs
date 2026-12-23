@@ -5,8 +5,22 @@
 use azos_abi::cap::ty;
 use azos_abi::error::Status;
 use azos_decision::{record, Rule, Verdict};
-use azos_ipc::io_ring::{BlockStart, IoRingOps, OpResult, PinnedBuf, CALL_WORDS, IO_ERR_INVALID_PARAM};
+use azos_ipc::io_ring::{BlockStart, IoRingOps, OpResult, PinnedBuf, SharedWindow, CALL_WORDS, IO_ERR_INVALID_PARAM};
+use azos_net::socket::{
+    socket_connect_abort, socket_connect_poll, socket_connect_start, socket_is_datagram, socket_recv_labeled, socket_live,
+    socket_send, socket_stream_ended, Use, WireAddr, CONNECT_PENDING,
+};
+use azos_net::{ip::ETH_MTU, net_poll, poller_running};
 
+/// The most bytes one call moves between a ring window and the kernel: ring 3 can write the window
+/// meanwhile, so the consumer sees a kernel copy, never the window. A stream or a file takes the
+/// rest in the next call. At least a full Ethernet frame, so a datagram is never cut.
+const BOUNCE: usize = azos_abi::syscall_nr::IO_MAX_BYTES;
+const _: () = assert!(BOUNCE >= ETH_MTU + 14);
+
+fn bounce() -> core::mem::MaybeUninit<[u8; BOUNCE]> {
+    core::mem::MaybeUninit::uninit()
+}
 
 pub static KERNEL_IORING_OPS: IoRingOps = KERNEL_IORING_OPS_TABLE;
 
@@ -28,6 +42,7 @@ pub const KERNEL_IORING_OPS_TABLE: IoRingOps = IoRingOps {
     block_orphan,
     block_service,
     deadline_reached,
+    clock_now,
     notify_word,
     file_fsync,
     fsync_done,
@@ -41,6 +56,7 @@ pub const KERNEL_IORING_OPS_TABLE: IoRingOps = IoRingOps {
     net_accept,
     net_connect,
     net_connect_poll,
+    child_note,
 };
 
 azos_common::ro_hook! {
@@ -133,25 +149,33 @@ fn iface_allowed(owner_tid: u32, key: u16) -> bool {
 }
 
 
+/// The admission of an entry that stands for op `op`. An entry on a socket is admitted when the profile lists the op of either form
+/// a socket is held in; [`ring_socket_as`] asks for the one its handle is.
 fn op_allowed(owner_tid: u32, op: u16) -> bool {
+    use azos_sched::filter::FilterVerdict::Allow;
+    let object = crate::net_cap::object_op(op);
+    object.is_some_and(|o| op_verdict(owner_tid, o) == Some(Allow)) || op_listed(owner_tid, op)
+}
+
+fn op_verdict(owner_tid: u32, op: u16) -> Option<azos_sched::filter::FilterVerdict> {
     use azos_abi::invoke::{op_class, op_kind};
-    use azos_sched::filter::FilterVerdict;
     let (kind, class) = (op_kind(op), op_class(op));
-    let verdict = if runs_as(owner_tid) {
-        azos_sched::scheduler::current_op_verdict(kind, class)
-    } else {
-        match azos_sched::scheduler::task_op_verdict(owner_tid, kind, class) {
-            Some(v) => v,
-            None => return false,
-        }
-    };
-    match verdict {
-        FilterVerdict::Allow => true,
-        FilterVerdict::Audit => {
+    if runs_as(owner_tid) {
+        return Some(azos_sched::scheduler::current_op_verdict(kind, class));
+    }
+    azos_sched::scheduler::task_op_verdict(owner_tid, kind, class)
+}
+
+/// Does the owner's profile list `op` itself?
+fn op_listed(owner_tid: u32, op: u16) -> bool {
+    use azos_sched::filter::FilterVerdict;
+    match op_verdict(owner_tid, op) {
+        Some(FilterVerdict::Allow) => true,
+        Some(FilterVerdict::Audit) => {
             crate::handlers::record_seccomp_audit_for(owner_tid, azos_abi::syscall_nr::SYS_INVOKE as u16);
             true
         }
-        FilterVerdict::Deny | FilterVerdict::Personality => false,
+        Some(FilterVerdict::Deny | FilterVerdict::Personality) | None => false,
     }
 }
 
@@ -167,20 +191,22 @@ fn write_contained() -> bool {
 /// Not a task-hosted endpoint, and not a driver that may sleep. Neither goes to the worker: a nap there holds every ring's file entries.
 /// An expired deadline does not refuse the entry. A stop must land. The effect gate holds the effect to what is left.
 /// Deadline and label are the owner's, as `SYS_IPC_CALL` gives them; from the poller the deadline only.
-fn idl_call(owner_tid: u32, ep: u32, req: &[u64; CALL_WORDS], n: usize, deadline: u64, rep: &mut [u64; CALL_WORDS]) -> Result<(), i32> {
+fn idl_call(owner_tid: u32, ep: u64, req: &[u64; CALL_WORDS], n: usize, deadline: u64, rep: &mut [u64; CALL_WORDS]) -> Result<(), i32> {
     use azos_abi::ipc_msg::{MsgDesc, MSG_VERSION};
     use crate::ipc_deadline::Chain;
+    let ep = crate::caps::open_handle(owner_tid, ep).map_err(|e| e as i32)?.to_word();
     let me = azos_sched::current_task_slot().filter(|&(_, tid)| tid == owner_tid).map(|(idx, _)| idx);
     let dest = match me {
-        Some(idx) => crate::handlers::endpoint_dest_at(idx, owner_tid, ep),
+        Some(idx) => crate::handlers::endpoint_dest_at(idx, owner_tid, ep as azos_abi::cap::HandleWord),
         None => owner_dest(owner_tid, ep),
     };
     let Some(dest) = dest else { return Err(errno(Status::CapPerms)) };
     let Some(key) = azos_ipc::endpoint::host_key(dest.owner) else { return Err(errno(Status::Unsupported)) };
-    let who = match crate::khost::admit(key, owner_tid, ep, req[0]) {
+    let who = match crate::khost::admit(key, owner_tid, ep as azos_abi::cap::HandleWord, req[0]) {
         Ok(who) => who,
         Err(azos_caps::cap::CapError::Stale | azos_caps::cap::CapError::Revoked) => return Err(errno(Status::CapStale)),
-        Err(azos_caps::cap::CapError::Contained) => return Err(errno(Status::Again)),
+        Err(azos_caps::cap::CapError::Contained) => return Err(errno(Status::Contained)),
+        Err(azos_caps::cap::CapError::Spent) => return Err(errno(Status::Quota)),
         Err(_) => return Err(errno(Status::CapPerms)),
     };
     if !crate::khost::ring_served(key, who.badge) {
@@ -211,7 +237,7 @@ fn idl_call(owner_tid: u32, ep: u32, req: &[u64; CALL_WORDS], n: usize, deadline
         let label = match azos_ipc::endpoint::label::outgoing(owner_tid, 0) {
             0 => 0,
             l => azos_caps::cap_store::with_table(owner_tid, |t| {
-                azos_ipc::endpoint::label::declassified(t, azos_abi::cap::CapHandle(ep), l)
+                azos_ipc::endpoint::label::declassified(t, azos_abi::cap::CapHandle::from_word(ep).unwrap_or(azos_abi::cap::CAP_NULL), l)
             })
             .unwrap_or(l),
         };
@@ -227,8 +253,8 @@ fn idl_call(owner_tid: u32, ep: u32, req: &[u64; CALL_WORDS], n: usize, deadline
 
 /// The poller's cache and denial bucket are not the owner's.
 #[cold]
-fn owner_dest(owner_tid: u32, ep: u32) -> Option<azos_ipc::endpoint::Dest> {
-    match azos_ipc::endpoint::endpoint_resolve(owner_tid, ep) {
+fn owner_dest(owner_tid: u32, ep: azos_abi::cap::HandleWord) -> Option<azos_ipc::endpoint::Dest> {
+    match azos_ipc::endpoint::endpoint_resolve(owner_tid, ep as azos_abi::cap::HandleWord) {
         Ok(d) => Some(d),
         Err(e) => {
             if let azos_ipc::endpoint::EndpointCapError::Cap(e) = e {
@@ -240,98 +266,111 @@ fn owner_dest(owner_tid: u32, ep: u32) -> Option<azos_ipc::endpoint::Dest> {
 }
 
 /// Queued, never waited. `Ok(0)` is a closed window.
-fn net_send(owner_tid: u32, cap_raw: u32, data: *const u8, len: usize) -> OpResult {
-    use azos_abi::cap::{CapHandle, CapPerms};
-    use azos_caps::cap::{targets::Socket, Cap};
-    crate::rt_socket::rt_ring_socket_open(owner_tid)?;
-    let cap: Cap<Socket> = Cap::from_raw(CapHandle::from_raw(cap_raw));
-    let fd = match azos_caps::cap_store::with_table(owner_tid, |t| t.get_op(cap, CapPerms::WRITE, azos_abi::invoke::NODE_SEND)) {
-        Some(Ok(fd)) => fd as i32,
-        Some(Err(e)) => return refuse(owner_tid, ty::SOCKET, e),
-        None => return Err(errno(Status::Invalid)),
-    };
-    if azos_net::socket_owner(fd) != Some(owner_tid) {
-        crate::handlers::note_typed_denial_for(owner_tid, ty::SOCKET, azos_caps::cap::CapError::MissingPerms);
-        return Err(crate::handlers::E_PERM as i32);
-    }
+fn net_send(owner_tid: u32, cap_raw: u64, data: SharedWindow<'_>) -> OpResult {
+    use azos_abi::cap::CapPerms;
+    let fd = ring_socket(owner_tid, cap_raw, CapPerms::WRITE, azos_abi::invoke::NODE_SEND)?;
     // The stack bounds the send: a stream takes up to its MSS and says how much, a datagram the link cannot carry is refused.
-    // SAFETY: `dispatch_sqe` bounded the window inside the ring's buffer.
-    let src = unsafe { core::slice::from_raw_parts(data, len) };
-    Ok(azos_net::socket::socket_send(fd, src))
+    if data.len() > BOUNCE && socket_is_datagram(fd) {
+        return Ok(-1);
+    }
+    let mut tmp = bounce();
+    let src = crate::handlers::bounce_zeroed(&mut tmp, data.len().min(BOUNCE));
+    data.copy_out(src);
+    socket_answer(owner_tid, fd, socket_send(ring_use(owner_tid, fd), src))
 }
 
 /// Straight into the window. It is kernel memory. `0` on a stream is also an empty datagram.
-fn net_recv(owner_tid: u32, cap_raw: u32, buf: *mut u8, len: usize) -> OpResult {
-    use azos_abi::cap::{CapHandle, CapPerms};
-    use azos_caps::cap::{targets::Socket, Cap};
+fn net_recv(owner_tid: u32, cap_raw: u64, buf: SharedWindow<'_>) -> OpResult {
+    use azos_abi::cap::CapPerms;
     crate::rt_socket::rt_ring_socket_open(owner_tid)?;
-    if len == 0 {
+    if buf.is_empty() {
         return Err(IO_ERR_INVALID_PARAM);
     }
-    let cap: Cap<Socket> = Cap::from_raw(CapHandle::from_raw(cap_raw));
-    let fd = match azos_caps::cap_store::with_table(owner_tid, |t| t.get_op(cap, CapPerms::READ, azos_abi::invoke::NODE_RECV)) {
-        Some(Ok(fd)) => fd as i32,
-        Some(Err(e)) => return refuse(owner_tid, ty::SOCKET, e),
-        None => return Err(errno(Status::Invalid)),
-    };
-    if azos_net::socket_owner(fd) != Some(owner_tid) {
-        crate::handlers::note_typed_denial_for(owner_tid, ty::SOCKET, azos_caps::cap::CapError::MissingPerms);
-        return Err(crate::handlers::E_PERM as i32);
-    }
+    let fd = ring_socket(owner_tid, cap_raw, CapPerms::READ, azos_abi::invoke::NODE_RECV)?;
     // Only when no net-poll task runs, as the typed call does.
-    if !azos_net::poller_running() {
-        azos_net::net_poll();
+    if !poller_running() {
+        net_poll();
     }
-    // SAFETY: `dispatch_sqe` bounded `buf..buf + len` inside the ring's data
-    // buffer or a registered buffer, both kernel memory its claim keeps alive.
-    let dst = unsafe { core::slice::from_raw_parts_mut(buf, len.min(i32::MAX as usize)) };
-    let n = azos_net::socket::socket_recv(fd, dst);
-    if n == -1 && azos_net::socket::socket_stream_ended(fd) {
+    let mut tmp = bounce();
+    let dst = crate::handlers::bounce_zeroed(&mut tmp, buf.len().min(BOUNCE));
+    let (n, label) = socket_recv_labeled(fd, dst);
+    if label != 0 {
+        azos_ipc::endpoint::label::absorb(owner_tid, label);
+    }
+    if n == -1 && socket_stream_ended(fd) {
         return Ok(Status::Eof.to_syscall_ret() as i32);
+    }
+    if n > 0 {
+        buf.copy_in(&dst[..(n as usize).min(dst.len())]);
+    }
+    socket_answer(owner_tid, fd, n)
+}
+
+/// The socket a capability in the owner's table names. Holding it is the whole authority, as in the typed calls.
+fn ring_socket(owner_tid: u32, cap_raw: u64, need: azos_abi::cap::CapPerms, op: u16) -> Result<i32, i32> {
+    ring_socket_as(owner_tid, cap_raw, need, op).map(|(fd, ..)| fd)
+}
+
+/// [`ring_socket`], the op the entry is on this handle, which the owner's profile must list, and what an accept holds its
+/// peer to: no other entry on a network object names an address.
+fn ring_socket_as(owner_tid: u32, cap_raw: u64, need: azos_abi::cap::CapPerms, op: u16) -> Result<(i32, u16, azos_caps::cap_store::net_scope::Under), i32> {
+    use crate::net_cap;
+    crate::rt_socket::rt_ring_socket_open(owner_tid)?;
+    let handle = crate::caps::open_handle(owner_tid, cap_raw).map_err(|e| e as i32)?;
+    let Some(op) = net_cap::ring_op(handle, op) else {
+        return Err(cap_errno(azos_caps::cap::CapError::WrongKind));
+    };
+    let kind = net_cap::type_of_op(op);
+    if !op_listed(owner_tid, op) {
+        return Err(azos_ipc::io_ring::IO_ERR_SECCOMP);
+    }
+    match azos_caps::cap_store::with_table(owner_tid, |t| net_cap::resolve_in(t, handle, need, op)) {
+        Some(Ok((fd, under))) if socket_live(fd as i32) || cfg!(feature = "socket-closed-unnamed-canary") => Ok((fd as i32, op, under)),
+        Some(Ok(_)) => Err(refused(owner_tid, kind, azos_caps::cap::CapError::Stale)),
+        Some(Err(e)) => Err(refused(owner_tid, kind, e)),
+        None => Err(errno(Status::Invalid)),
+    }
+}
+
+/// The entry is the ring owner's use of the socket, whoever owns the socket and whichever task runs the pass.
+fn ring_use(owner_tid: u32, fd: i32) -> Use {
+    if cfg!(feature = "ring-caller-unasked-canary") {
+        return fd.into();
+    }
+    crate::handlers::socket_use_by(fd, owner_tid)
+}
+
+/// `n`, or `CapStale` for a bare -1 from an operation whose socket closed while it ran.
+fn socket_answer(owner_tid: u32, fd: i32, n: i32) -> OpResult {
+    if n == -1 && !socket_live(fd) && !cfg!(feature = "socket-closed-unnamed-canary") {
+        return refuse(owner_tid, ty::SOCKET, azos_caps::cap::CapError::Stale);
     }
     Ok(n)
 }
 
-
-fn ring_socket(owner_tid: u32, cap_raw: u32, need: azos_abi::cap::CapPerms, op: u16) -> Result<i32, i32> {
-    use azos_abi::cap::CapHandle;
-    use azos_caps::cap::{targets::Socket, Cap};
-    crate::rt_socket::rt_ring_socket_open(owner_tid)?;
-    let cap: Cap<Socket> = Cap::from_raw(CapHandle::from_raw(cap_raw));
-    let fd = match azos_caps::cap_store::with_table(owner_tid, |t| t.get_op(cap, need, op)) {
-        Some(Ok(fd)) => fd as i32,
-        Some(Err(e)) => return refuse(owner_tid, ty::SOCKET, e),
-        None => return Err(errno(Status::Invalid)),
-    };
-    if azos_net::socket_owner(fd) != Some(owner_tid) {
-        crate::handlers::note_typed_denial_for(owner_tid, ty::SOCKET, azos_caps::cap::CapError::MissingPerms);
-        return Err(crate::handlers::E_PERM as i32);
-    }
-    Ok(fd)
-}
-
 /// Stamped the owner's. The poller's task owns nothing. `None` parks the entry.
-fn net_accept(owner_tid: u32, cap_raw: u32) -> Option<OpResult> {
+fn net_accept(owner_tid: u32, cap_raw: u64) -> Option<Result<u64, i32>> {
     use azos_abi::cap::CapPerms;
-    let fd = match ring_socket(owner_tid, cap_raw, CapPerms::READ, azos_abi::invoke::NODE_ACCEPT) {
-        Ok(fd) => fd,
+    let (fd, op, under) = match ring_socket_as(owner_tid, cap_raw, CapPerms::READ, azos_abi::invoke::NODE_ACCEPT) {
+        Ok(r) => r,
         Err(e) => return Some(Err(e)),
     };
     if write_contained() {
         return Some(Err(crate::handlers::E_CONTAINED as i32));
     }
-    if !azos_net::poller_running() {
-        azos_net::net_poll();
+    if !poller_running() {
+        net_poll();
     }
-    match crate::handlers::accept_into(fd, owner_tid, owner_tid) {
-        Ok(h) => Some(Ok(h as i32)),
+    match crate::handlers::accept_into(fd, owner_tid, owner_tid, op, &under) {
+        Ok(h) => Some(Ok(crate::caps::seal_handle(owner_tid, h))),
         Err(e) if e == errno(Status::Again) as i64 => None,
+        Err(-1) => Some(Err(socket_answer(owner_tid, fd, -1).unwrap_or_else(|e| e))),
         Err(e) => Some(Err(e as i32)),
     }
 }
 
 /// No wait. A deadline already past is `Deadline`, before anything leaves.
-fn net_connect(owner_tid: u32, cap_raw: u32, req: &azos_abi::net::ConnectReq) -> OpResult {
+fn net_connect(owner_tid: u32, cap_raw: u64, req: &azos_abi::net::ConnectReq) -> OpResult {
     use azos_abi::cap::CapPerms;
     let fd = ring_socket(owner_tid, cap_raw, CapPerms::WRITE, azos_abi::invoke::NODE_CONNECT)?;
     if write_contained() {
@@ -341,23 +380,23 @@ fn net_connect(owner_tid: u32, cap_raw: u32, req: &azos_abi::net::ConnectReq) ->
     if d != u64::MAX && deadline_reached(d) {
         return Err(errno(Status::Deadline));
     }
-    Ok(azos_net::socket::socket_connect_start(fd, &azos_net::socket::WireAddr::from_native(&req.to)))
+    socket_answer(owner_tid, fd, socket_connect_start(ring_use(owner_tid, fd), &WireAddr::from_native(&req.to)))
 }
 
 /// Resolved again. A revoke ends the entry. No deadline of its own means the SYN retries end it.
-fn net_connect_poll(owner_tid: u32, cap_raw: u32, deadline_ns: u64, attempt: u32) -> Option<OpResult> {
+fn net_connect_poll(owner_tid: u32, cap_raw: u64, deadline_ns: u64, attempt: u32) -> Option<OpResult> {
     use azos_abi::cap::CapPerms;
     let fd = match ring_socket(owner_tid, cap_raw, CapPerms::WRITE, azos_abi::invoke::NODE_CONNECT) {
         Ok(fd) => fd,
         Err(e) => return Some(Err(e)),
     };
-    match azos_net::socket::socket_connect_poll(fd, attempt) {
-        azos_net::socket::CONNECT_PENDING if deadline_ns != u64::MAX && deadline_reached(deadline_ns) => {
-            azos_net::socket::socket_connect_abort(fd, attempt);
+    match socket_connect_poll(fd, attempt) {
+        CONNECT_PENDING if deadline_ns != u64::MAX && deadline_reached(deadline_ns) => {
+            socket_connect_abort(fd, attempt);
             Some(Ok(errno(Status::TimedOut)))
         }
-        azos_net::socket::CONNECT_PENDING => None,
-        r => Some(Ok(r)),
+        CONNECT_PENDING => None,
+        r => Some(socket_answer(owner_tid, fd, r)),
     }
 }
 
@@ -368,15 +407,21 @@ fn cap_errno(e: azos_caps::cap::CapError) -> i32 {
         CapError::Stale | CapError::Revoked => Status::CapStale,
         CapError::WrongKind => Status::CapKind,
         CapError::MissingPerms => Status::CapPerms,
-        CapError::Contained => Status::Again,
+        CapError::Contained => Status::Contained,
+        CapError::Spent | CapError::OverQuota => Status::Quota,
         CapError::NoSpace => Status::TableFull,
     })
 }
 
 
 fn refuse(owner_tid: u32, kind: azos_abi::cap::CapType, e: azos_caps::cap::CapError) -> OpResult {
+    Err(refused(owner_tid, kind, e))
+}
+
+/// The errno of a refusal, recorded.
+fn refused(owner_tid: u32, kind: azos_abi::cap::CapType, e: azos_caps::cap::CapError) -> i32 {
     crate::handlers::note_typed_denial_for(owner_tid, kind, e);
-    Err(cap_errno(e))
+    cap_errno(e)
 }
 
 /// The reason a typed call gives a handle without the permission.
@@ -385,8 +430,8 @@ fn note_denial(owner_tid: u32, kind: azos_abi::cap::CapType) {
 }
 
 
-fn file_io(owner_tid: u32, cap_raw: u32, write: bool, buf: *mut u8, len: usize) -> OpResult {
-    use azos_abi::cap::{CapHandle, CapPerms};
+fn file_io(owner_tid: u32, cap_raw: u64, place: azos_abi::fs::Place, write: bool, buf: SharedWindow<'_>) -> OpResult {
+    use azos_abi::cap::CapPerms;
     use azos_caps::cap::{targets::File, Cap};
     let (need, op) = if write {
         (CapPerms::WRITE, azos_abi::invoke::NODE_WRITE)
@@ -394,7 +439,7 @@ fn file_io(owner_tid: u32, cap_raw: u32, write: bool, buf: *mut u8, len: usize) 
         (CapPerms::READ, azos_abi::invoke::NODE_READ)
     };
     let Some(ops) = crate::file_ops::file_ops() else { return Err(errno(Status::Unsupported)) };
-    let cap: Cap<File> = Cap::from_raw(CapHandle::from_raw(cap_raw));
+    let cap: Cap<File> = Cap::from_raw(crate::caps::open_handle(owner_tid, cap_raw).map_err(|e| e as i32)?);
     let fd = match azos_caps::cap_store::with_table(owner_tid, |t| t.get_op(cap, need, op)) {
 
         Some(Ok(fd)) if azos_caps::file_cap::is_tree_resource(fd) => {
@@ -404,27 +449,45 @@ fn file_io(owner_tid: u32, cap_raw: u32, write: bool, buf: *mut u8, len: usize) 
         Some(Err(e)) => return refuse(owner_tid, ty::FILE, e),
         None => return Err(errno(Status::Invalid)),
     };
-    // The owner's descriptor. `read`/`write` ask about the runner, and the poller admits every descriptor.
-    let n = if write {
-        // SAFETY: `dispatch_sqe` bounded `[buf, buf + len)` inside the ring's
-        // data buffer, which the in-flight claim keeps allocated. Ring 3 maps
-        // that page RW and may write it during the pass, so the slice is not
-        // kept past the call: the filesystem copies each byte once, as payload.
-        ops.write_as(owner_tid, fd, unsafe { core::slice::from_raw_parts(buf, len) })
-    } else {
-        // SAFETY: the same bound and claim as the write arm; the filesystem
-        // fills the slice once and keeps no reference to it.
-        ops.read_as(owner_tid, fd, unsafe { core::slice::from_raw_parts_mut(buf, len) })
-    };
+    let mut done = 0usize;
+    let mut first = 0i64;
+    let mut tmp = bounce();
+    loop {
+        let step = (buf.len() - done).min(BOUNCE);
+        let Some(win) = buf.part(done, step) else { break };
+        let chunk = crate::handlers::bounce_zeroed(&mut tmp, step);
+        let n = if write {
+            win.copy_out(chunk);
+            ops.write(fd, place.after(done), chunk)
+        } else {
+            let n = ops.read(fd, place.after(done), chunk);
+            if n > 0 {
+                win.copy_in(&chunk[..(n as usize).min(step)]);
+            }
+            n
+        };
+        if done == 0 {
+            first = n;
+        }
+        if n <= 0 {
+            break;
+        }
+        let took = (n as usize).min(step);
+        done += took;
+        if took < step || done == buf.len() {
+            break;
+        }
+    }
+    let n = if done > 0 { done as i64 } else { first };
     Ok(n.clamp(i32::MIN as i64, i32::MAX as i64) as i32)
 }
 
 /// Asked, not waited. The flusher completes the entry.
-fn file_fsync(owner_tid: u32, cap_raw: u32) -> azos_ipc::io_ring::OpResult64 {
-    use azos_abi::cap::{CapHandle, CapPerms};
+fn file_fsync(owner_tid: u32, cap_raw: u64) -> azos_ipc::io_ring::OpResult64 {
+    use azos_abi::cap::CapPerms;
     use azos_caps::cap::{targets::File, Cap};
     let Some(ops) = crate::file_ops::file_ops() else { return Err(errno(Status::Unsupported)) };
-    let cap: Cap<File> = Cap::from_raw(CapHandle::from_raw(cap_raw));
+    let cap: Cap<File> = Cap::from_raw(crate::caps::open_handle(owner_tid, cap_raw).map_err(|e| e as i32)?);
     let fd = match azos_caps::cap_store::with_table(owner_tid, |t| t.get_op(cap, CapPerms::NONE, azos_abi::invoke::NODE_FSYNC)) {
         Some(Ok(fd)) if azos_caps::file_cap::is_tree_resource(fd) => {
             return refuse(owner_tid, ty::FILE, azos_caps::cap::CapError::WrongKind).map(|_| 0)
@@ -433,7 +496,7 @@ fn file_fsync(owner_tid: u32, cap_raw: u32) -> azos_ipc::io_ring::OpResult64 {
         Some(Err(e)) => return refuse(owner_tid, ty::FILE, e).map(|_| 0),
         None => return Err(errno(Status::Invalid)),
     };
-    ops.fsync_request_as(owner_tid, fd).map_err(|e| e.clamp(i32::MIN as i64, -1) as i32)
+    ops.fsync_request(fd).map_err(|e| e.clamp(i32::MIN as i64, -1) as i32)
 }
 
 
@@ -450,14 +513,19 @@ fn deadline_reached(deadline_ns: u64) -> bool {
     now() >= azos_abi::time::ns_to_ticks_ceil(deadline_ns, TIMER_FREQ)
 }
 
+/// The offsets and the monotonic time they apply to, read in one place.
+fn clock_now() -> (azos_abi::time::ClockOffsets, u64) {
+    (azos_mm::vdso::clock_offsets(), azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::TIMER_FREQ))
+}
+
 /// The word is loaded with the region table locked. Frames return to the PMM only under that lock.
-fn notify_word(owner_tid: u32, shm_cap: u32, offset: u32) -> Result<u32, i32> {
-    use azos_abi::cap::{CapHandle, CapPerms};
+fn notify_word(owner_tid: u32, shm_cap: u64, offset: u32) -> Result<u32, i32> {
+    use azos_abi::cap::CapPerms;
     use azos_caps::cap::{targets::Shm, Cap};
     if offset % 4 != 0 {
         return Err(errno(Status::Invalid));
     }
-    let cap: Cap<Shm> = Cap::from_raw(CapHandle::from_raw(shm_cap));
+    let cap: Cap<Shm> = Cap::from_raw(crate::caps::open_handle(owner_tid, shm_cap).map_err(|e| e as i32)?);
     let r = match azos_caps::cap_store::with_table(owner_tid, |t| {
         t.get_op(cap, CapPerms::READ, crate::invoke::class_op(ty::SHM, azos_abi::invoke::CLASS_WAIT))
     }) {
@@ -477,6 +545,20 @@ fn notify_word(owner_tid: u32, shm_cap: u32, offset: u32) -> Result<u32, i32> {
     }
 }
 
+/// The notice goes to the process that owns the ring, as `DOMAIN_WAIT` gives it to the process that calls.
+fn child_note(owner_tid: u32, domain: u64) -> Option<OpResult> {
+    use azos_sched::WaitpidMiss;
+    let key = match crate::domain_cap::resolve_end(owner_tid, domain, azos_abi::cap::CapPerms::READ, azos_abi::invoke::DOMAIN_WAIT) {
+        Ok(k) => k,
+        Err(e) => return Some(Err(e as i32)),
+    };
+    match azos_sched::take_exit_note_of_domain(owner_tid, key) {
+        Ok((_, note)) => Some(Ok(note)),
+        Err(WaitpidMiss::NotYet) => None,
+        Err(WaitpidMiss::NotOurs) => Some(Err(errno(Status::NotChild))),
+    }
+}
+
 /// A pin is a reference, not an object-table slot, so `MAX_MEMOBJS` is untouched. One contiguous run. A shared frame is `Busy`.
 fn memobj_errno(owner_tid: u32, e: azos_ipc::memobj::MemObjError) -> i32 {
     use azos_ipc::memobj::MemObjError;
@@ -492,15 +574,14 @@ fn shm_refusal(owner_tid: u32, c: azos_caps::cap::CapError) -> i32 {
     cap_errno(c)
 }
 
-fn buf_pin(owner_tid: u32, shm_cap: u32, offset: u32, len: u32) -> Result<PinnedBuf, i32> {
-    use azos_abi::cap::CapHandle;
+fn buf_pin(owner_tid: u32, shm_cap: u64, offset: u32, len: u32) -> Result<PinnedBuf, i32> {
     use azos_caps::cap::{targets::Shm, Cap, CapError};
-    use azos_ipc::memobj::{self, MemKind, ATTR_NO_KERNEL_MAP, MAX_MEMOBJ_PAGES};
+    use azos_ipc::memobj::{self, MemKind, ATTR_NO_KERNEL_MAP, MEMOBJ_RUN_PAGES};
     let page = azos_arch::PAGE_SIZE;
     let Some(end) = (offset as usize).checked_add(len as usize).filter(|_| len != 0) else {
         return Err(IO_ERR_INVALID_PARAM);
     };
-    let cap: Cap<Shm> = Cap::from_raw(CapHandle::from_raw(shm_cap));
+    let cap: Cap<Shm> = Cap::from_raw(crate::caps::open_handle(owner_tid, shm_cap).map_err(|e| e as i32)?);
     let grant = match azos_caps::cap_store::with_table(owner_tid, |t| {
         memobj::memobj_resolve_map(t, cap, azos_abi::invoke::MEMOBJ_ACQUIRE)
     }) {
@@ -521,27 +602,29 @@ fn buf_pin(owner_tid: u32, shm_cap: u32, offset: u32, len: u32) -> Result<Pinned
         Ok(None) => return Err(IO_ERR_INVALID_PARAM),
         Err(e) => return Err(memobj_errno(owner_tid, e)),
     }
-    let mut frames = [0usize; MAX_MEMOBJ_PAGES];
-    if let Err(e) = memobj::memobj_frames_pin(grant.r, &mut frames) {
+    let (first, last) = (offset as usize / page, (end - 1) / page);
+    let mut frames = [0usize; MEMOBJ_RUN_PAGES];
+    let frames = frames.get_mut(..last - first + 1).ok_or(IO_ERR_INVALID_PARAM)?;
+    if let Err(e) = memobj::memobj_frames_pin_at(grant.r, first, frames) {
         return Err(memobj_errno(owner_tid, e));
     }
-    let (first, last) = (offset as usize / page, (end - 1) / page);
     // After the pin, so a share taken since the capability check is seen.
-    let cow = azos_ipc::memobj::memobj_describe_ref(grant.r).map_or(u64::MAX, |d| d.cow_shared);
-    let shared = (first..=last).any(|k| cow & (1u64 << k) != 0);
-    let contiguous = (first..=last).all(|k| frames[k] == frames[first] + (k - first) * page);
+    let shared = !memobj::memobj_describe_ref(grant.r).is_ok_and(|d| d.cow_shared == 0);
+    let contiguous = frames.iter().enumerate().all(|(k, &f)| f == frames[0] + k * page);
     if shared || !contiguous {
         memobj::memobj_frames_unpin(grant.r);
         return Err(if shared { errno(Status::Busy) } else { IO_ERR_INVALID_PARAM });
     }
-    Ok(PinnedBuf { r: grant.r, kva: frames[first] + offset as usize % page })
+    Ok(PinnedBuf { r: grant.r, kva: frames[0] + offset as usize % page })
 }
 
 fn buf_unpin(r: u32) {
     azos_ipc::memobj::memobj_frames_unpin(r);
 }
 
-/// Released or moved, the frames are somebody else's. A use would leak them or overwrite them.
+/// Released or moved, the frames are somebody else's. A use would leak them or overwrite them. The kernel writes into a buffer only while the owner's mapping was made with write authority: a mapping made again through a read capability is no sink.
+///
+/// Canary `buf-sink-rights-ignored-canary`: any mapping is a sink.
 fn buf_usable(owner_tid: u32, r: u32, sink: bool) -> bool {
     use azos_ipc::memobj::{self, MemPerms, PurgeState};
     if !matches!(memobj::memobj_mapping_of_ref(owner_tid, r), Ok(Some(_))) {
@@ -549,7 +632,7 @@ fn buf_usable(owner_tid: u32, r: u32, sink: bool) -> bool {
     }
     memobj::memobj_describe_ref(r).is_ok_and(|d| {
         d.purge != PurgeState::Purged && (!sink || d.perms == MemPerms::ReadWrite)
-    })
+    }) && (!sink || cfg!(feature = "buf-sink-rights-ignored-canary") || memobj::memobj_mapping_may_write_ref(owner_tid, r))
 }
 
 // The table keeps the bounce buffer. The ring holds a token. Orphan free runs under the ring lock, where nothing may be freed.
@@ -588,6 +671,8 @@ struct Pending {
     lba: u64,
     count: u32,
     result: i32,
+    /// When the device must have started it (monotonic ns), 0 for no limit.
+    due: u64,
     ticket: Option<RawTicket>,
     kbuf: crate::block_host::BilledBounce,
 }
@@ -602,6 +687,7 @@ impl Pending {
         lba: 0,
         count: 0,
         result: 0,
+        due: 0,
         ticket: None,
         kbuf: crate::block_host::BilledBounce::EMPTY,
     };
@@ -639,7 +725,17 @@ fn block_gate(owner_tid: u32, write: bool, sector: u64) -> Result<(), i32> {
     Ok(())
 }
 
-fn block_start(owner_tid: u32, badge: u32, write: bool, sector: u64, buf: *const u8, len: usize) -> BlockStart {
+/// When the device must have started a run, or 0: the ceiling of the call the ring's owner works
+/// under, which the kernel keeps. The deadline ring 3 wrote counts only with Kconfig
+/// `IORING_BLOCK_OWN_DEADLINE`: an earlier one starts before other Domains' requests.
+fn block_due(owner_tid: u32, asked: u64) -> u64 {
+    let held = azos_sched::idx_for_tid(owner_tid).map_or(0, |idx| crate::ipc_deadline::held_ceiling(idx, owner_tid));
+    let own = azos_limits::IORING_BLOCK_OWN_DEADLINE || cfg!(feature = "ioring-own-deadline-always-canary");
+    if own { crate::ipc_deadline::sooner(asked, held) } else { held }
+}
+
+fn block_start(owner_tid: u32, badge: u32, write: bool, sector: u64, buf: SharedWindow<'_>, asked: u64) -> BlockStart {
+    let len = buf.len();
     let max = match blkdev::raw_max_sectors() {
         Some(m) if PENDING_SLOTS != 0 => m,
         _ => return BlockStart::Unqueueable,
@@ -655,14 +751,18 @@ fn block_start(owner_tid: u32, badge: u32, write: bool, sector: u64, buf: *const
         // A write of this range has not reached the device. That waits, so the submit does not do it.
         return BlockStart::Dirty;
     }
+    let due = block_due(owner_tid, asked);
+    let within_ns = match due {
+        0 => 0,
+        _ if deadline_reached(due) => return BlockStart::Refused(errno(Status::Deadline)),
+        _ => due.saturating_sub(azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::TIMER_FREQ)).max(1),
+    };
     // The submit may be a real-time task's own pass, so the charge is atomic.
     let Some(mut kbuf) = crate::block_host::BilledBounce::new(owner_tid, len, true) else {
         return BlockStart::Refused(errno(Status::NoMemory));
     };
     if write {
-        // SAFETY: `dispatch_block` bounded `[buf, buf + len)` inside the
-        // ring's data buffer, which ring 3 maps RW: copied once, as payload.
-        unsafe { core::ptr::copy_nonoverlapping(buf, kbuf.as_mut_ptr(), len) };
+        buf.copy_out(&mut kbuf);
     }
     let owner = owner_key(owner_tid);
     let queued = {
@@ -673,7 +773,7 @@ fn block_start(owner_tid: u32, badge: u32, write: bool, sector: u64, buf: *const
                 // SAFETY: the buffer is `count * 512` bytes and moves into the
                 // slot below, where it stays until the request is collected;
                 // moving a `Vec` does not move its heap block.
-                match unsafe { blkdev::submit_raw(owner, write, lba, count, kbuf.as_mut_ptr()) } {
+                match unsafe { blkdev::submit_raw(owner, write, lba, count, within_ns, kbuf.as_mut_ptr()) } {
                     Err(()) => Err(kbuf),
                     Ok(ticket) => {
                         let p = &mut t[i];
@@ -687,6 +787,7 @@ fn block_start(owner_tid: u32, badge: u32, write: bool, sector: u64, buf: *const
                             lba,
                             count,
                             result: 0,
+                            due,
                             ticket: Some(ticket),
                             kbuf,
                         };
@@ -705,7 +806,7 @@ fn block_start(owner_tid: u32, badge: u32, write: bool, sector: u64, buf: *const
 }
 
 
-fn block_poll(token: u32, out: *mut u8, len: usize) -> Option<i32> {
+fn block_poll(token: u32, out: SharedWindow<'_>) -> Option<i32> {
     let (idx, gen) = ((token & 0xFFFF) as usize, (token >> 16) as u16);
     let (result, write, kbuf) = {
         let mut t = PENDING.lock_irqsave();
@@ -724,10 +825,7 @@ fn block_poll(token: u32, out: *mut u8, len: usize) -> Option<i32> {
         r
     };
     if result > 0 && !write {
-        let n = kbuf.len().min(len);
-        // SAFETY: `out` is the entry's window of the ring page, bounded when
-        // the entry parked, and the pass that asks holds the ring's claim.
-        unsafe { core::ptr::copy_nonoverlapping(kbuf.as_ptr(), out, n) };
+        out.copy_in(&kbuf);
     }
     Some(result)
 }
@@ -800,7 +898,12 @@ fn block_service() -> bool {
                 LIVE.fetch_sub(1, Ordering::AcqRel);
                 garbage = core::mem::take(&mut p.kbuf);
             } else {
-                p.result = if r.is_ok() { (count as usize * azos_devif::block::SECTOR_BYTES) as i32 } else { errno(Status::Io) };
+                p.result = match r {
+                    Ok(()) => (count as usize * azos_devif::block::SECTOR_BYTES) as i32,
+                    // Not started in time, not a bad disk.
+                    Err(()) if p.due != 0 && deadline_reached(p.due) => errno(Status::Deadline),
+                    Err(()) => errno(Status::Io),
+                };
                 p.state = PState::Done;
             }
         }
@@ -818,7 +921,7 @@ mod size_tests {
     #[test]
     fn a_pending_slot_is_the_size_the_kconfig_help_quotes() {
         if usize::BITS == 64 {
-            assert_eq!(core::mem::size_of::<Pending>(), 72, "update the Kconfig help");
+            assert_eq!(core::mem::size_of::<Pending>(), 80, "update the Kconfig help");
         }
     }
 }

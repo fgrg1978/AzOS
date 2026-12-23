@@ -59,6 +59,13 @@ fn discover(dtb_ptr: usize) -> Option<Found> {
     if let Some(info) = azos_display::qemu_display_init() {
         return direct("ramfb", info);
     }
+    #[cfg(feature = "x86-efi")]
+    if let Some(f) = azos_arch::firmware::platform::platform().efi.map(|e| e.gop).filter(|f| f.base != 0) {
+        return direct("efi-gop", FbInfo {
+            phys: f.base, width: f.width, height: f.height, stride: f.pitch,
+            format: PixelFormat::new(32, f.red_shift, f.red_size, f.green_shift, f.green_size, f.blue_shift, f.blue_size),
+        });
+    }
     #[cfg(feature = "x86-limine")]
     if let Some(f) = crate::entry::x86_64::ext::limine::framebuffer() {
         return direct(

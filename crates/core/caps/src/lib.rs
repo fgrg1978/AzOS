@@ -10,5 +10,6 @@ pub mod authority_policy;
 pub mod file_cap;
 pub mod seccomp;
 pub mod spawn_policy;
+pub mod swap_cap;
 
 use azos_sched::{filter, scheduler, task};

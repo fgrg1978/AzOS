@@ -6,7 +6,7 @@
   1. spdx_headers.py --c-runtime-notice names musl and compiler-rt, their
      copyright lines and the MIT permission text, and not the other holder's
      copyright line that LICENSES/MIT.txt starts with;
-  2. every recipe of mk/images.mk that copies BUSYBOX.ELF or LXTHR.ELF onto a
+  2. every recipe of mk/images.mk that copies LXTHR.ELF onto a
      volume also puts CRUNTIME.TXT on it (`$(volume_c_runtime)`).
   3. tools/gate/netboot/stage_x86.sh, which builds the netboot TFTP root and
      its HTTP Boot image, puts Limine's licence on both as LIMINE.TXT.
@@ -26,7 +26,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../
 import azos_tools  # noqa: E402
 
 ROOT = azos_tools.ROOT
-CARRIES = re.compile(r"::(BUSYBOX|LXTHR)\.ELF")
+CARRIES = re.compile(r"::LXTHR\.ELF")
 CALL = "$(volume_c_runtime)"
 
 
@@ -65,7 +65,7 @@ def main():
         mk = mk.replace(CALL, "")
     carriers = [b for b in volume_recipes(mk) if CARRIES.search(b)]
     if not carriers:
-        failures.append("no recipe copies BUSYBOX.ELF or LXTHR.ELF: the check scans nothing")
+        failures.append("no recipe copies LXTHR.ELF: the check scans nothing")
     for b in carriers:
         if CALL not in b:
             failures.append("a volume with " + CARRIES.search(b).group(0) + " has no CRUNTIME.TXT: " + b.splitlines()[0][:80])

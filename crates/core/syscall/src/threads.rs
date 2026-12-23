@@ -25,7 +25,7 @@ pub fn sys_thread_create(
         minted.is_some()
     });
     match minted {
-        Some(h) if r > 0 => i64::from(h.as_raw()),
+        Some(h) if r > 0 => crate::caps::seal_ret(me, h),
         Some(h) => {
             crate::thread_cap::unmint(me, h);
             r

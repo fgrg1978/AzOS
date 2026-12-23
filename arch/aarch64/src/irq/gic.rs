@@ -273,7 +273,7 @@ pub fn route_spi(intid: u32, mpidr: u64, edge: bool) {
 /// `ICFGR` covers 16 INTIDs, so this takes [`ROUTE_LOCK`].
 /// Taken with DAIF.I set, so a same-hart task cannot preempt the holder and then spin on the lock.
 #[cfg(target_arch = "aarch64")]
-fn route_spi_raw(intid: u32, mpidr: u64, edge: bool) {
+pub(crate) fn route_spi_raw(intid: u32, mpidr: u64, edge: bool) {
     // BCM2836 has no per-line target and no trigger bit. GPU lines share one
     // core, and every line is level, so enabling is the whole route.
     if super::bcm2836::active() {
@@ -340,7 +340,7 @@ pub fn disable_spi(intid: u32) {
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 static KERNEL_SPI: [AtomicU32; 32] = [const { AtomicU32::new(0) }; 32];
-/// Cleared at task exit by [`user_spi_release`], which masks first.
+/// Cleared at task exit, once the line is masked.
 static USER_SPI: [AtomicU32; 32] = [const { AtomicU32::new(0) }; 32];
 /// Written once at boot, before any bind.
 static DTB_DESCRIBED: [AtomicU32; 32] = [const { AtomicU32::new(0) }; 32];
@@ -403,8 +403,13 @@ pub fn note_spi_limit_lines(lines: u32) {
     SPI_LIMIT.store(lines.min(1020), Ordering::Relaxed);
 }
 
+/// One past the highest SPI the distributor has.
+pub fn spi_limit() -> u32 {
+    SPI_LIMIT.load(Ordering::Relaxed)
+}
+
 pub fn user_spi_implemented(intid: u32) -> bool {
-    user_spi_in_range(intid) && intid < SPI_LIMIT.load(Ordering::Relaxed)
+    user_spi_in_range(intid) && intid < spi_limit()
 }
 
 pub fn user_spi_bindable(intid: u32) -> bool {
@@ -429,27 +434,6 @@ pub fn user_spi_unmark(intid: u32) -> bool {
         return false;
     }
     spi_clear(&USER_SPI, intid);
-    true
-}
-
-/// Mask first. A PE that already sees the line unowned must not take it unmasked.
-#[cfg(target_arch = "aarch64")]
-pub fn user_spi_release(intid: u32) {
-    if !user_spi_owned(intid) {
-        return;
-    }
-    disable_spi(intid);
-    let _ = user_spi_unmark(intid);
-}
-
-/// Enables on every call. A driver that died before ACK left the line masked.
-/// A disabled SPI keeps its pending bit, so the later enable still sees the edge.
-#[cfg(target_arch = "aarch64")]
-pub fn user_spi_bind(intid: u32, mpidr: u64) -> bool {
-    if !user_spi_implemented(intid) || !user_spi_mark(intid) {
-        return false;
-    }
-    route_spi_raw(intid, mpidr, dtb_trigger(intid).unwrap_or(false));
     true
 }
 
@@ -622,9 +606,16 @@ pub const fn typer_cpu_number(typer: u64) -> u16 {
 
 /// Write PROPBASER and PENDBASER while `EnableLPIs` is still 0. Once that bit is set, the redistributor may ignore them.
 /// An unaligned physical address is truncated and the write still succeeds. The caller zeroes both tables.
+/// `false`: LPIs were on already, with the tables of whatever ran before this kernel, and nothing sent to this CPU would reach it.
 #[cfg(target_arch = "aarch64")]
-pub fn enable_lpis_at(rd_base: usize, prop_table_pa: u64, pend_table_pa: u64) {
+#[must_use]
+pub fn enable_lpis_at(rd_base: usize, prop_table_pa: u64, pend_table_pa: u64) -> bool {
     unsafe {
+        // A CPU that came back: the table registers must not be written while LPIs are on.
+        if mmio_read32(rd_base + GICR_CTLR) & GICR_CTLR_ENABLE_LPIS != 0 {
+            let (prop, pend) = (mmio_read64(rd_base + GICR_PROPBASER_OFF), mmio_read64(rd_base + GICR_PENDBASER_OFF));
+            return tables_are_ours(prop, pend, prop_table_pa, pend_table_pa);
+        }
         mmio_write64(rd_base + GICR_PROPBASER_OFF, propbaser_value(prop_table_pa, LPI_ID_BITS));
         mmio_write64(rd_base + GICR_PENDBASER_OFF, pendbaser_value(pend_table_pa, true));
 
@@ -637,6 +628,7 @@ pub fn enable_lpis_at(rd_base: usize, prop_table_pa: u64, pend_table_pa: u64) {
         let ctlr = mmio_read32(rd_base + GICR_CTLR);
         mmio_write32(rd_base + GICR_CTLR, ctlr | GICR_CTLR_ENABLE_LPIS);
     }
+    true
 }
 
 #[cfg(target_arch = "aarch64")]

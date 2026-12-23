@@ -11,6 +11,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use crate::types::*;
+use azos_flight_math::trig::{cos1000, isqrt, sin1000};
 
 // Same numbers as `companion_protocol::{ROBOT_WHEELED, ROBOT_DRONE, ROBOT_HUMANOID, ROBOT_ACKERMANN}`.
 pub const ROBOT_TYPE_WHEELED: u8 = 0;
@@ -39,33 +40,19 @@ pub const SAFETY_COMMS_TIMEOUT_TICKS: u64 =
 
 /// Wheeled battery cutoff, millivolts.
 pub const SAFETY_WHEELED_MIN_BATTERY_MV: u16 = 6500;
-/// Wheeled tilt limit, centidegrees. About 45 degrees.
+/// Wheeled tilt limit, centidegrees.
 pub const SAFETY_WHEELED_MAX_TILT_CDEG: u16 = 4500;
 /// Front obstacle stop distance, millimetres.
 pub const SAFETY_WHEELED_OBSTACLE_MM: u16 = 150;
 /// Wheeled motor cap, percent of full scale.
 pub const SAFETY_WHEELED_MAX_SPEED_PCT: u8 = 80;
 
-/// Drone battery that starts a return to launch, millivolts.
+/// Drone battery that starts a landing, millivolts. There is no home position to return to.
 pub const SAFETY_DRONE_LOW_BATTERY_MV: u16 = 7000;
-/// Drone battery that starts an immediate landing, millivolts.
+/// Below this the record of the landing says critical, millivolts.
 pub const SAFETY_DRONE_CRITICAL_BATTERY_MV: u16 = 6500;
-/// Drone tilt limit, centidegrees. About 35 degrees.
-pub const SAFETY_DRONE_MAX_TILT_CDEG: u16 = 3500;
-/// Drone comms-loss bound, in timer ticks. Three seconds of wall time,
-/// shorter than the wheeled bound. A raw `30_000_000` has the same per-board
-/// defect class as [`SAFETY_COMMS_TIMEOUT_TICKS`]: 4.5 s on VF2,
-/// 0.75 s on K1, both different from the 3 s `check_drone` assumes.
-/// `check_drone` does call this, so a wrong unit is live.
-///
-/// The seconds come from Kconfig `SAFETY_DRONE_COMMS_TIMEOUT_S`
-/// (Robot menu, default 3), scaled here by the board's `TIMER_FREQ`.
-pub const SAFETY_DRONE_COMMS_TIMEOUT_TICKS: u64 =
-    azos_time::TIMER_FREQ * azos_limits::SAFETY_DRONE_COMMS_TIMEOUT_S as u64;
-/// Altitude ceiling, millimetres.
-pub const SAFETY_DRONE_MAX_ALTITUDE_MM: i32 = 50_000;
-/// Fewest GPS satellites for which a drone may keep flying.
-pub const SAFETY_DRONE_MIN_SATELLITES: u8 = 6;
+/// Drone tilt limit, centidegrees, from Kconfig `DRONE_TILT_LAND_DEG`.
+pub const SAFETY_DRONE_MAX_TILT_CDEG: u16 = azos_limits::DRONE_TILT_LAND_DEG as u16 * 100;
 
 /// Humanoid battery cutoff, millivolts.
 pub const SAFETY_HUMANOID_MIN_BATTERY_MV: u16 = 6500;
@@ -79,9 +66,7 @@ pub enum SafetyAction {
     None,
     /// Cut every motor.
     EmergencyStop,
-    /// Drone: fly back to the launch point.
-    ReturnToLaunch,
-    /// Drone: land now. Critical battery.
+    /// Drone: come down with the motors on (`crate::landing`). On the ground the wheels stop.
     LandNow,
     /// Clamp speed to this percent of maximum.
     SpeedLimit(i32),
@@ -104,9 +89,6 @@ pub enum SafetyViolation {
     CriticalBattery,
     ObstacleTooClose,
     ExcessiveTilt,
-    NoGpsFix,
-    AltitudeCeiling,
-    CommsTimeout,
     FallDetected,
     Overheated,
     RemoteEstop,
@@ -211,6 +193,11 @@ pub fn cmd_low_confidence() -> bool {
     CMD_LOW_CONF.load(Ordering::Acquire)
 }
 
+/// The degrade level that stands now.
+pub fn standing_degrade_level() -> u8 {
+    azos_caps::cap::degrade_level()
+}
+
 // REQ-008
 /// Last check between a motor command and PWM, at the `rt_motor_task`
 /// MotorCmd to PID to PWM chokepoint.
@@ -246,9 +233,7 @@ pub fn motor_envelope(speed_l: i32, speed_r: i32) -> (i32, i32) {
     }
     // Degrade ceiling after the low-confidence cap. The tighter one wins.
     // Unknown levels clamp to 0 inside `level_cap_pct`.
-    let level_cap: i32 = azos_degrade_policy::level_cap_pct(
-        azos_caps::cap::degrade_level(),
-    );
+    let level_cap: i32 = azos_degrade_policy::level_cap_pct(standing_degrade_level());
     cap = cap.min(level_cap);
     (speed_l.clamp(-cap, cap), speed_r.clamp(-cap, cap))
 }
@@ -264,12 +249,16 @@ pub fn safety_check(state: &SensorState) -> SafetyResult {
     }
 
     // Shared checks outrank the per-type ones.
+    let robot_type = ROBOT_TYPE.load(Ordering::Relaxed);
     let common = check_common(state);
     if common.is_violation() {
+        if robot_type == ROBOT_TYPE_DRONE {
+            return SafetyResult { action: SafetyAction::LandNow, ..common };
+        }
         return common;
     }
 
-    match ROBOT_TYPE.load(Ordering::Relaxed) {
+    match robot_type {
         ROBOT_TYPE_DRONE => check_drone(state),
         ROBOT_TYPE_HUMANOID => check_humanoid(state),
         _ => check_wheeled(state), // Ackermann shares the wheeled checks.
@@ -305,9 +294,27 @@ pub fn test_reset_imu_incoherence() {
     IMU_INCOHERENT_RECORDED.store(false, Ordering::Relaxed);
 }
 
+pub(crate) fn overheats(state: &SensorState) -> bool {
+    state.temp_cdeg > SAFETY_MAX_TEMP_CDEG
+}
+
+pub(crate) fn spins(state: &SensorState) -> bool {
+    state.gyro_mdps.iter().any(|r| r.unsigned_abs() > SAFETY_MAX_GYRO_MDPS)
+}
+
+/// What a drone's battery says: `None`, `LowBattery` or `CriticalBattery`. 0 mV is no reading.
+pub(crate) fn drone_battery(state: &SensorState) -> SafetyViolation {
+    match state.battery_mv {
+        0 => SafetyViolation::None,
+        mv if mv < SAFETY_DRONE_CRITICAL_BATTERY_MV => SafetyViolation::CriticalBattery,
+        mv if mv < SAFETY_DRONE_LOW_BATTERY_MV => SafetyViolation::LowBattery,
+        _ => SafetyViolation::None,
+    }
+}
+
 fn check_common(state: &SensorState) -> SafetyResult {
     // Temperature is not gated on `imu_valid`. It comes from its own stream.
-    if state.temp_cdeg > SAFETY_MAX_TEMP_CDEG {
+    if overheats(state) {
         return SafetyResult {
             action: SafetyAction::EmergencyStop,
             violation: SafetyViolation::Overheated,
@@ -341,17 +348,15 @@ fn check_common(state: &SensorState) -> SafetyResult {
     IMU_INVALID_SINCE.store(0, Ordering::Relaxed);
     IMU_INCOHERENT_RECORDED.store(false, Ordering::Relaxed);
 
-    if state.accel_mg[2] < SAFETY_FALL_ACCEL_Z_MG {
+    // Not for a drone: in the air this is the thrust, and any brisk descent is under half a g. `check_drone` reads the tilt.
+    if state.accel_mg[2] < SAFETY_FALL_ACCEL_Z_MG && safety_robot_type() != ROBOT_TYPE_DRONE {
         return SafetyResult {
             action: SafetyAction::EmergencyStop,
             violation: SafetyViolation::Falling,
         };
     }
 
-    if state.gyro_mdps[0].unsigned_abs() > SAFETY_MAX_GYRO_MDPS
-        || state.gyro_mdps[1].unsigned_abs() > SAFETY_MAX_GYRO_MDPS
-        || state.gyro_mdps[2].unsigned_abs() > SAFETY_MAX_GYRO_MDPS
-    {
+    if spins(state) {
         return SafetyResult {
             action: SafetyAction::EmergencyStop,
             violation: SafetyViolation::Spinning,
@@ -377,8 +382,7 @@ fn check_wheeled(state: &SensorState) -> SafetyResult {
     }
 
     if state.imu_valid {
-        let tilt = tilt_from_accel(state.accel_mg);
-        if tilt > SAFETY_WHEELED_MAX_TILT_CDEG as u32 {
+        if tilted_past(state.accel_mg, SAFETY_WHEELED_MAX_TILT_CDEG) {
             return SafetyResult {
                 action: SafetyAction::EmergencyStop,
                 violation: SafetyViolation::ExcessiveTilt,
@@ -404,44 +408,21 @@ fn check_wheeled(state: &SensorState) -> SafetyResult {
 }
 
 fn check_drone(state: &SensorState) -> SafetyResult {
-    // Critical battery outranks a merely low one. Both sit under the common checks.
-    if state.battery_mv > 0 && state.battery_mv < SAFETY_DRONE_CRITICAL_BATTERY_MV {
-        return SafetyResult {
-            action: SafetyAction::LandNow,
-            violation: SafetyViolation::CriticalBattery,
-        };
-    }
-
-    if state.battery_mv > 0 && state.battery_mv < SAFETY_DRONE_LOW_BATTERY_MV {
-        return SafetyResult {
-            action: SafetyAction::ReturnToLaunch,
-            violation: SafetyViolation::LowBattery,
-        };
+    let battery = drone_battery(state);
+    if battery != SafetyViolation::None {
+        return SafetyResult { action: SafetyAction::LandNow, violation: battery };
     }
 
     if state.imu_valid {
-        let tilt = tilt_from_accel(state.accel_mg);
-        if tilt > SAFETY_DRONE_MAX_TILT_CDEG as u32 {
+        if tilted_past(state.accel_mg, SAFETY_DRONE_MAX_TILT_CDEG) {
             return SafetyResult {
-                action: SafetyAction::EmergencyStop,
+                action: SafetyAction::LandNow,
                 violation: SafetyViolation::ExcessiveTilt,
             };
         }
     }
 
-    // `Inside`, `Disabled` and `Unknown` are named so "no position" cannot
-    // be read as "checked, and inside."
-    #[cfg(feature = "geofence")]
-    match geofence_status(state) {
-        GeofenceStatus::Outside => {
-            return SafetyResult {
-                action: SafetyAction::ReturnToLaunch,
-                violation: SafetyViolation::GeofenceViolation,
-            };
-        }
-        GeofenceStatus::Inside | GeofenceStatus::Disabled | GeofenceStatus::Unknown => {}
-    }
-
+    // A breach of the fence is `geofence_breach`'s alone.
     SafetyResult::safe()
 }
 
@@ -466,57 +447,29 @@ fn check_humanoid(state: &SensorState) -> SafetyResult {
     SafetyResult::safe()
 }
 
-/// Tilt from the accelerometer, centidegrees, integer only.
-///
-/// Horizontal over vertical. The small-angle approximation overestimates
-/// once the robot is well over, which trips the limit early.
-fn tilt_from_accel(accel_mg: [i32; 3]) -> u32 {
-    let ax = accel_mg[0].unsigned_abs();
-    let ay = accel_mg[1].unsigned_abs();
-    let az = accel_mg[2].unsigned_abs();
-
-    let horiz_sq = (ax as u64) * (ax as u64) + (ay as u64) * (ay as u64);
-    let vert_sq = (az as u64) * (az as u64);
-
-    if vert_sq == 0 {
-        return 9000; // 90 degrees, flat on its side
-    }
-
-    // atan(horiz/vert) in centidegrees. atan(x) ≈ 57.3 degrees * x for
-    // small x. ratio_pct is that ratio times 100. Past the small-angle
-    // range this reads high, so the limit trips early.
-    let ratio_pct = isqrt(horiz_sq * 10000 / vert_sq);
-    let cdeg = (ratio_pct * 573 / 100) as u32;
-    cdeg.min(9000) // 90 degrees
+/// Whether gravity, as the accelerometer sees it, leans more than `limit_cdeg` (0 to 9000) from the vertical axis.
+/// Compares `horizontal / vertical` with `sin / cos` of the limit, so there is no arctangent to approximate. Lying flat or upside down is past every limit.
+pub(crate) fn tilted_past(accel_mg: [i32; 3], limit_cdeg: u16) -> bool {
+    let [ax, ay, az] = accel_mg.map(i64::from);
+    let level = isqrt((ax * ax + ay * ay) as u64) as i64;
+    let limit = limit_cdeg as i32;
+    az <= 0 || level * cos1000(limit) as i64 > az * sin1000(limit) as i64
 }
 
 /// Acceleration magnitude, mg.
-fn accel_magnitude(accel_mg: [i32; 3]) -> u32 {
+pub(crate) fn accel_magnitude(accel_mg: [i32; 3]) -> u32 {
     let ax = accel_mg[0] as i64;
     let ay = accel_mg[1] as i64;
     let az = accel_mg[2] as i64;
     isqrt((ax * ax + ay * ay + az * az) as u64) as u32
 }
 
-/// Integer square root, Newton's method.
-fn isqrt(n: u64) -> u64 {
-    if n <= 1 { return n; }
-    let mut x = n;
-    let mut y = (x + 1) / 2;
-    while y < x {
-        x = y;
-        y = (x + n / x) / 2;
-    }
-    x
-}
-
 // One circular GPS fence. The robot stays within `radius_m` of the centre.
-// A breach is `ReturnToLaunch` on a drone and `EmergencyStop` on a wheeled
-// robot. `radius_m == 0` disables the fence.
+// A breach lands a drone and is an
+// `EmergencyStop` on a wheeled robot. `radius_m == 0` disables the fence.
 //
-// Distance is the equirectangular approximation, without trig. Latitude
-// scales at about 111 km per degree. Longitude uses an integer stand-in for
-// cos of the centre latitude. Usable within about 50 km of the equator.
+// Distance is the equirectangular approximation: latitude at about 111 km
+// per degree, longitude at that times the cosine of the centre latitude.
 //
 // `SensorBus::snapshot` writes `gps_*` in micro-degrees and zeroes quality
 // and satellite count once a fix is older than `gps_max_age_ns`, so a silent
@@ -542,6 +495,7 @@ pub use self::geofence::*;
 #[cfg(feature = "geofence")]
 mod geofence {
 use super::*;
+use azos_flight_math::trig::TRIG_SCALE;
 use azos_sync::SpinLock;
 use core::sync::atomic::AtomicU32;
 
@@ -620,25 +574,38 @@ fn geofence_offsets(lat_udeg: i32, lon_udeg: i32) -> Option<(i64, i64)> {
     let g = GEOFENCE.lock();
     if g.radius_m == 0 { return None; }
 
-    let dlat_udeg = (lat_udeg - g.center_lat_udeg) as i64;
-    let dlon_udeg = (lon_udeg - g.center_lon_udeg) as i64;
+    let dlat_udeg = lat_udeg as i64 - g.center_lat_udeg as i64;
+    let dlon_udeg = shorter_way(lon_udeg as i64 - g.center_lon_udeg as i64);
 
     // Metres, despite the `_mm` names: udeg * 111_000 / 1_000_000.
     let dlat_mm = dlat_udeg * LAT_M_PER_DEG_UDEG / 1_000_000;
 
-    // cos(centre latitude) in thousandths: `1 - lat_deg²/20000`, clamped to
-    // [500, 1000]. Rough, and the floor keeps a high latitude from
-    // collapsing the longitude scale to zero.
-    let lat_deg_abs = (g.center_lat_udeg.unsigned_abs() / 1_000_000) as i64;
-    let cos_factor: i64 = (1000 - (lat_deg_abs * lat_deg_abs / 20000)).clamp(500, 1000);
-
-    let dlon_mm = dlon_udeg * LAT_M_PER_DEG_UDEG * cos_factor / (1_000_000 * 1000);
+    let dlon_mm = dlon_udeg * LAT_M_PER_DEG_UDEG * longitude_scale(g.center_lat_udeg)
+        / (1_000_000 * TRIG_SCALE as i64);
 
     // Compare squares, so the check path skips the square root.
     let dist_sq_m2 = dlat_mm * dlat_mm + dlon_mm * dlon_mm;
     let radius_m2  = (g.radius_m as i64) * (g.radius_m as i64);
 
     Some((dist_sq_m2, radius_m2))
+}
+
+/// Length of a degree of longitude at `lat_udeg` against one at the equator, in thousandths.
+fn longitude_scale(lat_udeg: i32) -> i64 {
+    const UDEG_PER_CDEG: i32 = 10_000;
+    cos1000(lat_udeg / UDEG_PER_CDEG).max(0) as i64
+}
+
+/// A longitude difference taken across the antimeridian when that is shorter, in micro-degrees.
+const fn shorter_way(dlon_udeg: i64) -> i64 {
+    const HALF_TURN: i64 = 180_000_000;
+    if dlon_udeg > HALF_TURN {
+        dlon_udeg - 2 * HALF_TURN
+    } else if dlon_udeg < -HALF_TURN {
+        dlon_udeg + 2 * HALF_TURN
+    } else {
+        dlon_udeg
+    }
 }
 
 /// Metres past the fence, 0 when inside, `None` when no fence is set.
@@ -872,6 +839,16 @@ pub fn geofence_status(state: &SensorState) -> GeofenceStatus {
 /// `SAFETY_ESTOP` detail. `None` on later ticks, so a long breach writes
 /// one record.
 pub fn geofence_breach_latch(state: &SensorState) -> Option<u32> {
+    let (outside, overshoot_m) = fence_view(state)?;
+    // Latching without stopping leaves a running pump and an armed ESC.
+    #[cfg(feature = "geofence-latch-only-canary")]
+    return Held::Geofence.fires(outside).then(|| { estop_activate(); overshoot_m });
+    #[cfg(not(feature = "geofence-latch-only-canary"))]
+    Held::Geofence.stop(outside, overshoot_m)?.then_some(overshoot_m)
+}
+
+/// Whether the position is outside the fence and by how far in metres. `None` while the fix proves neither.
+fn fence_view(state: &SensorState) -> Option<(bool, u32)> {
     let (status, fix) = geofence_judge(&current_fixes(state), geofence_trusted_sources());
     let outside = match status {
         GeofenceStatus::Outside => true,
@@ -882,11 +859,58 @@ pub fn geofence_breach_latch(state: &SensorState) -> Option<u32> {
         Some(f) if outside => geofence_overshoot_m(f.lat_udeg, f.lon_udeg).unwrap_or(0),
         _ => 0,
     };
-    // Latching without stopping leaves a running pump and an armed ESC.
-    #[cfg(feature = "geofence-latch-only-canary")]
-    return Held::Geofence.fires(outside).then(|| { estop_activate(); overshoot_m });
-    #[cfg(not(feature = "geofence-latch-only-canary"))]
-    Held::Geofence.stop(outside, overshoot_m)?.then_some(overshoot_m)
+    Some((outside, overshoot_m))
+}
+
+/// What a fence breach does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BreachReaction {
+    /// Latch the e-stop. Only the operator's signed release lifts it.
+    Latch,
+    /// Hold the wheels and the pump and ask the flight loop to land. The motors stay on until the vehicle is disarmed.
+    Land,
+}
+
+/// A drone lands, every other type latches. Kconfig says the same: `GEOFENCE_BREACH_LAND` is the drone's, `GEOFENCE_BREACH_LATCH` everyone else's.
+pub const fn breach_reaction(robot_type: u8) -> BreachReaction {
+    if robot_type == ROBOT_TYPE_DRONE { BreachReaction::Land } else { BreachReaction::Latch }
+}
+
+static BREACH_LANDING: AtomicBool = AtomicBool::new(false);
+
+/// The landing form of [`geofence_breach_latch`]: the same edge through [`Held::Geofence`], but the stop is a landing request and the ground holds. The request repeats while outside. `Some(overshoot_m)` on the tick the breach begins, `None` on later ticks.
+pub fn geofence_breach_land(state: &SensorState) -> Option<u32> {
+    let (outside, overshoot_m) = fence_view(state)?;
+    if Held::Geofence.fires(outside) {
+        crate::estop::keep_ground(KEEP_FENCE);
+        crate::estop::request_land();
+    }
+    if !outside && !crate::estop::landing() {
+        crate::estop::lift_ground_hold(KEEP_FENCE);
+    }
+    (BREACH_LANDING.swap(outside, Ordering::AcqRel) != outside && outside).then_some(overshoot_m)
+}
+
+/// Record kind of a breach: only a latch is a `SAFETY_ESTOP`, from which the boot replay takes a latch.
+pub const fn breach_record(reaction: BreachReaction) -> u8 {
+    match reaction {
+        BreachReaction::Latch => crate::logger::SAFETY_ESTOP,
+        BreachReaction::Land => crate::logger::SAFETY_LANDING,
+    }
+}
+
+/// A breach: [`geofence_breach_latch`] or [`geofence_breach_land`], as `reaction` says. `Some` on the tick the breach begins.
+pub fn geofence_breach_with(state: &SensorState, reaction: BreachReaction) -> Option<(BreachReaction, u32)> {
+    match reaction {
+        BreachReaction::Latch => geofence_breach_latch(state),
+        BreachReaction::Land => geofence_breach_land(state),
+    }
+    .map(|overshoot_m| (reaction, overshoot_m))
+}
+
+/// [`geofence_breach_with`] for this robot type.
+pub fn geofence_breach(state: &SensorState) -> Option<(BreachReaction, u32)> {
+    geofence_breach_with(state, breach_reaction(safety_robot_type()))
 }
 
 /// A fence is configured. Radius is not zero.
@@ -925,6 +949,7 @@ pub fn geofence_arm_home(state: &SensorState) -> Option<(i32, i32, u32)> {
 #[cfg(test)]
 pub fn geofence_test_reset() {
     HOME_ARM_DONE.store(false, Ordering::Release);
+    BREACH_LANDING.store(false, Ordering::Release);
     geofence_disable();
     geofence_test_forget_positions();
 }

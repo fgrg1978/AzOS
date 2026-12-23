@@ -90,10 +90,19 @@ fn published(a: &AtomicU32) -> Option<u32> {
 
 /// `None` for another target, an unpublished region, rights other than `READ|MAP`, admin without the task view, or a full table.
 pub fn seed_mint(tid: u32, target: &str, perms: CapPerms) -> Option<CapHandle> {
+    seed_mint_in(tid, target, perms, || {})
+}
+
+fn holds_task_view(t: &crate::cap::CapTable) -> bool {
+    t.holds_kind_resource_with(ty::TASK, 0, CapPerms::READ)
+}
+
+/// [`seed_mint`] with `window` run where a capability change of `tid` could land between the admin check and the grant.
+fn seed_mint_in(tid: u32, target: &str, perms: CapPerms, window: impl FnOnce()) -> Option<CapHandle> {
     if perms != VIEW {
         return None;
     }
-    let region = match target {
+    let (region, needs_view) = match target {
         TARGET_PUBLIC => {
             // Gate canary: every view goes with the public region.
             if cfg!(feature = "inspect-view-canary") {
@@ -103,20 +112,20 @@ pub fn seed_mint(tid: u32, target: &str, perms: CapPerms) -> Option<CapHandle> {
                     }
                 }
             }
-            published(&PUBLIC)?
+            (published(&PUBLIC)?, false)
         }
-        TARGET_ADMIN => {
-            let region = published(&ADMIN)?;
-            let warrant = crate::cap_store::with_table(tid, |t| t.holds_kind_resource_with(ty::TASK, 0, CapPerms::READ))
-                .unwrap_or(false);
-            if !warrant {
-                return None;
-            }
-            region
-        }
-        t => published(&VIEWS[ViewKind::of_target(t)? as usize])?,
+        TARGET_ADMIN => (published(&ADMIN)?, true),
+        t => (published(&VIEWS[ViewKind::of_target(t)? as usize])?, false),
     };
-    crate::cap::objref::grant_packed::<crate::cap::targets::Shm>(tid, perms, region).map(|c| c.raw())
+    // Gate canary: the task view is looked at in a hold of its own, before the grant.
+    let apart = cfg!(feature = "inspect-admin-check-apart-canary");
+    if needs_view && apart && !crate::cap_store::with_table(tid, holds_task_view).unwrap_or(false) {
+        return None;
+    }
+    window();
+    // The task view is checked in the hold of the table that grants, so one dropped in between is not honoured.
+    let allowed = |t: &crate::cap::CapTable| !needs_view || apart || holds_task_view(t);
+    crate::cap_store::grant_live::<crate::cap::targets::Shm>(tid, perms, region, 0, false, &allowed).map(|c| c.raw())
 }
 
 /// An `SHM_INSPECT_*` key becomes the published region's index. Anything else, including an unpublished key, is returned unchanged.
@@ -189,6 +198,20 @@ mod tests {
         assert!(seed_mint(tid, TARGET_ADMIN, VIEW).is_none());
         crate::cap_store::grant::<crate::cap::targets::Task>(tid, CapPerms::READ, 0).expect("the task view");
         assert!(seed_mint(tid, TARGET_ADMIN, VIEW).is_some(), "the warrant opens it");
+        publish(NONE, None);
+    }
+
+    /// The admin region is not granted once the task view is gone, even if it was there when the seed began.
+    ///
+    /// **Canary** `inspect-admin-check-apart-canary`: the view is checked in a hold of its own, before the grant.
+    #[test]
+    fn admin_grant_after_drop_refused() {
+        let _g = serial();
+        publish(0, Some(1));
+        let tid = bound(28);
+        let view = crate::cap_store::grant::<crate::cap::targets::Task>(tid, CapPerms::READ, 0).expect("the task view");
+        let granted = seed_mint_in(tid, TARGET_ADMIN, VIEW, || crate::cap_store::revoke(tid, view));
+        assert!(granted.is_none(), "no task view, no admin region");
         publish(NONE, None);
     }
 

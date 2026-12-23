@@ -3,7 +3,7 @@
 //! Kernel side of `azos_abi::foreign`: per-thread entry, trap reflect, resume, and the ring-3 runtime image.
 //! The kernel does not interpret the hosted ABI. Runtime mode traps are native; foreign mode reflects the next trap.
 //! Reflect and resume finish on return to user mode, where the trap-return hook writes the request into the trap frame.
-//! `scheduler::return_work::WORK` counts pending work, so a thread with none pays only the load that hook already does.
+//! `scheduler::return_work` counts pending work, so a thread with none pays only the load that hook already does.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 
@@ -12,7 +12,7 @@ use azos_arch::PAGE_SIZE;
 use azos_arch_api::PagePerms;
 use azos_mm::{pmm, vmm};
 
-use crate::scheduler::{current_slot, return_work::WORK};
+use crate::scheduler::{current_slot, return_work::work_done};
 use crate::task::MAX_TASKS;
 use azos_abi::error::Status;
 
@@ -65,7 +65,7 @@ pub fn any_registered() -> bool {
 pub(crate) fn clear_slot(idx: usize) {
     set_entry(idx, 0);
     if PEND[idx].swap(PEND_NONE, Ordering::AcqRel) != PEND_NONE {
-        WORK.fetch_sub(1, Ordering::AcqRel);
+        work_done();
     }
 }
 
@@ -106,10 +106,10 @@ pub(crate) fn inherit_from_current(child: usize) {
     }
 }
 
-/// The thread replaced its image, so the old entry is cleared. It is in runtime mode, having made the call.
+/// The process replaced its image: the old one's entry goes, and what its leader had pending when a thread's exec stopped it.
 pub fn on_exec() {
     if let Some(idx) = current_slot() {
-        set_entry(idx, 0);
+        clear_slot(idx);
     }
 }
 
@@ -117,7 +117,7 @@ fn set_pending(idx: usize, kind: u8, a: u64, b: u64) {
     PEND_A[idx].store(a, Ordering::Relaxed);
     PEND_B[idx].store(b, Ordering::Relaxed);
     if PEND[idx].swap(kind, Ordering::AcqRel) == PEND_NONE {
-        WORK.fetch_add(1, Ordering::AcqRel);
+        crate::scheduler::return_work::work_added();
     }
 }
 
@@ -156,7 +156,7 @@ pub fn take_pending() -> Option<Pending> {
     if kind == PEND_NONE {
         return None;
     }
-    WORK.fetch_sub(1, Ordering::AcqRel);
+    work_done();
     let a = PEND_A[idx].load(Ordering::Relaxed);
     let b = PEND_B[idx].load(Ordering::Relaxed);
     match kind {

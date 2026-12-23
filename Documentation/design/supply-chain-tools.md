@@ -260,18 +260,24 @@ match a file the last one wins, as the REUSE specification says:
 `--check` also fails when the generated block no longer matches the packages
 in the tree, or when a licence named in `REUSE.toml` has no `LICENSES/<id>.txt`;
 `python3 tools/lint/spdx_headers.py` rewrites the block. `--notices OUT` writes
-the copyright and licence notices of every third-party package. The image build
-writes it once as `THIRD-PARTY.txt` in the build output and copies it onto each
-volume as `THIRDPTY.TXT`, next to `NOTICE.TXT` and `LICENSES/`. The x86_64 PC
-boot partition also carries Limine's licence as `LIMINE.TXT`, and a volume with
-BusyBox carries its written offer of source (`BUSYBOX.TXT`) and its
-configuration (`BUSYBOX.CFG`).
+the copyright and licence notices of the third-party packages an AzOS program can
+link. The image build writes it once as `THIRD-PARTY.txt` in the build output and
+copies it onto each volume as `THIRDPTY.TXT`, next to `NOTICE.TXT` and `LICENSES/`.
+
+The system volume (`mk/system.mk`) gets both files for what it carries:
+`--image-notices` keeps of `NOTICE` the entries whose `Images:` line names a file
+of the volume, and of the packages those its programs and the kernel link.
+`tools/lint/image_crates.py` follows the `Cargo.lock` of each of them, and of the
+toolchain's standard library for a program that uses it. It leaves out development
+and build dependencies, procedural macros and a dependency whose `cfg` no AzOS
+target satisfies; what a `cfg` leaves open counts as satisfied. The x86_64 PC
+boot partition also carries Limine's licence as `LIMINE.TXT`.
 
 That no GPL-only source or symbol leaves `crates/drivers/lx/glue/` and
 `third_party/` is checked by `tools/lint/lx_license_lint.py` ([linux.md](../linux.md)).
 
 Source: `REUSE.toml` (path, precedence and order of the tables),
-`tools/lint/spdx_headers.py` (`reuse_block`, `missing_texts`, `notices`,
-`third_party`), `NOTICE`, `mk/images.mk` (`volume_notices`, `busybox_volume`,
+`tools/lint/spdx_headers.py` (`reuse_block`, `missing_texts`, `notices`, `image_notice`,
+`third_party`), `NOTICE`, `mk/images.mk` (`volume_notices`,
 the `THIRD-PARTY.txt` rule), `mk/system.mk`, `mk/qemu.mk` (`x86-pc-esp`),
 `tools/gate/gate_tier.sh`, `tools/lint/lx_license_lint.py`.

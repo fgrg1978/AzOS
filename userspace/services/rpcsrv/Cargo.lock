@@ -148,6 +148,7 @@ dependencies = [
  "azos_ktest",
  "azos_libsys_macros",
  "azos_rings",
+ "azos_rt_core",
 ]
 
 [[package]]
@@ -199,6 +200,13 @@ dependencies = [
  "azos_crypto",
  "azos_decision",
  "azos_idl",
+]
+
+[[package]]
+name = "azos_rt_core"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
 ]
 
 [[package]]

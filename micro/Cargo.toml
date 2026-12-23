@@ -40,6 +40,9 @@ rt-dl-cap-canary = []
 # Gate canary of `sys_spawn_ex`, never in a build: the launch handle in `a0`
 # is not the authority, the first launch grant the caller holds is.
 spawn-launch-unchecked-canary = []
+# Gate canary of `pmp_core::entries_needed`, never in a build: a region is priced as readable
+# whatever its rights, so a write-only window is accepted and then dropped from the table.
+pmp-cost-any-perm-canary = []
 
 [dependencies]
 azos_abi = { path = "../crates/core/abi" }

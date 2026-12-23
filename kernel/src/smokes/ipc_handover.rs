@@ -81,7 +81,7 @@ fn new_server(_: usize) {
 
 fn client(k: usize) {
     let me = azos_sched::current_task_tid();
-    let Some(cap) = azos_ipc::endpoint::endpoint_named_cap(me, CapPerms::WRITE, EP).map(|c| c.raw().0 as u64) else {
+    let Some(cap) = azos_ipc::endpoint::endpoint_named_cap(me, CapPerms::WRITE, EP).map(|c| azos_syscall::caps::seal_handle(azos_sched::current_task_tid(), c.raw())) else {
         LOST.fetch_add(CALLS, Ordering::AcqRel);
         return;
     };
@@ -91,6 +91,7 @@ fn client(k: usize) {
         let mut done = false;
         for t in 0..TRIES {
             let rc = dispatch(SYS_IPC_CALL, [cap, 0, w, 0, 0, 0], &mut out);
+            let rc = super::ipc_endpoint::answered(rc, &out);
             if rc == (w + 1) as i64 {
                 OK.fetch_add(1, Ordering::AcqRel);
                 done = true;
@@ -224,11 +225,12 @@ fn ab_successor(_: usize) {
 
 fn ab_client(_: usize) {
     let me = azos_sched::current_task_tid();
-    let Some(cap) = azos_ipc::endpoint::endpoint_named_cap(me, CapPerms::WRITE, AB_EP).map(|c| c.raw().0 as u64) else {
+    let Some(cap) = azos_ipc::endpoint::endpoint_named_cap(me, CapPerms::WRITE, AB_EP).map(|c| azos_syscall::caps::seal_handle(azos_sched::current_task_tid(), c.raw())) else {
         return;
     };
     let mut out = SyscallOut::new();
     let rc = dispatch(SYS_IPC_CALL, [cap, 0, 0x77, 0, 0, 0], &mut out);
+    let rc = super::ipc_endpoint::answered(rc, &out);
     AB_ANSWER.store(rc as usize, Ordering::Release);
 }
 

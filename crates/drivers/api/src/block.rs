@@ -174,7 +174,8 @@ pub enum BlockError {
     /// The device failed the request, or is not usable.
     Io,
     /// The flush ahead of a [`FLAG_PREFLUSH`] write failed, so the write was
-    /// not issued. A device that cannot tell which half failed says `Io`.
+    /// not issued. Writes the device had taken may be lost, so a device that
+    /// cannot tell which half failed says this.
     PreFlush,
     /// The run leaves the device.
     Range,

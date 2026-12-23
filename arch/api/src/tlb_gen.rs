@@ -2,12 +2,14 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Per-hart TLB generation (Kconfig `TLB_RETAIN`). A switch flushes unless the hart's generation is the space's.
 //!
-//! The table resets before the generation advances. A miss after overflow marks every hart.
+//! The table resets before the generation advances. A miss after overflow marks every hart, and so does any answer during a reset.
 //! Shooter: store PTE, store STALE, fence, load published roots. Switcher: publish root, fence, swap [`HART_TLB_GEN`], then the root register.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-pub const HARTS: usize = azos_limits::NR_CPUS;
+use azos_percpu::{AtomicCpuMask, AtomicCpuSet, CpuMask, CpuSet, MASK_WORDS};
+
+pub const HARTS: usize = azos_percpu::NR_CPUS;
 
 /// Shootdown skipped this hart. Generations start at 1, so no space carries 0.
 pub const STALE: u32 = 0;
@@ -26,6 +28,14 @@ pub fn mark_stale(h: usize) {
     if azos_limits::TLB_RETAIN && h < HARTS {
         HART_TLB_GEN[h].store(STALE, Ordering::Release);
     }
+}
+
+/// This CPU leaves a root whose tables end, interrupts off. A shooter skips a CPU that publishes another root and then frees
+/// the page, so the register is written first. Entering a root is the other way round.
+#[inline(always)]
+pub fn leave_root(load: impl FnOnce(), publish: impl FnOnce()) {
+    load();
+    publish();
 }
 
 #[inline]
@@ -83,29 +93,26 @@ pub const SPACE_SLOTS: usize = if SPACE_RECORD { 1usize << azos_limits::TLB_SPAC
 
 pub const SPACE_PROBE: usize = azos_limits::TLB_SPACE_PROBE as usize;
 
-pub type HartMask = u64;
-const _: () = assert!(HARTS <= HartMask::BITS as usize);
-
-pub const ALL_HARTS: HartMask = HartMask::MAX;
-
 /// Open addressing, no deletion. One ASID per space per generation; `assign` fails only when the table is full, and the allocator rolls over rather than leave a space unrecorded.
-pub struct SpaceTable<const N: usize> {
+pub struct SpaceTable<const N: usize, const W: usize = MASK_WORDS> {
     key: [AtomicUsize; N],
-    ran: [AtomicU64; N],
+    ran: [AtomicCpuSet<W>; N],
     /// 0: none recorded. ASID 0 is the kernel's.
     asid: [AtomicU32; N],
     gen: AtomicU32,
     overflow: AtomicBool,
+    unrepresentable: AtomicBool,
 }
 
-impl<const N: usize> SpaceTable<N> {
+impl<const N: usize, const W: usize> SpaceTable<N, W> {
     pub const fn new() -> Self {
         Self {
             key: [const { AtomicUsize::new(0) }; N],
-            ran: [const { AtomicU64::new(0) }; N],
+            ran: [const { AtomicCpuSet::new() }; N],
             asid: [const { AtomicU32::new(0) }; N],
             gen: AtomicU32::new(1),
             overflow: AtomicBool::new(false),
+            unrepresentable: AtomicBool::new(false),
         }
     }
 
@@ -115,12 +122,20 @@ impl<const N: usize> SpaceTable<N> {
         ((key as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & (N - 1)
     }
 
-    /// False: no slot within `probe`. The table is then overflowed and a miss is unknown.
+    /// False when the hart cannot be represented or no slot fits within `probe`.
     pub fn note(&self, key: usize, h: usize, probe: usize) -> bool {
-        if key == 0 || h >= HartMask::BITS as usize {
+        self.note_bounded(key, h, probe, CpuSet::<W>::CAPACITY)
+    }
+
+    fn note_bounded(&self, key: usize, h: usize, probe: usize, bound: usize) -> bool {
+        if h >= bound {
+            self.unrepresentable.store(true, Ordering::Release);
+            self.overflow.store(true, Ordering::Release);
+            return false;
+        }
+        if key == 0 {
             return true;
         }
-        let bit = 1u64 << h;
         let mut i = Self::start(key);
         for _ in 0..probe.min(N) {
             let mut k = self.key[i].load(Ordering::Acquire);
@@ -131,8 +146,11 @@ impl<const N: usize> SpaceTable<N> {
                 };
             }
             if k == key {
-                self.ran[i].fetch_or(bit, Ordering::AcqRel);
-                return true;
+                if self.ran[i].set(h) {
+                    return true;
+                }
+                self.unrepresentable.store(true, Ordering::Release);
+                break;
             }
             i = (i + 1) & (N - 1);
         }
@@ -140,20 +158,24 @@ impl<const N: usize> SpaceTable<N> {
         false
     }
 
-    /// `Some(0)` if nobody ran it. `None` if overflow makes a miss prove nothing.
-    pub fn lookup(&self, key: usize, probe: usize) -> Option<HartMask> {
+    /// Empty if nobody ran it. `None` if overflow makes a miss unknown, or
+    /// an unrepresentable hart invalidates even a recorded key.
+    /// Word-by-word acquire loads are safe: bits only accumulate until the
+    /// rollover reset, which flushes every hart.
+    pub fn lookup(&self, key: usize, probe: usize) -> Option<CpuSet<W>> {
         let mut i = Self::start(key);
         for _ in 0..probe.min(N) {
             let k = self.key[i].load(Ordering::Acquire);
             if k == key {
-                return Some(self.ran[i].load(Ordering::Acquire));
+                let ran = self.ran[i].load();
+                return if self.unrepresentable.load(Ordering::Acquire) { None } else { Some(ran) };
             }
             if k == 0 {
                 break;
             }
             i = (i + 1) & (N - 1);
         }
-        if self.overflow.load(Ordering::Acquire) { None } else { Some(0) }
+        if self.overflow.load(Ordering::Acquire) { None } else { Some(CpuSet::EMPTY) }
     }
 
     fn slot(&self, key: usize, probe: usize, claim: bool) -> Option<usize> {
@@ -201,15 +223,51 @@ impl<const N: usize> SpaceTable<N> {
         }
     }
 
+    /// [`Self::lookup`] by a caller that read `gen` first. `None` also when a reset ended in between: the empty table is then the
+    /// new generation's, and the harts still on `gen` are in no table.
+    pub fn lookup_in(&self, gen: u32, key: usize, probe: usize) -> Option<CpuSet<W>> {
+        let ran = self.lookup(key, probe);
+        // Canary: a reset that has already lowered its flags goes unseen.
+        if self.generation() == gen || cfg!(feature = "tlb-reset-unseen-canary") { ran } else { None }
+    }
+
     /// Under the ASID lock, before the generation advances.
     pub fn reset(&self, gen: u32) {
-        for ((k, r), a) in self.key.iter().zip(self.ran.iter()).zip(self.asid.iter()) {
-            k.store(0, Ordering::Relaxed);
-            r.store(0, Ordering::Relaxed);
-            a.store(0, Ordering::Relaxed);
+        self.reset_with(gen, |_| {});
+    }
+
+    /// [`Self::reset`], calling `at` between any two of its stores that a shootdown can see apart. The argument counts the calls.
+    ///
+    /// Both flags are up while the table is neither generation's: `overflow` for a miss, `unrepresentable` for a key whose harts are
+    /// already gone. The fence puts them before the first cleared word, the Release stores put the generation before their fall.
+    #[doc(hidden)]
+    pub fn reset_with(&self, gen: u32, mut at: impl FnMut(usize)) {
+        let mut step = 0;
+        let mut at = || {
+            at(step);
+            step += 1;
+        };
+        // Canary: the table empties while it still answers for the old generation.
+        let open = cfg!(feature = "tlb-reset-open-canary");
+        if !open {
+            self.overflow.store(true, Ordering::Relaxed);
+            self.unrepresentable.store(true, Ordering::Relaxed);
+            core::sync::atomic::fence(Ordering::Release);
         }
-        self.overflow.store(false, Ordering::Relaxed);
+        at();
+        for ((k, r), a) in self.key.iter().zip(self.ran.iter()).zip(self.asid.iter()) {
+            r.store_relaxed(&CpuSet::EMPTY);
+            at();
+            k.store(0, Ordering::Relaxed);
+            a.store(0, Ordering::Relaxed);
+            at();
+        }
         self.gen.store(gen, Ordering::Release);
+        at();
+        self.overflow.store(false, Ordering::Release);
+        at();
+        self.unrepresentable.store(false, Ordering::Release);
+        at();
     }
 
     pub fn generation(&self) -> u32 {
@@ -217,7 +275,7 @@ impl<const N: usize> SpaceTable<N> {
     }
 }
 
-impl<const N: usize> Default for SpaceTable<N> {
+impl<const N: usize, const W: usize> Default for SpaceTable<N, W> {
     fn default() -> Self {
         Self::new()
     }
@@ -250,10 +308,13 @@ impl Spaces {
     }
 
     pub fn note(&self, key: usize, h: usize, probe: usize) -> bool {
-        self.table().is_some_and(|t| t.note(key, h, probe))
+        self.table().is_some_and(|t| t.note_bounded(key, h, probe, HARTS))
     }
-    pub fn lookup(&self, key: usize, probe: usize) -> Option<HartMask> {
-        self.table().and_then(|t| t.lookup(key, probe))
+    pub fn lookup(&self, key: usize, probe: usize) -> Option<CpuMask> {
+        self.table().and_then(|t| t.lookup(key, probe)).map(|m| CpuMask::from_words(*m.words()))
+    }
+    pub fn lookup_in(&self, gen: u32, key: usize, probe: usize) -> Option<CpuMask> {
+        self.table().and_then(|t| t.lookup_in(gen, key, probe)).map(|m| CpuMask::from_words(*m.words()))
     }
     pub fn assign(&self, key: usize, asid: u16) -> bool {
         self.table().is_some_and(|t| t.assign(key, asid))
@@ -274,7 +335,7 @@ pub static SPACES: Spaces = Spaces::new();
 /// Runtime canary `tlb-space-mask-drop`: switch-ins record nothing.
 pub static CANARY_SPACE_MASK_DROP: AtomicBool = AtomicBool::new(false);
 
-pub static LAST_MARKED: [AtomicU64; HARTS] = [const { AtomicU64::new(0) }; HARTS];
+pub static LAST_MARKED: [AtomicCpuMask; HARTS] = [const { AtomicCpuMask::new() }; HARTS];
 
 /// False on overflow or the `tlb-space-mask-drop` canary. The switch path memoises only a true answer.
 #[inline]
@@ -289,25 +350,25 @@ pub fn note_ran(key: usize, h: usize) -> bool {
 }
 
 /// Harts that ran the space, or whose TLB is not `table_gen`. `None` means every hart. `except` == `usize::MAX` excludes none.
-pub fn space_targets(
-    ran: Option<HartMask>,
+pub fn space_targets<const W: usize, const N: usize>(
+    ran: Option<CpuSet<W, N>>,
     hart_gen: impl Fn(usize) -> u32,
     table_gen: u32,
     harts: usize,
     except: usize,
-) -> HartMask {
-    let n = harts.min(HARTS);
-    let mut m: HartMask = 0;
+) -> CpuSet<W, N> {
+    let n = harts.min(CpuSet::<W, N>::CAPACITY);
+    let mut m = CpuSet::EMPTY;
     for h in 0..n {
         if h == except {
             continue;
         }
         let ran_it = match ran {
             None => true,
-            Some(r) => r & (1 << h) != 0,
+            Some(r) => r.test(h),
         };
         if ran_it || hart_gen(h) != table_gen {
-            m |= 1 << h;
+            m.set(h);
         }
     }
     m
@@ -315,34 +376,29 @@ pub fn space_targets(
 
 /// After the PTE store, before the fence. `include_me` for x86_64, where `invlpg` reaches only the current PCID.
 #[inline]
-pub fn mark_space_stale(root_phys: usize, me: usize, include_me: bool) -> HartMask {
+pub fn mark_space_stale(root_phys: usize, me: usize, include_me: bool) -> CpuMask {
     if !azos_limits::TLB_RETAIN {
-        return 0;
+        return CpuMask::EMPTY;
     }
+    let harts = azos_percpu::nr_cpu_ids().min(HARTS);
     let except = if include_me { usize::MAX } else { me };
     let key = root_phys >> 12;
     let m = if SPACE_MASK && key != 0 {
         // Orders the caller's PTE store before these loads. Otherwise a hart can enter, walk the old PTE and leave unmarked.
         core::sync::atomic::fence(Ordering::SeqCst);
         let tg = SPACES.generation();
-        let ran = SPACES.lookup(key, SPACE_PROBE);
-        space_targets(ran, |h| HART_TLB_GEN[h].load(Ordering::Acquire), tg, HARTS, except)
+        let ran = SPACES.lookup_in(tg, key, SPACE_PROBE);
+        space_targets(ran, |h| HART_TLB_GEN[h].load(Ordering::Acquire), tg, harts, except)
     } else {
-        let mut m: HartMask = 0;
-        for h in 0..HARTS {
-            if h != except {
-                m |= 1 << h;
-            }
-        }
+        let mut m = CpuMask::first_n(harts);
+        m.clear(except);
         m
     };
-    for h in 0..HARTS {
-        if m & (1 << h) != 0 {
-            HART_TLB_GEN[h].store(STALE, Ordering::Release);
-        }
+    for h in m.iter() {
+        HART_TLB_GEN[h].store(STALE, Ordering::Release);
     }
     if me < HARTS {
-        LAST_MARKED[me].store(m, Ordering::Relaxed);
+        LAST_MARKED[me].store_relaxed(&m);
     }
     m
 }

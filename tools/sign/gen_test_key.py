@@ -48,7 +48,7 @@ run) but ALWAYS re-derives `test_pub.bin` from it. A stale or hand-deleted
 public half would otherwise surface as `PubkeyMismatch` at boot with no
 indication of where the mismatch came from.
 
-Requires the `cryptography` Python package: pip install cryptography
+Requires the `cryptography` Python package: pip install --require-hashes -r tools/build/requirements-build.txt
 """
 
 import argparse
@@ -63,7 +63,7 @@ try:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from cryptography.hazmat.primitives import serialization
 except ImportError:
-    print("error: install the 'cryptography' package: pip install cryptography",
+    print("error: install the 'cryptography' package: pip install --require-hashes -r tools/build/requirements-build.txt",
           file=sys.stderr)
     sys.exit(1)
 

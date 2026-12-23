@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Kernel `Display` host for connector 0: a [`Scanout`](azos_devif::Scanout) from [`set_scanout`]. Claim retires the text console; release and the holder's exit give it back.
-//! Bands are pinned read-write `Contig`: one physical run, never copy-on-write, so the frames stay for the life of the surface. Whole rows are copied from the direct map. Present holds no lock across the copy. Only the claim holder reaches a surface. After the copy, one `PORT_EVENT_TIMER` on the attached port.
+//! Bands are pinned read-write `Contig`: one physical run, never copy-on-write, so the frames stay for the life of the surface. Whole rows are copied from the direct map. Present holds no lock across the copy. Only the claim holder reaches a surface. After the copy, one `PORT_EVENT_FRAME` on the attached port.
 
-use azos_abi::cap::{CapHandle, CapPerms};
+use azos_abi::cap::CapPerms;
 use azos_abi::invoke::{op, CLASS_CTL};
 use azos_devif::display::{self, band_take, ConnectorInfo, Mode, Present, Rect, Scanout, BANDS_MAX, CONN_CLAIMED, CONN_YOURS, SURFACES};
 use azos_devif::{outcome, Cap as WireCap, Out};
@@ -12,7 +12,7 @@ use azos_ipc::memobj::{
     memobj_acquire_ref, memobj_describe_ref, memobj_kernel_page_phys_ref, memobj_pin_ref, memobj_release_ref, MemKind,
     MemPerms, ATTR_NO_KERNEL_MAP, ATTR_SWAPPABLE, MEMOBJ_KERNEL_OWNER,
 };
-use azos_ipc::port::{port_live_epoch, port_queue_event_bound, PortEvent, PORT_EVENT_TIMER};
+use azos_ipc::port::{port_live_epoch, port_post_bound, port_release_bound, port_reserve, PortPost, PortSourceKind};
 use azos_sync::SpinLock;
 
 use crate::caller::Caller;
@@ -64,7 +64,8 @@ impl Surf {
 struct Link {
     port: u32,
     epoch: u32,
-    key: u64,
+    /// The task that asked for the events: the owner of the port entry reserved for them.
+    binder: u32,
 }
 
 struct State {
@@ -113,14 +114,14 @@ fn describe(tid: u32, st: &State) -> Option<ConnectorInfo> {
 }
 
 /// Capability `raw` as a `T` with `need`, resolved in place. A missing right is a typed denial; anything else is `BAD_ARGUMENT`. Attaching pins, so `CTL`.
-pub(crate) fn resolve<T: CapTarget>(who: &Caller, raw: u32, need: CapPerms) -> Result<u32, u32> {
-    let cap: Cap<T> = Cap::from_raw(CapHandle::from_raw(raw));
+pub(crate) fn resolve<T: CapTarget>(who: &Caller, raw: azos_abi::cap::HandleWord, need: CapPerms) -> Result<u32, u32> {
+    let cap: Cap<T> = Cap::from_raw(azos_caps::cap_store::open_handle(who.tid, raw as u64).ok_or(outcome::BAD_ARGUMENT)?);
     match azos_caps::cap_store::with_table(who.tid, |t| t.get_op(cap, need, op(T::TYPE.kind(), CLASS_CTL, 0))) {
         Some(Ok(r)) => Ok(r),
         Some(Err(e)) => {
             crate::denial::note(who.tid, T::TYPE, e);
             Err(match e {
-                CapError::MissingPerms | CapError::Contained => outcome::DENIED,
+                CapError::MissingPerms | CapError::Contained | CapError::Spent => outcome::DENIED,
                 _ => outcome::BAD_ARGUMENT,
             })
         }
@@ -169,7 +170,9 @@ fn teardown(st: &mut State, tid: u32) {
         unpin_all(s);
         s.live = false;
     }
-    st.vsync = None;
+    if let Some(l) = st.vsync.take() {
+        port_release_bound(l.port, l.epoch, PortSourceKind::Vsync, l.binder);
+    }
     st.frames = 0;
     let _ = st.claim.release(tid);
     let resumed = scanout().is_some_and(|s| s.resume_console());
@@ -419,8 +422,7 @@ impl azos_devif::Display for Server {
             (st.frames, st.vsync)
         };
         if let Some(l) = link {
-            let ev = PortEvent { key: l.key, source_type: PORT_EVENT_TIMER, source_id: seq as u32, code: 0, cpu: 0 };
-            if !port_queue_event_bound(l.port, l.epoch, ev) {
+            if port_post_bound(l.port, l.epoch, PortSourceKind::Vsync, l.binder, seq, 0) == PortPost::Gone {
                 // The server's port is gone: stop posting to it.
                 let mut st = STATE.lock();
                 if st.vsync.is_some_and(|c| c.port == l.port && c.epoch == l.epoch) {
@@ -448,7 +450,13 @@ impl azos_devif::Display for Server {
         if let Err(c) = st.claim.require(who.tid) {
             return Out::err(c);
         }
-        st.vsync = Some(Link { port, epoch, key });
+        if port_reserve(port, epoch, PortSourceKind::Vsync, key, who.tid).is_err() {
+            return Out::err(outcome::NO_RESOURCE);
+        }
+        let old = st.vsync.replace(Link { port, epoch, binder: who.tid });
+        if let Some(l) = old.filter(|l| (l.port, l.epoch, l.binder) != (port, epoch, who.tid)) {
+            port_release_bound(l.port, l.epoch, PortSourceKind::Vsync, l.binder);
+        }
         Out::ok(())
     }
 }

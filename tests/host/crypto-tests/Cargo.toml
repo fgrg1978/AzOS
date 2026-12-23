@@ -16,13 +16,19 @@ azos_crng = { path = "../../../crates/core/crypto/crng" }
 azos_ecdh = { path = "../../../crates/core/crypto/ecdh" }
 
 [features]
+measure-dma-skipped-canary = ["azos_crypto/measure-dma-skipped-canary"]
+measure-counts-in-seal-canary = ["azos_crypto/measure-counts-in-seal-canary"]
 # The stack-scrub canary (tests/stack_scrub.rs).
 canary-no-stack-scrub = ["azos_crypto/canary-no-stack-scrub"]
+# The hybrid-name canary (noise_handshakes.rs): a hybrid Noise name runs as the plain pattern.
+canary-noise-hybrid = ["azos_crypto/canary-noise-hybrid"]
 # The ring-3 feed canary (`a_mix_only_feed_leaves_an_unseeded_pool_unseeded`).
 ring3-feed-credit-canary = ["azos_crypto/ring3-feed-credit-canary"]
 # The `fill_any` canaries (rng_tests).
 fill-any-canary-claims-seeded = ["azos_crypto/fill-any-canary-claims-seeded"]
 fill-any-canary-probe-draws = ["azos_crypto/fill-any-canary-probe-draws"]
+# The seed-policy canary (seed_policy tests).
+unseeded-keygen-allowed-canary = ["azos_crypto/unseeded-keygen-allowed-canary"]
 # The seeded-word canary (seeded_word_tests): a reader keeps a comparison torn by a replacement.
 seeded-word-canary-torn-read = ["azos_crypto/seeded-word-canary-torn-read"]
 # The generator canaries (crng_tests): a draw leaves the slot key as it was; the expanded subkey stays in memory.
@@ -53,3 +59,4 @@ keyset-canary-format-ignored = ["azos_crypto/keyset-canary-format-ignored"]
 # copy with signing enabled. Deterministic seed -> deterministic signature
 # (RFC 8032), so no RNG feature is needed.
 ed25519-dalek = "2"
+azos_fuzz_replay = { path = "../fuzz-replay" }

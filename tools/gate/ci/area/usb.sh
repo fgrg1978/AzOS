@@ -7,7 +7,7 @@
 # which the constants of the core also are, so these rows run the limit tests with
 # values that are not: 2 strikes, 100 s, 5 s.
 usb_limits_cfg() { # usb_limits_cfg <file>
-    cp "${REPO_ROOT}/config/defconfigs/${GATE_ROBOT_DEFC_RV}.config" "$1"
+    cp "${REPO_ROOT}/config/defconfigs/${GATE_LX_ROBOT_DEFC_RV}.config" "$1"
     printf 'CONFIG_USB_FAULT_STRIKES=2\nCONFIG_USB_FAULT_WINDOW_S=100\nCONFIG_USB_FAULT_BAN_S=5\n' >>"$1"
     (cd "$REPO_ROOT" && KCONFIG_CONFIG="$1" python3 -m olddefconfig >/dev/null 2>&1) \
         && grep -q '^CONFIG_USB_FAULT_BAN=y$' "$1" && grep -q '^CONFIG_USB_FAULT_STRIKES=2$' "$1" \

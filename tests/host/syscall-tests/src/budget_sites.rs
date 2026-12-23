@@ -78,7 +78,7 @@ fn mmap_refused_by_the_budget(pt: usize) {
     for locked in [false, true] {
         azos_sched::shim_set_mem_locked(locked);
         azos_sched::shim_set_page_limit(4);
-        assert_eq!(sys_mmap(0, (5 * PG) as u64, RW, 0, ANON, 0), -1, "locked {locked}");
+        assert_eq!(sys_mmap(0, (5 * PG) as u64, RW, 0, ANON, 0), azos_abi::error::Status::Quota.to_syscall_ret(), "locked {locked}");
         assert_eq!(used(), 0, "locked {locked}: a refusal charges nothing");
     }
     azos_sched::shim_set_mem_locked(false);
@@ -198,7 +198,7 @@ fn a_walk_over_mmap_and_munmap_keeps_the_count_equal_to_the_pages_held() {
                 assert!(r > 0, "step {step}: {pages} pages fit ({total} held of 40)");
                 held.push((r as usize, pages));
             } else {
-                assert_eq!(r, -1, "step {step}: {pages} pages do not fit ({total} held of 40)");
+                assert_eq!(r, azos_abi::error::Status::Quota.to_syscall_ret(), "step {step}: {pages} pages do not fit ({total} held of 40)");
             }
         } else {
             let (va, pages) = held.swap_remove((next() % held.len() as u64) as usize);

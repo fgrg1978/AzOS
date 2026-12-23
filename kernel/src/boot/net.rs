@@ -13,18 +13,19 @@ pub(crate) fn install_net_config() {
         azos_config::CFG_NET_GATEWAY.load(Ordering::Relaxed));
     let mask = azos_config::unpack_ip(
         azos_config::CFG_NET_MASK.load(Ordering::Relaxed));
-    azos_net::net_set_ip(ip, mask, gw);
+    azos_net::dhcp::configured_address(ip, mask, gw, azos_config::cfg_net_ip_stands_in());
     azos_net::ntp::set_exchange_sink(azos_syscall::clock::ntp_exchange);
     kprintln!("[CFG] net: {}.{}.{}.{} gw {}.{}.{}.{}",
         ip[0], ip[1], ip[2], ip[3], gw[0], gw[1], gw[2], gw[3]);
 }
 
-/// SNTP (`NTP_CLIENT`) and the DHCP lease (`dhcp=1`). After the net-poll task, whose receive path these exchanges wait on.
-pub(crate) fn start_net_clients() {
+/// SNTP (`NTP_CLIENT`) and the DHCP lease (`dhcp=1`), once. After the net-poll task, whose receive path these exchanges wait on. `false`: no room for the task.
+pub(crate) fn start_net_clients() -> bool {
+    static STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     if !azos_limits::NTP_CLIENT && azos_config::CFG_NET_DHCP.load(Ordering::Relaxed) == 0 {
-        return;
+        return true;
     }
-    azos_sched::task_create("net-clients", net_clients_task, 0, azos_sched::DEFAULT_PRIORITY);
+    super::start_once(&STARTED, "net-clients", net_clients_task, azos_sched::DEFAULT_PRIORITY, -1)
 }
 
 /// Installed only when a row can refuse something. An IPv6 `forward` row never matches: the stack does not route IPv6.
@@ -192,10 +193,16 @@ pub(crate) fn install_dwmac() {
     if azos_limits::NET_RX_IRQ && dev.irq != 0 {
         let line = dev.irq;
         let hart = azos_arch::Cpu::hart_id(&azos_arch::ARCH);
+        if !super::line_handlers::bind(line, super::line_handlers::net_line, azos_irq::desc::THREADABLE) {
+            kprintln!("[NET] gmac0: line {} has no handler, polled", line);
+            return;
+        }
         if azos_drv_net::net_queue::enable_irq(line) {
             crate::boot_hooks::net_mmio_unmask(hart, line);
             kprintln!("[NET] gmac0 RX interrupt: line {} -> hart {}", line, hart);
-            crate::irq_thread::register(line);
+            crate::irq_thread::register(line, azos_topology::IrqLineClass::Net);
+        } else {
+            super::line_handlers::unbind(line);
         }
     }
 }
@@ -210,13 +217,20 @@ fn install_net_irq() {
         return;
     };
     let hart = azos_arch::Cpu::hart_id(&azos_arch::ARCH);
-    match crate::boot_hooks::virtio_mmio_line(slot, base) {
-        Some(line) if azos_drv_virtio::virtio::net::enable_mmio_irq(line) => {
-            crate::boot_hooks::net_mmio_unmask(hart, line);
-            kprintln!("[NET] virtio-net-mmio slot {} RX interrupt: line {} -> hart {}",
-                slot, line, hart);
-            crate::irq_thread::register(line);
-        }
-        _ => kprintln!("[NET] virtio-net-mmio slot {}: no interrupt line here, polled", slot),
+    let Some(line) = crate::boot_hooks::virtio_mmio_line(slot, base) else {
+        kprintln!("[NET] virtio-net-mmio slot {}: no interrupt line here, polled", slot);
+        return;
+    };
+    if !super::line_handlers::bind(line, super::line_handlers::net_line, azos_irq::desc::THREADABLE) {
+        kprintln!("[NET] virtio-net-mmio slot {}: line {} has no handler, polled", slot, line);
+        return;
     }
+    if !azos_drv_virtio::virtio::net::enable_mmio_irq(line) {
+        super::line_handlers::unbind(line);
+        kprintln!("[NET] virtio-net-mmio slot {}: no interrupt mode, polled", slot);
+        return;
+    }
+    crate::boot_hooks::net_mmio_unmask(hart, line);
+    kprintln!("[NET] virtio-net-mmio slot {} RX interrupt: line {} -> hart {}", slot, line, hart);
+    crate::irq_thread::register(line, azos_topology::IrqLineClass::Net);
 }

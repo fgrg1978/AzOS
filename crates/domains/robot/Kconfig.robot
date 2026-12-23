@@ -49,9 +49,22 @@ choice
     config ROBOT_DRONE
         bool "Drone (4-channel quadrotor PWM)"
         help
-          Quadrotor. The envelope starts with the drone checks
+          Quadrotor, X layout. Motor order, propeller directions, IMU
+          mounting and stick directions are fixed, and they are not those of
+          ArduPilot or Betaflight: Documentation/design/robot/drone-axes.md.
+          The envelope starts with the drone checks
           (`check_drone`) and without the wheeled motor cap on the
-          differential-drive path.
+          differential-drive path. The only type that arms for flight: on
+          any other a fault stops the motors at once, which drops a vehicle
+          in the air.
+
+          The build stops without KILL_SWITCH, the stop pin. A program and
+          a fault only land a drone, and nothing reads the ground, so a
+          person's stop is what ends a landing. The receiver's kill switch
+          and the signed stop are radio stops, gone with their link: they
+          come besides the button, not instead of it. The build cannot know
+          the board, so a drone whose CONFIG.INI names no `estop_gpio_pin`,
+          or one the controller does not take, refuses to arm and says so.
 
     config ROBOT_HUMANOID
         bool "Humanoid (N-channel joint angles)"
@@ -83,6 +96,74 @@ config ROBOT_TYPE_ID
       the choice above. It exists only in the robot domain: no other image
       carries a robot type.
 
+config DRONE_STICK_LEAN_DEG
+    int "Drone: roll and pitch at full stick (degrees)"
+    range 5 60
+    default 30
+    help
+      How far a full roll or pitch stick leans the vehicle, and the most both
+      together, or a companion's target, may lean it. It must stay at least 5 degrees under
+      DRONE_TILT_LAND_DEG, or the build stops: a stick must not be able to
+      ask for a lean that lands the drone.
+
+config DRONE_TILT_LAND_DEG
+    int "Drone: tilt that lands it (degrees)"
+    range 10 80
+    default 35
+    help
+      A drone the accelerometer sees leaning past this for one second is
+      brought down with its motors on. On the ground the same tilt refuses
+      the arm.
+
+config DRONE_COMPANION_THROTTLE_PCT
+    int "Drone: least throttle a companion flies with in the air (percent)"
+    range 20 30
+    default 30
+    help
+      In the air (Auto and position hold) a companion's target is not flown
+      with less throttle than this: a throttle of 0 there cuts the motors,
+      and only a person cuts. 30 is the landing's own throttle, so the
+      companion can always bring the drone down, and never faster than the
+      kernel lands it. Lower it only for an airframe that still holds its
+      attitude there: the mixer needs throttle to steer with, and a
+      correction never adds lift to what the companion asks. At 20 a
+      vehicle with weak motors for its size turns over when it is thrown,
+      and less than 20 is not offered for that reason. On the ground
+      there is no floor, and the pilot's stick has none anywhere.
+      No cost.
+
+config FLIGHT_CONTROL_UNPROVEN
+    bool "Build a drone for a real board with a flight control that is not proven"
+    depends on ROBOT_DRONE && !BOARD_QEMU
+    default n
+    help
+      Without it, a drone build for any board but QEMU stops. Say y only
+      for a bench or a tethered airframe, by someone who has read this:
+
+      - A landing holds the vehicle level at a fixed 30 % throttle. Nothing
+        reads the altitude or the ground. An airframe that hovers below that
+        climbs instead of descending.
+      - A lost receiver link holds it level at a fixed 40 % throttle, with no
+        end. There is no home position and no return flight.
+      - The IMU must lie with its x axis to the nose, its y axis to the left
+        and its z axis up. Nothing checks it, and mounted another way the
+        corrections turn the vehicle over.
+      - Motor outputs 0 to 3 are front right, propeller clockwise; front
+        left, counter-clockwise; rear left, clockwise; rear right,
+        counter-clockwise, seen from above. With the directions of the
+        ArduPilot X or Betaflight X layouts, which are the opposite, the yaw
+        correction spins the vehicle up.
+      - The receiver's pulse must rise for roll right, pitch forward and yaw
+        right. A transmitter that sends pitch the other way, as many do,
+        must be reversed in the transmitter.
+      - Documentation/design/robot/drone-axes.md has the tables and a check
+        on the bench, propellers off, before the first flight.
+      - After a landing the kernel flew the propellers turn until a person
+        stops them. A disarm from a program or the console does not.
+
+      The image says at boot that it was built with this. QEMU images need
+      nothing.
+
 # ---------------------------------------------------------------------------
 # Safety layer and motor control loop
 # ---------------------------------------------------------------------------
@@ -100,16 +181,6 @@ config SAFETY_COMMS_TIMEOUT_S
       No safety check reads the wheeled comms timeout today: the wheeled
       robot's comms-loss stop is rt_motor's own (unlatched, unrecorded).
       Was SAFETY_COMMS_TIMEOUT_TICKS, read by no code.
-
-config SAFETY_DRONE_COMMS_TIMEOUT_S
-    int "Drone comms timeout (seconds)"
-    range 1 600
-    default 3
-    help
-      crates/domains/robot/behavior/src/safety.rs,
-      SAFETY_DRONE_COMMS_TIMEOUT_TICKS = TIMER_FREQ x this. `check_drone`
-      returns ReturnToLaunch (CommsTimeout) when the last companion command is
-      older than this.
 
 config PID_DT_MS
     int "Motor PID loop delta-T (ms)"
@@ -161,7 +232,8 @@ config MOTOR_COMMANDER_EXIT_STOP
     help
       When a ring-3 task that commanded a wheel
       through the Motor interface (speed, drive, direction) exits or dies with
-      that wheel at a non-zero duty, its exit stops the wheel (duty 0,
+      that wheel at a non-zero duty, or an execve takes its row and its
+      motor capability away, the wheel is stopped (duty 0,
       coast) and writes a durable SAFETY_ESTOP record, action 14
       (commander lost: the task and the wheels in its detail). It does
       NOT latch the e-stop: the machine is stopped, not locked, and a
@@ -195,12 +267,19 @@ config RC_INPUT
       behavior loop (kernel/src/tasks/rc_safety.rs; the policy is
       crates/domains/robot/behavior/src/rc_link.rs): a receiver failsafe or a link
       silent for RC_LINK_TIMEOUT_MS latches the e-stop (when
-      RC_FAILSAFE_ESTOP), the kill switch latches it on every robot type,
+      RC_FAILSAFE_ESTOP), the kill switch latches it on every robot type
+      (the flight loop and the enforcement task both read it, so it outlives
+      either one),
       and with the mode switch high the sticks drive: the arbiter ranks them
       below L0 and L1's stop and above the companion and autonomy, and they
       reach the motors only through the motor envelope and the actuation
       gate. Each latch writes a durable SAFETY_ESTOP record (action 12 link
       loss, 13 kill switch).
+
+      On a drone the sticks also disarm: throttle down and yaw at its left
+      end, held together for five seconds while the pilot flies. The pilot
+      sees the vehicle, so this alone counts it as down; a disarm asked for
+      by a program or the console lands it instead.
 
       Nothing acts before the first frame arrives through rc_feed_byte (the
       SBUS byte source a board's UART receive interrupt calls; QEMU feeds
@@ -220,9 +299,11 @@ config RC_FAILSAFE_ESTOP
     help
       On a ground robot, stopping is the safe reaction to losing the
       transmitter. On a drone, stopping the motors drops it: there the
-      flight controller's own reaction (return to launch,
-      crates/domains/robot/flight/src/failsafe.rs) is the right one, so the
-      default is n for ROBOT_DRONE. The kill switch latches either way.
+      flight controller keeps the motors on and holds the vehicle level at a
+      fixed throttle (crates/domains/robot/flight/src/failsafe.rs), so the
+      default is n for ROBOT_DRONE. There is no home position and no return
+      flight. With y a drone's latch waits until it is down. The kill switch
+      latches either way.
       No cost either way.
 
 config RC_LINK_TIMEOUT_MS
@@ -309,10 +390,10 @@ config GEOFENCE
     help
       Arms the circular geofence (crates/domains/robot/behavior/src/safety.rs, E03)
       at the first trusted GPS fix of the boot, with radius
-      GEOFENCE_RADIUS_M. Leaving it latches the e-stop with a durable
-      SAFETY_ESTOP record (action 8, detail = metres beyond the fence), and
-      the actuation gate then refuses every motor write. Before this option
-      nothing armed the fence on a normal boot.
+      GEOFENCE_RADIUS_M. Leaving it lands a drone; any other robot latches
+      the e-stop with a durable SAFETY_ESTOP record (action 8, detail =
+      metres beyond the fence) and the actuation gate then refuses every
+      motor write.
 
       Cost: one fence evaluation per behavior tick (an integer square root
       only on a breach) and a small state. n compiles the fence, its checks in
@@ -325,9 +406,43 @@ config GEOFENCE_RADIUS_M
     default 100
     help
       The fence is a circle of this radius around the home fix. A drone
-      needs more room than a ground robot for the same mission, and its
-      breach reaction (return to launch) flies back from beyond the edge.
-      No cost.
+      needs more room than a ground robot for the same mission, and it
+      comes down from beyond the edge. No cost.
+
+choice
+    prompt "Geofence breach"
+    default GEOFENCE_BREACH_LAND if ROBOT_DRONE
+    default GEOFENCE_BREACH_LATCH
+    depends on GEOFENCE
+    help
+      What the robot does when a trusted fix puts it outside the fence. The
+      robot type decides: each value is offered only to the types it is for,
+      and a configuration that asks for the other one is refused by name.
+
+    config GEOFENCE_BREACH_LAND
+        bool "Land"
+        depends on ROBOT_DRONE
+        help
+          The drone lands. The wheels and the pump are held, the flight loop
+          is asked to land with the ESCs up, and one SAFETY_LANDING record is
+          written (cause 8, detail = metres beyond the fence). Nothing
+          latches. The motors stay on until a person stops them: there is no
+          ground detector, and a cut in the air drops the vehicle. The sticks do not fly the
+          drone meanwhile. A drone outside the fence refuses to arm and says
+          so: it flies again only from inside the fence, or after a restart,
+          when the fence arms again at the new home fix. A breach that ends,
+          because a trusted fix is back inside, lifts the wheel and pump
+          holds once the landing is over.
+
+    config GEOFENCE_BREACH_LATCH
+        bool "Latch the e-stop"
+        depends on !ROBOT_DRONE
+        help
+          The e-stop latches at once: the wheels stop, and only the
+          operator's signed release lifts it. Not for a drone, which it would
+          drop.
+
+endchoice
 
 config GEOFENCE_MIN_SATELLITES
     int "Geofence: minimum satellites for a trusted fix"

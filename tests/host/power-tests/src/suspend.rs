@@ -8,6 +8,7 @@ pub mod pm;
 
 use pm::suspend::*;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
 /// A platform whose every answer the test sets and whose every step is logged.
@@ -17,7 +18,12 @@ struct Script {
     support: Result<(), Reason>,
     assertions: u32,
     cpus: u32,
+    /// A CPU is changing: they cannot be held.
+    changing: bool,
+    /// Holds of the CPUs not given back.
+    held: AtomicU32,
     wake: u32,
+    masked: Option<u32>,
     freeze: Result<(), ()>,
     quiesce: Result<(), u32>,
     unquiesce_failed: u32,
@@ -47,7 +53,10 @@ impl Script {
             support: Ok(()),
             assertions: 0,
             cpus: 1,
+            changing: false,
+            held: AtomicU32::new(0),
             wake: 1,
+            masked: None,
             freeze: Ok(()),
             quiesce: Ok(()),
             unquiesce_failed: 0,
@@ -91,11 +100,24 @@ impl Platform for Script {
     fn assertions(&self) -> u32 {
         self.assertions
     }
+    fn hold_cpus(&self) -> bool {
+        if !self.changing {
+            self.held.fetch_add(1, Ordering::Relaxed);
+        }
+        !self.changing
+    }
+    fn release_cpus(&self) {
+        self.held.fetch_sub(1, Ordering::Relaxed);
+    }
     fn online_cpus(&self) -> u32 {
+        assert_eq!(self.held.load(Ordering::Relaxed), 1, "the CPUs were counted while they could change");
         self.cpus
     }
     fn wake_sources(&self, _caller: u32) -> u32 {
         self.wake
+    }
+    fn masked_wake_line(&self, _caller: u32) -> Option<u32> {
+        self.masked
     }
     fn live_effects(&self) -> u32 {
         self.effects.lock().unwrap().pop_front().unwrap_or(0)
@@ -130,6 +152,7 @@ impl Platform for Script {
         self.step("restore");
     }
     fn enter(&self) -> Result<Wake, i32> {
+        assert_eq!(self.held.load(Ordering::Relaxed), 1, "a CPU could come online in the sleep");
         self.step("enter");
         self.enter?;
         Ok(self.wakes.lock().unwrap().pop_front().unwrap_or(Wake::Full))
@@ -371,10 +394,40 @@ mod gates {
         assert!(matches!(run_script(&Script::working()), Outcome::Resumed { .. }));
     }
 
+    /// The CPUs are held from the count to the last step, and given back whatever the end. While one is changing there is no suspend.
+    ///
+    /// Mutants `suspend-counts-cpus-unheld`, `suspend-keeps-the-cpus`.
+    #[test]
+    fn suspend_holds_the_cpus() {
+        refused(&Script { changing: true, ..Script::working() }, Reason::CpusOnline, 1);
+        for s in [
+            Script::working(),
+            Script { cpus: 2, ..Script::working() },
+            Script { wake: 0, ..Script::working() },
+            Script { freeze: Err(()), ..Script::working() },
+            Script { quiesce: Err(1), ..Script::working() },
+            Script { save: Err(()), ..Script::working() },
+            Script { wake_pending: true, ..Script::working() },
+            Script { enter: Err(-1), ..Script::working() },
+        ] {
+            let _ = run_script(&s);
+            assert_eq!(s.held.load(Ordering::Relaxed), 0, "hotplug is refused for good after {:?}", s.log());
+        }
+    }
+
     /// Without a wake capability, suspend would be a shutdown.
     #[test]
     fn a_caller_without_a_wake_source_is_refused() {
         refused(&Script { wake: 0, ..Script::working() }, Reason::NoWakeSource, 1);
+    }
+
+    /// The caller's line fired and is masked until it acknowledges: nothing could end the sleep. The record names the line.
+    /// Mutant `suspend-masked-line-ignored`.
+    #[test]
+    fn masked_wake_line_refuses() {
+        let s = Script { masked: Some(0x2A), ..Script::working() };
+        assert_eq!(run_script(&s), Outcome::Refused(Refusal { reason: Reason::WakePending, blockers: 1, detail: 0x2A }));
+        assert_eq!(s.log(), ["record refuse state=0x1 blockers=1 reason=0x2a0f"], "a step ran");
     }
 
     /// Live assertions refuse suspend before any platform step. Record their count as blockers.
@@ -486,11 +539,18 @@ mod records {
         fn assertions(&self) -> u32 {
             0
         }
+        fn hold_cpus(&self) -> bool {
+            true
+        }
+        fn release_cpus(&self) {}
         fn online_cpus(&self) -> u32 {
             1
         }
         fn wake_sources(&self, _caller: u32) -> u32 {
             1
+        }
+        fn masked_wake_line(&self, _caller: u32) -> Option<u32> {
+            None
         }
         fn live_effects(&self) -> u32 {
             0

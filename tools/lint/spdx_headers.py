@@ -6,13 +6,19 @@ write the REUSE.toml block that labels each third-party package.
 
 Usage: python3 tools/lint/spdx_headers.py [--check] [--root DIR]
        python3 tools/lint/spdx_headers.py --notices OUT [--root DIR]
+       python3 tools/lint/spdx_headers.py --image-notices NOTICE_OUT CRATES_OUT NAME.ELF... [--root DIR]
 
 --check    list the files that would change and exit 1 if any; write nothing.
            Also fails when the third-party block of REUSE.toml is stale or a
            licence it names has no text in LICENSES/.
---notices  write the copyright and licence notices of every third-party crate.
+--notices  write the copyright and licence notices of every third-party crate an AzOS
+           program can link (image_crates.py).
+--image-notices
+           write the two notice files of a volume that carries the kernel's programs
+           NAME.ELF...: NOTICE with the entries whose "Images:" line names one of them,
+           and the notices of the crates of these and the kernel.
 --c-runtime-notice OUT
-           write the notice of the C runtimes statically linked into BUSYBOX.ELF
+           write the notice of the C runtimes statically linked into LXTHR.ELF
            and LXTHR.ELF (musl, compiler-rt) to OUT; a volume carrying either
            binary carries that file (CRUNTIME.TXT).
 
@@ -20,12 +26,17 @@ Idempotent: a file whose first lines already carry an SPDX-License-Identifier
 is left alone. Files that cannot take a comment (docs, data, images, keys,
 lock files) are covered by REUSE.toml instead.
 """
+import fnmatch
 import glob
 import json
 import os
 import re
 import subprocess
 import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "../build"))
+sys.path.insert(0, HERE)
 
 LICENSE = "Apache-2.0 OR GPL-2.0-only"
 HOLDER = "2026 Fernando Rodriguez"
@@ -185,11 +196,44 @@ COPYRIGHT_LINE = re.compile(r"^\s*(Copyright\b.*(?:\d{4}|\(c\)|©).*?)\s*$", re.
 PLACEHOLDER = re.compile(r"\[yyyy\]|\{yyyy\}|<year>", re.I)
 
 
-def notices(root, pkgs):
-    out = [
-        "Third-party Rust crates of the AzOS source tree (third_party/vendor, ports, patches).\n"
-        "The programs of this image link a subset of them. Licence texts: LICENSES/.\n"
-    ]
+def linked_crates(root, files, images=None):
+    """The third-party package directories some AzOS image carries, or a volume with `images`."""
+    # Here, not above: image_crates needs tomllib, which the header check does without.
+    import gen_userspace_kconfig
+    import image_crates
+    import sdk_std
+    tree = image_crates.Tree(root, files, sdk_std.sysroot_src()[0])
+    if images is None:
+        return sorted(tree.for_any())
+    dirs = {i: f"userspace/{c}/{d}" for c, d, names, _, _ in gen_userspace_kconfig.scan(root) for i in names}
+    return sorted(tree.for_images(images, dirs))
+
+
+IMAGES_LINE = re.compile(r"^  Images: (.*)\.$", re.M)
+
+
+def image_notice(text, images):
+    """NOTICE without the entries of components a volume with `images` does not carry, and without
+    a section that listed only such entries."""
+    out = []
+    for section in re.split(r"(?m)^(?=[^\n]+\n(?:-{3,}|={3,})\n)", text):
+        entries = re.split(r"(?m)^(?=- )", section)
+        kept, dropped = entries[:1], 0
+        for e in entries[1:]:
+            m = IMAGES_LINE.search(e)
+            tail = e[m.end():].lstrip("\n") if m else ""
+            if m and not any(fnmatch.fnmatchcase(i, p) for i in images for p in m.group(1).split(", ")):
+                dropped += 1
+                kept.append(tail)
+            else:
+                kept.append(e)
+        if not dropped or any(k.startswith("- ") for k in kept):
+            out.append("".join(kept).rstrip("\n") + "\n\n")
+    return "".join(out).rstrip("\n") + "\n"
+
+
+def notices(root, pkgs, of):
+    out = [f"Third-party Rust crates {of}.\nLicence texts: LICENSES/.\n"]
     for d in pkgs:
         name, version, lic, authors = package_meta(os.path.join(root, d, "Cargo.toml"))
         lines, extra = [], []
@@ -238,7 +282,15 @@ def main():
     files = subprocess.check_output(["git", "-C", root, "ls-files", "-z"]).decode().split("\0")
     if "--notices" in sys.argv:
         with open(sys.argv[sys.argv.index("--notices") + 1], "w", encoding="utf-8") as f:
-            f.write(notices(root, packages(files)))
+            f.write(notices(root, linked_crates(root, files), "that AzOS programs can link"))
+        return 0
+    if "--image-notices" in sys.argv:
+        at = sys.argv.index("--image-notices") + 1
+        images = [a for a in sys.argv[at + 2:] if a.endswith(".ELF")]
+        with open(sys.argv[at], "w", encoding="utf-8") as f:
+            f.write(image_notice(read(os.path.join(root, "NOTICE")), images))
+        with open(sys.argv[at + 1], "w", encoding="utf-8") as f:
+            f.write(notices(root, linked_crates(root, files, images), "of the kernel and of the programs on this volume"))
         return 0
     bad = third_party(root, files, check)
     changed = []

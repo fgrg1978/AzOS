@@ -35,11 +35,11 @@ pub enum IoError {
 impl IoError {
     /// What a failed file call (its negative result `rc`) means for the disk.
     pub fn from_status(rc: isize) -> IoError {
-        // Refused, Denied, and the capability errors are the authority. `Again` is a write while degraded mode is armed. The rest is the medium.
+        // Refused, Denied, and the capability errors are the authority. `Contained` is a write while degraded mode is armed. The rest is the medium.
         use azos_abi::error::Status as S;
         match S::from_syscall_ret(rc as i64) {
             Some(S::Refused | S::Denied | S::NotOwner | S::CapKind | S::CapPerms | S::CapStale) => IoError::Denied,
-            Some(S::Again) => IoError::Contained,
+            Some(S::Contained) => IoError::Contained,
             _ => IoError::Device,
         }
     }
@@ -219,10 +219,6 @@ impl<S: BlockStore> Blk<S> {
     fn serve(&mut self, vqs: &mut [Virtq; MAX_QUEUES], mem: &mut dyn GuestMem) -> Result<bool, VqError> {
         self.store.refill();
         let mut any = false;
-        // A queue the driver turned off took its parked request with it.
-        if !vqs[0].ready {
-            self.job = None;
-        }
         if let Some(j) = self.job.take() {
             match self.run(j, mem) {
                 Some(n) => {
@@ -300,6 +296,10 @@ impl<S: BlockStore> Device for Blk<S> {
 
     fn busy(&self) -> bool {
         self.job.is_some() || self.more
+    }
+
+    fn disable_queue(&mut self, _queue: usize) {
+        self.reset();
     }
 
     fn reset(&mut self) {

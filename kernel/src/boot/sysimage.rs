@@ -4,7 +4,8 @@
 //! Every outcome is a `Rule::BootChain` record, subject [`STAGE`]: the first 8 bytes of the file's SHA-256 (0 if it did not read), the first 8 of the sealed digest, and [`reason`] (0 when admitted). A refusal is `Refuse`, so it reaches the durable sink.
 
 use azos_arch::PAGE_SIZE;
-use azos_decision::{Rule, Verdict};
+use azos_decision::numbers::BootStage;
+use azos_decision::Verdict;
 use azos_sched::sysimage::SysImageFileRefusal;
 use crate::*;
 
@@ -13,7 +14,7 @@ const PATH: &[u8] = b"/fat/SYSIMG.ELF";
 /// past that and its header page is an image.
 const MAX_FILE: usize = 0x20_0000 + PAGE_SIZE;
 /// The boot-chain stage a system-image record names (CPU microcode is 6).
-pub(crate) const STAGE: u32 = 7;
+pub(crate) const STAGE: u32 = BootStage::SystemImage as u32;
 
 fn reason(r: SysImageFileRefusal) -> u64 {
     match r {
@@ -33,7 +34,7 @@ pub(crate) fn install_sysimage() {
     let (res, got) = load(expected);
     match res {
         Ok(len) => {
-            azos_decision::record(Rule::BootChain, Verdict::Admit, STAGE, [head(&got), head(&expected), 0]);
+            azos_decision::numbers::record_boot_stage(Verdict::Admit, BootStage::SystemImage, [head(&got), head(&expected), 0]);
             kprintln!(
                 "[SYSIMG] {} sealed: {} KiB, sha256 {:02x}{:02x}{:02x}{:02x}",
                 core::str::from_utf8(PATH).unwrap_or("?"), len / 1024, expected[0], expected[1], expected[2], expected[3],
@@ -45,7 +46,7 @@ pub(crate) fn install_sysimage() {
             let receipt = if canary!("sysimage-unrecorded") {
                 0
             } else {
-                azos_decision::record_receipt(Rule::BootChain, Verdict::Refuse, STAGE, [head(&got), head(&expected), reason(r)])
+                azos_decision::numbers::record_boot_stage(Verdict::Refuse, BootStage::SystemImage, [head(&got), head(&expected), reason(r)])
             };
             if receipt != 0 {
                 kprintln!("[SYSIMG] refusal recorded (BootChain stage {}, receipt {})", STAGE, receipt);

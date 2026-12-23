@@ -24,7 +24,7 @@ fn the_rpc_server_row_serves_a_proxy_and_lends_decisions() {
     let ri = t.tasks().iter().position(|r| r.name.as_bytes() == RPC_IMAGE).expect("an RPCSRV.ELF row");
     let row = &t.tasks()[ri];
     let caps = t.caps_of(row);
-    assert_eq!(caps.len(), 6, "the proxy, the lend right, the two secrets, the root directory, the topology view");
+    assert_eq!(caps.len(), 7, "the proxy, the lend right, the two secrets, the topology view, the device view, the network");
     let proxy = &caps[0];
     assert_eq!((proxy.kind, proxy.perms, proxy.transfer), (CapKind::Endpoint, CapPerms::READ, false));
     assert!(azos_topology::types::endpoint_target(proxy).unwrap().starts_with(PROXY_PREFIX), "the proxy is named as a proxy");

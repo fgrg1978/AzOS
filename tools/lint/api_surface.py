@@ -31,7 +31,6 @@ ABI_VERSION and ext-api's API_LEVEL; this lint reads neither crate.
 import argparse
 from pathlib import Path
 
-import area_tables
 import hashlib
 import os
 import re
@@ -41,6 +40,7 @@ import tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
 import azos_tools  # noqa: E402
+import area_tables  # noqa: E402
 
 REPO = azos_tools.ROOT
 DIR = "tools/lint/api"

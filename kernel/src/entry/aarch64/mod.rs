@@ -215,7 +215,7 @@ pub extern "C" fn aarch64_secondary_ttbr1_attach() -> u64 {
     }
     // A bit this PE lacks is never written (RES0 here); `aarch64_secondary_stage1` then parks it.
     let r = azos_arch::cpu::features::read_id_regs();
-    let mut tcr = tcr & !azos_arch::mmu::tcr_controls_missing(tcr, r.e0pd(), r.hafdbs());
+    let mut tcr = tcr & !azos_arch::mmu::tcr_controls_missing(tcr, r.e0pd(), r.hafdbs(), azos_arch::cpu::hd_usable_here());
     if cfg!(feature = "a64-secondary-tcr-rebuild-canary") {
         tcr &= !(azos_arch::mmu::TCR_E0PD1 | azos_arch::mmu::TCR_HA);
     }
@@ -257,8 +257,9 @@ pub extern "C" fn aarch64_secondary_stage1() {
     let why = why.or_else(|| (pie_on && !pie::active_this_cpu()).then_some("TCR2_EL1.PIE / PIR_EL1 did not take"));
     let r = azos_arch::cpu::features::read_id_regs();
     let tcr = azos_arch::mmu::setup::TCR_BOOT_VALUE.load(Ordering::Acquire);
-    let why = why.or_else(|| (azos_arch::mmu::tcr_controls_missing(tcr, r.e0pd(), r.hafdbs()) != 0)
-        .then_some("the boot CPU sets TCR_EL1.E0PD1 or HA and this one has no FEAT_E0PD or FEAT_HAFDBS"));
+    let why = why.or_else(|| azos_arch::mmu::mte::missing(tcr, r.pfr1).then_some("the boot CPU tags the kernel heap and this one has no FEAT_MTE2"));
+    let why = why.or_else(|| (azos_arch::mmu::tcr_controls_missing(tcr, r.e0pd(), r.hafdbs(), azos_arch::cpu::hd_usable_here()) != 0)
+        .then_some("the boot CPU sets TCR_EL1.E0PD1, HA or HD and this one lacks FEAT_E0PD or FEAT_HAFDBS, or has the DBM update erratum"));
     if let Some(why) = why {
         azos_records::kerr!("[SMP] FAILED: a CPU cannot follow the boot CPU's stage-1 controls ({}); halting it", why);
         loop {
@@ -273,6 +274,8 @@ pub extern "C" fn aarch64_secondary_mmu_init() {
     let ttbr0_pa = SECONDARY_TTBR0_PA.load(Ordering::Acquire);
     unsafe {
         azos_arch::mmu::setup::enable_kernel_map(ttbr0_pa);
+        // The boot CPU's decision: `aarch64_secondary_stage1` refuses this CPU when it cannot follow it.
+        azos_arch::mmu::mte::enable_this_cpu(false);
     }
     let cpacr = fp::set_resting_state();
     // The register, not the value just written.
@@ -336,6 +339,8 @@ pub const VEC_SYNC_CURRENT_EL_SP0: u64 = 0;
 pub const VEC_IRQ_CURRENT_EL_SP0:  u64 = 1;
 pub const VEC_SYNC_LOWER_EL:        u64 = 4;
 pub const VEC_IRQ_LOWER_EL:         u64 = 5;
+pub const VEC_SERROR_CURRENT_EL_SPX: u64 = 0x17;
+pub const VEC_SERROR_LOWER_EL:       u64 = 0x1b;
 
 /// `ESR_EL1.EC`, bits [31:26].
 const ESR_EC_SHIFT:       u64 = 26;
@@ -410,8 +415,10 @@ pub static SGI_RECEIVED: [AtomicU64; crate::MAX_HARTS] =
     [const { AtomicU64::new(0) }; crate::MAX_HARTS];
 
 /// The canary (unmap the device in the ITS, or skip `MAPTI`) leaves this array all-zero.
-pub static LPI_VECTOR_COUNT: [AtomicU64; azos_arch::irq::its::MAX_EVENTS_PER_DEVICE] =
-    [const { AtomicU64::new(0) }; azos_arch::irq::its::MAX_EVENTS_PER_DEVICE];
+pub static LPI_VECTOR_COUNT: [AtomicU64; LPI_POOL_MAX] = [const { AtomicU64::new(0) }; LPI_POOL_MAX];
+
+/// LPIs the pool of `ext::its_route::LPI_DOMAIN` can hand out (Kconfig `IRQ_MSI_IDS_MAX`, in whole words), and counters for each.
+pub const LPI_POOL_MAX: usize = azos_limits::IRQ_MSI_IDS_MAX.div_ceil(64) * 64;
 
 /// Published before the GIC enables the line, or the first interrupt finds nothing.
 pub static PL011_RX_INTID: AtomicU32 = AtomicU32::new(0);

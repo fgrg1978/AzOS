@@ -184,10 +184,7 @@ fn new_source_port() -> Option<u16> {
 }
 
 pub fn set_dns_server(ip: [u8; 4]) {
-    DNS_SERVER_TX
-        .lock()
-        .get_or_insert_with(|| DNS_SERVER.writer().expect("DNS_SERVER: second writer"))
-        .publish(ip);
+    DNS_SERVER.publish(&mut DNS_SERVER_TX.lock(), ip);
 }
 
 pub fn get_dns_server() -> [u8; 4] {

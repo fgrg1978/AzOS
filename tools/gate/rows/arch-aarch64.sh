@@ -76,7 +76,7 @@ a64_elf_boot_hits() { # <file>...: one line per aarch64 QEMU boot handed the ELF
     local q="qemu-system-""aarch64"
     awk -v q="$q" '
         index($0, q) || index($0, "QEMU_A64") { n = 6 }
-        /qemu-system-riscv64|"\$QEMU"/ { n = 0 }
+        /qemu-system-riscv64|"\$QEMU_RV"/ { n = 0 }
         n > 0 {
             if ($0 ~ /-kernel[[:space:]]+"?\$\{?(A64_KERNEL|kelf|elf)\}?"?([[:space:]]|$)/ \
                 || $0 ~ /-kernel[[:space:]]+\$\(AARCH64_ELF\)/ \
@@ -621,7 +621,7 @@ records_logd_row() { # records_logd_row <riscv64|aarch64> <pass|stale>
     else
         if ! a64_kbuild "qemu,captest-row"; then bad; echo "      aarch64 kernel (--features qemu,captest-row) did not build"; return; fi
         cp "$A64_IMG" "$kernel"
-        if ! make $AZOS_OUT/build/disk-aarch64-captest.img >/dev/null 2>&1; then
+        if ! logged make $AZOS_OUT/build/disk-aarch64-captest.img; then
             bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-captest.img"; return
         fi
         cp $AZOS_OUT/build/disk-aarch64-captest.img "$disk"
@@ -663,7 +663,7 @@ audref_row() { # audref_row <riscv64|aarch64|x86_64> <pass|off>
     local work="$CI_LOG_DIR/audref-$isa-$mode" cfg disk log k s n ok_k ok_s vol kern
     rm -rf "$work"; mkdir -p "$work/klog" "$work/sec"
     disk="$work/disk.img"; log="$work/boot.log"; cfg="$(cd "$work" && pwd)/audref.config"
-    cp "${REPO_ROOT}/config/defconfigs/generic-sbc-$isa-dev+qemu+linux+gui.config" "$cfg"
+    cp "${REPO_ROOT}/config/defconfigs/generic-sbc-$isa-dev+qemu+native+gui.config" "$cfg"
     printf 'CONFIG_SEC_LOG=y\nCONFIG_SEC_LOG_SEAL_S=1\n' >>"$cfg"
     if [ "$mode" = pass ]; then printf 'CONFIG_AUDIT=y\nCONFIG_USERSPACE_AUDREF=y\n' >>"$cfg"; else printf '# CONFIG_AUDIT is not set\n' >>"$cfg"; fi
     if ! (cd "$REPO_ROOT" && KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1) || ! grep -q '^CONFIG_SEC_LOG=y$' "$cfg" \
@@ -687,7 +687,7 @@ audref_row() { # audref_row <riscv64|aarch64|x86_64> <pass|off>
     kern="$work/kernel"
     par_ready
     if [ "$isa" = riscv64 ]; then
-        "$QEMU" -machine virt -nographic -bios default -kernel "$kern" -no-reboot -smp 4 -m 512M \
+        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kern" -no-reboot -smp 4 -m 512M \
             -global virtio-mmio.force-legacy=false \
             -drive file="$disk",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 </dev/null >"$log" 2>&1 &
     elif [ "$isa" = x86_64 ]; then
@@ -710,7 +710,7 @@ audref_row() { # audref_row <riscv64|aarch64|x86_64> <pass|off>
     otae2e_stop
     if otae2e_trap "$log"; then bad; echo "      the boot trapped"; echo "      log kept: $log"; return; fi
     for n in 0 1 2 3 4 5 6 7 8 9 A B C D E F; do
-        mtype -i "$disk" "::KLOG$n.TXT" 2>/dev/null | tr -d '\r' >"$work/klog/KLOG$n.TXT"; [ -s "$work/klog/KLOG$n.TXT" ] || rm -f "$work/klog/KLOG$n.TXT"
+        mtype -i "$disk" "::LOG/KLOG$n.TXT" 2>/dev/null | tr -d '\r' >"$work/klog/KLOG$n.TXT"; [ -s "$work/klog/KLOG$n.TXT" ] || rm -f "$work/klog/KLOG$n.TXT"
         mtype -i "$disk" "::AUDIT/SEC$n.TXT" 2>/dev/null | tr -d '\r' >"$work/sec/SEC$n.TXT"; [ -s "$work/sec/SEC$n.TXT" ] || rm -f "$work/sec/SEC$n.TXT"
     done
     k="$(cd "$REPO_ROOT" && make -s seclog-verify SECLOG_EXPORT="$work/klog" SECLOG_WITNESS="$log" 2>&1)"
@@ -738,6 +738,11 @@ audref_row() { # audref_row <riscv64|aarch64|x86_64> <pass|off>
 
 # gate-slot: pkgup_row 10
 gate_rows_pkgup_row() {
+pkgup_tool() {
+    local py
+    py="$(sh tools/build/pick_python.sh "${AZOS_PYTHON:-}" "$AZOS_OUT/venv/build/bin/python")"
+    "$py" "$@" || { echo "$1 ${2:-} failed ($py)" >&2; return 1; }
+}
 pkgup_row() { # pkgup_row <riscv64|aarch64> <upgrade|floor|control>
     local isa="$1" mode="$2" label feats="qemu"
     case "$mode" in
@@ -758,7 +763,9 @@ pkgup_row() { # pkgup_row <riscv64|aarch64> <upgrade|floor|control>
         cp "$A64_IMG" "$kimg"; rm -f $AZOS_OUT/build/disk-aarch64-sh.img; make_disk $AZOS_OUT/build/disk-aarch64-sh.img; cp $AZOS_OUT/build/disk-aarch64-sh.img "$disk"
     fi
     PKGUP_SELECT="${feats#qemu}"; PKGUP_SELECT="${PKGUP_SELECT#,}"
-    if ! pkgup_volume "$isa" "$disk" "$work"; then bad; echo "      could not prepare the volume and the repository (topology: $work/topo.log)"; return; fi
+    if ! pkgup_volume "$isa" "$disk" "$work" >"$work/prepare.log" 2>&1; then
+        bad; echo "      could not prepare the volume and the repository ($work/prepare.log)"; tail -5 "$work/prepare.log"; return
+    fi
     mkfifo "$fifo" || { bad; echo "      mkfifo failed"; return; }
     par_ready
     OTABUN_LOG="$log1"
@@ -821,9 +828,10 @@ pkgup_row() { # pkgup_row <riscv64|aarch64> <upgrade|floor|control>
 
 # gate-slot: aarch64_sdktest_row 10
 gate_rows_aarch64_sdktest_row() {
-aarch64_sdktest_row() { # aarch64_sdktest_row <label> <PASS|CANARY>
+aarch64_sdktest_row() { # aarch64_sdktest_row <label> <PASS|CANARY|PROCESS>
     local label="$1" expect="$2" feats=qemu
     [ "$expect" = CANARY ] && feats="qemu,mem-quota-canary"
+    [ "$expect" = PROCESS ] && feats="qemu,ipc-endpoint-canary"
     printf "  %-26s" "${label}..."
     mkdir -p "$CI_LOG_DIR"
     local tag; tag="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-')"
@@ -967,6 +975,9 @@ hyp_bhb_row() {
         grep -E 'FAIL|error' <<<"$out" | sed -n '1,8s/^/      /p'; fi
 }
 host_job hyp_bhb_row "hyp: BHB no indirect branch at EL2 (build)"
+host_job mutant_row "hv (arm): block address from the linear map canary" a64-hv-block-pa-linear
+host_job mutant_row "hv (arm): MMU-off word read stale canary" a64-hv-mmuoff-stale-read
+host_job mutant_row "hv (arm): MMU-off words share a line canary" a64-hv-mmuoff-shared-granule
 
 hyp_canary_build_row() {
     local label="$1" manifest="$REPO_ROOT/crates/core/hyp-mon/Cargo.toml"
@@ -1119,7 +1130,7 @@ gate_rows_ktest_row_bti() {
 gate_rows_ktest_row_poe() {
     ktest_row_poe() { KTEST_SKIP_ISA=poe=probed-absent KCFG_TAG=poe KCFG_LINE="CONFIG_A64_POE_PROBE=y" KCFG_GREP="CONFIG_A64_POE_PROBE=y" ktest_row_cfgline "$@"; }
     par "ktest pt-protection poe (arm phase) (arm)" ktest_row_poe "ktest pt-protection poe (arm phase) (arm)" arm "" "" "" "$KTEST_POE_RE"
-    par "ktest pt-protection poe lock skipped canary (arm phase) (arm)" ktest_row_poe "ktest pt-protection poe lock skipped canary (arm phase) (arm)" arm "" "+mm_pt_pool_is_write_protected mm_pt_pool_refuses_a_store_outside_a_window" "canary=pt-lock-skip"
+    par "ktest pt-protection poe lock skipped canary (arm phase) (arm)" ktest_row_poe "ktest pt-protection poe lock skipped canary (arm phase) (arm)" arm "" "+mm_pt_pool_is_write_protected mm_pt_pool_refuses_a_store_outside_a_window mm_pt_protection_is_recorded" "canary=pt-lock-skip"
 } # gate rows
 
 # gate-slot: ktest_row_pie 10
@@ -1149,10 +1160,18 @@ gate_rows_ktest_core_file_off_canary_arm() {
 
 # gate-slot: ktest_row_coreoff 100
 gate_rows_ktest_hotplug_arm() {
+    # TCR_EL1.HD keeps the dirty state (no other cell builds it), and the predictor barrier runs on every switch between Domains.
+    local dirty=",CONFIG_A64_S1PIE_NEVER=y,CONFIG_A64_HW_DIRTY=y,CONFIG_PREDICTOR_BARRIER_ALL=y"
+    par "ktest hardware dirty state (arm)" ktest_row "ktest hardware dirty state (arm)" arm "$dirty" "" "" '^\[KTEST\] hardware dirty state: a kernel store marked the leaf'
+    par "ktest hardware dirty state canary (arm)" ktest_row "ktest hardware dirty state canary (arm)" arm "$dirty,kernel-store-unmarked-canary" "kernel_store_marks_the_leaf_where_the_cpu_keeps_state"
+    local by_fault=",CONFIG_A64_S1PIE_NEVER=y,CONFIG_MM_HW_DIRTY=y,CONFIG_A64_HW_DIRTY=n,CONFIG_A64_DIRTY_FAULT=y"
+    par "ktest dirty state by fault (arm)" ktest_row "ktest dirty state by fault (arm)" arm "$by_fault" "" "" '^\[KTEST\] dirty state by fault: a cleaned leaf was resolved once'
+    par "ktest dirty state by fault canary (arm)" ktest_row "ktest dirty state by fault canary (arm)" arm "$by_fault,dirty-fault-ignored-canary" "dirty_fault_sets_cleaned_leaf"
     par "ktest hotplug (arm)" ktest_row_hotplug "ktest hotplug (arm)" arm "" "" "" '\[HOTPLUG\] cpu [0-9]+ offline'
     par "ktest hotplug grace period canary (arm)" ktest_row_hotplug "ktest hotplug grace period canary (arm)" arm "" "hotplug_stop_ends_a_grace_period" "canary=rcu-stop-holds-gp"
     par "ktest hotplug coming back canary (arm)" ktest_row_hotplug "ktest hotplug coming back canary (arm)" arm "" "hotplug_cpu_coming_back_is_waited_for" "canary=rcu-back-unseen"
     par "ktest hotplug stop window wake canary (arm)" ktest_row_hotplug "ktest hotplug stop window wake canary (arm)" arm "" "hotplug_deferred_wake_in_the_stop_window_runs" "canary=hotplug-wake-list-skip"
+    par "ktest hotplug timer canary (arm)" ktest_row_hotplug "ktest hotplug timer canary (arm)" arm "" "hotplug_deadline_outlives_its_cpu" "canary=hotplug-timers-stay"
 } # gate rows
 
 # gate-slot: pi_heap_hold_row 30
@@ -1205,7 +1224,6 @@ gate_rows_robot_engine_switch_canary_arm() {
 gate_rows_lat_aarch64_wake_up_under_load() {
     par_row -s lat_wake_row "lat: aarch64 wake-up under load" arm "qemu,lat-smoke" PASS
     par_row -s lat_wake_row "lat: aarch64 masked-window canary" arm "qemu,lat-canary" CANARY
-    par_row -s lat_wake_row "lat: riscv64 periodic-arm canary" rv "qemu,oneshot-canary" PERIODIC
     par_row -s lat_wake_row "lat: aarch64 periodic-arm canary" arm "qemu,oneshot-canary" PERIODIC
 } # gate rows
 
@@ -1218,7 +1236,7 @@ gate_rows_a64clk_cntvoff_row() {
         if ! a64_kbuild "qemu,a64clk-cntvoff-canary,captest-row"; then
             bad; echo "      the aarch64 kernel (--features qemu,a64clk-cntvoff-canary) did not build"; return
         fi
-        if ! make $AZOS_OUT/build/disk-aarch64-captest.img >/dev/null 2>&1; then
+        if ! logged make $AZOS_OUT/build/disk-aarch64-captest.img; then
             bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-captest.img"; return
         fi
         local log="$CI_LOG_DIR/a64clk-cntvoff.log"; rm -f "$log"
@@ -1244,7 +1262,7 @@ gate_rows_a64clk_cntvoff_row() {
             bad; echo "      the kernel did not enter at EL2, so the offset was never set — log kept: $log"; return
         fi
         if grep -aqE "CAPTEST\]  FAIL|AARCH64-TRAP\] unhandled" "$log" \
-            || ! grep -aqF "[CAPTEST] sensorts: 4 sensors stamped on the vDSO clock, acquired within their bound before the call (IMU ODOM ENCODER RANGE), monotonic" "$log" \
+            || ! grep -aqF "[CAPTEST] sensorts: IMU and RANGE stamped, ODOM and ENCODER stamped or not ready, samples within bound and monotonic" "$log" \
             || ! grep -aqF "[CAPTEST] ALL PASSED" "$log"; then
             bad; echo "      kernel stamps and the vDSO clock disagree under CNTVOFF_EL2 != 0:"
             grep -aE "CAPTEST\]  FAIL|CAPTEST\] sensorts" "$log" | tr -d '\r' | sed -n 1,6p | sed 's|^|        |'
@@ -1287,7 +1305,7 @@ gate_rows_clock_scale_row() {
 # the host's under HVF, a Pi 3's under TCG. canary=clock-scale-skip takes the
 # counter for the clock, so the same test must read long there.
 clock_scale_row() { # clock_scale_row <label> <hvf|tcg> <extra cpu options> <pass|fail>
-    local label="$1" accel="$2" cpuopt="$3" verdict="$4" want="^ok [0-9]+ - clock_timeout_holds_against_counter"
+    local label="$1" accel="$2" cpuopt="$3" verdict="$4" want="^ok [0-9]+ - clock_timeout_holds_against_counter$"
     printf "  %-26s" "${label}..."
     if [ "$accel" = hvf ] && ! hvf_host; then skip_row; echo "skipped (this host has no HVF)"; return; fi
     mkdir -p "$CI_LOG_DIR"
@@ -1350,4 +1368,11 @@ gate_rows_iommu_pool_row_aarch64() {
 # gate-slot: iommu_net_row_aarch64 33
 gate_rows_aarch64_iommu_smmuv3_starts_open_canary() {
     par "aarch64 iommu: smmuv3 starts open canary" iommu_boot_row_aarch64 "aarch64 iommu: smmuv3 starts open canary" CANARY
+} # gate rows
+
+# gate-slot: preset_boot_generic_aarch64_hvf_canary 40
+gate_rows_ram_sweep_aarch64() {
+    for ram_mib in min 128 512 1024 3072 4096 6144 16384 below-min; do
+        par -s "ram sweep: aarch64 $ram_mib" preset_boot_row generic aarch64 tcg "" "$ram_mib"
+    done
 } # gate rows

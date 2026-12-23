@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Sockets are native capability handles. Blocking read, write, and accept poll with
-//! absolute sleeps in userspace. TCP connect waits in the kernel.
+//! A socket is a network object the program's row lets it make (`ty::NET`). Blocking read, write, and accept poll with
+//! absolute sleeps in userspace. A dial waits in the kernel.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::netpure::{self, Addr, Backoff, Kind, Op, RecvStep};
 use crate::sys::{invoke, syscall6};
 use crate::time;
+use azos_abi::cap::{ty, HandleWord, CAP_NULL};
 use azos_abi::invoke as inv;
-use azos_abi::syscall_nr::SYS_CAP_CLOSE;
+use azos_abi::syscall_nr::{SYS_CAP_CLOSE, SYS_CAP_INFO, CAP_INFO_LOOKUP};
 
 pub use crate::netpure::{Addr as SockAddr, Kind as ErrKind};
 
@@ -17,11 +18,10 @@ const CLOSING: u32 = 1 << 31;
 const BIND_TRIES: usize = 16;
 
 pub struct Socket {
-    h: u32,
+    h: HandleWord,
     /// Low bits count active holds. [`CLOSING`] blocks new ones.
     busy: AtomicU32,
     stream: bool,
-    connected: AtomicBool,
     nonblocking: AtomicBool,
     /// Zero disables the timeout.
     read_timeout_ns: AtomicU64,
@@ -29,23 +29,58 @@ pub struct Socket {
     read_shut: AtomicBool,
 }
 
-impl Socket {
-    /// An IPv6 datagram socket is `Unsupported`.
-    pub fn new(v6: bool, stream: bool) -> Result<Socket, Kind> {
-        let kind = netpure::socket_kind(v6, stream).ok_or(Kind::Unsupported)?;
-        let (h, _) = invoke(inv::DOMAIN_SELF.as_raw(), inv::DOMAIN_SOCKET, [kind.word(), 0, 0, 0]);
-        if h < 0 {
-            return Err(netpure::kind_of(h, Op::Socket));
+fn authority() -> Option<HandleWord> {
+    let r = unsafe { syscall6(SYS_CAP_INFO, 0, CAP_INFO_LOOKUP, ty::NET.raw() as u64, 0, 0, 0) };
+    (r > 0).then_some(r as HandleWord)
+}
+
+/// A constructor of the network authority: the object's handle. A program with no grant is `PermissionDenied`.
+fn make(op: u16, addr: &Addr, w2: u64, why: Op) -> Result<HandleWord, Kind> {
+    let authority = authority().ok_or(Kind::PermissionDenied)?;
+    let mut raw = [0u8; netpure::SOCKADDR_LEN];
+    let len = addr.encode(&mut raw);
+    let (h, _) = invoke(authority, op, [raw.as_ptr() as u64, len as u64, w2, 0]);
+    HandleWord::try_from(h).map_err(|_| netpure::kind_of(h, why))
+}
+
+/// [`make`] at `addr`, and the port taken. Nothing reports a port the stack chose, so port 0 draws from the ephemeral range here;
+/// a port already taken tries another.
+fn make_at(op: u16, addr: &Addr, why: Op) -> Result<(HandleWord, u16), Kind> {
+    if addr.port() != 0 {
+        return make(op, addr, 0, why).map(|h| (h, addr.port()));
+    }
+    for _ in 0..BIND_TRIES {
+        let port = random_ephemeral_port();
+        match make(op, &addr.with_port(port), 0, why) {
+            Ok(h) => return Ok((h, port)),
+            Err(Kind::AddrInUse) => {}
+            Err(e) => return Err(e),
         }
-        Ok(Socket::from_handle(h as u32, stream, false))
+    }
+    Err(Kind::AddrInUse)
+}
+
+impl Socket {
+    /// A connection to `addr`. The handshake waits in the kernel until `deadline_ns` (absolute), or for the stack's own time.
+    pub fn dial(addr: &Addr, deadline_ns: Option<u64>) -> Result<Socket, Kind> {
+        make(inv::NET_CONNECT, addr, deadline_ns.unwrap_or(u64::MAX), Op::Connect).map(|h| Socket::from_handle(h, true))
     }
 
-    fn from_handle(h: u32, stream: bool, connected: bool) -> Socket {
+    /// A listener at `addr` and its port.
+    pub fn listener(addr: &Addr) -> Result<(Socket, u16), Kind> {
+        make_at(inv::NET_LISTEN, addr, Op::Listen).map(|(h, port)| (Socket::from_handle(h, true), port))
+    }
+
+    /// A UDP port at `addr` and its number.
+    pub fn port(addr: &Addr) -> Result<(Socket, u16), Kind> {
+        make_at(inv::NET_DGRAM, addr, Op::Bind).map(|(h, port)| (Socket::from_handle(h, false), port))
+    }
+
+    fn from_handle(h: HandleWord, stream: bool) -> Socket {
         Socket {
             h,
             busy: AtomicU32::new(0),
             stream,
-            connected: AtomicBool::new(connected),
             nonblocking: AtomicBool::new(false),
             read_timeout_ns: AtomicU64::new(0),
             write_timeout_ns: AtomicU64::new(0),
@@ -71,69 +106,6 @@ impl Socket {
         self.stream
     }
 
-    /// TCP waits out the handshake inside the stack's time budget. UDP sets the peer and takes a local port.
-    pub fn connect(&self, addr: &Addr) -> Result<(), Kind> {
-        let held = self.hold().ok_or(Kind::InvalidInput)?;
-        let mut raw = [0u8; netpure::SOCKADDR_LEN];
-        let len = addr.encode(&mut raw);
-        let (r, _) = invoke(held.h(), inv::NODE_CONNECT, [raw.as_ptr() as u64, len as u64, u64::MAX, 0]);
-        if r < 0 {
-            return Err(netpure::kind_of(r, Op::Connect));
-        }
-        self.connected.store(true, Ordering::Release);
-        Ok(())
-    }
-
-    /// Bound UDP port. The stack binds the given port as-is, so port 0 gets an ephemeral
-    /// port here. TCP uses [`listen`](Self::listen).
-    pub fn bind(&self, addr: &Addr) -> Result<u16, Kind> {
-        if self.stream {
-            return Err(Kind::InvalidInput);
-        }
-        let held = self.hold().ok_or(Kind::InvalidInput)?;
-        let mut raw = [0u8; netpure::SOCKADDR_LEN];
-        let fixed = addr.port() != 0;
-        for _ in 0..if fixed { 1 } else { BIND_TRIES } {
-            let port = if fixed { addr.port() } else { random_ephemeral_port() };
-            let len = addr.with_port(port).encode(&mut raw);
-            let (r, _) = invoke(held.h(), inv::NODE_BIND, [raw.as_ptr() as u64, len as u64, 0, 0]);
-            if r >= 0 {
-                return Ok(port);
-            }
-            if fixed {
-                return Err(netpure::kind_of(r, Op::Bind));
-            }
-        }
-        Err(Kind::AddrNotAvailable)
-    }
-
-    /// Listening port. TCP notices a conflict at listen, so port 0 tries another ephemeral
-    /// port. A fixed port already taken is `AddrInUse`.
-    pub fn listen(&self, addr: &Addr) -> Result<u16, Kind> {
-        if !self.stream {
-            return Err(Kind::InvalidInput);
-        }
-        let held = self.hold().ok_or(Kind::InvalidInput)?;
-        let mut raw = [0u8; netpure::SOCKADDR_LEN];
-        let fixed = addr.port() != 0;
-        for _ in 0..if fixed { 1 } else { BIND_TRIES } {
-            let port = if fixed { addr.port() } else { random_ephemeral_port() };
-            let len = addr.with_port(port).encode(&mut raw);
-            let (r, _) = invoke(held.h(), inv::NODE_BIND, [raw.as_ptr() as u64, len as u64, 0, 0]);
-            if r < 0 {
-                return Err(netpure::kind_of(r, Op::Bind));
-            }
-            let (r, _) = invoke(held.h(), inv::NODE_LISTEN, [0; 4]);
-            if r >= 0 {
-                return Ok(port);
-            }
-            if fixed || netpure::kind_of(r, Op::Listen) != Kind::AddrInUse {
-                return Err(netpure::kind_of(r, Op::Listen));
-            }
-        }
-        Err(Kind::AddrInUse)
-    }
-
     /// No timeout. A nonblocking listener with an empty queue returns `WouldBlock`.
     /// The kernel returns only the new handle, not the peer address.
     pub fn accept(&self) -> Result<Socket, Kind> {
@@ -141,10 +113,10 @@ impl Socket {
         loop {
             let r = {
                 let held = self.hold().ok_or(Kind::InvalidInput)?;
-                invoke(held.h(), inv::NODE_ACCEPT, [0; 4]).0
+                invoke(held.h(), inv::NET_ACCEPT, [0; 4]).0
             };
             if r >= 0 {
-                return Ok(Socket::from_handle(r as u32, true, true));
+                return Ok(Socket::from_handle(r as HandleWord, true));
             }
             if netpure::kind_of(r, Op::Accept) != Kind::WouldBlock {
                 return Err(netpure::kind_of(r, Op::Accept));
@@ -158,7 +130,7 @@ impl Socket {
             return Err(Kind::InvalidInput);
         }
         let held = self.hold().ok_or(Kind::InvalidInput)?;
-        let op = if join { inv::NODE_MCAST_JOIN } else { inv::NODE_MCAST_LEAVE };
+        let op = if join { inv::NET_MCAST_JOIN } else { inv::NET_MCAST_LEAVE };
         let (r, _) = invoke(held.h(), op, [u32::from_be_bytes(group) as u64, 0, 0, 0]);
         if r < 0 {
             return Err(netpure::kind_of(r, Op::Bind));
@@ -193,61 +165,60 @@ impl Socket {
 
     /// Stream EOF is `Ok(0)`. A nonblocking read, or one past its timeout, is `WouldBlock`.
     pub fn recv(&self, buf: &mut [u8]) -> Result<usize, Kind> {
-        self.recv_inner(buf, None)
+        self.recv_inner(buf, None).map(|(n, _)| n)
     }
 
     pub fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, Addr), Kind> {
-        let mut from = None;
-        let n = self.recv_inner(buf, Some(&mut from))?;
+        let (n, from) = self.recv_inner(buf, None)?;
         Ok((n, from.ok_or(Kind::Other)?))
     }
 
-    fn recv_inner(&self, buf: &mut [u8], mut from: Option<&mut Option<Addr>>) -> Result<usize, Kind> {
+    /// The next datagram `peer` sent. One of another sender is dropped, inside the one timeout.
+    pub fn recv_of(&self, buf: &mut [u8], peer: &Addr) -> Result<usize, Kind> {
+        self.recv_inner(buf, Some(peer)).map(|(n, _)| n)
+    }
+
+    fn recv_inner(&self, buf: &mut [u8], only: Option<&Addr>) -> Result<(usize, Option<Addr>), Kind> {
         if buf.is_empty() {
-            return Ok(0);
+            return Ok((0, None));
         }
         let deadline = netpure::deadline(time::now_ns(), self.read_timeout_ns.load(Ordering::Acquire));
         let mut backoff = Backoff::new();
         loop {
             if self.read_shut.load(Ordering::Acquire) {
-                return Ok(0);
+                return Ok((0, None));
             }
             let len = buf.len().min(netpure::RECV_MAX) as u64;
             let mut raw = [0u8; netpure::SOCKADDR_LEN];
             let r = {
                 let held = self.hold().ok_or(Kind::InvalidInput)?;
-                if from.is_some() {
-                    invoke(held.h(), inv::NODE_RECVFROM, [buf.as_mut_ptr() as u64, len, raw.as_mut_ptr() as u64, 0]).0
-                } else {
-                    invoke(held.h(), inv::NODE_RECV, [buf.as_mut_ptr() as u64, len, 0, 0]).0
-                }
+                let (op, sender) = if self.stream { (inv::NET_RECV, 0) } else { (inv::NET_RECVFROM, raw.as_mut_ptr() as u64) };
+                invoke(held.h(), op, [buf.as_mut_ptr() as u64, len, sender, 0]).0
             };
             match netpure::recv_step(self.stream, r) {
                 RecvStep::Data(n) => {
-                    if let Some(f) = from.as_mut() {
-                        **f = Addr::decode(&raw);
+                    let from = Addr::decode(&raw);
+                    if netpure::is_from(only, from.as_ref()) {
+                        return Ok((n, from));
                     }
-                    return Ok(n);
+                    if deadline.is_some_and(|d| time::now_ns() >= d) {
+                        return Err(Kind::WouldBlock);
+                    }
                 }
                 RecvStep::Wait => self.wait(&mut backoff, deadline)?,
-                RecvStep::Eof => return Ok(0),
+                RecvStep::Eof => return Ok((0, None)),
                 RecvStep::Refused(kind) => return Err(kind),
             }
         }
     }
 
-    /// A stream write may be short. A datagram has to fit in one send.
+    /// Send on a stream; it may take less than `buf`.
     pub fn send(&self, buf: &[u8]) -> Result<usize, Kind> {
-        if !self.stream && !self.connected.load(Ordering::Acquire) {
-            return Err(Kind::NotConnected);
-        }
         self.send_inner(buf, None)
     }
 
+    /// Send one datagram, whole.
     pub fn send_to(&self, buf: &[u8], to: &Addr) -> Result<usize, Kind> {
-        if self.stream {
-            return Err(Kind::InvalidInput);
-        }
         if !matches!(to, Addr::V4 { .. }) {
             return Err(Kind::Unsupported);
         }
@@ -258,24 +229,21 @@ impl Socket {
         if buf.is_empty() {
             return Ok(0);
         }
-        // The kernel clamps the length. An oversized datagram is rejected so it is not truncated.
-        if !self.stream && buf.len() > netpure::SEND_MAX {
-            return Err(Kind::InvalidInput);
-        }
         let deadline = netpure::deadline(time::now_ns(), self.write_timeout_ns.load(Ordering::Acquire));
         let mut backoff = Backoff::new();
         let op = if self.stream { Op::SendStream } else { Op::SendDgram };
         loop {
-            let len = buf.len().min(netpure::SEND_MAX) as u64;
+            // A datagram goes whole or is refused; a stream takes what its window admits and answers the count.
+            let len = buf.len() as u64;
             let mut raw = [0u8; netpure::SOCKADDR_LEN];
             let r = {
                 let held = self.hold().ok_or(Kind::BrokenPipe)?;
                 match to {
                     Some(a) => {
                         a.encode(&mut raw);
-                        invoke(held.h(), inv::NODE_SENDTO, [buf.as_ptr() as u64, len, raw.as_ptr() as u64, 0]).0
+                        invoke(held.h(), inv::NET_SENDTO, [buf.as_ptr() as u64, len, raw.as_ptr() as u64, 0]).0
                     }
-                    None => invoke(held.h(), inv::NODE_SEND, [buf.as_ptr() as u64, len, 0, 0]).0,
+                    None => invoke(held.h(), inv::NET_SEND, [buf.as_ptr() as u64, len, 0, 0]).0,
                 }
             };
             if r > 0 {
@@ -330,7 +298,7 @@ struct Held<'a> {
 }
 
 impl Held<'_> {
-    fn h(&self) -> u32 {
+    fn h(&self) -> HandleWord {
         self.sock.h
     }
 }
@@ -347,10 +315,11 @@ impl Drop for Socket {
     }
 }
 
-/// `0.0.0.0` until the interface has a lease.
+/// `0.0.0.0` until the interface has a lease, and for a program with no network.
 pub fn local_ip_v4() -> [u8; 4] {
-    let (r, _) = invoke(inv::DOMAIN_SELF.as_raw(), inv::DOMAIN_NET_GETIP, [0; 4]);
-    (r as u32).to_be_bytes()
+    let authority = authority().unwrap_or(CAP_NULL.to_word());
+    let (r, _) = invoke(authority, inv::NET_GETIP, [0; 4]);
+    (r.max(0) as u32).to_be_bytes()
 }
 
 fn random_ephemeral_port() -> u16 {

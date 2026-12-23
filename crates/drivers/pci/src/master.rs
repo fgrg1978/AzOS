@@ -42,10 +42,12 @@ impl Standing {
     }
 }
 
-/// Whether to clear a function's Bus Master Enable. A build that fails closed lets nothing master the bus before a
-/// driver asks; afterwards a function the unit does not hold is cleared, and with no unit one no driver bound.
+/// Whether to clear a function's Bus Master Enable. Where a unit confines, or the build fails closed without one too, nothing
+/// masters the bus before a driver asks; afterwards a function the unit does not hold is cleared, and with no unit one no
+/// driver bound.
 pub const fn master_off(fail_closed: bool, gate: MasterGate, s: Standing) -> bool {
-    fail_closed && match gate {
+    let closes = fail_closed || (s.unit && !cfg!(feature = "unit-fails-open-canary"));
+    closes && match gate {
         MasterGate::Before => true,
         MasterGate::After => !s.confined && (s.unit || !s.bound),
     }
@@ -67,6 +69,18 @@ pub fn stop_master<C: ConfigSpace>(cfg: &mut C, f: &FunctionInfo) -> bool {
         clear_command_bits(cfg, f.bdf, CMD_BUS_MASTER);
     }
     was_on
+}
+
+/// Hear of each endpoint that may master the bus with nothing to confine it, once both gates ran.
+pub fn unconfined_masters<C: ConfigSpace>(
+    cfg: &C, funcs: &[Option<FunctionInfo>], standing: impl Fn(&FunctionInfo) -> Option<Standing>, mut note: impl FnMut(&FunctionInfo, Standing),
+) {
+    for f in funcs.iter().flatten() {
+        let Some(s) = standing(f).filter(|s| !s.confined) else { continue };
+        if !forwards(cfg, f) && cfg.read16(f.bdf, OFF_COMMAND) & CMD_BUS_MASTER != 0 {
+            note(f, s);
+        }
+    }
 }
 
 /// Apply [`master_off`] to a function. True when it cleared a bit that was set.

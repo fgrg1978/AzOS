@@ -3,7 +3,7 @@
 //! `FLIGHT.ELF`: the ring-3 form of the recovery console's `flight arm` and `flight disarm`,
 //! through the kernel-hosted `flight` endpoint its row grants. Its topology row is the whole
 //! of its authority: `Cap<Motor>` WRITE on both wheels of the drivetrain, and only under the actuation profile.
-//! Usage: `flight arm | disarm`. Exit 0 on success, 1 when refused, 2 on a usage error.
+//! Usage: `flight arm | disarm`. Exit 0 on success, 1 when refused, 2 on a usage error. A disarm in the air is a landing, and says so.
 
 #![no_std]
 #![no_main]
@@ -17,7 +17,7 @@ mod common;
 
 use common::*;
 use azos_libsys as sys;
-use sys::dev::FlightCall;
+use sys::dev::{outcome, FlightCall, StopTaken};
 
 fn run() -> i32 {
     let name = sys::arg(1).unwrap_or(b"");
@@ -25,9 +25,24 @@ fn run() -> i32 {
         return usage(b"flight arm | disarm");
     }
     let mut c = sys::dev::FlightClient::new(sys::dev::Ep(endpoint(sys::dev::key::FLIGHT)));
-    let r = if name == b"arm" { served(c.arm()) } else { served(c.disarm()) };
-    if let Err(code) = r {
-        return refused(b"flight", name, code);
+    let r = if name == b"arm" { served(c.arm()).map(|()| StopTaken::NotTaken) } else { valued(c.disarm()) };
+    match r {
+        Err(outcome::UNSUPPORTED) => {
+            put(Role::Log, b"flight: ");
+            put(Role::Log, name);
+            put(Role::Log, b" refused: this robot does not fly\n");
+            return 1;
+        }
+        Err(outcome::NO_RESOURCE) => {
+            put(Role::Log, b"flight: arm refused: no stop pin is read (estop_gpio_pin)\n");
+            return 1;
+        }
+        Err(code) => return refused(b"flight", name, code),
+        Ok(StopTaken::Landing) => {
+            put(Role::Out, b"flight: in the air, landing\n");
+            return 0;
+        }
+        Ok(_) => {}
     }
     put(Role::Out, b"flight: ");
     put(Role::Out, name);

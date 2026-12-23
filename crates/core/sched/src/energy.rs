@@ -57,13 +57,13 @@ static CPU_SNAPSHOT: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_C
 
 #[inline]
 unsafe fn is_idle(idx: usize) -> bool {
-    unsafe { task_ref(idx) }.priority.load(Ordering::Relaxed) == IDLE_PRIORITY
+    task_ref(idx).priority.load(Ordering::Relaxed) == IDLE_PRIORITY
 }
 
 /// Account `idx` up to `now` and record whether it runs from now on.
 #[inline]
 unsafe fn task_set(idx: usize, at: u64, running: bool) {
-    let tid = unsafe { task_ref(idx) }.tid();
+    let tid = task_ref(idx).tid();
     // SAFETY: `idx < MAX_TASKS` (callers check); single writer per module doc.
     let s = unsafe { &mut (*TASK_SIGNALS.0.get())[idx] };
     if s.tid != tid {
@@ -135,15 +135,13 @@ pub(super) unsafe fn on_tick(cpu: usize, cur: usize) {
 /// for a task that is not running; for one running on another hart, the value
 /// at that hart's last tick or switch, projected to now.
 pub fn task_util(idx: usize) -> u32 {
-    // SAFETY: `TASK_VALID` is a `static mut` array of atomics; this is an
-    // atomic load through it, as everywhere else in `scheduler.rs`.
-    if idx >= MAX_TASKS || !unsafe { TASK_VALID[idx].load(Ordering::Acquire) } {
+    if idx >= MAX_TASKS || !TASK_VALID[idx].load(Ordering::Acquire) {
         return 0;
     }
     // SAFETY: a read of a `Copy` value; see the doc for what a concurrent
     // update on the task's own hart means for the result.
     let s = unsafe { core::ptr::read_volatile(&(*TASK_SIGNALS.0.get())[idx]) };
-    if s.tid != unsafe { task_ref(idx) }.tid() {
+    if s.tid != task_ref(idx).tid() {
         return 0;
     }
     TRACKER.util_at(&s.st, now())
@@ -304,11 +302,25 @@ fn cpu_capacity(cpu: usize) -> Option<u16> {
     Some(opp.capacity)
 }
 
+/// The capacity units of `cpu`'s domain that its admitted real-time density may claim at any moment, taken from what fair tasks can use.
+/// The measured signal already holds the real-time time that ran, so a hart that used its admission is counted above its use: placement stays on the safe side.
+fn reserved_util(cpu: usize) -> u32 {
+    let top = domain_index(cpu).map_or(0, |di| model().domains()[di].max_capacity() as u64);
+    (super::rt::ADMITTED_PPM[cpu].load(Ordering::Relaxed) as u64 * top / 1_000_000) as u32
+}
+
 /// [`azos_energy::model::misfit_policy`] for the task in slot `idx` running on
 /// `cpu`, with `to` the bigger idle CPU found, among `candidates`.
 pub fn misfit_verdict(idx: usize, cpu: usize, to: usize, candidates: u64) -> Option<usize> {
     let eas = (azos_limits::SCHED_EAS && eas_active()).then(|| eas_place(idx, cpu, candidates));
     azos_energy::model::misfit_policy(mode(), eas, cpu_capacity(cpu), cpu_capacity, to)
+}
+
+static CANARY_PLACE_IGNORES_MODEL: AtomicBool = AtomicBool::new(false);
+
+/// Arm the `eas-place-ignores-model` runtime canary (boot only): the placement never leaves the CPU the task last ran on.
+pub fn canary_eas_place_ignores_model() {
+    CANARY_PLACE_IGNORES_MODEL.store(true, Ordering::Relaxed);
 }
 
 /// The CPU a fair task in pool slot `idx`, last run on `prev_cpu`, should be
@@ -317,16 +329,22 @@ pub fn misfit_verdict(idx: usize, cpu: usize, to: usize, candidates: u64) -> Opt
 /// the machine is overutilised, the task fits no candidate, or the model does
 /// not describe `prev_cpu`.
 pub fn eas_place(idx: usize, prev_cpu: usize, candidates: u64) -> Option<usize> {
+    if CANARY_PLACE_IGNORES_MODEL.load(Ordering::Relaxed) {
+        return Some(prev_cpu);
+    }
     // The policy's steering, within the kernel's limits: no parked CPU, and
     // the domains the task's QoS class is mapped to. This is the only reader
     // of either (`find_best_cpu` and the balancer place without them).
     let candidates = candidates & !POLICY.parked() & qos_cpus(idx);
     let at = now();
     let mut util = [0u32; MAX_CPUS];
-    for (c, u) in util.iter_mut().enumerate().take(super::ncpu().min(MAX_CPUS)) {
-        *u = invariant_util(cpu_util_at(c, at), cpu_capacity(c)?);
-    }
     let task = invariant_util(task_util(idx), cpu_capacity(prev_cpu)?);
+    for (c, u) in util.iter_mut().enumerate().take(super::ncpu().min(MAX_CPUS)) {
+        let busy = invariant_util(cpu_util_at(c, at), cpu_capacity(c)?);
+        // The signal of the CPU the task last ran on holds the task; `eas_pick` takes each CPU without it and adds it where it asks.
+        let without = if c == prev_cpu { busy.saturating_sub(task) } else { busy };
+        *u = without.saturating_add(reserved_util(c));
+    }
     match model().eas_pick(&util, task, prev_cpu, candidates) {
         azos_energy::model::EasChoice::Cpu(c) => Some(c),
         azos_energy::model::EasChoice::Overutilised => None,
@@ -791,28 +809,6 @@ fn us_of(ticks: u64) -> u64 {
     ((ticks as u128) * 1_000_000 / (TIMER_FREQ as u128)).min(u64::MAX as u128) as u64
 }
 
-/// Band tasks pinned to `cpu` that have not exited, asleep or not (their
-/// timer wake lands on `cpu`). A scan of the pool, as `pinned_to`: unlocked,
-/// a stale answer is off by a task being created or freed.
-fn bound_band_tasks(cpu: usize) -> u32 {
-    let mut n = 0;
-    for idx in 0..MAX_TASKS {
-        // SAFETY: a static table of atomics, read.
-        if !unsafe { TASK_VALID[idx].load(Ordering::Relaxed) } {
-            continue;
-        }
-        // SAFETY: a valid slot; plain words read, see above.
-        let t = unsafe { task_ref(idx) };
-        if t.affinity() == cpu as i8
-            && crate::task::is_rt_priority(t.priority.load(Ordering::Relaxed))
-            && !matches!(t.state(), super::TaskState::Zombie | super::TaskState::Invalid)
-        {
-            n += 1;
-        }
-    }
-    n
-}
-
 /// One idle wait of `cpu` (the calling hart) through the installed idle
 /// governor; `enter(depth)` is the ISA's idle seam (`Cpu::cpu_idle`): it
 /// idles in the state of that index and returns the microseconds slept.
@@ -833,7 +829,7 @@ pub fn idle_wait(cpu: usize, enter: impl Fn(u8) -> u64) {
     // from, so the real-time slack (I3) still applies on top.
     // A parked CPU is not held to it: parking is the policy asking this CPU
     // to sleep as deep as the slack allows.
-    let parked = cpu < 32 && POLICY.parked() >> cpu & 1 != 0;
+    let parked = crate::smp::hart_set::has(POLICY.parked(), cpu);
     let states = match POLICY.idle_depth() {
         _ if parked => states,
         azos_energy::policy::NONE_U8 => states,
@@ -842,13 +838,13 @@ pub fn idle_wait(cpu: usize, enter: impl Fn(u8) -> u64) {
     // A CPU with real-time state (`idle::holds_real_time`) never sleeps in a
     // state that loses its context, whatever its slack: the slack knows the
     // next reservation deadline, not the firmware's re-entry and the restore
-    // the exit latency of such a state holds. The bound-task scan runs only
+    // the exit latency of such a state holds. The test runs only
     // when a state of the list could be cut.
     let states = if states.iter().any(|s| s.loses_context) {
         let rt_cpu = idle::holds_real_time(
             super::cpu_has_rt_state(cpu),
-            bound_band_tasks(cpu),
-            super::isolated_cpu_mask() >> cpu & 1 != 0,
+            super::bound_band_tasks(cpu),
+            super::fairq::is_isolated(cpu),
         );
         idle::allowed(states, rt_cpu)
     } else {

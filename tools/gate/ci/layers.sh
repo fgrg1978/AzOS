@@ -44,7 +44,21 @@ ktest_isa_absent() {
 # a skip no CPU count explains.
 ktest_cpu_skip() {
     [ "$2" -ge 4 ] || return 1
-    grep -aE '^ok [0-9]+ - [A-Za-z0-9_]+ # SKIP needs (a second|[0-9]+) CPU' "$1" | sed -n '1p' | grep .
+    grep -aE '^ok [0-9]+ - [A-Za-z0-9_]+ # SKIP .*needs? (a second|two|[0-9]+) (CPUs?|harts?)' "$1" | sed -n '1p' | grep .
+}
+
+# ktest_host_skip <log> <QEMU arguments>: the first test that blames its skip on a host that stopped a CPU
+# (kernel/src/smokes/wheel_guard.rs), when no line of the kernel's own shows it, or under -icount, where no host can.
+ktest_host_skip() {
+    local kind skip
+    for kind in 'the liveness guard latched|took no timer interrupt either' \
+                'an op missed its deadline|took no timer interrupt for [0-9]+ us'; do
+        skip="$(grep -aE "^ok [0-9]+ - [A-Za-z0-9_]+ # SKIP the host stopped a CPU: ${kind%%|*}" "$1" | sed -n '1p')"
+        [ -n "$skip" ] || continue
+        case "${2:-}" in *-icount*) ;; *) grep -aqE "\[SAFETY\] .*${kind#*|}" "$1" && continue ;; esac
+        printf '%s\n' "$skip"; return 0
+    done
+    return 1
 }
 
 # estop_deadman_early <log>: the dead-man fired before the last verified release; once the station exits it fires by design.

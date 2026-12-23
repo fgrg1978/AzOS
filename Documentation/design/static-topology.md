@@ -75,7 +75,7 @@ them.
 | Element | Accepted form |
 |---------|---------------|
 | Comment | `#` to the end of the line, outside a string. |
-| Section header | `[kind.NAME]`, or one of the bare headers `[sched]`, `[operator]`, `[clock]`, `[energy]`, `[mission]`, `[rtc]`. Nothing but a comment may follow the `]`. |
+| Section header | `[kind.NAME]`, or one of the bare headers `[sched]`, `[operator]`, `[clock]`, `[energy]`, `[mission]`, `[pressure_service]`, `[rtc]`. Nothing but a comment may follow the `]`. |
 | Names | After the dot, any text up to the closing bracket, at most `TOPOLOGY_NAME_MAX` bytes. |
 | Integer | Unsigned decimal digits. No sign, no hex, no floats, and no digit separators: a number ends at the first non-digit. |
 | String | `"..."` on one line. No escape sequences: a backslash is refused. |
@@ -107,11 +107,9 @@ Rules that hold everywhere:
   `principal`, `key_id` and a non-empty
   `warrants` in `[signer.*]`, `match` in `[device.*]`, and `noise_pk` in
   `[peer.*]`. For every other key the last occurrence wins.
-- Whole sections that belong to the other file are skipped without being
-  read: `SCHED.TOM` skips `[task.*]` and every row section, and `CAPS.TOM`
-  skips `[class.*]`, `[sched]` and the energy sections. Keys outside any
-  section are ignored in `SCHED.TOM`; in `CAPS.TOM` the lines before the
-  first section are the top-level keys described below.
+- Sections belonging to the other file are refused, as are keys outside
+  any section in SCHED.TOM. In CAPS.TOM the lines before the first section
+  are the header keys. See [topology format reservations](../topology.md).
 - An array that is not closed before the end of the file is refused with
   `UnterminatedArray`.
 
@@ -251,24 +249,28 @@ Source: `crates/core/topology/src/parser.rs` (`parse_energy`),
 The lines before the first section are the top-level keys:
 
 ```toml
-format = 1
-format_minor = 0
+format = "1.12"
+dtb = image
 device = "00112233445566778899aabbccddeeff"
 counter = 3
 sched_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 ```
 
-`format = N` may appear once: it is the major of the `topology` surface, and
+`format = "N.M"` may appear once, written as a string (a number is a float to a TOML reader, and 1.10 would
+read as 1.1; the unquoted form is refused with `FormatWriteAsString`): N is the major of the `topology` surface, and
 the only major is 1 (`CAPS_FORMAT_MAX`). A file with no `format` line is read
 as 1.0. `format = 0` names a file older than 1.0 and is refused
-(`UnsupportedFormat`), as is a second `format` line or a `format_minor` before
-`format`; a later major is refused at its line with `FormatTooNew`, which names
+(`UnsupportedFormat`), as is a second `format` line; a later major is refused at its line with `FormatTooNew`, which names
 the surface and both versions. Every key and section below belongs to 1.0.
 
-`format_minor = N` may follow it once (0 when absent). A file of the parser's
+The minors are one list, `azos_topology::minors::Minor`: each number, the key or section that needs it,
+and the numbers reserved for what comes next; a lint refuses a repeated or a skipped number.
+The refusal steps of a package are one list too (`azos_pkg::step::Step`).
+
+A bare `format = N` reads as minor 0. A file of the parser's
 own version is read exactly: an unknown key is refused (`UnknownField`). A
 minor adds keys only; a new section needs a new major. In a file of a later
-minor an unknown key is refused as well, unless its name starts with the
+minor an unknown key is refused too, unless it uses the
 reserved prefix `opt_` (`OPT_PREFIX`): such a key is skipped when its value is
 one string, unsigned integer or boolean on the line, and refused
 (`OptNotScalar`) otherwise. A writer marks a key `opt_` only when it grants,
@@ -279,20 +281,21 @@ before the `format` line except the binding keys, and any other top-level key
 is an unknown key.
 
 ```toml
-format = 1
-format_minor = 3
+format = "1.5"
 [task.CAM.ELF]
 opt_note = "front camera"   # a 1.2 reader skips it; an unmarked key would be refused
 caps = []
 ```
 
-The three binding keys (each at most once, before the first section) sit inside the signed bytes:
+The binding keys (each at most once, before the first section) sit inside the signed bytes:
 
 | Key | Meaning |
 |-----|---------|
 | `device` | 32 hex digits: the id of the one device the file is signed for. |
 | `counter` | Integer, at least 1, never decreasing across the files a device accepts. |
 | `sched_sha256` | 64 hex digits: SHA-256 of the `SCHED.TOM` this file goes with. |
+| `dtb` | `image` or `firmware`, admitted according to security posture. |
+| `floor_now` | `true`, optional, and only with `counter`: the signed file asks for the counter floor to rise when it is admitted, not at boot-good (see "Loading and installing", step 4). |
 
 The parser only reads these keys. Whether a missing key is acceptable, and
 what they are compared with, is the loader's policy (see "Loading and
@@ -330,8 +333,7 @@ rows.
 | `export` | 6 | string array | `"NAME@CLASS"` entries: endpoints the row may lend to the nodes of a peer class. Only the row named `RPCSRV.ELF` may carry it. |
 | `place` | 6 | string | `kernel` or `ring3` (default): the host a driver starts in. |
 | `stateless` | 6 | boolean | The driver can be started on the other host with no state transfer. Default `false`. |
-| `call_budget_us` | 6 | integer (`u32`) | The call budget a move into the kernel is admitted against, and the budget a call with a deadline is admitted against on a passive server. 0 means none. |
-| `donate_budget_us` | 6 | integer (`u32`) | The time one call may spend on the caller's reservation before the scheduler stops the donation (Kconfig `IPC_CALL_BUDGET_ENFORCE`). Separate from `call_budget_us`, which drives placement and admission; 0 means none. |
+| `call_budget_us` | 6 | integer (`u32`) | The call budget a move into the kernel is admitted against, and the turn budget of a passive server: what a call with a deadline is admitted against, and the most of the caller's reservation that call may then spend (Kconfig `IPC_CALL_BUDGET_ENFORCE`). 0 means none. |
 | `lx_class` | 6 | string | The row serves a Linux driver class; the kernel starts it only once a device of that class has been bound. Refused (`ForeignDriversOff`) in a build without `FOREIGN_DRIVERS_LX`. |
 | `shadow` | 7 | boolean | Observe-only admission: the task starts with weak (read-only) capabilities and each effect it asks for that a strong holder would have been refused is recorded instead of applied. |
 | `isolated` | 7 | boolean | The row owns one CPU of `[sched] isolcpus` by itself. |
@@ -393,15 +395,16 @@ caps = [
 
 | Field | Meaning |
 |-------|---------|
-| `kind` | Required. One of `endpoint`, `memobj`, `port`, `domain`, `node`, `device`, `log`. |
+| `kind` | Required. One of `endpoint`, `memobj`, `port`, `domain`, `node`, `device`, `log`, `net` (format minor 23, `NET_GRANT_MINOR`). |
 | `target` (or `resource`) | What the grant names; its spelling depends on the kind. Default empty. |
 | `perm` (or `perms`) | Letters from `r` read, `w` write, `x` exec, `d` dup, `t` transfer, `m` map (either case). Default `r`. |
-| `transfer` | Boolean. `true` adds the delegate right (dup and transfer), so the task may hand the capability to another task. Default `false`. |
-| `thaws` | A task row name, on a `device` grant of `irq.<N>` or `msi.<k>` or the `memobj` grant of `input.events` only: the row a wake from this source thaws out of a system suspend (see [Wake sources](#wake-sources)). Kconfig `SUSPEND_FREEZER` only. |
+| `transfer` | Boolean. `true` adds the delegate right (dup and transfer), so the task may hand the capability to another task. On a launch grant it adds `DUP` alone: the task may lend the Domain of the child it starts, not the grant. Default `false`. |
+| `class` | `"actuator"`, on a grant of one I2C or SPI device only (`i2c.<bus>.<address>`, `spi.<bus>.<chip select>`; format minor 12, `ACTUATOR_ROW_MINOR`): the device moves something in the world. The class belongs to the device: any grant of it with the key marks it, and the rule `bus-actuator-outside-actuation-row` then refuses a `WRITE` grant of it to every ring-3 row that is not an actuation row, whether or not that row's own grant carries the key. The kernel's I2C and SPI servers refuse and record a write to a marked device from a caller whose row is not an actuation row, even when the capability allows it. A grant of anything else, or another word, is refused at parse; a marked grant never carries `transfer`. |
+| `thaws` | A task row name, on a `device` grant of `irq.<N>` or the `memobj` grant of `input.events` only: the row a wake from this source thaws out of a system suspend (see [Wake sources](#wake-sources)). Kconfig `SUSPEND_FREEZER` only. |
 | `ops` | Positive integer, for a grant of a kernel-hosted interface only (`target = "linkkey"`, `"gpio.17"`, ...): a mask of the IDL ops the holder may call, bit n for the op numbered n of the interface, counted from 1. The kernel mints it as an `OP_MASK` caveat of the capability and holds every call through it to the mask. Absent: every op the rights reach. `0`, a non-number, and a grant of a task's endpoint (`endpoint.NAME`) or of any other kind are refused at parse. The built-in rows of `RPCSRV.ELF`, `MCPD.ELF` and `SSHD.ELF` hold `READ` on `linkkey` with `ops = 32` (`node_dh`, the fifth op), so they can ask for their node identity and cannot read the board seed. |
 
 A grant transfers authority only when it says so; omission never does.
-At most `MAX_CAPS_PER_TASK` grants per row and `MAX_CAPS_TOTAL` overall.
+At most `MAX_CAPS_PER_TASK` grants per row, never more than 512, and `MAX_CAPS_TOTAL` overall.
 
 How the kernel mints a grant from `(kind, target, perm)` is
 `seed_one_cap` in `crates/core/ipc/src/cap_seed.rs`. Targets it reads:
@@ -409,13 +412,14 @@ How the kernel mints a grant from `(kind, target, perm)` is
 | Kind | Target spellings |
 |------|------------------|
 | `endpoint` | `endpoint.<name>` for a task-hosted endpoint, or `<iface>[.<resource>]` for an interface the kernel hosts (`gpio.17`, `i2c.0.0x68`, `pwm.4`, `entropy`, `power`). |
-| `device` | `irq.<N>`, `msi.<k>`, `mmio.<selector>` (a hardware-bus selector, see `[device.NAME]`), `ioport.<first>.<count>` or `nicq.eth<N>.<queue>`. |
-| `node` | An absolute directory path such as `/data`, or an image name such as `TOOLBOX.ELF` with `perm = "x"` (the right to start it). |
+| `device` | `irq.<N>`, `irqs.<selector>` (a PCI function that shares its line with other ring-3 drivers; the kernel tells them apart by Interrupt Status, Kconfig `IRQ_INTX_SHARE`), `msi.<k>` (reserved: admission refuses it), `mmio.<selector>` (a hardware-bus selector, see `[device.NAME]`), `ioport.<first>.<count>` or `nicq.eth<N>.<queue>`. |
+| `node` | An absolute directory path such as `/data`, or an image name such as `TOOLBOX.ELF` with `perm = "x"` (the right to start it), or `swap.NAME` with `perm = "w"` and no `transfer` (the right to swap on and off the area of the `[swap.NAME]` row; admission refuses a name whose row does not name a plain volume). |
 | `memobj` | `inspect.<view>` (`public`, `admin`, and the per-service views such as `names`, `logins`, `clock`), or the terminal server's kernel regions `input.events` and `console.screen`. |
 | `domain` | `tasks`, with `perm = "r"`. |
 | `log` | `trace`, with `perm` within `rw`. |
+| `net` | The network objects the row makes, joined with `+`: `connect` (TCP connections), `listen` (TCP listeners), `dgram` (UDP ports); each may be limited to local ports and peers (`listen:22>10.0.0.0/8`, see [network.md](../network.md#rights)); `perm = "rw"` exactly. The parser refuses any other spelling, and `transfer`. |
 
-The parser does not check target spellings: a grant whose target the minter
+The parser checks the target of a launch and of a `net` grant and no other: a grant whose target the minter
 cannot honour mints nothing. `port` is accepted by the parser, and
 `seed_one_cap` has no minter for it.
 The endpoints `motor.<wheel>` exist only in a build with the
@@ -447,10 +451,19 @@ and a flag at its default value (`false`) means nothing.
 | `tripwire` | grant | boolean | type; `node` grants only |
 | `ttl` | grant | integer | type; not 0 |
 | `raise_effect` | grant | `safe`, `reversible`, `irreversible` | the word |
-| `dtb_sha256` | top level, binding file | 64 hex digits | the digits |
 
 Source: `crates/core/topology/src/parser.rs` (`ParseError::Reserved`,
 `cap_spec_from_inline`), `tests/host/topology-tests/src/reserved_keys.rs`.
+
+### Reserved sections
+
+The section name `[[issuer]]` is reserved for foreign issuers, with no fields:
+whatever it holds, or nothing, is refused as `ParseError::Reserved` before the
+file has any effect, and the format number does not change when a later design
+fills it. A package signer is already a foreign issuer with signed ceilings
+(`[signer.NAME]`, keyed by `azos_pkg::key_id`); a design for `[[issuer]]` must
+reuse that key id and ceiling model, or merge into `[signer.NAME]`, never add a
+second concept of issuer. `[storage]` and `[image.NAME]` are reserved the same way.
 
 ### Wake sources
 
@@ -458,7 +471,7 @@ With Kconfig `SUSPEND_FREEZER`, a row names what may wake the machine out of
 a system suspend, and what then runs ([energy.md](../energy.md#system-suspend)).
 Without it each of these keys is refused as `Unsupported`.
 
-- `thaws = "ROW"` on an interrupt grant (`irq.<N>`, `msi.<k>`) or on the
+- `thaws = "ROW"` on an interrupt grant (`irq.<N>`) or on the
   `input.events` grant: an event of that source thaws `ROW`'s wake set.
 - `wakes = true` on a `[activity.NAME]` with `trigger = "timer"`: the
   activity's task wakes the machine every `period_ms` and its wake set thaws.
@@ -527,11 +540,11 @@ What the hardware bus does with the devices a selector matches.
 match = "pci:1af4:1041"
 admit = false
 
-[device.brake]
-match = "dt:vendor,brake-ctl"
+[device.motor.0]
+match = "dt:vendor,motor-ctl"
 safe_state = "brake"
-commit_ns = 2000000
-compensate = "release"
+commit_ns = 400000
+compensate = "stop"
 ```
 
 | Key | Format | Meaning |
@@ -539,7 +552,7 @@ compensate = "release"
 | `match` | 6 | Required. A selector: `pci:<vendor>:<device>` (hex, `*` for any), `pciclass:<class>:<mask>`, `dt:<compatible>`, `virtio:<id>` (decimal). Parsed by `azos_hwbus::Pattern::parse`. |
 | `driver` | 6 | Native driver to bind instead of the table's choice. Up to 32 bytes. |
 | `admit` | 6 | `false` refuses the device: it is detected and never bound. Default `true`. |
-| `safe_state` | 7 | Operation of the device's interface that drives it to a safe state. |
+| `safe_state` | 7 | Operation of the device's interface that drives it to a safe state. Read for the wheels (`motor.0`, `motor.1`): `coast` (the default), `stop` or `brake`. Any other name is said at boot, and the wheel's first missed deadline stops the machine ([effects](../effects.md#deadline-or-safe-state)). |
 | `commit_ns` | 7 | Longest time from an accepted command to its effect being committed. |
 | `compensate` | 7 | Operation that undoes a reversible effect. |
 | `max_age_us` | 7 | Oldest a sample an effect on the device cites may be, in microseconds, `> 0`. Read only in a build with Kconfig `EFFECT_FRESHNESS`; otherwise the file is refused (unknown field). See [actuation-freshness.md](actuation-freshness.md). |
@@ -644,6 +657,7 @@ leaps = ["1435708800:36", "1483228800:37"]
 partition = 2
 
 [login.alice]
+id = 1
 ssh_key = ["1111111111111111111111111111111111111111111111111111111111111111"]
 
 [volume.data]
@@ -681,13 +695,25 @@ action = "drop"
 | `[policy.NAME]` | `domain` (required, the name of a `[task.NAME]` row); `scope` (`self` default, or `subtree`); `create_endpoints`, `create_ports` (booleans, default `true`); `memobj_max_pages` (0 means no ceiling). | The row must restrict something. One row per domain and scope. The named task row must exist. |
 | `[livepatch.NAME]` | All required: `isa` (`riscv64`, `aarch64`, `x86_64`); `build_id` (hex, 8 to 32 bytes); `sec_epoch` (at least 1); `sha256` (64 hex digits). | `sha256` not all-zero. No two rows admit the same blob for one ISA. |
 | `[degrade.NAME]` | `level` (`cautious`, `slow`, `contained`; required); `battery_pct` (1 to 100, required); `clear_pct` (`battery_pct` to 100; defaults to `battery_pct`). | At most three rows, one per level. A more restrictive level has a strictly lower threshold. |
-| `[clock]` | `ptp_domain` (0 to 127); `leaps` (string array of `"unix_seconds:tai_offset"`, oldest first). | At most one `[clock]` section; it must declare something. Times strictly increase and the offset changes by exactly one second between entries; no offset of 0. |
-| `[swap.NAME]` | `partition` (1 to 16, required). | The partition is used by no other swap or volume row. |
-| `[login.NAME]` | `ssh_key` (required, array of 64-hex-digit ssh-ed25519 public keys, at most `TOPOLOGY_LOGIN_KEYS`). | NAME is the user name `ssh` is given and the name typed at the console login (at most 16 bytes there). No key all-zero, none listed twice in the topology (a key two accounts share would log in as either). At most `TOPOLOGY_MAX_LOGINS` rows. |
+| `[clock]` | `ptp_domain` (0 to 127); `leaps` (string array of `"unix_seconds:tai_offset"`, oldest first); `masters` and `trusted` (string arrays of 16-hex-digit PTP `clockIdentity`, at most 8 each). | At most one `[clock]` section; it must declare something. Times strictly increase and the offset changes by exactly one second between entries; no offset of 0. `masters` and `trusted` need a `ptp_domain`; no identity is all-zero or listed twice; with `masters` declared, every `trusted` identity is in it. `masters` absent means any grandmaster may be followed; `trusted` ones step the clock without the budget an unauthenticated source gets. |
+| `[swap.NAME]` | Exactly one of `partition` (1 to 16) or `volume` (the name of a `[volume.NAME]` row). | A partition is used by no other swap or volume row. The named volume row may come before or after the swap row; its format must be `azvol`, and it must be read-write, not `aead` and without `verity_root`, since raw swap blocks carry no seal and no hash tree. A volume is named by one swap row at most, and the volume form claims no partition of its own. |
+| `[login.NAME]` | `id` (required, 1 to 2147483647: the account); `ssh_key` (array of 64-hex-digit ssh-ed25519 public keys, at most `TOPOLOGY_LOGIN_KEYS`) or `erased = true`, exactly one of the two. | NAME is the user name `ssh` is given and the name typed at the console login (at most 16 bytes there). No key all-zero, none listed twice in the topology (a key two accounts share would log in as either). No id and no name twice. An erased row is no login and does not count as one. At most `TOPOLOGY_MAX_LOGINS` rows of each kind. What the device adds to this is in [security.md](../security.md), "Accounts". |
 | `[volume.NAME]` | `partition` and `mount` (required); `read_only`, `aead` (booleans, default `false`); `verity_root` (64 hex digits). | Partition as for swap. `mount` is absolute, has no trailing slash and no empty, `.` or `..` component, is not `/`, `/fat` or beneath `/fat`, and is unique. `verity_root` only on a read-only volume and never all-zero. |
 | `[guest.NAME]` | `cpus` (1 to 255), `mem_mib` (at least 1) and `envelope` (all required: there is no default for a guest); `devices` (string array of backend names, default none). | Backend names in the endpoint alphabet, none twice. |
 | `[route.NAME]` | `dest` (required, `addr/len`, IPv4 or IPv6) and `dev` (required, an interface name of 1 to 15 bytes of `[A-Za-z0-9_.-]`); `via` (gateway address); `metric` (default 0). | The gateway is of the destination's family and not the unspecified address. No two rows share a destination and metric. A prefix with host bits set is refused. |
 | `[firewall.NAME]` | `dir` (`in`, `out`, `forward`) and `action` (`allow`, `drop`, `reject`), required; `proto` (`any` default, `tcp`, `udp`, `icmp`); `port`, `port_end`; `addr` (a prefix, the remote address). | Rules are tried in file order and the first match decides. A rule that matches exactly what an earlier one matches is refused as unreachable; a rule that a broader earlier one covers is accepted. `port` only with `tcp` or `udp`; `port_end` needs `port` and is not below it; port 0 is spelled by leaving `port` out. |
+
+With the default `TOPOLOGY_MAX_SWAPS` of one row, a swap area on a volume
+replaces the partition form rather than joining it:
+
+```toml
+[volume.swapvol]
+partition = 4
+mount = "/swap"
+
+[swap.swap1]
+volume = "swapvol"
+```
 
 Which of these rows other code reads:
 
@@ -696,18 +722,18 @@ Which of these rows other code reads:
 | `policy` | `crates/core/syscall/src/families.rs` (limits on what a domain may create). |
 | `livepatch` | `kernel/src/boot/livepatch.rs` (a patch blob is applied only if a row names its SHA-256). |
 | `degrade` | `kernel/src/boot/energy.rs`. |
-| `clock` | `crates/core/syscall/src/clock.rs` (the TAI-UTC table), `kernel/src/boot/inspect_views.rs` (the PTP domain, in the `inspect.clock` view). |
+| `clock` | `crates/core/syscall/src/clock.rs` (the TAI-UTC table, whether a grandmaster is pinned), `kernel/src/boot/inspect_views.rs` (the PTP domain and the master lists, in the `inspect.clock` view). |
 | `volume` | `kernel/src/boot/azvol.rs`. |
 | `guest` | `kernel/src/boot/hv.rs`, `crates/core/hv/src/admit.rs`. |
 | `route`, `firewall` | `kernel/src/boot/net.rs` (`install_static_routes`, `install_firewall`). Only the IPv4 rows are installed: a route with an IPv6 destination and a firewall rule with an IPv6 `addr` are admitted, counted on the console and not applied. |
 | `login` | `kernel/src/boot/inspect_views.rs` publishes the rows in the `inspect.logins` view (one entry per key, `logins/<n>/{user, key}`); the SSH server (`userspace/services/sshd`) reads it at every connection and the login service (`userspace/services/logind`) whether it is empty. With the login service's row, at least one row gates the console behind a login (`builder::console_gated`, read by `kernel/src/boot/launch.rs` and `crates/core/syscall/src/spawn.rs`). The `login` op of `keys` (`crates/core/syscall/src/keys.rs`) compares a console credential's verifier (`login_enroll`, `tests/host/logind-tests`) with the keys of the row. The row's place in the file plus one is the user's `owner_root`. A key's hex is the 32 bytes of an OpenSSH `ssh-ed25519` public key: `awk '{print $2}' id_ed25519.pub \| base64 -d \| tail -c 32 \| xxd -p -c 64`. |
-| `swap` | Nothing outside the topology crate reads `Topology::swaps`. The swap partition is claimed through the block layer's partition table (`azos_drv_block::partition::claim_swap`). |
+| `swap` | `kernel/src/boot/swap.rs` (`swap_on` reads the row of the name it is given, which is the name of a `swap.NAME` grant for a caller and the first row that names a volume at boot). The swap partition is claimed through the block layer's partition table (`azos_drv_block::partition::claim_swap`). |
 
 Source: `crates/core/topology/src/parser.rs` (`PolicyStage`, `LivepatchStage`,
 `DegradeStage`, `ClockStage`, `SwapStage`, `VolumeStage`, `GuestStage`,
 `RouteStage`, `FirewallStage`, `LoginStage`), `crates/core/topology/src/types.rs`
 (`Topology::push_policy`, `push_livepatch`, `push_degrade`, `set_clock`,
-`push_swap`, `push_login`, `push_volume`, `push_guest`, `push_route`, `push_firewall`).
+`push_swap`, `push_login`, `push_erased_login`, `push_volume`, `push_guest`, `push_route`, `push_firewall`).
 
 ### Rows of the second group
 
@@ -747,6 +773,15 @@ authorize = "allow"
 |----------------|------|-----------------------|
 | `[task.NAME]` | `security_boundary` (boolean, default `false`): the row's Domain is a security boundary (read only by the admission rule beside it: no code carries it into the Domain); `partition_id` (1 to 65535): the hardware resource partition it runs in. Read by `RowMem::partition_id` into the Domain at spawn and exec (`azos_sched::scheduler::set_task_partition`); a child Domain starts in its creator's. The scheduler makes it the hart's resource tag on every context switch (`azos_sched::qos`; riscv64 Ssqosid `srmcfg`, aarch64 MPAM PARTID, x86_64 RDT CLOS). The boot admission records whether each one is isolated (`partition` record; Documentation/security.md, "Cache partitions and time protection"): one the hardware cannot tag runs in partition 0, and under `QOS_PARTITION_REFUSE` the row is refused. `time_protection` (boolean, default `false`, Kconfig `TIME_PROTECTION`): the row's Domain and each one created beneath it are time-protected; a switch between two time-protected Domains flushes what the CPU can. | A partition id or time protection only on a security-boundary row. |
 | `[task.NAME]` | `export_decisions` (boolean, default `false`): the decision records of the row's Domain may leave the machine through a gateway (`RPCSRV.ELF`, `ZENOHD.ELF`, `MCPD.ELF`); absent, none does. Set on the Domain at spawn (`azos_sched::domain::set_export_decisions`); the kernel copies its records into the admin region's `decisions/export/<n>`, all a gateway's export-only right reads. A child Domain does not inherit it. | Once per row, a boolean. |
+| `[task.NAME]` | `nodump` (boolean, default `false`, format minor 18): a fault of the row's Domain writes no crash dump (`CRASHn.DMP`) and no core file; the flight-recorder error record is still written. Set on the Domain before the row's image runs, by a spawn, by the autorun loader (which also takes it from the `autorun` row) and by a Linux `execve` (`azos_syscall::families`: `install_image`, `install_autorun`, `install_exec`); a Domain it creates is born with it, and nothing clears it. An installed fill must say it as its slot does. | Once per row, a boolean. |
+| `[task.NAME]` | `trust_class` (0 to 254, `TRUST_CLASS_MAX`; default 0): the trust class of the row's Domain. Set on the Domain at spawn (`azos_sched::domain::set_trust`); a Domain created beneath it keeps it. Under Kconfig `PREDICTOR_BARRIER_TRUST` the scheduler runs the predictor barrier on a switch between Domains of different classes, and a Linux `execve` into a row of another class is refused: it would change the class within one Domain. | Once per row; 255 (the scheduler's "no Domain") is refused. |
+| `[task.NAME]` | `cpu_weight` (1 to 10000, `CPU_WEIGHT_MAX`; format minor 30, `CPU_SHARE_ROW_MINOR`; Kconfig `SCHED_DOMAIN_SHARE`): the CPU share of the row's Domain against the other fair work of each CPU. 100 is one task of the default priority, however many tasks the Domain has. A Domain beneath it that declares none runs in the same share; absent, the tasks compete one by one. Set on the Domain at spawn (`azos_sched::domain::set_cpu_weight`); a Linux `execve` only lowers what the process has (`narrow_share`); see [scheduler.md](../scheduler.md#cpu-shares-of-domains). | Once per row; 0, a value above the maximum and a row of a file of an older minor are refused, and so is the key in a kernel built without the option. |
+| `[task.NAME]` | `cpu_max_us` (500 to `cpu_period_us` times `NR_CPUS`) and `cpu_period_us` (5000 to 1000000, default 100000, only with `cpu_max_us`), of the same format minor and Kconfig option: the most CPU, over all CPUs, the fair tasks of the row's Domain get in each period. The Domains beneath it that declare no share of their own are under the same ceiling. A row with a ceiling and no `cpu_weight` weighs 100. Set at spawn (`azos_sched::domain::set_cpu_max`), and at a Linux `execve` where it is below the one the process is under. | Each once per row; refused on a row whose class is not fair-share or that declares a real-time profile, so a ceiling never holds back a safety loop. |
+| `[task.NAME]` | `safe` (boolean, default `false`; format minor 3, `SAFE_ROW_MINOR`): the row may start in safe mode. Only `NAMESD.ELF` and `LOGD.ELF` may say `true` (`SAFE_MODE_ROWS`); a row of a file of an older minor that carries the key is refused (`UnknownField`), never dropped. `signed::safe_mode_admits` admits the row only when the boot installed the signed topology: a built-in topology, a missing set and a refused one admit none. | A `safe` row holds only the grants its own image needs (rule `safe-row-minimal-authority`). |
+| `[task.NAME]` | `required` (boolean, default `false`; format minor 5, `REQUIRED_ROW_MINOR`): a boot is confirmed only with this row up ([update.md](../update.md), "Trial and confirmation"). No other row can hold the confirmation back. A row of a file of an older minor that carries the key is refused (`UnknownField`). The built-in topology marks `NAMESD.ELF` where the native shell session starts it. | A `required` row is platform code the component manager starts at boot (rule `required-row-system`); a package's row may not say it (step 27, `required`). |
+| `[task.NAME]` | `image` (absolute path, at most `TOPOLOGY_IMAGE_PATH_MAX` bytes; format minor 7, `IMAGE_ROW_MINOR`): where the row's image file is read, in place of `/fat/<name>`. Once per row. No empty, `.` or `..` component, printable ASCII only; a longer or malformed path is refused when the topology is read, a file of an older minor that carries the key is refused (`UnknownField`). The bytes still choose the row by digest and the spawner's launch grant is checked against the row the bytes resolve to, so the path only says where to read; it never names the row. | A path on a removable volume adds no authority. |
+| `[task.NAME]` | `install` (`"required"`, the default, or `"deferred"`; format minor 8, `INSTALL_ROW_MINOR`) and `filled_by` (`{ signer = "NAME", image_sha256 = "<64 hex>" }`, at least one field): a required row's image is on the volume at boot; a deferred row's arrives by package, from the named signer and/or with the named digest. Each once per row; a file of an older minor that carries either is refused (`UnknownField`). | A deferred row names its filler and a required row has none. `signer` names a `[signer.NAME]` row. A deferred row is refused without Kconfig `TOPOLOGY_DEFERRED_ROWS`, off by default in the separation-static and confidential postures: they admit no row that is filled after signing. A deferred row with `start = false` (a lazy service) is admitted. A deferred row may not say `required = true`: the boot confirmation would wait for an image that arrives later, so the row is refused when the topology is read. A package row of the same name fills it (`parse_caps_filling`, `Topology::finish_fill`): the package must be the one `filled_by` names, the row restates the deferred row's class, priority, profile, CPU share and ceiling, placement and isolation and asks for no more grants (kind, target, permissions, `ops`), imports, receives, exports or frames, and at most `TOPOLOGY_FILLS_MAX` rows are filled in one boot. |
+| `[task.NAME]` | `period_us`, `stale_after_us` (positive integers, microseconds) and `safe_op` (an operation name of the row's actuator interface; format minor 12, `ACTUATOR_ROW_MINOR`): a periodic actuator. The three come together, each once; `stale_after_us` is never below `period_us` and an empty or malformed `safe_op` is refused, so a periodic row without a safe state is not admitted. | The row declares when its output is stale and what makes it safe; it grants nothing. |
 | `[guest.NAME]` | `passthrough` (string array of device names, default none); `static` (boolean, default `false`): a static partition; `pcpus` (CPU mask) and `mem_base` (physical address). | Passthrough names in the endpoint alphabet, none twice and none also in `devices`. A static guest has `pcpus` with exactly `cpus` bits set and a page-aligned, non-zero `mem_base`; no other guest has either key. Two static guests share no CPU and no memory. |
 | `[tsn.NAME]` | `dev`, `window_us` (1 to 1000000, the Qbv gate cycle), `link_budget` (1 to 10000000 kbit/s); all required. | One row per device. |
 | `[fieldbus.NAME]` | `kind` (`ethercat`, `canopen`, `modbus`) and `dev` required; `cycle_us`. | One row per device. `cycle_us` exactly for EtherCAT. |
@@ -755,24 +790,28 @@ authorize = "allow"
 | `[user.NAME]` | `root` and `keystore`, both required absolute paths (the rules of a `[volume.NAME]` mount point). | No two of the roots and keystores, within a row or across rows, are equal or one beneath the other. |
 | `[key.NAME]` | `purpose` (`link`, `sign`, `aead`) and `source` (`dice`, `keystore`, `hardware`) required; `user`. | `user` exactly when the source is `keystore`, and that `[user.NAME]` row must exist. A row holds no key material. |
 | `[mission]` | `reserve_mj` (at least 1, required); `task`. | At most one section. The named task row must exist. |
+| `[pressure_service]` | `task`, `trim_wait_ms` (at least 1) and `terminates` (string array of task rows, at least one, at most `PRESSURE_TERMINATES_MAX`), all required. | At most one section. The task row and the listed rows must exist; a listed row is ring 3, not the service or the component manager, not in a real-time class and has no CPU profile; names unique. The service's own row holds the reserve (`pressure-service-needs-reserve`). See [contracts/pressure-service.md](../contracts/pressure-service.md). |
 | `[boot_chain.NAME]` | `stage` (0 to 255) and `digest` (64 hex digits), both required. | Name and stage unique, digest not all-zero, stages consecutive from 0. |
 | `[island.NAME]` | `image` (a file name), `sha256` (64 hex digits) and `mailbox` (a queue name) required; `wake` (string array of event names, at most `TOPOLOGY_ISLAND_WAKE`). | Image and mailbox unique, digest not all-zero, event names in the endpoint alphabet and unique. |
 | `[activity.NAME]` | `task` and `trigger` (`idle`, `charging`, `timer`) required; `period_ms`; `wakes` (boolean, timer rows only, see [Wake sources](#wake-sources)). | `period_ms` (at least 1) exactly for `timer`. One activity per task, and the task row must exist. |
+| `[irq_thread.CLASS]` | `cpu` (0 to 63), `priority` (1 to 11), `runtime_us` and `period_us` (200 to 100000), all required; format minor 29, `IRQ_THREAD_MINOR`. `CLASS` is what the device of a kernel line is: `console`, `disk`, `net`, `input` or `sound`. | The kernel serves the lines of that class in a thread of its own on that CPU, with that priority and share, instead of the shared thread of Kconfig `IRQ_THREADED`. One row per class, at most `IRQ_THREADS_MAX` less one, the runtime within the period. Boot admission books each share before it places a task row, and refuses the topology when the CPU does not exist, the shares do not fit it, or the kernel is built without `IRQ_THREADED`. |
 | `[numa.NAME]` | `node` (0 to 63) and `cpus` (CPU mask, not empty), both required. | Node unique; no CPU in two nodes. |
-| `[envelope.NAME]` | `kind` (`config`, `ota`, `egress`, `delete`, `rt_time`, `mic`, `cam`), `class` and `level` (`full`, `cautious`, `slow`, `contained`), all required. | One row per class and kind. The class must exist. Read by the privacy effects, default-deny (`mic` of `Sound::open` and `cam` of `Frame::next`: a class has the effect only through a row of that kind at a level other than `contained`), and, with Kconfig `EFFECT_WRITE_AHEAD`, by the effect gate for `delete` (unlink, rename over a file, cut below a file's size, snapshot drop), `egress` (a Domain's first packet to a destination off the node, by class), `config` (a write of a configuration key, by the key's reach), `ota` (staging an update, switching to it) and `rt_time` (the share of a hart one deadline reservation may take); the levels are ceilings, see [Storage and network envelopes](../effects.md#storage-and-network-envelopes) and [Configuration, update and real-time envelopes](../effects.md#configuration-update-and-real-time-envelopes). The built-in topology states all five as `full` for `soft_rt`, `best_effort` and `session` (15 rows). A class with no row is `full`. |
+| `[envelope.NAME]` | `kind` (`config`, `ota`, `egress`, `delete`, `rt_time`, `mic`, `cam`), `class` and `level` (`full`, `cautious`, `slow`, `contained`), all required. | One row per class and kind. The class must exist. Read by the privacy effects, default-deny (`mic` of `Sound::open` and `cam` of `Frame::next`: a class has the effect only through a row of that kind at a level other than `contained`), and, with Kconfig `EFFECT_WRITE_AHEAD`, by the effect gate for `delete` (unlink, rename over a file, cut below a file's size, snapshot drop), `egress` (a Domain's first packet to a destination off the node, by class), `config` (a write of a configuration key, by the key's reach), `ota` (staging an update, switching to it) and `rt_time` (the share of a hart one deadline reservation may take); the levels are ceilings, see [Storage and network envelopes](../effects.md#storage-and-network-envelopes) and [Configuration, update and real-time envelopes](../effects.md#configuration-update-and-real-time-envelopes). The built-in topology states all five as `full` for `soft_rt`, `best_effort` and `session` (15 rows). A class with no row is `full`, except that a row acting as an agent needs an `egress` row below `full` for its class (`agent-row-needs-egress-limit`). |
 | `[rtc]` | `dev` (required); `utc` (boolean, default `true`). | At most one section. |
 | `[nic.NAME]` | `dev` required; `mtu` (576 to 9216, default 1500); `mac` (`aa:bb:cc:dd:ee:ff`). | One row per device. A MAC is unicast, not all-zero, and in no other row. |
 | `[model.NAME]` | `bundle` (64 hex digits, required); `variant` (a name). | Bundle not all-zero and in no other row. |
 | `[usb.NAME]` | `authorize` (`allow`, `deny`; required); `vid`, `pid` (4 hex digits each), `class` (0 to 255, the interface's class), `port` (1 to 255, the root port the device hangs below). | Rules are tried in file order, the first match decides, and an interface no rule matches is refused. A `pid` needs a `vid`. A row without `vid`, `class` or `port` matches every device and ends the list; a repeated selector is unreachable. |
+| `[device_allow.NAME]` | `match` (`"pci-id:VVVV:DDDD@DD.F/DD.F"`: four hex digits each for the vendor and the device, then the route from the root complex, one to four hops, each a device number and a function number in hex; format minor 13, `DEVICE_ALLOW_MINOR`), `reason` (printable text, never empty) and `mode = "passthrough"`, all required. | Names one PCI function that the DMA setup may leave unconfined where `DEVICE_FAIL_CLOSED` refuses such a function; every other function is still refused. A bus address alone or ids alone are refused: they name whatever sits there now. A bridge, a root port and a function behind an external or hot-plug port are refused by the DMA setup whatever a row says. The rule `device-allow-not-on-certifiable` refuses the table without Kconfig `TOPOLOGY_DEVICE_ALLOW` (off in certifiable, separation-static and confidential builds). A reader of an older minor refuses the section. Kconfig `TOPOLOGY_MAX_DEVICE_ALLOW` sizes the table. |
 
 `verity_root` is the `[volume.NAME]` key above; there is no second one.
 
-Outside the topology crate, code reads `partition_id` and the
+Outside the topology crate, code reads `partition_id`, `trust_class`, `cpu_weight` and the
 `[envelope.NAME]` rows (`crates/core/syscall/src/topo_sched.rs`,
+`crates/core/syscall/src/families.rs`,
 `crates/core/actuation/src/envelope.rs`, `crates/core/devhost/src/sound_host.rs`).
 Nothing outside it reads the other rows of this group and keys (`security_boundary`,
 the guest keys `passthrough`, `static`, `pcpus`, `mem_base`, and the `tsn`,
-`fieldbus`, `audio`, `display`, `user`, `key`, `mission`, `boot_chain`,
+`fieldbus`, `audio`, `display`, `user`, `key`, `mission`, `pressure_service`, `boot_chain`,
 `island`, `activity`, `numa`, `rtc`, `nic`, `model` and `usb` rows): they are
 parsed and admitted, and change nothing at run time.
 
@@ -784,7 +823,12 @@ rows, `format8_admission`, `set_last_task_boundary`, `push_guest`).
 ## Loading and installing
 
 `install_topology` runs once, after the FAT32 volume is mounted and before any
-task that takes capabilities from the topology exists. Which topology it
+task that takes capabilities from the topology exists. It returns an
+`azos_topology::Installed`, which nothing else makes: a boot step that acts on
+the topology takes one, so it cannot run earlier. A plain `azos_topology::get()`
+before the install answers `None`; the first one is kept (`early_read`) and the
+boot names its file and line. The driver bus, which runs on both sides, asks
+`peek` and uses the built-in device rows until the install. Which topology it
 installs follows the Kconfig choice between `TOPOLOGY_SOURCE_BUILTIN`,
 `TOPOLOGY_SOURCE_SIGNED_OR_BUILTIN` and `TOPOLOGY_SOURCE_SIGNED_REQUIRED`:
 
@@ -816,10 +860,29 @@ For a signed set the order is fixed:
    this device's id (always required, and a device with no record refuses
    the file, `Unprovisioned`); `counter` must be at least the floor kept in a
    reserved sector past the volume (always required). An older, validly signed file put back on
-   the volume is refused as a replay while the floor record is readable: an
-   unreadable or invalid floor reads as 0. Accepting a higher counter raises the floor; a
-   failed write leaves the old one. The canary features `topo-sched-hash-canary`,
-   `topo-device-canary` and `topo-replay-canary` each skip one of these checks.
+   the volume is refused as a replay while the floor record is readable. A floor that does not read, or
+   whose bytes are no record, refuses every signed set (`FloorUnreadable`, refusal step 15, Kconfig
+   `TOPOLOGY_FLOOR_REFUSE_UNREADABLE`, on in every posture above General; off, it reads as 0); the boot
+   says so on the console and in a `durability` record, and `tools/sign/device_provision.py
+   --set-topo-floor N` writes it again. An all-zero record on a provisioned device is also unknown. Accepting a higher counter raises the floor; a
+   failed write leaves the old one. With the A/B boot slots (`BOOT_SLOTS`) the raise waits for
+   boot-good: the counter admitted is held, the boot-good hook commits it only after the boot was
+   confirmed, and until then the stored floor does not move, so the previous topology still loads
+   after a boot that never confirms and one below the stored floor stays refused. The `CONFIG.SIG`
+   counter floor follows the same rule and the two rise together, each to the counter it was admitted
+   at (`azos_topology::floors`, written by `kernel/src/boot/floors.rs`): the signed topology and
+   `CONFIG.SIG` travel in one update set, so raising only one would leave the slot it falls back to
+   with a set its own floor refuses. A refused boot-good mark, and safe mode (which installs no
+   boot-good hook), raise neither. Without the slots there is no boot-good and each floor rises at
+   admission, and the boot log says so. One exception is written in the signed file: `floor_now = true`
+   raises the topology floor at admission, through the same writer, where the build honours the mark
+   (Kconfig `TOPOLOGY_EARLY_FLOOR`; the security level defaults it on for Hardened and above and off
+   for General, and a value set by hand wins). The price is that a marked file which then does not
+   boot leaves the device in safe mode with no way back to the one before. A build that does not
+   honour the mark reads it, ignores it and records that (`durability` record, `flush` 4); a build
+   weaker than its level says so at boot and records it once (`flush` 5); an early raise is recorded
+   too (`flush` 3). A mark with no `counter` is refused as unbound. The canary features `topo-sched-hash-canary`,
+   `topo-device-canary`, `topo-replay-canary` and `topo-floor-unreadable-canary` each skip one of these checks.
 5. Parse `SCHED.TOM`, then `CAPS.TOM`.
 6. Merge the staged packages into the candidate (`kernel/src/boot/pkg_boot.rs`):
    their rows are checked with the rest. A candidate refused with them is tried
@@ -869,10 +932,20 @@ known.
 | Every `export` names an endpoint the row may lend and a declared peer class. | `UnknownExport` |
 | No `neverallow` rule is broken. | `Neverallow` |
 | The real-time profiles are feasible (below). | `Deadline` |
+| A reserved server reachable from a kernel proxy or a reserved caller has `runtime ≤ deadline ≤ W / 2`. A kernel proxy must have a positive reply wait. | `EdgeDeadline` |
+| A row of a class with `policy = "edf"` declares a real-time profile (`period_us`, `runtime_us`). | `Deadline(EdfWithoutProfile)` |
 | `isolated` rows name the one CPU of `isolcpus` they own; other rows avoid it. | `BadRow(Task)`, `Deadline(IsolatedWithoutCpu)` (no `cpu_mask`) |
 | Every `[policy.NAME]` names an existing row. | `BadRow(Policy)` |
 | A row in the real-time band with a reservation is `mem = "locked"`. | `Deadline(BandNotLocked)` |
-| The rows of this group name what exists: the `[mission]` and `[activity.NAME]` tasks, a `[key.NAME]`'s user, an `[envelope.NAME]`'s class; the `[boot_chain.NAME]` stages run from 0 with no gap (`format8_admission`). | `BadRow(Mission)`, `BadRow(Activity)`, `BadRow(Key)`, `BadRow(Envelope)`, `BadRow(BootChain)` |
+| The rows of this group name what exists: the `[mission]` and `[activity.NAME]` tasks, the `[pressure_service]` task and the rows it ends, a `[key.NAME]`'s user, an `[envelope.NAME]`'s class; the `[boot_chain.NAME]` stages run from 0 with no gap (`format8_admission`). | `BadRow(Mission)`, `BadRow(PressureService)`, `BadRow(Activity)`, `BadRow(Key)`, `BadRow(Envelope)`, `BadRow(BootChain)` |
+
+The service-edge check takes its reply wait W in milliseconds from
+`PROXY_REPLY_TIMEOUT_MS`. A READ grant on `endpoint.rtc` or `endpoint.powermon`
+marks its row as a kernel proxy's server. Reserved callers reach servers through
+call grants, imports and received endpoints. A reservation is a declared profile
+in a class with admission control. An implicit deadline uses the period.
+`EdgeDeadline` identifies the server row, the caller row (or the kernel), the
+effective deadline in microseconds and W in milliseconds.
 
 Refused while the rows are read, before `admission_check` runs (the parser
 returns them as `ParseError::Admission`, and the host tools that build a
@@ -894,7 +967,9 @@ topology get them from the same `push_*` and `set_last_task_*` methods):
 ### Real-time feasibility
 
 Only rows with a declared profile in a class with `admission_control = true`
-are considered. The model is partitioned earliest-deadline-first:
+are considered. A row without a profile in a class with `policy = "edf"` is
+refused, not skipped, whatever the class is called and with
+`admission_control` or not: it would run in the fair class. The model is partitioned earliest-deadline-first:
 
 - Each row runs on one CPU among those its `cpu_mask` allows.
 - A row's density is `runtime_us / min(deadline_us, period_us)`, rounded up;
@@ -945,16 +1020,32 @@ cannot excuse itself.
 | `actuation-grant-not-transferable` | | A motor, PWM, GPIO or buzzer grant that carries `DUP` or `TRANSFER` (`transfer = true`, or perm `"d"` or `"t"`). |
 | `proxy-endpoint-not-realtime` | | A row with a real-time reservation or class holding any grant on a proxy endpoint (`endpoint.rpc-*`). |
 | `proxy-endpoint-served-by-rpcsrv-only` | | A row other than `RPCSRV.ELF` serving a proxy endpoint. |
-| `msi-slot-one-device` | yes | Two rows holding one `msi.<k>` slot while driving different devices (`mmio.<selector>` and `ioport.*` grants): a vector a holder gave back is kept for its slot, so the slot's holders must share a device. Admission also refuses a topology that names more distinct `msi.<k>` slots than Kconfig `IRQ_MSI_SLOTS` (`TooManyMsiSlots`). |
-| `msi-grant-not-transferable` | yes | An `msi.<k>` grant carrying TRANSFER or DUP, or any `mmio.*`/`ioport.*` grant doing so while a row holds an `msi.<k>`: the slot's kept vector would reach a holder of another device. The kernel refuses the arrival of such a capability in a task that holds a slot as well (`cap_store`, recorded as `msi-vector` why 3). |
+| `msi-slot-one-device` | yes | Two rows holding one `msi.<k>` slot while driving different devices (`mmio.<selector>` and `ioport.*` grants): a vector a holder gave back is kept for its slot, so the slot's holders must share a device. Admission already refuses every `msi.<k>` grant (`TooManyMsiSlots`), so no admitted row reaches this rule. |
+| `msi-grant-not-transferable` | yes | An `msi.<k>` grant carrying TRANSFER or DUP, or any `mmio.*`/`ioport.*` grant doing so while a row holds an `msi.<k>`: the slot's kept vector would reach a holder of another device. As above, no admitted row holds an `msi.<k>`. The kernel refuses the arrival of such a capability in a task that holds a slot as well (`cap_store`, recorded as `msi-vector` why 3). |
 | `endpoint-grant-transfer-server-only` | | A ring-3 row holding `DUP` or `TRANSFER` (`transfer = true`, or perm `"d"` or `"t"`) on a task-hosted endpoint it does not serve. The table excuses the rows that derive badged or attenuated copies: `NAMESD.ELF` (`endpoint.term`, `endpoint.vmctl`), `RPCSRV.ELF`, `ZENOHD.ELF` and `MCPD.ELF` (`endpoint.decisions`), `TOOLBOX.ELF` (`endpoint.audio`). |
-| `keys-grant-masked` | | A `keys` grant with every op (no ops mask); one with `login_report` or `login_grant` (which start a session as any listed user) on any row but the SSH server's; one with `login_drop` on any row but the SSH server's and the login service's. |
-| `safety-read-device-not-ring3` | yes | A ring-3 row holding the registers or the line (`mmio.<selector>`, `irq.<selector>`) of a device whose driver a safety decision reads (`# safety-read:` in `config/subsys/Kconfig.drivers`). |
+| `keys-grant-masked` | | A `keys` grant with every op (no ops mask); one with `login_report` or `login_grant` (which start a session as any listed user) on any row but the SSH server's; one with `login_drop` on any row but the SSH server's and the login service's; one with `first_user` on any row but the login service's. |
+| `safety-read-device-not-ring3` | yes | A ring-3 row holding the registers or the line (`mmio.<selector>`, `irq.<selector>`, `irqs.<selector>`) of a device whose driver a safety decision reads (`# safety-read:` in `config/subsys/Kconfig.drivers`). |
 | `record-objects-designated-rows` | yes | A grant on `klog.ring`, `klog.ack` or `klog.sec` held by any row but the one designated for it: `LOGD.ELF` (`klog.ring`, `klog.ack`), `DECISD.ELF` and the rows of the auditor role (`klog.sec`). |
 | `decision-records-readers` | yes | A grant on `endpoint.decisions` or `endpoint.rpc-decisions` held by any row but the decision server, the record readers the table names (`WHY.ELF`, `COMPSRV.ELF`, `RPCSRV.ELF`, `ZENOHD.ELF`, `MCPD.ELF`) and the rows of the auditor role. |
 | `ssh-row-needs-login` | yes | A signed topology that starts the row of `SSHD.ELF` with no `[login.NAME]` row. |
 | `linux-row-native-only` | yes | A row of a non-native class (a personality process, a foreign driver server) acting as an agent or holding a mobility, replay or label attribute (the parser reserves their keys). |
 | `projection-endpoint-reserved` | yes | Any grant on a projection endpoint (`endpoint.proj-*`): the name is reserved. |
+| `input-regions-designated-rows` | yes | A grant on `MemObj input.events` by any row but `TERMD.ELF`, or on `MemObj input.focus` by any row but `INPUTD.ELF`. The focus page holds the focus word and the stream the drivers write; the input server takes the stream as the drivers' own, so a row that maps the page could forge any key and the Secure Attention chord. |
+| `agent-row-needs-egress-limit` | yes | A row that acts as an agent (its own `principal`, else its class's) whose class has no `[envelope.NAME]` row of kind `egress` below `full`: with none, the effect gate lets the agent's first packet off the node. |
+| `pressure-service-holds-only-its-list` | | A grant of a row's Domain (`kind = "domain"`, target `victim.<ROW>`) held by a row other than the `[pressure_service]` task, by it for a row off its `terminates` list, or with rights other than `READ` and `WRITE` or `transfer`; and any other Domain grant of that task. |
+| `pressure-service-needs-reserve` | | The task a `[pressure_service]` row names, when its own row does not hold locked frames (`mem = "locked"` with `mem_pages`) and a declared CPU profile. |
+| `safe-row-minimal-authority` | yes | A `safe = true` row that is not `NAMESD.ELF` or `LOGD.ELF`, or that holds a grant its own image does not need: the name server holds `endpoint.names`, `endpoint.term`, `endpoint.vmctl`, `inspect.names`; the log sink `klog.ring`, `klog.ack` and the `/fat/LOG` tree (never the `/fat` root, where the configuration is). Nothing that actuates, releases the e-stop, changes power, or writes the configuration or an image. |
+| `required-row-system` | yes | A `required = true` row that is not started at boot by the component manager (not started, lazy, placed in the kernel), is of a foreign class (`abi` other than native, `lx_class`), acts as another principal than `system`, or is `install = "deferred"`. |
+| `bus-actuator-outside-actuation-row` | yes | A ring-3 row that is not an actuation row (`autorun`, `FLIGHT.ELF`, `BUZZDRV.ELF`) holding `WRITE` on an I2C or SPI device that any grant marks `class = "actuator"`. The mark is the device's. `actuation-grant-not-transferable` also refuses `transfer` on such a grant. |
+| `device-allow-not-on-certifiable` | yes | A `[device_allow.NAME]` row in a build without Kconfig `TOPOLOGY_DEVICE_ALLOW` (off in the separation-static and confidential postures and in a certifiable build). The rule reads the table, not a grant; the refusal names row 0. |
+| `net-grant-stays` | yes | A network grant (`kind = "net"`) carrying `DUP` or `TRANSFER`. |
+
+In the rows of the AI profile the applications and the agent Domains hold neither
+`endpoint.compositor` nor `display.0`: the renderer and the trusted compositor are
+the only holders of either, and a canvas is an extra grant of the row that needs
+one. The renderer and the trusted compositor are reserved tasks, never the victims
+of the overload policy. No rule of the table states this yet; the rules that do
+come with the renderer's row.
 
 A refusal writes a decision record naming the rule and the row.
 `make check-neverallow` runs the rules over the topology of every preset and
@@ -986,6 +1077,35 @@ with an error unless the result equals the built-in topology field by field.
 `tools/sign/gen_config_sig.py` writes the signature; `tools/sign/device_provision.py`
 writes the device record and the counter floor sector that the binding keys
 are checked against.
+
+### The capDL-shaped view
+
+`topo_emit ... --capdl <file>` writes, beside the pair, a flat view of what
+each row may do (`emit::emit_capdl`), and `--grant-schema <file>` the schema
+of a grant (`emit::emit_grant_schema`). Both are written, never edited: the
+view from the topology read back from the `CAPS.TOM` just written, the schema
+from the parser's tables. A topology that `admission_check` refuses (a row a
+`neverallow` rule forbids, say) has no view.
+
+```text
+-- generation 3f9a...c210.7          first 16 bytes of SHA-256(CAPS.TOM), then its counter
+-- grant schema 51e0c2a4d77b0913    first 8 bytes of the schema's SHA-256
+objects {
+  endpoint "names"                  each object a grant names, once, in first-use order
+}
+caps {
+  SHELL.ELF {
+    0: endpoint "names" (rw) transfer ops 0x6
+  }
+  IDLE.ELF {}
+}
+```
+
+A grant line is its position in the row, the object, its perm letters (`-`
+for none), `transfer` when the row may hand it on, and the `ops` mask when it
+narrows an interface. The view holds no key and no digest but the generation.
+`signed::generation` computes the generation of a signed pair once `CAPS.SIG`
+verifies, so a decision can name the exact policy that made it.
 
 ### The host dry boot
 
@@ -1021,7 +1141,23 @@ rows, which is how test configurations declare extra rows without widening the
 default. The drivetrain grant, for example, is the `profile-actuation` feature
 and is off unless the build turns it on.
 
-Source: `crates/core/topology/src/builder.rs`, `crates/core/topology/Cargo.toml`.
+The rows only test and bench kernels carry are data, not code: `TEST_ROWS` in
+`builder/test_rows.rs` holds, per row, its image, class and priority, grants,
+grants that only some builds add, frame budget and instances, personality, the
+gate feature that adds it, whether the shell may start it, and the one
+condition that enables it. `tools/lint/test_images_gen.py` writes the list of
+the images the shell starts from the entries that say so, and the lint refuses
+a list that differs. `push` declares the enabled rows of a slot in table
+order; the four slots are the places of `fill_default_minimal` a row is
+declared at, so no row index moves. `tests/host/topology-tests` walks the table
+(each image is one a Makefile recipe builds or copies, each grant is real) and holds a build's
+topology to the entries it enables. `tools/lint/topo_golden.py` emits the
+built-in topology as `CAPS.TOM` and `SCHED.TOM` for every kernel build the gate
+makes and compares their digests with the table recorded beside it: a change to
+how rows are declared that does not change what they declare leaves every digest
+as it was.
+
+Source: `crates/core/topology/src/builder.rs`, `crates/core/topology/src/builder/test_rows.rs`, `crates/core/topology/Cargo.toml`.
 
 ## Limits
 

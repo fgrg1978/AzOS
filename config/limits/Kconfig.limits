@@ -44,8 +44,42 @@ config MAX_TASKS
       at 16,384. The signed topology also limits its task rows to MAX_TASKS.
       The build refuses MAX_CAPS_TOTAL < 8 x MAX_TASKS.
 
+config GROUPS_MAX
+    int "Most processes with more than one thread"
+    range 1 1024
+    default 8   if HWCLASS_EMBEDDED
+    default 256 if HWCLASS_DESKTOP
+    default 512 if HWCLASS_SERVER
+    default 16
+    help
+      crates/core/sched/src/group.rs: a process takes one entry when it
+      starts its second thread and gives it back when one thread is left.
+      With every entry taken a first thread create answers Again. More than
+      half of MAX_TASKS buys nothing.
+
+      Static RAM: one entry per unit, which grows with GROUP_THREADS_MAX.
+      A thread finds its group's entry through its task slot, and each entry
+      has its own lock, so a larger table does not make a thread's start or
+      end longer.
+
+config GROUP_THREADS_MAX
+    int "Most threads of one process"
+    range 2 64
+    default 64 if (HWCLASS_DESKTOP || HWCLASS_SERVER)
+    default 16
+    help
+      The live threads of a process, its first one included. A create past
+      it answers Again. A program on the Rust SDK stops at 32
+      (crates/core/stdrt/src/tls.rs, MAX_THREADS).
+
+      Static RAM: a word per unit in each of the GROUPS_MAX entries, and
+      with FUTEX_PI a word per unit in each of the MAX_TASKS slots, which is
+      the larger part. An exit and a signal to a process keep a list of this
+      many thread ids on the kernel stack.
+
 config LINUX_SIGINFO_SLOTS
     int "Linux personality: pending signals per task that keep their sender"
+    depends on PERSONALITY_LINUX
     range 8 64
     default 32
     help
@@ -54,11 +88,9 @@ config LINUX_SIGINFO_SLOTS
       When the table is full, a real-time signal (32 and up) that is not
       pending yet is refused with EAGAIN, as Linux does when its sigqueue is
       full; a standard signal is still delivered, without a sender (si_pid 0).
-      A signal already pending keeps its first sender either way. Used only
-      with PERSONALITY_LINUX.
+      A signal already pending keeps its first sender either way.
 
-      Each task slot has a locked sender table. This option sizes its
-      entries only when PERSONALITY_LINUX is enabled.
+      Each task slot has a locked sender table; this option sizes it.
 
 config NR_CPUS
     int "Maximum number of CPUs (ceiling, like Linux CONFIG_NR_CPUS)"
@@ -110,34 +142,81 @@ config TCP_MAX_CONNS
     int "Maximum simultaneous TCP connections"
     range 1 65536
     default 4    if HWCLASS_EMBEDDED
-    default 64   if USE_GATEWAY && (HWCLASS_SBC || HWCLASS_DESKTOP)
-    default 8    if (HWCLASS_SBC || HWCLASS_DESKTOP)
+    default 64   if USE_GATEWAY && HWCLASS_SBC
+    default 8    if HWCLASS_SBC
+    default 512  if HWCLASS_DESKTOP
     default 1024 if HWCLASS_SERVER
     help
-      Connection-control-block (CCB) array size.  USE_GATEWAY
+      Connection-control-block (CCB) array size: the ceiling.  With
+      TCP_SIZING the table made at boot is smaller on a machine with little
+      RAM.  USE_GATEWAY
       on the Edge profile starts it at 64, with TCP_BUF_SIZE 16384.  Each entry
       costs TCP_BUF_SIZE × 2 bytes of buffer memory (RX + TX) plus
-      6,168 B of connection state, 4 × 1,468 B of it the out-of-order
-      queue: size_of::<TcpConn>() (crates/net/stack/src/tcp.rs) is 268,312 B
-      at TCP_BUF_SIZE = 131072 and 38,936 B at 16384.  TCP_BUF_SIZE is
+      6,176 B of connection state, 4 × 1,468 B of it the out-of-order
+      queue: size_of::<TcpConn>() (crates/net/stack/src/tcp.rs) is 268,320 B
+      at TCP_BUF_SIZE = 131072 and 38,944 B at 16384.  TCP_BUF_SIZE is
       per profile (crates/net/stack/Kconfig.net), so the table is
-      4 × 268,312 B embedded, 8 × 268,312 B edge and 1024 × 38,936 B
-      (38.0 MiB) fleet.
+      4 × 38,944 B embedded, 8 × 268,320 B edge, 512 × 137,320 B (67 MiB,
+      TCP_BUF_SIZE 65536) desktop and 1024 × 38,944 B (38.0 MiB) fleet.
       Must be at most MAX_SOCKETS - 4 (the build refuses less).
 
       Memory: the table is made at boot from a typed kernel cache of page
       frames (kernel/src/boot/caches.rs), so it is in neither .data nor .bss
       and the image does not grow with the option: the limits_cost.py sweep
       measures no static growth.  The frames come out of RAM at boot, and
-      the boot stops when they are not there.  A connection lookup scans the
-      table (with a one-entry hint).  No code ceiling below the Kconfig range.
+      the boot stops when they are not there.  A connection lookup reads two
+      buckets of a keyed hash index of at least 2 x TCP_MAX_CONNS entries, made
+      with the table.  No code ceiling below the Kconfig range.
+
+config TCP_SIZING
+    bool "Size the TCP table from the detected RAM"
+    default y if HWCLASS_DESKTOP || HWCLASS_SERVER
+    default n
+    help
+      The TCP connection table holds fewer than TCP_MAX_CONNS entries when
+      the RAM found at boot is small: n = min(TCP_MAX_CONNS,
+      TCP_SIZING_PER_ISQRT * isqrt(RAM in MiB), RAM / TCP_SIZING_RAM_SHARE /
+      size of one entry), at least 4.  n is fixed once at boot, before the
+      first connection, and never raises the ceiling.  Off, the table is
+      TCP_MAX_CONNS entries, which keeps embedded and SBC builds
+      deterministic.
+
+config TCP_SIZING_PER_ISQRT
+    int "TCP entries per square root of RAM in MiB"
+    range 1 1024
+    default 16
+    depends on TCP_SIZING
+    help
+      4 GiB of RAM gives 16 x 64 = 1024 entries, the server ceiling.
+      Each x4 of RAM doubles n, never more.
+
+config TCP_SIZING_RAM_SHARE
+    int "TCP table share of RAM, as 1/N"
+    range 8 4096
+    default 64
+    depends on TCP_SIZING
+    help
+      Hard cap: the table never takes more than 1/N of the RAM found at boot.
+
+config NET_SCOPES_MAX
+    int "Distinct network scopes the topology may declare"
+    range 1 1024
+    default 4    if HWCLASS_EMBEDDED
+    default 64   if HWCLASS_SERVER
+    default 16
+    help
+      A `net` grant may limit the ports it opens and the peers it talks to
+      (`listen:22>10.0.0.0/8`). Each distinct limit takes one entry of 96
+      bytes; rows with the same limit share it, and a grant without one takes
+      none. A grant that finds the table full is refused.
 
 config MAX_SOCKETS
     int "Maximum total sockets (TCP + UDP)"
     range 1 65536
     default 8    if HWCLASS_EMBEDDED
-    default 128  if USE_GATEWAY && (HWCLASS_SBC || HWCLASS_DESKTOP)
-    default 16   if (HWCLASS_SBC || HWCLASS_DESKTOP)
+    default 128  if USE_GATEWAY && HWCLASS_SBC
+    default 16   if HWCLASS_SBC
+    default 1024 if HWCLASS_DESKTOP
     default 2048 if HWCLASS_SERVER
     help
       Combined pool for all socket types: the table of socket descriptors.
@@ -157,12 +236,26 @@ config MAX_SOCKETS
 # File descriptors
 # ---------------------------------------------------------------------------
 
+config IO_CALL_MAX_KIB
+    int "File read/write: bytes one call moves at most (KiB)"
+    range 4 16384
+    default 64 if HWCLASS_EMBEDDED
+    default 1024
+    help
+      crates/core/syscall/src/file_ops.rs, IO_CALL_MAX. A ring-3 read or
+      write through a file capability asks for any count; the kernel moves
+      at most this many bytes in the one call, in steps of 4 KiB inside one
+      hold of the description's offset, and answers the bytes moved (a short
+      count is legal). The limit bounds work per call. Authority and stop
+      requests are checked between steps regardless of this limit.
+
 config MAX_FDS
     int "File descriptors in the machine's table"
     range 4 4096
     default 8   if HWCLASS_EMBEDDED
-    default 16  if (HWCLASS_SBC || HWCLASS_DESKTOP)
-    default 256 if HWCLASS_SERVER
+    default 16  if HWCLASS_SBC
+    default 4096 if HWCLASS_DESKTOP
+    default 4096 if HWCLASS_SERVER
     help
       Size of the kernel's file-descriptor table, for the whole machine
       (`MAX_FDS` in `crates/fs/src/vfs.rs`, the length of the one shared
@@ -211,13 +304,15 @@ config MAX_PORTS
       asserted at build); 65,536 ports leave 16 generation bits.
 
 config MAX_PORT_SOURCES
-    int "Maximum event sources bound to one port"
+    int "Event sources every port carries"
     range 2 64
     default 16
     help
-      crates/core/ipc/src/port.rs, PORT_MAX_SOURCES: the channel, io_ring
-      and timer sources one port can hold (PORT_BIND answers
-      -EMFILE past it), and the depth of its queue of IRQ events. Each
+      crates/core/ipc/src/port.rs, PORT_MAX_SOURCES: the source entries
+      every port carries (interrupt lines, lazy start, VM rings and display
+      events included, each reserved when it binds) and the depth of its
+      queue of one-off notices. A port that binds more takes chunks of
+      entries from the pool (PORT_SOURCES_MAX, PORT_SOURCE_CHUNKS). Each
       port carries both arrays. Removing sources by key also uses a
       temporary list on the syscall stack sized by this limit.
 
@@ -226,6 +321,68 @@ config MAX_PORT_SOURCES
 
       The figure includes the growth of the aligned slots for all ports
       in the measured build. It scales with MAX_PORTS.
+
+config PORT_SOURCES_MAX
+    int "Most event sources one port holds"
+    range 2 4096
+    default 16   if HWCLASS_EMBEDDED
+    default 64   if HWCLASS_SBC
+    default 1024 if HWCLASS_DESKTOP
+    default 4096 if HWCLASS_SERVER
+    help
+      crates/core/ipc/src/port.rs, PORT_SOURCES_CAP: the ceiling of one
+      port's source table, its own entries (MAX_PORT_SOURCES) plus chunks
+      of 16 entries taken from the machine pool (PORT_SOURCE_CHUNKS) when it
+      binds. Never below MAX_PORT_SOURCES: a lower value leaves the port at
+      its own entries. PORT_BIND answers -EMFILE past the ceiling or when the
+      pool is empty. An entry past the port's own is charged to the Domain
+      that binds it, against its kernel-memory budget, so the ceiling is per
+      port and per Domain. Taking an event costs the same at any size.
+
+      One u16 per 16 entries above MAX_PORT_SOURCES in every port.
+
+config PORT_SOURCE_CHUNKS
+    int "Chunks of port source entries in the machine pool"
+    range 0 4096
+    default 0    if HWCLASS_EMBEDDED
+    default 32   if HWCLASS_SBC
+    default 256  if HWCLASS_DESKTOP
+    default 1024 if HWCLASS_SERVER
+    help
+      crates/core/ipc/src/port/table.rs: the chunks of 16 source entries
+      every port draws from when it binds past MAX_PORT_SOURCES. The pool is
+      fixed memory, and a post never takes from it: only a bind does. 0 keeps
+      every port at its own entries.
+
+config PORT_TIMER_MIN_INTERVAL_US
+    int "Shortest interval of a periodic port timer, in microseconds"
+    range 1 1000000
+    default 250 if HWCLASS_EMBEDDED
+    default 100 if HWCLASS_SBC
+    default 50  if HWCLASS_DESKTOP
+    default 50  if HWCLASS_SERVER
+    help
+      crates/core/syscall/src/ipc_handlers.rs, PORT_TIMER_MIN_INTERVAL_NS:
+      PORT_BIND of a timer source (PORT_SRC_TIMER) with an interval answers
+      Invalid for one above 0 and below this, so a periodic timer cannot
+      raise a storm of interrupts and events. A timer re-arms itself in
+      the kernel at the period, one event per take with the count of
+      periods that passed, so a loop that runs at the interval pays one
+      syscall per period. The default grows with the class's CPU speed.
+
+config PORT_DOMAIN_CHUNKS
+    int "Chunks of port source entries one Domain may hold"
+    range 1 4096
+    default 1   if HWCLASS_EMBEDDED
+    default 8   if HWCLASS_SBC
+    default 64  if HWCLASS_DESKTOP
+    default 256 if HWCLASS_SERVER
+    help
+      crates/core/ipc/src/port/table.rs, DOMAIN_CHUNKS: the chunks of the
+      pool (PORT_SOURCE_CHUNKS) that binds made by one Domain may take at
+      once, a quarter of the pool by default. A bind that would take more
+      answers -EMFILE before the pool is touched, so one Domain cannot empty
+      it for the rest. Never above the pool.
 
 config IPC_MSG_INLINE_WORDS
     int "Inline 64-bit words of a v2 call message (message descriptor)"
@@ -279,18 +436,35 @@ config IPC_ENDPOINTS
       reusable only one grace period later.
 
 config IPC_ENDPOINTS_PER_TASK
-    int "Endpoints one task may own at once"
+    int "Endpoints one Domain may own at once"
     range 1 64
     default 8  if HWCLASS_EMBEDDED
     default 8  if (HWCLASS_SBC || HWCLASS_DESKTOP)
     default 16 if HWCLASS_SERVER
     default 8
     help
-      Per-task quota on endpoint creation, counted under the lock that
-      allocates, so one task cannot take the whole pool (IPC_ENDPOINTS).
+      Per-Domain quota on endpoint creation, counted under the lock that
+      allocates, so one program cannot take the whole pool (IPC_ENDPOINTS):
+      its threads share it. A kernel task outside every Domain has its own.
       Was a constant (32 / 4). Must stay below IPC_ENDPOINTS (asserted at
       build). Cost: none in RAM; the fork grant (endpoint_inherit_at_fork)
       keeps this many handles on its stack.
+
+config IPC_GROUP_MAX
+    int "Server tasks one endpoint may have at once"
+    range 1 16
+    default 1
+    help
+      Bound on the group of tasks that serve one endpoint (the founder that
+      created it and the tasks that joined with a capability carrying the
+      serve class). A task blocked in a call it makes still counts. At 1 an
+      endpoint has the one server task it has always had, and the group costs
+      nothing: no member table, no member test on the call path. Above 1 the
+      members leave when the Domain's last serve capability to the endpoint
+      goes. Raise it for a server whose calls block, so that one waiting
+      thread does not hold back its other callers.
+      Cost: RAM per member per endpoint, kernel memory charged to the
+      Domain that owns the endpoint with the queue itself.
 
 config FUTEX_PRIVATE_BUCKETS
     int "Futex hash buckets per domain bank (private keys)"
@@ -357,6 +531,23 @@ config PI_MAX_DEPTH
       two lock round trips per step.
       Cost: no RAM; worst-case instructions on a contended block.
 
+config ASYNC_LEND_EDGES
+    int "Asynchronous priority lends alive at once"
+    range 1 255
+    default 8   if HWCLASS_EMBEDDED
+    default 128 if HWCLASS_SERVER
+    default 64
+    help
+      A publisher that does not wait for its server (a message put on a
+      port, a ring entry) lends the server its priority until the server
+      is back on the source or a bound passes (Documentation/scheduler.md,
+      asynchronous lend). Each lend takes one entry of this table; when it
+      is full the next publisher lends nothing and the server runs at its
+      own priority. A source holds one entry however often it publishes.
+      Size it for the sources a server set serves at the same moment.
+      Cost: RAM per entry under the wait-graph lock; a lend, its end
+      and the tick's expiry scan the table.
+
 config KMUTEX_PARK_BUCKETS
     int "Kernel mutex: hashed sleep queues shared by every Mutex"
     range 1 1024
@@ -421,22 +612,54 @@ config SYSCALL_FILTER_MAX
 
 config MAX_CAPS_PER_TASK
     int "Maximum capabilities per task"
-    range 8 512
-    default 32  if HWCLASS_EMBEDDED
-    default 256 if (HWCLASS_SBC || HWCLASS_DESKTOP)
-    default 512 if HWCLASS_SERVER
+    range 8 1024
+    default 32   if HWCLASS_EMBEDDED
+    default 256  if (HWCLASS_SBC || HWCLASS_DESKTOP)
+    default 1024 if HWCLASS_SERVER
     help
-      Per-task capability slot count.  Limits how many IPC endpoints,
-      memory regions, and devices a single process can hold at once.
-      Current codebase value: 256 (crates/core/caps/src/cap.rs).
+      Most capabilities one task can hold: files, endpoints, ports, memory
+      objects and devices alike.  1024 is what the 10-bit slot field of a
+      handle names (crates/core/abi/src/cap.rs).
+
+      A table starts with CAP_CHUNK_SLOTS slots and grows by as many when a
+      grant needs them, charged to the task's Domain, so a high value costs
+      a task that holds few nothing.
 
       Computed cost: 48 B on riscv64, 48 B on aarch64, 48 B on x86_64 of RAM
       per unit (tools/bench/limits_cost.py).
 
-      The measured growth is in FORWARDS, the global re-parent table.
-      Each claimed Domain slot also needs a capability table and lock from
-      the retained cache. The build checks that the configured slot count
-      fits the slot field of CapHandle.
+      That is what the tables share for each slot, two re-parent rows.
+
+config CAP_CHUNK_SLOTS
+    int "Slots of a capability table made at a time"
+    range 8 1024
+    default 1024 if MM_PRELOAD_CACHES
+    default 32   if HWCLASS_EMBEDDED
+    default 64
+    help
+      A task's capability table starts with this many slots (rounded up to a
+      power of two). A grant that finds no slot free adds as many again, up
+      to MAX_CAPS_PER_TASK, charged to the kernel memory of the task's
+      Domain, and refused when that or the memory runs out. They are given
+      back when the Domain ends. 48 bytes a slot, and 80 per eight slots for
+      caveats. A value of MAX_CAPS_PER_TASK or more makes every table whole
+      when it is made: no grant then asks for memory, which is what a
+      real-time build wants. Without RCU_QSBR tables are always whole.
+
+config CAP_SWEEP_BUDGET
+    int "Slots a revoke looks at before it leaves the rest"
+    range 64 1048576
+    default 1024 if RT_HARD
+    default 8192
+    help
+      A revoke refuses every copy at once; the slots the copies take in other
+      tables are then found and freed. The caller of SYS_CAP_REVOKE looks at
+      about this many slots and the kernel task capsweep does the rest, so a
+      revoke costs its caller no more however many copies there are. A Domain
+      pays for what its last revoke left before it starts another. When a
+      copy may hold a mapping, a file lease, open I/O ports or a port
+      binding, the caller finishes instead: a revoke never returns while
+      those are in force.
 
 config CAP_LOOKUP_CACHE
     int "Capability lookup cache: entries per task table (0 = none, a power of two)"
@@ -491,7 +714,8 @@ config KERNEL_HEAP_SIZE
     int "Kernel heap size (KiB)"
     range 64 1048576
     default 512    if HWCLASS_EMBEDDED
-    default 32768  if (HWCLASS_SBC || HWCLASS_DESKTOP)
+    default 32768  if HWCLASS_SBC
+    default 131072 if HWCLASS_DESKTOP
     default 262144 if HWCLASS_SERVER
     help
       Ceiling on the pages the kernel heap holds (crates/core/mm/src/kheap.rs).
@@ -648,7 +872,8 @@ config RING3_MEM_PAGES_DEFAULT
     int "Frame budget of a ring-3 topology row that declares none (pages)"
     range 16 1048576
     default 64   if HWCLASS_EMBEDDED
-    default 1024 if (HWCLASS_SBC || HWCLASS_DESKTOP)
+    default 1024 if HWCLASS_SBC
+    default 4096 if HWCLASS_DESKTOP
     default 4096 if HWCLASS_SERVER
     help
       Every ring-3 row of the signed topology (a row named
@@ -719,7 +944,8 @@ config MEM_KERNEL_RESERVE_KB
     int "RAM memory admission keeps back for the kernel (KiB)"
     range 0 1048576
     default 256   if HWCLASS_EMBEDDED
-    default 2048  if (HWCLASS_SBC || HWCLASS_DESKTOP)
+    default 2048  if HWCLASS_SBC
+    default 8192  if HWCLASS_DESKTOP
     default 16384 if HWCLASS_SERVER
     help
       Frames the kernel may still take after boot-time memory admission
@@ -736,10 +962,9 @@ config MEM_KERNEL_RESERVE_KB
 config MM_REGIONS_PER_SPACE
     int "Mapping records per address space"
     range 2 256
+    default 256 if HWCLASS_DESKTOP || HWCLASS_SERVER
     default 140 if HV
     default 30  if HWCLASS_EMBEDDED
-    default 42  if (HWCLASS_SBC || HWCLASS_DESKTOP)
-    default 58  if HWCLASS_SERVER
     default 42
     help
       Each user address space keeps this many mapping records
@@ -758,14 +983,11 @@ config MM_REGIONS_PER_SPACE
       needs a record answers ENOMEM, as Linux does past its map count.  A
       shared object or file window that finds none is refused.
 
-      The default is what a task of the preset can have mapped: the
-      MemObjs it may own (half of MAX_MEMOBJS, one record each when it
-      maps them), 8 for its anonymous and file mappings and 18 for its
+      The default is what a task of the preset can have mapped: 16 MemObjs
+      (one record each; a task may own more and map them in turn), 8 for its anonymous and file mappings and 18 for its
       physical ranges (8 device windows, the vDSO page, the notify page and
       8 ring pages, half of MAX_IO_RINGS at its default). A hypervisor host's monitor (VMMD.ELF) maps every MemObj of a
-      guest's RAM, the trap page and the rings of its backends: 140 holds a
-      31 MiB guest at a 4 KiB granule (124 objects, 3 more, 8 of its own,
-      the vDSO page and the notify page: 137);
+      guest's RAM, the trap page and the rings of its backends;
       HV_EXAMPLE_GUEST_MEM_MIB is checked against it at build time
       (crates/core/mm/src/memobj.rs).
 
@@ -795,11 +1017,10 @@ config MM_SLOTS_INLINE
       this many pages have their words inside the object; the rest are
       kept in 4 KiB pages of 512 words (the first four through the object,
       the others through one directory page), taken on the first touch of
-      a page they hold, charged to the task within its limit, and freed
-      by a munmap that leaves no page of them mapped.  A first touch past
-      the limit that needs one kills the task with exit status 137
-      (SIGKILL's, not a bad pointer's 139) and a SAFETY_MM_QUOTA_FAULT
-      record.  A small mapping then costs no
+      a page they hold. Their frames count even at the frame limit, but the
+      Domain's kernel-memory limit can refuse them. A refused touch ends the
+      task with Limit(Pages) and a SAFETY_MM_QUOTA_FAULT record. Unmapping the
+      last page covered by a chunk frees the chunk. A small mapping costs no
       page beyond the object, and a large one one or two loads more per
       fault.
 
@@ -811,7 +1032,8 @@ config MM_ZPOOL_ENTRIES
     int "Compressed-pool index entries (pages it can hold)"
     range 16 262144
     default 256   if HWCLASS_EMBEDDED
-    default 2048  if (HWCLASS_SBC || HWCLASS_DESKTOP)
+    default 2048  if HWCLASS_SBC
+    default 8192  if HWCLASS_DESKTOP
     default 16384 if HWCLASS_SERVER
     help
       Read only with MM_RECLAIM_COMPRESS. The most pages the pool holds at
@@ -828,7 +1050,8 @@ config MM_ZPOOL_SEGMENTS
     int "Compressed-pool segments (ceiling on its memory)"
     range 1 1024
     default 16  if HWCLASS_EMBEDDED
-    default 64  if (HWCLASS_SBC || HWCLASS_DESKTOP)
+    default 64  if HWCLASS_SBC
+    default 128 if HWCLASS_DESKTOP
     default 256 if HWCLASS_SERVER
     help
       Read only with MM_RECLAIM_COMPRESS. Compressed blobs are packed into
@@ -859,7 +1082,8 @@ config MM_ZPOOL_DOMAIN_KIB
     int "Default compressed-pool quota per Domain (KiB; 0 = none)"
     range 0 1048576
     default 1024 if HWCLASS_EMBEDDED
-    default 4096 if (HWCLASS_SBC || HWCLASS_DESKTOP)
+    default 4096 if HWCLASS_SBC
+    default 16384 if HWCLASS_DESKTOP
     default 0    if HWCLASS_SERVER
     help
       Read only with MM_RECLAIM_COMPRESS. Compressed bytes are charged to
@@ -874,32 +1098,38 @@ config MM_ZPOOL_DOMAIN_KIB
       The ledger tracks usage and a quota override for each Domain slot.
 
 config MM_AGING_CHUNKS
-    int "Page-age table: chunks of 64 pages the reclaimer tracks"
-    range 16 65536
-    default 256  if HWCLASS_EMBEDDED
-    default 2048 if (HWCLASS_SBC || HWCLASS_DESKTOP)
-    default 4096 if HWCLASS_SERVER
+    int "Page-age table: most chunks of 64 pages the reclaimer tracks"
+    range 16 1048576
+    default 256    if HWCLASS_EMBEDDED
+    default 16384  if HWCLASS_SBC
+    default 131072 if HWCLASS_DESKTOP
+    default 524288 if HWCLASS_SERVER
     help
       Read only with MM_RECLAIM_COMPRESS. The reclaimer walks a Domain's
       resident anonymous pages oldest first (crates/core/mm/src/aging.rs):
       four generations, 2 bits a page, fed by the Accessed bit of the page
       table (`Mmu::harvest_accessed`). The table holds one record per chunk of
-      64 consecutive pages of an address space, shared by all Domains; a page
-      in a chunk that does not fit is not tracked and is never offered to the
-      reclaimer, so the table bounds how much memory reclaim can reach: 2048
-      chunks cover 512 MiB at 4 KiB pages when the pages are dense, fewer when
-      the mappings are sparse (a chunk with one resident page costs its whole
-      record). The reclaim task logs once per boot, per Domain, when a pass
-      leaves chunks out.
+      64 consecutive pages of an address space, shared by all Domains.
 
-      Each chunk takes a record in .bss.
+      This is a ceiling, not the size. The table is sized from the RAM the
+      page allocator manages: one record per chunk of RAM when the pages are
+      dense and twice that for chunks that are half used, never fewer than a
+      small floor and never more than this ceiling. A page in a chunk that
+      does not fit is not tracked and is never offered to the reclaimer, so a
+      ceiling below what the RAM asks for bounds how much memory reclaim can
+      reach. The reclaim task logs its size at start and, once per boot per
+      Domain, when a pass leaves chunks out.
+
+      Cost: the table takes its records from the page allocator when the
+      reclaim task starts, in proportion to the RAM; this ceiling bounds it.
       MM_RECLAIM_OFF: no table.
 
 config MM_SWAP_SEGMENTS
     int "Segments that can be swapped out at once (swap slots)"
     range 1 4096
     default 64   if HWCLASS_EMBEDDED
-    default 512  if (HWCLASS_SBC || HWCLASS_DESKTOP)
+    default 512  if HWCLASS_SBC
+    default 2048 if HWCLASS_DESKTOP
     default 4096 if HWCLASS_SERVER
     help
       Read only with MM_SWAP_BACKEND. The most segments of the compressed
@@ -1047,6 +1277,7 @@ config USER_STACK_SIZE_KB
 config USER_STACK_MAX_KB
     int "Largest user stack an image may ask for (KiB)"
     range 4 4096
+    default 4096 if HWCLASS_DESKTOP || HWCLASS_SERVER
     default 256
     help
       Ceiling of the stack an image's PT_GNU_STACK header may request: an
@@ -1175,6 +1406,23 @@ config WCET_MAX_POINTS
 # Process exit, io_ring, filesystems (were literals in the crates)
 # ---------------------------------------------------------------------------
 
+config SPAWN_ARGS_MAX
+    int "Maximum combined spawn argument and personality bytes"
+    range 4096 2097152
+    default 262144
+    help
+      Bound on the combined argv and opaque personality tails of a spawn.
+      The argv pointers (argv and envp for Linux) have the same byte limit.
+
+config SPAWN_MOVES_MAX
+    int "Maximum capability moves and startup roles per spawn"
+    range 1 32
+    default 8 if HWCLASS_EMBEDDED
+    default 32
+    help
+      Bound on the counted move and role tails in SpawnReq and StartupBlock.
+      A request above the bound is refused.
+
 config MAX_IO_RINGS
     int "Maximum io_rings system-wide"
     range 2 256
@@ -1190,23 +1438,44 @@ config MAX_IO_RINGS
 
       Static RAM includes the ring record, pending operations, parked
       waiters (IORING_MAX_PARKED) and registered buffers (IORING_MAX_REGBUFS).
-      Creating a ring also takes a frame from the page allocator.
+      Creating a ring also takes its pages from the page allocator
+      (IORING_SQ_MAX).
+
+config IORING_SQ_MAX
+    int "io_ring: most submission entries one ring may ask for"
+    range 32 4096
+    default 32 if HWCLASS_EMBEDDED
+    default 1024 if (HWCLASS_DESKTOP || HWCLASS_SERVER)
+    default 256
+    help
+      crates/core/ipc/src/io_ring/view.rs (ring_geometry). SYS_RING_SETUP takes
+      the size of the submission queue, a power of two; the completion queue
+      holds twice as many. A size above this one is refused as Invalid. A ring
+      that asks for nothing has 32 of each in one page, whatever this says.
+
+      The pages of a ring are one physically contiguous run, charged to the
+      memory of the task that creates it: 6 pages for 256 entries, 21 for 1024
+      (4 KiB pages). A setup that finds no such run free is NoMemory.
+      One enter runs at most the entries of the queue, so a larger ring also
+      allows a longer pass in one system call. The vsbench lane `ioring-deep`
+      measures what a larger batch still saves.
 
 config MAX_MEMOBJS
     int "Maximum MemObjs system-wide (shared-memory regions and kernel regions)"
-    range 4 256
-    default 8   if HWCLASS_EMBEDDED
-    default 32  if (HWCLASS_SBC || HWCLASS_DESKTOP)
-    default 64  if HWCLASS_SERVER
-    default 32
+    range 4 4096
+    default 8    if HWCLASS_EMBEDDED
+    default 128  if HWCLASS_SBC
+    default 512  if HWCLASS_DESKTOP
+    default 2048 if HWCLASS_SERVER
+    default 128
     help
-      crates/core/mm/src/memobj.rs, MAX_MEMOBJS: the table of named memory
+      crates/core/mm/src/memobj.rs, MAX_MEMOBJS: the ceiling of the table of named memory
       objects (Cap<Shm>): every shared region a task creates or clones, every
       POSIX pipe (a region with a byte ring in it, made by libsys or by the Linux
       personality's pipe2), and the kernel's own (the tracer, the introspection
       regions). One Domain may own half
-      of them (MAX_MEMOBJS_PER_DOMAIN). At most 256: a Cap<Shm> packs the index in
-      8 bits (a compile-time assertion in memobj.rs). A private demand
+      of them (MAX_MEMOBJS_PER_DOMAIN). At most 4096: a Cap<Shm> packs the index in
+      12 bits (a compile-time assertion in memobj.rs). A private demand
       reservation takes no slot.
 
       What a booted edge image holds (counted at the refusals, 21-10): the
@@ -1221,10 +1490,31 @@ config MAX_MEMOBJS
       RAM per unit (tools/bench/limits_cost.py).
 
       The figure covers static file-mapping records and slot generations.
-      Boot separately allocates the MemObj headers, including page slots
-      and holder records, from a retained cache. Resident object data uses
+      The MemObj headers, with the first page slots and the holder records,
+      are made on the kernel heap 64 at a time (about 100 KiB), the first at
+      boot and each other when the slots made are taken; they are never given
+      back. MM_PRELOAD_CACHES makes them all at boot. Resident object data uses
       page-allocator frames. MM_REGIONS_PER_SPACE bounds the mapping
       records in each address space.
+
+config MM_MEMOBJ_MAX_PAGES
+    int "Pages of the largest memory object"
+    range 64 16777216
+    default 64      if HWCLASS_EMBEDDED
+    default 65536   if HWCLASS_SBC
+    default 262144  if HWCLASS_DESKTOP
+    default 1048576 if HWCLASS_SERVER
+    default 65536
+    help
+      crates/core/mm/src/memobj.rs, MAX_MEMOBJ_PAGES: SYS_MO_CREATE refuses a
+      larger object. 65536 pages are 256 MiB at a 4 KiB page. What a Domain
+      can make is bounded before this by its page budget and by its
+      kernel-memory budget, which pays the object's page map.
+
+      The page map is in the object's header up to 64 pages. Above, it is a
+      tree on the kernel heap, about 11 bytes a page (a quarter of a percent
+      of a 4 KiB page), taken when the object is created. At 64 there is no
+      tree and an object is never larger.
 
 config MEMOBJ_RESOLVE_WAYS
     int "MemObj: processes whose last shm-word lookup is remembered"
@@ -1249,11 +1539,13 @@ config MEMOBJ_RESOLVE_WAYS
 config MAX_MEMOBJ_HOLDERS
     int "MemObj: tasks that may hold one object at once"
     range 2 255
-    default 8
+    default 8  if HWCLASS_EMBEDDED
+    default 16
     help
       crates/core/mm/src/memobj.rs, MAX_MEMOBJ_HOLDERS (was the constant 8).
-      Every object keeps a holder table: one row per task that holds a
-      reference to it or maps it. A task that asks for a reference when the
+      Every object keeps a holder table: one row per Domain that holds a
+      reference to it or maps it, and for the cache of a file one row per
+      shared mapping of the file. A task that asks for a reference when the
       table is full is refused (a clone, an acquire, a MOVE to a task that
       has no row). The scans of the table (the resolution of a futex word,
       the revoke of a holder, a release) walk every row of every one of
@@ -1267,7 +1559,8 @@ config KMEM_DEFAULT_KIB
     int "Kernel-memory ledger of a row that declares none: base (KiB)"
     range 0 1048576
     default 32  if HWCLASS_EMBEDDED
-    default 96  if (HWCLASS_SBC || HWCLASS_DESKTOP)
+    default 96  if HWCLASS_SBC
+    default 384 if HWCLASS_DESKTOP
     default 384 if HWCLASS_SERVER
     default 96
     help
@@ -1298,23 +1591,39 @@ config KMEM_DEFAULT_PAGES_DIV
 
 config IORING_MAX_PARKED
     int "io_ring: entries one ring holds parked (timers, waits, fsyncs)"
-    range 1 32
+    range 1 128
     default 8
     help
       crates/core/ipc/src/io_ring.rs, RING_MAX_PARKED (was the literal 8).
       An OP_TIMER, OP_NOTIFY_WAIT or OP_FSYNC that cannot complete in its
       pass parks here instead of blocking the submitter; each parked entry
-      reserves one CQ slot (of 32), so at most this many completions are
-      held back from new entries. A ring that holds this many refuses the
+      reserves one CQ slot, so a ring never parks more than its CQ holds
+      (32 unless it was set up larger, IORING_SQ_MAX). A ring that holds this many refuses the
       next parking entry with -EBUSY (CQE_F_REFUSED).
 
       Cost: .bss per parked slot per ring (MAX_IO_RINGS x this), the same on
       every ISA; a pass scans the slots only while one is occupied. Raise it
-      for a client that keeps many timers or fsyncs in flight; at most 32 (the
-      CQ size).
+      for a client that keeps many timers, waits or block requests in flight.
+
+config IORING_MAX_SLOTS
+    int "io_ring: handles a restricted ring's list holds"
+    range 1 64
+    default 4  if HWCLASS_EMBEDDED
+    default 16 if HWCLASS_SERVER
+    default 8
+    help
+      crates/core/ipc/src/io_ring/restrict.rs, RING_MAX_SLOTS. A program can
+      restrict its ring for good (QUEUE_RING_RESTRICT) to a list of handles
+      its entries name by index, so that a write on the ring page reaches no
+      other capability it holds. A longer list is refused as Invalid. Raise it
+      for a program that restricts a ring it uses with more objects.
+
+      Cost: one handle word of .bss per slot per ring (MAX_IO_RINGS x this),
+      the same on every ISA; an entry of a ring with no list pays nothing.
 
 config IORING_MAX_REGBUFS
     int "io_ring: registered buffers one ring holds (OP_BUF_REGISTER)"
+    depends on IORING_REGBUFS
     range 1 16
     default 2 if HWCLASS_EMBEDDED
     default 4 if !HWCLASS_EMBEDDED
@@ -1342,6 +1651,7 @@ config IORING_MAX_REGBUFS
 config VFS_MAX_FILES
     int "Maximum open files (VFS inode pool)"
     range 64 4096
+    default 4096 if HWCLASS_DESKTOP || HWCLASS_SERVER
     default 128
     help
       Size of the VFS inode pool (crates/fs/src/vfs.rs, MAX_FILES): one
@@ -1376,7 +1686,8 @@ config FS_BLOCK_CACHE_KB
     int "FAT32 block cache (KiB; 0 = the 4 KiB, 8-sector cache)"
     range 0 16384
     default 64   if HWCLASS_EMBEDDED
-    default 512  if (HWCLASS_SBC || HWCLASS_DESKTOP)
+    default 512  if HWCLASS_SBC
+    default 4096 if HWCLASS_DESKTOP
     default 4096 if HWCLASS_SERVER
     help
       crates/fs/src/fat32.rs, SECTOR_CACHE (crates/fs/src/bcache.rs):
@@ -1720,7 +2031,7 @@ config AHCI_XFER_KB
 config AHCI_NCQ_DEPTH
     int "AHCI command slots (native command queuing depth; 1: one at a time)"
     range 1 32
-    default 4 if PROFILE_EMBEDDED
+    default 4 if HWCLASS_EMBEDDED
     default 32
     help
       crates/drivers/block/src/ahci.rs: the most commands the driver keeps
@@ -1930,11 +2241,63 @@ config USB_CDC_CONSOLE_BYTES
       pump (DEVIF_PUMP_POLL_US) plus the time a slow device takes to drain it
       (a boot's worth of kernel lines is a few KiB). Only with USB_CDC_CONSOLE.
 
+config EXEC_BOUNCE_KB
+    int "Exec image read buffer (KiB)"
+    range 8 1024
+    default 128
+    help
+      Size of each of the EXEC_BOUNCE_SLOTS buffers shared by native spawn
+      and Linux execve. Streaming uses the first 4 KiB for the ELF header
+      and needs at least 4 KiB for the first read.
+
+config EXEC_BOUNCE_SLOTS
+    int "Exec image read buffers (cold execs that read at once)"
+    range 1 64
+    default 1 if HWCLASS_EMBEDDED
+    default 2 if HWCLASS_SBC
+    default 4 if HWCLASS_DESKTOP
+    default 8 if HWCLASS_SERVER
+    help
+      crates/core/syscall/src/exec_bounce.rs: an exec whose image is not
+      kept reads it into one of this many buffers of EXEC_BOUNCE_KB each, so
+      that many execs read at once; one more waits for a buffer to be free.
+      The bytes read are billed to the Domain that execs, as bounce memory,
+      for as long as it holds the buffer, outside its kernel-memory limit
+      (the pool is allocated either way), and the buffer is zeroed before
+      another Domain can take it.
+
+      Cost: this many times EXEC_BOUNCE_KB of kernel memory, taken at boot
+      with MM_PRELOAD_CACHES and else when a buffer is first used.
+
+config EXEC_STREAM_MAX_MB
+    int "Largest streamed exec image (MiB)"
+    range 1 256
+    default 8
+    help
+      An image larger than the read buffer may be streamed up to this size.
+
+config EXEC_DIGEST_SLOTS
+    int "Verified exec digests to remember"
+    range 2 256
+    default 16
+    help
+      Number of distinct image stamps the digest cache can hold. A new
+      stamp replaces the least recently used entry when the table is full.
+
+config EXEC_FRAME_SLOTS
+    int "Verified exec images to retain in frames"
+    range 2 64
+    default 8
+    help
+      Number of images whose frames can be kept for later spawns.
+      EXEC_IMAGE_CACHE_KB bounds the memory they can hold together.
+
 config EXEC_IMAGE_CACHE_KB
     int "Verified exec image cache (KiB of frames; 0 = off)"
     range 0 65536
     default 64   if HWCLASS_EMBEDDED
-    default 512  if (HWCLASS_SBC || HWCLASS_DESKTOP)
+    default 512  if HWCLASS_SBC
+    default 4096 if HWCLASS_DESKTOP
     default 4096 if HWCLASS_SERVER
     help
       crates/core/syscall/src/image_cache.rs, crates/core/mm/src/image_frames.rs:
@@ -1947,7 +2310,7 @@ config EXEC_IMAGE_CACHE_KB
       every page is present when the task starts (a mem = "locked" row
       stays committed). Least recently used images go first; a frame a
       running task still maps outlives its eviction until that task exits.
-      0 keeps only the digest cache (16 entries, always on).
+      0 keeps only the digest cache (EXEC_DIGEST_SLOTS entries).
 
       Cost: nothing in the image (.bss: a small table); at run time up to this
       many KiB of frames from the page allocator, held only by images spawned
@@ -1958,7 +2321,7 @@ config SHARED_SYSIMAGE
     # cargo-feature: sysimage
     bool "Sealed shared system image: one read-only copy of the leaf crates"
     depends on !MICRO
-    default y if (PRESET_DESKTOP || PRESET_SERVER) && !HWCLASS_EMBEDDED
+    default y if (PRESET_DESKTOP || PRESET_SERVER || PRESET_IA) && !HWCLASS_EMBEDDED
     default y if FOREIGN_DRIVERS_LX && LX_SERVER_SKELETON && LX_MODULE_TOKENS > 1 && !HWCLASS_EMBEDDED && !PRESET_ROBOT && !PRESET_IOT_HMI && !PRESET_WEARABLE
     default n
     help
@@ -2039,7 +2402,8 @@ config SYSIMAGE_LX_CORE
 
 config EXEC_REMOVABLE_REHASH
     bool "Hash every image spawned from a removable volume (no digest or kept-frame cache)"
-    default y if USB_STORAGE_VOLUME && (PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE || PRESET_GATEWAY || PRESET_DESKTOP || PRESET_SERVER)
+    default y if !SECURITY_GENERAL
+    default y if PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE || PRESET_GATEWAY || PRESET_DESKTOP || PRESET_SERVER
     default n
     depends on USB_STORAGE_VOLUME
     help
@@ -2053,13 +2417,14 @@ config EXEC_REMOVABLE_REHASH
       that was there before. Cost: one SHA-256 pass over the image per spawn
       from the stick, and a read of the file that the cache would have
       skipped. n: removable images are cached like /fat's; a retired volume
-      (USB_MSC_MEDIUM_CHANGE, an unplug) still drops what was cached. The
-      presets that mount removable volumes turn it on; the others have no
-      volume it would apply to.
+      (USB_MSC_MEDIUM_CHANGE, an unplug) still drops what was cached. On in
+      every posture above General and in the presets that mount removable
+      volumes.
 
 config TMPFS_MAX_FILES
     int "Maximum entries in each tmpfs mount"
     range 8 1024
+    default 1024 if HWCLASS_DESKTOP || HWCLASS_SERVER
     default 64
     help
       crates/fs/src/tmpfs.rs, TMPFS_MAX_FILES.  Files and directories both take
@@ -2077,7 +2442,10 @@ config TMPFS_MAX_FILES
 config TMPFS_MAX_KB
     int "tmpfs data capacity per mount (KiB)"
     range 64 65536
-    default 2048
+    default 65536 if KERNEL_HEAP_SIZE >= 262144
+    default 32768 if KERNEL_HEAP_SIZE >= 131072
+    default 2048  if KERNEL_HEAP_SIZE >= 8192
+    default 128
     help
       crates/fs/src/tmpfs.rs, TMPFS_MAX_BYTES, for each of / and /tmp. A write
       that would pass it is refused (ENOSPC) on /; on /tmp, which is scratch
@@ -2090,6 +2458,31 @@ config TMPFS_MAX_KB
       copy of the file being grown.  On a profile whose heap is smaller than
       this ceiling the heap fills first and a write fails with an allocation
       error.
+
+      TMPFS_TOTAL_KB + TMPFS_MAX_KB may not pass 3/4 of KERNEL_HEAP_SIZE (the
+      build refuses it; tools/lint/kconfig_fit.py keeps the defaults inside it).
+      The default follows the heap, not the hardware class: a configuration
+      that keeps an older heap size gets a ceiling that fits it.
+
+config TMPFS_TOTAL_KB
+    int "tmpfs data of all instances together (KiB)"
+    range 64 1048576
+    default 65536 if KERNEL_HEAP_SIZE >= 262144
+    default 32768 if KERNEL_HEAP_SIZE >= 131072
+    default 4096  if KERNEL_HEAP_SIZE >= 8192
+    default 128
+    help
+      Ceiling on the file data every tmpfs instance holds in the kernel heap
+      together, however many instances there are. One instance never holds
+      more than TMPFS_MAX_KB. The last eighth of the total stays for /: /tmp,
+      which is scratch space, never brings the total past seven eighths, so a
+      full /tmp leaves / room to write also where this is no more than
+      TMPFS_MAX_KB. The heap also has to take the transient second
+      copy of the file being grown (one instance's worth), so the build
+      refuses a configuration where TMPFS_TOTAL_KB + TMPFS_MAX_KB passes 3/4
+      of KERNEL_HEAP_SIZE: the rest of the heap is for the kernel's own caches.
+
+      Cost: no static RAM (both ISAs); it bounds heap use and reserves nothing.
 
 config FB_CONSOLE_SCROLLBACK
     int "Framebuffer console: lines of scrollback kept for the terminal server"
@@ -2112,7 +2505,8 @@ config HWBUS_MAX_DEVICES
     int "Hardware bus: device objects"
     range 8 4096
     default 32 if HWCLASS_EMBEDDED
-    default 64 if (HWCLASS_SBC || HWCLASS_DESKTOP)
+    default 64 if HWCLASS_SBC
+    default 256 if HWCLASS_DESKTOP
     default 256 if HWCLASS_SERVER
     default 64
     help
@@ -2125,6 +2519,23 @@ config HWBUS_MAX_DEVICES
       windows (8 of them populated by a typical scenario) before any PCI
       function, so the Edge default leaves room for a board with a PCIe
       bus behind it. Cost: .bss per slot.
+
+config HWBUS_PROTECTED_RANGES
+    int "Hardware bus: ranges of memory no device window may show"
+    range 8 256
+    default 16 if HWCLASS_EMBEDDED
+    default 32 if HWCLASS_SBC
+    default 64 if (HWCLASS_DESKTOP || HWCLASS_SERVER)
+    default 32
+    help
+      crates/drivers/hwbus/src/bus.rs, PROTECTED_RANGES. The boot marks the
+      kernel image and every range of memory the firmware names (the banks
+      and reserved regions of a device tree, the memory map of a PC), so
+      that no register window handed to ring 3 shows memory. Ranges that
+      touch share an entry. When one has no entry, no window can be checked
+      against it and ring 3 gets none, said at boot; raise this number then.
+      A PC's firmware map has more ranges than a board's device tree, so a
+      desktop and a server start higher. Cost: .bss per entry.
 
 config MAX_MMIO_REGIONS
     int "Device windows the kernel records for replay into task tables"
@@ -2251,9 +2662,24 @@ config INFSRV_CONTEXTS
       userspace/services/infsrv, CONTEXTS: a client context is one endpoint
       capability, its badge the context. The service keeps for each the
       energy it has used in the current window and a latest-verdict log
-      object of its own (a client is lent its own, never another's). A call from a ninth (at the default) distinct
-      badge is told BUSY: a table that evicted would let one tenant reset
-      another's account by flooding it.
+      object of its own (a client is lent its own, never another's). A call
+      from one badge more than this is told BUSY until a context is given
+      back or lapses (INFSRV_CONTEXT_IDLE_MS): a table that evicted a live one
+      would let one tenant reset another's account by flooding it.
+
+config INFSRV_CONTEXT_IDLE_MS
+    int "Inference service: time an unused context is kept (ms)"
+    range 100 3600000
+    default 10000
+    help
+      userspace/services/infsrv, CONTEXT_IDLE_NS: a context whose client has
+      made no call for this long may be given to a new client, so the contexts
+      of clients that ended do not fill the table. Never sooner than the end
+      of an energy window that is being counted (INFSRV_ENERGY_WINDOW_MS with
+      a quota). The old verdict log ends with a last verdict that says so, and
+      the new client gets a new, empty log. A context is taken only when no
+      free one is left. Set it above the longest pause between two calls of a
+      client that must not lose its place.
 
 # ── Native SDK runtime (sdk/, crates/core/stdrt) ─────────────────────────────
 # A plain integer read by `make sdk` (tools/build/kconfig_to_cargo.py --sdk-env), like

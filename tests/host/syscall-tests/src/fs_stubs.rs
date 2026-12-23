@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 // `statat` reads its name like `openat`. A wild pointer is a refused copy, not a fault.
 
-use super::harness::serial;
+use super::harness::{serial, UserHandle};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Task `tid` current, bound to a fresh capability table that holds a tree on
@@ -14,7 +14,7 @@ fn root(tid: u32) -> u64 {
     azos_caps::file_cap::file_tree_grant_cap(tid, "/", azos_abi::cap::CapPerms::RW)
         .expect("tree grant")
         .raw()
-        .as_raw() as u64
+        .user_word(tid)
 }
 
 const WILD: [u64; 3] = [1, 0xDEAD_0000_0000, u64::MAX];
@@ -53,13 +53,11 @@ struct Statter;
 impl crate::file_ops::FileOps for Statter {
     fn open_at(&self, _: &[u8], _: &[u8], _: azos_abi::fs::OpenFlags) -> i64 { unreachable!() }
     fn close(&self, _: i32) -> i64 { unreachable!() }
-    fn read(&self, _: i32, _: &mut [u8]) -> i64 { unreachable!() }
-    fn write(&self, _: i32, _: &[u8]) -> i64 { unreachable!() }
-    fn lseek(&self, _: i32, _: i64, _: i32) -> i64 { unreachable!() }
+    fn read(&self, _: i32, _: azos_abi::fs::Place, _: &mut [u8]) -> i64 { unreachable!() }
+    fn write(&self, _: i32, _: azos_abi::fs::Place, _: &[u8]) -> i64 { unreachable!() }
     fn dup(&self, _: i32) -> i64 { unreachable!() }
     fn mkdir(&self, _: &[u8], _: &[u8]) -> i64 { unreachable!() }
     fn unlink(&self, _: &[u8], _: &[u8]) -> i64 { unreachable!() }
-    fn readdir(&self, _: &[u8], _: u32) -> Option<([u8; azos_abi::syscall_nr::READDIR_NAME_BYTES], u32, bool)> { unreachable!() }
     fn release_all(&self, _: u32) -> usize { unreachable!() }
     fn read_whole(&self, _: &[u8], _: &mut [u8]) -> usize { unreachable!() }
     fn stat(&self, path: &[u8]) -> Result<azos_abi::fs::Stat, i64> {
@@ -118,7 +116,7 @@ fn a_stat_reports_what_the_trees_allow() {
     ipc_task_pool::shim_bind(tid, 58);
     azos_caps::cap_store::reset(tid);
     azos_sched::set_current_task_tid(tid);
-    let grant = |root: &str, p: CapPerms| azos_caps::file_cap::file_tree_grant_cap(tid, root, p).expect("tree grant").raw().as_raw() as u64;
+    let grant = |root: &str, p: CapPerms| azos_caps::file_cap::file_tree_grant_cap(tid, root, p).expect("tree grant").raw().user_word(tid);
     let d = grant("/", CapPerms::READ);
     crate::file_ops::set_file_ops(&STATTER);
     let name = b"x/y\0";
@@ -155,13 +153,11 @@ struct Round23;
 impl crate::file_ops::FileOps for Round23 {
     fn open_at(&self, _: &[u8], _: &[u8], _: azos_abi::fs::OpenFlags) -> i64 { unreachable!() }
     fn close(&self, _: i32) -> i64 { unreachable!() }
-    fn read(&self, _: i32, _: &mut [u8]) -> i64 { unreachable!() }
-    fn write(&self, _: i32, _: &[u8]) -> i64 { unreachable!() }
-    fn lseek(&self, _: i32, _: i64, _: i32) -> i64 { unreachable!() }
+    fn read(&self, _: i32, _: azos_abi::fs::Place, _: &mut [u8]) -> i64 { unreachable!() }
+    fn write(&self, _: i32, _: azos_abi::fs::Place, _: &[u8]) -> i64 { unreachable!() }
     fn dup(&self, _: i32) -> i64 { unreachable!() }
     fn mkdir(&self, _: &[u8], _: &[u8]) -> i64 { unreachable!() }
     fn unlink(&self, _: &[u8], _: &[u8]) -> i64 { unreachable!() }
-    fn readdir(&self, _: &[u8], _: u32) -> Option<([u8; azos_abi::syscall_nr::READDIR_NAME_BYTES], u32, bool)> { unreachable!() }
     fn release_all(&self, _: u32) -> usize { unreachable!() }
     fn read_whole(&self, _: &[u8], _: &mut [u8]) -> usize { unreachable!() }
     fn rmdir(&self, _: &[u8], path: &[u8]) -> i64 {
@@ -269,7 +265,7 @@ fn statfs_writes_the_documented_layout_and_refuses_a_short_buffer() {
     assert!(out.iter().all(|&b| b == 0xEE), "a refused call wrote to the buffer");
     assert!(calls().is_empty(), "a refused call asked the filesystem");
 
-    assert_eq!(super::sys_statfsat(d, path, out.as_mut_ptr() as u64, out.len() as u64), 0);
+    assert_eq!(super::sys_statfsat(d, path, out.as_mut_ptr() as u64, out.len() as u64), STATFS_BYTES as i64);
     let u64_at = |o: usize| u64::from_le_bytes(out[o..o + 8].try_into().unwrap());
     let u32_at = |o: usize| u32::from_le_bytes(out[o..o + 4].try_into().unwrap());
     assert_eq!((u32_at(0), u32_at(4)), (1, 4096), "type and block size");
@@ -305,7 +301,7 @@ fn fsync_typed_syncs_the_descriptor_its_capability_names() {
     crate::file_ops::set_file_ops(&ROUND23);
     calls();
     let rd = azos_caps::cap_store::grant::<File>(tid, CapPerms::READ, 5)
-        .expect("grant").raw().as_raw() as u64;
+        .expect("grant").raw().user_word(tid);
     assert_eq!(super::sys_fsync_typed(rd), -(azos_abi::error::Status::Io as i64), "the filesystem's answer was not returned");
     assert_eq!(calls(), vec!["fsync 5".to_string()]);
     assert_eq!(super::sys_fsync_typed(0), Status::CapStale.to_syscall_ret(), "the null handle");

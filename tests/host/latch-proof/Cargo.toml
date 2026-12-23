@@ -41,6 +41,8 @@ durable-nowake-canary = []
 durable-rotate-sync-canary = []
 durable-gap-skip-canary = []
 durable-resnap-canary = []
+log-gone-stays-canary = []
+recorder-names-open-canary = []
 durable-rotate-trust-canary = []
 durable-stall-cap-canary = []
 durable-full-mask-canary = []
@@ -54,6 +56,20 @@ estop-line-dead-ready-canary = []
 effect-wmb-canary = []
 # estop.rs: the release stamps after the latch bit drops; a raced release has the refused-clear code.
 estop-stamp-after-canary = []
+# estop.rs: a stop spends the clear stamp after its latch hooks ran, with a store: a release inside the hooks loses its stamp.
+estop-spend-after-hooks-canary = []
+# estop.rs: no device-order barrier between the latch and the stop's writes.
+estop-stop-unfenced-canary = []
+# estop.rs: the interrupt latch is never taken.
+isr-latch-skipped-canary = []
+isr-latch-keeps-number-canary = []
+stop-holds-kept-canary = []
+stall-cuts-flight-canary = []
+ground-hold-skipped-canary = []
+stall-record-in-tick-canary = []
+flight-unarmed-judged-canary = []
+# estop.rs: the hooks an interrupt latch left pending never run.
+isr-hooks-lost-canary = []
 release-race-code-canary = []
 # effect_gate.rs: a Safe effect of a kind no provider serves is refused.
 unserved-safe-canary = []
@@ -101,9 +117,12 @@ ext-console-hooks-canary = []
 agent-bare-canary = []
 irreversible-inactive-canary = []
 # Pulled in by #[path] from crates/core/actuation/src/effect_gate.rs.
-canary-effect-tail-compared = []
+effect-permit-ignored-canary = []
 # Pulled in by #[path] from crates/core/actuation/src/effect_gate.rs.
 unrefused-refusable-canary = []
+# Pulled in by #[path] from crates/core/actuation/src/effect_gate.rs.
+move-receipt-after-op-canary = []
+receipt-before-op-canary = []
 
 [dependencies]
 # The provenance label bits `effect_gate.rs` reads.

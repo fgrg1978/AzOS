@@ -12,7 +12,7 @@
 // wait's block is `shims/sched`'s recording `task_block`, whose hook stands for
 // what other tasks do while the caller sleeps.
 
-use super::harness::serial;
+use super::harness::{serial, table_handle, UserHandle};
 use crate::ipc_handlers::*;
 use azos_abi::cap::{CapHandle, CapKind, CapPerms, ty, CapType};
 use azos_abi::error::Status;
@@ -66,6 +66,7 @@ impl Drop for Scene {
     fn drop(&mut self) {
         azos_sched::shim_after_shm_map(Box::new(|| {}));
         azos_sched::shim_at_mm_lock(Box::new(|| {}));
+        __set_unmap_begun(None);
         azos_caps::cap::degraded_set(false);
         azos_sched::shim_set_block_hook(None);
         let _ = azos_sched::shim_take_blocks();
@@ -106,12 +107,12 @@ fn handle(ret: i64) -> u64 {
 }
 
 fn kind_of(h: u64) -> Option<CapType> {
-    CapType::from_raw(CapHandle::from_raw(h as u32).kind())
+    CapType::from_raw(CapHandle::from_wire(h as u64).expect("a handle").kind())
 }
 
 /// The packed reference `tid`'s capability `h` stores.
 fn resource_of<T: CapTarget>(tid: u32, h: u64) -> u32 {
-    azos_caps::cap_store::get(tid, Cap::<T>::from_raw(CapHandle::from_raw(h as u32)), CapPerms::NONE)
+    azos_caps::cap_store::get(tid, Cap::<T>::from_raw(table_handle(tid, h as u64)), CapPerms::NONE)
         .expect("a live capability")
 }
 
@@ -120,26 +121,32 @@ fn held<T: CapTarget>(tid: u32, perms: CapPerms, resource: u32) -> u64 {
     azos_caps::cap_store::grant::<T>(tid, perms, resource)
         .expect("cap table full")
         .raw()
-        .as_raw() as u64
+        .user_word(tid)
 }
 
 fn put(at: usize, bytes: &[u8]) {
     assert!(azos_sched::copy_to_user(at, bytes.as_ptr(), bytes.len()), "put at {at:#x}");
 }
 
-fn take16(at: usize) -> [u8; 16] {
-    let mut b = [0u8; 16];
-    assert!(azos_sched::copy_from_user(b.as_mut_ptr(), at, 16), "take at {at:#x}");
+/// What a poll or a wait that took an event answers.
+const EVENT: i64 = azos_abi::syscall_nr::PORT_WAIT_EVENT_BYTES as i64;
+
+fn take_event(at: usize) -> [u8; azos_abi::syscall_nr::PORT_WAIT_EVENT_BYTES] {
+    let mut b = [0u8; azos_abi::syscall_nr::PORT_WAIT_EVENT_BYTES];
+    assert!(azos_sched::copy_from_user(b.as_mut_ptr(), at, b.len()), "take at {at:#x}");
     b
 }
 
-/// The key of the 16-byte event at `BUF`.
+/// The key of the event at `BUF`.
 fn key_at_buf() -> u64 {
-    u64::from_le_bytes(take16(BUF)[..8].try_into().unwrap())
+    u64::from_le_bytes(take_event(BUF)[..8].try_into().unwrap())
 }
 
+/// A source name past 32 bits: the event carries it whole.
+const WIDE_SOURCE: u64 = 7 << 32 | 5;
+
 fn event(key: u64) -> PortEvent {
-    PortEvent { key, source_type: 3, source_id: 5, code: 0, cpu: 0 }
+    PortEvent { key, source_type: 3, source_id: WIDE_SOURCE, code: 0, cpu: 0 }
 }
 
 // ═════════════════════════════════════════════════════════════════════════
@@ -161,7 +168,7 @@ fn a_typed_map_follows_the_region_and_the_release_unmaps_first() {
     let _s = Scene::new(&[a]);
     let pt = ring3(a, SLOT_A);
 
-    let rw = handle(sys_shm_create_typed(1, 1));
+    let rw = handle(sys_shm_create_typed(1, 1, 0));
     let before = azos_caps::cap_store::occupied(a);
     let va = sys_shm_map_typed(rw, 0);
     assert!(va > 0, "map returned {va}");
@@ -175,7 +182,7 @@ fn a_typed_map_follows_the_region_and_the_release_unmaps_first() {
     assert!(azos_mm::vmm::translate_user(pt, va, false).is_none(), "the release unmapped it");
     assert_eq!(sys_shm_map_typed(rw, 0), errno(Status::CapStale), "the release revoked the capability");
 
-    let ro = handle(sys_shm_create_typed(1, 0));
+    let ro = handle(sys_shm_create_typed(1, 0, 0));
     let va = sys_shm_map_typed(ro, 0);
     assert!(va > 0, "map returned {va}");
     let va = va as usize;
@@ -202,8 +209,8 @@ fn a_release_unmaps_a_region_with_one_shootdown_per_batch() {
     let _s = Scene::new(&[a]);
     let pt = ring3(a, SLOT_A);
 
-    let pages = azos_ipc::memobj::MAX_MEMOBJ_PAGES;
-    let h = handle(sys_shm_create_typed(pages as u64, 1));
+    let pages = azos_ipc::memobj::MEMOBJ_RUN_PAGES;
+    let h = handle(sys_shm_create_typed(pages as u64, 1, 0));
     let va = sys_shm_map_typed(h, 0);
     assert!(va > 0, "map returned {va}");
     let va = va as usize;
@@ -218,7 +225,7 @@ fn a_release_unmaps_a_region_with_one_shootdown_per_batch() {
     let (unmapped, batches) = {
         // The unmap alone: what 535 runs before it drops the references.
         let mapping = azos_caps::cap_store::with_table(a, |table| {
-            let cap: Cap<Shm> = Cap::from_raw(CapHandle::from_raw(h as u32));
+            let cap: Cap<Shm> = Cap::from_raw(table_handle(a, h as u64));
             let r = table.get(cap, CapPerms::READ).ok()?;
             azos_ipc::memobj::memobj_take_mapping_ref(a, r).ok().flatten()
         })
@@ -241,6 +248,34 @@ fn a_release_unmaps_a_region_with_one_shootdown_per_batch() {
     assert_eq!(sys_shm_release_typed(h), 0, "the release after the unmap");
 }
 
+/// **An object longer than a run of pages is mapped whole**, page by page at its own frames, and a cycle keeps no frame.
+///
+/// **Canary** `page-map-inline-only-canary`: the kernel makes no object past the first run.
+#[test]
+fn multi_run_object_maps_whole() {
+    use azos_arch::mmu::PAGE_SIZE;
+    let _g = serial();
+    let a = fresh_tid();
+    let _s = Scene::new(&[a]);
+    let pt = ring3(a, SLOT_A);
+    let pages = 4 * azos_ipc::memobj::MEMOBJ_RUN_PAGES + 44;
+    let mut left = None;
+    for cycle in 0..2 {
+        let h = handle(sys_shm_create_typed(pages as u64, 1, 0));
+        let r = azos_caps::cap_store::with_table(a, |t| t.get(Cap::<Shm>::from_raw(table_handle(a, h as u64)), CapPerms::READ).ok()).flatten().expect("resolves");
+        let va = sys_shm_map_typed(h, 0);
+        assert!(va > 0, "map returned {va}");
+        for p in 0..pages {
+            let frame = azos_ipc::memobj::memobj_page_phys_ref(r, p).expect("live").expect("a frame");
+            assert_eq!(azos_mm::vmm::translate_user(pt, va as usize + p * PAGE_SIZE, true), Some(frame), "page {p}");
+        }
+        assert_eq!(sys_shm_release_typed(h), 0);
+        assert!(azos_mm::vmm::translate_user(pt, va as usize + (pages - 1) * PAGE_SIZE, false).is_none());
+        let free = azos_mm::pmm::free_pages();
+        assert_eq!(*left.get_or_insert(free), free, "cycle {cycle} kept frames");
+    }
+}
+
 /// **A released mapping gives its record and its address back.** The record
 /// of every cycle goes with the release (the space holds a few records), and
 /// the range is vacant again: more cycles than the space has records, of the
@@ -256,10 +291,10 @@ fn a_released_mapping_gives_its_record_and_its_address_back() {
     let pt = ring3(a, SLOT_A);
     let space = azos_sched::shim_space(pt);
 
-    let pages = azos_ipc::memobj::MAX_MEMOBJ_PAGES;
+    let pages = azos_ipc::memobj::MEMOBJ_RUN_PAGES;
     let span = pages * azos_arch::mmu::PAGE_SIZE;
     for cycle in 0..2 * azos_mm::pager::MAPPINGS_PER_SPACE + 2 {
-        let h = handle(sys_shm_create_typed(pages as u64, 1));
+        let h = handle(sys_shm_create_typed(pages as u64, 1, 0));
         let va = sys_shm_map_typed(h, 0);
         assert!(va > 0, "cycle {cycle}: map returned {va}");
         let va = va as usize;
@@ -287,8 +322,8 @@ fn a_typed_map_asks_write_only_for_a_writable_region() {
     let pt_a = ring3(a, SLOT_A);
     let pt_b = ring3(b, SLOT_B);
     become_task(a, pt_a);
-    let rw = handle(sys_shm_create_typed(1, 1));
-    let ro = handle(sys_shm_create_typed(1, 0));
+    let rw = handle(sys_shm_create_typed(1, 1, 0));
+    let ro = handle(sys_shm_create_typed(1, 0, 0));
     let chan = held::<Irq>(a, CapPerms::RW, IRQ);
     let r_rw = resource_of::<Shm>(a, rw);
     let r_ro = resource_of::<Shm>(a, ro);
@@ -316,7 +351,7 @@ fn a_typed_map_asks_write_only_for_a_writable_region() {
     become_task(b, pt_b);
 
     azos_caps::cap::degraded_set(true);
-    assert_eq!(sys_shm_map_typed(rw_full, 0), errno(Status::Again), "a writable mapping is contained");
+    assert_eq!(sys_shm_map_typed(rw_full, 0), errno(Status::Contained), "a writable mapping is contained");
     let va = sys_shm_map_typed(ro_read, 0);
     assert!(va > 0, "a read-only mapping is not contained: {va}");
     azos_caps::cap::degraded_set(false);
@@ -331,7 +366,7 @@ fn a_typed_map_asks_write_only_for_a_writable_region() {
 
     become_task(a, pt_a);
     assert_eq!(sys_shm_release_typed(rw), 0, "the creator's release frees the region");
-    let rw2 = handle(sys_shm_create_typed(1, 1));
+    let rw2 = handle(sys_shm_create_typed(1, 1, 0));
     assert_eq!(
         azos_caps::cap::objref::SHM.idx(resource_of::<Shm>(a, rw2)),
         azos_caps::cap::objref::SHM.idx(r_rw),
@@ -370,7 +405,7 @@ fn a_typed_release_gives_back_every_reference_the_task_holds() {
     let rounds = MAX_MEMOBJS + 2;
 
     for i in 0..rounds {
-        let h = sys_shm_create_typed(1, 1);
+        let h = sys_shm_create_typed(1, 1, 0);
         assert!(h > 0, "create, map, release: round {i}'s create answered {h}");
         let h = h as u64;
         let idx = SHM.idx(resource_of::<Shm>(a, h));
@@ -382,7 +417,7 @@ fn a_typed_release_gives_back_every_reference_the_task_holds() {
         assert!(azos_mm::vmm::translate_user(pt, va as usize, false).is_none(), "round {i}: unmapped");
     }
     for i in 0..rounds {
-        let h = sys_shm_create_typed(1, 0);
+        let h = sys_shm_create_typed(1, 0, 0);
         assert!(h > 0, "create, acquire, release: round {i}'s create answered {h}");
         let h = h as u64;
         let idx = SHM.idx(resource_of::<Shm>(a, h));
@@ -392,7 +427,7 @@ fn a_typed_release_gives_back_every_reference_the_task_holds() {
         assert_eq!(shm_refs(idx), None, "round {i}: the acquire's reference went too");
     }
     for i in 0..rounds {
-        let h = sys_shm_create_typed(1, 1);
+        let h = sys_shm_create_typed(1, 1, 0);
         assert!(h > 0, "create, release: round {i}'s create answered {h}");
         assert_eq!(sys_shm_release_typed(h as u64), 0, "round {i}: the release");
     }
@@ -421,7 +456,7 @@ fn another_tasks_references_keep_the_region_live_through_a_release() {
     let pt_b = ring3(b, SLOT_B);
     let pt_a = ring3(a, SLOT_A);
 
-    let h_a = handle(sys_shm_create_typed(1, 1));
+    let h_a = handle(sys_shm_create_typed(1, 1, 0));
     let r = resource_of::<Shm>(a, h_a);
     let idx = SHM.idx(r);
     let va_a = sys_shm_map_typed(h_a, 0);
@@ -473,7 +508,7 @@ fn a_space_that_ends_leaves_a_shared_object_to_its_other_mapper() {
     let pt_a = ring3(a, SLOT_A);
     let pages = 16;
 
-    let h_a = handle(sys_shm_create_typed(pages as u64, 1));
+    let h_a = handle(sys_shm_create_typed(pages as u64, 1, 0));
     let r = resource_of::<Shm>(a, h_a);
     let va_a = sys_shm_map_typed(h_a, 0);
     assert!(va_a > 0, "A's map returned {va_a}");
@@ -513,7 +548,7 @@ fn a_shared_mapping_is_placed_in_the_mmap_area_and_never_made_executable() {
     let _s = Scene::new(&[a]);
     let pt = ring3(a, SLOT_A);
     let brk = azos_sched::update_user_brk(0);
-    let h = handle(sys_shm_create_typed(2, 1));
+    let h = handle(sys_shm_create_typed(2, 1, 0));
     let va = sys_shm_map_typed(h, 0);
     assert!(va > 0, "map returned {va}");
     let va = va as usize;
@@ -542,7 +577,7 @@ fn a_map_that_fails_part_way_leaves_nothing_behind() {
     let pt = ring3(a, SLOT_A);
     let space = azos_sched::shim_space(pt);
 
-    let h = handle(sys_shm_create_typed(2, 1));
+    let h = handle(sys_shm_create_typed(2, 1, 0));
     let idx = SHM.idx(resource_of::<Shm>(a, h));
     let next = azos_sched::user_mmap_area().1 - 2 * azos_arch::mmu::PAGE_SIZE;
     azos_sched::process::shim_fail_shm_map_after(Some(1));
@@ -603,14 +638,14 @@ fn an_irq_bind_delivers_to_the_port_its_capability_names() {
     let port = handle(sys_port_create_typed());
     let irq = held::<Irq>(a, CapPerms::READ, IRQ);
 
-    assert_eq!(irq_bind_op(irq, port, 0xAB, azos_abi::invoke::DEVICE_IRQ_CPU_ANY), 0, "the CPU the caller binds from");
+    let bound = handle(irq_bind_op(irq, port, 0xAB, azos_abi::invoke::DEVICE_IRQ_CPU_ANY));
     azos_ipc::irq_bind::irq_dispatch(IRQ);
-    assert_eq!(sys_port_poll_typed(port, BUF as u64), 16);
-    let e = take16(BUF);
+    assert_eq!(sys_port_poll_typed(port, BUF as u64), EVENT);
+    let e = take_event(BUF);
     assert_eq!(u64::from_le_bytes(e[..8].try_into().unwrap()), 0xAB, "the key");
     assert_eq!(e[8], azos_abi::syscall_nr::PORT_EVENT_IRQ, "an IRQ event");
-    assert_eq!(u32::from_le_bytes(e[12..16].try_into().unwrap()), IRQ, "the IRQ number");
-    assert_eq!(irq_ack_op(irq), 0, "the ACK unmasks");
+    assert_eq!(u64::from_le_bytes(e[16..].try_into().unwrap()), u64::from(IRQ), "the IRQ number");
+    assert_eq!(irq_ack_op(bound), 0, "the ACK unmasks");
 
     let r = resource_of::<Port>(a, port);
     assert_eq!(sys_port_destroy_typed(port), 0);
@@ -629,6 +664,8 @@ fn an_irq_bind_delivers_to_the_port_its_capability_names() {
 ///
 /// **Canary.** Leave `buf[PORT_EVENT_CPU_OFFSET]` unwritten in
 /// `copy_port_event_out`: byte 9 reads 0 for a line routed to CPU 1.
+///
+/// The bind answers the handle to acknowledge with, never the CPU. Mutant `irq-bind-answers-cpu`.
 #[test]
 fn an_irq_event_carries_its_cpu_on_the_wire() {
     let _g = serial();
@@ -639,19 +676,20 @@ fn an_irq_event_carries_its_cpu_on_the_wire() {
     let irq = held::<Irq>(a, CapPerms::READ, IRQ);
     // With `IRQ_THREADED` the explicit CPU is the one the reservation runs on.
     ipc_sched_shim::rt::set_reservation_cpu(1);
-    let cpu = irq_bind_op(irq, port, 0xAB, 1);
+    let bound = handle(irq_bind_op(irq, port, 0xAB, 1));
     ipc_sched_shim::rt::set_reservation_cpu(0);
-    assert_eq!(cpu, 1, "the line is routed to CPU 1");
     azos_ipc::irq_bind::irq_dispatch(IRQ);
-    assert_eq!(sys_port_poll_typed(port, BUF as u64), 16);
-    let e = take16(BUF);
+    assert_eq!(sys_port_poll_typed(port, BUF as u64), EVENT);
+    let e = take_event(BUF);
     assert_eq!(e[azos_abi::syscall_nr::PORT_EVENT_CPU_OFFSET], 1, "byte 9 is the CPU");
-    assert_eq!(u16::from_le_bytes([e[10], e[11]]), 0, "and the code stays 0");
-    assert_eq!(irq_ack_op(irq), 0);
+    assert_eq!(u16::from_le_bytes([e[10], e[11]]), 1, "one interrupt was delivered");
+    assert_eq!(irq_ack_op(bound), 0);
     // An event that is not an interrupt's carries no CPU.
     azos_ipc::port::port_queue_event_ref(resource_of::<Port>(a, port), event(0x77)).unwrap();
-    assert_eq!(sys_port_poll_typed(port, BUF as u64), 16);
-    assert_eq!(take16(BUF)[azos_abi::syscall_nr::PORT_EVENT_CPU_OFFSET], 0);
+    assert_eq!(sys_port_poll_typed(port, BUF as u64), EVENT);
+    assert_eq!(take_event(BUF)[azos_abi::syscall_nr::PORT_EVENT_CPU_OFFSET], 0);
+    assert_eq!(event_at_buf(), (0x77, 3, WIDE_SOURCE), "the source is a whole word");
+    assert_eq!(take_event(BUF)[12..16], [0; 4], "and the reserved bytes are 0");
 }
 
 /// **`PORT_SRC_IRQ` refuses in its documented order.** The op first, then
@@ -662,8 +700,8 @@ fn an_irq_event_carries_its_cpu_on_the_wire() {
 /// caller's binding and only it.
 ///
 /// **Canaries.** Resolve the port with `get_uncontained`: the contained bind
-/// reads the CPU. Ask `NONE` of the line: the one without `READ` binds. Take
-/// the CPU as given: the bind to CPU 9 of 4 reads 9.
+/// reads 0. Ask `NONE` of the line: the one without `READ` binds. Take
+/// the CPU as given: the bind to CPU 9 of 4 reads 0.
 #[test]
 fn an_irq_bind_refuses_in_its_documented_order() {
     use azos_abi::invoke::{op, CLASS_DRIVER, DEVICE_IRQ_CPU_ANY};
@@ -676,8 +714,8 @@ fn an_irq_bind_refuses_in_its_documented_order() {
     let ro_port = held::<Port>(a, CapPerms::READ, r);
     let irq = held::<Irq>(a, CapPerms::READ, IRQ);
     let wo_irq = held::<Irq>(a, CapPerms::WRITE, IRQ);
-    let forged_irq = CapHandle::pack(ty::IRQ, 1, 77).as_raw() as u64;
-    let forged_port = CapHandle::pack(ty::PORT, 1, 78).as_raw() as u64;
+    let forged_irq = CapHandle::pack_checked(ty::IRQ, 1, 77).expect("handle fields fit").to_wire();
+    let forged_port = CapHandle::pack_checked(ty::PORT, 1, 78).expect("handle fields fit").to_wire();
     let any = DEVICE_IRQ_CPU_ANY;
 
     assert_eq!(irq_invoke(irq, op(CapKind::Device, CLASS_DRIVER, 99), 0, 0, 0), errno(Status::Unsupported), "an unknown op");
@@ -686,22 +724,22 @@ fn an_irq_bind_refuses_in_its_documented_order() {
     assert_eq!(irq_bind_op(wo_irq, port, 1, any), errno(Status::CapPerms), "a line without READ");
     assert_eq!(irq_ack_op(wo_irq), errno(Status::CapPerms), "a line without READ, ACK");
     assert_eq!(irq_bind_op(irq, forged_port, 1, any), errno(Status::CapStale), "a forged port");
-    assert_eq!(irq_bind_op(irq, port | 1 << 32, 1, any), errno(Status::Invalid), "a port handle past 32 bits");
+    assert_eq!(irq_bind_op(irq, port | 1 << 32, 1, any), errno(Status::CapStale), "a port handle past 32 bits");
     assert_eq!(irq_bind_op(irq | 1 << 32, port, 1, any), errno(Status::Invalid), "a line handle past 32 bits");
     assert_eq!(irq_bind_op(irq, ro_port, 1, any), errno(Status::CapPerms), "a READ-only port");
     assert_eq!(irq_bind_op(irq, irq, 1, any), errno(Status::Invalid), "a line as the port");
     assert_eq!(irq_bind_op(port, port, 1, any), errno(Status::CapKind), "a port as the line");
     assert_eq!(irq_bind_op(irq, port, 1, 9), errno(Status::Invalid), "a CPU that is not online");
     assert_eq!(irq_bind_op(irq, port, 1, u64::MAX - 1), errno(Status::Invalid));
-    assert_eq!(irq_ack_op(irq), errno(Status::NotFound), "nobody binds the line yet");
+    assert_eq!(irq_ack_op(irq), errno(Status::CapStale), "a seed cannot ACK");
     assert_eq!(azos_ipc::irq_bind::irq_bindings_of(IRQ), 0, "a refused bind stored a binding");
 
     azos_caps::cap::degraded_set(true);
-    assert_eq!(irq_bind_op(irq, port, 1, any), errno(Status::Again), "a bind is contained");
+    assert_eq!(irq_bind_op(irq, port, 1, any), errno(Status::Contained), "a bind is contained");
     azos_caps::cap::degraded_set(false);
     // With `IRQ_THREADED` the explicit CPU is the one the reservation runs on.
     ipc_sched_shim::rt::set_reservation_cpu(2);
-    assert_eq!(irq_bind_op(irq, port, 1, 2), 2, "an explicit CPU is the one it goes to");
+    let bound = handle(irq_bind_op(irq, port, 1, 2));
     ipc_sched_shim::rt::set_reservation_cpu(0);
 
     // A second task holding the line cannot take it from the first.
@@ -713,31 +751,103 @@ fn an_irq_bind_refuses_in_its_documented_order() {
     assert_eq!(azos_ipc::irq_bind::irq_bindings_of(IRQ), 1);
     become_task(a, pt_a);
     azos_caps::cap::degraded_set(true);
-    assert_eq!(irq_ack_op(irq), 0, "an ACK is not contained");
+    assert_eq!(irq_ack_op(bound), 0, "an ACK is not contained");
     azos_caps::cap::degraded_set(false);
     assert_eq!(irq_unbind_op(irq, port), 0, "the remove");
     assert_eq!(azos_ipc::irq_bind::irq_bindings_of(IRQ), 0, "the line is bound no more");
-    assert_eq!(sys_port_poll_typed(port, BUF as u64), 16, "the remove told the port");
-    let e = take16(BUF);
+    assert_eq!(sys_port_poll_typed(port, BUF as u64), EVENT, "the remove told the port");
+    let e = take_event(BUF);
     assert_eq!(e[8], azos_abi::syscall_nr::PORT_EVENT_SOURCE_GONE, "a source-gone event");
     assert_eq!(u16::from_le_bytes([e[10], e[11]]), azos_abi::error::Status::Revoked as u16);
-    assert_eq!(u32::from_le_bytes(e[12..16].try_into().unwrap()), IRQ, "naming the line");
-    assert_eq!(irq_ack_op(irq), errno(Status::NotFound), "and its ACK finds no binding");
+    assert_eq!(u64::from_le_bytes(e[16..].try_into().unwrap()), u64::from(IRQ), "naming the line");
+    assert_eq!(irq_ack_op(bound), errno(Status::CapStale), "and the binding cap is stale");
 }
 
-/// **A message-signalled slot (`MSI_LINE | k`) binds through the same op and
-/// answers the message its device writes.** The register form returns the
-/// address, the data and the vector in `a1..a3`; the slot's vector is
-/// delivered by `irq_msi_dispatch`, as the interrupt handlers do, and arrives
-/// on the port with the slot as its source id; the ACK of an MSI is 0 and
-/// touches no controller. A platform without MSI answers `NoDevice`.
-///
-/// **Canary.** Leave `nrep` at 0 in `port_bind_irq`: the replies read back as the
-/// words the call passed in.
 #[test]
-fn an_msi_slot_binds_and_answers_its_message() {
-    use azos_ipc::irq_bind::{irq_msi_dispatch, set_msi_ops, MsiOps, MSI_LINE};
-    fn alloc() -> Option<u32> { Some(77) }
+fn delegated_binding_acks() {
+    use azos_irq::{fake, IrqChip, CHIP};
+    let _g = serial();
+    let (a, b) = (fresh_tid(), fresh_tid());
+    let _s = Scene::new(&[a, b]);
+    let pt_b = ring3(b, SLOT_B);
+    ring3(a, SLOT_A);
+    let port = handle(sys_port_create_typed());
+    let seed = held::<Irq>(a, CapPerms::READ.union(CapPerms::TRANSFER), IRQ);
+    let any = azos_abi::invoke::DEVICE_IRQ_CPU_ANY;
+    let old = handle(irq_bind_op(seed, port, 1, any));
+    assert_eq!(irq_unbind_op(seed, port), 0);
+    let bound = handle(irq_bind_op(seed, port, 2, any));
+    CHIP.mask(IRQ);
+    azos_ipc::irq_bind::irq_dispatch(IRQ);
+    assert_eq!(irq_ack_op(seed), errno(Status::CapStale));
+    assert_eq!(irq_ack_op(old), errno(Status::CapStale));
+    assert!(fake::is_masked(IRQ));
+
+    // The word is the caller's sealed handle, not the table's own.
+    assert_ne!(azos_ipc::irq_bind::split_resource(resource_of::<Irq>(a, bound)).1, 0);
+    let ack = azos_caps::cap_store::move_cap(a, b, table_handle(a, bound), None).unwrap().user_word(b);
+    become_task(b, pt_b);
+    assert_eq!(irq_ack_op(ack), 0);
+    assert!(!fake::is_masked(IRQ));
+    let _ = fake::take_log();
+    assert_eq!(irq_ack_op(ack), 0);
+    assert!(fake::take_log().is_empty(), "idle ACK wrote the controller");
+    assert_eq!(crate::caps::sys_cap_close(ack), 0);
+    assert_eq!(irq_ack_op(ack), errno(Status::CapStale));
+    assert_eq!(azos_ipc::irq_bind::irq_bindings_of(IRQ), 1);
+}
+
+#[test]
+fn wrap_sweeps_only_binding_caps() {
+    use azos_ipc::irq_bind::{binding_resource, MSI_LINE};
+    let _g = serial();
+    let (a, b) = (fresh_tid(), fresh_tid());
+    let _s = Scene::new(&[a, b]);
+    ring3(a, SLOT_A);
+    ring3(b, SLOT_B);
+    let read = CapPerms::READ;
+    let seed = held::<Irq>(a, read, IRQ);
+    let msi = held::<Irq>(b, read, MSI_LINE | 1);
+    let old = held::<Irq>(a, read, binding_resource(IRQ, 1));
+    let copy = held::<Irq>(b, read, binding_resource(IRQ, 2));
+    let other = held::<Irq>(b, read, binding_resource(IRQ + 1, 1));
+    azos_caps::cap_store::sweep_irq_line(IRQ);
+    for (tid, cap) in [(a, old), (b, copy)] {
+        assert!(azos_caps::cap_store::with_table(tid, |t| t.peek_raw(table_handle(tid, cap)))
+            .flatten().is_none());
+    }
+    assert_eq!(resource_of::<Irq>(a, seed), IRQ);
+    assert_eq!(resource_of::<Irq>(b, msi), MSI_LINE | 1);
+    assert_eq!(resource_of::<Irq>(b, other), binding_resource(IRQ + 1, 1), "another line's capability");
+}
+
+#[test]
+fn full_table_rolls_back_bind() {
+    use azos_irq::{IrqChip, CHIP};
+    let _g = serial();
+    let tid = fresh_tid();
+    let _s = Scene::new(&[tid]);
+    ring3(tid, SLOT_A);
+    let port = handle(sys_port_create_typed());
+    let seed = held::<Irq>(tid, CapPerms::READ, IRQ);
+    azos_caps::cap_store::with_table(tid, |t| {
+        while t.grant::<Irq>(CapPerms::READ, IRQ).is_some() {}
+    }).unwrap();
+    assert_eq!(irq_bind_op(seed, port, 1, azos_abi::invoke::DEVICE_IRQ_CPU_ANY), errno(Status::TableFull));
+    assert_eq!(azos_ipc::irq_bind::irq_bindings_of(IRQ), 0);
+    assert!(!CHIP.owned(IRQ));
+}
+
+/// **A message-signalled slot (`MSI_LINE | k`) does not bind, and nobody is told its message**: with the platform's MSI
+/// up, the bind is `Unsupported`, no reply word is written and no vector is taken. Mutant `irq-msi-slot-binds`.
+#[test]
+fn msi_slot_does_not_bind() {
+    use azos_ipc::irq_bind::{set_msi_ops, MsiOps, MSI_LINE};
+    static TAKEN: AtomicU32 = AtomicU32::new(0);
+    fn alloc() -> Option<u32> {
+        TAKEN.fetch_add(1, Ordering::Relaxed);
+        Some(77)
+    }
     fn free(_: u32) {}
     fn enable(_: u32, _: u32) -> bool { true }
     fn message(id: u32, cpu: u32, _rid: u32) -> Option<(u64, u32)> { Some((0xFEE0_0000 + cpu as u64 * 0x1000, id)) }
@@ -747,10 +857,6 @@ fn an_msi_slot_binds_and_answers_its_message() {
     ring3(a, SLOT_A);
     let port = handle(sys_port_create_typed());
     let slot = held::<Irq>(a, CapPerms::READ, MSI_LINE | 5);
-
-    // No MSI on this platform yet.
-    assert_eq!(irq_bind_op(slot, port, 0x51, azos_abi::invoke::DEVICE_IRQ_CPU_ANY), errno(Status::NoDevice));
-
     set_msi_ops(MsiOps { supported: || true, alloc, free, enable, message });
     ipc_sched_shim::rt::set_reservation_cpu(2);
     let mut out = crate::dispatch::SyscallOut::new();
@@ -760,19 +866,63 @@ fn an_msi_slot_binds_and_answers_its_message() {
         azos_abi::syscall_nr::PORT_SRC_IRQ, slot, 0x51, 2, &mut out,
     );
     ipc_sched_shim::rt::set_reservation_cpu(0);
-    assert_eq!(rc, 2, "the CPU asked for");
-    assert!(out.written);
-    assert_eq!(&out.regs[..3], &[0xFEE0_2000, 77, 77], "address, data, vector");
-
-    assert!(irq_msi_dispatch(77));
-    assert_eq!(sys_port_poll_typed(port, BUF as u64), 16);
-    let e = take16(BUF);
-    assert_eq!(u64::from_le_bytes(e[..8].try_into().unwrap()), 0x51, "the key");
-    assert_eq!(u32::from_le_bytes(e[12..16].try_into().unwrap()), MSI_LINE | 5, "the slot");
-    assert_eq!(irq_ack_op(slot), 0);
-    azos_ipc::irq_bind::irq_unbind_all(&azos_irq::fake::FakeChip::NEW, a);
-    assert!(!irq_msi_dispatch(77), "the vector is still held after the unbind");
     set_msi_ops(MsiOps { supported: || false, alloc: || None, free, enable, message });
+    assert_eq!(rc, errno(Status::Unsupported));
+    assert!(!out.written, "a reply word names the message: {:?}", out.regs);
+    assert_eq!(TAKEN.load(Ordering::Relaxed), 0, "a vector was taken");
+    assert_eq!(azos_ipc::irq_bind::irq_bindings_of(MSI_LINE | 5), 0, "nothing is bound");
+}
+
+/// **A bind that names a reserved source or carries the reserved share flag
+/// is `Invalid`**; a served source is the control.
+///
+/// **Canaries.** `port-object-known-canary`: the object source binds.
+/// `port-bind-share-known-canary`: the share flag passes to the source's own
+/// checks.
+#[test]
+fn reserved_bind_words_are_refused() {
+    use azos_abi::syscall_nr::{PORT_BIND_F_SHARE, PORT_SRC_OBJECT};
+    let _g = serial();
+    let a = fresh_tid();
+    let _s = Scene::new(&[a]);
+    ring3(a, SLOT_A);
+    let port = handle(sys_port_create_typed());
+    let irq = held::<Irq>(a, CapPerms::READ, IRQ);
+    assert_eq!(sys_port_bind_typed(port, PORT_SRC_RING, irq, 1, 0), errno(Status::CapKind), "the control: a served source reads its capability");
+    assert_eq!(sys_port_bind_typed(port, PORT_SRC_OBJECT, irq, 1, 0), errno(Status::Unsupported), "the object source");
+    assert_eq!(sys_port_bind_typed(port, PORT_SRC_RING | PORT_BIND_F_SHARE, irq, 1, 0), errno(Status::Invalid), "the share flag");
+}
+
+/// **A remove refuses the words it does not read**, and takes nothing away: the source and the offset of a keyed
+/// remove, the key and the CPU of a line's.
+///
+/// Mutants: `port-remove-source-ignored`, `port-remove-line-words-ignored`.
+#[test]
+fn remove_refuses_unused_words() {
+    let _g = serial();
+    let a = fresh_tid();
+    let _s = Scene::new(&[a]);
+    ring3(a, SLOT_A);
+    let port = handle(sys_port_create_typed());
+    let remove = |ty: u64, source: u64, offset: u64| sys_port_bind_typed(port, ty | PORT_BIND_F_REMOVE, source, 0x71, offset);
+    assert_eq!(sys_port_bind_typed(port, PORT_SRC_TIMER, u64::MAX, 0x71, 0), 0);
+    for (source, offset) in [(1, 0), (0, 4), (u64::MAX, 0)] {
+        assert_eq!(remove(PORT_SRC_TIMER, source, offset), errno(Status::Invalid), "{source:#x} {offset}");
+    }
+    assert_eq!(remove(PORT_SRC_TIMER, 0, 0), 0, "the binding was still there");
+    if azos_sched::futex_table::SHARED {
+        assert_eq!(remove(PORT_SRC_DOORBELL, 0, 4), errno(Status::Invalid), "an offset is a bind's");
+    }
+
+    let line = held::<Irq>(a, CapPerms::READ, IRQ);
+    let unbind = |key: u64, cpu: u64| {
+        let mut out = crate::dispatch::SyscallOut::new();
+        let opw = azos_abi::invoke::INVOKE_REGS | azos_abi::invoke::PORT_BIND as u64;
+        crate::invoke::sys_invoke(port, opw, azos_abi::syscall_nr::PORT_SRC_IRQ | PORT_BIND_F_REMOVE, line, key, cpu, &mut out)
+    };
+    assert_eq!(unbind(1, 0), errno(Status::Invalid));
+    assert_eq!(unbind(0, 1), errno(Status::Invalid));
+    assert_eq!(unbind(0, 0), errno(Status::NotFound), "read, and nothing is bound");
 }
 
 /// **575 refuses in its documented order.** The port capability first, then
@@ -796,16 +946,16 @@ fn a_typed_bind_refuses_in_its_documented_order() {
     assert_eq!(sys_port_bind_typed(0, PORT_SRC_ENDPOINT, irq, 1, 0), errno(Status::CapStale), "a forged port handle first");
     assert_eq!(sys_port_bind_typed(ro_port, PORT_SRC_RING, irq, 1, 0), errno(Status::CapPerms), "a READ-only port");
     assert_eq!(sys_port_bind_typed(irq, PORT_SRC_RING, irq, 1, 0), errno(Status::CapKind), "an IRQ handle as the port");
-    assert_eq!(sys_port_bind_typed(port, PORT_SRC_STOP + 1, irq, 1, 0), errno(Status::Invalid), "an unknown source type");
-    assert_eq!(sys_port_bind_typed(port, PORT_SRC_CAPS, irq, 1, 0), errno(Status::Invalid), "the revocation notices have no source yet");
-    let me = u64::from(azos_abi::invoke::DOMAIN_SELF.as_raw());
-    assert_eq!(sys_port_bind_typed(port, PORT_SRC_STOP, me, 1, 0), errno(Status::Invalid), "the stop notice is reserved, not a source yet");
+    assert_eq!(sys_port_bind_typed(port, PORT_SRC_STOP + 1, irq, 1, 0), errno(Status::Unsupported), "an unknown source type");
+    assert_eq!(sys_port_bind_typed(port, PORT_SRC_CAPS, irq, 1, 0), errno(Status::Unsupported), "the revocation notices have no source yet");
+    let me = azos_abi::invoke::DOMAIN_SELF.to_wire();
+    assert_eq!(sys_port_bind_typed(port, PORT_SRC_STOP, me, 1, 0), errno(Status::Unsupported), "the stop notice is reserved, not a source yet");
     assert_eq!(sys_port_bind_typed(port, PORT_SRC_RING, irq, 1, 4), errno(Status::Invalid), "an offset is a doorbell's");
     assert_eq!(sys_port_bind_typed(port, u64::MAX, irq, 1, 0), errno(Status::Invalid));
     // A ring and an endpoint take their own capability, a
     // timer none (its source is a deadline). Type 0 was the channel: no source;
     // type 2 was the IRQ line, which binds from its own side.
-    assert_eq!(sys_port_bind_typed(port, 0, irq, 1, 0), errno(Status::Invalid), "source type 0");
+    assert_eq!(sys_port_bind_typed(port, 0, irq, 1, 0), errno(Status::Unsupported), "source type 0");
     let mut typed_sources = vec![PORT_SRC_RING, PORT_SRC_ENDPOINT, PORT_SRC_CALLS];
     if azos_limits::FUTEX_SHARED {
         typed_sources.push(PORT_SRC_DOORBELL);
@@ -821,7 +971,7 @@ fn a_typed_bind_refuses_in_its_documented_order() {
     assert_eq!(sys_port_bind_typed(port, PORT_SRC_TIMER | 0x200, 0, 1, 0), errno(Status::Invalid), "an unknown flag");
 
     azos_caps::cap::degraded_set(true);
-    assert_eq!(sys_port_bind_typed(port, PORT_SRC_TIMER, u64::MAX, 1, 0), errno(Status::Again), "a bind is contained");
+    assert_eq!(sys_port_bind_typed(port, PORT_SRC_TIMER, u64::MAX, 1, 0), errno(Status::Contained), "a bind is contained");
     azos_caps::cap::degraded_set(false);
     assert_eq!(sys_port_bind_typed(port, PORT_SRC_TIMER, u64::MAX, 1, 0), 0);
 }
@@ -844,10 +994,10 @@ fn a_pressure_bind_stores_the_port_on_the_callers_domain() {
     let port = handle(sys_port_create_typed());
     let r = resource_of::<Port>(a, port);
     let irq = held::<Irq>(a, CapPerms::READ, IRQ);
-    let me = u64::from(azos_abi::invoke::DOMAIN_SELF.as_raw());
+    let me = azos_abi::invoke::DOMAIN_SELF.to_wire();
 
     if !azos_limits::MM_RECLAIM_COMPRESS {
-        assert_eq!(sys_port_bind_typed(port, PORT_SRC_PRESSURE, me, 7, 0), errno(Status::Invalid), "no reclaim, no watermarks, no source");
+        assert_eq!(sys_port_bind_typed(port, PORT_SRC_PRESSURE, me, 7, 0), errno(Status::Unsupported), "no reclaim, no watermarks, no source");
         domain::leave(key);
         return;
     }
@@ -881,6 +1031,94 @@ fn a_pressure_bind_stores_the_port_on_the_callers_domain() {
     domain::leave(key);
 }
 
+/// **A pressure source on a `Cap<Domain>` with `READ` makes the caller's Port that Domain's observer,
+/// beside the Port the Domain binds for itself.** One live observer per Domain: another Port is `Busy`,
+/// the same Port may rebind its key, a Port that is gone is replaced, and the remove form takes only the
+/// bound Port and key. A handle without `READ` is `CapPerms`, a Domain that ended `CapStale`.
+///
+/// **Canary.** `observer-takeover-canary`: a second Port takes a live observer's place.
+#[test]
+fn observer_binds_by_domain_cap() {
+    use azos_caps::cap::targets::Domain;
+    use azos_sched::domain;
+    let _g = serial();
+    let (a, b) = (fresh_tid(), fresh_tid());
+    let _s = Scene::new(&[a, b]);
+    let pt_a = ring3(a, SLOT_A);
+    let (ad, bd, vd) = (domain::create().unwrap(), domain::create().unwrap(), domain::create().unwrap());
+    azos_sched::shim_bind_domain(a, ad);
+    azos_sched::shim_bind_domain(b, bd);
+    let port_a = handle(sys_port_create_typed());
+    let r_a = resource_of::<Port>(a, port_a);
+    let read_a = held::<Domain>(a, CapPerms::READ, vd);
+    let write_a = held::<Domain>(a, CapPerms::WRITE, vd);
+    let pt_b = ring3(b, SLOT_B);
+    let port_b = handle(sys_port_create_typed());
+    let r_b = resource_of::<Port>(b, port_b);
+    let read_b = held::<Domain>(b, CapPerms::READ, vd);
+    let remove = PORT_SRC_PRESSURE | PORT_BIND_F_REMOVE;
+    become_task(a, pt_a);
+    let pressure = azos_limits::MM_RECLAIM_COMPRESS || azos_limits::SCHED_PSI;
+    if !pressure || !azos_limits::DOMAIN_CAP {
+        let reason = if pressure { Status::Invalid } else { Status::Unsupported };
+        assert_eq!(sys_port_bind_typed(port_a, PORT_SRC_PRESSURE, read_a, 5, 0), errno(reason));
+        domain::leave(ad);
+        domain::leave(bd);
+        domain::leave(vd);
+        return;
+    }
+    assert_eq!(sys_port_bind_typed(port_a, PORT_SRC_PRESSURE, write_a, 5, 0), errno(Status::CapPerms), "READ is the right");
+    assert_eq!(domain::pressure_observer(vd), None);
+    assert_eq!(sys_port_bind_typed(port_a, PORT_SRC_PRESSURE, read_a, 5, 0), 0);
+    let bound = domain::pressure_observer(vd).expect("observing");
+    assert_eq!((bound.port, bound.key), (r_a, 5));
+    assert_eq!(bound.epoch, azos_ipc::port::port_live_epoch(r_a).unwrap());
+    assert_eq!(domain::pressure_port(vd), None, "the Domain's own Port is another slot");
+
+    become_task(b, pt_b);
+    assert_eq!(sys_port_bind_typed(port_b, PORT_SRC_PRESSURE, read_b, 6, 0), errno(Status::Busy), "one live observer");
+    assert_eq!(domain::pressure_observer(vd).unwrap().port, r_a);
+    assert_eq!(sys_port_bind_typed(port_b, remove, read_b, 5, 0), errno(Status::NotFound), "not b's to take away");
+    become_task(a, pt_a);
+    assert_eq!(sys_port_bind_typed(port_a, PORT_SRC_PRESSURE, read_a, 7, 0), 0, "the same Port rebinds its key");
+    assert_eq!(domain::pressure_observer(vd).unwrap().key, 7);
+    assert_eq!(sys_port_bind_typed(port_a, remove, read_a, 5, 0), errno(Status::NotFound), "the old key");
+    assert_eq!(sys_port_bind_typed(port_a, remove, read_a, 7, 0), 0);
+    assert_eq!(domain::pressure_observer(vd), None);
+
+    assert_eq!(sys_port_bind_typed(port_a, PORT_SRC_PRESSURE, read_a, 5, 0), 0);
+    assert_eq!(sys_port_destroy_typed(port_a), 0);
+    become_task(b, pt_b);
+    assert_eq!(sys_port_bind_typed(port_b, PORT_SRC_PRESSURE, read_b, 6, 0), 0, "a Port that is gone is replaced");
+    assert_eq!(domain::pressure_observer(vd).unwrap().port, r_b);
+
+    assert!(domain::leave(vd));
+    assert_eq!(sys_port_bind_typed(port_b, PORT_SRC_PRESSURE, read_b, 6, 0), errno(Status::CapStale), "the Domain ended");
+    domain::leave(ad);
+    domain::leave(bd);
+}
+
+/// **The observer slot starts empty in a Domain that takes a freed slot.** A Domain that ended with an
+/// observer bound does not leave it to the one that takes its place.
+///
+/// **Mutation.** Drop the observer's reset where a Domain takes a slot: the new Domain reads the old binding.
+#[test]
+fn observer_does_not_outlive_domain() {
+    use azos_sched::domain;
+    let _g = serial();
+    let vd = domain::create().unwrap();
+    assert!(domain::set_pressure_observer(vd, domain::PressureBind { port: 3, epoch: 1, key: 9 }, None).is_ok());
+    assert_eq!(domain::set_pressure_observer(vd, domain::PressureBind { port: 4, epoch: 1, key: 9 }, None), Err(true), "stale view");
+    assert!(domain::clear_pressure_observer(vd, |b| b.port == 3));
+    assert_eq!(domain::pressure_observer(vd), None);
+    assert!(domain::set_pressure_observer(vd, domain::PressureBind { port: 3, epoch: 1, key: 9 }, None).is_ok());
+    assert!(domain::leave(vd));
+    assert_eq!(domain::pressure_observer(vd), None, "a key that names no Domain");
+    let next = domain::create().unwrap();
+    assert_eq!(domain::pressure_observer(next), None);
+    domain::leave(next);
+}
+
 /// **A child Domain's end is a port source (`PORT_SRC_DOMAIN`):** the bind takes
 /// a `Cap<Domain>` with `READ` to a live Domain, reports one `SOURCE_GONE`
 /// (`PeerDied`, the exit code as `source_id`) when its last member ends and
@@ -907,7 +1145,7 @@ fn a_domain_bind_reports_the_domains_end_once_and_follows_its_handle() {
     let dom = held::<DomainCap>(a, CapPerms::READ, cd);
     let bind = |h: u64, key: u64| sys_port_bind_typed(port, PORT_SRC_DOMAIN, h, key, 0);
     if !azos_limits::DOMAIN_DEATH_NOTICE {
-        assert_eq!(bind(dom, 1), errno(Status::Invalid), "no death notice in this build");
+        assert_eq!(bind(dom, 1), errno(Status::Unsupported), "no death notice in this build");
         domain::leave(cd);
         return;
     }
@@ -949,6 +1187,33 @@ fn a_domain_bind_reports_the_domains_end_once_and_follows_its_handle() {
     assert_eq!(port_poll_ref(r), Err(azos_ipc::port::PortCapError::Empty), "a removed binding is silent");
 }
 
+/// **Watching a Domain end is a wait on it:** the bind takes a capability whose
+/// mask lists `WAIT` and refuses one that lists only another class, so a mask
+/// that takes the wait away takes the port with it.
+#[test]
+fn domain_bind_needs_wait_class() {
+    use azos_caps::cap::targets::Domain as DomainCap;
+    use azos_sched::domain;
+    let _g = serial();
+    if !azos_limits::DOMAIN_DEATH_NOTICE {
+        return;
+    }
+    let a = fresh_tid();
+    let _s = Scene::new(&[a]);
+    ring3(a, SLOT_A);
+    let port = handle(sys_port_create_typed());
+    let cd = domain::create().unwrap();
+    let dom = held::<DomainCap>(a, CapPerms::READ, cd);
+    let bind = |class: u8| sys_port_bind_typed(port, PORT_SRC_DOMAIN, only(a, dom, class), 0xE3, 0);
+    for class in [CLASS_READ, CLASS_WRITE, CLASS_CTL] {
+        assert_eq!(bind(class), errno(Status::CapPerms), "class {class}");
+    }
+    assert_eq!(bind(CLASS_WAIT), 0);
+    assert_eq!(sys_port_bind_typed(port, PORT_SRC_DOMAIN | PORT_BIND_F_REMOVE, 0, 0xE3, 0), 0);
+    domain::end_member(cd, true, 1);
+    domain::leave(cd);
+}
+
 // ═════════════════════════════════════════════════════════════════════════
 // 577
 // ═════════════════════════════════════════════════════════════════════════
@@ -969,14 +1234,14 @@ fn a_typed_wait_returns_an_event_queued_before_or_while_it_blocks() {
     let r = resource_of::<Port>(a, port);
 
     assert_eq!(azos_ipc::port::port_queue_event_ref(r, event(0x11)), Ok(()));
-    assert_eq!(sys_port_wait(port, BUF as u64, u64::MAX), 16);
+    assert_eq!(sys_port_wait(port, BUF as u64, u64::MAX), EVENT);
     assert_eq!(key_at_buf(), 0x11);
     assert!(azos_sched::shim_take_blocks().is_empty(), "a queued event needs no block");
 
     azos_sched::shim_set_block_hook(Some(Box::new(move |_| {
         let _ = azos_ipc::port::port_queue_event_ref(r, event(0x22));
     })));
-    assert_eq!(sys_port_wait(port, BUF as u64, u64::MAX), 16);
+    assert_eq!(sys_port_wait(port, BUF as u64, u64::MAX), EVENT);
     assert_eq!(key_at_buf(), 0x22);
     assert_eq!(azos_sched::shim_take_blocks(), vec![WaitReason::Port(r)]);
     assert_ne!(r, PORT.idx(r), "precondition: the reference is not the bare index");
@@ -1028,41 +1293,34 @@ fn a_typed_wait_checks_capability_and_out_pointer_before_it_dequeues() {
 
     assert_eq!(azos_ipc::port::port_queue_event_ref(r, event(0x33)), Ok(()));
     assert_eq!(sys_port_wait(port, UNMAPPED, u64::MAX), errno(Status::Fault));
-    assert_eq!(sys_port_poll_typed(port, BUF as u64), 16, "the refused wait left the event queued");
+    assert_eq!(sys_port_poll_typed(port, BUF as u64), EVENT, "the refused wait left the event queued");
     assert_eq!(key_at_buf(), 0x33);
 
     azos_caps::cap::degraded_set(true);
     assert_eq!(azos_ipc::port::port_queue_event_ref(r, event(0x44)), Ok(()));
-    assert_eq!(sys_port_wait(port, BUF as u64, u64::MAX), 16, "a wait while contained");
+    assert_eq!(sys_port_wait(port, BUF as u64, u64::MAX), EVENT, "a wait while contained");
     assert_eq!(key_at_buf(), 0x44);
     azos_caps::cap::degraded_set(false);
 
     assert_eq!(azos_ipc::port::port_queue_event_ref(r, event(0x55)), Ok(()));
     azos_sched::set_current_user_pt(0);
-    let mut out = [0u8; 16];
-    assert_eq!(sys_port_wait(port, out.as_mut_ptr() as u64, u64::MAX), 16, "a kernel caller");
+    let mut out = [0u8; 24];
+    assert_eq!(sys_port_wait(port, out.as_mut_ptr() as u64, u64::MAX), EVENT, "a kernel caller");
     assert_eq!(u64::from_le_bytes(out[..8].try_into().unwrap()), 0x55);
     become_task(a, pt);
-}
-
-/// The protect hook the kernel registers (`kernel/src/boot/ipc/mod.rs`), over the
-/// real `vmm` this crate runs on the host.
-fn host_protect(root: usize, va: usize, pages: usize, write: bool) -> usize {
-    let end = va + pages * azos_arch::mmu::PAGE_SIZE;
-    azos_mm::vmm::set_user_range_write(root, va, end, write)
 }
 
 // ═════════════════════════════════════════════════════════════════════════
 // 575 sources and 604 (PORTWAIT)
 // ═════════════════════════════════════════════════════════════════════════
 
-/// The 16-byte event at `BUF`: `(key, source type, source id)`.
-fn event_at_buf() -> (u64, u8, u32) {
-    let e = take16(BUF);
+/// The event at `BUF`: `(key, source type, source id)`.
+fn event_at_buf() -> (u64, u8, u64) {
+    let e = take_event(BUF);
     (
         u64::from_le_bytes(e[..8].try_into().unwrap()),
         e[8],
-        u32::from_le_bytes(e[12..16].try_into().unwrap()),
+        u64::from_le_bytes(e[16..].try_into().unwrap()),
     )
 }
 
@@ -1107,14 +1365,14 @@ fn the_deadline_wait_blocks_until_the_earlier_of_its_deadline_and_a_timer() {
     assert_eq!(azos_sched::shim_take_blocks(), vec![WaitReason::Timer(ticks(3_000_000))]);
 
     assert_eq!(sys_port_bind_typed(port, PORT_SRC_TIMER, 4_000_000, 0x7, 0), 0, "a timer at 4 ms");
-    assert_eq!(sys_port_wait(port, BUF as u64, 9_000_000), 16);
+    assert_eq!(sys_port_wait(port, BUF as u64, 9_000_000), EVENT);
     assert_eq!(event_at_buf(), (0x7, 4, 0));
     assert_eq!(azos_sched::shim_take_blocks(), vec![WaitReason::Timer(ticks(4_000_000))], "woke at the timer");
 
     azos_sched::shim_set_block_hook(Some(Box::new(move |_| {
         let _ = azos_ipc::port::port_queue_event_ref(r, event(0x99));
     })));
-    assert_eq!(sys_port_wait(port, BUF as u64, u64::MAX), 16);
+    assert_eq!(sys_port_wait(port, BUF as u64, u64::MAX), EVENT);
     assert_eq!(key_at_buf(), 0x99);
     assert_eq!(azos_sched::shim_take_blocks(), vec![WaitReason::Port(r)], "no deadline: Port");
 
@@ -1143,7 +1401,7 @@ fn a_typed_wait_wakes_for_an_armed_timer() {
         WaitReason::Timer(t) => azos_drv_irqchip::clint::set_time(t),
         other => panic!("577 with an armed timer blocked on {other:?}, which no timer ends"),
     })));
-    assert_eq!(sys_port_wait(port, BUF as u64, u64::MAX), 16);
+    assert_eq!(sys_port_wait(port, BUF as u64, u64::MAX), EVENT);
     assert_eq!(event_at_buf(), (0x42, 4, 0));
     assert_eq!(azos_sched::shim_take_blocks(), vec![WaitReason::Timer(ticks(2_000_000))]);
 }
@@ -1154,7 +1412,7 @@ fn a_typed_wait_wakes_for_an_armed_timer() {
 
 /// The event code at `BUF` (bytes 10..12).
 fn code_at_buf() -> u16 {
-    let e = take16(BUF);
+    let e = take_event(BUF);
     let c = azos_abi::syscall_nr::PORT_EVENT_CODE_OFFSET;
     u16::from_le_bytes([e[c], e[c + 1]])
 }
@@ -1197,14 +1455,14 @@ fn an_endpoint_bound_to_a_port_reports_no_senders_and_its_destruction() {
 
     azos_caps::cap_store::revoke(b, send);
     become_task(a, pt_a);
-    assert_eq!(sys_port_poll_typed(port, BUF as u64), 16, "the last sender went");
-    assert_eq!(event_at_buf(), (0xE1, 5, ep as u32));
+    assert_eq!(sys_port_poll_typed(port, BUF as u64), EVENT, "the last sender went");
+    assert_eq!(event_at_buf(), (0xE1, 5, ep));
     assert_eq!(code_at_buf(), Status::NoSenders as u16);
     assert_eq!(sys_port_poll_typed(port, BUF as u64), errno(Status::Again), "once");
 
     assert_eq!(azos_ipc::endpoint::destroy_ref_as(r, a), Ok(()));
-    assert_eq!(sys_port_poll_typed(port, BUF as u64), 16, "the endpoint went");
-    assert_eq!(event_at_buf(), (0xE1, 6, ep as u32));
+    assert_eq!(sys_port_poll_typed(port, BUF as u64), EVENT, "the endpoint went");
+    assert_eq!(event_at_buf(), (0xE1, 6, ep));
     assert_eq!(code_at_buf(), Status::Revoked as u16);
     assert_eq!(sys_port_poll_typed(port, BUF as u64), errno(Status::Again), "a gone source reports once");
 
@@ -1235,7 +1493,7 @@ fn the_creation_word_has_fields_and_refuses_the_reserved_ones() {
         1 | (SHM_KIND_CONTIG << SHM_CREATE_KIND_SHIFT),
         1 | (SHM_KIND_CONTIG << SHM_CREATE_KIND_SHIFT) | (SHM_ATTR_NO_KERNEL_MAP << SHM_CREATE_ATTR_SHIFT),
     ] {
-        let h = handle(sys_shm_create_typed(1, ok));
+        let h = handle(sys_shm_create_typed(1, ok, 0));
         assert_eq!(sys_shm_release_typed(h), 0, "word {ok:#x}");
     }
     for bad in [
@@ -1243,15 +1501,18 @@ fn the_creation_word_has_fields_and_refuses_the_reserved_ones() {
         1 | (1 << SHM_CREATE_KIND_SHIFT),
         1 | (SHM_KIND_CONTIG << SHM_CREATE_KIND_SHIFT) | (SHM_ATTR_SWAPPABLE << SHM_CREATE_ATTR_SHIFT),
         1 | (SHM_KIND_CONTIG << SHM_CREATE_KIND_SHIFT) | (SHM_ATTR_VOLATILE << SHM_CREATE_ATTR_SHIFT),
-        1 | (SHM_KIND_CONTIG << SHM_CREATE_KIND_SHIFT) | SHM_CREATE_CLONE | (1u64 << SHM_CREATE_SRC_SHIFT),
+        1 | (SHM_KIND_CONTIG << SHM_CREATE_KIND_SHIFT) | SHM_CREATE_CLONE,
         1 | (3 << SHM_CREATE_KIND_SHIFT),
         1 | (8 << SHM_CREATE_ATTR_SHIFT),
-        1 | (5u64 << SHM_CREATE_SRC_SHIFT),
         1 | SHM_CREATE_CLONE,
         1 | (1 << 30),
+        1 | (1 << 32),
     ] {
-        assert_eq!(sys_shm_create_typed(1, bad), einval, "word {bad:#x}");
+        assert_eq!(sys_shm_create_typed(1, bad, 0), einval, "word {bad:#x}");
     }
+    assert_eq!(sys_shm_create_typed(1, 1, 5), einval, "a source without the clone bit");
+    let contig = 1 | (SHM_KIND_CONTIG << SHM_CREATE_KIND_SHIFT) | SHM_CREATE_CLONE;
+    assert_eq!(sys_shm_create_typed(1, contig, 1), einval, "a clone of the contiguous kind");
     // Nothing was left behind by the refusals.
     assert_eq!(azos_ipc::memobj::memobj_info(0), None);
 }
@@ -1266,16 +1527,17 @@ fn a_clone_through_533_shares_frames_until_it_is_mapped_for_write() {
     let a = fresh_tid();
     let _s = Scene::new(&[a]);
     let _pt = ring3(a, SLOT_A);
-    let src = handle(sys_shm_create_typed(2, 1));
+    let src = handle(sys_shm_create_typed(2, 1, 0));
     let rs = resource_of::<Shm>(a, src);
     let p0 = azos_ipc::memobj::memobj_page_phys_ref(rs, 0).unwrap().unwrap();
     unsafe { *(p0 as *mut u8) = 0x42 };
 
-    let word = 1 | SHM_CREATE_CLONE | (src << SHM_CREATE_SRC_SHIFT);
-    assert_eq!(sys_shm_create_typed(3, word), errno(Status::Invalid), "a size that is not the source's");
-    assert_eq!(sys_shm_create_typed(0, 1 | SHM_CREATE_CLONE | (0x7fff_ffffu64 << SHM_CREATE_SRC_SHIFT)),
+    let word = 1 | SHM_CREATE_CLONE;
+    assert_eq!(sys_shm_create_typed(3, word, src), errno(Status::Invalid), "a size that is not the source's");
+    assert_eq!(sys_shm_create_typed(0, 1 | SHM_CREATE_CLONE, 0x7fff_ffffu64),
         errno(Status::CapStale), "a source nobody holds");
-    let clone = handle(sys_shm_create_typed(0, word));
+    assert_eq!(sys_shm_create_typed(0, word, src | 1 << 40), errno(Status::CapStale), "the source is the whole word");
+    let clone = handle(sys_shm_create_typed(0, word, src));
     let rc = resource_of::<Shm>(a, clone);
     assert_ne!(rc, rs);
     assert_eq!(azos_ipc::memobj::memobj_page_phys_ref(rc, 0), Ok(Some(p0)), "frames are shared");
@@ -1306,13 +1568,12 @@ fn the_protect_form_of_574_stays_within_what_the_map_was_allowed() {
     let _s = Scene::new(&[a, b]);
     let pt_a = ring3(a, SLOT_A);
     let pt_b = ring3(b, SLOT_B);
-    azos_ipc::memobj::set_protect_hook(host_protect);
     let page = azos_arch::PAGE_SIZE;
     let ro_op = SHM_MAP_OP_PROTECT;
     let rw_op = SHM_MAP_OP_PROTECT | SHM_MAP_PROT_WRITE;
 
     become_task(a, pt_a);
-    let cap = handle(sys_shm_create_typed(2, 1));
+    let cap = handle(sys_shm_create_typed(2, 1, 0));
     assert_eq!(sys_shm_map_typed(cap, ro_op), errno(Status::BadHandle), "no mapping yet");
     let va = sys_shm_map_typed(cap, 0);
     assert!(va > 0, "map: {va}");
@@ -1340,8 +1601,7 @@ fn the_protect_form_of_574_stays_within_what_the_map_was_allowed() {
     // and allowed again once the other sharer has gone.
     become_task(a, pt_a);
     assert_eq!(sys_shm_map_typed(cap, ro_op), 0);
-    let clone = handle(sys_shm_create_typed(0, 1 | azos_abi::syscall_nr::SHM_CREATE_CLONE
-        | (cap << azos_abi::syscall_nr::SHM_CREATE_SRC_SHIFT)));
+    let clone = handle(sys_shm_create_typed(0, 1 | azos_abi::syscall_nr::SHM_CREATE_CLONE, cap));
     assert_eq!(sys_shm_map_typed(cap, rw_op), errno(Status::Busy), "the frames are shared with the clone");
     assert_eq!(sys_shm_release_typed(clone), 0);
     assert_eq!(sys_shm_map_typed(cap, rw_op), 0, "the clone is gone: the frames are the object's again");
@@ -1395,9 +1655,8 @@ fn a_fork_childs_inherited_record_and_leaves_agree_with_the_parent_at_the_bookin
     let _s = Scene::new(&[a, b]);
     let pt_a = ring3(a, SLOT_A);
     let pt_b = ring3(b, SLOT_B);
-    mo::set_protect_hook(host_protect);
     become_task(a, pt_a);
-    let cap = handle(sys_shm_create_typed(1, 1));
+    let cap = handle(sys_shm_create_typed(1, 1, 0));
     let va = sys_shm_map_typed(cap, 0);
     assert!(va > 0, "map: {va}");
     let (uva, r) = (va as usize, resource_of::<Shm>(a, cap));
@@ -1463,12 +1722,12 @@ fn a_moved_capability_takes_the_senders_mapping_with_it() {
     let _u = Unhook;
 
     become_task(a, pt_a);
-    let cap = handle(sys_shm_create_typed(1, 1));
+    let cap = handle(sys_shm_create_typed(1, 1, 0));
     let va = sys_shm_map_typed(cap, 0) as usize;
     assert!(translate_user(pt_a, va, false).is_some(), "mapped");
     let r = resource_of::<Shm>(a, cap);
-    let x = azos_caps::cap_store::CapXfer::new(CapHandle::from_raw(cap as u32), false);
-    let mut out = [CapHandle::from_raw(0); 1];
+    let x = azos_caps::cap_store::CapXfer::new(table_handle(a, cap as u64), false);
+    let mut out = [azos_abi::cap::CAP_NULL; 1];
     azos_caps::cap_store::move_caps(a, b, &[x], false, &mut out).expect("MOVE");
     assert!(translate_user(pt_a, va, false).is_none(), "MOVE left the sender's mapping");
     assert_eq!(azos_ipc::memobj::memobj_owner(azos_caps::cap::objref::SHM.idx(r)), Some(azos_caps::cap_store::domain_key_of(b)), "the receiver's Domain owns it");
@@ -1517,20 +1776,20 @@ fn every_record_of_a_moved_mapping_is_dropped_by_the_senders_next_look() {
     assert!(moves >= 8, "fewer MOVEs than the old table had rows");
     let mut caps = Vec::new();
     for k in 0..moves {
-        let cap = handle(sys_shm_create_typed(1, 1));
+        let cap = handle(sys_shm_create_typed(1, 1, 0));
         let va = sys_shm_map_typed(cap, 0);
         assert!(va > 0, "map {k} returned {va}");
         caps.push(cap);
     }
     for cap in caps {
-        let x = azos_caps::cap_store::CapXfer::new(CapHandle::from_raw(cap as u32), false);
-        let mut out = [CapHandle::from_raw(0); 1];
+        let x = azos_caps::cap_store::CapXfer::new(table_handle(a, cap as u64), false);
+        let mut out = [azos_abi::cap::CAP_NULL; 1];
         azos_caps::cap_store::move_caps(a, b, &[x], false, &mut out).expect("MOVE");
     }
     assert_eq!(azos_mm::pager::shim_mappings(space), moves, "every record is stale");
     crate::ipc_handlers::reap_stale_mappings();
     assert_eq!(azos_mm::pager::shim_mappings(space), 0, "the next look dropped them all");
-    let again = sys_shm_create_typed(1, 1);
+    let again = sys_shm_create_typed(1, 1, 0);
     let va = sys_shm_map_typed(handle(again), 0);
     assert!(va > 0, "and the space maps again: {va}");
 }
@@ -1559,7 +1818,7 @@ fn a_share_survives_the_sharers_close_and_dies_with_an_explicit_revoke() {
         azos_mm::vmm::unmap_user_range_keep(root, va, end);
     }
     azos_ipc::memobj::set_unmap_hook(unmap);
-    azos_caps::cap_store::set_swept_hook(azos_ipc::memobj::memobj_warrant_swept);
+    azos_caps::cap_store::set_swept_hook(azos_ipc::memobj::memobj_warrant_swept_keeping);
     struct Unhook;
     impl Drop for Unhook {
         fn drop(&mut self) {
@@ -1569,15 +1828,15 @@ fn a_share_survives_the_sharers_close_and_dies_with_an_explicit_revoke() {
     }
     let _u = Unhook;
     let share = |cap: u64| -> u64 {
-        let x = azos_caps::cap_store::CapXfer::new(CapHandle::from_raw(cap as u32), true);
-        let mut out = [CapHandle::from_raw(0); 1];
+        let x = azos_caps::cap_store::CapXfer::new(table_handle(a, cap as u64), true);
+        let mut out = [azos_abi::cap::CAP_NULL; 1];
         azos_caps::cap_store::move_caps(a, b, &[x], true, &mut out).expect("DUP share");
-        out[0].0 as u64
+        out[0].user_word(b)
     };
 
     // 1. A closes: B keeps the object, its mapping and its capability.
     become_task(a, pt_a);
-    let cap = handle(sys_shm_create_typed(1, 1));
+    let cap = handle(sys_shm_create_typed(1, 1, 0));
     let shared = share(cap);
     become_task(b, pt_b);
     let bva = sys_shm_map_typed(shared, 0) as usize;
@@ -1586,21 +1845,31 @@ fn a_share_survives_the_sharers_close_and_dies_with_an_explicit_revoke() {
     assert_eq!(sys_shm_release_typed(cap), 0, "A closes its capability (SYS_CAP_CLOSE's shm arm)");
     become_task(b, pt_b);
     assert!(translate_user(pt_b, bva, false).is_some(), "B's mapping survived A's close");
-    assert!(azos_caps::cap_store::get(b, azos_caps::cap::Cap::<Shm>::from_raw(CapHandle::from_raw(shared as u32)),
+    assert!(azos_caps::cap_store::get(b, azos_caps::cap::Cap::<Shm>::from_raw(table_handle(b, shared as u64)),
         CapPerms::READ).is_ok(), "and B's capability resolves");
 
     // 2. A revokes what it derived: B loses the object and its mapping.
     become_task(a, pt_a);
-    let cap = handle(sys_shm_create_typed(1, 1));
+    let cap = handle(sys_shm_create_typed(1, 1, 0));
     let shared = share(cap);
     become_task(b, pt_b);
     let bva = sys_shm_map_typed(shared, 0) as usize;
     assert!(translate_user(pt_b, bva, false).is_some());
     become_task(a, pt_a);
-    assert!(azos_caps::cap_store::revoke_derived(a, CapHandle::from_raw(cap as u32)).is_ok(), "A revokes what it derived (SYS_CAP_REVOKE)");
+    assert!(azos_caps::cap_store::revoke_derived(a, table_handle(a, cap as u64)).is_ok(), "A revokes what it derived (SYS_CAP_REVOKE)");
     become_task(b, pt_b);
     assert!(translate_user(pt_b, bva, false).is_none(), "B's mapping went with the revoked share");
     assert_eq!(sys_shm_map_typed(shared, 0), errno(Status::CapStale), "and its capability is stale");
+}
+
+mod loans {
+    use super::*;
+    include!("loans.rs");
+}
+
+mod mo_create_refusals {
+    use super::*;
+    include!("mo_create_refusals.rs");
 }
 
 // ═════════════════════════════════════════════════════════════════════════
@@ -1663,7 +1932,7 @@ fn an_op_mask_gates_each_port_op_by_its_class() {
     for h in [rd, ctl, wr] {
         assert_eq!(sys_port_wait(h, BUF as u64, u64::MAX), denied);
     }
-    assert_eq!(sys_port_wait(wait, BUF as u64, u64::MAX), 16);
+    assert_eq!(sys_port_wait(wait, BUF as u64, u64::MAX), EVENT);
     assert_eq!(key_at_buf(), 0x61, "the refused waits left the event queued");
     // PORT_DESTROY: CTL.
     for h in [rd, wait, wr] {
@@ -1689,7 +1958,7 @@ fn an_op_mask_gates_the_memory_object_ops_by_their_class() {
     let a = fresh_tid();
     let _s = Scene::new(&[a]);
     let pt = ring3(a, SLOT_A);
-    let rw = handle(sys_shm_create_typed(1, 1));
+    let rw = handle(sys_shm_create_typed(1, 1, 0));
     let (ctl, rd, wr) = (only(a, rw, CLASS_CTL), only(a, rw, CLASS_READ), only(a, rw, CLASS_WRITE));
     let denied = errno(Status::CapPerms);
 
@@ -1741,23 +2010,23 @@ fn an_op_mask_gates_the_irq_ops_and_the_port_they_report_to() {
     let denied = errno(Status::CapPerms);
     let any = azos_abi::invoke::DEVICE_IRQ_CPU_ANY;
 
-    // The ACK of a line nobody binds is NotFound: the op ran.
+    // The class is checked before the binding generation.
     assert_eq!(irq_ack_op(rd), denied);
-    assert_eq!(irq_ack_op(drv), errno(Status::NotFound));
+    assert_eq!(irq_ack_op(drv), errno(Status::CapStale));
     // The bind: the port's mask first, then the line's.
     assert_eq!(irq_bind_op(rd, port_ctl, 1, any), denied, "the line's mask excludes DRIVER");
     assert_eq!(irq_bind_op(drv, port_rd, 1, any), denied, "the port's mask excludes CTL");
-    assert_eq!(irq_bind_op(drv, port_ctl, 0xCD, any), 0);
+    let bound = handle(irq_bind_op(drv, port_ctl, 0xCD, any));
     azos_ipc::irq_bind::irq_dispatch(IRQ);
-    assert_eq!(sys_port_poll_typed(port, BUF as u64), 16, "the bind delivers");
+    assert_eq!(sys_port_poll_typed(port, BUF as u64), EVENT, "the bind delivers");
     assert_eq!(key_at_buf(), 0xCD);
-    assert_eq!(irq_ack_op(drv), 0);
+    assert_eq!(irq_ack_op(bound), 0);
     assert_eq!(irq_ack_op(rd), denied);
 }
 
 // ── A map or an unmap under way, against what decides by the recorded mappings ──
 //
-// `shim_after_shm_map` and `shim_at_mm_lock` run what another hart would at the
+// `shim_after_shm_map` and `__set_unmap_begun` run what another hart would at the
 // instant the leaves exist and the object's record does not say so.
 
 fn phys_of(r: u32) -> usize {
@@ -1774,7 +2043,7 @@ fn a_clone_inside_a_write_map_does_not_share_the_frames() {
     let a = fresh_tid();
     let _s = Scene::new(&[a]);
     let pt = ring3(a, SLOT_A);
-    let src = handle(sys_shm_create_typed(1, 1));
+    let src = handle(sys_shm_create_typed(1, 1, 0));
     let rs = resource_of::<Shm>(a, src);
     unsafe { *(phys_of(rs) as *mut u8) = 0x11 };
 
@@ -1804,7 +2073,7 @@ fn a_cow_break_inside_a_map_does_not_move_the_frames_under_it() {
     let a = fresh_tid();
     let _s = Scene::new(&[a]);
     let pt = ring3(a, SLOT_A);
-    let ro = handle(sys_shm_create_typed(1, 0));
+    let ro = handle(sys_shm_create_typed(1, 0, 0));
     let rs = resource_of::<Shm>(a, ro);
     let rc = azos_ipc::memobj::memobj_clone(a, rs, a, azos_ipc::memobj::MemPerms::ReadOnly).expect("clone");
     assert_ne!(azos_ipc::memobj::memobj_describe_ref(rs).unwrap().cow_shared, 0, "precondition: shared");
@@ -1819,33 +2088,6 @@ fn a_cow_break_inside_a_map_does_not_move_the_frames_under_it() {
     let _ = rc;
 }
 
-/// **A clone taken while a write mapping is being torn down copies.** The record
-/// goes first and the leaves after; until they are gone another thread of the
-/// process can still write through them.
-#[test]
-fn a_clone_inside_an_unmap_does_not_share_the_frames() {
-    use std::sync::Arc;
-    let _g = serial();
-    let a = fresh_tid();
-    let _s = Scene::new(&[a]);
-    let _pt = ring3(a, SLOT_A);
-    let src = handle(sys_shm_create_typed(1, 1));
-    let rs = resource_of::<Shm>(a, src);
-    assert!(sys_shm_map_typed(src, 0) > 0);
-    let frame = phys_of(rs);
-
-    let cloned = Arc::new(AtomicU32::new(0));
-    let c = cloned.clone();
-    azos_sched::shim_at_mm_lock(Box::new(move || {
-        let r = azos_ipc::memobj::memobj_clone(a, rs, a, azos_ipc::memobj::MemPerms::ReadWrite).expect("clone");
-        c.store(r, Ordering::SeqCst);
-    }));
-    assert_eq!(sys_shm_release_typed(src), 0);
-    let rc = cloned.load(Ordering::SeqCst);
-    assert_ne!(rc, 0, "the clone ran");
-    assert_ne!(phys_of(rc), frame, "the clone shared a frame with writable leaves on it");
-}
-
 /// **A holder that loses its references under a map keeps the frames until the
 /// leaves are gone.** A MOVE takes the sender's references while its map is
 /// installing leaves the record does not name: the map finds no booking, removes
@@ -1858,7 +2100,7 @@ fn a_move_inside_a_map_leaves_no_leaf_and_frees_no_frame_under_it() {
     let pt_b = ring3(b, SLOT_B);
     let pt = ring3(a, SLOT_A);
     let _ = pt_b;
-    let src = handle(sys_shm_create_typed(1, 1));
+    let src = handle(sys_shm_create_typed(1, 1, 0));
     let rs = resource_of::<Shm>(a, src);
 
     azos_sched::shim_after_shm_map(Box::new(move || {
@@ -1879,7 +2121,7 @@ fn a_map_or_a_release_inside_a_map_is_refused() {
     let a = fresh_tid();
     let _s = Scene::new(&[a]);
     let _pt = ring3(a, SLOT_A);
-    let src = handle(sys_shm_create_typed(1, 1));
+    let src = handle(sys_shm_create_typed(1, 1, 0));
     let rs = resource_of::<Shm>(a, src);
     azos_sched::shim_after_shm_map(Box::new(move || {
         assert_eq!(sys_shm_map_typed(src, 0), errno(Status::Busy), "the second map");
@@ -1903,7 +2145,7 @@ fn a_doorbell_offset_outside_its_region_is_refused() {
     let _s = Scene::new(&[a]);
     ring3(a, SLOT_A);
     let port = handle(sys_port_create_typed());
-    let shm = handle(sys_shm_create_typed(1, 1));
+    let shm = handle(sys_shm_create_typed(1, 1, 0));
     let bytes = azos_arch::mmu::PAGE_SIZE as u64;
     for (off, why) in [(2, "misaligned"), (bytes, "past the end"), (bytes - 2, "straddling the end"), (u64::MAX & !3, "an end that overflows")] {
         assert_eq!(sys_port_bind_typed(port, PORT_SRC_DOORBELL, shm, 1, off), errno(Status::Invalid), "{why}");
@@ -1951,7 +2193,7 @@ fn a_space_maps_as_many_objects_as_it_has_records_and_ends_without_freeing_them(
     let objs = (azos_mm::pager::MAPPINGS_PER_SPACE - 1).min(azos_ipc::memobj::MAX_MEMOBJS_PER_DOMAIN);
     let mut vas = Vec::new();
     for k in 0..objs {
-        let h = handle(sys_shm_create_typed(1, 1));
+        let h = handle(sys_shm_create_typed(1, 1, 0));
         let va = sys_shm_map_typed(h, 0);
         assert!(va > 0, "object {k} of {objs}: map returned {va}");
         vas.push(va as usize);
@@ -2052,18 +2294,18 @@ fn a_moved_mappings_address_comes_back_to_its_sender() {
     let _pt_b = ring3(b, SLOT_B);
     let _hooks = MoveHooks::install();
     become_task(a, pt_a);
-    let pages = azos_ipc::memobj::MAX_MEMOBJ_PAGES;
+    let pages = azos_ipc::memobj::MEMOBJ_RUN_PAGES;
     let mut first = 0;
     for cycle in 0..12 {
-        let cap = handle(sys_shm_create_typed(pages as u64, 1));
+        let cap = handle(sys_shm_create_typed(pages as u64, 1, 0));
         let va = sys_shm_map_typed(cap, 0);
         assert!(va > 0, "cycle {cycle}: map returned {va}");
         if cycle == 0 {
             first = va;
         }
         assert_eq!(va, first, "cycle {cycle}: the moved mapping's address did not come back");
-        let x = azos_caps::cap_store::CapXfer::new(CapHandle::from_raw(cap as u32), false);
-        let mut out = [CapHandle::from_raw(0); 1];
+        let x = azos_caps::cap_store::CapXfer::new(table_handle(a, cap as u64), false);
+        let mut out = [azos_abi::cap::CAP_NULL; 1];
         azos_caps::cap_store::move_caps(a, b, &[x], false, &mut out).expect("MOVE");
     }
 }
@@ -2178,6 +2420,7 @@ mod swap_rows {
     const SWAPPABLE: u64 = 1 | (SHM_ATTR_SWAPPABLE << SHM_CREATE_ATTR_SHIFT);
 
     include!("swap_revoke_install.rs");
+    include!("unmap_order_shm.rs");
     mod contig_runs {
         include!("contig_runs.rs");
     }
@@ -2211,7 +2454,7 @@ mod swap_rows {
         let pt_a = ring3(a, SLOT_A);
         let pt_b = ring3(b, SLOT_B);
         become_task(a, pt_a);
-        let h_a = handle(sys_shm_create_typed(pages, SWAPPABLE));
+        let h_a = handle(sys_shm_create_typed(pages, SWAPPABLE, 0));
         let r = resource_of::<Shm>(a, h_a);
         let va_a = sys_shm_map_typed(h_a, 0);
         assert!(va_a > 0, "A's map returned {va_a}");
@@ -2333,7 +2576,7 @@ mod swap_rows {
             panic!("the arena has no 2 MiB run");
         };
         azos_mm::vmm::map_user_mega_range(pt, va, block.as_usize(), mega, PagePerms::USER_RW).expect("the block");
-        let cap = handle(sys_shm_create_typed(1, SWAPPABLE));
+        let cap = handle(sys_shm_create_typed(1, SWAPPABLE, 0));
         let r = resource_of::<Shm>(a, cap);
         assert_eq!(mo::memobj_note_mapping_ref(a, r, azos_sched::shim_space(pt), va, 1, mo::MapAccess::RW), Ok(true));
         let key = mo::memobj_describe_ref(r).unwrap().charge_key;
@@ -2400,7 +2643,7 @@ mod swap_rows {
     /// **Canary.** `swappable-ignored-canary`: the attribute is not read.
     #[test]
     fn an_object_that_did_not_opt_in_is_not_offered_or_taken() {
-        if !azos_mm::zpool::ENABLED || azos_mm::aging::CHUNKS == 0 {
+        if !azos_mm::zpool::ENABLED || azos_mm::aging::CEILING == 0 {
             return;
         }
         let _g = serial();
@@ -2408,8 +2651,8 @@ mod swap_rows {
         let _s = Scene::new(&[a]);
         let _h = hooks();
         let _pt = ring3(a, SLOT_A);
-        let swap = handle(sys_shm_create_typed(1, SWAPPABLE));
-        let plain = handle(sys_shm_create_typed(1, 1));
+        let swap = handle(sys_shm_create_typed(1, SWAPPABLE, 0));
+        let plain = handle(sys_shm_create_typed(1, 1, 0));
         let (r_swap, r_plain) = (resource_of::<Shm>(a, swap), resource_of::<Shm>(a, plain));
         let key = mo::memobj_describe_ref(r_swap).unwrap().charge_key;
         let mut ages = Ages::new();
@@ -2494,7 +2737,6 @@ mod swap_rows {
         let (a, b) = (fresh_tid(), fresh_tid());
         let _s = Scene::new(&[a, b]);
         let _h = hooks();
-        mo::set_protect_hook(host_protect);
         let p = pair(a, b, 1);
         resident_without_leaf(&p);
         HOOK_TID.store(b, Ordering::SeqCst); HOOK_OBJ.store(p.r, Ordering::SeqCst);
@@ -2520,10 +2762,9 @@ mod swap_rows {
         let (a, b) = (fresh_tid(), fresh_tid());
         let _s = Scene::new(&[a, b]);
         let _h = hooks();
-        mo::set_protect_hook(host_protect);
         let p = pair(a, b, 1);
         resident_without_leaf(&p);
-        assert!(matches!(mo::memobj_fault_look(p.r, p.pt_b, 0), mo::ObjLook::Frame { write: true, .. }));
+        assert!(matches!(mo::memobj_fault_look(p.r, p.pt_b, 0, p.va_b), mo::ObjLook::Frame { write: true, .. }));
         assert_eq!(mo::memobj_protect_ref(a, p.r, false), Ok(()));
         assert_eq!(mo::memobj_protect_ref(b, p.r, false), Ok(()));
         assert_eq!(mo::memobj_clone(a, p.r, a, mo::MemPerms::ReadOnly).err(), Some(mo::MemObjError::Busy), "an install is in flight");
@@ -2566,7 +2807,7 @@ mod swap_rows {
         let mut src = DomainReclaim::new(&[], p.key, 0, &mut ages);
         let v = Victim::Obj { ident: p.r, idx: 0 };
         // A fault holds the frame between its look and its install.
-        let look = mo::memobj_fault_look(p.r, p.pt_b, 0);
+        let look = mo::memobj_fault_look(p.r, p.pt_b, 0, p.va_b);
         assert!(matches!(look, mo::ObjLook::Frame { .. }));
         assert!(!src.unmap(v), "an install is in flight");
         mo::memobj_install_done_ref(p.r, 0);
@@ -2594,12 +2835,12 @@ mod swap_rows {
         let pt_a = ring3(a, SLOT_A);
         let pt_b = ring3(b, SLOT_B);
         become_task(a, pt_a);
-        let cap = handle(sys_shm_create_typed(1, SWAPPABLE));
+        let cap = handle(sys_shm_create_typed(1, SWAPPABLE, 0));
         let r = resource_of::<Shm>(a, cap);
         assert!(mo::memobj_acquire_ref(b, r).is_ok());
         let mut pages = [0usize; 1];
         assert!(mo::memobj_map_begin_ref(b, r, true, &mut pages).is_ok(), "the map is being built");
-        assert_eq!(mo::memobj_fault_look(r, pt_b, 0), mo::ObjLook::Wait);
+        assert_eq!(mo::memobj_fault_look(r, pt_b, 0, 0x4000_0000), mo::ObjLook::Wait);
         mo::memobj_map_abandon_ref(b, r);
     }
 
@@ -2618,26 +2859,26 @@ mod swap_rows {
         let pt_a = ring3(a, SLOT_A);
         let pt_b = ring3(b, SLOT_B);
         become_task(a, pt_a);
-        let cap = handle(sys_shm_create_typed(1, SWAPPABLE));
+        let cap = handle(sys_shm_create_typed(1, SWAPPABLE, 0));
         let r = resource_of::<Shm>(a, cap);
         assert!(mo::memobj_acquire_ref(b, r).is_ok());
         let mut pages = [0usize; 1];
         let va = 0x4000_0000;
         // Commit.
         assert!(mo::memobj_map_begin_ref(b, r, true, &mut pages).is_ok());
-        assert_eq!(mo::memobj_fault_look(r, pt_b, 0), mo::ObjLook::Wait);
+        assert_eq!(mo::memobj_fault_look(r, pt_b, 0, 0x4000_0000), mo::ObjLook::Wait);
         let seen = pg::shim_marker_seq();
         assert_eq!(mo::memobj_map_commit_ref(b, r, azos_sched::shim_space(pt_b), va, 1, mo::MapAccess::RW), Ok(true));
         assert_ne!(pg::shim_marker_seq(), seen, "the commit wakes the waiter");
         // An unmap's end (the touch of a sibling between its begin and end).
         assert!(matches!(mo::memobj_unmap_begin_ref(b, r), Ok(Some(_))));
-        assert_eq!(mo::memobj_fault_look(r, pt_b, 0), mo::ObjLook::Wait);
+        assert_eq!(mo::memobj_fault_look(r, pt_b, 0, 0x4000_0000), mo::ObjLook::Wait);
         let seen = pg::shim_marker_seq();
         mo::memobj_unmap_end_ref(b, r);
         assert_ne!(pg::shim_marker_seq(), seen, "and so does an unmap's end");
         // Abandon.
         assert!(mo::memobj_map_begin_ref(b, r, true, &mut pages).is_ok());
-        assert_eq!(mo::memobj_fault_look(r, pt_b, 0), mo::ObjLook::Wait);
+        assert_eq!(mo::memobj_fault_look(r, pt_b, 0, 0x4000_0000), mo::ObjLook::Wait);
         let seen = pg::shim_marker_seq();
         mo::memobj_map_abandon_ref(b, r);
         assert_ne!(pg::shim_marker_seq(), seen, "and so does an abandon");
@@ -2674,7 +2915,7 @@ mod swap_rows {
         become_task(p.b, p.pt_b);
         assert!(translate_user(p.pt_b, p.va_b, false).is_none(), "the page is lost");
         assert_eq!(mo::memobj_describe_ref(p.r).unwrap().out, 1, "and stays out");
-        assert_eq!(mo::memobj_fault_look(p.r, p.pt_b, 0), mo::ObjLook::Restore, "the next fault owns the restore");
+        assert_eq!(mo::memobj_fault_look(p.r, p.pt_b, 0, p.va_b), mo::ObjLook::Restore, "the next fault owns the restore");
         mo::memobj_restore_abort(p.r, 0);
     }
 
@@ -2872,8 +3113,8 @@ mod swap_rows {
         fn new(tid: u32) -> Self {
             azos_sched::shim_bind_domain(tid, 1);
             let w = azos_ipc::endpoint::kernel_endpoint_cap(tid, CapPerms::WRITE, azos_devif::key::TIME, 0)
-                .map_or(0, |c| c.raw().as_raw());
-            SchedScene(u64::from(w), tid)
+                .map_or(0, |c| c.raw().user_word(tid));
+            SchedScene(w, tid)
         }
     }
     impl Drop for SchedScene {
@@ -2892,7 +3133,7 @@ mod swap_rows {
     fn object_with_page_out_at(a: u32, slot: usize) -> u32 {
         let pt = ring3(a, slot);
         become_task(a, pt);
-        let cap = handle(sys_shm_create_typed(1, SWAPPABLE));
+        let cap = handle(sys_shm_create_typed(1, SWAPPABLE, 0));
         let r = resource_of::<Shm>(a, cap);
         fill(r, 0, 0x71);
         let key = mo::memobj_describe_ref(r).unwrap().charge_key;
@@ -2924,7 +3165,7 @@ mod swap_rows {
         let r = object_with_page_out(a);
         let sc = SchedScene::new(a);
         let _ = azos_sched::shim_take_restore_saw_pin();
-        assert_eq!(crate::schedctl::sys_schedctl(0, SCHEDCTL_CLASS_RT, 5, 1_000, 10_000, sc.0), 0);
+        assert_eq!(crate::schedctl::sys_schedctl(0, SCHEDCTL_CLASS_RT, 5, 1_000_000, 10_000_000, sc.0), 0);
         assert_eq!(mo::memobj_describe_ref(r).unwrap().out, 0, "the page is back");
         assert_eq!(azos_sched::shim_take_restore_saw_pin(), Some(true), "and the class was in force while it came back");
         assert_eq!(azos_sched::shim_base_priority(a), 5);
@@ -2950,7 +3191,7 @@ mod swap_rows {
         let before_prio = azos_sched::shim_base_priority(a);
         pg::shim_forget_pool();
         let before = azos_decision::total();
-        let ret = crate::schedctl::sys_schedctl(0, SCHEDCTL_CLASS_RT, 5, 1_000, 10_000, sc.0);
+        let ret = crate::schedctl::sys_schedctl(0, SCHEDCTL_CLASS_RT, 5, 1_000_000, 10_000_000, sc.0);
         assert!(ret < 0, "the change is refused: {ret}");
         assert_eq!(azos_sched::shim_base_priority(a), before_prio, "the old priority is back");
         assert!(!azos_sched::thread_pins_memory(a), "and the task pins nothing");
@@ -3100,7 +3341,7 @@ mod swap_rows {
         let (v0, v1) = (Victim::Obj { ident: p.r, idx: 0 }, Victim::Obj { ident: p.r, idx: 1 });
         const INSTALLERS: usize = 300;
         for _ in 0..INSTALLERS {
-            assert!(matches!(mo::memobj_fault_look(p.r, p.pt_b, 0), mo::ObjLook::Frame { .. }));
+            assert!(matches!(mo::memobj_fault_look(p.r, p.pt_b, 0, p.va_b), mo::ObjLook::Frame { .. }));
         }
         assert!(src.unmap(v1), "page 1 is taken while page 0 installs");
         src.keep(v1);
@@ -3147,15 +3388,15 @@ mod swap_rows {
         let a = fresh_tid();
         let _s = Scene::new(&[a]);
         let _pt = ring3(a, SLOT_A);
-        let swap = handle(sys_shm_create_typed(1, SWAPPABLE));
-        let plain = handle(sys_shm_create_typed(1, 1));
+        let swap = handle(sys_shm_create_typed(1, SWAPPABLE, 0));
+        let plain = handle(sys_shm_create_typed(1, 1, 0));
         let who = Caller { tid: a, badge: 0, rights: CapPerms::RW, ep: 0 };
         let before = azos_decision::total();
-        assert_eq!(who.with_buffer(swap as u32, 64, 64, |_| {}), Err(azos_devif::outcome::UNSUPPORTED));
+        assert_eq!(who.with_buffer(swap as azos_abi::cap::HandleWord, 64, 64, |_| {}), Err(azos_devif::outcome::UNSUPPORTED));
         assert_eq!(azos_decision::total(), before + 1, "the refusal is a record");
         let rec = azos_decision::lookup(before + 1).expect("kept");
         assert_eq!((rec.rule, rec.n[2]), (azos_decision::Rule::SwappableRing as u8, 3), "of site 3");
-        assert!(who.with_buffer(plain as u32, 64, 64, |_| {}).is_ok(), "a plain object is a buffer");
+        assert!(who.with_buffer(plain as azos_abi::cap::HandleWord, 64, 64, |_| {}).is_ok(), "a plain object is a buffer");
         assert_eq!(azos_decision::total(), before + 1);
     }
 
@@ -3246,7 +3487,7 @@ mod swap_rows {
         let _s = Scene::new(&[a, b]);
         let _h = hooks();
         let p = pair(a, b, 2);
-        let other = handle(sys_shm_create_typed(1, SWAPPABLE));
+        let other = handle(sys_shm_create_typed(1, SWAPPABLE, 0));
         let r2 = resource_of::<Shm>(a, other);
         let h2 = held::<Shm>(b, CapPerms::RW.union(CapPerms::MAP), r2);
         become_task(b, p.pt_b);
@@ -3285,16 +3526,16 @@ mod swap_rows {
         let a = fresh_tid();
         let _s = Scene::new(&[a]);
         let _pt = ring3(a, SLOT_A);
-        let swap = handle(sys_shm_create_typed(1, SWAPPABLE));
-        let plain = handle(sys_shm_create_typed(1, 1));
+        let swap = handle(sys_shm_create_typed(1, SWAPPABLE, 0));
+        let plain = handle(sys_shm_create_typed(1, 1, 0));
         let before = azos_decision::total();
-        assert_eq!(ring_region(a, swap as u32, CapPerms::READ, 1), Err(RegionRefusal::Swappable));
+        assert_eq!(ring_region(a, table_handle(a, swap), CapPerms::READ, azos_decision::numbers::RingSite::DeviceOrSound), Err(RegionRefusal::Swappable));
         assert_eq!(azos_decision::total(), before + 1, "the refusal is a record");
         let rec = azos_decision::lookup(before + 1).expect("kept");
         assert_eq!((rec.rule, rec.verdict, rec.subject), (azos_decision::Rule::SwappableRing as u8, azos_decision::Verdict::Refuse as u8, a));
         assert_eq!(rec.n[2], 1, "the site");
-        assert!(ring_region(a, plain as u32, CapPerms::READ, 1).is_ok(), "a plain object is a ring");
-        assert!(ring_addressable(a, resource_of::<Shm>(a, plain), 1, 3));
+        assert!(ring_region(a, table_handle(a, plain), CapPerms::READ, azos_decision::numbers::RingSite::DeviceOrSound).is_ok(), "a plain object is a ring");
+        assert!(ring_addressable(a, resource_of::<Shm>(a, plain), 1, azos_decision::numbers::RingSite::CallBuffer));
         assert_eq!(azos_decision::total(), before + 1, "and costs no record");
     }
 
@@ -3369,8 +3610,8 @@ mod swap_rows {
         let _h = hooks();
         let _pt = ring3(a, SLOT_A);
         let base = azos_sched::shim_user_pages();
-        let swap = handle(sys_shm_create_typed(2, SWAPPABLE));
-        let other = handle(sys_shm_create_typed(1, 1));
+        let swap = handle(sys_shm_create_typed(2, SWAPPABLE, 0));
+        let other = handle(sys_shm_create_typed(1, 1, 0));
         let r = resource_of::<Shm>(a, swap);
         let key = mo::memobj_describe_ref(r).unwrap().charge_key;
         assert_eq!(azos_sched::shim_user_pages(), base + 3);
@@ -3403,7 +3644,7 @@ mod swap_rows {
         let _s = Scene::new(&[a]);
         let _h = hooks();
         let _pt = ring3(a, SLOT_A);
-        let cap = handle(sys_shm_create_typed(1, SWAPPABLE));
+        let cap = handle(sys_shm_create_typed(1, SWAPPABLE, 0));
         let r = resource_of::<Shm>(a, cap);
         let va = sys_shm_map_typed(cap, 0) as usize;
         let key = mo::memobj_describe_ref(r).unwrap().charge_key;
@@ -3460,7 +3701,7 @@ mod swap_rows {
         let _s = Scene::new(&[a]);
         let _h = hooks();
         let _pt = ring3(a, SLOT_A);
-        let cap = handle(sys_shm_create_typed(1, SWAPPABLE));
+        let cap = handle(sys_shm_create_typed(1, SWAPPABLE, 0));
         let r = resource_of::<Shm>(a, cap);
         let va = sys_shm_map_typed(cap, 0) as usize;
         let key = mo::memobj_describe_ref(r).unwrap().charge_key;
@@ -3489,7 +3730,7 @@ mod swap_rows {
         let a = fresh_tid();
         let _s = Scene::new(&[a]);
         let _pt = ring3(a, SLOT_A);
-        let cap = handle(sys_shm_create_typed(1, SWAPPABLE));
+        let cap = handle(sys_shm_create_typed(1, SWAPPABLE, 0));
         let r = resource_of::<Shm>(a, cap);
         assert_eq!(mo::memobj_with_word_ref(r, 0, |_| ()), Ok(None));
         assert_eq!(mo::memobj_kernel_page_phys_ref(r, 0), Ok(None));
@@ -3537,7 +3778,7 @@ mod swap_rows {
         let pt_a = ring3(a, SLOT_A);
         let pt_b = ring3(b, SLOT_B);
         become_task(a, pt_a);
-        let cap = handle(sys_shm_create_typed(2, SWAPPABLE));
+        let cap = handle(sys_shm_create_typed(2, SWAPPABLE, 0));
         let r = resource_of::<Shm>(a, cap);
         fill(r, 0, 0x11);
         fill(r, 1, 0x22);
@@ -3574,7 +3815,7 @@ mod swap_rows {
         let pt_a = ring3(a, SLOT_A);
         let pt_b = ring3(b, SLOT_B);
         become_task(a, pt_a);
-        let cap = handle(sys_shm_create_typed(1, SWAPPABLE));
+        let cap = handle(sys_shm_create_typed(1, SWAPPABLE, 0));
         let r = resource_of::<Shm>(a, cap);
         let va = sys_shm_map_typed(cap, 0);
         assert!(va > 0, "map: {va}");
@@ -3607,7 +3848,7 @@ mod swap_rows {
         let _s = Scene::new(&[a]);
         let _pt = ring3(a, SLOT_A);
         let both = SWAPPABLE | (SHM_ATTR_VOLATILE << SHM_CREATE_ATTR_SHIFT);
-        assert_eq!(sys_shm_create_typed(1, both), errno(Status::Invalid));
+        assert_eq!(sys_shm_create_typed(1, both, 0), errno(Status::Invalid));
     }
 
     /// **The aging pass reads a private mapping's slots: a page that was never
@@ -3617,7 +3858,7 @@ mod swap_rows {
     /// resident.
     #[test]
     fn aging_tracks_the_pages_the_slots_name_resident() {
-        if !azos_mm::zpool::ENABLED || azos_mm::aging::CHUNKS == 0 {
+        if !azos_mm::zpool::ENABLED || azos_mm::aging::CEILING == 0 {
             return;
         }
         let _g = serial();
@@ -3650,14 +3891,55 @@ fn a_sent_descriptor_sets_no_word_the_kernel_writes() {
     assert!(sent_desc_kernel_words_clear(&d), "the control");
     assert!(sent_desc_kernel_words_clear(&MsgDesc { flags: MSG_KEEP, ..d }), "MSG_KEEP");
     assert!(!sent_desc_kernel_words_clear(&MsgDesc { badge: 1, ..d }), "a badge");
+    assert!(!sent_desc_kernel_words_clear(&MsgDesc { endpoint: 1, ..d }), "an endpoint");
     assert!(!sent_desc_kernel_words_clear(&MsgDesc { flags: MSG_BADGED, ..d }), "MSG_BADGED");
     assert!(!sent_desc_kernel_words_clear(&MsgDesc { flags: MSG_MORE, ..d }), "MSG_MORE");
+}
+
+/// **What a sender asks for grows by a flag, and this kernel refuses every flag it does not serve.** So does another
+/// major, an older minor and the pad. A later minor alone is served, so it can never be what gives a byte a meaning.
+/// Mutant `ipc-unknown-flag-served`.
+#[test]
+fn new_sender_input_is_refused() {
+    use azos_abi::ipc_msg::{MsgDesc, MSG_KEEP, MSG_MAJOR, MSG_MINOR, MSG_MIN_MINOR, MSG_VERSION};
+    use azos_abi::version::Header;
+    let ok = |d: &MsgDesc| sent_desc_ok(d, 8, 8);
+    let d = MsgDesc { version: MSG_VERSION, n_words: 1, ..MsgDesc::default() };
+    assert!(ok(&d), "the control");
+    for bit in 0..32 {
+        assert_eq!(ok(&MsgDesc { flags: 1 << bit, ..d }), 1 << bit == MSG_KEEP, "flag bit {bit}");
+        if bit < 8 {
+            assert!(!ok(&MsgDesc { _pad: 1 << bit, ..d }), "pad bit {bit}");
+        }
+    }
+    let size = core::mem::size_of::<MsgDesc>();
+    for major in [0, MSG_MAJOR + 1, u16::MAX] {
+        assert!(!ok(&MsgDesc { version: Header::new(major, MSG_MINOR, size), ..d }), "major {major}");
+    }
+    assert!(!ok(&MsgDesc { version: Header::new(MSG_MAJOR, MSG_MIN_MINOR - 1, size), ..d }), "an older minor");
+    assert!(ok(&MsgDesc { version: Header::new(MSG_MAJOR, MSG_MINOR + 1, size), ..d }), "a later minor alone");
+}
+
+/// **The words past `n_words` and the entries past `n_caps` are not looked at**, on a send and on an invoke: a call
+/// answers the same whatever a sender left there. Mutant `ipc-surplus-words-judged`.
+#[test]
+fn descriptor_surplus_means_nothing() {
+    use azos_abi::ipc_msg::{CapDesc, MsgDesc, MSG_CAPS_MAX, MSG_VERSION, MSG_WORDS_MAX};
+    let junk = CapDesc { handle: u64::MAX, mode: 0xFF, _pad: 0xFF, rights: u16::MAX, _pad2: u32::MAX, expiry_ns: u64::MAX };
+    for n in 0..MSG_WORDS_MAX {
+        let mut d = MsgDesc { version: MSG_VERSION, n_words: n as u8, ..MsgDesc::default() };
+        d.words[n..].fill(u64::MAX);
+        d.caps = [junk; MSG_CAPS_MAX];
+        assert!(sent_desc_ok(&d, 8, 8) && d.well_formed(), "{n} words");
+        d.n_caps = 1;
+        assert!(!d.well_formed(), "an entry the count names is judged");
+    }
 }
 
 /// **A handle word with its upper 32 bits set names no handle:** the port
 /// wait and a bind's source are `CapStale`, though the low half is a handle
 /// the caller holds; the same handles in 32 bits are served. Canary
-/// `handle-word-truncates-canary`: the low half is taken and the wait reads
+/// `cap-open-truncates-canary`: the low half is taken and the wait reads
 /// the event.
 #[test]
 fn a_handle_word_past_32_bits_names_no_handle() {
@@ -3671,6 +3953,246 @@ fn a_handle_word_past_32_bits_names_no_handle() {
     assert_eq!(azos_ipc::port::port_queue_event_ref(r, event(0x33)), Ok(()));
     assert_eq!(sys_port_wait(port | 1 << 32, BUF as u64, u64::MAX), errno(Status::CapStale), "the wait");
     assert_eq!(sys_port_bind_typed(port, PORT_SRC_CALLS, ep | 1 << 32, 1, 0), errno(Status::CapStale), "a bind's source");
-    assert_eq!(sys_port_wait(port, BUF as u64, u64::MAX), 16, "the wait in 32 bits");
+    assert_eq!(sys_port_wait(port, BUF as u64, u64::MAX), EVENT, "the wait in 32 bits");
     assert_eq!(sys_port_bind_typed(port, PORT_SRC_CALLS, ep, 1, 0), 0, "the bind in 32 bits");
+}
+
+/// One handler of a family, called with the register word of its handle.
+struct Row {
+    name: &'static str,
+    /// The family the handler serves; `NULL` for one that takes a handle of any family.
+    ty: CapType,
+    grant: fn(u32) -> u64,
+    call: fn(u64) -> i64,
+    /// The call leaves the handle alone, so it is served in 32 bits after the wide word.
+    serves: bool,
+}
+
+fn flat<T>(r: Result<T, i64>) -> i64 {
+    r.map_or_else(|e| e, |_| 0)
+}
+
+fn rows() -> Vec<Row> {
+    use azos_abi::invoke::{LOG_TRACE_INFO, NODE_READ};
+    use azos_caps::cap::targets::{Domain, File, IoRing, Socket, Thread, Trace};
+    fn word<T: CapTarget>(tid: u32, resource: u32) -> u64 {
+        let cap = azos_caps::cap_store::grant::<T>(tid, CapPerms::RW, resource).unwrap();
+        crate::caps::seal_handle(tid, cap.raw())
+    }
+    let file: fn(u32) -> u64 = |t| word::<File>(t, 7);
+    let socket: fn(u32) -> u64 = |t| {
+        azos_net::socket::close_all_for_test();
+        word::<Socket>(t, azos_net::socket_create_owned(azos_abi::net::SocketKind::UDP4, t) as u32)
+    };
+    let port: fn(u32) -> u64 = |_| handle(sys_port_create_typed());
+    let shm: fn(u32) -> u64 = |_| handle(sys_shm_create_typed(1, 0, 0));
+    let ring: fn(u32) -> u64 = |t| word::<IoRing>(t, 0);
+    let trace: fn(u32) -> u64 = |t| word::<Trace>(t, 0);
+    let domain: fn(u32) -> u64 = |t| word::<Domain>(t, 0);
+    let thread: fn(u32) -> u64 = |t| word::<Thread>(t, 0);
+    let endpoint: fn(u32) -> u64 = |_| handle(sys_endpoint_create_typed());
+    let hosted: fn(u32) -> u64 = |t| {
+        let cap = azos_ipc::endpoint::kernel_endpoint_cap(t, CapPerms::WRITE, azos_devif::key::TIME, 0);
+        crate::caps::seal_handle(t, cap.expect("the time endpoint").raw())
+    };
+    let row = |name, ty, grant, call, serves| Row { name, ty, grant, call, serves };
+    vec![
+        row("file fd", ty::FILE, file, |w| flat(file_fd_for(w, CapPerms::READ, NODE_READ)), true),
+        row("dir root", ty::FILE, file, |w| flat(dir_root_for(w, CapPerms::READ, NODE_READ, &mut [0; azos_caps::file_cap::TREE_PATH_MAX])), false),
+        row("subdir", ty::FILE, file, |w| sys_subdir_typed(w, BUF as u64, CapPerms::READ.bits() as u64), false),
+        row("close", ty::FILE, file, sys_close_typed, false),
+        row("socket fd", ty::SOCKET, socket, |w| flat(socket_fd_for(w, CapPerms::READ, azos_abi::invoke::NODE_RECV)), false),
+        row("port poll", ty::PORT, port, |w| sys_port_poll_typed(w, BUF as u64), true),
+        row("port wait", ty::PORT, port, |w| sys_port_wait(w, BUF as u64, 0), false),
+        row("port destroy", ty::PORT, port, sys_port_destroy_typed, false),
+        row("port bind", ty::PORT, port, |w| sys_port_bind_typed(w, PORT_SRC_STOP, 0, 1, 0), false),
+        row("shm acquire", ty::SHM, shm, |w| sys_shm_acquire_typed(w, BUF as u64), false),
+        row("shm end drop", ty::SHM, shm, |w| sys_shm_end_drop_typed(w, azos_abi::invoke::SHM_END_READ), false),
+        row("shm map", ty::SHM, shm, |w| sys_shm_map_typed(w, 0), false),
+        row("shm restore", ty::SHM, shm, sys_shm_restore_typed, false),
+        row("shm release", ty::SHM, shm, sys_shm_release_typed, false),
+        row("ring submit", ty::IORING, ring, |w| sys_ioring_submit_typed(w, 0, 0), false),
+        row("ring destroy", ty::IORING, ring, sys_ioring_destroy_typed, false),
+        row("trace", ty::TRACE, trace, |w| crate::trace_ctl::trace_op(w, LOG_TRACE_INFO, 0), false),
+        row("domain alert", ty::DOMAIN, domain, |w| flat(crate::domain_cap::resolve_alert(azos_sched::current_task_tid(), w)), false),
+        row("thread", ty::THREAD, thread, |w| flat(crate::thread_cap::resolve(azos_sched::current_task_tid(), w)), false),
+        row("cap derive", ty::ENDPOINT, endpoint, |w| crate::caps::sys_cap_derive(w, 1, 0, 0, 0), false),
+        row("cap revoke", CapType::NULL, endpoint, |w| crate::caps::sys_cap_revoke(w, &mut crate::dispatch::SyscallOut::new()), false),
+        row("cap close", ty::ENDPOINT, endpoint, crate::caps::sys_cap_close, false),
+        row("cap info", CapType::NULL, endpoint, |w| {
+            crate::caps::sys_cap_info(w, azos_abi::syscall_nr::CAP_INFO_QUERY, 0, 0, &mut crate::dispatch::SyscallOut::new())
+        }, true),
+        row("hosted call", ty::ENDPOINT, hosted, |w| {
+            crate::khost::admit_word(azos_devif::key::TIME, azos_sched::current_task_tid(), w, 0).map_or(errno(Status::CapStale), |_| 0)
+        }, false),
+    ]
+}
+
+/// **A handle word with a bit past the handle's width is `CapStale` in every
+/// handler that takes one:** the low half is a handle the caller holds, and
+/// it stays held and served. Canary `cap-open-truncates-canary`: the decoder
+/// takes the low half.
+#[test]
+fn wide_word_in_every_handler() {
+    let _g = serial();
+    let a = fresh_tid();
+    let _s = Scene::new(&[a]);
+    ring3(a, SLOT_A);
+    put(BUF, b"a\0");
+    for r in rows() {
+        let h = (r.grant)(a);
+        assert_eq!((r.call)(h | 1 << 32), errno(Status::CapStale), "{}", r.name);
+        let live = azos_caps::cap_store::read_table(a, |t| t.peek_raw(crate::caps::open_handle(a, h).expect("a handle"))).flatten();
+        assert!(live.is_some(), "{}: the handle is still held", r.name);
+        if r.serves {
+            assert_ne!((r.call)(h), errno(Status::CapStale), "{}: served in 32 bits", r.name);
+        }
+    }
+}
+
+#[test]
+fn foreign_words_in_every_handler() {
+    if !azos_limits::CAP_HANDLE_MASK {
+        return;
+    }
+    let _g = serial();
+    let a = fresh_tid();
+    let b = fresh_tid();
+    let _s = Scene::new(&[a, b]);
+    let pa = ring3(a, SLOT_A);
+    let pb = ring3(b, SLOT_B);
+    put(BUF, b"a\0");
+    for r in rows() {
+        become_task(a, pa);
+        let ha = (r.grant)(a);
+        become_task(b, pb);
+        let hb = (r.grant)(b);
+        assert_eq!(crate::caps::open_handle(a, ha), crate::caps::open_handle(b, hb), "{}", r.name);
+        assert_ne!(ha, hb, "{}", r.name);
+        assert_eq!((r.call)(ha), errno(Status::CapStale), "{}", r.name);
+        assert!(azos_caps::cap_store::read_table(b, |t| {
+            t.peek_raw(crate::caps::open_handle(b, hb).unwrap()).is_some()
+        }).unwrap(), "{}", r.name);
+    }
+}
+
+/// **A word whose type field names a handler's family, over the slot and
+/// generation of a handle of another family the caller holds, is refused by
+/// that handler:** the type selects the handler, the slot authorises it, and
+/// the slot's own type refuses the mismatch (`CapKind`, or `CapStale`).
+/// Canary `handle-forged-type-served`: the slot's type is not compared.
+#[test]
+fn forged_type_reaches_no_handler() {
+    let _g = serial();
+    let a = fresh_tid();
+    let _s = Scene::new(&[a]);
+    ring3(a, SLOT_A);
+    put(BUF, b"a\0");
+    let rows = rows();
+    let mut held_by: Vec<(CapType, CapHandle)> = Vec::new();
+    for r in rows.iter().filter(|r| r.ty != CapType::NULL) {
+        if !held_by.iter().any(|f| f.0 == r.ty) {
+            held_by.push((r.ty, crate::caps::open_handle(a, (r.grant)(a)).expect("a handle")));
+        }
+    }
+    for r in rows.iter().filter(|r| r.ty != CapType::NULL) {
+        for &(held_ty, h) in held_by.iter().filter(|f| f.0 != r.ty) {
+            let forged = crate::caps::seal_handle(a, CapHandle::pack_checked(r.ty, h.generation(), h.slot()).expect("handle fields fit"));
+            let got = (r.call)(forged);
+            assert!(
+                got == errno(Status::CapKind) || got == errno(Status::CapStale),
+                "{} on a {:?} slot with the type {:?}: {got}",
+                r.name, held_ty, r.ty
+            );
+        }
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// 575 source 2 with an interval, a clock and a step flag
+// ═════════════════════════════════════════════════════════════════════════
+
+/// **A timer's type word carries its clock and its flag, and its fourth word is
+/// the interval.** The interval is 0 (once) or at least the machine's minimum;
+/// a clock this kernel does not serve is `Unsupported`; the timer bits mean
+/// nothing to another source or to a remove, and the interval means nothing to a remove.
+/// **Canary.** Drop the minimum from the handler: the one-ns interval binds.
+#[test]
+fn timer_bind_checks_clock() {
+    use azos_abi::syscall_nr::{PORT_TIMER_CLOCK_SHIFT, PORT_TIMER_F_CANCEL_ON_STEP};
+    use azos_abi::time::ClockId;
+    let _g = serial();
+    let a = fresh_tid();
+    let _s = Scene::new(&[a]);
+    ring3(a, SLOT_A);
+    let port = handle(sys_port_create_typed());
+    let min_ns = azos_limits::PORT_TIMER_MIN_INTERVAL_US as u64 * 1_000;
+    let on = |kind: u8| PORT_SRC_TIMER | (u64::from(kind) << PORT_TIMER_CLOCK_SHIFT);
+
+    assert_eq!(sys_port_bind_typed(port, PORT_SRC_TIMER, u64::MAX, 1, min_ns), 0, "the minimum interval");
+    assert_eq!(sys_port_bind_typed(port, PORT_SRC_TIMER, u64::MAX, 1, min_ns - 1), errno(Status::Invalid), "below it");
+    assert_eq!(sys_port_bind_typed(port, PORT_SRC_TIMER, u64::MAX, 1, 0), 0, "0: once");
+    assert_eq!(sys_port_bind_typed(port, on(ClockId::KIND_REAL), u64::MAX, 2, min_ns), 0, "REAL");
+    assert_eq!(sys_port_bind_typed(port, on(ClockId::KIND_BOOT), u64::MAX, 3, 0), 0, "BOOT");
+    assert_eq!(
+        sys_port_bind_typed(port, on(ClockId::KIND_REAL) | PORT_TIMER_F_CANCEL_ON_STEP, u64::MAX, 4, 0),
+        0,
+        "REAL with cancel on a step",
+    );
+    for reserved in [ClockId::KIND_TAI, ClockId::KIND_TSC_RAW, ClockId::KIND_RETIRED, ClockId::KIND_VCPU, 0xEE] {
+        assert_eq!(sys_port_bind_typed(port, on(reserved), u64::MAX, 5, 0), errno(Status::Unsupported), "clock kind {reserved}");
+    }
+    assert_eq!(sys_port_bind_typed(port, PORT_SRC_RING | PORT_TIMER_F_CANCEL_ON_STEP, 0, 6, 0), errno(Status::Invalid), "a flag of the timer on a ring");
+    assert_eq!(sys_port_bind_typed(port, PORT_SRC_CALLS | (1 << PORT_TIMER_CLOCK_SHIFT), 0, 6, 0), errno(Status::Invalid), "a clock on a ring");
+    assert_eq!(sys_port_bind_typed(port, PORT_SRC_RING, 0, 6, min_ns), errno(Status::Invalid), "an interval on a ring");
+    assert_eq!(sys_port_bind_typed(port, PORT_SRC_TIMER | PORT_BIND_F_REMOVE | PORT_TIMER_F_CANCEL_ON_STEP, 0, 1, 0), errno(Status::Invalid), "a flag on a remove");
+    assert_eq!(sys_port_bind_typed(port, PORT_SRC_TIMER | PORT_BIND_F_REMOVE, 0, 1, min_ns), errno(Status::Invalid), "an interval on a remove");
+    assert_eq!(sys_port_bind_typed(port, PORT_SRC_TIMER | PORT_BIND_F_REMOVE, 0, 1, 0), 0, "remove by key");
+}
+
+/// **A periodic timer through the typed call is one wait per period:** after
+/// the first event the next is already armed, with the count of periods in its code.
+/// **Canary** `port-timer-drift-canary` (ipc): the second deadline slides.
+#[test]
+fn a_typed_periodic_timer_rearms() {
+    let _g = serial();
+    let a = fresh_tid();
+    let _s = Scene::new(&[a]);
+    ring3(a, SLOT_A);
+    let port = handle(sys_port_create_typed());
+    let period = (azos_limits::PORT_TIMER_MIN_INTERVAL_US as u64).max(1_000) * 1_000;
+    azos_drv_irqchip::clint::set_time(ticks(1));
+    assert_eq!(sys_port_bind_typed(port, PORT_SRC_TIMER, period, 0x31, period), 0);
+    azos_sched::shim_set_block_hook(Some(Box::new(|reason| match reason {
+        WaitReason::Timer(t) => azos_drv_irqchip::clint::set_time(t),
+        other => panic!("blocked on {other:?}"),
+    })));
+    assert_eq!(sys_port_wait(port, BUF as u64, u64::MAX), EVENT);
+    assert_eq!((event_at_buf().0, code_at_buf()), (0x31, 1));
+    assert_eq!(sys_port_wait(port, BUF as u64, u64::MAX), EVENT);
+    assert_eq!(azos_sched::shim_take_blocks(), vec![WaitReason::Timer(ticks(period)), WaitReason::Timer(ticks(2 * period))], "the second deadline is first + period");
+    assert_eq!((event_at_buf().0, code_at_buf()), (0x31, 1));
+    azos_sched::shim_set_block_hook(None);
+}
+
+/// **A step of the wall clock reaches a port timer bound to cancel on it:** the
+/// discipline's step ends the timer with one `PORT_EVENT_TIMER_CANCELLED` event.
+/// **Canary.** Drop the `wall_stepped` call from the clock's `finish` and `seed_wall`: the wait reads nothing.
+#[test]
+fn wall_step_cancels_port_timer() {
+    use azos_abi::syscall_nr::{PORT_EVENT_TIMER_CANCELLED, PORT_TIMER_CLOCK_SHIFT, PORT_TIMER_F_CANCEL_ON_STEP};
+    use azos_abi::time::ClockId;
+    let _g = serial();
+    let a = fresh_tid();
+    let _s = Scene::new(&[a]);
+    ring3(a, SLOT_A);
+    crate::clock::__clock_reset_for_tests();
+    let port = handle(sys_port_create_typed());
+    let word = PORT_SRC_TIMER | (u64::from(ClockId::KIND_REAL) << PORT_TIMER_CLOCK_SHIFT) | PORT_TIMER_F_CANCEL_ON_STEP;
+    assert_eq!(sys_port_bind_typed(port, word, u64::MAX - 1, 0x51, 0), 0);
+    assert_eq!(sys_port_wait(port, BUF as u64, 0), 0, "nothing before the step");
+    assert!(crate::clock::seed_wall(1_789_257_600));
+    assert_eq!(sys_port_wait(port, BUF as u64, 0), EVENT);
+    assert_eq!(event_at_buf(), (0x51, PORT_EVENT_TIMER_CANCELLED, 0));
+    assert_eq!(sys_port_wait(port, BUF as u64, 0), 0, "one event, and the timer is gone");
 }

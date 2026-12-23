@@ -22,6 +22,11 @@ stack pointer the frame dataflow cannot bound (`stack_frames.UNBOUNDED_ALLOWED`
 names the ones that may) fails the image. It also fails when the request is over
 `USER_STACK_MAX_KB`, which the loader would refuse.
 
+A function whose own frame is over half the stack fails the image whether a
+chain reaches it or not, since a function called through a pointer is on no
+chain; a few path buffers sized by a grown constant do that. The indirect
+calls and recursive blocks are listed, not guessed.
+
 A stripped image has no symbols to read a chain from: it is reported and only
 its request is checked against the ceiling (the relibc programs are the
 first). A thread that runs on a stack of its own is a second root, named in
@@ -50,7 +55,12 @@ EM_RISCV, EM_AARCH64, EM_X86_64 = 243, 183, 62
 # image -> [(root function, symbol whose size is the stack that thread runs on)]
 # `ina_drv.elf` samples the chip on a thread of its own, on the 8 KiB static
 # `SAMPLER_STACK`; its main thread serves the endpoints on the program's stack.
-THREADS = {"ina_drv.elf": [("ina_drv::sampler_thread", "ina_drv::SAMPLER_STACK")]}
+# `gpio_drv.elf` runs its idle clock on `CLOCK_STACK` and serves the same way.
+THREADS = {"ina_drv.elf": [("ina_drv::sampler_thread", "ina_drv::SAMPLER_STACK")],
+           "gpio_drv.elf": [("gpio_drv::clock_thread", "gpio_drv::CLOCK_STACK")]}
+
+# `vmmd.elf` runs the machine on `LOOP_STACK`; the thread it started as serves `VmCtl`.
+THREADS["vmmd.elf"] = [("vmmd::machine_thread", "vmmd::LOOP_STACK")]
 
 
 def config_kb(path, key, default):
@@ -108,34 +118,56 @@ def check(path, args, default_kb, max_kb):
     if root is None:
         print(f"{name}: no symbols, not checked (stack {request // 1024} KiB, {kind})")
         return True
-    ok = True
-    runs = [(root, request, "main thread")]
+    runs = [(root, request, "main thread", kind)]
     for fn, sym in THREADS.get(name, []):
         if sym not in syms:
             print(f"{name}: thread stack symbol {sym} is gone: update THREADS in tools/lint/user_stacks.py")
             return False
-        runs.append((fn, syms[sym][1], f"thread on {sym}"))
-    for fn, stack, what in runs:
-        try:
-            c = stack_chain.analyze(path, fn)
-        except KeyError as e:
-            print(f"{name}: {e.args[0]}")
-            return False
-        need = c.depth * (100 + args.margin) // 100
-        warnings, on_path = stack_chain.fallback_notes(c)
-        verdict = "ok"
-        if need > stack:
-            verdict = "UNDECIDED" if on_path else "OVER"
-            ok = False
-        for w in warnings:
-            print(f"{name}: {w}")
-        for w in c.unbounded[0]:
-            print(f"{name}: {w}")
-            ok = False
-        print(f"{verdict:4} {name}: {what}: chain {c.depth} B (+{args.margin}% = {need} B) of {stack} B"
-              f" ({kind if what == 'main thread' else 'static'}); deepest: "
-              + " > ".join(n.split("::")[-1][:28] for n in c.path[:4]))
+        runs.append((fn, syms[sym][1], f"thread on {sym}", "static"))
+    stats = {}
+    graph, an, names, _ = stack_chain.load(path, stats)
+    ok, lines = verdict(name, graph, an, names, runs, args.margin, stats.get("indirect", 0))
+    print("\n".join(lines))
     return ok
+
+
+def verdict(name, graph, an, names, runs, margin, indirect):
+    """`(ok, lines)` of one image: `graph` and `an` from `stack_chain.load`, `runs` the
+    `(root, stack bytes, what, kind)` of each thread, the main thread first.
+
+    Any function of the image whose own frame is over half the main stack is red,
+    reached from a root or not: a call through a pointer or a vtable is not followed,
+    so the chain alone misses a handler table's frames. A chain is red when it plus
+    `margin` percent is over its stack. The indirect calls and the recursive blocks
+    are listed, never guessed."""
+    ok, lines, knots = True, [], None
+    half = runs[0][1] // 2
+    for fn, size in sorted(an.frames.items(), key=lambda kv: (-kv[1], kv[0])):
+        if size > half:
+            lines.append(f"OVER {name}: frame of {fn} is {size} B, over half of the {runs[0][1]} B stack")
+            ok = False
+    for fn, stack, what, kind in runs:
+        if fn not in names:
+            lines.append(f"{name}: no symbol {fn}")
+            return False, lines
+        c = stack_chain.chain(graph, an.frames, fn, an.unbounded)
+        knots = c.knots if knots is None else knots
+        need = c.depth * (100 + margin) // 100
+        warnings, on_path = stack_chain.fallback_notes(c)
+        word = "ok"
+        if need > stack:
+            word = "UNDECIDED" if on_path else "OVER"
+            ok = False
+        lines += [f"{name}: {w}" for w in warnings + c.unbounded[0]]
+        ok &= not c.unbounded[0]
+        lines.append(f"{word:4} {name}: {what}: chain {c.depth} B (+{margin}% = {need} B) of {stack} B"
+                     f" ({kind}); deepest: " + " > ".join(n.split("::")[-1][:28] for n in c.path[:4]))
+    for k in sorted(sorted(k) for k in knots):
+        lines.append(f"{name}: recursive block, not followed past one pass: " + ", ".join(k[:4])
+                     + (", ..." if len(k) > 4 else ""))
+    if indirect:
+        lines.append(f"{name}: {indirect} indirect calls not followed")
+    return ok, lines
 
 
 def self_test():
@@ -546,6 +578,73 @@ def self_test():
     ])
     an = stack_frames.analyze(text, owner_of([(0xffffffff80006000, 8, "grow")]), "x86_64")
     expect("unbounded loop", an.unbounded.get("grow"), [(0xffffffff80006000, "lowers sp on every pass of a loop")])
+    # The verdict of one image on a 16 KiB stack. `handler` is reached only through
+    # a pointer loaded from memory: no chain sees its 12 KiB frame, the frame rule
+    # does. `_start > mid > deep > deep2` has no frame over 8 KiB, but its 14,352 B
+    # plus 25% is over 16 KiB. `deep` and `deep2` call each other.
+    text = "\n".join([
+        "0000000000070000 <_start>:",
+        "   70000: addi sp, sp, -0x10",
+        "   70004: jal 0x70100 <mid>",
+        "   70008: ld a5, 0x0(a0)",
+        "   7000c: jalr a5",
+        "   70010: addi sp, sp, 0x10",
+        "   70014: ret",
+        "0000000000070100 <mid>:",
+        "   70100: lui t0, 0x1",
+        "   70104: sub sp, sp, t0",
+        "   70108: jal 0x70200 <deep>",
+        "   7010c: lui t0, 0x1",
+        "   70110: add sp, sp, t0",
+        "   70114: ret",
+        "0000000000070200 <deep>:",
+        "   70200: lui t0, 0x1",
+        "   70204: sub sp, sp, t0",
+        "   70208: addi sp, sp, -0x800",
+        "   7020c: jal 0x70300 <deep2>",
+        "   70210: addi sp, sp, 0x800",
+        "   70214: lui t0, 0x1",
+        "   70218: add sp, sp, t0",
+        "   7021c: ret",
+        "0000000000070300 <deep2>:",
+        "   70300: lui t0, 0x1",
+        "   70304: sub sp, sp, t0",
+        "   70308: beqz a0, 0x70310 <deep2+0x10>",
+        "   7030c: jal 0x70200 <deep>",
+        "   70310: lui t0, 0x1",
+        "   70314: add sp, sp, t0",
+        "   70318: ret",
+        "0000000000070400 <handler>:",
+        "   70400: lui t0, 0x3",
+        "   70404: sub sp, sp, t0",
+        "   70408: lui t0, 0x3",
+        "   7040c: add sp, sp, t0",
+        "   70410: ret",
+    ])
+    spans = [(0x70000, 0x18, "_start"), (0x70100, 0x18, "mid"), (0x70200, 0x20, "deep"),
+             (0x70300, 0x1c, "deep2"), (0x70400, 0x14, "handler")]
+    own = owner_of(spans)
+    an = stack_frames.analyze(text, own, "riscv64")
+    stats = {}
+    graph = stack_chain.edges(an, own, stats)
+    names = {n for _, _, n in spans}
+    runs = [("_start", 16384, "main thread", "default")]
+    expect("fixture frames", an.frames, {"_start": 0x10, "mid": 0x1000, "deep": 0x1800, "deep2": 0x1000,
+                                         "handler": 0x3000})
+    ok, lines = verdict("t.elf", graph, an, names, runs, 25, stats.get("indirect", 0))
+    expect("verdict", (ok, lines), (False, [
+        "OVER t.elf: frame of handler is 12288 B, over half of the 16384 B stack",
+        "OVER t.elf: main thread: chain 14352 B (+25% = 17940 B) of 16384 B (default); deepest: _start > mid > deep > deep2",
+        "t.elf: recursive block, not followed past one pass: deep, deep2",
+        "t.elf: 1 indirect calls not followed"]))
+    # Each red line rests on what it names: the handler's frame counted as zero, or
+    # the chain cut below `deep`, and that line turns green.
+    zeroed = an._replace(frames={**an.frames, "handler": 0})
+    expect("frame counted as zero is green", verdict("t.elf", graph, zeroed, names, runs, 25, 0)[1][0][:23],
+           "OVER t.elf: main thread")
+    cut = {**graph, "deep": set()}
+    ok, lines = verdict("t.elf", cut, zeroed, names, runs, 25, 0)
+    expect("chain cut is green", (ok, lines[0][:4]), (True, "ok  "))
     if failures:
         print("\n".join(failures))
         sys.exit(1)

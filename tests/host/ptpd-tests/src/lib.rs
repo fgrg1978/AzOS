@@ -11,6 +11,8 @@ pub mod bmc;
 pub mod port;
 #[path = "../../../../userspace/services/ptpd/src/link.rs"]
 pub mod link;
+#[path = "../../../../userspace/services/ptpd/src/masters.rs"]
+pub mod masters;
 
 #[path = "../../../../userspace/services/ptpd/src/l2.rs"]
 pub mod l2;
@@ -23,3 +25,6 @@ mod row;
 
 #[cfg(test)]
 mod l2_tests;
+
+#[cfg(test)]
+mod master_tests;

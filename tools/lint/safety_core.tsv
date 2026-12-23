@@ -32,8 +32,10 @@ req	SC-ESTOP-005	A release warrant is bound to this robot and to what it release
 req	SC-ESTOP-006	The nonce floor is durable before a release is accepted; with no durable recorder a release build refuses and keeps the latch.
 req	SC-ESTOP-007	The latch and the nonce floor survive a reboot and a log rotation.
 req	SC-ESTOP-008	A release while a held source still asserts its condition never leaves the latch clear: the latch takes the next arming instead.
-req	SC-SAFE-001	A missed effect deadline drives the device to its declared safe state, run by the kernel, and is handled by exactly one party.
+req	SC-ESTOP-009	A stop or a disarm that a program, the console or the companion asks for never cuts the motors of a drone in the air: it lands, with no time limit, and the latch is taken once it is disarmed; on the ground, and on any other vehicle, it latches at once. In the air only a person's stop cuts by command (the stop pin, the receiver's kill switch, a STOP frame whose tag verified, or the disarm sticks held for five seconds with the throttle down), and the caller's answer tells the two apart.
+req	SC-SAFE-001	A missed effect deadline drives the device to its declared safe state, run by the kernel, and is handled by exactly one party. When the device refuses that state the machine stops, or a drone in the air lands.
 req	SC-SAFE-002	A held device is released only after its minimum hold and with a valid warrant for that device.
+req	SC-BOOT-001	The watchdog defers boot-good evaluation until the configured delay, queues at most one ask, retries on lack of room or an unsettled answer, and stops asking after a final answer.
 
 core_dir	crates/core/actuation/src	the whole actuation crate is the core
 core	crates/core/actuation/src/boot_latch.rs	latch state carried across a boot
@@ -43,16 +45,23 @@ core	crates/core/actuation/src/effect_spec.rs	the speculative chain: a dry run o
 core	crates/core/actuation/src/enforce.rs	enforcement entry points
 core	crates/core/actuation/src/envelope.rs	envelope levels the gate applies
 core	crates/core/actuation/src/estop.rs	the e-stop latch and the release authority
+core	crates/core/actuation/src/operator_key.rs	which key may release the stop this boot
+core	crates/core/actuation/src/manager_lost.rs	what a lost component manager does to the actuators and the boot
+core	crates/core/actuation/src/boot_good_ask.rs	when the system watchdog asks for the boot to be confirmed
 core	crates/core/actuation/src/estop_ingress.rs	the AZES e-stop ingress: frame checks, the dead-man, the release candidate
 core	crates/core/actuation/src/estop_line.rs	the e-stop line liveness
 core	crates/core/actuation/src/estop_pin.rs	the e-stop input pin
+core	crates/core/actuation/src/fault_stop.rs	the stop of a fault, a program or the companion: at once on the ground, after a landing in the air
 core	crates/core/actuation/src/freshness.rs	freshness at actuation: a non-Safe effect citing a stale sample is refused
 core	crates/core/actuation/src/gate.rs	the actuation gate
 core	crates/core/actuation/src/kind.rs	effect kinds
 core	crates/core/actuation/src/lease.rs	effect leases: the fallback to a Safe op when a holder stops renewing
 core	crates/core/actuation/src/lib.rs	crate root
 core	crates/core/actuation/src/liveness.rs	liveness of the safety loop
-core	crates/core/actuation/src/logger.rs	the flight recorder: queues, reserve, flusher, replay
+core	crates/core/actuation/src/logger.rs	the flight recorder: queues, reserve, flusher
+core	crates/core/actuation/src/logger_replay.rs	the boot replay: what the recorder's files say about the latch and the nonce floor
+core	crates/core/actuation/src/logger_state.rs	the stop state on the medium: latch, nonce floor, pinned key
+core	crates/core/actuation/src/power_down.rs	what an orderly power-off or reboot asks of the actuators first
 core	crates/core/actuation/src/providers.rs	effect providers and the stop sequence
 core	crates/core/actuation/src/safe_state.rs	deadline watch, safe-state drive, hold and release
 core	crates/core/actuation/src/sys_wdt.rs	the watchdog and the kill-switch poll
@@ -75,9 +84,13 @@ depends	crates/domains/robot/safety-core/src/actuation.rs	the ring-3 stop entry
 depends	crates/drivers/kill-switch/src/lib.rs	the physical kill switch
 
 test	tests/host/actuation-tests/src/lib.rs	gate order, write-ahead records, reserve, power-cut model
+test	tests/host/actuation-tests/src/boot_good_ask_tests.rs	delay, retry, queue bound and final answer
 test	tests/host/actuation-tests/src/b4.rs	provenance meet
 test	tests/host/actuation-tests/src/deadline.rs	deadline admission and safe-state drive
 test	tests/host/actuation-tests/src/estop_ingress_tests.rs	the AZES v1 parser and step, the release over AZES and a release past a held source
+test	tests/host/actuation-tests/src/fault_stop_tests.rs	the stops that land a drone in the air, and a person's that cut it
+test	tests/host/behavior-tests/src/drone_landing.rs	what lands a drone, what it is let arm under, and a disarm in the air
+test	tests/host/behavior-tests/src/flight_ops.rs	a program's arm or disarm beside a take-off, another program and a stop
 test	tests/host/actuation-tests/src/envelope.rs	envelope rows
 test	tests/host/actuation-tests/src/held.rs	hold and release of a held device
 test	tests/host/actuation-tests/src/ext_conformance.rs	the latch runs the providers after the latch store

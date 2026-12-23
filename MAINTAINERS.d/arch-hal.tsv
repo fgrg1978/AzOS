@@ -10,6 +10,7 @@ tools/lint/arch_layout*	arch-hal
 tools/lint/arch_cfg*	arch-hal
 tools/lint/trap*	arch-hal
 tools/lint/boot_seq*	arch-hal
+tools/lint/cpu_ceiling*	arch-hal
 tools/lint/mmio_accessors*	arch-hal
 tools/lint/isa_neutral_names*	arch-hal
 tools/lint/mmio_*.tsv	arch-hal

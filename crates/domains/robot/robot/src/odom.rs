@@ -31,8 +31,7 @@ mod inner {
 
     fn update(f: impl FnOnce(Odom) -> Odom) {
         let mut tx = TX.lock();
-        let w = tx.get_or_insert_with(|| STATE.writer().expect("odom: second writer"));
-        w.publish(f(STATE.latest().1));
+        STATE.publish(&mut tx, f(STATE.latest().1));
     }
 
     /// [`odom_update`] from counts read at timebase tick `acq`. That tick is the

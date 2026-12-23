@@ -20,6 +20,7 @@ azos_abi = { path = "../../../crates/core/abi" }
 azos_idl = { path = "../../../crates/core/idl" }
 azos_devif = { path = "../../../crates/core/devif" }
 azos_input_wire = { path = "../../../crates/drivers/input/wire" }
+azos_rings = { path = "../../../crates/core/rings" }
 
 [profile.release]
 overflow-checks = true

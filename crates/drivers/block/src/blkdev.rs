@@ -47,7 +47,8 @@ impl Queued {
             return Ok(());
         }
         azos_drv_virtio::virtio::blk::init()?;
-        crate::queue::bind(crate::queue::Bound::VirtioBlk);
+        // Refused: another device bound first and is the block device.
+        let _ = crate::queue::bind(crate::queue::Bound::VirtioBlk);
         Ok(())
     }
 }
@@ -88,6 +89,7 @@ impl BlockDev for Queued {
             Ok(()) => Ok(()),
             Err(crate::queue::Failure::Refused(azos_devif::outcome::UNSUPPORTED))
             | Err(crate::queue::Failure::Ended(crate::queue::Outcome::Unsupported)) => Err(BlockError::Unsupported),
+            Err(crate::queue::Failure::Ended(crate::queue::Outcome::PreFlush)) => Err(BlockError::PreFlush),
             Err(_) => Err(BlockError::Io),
         }
     }
@@ -486,11 +488,11 @@ pub fn write_quiet(sector: u64, count: u32, buf: &[u8]) -> Result<(), ()> {
 }
 
 /// Write `count` sectors for the cache owner. `preflush`: start only after every write that completed before this call is durable, as one request so the data follows a single flush. `fua`: stable media on return, so with `preflush` it also commits earlier writes. Set `fua` only where [`fua_commit`] is true.
-/// Does not tell the write observer. Nothing to flush is not an error. A failed flush fails the call and the write is not made.
+/// Does not tell the write observer. Nothing to flush is not an error. A failed flush is [`BlockError::PreFlush`] and the write is not made.
 #[inline]
-pub fn write_run(sector: u64, count: u32, buf: &[u8], preflush: bool, fua: bool) -> Result<(), ()> {
+pub fn write_run(sector: u64, count: u32, buf: &[u8], preflush: bool, fua: bool) -> Result<(), BlockError> {
     let flags = if preflush { FLAG_PREFLUSH } else { 0 } | if fua { FLAG_FUA } else { 0 };
-    Boot::quiet().submit(BlockReq { count, ..BlockReq::write(sector, buf) }.with_flags(flags)).map_err(|_| ())
+    Boot::quiet().submit(BlockReq { count, ..BlockReq::write(sector, buf) }.with_flags(flags))
 }
 
 /// Does a [`write_run`] with `fua` commit natively (Kconfig `BLK_FUA` and a device whose write command has Force Unit Access)? Otherwise durability is the [`flush`] after the writes.
@@ -504,6 +506,7 @@ pub const DISCARD: bool = !azos_limits::BLK_DISCARD_OFF;
 
 /// Why [`discard`] did not discard.
 pub use azos_drv_api::block::DiscardError;
+pub use azos_drv_api::block::Durability;
 
 /// Tell the device the sectors of `runs` (`(first, count)`) hold nothing worth keeping. A hint: the data may stay, and a later read is unspecified. The caller does not reuse the sectors until this returns.
 /// `online` is one request at a time. `batched` keeps the batch in the device. Does not tell the write observer.
@@ -554,15 +557,16 @@ pub fn raw_max_sectors() -> Option<u32> {
 }
 
 /// Queue a raw read (`write` false) or write and return at once: no register is touched and no task sleeps. [`wait_raw`] starts it.
+/// `within_ns` is the request's `deadline_ns`: 0, or the time from now in which the device must have started it.
 /// `Err` when the layer cannot take it (no queue, the hart's queue is full, or more sectors than one command). The caller falls back to [`read_raw`] / [`write_raw`].
 ///
 /// # Safety
 /// `buf` is `count * 512` bytes, valid and for a read untouched until [`wait_raw`] returns. The device never sees it: the queue copies through its own staging memory.
 // Not inlined: each crate would compile the driver's request engine again (x86_64 robot kernel: +28.7k instructions, against +6.5k).
 #[inline(never)]
-pub unsafe fn submit_raw(owner: u32, write: bool, sector: u64, count: u32, buf: *mut u8) -> Result<RawTicket, ()> {
+pub unsafe fn submit_raw(owner: u32, write: bool, sector: u64, count: u32, within_ns: u64, buf: *mut u8) -> Result<RawTicket, ()> {
     let b = crate::queue::bound().ok_or(())?;
-    on_bound!(b, hw => crate::queue::enqueue(hw, owner, write, sector, count, buf)).map(RawTicket).map_err(|_| ())
+    on_bound!(b, hw => crate::queue::enqueue(hw, owner, write, sector, count, within_ns, buf)).map(RawTicket).map_err(|_| ())
 }
 
 /// Collect `t`, running the device until the request is over, and free its slot. `Err` when the device failed it.

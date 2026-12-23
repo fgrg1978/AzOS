@@ -14,11 +14,12 @@ of the Kconfig tree and of the program metadata under userspace/:
   3. deleted again: olddefconfig drops its symbols and the console program
      falls back to the default (native sh on edge);
   4. a bad metadata line removes the generated file, so the next parse fails
-     instead of reading a stale menu;
+     instead of reading a stale menu; a file of another tree that cannot be
+     rewritten is refused with its reason;
   5. every console program the choice offers has its effect: its image in
      CONSOLE_PATH, its argv in CONSOLE_ARGS, and
      the choice offers the fixed choices and the declared console images;
-  6. every USERLAND choice has its effect on PERSONALITY_LINUX, USERSPACE_GPL, BUSYBOX
+  6. every USERLAND choice has its effect on PERSONALITY_LINUX
      and the console program, per preset default, ISA and build type.
 
     python3 tools/build/test_gen_userspace_kconfig.py      (exit 0 = all pass)
@@ -68,10 +69,6 @@ def copy_tree(dst):
     gen = "tools/build/gen_userspace_kconfig.py"
     os.makedirs(os.path.dirname(os.path.join(dst, gen)))
     shutil.copy(os.path.join(REPO, gen), os.path.join(dst, gen))
-    os.makedirs(os.path.join(dst, "third_party"))
-    for f in os.listdir(os.path.join(REPO, "third_party")):
-        if f.endswith(".fragment"):
-            shutil.copy(os.path.join(REPO, "third_party", f), os.path.join(dst, "third_party"))
     src = os.path.join(REPO, "userspace")
     for cls in sorted(os.listdir(src)):
         cdir = os.path.join(src, cls)
@@ -86,6 +83,15 @@ def copy_tree(dst):
             for f in os.listdir(pdir):
                 if f in ("Cargo.toml", "azos.toml") or f.endswith((".c", ".S")):
                     shutil.copy(os.path.join(pdir, f), out)
+    # The topic Kconfigs live alongside their subsystems; copy the sources
+    # outside config/ as well so the isolated tree can expand its presets.
+    with open(os.path.join(REPO, "config", "Kconfig")) as f:
+        sources = re.findall(r'^source "([^"]+)"', f.read(), re.MULTILINE)
+    for rel in sources:
+        if not rel.startswith("config/"):
+            out = os.path.join(dst, rel)
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            shutil.copy(os.path.join(REPO, rel), out)
 
 
 def olddefconfig(root, cfg):
@@ -122,7 +128,7 @@ def main():
         rc, log, v = defconfig(tmp, "generic-sbc-riscv64-dev", cfg)
         check(rc == 0, "edge defconfig expands")
         on = {k[len("USERSPACE_"):] for k, x in v.items()
-              if k.startswith("USERSPACE_") and x == "y"} - {"GPL", "TOPOLOGY_ROWS"}
+              if k.startswith("USERSPACE_") and x == "y"} - {"TOPOLOGY_ROWS"}
         check(on == BOARD_DEFAULT, f"edge: board images by default = topology rows ({sorted(on ^ BOARD_DEFAULT)} differ)")
         check(v.get("CONSOLE_PROGRAM_SH") == "y" and v.get("CONSOLE_PATH") == '"/fat/TERMD.ELF"'
               , "edge: console = native shell session (TERMD.ELF)")
@@ -132,7 +138,7 @@ def main():
         rc, log, v = defconfig(tmp, "generic-embedded-riscv64+board-generic", cfg)
         check(v.get("CONSOLE_PROGRAM_NONE") == "y"
               and v.get("CONSOLE_PATH") == '""', "embedded: console = none")
-        on = {k[len("USERSPACE_"):] for k, x in v.items() if k.startswith("USERSPACE_") and x == "y"} - {"GPL"}
+        on = {k[len("USERSPACE_"):] for k, x in v.items() if k.startswith("USERSPACE_") and x == "y"}
         check(v.get("DECISION_REFUSALS_DURABLE") == "y" and "SSHD" not in v and on == {"DECISD"} | ALWAYS_EMBEDDED,
               f"embedded: only the started row's image is built by default, no SSHD ({sorted(on)})")
         # Discriminates: the started image follows its start condition, and a
@@ -147,7 +153,7 @@ def main():
                     "CONFIG_USERSPACE_TOOLBOX=y\n")
         rc, log = olddefconfig(tmp, cfg)
         v2 = values(cfg)
-        on = {k[len("USERSPACE_"):] for k, x in v2.items() if k.startswith("USERSPACE_") and x == "y"} - {"GPL"}
+        on = {k[len("USERSPACE_"):] for k, x in v2.items() if k.startswith("USERSPACE_") and x == "y"}
         check(rc == 0 and on == {"TOOLBOX"} | ALWAYS_EMBEDDED,
               f"embedded: no decision records -> DECISD n; a named image is built ({sorted(on)})")
 
@@ -212,14 +218,29 @@ def main():
         # 5. Every console program has its effect.
         shutil.rmtree(bad)
         olddefconfig(tmp, cfg)
+        config = os.path.join(tmp, "config")
+        made = os.path.join(config, "Kconfig.userspace")
+        current = open(made).read()
+        for text, want in ((current, 0), ("# another tree's\n", 1)):
+            with open(made, "w") as f:
+                f.write(text)
+            os.chmod(config, 0o555)
+            try:
+                r = subprocess.run([sys.executable, os.path.join(tmp, "tools/build/gen_userspace_kconfig.py")],
+                                   capture_output=True, text=True)
+            finally:
+                os.chmod(config, 0o755)
+            check(r.returncode == want and "Traceback" not in r.stderr and ("of another tree" in r.stderr) == bool(want),
+                  f"a tree that cannot be written: {'the stale file is refused' if want else 'a current file is enough'}")
+        with open(made, "w") as f:
+            f.write(current)
         gen = open(os.path.join(tmp, "config", "Kconfig.userspace")).read()
         choice = gen[gen.index("choice CONSOLE_PROGRAM"):gen.index("endchoice")]
         members = set(re.findall(r"^config CONSOLE_PROGRAM_(\w+)$", choice, re.M))
-        check({"SH", "BUSYBOX_SH", "NONE", "HELLO"} <= members,
-              f"the choice includes the three fixed members and HELLO ({sorted(members)})")
+        check({"SH", "NONE", "HELLO"} <= members,
+              f"the choice includes the two fixed members and HELLO ({sorted(members)})")
         cases = (
             ("SH", "generic-sbc-riscv64-dev+qemu+linux+gui", '"/fat/TERMD.ELF"', '""'),
-            ("BUSYBOX_SH", "generic-sbc-riscv64-dev+qemu+linux+gui", '"/fat/BUSYBOX.ELF"', '"sh"'),
             ("NONE", "generic-sbc-riscv64-dev+qemu+linux+gui", '""', '""'),
         )
         for member, defc, path, args in cases:
@@ -229,7 +250,7 @@ def main():
                         and not ln.startswith("# CONFIG_CONSOLE_PROGRAM_")]
             with open(cfg, "w") as f:
                 f.writelines(kept)
-                f.write("CONFIG_USERSPACE_GPL=y\nCONFIG_PERSONALITY_LINUX=y\nCONFIG_BUSYBOX=y\n"
+                f.write("CONFIG_PERSONALITY_LINUX=y\n"
                         f"CONFIG_CONSOLE_PROGRAM_{member}=y\n")
             rc, log = olddefconfig(tmp, cfg)
             v = values(cfg)
@@ -295,46 +316,35 @@ def main():
             return rc, values(cfg)
 
         def member(v):
-            return [m for m in ("NATIVE", "LINUX", "BOTH") if v.get(f"USERLAND_{m}") == "y"]
+            return [m for m in ("NATIVE", "BOTH") if v.get(f"USERLAND_{m}") == "y"]
 
         for preset, want in (("GENERIC", "NATIVE"), ("ROBOT", "NATIVE"), ("INDUSTRIAL", "NATIVE"),
                              ("AUTOMOTIVE", "NATIVE"), ("FIRMWARE", "NATIVE"), ("IOT_HMI", "NATIVE"),
                              ("WEARABLE", "NATIVE"), ("GATEWAY", "NATIVE"), ("MICROVM", "NATIVE"),
-                             ("DESKTOP", "BOTH"), ("SERVER", "BOTH")):
+                             ("DESKTOP", "NATIVE"), ("SERVER", "NATIVE")):
             rc, v = userland([f"CONFIG_PRESET_{preset}=y", "CONFIG_ARCH_AARCH64=y", "CONFIG_BUILD_TYPE_DEV=y"])
             check(rc == 0 and member(v) == [want], f"USERLAND default of {preset} is {want} ({member(v)})")
         base = ["CONFIG_PRESET_GENERIC=y", "CONFIG_BUILD_TYPE_DEV=y"]
         for arch in ("RISCV64", "AARCH64", "X86_64"):
             isa = [f"CONFIG_ARCH_{arch}=y"]
             rc, v = userland(base + isa + ["CONFIG_USERLAND_NATIVE=y"])
-            check(rc == 0 and v.get("PERSONALITY_LINUX") is None and v.get("BUSYBOX") is None
-                  and v.get("USERSPACE_GPL") is None and v.get("PERSONALITY_LINUX_RUNTIME") is None
+            check(rc == 0 and v.get("PERSONALITY_LINUX") is None and v.get("PERSONALITY_LINUX_RUNTIME") is None
                   and v.get("CONSOLE_PROGRAM_SH") == "y",
-                  f"{arch} native: no Linux personality, no BusyBox, native console")
+                  f"{arch} native: no Linux personality, native console")
             rc, v = userland(base + isa + ["CONFIG_USERLAND_NATIVE=y", "CONFIG_USERSPACE_HELLO=y",
                                            "CONFIG_CONSOLE_PROGRAM_HELLO=y"])
             check(rc == 0 and v.get("CONSOLE_PROGRAM_HELLO") == "y" and v.get("USERSPACE_HELLO") == "y"
                   and v.get("CONSOLE_PATH") == '"/fat/HELLO.ELF"' and v.get("CONSOLE_ARGS") == '""',
                   f"{arch} HELLO: selected native image is on the volume with its own path and no extra arguments")
-            rc, v = userland(base + isa + ["CONFIG_USERLAND_LINUX=y"])
-            bb = arch != "X86_64"
-            check(rc == 0 and v.get("PERSONALITY_LINUX") == "y" and v.get("USERSPACE_GPL") == "y" and v.get("BUSYBOX") == "y"
-                  and (v.get("CONSOLE_PROGRAM_BUSYBOX_SH") == "y") == bb and (v.get("CONSOLE_PROGRAM_SH") == "y") != bb
-                  and v.get("CONSOLE_PATH") == ('"/fat/BUSYBOX.ELF"' if bb else '"/fat/TERMD.ELF"'),
-                  f"{arch} linux: personality, GPL, BusyBox on; console {'BusyBox' if bb else 'native (no console input in the ring-3 runtime)'}")
             rc, v = userland(base + isa + ["CONFIG_USERLAND_BOTH=y"])
-            check(rc == 0 and v.get("PERSONALITY_LINUX") == "y" and v.get("BUSYBOX") == "y" and v.get("CONSOLE_PROGRAM_SH") == "y",
-                  f"{arch} both: personality and BusyBox on, native console")
-        rc, v = userland(["CONFIG_PRESET_GENERIC=y", "CONFIG_ARCH_RISCV64=y", "CONFIG_USERLAND_LINUX=y"])
-        check(rc == 0 and v.get("PERSONALITY_LINUX") == "y" and v.get("USERSPACE_GPL") == "y" and v.get("BUSYBOX") == "y",
-              "linux in a release build: choosing it opts in to BusyBox")
+            check(rc == 0 and v.get("PERSONALITY_LINUX") == "y" and v.get("CONSOLE_PROGRAM_SH") == "y",
+                  f"{arch} both: personality on, native console")
         rc, v = userland(["CONFIG_PRESET_GENERIC=y", "CONFIG_ARCH_RISCV64=y", "CONFIG_USERLAND_BOTH=y"])
-        check(rc == 0 and v.get("PERSONALITY_LINUX") == "y" and v.get("USERSPACE_GPL") is None and v.get("BUSYBOX") is None,
-              "both in a release build: personality on, no GPL code by default")
+        check(rc == 0 and v.get("PERSONALITY_LINUX") == "y", "both in a release build: personality on")
         rc, v = userland(["CONFIG_PRESET_GENERIC=y", "CONFIG_ARCH_RISCV64=y", "CONFIG_HWCLASS_EMBEDDED=y",
-                          "CONFIG_USERLAND_LINUX=y"])
+                          "CONFIG_USERLAND_BOTH=y"])
         check(rc == 0 and member(v) == ["NATIVE"] and v.get("PERSONALITY_LINUX") is None,
-              "a small board is not offered linux or both")
+              "a small board is not offered both")
         rc, v = userland(base + ["CONFIG_ARCH_RISCV64=y", "CONFIG_USERLAND_NATIVE=y", "CONFIG_PERSONALITY_LINUX=y"])
         check(rc == 0 and v.get("PERSONALITY_LINUX") == "y" and member(v) == ["NATIVE"],
               "a value set by hand wins over the choice")

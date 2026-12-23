@@ -11,6 +11,7 @@ azos_abi = { path = "../abi" }
 azos_image = { path = "../image" }
 
 [features]
+spawn-argc-unchecked-canary = ["azos_image/spawn-argc-unchecked-canary"]
 # Gate canary (K2): writev makes one write per iovec again, so another
 # writer can land between two segments; the writev atomicity host test and
 # the Linux personality row fail.

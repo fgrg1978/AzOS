@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Exceptions of tools/lint/linux_off_proof.py: what a kernel or volume built with PERSONALITY_LINUX,
+# PERSONALITY_FOREIGN and FOREIGN_DRIVERS_LX off may still carry. One row per finding, never a count:
+# kind (sym|str|kconfig|call|file)	isa (riscv64|aarch64|x86_64|*)	regex (searched in the finding)	owner (area)	reason
+# A row that matches nothing on the ISAs of a run is red: remove it with the code it excused.
+str	*	linux,phandle	platform	Devicetree property name: older device trees give a node's handle as linux,phandle; the parser reads it, the personality is not involved
+str	*	\|?nativelinux$|nativelinux	core-abi	PersonalityId's name table: a native topology names a Linux row in order to refuse it
+str	*	a Linux row this kernel cannot run|PERSONALITY_LINUX_RUNTIME=	sched	the spawn refusal a native kernel prints for a Linux row
+str	*	linux-row-native-only	topology	the neverallow rule that keeps hardware grants off a non-native row; it holds in a native kernel too
+call	riscv64	^azos_topology::memory::(?:image|segment)_frames\b	topology	native: kernel/src/boot/launch.rs sizes the manager's image with it; riscv64 folds the call and keeps the body

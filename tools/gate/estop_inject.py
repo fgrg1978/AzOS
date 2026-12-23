@@ -274,7 +274,7 @@ def release(st, fail, fresh_heartbeat, priv_path):
     try:
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     except ImportError:
-        return fail("the release sequence signs with the 'cryptography' package: pip install cryptography")
+        return fail("the release sequence signs with the 'cryptography' package: pip install --require-hashes -r tools/build/requirements-build.txt")
     operator = Ed25519PrivateKey.from_private_bytes(open(priv_path, "rb").read())
 
     def warrant(arming, nonce):

@@ -10,8 +10,8 @@ use azos_drv_api::recovery::{Class, Recovery, Verdict};
 use azos_drvkit::Mmio;
 use azos_records::kprintln;
 use azos_drv_virtio::virtio::blk_proto::queue_of;
-use azos_drv_virtio::virtio::pci::msix_selftest::{kernel_bar, map_bars, MsiRoute, SelftestError};
-use crate::nvme_route::{self as route_math, qid_of, CpuVectors, Late, SlotNow, MAXQ, VEC_ADMIN};
+use azos_drv_virtio::virtio::pci::msix_selftest::{kernel_bar, map_bars, settle, Lease, MsiRoute, SelftestError};
+use crate::nvme_route::{self as route_math, qid_of, CpuVectors, Late, QueueTokens, SlotNow, MAXQ, VEC_ADMIN};
 pub use crate::nvme_route::{PerCpuRoute, QueueRoute};
 
 /// Every single-CPU MSI route (an IMSIC file, a local APIC) is one CPU's vectors.
@@ -24,6 +24,9 @@ impl<R: MsiRoute> CpuVectors for R {
     }
     fn isr_token(&self, vec: u16) -> u32 {
         MsiRoute::isr_token(self, vec)
+    }
+    fn release_quiesced(&mut self) {
+        MsiRoute::release_quiesced(self)
     }
 }
 use azos_dma::{Direction, DmaDomain, DmaError};
@@ -73,6 +76,8 @@ pub enum NvmeError {
     /// Not class 01:08:02, or already attached.
     NotNvme,
     AlreadyUp,
+    /// Another controller is already the block device; this one was not touched, or was stopped.
+    AlreadyBound,
     Bars(SelftestError),
     /// BAR 0 is not a memory BAR.
     NoRegisters,
@@ -116,8 +121,6 @@ struct Dev {
     queues: usize,
     /// MSI-X routed (completions raise the queues' vectors).
     irq: bool,
-    /// `QueueRoute::per_cpu`: queue `q`'s vector is on CPU `q` and raised only while that CPU runs.
-    per_cpu: bool,
     /// `CAP.TO`: how long `CSTS.RDY` may take to follow `CC.EN`.
     ready_ms: u64,
     /// The function's DMA domain: caches are maintained around its DMA when it is not coherent.
@@ -141,7 +144,6 @@ const DEV_ZERO: Dev = Dev {
     a_cid: 0,
     queues: 1,
     irq: false,
-    per_cpu: false,
     ready_ms: 0,
     dma: azos_dma::registry::fallback(),
 };
@@ -482,10 +484,14 @@ pub fn attach<C: ConfigSpace, R: QueueRoute>(
     if ACTIVE.load(Ordering::Acquire) {
         return Err(NvmeError::AlreadyUp);
     }
+    if crate::queue::bound().is_some() {
+        return Err(NvmeError::AlreadyBound);
+    }
     if !is_nvme_function(cfg, info) {
         return Err(NvmeError::NotNvme);
     }
-    let r = attach_inner(cfg, info, window, route, dma_mask, cpus);
+    let mut lease = Lease::new(route, R::release_quiesced).disarmed_by(disarm_tokens);
+    let r = attach_inner(cfg, info, window, &mut lease, dma_mask, cpus);
     if r.is_err() {
         READY.store(false, Ordering::Release);
         // SAFETY: bring-up is single-threaded.
@@ -496,6 +502,7 @@ pub fn attach<C: ConfigSpace, R: QueueRoute>(
             kprintln!("[NVME] the controller did not confirm it stopped: its queue and staging pages are not given back");
         }
     }
+    settle(&mut lease, cfg, info, r.is_ok());
     r
 }
 
@@ -518,7 +525,7 @@ fn attach_inner<C: ConfigSpace, R: QueueRoute>(
     cfg: &mut C,
     info: &FunctionInfo,
     window: &mut BarWindow,
-    route: &mut R,
+    route: &mut Lease<'_, R>,
     dma_mask: u64,
     cpus: usize,
 ) -> Result<(), NvmeError> {
@@ -532,8 +539,7 @@ fn attach_inner<C: ConfigSpace, R: QueueRoute>(
     }
     let dma = azos_dma::registry::domain_for(Some(info.bdf.requester_id()));
 
-    // Queue pairs follow CPUs, slots, and Kconfig. A CPU that never starts
-    // leaves its queue to polling, which `slot_take` uses last.
+    // Queue pairs follow CPUs, slots, and Kconfig.
     let mut queues = route_math::queues_wanted(MAXQ, SLOTS, cpus);
 
     // Vector 0 is the admin queue, vector `q` is I/O queue `q`, programmed
@@ -561,9 +567,13 @@ fn attach_inner<C: ConfigSpace, R: QueueRoute>(
         }
         azos_pci::msix_set_enable(cfg, info.bdf, &m, true);
         msix_on = azos_pci::msix_is_enabled(cfg, info.bdf, &m);
-        TOKEN_ADMIN.store(route.isr_token(VEC_ADMIN), Ordering::Relaxed);
+        *MSIX.lock_irqsave() = msix_on.then_some((table_base, m));
+        TOKENS.arm_admin(route.isr_token(VEC_ADMIN));
         for q in 0..routed {
-            TOKEN_Q[q].store(route.isr_token(qid_of(q)), Ordering::Relaxed);
+            TOKENS.arm_io(q, route.isr_token(qid_of(q)));
+            // percpu-hint: bring-up runs on the boot CPU, which takes every vector of a route that is not per CPU
+            let boot = azos_arch::Cpu::hart_id(&azos_arch::ARCH) as u32;
+            QUEUE_CPU[q].store(if route.per_cpu() { q as u32 } else { boot }, Ordering::Release);
         }
     }
     let irq = routed > 0 && msix_on;
@@ -583,7 +593,7 @@ fn attach_inner<C: ConfigSpace, R: QueueRoute>(
     if !dma.coherent() {
         kprintln!("[NVME] DMA is not cache-coherent: queue, list and staging pages are synced around every command");
     }
-    *dev = Dev { bar, dstrd: cap.dstrd, irq, per_cpu: route.per_cpu(), ready_ms: cap.ready_timeout_ms, dma, ..DEV_ZERO };
+    *dev = Dev { bar, dstrd: cap.dstrd, irq, ready_ms: cap.ready_timeout_ms, dma, ..DEV_ZERO };
     // SAFETY: as above.
     unsafe { *(&raw mut QUEUES) = [QUEUE_ZERO; MAXQ] };
     READY.store(false, Ordering::Relaxed);
@@ -686,7 +696,13 @@ fn attach_inner<C: ConfigSpace, R: QueueRoute>(
         .min(65536) as u32;
     READY.store(true, Ordering::Release);
     ACTIVE.store(true, Ordering::Release);
-    crate::queue::bind(crate::queue::Bound::Nvme);
+    if irq {
+        route.running();
+    }
+    if crate::queue::bind(crate::queue::Bound::Nvme).is_err() {
+        ACTIVE.store(false, Ordering::Release);
+        return Err(NvmeError::AlreadyBound);
+    }
 
     kprintln!("[NVME] controller {} ns{} {} sectors mode={} depth={} queues={} slots={} xfer={} KiB vwc={} discard={}",
         info.bdf, NSID, dev.capacity, if irq { "irq" } else { "poll" }, IO_DEPTH, queues, SLOTS,
@@ -696,8 +712,14 @@ fn attach_inner<C: ConfigSpace, R: QueueRoute>(
 }
 
 /// Tokens [`msi_irq`] matches: the admin vector and one per I/O queue (`u32::MAX`: none).
-static TOKEN_ADMIN: AtomicU32 = AtomicU32::new(u32::MAX);
-static TOKEN_Q: [AtomicU32; MAXQ] = [const { AtomicU32::new(u32::MAX) }; MAXQ];
+static TOKENS: QueueTokens = QueueTokens::new();
+
+/// The controller no longer answers for any vector: its identities go back to the pool.
+fn disarm_tokens() {
+    TOKENS.disarm();
+    *MSIX.lock_irqsave() = None;
+}
+
 static IRQ_TAKEN: AtomicU32 = AtomicU32::new(0);
 static IRQ_SLEPT: AtomicU32 = AtomicU32::new(0);
 /// The task asleep in [`HwQueue::wait`] (0: none). One sleeper is admitted here;
@@ -724,14 +746,61 @@ pub fn irq_counts() -> (u32, u32) {
     (IRQ_TAKEN.load(Ordering::Relaxed), IRQ_SLEPT.load(Ordering::Relaxed))
 }
 
+/// The admin and I/O vectors the controller armed, each passed to `each`: what [`msi_irq`] answers for.
+pub fn msi_tokens(mut each: impl FnMut(u32)) {
+    TOKENS.armed(&mut each);
+}
+
+/// CPU address of the MSI-X table's BAR, and the table, once the controller signals by it: [`point_queue`] rewrites an entry.
+static MSIX: azos_sync::SpinLock<Option<(usize, azos_pci::MsixInfo)>> = azos_sync::SpinLock::new(None);
+
+/// The CPU that takes each I/O queue's interrupt; `u32::MAX` for a queue whose vector is held masked.
+static QUEUE_CPU: [AtomicU32; MAXQ] = [const { AtomicU32::new(u32::MAX) }; MAXQ];
+
+/// Each I/O queue that has a vector: the queue, the vector's number in the table, its token and the CPU it lands on.
+pub fn queue_vectors(mut each: impl FnMut(usize, u16, u32, u32)) {
+    if MSIX.lock_irqsave().is_none() {
+        return;
+    }
+    for (q, cpu) in QUEUE_CPU.iter().enumerate() {
+        let token = TOKENS.io_token(q);
+        if token != u32::MAX {
+            each(q, qid_of(q), token, cpu.load(Ordering::Acquire));
+        }
+    }
+}
+
+/// Queue `q`'s vector lands on `cpu` from now on, by the message `route` gives for it (`None` inside: the one in the device stays), or on
+/// none: held masked, the queue is polled. `false`, nothing changed, when `route` has no answer. Interrupts off, one caller at a time.
+pub fn point_queue(q: usize, cpu: Option<u32>, route: impl FnOnce(u32) -> Option<Option<(u64, u32)>>) -> bool {
+    let (Some((base, m)), Some(at)) = (*MSIX.lock_irqsave(), QUEUE_CPU.get(q)) else { return false };
+    let table = kernel_bar(base);
+    let vec = qid_of(q);
+    if !azos_pci::mask_msix_entry(&table, &m, vec, true) {
+        return false;
+    }
+    let Some(cpu) = cpu else {
+        at.store(u32::MAX, Ordering::Release);
+        return true;
+    };
+    let answer = route(cpu);
+    if let Some(Some((addr, data))) = answer {
+        azos_pci::program_msix_entry(&table, &m, vec, addr, data, true);
+    }
+    if answer.is_some() {
+        at.store(cpu, Ordering::Release);
+    }
+    // A vector that was shut stays so when it could not move.
+    if at.load(Ordering::Acquire) != u32::MAX {
+        azos_pci::mask_msix_entry(&table, &m, vec, false);
+    }
+    answer.is_some()
+}
+
 /// Handle one MSI `token` in interrupt context, on any CPU.
 /// `None` if it is not ours; `Some(true)` if a waiter was woken. No device ack: that waiter reaps.
 pub fn msi_irq(token: u32) -> Option<bool> {
-    let is_io = TOKEN_Q.iter().any(|t| t.load(Ordering::Acquire) == token);
-    if !is_io && token != TOKEN_ADMIN.load(Ordering::Acquire) {
-        return None;
-    }
-    if !is_io {
+    if !TOKENS.matches(token)? {
         return Some(false);
     }
     IRQ_TAKEN.fetch_add(1, Ordering::Relaxed);
@@ -1081,8 +1150,8 @@ impl HwQueue for Nvme {
             return Claim::Dead;
         }
         // SAFETY: written once in bring-up, before `bind`.
-        let (queues, irq, per_cpu) = unsafe { (DEV.queues, DEV.irq, DEV.per_cpu) };
-        let served = route_math::served_queues(queues, irq, per_cpu, azos_percpu::cpu_online);
+        let (queues, irq) = unsafe { (DEV.queues, DEV.irq) };
+        let served = route_math::served_queues(queues, irq, |q| azos_percpu::cpu_online(QUEUE_CPU[q].load(Ordering::Relaxed) as usize));
         match slot_take(queue_of(self.cpu(), queues), queues, served) {
             Some(s) => Claim::Tag(s as u8),
             None => Claim::Busy,

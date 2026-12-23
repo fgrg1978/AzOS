@@ -11,16 +11,15 @@
 //! and the head through the kernel's direct map. Termd advances the tail. No
 //! syscall carries an event. Both sides use `azos_rings::region::SpscRing`.
 //!
-//! Kconfig `INPUTD` adds a second ring: every event, keys that became console bytes included
-//! ([`observe`]), for `userspace/services/inputd`. It arms the stream's consumer flag and
-//! futex-waits on the stream head; a push that sees the flag calls the waker [`install`]
-//! stored, after the lock is dropped.
+//! Kconfig `INPUTD` adds a stream ring of every event, console-byte keys included ([`observe`]),
+//! on the focus page `MemObj input.focus`: only the drivers and `userspace/services/inputd` map
+//! it, so termd cannot forge a key or the Secure Attention chord. inputd futex-waits on its head;
+//! a push that sees the consumer flag calls the [`install`] waker once the lock is dropped.
 //!
 //! The focus word is 0 for the console, or the generation of the task that holds the
-//! keyboard and pointer. It sits in `MemObj input.focus`, not in this region, so termd
-//! cannot write it. Producers read it on each event ([`console_holds`], `keymap::route`).
-//! [`attention`] clears it on the Secure Attention chord. Without `INPUTD` there is no
-//! focus page and the console keeps both devices.
+//! keyboard and pointer. It shares that page, so termd cannot write it. Producers read it
+//! on each event ([`console_holds`], `keymap::route`). [`attention`] clears it on the Secure
+//! Attention chord. Without `INPUTD` there is no focus page and the console keeps both devices.
 //!
 //! The ring is single-producer, but virtio-input and PS/2 can interrupt on different CPUs,
 //! so [`publish`] holds one lock across the push (a few instructions, interrupts off).
@@ -32,24 +31,22 @@
 //! driver wakes the parked reader. A push while termd is awake asks for no wake.
 
 use azos_input_wire::event::{
-    DROPS_OFFSET, FOCUS_OFFSET, REGION_TOTAL, RING_CAP, STREAM_CAP, STREAM_CONSOLE, STREAM_DROPS_OFFSET, STREAM_OFFSET,
+    DROPS_OFFSET, FOCUS_OFFSET, REGION_BYTES, RING_CAP, STREAM_CAP, STREAM_CONSOLE, STREAM_DROPS_OFFSET, STREAM_OFFSET,
 };
+pub use azos_input_wire::event::FOCUS_BYTES;
 use azos_rings::region::{RingStep, SpscRing};
 use azos_sync::SpinLock;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 // Offsets come from the wire crate, which does not see the ring type. The
-// asserts check the sizes, 64-byte alignment of the stream, and that the
+// asserts check the sizes, 64-byte alignment of the stream, and that each
 // region fits in one page.
 const _: () = assert!(DROPS_OFFSET == SpscRing::bytes(RING_CAP));
 const _: () = assert!(STREAM_DROPS_OFFSET == STREAM_OFFSET + SpscRing::bytes(STREAM_CAP));
-const _: () = assert!(STREAM_OFFSET % 64 == 0 && REGION_TOTAL <= 4096);
+const _: () = assert!(STREAM_OFFSET % 64 == 0 && REGION_BYTES <= 4096 && FOCUS_BYTES <= 4096);
 
-/// Bytes of the region: both rings and both drop counters.
-pub const RING_BYTES: usize = REGION_TOTAL;
-
-/// Used bytes of the focus page (`azos_input_wire::event::FOCUS_BYTES`).
-pub const FOCUS_BYTES: usize = azos_input_wire::event::FOCUS_BYTES;
+/// Bytes of the event region: the first ring and its drop counter.
+pub const RING_BYTES: usize = REGION_BYTES;
 
 /// Wake up to `n` waiters on the word at `offset` in region `obj`.
 /// This is the kernel's `notify_wake_kernel`. An interrupt handler may call it.
@@ -60,7 +57,7 @@ fn no_waker(_: u32, _: u32, _: u32) -> u32 {
 }
 
 /// Installed region. `base` is the kernel direct map, 0 until [`install`].
-/// `focus` is the focus page, 0 when there is none and the console holds the keyboard.
+/// `focus` is the focus page with the stream ring, 0 when there is none and the console holds the keyboard.
 #[derive(Clone, Copy)]
 struct Region {
     base: usize,
@@ -72,10 +69,10 @@ struct Region {
 static BASE: SpinLock<Region> = SpinLock::new(Region { base: 0, focus: 0, obj: 0, wake: no_waker });
 
 /// Point the event ring at `base`: at least [`RING_BYTES`] of zeroed, 64-byte
-/// aligned memory the kernel owns for good. The headers are cleared. `obj` is
-/// the region reference `wake` uses for the stream's consumer. `focus` is the
-/// focus page (at least [`FOCUS_BYTES`], under the same rules) or 0 when the
-/// build has no input server. Once, at boot, before the input lines are enabled.
+/// aligned memory the kernel owns for good. The headers are cleared. `focus` is
+/// the focus page (at least [`FOCUS_BYTES`], under the same rules) or 0 when the
+/// build has no input server. `obj` is the reference of that page `wake` uses for
+/// the stream's consumer. Once, at boot, before the input lines are enabled.
 ///
 /// # Safety
 /// `base` and `focus` must satisfy the above and stay valid and mapped for the
@@ -90,11 +87,11 @@ pub unsafe fn install(base: usize, focus: usize, obj: u32, wake: Waker) -> bool 
         return false;
     }
     SpscRing { base, cap: RING_CAP }.init();
-    SpscRing { base: base + STREAM_OFFSET, cap: STREAM_CAP }.init();
     word(base, DROPS_OFFSET).store(0, Ordering::Relaxed);
-    word(base, STREAM_DROPS_OFFSET).store(0, Ordering::Relaxed);
     if focus != 0 {
         word(focus, FOCUS_OFFSET).store(0, Ordering::Relaxed);
+        SpscRing { base: focus + STREAM_OFFSET, cap: STREAM_CAP }.init();
+        word(focus, STREAM_DROPS_OFFSET).store(0, Ordering::Relaxed);
     }
     *g = Region { base, focus, obj, wake };
     true
@@ -153,20 +150,20 @@ impl Pushed {
     }
 }
 
-/// Push `word` onto the stream ring at `base`. A full ring drops it and counts
-/// the drop. `Some(offset)` means the consumer armed a sleep: wake the word at
-/// that offset. Public so the host suite can drive it with `INPUTD` off.
-pub fn stream_push(base: usize, word: u64) -> Option<u32> {
-    let ring = SpscRing { base: base + STREAM_OFFSET, cap: STREAM_CAP };
+/// Push `word` onto the stream ring of the focus page at `focus`. A full ring drops it and counts
+/// the drop. `Some(offset)` means the consumer armed a sleep: wake the word at that offset.
+/// Public so the host suite can drive it with `INPUTD` off.
+pub fn stream_push(focus: usize, word: u64) -> Option<u32> {
+    let ring = SpscRing { base: focus + STREAM_OFFSET, cap: STREAM_CAP };
     match ring.try_push(word) {
         RingStep::Blocked => {
-            let d = self::word(base, STREAM_DROPS_OFFSET);
+            let d = self::word(focus, STREAM_DROPS_OFFSET);
             // The caller holds the lock, so only one producer updates this.
             d.store(d.load(Ordering::Relaxed).wrapping_add(1), Ordering::Release);
             None
         }
         RingStep::Done => None,
-        RingStep::DoneWake { addr } => Some((addr - base) as u32),
+        RingStep::DoneWake { addr } => Some((addr - focus) as u32),
     }
 }
 
@@ -185,7 +182,7 @@ pub fn observe(word: u64, console: bool) {
     }
     let g = BASE.lock();
     let r = *g;
-    let wake = if r.base != 0 { stream_push(r.base, tagged(word, console)) } else { None };
+    let wake = if r.focus != 0 { stream_push(r.focus, tagged(word, console)) } else { None };
     drop(g);
     if let Some(off) = wake {
         (r.wake)(r.obj, off, 1);
@@ -201,7 +198,7 @@ pub fn publish(word: u64, console: bool) -> Pushed {
     if r.base == 0 {
         return Pushed::Lost;
     }
-    let wake = if azos_limits::INPUTD { stream_push(r.base, tagged(word, console)) } else { None };
+    let wake = if azos_limits::INPUTD && r.focus != 0 { stream_push(r.focus, tagged(word, console)) } else { None };
     let ring = SpscRing { base: r.base, cap: RING_CAP };
     let pushed = match ring.try_push(word) {
         RingStep::Blocked => {

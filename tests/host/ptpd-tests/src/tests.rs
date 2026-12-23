@@ -4,6 +4,7 @@
 
 use crate::bmc::{self, Dataset, Table};
 use crate::link;
+use crate::masters::Masters;
 use crate::port::{self, Config, Event, Host, Port, Sampled};
 use crate::wire::{self, flag, mt, Announce, Body, Header, ParseError, PortId, MSG_MAX};
 use core::cmp::Ordering;
@@ -31,13 +32,15 @@ struct World {
     tx_wall: i128,
     refuse_send: bool,
     samples: Vec<(i64, u64)>,
+    /// The `trusted` flag of each sample, in order.
+    trusted: Vec<bool>,
     events: Vec<Event>,
     verdict: Sampled,
 }
 
 impl World {
     fn new() -> World {
-        World { sent: Vec::new(), tx_wall: 0, refuse_send: false, samples: Vec::new(), events: Vec::new(), verdict: Sampled::Slewed }
+        World { sent: Vec::new(), tx_wall: 0, refuse_send: false, samples: Vec::new(), trusted: Vec::new(), events: Vec::new(), verdict: Sampled::Slewed }
     }
 
     fn last_sent(&self) -> (Header, Body) {
@@ -54,8 +57,9 @@ impl Host for World {
         Some(self.tx_wall)
     }
 
-    fn sample(&mut self, offset_ns: i64, delay_ns: u64) -> Sampled {
+    fn sample(&mut self, offset_ns: i64, delay_ns: u64, trusted: bool) -> Sampled {
         self.samples.push((offset_ns, delay_ns));
+        self.trusted.push(trusted);
         self.verdict
     }
 
@@ -123,7 +127,7 @@ fn response_msg(ts: u8, ty: u8, domain: u8, src: PortId, seq: u16, flags: u16, c
 }
 
 fn e2e_port(domain: u8) -> Port {
-    Port::new(Config { domain, identity: SLAVE })
+    Port::new(Config { domain, identity: SLAVE, masters: Masters::ANY })
 }
 
 /// Two Announces from `gm` so it qualifies. Returns monotonic 2 s.
@@ -403,6 +407,23 @@ fn a_clock_ahead_of_the_master_gets_a_negative_offset() {
     p.tick(&mut w, now);
     answer_delay_req(&mut p, &mut w, net, now, gm, T0 + 100 * US);
     assert_eq!(w.samples, vec![(-12_000_000, 100_000)]);
+}
+
+/// A sample is offered as trusted only when the master that gave it is pinned by the row.
+#[test]
+fn pinned_master_samples_trusted() {
+    let net = Net { theta: 0, d_ms: 50 * US, d_sm: 50 * US };
+    for (pinned, want) in [(&[GM_A][..], true), (&[][..], false)] {
+        let mut p = Port::new(Config { domain: 0, identity: SLAVE, masters: Masters::new(&[GM_A], pinned) });
+        let mut w = World::new();
+        let gm = pid(GM_A);
+        let now = qualify(&mut p, &mut w, 0, 0, gm, flags_utc(), &announce_body(GM_A, 128));
+        deliver_sync(&mut p, &mut w, net, now, gm, 1, T0, 0);
+        w.tx_wall = T0 + 100 * US;
+        p.tick(&mut w, now);
+        answer_delay_req(&mut p, &mut w, net, now, gm, T0 + 100 * US);
+        assert_eq!(w.trusted, vec![want], "pinned: {pinned:?}");
+    }
 }
 
 #[test]

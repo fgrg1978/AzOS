@@ -29,7 +29,7 @@ impl<R: Remote> Transport for Loop<'_, '_, R> {
 struct Files<'a> {
     vol: &'a RefCell<MemVol>,
     named: Vec<(&'static [u8], Vec<u8>)>,
-    next: u32,
+    next: azos_abi::cap::HandleWord,
 }
 
 impl Opener for Files<'_> {
@@ -65,7 +65,7 @@ fn the_command_line_is_read_exactly() {
     let ab = "ab".repeat(32);
     assert!(matches!(cli::parse(&args(&["remove", &ab])), Ok(Cmd::Remove(id)) if id[0] == 0xab));
     let zz = "zz".repeat(32);
-    for bad in [&[][..], &["install"], &["list", "x"], &["fetch", "x"], &["remove", "abc"], &["remove", &zz], &["format"], &["admit", "a", "b"]] {
+    for bad in [&[][..], &["install"], &["list", "x"], &["fetch", "x"], &["remove", "abc"], &["remove", &zz], &["remove", "0a0b0c0d.PKG"], &["remove", "X.PKG"], &["format"], &["admit", "a", "b"]] {
         assert!(parsed(bad).is_err(), "{bad:?}");
     }
 }
@@ -120,6 +120,31 @@ fn the_tool_installs_lists_and_removes_through_the_installer() {
     assert_eq!((r, out.as_str()), (Ok(0), ""));
 }
 
+/// The tool names the file that cannot be read and removes it by that name.
+#[test]
+fn tool_discards_an_unread_file() {
+    let d = Device0::with_signers(&signer_text("acme", &author(), CEILING));
+    let vol = RefCell::new(MemVol::device(&d, &owner()));
+    let mut work = Box::new(Work::new());
+    let mut topo = Box::new(Topology::empty());
+    let svc = RefCell::new(Service::new(Shared(&vol), NoRemote, &mut work, &mut topo, *owner().verifying_key().as_bytes(), device()));
+    let mut c = PackagesClient::new(Loop(&svc));
+    let mut files = Files { vol: &vol, named: vec![(b"/fat/ACME.AZP", build(&Spec::acme(), &author()))], next: 0 };
+    assert_eq!(run(&["install", "/fat/ACME.AZP"], &mut files, &mut c).0, Ok(0));
+    let path = vol.borrow().staged()[0].clone();
+    let name = path.strip_prefix("/fat/PKG/").unwrap();
+    let (r, out) = run(&["remove", name], &mut files, &mut c);
+    assert_eq!((r, out.contains("by its id")), (Ok(1), true), "{out}");
+    vol.borrow_mut().unread = Some(path.clone().into_bytes());
+    for cmd in [&["list"][..], &["install", "/fat/ACME.AZP"]] {
+        let (r, out) = run(cmd, &mut files, &mut c);
+        assert_eq!((r, out.contains(&format!("pkg remove {name}"))), (Ok(1), true), "{out}");
+    }
+    let (r, out) = run(&["remove", name], &mut files, &mut c);
+    assert_eq!((r, out.starts_with("removed: ")), (Ok(0), true), "{out}");
+    assert!(vol.borrow().staged().is_empty());
+}
+
 /// The step names a status prints match the steps `azos_pkg` numbers.
 #[test]
 fn every_refusal_prints_the_name_of_its_step() {
@@ -157,6 +182,8 @@ fn every_refusal_prints_the_name_of_its_step() {
         (Refusal::Upgrade(azos_pkg::index::UpgradeWhy::BelowFloor), "below the security floor"),
         (Refusal::FloorQuota(5), "floor quota"),
         (Refusal::OutsideReceives { row: 0, receive: 0 }, "receives"),
+        (Refusal::DeferredFiller(0), "deferred filler"),
+        (Refusal::Profile(0), "profile"),
     ];
     for (r, name) in cases {
         assert_eq!(azos_packages::step_name(r.code()), name, "{r:?}");

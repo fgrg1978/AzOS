@@ -60,6 +60,7 @@ typedef unsigned char u8;
 #define AT_FDCWD   (-100L)
 #define O_RDONLY   0
 #define O_WRONLY   1
+#define O_RDWR     2
 #define O_CREAT    0100
 #define O_TRUNC    01000
 #define O_CLOEXEC  02000000
@@ -577,9 +578,9 @@ static void stage_signals(void)
     check("signal delivered at an interrupt", cs == 9, "status", cs);
 }
 
-// When a nonleader execs, it takes the original PID and keeps its signal mask.
+// When a nonleader execs, the image has the original PID and the thread's signal mask.
 // Queue one process-directed and one thread-directed signal to test both sets.
-// Canary `exec-sig-handover-canary`: the new image loses the process-directed signal.
+// Canary `exec-sig-handover-canary`: the new image loses the thread's signal and its mask.
 
 #define SIGHUP   1
 #define SIGALRM 14
@@ -626,7 +627,8 @@ __asm__(".globl lx_thread_spawn\n"
         "1: ret\n");
 #endif
 
-static char exsig_stack[16384] __attribute__((aligned(16)));
+// The signal and robust-list stages each spawn their thread in a separate fork child.
+static char thread_stack[16384] __attribute__((aligned(16)));
 static volatile int exsig_winch;
 static void on_winch(int s, void *info, void *uc) { (void)info; (void)uc; if (s == SIGWINCH) exsig_winch = 1; }
 
@@ -687,7 +689,7 @@ static void stage_exec_signals(void)
         lx_sc4(NR_rt_sigprocmask, 2 /* SIG_SETMASK */, &lm, 0, 8);
         lx_sc2(NR_kill, lx_sc0(NR_getpid), SIGUSR2);
         // CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD
-        i64 t = lx_thread_spawn(0x10f00, exsig_stack + sizeof exsig_stack, exsig_thread);
+        i64 t = lx_thread_spawn(0x10f00, thread_stack + sizeof thread_stack, exsig_thread);
         if (t <= 0) lx_sc1(NR_exit_group, 0x32);
         // The leader must stay alive until the other thread execs.
         i64 end = mono_ns() + 10000000000L;
@@ -730,7 +732,6 @@ static struct rb_ent rb_e1, rb_e2, rb_e3, rb_e4;
 static struct { u64 next; i64 off; u64 pending; } rb_head;
 static volatile int rb_ready;
 static volatile i64 rb_badlen, rb_set;
-static char rb_stack[16384] __attribute__((aligned(16)));
 
 static void nap(long ms)
 {
@@ -768,7 +769,7 @@ static void stage_robust(void)
     i64 pid = lx_sc6(NR_clone, 17, 0, 0, 0, 0, 0);
     if (pid == 0) {
         int bits = 0;
-        i64 t = lx_thread_spawn(0x10f00, rb_stack + sizeof rb_stack, rb_thread);
+        i64 t = lx_thread_spawn(0x10f00, thread_stack + sizeof thread_stack, rb_thread);
         if (t <= 0) lx_sc1(NR_exit_group, 0x4f);
         i64 end = mono_ns() + 5000000000L;
         while (!rb_ready && mono_ns() < end)
@@ -803,6 +804,43 @@ static void stage_robust(void)
     check("robust: a thread's exit releases the robust locks it held", code == ROBUST_OK, "status", code);
 }
 
+// An exec releases the robust locks of the image it replaces. The word is in a file two processes map: the TID it names lives
+// on, so nobody would ever find its owner dead. The new image registers no list, so its exit does not touch the word.
+// Canary `robust-list-canary`: the word keeps the TID.
+static struct rb_ent *rb_map(void)
+{
+    i64 fd = lx_sc4(NR_openat, AT_FDCWD, "/tmp/LXHELLO/LXROBUST", O_RDWR, 0);
+    i64 m = fd >= 0 ? lx_sc6(NR_mmap, 0, 4096, 3, 1 /* MAP_SHARED */, fd, 0) : fd;
+    return m > 0 ? (struct rb_ent *)m : 0;
+}
+
+static void stage_robust_exec(void)
+{
+    static const char zeros[sizeof(struct rb_ent)];
+    i64 fd = lx_sc4(NR_openat, AT_FDCWD, "/tmp/LXHELLO/LXROBUST", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    i64 n = fd >= 0 ? lx_sc3(NR_write, fd, zeros, sizeof zeros) : fd;
+    if (fd >= 0) lx_sc1(NR_close, fd);
+    i64 pid = n == (i64)sizeof zeros ? lx_sc6(NR_clone, 17, 0, 0, 0, 0, 0) : -1;
+    if (pid == 0) {
+        struct rb_ent *e = rb_map();
+        if (!e) lx_sc1(NR_exit_group, 0x4e);
+        e->lock = (u32)lx_sc0(NR_gettid);
+        e->next = (u64)&rb_head;
+        rb_head.next = (u64)&e->next;
+        rb_head.off = -8;
+        rb_head.pending = 0;
+        lx_sc2(NR_set_robust_list, &rb_head, 24);
+        char *argv[] = { "lxhello", "exec-child", 0 };
+        lx_sc3(NR_execve, "/proc/self/exe", argv, 0);
+        lx_sc1(NR_exit_group, 0x4f);
+    }
+    struct rb_ent *e = pid > 0 ? rb_map() : 0;
+    int code = pid > 0 ? wait_status(pid) : -1;
+    u32 word = e ? e->lock : 0;
+    put("lx: robust: exec status="); putn(code); put(" word="); putn(word); flush();
+    check("robust: an exec releases the locks the old image held", code == 7 && word == FUTEX_OWNER_DIED, "word", word);
+}
+
 // Exec ends the only thread eligible to take SIGUSR1. Either its handler
 // wrote to the pipe before exec, or the new image must find SIGUSR1 pending.
 // Canary `canary=sig-exit-drop` (ktest `signal_retarget_on_thread_detach`) drops it.
@@ -810,7 +848,6 @@ static void stage_robust(void)
 #define RETARGET_OK 0x60
 static volatile int rt_ready, rt_wfd = -1;
 static volatile u32 rt_park;
-static char rt_stack[16384] __attribute__((aligned(16)));
 static void on_rt(int s, void *info, void *uc)
 {
     (void)s; (void)info; (void)uc;
@@ -848,7 +885,7 @@ static void stage_sig_retarget(void)
         set_handler(SIGUSR1, on_rt, 0);
         u64 m = sigbit(SIGUSR1);
         lx_sc4(NR_rt_sigprocmask, 2 /* SIG_SETMASK */, &m, 0, 8);
-        i64 t = lx_thread_spawn(0x10f00, rt_stack + sizeof rt_stack, rt_thread);
+        i64 t = lx_thread_spawn(0x10f00, thread_stack + sizeof thread_stack, rt_thread);
         if (t <= 0) lx_sc1(NR_exit_group, 0x5f);
         i64 end = mono_ns() + 5000000000L;
         while (!rt_ready && mono_ns() < end)
@@ -1096,7 +1133,6 @@ __asm__(".globl lx_clone_thread\n"
 
 #define TH_FLAGS 0x350f00   /* VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|PARENT_SETTID|CHILD_CLEARTID */
 #define TH_FLAGS_NOCLEAR 0x150f00
-static char th_stack[16384] __attribute__((aligned(16)));
 static char th_stack2[16384] __attribute__((aligned(16)));
 static volatile u32 th_ctid, th_ptid, th_word2;
 static volatile i64 th_tid_seen, th_pid_seen, th_ran;
@@ -1132,7 +1168,7 @@ static void stage_rt_threads(void)
 {
     i64 me = lx_sc0(NR_getpid);
     th_ctid = 1;
-    i64 t = lx_clone_thread(TH_FLAGS, th_stack + sizeof th_stack, (void *)&th_ptid, 0, (void *)&th_ctid, th_body);
+    i64 t = lx_clone_thread(TH_FLAGS, thread_stack + sizeof thread_stack, (void *)&th_ptid, 0, (void *)&th_ctid, th_body);
     int joined = t > 0 && th_join(&th_ctid);
     check("rt: threads", t > 0 && t != me && joined && th_ran == 1 && th_tid_seen == t && th_pid_seen == me
           && th_ptid == (u32)t && lx_sc0(NR_gettid) == me, "tid", t);
@@ -1145,7 +1181,7 @@ static void stage_rt_threads(void)
     // thread runs; the thread's exit_group(5) is the process's status.
     i64 c = lx_sc6(NR_clone, 17, 0, 0, 0, 0, 0);
     if (c == 0) {
-        i64 u = lx_clone_thread(TH_FLAGS_NOCLEAR, th_stack + sizeof th_stack, 0, 0, 0, th_group_exit);
+        i64 u = lx_clone_thread(TH_FLAGS_NOCLEAR, thread_stack + sizeof thread_stack, 0, 0, 0, th_group_exit);
         if (u <= 0) lx_sc1(NR_exit_group, 99);
         lx_sc1(NR_exit, 3);
     }
@@ -1622,6 +1658,7 @@ static void run(i64 *sp)
     stage_signals();
     stage_exec_signals();
     stage_robust();
+    stage_robust_exec();
     stage_sig_retarget();
     stage_udf();
     stage_orphans();

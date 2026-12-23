@@ -13,14 +13,14 @@ use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::AtomicU32;
 
 use azos_abi::{
+    error::Status,
     ushell::{
-        Move, SpawnReq, SPAWN_ARGC_MAX, SPAWN_ARGV_MAX, SPAWN_CWD_MAX, SPAWN_ENVC_MAX, SPAWN_ENV_MAX,
-        SPAWN_F_CONSOLE_IN, SPAWN_F_DOMAIN_CAP, SPAWN_MAX_MOVES, SPAWN_REQ_VERSION,
+        Move, Role, SPAWN_REQ_SIZE, SPAWN_F_CONSOLE_IN, SPAWN_F_DOMAIN_CAP,
     },
 };
 
 use super::{
-    check, errno_of,
+    errno_of,
     fdtab::{self, Kind, OpenFile},
     fs, pure,
     time::now_ns,
@@ -29,7 +29,7 @@ use crate::{
     c_str::CStr,
     error::{Errno, Result},
     header::{
-        errno::{E2BIG, EBADF, ECHILD, EINVAL, EMFILE, ENAMETOOLONG, ETIMEDOUT},
+        errno::{E2BIG, EACCES, EBADF, ECHILD, EINVAL, EMFILE, ENOMEM, ETIMEDOUT},
         fcntl::AT_FDCWD,
         spawn::{posix_spawn_file_actions_t, posix_spawnattr_t, Action},
         sys_wait::WNOHANG,
@@ -48,18 +48,18 @@ pub(crate) unsafe fn futex_wait(addr: *mut u32, val: u32, deadline: Option<&time
     // Callers race on this word only through atomics.
     let word = unsafe { &*addr.cast::<AtomicU32>() };
     let timeout = match deadline {
-        None => 0,
+        None => azos_libsys::WAIT_FOREVER,
         Some(d) => {
             let at = (d.tv_sec as u64).saturating_mul(azos_abi::time::NS_PER_SEC).saturating_add(d.tv_nsec as u64);
             pure::futex_timeout(at, now_ns()).ok_or(Errno(ETIMEDOUT))?
         }
     };
-    check(azos_libsys::futex_wait(word, val, timeout)).map(|_| ())
+    azos_libsys::futex::wait(word, val, timeout).map_err(errno_of)
 }
 
 pub(crate) unsafe fn futex_wake(addr: *mut u32, num: u32) -> Result<u32> {
     let word = unsafe { &*addr.cast::<AtomicU32>() };
-    check(azos_libsys::futex_wake(word, num)).map(|n| n as u32)
+    azos_libsys::futex::wake(word, num).map_err(errno_of)
 }
 
 /// Slot 0 on the new stack. `pthread::create` pushes, low address first:
@@ -78,7 +78,7 @@ extern "C" fn thread_entry(_zero: u64, _sp: u64, words: u64) -> ! {
     }
 }
 
-/// `OsTid` is the TCB address. `SYS_GETPID` names the process, and a thread
+/// `OsTid` is the TCB address. `getpid` names the process, and a thread
 /// cannot read its own task id. The creator and `current_os_tid` both see the TCB.
 pub(crate) fn os_tid_of(tcb: usize) -> OsTid {
     OsTid { thread_id: tcb }
@@ -90,7 +90,7 @@ pub(crate) unsafe fn rlct_clone(stack: *mut usize) -> Result<OsTid> {
     let tls = unsafe { thread_pointer_for(stack) };
     // The TCB names the thread. The native handle is closed immediately.
     let _ = azos_libsys::thread::create_with_tls(thread_entry, sp, stack as u64, core::ptr::null_mut(), tls)
-        .map_err(|e| errno_of(-(e.code() as isize)))?;
+        .map_err(errno_of)?;
     // words[3] is the new thread's TCB.
     Ok(os_tid_of(unsafe { *stack.add(3) }))
 }
@@ -107,34 +107,35 @@ unsafe fn thread_pointer_for(stack: *mut usize) -> u64 {
     }
 }
 
-/// Unreaped children, pid to domain handle. `SYS_STOP` takes the handle.
-/// `waitpid` closes it when the child is reaped.
-static CHILDREN: Mutex<Vec<(pid_t, u32)>> = Mutex::new(Vec::new());
+/// Unreaped children. `SYS_STOP` takes the handle. `waitpid` closes it when the child is reaped.
+static CHILDREN: Mutex<Vec<pure::Child>> = Mutex::new(Vec::new());
 
 /// Domain handle of an unreaped child this process spawned.
-pub(crate) fn child_domain(pid: pid_t) -> Option<u32> {
-    CHILDREN.lock().iter().find(|(p, _)| *p == pid).map(|&(_, h)| h)
+pub(crate) fn child_domain(pid: pid_t) -> Option<azos_abi::cap::HandleWord> {
+    CHILDREN.lock().iter().find(|c| c.pid == pid).map(|c| c.handle)
 }
 
-/// Reaped. Drop the domain handle.
-fn forget_child(pid: pid_t) {
+/// The child that ran as `task` is reaped: its pid, and its domain handle dropped.
+fn forget_child(task: u32) -> pid_t {
     let mut kids = CHILDREN.lock();
-    if let Some(i) = kids.iter().position(|(p, _)| *p == pid) {
-        let (_, handle) = kids.swap_remove(i);
+    let pid = pure::reaped_pid(&kids, task);
+    if let Some(i) = kids.iter().position(|c| c.task == task) {
+        let handle = kids.swap_remove(i).handle;
         drop(kids);
-        let _ = azos_libsys::close_typed(handle);
+        let _ = azos_libsys::caps::close(handle);
     }
+    pid
 }
 
-/// Non-blocking `DOMAIN_WAIT`. `DOMAIN_SELF` means any child. On success,
-/// `code` holds the child's note. `TimedOut` means it is still running.
-fn domain_wait(handle: u32, code: &mut i32) -> isize {
+/// Non-blocking `DOMAIN_WAIT`: the task reaped, and its note in `code`. `DOMAIN_SELF` means any child. `TimedOut` means it is still running.
+fn domain_wait(handle: azos_abi::cap::HandleWord, code: &mut i32) -> core::result::Result<u32, Status> {
     use azos_abi::invoke::DOMAIN_WAIT;
     let (r, rep) = azos_libsys::invoke(handle, DOMAIN_WAIT, [0, 0, 0, 0]);
-    if r > 0 {
-        *code = rep[0] as u32 as i32;
+    if r < 0 {
+        return Err(Status::from_syscall_ret(r as i64).unwrap_or(Status::Io));
     }
-    r
+    *code = rep[0] as u32 as i32;
+    Ok(r as u32)
 }
 
 pub(crate) fn waitpid(pid: pid_t, stat_loc: Option<crate::out::Out<c_int>>, options: c_int) -> Result<pid_t> {
@@ -145,7 +146,7 @@ pub(crate) fn waitpid(pid: pid_t, stat_loc: Option<crate::out::Out<c_int>>, opti
             // Only a child spawned here can be waited on.
             domain_wait(child_domain(pid).ok_or(Errno(ECHILD))?, &mut code)
         } else if pid == -1 {
-            domain_wait(azos_abi::invoke::DOMAIN_SELF.as_raw(), &mut code)
+            domain_wait(azos_abi::invoke::DOMAIN_SELF.to_word(), &mut code)
         } else {
             // A process group is not a native object.
             return Err(Errno(ECHILD));
@@ -153,13 +154,13 @@ pub(crate) fn waitpid(pid: pid_t, stat_loc: Option<crate::out::Out<c_int>>, opti
         match pure::wait_step(r, options & WNOHANG != 0) {
             pure::WaitStep::NotYet => return Ok(0),
             pure::WaitStep::Again => azos_libsys::sleep(1),
-            pure::WaitStep::Fail(w) => return Err(errno_of(w)),
-            pure::WaitStep::Reaped(tid) => {
-                forget_child(tid as pid_t);
+            pure::WaitStep::Fail(s) => return Err(errno_of(s)),
+            pure::WaitStep::Reaped(task) => {
+                let pid = forget_child(task);
                 if let Some(s) = stat_loc.as_mut() {
                     s.write(pure::wait_status(code));
                 }
-                return Ok(tid as pid_t);
+                return Ok(pid);
             }
         }
     }
@@ -184,12 +185,10 @@ pub(crate) unsafe fn spawn(
         // No `envp`: pass this process's environment.
         None => environ_iter().map(|v| unsafe { CStr::from_ptr(v) }.to_bytes()).collect(),
     };
-    let (argv_blob, argc) = blob(args.into_iter(), SPAWN_ARGC_MAX, SPAWN_ARGV_MAX)?;
-    let (env_blob, envc) = blob(envs.into_iter(), SPAWN_ENVC_MAX, SPAWN_ENV_MAX)?;
+    let (argv_blob, _) = blob(args.into_iter(), u32::MAX as usize, u32::MAX as usize)?;
+    let (env_blob, _) = blob(envs.into_iter(), u32::MAX as usize, u32::MAX as usize)?;
 
-    // The child starts from the caller's fds 0..8 that are not close-on-exec,
-    // then the file actions, in order.
-    let mut child: Vec<Option<Arc<OpenFile>>> = fdtab::inheritable();
+    let mut child = fdtab::spawn_slots();
     let mut cwd = fs::cwd_abs();
     if let Some(fac) = fac {
         for action in fac {
@@ -199,18 +198,17 @@ pub(crate) unsafe fn spawn(
                     let opened = fs::openat(AT_FDCWD, CStr::borrow(&path), flag, mode)?;
                     let file = fdtab::get(opened);
                     let _ = fdtab::close(opened);
-                    child[slot] = Some(file?);
+                    child[slot] = Some((file?, flag & crate::header::fcntl::O_CLOEXEC != 0));
                 }
-                Action::Close(fd) => child[child_slot(fd)?] = None,
+                Action::Close(fd) => {
+                    let i = usize::try_from(fd).ok().filter(|&i| i < child.len()).ok_or(Errno(EBADF))?;
+                    child[i] = None;
+                }
                 Action::Dup2(from, to) => {
                     let to = child_slot(to)?;
-                    // An fd inside the child table is what the child has so far.
-                    // A larger one is still the caller's. Only 0..=7 can be handed over.
-                    let file = match usize::try_from(from) {
-                        Ok(f) if f < child.len() => child[f].clone().ok_or(Errno(EBADF))?,
-                        _ => fdtab::get(from)?,
-                    };
-                    child[to] = Some(file);
+                    let from = usize::try_from(from).map_err(|_| Errno(EBADF))?;
+                    let (file, _) = child.get(from).and_then(Option::as_ref).ok_or(Errno(EBADF))?;
+                    child[to] = Some((file.clone(), false));
                 }
                 Action::Chdir(path) => cwd = fs::resolve_cwd(path.as_bytes())?,
                 // A directory fd cannot become the cwd. See `fs::fchdir`.
@@ -218,30 +216,34 @@ pub(crate) unsafe fn spawn(
             }
         }
     }
-    // `cwd` includes the NUL and has to fit the request.
-    if cwd.len() > SPAWN_CWD_MAX + 1 {
-        return Err(Errno(ENAMETOOLONG));
+    let mut flags = SPAWN_F_DOMAIN_CAP;
+    let mut moves = pure::ChildMoves::new();
+    let mut cwd_dir = None;
+    // A strict subdirectory can be minted, but the current jail cannot yet be aliased.
+    if cwd == b"/\0" && azos_libsys::fs::startup_dir().is_some() {
+        return Err(Errno(EACCES));
     }
-
-    let mut req = SpawnReq {
-        version: SPAWN_REQ_VERSION,
-        argv_ptr: if argv_blob.is_empty() { 0 } else { argv_blob.as_ptr() as u64 },
-        argv_bytes: argv_blob.len() as u32,
-        argc,
-        env_ptr: if env_blob.is_empty() { 0 } else { env_blob.as_ptr() as u64 },
-        env_bytes: env_blob.len() as u32,
-        envc,
-        cwd_ptr: cwd.as_ptr() as u64,
-        flags: SPAWN_F_DOMAIN_CAP,
-        ..SpawnReq::default()
-    };
+    if cwd != b"/\0" {
+        let root = azos_libsys::fs::root().map_err(errno_of)?;
+        use azos_abi::{cap::{CapError, CapPerms}, call_error::FsError};
+        let mut rights = CapPerms::RW;
+        let name = azos_libsys::below_root(&cwd);
+        let mut dir = azos_libsys::fs::subdir(root, name, rights);
+        if matches!(dir, Err(FsError::Denied | FsError::Cap(CapError::MissingPerms))) {
+            rights = CapPerms::READ;
+            dir = azos_libsys::fs::subdir(root, name, rights);
+        }
+        let dir = dir.map_err(errno_of)?;
+        moves.push(Move::handle(Role::Dir, dir.raw() as u64).with_perms(rights)).map_err(|_| Errno(EMFILE))?;
+        cwd_dir = Some(dir);
+    }
     let mut moved: Vec<Arc<OpenFile>> = Vec::new();
     // Pipe ends the child receives, plus the region cap the lend list names.
     // The kernel counts those ends during spawn.
-    let mut pipes: Vec<(Arc<OpenFile>, u32)> = Vec::new();
+    let mut pipes: Vec<(Arc<OpenFile>, azos_abi::cap::HandleWord)> = Vec::new();
     let mut console = false;
     for (fd, f) in child.iter().enumerate() {
-        let Some(f) = f else { continue };
+        let Some((f, false)) = f else { continue };
         // A directory fd is not a handle the child can hold.
         if f.kind == Kind::Dir {
             continue;
@@ -249,14 +251,14 @@ pub(crate) unsafe fn spawn(
         let role = match pure::child_fd(fd, f.kind == Kind::Console) {
             Some(pure::ChildFd::Role(r)) => r,
             Some(pure::ChildFd::ConsoleIn) => {
-                req.flags |= SPAWN_F_CONSOLE_IN;
+                flags |= SPAWN_F_CONSOLE_IN;
                 continue;
             }
             Some(pure::ChildFd::Console) => {
                 console = true;
                 continue;
             }
-            None => continue,
+            None => return Err(Errno(EMFILE)),
         };
         let handle = match f.kind {
             Kind::File => f.handle,
@@ -264,53 +266,58 @@ pub(crate) unsafe fn spawn(
             // kernel copies it; this process keeps its end. `Role::reads` has
             // to match: a read end only as `In`, a write end as the rest.
             Kind::Pipe => {
-                use azos_libsys::pipe::End;
-                match (azos_libsys::pipe::end_of(f.handle), role.reads()) {
-                    (Some(End::Read), true) | (Some(End::Write), false) => {}
-                    (Some(_), _) => return Err(Errno(EINVAL)),
-                    (None, _) => return Err(Errno(EBADF)),
+                let end = f.pipe()?;
+                if end.writes() == role.reads() {
+                    return Err(Errno(EINVAL));
                 }
                 match pipes.iter().find(|(p, _)| Arc::ptr_eq(p, f)) {
                     Some((_, cap)) => *cap,
-                    None => match azos_libsys::pipe::region_of(f.handle) {
+                    None => match azos_libsys::pipe::region_of(end) {
                         Ok((cap, _)) => {
                             pipes.push((f.clone(), cap));
                             cap
                         }
-                        Err(e) => return Err(super::errno_code(e.code())),
+                        Err(e) => return Err(errno_of(e)),
                     },
                 }
             }
             Kind::Console | Kind::Dir => continue,
         };
-        if req.nmoves as usize == SPAWN_MAX_MOVES {
-            return Err(Errno(EMFILE));
-        }
-        req.moves[req.nmoves as usize] = Move::handle(role, handle);
-        req.nmoves += 1;
+        let at = if f.kind == Kind::File { super::fs::place_of(f) } else { 0 };
+        moves.push(Move::handle(role, handle as u64).starting_at(at)).map_err(|_| Errno(EMFILE))?;
         if f.kind == Kind::File && !moved.iter().any(|m| Arc::ptr_eq(m, f)) {
             moved.push(f.clone());
         }
     }
     if console {
-        if req.nmoves as usize == SPAWN_MAX_MOVES {
-            return Err(Errno(EMFILE));
-        }
-        req.moves[req.nmoves as usize] = Move::console();
-        req.nmoves += 1;
+        moves.push(Move::console()).map_err(|_| Errno(EMFILE))?;
     }
 
-    let launch = azos_libsys::domain::launch_for(&image).map_err(|e| errno_of(e.word()))?;
-    let tid = check(azos_libsys::spawn_ex(launch, &image, Some(&mut req)))?;
-    // `domain_cap` is what `kill` stops the child with. Zero means this build has no domain handles.
-    if req.domain_cap != 0 {
-        CHILDREN.lock().push((tid as pid_t, req.domain_cap));
+    let moves = moves.as_slice();
+    let size = SPAWN_REQ_SIZE.checked_add(core::mem::size_of_val(moves))
+        .and_then(|n| n.checked_add(argv_blob.len())).and_then(|n| n.checked_add(env_blob.len())).ok_or(Errno(E2BIG))?;
+    u32::try_from(size).map_err(|_| Errno(E2BIG))?;
+    let mut storage = Vec::new();
+    storage.try_reserve_exact(size).map_err(|_| Errno(ENOMEM))?;
+    storage.resize(size, 0);
+    let req = azos_libsys::spawn::encode(&mut storage, flags, moves, &argv_blob, &env_blob).ok_or(Errno(EINVAL))?;
+    let launch = azos_libsys::domain::launch_for(&image).map_err(errno_of)?;
+    let started = azos_libsys::domain::spawn(launch, &image, Some(req)).map_err(errno_of)?;
+    let task = started.id;
+    // `domain_cap` is what `kill` stops the child with, and its label the pid the child gives itself. Every build mints one.
+    let mut pid = task as pid_t;
+    if let Some(cap) = started.task.map(azos_abi::cap::Cap::leak) {
+        if let Ok(label) = azos_libsys::domain::label(cap) {
+            pid = pure::pid_of(label);
+        }
+        CHILDREN.lock().push(pure::Child { pid, task, handle: cap.raw() });
     }
+    if let Some(dir) = cwd_dir { let _ = dir.into_raw(); }
     // File handles moved to the child. Pipe ends were shared and stay here.
     for f in moved {
         f.mark_gone();
     }
-    Ok(tid as pid_t)
+    Ok(pid)
 }
 
 /// A file action only reaches an fd a role can number.

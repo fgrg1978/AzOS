@@ -39,20 +39,32 @@ pub(crate) fn wire_ps2_irq() {
     let kbd_line = if kbd { p.isa_irq(1) } else { (u32::MAX, false, false) };
     let aux_line = if aux { p.isa_irq(12) } else { (u32::MAX, false, false) };
     azos_drv_input::ps2::set_irq_lines(kbd_line.0, aux_line.0);
-    let routed = |name: &str, (gsi, level, active_low): (u32, bool, bool)| {
+    let routed = |name: &str, (gsi, level, active_low): (u32, bool, bool)| -> bool {
         if gsi == u32::MAX {
-            return;
+            return true;
+        }
+        if !super::line_handlers::bind(gsi, super::line_handlers::ps2_line, azos_irq::desc::THREADABLE) {
+            kprintln!("[PS2] {} GSI {} has no handler: idle", name, gsi);
+            return false;
         }
         if azos_arch::irq::ioapic::route(gsi, azos_arch::irq::apic::id(), level, active_low, false) {
             azos_irq::user_irq::mark_kernel(gsi);
             kprintln!("[PS2] {} on GSI {} ({}, active-{})", name, gsi,
                       if level { "level" } else { "edge" }, if active_low { "low" } else { "high" });
+            crate::irq_thread::register(gsi, azos_topology::IrqLineClass::Input);
         } else {
             kprintln!("[PS2] {} GSI {} not routable: idle", name, gsi);
         }
+        true
     };
-    routed("keyboard", kbd_line);
-    routed("mouse", aux_line);
+    let kbd_bound = routed("keyboard", kbd_line);
+    let aux_bound = routed("mouse", aux_line);
+    // A port whose line has no handler would raise a line nobody serves.
+    if !(kbd_bound && aux_bound) {
+        azos_drv_input::ps2::set_irq_lines(if kbd_bound { kbd_line.0 } else { u32::MAX }, if aux_bound { aux_line.0 } else { u32::MAX });
+        kprintln!("[PS2] interrupts not enabled: a line has no handler");
+        return;
+    }
     if let Err(e) = azos_drv_input::ps2::enable_irqs() {
         kprintln!("[PS2] interrupts not enabled ({}): idle", e.describe());
     }

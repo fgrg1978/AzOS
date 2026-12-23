@@ -29,3 +29,8 @@ pub mod pi_names;
 pub use spinlock::{SpinLock, SpinLockGuard, IrqSaveGuard, IrqsOffGuard};
 pub use preempt::{critical_section, PreemptGuard};
 pub use waitqueue::WaitQueue;
+
+// Each of these masks preemption until it drops.
+impl azos_rings::NoPreempt for PreemptGuard {}
+impl<T> azos_rings::NoPreempt for spinlock::SpinLockGuard<'_, T> {}
+impl<T> azos_rings::NoPreempt for spinlock::IrqSaveGuard<'_, T> {}

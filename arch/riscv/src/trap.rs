@@ -130,10 +130,10 @@ impl azos_arch_api::Frame for TrapFrame {
     fn user_kill_status(&self) -> Option<i32> {
         use azos_abi::exit_note::code as es;
         Some(match self.scause as usize {
-            0 | 4 | 6 => es::FAULT_ALIGN,
-            1 | 5 | 7 => es::FAULT_SEGV,
-            3 => es::FAULT_TRAP,
-            _ => es::FAULT_ILL,
+            0 | 4 | 6 => es::FAULT_ALIGNMENT,
+            1 | 5 | 7 => es::FAULT_ACCESS,
+            3 => es::FAULT_DEBUG,
+            _ => es::FAULT_INSTRUCTION,
         })
     }
 }

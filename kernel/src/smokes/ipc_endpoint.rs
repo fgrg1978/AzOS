@@ -8,6 +8,7 @@
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering};
 
 use azos_abi::error::Status;
+use azos_abi::ipc_msg::{MsgDesc, MSG_VERSION};
 use azos_abi::syscall_nr::{SYS_IPC_ACCEPT, SYS_IPC_CALL, SYS_IPC_REPLY};
 use azos_caps::cap::CapPerms;
 use azos_syscall::SyscallOut;
@@ -20,6 +21,18 @@ fn dispatch(num: u64, a: [u64; 6], out: &mut SyscallOut) -> i64 {
     azos_syscall::syscall_dispatch_out(num, a[0], a[1], a[2], a[3], a[4], a[5], 0, 0, &regs, out)
 }
 
+/// The first word of a register-form call's answer, or the call's refusal.
+pub(crate) fn answered(rc: i64, out: &SyscallOut) -> i64 {
+    if rc == 0 { out.regs[0] as i64 } else { rc }
+}
+
+/// A memory object `me` may send, and the packed reference its receiver must find. A MOVE takes the object along, so a capability that names none is refused.
+pub(crate) fn object_to_send(me: u32) -> Option<(azos_caps::cap::Cap<Shm>, u32)> {
+    use azos_ipc::memobj::{memobj_create_cap, MemPerms, MemSpec};
+    let cap = memobj_create_cap(me, 1, &MemSpec::anon(MemPerms::ReadWrite)).ok()?;
+    Some((cap, azos_caps::cap_store::get(me, cap, CapPerms::READ).ok()?))
+}
+
 fn sleep_ms(ms: u64) {
     let per_ms = (azos_time::TIMER_FREQ / 1000).max(1);
     let due = azos_time::now() + ms * per_ms;
@@ -28,7 +41,7 @@ fn sleep_ms(ms: u64) {
 
 fn client_cap(name: &[u8]) -> Option<u64> {
     let me = azos_sched::current_task_tid();
-    azos_ipc::endpoint::endpoint_named_cap(me, CapPerms::WRITE, name).map(|c| c.raw().0 as u64)
+    azos_ipc::endpoint::endpoint_named_cap(me, CapPerms::WRITE, name).map(|c| azos_syscall::caps::seal_handle(azos_sched::current_task_tid(), c.raw()))
 }
 
 fn serve(name: &[u8]) -> bool {
@@ -180,6 +193,7 @@ fn many_client(k: usize) {
     let mut out = SyscallOut::new();
     let w = 0x1000 + k as u64;
     let rc = dispatch(SYS_IPC_CALL, [cap, 0, w, 0, 0, 0], &mut out);
+    let rc = answered(rc, &out);
     if rc == (w + 1) as i64 {
         MANY_OK.fetch_add(1, Ordering::AcqRel);
     }
@@ -229,17 +243,17 @@ azos_ktest::ktest_late! {
 // Two queued calls, the first marked `MSG_MORE`. Canary `canary=port-calls-none`: `not ok`.
 
 use azos_abi::syscall_nr::{
-    PORT_EVENT_NO_SENDERS, PORT_EVENT_SOURCE_GONE, PORT_SRC_ENDPOINT, SYS_INVOKE, SYS_PORT_WAIT,
+    PORT_WAIT_EVENT_BYTES, PORT_EVENT_NO_SENDERS, PORT_EVENT_SOURCE_GONE, PORT_SRC_ENDPOINT, SYS_INVOKE, SYS_PORT_WAIT,
 };
 use azos_abi::invoke::{INVOKE_REGS, PORT_BIND, PORT_POLL};
 use azos_caps::cap::targets::Endpoint as EpTarget;
 
 type Verdict = Result<(), &'static str>;
 
-/// A decoded 16-byte port event: (key, source type, code).
+/// A decoded port event: (key, source type, code).
 pub(crate) type Ev = (u64, u8, u16);
 
-pub(crate) fn decode(b: &[u8; 16]) -> Ev {
+pub(crate) fn decode(b: &[u8; PORT_WAIT_EVENT_BYTES]) -> Ev {
     let key = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
     let c = azos_abi::syscall_nr::PORT_EVENT_CODE_OFFSET;
     (key, b[8], u16::from_le_bytes([b[c], b[c + 1]]))
@@ -247,19 +261,19 @@ pub(crate) fn decode(b: &[u8; 16]) -> Ev {
 
 /// One event from `port`, without blocking.
 pub(crate) fn poll(port: u64) -> Option<Ev> {
-    let mut buf = [0u8; 16];
+    let mut buf = [0u8; PORT_WAIT_EVENT_BYTES];
     let mut out = SyscallOut::new();
-    (dispatch(SYS_INVOKE, [port, INVOKE_REGS | PORT_POLL as u64, buf.as_mut_ptr() as u64, 0, 0, 0], &mut out) == 16)
+    (dispatch(SYS_INVOKE, [port, INVOKE_REGS | PORT_POLL as u64, buf.as_mut_ptr() as u64, 0, 0, 0], &mut out) == PORT_WAIT_EVENT_BYTES as i64)
         .then(|| decode(&buf))
 }
 
 /// Wait up to `ms` for an event on `port`: `None` when the time passed.
 pub(crate) fn wait_event(port: u64, ms: u64) -> Option<Ev> {
     let now = azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::TIMER_FREQ);
-    let mut buf = [0u8; 16];
+    let mut buf = [0u8; PORT_WAIT_EVENT_BYTES];
     let mut out = SyscallOut::new();
     let rc = dispatch(SYS_PORT_WAIT, [port, buf.as_mut_ptr() as u64, now + ms * 1_000_000, 0, 0, 0], &mut out);
-    (rc == 16).then(|| decode(&buf))
+    (rc == PORT_WAIT_EVENT_BYTES as i64).then(|| decode(&buf))
 }
 
 pub(crate) fn bind(port: u64, ty: u64, src: u64, key: u64) -> i64 {
@@ -275,7 +289,7 @@ fn bind_at(port: u64, ty: u64, src: u64, key: u64, w3: u64) -> i64 {
 /// A new port in the current task's table, as a raw handle.
 pub(crate) fn new_port() -> Result<u64, &'static str> {
     let me = azos_sched::current_task_tid();
-    azos_ipc::port::port_create_cap(me).map(|c| c.raw().0 as u64).ok_or("no port slot free")
+    azos_ipc::port::port_create_cap(me).map(|c| azos_syscall::caps::seal_handle(azos_sched::current_task_tid(), c.raw())).ok_or("no port slot free")
 }
 
 /// Anonymous endpoint served here, plus its server capability (`RW` is the receive right, not a sender).
@@ -283,7 +297,7 @@ fn new_endpoint() -> Result<(u32, u64), &'static str> {
     let me = azos_sched::current_task_tid();
     let r = azos_ipc::endpoint::endpoint_create(me).ok_or("no endpoint slot free")?;
     let c = azos_caps::objref::grant_packed::<EpTarget>(me, CapPerms::RW, r).ok_or("no server capability")?;
-    Ok((r, c.raw().0 as u64))
+    Ok((r, azos_syscall::caps::seal_handle(azos_sched::current_task_tid(), c.raw())))
 }
 
 fn sender(r: u32) -> Option<azos_caps::cap::Cap<EpTarget>> {
@@ -540,8 +554,7 @@ azos_ktest::ktest_late! {
 
 const KEY_CALLS: u64 = 0xF1_4001;
 const KEY_IRQ: u64 = 0xF1_4002;
-/// A line no controller input has: `irq_bind`'s test line stands for it.
-const ONE_LINE: u32 = 0x7E0;
+const ONE_LINE: u32 = azos_ipc::irq_bind::SPARE_LINE;
 const ONE_WORD: u64 = 0x5EED;
 /// The server's endpoint, for the client (0: not yet).
 static ONE_EP: AtomicU32 = AtomicU32::new(0);
@@ -553,7 +566,8 @@ fn one_client(_: usize) {
         return;
     };
     let mut out = SyscallOut::new();
-    let rc = dispatch(SYS_IPC_CALL, [c.raw().0 as u64, 0, ONE_WORD, 0, 0, 0], &mut out);
+    let rc = dispatch(SYS_IPC_CALL, [azos_syscall::caps::seal_handle(azos_sched::current_task_tid(), c.raw()), 0, ONE_WORD, 0, 0, 0], &mut out);
+    let rc = answered(rc, &out);
     ONE_RC.store(rc, Ordering::Release);
 }
 
@@ -568,7 +582,7 @@ fn sc_one_wait() -> Verdict {
         return Err("the server could not bind its endpoint's calls to its port");
     }
     let pref = azos_caps::cap_store::get(me, azos_caps::cap::Cap::<azos_caps::cap::targets::Port>::from_raw(
-        azos_abi::cap::CapHandle(port as u32)), CapPerms::READ).map_err(|_| "the port capability does not resolve")?;
+        azos_syscall::caps::open_handle(me, port).map_err(|_| "the port word names no handle")?), CapPerms::READ).map_err(|_| "the port capability does not resolve")?;
     irq_bind::set_test_line(Some(ONE_LINE));
     let cpu = azos_sched::smp::current_cpu_id() as u32;
     // No reservation behind the line: one wait over two sources, not the budget a threaded handler runs on.
@@ -656,7 +670,8 @@ fn two_client(k: usize) {
         return;
     };
     let mut out = SyscallOut::new();
-    let rc = dispatch(SYS_IPC_CALL, [c.raw().0 as u64, 0, ONE_WORD + k as u64, 0, 0, 0], &mut out);
+    let rc = dispatch(SYS_IPC_CALL, [azos_syscall::caps::seal_handle(azos_sched::current_task_tid(), c.raw()), 0, ONE_WORD + k as u64, 0, 0, 0], &mut out);
+    let rc = answered(rc, &out);
     TWO_RC[k].store(rc, Ordering::Release);
 }
 
@@ -695,12 +710,14 @@ fn sc_calls_and_bell() -> Verdict {
             .ok_or("no region for the doorbell")?;
         let cap = azos_caps::cap_store::grant::<azos_caps::cap::targets::Shm>(me, CapPerms::READ, region)
             .ok_or("no capability on the doorbell's region")?;
-        if bind_at(port, PORT_SRC_DOORBELL, cap.raw().0 as u64, KEY_BELL, BELL_OFF) != 0 {
+        if bind_at(port, PORT_SRC_DOORBELL, azos_syscall::caps::seal_handle(azos_sched::current_task_tid(), cap.raw()), KEY_BELL, BELL_OFF) != 0 {
             return Err("the doorbell would not bind");
         }
         azos_syscall::vdso_notify::notify_wake_kernel(region, BELL_OFF as u32, 1);
-        if wait_event(port, 2000) != Some((KEY_BELL, PORT_EVENT_DOORBELL, 0)) {
-            return Err("the producer's wake never rang the doorbell");
+        match wait_event(port, 2000) {
+            Some((KEY_BELL, PORT_EVENT_DOORBELL, 1)) => {}
+            Some((KEY_BELL, PORT_EVENT_DOORBELL, _)) => return Err("the doorbell's event does not count its one ring"),
+            _ => return Err("the producer's wake never rang the doorbell"),
         }
     }
     // Two calls queue, then one event announces both: MSG_MORE on the first.
@@ -821,6 +838,7 @@ fn war_client(_: usize) {
     };
     let mut out = SyscallOut::new();
     let rc = dispatch(SYS_IPC_CALL, [cap, 0, 0x11, 0, 0, 0], &mut out);
+    let rc = answered(rc, &out);
     WAR_RC.store(rc, Ordering::Release);
 }
 
@@ -852,14 +870,20 @@ azos_ktest::ktest_late! {
 
 // Canary `canary=ipc-desc-as-regs`: the accept reads every call in the register form (four words, no badge, one capability), `not ok`.
 
-use azos_abi::ipc_msg::{CapDesc, MsgDesc, CAP_MODE_DUP, CAP_MODE_MOVE, MSG_BADGED, MSG_VERSION};
+use azos_abi::ipc_msg::{CapDesc, CAP_MODE_DUP, CAP_MODE_MOVE, CAP_MODE_SAME_RIGHTS, MSG_BADGED};
 use azos_abi::syscall_nr::SYS_CAP_DERIVE;
 use azos_caps::cap::targets::Shm;
 
 const V2_EP: &[u8] = b"n11b.v2";
 const V2_BADGE: u64 = 0xB0B;
-const V2_REQ_RES: [u32; 2] = [0x5101, 0x5102];
-const V2_RSP_RES: u32 = 0x5103;
+/// The objects the request and the answer move, written before each is sent.
+static V2_REQ_OBJ: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+static V2_RSP_OBJ: AtomicU32 = AtomicU32::new(0);
+/// What the caller leaves in the entries its count does not name.
+const V2_SURPLUS: CapDesc = CapDesc { handle: u64::MAX, mode: 0xFF, _pad: 0xFF, rights: u16::MAX, _pad2: u32::MAX, expiry_ns: u64::MAX };
+/// Two steps of [`V2_SERVER`]: the call named no endpoint; an entry past the caller's count arrived.
+const V2_UNNAMED: i64 = -8;
+const V2_SURPLUS_ARRIVED: i64 = -9;
 static V2_READY: AtomicBool = AtomicBool::new(false);
 /// 1 = the server saw everything; a negative step where it did not.
 static V2_SERVER: AtomicI64 = AtomicI64::new(NOT_YET);
@@ -871,7 +895,7 @@ fn v2_words() -> usize {
 }
 
 fn v2_caps() -> usize {
-    (azos_limits::IPC_MSG_MAX_CAPS as usize).min(V2_REQ_RES.len())
+    (azos_limits::IPC_MSG_MAX_CAPS as usize).min(V2_REQ_OBJ.len())
 }
 
 fn v2_server(_: usize) {
@@ -889,25 +913,30 @@ fn v2_server(_: usize) {
         V2_SERVER.store(-7, Ordering::Release);
         return;
     }
-    let mut m = MsgDesc { version: azos_abi::ipc_msg::MSG_VERSION, ..MsgDesc::default() };
+    let mut m = MsgDesc { version: azos_abi::ipc_msg::MSG_VERSION, n_caps: v2_caps() as u8, ..MsgDesc::default() };
     let h = dispatch(SYS_IPC_ACCEPT, [&mut m as *mut MsgDesc as u64, 0, 0, 0, 0, 0], &mut out);
     if h < 0 {
         V2_SERVER.store(-2, Ordering::Release);
         return;
     }
+    let named = azos_ipc::endpoint::endpoint_ref_by_name(V2_EP).map(azos_ipc::endpoint::word_of_ref);
     let step = if m.flags & MSG_BADGED == 0 || m.badge != V2_BADGE {
         -3
+    } else if named != Some(m.endpoint) {
+        V2_UNNAMED
     } else if m.n_words as usize != v2_words()
         || m.words.iter().take(v2_words()).enumerate().any(|(k, &w)| w != 0x100 + k as u64)
     {
         -4
     } else if m.n_caps as usize != v2_caps()
-        || m.caps.iter().take(v2_caps()).zip(V2_REQ_RES).any(|(c, res)| {
-            let cap: azos_caps::cap::Cap<Shm> = azos_caps::cap::Cap::from_raw(azos_abi::cap::CapHandle(c.handle));
-            azos_caps::cap_store::get(me, cap, CapPerms::READ) != Ok(res)
+        || m.caps.iter().take(v2_caps()).zip(&V2_REQ_OBJ).any(|(c, obj)| {
+            let cap: azos_caps::cap::Cap<Shm> = azos_caps::cap::Cap::from_raw(azos_syscall::caps::open_handle(azos_sched::current_task_tid(), c.handle).unwrap_or(azos_abi::cap::CAP_NULL));
+            azos_caps::cap_store::get(me, cap, CapPerms::READ) != Ok(obj.load(Ordering::Acquire))
         })
     {
         -5
+    } else if m.caps[v2_caps()..].iter().any(|c| *c != CapDesc::default()) {
+        V2_SURPLUS_ARRIVED
     } else {
         1
     };
@@ -917,9 +946,10 @@ fn v2_server(_: usize) {
         *w = 0x200 + k as u64;
     }
     if azos_limits::IPC_MSG_MAX_CAPS > 0 {
-        if let Some(c) = azos_caps::cap_store::grant::<Shm>(me, CapPerms::RW_DELEGATE, V2_RSP_RES) {
+        if let Some((c, obj)) = object_to_send(me) {
+            V2_RSP_OBJ.store(obj, Ordering::Release);
             r.n_caps = 1;
-            r.caps[0] = CapDesc { handle: c.raw().0, mode: CAP_MODE_MOVE, _pad: 0, rights: 0, expiry_ns: 0 };
+            r.caps[0] = CapDesc { handle: azos_syscall::caps::seal_handle(azos_sched::current_task_tid(), c.raw()), mode: CAP_MODE_MOVE | CAP_MODE_SAME_RIGHTS, _pad: 0, rights: 0, _pad2: 0, expiry_ns: 0 };
         }
     }
     let rc = dispatch(SYS_IPC_REPLY, [h as u64, &r as *const MsgDesc as u64, 0, 0, 0, 0], &mut out);
@@ -934,22 +964,26 @@ fn v2_client(_: usize) {
         return;
     };
     let mut out = SyscallOut::new();
-    let badged = dispatch(SYS_CAP_DERIVE, [ep.raw().0 as u64, wd.bits() as u64, V2_BADGE, 0, 0, 0], &mut out);
+    let badged = dispatch(SYS_CAP_DERIVE, [azos_syscall::caps::seal_handle(azos_sched::current_task_tid(), ep.raw()), wd.bits() as u64, V2_BADGE, 0, 0, 0], &mut out);
     if badged <= 0 {
         V2_CLIENT.store(-2, Ordering::Release);
         return;
     }
-    let mut m = MsgDesc { version: MSG_VERSION, n_words: v2_words() as u8, n_caps: v2_caps() as u8, ..MsgDesc::default() };
+    let reply_caps = u8::from(azos_limits::IPC_MSG_MAX_CAPS > 0);
+    let mut m = MsgDesc { version: MSG_VERSION, n_words: v2_words() as u8, n_caps: v2_caps() as u8, reply_caps, ..MsgDesc::default() };
     for (k, w) in m.words.iter_mut().take(v2_words()).enumerate() {
         *w = 0x100 + k as u64;
     }
-    for (c, res) in m.caps.iter_mut().zip(V2_REQ_RES).take(v2_caps()) {
-        let Some(cap) = azos_caps::cap_store::grant::<Shm>(me, CapPerms::RW_DELEGATE, res) else {
+    for (c, sent) in m.caps.iter_mut().zip(&V2_REQ_OBJ).take(v2_caps()) {
+        let Some((cap, obj)) = object_to_send(me) else {
             V2_CLIENT.store(-3, Ordering::Release);
             return;
         };
-        *c = CapDesc { handle: cap.raw().0, mode: CAP_MODE_MOVE, _pad: 0, rights: 0, expiry_ns: 0 };
+        sent.store(obj, Ordering::Release);
+        *c = CapDesc { handle: azos_syscall::caps::seal_handle(azos_sched::current_task_tid(), cap.raw()), mode: CAP_MODE_MOVE | CAP_MODE_SAME_RIGHTS, _pad: 0, rights: 0, _pad2: 0, expiry_ns: 0 };
     }
+    // Entries past `n_caps` are not looked at and do not travel.
+    m.caps[v2_caps()..].fill(V2_SURPLUS);
     let rc = dispatch(SYS_IPC_CALL, [badged as u64, &mut m as *mut MsgDesc as u64, 0, 0, 0, 0], &mut out);
     let step = if rc != 0 {
         -4
@@ -958,8 +992,8 @@ fn v2_client(_: usize) {
     {
         -5
     } else if azos_limits::IPC_MSG_MAX_CAPS > 0 && {
-        let cap: azos_caps::cap::Cap<Shm> = azos_caps::cap::Cap::from_raw(azos_abi::cap::CapHandle(m.caps[0].handle));
-        m.n_caps != 1 || azos_caps::cap_store::get(me, cap, CapPerms::READ) != Ok(V2_RSP_RES)
+        let cap: azos_caps::cap::Cap<Shm> = azos_caps::cap::Cap::from_raw(azos_syscall::caps::open_handle(azos_sched::current_task_tid(), m.caps[0].handle).unwrap_or(azos_abi::cap::CAP_NULL));
+        m.n_caps != 1 || azos_caps::cap_store::get(me, cap, CapPerms::READ) != Ok(V2_RSP_OBJ.load(Ordering::Acquire))
     } {
         -6
     } else {
@@ -977,6 +1011,10 @@ azos_ktest::ktest_late! {
         crate::ktest::wait("the server never claimed its endpoint", || V2_READY.load(Ordering::Acquire))?;
         azos_sched::task_create_affinity("n11b-v2-cli", v2_client, 0, PRIO, -1);
         crate::ktest::wait("the caller never returned", || V2_CLIENT.load(Ordering::Acquire) != NOT_YET)?;
+        // A call that was refused never reached the server, which waits for it still.
+        if V2_CLIENT.load(Ordering::Acquire) == -4 && V2_SERVER.load(Ordering::Acquire) == NOT_YET {
+            return Err("the v2 call was refused before the server saw it");
+        }
         crate::ktest::wait("the server never finished", || V2_SERVER.load(Ordering::Acquire) != NOT_YET)?;
         match V2_SERVER.load(Ordering::Acquire) {
             1 => {}
@@ -985,6 +1023,8 @@ azos_ktest::ktest_late! {
             -3 => return Err("the server did not see the call's badge"),
             -4 => return Err("the server did not get every inline word"),
             -5 => return Err("the capabilities did not land in the server's table"),
+            V2_UNNAMED => return Err("the accept did not name the endpoint the call came through"),
+            V2_SURPLUS_ARRIVED => return Err("an entry past the caller's count reached the server"),
             _ => return Err("the v2 reply was refused"),
         }
         match V2_CLIENT.load(Ordering::Acquire) {
@@ -1003,7 +1043,6 @@ azos_ktest::ktest_late! {
 // Canary `canary=ipc-v1-takes-v2`: the v1 accept takes the v2 call (its first four words and first capability), `not ok`.
 
 const V1A_EP: &[u8] = b"n11c.v1a";
-const V1A_RES: [u32; 2] = [0x5201, 0x5202];
 const V1A_RELEASE: u64 = 0x11C;
 static V1A_READY: AtomicBool = AtomicBool::new(false);
 /// 1 = the server saw only the v1 call and holds none of the caller's capabilities; a negative step where it did not.
@@ -1055,13 +1094,13 @@ fn v1a_client(_: usize) {
     for (k, w) in m.words.iter_mut().take(nw).enumerate() {
         *w = 0x100 + k as u64;
     }
-    for (k, (c, res)) in m.caps.iter_mut().zip(V1A_RES).take(n).enumerate() {
-        let Some(cap) = azos_caps::cap_store::grant::<Shm>(me, CapPerms::RW_DELEGATE, res) else {
+    for (k, c) in m.caps.iter_mut().take(n).enumerate() {
+        let Some((cap, _)) = object_to_send(me) else {
             V1A_CLIENT.store(-2, Ordering::Release);
             return;
         };
         let mode = if k == 0 { CAP_MODE_MOVE } else { CAP_MODE_DUP };
-        *c = CapDesc { handle: cap.raw().0, mode, _pad: 0, rights: 0, expiry_ns: 0 };
+        *c = CapDesc { handle: azos_syscall::caps::seal_handle(azos_sched::current_task_tid(), cap.raw()), mode: mode | CAP_MODE_SAME_RIGHTS, _pad: 0, rights: 0, _pad2: 0, expiry_ns: 0 };
     }
     let before = azos_caps::cap_store::occupied(me);
     let mut out = SyscallOut::new();
@@ -1139,7 +1178,7 @@ fn breg_client(_: usize) {
         return;
     };
     let mut out = SyscallOut::new();
-    let badged = dispatch(SYS_CAP_DERIVE, [ep.raw().0 as u64, wd.bits() as u64, BREG_BADGE, 0, 0, 0], &mut out);
+    let badged = dispatch(SYS_CAP_DERIVE, [azos_syscall::caps::seal_handle(azos_sched::current_task_tid(), ep.raw()), wd.bits() as u64, BREG_BADGE, 0, 0, 0], &mut out);
     let step = if badged <= 0 {
         BREG_MINT_REFUSED
     } else if dispatch(SYS_IPC_CALL, [badged as u64, 0, BREG_PROBE, 0, 0, 0], &mut out) != Status::MsgForm.to_syscall_ret() {
@@ -1148,7 +1187,7 @@ fn breg_client(_: usize) {
         1
     };
     // The unbadged capability still calls: it releases the server.
-    let _ = dispatch(SYS_IPC_CALL, [ep.raw().0 as u64, 0, BREG_RELEASE, 0, 0, 0], &mut out);
+    let _ = dispatch(SYS_IPC_CALL, [azos_syscall::caps::seal_handle(azos_sched::current_task_tid(), ep.raw()), 0, BREG_RELEASE, 0, 0, 0], &mut out);
     BREG_CLIENT.store(step, Ordering::Release);
 }
 
@@ -1178,7 +1217,6 @@ azos_ktest::ktest_late! {
 }
 
 const V1X_EP: &[u8] = b"fx3.v1x";
-const V1X_RES: [u32; 2] = [0x5301, 0x5302];
 const V1X_RELEASE: u64 = 0xF3;
 static V1X_READY: AtomicBool = AtomicBool::new(false);
 static V1X_SERVER_TID: AtomicU32 = AtomicU32::new(0);
@@ -1213,22 +1251,24 @@ fn v1x_client(_: usize) {
     use azos_caps::cap_store::{self, CapXfer};
     use azos_ipc::fastcall::{self, Payload, V2_CAPS};
     let (idx, me) = azos_sched::current_task_slot().unwrap_or((usize::MAX, 0));
-    let dest = client_cap(V1X_EP).and_then(|ep| azos_ipc::endpoint::endpoint_resolve(me, ep as u32).ok());
+    let dest = client_cap(V1X_EP)
+        .and_then(|ep| azos_syscall::caps::open_handle(me, ep).ok())
+        .and_then(|ep| azos_ipc::endpoint::endpoint_resolve(me, ep.to_word()).ok());
     let Some(dest) = dest else {
         V1X_CLIENT.store(-1, Ordering::Release);
         return;
     };
     let n = v2_caps().min(V2_CAPS);
-    let mut xs = [CapXfer::new(azos_abi::cap::CapHandle(0), false); 2];
-    for (x, res) in xs.iter_mut().zip(V1X_RES).take(n) {
-        let Some(cap) = cap_store::grant::<Shm>(me, CapPerms::RW_DELEGATE, res) else {
+    let mut xs = [CapXfer::new(azos_abi::cap::CAP_NULL, false); 2];
+    for x in xs.iter_mut().take(n) {
+        let Some((cap, _)) = object_to_send(me) else {
             V1X_CLIENT.store(-2, Ordering::Release);
             return;
         };
         x.handle = cap.raw();
     }
     // What `sys_ipc_call_v2` does before it waits: move, then publish.
-    let mut got = [azos_abi::cap::CapHandle(0); 2];
+    let mut got = [azos_abi::cap::CAP_NULL; 2];
     if cap_store::move_caps(me, dest.owner, &xs[..n], false, &mut got[..n]).is_err() {
         V1X_CLIENT.store(-3, Ordering::Release);
         return;
@@ -1238,10 +1278,10 @@ fn v1x_client(_: usize) {
     p.words[0] = 0xF30;
     p.n_caps = n as u8;
     for (c, h) in p.caps.iter_mut().zip(got.iter()).take(n) {
-        *c = h.0;
+        *c = h.to_word();
     }
     let words = [0xF30, 0, 0, 0];
-    let moved = got[0].0;
+    let moved = got[0].to_word();
     let Ok(h) = fastcall::call_v2_msg(idx, me, dest, words, moved, false, 0, &p, false) else {
         V1X_CLIENT.store(-4, Ordering::Release);
         return;
@@ -1329,6 +1369,7 @@ fn wg_client(_: usize) {
     };
     let mut out = SyscallOut::new();
     let rc = dispatch(SYS_IPC_CALL, [cap, 0, 0x7A, 0, 0, 0], &mut out);
+    let rc = answered(rc, &out);
     WG_RC.store(rc, Ordering::Release);
 }
 
@@ -1348,6 +1389,163 @@ azos_ktest::ktest_late! {
             Err("not restored: the server kept the boost after its reply")
         } else {
             Ok(())
+        }
+    }
+}
+
+const WD_EP: &[u8] = b"n7g.v2";
+static WD_READY: AtomicBool = AtomicBool::new(false);
+static WD_SERVING: AtomicU32 = AtomicU32::new(u32::MAX);
+static WD_RC: AtomicI64 = AtomicI64::new(NOT_YET);
+
+fn wd_server(_: usize) {
+    if !serve(WD_EP) {
+        return;
+    }
+    WD_READY.store(true, Ordering::Release);
+    let mut m = MsgDesc { version: MSG_VERSION, ..MsgDesc::default() };
+    let mut out = SyscallOut::new();
+    let h = dispatch(SYS_IPC_ACCEPT, [&mut m as *mut MsgDesc as u64, 0, 0, 0, 0, 0], &mut out);
+    if h < 0 {
+        return;
+    }
+    WD_SERVING.store(azos_sched::task_priority(azos_sched::current_task_tid()).unwrap_or(u32::MAX), Ordering::Release);
+    let mut r = MsgDesc { version: MSG_VERSION, n_words: 1, ..MsgDesc::default() };
+    r.words[0] = m.words[0] + 1;
+    dispatch(SYS_IPC_REPLY, [h as u64, &r as *const MsgDesc as u64, 0, 0, 0, 0], &mut out);
+}
+
+fn wd_client(_: usize) {
+    let Some(cap) = client_cap(WD_EP) else {
+        WD_RC.store(-12345, Ordering::Release);
+        return;
+    };
+    let mut m = MsgDesc { version: MSG_VERSION, n_words: 1, ..MsgDesc::default() };
+    m.words[0] = 0x7A;
+    let mut out = SyscallOut::new();
+    let rc = dispatch(SYS_IPC_CALL, [cap, &mut m as *mut MsgDesc as u64, 0, 0, 0, 0], &mut out);
+    WD_RC.store(if rc == 0 { m.words[0] as i64 } else { rc }, Ordering::Release);
+}
+
+azos_ktest::ktest_late! {
+    fn waitgraph_ipc_v2_call_without_deadline_boosts_server() {
+        azos_sched::task_create_affinity("n7g-v2s", wd_server, 0, WG_SERVER_PRIO, -1);
+        crate::ktest::wait("the server never claimed its endpoint", || WD_READY.load(Ordering::Acquire))?;
+        azos_sched::task_create_affinity("n7g-v2c", wd_client, 0, WG_CLIENT_PRIO, -1);
+        crate::ktest::wait("the call was never answered", || WD_RC.load(Ordering::Acquire) != NOT_YET)?;
+        if WD_RC.load(Ordering::Acquire) != 0x7B {
+            Err("the call returned something other than the server's answer")
+        } else if WD_SERVING.load(Ordering::Acquire) > WG_CLIENT_PRIO {
+            Err("no boost: a descriptor call with no deadline lent nothing to its server")
+        } else {
+            Ok(())
+        }
+    }
+}
+
+const QR_EP: &[u8] = b"n7q.self";
+/// 10 = both call paths gave every refused use back once; -1 = no endpoint; else `QrStep::rc` of the failed path.
+static QR_RC: AtomicI64 = AtomicI64::new(NOT_YET);
+
+/// Where `refund_once` stopped; one discriminant per step, so the store and the decode below cannot disagree.
+#[derive(Clone, Copy)]
+enum QrStep {
+    NoDest = 2,
+    OwedUseMissing,
+    NotRefused,
+    UsesNotLeft,
+    OverRefund,
+}
+
+impl QrStep {
+    const ALL: [QrStep; 5] = [Self::NoDest, Self::OwedUseMissing, Self::NotRefused, Self::UsesNotLeft, Self::OverRefund];
+
+    /// `-step` for the register-form call, `-step * 10` for the descriptor-form call.
+    fn rc(self, v2: bool) -> i64 {
+        -(self as i64) * if v2 { 10 } else { 1 }
+    }
+
+    fn from_rc(rc: i64) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| rc == s.rc(false) || rc == s.rc(true))
+    }
+
+    fn why(self) -> &'static str {
+        match self {
+            Self::NoDest => "no quota-limited destination",
+            Self::OwedUseMissing => "a use that was owed could not be taken: a refusal gave back nothing",
+            Self::NotRefused => "the call to the caller's own endpoint was not refused",
+            Self::UsesNotLeft => "the two uses of the quota were not both left",
+            Self::OverRefund => "a refusal gave back more than the use it owed",
+        }
+    }
+}
+
+/// A `QUOTA` of `uses` on the caller's cap to its own endpoint, so every call through it is refused after the charge.
+fn self_quota_dest(me: u32, uses: u64) -> Option<azos_ipc::endpoint::Dest> {
+    use azos_caps::cap::{caveat, ty, CapExt, Caveat, Caveats, Warrant};
+    let plain = azos_ipc::endpoint::endpoint_named_cap(me, CapPerms::WRITE, QR_EP)?.raw();
+    let res = azos_caps::cap_store::with_table(me, |t| t.peek_raw(plain).map(|p| p.2))??;
+    let caveats = Caveats::NONE.with(Caveat::new(caveat::QUOTA, uses)).ok()?;
+    let raw = azos_caps::cap_store::with_table(me, |t| {
+        t.grant_warranted(ty::ENDPOINT, CapPerms::WRITE, res, CapExt::NONE, Warrant { caveats, ..Warrant::ROOT })
+    })??
+    .to_word();
+    azos_ipc::endpoint::endpoint_resolve(me, raw).ok()
+}
+
+/// Ok when every refused call gave its use back exactly once: three refusals leave the two uses the cap holds.
+fn refund_once(
+    me: u32,
+    call: impl Fn(azos_ipc::endpoint::Dest) -> Result<u64, azos_ipc::fastcall::NoCall>,
+) -> Result<(), QrStep> {
+    use azos_ipc::endpoint::charge_dest;
+    let d = self_quota_dest(me, 2).ok_or(QrStep::NoDest)?;
+    for _ in 0..3 {
+        if charge_dest(me, &d).is_err() {
+            return Err(QrStep::OwedUseMissing);
+        }
+        if call(d) != Err(azos_ipc::fastcall::NoCall::Refused) {
+            return Err(QrStep::NotRefused);
+        }
+    }
+    if charge_dest(me, &d).is_err() || charge_dest(me, &d).is_err() {
+        return Err(QrStep::UsesNotLeft);
+    }
+    if charge_dest(me, &d).is_ok() {
+        return Err(QrStep::OverRefund);
+    }
+    Ok(())
+}
+
+fn quota_refund_task(_: usize) {
+    use azos_ipc::fastcall::{call, call_v2_msg, Payload};
+    let Some((idx, me)) = azos_sched::current_task_slot() else {
+        QR_RC.store(-1, Ordering::Release);
+        return;
+    };
+    if !serve(QR_EP) {
+        QR_RC.store(-1, Ordering::Release);
+        return;
+    }
+    let words = [0; 4];
+    let rc = match refund_once(me, |d| call(idx, me, d, words, 0, false)) {
+        Err(step) => step.rc(false),
+        Ok(()) => match refund_once(me, |d| call_v2_msg(idx, me, d, words, 0, false, 0, &Payload::EMPTY, true)) {
+            Err(step) => step.rc(true),
+            Ok(()) => 10,
+        },
+    };
+    QR_RC.store(rc, Ordering::Release);
+}
+
+azos_ktest::ktest_late! {
+    fn ipc_refused_call_gives_its_quota_use_back_once() {
+        azos_sched::task_create_affinity("n7q-self", quota_refund_task, 0, PRIO, -1);
+        crate::ktest::wait("the caller never finished", || QR_RC.load(Ordering::Acquire) != NOT_YET)?;
+        match QR_RC.load(Ordering::Acquire) {
+            1 | 10 => Ok(()),
+            -1 => Err("the task could not serve its own endpoint"),
+            rc => Err(QrStep::from_rc(rc).map_or("quota refund: unknown result", QrStep::why)),
         }
     }
 }

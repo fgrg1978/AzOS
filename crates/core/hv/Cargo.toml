@@ -24,6 +24,8 @@ canary-rt-hart = []
 canary-no-rollback = []
 # `backend::allows` lets every reach through.
 canary-egress-open = []
+# A vCPU that waits for a device model serves neither a pause nor a fence.
+canary-mmio-wait-deaf = []
 # `VmTable::start` gives the VM's clock back to zero: a vCPU that starts after a
 # hold reads a clock of its own.
 canary-clock-per-vcpu = []

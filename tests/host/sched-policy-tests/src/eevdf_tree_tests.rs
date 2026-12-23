@@ -605,6 +605,7 @@ fn the_placement_mean_is_the_trees_sums_without_the_task() {
     }
     // A task this tree does not hold takes nothing out.
     assert!(t.avg_without(&st, 7).same_sums(&avg_of(es.iter().copied())));
+    assert!(t.avg().same_sums(&avg_of(es.iter().copied())));
     let other = Tree::new(1);
     assert!(other.avg_without(&st, 2).is_empty(), "another tree's node is not this tree's");
 }

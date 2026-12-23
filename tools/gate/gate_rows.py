@@ -29,6 +29,8 @@ network, fault injection, wall-clock judgement, more than one boot).
                          its deps miss, with the rule that found it
   gate_rows.py --check-filters
                          that filter check alone
+  gate_rows.py --check-linux-native
+                         every linux row has a native, abi or gap line in linux_native.tsv
   gate_rows.py --check-row-paths  reject new shared log and image paths in par rows
   gate_rows.py --write-row-paths  regenerate the legacy shared artifact baseline
   gate_rows.py --robot-features
@@ -36,6 +38,11 @@ network, fault injection, wall-clock judgement, more than one boot).
                          names `use-robot`: the gate builds a kernel that asks
                          for one from the robot cell, every other from the
                          generic one (tools/gate/ci_check.sh, ci_robot_feats)
+  gate_rows.py --linux-features
+                         the kernel features whose closure in kernel/Cargo.toml
+                         names the Linux personality: the gate builds a
+                         kernel that asks for one from the cell with +linux, every
+                         other from the one without (ci_check.sh, ci_lx_feats)
   gate_rows.py --groups  the boot-group table: rows that only grep one boot,
                          grouped by (ISA, features, QEMU options)
   gate_rows.py --icount  rows that boot under -icount (load-independent
@@ -44,6 +51,8 @@ network, fault injection, wall-clock judgement, more than one boot).
                          every row they need (tools/gate/gate_needs.tsv), transitively
   gate_rows.py --isa    read row keys on stdin, print `<isa>\t<key>` for each:
                          rv, arm, x86, host (a host job) or any (no `par` row)
+  gate_rows.py --tables read row keys on stdin, print the ISAs whose image table
+                         their kernels and host suites compile in (tools/gate/row_kernels.py)
   gate_rows.py --selfbuild rv|arm
                          rows whose own function builds that ISA's kernel
                          (kbuild/kq, a64_kbuild): under CI_TIER=rows the gate
@@ -89,6 +98,9 @@ ROOT = azos_tools.ROOT
 MANIFEST = row_layout.ROWS + "/*.tsv"
 MANIFEST_GLOBS = (MANIFEST, row_layout.ROWS + "/*.d/*.tsv")
 NEEDS = os.path.join(ROOT, "tools/gate/gate_needs.tsv")
+LINUX_NATIVE = os.path.join(ROOT, "tools/gate/linux_native.tsv")
+LINUX_ROW_RE = re.compile(r"^(x86_64 |userland: )?linux")
+LINUX_NATIVE_KINDS = ("native", "abi", "gap")
 ROW_PATHS = Path(ROOT) / "tools/gate/row_paths.tsv"
 
 PAR_RE = re.compile(r"^\s*((?:[A-Z_][A-Z0-9_]*=(?:\"[^\"]*\"|'[^']*'|\S*)\s+)*)(par|par_row|host_job)\s+(.*)$")
@@ -118,7 +130,7 @@ SUBSYS = [
      "crates/core/ipc/** crates/core/channel/** crates/core/rings/**"),
     ("mm", r"\bmm\b|mem|tlb|cow|w\^x|wx|mprot|guard|granule|huge|quota|fork|heap|slab|oom",
      "crates/core/mm/** crates/core/percpu/**"),
-    ("user", r"userspace|abitest|ipctest|captest|\bsh\b|sh:|shell|busybox|seccomp|threads|orphan|zombie|exit|natfork|proc|abi|syscall|futex",
+    ("user", r"userspace|abitest|ipctest|captest|\bsh\b|sh:|shell|seccomp|threads|orphan|zombie|exit|natfork|proc|abi|syscall|futex",
      "userspace/** crates/core/abi/** crates/core/syscall/** crates/core/libsys/** sdk/targets/**"),
     # The std programs (the SDK, `*-unknown-azos`) are built from the port layer, the std overlay and the
     # vendored crates, and the ported tools from their upstream sources and patches.
@@ -160,7 +172,7 @@ HAZARDS = [
     ("wallclock", r"date \+%s|SECONDS|wall.?clock|-rtc|latbench|per second|/s\b"),
     ("stdin", r"fifo|exec 9>|printf .*>&9"),
 ]
-QEMU_RE = re.compile(r'"\$QEMU"|"\$QEMU_A64"|qemu-system-|qemu_run|a64_qemu_run|entseed_boot|kq ')
+QEMU_RE = re.compile(r'"\$QEMU(?:_RV|_A64)?"|qemu-system-|qemu_run|a64_qemu_run|entseed_boot|kq ')
 
 
 def joined_lines(text):
@@ -280,9 +292,20 @@ ARTIFACT_RE = re.compile(
     r'''(?:^|[\s='"<>,])((?:\$\{[^}\n]*\}|[\w/.$:+@%~-])+\.(?:log|img|qcow2|raw))(?=$|[\s'";,):])'''
 )
 PRIVATE_PATH = re.compile(r"^(?:\$ROW_DIR|\$\{ROW_DIR\})/")
+SHELL_VALUE = re.compile(r'(?:^|[\s;(])(\w+)=("[^"\n]*"|[^\s;]*)|\bfor\s+(\w+)\s+in\b', re.M)
+SHELL_VAR = re.compile(r"\$(?:(\w+)|\{(\w+)(?::\?)?\})")
 SHELL_COMMAND = re.compile(
     r"(?:^|&&|[;|(])\s*(?:(?:if|elif|then|else|do|!|\{)\s+|\w+=\S+\s+)*([a-zA-Z_]\w*)\b"
 )
+
+
+def private_names(body):
+    """The variables of a function that only ever hold a path under $ROW_DIR."""
+    held = {}
+    for name, value, loop in SHELL_VALUE.findall(body):
+        held.setdefault(name or loop, []).append(value.strip('"'))
+    return {name for name, values in held.items()
+            if all(PRIVATE_PATH.match(v) and ".." not in v.split("/") for v in values)}
 
 
 def shared_row_paths(text):
@@ -294,11 +317,13 @@ def shared_row_paths(text):
     pending = set()
     paths = Counter()
 
-    def scan(owner, line):
+    def scan(owner, line, private=frozenset()):
         if line.lstrip().startswith("#"):
             return
         for path in ARTIFACT_RE.findall(line.split(" #", 1)[0]):
-            if not PRIVATE_PATH.match(path) or ".." in path.split("/"):
+            var = SHELL_VAR.match(path)
+            own = PRIVATE_PATH.match(path) or (var and (var[1] or var[2]) in private)
+            if not own or ".." in path.split("/"):
                 paths[owner, path] += 1
 
     for _, line in joined_lines(text):
@@ -316,8 +341,9 @@ def shared_row_paths(text):
         if fn in seen or fn not in fns:
             continue
         seen.add(fn)
+        private = private_names(fns[fn][2])
         for _, line in joined_lines(fns[fn][2]):
-            scan(fn, line)
+            scan(fn, line, private)
             pending.update(SHELL_COMMAND.findall(line.split(" #", 1)[0]))
     return paths
 
@@ -438,7 +464,8 @@ def rows(text=None):
 
 def isa_of(r):
     s = " ".join([r["key"], r["fn"]] + r["args"])
-    if re.search(r"aarch64|\barm\b|\ba64\b|\(arm\)", s):
+    # A whole word: `fence-arm-canary` is a riscv64 row's feature.
+    if re.search(r"aarch64|(?<![\w-])(arm|a64)(?![\w-])", s):
         return "arm"
     if re.search(r"x86", s):
         return "x86"
@@ -555,6 +582,11 @@ def part_of(rel):
     return row_layout.part_name(rel) if rel.startswith(row_layout.ROWS + "/") else None
 
 
+def placed(parts):
+    """{line: area} of the rows written in an area's file; a row left in the engine has none."""
+    return {line: row_layout.part_area(part) for line, part in parts.items() if part}
+
+
 def check_areas(root=ROOT):
     if (Path(root) / "tools/gate/gate_rows.tsv").exists():
         raise ValueError("unexpected unsplit gate_rows.tsv alongside area files")
@@ -569,7 +601,7 @@ def check_areas(root=ROOT):
     if {r["key"] for r in rs} != manifest.keys():
         print("gate_rows: shell and manifest row keys disagree")
         return 1
-    owners = row_layout.row_areas(root, rs, manifest)
+    owners = row_layout.row_areas(root, rs, manifest, placed({r["line"]: part_of(paths[r["line"] - 1]) for r in rs}))
     tables = {key: part for part, key, _, _ in manifest_entries(root)}
     bad = 0
     first = {}
@@ -613,10 +645,11 @@ def write_manifest():
         globs += sorted(g for g, (cause, _) in required_deps(r).items()
                         if g not in globs and (cause == "marker" or not glob_covered(g, globs)))
         manifest[key] = tier, " ".join(globs)
-    areas = row_layout.row_areas(ROOT, rs, manifest)
+    parts = {r["line"]: part_of(azos_tools.gate_locate(r["line"], ROOT)[0]) for r in rs}
+    areas = row_layout.row_areas(ROOT, rs, manifest, placed(parts))
     by_key = {}
     for r in rs:
-        part = part_of(azos_tools.gate_locate(r["line"], ROOT)[0])
+        part = parts[r["line"]]
         by_key.setdefault(r["key"], part if ".d/" in (part or "") else areas[r["line"]])
     tables = {}
     for key, (tier, deps) in manifest.items():
@@ -728,7 +761,55 @@ def robot_features(features=None):
     return sorted(f for f in features if robot(f))
 
 
+LINUX_ENTRY_RE = re.compile(r"linux|personality-(?!foreign)")
+
+
+def linux_features(features=None):
+    """The kernel features whose closure (kernel/Cargo.toml [features]) names the
+    Linux personality, in a name or in a crate feature it turns on."""
+    if features is None:
+        features = cargo_features(CARGO_TOML)
+    memo = {}
+
+    def linux(f, seen=()):
+        if f in memo:
+            return memo[f]
+        if f in seen:
+            return False
+        r = bool(LINUX_ENTRY_RE.search(f)) or any(
+            linux(x, seen + (f,)) if "/" not in x else bool(LINUX_ENTRY_RE.search(x))
+            for x in features.get(f, []) if not x.startswith("dep:"))
+        memo[f] = r
+        return r
+    return sorted(f for f in features if linux(f))
+
+
 FEATS_STR_RE = re.compile(r'"([a-z0-9_/,-]*[a-z0-9]),?(?:\$\w+|\$\{\w+\})?"')
+
+
+_LISTS = {}
+
+
+def named_lists(gate):
+    """`name="a,b"` lines of the gate: name -> the lists it is given."""
+    if gate not in _LISTS:
+        named = _LISTS[gate] = {}
+        for m in re.finditer(r'^\s*(?:local )?(\w+)="([^" ]*)"', gate, re.M):
+            named.setdefault(m.group(1), []).append(m.group(2))
+    return _LISTS[gate]
+
+
+def listed_features(text, named, depth=3):
+    """The plain names of a comma list, those of the `$name` lists in it included."""
+    out = set()
+    for item in text.split(","):
+        name = re.fullmatch(r"\$\{?(\w+)\}?", item)
+        if re.fullmatch(r"[a-z0-9][a-z0-9_-]*", item):
+            out.add(item)
+        elif name and depth:
+            for value in named.get(name.group(1), []):
+                out |= listed_features(value, named, depth - 1)
+    return out
 
 
 def row_features(r):
@@ -740,6 +821,9 @@ def row_features(r):
     for m in FEATS_STR_RE.finditer(text):
         out |= set(m.group(1).split(","))
     gate = _gate_text()
+    # A list may mix features with Kconfig lines and with other lists (`"qemu,a-smoke,$drone,CONFIG_X=y"`, `"$stall"`).
+    for quoted in set(re.findall(r'"([^" ]*)"', text)):
+        out |= listed_features(quoted, named_lists(gate))
     for v in set(re.findall(r"\$\{?(KTEST_FEATS\w*)", text)):
         for m in re.finditer(r"^\s*%s=\"([a-z0-9_/,-]+)\"" % v, gate, re.M):
             out |= set(m.group(1).split(","))
@@ -1433,7 +1517,7 @@ def required_deps(r):
              "crates/core/abi/**", "crates/core/syscall/**", "crates/core/caps/src/seccomp.rs",
              "kernel/src/boot/seams.rs", "arch/api/**", "mk/images.mk", "mk/userspace.mk"],
             "entropy", "native startup and endpoint authority")
-        if r["args"][-1] == "C":
+        if r["args"][-1] in ("C", "G", "H"):
             add(["userspace/tests/relibc/**", "userspace/lib/relibc-azos/**", "third_party/relibc",
                  "config/axes/Kconfig.libc", "crates/core/pkg/**", "kernel/src/boot/pkg*.rs"], "relibc", "signed C probe")
     if r["key"] == "relibc: random counts flags and errno":
@@ -1444,6 +1528,8 @@ def required_deps(r):
                    "opt_s_group_row", "opt_2_group_row") and len(r["args"]) > 1:
         suite = r["args"][1] if "/" in r["args"][1] else "tests/host/" + r["args"][1]
         add(_path_globs(suite), "crate", "suite " + suite)
+    if r["fn"] == "tools_test_row" and len(r["args"]) > 1:
+        add(["tests/host/gate-tools-tests/" + r["args"][1]], "script", "the test the row runs")
     if r["fn"] == "mutant_row" and len(r["args"]) > 1:
         add(["tools/test/mutants.tsv"], "script", "the mutant's rows")
         for m in _mutants().get(r["args"][1], []):
@@ -1609,6 +1695,41 @@ def check_needs(text=None):
     return bad
 
 
+def check_linux_native(text=None, path=LINUX_NATIVE):
+    """Every linux row names the native row it shadows (native), why it has none (abi) or the
+    mechanism only it tests (gap); no stale, duplicate or empty line."""
+    text = text if text is not None else azos_tools.gate_text()
+    known = {r["key"] for r in rows(text)}
+    linux = {k for k in known if LINUX_ROW_RE.search(k)}
+    seen, counts, bad = set(), dict.fromkeys(LINUX_NATIVE_KINDS, 0), 0
+
+    def red(msg):
+        print("gate_rows: linux_native.tsv: " + msg)
+        return 1
+    for n, line in enumerate(Path(path).read_text().splitlines() if os.path.exists(path) else [], 1):
+        if line.startswith("#") or not line.strip():
+            continue
+        key, kind, value = (line.rstrip("\n").split("\t") + ["", ""])[:3]
+        value = value.strip()
+        if key in seen:
+            bad |= red("line %d: duplicate key '%s'" % (n, key))
+        seen.add(key)
+        if key not in linux:
+            bad |= red("line %d: '%s' is not a linux row of the gate" % (n, key))
+        if kind not in LINUX_NATIVE_KINDS:
+            bad |= red("line %d: kind '%s' is not native, abi or gap" % (n, kind))
+            continue
+        counts[kind] += 1
+        if not value or (kind == "abi" and len(value) < 20):
+            bad |= red("line %d: '%s' needs a value (abi: 20 characters or more)" % (n, key))
+        elif kind == "native" and (value not in known or LINUX_ROW_RE.search(value)):
+            bad |= red("line %d: native '%s' is not a gate row outside the linux rows" % (n, value))
+    for key in sorted(linux - seen):
+        bad |= red("linux row '%s' has no line" % key)
+    print("gate_rows: linux rows: %d, native %d, abi %d, gap %d" % (len(linux), counts["native"], counts["abi"], counts["gap"]))
+    return bad
+
+
 def selfbuild(isa):
     pat = r"\b(kbuild|kq)\b" if isa == "rv" else r"\ba64_kbuild(_out)?\b"
     out = []
@@ -1627,6 +1748,23 @@ def isa_lines(keys, text=None):
     for r in rows(text):
         by.setdefault(r["key"], set()).add("host" if "-h" in r["flags"] else isa_of(r))
     return ["%s\t%s" % (min(by[k]) if len(by.get(k, ())) == 1 else "any", k) for k in keys]
+
+
+def tables(keys, text=None):
+    text = text if text is not None else azos_tools.gate_text()
+    import row_kernels
+    return sorted(row_kernels.tables(keys, rows(text), row_kernels.functions(text, functions(text)), isa_of))
+
+
+def check_kernels(text=None):
+    """Every QEMU row builds the kernel of the ISA it declares and no other."""
+    text = text if text is not None else azos_tools.gate_text()
+    import row_kernels
+    bad = row_kernels.undeclared(rows(text), row_kernels.functions(text, functions(text)), isa_of)
+    for key, own, other in bad:
+        print("gate_rows: row '%s' builds a %s kernel, but isa_of declares %s: a run of it alone lacks its image table"
+              % (key, other, own))
+    return 1 if bad else 0
 
 
 def groups():
@@ -1752,7 +1890,7 @@ def ktap_from_log(text):
 
 
 def is_qemu_row(r):
-    return r["fn"] in GENERIC or bool(QEMU_RE.search((r["body"] or "") + (r["boots"] or ""))) and "-h" not in r["flags"]
+    return r["fn"] in GENERIC or r["fn"] == "preset_boot_row" or bool(QEMU_RE.search((r["body"] or "") + (r["boots"] or ""))) and "-h" not in r["flags"]
 
 
 def dry_run(tier=None, match=None):
@@ -1851,6 +1989,10 @@ def self_test():
     toy = {"use-robot": [], "a": ["use-robot"], "b": ["a"], "c": ["azos_x/use-robot"], "d": []}
     expect("robot closure %r" % robot_features(toy), robot_features(toy) == ["a", "b", "use-robot"])
     row = dict(key="r", fn="f", args=[], body='kbuild "qemu,d"', prior=None, flags=[], boots="qemu-system-riscv64")
+    lxt = {"personality-linux": [], "w": ["personality-linux"], "t": ["azos_topology/linux-abi-test"], "u": ["t"],
+           "personality-foreign": ["azos_sched/personality-foreign"], "relibc-hello-test": ["azos_topology/relibc-hello-test"], "d": []}
+    expect("linux closure", linux_features(lxt) == ["personality-linux", "t", "u", "w"])
+    expect("canary: the foreign family is not Linux", "personality-foreign" not in linux_features(lxt))
     man = {"r": ("n2", "crates/domains/robot/**")}
     import contextlib, io
     with contextlib.redirect_stdout(io.StringIO()):
@@ -2042,7 +2184,7 @@ def main(argv):
     if "--self-test" in argv:
         import subprocess
         return self_test() or max(subprocess.call([sys.executable, os.path.join(ROOT, "tests/host/gate-tools-tests", t)])
-                                  for t in ("test_split_rows.py", "test_rows_dropin.py"))
+                                  for t in ("test_split_rows.py", "test_rows_dropin.py", "test_linux_native.py"))
     if "--ktap" in argv:
         i = argv.index("--ktap")
         src = argv[i + 1] if i + 1 < len(argv) and not argv[i + 1].startswith("--") else None
@@ -2076,15 +2218,23 @@ def main(argv):
         return check_filters()
     if "--check-row-paths" in argv:
         return check_row_paths()
+    if "--check-linux-native" in argv:
+        return check_linux_native()
     if "--check" in argv:
-        return (check_manifest() | check_areas() | check_functions() | check_needs() | check_robot_rows() | check_labels() | check_deps()
+        return (check_manifest() | check_areas() | check_functions() | check_needs() | check_linux_native() | check_robot_rows() | check_labels() | check_deps() | check_kernels()
                 | check_filters() | check_row_paths())
     if "--robot-features" in argv:
         print("\n".join(robot_features()))
         return 0
+    if "--linux-features" in argv:
+        print("\n".join(linux_features()))
+        return 0
     if "--selfbuild" in argv:
         for k in selfbuild(argv[argv.index("--selfbuild") + 1]):
             print(k)
+        return 0
+    if "--tables" in argv:
+        print(" ".join(tables([l.rstrip("\n") for l in sys.stdin if l.strip()])))
         return 0
     if "--isa" in argv:
         print("\n".join(isa_lines([l.rstrip("\n") for l in sys.stdin if l.strip()])))

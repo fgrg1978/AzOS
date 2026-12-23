@@ -18,7 +18,7 @@ const fn hooks(view: Option<fn(usize)>) -> TaskHooks {
     TaskHooks {
         exit: |tid| CALLS[0].store(tid, Ordering::Relaxed),
         exec: |tid, _| CALLS[1].store(tid, Ordering::Relaxed),
-        identity: |from, to, tid| CALLS[2].store(tid + from as u32 + to as u32, Ordering::Relaxed),
+        carried: |thread, leader| CALLS[2].store(thread as u32 * 10 + leader as u32, Ordering::Relaxed),
         view,
         exit_late: |tid| CALLS[4].store(tid, Ordering::Relaxed),
         fork: |parent, child| CALLS[5].store(parent * 100 + child, Ordering::Relaxed),
@@ -31,7 +31,7 @@ static HOOKS: TaskHooks = hooks(Some(view));
 fn fire() {
     task_hooks::exit(11);
     task_hooks::exec(12, 0);
-    task_hooks::identity(1, 2, 10);
+    task_hooks::carried(1, 3);
     task_hooks::view(14);
     task_hooks::exit_late(15);
     task_hooks::forked(1, 6);

@@ -8,8 +8,8 @@ use azos_libsys as sys;
 use sys::dev::LinkKeyCall;
 
 pub struct Peer {
-    link: u32,
-    entropy: u32,
+    link: azos_abi::cap::HandleWord,
+    entropy: azos_abi::cap::HandleWord,
     pin: [u8; 32],
 }
 
@@ -30,10 +30,7 @@ impl Peer {
     }
 
     pub fn dial(&self, ip: [u8; 4], port: u16, service: &[u8]) -> Option<Stream<Socket>> {
-        let sock = Socket(u32::try_from(sys::socket_typed(sys::SocketKind::TCP4, None)).ok()?);
-        if sys::connect_typed(sock.0, &sys::SockAddr::v4(ip, port), sys::NO_DEADLINE) < 0 {
-            return None;
-        }
+        let sock = Socket(sys::net::connect(&sys::SockAddr::v4(ip, port), sys::NO_DEADLINE).ok()?);
         // This image's own key: a compromised daemon holds no Diffie-Hellman with the board's link key.
         let local = NodeDh::acquire(|peer: &[u8; 32]| {
             dh_words(peer, |w| sys::dev::value(sys::dev::LinkKeyClient::new(sys::dev::Ep(self.link)).node_dh(w)))
@@ -50,19 +47,14 @@ impl Peer {
     }
 }
 
-pub struct Socket(u32);
+/// Closed when dropped.
+pub struct Socket(sys::Cap<sys::targets::NetStream>);
 
-impl Drop for Socket {
-    fn drop(&mut self) {
-        let _ = sys::close_typed(self.0);
-    }
-}
-
-fn transfer(len: usize, mut step: impl FnMut(usize) -> isize) -> Option<()> {
+fn transfer(len: usize, mut step: impl FnMut(usize) -> Result<usize, sys::call_error::NetError>) -> Option<()> {
     let mut at = 0;
     let mut waits = 0;
     while at < len {
-        let n = usize::try_from(step(at)).ok()?;
+        let n = step(at).ok()?;
         if n == 0 {
             if waits == 200 {
                 return None;
@@ -79,12 +71,12 @@ fn transfer(len: usize, mut step: impl FnMut(usize) -> isize) -> Option<()> {
 
 impl Io for Socket {
     fn write_all(&mut self, data: &[u8]) -> Option<()> {
-        transfer(data.len(), |at| sys::send_typed(self.0, &data[at..]))
+        transfer(data.len(), |at| sys::net::send(&self.0, &data[at..]))
     }
     fn read_exact(&mut self, data: &mut [u8]) -> Option<()> {
-        transfer(data.len(), |at| sys::recv_typed(self.0, &mut data[at..]))
+        transfer(data.len(), |at| sys::net::recv(&self.0, &mut data[at..]))
     }
     fn read(&mut self, data: &mut [u8]) -> Option<usize> {
-        usize::try_from(sys::recv_typed(self.0, data)).ok()
+        sys::net::recv(&self.0, data).ok()
     }
 }

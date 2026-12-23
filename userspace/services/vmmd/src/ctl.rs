@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `VmCtl` over a [`Host`]. The loop owns the machine. A service thread only accepts and posts through the [`Mailbox`].
+//! `VmCtl` over a [`Host`]. The loop owns the machine. Another thread only accepts and posts through the [`Mailbox`].
 //! A guest may use fewer CPUs or less memory than the signed row, never more. A failed create gives the machine back.
 //! Pause stays pausing until [`Control::settle`] sees every vCPU hold the guest. The loop cannot wait, because it is the device model.
 
@@ -15,7 +15,7 @@ use azos_devif::vmctl::{
 use azos_devif::{Lent, MsgDesc, Out};
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// Rows this monitor serves: its row grants `vm.0` (`VMMD_VM`), so one.
 pub const ROWS: u32 = 1;
@@ -61,7 +61,7 @@ pub trait Host {
     /// `false` when a CPU did not end in time or the VM refused.
     fn halt(&mut self) -> bool;
     /// Fresh console ring, replacing any earlier one. The handle includes ring access.
-    fn console(&mut self) -> Result<u32, Fail>;
+    fn console(&mut self) -> Result<azos_abi::cap::HandleWord, Fail>;
     fn log(&mut self, line: &[u8]);
 }
 
@@ -110,21 +110,31 @@ pub fn pause_all<C: Holder>(cpus: &mut [Option<C>], count: usize) -> Result<(), 
     Ok(())
 }
 
-/// Every running vCPU is asked. The first refusal is the outcome, and the others are not left held.
+/// Every running vCPU is asked. The first refusal is the outcome, and the ones let go are asked to hold again: a guest runs whole or not at all.
 pub fn resume_all<C: Holder>(cpus: &mut [Option<C>], count: usize) -> Result<(), Fail> {
     let mut first = None;
-    for c in cpus.iter_mut().take(count).flatten() {
+    let mut let_go = 0u64;
+    for (k, c) in cpus.iter_mut().enumerate().take(count) {
+        let Some(c) = c else { continue };
         if !runs(c.state()) {
             continue;
         }
         match c.resume() {
-            Ok(()) | Err(outcome::BUSY) => {}
+            Ok(()) => let_go |= 1 << k,
+            Err(outcome::BUSY) => {}
             Err(code) => first = first.or(Some(code)),
         }
     }
     match first {
         None => Ok(()),
-        Some(code) => Err(Fail::new(cause::PAUSE_REFUSED, code as u64)),
+        Some(code) => {
+            for (k, c) in cpus.iter_mut().enumerate().take(count) {
+                if let Some(c) = c.as_mut().filter(|_| let_go >> k & 1 != 0) {
+                    let _ = c.pause();
+                }
+            }
+            Err(Fail::new(cause::PAUSE_REFUSED, code as u64))
+        }
     }
 }
 
@@ -181,6 +191,7 @@ pub fn refusal_code(e: &PrepareError) -> u64 {
         },
         PrepareError::Tree(_) | PrepareError::Pvh(_) => 12,
         PrepareError::NoRoom => 13,
+        PrepareError::Args => 14,
     }
 }
 
@@ -327,6 +338,9 @@ impl Control {
             Phase::Pausing | Phase::Paused => {}
         }
         if let Err(f) = h.resume() {
+            // Some vCPU may run until it takes the hold again.
+            self.phase = Phase::Pausing;
+            self.settle(h);
             return Err(self.refuse(h, op, id, f));
         }
         self.phase = Phase::Running;
@@ -480,53 +494,74 @@ pub trait Wake {
     fn unpark(&self, word: &AtomicU32);
 }
 
-/// One request at a time. The service thread sleeps in `call`. The loop `take`s and `answer`s between passes.
+/// One request at a time, between the thread that accepts the calls ([`Caller`]) and the loop ([`Answerer`]).
 pub struct Mailbox {
+    split: AtomicBool,
     state: AtomicU32,
     req: UnsafeCell<MaybeUninit<MsgDesc>>,
     rep: UnsafeCell<MaybeUninit<MsgDesc>>,
 }
 
 // SAFETY: `req` is written before `POSTED` (Release) and read after that load (Acquire). `rep` is the same around `DONE`.
-// Neither word is touched in any other state. Only the service thread posts, one request at a time.
+// Neither word is touched in any other state, and each end exists once and lends itself to one call at a time.
 unsafe impl Sync for Mailbox {}
+
+pub struct Caller<'a>(&'a Mailbox);
+pub struct Answerer<'a>(&'a Mailbox);
 
 impl Mailbox {
     pub const fn new() -> Mailbox {
-        Mailbox { state: AtomicU32::new(IDLE), req: UnsafeCell::new(MaybeUninit::uninit()), rep: UnsafeCell::new(MaybeUninit::uninit()) }
+        Mailbox {
+            split: AtomicBool::new(false),
+            state: AtomicU32::new(IDLE),
+            req: UnsafeCell::new(MaybeUninit::uninit()),
+            rep: UnsafeCell::new(MaybeUninit::uninit()),
+        }
     }
 
-    pub fn call(&self, w: &impl Wake, req: &MsgDesc) -> MsgDesc {
+    /// The two ends, once.
+    pub fn ends(&self) -> Option<(Caller<'_>, Answerer<'_>)> {
+        (!self.split.swap(true, Ordering::Relaxed)).then_some((Caller(self), Answerer(self)))
+    }
+}
+
+impl Caller<'_> {
+    /// Hand `req` to the loop and sleep until it answers.
+    pub fn call(&mut self, w: &impl Wake, req: &MsgDesc) -> MsgDesc {
+        let b = self.0;
         // SAFETY: the state is IDLE: the loop does not touch `req`.
-        unsafe { (*self.req.get()).write(*req) };
-        self.state.store(POSTED, Ordering::Release);
+        unsafe { (*b.req.get()).write(*req) };
+        b.state.store(POSTED, Ordering::Release);
         w.wake_monitor();
         loop {
-            let s = self.state.load(Ordering::Acquire);
+            let s = b.state.load(Ordering::Acquire);
             if s == DONE {
                 break;
             }
-            w.park(&self.state, s);
+            w.park(&b.state, s);
         }
         // SAFETY: DONE was loaded with Acquire: the loop is finished with `rep`.
-        let rep = unsafe { (*self.rep.get()).assume_init() };
-        self.state.store(IDLE, Ordering::Release);
+        let rep = unsafe { (*b.rep.get()).assume_init() };
+        b.state.store(IDLE, Ordering::Release);
         rep
     }
+}
 
-    pub fn take(&self) -> Option<MsgDesc> {
-        if self.state.load(Ordering::Acquire) != POSTED {
-            return None;
+impl Answerer<'_> {
+    /// Run the request that waits, if one does, and answer it.
+    pub fn serve(&mut self, w: &impl Wake, run: impl FnOnce(&MsgDesc) -> MsgDesc) -> bool {
+        let b = self.0;
+        if b.state.load(Ordering::Acquire) != POSTED {
+            return false;
         }
-        // SAFETY: POSTED was loaded with Acquire: the service thread is done with `req` and waits for DONE.
-        Some(unsafe { (*self.req.get()).assume_init() })
-    }
-
-    pub fn answer(&self, w: &impl Wake, rep: &MsgDesc) {
-        // SAFETY: the state is POSTED: the service thread only waits.
-        unsafe { (*self.rep.get()).write(*rep) };
-        self.state.store(DONE, Ordering::Release);
-        w.unpark(&self.state);
+        // SAFETY: POSTED was loaded with Acquire: the caller is done with `req` and waits for DONE.
+        let req = unsafe { (*b.req.get()).assume_init() };
+        let rep = run(&req);
+        // SAFETY: the state is still POSTED: the caller only waits.
+        unsafe { (*b.rep.get()).write(rep) };
+        b.state.store(DONE, Ordering::Release);
+        w.unpark(&b.state);
+        true
     }
 }
 

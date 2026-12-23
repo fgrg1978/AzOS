@@ -24,7 +24,7 @@ azos_ota     = { path = "../../core/ota" }
 [features]
 default = []
 # Each subsystem gateable independently so build-time exclusion is trivial.
-ipc      = []
+ipc      = ["azos_ipc/kpipe"]
 mm       = []
 sched    = []
 net      = []
@@ -35,3 +35,6 @@ ota      = []
 asyncrt  = []
 # Convenience: enable everything.
 all      = ["ipc", "mm", "sched", "net", "fs", "crypto", "cap", "ota", "asyncrt"]
+
+[lints]
+workspace = true

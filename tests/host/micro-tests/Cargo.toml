@@ -18,3 +18,9 @@ azos_limits = { path = "../../../crates/core/limits" }
 [features]
 # The micro kernel's spawn canary (`spawn_names_its_launch_handle` goes red).
 spawn-launch-unchecked-canary = ["azos_micro/spawn-launch-unchecked-canary"]
+# The handle decoder cuts a wide word down to 32 bits (`micro_wide_word_no_handle` goes red).
+micro-handle-truncates-canary = ["azos_abi/cap-open-truncates-canary"]
+# A write-only window is accepted and dropped (`write_only_window_refused` goes red).
+pmp-cost-any-perm-canary = ["azos_micro/pmp-cost-any-perm-canary"]
+# A register or word a call does not name is ignored (`micro_refuses_set_unnamed_register` goes red).
+micro-unused-args-ignored-canary = ["azos_abi/unused-args-ignored-canary", "azos_abi/unused-words-ignored-canary"]

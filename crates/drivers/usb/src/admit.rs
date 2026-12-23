@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! A device names its own class. Class is not a reason to hand that device a driver.
 
-use azos_decision::{Rule, Verdict};
+use azos_decision::numbers::UsbWhy;
+use azos_decision::Verdict;
 
 /// How many rows fit. The topology sets the cap.
 pub const MAX_ROWS: usize = azos_limits::TOPOLOGY_MAX_USB_RULES as usize;
@@ -17,21 +18,32 @@ pub struct Row {
     pub allow: bool,
 }
 
-/// Why an interface was admitted or refused. Record number 3. Codes 0..=3 are the HID driver's.
+/// Why an interface was admitted or refused. The record has [`UsbWhy`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Reason {
-    Row = 4,
-    RowRefuses = 5,
+    Row = UsbWhy::Row as u8,
+    RowRefuses = UsbWhy::RowRefuses as u8,
     /// The table has rows, and none of them matched.
-    NoRow = 6,
-    NoRows = 7,
-    OpenWithoutRows = 8,
+    NoRow = UsbWhy::NoRowMatches as u8,
+    NoRows = UsbWhy::NoRows as u8,
+    OpenWithoutRows = UsbWhy::OpenWithoutRows as u8,
     /// Too many failures: the port is ignored for a while. The record's class triple is the route.
-    PortIgnored = 9,
+    PortIgnored = UsbWhy::PortIgnored as u8,
 }
 
 impl Reason {
+    const fn why(self) -> UsbWhy {
+        match self {
+            Reason::Row => UsbWhy::Row,
+            Reason::RowRefuses => UsbWhy::RowRefuses,
+            Reason::NoRow => UsbWhy::NoRowMatches,
+            Reason::NoRows => UsbWhy::NoRows,
+            Reason::OpenWithoutRows => UsbWhy::OpenWithoutRows,
+            Reason::PortIgnored => UsbWhy::PortIgnored,
+        }
+    }
+
     pub const fn admitted(self) -> bool {
         matches!(self, Reason::Row | Reason::OpenWithoutRows)
     }
@@ -100,5 +112,5 @@ impl Admission {
 /// `triple` packs the interface class, subclass, and protocol. Receipt id, or 0 when nothing was stored.
 pub fn record(root_port: u8, vid_pid: u32, triple: u32, reason: Reason) -> u64 {
     let verdict = if reason.admitted() { Verdict::Admit } else { Verdict::Refuse };
-    azos_decision::record_receipt(Rule::UsbAuthorize, verdict, root_port as u32, [vid_pid as u64, triple as u64, reason as u64])
+    azos_decision::numbers::record_usb(verdict, root_port as u32, vid_pid, triple, reason.why())
 }

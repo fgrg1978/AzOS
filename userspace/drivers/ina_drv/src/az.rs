@@ -21,15 +21,19 @@ const PAGE: u64 = 1 << azos_limits::PAGE_SHIFT;
 /// The handle the module's I2C grant carries: this host serves one device.
 const I2C_HANDLE: u32 = 1;
 
-// The compile target, not Kconfig: one configuration can build every ISA's images.
+/// The ISA (the compile target, not Kconfig: one configuration can build every ISA's images) and the defences this program was
+/// built with (Kconfig policy not `n`): a module weaker than its host is refused. A ring-3 module needs no retpolines.
 #[cfg(target_arch = "riscv64")]
-const ISA: azos_relobj::Isa = azos_relobj::Isa::Riscv64;
+const TARGET: (azos_relobj::Isa, u8) = (azos_relobj::Isa::Riscv64, azos_azmod::defences(!azos_limits::RV_ZICFILP_NEVER, false, false));
 #[cfg(target_arch = "aarch64")]
-const ISA: azos_relobj::Isa = azos_relobj::Isa::Aarch64;
+const TARGET: (azos_relobj::Isa, u8) =
+    (azos_relobj::Isa::Aarch64, azos_azmod::defences(!azos_limits::A64_BTI_NEVER, !azos_limits::A64_PAUTH_NEVER, false));
 #[cfg(target_arch = "x86_64")]
-const ISA: azos_relobj::Isa = azos_relobj::Isa::X86_64;
+const TARGET: (azos_relobj::Isa, u8) = (azos_relobj::Isa::X86_64, azos_azmod::defences(!azos_limits::X86_CET_IBT_NEVER, false, false));
 #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64")))]
 compile_error!("ina_drv: a .az module host needs its ISA's relocation set");
+const ISA: azos_relobj::Isa = TARGET.0;
+const HARDENING: u8 = TARGET.1;
 
 /// Set only during module execution on the caller's thread, under the caller's lock.
 static BUS: AtomicPtr<CapBus> = AtomicPtr::new(core::ptr::null_mut());
@@ -84,8 +88,7 @@ pub struct Proc;
 
 impl Platform for Proc {
     fn verify(&mut self, file: &[u8], name: &[u8]) -> Option<u64> {
-        let t = sys::module_verify(file, name);
-        (t > 0).then_some(t as u64)
+        sys::module_verify(file, name).ok().filter(|&t| t != 0)
     }
     fn map(&mut self, at: u64, len: u64) -> bool {
         NonNull::new(at as usize as *mut u8)
@@ -103,7 +106,7 @@ impl Platform for Proc {
         }
     }
     fn map_x(&mut self, token: u64, at: u64, len: u64) -> bool {
-        sys::module_map_x(token, at, len) == 0
+        sys::module_map_x(token, at, len).is_ok()
     }
     fn unmap(&mut self, at: u64, len: u64) {
         if let Some(p) = NonNull::new(at as usize as *mut u8) {
@@ -134,6 +137,15 @@ impl Platform for Proc {
     }
     fn revoke(&mut self, _caps: u32) {
         BUS.store(core::ptr::null_mut(), Ordering::Release);
+    }
+    fn hardening(&self) -> u8 {
+        HARDENING
+    }
+    fn started(&mut self, text: u64) -> bool {
+        sys::module_started(text) == Ok(true)
+    }
+    fn strict_floor(&self) -> bool {
+        azos_limits::AZ_MODULE_FLOOR_STRICT
     }
     fn enter(&mut self, addr: u64, grants: &[Grant]) -> i32 {
         // SAFETY: `addr` is the module's entry, in text the kernel made
@@ -236,8 +248,10 @@ fn read_file(path: &[u8], buf: &mut [u8]) -> Option<usize> {
     let file = sys::fs::open_root(path, sys::OpenFlags::READ).ok()?;
     let mut n = 0;
     while n < buf.len() {
-        let Ok(r @ 1..) = sys::fs::read(file.as_ref(), &mut buf[n..]) else { break };
-        n += r;
+        match sys::fs::read_at(file.as_ref(), n as u64, &mut buf[n..]).ok()? {
+            0 => break,
+            r => n += r,
+        }
     }
     Some(n)
 }

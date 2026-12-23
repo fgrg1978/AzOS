@@ -27,11 +27,17 @@ pub mod port;
 #[path = "../../../../crates/core/ipc/src/lazy_wake.rs"]
 pub mod lazy_wake;
 
+#[path = "../../../../crates/core/ipc/src/lend.rs"]
+pub mod lend;
+
 #[path = "../../../../crates/core/ipc/src/port_link.rs"]
 pub mod port_link;
 
 #[path = "../../../../crates/core/ipc/src/irq_bind.rs"]
 pub mod irq_bind;
+
+#[path = "../../../../crates/core/ipc/src/irq_shared.rs"]
+pub mod irq_shared;
 
 // `memobj` names `crate::pmm` and `crate::cow`. Those are the shim's.
 pub use azos_mm::{addr, aspace, cow, pager, pmm, slot};
@@ -44,6 +50,10 @@ pub mod memobj {
     pub use super::memobj_core::*;
 }
 
+#[cfg(test)]
+mod endpoint_group;
+#[cfg(test)]
+mod move_undo;
 #[cfg(test)]
 mod refcount_wrap;
 
@@ -97,7 +107,7 @@ mod fork_grant_tests {
 
     /// A virgin slot is generation 1 at index 0. `get_uncontained` reads only those.
     fn first_grant_handle() -> CapHandle {
-        CapHandle::pack(ty::ENDPOINT, 1, 0)
+        CapHandle::pack_checked(ty::ENDPOINT, 1, 0).expect("handle fields fit")
     }
 
     #[test]
@@ -114,7 +124,7 @@ mod fork_grant_tests {
 
         let child_cap: Cap<Endpoint> = Cap::from_raw(first_grant_handle());
         assert_eq!(
-            endpoint::endpoint_dest_for(CHILD, child_cap.raw().as_raw()),
+            endpoint::endpoint_dest_for(CHILD, child_cap.raw().to_word()),
             Ok(PARENT),
             "the inherited capability does not reach the parent",
         );
@@ -137,7 +147,7 @@ mod fork_grant_tests {
         let held_on_third: Cap<Endpoint> =
             cap_store::grant(PARENT, CapPerms::WRITE, third_ref).expect("table has room");
         assert_eq!(
-            endpoint::endpoint_dest_for(PARENT, held_on_third.raw().as_raw()),
+            endpoint::endpoint_dest_for(PARENT, held_on_third.raw().to_word()),
             Ok(THIRD),
             "test setup: PARENT must actually reach THIRD's endpoint",
         );
@@ -150,7 +160,7 @@ mod fork_grant_tests {
 
         let child_cap: Cap<Endpoint> = Cap::from_raw(first_grant_handle());
         assert_eq!(
-            endpoint::endpoint_dest_for(CHILD, child_cap.raw().as_raw()),
+            endpoint::endpoint_dest_for(CHILD, child_cap.raw().to_word()),
             Ok(PARENT),
             "the child's only capability must reach its parent",
         );

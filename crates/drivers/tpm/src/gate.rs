@@ -3,6 +3,7 @@
 //! What the boot does with the keystore root on a PCR binding.
 
 use crate::root::Binding;
+use crate::Error;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Gate {
@@ -25,5 +26,33 @@ pub fn root_gate(binding: &Binding, strict: bool, chain: bool) -> Gate {
         Gate::Unmeasured
     } else {
         Gate::Advisory
+    }
+}
+
+/// The floors never run on a vacuous binding, and (like the root) only where a measured chain covers the kernel.
+pub fn floor_gate(binding: &Binding, chain: bool) -> Gate {
+    root_gate(binding, true, chain)
+}
+
+/// Why the security log's NV seal is not used this boot; the kernel maps each to a `seclog::Reason` of the same name.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Why {
+    /// The gate refused: no loader measurement in the bound PCRs, or no declared measured chain.
+    Unmeasured,
+    /// The indexes are ours, bound to PCR values this boot does not have.
+    BindingChanged,
+    /// Someone else defined the index, or its auth is refused.
+    IndexUnusable,
+    ReadFailed,
+}
+
+/// `rebound` says the failing index carries our shape under another PCR policy.
+pub fn seclog_why(e: &Error, rebound: bool) -> Why {
+    match e {
+        Error::BadApproval => Why::Unmeasured,
+        _ if rebound => Why::BindingChanged,
+        Error::NvMismatch => Why::IndexUnusable,
+        Error::Tpm(rc) if crate::tpm::rc_is_auth_refused(*rc) => Why::IndexUnusable,
+        _ => Why::ReadFailed,
     }
 }

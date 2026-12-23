@@ -2,39 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Scaled × 1000 so 1.000 == 1000 (avoids floating point). Angles are centi-degrees: 36000 cdeg = 360°.
 
-/// Look-up table: sin(0°..89°) in 1° steps, scaled × 1000.
-const SIN_LUT: [i32; 90] = [
-    0,17,35,52,70,87,105,122,139,156,174,191,208,225,242,259,276,292,309,
-    326,342,358,375,391,407,423,438,454,469,485,500,515,530,545,559,574,
-    588,602,616,629,643,656,669,682,695,707,719,731,743,755,766,777,788,
-    799,809,819,829,839,848,857,866,875,883,891,899,906,914,921,927,934,
-    940,946,951,956,961,966,970,974,978,982,985,988,990,993,995,996,998,
-    999,999,1000,
-];
-
-fn sin_q0(r: i32) -> i32 {
-    let deg  = (r / 100).clamp(0, 89) as usize;
-    let frac = r % 100;
-    let s0 = SIN_LUT[deg];
-    let s1 = SIN_LUT[(deg + 1).min(89)];
-    s0 + (s1 - s0) * frac / 100
-}
-
-/// sin(angle_cdeg) × 1000.
-pub fn sin1000(cdeg: i32) -> i32 {
-    let cdeg = ((cdeg % 36_000) + 36_000) % 36_000;
-    let q = cdeg / 9_000;
-    let r = cdeg % 9_000;
-    match q {
-        0 =>  sin_q0(r),
-        1 =>  sin_q0(9_000 - r),    // sin(90°+r) = cos(r) = sin(90°−r)
-        2 => -sin_q0(r),            // sin(180°+r) = −sin(r)
-        _ => -sin_q0(9_000 - r),    // sin(270°+r) = −cos(r)
-    }
-}
-
-/// cos(angle_cdeg) × 1000.  Derived from sin by 90° phase shift.
-pub fn cos1000(cdeg: i32) -> i32 { sin1000(cdeg + 9_000) }
+pub use azos_flight_math::trig::{cos1000, sin1000};
 
 #[cfg(test)]
 mod tests {

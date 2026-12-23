@@ -310,8 +310,6 @@ pub const RESUMED: isize = isize::MAX;
 pub struct SaveArea {
     /// 1 from the save until the resume entry takes it, or the saving call returns.
     pub pending: AtomicU64,
-    /// Dense CPU number. The TLB scan is indexed by it.
-    pub cpu: AtomicU64,
     pub rbx: u64,
     pub rbp: u64,
     pub r12: u64,
@@ -322,14 +320,14 @@ pub struct SaveArea {
     pub cr3: u64,
 }
 
-// Ten words, 16-byte aligned. The asm and the layout test read these offsets.
+// Nine words, 16-byte aligned.
 const _: () = assert!(core::mem::size_of::<SaveArea>() == 80);
-const _: () = assert!(core::mem::offset_of!(SaveArea, rbx) == 16);
-const _: () = assert!(core::mem::offset_of!(SaveArea, cr3) == 72);
+const _: () = assert!(core::mem::offset_of!(SaveArea, rbx) == 8);
+const _: () = assert!(core::mem::offset_of!(SaveArea, cr3) == 64);
 
 impl SaveArea {
     pub const EMPTY: SaveArea = SaveArea {
-        pending: AtomicU64::new(0), cpu: AtomicU64::new(0), rbx: 0, rbp: 0, r12: 0, r13: 0, r14: 0, r15: 0, rsp: 0, cr3: 0,
+        pending: AtomicU64::new(0), rbx: 0, rbp: 0, r12: 0, r13: 0, r14: 0, r15: 0, rsp: 0, cr3: 0,
     };
 }
 
@@ -402,8 +400,6 @@ pub unsafe fn stop_current() -> isize {
     #[cfg(target_os = "none")]
     crate::hv::leave_this_cpu();
     // SAFETY: `slot` returned this CPU's own area.
-    unsafe { (*area).cpu.store(cpu as u64, Ordering::Relaxed) };
-    // SAFETY: as above.
     unsafe { (*area).pending.store(1, Ordering::Release) };
     // SAFETY: `area` is this CPU's own slot; the asm stores into it only.
     let r = unsafe { azos_cpu_save_run(area, finish_cpu_park, cpu) };

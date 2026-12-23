@@ -26,20 +26,28 @@ board (`config/axes/Kconfig.build`):
 
 | Kconfig symbol | Default | Turns on |
 |----------------|---------|----------|
-| `SECURE_BOOT_ENFORCED` | `y` unless `BUILD_TYPE_DEV`; forced on `BUILD_TYPE_CERTIFIABLE` | Refusing an unverified kernel image at boot and at OTA install |
-| `LINK_PROVISIONING_ENFORCED` | `y` unless `BUILD_TYPE_DEV` (robot domain only; forced on in certifiable builds) | No boot without a link key, no handshake on an unseeded pool; on a robot the kernel initialises the UART line itself (whether or not the network is built), latches the e-stop when the SoC UART does not answer, and takes only e-stop frames from it |
+| `SECURE_BOOT_ENFORCED` | `y` unless `BUILD_TYPE_DEV` in the General posture; forced on `BUILD_TYPE_CERTIFIABLE` | Refusing an unverified kernel image at boot and at OTA install |
+| `LINK_PROVISIONING_ENFORCED` | `y` unless `BUILD_TYPE_DEV` in the General posture (robot domain only; forced on in certifiable builds) | No boot without a link key, no handshake on an unseeded pool; on a robot the kernel initialises the UART line itself (whether or not the network is built), latches the e-stop when the SoC UART does not answer, and takes only e-stop frames from it |
 | `CONSOLE_LOCKDOWN` | `y` unless `DEV_RELAXED_ACCESS`, `MICRO` or `CONSOLE_PROGRAM_NONE` (the kernel shell is then the console by choice) | No recovery console; the user shell is unprivileged |
-| `CONSOLE_LOGIN` | `y` unless `DEV_RELAXED_ACCESS`, where the native shell is the console program | The shell starts only after a secure-attention login once the signed topology enrols a user |
+| `CONSOLE_LOGIN` | `y` unless `DEV_RELAXED_ACCESS`, where the native shell is the console program | The shell starts only after a secure-attention login once somebody is enrolled |
+| `CONSOLE_FIRST_USER` | `y` in every posture above General, with `CONSOLE_LOGIN` | With nobody enrolled the console takes one thing, the device's first user, made with the code on the device's label; off, the shell opens |
 | `SSHD` | `n` in every profile | The SSH server. With it on, admission refuses a topology that starts its row with no `[login.NAME]` row |
 | `MCP_OPERATOR_WARRANT_CONSOLE` | `n`; `y` in the development profile | The MCP operator's warrant printed on the console at boot |
 | `DEV_RELAXED_ACCESS` | `y` on `BUILD_TYPE_DEV` with the general posture; not available otherwise | The development profile of the four rows above, announced by a `[SECURITY] DEVELOPMENT ACCESS` banner at every boot |
 | `TOPOLOGY_SOURCE` | signed required unless `BOARD_QEMU`, where a missing set boots the built-in topology | Where task grants come from |
-| `KASLR` | `probe`; `require` on `SECURITY_HARDENED` and certifiable builds | Kernel image randomization |
+| `KASLR` | `probe`; `require` in every posture above General and on certifiable builds | Kernel image randomization |
 
 `BUILD_TYPE_CERTIFIABLE` is the build posture shaped for safety-certification evidence (no certificate is claimed).
 
-`THREAT_PHYSICAL_ACCESS` (the default threat model of the separation-static
-and confidential postures) implies the first three `y`. The gate's canary
+The `SECURITY` posture sets the default of every trust policy that is an
+option. Above General it decides whatever the build type: a development image
+has the values of a release one, except the bound on a clock step and the TEST
+keys it is signed with; each policy set by hand to a weaker value than the
+posture's default, a CPU mitigation set to `never` and an option others stand on
+(`BOOT_SLOTS`, `KLOG`, `TPM`) turned off among them, is named at every boot in a
+`[SECURITY] WEAKER THAN ITS LEVEL` line, and one `hardening-fallback` record says how
+many there are (`tools/lint/kconfig_posture.tsv`). An embedded hardware class starts
+without the kernel log and the TPM, so without the sealed log, whatever its posture. The gate's canary
 builds (cargo features named `*-canary`, and on a development build with
 Kconfig `CANARY_RUNTIME` a `canary=` kernel argument) switch single checks off
 on purpose, `topo-verify-skip-canary` the topology signature among them. A
@@ -139,9 +147,12 @@ See [image-bound syscall filters](#image-bound-syscall-filters).
   PCI bus master's registers from ring 3 requires the
   `DMA_RING3_WITHOUT_IOMMU` kernel-trust opt-in even with DMA translation active.
   The option defaults off and also permits DMA mapping without translation.
-  When the firmware offers remapping (DMAR flag or an IVRS unit) and the kernel does not enable it (AMD-Vi, or a VT-d unit the driver does not take), Kconfig
-  `X86_INTR_REMAP` warns (probe) or refuses to boot (require, the default of
-  the Hardened, Separation and Confidential postures).
+  When an IOMMU is present and the kernel does not enable interrupt remapping
+  (the firmware offers none, or it is AMD-Vi, or a VT-d unit the driver does not
+  take), Kconfig `X86_INTR_REMAP` warns (probe) or refuses to boot (require, the
+  default of the Hardened, Separation and Confidential postures). With no IOMMU
+  the boot goes on, says so and records it (`hardening-fallback`, subject 10),
+  unless Kconfig `X86_IOMMU_REQUIRED` (default on under Confidential) refuses it.
   See [DMA](#dma).
 - **Availability and side channels.** Memory and scheduling budgets limit
   the resources they account for. Shared caches and other hardware can
@@ -183,8 +194,16 @@ Source: `crates/core/abi/src/cap.rs`, `crates/core/caps/src/cap.rs`,
 Authority over a resource is a capability held in a table. There is no ambient
 authority to name a device, a file or a socket by number.
 
-**The handle.** Across the syscall boundary a capability is a `u32`
-(`CapHandle`); `0` is `CAP_NULL`.
+With `NET_CAP_REQUIRED` disabled, the provisional `DOMAIN_SOCKET` op on the
+caller's own Domain (`DOMAIN_SELF`) is admitted by the image profile's
+`CLASS_NET`. With it enabled, the operation is refused and sockets are opened
+through the topology's kind `Net` (11) network grants, with a right per role.
+The effect gate checks destinations where installed
+([network.md](network.md#sockets-as-capabilities)).
+
+**The handle.** Across the syscall boundary a capability is a register-wide word
+(`HandleWord`, a `usize`; `CapHandle`), with its layout in the low 32 bits. A
+word with a bit past the layout is refused, never cut down. `0` is `CAP_NULL`.
 
 | Bits | Field |
 |------|-------|
@@ -197,13 +216,15 @@ authority to name a device, a file or a socket by number.
 | Kind | Classes |
 |------|---------|
 | `Endpoint` | A right to call a service: a task-hosted endpoint or an interface the kernel hosts (`azos_devif`). The endpoint's badge names the resource and its rights are the op classes of the interface. |
-| `MemObj` | `SHM`: a memory object two tasks can map |
-| `Queue` | `IORING`: an io_ring |
+| `MemObj` | `SHM`: a memory object two tasks can map. `FILE_MAP`: the kernel's lease of a file mapping, on which every op is refused |
+| `Queue` | `IORING`: an io_ring. `NIC_QUEUE`: one queue pair of a NIC the kernel drives, to run from ring 3 |
 | `Port` | An event port |
-| `Domain` | `TASK`: the right to see every task (not authority over one) |
+| `Domain` | `TASK`: the right to see every task (not authority over one). `DOMAIN`: a child Domain, and authority over it: `WRITE` stops it, by force and with its whole subtree if asked, and narrows its limits; `READ` describes it and waits for its end. `DOMAIN_SELF` is a fixed token for the caller's own Domain, not a slot |
 | `Node` | `FILE` (a file or directory tree), `LAUNCH` (start one image), `SOCKET` |
 | `Device` | `IRQ`, `MMIO`, `IOPORT` (a range of x86_64 I/O ports) |
 | `Log` | `TRACE` (the kernel tracer), `CONSOLE` |
+| `Net` | `NET`, `NET_LISTENER`, `NET_STREAM`, `NET_DATAGRAM`: the row's network grant and role-specific objects |
+| `Thread` | `THREAD`: a thread of the holder's own process, to hand it a reply warrant; it never leaves the process |
 
 A pin, a wheel, a sensor or a partition is not a kind of its own: it is the
 badge of an `Endpoint` capability, and devices have no syscall number.
@@ -227,7 +248,8 @@ indexed by domain slot, not by task id (`cap_store`). A recycled domain slot is
 wiped lazily if the table's recorded owner differs from the domain asking, so a
 new domain cannot inherit an old one's capabilities. Kernel tasks hold no
 capabilities; the capability and socket-owner checks apply to ring 3 and let
-kernel callers through.
+kernel callers through. Threads share the table, but some objects end with the
+thread that made them ([capabilities.md](capabilities.md#objects-and-the-thread-that-made-them)).
 
 **Warrants.** A capability can be derived into an attenuated copy, and revoked
 together with every descendant. A slot can be weak (transitively read-only:
@@ -261,6 +283,13 @@ than allow rules:
 | `msi-slot-one-device` | Two rows holding one `msi.<k>` slot while driving different devices (`mmio.<selector>` and `ioport.*` grants): a vector a holder gave back is kept for its slot, so the slot's holders must share a device. |
 | `msi-grant-not-transferable` | An `msi.<k>` grant carrying TRANSFER or DUP, or any `mmio.*`/`ioport.*` grant doing so while a row holds an `msi.<k>` (a slot's holder is the only one that may hand it on; the kernel also refuses a device capability's arrival in a task that holds a slot). |
 | `record-objects-designated-rows` | A grant on the kernel's record objects by any row but its designated one: `MemObj klog.ring` and `klog.ack` are the log sink's (`LOGD.ELF`), `klog.sec` (the security ring alone) the decision server's (`DECISD.ELF`) and that of every row of the auditor role (Kconfig `AUDIT`, `auditor = true`). |
+| `input-regions-designated-rows` | A grant on `MemObj input.events` by any row but the terminal server, or on `MemObj input.focus` by any row but the input server: the focus page carries the stream the input server takes as the drivers' own, so mapping it would let a row forge keys and the Secure Attention chord. |
+| `agent-row-needs-egress-limit` | A row that acts as an agent whose class has no `egress` envelope row below `full`: the effect gate passes an unlimited egress. |
+| `pressure-service-holds-only-its-list` | A grant of a row's Domain (`victim.<ROW>`) held by a row other than the `[pressure_service]` task, for a row off its list, with rights other than `READ` and `WRITE`, or to hand on; any other Domain grant of that task: the right to end a Domain is held by the one service, for its list alone |
+| `pressure-service-needs-reserve` | The task a `[pressure_service]` row names, when its own row does not hold locked frames and a declared CPU profile: the service that frees memory is not stalled by the pressure it resolves |
+| `bus-actuator-outside-actuation-row` | A ring-3 row that is not an actuation row holding `WRITE` on an I2C or SPI device the topology marks `class = "actuator"`: the device's write would reach the world with no actuation row behind it. |
+| `device-allow-not-on-certifiable` | A `[device_allow.NAME]` row in a build without Kconfig `TOPOLOGY_DEVICE_ALLOW` (off in the separation-static and confidential postures and in a certifiable build): no PCI function there may master the bus unconfined. |
+| `net-grant-stays` | A network grant (`kind = "net"`) carrying `DUP` or `TRANSFER`: the right to dial and to open ports stays in the row it was given to. |
 
 An exception is a row name plus the exact grants it may hold and a reason, in
 the table in the kernel image; a topology file cannot add one. A refusal is
@@ -313,13 +342,20 @@ run.
   the bytes checked are the bytes loaded. An image that matches no row is
   refused and `SAFETY_EXEC_REFUSED` is written durably. `SYS_SPAWN_EX` and the
   Linux `execve` refuse such an image too (`Denied` for the native call).
+- The Linux personality serves static executables. The shared ELF loader
+  refuses a foreign `PT_INTERP` before the child can run or its frames can
+  be cached. Flight-recorder action 10 counts refusals per image digest (16 at once) in
+  each one-second window. Interpreter loading (K10.49) is obsolete while
+  the static-tools freeze remains in force.
 - **One-way.** `install_image_profile` sets the filter on the task slot after
   `exec_user` succeeds and before the first user instruction; a task with a
   filter already in force gets `SECCOMP_E_ALREADY`. The filter lives on the
   task slot, is copied to children by fork, and a Linux `execve` installs the
   executed image's own row, which must be a Linux row; a row other than the
   caller's needs a `LAUNCH` grant (`EXEC`) for that image, or for the
-  signed package that carries it, and may be wider than the caller's
+  signed package that carries it, and may be wider than the caller's; into
+  another program of the caller's own row (a package's set) no grant is asked
+  and the filter only narrows (`narrow_to_image`)
   (`crates/core/syscall/src/linux.rs`, `sys_execve`; `exec_grant.rs`). Every exec,
   admitted or refused, is one `exec-grant` decision record.
 - **A call outside the row kills the task** (`seccomp_deny_kill`,
@@ -332,12 +368,14 @@ run.
 - **Third-party images** (`THIRDPARTY_PROFILES`) have a digest table of their
   own, empty unless the program was built.
 - **Package images.** The boot-time apply of a package (see "Packages")
-  registers the digest of each image it admitted (`register_package_images`).
-  Every package image runs under one profile (`package_profile`): the calls of
-  an ordinary native service, none that start, signal or schedule other tasks
-  or belong to the Linux personality, and as `ifaces` the kernel-hosted
-  interfaces its own row grants. A shipped digest is looked up first, so a
-  package cannot take a shipped image's row.
+  registers the digest of each image it admitted, bound to the row it runs under
+  (`register_package_images`).
+  Every package image runs under one ceiling (`azos_abi::package`): the calls of
+  an ordinary native service, none that start, stop or schedule another task. Its
+  signed metadata may lower it for a program (`syscalls`, `ops`), never raise it:
+  a package that names a call past it is refused. The kernel-hosted interfaces are
+  those its row grants an endpoint of. A shipped digest is looked up
+  first, so a package cannot take a shipped image's row.
 - **Role profiles** are a separate id space that a task can ask for itself with
   `DOMAIN_SET_FILTER`: `PROFILE_UNRESTRICTED` (a no-op that does not burn the
   one-way gate) and `PROFILE_MINIMAL` (exit, getpid, yield, sleep, console
@@ -406,9 +444,11 @@ windows nest). A stray kernel store into a word of the kernel root's own tables 
 
 | ISA | Key | State |
 |-----|-----|-------|
-| x86_64 | `X86_PKS`: PKS (key 1 in PTE bits 62:59, `CR4.PKS`, `IA32_PKRS`; the window is two WRMSRs) | built; default `n`; the boot line says whether the CPU has PKS |
-| aarch64 | `A64_POE`: stage-1 permission overlays (index 1 in leaf bits 62:60, `TCR2_EL1.POE`, `POR_EL1`; the window is a `POR_EL1` write and an ISB each way). The boot trampoline grants EL1 `HCRX_EL2.TCR2En` and the `nPOR_EL1` bit of `HFGRTR_EL2`/`HFGWTR_EL2` | built; default `n`. Not used with the split monitor |
+| x86_64 | `X86_PKS`: PKS (key 1 in PTE bits 62:59, `CR4.PKS`, `IA32_PKRS`; the window is two WRMSRs) | built; default `probe` in the Hardened posture, `n` elsewhere; the boot line says whether the CPU has PKS. PKS is on Xeon from Sapphire Rapids; a guest of the hosted hypervisor never sees the CPUID bit |
+| aarch64 | `A64_POE`: stage-1 permission overlays (index 1 in leaf bits 62:60, `TCR2_EL1.POE`, `POR_EL1`; the window is a `POR_EL1` write and an ISB each way). The boot trampoline grants EL1 `HCRX_EL2.TCR2En` and the `nPOR_EL1` bit of `HFGRTR_EL2`/`HFGWTR_EL2` | built; default `probe` in the Hardened posture where `HV` is off, `n` elsewhere. Not used with the split monitor or the hypervisor. FEAT_S1POE is Armv8.9: a Cortex-A76 (Raspberry Pi 5) has none |
 | riscv64 | none | `PT_PROTECTION_SOFT` (below) |
+
+Where a Hardened image ends with no key (a CPU without it, the hypervisor on aarch64, riscv64) the pool is still built, a kernel page-table write pays one range compare and nothing is protected. The boot records which: a `hardening-fallback` record with subject 9 and a `why` code (Documentation/observability.md), an admit when the protection holds. `Documentation/domain-matrix.md` lists the coverage per domain and ISA, and `tools/lint/domain_constraints.tsv` fixes it so a change of default shows. This is bug hardening, not a boundary: user roots and DMA are not covered.
 
 `PT_PROTECTION_SOFT` (default `n`) is the window for a CPU with no key, on any ISA: the pool is read-only in the direct map and the funnel flips the one page writable for the store, interrupts off, one window at a time. The leaves of the pool's pages are re-homed out of the pool at engage if an earlier split put them there. On aarch64 and riscv64 the close flushes every CPU's translation of the page; on x86_64 the flush is local and the boot line says which CPUs the protection covers. `A64_POE` and the hypervisor (`HV`) exclude each other: the world switch does not save `TCR2_EL1` and `POR_EL1`.
 
@@ -555,7 +595,7 @@ Source: `arch/api/src/kaslr.rs`,
 
 Kconfig `KASLR` is `n` / `probe` / `require` (default `probe` on every build
 type, development included, so a layout bug shows where it is written; `require`
-on `SECURITY_HARDENED` and on certifiable builds, and it refuses to boot without
+in every posture above General and on certifiable builds, and it refuses to boot without
 a seed; a debugger or a trace that needs fixed addresses sets `n` by hand). Any
 policy but `n` links the kernel as a static position-independent
 executable: `kernel/build.rs` adds the link flags from the same configuration
@@ -670,20 +710,30 @@ selected) a translating domain of its own, with its own cache tag, up to
 (`iommu_settle`, after every PCI driver had its turn), such as a second NVMe
 controller.
 
-A function the boot cannot confine follows `DEVICE_FAIL_CLOSED` (on by default
-in the Hardened, Separation-static and Confidential postures): one past the
+Where a unit is up, a function the boot cannot confine is blocked, in every
+posture: one past the
 `IOMMU_DOMAINS` pool or whose domain could not be made, one whose driver hands
 the device physical addresses (NVMe or AHCI without `IOMMU_STORAGE_TRANSLATE`),
-and a bound one whose driver never enabled its domain. With the option its DMA
-is blocked, and a blocked function whose driver maps all its DMA is not
-probed; without it (the General posture) it stays in
-pass-through, said per function. `IOMMU_BYPASS` is an explicit choice that only
-the General posture offers: every function is in pass-through, whatever
-`DEVICE_FAIL_CLOSED` says. Where there
+and a bound one whose driver never enabled its domain. A blocked function whose
+driver maps all its DMA is not probed. `IOMMU_BYPASS` is an explicit choice that
+only the General posture offers: every function is in pass-through. It is the only way out of the block, for all functions at once. Where there
 is no unit, storage controllers are handed physical addresses and PCI DMA is
-not confined.
+not confined: `DEVICE_FAIL_CLOSED` (on by default in the Hardened,
+Separation-static and Confidential postures) then decides what may master the
+bus, and without it (the General posture) every function passes and each one
+left mastering is recorded.
 
-With `DEVICE_FAIL_CLOSED` the boot also clears Bus Master Enable in the
+The signed topology can name functions the boot leaves unconfined where
+`DEVICE_FAIL_CLOSED` would block them: one `[device_allow.NAME]` row each, by
+vendor and device id and by route from the root complex, never by bus address
+alone (a function plugged in later can take that address). The kernel passes
+the function only when the row matches both, the function is not a bridge or
+a root port, and its IOMMU group holds no function the rows do not name. A
+build without Kconfig `TOPOLOGY_DEVICE_ALLOW` takes no such row
+(`device-allow-not-on-certifiable`). Each function let through is recorded.
+
+Where a unit confines, and with `DEVICE_FAIL_CLOSED` without one too, the boot
+also clears Bus Master Enable in the
 Command register of every PCI function (other than the IOMMU's own) before the
 first PCI driver binds (`close_masters`). Only a bridge header keeps the bit
 (header type 1, PCI-to-PCI, and type 2, CardBus, which forward their
@@ -692,26 +742,29 @@ type 0 header is cleared like an endpoint. A device
 the firmware left mastering issues no DMA until its driver enables it. After
 every driver had its turn it clears the bit again on each function the IOMMU
 does not hold or, where no unit is up, on each function no driver bound;
-under `IOMMU_BYPASS` both passes run as where no unit is up. The only code that drives a device before
+under `IOMMU_BYPASS` the machine is judged as one with no unit. The only code that drives a device before
 the first clearing is the MSI-X self-test of `BOOT_SELFTESTS` (cargo feature
 `boot-selftests`), which maps its rings through the DMA domain of the
 virtio-net-pci function it tests; the option depends on a development build
 and is off by default, so a release or certifiable build compiles no such code.
 
 Each function kept off the bus leaves a `dma-gate` decision record (verdict
-Refuse), readable with `why` (see
+Refuse), and so does each one left mastering it with nothing to confine it
+(verdict Admit), readable with `why` (see
 [observability.md](observability.md#decision-records)): one for every
 function whose bus mastering the boot cleared, and one for every function the
 IOMMU placed in `Block` or failed to. Its subject is the function's requester
 id; its words are the gate (0 bus mastering cleared before the drivers bind, 1
-after they settled, 2 placed in `Block`), the reason code (`azos_iommu::Why`,
-0 for gates 0 and 1) and the standing (an IOMMU unit is up, the unit holds the
+after they settled, 2 placed in `Block`, 3 left mastering), the reason code (`azos_iommu::Why`,
+0 for the other gates) and the standing (an IOMMU unit is up, the unit holds the
 function, a driver bound it; 0 for gate 2).
 
-The hardware bus refuses to hand ring 3 a device window that overlaps RAM or
-the kernel image. If its protected-range table cannot hold those ranges,
-`DEVICE_FAIL_CLOSED` refuses every device window to ring 3; without it a
-window is checked only against the ranges the table holds, said at boot.
+The hardware bus refuses to hand ring 3 a device window, of any bus, that
+overlaps memory: the kernel image, every bank of RAM the firmware names, and
+what the firmware keeps for itself (the reserved regions of a device tree, the
+ACPI tables and the RAM a PC's firmware took). If that list cannot be read to
+its end, or `HWBUS_PROTECTED_RANGES` cannot hold it, ring 3 gets no device
+window, in every posture, said at boot.
 
 Linux driver modules (`FOREIGN_DRIVERS_LX`, see
 [linux.md](linux.md#leaf-drivers-and-the-hardware-bus)) are never given a
@@ -720,10 +773,8 @@ refuses that binding (`Refusal::ForeignBusMaster`, a `device-admission`
 record with why 3) in every posture, with or without an IOMMU unit,
 `IOMMU_BYPASS` included, so no Linux driver hands a device a physical address.
 A PCI function with no native kernel driver is placed in `Block` wherever a
-unit is up, with or without `DEVICE_FAIL_CLOSED`, and in the Hardened,
-Separation-static and Confidential postures its bus mastering is cleared as
-above; under `IOMMU_BYPASS` it stays in pass-through, bound to no driver, and
-loses its bus mastering as on a machine with no unit. A ring-3 driver server reaches only
+unit is up and its bus mastering is cleared as above; under `IOMMU_BYPASS` it stays in pass-through, bound to no driver, and
+loses its bus mastering with `DEVICE_FAIL_CLOSED`. A ring-3 driver server reaches only
 the memory it maps with `DEVICE_DMA_MAP`, behind a translating IOMMU domain
 (`ring3_domain`). For a device no IOMMU confines (no unit, a virtio-mmio or
 device-tree device) the map is refused while `DMA_RING3_WITHOUT_IOMMU` is off,
@@ -740,7 +791,7 @@ never through zero.
 
 ## USB device admission
 
-A USB device names its own class, and nothing it says about itself is trusted. Before the USB core offers an interface to any class driver (HID, mass storage, CDC serial and network, UVC, SMSC95xx) it asks `azos_usb::admit::Admission::decide`, which follows the signed topology's `[usb.NAME]` rows (`vid`, `pid`, `class`, `port`, `authorize = "allow" | "deny"`): the first row whose selectors all match the device's ids and the interface's class decides, and an interface no row matches is refused. A row may also name the root port the device hangs below (`port`, 1-based), which is how a board's on-board devices are admitted: the topology builder's default rows admit the Raspberry Pi 3 B's LAN95xx (`vid` 0x0424 on root port 1, with `USB_SMSC95XX`), and a device the user plugs in needs a row of its own. `class` is the interface's class, never the device's, so a CDC network function needs rows for classes 2 and 10 (or a `vid`/`pid` row). With no row at all the build decides (Kconfig `USB_ADMIT_WITHOUT_ROWS`: development builds admit, release and certifiable builds refuse; no verified topology counts as no rows). More rows than the core holds admit nothing. A refused interface is never offered to a driver, so an unadmitted keyboard types nothing into the console, an unadmitted stick is never mounted, an unadmitted network function is never registered (and never runs DHCP), and an unadmitted camera is never a frame source. Hubs belong to the core and need no row. Device-scope watchers (the introspection lister) are offered every device but hold no interface: their claim can read descriptors and status and cannot open a pipe or send any other request, so they are not gated. The HID driver then applies its own checks (`USB_BIND_MAX_TIER`, `USB_HID_REFUSE_COMPOSITE`, `USB_HID_ADMIT`) on top.
+A USB device names its own class, and nothing it says about itself is trusted. Before the USB core offers an interface to any class driver (HID, mass storage, CDC serial and network, UVC, SMSC95xx) it asks `azos_usb::admit::Admission::decide`, which follows the signed topology's `[usb.NAME]` rows (`vid`, `pid`, `class`, `port`, `authorize = "allow" | "deny"`): the first row whose selectors all match the device's ids and the interface's class decides, and an interface no row matches is refused. A row may also name the root port the device hangs below (`port`, 1-based), which is how a board's on-board devices are admitted: the topology builder's default rows admit the Raspberry Pi 3 B's LAN95xx (`vid` 0x0424 on root port 1, with `USB_SMSC95XX`), and a device the user plugs in needs a row of its own. `class` is the interface's class, never the device's, so a CDC network function needs rows for classes 2 and 10 (or a `vid`/`pid` row). With no row at all the build decides (Kconfig `USB_ADMIT_WITHOUT_ROWS`: development builds of the General posture admit, every other build refuses; no verified topology counts as no rows). More rows than the core holds admit nothing. A refused interface is never offered to a driver, so an unadmitted keyboard types nothing into the console, an unadmitted stick is never mounted, an unadmitted network function is never registered (and never runs DHCP), and an unadmitted camera is never a frame source. Hubs belong to the core and need no row. Device-scope watchers (the introspection lister) are offered every device but hold no interface: their claim can read descriptors and status and cannot open a pipe or send any other request, so they are not gated. The HID driver then applies its own checks (`USB_BIND_MAX_TIER`, `USB_HID_REFUSE_COMPOSITE`, `USB_HID_ADMIT`) on top.
 
 Every decision is a record of the rule `usb-authorize` (subject: the root port; numbers: vendor/product, the interface's class triple, the reason). Core reasons: 4 a row admits, 5 a row refuses, 6 rows exist and none matches, 7 no rows and the build refuses, 8 no rows and the build admits; reason 9 a port is left alone (below); reasons 0 to 3 are the HID driver's.
 
@@ -766,8 +817,9 @@ carries a signature of that algorithm's length; a device accepts only its own
 algorithm, and refuses a file naming another before its signature is looked at.
 The embedded keys and every signature slot (read buffers, the update manifest)
 are sized for it (`azos_crypto::sig::KEY_LEN`, `SIG_LEN`), so a post-quantum
-scheme is a new `SigAlg` with its verifier, not a new format. There are two trust anchors, deliberately separate
-keys:
+scheme is a new `SigAlg` with its verifier, not a new format. The artefacts below
+rest on two trust anchors, deliberately separate keys; a third, the break-glass
+key, verifies no artefact:
 
 - the **firmware key**, embedded by `crates/core/ota/build.rs` from
   `prod_pub.bin` in the `keys` directory of `tools`, a file that is not kept in the repository (override
@@ -777,10 +829,11 @@ keys:
   whose `KCONFIG_CONFIG` selects `BUILD_TYPE_RELEASE` or `BUILD_TYPE_CERTIFIABLE`
   fails if the key is the test key (`test_pub.bin` in the `keys` directory of `tools`, compared
   by its bytes). `make build` of a `BUILD_TYPE_DEV` configuration that enforces secure
-  boot (the separation postures imply it) names the test key in `PROD_PUBKEY_PATH`
+  boot (every posture above General does) names the test key in `PROD_PUBKEY_PATH`
   and signs a slot image, `KERN_A.BIN` and `KERN_A.SIG`, into its system volume
   with the test private key, so that image verifies and boots in QEMU; the slot
-  file is a fixed payload, since QEMU loads the kernel itself;
+  file is a fixed payload, since QEMU loads the kernel itself (with `X86_BOOT_EFI` it is
+  the kernel the EFI application carries, which the boot looks for in the slots);
 - the **topology key**, embedded by `crates/core/topology/build.rs`
   (`TRUSTED_PUBKEY`). It comes from `TOPOLOGY_PUBKEY_PATH`, or from the
   `dev-key` feature (a test key; the kernel's `qemu` feature enables it). The
@@ -788,13 +841,18 @@ keys:
   `KCONFIG_CONFIG` selects `BUILD_TYPE_RELEASE` or `BUILD_TYPE_CERTIFIABLE`
   fails if the key it would embed is the test key (ring-3 programs built with
   `dev-key` and no `KCONFIG_CONFIG` keep it). An all-zero key makes every
-  signature check fail closed.
+  signature check fail closed;
+- the **break-glass key**, a key of its own whose private half is kept offline.
+  It verifies break-glass certificates and nothing else, no other key verifies
+  one, and the build refuses it when its bytes equal another embedded key
+  ([Break-glass repair](#break-glass-repair)).
 
 | Artefact | Format | Verified by | Key |
 |----------|--------|-------------|-----|
 | Kernel image of a slot | `RSIG` sidecar file (`KERN_A.SIG`, `KERN_B.SIG`, `KERN_R.SIG`): magic, algorithm id, signature length, id of the signing key, payload size, firmware version (48 bytes), then the signature (64 bytes for Ed25519, 112 bytes in all) | `secure_boot_verify_slot_detailed` at boot | Firmware key |
 | Whole-system update | Manifest `AZUM` with per-part SHA-256; the head names the algorithm and the signature's length ([update.md](update.md)) | `update::verify_set` at stage and again at switch | Firmware key |
 | Livepatch blob (Kconfig `LIVEPATCH`, default `n`) | `RSIG` + `APCH` payload ([update.md](update.md)) | `kernel/src/boot/livepatch.rs` | Firmware key |
+| Native driver module (Kconfig `AZ_MODULES`) | `NAME.AZ`: `RSIG` (domain tag `azos-rsig-amod-1`, `fw_version` the module's rollback epoch) + binding record + object ([drivers.md](drivers.md#native-modules-az)) | `azos_azmod::kernel_verdict`, `DOMAIN_MODULE_VERIFY` | Module key: the genesis entry of the module role of the key set; never the update, topology or root key |
 | Topology | `CAPS.TOM` + `CAPS.SIG` (a `DSIG`: magic, algorithm id, signature length, the signature over the file bytes); `CAPS.TOM` binds `SCHED.TOM` by SHA-256, plus this device's id and a counter | `azos_topology::signed` | Topology key |
 | Configuration | `CONFIG.INI` + `CONFIG.SIG` (version 2: names the algorithm, a device id and a counter) | `kernel/src/boot/config_auth.rs` | Topology key |
 | Inference policy file | `POLICY.SIG` sidecar (`DSIG`); the `.MBL` model bundles carry their own signature and are always verified | `userspace/services/infsrv` | Topology key |
@@ -835,12 +893,21 @@ floor (sector `TOPOLOGY_FLOOR_SECTOR` of the reserved tail; both always
 checked) pass is
 `SCHED.TOM` parsed, then the rows. The result is then admission-checked
 (deadlines, real-time band, memory, `neverallow`); a topology refused at any
-step is never published. Policy for a missing or invalid topology is Kconfig
+step is never published. The counter floor rises at boot-good, except for a file whose signed
+binding says `floor_now = true` on a build that honours it (`TOPOLOGY_EARLY_FLOOR`, on by default
+from Hardened up): that floor rises at admission, and every such decision is recorded. Policy for a missing or invalid topology is Kconfig
 `TOPOLOGY_SOURCE` and `TOPOLOGY_INVALID`: on `BOARD_QEMU` (signed if present)
 a deleted set, and by `TOPOLOGY_INVALID`'s default a refused one, boots the
 built-in topology, which may grant more than the signed one; every other board
 requires the signed set. A partial set (some of
 the three files present) is a refusal, not an absent set.
+
+**The operator's key.** On a robot the `[operator]` section of the signed topology names the only key
+that releases a latched emergency stop. **A signed robot topology without that section boots and
+refuses every release**, in every build that takes no unsigned key: the stop then lifts only with a
+new signed topology that names one. `topo_emit`, which writes the signed set, warns when a robot's
+topology has none; nothing refuses it later. The first key is pinned and a different one is refused
+([effects.md](effects.md)).
 
 **Configuration.** `CONFIG.INI` decides, among other things, whether the kill
 switch is armed and whether the OTA listener starts, and it lives on a volume
@@ -863,7 +930,9 @@ hold `[operator]`, `[pipeline]`, `[class]` or `[signer]` sections, replace an
 existing row, or name a file other than a `.ELF` in the volume root. The
 signature algorithm is a field of the container (`azos_crypto::sig::SigAlg`);
 an id other than the device's is refused; a package also carries the security epoch it was
-signed against and is refused below the device's epoch floor. The installer
+signed against and is refused below the device's epoch floor. Installing on a
+device is not available in this release ([update.md](update.md#application-packages));
+what follows is the design. The installer
 (`userspace/services/pkgd`) verifies, admits and stages on the native volume;
 its verdict is not a trust anchor, since the volume it stages on is writable by
 others. The kernel applies what is staged at boot, before anything starts
@@ -874,6 +943,20 @@ the staging volume after a snapshot. The boot is a trial: confirmed by the next
 boots, or rolled back to the snapshot with the packages removed and a refusal on
 record, by the same attempt count as an A/B slot. Every apply and every refusal
 is a `PackageInstall` decision record.
+
+### Update key rotation and what it does not cover
+
+A release build with A/B slots carries a key set (`KEY_ROTATION`, [update.md](update.md)): the
+embedded update key plus keys added, retired or revoked by records signed by an offline root key,
+which a release image must embed (a release build with the rotation and no root is refused). A
+revoked key stays revoked only as long as the floors that hold it: with a TPM they also live in
+NV indexes that only rise (`OTA_FLOOR_TPM_NV`, the default there); with BOOTMETA alone, whoever
+can write the volume can write an older record back, and the boot records `key floor:
+bootmeta-only` (`hardening-fallback`). Three channels stay outside the revocation: microcode is
+applied against the embedded key at every boot, the ring-3 package stager (`pkgd`) verifies with
+its own embedded key, and the topology, package and index keys are separate roles; a retired
+update key is therefore not "revoked" for them. The record parser runs at every boot over the
+bytes of the volume and is fuzzed (`tests/fuzz/crypto-fuzz`, `keyset_record`).
 
 ## Crypto primitives
 
@@ -961,9 +1044,27 @@ After the persisted seed check, an unseeded boot with
 wait. At expiry the kernel boots with networking disabled for the rest of the
 boot, including hotplug. The robot preset enables this policy by default.
 With the option off, boot records the degradation and allows networking
-immediately. The console reports the decision on diskless systems
+immediately; only secret uses wait (the table below). The console reports the decision on diskless systems
 too. With recorder storage the kernel writes `SAFETY_ENTROPY_UNSEEDED_REFUSED`
 action 2, detail 1 for networking disabled or 0 for allowed.
+
+What an unseeded pool blocks, by profile (`azos_crypto::seed_policy`; the
+profile is the preset's `ENTROPY_UNSEEDED_FAIL_CLOSED`):
+
+| Use | Server, desktop and every other preset | Robot, industrial, automotive |
+|-----|----------------------------------------|-------------------------------|
+| Key generation (keystore, volume root) | `NOT_READY` until seeded | `NOT_READY` until seeded |
+| Ring-3 entropy read, login cookie, TLS and SSH handshakes | refused until seeded | refused until seeded |
+| Boot networking | up, with a warning | off for the boot |
+| Linux image start (`AT_RANDOM`, `GRND_INSECURE`) | served | refused until seeded |
+| Identifiers, stack canary (`fill_any`) | served | served |
+
+A refused secret use is counted, and the first of a boot is recorded. sshd
+waits for the seed before it makes its host key and says so every ten
+seconds; the TLS client and server refuse to start a handshake with a
+would-block error until the seed arrives, and the installer's HTTPS source
+waits for it within its deadline. A machine with no entropy source stays
+unseeded: it boots and warns, and its TLS and SSH services do not start.
 
 Sources, mixed at boot by `install_entropy`:
 
@@ -1018,19 +1119,21 @@ and its wire parser checks every size against what is left.
 The kernel uses the TPM for three things:
 
 1. Random bytes for the entropy pool (above).
-2. **Measured boot.** Starting at `TPM_PCR_BASE`, three consecutive PCRs measure
-   the kernel image, the accepted configuration and the accepted topology.
+2. **Measured boot.** Starting at `TPM_PCR_BASE`, four consecutive PCRs measure
+   the kernel image, the accepted configuration, the accepted topology and the DMA posture.
    The kernel extends the SHA-256 bank with its embedded link-time image ID
    (`how=2`). If all 32 bytes are zero, it uses the cached build ID (`how=0`)
    or hashes the live text (`how=1`), submitting either fallback with
    `PCR_Event`. Other banks hash the chosen identifier
-   with their own algorithm. Configuration and topology use `PCR_Event`.
-   The boot requires all three PCRs in the SHA-256 bank and logs the digest
+   with their own algorithm. Configuration, topology and DMA posture use `PCR_Event`.
+   The boot requires all four PCRs in the SHA-256 bank and logs the digest
    extended there in a `Rule::MeasuredBoot` record. Each stage also advances
    the DICE chain of "Node identity", TPM or not.
 3. The OTA anti-rollback floor in an NV index, see [update.md](update.md). The
    index is a `TPM_NT_BITS` one (the TPM only lets it gain bits), so the floor can be raised but not lowered.
-   The kernel adopts a floor index that platform provisioning created
+   Its auth value is empty and its policy allows `NV_SetBits` only under the TPM root's board PCRs
+   (`KEYSTORE_TPM_NV_PCRS`), so a password derived from public inputs opens nothing; it is defined only
+   where the loader extended PCR 4. The kernel adopts a floor index that platform provisioning created
    undeletable, and says at boot which kind it found and records it
    (`hardening-fallback`).
 4. The sealed security log's anchor and counter, NV indexes of type extend and counter (below).
@@ -1067,6 +1170,7 @@ sink: `logd` writes them as `@security` lines in its `KLOGn.TXT` files):
 | `usb` | `UsbAuthorize` |
 | `hardening` | `HardeningFallback`: a defence the build asked for that the board lacks |
 | `safety` | `EstopRelease`, `SafeState`, `EffectDeadline`, `SafetyLine` |
+| `break-glass` | The break-glass decision rule: the listener opened or not opened, every attempt, every verdict, every verb and the end of the window ([Break-glass repair](#break-glass-repair)) |
 | `limited` | `RefusalLimited` naming one of the rules above |
 
 Screen capture has no producer (no rule records it) and neither has a
@@ -1093,8 +1197,8 @@ application (its root Domain, with every task and child Domain it spawns), and a
 application's records of the classes a task can raise in a loop together at most half of it, so a flood of one
 class or one application cannot spend a share that is another's. Image loads and
 camera attaches, which a task raises once per exec or attach, have half of the rate
-and a quarter of it for each application (a thread for the camera); update, USB and
-hardening records have a quarter each; none of these spends the bucket of the
+and a quarter of it for each application (a thread for the camera); update, USB,
+hardening and break-glass records have a quarter each; none of these spends the bucket of the
 others. A task that creates threads or Domains takes a new subject share each time,
 bounded by its class's share. The refill keeps what an integer
 division would drop, so calls microseconds apart refill at the rate too. An egress
@@ -1137,6 +1241,8 @@ dropped records no earlier run wrote. The kernel declares only the part the
 ring has really dropped, with the classes it folded: a sink that claims a loss
 to hide records it has can hide only what was gone, and the classes say what
 it was. A claim of records still in the ring waits until the ring drops them.
+A seal or a declaration whose slot a slow producer holds goes out again on the next index,
+and the index it could not use is declared like any other loss.
 
 A declaration is a record in the log,
 so the verifier takes one only when a seal confirms it: the `sink-loss` records
@@ -1163,7 +1269,7 @@ what Kconfig asked for, and every record says which:
 | The same, with both indexes undeletable in the platform hierarchy (records flagged `undeletable`) | as above | as above | also a rewritten record: the indexes cannot be reset |
 | No TPM: QEMU, the VF2, the K1, the Raspberry Pi 3 and 5, a microVM | forward-only: each seal is printed on the console (`seclog: seal <n> through <seq> counter 0 nonce <hex> head <hex> anchor <hex> <backend>`) for a receiver to keep; the records say the seal is local | none on the device (the anchor is zero and the boot nonce can repeat); the receiver keeps the boot order | the receiver's copy of the seal lines |
 
-The boot says which kind of index it found and records it (`hardening-fallback`). For the strongest guarantee the indexes are provisioned undeletable in the platform hierarchy before the OS runs (board integration material). The kernel adopts such indexes and flags the records `undeletable`. A development build with Kconfig `TPM_CREATE_UNDELETABLE` creates them itself so the test rows run the whole path; a release or certifiable kernel only adopts.
+The anchor and the counter are owner-hierarchy indexes with an empty auth value. Their policy allows `TPM2_NV_Extend` (anchor) or `TPM2_NV_Increment` (counter) only once the TPM root's board PCRs (`KEYSTORE_TPM_NV_PCRS`) hold the values the index was defined at, so software that holds the TPM only through its commands, and cannot reproduce the PCR values, cannot extend the anchor or move the counter. Who can still write: the running kernel, a device on the TPM's bus (it can extend the anchor or increment the counter under its own policy session), and any OS under the same Secure Boot authority when the mask is the default `0x80`. The kernel reads the bound PCRs with an unauthenticated `PCR_Read` when it defines the indexes. Where nothing external measured those PCRs the binding is weak: the seals still go to the TPM, the boot records the weak binding (`hardening-fallback`, subject 12), and with `KEYSTORE_TPM_NV_VACUOUS_REFUSE`, or with no declared measured chain (`KEYSTORE_TPM_CHAIN`), the boot seals forward-only instead (reason `unmeasured`, `hardening-fallback` subject 13); `unmeasured` is therefore also a pure configuration fact. An index of the kernel's shape bound to other PCR values (a loader, firmware or, on a chained board, kernel update) is reason `binding-changed` at every boot until the indexes are reprovisioned (undefine and reboot; Documentation/update.md); an index of any other definition, a password index of an earlier build included, is `index-unusable`: it is never trusted and never undefined by the kernel. The verifier counts all three as evidence when they follow a boot sealed by the TPM. What remains: whoever sends owner commands (the owner auth is empty) can undefine the index and define it again, so a rewritten record is not detected unless the indexes are provisioned undeletable in the platform hierarchy before the OS runs (board integration material); the kernel adopts such indexes and flags the records `undeletable`. `NV_Increment` and `NV_SetBits` run under a policy session, whose answer is not authenticated: the kernel reads the value back under the salted session and records what the TPM proved (a counter that did not rise is an integrity failure); while the entropy pool is unseeded (`hardening-fallback` subject 8) the commands use password authorization and the read-back is not authenticated.
 
 A TPM increment or extend that fails is tried again: nothing is sealed, the
 counter value a failed extend took is kept for the retry (the counter still moves
@@ -1230,7 +1336,7 @@ shows it too) but is printed as `LOSS` and listed on its own, by class, and the
 report says whether the TPM indexes were undeletable. A loss the sink declared says whether logd's heartbeat was moving when the kernel declared it (the mark is in the declaration's digest the seals commit): a running logd's loss is reported as on its claim, a stopped one's as with the sink stopped.
 
 **Replaying the measured boot.** `SECLOG_BOOT_REFERENCE=<file>` adds a second check to `make seclog-verify`: the file lists the boot's stages as
-the release gives them (`stage how digest-hex`, one per line: the kernel image ID, the signed `CONFIG.INI`'s SHA-256, `CAPS.TOM`'s), and the verifier
+the release gives them (`stage how digest-hex`, one per line: in execution order, kernel image ID, DMA posture, signed `CONFIG.INI`'s SHA-256, `CAPS.TOM`'s), and the verifier
 recomputes from it what the kernel logged for the last boot. Only events a verified seal covers count. The closing `Rule::MeasuredBoot` record
 must hold the event count and the first eight bytes of the public log digest (`azos_crypto::measure::log_digest`), and each stage's PCR record the
 PCR number, the first eight bytes of the value the TPM's SHA-256 bank took and the method, so an edited, dropped or swapped stage is `Evidence`. With a TPM
@@ -1239,6 +1345,20 @@ every stage also needs its PCR value (`SECLOG_PCR=<index>=<hex>`, repeated, read
 one, a refused stage, a boot with no closing record or no record at all is `Incomplete`; `SECLOG_NO_TPM=1` says the board has none. `SECLOG_SEED=<file with the 64 hex
 digits of a test board seed>` also requires that the reference derives a DICE chain under that seed. The exit code is the worse of the two checks, and no key
 or chain value is ever printed.
+
+Stage 4 measures the SHA-256 digest of one byte. Bits 0, 1 and 2 are the
+compiled values of `DEVICE_FAIL_CLOSED`, `IOMMU_BYPASS` and
+`DMA_RING3_WITHOUT_IOMMU`. The stage's method field repeats this byte.
+The separate measured-boot outcome record contains aggregate counts of PCI
+functions confirmed blocked or in pass-through, and of enumerated PCI functions
+without a running IOMMU plus firmware-reported platform DMA holes. A dropped
+PCI function or an unknown attachment marks the census incomplete. Counts
+do not enter a PCR or either DICE key derivation.
+
+Bus masters arriving by hotplug after `finish()` are outside this boot claim.
+Runtime admission must refuse unconfined DMA under `DEVICE_FAIL_CLOSED`, or
+record permitted DMA at runtime. The alias certificate and capability-based
+claim reader are deferred to P-0293.
 
 ## Node identity
 
@@ -1251,7 +1371,8 @@ and a label identifying the calling service.
 - The **measurement** is the SHA-256 of the image a domain started from.
   At launch the kernel records it with `azos_sched::domain::set_measurement`.
   The kernel looks up the digest among shipped and applied package images
-  and uses the shipped row's name as its label. For a packaged image the
+  and uses the name of its row as its label, so the programs of a package's
+  set are one service. For a packaged image the
   label also binds the signing key ID and package name. An unknown digest
   gets `DENIED`.
 - The **device seed** is the secret in reserved tail sector 0, which only the
@@ -1263,7 +1384,7 @@ and a label identifying the calling service.
   the topology or an OTA update. It cannot depend on the topology stage either:
   that stage hashes `CAPS.TOM`, which holds the `[peer.NAME] noise_pk` pins.
 - The **boot chain** (`kernel/src/boot/measure.rs`) has one event per measured
-  stage (kernel, configuration, topology), with or without a TPM, in a log of
+  stage (kernel, DMA posture, configuration, topology), with or without a TPM, in a log of
   `MEASURE_LOG_MAX` entries. Replaying the log from an independent root of the
   same seed key gives the final CDI (`azos_crypto::dice::chain_replay`), so
   another kernel, configuration or topology is another chain. Attestation and
@@ -1406,8 +1527,9 @@ Source: `crates/core/syscall/src/keys.rs` (`login_in`), `crates/core/crypto/src/
 
 With Kconfig `CONSOLE_LOGIN` and at least one `[login.NAME]` row in the signed topology the
 console is **gated**: the native shell is a session of a user, started by the login service,
-not by the component manager. With no such row, or the option off, the shell starts as it
-always did and nothing asks for a credential. The gate is decided once, by the topology
+not by the component manager. With no such row and Kconfig `CONSOLE_FIRST_USER` off (the General
+posture), or with `CONSOLE_LOGIN` off, the shell starts as it always did and nothing asks for a
+credential. With `CONSOLE_FIRST_USER` the console is gated from the first boot (below). The gate is decided once, by the topology
 (`azos_topology::builder::console_gated`): the kernel's launch plan leaves the shell out of
 the manager's view, and only a gated console seeds the terminal server with its call right on
 `endpoint.login`. A terminal server without that right never asks; with it, a login service
@@ -1421,25 +1543,209 @@ restarts it).
   does not own the console's output: a system service may still print over the prompt.
 - **Credential and record.** The server makes 32 bytes of the line (PBKDF2-HMAC-SHA256). Nothing derived from the passphrase is stored: the
   `[login.NAME]` row lists the public half of an Ed25519 key made from the board's root, the
-  user's root and name and the credential (`login_public`), so a verifier is bound to the board. `login_enroll` (`tests/host/logind-tests`) computes it.
-- **The op.** `keys.login(user, credential)` (`EXEC`; the login service's mask lists this op
-  and no other) compares in constant time with every key of the row. `LOGIN_MAX_FAILURES` refusals in a row lock this op for
-  that name `LOGIN_LOCKOUT_S` seconds. A user's `owner_root` is the row's place plus one, never 0.
+  user's id and name and the credential (`login_public`), so a verifier is bound to the board. `login_enroll` (`tests/host/logind-tests`) computes it.
+- **The first user.** With `CONSOLE_FIRST_USER` (on above General) and no `[login.NAME]` row, the prompt asks for
+  the device's code, a name and a passphrase of 8 characters or more, twice, and offers no login. `keys.first_user`
+  compares the code in constant time, gives the name an account (an id above every earlier one) and keeps the user in the
+  device sector under an HMAC of the board's root (`crates/core/topology/src/first_user.rs`), on the medium before anyone
+  is let in; the session starts and from then on that user logs in like any other. The code is 60 bits derived from the
+  board's root: `tools/sign/companion_pin_provision.py --user-code-out` prints it for the label, and the device never shows
+  it. `LOGIN_MAX_FAILURES` wrong codes in a row lock it for `LOGIN_LOCKOUT_S`. The device makes one user; more come from
+  the signed topology, whose rows need an id above this one's. A row with the same name takes its place, and
+  `erased = true` with its id and name ends it. A board with no root makes no user and its console stays shut. "No user
+  yet" is a record too: `tools/sign/companion_pin_provision.py` seals it with the board's secret, and only with it does the
+  console ask for a first user. A record that is missing, zeroed, damaged or another board's, or whose account is gone,
+  keeps the console shut until the tool runs again, and the boot says so; so does an image without the login service. Someone
+  who kept a copy of the reserved tail from before the first user can put it back. The first user goes on logging in after
+  a signed topology enrols others, until one erases it. A signed topology made
+  before this op existed needs `first_user` in the login service's `keys` mask.
+- **The op.** `keys.login(user, credential)` (`EXEC`; the login service's mask lists this op,
+  `first_user` and `login_drop`) compares in constant time with every key of the row. `LOGIN_MAX_FAILURES` refusals in a row lock this op for
+  that name `LOGIN_LOCKOUT_S` seconds. A user's `owner_root` is the `id` of the row, never 0 and
+  never the row's place: removing or moving a row changes no other user's keys.
+- **Accounts.** The device keeps a record of the accounts it has seen, beside the topology
+  counter floor in the reserved tail (`KACC`, `crates/core/topology/src/accounts.rs`): for each the
+  id, the name and a random secret, and the highest id ever given. A user's named keys are derived
+  from the backend's root **and** that secret, so neither the root alone nor another account gives them.
+  A new account takes an id above every earlier one; a known id under another name, and an unknown
+  id that is not above the highest, are refused at boot and name nobody. The record holds 8 accounts.
+  - *Removing a row*: nobody logs in as that user and nobody reaches the keys. The entry stays, and the
+    same id with the same name brings the account back.
+  - *Erasing*: `erased = true` in place of `ssh_key`. The account's keys are out of reach from that boot
+    on; once the boot is confirmed the secret is overwritten and nobody, the administrator included, can
+    derive those keys again. The row can be dropped after that; the id stays used. The overwrite is of the
+    sector: a medium that remaps sectors may keep an old copy, which only destroying the medium removes.
+  - *Limits*: a medium with no records store, or a damaged record, gives users a login and no named keys
+    (`NOT_READY`). `tools/sign/device_provision.py --clear-accounts` starts the record again, and with
+    it every user's named keys are gone. Volatile keys and the system's own (`owner_root` 0) do not depend on it.
+    Someone who can write the medium's reserved tail can restore an old copy of the sector.
 - **The grant.** A verified credential arms a one-shot grant on the caller's Domain
   (`LOGIN_GRANT_TTL_S`), spent by the next `SPAWN_F_USER` spawn: that Domain, and every Domain
   beneath it, is owned by the user's root (its keystore scope). Spent at the start of the
   spawn; without a live grant the spawn is `Denied`.
 - **Records.** Every call is a `login` decision record (`Rule::Login`, method 4): `Admit`
   with the user's root, or `Refuse` with the failures in a row and a reason (1 wrong secret or
-  unknown user, 2 locked out, 4 no board root, 5 no signed topology). Every verdict of the
+  unknown user or a wrong device code, 2 locked out, 3 the console opens for nobody but a first user, 4 no board root,
+  5 no signed topology). Every verdict of the
   rule is a durable receipt, so the SSH server's admit records are kept too. With nobody
-  enrolled one `Admit` of the system's session is recorded. `why list -r login` shows them.
+  enrolled and an open console one `Admit` of the system's session is recorded. `why list -r login` shows them.
 - **A session that will not end.** The prompt is drawn only once `Login::end` reports no
   session left; a shell that survives the forced stop keeps the session, every login is
   `NOT_NOW`, and a service that cannot be asked counts as a session that may still run.
 - **Limits.** The lock counters are in RAM. A board with no key sector cannot enrol a console
   user. A shell that dies while the terminal server is outside one of its calls leaves the
   server in its accept until the login service restarts it.
+
+## Break-glass repair
+
+Builds on: `crates/core/ota/build.rs` (embedded keys), `crates/core/topology/src/neverallow.rs`
+(`safe-row-minimal-authority`), `crates/core/topology/src/signed.rs` (`safe_set_admits`),
+`kernel/src/boot/safe_set.rs`, `crates/core/syscall/src/khost.rs` (per-op masks),
+`crates/core/abi/src/families.rs` (`ota` ops), `crates/core/syscall/src/power.rs`,
+`crates/core/recovery/src/ota.rs` (the kernel-only install). Kconfig `SAFE_MODE_BREAKGLASS`.
+
+A machine in safe mode with no console (a release image has none, `CONSOLE_LOCKDOWN`) and
+nobody beside it is repaired over the network or not at all. Break-glass repair is that path:
+the credential is a signature by an offline key over a challenge the device itself issued, and
+what it unlocks is a closed list of verbs, each held as a capability. This section is the
+contract of the service: its own pieces (its row, its kernel op, its counter, its Kconfig
+limits) are requirements, the files above are what it builds on, and a change it requires in
+one of them is named as such.
+
+**Build option.** Kconfig `SAFE_MODE_BREAKGLASS`, chosen per profile: on by default in server,
+gateway and iot-hmi, whose profiles have a remote repair network; off in desktop and in every
+other profile. A profile that turns it on turns the sealed log (`SEC_LOG`) on with it. It depends on `SAFE_MODE_SET_SIGNED_MINIMAL` (under `SAFE_MODE_SET_NONE` no
+ring-3 row runs in safe mode, so there is no service), on `SEC_LOG` (an attempt that cannot be
+recorded in the sealed log is refused) and on `OTA_SIG_MANDATORY` (the install verb never
+takes an unsigned image). With the option off, no row, key, counter, op or firewall opening of
+this section is built.
+
+**Key.** A dedicated Ed25519 public key, embedded by `crates/core/ota/build.rs` from a key file
+of its own, named by a build variable of its own as `MODULE_PUBKEY_PATH` names the module key.
+Its private half never sits on a machine the devices can reach. It verifies break-glass
+certificates and nothing else, and no other key verifies one. The build refuses it when its
+bytes equal any other embedded key: the firmware key that signs images and updates
+(`PROD_PUBKEY_PATH`), the rotation root (`ROOT_PUBKEY_PATH`), the topology key
+(`TOPOLOGY_PUBKEY_PATH`) and the module key (`MODULE_PUBKEY_PATH`). The same build script
+already refuses a rotation root equal to the firmware or module key and a module key equal to
+the firmware or topology key; the break-glass key joins those checks and is compared with all
+four. A release or certifiable build refuses the test key in this role, and refuses
+`SAFE_MODE_BREAKGLASS` on with no key named. At run time a key that is absent or all zeros means
+the listener is never opened (fail closed), and the boot records why in the `break-glass`
+class.
+
+**Who decides.** The kernel, not the service's row: it draws the nonce, holds it, verifies the
+certificate against the embedded key, counts the failures, arms the verbs and writes every
+record, as it decides a console login and writes its `login` record. The row terminates the
+transport, relays the one message and calls the verbs it was armed with. A row taken over
+before a certificate was accepted holds no verb.
+
+**Challenge and certificate.** Over the authenticated channel the device speaks first: its
+device id (the 16 bytes of the device record that `TOPOLOGY_BIND_DEVICE` also checks), a
+32-byte nonce from the entropy pool and its uptime. An unseeded pool gives no nonce: the
+session ends with nothing sent. The certificate is an Ed25519 signature by the offline key over
+a domain tag of its own (`azos-breakglass-v1`), the algorithm id, the device id, the nonce, the
+channel binding of the session it is sent on (below) and an uptime cap in seconds. Uptime is the kernel's monotonic time since this boot; no wall clock
+is read, so a forged time source cannot stretch a certificate, and a certificate cannot outlive
+the boot that issued its nonce: it expires by construction. The device refuses a cap at or
+below its uptime, and ends the session at the lower of the cap and a device ceiling set by
+Kconfig beside `SAFE_MODE_BREAKGLASS`, whatever the cap says.
+
+The answer is one message of a fixed length for the device's algorithm; any other length is
+refused before a field is read. That message and the transport's server handshake are the
+whole surface before authentication, and both are fuzz targets. The device then checks, in
+this order: the algorithm id is its own; the device id is its own; the nonce is the one this
+session was given (constant-time comparison); the channel binding is the one the device computes at
+its own end (constant-time comparison); the cap is ahead of the uptime; the signature
+verifies. A nonce is taken once, and only on the session it was sent on; it is dropped when
+the session ends, fails or passes its handshake deadline. One connection before authentication
+is served at a time.
+
+**Channel.** Only the authenticated transport, QUIC or TLS, version 1.3 only: a client that
+offers an older version is refused. Never plaintext: the service does not use the TCP stream
+of the recovery console's `ota recv` and has no fallback port. The certificate is bound to the
+session by the `tls-exporter` channel binding (RFC 9266: 32 bytes under the label
+`EXPORTER-Channel-Binding` with an empty context, unique for every TLS 1.3 connection). The
+operator signs the value of the operator's own end and the device compares it with the value of
+its own, so a machine in the middle that relays the nonce ends two sessions with two values, and
+the certificate it obtains is refused. The peer is anonymous to the transport: the certificate is
+what authenticates it. The operator's tool signs only for a device id it was told to repair.
+The server presents a self-signed certificate made for the session, because TLS 1.3 asks for one:
+it names nobody and proves nothing, and the operator's tool does not judge the device by it. The
+ring-3 row reports the channel binding to the kernel, so the binding stops a machine in the
+middle, not a row that was already taken over; what bounds such a row is that it holds no verb
+until the kernel's verdict and then only the listed ones, for one window. There is no shell, no
+SSH server and no file write.
+
+**Uses and attempts.** One successful use per boot: once a certificate is accepted no other
+nonce is issued until the next boot, and the listener closes when the session ends. A refused
+message is a failed attempt and ends its session. The failures of a boot are bounded by a
+Kconfig limit, past which the listener stays closed for the rest of the boot. Across boots a
+failure counter persists, sealed as the other counters are: with a TPM, an NV index of type
+counter of its own (it only rises), with the count at the last success kept beside it; without
+one, a record of the kernel's record store. Every change of it is a `break-glass` record, so a
+counter rewritten offline disagrees with the sealed log. Each boot opens the listener only
+after a delay that doubles with the failures since the last success, up to a ceiling. Past a hard
+cap of failures, a Kconfig limit, the listener is not opened at all until someone acts at the
+machine itself: no message and no reboot clears the cap. Which action that is remains the owner's
+decision, since a release image has no console. The cap has a cost: whoever reaches the port can spend it with forged messages and close
+remote repair until that action. A deployment that opens the port wider than the operator's network
+accepts that.
+
+**Verbs.** After the verdict the kernel arms the grants below on the row, and they lapse at the
+end of the window. Each is a capability with an op mask, which `admit` in
+`crates/core/syscall/src/khost.rs` enforces per op, never a "root" identity:
+
+| Verb | Capability | What it does |
+|------|------------|--------------|
+| log tail | `MemObj klog.sec`, read-only, under the auditor role | reads the last records of the security ring; it cannot write a record, hide one or declare a loss ([Auditors](#sealed-security-log)) |
+| boot record | `ota` endpoint, a read-only op | reads the boot record (BOOTMETA); `OTA_OP_STATUS` returns a summary, and the contract requires a read-only op that returns the whole record |
+| install | `ota` endpoint, an install op the contract requires | the slot image travels over the session and goes through the kernel-only install with every guard of `ota recv` ([update.md](update.md)), except the trial guard in a safe mode entered because `last_good` is in `bad_slots`, where a signed image is the way out: the image's own signature by the firmware key, the floors, the trial and confirmation guards |
+| rollback | `ota` endpoint, `WRITE`, mask `OTA_OP_ROLLBACK` only | returns to `last_good` at the next boot, with that op's refusals |
+| reboot | `power` endpoint, `WRITE`, mask: reboot only | an orderly reboot; the mask keeps shutdown, suspend and the energy policy out of reach |
+
+The certificate authorises the session, never an image: an installed image still needs its own
+signature. No verb releases the e-stop, confirms a boot, lowers a floor, or writes the topology,
+the configuration or a file.
+
+**Records.** Class `break-glass`, a high-value class (its records trigger an urgent seal) with
+its own quarter of the rate cap. One record each for: the listener opened, or not opened and
+why; every attempt and its verdict; every verb and its result; the end of the window. Fields:
+the SHA-256 of the device id the message names, the event, the verb, the result, a reason code
+(malformed, another algorithm, another device, nonce unknown or spent, cap already past, bad
+signature, another session, already used this boot, failure limit of the boot, hard cap reached,
+unseeded pool, no key) and the failure count.
+Not recorded: the certificate, its signature, the nonce, the peer's address or any transport
+identity. An install also leaves the `update` record any install leaves.
+
+**The window.** It opens at an accepted certificate and closes at the lowest of the cap, the
+device ceiling and the session's end; one per boot; failures bounded per boot, slowed across boots
+and capped. It does not cover microcode images or pkgd packages: the install verb takes a kernel slot
+image only, and those keep their own keys outside the update rotation. It does not replace the
+recovery console: a board that has one keeps it, and the service adds no shell to it. The
+actuators stay held, as in every safe mode.
+
+**Where it runs, and the one exception.** In safe mode, as a row of the signed topology marked
+`safe`: `safe_set_admits` stays the single place that starts a safe row, so a built-in,
+missing or refused topology runs no service, as it runs no safe row. Unlike the other `safe`
+rows, which run in every mode, this row starts only in safe mode: a change the contract requires
+in `kernel/src/boot/safe_set.rs`. The network stack and the NIC drivers it uses are the kernel's and run in safe
+mode as outside it; no driver row is admitted as `safe`, so a NIC served by a ring-3 driver is
+not reachable in safe mode.
+
+`safe-row-minimal-authority` is an allow-list: the rows that may be `safe` (`SAFE_MODE_ROWS`)
+and, for each, the exact grants it may hold. With `SAFE_MODE_BREAKGLASS` on, the rule gains one
+named exception and no other change: the break-glass row joins `SAFE_MODE_ROWS` and holds
+exactly the kernel-hosted break-glass op, the entropy endpoint, one listening port and the verb
+grants of the table with their masks. Its reboot and install grants
+are the two places a `safe` row changes power or writes an image, bounded by their masks and
+dormant until the kernel's verdict. Listening is a grant like the others: a socket comes only from
+a row's network grant (`kind = "net"`), which names what it opens and on which ports. The
+break-glass row holds `listen` on its one port and no `connect`; every other `safe` row that
+holds a network grant is refused by this rule. The contract requires that in safe mode the
+firewall admits inbound traffic to that port only.
+A topology that marks another row `safe`, or gives the break-glass row anything beyond its
+list, is refused at admission; with the option off the rule is what it is without it.
 
 ## Link keys
 
@@ -1505,7 +1811,7 @@ Policy symbol:
 
 | Kconfig symbol | Effect |
 |----------------|--------|
-| `LINK_PROVISIONING_ENFORCED` | Compile-time (cargo feature `link-provisioning-enforced`, which only Kconfig sets), no runtime override; on by default outside `BUILD_TYPE_DEV` (forced on in `BUILD_TYPE_CERTIFIABLE`). Boot halts rather than go on with no valid link key. The UART bridge carries no session and no command: on a robot the kernel initialises the line in the robot's install (independent of `NET`), says at boot whether it is ready (the SoC UART answered and carried a byte back in loopback), absent (a build without the bridge hardware) or dead, latches the e-stop and records it on a dead one (the boot goes on; the operator's signed release lifts the latch), and takes only e-stop frames from it. The ESP32 on the far side is not probed: its relay answers no probe frame. The link itself is the same Noise session in every build. |
+| `LINK_PROVISIONING_ENFORCED` | Compile-time (cargo feature `link-provisioning-enforced`, which only Kconfig sets), no runtime override; on by default except in a `BUILD_TYPE_DEV` image of the General posture (forced on in `BUILD_TYPE_CERTIFIABLE`). Boot halts rather than go on with no valid link key. The UART bridge carries no session and no command: on a robot the kernel initialises the line in the robot's install (independent of `NET`), says at boot whether it is ready (the SoC UART answered and carried a byte back in loopback), absent (a build without the bridge hardware) or dead, latches the e-stop and records it on a dead one (the boot goes on; the operator's signed release lifts the latch), and takes only e-stop frames from it. The ESP32 on the far side is not probed: its relay answers no probe frame. The link itself is the same Noise session in every build. |
 
 **Node-to-node RPC links** (`userspace/lib/rpc`). Every session is
 authenticated. A node dials with `Noise_IK_25519_ChaChaPoly_SHA256`: the dialer

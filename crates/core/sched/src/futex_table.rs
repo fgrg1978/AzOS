@@ -114,6 +114,24 @@ const WOKEN_PI_OWNER: u8 = 6;
 /// own lock (`pi_futex` `lock_pi_finish`, Linux `rt_mutex_wait_proxy_lock`).
 const PROXIED: u8 = 7;
 
+/// A kernel task id. A type of its own: a PI word's owner name (`azos_sync::pi_futex::PiName`) and a task slot are
+/// other numbers of the same width, and a row's TID handed on as either names another thread.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Tid(u32);
+
+impl Tid {
+    /// No task.
+    pub const NONE: Tid = Tid(0);
+
+    pub const fn new(raw: u32) -> Tid {
+        Tid(raw)
+    }
+
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+}
+
 /// What a waiter is filed under.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Key {
@@ -248,14 +266,14 @@ pub fn pi_release_if_empty(pool: &mut [PiEntry], head: &mut u16, i: usize) -> bo
 struct Row {
     state: u8,
     next: u16,
-    tid: u32,
+    tid: Tid,
     deadline: u64,
     key: Key,
 }
 
 const NO_KEY: Key = Key::Shared { obj: 0, offset: 0 };
 
-const EMPTY: Row = Row { state: FREE, next: NIL, tid: 0, deadline: 0, key: Key::Shared { obj: 0, offset: 0 } };
+const EMPTY: Row = Row { state: FREE, next: NIL, tid: Tid::NONE, deadline: 0, key: Key::Shared { obj: 0, offset: 0 } };
 
 #[derive(Clone, Copy)]
 struct Bucket {
@@ -346,8 +364,8 @@ impl FutexTable {
     /// File `tid` as waiting on `key` until `deadline`, at the tail of its
     /// bucket. `None` when every row is taken (unreachable while each task
     /// has at most one waiter; answered rather than assumed).
-    pub fn register(&mut self, tid: u32, key: Key, deadline: u64) -> Option<usize> {
-        let start = tid as usize % ROWS;
+    pub fn register(&mut self, tid: Tid, key: Key, deadline: u64) -> Option<usize> {
+        let start = tid.raw() as usize % ROWS;
         let i = (0..ROWS).map(|k| (start + k) % ROWS).find(|&i| self.rows[i].state == FREE)?;
         self.rows[i] = Row { state: WAITING, next: NIL, tid, deadline, key };
         self.push(key.bucket(), i);
@@ -358,7 +376,7 @@ impl FutexTable {
     /// Take up to `n` waiters on `key`, oldest first, writing each one's
     /// `(tid, deadline)` into `out`. Returns how many. A row taken leaves its
     /// chain at once.
-    pub fn wake(&mut self, key: Key, n: u32, out: &mut [(u32, u64)]) -> usize {
+    pub fn wake(&mut self, key: Key, n: u32, out: &mut [(Tid, u64)]) -> usize {
         if self.waiting == 0 {
             return 0;
         }
@@ -404,7 +422,7 @@ impl FutexTable {
 
     /// The waiter in `slot` came back from its block. `tid` guards against
     /// a caller passing somebody else's slot.
-    pub fn settle(&mut self, slot: usize, tid: u32) -> Settle {
+    pub fn settle(&mut self, slot: usize, tid: Tid) -> Settle {
         let x = self.rows[slot];
         if x.tid != tid || x.state == FREE {
             return Settle::Woken;
@@ -432,7 +450,7 @@ impl FutexTable {
 
     /// Withdraw the waiter in `slot` (timeout, refused block, stop), saying
     /// which wake took it first: [`Settle::Waiting`] when none did.
-    pub fn cancel_settle(&mut self, slot: usize, tid: u32) -> Settle {
+    pub fn cancel_settle(&mut self, slot: usize, tid: Tid) -> Settle {
         let x = self.rows[slot];
         if x.tid != tid || x.state == FREE {
             return Settle::Woken;
@@ -457,7 +475,7 @@ impl FutexTable {
     }
 
     /// [`cancel_settle`](Self::cancel_settle): did a wake take it first?
-    pub fn cancel(&mut self, slot: usize, tid: u32) -> bool {
+    pub fn cancel(&mut self, slot: usize, tid: Tid) -> bool {
         self.cancel_settle(slot, tid) != Settle::Waiting
     }
 
@@ -494,7 +512,7 @@ impl FutexTable {
     /// File `tid` as a `FUTEX_WAIT_REQUEUE_PI` waiter on `key` until
     /// `deadline`, to be requeued to the PI word `to` only. `None` when
     /// every row is taken, or with Kconfig `FUTEX_PI` n.
-    pub fn register_requeue_pi(&mut self, tid: u32, key: Key, to: Key, deadline: u64) -> Option<usize> {
+    pub fn register_requeue_pi(&mut self, tid: Tid, key: Key, to: Key, deadline: u64) -> Option<usize> {
         if RQPI_ROWS == 0 {
             return None;
         }
@@ -541,7 +559,7 @@ impl FutexTable {
     /// is a requeue-PI waiter bound for `to` (Linux checks each waiter it
     /// takes): the top one's `(slot, tid)` and whether another follows it.
     /// `Err(Invalid)` with nothing changed otherwise.
-    pub fn requeue_pi_peek(&self, from: Key, to: Key, n: u32) -> Result<Option<(usize, u32, bool)>, RequeuePiError> {
+    pub fn requeue_pi_peek(&self, from: Key, to: Key, n: u32) -> Result<Option<(usize, Tid, bool)>, RequeuePiError> {
         let mut top = None;
         let mut seen = 0u32;
         let mut cur = self.buckets[from.bucket()].head;
@@ -577,8 +595,8 @@ impl FutexTable {
     /// has its `(tid, deadline)` written into `out`. At most `out.len()` are
     /// taken (one batch per hold). Returns (taken, to wake).
     pub fn requeue_pi_take(
-        &mut self, from: Key, n: u32, owner: Option<usize>, plain: bool, out: &mut [(u32, u64)],
-        enqueue: &mut dyn FnMut(&mut FutexTable, u32) -> bool,
+        &mut self, from: Key, n: u32, owner: Option<usize>, plain: bool, out: &mut [(Tid, u64)],
+        enqueue: &mut dyn FnMut(&mut FutexTable, Tid) -> bool,
     ) -> (usize, usize) {
         let b = from.bucket();
         let (mut taken, mut k) = (0usize, 0usize);
@@ -690,7 +708,7 @@ pub trait FutexEnv {
     fn block(&self, deadline: u64) -> bool;
     /// Wake `tid` if it is blocked on `WaitReason::Timer(deadline)` (stamping
     /// it if it has not blocked yet). Must be callable from an interrupt.
-    fn wake(&self, tid: u32, deadline: u64);
+    fn wake(&self, tid: Tid, deadline: u64);
     /// Has the calling task been asked to stop? A stop ends the wait.
     fn stopped(&self) -> bool {
         false
@@ -711,7 +729,7 @@ pub type Look<'a> = &'a dyn Fn() -> Option<(Key, u32)>;
 
 /// Wait on the word `look` names while it holds `expected`, until a wake,
 /// `deadline` (`u64::MAX`: none), a stop or a refused block.
-pub fn wait_key<E: FutexEnv>(env: &E, tid: u32, look: Look, expected: u32, deadline: u64) -> WaitResult {
+pub fn wait_key<E: FutexEnv>(env: &E, tid: Tid, look: Look, expected: u32, deadline: u64) -> WaitResult {
     wait_as(env, tid, None, look, expected, deadline)
 }
 
@@ -720,13 +738,13 @@ pub fn wait_key<E: FutexEnv>(env: &E, tid: u32, look: Look, expected: u32, deadl
 /// in [`WaitResult::PiOwner`] or [`WaitResult::Requeued`] when
 /// `FUTEX_CMP_REQUEUE_PI` took it (or `Woken`: the canary's plain wake).
 pub fn wait_requeue_pi_key<E: FutexEnv>(
-    env: &E, tid: u32, look: Look, to: Key, expected: u32, deadline: u64,
+    env: &E, tid: Tid, look: Look, to: Key, expected: u32, deadline: u64,
 ) -> WaitResult {
     wait_as(env, tid, Some(to), look, expected, deadline)
 }
 
 fn wait_as<E: FutexEnv>(
-    env: &E, tid: u32, rq_to: Option<Key>, look: Look, expected: u32, deadline: u64,
+    env: &E, tid: Tid, rq_to: Option<Key>, look: Look, expected: u32, deadline: u64,
 ) -> WaitResult {
     let slot = {
         // Canary `futex-look-unlocked-canary`: the word is checked before the
@@ -812,7 +830,7 @@ pub fn wake_key_checked<E: FutexEnv>(env: &E, key: Key, n: u32) -> Result<u32, W
     let mut total = 0u32;
     let mut first = true;
     loop {
-        let mut out = [(0u32, 0u64); WAKE_BATCH];
+        let mut out = [(Tid::NONE, 0u64); WAKE_BATCH];
         let k = {
             let mut t = TABLE.lock_irqsave();
             if first {
@@ -854,7 +872,7 @@ pub fn requeue_key<E: FutexEnv>(
     let mut moved = 0u32;
     let mut from = None;
     loop {
-        let mut out = [(0u32, 0u64); WAKE_BATCH];
+        let mut out = [(Tid::NONE, 0u64); WAKE_BATCH];
         let (k, done) = {
             let mut t = TABLE.lock_irqsave();
             let from = match from {
@@ -914,13 +932,13 @@ pub fn requeue_key<E: FutexEnv>(
 /// wakes as a plain wake.
 pub fn requeue_pi_key<E: FutexEnv>(
     env: &E, look: Look, to: Key, n: u32, cmpval: u32, plain: bool,
-    proxy: &mut dyn FnMut(&mut FutexTable, u32, bool) -> Result<bool, i32>,
-    enqueue: &mut dyn FnMut(&mut FutexTable, u32) -> bool,
+    proxy: &mut dyn FnMut(&mut FutexTable, Tid, bool) -> Result<bool, i32>,
+    enqueue: &mut dyn FnMut(&mut FutexTable, Tid) -> bool,
 ) -> Result<u32, RequeuePiError> {
     let mut total = 0u32;
     let mut first = None;
     loop {
-        let mut out = [(0u32, 0u64); WAKE_BATCH];
+        let mut out = [(Tid::NONE, 0u64); WAKE_BATCH];
         let want = n - total;
         let (taken, k) = {
             let mut t = TABLE.lock_irqsave();
@@ -974,17 +992,20 @@ mod tests {
     const fn s(obj: u32, offset: u32) -> Key {
         Key::Shared { obj, offset }
     }
+    const fn id(tid: u32) -> Tid {
+        Tid::new(tid)
+    }
 
     #[test]
     fn a_wake_takes_only_its_own_key() {
         let mut t = FutexTable::new();
-        let a = t.register(1, p(7, 0x1000), u64::MAX).unwrap();
-        let _b = t.register(2, p(8, 0x1000), u64::MAX).unwrap(); // another domain
-        let _c = t.register(3, s(7, 0x1000 & 0xffff), u64::MAX).unwrap(); // another kind
-        let mut out = [(0, 0); 4];
+        let a = t.register(id(1), p(7, 0x1000), u64::MAX).unwrap();
+        let _b = t.register(id(2), p(8, 0x1000), u64::MAX).unwrap(); // another domain
+        let _c = t.register(id(3), s(7, 0x1000 & 0xffff), u64::MAX).unwrap(); // another kind
+        let mut out = [(Tid::NONE, 0); 4];
         assert_eq!(t.wake(p(7, 0x1000), 10, &mut out), 1);
-        assert_eq!(out[0].0, 1);
-        assert_eq!(t.settle(a, 1), Settle::Woken);
+        assert_eq!(out[0].0, id(1));
+        assert_eq!(t.settle(a, id(1)), Settle::Woken);
         assert_eq!(t.in_use(), 2);
     }
 
@@ -992,11 +1013,11 @@ mod tests {
     fn a_wake_takes_the_oldest_waiters_first() {
         let mut t = FutexTable::new();
         for tid in 10..14 {
-            t.register(tid, s(1, 4), u64::MAX).unwrap();
+            t.register(id(tid), s(1, 4), u64::MAX).unwrap();
         }
-        let mut out = [(0, 0); 4];
+        let mut out = [(Tid::NONE, 0); 4];
         assert_eq!(t.wake(s(1, 4), 2, &mut out), 2);
-        assert_eq!((out[0].0, out[1].0), (10, 11));
+        assert_eq!((out[0].0, out[1].0), (id(10), id(11)));
     }
 
     #[test]
@@ -1004,19 +1025,19 @@ mod tests {
         let mut t = FutexTable::new();
         let cond = p(5, 0x2000);
         let mutex = p(5, 0x2004);
-        let rows: Vec<usize> = (20..28).map(|tid| t.register(tid, cond, u64::MAX).unwrap()).collect();
-        let mut out = [(0, 0); 8];
+        let rows: Vec<usize> = (20..28).map(|tid| t.register(id(tid), cond, u64::MAX).unwrap()).collect();
+        let mut out = [(Tid::NONE, 0); 8];
         assert_eq!(t.wake(cond, 1, &mut out), 1);
         assert_eq!(t.requeue(cond, mutex, u32::MAX), 7);
         assert_eq!(t.waiters_on(cond), 0);
         assert_eq!(t.waiters_on(mutex), 7);
         // A requeued row settles as still waiting until the target's wake.
-        assert_eq!(t.settle(rows[1], 21), Settle::Waiting);
+        assert_eq!(t.settle(rows[1], id(21)), Settle::Waiting);
         assert_eq!(t.wake(mutex, 1, &mut out), 1);
-        assert_eq!(out[0].0, 21, "the order survives the move");
-        assert_eq!(t.settle(rows[1], 21), Settle::Woken);
+        assert_eq!(out[0].0, id(21), "the order survives the move");
+        assert_eq!(t.settle(rows[1], id(21)), Settle::Woken);
         // A timeout on a requeued row withdraws it from the TARGET's chain.
-        assert_eq!(t.cancel_settle(rows[2], 22), Settle::Waiting);
+        assert_eq!(t.cancel_settle(rows[2], id(22)), Settle::Waiting);
         assert_eq!(t.waiters_on(mutex), 5);
     }
 
@@ -1027,16 +1048,16 @@ mod tests {
         // that used FUTEX_PRIVATE_FLAG on that word sleeps on.
         let mut t = FutexTable::new();
         let k = exit_word_key(3, 0x7000, Some((9, 0x40)));
-        let private = t.register(1, p(3, 0x7000), u64::MAX).unwrap();
-        let shared = t.register(2, s(9, 0x40), u64::MAX).unwrap();
-        let mut out = [(0, 0); 4];
+        let private = t.register(id(1), p(3, 0x7000), u64::MAX).unwrap();
+        let shared = t.register(id(2), s(9, 0x40), u64::MAX).unwrap();
+        let mut out = [(Tid::NONE, 0); 4];
         if SHARED {
             assert_eq!(k, s(9, 0x40));
             assert_eq!(t.wake(k, 2, &mut out), 1);
-            assert_eq!(out[0].0, 2);
-            assert_eq!(t.settle(shared, 2), Settle::Woken);
+            assert_eq!(out[0].0, id(2));
+            assert_eq!(t.settle(shared, id(2)), Settle::Woken);
             assert_eq!(t.waiters_on(p(3, 0x7000)), 1, "the private waiter is not woken");
-            assert_eq!(t.settle(private, 1), Settle::Waiting);
+            assert_eq!(t.settle(private, id(1)), Settle::Waiting);
         } else {
             assert_eq!(k, p(3, 0x7000));
         }
@@ -1048,15 +1069,15 @@ mod tests {
     fn a_requeue_pi_waiter_is_taken_only_by_a_requeue_pi_to_its_target() {
         if RQPI_ROWS == 0 {
             let mut t = FutexTable::new();
-            assert!(t.register_requeue_pi(1, p(1, 0x10), p(1, 0x20), u64::MAX).is_none());
+            assert!(t.register_requeue_pi(id(1), p(1, 0x10), p(1, 0x20), u64::MAX).is_none());
             return;
         }
         let (cond, mutex, other) = (p(6, 0x100), p(6, 0x104), p(6, 0x108));
         let mut t = FutexTable::new();
-        let a = t.register_requeue_pi(30, cond, mutex, u64::MAX).unwrap();
-        let b = t.register_requeue_pi(31, cond, mutex, 77).unwrap();
-        let c = t.register_requeue_pi(32, cond, mutex, u64::MAX).unwrap();
-        let mut out = [(0, 0); 4];
+        let a = t.register_requeue_pi(id(30), cond, mutex, u64::MAX).unwrap();
+        let b = t.register_requeue_pi(id(31), cond, mutex, 77).unwrap();
+        let c = t.register_requeue_pi(id(32), cond, mutex, u64::MAX).unwrap();
+        let mut out = [(Tid::NONE, 0); 4];
         // A plain wake or requeue that would reach them answers Invalid
         // (the callers ask first); the table's own walks pass them by.
         assert!(t.rqpi_in_the_way(cond, 1));
@@ -1065,29 +1086,29 @@ mod tests {
         assert_eq!(t.requeue(cond, mutex, 8), 0);
         // A requeue-PI to another target takes nobody.
         assert_eq!(t.requeue_pi_peek(cond, other, 8), Err(RequeuePiError::Invalid));
-        assert_eq!(t.requeue_pi_peek(cond, mutex, 8), Ok(Some((a, 30, true))));
+        assert_eq!(t.requeue_pi_peek(cond, mutex, 8), Ok(Some((a, id(30), true))));
         // The top got the free PI word; the next one is enqueued on the PI
         // word's graph object by proxy and stays asleep; the third stays
         // filed (n = 2: nr_requeue 1).
-        let mut offered = [0u32; 4];
+        let mut offered = [Tid::NONE; 4];
         let mut m = 0;
-        let mut enqueue = |_: &mut FutexTable, tid: u32| {
+        let mut enqueue = |_: &mut FutexTable, tid: Tid| {
             offered[m] = tid;
             m += 1;
             true
         };
         assert_eq!(t.requeue_pi_take(cond, 2, Some(a), false, &mut out, &mut enqueue), (2, 1));
-        assert_eq!(out[0], (30, u64::MAX), "only the owner is woken");
-        assert_eq!((m, offered[0]), (1, 31), "the owner is never offered to the graph");
+        assert_eq!(out[0], (id(30), u64::MAX), "only the owner is woken");
+        assert_eq!((m, offered[0]), (1, id(31)), "the owner is never offered to the graph");
         assert_eq!(t.proxied(), 1);
         assert!(t.rqpi_in_the_way(cond, 1), "the third is still filed");
-        assert_eq!(t.settle(a, 30), Settle::PiOwner);
+        assert_eq!(t.settle(a, id(30)), Settle::PiOwner);
         // A proxied waiter back from its block (the handover, a signal, its
         // timeout) finishes the lock itself; a withdraw says the same.
-        assert_eq!(t.cancel_settle(b, 31), Settle::Proxied);
-        assert_eq!(t.settle(c, 32), Settle::Waiting);
+        assert_eq!(t.cancel_settle(b, id(31)), Settle::Proxied);
+        assert_eq!(t.settle(c, id(32)), Settle::Waiting);
         // A timeout withdraws a requeue-PI row like any other.
-        assert_eq!(t.cancel_settle(c, 32), Settle::Waiting);
+        assert_eq!(t.cancel_settle(c, id(32)), Settle::Waiting);
         assert!(!t.rqpi_in_the_way(cond, 8));
         assert_eq!(t.in_use(), 0);
     }
@@ -1099,15 +1120,15 @@ mod tests {
         }
         let (cond, mutex) = (p(6, 0x400), p(6, 0x404));
         let mut t = FutexTable::new();
-        let a = t.register_requeue_pi(50, cond, mutex, u64::MAX).unwrap();
-        let b = t.register_requeue_pi(51, cond, mutex, 9).unwrap();
-        let mut out = [(0, 0); 4];
-        let mut refuse = |_: &mut FutexTable, _: u32| false;
+        let a = t.register_requeue_pi(id(50), cond, mutex, u64::MAX).unwrap();
+        let b = t.register_requeue_pi(id(51), cond, mutex, 9).unwrap();
+        let mut out = [(Tid::NONE, 0); 4];
+        let mut refuse = |_: &mut FutexTable, _: Tid| false;
         assert_eq!(t.requeue_pi_take(cond, 8, None, false, &mut out, &mut refuse), (2, 2));
-        assert_eq!((out[0], out[1]), ((50, u64::MAX), (51, 9)));
+        assert_eq!((out[0], out[1]), ((id(50), u64::MAX), (id(51), 9)));
         assert_eq!(t.proxied(), 0);
-        assert_eq!(t.settle(a, 50), Settle::Requeued);
-        assert_eq!(t.settle(b, 51), Settle::Requeued);
+        assert_eq!(t.settle(a, id(50)), Settle::Requeued);
+        assert_eq!(t.settle(b, id(51)), Settle::Requeued);
         assert_eq!(t.in_use(), 0);
     }
 
@@ -1119,10 +1140,10 @@ mod tests {
         let (cond, mutex) = (p(6, 0x600), p(6, 0x604));
         let mut t = FutexTable::new();
         for tid in 70..80 {
-            t.register_requeue_pi(tid, cond, mutex, u64::MAX).unwrap();
+            t.register_requeue_pi(id(tid), cond, mutex, u64::MAX).unwrap();
         }
-        let mut out = [(0, 0); WAKE_BATCH];
-        let mut proxy = |_: &mut FutexTable, _: u32| true;
+        let mut out = [(Tid::NONE, 0); WAKE_BATCH];
+        let mut proxy = |_: &mut FutexTable, _: Tid| true;
         assert_eq!(t.requeue_pi_take(cond, 100, None, false, &mut out, &mut proxy), (WAKE_BATCH, 0));
         assert_eq!(t.waiters_on(cond), 10 - WAKE_BATCH);
         assert_eq!(t.proxied(), WAKE_BATCH);
@@ -1135,8 +1156,8 @@ mod tests {
         }
         let (cond, mutex) = (p(6, 0x500), p(6, 0x504));
         let mut t = FutexTable::new();
-        t.register(60, cond, u64::MAX).unwrap();
-        t.register_requeue_pi(61, cond, mutex, u64::MAX).unwrap();
+        t.register(id(60), cond, u64::MAX).unwrap();
+        t.register_requeue_pi(id(61), cond, mutex, u64::MAX).unwrap();
         assert!(!t.rqpi_in_the_way(cond, 1), "a wake of one stops at the plain waiter");
         assert!(t.rqpi_in_the_way(cond, 2));
     }
@@ -1148,8 +1169,8 @@ mod tests {
         }
         let (cond, mutex) = (p(6, 0x200), p(6, 0x204));
         let mut t = FutexTable::new();
-        t.register(40, cond, u64::MAX).unwrap();
-        t.register_requeue_pi(41, cond, mutex, u64::MAX).unwrap();
+        t.register(id(40), cond, u64::MAX).unwrap();
+        t.register_requeue_pi(id(41), cond, mutex, u64::MAX).unwrap();
         assert_eq!(t.requeue_pi_peek(cond, mutex, 8), Err(RequeuePiError::Invalid));
         assert_eq!(t.requeue_pi_peek(p(6, 0x300), mutex, 8), Ok(None));
     }
@@ -1157,18 +1178,18 @@ mod tests {
     #[test]
     fn requeue_never_crosses_key_kinds() {
         let mut t = FutexTable::new();
-        t.register(1, p(1, 0x10), u64::MAX).unwrap();
+        t.register(id(1), p(1, 0x10), u64::MAX).unwrap();
         assert_eq!(t.requeue(p(1, 0x10), s(1, 0x10), 1), 0);
     }
 
     #[test]
     fn a_wake_that_raced_a_timeout_is_reported_as_a_wake() {
         let mut t = FutexTable::new();
-        let a = t.register(4, s(2, 8), 100).unwrap();
-        let mut out = [(0, 0); 1];
+        let a = t.register(id(4), s(2, 8), 100).unwrap();
+        let mut out = [(Tid::NONE, 0); 1];
         assert_eq!(t.wake(s(2, 8), 1, &mut out), 1);
-        assert_eq!(out[0], (4, 100));
-        assert!(t.cancel(a, 4));
+        assert_eq!(out[0], (id(4), 100));
+        assert!(t.cancel(a, id(4)));
         assert_eq!(t.in_use(), 0);
     }
 
@@ -1185,13 +1206,13 @@ mod tests {
             }
             addr += 4;
         }
-        t.register(1, base, u64::MAX).unwrap();
+        t.register(id(1), base, u64::MAX).unwrap();
         for (k, a) in same.iter().enumerate() {
-            t.register(2 + k as u32, p(9, *a), u64::MAX).unwrap();
+            t.register(id(2 + k as u32), p(9, *a), u64::MAX).unwrap();
         }
-        let mut out = [(0, 0); 8];
+        let mut out = [(Tid::NONE, 0); 8];
         assert_eq!(t.wake(p(9, same[1]), 8, &mut out), 1);
-        assert_eq!(out[0].0, 3);
+        assert_eq!(out[0].0, id(3));
         assert_eq!(t.waiters_on(base), 1);
     }
 
@@ -1266,7 +1287,7 @@ mod tests {
             self.t.set(self.t.get() + 10);
             false
         }
-        fn wake(&self, _tid: u32, _d: u64) {}
+        fn wake(&self, _tid: Tid, _d: u64) {}
     }
     struct Quiet;
     impl FutexEnv for Quiet {
@@ -1276,7 +1297,7 @@ mod tests {
         fn block(&self, _d: u64) -> bool {
             true
         }
-        fn wake(&self, _tid: u32, _d: u64) {}
+        fn wake(&self, _tid: Tid, _d: u64) {}
     }
 
     /// The herd: 8 waiters on a condition word, a broadcast that wakes one
@@ -1285,14 +1306,14 @@ mod tests {
     fn herd(obj: u32, wake_all: bool) -> u32 {
         let cond = s(obj, 0);
         let mutex = s(obj, 4);
-        let rows: Vec<usize> = (0..8).map(|k| TABLE.lock_irqsave().register(100 + k, cond, u64::MAX).unwrap()).collect();
+        let rows: Vec<usize> = (0..8).map(|k| TABLE.lock_irqsave().register(id(100 + k), cond, u64::MAX).unwrap()).collect();
         let (woken, moved) = requeue_key(&Quiet, &|| Some((cond, 5)), mutex, 1, u32::MAX, Some(5), wake_all).unwrap();
         let mut t = TABLE.lock_irqsave();
-        let ran = rows.iter().enumerate().filter(|(k, &r)| t.settle(r, 100 + *k as u32) == Settle::Woken).count() as u32;
+        let ran = rows.iter().enumerate().filter(|(k, &r)| t.settle(r, id(100 + *k as u32)) == Settle::Woken).count() as u32;
         assert_eq!(ran, woken);
         assert_eq!(moved as usize, t.waiters_on(mutex));
         for (k, &r) in rows.iter().enumerate() {
-            t.cancel_settle(r, 100 + k as u32);
+            t.cancel_settle(r, id(100 + k as u32));
         }
         ran
     }
@@ -1312,22 +1333,22 @@ mod tests {
     fn a_requeue_wider_than_a_batch_wakes_exactly_nr_wake() {
         let cond = s(0xF06, 0);
         let mutex = s(0xF06, 4);
-        let rows: Vec<usize> = (0..20).map(|k| TABLE.lock_irqsave().register(700 + k, cond, u64::MAX).unwrap()).collect();
+        let rows: Vec<usize> = (0..20).map(|k| TABLE.lock_irqsave().register(id(700 + k), cond, u64::MAX).unwrap()).collect();
         assert_eq!(requeue_key(&Quiet, &|| Some((cond, 0)), mutex, 10, u32::MAX, None, false), Ok((10, 10)));
         let mut t = TABLE.lock_irqsave();
         assert_eq!(t.waiters_on(mutex), 10);
         for (k, &r) in rows.iter().enumerate() {
-            t.cancel_settle(r, 700 + k as u32);
+            t.cancel_settle(r, id(700 + k as u32));
         }
     }
 
     #[test]
     fn cmp_requeue_refuses_a_changed_word_and_does_nothing() {
         let cond = s(0xF02, 0);
-        let r = TABLE.lock_irqsave().register(300, cond, u64::MAX).unwrap();
+        let r = TABLE.lock_irqsave().register(id(300), cond, u64::MAX).unwrap();
         assert_eq!(requeue_key(&Quiet, &|| Some((cond, 6)), s(0xF02, 4), 1, 1, Some(5), false), Err(WaitResult::ValueChanged));
         assert_eq!(TABLE.lock_irqsave().waiters_on(cond), 1);
-        assert_eq!(TABLE.lock_irqsave().cancel_settle(r, 300), Settle::Waiting);
+        assert_eq!(TABLE.lock_irqsave().cancel_settle(r, id(300)), Settle::Waiting);
     }
 
     #[test]
@@ -1345,7 +1366,7 @@ mod tests {
                 }
             }),
         };
-        assert_eq!(wait_key(&env, 400, &|| Some((cond, 0)), 0, u64::MAX), WaitResult::Woken);
+        assert_eq!(wait_key(&env, id(400), &|| Some((cond, 0)), 0, u64::MAX), WaitResult::Woken);
         assert_eq!(env.n.get(), 2, "the requeue alone did not end the wait");
     }
 
@@ -1359,13 +1380,13 @@ mod tests {
             fn block(&self, _d: u64) -> bool {
                 false
             }
-            fn wake(&self, _t: u32, _d: u64) {}
+            fn wake(&self, _t: Tid, _d: u64) {}
             fn stopped(&self) -> bool {
                 true
             }
         }
         let k = s(0xF04, 0);
-        assert_eq!(wait_key(&Stop, 500, &|| Some((k, 1)), 1, u64::MAX), WaitResult::Stopped);
+        assert_eq!(wait_key(&Stop, id(500), &|| Some((k, 1)), 1, u64::MAX), WaitResult::Stopped);
         assert_eq!(TABLE.lock_irqsave().waiters_on(k), 0);
     }
 
@@ -1421,7 +1442,7 @@ mod tests {
             until(2, GRACE);
             Some((k, v))
         };
-        let r = wait_key(&env, 800, &look, 0, 100);
+        let r = wait_key(&env, id(800), &look, 0, 100);
         let woken = waker.join().expect("waker");
         // Woken by that wake, or (a wait that looks again under the lock)
         // answered Again by the store: either way not asleep past it.
@@ -1437,8 +1458,8 @@ mod tests {
     #[test]
     fn a_changed_or_unreadable_word_files_nothing() {
         let k = s(0xF05, 0);
-        assert_eq!(wait_key(&Quiet, 600, &|| Some((k, 2)), 1, u64::MAX), WaitResult::ValueChanged);
-        assert_eq!(wait_key(&Quiet, 600, &|| None, 1, u64::MAX), WaitResult::Fault);
+        assert_eq!(wait_key(&Quiet, id(600), &|| Some((k, 2)), 1, u64::MAX), WaitResult::ValueChanged);
+        assert_eq!(wait_key(&Quiet, id(600), &|| None, 1, u64::MAX), WaitResult::Fault);
         assert_eq!(TABLE.lock_irqsave().waiters_on(k), 0);
     }
 }

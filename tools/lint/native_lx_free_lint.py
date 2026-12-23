@@ -22,7 +22,14 @@ entries included. The rules:
   items    an item, field or variant whose name says lx or linux, in a crate that
            ITEM_ROOTS reach, sits under a cfg that holds only with a Linux feature
            (or cfg(test)), itself or through an enclosing module or block;
-  roots    every root exists.
+           the scheduler's process-copy engine also requires a personality;
+  roots    every root exists;
+  foreign  the foreign-ABI calls (`foreign_entry`, `foreign_fork`, `foreign_resume`) are the crate FOREIGN's, and
+           only the images of FOREIGN_USERS (the Linux runtime and the ABI test and benchmark programs) name it
+           in a `[dependencies]` or `[build-dependencies]` table: libsys, stdrt, the runtime core and every other
+           native crate link no fork;
+  posix    the handle-as-integer file calls are the crate POSIX_COMPAT's, and only the images of POSIX_USERS name it
+           the same way.
 
   python3 tools/lint/native_lx_free_lint.py              check (a gate lint)
   python3 tools/lint/native_lx_free_lint.py --self-test  the lint's own canaries
@@ -35,15 +42,32 @@ import tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
 import azos_tools  # noqa: E402
-from dep_direction_lint import dep_table  # noqa: E402
+from dep_direction_lint import dep_table, manifests  # noqa: E402
 from host_cfg_features import manifest_entries  # noqa: E402
 
 ROOTS = ("kernel", "crates/core/relobj", "crates/core/azmod", "crates/drivers/kit", "userspace/drivers/ina_drv")
 # The crates whose items are read: what AzOS-micro links, and the native hardware bus.
 ITEM_ROOTS = ("micro", "crates/drivers/hwbus", "crates/drivers/bus")
-LINUX = ("crates/drivers/lx/", "crates/core/linux-abi/", "userspace/lib/linux_rt/",
+LINUX = ("crates/drivers/lx/", "crates/core/linux-abi/", "userspace/lib/linux_rt/", "userspace/lib/lx-sys/",
          "userspace/services/lxrt/", "userspace/services/lxsrv/")
+FOREIGN = "userspace/lib/lx-sys"
+FOREIGN_USERS = (
+    "userspace/services/lxrt", "userspace/tests/abichild", "userspace/tests/abitest", "userspace/tests/ipctest",
+    "userspace/bench/vsbench", "userspace/bench/latbench",
+)
+# The POSIX compatibility crate: relibc (built from its own work tree, outside this workspace) and the Linux runtime.
+POSIX_COMPAT = "userspace/lib/posix-compat"
+POSIX_USERS = ("userspace/services/lxrt",)
 KCONFIG = "config/axes/Kconfig.personality"
+# The process-copy engine is personality-only. The register hand-off is shared
+# with native spawn and threads, and deliberately excluded here.
+FORK_GATES = {"personality-linux", "personality-foreign"}
+FORK_ITEMS = {
+    "sys_fork_impl", "sys_fork_impl_hooked", "fork_hooked_inner", "child_resume_pc",
+    "resume_pc_after", "ForkRefusalSite", "FORK_REFUSAL_SITES", "FORK_REFUSAL_COUNTS",
+    "fork_refusal_site_name", "note_fork_refusal", "CLONE_INVARIANT_WARNINGS",
+    "note_clone_invariant", "fork_refusal_counts", "ROW_CAP", "row_claim_for_fork", "row_cap",
+}
 # Dependency features both sides turn on, so Linux turning one on does not make it a Linux feature:
 # sealed frame runs back the native system image (Kconfig SHARED_SYSIMAGE) and the Linux runtime's
 # shared segments.
@@ -244,6 +268,21 @@ def check(root, roots=ROOTS, item_roots=ITEM_ROOTS, shared=SHARED):
         errs += build_errors(root, rel)
     for rel in sorted(reach(g, [r for r in item_roots if r in g.crates], [])):
         errs += item_errors(root, rel, g.gates[rel])
+    sched = "crates/core/sched"
+    if sched in native:
+        errs += item_errors(root, sched, g.gates[sched] & FORK_GATES, names=FORK_ITEMS)
+    return errs
+
+
+def foreign_errors(root, foreign=FOREIGN, users=FOREIGN_USERS):
+    """Every crate that depends on `foreign` and is neither it nor one of `users`."""
+    if not os.path.exists(os.path.join(root, foreign, "Cargo.toml")):
+        return [f"{foreign}: no Cargo.toml (update FOREIGN)"]
+    ws = workspace_paths(root)
+    errs = [f"{r}: no Cargo.toml (update FOREIGN_USERS)" for r in users if not os.path.exists(os.path.join(root, r, "Cargo.toml"))]
+    for rel, _, _ in manifests(root):
+        if rel != foreign and rel not in users and any(t == foreign for t, _, _ in read_crate(root, rel, ws).deps.values()):
+            errs.append(f"{rel} -> {foreign}: only {', '.join(users)} may link it")
     return errs
 
 
@@ -405,7 +444,7 @@ def items(toks, i, end, gated, gates, report, child):
                 t = toks[j][1]
                 j += 1
             name = toks[j][1] if j < end and toks[j][0] == "id" else ""
-            if t not in ("impl", "use", "extern") and name and says_linux(name):
+            if t not in ("impl", "use", "extern") and name:
                 report(name, on)
             while j < end and not (toks[j][0] == "p" and toks[j][1] in "{;"):
                 if toks[j][0] == "p" and toks[j][1] in "([":
@@ -449,8 +488,8 @@ def items(toks, i, end, gated, gates, report, child):
             pending = False
             continue
         if kind == "p" and t in "{([":
+            pending = pending and toks[i - 1][1] == "pub"
             i = skip_group(toks, i)
-            pending = False
             continue
         if kind == "p" and t == ";":
             pending = False
@@ -502,7 +541,7 @@ def variants(toks, i, end, gated, gates, report):
         i += 1
 
 
-def item_errors(root, rel, gates):
+def item_errors(root, rel, gates, names=None):
     src = os.path.join(root, rel, "src")
     todo = [(os.path.join(src, f), False) for f in ("lib.rs", "main.rs") if os.path.exists(os.path.join(src, f))]
     errs, done = [], set()
@@ -524,7 +563,10 @@ def item_errors(root, rel, gates):
                     paths[toks[j + 1][1]] = os.path.normpath(os.path.join(here, m.group(1)))
 
         def report(name, on, short=short):
-            if not on and (short, name) not in ALLOW:
+            if names is not None:
+                if name in names and not on:
+                    errs.append(f"{short}: `{name}` is compiled without a personality feature")
+            elif says_linux(name) and not on and (short, name) not in ALLOW:
                 errs.append(f"{short}: `{name}` says Linux and is compiled without a Linux feature")
 
         def child(name, on, sub=sub, paths=paths):
@@ -651,6 +693,10 @@ def self_test():
                any("`linux_x`" in e for e in check(d, roots, items_of)))
         w("crates/core/mid/src/plain.rs", '#[cfg(all(feature = "lx", feature = "other"))]\npub fn linux_x() {}\n')
         expect("a cfg that needs a Linux feature passes", check(d, roots, items_of) == [])
+        w("crates/core/mid/src/plain.rs", '#[cfg(feature = "lx")]\npub(super) const LX_X: u8 = 0;\npub(super) const LX_Y: u8 = 0;\n')
+        errs = check(d, roots, items_of)
+        expect("canary: a cfg covers the pub(super) item it is on and not the one after it: " + "; ".join(errs),
+               len(errs) == 1 and "`LX_Y`" in errs[0])
         w("crates/core/mid/src/plain.rs", "pub fn linux_x() {}\n")
         w("crates/core/mid/src/lib.rs", '#[cfg(feature = "other")]\nmod plain;\n')
         expect("canary: a module gated by a native feature does not gate its items",
@@ -659,6 +705,55 @@ def self_test():
                                '[features]\nlx-server = ["azos_mid/lx", "azos_mid/other"]\n')
         errs = check(d, roots, items_of)
         expect("a dependency feature a Linux feature turns on is a Linux feature there: " + "; ".join(errs), errs == [])
+    with tempfile.TemporaryDirectory() as d:
+        def w(rel, text):
+            p = os.path.join(d, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(text)
+
+        w("Cargo.toml", '[workspace]\n[workspace.dependencies]\nazos_fx = { path = "lib/fx" }\n')
+        w("lib/fx/Cargo.toml", '[package]\nname = "azos_fx"\n')
+        w("img/Cargo.toml", '[package]\nname = "img"\n[dependencies]\nazos_fx = { path = "../lib/fx" }\n')
+        w("svc/Cargo.toml", '[package]\nname = "svc"\n')
+        expect("an image that hosts a foreign runtime may link the calls", foreign_errors(d, "lib/fx", ("img",)) == [])
+        expect("canary: a crate outside the list that links the calls is caught", len(foreign_errors(d, "lib/fx", ())) == 1)
+        w("svc/Cargo.toml", '[package]\nname = "svc"\n[dependencies]\nazos_fx = { workspace = true }\n')
+        expect("canary: a workspace dependency on the calls is caught",
+               any(e.startswith("svc -> lib/fx") for e in foreign_errors(d, "lib/fx", ("img",))))
+        w("svc/Cargo.toml", '[package]\nname = "svc"\n[target.\'cfg(unix)\'.build-dependencies]\nazos_fx = { path = "../lib/fx" }\n')
+        expect("canary: a build dependency on the calls is caught",
+               any(e.startswith("svc -> lib/fx") for e in foreign_errors(d, "lib/fx", ("img",))))
+        w("svc/Cargo.toml", '[package]\nname = "svc"\n[dev-dependencies]\nazos_fx = { path = "../lib/fx" }\n')
+        expect("a test-only dependency is no link", foreign_errors(d, "lib/fx", ("img",)) == [])
+        expect("canary: a missing crate fails", foreign_errors(d, "lib/nowhere", ("img",)) != [])
+        expect("canary: a missing user fails", foreign_errors(d, "lib/fx", ("img", "gone")) != [])
+    with tempfile.TemporaryDirectory() as d:
+        def w(rel, text):
+            p = os.path.join(d, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(text)
+
+        w("Cargo.toml", '[workspace]\n[workspace.dependencies]\nazos_posix_compat = { path = "' + POSIX_COMPAT + '" }\n')
+        w(POSIX_COMPAT + "/Cargo.toml", '[package]\nname = "azos_posix_compat"\n')
+        for u in POSIX_USERS:
+            w(u + "/Cargo.toml", '[package]\nname = "u"\n[dependencies]\nazos_posix_compat = { workspace = true }\n')
+        w("userspace/tests/native/Cargo.toml", '[package]\nname = "n"\n[dependencies]\nazos_posix_compat = { workspace = true }\n')
+        errs = foreign_errors(d, POSIX_COMPAT, POSIX_USERS)
+        expect("canary: a native test image that links the POSIX crate is caught: " + "; ".join(errs),
+               len(errs) == 1 and errs[0].startswith("userspace/tests/native -> " + POSIX_COMPAT))
+
+        # The fork engine has a source gate even when the linker would discard it.
+        rel = "crates/core/sched"
+        w(rel + "/src/lib.rs", "mod process;\n")
+        fork = '#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]\n' \
+               'pub fn sys_fork_impl() {}\n'
+        w(rel + "/src/process.rs", fork)
+        expect("the personality fork gate passes", not item_errors(d, rel, FORK_GATES, names=FORK_ITEMS))
+        w(rel + "/src/process.rs", fork.split("\n", 1)[1])
+        expect("canary: removing the fork cfg is caught",
+               any("`sys_fork_impl`" in e for e in item_errors(d, rel, FORK_GATES, names=FORK_ITEMS)))
     for b in bad:
         print("native_lx_free_lint self-test: FAIL " + b)
     if not bad:
@@ -669,7 +764,7 @@ def self_test():
 def main():
     if "--self-test" in sys.argv[1:]:
         return self_test()
-    errs = check(azos_tools.ROOT)
+    errs = check(azos_tools.ROOT) + foreign_errors(azos_tools.ROOT) + foreign_errors(azos_tools.ROOT, POSIX_COMPAT, POSIX_USERS)
     for e in errs:
         print("native_lx_free_lint: " + e)
     if errs:

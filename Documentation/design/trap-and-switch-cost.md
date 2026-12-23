@@ -141,7 +141,7 @@ Source: `kernel/src/entry/riscv64/asm/trap_entry.S`,
 
 Reading the clock is a read of a shared page, not a system call.
 
-- The kernel publishes a vDSO page at `VDSO_USER_BASE`
+- The kernel publishes a vDSO page at the base the startup block names
   (`crates/core/mm/src/vdso.rs`). It holds the tick count and milliseconds
   (refreshed by the timer interrupt, so only as fine as the tick), the counter
   frequency `timebase_hz`, a `flags` word and, on x86_64, the conversion from
@@ -160,8 +160,8 @@ Reading the clock is a read of a shared page, not a system call.
   `vdso_rdtime_native` is what libsys tests. On aarch64 `cntvct_el0` never
   traps from EL0, so `vdso_now_ns` reads it without looking at the flag.
   With the flag clear, `uptime`
-  falls back to `DOMAIN_UPTIME` through `uptime_ecall`, which returns the same
-  counter, so a caller cannot tell the paths apart except by cost.
+  falls back to `DOMAIN_UPTIME` through `uptime_ecall`, which reads the same
+  counter in nanoseconds, and converts it back, so a caller cannot tell the paths apart except by cost.
 - Kernel feature `vdso-force-syscall` leaves the flag clear (and, on x86_64,
   publishes no counter scale), so the trap can be forced for comparison.
 - `clock_now` adds the published offsets of the real, TAI and boot clocks,
@@ -207,7 +207,7 @@ served, then accept the next. `SYS_IPC_REPLY_ACCEPT` does both.
   words are `a2..a5`. `a1` is not read: libsys preloads the accept's
   not-written sentinel there, so `FastRequest::delivered` keeps its meaning. The
   reply words therefore sit one register later than in `SYS_IPC_REPLY`.
-  Results are those of `SYS_IPC_ACCEPT`, with `a6` carrying the handle of
+  Results are those of `SYS_IPC_ACCEPT` (`a1` the endpoint's word), with `a6` carrying the handle of
   a capability that moved with the next request.
 - **Reply failure is fail-fast.** The accept writes every output register
   (`SYSCALL_OUT_REGS`), so no register is left to report the reply's outcome

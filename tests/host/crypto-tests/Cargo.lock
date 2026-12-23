@@ -58,6 +58,7 @@ dependencies = [
  "azos_crng",
  "azos_crypto",
  "azos_ecdh",
+ "azos_fuzz_replay",
  "ed25519-dalek",
 ]
 
@@ -68,6 +69,10 @@ dependencies = [
  "azos_crypto",
  "p256",
 ]
+
+[[package]]
+name = "azos_fuzz_replay"
+version = "0.1.0"
 
 [[package]]
 name = "base16ct"

@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Host tests of `pwm_k1.rs`, the SpacemiT K1 PWM (the PXA PWM), over a
 //! register-level model of one controller. Offsets, fields, and arithmetic
-//! come from Linux v7.2.9 `drivers/pwm/pwm-pxa.c`, not from the driver:
+//! come from Linux v7.3.10 `drivers/pwm/pwm-pxa.c`, not from the driver:
 //!
 //! ```text
 //! period_ns = 10^9 * (PRESCALE + 1) * (PV + 1) / PWM_CLK_RATE

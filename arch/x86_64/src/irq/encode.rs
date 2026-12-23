@@ -30,6 +30,35 @@ pub const fn vector_gsi(base: u8, vector: u8) -> Option<u32> {
     }
 }
 
+/// The `n` bits of a run starting at bit `at`; 0 when it does not fit in a word.
+pub const fn run_mask(at: u32, n: u32) -> u64 {
+    if n == 0 || n > 64 || at + n > 64 {
+        0
+    } else if n == 64 {
+        u64::MAX
+    } else {
+        ((1u64 << n) - 1) << at
+    }
+}
+
+/// The lowest bit where `n` consecutive bits of `freed` are set: a run of returned vectors that a block of `n` can take whole.
+pub const fn take_run(freed: u64, n: u32) -> Option<u32> {
+    let mut at = 0;
+    while at + n <= 64 {
+        let mask = run_mask(at, n);
+        if mask != 0 && freed & mask == mask {
+            return Some(at);
+        }
+        at += 1;
+    }
+    None
+}
+
+/// The returned vectors of `freed` a block may take: each bit `settled` holds for. A call of the last handler of any other is still inside.
+pub fn settled_bits(freed: u64, settled: impl Fn(u32) -> bool) -> u64 {
+    (0..64).filter(|&b| freed & (1 << b) != 0 && settled(b)).fold(0, |bits, b| bits | 1 << b)
+}
+
 /// `(first, count)`. Down to none when the IOAPIC lines leave less room.
 pub const fn msi_block(base: u8, gsi_limit: u32, max: u8) -> (u8, u8) {
     let first = base as u32 + gsi_limit;
@@ -243,6 +272,11 @@ pub const fn remap_ok(level: bool, eoi_reg: bool, rid: u32) -> bool {
 /// A live compatibility RTE (vector set) that was routed, as opposed to masked and empty.
 pub const fn rte_routed(low: u32) -> bool {
     low & 0xFF != 0
+}
+
+/// An RTE's low word masked or open. The bit is the same in both formats: under remapping the table entry has none, and stays as it is.
+pub const fn rte_masked(low: u32, masked: bool) -> u32 {
+    if masked { low | RTE_MASKED as u32 } else { low & !(RTE_MASKED as u32) }
 }
 
 /// APIC id of a compatibility RTE's high word.

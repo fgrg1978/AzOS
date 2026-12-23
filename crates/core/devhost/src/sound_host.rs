@@ -47,6 +47,7 @@ struct Hosted {
     end_owed: bool,
     /// Completed periods `done` had no room for (the client is not reading it).
     lost: u32,
+    opened_ns: u64,
 }
 
 struct Host {
@@ -109,6 +110,10 @@ fn indicator_on(tid: u32) {
 
 fn indicator_off(tid: u32) {
     crate::effect::indicate(format_args!("[AUDIO] microphone off: capture stream of tid {} ended", tid));
+}
+
+fn now_ns() -> u64 {
+    azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::TIMER_FREQ)
 }
 
 fn capture_record(verdict: Verdict, subject: u32, rate_hz: u32, reason: u32) {
@@ -207,7 +212,8 @@ fn close_locked(h: &mut Host, d: usize) {
     }
     OWNER[d].store(0, Ordering::Release);
     if d == REC {
-        capture_record(Verdict::Admit, s.subject, s.rate_hz, MIC_ENDED);
+        let held_ns = now_ns().saturating_sub(s.opened_ns);
+        azos_decision::record(Rule::AudioCapture, Verdict::Admit, s.subject, [held_ns, s.rate_hz as u64, MIC_ENDED as u64]);
         indicator_off(s.subject);
     }
 }
@@ -287,7 +293,7 @@ impl Server {
     }
 
     /// The checks that need the device or the caller's objects, then the stream itself. `raw` is `ready`, `done`, `arena`. A capture stream's `Admit` is recorded under the host lock, after the device accepted it and before `start` can run.
-    fn open_stream(&self, params: &Params, geo: snd::Geometry, raw: [u32; 3], d: usize, subject: u32) -> Result<Opened, u32> {
+    fn open_stream(&self, params: &Params, geo: snd::Geometry, raw: [azos_abi::cap::HandleWord; 3], d: usize, subject: u32) -> Result<Opened, u32> {
         let who = self.0;
         let Some(caps) = dev::caps() else { return Err(outcome::NOT_READY) };
         if caps.dirs & params.dir == 0
@@ -340,6 +346,7 @@ impl Server {
             draining: false,
             end_owed: false,
             lost: 0,
+            opened_ns: now_ns(),
         });
         OWNER[d].store(who.tid, Ordering::Release);
         #[cfg(not(feature = "mic-admit-before-open-canary"))]
@@ -425,7 +432,11 @@ impl snd::Sound for Server {
                 Some(requester) => {
                     subject = requester;
                     let held = OWNER[REC].load(Ordering::Acquire) != 0;
-                    capture_reason(mic_effect(requester), crate::effect::indicator_available(), held)
+                    let reason = capture_reason(mic_effect(requester), crate::effect::indicator_available());
+                    if reason == MIC_ADMITTED && held {
+                        return Out::err(outcome::BUSY);
+                    }
+                    reason
                 }
                 None => MIC_NO_REQUEST,
             };
@@ -438,7 +449,7 @@ impl snd::Sound for Server {
         match self.open_stream(&params, geo, [ready.raw(), done.raw(), arena.raw()], d, subject) {
             Ok(o) => Out::ok(o),
             Err(c) => {
-                if d == REC {
+                if d == REC && c != outcome::BUSY {
                     capture_record(Verdict::Refuse, subject, params.rate_hz, MIC_OPEN_FAILED);
                 }
                 Out::err(c)

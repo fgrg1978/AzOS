@@ -32,6 +32,7 @@ pub struct Server<B: Backend, const N: usize> {
     pub backend: B,
     ledger: Ledger<N>,
     period_us: u32,
+    max_dim: u32,
     ctx: [Option<Context>; N],
 }
 
@@ -40,7 +41,7 @@ impl<B: Backend, const N: usize> Server<B, N> {
         if !cfg!(feature = "device-mem-canary") {
             lim.device_mem_bytes = lim.device_mem_bytes.min(backend.memory_bytes());
         }
-        Self { ledger: Ledger::new(B::ID, lim), period_us: lim.period_us, ctx: [const { None }; N], backend }
+        Self { ledger: Ledger::new(B::ID, lim), period_us: lim.period_us, max_dim: lim.max_dim, ctx: [const { None }; N], backend }
     }
 
     /// The arena must be exactly what the context reserved: a client cannot reserve
@@ -90,7 +91,7 @@ impl<B: Backend, const N: usize> Server<B, N> {
                 // context and attach checked the length equals what the context
                 // reserved; no other reference to it lives across this call.
                 let arena = unsafe { core::slice::from_raw_parts_mut(c.at.arena_base as *mut u8, c.at.arena_len) };
-                let done = serve_one(&mut self.backend, &mut c.slice, arena, &slot, &mut now_ns);
+                let done = serve_one(&mut self.backend, &mut c.slice, self.max_dim, arena, &slot, &mut now_ns);
                 let ring = if cfg!(feature = "isolate-canary") { first.unwrap_or(c.at.done) } else { c.at.done };
                 if let RingStep::DoneWake { addr } = ring.try_push(&done.to_slot()) {
                     wake(addr);

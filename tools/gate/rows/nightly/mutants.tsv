@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Every mutant with no gate row, one process for each host suite. `mutate.py --check` refuses such a mutant without this row.
+# key	command	report
+mutants: those without a gate row	nice -n 15 tools/build/build_slot.sh l1 python3 tools/gate/nightly_mutants.py	-

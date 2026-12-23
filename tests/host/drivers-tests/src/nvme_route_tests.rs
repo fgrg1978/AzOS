@@ -176,14 +176,26 @@ fn the_controller_grants_submission_and_completion_queues_separately() {
     assert_eq!(queues_granted(4, 0, 8), 0, "the caller refuses 0");
 }
 
-/// Canary: `!online(qi)` for `online(qi)`.
+/// Canary: `!taken(qi)` for `taken(qi)`.
 #[test]
 fn a_queue_is_served_when_its_cpu_runs_or_nothing_depends_on_that() {
-    let up = |cpu: usize| cpu < 2;
-    assert_eq!(served_queues(4, true, true, up), 0b0011, "queues 2 and 3 have no CPU to take their interrupt");
-    assert_eq!(served_queues(4, true, false, up), 0b1111, "every vector lands on the boot CPU");
-    assert_eq!(served_queues(4, false, true, up), 0b1111, "polled: no queue is better than another");
-    assert_eq!(served_queues(4, true, true, |_| true), 0b1111);
+    let up = |q: usize| q < 2;
+    assert_eq!(served_queues(4, true, up), 0b0011, "queues 2 and 3 have no CPU to take their interrupt");
+    assert_eq!(served_queues(4, false, up), 0b1111, "polled: no queue is better than another");
+    assert_eq!(served_queues(4, true, |_| true), 0b1111);
+}
+
+/// Mutation: leave the admin token out of `armed`, or name a queue without a token.
+#[test]
+fn armed_tokens_are_listed() {
+    let t = QueueTokens::new();
+    assert_eq!(t.io_token(0), u32::MAX);
+    t.arm_admin(9);
+    t.arm_io(0, 10);
+    let mut seen = Vec::new();
+    t.armed(|v| seen.push(v));
+    assert_eq!(seen, [9, 10]);
+    assert_eq!((t.io_token(0), t.io_token(MAXQ)), (10, u32::MAX));
 }
 
 /// Canary: swap the `2` and the `0` returns of `slot_rank`.
@@ -288,4 +300,20 @@ fn late_slot_waits_while_unanswered() {
     assert!(!late.waits(2, &SlotNow { inflight: false, ..live }), "the slot was released");
     assert!(!late.waits(2, &SlotNow { done: true, ..live }), "the device answered meanwhile");
     assert!(!late.waits(2, &SlotNow { reported: true, ..live }), "a reap already reported it");
+}
+
+/// A controller that gave its vectors back answers for none of them, and `u32::MAX` is never a match.
+/// Canary: skip the I/O loop in `QueueTokens::disarm`, or the admin store.
+#[test]
+fn disarmed_tokens_match_nothing() {
+    let t = QueueTokens::new();
+    assert_eq!(t.matches(5), None);
+    t.arm_admin(5);
+    t.arm_io(0, 6);
+    t.arm_io(MAXQ - 1, 7);
+    assert_eq!((t.matches(5), t.matches(6), t.matches(7), t.matches(8)), (Some(false), Some(true), Some(true), None));
+    t.disarm();
+    for token in [5, 6, 7, u32::MAX] {
+        assert_eq!(t.matches(token), None, "token {token}");
+    }
 }

@@ -208,24 +208,6 @@ fn hw(base: usize) -> Window {
     unsafe { Window::new(base) }
 }
 
-/// The MMIO read that saw the controller finish ordered before the CPU's
-/// reads of what it wrote to RAM.
-#[inline(always)]
-fn io_rmb() {
-    #[cfg(target_arch = "riscv64")]
-    // SAFETY: a fence has no operands and no effect beyond ordering.
-    unsafe {
-        core::arch::asm!("fence i, r", options(nostack))
-    }
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: as above.
-    unsafe {
-        core::arch::asm!("dsb ld", options(nostack))
-    }
-    #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64")))]
-    core::sync::atomic::fence(Ordering::SeqCst);
-}
-
 fn now() -> u64 {
     azos_time::now()
 }
@@ -435,6 +417,10 @@ impl azos_dma::PageSource for Pmm {
     fn alloc(&self, len: usize) -> Option<u64> {
         debug_assert_eq!(len, PAGE);
         azos_mm::pmm::alloc_page().ok().map(|p| p.0 as u64)
+    }
+    fn alloc_within(&self, len: usize, top: u64) -> Option<Option<u64>> {
+        debug_assert_eq!(len, PAGE);
+        Some(azos_mm::pmm::alloc_contiguous_below(1, top).ok().map(|p| p.0 as u64))
     }
     fn free(&self, pa: u64, _len: usize) {
         let _ = azos_mm::pmm::free_page(azos_mm::addr::PhysAddr(pa as usize));
@@ -700,7 +686,7 @@ fn xfer_chunk<R: Mmio>(r: &R, idx: usize, turn: &Turn<'_>, write: bool, addr: u3
         }
     };
 
-    io_rmb();
+    azos_dma::order::io_rmb();
     if !write {
         // SAFETY: as above.
         unsafe {

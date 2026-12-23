@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # Tools of this area: role, TAB, entry, TAB, state, TAB, why (tools/lint/tools_layout.py).
 lint	check_livepatch_layout.py	placed	-
+lint	pkgd_recipe_lint.py	placed	-
 image	azpkg.py	placed	-
 image	azpkg_licences.txt	placed	-
 image	ota_delta.py	placed	-

@@ -17,6 +17,7 @@ pub mod keyset;
 pub mod entropy;
 pub mod jitter;
 pub mod rng;
+pub mod seed_policy;
 pub mod seeded_word;
 pub mod hkdf;
 pub mod dice;

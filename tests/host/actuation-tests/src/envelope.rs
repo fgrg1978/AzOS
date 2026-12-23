@@ -160,6 +160,28 @@ fn an_egress_row_holds_a_domain_to_the_classes_its_level_reaches() {
     assert_eq!(records_of(Rule::EnvelopeEgress, base), 4);
 }
 
+/// The link-only row (`slow`) and the private row (`cautious`) refuse a routed multicast group, a
+/// reserved 240/4 address and the unspecified address; `full` reaches them. **Canary:** a
+/// classifier that calls them `Link` turns this red.
+#[test]
+fn link_only_row_refuses_multicast() {
+    let _g = fresh();
+    effect_gate::set_envelope_probe(probe);
+    let ran = AtomicU32::new(0);
+    let to = |tid, dest: [u8; 4]| {
+        let class = classify_v4(dest).expect("classed");
+        run(&egress(tid, class, dest, 5353), &ran)
+    };
+    for dest in [[239, 255, 255, 250], [224, 0, 1, 1], [240, 0, 0, 1], [0, 0, 0, 0]] {
+        assert!(to(SLOW, dest).is_err(), "{dest:?} past the link-only row");
+        assert!(to(CAUTIOUS, dest).is_err(), "{dest:?} past the private row");
+        assert!(to(DEV, dest).is_ok(), "{dest:?} under a full row");
+    }
+    assert!(to(SLOW, [224, 0, 0, 251]).is_ok());
+    assert!(to(SLOW, [255, 255, 255, 255]).is_ok());
+    assert_eq!(ran.load(Ordering::SeqCst), 4 + 2);
+}
+
 #[test]
 fn the_provenance_meet_holds_a_delete_too_and_a_tie_is_the_datas() {
     let _g = fresh();
@@ -455,24 +477,88 @@ mod ladders {
 
     #[test]
     fn egress_ladder() {
-        let classes = [DestClass::Link, DestClass::Private, DestClass::Public];
-        let want: [[bool; 3]; 4] =
-            [[true, true, true], [true, true, false], [true, false, false], [false, false, false]];
+        let classes = [DestClass::Link, DestClass::Private, DestClass::Public, DestClass::Special];
+        let want: [[bool; 4]; 4] = [
+            [true, true, true, true],
+            [true, true, false, false],
+            [true, false, false, false],
+            [false, false, false, false],
+        ];
         for (level, row) in want.iter().enumerate() {
             for (c, &ok) in classes.iter().zip(row) {
                 assert_eq!(c.permitted(level as u8), ok, "level {level} class {c:?}");
             }
         }
         assert!(!DestClass::Link.permitted(200));
+        assert!(!DestClass::Special.permitted(200));
+        for n in 0..8u8 {
+            assert_eq!(DestClass::from_u8(n).map(|c| c as u8).unwrap_or(0), if (1..=4).contains(&n) { n } else { 0 });
+        }
+    }
+
+    /// **No address that can leave the link passes the link-only level:** multicast a router forwards,
+    /// 240/4 and the unspecified address are `Special`, which only `full` reaches.
+    #[test]
+    fn link_only_level_refuses_leaving() {
+        let link_only = 2u8;
+        let never_link_only: [[u8; 4]; 9] = [
+            [224, 0, 1, 1],
+            [224, 1, 0, 0],
+            [232, 1, 2, 3],
+            [239, 255, 255, 250],
+            [240, 0, 0, 1],
+            [247, 1, 2, 3],
+            [254, 255, 255, 255],
+            [255, 255, 255, 254],
+            [0, 0, 0, 0],
+        ];
+        for a in never_link_only {
+            let c = classify_v4(a).expect("classed");
+            assert_eq!(c, DestClass::Special, "{a:?}");
+            assert!(!c.permitted(link_only) && !c.permitted(1) && c.permitted(0), "{a:?}");
+            let mut mapped = [0u8; 16];
+            mapped[10] = 0xff;
+            mapped[11] = 0xff;
+            mapped[12..].copy_from_slice(&a);
+            assert_eq!(classify_v6(mapped), Some(DestClass::Special), "mapped {a:?}");
+        }
+        let on_link: [[u8; 4]; 5] = [[224, 0, 0, 1], [224, 0, 0, 251], [224, 0, 0, 255], [169, 254, 9, 9], [255, 255, 255, 255]];
+        for a in on_link {
+            let c = classify_v4(a).expect("classed");
+            assert_eq!(c, DestClass::Link, "{a:?}");
+            assert!(c.permitted(link_only), "{a:?}");
+        }
+        for scope in 0..16u8 {
+            for flags in 0..16u8 {
+                let mut a = [0u8; 16];
+                a[0] = 0xff;
+                a[1] = flags << 4 | scope;
+                a[15] = 1;
+                let stays = flags < 4 && (scope == 1 || scope == 2);
+                let want = if stays { DestClass::Link } else { DestClass::Special };
+                assert_eq!(classify_v6(a), Some(want), "ff{flags:x}{scope:x}::1");
+                assert_eq!(classify_v6(a).is_some_and(|c| c.permitted(link_only)), stays);
+            }
+        }
+        let mut unspecified = [0u8; 16];
+        assert_eq!(classify_v6(unspecified), Some(DestClass::Special));
+        unspecified[10] = 0xff;
+        unspecified[11] = 0xff;
+        assert_eq!(classify_v6(unspecified), Some(DestClass::Special), "::ffff:0.0.0.0");
+        unspecified[12] = 127;
+        assert_eq!(classify_v6(unspecified), None, "mapped loopback stays on the node");
     }
 
     #[test]
     fn v4_classes() {
         assert_eq!(classify_v4([127, 0, 0, 1]), None);
         assert_eq!(classify_v4([127, 9, 9, 9]), None);
-        assert_eq!(classify_v4([0, 0, 0, 0]), None);
+        assert_eq!(classify_v4([0, 0, 0, 0]), Some(DestClass::Special));
+        assert_eq!(classify_v4([0, 1, 2, 3]), Some(DestClass::Public));
         assert_eq!(classify_v4([169, 254, 1, 1]), Some(DestClass::Link));
         assert_eq!(classify_v4([224, 0, 0, 251]), Some(DestClass::Link));
+        assert_eq!(classify_v4([239, 1, 1, 1]), Some(DestClass::Special));
+        assert_eq!(classify_v4([240, 0, 0, 1]), Some(DestClass::Special));
         assert_eq!(classify_v4([255, 255, 255, 255]), Some(DestClass::Link));
         assert_eq!(classify_v4([10, 0, 2, 2]), Some(DestClass::Private));
         assert_eq!(classify_v4([172, 16, 0, 1]), Some(DestClass::Private));
@@ -487,7 +573,7 @@ mod ladders {
     #[test]
     fn v6_classes() {
         let mut a = [0u8; 16];
-        assert_eq!(classify_v6(a), None);
+        assert_eq!(classify_v6(a), Some(DestClass::Special));
         a[15] = 1;
         assert_eq!(classify_v6(a), None);
         let mut ll = [0u8; 16];
@@ -503,7 +589,10 @@ mod ladders {
         assert_eq!(classify_v6(ula), Some(DestClass::Private));
         let mut mc = [0u8; 16];
         mc[0] = 0xff;
+        mc[1] = 0x02;
         assert_eq!(classify_v6(mc), Some(DestClass::Link));
+        mc[1] = 0x0e;
+        assert_eq!(classify_v6(mc), Some(DestClass::Special), "global scope");
         let mut g = [0u8; 16];
         g[0] = 0x20;
         g[1] = 0x01;

@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The kernel call task's slot: one call in flight, who joins it, and what an abandoned call leaves.
 
+use azos_abi::cap::HandleWord;
 use azos_devif::call_slot::{call_wait_for, carried_deadline_ns, composes, CallWait, park_reason, timed_wait_step, CallSlot, Poll, TimedWait, BUSY};
 use azos_idl::{IdlError, MsgDesc};
 
@@ -152,11 +153,11 @@ fn task_call_carries_client_deadline() {
     assert_ne!(carried_deadline_ns(0, 0, FREQ), 0, "never 0: that means none");
 }
 
-fn answer_with_caps(handles: &[u32]) -> MsgDesc {
+fn answer_with_caps(handles: &[HandleWord]) -> MsgDesc {
     let mut m = req(1);
     m.n_caps = handles.len() as u8;
     for (c, h) in m.caps.iter_mut().zip(handles) {
-        c.handle = *h;
+        c.handle = *h as u64;
     }
     m
 }
@@ -234,7 +235,7 @@ fn stuck_task_still_lets_closes() {
         let mut full = CallSlot::<1, false, true>::new();
         let p = full.post(1, 50, None, &req(1)).unwrap();
         let t = full.take().unwrap();
-        let h: [u32; 8] = core::array::from_fn(|i| round * 8 + i as u32 + 1);
+        let h: [HandleWord; 8] = core::array::from_fn(|i| round as usize * 8 + i + 1);
         full.finish(t.seq, &answer_with_caps(&h), Ok(()));
         assert_eq!(full.leave(p.waiter).as_slice(), &h, "none lost, none left to a queue");
     }

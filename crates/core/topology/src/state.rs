@@ -1,9 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! One slot, set once at boot, immutable after [`init`] returns. The boot CPU writes it before the APs read.
+//!
+//! A boot step that acts on the topology takes an [`Installed`], which only an install makes: it cannot be called earlier.
+//! Code that may be reached from anywhere asks [`get`]; a call before the install answers `None` and is kept
+//! ([`early_read`]), because a step that took that `None` for "the topology says nothing" lost what the topology said.
+//! [`peek`] is for a caller that runs on both sides of the install and has an answer for each.
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::panic::Location;
+use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 
 use crate::types::Topology;
 
@@ -150,9 +156,88 @@ pub fn try_init_with<E>(
     Ok(())
 }
 
+/// The installed topology. Only an install makes one.
+#[derive(Clone, Copy)]
+pub struct Installed(&'static Topology<'static>);
+
+impl core::ops::Deref for Installed {
+    type Target = Topology<'static>;
+
+    fn deref(&self) -> &Topology<'static> {
+        self.0
+    }
+}
+
+/// The installed topology, for the boot steps that take it. `None` until [`init`] or [`init_with`] succeeds.
+pub fn installed() -> Option<Installed> {
+    peek().map(Installed)
+}
+
+/// Longest tail of a source path [`EarlyRead`] keeps.
+const EARLY_FILE_MAX: usize = 48;
+static EARLY_FILE: [AtomicU8; EARLY_FILE_MAX] = [const { AtomicU8::new(0) }; EARLY_FILE_MAX];
+/// The line of the first early read; 0 is none.
+static EARLY_LINE: AtomicU32 = AtomicU32::new(0);
+
+/// The first [`get`] that ran before the install.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EarlyRead {
+    file: [u8; EARLY_FILE_MAX],
+    len: usize,
+    /// Its line.
+    pub line: u32,
+}
+
+impl EarlyRead {
+    /// The end of its source path.
+    pub fn file(&self) -> &str {
+        core::str::from_utf8(&self.file[..self.len]).unwrap_or("?")
+    }
+}
+
+#[cold]
+fn note_early(at: &Location<'_>) {
+    // **Canary** `topology-early-read-canary`: a read before the install says nothing.
+    if cfg!(feature = "topology-early-read-canary") {
+        return;
+    }
+    if EARLY_LINE.compare_exchange(0, at.line(), Ordering::AcqRel, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let path = at.file().as_bytes();
+    let tail = &path[path.len().saturating_sub(EARLY_FILE_MAX)..];
+    for (slot, b) in EARLY_FILE.iter().zip(tail) {
+        slot.store(*b, Ordering::Release);
+    }
+}
+
+/// Who asked [`get`] for the topology before there was one, the first of them. The boot says it once the topology is in.
+pub fn early_read() -> Option<EarlyRead> {
+    let line = EARLY_LINE.load(Ordering::Acquire);
+    if line == 0 {
+        return None;
+    }
+    let mut file = [0u8; EARLY_FILE_MAX];
+    for (b, slot) in file.iter_mut().zip(&EARLY_FILE) {
+        *b = slot.load(Ordering::Acquire);
+    }
+    let len = file.iter().position(|&b| b == 0).unwrap_or(EARLY_FILE_MAX);
+    Some(EarlyRead { file, len, line })
+}
+
 /// Borrow the loaded topology. Returns `None` until [`init`] or
-/// [`init_with`] succeeds.
+/// [`init_with`] succeeds, and keeps who asked ([`early_read`]).
+#[track_caller]
 pub fn get() -> Option<&'static Topology<'static>> {
+    let topology = peek();
+    if topology.is_none() {
+        note_early(Location::caller());
+    }
+    topology
+}
+
+/// [`get`] for a caller that also runs before the install and has its own answer for that.
+pub fn peek() -> Option<&'static Topology<'static>> {
     if SLOT.state.load(Ordering::Acquire) != STATE_READY {
         return None;
     }

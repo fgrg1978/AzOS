@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The crash-log entry's tail and the report's message line: bounded, valid UTF-8, no Display code on the reset path.
+//! The crash-log entry's head and tail and the report's message line: bounded, valid UTF-8, no Display code on the reset path.
 
 #[path = "../../../../crates/core/recovery/src/panicmsg.rs"]
 mod pm;
@@ -8,7 +8,7 @@ mod pm;
 use core::cell::Cell;
 use core::fmt;
 use core::panic::Location;
-use pm::{reset_line, tail, OverflowNote, NO_SLOT, OVERFLOW, WITHHELD};
+use pm::{head, reset_line, tail, OverflowNote, NO_SLOT, OVERFLOW, WITHHELD};
 
 /// Counts its Display calls: a Display that waits on a lock a parked CPU holds would hang the reset path there.
 struct Recorder<'a>(&'a Cell<u32>);
@@ -235,4 +235,71 @@ fn trap_stores_note_report_prints() {
     assert!(OVERFLOW_RS.contains("OVERFLOW.note(ARCH.hart_id(), pc, sp, slot, addr);"));
     assert!(body(PANIC_RS, "panic").contains("OVERFLOW.line(hart, &mut detail)"));
     assert!(!body(&PANIC_RS.replacen("OVERFLOW.line(hart", "OVERFLOW.line(usize::MAX", 1), "panic").contains("OVERFLOW.line(hart"));
+}
+
+fn head_of(room: usize, contained: bool, bad: (usize, Option<u64>)) -> String {
+    let mut buf = vec![0xee; room];
+    let n = head(&mut buf, 7, 2, "init", contained, bad);
+    assert!(n < room, "no room left for the final newline");
+    written(&buf, 0, n).to_string()
+}
+
+#[test]
+fn head_names_time_hart_task() {
+    assert_eq!(head_of(128, false, (0, None)), "[t=7] hart=2 task=init");
+    assert_eq!(head_of(128, true, (0, None)), "[t=7] hart=2 task=init CONTAINED");
+}
+
+#[test]
+fn refused_free_taints_the_head() {
+    assert_eq!(head_of(128, false, (3, Some(0x20_0000))), "[t=7] hart=2 task=init taint=pmm-bad-free:3@0x200000");
+    assert_eq!(head_of(128, true, (1, Some(0x10))), "[t=7] hart=2 task=init CONTAINED taint=pmm-bad-free:1@0x10");
+}
+
+#[test]
+fn withheld_offset_keeps_the_count() {
+    assert_eq!(head_of(128, false, (2, None)), "[t=7] hart=2 task=init taint=pmm-bad-free:2");
+}
+
+#[test]
+fn taint_sits_before_the_location() {
+    let loc = Location::caller();
+    let mut buf = [0u8; 128];
+    let n = head(&mut buf, 7, 2, "init", false, (1, Some(0x10)));
+    let m = tail(&mut buf, n, Some(loc), &format_args!("boom"), false);
+    assert_eq!(written(&buf, 0, n + m), format!("[t=7] hart=2 task=init taint=pmm-bad-free:1@0x10{} boom\n", at(loc)));
+}
+
+#[test]
+fn unfit_taint_is_left_out() {
+    let clean = head_of(128, false, (0, None));
+    assert_eq!(head_of(clean.len() + 1, false, (1, Some(0x10))), clean);
+    assert_eq!(head_of(clean.len() + 1 + " taint=pmm-bad-free:1@0x10".len(), false, (1, Some(0x10))), format!("{clean} taint=pmm-bad-free:1@0x10"));
+}
+
+#[test]
+fn long_name_cut_on_boundary() {
+    let mut buf = [0xee; 24];
+    let n = head(&mut buf, 7, 2, "t\u{e9}t\u{e9}t\u{e9}t\u{e9}t\u{e9}t\u{e9}", false, (1, Some(0x10)));
+    assert!(n < buf.len() && core::str::from_utf8(&buf[..n]).is_ok());
+}
+
+#[test]
+fn entry_and_report_taint() {
+    assert!(body(PANIC_RS, "build_entry").contains("entry_head(buf"));
+    assert!(body(PANIC_RS, "entry_head").contains("contained, refused_frees())"));
+    assert!(body(PANIC_RS, "panic").contains("taint::pmm_bad_free(&mut taint, refused_frees())"));
+    let no_entry = PANIC_RS.replacen("contained, refused_frees())", "contained, (0, None))", 1);
+    assert!(!body(&no_entry, "entry_head").contains("refused_frees()"));
+    let no_report = PANIC_RS.replacen("taint::pmm_bad_free(&mut taint, refused_frees())", "taint::pmm_bad_free(&mut taint, (0, None))", 1);
+    assert!(!body(&no_report, "panic").contains("refused_frees()"));
+}
+
+#[test]
+fn refused_frees_hide_raw_address() {
+    let b = body(PANIC_RS, "refused_frees");
+    assert!(b.contains("pmm::last_bad_free_offset()"));
+    assert!(!b.contains("bad_frees().1") && !b.contains("let (n, last)"));
+    let raw = PANIC_RS.replacen("azos_mm::pmm::last_bad_free_offset()", "Some(azos_mm::pmm::bad_frees().1 as u64)", 1);
+    assert!(body(&raw, "refused_frees").contains("bad_frees().1"));
 }

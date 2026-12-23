@@ -3,26 +3,22 @@
 //! Start a task and hold its `Cap<Domain>`, stop it, wait for it, and narrow what this caller may ask of the kernel.
 
 use azos_abi::call_error::{DomainError, SpawnError, WaitError};
-#[cfg(not(target_arch = "riscv32"))]
-use azos_abi::call_error::StopError;
 use azos_abi::exit_note::ExitNote;
-use azos_abi::cap::{targets::{Domain, Launch}, Cap, CapRef};
-use azos_abi::invoke::{DOMAIN_EXIT_STATS, DOMAIN_PLEDGE, DOMAIN_SELF, DOMAIN_SET_FILTER, DOMAIN_SUBREAPER, DOMAIN_WAIT};
-use azos_abi::syscall_nr::{SUBREAPER_CLEAR, SUBREAPER_GET, SUBREAPER_SET, SYS_SPAWN_EX};
-#[cfg(not(target_arch = "riscv32"))]
-use azos_abi::syscall_nr::SYS_GETPID;
+use azos_abi::cap::{rights::{Has, Read}, targets::{Domain, Launch}, Cap, CapRef};
+use azos_abi::invoke::{DOMAIN_INFO, DOMAIN_PLEDGE, DOMAIN_SELF, DOMAIN_SET_FILTER, DOMAIN_TRIM, DOMAIN_WAIT};
+use azos_abi::syscall_nr::SYS_SPAWN_EX;
 use azos_abi::ushell::SpawnReq;
-#[cfg(not(target_arch = "riscv32"))]
-use azos_abi::{
-    syscall_nr::SYS_STOP,
-    ushell::{StopReason, KILL_FORCE, KILL_REQUEST, KILL_SUBTREE, SPAWN_F_DOMAIN_CAP, SPAWN_REQ_VERSION},
-};
-
 use super::{invoke, syscall3};
-#[cfg(not(target_arch = "riscv32"))]
-use super::has_nul;
-#[cfg(not(target_arch = "riscv32"))]
-use super::{syscall0, syscall5};
+
+word64! {
+use azos_abi::call_error::StopError;
+use azos_abi::invoke::{DOMAIN_LABEL, DOMAIN_TASKINFO};
+use azos_abi::syscall_nr::SYS_STOP;
+use azos_abi::ushell::{StopReason, KILL_FORCE, KILL_REQUEST, KILL_SUBTREE, SPAWN_F_DOMAIN_CAP, SPAWN_REQ_VERSION};
+
+use super::caps::Names;
+use super::{has_nul, syscall5};
+}
 
 /// The kernel's name for a task. It confers nothing: stop and wait take the `Cap<Domain>`, and no call takes an id.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -40,16 +36,26 @@ impl TaskId {
     }
 }
 
-/// This process's task id, from any of its threads. A pledge without the domain family refuses it.
-#[cfg(not(target_arch = "riscv32"))]
-#[inline(always)]
-pub fn self_id() -> Result<TaskId, DomainError> {
-    let r = unsafe { syscall0(SYS_GETPID) };
-    if r > 0 {
-        Ok(TaskId(r as u32))
-    } else {
-        Err(domain_error(r))
+word64! {
+/// The calling thread's task id, the subject its decision records are written under. It is no process id, and names nothing to
+/// the kernel; [`self_label`] is the number that names the process in a log.
+pub fn task_id() -> Result<TaskId, DomainError> {
+    task_info_id(0)
+}
+
+/// [`task_id`], and a kernel built with `PMM_COUNTERS` prints its allocator counters to its console beside it.
+pub fn task_id_with_pmm_snapshot() -> Result<TaskId, DomainError> {
+    task_info_id(azos_abi::syscall_nr::TASKINFO_PMM_SNAPSHOT)
+}
+
+fn task_info_id(flags: u64) -> Result<TaskId, DomainError> {
+    let mut facts = [0u8; azos_abi::syscall_nr::TASKINFO_BYTES];
+    let (r, _) = invoke(DOMAIN_SELF.to_word(), DOMAIN_TASKINFO, [facts.as_mut_ptr() as u64, facts.len() as u64, flags, 0]);
+    if r < 0 {
+        return Err(domain_error(r));
     }
+    Ok(TaskId(u32::from_le_bytes([facts[0], facts[1], facts[2], facts[3]])))
+}
 }
 
 #[must_use = "dropping it closes the handle to the task's Domain"]
@@ -73,14 +79,22 @@ pub fn launch_for(path: &[u8]) -> Result<CapRef<'static, Launch>, SpawnError> {
     }
 }
 
-/// Start NUL-terminated `path` under `launch`. `req` is arguments, environment, directory and the move list (`None`: none). Always requests the child Domain handle (`SPAWN_F_DOMAIN_CAP`, and the kernel writes `domain_cap`).
+/// Start NUL-terminated `path` under `launch`. `req` is arguments and the move list (`None`: none): what it moves is gone, or closed when the spawn fails after the move. Always requests the child Domain handle (`SPAWN_F_DOMAIN_CAP`, and the kernel writes `domain_cap`).
 /// On riscv32 the grant names the row: `path` is not passed, `req` goes as given, and `task` is `None`.
 #[inline(always)]
-pub fn spawn(launch: CapRef<'_, Launch>, path: &[u8], req: Option<&mut SpawnReq>) -> Result<Spawned, SpawnError> {
+pub fn spawn(launch: CapRef<'_, Launch>, path: &[u8], req: Option<&mut [u8]>) -> Result<Spawned, SpawnError> {
     #[cfg(target_arch = "riscv32")]
     {
         let _ = path;
-        let block = req.map_or(0, |r| r as *mut SpawnReq as u64);
+        let block = match req {
+            Some(r) => {
+                if !SpawnReq::from_bytes(r).is_some_and(|h| h.version.size as usize == r.len()) {
+                    return Err(SpawnError::Invalid);
+                }
+                r.as_mut_ptr() as u64
+            }
+            None => 0,
+        };
         let r = unsafe { syscall3(SYS_SPAWN_EX, launch.raw() as u64, block, 0) };
         if r <= 0 {
             return Err(spawn_error(r));
@@ -91,32 +105,59 @@ pub fn spawn(launch: CapRef<'_, Launch>, path: &[u8], req: Option<&mut SpawnReq>
     spawn_with_domain(launch, path, req)
 }
 
-#[cfg(not(target_arch = "riscv32"))]
+word64! {
+/// [`spawn`] of a child this process keeps no handle on: `req` goes as it is, and nobody can stop the child or wait for it by name.
 #[inline(always)]
-fn spawn_with_domain(launch: CapRef<'_, Launch>, path: &[u8], req: Option<&mut SpawnReq>) -> Result<Spawned, SpawnError> {
+pub fn spawn_unheld(launch: CapRef<'_, Launch>, path: &[u8], req: Option<&mut [u8]>) -> Result<TaskId, SpawnError> {
+    if !has_nul(path) || req.as_ref().is_some_and(|r| !SpawnReq::from_bytes(r).is_some_and(|h| h.version.size as usize == r.len())) {
+        return Err(SpawnError::Invalid);
+    }
+    let start = |block: u64| unsafe { syscall3(SYS_SPAWN_EX, launch.raw() as u64, block, path.as_ptr() as u64) };
+    let r = match req {
+        Some(req) => start_lending(req, start),
+        None => start(0),
+    };
+    if r > 0 { Ok(TaskId(r as u32)) } else { Err(spawn_error(r)) }
+}
+
+/// `start` the child of the encoded request `req`; a failure closes what came back of its move list.
+#[inline(always)]
+fn start_lending(req: &mut [u8], start: impl FnOnce(u64) -> isize) -> isize {
+    let sent = super::spawn::lent(req);
+    let r = start(req.as_mut_ptr() as u64);
+    if r <= 0 {
+        super::spawn::close_returned(req, &sent);
+    }
+    r
+}
+
+#[inline(always)]
+fn spawn_with_domain(launch: CapRef<'_, Launch>, path: &[u8], req: Option<&mut [u8]>) -> Result<Spawned, SpawnError> {
     if !has_nul(path) {
         return Err(SpawnError::Invalid);
     }
-    let mut own = SpawnReq { version: SPAWN_REQ_VERSION, ..SpawnReq::default() };
+    let mut own = SpawnReq { version: SPAWN_REQ_VERSION, ..SpawnReq::default() }.to_bytes();
     let req = match req {
         Some(r) => r,
         None => &mut own,
     };
-    req.flags |= SPAWN_F_DOMAIN_CAP;
-    req.domain_cap = 0;
-    let r = unsafe { syscall3(SYS_SPAWN_EX, launch.raw() as u64, req as *mut SpawnReq as u64, path.as_ptr() as u64) };
+    let mut prefix = SpawnReq::from_bytes(req).ok_or(SpawnError::Invalid)?;
+    if prefix.version.size as usize != req.len() { return Err(SpawnError::Invalid); }
+    prefix.flags |= SPAWN_F_DOMAIN_CAP;
+    prefix.domain_cap = 0;
+    req[..azos_abi::ushell::SPAWN_REQ_SIZE].copy_from_slice(&prefix.to_bytes());
+    let r = start_lending(req, |block| unsafe { syscall3(SYS_SPAWN_EX, launch.raw() as u64, block, path.as_ptr() as u64) });
     if r <= 0 {
         return Err(spawn_error(r));
     }
     #[cfg(not(feature = "spawned-task-is-tid-canary"))]
-    let task = Cap::from_raw(req.domain_cap);
+    let task = super::spawn::domain_cap(req).and_then(Cap::from_raw);
     #[cfg(feature = "spawned-task-is-tid-canary")]
-    let task = Some(unsafe { Cap::from_raw_unchecked(r as u32) });
+    let task = Some(unsafe { Cap::from_raw_unchecked(r as azos_abi::cap::HandleWord) });
     Ok(Spawned { task, id: r as u32 })
 }
 
 /// How [`stop`] ends a Domain, and why. riscv32 has no Domain handles. Its component manager stops a task by the topology.
-#[cfg(not(target_arch = "riscv32"))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Stop {
     how: u64,
@@ -124,7 +165,6 @@ pub struct Stop {
     flags: u64,
 }
 
-#[cfg(not(target_arch = "riscv32"))]
 impl Stop {
     /// Ask the tasks to stop. Interruptible waits end with `Interrupted`.
     #[inline(always)]
@@ -138,6 +178,12 @@ impl Stop {
         Self { how: KILL_FORCE, reason, flags: 0 }
     }
 
+    /// [`force`](Self::force) or [`request`](Self::request).
+    #[inline(always)]
+    pub const fn new(forced: bool, reason: StopReason) -> Self {
+        if forced { Self::force(reason) } else { Self::request(reason) }
+    }
+
     /// The Domain and every Domain beneath it.
     #[inline(always)]
     pub const fn subtree(self) -> Self {
@@ -146,21 +192,32 @@ impl Stop {
 }
 
 /// Stop the Domain `task` names (`WRITE`). Returns how many tasks were told. The kernel records `how`.
-#[cfg(not(target_arch = "riscv32"))]
 #[inline(always)]
-pub fn stop(task: &Cap<Domain>, how: Stop) -> Result<u32, StopError> {
-    let r = unsafe { syscall5(SYS_STOP, task.raw() as u64, how.how, u64::from(how.reason.word()), how.flags, 0) };
+pub fn stop(task: impl Names<Domain>, how: Stop) -> Result<u32, StopError> {
+    let r = unsafe { syscall5(SYS_STOP, task.name() as u64, how.how, u64::from(how.reason.word()), how.flags, 0) };
     if r > 0 {
         Ok(r as u32)
     } else {
         Err(stop_error(r))
     }
 }
+}
+
+/// Ask the Domain `task` names (`WRITE`) to give `pages` back and keep running, and tell it it has `wait_ms` milliseconds (1 to `TRIM_WAIT_MS_MAX`). The Domain gets a `PORT_EVENT_TRIM` on the port it bound for its own pressure and sends no reply: its next pressure event shows what it released. `NotFound` when it has no such port, `Again` when that port's queue was full.
+#[inline(always)]
+pub fn trim(task: CapRef<'_, Domain>, pages: u32, wait_ms: u32) -> Result<(), DomainError> {
+    let r = invoke(task.raw(), DOMAIN_TRIM, [u64::from(pages), u64::from(wait_ms), 0, 0]).0;
+    if r >= 0 {
+        Ok(())
+    } else {
+        Err(domain_error(r))
+    }
+}
 
 /// Reap the child `task` names (`READ`). `timeout_ns` of 0 does not block. `WAIT_FOREVER` has no limit. `Pending` if it has not ended. `NotHeld` if it is not this caller's unreaped child.
 /// The handle stays open. A note this ABI does not name is `ExitNote::Other`, and the word is kept.
 #[inline(always)]
-pub fn wait(task: CapRef<'_, Domain>, timeout_ns: u64) -> Result<ExitNote, WaitError> {
+pub fn wait(task: CapRef<'_, Domain, impl Has<Read>>, timeout_ns: u64) -> Result<ExitNote, WaitError> {
     let (r, rep) = invoke(task.raw(), DOMAIN_WAIT, [timeout_ns, 0, 0, 0]);
     if r <= 0 {
         return Err(wait_error(r));
@@ -168,45 +225,66 @@ pub fn wait(task: CapRef<'_, Domain>, timeout_ns: u64) -> Result<ExitNote, WaitE
     Ok(ExitNote::from_code(rep[0] as u32 as i32))
 }
 
-/// Reap the first child to end, timeout as [`wait`], including an orphan adopted as subreaper. `Pending` if none ended, and also when `timeout_ns` is 0 and there is no child.
+word64! {
+/// The number that names a child's Domain in a log or a file name (`READ`), alive or ended, for as long as `task` is held.
+/// No other Domain gets it before a reboot, and no call takes it.
+#[inline(always)]
+pub fn label(task: CapRef<'_, Domain, impl Has<Read>>) -> Result<u64, DomainError> {
+    label_of(task.raw())
+}
+
+/// [`label`] of the caller's own process, the same from any of its threads.
+#[inline(always)]
+pub fn self_label() -> Result<u64, DomainError> {
+    label_of(DOMAIN_SELF.to_word())
+}
+
+#[inline(always)]
+fn label_of(task: azos_abi::cap::HandleWord) -> Result<u64, DomainError> {
+    let (r, rep) = invoke(task, DOMAIN_LABEL, [0; 4]);
+    if r < 0 {
+        return Err(domain_error(r));
+    }
+    Ok(rep[0])
+}
+}
+
+/// Reap the first child to end, timeout as [`wait`]. `Pending` if none ended, and also when `timeout_ns` is 0 and there is no child.
 /// `NotHeld` when the wait would sleep and no child could end.
 #[inline(always)]
 pub fn reap_any(timeout_ns: u64) -> Result<(TaskId, ExitNote), WaitError> {
-    let (r, rep) = invoke(DOMAIN_SELF.as_raw(), DOMAIN_WAIT, [timeout_ns, 0, 0, 0]);
+    let (r, rep) = invoke(DOMAIN_SELF.to_word(), DOMAIN_WAIT, [timeout_ns, 0, 0, 0]);
     if r <= 0 {
         return Err(wait_error(r));
     }
     Ok((TaskId(r as u32), ExitNote::from_code(rep[0] as u32 as i32)))
 }
 
-/// Whether this task adopts orphaned descendants. [`subreaper`] sets, clears or reads the mark.
+/// This Domain's own numbers ([`own`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Subreaper {
-    Get,
-    Set,
-    Clear,
+pub struct Own {
+    /// Its live tasks.
+    pub members: u32,
+    /// Pages charged to it, of the running kernel's size.
+    pub pages_used: u32,
+    /// The most it may be charged, or `None`. A Domain above it may refuse earlier.
+    pub page_limit: Option<u32>,
 }
 
-/// The mark after `op`. A marked task is where orphaned descendants go, so [`reap_any`] can reach them.
-#[inline(always)]
-pub fn subreaper(op: Subreaper) -> Result<bool, DomainError> {
-    let w = match op {
-        Subreaper::Get => SUBREAPER_GET,
-        Subreaper::Set => SUBREAPER_SET,
-        Subreaper::Clear => SUBREAPER_CLEAR,
-    };
-    let r = invoke(DOMAIN_SELF.as_raw(), DOMAIN_SUBREAPER, [w, 0, 0, 0]).0;
-    if r >= 0 {
-        Ok(r != 0)
-    } else {
-        Err(domain_error(r))
+/// How much memory this Domain uses and may use. The machine's free memory is in the introspection region.
+pub fn own() -> Result<Own, DomainError> {
+    let (r, w) = invoke(DOMAIN_SELF.to_word(), DOMAIN_INFO, [0; 4]);
+    if r < 0 {
+        return Err(domain_error(r));
     }
+    let limit = (w[1] >> 32) as u32;
+    Ok(Own { members: w[0] as u32, pages_used: w[1] as u32, page_limit: (limit != 0).then_some(limit) })
 }
 
 /// Narrow what this Domain may ask to `mask` (pledge case and class bits), one way. Returns the mask now in force. Domains created later start narrowed.
 #[inline(always)]
 pub fn pledge(mask: u32) -> Result<u32, DomainError> {
-    let r = invoke(DOMAIN_SELF.as_raw(), DOMAIN_PLEDGE, [mask as u64, 0, 0, 0]).0;
+    let r = invoke(DOMAIN_SELF.to_word(), DOMAIN_PLEDGE, [mask as u64, 0, 0, 0]).0;
     if r >= 0 {
         Ok(r as u32)
     } else {
@@ -217,20 +295,9 @@ pub fn pledge(mask: u32) -> Result<u32, DomainError> {
 /// Put this Domain under the syscall filter `profile`, one way.
 #[inline(always)]
 pub fn filter(profile: u64) -> Result<(), DomainError> {
-    let r = invoke(DOMAIN_SELF.as_raw(), DOMAIN_SET_FILTER, [profile, 0, 0, 0]).0;
+    let r = invoke(DOMAIN_SELF.to_word(), DOMAIN_SET_FILTER, [profile, 0, 0, 0]).0;
     if r >= 0 {
         Ok(())
-    } else {
-        Err(domain_error(r))
-    }
-}
-
-/// One exit-path counter since boot, over every task (`EXIT_STAT_*`).
-#[inline(always)]
-pub fn exit_stat(which: u64) -> Result<u64, DomainError> {
-    let r = invoke(DOMAIN_SELF.as_raw(), DOMAIN_EXIT_STATS, [which, 0, 0, 0]).0;
-    if r >= 0 {
-        Ok(r as u64)
     } else {
         Err(domain_error(r))
     }
@@ -242,11 +309,12 @@ fn spawn_error(w: isize) -> SpawnError {
     SpawnError::from_word(w)
 }
 
-#[cfg(not(target_arch = "riscv32"))]
+word64! {
 #[cold]
 #[inline(never)]
 fn stop_error(w: isize) -> StopError {
     StopError::from_word(w)
+}
 }
 
 #[cold]

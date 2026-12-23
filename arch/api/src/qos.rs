@@ -208,7 +208,8 @@ pub static PLAN: Plan = Plan::new();
 pub mod mech {
     /// The L1 data cache was flushed (x86_64 `IA32_FLUSH_CMD`).
     pub const L1D: u8 = 1 << 0;
-    /// x86_64 executed IBPB or aarch64 completed the FEAT_SPECRES RCTX sequence.
+    /// x86_64 executed IBPB; aarch64 completed the FEAT_SPECRES RCTX sequence or, on the predictor barrier,
+    /// moved the hart to the Domain's own `SCXTNUM_EL0`.
     pub const BRANCH: u8 = 1 << 1;
     /// The two Domains run in distinct isolated cache partitions.
     pub const LLC: u8 = 1 << 2;

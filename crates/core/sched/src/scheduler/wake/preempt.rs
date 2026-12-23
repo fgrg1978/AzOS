@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! A wake preempts a worse class, a higher RT priority, or an earlier deadline.
 //! An unread deadline preempts too. That number lives on the owner hart, so the target is the one that compares it.
-//! Fair does not preempt on this path. EEVDF runs on that hart's tick.
+//! Fair against fair is the one rule of the tick (`eevdf_core::fair_wake_preempts`), asked by the waking hart for the candidate: `fair_wins`.
 //! The waking hart sets `need_resched` and does not doorbell itself. Another hart was already rung.
 //! An IPC hand-off that then blocks must not leave `need_resched` set, or the woken task takes a spurious `Preempted`.
 
@@ -15,6 +15,8 @@ pub struct Running {
     pub prio: u32,
     /// `None` if the caller is not the owner hart and could not read the deadline.
     pub deadline: Option<u64>,
+    /// Candidate only, and only against a running fair task: the fair rule says it takes the CPU now.
+    pub fair_wins: bool,
 }
 
 #[inline]
@@ -31,7 +33,8 @@ pub fn must_preempt(cur: Option<Running>, cand: Running) -> bool {
             (Some(dn), Some(dc)) => edf_before(dl_rank(true, 0), dn, dl_rank(true, 0), dc),
             _ => true,
         },
-        Class::Stop | Class::Fair | Class::Idle => false,
+        Class::Fair => cand.fair_wins,
+        Class::Stop | Class::Idle => false,
     }
 }
 

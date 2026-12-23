@@ -7,7 +7,7 @@ use azos_devif::{keys::{COOKIE_BYTES, NAME_WORDS, PROOF_BYTES, SIGN_MSG_MAX}, ou
 use azos_sched::domain::Key;
 use azos_sync::SpinLock;
 
-use crate::keys::{bytes_of, name_row, LoginRows, LOGIN_NAME_MAX};
+use crate::keys::{bytes_of, name_account, LoginRows, LOGIN_NAME_MAX};
 
 const SSH_SERVICE: &[u8] = b"ssh-connection";
 const SSH_METHOD: &[u8] = b"publickey";
@@ -101,7 +101,7 @@ pub(crate) fn open_session(tid: u32, dom: Key, owner: u32) -> bool {
 /// A fresh cookie for `tid`'s next server KEXINIT: `NOT_READY` while the pool is unseeded, `BUSY` when every slot is in use.
 pub(crate) fn issue_cookie(tid: u32) -> Result<[u8; COOKIE_BYTES], u32> {
     let mut c = [0u8; COOKIE_BYTES];
-    let fresh = crate::entropy::fill_kernel(&mut c);
+    let fresh = crate::entropy::fill_for(azos_crypto::seed_policy::Use::Transport, tid, &mut c);
     let mut p = PROOFS.lock();
     p.end_exchange(tid);
     if !fresh {
@@ -192,7 +192,7 @@ pub(crate) fn prove_in(
     proof: &[u8; PROOF_BYTES],
 ) -> Out<()> {
     discard_proof(tid);
-    let Some(owner) = name_row(rows, user) else { return Out::err(outcome::BAD_ARGUMENT) };
+    let Some(account) = name_account(rows, user) else { return Out::err(outcome::BAD_ARGUMENT) };
     let (key, rest) = proof.split_at(32);
     let (sid, sig) = rest.split_at(32);
     let key: &[u8; 32] = key.try_into().unwrap_or(&[0; 32]);
@@ -200,7 +200,7 @@ pub(crate) fn prove_in(
     let sig: &[u8; 64] = sig.try_into().unwrap_or(&[0; 64]);
     let name: [u8; LOGIN_NAME_MAX] = bytes_of(user);
     let len = name.iter().position(|&b| b == 0).unwrap_or(LOGIN_NAME_MAX);
-    let row = rows.and_then(|r| r.get((owner as usize).wrapping_sub(1)));
+    let row = rows.zip(account).and_then(|(r, a)| r.get(a.at));
     let listed = row.is_some_and(|l| l.keys().iter().fold(false, |a, k| a | ct_eq(k, key)));
     let mut msg = [0u8; AUTH_MSG_MAX];
     let n = userauth_message(sid, &name[..len], key, &mut msg);
@@ -210,7 +210,7 @@ pub(crate) fn prove_in(
     let witnessed = cfg!(feature = "kex-witness-skip-canary") || slot.as_ref().is_some_and(|s| s.witnessed == Some(*sid));
     let Some(slot) = slot.filter(|_| listed && verified && witnessed) else { return Out::err(outcome::DENIED) };
     slot.witnessed = None;
-    slot.proved = Some(owner);
+    slot.proved = account.map(|a| a.id);
     Out::ok(())
 }
 

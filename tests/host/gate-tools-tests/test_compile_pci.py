@@ -21,14 +21,18 @@ class CompilePciTests(unittest.TestCase):
             "aarch64": {"iommu-smmuv3"},
             "x86_64": {"iommu-vtd", "iommu-amdvi"},
         }
-        with tempfile.TemporaryDirectory() as work:
+        with tempfile.TemporaryDirectory() as out_root:
+            # What the kernel check embeds (the Linux vDSO, the image tables) is already built here.
+            for so in ("table.rs", "linux-vdso-riscv64.so", "aarch64/linux-vdso-aarch64.so", "x86_64/linux-vdso-x86_64.so"):
+                Path(out_root, "build", so).parent.mkdir(parents=True, exist_ok=True)
+                Path(out_root, "build", so).touch()
             for isa, expected in backends.items():
                 with self.subTest(isa=isa):
                     self.assertIn((isa, "pci-selftests"), cells)
                     run = subprocess.run(
                         ["make", "-s", "-f", "mk/vars.mk", "-f", "mk/lints.mk", "check",
                          f"ARCH={isa}", "CHECK_PRESET=pci-selftests", "CHECK_PROFILE=validate",
-                         f"CHECK_TABLE_{isa}=", f"AZOS_OUT={work}", f"PYTHON={sys.executable}",
+                         f"CHECK_TABLE_{isa}={out_root}/build/table.rs", f"CHECK_THIRD_{isa}={out_root}/build/table.rs", f"AZOS_OUT={out_root}", f"PYTHON={sys.executable}",
                          "CARGO=echo"],
                         cwd=ROOT, capture_output=True, text=True, check=True,
                     )

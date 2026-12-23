@@ -38,7 +38,8 @@ pub fn matmul_f32_scalar(
     }
 }
 
-pub const MATMUL_MAX_K: usize = 64;
+#[cfg(feature = "rvv")]
+const MATMUL_K_CHUNK: usize = 64;
 
 /// `.option arch, +v,+f,+d` is local: this target has neither F nor V.
 /// `vse32.v` stores the result: the ABI has no `freg`. `vfredusum.vs` with vd = vs1 is legal (RVV 1.0 §5.1.1).
@@ -101,12 +102,17 @@ pub fn matmul_f32_rvv(
     let Some(on) = VectorFpAccess::enable() else {
         return matmul_f32_scalar(c, a, b, m, k, n);
     };
-    let kk = k.min(MATMUL_MAX_K);
-    let mut b_col = [0.0f32; MATMUL_MAX_K];
+    let mut b_col = [0.0f32; MATMUL_K_CHUNK];
     for i in 0..m {
+        let row = &a[i*k..(i+1)*k];
         for j in 0..n {
-            for l in 0..kk { b_col[l] = b[l*n+j]; }
-            c[i*n+j] = dot(&on, &a[i*k..(i+1)*k], &b_col[..kk]);
+            let mut acc = 0.0f32;
+            for (chunk, part) in row.chunks(MATMUL_K_CHUNK).enumerate() {
+                let col = &mut b_col[..part.len()];
+                for (l, x) in col.iter_mut().enumerate() { *x = b[(chunk * MATMUL_K_CHUNK + l) * n + j]; }
+                acc += dot(&on, part, col);
+            }
+            c[i*n+j] = acc;
         }
     }
 }

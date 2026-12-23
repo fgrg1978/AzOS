@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
 use azos_crypto::dice::{chain_replay, Cdi, ChainRole, MeasureEvent};
+use azos_crypto::measure::{DmaCounts, STAGE_DMA};
 use azos_crypto::measure_log::Log;
 
 const SEED: [u8; 32] = [0x11; 32];
@@ -72,6 +73,44 @@ fn measurement_changes_chain() {
     assert_ne!(a.digest(), b.digest());
 }
 
+fn dma_boot(word: u8, counts: DmaCounts) -> Log<4> {
+    let mut log = booted(&BOOT_ORDER[..1]);
+    let dma = counts.measurement(word & 1 != 0, word & 2 != 0, word & 4 != 0);
+    assert_eq!((dma.stage, dma.how), (STAGE_DMA, u64::from(word)));
+    assert!(log.push(dma));
+    for stage in &BOOT_ORDER[1..] {
+        assert!(log.push(event(*stage)));
+    }
+    log.seal();
+    log
+}
+
+#[test]
+fn dma_posture_changes_cdi() {
+    let old = booted::<4>(&BOOT_ORDER).cdi(&SEED).unwrap();
+    let mut seen: Vec<Cdi> = Vec::new();
+    for word in 0..8 {
+        let log = dma_boot(word, DmaCounts::default());
+        let cdi = log.cdi(&SEED).unwrap();
+        assert!(cdi.as_bytes() != old.as_bytes(), "DMA stage omitted");
+        assert!(seen.iter().all(|other| other.as_bytes() != cdi.as_bytes()), "posture bit lost");
+        assert_eq!(log.events()[1].digest, azos_crypto::sha256::sha256(&[word]));
+        seen.push(cdi);
+    }
+}
+
+#[test]
+fn counts_preserve_sealing() {
+    let counts = DmaCounts { blocked: 2, passed: 3, without_iommu: 5, incomplete: false };
+    assert_eq!(counts.record(), [0x100, (3 << 32) | 2, 5]);
+    let a = dma_boot(1, counts);
+    let b = dma_boot(1, DmaCounts::default());
+    assert_eq!(a.events().len(), 4);
+    let (a, b) = (a.cdi(&SEED).unwrap(), b.cdi(&SEED).unwrap());
+    assert!(a.as_bytes() == b.as_bytes(), "inventory changed the sealing CDI");
+    assert!(a.key_for(ChainRole::Sealing, &IMAGE).unwrap() == b.key_for(ChainRole::Sealing, &IMAGE).unwrap());
+}
+
 #[test]
 fn full_log_stays_complete() {
     let log = booted::<3>(&BOOT_ORDER);
@@ -115,6 +154,7 @@ fn call_sites_feed_the_log() {
     const TOPOLOGY: &str = include_str!("../../../../kernel/src/boot/topology.rs");
     const KEYS: &str = include_str!("../../../../kernel/src/boot/keys.rs");
     const MEASURE: &str = include_str!("../../../../kernel/src/boot/measure.rs");
+    assert!(MEASURE.contains("azos_decision::record(Rule::MeasuredBoot, verdict, event.how as u32, counts.record())"));
     assert_eq!(ENTROPY.matches("measure::kernel()").count(), 1);
     assert_eq!(CONFIG.matches("measure::config(").count(), 1);
     assert_eq!(TOPOLOGY.matches("measure::topology(").count(), 2, "built-in and signed paths");
@@ -131,7 +171,7 @@ fn call_sites_feed_the_log() {
 #[test]
 fn chain_finishes_after_stages() {
     const SCHED_INIT: &str = include_str!("../../../../kernel/src/boot/sched_init.rs");
-    let topology = SCHED_INIT.find("    install_topology(num_cpus);").expect("topology installed here");
+    let topology = SCHED_INIT.find("    let installed = install_topology(num_cpus);").expect("topology installed here");
     let keys = SCHED_INIT.find("boot::keys::install_keystore_roots()").expect("keys installed here");
     assert!(topology < keys);
 }

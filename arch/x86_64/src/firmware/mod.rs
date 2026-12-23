@@ -3,6 +3,8 @@
 
 pub mod acpi;
 pub mod bootinfo;
+pub mod efi;
+pub mod ir_policy;
 pub mod suspend;
 pub mod power;
 pub use suspend::SystemSuspendMissing;

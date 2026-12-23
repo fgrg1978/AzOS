@@ -106,6 +106,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_dtb"
+version = "0.1.0"
+dependencies = [
+ "azos_limits_core",
+]
+
+[[package]]
+name = "azos_energy"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+ "azos_dtb",
+]
+
+[[package]]
 name = "azos_fuzz_replay"
 version = "0.1.0"
 
@@ -255,6 +270,8 @@ dependencies = [
  "azos_abi",
  "azos_crypto",
  "azos_decision",
+ "azos_devif",
+ "azos_energy",
  "azos_hwbus_match",
  "azos_limits_sys",
  "azos_rings",

@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Every TLA+ spec of formal/tla with its negatives. The gate's rows skip without a checker; here a missing checker is red.
+# key	command	report
+formal: TLA+ specs and their negatives	nice -n 15 bash tools/gate/tlc_models.sh --require --all	-

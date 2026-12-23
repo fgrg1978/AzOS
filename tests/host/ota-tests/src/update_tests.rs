@@ -164,8 +164,8 @@ impl Source for Bytes {
 struct Mem {
     files: BTreeMap<Vec<u8>, Vec<u8>>,
     dirs: BTreeSet<Vec<u8>>,
-    open: BTreeMap<u32, (Vec<u8>, Vec<u8>, bool)>,
-    next: u32,
+    open: BTreeMap<FileHandle, (Vec<u8>, Vec<u8>, bool)>,
+    next: FileHandle,
     ops: usize,
     crash_at: Option<usize>,
     dead: bool,
@@ -173,6 +173,8 @@ struct Mem {
     corrupt: Option<Vec<u8>>,
     /// The steps the requester's Domain is held from (`Store::may_apply`).
     held: Vec<Apply>,
+    /// The entry of any directory from which its listing fails.
+    unlisted_from: Option<usize>,
     /// Every question `may_apply` was asked, in order.
     asked: Vec<(Apply, u8)>,
 }
@@ -212,7 +214,7 @@ impl Store for Mem {
         !self.held.contains(&step)
     }
 
-    fn open_read(&mut self, path: &[u8]) -> Result<u32, IoErr> {
+    fn open_read(&mut self, path: &[u8]) -> Result<FileHandle, IoErr> {
         if self.dead {
             return Err(IoErr::Io);
         }
@@ -225,7 +227,7 @@ impl Store for Mem {
         Ok(self.next)
     }
 
-    fn read(&mut self, h: u32, buf: &mut [u8]) -> Result<usize, IoErr> {
+    fn read(&mut self, h: FileHandle, buf: &mut [u8]) -> Result<usize, IoErr> {
         if self.dead {
             return Err(IoErr::Io);
         }
@@ -238,7 +240,7 @@ impl Store for Mem {
         Ok(n)
     }
 
-    fn open_write(&mut self, path: &[u8]) -> Result<u32, IoErr> {
+    fn open_write(&mut self, path: &[u8]) -> Result<FileHandle, IoErr> {
         self.mutate()?;
         self.files.insert(path.to_vec(), Vec::new());
         self.next += 1;
@@ -246,13 +248,13 @@ impl Store for Mem {
         Ok(self.next)
     }
 
-    fn write(&mut self, h: u32, data: &[u8]) -> Result<(), IoErr> {
+    fn write(&mut self, h: FileHandle, data: &[u8]) -> Result<(), IoErr> {
         self.mutate()?;
         self.open.get_mut(&h).ok_or(IoErr::Io)?.1.extend_from_slice(data);
         Ok(())
     }
 
-    fn close(&mut self, h: u32) -> Result<(), IoErr> {
+    fn close(&mut self, h: FileHandle) -> Result<(), IoErr> {
         let writing = self.open.get(&h).map_or(false, |o| o.2);
         if writing {
             self.mutate()?;
@@ -279,12 +281,15 @@ impl Store for Mem {
         Ok(())
     }
 
-    fn entry(&mut self, dir: &[u8], index: usize, name: &mut [u8; NAME_BUF]) -> Option<usize> {
+    fn entry(&mut self, dir: &[u8], index: usize, name: &mut [u8; NAME_BUF]) -> Result<Option<usize>, IoErr> {
         let mut prefix = dir.to_vec();
         prefix.push(b'/');
-        let n = self.files.keys().filter_map(|p| p.strip_prefix(prefix.as_slice())).nth(index)?;
+        if self.unlisted_from.is_some_and(|i| index >= i) {
+            return Err(IoErr::Io);
+        }
+        let Some(n) = self.files.keys().filter_map(|p| p.strip_prefix(prefix.as_slice())).nth(index) else { return Ok(None) };
         name[..n.len()].copy_from_slice(n);
-        Some(n.len())
+        Ok(Some(n.len()))
     }
 }
 
@@ -578,6 +583,33 @@ fn a_file_the_manifest_does_not_name_is_refused() {
     assert_eq!(do_switch(&mut st, BootMeta::default()).unwrap_err(), SwitchError::Refused(Refusal::Extra));
 }
 
+/// A directory that cannot be listed to its end may hold a file the manifest does not name.
+/// Canary `update-canary-listing`: the switch promotes the set.
+#[test]
+fn unlisted_directory_refuses_switch() {
+    let mut st = Mem::default();
+    do_stage(&mut st, &spec(2, 2), BootMeta::default()).expect("stage");
+    let names = st.files.keys().filter(|p| p.starts_with(b"/fat/PKG/SYS_B/")).count();
+    st.files.insert(b"/fat/PKG/SYS_B/ZEVIL.ELF".to_vec(), vec![1, 2, 3]);
+    for from in 0..=names {
+        st.unlisted_from = Some(from);
+        assert_eq!(do_switch(&mut st, BootMeta::default()).unwrap_err(), SwitchError::Refused(Refusal::Io(Io::Read)), "from {from}");
+        assert!(st.file("/fat/KERN_B.BIN").is_none(), "nothing was promoted");
+    }
+    st.unlisted_from = None;
+    assert_eq!(do_switch(&mut st, BootMeta::default()).unwrap_err(), SwitchError::Refused(Refusal::Extra));
+}
+
+/// Canary `update-canary-listing`: the set is written beside what the directory held.
+#[test]
+fn unlisted_directory_is_not_cleared() {
+    let mut st = Mem::default();
+    st.files.insert(b"/fat/PKG/SYS_B/OLD.ELF".to_vec(), vec![1]);
+    st.unlisted_from = Some(0);
+    assert_eq!(do_stage(&mut st, &spec(2, 2), BootMeta::default()).unwrap_err(), Refusal::Io(Io::Dir));
+    assert_eq!(st.untouched_below("/fat/PKG/SYS_B/").len(), 1, "a part was written");
+}
+
 #[test]
 fn a_part_changed_after_staging_is_caught_at_the_switch() {
     let mut st = Mem::default();
@@ -757,7 +789,7 @@ fn every_refusal_has_its_step() {
         Refusal::Shape(Shape::Image), Refusal::Platform, Refusal::TrialPending, Refusal::EpochFloor,
         Refusal::FwFloor, Refusal::NotInactive, Refusal::Length, Refusal::TooLarge, Refusal::Io(Io::Read),
         Refusal::PartHash(2), Refusal::NotStaged, Refusal::Extra, Refusal::KernelSig, Refusal::Envelope,
-        Refusal::Expired,
+        Refusal::Expired, Refusal::LoaderSlot,
     ];
     let steps: Vec<u64> = all.iter().map(|r| r.code() >> 24).collect();
     let want: Vec<u64> = (STEP_FIRST..STEP_FIRST + STEPS).collect();
@@ -1244,6 +1276,16 @@ fn truncated_stage_clears_manifest_id() {
     bytes.0.truncate(4);
     assert!(stage(&mut store, &mut bytes, &device, &pubkey(), &mut work, &mut buf).is_err());
     assert_eq!(work.last_id(), 0);
+}
+
+#[test]
+fn unnamed_kernel_takes_root_files() {
+    let files = |st: &mut Mem, meta: &BootMeta| {
+        boot_set(st, meta, RunningSlot::Unnamed(meta.active_slot), &pubkey(), &mut Work::new(), |_, _| None).map(|s| s.is_some())
+    };
+    let (mut st, meta) = installed(&spec(5, 7));
+    assert_eq!(files(&mut st, &meta), Err(Refusal::LoaderSlot), "the slot's set belongs to another kernel");
+    assert_eq!(files(&mut st, &BootMeta::default()), Ok(false));
 }
 
 #[test]

@@ -5,7 +5,7 @@
 
 use azos_fs::vfs::{self, DirEnt, FileSystem, FsErr, ScratchFds};
 
-use crate::update::{self, Apply, IoErr, NAME_BUF};
+use crate::update::{self, Apply, FileHandle, IoErr, NAME_BUF};
 
 /// [`update::Store`] over the VFS. Writes are synced on `fs`.
 pub struct VfsStore<'a> {
@@ -21,7 +21,7 @@ impl<'a> VfsStore<'a> {
     }
 
     fn missing(path: &[u8]) -> IoErr {
-        if vfs::vfs_stat(path).is_none() { IoErr::Missing } else { IoErr::Io }
+        if matches!(vfs::vfs_stat_beneath(vfs::ROOT_DIR, path), Err(FsErr::NotFound)) { IoErr::Missing } else { IoErr::Io }
     }
 }
 
@@ -36,31 +36,31 @@ impl update::Store for VfsStore<'_> {
         asked(Ask::Ota { op, slot })
     }
 
-    fn open_read(&mut self, path: &[u8]) -> Result<u32, IoErr> {
+    fn open_read(&mut self, path: &[u8]) -> Result<FileHandle, IoErr> {
         let fd = vfs::vfs_open(&mut self.fds, path, vfs::O_RDONLY);
-        if fd < 0 { Err(Self::missing(path)) } else { Ok(fd as u32) }
+        if fd < 0 { Err(Self::missing(path)) } else { Ok(fd as FileHandle) }
     }
 
-    fn read(&mut self, h: u32, buf: &mut [u8]) -> Result<usize, IoErr> {
+    fn read(&mut self, h: FileHandle, buf: &mut [u8]) -> Result<usize, IoErr> {
         let n = vfs::vfs_read(&mut self.fds, h as i32, buf.as_mut_ptr(), buf.len());
         if n < 0 { Err(IoErr::Io) } else { Ok(n as usize) }
     }
 
-    fn open_write(&mut self, path: &[u8]) -> Result<u32, IoErr> {
+    fn open_write(&mut self, path: &[u8]) -> Result<FileHandle, IoErr> {
         let fd = vfs::vfs_open(&mut self.fds, path, vfs::O_WRONLY | vfs::O_CREAT | vfs::O_TRUNC);
         if fd < 0 {
             return Err(IoErr::Io);
         }
         self.writing |= 1 << fd;
-        Ok(fd as u32)
+        Ok(fd as FileHandle)
     }
 
-    fn write(&mut self, h: u32, data: &[u8]) -> Result<(), IoErr> {
+    fn write(&mut self, h: FileHandle, data: &[u8]) -> Result<(), IoErr> {
         let n = vfs::vfs_write(&mut self.fds, h as i32, data.as_ptr(), data.len());
         if n < 0 || n as usize != data.len() { Err(IoErr::Io) } else { Ok(()) }
     }
 
-    fn close(&mut self, h: u32) -> Result<(), IoErr> {
+    fn close(&mut self, h: FileHandle) -> Result<(), IoErr> {
         let was_writing = self.writing & (1 << h) != 0;
         self.writing &= !(1 << h);
         let closed = vfs::vfs_close(&mut self.fds, h as i32);
@@ -84,13 +84,17 @@ impl update::Store for VfsStore<'_> {
         }
     }
 
-    fn entry(&mut self, dir: &[u8], index: usize, name: &mut [u8; NAME_BUF]) -> Option<usize> {
+    fn entry(&mut self, dir: &[u8], index: usize, name: &mut [u8; NAME_BUF]) -> Result<Option<usize>, IoErr> {
         let mut cookie = 0u64;
         let mut seen = 0usize;
         let mut ent = DirEnt::new();
         // The cookie belongs to the backend. Skip dot entries it may list.
         loop {
-            cookie = vfs::vfs_readdir(dir, cookie, &mut ent).ok()??;
+            match vfs::vfs_readdir(dir, cookie, &mut ent) {
+                Ok(Some(next)) => cookie = next,
+                Ok(None) => return Ok(None),
+                Err(_) => return Err(IoErr::Io),
+            }
             let n = ent.name();
             if n == b"." || n == b".." {
                 continue;
@@ -98,11 +102,33 @@ impl update::Store for VfsStore<'_> {
             if seen == index {
                 let len = n.len().min(NAME_BUF);
                 name[..len].copy_from_slice(&n[..len]);
-                return Some(len);
+                return Ok(Some(len));
             }
             seen += 1;
         }
     }
+}
+
+/// Write `bytes` at byte `at` of the file `path`, and sync. What is before `at` is not rewritten: a backend that would
+/// write the whole file back is refused. The `&str` is the step that failed.
+pub fn write_file_at(fs: &dyn FileSystem, path: &[u8], at: usize, bytes: &[u8]) -> Result<(), &'static str> {
+    if !fs.streaming() {
+        return Err("write in place");
+    }
+    let mut fds = ScratchFds::new();
+    let fd = vfs::vfs_open(&mut fds, path, vfs::O_WRONLY);
+    if fd < 0 {
+        return Err("open");
+    }
+    let at = at as i64;
+    if vfs::vfs_lseek(&mut fds, fd, 0, vfs::SEEK_END) < at || vfs::vfs_lseek(&mut fds, fd, at, vfs::SEEK_SET) != at {
+        vfs::vfs_close(&mut fds, fd);
+        return Err("seek");
+    }
+    let written = vfs::vfs_write(&mut fds, fd, bytes.as_ptr(), bytes.len());
+    let closed = vfs::vfs_close(&mut fds, fd);
+    let synced = fs.sync().is_ok();
+    crate::pure::ota_replace_verdict_pure(written as isize, bytes.len(), closed, synced)
 }
 
 /// Replace `path` and sync. The `&str` is the step that failed.

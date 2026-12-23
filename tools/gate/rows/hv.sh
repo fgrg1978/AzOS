@@ -4,6 +4,32 @@
 # gate-slot: opt_s_canary_row 280
 gate_rows_aarch64_bhb_guest_exit_clear_dropped_canary() {
 host_job mutant_row "aarch64 bhb: guest exit clear dropped canary" a64-bhb-guest-exit-dropped
+host_job mutant_row "hyp: first entry wins canary" hyp-entry-first-wins
+host_job mutant_row "hyp: record loses its aux word canary" hyp-record-aux-lost
+host_job mutant_row "hyp: call returns past one instruction canary" hyp-hvc-steps-twice
+host_job mutant_row "hyp: instruction abort read as data canary" hyp-abort-is-always-data
+host_job mutant_row "hyp: stacks unaligned canary" hyp-stacks-unaligned
+host_job mutant_row "hyp: traps set before stage 2 canary" hyp-hcr-after-s2
+host_job mutant_row "hyp: returning core counted again canary" hyp-returning-core-recounted
+host_job mutant_row "hv: memory refusal lost canary" hv-admission-refusal-lost
+host_job mutant_row "vmmd: replaced queue keeps its read canary" vmmd-queue-off-keeps-job
+host_job mutant_row "vmmd: queue error drops the interrupt canary" vmmd-error-drops-completion
+host_job mutant_row "vmmd: unready receive queue spins canary" vmmd-unready-rx-spins
+host_job mutant_row "vmmd: new window keeps the ranges canary" vmmd-window-keeps-ranges
+host_job mutant_row "vmmd: disk opened at its end canary" vmmd-disk-opens-at-end
+host_job mutant_row "vmmd: refused device window ignored canary" vmmd-refused-window-ignored
+host_job mutant_row "vmmd: refused resume leaves cores running canary" vmmd-refused-resume-half-runs
+host_job mutant_row "vmmd: refused resume read as paused canary" vmmd-refused-resume-reads-paused
+host_job mutant_row "hv: pause at thaw enters the guest canary" hv-pause-at-thaw-enters
+host_job mutant_row "vmmd: replaced console queue keeps its chain canary" vmmd-console-off-keeps-chain
+host_job mutant_row "hyp: stuck SMMU taken as confined canary" hyp-stuck-smmu-confines
+host_job mutant_row "hyp: stale guard keeps the root canary" hyp-stale-guard-keeps-root
+host_job mutant_row "hyp: boot map error dropped canary" hyp-boot-map-error-dropped
+host_job mutant_row "hyp: boot map not read back canary" hyp-boot-map-not-read-back
+host_job mutant_row "hyp: host stage 2 not required canary" hyp-host-s2-not-required
+host_job mutant_row "hyp: key root leaves its page canary" hyp-key-root-unguarded
+host_job mutant_row "hyp: stale table lock refuses writes canary" hyp-stale-table-lock-refused
+host_job mutant_row "hyp: ITS table pointer open canary" hyp-its-table-pointer-open
 # The virtual-machine monitor's device models (tests/host/vmmd-tests): each
 # canary removes one check and requires exactly its test to fail.
 host_job host_canary_row "vmmd: vq bounds canary" vmmd-tests canary-vq-no-bounds \
@@ -42,6 +68,8 @@ host_job host_canary_row "vmmd: used length canary" vmmd-tests canary-blk-len-tr
     a_request_longer_than_the_used_length_can_say_is_refused
 host_job host_canary_row "vmmd: limited view canary" vmmd-tests canary-vmmd-limited-unbounded \
     a_queue_past_the_guests_memory_is_not_ready_through_the_limited_view
+host_job host_canary_row "vmmd: line is INTID canary (arm)" vmmd-tests canary-line-is-intid device_line_matches_tree_interrupt
+host_job host_canary_row "vmmd: unreadable arguments canary" vmmd-tests canary-args-unread unread_arguments_start_no_guest
 host_job host_canary_row "vmmd: window without model canary" vmmd-tests canary-vmmd-window-without-model \
     a_row_backend_with_no_model_gets_no_window
 } # gate rows
@@ -55,6 +83,24 @@ host_job host_canary_row "hv: rt hart canary" hv-tests canary-rt-hart \
     a_vcpu_never_gets_a_hart_that_holds_a_deadline_reservation
 host_job host_canary_row "hv: stage-2 rollback canary" hv-tests canary-no-rollback \
     a_map_that_runs_out_of_table_memory_leaves_no_page_behind
+host_job host_canary_row "hv: guest illegal insn canary (rv)" hv-tests canary-guest-illegal-fatal guest_illegal_insn_reaches_guest
+host_job host_canary_row "hv: shared maps race canary (x86)" hv-tests x86-hv-publish-race-canary permission_maps_have_one_winner
+host_job host_canary_row "hv: stale vsatp canary (rv)" hv-tests canary-stale-vsatp vsatp_is_bare_across_hgatp
+host_job host_canary_row "hv: sibling vCPU TLB canary (rv)" hv-tests canary-guest-tlb-shared sibling_vcpus_share_no_translation
+host_job host_canary_row "hv: device wait deaf canary" hv-tests canary-mmio-wait-deaf device_wait_serves_control
+host_job host_canary_row "hyp: stale DMA refused canary" hv-tests canary-dma-stale-refused stale_dma_status_is_applied
+host_job host_canary_row "hyp: MAPTI skipped host canary" hv-tests hyp-its-skip-mapti-canary its_serves_and_stays_confined
+host_job host_canary_row "hyp: pin off host canary" hv-tests hyp-pin-off-canary pinned_core_keeps_its_walk
+host_job host_canary_row "hyp: table check skipped host canary" hv-tests hyp-pt-check-skip-canary locked_tables_refuse_image_writes
+host_job host_canary_row "hyp: CPU_ON leak host canary" hv-tests hyp-cpu-on-leak-canary cores_start_through_the_monitor
+host_job host_canary_row "hyp: text writable host canary" hv-tests hyp-text-rw-canary stuck_smmu_is_never_confinement
+host_job host_canary_row "hyp: SMC untrapped host canary" hv-tests hyp-tsc-off-canary every_core_comes_up_confined
+host_job host_canary_row "hyp: second core unset host canary" hv-tests hyp-no-secondary-init-canary every_core_comes_up_confined
+host_job host_canary_row "hyp: text site host canary" hv-tests hyp-text-site-skip-canary each_trap_reaches_its_handler
+host_job host_canary_row "hyp: hole mapped host canary" hv-tests hyp-hole-mapped-canary monitor_hole_translates_to_nothing
+host_job host_canary_row "hyp: pending context canary" hv-tests hyp-pending-ctx-canary pending_start_keeps_its_context
+host_job host_canary_row "hyp: seal with stale DMA canary" hv-tests hyp-seal-stale-dma-canary seal_waits_for_device_translations
+host_job host_canary_row "hv: guest SVE canary (arm)" hv-tests canary-guest-sve-fatal guest_sve_is_undefined_there
 host_job host_canary_row "hv: egress ceiling canary" hv-tests canary-egress-open \
     a_store_past_the_envelope_is_refused_and_a_load_is_not
 host_job host_canary_row "hv: vm clock canary" hv-tests canary-clock-per-vcpu \
@@ -100,7 +146,7 @@ hyp_device_mask_row() {
     for m in 1 0; do
         printf 'CONFIG_HYP_MON_DEVICE_GIBS=0x%s\n' "$m" >"$d/m$m.config"
         KCONFIG_CONFIG="$d/m$m.config" HYP_MON_TARGET_DIR="$AZOS_OUT/target/hyp-device-mask" \
-            bash "$REPO_ROOT/tools/build/hyp_mon.sh" aarch64 "$d/m$m.bin" >/dev/null 2>&1 \
+            logged bash "$REPO_ROOT/tools/build/hyp_mon.sh" aarch64 "$d/m$m.bin" \
             || { bad; echo "      the monitor did not build with mask 0x$m"; return; }
         addr="$("$nm" "$elf" | awk '$3 == "IDENTITY_L1" { print $1 }')"
         eval "w$m=\$(python3 -I -c 'import sys; print(hex(int.from_bytes(open(sys.argv[1], \"rb\").read()[int(sys.argv[2], 16):][:8], \"little\")))' \"$d/m$m.bin\" \"$addr\")"

@@ -5,8 +5,8 @@
 //! **The loopback model.** The stack has one connection table and one set of
 //! addresses, so a listener and a client of the same stack can talk to each
 //! other: `connect` to our own link-local address, and every frame the stack
-//! puts on the wire (`raw::FRAMES`) is fed back in through `inbound` and the
-//! harness' `net_poll`, which runs `ipv6::ipv6_rx` and `tcp::handle_checked_v6`.
+//! puts on the wire (`raw::FRAMES`) is fed back in through `ipv6::loopback_rx`,
+//! which runs what `ipv6::ipv6_rx` and `tcp::handle_checked_v6` do.
 //! Both ends run the real state machine, no segment is crafted by hand, and
 //! the frames are read off the wire with real IPv6 headers.
 //!
@@ -135,12 +135,16 @@ fn pio(prefix_len: u8, flags: u8, valid: u32, preferred: u32, prefix: [u8; 8]) -
     o
 }
 
-fn our_global() -> [u8; 16] {
-    let mut g = [0u8; 16];
-    g[..8].copy_from_slice(&GLOBAL_PREFIX);
-    g[8..].copy_from_slice(&ipv6::eui64_link_local(&OUR_MAC)[8..]);
-    g
+/// RFC 7217 address for `prefix` and `counter` under this run's key, which no reserved identifier displaced.
+fn opaque(prefix: [u8; 8], mac: [u8; 6], counter: u8) -> [u8; 16] {
+    let (a, c) = ipv6::opaque_addr(&prefix, &mac, counter).expect("a seeded pool");
+    assert_eq!(c, counter, "a reserved identifier was skipped");
+    a
 }
+
+fn our_global() -> [u8; 16] { opaque(GLOBAL_PREFIX, OUR_MAC, 0) }
+
+fn our_ll() -> [u8; 16] { opaque(ipv6::LINK_LOCAL_PREFIX, OUR_MAC, 0) }
 
 /// One frame off the wire, parsed.
 #[derive(Clone)]
@@ -232,12 +236,11 @@ fn pump() {
             return;
         }
         log_frames(&v6);
+        // Both ends are this stack: the wire's entry drops a frame that says it comes from us.
         for f in v6 {
-            inbound::push_frame(f);
+            ipv6::loopback_rx(&f[14..]);
         }
-        while !inbound::QUEUE.lock().unwrap().is_empty() {
-            super::net_poll();
-        }
+        super::net_poll();
         tcp::flush_held_acks(false);
         tcp::tcp_tick();
     }
@@ -579,7 +582,7 @@ fn init_solicits_routers_and_an_advertisement_configures_a_global_address() {
     let f = Sent::parse(&rs[0]).expect("an IPv6 frame");
     assert_eq!(f.dst_mac, [0x33, 0x33, 0, 0, 0, 0x02], "FF02::2's multicast MAC");
     assert_eq!(f.dst, ipv6::MCAST_ALL_ROUTERS);
-    assert_eq!(f.src, ipv6::eui64_link_local(&OUR_MAC));
+    assert_eq!(f.src, our_ll());
     assert_eq!(f.next, 58);
     assert_eq!(f.hop, 255, "RFC 4861: neighbour discovery is sent with hop limit 255");
     assert_eq!(f.payload[0], 133);
@@ -594,13 +597,13 @@ fn init_solicits_routers_and_an_advertisement_configures_a_global_address() {
     assert!(tcp::TcpHandle::connect(far, 80, 0).is_none(), "no global address, no connection");
     assert!(!ipv6::udpv6_send(&far, 1000, 2000, b"x"));
     assert_eq!(raw::count(), 1, "only the Router Solicitation is on the wire");
-    let before = ipv6::eui64_link_local(&OUR_MAC);
+    let before = our_ll();
     assert!(!ipv6::is_our_addr(&our_global()));
 
     slaac_up(ra_with_prefix(3600, 1800));
     assert_eq!(ipv6::ipv6_global(), Some(our_global()), "prefix + our interface id");
     assert_eq!(&our_global()[..8], &GLOBAL_PREFIX);
-    assert_eq!(&our_global()[8..], &before[8..]);
+    assert_ne!(&our_global()[8..], &before[8..], "RFC 7217: each prefix has its own interface id");
     assert!(ipv6::is_our_addr(&our_global()));
     assert!(ipv6::is_our_addr(&before), "the link-local address stays");
     assert_eq!(
@@ -667,7 +670,7 @@ fn link_local_never_reads_torn() {
     let _g = begin();
     let a = [0x02, 0, 0, 0, 0, 0xaa];
     let b = [0x02, 0x11, 0x11, 0x11, 0x11, 0xbb];
-    let (la, lb) = (ipv6::eui64_link_local(&a), ipv6::eui64_link_local(&b));
+    let (la, lb) = (opaque(ipv6::LINK_LOCAL_PREFIX, a, 0), opaque(ipv6::LINK_LOCAL_PREFIX, b, 0));
     let stop = std::sync::atomic::AtomicBool::new(false);
     let torn = std::sync::atomic::AtomicU32::new(0);
     // The reader starts after a write, so the address `begin` set is never a state it can see.
@@ -779,6 +782,152 @@ fn a_refresh_over_two_hours_is_taken_as_it_is_even_when_it_lowers_what_remains()
     azos_drv_irqchip::clint::set_test_time(t0 + 1000);
 }
 
+// ── RFC 7217 stable opaque interface identifiers ────────────────────────────
+
+const KEY_SEED: u64 = 0x5EED_7217_0000_0001;
+
+/// The identifier key `seeded_source` makes from `seed`: its eight octets over and over.
+fn key_of(seed: u64) -> [u8; 32] {
+    let s = seed.to_le_bytes();
+    core::array::from_fn(|i| s[i % 8])
+}
+
+/// `begin`, after a boot that drew the identifier key from a pool seeded with `seed`. The source goes before the lock.
+fn begin_keyed(seed: u64) -> (super::random_source::Installed, std::sync::MutexGuard<'static, ()>) {
+    let g = v4_begin();
+    let s = super::random_source::install(super::random_source::seeded_source, seed);
+    ipv6::forget_iid_key();
+    inbound::reset();
+    ipv6::ipv6_init(&OUR_MAC);
+    raw::reset();
+    LOG.lock().unwrap().clear();
+    (s, g)
+}
+
+#[test]
+fn iid_is_rfc7217_keyed_hash() {
+    let _k = begin_keyed(KEY_SEED);
+    let key = key_of(KEY_SEED);
+    for prefix in [ipv6::LINK_LOCAL_PREFIX, GLOBAL_PREFIX] {
+        for c in 0..=ipv6::IDGEN_RETRIES {
+            let d = azos_crypto::hkdf::hmac_sha256(&key, &[&prefix[..], &OUR_MAC[..], &[0], &[c]]);
+            let mut want = [0u8; 16];
+            want[..8].copy_from_slice(&prefix);
+            want[8..].copy_from_slice(&d[..8]);
+            assert_eq!(ipv6::opaque_addr(&prefix, &OUR_MAC, c), Some((want, c)), "prefix {prefix:02x?}, counter {c}");
+        }
+    }
+    assert_eq!(ipv6::ipv6_link_local(), our_ll(), "the link-local is one too (RFC 8064 §3)");
+    assert_eq!(ipv6::opaque_addr(&GLOBAL_PREFIX, &OUR_MAC, ipv6::IDGEN_RETRIES + 1), None, "past IDGEN_RETRIES");
+}
+
+#[test]
+fn two_prefixes_unrelated_iids() {
+    let _k = begin_keyed(KEY_SEED);
+    let other: [u8; 8] = [0x20, 0x01, 0x0d, 0xb8, 0, 9, 0, 9];
+    let mut formed = Vec::new();
+    for prefix in [GLOBAL_PREFIX, other] {
+        ipv6::ipv6_init(&OUR_MAC);
+        raw::reset();
+        let mut o = slla(ROUTER_MAC);
+        o.extend(pio(64, 0xC0, 3600, 1800, prefix));
+        let g = opaque(prefix, OUR_MAC, 0);
+        assert_dad_probe(&inject(ra_frame(FE80_ROUTER, 255, 1800, &o)), g);
+        formed.push(g);
+    }
+    assert_ne!(formed[0][8..], formed[1][8..], "one interface id under two prefixes links them");
+    let ll = ipv6::ipv6_link_local();
+    for g in &formed {
+        assert_ne!(g[8..], ll[8..], "an interface id shared with the link-local links them");
+    }
+}
+
+#[test]
+fn restart_keeps_reboot_changes_addresses() {
+    let _k = begin_keyed(KEY_SEED);
+    slaac_up(ra_with_prefix(3600, 1800));
+    let (ll, g) = (ipv6::ipv6_link_local(), ipv6::ipv6_global().expect("assigned"));
+    // The pool now gives other bytes: a restart of the stack keeps the key it drew.
+    let _s = super::random_source::install(super::random_source::seeded_source, KEY_SEED ^ 1);
+    ipv6::ipv6_init(&OUR_MAC);
+    slaac_up(ra_with_prefix(3600, 1800));
+    assert_eq!((ipv6::ipv6_link_local(), ipv6::ipv6_global()), (ll, Some(g)), "a restart moved the addresses");
+    // A reboot draws another key.
+    ipv6::forget_iid_key();
+    ipv6::ipv6_init(&OUR_MAC);
+    slaac_up(ra_with_prefix(3600, 1800));
+    assert_ne!(ipv6::ipv6_link_local(), ll, "a new key, the same link-local");
+    let g2 = ipv6::ipv6_global().expect("assigned");
+    assert_ne!(g2, g, "a new key, the same global address");
+    assert_eq!(g2[..8], GLOBAL_PREFIX);
+}
+
+#[test]
+fn no_address_carries_mac() {
+    let _k = begin_keyed(KEY_SEED);
+    let macs = [OUR_MAC, [0x52, 0x54, 0x00, 0x12, 0x34, 0x56], [0x00, 0x1B, 0x21, 0xAA, 0xBB, 0xCC]];
+    for mac in macs {
+        let flipped = [mac[0] ^ 0x02, mac[1], mac[2]];
+        for prefix in [ipv6::LINK_LOCAL_PREFIX, GLOBAL_PREFIX, [0xFE, 0xC0, 0, 0, 0, 0, 0, 0]] {
+            for c in 0..=ipv6::IDGEN_RETRIES {
+                let Some((a, _)) = ipv6::opaque_addr(&prefix, &mac, c) else { continue };
+                for w in a[8..].windows(3) {
+                    assert!(w != &mac[..3] && w != &mac[3..] && w != &flipped[..], "{mac:02x?} in {a:02x?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn no_address_before_seeded_pool() {
+    let _g = v4_begin();
+    inbound::reset();
+    let _s = super::random_source::install(super::random_source::unseeded_source, KEY_SEED);
+    ipv6::forget_iid_key();
+    raw::reset();
+    ipv6::ipv6_init(&OUR_MAC);
+    assert!(!ipv6::ipv6_ready(), "an address from an unseeded key");
+    assert_eq!(raw::count(), 0, "a Router Solicitation from no address");
+    assert_eq!(ipv6::opaque_addr(&GLOBAL_PREFIX, &OUR_MAC, 0), None);
+    inbound::push_frame(ra_with_prefix(3600, 1800));
+    super::net_poll();
+    assert_eq!(ipv6::ipv6_global(), None);
+    let due = ipv6::next_deadline().expect("the poller comes back for the seed");
+    assert!(tcp::next_deadline().is_some_and(|d| d <= due), "it is in the poller's deadline");
+    azos_drv_irqchip::clint::set_test_time(due);
+    ipv6::ipv6_tick();
+    assert!(!ipv6::ipv6_ready(), "still unseeded");
+    assert_eq!(raw::count(), 0);
+
+    let _s2 = super::random_source::install(super::random_source::seeded_source, KEY_SEED);
+    let due = ipv6::next_deadline().expect("still waiting");
+    azos_drv_irqchip::clint::set_test_time(due);
+    ipv6::ipv6_tick();
+    assert!(ipv6::ipv6_ready(), "seeded: up at the next try");
+    assert_eq!(ipv6::ipv6_link_local(), our_ll());
+    let out = sent();
+    assert!(out.len() == 1 && out[0].payload[0] == 133 && out[0].src == our_ll(), "one Router Solicitation, from the new address");
+    assert_eq!(ipv6::next_deadline(), None, "nothing left to wait for");
+}
+
+#[test]
+fn reserved_iids_never_formed() {
+    let reserved: [[u8; 8]; 5] = [
+        [0; 8],
+        [0x02, 0x00, 0x5E, 0xFF, 0xFE, 0, 0, 0],
+        [0x02, 0x00, 0x5E, 0xFF, 0xFE, 0x00, 0x52, 0x13],
+        [0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x80],
+        [0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
+    ];
+    for iid in reserved {
+        assert!(ipv6::reserved_iid(&iid), "{iid:02x?} is reserved");
+    }
+    for iid in [[0, 0, 0, 0, 0, 0, 0, 1], [0x02, 0x00, 0x5E, 0xFF, 0xFD, 0, 0, 0], [0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F]] {
+        assert!(!ipv6::reserved_iid(&iid), "{iid:02x?} is not reserved");
+    }
+}
+
 // ── Duplicate Address Detection (RFC 4862 §5.4) ─────────────────────────────
 
 /// The Router Advertisement QEMU's user-mode network (libslirp) sends, byte
@@ -841,9 +990,7 @@ fn the_advertisement_slirp_sends_forms_its_address_through_duplicate_address_det
     f.extend_from_slice(&SLIRP_ROUTER);
     f.extend_from_slice(&ipv6::MCAST_ALL_NODES);
     f.extend_from_slice(&SLIRP_RA);
-    let mut want = [0u8; 16];
-    want[..2].copy_from_slice(&[0xFE, 0xC0]);
-    want[8..].copy_from_slice(&ipv6::eui64_link_local(&OUR_MAC)[8..]);
+    let want = opaque([0xFE, 0xC0, 0, 0, 0, 0, 0, 0], OUR_MAC, 0);
 
     let out = inject(f);
     assert_eq!(out.len(), 1, "the advertisement draws the probe and nothing else");
@@ -893,8 +1040,17 @@ fn a_tentative_address_is_not_ours_and_an_advertisement_for_it_leaves_it_unassig
     assert!(inject(na_frame(g, 0x40)).is_empty());
     assert!(ipv6::next_deadline().is_some(), "still tentative");
 
-    // Another node advertises it (§5.4.4): a duplicate.
-    assert!(inject(na_frame(g, 0x20)).is_empty());
+    // Another node advertises it (§5.4.4): RFC 7217 §6 forms the next identifier and probes it, IDGEN_RETRIES times.
+    let mut held = g;
+    for c in 1..=ipv6::IDGEN_RETRIES {
+        let next = opaque(GLOBAL_PREFIX, OUR_MAC, c);
+        assert_ne!(next, held, "counter {c}: the same address again");
+        assert_dad_probe(&inject(na_frame(held, 0x20)), next);
+        assert!(ipv6::next_deadline().is_some(), "counter {c}: tentative");
+        held = next;
+    }
+    // The last one is claimed too: a duplicate.
+    assert!(inject(na_frame(held, 0x20)).is_empty(), "no identifier left to try");
     assert_eq!(ipv6::next_deadline(), None, "no wait left to end");
     raw::reset();
     dad_passes();
@@ -920,12 +1076,20 @@ fn another_nodes_probe_for_the_address_makes_it_a_duplicate_and_a_malformed_one_
     dad_passes();
     assert_eq!(ipv6::ipv6_global(), Some(g), "control: those were no claim");
 
-    // Again from nothing, and this time another node probes for it too.
+    // Again from nothing, and this time another node probes for it too: both wanted it, so neither keeps it.
     ipv6::ipv6_init(&OUR_MAC);
     assert_dad_probe(&inject(ra_with_prefix(3600, 1800)), g);
-    assert!(inject(ns_frame([0; 16], group, g, &[])).is_empty(), "a probe is never answered");
+    let next = opaque(GLOBAL_PREFIX, OUR_MAC, 1);
+    // A probe is never answered: the one frame is our probe for the next identifier.
+    assert_dad_probe(&inject(ns_frame([0; 16], group, g, &[])), next);
     dad_passes();
-    assert_eq!(ipv6::ipv6_global(), None, "both wanted it: neither may have it");
+    assert_eq!(ipv6::ipv6_global(), Some(next), "the next identifier, which nobody claimed");
+    // A refresh of the prefix reaches that address: it forms nothing and the lifetime grows.
+    let t = azos_time::now();
+    assert!(inject(ra_with_prefix(100_000, 50_000)).is_empty(), "a refresh forms nothing");
+    azos_drv_irqchip::clint::set_test_time(t + 2 * 3600 * TICKS_PER_S);
+    assert_eq!(ipv6::ipv6_global(), Some(next), "the refresh missed the second identifier's address");
+    azos_drv_irqchip::clint::set_test_time(t);
 }
 
 #[test]
@@ -954,7 +1118,7 @@ fn off_link_traffic_goes_to_the_router_and_local_traffic_does_not() {
     let out: Vec<Sent> = raw::all().iter().filter_map(|f| Sent::parse(f)).collect();
     assert_eq!(out.len(), 1);
     assert_ne!(out[0].dst_mac, ROUTER_MAC);
-    assert_eq!(out[0].src, ipv6::eui64_link_local(&OUR_MAC), "scoped destination, scoped source");
+    assert_eq!(out[0].src, our_ll(), "scoped destination, scoped source");
 
     // An on-link global neighbour: no neighbour cache, so the link broadcast.
     raw::reset();
@@ -1131,7 +1295,7 @@ fn an_af_inet6_stream_socket_listens_accepts_connects_sends_and_closes() {
     use super::socket::*;
     let _g = begin();
     let me = ipv6::ipv6_link_local();
-    for fd in 0..MAX_SOCKETS { socket_close(fd as i32); }
+    close_all_for_test();
 
     let dg = socket_create(azos_abi::net::SocketKind::UDP6);
     assert!(dg >= 0, "an IPv6 datagram socket");
@@ -1181,7 +1345,7 @@ fn an_af_inet6_stream_socket_listens_accepts_connects_sends_and_closes() {
     socket_close(s);
     pump();
     socket_close(l);
-    for fd in 0..MAX_SOCKETS { socket_close(fd as i32); }
+    close_all_for_test();
     assert_eq!(super::wire::sent_count(), 0, "no IPv4 frame");
     assert!(logged().iter().all(|f| ref_checksum(&f.src, &f.dst, f.next, &f.payload) == 0));
 }
@@ -1190,7 +1354,7 @@ fn an_af_inet6_stream_socket_listens_accepts_connects_sends_and_closes() {
 fn a_v6_connect_to_a_dead_peer_gives_up_and_frees_the_slot() {
     use super::socket::*;
     let _g = begin();
-    for fd in 0..MAX_SOCKETS { socket_close(fd as i32); }
+    close_all_for_test();
     // A RST from the peer ends the wait at once: the yield plays the peer.
     let c = socket_create(azos_abi::net::SocketKind::TCP6);
     let to = SockAddr6 { port: 9, addr: FE80_PEER };
@@ -1416,4 +1580,46 @@ fn an_outbound_v6_row_drops_or_rejects_what_the_stack_sends() {
     // Another port is not the row's.
     assert!(ipv6::udpv6_send(&FE80_PEER, 5000, 54, b"q"));
     assert_eq!(sent(), 1);
+}
+
+/// The valid lifetime of the global address ends while the machine is live. The address stays and another prefix does not replace it; after the stop it goes, and the routers are asked for the next.
+///
+/// Mutants `live-ipv6-expires`, `kept-ipv6-not-solicited`, `live-ipv6-replaced`.
+#[test]
+fn live_ipv6_outlives_lifetime() {
+    let _g = begin();
+    let m = super::live_machine::Machine::new();
+    let t0 = azos_time::now();
+    let at = |s: u64| azos_drv_irqchip::clint::set_test_time(t0 + s * TICKS_PER_S);
+    let other: [u8; 8] = [0x20, 0x01, 0x0d, 0xb8, 0, 9, 0, 9];
+    let ra = || {
+        let mut o = slla(ROUTER_MAC);
+        o.extend(pio(64, 0xC0, 7200, 3600, other));
+        ra_frame(FE80_ROUTER, 255, 1800, &o)
+    };
+    slaac_up(ra_with_prefix(3600, 1800));
+    assert_eq!(ipv6::ipv6_global(), Some(our_global()));
+    m.moves();
+    at(3700);
+    inject(ra());
+    assert_eq!(ipv6::ipv6_global(), Some(our_global()), "a live machine changed its address");
+    assert_eq!(m.refused(), 1, "kept, and not recorded");
+    // The receive path asks before too, so only the source shows the look that closes the last instant.
+    let src: String = include_str!("../../../../crates/net/stack/src/ipv6.rs").lines()
+        .filter(|l| !l.trim_start().starts_with("//")).flat_map(str::chars).filter(|c| !c.is_whitespace()).collect();
+    assert!(src.contains("letnow=azos_time::now();let_=ipv6_global();letmutst=SLAAC.lock();ifrouter_lifetime==0{"));
+    at(3800);
+    ipv6::ipv6_tick();
+    assert!(ipv6::is_our_addr(&our_global()) && m.refused() == 1);
+
+    m.stops();
+    at(3900);
+    raw::reset();
+    ipv6::ipv6_tick();
+    assert_eq!(ipv6::ipv6_global(), None, "an ended lifetime is used for ever");
+    let asked = raw::all().iter().filter_map(|f| Sent::parse(f)).filter(|f| f.next == 58 && f.payload[0] == 133).count();
+    assert_eq!(asked, 1, "no router is asked for the next address");
+    slaac_up(ra());
+    assert_eq!(ipv6::ipv6_global(), Some(opaque(other, OUR_MAC, 0)));
+    azos_drv_irqchip::clint::set_test_time(t0 + 1000);
 }

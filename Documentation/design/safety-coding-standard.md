@@ -111,9 +111,17 @@ if p.is_null() { None } else { Some(unsafe { &*p }) }
 **State.** `crates/core/ota/src/lib.rs` enables `clippy::undocumented_unsafe_blocks`
 and `clippy::missing_safety_doc` (at `warn`) together with `clippy::pedantic`,
 `clippy::unwrap_used`, `clippy::expect_used` and `clippy::panic`; it lists
-`clippy::indexing_slicing` too, then allows it in the same file. No other
-safety crate enables a clippy lint, and neither the gate nor `make check0`
-runs clippy, so the comment is a review rule everywhere. `crates/core/ota`
+`clippy::indexing_slicing` too, then allows it in the same file. The root
+`Cargo.toml` states the unsafe rule once in `[workspace.lints]`:
+`unsafe_op_in_unsafe_fn = "deny"` and `clippy::undocumented_unsafe_blocks` at
+`warn`. A member with no `unsafe fn` takes it (`[lints] workspace = true`) or the
+lint tier fails. Neither the gate nor `make check0` runs clippy, so the comment
+is checked by `tools/lint/unsafe_rule.py`. That lint reads the source with the
+unsafe budget's lexer. Per area, it counts the unsafe blocks and impls that have no
+`SAFETY:` comment on their line or in the comment and attribute lines right
+above, and the unsafe fns with no unsafe block in their body in crates
+that do not deny `unsafe_op_in_unsafe_fn`. Both counts may only go down
+(`tools/lint/areas/*/unsafe_rule.tsv`). `crates/core/ota`
 itself has no `unsafe`. `crates/core/abi` is `#![forbid(unsafe_code)]`, which
 the compiler enforces. The amount of `unsafe` is held by the unsafe budget
 (`tools/lint/unsafe_budget.py`, a row of the gate and of `make check0`): a
@@ -220,7 +228,7 @@ Source: `tools/gate/ci_check.sh`, `tools/gate/gate_tier.sh`, the crates named in
 | SC-2 | Review. |
 | SC-3 | Review. `clippy::unwrap_used`, `expect_used` and `panic` are enabled on `crates/core/ota` only, and nothing runs clippy. |
 | SC-4 | Review. The `stack chain` gate rows bound the static call depth; they cut recursion, they do not refuse it. |
-| SC-5 | Review; `clippy::undocumented_unsafe_blocks` on `crates/core/ota` only (not run). `#![forbid(unsafe_code)]` on `crates/core/abi`. The unsafe budget row ratchets the count of `unsafe` per crate. |
+| SC-5 | Review; `[workspace.lints]` denies `unsafe_op_in_unsafe_fn` in the members that take it; the unsafe rule row ratchets, per area, the unsafe blocks without `SAFETY:` and the bare unsafe fns of unchecked crates (clippy is not run). `#![forbid(unsafe_code)]` on `crates/core/abi`. The unsafe budget row ratchets the count of `unsafe` per crate. |
 | SC-6 | Review. |
 | SC-7 | `overflow-checks = true` in the release profile; review for the explicit form. |
 | SC-8 | Review. No `f32` or `f64` appears in `sched`, `ipc` or `topology`. |

@@ -32,6 +32,38 @@ fn the_dot_product_is_the_one_that_is_passed() {
     assert_eq!(floats(&k, 2), [7.0, 7.5]);
 }
 
+fn chunked(a: &[f32], b: &[f32], carry: bool, tail: bool) -> f32 {
+    let mut acc = 0.0f32;
+    for (ca, cb) in a.chunks(16).zip(b.chunks(16)) {
+        if !tail && ca.len() < 16 {
+            break;
+        }
+        let part: f32 = ca.iter().zip(cb).map(|(p, q)| p * q).sum();
+        acc = if carry { acc + part } else { part };
+    }
+    acc
+}
+
+fn lossy(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).fold(0.0f32, |acc, (p, q)| f32::from_bits((acc + p * q).to_bits() & !0x7FF))
+}
+
+/// **Canary.** Compare for exact equality, or with integer inputs: the lossy
+/// reduction is accepted (the second assert shows integers cannot tell it apart).
+#[test]
+fn agrees_red_on_order_mutant() {
+    let reversed = |a: &[f32], b: &[f32]| a.iter().zip(b).rev().map(|(p, q)| p * q).sum::<f32>();
+    assert!(exec::agrees(exec::dot_seq));
+    assert!(exec::agrees(reversed), "another order of addition rounds within the bound");
+    assert!(exec::agrees(|a, b| chunked(a, b, true, true)));
+    assert!(!exec::agrees(|a, b| chunked(a, b, false, true)), "the carry between vector steps is lost");
+    assert!(!exec::agrees(|a, b| chunked(a, b, true, false)), "the tail shorter than a register is lost");
+    assert!(!exec::agrees(lossy), "a reduction that rounds too early");
+    let (a, b): (Vec<f32>, Vec<f32>) = (0..37).map(|i| ((i % 7) as f32, ((i * 3) % 5) as f32 - 2.0)).unzip();
+    assert_eq!(lossy(&a, &b), exec::dot_seq(&a, &b), "small integers are exact for the lossy sum too");
+    assert!(!exec::agrees(|_, _| f32::NAN));
+}
+
 #[test]
 fn a_tensor_or_model_of_the_wrong_shape_is_refused() {
     let e = Exec::scalar();

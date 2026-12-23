@@ -29,6 +29,13 @@ azos_tftp = { path = "../../../crates/net/tftp" }
 getrandom02 = { package = "getrandom", version = "0.2", features = ["custom"] }
 
 [features]
+# Signed topology parser features selected from the kernel build (mk/images.mk).
+cap-refusal-canary = ["azos_topology/cap-refusal-canary"]
+profile-actuation = ["azos_topology/profile-actuation"]
+foreign-drivers-lx = ["azos_topology/foreign-drivers-lx"]
+effect-leases = ["azos_topology/effect-leases"]
+effect-freshness = ["azos_topology/effect-freshness"]
+energy = ["azos_topology/energy"]
 # The topology key CAPS.SIG is verified with: `crates/core/topology/build.rs`
 # takes it from `TOPOLOGY_PUBKEY_PATH`, or from `tools/keys/test_pub.bin` with
 # this feature (the QEMU images). Without either the build fails, as for the
@@ -36,6 +43,8 @@ getrandom02 = { package = "getrandom", version = "0.2", features = ["custom"] }
 dev-key = ["azos_topology/dev-key"]
 # Host-suite canary (tests/host/pkg-tests), never built into the image: the installer stages for any caller.
 pkg-stage-gate-canary = []
+# Canary: a file handle is cut to 32 bits, so the capability it names is not the one opened.
+pkg-handle-narrow-canary = []
 
 # rustls-rustcrypto 0.0.2-alpha pulls rustls-webpki 0.102 (RustSec); the local copy takes the
 # algorithm identifiers from rustls-pki-types instead (third_party/patches/rustls-rustcrypto).
@@ -65,3 +74,4 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("azos"))
 # whole-system update's switch need them.
 default = "!HWCLASS_EMBEDDED"
 depends = "BOOT_SLOTS"
+check_addons = ["dev-key", "profile-actuation", "foreign-drivers-lx", "effect-leases", "effect-freshness", "energy"]

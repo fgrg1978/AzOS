@@ -62,46 +62,13 @@ fn a_linux_row_with_a_hardware_capability_is_refused() {
 #[test]
 fn built_in_rows_are_native_but_the_linux_test_row() {
     let topo = default_minimal();
-    use azos_topology::builder::{BUSYBOX_ROW, LXTHR_ROW};
+    use azos_topology::builder::LXTHR_ROW;
     let hello = cfg!(feature = "linux-abi-test") && azos_limits::PERSONALITY_LINUX;
-    let rows = [("LXHELLO.ELF", hello), ("BUSYBOX.ELF", BUSYBOX_ROW), ("LXTHR.ELF", LXTHR_ROW)];
+    let rows = [("LXHELLO.ELF", hello), ("LXTHR.ELF", LXTHR_ROW)];
     for (name, enabled) in rows {
         let row = topo.tasks().iter().find(|t| t.name.as_str() == name);
         assert_eq!(row.map(|t| t.abi), enabled.then_some(PersonalityId::LINUX), "{name}");
     }
     assert!(topo.tasks().iter().filter(|t| !rows.iter().any(|(name, _)| *name == t.name.as_str()))
         .all(|t| t.abi == PersonalityId::NATIVE));
-}
-
-/// The BusyBox row is not gate-only. It is there exactly when the
-/// `.config` says `BUSYBOX` (or the gate asks), with the personality; it
-/// holds its writable scratch and no hardware; and the shell holds the grant to start
-/// it exactly then. A deployment that ships BusyBox can run it from the
-/// shell; one that does not has neither the row nor the grant.
-///
-/// **Canary:** drop `azos_limits::BUSYBOX` from `BUSYBOX_ROW` and run
-/// with a `.config` that sets `BUSYBOX`: red.
-#[test]
-fn the_busybox_row_and_the_shell_grant_follow_the_config() {
-    use azos_abi::cap::{CapKind, CapPerms};
-    let expect = (cfg!(feature = "linux-busybox-test") || azos_limits::BUSYBOX) && azos_limits::PERSONALITY_LINUX;
-    assert_eq!(azos_topology::builder::BUSYBOX_ROW, expect);
-    let topo = default_minimal();
-    let row = topo.tasks().iter().find(|t| t.name.as_bytes() == b"BUSYBOX.ELF");
-    assert_eq!(row.is_some(), expect, "the BUSYBOX.ELF row");
-    if let Some(r) = row {
-        assert_eq!(r.abi, PersonalityId::LINUX);
-        let scratch: &[u8] = if azos_limits::SHARED_TMP { azos_topology::builder::SCRATCH_ROOT } else { b"/tmp/BUSYBOX" };
-        assert!(topo.caps_of(r).iter().any(|c| c.kind == CapKind::Node && c.target.as_bytes() == scratch && c.grant_perms() == CapPerms::RW));
-        assert!(topo.caps_of(r).iter().all(|c| foreign_row_may_hold(c.kind)));
-    }
-    let sh = topo.tasks().iter().find(|t| t.name.as_bytes() == b"SH.ELF");
-    let Some(sh) = sh else {
-        assert!(!azos_limits::USERSPACE_SH, "configured shell row missing");
-        return;
-    };
-    let grant = topo.caps_of(sh).iter().any(|c| {
-        c.kind == CapKind::Node && c.perms.contains(CapPerms::EXEC) && c.target.as_bytes() == b"BUSYBOX.ELF"
-    });
-    assert_eq!(grant, expect && azos_limits::USERSPACE_SH && !azos_limits::CONSOLE_LOCKDOWN, "the shell's launch grant for BUSYBOX.ELF");
 }

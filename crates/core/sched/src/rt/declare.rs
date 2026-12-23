@@ -86,6 +86,10 @@ fn declare_booked(idx: usize, level: u32, runtime_us: u64, period_us: u64, defer
         };
         let (mut load, cpu) = admit_fit(Cand { fp: Some(cand), dl: None }, online, mask, density, true, |_| true)
             .map_err(|e| raced(e, &mut cause))?;
+        if cpu_left(cpu) {
+            cause = BUSY_CPU_LEFT;
+            return Err(Refusal::Busy);
+        }
         if (0..ncpu()).any(|c| slot_of(c, idx).is_some() || fp_slot_of(c, idx).is_some()) {
             cause = BUSY_BOOKED;
             return Err(Refusal::Busy);
@@ -107,9 +111,9 @@ fn declare_booked(idx: usize, level: u32, runtime_us: u64, period_us: u64, defer
         });
         let prev_affinity = t.affinity();
         t.set_affinity(cpu as i8);
+        crate::scheduler::band_reaccount(idx);
         load[cpu].total_ppm = load[cpu].total_ppm.saturating_add(density);
         load[cpu].band_ppm = load[cpu].band_ppm.saturating_add(density);
-        #[cfg(feature = "energy")]
         ADMITTED_PPM[cpu].store(load[cpu].total_ppm, Ordering::Relaxed);
         rt_cpu(cpu).fp_set[k].store(idx, Ordering::Release);
         FLAGS[cpu].fetch_or(F_FP, Ordering::Release);

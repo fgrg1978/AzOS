@@ -36,9 +36,16 @@ package.toml (TOML; paths relative to the file):
     [api]                               # lowest level needed of each IDL interface
     Names = 1
 
-    [image."ACME.ELF"]                  # 8.3, upper case, .ELF; exactly one row each
+    [image."ACME.ELF"]                  # upper case, .ELF, at most 28 before it (a name above 8.3 requires metadata minor 4 or later); its row has its name
     path = "out/acme.elf"
     licence = "Apache-2.0 OR MIT"
+    syscalls = [2, 8, 20]               # optional: the calls it makes, by number, in order; it loses the others
+    ops = [33025]                       # optional: the invoke ops it makes
+
+    [image."HELPER.ELF"]
+    path = "out/helper.elf"
+    licence = "Apache-2.0"
+    row = "ACME.ELF"                    # optional: it runs under the row of that image, and has none of its own
 
     [[component]]                       # third-party code inside the images (SBOM)
     name = "libfoo"
@@ -82,7 +89,7 @@ try:
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 except ImportError:
-    print("error: install the 'cryptography' package: pip install cryptography", file=sys.stderr)
+    print("error: install the 'cryptography' package: pip install --require-hashes -r tools/build/requirements-build.txt", file=sys.stderr)
     sys.exit(2)
 
 ROOT = Path(azos_tools.ROOT).resolve()
@@ -103,6 +110,12 @@ NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
 VERSION_RE = re.compile(r"^[A-Za-z0-9._+-]{1,24}$")
 IFACE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]{0,23}$")
 IMAGE_RE = re.compile(r"^[A-Z0-9_]{1,8}\.ELF$")
+# From metadata minor 4 an image name may be longer than 8.3 (crates/core/pkg/src/meta.rs, LONG_IMAGE_NAME_META_MINOR);
+# the kernel holds the real bound (a row name, Kconfig TOPOLOGY_NAME_MAX), this is the longest a package file name allows.
+ROW_MINOR = 1
+LONG_NAME_MINOR = 4
+CALLS_MINOR = 5
+LONG_IMAGE_RE = re.compile(r"^[A-Z0-9_]{1,28}\.ELF$")
 
 
 class Refused(Exception):
@@ -271,6 +284,35 @@ def rows_ok(rows: bytes) -> list:
     return names
 
 
+CALL_KEYS = ("syscalls", "ops")
+
+
+def row_marks_ok(marks: dict, rows: list) -> None:
+    """One row per image without a mark, and every mark names such an image (meta.rs, admit.rs)."""
+    leaders = sorted(n for n, r in marks.items() if r is None)
+    if any(r is not None and r not in leaders for r in marks.values()):
+        raise Refused("an image runs under the row of an image that is not in the package or has no row itself")
+    if sorted(rows) != leaders:
+        raise Refused(f"rows {sorted(rows)} and the images with a row {leaders} are not one to one")
+
+
+def twins_ok(images: list) -> None:
+    """The device finds a program by its digest, so one digest has one row and one list of calls (`binding_conflict`).
+    `images`: (name, digest, row or None, calls)."""
+    seen = {}
+    for name, digest, row, calls in images:
+        said = (row or name, {k: calls[k] for k in CALL_KEYS if k in calls})
+        if seen.setdefault(digest, said) != said:
+            raise Refused(f"image {name} is another image's bytes under another row or with other calls")
+
+
+def call_list(v, what) -> list:
+    """A list of call numbers as meta.rs reads it: 16 bits each, in order, none twice."""
+    if not isinstance(v, list) or any(type(n) is not int or not 0 <= n <= 0xFFFF for n in v) or v != sorted(set(v)):
+        raise Refused(f"{what} = {v!r}: numbers up to 65535, in order, none twice")
+    return v
+
+
 def load_spec(path: Path) -> dict:
     spec = tomllib.loads(path.read_text())
     pk = spec.get("package") or {}
@@ -289,23 +331,24 @@ def load_spec(path: Path) -> dict:
     for n, lvl in api.items():
         if not IFACE_RE.match(n) or not isinstance(lvl, int) or not 0 < lvl <= 0xFFFF:
             raise Refused(f"[api] {n} = {lvl!r}")
-    images = []
+    images, calls, marks = [], {}, {}
     for name, im in spec.get("image", {}).items():
-        if not IMAGE_RE.match(name):
-            raise Refused(f"image {name!r}: 8.3, upper case, .ELF")
+        if not LONG_IMAGE_RE.match(name):
+            raise Refused(f"image {name!r}: upper case, at most 28 before .ELF")
         if "path" not in im or "licence" not in im:
             raise Refused(f"image {name}: path and licence are required")
         data = (base / im["path"]).read_bytes()
         if not data:
             raise Refused(f"image {name} is empty")
         images.append((name, data, im["licence"]))
+        calls[name] = {k: call_list(im[k], f"image {name}: {k}") for k in CALL_KEYS if k in im}
+        marks[name] = im.get("row")
     if not images:
         raise Refused("a package carries at least one image")
     rows = (base / pk["rows"]).read_bytes()
-    row_names = rows_ok(rows)
-    if sorted(row_names) != sorted(n for n, _, _ in images):
-        raise Refused(f"rows {sorted(row_names)} and images {sorted(n for n, _, _ in images)} are not one to one")
-    return {"pk": pk, "api": api, "images": images, "rows": rows, "components": spec.get("component", []),
+    row_marks_ok(marks, rows_ok(rows))
+    twins_ok([(n, sha(data), marks[n], calls[n]) for n, data, _ in images])
+    return {"pk": pk, "api": api, "images": images, "calls": calls, "marks": marks, "rows": rows, "components": spec.get("component", []),
             "sbom": spec.get("sbom", {}), "base": base, "abi": pk.get("abi", None), "epoch": pk.get("sec_epoch", 0)}
 
 
@@ -376,14 +419,18 @@ def make_meta(spec, sbom: bytes) -> bytes:
     pk = spec["pk"]
     abi = spec["abi"] if spec["abi"] is not None else abi_version()
     hw = ", ".join(f'"{h}"' for h in pk["hardware"])
+    long_names = any(not IMAGE_RE.match(n) for n, _, _ in spec["images"])
+    minor = CALLS_MINOR if any(spec["calls"].values()) else LONG_NAME_MINOR if long_names else ROW_MINOR if any(spec["marks"].values()) else 0
     out = [
-        "format = 1", f'name = "{pk["name"]}"', f'version = "{pk["version"]}"', f"abi = {abi}",
+        f'format = "1.{minor}"', f'name = "{pk["name"]}"', f'version = "{pk["version"]}"', f"abi = {abi}",
         f"sec_epoch = {spec['epoch']}", f"hardware = [{hw}]", f'sbom_sha256 = "{sha(sbom).hex()}"',
     ]
     if spec["api"]:
         out += ["", "[api]"] + [f"{n} = {lvl}" for n, lvl in spec["api"].items()]
     for name, data, _ in spec["images"]:
         out += ["", f"[image.{name}]", f"size = {len(data)}", f'sha256 = "{sha(data).hex()}"']
+        out += [f'row = "{spec["marks"][name]}"'] if spec["marks"][name] else []
+        out += [f"{k} = [{', '.join(map(str, v))}]" for k, v in spec["calls"][name].items()]
     return ("\n".join(out) + "\n").encode()
 
 
@@ -394,7 +441,7 @@ def parse_meta(meta: bytes) -> dict:
     except UnicodeDecodeError:
         raise Refused("metadata: not UTF-8")
     top, api, images = {}, {}, {}
-    sect, cur = "top", None
+    sect, cur, minor = "top", None, 0
 
     def quoted(v):
         m = re.fullmatch(r'"([^"\\]*)"', v)
@@ -421,7 +468,7 @@ def parse_meta(meta: bytes) -> dict:
                 sect = "api"
             elif inner.startswith("image."):
                 n = inner[len("image."):]
-                if not IMAGE_RE.match(n) or n in images:
+                if not (LONG_IMAGE_RE if minor >= LONG_NAME_MINOR else IMAGE_RE).match(n) or n in images:
                     raise Refused(f"metadata: image {n!r}")
                 cur = images.setdefault(n, {})
                 sect = "image"
@@ -436,7 +483,14 @@ def parse_meta(meta: bytes) -> dict:
                 raise Refused("metadata: format leads")
             if k in top or k not in ("format", "name", "version", "abi", "sec_epoch", "hardware", "sbom_sha256"):
                 raise Refused(f"metadata: key {k!r}")
-            if k in ("abi", "format", "sec_epoch"):
+            if k == "format":
+                if re.fullmatch(r"(0|[1-9][0-9]{0,9})\..*", v):
+                    raise Refused('metadata: format is a string, write format = "1.0"')
+                if v not in ("1", '"1.0"', f'"1.{ROW_MINOR}"', f'"1.{LONG_NAME_MINOR}"', f'"1.{CALLS_MINOR}"'):
+                    raise Refused("metadata: unsupported format")
+                minor = 0 if v == "1" else int(v[3:-1])
+                top[k] = 1
+            elif k in ("abi", "sec_epoch"):
                 top[k] = uint(v)
             elif k == "hardware":
                 m = re.fullmatch(r"\[(.*)\]", v)
@@ -452,9 +506,17 @@ def parse_meta(meta: bytes) -> dict:
             if not 0 < api[k] <= 0xFFFF:
                 raise Refused(f"metadata: level of {k}")
         else:
-            if k not in ("size", "sha256") or k in cur:
+            keys = ("size", "sha256", *(("row",) if minor >= ROW_MINOR else ()), *(CALL_KEYS if minor >= CALLS_MINOR else ()))
+            if k not in keys or k in cur:
                 raise Refused(f"metadata: image key {k!r}")
-            cur[k] = uint(v) if k == "size" else quoted(v)
+            if k in CALL_KEYS:
+                m = re.fullmatch(r"\[(.*)\]", v)
+                if not m:
+                    raise Refused(f"metadata: {k}")
+                items = m.group(1).strip(" \t")
+                cur[k] = call_list([uint(x.strip(" \t")) for x in items.split(",")] if items else [], f"metadata: {k}")
+            else:
+                cur[k] = uint(v) if k == "size" else quoted(v)
     if len(top) != 7 or top["format"] != 1 or not images:
         raise Refused("metadata: missing keys or no image")
     if not NAME_RE.match(top["name"]) or not VERSION_RE.match(top["version"]):
@@ -465,7 +527,7 @@ def parse_meta(meta: bytes) -> dict:
     if not re.fullmatch(r"[0-9a-f]{64}", top["sbom_sha256"]):
         raise Refused("metadata: sbom_sha256")
     for n, im in images.items():
-        if set(im) != {"size", "sha256"} or not im["size"] or not re.fullmatch(r"[0-9a-f]{64}", im["sha256"]):
+        if set(im) - {"row", *CALL_KEYS} != {"size", "sha256"} or not im["size"] or not re.fullmatch(r"[0-9a-f]{64}", im["sha256"]):
             raise Refused(f"metadata: image {n!r}")
     return {**top, "api": api, "image": images}
 
@@ -573,8 +635,8 @@ def check(data: bytes, signers: set, sbom: bytes | None):
         if sha(p["images"][at:at + size]).hex() != meta["image"][n]["sha256"]:
             raise Refused(f"image {n} is not the signed one")
         at += size
-    if sorted(rows_ok(p["rows"])) != sorted(names):
-        raise Refused("rows and images are not one to one")
+    row_marks_ok({n: meta["image"][n].get("row") for n in names}, rows_ok(p["rows"]))
+    twins_ok([(n, im["sha256"], im.get("row"), im) for n, im in meta["image"].items()])
     if sbom is not None and sha(sbom).hex() != meta["sbom_sha256"]:
         raise Refused("the SBOM is not the one the manifest names")
     return p, meta, kid
@@ -726,6 +788,37 @@ def cmd_selftest(_):
         expect("trailing byte", lambda: check(signed + b"\0", good, sbom))
         expect("unknown algorithm", lambda: check(signed[:6] + b"\x02\x00" + signed[8:], good, sbom))
         expect("foreign section", lambda: rows_ok(b"[operator]\npubkey = \"00\"\n"))
+        meta = make_meta(spec, sbom)
+        parse_meta(meta.replace(b'format = "1.0"', b"format = 1", 1))
+        expect("format as a float", lambda: parse_meta(meta.replace(b'format = "1.0"', b"format = 1.0", 1)))
+        spec["calls"]["ACME.ELF"] = {"syscalls": [2, 8], "ops": []}
+        told = make_meta(spec, sbom)
+        assert parse_meta(told)["image"]["ACME.ELF"]["syscalls"] == [2, 8], "the declared calls do not read back"
+        expect("calls in an older format", lambda: parse_meta(told.replace(f'format = "1.{CALLS_MINOR}"'.encode(), f'format = "1.{LONG_NAME_MINOR}"'.encode(), 1)))
+        expect("calls out of order", lambda: parse_meta(told.replace(b"[2, 8]", b"[8, 2]", 1)))
+        expect("format 1.2", lambda: parse_meta(meta.replace(b'format = "1.0"', b'format = "1.2"', 1)))
+        pair = dict(spec, images=[*spec["images"], ("HELPER.ELF", b"h", "MIT")], calls={"ACME.ELF": {}, "HELPER.ELF": {}},
+                    marks={"ACME.ELF": None, "HELPER.ELF": "ACME.ELF"})
+        pair_meta = make_meta(pair, sbom)
+        assert pair_meta.startswith(f'format = "1.{ROW_MINOR}"\n'.encode())
+        assert parse_meta(pair_meta)["image"]["HELPER.ELF"]["row"] == "ACME.ELF", "the row does not read back"
+        expect("a row key in an older format", lambda: parse_meta(pair_meta.replace(b'"1.1"', b'"1.0"', 1)))
+        row_marks_ok(pair["marks"], ["ACME.ELF"])
+        expect("a set with a row for each image", lambda: row_marks_ok(pair["marks"], ["ACME.ELF", "HELPER.ELF"]))
+        expect("the row of an image that is not there", lambda: row_marks_ok({"ACME.ELF": None, "HELPER.ELF": "OTHER.ELF"}, ["ACME.ELF"]))
+        twins_ok([("A.ELF", "d", None, {"ops": [1]}), ("B.ELF", "d", "A.ELF", {"ops": [1]}), ("C.ELF", "e", None, {})])
+        expect("a digest under two rows", lambda: twins_ok([("A.ELF", "d", None, {}), ("B.ELF", "d", None, {})]))
+        expect("a digest with other calls", lambda: twins_ok([("A.ELF", "d", None, {}), ("B.ELF", "d", "A.ELF", {"ops": []})]))
+        expect("the row of an image with none", lambda: row_marks_ok({"A.ELF": None, "B.ELF": "A.ELF", "C.ELF": "B.ELF"}, ["A.ELF"]))
+        long_meta = meta.replace(b"ACME.ELF", b"ACME_VISION_DAEMON.ELF")
+        expect("a long image name at minor 0", lambda: parse_meta(long_meta))
+        parse_meta(long_meta.replace(b'format = "1.0"', f'format = "1.{LONG_NAME_MINOR}"'.encode(), 1))
+        long_name = "ACME_VISION_DAEMON.ELF"
+        both = dict(spec, images=[(long_name, data, licence) for _, data, licence in spec["images"]],
+                    calls={long_name: spec["calls"]["ACME.ELF"]}, marks={long_name: None})
+        both_meta = make_meta(both, sbom)
+        assert both_meta.startswith(f'format = "1.{CALLS_MINOR}"\n'.encode())
+        assert parse_meta(both_meta)["image"][long_name]["ops"] == []
         pid = "ab" * 32
         index_body(1, 1, 2, [("a", "1.0", "0.9", pid, "A.PKG")])
         expect("floor without an order", lambda: index_body(1, 1, 2, [("a", "1.0", "1.0-rc1", pid, "A.PKG")]))

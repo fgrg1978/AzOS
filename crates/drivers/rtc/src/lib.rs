@@ -8,11 +8,13 @@
 //! MC146818 (PC, BCD or binary) and PCF8563 (I2C, BCD) go through [`civil`].
 //! [`Error::Lost`] is a chip that knows its time is gone. A valid wrong time is returned as read.
 //! `RTC_FLOOR_YEAR` is applied by the boot step, not here.
+//! An [`Alarm`] fires once, at a whole second strictly after the chip's present time; a time in the past, or farther than the chip can express, is [`Error::Range`].
 //! Both placements share one generated source (`DRV_RTC_PLACEMENT`); the ring-3 host carries [`SOURCE_MARKER`].
 
 include!(concat!(env!("OUT_DIR"), "/chip_source.rs"));
 
 pub mod civil;
+pub mod efi;
 pub mod goldfish;
 pub mod mc146818;
 pub mod pcf8563;
@@ -39,6 +41,16 @@ pub trait Rtc {
     fn read(&mut self) -> Result<u64, Error>;
     /// The chip counts on from the instant of the write.
     fn set(&mut self, unix_secs: u64) -> Result<(), Error>;
+}
+
+/// A one-shot wake alarm on the chip that holds the time.
+pub trait Alarm: Rtc {
+    /// Fire once at `unix_secs`, replacing an armed alarm.
+    fn set_alarm(&mut self, unix_secs: u64) -> Result<(), Error>;
+    /// Disarm and drop an interrupt not yet taken.
+    fn clear_alarm(&mut self) -> Result<(), Error>;
+    /// Whether the armed alarm fired; true once per alarm, and it acknowledges the chip's interrupt.
+    fn alarm_irq(&mut self) -> Result<bool, Error>;
 }
 
 /// Nanoseconds in a second.

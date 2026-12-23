@@ -13,6 +13,7 @@ const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow che
 mod bmc;
 mod l2;
 mod link;
+mod masters;
 mod port;
 mod queue;
 mod wire;
@@ -23,6 +24,7 @@ use azos_abi::time::ClockId;
 use azos_inspect_lib::Inspector;
 use azos_libsys as sys;
 use core::fmt::Write;
+use masters::Masters;
 use port::{Config, Event, Host, Port, Sampled};
 use sys::dev::{ClockCall, ClockClient, Ep};
 
@@ -65,14 +67,39 @@ fn read_domain() -> Option<u64> {
     tree.read_u64("clock/ptp_domain").ok()?
 }
 
+/// A list of grandmaster identities from the `[clock]` view: empty when the row lists none, `None` when the node is there and holds no readable identity.
+fn read_identities(tree: &mut Inspector<'_>, path: &str) -> Option<([masters::Identity; masters::MAX], usize)> {
+    let mut out = [[0u8; 8]; masters::MAX];
+    match tree.read(path) {
+        Ok(None) => Some((out, 0)),
+        Ok(Some((_, azos_inspect_lib::Value::Str(s)))) => match masters::parse_list(s.as_bytes(), &mut out) {
+            0 => None,
+            n => Some((out, n)),
+        },
+        _ => None,
+    }
+}
+
+/// `clock/masters` and `clock/trusted` of the `[clock]` view. A list that is declared and cannot be read follows no grandmaster and trusts none.
+fn read_masters() -> Masters {
+    let Ok(m) = sys::inspect_map(azos_abi::cap::SHM_INSPECT_CLOCK) else { return Masters::NONE };
+    // SAFETY: as in `read_domain`.
+    let Ok(mut tree) = (unsafe { Inspector::from_mapped(m, None) }) else { return Masters::NONE };
+    let Some((listed, n)) = read_identities(&mut tree, "clock/masters") else { return Masters::NONE };
+    let (trusted, t) = read_identities(&mut tree, "clock/trusted").unwrap_or(([[0; 8]; masters::MAX], 0));
+    Masters::new(&listed[..n], &trusted[..t])
+}
+
 enum Link {
     Eth(queue::Queue),
     /// Two group sockets: `event` on the event port, `general` on the general port.
-    Udp { event: u32, general: u32 },
+    Udp { event: sys::HandleWord, general: sys::HandleWord },
 }
 
 struct Env {
     clock: ClockClient<Ep>,
+    /// The `clock.ptp.pinned` endpoint, when the row holds it.
+    pinned: Option<ClockClient<Ep>>,
     link: Link,
 }
 
@@ -93,13 +120,17 @@ impl Host for Env {
             Link::Udp { event, .. } => {
                 // Event message, so it leaves on port 319. Stamp it as late as the call allows.
                 let t = wall();
-                (sys::sendto_typed(*event, msg, Some(&sys::SockAddr::v4(link::GROUP, link::PORT_EVENT))) > 0).then_some(t)
+                sys::net::send_to(*event, msg, &sys::SockAddr::v4(link::GROUP, link::PORT_EVENT)).is_ok_and(|n| n > 0).then_some(t)
             }
         }
     }
 
-    fn sample(&mut self, offset_ns: i64, delay_ns: u64) -> Sampled {
-        match sys::dev::value(self.clock.sample(offset_ns, delay_ns, sys::dev::clock::SOURCE_PTP)) {
+    fn sample(&mut self, offset_ns: i64, delay_ns: u64, trusted: bool) -> Sampled {
+        let (clock, source) = match (&mut self.pinned, trusted) {
+            (Some(pinned), true) => (pinned, sys::dev::clock::SOURCE_PTP_PINNED),
+            _ => (&mut self.clock, sys::dev::clock::SOURCE_PTP),
+        };
+        match sys::dev::value(clock.sample(offset_ns, delay_ns, source)) {
             Ok(sys::dev::clock::SLEWED) => Sampled::Slewed,
             Ok(sys::dev::clock::STEPPED) => Sampled::Stepped,
             Ok(sys::dev::clock::FILTERED) => Sampled::Filtered,
@@ -113,6 +144,7 @@ impl Host for Env {
             Event::Master(id) => say(format_args!("[ptpd] following grandmaster {:02x?}", id)),
             Event::MasterLost => say(format_args!("[ptpd] master lost")),
             Event::NoUtc => say(format_args!("[ptpd] master states no valid UTC offset on the PTP timescale: no sample")),
+            Event::Ignored(id) => say(format_args!("[ptpd] grandmaster {:02x?} is not in the [clock] row's masters: ignored", id)),
             Event::Sample { offset_ns, delay_ns, how } => {
                 say(format_args!("[ptpd] offset {} ns, round trip {} ns: {:?}", offset_ns, delay_ns, how))
             }
@@ -120,30 +152,23 @@ impl Host for Env {
     }
 }
 
-fn udp(port: u16) -> Option<u32> {
-    let cap = sys::socket_typed(sys::SocketKind::UDP4, None);
-    if cap < 0 {
-        return None;
-    }
-    let cap = cap as u32;
-    if sys::bind_typed(cap, &sys::SockAddr::v4([0, 0, 0, 0], port)) < 0 || sys::mcast_join_typed(cap, link::GROUP) < 0 {
-        let _ = sys::close_typed(cap);
-        return None;
-    }
-    Some(cap)
+fn udp(port: u16) -> Option<sys::HandleWord> {
+    let cap = sys::net::datagram(&sys::SockAddr::v4([0, 0, 0, 0], port)).ok()?;
+    sys::net::join(&cap, link::GROUP).ok()?;
+    Some(cap.into_raw())
 }
 
 /// Both sockets, and a clock identity from the node's address. Wait for an address and retry a busy port: `OnFailure` would only restart that same wait.
-fn open() -> (u32, u32, [u8; 8]) {
+fn open() -> (sys::HandleWord, sys::HandleWord, [u8; 8]) {
     let mut told = false;
     loop {
-        let ip = sys::net_getip();
-        if ip > 0 {
+        let ip = sys::net::address().unwrap_or(0);
+        if ip != 0 {
             if let Some(event) = udp(link::PORT_EVENT) {
                 if let Some(general) = udp(link::PORT_GENERAL) {
-                    return (event, general, link::ip_identity((ip as u32).to_be_bytes()));
+                    return (event, general, link::ip_identity(ip.to_be_bytes()));
                 }
-                let _ = sys::close_typed(event);
+                let _ = sys::caps::close(event);
             }
             if !told {
                 told = true;
@@ -176,14 +201,11 @@ fn drain(env: &mut Env, port: &mut Port) -> bool {
     let mut any = false;
     for sock in [event, general] {
         for _ in 0..BURST {
-            let n = sys::recvfrom_typed(sock, &mut buf, None);
-            if n <= 0 {
-                break;
-            }
+            let Ok(n @ 1..) = sys::net::recv_from(sock, &mut buf, None) else { break };
             // Read the arrival time before anything else, so later work stays out of the stamp.
             let (now, t_rx) = (sys::vdso_now_ns(), wall());
             any = true;
-            port.rx(env, now, t_rx, &buf[..n as usize]);
+            port.rx(env, now, t_rx, &buf[..n]);
         }
     }
     any
@@ -196,7 +218,7 @@ fn main() -> ! {
         say(format_args!("[ptpd] the [clock] row declares no ptp_domain: this node takes no part in PTP"));
         sys::exit(0);
     };
-    let Some(ep) = sys::dev::lookup(sys::dev::key::CLOCK, 0) else {
+    let Some(ep) = sys::dev::lookup(sys::dev::key::CLOCK, sys::dev::clock::SOURCE_PTP) else {
         say(format_args!("[ptpd] the row holds no clock endpoint: nothing to steer, not running (a topology to fix, not a failure to restart)"));
         sys::exit(0);
     };
@@ -220,8 +242,9 @@ fn main() -> ! {
             (Link::Udp { event, general }, identity)
         }
     };
-    let mut env = Env { clock: ClockClient::new(Ep(ep)), link };
-    let mut port = Port::new(Config { domain, identity });
+    let pinned = sys::dev::lookup(sys::dev::key::CLOCK, sys::dev::clock::SOURCE_PTP_PINNED).map(|ep| ClockClient::new(Ep(ep)));
+    let mut env = Env { clock: ClockClient::new(Ep(ep)), pinned, link };
+    let mut port = Port::new(Config { domain, identity, masters: read_masters() });
     // Setup is done: queue or sockets, the clock endpoint, the console. Narrow to `STEADY`. A failed pledge leaves the call set as wide as it was.
     if sys::domain::pledge(STEADY).is_err() {
         say(format_args!("[ptpd] cannot narrow to the steady state: running with the full call set"));

@@ -10,3 +10,9 @@ pub mod sink;
 pub use pixels::{jpeg_size, yuyv_luma};
 pub use pool::{FrameId, FramePool, FrameRef, NoRoom, Policy};
 pub use sink::{FrameFormat, FrameInfo, FrameSink};
+
+/// Capture size of the camera path: a compressed frame of it fits the 115200-baud UART bridge.
+pub const JPEG_CAP_W: usize = 160;
+pub const JPEG_CAP_H: usize = 120;
+/// Largest JPEG the capture path writes into a frame.
+pub const JPEG_MAX_SIZE: usize = 320 * 240 / 4;

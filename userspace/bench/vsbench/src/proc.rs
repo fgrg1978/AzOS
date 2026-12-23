@@ -357,7 +357,7 @@ const WIN_MSG: usize = 16;
 const PEER_MSG: usize = 32;
 
 /// Read exactly `buf.len()` bytes, yielding on a would-block (AzOS answers an empty pipe without blocking). Never inside a measured window. `false` if the descriptor failed or the bound ran out.
-fn read_full(abi: &(impl Abi + Shell), fd: u64, buf: &mut [u8]) -> bool {
+pub(crate) fn read_full(abi: &(impl Abi + Shell), fd: u64, buf: &mut [u8]) -> bool {
     let mut got = 0usize;
     let mut tries = 0u32;
     while got < buf.len() {

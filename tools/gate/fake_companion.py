@@ -40,6 +40,8 @@ import subprocess
 import sys
 import time
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "."))
+
 MAGIC = b"CL"
 
 # From crates/domains/robot/behavior/src/companion_protocol.rs. Restated rather than generated
@@ -451,7 +453,7 @@ def mode_release_payload(priv_key_path, nonce: int, device_id: bytes,
     try:
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     except ImportError:
-        print("error: install the 'cryptography' package: pip install cryptography",
+        print("error: install the 'cryptography' package: pip install --require-hashes -r tools/build/requirements-build.txt",
               file=sys.stderr)
         raise
     priv_raw = open(priv_key_path, "rb").read()

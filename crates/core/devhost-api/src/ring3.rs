@@ -29,6 +29,6 @@ pub fn serve<H: DeviceHost>(host: &H, before: impl Fn(), after: impl Fn()) -> ! 
         before();
         host.serve(&Badge(req.badge as u32), &req, &mut rep);
         after();
-        let _ = sys::ipc::reply_msg(call, &rep);
+        let _ = sys::ipc::reply_msg(call, &mut rep);
     }
 }

@@ -58,6 +58,7 @@ pub mod errno {
     pub const ESRCH: i64 = 3;
     pub const EINTR: i64 = 4;
     pub const EIO: i64 = 5;
+    pub const E2BIG: i64 = 7;
     pub const EBADF: i64 = 9;
     pub const ECHILD: i64 = 10;
     pub const EAGAIN: i64 = 11;
@@ -82,15 +83,21 @@ pub mod errno {
     pub const EDEADLK: i64 = 35;
     pub const ENOEXEC: i64 = 8;
     pub const ENODEV: i64 = 19;
+    pub const EMSGSIZE: i64 = 90;
     pub const EDQUOT: i64 = 122;
     pub const ETIMEDOUT: i64 = 110;
     pub const ECANCELED: i64 = 125;
     pub const EPROTONOSUPPORT: i64 = 93;
     pub const EAFNOSUPPORT: i64 = 97;
+    pub const EXDEV: i64 = 18;
+    pub const EFBIG: i64 = 27;
+    pub const ELOOP: i64 = 40;
+    pub const ECONNRESET: i64 = 104;
+    pub const EHOSTUNREACH: i64 = 113;
 }
 
 /// Linux errno of every native [`Status::ALL`](azos_abi::error::Status::ALL), in that order. The length matches `ALL`. The assertion below fails the build until a new status has a row.
-/// `Refused` is the generic refusal. [`errno_from_native`] uses the caller's errno, or `EPERM` when the caller has none. An unresolved capability, or an endpoint destroyed under the call, is a bad descriptor. A missing right or a topology refusal is `EACCES`. A safety or integrity refusal is `EPERM`. A serving task that died is `EPIPE`, and raises `SIGPIPE`, the same as a broken pipe. A refusal a retry can clear is `EAGAIN`. End of stream is a clean end on a call that has one ([`read_from_native`]). A result a Linux program has no name for is `EIO`.
+/// `Refused` is the generic refusal. [`errno_from_native`] uses the caller's errno, or `EPERM` when the caller has none. An unresolved capability, or an endpoint destroyed under the call, is a bad descriptor. A missing right or a topology refusal is `EACCES`. A safety, containment or integrity refusal is `EPERM`. A serving task that died is `EPIPE`, and raises `SIGPIPE`, the same as a broken pipe. A refusal a retry can clear is `EAGAIN`. End of stream is a clean end on a call that has one ([`read_from_native`]). A result a Linux program has no name for is `EIO`.
 pub const STATUS_ERRNO: [(azos_abi::error::Status, i64); azos_abi::error::Status::ALL.len()] = {
     use azos_abi::error::Status as N;
     use errno::*;
@@ -144,6 +151,16 @@ pub const STATUS_ERRNO: [(azos_abi::error::Status, i64); azos_abi::error::Status
         (N::Replay, EPERM),
         (N::Signature, EPERM),
         (N::Rollback, EPERM),
+        (N::MessageTooLong, EMSGSIZE),
+        (N::Medium, EIO),
+        (N::DataCheck, EIO),
+        (N::IsaFeature, ENOSYS),
+        (N::Contained, EPERM),
+        (N::CrossDevice, EXDEV),
+        (N::FileTooLarge, EFBIG),
+        (N::LinkLoop, ELOOP),
+        (N::PeerReset, ECONNRESET),
+        (N::Unreachable, EHOSTUNREACH),
     ]
 };
 
@@ -175,6 +192,16 @@ pub fn errno_from_native(ret: i64, generic: i64) -> i64 {
         Some(s) => -errno_of_status(s),
         None if cfg!(feature = "errno-passthrough-canary") => ret,
         None => -errno::EIO,
+    }
+}
+
+/// A native mapping call as `mmap` answers it. The manual page has `ENOMEM` for every limit: a spent budget and a full table
+/// of memory objects too, not the `EDQUOT` and `EMFILE` of [`STATUS_ERRNO`].
+pub fn map_from_native(ret: i64) -> i64 {
+    use azos_abi::error::Status as N;
+    match N::from_syscall_ret(ret) {
+        Some(N::Quota | N::TableFull) => -errno::ENOMEM,
+        _ => errno_from_native(ret, errno::ENOMEM),
     }
 }
 
@@ -450,7 +477,7 @@ pub fn cpu_set<const WORDS: usize>(pin: i8, online: usize) -> [u64; WORDS] {
     set
 }
 
-/// `struct utsname`: sysname, nodename, release, version, machine, domainname. `release` is shaped like a Linux version because musl and BusyBox parse it. The string names this personality, not a Linux kernel.
+/// `struct utsname`: sysname, nodename, release, version, machine, domainname. `release` is shaped like a Linux version because musl parses it. The string names this personality, not a Linux kernel.
 pub fn utsname_bytes(arch: Arch, nodename: &[u8]) -> [u8; UTSNAME_SIZE] {
     let mut b = [0u8; UTSNAME_SIZE];
     let mut put = |field: usize, s: &[u8]| {
@@ -570,9 +597,36 @@ pub const fn wait_status_signalled(sig: u32) -> i32 {
     (sig & 0x7f) as i32
 }
 
-/// Clock ids `clock_gettime` answers: `CLOCK_REALTIME` 0, `CLOCK_MONOTONIC` 1, `CLOCK_MONOTONIC_RAW` 4, the two `_COARSE` ids, `CLOCK_BOOTTIME` 7, and `CLOCK_TAI` 11.
-/// The C library shares these POSIX numbers, so the table lives in the native ABI. Each id is decoded with `azos_abi::time::ClockId::from_posix`.
-pub use azos_abi::time::posix_clock as clock;
+/// The `clockid_t` numbers `clock_gettime` answers; every user decodes them with [`clock::to_native`] alone.
+pub mod clock {
+    use azos_abi::time::ClockId;
+
+    /// `CLOCK_REALTIME`: wall-clock time.
+    pub const REALTIME: u64 = 0;
+    /// `CLOCK_MONOTONIC`.
+    pub const MONOTONIC: u64 = 1;
+    /// `CLOCK_MONOTONIC_RAW` (the same clock: the counter is not slewed).
+    pub const MONOTONIC_RAW: u64 = 4;
+    /// `CLOCK_REALTIME_COARSE` (read like `REALTIME`).
+    pub const REALTIME_COARSE: u64 = 5;
+    /// `CLOCK_MONOTONIC_COARSE` (read like `MONOTONIC`).
+    pub const MONOTONIC_COARSE: u64 = 6;
+    /// `CLOCK_BOOTTIME`: monotonic including suspend.
+    pub const BOOTTIME: u64 = 7;
+    /// `CLOCK_TAI`: International Atomic Time.
+    pub const TAI: u64 = 11;
+
+    /// The native clock a `clockid_t` names; `None` for a number that is not served (the CPU-time clocks, an unknown id).
+    pub const fn to_native(id: u64) -> Option<ClockId> {
+        Some(match id {
+            REALTIME | REALTIME_COARSE => ClockId::REAL,
+            MONOTONIC | MONOTONIC_RAW | MONOTONIC_COARSE => ClockId::MONO,
+            BOOTTIME => ClockId::BOOT,
+            TAI => ClockId::TAI,
+            _ => return None,
+        })
+    }
+}
 
 /// `struct timespec` as 16 bytes.
 pub fn timespec_bytes(ns: u64) -> [u8; 16] {
@@ -613,7 +667,7 @@ pub mod poll {
 }
 
 // Image facts and the initial stack belong to the loader, for every image. They live in `azos_image` and are re-exported here.
-pub use azos_image::{at, image_aux, layout_initial_stack, ImageAux, STACK_STRINGS_MAX};
+pub use azos_image::{at, image_aux, layout_initial_stack, ImageAux, initial_stack_size};
 
 /// `clone` flags the personality looks at.
 pub mod clone {
@@ -696,22 +750,25 @@ pub mod mman {
         Some(if prot & PROT_WRITE != 0 { r | Prot::WRITE } else { r })
     }
 
-    /// Protection for `mprotect`. `PROT_EXEC` is `-EACCES`: user pages have no writable-then-executable path. An undefined bit is `-EINVAL`.
+    /// Protection for `mprotect` and `mmap`. `PROT_EXEC` is `-EACCES`, the answer Linux gives a mapping its W^X policy (`PR_SET_MDWE`, a security module) refuses: user pages have no writable-then-executable path. A noexec mount's `-EPERM` is another case. An undefined bit is `-EINVAL`.
     pub fn mprotect_prot(p: u64) -> Result<Prot, i64> {
+        if p & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0 {
+            return Err(-crate::errno::EINVAL);
+        }
         if p & PROT_EXEC != 0 {
             return Err(-crate::errno::EACCES);
         }
         native_prot(p).ok_or(-crate::errno::EINVAL)
     }
 
-    /// What an anonymous private `mmap` passes on, or `-EINVAL` when we refuse before the call. Refusals: plain `MAP_FIXED`, an executable mapping (W^X), or a zero length. The address hint travels in its own argument. The flags that do go across are the pre-commit bits and `MAP_FIXED_NOREPLACE` (`MapFlags::EXACT`).
+    /// What an anonymous private `mmap` passes on, or an errno when we refuse before the call. `-EINVAL`: plain `MAP_FIXED`, a zero length or an undefined protection bit. `-EACCES`: an executable mapping (W^X). The address hint travels in its own argument. The flags that do go across are the pre-commit bits and `MAP_FIXED_NOREPLACE` (`MapFlags::EXACT`).
     /// `MAP_FIXED` replaces whatever already occupies the range. A stray address could unmap the stack, the heap, the vDSO, or the runtime's pages, and nothing in this tree asks for it. `MAP_FIXED_NOREPLACE`, alone or overriding `MAP_FIXED` as Linux does, places exactly and cannot clobber: the address, or `-EEXIST`.
     pub fn anon_map_flags(len: u64, prot: u64, flags: u64) -> Result<(Prot, MapFlags), i64> {
         let fixed = flags & MAP_FIXED != 0 && flags & MAP_FIXED_NOREPLACE == 0;
         if fixed || len == 0 {
             return Err(-crate::errno::EINVAL);
         }
-        let Some(p) = native_prot(prot) else { return Err(-crate::errno::EINVAL) };
+        let p = mprotect_prot(prot)?;
         let mut f = MapFlags::NONE;
         for (linux, bit) in [(MAP_POPULATE, MapFlags::POPULATE), (MAP_LOCKED, MapFlags::LOCKED), (MAP_FIXED_NOREPLACE, MapFlags::EXACT)] {
             if flags & linux != 0 {
@@ -732,13 +789,13 @@ pub mod mman {
         Ok(Some(addr))
     }
 
-    /// What a file-backed `mmap` passes to the kernel's `NODE_MMAP`, or `-EINVAL` when we refuse first. Refusals: `MAP_FIXED` and `MAP_FIXED_NOREPLACE` (the kernel places a file mapping), an executable mapping (W^X), or a zero length.
+    /// What a file-backed `mmap` passes to the kernel's `NODE_MMAP`, or an errno when we refuse first. `-EINVAL`: `MAP_FIXED` and `MAP_FIXED_NOREPLACE` (the kernel places a file mapping), a zero length or an undefined protection bit. `-EACCES`: an executable mapping (W^X).
     /// Only `MAP_SHARED` and `MAP_PRIVATE` are forwarded. The kernel wants exactly one of them.
     pub fn file_map_flags(len: u64, prot: u64, flags: u64) -> Result<(Prot, MapFlags), i64> {
         if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0 || len == 0 {
             return Err(-crate::errno::EINVAL);
         }
-        let Some(p) = native_prot(prot) else { return Err(-crate::errno::EINVAL) };
+        let p = mprotect_prot(prot)?;
         let mut f = MapFlags::NONE;
         for (linux, bit) in [(MAP_SHARED, MapFlags::SHARED), (MAP_PRIVATE, MapFlags::PRIVATE)] {
             if flags & linux != 0 {

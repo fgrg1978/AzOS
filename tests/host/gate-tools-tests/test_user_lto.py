@@ -10,7 +10,8 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[3]
-sys.path.insert(0, str(ROOT / "tools/lint"))
+sys.path.insert(0, str(ROOT / "tools/lib"))
+import azos_tools  # noqa: E402,F401  (tools/lint and the vendored kconfiglib)
 import user_lto_lint as lint  # noqa: E402
 
 CASES = {
@@ -47,7 +48,7 @@ class UserLto(unittest.TestCase):
                     goals = [str(out_root / "build" / subdir / f"{name}.elf") for name in CASES.values()]
                     plan = subprocess.check_output(
                         ["make", "-n", f"AZOS_OUT={out_root}", "BUILDQ=0", "LX_LINUX_RELEASE=",
-                         "BUSYBOX_URL=", "BUSYBOX_TAG=", "BUSYBOX_COMMIT=", *goals],
+                         *goals],
                         cwd=ROOT, env=env, text=True,
                     )
                     for group, name in CASES.items():

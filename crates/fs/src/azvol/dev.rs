@@ -48,7 +48,7 @@ pub trait Blocks: BlockDev {
         Ok(azos_drv_api::block::write_durable(self, azos_drv_api::block::FsOp::MetaCommit, sector, buf)?)
     }
 
-    /// Sector where `block` starts on a plain window onto the medium. A transforming wrapper (the verity tree) returns `None`. Only the swap file uses it.
+    /// Sector where `block` starts on a plain window onto the medium. A transforming wrapper (the verity tree) returns `None`. Only swap uses it.
     fn raw_sector(&self, block: u64) -> Option<u64> {
         if block >= self.block_count() {
             return None;

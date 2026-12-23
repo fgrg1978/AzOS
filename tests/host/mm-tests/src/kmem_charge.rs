@@ -190,3 +190,22 @@ fn a_charge_is_refused_exactly_when_the_replayed_comparison_says_so() {
         }
     }
 }
+
+/// A loan is on the ledger and outside the limit, and its return takes back exactly itself.
+#[test]
+fn loan_outside_the_limit() {
+    let b = KmemBudget::new();
+    b.set_limit_kib(4);
+    assert_eq!(b.charge(KmemClass::Port, 3 * KIB), Ok(()));
+    b.lend(KmemClass::Bounce, 64 * KIB);
+    assert_eq!((b.used(), b.used_of(KmemClass::Bounce)), (67 * KIB, 64 * KIB));
+    assert_eq!(b.charge(KmemClass::Port, KIB), Ok(()), "the loan leaves the headroom as it was");
+    assert_eq!(
+        b.charge(KmemClass::Port, 1),
+        Err(KmemRefusal { class: KmemClass::Port, bytes: 1, used: 4 * KIB, limit: 4 * KIB }),
+        "the record holds what the limit was compared with",
+    );
+    b.lend_end(KmemClass::Bounce, 64 * KIB);
+    assert_eq!((b.used(), b.used_of(KmemClass::Bounce)), (4 * KIB, 0));
+    assert!(b.charge(KmemClass::Port, 1).is_err(), "nothing of the loan is left as headroom");
+}

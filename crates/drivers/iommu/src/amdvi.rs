@@ -225,6 +225,8 @@ impl<M: Mmio> AmdVi<M> {
         mem.clean(devtab, bytes as usize);
         let efr = mmio.read64(REG_EFR);
 
+        // The filled tables before the registers that hand them to the unit.
+        azos_dma::order::io_wmb();
         // Size field is 4 KiB pages minus one.
         mmio.write64(REG_DEV_TABLE, (devtab & DTE_ROOT_MASK) | (bytes / 4096 - 1));
         mmio.write64(REG_CMD_BUF, (cmd & DTE_ROOT_MASK) | (LOG_LEN_CODE << LOG_LEN_SHIFT));

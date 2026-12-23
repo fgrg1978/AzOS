@@ -3,6 +3,7 @@
 //! Hand-written client of the `Terminal` interface, run against the generated dispatcher so that a
 //! change of id, level, op numbers or wire form fails here. Its `Reader` matches `std::io::stdin`.
 
+use azos_abi::error::Status;
 use azos_idl::MsgDesc;
 use azos_stdrt::terminal::{self, Read, Reader};
 use azos_term::{
@@ -70,13 +71,13 @@ impl Terminal for Term {
     }
 }
 
-fn through(t: &mut Term) -> impl FnMut(&mut MsgDesc) -> isize + '_ {
+fn through(t: &mut Term) -> impl FnMut(&mut MsgDesc) -> Result<(), Status> + '_ {
     move |m: &mut MsgDesc| {
         let req = *m;
         let mut reply = MsgDesc::default();
         let _ = TerminalIdl::dispatch(t, &req, &mut reply);
         *m = reply;
-        0
+        Ok(())
     }
 }
 
@@ -149,9 +150,9 @@ fn raw_bytes_timeouts_the_end_and_a_refusal() {
     // A refused call (the job lost the focus): the status word is not 0.
     let mut refused = |m: &mut MsgDesc| {
         azos_idl::refuse(m);
-        0
+        Ok(())
     };
     assert_eq!(r.read(&mut refused, &mut buf, 50), Read::Gone);
     assert!(!terminal::set_mode(&mut refused, true));
-    assert_eq!(terminal::size(&mut |_m: &mut MsgDesc| -1), None, "a failed call");
+    assert_eq!(terminal::size(&mut |_m: &mut MsgDesc| Err(Status::Refused)), None, "a failed call");
 }

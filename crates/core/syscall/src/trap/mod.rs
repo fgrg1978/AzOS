@@ -5,3 +5,5 @@
 pub mod fault;
 pub mod irq;
 pub mod syscall;
+
+pub(crate) use azos_arch_api::Frame;

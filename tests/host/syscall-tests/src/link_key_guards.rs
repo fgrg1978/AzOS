@@ -259,7 +259,7 @@ const MISSING_PERMS: u32 = 3;
 /// row's mask, 0 for none). Dropping it releases the task.
 struct Holder {
     tid: u32,
-    ep: u32,
+    ep: azos_abi::cap::HandleWord,
     _doms: Doms,
 }
 
@@ -273,7 +273,7 @@ impl Holder {
         azos_sched::set_current_task_tid(tid);
         set_cap_deny_typed_recorder(typed_recorder);
         let cap = azos_ipc::endpoint::kernel_endpoint_cap_ops(tid, perms, key::LINK_KEY, 0, ops).expect("grant");
-        Holder { tid, ep: cap.raw().0, _doms: doms }
+        Holder { tid, ep: cap.raw().to_word(), _doms: doms }
     }
 
     fn client(&self) -> LinkKeyClient<&Holder> {
@@ -688,11 +688,11 @@ fn measured_image_gets_node_key() {
 /// path is not hosted here, so this reads its text: the call must come
 /// before the release of the child.
 ///
-/// **Canary.** Delete the call from `spawn.rs`: red.
+/// **Canary.** Delete the call from `spawn.rs`: red. What `install_image` records is `exec_marks_nodump_domain`'s.
 #[test]
 fn spawn_measures_before_release() {
     let src = include_str!("../../../../crates/core/syscall/src/spawn.rs");
-    let call = src.find("crate::link_key::record_image_measurement(tid, digest)").expect("spawn_path_ex records the measurement");
+    let call = src.find("crate::families::install_image(tid, plan.topology_key, &digest)").expect("spawn_path_ex records the measurement");
     let release = src.find("azos_sched::spawn::spawn_release(child)").expect("spawn_path_ex releases the child");
     assert!(call < release, "the measurement is recorded after the child is released");
 }

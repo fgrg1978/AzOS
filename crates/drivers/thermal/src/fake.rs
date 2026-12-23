@@ -28,9 +28,11 @@ pub const FAN_MDEG: i32 = 55_000;
 /// How far under the active trip the fan stays on, milli-degrees.
 #[cfg(feature = "fan")]
 pub const FAN_HYST_MDEG: u32 = 2_000;
+/// Fixture fan duty levels, from off to full speed.
 #[cfg(feature = "fan")]
 pub const FAN_LEVELS: [u8; 3] = [0, 128, 255];
 
+/// Temperature sensor backed by a fixture function.
 pub struct FakeSensor(fn() -> i32);
 
 impl FakeSensor {
@@ -53,10 +55,12 @@ impl SensorBank for FakeSensor {
 pub struct FakeBoard {
     /// Last frequency asked of each domain, kHz. Zero means nothing has been asked.
     pub khz: [u32; MAX_DOMAINS],
+    /// Number of successful frequency requests.
     pub sets: u32,
 }
 
 impl FakeBoard {
+    /// A board with no frequency request yet.
     pub const fn new() -> Self {
         Self { khz: [0; MAX_DOMAINS], sets: 0 }
     }

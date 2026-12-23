@@ -26,6 +26,7 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "../lib"))
+import azos_tools  # noqa: E402,F401  (the vendored kconfiglib)
 import sdk_cargo  # noqa: E402
 
 ROOT = sdk_cargo.ROOT

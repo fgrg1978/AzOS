@@ -9,14 +9,15 @@
 # A row of the auditor role reads the sealed security log's ring alone
 # (MemObj klog.sec). The reference auditor's own symbol is its image's,
 # USERSPACE_AUDREF (generated from userspace/services/audref's metadata:
-# depends on AUDIT, on with the server, desktop and industrial presets).
+# depends on AUDIT, on with the server, desktop, industrial and automotive presets).
 
 config AUDIT
     bool "Auditor contract: rows with the auditor role read the sealed security log"
     depends on SEC_LOG && !MICRO
     # Third-party code runs on these, the market for a certified auditor; an
-    # industrial device keeps its security evidence for long.
-    default y if PRESET_SERVER || PRESET_DESKTOP || PRESET_INDUSTRIAL
+    # industrial or automotive device keeps its security evidence for long.
+    default y if SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL
+    default y if PRESET_SERVER || PRESET_DESKTOP || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE
     help
       The platform contract a certified auditor builds against
       (userspace/lib/audit, contract version 1): the sealed log's ring alone,

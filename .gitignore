@@ -49,3 +49,4 @@ rfcs/
 config/Kconfig.userspace
 config/Kconfig.userspace.tmp.*
 /tools/dev/farm/boards.ini
+/tools/dev/esp32_bridge/bridge_config.h

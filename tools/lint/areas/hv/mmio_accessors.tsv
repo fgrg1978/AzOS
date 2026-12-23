@@ -5,9 +5,8 @@
 # register the ISA crate or the EL2 monitor reaches itself; a driver's register
 # goes through azos_drvkit::Mmio instead.
 2	crates/core/hv/src/ring.rs	a guest-shared page
-10	crates/core/hyp-mon/src/arch/its.rs	GIC ITS registers and its tables: the EL2 monitor, its own image without azos_arch_api
-2	crates/core/hyp-mon/src/arch/keys.rs	a donated request page and the key root, in RAM
-3	crates/core/hyp-mon/src/arch/pt.rs	page table entries
-5	crates/core/hyp-mon/src/arch/s2.rs	stage-2 table entries
-15	crates/core/hyp-mon/src/arch/smmu.rs	SMMUv3 registers and its queues: the EL2 monitor, its own image without azos_arch_api
 2	userspace/services/vmmd/src/trap.rs	a guest-shared page
+2	crates/core/hyp-mon/src/arch/its.rs	the ITS command queue and LPI table, in RAM
+9	crates/core/hyp-mon/src/arch/ops.rs	the one place of the EL2 monitor, its own image without azos_arch_api, that reads and writes a device or a page of RAM for the rest
+4	crates/core/hyp-mon/src/arch/s2.rs	stage-2 table entries and the lock descriptor, in RAM
+12	crates/core/hyp-mon/src/arch/smmu.rs	SMMUv3 command, event and stream tables, in RAM

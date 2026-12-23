@@ -6,7 +6,7 @@
 //! The K1 has 20 PWM controllers, each one output. Windows are `pwm@d401a000`
 //! + `n * 0x400` for `n` in 0..8, and `pwm@d4020000` + `(n - 8) * 0x400` for
 //! 8..20 (`k1.dtsi`, `reg` is 0x10 long). The block is the PXA PWM. Every
-//! register and bit below is from Linux v7.2.9 `drivers/pwm/pwm-pxa.c`
+//! register and bit below is from Linux v7.3.10 `drivers/pwm/pwm-pxa.c`
 //! (binding `marvell,pxa-pwm.yaml`).
 //!
 //! | register | offset | fields |
@@ -164,7 +164,8 @@ impl<B: Mmio> PxaPwm<B> {
     }
 }
 
-use core::sync::atomic::{fence, AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use azos_common::order::device_mb;
 
 /// `ChanState::stop_pct` while nothing is holding the channel.
 const NO_STOP: u32 = u32::MAX;
@@ -242,7 +243,7 @@ impl ChanState {
         match self.programmed() {
             Some((t, dcr)) => {
                 pwm.configure(t, dcr);
-                fence(Ordering::SeqCst);
+                device_mb();
                 let pct = self.stop_pct.load(Ordering::Acquire);
                 if pct != NO_STOP {
                     // A refused duty can still have reached the cache if it
@@ -366,7 +367,7 @@ impl ChanState {
         // Publish the hold, fence, then the cache and the register. A writer
         // that missed the hold has its cache store ordered before this one.
         self.stop_pct.store(pct, Ordering::SeqCst);
-        fence(Ordering::SeqCst);
+        device_mb();
         self.duty_ns.store((period_ns as u64 * pct as u64 / 100) as u32, Ordering::Release);
         pwm.set_duty_reg(self.stop_dcr(pct));
         // A `disable` between the `enabled` snapshot and this store already

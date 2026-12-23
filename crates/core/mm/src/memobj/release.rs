@@ -1,0 +1,279 @@
+// SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+// SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+//! How references end: a release, the frames it gives back, an exit and an exec.
+
+use super::*;
+
+/// Drop one reference `tid` holds. `true` if one was dropped.
+/// A caller that holds none is refused, and so is one that still has a mapping:
+/// either would free frames under live PTEs. Unmap first ([`memobj_take_mapping`]).
+/// Frames go back only with the last reference.
+pub fn memobj_release(tid: u32, shm_id: u32) -> bool {
+    let Some(key) = holder_key(tid) else { return false };
+    let mut regions = MEMOBJS.lock();
+    if regions.get(shm_id as usize).is_none_or(|o| !o.active) {
+        return false;
+    }
+    let region = &mut regions[shm_id as usize];
+    let freed = release_locked(region, key);
+    drop(regions);
+    freed.map(Reclaim::free).is_some()
+}
+
+/// [`memobj_release`] for a packed reference. `Stale` if it does not name the region;
+/// `Closed` if no reference was dropped.
+pub fn memobj_release_ref(tid: u32, r: u32) -> Result<(), MemObjError> {
+    let key = holder_key(tid).ok_or(MemObjError::Closed)?;
+    let mut regions = MEMOBJS.lock();
+    let i = live_index(&regions, r)?;
+    let freed = release_locked(&mut regions[i], key);
+    drop(regions);
+    freed.map(Reclaim::free).ok_or(MemObjError::Closed)
+}
+
+/// Release body. Caller holds the lock. `None` if nothing was dropped, else frames
+/// to free after the lock ([`Reclaim`]).
+pub(super) fn release_locked(region: &mut MemObj, key: u32) -> Option<Reclaim> {
+    // Refuse while this holder still has PTEs into the region.
+    let found = region.holders.iter().position(|h| h.refs > 0 && h.key == key && !h.reaches_frames())?;
+    Some(drop_refs_locked(region, found, 1))
+}
+
+/// Return every reference `tid` holds, except one a failed map pinned.
+/// `Stale` if `r` does not name the region; `Closed` if nothing was returned
+/// (no reference, a mapping still recorded, or only the pin).
+/// One `Cap<Shm>` names every reference on the holder, and the typed release
+/// revokes it, so leaving any would pin the slot until exit. Other holders stay.
+pub fn memobj_release_holder_ref(tid: u32, r: u32) -> Result<(), MemObjError> {
+    let key = holder_key(tid).ok_or(MemObjError::Closed)?;
+    let mut regions = MEMOBJS.lock();
+    let i = live_index(&regions, r)?;
+    let freed = release_holder_locked(&mut regions[i], key);
+    drop(regions);
+    freed.map(Reclaim::free).ok_or(MemObjError::Closed)
+}
+
+/// [`memobj_release_holder_ref`] body. Caller holds the lock. `None` if nothing returned.
+fn release_holder_locked(region: &mut MemObj, key: u32) -> Option<Reclaim> {
+    let idx = (0..MAX_MEMOBJ_HOLDERS).find(|&i| region.holders[i].refs > 0 && region.holders[i].key == key)?;
+    let holder = region.holders[idx];
+    // Still has PTEs: same refusal as `release_locked`.
+    if holder.reaches_frames() {
+        return None;
+    }
+
+    let n = if holder.pinned { holder.refs - 1 } else { holder.refs };
+    if n == 0 {
+        return None;
+    }
+    Some(drop_refs_locked(region, idx, n))
+}
+
+/// Take `n` references off holder `idx` (`n` ≤ its `refs`). When none remain,
+/// the slot is cleared and the frames are returned for the caller to free after the lock.
+pub(super) fn drop_refs_locked(region: &mut MemObj, idx: usize, n: u32) -> Reclaim {
+    let mut freed = Reclaim::new();
+    // `saturating_sub`: an underflow here would abort the board.
+    region.holders[idx].refs = region.holders[idx].refs.saturating_sub(n);
+    if region.holders[idx].refs == 0 {
+        // The generation stays: the region is still live for its other
+        // holders, and their capabilities must keep resolving.
+        region.holders[idx] = MemHolder::empty();
+    }
+
+    if total_refs(region) == 0 {
+        // Last reference — and, by the callers' refusal of a holder with a
+        // recorded mapping, no holder can still have one, so freeing the
+        // frames is safe. `empty()` clears the generation, so every capability
+        // naming this region is stale from here on, whichever table holds it.
+        // A frame a clone still shares (`cow_shared`) goes back only when the
+        // last sharer lets go of it.
+        if region.view_of == 0 {
+            freed.take_all(region);
+        }
+        freed.unpin = region.view_of;
+        // Given back to the Domain that holds the charge, from whichever task
+        // drops the last reference (the budget is atomic).
+        // A page that is out gave its charge back when it left. Canary
+        // `swap-discharge-all-canary`: it is given back twice.
+        if region.charge_key != 0 {
+            let out = if cfg!(feature = "swap-discharge-all-canary") { 0 } else { region.pages.count(Mark::Out) };
+            host().discharge(region.charge_key, region.page_count as u32 - out);
+        }
+        if region.meta_key != 0 {
+            host().meta_discharge(region.meta_key, meta_bytes(region.page_count));
+        }
+        if out_or_moving(region) != 0 {
+            freed.forget = region.ident;
+        }
+        disown(region.ident);
+        *region = MemObj::empty();
+    }
+    freed
+}
+
+/// Frames taken out of objects, freed by [`Reclaim::free`] after the table lock.
+/// The free is most of a release, so it stays out of the locked section. A frame
+/// here is named by no object and no PTE. Either all of an object's, its page map whole, or at most [`RUN`] taken one by one;
+/// a larger free (page-cache reclaim) goes in rounds.
+#[must_use = "the frames go back to the allocator only through Reclaim::free, after the table lock"]
+pub(super) struct Reclaim {
+    /// A frame a clone shares keeps its mark; the last sharer frees it.
+    pages: PageMap,
+    n: usize,
+    /// The runs cut off a file's object.
+    tail: Tail,
+    /// The object whose pages are in the compressed pool, which ended: their
+    /// entries go with it. 0: none.
+    pub(super) forget: u32,
+    /// A view's parent, whose kernel reference goes back after the lock. 0: none.
+    pub(super) unpin: u32,
+}
+
+impl Reclaim {
+    pub(super) const fn new() -> Self {
+        Self { pages: PageMap::new(0), n: 0, tail: Tail::EMPTY, forget: 0, unpin: 0 }
+    }
+
+    pub(super) fn is_full(&self) -> bool {
+        self.n == RUN
+    }
+
+    /// Take page `i`'s frame out of `region` (table lock held): the page slot
+    /// is cleared, the frame is this value's. A page with no frame is skipped.
+    pub(super) fn take(&mut self, region: &mut MemObj, i: usize) {
+        assert!(!self.is_full(), "memobj: reclaim batch overrun");
+        let Some(p) = region.pages.take_frame(i) else {
+            return;
+        };
+        self.pages.set_frame(self.n, p);
+        self.pages.put(Mark::Cow, self.n, region.pages.has(Mark::Cow, i));
+        self.pages.set_payer(self.n, region.pages.payer(i));
+        region.pages.set_payer(i, cache_share::NONE);
+        self.n += 1;
+        region.pages.put(Mark::Cow, i, false);
+    }
+
+    /// Take every frame of `region`, and its page map with them.
+    pub(super) fn take_all(&mut self, region: &mut MemObj) {
+        assert!(self.n == 0, "memobj: a whole object joins a batch");
+        self.pages = core::mem::replace(&mut region.pages, PageMap::new(region.page_count));
+        self.n = RUN;
+    }
+
+    /// Take the runs past the one of page `from` of a file's object into `tail`, which has room.
+    pub(super) fn take_tail(&mut self, region: &mut MemObj, from: usize, mut tail: Tail) {
+        region.pages.cut(from, &mut tail);
+        self.tail = tail;
+    }
+
+    /// Give every frame back to the allocator, unless a clone still shares
+    /// it. With the table lock dropped.
+    pub(super) fn free(self) {
+        if self.forget != 0 && !cfg!(feature = "swap-forget-skipped-canary") {
+            crate::pager::forget_object(pool_container(self.forget));
+        }
+        let mut free = |g: page_map::Gone| {
+            cache_share::sub(g.payer);
+            if !g.shared || crate::cow::page_decref(g.pa) {
+                crate::pmm::free_page(crate::addr::PhysAddr::new(g.pa));
+            }
+        };
+        self.pages.each_frame(&mut free);
+        self.tail.each_frame(&mut free);
+        if self.unpin != 0 {
+            memobj_frames_unpin(self.unpin);
+        }
+    }
+}
+
+/// Exit of `tid`, while its address space is still whole.
+/// If this exit ends the space, every mapping record in it is forgotten with no
+/// unmap: a record naming the freed root would be walked by a later revoke.
+/// References go with the Domain's last member; a record they still carry names
+/// another member's live space and is unmapped first.
+pub fn memobj_release_all(tid: u32) {
+    let Some(key) = holder_key(tid) else { return };
+    let root = host().space_root(tid);
+    // Canary `memobj-space-kept-at-exit-canary`: a shared Domain's member
+    // leaves its records naming the space it is about to free.
+    if root != 0 && host().exit_ends_space(tid) && !cfg!(feature = "memobj-space-kept-at-exit-canary") {
+        forget_space(key, root);
+    }
+    // A Domain's references go with its last member, never with a thread's
+    // exit. Canary `memobj-release-at-thread-exit-canary`: every exit gives
+    // them back.
+    if host().domain_shared(tid) && !cfg!(feature = "memobj-release-at-thread-exit-canary") {
+        return;
+    }
+    // Pipe ends go first: peers must see EOF the moment the Domain is gone.
+    pipe_drop_all(key);
+    // One created after the look is not this task's.
+    for id in (0..slots()).filter(|&id| taken(id)) {
+        loop {
+            // The record goes first, or release refuses a holder that still maps.
+            drop_last_mapping(id, key, root);
+            if !memobj_release(tid, id as u32) {
+                break;
+            }
+        }
+    }
+}
+
+/// Forget `key`'s mapping records in the space at `root`. No unmap: teardown takes the leaves.
+fn forget_space(key: u32, root: usize) {
+    let mut regions = MEMOBJS.lock();
+    for region in regions.iter_mut().filter(|r| r.active) {
+        let any_space = cfg!(feature = "memobj-mapping-by-domain-canary");
+        for hi in 0..MAX_MEMOBJ_HOLDERS {
+            let h = &region.holders[hi];
+            if h.refs > 0 && h.key == key && h.map_va != 0 && (any_space || h.root() == root) {
+                if !cfg!(feature = "file-forget-space-no-dirty-canary") {
+                    end_write_mapping_locked(region, hi);
+                }
+                // A file's row is one mapping, so its reference ends with it. The cache holds one of its own: nothing is freed here.
+                if region.paged.is_some() && !region.holders[hi].pinned {
+                    region.holders[hi] = MemHolder::empty();
+                } else {
+                    region.holders[hi].clear_mapping();
+                }
+            }
+        }
+    }
+}
+
+/// Last member's release of object `id`: unmap a record that names a space other
+/// than `own` (another member's, still live), then drop it. `own` 0 forgets the record.
+///
+/// Canary `memobj-last-release-no-unmap-canary`: every record is forgotten
+/// without an unmap, and another member's leaves outlive the frames.
+fn drop_last_mapping(id: usize, key: u32, own: usize) {
+    let mut regions = MEMOBJS.lock();
+    let region = &mut regions[id];
+    if !region.active {
+        return;
+    }
+    let Some(hi) = region.holders.iter().position(|h| h.refs > 0 && h.key == key) else { return };
+    region.holders[hi].building = false;
+    if region.holders[hi].map_va == 0 {
+        return;
+    }
+    let e = take_ended_locked(region, hi);
+    let unmapped = own != 0 && e.root != own && !cfg!(feature = "memobj-last-release-no-unmap-canary");
+    // Another member's leaves are read as they go. The owner's own space is ending, and its leaves are not read.
+    let written = if unmapped { unmap_range_written(e.root, e.va, e.pages) } else { u64::MAX };
+    mark_ended_locked(region, &e, written);
+}
+
+/// `tid` exec'd: forget every mapping record its Domain has in the space rooted
+/// at `old_root` (no unmap; the task is leaving that root). References stay, but for a file mapping's, which nothing names any more.
+/// A record in another space is not this exec's. Must run before the old root is freed.
+///
+/// Canary `swap-exec-stale-canary`: the records stay, naming a root that is gone.
+pub fn memobj_exec(tid: u32, old_root: usize) {
+    if cfg!(feature = "swap-exec-stale-canary") || old_root == 0 {
+        return;
+    }
+    let Some(key) = holder_key(tid) else { return };
+    forget_space(key, old_root);
+}

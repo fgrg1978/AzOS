@@ -1,0 +1,212 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# What an exec by a thread that is not the leader does to the leader's entry of each table sized by the task slots: the leader runs the new image (tools/lint/slot_tables_lint.py).
+# FILE, TAB, TABLE, TAB, `carried` from the thread's slot | `cleared` | `stays`, TAB, FILE::function that does it or `-`, TAB, why.
+arch/riscv/src/fp.rs	VEC_STATES	stays	-	the leader's registers, tagged with its TID; the image starts without any (`fp::exec_reset`, the entry)
+crates/core/caps/src/cap_store.rs	CapTables::p	stays	-	not indexed by the task slot: by the Domain, which both threads are in
+crates/core/caps/src/cap_store.rs	KMEM_REFUSED	stays	-	not indexed by the task slot: by the Domain, which both threads are in
+crates/core/caps/src/cap_store.rs	MSI_BOUND	stays	-	not indexed by the task slot: by the Domain, which both threads are in
+crates/core/caps/src/cap_store.rs	OWED_EPOCH	stays	-	not indexed by the task slot: by the Domain, which both threads are in
+crates/core/caps/src/cap_store.rs	OWNER	stays	-	not indexed by the task slot: by the Domain, which both threads are in
+crates/core/caps/src/handle_mask.rs	HANDLE_MASKS	stays	-	not indexed by the task slot: by the Domain, which both threads are in; every exec draws another mask
+crates/core/devhost/src/bus_stale.rs	APPLIED	stays	-	not indexed by the task slot: by topology row
+crates/core/devhost/src/bus_stale.rs	LAST	stays	-	not indexed by the task slot: by topology row
+crates/core/devhost/src/hosted_deadline.rs	HOSTED	stays	-	a kernel task that hosts a call never execs
+crates/core/ipc/src/endpoint.rs	ENTRIES	cleared	crates/core/ipc/src/endpoint.rs::clear_task	what the old image resolved; keyed by the TID as well
+crates/core/ipc/src/endpoint.rs	PRINCIPAL	carried	crates/core/ipc/src/endpoint.rs::carry	added to the process's: a thread sheds neither
+crates/core/ipc/src/endpoint.rs	SCOPE	carried	crates/core/ipc/src/endpoint.rs::carry	what the thread had read, which is all the image got from the old one
+crates/core/ipc/src/ep_queue.rs	BADGES	stays	-	of a call the leader made and withdrew on its way out; stamped with its generation
+crates/core/ipc/src/ep_queue.rs	CEILINGS	stays	-	of a call the leader made and withdrew on its way out; stamped with its generation
+crates/core/ipc/src/ep_queue.rs	DEPOSIT	stays	-	the call it names is an accepted one: release_image ends it, and a later take drops the word by its record
+crates/core/ipc/src/ep_queue.rs	HOLDING	cleared	crates/core/ipc/src/ep_queue.rs::release_image	the warrants of the calls the old image accepted
+crates/core/ipc/src/ep_queue.rs	READY	stays	-	the endpoints the TID serves, and their queues: the new image takes the calls
+crates/core/ipc/src/ep_queue.rs	RECORDS	cleared	crates/core/ipc/src/ep_queue.rs::release_image	by caller; the calls the old image accepted end as a dead server's do
+crates/core/ipc/src/ep_queue.rs	REPLY_TAKES	stays	-	of a call the leader made and withdrew on its way out; written before each one
+crates/core/ipc/src/ep_queue.rs	TAKES	cleared	crates/core/ipc/src/ep_queue.rs::release_image	what the thread took under the old image; the new one has declared nothing
+crates/core/ipc/src/ep_queue.rs	V2MSGS	stays	-	of a call the leader made and withdrew on its way out; stamped with its generation
+crates/core/ipc/src/fastcall.rs	CALL_NODES	stays	-	what the callers of the TID lend it
+crates/core/ipc/src/port.rs	WAITERS	stays	-	a wait the leader left on its way out
+crates/core/mm/src/kstack.rs	LISTS	stays	-	not indexed by the task slot: free kernel stacks
+crates/core/mm/src/memobj.rs	MemObjTable::windows	stays	-	not indexed by the task slot
+crates/core/mm/src/memobj/cache_share.rs	SHARES	stays	-	not indexed by the task slot: by the Domain that brought the pages
+crates/core/mm/src/pager_reclaim.rs	RESVS	stays	-	not indexed by the task slot: reservations of an address space
+crates/core/mm/src/vdso.rs	TASK_PAGES	stays	-	the frame is the slot's and names the leader's TID; the new image maps its own
+crates/core/mm/src/vmm.rs	PT_META	stays	-	not indexed by the task slot: by page-table root
+crates/core/mm/src/zpool.rs	Pool::acct	stays	-	not indexed by the task slot: by the owning Domain
+crates/core/sched-core/src/sc.rs	SchedContext::blocked_on	stays	-	where the leader itself is
+crates/core/sched-core/src/sc.rs	SchedContext::budget_us	stays	-	the process's, in its leader's slot: the row's budget per call and timer slack
+crates/core/sched-core/src/sc.rs	SchedContext::c_hi_us	stays	-	a reservation: the leader keeps its own, and the thread's ends with it
+crates/core/sched-core/src/sc.rs	SchedContext::c_lo_us	stays	-	a reservation: the leader keeps its own, and the thread's ends with it
+crates/core/sched-core/src/sc.rs	SchedContext::class	carried	crates/core/sched-core/src/sc.rs::set_class	as Linux, the new image has the thread's scheduling
+crates/core/sched-core/src/sc.rs	SchedContext::cluster	stays	-	the process's, in its leader's slot: its row declares them
+crates/core/sched-core/src/sc.rs	SchedContext::criticality	stays	-	the process's, in its leader's slot: its row declares them
+crates/core/sched-core/src/sc.rs	SchedContext::deadline_us	stays	-	a reservation: the leader keeps its own, and the thread's ends with it
+crates/core/sched-core/src/sc.rs	SchedContext::flags	stays	-	the process's, in its leader's slot: the row's budget per call and timer slack
+crates/core/sched-core/src/sc.rs	SchedContext::irq	stays	-	a hosted row holds no interrupt line, and a native image does not exec in place
+crates/core/sched-core/src/sc.rs	SchedContext::on_cpu	stays	-	where the leader itself is
+crates/core/sched-core/src/sc.rs	SchedContext::period_us	stays	-	a reservation: the leader keeps its own, and the thread's ends with it
+crates/core/sched-core/src/sc.rs	SchedContext::prio_or_weight	carried	crates/core/sched-core/src/sc.rs::set_class	as Linux, the new image has the thread's scheduling
+crates/core/sched-core/src/sc.rs	SchedContext::qos_id	stays	-	the process's, in its leader's slot: its row declares them
+crates/core/sched/src/bound_band.rs	BoundBand::home	stays	-	the CPU the leader is pinned to, written with its affinity
+crates/core/sched/src/classes.rs	DL_BOOST	stays	-	the leader's scheduling: the wait graph and set_current_sched_params write them
+crates/core/sched/src/classes.rs	PI_PRIO	stays	-	the leader's scheduling: the wait graph and set_current_sched_params write them
+crates/core/sched/src/classes.rs	QUIET_KEY	stays	-	the leader's scheduling: the wait graph and set_current_sched_params write them
+crates/core/sched/src/classes.rs	SC	stays	-	decided field by field: SchedContext
+crates/core/sched/src/domain.rs	DOMAINS	stays	-	not indexed by the task slot: by the Domain, which both threads are in
+crates/core/sched/src/domain.rs	ENTRY_LINES	stays	-	the leader's own count of kernel entries
+crates/core/sched/src/domain.rs	WAKES	stays	-	not indexed by the task slot: by the Domain, which both threads are in
+crates/core/sched/src/energy.rs	TASK_SIGNALS	stays	-	the leader's own utilisation
+crates/core/sched/src/fairq.rs	NODES	stays	-	the leader's place in the fair queue
+crates/core/sched/src/fairq.rs	SLOTS	stays	-	the leader's place in the fair queue
+crates/core/sched/src/foreign.rs	ENTRY	cleared	crates/core/sched/src/foreign.rs::on_exec	the old image's runtime entry
+crates/core/sched/src/foreign.rs	PEND	cleared	crates/core/sched/src/foreign.rs::on_exec	what the leader had pending at its return to user mode
+crates/core/sched/src/foreign.rs	PEND_A	stays	-	read only under PEND, which on_exec clears
+crates/core/sched/src/foreign.rs	PEND_B	stays	-	read only under PEND, which on_exec clears
+crates/core/sched/src/fp.rs	TLS	stays	-	the leader's registers, tagged with its TID; the image starts without any (`fp::exec_reset`, the entry)
+crates/core/sched/src/fp.rs	USER_FP	stays	-	the leader's registers, tagged with its TID; the image starts without any (`fp::exec_reset`, the entry)
+crates/core/sched/src/freezer.rs	CAUSE	stays	-	the leader's own sleep or park
+crates/core/sched/src/freezer.rs	PARKED	stays	-	the leader's own sleep or park
+crates/core/sched/src/futex_table.rs	FutexTable::pi	stays	-	not indexed by the task slot: by futex key; a waiter leaves its row before it execs or ends
+crates/core/sched/src/futex_table.rs	FutexTable::rows	stays	-	not indexed by the task slot: by futex key; a waiter leaves its row before it execs or ends
+crates/core/sched/src/futex_table.rs	FutexTable::rq_to	stays	-	not indexed by the task slot: by futex key; a waiter leaves its row before it execs or ends
+crates/core/sched/src/group.rs	CLEAR_TID	cleared	crates/core/sched/src/group.rs::on_exec	words of the old image's memory
+crates/core/sched/src/group.rs	GROUPS	stays	-	the leader is alone when it enters the image: its group is dissolved
+crates/core/sched/src/group.rs	LEAD	stays	-	the leader is alone when it enters the image: its group is dissolved
+crates/core/sched/src/group.rs	ROBUST_HEAD	cleared	crates/core/sched/src/group.rs::on_exec	words of the old image's memory
+crates/core/sched/src/group.rs	THREAD_ONLY	stays	-	taken at the top of the exit the leader is in
+crates/core/sched/src/hist_check.rs	PAIR	stays	-	an audit of the slot's place in the histogram
+crates/core/sched/src/hist_check.rs	SINCE	stays	-	an audit of the slot's place in the histogram
+crates/core/sched/src/hung.rs	Hung::tasks	stays	-	the watch of the leader goes on
+crates/core/sched/src/ioport.rs	GRANTS	stays	-	only a native image opens ports, and none of them execs in place
+crates/core/sched/src/pac.rs	TABLE	stays	-	one process, one set of keys; the exec draws new ones
+crates/core/sched/src/row_gate.rs	ROW_CAP	stays	-	not indexed by the task slot: by topology row
+crates/core/sched/src/row_gate.rs	ROW_LIVE	stays	-	not indexed by the task slot: by topology row
+crates/core/sched/src/row_gate.rs	ROW_SINCE	stays	-	not indexed by the task slot: by topology row
+crates/core/sched/src/rt.rs	CALL_METER	stays	-	tagged with the key of the call it meters
+crates/core/sched/src/rt.rs	EXEMPT	stays	-	kernel tasks only
+crates/core/sched/src/rt/declare.rs	LATCH	stays	-	the leader's own overrun
+crates/core/sched/src/scheduler/budget.rs	ROW_ARENA	stays	-	not indexed by the task slot: by topology row
+crates/core/sched/src/scheduler/budget.rs	ROW_ARENA_BYTES	stays	-	not indexed by the task slot: by topology row
+crates/core/sched/src/scheduler/held.rs	OUTSTANDING	cleared	crates/core/sched/src/scheduler/held.rs::cancel_on_exit	children the leader was preparing: its exit gives them back
+crates/core/sched/src/scheduler/lifecycle.rs	ASKED_STOP	carried	crates/core/sched/src/scheduler/exec.rs::carry	a stop somebody asked of the thread or of the process holds for the image
+crates/core/sched/src/scheduler/lifecycle.rs	DOMAIN_DEPART	stays	-	set past the point where the leader enters the image instead
+crates/core/sched/src/scheduler/lifecycle.rs	DWP_STOPPED	stays	-	the process's, in its leader's slot: its place in the task tree
+crates/core/sched/src/scheduler/lifecycle.rs	DWP_TID	stays	-	the process's, in its leader's slot: its place in the task tree
+crates/core/sched/src/scheduler/lifecycle.rs	EXIT_NOTE	stays	-	not indexed by the task slot: notices of ended children, by TID
+crates/core/sched/src/scheduler/lifecycle.rs	EXIT_REPARENTS	stays	-	set past the point where the leader enters the image instead
+crates/core/sched/src/scheduler/lifecycle.rs	FORCED_ACCT	cleared	crates/core/sched/src/scheduler/exec.rs::carry	the exec's own stop of the leader; one that was asked is counted again
+crates/core/sched/src/scheduler/lifecycle.rs	MANAGED	stays	-	the process's, in its leader's slot: its place in the task tree
+crates/core/sched/src/scheduler/lifecycle.rs	PARENT_TID	stays	-	the process's, in its leader's slot: its place in the task tree
+crates/core/sched/src/scheduler/lifecycle.rs	SCHED_BY_TASK	stays	-	a diagnostic count of the slot
+crates/core/sched/src/scheduler/lifecycle.rs	STOP_TID	cleared	crates/core/sched/src/scheduler/exec.rs::carry	the exec's own stop of the leader; one that was asked is written again
+crates/core/sched/src/scheduler/lifecycle.rs	STOP_WORD	stays	-	read only under a STOP_TID of the task
+crates/core/sched/src/scheduler/lifecycle.rs	SUBREAPER	stays	-	the process's, in its leader's slot: its place in the task tree
+crates/core/sched/src/scheduler/lifecycle.rs	TASK_EXITING	stays	-	set past the point where the leader enters the image instead
+crates/core/sched/src/scheduler/lifecycle.rs	TASK_EXIT_CODE	stays	-	set past the point where the leader enters the image instead
+crates/core/sched/src/scheduler/lifecycle.rs	WAITS_CHILD	stays	-	cleared by the wait the leader left
+crates/core/sched/src/scheduler/mod.rs	DONATION_LOCKS	stays	-	the slot's own machinery
+crates/core/sched/src/scheduler/mod.rs	FILTER_WORD	stays	-	the address of the slot's own filter
+crates/core/sched/src/scheduler/mod.rs	FLOOR_RECORDED_TID	stays	-	tagged with the TID: one more record at most
+crates/core/sched/src/scheduler/mod.rs	HIST_KEY	stays	-	the slot's own machinery
+crates/core/sched/src/scheduler/mod.rs	KSTACK	stays	-	the slot's own machinery
+crates/core/sched/src/scheduler/mod.rs	PREV_CLAIM_NO_ENTRY	stays	-	an audit of the slots' queue claims
+crates/core/sched/src/scheduler/mod.rs	REMOTE_WAKE_NEXT	stays	-	the slot's own machinery
+crates/core/sched/src/scheduler/mod.rs	RQ_LINKS	stays	-	the slot's own machinery
+crates/core/sched/src/scheduler/mod.rs	TASK_VALID	stays	-	the slot's own machinery
+crates/core/sched/src/scheduler/mod.rs	TID_SLOT	stays	-	not indexed by the task slot: a hint by TID, checked and repaired by the lookup
+crates/core/sched/src/scheduler/psi_hooks.rs	PSI	stays	-	the slot's own machinery: the cell its queued task joined
+crates/core/sched/src/scheduler/runnable.rs	RUNNABLE	stays	-	the slot's own machinery: the Domain it is counted in, which an exec does not change
+crates/core/sched/src/scheduler/slot_pool.rs	ON_WAKE_LIST	stays	-	the slot's own machinery
+crates/core/sched/src/scheduler/table.rs	TaskTable::slots	stays	-	decided field by field: Task
+crates/core/sched/src/seed_row.rs	ROW	stays	-	the process's, in its leader's slot
+crates/core/sched/src/signal_state.rs	BLOCKED	carried	crates/core/sched/src/signal_state.rs::carry	POSIX: the mask of the thread that execs is the new image's
+crates/core/sched/src/signal_state.rs	COUNTED	carried	crates/core/sched/src/signal_state.rs::carry	counted again from what is pending
+crates/core/sched/src/signal_state.rs	IGNORED	stays	-	the process's, in its leader's slot
+crates/core/sched/src/signal_state.rs	PENDING	carried	crates/core/sched/src/signal_state.rs::carry	the signals sent to the thread alone join the process's
+crates/core/sched/src/signal_state.rs	POSTERS	stays	-	posts in progress on the slot
+crates/core/sched/src/signal_state.rs	PROC_PENDING	carried	crates/core/sched/src/signal_state.rs::carry	stays the leader's; the thread's are posted to the process again when it ends
+crates/core/sched/src/signal_state.rs	RESTART	stays	-	read only under its flag, which carry clears
+crates/core/sched/src/signal_state.rs	RESTART_SET	cleared	crates/core/sched/src/signal_state.rs::carry	a call the leader was in
+crates/core/sched/src/signal_state.rs	RESTORE	cleared	crates/core/sched/src/signal_state.rs::carry	a call the leader was in
+crates/core/sched/src/signal_state.rs	RESTORE_SP	stays	-	read only under its flag, which carry clears
+crates/core/sched/src/signal_state.rs	SENDER	carried	crates/core/sched/src/signal_state.rs::carry	with the signal each one posted
+crates/core/sched/src/signal_state.rs	SIGNALLED	cleared	crates/core/sched/src/signal_state.rs::carry	how the leader's task was ending
+crates/core/sched/src/signal_state.rs	SUSPENDED	cleared	crates/core/sched/src/signal_state.rs::carry	a call the leader was in
+crates/core/sched/src/signal_state.rs	SUSPEND_SAVED	stays	-	read only under its flag, which carry clears
+crates/core/sched/src/signal_state.rs	TID	stays	-	the leader's TID
+crates/core/sched/src/stale_hart_canary.rs	ENTRY_CPU	stays	-	a gate canary's own record
+crates/core/sched/src/task.rs	Task::_pad	stays	-	the leader's own kernel context and its place in the scheduler
+crates/core/sched/src/task.rs	Task::abi	stays	-	the process's, in its leader's slot
+crates/core/sched/src/task.rs	Task::aspace	stays	-	the process's, in its leader's slot
+crates/core/sched/src/task.rs	Task::base_priority	carried	crates/core/sched/src/scheduler/exec.rs::carry	as Linux, the new image has the thread's scheduling
+crates/core/sched/src/task.rs	Task::context	stays	-	the leader's own kernel context and its place in the scheduler
+crates/core/sched/src/task.rs	Task::context_saving	stays	-	the leader's own kernel context and its place in the scheduler
+crates/core/sched/src/task.rs	Task::cpu_affinity	carried	crates/core/sched/src/task.rs::set_affinity	as Linux, the new image has the thread's scheduling
+crates/core/sched/src/task.rs	Task::domain	stays	-	the process's, in its leader's slot
+crates/core/sched/src/task.rs	Task::entry_arg	stays	-	the leader's own kernel context and its place in the scheduler
+crates/core/sched/src/task.rs	Task::entry_fn	stays	-	the leader's own kernel context and its place in the scheduler
+crates/core/sched/src/task.rs	Task::exec_ctx_ready	stays	-	the hand-off of this exec, written by the leader
+crates/core/sched/src/task.rs	Task::exec_entry	stays	-	the hand-off of this exec, written by the leader
+crates/core/sched/src/task.rs	Task::exec_old_space	stays	-	the hand-off of this exec, written by the leader
+crates/core/sched/src/task.rs	Task::exec_satp	stays	-	the hand-off of this exec, written by the leader
+crates/core/sched/src/task.rs	Task::exec_seed	stays	-	the hand-off of this exec, written by the leader
+crates/core/sched/src/task.rs	Task::exec_sstatus	stays	-	the hand-off of this exec, written by the leader
+crates/core/sched/src/task.rs	Task::exec_user_sp	stays	-	the hand-off of this exec, written by the leader
+crates/core/sched/src/task.rs	Task::fast_resume_pc	stays	-	the leader's own kernel context and its place in the scheduler
+crates/core/sched/src/task.rs	Task::fast_resume_sp	stays	-	the leader's own kernel context and its place in the scheduler
+crates/core/sched/src/task.rs	Task::fork_ctx_ready	stays	-	consumed at the thread's first run
+crates/core/sched/src/task.rs	Task::fork_entry	stays	-	consumed at the thread's first run
+crates/core/sched/src/task.rs	Task::fork_regs	stays	-	consumed at the thread's first run
+crates/core/sched/src/task.rs	Task::fork_satp	stays	-	consumed at the thread's first run
+crates/core/sched/src/task.rs	Task::fork_user_sp	stays	-	consumed at the thread's first run
+crates/core/sched/src/task.rs	Task::mem	stays	-	the process's, in its leader's slot
+crates/core/sched/src/task.rs	Task::name	stays	-	the process's, in its leader's slot
+crates/core/sched/src/task.rs	Task::personality_state	stays	-	the process's, in its leader's slot
+crates/core/sched/src/task.rs	Task::priority	carried	crates/core/sched/src/scheduler/mod.rs::set_current_sched_params	as Linux, the new image has the thread's scheduling
+crates/core/sched/src/task.rs	Task::queued	stays	-	the leader's own kernel context and its place in the scheduler
+crates/core/sched/src/task.rs	Task::ready_site	stays	-	the leader's own kernel context and its place in the scheduler
+crates/core/sched/src/task.rs	Task::reap_on_resume	stays	-	the leader's own kernel context and its place in the scheduler
+crates/core/sched/src/task.rs	Task::sched_class_raw	carried	crates/core/sched/src/scheduler/exec.rs::carry	as Linux, the new image has the thread's scheduling
+crates/core/sched/src/task.rs	Task::stack_idx	stays	-	the leader's own kernel context and its place in the scheduler
+crates/core/sched/src/task.rs	Task::state_word	stays	-	the leader's own kernel context and its place in the scheduler
+crates/core/sched/src/task.rs	Task::switches_preempted	stays	-	the leader's own counts
+crates/core/sched/src/task.rs	Task::switches_voluntary	stays	-	the leader's own counts
+crates/core/sched/src/task.rs	Task::syscall_filter	carried	crates/core/sched/src/scheduler/table.rs::carry_filter	the thread's: an exec never widens it, and its stop left the leader an empty one
+crates/core/sched/src/task.rs	Task::task_satp	stays	-	the process's, in its leader's slot
+crates/core/sched/src/task.rs	Task::tid_word	stays	-	a TID stays in its slot from the creation of the task to its end
+crates/core/sched/src/task.rs	Task::tlb_memo_gen	stays	-	a memo of the address space the slot last ran, checked against its generation
+crates/core/sched/src/task.rs	Task::tlb_memo_harts	stays	-	a memo of the address space the slot last ran, checked against its generation
+crates/core/sched/src/task.rs	Task::tlb_memo_word	stays	-	a memo of the address space the slot last ran, checked against its generation
+crates/core/sched/src/task.rs	Task::total_runtime	stays	-	the leader's own counts
+crates/core/sched/src/task.rs	Task::user_brk	stays	-	the process's, in its leader's slot
+crates/core/sched/src/task.rs	Task::user_mmap_low	stays	-	the process's, in its leader's slot
+crates/core/sched/src/task.rs	Task::wait_reason	stays	-	the leader's own kernel context and its place in the scheduler
+crates/core/sched/src/timer_sleepers.rs	INFLIGHT	stays	-	the leader's own sleep or park
+crates/core/sched/src/timer_sleepers.rs	LOST_OPEN	stays	-	an audit of the slot's sleeps
+crates/core/sched/src/timer_sleepers.rs	LOST_POPS	stays	-	an audit of the slot's sleeps
+crates/core/sched/src/timer_sleepers.rs	OWNER	stays	-	the leader's own sleep or park
+crates/core/sched/src/timer_sleepers.rs	POPS	stays	-	an audit of the slot's sleeps
+crates/core/sched/src/timer_sleepers.rs	SCRATCH	stays	-	an audit of the slot's sleeps
+crates/core/sched/src/timer_sleepers.rs	SLACK	stays	-	the leader's own sleep or park
+crates/core/sched/src/timer_sleepers.rs	SUSPECT_DEADLINE	stays	-	an audit of the slot's sleeps
+crates/core/sched/src/timer_sleepers.rs	SUSPECT_SINCE	stays	-	an audit of the slot's sleeps
+crates/core/sched/src/timer_sleepers.rs	TIMER_HEAPS	stays	-	the leader's own sleep or park
+crates/core/sched/src/wait.rs	WAKE_ORDER	stays	-	a kernel test's record
+crates/core/sched/src/wakelat.rs	RANG	stays	-	a wake being measured
+crates/core/sched/src/wakelat.rs	READY_AT	stays	-	a wake being measured
+crates/core/sync/src/lockdep.rs	TASKS	stays	-	the locks the leader itself holds: none on its way out
+crates/core/sync/src/pi_futex.rs	NEXT	stays	-	not indexed by the task slot: a pool of PI states
+crates/core/sync/src/pi_futex.rs	POOL	stays	-	not indexed by the task slot: a pool of PI states
+crates/core/sync/src/pi_names.rs	ThreadNames::foreign	stays	-	the names of the process's first thread, which the leader is
+crates/core/sync/src/pi_names.rs	ThreadNames::group	stays	-	the names of the process's first thread, which the leader is
+crates/core/sync/src/pi_names.rs	ThreadNames::issued	stays	-	the names of the process's first thread, which the leader is
+crates/core/sync/src/pi_names.rs	ThreadNames::native	stays	-	the names of the process's first thread, which the leader is
+crates/core/sync/src/waitgraph.rs	GRAPH	stays	-	what the leader itself waits for and owns
+crates/core/syscall/src/fastpath.rs	COUNTS	stays	-	a kernel test's count
+crates/core/syscall/src/ipc_v2.rs	WAIT_HITS	stays	-	a kernel test's count
+crates/core/topology/src/types.rs	Topology::tasks	stays	-	not indexed by the task slot: by topology row
+kernel/src/boot/inspect.rs	ROW_BUSY	stays	-	the slot's row of the task list, drawn again by TaskHooks::view
+kernel/src/boot/inspect.rs	ROW_OF	stays	-	the slot's row of the task list, drawn again by TaskHooks::view
+kernel/src/boot/inspect_metrics.rs	SWITCHES	stays	-	counts by slot, summed over all of them
+kernel/src/boot/inspect_metrics.rs	State::switches	stays	-	counts by slot, summed over all of them
+kernel/src/boot/launch.rs	UNSTARTABLE	stays	-	not indexed by the task slot: by topology row

@@ -535,7 +535,7 @@ mod served {
         /// Virtual time: a wait that finds nothing lasts its whole timeout.
         clock: u64,
         minted: Vec<u32>,
-        revoked: Vec<u32>,
+        revoked: Vec<azos_abi::cap::HandleWord>,
     }
 
     impl Console for Fake {
@@ -558,11 +558,11 @@ mod served {
             self.clock
         }
         fn refresh(&mut self) {}
-        fn mint_job(&mut self, job: u32) -> Option<u32> {
+        fn mint_job(&mut self, job: u32) -> Option<azos_abi::cap::HandleWord> {
             self.minted.push(job);
-            Some(1000 + job)
+            Some(1000 + job as azos_abi::cap::HandleWord)
         }
-        fn revoke_job(&mut self, handle: u32) {
+        fn revoke_job(&mut self, handle: azos_abi::cap::HandleWord) {
             self.revoked.push(handle);
         }
     }

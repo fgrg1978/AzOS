@@ -18,10 +18,9 @@ import subprocess
 import sys
 import tempfile
 
-from api_surface import clean, match_close
-
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
 import azos_tools  # noqa: E402
+from api_surface import clean, match_close  # noqa: E402
 
 ALLOW = "tools/lint/pub_caller_allow.tsv"
 DEF_DIRS = ("arch/", "crates/", "kernel/", "micro/", "sdk/driver/", "userspace/")

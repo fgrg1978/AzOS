@@ -8,6 +8,7 @@ crates/core/syscall/src/{linux,linux_native,foreign,foreign_fork,personality}.rs
 crates/core/sched/src/{foreign,signal_state}.rs	lx-personality
 kernel/src/trap/foreign.rs	lx-personality
 userspace/lib/linux_rt/**	lx-personality
+userspace/lib/lx-sys/**	lx-personality
 userspace/services/lxrt/**	lx-personality
 config/axes/Kconfig.personality	lx-personality
 tests/host/{linux-abi,linux-rt,personality}-tests/**	lx-personality
@@ -15,3 +16,4 @@ userspace/tests/{lxhello,lxthreads}/**	lx-personality
 Documentation/{linux,linux-syscalls}.md	lx-personality
 tools/gate/rows/lx-personality.{sh,tsv,d/**}	lx-personality
 tools/lint/areas/lx-personality/**	lx-personality
+tools/lint/linux_off_proof.{py,tsv}	lx-personality

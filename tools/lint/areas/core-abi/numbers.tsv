@@ -1,0 +1,339 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Numbers two changes could both take (tools/lint/abi_numbers_lint.py). Add the row before the number is used; the first row wins.
+# family, TAB, number, TAB, name in the source (`retired`: never given again), TAB, area that owns it.
+op	Domain DEBUG 1	DEBUG_ATTACH	caps-syscall
+op	Domain READ 1	DOMAIN_EXIT_STATS	caps-syscall
+op	Domain DEBUG 2	DEBUG_STOP	caps-syscall
+op	Domain DEBUG 3	DEBUG_RESUME	caps-syscall
+op	Domain CTL 4	DOMAIN_CREATE_PORT	caps-syscall
+op	Domain DEBUG 4	DEBUG_READ_REGS	caps-syscall
+op	Domain CTL 5	DOMAIN_CREATE_ENDPOINT	caps-syscall
+op	Domain DEBUG 5	DEBUG_READ_MEM	caps-syscall
+op	Domain DEBUG 6	DEBUG_DETACH	caps-syscall
+op	Domain ADMIN 7	DOMAIN_SUBREAPER	caps-syscall
+op	Domain ADMIN 8	DOMAIN_SET_FILTER	caps-syscall
+op	Domain ADMIN 9	DOMAIN_PLEDGE	caps-syscall
+op	Domain READ 13	retired	caps-syscall
+op	Domain READ 14	retired	caps-syscall
+op	Domain READ 15	retired	caps-syscall
+op	Domain READ 16	DOMAIN_MEMINFO	caps-syscall
+op	Domain READ 17	DOMAIN_TASKINFO	caps-syscall
+op	Domain READ 18	DOMAIN_NET_GETIP	caps-syscall
+op	Domain FS_MUTATE 20	retired	caps-syscall
+op	Domain FS_MUTATE 21	retired	caps-syscall
+op	Domain FS_MUTATE 22	retired	caps-syscall
+op	Domain FS_MUTATE 23	retired	caps-syscall
+op	Domain FS_MUTATE 24	retired	caps-syscall
+op	Domain NET 28	DOMAIN_SOCKET	caps-syscall
+op	Domain READ 30	DOMAIN_UPTIME	caps-syscall
+op	Domain WAIT 31	DOMAIN_WAIT	caps-syscall
+op	Domain CTL 33	DOMAIN_VDSO_MAP	caps-syscall
+op	Domain MODULE 34	DOMAIN_MODULE_VERIFY	caps-syscall
+op	Domain MODULE 35	DOMAIN_MODULE_MAP_X	caps-syscall
+op	Domain MODULE 36	DOMAIN_MODULE_STARTED	caps-syscall
+op	Domain DRIVER 39	retired	caps-syscall
+op	Domain DRIVER 40	retired	caps-syscall
+op	Domain DRIVER 44	retired	caps-syscall
+op	Domain DRIVER 45	retired	caps-syscall
+op	Domain DRIVER 46	retired	caps-syscall
+op	Domain DRIVER 47	retired	caps-syscall
+op	Domain DRIVER 48	retired	caps-syscall
+op	Domain CTL 49	DOMAIN_MPROTECT	caps-syscall
+op	Domain CTL 50	DOMAIN_SET_CLEAR_TID	caps-syscall
+op	Domain ADMIN 51	DOMAIN_SUP_GIVE_UP	caps-syscall
+op	Domain CTL 51	retired	caps-syscall
+op	Domain READ 52	DOMAIN_INFO	caps-syscall
+op	Domain CTL 53	DOMAIN_NARROW	caps-syscall
+op	Domain ADMIN 54	DOMAIN_CHILD_CAP	caps-syscall
+op	Domain CTL 54	retired	caps-syscall
+op	Domain ADMIN 55	DOMAIN_HANDOVER	caps-syscall
+op	Domain CTL 56	DOMAIN_SET_THREAD_POINTER	caps-syscall
+op	Domain READ 57	DOMAIN_LABEL	caps-syscall
+op	Domain ADMIN 58	DOMAIN_TRIM	topology
+op	Node READ 1	NODE_READ	caps-syscall
+op	Node WRITE 2	NODE_WRITE	caps-syscall
+op	Node WRITE 3	NODE_FSYNC	caps-syscall
+op	Node NET 4	NODE_BIND	caps-syscall
+op	Node NET 5	NODE_CONNECT	caps-syscall
+op	Node NET 6	NODE_SEND	caps-syscall
+op	Node NET 7	NODE_RECV	caps-syscall
+op	Node NET 8	NODE_SENDTO	caps-syscall
+op	Node NET 9	NODE_RECVFROM	caps-syscall
+op	Node NET 10	NODE_MCAST_JOIN	caps-syscall
+op	Node NET 11	NODE_MCAST_LEAVE	caps-syscall
+op	Node FS_OPEN 12	NODE_OPENAT	caps-syscall
+op	Node CTL 13	NODE_MMAP	caps-syscall
+op	Node NET 14	NODE_LISTEN	caps-syscall
+op	Node NET 15	NODE_ACCEPT	caps-syscall
+op	Node READ 16	NODE_SEEK	caps-syscall
+op	Node READ 17	NODE_STATAT	caps-syscall
+op	Node READ 18	NODE_READDIR	caps-syscall
+op	Node READ 19	NODE_STATFS	caps-syscall
+op	Node FS_MUTATE 20	NODE_MKDIRAT	caps-syscall
+op	Node FS_MUTATE 21	NODE_UNLINKAT	caps-syscall
+op	Node FS_MUTATE 22	NODE_RENAMEAT	caps-syscall
+op	Node FS_MUTATE 23	NODE_TRUNCATEAT	caps-syscall
+op	Node FS_OPEN 24	NODE_SUBDIR	caps-syscall
+op	Node FS_MUTATE 25	NODE_SETTIMESAT	caps-syscall
+op	Node FS_MUTATE 26	NODE_SYMLINKAT	caps-syscall
+op	Node READ 27	NODE_READLINKAT	caps-syscall
+op	Node FS_MUTATE 28	NODE_LINKAT	caps-syscall
+op	Node READ 29	NODE_STAT	caps-syscall
+op	Node WRITE 30	NODE_TRUNCATE	caps-syscall
+op	Node ADMIN 32	NODE_SWAP_ON	caps-syscall
+op	Node ADMIN 33	NODE_SWAP_OFF	caps-syscall
+op	Endpoint CTL 1	ENDPOINT_DERIVE	caps-syscall
+op	Endpoint SERVE 1	ENDPOINT_JOIN	caps-syscall
+op	Endpoint SERVE 2	ENDPOINT_LEAVE	caps-syscall
+op	Endpoint SERVE 3	ENDPOINT_SERVE_INFO	caps-syscall
+op	Device DRIVER 1	retired	caps-syscall
+op	Device DRIVER 2	DEVICE_IRQ_ACK	caps-syscall
+op	Device DRIVER 3	DEVICE_DMA_MAP	caps-syscall
+op	Device DRIVER 4	DEVICE_DMA_UNMAP	caps-syscall
+op	Device NET 4	retired	caps-syscall
+op	Device DRIVER 5	retired	caps-syscall
+op	Device DRIVER 6	DEVICE_IOPORT_ENABLE	caps-syscall
+op	Device DRIVER 7	DEVICE_MMIO_MAP	caps-syscall
+op	Queue DRIVER 3	QUEUE_NICQ_ATTACH	caps-syscall
+op	Queue NET 4	QUEUE_NICQ_KICK	caps-syscall
+op	Queue DRIVER 5	QUEUE_NICQ_DETACH	caps-syscall
+op	Queue CTL 6	QUEUE_RING_RESTRICT	caps-syscall
+op	Net CONNECT 1	NET_CONNECT	caps-syscall
+op	Net LISTEN 2	NET_LISTEN	caps-syscall
+op	Net DGRAM 3	NET_DGRAM	caps-syscall
+op	Net READ 4	NET_GETIP	caps-syscall
+op	Net NET 5	NET_ACCEPT	caps-syscall
+op	Net NET 6	NET_SEND	caps-syscall
+op	Net NET 7	NET_RECV	caps-syscall
+op	Net NET 8	NET_SENDTO	caps-syscall
+op	Net NET 9	NET_RECVFROM	caps-syscall
+op	Net NET 10	NET_MCAST_JOIN	caps-syscall
+op	Net NET 11	NET_MCAST_LEAVE	caps-syscall
+op	MemObj CTL 1	MEMOBJ_ACQUIRE	caps-syscall
+op	MemObj CTL 4	MEMOBJ_END_DROP	caps-syscall
+op	MemObj CTL 5	MEMOBJ_RESTORE	caps-syscall
+op	Port READ 1	PORT_POLL	caps-syscall
+op	Port CTL 2	PORT_BIND	caps-syscall
+op	Port CTL 3	PORT_DESTROY	caps-syscall
+op	Log WRITE 1	LOG_CONSOLE_WRITE	caps-syscall
+op	Log WAIT 2	LOG_CONSOLE_WAIT	caps-syscall
+op	Log READ 3	LOG_TRACE_INFO	caps-syscall
+op	Log READ 4	LOG_TRACE_GET_MASK	caps-syscall
+op	Log READ 5	LOG_TRACE_REGION_BYTES	caps-syscall
+op	Log CTL 6	LOG_TRACE_MAP	caps-syscall
+op	Log ADMIN 7	LOG_TRACE_SET_MASK	caps-syscall
+io_ring minor	1	IO_RING_MINOR_RING_TAIL	core-abi
+io_ring minor	2	IO_RING_MINOR_BLOCK_SECTOR	core-abi
+io_ring minor	3	IO_RING_MINOR_RESERVED_OPS	core-abi
+io_ring minor	4	IO_RING_MINOR_MULTISHOT	core-abi
+io_ring minor	5	IO_RING_MINOR_HANDLE64	core-abi
+io_ring minor	6	IO_RING_MINOR_FILE_PLACE	core-abi
+io_ring minor	7	IO_RING_MINOR_SIZED	core-abi
+io_ring minor	8	IO_RING_MINOR_RESTRICT	core-abi
+io_ring op	0	OP_NOP	core-abi
+io_ring op	8	OP_NET_SEND	core-abi
+io_ring op	9	OP_NET_RECV	core-abi
+io_ring op	10	OP_BUF_REGISTER	core-abi
+io_ring op	11	OP_BUF_UNREGISTER	core-abi
+io_ring op	12	OP_FILE_READ	core-abi
+io_ring op	13	OP_FILE_WRITE	core-abi
+io_ring op	14	OP_CALL	core-abi
+io_ring op	16	OP_TIMER	core-abi
+io_ring op	17	OP_NOTIFY_WAIT	core-abi
+io_ring op	18	OP_SQPOLL_START	core-abi
+io_ring op	19	OP_FSYNC	core-abi
+io_ring op	20	OP_BLOCK_READ	core-abi
+io_ring op	21	OP_BLOCK_WRITE	core-abi
+io_ring op	22	OP_NET_CONNECT	core-abi
+io_ring op	23	OP_NET_ACCEPT	core-abi
+io_ring op	24	OP_CANCEL	core-abi
+io_ring op	25	OP_DOMAIN_WAIT	core-abi
+io_ring op	26	OP_BUF_PROVIDE	core-abi
+message minor	1	MSG_MINOR_ORIGIN	core-abi
+message minor	2	MSG_MINOR_HANDLE64	core-abi
+message minor	3	MSG_MINOR_ENDPOINT	core-abi
+vdso layout minor	1	VDSO_LAYOUT_MINOR_RNG	core-abi
+vdso layout minor	2	VDSO_LAYOUT_MINOR_PAGE_SIZE	core-abi
+vdso layout minor	3	VDSO_LAYOUT_MINOR_CLOCK	core-abi
+vdso layout minor	4	VDSO_LAYOUT_MINOR_NCPU	core-abi
+vdso task minor	1	VDSO_TASK_RESERVED_UNUSED	core-abi
+vdso task minor	2	VDSO_TASK_RESERVED_RUNTIME	core-abi
+vdso task minor	3	VDSO_TASK_MINOR_SYSCALLS	core-abi
+vdso task minor	4	VDSO_TASK_MINOR_DOMAIN_LABEL	core-abi
+vdso task minor	5	VDSO_TASK_RESERVED_SENSORS	core-abi
+vdso task minor	6	VDSO_TASK_RESERVED_VA_TOP	core-abi
+port event type	2	PORT_EVENT_RING	core-abi
+port event type	3	PORT_EVENT_IRQ	core-abi
+port event type	4	PORT_EVENT_TIMER	core-abi
+port event type	5	PORT_EVENT_NO_SENDERS	core-abi
+port event type	6	PORT_EVENT_SOURCE_GONE	core-abi
+port event type	7	PORT_EVENT_PRESSURE	core-abi
+port event type	8	PORT_EVENT_CALL_NOTICE	core-abi
+port event type	9	PORT_EVENT_CALLS	core-abi
+port event type	10	PORT_EVENT_DOORBELL	core-abi
+port event type	11	PORT_EVENT_LAZY	core-abi
+port event type	12	PORT_EVENT_OBJECT	core-abi
+port event type	13	PORT_EVENT_PRESSURE_FULL	core-abi
+port event type	14	PORT_EVENT_PRESSURE_CPU	core-abi
+port event type	15	PORT_EVENT_OVERFLOW	core-abi
+port event type	16	PORT_EVENT_IRQ_MOVED	core-abi
+port event type	17	PORT_EVENT_FRAME	core-abi
+port event type	18	PORT_EVENT_TIMER_CANCELLED	core-abi
+port event type	19	PORT_EVENT_TRIM	topology
+spawn flag	1	SPAWN_F_DIE_WITH_PARENT	core-abi
+spawn flag	2	retired	core-abi
+spawn flag	4	SPAWN_F_CONSOLE_IN	core-abi
+spawn flag	8	SPAWN_F_USER	core-abi
+spawn flag	16	SPAWN_F_DOMAIN_CAP	core-abi
+spawn flag	32	SPAWN_F_DOMAIN_LEND	core-abi
+NodeKind word	1	File	core-abi
+NodeKind word	2	Dir	core-abi
+NodeKind word	3	Stream	core-abi
+NodeKind word	4	Symlink	fs
+policy state	0	POLICY_STATE_MODE	core-abi
+policy state	1	POLICY_STATE_GOVERNOR	core-abi
+policy state	2	POLICY_STATE_DOMAINS	core-abi
+policy state	3	POLICY_STATE_HEADROOM	core-abi
+policy state	4	POLICY_STATE_RATE_LIMIT	core-abi
+policy state	5	POLICY_STATE_IDLE_DEPTH	core-abi
+policy state	6	POLICY_STATE_PARKED	core-abi
+policy state	7	POLICY_STATE_BATTERY	core-abi
+policy state	8	POLICY_STATE_POWER_KEY	arch-x86_64
+decision rule	0	DeadlineAdmission	records
+decision rule	1	RtBandCap	records
+decision rule	2	MemoryAdmission	records
+decision rule	3	WakePlacement	records
+decision rule	4	CapDenial	records
+decision rule	5	DeadlineExpired	records
+decision rule	6	SplitLock	records
+decision rule	7	CapDerive	records
+decision rule	8	CapRevoke	records
+decision rule	9	Neverallow	records
+decision rule	10	DeviceAdmission	records
+decision rule	11	IrqBudget	records
+decision rule	12	Placement	records
+decision rule	13	PackageInstall	records
+decision rule	14	WaitCycle	records
+decision rule	15	EffectDeadline	records
+decision rule	16	SafeState	records
+decision rule	17	Compensation	records
+decision rule	18	ReceiptCaveat	records
+decision rule	19	Declassify	records
+decision rule	20	ShadowRefusal	records
+decision rule	21	SubtreePolicy	records
+decision rule	22	RemoteRevoke	records
+decision rule	23	Compress	records
+decision rule	24	SwapOut	records
+decision rule	25	KmemCharge	records
+decision rule	26	ClockStep	records
+decision rule	27	PacketRefused	records
+decision rule	28	GuestEgress	records
+decision rule	29	Livepatch	records
+decision rule	30	CpuHotplug	records
+decision rule	31	Suspend	records
+decision rule	32	BatteryDegrade	records
+decision rule	33	ProvenanceMeet	records
+decision rule	34	EffectRecord	records
+decision rule	35	MeasuredBoot	records
+decision rule	36	HardeningFallback	records
+decision rule	37	Pledge	records
+decision rule	38	AccelAdmission	records
+decision rule	39	TsnAdmission	records
+decision rule	40	EnvelopeConfig	records
+decision rule	41	EnvelopeOta	records
+decision rule	42	EnvelopeEgress	records
+decision rule	43	EnvelopeDelete	records
+decision rule	44	EnvelopeRtTime	records
+decision rule	45	Freeze	records
+decision rule	46	ThreadControl	records
+decision rule	47	Login	records
+decision rule	48	KeyUse	records
+decision rule	49	MemPressure	records
+decision rule	50	Purge	records
+decision rule	51	Wipe	records
+decision rule	52	MissionEnergy	records
+decision rule	53	DeferredActivity	records
+decision rule	54	TimeProtection	records
+decision rule	55	Attest	records
+decision rule	56	BootChain	records
+decision rule	57	Ras	records
+decision rule	58	Fieldbus	records
+decision rule	59	AudioCapture	records
+decision rule	60	Focus	records
+decision rule	61	UsbAuthorize	records
+decision rule	62	BlockTimeout	records
+decision rule	63	ClockSet	records
+decision rule	64	EstopRelease	records
+decision rule	65	Thermal	records
+decision rule	66	Durability	records
+decision rule	67	NetTimeout	records
+decision rule	68	UsbHostFault	records
+decision rule	69	CallAdmission	records
+decision rule	70	OppApply	records
+decision rule	71	PowerAssertion	records
+decision rule	72	NicQueue	records
+decision rule	73	Clocksource	records
+decision rule	74	IoportReserved	records
+decision rule	75	Rangefinder	records
+decision rule	76	Hang	records
+decision rule	77	CoreDump	records
+decision rule	78	RefusalLimited	records
+decision rule	79	AsymCpus	records
+decision rule	80	RtCoreClass	records
+decision rule	81	CpuRefused	records
+decision rule	82	CapSlotRestart	records
+decision rule	83	CapTableFull	records
+decision rule	84	RcuCallbackCpu	records
+decision rule	85	ExecGrant	records
+decision rule	86	EffectUnserved	records
+decision rule	87	PackageIndex	records
+decision rule	88	BudgetGrow	records
+decision rule	89	SafetyLine	records
+decision rule	90	Ring3Dma	records
+decision rule	91	LineGrant	records
+decision rule	92	MsiVector	records
+decision rule	93	CamCapture	records
+decision rule	94	MemKill	records
+decision rule	95	SwappableRing	records
+decision rule	96	ReclaimSkip	records
+decision rule	97	PinRestore	records
+decision rule	98	Speculative	records
+decision rule	99	CapQuota	records
+decision rule	100	EstopIngress	records
+decision rule	101	EstopRestop	records
+decision rule	102	KeyRotation	records
+decision rule	103	MsiDrop	records
+decision rule	104	IrqInline	records
+decision rule	105	WaitDepth	records
+decision rule	106	BootMetaRepair	records
+decision rule	107	Partition	records
+decision rule	108	DmaGate	records
+decision rule	109	RtOverrun	records
+decision rule	110	RtBlockIo	records
+decision rule	111	BadFree	records
+decision rule	112	ImageMissing	records
+decision rule	113	FrameRetired	records
+decision rule	114	SealedRange	topology
+decision rule	115	TrimRequest	topology
+decision rule	116	AslrSpawn	topology
+decision rule	117	LastResort	mm
+decision rule	118	VdsoPlace	topology
+decision rule	119	AslrAreas	topology
+KmemClass	0	CapTable	mm
+KmemClass	1	EpQueue	mm
+KmemClass	2	MemObjMeta	mm
+KmemClass	3	PageTable	mm
+KmemClass	4	IoRing	mm
+KmemClass	5	Port	mm
+KmemClass	6	Bounce	mm
+KmemClass	7	PathSpill	mm
+KmemClass	8	IrqBinding	irq
+TPM NV index	0x01500001	FLOOR_INDEX	buses-sensors
+TPM NV index	0x01500002	SECRET_INDEX	buses-sensors
+TPM NV index	0x01500003	CHAIN_INDEX	buses-sensors
+TPM NV index	0x01500004	COUNTER_INDEX	buses-sensors
+TPM NV index	0x01500005	KEY_FLOOR_INDEX	buses-sensors
+TPM NV index	0x01500006	KEY_FLOOR_INDEX	buses-sensors
+TPM NV index	0x01500007	KEY_FLOOR_INDEX	buses-sensors
+TPM NV index	0x01500008	FLOOR_ANCHOR_INDEX	ota-pkg

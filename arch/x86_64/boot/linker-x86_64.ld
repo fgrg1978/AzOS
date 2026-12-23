@@ -7,7 +7,7 @@ ENTRY(_start)
 
 INCLUDE kernel/linker-common.ld
 
-KERNEL_PHYS = 0x100000;
+KERNEL_PHYS = DEFINED(EFI_KERNEL_PHYS) ? EFI_KERNEL_PHYS : 0x100000;
 KERNEL_VA_OFFSET_LITERAL = 0xFFFFFFFF80000000;
 
 SECTIONS
@@ -101,11 +101,14 @@ SECTIONS
 
     /* boot.S paints this and `boot_stack_report` reads it back. */
     . = ALIGN(4K);
-    _stack_redzone = .;
-    . += BOOT_STACK_REDZONE;
-    _stack_start = .;
-    . += BOOT_STACK_SIZE;
-    _stack_end = .;
+    .boot_stack (NOLOAD) : AT(ADDR(.boot_stack) - KERNEL_VA_OFFSET_LITERAL)
+    {
+        _stack_redzone = .;
+        . += BOOT_STACK_REDZONE;
+        _stack_start = .;
+        . += BOOT_STACK_SIZE;
+        _stack_end = .;
+    }
 
     _kernel_end = .;
 
@@ -120,3 +123,7 @@ ASSERT(_kernel_end - KERNEL_VA_OFFSET_LITERAL <= 0x40000000,
     "the x86_64 image must end in the first GiB: the AP start tables (smp.rs) map that GiB only")
 ASSERT(!DEFINED(SECURE_BOOT_PUBKEY) || (SECURE_BOOT_PUBKEY >= _rodata_start && SECURE_BOOT_PUBKEY < _rodata_end),
     "SECURE_BOOT_PUBKEY must lie inside [_rodata_start, _rodata_end), which W^X maps read-only")
+ASSERT(SIZEOF(.boot_stack) == BOOT_STACK_REDZONE + BOOT_STACK_SIZE,
+    "the x86_64 boot stack section is empty or mis-sized")
+ASSERT(_stack_redzone == ADDR(.boot_stack) && _stack_end == ADDR(.boot_stack) + SIZEOF(.boot_stack) && _stack_end == _kernel_end,
+    "the x86_64 boot stack must be the last bytes of the image, inside .boot_stack")

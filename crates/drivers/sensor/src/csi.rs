@@ -15,12 +15,7 @@ const CAMERA_POWER_GPIO: u32 = 11;
 /// Milliseconds to wait after power-on before the first capture.
 pub const CAMERA_WARMUP_MS: u32 = 200;
 const JPEG_QUALITY: u8 = 50;
-/// JPEG output cap. Raw / 4 has been enough in practice.
-pub const JPEG_MAX_SIZE: usize = 320 * 240 / 4;
-
-/// Width cap so a compressed frame fits the 115200-baud UART bridge.
-pub const JPEG_CAP_W: usize = 160;
-pub const JPEG_CAP_H: usize = 120;
+pub use azos_cam_ring::{JPEG_CAP_H, JPEG_CAP_W, JPEG_MAX_SIZE};
 
 /// Raw-frame scratch. 19,200 bytes will not fit the ~12 KiB usable task stack.
 /// Held here so encoding can be preempted and two captures cannot overlap.

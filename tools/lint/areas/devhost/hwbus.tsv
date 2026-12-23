@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # hwbus: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
-# api_level 3
+# api_level 7
+bus::const BLOCK_FRAMES	const BLOCK_FRAMES: usize = 64
 bus::const MAX_DEVICES	const MAX_DEVICES: usize = azos_limits::HWBUS_MAX_DEVICES
-bus::const PROTECTED_RANGES	const PROTECTED_RANGES: usize = 8
+bus::const PROTECTED_RANGES	const PROTECTED_RANGES: usize = azos_limits::HWBUS_PROTECTED_RANGES
 bus::enum AddError	enum AddError
 bus::enum AddError/Full	
 bus::enum Binding	enum Binding
@@ -48,13 +49,16 @@ bus::enum UnbindError	enum UnbindError
 bus::enum UnbindError/Leaked(Held)	
 bus::enum UnbindError/NotBound	
 bus::enum UnbindError/Refused	
-bus::enum WindowRefusal	enum WindowRefusal
-bus::enum WindowRefusal/InterruptController	
-bus::enum WindowRefusal/Iommu	
-bus::enum WindowRefusal/KernelImage	
-bus::enum WindowRefusal/Ram	
-bus::enum WindowRefusal/SharedPage	
-bus::enum WindowRefusal/Unchecked	
+bus::enum WindowRefusal	#[repr(u8)] enum WindowRefusal
+bus::enum WindowRefusal/InterruptController = 3	
+bus::enum WindowRefusal/Iommu = 4	
+bus::enum WindowRefusal/KernelImage = 2	
+bus::enum WindowRefusal/Messages = 8	
+bus::enum WindowRefusal/OtherDevice = 9	
+bus::enum WindowRefusal/PciHost = 7	
+bus::enum WindowRefusal/Ram = 1	
+bus::enum WindowRefusal/SharedPage = 5	
+bus::enum WindowRefusal/Unchecked = 6	
 bus::field Handle.0	u32
 bus::field Rules.foreign	&'a [ForeignEntry]
 bus::field Rules.foreign_per_device	bool
@@ -67,8 +71,8 @@ bus::field Slot.state	State
 bus::fn Binding::foreign	const fn foreign(&self) -> bool
 bus::fn Bus::claim_dma_window	fn claim_dma_window(&mut self, h: Handle, tid: u32) -> Option<(u64, u64)>
 bus::fn Bus::claim_user_ports	fn claim_user_ports(&mut self, first: u16, last: u16, tid: u32) -> Result<(), Handle>
-bus::fn Bus::claim_user_window	fn claim_user_window(&mut self, h: Handle) -> Option<(u64, u64)>
 bus::fn Bus::claim_user_window_by	fn claim_user_window_by(&mut self, h: Handle, tid: u32) -> Option<(u64, u64)>
+bus::fn Bus::clear_window	fn clear_window(&self, dev: &Device) -> u64
 bus::fn Bus::dma_owner	fn dma_owner(&self, h: Handle) -> Option<u32>
 bus::fn Bus::find	fn find(&self, pattern: &Pattern<'_>, nth: usize) -> Option<Handle>
 bus::fn Bus::foreign_class_bound	#[cfg(feature = "foreign")] fn foreign_class_bound(&self, class: &str) -> Option<Handle>
@@ -81,6 +85,8 @@ bus::fn Bus::new	const fn new() -> Self
 bus::fn Bus::pages_of	fn pages_of(&self, base: u64, size: u64) -> (u64, u64)
 bus::fn Bus::peers_open_to	fn peers_open_to(&self, except: Handle, tid: u32, member: impl Fn(&Device) -> bool) -> Result<bool, PeerRefusal>
 bus::fn Bus::protect	fn protect(&mut self, base: u64, size: u64, why: WindowRefusal) -> bool
+bus::fn Bus::protect_block	fn protect_block(&mut self, compatible: &[u8], marked: Option<WindowRefusal>, regs: &[(u64, u64)], whole: bool)
+bus::fn Bus::refresh	fn refresh(&mut self, h: Handle, dev: Device) -> bool
 bus::fn Bus::refuse_every_window	fn refuse_every_window(&mut self)
 bus::fn Bus::refused	fn refused(&self) -> u32
 bus::fn Bus::set_confinement	fn set_confinement(&mut self, confined: fn(&Device) -> bool)
@@ -124,7 +130,7 @@ bus::trait Drivers/fn resume	fn resume(&mut self, _driver: &str, _h: Handle, _de
 bus::trait Drivers/fn suspend	fn suspend(&mut self, _driver: &str, _h: Handle, _dev: &Device) -> Result<(), ProbeError> @dflt
 bus::trait Sink	trait Sink
 bus::trait Sink/fn event	fn event(&mut self, ev: &Event<'_>) @req
-crate::const API_LEVEL	const API_LEVEL: u16 = 3
+crate::const API_LEVEL	const API_LEVEL: u16 = 7
 crate::mod bus	
 crate::mod device	
 crate::mod masters	
@@ -132,9 +138,10 @@ crate::mod policy
 crate::mod record	
 crate::mod tables	
 crate::use azos_hwbus_match::pattern	
+crate::use bus::BLOCK_FRAMES	
 crate::use bus::{ Access, AddError, Binding, Bus, Drivers, Event, Handle, ProbeError, Rules, Sink, Slot, State, UnbindError, WindowRefusal, MAX_DEVICES, PROTECTED_RANGES}	
 crate::use bus::{Claimant, PeerRefusal}	
-crate::use device::{BusKind, Device, Name, PciId, COMPAT_LEN, IO_BARS, NAME_LEN}	
+crate::use device::{BusKind, Device, Name, PciId, COMPAT_LEN, IO_BARS, MESSAGE_RANGES, NAME_LEN, WINDOWS}	
 crate::use masters::{dt_role, DtRole}	
 crate::use pattern::{Pattern, ANY}	
 crate::use policy::{decide, natural, Choice, Policy, Refusal, Row, Verdict}	
@@ -144,8 +151,10 @@ crate::use tables::{first_conflict, ForeignEntry}	#[cfg(feature = "foreign")]
 device::const COMPAT_LEN	const COMPAT_LEN: usize = 96
 device::const Device::EMPTY	const EMPTY: Device = Device::blank(BusKind::Dt)
 device::const IO_BARS	const IO_BARS: usize = 6
+device::const MESSAGE_RANGES	const MESSAGE_RANGES: usize = 6
 device::const NAME_LEN	const NAME_LEN: usize = 32
 device::const Name::EMPTY	const EMPTY: Name = Name { bytes: [0; NAME_LEN], len: 0 }
+device::const WINDOWS	const WINDOWS: usize = 8
 device::enum BusKind	enum BusKind
 device::enum BusKind/Dt	
 device::enum BusKind/Pci	
@@ -161,11 +170,13 @@ device::field Device.has_iommu	bool
 device::field Device.io_bars	[Option<(u16, u16)>; IO_BARS]
 device::field Device.irq	u32
 device::field Device.kind	BusKind
+device::field Device.messages	[(u64, u64); MESSAGE_RANGES]
 device::field Device.name	Name
 device::field Device.pci	PciId
 device::field Device.reg2	Option<(u64, u64)>
 device::field Device.size	u64
 device::field Device.virtio_id	u32
+device::field Device.windows_cut	bool
 device::field PciId.bus	u8
 device::field PciId.class	u32
 device::field PciId.device	u8
@@ -179,6 +190,8 @@ device::fn Device::matches	fn matches(&self, pattern: &Pattern<'_>) -> bool
 device::fn Device::may_master_bus	fn may_master_bus(&self) -> bool
 device::fn Device::pci	fn pci(pci: PciId) -> Self
 device::fn Device::virtio_mmio	fn virtio_mmio(base: u64, size: u64, irq: u32, virtio_id: u32) -> Self
+device::fn Device::windows	fn windows(&self) -> impl Iterator<Item = (u64, u64)> + '_
+device::fn Device::with_clear_window	fn with_clear_window(self, windows: impl Iterator<Item = (u64, u64)> + Clone, page: u64) -> Self
 device::fn Device::with_dma_coherence	fn with_dma_coherence(mut self, coherent: bool, own: bool) -> Self
 device::fn Device::with_dma_coherent	fn with_dma_coherent(self, coherent: bool) -> Self
 device::fn Device::with_dma_declared	fn with_dma_declared(mut self, noncoherent: bool, has_iommu: bool) -> Self
@@ -186,7 +199,9 @@ device::fn Device::with_dma_mask	fn with_dma_mask(mut self, mask: u64) -> Self
 device::fn Device::with_dma_offset	fn with_dma_offset(mut self, offset: u64) -> Self
 device::fn Device::with_dt_node	fn with_dt_node(mut self, node: u32) -> Self
 device::fn Device::with_io_bar	fn with_io_bar(mut self, address: u64, size: u64) -> Self
+device::fn Device::with_messages	fn with_messages(mut self, ranges: impl Iterator<Item = (u64, u64)>) -> Self
 device::fn Device::with_reg2	fn with_reg2(mut self, reg2: Option<(u64, u64)>) -> Self
+device::fn Device::with_regs	fn with_regs(mut self, regs: &[(u64, u64)], whole: bool) -> Self
 device::fn Device::with_window	fn with_window(mut self, base: u64, size: u64) -> Self
 device::fn Name::as_str	fn as_str(&self) -> &str
 device::fn Name::new	fn new(s: &str) -> Self

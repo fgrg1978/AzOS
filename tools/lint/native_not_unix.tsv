@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # Baseline of tools/lint/native_not_unix.py. Counts may only fall; after a fall,
 # `python3 tools/lint/native_not_unix.py --update [isa=ELF ...]` locks it in.
-# kind	key	key	count   (sym: isa, symbol marker | bss: isa, bytes | src: file, rule | isize: libsys, count)
+# kind	key	key	count   (sym: isa, symbol marker | bss: isa, bytes | src: file, rule | isize: crate, count)
 bss	aarch64	0
 sym	aarch64	devfs	0
 sym	aarch64	fork_copy	0
@@ -42,7 +42,7 @@ src	crates/core/idl/src/lib.rs	unix_verb	1
 src	crates/core/image/src/elf_bounds.rs	personality_word	1
 src	crates/core/image/src/lib.rs	personality_word	3
 src	crates/core/libsys/src/domain.rs	personality_word	10
-src	crates/core/libsys/src/lib.rs	personality_word	12
+src	crates/core/libsys/src/lib.rs	personality_word	2
 src	crates/core/limits/build.rs	personality_word	2
 src	crates/core/mm/src/cow.rs	personality_word	1
 src	crates/core/mm/src/pager_fault.rs	personality_word	2
@@ -91,7 +91,7 @@ src	kernel/src/drv_supervisor.rs	unix_verb	1
 src	kernel/src/entry/riscv64/irq.rs	personality_word	1
 src	kernel/src/entry/x86_64/fp.rs	personality_word	1
 src	kernel/src/entry/x86_64/trap.rs	personality_word	6
-src	kernel/src/ktest.rs	personality_word	2
+src	kernel/src/ktest/mm_late.rs	personality_word	2
 src	kernel/src/smokes/cpuid_probe.rs	personality_word	2
 src	kernel/src/smokes/futex_pi.rs	errno	3
 src	kernel/src/smokes/futex_requeue.rs	errno	3
@@ -154,4 +154,6 @@ src	userspace/tests/ipctest/src/main.rs	personality_word	24
 src	userspace/tests/ipctest/src/main.rs	status_lit	2
 src	userspace/tests/ipctest/src/runner.rs	personality_word	1
 src	userspace/tests/syscall_test/src/main.rs	personality_word	2
-isize	libsys	42
+isize	libsys	51
+isize	rt-core	9
+isize	stdrt	22

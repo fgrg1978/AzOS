@@ -5,16 +5,17 @@
 //! reschedule.
 
 use crate::sc::Class;
+use crate::eevdf_core::{avg_of, fair_wake_preempts, Ent};
 use crate::wake_preempt::{local_resched, must_preempt, Running};
 
 fn t(class: Class) -> Running {
-    Running { class, prio: 20, deadline: None }
+    Running { class, prio: 20, deadline: None, fair_wins: false }
 }
 fn rt(prio: u32) -> Running {
-    Running { class: Class::Rt, prio, deadline: None }
+    Running { class: Class::Rt, prio, deadline: None, fair_wins: false }
 }
 fn dl(deadline: Option<u64>) -> Running {
-    Running { class: Class::Dl, prio: 0, deadline }
+    Running { class: Class::Dl, prio: 0, deadline, fair_wins: false }
 }
 
 #[test]
@@ -38,7 +39,7 @@ fn every_class_pair_follows_the_precedence() {
     // A worse level does not matter across classes: a DL or RT task at a
     // numerically worse level still beats a fair task, and a stop task beats
     // all.
-    assert!(must_preempt(Some(rt(1)), Running { class: Class::Stop, prio: 31, deadline: None }));
+    assert!(must_preempt(Some(rt(1)), Running { class: Class::Stop, prio: 31, deadline: None, fair_wins: false }));
     assert!(must_preempt(Some(t(Class::Fair)), rt(11)));
     assert!(must_preempt(Some(rt(0)), dl(Some(u64::MAX))));
 }
@@ -101,6 +102,63 @@ fn a_wake_that_does_not_preempt_asks_for_nothing() {
     assert!(!local_resched(Some(t(Class::Idle)), t(Class::Idle)));
     assert!(!local_resched(Some(t(Class::Fair)), t(Class::Idle)));
     assert!(!local_resched(Some(dl(Some(3))), dl(Some(9))));
+}
+
+/// The candidate as `wake_preempt_check` builds it for a fair task woken beside a running fair one.
+fn fair_wake(cur: Ent, cand: Ent, prot: i64) -> Running {
+    let avg = avg_of([cur, cand].into_iter());
+    Running { fair_wins: fair_wake_preempts(&cur, &cand, &avg, prot), ..t(Class::Fair) }
+}
+
+fn runner() -> Ent {
+    Ent { weight: 1024, slice: 1000, vruntime: 0, deadline: 1100 }
+}
+
+fn waker() -> Ent {
+    Ent { weight: 1024, slice: 1000, vruntime: 0, deadline: 500 }
+}
+
+#[test]
+fn earlier_fair_wake_owes_resched() {
+    let cand = fair_wake(runner(), waker(), i64::MIN);
+    assert!(cand.fair_wins);
+    assert!(local_resched(Some(t(Class::Fair)), cand));
+    assert!(must_preempt(Some(t(Class::Fair)), cand));
+}
+
+#[test]
+fn later_fair_wake_asks_nothing() {
+    let later = Ent { deadline: 1200, ..waker() };
+    let cand = fair_wake(runner(), later, i64::MIN);
+    assert!(!local_resched(Some(t(Class::Fair)), cand));
+}
+
+#[test]
+fn protected_runner_keeps_hart() {
+    let cand = fair_wake(runner(), waker(), 1000);
+    assert!(!cand.fair_wins, "the wake took a protected runner's slice");
+    assert!(!local_resched(Some(t(Class::Fair)), cand));
+}
+
+#[test]
+fn shorter_slice_cancels_protection() {
+    let short = Ent { slice: 400, ..waker() };
+    assert!(local_resched(Some(t(Class::Fair)), fair_wake(runner(), short, 1000)));
+}
+
+#[test]
+fn ahead_runner_yields_to_wake() {
+    let ahead = Ent { vruntime: 300, deadline: 1100, ..runner() };
+    let late = Ent { deadline: 2000, ..waker() };
+    assert!(local_resched(Some(t(Class::Fair)), fair_wake(ahead, late, 5000)));
+}
+
+#[test]
+fn fair_rule_decides_fair_pairs() {
+    let mut cand = fair_wake(runner(), waker(), i64::MIN);
+    assert!(cand.fair_wins);
+    cand.class = Class::Rt;
+    assert!(!must_preempt(Some(rt(3)), Running { prio: 8, ..cand }), "a fair verdict raised an RT wake");
 }
 
 /// The wake paths of `wake.rs` all enqueue through the checking wrapper: one

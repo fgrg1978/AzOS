@@ -29,6 +29,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/../.." || exit 2
 REPO="$PWD"
+. tools/lib/kconfiglib.sh
 # Outputs live under $AZOS_OUT (tools/lib/out_dir.py), never in the checkout.
 AZOS_OUT="${AZOS_OUT:-$(python3 "$REPO/tools/lib/out_dir.py")}"; export AZOS_OUT
 export CARGO_TARGET_DIR="$AZOS_OUT/target"
@@ -141,7 +142,7 @@ boot() {
     while [ "$(qemu_slots)" -ge 4 ]; do sleep 2; done
     : >"$log"
     case $isa in
-        rv) qemu-system-riscv64 -machine virt -nographic -bios default -kernel "$k" \
+        rv) tools/gate/qemu_rv.py -machine virt -nographic -bios default -kernel "$k" \
                 -smp 4 ${dev[@]+-global virtio-mmio.force-legacy=false} ${ap[@]+"${ap[@]}"} ${dev[@]+"${dev[@]}"} </dev/null >"$log" 2>&1 & ;;
         arm) tools/gate/qemu_a64.py $([ "$kind" = system ] || echo --tcg) -M virt,gic-version=3 -cpu max,pauth=on -smp "$([ "$kind" = system ] && echo 2 || echo 4)" -nographic \
                 -semihosting-config enable=on,target=native -kernel "$k" \

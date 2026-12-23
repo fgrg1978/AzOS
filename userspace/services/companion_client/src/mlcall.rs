@@ -29,26 +29,19 @@ static RESULT: AtomicU32 = AtomicU32::new(0);
 
 /// One page this task created and mapped.
 struct Page {
-    cap: u32,
+    cap: azos_abi::cap::HandleWord,
     base: *mut u32,
 }
 
 impl Page {
     fn new() -> Option<Page> {
-        let cap = sys::shm_create_typed(1, sys::SHM_RW);
-        if cap <= 0 {
-            return None;
-        }
-        let va = sys::shm_map_typed(cap as u32);
-        if va <= 0 {
-            return None;
-        }
-        Some(Page { cap: cap as u32, base: va as usize as *mut u32 })
+        let (cap, va) = sys::mem::create_mapped(1, sys::SHM_RW).ok()?;
+        Some(Page { cap: cap.into_raw(), base: va.as_ptr().cast() })
     }
 }
 
 struct Client {
-    ep: u32,
+    ep: azos_abi::cap::HandleWord,
     input: Page,
     output: Page,
 }
@@ -85,7 +78,7 @@ extern "C" fn helper(_: u64, _: u64, _: u64) -> ! {
     loop {
         let req = REQ.load(Ordering::Acquire);
         if req == seen {
-            let _ = sys::futex_wait(&REQ, seen, 0);
+            let _ = sys::futex::wait(&REQ, seen, sys::WAIT_FOREVER);
             continue;
         }
         seen = req;
@@ -102,7 +95,7 @@ extern "C" fn helper(_: u64, _: u64, _: u64) -> ! {
         );
         RESULT.store(a.outcome.to_word(), Ordering::Relaxed);
         DONE.store(req, Ordering::Release);
-        let _ = sys::futex_wake(&DONE, 1);
+        let _ = sys::futex::wake(&DONE, 1);
     }
 }
 
@@ -119,17 +112,16 @@ impl Caller for Helper {
         DEADLINE_NS.store(deadline, Ordering::Relaxed);
         let seq = REQ.load(Ordering::Relaxed).wrapping_add(1);
         REQ.store(seq, Ordering::Release);
-        let _ = sys::futex_wake(&REQ, 1);
+        let _ = sys::futex::wake(&REQ, 1);
         loop {
             let done = DONE.load(Ordering::Acquire);
-            if done == seq {
-                return Some(MlOutcome::from_word(RESULT.load(Ordering::Relaxed)));
+            match ml::poll(done, seq, deadline.saturating_sub(sys::vdso_now_ns())) {
+                ml::Poll::Take => return Some(MlOutcome::from_word(RESULT.load(Ordering::Relaxed))),
+                ml::Poll::Late => return None,
+                ml::Poll::Wait(left) => {
+                    let _ = sys::futex::wait(&DONE, done, left);
+                }
             }
-            let left = deadline.saturating_sub(sys::vdso_now_ns());
-            if left == 0 {
-                return None;
-            }
-            let _ = sys::futex_wait(&DONE, done, left);
         }
     }
 }
@@ -144,14 +136,14 @@ pub enum Link {
 }
 
 pub fn start() -> Link {
-    let ep = match ml::grant_of(sys::cap_lookup_endpoint(ml::INFER_ENDPOINT, azos_abi::cap::CapPerms::WRITE.bits() as u8, 0)) {
+    let ep = match ml::grant_of(sys::call_error::word_of(sys::caps::lookup_endpoint(ml::INFER_ENDPOINT, sys::CapPerms::WRITE, sys::CapPerms::NONE))) {
         ml::Grant::None => return Link::Off,
         ml::Grant::Unheld => return Link::Down,
         ml::Grant::Held(h) => h as isize,
     };
     let (Some(input), Some(output)) = (Page::new(), Page::new()) else { return Link::Down };
     // SAFETY: single-threaded until the thread below starts; written once.
-    unsafe { CLIENT = Some(Client { ep: ep as u32, input, output }) };
+    unsafe { CLIENT = Some(Client { ep: ep as azos_abi::cap::HandleWord, input, output }) };
     // The stack is the helper's alone and its top is 16-aligned.
     let top = core::ptr::addr_of_mut!(STACK) as usize + core::mem::size_of::<Stack>();
     if sys::thread::create(helper, top, 0, core::ptr::null_mut()).is_err() {

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// `DOMAIN_MMIO_MAP` (509): the one way ring 3 maps device registers.
+// `DEVICE_MMIO_MAP`: the one way ring 3 maps device registers.
 //
-// Real on this path: the handler (`crates/core/syscall/src/mmio.rs`), the argument
-// check (`crates/core/ipc/src/mmio_cap.rs`), the capability table, the hardware
+// Real on this path: `sys_invoke`, the handler (`crates/core/syscall/src/mmio.rs`), the
+// access word (`crates/core/ipc/src/mmio_cap.rs`), the capability table, the hardware
 // bus (`crates/drivers/hwbus`, `crates/drivers/bus/src/hwbus.rs`) and the Sv39
 // walker. The mapper is the real `phys_map::map_user`, whose PTEs
 // are read back here by a walk of the table ([`leaf`]). Not through
@@ -13,7 +13,7 @@
 // What a refusal must leave behind is nothing: every refused call below is
 // followed by a check that the task's MMIO window is still empty.
 
-use super::harness::serial;
+use super::harness::{serial, table_handle, UserHandle};
 use azos_abi::cap::{CapPerms, ty};
 use azos_abi::error::Status;
 use azos_drv_bus::hwbus::{self, Access as _};
@@ -79,13 +79,12 @@ fn ring3() -> usize {
     pt
 }
 
-fn hold(handle: u32, perms: CapPerms) {
-    assert!(
-        azos_caps::cap_store::with_table(TID, |t| t.grant_raw(ty::MMIO, perms, handle))
-            .flatten()
-            .is_some(),
-        "could not grant mmio {handle:#x}"
-    );
+/// The word of a capability on device `dev` with `perms`, granted past the minter's rule.
+fn hold(dev: u32, perms: CapPerms) -> u64 {
+    azos_caps::cap_store::with_table(TID, |t| t.grant_raw(ty::MMIO, perms, dev))
+        .flatten()
+        .expect("a free slot")
+        .user_word(TID)
 }
 
 /// No mapping was recorded in the space of `pt`.
@@ -113,11 +112,26 @@ fn leaf(pt: usize, va: usize) -> Option<(usize, azos_arch_api::PagePerms)> {
     None
 }
 
-fn map(handle: u64, access: u64) -> i64 {
-    crate::mmio::sys_mmio_map(handle, access)
+/// The op on capability `dev`: its status, the address and the length it replies.
+fn map_words(dev: u64, w: [u64; 4]) -> (i64, usize, u64) {
+    use azos_abi::invoke::{DEVICE_MMIO_MAP, INVOKE_REGS};
+    let mut out = crate::dispatch::SyscallOut::new();
+    let rc = crate::invoke::sys_invoke(dev, INVOKE_REGS | u64::from(DEVICE_MMIO_MAP), w[0], w[1], w[2], w[3], &mut out);
+    (rc, out.regs[0] as usize, out.regs[1])
 }
 
-fn einval() -> i64 { Status::Invalid.to_syscall_ret() }
+fn map(dev: u64, access: u64) -> i64 {
+    map_words(dev, [access, 0, 0, 0]).0
+}
+
+/// The address of a map that must succeed.
+fn mapped(dev: u64, access: u64) -> usize {
+    let (rc, va, _) = map_words(dev, [access, 0, 0, 0]);
+    assert_eq!(rc, 0, "did not map");
+    va
+}
+
+fn word(s: Status) -> i64 { s.to_syscall_ret() }
 
 /// Admitted: a READ capability on the RTC maps exactly the RTC's frame,
 /// readable and NOT writable.
@@ -126,10 +140,8 @@ fn a_read_capability_maps_the_window_read_only() {
     let _g = serial();
     let pt = ring3();
     let m = machine();
-    hold(m.rtc, CapPerms::READ);
-    let va = map(m.rtc as u64, READ);
-    assert!(va > 0, "did not map");
-    let va = va as usize;
+    let (rc, va, len) = map_words(hold(m.rtc, CapPerms::READ), [READ, 0, 0, 0]);
+    assert_eq!((rc, len), (0, 0x1000), "status and the window's length");
     let (floor, ceiling) = azos_sched::user_mmap_area();
     assert!(va >= floor && va + 0x1000 <= ceiling, "placed outside the mmap area");
     let (pa, perms) = leaf(pt, va).expect("window not mapped");
@@ -145,8 +157,7 @@ fn a_read_write_capability_maps_the_window_writable() {
     let _g = serial();
     let pt = ring3();
     let m = machine();
-    hold(m.bus, CapPerms::RW);
-    let va = map(m.bus as u64, RW) as usize;
+    let va = mapped(hold(m.bus, CapPerms::RW), RW);
     let (pa, perms) = leaf(pt, va).expect("window not mapped");
     assert_eq!(pa, 0x0400_0000);
     assert!(perms.user && perms.write, "RW mapping is not writable");
@@ -161,10 +172,8 @@ fn subpage_windows_name_their_registers() {
     let _g = serial();
     let pt = ring3();
     let m = machine();
-    hold(m.slot, CapPerms::RW);
-    let va = map(m.slot as u64, RW);
-    assert!(va > 0, "did not map");
-    let va = va as usize;
+    let (rc, va, len) = map_words(hold(m.slot, CapPerms::RW), [RW, 0, 0, 0]);
+    assert_eq!((rc, len), (0, 0x200), "status and the slot's length, not its page's");
     let page = va & !(azos_arch::PAGE_SIZE - 1);
     assert_eq!(va - page, 0xc00, "the address does not name the window");
     let (pa, perms) = leaf(pt, va).expect("window not mapped");
@@ -182,11 +191,11 @@ fn a_device_window_is_mapped_as_device_memory() {
     let _g = serial();
     let pt = ring3();
     let m = machine();
-    hold(m.bus, CapPerms::RW);
+    let dev = hold(m.bus, CapPerms::RW);
     // Svpbmt is the one ISA encoding the host cannot assume; on aarch64 and
     // x86_64 the type is always in the leaf.
     azos_arch::mmu::svpbmt_select(true, true);
-    let va = map(m.bus as u64, RW) as usize;
+    let va = mapped(dev, RW);
     let perms = leaf(pt, va).map(|(_, p)| p);
     azos_arch::mmu::svpbmt_select(false, false);
     let perms = perms.expect("window not mapped");
@@ -194,76 +203,111 @@ fn a_device_window_is_mapped_as_device_memory() {
     assert!(!perms.exec, "a device window is executable");
 }
 
-/// Refusal: no capability. `-1` (the dispatch-level `E_PERM`), nothing mapped.
+/// Every typed denial recorded: (kind code, reason).
+static DENIED: std::sync::Mutex<Vec<(u8, u32)>> = std::sync::Mutex::new(Vec::new());
+
+fn note_denied(kind: u8, reason: u32) {
+    DENIED.lock().unwrap_or_else(|e| e.into_inner()).push((kind, reason));
+}
+
+fn arm_denials() {
+    DENIED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    __cap_deny_limiter_clear_for_tests();
+    set_cap_deny_typed_recorder(note_denied);
+}
+
+fn denials() -> Vec<(u8, u32)> {
+    DENIED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Authority is the capability the call names: its device, with the access it carries. A `READ` one asked for
+/// writing is `CapPerms` and recorded; a grant that is used records nothing. A closed one is `CapStale`.
 #[test]
-fn no_capability_is_refused_and_maps_nothing() {
+fn window_needs_the_capability_named() {
+    use azos_caps::cap::CapError;
     let _g = serial();
     let pt = ring3();
     let m = machine();
-    assert_eq!(map(m.rtc as u64, READ), -1);
-    assert_eq!(map(m.bus as u64, RW), -1);
+    arm_denials();
+    let ro = hold(m.bus, CapPerms::READ);
+    assert_eq!(map(ro, RW), word(Status::CapPerms), "a READ capability mapped writable");
     assert!(window_is_empty(pt));
+    assert_eq!(denials(), vec![(ty::MMIO.denial_code(), CapError::MissingPerms.code())]);
+    mapped(ro, READ);
+    assert_eq!(denials().len(), 1, "a grant used is no denial");
+    assert_eq!(azos_caps::cap_store::with_table(azos_sched::current_task_tid(), |t| t.delete_where(|kind, _| kind == ty::MMIO)).is_some(), true);
+    assert_eq!(map(ro, READ), word(Status::CapStale));
 }
 
-/// Refusal: a capability for ANOTHER device, or a READ capability asked for
-/// RW (WRITE is the capability's to allow), does not admit.
+/// The op is a use: a one-use `QUOTA` admits one map, and an `OP_MASK` without the driver class none.
 #[test]
-fn a_capability_admits_only_its_own_device_and_access() {
+fn window_meets_the_caveats() {
+    use azos_caps::cap::{caveat, quota};
+    let _g = serial();
+    let _pt = ring3();
+    let plain = hold(machine().bus, CapPerms::RW);
+    let once = super::harness::caveated(TID, plain, caveat::QUOTA, quota::count(1).unwrap());
+    let masked = super::harness::op_masked(TID, plain, super::harness::classes(&[azos_abi::invoke::CLASS_CTL]));
+    let driver = super::harness::op_masked(TID, plain, super::harness::classes(&[azos_abi::invoke::CLASS_DRIVER]));
+    assert_eq!(map(masked, READ), word(Status::CapPerms));
+    mapped(driver, READ);
+    mapped(once, READ);
+    assert!(map(once, READ) < 0, "a spent quota mapped again");
+}
+
+/// An access word other than `READ` or `READ|WRITE`, and a reserved word that is set, are `Invalid`.
+/// Canary `unused-words-ignored-canary` lets the reserved words pass.
+#[test]
+fn window_words_are_checked() {
     let _g = serial();
     let pt = ring3();
-    let m = machine();
-    hold(m.bus, CapPerms::READ);
-    assert_eq!(map(m.rtc as u64, READ), -1, "a Cap for the page mapped the RTC");
-    assert_eq!(map(m.bus as u64, RW), -1, "a READ Cap mapped RW");
+    let dev = hold(machine().bus, CapPerms::RW);
+    for access in [0u64, CapPerms::WRITE.bits() as u64, 4, RW | 4, u64::MAX, 1 << 32 | READ] {
+        assert_eq!(map(dev, access), word(Status::Invalid), "access {access:#x}");
+    }
+    for i in 1..4 {
+        let mut w = [READ, 0, 0, 0];
+        w[i] = 1;
+        assert_eq!(map_words(dev, w).0, word(Status::Invalid), "w{i}");
+    }
     assert!(window_is_empty(pt));
 }
 
-/// Refusal before the capability check: an access word other than READ or
-/// READ|WRITE is `Invalid` even while holding RW on the device.
+/// The number the map had on the domain is retired: it maps nothing, whatever the caller holds.
 #[test]
-fn an_access_word_other_than_read_or_read_write_is_einval() {
+fn old_map_number_is_refused() {
+    use azos_abi::invoke::{op, CLASS_DRIVER, DOMAIN_SELF, INVOKE_REGS, RETIRED_OPS};
     let _g = serial();
     let pt = ring3();
     let m = machine();
     hold(m.bus, CapPerms::RW);
-    for access in [0u64, CapPerms::WRITE.bits() as u64, 4, RW | 4, u64::MAX, 1 << 32 | READ] {
-        assert_eq!(map(m.bus as u64, access), einval(), "access {access:#x}");
-    }
+    let old = op(azos_abi::cap::CapKind::Domain, CLASS_DRIVER, 48);
+    assert!(RETIRED_OPS.contains(&old));
+    let mut out = crate::dispatch::SyscallOut::new();
+    let rc = crate::invoke::sys_invoke(DOMAIN_SELF.to_wire(), INVOKE_REGS | u64::from(old), u64::from(m.bus), RW, 0, 0, &mut out);
+    assert_eq!(rc, word(Status::Unsupported));
     assert!(window_is_empty(pt));
 }
 
-/// Refusal: a handle that names no device, and one wider than `u32` that would
-/// NARROW to a held handle, are `Invalid`: the holder of the RTC must not reach
-/// it through a wide register.
+/// Refusal: a resource that names no device, and a device a kernel driver
+/// owns, are `NoDevice` whatever the table holds (`hold` bypasses the minter's rule).
 #[test]
-fn a_handle_that_names_no_device_or_is_wider_than_u32_is_einval() {
+fn undrivable_devices_are_nodevice() {
     let _g = serial();
     let pt = ring3();
     let m = machine();
-    hold(m.rtc, CapPerms::READ);
-    for handle in [hwbus::MAX_DEVICES as u64, 0x7fff, u32::MAX as u64, (m.rtc as u64) | (1 << 32), 1 << 32, u64::MAX] {
-        assert_eq!(map(handle, READ), einval(), "handle {handle:#x}");
+    for dev in [hwbus::MAX_DEVICES as u32, 0x7fff, u32::MAX, m.uart] {
+        let cap = hold(dev, CapPerms::RW);
+        assert_eq!(map(cap, READ), word(Status::NoDevice), "device {dev:#x}");
+        assert_eq!(map(cap, RW), word(Status::NoDevice), "device {dev:#x}");
     }
-    assert!(window_is_empty(pt));
-}
-
-/// Refusal: a device a kernel driver owns is not ring 3's, whatever the table
-/// holds (`grant_raw` bypasses the minter's rule): `Invalid`.
-#[test]
-fn a_device_the_kernel_drives_is_einval_whatever_is_held() {
-    let _g = serial();
-    let pt = ring3();
-    let m = machine();
-    hold(m.uart, CapPerms::RW);
-    assert_eq!(map(m.uart as u64, READ), einval());
-    assert_eq!(map(m.uart as u64, RW), einval());
     assert!(window_is_empty(pt));
 }
 
 /// Refusal: a device still `Detected` (its stage has not run: a kernel driver
 /// may take it) or whose probe failed (it may be half set up) is not ring 3's.
 #[test]
-fn a_device_not_yet_decided_or_whose_probe_failed_is_einval() {
+fn an_unsettled_device_is_nodevice() {
     let _g = serial();
     let pt = ring3();
     let (waiting, failed) = hwbus::with(|b| {
@@ -283,10 +327,8 @@ fn a_device_not_yet_decided_or_whose_probe_failed_is_einval() {
         b.bind(failed, &rules, &mut Refusing, &mut q);
         (waiting.0, failed.0)
     });
-    hold(waiting, CapPerms::RW);
-    hold(failed, CapPerms::RW);
-    assert_eq!(map(waiting as u64, READ), einval());
-    assert_eq!(map(failed as u64, RW), einval());
+    assert_eq!(map(hold(waiting, CapPerms::RW), READ), word(Status::NoDevice));
+    assert_eq!(map(hold(failed, CapPerms::RW), RW), word(Status::NoDevice));
     assert!(window_is_empty(pt));
 }
 
@@ -303,8 +345,7 @@ fn a_mapped_device_is_never_bound_to_a_kernel_driver_afterwards() {
         b.bind(h, &none, &mut Accepting, &mut q);
         h
     });
-    hold(h.0, CapPerms::RW);
-    assert!(map(h.0 as u64, RW) > 0, "an undriven device maps");
+    mapped(hold(h.0, CapPerms::RW), RW);
     let rules = hwbus::Rules::new(&[hwbus::NativeEntry { pattern: hwbus::Pattern::Dt("vendor,book"), driver: "bookdrv", boot: false }], &[], hwbus::Policy::Auto);
     let state = hwbus::with(|b| {
         b.bind(h, &rules, &mut Accepting, &mut Quiet);
@@ -313,13 +354,15 @@ fn a_mapped_device_is_never_bound_to_a_kernel_driver_afterwards() {
     assert_eq!(state, hwbus::State::ProbeFailed);
 }
 
-/// A kernel caller has no user page table: admitted by `cap_check`, refused
-/// by the mapper, `-1`.
+/// No room in the caller's space (here: no space at all) is `NoMemory`, and the booking is given back.
 #[test]
-fn a_kernel_caller_gets_minus_one() {
+fn map_without_space_is_nomemory() {
     let _g = serial();
+    let _pt = ring3();
     let m = machine();
-    assert_eq!(map(m.rtc as u64, READ), -1);
+    let dev = hold(m.rtc, CapPerms::READ);
+    azos_sched::set_current_user_pt(0);
+    assert_eq!(map(dev, READ), word(Status::NoMemory));
 }
 
 // ── `DEVICE_DMA_MAP` / `DEVICE_DMA_UNMAP`: the memory a device reaches ──────
@@ -475,16 +518,16 @@ mod dma {
         azos_caps::cap_store::grant::<azos_caps::cap::targets::Mmio>(TID, perms, dev)
             .expect("cap table full")
             .raw()
-            .as_raw() as u64
+            .user_word(TID)
     }
 
     /// A `pages`-page object of `kind`, its slot index and its reference.
     fn object(pages: u64, kind: u64) -> (u64, u32, u32) {
-        let h = crate::ipc_handlers::sys_shm_create_typed(pages, 1 | kind << SHM_CREATE_KIND_SHIFT);
+        let h = crate::ipc_handlers::sys_shm_create_typed(pages, 1 | kind << SHM_CREATE_KIND_SHIFT, 0);
         assert!(h > 0, "create: {h}");
         let r = azos_caps::cap_store::get(
             TID,
-            azos_caps::cap::Cap::<azos_caps::cap::targets::Shm>::from_raw(azos_abi::cap::CapHandle::from_raw(h as u32)),
+            azos_caps::cap::Cap::<azos_caps::cap::targets::Shm>::from_raw(table_handle(TID, h as u64)),
             CapPerms::NONE,
         )
         .unwrap();
@@ -534,7 +577,7 @@ mod dma {
         assert_eq!(crate::ipc_handlers::sys_shm_release_typed(obj), 0);
         assert!(alive(), "the task's release freed frames a device can reach");
         assert_eq!(op(dev, DEVICE_DMA_UNMAP, obj, 0).0, Status::CapStale.to_syscall_ret(), "the released handle");
-        // The binding is the thread's: its exit ends it (the device stopped
+        // The exit of the thread that mapped it ends the binding (the device stopped
         // first).
         azos_ipc::dma_bind::release_all(TID);
         assert_eq!(
@@ -549,7 +592,7 @@ mod dma {
     /// the first one holds until that binding ends.**
     ///
     /// **Mutation.** Passing the calling thread instead of its process to the hook; booking with
-    /// `claim_user_window` instead of `claim_dma_window` lets the second process bind.
+    /// `claim_user_window_by` instead of `claim_dma_window` lets the second process bind.
     #[test]
     fn one_process_holds_dma() {
         const OTHER: u32 = 0x5100_0002;
@@ -592,11 +635,31 @@ mod dma {
         assert!(!alive());
     }
 
+    /// Any thread of the process that mapped it ends a binding; another process does not.
+    #[test]
+    fn sibling_thread_ends_binding() {
+        const THREAD: u32 = 0x5100_0003;
+        const OTHER: u32 = 0x5100_0002;
+        let _g = serial();
+        setup();
+        let m = machine();
+        let dev = device(m.bus, CapPerms::RW);
+        let (obj, idx, r) = object(1, SHM_KIND_CONTIG);
+        OBJ.store(idx, Ordering::SeqCst);
+        azos_sched::group::shim_set_member(SLOT, TID);
+        azos_sched::group::shim_set_member_tid(THREAD);
+        assert!(azos_ipc::dma_bind::map(THREAD, m.bus, r, Direction::Bidirectional).is_ok());
+        assert_eq!(azos_ipc::dma_bind::unmap(OTHER, m.bus, r), Err(azos_ipc::dma_bind::DmaBindError::NotBound));
+        assert_eq!(op(dev, DEVICE_DMA_UNMAP, obj, 0).0, 0, "the leader's unmap");
+        azos_sched::group::shim_reset();
+        assert_eq!(crate::ipc_handlers::sys_shm_release_typed(obj), 0);
+    }
+
     /// **A device given memory is booked with the bus as a mapped window is: a
     /// kernel driver is not asked to bind it while the binding lives, whether
     /// or not ring 3 mapped its registers.**
     ///
-    /// **Canary.** Check `user_window` instead of `claim_user_window` in
+    /// **Canary.** Check `user_window` instead of `claim_user_window_by` in
     /// `dma_bind::map`: the driver binds a device whose pages it does not know
     /// a ring-3 task still has in its domain.
     #[test]
@@ -662,7 +725,7 @@ mod dma {
         let h = azos_caps::cap_store::grant::<azos_caps::cap::targets::Shm>(TID, CapPerms::RW, r)
             .expect("cap table full")
             .raw()
-            .as_raw() as u64;
+            .user_word(TID);
         assert_eq!(op(dev, DEVICE_DMA_MAP, h, DMA_BIDIRECTIONAL).0, Status::Invalid.to_syscall_ret());
         assert!(EVENTS.lock().unwrap().is_empty(), "the kernel's region reached the domain");
         azos_ipc::memobj::memobj_frames_unpin(r);
@@ -940,7 +1003,8 @@ fn the_open_of_ports_a_kernel_driver_took_since_the_grant_is_refused_and_recorde
     let handle = azos_caps::cap_store::grant::<azos_caps::cap::targets::IoPorts>(TID, CapPerms::RW, range).expect("cap table full").raw();
     let mut call = crate::invoke::Call {
         tid: TID,
-        handle: handle.as_raw(),
+        handle: handle.to_word(),
+        word: crate::caps::seal_handle(TID, handle),
         op: DEVICE_IOPORT_ENABLE,
         w: [0; azos_abi::ipc_msg::MSG_WORDS_MAX],
         rep: [0; azos_abi::ipc_msg::MSG_WORDS_MAX],

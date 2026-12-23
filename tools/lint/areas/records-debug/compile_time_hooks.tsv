@@ -22,3 +22,4 @@
 # feature<TAB>class<TAB>why
 cmdline-init-canary	secure-boot	kernel/src/console_mode.rs: the check it breaks exists only under secure-boot-enforced
 console-spawn-canary	pending	
+crash-report-omits-bad-frees-canary	pending	kernel/src/panic.rs: refused_frees, crash report

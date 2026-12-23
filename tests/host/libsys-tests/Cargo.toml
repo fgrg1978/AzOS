@@ -14,6 +14,7 @@ description = "Host-side tests for the pure helpers in crates/core/libsys. The s
 azos_devif = { path = "../../../crates/core/devif" }
 azos_crng = { path = "../../../crates/core/crypto/crng" }
 azos_abi = { path = "../../../crates/core/abi" }
+azos_rt_core = { path = "../../../crates/core/rt-core" }
 azos_drvkit = { path = "../../../crates/drivers/kit", features = ["ring3"], optional = true }
 azos_rings = { path = "../../../crates/core/rings" }
 # The ring transport the generated `<Name>Ring` stubs queue through (`ring.rs`).
@@ -22,6 +23,8 @@ azos_idl = { path = "../../../crates/core/idl" }
 azos_ktest = { path = "../../../crates/core/ktest" }
 
 [features]
+# Host canary: omit the counted move tail from the encoded request.
+spawn-copy-tail-canary = []
 default = ["drvkit"]
 # device.rs's glue for the driver kit's ring-3 host (`KitIrq`, `KitDma`).
 drvkit = ["dep:azos_drvkit"]
@@ -34,6 +37,7 @@ canary-logd-telemetry-one-bucket = []
 canary-logd-telemetry-first-wins = []
 canary-logd-resume-across-seam = []
 canary-logd-resume-one-file = []
+canary-logd-unread-slot-emptied = []
 # The typed spawn hands back the task id as the child's handle
 # (`crates/core/libsys/src/domain.rs`).
 spawned-task-is-tid-canary = []

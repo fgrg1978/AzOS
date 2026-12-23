@@ -7,7 +7,7 @@ publish = false
 description = "Host-side tests for the read-only ext4 parser (userspace/lib/ext4) and the ring-3 server that serves it (userspace/services/ext4d): images made by the host's mke2fs at test time, feature sets and block sizes, refusals, byte flips over real images, the file protocol's round trip. Excluded from workspace."
 
 # Run with:  cd tests/host/ext4-tests && cargo test --release
-# Needs e2fsprogs (`mke2fs`, `e2fsck`) on PATH or as a Homebrew keg; without
+# Needs e2fsprogs (`mke2fs`, `e2fsck`, `debugfs`) on PATH or as a Homebrew keg; without
 # it this suite fails, loudly.
 
 [features]
@@ -25,14 +25,14 @@ short-read-canary = []
 #   badge-slot-canary: an open's badge is its slot, reused across restarts
 #     and failed revokes (`protocol::a_badge_from_an_earlier_server_reaches_nothing`)
 #   stale-completion-canary: a late block completion is taken for a stray
-#     (`protocol::a_late_completion_is_dropped`)
+#     (`lane::a_late_completion_is_dropped`)
 badge-slot-canary = []
 stale-completion-canary = []
 #   dirent-name-canary: a name that is not one component is listed
 #     (`refuse::a_name_that_is_not_one_component_is_refused`)
 dirent-name-canary = ["azos_ext4/dirent-name-canary"]
-#   escape-canary: a path resolved beneath a directory may leave it
-#     (`protocol::a_link_out_of_the_callers_directory_is_refused`)
+#   escape-canary: a link resolved at a floor may reach the volume's root
+#     (`protocol::link_escape_resolves_at_floor`, `read::symlinks_resolve_at_the_floor`)
 escape-canary = ["azos_ext4/escape-canary"]
 #   seen-resolve-canary: every listed entry is resolved by path, a directory scan each
 #     (`protocol::listing_a_directory_costs_steps_linear_in_its_entries`)
@@ -49,7 +49,7 @@ hole-walk-canary = ["azos_ext4/hole-walk-canary"]
 
 [dependencies]
 azos_ext4 = { path = "../../../userspace/lib/ext4" }
-# The server's protocol (userspace/services/ext4d/src/service.rs, pulled by
+# The server's protocol (userspace/services/ext4d/src/service.rs and lane.rs, pulled by
 # `#[path]`) and the generated client it is checked against.
 azos_abi = { path = "../../../crates/core/abi" }
 azos_devif = { path = "../../../crates/core/devif" }

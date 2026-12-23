@@ -3,7 +3,7 @@
 // The reason is checked against the native table before anything else.
 // Canary `stop-reason-unrecorded-canary`: every stop is recorded as `OPERATOR`.
 
-use super::harness::serial;
+use super::harness::{serial, UserHandle};
 use azos_abi::cap::CapPerms;
 use azos_abi::error::Status;
 use azos_abi::ushell::{StopReason, KILL_FORCE, KILL_REQUEST, KILL_SUBTREE};
@@ -23,7 +23,7 @@ fn caller_with_handle() -> (u32, u64, domain::Key, domain::Key) {
     azos_sched::scheduler::set_current_syscall_filter(SyscallFilter::disabled());
     azos_sched::shim_bind_domain(me, pd);
     let h: Cap<DomainTarget> = azos_caps::cap_store::grant(me, CapPerms::RW, cd).unwrap();
-    (me, u64::from(h.raw().as_raw()), pd, cd)
+    (me, h.raw().user_word(me), pd, cd)
 }
 
 fn done(me: u32, pd: domain::Key, cd: domain::Key) {

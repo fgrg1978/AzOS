@@ -8,6 +8,39 @@ pub const fn may_listen(logins: usize) -> bool {
     logins != 0 || cfg!(feature = "sshd-listen-canary")
 }
 
+/// What the host-key step does with a pool that may not be seeded yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeedStep {
+    Go,
+    /// Not seeded: say so, once per [`SeedWait::NOTE_MS`].
+    Note,
+    Wait,
+}
+
+/// The wait for the pool's first seed. A host key made before it would be guessable, so none is made.
+pub struct SeedWait {
+    next_note: u64,
+}
+
+impl SeedWait {
+    pub const NOTE_MS: u64 = 10_000;
+
+    pub const fn new() -> Self {
+        Self { next_note: 0 }
+    }
+
+    pub fn step(&mut self, now: u64, seeded: bool) -> SeedStep {
+        if seeded || cfg!(feature = "sshd-unseeded-canary") {
+            return SeedStep::Go;
+        }
+        if now < self.next_note {
+            return SeedStep::Wait;
+        }
+        self.next_note = now.saturating_add(Self::NOTE_MS);
+        SeedStep::Note
+    }
+}
+
 /// One record per window: a flood costs one append per window, not one per connection.
 pub struct Refusals {
     pending: u32,

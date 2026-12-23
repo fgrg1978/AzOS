@@ -14,6 +14,10 @@ pub(in crate::boot) fn install_ipc_runtime() {
     if canary!("ipc-force-slow") {
         azos_syscall::fastpath::force_slow();
     }
+    // Runtime canary: a descriptor-form call is always queued, never handed to a parked server.
+    if canary!("ipc-typed-fast-skip-canary") {
+        azos_syscall::fastpath::desc_slow();
+    }
     // Runtime canary: no resume point is left, or one is kept by a resume that did not use it.
     if !canary!("ipc-resume-off") {
         azos_syscall::fastpath::set_resume_stub(crate::entry::ipc_resume_stub());
@@ -52,6 +56,10 @@ pub(in crate::boot) fn install_ipc_runtime() {
     if canary!("asid-per-thread") {
         azos_sched::asid::CANARY_ASID_PER_THREAD.store(true, core::sync::atomic::Ordering::Relaxed);
     }
+    // Runtime canary: a first entry to user mode loads the root word it was handed, whatever ASID the space has by then.
+    if canary!("entry-root-as-handed") {
+        azos_sched::asid::CANARY_ROOT_AS_HANDED.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
     // Runtime canary: the end of an address space leaves its records.
     if canary!("as-stale-root") {
         azos_mm::aspace::CANARY_STALE_ROOT.store(true, core::sync::atomic::Ordering::Relaxed);
@@ -66,6 +74,11 @@ pub(in crate::boot) fn install_ipc_runtime() {
     // user task (the topology seed grants the first ones).
     if azos_limits::IPC_PORT_NOTICES {
         azos_caps::cap::senders::set_hooks(azos_ipc::endpoint::sender_delta, azos_ipc::endpoint::flush_notices);
+    }
+    // A member of a server group stays one while its Domain holds a serve
+    // capability to the endpoint: a table slot that clears tells the endpoint.
+    if azos_limits::IPC_GROUP_MAX > 1 {
+        azos_caps::cap::serving::set_hooks(azos_ipc::endpoint::serve_gone, azos_ipc::endpoint::flush_serve);
     }
     // Runtime canaries: a task's exit forgets its send capabilities; a gone
     // port source stays bound and silent.
@@ -126,6 +139,59 @@ pub(in crate::boot) fn install_ipc_runtime() {
     if canary!("ipc-direct-resv") {
         azos_sched::rt::canary_direct_resv();
     }
+    // Runtime canary: any reservation on a hart keeps it out of fair balancing and energy-aware placement.
+    if canary!("resv-out-of-balance") {
+        azos_sched::rt::canary_resv_out_of_balance();
+    }
+    // Runtime canary: a fair wake never takes the CPU from the running fair task.
+    if canary!("fair-wake-preempt") {
+        azos_sched::scheduler::fairq::canary_fair_wake_preempt();
+    }
+    // Runtime canary: a task that stops being ready or running stays in its Domain's runnable count.
+    if canary!("runnable-lost-leave") {
+        azos_sched::scheduler::canary_runnable_lost_leave();
+    }
+    // Runtime canary: a task leaving a ready queue stays in its Domain's ready count.
+    if canary!("psi-lost-unready") {
+        azos_sched::scheduler::canary_psi_lost_unready();
+    }
+    // Runtime canary: no dispatch arms the timer for the end of a fair slice.
+    if canary!("slice-timer-off") {
+        azos_sched::scheduler::fairq::canary_slice_timer_off();
+    }
+    // Runtime canary: a fair wake goes where the fewest tasks live, asleep or not.
+    if canary!("wake-place-by-residents") {
+        azos_sched::scheduler::fairq::canary_wake_place_by_residents();
+    }
+    // Runtime canary: a latency hint also gives the task four times the weight.
+    if canary!("qos-hint-weighs") {
+        azos_sched::scheduler::fairq::canary_qos_hint_weighs();
+    }
+    // Runtime canary: a declared CPU share is ignored, every task competes for itself.
+    if canary!("domain-share-flat") {
+        azos_sched::scheduler::fairq::canary_domain_share_flat();
+    }
+    // Runtime canary: a Domain past its CPU ceiling runs on.
+    if canary!("domain-cap-off") {
+        azos_sched::scheduler::fairq::canary_domain_cap_off();
+    }
+    // Runtime canary: a task somebody comes to wait for stays held back with its Domain.
+    if canary!("domain-cap-holds-owner") {
+        azos_sched::scheduler::fairq::canary_domain_cap_holds_owner();
+    }
+    // Runtime canary: a waker never uses the word an idle CPU watches.
+    if canary!("idle-word-ignored") {
+        azos_sched::scheduler::canary_idle_word_ignored();
+    }
+    // Runtime canary: every enqueue on another CPU rings its doorbell.
+    if canary!("doorbell-every-wake") {
+        azos_sched::scheduler::fairq::canary_doorbell_every_wake();
+    }
+    // Runtime canary: the energy-aware placement ignores the model and keeps the CPU the task last ran on.
+    #[cfg(feature = "energy")]
+    if canary!("eas-place-ignores-model") {
+        azos_sched::energy::canary_eas_place_ignores_model();
+    }
     // The kernel's call by name is made under containment whatever it does.
     if canary!("kcall-contain-skip") {
         azos_syscall::ipc_v2::canary_contain_skip();
@@ -149,6 +215,12 @@ pub(in crate::boot) fn install_sched_runtime() {
     }
     if canary!("pi-boost-stale-bucket") {
         azos_sched::scheduler::canary_boost_stale_bucket();
+    }
+    if canary!("bound-band-drift") {
+        azos_sched::scheduler::canary_bound_band_drift();
+    }
+    if canary!("slot-free-on-wake-list") {
+        azos_sched::scheduler::canary_slot_free_on_wake_list();
     }
     if canary!("unswitched-block-stays") {
         azos_sched::scheduler::canary_unswitched_stays();
@@ -193,20 +265,14 @@ pub(in crate::boot) fn install_sched_runtime() {
     if canary!("irq-move-skip") {
         azos_ipc::irq_bind::canary_move_skip_arm();
     }
+    if canary!("hotplug-timers-stay") {
+        azos_sched::scheduler::canary_hotplug_timers_stay();
+    }
     if canary!("hotplug-stale-wake-stays") {
         azos_sched::scheduler::canary_stopped_wake_stays();
     }
     if canary!("wake-no-ipi") {
         azos_sched::scheduler::canary_wake_no_ipi();
-    }
-    if canary!("pi-lent-keeps-class") {
-        azos_sched::classes::canary_pi_lent_class();
-    }
-    if canary!("pi-lent-sticky") {
-        azos_sched::classes::canary_pi_lent_sticky();
-    }
-    if canary!("pi-donation-base-key") {
-        azos_sched::classes::canary_pi_donation_base_key();
     }
     if canary!("pi-ring3-unclamped") {
         azos_sched::classes::canary_pi_ring3_unclamped();

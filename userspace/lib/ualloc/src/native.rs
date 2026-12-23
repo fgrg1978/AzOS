@@ -5,11 +5,12 @@
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::AtomicU32;
 
 use azos_libsys as sys;
 
 use crate::engine::{Config, Fault, Heap, SeedStatus, Stats, Sys};
+use crate::lock::{Lock, Park};
 
 pub struct NativeSys {
     /// None: never.
@@ -118,8 +119,20 @@ const CFG: Config = Config {
 
 type NativeHeap = Heap<NativeSys, { azos_limits::USER_ALLOC_MAX_MAPS }, { azos_limits::USER_ALLOC_QUARANTINE_SLOTS }>;
 
+struct Futex;
+
+impl Park for Futex {
+    fn wait(word: &AtomicU32, expected: u32) {
+        let _ = sys::futex::wait(word, expected, 0);
+    }
+
+    fn wake(word: &AtomicU32) {
+        let _ = sys::futex::wake(word, 1);
+    }
+}
+
 pub struct UserAlloc {
-    lock: AtomicBool,
+    lock: Lock<Futex>,
     heap: UnsafeCell<NativeHeap>,
 }
 
@@ -128,21 +141,13 @@ unsafe impl Sync for UserAlloc {}
 
 impl UserAlloc {
     pub const fn new() -> Self {
-        UserAlloc { lock: AtomicBool::new(false), heap: UnsafeCell::new(Heap::new(NativeSys { probe: None }, CFG)) }
+        UserAlloc { lock: Lock::new(), heap: UnsafeCell::new(Heap::new(NativeSys { probe: None }, CFG)) }
     }
 
     fn with<R>(&self, f: impl FnOnce(&mut NativeHeap) -> R) -> R {
-        while self
-            .lock
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
-        }
+        let _held = self.lock.lock();
         // SAFETY: the lock is held. A fault never returns, so a surviving thread never finds it locked.
-        let r = f(unsafe { &mut *self.heap.get() });
-        self.lock.store(false, Ordering::Release);
-        r
+        f(unsafe { &mut *self.heap.get() })
     }
 
     /// Null when the seed draw is busy or the heap cannot satisfy the allocation.

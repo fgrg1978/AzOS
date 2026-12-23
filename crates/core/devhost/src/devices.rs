@@ -35,8 +35,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use crate::no_robot::robot as azos_robot;
 use crate::caller::Caller;
 
-/// A motor's PWM channel: a duty here sits below `gate_speed`. `pwm.4`, and
-/// `pwm.0` under `cap-refusal-canary`, stay off the wheel because of this.
+/// A motor's PWM channel: a duty here sits below `gate_speed`. A grant of
+/// `pwm.0` under `cap-refusal-canary` stays off the wheel because of this.
 #[cfg(feature = "board-io")]
 pub(crate) fn pwm_channel_is_motor_bound(ch: u32) -> bool {
     azos_robot::motor::pwm_channel_motor_id(ch).is_some()
@@ -62,10 +62,11 @@ pub(crate) fn gpio_pin_is_motor_bound(pin: u32) -> bool {
     azos_robot::motor::gpio_pin_motor_id(pin).is_some()
 }
 
-/// A line the safety core reads (`estop_gpio_pin` or `gpio-keys`). Driving it,
+/// A line the safety core reads (`estop_gpio_pin`, the stop pin read now, or `gpio-keys`). Driving it,
 /// or making it an output, makes the switch read what the holder drives.
 pub(crate) fn gpio_pin_is_safety_line(pin: u32) -> bool {
     pin == azos_config::CFG_ESTOP_GPIO_PIN.load(core::sync::atomic::Ordering::Acquire)
+        || azos_drv_gpio::gpio::gpio_edge_pin() == Some(pin)
         || azos_drv_gpio::gpio::gpio_key(pin).is_some()
 }
 
@@ -85,8 +86,9 @@ pub(crate) enum Held {
     /// A line the safety core reads: no op may drive it or turn it.
     Safety,
     /// A pin a kernel service claimed (`azos_drv_gpio::claim`: a fan's supply
-    /// switch or tachometer): its board object is the one that acts on it.
-    #[cfg(feature = "fan")]
+    /// switch or tachometer, the pump or shutter line of a payload): its
+    /// board object is the one that acts on it, through the effect gate, the
+    /// e-stop latch and the stop's hold.
     Claimed,
 }
 
@@ -113,7 +115,6 @@ impl GpioPin {
         if gpio_pin_is_motor_bound(self.pin) {
             return Some(Held::Motor);
         }
-        #[cfg(feature = "fan")]
         if !cfg!(feature = "fan-claim-canary") && azos_drv_gpio::claim::claimed(self.pin) {
             return Some(Held::Claimed);
         }
@@ -258,6 +259,9 @@ impl azos_devif::I2c for I2cServer {
         if n == 0 || n > i2c::MAX_BYTES {
             return Out::err(outcome::BAD_ARGUMENT);
         }
+        if !crate::bus_actuator::write_admitted(self.0.tid, azos_devif::key::I2C, self.0.badge, azos_devif::I2cIdl::OP_WRITE as u32) {
+            return Out::err(outcome::REFUSED);
+        }
         let (bus, addr) = i2c::unbadge(self.0.badge);
         let mut buf = [0u8; i2c::MAX_BYTES];
         data.copy_to(&mut buf);
@@ -291,8 +295,7 @@ enum Reach {
 /// kernel service claimed (a fan's, `azos_drv_actuator::pwm_claim`)?
 #[cfg(feature = "board-io")]
 fn pwm_reach_is_claimed(reach: u32) -> bool {
-    cfg!(feature = "fan")
-        && !cfg!(feature = "fan-claim-canary")
+    !cfg!(feature = "fan-claim-canary")
         && reach & azos_drv_actuator::pwm_claim::claimed_mask() != 0
 }
 
@@ -400,11 +403,23 @@ impl SpiServer {
     fn port(&self) -> azos_drv_bus::spi::SpiPort {
         azos_drv_bus::spi::SpiPort::from_badge(self.0.badge)
     }
+
+    /// The write gate of a device the topology marks as an actuator (see [`crate::bus_actuator`]).
+    fn actuating<T: Default>(&self, op: u32) -> Result<(), Out<T>> {
+        if crate::bus_actuator::write_admitted(self.0.tid, azos_devif::key::SPI, self.0.badge, op) {
+            Ok(())
+        } else {
+            Err(Out::err(outcome::REFUSED))
+        }
+    }
 }
 
 impl azos_devif::Spi for SpiServer {
     fn transfer(&mut self, data: Bytes) -> Out<Bytes> {
         if let Err(o) = self.0.gate::<Bytes>(CapPerms::WRITE) {
+            return o;
+        }
+        if let Err(o) = self.actuating::<Bytes>(azos_devif::SpiIdl::OP_TRANSFER as u32) {
             return o;
         }
         self.port().transfer(data)
@@ -414,11 +429,17 @@ impl azos_devif::Spi for SpiServer {
         if let Err(o) = self.0.gate::<()>(CapPerms::WRITE) {
             return o;
         }
+        if let Err(o) = self.actuating::<()>(azos_devif::SpiIdl::OP_WRITE as u32) {
+            return o;
+        }
         self.port().write(data)
     }
 
     fn read(&mut self, reg: u32, len: u32) -> Out<Bytes> {
         if let Err(o) = self.0.gate::<Bytes>(CapPerms::WRITE) {
+            return o;
+        }
+        if let Err(o) = self.actuating::<Bytes>(azos_devif::SpiIdl::OP_READ as u32) {
             return o;
         }
         self.port().read(reg, len)
@@ -440,6 +461,9 @@ impl azos_devif::Spi for SpiServer {
 
     fn hold_cs(&mut self, hold: bool) -> Out<()> {
         if let Err(o) = self.0.gate::<()>(CapPerms::WRITE) {
+            return o;
+        }
+        if let Err(o) = self.actuating::<()>(azos_devif::SpiIdl::OP_HOLD_CS as u32) {
             return o;
         }
         self.port().hold_cs(hold)
@@ -558,9 +582,9 @@ pub enum RegionRefusal {
 
 pub(crate) use crate::caller::ring_addressable;
 
-/// The region `raw` names in `tid`'s table, and its size, when it carries `need`. Packed reference only.
-pub fn ring_region(tid: u32, raw: u32, need: CapPerms, site: u64) -> Result<(u32, usize), RegionRefusal> {
-    let named = azos_caps::cap_store::read_table(tid, |t| t.peek_raw(CapHandle(raw))).flatten();
+/// The region `handle` names in `tid`'s table, and its size, when it carries `need`. Packed reference only.
+pub fn ring_region(tid: u32, handle: CapHandle, need: CapPerms, site: azos_decision::numbers::RingSite) -> Result<(u32, usize), RegionRefusal> {
+    let named = azos_caps::cap_store::read_table(tid, |t| t.peek_raw(handle)).flatten();
     let Some((ty, rights, region)) = named else { return Err(RegionRefusal::NotARegion) };
     if ty != azos_abi::cap::ty::SHM {
         return Err(RegionRefusal::NotARegion);
@@ -586,8 +610,9 @@ pub(crate) struct QueueEnd {
 impl QueueEnd {
     /// The end `raw` names (`W`-word slots). `WRITE` fills, `READ` drains.
     /// `BAD_ARGUMENT`, `DENIED`, or `UNSUPPORTED` when it is not one piece.
-    pub(crate) fn resolve<const W: usize>(who: &Caller, raw: u32, need: CapPerms) -> Result<QueueEnd, u32> {
-        let (region, bytes) = ring_region(who.tid, raw, need, 1).map_err(|e| match e {
+    pub(crate) fn resolve<const W: usize>(who: &Caller, raw: azos_abi::cap::HandleWord, need: CapPerms) -> Result<QueueEnd, u32> {
+        let handle = azos_caps::cap_store::open_handle(who.tid, raw as u64).ok_or(outcome::BAD_ARGUMENT)?;
+        let (region, bytes) = ring_region(who.tid, handle, need, azos_decision::numbers::RingSite::DeviceOrSound).map_err(|e| match e {
             RegionRefusal::NotARegion => outcome::BAD_ARGUMENT,
             RegionRefusal::Denied => outcome::DENIED,
             RegionRefusal::Swappable => outcome::UNSUPPORTED,
@@ -948,7 +973,7 @@ pub fn release_all(tid: u32) {
     }
     #[cfg(feature = "board-io")]
     crate::adc_host::release_all(tid);
-    #[cfg(feature = "use-robot")]
+    #[cfg(feature = "camera")]
     crate::frame_host::release_all(tid);
 }
 

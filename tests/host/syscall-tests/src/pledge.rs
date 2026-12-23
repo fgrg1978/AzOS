@@ -19,7 +19,7 @@ const SLOT_A: usize = 49;
 const SLOT_B: usize = 50;
 static NEXT_TID: AtomicU32 = AtomicU32::new(0x7a40_0001);
 
-const SELF: u64 = DOMAIN_SELF.as_raw() as u64;
+const SELF: u64 = DOMAIN_SELF.to_wire();
 const PLEDGE_REGS: u64 = INVOKE_REGS | DOMAIN_PLEDGE as u64;
 
 fn pledge_call(mask: u64) -> i64 {

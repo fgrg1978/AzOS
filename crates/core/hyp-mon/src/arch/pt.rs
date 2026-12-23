@@ -3,12 +3,13 @@
 //! Canaries: `hyp-pt-pool-open-canary` leaves the pool writable,
 //! `hyp-pt-check-skip-canary` writes whatever it is asked.
 
+use super::ops;
 use super::pin;
 use super::ptcheck::*;
 use super::s2;
 use crate::state::HYP;
 use azos_hyp_api::{
-    latch_after, pt_entry_error, pt_pool_error, DENIED, INVALID, INV_KERNEL_TABLES, NOT_SUPPORTED, OK, PT_POOL_PAGES_MAX, RACED,
+    applied, latch_after, pt_entry_error, pt_pool_error, DENIED, INVALID, INV_KERNEL_TABLES, NOT_SUPPORTED, OK, PT_POOL_PAGES_MAX, RACED,
 };
 use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
@@ -50,8 +51,8 @@ fn scan(pa: u64, level: usize, base: u64, end: u64, shift: u32, image: &[[u64; 2
     claim_tag(idx, level)?;
     let mut has_image = false;
     for i in 0..1u64 << (shift - 3) {
-        // SAFETY: the EL2 identity map covers RAM; the page is in the pool, the kernel's until the pool is locked.
-        let word = unsafe { core::ptr::read_volatile((pa + i * 8) as *const u64) };
+        // The page is in the pool, the kernel's until the pool is locked.
+        let word = ops::read64(pa + i * 8);
         let w = classify(word, level, shift)?;
         if let Some(e) = lock_word_error(w, word, level, image) { return Err(e); }
         match w {
@@ -71,10 +72,7 @@ fn scan(pa: u64, level: usize, base: u64, end: u64, shift: u32, image: &[[u64; 2
 /// An unscanned pool page that still holds words would publish entries nothing has checked.
 fn unreached_not_empty(base: u64, pages: u64, shift: u32) -> bool {
     (0..pages as usize).any(|i| {
-        let words = (0..1u64 << (shift - 3)).map(|w| {
-            // SAFETY: the EL2 identity map covers RAM; the page is in the pool.
-            unsafe { core::ptr::read_volatile((base + ((i as u64) << shift) + w * 8) as *const u64) }
-        });
+        let words = (0..1u64 << (shift - 3)).map(|w| ops::read64(base + ((i as u64) << shift) + w * 8));
         unreached_error(TAGS[i].load(Ordering::Acquire), words).is_some()
     })
 }
@@ -95,8 +93,7 @@ pub fn pe_error() -> Option<&'static str> {
 /// Install the locked `TTBR1_EL1` and `TCR_EL1`, and trap writes to them, before EL1 runs. The kernel's copy sits in writable data and must not reach the MMU.
 pub fn enter_pe() {
     let Some(plan) = entry_plan(locked_regs()) else { return };
-    // SAFETY: this PE's EL1 registers, set while it is at EL2 and its MMU is off.
-    unsafe { core::arch::asm!("msr TTBR1_EL1, {a}", "msr TCR_EL1, {b}", "isb", a = in(reg) plan.ttbr1, b = in(reg) plan.tcr) };
+    ops::install_walk(plan.ttbr1, plan.tcr);
     pin::arm_entry();
 }
 
@@ -126,15 +123,11 @@ pub fn lock_pool(pool_pa: u64, packed: u64, root_pa: u64) -> i64 {
         }
         let regs = pin::walk_regs();
         if lock_regs_error(pin::this_pe_pinned(), regs.ttbr1, root_pa).is_some() { return Some(INVALID); }
-        // SAFETY: ID registers.
-        let (mmfr1, mmfr3) = unsafe { pin::id_mmfr1_mmfr3() };
-        if extensions(mmfr1, mmfr3) == Extensions::Unenforceable { return Some(NOT_SUPPORTED); }
+        if extensions(ops::mmfr1(), ops::mmfr3()) == Extensions::Unenforceable { return Some(NOT_SUPPORTED); }
         if scan(root_pa, LEVELS - 1, pool_pa, end, shift, &image).is_err() { return Some(INVALID); }
         if unreached_not_empty(pool_pa, pages, shift) { return Some(INVALID); }
-        // SAFETY: the EL2 identity map covers RAM; the tables are the kernel's until the pool is locked.
-        let read = |pa: u64| unsafe { core::ptr::read_volatile(pa as *const u64) };
         for (i, va) in s2::image_va().into_iter().enumerate() {
-            if image_error(read, root_pa, va, image[i][0], image[i][1] - image[i][0], i == 0, shift).is_some() { return Some(INVALID); }
+            if image_error(ops::read64, root_pa, va, image[i][0], image[i][1] - image[i][0], i == 0, shift).is_some() { return Some(INVALID); }
         }
         live = Some(regs);
         None
@@ -142,9 +135,11 @@ pub fn lock_pool(pool_pa: u64, packed: u64, root_pa: u64) -> i64 {
         return e;
     }
     let Some(live) = live else { return DENIED };
+    let mut status = OK;
     if !cfg!(feature = "hyp-pt-pool-open-canary") {
-        let r = s2::pool_read_only(pool_pa, end - pool_pa);
-        if r != OK { return r; }
+        status = s2::pool_read_only(pool_pa, end - pool_pa);
+        // The kernel cannot write the tables any more, so the monitor has to: `pt_set` is served, the invariant is not claimed.
+        if !applied(status) { return status; }
     }
     POOL[0].store(pool_pa, Ordering::Relaxed);
     POOL[1].store(end, Ordering::Relaxed);
@@ -153,10 +148,10 @@ pub fn lock_pool(pool_pa: u64, packed: u64, root_pa: u64) -> i64 {
     LOCKED_TCR.store(live.tcr, Ordering::Relaxed);
     LOCKED_SCTLR.store(live.sctlr, Ordering::Relaxed);
     READY.store(1, Ordering::Release);
-    if !cfg!(feature = "hyp-pt-pool-open-canary") && !cfg!(feature = "hyp-pt-check-skip-canary") {
+    if status == OK && !cfg!(feature = "hyp-pt-pool-open-canary") && !cfg!(feature = "hyp-pt-check-skip-canary") {
         HYP.set_invariant(INV_KERNEL_TABLES);
     }
-    OK
+    status
 }
 
 /// `(status, observed)`. A race reports the word now in the slot.
@@ -167,12 +162,10 @@ pub fn set(entry_pa: u64, expected: u64, new: u64, level: u64) -> (i64, u64) {
     if !cfg!(feature = "hyp-pt-check-skip-canary") && check(entry_pa, expected, new, level as usize, base, end, shift).is_err() {
         return (DENIED, 0);
     }
-    // SAFETY: an 8-aligned word inside the pool (checked above), which the EL2 identity map covers.
-    let slot = unsafe { &*(entry_pa as *const AtomicU64) };
-    match slot.compare_exchange(expected, new, Ordering::AcqRel, Ordering::Acquire) {
+    // An 8-aligned word inside the pool (checked above).
+    match ops::swap_word(entry_pa, expected, new) {
         Ok(_) => {
-            // SAFETY: a barrier.
-            unsafe { core::arch::asm!("dsb ishst", options(nostack)) };
+            ops::publish();
             (OK, expected)
         }
         Err(cur) => (RACED, cur),

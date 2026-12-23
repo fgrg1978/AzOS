@@ -6,4 +6,5 @@
 # glob	area	reason
 crates/core/libsys/src/rand.rs	userspace	native entry seed slot and read-only vDSO generator words
 crates/core/libsys/src/rv32.rs	userspace	syscall instructions
-crates/core/stdrt/src/{sys,start}.rs	userspace	syscall instructions and process entry
+crates/core/rt-core/src/{trap,startup}.rs	userspace	syscall instructions and the startup block read
+crates/core/stdrt/src/{sys,start}.rs	userspace	process entry and the endpoint call

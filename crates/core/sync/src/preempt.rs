@@ -51,9 +51,10 @@ fn bump(c: &AtomicU32) {
     let _ = c.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_add(1)));
 }
 
+/// The slot of the hart this runs on now. At depth 0 with interrupts on, the task can be elsewhere before it uses it.
 /// `None` is unreachable: `hart_id` is range-checked against `MAX_HARTS` (`tp` on riscv64, `TPIDR_EL1` on aarch64). Reached, lock holders on that hart are freely preempted, and `HART_OOR` counts it. Do not fold with `hart % SLOTS`.
 #[inline(always)]
-fn slot() -> Option<&'static PreemptSlot> {
+fn this_slot() -> Option<&'static PreemptSlot> {
     let hart = azos_arch::Cpu::hart_id(&azos_arch::ARCH);
     match PREEMPT.get(hart) {
         Some(s) => Some(s),
@@ -99,7 +100,7 @@ pub fn critical_section() -> PreemptGuard {
     // Masked from the hart read through the store. A tick that switches the task away can resume it on another hart (`SCHED_BALANCE`, `fairq::balance_idle`). The store would then write `d + 1` into the hart it left, which keeps depth 1 forever (`block_current` refuses), while the new hart sees `UNDERFLOW` and the section runs preemptible. Seen on x86_64 as an exit starved 20 s and boots hung in `block_current refused`.
     use azos_arch::Interrupts;
     let irq = azos_arch::ARCH.disable_all();
-    if let Some(s) = slot() {
+    if let Some(s) = this_slot() {
         // Load and store, not an RMW. `disable` saturates, so a wrap cannot re-enable preemption. The drop needs no mask: depth is already >= 1, so the tick defers and the task cannot migrate before its store.
         let d = s.depth.load(Ordering::Relaxed);
         #[cfg(test)]
@@ -124,7 +125,8 @@ impl Drop for PreemptGuard {
     #[inline]
     fn drop(&mut self) {
         compiler_fence(Ordering::SeqCst);
-        let Some(s) = slot() else { return };
+        // percpu-hint: depth is 1 or more until the store below, so the tick defers and the task stays on this hart
+        let Some(s) = this_slot() else { return };
 
         // `enable` so a wrap of depth 0 never stores `u32::MAX`. An interrupt would then read the hart as preempt-off. Load and store, not an RMW: depth stays >= 1 until the store, so the tick defers.
         let d = s.depth.load(Ordering::Relaxed);
@@ -202,6 +204,7 @@ pub mod ktest_probe {
     }
 
     pub fn from_tick() {
+        // percpu-hint: the timer interrupt: interrupts are off
         if HART.load(Ordering::Acquire) != azos_arch::Cpu::hart_id(&azos_arch::ARCH) {
             return;
         }
@@ -214,12 +217,28 @@ pub mod ktest_probe {
     }
 }
 
+/// The caller's own depth, exactly.
 #[inline(always)]
 pub fn depth() -> u32 {
-    match slot() {
-        Some(s) => s.depth.load(Ordering::Relaxed),
-        None => 0,
-    }
+    // percpu-hint: 0 is the caller's on whatever hart it was read, since at a depth of its own the tick defers and it stays
+    // where it is. Any other value may be of the task that took its place on the hart it has just left.
+    if load_depth(this_slot()) == 0 { 0 } else { depth_masked() }
+}
+
+#[inline(never)]
+fn depth_masked() -> u32 {
+    use azos_arch::Interrupts;
+    let irq = azos_arch::ARCH.disable_all();
+    let d = load_depth(this_slot());
+    azos_arch::ARCH.restore(irq);
+    d
+}
+
+#[inline(always)]
+fn load_depth(slot: Option<&PreemptSlot>) -> u32 {
+    #[cfg(test)]
+    window_hook::fire();
+    slot.map_or(0, |s| s.depth.load(Ordering::Relaxed))
 }
 
 #[inline(always)]
@@ -235,7 +254,8 @@ pub fn may_block() -> bool {
 
 #[inline]
 pub fn set_need_resched() {
-    if let Some(s) = slot() {
+    // percpu-hint: the tick and a wake under a CPU's lock, interrupts off
+    if let Some(s) = this_slot() {
         s.need_resched.store(true, Ordering::Relaxed);
         bump(&DEFERRED);
     }
@@ -244,7 +264,8 @@ pub fn set_need_resched() {
 /// Load first. An unconditional store would dirty this hart's slot line on every tick.
 #[inline]
 pub fn clear_need_resched() {
-    if let Some(s) = slot() {
+    // percpu-hint: the tick, interrupts off
+    if let Some(s) = this_slot() {
         if s.need_resched.load(Ordering::Relaxed) {
             s.need_resched.store(false, Ordering::Relaxed);
         }
@@ -253,7 +274,8 @@ pub fn clear_need_resched() {
 
 #[inline]
 pub fn need_resched() -> bool {
-    match slot() {
+    // percpu-hint: a hint to yield: another hart's flag costs one yield too many, or one tick more before it
+    match this_slot() {
         Some(s) => s.need_resched.load(Ordering::Relaxed),
         None => false,
     }
@@ -273,7 +295,8 @@ pub fn force_zero_depth() {
 #[inline]
 #[cfg_attr(feature = "lat-trace", track_caller)]
 fn force_zero_depth_masked() {
-    if let Some(s) = slot() {
+    // percpu-hint: `force_zero_depth` masks around this
+    if let Some(s) = this_slot() {
         #[cfg(feature = "lat-trace")]
         if s.depth.load(Ordering::Relaxed) != 0 {
             azos_arch::lat_hook::preempt_on(core::panic::Location::caller());

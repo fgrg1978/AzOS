@@ -8,11 +8,12 @@ line the sources must hold:
 
   * a seccomp row: `image: "<image>"` in crates/core/caps/src/seccomp.rs;
   * a topology row: the image's name constant in crates/core/topology/src/builder.rs, passed
-    to `push_task`;
+    to `push_task`, or the `image:` of an entry of `TEST_ROWS` (builder/test_rows.rs);
   * the shell's launch grant: a capability with `CapPerms::EXEC` whose target is that
     constant, in builder.rs or builder/shell.rs.
 
-An image the topology builds only for a gate feature (a `*-test` constant) must be listed.
+An image the topology builds only for a gate feature (a `*-test` constant) must be listed. The
+file itself is written by tools/lint/test_images_gen.py from `TEST_ROWS`, and must equal what it writes.
 
     python3 tools/lint/test_image_lint.py              check the tree (exit 1 on a finding)
     python3 tools/lint/test_image_lint.py --self-test  a missing binding or line must turn it red
@@ -25,11 +26,13 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
 from azos_tools import ROOT
 from codestrip import strip_c
+import test_images_gen
 
 TABLE = "tools/lint/test_images.tsv"
 SECCOMP = "crates/core/caps/src/seccomp.rs"
 BUILDER = "crates/core/topology/src/builder.rs"
 SHELL = "crates/core/topology/src/builder/shell.rs"
+TEST_ROWS = "crates/core/topology/src/builder/test_rows.rs"
 
 
 def code(path):
@@ -60,8 +63,8 @@ def findings(rows, seccomp, builder, shell):
             out.append(f"{image}: no seccomp row (`image: \"{image}\"` in {SECCOMP})")
         if not re.search(r'const\s+%s\s*:\s*&\[u8\]\s*=\s*b"%s"' % (const, re.escape(image)), builder):
             out.append(f"{image}: {const} is not defined as b\"{image}\" in {BUILDER}")
-        if not re.search(r"push_task\(\s*MaybeStr::from_bytes\(%s\)" % const, builder):
-            out.append(f"{image}: no topology row (no `push_task` of {const} in {BUILDER})")
+        if not re.search(r"push_task\(\s*MaybeStr::from_bytes\(%s\)|\bimage:\s*%s\b" % (const, const), builder):
+            out.append(f"{image}: no topology row (no `push_task` of {const} in {BUILDER}, no entry in {TEST_ROWS})")
         spelled = r"perms:\s*CapPerms::EXEC,\s*target:\s*MaybeStr::from_bytes\(%s\)" % const
         if not re.search(r"%s|=\s*launch\(\s*%s\s*\)\s*;" % (spelled, const), grants):
             out.append(f"{image}: no shell launch grant (no CapPerms::EXEC on {const} in {BUILDER} or {SHELL})")
@@ -72,7 +75,11 @@ def findings(rows, seccomp, builder, shell):
 
 
 def check():
-    return findings(table(), code(SECCOMP), code(BUILDER), code(SHELL))
+    out = findings(table(), code(SECCOMP), code(BUILDER) + code(TEST_ROWS), code(SHELL))
+    with open(os.path.join(ROOT, TABLE), encoding="utf-8") as f:
+        if f.read() != test_images_gen.expected():
+            out.append(f"{TABLE} is not what {TEST_ROWS} says: python3 tools/lint/test_images_gen.py --write")
+    return out
 
 
 SEC = 'ImageProfile { image: "X.ELF", syscalls: sys_nrs![SYS_EXIT] }'
@@ -88,6 +95,8 @@ def self_test():
         bad.append("a complete image was flagged")
     if findings(ROW, SEC, TOP, "const X_LAUNCH: CapSpec = launch(TASK_X_IMAGE);"):
         bad.append("a launch() grant was flagged")
+    if findings(ROW, SEC, TOP.replace("topo.push_task(MaybeStr::from_bytes(TASK_X_IMAGE), name, prio, &[])", "TestRow { image: TASK_X_IMAGE, }"), GRANT):
+        bad.append("a table entry was flagged")
     cases = {
         "a missing seccomp row": (ROW, "", TOP, GRANT, "no seccomp row"),
         "a missing topology row": (ROW, SEC, TOP.replace("push_task(", "push_other("), GRANT, "no topology row"),

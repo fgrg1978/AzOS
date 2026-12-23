@@ -43,7 +43,7 @@ tests/host/drivers-tests/src/i2c_k1_tests.rs	20
 tests/host/drivers-tests/src/imu_tests.rs	5
 tests/host/drivers-tests/src/input_events.rs	1
 tests/host/drivers-tests/src/klog.rs	6
-tests/host/drivers-tests/src/lib.rs	138
+tests/host/drivers-tests/src/lib.rs	134
 tests/host/drivers-tests/src/mcp2515_tests.rs	17
 tests/host/drivers-tests/src/mmc_tests.rs	24
 tests/host/drivers-tests/src/net_queue_tests.rs	9

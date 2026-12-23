@@ -82,12 +82,13 @@ fn limits() -> Limits {
         period_us: azos_limits::ACCEL_PERIOD_US as u32,
         domain_mem_bytes: azos_limits::ACCEL_DOMAIN_KIB as u64 * 1024,
         domain_slice_us: azos_limits::ACCEL_DOMAIN_SLICE_US as u32,
+        max_dim: azos_limits::ACCEL_JOB_MAX_DIM as u32,
     }
 }
 
 fn wake(addr: usize) {
     if !cfg!(feature = "no-wake-canary") {
-        let _ = sys::futex_wake_addr(addr, 1);
+        let _ = sys::futex::wake(addr, 1);
     }
 }
 
@@ -105,7 +106,7 @@ extern "C" fn driver(_: u64, _: u64, _: u64) -> ! {
             sys::thread_exit(0);
         }
         if let RingSleep::Wait { addr, expected } = cmds.consumer_sleep() {
-            let _ = sys::futex_wait_addr(addr, expected, 0);
+            let _ = sys::futex::wait(addr, expected, sys::WAIT_FOREVER);
         }
         cmds.consumer_woke();
     }
@@ -139,7 +140,7 @@ impl Client {
             if let RingSleep::Wait { addr, expected } = self.done.consumer_sleep() {
                 self.slept += 1;
                 let slept_from = sys::vdso_now_ns();
-                let _ = sys::futex_wait_addr(addr, expected, TIMEOUT_NS);
+                let _ = sys::futex::wait(addr, expected, TIMEOUT_NS);
                 if sys::vdso_now_ns() - slept_from >= TIMEOUT_NS {
                     fail(b"the doorbell never rang");
                 }

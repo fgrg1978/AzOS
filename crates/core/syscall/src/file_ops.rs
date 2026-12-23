@@ -2,39 +2,76 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Core declares the trait. The kernel installs it. Nothing installed returns `-1`. `print` never consults this seam.
 
+use azos_abi::fs::{DirItem, Place, RenameMode};
+use azos_common::caller_mem::CallerMem;
 use azos_sync::SpinLock;
 
 pub use azos_common::path::ROOT_DIR;
-
-
-pub fn rel_to_root(path: &[u8]) -> &[u8] {
-    let mut p = path;
-    while p.first() == Some(&b'/') { p = &p[1..]; }
-    p
-}
 
 /// Any root but `/`. Gate canary `beneath-default-open-canary`: the defaults drop the root and serve from `/`.
 fn root_dropped(root: &[u8]) -> bool {
     root != azos_common::path::ROOT_DIR && !cfg!(feature = "beneath-default-open-canary")
 }
 
-/// Descriptors are the implementation's `i32`. Success is non-negative. Failure is `-1`.
+/// Bytes one step of a read or write moves through the kernel's bounce buffer.
+pub const IO_BOUNCE: usize = 4096;
+
+/// Bytes one read or write call moves at most, whatever it was asked for (Kconfig `IO_CALL_MAX_KIB`).
+pub const IO_CALL_MAX: usize = azos_limits::IO_CALL_MAX_KIB * 1024;
+
+const _: () = assert!(IO_CALL_MAX >= IO_BOUNCE);
+
+/// A file is the implementation's `i32`: the reference `open_at` answered, and what a `Cap<File>` stores. It stays good
+/// until that descriptor closes, then answers `CapStale` even if the number is open again. Whoever holds a live one may
+/// use it: no call asks which task that is. Success is non-negative, a failure is a `Status`.
 pub trait FileOps: Sync {
-    /// `rel` must not leave `root` (`..`, an absolute name). There is no open by path alone.
-    fn open_at(&self, root: &[u8], rel: &[u8], flags: azos_abi::fs::OpenFlags) -> i64;
+    /// `path` is a name joined to `root` (`azos_common::path::join_beneath`): the bytes the caller's authority was asked about. The
+    /// implementation refuses one that is not beneath `root`, and keeps a backend that follows links beneath it. There is no open by path alone.
+    fn open_at(&self, root: &[u8], path: &[u8], flags: azos_abi::fs::OpenFlags) -> i64;
 
     fn close(&self, fd: i32) -> i64;
 
-    fn read(&self, fd: i32, dst: &mut [u8]) -> i64;
+    /// One transfer at `place`; `Invalid` for a read at the end, or an offset through a descriptor opened to append.
+    fn read(&self, fd: i32, place: Place, dst: &mut [u8]) -> i64;
 
-    fn write(&self, fd: i32, src: &[u8]) -> i64;
+    fn write(&self, fd: i32, place: Place, src: &[u8]) -> i64;
 
-    /// For `tid`, not the runner. The SQ poller is a kernel task every descriptor admits. Default refuses.
-    fn read_as(&self, _tid: u32, _fd: i32, _dst: &mut [u8]) -> i64 { -1 }
-
-    fn write_as(&self, _tid: u32, _fd: i32, _src: &[u8]) -> i64 { -1 }
-
-    fn lseek(&self, fd: i32, offset: i64, whence: i32) -> i64;
+    /// One call's transfer of up to `total` (at least 1) bytes at `place` in steps of at most `bounce.len()`.
+    /// A step copies straight between the file's memory and `direct` when the file has the bytes in memory; a page of the
+    /// caller that is missing is resolved with no lock held. What follows is a step through `bounce`, for the rest.
+    /// At the cursor or the end the description is held for the whole run, so two sharers of it never interleave
+    /// their steps. At an offset nothing is held and no cursor moves.
+    /// Read: each step reads into `bounce`, hands the bytes to `step`, which answers how many it took.
+    /// Write: `step` fills `bounce` and answers how many bytes it holds, and those are written.
+    /// `proceed` is asked before every step after the first; `false` ends the run.
+    /// The run ends at the first short, empty or refused step and answers the bytes moved. The offset ends at
+    /// its start plus the bytes taken by `step` (read) or written (write). A first step that moves nothing
+    /// because `step` took 0 answers `Refused`, with the offset where it began. Otherwise the answer is the
+    /// bytes moved, or the error or 0 of the first step. A read step that fails later ends the run: the next
+    /// call starts at it and answers the error, never 0.
+    /// The default is ONE step, with no offset to rewind: a copy that fails after a read at the cursor leaves
+    /// the offset advanced.
+    fn transfer_run(
+        &self, fd: i32, place: Place, write: bool, total: usize,
+        _direct: Option<&mut dyn CallerMem>, bounce: &mut [u8],
+        _proceed: &mut dyn FnMut() -> bool, step: &mut dyn FnMut(&mut [u8]) -> usize,
+    ) -> i64 {
+        let len = total.min(bounce.len());
+        if write {
+            match step(&mut bounce[..len]) {
+                0 => azos_abi::error::Status::Refused.to_syscall_ret(),
+                held => self.write(fd, place, &bounce[..held]),
+            }
+        } else {
+            match self.read(fd, place, &mut bounce[..len]) {
+                n if n <= 0 => n,
+                n => match step(&mut bounce[..(n as usize).min(len)]) {
+                    0 => azos_abi::error::Status::Refused.to_syscall_ret(),
+                    taken => taken as i64,
+                },
+            }
+        }
+    }
 
     fn dup(&self, fd: i32) -> i64;
 
@@ -43,18 +80,14 @@ pub trait FileOps: Sync {
 
     fn unlink(&self, root: &[u8], path: &[u8]) -> i64;
 
-    /// Name is NUL-padded to 64. A longer name fills the buffer with no NUL.
-    fn readdir(&self, path: &[u8], index: u32) -> Option<([u8; azos_abi::syscall_nr::READDIR_NAME_BYTES], u32, bool)>;
-
-    /// Default serves only `/`. A link that leaves `root` is not followed.
-    fn readdir_beneath(&self, root: &[u8], path: &[u8], index: u32) -> Result<Option<([u8; azos_abi::syscall_nr::READDIR_NAME_BYTES], u32, bool)>, i64> {
-        if root_dropped(root) {
-            return Err(azos_abi::error::Status::Denied.to_syscall_ret());
-        }
-        Ok(self.readdir(path, index))
+    /// The entries of the directory `path` from `cookie` on (0: the first), each handed to `each` until it answers
+    /// `false`, which leaves that entry for a later call. `true` when the directory ended. A link that leaves
+    /// `root` is not followed.
+    fn list(&self, _root: &[u8], _path: &[u8], _cookie: u64, _each: &mut dyn FnMut(&DirItem<'_>) -> bool) -> Result<bool, i64> {
+        Err(azos_abi::error::Status::Unsupported.to_syscall_ret())
     }
 
-    /// The table lives past this seam. Return 0 rather than guess an owner.
+    /// Close what `tid` owns, at its exit. The table lives past this seam: return 0 rather than guess an owner.
     fn release_all(&self, tid: u32) -> usize;
 
     /// Whole file or 0. A prefix would be exec'd as a truncated ELF.
@@ -79,19 +112,45 @@ pub trait FileOps: Sync {
         self.stat(path)
     }
 
-    /// Owner changes under the table lock, or not at all.
+    /// The task whose exit closes the file and whose quota it counts in. Not authority: a reference stays good across it.
+    /// Changes under the table lock, or not at all.
     fn set_owner(&self, _fd: i32, _from: u32, _to: u32) -> i64 { -1 }
+
+    /// [`FileOps::set_owner`] with the reason of a refusal, for a capability that moves: the file is `to`'s, counted in
+    /// its quota, or nothing changed. `Stale`: the file closed. `MissingPerms`: it is not `from`'s to give. `NoSpace`: `to` holds as many as it may.
+    fn restamp(&self, _file: i32, _from: u32, _to: u32) -> Result<(), azos_caps::cap::CapError> {
+        Err(azos_caps::cap::CapError::MissingPerms)
+    }
 
     fn rmdir(&self, _root: &[u8], _path: &[u8]) -> i64 { -1 }
 
     fn rename(&self, _root: &[u8], _from: &[u8], _to: &[u8]) -> i64 { -1 }
 
+    /// [`Self::rename`] as `mode` says, in one step or not at all.
+    fn rename_as(&self, root: &[u8], from: &[u8], to: &[u8], mode: RenameMode) -> i64 {
+        if mode == RenameMode::Replace { self.rename(root, from, to) } else { azos_abi::error::Status::Unsupported.to_syscall_ret() }
+    }
+
+    /// Nanoseconds since the Unix epoch. `None` leaves that time as it is.
+    fn set_times(&self, _root: &[u8], _path: &[u8], _atime: Option<u64>, _mtime: Option<u64>) -> i64 {
+        azos_abi::error::Status::Unsupported.to_syscall_ret()
+    }
+
     fn truncate(&self, _root: &[u8], _path: &[u8], _len: u64) -> i64 { -1 }
 
     fn fsync(&self, _fd: i32) -> i64 { -1 }
 
+    /// The open file's record, its rights empty.
+    fn stat_file(&self, _fd: i32) -> Result<azos_abi::fs::Stat, i64> { Err(azos_abi::error::Status::Unsupported.to_syscall_ret()) }
+
+    /// Which open of the file this is (`None` once closed), and whether it only adds. Descriptors `dup` made of one open
+    /// answer the same id; its low 16 bits are below `MAX_FDS`, and no two opens share one.
+    fn open_mode(&self, _fd: i32) -> Option<(u64, bool)> { None }
+
+    fn truncate_file(&self, _fd: i32, _len: u64) -> i64 { azos_abi::error::Status::Unsupported.to_syscall_ret() }
+
     /// Ticket only. The default syncs inline and answers 0.
-    fn fsync_request_as(&self, _tid: u32, fd: i32) -> Result<u64, i64> {
+    fn fsync_request(&self, fd: i32) -> Result<u64, i64> {
         match self.fsync(fd) { 0 => Ok(0), e => Err(e) }
     }
 
@@ -196,36 +255,4 @@ pub unsafe fn cstr_to_bytes<'a>(ptr: *const u8) -> &'a [u8] {
     let mut len = 0usize;
     while *ptr.add(len) != 0 { len += 1; }
     core::slice::from_raw_parts(ptr, len)
-}
-
-/// Kernel callers pass. `None` and the vacant-tid marker fail closed, so "no owner" never matches "no caller".
-#[inline]
-pub const fn fd_access_allowed(
-    owner: Option<u32>,
-    caller_tid: u32,
-    caller_is_kernel: bool,
-    no_owner_marker: u32,
-) -> bool {
-    if caller_is_kernel {
-        return true;
-    }
-    if caller_tid == no_owner_marker {
-        return false;
-    }
-    match owner {
-        Some(o) => o == caller_tid,
-        None => false,
-    }
-}
-
-/// No kernel-caller pass. Asking [`fd_access_allowed`] about the SQ poller would admit every descriptor.
-#[inline]
-pub const fn fd_owned_by(owner: Option<u32>, tid: u32, no_owner_marker: u32) -> bool {
-    if tid == no_owner_marker {
-        return false;
-    }
-    match owner {
-        Some(o) => o == tid,
-        None => false,
-    }
 }

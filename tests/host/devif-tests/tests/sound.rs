@@ -2,11 +2,12 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! `Sound`: ops, wire form, stream geometry, period slots, and the capture-reason order.
 
+use azos_abi::cap::HandleWord;
 use azos_devif::outcome;
 use azos_devif::sound::{
     self, arena_rights, capture_reason, format_bit, sample_bytes, Arena, DoneQueue, Geometry, Info, Opened, Params, Period, Posted,
     ReadyQueue, Status, ARENA_BYTES_MAX, CHANNELS_MAX, DIR_CAPTURE, DIR_PLAYBACK, ENDPOINT, ENDPOINT_NAME, FMT_F32,
-    FMT_S16, FMT_S24, FMT_S32, FORMATS_ALL, MIC_ADMITTED, MIC_ENDED, MIC_HELD, MIC_NO_GRANT, MIC_NO_INDICATOR, MIC_NO_REQUEST, MIC_OPEN_FAILED, NO_PERIOD,
+    FMT_S16, FMT_S24, FMT_S32, FORMATS_ALL, MIC_ADMITTED, MIC_ENDED, MIC_NO_GRANT, MIC_NO_INDICATOR, MIC_NO_REQUEST, MIC_OPEN_FAILED, NO_PERIOD,
     PERIODS_MAX, PERIODS_MIN, PERIOD_CANCELLED, PERIOD_END, PERIOD_FRAMES_MAX, PERIOD_FRAMES_MIN, PERIOD_XRUN,
     QUEUE_RIGHTS, RATE_HZ_MAX, RATE_HZ_MIN, SLOT_WORDS, STATE_OPEN, STATE_RUNNING,
 };
@@ -17,7 +18,7 @@ use std::cell::{Cell, RefCell};
 
 #[derive(Default)]
 struct Dev {
-    open: Option<(Params, Geometry, u32, u32, u32)>,
+    open: Option<(Params, Geometry, HandleWord, HandleWord, HandleWord)>,
     state: u32,
     log: Vec<&'static str>,
 }
@@ -344,17 +345,16 @@ fn a_period_is_held_once_and_given_back_once() {
     assert!(p.post(3), "a returned period can be posted again");
 }
 
-/// Without the microphone effect the caller never learns whether the device is held, and capture does not open while the person cannot be told it is live.
-/// **Canary.** Test `held_by_other` before `mic_effect`: the first row is red.
+/// Without the microphone effect the caller learns nothing more, and capture does not open while the person cannot be told it is live.
+/// **Canary.** Test `indicator` before `mic_effect`: the third row is red.
 #[test]
 fn the_capture_reasons_are_decided_in_order() {
-    assert_eq!(capture_reason(true, true, false), MIC_ADMITTED);
-    assert_eq!(capture_reason(false, true, false), MIC_NO_GRANT);
-    assert_eq!(capture_reason(false, false, true), MIC_NO_GRANT, "no grant is told before anything else");
-    assert_eq!(capture_reason(true, false, true), MIC_NO_INDICATOR, "no indicator is told before a held device");
-    assert_eq!(capture_reason(true, true, true), MIC_HELD);
-    // The numbers are the `audio-capture` decision rule's `reason` field.
-    assert_eq!([MIC_ADMITTED, MIC_NO_GRANT, MIC_NO_INDICATOR, MIC_HELD, MIC_NO_REQUEST], [0, 1, 2, 3, 4]);
+    assert_eq!(capture_reason(true, true), MIC_ADMITTED);
+    assert_eq!(capture_reason(false, true), MIC_NO_GRANT);
+    assert_eq!(capture_reason(false, false), MIC_NO_GRANT, "no grant is told before anything else");
+    assert_eq!(capture_reason(true, false), MIC_NO_INDICATOR);
+    // The numbers are the `audio-capture` decision rule's `reason` field; 3 stays unused.
+    assert_eq!([MIC_ADMITTED, MIC_NO_GRANT, MIC_NO_INDICATOR, MIC_NO_REQUEST], [0, 1, 2, 4]);
 }
 
 /// The gate never answers with the two reasons that come after it: an open that failed later, and a stream that ended.
@@ -362,9 +362,9 @@ fn the_capture_reasons_are_decided_in_order() {
 #[test]
 fn open_and_end_reasons_numbered() {
     assert_eq!([MIC_OPEN_FAILED, MIC_ENDED], [5, 6]);
-    for bits in 0..8u32 {
-        let r = capture_reason(bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
-        assert!(r != MIC_OPEN_FAILED && r != MIC_ENDED, "{bits:03b}");
+    for bits in 0..4u32 {
+        let r = capture_reason(bits & 1 != 0, bits & 2 != 0);
+        assert!(r != MIC_OPEN_FAILED && r != MIC_ENDED, "{bits:02b}");
     }
 }
 

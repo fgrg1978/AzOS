@@ -4,7 +4,7 @@
 
 use azos_decision::{Rule, Verdict};
 use azos_topology::boot_admission::{
-    deadline_step, deadline_step_booked, irq_booking_if, irq_inline, isolated_without_cpu_receipt, neverallow_receipt, rt_rows, DeadlineOutcome, InlineCause, Receipt,
+    deadline_step, deadline_step_booked, irq_booking_if, irq_inline, undeclared_row_receipt, neverallow_receipt, rt_rows, DeadlineOutcome, InlineCause, Receipt,
 };
 use azos_topology::deadline::LevelOrder;
 use azos_topology::{parse_caps, parse_sched, AdmissionError, DeadlineRefusal, Topology};
@@ -17,6 +17,11 @@ cpu_budget_min_pct  = 10
 cpu_budget_max_pct  = 100
 policy              = \"edf\"
 admission_control   = true
+
+[class.best_effort]
+cpu_budget_min_pct  = 5
+cpu_budget_max_pct  = 100
+policy              = \"fair\"
 ";
 
 fn topo(caps: String) -> Topology<'static> {
@@ -38,7 +43,7 @@ fn row(name: &str, runtime_us: u32, mask: u32) -> String {
 
 /// A best-effort row with no profile.
 fn plain(name: &str) -> String {
-    format!("[task.{name}]\nclass = \"rt\"\npriority = 20\ncaps = []\n\n")
+    format!("[task.{name}]\nclass = \"best_effort\"\npriority = 20\ncaps = []\n\n")
 }
 
 fn receipts(t: &Topology<'_>, ncpus: usize) -> Vec<Receipt> {
@@ -99,15 +104,17 @@ fn a_row_over_the_band_cap_is_admitted_by_deadline_and_refused_by_the_band() {
 }
 
 /// The install-time records: a `neverallow` refusal names the row, rule, kind
-/// and grant; an isolated row without a CPU names the row plus one.
+/// and grant; an isolated row without a CPU and a `hard_rt` row without a profile name the row plus one.
 #[test]
 fn install_refusals_write_the_records_the_kernel_wrote() {
     let nv = AdmissionError::Neverallow(azos_topology::neverallow::NeverallowRefusal { rule: 2, row: 7, kind: 3, grant: 1 });
     assert_eq!(neverallow_receipt(&nv), Some(rc(Rule::Neverallow, Verdict::Refuse, 7, [2, 3, 1])));
-    assert_eq!(isolated_without_cpu_receipt(&nv, 4), None);
+    assert_eq!(undeclared_row_receipt(&nv, 4), None);
     let iso = AdmissionError::Deadline(DeadlineRefusal::IsolatedWithoutCpu { task: 5 });
-    assert_eq!(isolated_without_cpu_receipt(&iso, 4), Some(rc(Rule::DeadlineAdmission, Verdict::Refuse, 4, [0, 0, 6])));
+    assert_eq!(undeclared_row_receipt(&iso, 4), Some(rc(Rule::DeadlineAdmission, Verdict::Refuse, 4, [0, 0, 6])));
     assert_eq!(neverallow_receipt(&iso), None);
+    let bare = AdmissionError::Deadline(DeadlineRefusal::EdfWithoutProfile { task: 5 });
+    assert_eq!(undeclared_row_receipt(&bare, 4), undeclared_row_receipt(&iso, 4));
 }
 
 /// The dry boot of the built-in topology this suite was built for (the
@@ -372,4 +379,34 @@ fn partition_isolated_with_a_controller() {
     assert_eq!(v[0].numbers[2], 2);
     let narrow = Controller { cbm_width: 2, ..rdt };
     assert_eq!(partition_records(&t, narrow, true).1, Err((0, Refusal::PlanFull.code())), "two ways for three slices");
+}
+
+/// The shipped topology boots on one, two and four CPUs, with the interrupt thread's share booked: no built-in row names a CPU.
+///
+/// **Canary.** Mutant `builtin-row-names-cpu-3`: refused on one and two.
+#[test]
+fn builtin_rows_fit_few_cpus() {
+    let t = azos_topology::default_minimal();
+    let profiled = t.tasks().iter().filter(|r| r.profile.is_declared()).count();
+    assert!(profiled >= azos_topology::builder::INADRV_ROW as usize);
+    for ncpus in [1, 2, 4] {
+        for irq in [None, irq_booking_if(0, true)] {
+            match deadline_step_booked(&t, ncpus, LevelOrder::Edf, &[], irq).outcome {
+                DeadlineOutcome::Admitted(r) => assert_eq!(usize::from(r.placed), profiled, "{ncpus} CPU(s)"),
+                o => panic!("{ncpus} CPU(s): {o:?}"),
+            }
+        }
+    }
+}
+
+/// A row that names CPU 3, as the gate's `captest-row` does, is refused by name with one or two CPUs and admitted with four.
+#[test]
+fn row_needs_cpu_it_names() {
+    let t = topo(row("a", 1000, 1 << 3));
+    for ncpus in [1, 2] {
+        let o = deadline_step(&t, ncpus, LevelOrder::Edf, &[]).outcome;
+        assert!(matches!(o, DeadlineOutcome::Refused(AdmissionError::Deadline(DeadlineRefusal::Invalid {
+            task: 0, fault: azos_topology::deadline::ProfileFault::NoCpuInMask }))), "{ncpus}: {o:?}");
+    }
+    assert!(matches!(deadline_step(&t, 4, LevelOrder::Edf, &[]).outcome, DeadlineOutcome::Admitted(_)));
 }

@@ -10,7 +10,7 @@ crates/drivers/dtb/src/dt_dma.rs	2
 crates/drivers/dtb/src/dt_energy.rs	4
 crates/drivers/dtb/src/dt_thermal.rs	5
 crates/drivers/dtb/src/dt_topology.rs	5
-crates/drivers/dtb/src/lib.rs	147
+crates/drivers/dtb/src/lib.rs	145
 crates/drivers/firmware/rpi_mailbox.rs	1
 kernel/src/boot/dt_tree.rs	2
 kernel/src/boot/energy.rs	1

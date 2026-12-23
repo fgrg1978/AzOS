@@ -46,6 +46,70 @@ pub const fn units_for(frames: u64, page_size: u64) -> u64 {
     frames.saturating_mul(page_size / TOPOLOGY_PAGE)
 }
 
+/// Frames the spawn of the program's image takes, at most: the image span (holes counted), its stack, the root
+/// table and, per further level, the tables of the image, stack and vDSO paths, counted apart even where an ISA
+/// shares their upper tables. `None` when the stack request or the layout is not loadable.
+pub const fn image_frames(layout: (u64, u64, u64), stack_top: u64, page_shift: u32, levels: u32) -> Option<u64> {
+    let (lo, hi, request) = layout;
+    let page = 1u64 << page_shift;
+    let stack = if request == 0 { azos_limits::USER_STACK_SIZE_BYTES as u64 } else { request };
+    let stack_frames = stack.div_ceil(page);
+    if stack_frames > azos_limits::USER_STACK_MAX_BYTES as u64 / page || lo >= hi || stack_frames > stack_top / page {
+        return None;
+    }
+    let bottom = stack_top - stack_frames * page;
+    let frames = segment_frames(lo, hi, page_shift, levels)
+        + segment_frames(bottom, stack_top, page_shift, levels)
+        + 1 + (levels - 1) as u64;
+    Some(frames)
+}
+
+/// Intermediate page tables covering a nonempty address span.
+pub(crate) const fn segment_tables(lo: u64, hi: u64, page_shift: u32, levels: u32) -> u64 {
+    let mut frames = 0;
+    let mut level = 1;
+    while level < levels {
+        let shift = page_shift + level * (page_shift - 3);
+        frames += ((hi - 1) >> shift) - (lo >> shift) + 1;
+        level += 1;
+    }
+    frames
+}
+
+pub(crate) const fn segment_frames(lo: u64, hi: u64, page_shift: u32, levels: u32) -> u64 {
+    ((hi - 1) >> page_shift) - (lo >> page_shift) + 1 + segment_tables(lo, hi, page_shift, levels)
+}
+
+/// Convert the loader's native frames to topology pages before adding working memory.
+pub const fn image_budget(
+    layout: Option<((u64, u64, u64), u64)>, stack_top: u64, shift: u32, levels: u32,
+    extra_frames: u64, working_pages: u32, ceiling: u64,
+) -> Option<u32> {
+    let Some((layout, file_bytes)) = layout else { return None };
+    let Some(image) = image_frames(layout, stack_top, shift, levels) else { return None };
+    let image = if cfg!(feature = "image-budget-canary") { 0 } else { image };
+    let total = units_for(image.saturating_add(extra_frames), 1 << shift).saturating_add(working_pages as u64);
+    // The boot loader stages the whole file under this same ceiling and releases it before exec.
+    let staged = units_for(file_bytes.div_ceil(1 << shift), 1 << shift);
+    let total = if total < staged { staged } else { total };
+    if total > ceiling || total > u32::MAX as u64 { None } else { Some(total as u32) }
+}
+
+/// The pages one program row may hold: installed RAM, or `PROGRAM_MEM_PAGES_MAX` when set and smaller.
+pub const fn program_ceiling(ram_pages: u64, limit: u64) -> u64 {
+    if limit == 0 || ram_pages < limit { ram_pages } else { limit }
+}
+
+/// [`image_frames`] is within `budget`.
+pub const fn image_fits(
+    layout: (u64, u64, u64), stack_top: u64, page_shift: u32, levels: u32, budget: u64,
+) -> bool {
+    match image_frames(layout, stack_top, page_shift, levels) {
+        Some(frames) => frames <= budget,
+        None => false,
+    }
+}
+
 /// The name of the generic row every autorun image without a row of its own
 /// runs under.
 pub const AUTORUN_ROW: &[u8] = b"autorun";

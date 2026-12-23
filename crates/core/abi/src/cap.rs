@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Capability handle wire format.
 //!
-//! Across the syscall boundary a capability is a `u32`:
+//! Across the syscall boundary a capability is one [`HandleWord`]: 32 bits on
+//! rv32 and 64 bits on the three other ISAs. The layout occupies the low 32 bits:
 //!
 //! ```text
 //!   bits 31..26  → type tag      (CapType, 6 bits: kind 4 + class 2)
@@ -10,7 +11,7 @@
 //!   bits 9..0    → slot index    (per-task cap-table slot, 10 bits)
 //! ```
 //!
-//! Every bit is checked: no value names a slot through a bit the check
+//! Bits above the 32-bit layout must be zero. Every bit is checked: no value names a slot through a bit the check
 //! ignores. The rights are not here, they are the slot's; a holder asks with
 //! `CAP_INFO_QUERY`.
 //!
@@ -21,8 +22,10 @@
 //!
 //! ## Persistence and transmission (checked before widening the kind field)
 //!
-//! A packed `CapHandle` is **not** persisted to disk and **not** put on any
-//! wire other than a syscall argument register:
+//! A packed `CapHandle` is local to a boot. It travels in syscall registers
+//! and shared ABI records (including IPC and IDL descriptors). With handle
+//! masking enabled, the kernel seals the word for the receiving Domain.
+//! It is not persisted to disk:
 //!
 //! - Topology / `CAPS.TOML` (`crates/core/topology/`) stores `kind` as a text
 //!   name (`"gpio"`, `"motor"`, ...) and `perms`/`target` as parsed fields;
@@ -40,8 +43,7 @@
 //!   that is not sent or handled yet; nothing there encodes
 //!   `kind|perms|gen|slot` today.
 //!
-//! Because nothing stored or transmitted depends on the current bit
-//! widths, the field boundaries below are free to move within a boot.
+//! Persistent formats are independent of the current handle bit widths.
 //!
 //! ## Why 6 bits of type?
 //!
@@ -54,17 +56,19 @@
 //! badge of an `Endpoint` capability and its rights are the op classes of the
 //! interface behind it (`azos_devif`).
 //!
-//! ## Why pack into 32 bits?
+//! ## Why one word?
 //!
-//! Three reasons:
-//!
-//! 1. Forward compatibility with userspace `int fd` ABIs. A POSIX fd is
-//!    typically 32-bit signed; we use 32-bit unsigned with `0` reserved
-//!    for `CAP_NULL` so that any fd > 0 is treatable as a `CapHandle`.
-//! 2. Fits in a single syscall arg register on every supported arch.
+//! 1. It fits in a single syscall arg register on every supported arch.
+//! 2. A handle a call returns is never negative (`Status::to_syscall_ret` keeps
+//!    the negative values for errors): bit 63 of a returned word is 0.
 //! 3. A use after close is refused: the kernel rejects a handle whose
 //!    generation doesn't match the cap table. A guess reaches only what the
 //!    guesser's own table holds.
+//! 4. A word past the layout's width names no handle: [`CapHandle::from_wire`]
+//!    is the one place a register is read as a handle, and it refuses what a
+//!    cast would cut down onto a handle the caller holds.
+//!
+//! Ring 3 treats the word as opaque: only the kernel knows slot and generation.
 //!
 //! ## Generation recurrence
 //!
@@ -75,43 +79,132 @@
 //! warrant reference to it, so what can recur is a domain's private name for
 //! something it holds, never a reference between domains.
 
+use crate::registry::word32;
 use core::marker::PhantomData;
-use core::num::NonZeroU32;
+use core::num::NonZeroUsize;
 
-/// Wire-format capability handle.
+pub use crate::registry;
+pub use crate::registry::caveat;
+
+/// The word a handle travels in. Every parameter, field or local that carries a
+/// handle is declared with this alias, so a change of width is one edit here.
+pub type HandleWord = usize;
+
+/// The word of a kernel handle in a 32-bit cell. A layout wider than the cell stops the build here, never a caller
+/// at run time.
+#[inline(always)]
+pub const fn handle_cell(w: HandleWord) -> u32 {
+    const { assert!(word32::WIDTH <= u32::BITS) };
+    debug_assert!(w as u64 >> word32::WIDTH == 0);
+    w as u32
+}
+
+/// Capability handle in a native register word in the kernel table.
 ///
 /// `0` is reserved for `CAP_NULL`. Any non-zero handle is a candidate; the
 /// kernel verifies kind + generation on dereference.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
-pub struct CapHandle(pub u32);
+pub struct CapHandle(HandleWord);
 
 /// Reserved null handle. Always invalid.
 pub const CAP_NULL: CapHandle = CapHandle(0);
 
 impl CapHandle {
-    /// Construct from raw u32. Does not validate.
-    #[inline]
-    pub const fn from_raw(raw: u32) -> Self {
-        Self(raw)
-    }
-
-    /// Get the raw u32 representation.
-    #[inline]
-    pub const fn as_raw(self) -> u32 {
-        self.0
-    }
-
     /// Returns `true` if this is the null handle.
     #[inline]
     pub const fn is_null(self) -> bool {
         self.0 == 0
     }
 
-    /// Convert to `Option<NonZeroU32>` for ergonomic non-null usage.
+    /// The handle a register word names, or `None` when the word has a bit past
+    /// the layout's width (or bit 63), which no handle has.
     #[inline]
-    pub const fn as_nonzero(self) -> Option<NonZeroU32> {
-        NonZeroU32::new(self.0)
+    pub const fn from_wire(w: u64) -> Option<Self> {
+        if cfg!(feature = "cap-open-truncates-canary") {
+            return Some(Self((w & ((1u64 << word32::WIDTH) - 1)) as HandleWord));
+        }
+        if w >> word32::WIDTH != 0 {
+            return None;
+        }
+        Some(Self(w as HandleWord))
+    }
+
+    /// Validate an internal native handle word.
+    #[inline]
+    pub const fn from_word(w: HandleWord) -> Option<Self> {
+        Self::from_wire(w as u64)
+    }
+
+    /// The unsigned wire representation of this handle.
+    #[inline]
+    pub const fn to_wire(self) -> u64 {
+        self.0 as u64
+    }
+
+    /// The handle in a native register.
+    #[inline]
+    pub const fn to_word(self) -> HandleWord {
+        self.0
+    }
+
+    /// The value a syscall returns for this handle: never negative.
+    #[inline]
+    pub const fn to_ret(self) -> i64 {
+        Self::ret_word(self.to_wire())
+    }
+
+    /// A word as a non-negative return value (bit 63 cleared).
+    #[inline]
+    pub const fn ret_word(w: u64) -> i64 {
+        (w & i64::MAX as u64) as i64
+    }
+
+    /// The word ring 3 holds for this handle under `m`: generation and slot
+    /// masked, the kind in the clear, null still 0.
+    #[inline]
+    pub const fn seal(self, m: HandleMask) -> u64 {
+        if self.is_null() {
+            return 0;
+        }
+        (self.0 ^ m.0) as u64
+    }
+
+    /// The handle a held word names under `m`. `None` for 0, for a word past the
+    /// handle's width and for a word that opens to null.
+    #[inline]
+    pub const fn open(w: u64, m: HandleMask) -> Option<Self> {
+        if w == 0 {
+            return None;
+        }
+        match Self::from_wire(w) {
+            Some(h) if h.0 != m.0 => Some(Self(h.0 ^ m.0)),
+            _ => None,
+        }
+    }
+
+    /// Pack a type, generation and slot, refusing values outside their fields.
+    #[inline]
+    pub const fn pack_checked(ty: CapType, generation: u32, slot: u32) -> Option<Self> {
+        if generation > Self::GEN_MASK || slot > Self::SLOT_MASK {
+            return None;
+        }
+        let v = ((ty.raw() as u32) & Self::KIND_MASK) << Self::KIND_SHIFT
+            | generation << Self::GEN_SHIFT
+            | slot;
+        Some(Self(v as HandleWord))
+    }
+
+    /// The slot index, at the width the field has.
+    #[inline]
+    pub const fn slot(self) -> u32 {
+        (self.0 & Self::SLOT_MASK as HandleWord) as u32
+    }
+
+    /// The generation, at the width the field has.
+    #[inline]
+    pub const fn generation(self) -> u32 {
+        ((self.0 >> Self::GEN_SHIFT) & Self::GEN_MASK as HandleWord) as u32
     }
 
     // ── Bitfield helpers ────────────────────────────────────────────────
@@ -120,88 +213,67 @@ impl CapHandle {
     // masks are derived from those so the layout can only be changed in
     // one place. See the module doc for why these particular widths.
 
-    const KIND_BITS: u32 = 6;
-    const GEN_BITS: u32 = 16;
+    const KIND_BITS: u32 = word32::TYPE_BITS;
+    const GEN_BITS: u32 = word32::GEN_BITS;
     /// Public so `crates/core/ipc` can assert its own `MAX_CAPS_PER_TASK` fits.
     /// That crate cannot be imported here (this one is dependency-free by
     /// design), so the binding has to be made from the other side, and it
     /// cannot be made against a private constant.
-    pub const SLOT_BITS: u32 = 10;
+    pub const SLOT_BITS: u32 = word32::SLOT_BITS;
 
-    const KIND_SHIFT: u32 = 32 - Self::KIND_BITS;
+    const KIND_SHIFT: u32 = word32::TYPE_SHIFT;
     const KIND_MASK: u32 = (1 << Self::KIND_BITS) - 1;
-    const GEN_SHIFT: u32 = Self::KIND_SHIFT - Self::GEN_BITS;
+    const GEN_SHIFT: u32 = word32::GEN_SHIFT;
     const GEN_MASK: u32 = (1 << Self::GEN_BITS) - 1;
-    const SLOT_MASK: u32 = (1 << Self::SLOT_BITS) - 1;
+    const SLOT_MASK: u32 = Self::MAX_CAPS_PER_TASK_MIRROR - 1;
 
-    /// Mirror of `azos_caps::cap::MAX_CAPS_PER_TASK` (256). `abi` is a
-    /// dependency-free, frozen ABI crate and cannot import that
-    /// constant without creating a cycle (`ipc` depends on `abi`), so this
-    /// is a *third* copy of the number, alongside Kconfig's
-    /// `MAX_CAPS_PER_TASK` and `crates/core/caps/src/cap.rs`'s own hardcoded
-    /// `256`. The assert below only binds this local mirror: if Kconfig's
-    /// or `ipc`'s copy ever drifts from 256, nothing here catches it —
-    /// that would need an analogous assert added on the `ipc` side, which
-    /// is a follow-up for the owner to approve, not part of this change.
-    /// 256 → 512, alongside `SLOT_BITS` 8 → 9. This is the
-    /// CEILING the handle encoding supports, not any one profile's value:
-    /// `config/limits/Kconfig.limits` sets 32 (embedded), 256 (edge) and 512 (fleet), and
-    /// it is `crates/core/ipc`'s assert — now bound to the *configured* constant
-    /// rather than a local copy — that checks each profile against this
-    /// encoding. This mirror only keeps `abi` self-consistent.
-    const MAX_CAPS_PER_TASK_MIRROR: u32 = 512;
+    /// The most slots a table can have: what the slot field names. Kconfig
+    /// `MAX_CAPS_PER_TASK` ends its range here, and `azos_caps` checks the
+    /// configured value against [`SLOT_BITS`](Self::SLOT_BITS).
+    pub(crate) const MAX_CAPS_PER_TASK_MIRROR: u32 = 1 << Self::SLOT_BITS;
 
     // REQ-001
     /// The largest generation a slot can reach. A slot freed at this value
     /// waits for a sweep before it restarts (`CapTable::unpark`).
     pub const MAX_GENERATION: u16 = Self::GEN_MASK as u16;
 
-    /// Pack type + generation + slot into a wire-format handle.
-    #[inline]
-    pub const fn pack(ty: CapType, generation: u16, slot: u16) -> Self {
-        let v = ((ty.raw() as u32) & Self::KIND_MASK) << Self::KIND_SHIFT
-            | ((generation as u32) & Self::GEN_MASK) << Self::GEN_SHIFT
-            | (slot as u32) & Self::SLOT_MASK;
-        Self(v)
-    }
-
     /// Extract the encoded `CapType` tag (see [`CapType::raw`]).
     #[inline]
     pub const fn kind(self) -> u8 {
-        ((self.0 >> Self::KIND_SHIFT) & Self::KIND_MASK) as u8
+        ((self.0 >> Self::KIND_SHIFT) & Self::KIND_MASK as HandleWord) as u8
     }
 
-    /// Extract the generation counter.
+}
+
+/// The per-Domain key a handle's generation and slot are masked with before ring
+/// 3 holds it. `NONE` leaves the word as it is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct HandleMask(HandleWord);
+
+impl HandleMask {
+    /// The bits of a handle a mask reaches: generation and slot.
+    pub const SEAL_REGION: u64 = ((CapHandle::GEN_MASK as u64) << CapHandle::GEN_SHIFT) | CapHandle::SLOT_MASK as u64;
+    /// The mask that changes nothing.
+    pub const NONE: Self = Self(0);
+
+    /// A mask from a key: the bits outside [`HandleMask::SEAL_REGION`] drop.
     #[inline]
-    pub const fn generation(self) -> u16 {
-        ((self.0 >> Self::GEN_SHIFT) & Self::GEN_MASK) as u16
+    pub const fn from_key(key: u64) -> Self {
+        Self((key & Self::SEAL_REGION) as HandleWord)
     }
 
-    /// Extract the per-task slot index.
+    /// The mask bits.
     #[inline]
-    pub const fn slot(self) -> u16 {
-        (self.0 & Self::SLOT_MASK) as u16
+    pub const fn bits(self) -> u64 {
+        self.0 as u64
     }
 }
 
-// The fields must tile the u32 exactly, with no gap and no overlap.
-const _: () = assert!(
-    CapHandle::KIND_BITS + CapHandle::GEN_BITS + CapHandle::SLOT_BITS == 32,
-    "CapHandle bitfield layout must total exactly 32 bits"
-);
+const _: () = assert!(HandleWord::BITS >= word32::WIDTH, "the handle word must hold the registry's layout");
 
 // A handle's generation is the whole of the slot word's: a wider one could not
 // be checked in the one load a resolve makes.
 const _: () = assert!(CapHandle::MAX_GENERATION == u16::MAX, "the slot word stores 16 bits of generation");
-
-// The slot field must be wide enough to address every valid cap-table
-// slot (0..MAX_CAPS_PER_TASK_MIRROR). If this ever fires, either
-// SLOT_BITS needs to grow or
-// MAX_CAPS_PER_TASK_MIRROR is stale — see its doc comment.
-const _: () = assert!(
-    (1u32 << CapHandle::SLOT_BITS) >= CapHandle::MAX_CAPS_PER_TASK_MIRROR,
-    "CapHandle's slot field cannot address every MAX_CAPS_PER_TASK slot"
-);
 
 impl core::fmt::Debug for CapHandle {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -252,12 +324,10 @@ pub const SHM_INPUT_FOCUS: u32 = 0x5354_000D;
 /// `READ|WRITE|MAP` to that server's row alone: the names the kernel asks
 /// about and the data the server answers with (`azos_devif::fs::Extent`).
 pub const SHM_FS_SHARE: u32 = 0x5354_000E;
-/// [`SHM_INPUT_EVENTS`] for the region the kernel shares with the ring-3 USB HID
-/// driver (`MemObj usb.hid`, Kconfig `DRV_USB_HID_PLACEMENT`), granted
-/// `READ|WRITE|MAP` to that driver's row alone: the rings of its claims and
-/// pipes, its events, and the DMA window the controller reaches on its behalf
-/// (`azos_usb::ring3`).
-pub const SHM_USB_HID: u32 = 0x5354_0012;
+/// [`SHM_INPUT_EVENTS`] for the USB class window of this row (`MemObj
+/// usb.<class>`): the rings of its claims and pipes, its events and its DMA
+/// window (`azos_usb::ring3`). Granted `READ|WRITE|MAP` to the class driver's row.
+pub const SHM_USB_CLASS: u32 = 0x5354_0012;
 /// [`SHM_KLOG_RING`]'s sink page: where `logd` says which security records it
 /// lost (`MemObj klog.ack`, Kconfig `SEC_LOG`, `logd`'s row alone).
 pub const SHM_KLOG_ACK: u32 = 0x5354_000F;
@@ -300,7 +370,7 @@ const _: () = {
     let keys = [
         SHM_INSPECT_PUBLIC, SHM_INSPECT_ADMIN, SHM_INPUT_EVENTS, SHM_CONSOLE_SCREEN, SHM_KLOG_RING,
         SHM_INPUT_FOCUS, SHM_KLOG_ACK, SHM_KLOG_SEC, SHM_INSPECT_NAMES, SHM_INSPECT_RPC, SHM_INSPECT_MCP, SHM_INSPECT_COMPONENTS,
-        SHM_INSPECT_LOGINS, SHM_INSPECT_CLOCK, SHM_INSPECT_DEVICE, SHM_FS_SHARE, SHM_USB_HID, SHM_KLOG_TEL,
+        SHM_INSPECT_LOGINS, SHM_INSPECT_CLOCK, SHM_INSPECT_DEVICE, SHM_FS_SHARE, SHM_USB_CLASS, SHM_KLOG_TEL,
     ];
     let mut i = 0;
     while i < keys.len() {
@@ -341,7 +411,8 @@ pub enum CapKind {
     /// Domain's key), whose rights are the authority over it.
     Domain = 5,
     /// A node of the name space: a file or a directory tree (`FILE`), a socket
-    /// (`SOCKET`) or the right to start one image (`LAUNCH`).
+    /// (`SOCKET`, provisional), the right to start one image (`LAUNCH`) or the
+    /// right to swap on and off one `[swap.NAME]` row (`SWAP`).
     Node = 6,
     /// A piece of hardware: an interrupt line (`IRQ`), an MMIO region of the
     /// board's table (`MMIO`) or a range of I/O ports (`IOPORT`).
@@ -352,6 +423,8 @@ pub enum CapKind {
     /// is the holder's (a call's reply warrant, `SYS_IPC_REPLY_DELEGATE`).
     /// `SYS_THREAD_CREATE` mints it; a thread is never named by a number.
     Thread = 9,
+    /// The network; its classes are [`net_class`]'s, one per role.
+    Net = 11,
 }
 
 impl CapKind {
@@ -369,6 +442,7 @@ impl CapKind {
             7 => Some(Self::Device),
             8 => Some(Self::Log),
             9 => Some(Self::Thread),
+            11 => Some(Self::Net),
             12 if cfg!(feature = "accel-kind-live-canary") => Some(Self::Thread),
             // No catch-all beyond the named arms: an unknown tag is not a
             // kind, and `None` is what makes an unpack of a corrupt or
@@ -386,24 +460,39 @@ impl CapKind {
     }
 }
 
-/// Kind tags set aside for later parts of D6, after `Thread` (9). They are
-/// constants, not variants,
-/// so [`CapKind::from_raw`] answers `None` for them and no dead variant exists.
+/// Kind tags set aside. They are constants, not variants, so
+/// [`CapKind::from_raw`] answers `None` for them and no dead variant exists. A new object takes a
+/// free class of a kind whose ops it shares before it takes a kind: a
+/// sealed object is class 2 of `MemObj` ([`reserved_class::SEALED`]). Kinds 10 and 14 are free: a virtual machine is a pair
+/// of hosted endpoints, and injected input a call on the input server.
+///
+/// A kind names a protocol (its ops, rights and caveats), not who serves it: the kernel may forward
+/// an op to the task that hosts the object, with the same op word, and the handle does not change.
 /// (A proxy for a capability held by another node is not a kind: it is an
 /// `Endpoint` the topology names `rpc-...`, which the RPC server serves.)
 pub mod reserved_kind {
-    /// A virtual machine.
-    pub const VM: u8 = 10;
-    /// A virtual CPU.
-    pub const VCPU: u8 = 11;
     /// A compute accelerator (GPU, NPU).
     pub const ACCEL: u8 = 12;
     /// A node of the cluster.
     pub const NODE: u8 = 13;
-    /// The right to synthesise input on behalf of a person.
-    pub const INPUT_SYNTH: u8 = 14;
-    /// A sealed data object.
-    pub const SEALED: u8 = 15;
+    /// The escape past sixteen kinds: the type of such a handle is read from its
+    /// slot, never from the word. No kernel holds one.
+    pub const ESCAPE: u8 = 15;
+}
+
+/// The classes of [`CapKind::Net`], one per role. The role and the address
+/// family of an object are fixed when it is created: no op turns a listener into
+/// a stream, and an accept creates a new object. The rights of the authority are
+/// the op classes of `registry::op_class::net`, one per constructor.
+pub mod net_class {
+    /// The network authority a topology row grants. It creates the other three.
+    pub const AUTHORITY: u8 = 0;
+    /// A listening endpoint of a connection protocol.
+    pub const LISTENER: u8 = 1;
+    /// One connection.
+    pub const STREAM: u8 = 2;
+    /// A message socket.
+    pub const DATAGRAM: u8 = 3;
 }
 
 /// Classes of a kind set aside like [`reserved_kind`]: [`CapType::is_reserved`]
@@ -411,6 +500,8 @@ pub mod reserved_kind {
 pub mod reserved_class {
     /// Class 3 of `Domain` (class 1 is the caller's own Domain, 2 a child's).
     pub const DOMAIN_SPARE: u8 = 3;
+    /// Class 2 of `MemObj`: a sealed data object.
+    pub const SEALED: u8 = 2;
 }
 
 /// A kind and its class: the identity a capability slot stores and a typed
@@ -434,14 +525,15 @@ impl CapType {
         Self(kind as u8 | (class << 4))
     }
 
-    /// From the raw 6-bit value; `None` for a kind that does not exist or bits
-    /// above the field.
+    /// From the raw 6-bit value; `None` for a kind that does not exist, bits
+    /// above the field, or a class on the Null kind (Null has class 0 only).
     #[inline]
     pub const fn from_raw(raw: u8) -> Option<Self> {
-        if raw >= 64 {
+        if raw >= 64 || (raw & 0x0F == 0 && raw != 0) {
             return None;
         }
         match CapKind::from_raw(raw & 0x0F) {
+            Some(CapKind::Null) if raw != 0 => None,
             Some(_) => Some(Self(raw)),
             None => None,
         }
@@ -457,7 +549,23 @@ impl CapType {
     /// Canary `reserved-domain-class-live-canary`: none is.
     #[inline]
     pub const fn is_reserved(self) -> bool {
-        self.0 == CapKind::Domain as u8 | (reserved_class::DOMAIN_SPARE << 4) && !cfg!(feature = "reserved-domain-class-live-canary")
+        if cfg!(feature = "reserved-domain-class-live-canary") {
+            return false;
+        }
+        let mut i = 0;
+        while i < ty::RESERVED.len() {
+            if self.0 == ty::RESERVED[i].0 {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Does a capability of this type name a socket ([`ty::SOCKETS`])?
+    #[inline]
+    pub const fn names_socket(self) -> bool {
+        matches!(self, ty::SOCKET | ty::NET_LISTENER | ty::NET_STREAM | ty::NET_DATAGRAM)
     }
 
     /// The kind.
@@ -489,9 +597,11 @@ impl From<CapKind> for CapType {
     }
 }
 
-/// Set in the resource of an `Irq` capability that names a message-signalled
-/// slot (`msi.<k>`, `IRQ_MSI_LINE | k`) rather than a controller input.
-pub const IRQ_MSI_LINE: u32 = 1 << 31;
+/// Retired resource encodings, never assigned to another resource.
+pub mod retired_resource {
+    /// Former `Irq` resource for a message-signalled slot (`msi.<k>`).
+    pub const IRQ_MSI_LINE: u32 = 1 << 31;
+}
 
 /// The named types: every class of every kind a kernel table can hold.
 pub mod ty {
@@ -526,14 +636,28 @@ pub mod ty {
     /// so that its raw value stays below 32: the micro kernel (rv32) returns
     /// handles as positive results.
     pub const LAUNCH: CapType = CapType::new(CapKind::Node, 1);
-    /// A socket descriptor.
+    /// A socket descriptor. Provisional, with the ops that create and use one: the
+    /// role classes of [`super::net_class`] replace it, and the number is then retired.
     pub const SOCKET: CapType = CapType::new(CapKind::Node, 2);
+    /// The right to swap on and off the area of one `[swap.NAME]` row of the
+    /// topology (`NODE_SWAP_ON`, `NODE_SWAP_OFF`, `WRITE`). The resource names
+    /// the row; no op takes a name, so the holder cannot reach another row.
+    pub const SWAP: CapType = CapType::new(CapKind::Node, 3);
+    /// The network authority of a topology row: it makes the three role objects, each through its own op class.
+    pub const NET: CapType = CapType::new(CapKind::Net, super::net_class::AUTHORITY);
+    /// A bound TCP port that takes connections. The resource is a socket's, as of the other two roles.
+    pub const NET_LISTENER: CapType = CapType::new(CapKind::Net, super::net_class::LISTENER);
+    /// One TCP connection.
+    pub const NET_STREAM: CapType = CapType::new(CapKind::Net, super::net_class::STREAM);
+    /// A UDP port.
+    pub const NET_DATAGRAM: CapType = CapType::new(CapKind::Net, super::net_class::DATAGRAM);
+    /// The types whose resource is a socket.
+    pub const SOCKETS: [CapType; 4] = [SOCKET, NET_LISTENER, NET_STREAM, NET_DATAGRAM];
     /// A hardware interrupt line.
     pub const IRQ: CapType = CapType::new(CapKind::Device, 0);
     /// A device of the hardware bus (`azos_drv_bus::hwbus`) and its register
     /// window. The resource is the device's bus handle (its slot index),
-    /// the value `DOMAIN_MMIO_MAP` takes and checks; its denial record carries
-    /// the handle. The topology grants it by what the device is
+    /// which no op takes as an argument. The topology grants it by what the device is
     /// (`mmio.dt:google,goldfish-rtc`), not by where a machine listed it.
     pub const MMIO: CapType = CapType::new(CapKind::Device, 1);
     /// A range of I/O ports (x86_64's port space), opened to the calling
@@ -545,6 +669,11 @@ pub mod ty {
     /// Types of retired capabilities: never given to another type (`Device`
     /// class 2 was the driver-server registry right).
     pub const RETIRED: [CapType; 1] = [CapType::new(CapKind::Device, 2)];
+    /// Types set aside ([`CapType::is_reserved`]): they decode, and no table holds one.
+    pub const RESERVED: [CapType; 2] = [
+        CapType::new(CapKind::Domain, super::reserved_class::DOMAIN_SPARE),
+        CapType::new(CapKind::MemObj, super::reserved_class::SEALED),
+    ];
     /// One receive/transmit queue of a NIC the kernel drives: the right to take
     /// it from the kernel's stack and run it from ring 3 over a pair of rings
     /// (the `QUEUE_NICQ_*` ops, [`crate::nic_queue`]). The resource is
@@ -911,6 +1040,35 @@ pub mod launch_name {
     }
 }
 
+/// What a swap capability targets (`ty::SWAP`): the name of a `[swap.NAME]` row,
+/// spelled `swap.NAME` in a topology grant and `NAME` in `CAP_INFO_SWAP`.
+pub mod swap_name {
+    /// Longest row name (the topology's name alphabet).
+    pub const MAX: usize = 24;
+    /// The grant's spelling before the row name.
+    pub const PREFIX: &str = "swap.";
+
+    /// Is `name` a row name: 1 to [`MAX`] bytes of letters, digits, `_` and `-`?
+    pub fn is_valid(name: &[u8]) -> bool {
+        !name.is_empty() && name.len() <= MAX && name.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'-')
+    }
+
+    /// The row a grant target `swap.NAME` names, or `None` for any other spelling.
+    pub fn of_target(target: &str) -> Option<&str> {
+        target.strip_prefix(PREFIX).filter(|n| is_valid(n.as_bytes()))
+    }
+
+    /// Is a topology row `swap.NAME` with these rights a grant the kernel mints: `WRITE` alone, never lent?
+    pub fn grant_ok(target: &str, perms: super::CapPerms, transfer: bool) -> bool {
+        of_target(target).is_some() && perms == super::CapPerms::WRITE && !transfer
+    }
+}
+
+/// Is a `node` grant that is not a directory tree one the kernel mints? EXEC on an image or a package (`launch_name`), or `WRITE` alone on `swap.NAME` that is never lent (`swap_name`).
+pub fn node_grant_ok(target: &str, perms: CapPerms, transfer: bool) -> bool {
+    (perms == CapPerms::EXEC && launch_name::parse(target.as_bytes()).is_some()) || swap_name::grant_ok(target, perms, transfer)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -918,19 +1076,19 @@ mod tests {
     #[test]
     fn null_is_zero() {
         assert!(CAP_NULL.is_null());
-        assert_eq!(CAP_NULL.as_raw(), 0);
+        assert_eq!(CAP_NULL.to_wire(), 0);
     }
 
     #[test]
     fn pack_unpack_round_trip() {
-        let h = CapHandle::pack(ty::PORT, 0x42, 0xAB);
+        let h = CapHandle::pack_checked(ty::PORT, 0x42, 0xAB).expect("handle fields fit");
         assert_eq!(h.kind(), ty::PORT.raw());
         assert_eq!(h.generation(), 0x42);
         assert_eq!(h.slot(), 0xAB);
     }
 
     #[test]
-    fn slot_beyond_field_width_truncates() {
+    fn rejects_out_of_range_slot() {
         // The first value past the slot field must not round-trip.
         //
         // The boundary is derived, not written as a literal: this test used
@@ -938,10 +1096,8 @@ mod tests {
         // quietly stale when the field width changed. The fleet profile's
         // 512-slot tables were truncating against the OLD width for as long
         // as that profile existed, and no test noticed.
-        let past_end = 1u16 << CapHandle::SLOT_BITS;
-        let h = CapHandle::pack(ty::PORT, 0, past_end);
-        assert_ne!(h.slot(), past_end, "a slot past the field must not survive packing");
-        assert_eq!(h.slot(), 0, "it wraps to 0 — the collision this width protects against");
+        let past_end = 1u32 << CapHandle::SLOT_BITS;
+        assert!(CapHandle::pack_checked(ty::PORT, 0, past_end).is_none());
     }
 
     /// The largest legal slot must survive a round trip. Pairs with the test
@@ -950,8 +1106,8 @@ mod tests {
     /// was never asserted, and the half that the fleet profile needed.
     #[test]
     fn the_last_legal_slot_round_trips() {
-        let last = (CapHandle::MAX_CAPS_PER_TASK_MIRROR - 1) as u16;
-        let h = CapHandle::pack(ty::PORT, 0x7, last);
+        let last = CapHandle::MAX_CAPS_PER_TASK_MIRROR - 1;
+        let h = CapHandle::pack_checked(ty::PORT, 0x7, last).expect("handle fields fit");
         assert_eq!(h.slot(), last);
         assert_eq!(h.kind(), ty::PORT.raw());
         assert_eq!(h.generation(), 0x7);
@@ -970,8 +1126,8 @@ mod tests {
         assert_eq!(slot_word::EXPIRES | slot_word::WEAK | (0x3f << 8), 0xff00, "the byte is full");
         let w = slot_word::encode(ty::PORT, CapPerms::ALL, 5, 7) | slot_word::EXPIRES;
         assert_eq!(slot_word::perms(w), CapPerms::ALL, "a flag leaks into no right");
-        let h = CapHandle::pack(ty::SHM, CapHandle::MAX_GENERATION, 511);
-        assert_eq!(h.generation(), CapHandle::MAX_GENERATION);
+        let h = CapHandle::pack_checked(ty::SHM, (CapHandle::MAX_GENERATION) as u32, 511).expect("handle fields fit");
+        assert_eq!(h.generation(), u32::from(CapHandle::MAX_GENERATION));
         assert_eq!(h.slot(), 511);
         assert_eq!(h.kind(), ty::SHM.raw());
     }
@@ -1017,6 +1173,7 @@ mod tests {
         assert_eq!(CapKind::from_raw(8), Some(CapKind::Log));
         assert_eq!(CapKind::from_raw(9), Some(CapKind::Thread));
         assert_eq!(CapKind::from_raw(10), None);
+        assert_eq!(CapKind::from_raw(11), Some(CapKind::Net));
         assert_eq!(CapKind::from_raw(15), None);
         assert_eq!(CapKind::from_raw(0x12), None, "the class bits are not part of a kind");
     }
@@ -1042,7 +1199,7 @@ mod tests {
 
     #[test]
     fn debug_format() {
-        let h = CapHandle::pack(ty::SHM, 1, 7);
+        let h = CapHandle::pack_checked(ty::SHM, 1, 7).expect("handle fields fit");
         let s = alloc_string_dbg(&h);
         assert!(s.contains("kind=2"), "{s}");
         assert!(s.contains("gen=1"));
@@ -1080,6 +1237,13 @@ pub enum CapError {
     /// `Stale` would be (a dead handle) once the holder has a notice pending,
     /// and for a use past the deadline.
     Revoked,
+    /// A window quota of the capability has no use left in this window: the
+    /// next window refills it.
+    Spent,
+    /// The RECEIVING Domain has its share of what the capability names, or no
+    /// page budget for it. As on `NoSpace` the sender still holds the capability;
+    /// a free slot in the receiver's table would not help.
+    OverQuota,
 }
 
 impl CapError {
@@ -1114,6 +1278,9 @@ impl CapError {
             // Appended, never renumbered. A revoked or expired warrant is the
             // forgery shape's honest twin: the handle was real.
             CapError::Revoked => 6,
+            CapError::Spent => 7,
+            // Not recorded: the receiver's limit, as `NoSpace` is.
+            CapError::OverQuota => 8,
         }
     }
 
@@ -1122,8 +1289,9 @@ impl CapError {
     /// `Contained` is the second: degraded mode refusing a write from a task
     /// that holds the capability. Recording it as a denial would bury every
     /// real one under a containment episode. See `SAFETY_CAP_DENIED_TYPED`.
+    /// `Spent` has its own `caveat` record, and `OverQuota` is the receiver's limit.
     pub const fn is_denial(self) -> bool {
-        !matches!(self, CapError::Contained)
+        !matches!(self, CapError::Contained | CapError::Spent | CapError::OverQuota)
     }
 }
 
@@ -1170,40 +1338,86 @@ pub mod targets {
     target!(File, FILE, "An open file.");
     target!(Dir, FILE, "A directory tree, the base of a `NODE_OPENAT` (the wire type of a file).");
     target!(Socket, SOCKET, "A socket.");
+    target!(Net, NET, "The network authority: the right to make the role objects its row names.");
+    target!(NetListener, NET_LISTENER, "A bound TCP port that takes connections.");
+    target!(NetStream, NET_STREAM, "One TCP connection.");
+    target!(NetDatagram, NET_DATAGRAM, "A UDP port.");
     target!(Task, TASK, "The task view: the right to see every task.");
     target!(Domain, DOMAIN, "A child Domain: the authority to describe, stop, narrow and watch it.");
     target!(NicQueue, NIC_QUEUE, "One queue of a NIC the kernel drives, to run from ring 3 on a pair of rings.");
     target!(Endpoint, ENDPOINT, "A fast-IPC endpoint: the right to send a request to the service listening on it.");
     target!(Launch, LAUNCH, "The right to start one image with `SYS_SPAWN_EX`.");
+    target!(Swap, SWAP, "The right to swap on and off the area of one `[swap.NAME]` row.");
     target!(Trace, TRACE, "The kernel tracer: map its rings, read and set its class mask.");
     target!(Console, CONSOLE, "The console: `WRITE` puts bytes on it, `READ` waits for input on it.");
     target!(Thread, THREAD, "A thread of the holder's process: the right to hand it a reply warrant.");
 }
 
+/// What the type of a handle says of its rights. The slot's rights are the kernel's, checked on every use whatever the type
+/// says; the type keeps a program from writing a call its handle was never for.
+pub mod rights {
+    use super::{sealed::Sealed, CapPerms};
+
+    /// One of the markers below.
+    pub trait Rights: Sealed + 'static {
+        /// The rights the type states; `None` for [`Full`], which states no limit.
+        const STATED: Option<CapPerms>;
+    }
+
+    /// Rights that include `N`'s.
+    pub trait Has<N: Rights>: Rights {}
+
+    /// Whatever the slot carries: the type states no limit.
+    pub struct Full;
+    /// The type states both read and write rights.
+    pub struct ReadWrite;
+    /// The type states read rights.
+    pub struct Read;
+    /// The type states write rights.
+    pub struct Write;
+
+    macro_rules! rights {
+        ($($name:ident = $stated:expr, has [$($n:ident)*];)*) => {
+            $(
+                impl Sealed for $name {}
+                impl Rights for $name {
+                    const STATED: Option<CapPerms> = $stated;
+                }
+                $( impl Has<$n> for $name {} )*
+            )*
+        };
+    }
+
+    rights! {
+        Full = None, has [];
+        ReadWrite = Some(CapPerms::RW), has [ReadWrite Read Write];
+        Read = Some(CapPerms::READ), has [Read];
+        Write = Some(CapPerms::WRITE), has [Write];
+    }
+    impl<N: Rights> Has<N> for Full {}
+}
+use rights::{Full, Has, Rights};
+
 /// A capability handle held by ring 3: moved, never copied, and closed
 /// (`SYS_CAP_CLOSE`) when dropped.
 ///
 /// The word is the wire [`CapHandle`], so `Option<Cap<T>>` is one word with
-/// [`CAP_NULL`] as its `None`. Rights are the slot's, not the type's: an op
-/// that needs a right the slot lacks answers `CapPerms`. A handle the kernel
+/// [`CAP_NULL`] as its `None`. Rights are the slot's: an op that needs one the
+/// slot lacks answers `CapPerms`. `R` may state fewer of them
+/// ([`limit`](Self::limit)), and then a call that needs more does not build.
+/// A handle the kernel
 /// consumes (a spawn's move list, a destroy that revokes) leaves through
 /// [`into_raw`](Self::into_raw).
 #[must_use = "a dropped handle is closed; pass it on or keep it"]
 #[repr(transparent)]
-pub struct Cap<T: CapTarget>(NonZeroU32, PhantomData<fn() -> T>);
+pub struct Cap<T: CapTarget, R: Rights = Full>(NonZeroUsize, PhantomData<fn() -> (T, R)>);
 
 /// A `Copy` view of a [`Cap`] for the data path (a ring entry, a port bind, a
 /// fast call): it borrows the handle, so what names it cannot outlive it.
 #[repr(transparent)]
-pub struct CapRef<'a, T: CapTarget>(NonZeroU32, PhantomData<&'a Cap<T>>);
+pub struct CapRef<'a, T: CapTarget, R: Rights = Full>(NonZeroUsize, PhantomData<&'a Cap<T, R>>);
 
 impl<T: CapTarget> Cap<T> {
-    /// The wire word.
-    #[inline(always)]
-    pub const fn raw(&self) -> u32 {
-        self.0.get()
-    }
-
     /// The handle a word names, without checking its type tag: for the word
     /// a call that mints a `T` has just returned.
     ///
@@ -1214,30 +1428,48 @@ impl<T: CapTarget> Cap<T> {
     /// `CapStale`), but the `Cap` then closes a slot it does not stand for.
     #[inline(always)]
     #[allow(unsafe_code, reason = "the word was minted by the kernel; the caller's contract is in Safety")]
-    pub const unsafe fn from_raw_unchecked(w: u32) -> Self {
+    pub const unsafe fn from_raw_unchecked(w: HandleWord) -> Self {
         // SAFETY: the caller guarantees `w != 0`.
-        Self(unsafe { NonZeroU32::new_unchecked(w) }, PhantomData)
+        Self(unsafe { NonZeroUsize::new_unchecked(w) }, PhantomData)
     }
 
     /// The handle a word names, if its type tag is `T`'s; `None` for another
     /// type or [`CAP_NULL`]. It takes over the word: the drop closes it.
     #[inline(always)]
-    pub const fn from_raw(w: u32) -> Option<Self> {
-        match NonZeroU32::new(w) {
-            Some(n) if CapHandle(w).kind() == T::TYPE.raw() => Some(Self(n, PhantomData)),
+    pub const fn from_raw(w: HandleWord) -> Option<Self> {
+        match NonZeroUsize::new(w) {
+            Some(n) if matches!(CapHandle::from_wire(w as u64), Some(h) if h.kind() == T::TYPE.raw()) => Some(Self(n, PhantomData)),
             _ => None,
         }
     }
 
+}
+
+impl<T: CapTarget, R: Rights> Cap<T, R> {
+    /// The native register word.
+    #[inline(always)]
+    pub const fn raw(&self) -> HandleWord {
+        self.0.get()
+    }
+
+    /// The same handle, its type stating no more than `N`. The slot keeps the rights it has.
+    #[inline(always)]
+    pub fn limit<N: Rights>(self) -> Cap<T, N>
+    where
+        R: Has<N>,
+    {
+        Cap(core::mem::ManuallyDrop::new(self).0, PhantomData)
+    }
+
     /// Gives the word up without closing it.
     #[inline(always)]
-    pub fn into_raw(self) -> u32 {
+    pub fn into_raw(self) -> HandleWord {
         core::mem::ManuallyDrop::new(self).0.get()
     }
 
     /// The `Copy` view of this handle.
     #[inline(always)]
-    pub const fn as_ref(&self) -> CapRef<'_, T> {
+    pub const fn as_ref(&self) -> CapRef<'_, T, R> {
         CapRef(self.0, PhantomData)
     }
 
@@ -1245,15 +1477,15 @@ impl<T: CapTarget> Cap<T> {
     /// closes it (the task's root directory, looked up once and named by
     /// every open beneath it).
     #[inline(always)]
-    pub fn leak(self) -> CapRef<'static, T> {
+    pub fn leak(self) -> CapRef<'static, T, R> {
         CapRef(core::mem::ManuallyDrop::new(self).0, PhantomData)
     }
 }
 
-impl<T: CapTarget> CapRef<'_, T> {
-    /// The wire word.
+impl<T: CapTarget, R: Rights> CapRef<'_, T, R> {
+    /// The native register word.
     #[inline(always)]
-    pub const fn raw(self) -> u32 {
+    pub const fn raw(self) -> HandleWord {
         self.0.get()
     }
 }
@@ -1265,9 +1497,9 @@ impl<T: CapTarget> CapRef<'static, T> {
     /// life: the kernel's generation check on every use catches a word that
     /// went stale.
     #[inline(always)]
-    pub const fn from_raw(w: u32) -> Option<Self> {
-        match NonZeroU32::new(w) {
-            Some(n) if CapHandle(w).kind() == T::TYPE.raw() => Some(Self(n, PhantomData)),
+    pub const fn from_raw(w: HandleWord) -> Option<Self> {
+        match NonZeroUsize::new(w) {
+            Some(n) if matches!(CapHandle::from_wire(w as u64), Some(h) if h.kind() == T::TYPE.raw()) => Some(Self(n, PhantomData)),
             _ => None,
         }
     }
@@ -1280,27 +1512,27 @@ impl<T: CapTarget> CapRef<'static, T> {
     /// `w` is not zero.
     #[inline(always)]
     #[allow(unsafe_code, reason = "the word was minted by the kernel; the caller's contract is in Safety")]
-    pub const unsafe fn from_raw_unchecked(w: u32) -> Self {
+    pub const unsafe fn from_raw_unchecked(w: HandleWord) -> Self {
         // SAFETY: the caller guarantees `w != 0`.
-        Self(unsafe { NonZeroU32::new_unchecked(w) }, PhantomData)
+        Self(unsafe { NonZeroUsize::new_unchecked(w) }, PhantomData)
     }
 }
 
-impl<T: CapTarget> Clone for CapRef<'_, T> {
+impl<T: CapTarget, R: Rights> Clone for CapRef<'_, T, R> {
     #[inline(always)]
     fn clone(&self) -> Self {
         *self
     }
 }
-impl<T: CapTarget> Copy for CapRef<'_, T> {}
+impl<T: CapTarget, R: Rights> Copy for CapRef<'_, T, R> {}
 
-impl<T: CapTarget> core::fmt::Debug for Cap<T> {
+impl<T: CapTarget, R: Rights> core::fmt::Debug for Cap<T, R> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         CapHandle(self.raw()).fmt(f)
     }
 }
 
-impl<T: CapTarget> core::fmt::Debug for CapRef<'_, T> {
+impl<T: CapTarget, R: Rights> core::fmt::Debug for CapRef<'_, T, R> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         CapHandle(self.raw()).fmt(f)
     }
@@ -1311,11 +1543,11 @@ impl<T: CapTarget> core::fmt::Debug for CapRef<'_, T> {
 // rather than leaking the slot, and a direct call is the whole cost.
 #[cfg(not(feature = "cap-is-copy-canary"))]
 extern "Rust" {
-    fn azos_cap_close(raw: u32);
+    fn azos_cap_close(raw: HandleWord);
 }
 
 #[cfg(not(feature = "cap-is-copy-canary"))]
-impl<T: CapTarget> Drop for Cap<T> {
+impl<T: CapTarget, R: Rights> Drop for Cap<T, R> {
     #[inline(always)]
     #[allow(unsafe_code, reason = "the kernel entry point takes any word and checks it")]
     fn drop(&mut self) {
@@ -1326,16 +1558,16 @@ impl<T: CapTarget> Drop for Cap<T> {
 
 // Canary only: a handle that copies, so two holders close one slot.
 #[cfg(feature = "cap-is-copy-canary")]
-impl<T: CapTarget> Clone for Cap<T> {
+impl<T: CapTarget, R: Rights> Clone for Cap<T, R> {
     fn clone(&self) -> Self {
         *self
     }
 }
 #[cfg(feature = "cap-is-copy-canary")]
-impl<T: CapTarget> Copy for Cap<T> {}
+impl<T: CapTarget, R: Rights> Copy for Cap<T, R> {}
 
-const _: () = assert!(core::mem::size_of::<Option<Cap<targets::File>>>() == 4);
-const _: () = assert!(core::mem::size_of::<Option<CapRef<'static, targets::File>>>() == 4);
+const _: () = assert!(core::mem::size_of::<Option<Cap<targets::File>>>() == core::mem::size_of::<HandleWord>());
+const _: () = assert!(core::mem::size_of::<Option<CapRef<'static, targets::File>>>() == core::mem::size_of::<HandleWord>());
 
 // `Cap<T>` is not `Copy`: with a `Copy` impl the call below is ambiguous
 // between the two impls and the crate does not build.

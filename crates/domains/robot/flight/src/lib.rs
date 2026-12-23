@@ -10,23 +10,20 @@ pub mod sitl;
 pub mod path3d;
 pub mod terrain;
 pub mod slam;
+mod arm_state;
 // Lives in `azos_flight_math` (no kernel deps, so the host can build it). Re-exported so `azos_flight::{trig,wind}` and `crate::trig` keep resolving.
 pub use azos_flight_math::{position, trig, wind};
 
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU8, Ordering};
 use azos_channel::Channel;
 use azos_robot_drivers::rc::{RC_PULSE_MAX_US, RC_PULSE_MIN_US};
-
-pub const MAX_MOTORS: usize = 8;
 
 pub const RC_PULSE_CENTER_US: u16 = (RC_PULSE_MIN_US + RC_PULSE_MAX_US) / 2;
 
 const _: () = assert!(
     RC_PULSE_CENTER_US - RC_PULSE_MIN_US == 500,
-    "RC half-span moved: the ×9 and ×60 scalings in rc_to_target no longer land on ±4500 cdeg / ±30000 mdps"
+    "RC half-span moved: the half travel in stick_lean and the ×60 yaw scaling in rc_to_target no longer match it"
 );
-
-pub const THROTTLE_MAX: u16 = 1000;
 
 // Pulse microseconds and per-motor throttle match only by coincidence. Nothing converts between them.
 const _: () = assert!(
@@ -34,20 +31,17 @@ const _: () = assert!(
     "RC pulse span no longer equals THROTTLE_MAX: rc_to_target needs a scaling step"
 );
 
-/// Lowest armed motor command. Keeps the props turning so the next correction is not a start from stopped.
-pub const THROTTLE_IDLE: u16 = 50;
-
 pub static CH_FLIGHT_TARGET: Channel<FlightTarget> = Channel::new(FlightTarget::new());
 
 pub static CH_RC_INPUT: Channel<RcInput> = Channel::new(RcInput::new());
 
 #[derive(Clone, Copy)]
 pub struct FlightTarget {
-    /// Roll, centi-degrees, -18000..=18000.
+    /// Roll to the right, centi-degrees, -18000..=18000.
     pub roll_cdeg: i32,
-    /// Pitch, centi-degrees, -9000..=9000.
+    /// Pitch forward, nose down, centi-degrees, -9000..=9000.
     pub pitch_cdeg: i32,
-    /// Yaw rate, milli-degrees per second.
+    /// Yaw rate to the right, milli-degrees per second.
     pub yaw_rate_mdps: i32,
     /// Throttle, 0 off through 1000 full.
     pub throttle: u16,
@@ -99,35 +93,6 @@ impl RcInput {
     }
 }
 
-#[derive(Clone, Copy)]
-pub struct MixerOutput {
-    /// Throttle, 0..=1000. Entries past `count` are unused.
-    pub motors: [u16; MAX_MOTORS],
-    pub count: u8,
-}
-
-impl MixerOutput {
-    pub const fn new() -> Self {
-        MixerOutput { motors: [0; MAX_MOTORS], count: 0 }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq)]
-pub enum FrameType {
-    QuadX,
-    QuadPlus,
-    Hex,
-    Octo,
-    /// Two front motors and a rear motor. Yaw is a tilt servo on the rear, not a fourth motor.
-    Tri,
-    /// Three arms, two motors each. Top of a pair spins CW, bottom CCW.
-    Y6,
-    /// Six motors at 60° spacing, rotation direction alternating, X orientation.
-    HexX,
-    /// Four arms, two motors each. Top of a pair spins CW, bottom CCW.
-    Coax,
-}
-
 #[derive(Clone, Copy, PartialEq)]
 pub enum FlightMode {
     Disarmed,
@@ -173,11 +138,11 @@ impl FlightMode {
     }
 }
 
-static ARMED: AtomicBool = AtomicBool::new(false);
+static STATE: arm_state::ArmState = arm_state::ArmState::new();
 static FLIGHT_MODE: AtomicU8 = AtomicU8::new(0);
 
 azos_common::ro_hook! {
-    /// E-stop query before arming. `None` until `set_arm_gate`. A missing gate means arming is allowed.
+    /// Whether an arm is refused now: a robot that does not fly, the e-stop latch, or a cause that would land the vehicle at once. `None` until `set_arm_gate`. The gate says why. A missing gate refuses.
     /// Sits here because depending on the safety layer would cycle.
     static ARM_GATE: fn() -> bool;
 }
@@ -185,33 +150,68 @@ pub fn set_arm_gate(f: fn() -> bool) {
     ARM_GATE.set(f);
 }
 
-fn estop_latched() -> bool {
-    let g = ARM_GATE.get();
-    match g { Some(f) => f(), None => false }
+fn arm_refused() -> bool {
+    gate_refuses(ARM_GATE.get())
 }
 
 pub fn is_armed() -> bool {
-    ARMED.load(Ordering::Acquire)
+    STATE.is_armed()
 }
 
-/// False while the e-stop latch holds, so the armed flag cannot come up under it.
+/// Whether the vehicle may be in the air. There is no ground detector: it stays true until a disarm.
+pub fn is_airborne() -> bool {
+    STATE.is_airborne()
+}
+
+/// The flight loop, with each target before the throttle it leads to is written.
+pub fn note_throttle(throttle: u16) {
+    if leaves_ground(throttle) {
+        STATE.take_off();
+    }
+}
+
+/// The companion's target flies the vehicle, not the sticks.
+pub fn server_driven() -> bool {
+    matches!(flight_mode(), FlightMode::Auto | FlightMode::PosHold)
+}
+
+/// False while the arm gate refuses, so the armed flag cannot come up under a latch.
 pub fn flight_arm() -> bool {
-    if estop_latched() {
-        azos_records::kwarn!("[FLIGHT] ARM refused — e-stop latch holds");
+    if arm_refused() {
         return false;
     }
-    if flight_mode() != FlightMode::Disarmed {
-        ARMED.store(true, Ordering::Release);
+    // Never refuse in the air: the refusal disarms.
+    let throttle_us = match azos_robot_drivers::rc::rc_read() {
+        Some((channels, failsafe)) => RcInput { channels, rssi: 0, failsafe }.channel_unsigned(RC_CH_THROTTLE),
+        None => u16::MAX,
+    };
+    if !is_armed() && !arm_allowed(azos_robot_drivers::rc::rc_link_age_us(), throttle_us) {
+        azos_records::kwarn!("[FLIGHT] ARM refused — no receiver link, or the throttle stick is raised");
+        return false;
+    }
+    if !STATE.arm() {
         return true;
     }
-    ARMED.store(true, Ordering::Release);
     set_flight_mode(FlightMode::Stabilize);
     azos_records::kprintln!("[FLIGHT] ARMED — Stabilize mode");
     true
 }
 
 pub fn flight_disarm() {
-    ARMED.store(false, Ordering::Release);
+    STATE.disarm();
+    disarmed();
+}
+
+/// [`flight_disarm`] for whoever does not see the vehicle. `false`: it is in the air, and it flies on.
+pub fn flight_disarm_grounded() -> bool {
+    let done = STATE.disarm_grounded();
+    if done {
+        disarmed();
+    }
+    done
+}
+
+fn disarmed() {
     set_flight_mode(FlightMode::Disarmed);
     azos_records::kprintln!("[FLIGHT] DISARMED");
 }
@@ -244,214 +244,21 @@ pub fn set_flight_mode(mode: FlightMode) {
     FLIGHT_MODE.store(val, Ordering::Release);
 }
 
-/// `throttle` is 0..=1000. `roll`, `pitch`, and `yaw` are corrections in -1000..=1000. Each motor comes back in 0..=1000.
-pub fn mixer_compute(
-    frame: FrameType,
-    throttle: i32,
-    roll: i32,
-    pitch: i32,
-    yaw: i32,
-) -> MixerOutput {
-    let mut out = MixerOutput::new();
-
-    match frame {
-        FrameType::QuadX => {
-            out.count = 4;
-            // QuadX, looking down, front up: front-right CW, front-left CCW, rear-left CCW, rear-right CW.
-            let m1 = throttle - roll + pitch - yaw;
-            let m2 = throttle + roll + pitch + yaw;
-            let m3 = throttle + roll - pitch - yaw;
-            let m4 = throttle - roll - pitch + yaw;
-
-            out.motors[0] = clamp_throttle(m1);
-            out.motors[1] = clamp_throttle(m2);
-            out.motors[2] = clamp_throttle(m3);
-            out.motors[3] = clamp_throttle(m4);
-        }
-        FrameType::QuadPlus => {
-            out.count = 4;
-            // Quad+, front up: front CW, left CCW, right CCW, rear CW.
-            let m1 = throttle + pitch - yaw;
-            let m2 = throttle + roll  + yaw;
-            let m3 = throttle - roll  + yaw;
-            let m4 = throttle - pitch - yaw;
-
-            out.motors[0] = clamp_throttle(m1);
-            out.motors[1] = clamp_throttle(m2);
-            out.motors[2] = clamp_throttle(m3);
-            out.motors[3] = clamp_throttle(m4);
-        }
-        FrameType::Hex => {
-            out.count = 6;
-            // Equal 60° spacing. Off-axis arms take half the roll and half the pitch.
-            let m1 = throttle + pitch - yaw;
-            let m2 = throttle + roll / 2 + pitch / 2 + yaw;
-            let m3 = throttle + roll / 2 - pitch / 2 - yaw;
-            let m4 = throttle - pitch + yaw;
-            let m5 = throttle - roll / 2 - pitch / 2 - yaw;
-            let m6 = throttle - roll / 2 + pitch / 2 + yaw;
-
-            out.motors[0] = clamp_throttle(m1);
-            out.motors[1] = clamp_throttle(m2);
-            out.motors[2] = clamp_throttle(m3);
-            out.motors[3] = clamp_throttle(m4);
-            out.motors[4] = clamp_throttle(m5);
-            out.motors[5] = clamp_throttle(m6);
-        }
-        FrameType::Octo => {
-            out.count = 8;
-            for i in 0..8 {
-                out.motors[i] = clamp_throttle(throttle);
-            }
-            // 45° mix. The third column is the yaw sign.
-            let s45: i32 = 707; // sin(45°) × 1000
-            let corrections: [(i32, i32, i32); 8] = [
-                ( 0,     1000,  -1), // front
-                ( s45,   s45,    1), // front-left
-                ( 1000,  0,     -1), // left
-                ( s45,  -s45,    1), // rear-left
-                ( 0,    -1000,  -1), // rear
-                (-s45,  -s45,    1), // rear-right
-                (-1000,  0,     -1), // right
-                (-s45,   s45,    1), // front-right
-            ];
-            for (i, &(cr, cp, cy)) in corrections.iter().enumerate() {
-                let m = throttle + roll * cr / 1000 + pitch * cp / 1000 + yaw * cy;
-                out.motors[i] = clamp_throttle(m);
-            }
-        }
-        // Yaw belongs on a rear tilt servo, which this mix does not model. The front pair takes a half-yaw differential instead.
-        FrameType::Tri => {
-            out.count = 3;
-            // Front-right CW, front-left CCW, rear.
-            out.motors[0] = clamp_throttle(throttle - roll + pitch - yaw / 2);
-            out.motors[1] = clamp_throttle(throttle + roll + pitch + yaw / 2);
-            out.motors[2] = clamp_throttle(throttle - pitch);
-        }
-
-        // Arms at 0° (front), 120° (rear-left), 240° (rear-right). Odd indices are the CCW bottom motors. sin(120°)=866/1000, cos(120°)=-500/1000.
-        FrameType::Y6 => {
-            out.count = 6;
-            const S120: i32 = 866;
-            const C120: i32 = -500;
-            let t = throttle / 2; // shared across the coaxial pair
-            out.motors[0] = clamp_throttle(t + pitch - yaw); // front top, CW
-            out.motors[1] = clamp_throttle(t + pitch + yaw); // front bottom, CCW
-            // Rear-left, top then bottom.
-            out.motors[2] = clamp_throttle(t - roll * S120/1000 + pitch * C120/1000 - yaw);
-            out.motors[3] = clamp_throttle(t - roll * S120/1000 + pitch * C120/1000 + yaw);
-            // Rear-right, top then bottom.
-            out.motors[4] = clamp_throttle(t + roll * S120/1000 + pitch * C120/1000 - yaw);
-            out.motors[5] = clamp_throttle(t + roll * S120/1000 + pitch * C120/1000 + yaw);
-        }
-
-        // Arms at 30, 90, 150, 210, 270, 330 degrees. Columns are sin(angle), cos(angle), and the yaw sign, ×1000. CW starts at 30°.
-        FrameType::HexX => {
-            out.count = 6;
-            const ARMS: [(i32, i32, i32); 6] = [
-                ( 500,  866, -1),
-                ( 1000, 0,    1),
-                ( 500, -866, -1),
-                (-500, -866,  1),
-                (-1000, 0,   -1),
-                (-500,  866,  1),
-            ];
-            for (i, &(sr, cp, cy)) in ARMS.iter().enumerate() {
-                let m = throttle
-                    + roll  * sr / 1000
-                    + pitch * cp / 1000
-                    + yaw   * cy;
-                out.motors[i] = clamp_throttle(m);
-            }
-        }
-
-        // Each arm is a coaxial pair, top CW then bottom CCW, at 45°, 135°, 225°, and 315°.
-        FrameType::Coax => {
-            out.count = 8;
-            let s45: i32 = 707;
-            let arms: [(i32, i32); 4] = [
-                (-s45,  s45), // front-right
-                ( s45,  s45), // front-left
-                ( s45, -s45), // rear-left
-                (-s45, -s45), // rear-right
-            ];
-            for (i, &(ar, ap)) in arms.iter().enumerate() {
-                let t = throttle / 2;
-                let m_top = t + roll * ar / 1000 + pitch * ap / 1000 - yaw;
-                let m_bot = t + roll * ar / 1000 + pitch * ap / 1000 + yaw;
-                out.motors[i * 2]     = clamp_throttle(m_top);
-                out.motors[i * 2 + 1] = clamp_throttle(m_bot);
-            }
-        }
-    }
-
-    out
-}
-
-fn clamp_throttle(v: i32) -> u16 {
-    // A hard mix must not command 0 while armed. Motor-off lets an ESC desync when a prop stops in the air.
-    let floor = if is_armed() { THROTTLE_IDLE as i32 } else { 0 };
-    if v <= floor { floor as u16 }
-    else if v >= THROTTLE_MAX as i32 { THROTTLE_MAX }
-    else { v as u16 }
-}
-
-// Own file so the host tests can `#[path]` the PID without AHRS, GPS, or the drivers.
+// Own files so the host tests can `#[path]` them without AHRS, GPS, or the drivers.
+mod mixer;
 mod pid;
-pub use pid::Pid;
+mod steer;
+pub use mixer::{FrameType, MixerOutput, MAX_MOTORS, THROTTLE_IDLE, THROTTLE_MAX};
+pub use pid::{FlightPid, Pid};
+pub use steer::{steer, Ask, Held, FRAME};
 
-pub struct FlightPid {
-    /// Roll, pitch, yaw. Outer loop, around 250 Hz. Its output is a rate setpoint.
-    pub angle_pid: [Pid; 3],
-    /// Roll, pitch, yaw. Inner loop, around 1 kHz. Its output is a mixer correction.
-    pub rate_pid: [Pid; 3],
-    /// Altitude hold, around 50 Hz. Its output is a throttle offset.
-    pub alt_pid: Pid,
-}
-
-impl FlightPid {
-    /// The clamps are the units each loop speaks.
-    pub const fn new() -> Self {
-        // Output is a rate setpoint, milli-degrees per second.
-        let angle = Pid::new(4500, 500, 0, -30000, 30000);
-        // Output is a mixer correction.
-        let rate = Pid::new(1200, 300, 100, -500, 500);
-        // Output is a throttle offset.
-        let alt = Pid::new(2000, 200, 500, -300, 300);
-
-        FlightPid {
-            angle_pid: [angle, angle, angle],
-            rate_pid: [rate, rate, rate],
-            alt_pid: alt,
-        }
-    }
-
-    /// `angle_error` is centi-degrees, `gyro_rate` milli-degrees per second, `axis` 0 roll, 1 pitch, 2 yaw, `dt_us` the step. The mixer correction comes back in -500..=500.
-    pub fn update_axis(&mut self, angle_error: i32, gyro_rate: i32, axis: usize, dt_us: u32) -> i32 {
-        if axis >= 3 { return 0; }
-
-        let target_rate = self.angle_pid[axis].update(angle_error, dt_us);
-
-        // Widen before the subtract. A sentinel gyro (i32::MIN) overflows an i32 difference and aborts the flight loop.
-        let rate_error =
-            (target_rate as i64 - gyro_rate as i64).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
-        self.rate_pid[axis].update(rate_error, dt_us)
-    }
-
-    /// `alt_error` is millimetres. The throttle offset comes back in -300..=300.
-    pub fn update_alt(&mut self, alt_error: i32, dt_us: u32) -> i32 {
-        self.alt_pid.update(alt_error, dt_us)
-    }
-
-    pub fn reset(&mut self) {
-        for pid in &mut self.angle_pid { pid.reset(); }
-        for pid in &mut self.rate_pid { pid.reset(); }
-        self.alt_pid.reset();
-    }
+/// The floor of a motor command now. A hard mix must not command 0 while armed: motor-off lets an ESC desync when a prop stops in the air.
+pub fn mixer_floor() -> u16 {
+    if is_armed() { THROTTLE_IDLE } else { 0 }
 }
 
 pub mod failsafe;
-pub use failsafe::{check_failsafe, flight_failsafe, handoff_action, ticks_to_us, rc_frame_is_fresh_input, FailsafeAction};
+pub use failsafe::{check_failsafe, companion_throttle, gate_refuses, flight_failsafe, handoff_action, leaves_ground, refusal_is_failure, stick_lean, sticks_ask_disarm, stopped_under, StickDisarm, throttle_all, ticks_to_us, ATTITUDE_STALE_US, rc_frame_is_fresh_input, arm_allowed, rc_link_usable, ARM_THROTTLE_MAX_US, rc_publish_stamp, rc_publish_step, FailsafeAction, ARM_LINK_US, LAND_THROTTLE, RC_LOST_US, RTL_THROTTLE, STEER_THROTTLE};
 
 /// Stick order on a mode-2 receiver. Roll, pitch, throttle, yaw, then mode and an aux channel.
 pub const RC_CH_ROLL:     usize = 0;
@@ -461,11 +268,11 @@ pub const RC_CH_YAW:      usize = 3;
 pub const RC_CH_MODE:     usize = 4;
 pub const RC_CH_AUX1:     usize = 5;
 
-/// A half-stick of 500 µs is ±45° of roll or pitch and ±30°/s of yaw. Throttle passes through. `alt_mm` stays 0: the sticks do not command a height.
-pub fn rc_to_target(rc: &RcInput) -> FlightTarget {
+/// A half-stick of 500 µs is `lean_cdeg` of roll or pitch and 30°/s of yaw, either way. Throttle passes through. `alt_mm` stays 0: the sticks do not command a height.
+pub fn rc_to_target(rc: &RcInput, lean_cdeg: i32) -> FlightTarget {
     FlightTarget {
-        roll_cdeg:     rc.channel_signed(RC_CH_ROLL) * 9,
-        pitch_cdeg:    rc.channel_signed(RC_CH_PITCH) * 9,
+        roll_cdeg:     stick_lean(rc.channel_signed(RC_CH_ROLL), lean_cdeg),
+        pitch_cdeg:    stick_lean(rc.channel_signed(RC_CH_PITCH), lean_cdeg),
         yaw_rate_mdps: rc.channel_signed(RC_CH_YAW) * 60,
         throttle:      rc.channel_unsigned(RC_CH_THROTTLE),
         alt_mm:        0,

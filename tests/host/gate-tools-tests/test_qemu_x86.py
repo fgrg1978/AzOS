@@ -159,9 +159,9 @@ class GateReport(unittest.TestCase):
     """The gate moves a job's tags to the row it judges and prints the totals."""
 
     def functions(self):
-        text = pathlib.Path(ROOT, "tools/gate/ci/ci_check.sh.in").read_text()
+        text = pathlib.Path(ROOT, "tools/gate/ci_check.sh").read_text()
         out = []
-        for name in ("ok", "bad", "skip_row", "ci_console_drop", "ci_console_note", "ci_console_judge", "ci_time_row", "ci_console_report"):
+        for name in ("ok", "bad", "ci_fail_note", "skip_row", "ci_console_drop", "ci_console_note", "ci_console_judge", "ci_time_row", "ci_console_report"):
             m = re.search(r"^%s\(\) +\{(?:[^\n]*?\}\n|.*?^\}\n)" % name, text, re.S | re.M)
             self.assertIsNotNone(m, name)
             out.append(m.group(0))

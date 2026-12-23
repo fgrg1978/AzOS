@@ -24,28 +24,27 @@ const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow che
 
 mod ident;
 mod jail;
+mod jobs;
 mod parse;
 mod path;
-#[expect(dead_code, reason = "The shell shares its spawn-request builder with other launchers")]
 mod req;
 
 use azos_idl as idl;
 use azos_libsys as sys;
+use azos_libsys::spawn;
 use sys::call_error::FsError;
 use azos_names::{Call, NamesCall, NamesClient, Renewing};
 use azos_term::{
-    pack_bytes, unpack_chunk, unpack_event, unpack_size, Event, Kind, MsgDesc, TerminalCall, TerminalClient,
+    pack_bytes, unpack_chunk, unpack_event, Event, Kind, MsgDesc, TerminalCall, TerminalClient,
     Transport, CHUNK_BYTES, LINE_MAX, PROMPT_WORDS, WAIT_FOREVER,
 };
+use jobs::{Job, Look, NO_JOB};
 use parse::{parse, Pipeline, Redir, Vars};
 use req::{Lend, ReqBuilder};
 use sys::Role;
 
 /// Prompt text. Distinct from the kernel recovery console's `<preset>> `.
 const PROMPT: &[u8] = b"azos$ ";
-/// Environment strings kept, and the bytes those strings share.
-const ENV_MAX: usize = 16;
-const ENV_BYTES: usize = 1024;
 /// Background jobs the shell still tracks.
 const JOBS: usize = 8;
 /// Milliseconds a stop request gets before `^C` forces the job.
@@ -57,11 +56,6 @@ const POLL_MIN_MS: u32 = 1;
 const POLL_MAX_MS: u32 = 32;
 /// Poll interval at the prompt while a background job is still alive.
 const BG_POLL_MS: u32 = 100;
-/// Idle-prompt poll. This shell is a child subreaper, so it adopts orphans, and a
-/// blocked terminal call does not wake when a child exits. An orphan still around
-/// after `ORPHAN_POLLS` polls is reaped and reported on the next poll, or at the next job.
-const ORPHAN_POLL_MS: u32 = 250;
-const ORPHAN_POLLS: u32 = 40;
 /// How long to wait for the terminal server's first answer. It starts after the
 /// shell and only then claims its endpoint.
 const CONNECT_MS: u64 = 20_000;
@@ -93,7 +87,7 @@ fn out_num(v: i64) {
 }
 
 /// Text for `$?` and the job lines. A normal exit is the code. Anything else
-/// names itself (`forced operator`, `stopped supervisor`, `fault segv`,
+/// names itself (`forced operator`, `stopped supervisor`, `fault access`,
 /// `breach`, `limit pages`).
 fn fmt_status(code: i32, buf: &mut [u8; 21]) -> usize {
     use azos_abi::exit_note::{ExitNote, FaultKind};
@@ -121,10 +115,10 @@ fn fmt_status(code: i32, buf: &mut [u8; 21]) -> usize {
             put(&[if forced { b"forced " } else { b"stopped " }, why])
         }
         ExitNote::Faulted(k) => put(&[b"fault ", match k {
-            FaultKind::Segv => b"segv",
-            FaultKind::Ill => b"ill",
-            FaultKind::Trap => b"trap",
-            FaultKind::Align => b"align",
+            FaultKind::Access => b"access",
+            FaultKind::Instruction => b"instruction",
+            FaultKind::Debug => b"debug",
+            FaultKind::Alignment => b"alignment",
             FaultKind::Kernel => b"kernel",
             _ => b"other",
         }]),
@@ -185,150 +179,46 @@ impl Sink<'_> {
         match self {
             Sink::Console => out(b),
             Sink::File(f) => {
-                let _ = sys::fs::write(f, b);
+                let _ = sys::fs::append(f, b);
             }
         }
     }
 }
 
-struct Env {
-    buf: [u8; ENV_BYTES],
-    len: usize,
-    n: usize,
-}
-
-impl Env {
-    const fn new() -> Self {
-        Self { buf: [0; ENV_BYTES], len: 0, n: 0 }
-    }
-
-    fn entries(&self) -> impl Iterator<Item = &[u8]> {
-        self.buf[..self.len].split(|&b| b == 0).take(self.n)
-    }
-
-    fn get(&self, key: &[u8]) -> Option<&[u8]> {
-        self.entries().find_map(|kv| kv.strip_prefix(key).and_then(|r| r.strip_prefix(b"=")))
-    }
-
-    fn unset(&mut self, key: &[u8]) {
-        let mut copy = [0u8; ENV_BYTES];
-        let mut len = 0;
-        let mut n = 0;
-        for kv in self.buf[..self.len].split(|&b| b == 0).take(self.n) {
-            if kv.strip_prefix(key).is_some_and(|r| r.first() == Some(&b'=')) {
-                continue;
-            }
-            copy[len..len + kv.len()].copy_from_slice(kv);
-            len += kv.len() + 1;
-            n += 1;
-        }
-        self.buf = copy;
-        self.len = len;
-        self.n = n;
-    }
-
-    fn set(&mut self, key: &[u8], val: &[u8]) -> bool {
-        if key.is_empty() || key.contains(&b'=') || key.contains(&0) || val.contains(&0) {
-            return false;
-        }
-        self.unset(key);
-        let need = key.len() + 1 + val.len() + 1;
-        if self.n == ENV_MAX || self.len + need > ENV_BYTES {
-            return false;
-        }
-        let at = self.len;
-        self.buf[at..at + key.len()].copy_from_slice(key);
-        self.buf[at + key.len()] = b'=';
-        self.buf[at + key.len() + 1..at + need - 1].copy_from_slice(val);
-        self.buf[at + need - 1] = 0;
-        self.len += need;
-        self.n += 1;
-        true
-    }
-}
-
-/// Bindings `$VAR` expands: the environment, and `$?`.
+/// The previous command status.
 struct Scope<'a> {
-    env: &'a Env,
     status: &'a [u8],
 }
 
 impl Vars for Scope<'_> {
     fn get(&self, name: &[u8]) -> Option<&[u8]> {
-        if name == b"?" { Some(self.status) } else { self.env.get(name) }
+        if name == b"?" { Some(self.status) } else { None }
     }
 }
 
+/// A pipe end of a pipeline being built.
 #[derive(Clone, Copy)]
-struct Job {
-    used: bool,
-    /// Terminal id for this job: the focus it is given, and the badge on the
-    /// terminal lent to it.
-    id: u32,
-    /// Kernel name of each stage. Printed by `jobs` and by the job line.
-    tids: [u32; parse::MAX_STAGES],
-    /// Domain handle passed to stop and to wait. 0 after the stage is reaped and
-    /// the handle is closed.
-    doms: [u32; parse::MAX_STAGES],
-    done: [bool; parse::MAX_STAGES],
-    n: usize,
-    /// Exit note of the last stage, recorded once that stage is reaped.
-    status: i32,
+struct Token(sys::pipe::PipeEnd);
+
+/// Reap the stages of `job` that ended. `true` when any did.
+fn reap(job: &mut Job) -> bool {
+    use sys::call_error::WaitError;
+    job.reap(
+        |dom| match sys::CapRef::<sys::targets::Domain>::from_raw(dom).map(|d| sys::domain::wait(d, 0)) {
+            Some(Ok(note)) => Look::Ended(note.code()),
+            Some(Err(WaitError::NotHeld)) | None => Look::Lost,
+            Some(Err(_)) => Look::Running,
+        },
+        |dom| {
+            let _ = sys::caps::close(dom);
+        },
+    )
 }
 
-const NO_JOB: Job =
-    Job {
-        used: false,
-        id: 0,
-        tids: [0; parse::MAX_STAGES],
-        doms: [0; parse::MAX_STAGES],
-        done: [false; parse::MAX_STAGES],
-        n: 0,
-        status: 0,
-    };
-
-impl Job {
-    fn finished(&self) -> bool {
-        self.done[..self.n].iter().all(|&d| d)
-    }
-
-    /// Reap stages of this job that have exited. `true` when any did.
-    fn reap(&mut self) -> bool {
-        let mut any = false;
-        for i in 0..self.n {
-            if self.done[i] {
-                continue;
-            }
-            let Some(dom) = sys::CapRef::<sys::targets::Domain>::from_raw(self.doms[i]) else {
-                self.done[i] = true;
-                continue;
-            };
-            let st = match sys::domain::wait(dom, 0) {
-                Ok(note) => note.code(),
-                // NotHeld: already reaped somewhere else. Count the stage done.
-                Err(sys::call_error::WaitError::NotHeld) => 127,
-                Err(_) => continue,
-            };
-            self.done[i] = true;
-            if self.doms[i] != 0 {
-                let _ = sys::close_typed(self.doms[i]);
-                self.doms[i] = 0;
-            }
-            if i == self.n - 1 {
-                self.status = st;
-            }
-            any = true;
-        }
-        any
-    }
-
-    fn stop(&self, force: bool) {
-        for i in 0..self.n {
-            if !self.done[i] && self.doms[i] != 0 {
-                let how = if force { sys::KILL_FORCE } else { sys::KILL_REQUEST };
-                let _ = sys::domain_stop(self.doms[i], how, sys::StopReason::OPERATOR, sys::KILL_SUBTREE);
-            }
-        }
+fn stop(job: &Job, force: bool) {
+    let how = sys::domain::Stop::new(force, sys::StopReason::OPERATOR).subtree();
+    for dom in job.running() {
+        let _ = sys::domain::stop(dom, how);
     }
 }
 
@@ -336,7 +226,6 @@ struct Shell {
     /// Root `Cap<Dir>` the row granted. Redirections and `cat` open beneath it.
     /// `None` when the row granted nothing, in which case nothing opens.
     root: Option<sys::CapRef<'static, sys::targets::Dir>>,
-    env: Env,
     cwd: [u8; path::PATH_MAX],
     cwd_len: usize,
     status: i32,
@@ -354,7 +243,7 @@ struct Shell {
 
 /// Transport for the `Terminal` client: a v2 call on the `Cap<Endpoint>`
 /// `endpoint.term`.
-struct Ep(u32);
+struct Ep(azos_abi::cap::HandleWord);
 
 impl Transport for Ep {
     fn call(&self, msg: &mut MsgDesc) -> idl::Result {
@@ -366,12 +255,12 @@ impl Transport for Ep {
 struct SysCall;
 
 impl Call for SysCall {
-    fn call(&self, handle: u32, msg: &mut MsgDesc) -> isize {
+    fn call(&self, handle: azos_abi::cap::HandleWord, msg: &mut MsgDesc) -> isize {
         sys::ipc::call_word(handle, msg).map_or_else(|e| e.word(), |()| 0)
     }
 
-    fn close(&self, handle: u32) {
-        let _ = sys::close_typed(handle);
+    fn close(&self, handle: azos_abi::cap::HandleWord) {
+        let _ = sys::caps::close(handle);
     }
 }
 
@@ -379,17 +268,16 @@ impl Call for SysCall {
 /// has `imports`, stamped with the row's identity, and it is the only endpoint
 /// present at start. Ring 3 has no by-name lookup, so the pool indexes are
 /// scanned. Later endpoints come from the name server.
-fn find_names_endpoint() -> Option<u32> {
+fn find_names_endpoint() -> Option<azos_abi::cap::HandleWord> {
     (0..16u32).find_map(|i| {
-        let h = sys::cap_lookup(sys::ty::ENDPOINT.raw(), i);
-        (h > 0).then_some(h as u32)
+        sys::caps::find::<sys::targets::Endpoint>(i).ok().map(|h| h.raw())
     })
 }
 
 /// What the name server said about the terminal.
 enum Lookup {
     /// Derived, call-only right on the terminal server.
-    Lent(u32),
+    Lent(azos_abi::cap::HandleWord),
     /// The name server answered and lent nothing. The row's `imports` omit the
     /// name, or the server does not hold it. Do not retry.
     Refused,
@@ -397,7 +285,7 @@ enum Lookup {
     Unreachable,
 }
 
-fn lookup_terminal(names: u32) -> Lookup {
+fn lookup_terminal(names: azos_abi::cap::HandleWord) -> Lookup {
     let Some(name) = azos_names::pack_name(b"term") else { return Lookup::Refused };
     match NamesClient::new(Ep(names)).lookup(name) {
         Ok(l) => l.get().map_or(Lookup::Refused, |c| Lookup::Lent(c.raw())),
@@ -486,15 +374,8 @@ impl Shell {
     /// One line from the terminal. `None` at end of input (`^D` on an empty line).
     fn read_line(&mut self) -> Option<()> {
         let _ = self.term.begin_line();
-        let mut orphan_polls = ORPHAN_POLLS;
         loop {
-            let ms = if self.jobs.iter().any(|j| j.used) {
-                BG_POLL_MS
-            } else if orphan_polls > 0 {
-                ORPHAN_POLL_MS
-            } else {
-                WAIT_FOREVER
-            };
+            let ms = if self.jobs.iter().any(|j| j.used) { BG_POLL_MS } else { WAIT_FOREVER };
             let ev = self.next_event(ms);
             match ev.kind {
                 Kind::Line => {
@@ -514,7 +395,6 @@ impl Shell {
                     return None;
                 }
                 Kind::Timeout | Kind::Bytes => {
-                    orphan_polls = orphan_polls.saturating_sub(1);
                     if self.reap_background() {
                         let _ = self.term.redraw();
                     }
@@ -527,7 +407,7 @@ impl Shell {
     fn reap_background(&mut self) -> bool {
         let mut said = false;
         for (j, job) in self.jobs.iter_mut().enumerate() {
-            if job.used && job.reap() && job.finished() {
+            if job.used && reap(job) && job.finished() {
                 if !said {
                     out(b"\n");
                 }
@@ -542,22 +422,6 @@ impl Shell {
                 said = true;
             }
         }
-        // A child nobody is waiting on: a job we gave up, or an orphan this
-        // subreaper adopted. Reap it so the notice does not wake every later
-        // wait, and print a line.
-        while let Ok((t, st)) = sys::domain::reap_any(0) {
-            if !said {
-                out(b"\n");
-            }
-            out(b"[reaped] tid ");
-            out_num(t.raw() as i64);
-            out(b", status ");
-            let mut b = [0u8; 21];
-            let n = fmt_status(st.code(), &mut b);
-            out(&b[..n]);
-            out(b"\n");
-            said = true;
-        }
         said
     }
 
@@ -567,7 +431,7 @@ impl Shell {
         let mut line = [0u8; LINE_MAX];
         let ll = self.text_len;
         line[..ll].copy_from_slice(&self.text[..ll]);
-        let scope = Scope { env: &self.env, status: &status_buf[..sn] };
+        let scope = Scope { status: &status_buf[..sn] };
         let mut p = Pipeline::new();
         if let Err(e) = parse(&line[..ll], &scope, &mut p) {
             err_line(b"syntax", e.message());
@@ -595,13 +459,8 @@ impl Shell {
         let n = self.absolute(p, &mut tmp).ok_or(FsError::Invalid)?;
         abs[..n].copy_from_slice(&tmp[..n]);
         abs[n] = 0;
-        let flags = if write {
-            sys::OpenFlags::WRITE | sys::OpenFlags::CREATE | if append { sys::OpenFlags::APPEND } else { sys::OpenFlags::TRUNCATE }
-        } else {
-            sys::OpenFlags::READ
-        };
         let root = self.root.ok_or(FsError::NotFound)?;
-        sys::fs::open_at(root, sys::below_root(&abs[..n + 1]), flags)
+        sys::fs::open_at(root, sys::below_root(&abs[..n + 1]), parse::redirect_flags(write, append))
     }
 
     fn builtin_with_redirect(&mut self) -> i32 {
@@ -633,11 +492,11 @@ impl Shell {
         name[..nl].copy_from_slice(&self.arg(0)[..nl]);
         match &name[..nl] {
             b"help" => {
-                o.put(b"builtins: help echo cd pwd exit export unset env jobs wait kill history\n\
+                o.put(b"builtins: help echo cd pwd exit jobs wait kill history\n\
                         \x20         true false ls cat uptime type\n\
                         tools (TOOLBOX.ELF): args beep cat echo false host input inspect log ls ntp ps sleep spin true vm wc window yes\n\
                         basic utilities (COREUTIL.ELF): cp mv rm mkdir rmdir touch stat du df find head tail grep sort uniq tr cut tee\n\
-                        \x20         date env pwd basename dirname seq printf\n\
+                        \x20         date pwd basename dirname seq printf\n\
                         refused (no native meaning, they say what to use): chmod chown chgrp umask ln kill mkfifo\n\
                         privileged tools: power flight behavior config ota (own row each)\n\
                         other commands: /fat/<NAME>.ELF (8.3 names), run under their own row\n\
@@ -668,10 +527,6 @@ impl Shell {
                     err_line(target, b"path too long");
                     return 1;
                 };
-                if n > azos_abi::ushell::SPAWN_CWD_MAX {
-                    err_line(target, b"path too long");
-                    return 1;
-                }
                 if !is_dir(&abs[..n]) {
                     err_line(target, b"not a directory");
                     return 1;
@@ -683,41 +538,6 @@ impl Shell {
             b"exit" => {
                 let code = if argc > 1 { parse_num(self.arg(1)).unwrap_or(2) as i32 } else { exit_code_of(self.status) };
                 self.quit(code)
-            }
-            b"export" => {
-                for i in 1..argc {
-                    let mut kv = [0u8; 128];
-                    let a = self.arg(i);
-                    let n = a.len().min(kv.len());
-                    kv[..n].copy_from_slice(&a[..n]);
-                    let kv = &kv[..n];
-                    let ok = match kv.iter().position(|&b| b == b'=') {
-                        Some(eq) => self.env.set(&kv[..eq], &kv[eq + 1..]),
-                        None => self.env.get(kv).is_some() || self.env.set(kv, b""),
-                    };
-                    if !ok {
-                        err_line(kv, b"environment full or bad name");
-                        return 1;
-                    }
-                }
-                0
-            }
-            b"unset" => {
-                for i in 1..argc {
-                    let mut k = [0u8; 64];
-                    let a = self.arg(i);
-                    let n = a.len().min(k.len());
-                    k[..n].copy_from_slice(&a[..n]);
-                    self.env.unset(&k[..n]);
-                }
-                0
-            }
-            b"env" => {
-                for kv in self.env.entries() {
-                    o.put(kv);
-                    o.put(b"\n");
-                }
-                0
             }
             b"history" => {
                 // The terminal stores newest first. Collect the lines, then print oldest first.
@@ -785,12 +605,23 @@ impl Shell {
                 abs[n] = 0;
                 let mut idx = 0u32;
                 let Ok((root, dir)) = sys::fs::beneath_root(&abs[..n + 1]) else { return 1 };
-                loop {
-                    let mut nm = [0u8; sys::READDIR_NAME_BYTES];
-                    let Ok(Some(entry)) = sys::fs::readdir_at(root, dir, idx, &mut nm) else { break };
-                    let l = nm.iter().position(|&b| b == 0).unwrap_or(nm.len());
-                    o.put(&nm[..l]);
-                    if entry.is_dir {
+                let short = || {
+                    err_line(target, b"read error: the listing is not complete");
+                    1
+                };
+                let mut list = match sys::fs::list::<1024>(root, dir) {
+                    Ok(list) => Some(list),
+                    Err(_) if !is_dir(&abs[..n]) => None,
+                    Err(_) => return short(),
+                };
+                while let Some(l) = list.as_mut() {
+                    let entry = match l.next() {
+                        Ok(Some(entry)) => entry,
+                        Ok(None) => break,
+                        Err(_) => return short(),
+                    };
+                    o.put(entry.name);
+                    if entry.kind == sys::NodeKind::Dir {
                         o.put(b"/");
                     }
                     o.put(b"\n");
@@ -811,9 +642,17 @@ impl Shell {
                     pb[..al].copy_from_slice(&a[..al]);
                     match self.open_redirect(&pb[..al], false, false) {
                         Ok(f) => {
-                            let mut b = [0u8; 512];
-                            while let Ok(r @ 1..) = sys::fs::read(f.as_ref(), &mut b) {
-                                o.put(&b[..r]);
+                            let (mut at, mut b) = (0, [0u8; 512]);
+                            loop {
+                                match sys::fs::read_next(f.as_ref(), &mut at, &mut b) {
+                                    Ok(0) => break,
+                                    Ok(r) => o.put(&b[..r]),
+                                    Err(_) => {
+                                        err_line(&pb[..al], b"read error: the output is not complete");
+                                        st = 1;
+                                        break;
+                                    }
+                                }
                             }
                         }
                         Err(_) => {
@@ -860,10 +699,8 @@ impl Shell {
 
     /// Domain handle of the live stage whose TID is `tid`. The shell can stop
     /// only a process it spawned and has not reaped.
-    fn domain_of(&self, tid: u32) -> Option<u32> {
-        self.jobs.iter().filter(|j| j.used).find_map(|j| {
-            (0..j.n).find(|&i| !j.done[i] && j.tids[i] == tid).map(|i| j.doms[i]).filter(|&d| d != 0)
-        })
+    fn domain_of(&self, tid: u32) -> Option<azos_abi::cap::HandleWord> {
+        self.jobs.iter().filter(|j| j.used).find_map(|j| j.stage(tid))
     }
 
     fn kill_builtin(&mut self) -> i32 {
@@ -879,7 +716,7 @@ impl Shell {
             let a = self.arg(i);
             if let Some(j) = a.strip_prefix(b"%") {
                 match parse_num(j).filter(|&j| j >= 1 && (j as usize) <= JOBS && self.jobs[j as usize - 1].used) {
-                    Some(j) => self.jobs[j as usize - 1].stop(force),
+                    Some(j) => stop(&self.jobs[j as usize - 1], force),
                     None => {
                         err_line(a, b"no such job");
                         st = 1;
@@ -889,9 +726,8 @@ impl Shell {
             }
             match parse_num(a) {
                 Some(t) if t > 0 => {
-                    let how = if force { sys::KILL_FORCE } else { sys::KILL_REQUEST };
-                    let stopped = self.domain_of(t as u32).map(|d| sys::domain_stop(d, how, sys::StopReason::OPERATOR, sys::KILL_SUBTREE));
-                    if stopped.is_none_or(|n| n < 0) {
+                    let how = sys::domain::Stop::new(force, sys::StopReason::OPERATOR).subtree();
+                    if !self.domain_of(t as u32).is_some_and(|d| sys::domain::stop(d, how).is_ok()) {
                         err_line(a, b"no such descendant (only the shell's own children can be stopped)");
                         st = 1;
                     }
@@ -906,12 +742,8 @@ impl Shell {
     }
 
     fn resolve(&self, name: &[u8], out_path: &mut [u8; path::PATH_MAX]) -> Result<usize, path::PathError> {
-        let pv: &[u8] = self.env.get(b"PATH").unwrap_or(path::DEFAULT_PATH);
-        let mut pvb = [0u8; 128];
-        let pl = pv.len().min(pvb.len());
-        pvb[..pl].copy_from_slice(&pv[..pl]);
         let mut exists = |p: &[u8]| is_file(p);
-        path::resolve(name, self.cwd(), &pvb[..pl], &mut exists, out_path)
+        path::resolve(name, self.cwd(), path::IMAGE_DIR, &mut exists, out_path)
     }
 
     /// `dir`, resolved against the working directory, taken from the shell's
@@ -935,10 +767,8 @@ impl Shell {
     fn run_pipeline(&mut self) -> i32 {
         let n = self.line.n;
         let id = self.job_id();
-        let mut tids = [0u32; parse::MAX_STAGES];
-        let mut doms = [0u32; parse::MAX_STAGES];
-        let mut spawned = 0usize;
-        let mut prev_read: Option<u32> = None;
+        let mut job = Job::new(id);
+        let mut prev_read: Option<Token> = None;
         let mut failure = 0i32;
         for s in 0..n {
             let c = self.line.cmds[s];
@@ -951,11 +781,13 @@ impl Shell {
             }
             let mut skip = 0;
             let mut jailed: Option<sys::Cap<sys::targets::Dir>> = None;
+            let mut jail_rights = sys::CapPerms::READ;
             if words[0] == b"jail" {
                 match jail::split(&words[..nwords]) {
                     Ok(j) => match self.mint_jail(j.dir, j.rights) {
                         Ok(d) => {
                             skip = j.skip;
+                            jail_rights = j.rights;
                             jailed = Some(d);
                         }
                         Err(e) => {
@@ -997,6 +829,30 @@ impl Shell {
             }
             image[il] = 0;
 
+            // The utility's directory is a strict subtree. A write grant
+            // is requested only for the file-mutating image, or explicit -w.
+            if jailed.is_none() && self.cwd() != b"/" {
+                jail_rights = if &image[..il] == path::COREUTIL { sys::CapPerms::RW } else { sys::CapPerms::READ };
+                let mut dir = self.mint_jail(self.cwd(), jail_rights);
+                if jail_rights == sys::CapPerms::RW && matches!(dir, Err(FsError::Denied | FsError::Cap(azos_abi::cap::CapError::MissingPerms))) {
+                    jail_rights = sys::CapPerms::READ;
+                    dir = self.mint_jail(self.cwd(), jail_rights);
+                }
+                match dir {
+                    Ok(dir) => jailed = Some(dir),
+                    Err(_) => {
+                        err_line(self.cwd(), b"cannot designate command directory");
+                        failure = 1;
+                        break;
+                    }
+                }
+            }
+            if jailed.is_none() && sys::fs::startup_dir().is_some() {
+                err_line(self.cwd(), b"cannot lend the current root; designate a subdirectory");
+                failure = 1;
+                break;
+            }
+
             let mut rb = ReqBuilder::new();
             for i in skip..c.argc {
                 if !rb.arg(self.line.arg(s, i)) {
@@ -1008,26 +864,19 @@ impl Shell {
             if failure != 0 {
                 break;
             }
-            for kv in self.env.entries() {
-                let _ = rb.env(kv);
-            }
-            // A jailed command starts at `/`. The shell's directory is not a name
-            // inside that root.
-            rb.cwd(if jailed.is_some() { b"/" } else { self.cwd() });
             if let Some(d) = &jailed {
-                rb.role(Role::Dir, Lend::Handle(d.raw()));
+                rb.role(Role::Dir, Lend::Directory(d.raw(), jail_rights));
             }
-
-            let mut opened: [Option<u32>; 3] = [None; 3];
+            let mut opened: [Option<azos_abi::cap::HandleWord>; 3] = [None; 3];
             // Pipe ends this stage shares. They are not moved. The kernel counts
             // them for the child at spawn; we keep ours and close them once the
             // child is running.
             // `stdout_h` is what `Out` names, so `2>&1` can reuse it.
-            let mut shared_in: Option<u32> = None;
-            let mut shared_out: Option<u32> = None;
-            let mut stdout_h: Option<u32> = None;
+            let mut shared_in: Option<Token> = None;
+            let mut shared_out: Option<Token> = None;
+            let mut stdout_h: Option<azos_abi::cap::HandleWord> = None;
             if let Some(r) = prev_read.take() {
-                match sys::pipe::region_of(r) {
+                match sys::pipe::region_of(r.0) {
                     Ok((cap, _)) => {
                         rb.role(Role::In, Lend::Handle(cap));
                         shared_in = Some(r);
@@ -1035,7 +884,7 @@ impl Shell {
                     Err(_) => {
                         err_line(b"pipe", b"cannot share the pipe with the next stage");
                         failure = 1;
-                        let _ = sys::pipe::close(r);
+                        let _ = sys::pipe::close(r.0);
                         break;
                     }
                 }
@@ -1058,20 +907,20 @@ impl Shell {
             let mut next_read = None;
             if s + 1 < n {
                 let ends = match sys::pipe::create() {
-                    Ok(e) => e,
+                    Ok(e) => e.map(Token),
                     Err(_) => {
                         err_line(b"pipe", b"no pipe available");
                         failure = 1;
                         if let Some(h) = opened[0] {
-                            let _ = sys::close_typed(h);
+                            let _ = sys::caps::close(h);
                         }
                         if let Some(r) = shared_in {
-                            let _ = sys::pipe::close(r);
+                            let _ = sys::pipe::close(r.0);
                         }
                         break;
                     }
                 };
-                match sys::pipe::region_of(ends[1]) {
+                match sys::pipe::region_of(ends[1].0) {
                     Ok((cap, _)) => {
                         rb.role(Role::Out, Lend::Handle(cap));
                         stdout_h = Some(cap);
@@ -1080,13 +929,13 @@ impl Shell {
                     Err(_) => {
                         err_line(b"pipe", b"cannot share the pipe with the stage");
                         failure = 1;
-                        let _ = sys::pipe::close(ends[0]);
-                        let _ = sys::pipe::close(ends[1]);
+                        let _ = sys::pipe::close(ends[0].0);
+                        let _ = sys::pipe::close(ends[1].0);
                         if let Some(h) = opened[0] {
-                            let _ = sys::close_typed(h);
+                            let _ = sys::caps::close(h);
                         }
                         if let Some(r) = shared_in {
-                            let _ = sys::pipe::close(r);
+                            let _ = sys::pipe::close(r.0);
                         }
                         break;
                     }
@@ -1106,10 +955,10 @@ impl Shell {
                         err_line(w, b"cannot open for writing");
                         failure = 1;
                         if let Some(h) = opened[0] {
-                            let _ = sys::close_typed(h);
+                            let _ = sys::caps::close(h);
                         }
                         if let Some(r) = shared_in {
-                            let _ = sys::pipe::close(r);
+                            let _ = sys::pipe::close(r.0);
                         }
                         break;
                     }
@@ -1147,7 +996,7 @@ impl Shell {
             // Foreground, first stage, no `<`: it reads the terminal. The console
             // stays lent until the stage exits, and the kernel only does that
             // lend for a Linux image.
-            let console_in = !self.line.background && spawned == 0 && c.stdin.is_none();
+            let console_in = !self.line.background && job.n == 0 && c.stdin.is_none();
             // A native stage is offered its own terminal as `In`: a call right
             // badged with the job. The kernel moves that right only into a row
             // that receives `term`. Any other row starts with no `In`, and our
@@ -1160,13 +1009,16 @@ impl Shell {
                     let _ = self.term.set_foreground(id);
                 }
             }
-            let mut r = rb.finish(
+            let mut storage = [0; req::REQUEST_CAPACITY];
+            let r = rb.finish(
                 sys::SPAWN_F_DIE_WITH_PARENT | sys::SPAWN_F_DOMAIN_CAP | if console_in { sys::SPAWN_F_CONSOLE_IN } else { 0 },
+                &mut storage,
             );
-            let tid = match sys::domain::launch_for(&image[..il]) {
-                Ok(launch) => sys::spawn_ex(launch, &image[..il + 1], Some(&mut r)),
-                Err(e) => e.word(),
+            let started = match r {
+                Some(req) => sys::domain::launch_for(&image[..il]).and_then(|launch| sys::domain::spawn(launch, &image[..il + 1], Some(req))),
+                None => Err(sys::call_error::SpawnError::Invalid),
             };
+            let tid = started.as_ref().map_or_else(|e| e.word(), |child| child.id as isize);
             // On success the directory belongs to the child. Our handle is stale,
             // and dropping it would close a stale word. A refused spawn leaves
             // the directory ours, so the drop closes it.
@@ -1184,38 +1036,30 @@ impl Shell {
                 // Nothing moved. The files and pipe ends are still ours. A refused
                 // spawn counted no pipe ends for the child.
                 for h in opened.iter().flatten() {
-                    let _ = sys::close_typed(*h);
+                    let _ = sys::caps::close(*h);
                 }
                 for t in [shared_in, shared_out].into_iter().flatten() {
-                    let _ = sys::pipe::close(t);
+                    let _ = sys::pipe::close(t.0);
                 }
                 if let Some(nr) = next_read {
-                    let _ = sys::pipe::close(nr);
+                    let _ = sys::pipe::close(nr.0);
                 }
                 break;
             }
             // The child has its ends. Close ours. A write end left here would
             // hold the next stage's input open.
             for t in [shared_in, shared_out].into_iter().flatten() {
-                let _ = sys::pipe::close(t);
+                let _ = sys::pipe::close(t.0);
             }
-            tids[spawned] = tid as u32;
-            doms[spawned] = r.domain_cap;
-            spawned += 1;
+            job.started(tid as u32, started.ok().and_then(|child| child.task).map_or(0, sys::Cap::into_raw));
             prev_read = next_read;
         }
         if let Some(r) = prev_read {
-            let _ = sys::pipe::close(r);
+            let _ = sys::pipe::close(r.0);
         }
-        let mut job = NO_JOB;
-        job.used = true;
-        job.id = id;
-        job.n = spawned;
-        job.tids = tids;
-        job.doms = doms;
         if failure != 0 {
             // Stop the stages that did start. The ones after them are not coming.
-            job.stop(true);
+            stop(&job, true);
             let _ = self.wait_job_inline(&mut job);
             return failure;
         }
@@ -1226,9 +1070,9 @@ impl Shell {
                     out(b"[");
                     out_num(j as i64 + 1);
                     out(b"]");
-                    for i in 0..spawned {
+                    for tid in &job.tids[..job.n] {
                         out(b" ");
-                        out_num(tids[i] as i64);
+                        out_num(*tid as i64);
                     }
                     out(b"\n");
                     0
@@ -1259,7 +1103,7 @@ impl Shell {
         let mut poll = POLL_MIN_MS;
         let _ = self.term.set_foreground(job.id);
         loop {
-            job.reap();
+            reap(job);
             if job.finished() {
                 break;
             }
@@ -1267,10 +1111,10 @@ impl Shell {
             match ev.kind {
                 Kind::Interrupt => {
                     if asked_at.is_none() {
-                        job.stop(false);
+                        stop(job, false);
                         asked_at = Some(sys::vdso_uptime_ms());
                     } else if !forced {
-                        job.stop(true);
+                        stop(job, true);
                         forced = true;
                     }
                     poll = POLL_MIN_MS;
@@ -1279,7 +1123,7 @@ impl Shell {
             }
             if let Some(t) = asked_at {
                 if !forced && sys::vdso_uptime_ms().saturating_sub(t) >= GRACE_MS {
-                    job.stop(true);
+                    stop(job, true);
                     forced = true;
                 }
             }
@@ -1290,21 +1134,11 @@ impl Shell {
 }
 
 fn spawn_error(name: &[u8], rc: isize) {
-    let why: &[u8] = match rc {
-        r if r == -(sys::Status::Denied as isize) => b"not permitted (no profile, no topology row, or no launch grant for this image)",
-        r if r == -(sys::Status::CapKind as isize) => b"a redirection named the wrong kind of handle",
-        r if r == -(sys::Status::CapPerms as isize) => b"a redirection asked for rights the shell does not hold",
-        r if r == -(sys::Status::CapStale as isize) => b"a redirection's handle is stale",
-        r if r == -(sys::Status::TableFull as isize) => b"too many handles for the child",
-        r if r == -(sys::Status::Invalid as isize) => b"bad request",
-        r if r == -(sys::Status::NoMemory as isize) => b"no room for the arguments",
-        _ => b"could not start",
-    };
-    err_line(name, why);
+    err_line(name, req::failure_reason(rc));
 }
 
 const BUILTINS: &[&[u8]] = &[
-    b"help", b"echo", b"cd", b"pwd", b"exit", b"export", b"unset", b"env", b"jobs", b"wait", b"kill",
+    b"help", b"echo", b"cd", b"pwd", b"exit", b"jobs", b"wait", b"kill",
     b"history", b"true", b"false", b"ls", b"cat", b"uptime", b"type",
 ];
 
@@ -1344,7 +1178,6 @@ fn is_file(p: &[u8]) -> bool {
 
 static SHELL: sys::Lock<Shell> = sys::Lock::new(Shell {
     root: None,
-    env: Env::new(),
     cwd: [0; path::PATH_MAX],
     cwd_len: 0,
     status: 0,
@@ -1367,15 +1200,7 @@ fn main() -> ! {
     let start = here.map_or(&b"/"[..], |h| h.at);
     sh.cwd[..start.len()].copy_from_slice(start);
     sh.cwd_len = start.len();
-    let _ = sh.env.set(b"PATH", path::DEFAULT_PATH);
-    // Console login stores the user's name on the session. A system shell has none.
-    let user = sys::config(b"USER");
-    if let Some(u) = user {
-        let _ = sh.env.set(b"USER", u);
-    }
-    // Child subreaper (`DOMAIN_SUBREAPER`). A process a job leaves behind is
-    // adopted here and reaped in `reap_background`, so it still has a parent.
-    let _ = sys::domain::subreaper(sys::domain::Subreaper::Set);
+    let user = sys::arg(1);
 
     // `term` is an endpoint the name server lends, and the server behind it.
     // The name server is supposed to be up first. Ask again until it answers;
@@ -1402,7 +1227,7 @@ fn main() -> ! {
     let Some(term_name) = azos_names::pack_name(b"term") else { sys::exit(1) };
     sh.term = TerminalClient::new(Renewing::new(SysCall, names, term_name, ep));
     let t0 = sys::vdso_uptime_ms();
-    let size = loop {
+    let _size = loop {
         match sh.term.size() {
             Ok(v) => break v,
             Err(_) if sys::vdso_uptime_ms().saturating_sub(t0) < CONNECT_MS => sys::sleep(10),
@@ -1412,12 +1237,6 @@ fn main() -> ! {
             }
         }
     };
-    let (cols, rows) = unpack_size(size);
-    let mut nb = [0u8; 21];
-    let n = fmt_num(cols as i64, &mut nb);
-    let _ = sh.env.set(b"COLUMNS", &nb[..n]);
-    let n = fmt_num(rows as i64, &mut nb);
-    let _ = sh.env.set(b"LINES", &nb[..n]);
     // The terminal outlives a shell that died. Set it back to cooked, echoing,
     // with this shell in focus.
     let _ = sh.term.set_mode(false);

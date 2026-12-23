@@ -54,6 +54,12 @@ switch-fp-words-canary = []
 # `cargo build -p azos_kernel --features its-skip-mapti` to reach it —
 # not added here, see A2-ci_check.diff.
 its-skip-mapti = []
+its-baser-no-readback-canary = []
+its-devid-skip-canary = []
+its-free-before-sync-canary = []
+its-stalled-skip-canary = []
+its-lpi-pending-skip-canary = []
+its-lpi-disable-skip-canary = []
 # Host-test canary: the WFxT, TLBIRANGE and PMUVer ID-field tests use the
 # `>= 1` rule that is wrong for them (`features.rs`); their test must go red.
 a64-id-canary = []
@@ -94,6 +100,8 @@ canary-cntvoff-per-vcpu = []
 # a second entrant of a VM takes an epoch of its own. Never enabled in a build.
 s2-overlap-overwrite-canary = []
 vmclock-epoch-canary = []
+# An SVE instruction in a guest ends its vCPU instead of being undefined there.
+canary-guest-sve-fatal = []
 # An asserted guest timer leaves the physical PPI enabled for the run.
 canary-ppi-not-silenced = []
 # Gate canary for the TLB shootdown: non-broadcast TLBI (see api_impl.rs).

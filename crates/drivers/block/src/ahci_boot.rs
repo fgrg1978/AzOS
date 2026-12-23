@@ -4,7 +4,7 @@
 //! No MSI, or no route, leaves the driver polled. [`wire_ahci_irq`] runs once the scheduler exists, so a waiter sleeps until the MSI.
 
 use azos_records::kprintln;
-use azos_drv_virtio::virtio::pci::msix_selftest::{map_bars, MsiRoute};
+use azos_drv_virtio::virtio::pci::msix_selftest::{map_bars, settle, Lease, MsiRoute};
 
 /// The AHCI base address register (ABAR): BAR 5 of the function.
 const ABAR: usize = 5;
@@ -33,6 +33,7 @@ where
         kprintln!("[AHCI] controller {} not used: BAR {} is not a memory BAR", f.bdf, ABAR);
         return false;
     }
+    let mut route = Lease::new(route, R::release_quiesced).disarmed_by(crate::ahci::disarm);
     // One MSI, programmed before the HBA's interrupts are enabled (the driver enables them last).
     let token = f.msi.and_then(|msi| {
         if !route.prepare(1) {
@@ -46,14 +47,19 @@ where
         (azos_pci::program_msi(cfg, f.bdf, &msi, addr, data) && azos_pci::msi_is_enabled(cfg, f.bdf, &msi))
             .then(|| route.isr_token(0))
     });
+    if token.is_some() {
+        route.running();
+    }
     // SAFETY: `abar` is BAR 5 of the function, mapped by `map_bars` above for the life of the kernel; the HBA's register file is inside the BAR.
-    match unsafe { crate::ahci::attach(abar, dma_mask, Some(f.bdf.requester_id()), token) } {
+    let up = match unsafe { crate::ahci::attach(abar, dma_mask, Some(f.bdf.requester_id()), token) } {
         Ok(()) => true,
         Err(e) => {
             kprintln!("[AHCI] controller {} not used: {:?}", f.bdf, e);
             false
         }
-    }
+    };
+    settle(&mut route, cfg, f, up);
+    up
 }
 
 /// Let the AHCI driver's waiters sleep. A no-op without a controller.

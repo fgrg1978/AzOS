@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! On aarch64 a bare `ldr`/`str`: a writeback or pair access traps with ISV=0 and HVF aborts the VM. No `nomem` or `readonly`: the access has device effects and must stay where it is written.
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 macro_rules! accessors {
     ($($t:ty, $read:ident, $write:ident, $ldr:literal, $str:literal;)*) => {$(
         /// One read of the register at `addr`.
@@ -46,6 +48,9 @@ macro_rules! accessors {
             unsafe {
                 core::ptr::write_volatile(addr as *mut $t, v)
             }
+            // After the write: an interrupt in between that releases a lock would consume a mark set earlier.
+            #[cfg(all(target_arch = "riscv64", target_os = "none"))]
+            UNORDERED.note(this_cpu());
         }
     )*};
 }
@@ -59,16 +64,69 @@ accessors! {
 
 #[inline(always)]
 pub fn wmb() {
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: a barrier; it touches no memory or register the caller sees.
-    unsafe {
-        core::arch::asm!("dmb oshst", options(nostack, preserves_flags));
+    azos_common::order_insn!("fence w, o", "dmb oshst", core::sync::atomic::compiler_fence(Ordering::SeqCst));
+}
+
+/// CPUs that wrote a device register and have not ordered it before a lock release.
+/// RVWMO keeps device I/O out of `fence rw,w`: without this, the next holder's register write can reach the device first (Linux `mmiowb`).
+pub struct DeviceWrites([Mark; azos_percpu::NR_CPUS]);
+
+#[repr(align(64))]
+struct Mark(AtomicBool);
+
+impl DeviceWrites {
+    pub const fn new() -> Self {
+        DeviceWrites([const { Mark(AtomicBool::new(false)) }; azos_percpu::NR_CPUS])
     }
-    #[cfg(target_arch = "riscv64")]
-    // SAFETY: a barrier; it touches no memory or register the caller sees.
-    unsafe {
-        core::arch::asm!("fence w, o", options(nostack, preserves_flags));
+
+    /// `cpu` is out of range only in a ring-3 build of this crate, where the register it comes from is the thread pointer.
+    #[inline(always)]
+    pub fn note(&self, cpu: usize) {
+        if let Some(m) = self.0.get(cpu) {
+            m.0.store(true, Ordering::Relaxed);
+        }
     }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+
+    /// Before the store that frees a lock: `fence` runs if `cpu` has an unordered device write.
+    /// `pinned`: the caller cannot leave `cpu`. Otherwise the mark stays, or a caller that moved would clear another task's.
+    #[inline(always)]
+    pub fn release(&self, cpu: usize, pinned: bool, fence: impl FnOnce()) {
+        let Some(m) = self.0.get(cpu) else { return fence() };
+        if m.0.load(Ordering::Relaxed) {
+            // Cleared first: a write by an interrupt after the fence keeps its mark.
+            if pinned {
+                m.0.store(false, Ordering::Relaxed);
+            }
+            fence();
+        }
+    }
+}
+
+impl Default for DeviceWrites {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(all(target_arch = "riscv64", target_os = "none"))]
+static UNORDERED: DeviceWrites = DeviceWrites::new();
+
+/// `tp`: the kernel keeps the logical CPU id there.
+#[cfg(all(target_arch = "riscv64", target_os = "none"))]
+#[inline(always)]
+fn this_cpu() -> usize {
+    let id: usize;
+    // SAFETY: reads a register.
+    unsafe { core::arch::asm!("mv {}, tp", out(reg) id, options(nomem, nostack, preserves_flags)) };
+    id
+}
+
+/// `SpinWait::order_device_writes` of riscv64.
+#[cfg(all(target_arch = "riscv64", target_os = "none"))]
+#[inline(always)]
+pub fn before_unlock(pinned: bool) {
+    // SAFETY: a barrier; it touches no memory or register the caller sees.
+    UNORDERED.release(this_cpu(), pinned, || unsafe {
+        core::arch::asm!("fence o, w", options(nostack, preserves_flags));
+    });
 }

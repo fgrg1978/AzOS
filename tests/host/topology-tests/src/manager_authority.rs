@@ -18,21 +18,96 @@ fn the_managers_row_follows_its_image() {
     assert_eq!(azos_topology::builder::COMPMGR_ROW, azos_limits::USERSPACE_COMPMGR);
 }
 
-/// The manager's budget holds what it takes at spawn (33 pages measured on
-/// x86_64) and the largest components view the kernel publishes: with the
-/// view at its cap the manager still maps its plan.
-///
-/// **Canary.** Feature `compmgr-budget-canary` puts back the fixed 32 pages
-/// that broke the boot (`cannot map the plan`): this fails.
 #[test]
 fn compmgr_budget() {
-    if !azos_topology::builder::COMPMGR_ROW {
-        return;
-    }
+    if !azos_topology::builder::COMPMGR_ROW { return; }
     let topo = azos_topology::default_minimal();
-    let row = topo.find_task(&azos_topology::MaybeStr::from_bytes(TASK_COMPMGR_IMAGE)).expect("COMPMGR.ELF row");
-    let view = azos_topology::memory::units_for(azos_topology::builder::INSPECT_VIEW_PAGES_MAX as u64, 1u64 << azos_limits::PAGE_SHIFT);
-    assert!(u64::from(row.mem_pages) >= 33 + view, "{} pages: the 33 of its image and {} of the largest view", row.mem_pages, view);
+    let row = topo.find_task(&azos_topology::MaybeStr::from_bytes(TASK_COMPMGR_IMAGE)).unwrap();
+    let frames = azos_topology::memory::frames_for(row.mem_pages.into(), 1 << azos_limits::PAGE_SHIFT);
+    assert!(frames > azos_topology::builder::INSPECT_VIEW_PAGES_MAX as u64);
+    assert!(frames <= (azos_limits::COMPMGR_SPAWN_FRAMES + azos_topology::builder::INSPECT_VIEW_PAGES_MAX) as u64);
+}
+
+/// What the loader maps for an image of these segments and a stack: its data frames, the root table and, per
+/// further level, the distinct tables over every mapped page.
+fn mapped_frames(segments: &[(u64, u64)], stack: (u64, u64), shift: u32, levels: u32) -> u64 {
+    use std::collections::BTreeSet;
+    let pages: BTreeSet<u64> = segments
+        .iter()
+        .chain([&stack])
+        .flat_map(|&(lo, hi)| (lo >> shift)..=((hi - 1) >> shift))
+        .collect();
+    let mut frames = pages.len() as u64 + 1;
+    for level in 1..levels {
+        let span = shift + level * (shift - 3) - shift;
+        frames += pages.iter().map(|p| p >> span).collect::<BTreeSet<_>>().len() as u64;
+    }
+    frames
+}
+
+#[test]
+fn compmgr_bound_covers_mapped() {
+    use azos_topology::memory::image_frames;
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = |n: u64| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed % n };
+    for (shift, levels, top) in [(12u32, 3u32, 0x8000_0000u64), (12, 4, 0x8000_0000), (12, 5, 0x8000_0000), (14, 3, 0x4000_0000), (16, 3, 0x4000_0000)] {
+        let page = 1u64 << shift;
+        for _ in 0..300 {
+            let mut at = 0x20_0000 + next(64) * page;
+            let mut segments = Vec::new();
+            for _ in 0..1 + next(4) {
+                let len = 1 + next(48 * 1024);
+                segments.push((at, at + len));
+                at += len + next(3 << 20);
+            }
+            let stack_frames = 1 + next(8.min(azos_limits::USER_STACK_MAX_BYTES as u64 / page));
+            let stack = (top - stack_frames * page, top);
+            let layout = (segments[0].0, segments[segments.len() - 1].1, stack_frames * page);
+            let bound = image_frames(layout, top, shift, levels).unwrap();
+            let exact = mapped_frames(&segments, stack, shift, levels);
+            assert!(bound >= exact + u64::from(levels - 1), "{shift}/{levels} {segments:x?}: bound {bound}, mapped {exact}");
+        }
+    }
+}
+
+/// **An image moved by `USER_ASLR` maps one more table than at its linked address, at most, and the bound still covers it.**
+/// The bound counts the vDSO path apart from the image and the stack, which share upper tables in fact, so it keeps
+/// a frame the straddle takes.
+///
+/// **Mutation.** Count the image path once for both (drop the vDSO share of the bound): the second assertion fails.
+#[test]
+fn moved_image_costs_one_table() {
+    use azos_topology::memory::image_frames;
+    for (shift, levels, top) in [(12u32, 3u32, 0x8000_0000u64), (12, 4, 0x8000_0000), (12, 5, 0x8000_0000), (14, 3, 0x4000_0000), (16, 3, 0x4000_0000)] {
+        let page = 1u64 << shift;
+        let (lo, hi, low_max) = (0x20_0000u64, 0x28_0000u64, 0x0200_0000u64);
+        let stack = (top - 2 * page, top);
+        let bound = image_frames((lo, hi, 2 * page), top, shift, levels).unwrap();
+        let linked = mapped_frames(&[(lo, hi)], stack, shift, levels);
+        let mut delta = 0;
+        while hi + delta <= low_max {
+            let moved = mapped_frames(&[(lo + delta, hi + delta)], stack, shift, levels);
+            assert!(moved <= linked + 1, "{shift}/{levels} +{delta:#x}: {moved} against {linked}");
+            assert!(bound > moved, "{shift}/{levels} +{delta:#x}: bound {bound}, mapped {moved}");
+            delta += 7 * page;
+        }
+    }
+}
+
+#[test]
+fn compmgr_image_size_boundary() {
+    use azos_topology::memory::image_fits;
+    for (shift, levels) in [(12, 3), (12, 5), (14, 3), (16, 3)] {
+        let page = 1 << shift;
+        let lo = 0x20_0000;
+        let end = lo + 4 * page;
+        let fits = |hi, budget| image_fits((lo, hi, page), 0x8000_0000, shift, levels, budget);
+        // Four image frames, one stack frame, root, and independent image, stack and vDSO paths.
+        let budget = 6 + 3 * u64::from(levels - 1);
+        assert!(fits(end, budget));
+        assert!(!fits(end + 1, budget));
+        assert!(!fits(end, budget - 1));
+    }
 }
 
 fn manager_launches(topo: &azos_topology::Topology<'_>) -> Vec<String> {
@@ -156,4 +231,104 @@ fn the_launch_names_fit_the_kernels_table() {
         }
     }
     assert!(names.len() <= max, "{} launch names ({names:?}) for a table of {max}", names.len());
+}
+
+fn image_row(end: u64, ceiling: u64) -> Option<u32> {
+    azos_topology::memory::image_budget(Some(((0, end, 4096), 4096)), 0x8000_0000, 12, 3, 0, 3, ceiling)
+}
+
+#[test]
+fn image_and_work_fit_exactly() {
+    // Two load pages, stack, root, three independent two-table paths, three working pages.
+    assert_eq!(image_row(8192, 13), Some(13));
+    assert_eq!(image_row(12288, 14), Some(14));
+}
+
+#[test]
+fn one_more_page_exceeds_row() {
+    assert_eq!(image_row(8193, 13), None);
+}
+
+#[test]
+fn missing_image_cannot_spend_working() {
+    assert_eq!(azos_topology::memory::image_budget(None, 0x8000_0000, 12, 3, 0, 64, 64), None);
+}
+
+#[test]
+fn not_a_type_check() {
+    assert!(!azos_topology::builder::TYPE_CHECK, "this build is a type check (AZOS_TYPECHECK or a table without layouts): its budgets are stand-ins");
+}
+
+#[test]
+fn stand_in_only_when_missing() {
+    use azos_topology::builder::image_or_stand_in;
+    let built = Some(((0x1000, 0x5000, 0), 0x3000));
+    assert_eq!(image_or_stand_in(built, true), built);
+    assert_eq!(image_or_stand_in(built, false), built);
+    assert_eq!(image_or_stand_in(None, false), None);
+    assert!(image_or_stand_in(None, true).is_some());
+}
+
+#[test]
+fn stand_in_keeps_built_row() {
+    use azos_topology::builder::image_or_stand_in;
+    let fits = |end, ceiling| azos_topology::memory::image_budget(image_or_stand_in(Some(((0, end, 4096), 4096)), true), 0x8000_0000, 12, 3, 0, 3, ceiling);
+    assert_eq!(fits(8192, 13), Some(13));
+    assert_eq!(fits(8193, 13), None);
+    assert!(azos_topology::memory::image_budget(image_or_stand_in(None, true), 0x8000_0000, 12, 3, 0, 3, 4096).is_some());
+}
+
+#[test]
+fn staged_file_running_image_have() {
+    let layout = Some(((0, 4096, 4096), 14 * 4096));
+    let pages = |limit| azos_topology::memory::image_budget(layout, 0x8000_0000, 12, 3, 0, 3, limit);
+    assert_eq!(pages(14), Some(14));
+    assert_eq!(pages(13), None);
+}
+
+#[test]
+fn program_ceiling_refuses_by_name() {
+    use azos_topology::memory::program_ceiling;
+    assert_eq!(program_ceiling(4096, 0), 4096, "0 is installed RAM");
+    assert_eq!(program_ceiling(4096, 13), 13, "a set ceiling below RAM is the bound");
+    assert_eq!(program_ceiling(12, 13), 12, "a ceiling never grants more than RAM");
+    assert_eq!(image_row(8192, program_ceiling(4096, 12)), None, "a row past the ceiling was built");
+    let code: String = include_str!("../../../../crates/core/topology/src/builder/image_budgets.rs")
+        .lines().filter(|l| !l.trim_start().starts_with("//")).flat_map(str::chars).filter(|c| !c.is_whitespace()).collect();
+    assert!(code.contains("letmax=crate::memory::program_ceiling(azos_limits::RAM_SIZEasu64*256,azos_limits::PROGRAM_MEM_PAGES_MAXasu64);"),
+            "the program rows do not read PROGRAM_MEM_PAGES_MAX");
+    assert_eq!(code.matches(",max,)").count() + code.matches(",max)").count(), 1, "the ceiling is not what image_budget is given");
+}
+
+#[test]
+fn why_row_covers_shipped_image() {
+    if !azos_limits::USERSPACE_WHY || !azos_limits::ARCH_RISCV64 { return; }
+    let ((lo, hi, stack), _) = azos_topology::builder::built_layout(b"WHY.ELF").expect("WHY.ELF is not in the image table");
+    let top = if azos_limits::RISCV_DRAM_BASE == 0 { 0x8000_0000 } else { azos_limits::RISCV_DRAM_BASE as u64 };
+    let need = azos_topology::memory::image_frames((lo, hi, stack), top, 12, 3).unwrap();
+    let topo = azos_topology::default_minimal();
+    let why = topo.find_task(&azos_topology::MaybeStr::from_bytes(b"WHY.ELF")).unwrap();
+    println!("WHY.ELF: image {need} pages, row budget {} pages", why.mem_pages);
+    assert!(why.mem_pages as u64 >= need + azos_limits::WHY_WORK_BLOCKS as u64 * azos_limits::USER_ALLOC_BLOCK_KB.div_ceil(4) as u64);
+}
+
+#[test]
+fn compcli_row_covers_image() {
+    if !azos_topology::builder::COMPCLI_ROW || !azos_limits::ARCH_RISCV64 { return; }
+    // The host table holds the programs of its own configuration, which has no robot; a real image build refuses the row when COMPCLI.ELF is missing.
+    let Some((layout, _)) = azos_topology::builder::built_layout(b"COMPCLI.ELF") else {
+        println!("COMPCLI.ELF is not in this table: nothing to measure");
+        return;
+    };
+    let top = if azos_limits::RISCV_DRAM_BASE == 0 { 0x8000_0000 } else { azos_limits::RISCV_DRAM_BASE as u64 };
+    let image = azos_topology::memory::image_frames(layout, top, 12, 3).unwrap();
+    // One page and two page tables for each of the ring and receive mappings,
+    // plus two tensor mappings whenever the inference service is enabled.
+    let mut work = 6 + if azos_limits::USERSPACE_MLSRV { 6 } else { 0 };
+    if azos_limits::CAMERA_PIPELINE {
+        work += azos_limits::FRAME_BYTES.div_ceil(4096) as u64 + 2;
+    }
+    let topo = azos_topology::default_minimal();
+    let row = topo.find_task(&azos_topology::MaybeStr::from_bytes(b"COMPCLI.ELF")).unwrap();
+    assert!(row.mem_pages as u64 >= image + work);
 }

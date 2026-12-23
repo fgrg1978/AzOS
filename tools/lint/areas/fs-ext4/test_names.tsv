@@ -5,7 +5,7 @@
 # and `test_names.py --write` records the drop in the same commit.
 # file	over
 tests/host/ext4-tests/tests/fixture.rs	1
-tests/host/ext4-tests/tests/protocol.rs	13
+tests/host/ext4-tests/tests/protocol.rs	11
 tests/host/ext4-tests/tests/read.rs	4
 tests/host/ext4-tests/tests/refuse.rs	7
 tests/host/ext4-tests/tests/sparse.rs	2

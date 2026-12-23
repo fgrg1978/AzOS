@@ -10,7 +10,7 @@ const RW_D: CapPerms = CapPerms::RW.union(CapPerms::DUP);
 
 /// A MOVE entry of `h` (the sender loses it).
 fn mv(from: &Task, to: &Task, h: CapHandle) -> Result<CapHandle, CapError> {
-    let mut out = [CapHandle(0); 1];
+    let mut out = [azos_abi::cap::CAP_NULL; 1];
     cap_store::move_caps(from.tid, to.tid, &[CapXfer::new(h, false)], true, &mut out).map(|_| out[0])
 }
 
@@ -54,7 +54,7 @@ fn a_message_with_one_entry_short_of_transfer_lands_none() {
     let (a, b) = (wtask(44), wtask(45));
     let ok = root(&a, RW_T, 1);
     let short = root(&a, RW_D, 2);
-    let mut out = [CapHandle(0); 2];
+    let mut out = [azos_abi::cap::CAP_NULL; 2];
     let xs = [CapXfer::new(ok, false), CapXfer::new(short, false)];
     assert_eq!(cap_store::move_caps(a.tid, b.tid, &xs, true, &mut out), Err(CapError::MissingPerms));
     assert_eq!((cap_store::occupied(a.tid), cap_store::occupied(b.tid)), (2, 0), "nothing moved");
@@ -83,15 +83,40 @@ fn undoing_a_transfer_needs_no_transfer_on_the_attenuated_copy() {
     let (a, b) = (wtask(44), wtask(45));
     let h = root(&a, CapPerms::RW_DELEGATE, 6);
     let x = CapXfer { rights: Some(CapPerms::READ), ..CapXfer::new(h, false) };
-    let mut out = [CapHandle(0); 1];
+    let mut out = [azos_abi::cap::CAP_NULL; 1];
     assert_eq!(cap_store::move_caps(a.tid, b.tid, &[x], false, &mut out), Ok(1));
     assert!(!live(&a, h), "moved");
     let held = cap_store::with_table(b.tid, |t| t.peek_raw(out[0])).flatten().unwrap().1;
     assert_eq!(held, CapPerms::READ, "the copy cannot be moved on by a task");
     assert_eq!(mv(&b, &a, out[0]), Err(CapError::MissingPerms));
-    assert_eq!(cap_store::undo_move_caps(a.tid, b.tid, &[x], &out), 0, "none lost");
+    assert_eq!(cap_store::undo_move_caps(a.tid, b.tid, &[x], &out, &mut [azos_abi::cap::CAP_NULL]), 0, "none lost");
     assert_eq!(cap_store::occupied(a.tid), 1, "the sender holds it again");
     assert_eq!(cap_store::occupied(b.tid), 0);
+}
+
+/// An entry with `CAP_MODE_SAME_RIGHTS` gives the receiver exactly the held rights; an entry
+/// that names rights narrows to them, and asking for more than is held is refused whatever the
+/// width of the mask.
+///
+/// Mutation: decode the bit as "ask for `CapPerms::ALL`": the first case goes red.
+#[test]
+fn only_same_entry_keeps_rights() {
+    use azos_abi::ipc_msg::{CapDesc, CapDescError, CAP_MODE_DUP, CAP_MODE_SAME_RIGHTS};
+    let _g = wguard();
+    let (a, b) = (wtask(44), wtask(45));
+    let held = CapPerms::READ.union(CapPerms::DELEGATE);
+    let h = root(&a, held, 7);
+    let entry = |mode, rights| CapDesc { handle: 1, mode, rights, ..CapDesc::default() };
+    let xfer = |e: CapDesc| {
+        let e = e.decode().expect("a well-formed entry");
+        CapXfer { rights: e.rights, ..CapXfer::new(h, e.dup) }
+    };
+    let got = dup_x(&a, &b, xfer(entry(CAP_MODE_DUP | CAP_MODE_SAME_RIGHTS, 0))).expect("same rights");
+    assert_eq!(cap_store::with_table(b.tid, |t| t.peek_raw(got)).flatten().unwrap().1, held);
+    let got = dup_x(&a, &b, xfer(entry(CAP_MODE_DUP, CapPerms::READ.bits() as u16))).expect("narrowed");
+    assert_eq!(cap_store::with_table(b.tid, |t| t.peek_raw(got)).flatten().unwrap().1, CapPerms::READ);
+    assert_eq!(dup_x(&a, &b, xfer(entry(CAP_MODE_DUP, CapPerms::ALL.bits() as u16))), Err(CapError::MissingPerms));
+    assert_eq!(entry(CAP_MODE_DUP, u16::MAX).decode(), Err(CapDescError::Invalid));
 }
 
 /// A move may lower rights, never raise them, and the receiver's rights are

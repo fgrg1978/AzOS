@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # arch_api: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
-# api_level 5
+# api_level 9
 aging::const HARVEST_MAX_PAGES	const HARVEST_MAX_PAGES: usize = 64
 clock_scale::const Scale::IDENTITY	const IDENTITY: Scale = Scale { mult: 1 <<32 }
 clock_scale::field Scale.mult	u64
@@ -14,7 +14,7 @@ contig::const A64_HINT	const A64_HINT: bool = azos_limits::A64_CONTIG_HINT
 contig::const MAX_RUN_PAGES	const MAX_RUN_PAGES: usize = 128
 contig::fn is_run	fn is_run(page_size: usize, run_pages: usize, va: usize, phys: &[usize]) -> bool
 contig::fn step_pages	fn step_pages(page_size: usize, run_pages: usize, va: usize, phys: &[usize]) -> usize
-crate::const API_LEVEL	const API_LEVEL: u16 = 5
+crate::const API_LEVEL	const API_LEVEL: u16 = 9
 crate::const GUEST_FRAME_WORDS	const GUEST_FRAME_WORDS: usize = 56
 crate::const PAGE_SHIFT	const PAGE_SHIFT: usize = if cfg!(feature = "page-64k") { 16 } else if cfg!(feature = "page-16k") { 14 } else { 12 }
 crate::const PAGE_SIZE	const PAGE_SIZE: usize = 1 <<PAGE_SHIFT
@@ -144,14 +144,17 @@ crate::mod clock_scale
 crate::mod contig	
 crate::mod entropy	
 crate::mod frame	
+crate::mod intr_remap	
 crate::mod ioport	
 crate::mod isa	
 crate::mod kaslr	
 crate::mod kstack_slots	
 crate::mod lat	#[cfg(feature = "lat-trace")]
 crate::mod lazy_fp	
+crate::mod lines	
 crate::mod mmio	
 crate::mod pmu	
+crate::mod power_refused	
 crate::mod qos	
 crate::mod spin	
 crate::mod syscall_frame	
@@ -174,8 +177,10 @@ crate::trait Cpu	trait Cpu: Send + Sync
 crate::trait Cpu/fn clock_calibrated	fn clock_calibrated(&self) -> bool @req
 crate::trait Cpu/fn counter_freq	fn counter_freq(&self) -> u64 @dflt
 crate::trait Cpu/fn cpu_idle	fn cpu_idle(&self, depth: u8) -> u64 @req
+crate::trait Cpu/fn cpu_idle_on	fn cpu_idle_on(&self, depth: u8, word: &core::sync::atomic::AtomicU32, expected: u32) -> u64 @dflt
 crate::trait Cpu/fn halt	fn halt(&self) -> ! @req
 crate::trait Cpu/fn hart_id	fn hart_id(&self) -> usize @req
+crate::trait Cpu/fn idle_watches	fn idle_watches(&self, depth: u8) -> bool @dflt
 crate::trait Cpu/fn now_ticks	fn now_ticks(&self) -> u64 @req
 crate::trait Cpu/fn now_ticks_inline	fn now_ticks_inline(&self) -> u64 @dflt
 crate::trait Cpu/fn percpu_base	fn percpu_base(&self) -> usize @req
@@ -187,6 +192,7 @@ crate::trait Cpu/fn set_percpu_base	fn set_percpu_base(&self, base: usize) @req
 crate::trait Cpu/fn set_qos_tag	fn set_qos_tag(&self, _partition: u16) -> bool @dflt
 crate::trait Cpu/fn time_protect	fn time_protect(&self, _mask: u8) -> u8 @dflt
 crate::trait Cpu/fn time_protect_caps	fn time_protect_caps(&self) -> u8 @dflt
+crate::trait Cpu/fn time_protect_into	fn time_protect_into(&self, mask: u8, _domain: u32) -> u8 @dflt
 crate::trait Cpu/fn timer_freq	fn timer_freq(&self) -> u64 @req
 crate::trait Cpu/fn wait_for_interrupt	fn wait_for_interrupt(&self) @req
 crate::trait HypercallHost	trait HypercallHost
@@ -228,17 +234,23 @@ crate::trait Mmu/fn asid_bits	fn asid_bits(&self) -> u32 @dflt
 crate::trait Mmu/fn asid_bits_readable	fn asid_bits_readable(&self) -> bool @req
 crate::trait Mmu/fn block_change_needs_bbm	fn block_change_needs_bbm(&self) -> bool @req
 crate::trait Mmu/fn contig_run_pages	fn contig_run_pages(&self) -> usize @dflt
+crate::trait Mmu/fn dirty_by_fault	fn dirty_by_fault(&self) -> bool @dflt
+crate::trait Mmu/fn dirty_in_hardware	fn dirty_in_hardware(&self) -> bool @dflt
 crate::trait Mmu/fn entries_per_table	fn entries_per_table(&self) -> usize @req
 crate::trait Mmu/fn flush_tlb_all	fn flush_tlb_all(&self) @req
 crate::trait Mmu/fn flush_tlb_page	fn flush_tlb_page(&self, va: usize) @req
 crate::trait Mmu/fn harvest_accessed	fn harvest_accessed(&self, root_phys: usize, va: usize, pages: usize) -> u64 @dflt
+crate::trait Mmu/fn harvest_dirty	fn harvest_dirty(&self, root_phys: usize, va: usize, pages: usize) -> Option<u64> @dflt
 crate::trait Mmu/fn levels	fn levels(&self) -> usize @req
+crate::trait Mmu/fn mark_user_written	fn mark_user_written(&self, slot: *const core::sync::atomic::AtomicU64, level: usize) @dflt
 crate::trait Mmu/fn pte_accessed_bit	fn pte_accessed_bit(&self) -> u64 @dflt
 crate::trait Mmu/fn pte_break_cow	fn pte_break_cow(&self, word: u64) -> u64 @req
+crate::trait Mmu/fn pte_clear_dirty	fn pte_clear_dirty(&self, word: u64) -> u64 @dflt
 crate::trait Mmu/fn pte_contig_member	fn pte_contig_member(&self, word: u64, index: usize) -> u64 @dflt
 crate::trait Mmu/fn pte_empty	fn pte_empty(&self) -> u64 @req
 crate::trait Mmu/fn pte_global_bit	fn pte_global_bit(&self) -> u64 @dflt
 crate::trait Mmu/fn pte_guarded	fn pte_guarded(&self, word: u64) -> u64 @dflt
+crate::trait Mmu/fn pte_hw_dirty	fn pte_hw_dirty(&self, _word: u64) -> Option<bool> @dflt
 crate::trait Mmu/fn pte_is_contig	fn pte_is_contig(&self, word: u64) -> bool @dflt
 crate::trait Mmu/fn pte_is_cow	fn pte_is_cow(&self, word: u64) -> bool @req
 crate::trait Mmu/fn pte_is_leaf	fn pte_is_leaf(&self, word: u64, level: usize) -> bool @req
@@ -251,10 +263,13 @@ crate::trait Mmu/fn pte_make_leaf	fn pte_make_leaf(&self, pa: usize, perms: Page
 crate::trait Mmu/fn pte_make_table	fn pte_make_table(&self, pa: usize) -> u64 @req
 crate::trait Mmu/fn pte_perms	fn pte_perms(&self, word: u64) -> PagePerms @req
 crate::trait Mmu/fn pte_phys	fn pte_phys(&self, word: u64) -> usize @req
+crate::trait Mmu/fn pte_set_dirty	fn pte_set_dirty(&self, word: u64) -> u64 @dflt
 crate::trait Mmu/fn pte_share_cow	fn pte_share_cow(&self, word: u64) -> u64 @req
 crate::trait Mmu/fn resolve_accessed_fault	fn resolve_accessed_fault(&self, root_phys: usize, va: usize) -> bool @dflt
+crate::trait Mmu/fn resolve_dirty_fault	fn resolve_dirty_fault(&self, root_phys: usize, va: usize) -> bool @dflt
 crate::trait Mmu/fn root_entries	fn root_entries(&self) -> usize @dflt
-crate::trait Mmu/fn root_holders	fn root_holders(&self, root_phys: usize) -> usize @req
+crate::trait Mmu/fn root_holders	fn root_holders(&self, root_phys: usize) -> CpuMask @req
+crate::trait Mmu/fn store_marks_dirty	fn store_marks_dirty(&self) -> bool @dflt
 crate::trait Mmu/fn switch_kernel_pt	fn switch_kernel_pt(&self, root_phys: usize) @req
 crate::trait Mmu/fn switch_pt	fn switch_pt(&self, root_phys: usize, asid: u16) @req
 crate::trait Mmu/fn table_word	fn table_word(&self, pa: usize) -> *const core::sync::atomic::AtomicU64 @req
@@ -267,11 +282,14 @@ crate::trait StageTableMem/fn read	fn read(&self, pa: u64) -> u64 @req
 crate::trait StageTableMem/fn write	fn write(&mut self, pa: u64, word: u64) @req
 crate::trait Vector	trait Vector: Send + Sync
 crate::trait Vector/fn dot_f32	fn dot_f32(&self, a: &[f32], b: &[f32]) -> f32 @req
+crate::use azos_percpu::CpuMask	
 crate::use contract::VdsoSyscallEntry	
 crate::use contract::{ArchEntry, ArchPlatform, FirmwareMemory, MsiHooks, ThreadPointer, MSI_RID_NONE}	
 crate::use frame::{Frame, TrapClass}	
+crate::use intr_remap::{IntrRemap, RemapMsg, RemapRoute, RemapUnroute}	
 crate::use ioport::{IoPorts, PortGrant}	
 crate::use lazy_fp::{FpFirstUse, LazyFp, UserFp}	
+crate::use lines::WiredLines	
 crate::use pmu::{Pmu, PmuCaps}	
 crate::use spin::{CasOrder, SpinWait}	
 crate::use syscall_frame::SyscallFrame	
@@ -315,6 +333,20 @@ frame::trait Frame/fn fault_cause	fn fault_cause(&self) -> u32 @req
 frame::trait Frame/fn fault_is_fetch	fn fault_is_fetch(&self) -> bool @req
 frame::trait Frame/fn fault_is_write	fn fault_is_write(&self) -> bool @req
 frame::trait Frame/fn user_kill_status	fn user_kill_status(&self) -> Option<i32> @req
+intr_remap::field RemapMsg.address	u64
+intr_remap::field RemapMsg.data	u32
+intr_remap::field RemapMsg.index	u16
+intr_remap::macro impl_intr_remap_unsupported	
+intr_remap::struct RemapMsg	struct RemapMsg
+intr_remap::trait IntrRemap	trait IntrRemap: Send + Sync
+intr_remap::trait IntrRemap/const SUPPORTED	const SUPPORTED: bool @req
+intr_remap::trait IntrRemap/fn intr_remap_install	fn intr_remap_install(&self, route: RemapRoute, unroute: RemapUnroute) -> bool @req
+intr_remap::trait IntrRemap/fn intr_remap_on	fn intr_remap_on(&self) -> bool @req
+intr_remap::trait IntrRemap/fn intr_remap_set_on	fn intr_remap_set_on(&self) -> bool @req
+intr_remap::trait IntrRemap/fn intr_remap_sources_closed	fn intr_remap_sources_closed(&self) -> bool @req
+intr_remap::trait IntrRemap/fn intr_remap_wide_ids	fn intr_remap_wide_ids(&self) -> bool @req
+intr_remap::type RemapRoute	type RemapRoute = fn(rid: u32, vector: u8, dest: u32) -> Option<RemapMsg>
+intr_remap::type RemapUnroute	type RemapUnroute = fn(vector: u8)
 ioport::const ISA_DMA_PORTS	const ISA_DMA_PORTS: [(u16, u16); 3] = [(0x00, 0x1f), (0x80, 0x9f), (0xc0, 0xdf)]
 ioport::const PORTS	const PORTS: u32 = azos_limits::X86_IOPORT_BITMAP_PORTS as u32
 ioport::const RANGES	const RANGES: usize = azos_limits::X86_IOPORT_RANGES as usize
@@ -595,7 +627,22 @@ lazy_fp::trait UserFp/fn fp_user_disable	fn fp_user_disable(&self, frame: usize)
 lazy_fp::trait UserFp/fn fp_user_enable	fn fp_user_enable(&self, frame: usize) @req
 lazy_fp::trait UserFp/fn fp_without_task	fn fp_without_task(&self) -> bool @req
 lazy_fp::trait UserFp/type State	type State: Copy @req
+lines::trait WiredLines	trait WiredLines: Send + Sync
+lines::trait WiredLines/fn line_complete	fn line_complete(&self, cpu: u32, line: u32) @req
+lines::trait WiredLines/fn line_limit	fn line_limit(&self) -> u32 @req
+lines::trait WiredLines/fn line_loses_masked_edge	fn line_loses_masked_edge(&self, line: u32, edge: Option<bool>) -> bool @req
+lines::trait WiredLines/fn line_move	fn line_move(&self, line: u32, from: u32, to: u32) -> bool @req
+lines::trait WiredLines/fn line_raise	fn line_raise(&self, line: u32, cpu: u32) @req
+lines::trait WiredLines/fn line_release	fn line_release(&self, line: u32) @req
+lines::trait WiredLines/fn line_route	fn line_route(&self, line: u32, cpu: u32, edge: Option<bool>, old: Option<u32>) -> bool @req
+lines::trait WiredLines/fn line_set_masked	fn line_set_masked(&self, line: u32, masked: bool) @req
+mmio::fn DeviceWrites::new	const fn new() -> Self
+mmio::fn DeviceWrites::note	fn note(&self, cpu: usize)
+mmio::fn DeviceWrites::release	fn release(&self, cpu: usize, pinned: bool, fence: impl FnOnce())
+mmio::fn before_unlock	#[cfg(all(target_arch = "riscv64", target_os = "none"))] fn before_unlock(pinned: bool)
 mmio::fn wmb	fn wmb()
+mmio::impl impl Default for DeviceWrites	
+mmio::struct DeviceWrites	struct DeviceWrites @opaque
 pmu::const A64_EV_BR_MIS_PRED	const A64_EV_BR_MIS_PRED: u64 = 0x10
 pmu::const A64_EV_CPU_CYCLES	const A64_EV_CPU_CYCLES: u64 = 0x11
 pmu::const A64_EV_INST_RETIRED	const A64_EV_INST_RETIRED: u64 = 0x08
@@ -737,6 +784,8 @@ pmu::trait Pmu/fn event	fn event(&self, sel: u64) -> Option<u64> @req
 pmu::trait Pmu/fn instructions	fn instructions(&self) -> u64 @req
 pmu::trait Pmu/fn sample_ack	fn sample_ack(&self, rearm: Option<u64>) -> bool @req
 pmu::trait Pmu/fn sample_arm	fn sample_arm(&self, period: u64) -> bool @req
+power_refused::fn power_off_refused	fn power_off_refused()
+power_refused::fn set_power_off_refused	fn set_power_off_refused(f: fn())
 qos::const BW_MAX_PCT	const BW_MAX_PCT: u32 = azos_limits::QOS_BW_MAX_PCT as u32
 qos::const Controller::NONE	const NONE: Self = Self { kind: Kind::None, tag_max: 0, alloc_max: 0, cbm_width: 0 }
 qos::const MAX_CONTROLLERS	const MAX_CONTROLLERS: usize = azos_limits::QOS_CONTROLLERS_MAX as usize
@@ -823,7 +872,9 @@ spin::trait SpinWait/fn boot_site_wanted	fn boot_site_wanted(&self, key: u32) ->
 spin::trait SpinWait/fn cas32	fn cas32(&self, a: &AtomicU32, current: u32, new: u32, order: CasOrder) -> Result<u32, u32> @dflt
 spin::trait SpinWait/fn cas64	fn cas64(&self, a: &AtomicU64, current: u64, new: u64, order: CasOrder) -> Result<u64, u64> @dflt
 spin::trait SpinWait/fn cpu_relax	fn cpu_relax(&self) @dflt
+spin::trait SpinWait/fn order_device_writes	fn order_device_writes(&self, pinned: bool) @dflt
 spin::trait SpinWait/fn qlock_acquire32	fn qlock_acquire32(&self, a: &AtomicU32) @dflt
+spin::trait SpinWait/fn qlock_start32	fn qlock_start32(&self, a: &AtomicU32) -> u32 @dflt
 spin::trait SpinWait/fn swap32	fn swap32(&self, a: &AtomicU32, new: u32, order: CasOrder) -> u32 @dflt
 spin::trait SpinWait/fn swap64	fn swap64(&self, a: &AtomicU64, new: u64, order: CasOrder) -> u64 @dflt
 spin::trait SpinWait/fn tas_acquire32	fn tas_acquire32(&self, a: &AtomicU32) @dflt
@@ -832,6 +883,7 @@ spin::trait SpinWait/fn wait_hint32	fn wait_hint32(&self, a: &AtomicU32, expecte
 spin::trait SpinWait/fn wait_hint64	fn wait_hint64(&self, a: &AtomicU64, expected: u64) @dflt
 spin::trait SpinWait/fn wait_service	fn wait_service(&self) @dflt
 spin::trait SpinWait/fn wait_while32	fn wait_while32(&self, a: &AtomicU32, expected: u32) -> u32 @dflt
+spin::trait SpinWait/fn wait_while32_observed	fn wait_while32_observed(&self, a: &AtomicU32, expected: u32, spin: &mut impl FnMut()) -> u32 where Self: Sized @dflt
 spin::trait SpinWait/fn wait_while64	fn wait_while64(&self, a: &AtomicU64, expected: u64) -> u64 @dflt
 syscall_frame::trait SyscallFrame	trait SyscallFrame
 syscall_frame::trait SyscallFrame/fn pc	fn pc(&self) -> u64 @req
@@ -840,9 +892,8 @@ syscall_frame::trait SyscallFrame/fn set_syscall_return	fn set_syscall_return(&m
 syscall_frame::trait SyscallFrame/fn skip_syscall	fn skip_syscall(&mut self) @req
 syscall_frame::trait SyscallFrame/fn syscall_arg	fn syscall_arg(&self, n: usize) -> u64 @req
 syscall_frame::trait SyscallFrame/fn syscall_number	fn syscall_number(&self) -> u64 @req
-tlb_gen::const ALL_HARTS	const ALL_HARTS: HartMask = HartMask::MAX
 tlb_gen::const ASID_SCOPED	const ASID_SCOPED: bool = azos_limits::TLB_RETAIN && azos_limits::TLB_ASID_SCOPED
-tlb_gen::const HARTS	const HARTS: usize = azos_limits::NR_CPUS
+tlb_gen::const HARTS	const HARTS: usize = azos_percpu::NR_CPUS
 tlb_gen::const SPACE_MASK	const SPACE_MASK: bool = azos_limits::TLB_RETAIN && azos_limits::TLB_SPACE_MASK
 tlb_gen::const SPACE_PROBE	const SPACE_PROBE: usize = azos_limits::TLB_SPACE_PROBE as usize
 tlb_gen::const SPACE_RECORD	const SPACE_RECORD: bool = azos_limits::TLB_RETAIN
@@ -852,39 +903,42 @@ tlb_gen::const UNTRACKED	const UNTRACKED: u32 = u32::MAX
 tlb_gen::fn SpaceTable::asid_of	fn asid_of(&self, key: usize) -> u16
 tlb_gen::fn SpaceTable::assign	fn assign(&self, key: usize, asid: u16) -> bool
 tlb_gen::fn SpaceTable::generation	fn generation(&self) -> u32
-tlb_gen::fn SpaceTable::lookup	fn lookup(&self, key: usize, probe: usize) -> Option<HartMask>
+tlb_gen::fn SpaceTable::lookup	fn lookup(&self, key: usize, probe: usize) -> Option<CpuSet<W>>
+tlb_gen::fn SpaceTable::lookup_in	fn lookup_in(&self, gen: u32, key: usize, probe: usize) -> Option<CpuSet<W>>
 tlb_gen::fn SpaceTable::new	const fn new() -> Self
 tlb_gen::fn SpaceTable::note	fn note(&self, key: usize, h: usize, probe: usize) -> bool
 tlb_gen::fn SpaceTable::reset	fn reset(&self, gen: u32)
+tlb_gen::fn SpaceTable::reset_with	fn reset_with(&self, gen: u32, mut at: impl FnMut(usize))
 tlb_gen::fn Spaces::asid_of	fn asid_of(&self, key: usize) -> u16
 tlb_gen::fn Spaces::assign	fn assign(&self, key: usize, asid: u16) -> bool
 tlb_gen::fn Spaces::generation	fn generation(&self) -> u32
 tlb_gen::fn Spaces::install	fn install(&self, t: &'static SpaceTable<SPACE_SLOTS>)
-tlb_gen::fn Spaces::lookup	fn lookup(&self, key: usize, probe: usize) -> Option<HartMask>
+tlb_gen::fn Spaces::lookup	fn lookup(&self, key: usize, probe: usize) -> Option<CpuMask>
+tlb_gen::fn Spaces::lookup_in	fn lookup_in(&self, gen: u32, key: usize, probe: usize) -> Option<CpuMask>
 tlb_gen::fn Spaces::note	fn note(&self, key: usize, h: usize, probe: usize) -> bool
 tlb_gen::fn Spaces::reset	fn reset(&self, gen: u32)
 tlb_gen::fn broadcast_scope_asid	fn broadcast_scope_asid(key: usize) -> u16
 tlb_gen::fn enter	fn enter(h: usize, gen: u32) -> u32
 tlb_gen::fn enter_installed	fn enter_installed(h: usize, gen: u32) -> bool
 tlb_gen::fn harts_scopable	fn harts_scopable(hart_gen: impl Fn(usize) -> u32, gen: u32, harts: usize) -> bool
+tlb_gen::fn leave_root	fn leave_root(load: impl FnOnce(), publish: impl FnOnce())
 tlb_gen::fn mark_all_stale	fn mark_all_stale(except: usize)
-tlb_gen::fn mark_space_stale	fn mark_space_stale(root_phys: usize, me: usize, include_me: bool) -> HartMask
+tlb_gen::fn mark_space_stale	fn mark_space_stale(root_phys: usize, me: usize, include_me: bool) -> CpuMask
 tlb_gen::fn mark_stale	fn mark_stale(h: usize)
 tlb_gen::fn mark_untracked	fn mark_untracked(h: usize)
 tlb_gen::fn note_ran	fn note_ran(key: usize, h: usize) -> bool
 tlb_gen::fn self_scope	fn self_scope(asid: u16, g_before: u32, g_after: u32, mine: u32) -> u16
 tlb_gen::fn self_scope_asid	fn self_scope_asid(key: usize, h: usize) -> u16
 tlb_gen::fn set_switch_flush_word	fn set_switch_flush_word(h: usize, w: u64)
-tlb_gen::fn space_targets	fn space_targets(ran: Option<HartMask>, hart_gen: impl Fn(usize) -> u32, table_gen: u32, harts: usize, except: usize) -> HartMask
-tlb_gen::impl impl<const N: usize> Default for SpaceTable<N>	
+tlb_gen::fn space_targets	fn space_targets<const W: usize, const N: usize>(ran: Option<CpuSet<W, N>>, hart_gen: impl Fn(usize)...#eb1812b47f
+tlb_gen::impl impl<const N: usize, const W: usize> Default for SpaceTable<N, W>	
 tlb_gen::static AZOS_TLB_SWITCH_FLUSH	static AZOS_TLB_SWITCH_FLUSH: [AtomicU64; HARTS] = [const { AtomicU64::new(1) }; HARTS]
 tlb_gen::static CANARY_SPACE_MASK_DROP	static CANARY_SPACE_MASK_DROP: AtomicBool = AtomicBool::new(false)
 tlb_gen::static HART_TLB_GEN	static HART_TLB_GEN: [AtomicU32; HARTS] = [const { AtomicU32::new(STALE) }; HARTS]
-tlb_gen::static LAST_MARKED	static LAST_MARKED: [AtomicU64; HARTS] = [const { AtomicU64::new(0) }; HARTS]
+tlb_gen::static LAST_MARKED	static LAST_MARKED: [AtomicCpuMask; HARTS] = [const { AtomicCpuMask::new() }; HARTS]
 tlb_gen::static SPACES	static SPACES: Spaces = Spaces::new()
-tlb_gen::struct SpaceTable	struct SpaceTable<const N: usize> @opaque
+tlb_gen::struct SpaceTable	struct SpaceTable<const N: usize, const W: usize = MASK_WORDS> @opaque
 tlb_gen::struct Spaces	struct Spaces @opaque
-tlb_gen::type HartMask	type HartMask = u64
 ~contract::const MSI_RID_NONE	const MSI_RID_NONE: u32 = u32::MAX
 ~contract::enum ThreadPointer	enum ThreadPointer
 ~contract::enum ThreadPointer/InFrame	
@@ -990,7 +1044,11 @@ tlb_gen::type HartMask	type HartMask = u64
 ~contract::trait ArchPlatform/fn is_image_va	fn is_image_va(&self, va: usize) -> bool @req
 ~contract::trait ArchPlatform/fn kernel_root_live	fn kernel_root_live(&self) -> usize @dflt
 ~contract::trait ArchPlatform/fn kernel_task_root	fn kernel_task_root(&self, kernel_pt: usize) -> u64 @req
-~contract::trait ArchPlatform/fn leave_user_root_local	fn leave_user_root_local(&self, word: usize, _published: usize) @dflt
+~contract::trait ArchPlatform/fn leave_user_root_local	fn leave_user_root_local(&self, word: usize, published: usize) @req
+~contract::trait ArchPlatform/fn mem_tag_async_fault	fn mem_tag_async_fault(&self) -> bool @dflt
+~contract::trait ArchPlatform/fn mem_tag_load	fn mem_tag_load(&self, _p: *const u8) -> u8 @dflt
+~contract::trait ArchPlatform/fn mem_tag_set	fn mem_tag_set(&self, p: *mut u8, _len: usize, _avoid: u16) -> *mut u8 @dflt
+~contract::trait ArchPlatform/fn mem_tags_on	fn mem_tags_on(&self) -> bool @dflt
 ~contract::trait ArchPlatform/fn pt_key_present	fn pt_key_present(&self) -> bool @dflt
 ~contract::trait ArchPlatform/fn pt_lock_this_cpu	fn pt_lock_this_cpu(&self) -> bool @dflt
 ~contract::trait ArchPlatform/fn pt_locked_this_cpu	fn pt_locked_this_cpu(&self) -> bool @dflt
@@ -999,6 +1057,7 @@ tlb_gen::type HartMask	type HartMask = u64
 ~contract::trait ArchPlatform/fn pt_window_open	fn pt_window_open(&self) -> u64 @dflt
 ~contract::trait ArchPlatform/fn pt_window_shut	fn pt_window_shut(&self) -> u64 @dflt
 ~contract::trait ArchPlatform/fn publish_user_root	fn publish_user_root(&self, _word: usize) @dflt
+~contract::trait ArchPlatform/fn restart_stack	unsafe fn restart_stack(&self, top: usize, f: extern "C" fn() -> !) -> ! @req
 ~contract::trait ArchPlatform/fn syscall_resume_pc	fn syscall_resume_pc(&self, trap_pc: u64) -> u64 @req
 ~contract::trait ArchPlatform/fn tlb_join	fn tlb_join(&self, cpu: usize) @req
 ~contract::trait ArchPlatform/fn tlb_leave	fn tlb_leave(&self, cpu: usize) -> usize @req

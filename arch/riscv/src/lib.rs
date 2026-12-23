@@ -10,6 +10,7 @@ pub use azos_arch_api::{
 pub use azos_arch_api::{ArchEntry, ArchPlatform, FirmwareMemory, ThreadPointer, PAGE_SHIFT, PAGE_SIZE};
 pub use azos_arch_api::{CasOrder, SpinWait};
 pub use azos_arch_api::Pmu;
+pub use azos_arch_api::WiredLines;
 // Empty off x86_64.
 pub use azos_arch_api::ioport;
 // Sv39's base page must match the contract's.
@@ -29,6 +30,7 @@ pub mod fp;
 pub mod user_fp;
 /// PLIC, APLIC, and IMSIC.
 pub mod irq;
+mod lines;
 pub mod mmu;
 /// Zicntr and the SBI PMU (Kconfig `RV_PMU`).
 pub mod pmu;

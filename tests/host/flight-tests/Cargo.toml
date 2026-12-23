@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
-description = "Host-side tests for the RRT* planner in crates/domains/robot/flight/src/path3d.rs. Excluded from the kernel workspace. Run with: cd tests/host/flight-tests && cargo test"
+description = "Host-side tests for the RRT* planner, the failsafes, the attitude loops and the mixer of crates/domains/robot/flight. Excluded from the kernel workspace. Run with: cd tests/host/flight-tests && cargo test"
 
 # Its own workspace root, like sync-tests: without this, cargo walks up to the
 # kernel manifest and refuses to build a package listed in neither `members`
@@ -14,6 +14,7 @@ description = "Host-side tests for the RRT* planner in crates/domains/robot/flig
 [features]
 handoff-disarm-canary = []
 handoff-poshold-canary = []
+rc-restamp-canary = []
 
 [dependencies]
 # `path3d.rs` names exactly one external crate — `azos_sync::kmutex` —
@@ -21,4 +22,6 @@ handoff-poshold-canary = []
 # is compiled against the shared host shim that net-tests, mm-tests and
 # syscall-tests already use. The shim's `Mutex` models mutual exclusion and
 # not priority inheritance, which is all the planner's invariants depend on.
+# The attitude filter (crates/lib/control/ahrs/src/tilt.rs) takes its trigonometry from it.
+azos_flight_math = { path = "../../../crates/lib/control/flight-math" }
 azos_sync = { path = "../cap-tests/shims/sync", package = "cap_test_sync" }

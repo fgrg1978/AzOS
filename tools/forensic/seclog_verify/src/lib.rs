@@ -74,15 +74,35 @@ pub struct Report {
 }
 
 pub fn hex32(s: &str) -> Option<Hash> {
-    let s = s.trim();
-    if s.len() != 64 {
-        return None;
-    }
     let mut h = [0u8; 32];
-    for (i, b) in h.iter_mut().enumerate() {
-        *b = u8::from_str_radix(s.get(2 * i..2 * i + 2)?, 16).ok()?;
+    hex32_into(s, &mut h).then_some(h)
+}
+
+/// Decode 64 hex digits straight into `out`; `out` is zeroed when they do not parse.
+pub fn hex32_into(s: &str, out: &mut Hash) -> bool {
+    let s = s.trim();
+    let ok = s.len() == 64
+        && out.iter_mut().enumerate().all(|(i, b)| match s.get(2 * i..2 * i + 2).and_then(|d| u8::from_str_radix(d, 16).ok()) {
+            Some(v) => {
+                *b = v;
+                true
+            }
+            None => false,
+        });
+    if !ok {
+        azos_crypto::ct::secure_zero(out);
     }
-    Some(h)
+    ok
+}
+
+/// Decode the seed in a file's raw bytes into `out`, with no copy on the stack. The read buffer is wiped whether or not the bytes parse.
+pub fn take_seed(raw: &mut [u8], out: &mut Hash) -> bool {
+    let ok = core::str::from_utf8(raw).is_ok_and(|s| hex32_into(s, out));
+    if !ok {
+        azos_crypto::ct::secure_zero(out);
+    }
+    azos_crypto::ct::secure_zero(raw);
+    ok
 }
 
 fn hex(h: &Hash) -> String {

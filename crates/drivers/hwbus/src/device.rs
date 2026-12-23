@@ -9,6 +9,10 @@ pub const NAME_LEN: usize = 32;
 pub const COMPAT_LEN: usize = 96;
 /// I/O BARs kept of a PCI function (it has six).
 pub const IO_BARS: usize = 6;
+/// Ranges kept of a PCI function's interrupt messages: at worst each of its memory BARs.
+pub const MESSAGE_RANGES: usize = 6;
+/// Register windows kept of a device: the entries of a node's `reg`.
+pub const WINDOWS: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BusKind {
@@ -73,6 +77,10 @@ pub struct Device {
     compat_len: u8,
     /// A `compatible` string was cut or is not UTF-8, so the kept list is incomplete.
     compat_lossy: bool,
+    /// Its register windows, `(base, size)`, by `reg` entry. Size 0 is none.
+    windows: [(u64, u64); WINDOWS],
+    /// It has windows that `windows` does not hold, so nothing can be checked against all of them.
+    pub windows_cut: bool,
     /// First register window (DT `reg`, the virtio-mmio window, a published PCI BAR). 0 while unknown.
     pub base: u64,
     pub size: u64,
@@ -80,6 +88,9 @@ pub struct Device {
     pub reg2: Option<(u64, u64)>,
     /// Inclusive port range of each I/O BAR (PCI, x86). Those ports are DMA authority, same as the memory window.
     pub io_bars: [Option<(u16, u16)>; IO_BARS],
+    /// `(base, size)` of the memory that holds its interrupt messages (a PCI function's MSI-X table and pending bits), in any of
+    /// its BARs; size 0 is none. Whoever writes there picks the address and data the device interrupts with.
+    pub messages: [(u64, u64); MESSAGE_RANGES],
     /// First DT interrupt cell, or the line the transport uses. 0 when none is known.
     pub irq: u32,
     /// Inclusive top physical address DMA can reach (`dma-ranges`, or the PCI host). `u64::MAX` when nothing narrows it. Allocate at or below it.
@@ -134,10 +145,13 @@ impl Device {
             compat: [0; COMPAT_LEN],
             compat_len: 0,
             compat_lossy: false,
+            windows: [(0, 0); WINDOWS],
+            windows_cut: false,
             base: 0,
             size: 0,
             reg2: None,
             io_bars: [None; IO_BARS],
+            messages: [(0, 0); MESSAGE_RANGES],
             irq: 0,
             dma_mask: u64::MAX,
             dma_offset: 0,
@@ -172,8 +186,7 @@ impl Device {
         let mut d = Self::blank(BusKind::Dt);
         d.name = Name::new(name);
         d.set_compatible(compatible);
-        d.base = base;
-        d.size = size;
+        d = d.with_window(base, size);
         d.irq = irq;
         d
     }
@@ -195,8 +208,7 @@ impl Device {
             }
         }
         d.name = Name::new(core::str::from_utf8(&buf[..n]).unwrap_or(""));
-        d.base = base;
-        d.size = size;
+        d = d.with_window(base, size);
         d.irq = irq;
         d.virtio_id = virtio_id;
         d
@@ -205,7 +217,22 @@ impl Device {
     pub fn with_window(mut self, base: u64, size: u64) -> Self {
         self.base = base;
         self.size = size;
+        self.windows[0] = (base, size);
         self
+    }
+
+    /// Every entry of the node's `reg`, by number. `whole`: there are no more than these.
+    pub fn with_regs(mut self, regs: &[(u64, u64)], whole: bool) -> Self {
+        for (window, reg) in self.windows.iter_mut().zip(regs) {
+            *window = *reg;
+        }
+        self.windows_cut = !whole || regs.len() > WINDOWS;
+        self
+    }
+
+    /// Every register window it has.
+    pub fn windows(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.windows.iter().copied().filter(|&(_, size)| size != 0)
     }
 
     pub fn with_dma_mask(mut self, mask: u64) -> Self {
@@ -245,8 +272,43 @@ impl Device {
         self
     }
 
+    /// Record where its interrupt messages are, by CPU address.
+    pub fn with_messages(mut self, ranges: impl Iterator<Item = (u64, u64)>) -> Self {
+        for (to, range) in self.messages.iter_mut().zip(ranges) {
+            *to = range;
+        }
+        self
+    }
+
+    /// Take the first of `windows` with a whole `page` clear of its own messages, else the first of all, which the bus refuses. The
+    /// others are kept too ([`windows`](Self::windows)): no other device's window may lie over them.
+    pub fn with_clear_window(self, windows: impl Iterator<Item = (u64, u64)> + Clone, page: u64) -> Self {
+        let clear = windows.clone().find(|&(base, size)| self.clear_of_messages(base, size, page) != 0);
+        let Some(taken) = clear.or_else(|| windows.clone().next()) else { return self };
+        let mut d = self.with_window(taken.0, taken.1);
+        let mut rest = windows.filter(|&w| w != taken);
+        for (to, w) in d.windows[1..].iter_mut().zip(&mut rest) {
+            *to = w;
+        }
+        d.windows_cut = rest.next().is_some();
+        d
+    }
+
+    /// Bytes from `base` that a map in whole `page`s shows without a page that holds a message of this device.
+    pub(crate) fn clear_of_messages(&self, base: u64, size: u64, page: u64) -> u64 {
+        let end = base.saturating_add(size).div_ceil(page).saturating_mul(page);
+        let first_page = self
+            .messages
+            .iter()
+            .filter(|&&(at, len)| len != 0 && at < end && at.saturating_add(len) > base - base % page)
+            .map(|&(at, _)| at - at % page)
+            .min();
+        first_page.map_or(size, |at| at.saturating_sub(base).min(size))
+    }
+
     pub fn with_reg2(mut self, reg2: Option<(u64, u64)>) -> Self {
         self.reg2 = reg2;
+        self.windows[1] = reg2.unwrap_or((0, 0));
         self
     }
 

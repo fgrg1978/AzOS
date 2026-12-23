@@ -17,21 +17,25 @@ const _: () = assert!(
 const _: () = assert!(
     cfg!(feature = "use-robot") == azos_devhost::USE_ROBOT
         && cfg!(feature = "board-io") == azos_devhost::BOARD_IO
-        && cfg!(feature = "virtio-snd") == azos_devhost::VIRTIO_SND,
-    "azos_syscall and azos_devhost were built with different use-robot, board-io or virtio-snd"
+        && cfg!(feature = "virtio-snd") == azos_devhost::VIRTIO_SND
+        && cfg!(feature = "camera") == azos_devhost::CAMERA,
+    "azos_syscall and azos_devhost were built with different use-robot, board-io, virtio-snd or camera"
 );
 
 pub mod file_ops;
 pub mod file_map;
 pub mod file_lease;
+pub mod name_lease;
 #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 mod fork_regions;
 pub mod numbers;
 pub mod handlers;
+pub mod exec_bounce;
 pub mod ipc_handlers;
 pub mod ioring_ops;
 pub mod rt_socket;
 pub mod denial_record;
+mod sealed_range;
 pub mod ioring_sqpoll;
 pub mod syscall_table;
 pub mod syscall_out;
@@ -47,8 +51,11 @@ pub mod sleep;
 pub mod spawn;
 pub mod spawn_handoff;
 pub mod named_cap;
+pub(crate) mod net_cap;
+pub mod victim_cap;
 pub mod image_cache;
 pub mod seed_row;
+pub mod row_seed;
 /// What the child of a `SYS_FOREIGN_FORK` holds (descriptors, its row's capabilities).
 #[cfg(feature = "personality-foreign")]
 pub mod foreign_fork;
@@ -69,11 +76,12 @@ pub use azos_devhost::sound_host;
 pub use azos_devhost::adc_host;
 pub mod memctl;
 pub mod keys;
+pub mod first_user;
 mod login_proof;
 /// The envelope rule of the effects a task asks for (`mic`, `cam`).
 pub use azos_devhost::effect;
 pub use azos_devhost::volume_host;
-#[cfg(feature = "use-robot")]
+#[cfg(feature = "camera")]
 pub use azos_devhost::frame_host;
 pub mod khost;
 pub mod vdso_notify;
@@ -83,6 +91,8 @@ pub mod exec_grant;
 pub mod linux;
 #[cfg(feature = "personality-linux")]
 mod linux_native;
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
+mod linux_place;
 #[cfg(feature = "personality-foreign")]
 pub mod foreign;
 pub mod personality;
@@ -98,6 +108,8 @@ pub use azos_devhost::devices;
 pub mod nicq;
 pub mod domain_cap;
 pub mod thread_cap;
+/// `NODE_SWAP_ON` and `NODE_SWAP_OFF` on a `Cap<Swap>`.
+pub mod swap_ctl;
 #[cfg(feature = "hv")]
 pub mod vm;
 /// The flight, behavior, config and OTA typed calls (615..=618).
@@ -110,6 +122,10 @@ pub mod ipc_v2;
 pub mod lazy_call;
 /// The deadline a v2 call carries, checked before it is queued.
 pub mod ipc_deadline;
+/// Which descriptor-form calls go straight to a parked server.
+pub mod ipc_fast_gate;
+/// How many calls took the fast path and how many the ordinary one.
+pub mod ipc_path_count;
 pub mod kcall;
 pub mod schedctl;
 /// Which ring-3 task commands each wheel; its exit stops them.

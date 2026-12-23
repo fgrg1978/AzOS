@@ -5,11 +5,12 @@
 use azos_abi::cap::CapPerms;
 use azos_devif::authority::{put_bytes, AUTHORITY_PAYLOAD_BYTES, PUT_BYTES, PUT_WORDS};
 use azos_devif::{outcome, Out};
+pub use azos_devif::StopTaken;
 
 use crate::caller::Caller;
 
-/// An extension's answer to frame `kind` with `payload` from task `tid`.
-pub type FrameHandler = fn(kind: u8, payload: &[u8], tid: u32);
+/// An extension's answer to frame `kind` with `payload` from task `tid`: what a stop did.
+pub type FrameHandler = fn(kind: u8, payload: &[u8], tid: u32) -> StopTaken;
 
 azos_common::ro_hook! {
     /// The installed handler; unset: no extension answers, `UNSUPPORTED`.
@@ -51,20 +52,20 @@ pub struct Server(pub Caller);
 
 impl Server {
     /// `WRITE`, and not subject to containment: a contained system must still take an e-stop, a degrade, and the operator's release.
-    fn writer(&self) -> Result<(), Out<()>> {
+    fn writer(&self) -> Result<(), u32> {
         if self.0.holds(CapPerms::WRITE) {
             Ok(())
         } else {
             self.0.deny(CapPerms::WRITE);
-            Err(Out::err(outcome::DENIED))
+            Err(outcome::DENIED)
         }
     }
 }
 
 impl azos_devif::Authority for Server {
     fn put(&mut self, offset: u32, words: [u64; PUT_WORDS]) -> Out<()> {
-        if let Err(o) = self.writer() {
-            return o;
+        if let Err(code) = self.writer() {
+            return Out::err(code);
         }
         let off = offset as usize;
         if off % PUT_BYTES != 0 || off >= AUTHORITY_PAYLOAD_BYTES {
@@ -86,9 +87,9 @@ impl azos_devif::Authority for Server {
         Out::ok(())
     }
 
-    fn frame(&mut self, kind: u32, len: u32) -> Out<()> {
-        if let Err(o) = self.writer() {
-            return o;
+    fn frame(&mut self, kind: u32, len: u32) -> Out<StopTaken> {
+        if let Err(code) = self.writer() {
+            return Out::err(code);
         }
         let (Ok(kind), true) = (u8::try_from(kind), len as usize <= AUTHORITY_PAYLOAD_BYTES) else {
             return Out::err(outcome::BAD_ARGUMENT);
@@ -99,8 +100,7 @@ impl azos_devif::Authority for Server {
             bytes = s.bytes;
             s.tid = 0;
         }
-        h(kind, &bytes[..len as usize], self.0.tid);
-        Out::ok(())
+        Out::ok(h(kind, &bytes[..len as usize], self.0.tid))
     }
 }
 

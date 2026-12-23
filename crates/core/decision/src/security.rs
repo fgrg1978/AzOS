@@ -7,7 +7,7 @@ use super::*;
 
 pub use azos_seclog::Class as SecClass;
 
-const SECURITY_RULES: [(Rule, SecClass); 24] = [
+const SECURITY_RULES: [(Rule, SecClass); 28] = [
     (Rule::AudioCapture, SecClass::Microphone),
     (Rule::CamCapture, SecClass::Camera),
     (Rule::EnvelopeEgress, SecClass::Egress),
@@ -17,6 +17,10 @@ const SECURITY_RULES: [(Rule, SecClass); 24] = [
     (Rule::CapQuota, SecClass::CapDenial),
     (Rule::ExecGrant, SecClass::ImageLoad),
     (Rule::Livepatch, SecClass::ImageLoad),
+    (Rule::ImageMissing, SecClass::ImageLoad),
+    (Rule::AslrSpawn, SecClass::ImageLoad),
+    (Rule::VdsoPlace, SecClass::ImageLoad),
+    (Rule::AslrAreas, SecClass::ImageLoad),
     (Rule::BootChain, SecClass::ImageLoad),
     (Rule::MeasuredBoot, SecClass::ImageLoad),
     (Rule::EnvelopeOta, SecClass::Update),
@@ -99,15 +103,8 @@ pub fn security_tally() -> (
         t.0[i] = SEC_COPIED[i].load(Ordering::Acquire);
         t.1[i] = SEC_HELD[i].load(Ordering::Relaxed);
     }
-    t.2 = sec_cap(|c| c.top);
+    t.2 = SEC_CAP.with(|c| c.top).unwrap_or(t.2);
     t
-}
-
-/// Rate cap (`SEC_LOG_PER_S`) for classes a task can raise in a loop: a quarter each for capability denials and their reports, half for egress, login and microphone, a quarter of that per subject and half per subject across them.
-/// Image loads and camera attaches, once per exec or attach, take a share of the whole rate and a subject's quarter of it. Update, USB and hardening are kernel-driven and take a quarter each. No class spends another's, and a class with its own share does not spend the bucket. A record costs 1000 bucket tokens and 4000 of a share, both refilled at the whole rate. No division drops a remainder, and untallied time is kept.
-struct SecCap {
-    busy: AtomicBool,
-    s: core::cell::UnsafeCell<SecTokens>,
 }
 
 /// Subjects with a share of their own, and the subjects held most.
@@ -116,6 +113,8 @@ const SEC_SUBJECTS: usize = 32;
 /// The `subj` class key of a subject's share across the classes a task can raise in a loop.
 const SEC_ANY: u8 = u8::MAX;
 
+/// Rate cap (`SEC_LOG_PER_S`) for classes a task can raise in a loop: a quarter each for capability denials and their reports, half for egress, login and microphone, a quarter of that per subject and half per subject across them.
+/// Image loads and camera attaches, once per exec or attach, take a share of the whole rate and a subject's quarter of it. Update, USB and hardening are kernel-driven and take a quarter each. No class spends another's, and a class with its own share does not spend the bucket. A record costs 1000 bucket tokens and 4000 of a share, both refilled at the whole rate. No division drops a remainder, and untallied time is kept.
 struct SecTokens {
     at: u64,
     all: u64,
@@ -133,35 +132,19 @@ struct SecTokens {
     images_filled: usize,
 }
 
-// SAFETY: `s` is touched only with `busy` held.
-unsafe impl Sync for SecCap {}
-
-static SEC_CAP: SecCap = SecCap {
-    busy: AtomicBool::new(false),
-    s: core::cell::UnsafeCell::new(SecTokens {
-        at: 0,
-        all: 0,
-        class: [0; azos_seclog::CLASSES],
-        subj: [(0, 0, 0); SEC_SUBJECTS],
-        dests: [(0, 0); SEC_SUBJECTS],
-        next_dest: 0,
-        top: [(0, 0); azos_seclog::Held::SUBJECTS],
-        started: false,
-        images: [[0; 32]; IMAGES_SEEN],
-        images_next: 0,
-        images_filled: 0,
-    }),
-};
-
-fn sec_cap<R>(f: impl FnOnce(&mut SecTokens) -> R) -> R {
-    while SEC_CAP.busy.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-        core::hint::spin_loop();
-    }
-    // SAFETY: `busy` is held.
-    let r = f(unsafe { &mut *SEC_CAP.s.get() });
-    SEC_CAP.busy.store(false, Ordering::Release);
-    r
-}
+static SEC_CAP: short::Short<SecTokens> = short::Short::new(SecTokens {
+    at: 0,
+    all: 0,
+    class: [0; azos_seclog::CLASSES],
+    subj: [(0, 0, 0); SEC_SUBJECTS],
+    dests: [(0, 0); SEC_SUBJECTS],
+    next_dest: 0,
+    top: [(0, 0); azos_seclog::Held::SUBJECTS],
+    started: false,
+    images: [[0; 32]; IMAGES_SEEN],
+    images_next: 0,
+    images_filled: 0,
+});
 
 const fn sec_paced(class: SecClass) -> bool {
     matches!(class, SecClass::CapDenial | SecClass::Limited | SecClass::Egress | SecClass::Login | SecClass::Microphone)
@@ -211,7 +194,7 @@ fn sec_admit(class: SecClass, subject: u32, dest: Option<u64>) -> SecAdmit {
     const ANY_COST: u64 = 2 * ONE;
     let rate = azos_limits::SEC_LOG_PER_S as u64 * ONE;
     let (now, hz) = (clock_now(), CLOCK_HZ.load(Ordering::Relaxed).max(1));
-    sec_cap(|t| {
+    let admitted = SEC_CAP.with(|t| {
         if !t.started {
             (t.at, t.all, t.class, t.started) = (now, rate, [rate; azos_seclog::CLASSES], true);
         }
@@ -271,7 +254,9 @@ fn sec_admit(class: SecClass, subject: u32, dest: Option<u64>) -> SecAdmit {
         }
         hold_noted(&mut t.top, subject);
         SecAdmit::Hold
-    })
+    });
+    // Busy: held by class like any other, without its subject.
+    admitted.unwrap_or(SecAdmit::Hold)
 }
 
 azos_common::ro_hook! {
@@ -291,7 +276,7 @@ fn image_first(digest: &[u8; 32]) -> bool {
     if cfg!(feature = "canary-image-every-exec") {
         return true;
     }
-    sec_cap(|t| {
+    let noted = SEC_CAP.with(|t| {
         let first = !t.images[..t.images_filled].contains(digest);
         if first {
             t.images[t.images_next] = *digest;
@@ -299,7 +284,9 @@ fn image_first(digest: &[u8; 32]) -> bool {
             t.images_filled = (t.images_filled + 1).min(IMAGES_SEEN);
         }
         first
-    })
+    });
+    // Busy: a second record of an image is better than none.
+    noted.unwrap_or(true)
 }
 
 /// The [`azos_seclog::Image`] of an exec the kernel admitted (`SEC_LOG_IMAGE`): full digest, the exec's basis, and, for a digest not yet recorded, its package (zero if shipped) and topology row.

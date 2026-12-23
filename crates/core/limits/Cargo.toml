@@ -14,6 +14,10 @@ build = "build.rs"
 [lib]
 name = "azos_limits"
 
+[features]
+# Canary: TCP sizing grows linearly with RAM; config-tests must go red.
+tcp-sizing-linear-canary = []
+
 [dependencies]
 azos_limits_core = { path = "core" }
 
@@ -21,3 +25,6 @@ azos_limits_core = { path = "core" }
 # azos-config is host-only (std); used here only during build.rs execution.
 azos-config = { path = "../azos-config" }
 sha2 = "0.10"
+
+[lints]
+workspace = true

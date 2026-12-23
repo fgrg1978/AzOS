@@ -295,10 +295,20 @@ fn standard_streams_write() -> Result<(), &'static str> {
     println!("[sdktest] stdout line");
     eprintln!("[sdktest] stderr line");
     std::io::stdout().flush().map_err(|_| "flush")?;
-    if std::process::id() == 0 {
-        return Err("no process id");
-    }
     Ok(())
+}
+
+/// The process id is one number for every thread, and the CPU count comes with no system call.
+#[azos::test]
+fn process_id_and_parallelism() -> Result<(), &'static str> {
+    let id = std::process::id();
+    if id == 0 || thread::spawn(std::process::id).join().ok() != Some(id) {
+        return Err("no process id, or not the same in a thread");
+    }
+    match thread::available_parallelism() {
+        Ok(n) if n.get() <= 8 => Ok(()),
+        _ => Err("available_parallelism"),
+    }
 }
 
 /// Test stat, directory listing and open through the kernel. Without a root grant, expect `PermissionDenied`.
@@ -347,6 +357,81 @@ fn fs_reaches_the_kernel_and_holds_its_edges() -> Result<(), &'static str> {
         }
         _ => return Err("an open is neither served nor refused for want of authority"),
     }
+    Ok(())
+}
+
+/// `std::io::pipe` within one process: what goes in comes out, the end of the last writer is the end of the stream, and with no reader a write fails.
+#[azos::test]
+fn io_pipe_round_trip() -> Result<(), &'static str> {
+    use std::io::{ErrorKind, Read, Write};
+    let (mut reader, mut writer) = std::io::pipe().map_err(|_| "pipe")?;
+    let mut second = writer.try_clone().map_err(|_| "clone of the write end")?;
+    writer.write_all(b"one ").map_err(|_| "write")?;
+    drop(writer);
+    second.write_all(b"two").map_err(|_| "write through the clone")?;
+    drop(second);
+    let mut got = String::new();
+    reader.read_to_string(&mut got).map_err(|_| "read to the end")?;
+    if got != "one two" {
+        return Err("the bytes read are not the bytes written");
+    }
+    let (reader, mut writer) = std::io::pipe().map_err(|_| "second pipe")?;
+    drop(reader);
+    match writer.write(b"x") {
+        Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(()),
+        _ => Err("a write nobody can read is not BrokenPipe"),
+    }
+}
+
+const CHILD: &str = "/fat/ABICHILD.ELF";
+
+/// `std::process` against a child of another image: its streams over pipes, its code, a poll that does not sleep, a stop, and the refusal of an environment.
+/// Without the launch grant (a kernel built without `ipc-endpoint-canary`) the start is refused, and the log says which of the two ran.
+#[azos::test]
+fn process_spawn_wait_kill() -> Result<(), &'static str> {
+    use std::io::{ErrorKind, Write};
+    use std::process::{Command, Stdio};
+
+    let refused = Command::new(CHILD).arg("exit").env("A", "1").spawn().err().map(|e| e.kind());
+    if refused != Some(ErrorKind::Unsupported) {
+        return Err("a child was asked to take an environment and the start was not refused");
+    }
+    if azos::caps::launch(b"ABICHILD.ELF").is_err() {
+        let e = Command::new(CHILD).stdin(Stdio::null()).spawn().err().map(|e| e.kind());
+        println!("[sdktest] process: no launch grant");
+        return if e == Some(ErrorKind::PermissionDenied) { Ok(()) } else { Err("a start without a grant is not PermissionDenied") };
+    }
+
+    let mut relay = Command::new(CHILD)
+        .args(["relay", "7"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| "spawn relay")?;
+    relay.stdin.as_mut().ok_or("no stdin")?.write_all(b"through the child").map_err(|_| "write to the child")?;
+    let out = relay.wait_with_output().map_err(|_| "wait_with_output")?;
+    if out.stdout != b"through the child" || !out.stderr.is_empty() {
+        return Err("the child's output is not what it was given");
+    }
+    if out.status.code() != Some(7) || out.status.success() {
+        return Err("the child's exit code");
+    }
+
+    let mut napper = Command::new(CHILD).args(["nap", "60000"]).stdin(Stdio::null()).spawn().map_err(|_| "spawn nap")?;
+    let t0 = Instant::now();
+    if !matches!(napper.try_wait(), Ok(None)) || t0.elapsed() > Duration::from_secs(5) {
+        return Err("try_wait on a running child");
+    }
+    napper.kill().map_err(|_| "kill")?;
+    let status = napper.wait().map_err(|_| "wait after kill")?;
+    if status.code().is_some() || status.success() || t0.elapsed() > Duration::from_secs(30) {
+        return Err("a stopped child has an exit code, or ran its nap out");
+    }
+    if !matches!(napper.try_wait(), Ok(Some(again)) if again == status) || napper.kill().is_err() {
+        return Err("a reaped child answers otherwise the second time");
+    }
+    println!("[sdktest] process: spawn, pipe, wait, kill");
     Ok(())
 }
 

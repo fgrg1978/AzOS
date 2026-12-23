@@ -47,7 +47,6 @@ use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use azos_abi::cap::CapPerms;
 use azos_devif::sound::{self as snd, Info, Opened, Params, Status};
 use azos_devif::{Lent, MsgDesc, SoundIdl};
 use azos_libsys as sys;
@@ -60,23 +59,15 @@ use sys::pi::{PiLock, PiSelf};
 
 #[derive(Clone, Copy)]
 struct Region {
-    cap: u32,
+    cap: azos_abi::cap::HandleWord,
     va: usize,
 }
 
 /// `pages` pages, read-write, mapped here. `kind` is the creation word's kind (`SHM_KIND_ANON` or `SHM_KIND_CONTIG`).
 fn make(pages: usize, kind: u64) -> Option<Region> {
     let word = sys::SHM_RW | kind << azos_abi::syscall_nr::SHM_CREATE_KIND_SHIFT;
-    let cap = sys::shm_create_typed(pages as u64, word);
-    if cap <= 0 {
-        return None;
-    }
-    let va = sys::shm_map_typed(cap as u32);
-    if va <= 0 {
-        let _ = sys::shm_release_typed(cap as u32);
-        return None;
-    }
-    Some(Region { cap: cap as u32, va: va as usize })
+    let (cap, va) = sys::mem::create_mapped(pages as u64, word).ok()?;
+    Some(Region { cap: cap.into_raw(), va: va.as_ptr() as usize })
 }
 
 struct Kernel {
@@ -96,25 +87,24 @@ impl Env for Kernel {
         sys::vdso_now_ns()
     }
 
-    fn map(&mut self, cap: u32) -> Option<Mapped> {
-        let mut info = [0u8; sys::SHM_INFO_BYTES];
-        if sys::shm_acquire_typed(cap, &mut info) < 0 {
-            return None;
-        }
-        let pages = u32::from_le_bytes([info[0], info[1], info[2], info[3]]) as usize;
-        // `info[4]` is access: 0 read-only, 1 read-write. The lent rights count too (`cap_info`): a queue without `WRITE` would map read-only, and is refused.
-        let lent_write = sys::cap_info(cap).is_ok_and(|i| i.rights & CapPerms::WRITE.bits() != 0);
-        let rw = info[4] == 1 && lent_write;
-        let va = sys::shm_map_typed(cap);
-        (va > 0).then_some(Mapped { va: va as usize, bytes: pages * sys::PAGE_SIZE, rw })
+    fn map(&mut self, cap: azos_abi::cap::HandleWord) -> Option<Mapped> {
+        let loan = sys::CapRef::from_raw(cap).and_then(|c| sys::mem::borrow(c).ok())?;
+        let rw = loan.writable();
+        let (va, bytes) = loan.into_parts();
+        Some(Mapped { va, bytes, rw })
     }
 
-    fn release(&mut self, cap: u32) {
-        let _ = sys::shm_release_typed(cap);
+    fn unmap(&mut self, m: &Mapped) {
+        // SAFETY: the pair `map` took apart; the stream that held it is gone.
+        drop(unsafe { sys::mem::Loan::from_parts(m.va, m.bytes) });
+    }
+
+    fn release(&mut self, cap: azos_abi::cap::HandleWord) {
+        let _ = sys::caps::close(cap);
     }
 
     fn wake(&mut self, addr: usize) {
-        let _ = sys::futex_wake_addr(addr, 1);
+        let _ = sys::futex::wake(addr, 1);
     }
 
     fn log(&mut self, line: &[u8]) {
@@ -156,7 +146,7 @@ impl Env for Kernel {
                     let _ = self.snd.close();
                 }
                 for r in [ready, done, arena] {
-                    let _ = sys::shm_release_typed(r.cap);
+                    let _ = sys::mem::release(r.cap);
                 }
                 Err(other.err().unwrap_or(azos_devif::outcome::FAULT))
             }
@@ -175,12 +165,12 @@ impl Env for Kernel {
         let _ = self.snd.close();
         if let Some(rs) = self.dev.take() {
             for r in rs {
-                let _ = sys::shm_release_typed(r.cap);
+                let _ = sys::mem::release(r.cap);
             }
         }
     }
 
-    fn lease_open(&mut self, params: Params, ready: u32, done: u32, arena: u32, on_behalf: u64) -> Result<Opened, u32> {
+    fn lease_open(&mut self, params: Params, ready: azos_abi::cap::HandleWord, done: azos_abi::cap::HandleWord, arena: azos_abi::cap::HandleWord, on_behalf: u64) -> Result<Opened, u32> {
         // The client's own copies, still lent. The kernel resolves them in this task's table.
         Self::code(self.snd.open(
             params,
@@ -287,8 +277,8 @@ fn reserve_mixer_time() -> i64 {
     };
     let r = sys::sched::schedule(sys::sched::Class::Deadline {
         prio: azos_limits::AUDIOD_PUMP_LEVEL as u32,
-        runtime_us: azos_limits::AUDIOD_PUMP_RUNTIME_US as u64,
-        period_us: azos_limits::AUDIOD_PUMP_PERIOD_US as u64,
+        runtime_ns: azos_limits::AUDIOD_PUMP_RUNTIME_US as u64 * 1_000,
+        period_ns: azos_limits::AUDIOD_PUMP_PERIOD_US as u64 * 1_000,
         warrant: warrant.as_ref(),
     });
     // Leave the warrant in the table. The reservation is held under it.
@@ -319,7 +309,7 @@ extern "C" fn pump_thread(_: u64, _: u64, _: u64) -> ! {
         say(&[b"[audiod] mixer: no deadline reservation (refused: -", decimal(rc.unsigned_abs(), &mut a), b"): no playback"]);
     }
     MIXER_TIME.store(if admitted { 1 } else { 2 }, Ordering::Release);
-    let _ = sys::futex_wake(&MIXER_TIME, 1);
+    let _ = sys::futex::wake(&MIXER_TIME, 1);
     loop {
         // Sample the word before the streams. A call in between bumps it, so the wait returns at once.
         let seen = CHANGED.load(Ordering::Acquire);
@@ -330,7 +320,7 @@ extern "C" fn pump_thread(_: u64, _: u64, _: u64) -> ! {
         if busy {
             let _ = sys::time::sleep_until(sys::vdso_now_ns() + TICK_NS);
         } else {
-            let _ = sys::futex_wait(&CHANGED, seen, IDLE_PARK_NS);
+            let _ = sys::futex::wait(&CHANGED, seen, IDLE_PARK_NS);
         }
     }
 }
@@ -349,7 +339,7 @@ pub extern "C" fn _start() -> ! {
     };
     // SAFETY: no other thread exists yet.
     unsafe {
-        (*SHARED.state.get()).write(Server::new(Kernel { snd: SoundClient::new(Ep(ep)), dev: None }, limits));
+        Server::init_in(&mut *SHARED.state.get(), Kernel { snd: SoundClient::new(Ep(ep)), dev: None }, limits);
         *SHARED.up.get() = true;
     }
     // The pump thread's stack alone. The top is 16-aligned.
@@ -360,7 +350,7 @@ pub extern "C" fn _start() -> ! {
     }
     // Serve no call until the pump knows whether it may mix.
     while MIXER_TIME.load(Ordering::Acquire) == 0 {
-        let _ = sys::futex_wait(&MIXER_TIME, 0, 0);
+        let _ = sys::futex::wait(&MIXER_TIME, 0, sys::WAIT_FOREVER);
     }
     sys::println(b"[audiod] AzOS audio server (Sound on endpoint.audio, mixing into sound.0)");
 
@@ -373,6 +363,8 @@ struct Audio {
 }
 
 impl Handler<Calls> for Audio {
+    const TAKES: u8 = SoundIdl::REQ_CAPS_MAX;
+
     fn call(&mut self, _k: &mut Calls, handle: u64, req: &MsgDesc, rep: &mut MsgDesc) {
         // Badge of the cap the call arrived on. Unbadged is 0, and that caller is refused.
         let badge = if req.flags & azos_abi::ipc_msg::MSG_BADGED != 0 { req.badge as u32 } else { 0 };
@@ -381,13 +373,18 @@ impl Handler<Calls> for Audio {
             // Warrant of this call: the client's authority for a capture open.
             s.call = handle;
             s.prepare();
-            let _ = SoundIdl::dispatch(s, req, rep);
+            if SoundIdl::dispatch(s, req, rep).is_err() {
+                // No method took them: a message the interface does not name leaves nothing in the table.
+                for c in req.caps.iter().take(req.n_caps as usize) {
+                    let _ = sys::caps::close(c.handle_word().unwrap_or(0));
+                }
+            }
             s.caller = 0;
             s.call = 0;
         });
         // Wake the pump. A stream may have just started.
         CHANGED.fetch_add(1, Ordering::Release);
-        let _ = sys::futex_wake(&CHANGED, 1);
+        let _ = sys::futex::wake(&CHANGED, 1);
     }
 }
 

@@ -5,11 +5,14 @@
 
 use crate::cap::{targets, Cap, CapPerms};
 use azos_abi::cap::launch_name::{parse, Target};
+use azos_abi::cap::CapKind;
+use azos_decision::{numbers::DenialWhy, Rule, Verdict};
 use azos_sync::SpinLock;
 
 pub const MAX_LAUNCH_NAMES: usize = 32;
 pub use azos_abi::cap::launch_name::{is_valid as name_is_valid, MAX as LAUNCH_NAME_MAX};
 
+/// Packages the launch grants of one boot can name. An id is never dropped, so a resource never changes its package.
 pub const MAX_LAUNCH_PACKAGES: usize = 8;
 
 /// Bit 31. An image-name resource never has it.
@@ -87,15 +90,30 @@ pub fn package_resource_of(id: &[u8; 32]) -> Option<u32> {
 }
 
 /// Mint a `Cap<Launch>` on `target` (an image name, or `pkg.` and a package
-/// id, `launch_name::parse`) into `tid`. Only `EXEC` means anything; a grant
-/// of anything else is refused rather than trimmed.
+/// id, `launch_name::parse`) into `tid`: `EXEC`, and `DUP` when the row says
+/// `transfer` (its holder may lend the Domain of the child it starts), never
+/// `TRANSFER`: who may start an image is the topology's to say, not a holder's.
+/// Any other right is refused. A target past its table is refused with a
+/// `cap-denial` record against `tid`.
 pub fn launch_grant_cap(tid: u32, target: &str, perms: CapPerms) -> Option<Cap<targets::Launch>> {
-    if perms != CapPerms::EXEC {
-        return None;
-    }
+    let perms = match perms {
+        CapPerms::EXEC => CapPerms::EXEC,
+        p if p == CapPerms::EXEC.union(CapPerms::DELEGATE) => CapPerms::EXEC.union(CapPerms::DUP),
+        _ => return None,
+    };
     let resource = match parse(target.as_bytes())? {
-        Target::Image(name) => launch_resource(name)?,
-        Target::Package(id) => package_resource(&id)?,
+        Target::Image(name) => launch_resource(name),
+        Target::Package(id) => package_resource(&id),
+    };
+    // `parse` admits only valid names, so `None` is a full table.
+    let Some(resource) = resource else {
+        azos_decision::record(
+            Rule::CapDenial,
+            Verdict::Refuse,
+            tid,
+            [CapKind::Node.denial_code() as u64, DenialWhy::LaunchTableFull.code(), 0],
+        );
+        return None;
     };
     crate::cap_store::grant::<targets::Launch>(tid, perms, resource)
 }

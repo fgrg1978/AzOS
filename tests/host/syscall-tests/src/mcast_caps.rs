@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 // Every call is refused before the IGMP table: the first join transmits a Membership Report, and the net shim's send is `todo!()`.
 
-use super::harness::serial;
+use super::harness::{serial, UserHandle};
 use azos_abi::cap::{ty, CapType};
 use azos_abi::error::Status;
 use azos_caps::cap::targets::{Port, Socket};
@@ -52,14 +52,9 @@ impl Drop for Scene {
     }
 }
 
-/// Close every socket `tid` owns, straight on the table — the kernel's
-/// exit-time `socket_release_all` is not part of what `shims/net` exports.
+/// Close every socket `tid` owns, as its exit does.
 fn release_sockets_of(tid: u32) {
-    for fd in 0..azos_net::MAX_SOCKETS as i32 {
-        if azos_net::socket_owner(fd) == Some(tid) {
-            azos_net::socket_close(fd);
-        }
-    }
+    azos_net::socket::socket_release_all(tid);
 }
 
 fn ring3_caller(tid: u32) -> Scene {
@@ -85,7 +80,7 @@ fn grant(tid: u32, perms: CapPerms, fd: u32) -> u64 {
     azos_caps::cap_store::grant::<Socket>(tid, perms, fd)
         .expect("grant refused")
         .raw()
-        .as_raw() as u64
+        .user_word(tid)
 }
 
 
@@ -109,7 +104,7 @@ fn a_handle_of_another_kind_is_refused_on_both_calls_and_recorded() {
     let _s = ring3_caller(TID);
 
     let port = azos_caps::cap_store::grant::<Port>(TID, CapPerms::RW, 9100).unwrap();
-    let port = port.raw().as_raw() as u64;
+    let port = port.raw().user_word(TID);
     assert_eq!(super::sys_mcast_join_typed(port, GROUP), err(Status::CapKind));
     assert_eq!(super::sys_mcast_leave_typed(port, GROUP), err(Status::CapKind));
     assert_eq!(seen(), vec![denial(CapError::WrongKind); 2]);
@@ -150,7 +145,7 @@ fn containment_refuses_the_join_and_leaves_the_leave_live() {
     let raw = typed_socket(azos_abi::net::SocketKind::UDP4);
     assert!(raw >= 0, "socket_typed failed: {raw}");
     azos_caps::cap::degraded_set(true);
-    assert_eq!(super::sys_mcast_join_typed(raw as u64, UNICAST), err(Status::Again));
+    assert_eq!(super::sys_mcast_join_typed(raw as u64, UNICAST), err(Status::Contained));
     assert_eq!(super::sys_mcast_leave_typed(raw as u64, GROUP), err(Status::Invalid),
                "containment reached the leave");
     assert!(seen().is_empty(), "containment recorded as a denial: {:?}", seen());
@@ -190,38 +185,32 @@ fn groups_outside_the_joinable_range_are_refused_before_the_socket() {
     assert!(seen().is_empty(), "a group refusal recorded as a denial: {:?}", seen());
 }
 
-/// **A handle to a socket the caller does not own acts on nothing.** A
-/// `Cap<Socket>` holds a bare socket index: a handle moved out of its owner's
-/// table, or one that outlived its socket, names whatever socket holds the
-/// index now. Join and leave check the owner stamp as every other socket call
-/// does (`socket_access_ok`) and answer -1, for another task's live socket and
-/// for a free slot alike, before the group or the socket layer is reached.
+/// The capability is the authority: another task's live socket reaches the socket
+/// layer, and a handle whose socket closed is stale before the group is read.
 ///
-/// **Canary.** Drop the owner check from either call: the other task's socket
-/// answers the socket layer's `Invalid` (a group it never joined) and the free
-/// slot its `BadHandle`, not -1.
+/// **Canary** `socket-closed-unnamed-canary`: the closed socket answers the
+/// group's own refusal.
 #[test]
-fn join_and_leave_refuse_a_socket_the_caller_does_not_own() {
+fn multicast_goes_by_capability() {
     const TID: u32 = 6607;
     const OTHER: u32 = 6608;
     let _g = serial();
     let _other = ring3_caller(OTHER);
     let theirs = plain_udp();
     assert!(theirs >= 0, "socket failed: {theirs}");
-    assert_eq!(azos_net::socket_owner(theirs as i32), Some(OTHER));
     let _s = ring3_caller(TID);
 
-    let stale = grant(TID, CapPerms::RW, theirs as u32);
-    assert_eq!(super::sys_mcast_join_typed(stale, UNICAST), -1, "join on another task's socket");
-    assert_eq!(super::sys_mcast_leave_typed(stale, GROUP), -1, "leave on another task's socket");
+    let held = grant(TID, CapPerms::RW, theirs as u32);
+    assert_eq!(super::sys_mcast_join_typed(held, UNICAST), err(Status::Invalid), "join did not reach the socket layer");
+    assert_eq!(super::sys_mcast_leave_typed(held, GROUP), err(Status::Invalid), "leave did not reach the socket layer");
+    assert!(seen().is_empty(), "{:?}", seen());
 
-    let free = (0..azos_net::MAX_SOCKETS as u32)
-        .find(|&fd| azos_net::socket_owner(fd as i32).is_none())
-        .expect("no free socket slot");
-    let dangling = grant(TID, CapPerms::RW, free);
-    assert_eq!(super::sys_mcast_join_typed(dangling, GROUP), -1, "join on a free slot");
-    assert_eq!(super::sys_mcast_leave_typed(dangling, GROUP), -1, "leave on a free slot");
-    assert_eq!(azos_net::socket_owner(theirs as i32), Some(OTHER), "the other task's socket changed hands");
+    let closed = plain_udp();
+    azos_net::socket_close(closed as i32);
+    let dangling = grant(TID, CapPerms::RW, closed as u32);
+    assert_eq!(super::sys_mcast_join_typed(dangling, UNICAST), err(Status::CapStale), "join on a closed socket");
+    assert_eq!(super::sys_mcast_leave_typed(dangling, GROUP), err(Status::CapStale), "leave on a closed socket");
+    assert_eq!(seen(), vec![denial(CapError::Stale); 2]);
 }
 
 /// A socket that is not UDP is refused with `Invalid` on both calls.
@@ -257,7 +246,7 @@ fn every_multicast_refusal_maps_to_its_documented_errno() {
         McastError::NotJoined,
     ] {
         let want = match e {
-            McastError::BadSocket => Status::BadHandle,
+            McastError::BadSocket => Status::CapStale,
             McastError::NotUdp | McastError::BadGroup | McastError::NotJoined => Status::Invalid,
             McastError::SocketFull => Status::Quota,
             McastError::TableFull => Status::NoSpace,

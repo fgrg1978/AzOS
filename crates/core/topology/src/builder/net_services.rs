@@ -4,27 +4,73 @@
 
 use super::*;
 
-/// Frame budget of `ZENOHD.ELF`: image, stack, page tables, the hardened
-/// allocator's size-class blocks (the codec allocates), the key table and two
-/// batches of link buffers.
-pub(super) const ZENOHD_MEM_PAGES: u32 = 160;
+/// A network grant that opens the constructors `makes` names.
+pub(super) const fn net_grant(makes: &'static [u8]) -> CapSpec<'static> {
+    CapSpec { kind: CapKind::Net, perms: CapPerms::RW, target: MaybeStr::from_bytes(makes), transfer: false, actuator: false, ops: 0 }
+}
+
+/// `word:PORT` (`listen:22`): the target of a grant limited to one local port, and its length.
+const fn at_port(word: &[u8], port: u16) -> ([u8; 16], usize) {
+    let mut out = [0; 16];
+    let mut n = 0;
+    while n < word.len() {
+        out[n] = word[n];
+        n += 1;
+    }
+    out[n] = b':';
+    n += 1;
+    let mut unit = 10_000;
+    let mut started = false;
+    while unit != 0 {
+        if started || port >= unit || unit == 1 {
+            started = true;
+            out[n] = b'0' + (port / unit % 10) as u8;
+            n += 1;
+        }
+        unit /= 10;
+    }
+    (out, n)
+}
+
+const SSHD_LISTEN: ([u8; 16], usize) = at_port(b"listen", azos_limits::SSHD_PORT as u16);
+const RPC_LINK: ([u8; 16], usize) = at_port(b"dgram", azos_limits::RPC_UDP_PORT as u16);
+
+/// The network of a client that dials one TCP service and serves nothing.
+pub(super) const NET_DIAL: CapSpec = net_grant(b"connect");
+/// The network of the login server: its one port (Kconfig `SSHD_PORT`), and it dials nobody.
+pub(super) const NET_SERVE: CapSpec = net_grant(SSHD_LISTEN.0.split_at(SSHD_LISTEN.1).0);
+/// The network of a program that speaks UDP alone.
+pub(super) const NET_PORT: CapSpec = net_grant(b"dgram");
+/// The link of the RPC server: its one UDP port (Kconfig `RPC_UDP_PORT`).
+pub(super) const NET_RPC_LINK: CapSpec = net_grant(RPC_LINK.0.split_at(RPC_LINK.1).0);
+/// The two ports of IEEE 1588 over UDP, and its group as the only peer sent to.
+pub(super) const NET_PTP: CapSpec = net_grant(b"dgram:319-320>224.0.1.129:319-320");
+
+/// The network of the programs the `autorun` row hosts: the conformance and benchmark images make every object, the companion's
+/// client dials the companion, and any other image has none. CAPTEST.ELF checks that a row without the grant has no network.
+pub const AUTORUN_NET: Option<CapSpec> = if cfg!(feature = "captest-row") {
+    None
+} else if cfg!(any(feature = "cap-refusal-canary", feature = "ipc-endpoint-canary", feature = "vsbench-row")) {
+    Some(net_grant(b"connect+listen+dgram"))
+} else if COMPCLI_ROW {
+    Some(NET_DIAL)
+} else {
+    None
+};
 
 /// `ZENOHD.ELF`'s authority: the call right on `endpoint.decisions` (the
 /// receipts and the topics; `transfer` so the gateway derives the per-query
 /// warrants from it), `READ` on the kernel's `entropy` (its ZenohID and the
-/// allocator's seed) and [`PEER_IDENTITY`] (its stream key, the router's pin).
+/// allocator's seed), [`PEER_IDENTITY`] (its stream key, the router's pin) and
+/// [`NET_DIAL`] (the router).
 /// The one lendable endpoint it holds; the gateway refuses to run with a second,
 /// and has no directory.
 pub(super) const ZENOHD_CAPS: &[CapSpec] = &[
     PEER_IDENTITY,
     DECISIONS_LEND,
     ENTROPY_READ,
+    NET_DIAL,
 ];
-
-/// Frame budget of `PTPD.ELF`: image, stack (20 KiB, its build.rs), page
-/// tables and the receive buffers on its stack (it has no heap), and the two
-/// rings of its NIC queue when the row grants one ([`PTPD_RING_UNITS`]).
-pub(super) const PTPD_MEM_PAGES: u32 = 33 + if PTPD_NIC_QUEUE == 0 { 0 } else { PTPD_RING_UNITS };
 
 /// The interface whose queue 0 the row grants (Kconfig `PTPD_NIC_QUEUE`, `ethN`;
 /// 0: none, the daemon runs over UDP).
@@ -45,9 +91,21 @@ pub(super) const PTPD_NICQ_TARGET: [u8; 11] = {
     t
 };
 
-/// The kernel's clock interface (`azos_devif::clock`): the bare interface
-/// name, no resource.
+/// The kernel's clock interface (`azos_devif::clock`): the bare name is the
+/// operator's endpoint (badge 0).
 pub(super) const RESOURCE_CLOCK: &[u8] = b"clock";
+
+/// The operator's step of the wall clock (`clock step`, badge `ROLE_STEP`).
+pub(super) const RESOURCE_CLOCK_STEP: &[u8] = b"clock.step";
+
+/// The clock endpoint of the PTP source: the badge is the source its samples carry.
+pub(super) const RESOURCE_CLOCK_PTP: &[u8] = b"clock.ptp";
+
+/// The clock endpoint of the NTP source: the badge is the source its samples carry.
+pub(super) const RESOURCE_CLOCK_NTP: &[u8] = b"clock.ntp";
+
+/// The clock endpoint of PTP from a pinned master: the badge is the pinned label. The kernel trusts the label only when the `[clock]` row pins a master (`trusted`).
+pub(super) const RESOURCE_CLOCK_PTP_PINNED: &[u8] = b"clock.ptp.pinned";
 
 /// The `net` endpoint (`azos_devif::net`): the stack's resolver and SNTP state.
 pub(super) const RESOURCE_NET: &[u8] = b"net";
@@ -58,29 +116,37 @@ pub(super) const RESOURCE_VOLUME_BOOT: &[u8] = b"volume.0";
 
 pub(super) const RESOURCE_SOUND: &[u8] = b"sound.0";
 
-/// `PTPD.ELF`'s authority: `WRITE` on `clock` (`Clock::sample` moves the wall
-/// clock) and the kernel's view of the `[clock]` row ([`INSPECT_CLOCK_CAP`]:
-/// the domain), and with Kconfig `PTPD_NIC_QUEUE` the NIC queue it runs IEEE
-/// 1588 over Ethernet on (`READ|WRITE`, the attach's rights). The sockets of
-/// its UDP transport are not capabilities of the row.
+/// `PTPD.ELF`'s authority: `WRITE` on `clock.ptp` (`Clock::sample` moves the wall
+/// clock, as the PTP source and nothing else), `WRITE` on `clock.ptp.pinned` (the
+/// same for a master the `[clock]` row pins: the kernel trusts that label only
+/// while the row pins one) and the kernel's view of the `[clock]` row ([`INSPECT_CLOCK_CAP`]:
+/// the domain and the master lists), and with Kconfig `PTPD_NIC_QUEUE` the NIC queue it runs IEEE
+/// 1588 over Ethernet on (`READ|WRITE`, the attach's rights), without it the UDP ports of the other transport
+/// ([`NET_PTP`]).
 pub(super) const PTPD_CAPS: &[CapSpec] = if PTPD_NIC_QUEUE == 0 {
-    &[PTPD_CLOCK_CAP, INSPECT_CLOCK_CAP]
+    &[PTPD_CLOCK_CAP, PTPD_CLOCK_PINNED_CAP, INSPECT_CLOCK_CAP, NET_PTP]
 } else {
     &[
         PTPD_CLOCK_CAP,
+        PTPD_CLOCK_PINNED_CAP,
         INSPECT_CLOCK_CAP,
-        CapSpec { kind: CapKind::Device, perms: CapPerms::RW, target: MaybeStr::from_bytes(&PTPD_NICQ_TARGET), transfer: false, ops: 0 },
+        CapSpec { kind: CapKind::Device, perms: CapPerms::RW, target: MaybeStr::from_bytes(&PTPD_NICQ_TARGET), transfer: false, actuator: false, ops: 0 },
     ]
 };
 
 pub(super) const PTPD_CLOCK_CAP: CapSpec =
-    CapSpec { kind: CapKind::Endpoint, perms: CapPerms::WRITE, target: MaybeStr::from_bytes(RESOURCE_CLOCK), transfer: false, ops: 0 };
+    CapSpec { kind: CapKind::Endpoint, perms: CapPerms::WRITE, target: MaybeStr::from_bytes(RESOURCE_CLOCK_PTP), transfer: false, actuator: false, ops: 0 };
 
-/// Frame budget of `AUDIOD.ELF`: image, stack, page tables, 48 KiB of static
-/// state (the mix pass and the stream table), the pump thread's 16 KiB stack,
-/// the device stream's two queues and 16 KiB arena, and the clients' objects it
-/// maps (a queue pair and an arena per stream).
-pub(super) const AUDIOD_MEM_PAGES: u32 = 192;
+pub(super) const PTPD_CLOCK_PINNED_CAP: CapSpec =
+    CapSpec { kind: CapKind::Endpoint, perms: CapPerms::WRITE, target: MaybeStr::from_bytes(RESOURCE_CLOCK_PTP_PINNED), transfer: false, actuator: false, ops: 0 };
+
+/// `NTPD.ELF`'s authority: `WRITE` on `clock.ntp` (`Clock::sample` as the NTP source and nothing else: the kernel bounds what a
+/// sample moves) and the UDP ports ([`NET_PORT`]). No view of the `[clock]` row, no entropy endpoint (its random numbers are the
+/// process's own), no file.
+pub(super) const NTPD_CAPS: &[CapSpec] = &[NTPD_CLOCK_CAP, NET_PORT];
+
+pub(super) const NTPD_CLOCK_CAP: CapSpec =
+    CapSpec { kind: CapKind::Endpoint, perms: CapPerms::WRITE, target: MaybeStr::from_bytes(RESOURCE_CLOCK_NTP), transfer: false, actuator: false, ops: 0 };
 
 /// The `Sound` endpoint the audio server serves (`azos_devif::sound::ENDPOINT`).
 pub(super) const RESOURCE_ENDPOINT_AUDIO: &[u8] = b"endpoint.audio";
@@ -95,32 +161,24 @@ pub(super) const RESOURCE_TIME: &[u8] = b"time";
 /// mixer thread presents for its deadline reservation (`WRITE` on `time`).
 /// Nothing else.
 pub(super) const AUDIOD_CAPS: &[CapSpec] = &[
-    CapSpec { kind: CapKind::Endpoint, perms: CapPerms::READ, target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_AUDIO), transfer: false, ops: 0 },
-    CapSpec { kind: CapKind::Endpoint, perms: CapPerms::RW, target: MaybeStr::from_bytes(RESOURCE_SOUND), transfer: false, ops: 0 },
-    CapSpec { kind: CapKind::Endpoint, perms: CapPerms::WRITE, target: MaybeStr::from_bytes(RESOURCE_TIME), transfer: false, ops: 0 },
+    CapSpec { kind: CapKind::Endpoint, perms: CapPerms::READ, target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_AUDIO), transfer: false, actuator: false, ops: 0 },
+    CapSpec { kind: CapKind::Endpoint, perms: CapPerms::RW, target: MaybeStr::from_bytes(RESOURCE_SOUND), transfer: false, actuator: false, ops: 0 },
+    CapSpec { kind: CapKind::Endpoint, perms: CapPerms::WRITE, target: MaybeStr::from_bytes(RESOURCE_TIME), transfer: false, actuator: false, ops: 0 },
 ];
-
-/// Frame budget of `MCPD.ELF`: image, stack, page tables, the hardened
-/// allocator's size-class blocks (the codec allocates), the line buffer, the
-/// proposals and the warrant ledger.
-pub(super) const MCPD_MEM_PAGES: u32 = 160;
 
 /// `MCPD.ELF`'s authority: the call right on `endpoint.decisions` with
 /// `transfer` (the receipts, and the per-call warrants it derives from the
 /// endpoints it fronts), `READ` on `entropy` (its boot epoch and the
 /// allocator's seed), [`PEER_IDENTITY`] (`node_dh` also feeds the warrant root),
-/// and its view of the topology ([`INSPECT_MCP_CAP`]: the endpoints it fronts).
+/// its view of the topology ([`INSPECT_MCP_CAP`]: the endpoints it fronts) and
+/// [`NET_DIAL`] (the client it serves over the link).
 pub(super) const MCPD_CAPS: &[CapSpec] = &[
     DECISIONS_LEND,
     ENTROPY_READ,
     PEER_IDENTITY,
     INSPECT_MCP_CAP,
+    NET_DIAL,
 ];
-
-/// Frame budget of `SSHD.ELF`: image, stack, page tables, the hardened
-/// allocator's blocks (packets, events, a session's buffers) and the mappings
-/// of the four pipes a command takes.
-pub(super) const SSHD_MEM_PAGES: u32 = 192;
 
 /// `SSHD.ELF`'s authority: `READ` on `entropy` (the DRBG: the ephemeral keys)
 /// and `READ` and `WRITE` on `keys` masked to open a key, read its public part
@@ -130,7 +188,8 @@ pub(super) const SSHD_MEM_PAGES: u32 = 192;
 /// the network), the `/fat` tree read-write ([`FAT_RW`]),
 /// the right to start the tool image a command runs as (`TOOLBOX.ELF`; with
 /// Kconfig `SSHD_COREUTIL_EXEC` also `COREUTIL.ELF`, see [`sshd_caps`]) and
-/// the kernel's view of the signed topology's logins ([`INSPECT_LOGINS_CAP`]).
+/// the kernel's view of the signed topology's logins ([`INSPECT_LOGINS_CAP`]) and
+/// the right to listen ([`NET_SERVE`]): it dials nobody.
 /// `/fat` is its own directory: its log and the images it checks before a
 /// start are files there.
 ///
@@ -156,8 +215,9 @@ pub(super) const SSHD_CAPS: &[CapSpec] = &[
     ENTROPY_READ,
     KEYS_SIGNER,
     FAT_RW,
-    CapSpec { kind: CapKind::Node, perms: CapPerms::EXEC, target: MaybeStr::from_bytes(TASK_TOOLBOX_IMAGE), transfer: false, ops: 0 },
+    CapSpec { kind: CapKind::Node, perms: CapPerms::EXEC, target: MaybeStr::from_bytes(TASK_TOOLBOX_IMAGE), transfer: false, actuator: false, ops: 0 },
     INSPECT_LOGINS_CAP,
+    NET_SERVE,
 ];
 
 /// [`SSHD_CAPS`] with the right to start `COREUTIL.ELF` (Kconfig `SSHD_COREUTIL_EXEC`).
@@ -165,7 +225,8 @@ pub(super) const SSHD_CAPS_COREUTIL: &[CapSpec] = &[
     ENTROPY_READ,
     KEYS_SIGNER,
     FAT_RW,
-    CapSpec { kind: CapKind::Node, perms: CapPerms::EXEC, target: MaybeStr::from_bytes(TASK_TOOLBOX_IMAGE), transfer: false, ops: 0 },
-    CapSpec { kind: CapKind::Node, perms: CapPerms::EXEC, target: MaybeStr::from_bytes(TASK_COREUTIL_IMAGE), transfer: false, ops: 0 },
+    CapSpec { kind: CapKind::Node, perms: CapPerms::EXEC, target: MaybeStr::from_bytes(TASK_TOOLBOX_IMAGE), transfer: false, actuator: false, ops: 0 },
+    CapSpec { kind: CapKind::Node, perms: CapPerms::EXEC, target: MaybeStr::from_bytes(TASK_COREUTIL_IMAGE), transfer: false, actuator: false, ops: 0 },
     INSPECT_LOGINS_CAP,
+    NET_SERVE,
 ];

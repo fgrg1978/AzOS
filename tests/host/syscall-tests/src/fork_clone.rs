@@ -155,6 +155,25 @@ fn a_fork_shares_each_anonymous_frame_read_only_on_both_sides() {
     done(pt);
 }
 
+/// A cut that takes two records of one object frees the object once.
+/// Mutant `cut-frees-twice`.
+#[test]
+fn split_object_freed_once() {
+    use azos_mm::{anon_obj, pager};
+    let _g = serial();
+    let pt = space();
+    let base = map(4);
+    let r = azos_sched::shim_space(pt);
+    pager::protect_range(r, base, base + 2 * PAGE_SIZE, false).expect("two records");
+    assert_eq!(pager::shim_mappings(r), 2);
+    pager::release_range(r, base, base + 4 * PAGE_SIZE).expect("one pass");
+    let (a, b) = (anon_obj::create(1, 1).expect("object"), anon_obj::create(1, 1).expect("object"));
+    assert_ne!(a.id(), b.id(), "one object was handed out twice");
+    a.destroy(pt);
+    b.destroy(pt);
+    done(pt);
+}
+
 /// A slot run that reaches the inline window from below is refused: the chunk words there are not those pages' slots.
 #[test]
 fn a_slot_run_reaching_the_inline_window_from_below_is_refused() {
@@ -163,9 +182,7 @@ fn a_slot_run_reaching_the_inline_window_from_below_is_refused() {
     let pt = space();
     let first = PER_CHUNK + 8;
     let after = first + SLOTS_INLINE;
-    let h = anon_obj::create(first, SLOTS_INLINE).expect("object");
-    // SAFETY: `h` lives until the `destroy` below.
-    let o = unsafe { anon_obj::get(h) };
+    let o = anon_obj::create(first, SLOTS_INLINE).expect("object");
     let mut spare = Spare::take(pt, o.missing(after + 4)).expect("a chunk");
     assert!(o.slot_fill(after + 4, &mut spare).is_some(), "the chunk past the window is there");
     drop(spare);
@@ -174,8 +191,7 @@ fn a_slot_run_reaching_the_inline_window_from_below_is_refused() {
     assert!(o.run(after, 8).is_some(), "a run wholly past the window is the chunk's");
     let inside = o.run(first, SLOTS_INLINE).expect("a run wholly inside the window");
     assert!(core::ptr::eq(&inside[0], o.slot(first).unwrap()), "and it is the inline slots");
-    // SAFETY: nothing else names `h`.
-    unsafe { anon_obj::destroy(h, pt) };
+    o.destroy(pt);
     done(pt);
 }
 

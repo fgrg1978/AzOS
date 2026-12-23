@@ -55,9 +55,14 @@ pub trait PageSource {
     /// `len` bytes, a page multiple at the allocator's alignment, and their physical address. `None` when nothing is free.
     fn alloc(&self, len: usize) -> Option<u64>;
     fn free(&self, pa: u64, len: usize);
+    /// `len` bytes whose last byte is at or below `top`, taken where that is cheap to ask (the allocator's lists of low addresses), not from the calling CPU's own node.
+    /// The outer `None` says this source cannot ask and [`alloc_below`] tries blocks one by one; the inner `None` is no such run.
+    fn alloc_within(&self, _len: usize, _top: u64) -> Option<Option<u64>> {
+        None
+    }
 }
 
-/// `len` bytes from `src` at or below `mask` (inclusive top the device can reach). `mask == u64::MAX` skips the check. `mask < len - 1`, or no fit in the first [`MAX_MISSES`] + 1 blocks, is [`DmaError::NeedsBounce`] and every block taken goes back. An empty source is [`DmaError::NoMemory`].
+/// `len` bytes from `src` at or below `mask` (inclusive top the device can reach). `mask == u64::MAX` skips the check. `mask < len - 1`, or no run below `mask` ([`PageSource::alloc_within`]) or no fit in the first [`MAX_MISSES`] + 1 blocks, is [`DmaError::NeedsBounce`] and every block taken goes back. An empty source is [`DmaError::NoMemory`], except that a source that can be asked ([`PageSource::alloc_within`]) answers [`DmaError::NeedsBounce`] for a source with nothing at all. Canary `alloc-below-loop-canary`: a source that can ask is not asked.
 pub fn alloc_below<S: PageSource>(src: &S, mask: u64, len: usize) -> Result<u64, DmaError> {
     if len == 0 {
         return Err(DmaError::BadRange);
@@ -68,6 +73,11 @@ pub fn alloc_below<S: PageSource>(src: &S, mask: u64, len: usize) -> Result<u64,
     // A block at address 0 would still stick out past `mask` (`DMA_UNREACHABLE`). Allocating cannot help.
     if mask < len as u64 - 1 {
         return Err(DmaError::NeedsBounce);
+    }
+    if !cfg!(feature = "alloc-below-loop-canary") {
+        if let Some(found) = src.alloc_within(len, mask) {
+            return found.ok_or(DmaError::NeedsBounce);
+        }
     }
     // Hold the misses until a fit shows up. Freeing one immediately hands that same block back on the next `alloc`.
     let reach = AddrRange::new(0, mask.saturating_add(1));

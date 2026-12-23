@@ -18,12 +18,12 @@ pub(crate) fn install_robot_payload_and_sensors(dtb_ptr: usize) {
     kprintln!();
 
     #[cfg(feature = "use-robot")]
-    azos_behavior::payload::payload_init();
-    #[cfg(feature = "use-robot")]
-    kprintln!("[PAYLOAD] E04: spray GPIO{}, gripper PWM ch{}, cam-trig GPIO{}",
-        azos_behavior::payload::PAYLOAD_GPIO_SPRAY,
-        azos_behavior::payload::PAYLOAD_PWM_GRIPPER,
-        azos_behavior::payload::PAYLOAD_GPIO_CAM_TRIGGER);
+    if azos_behavior::payload::payload_init() {
+        kprintln!("[PAYLOAD] E04: spray GPIO{}, gripper PWM ch{}, cam-trig GPIO{}",
+            azos_behavior::payload::PAYLOAD_GPIO_SPRAY,
+            azos_behavior::payload::PAYLOAD_PWM_GRIPPER,
+            azos_behavior::payload::PAYLOAD_GPIO_CAM_TRIGGER);
+    }
 
     #[cfg(feature = "use-robot")]
     azos_robot::robot_init();
@@ -106,10 +106,10 @@ pub(crate) fn install_robot_payload_and_sensors(dtb_ptr: usize) {
 
     #[cfg(feature = "use-robot")]
     azos_robot_drivers::esc::esc_init(4);
-    // `RcMode::Sbus` stays in failsafe (`rc_read` returns `None`) until `rc_feed_byte` decodes a frame. Simulated would look ready and link-loss would never fire.
-    #[cfg(all(feature = "rc-input", not(any(feature = "starfive", feature = "spacemit", feature = "rpi5"))))]
+    // `RcMode::Sbus` stays in failsafe (`rc_read` returns `None`) until `rc_feed_byte` decodes a frame. Simulated would look ready and link-loss would never fire: only a QEMU image has no receiver to wait for.
+    #[cfg(all(feature = "rc-input", feature = "qemu", not(any(feature = "starfive", feature = "spacemit", feature = "rpi5"))))]
     azos_robot_drivers::rc::rc_init(azos_robot_drivers::rc::RcMode::Simulated);
-    #[cfg(all(feature = "rc-input", any(feature = "starfive", feature = "spacemit", feature = "rpi5")))]
+    #[cfg(all(feature = "rc-input", not(all(feature = "qemu", not(any(feature = "starfive", feature = "spacemit", feature = "rpi5"))))))]
     azos_robot_drivers::rc::rc_init(azos_robot_drivers::rc::RcMode::Sbus);
     kprintln!();
 }
@@ -140,6 +140,8 @@ pub(crate) fn bring_up_robot(dtb_ptr: usize) {
     #[cfg(feature = "rtc-pcf8563")]
     boot::rtc::install_i2c();
     install_robot_payload_and_sensors(dtb_ptr);
+    #[cfg(feature = "camera")]
+    camera_pool_init();
     #[cfg(feature = "use-robot")]
     camera_capture_init();
 

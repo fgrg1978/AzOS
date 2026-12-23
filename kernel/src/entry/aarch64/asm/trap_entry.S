@@ -62,10 +62,9 @@
 // src/cpu/cfi.rs, "Per-process keys").
 .equ PAC_USER,         {pac_user}
 
-// Publish the TTBR0_EL1 base `\root` names as this PE's root, fenced, before
-// the `msr` that installs it: the page-table free check (`Mmu::root_holders`,
-// arch/aarch64/src/tlb.rs) either sees it or this PE's walks see the freer's
-// stores. TPIDR_EL1 is the PE's index; AZOS_HART_TTBR0 is NR_CPUS long. Clobbers
+// Publish the TTBR0_EL1 base `\root` names as this PE's root before the `msr`
+// that installs it (arch/aarch64/src/tlb.rs). DSB: a DMB does not order the
+// store before the table walks of the new root. TPIDR_EL1 is the PE's index; AZOS_HART_TTBR0 is NR_CPUS long. Clobbers
 // x10-x12 (dead on both exits: the GPRs reload from the frame, or are zeroed).
 .macro PUBLISH_ROOT root
     mrs     x10, tpidr_el1
@@ -73,9 +72,9 @@
     b.hs    .Lpublished_\@
     adrp    x11, AZOS_HART_TTBR0
     add     x11, x11, :lo12:AZOS_HART_TTBR0
-    and     x12, \root, #0x0000fffffffffffe
+    and     x12, \root, #{baddr_mask}
     str     x12, [x11, x10, lsl #3]
-    dmb     ish
+    dsb     ish
 .Lpublished_\@:
 .endm
 
@@ -93,6 +92,8 @@
 .equ VEC_IRQ_CUR,  {vec_irq_cur}
 .equ VEC_SYNC_LO,  {vec_sync_lo}
 .equ VEC_IRQ_LO,   {vec_irq_lo}
+.equ VEC_SERR_CUR, {vec_serr_cur}
+.equ VEC_SERR_LO,  {vec_serr_lo}
 
 
 // ── Per-process PAC keys at the EL0 boundary (Kconfig A64_PAUTH_PROC_KEYS) ───
@@ -326,7 +327,7 @@ TRAP_SLOT serr_cur_sp0,  0x13
 TRAP_SLOT_CUR sync_cur_spx,  VEC_SYNC_CUR
 TRAP_SLOT_CUR irq_cur_spx,   VEC_IRQ_CUR
 TRAP_SLOT_CUR fiq_cur_spx,   0x16
-TRAP_SLOT_CUR serr_cur_spx,  0x17
+TRAP_SLOT_CUR serr_cur_spx,  VEC_SERR_CUR
 .if SYSCALL_LEAN
 // The one slot a syscall arrives through: a native task's `svc` (ESR_EL1.EC
 // equal to its frame's tag, see TF_OFF_TAG above) goes to `_svc_native`;
@@ -352,7 +353,7 @@ TRAP_SLOT_EL0 sync_lower64,  VEC_SYNC_LO
 .endif
 TRAP_SLOT_EL0 irq_lower64,   VEC_IRQ_LO
 TRAP_SLOT_EL0 fiq_lower64,   0x1a
-TRAP_SLOT_EL0 serr_lower64,  0x1b
+TRAP_SLOT_EL0 serr_lower64,  VEC_SERR_LO
 TRAP_SLOT sync_lower32,  0x1c
 TRAP_SLOT irq_lower32,   0x1d
 TRAP_SLOT fiq_lower32,   0x1e

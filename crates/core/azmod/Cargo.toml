@@ -54,10 +54,19 @@ kit-stubs-all-canary = ["host"]
 hardening-ignored-canary = ["host"]
 # an x86_64 kit stub out of reach jumps through r11, not the module's retpoline;
 far-stub-bare-canary = ["host"]
-# a module may import a kit symbol of a minor later than its note's.
+# a module may import a kit symbol of a minor later than its note's;
 import-since-ignored-canary = ["host"]
+# a module's rollback floor rises before its entry runs, not after it returned;
+floor-before-entry-canary = ["host"]
+# a floor that could not be kept stops no module, whatever the posture;
+unkept-floor-ignored-canary = ["host"]
+# a start confirms its floor more than once.
+starting-keeps-canary = []
 
 [dependencies]
 azos_crypto = { path = "../crypto", default-features = false }
 azos_relobj = { path = "../relobj", optional = true }
 azos_drvkit = { path = "../../drivers/kit", optional = true }
+
+[lints]
+workspace = true

@@ -251,8 +251,8 @@ class Watch(unittest.TestCase):
             p = "%s.stall-%s.txt" % (self.prefix, n)
             test_debug.write(p, "dump\n")
             produced.append(p)
-        if self.die_between:
-            raise BrokenPipeError(32, "Broken pipe")
+            if self.die_between:
+                raise BrokenPipeError(32, "Broken pipe")
 
     def run_watch(self, script, **kw):
         p = subprocess.Popen(["sh", "-c", script])
@@ -290,6 +290,7 @@ class Watch(unittest.TestCase):
         self.assertTrue(os.path.exists(self.prefix + ".stall-error.txt"))
         self.assertIn("Broken pipe", test_debug.read(self.prefix + ".stall-error.txt"))
         self.assertTrue(os.path.exists(self.prefix + ".stall-a.txt"))
+        self.assertFalse(os.path.exists(self.prefix + ".stall-b.txt"))
 
     def test_quiet_after_the_marker_takes_no_dump(self):
         script = "echo MARK >> '%s'; sleep 2.5" % self.log

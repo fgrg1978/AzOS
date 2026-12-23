@@ -9,16 +9,15 @@ pub(super) fn robust_shm_word_of(proc_id: u32, va: u64) -> Option<(u32, u32)> {
     Some((region, u32::try_from(off).ok()?))
 }
 
-/// Called with the MemObj table held, never from an interrupt.
-fn mapping_protect(root: usize, va: usize, pages: usize, write: bool) -> usize {
-    let end = va.saturating_add(pages.saturating_mul(azos_arch::PAGE_SIZE));
-    azos_mm::vmm::set_user_range_write(root, va, end, write)
-}
-
 /// No frame is freed. Called with the MemObj table held, never from an interrupt (`KERNEL_PT`'s plain lock).
 fn mapping_unmap(root: usize, va: usize, pages: usize) {
     let end = va.saturating_add(pages.saturating_mul(azos_arch::PAGE_SIZE));
     azos_mm::vmm::unmap_user_range_keep(root, va, end);
+}
+
+/// [`mapping_unmap`], and the pages whose leaf read written (`vmm::leaf_written`): bit `i` is the page at `va + i * PAGE_SIZE`.
+fn mapping_unmap_written(root: usize, va: usize, pages: usize) -> u64 {
+    azos_mm::vmm::unmap_user_range_written(root, va, pages)
 }
 
 /// The take's shootdown, with no lock held.
@@ -69,6 +68,12 @@ pub(crate) fn create_ioring_worker_task() {
 
 /// Before the first user task.
 pub(super) fn install_lazy_wakeups() {
+    azos_ipc::lend::set_hooks(
+        azos_sched::port_lend::publisher,
+        azos_sched::port_lend::urge_of,
+        azos_sched::port_lend::lend,
+        azos_sched::port_lend::unlend,
+    );
     if azos_limits::LAZY_START {
         azos_ipc::endpoint::set_claim_hook(|ep| {
             azos_ipc::lazy_wake::claimed(ep);
@@ -83,16 +88,37 @@ fn lease_swept(id: u32, owner: u32) {
     azos_syscall::file_lease::lease_swept(id, owner);
 }
 
+fn share_swept(resource: u32, owner: u32, kept: azos_caps::cap::CapPerms) {
+    if canary!("shm-revoke-skip") {
+        return;
+    }
+    azos_ipc::memobj::memobj_warrant_swept_keeping(resource, owner, kept);
+}
+
+const _: () = assert!(azos_caps::cap::objref::SOCKET.idx_bits() == azos_net::socket::SOCKET_ID.idx_bits());
+
+fn sweep_socket_handles(index: u32) {
+    for kind in azos_abi::cap::ty::SOCKETS {
+        azos_caps::cap::objref::sweep_index(kind, index);
+    }
+}
+
 #[inline(always)]
 pub(super) fn install_memobj_hooks() {
     // Before the first user task. The take clears a leaf under the object table and shoots it down after.
     azos_ipc::memobj::install_host();
     azos_ipc::memobj::set_unmap_hook(mapping_unmap);
+    azos_ipc::memobj::set_unmap_written_hook(mapping_unmap_written);
     azos_ipc::memobj::set_take_hooks(azos_mm::vmm::clear_user_leaf_unflushed, take_shoot);
-    azos_ipc::memobj::set_protect_hook(mapping_protect);
+    azos_ipc::memobj::set_protect_hook(azos_mm::vmm::protect_memobj_mapping);
+    azos_ipc::memobj::set_reap_hook(azos_syscall::file_map::reap_idle_window);
+    if azos_limits::MM_HW_DIRTY {
+        azos_ipc::memobj::set_dirty_hook(azos_mm::vmm::harvest_user_dirty);
+    }
     azos_caps::cap_store::set_move_hook(azos_ipc::memobj::memobj_moved);
-    azos_caps::cap_store::set_move_claim_hook(azos_syscall::handlers::socket_move_claim);
-    azos_caps::cap_store::set_swept_hook(azos_ipc::memobj::memobj_warrant_swept);
+    azos_caps::cap_store::set_move_claim_hook(azos_syscall::handlers::move_claim);
+    azos_caps::cap_store::set_swept_hook(share_swept);
+    azos_net::socket::set_sweep_hook(sweep_socket_handles);
     azos_caps::cap_store::set_lease_hook(lease_swept);
     azos_mm::pager::set_private_lease_hook(azos_syscall::file_map::private_lease);
 }

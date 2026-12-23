@@ -20,30 +20,44 @@
 //! record) and refuses a clock it does not serve (only `MONO` today). The
 //! server reads the same two fields in the descriptor it receives: that is
 //! the deadline-inheritance hook (a server working for a caller does not
-//! outlive the caller's deadline). The kernel always copies the whole
-//! struct. The register-only fast path (`fastpath.rs`, at most four words)
+//! outlive the caller's deadline). The kernel reads the descriptor's header,
+//! then as much of the struct as the header declares, never more than its own. The register-only fast path (`fastpath.rs`, at most four words)
 //! carries no deadline.
 //!
 //! The descriptor also carries a provenance label (innovation B4): a set of
 //! principal kinds the value in the message has passed through, one bit per
-//! kind ([`principal_bit`]). Labels only grow along a path: the kernel ORs
+//! kind ([`principal_bit`]), and [`LABEL_REMOTE`] for a node crossing.
+//! Labels only grow along a path: the kernel ORs
 //! the sender's own principal into the label of every message it sends or
 //! replies with ([`send_label`]), a holder that forwards data puts the label
 //! it received into what it sends, and only a one-shot `declassify` warrant
 //! lowers it. The effect gate holds a physical effect to the most restrictive
 //! envelope among the kinds in the label of the request that caused it.
 
+use crate::cap::CapPerms;
 use crate::version::{check, Header};
 
 /// The descriptor's major ([`crate::version`]).
 pub const MSG_MAJOR: u16 = 1;
+/// Minor 1 of the descriptor: `origin` and `label_wide`, zero. One constant per published minor,
+/// unique and in sequence.
+pub const MSG_MINOR_ORIGIN: u16 = 1;
+/// Minor 2 of the descriptor: a capability entry's handle is 64 bits and the fixed fields come
+/// before the arrays.
+pub const MSG_MINOR_HANDLE64: u16 = 2;
+/// Minor 3 of the descriptor: `endpoint`, before the arrays.
+pub const MSG_MINOR_ENDPOINT: u16 = 3;
 /// The descriptor's minor.
-pub const MSG_MINOR: u16 = 1;
-/// The oldest minor a reader of this ABI takes: the kernel reads the whole
-/// struct, so a writer of minor 0 (shorter) is refused.
-pub const MSG_MIN_MINOR: u16 = 1;
-/// The bytes of the fields of [`MSG_MIN_MINOR`]: a shorter descriptor is refused.
-pub const MSG_MIN_SIZE: usize = core::mem::size_of::<MsgDesc>();
+pub const MSG_MINOR: u16 = MSG_MINOR_ENDPOINT;
+/// The oldest minor a reader of this ABI takes: a writer of an earlier layout
+/// is refused, never read as this one.
+pub const MSG_MIN_MINOR: u16 = 3;
+/// The bytes of the fields of [`MSG_MIN_MINOR`]: a shorter descriptor is refused. A number, since `MsgDesc` grows with a
+/// later minor.
+pub const MSG_MIN_SIZE: usize = 320;
+const _: () = assert!(MSG_MIN_SIZE <= core::mem::size_of::<MsgDesc>());
+/// The most bytes a descriptor of this major may declare, whatever its minor.
+pub const MSG_MAX_SIZE: usize = 1024;
 /// The header a writer of this ABI fills in [`MsgDesc::version`].
 pub const MSG_VERSION: Header = Header::new(MSG_MAJOR, MSG_MINOR, core::mem::size_of::<MsgDesc>());
 /// ABI ceiling on inline words (the kernel's Kconfig value is at most this).
@@ -56,16 +70,40 @@ pub const CAP_MODE_MOVE: u8 = 1;
 /// Entry mode: DUP (the receiver gets a copy, rights possibly lowered; the
 /// sender keeps its own).
 pub const CAP_MODE_DUP: u8 = 2;
+/// Entry mode bit, ORed with MOVE or DUP: the receiver gets the rights the
+/// sender holds. [`CapDesc::rights`] is then 0; a rights value is never read
+/// as "same".
+pub const CAP_MODE_SAME_RIGHTS: u8 = 4;
 
 /// Message flag: a refused transfer leaves the sender's MOVE entries in
 /// place. Without it they are consumed (revoked) on a refusal.
 pub const MSG_KEEP: u32 = 1 << 0;
+/// Reserved message flag: the message hands a service's state over to its
+/// successor, `words[`[`HANDOVER_SCHEMA_WORD`]`]` the id of the state's schema.
+/// Not in [`MSG_SEND_FLAGS`]: a send that carries it is refused with `Invalid`
+/// until the kernel serves it. No layout changes: the descriptor stays at
+/// [`MSG_MINOR`].
+pub const MSG_HANDOVER: u32 = 1 << 1;
+/// The inline word that names the schema of a [`MSG_HANDOVER`] message.
+pub const HANDOVER_SCHEMA_WORD: usize = 0;
+/// The flags a task may set on a send; the others are the kernel's or
+/// reserved. Canary `msg-handover-known-canary`: [`MSG_HANDOVER`] is one.
+pub const MSG_SEND_FLAGS: u32 = MSG_KEEP | if cfg!(feature = "msg-handover-known-canary") { MSG_HANDOVER } else { 0 };
 /// Message flag (kernel-set on receive): [`MsgDesc::badge`] is meaningful
 /// (the call came through ABI v2; a v1 call carries no badge).
 pub const MSG_BADGED: u32 = 1 << 31;
 /// Message flag (kernel-set on an accept): another call is queued for the
 /// accepting server, so its next poll accept finds one.
 pub const MSG_MORE: u32 = 1 << 30;
+/// The word an accept names an endpoint by, [`MsgDesc::endpoint`] and `a1` of
+/// the register form: its resource number in bits 0 to 31 and its generation
+/// above, so an endpoint that reuses the number has another word. Compare it
+/// whole. A server learns the word of a handle it serves with from
+/// `SYS_CAP_INFO` (`CAP_INFO_QUERY`). 0 names no endpoint.
+pub const fn endpoint_word(resource: u32, generation: u32) -> u64 {
+    resource as u64 | (generation as u64) << 32
+}
+
 /// The deadline an effect is held to when the call that causes it carries one:
 /// the op's own `#[deadline_ns]` (`op_deadline_ns`, 0 = none declared) or the
 /// time `left_ns` of the call's deadline (`None`: the call carries none),
@@ -100,15 +138,20 @@ pub const LABEL_SERVICE: u32 = 1 << 1;
 pub const LABEL_USER: u32 = 1 << 2;
 /// Label bit: an AI agent (`PrincipalKind::Agent`).
 pub const LABEL_AGENT: u32 = 1 << 3;
-/// Label bit: the data crossed a node boundary (an RPC session). A taint, not
+/// Label bit: the data crossed a node boundary (RPC or network receive). A taint, not
 /// a principal: no `PrincipalKind` has it, so it ranks below every principal
 /// bit in [`inherited_principal`] (a child's kind never comes from it alone)
 /// and [`principal_bit`] never answers it.
 pub const LABEL_REMOTE: u32 = 1 << 4;
-/// The bits a kernel knows. The rest of the word is reserved: a descriptor
-/// that sets one is refused (`Invalid`), so a later kind cannot be mistaken
-/// for nothing.
+/// The bits a kernel knows. A descriptor with any other bit is refused
+/// (`Invalid`). Adding a label and extending this mask is an additive minor.
 pub const LABEL_KNOWN: u32 = LABEL_SYSTEM | LABEL_SERVICE | LABEL_USER | LABEL_AGENT | LABEL_REMOTE;
+
+/// `label_wide` bits 0..=31: integrity and channel provenance, including the
+/// range of the narrow label. No wide-label bit is served yet.
+pub const LABEL_WIDE_INTEGRITY_MASK: u64 = 0x0000_0000_ffff_ffff;
+/// `label_wide` bits 32..=63: secrecy classes. No producer or policy reader yet.
+pub const LABEL_WIDE_SECRECY_MASK: u64 = 0xffff_ffff_0000_0000;
 
 /// The label bit of a principal kind (`PrincipalKind` as a `u8`: System 0,
 /// Service 1, User 2, Agent 3); 0 for a kind this ABI does not know.
@@ -144,15 +187,20 @@ pub const fn send_label(label: u32, sender: u32) -> u32 {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CapDesc {
-    /// The sender's handle; the receiver's handle on receive.
-    pub handle: u32,
+    /// The sender's opaque handle word; the receiver's sealed word on receive. A word with a bit past a handle's width names no
+    /// handle: the entry is refused as a stale one.
+    pub handle: u64,
     /// [`CAP_MODE_MOVE`] (the sender needs `TRANSFER` on the capability) or
-    /// [`CAP_MODE_DUP`] (`TRANSFER` and `DUP`).
+    /// [`CAP_MODE_DUP`] (`TRANSFER` and `DUP`), optionally with
+    /// [`CAP_MODE_SAME_RIGHTS`].
     pub mode: u8,
     /// Reserved, 0.
     pub _pad: u8,
-    /// Rights the receiver gets (`CapPerms` bits), 0 for the sender's own.
+    /// The rights the receiver gets, a nonzero subset of the sender's with
+    /// only bits of `CapPerms::ALL`; 0 with [`CAP_MODE_SAME_RIGHTS`] set.
     pub rights: u16,
+    /// Reserved, 0.
+    pub _pad2: u32,
     /// A deadline for the receiver's copy: absolute nanoseconds on the MONO
     /// clock (the unit of `Warrant::expiry_ns`), 0 = the sender's own (none if
     /// it has none). Never later than the sender's: the kernel takes the
@@ -164,6 +212,82 @@ pub struct CapDesc {
     pub expiry_ns: u64,
 }
 
+/// A capability entry the kernel accepts, decoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CapEntry {
+    /// The entry's layout-checked word, before opening it with the sender's mask.
+    pub handle: crate::cap::CapHandle,
+    /// [`CAP_MODE_DUP`]: a copy, not a move.
+    pub dup: bool,
+    /// The rights asked for; `None` keeps the sender's ([`CAP_MODE_SAME_RIGHTS`]).
+    pub rights: Option<CapPerms>,
+    /// The entry's deadline, as written.
+    pub expiry_ns: u64,
+}
+
+/// Why an entry is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapDescError {
+    /// A mode, pad or rights value no entry may carry.
+    Invalid,
+    /// A handle word with a bit past a handle's width: it names no handle.
+    Stale,
+}
+
+impl CapDesc {
+    /// The entry as the kernel takes it: a mode of [`CAP_MODE_MOVE`] or
+    /// [`CAP_MODE_DUP`], optionally with [`CAP_MODE_SAME_RIGHTS`] and no other
+    /// bit, both pads zero, rights that [`wanted_rights`] accepts
+    /// and a handle word [`handle_word`](Self::handle_word) names, checked in
+    /// that order.
+    ///
+    /// [`wanted_rights`]: Self::wanted_rights
+    pub fn decode(&self) -> Result<CapEntry, CapDescError> {
+        let dup = match self.mode & !CAP_MODE_SAME_RIGHTS {
+            CAP_MODE_MOVE => false,
+            CAP_MODE_DUP => true,
+            _ => return Err(CapDescError::Invalid),
+        };
+        if !self.pads_zero() {
+            return Err(CapDescError::Invalid);
+        }
+        let rights = self.wanted_rights().ok_or(CapDescError::Invalid)?;
+        let handle = crate::cap::CapHandle::from_wire(self.handle).ok_or(CapDescError::Stale)?;
+        Ok(CapEntry { handle, dup, rights, expiry_ns: self.expiry_ns })
+    }
+
+    /// The entry's handle as a [`crate::cap::HandleWord`], or `None` when the
+    /// word has a bit past a handle's width: it names no handle, and is never
+    /// cut down to one that does.
+    #[inline]
+    pub const fn handle_word(&self) -> Option<crate::cap::HandleWord> {
+        match crate::cap::CapHandle::from_wire(self.handle) {
+            Some(h) => Some(h.to_word()),
+            None => None,
+        }
+    }
+
+    /// Both reserved fields are zero.
+    #[inline]
+    pub const fn pads_zero(&self) -> bool {
+        self._pad == 0 && self._pad2 == 0
+    }
+
+    /// The rights the entry asks for: `Some(None)` keeps the sender's
+    /// ([`CAP_MODE_SAME_RIGHTS`] with `rights` 0), `Some(Some(r))` narrows to
+    /// `r`, and `None` refuses the entry: 0 without the bit, any value with
+    /// it, or a bit outside [`CapPerms::ALL`].
+    #[inline]
+    pub fn wanted_rights(&self) -> Option<Option<CapPerms>> {
+        let same = self.mode & CAP_MODE_SAME_RIGHTS != 0;
+        match self.rights {
+            0 if same => Some(None),
+            r if same || r == 0 || r & !(CapPerms::ALL.bits() as u16) != 0 => None,
+            r => Some(Some(CapPerms::from_bits_truncate(r as u8))),
+        }
+    }
+}
+
 /// The descriptor.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -171,20 +295,23 @@ pub struct MsgDesc {
     /// [`MSG_VERSION`] from a writer of this ABI; a reader checks it against
     /// [`MSG_MAJOR`], [`MSG_MIN_MINOR`] and [`MSG_MIN_SIZE`].
     pub version: Header,
-    /// Inline words used, `0..=` the kernel's `IPC_MSG_INLINE_WORDS`.
+    /// Inline words used, `0..=` the kernel's `IPC_MSG_INLINE_WORDS`. The
+    /// words past it mean nothing in any version and never travel.
     pub n_words: u8,
-    /// Capability entries used, `0..=` the kernel's `IPC_MSG_MAX_CAPS`.
+    /// Capability entries used, `0..=` the kernel's `IPC_MSG_MAX_CAPS`. The
+    /// entries past it mean nothing in any version and never travel.
     pub n_caps: u8,
+    /// In a call: the most capabilities the caller takes with the reply, up to
+    /// [`MSG_CAPS_MAX`]. A reply that moves more is refused. Zero in a reply.
+    pub reply_caps: u8,
     /// Zero: a descriptor that sets it is refused.
-    pub reserved: u16,
+    pub _pad: u8,
     /// [`MSG_KEEP`] on send; [`MSG_BADGED`], [`MSG_MORE`] and [`MSG_LATE`] on receive.
+    /// A send is refused for any other bit, so a new bit is the one way a sender's
+    /// input grows.
     pub flags: u32,
     /// Kernel-set on receive: the badge of the caller's endpoint capability.
     pub badge: u64,
-    /// Inline data.
-    pub words: [u64; MSG_WORDS_MAX],
-    /// Capabilities.
-    pub caps: [CapDesc; MSG_CAPS_MAX],
     /// The caller's deadline, absolute nanoseconds on `clock_id`; 0 = none.
     /// A call whose deadline has passed is refused with `Deadline` before
     /// it is queued. The server receives the caller's value here.
@@ -192,48 +319,124 @@ pub struct MsgDesc {
     /// The clock `deadline` is read on (`ClockId` raw value; 0 = `MONO`).
     /// Any other clock is refused as unsupported.
     pub clock_id: u32,
-    /// Provenance label ([`LABEL_SYSTEM`] .. [`LABEL_AGENT`]); bits outside
+    /// Provenance label ([`LABEL_SYSTEM`] .. [`LABEL_REMOTE`]); bits outside
     /// [`LABEL_KNOWN`] are reserved, 0. A sender writes the label of the data
     /// it forwards (0 for data of its own); the kernel adds the sender's
     /// principal. The receiver reads the union, and so does the caller in the
     /// answer.
     pub label: u32,
-    /// Minor 1. Kernel-set on receive: the principal the message acts for.
-    /// Zero today, and a descriptor a task sends with it set is refused.
+    /// Reserved for the kernel to identify the principal the message acts for.
+    /// Request-medium provenance (voice, network, user) belongs to the record;
+    /// the request warrant carries the authority ceiling. Zero until served.
     pub origin: u64,
-    /// Minor 1. The label word widened with an integrity component. Zero
-    /// today, and a descriptor that sets it is refused.
+    /// Wide label: integrity/channel in [`LABEL_WIDE_INTEGRITY_MASK`], secrecy
+    /// in [`LABEL_WIDE_SECRECY_MASK`]. Both ranges must be zero until individual
+    /// bits are named and served. Labels provide defence in depth.
     pub label_wide: u64,
+    /// Kernel-set on an accept: the endpoint the call came through
+    /// ([`endpoint_word`]), so a server of several endpoints knows which one a
+    /// caller holds. 0 in an answer; a send that sets it is refused.
+    pub endpoint: u64,
+    /// Inline data.
+    pub words: [u64; MSG_WORDS_MAX],
+    /// Capabilities.
+    pub caps: [CapDesc; MSG_CAPS_MAX],
 }
 
-const _: () = assert!(core::mem::size_of::<CapDesc>() == 16);
+const _: () = assert!(core::mem::size_of::<CapDesc>() == 24);
+const _: () = assert!(core::mem::offset_of!(CapDesc, rights) == 10);
+const _: () = assert!(core::mem::offset_of!(CapDesc, _pad2) == 12);
+const _: () = assert!(core::mem::offset_of!(CapDesc, expiry_ns) == 16);
 const _: () = assert!(core::mem::offset_of!(MsgDesc, n_words) == 8);
+const _: () = assert!(core::mem::offset_of!(MsgDesc, reply_caps) == 10);
 const _: () = assert!(core::mem::offset_of!(MsgDesc, badge) == 16);
-const _: () = assert!(core::mem::offset_of!(MsgDesc, label) == 228);
-const _: () = assert!(core::mem::offset_of!(MsgDesc, origin) == 232);
-const _: () = assert!(core::mem::offset_of!(MsgDesc, label_wide) == 240);
-const _: () = assert!(core::mem::size_of::<MsgDesc>() == 24 + 8 * MSG_WORDS_MAX + core::mem::size_of::<CapDesc>() * MSG_CAPS_MAX + 16 + 16);
+const _: () = assert!(core::mem::offset_of!(MsgDesc, deadline) == 24);
+const _: () = assert!(core::mem::offset_of!(MsgDesc, clock_id) == 32);
+const _: () = assert!(core::mem::offset_of!(MsgDesc, label) == 36);
+const _: () = assert!(core::mem::offset_of!(MsgDesc, origin) == 40);
+const _: () = assert!(core::mem::offset_of!(MsgDesc, label_wide) == 48);
+const _: () = assert!(core::mem::offset_of!(MsgDesc, endpoint) == 56);
+const _: () = assert!(core::mem::offset_of!(MsgDesc, words) == 64);
+const _: () = assert!(core::mem::offset_of!(MsgDesc, caps) == 64 + 8 * MSG_WORDS_MAX);
+const _: () = assert!(core::mem::size_of::<MsgDesc>() == 320);
 const _: () = assert!(core::mem::align_of::<MsgDesc>() == 8);
 
 impl MsgDesc {
     /// The header is one this ABI reads ([`version_ok`](Self::version_ok)),
-    /// the counts are within the ABI ceilings, and neither the reserved
-    /// half-word nor a reserved label bit is set.
+    /// the counts are within the ABI ceilings, and no reserved half-word, pad
+    /// of a used capability entry, unnamed label bit or unserved tail is set.
     pub const fn well_formed(&self) -> bool {
         self.version_ok()
-            && self.reserved == 0
+            && self._pad == 0
+            && (self.reply_caps as usize) <= MSG_CAPS_MAX
             && (self.n_words as usize) <= MSG_WORDS_MAX
             && (self.n_caps as usize) <= MSG_CAPS_MAX
+            && self.cap_pads_zero()
             && self.label & !(if cfg!(feature = "label-remote-unknown-canary") { LABEL_KNOWN & !LABEL_REMOTE } else { LABEL_KNOWN }) == 0
             && self.tail_zero()
     }
 
-    /// The fields of minor 1 are zero: [`origin`](Self::origin) and
-    /// [`label_wide`](Self::label_wide) mean nothing yet. Canary
+    /// The reserved fields of the used capability entries are zero.
+    const fn cap_pads_zero(&self) -> bool {
+        let n = if (self.n_caps as usize) < MSG_CAPS_MAX { self.n_caps as usize } else { MSG_CAPS_MAX };
+        let mut i = 0;
+        while i < n {
+            if !self.caps[i].pads_zero() {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    /// The two words past the label are zero: [`origin`](Self::origin) and
+    /// both ranges of [`label_wide`](Self::label_wide) are unserved. Canary
     /// `msg-tail-ignored-canary`: any value passes.
     #[inline(always)]
     pub const fn tail_zero(&self) -> bool {
-        (self.origin | self.label_wide) == 0 || cfg!(feature = "msg-tail-ignored-canary")
+        (self.origin == 0
+            && self.label_wide & LABEL_WIDE_INTEGRITY_MASK == 0
+            && self.label_wide & LABEL_WIDE_SECRECY_MASK == 0)
+            || cfg!(feature = "msg-tail-ignored-canary")
+    }
+
+    /// The bytes the kernel reads of a descriptor whose header is `declared`:
+    /// what the header declares, never more than its own struct, so a
+    /// shorter one is not read past its end ([`unknown_len`](Self::unknown_len)
+    /// is what a longer one has left). Canary `msg-read-whole-canary`:
+    /// the whole struct.
+    #[inline(always)]
+    pub const fn read_len(declared: Header) -> usize {
+        let own = core::mem::size_of::<MsgDesc>();
+        if (declared.size as usize) < own && !cfg!(feature = "msg-read-whole-canary") {
+            declared.size as usize
+        } else {
+            own
+        }
+    }
+
+    /// The bytes a descriptor whose header is `declared` has past this ABI's
+    /// struct: the fields of a later minor. The kernel takes them only when
+    /// they are all zero, so a call never runs without a field its writer set.
+    /// `None`: more than [`MSG_MAX_SIZE`] declared.
+    #[inline(always)]
+    pub const fn unknown_len(declared: Header) -> Option<usize> {
+        let size = declared.size as usize;
+        if size > MSG_MAX_SIZE {
+            return None;
+        }
+        Some(size.saturating_sub(core::mem::size_of::<MsgDesc>()))
+    }
+
+    /// The descriptor `body`, read after `head` (the header read first and
+    /// validated), carries `head` as its header whatever the second read saw:
+    /// the version the rest of the kernel judges is the one that was read once.
+    #[inline(always)]
+    pub const fn with_header(mut body: MsgDesc, head: Header) -> MsgDesc {
+        if !cfg!(feature = "msg-header-reread-canary") {
+            body.version = head;
+        }
+        body
     }
 
     /// The bytes the kernel writes back into a descriptor whose header is
@@ -248,10 +451,10 @@ impl MsgDesc {
         }
     }
 
-    /// The header names this major, a minor this ABI takes and at least the
-    /// bytes of [`MSG_MIN_SIZE`]. A newer minor's tail past them is not read.
+    /// The header names this major, a minor this ABI takes, at least the bytes
+    /// of [`MSG_MIN_SIZE`] and at most [`MSG_MAX_SIZE`]. A later minor's fields: [`unknown_len`](Self::unknown_len).
     #[inline(always)]
     pub const fn version_ok(&self) -> bool {
-        check(self.version, MSG_MAJOR, MSG_MIN_MINOR, MSG_MIN_SIZE).is_ok()
+        check(self.version, MSG_MAJOR, MSG_MIN_MINOR, MSG_MIN_SIZE).is_ok() && self.version.size as usize <= MSG_MAX_SIZE
     }
 }

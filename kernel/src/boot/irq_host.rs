@@ -9,7 +9,7 @@ use azos_sched::{BlockOutcome, WaitReason};
 pub(crate) struct Host;
 
 impl Host {
-    /// The ISA's chip latches an edge that arrives while a line is masked, so the kernel's lines can be served by the irq thread.
+    /// The ISA's entry hands the kernel's lines to the irq thread.
     pub(crate) const THREADS_KERNEL_LINES: bool = <crate::arch_entry::Entry as azos_arch::ArchEntry>::THREADS_KERNEL_LINES;
 
     /// The irq thread's body for one kernel line: the ISA's own handler body.
@@ -22,12 +22,8 @@ impl Host {
 impl IrqHost for Host {
     type BindError = azos_ipc::irq_bind::BindError;
 
-    fn spawn_pinned(name: &str, entry: fn(usize), cpu: usize, priority: u32) -> bool {
-        let free = azos_sched::free_task_slots() != 0;
-        if free {
-            azos_sched::task_create_affinity(name, entry, cpu, priority, cpu as i8);
-        }
-        free
+    fn spawn_pinned(name: &str, entry: fn(usize), arg: usize, cpu: usize, priority: u32) -> bool {
+        azos_sched::task_create_if_room(name, entry, arg, priority, cpu as i8).is_some()
     }
 
     fn current_tid() -> u32 {
@@ -72,7 +68,7 @@ impl IrqHost for Host {
             azos_sched::task_block_killable(reason) == BlockOutcome::Refused
         });
         let Ok(Some(event)) = waited else { return None };
-        (event.source_type == azos_abi::syscall_nr::PORT_EVENT_IRQ).then_some(event.source_id)
+        (event.source_type == azos_abi::syscall_nr::PORT_EVENT_IRQ).then_some(event.source_id as u32)
     }
 
     fn ack_unmask(line: u32, tid: u32) {
@@ -101,7 +97,7 @@ impl IrqHost for Host {
     }
 }
 
-// The thread exists, is pinned where it was asked, holds its reservation, and every kernel line registered with it is bound to its port, the console's included.
+// Each thread exists (the shared one, and one per `[irq_thread.CLASS]` row), is pinned where it was asked, holds its reservation, and every kernel line registered with it is bound to its port, the console's included.
 #[cfg(feature = "ktest")]
 azos_ktest::ktest_late! {
     fn irq_thread_serves_kernel_lines() {
@@ -110,29 +106,31 @@ azos_ktest::ktest_late! {
             return azos_ktest::skip!("IRQ_THREADED is off: the kernel's lines run in the interrupt handler");
         }
         if !irq_thread::THREADS_LINES {
-            return azos_ktest::skip!("this ISA's chip loses an edge that arrives on a masked line: its kernel lines stay in the interrupt handler");
+            return azos_ktest::skip!("this ISA's kernel lines stay in the interrupt handler");
         }
-        let mut up = None;
-        if !crate::ktest::until_for(10_000, || {
-            up = irq_thread::status();
-            up.is_some()
-        }) {
-            return Err("the irq-thread never came up");
-        }
-        let (tid, cpu, bound) = up.ok_or("the irq-thread never came up")?;
-        let idx = azos_sched::idx_for_tid(tid).ok_or("the irq-thread has no task slot")?;
-        if rt::task_reservation(idx).is_none() {
-            return Err("the irq-thread holds no reservation");
-        }
-        if azos_sched::task_cpu_affinity(tid) != Some(cpu as i8) {
-            return Err("the irq-thread is not pinned to the CPU it reserved on");
-        }
-        if !bound {
-            return Err("a kernel line registered with the irq-thread is not bound to its port");
+        for n in 0..irq_thread::wanted() {
+            let mut up = None;
+            if !crate::ktest::until_for(10_000, || {
+                up = irq_thread::status(n);
+                up.is_some()
+            }) {
+                return Err("an irq-thread never came up");
+            }
+            let (tid, cpu, bound) = up.ok_or("an irq-thread never came up")?;
+            let idx = azos_sched::idx_for_tid(tid).ok_or("an irq-thread has no task slot")?;
+            if rt::task_reservation(idx).is_none() {
+                return Err("an irq-thread holds no reservation");
+            }
+            if azos_sched::task_cpu_affinity(tid) != Some(cpu as i8) {
+                return Err("an irq-thread is not pinned to the CPU it reserved on");
+            }
+            if !bound {
+                return Err("a kernel line registered with an irq-thread is not bound to its port");
+            }
         }
         let console = azos_console::uart::console_irq();
         if !irq_thread::deferred(console) || azos_ipc::irq_bind::irq_bindings_of(console) != 1 {
-            return Err("the console line is not served by the irq-thread");
+            return Err("the console line is not served by an irq-thread");
         }
         Ok(())
     }

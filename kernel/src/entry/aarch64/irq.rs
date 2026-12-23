@@ -9,6 +9,8 @@ use super::*;
 use azos_arch_api::Frame;
 use crate::trap::Kernel;
 
+const _: () = assert!(azos_arch::irq::gic::LPI_INTID_BASE == azos_irq::desc::LPI_INTID_FIRST);
+
 /// Ask for a reschedule, on THIS core, on the way out of this trap
 /// (`crate::trap::RESCHED`): a handler runs on the hart's IRQ stack and may
 /// only raise the flag.
@@ -95,7 +97,7 @@ pub fn fp_survives_interrupt_probe(target_ticks: u64, deadline_cntvct: u64) -> (
 /// `readline` has no lost-wakeup window. Only RX work counts and wakes the
 /// reader. `true` when a task was made ready. No FP: the ring is bytes and
 /// atomics. Run in `handle_irq`, or in the IRQ thread (Kconfig IRQ_THREADED).
-fn pl011_rx() -> bool {
+pub(crate) fn pl011_rx() -> bool {
     let (rx, woke) = Kernel::console_rx();
     if rx {
         PL011_RX_IRQS.fetch_add(1, Ordering::Relaxed);
@@ -111,25 +113,7 @@ fn pl011_rx() -> bool {
 /// acknowledges it at the device here and unmasks it afterwards. The same
 /// bodies `handle_irq` runs inline for a line that is not threaded.
 pub(crate) fn kernel_line_bottom_half(intid: u32) {
-    let pl011 = PL011_RX_INTID.load(Ordering::Relaxed);
-    if intid == pl011 && pl011 != 0 {
-        let _ = pl011_rx();
-    } else if azos_drv_virtio::virtio::net::mmio_irq(intid) {
-        let _ = crate::net_msi_wake();
-    } else if azos_drv_virtio::virtio::blk::irq(intid).is_some() {
-        // A disk request completed; its waiter was woken by TID.
-    } else {
-        #[cfg(feature = "virtio-input")]
-        if let Some(pushed) = azos_drv_virtio::virtio::input::irq(intid) {
-            if pushed {
-                let _ = crate::console_rx_wake();
-            }
-            return;
-        }
-        // Kconfig DRV_VIRTIO_SND: the sound device's virtio-mmio SPI.
-        #[cfg(feature = "virtio-snd")]
-        let _ = crate::boot::snd_irq::line(intid);
-    }
+    let _ = crate::boot::line_handlers::dispatch(intid);
 }
 
 /// What the profiler (Kconfig `PROFILER`) samples of the interrupted code,
@@ -240,29 +224,13 @@ fn handle_irq(_frame: &mut TrapFrame) {
         return;
     }
 
-    // The PL011 console's RX / RX-timeout interrupt (a level SPI routed to
-    // the boot hart; see `boot_hooks::console_irq`). `PL011_RX_INTID` is
-    // 0 when it was not wired, and no INTID that reaches this line is 0
-    // (SGI 0 returned above), so an unwired line never matches.
-    //
-    // Drain, THEN EOI: the line is level on the PL011's RX FIFO level /
-    // timeout status. `pl011_rx` empties the FIFO into the ring the console
-    // readers use and clears RXIC/RTIC; only then is the line low, so the EOI
-    // below does not let the GIC re-pend the same interrupt (the timer arm's
-    // order, for the same reason). Only raise the reschedule flag when a task
-    // was actually dispatched; never `schedule()` from here (IRQ stack).
-    let pl011 = PL011_RX_INTID.load(Ordering::Relaxed);
-    if intid == pl011 && pl011 != 0 {
-        if pl011_rx() {
-            request_resched();
-        }
-        CHIP.complete(cpu as u32, intid);
-        return;
-    }
-
     if intid == INTID_EL1_VIRT_TIMER {
         // The sampling profiler (Kconfig `PROFILER`): the interrupted code.
         crate::prof::on_tick(|| interrupted(_frame));
+        // Kconfig `KHEAP_MTE_ASYNC`: this CPU's own tag-check fault flag, one register read; absent in the other modes.
+        if azos_limits::KHEAP_MTE_ASYNC {
+            azos_mm::kheap::tags_poll();
+        }
         // Re-arm BEFORE EOI, not after. PPI 27 is level-triggered on
         // CNTV_CTL_EL0.ISTATUS, which stays asserted until CNTV_CVAL_EL0
         // moves past CNTVCT_EL0 — EOI only deactivates the GIC's record of
@@ -347,58 +315,8 @@ fn handle_irq(_frame: &mut TrapFrame) {
         if let Some(counter) = LPI_VECTOR_COUNT.get(slot) {
             counter.fetch_add(1, Ordering::Release);
         }
-        // The virtio-pci NIC's vectors (kernel_main's `ItsRoute`, token =
-        // LPI slot): count, open its RX gate, wake `net_poll_task`.
-        // Kconfig DRV_NVME: the NVMe controller's I/O vectors (`azos_drv_block::nvme_boot`,
-        // LPI slots 8..): wake the tasks waiting on a command.
-        #[cfg(feature = "nvme")]
-        if let Some(woke) = azos_drv_block::nvme::msi_irq(slot as u32) {
-            if woke {
-                request_resched();
-            }
-            CHIP.complete(cpu as u32, intid);
-            return;
-        }
-        // Kconfig DRV_AHCI: the SATA host's MSI (`azos_drv_block::ahci_boot`, LPI slot 19, after
-        // the sound function's 18).
-        #[cfg(feature = "ahci")]
-        if let Some(woke) = azos_drv_block::ahci::msi_irq(slot as u32) {
-            if woke {
-                request_resched();
-            }
-            CHIP.complete(cpu as u32, intid);
-            return;
-        }
-        // Kconfig DRV_E1000E / DRV_IGC: an Intel NIC's MSI (LPI slot 16 / 17,
-        // `kernel_main`'s routes, after NVMe's 8-15).
-        if azos_drv_net::net_queue::pci_msi_irq(slot as u32) {
-            if crate::net_msi_wake() {
-                request_resched();
-            }
-            CHIP.complete(cpu as u32, intid);
-            return;
-        }
-        // Kconfig DRV_VIRTIO_SND: the sound function's vector (LPI slot 18).
-        #[cfg(feature = "virtio-snd")]
-        if let Some(woke) = crate::boot::snd_irq::msi(slot as u32) {
-            if woke {
-                request_resched();
-            }
-            CHIP.complete(cpu as u32, intid);
-            return;
-        }
-        if azos_drv_virtio::virtio::net::msi_irq(slot as u32) && crate::net_msi_wake() {
-            request_resched();
-        }
-        CHIP.complete(cpu as u32, intid);
-        return;
-    }
-
-    // The virtio-mmio NIC's SPI (Kconfig NET_RX_IRQ, edge on QEMU `virt`):
-    // acknowledged at the device, RX gate open; wake the poll task like an
-    // RX MSI. One atomic compare for every other SPI.
-    if azos_drv_virtio::virtio::net::mmio_irq(intid) {
-        if crate::net_msi_wake() {
+        // The device that owns the vector (`boot::line_handlers`), registered under the LPI's INTID with the slot as its token.
+        if crate::boot::line_handlers::dispatch(intid) {
             request_resched();
         }
         CHIP.complete(cpu as u32, intid);
@@ -424,33 +342,22 @@ fn handle_irq(_frame: &mut TrapFrame) {
     // The dispatch takes `lock_irqsave` spinlocks (bindings, ports) and wakes
     // by enqueueing — the PL011 arm's shape. No `schedule()` here (IRQ stack):
     // only the reschedule flag. No FP.
-    // The virtio-blk line (`boot::blk_irq`): the device is
-    // acknowledged and its sleeping waiter woken by TID; the waiter reaps.
-    if let Some(woke) = azos_drv_virtio::virtio::blk::irq(intid) {
-        CHIP.complete(cpu as u32, intid);
-        if woke { request_resched(); }
-        return;
-    }
-
-    // A virtio-input device (`boot::input_irq`): level line, acknowledged at
-    // the device; key bytes wake the console's parked reader.
-    #[cfg(feature = "virtio-input")]
-    if let Some(pushed) = azos_drv_virtio::virtio::input::irq(intid) {
-        CHIP.complete(cpu as u32, intid);
-        if pushed && crate::console_rx_wake() { request_resched(); }
-        return;
-    }
-
-    // The virtio-sound device (`boot::snd_irq`): level line, acknowledged at
-    // the device; the device pump is woken when a stream is open.
-    #[cfg(feature = "virtio-snd")]
-    if let Some(woke) = crate::boot::snd_irq::line(intid) {
+    // A kernel line (`boot::line_handlers`): the PL011, a disk, a NIC, an input or sound device. The handler runs first and the EOI follows
+    // it: the line is level at the device, and the handler drains the FIFO or acknowledges the device before the EOI can re-pend it.
+    if let Some(woke) = crate::boot::line_handlers::serve(intid) {
         CHIP.complete(cpu as u32, intid);
         if woke { request_resched(); }
         return;
     }
 
     if CHIP.owned(intid) {
+        // A line ring-3 drivers share: the function that raised it is silenced before the EOI, and the line stays open.
+        if azos_ipc::irq_shared::mediated(intid) {
+            azos_ipc::irq_shared::dispatch(intid);
+            CHIP.complete(cpu as u32, intid);
+            request_resched();
+            return;
+        }
         #[cfg(not(feature = "irq-mask-canary"))]
         CHIP.mask(intid);
         CHIP.complete(cpu as u32, intid);

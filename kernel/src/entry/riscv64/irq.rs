@@ -171,9 +171,12 @@ fn dump_sched_counters() {
     // This is the coarse, periodic reader; `note_fork_refusal`'s own
     // one-shot `[FORK] refusal site first hit: ...` line is what reaches
     // aarch64, which has no counterpart to this riscv64+ipc-census dump.
-    let fr = azos_sched::process::fork_refusal_counts();
-    kprintln!("[SCHED-DBG]   fork refusals: kernel-task={} cow-failed={} kernel-slot-collision={} pool-exhausted={} tid-lookup-miss={} fork-ctx-identity-miss={} mem-locked={} mem-budget={} space-exhausted={} clone-invariant={} row-instances={}",
-        fr[0], fr[1], fr[2], fr[3], fr[4], fr[5], fr[6], fr[7], fr[8], fr[9], fr[10]);
+    #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
+    {
+        let fr = azos_sched::process::fork_refusal_counts();
+        kprintln!("[SCHED-DBG]   fork refusals: kernel-task={} cow-failed={} kernel-slot-collision={} pool-exhausted={} tid-lookup-miss={} fork-ctx-identity-miss={} mem-locked={} mem-budget={} space-exhausted={} clone-invariant={} row-instances={}",
+            fr[0], fr[1], fr[2], fr[3], fr[4], fr[5], fr[6], fr[7], fr[8], fr[9], fr[10]);
+    }
 
     // K-C29 preemption audit. The counters live in TWO crates and reading only
     // the scheduler side hides the two that matter most: `underflow` says a
@@ -211,93 +214,13 @@ fn dump_sched_counters() {
 }
 
 /// The handler of a line the kernel enabled for itself: the UART console,
-/// a virtio device, an MSI vector. Run in the external-interrupt handler, or,
-/// for a line the IRQ thread serves (Kconfig IRQ_THREADED), in that thread
+/// a virtio device, an MSI vector, whichever driver registered it
+/// (`boot::line_handlers`). Run in the external-interrupt handler, or, for a
+/// line the IRQ thread serves (Kconfig IRQ_THREADED), in that thread
 /// ([`kernel_line_bottom_half`]); one body for both. `true` when a task was
 /// made ready (the interrupt path then raises the reschedule flag).
 fn kernel_line(irq: u32) -> bool {
-    if irq == azos_console::uart::console_irq() {
-        // A reader parked on console input (the user shell's
-        // `LOG_CONSOLE_WAIT`, the recovery console's `readline`) is woken.
-        Kernel::console_rx().1
-    } else if let Some(woke) = azos_drv_gpio::gpio::gpio_edge_irq(irq) {
-        // The physical kill switch's edge: acknowledged and masked at the
-        // GPIO controller, its task woken to sample, latch and stop
-        // (`azos_kill_switch`). Never threaded: the IRQ thread
-        // would add a wake to the stop's latency.
-        woke
-    } else if let Some(woke) = azos_drv_virtio::virtio::blk::irq(irq) {
-        // A disk request completed; its waiter sleeps until this
-        // wake (`boot::blk_irq`).
-        woke
-    } else if let Some(woke) = {
-        // An SD/eMMC host's completion (`boot::blk_irq::wire_mmc_irq`): the
-        // events are harvested here and its waiter sleeps until this wake.
-        let woke = None::<bool>;
-        #[cfg(feature = "starfive")]
-        let woke = woke.or_else(|| azos_drv_block::dwmshc::irq(irq));
-        #[cfg(any(feature = "spacemit", feature = "mmc-flush-smoke"))]
-        let woke = woke.or_else(|| azos_drv_block::mmc::irq(irq));
-        woke
-    } {
-        woke
-    } else if let Some(woke) = {
-        // Kconfig DRV_NVME: a completion MSI of the NVMe controller
-        // (`azos_drv_block::nvme_boot`); its waiters sleep.
-        #[cfg(feature = "nvme")]
-        { azos_drv_block::nvme::msi_irq(irq) }
-        #[cfg(not(feature = "nvme"))]
-        { None::<bool> }
-    } {
-        woke
-    } else if let Some(woke) = {
-        // Kconfig DRV_AHCI: a completion MSI of the SATA host (`azos_drv_block::ahci_boot`).
-        #[cfg(feature = "ahci")]
-        { azos_drv_block::ahci::msi_irq(irq) }
-        #[cfg(not(feature = "ahci"))]
-        { None::<bool> }
-    } {
-        woke
-    } else if let Some(pushed) = {
-        #[cfg(feature = "virtio-input")]
-        { azos_drv_virtio::virtio::input::irq(irq) }
-        #[cfg(not(feature = "virtio-input"))]
-        { None::<bool> }
-    } {
-        // A virtio-input device (`boot::input_irq`): keys queued as console
-        // bytes wake the parked reader.
-        #[cfg(feature = "virtio-input")]
-        {
-            pushed && crate::console_rx_wake()
-        }
-        #[cfg(not(feature = "virtio-input"))]
-        {
-            let _ = pushed;
-            false
-        }
-    } else if let Some(woke) = {
-        // Kconfig DRV_VIRTIO_SND: the sound device's virtio-mmio line or its
-        // MSI vector (`boot::snd_irq`): the device pump is woken when a stream
-        // is open.
-        #[cfg(feature = "virtio-snd")]
-        { crate::boot::snd_irq::line(irq).or_else(|| crate::boot::snd_irq::msi(irq)) }
-        #[cfg(not(feature = "virtio-snd"))]
-        { None::<bool> }
-    } {
-        woke
-    } else if azos_drv_virtio::virtio::net::msi_irq(irq) {
-        net_msi_wake()
-    } else if azos_drv_net::net_queue::pci_msi_irq(irq) {
-        // Kconfig DRV_E1000E / DRV_IGC: an Intel NIC's MSI.
-        net_msi_wake()
-    } else if azos_drv_net::net_queue::irq(irq) {
-        // The NIC's PLIC/APLIC source (Kconfig NET_RX_IRQ): the virtio-mmio
-        // NIC's, or the VisionFive 2's gmac0. Acknowledged at the device, RX
-        // gate open; wake the poll task like an RX MSI.
-        net_msi_wake()
-    } else {
-        false
-    }
+    crate::boot::line_handlers::dispatch(irq)
 }
 
 /// [`kernel_line`] as the IRQ thread runs it (Kconfig IRQ_THREADED): the line
@@ -411,9 +334,12 @@ fn handle_interrupt_inner(_frame: &mut TrapFrame, cause: usize) {
                     // its thread ACKs it after the handler ran there.
                     let user = CHIP.owned(irq);
                     let threaded = !user && crate::irq_thread::deferred(irq);
+                    let shared = user && azos_ipc::irq_shared::mediated(irq);
                     if user {
                         #[cfg(not(feature = "irq-mask-canary"))]
-                        CHIP.mask(irq);
+                        if !shared {
+                            CHIP.mask(irq);
+                        }
                         // Which hart took it: the first ACK
                         // after a bind reports it.
                         azos_irq::user_irq::note_taken(irq, hart as u32);
@@ -441,7 +367,11 @@ fn handle_interrupt_inner(_frame: &mut TrapFrame, cause: usize) {
 
                     // Dispatch to a handler's port (`irq_dispatch`: the event
                     // queued, its waiter woken by TID).
-                    azos_ipc::irq_dispatch(irq);
+                    if shared {
+                        azos_ipc::irq_shared::dispatch(irq);
+                    } else {
+                        azos_ipc::irq_dispatch(irq);
+                    }
 
                     CHIP.complete(hart as u32, irq);
                     if user || threaded {

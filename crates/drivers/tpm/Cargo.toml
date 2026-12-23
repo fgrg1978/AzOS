@@ -31,3 +31,6 @@ canary-spi-gate = []
 # Tpm::pcr_event, pcr_image_id, pcr_extend and unsealed: the password transcript, which
 # authenticates nothing. Host tests only; the kernel measures through Sealed.
 test-support = []
+
+[lints]
+workspace = true

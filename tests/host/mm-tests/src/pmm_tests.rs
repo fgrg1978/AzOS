@@ -1,20 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The page allocator over a leaked host arena. A singleton, so these hold `PMM_SERIAL`.
-//! Per-hart caches stay off: a host test has no hart.
+//! Only the refill counter test enables the simulated hart cache.
 
 use super::{addr::PhysAddr, frame::*, pmm};
 use azos_arch::mmu::PAGE_SIZE;
 use azos_common::error::KernelError;
 
 mod claim_rollback;
+mod heap_free;
+mod owner_tests;
+mod retire_tests;
 
 const MEGA: usize = 2 * 1024 * 1024;
 /// Frames of the main arena: 4 MiB.
 const PAGES: usize = 1024;
 const SIZE: usize = PAGES * PAGE_SIZE;
-/// Frames the descriptor array takes at its start: 32 B per frame.
-const ARRAY: usize = PAGES * 32 / PAGE_SIZE;
+/// Frames the descriptor array (and with `page-owner` the site table) takes at its start.
+const ARRAY: usize = super::frame::table_bytes(PAGES) / PAGE_SIZE;
 
 fn serial() -> std::sync::MutexGuard<'static, ()> {
     super::PMM_SERIAL.lock().unwrap_or_else(|e| e.into_inner())
@@ -55,6 +58,73 @@ fn drained_with_holes(holes: &[usize]) -> usize {
         pmm::try_free_page(PhysAddr::new(base + h * PAGE_SIZE)).expect("a drained page frees");
     }
     base
+}
+
+#[cfg(not(feature = "pmm-counters"))]
+#[test]
+fn disabled_counters_return_none() {
+    assert!(pmm::counters().is_none());
+}
+
+#[cfg(feature = "pmm-counters")]
+#[test]
+fn pcp_miss_per_refill_batch() {
+    let _g = serial();
+    let batch = azos_limits::PMM_PCP_BATCH as usize;
+    // One full batch followed by a one-frame refill, then an empty buddy.
+    init(PAGES - ARRAY - batch - 1);
+    pmm::enable_cpu_caches();
+    let before = pmm::counters().unwrap();
+    for _ in 0..batch {
+        assert!(pmm::alloc_page().is_ok());
+        assert_eq!(pmm::counters().unwrap().pcp_miss.wrapping_sub(before.pcp_miss), 1);
+    }
+    assert!(pmm::alloc_page().is_ok());
+    assert_eq!(pmm::counters().unwrap().pcp_miss.wrapping_sub(before.pcp_miss), 2);
+    assert!(pmm::alloc_page().is_err());
+    let after = pmm::counters().unwrap();
+    assert_eq!(after.pcp_miss.wrapping_sub(before.pcp_miss), 3);
+    assert_eq!(after.buddy_spin, before.buddy_spin);
+    init(0);
+}
+
+/// A CPU that stops gives its cached frames back and takes none until it starts again.
+/// **Canary** `cpu-cache-kept-canary`: the cache stays full.
+#[cfg(feature = "pmm-counters")]
+#[test]
+fn stopped_cpu_keeps_no_frame() {
+    let _g = serial();
+    init(0);
+    pmm::enable_cpu_caches();
+    let pages: Vec<_> = (0..4).map(|_| pmm::alloc_page().unwrap()).collect();
+    for p in pages {
+        pmm::free_page(p);
+    }
+    assert!(pmm::cached_frames() > 0, "frames freed on this CPU wait in its cache");
+    pmm::cpu_cache_stop();
+    assert_eq!(pmm::cached_frames(), 0, "the stopped CPU's cache is empty");
+    let p = pmm::alloc_page().unwrap();
+    pmm::free_page(p);
+    assert_eq!(pmm::cached_frames(), 0, "and takes nothing while stopped");
+    pmm::cpu_cache_start();
+    let p = pmm::alloc_page().unwrap();
+    pmm::free_page(p);
+    assert!(pmm::cached_frames() > 0, "started again, it caches");
+}
+
+#[cfg(feature = "pmm-counters")]
+#[test]
+fn buddy_spins_sum_waits() {
+    let _g = serial();
+    init(0);
+    let before = pmm::counters().unwrap();
+    azos_sync::set_next_lock_spins(7);
+    let block = pmm::alloc(1, pmm::ANY_COLOUR, pmm::ANY_NODE).unwrap();
+    azos_sync::set_next_lock_spins(3);
+    pmm::free(block, 1);
+    let after = pmm::counters().unwrap();
+    assert_eq!(after.buddy_spin.wrapping_sub(before.buddy_spin), 10);
+    assert_eq!(after.pcp_miss, before.pcp_miss);
 }
 
 /// The image and the descriptor array are reserved, and the accounting
@@ -234,6 +304,54 @@ fn refused(f: impl FnOnce()) {
     }
 }
 
+#[test]
+fn bad_free_offset_policy() {
+    let _g = serial();
+    init(4);
+    let base = arena_base();
+    assert_eq!(pmm::bad_free_offset(base + 7, false), u64::MAX);
+    assert_eq!(pmm::bad_free_offset(base + 7, true), 7);
+    assert_eq!(pmm::bad_free_offset(base - 1, true), u64::MAX);
+    assert_eq!(pmm::bad_free_offset(base + SIZE, true), u64::MAX);
+}
+
+#[test]
+fn last_refused_offset_follows_policy() {
+    let _g = serial();
+    init(4);
+    let p = pmm::alloc_page().unwrap();
+    pmm::free_page(p);
+    refused(|| pmm::free_page(p));
+    let at = (p.as_usize() - arena_base()) as u64;
+    let want = azos_limits::PMM_BAD_FREE_RECORD_OFFSET.then_some(at);
+    assert_eq!(pmm::last_bad_free_offset(), want);
+    let outside = arena_base() + SIZE + PAGE_SIZE;
+    refused(|| pmm::free_page(PhysAddr::new(outside)));
+    assert_eq!(pmm::last_bad_free_offset(), None, "an unmanaged address has no offset");
+}
+
+#[test]
+fn bad_free_report_window() {
+    let mut reports = pmm::BadFreeWindow::First;
+    assert_eq!(reports.admit(1, Some(0)), Some(0));
+    assert_eq!(reports.admit(2, Some(2_000_000_000)), None, "first writer is still in the sink");
+    reports.published(1, Some(2_000_000_000));
+    assert_eq!(reports.admit(3, Some(2_999_999_999)), None);
+    assert_eq!(reports.admit(4, Some(3_000_000_000)), Some(2));
+    reports.published(4, Some(3_000_000_000));
+    assert_eq!(reports.admit(5, Some(4_000_000_000)), Some(0));
+}
+
+#[test]
+fn bad_free_before_calibration() {
+    let mut reports = pmm::BadFreeWindow::First;
+    assert_eq!(reports.admit(1, None), Some(0));
+    reports.published(1, None);
+    assert_eq!(reports.admit(2, None), None);
+    assert_eq!(reports.admit(3, Some(4_000_000_000)), None);
+    assert_eq!(reports.admit(4, Some(5_000_000_000)), Some(2));
+}
+
 /// Canary `pmm-bad-free-uncounted-canary`: the refusals are not counted.
 #[test]
 fn a_refused_free_is_counted() {
@@ -255,6 +373,22 @@ fn a_refused_free_is_counted() {
     assert_eq!(pmm::frame_state(array), Some(F_RESERVED));
     assert_eq!(pmm::free_pages(), free - 1);
     assert_eq!(pmm::frame_state(p.as_usize()), Some(F_FREE));
+}
+
+#[test]
+fn refusal_count_survives_later_frees() {
+    let _g = serial();
+    init(4);
+    let p = pmm::alloc_page().unwrap();
+    pmm::free_page(p);
+    refused(|| pmm::free_page(p));
+    let seen = pmm::bad_frees();
+    assert!(seen.0 > 0);
+    for _ in 0..8 {
+        let q = pmm::alloc_page().unwrap();
+        pmm::free_page(q);
+        assert_eq!(pmm::bad_frees(), seen, "a free the allocator took changed the refusal record");
+    }
 }
 
 #[test]
@@ -323,6 +457,84 @@ fn alloc_page_uninit_does_not_zero_old_content() {
     let bytes = unsafe { core::slice::from_raw_parts(p as *const u8, PAGE_SIZE) };
     assert!(bytes.iter().all(|&b| b == 0xAA), "alloc_page_uninit zeroed the page");
     assert_eq!(pmm::free_pages(), 0);
+}
+
+/// **Frames nobody took over go back by themselves; frames handed over do not.**
+///
+/// Mutants `new-frames-leak`, `new-frames-kept-owned`.
+#[test]
+fn unused_new_frames_go_back() {
+    let _g = serial();
+    init(4);
+    let before = pmm::free_pages();
+    let mut run = pmm::NewFrames::run(8, PAGE_SIZE).expect("a run");
+    run.bytes()[8 * PAGE_SIZE - 1] = 7;
+    assert_eq!(pmm::free_pages(), before - 8);
+    drop(run);
+    assert_eq!(pmm::free_pages(), before, "dropped");
+    let page = pmm::NewFrames::one().expect("a page").hand_over();
+    assert_eq!(pmm::free_pages(), before - 1, "handed over: ours to free");
+    pmm::free_page(page);
+}
+
+/// A copy is made of a frame of the allocator and of nothing else, and a refusal takes no frame.
+///
+/// Mutant `new-frames-copy-any`.
+#[test]
+fn frame_copies_stay_managed() {
+    let _g = serial();
+    init(4);
+    let mut from = pmm::NewFrames::one().expect("a page");
+    from.bytes().fill(0x3C);
+    from.bytes()[PAGE_SIZE - 1] = 7;
+    let before = pmm::free_pages();
+    for phys in [HOSTILE, from.phys() + 8] {
+        assert!(pmm::NewFrames::copy_of(phys).is_err(), "{phys:#x}");
+    }
+    assert_eq!(pmm::free_pages(), before);
+    let mut copy = pmm::NewFrames::copy_of(from.phys()).expect("a copy");
+    assert_eq!(copy.bytes(), from.bytes());
+}
+
+/// The bytes a holder keeps are the frames' own, and they go back whole.
+///
+/// Mutant `leaked-bytes-kept`.
+#[test]
+fn leaked_bytes_go_back() {
+    let _g = serial();
+    init(4);
+    let before = pmm::free_pages();
+    let bytes = pmm::NewFrames::run(4, PAGE_SIZE).expect("a run").leak();
+    assert_eq!((bytes.len(), pmm::free_pages()), (4 * PAGE_SIZE, before - 4));
+    bytes[4 * PAGE_SIZE - 1] = 1;
+    pmm::free_bytes(bytes);
+    assert_eq!(pmm::free_pages(), before);
+}
+
+/// Mutant `frame-words-any-address`.
+#[test]
+fn frame_words_stay_in_frames() {
+    let _g = serial();
+    init(4);
+    let mut page = pmm::NewFrames::zeroed(1).expect("a page");
+    page.bytes()[PAGE_SIZE - 8..].fill(0x22);
+    let last = |phys| pmm::with_frame_words(phys, |w| w[w.len() - 1].load(core::sync::atomic::Ordering::Relaxed));
+    assert_eq!(last(page.phys()), Some(0x2222_2222_2222_2222));
+    assert_eq!((last(page.phys() + 8), last(HOSTILE)), (None, None));
+}
+
+/// Mutant `peek-past-frame`.
+#[test]
+fn peek_stays_in_the_frame() {
+    let _g = serial();
+    init(4);
+    let page = pmm::NewFrames::one().map(|mut p| { p.bytes().fill(0x11); p.hand_over().as_usize() }).unwrap();
+    let mut w = [0u64; 2];
+    assert!(pmm::peek(page, PAGE_SIZE - 16, &mut w) && w == [0x1111_1111_1111_1111; 2]);
+    for (phys, off) in [(page, PAGE_SIZE - 8), (page, 4), (page + 8, 0), (HOSTILE, 0), (page, usize::MAX - 7)] {
+        assert!(!pmm::peek(phys, off, &mut w), "{phys:#x}+{off:#x}");
+    }
+    pmm::free_page(PhysAddr::new(page));
 }
 
 /// `init` returns `false` and leaves the all-zero state, not the previous one.
@@ -597,4 +809,51 @@ fn fw_ram_window_over_the_image_or_a_claim_without_it_is_refused() {
                "the ceiling leaves the image outside");
     assert_eq!(pmm::vet_range(base, 0, 0, img, true, &[]), Err(pmm::RamRefusal::Empty));
     assert!(pmm::vet_range(base, 0, 0, img, false, &[]).is_ok(), "check off: pmm::init refuses an empty claim itself");
+}
+
+/// The slow path raises the kick when the free count falls to the mark, and taking it clears it.
+#[test]
+fn low_free_raises_kick_once() {
+    let _g = serial();
+    init(0);
+    pmm::set_low_mark(0);
+    let _ = pmm::take_low_kick();
+    pmm::set_low_mark(pmm::free_pages() - 4);
+    let mut held = Vec::new();
+    for _ in 0..3 {
+        held.push(pmm::alloc_page().unwrap());
+    }
+    assert!(!pmm::low_kick_pending(), "above the mark");
+    held.push(pmm::alloc_page().unwrap());
+    assert!(pmm::low_kick_pending(), "at the mark");
+    assert!(pmm::take_low_kick());
+    assert!(!pmm::take_low_kick(), "taken once");
+    held.push(pmm::alloc_page().unwrap());
+    assert!(pmm::take_low_kick(), "below the mark it rises again");
+    pmm::set_low_mark(0);
+    held.push(pmm::alloc_page().unwrap());
+    assert!(!pmm::take_low_kick(), "no mark, no kick");
+    for p in held {
+        pmm::free_page(p);
+    }
+}
+
+/// **A frame word is lent only for an aligned word of a frame the allocator describes.**
+///
+/// Mutants `frame-word-misaligned`, `frame-word-any-address`.
+#[test]
+fn frame_word_stays_in_frames() {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static OUTSIDE: AtomicU32 = AtomicU32::new(0);
+    let _g = serial();
+    init(4);
+    let page = pmm::alloc_page().expect("a page").as_usize();
+    let last = page + PAGE_SIZE - 4;
+    assert_eq!(pmm::with_frame_word(last, |w| w.fetch_add(5, Ordering::Relaxed)), Some(0));
+    assert_eq!(unsafe { core::ptr::read(last as *const u32) }, 5, "the word of the frame itself");
+    for at in [page + 2, last + 1, &OUTSIDE as *const AtomicU32 as usize] {
+        assert_eq!(pmm::with_frame_word(at, |w| w.swap(9, Ordering::Relaxed)), None, "{at:#x}");
+    }
+    assert_eq!(OUTSIDE.load(Ordering::Relaxed), 0, "f never ran outside the arena");
+    pmm::free_page(PhysAddr::new(page));
 }

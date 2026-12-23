@@ -76,6 +76,8 @@ pub enum PrepareError {
     Pvh(pvh::PvhError),
     /// Boot information would overlap the kernel or leave RAM.
     NoRoom,
+    /// The owner's arguments are there and cannot be read.
+    Args,
 }
 
 impl PrepareError {
@@ -95,6 +97,7 @@ impl PrepareError {
             PrepareError::Tree(_) => b"the device tree could not be built",
             PrepareError::Pvh(_) => b"the PVH boot information could not be built",
             PrepareError::NoRoom => b"the boot information has no room in the guest's RAM",
+            PrepareError::Args => b"the guest's arguments cannot be read",
         }
     }
 }
@@ -102,6 +105,23 @@ impl PrepareError {
 /// Scratch for [`prepare`]: the kernel read, then the description. The caller's buffer, because the task stack is small.
 pub const SCRATCH_BYTES: usize = dtb::MAX_BYTES;
 const _: () = assert!(pvh::MAX_BYTES <= SCRATCH_BYTES);
+
+/// The first line of the owner's arguments into `buf`: how many bytes. `file` is `None` when there is no such file, which is no arguments.
+/// Without arguments that are there a guest could start with another disk or another security setting, so it does not start.
+pub fn read_args<S: Source>(file: Result<Option<S>, ()>, buf: &mut [u8]) -> Result<usize, PrepareError> {
+    let unread = if cfg!(feature = "canary-args-unread") { Ok(0) } else { Err(PrepareError::Args) };
+    let Ok(file) = file else { return unread };
+    let Some(mut src) = file else { return Ok(0) };
+    let mut n = 0;
+    while n < buf.len() {
+        match src.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(()) => return unread,
+        }
+    }
+    Ok(buf[..n].iter().position(|&c| c == b'\n' || c == b'\r' || c == 0).unwrap_or(n))
+}
 
 /// Load the kernel and place its boot description. No firmware on riscv64 or aarch64: the tree goes at the start of RAM when it fits under the image, else just above it.
 /// x86_64's start_info is fixed at [`pvh::BASE`], below the kernel at 1 MiB, and the guest's RAM starts at 0.

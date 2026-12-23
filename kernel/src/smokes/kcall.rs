@@ -7,6 +7,7 @@
 //! Runtime canary `kcall-contain-skip`: the act call is made, `not ok`.
 //! Runtime canary `powermon-mint`: the call mints one, `not ok`.
 //! Runtime canaries `powermon-unbounded` (the read waits for the answer) and `call-no-lend` (the reader lends nothing): `not ok`.
+//! A call whose lend edge the graph refuses answers `Busy` with nothing posted.
 
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 
@@ -391,9 +392,9 @@ azos_ktest::ktest_late! {
 }
 
 // The wait graph carries a lent priority on to the host the call task waits on.
-// RT host 8, reader 5: the host runs at 5, in RT, not in the call task's fair class (canary `pi-lent-keeps-class`).
-// Fair host 16, readers 5 then 10: at 5, then at 10 once the first is gone and the second still waits (canary `pi-lent-sticky`: it stays at 5).
-// Canary `pi-donation-base-key` lends nothing.
+// RT host 8, reader 5: the host runs at 5, in RT, not in the call task's fair class.
+// Fair host 16, readers 5 then 10: at 5, then at 10 once the first is gone and the second still waits.
+// Canary `call-no-lend` lends nothing.
 #[cfg(feature = "board-io")]
 static LEND_READY: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "board-io")]
@@ -607,5 +608,29 @@ azos_ktest::ktest_late! {
             -1 => Err("a power read made with a spinlock held was not refused with -EBUSY"),
             _ => Err("the refused power read was not counted as an atomic refusal"),
         }
+    }
+}
+
+static GONE: crate::call_task::CallTask<1, false, false> = crate::call_task::CallTask::new("kcall-gone", |_, _| Ok(()), |_, _| {});
+static GONE_RC: AtomicI64 = AtomicI64::new(NOT_YET);
+
+fn gone_reader(_: usize) {
+    let mut m = MsgDesc { version: azos_abi::ipc_msg::MSG_VERSION, n_words: 1, ..MsgDesc::default() };
+    let busy = GONE.call(None, &mut m, 50) == Err(azos_devif::call_slot::BUSY);
+    GONE_RC.store(busy as i64, Ordering::Release);
+}
+
+azos_ktest::ktest_late! {
+    fn a_refused_edge_is_busy() {
+        GONE.forge_tid(u32::MAX);
+        azos_sched::task_create_affinity("kcall-gonerd", gone_reader, 0, 5, -1);
+        crate::ktest::wait("the reader never returned", || GONE_RC.load(Ordering::Acquire) != NOT_YET)?;
+        if GONE_RC.load(Ordering::Acquire) != 1 {
+            return Err("a call whose lend edge the graph refused did not answer Busy");
+        }
+        if GONE.has_posted() {
+            return Err("a refused lend edge left the request posted");
+        }
+        Ok(())
     }
 }

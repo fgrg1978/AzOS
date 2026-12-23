@@ -8,5 +8,3 @@
 # tokens	file	file
 640	userspace/lib/zenoh/src/keyexpr.rs	userspace/lib/zenoh/src/keyexpr.rs
 220	crates/net/stack/src/tcp.rs	crates/net/stack/src/tcp.rs
-212	crates/net/stack/src/arp.rs	crates/net/stack/src/arp.rs
-208	crates/net/stack/src/socket.rs	crates/net/stack/src/socket.rs

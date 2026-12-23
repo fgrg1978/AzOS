@@ -207,5 +207,7 @@ Source: `crates/core/crypto/src/secure_channel.rs`,
 - Replay protection combines a per-boot session-id cache with fresh ephemeral
   keys per handshake.
 - X25519 is not post-quantum. The primitives live in `crates/core/crypto`, and
-  a hybrid scheme would change the handshake.
+  a hybrid scheme would change the handshake. The hybrid protocol names (the
+  Noise `hfs` modifier) are reserved and refused (`noise::Pattern::from_protocol_name`),
+  so a handshake never runs its classical part under a hybrid name.
 - The handshake is two messages, one round trip at connect time.

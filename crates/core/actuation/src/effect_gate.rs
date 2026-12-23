@@ -127,7 +127,7 @@ pub struct Effect {
 }
 
 impl Effect {
-    /// kind, class, subject, tid, `a0`, `a1`. Bytes 16..20 are written zero.
+    /// kind, class, subject, tid, `a0`, `a1`. Bytes 16..20 hold the permit id ([`azos_abi::permit`]) and are written zero.
     pub fn payload(&self) -> [u8; LOG_PAYLOAD_BYTES] {
         let mut p = [0u8; LOG_PAYLOAD_BYTES];
         p[0] = self.kind;
@@ -139,7 +139,7 @@ impl Effect {
         p
     }
 
-    /// `None` for a class byte this build does not know.
+    /// `None` for a class byte this build does not know, and for a permit id: no id is served yet, so a record that carries one is refused, never read as if it carried none.
     pub fn from_payload(p: &[u8; LOG_PAYLOAD_BYTES]) -> Option<Effect> {
         let class = match p[1] {
             0 => Class::Safe,
@@ -147,7 +147,8 @@ impl Effect {
             2 => Class::Irreversible,
             _ => return None,
         };
-        if cfg!(feature = "canary-effect-tail-compared") && p[16..20] != [0; 4] {
+        let tail = [p[16], p[17], p[18], p[19]];
+        if !cfg!(feature = "effect-permit-ignored-canary") && azos_abi::permit::permit_check_tail(tail).is_err() {
             return None;
         }
         let word = |o: usize| u32::from_le_bytes([p[o], p[o + 1], p[o + 2], p[o + 3]]);
@@ -308,6 +309,47 @@ fn device_order() {
     }
 }
 
+/// The record's commit, without its receipt: the receipt is [`receipt_after_op`]'s, written once the op has run.
+fn commit_for_op(payload: [u8; logger::LOG_PAYLOAD_BYTES], refusable: bool) -> EffectCommit {
+    #[cfg(not(feature = "receipt-before-op-canary"))]
+    {
+        logger::commit_effect_record_unreceipted(payload, refusable)
+    }
+    #[cfg(feature = "receipt-before-op-canary")]
+    {
+        logger::commit_effect_record(payload, refusable)
+    }
+}
+
+/// The receipt of an effect whose record committed and whose op landed. A refused or failed op, and one that is still running, leave none: "the device stopped" or "the device moved" is a statement about the device.
+fn receipt_after_op(payload: &[u8; logger::LOG_PAYLOAD_BYTES], committed: bool, landed: bool) {
+    #[cfg(not(feature = "receipt-before-op-canary"))]
+    if committed && landed {
+        logger::note_effect_receipt(payload);
+    }
+    #[cfg(feature = "receipt-before-op-canary")]
+    let _ = (payload, committed, landed);
+}
+
+/// The receipt of a move, before its op. "Nothing moved since" is a statement a stop's receipt is checked against: the move that is about to run must already be on the table, or a stop noted in the middle of it reads as the last word while the device turns.
+/// An op that then does not land leaves a move receipt: a stop's receipt is refused a little more often, never wrongly granted.
+fn receipt_before_move(payload: &[u8; logger::LOG_PAYLOAD_BYTES], committed: bool) {
+    #[cfg(not(any(feature = "receipt-before-op-canary", feature = "move-receipt-after-op-canary")))]
+    if committed {
+        logger::note_effect_receipt(payload);
+    }
+    #[cfg(any(feature = "receipt-before-op-canary", feature = "move-receipt-after-op-canary"))]
+    let _ = (payload, committed);
+}
+
+/// A move's receipt under `move-receipt-after-op-canary`: written once the op has run, as a stop's is.
+fn receipt_after_move(payload: &[u8; logger::LOG_PAYLOAD_BYTES], committed: bool, landed: bool) {
+    #[cfg(feature = "move-receipt-after-op-canary")]
+    receipt_after_op(payload, committed, landed);
+    #[cfg(not(feature = "move-receipt-after-op-canary"))]
+    let _ = (payload, committed, landed);
+}
+
 /// Host suites: how many times the gate fenced between a record and its op.
 #[cfg(not(target_os = "none"))]
 pub static WMB_CALLS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
@@ -355,12 +397,15 @@ pub fn issue<R>(e: &Effect, t: &Timing, op: impl FnOnce() -> (R, bool)) -> Resul
         let payload = e.payload();
         match judge(e, t).map_err(|why| refuse(e, t, why, 0))? {
             Route::Safe => {
-                if !matches!(logger::commit_effect_record(payload, false), EffectCommit::Committed(_)) {
-                    unrecorded(e);
-                }
+                let committed = matches!(commit_for_op(payload, false), EffectCommit::Committed(_));
                 device_order();
                 // A stop never lifts a held device. Only the operator's release does.
-                let (r, _) = op();
+                let (r, landed) = op();
+                receipt_after_op(&payload, committed, landed);
+                // After the op: a stop never waits for the console.
+                if !committed {
+                    unrecorded(e);
+                }
                 Ok(r)
             }
             Route::Bare => {
@@ -388,7 +433,9 @@ pub fn issue<R>(e: &Effect, t: &Timing, op: impl FnOnce() -> (R, bool)) -> Resul
                     }
                 }
                 device_order();
-                let (r, _) = op();
+                receipt_before_move(&payload, true);
+                let (r, landed) = op();
+                receipt_after_move(&payload, true, landed);
                 Ok(r)
             }
             Route::Recorded { watched } => {
@@ -400,8 +447,9 @@ pub fn issue<R>(e: &Effect, t: &Timing, op: impl FnOnce() -> (R, bool)) -> Resul
                 } else {
                     None
                 };
-                match logger::commit_effect_record(payload, true) {
-                    EffectCommit::Committed(_) => {}
+                let mut committed = false;
+                match commit_for_op(payload, true) {
+                    EffectCommit::Committed(_) => committed = true,
                     EffectCommit::Full { queue, queued } => {
                         if let Some(k) = ticket {
                             safe_state::cancel(k);
@@ -414,15 +462,21 @@ pub fn issue<R>(e: &Effect, t: &Timing, op: impl FnOnce() -> (R, bool)) -> Resul
                         }
                         return Err(refuse(e, t, Why::RecorderBusy, 0));
                     }
-                    EffectCommit::Inactive => unrecorded(e),
+                    EffectCommit::Inactive => {}
                 }
                 device_order();
+                receipt_before_move(&payload, committed);
                 let (r, ok) = op();
+                receipt_after_move(&payload, committed, ok);
                 if let Some(k) = ticket {
                     safe_state::complete(k);
                 }
                 if !ok {
                     safe_state::compensate(e, t.compensate_op);
+                }
+                // Out of the watched window: a slow console line would spend the op's deadline, and the device would be held for it.
+                if !committed {
+                    unrecorded(e);
                 }
                 Ok(r)
             }

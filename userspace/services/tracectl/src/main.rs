@@ -86,7 +86,7 @@ impl Out {
             Some(f) => {
                 if self.error.is_none() {
                     self.error = capture::write_file(&self.buf[..self.len], |buf| {
-                        sys::fs::write(f.as_ref(), buf).map_err(|e| -(e.code() as isize))
+                        sys::fs::append(f.as_ref(), buf).map_err(|e| -(e.code() as isize))
                     }).err();
                 }
             }
@@ -187,7 +187,7 @@ fn err(msg: &[u8]) {
 }
 
 /// A file written whole: made when missing, cut to zero.
-const REWRITE: sys::OpenFlags = sys::OpenFlags::WRITE.union(sys::OpenFlags::CREATE).union(sys::OpenFlags::TRUNCATE);
+const REWRITE: sys::OpenFlags = sys::OpenFlags::WRITE.union(sys::OpenFlags::CREATE).union(sys::OpenFlags::TRUNCATE).union(sys::OpenFlags::APPEND);
 
 /// The row's own directory, the one tree it holds: every file is opened
 /// beneath it.
@@ -283,22 +283,18 @@ fn usage() -> i32 {
 }
 
 
-fn cap() -> u32 {
+fn cap() -> azos_abi::cap::HandleWord {
     // No grant in the row: a tracer-typed handle that names no slot.
     // The kernel's capability check refuses the call and records that refusal.
-    let found = sys::cap_lookup(sys::ty::TRACE.raw(), 0);
-    if found >= 0 {
-        found as u32
-    } else {
-        azos_abi::cap::CapHandle::pack(sys::ty::TRACE, 0, 0).as_raw()
-    }
+    sys::caps::find::<sys::targets::Trace>(0)
+        .map_or_else(|_| azos_abi::cap::CapHandle::pack_checked(sys::ty::TRACE, 0, 0).map_or(0, |h| h.to_word()), |h| h.raw())
 }
 
-fn ctl(cap: u32, op: u16, arg: u64) -> isize {
-    sys::trace_ctl(cap, op, arg)
+fn ctl(cap: azos_abi::cap::HandleWord, op: u16, arg: u64) -> isize {
+    sys::call_error::word_of(sys::trace_ctl(cap, op, arg))
 }
 
-fn map(cap: u32) -> Result<(usize, TraceGeometry), i32> {
+fn map(cap: azos_abi::cap::HandleWord) -> Result<(usize, TraceGeometry), i32> {
     let bytes = ctl(cap, sys::invoke_abi::LOG_TRACE_REGION_BYTES, 0);
     if bytes < 0 {
         return Err(err_rc(b"region", bytes));
@@ -563,7 +559,7 @@ fn parse_stream_opts() -> Option<Opts> {
     Some(o)
 }
 
-fn restore_mask(c: u32, base: usize, want: u32, prev: isize) {
+fn restore_mask(c: azos_abi::cap::HandleWord, base: usize, want: u32, prev: isize) {
     capture::restore_mask(TraceGeometry::mask(base), want, || {
         ctl(c, sys::invoke_abi::LOG_TRACE_SET_MASK, prev as u64);
     });

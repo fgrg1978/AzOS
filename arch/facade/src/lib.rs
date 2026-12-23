@@ -12,7 +12,7 @@
 //!
 //! What is still open is the routing, not the ports. Some of the tree reaches
 //! the ISA-specific modules this facade re-exports (`csr`, `sbi`, `irq::<chip>`)
-//! instead of the `arch-api` traits: at most 99 `azos_arch::` references in 21
+//! instead of the `arch-api` traits: at most 66 `azos_arch::` references in 15
 //! files outside the arch crates name one (`arch_cfg_lint.py --facade` counts
 //! them). Each is a place to check by hand on every ISA; the count may only go
 //! down.

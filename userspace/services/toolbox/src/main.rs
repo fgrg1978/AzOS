@@ -19,6 +19,7 @@ use sys::roles::Role;
 mod wire;
 
 mod beep;
+mod clock_cmd;
 mod fsck;
 mod host;
 mod input;
@@ -28,6 +29,7 @@ mod metrics_view;
 mod ntp;
 mod ps_view;
 mod sound;
+mod swap;
 mod vm;
 mod window;
 
@@ -312,7 +314,8 @@ fn ps() -> i32 {
         fail(b"ps", b"off (no task view granted)");
         return 1;
     }
-    let mut table = ps_view::Table::new();
+    static TABLE: sys::Claim<ps_view::Table> = sys::Claim::new(ps_view::Table::new());
+    let Some(table) = TABLE.take() else { return 1 };
     let mut path = metrics_view::PathStack::new();
     let walked = view.walk(&mut |src, info, v| {
         use azos_inspect_lib::{Source, Value};
@@ -362,10 +365,17 @@ fn cat() -> i32 {
             st = 1;
             continue;
         };
-        let mut b = [0u8; 1024];
-        while let Ok(r @ 1..) = sys::fs::read(file.as_ref(), &mut b) {
-            if put(Role::Out, &b[..r]) < 0 {
-                break;
+        let (mut at, mut b) = (0, [0u8; 1024]);
+        loop {
+            match sys::fs::read_next(file.as_ref(), &mut at, &mut b) {
+                Ok(0) => break,
+                Ok(r) if put(Role::Out, &b[..r]) < 0 => break,
+                Ok(_) => {}
+                Err(_) => {
+                    fail(a, b"read error: the output is not complete");
+                    st = 1;
+                    break;
+                }
             }
         }
     }
@@ -399,14 +409,23 @@ fn ls() -> i32 {
     let mut idx = 0u32;
     let Ok(here) = sys::fs::here() else { return 1 };
     let (root, dir) = (here.dir, here.name(&p[..n + 1]));
+    let Ok(mut list) = sys::fs::list::<1024>(root, dir) else {
+        fail(target, b"empty or no such directory");
+        return 1;
+    };
     loop {
-        let mut nm = [0u8; sys::READDIR_NAME_BYTES];
-        let Ok(Some(entry)) = sys::fs::readdir_at(root, dir, idx, &mut nm) else { break };
-        let l = nm.iter().position(|&b| b == 0).unwrap_or(nm.len());
+        let entry = match list.next() {
+            Ok(Some(entry)) => entry,
+            Ok(None) => break,
+            Err(_) => {
+                fail(target, b"read error: the listing is not complete");
+                return 1;
+            }
+        };
         let mut line = [0u8; sys::READDIR_NAME_BYTES + 2];
-        line[..l].copy_from_slice(&nm[..l]);
-        let mut k = l;
-        if entry.is_dir {
+        let mut k = entry.name.len();
+        line[..k].copy_from_slice(entry.name);
+        if entry.kind == sys::NodeKind::Dir {
             line[k] = b'/';
             k += 1;
         }
@@ -473,16 +492,6 @@ fn args() -> i32 {
         let _ = put(Role::Out, sys::arg(i).unwrap_or(b""));
         let _ = put(Role::Out, b"\n");
     }
-    let mut i = 0;
-    while let Some(kv) = sys::env_at(i) {
-        let _ = put(Role::Out, b"env ");
-        let _ = put(Role::Out, kv);
-        let _ = put(Role::Out, b"\n");
-        i += 1;
-    }
-    let _ = put(Role::Out, b"cwd=");
-    let _ = put(Role::Out, place());
-    let _ = put(Role::Out, b"\n");
     0
 }
 
@@ -626,6 +635,35 @@ fn fsck() -> i32 {
         return fsck::EXIT_ERROR;
     }
     worst
+}
+
+/// `clock step UNIX_SECONDS`: the operator moves the wall clock there. The kernel records it and writes the chip; no budget and no floor apply.
+fn clock() -> i32 {
+    use sys::dev::ClockCall;
+    let secs = match (sys::argc(), sys::arg(1)) {
+        (3, Some(b"step")) => sys::arg(2).and_then(clock_cmd::parse_secs),
+        _ => None,
+    };
+    let Some(secs) = secs else {
+        fail(b"clock", b"usage: clock step UNIX_SECONDS");
+        return 2;
+    };
+    let Some(ep) = sys::dev::lookup(sys::dev::key::CLOCK, sys::dev::clock::ROLE_STEP) else {
+        fail(b"clock", b"this image's row grants no clock.step");
+        return 1;
+    };
+    match sys::dev::value(sys::dev::ClockClient::new(sys::dev::Ep(ep)).operator_step(secs)) {
+        Ok(_) => {
+            let _ = put(Role::Out, b"clock: stepped to unix second ");
+            put_num(Role::Out, secs);
+            let _ = put(Role::Out, b"\n");
+            0
+        }
+        Err(code) => {
+            fail(b"clock", clock_cmd::why(code));
+            1
+        }
+    }
 }
 
 fn ntp() -> i32 {
@@ -783,17 +821,18 @@ fn log_usage() -> i32 {
 
 fn read_log_file(root: sys::CapRef<'_, sys::targets::Dir>, slot: u8, f: &mut dyn FnMut(&[u8]) -> bool) {
     let name = wire::file_name(slot);
-    let mut path = [0u8; 4 + wire::FILE_NAME_BYTES];
-    path[..4].copy_from_slice(b"fat/");
-    path[4..].copy_from_slice(&name);
+    const DIR: &[u8] = b"fat/LOG/";
+    let mut path = [0u8; DIR.len() + wire::FILE_NAME_BYTES];
+    path[..DIR.len()].copy_from_slice(DIR);
+    path[DIR.len()..].copy_from_slice(&name);
     let Ok(file) = sys::fs::open_at(root, &path, sys::OpenFlags::READ) else {
         return;
     };
     let mut lines = wire::Lines::new();
-    let mut buf = [0u8; 512];
+    let (mut at, mut buf) = (0, [0u8; 512]);
     let mut more = true;
     while more {
-        let Ok(r @ 1..) = sys::fs::read(file.as_ref(), &mut buf) else { break };
+        let Ok(r @ 1..) = sys::fs::read_next(file.as_ref(), &mut at, &mut buf) else { break };
         lines.feed(&buf[..r], &mut |text: &[u8]| {
             if more {
                 more = f(text);
@@ -811,6 +850,7 @@ fn main() -> i32 {
         b"args" => args(),
         b"beep" => sound::run(),
         b"cat" => cat(),
+        b"clock" => clock(),
         b"echo" => echo(),
         b"false" => 1,
         b"fsck" => fsck(),
@@ -823,13 +863,15 @@ fn main() -> i32 {
         b"ps" => ps(),
         b"sleep" => sleep(),
         b"spin" => spin(),
+        b"swapon" => swap::run(true),
+        b"swapoff" => swap::run(false),
         b"true" => 0,
         b"vm" => vm::run(),
         b"wc" => wc(),
         b"window" => window::run(),
         b"yes" => yes(),
         _ => {
-            fail(b"toolbox", b"run as one of: args beep cat echo false fsck host input inspect log ls ntp ps sleep spin true vm wc window yes");
+            fail(b"toolbox", b"run as one of: args beep cat clock echo false fsck host input inspect log ls ntp ps sleep spin swapoff swapon true vm wc window yes");
             2
         }
     };

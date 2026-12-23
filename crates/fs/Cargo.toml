@@ -33,7 +33,7 @@ endpoint-floor-canary = []
 # Host canary (fs-tests `beneath_defaults`): the `*_beneath` defaults of
 # `FileSystem` drop the floor for a backend that follows links.
 beneath-default-open-canary = []
-# Gate canary: a directory listing never resumes from where the last call stopped.
+# Gate canary (fs-tests `listing`): a FAT32 listing starts over whatever cookie it is given.
 dir-cursor-canary = []
 # Host canary (fs-tests `endpoint_fs`, `beneath_defaults`): the ops that change
 # the tree stat through a key rooted at the mount, before the read-only refusal,
@@ -126,7 +126,7 @@ fw-entry-per-write-canary = []
 # chain after a barrier (one barrier per truncate past the slots).
 fw-free-one-held-canary = []
 # Canary: an in-place write walks its chain from the first
-# cluster for every sector again, and rewrites each new cluster's EOC.
+# cluster for every cluster again.
 fw-chain-walk-canary = []
 # Canary: an in-place extension links a new cluster in a
 # later FAT sector without ordering its end-of-chain mark first (a cut can
@@ -184,10 +184,30 @@ fat-mutate-pi-canary = []
 # PI-table scan per FAT32 device I/O, so diagnostic builds only.
 # It also records which `Mutex`es were held (`fat32_pi_io_sites`).
 fat-pi-io-probe = ["azos_sync/pi-held-trace"]
+# Canary: a multi-sector device read skips the `fat-pi-io-probe` count (the
+# file-data read path, which `[LAT] fat pi_io_all` then never sees). The
+# fs-tests `every_device_read_is_counted` must fail.
+fat-pi-run-unprobed-canary = []
 # Canary: `fd_stream_transfer` takes no position lock; two
 # threads sharing one open file description can transfer at one offset
 # (fs-tests `shared_description_never_repeats_an_offset` must fail).
 fd-pos-lock-canary = []
+# Canaries of the reference a `Cap<File>` stores (fs-tests `file_refs`). `file-no-gen-canary`: the number alone resolves,
+# so the reference to a closed file reaches the one opened since. `file-tid-authority-canary`: a change of owner kills it.
+file-no-gen-canary = []
+file-tid-authority-canary = []
+# A task whose descriptor quota is full takes a file moved to it (fs-tests `file_refs`).
+file-restamp-quota-canary = []
+# Canaries of a transfer at an offset (fs-tests `transfer_run`): it moves the description's cursor; it is taken through a
+# descriptor opened to append.
+file-place-moves-cursor-canary = []
+file-append-rewrites-canary = []
+# Gate canary (fs-tests `entry_ops`): a FAT32 rename asked not to replace does.
+rename-noreplace-canary = []
+seek-end-cached-canary = []
+open-id-per-fd-canary = []
+# Canary: a ring-3 file transfer never copies straight to or from the caller (fs-tests `transfer_direct`).
+file-io-bounce-always-canary = []
 # Host canary: FAT-sector claims exclude nothing; fs-tests'
 # concurrent-mutator test must lose an update. Never in a real build.
 fat-sector-claim-canary = []
@@ -212,9 +232,26 @@ overlay-raw-compare-canary = []
 # that stopped at its own limit is served read-write (fs-tests `fat_lows`,
 # `the_check_verdict_follows_the_policy`).
 fat-low-hardening-canary = []
-# Host canary: a mount that fails after publishing its geometry stays mounted
-# (fs-tests `fat_lows`).
-fat-mount-leak-canary = []
+# Host canary: a FAT32 read answers the bytes before an unreadable sector as if the file ended there (`fat_read_errors`).
+fat-short-read-ok-canary = []
+# Host canary: a directory sector or chain that cannot be read is the end of the directory (`fat_read_errors`).
+fat-dir-error-empty-canary = []
+# Host canary: `vfs_read` answers 0 for a failed read (`fat_read_errors`).
+vfs-read-error-eof-canary = []
+# Host canary: a page that came short before its file's end is taken, zeros and all (`fat_read_errors`).
+page-short-fill-canary = []
+# Host canary: a whole-file read answers the prefix before a failed read (`fat_read_errors`).
+whole-read-prefix-canary = []
+# Host canary: `O_CREAT` creates over a name whose stat failed (`fat_read_errors`).
+create-on-stat-error-canary = []
+# Host canary: writers of one file do not wait for each other (`fat_read_errors`, `file_writers`).
+append-unclaimed-canary = []
+# Host canary: an open file whose name went keeps the path, and a write makes the name again (`gone_name`).
+gone-name-comes-back-canary = []
+# Host canary: a write inside a FAT32 file puts the size it found back in the directory entry (`file_writers`).
+fat-inside-write-entry-canary = []
+# Host canary: a write across the end of a file leaves the cached page before the end as it was (`l11b`).
+cache-old-end-canary = []
 # Host canary: `Fat32Fs::unlink` keeps the file's cluster chain allocated (fs-tests
 # `crash_log_and_staged_ota_files_leave_by_their_fat_path`). Never in a real build.
 fat-unlink-no-free-canary = []
@@ -282,7 +319,11 @@ azvol-handle-path-canary = []
 azvol-handle-free-canary = []
 azvol-read-eof-canary = []
 azvol-abort-igen-canary = []
+# A snapshot is taken while blocks are held for swap (`snapshot_refused_while_swap`).
+azvol-swap-snapshot-canary = []
 ro-open-canary = []
+# Host canary (fs-tests `capdir`): an open of a joined path is not checked against its root.
+open-unchecked-join-canary = []
 # Host canary (fs-tests `capdir`): a directory opens as a file.
 dir-opens-as-file-canary = []
 
@@ -291,6 +332,11 @@ dir-opens-as-file-canary = []
 # go through whatever the Domain's `delete` envelope row says. Never in a real
 # build.
 envelope-delete-canary = []
+
+# Gate canary (host suite `fs-tests`): the name gate is never asked, so a
+# reserved name can be created, written, cut, renamed or removed. Never in a
+# real build.
+name-gate-canary = []
 
 [dependencies]
 azos_mm = { workspace = true }

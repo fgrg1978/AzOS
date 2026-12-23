@@ -184,7 +184,7 @@ impl VcpuMem {
 }
 
 
-/// A spin lock for the slot table: short, never held across an allocation.
+/// A spin lock for the slot table: short, held with interrupts off, never across an allocation.
 struct Locked<T> {
     held: AtomicBool,
     v: UnsafeCell<T>,
@@ -199,12 +199,23 @@ impl<T> Locked<T> {
     }
 
     fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        // A holder that is preempted leaves a real-time vCPU thread spinning for it.
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        let irq = {
+            use azos_arch_api::Interrupts as _;
+            crate::X86_64.disable_all()
+        };
         while self.held.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
             core::hint::spin_loop();
         }
         // SAFETY: the flag is ours until the store below.
         let r = f(unsafe { &mut *self.v.get() });
         self.held.store(false, Ordering::Release);
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        {
+            use azos_arch_api::Interrupts as _;
+            crate::X86_64.restore(irq);
+        }
         r
     }
 }
@@ -225,7 +236,17 @@ static TABLE: Locked<[Slot; SLOTS]> = Locked::new([FREE; SLOTS]);
 
 /// The permission maps every vCPU shares: IOPM then MSRPM, physical address.
 static PERMS: AtomicU64 = AtomicU64::new(0);
-static PERMS_LOCK: Locked<()> = Locked::new(());
+
+/// Publish `pa` in `word` unless another CPU did first: then `free` takes `pa` back and the published one is used.
+pub fn publish_once(word: &AtomicU64, pa: u64, free: impl FnOnce(u64)) -> u64 {
+    match word.compare_exchange(0, pa, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => pa,
+        Err(first) => {
+            free(pa);
+            if cfg!(feature = "x86-hv-publish-race-canary") { pa } else { first }
+        }
+    }
+}
 
 /// Which slot is `(root, vcpu)`: its physical address and size.
 fn slot_find(root: u64, vcpu: u8) -> Option<(u64, u32)> {
@@ -289,27 +310,20 @@ fn perms(host: &dyn VmHost, m: &dyn Machine) -> Option<(u64, u64)> {
     const PAGES: usize = (IOPM_BYTES + MSRPM_BYTES) / PAGE;
     let mut pa = PERMS.load(Ordering::Acquire);
     if pa == 0 {
-        pa = PERMS_LOCK.with(|()| {
-            let cur = PERMS.load(Ordering::Acquire);
-            if cur != 0 {
-                return cur;
-            }
-            let Some(pa) = host.alloc_pages(PAGES) else { return 0 };
-            let p = m.map(pa);
-            // SAFETY: `PAGES` pages the host just gave, mapped by the machine.
-            let (io, ms) = unsafe {
-                (
-                    core::slice::from_raw_parts_mut(p, IOPM_BYTES),
-                    &mut *(p.add(IOPM_BYTES) as *mut [u8; MSRPM_BYTES]),
-                )
-            };
-            io.fill(0xFF);
-            msr::build_msrpm(ms);
-            PERMS.store(pa, Ordering::Release);
-            pa
-        });
+        let fresh = host.alloc_pages(PAGES)?;
+        let p = m.map(fresh);
+        // SAFETY: `PAGES` pages the host just gave, mapped by the machine.
+        let (io, ms) = unsafe {
+            (
+                core::slice::from_raw_parts_mut(p, IOPM_BYTES),
+                &mut *(p.add(IOPM_BYTES) as *mut [u8; MSRPM_BYTES]),
+            )
+        };
+        io.fill(0xFF);
+        msr::build_msrpm(ms);
+        pa = publish_once(&PERMS, fresh, |pa| host.free_pages(pa, PAGES));
     }
-    (pa != 0).then_some((pa, pa + IOPM_BYTES as u64))
+    Some((pa, pa + IOPM_BYTES as u64))
 }
 
 

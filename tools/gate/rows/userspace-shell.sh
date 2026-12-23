@@ -9,6 +9,7 @@ host_job host_canary_row "coreutils: walks skip . and .. canary" coreutils-tests
 host_job host_canary_row "coreutils: cp replaces a longer file canary" coreutils-tests cp-no-truncate-canary cp_replaces_a_longer_file
 host_job host_canary_row "coreutils: rm refuses a directory without -r canary" coreutils-tests rm-dir-without-r-canary rm_refuses_a_directory_without_r
 host_job host_canary_row "coreutils: mkdir -p makes the parents canary" coreutils-tests mkdir-p-parent-canary mkdir_p_makes_the_parents
+host_job host_canary_row "coreutils: mkdir -p passes the write tree's root canary" coreutils-tests mkdir-p-existing-canary mkdir_p_passes_write_root
 host_job host_canary_row "coreutils: grep -v canary" coreutils-tests grep-invert-canary grep_v_selects_the_other_lines
 host_job host_canary_row "coreutils: sort -n canary" coreutils-tests sort-numeric-canary sort_n_orders_numbers_not_text
 host_job host_canary_row "coreutils: head -n canary" coreutils-tests head-count-canary head_stops_after_n_lines
@@ -37,5 +38,6 @@ host_job host_canary_row "console: unlisted command refused canary" shell-tests 
 # gate-slot: lazy_host_row 80
 gate_rows_sh_jail_writable_by_default_canary() {
 host_job host_canary_row "sh: jail writable by default canary" sh-tests jail-writable-canary jail_defaults_to_read_only
+host_job host_canary_row "sh: an output redirection overwrites canary" sh-tests redirect-overwrites-canary output_redirects_only_add
 } # gate rows
 

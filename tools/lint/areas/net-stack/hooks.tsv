@@ -7,10 +7,13 @@ crates/net/stack/src/lib.rs	RANDOM_SOURCE	-	trait-pending	NetQueue contract
 crates/net/stack/src/nic_queue.rs	LINK_PEER	-	trait-pending	NetQueue contract
 crates/net/stack/src/nic_queue.rs	SINK	-	trait-pending	NetQueue contract
 crates/net/stack/src/nic_queue.rs	SINK_END	-	trait-pending	NetQueue contract
-crates/net/stack/src/nic_queue.rs	set_hooks	kernel/src/tasks/net_poll.rs	trait-pending	NetQueue contract
+crates/net/stack/src/nic_queue.rs	set_hooks	crates/core/caps/src/senders.rs,crates/core/caps/src/serving.rs,crates/core/ipc/src/dma_bind.rs,crates/core/ipc/src/lend.rs,kernel/src/tasks/net_poll.rs	trait-pending	NetQueue contract
 crates/net/stack/src/ntp.rs	EXCHANGE_SINK	-	trait-pending	NetQueue contract
 crates/net/stack/src/ntp.rs	set_exchange_sink	kernel/src/boot/net.rs	trait-pending	NetQueue contract
 crates/net/stack/src/socket.rs	EGRESS_EXEMPT	-	trait-pending	NetQueue contract
 crates/net/stack/src/socket.rs	EGRESS_GATE	-	trait-pending	NetQueue contract
 crates/net/stack/src/socket.rs	EGRESS_LEVEL	-	trait-pending	NetQueue contract
+crates/net/stack/src/socket.rs	GAP_SEAM	-	const	host tests only: what another CPU does between a look and the act
+crates/net/stack/src/socket.rs	SWEEP_HOOK	-	trait-pending	NetQueue contract
+crates/net/stack/src/socket.rs	set_sweep_hook	kernel/src/boot/ipc/mod.rs	trait-pending	NetQueue contract
 crates/net/stack/src/tcp.rs	TIMER_KICK	-	trait-pending	NetQueue contract

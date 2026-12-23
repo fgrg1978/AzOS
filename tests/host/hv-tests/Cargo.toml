@@ -35,6 +35,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(loom)'] }
 canary-rt-hart = ["azos_hv/canary-rt-hart"]
 canary-no-rollback = ["azos_hv/canary-no-rollback"]
 canary-egress-open = ["azos_hv/canary-egress-open"]
+canary-mmio-wait-deaf = ["azos_hv/canary-mmio-wait-deaf"]
 canary-clock-per-vcpu = ["azos_hv/canary-clock-per-vcpu"]
 # The same for the aarch64 guest PSCI and virtual timer (`ext/hv/psci.rs`,
 # `inject.rs`), compiled into this crate by path: the features are this crate's own.
@@ -46,6 +47,13 @@ canary-cntvoff-per-vcpu = []
 s2-overlap-overwrite-canary = []
 vmclock-epoch-canary = []
 canary-ppi-not-silenced = []
+# The same for a guest's own traps (`arch/{riscv,aarch64}/src/ext/hv`): an illegal instruction, or an
+# SVE one, ends the vCPU instead of reaching the guest.
+canary-guest-illegal-fatal = []
+canary-guest-tlb-shared = []
+canary-stale-vsatp = []
+canary-guest-sve-fatal = []
+x86-hv-publish-race-canary = ["azos_arch_x86_64/x86-hv-publish-race-canary"]
 # `arch/aarch64/src/ext/hv` (pulled in by path) gates the resident EL2 stub
 # and the guest entry on it, and both are bare-metal aarch64 only: never set here.
 hv = []
@@ -54,10 +62,31 @@ hyp-kdf-salt-canary = []
 # `crates/core/hyp-mon/src/arch/ptcheck.rs` (pulled in by path): the PE slot table.
 hyp-pe-seq-canary = []
 hyp-pe-aff0-canary = []
+hyp-pending-ctx-canary = []
 # `crates/core/hyp-mon/src/arch/{sysreg,ptcheck}.rs` (pulled in by path): the EL2 register hygiene and the abort reflection.
 hyp-sctlr-or-canary = []
 hyp-hcrx-skip-canary = []
 hyp-reflect-el1h-canary = []
+# `crates/core/hyp-mon/src/state.rs` (pulled in by path): the seal reported while a device still holds the writable translation.
+hyp-seal-stale-dma-canary = []
+# `crates/core/hyp-mon/src/arch/*.rs` (pulled in by path, tests/monitor/mod.rs): the monitor's own gate canaries.
+hyp-cpu-on-leak-canary = []
+hyp-guard-skip-canary = []
+hyp-hole-mapped-canary = []
+hyp-its-skip-mapti-canary = []
+hyp-its-window-canary = []
+hyp-mmu-off-canary = []
+hyp-no-secondary-init-canary = []
+hyp-pin-off-canary = []
+hyp-pt-check-skip-canary = []
+hyp-pt-pool-open-canary = []
+hyp-rd-open-canary = []
+hyp-secondary-s2-canary = []
+hyp-smmu-window-canary = []
+hyp-text-rw-canary = []
+hyp-text-site-skip-canary = []
+hyp-tsc-off-canary = []
+entry-count = []
 
 # `crates/core/hyp-api`'s pure checks: one rule removed each.
 canary-guard-pool = ["azos_hyp_api/canary-guard-pool"]
@@ -68,6 +97,7 @@ canary-rd-lpi-open = ["azos_hyp_api/canary-rd-lpi-open"]
 canary-pool-unaligned = ["azos_hyp_api/canary-pool-unaligned"]
 canary-device-map-open = ["azos_hyp_api/canary-device-map-open"]
 canary-rd-vlpi-open = ["azos_hyp_api/canary-rd-vlpi-open"]
+canary-dma-stale-refused = ["azos_hyp_api/canary-dma-stale-refused"]
 
 [profile.release]
 overflow-checks = true

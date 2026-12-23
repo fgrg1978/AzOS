@@ -17,7 +17,12 @@ pub mod robot {
     pub const MAX_MOTORS: usize = 0;
 
     pub fn motor_cmd_publish(_speed_l: i32, _speed_r: i32) {}
+    pub fn motor_cmd_publish_at(_speed_l: i32, _speed_r: i32, _arming: u64) {}
+    pub fn motor_cmd_publish_half_at(_speed_l: Option<i32>, _speed_r: Option<i32>, _arming: u64) {}
     pub fn motor_cmd_zero() {}
+    pub fn motor_cmd_zero_wheel(_wheel: u32) {}
+    pub fn motor_arming() -> u64 { 0 }
+    pub fn motor_state(_id: u32) -> Option<(MotorDir, u32)> { None }
 
     #[derive(Clone, Copy)]
     pub struct MotorCmd {
@@ -32,12 +37,14 @@ pub mod robot {
     pub fn motor_init(_id: u32, _pwm_ch: u32, _dir_a: u32, _dir_b: u32) -> i32 { -1 }
 
     pub fn motor_set_reporting(_id: u32, _dir: MotorDir, _speed_pct: u32) -> (i32, Option<u32>) { (-1, None) }
+    pub fn motor_set_reporting_at(_permit: azos_common::order::Permit, _id: u32, _dir: MotorDir, _speed_pct: u32) -> (i32, Option<u32>) { (-1, None) }
 
     pub fn motor_stop_reporting(_id: u32) -> (i32, Option<u32>) { (-1, None) }
 
     pub fn motor_stop_panic(_id: u32) {}
 
     pub fn motor_safe_state(_id: u32) -> bool { false }
+    pub fn motor_safe_brake(_id: u32) -> bool { false }
 
     pub fn motor_release(_id: u32) -> bool { false }
 

@@ -140,6 +140,28 @@ fn an_unfinished_record_holds_the_reader_until_it_skips_it() {
     assert_eq!(seen, [1], "a pass over the ring passes the unfinished record over");
 }
 
+/// A producer stalls in its store while the ring goes round: the record that
+/// needed its slot is reported lost by number, and the reader goes on.
+#[test]
+fn dropped_record_is_named() {
+    let s = segment(MAJOR, 4);
+    let mut r = Reader::open(&s.region).unwrap();
+    // SAFETY: the test owns the region.
+    let w = unsafe { s.region.writer(0).unwrap() };
+    w.publish(&Head::default(), |_| {
+        for id in 1..=5 {
+            s.put(kind::EVENT, &event(id, azos_seclog::Class::Camera));
+        }
+        let (mut env, mut p) = (Envelope::default(), [0u8; PAYLOAD]);
+        assert_eq!(r.next(&mut env, &mut p), Step::Lapped { from: 0, count: 2 });
+        assert_eq!((r.next(&mut env, &mut p), env.seq), (Step::Record, 2));
+        assert_eq!((r.next(&mut env, &mut p), env.seq), (Step::Record, 3));
+        assert_eq!(r.next(&mut env, &mut p), Step::Lapped { from: 4, count: 1 });
+        assert_eq!((r.next(&mut env, &mut p), env.seq), (Step::Record, 5));
+        assert_eq!(r.next(&mut env, &mut p), Step::Empty);
+    });
+}
+
 #[test]
 fn a_later_minor_is_read_and_its_additions_kept() {
     let mut e = event(5, azos_seclog::Class::Camera);
@@ -212,9 +234,9 @@ fn the_contracts_numbers_are_frozen() {
 
 /// Non-zero bytes of a 4-slot segment with one camera event: `(offset, bytes)`.
 const FROZEN: &[(usize, &[u8])] = &[
-    // Region header: "REC1", layout 1, one ring, 1000 ticks a second.
+    // Region header: "REC1", layout 2, one ring, 1000 ticks a second.
     (0, b"REC1"),
-    (4, &[1]),
+    (4, &[2]),
     (8, &[1]),
     (16, &[0xe8, 0x03]),
     // The ring's descriptor: offset 192, slot 240 bytes, 4 entries, source 4, format 1.
@@ -224,10 +246,10 @@ const FROZEN: &[(usize, &[u8])] = &[
     (76, &[4, 1]),
     // The ring: one record claimed.
     (192, &[1]),
-    // Slot 0: stamp 2 (record 0, whole), seq 0, ts 7, clock 0, source 4, kind 1, len 60, cpu 1.
+    // Slot 0: stamp 2 (record 0, whole), seq 0, ts 7, clock 0, flags 0, kind 1, len 60, cpu 1.
     (256, &[2]),
     (272, &[7]),
-    (281, &[4, 1, 0, 60, 0, 1]),
+    (282, &[1, 0, 60, 0, 1]),
     // Event: id 5, subject 9, rule 3, verdict 1, class 2, high-value, n 1 2 3, image 0xfeed, row 4, parent 0x21.
     (288, &[5]),
     (296, &[9, 0, 0, 0, 3, 1, 2, 1]),

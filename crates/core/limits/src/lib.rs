@@ -42,3 +42,6 @@
 include!(concat!(env!("OUT_DIR"), "/generated.rs"));
 
 pub use azos_limits_core::nospec;
+
+pub mod sizing;
+pub use sizing::sublinear;

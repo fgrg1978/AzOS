@@ -59,6 +59,8 @@ dependencies = [
  "azos_login",
  "azos_names",
  "azos_packages",
+ "azos_rt_core",
+ "azos_srv_tests",
  "azos_term",
 ]
 
@@ -208,10 +210,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_rt_core"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+]
+
+[[package]]
 name = "azos_seclog"
 version = "0.1.0"
 dependencies = [
  "azos_rings",
+]
+
+[[package]]
+name = "azos_srv"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+ "azos_limits",
+]
+
+[[package]]
+name = "azos_srv_tests"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+ "azos_srv",
 ]
 
 [[package]]

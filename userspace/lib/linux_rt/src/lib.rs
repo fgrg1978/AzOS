@@ -91,9 +91,11 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
+use azos_abi::fs::{DirItems, NodeKind};
 use azos_abi::foreign::{ForeignFrame, REG_NUMBER, REG_RESULT, REG_SP};
+use azos_abi::syscall_nr::PATH_MAX_BYTES;
 use azos_abi::time::{ClockError, ClockId};
-use azos_abi::ushell::{RoleEntry, STARTUP_ROLES};
+use azos_abi::ushell::RoleEntry;
 use azos_linux_abi as lx;
 use azos_linux_abi::errno as le;
 use azos_linux_abi::nr;
@@ -140,11 +142,13 @@ pub const RUNTIME_NATIVE: &[u16] = runtime_native!();
 pub const RUNTIME_OPS: &[u16] = &[
     azos_abi::invoke::LOG_CONSOLE_WRITE,
     azos_abi::invoke::NODE_OPENAT,
+    azos_abi::invoke::NODE_SUBDIR,
     azos_abi::invoke::NODE_READ,
     azos_abi::invoke::NODE_WRITE,
     azos_abi::invoke::NODE_STATAT,
     azos_abi::invoke::NODE_READDIR,
     azos_abi::invoke::DOMAIN_UPTIME,
+    azos_abi::invoke::DOMAIN_LABEL,
     azos_abi::invoke::DOMAIN_WAIT,
     azos_abi::invoke::MEMOBJ_ACQUIRE,
     azos_abi::invoke::MEMOBJ_END_DROP,
@@ -178,15 +182,15 @@ pub struct SpawnImage<'a> {
     pub envc: u32,
     /// The working directory, NUL-terminated.
     pub cwd: &'a [u8],
-    /// The image's descriptors 0..=7.
-    pub fds: [ExecFd; 8],
+    /// Descriptors with native role names.
+    pub fds: [ExecFd; lx::startup::STARTUP_FDS],
 }
 
-/// Byte cap on the NUL-separated argument block `SYS_SPAWN_EX` carries, and
-/// the same cap on the environment block.
-pub const EXEC_STRINGS: usize = azos_abi::ushell::SPAWN_ARGV_MAX;
-/// How many of those strings `SYS_SPAWN_EX` carries.
-pub const EXEC_ARGC: usize = azos_abi::ushell::SPAWN_ARGC_MAX;
+/// Combined byte budget of the argv and personality tails.
+pub const EXEC_STRINGS: usize = azos_limits::SPAWN_ARGS_MAX;
+/// Maximum number of entries in a native move tail.
+pub const EXEC_MOVES: usize = azos_limits::SPAWN_MOVES_MAX;
+pub type ExecMoves = lx::startup::MoveList<EXEC_MOVES>;
 
 /// Descriptors per process (Kconfig `LINUX_FDS`).
 pub const FDS: usize = azos_limits::LINUX_FDS;
@@ -199,8 +203,6 @@ const _: () = assert!(KEEP_PATH_MAX <= u8::MAX as usize, "a kept path's length i
 /// Longest working directory (Kconfig `LINUX_CWD_MAX`).
 pub const CWD_MAX: usize = azos_limits::LINUX_CWD_MAX;
 const _: () = assert!(CWD_MAX <= u8::MAX as usize, "State::cwd_len holds the length");
-/// Longest path an open/stat call resolves (Kconfig `LINUX_PATH_MAX`).
-pub const PATH_MAX: usize = azos_limits::LINUX_PATH_MAX;
 /// Bytes one read, write, readv or writev moves at most (Kconfig
 /// `LINUX_IO_MAX`).
 pub const IO_MAX: usize = azos_limits::LINUX_IO_MAX;
@@ -209,9 +211,14 @@ pub const NSIG: usize = 64;
 /// Longest image path `/proc/self/exe` resolves to (Kconfig `LINUX_EXE_MAX`).
 pub const EXE_MAX: usize = azos_limits::LINUX_EXE_MAX;
 const _: () = assert!(EXE_MAX <= u8::MAX as usize, "State::exe_len holds the length");
-const _: () = assert!(CWD_MAX <= KEEP_PATH_MAX && EXE_MAX <= PATH_MAX, "resolve copies the cwd into a kept-path buffer and the image path into a path buffer");
+const _: () = assert!(CWD_MAX <= KEEP_PATH_MAX, "resolve copies the cwd into a kept-path buffer");
+/// Longest thing a name is resolved from or to besides itself: a kept directory, the working directory or the image's path.
+const BASE_MAX: usize = if EXE_MAX > KEEP_PATH_MAX { EXE_MAX } else { KEEP_PATH_MAX };
+/// Longest name resolved on the program's own stack. A longer one takes a private buffer.
+const NAME_BYTES: usize = azos_abi::syscall_nr::READDIR_NAME_BYTES;
+/// Stack bytes of [`Runtime::with_path`]: a name of `NAME_BYTES` bytes and the path it resolves to.
+const PATH_LOCAL: usize = 2 * NAME_BYTES + BASE_MAX + 2;
 /// Size of the native directory-entry name buffer.
-pub const NAME_BYTES: usize = azos_abi::syscall_nr::READDIR_NAME_BYTES;
 
 /// The state of a pipe end, as `poll` reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -300,10 +307,9 @@ pub trait Native: NativeIds {
     /// `NODE_STATAT` of absolute, NUL-terminated `path` under the image's
     /// root. The native record, or the native refusal.
     fn stat(&self, path: &[u8]) -> Result<azos_abi::fs::Stat, i64>;
-    /// `NODE_READDIR`: entry `idx` of absolute, NUL-terminated directory `dir`
-    /// under the root. Writes the name into `name` and returns its size and
-    /// whether it is a directory. `None` past the last entry.
-    fn readdir(&self, dir: &[u8], idx: u32, name: &mut [u8; NAME_BYTES]) -> Result<Option<(u32, bool)>, i64>;
+    /// `NODE_READDIR`: entries of the absolute, NUL-terminated directory `dir` from `cookie` on (0: the first) as
+    /// `azos_abi::fs::DirItems` records into `buf`. The bytes used, 0 past the last entry.
+    fn read_dir(&self, dir: &[u8], cookie: u64, buf: &mut [u8]) -> Result<usize, i64>;
     /// Granule `SYS_MO_MAP` rounds a length up to. The build's page size.
     fn page_size(&self) -> u64;
     /// Anonymous private memory (`SYS_MO_MAP`). `flags` stay within
@@ -333,15 +339,15 @@ pub trait Native: NativeIds {
     fn handle_seek(&self, h: u32, offset: i64, whence: u32) -> i64;
     /// `DOMAIN_MPROTECT`.
     fn mprotect(&self, addr: u64, len: u64, prot: azos_abi::mem::Prot) -> i64;
-    /// `SYS_FUTEX_WAIT` on the word at `addr`. `timeout_ns` is relative; 0
-    /// means none. Returns 0 if woken, `Again` if the word differs, or
+    /// `SYS_FUTEX_WAIT` on the word at `addr`. `timeout_ns` is relative;
+    /// `WAIT_FOREVER` means none. Returns 0 if woken, `Again` if the word differs, or
     /// `TimedOut` or `Interrupted`.
     fn futex_wait(&self, addr: u64, expected: u32, timeout_ns: u64) -> i64;
     /// `SYS_FUTEX_WAKE`. How many waiters were woken.
     fn futex_wake(&self, addr: u64, n: u32) -> i64;
     /// Native PI word ops (`FUTEX_OP_PI_*`) on a word of foreign names
     /// (`FUTEX_PI_FOREIGN`). Takes the word at `addr`. `timeout_ns` is
-    /// relative, 0 means none, and `try_only` does not block.
+    /// relative, `WAIT_FOREVER` means none, and `try_only` does not block.
     fn futex_lock_pi(&self, addr: u64, timeout_ns: u64, try_only: bool) -> i64;
     /// Release the PI word at `addr`.
     fn futex_unlock_pi(&self, addr: u64) -> i64;
@@ -363,6 +369,18 @@ pub trait Native: NativeIds {
     fn thread_pointer(&self) -> u64;
     /// `SYS_SPAWN_EX` for `execve`. The child's id, or a negative native code.
     fn spawn_image(&self, img: &SpawnImage) -> i64;
+
+    /// Private transient storage for exec strings and long paths, given back
+    /// when `use_buf` returns. Implementations with a mapper can handle inputs
+    /// larger than the small-string case on the caller's stack.
+    fn with_buffer(&self, len: usize, use_buf: &mut dyn FnMut(&mut [u8]) -> i64) -> i64 {
+        let mut buf = [0; 512];
+        match buf.get_mut(..len) {
+            Some(bytes) => use_buf(bytes),
+            None => neg(le::ENOMEM),
+        }
+    }
+
     /// `SYS_STOP` on descendant `tid`, with one `how` ([`alert_how`]) and the
     /// reason `lx::stop` maps the signal to.
     fn alert(&self, tid: u32, how: u64, reason: azos_abi::ushell::StopReason) -> i64;
@@ -415,7 +433,7 @@ impl<T> Lock<T> {
 pub struct Startup<'a> {
     /// Roles lent in: handles moved into this process's capability table, a
     /// pipe's region already adopted into its token, and the console.
-    pub roles: &'a [RoleEntry; STARTUP_ROLES],
+    pub roles: &'a [RoleEntry],
     /// The request's `SPAWN_F_*` flags. Console input may or may not be lent.
     pub flags: u32,
     /// Working directory, absolute. Empty, or longer than `CWD_MAX`, keeps `/`.
@@ -457,7 +475,8 @@ struct DirEnt {
     used: bool,
     len: u8,
     /// Index the next `getdents64` reads.
-    next: u32,
+    /// The cookie the listing goes on from.
+    next: u64,
     path: [u8; KEEP_PATH_MAX],
 }
 
@@ -691,7 +710,7 @@ impl<N: Native> Runtime<N> {
         let Some(st) = startup else { return };
         self.locked(|s| {
             use azos_linux_abi::startup::FdSource;
-            for (fd, f) in azos_linux_abi::startup::fds_from_roles(st.roles, st.flags).iter().enumerate() {
+            for (fd, f) in azos_linux_abi::startup::fds_from_roles(st.roles, st.flags).iter().take(FDS).enumerate() {
                 s.fds[fd] = match *f {
                     FdSource::Console => FD_CONSOLE,
                     // The handle's own bits say which kind. Native read, write and
@@ -1045,39 +1064,26 @@ impl<N: Native> Runtime<N> {
     /// the strings, the working directory, and descriptors 0..=7 that are not
     /// close-on-exec. This process closes what it held, waits, and exits with
     /// the image's code. A descriptor at 8 or above that would stay open
-    /// across exec is `-EMFILE` (the request carries eight). `-E2BIG` past
+    /// across exec past the last representable role is `-EMFILE`. `-E2BIG` past
     /// the request's limits, `-ENOENT` when the image cannot be read,
     /// `-EACCES` when the row may not start it.
     fn sys_execve(&self, path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> i64 {
-        let mut raw = [0u8; PATH_MAX];
-        let n = match user_path(path_ptr, &mut raw) {
-            Ok(n) => n,
-            Err(e) => return e,
+        self.with_path(lx::AT_FDCWD, path_ptr, &mut |path| self.exec_path(path, argv_ptr, envp_ptr))
+    }
+
+    /// [`Self::sys_execve`] of the image at `path`, absolute and NUL-terminated.
+    fn exec_path(&self, path: &[u8], argv_ptr: u64, envp_ptr: u64) -> i64 {
+        let page = self.native.page_size() as usize;
+        let (al, _) = match user_strv(&self.native, argv_ptr, None, EXEC_STRINGS, page) {
+            Ok(v) => v, Err(e) => return e,
         };
-        let mut abs = [0u8; PATH_MAX];
-        let alen = match self.resolve(lx::AT_FDCWD, &raw[..n], &mut abs) {
-            Ok(l) => l,
-            Err(e) => return e,
-        };
-        let mut z = [0u8; PATH_MAX + 1];
-        let path = match nul_terminated(&abs[..alen], &mut z) {
-            Ok(p) => p,
-            Err(e) => return e,
-        };
-        let mut argv = [0u8; EXEC_STRINGS];
-        let mut env = [0u8; EXEC_STRINGS];
-        let (al, argc) = match user_strv(argv_ptr, &mut argv) {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-        let (el, envc) = match user_strv(envp_ptr, &mut env) {
-            Ok(v) => v,
-            Err(e) => return e,
+        let (el, _) = match user_strv(&self.native, envp_ptr, None, EXEC_STRINGS - al, page) {
+            Ok(v) => v, Err(e) => return e,
         };
         let (fds, cwd, cwd_len) = self.locked(|s| (s.fds, s.cwd, s.cwd_len as usize));
         let mut zc = [0u8; CWD_MAX + 1];
         zc[..cwd_len].copy_from_slice(&cwd[..cwd_len]);
-        let mut carry = [ExecFd::Closed; 8];
+        let mut carry = [ExecFd::Closed; lx::startup::STARTUP_FDS];
         for (i, e) in fds.iter().enumerate() {
             let c = match e.kind {
                 Kind::Closed | Kind::Dir => ExecFd::Closed,
@@ -1086,28 +1092,34 @@ impl<N: Native> Runtime<N> {
                 Kind::File => ExecFd::File(e.handle),
                 Kind::Pipe => ExecFd::Pipe(e.handle),
             };
-            if i < 8 {
-                carry[i] = c;
+            if let Some(slot) = carry.get_mut(i) {
+                *slot = c;
             } else if c != ExecFd::Closed {
                 return neg(le::EMFILE);
             }
         }
-        let img = SpawnImage {
-            path,
-            argv: &argv[..al],
-            argc,
-            env: &env[..el],
-            envc,
-            cwd: &zc[..cwd_len + 1],
-            fds: carry,
-        };
-        let child = self.native.spawn_image(&img);
+        let mut child = 0;
+        let copied = self.native.with_buffer(al + el, &mut |buf| {
+            let (argv, env) = buf.split_at_mut(al);
+            let (al, argc) = match user_strv(&self.native, argv_ptr, Some(argv), al, page) {
+                Ok(v) => v, Err(e) => return e,
+            };
+            let (el, envc) = match user_strv(&self.native, envp_ptr, Some(env), el, page) {
+                Ok(v) => v, Err(e) => return e,
+            };
+            child = self.native.spawn_image(&SpawnImage {
+                path, argv: &argv[..al], argc, env: &env[..el], envc, cwd: &zc[..cwd_len + 1], fds: carry,
+            });
+            0
+        });
+        if copied < 0 { return copied; }
         if child < 0 {
             use azos_abi::error::Status as N;
             return match N::from_syscall_ret(child) {
                 Some(N::Denied) => neg(le::EACCES),
                 Some(N::TableFull) => neg(le::EMFILE),
                 Some(N::Invalid) => neg(le::EINVAL),
+                Some(N::NoMemory | N::Quota) => neg(le::ENOMEM),
                 Some(N::Again) => neg(le::EAGAIN),
                 _ => neg(le::ENOENT),
             };
@@ -1225,16 +1237,15 @@ impl<N: Native> Runtime<N> {
     }
 
     /// Lowest closed descriptor at or above `min`, taken for `ent`. A file
-    /// keeps `path`.
+    /// keeps `path` when it fits: a cut one would name another file.
     fn fd_alloc(&self, min: usize, ent: FdEnt, path: Option<&[u8]>) -> Result<usize, i64> {
         self.locked(|s| {
             let i = (min..FDS).find(|&i| s.fds[i].kind == Kind::Closed)?;
             s.fds[i] = ent;
             s.paths[i] = NO_PATH;
-            if let Some(p) = path {
-                let n = p.len().min(KEEP_PATH_MAX);
-                s.paths[i].path[..n].copy_from_slice(&p[..n]);
-                s.paths[i].len = n as u8;
+            if let Some(p) = path.filter(|p| p.len() <= KEEP_PATH_MAX) {
+                s.paths[i].path[..p.len()].copy_from_slice(p);
+                s.paths[i].len = p.len() as u8;
             }
             Some(i)
         })
@@ -1242,8 +1253,8 @@ impl<N: Native> Runtime<N> {
     }
 
     /// Resolve `path` against `dirfd` (`AT_FDCWD` or an open directory) into
-    /// `out`. Returns the absolute path's length.
-    fn resolve(&self, dirfd: u64, path: &[u8], out: &mut [u8; PATH_MAX]) -> Result<usize, i64> {
+    /// `out`, at least [`BASE_MAX`] bytes. Returns the absolute path's length.
+    fn resolve(&self, dirfd: u64, path: &[u8], out: &mut [u8]) -> Result<usize, i64> {
         // `/proc` is not mounted for a Linux task. The one name a static
         // program needs is its own image.
         if path == b"/proc/self/exe" {
@@ -1272,16 +1283,52 @@ impl<N: Native> Runtime<N> {
         lx::join_path(&base[..base_len], path, out).ok_or(neg(le::ENAMETOOLONG))
     }
 
-    /// Whether `path` is a directory. `stat` first. A mount point the VFS
-    /// cannot stat still counts when `readdir` lists it.
-    fn is_dir(&self, path: &[u8]) -> Result<bool, i64> {
-        let mut z = [0u8; PATH_MAX + 1];
-        let zp = nul_terminated(path, &mut z)?;
+    /// Resolve the program's string at `path_ptr` against `dirfd` and answer
+    /// `f` of the absolute path, NUL-terminated. A name of up to `NAME_BYTES`
+    /// bytes and its path sit on the program's stack. A longer one, up to the
+    /// native ceiling (`PATH_MAX_BYTES`), takes one private buffer for both:
+    /// the stack may be a thread's or a signal's, of a few KiB.
+    fn with_path(&self, dirfd: u64, path_ptr: u64, f: &mut dyn FnMut(&[u8]) -> i64) -> i64 {
+        let len = match user_path_len(path_ptr) {
+            Ok(n) => n,
+            Err(e) => return e,
+        };
+        let mut resolved = |buf: &mut [u8]| {
+            let (name, out) = buf.split_at_mut(len);
+            if !self.native.copy_in(path_ptr, name) {
+                return neg(le::EFAULT);
+            }
+            let room = (out.len() - 1).min(PATH_MAX_BYTES - 1);
+            match self.resolve(dirfd, name, &mut out[..room]) {
+                Ok(n) => {
+                    out[n] = 0;
+                    f(&out[..n + 1])
+                }
+                Err(e) => e,
+            }
+        };
+        let need = 2 * len + BASE_MAX + 2;
+        let mut local = [0u8; PATH_LOCAL];
+        match local.get_mut(..need) {
+            Some(buf) => resolved(buf),
+            None if cfg!(feature = "canary-path-stack-only") => neg(le::ENAMETOOLONG),
+            None => self.native.with_buffer(need, &mut resolved),
+        }
+    }
+
+    /// Does the NUL-terminated `dir` list an entry?
+    fn lists(&self, dir: &[u8]) -> bool {
+        let mut one = [0u8; azos_abi::fs::DIR_BUF_MIN];
+        self.native.read_dir(dir, 0, &mut one).is_ok_and(|used| used > 0)
+    }
+
+    /// Whether `zp` (absolute, NUL-terminated) is a directory. `stat` first. A
+    /// mount point the VFS cannot stat still counts when it lists.
+    fn is_dir(&self, zp: &[u8]) -> Result<bool, i64> {
         match self.native.stat(zp) {
             Ok(st) => Ok(st.is_dir()),
             Err(e) => {
-                let mut name = [0u8; NAME_BYTES];
-                if let Ok(Some(_)) = self.native.readdir(zp, 0, &mut name) {
+                if self.lists(zp) {
                     Ok(true)
                 } else {
                     Err(lx::errno_from_native(e, le::ENOENT))
@@ -1388,17 +1435,12 @@ impl<N: Native> Runtime<N> {
     }
 
     fn sys_openat(&self, dirfd: u64, path_ptr: u64, flags: u64) -> i64 {
-        let mut raw = [0u8; PATH_MAX];
-        let n = match user_path(path_ptr, &mut raw) {
-            Ok(n) => n,
-            Err(e) => return e,
-        };
-        let mut path = [0u8; PATH_MAX];
-        let plen = match self.resolve(dirfd, &raw[..n], &mut path) {
-            Ok(l) => l,
-            Err(e) => return e,
-        };
-        let path = &path[..plen];
+        self.with_path(dirfd, path_ptr, &mut |zp| self.open_path(zp, flags))
+    }
+
+    /// [`Self::sys_openat`] of `zp`, absolute and NUL-terminated.
+    fn open_path(&self, zp: &[u8], flags: u64) -> i64 {
+        let path = without_nul(zp);
         let Some(req) = lx::open_flags(flags, arch()) else { return neg(le::EINVAL) };
         let accmode = (flags & lx::oflag::O_ACCMODE) as u8;
         let cloexec = flags & lx::oflag::O_CLOEXEC != 0;
@@ -1406,7 +1448,7 @@ impl<N: Native> Runtime<N> {
         // A directory stays a runtime descriptor and is read later with
         // `readdir`. Creating a file never yields a directory.
         if !req.native.contains(azos_abi::fs::OpenFlags::CREATE) {
-            match self.is_dir(path) {
+            match self.is_dir(zp) {
                 Ok(true) => {
                     if accmode != 0 {
                         return neg(le::EISDIR);
@@ -1421,11 +1463,6 @@ impl<N: Native> Runtime<N> {
             return neg(le::EINVAL);
         }
 
-        let mut z = [0u8; PATH_MAX + 1];
-        let zp = match nul_terminated(path, &mut z) {
-            Ok(p) => p,
-            Err(e) => return e,
-        };
         let h = self.native.file_open(zp, req.native);
         if h < 0 {
             return lx::errno_from_native(h, le::ENOENT);
@@ -1484,17 +1521,15 @@ impl<N: Native> Runtime<N> {
         0
     }
 
-    fn stat_path(&self, path: &[u8]) -> Result<lx::Stat, i64> {
-        let mut z = [0u8; PATH_MAX + 1];
-        let zp = nul_terminated(path, &mut z)?;
+    /// The record of `zp`, absolute and NUL-terminated.
+    fn stat_path(&self, zp: &[u8]) -> Result<lx::Stat, i64> {
         let st = match self.native.stat(zp) {
             Ok(st) => st,
             Err(e) => {
                 // A mount point the VFS cannot stat but can list is a directory.
                 // Read-only: the listing says nothing more.
-                let mut name = [0u8; NAME_BYTES];
-                if let Ok(Some(_)) = self.native.readdir(zp, 0, &mut name) {
-                    use azos_abi::fs::{NodeKind, Stat};
+                if self.lists(zp) {
+                    use azos_abi::fs::Stat;
                     Stat { size: 0, kind: NodeKind::Dir, rights: azos_abi::cap::CapPerms::READ, atime: 0, mtime: 0, ctime: 0 }
                 } else {
                     return Err(lx::errno_from_native(e, le::ENOENT));
@@ -1503,7 +1538,7 @@ impl<N: Native> Runtime<N> {
         };
         // Stable for a given path, so `ls -i` and `find -inum` see one number
         // per file for the life of the boot.
-        let ino = path.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+        let ino = without_nul(zp).iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
         Ok(lx::Stat::from_native(&st, 1, ino))
     }
 
@@ -1523,16 +1558,17 @@ impl<N: Native> Runtime<N> {
             Kind::File => {
                 let (p, n) = self.locked(|s| (s.paths[fd as usize].path, s.paths[fd as usize].len as usize));
                 if n == 0 {
-                    // Handed over by the spawn (`> f`). No path, so the native `stat`
+                    // Handed over by the spawn (`> f`), or opened by a longer path than is kept. No path, so the native `stat`
                     // cannot be asked and the size stays unknown.
                     st.mode = lx::mode::S_IFREG | 0o644;
                 } else {
-                    return self.stat_path(&p[..n]);
+                    return self.stat_path(&kept_nul(&p[..n])[..n + 1]);
                 }
             }
             Kind::Dir => {
                 let d = self.locked(|s| s.dirs[e.dir as usize]);
-                return self.stat_path(&d.path[..d.len as usize]);
+                let n = d.len as usize;
+                return self.stat_path(&kept_nul(&d.path[..n])[..n + 1]);
             }
             Kind::Closed => return Err(neg(le::EBADF)),
         }
@@ -1552,31 +1588,19 @@ impl<N: Native> Runtime<N> {
     }
 
     fn sys_newfstatat(&self, dirfd: u64, path_ptr: u64, buf: u64, flags: u64) -> i64 {
-        let mut raw = [0u8; PATH_MAX];
-        let st = if flags & lx::AT_EMPTY_PATH != 0 && path_ptr != 0 && {
+        if flags & lx::AT_EMPTY_PATH != 0 && path_ptr != 0 && {
             // SAFETY: one byte of the program's own string.
             unsafe { *(path_ptr as *const u8) == 0 }
         } {
-            match self.fd_get(dirfd).and_then(|e| self.stat_fd(dirfd, e)) {
-                Ok(s) => s,
-                Err(r) => return r,
-            }
-        } else {
-            let n = match user_path(path_ptr, &mut raw) {
-                Ok(n) => n,
-                Err(e) => return e,
+            return match self.fd_get(dirfd).and_then(|e| self.stat_fd(dirfd, e)) {
+                Ok(st) => self.put_user(buf, &st.to_bytes()),
+                Err(r) => r,
             };
-            let mut path = [0u8; PATH_MAX];
-            let plen = match self.resolve(dirfd, &raw[..n], &mut path) {
-                Ok(l) => l,
-                Err(e) => return e,
-            };
-            match self.stat_path(&path[..plen]) {
-                Ok(s) => s,
-                Err(r) => return r,
-            }
-        };
-        self.put_user(buf, &st.to_bytes())
+        }
+        self.with_path(dirfd, path_ptr, &mut |zp| match self.stat_path(zp) {
+            Ok(st) => self.put_user(buf, &st.to_bytes()),
+            Err(r) => r,
+        })
     }
 
     fn sys_getdents64(&self, fd: u64, buf: u64, count: u64) -> i64 {
@@ -1588,36 +1612,30 @@ impl<N: Native> Runtime<N> {
             return neg(le::ENOTDIR);
         }
         let d = self.locked(|s| s.dirs[e.dir as usize]);
-        let mut z = [0u8; KEEP_PATH_MAX + 1];
-        z[..d.len as usize].copy_from_slice(&d.path[..d.len as usize]);
+        let z = kept_nul(&d.path[..d.len as usize]);
         let zp = &z[..d.len as usize + 1];
         let mut out = [0u8; 2048];
         let cap = (count as usize).min(out.len());
-        let mut used = 0usize;
-        let mut idx = d.next;
-        loop {
-            let mut name = [0u8; NAME_BYTES];
-            let Ok(Some((_, isd))) = self.native.readdir(zp, idx, &mut name) else { break };
-            let nlen = name.iter().position(|&b| b == 0).unwrap_or(name.len());
-            let ino = (idx as u64) + 2;
-            let dt = if isd { lx::DT_DIR } else { lx::DT_REG };
-            match lx::encode_dirent64(&mut out[used..cap], ino, idx as i64 + 1, dt, &name[..nlen]) {
-                Some(n) => used += n,
-                None => break,
-            }
-            idx += 1;
+        let mut recs = [0u8; 2048];
+        let got = match self.native.read_dir(zp, d.next, &mut recs) {
+            Ok(n) => n,
+            Err(r) => return lx::errno_from_native(r, le::EIO),
+        };
+        let (mut used, mut next) = (0usize, d.next);
+        for item in DirItems::new(&recs[..got]) {
+            let dt = if item.kind == NodeKind::Dir { lx::DT_DIR } else { lx::DT_REG };
+            let Some(n) = lx::encode_dirent64(&mut out[used..cap], item.next.wrapping_add(1), item.next as i64, dt, item.name) else { break };
+            used += n;
+            next = item.next;
         }
-        if used == 0 {
-            let mut name = [0u8; NAME_BYTES];
-            if let Ok(Some(_)) = self.native.readdir(zp, idx, &mut name) {
-                // The next entry does not fit in the caller's buffer.
-                return neg(le::EINVAL);
-            }
+        if used == 0 && got > 0 {
+            // The next entry does not fit in the caller's buffer.
+            return neg(le::EINVAL);
         }
         if used > 0 && self.put_user(buf, &out[..used]) != 0 {
             return neg(le::EFAULT);
         }
-        self.locked(|s| s.dirs[e.dir as usize].next = idx);
+        self.locked(|s| s.dirs[e.dir as usize].next = next);
         used as i64
     }
 
@@ -1630,7 +1648,9 @@ impl<N: Native> Runtime<N> {
         let mut ends = [0u32; 2];
         let r = self.native.pipe(&mut ends);
         if r < 0 {
-            return lx::errno_from_native(r, le::EMFILE);
+            // `pipe` has no EDQUOT: a spent budget is no memory for it.
+            let e = lx::errno_from_native(r, le::EMFILE);
+            return if e == neg(le::EDQUOT) { neg(le::ENOMEM) } else { e };
         }
         let fr = self.fd_alloc(0, FdEnt { kind: Kind::Pipe, handle: ends[0], cloexec, nonblock, accmode: 0, dir: 0 }, None);
         let fw = fr.and_then(|_| {
@@ -1758,29 +1778,22 @@ impl<N: Native> Runtime<N> {
     }
 
     fn sys_chdir(&self, path_ptr: u64) -> i64 {
-        let mut raw = [0u8; PATH_MAX];
-        let n = match user_path(path_ptr, &mut raw) {
-            Ok(n) => n,
-            Err(e) => return e,
-        };
-        let mut path = [0u8; PATH_MAX];
-        let plen = match self.resolve(lx::AT_FDCWD, &raw[..n], &mut path) {
-            Ok(l) => l,
-            Err(e) => return e,
-        };
-        match self.is_dir(&path[..plen]) {
-            Ok(true) => {}
-            Ok(false) => return neg(le::ENOTDIR),
-            Err(e) => return e,
-        }
-        if plen > CWD_MAX {
-            return neg(le::ENAMETOOLONG);
-        }
-        self.locked(|s| {
-            s.cwd[..plen].copy_from_slice(&path[..plen]);
-            s.cwd_len = plen as u8;
-        });
-        0
+        self.with_path(lx::AT_FDCWD, path_ptr, &mut |zp| {
+            match self.is_dir(zp) {
+                Ok(true) => {}
+                Ok(false) => return neg(le::ENOTDIR),
+                Err(e) => return e,
+            }
+            let path = without_nul(zp);
+            if path.len() > CWD_MAX {
+                return neg(le::ENAMETOOLONG);
+            }
+            self.locked(|s| {
+                s.cwd[..path.len()].copy_from_slice(path);
+                s.cwd_len = path.len() as u8;
+            });
+            0
+        })
     }
 
     /// Program break, built on the native memory call. The native ABI has no
@@ -1844,15 +1857,14 @@ impl<N: Native> Runtime<N> {
         };
         // The hint, `EXACT`, and the pre-commit bits are passed through. The
         // kernel places the mapping.
-        let r = self.native.mmap(addr, len, prot, flags);
-        lx::errno_from_native(r, le::ENOMEM)
+        lx::map_from_native(self.native.mmap(addr, len, prot, flags))
     }
 
     fn sys_clock_gettime(&self, id: u64, ts: u64) -> i64 {
         // Every clock a Linux task can name is a native one
-        // (`ClockId::from_posix`). REALTIME and TAI read as time since boot
+        // (`lx::clock::to_native`). REALTIME and TAI read as time since boot
         // until a time source sets them.
-        let Some(clock) = ClockId::from_posix(id) else { return neg(le::EINVAL) };
+        let Some(clock) = lx::clock::to_native(id) else { return neg(le::EINVAL) };
         match self.native.clock_ns(clock) {
             Ok(ns) => self.put_user(ts, &lx::timespec_bytes(ns)),
             Err(_) => neg(le::EINVAL),
@@ -2001,7 +2013,7 @@ impl<N: Native> Runtime<N> {
                     return neg(le::EINVAL);
                 }
                 let rel = if timeout == 0 {
-                    0
+                    azos_abi::invoke::WAIT_FOREVER
                 } else {
                     let mut b = [0u8; 16];
                     if self.get_user(timeout, &mut b) != 0 {
@@ -2009,8 +2021,7 @@ impl<N: Native> Runtime<N> {
                     }
                     let Some(ns) = lx::timespec_ns(&b) else { return neg(le::EINVAL) };
                     if cmd == FUTEX_WAIT {
-                        // Native 0 means no timeout. A zero timespec means now.
-                        ns.max(1)
+                        ns
                     } else {
                         let clock = if op & FUTEX_CLOCK_REALTIME != 0 { ClockId::REAL } else { ClockId::MONO };
                         let Ok(now) = self.native.clock_ns(clock) else { return neg(le::EINVAL) };
@@ -2041,8 +2052,10 @@ impl<N: Native> Runtime<N> {
                 // Absolute. CLOCK_REALTIME for FUTEX_LOCK_PI, and for
                 // FUTEX_LOCK_PI2 when the flag says so. Otherwise the monotonic
                 // clock.
-                let rel = if cmd == FUTEX_TRYLOCK_PI || timeout == 0 {
+                let rel = if cmd == FUTEX_TRYLOCK_PI {
                     0
+                } else if timeout == 0 {
+                    azos_abi::invoke::WAIT_FOREVER
                 } else {
                     let mut b = [0u8; 16];
                     if self.get_user(timeout, &mut b) != 0 {
@@ -2397,64 +2410,54 @@ fn is_thread_clone(flags: u64, newsp: u64) -> bool {
     flags & thread == thread && flags & !(thread | optional) == 0 && newsp != 0
 }
 
-/// NUL-terminated strings of the pointer vector at `ptr` (null means none),
-/// packed NUL-separated into `out`. Returns their bytes and count. `-E2BIG`
-/// past `out` or past `EXEC_ARGC` strings.
-fn user_strv(ptr: u64, out: &mut [u8]) -> Result<(usize, u32), i64> {
-    const E2BIG: i64 = 7;
-    if ptr == 0 {
-        return Ok((0, 0));
-    }
-    let (mut used, mut n) = (0usize, 0u32);
-    loop {
-        // SAFETY: the program's own vector, read up to its null terminator.
-        let sp = unsafe { *((ptr + 8 * u64::from(n)) as *const u64) };
-        if sp == 0 {
-            return Ok((used, n));
-        }
-        if n as usize >= EXEC_ARGC {
-            return Err(neg(E2BIG));
-        }
-        let mut i = 0usize;
+/// Measure or collect a vector. Both passes check every bound independently.
+fn user_strv(
+    native: &impl NativeMem, mut slot: u64, mut out: Option<&mut [u8]>, limit: usize, page: usize,
+) -> Result<(usize, u32), i64> {
+    let (mut used, mut count) = (0, 0);
+    while slot != 0 {
+        let mut word = [0; 8];
+        if !native.copy_in(slot, &mut word) { return Err(neg(le::EFAULT)); }
+        let mut addr = u64::from_le_bytes(word);
+        if addr == 0 { break; }
+        let start = used;
         loop {
-            // SAFETY: the program's own string, up to its terminator.
-            let b = unsafe { *((sp + i as u64) as *const u8) };
-            if used + i >= out.len() {
-                return Err(neg(E2BIG));
-            }
-            out[used + i] = b;
-            i += 1;
-            if b == 0 {
-                break;
-            }
+            if used == limit || used - start >= page * 32 { return Err(neg(le::E2BIG)); }
+            let mut byte = [0];
+            if !native.copy_in(addr, &mut byte) { return Err(neg(le::EFAULT)); }
+            if let Some(buf) = out.as_deref_mut() { buf[used] = byte[0]; }
+            used += 1;
+            if byte[0] == 0 { break; }
+            addr = addr.checked_add(1).ok_or(neg(le::EFAULT))?;
         }
-        used += i;
-        n += 1;
+        count += 1;
+        slot = slot.checked_add(8).ok_or(neg(le::EFAULT))?;
     }
+    Ok((used, count))
 }
 
-fn user_path(ptr: u64, buf: &mut [u8; PATH_MAX]) -> Result<usize, i64> {
+/// Length of the program's path string at `ptr`.
+fn user_path_len(ptr: u64) -> Result<usize, i64> {
     if ptr == 0 {
         return Err(neg(le::EFAULT));
     }
-    for i in 0..PATH_MAX {
-        // SAFETY: byte by byte up to the terminator, the program's own string.
-        let b = unsafe { *((ptr + i as u64) as *const u8) };
-        if b == 0 {
-            return if i == 0 { Err(neg(le::ENOENT)) } else { Ok(i) };
-        }
-        buf[i] = b;
+    // SAFETY: byte by byte up to the terminator, the program's own string.
+    match (0..PATH_MAX_BYTES).find(|&i| unsafe { *((ptr + i as u64) as *const u8) } == 0) {
+        Some(0) => Err(neg(le::ENOENT)),
+        Some(n) => Ok(n),
+        None => Err(neg(le::ENAMETOOLONG)),
     }
-    Err(neg(le::ENAMETOOLONG))
 }
 
-fn nul_terminated<'a>(path: &[u8], z: &'a mut [u8; PATH_MAX + 1]) -> Result<&'a [u8], i64> {
-    if path.len() > PATH_MAX {
-        return Err(neg(le::ENAMETOOLONG));
-    }
+fn without_nul(zp: &[u8]) -> &[u8] {
+    &zp[..zp.len() - 1]
+}
+
+/// A kept path with a NUL after it.
+fn kept_nul(path: &[u8]) -> [u8; KEEP_PATH_MAX + 1] {
+    let mut z = [0u8; KEEP_PATH_MAX + 1];
     z[..path.len()].copy_from_slice(path);
-    z[path.len()] = 0;
-    Ok(&z[..path.len() + 1])
+    z
 }
 
 /// Calling process's memory, for the iovec walk.

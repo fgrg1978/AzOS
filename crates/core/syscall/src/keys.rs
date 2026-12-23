@@ -10,10 +10,12 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use azos_abi::cap::CapPerms;
 use azos_crypto::ct::secure_zero;
 use azos_crypto::keystore::{self as ks, Backend, Envelope, Keystore, Op, Principal, Reason, Refusal};
+use azos_decision::numbers::{LoginMethod, LoginWhy};
 use azos_decision::{Rule, Verdict};
 use azos_devif::keys::{self as wire, KeyBuf, BLOCK_WORDS, NAME_WORDS, SEALED_WORDS, SIGN_BUF_MIN, SIGN_MSG_MAX, SIG_BYTES};
 use azos_devif::{outcome, Cap as WireCap, Out};
 use azos_sync::SpinLock;
+use azos_topology::accounts::Accounts;
 
 use crate::khost::Caller;
 
@@ -68,7 +70,7 @@ pub fn set_root_vault(
 }
 
 /// A root as the policy uses it: asked to run HKDF, never read.
-enum Root {
+pub(crate) enum Root {
     Mem([u8; ks::KEY_LEN]),
     Vault(usize),
 }
@@ -122,6 +124,43 @@ fn put_root(i: usize, root: &[u8; ks::KEY_LEN], replace: bool) -> Option<Slot> {
     Some(slot)
 }
 
+/// The accounts this device holds, read or made by the boot once the signed topology is in; `None` without a record store.
+static ACCOUNTS: SpinLock<Option<Accounts>> = SpinLock::new(None);
+
+/// Called once by the boot, with the record already on the medium.
+pub fn install_accounts(accounts: Accounts) {
+    *ACCOUNTS.lock() = Some(accounts);
+}
+
+/// A copy of the accounts, `None` without a record store.
+pub(crate) fn held_accounts() -> Option<Accounts> {
+    ACCOUNTS.lock().clone()
+}
+
+/// Whether the device holds the account `id` of `name`. False without a record store.
+pub(crate) fn account_kept(id: u32, name: &[u8; ks::NAME_LEN]) -> bool {
+    ACCOUNTS.lock().as_ref().is_some_and(|a| a.holds(id, name))
+}
+
+/// Whether the device still honours the account of `row`. Without a record store the signed row alone says who logs in,
+/// and [`bind_to_account`] gives such a user no persistent key.
+fn account_held(row: &azos_topology::LoginSpec<'_>) -> bool {
+    ACCOUNTS.lock().as_ref().is_none_or(|a| a.holds(row.id, &row.padded_name()))
+}
+
+/// Tie a user's derived key to the account's secret. False, with the key wiped, when the device holds no such account.
+fn bind_to_account(owner: u32, key: &mut [u8; ks::KEY_LEN]) -> bool {
+    // **Canary** `account-key-unbound-canary`: the board's root alone gives a user's key.
+    if owner == 0 || cfg!(feature = "account-key-unbound-canary") {
+        return true;
+    }
+    let bound = ACCOUNTS.lock().as_ref().and_then(|a| a.secret(owner)).map(|s| ks::bind_account(key, s)).is_some();
+    if !bound {
+        secure_zero(key);
+    }
+    bound
+}
+
 const DURABLE_PER_SEC: u32 = 8;
 static WINDOW_S: AtomicU64 = AtomicU64::new(u64::MAX);
 static WINDOW_N: AtomicU32 = AtomicU32::new(0);
@@ -150,7 +189,7 @@ pub fn has_root(backend: Backend) -> bool {
 }
 
 /// The root of `backend`. The `boot` root is the board seed's keystore key, read the first time it is asked for.
-fn root_for(backend: Backend) -> Option<Root> {
+pub(crate) fn root_for(backend: Backend) -> Option<Root> {
     let i = backend.root_index()?;
     let have = *ROOTS.lock().get(i)?;
     if let Some(slot) = have {
@@ -217,7 +256,7 @@ pub(crate) fn install_volume_root_at(path: &[u8]) -> VolumeRoot {
         VolumeRoot::Read
     } else if got == 0 && matches!(ops.stat(path), Err(e) if e == azos_abi::error::Status::NotFound.to_syscall_ret()) {
         let mut fresh = [0u8; VOLUME_ROOT_BYTES];
-        let drawn = crate::entropy::fill_kernel(&mut fresh);
+        let drawn = crate::entropy::fill_for(azos_crypto::seed_policy::Use::Key, 0, &mut fresh);
         let written = drawn && write_file(ops, path, &fresh);
         secure_zero(&mut fresh);
         if !written {
@@ -243,12 +282,12 @@ pub(crate) fn install_volume_root_at(path: &[u8]) -> VolumeRoot {
 }
 
 fn write_file(ops: &dyn crate::file_ops::FileOps, path: &[u8], data: &[u8]) -> bool {
-    let fd = ops.open_at(crate::file_ops::ROOT_DIR, crate::file_ops::rel_to_root(path), OPEN_CREATE_TRUNC);
+    let fd = ops.open_at(crate::file_ops::ROOT_DIR, path, OPEN_CREATE_TRUNC);
     if fd < 0 {
         return false;
     }
     let fd = fd as i32;
-    let ok = ops.write(fd, data) == data.len() as i64;
+    let ok = ops.write(fd, azos_abi::fs::Place::At(0), data) == data.len() as i64;
     let _ = ops.close(fd);
     ok
 }
@@ -261,7 +300,7 @@ fn principal(tid: u32) -> Option<Principal> {
 }
 
 /// The monotonic clock in whole seconds: a handle's time to live runs on it.
-fn now_s() -> u64 {
+pub(crate) fn now_s() -> u64 {
     azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::TIMER_FREQ) / 1_000_000_000
 }
 
@@ -270,22 +309,6 @@ fn bindable(who: &Principal, policy: &ks::Policy) -> bool {
     policy.envelope != Envelope::Image || who.measurement.iter().any(|&b| b != 0)
 }
 
-/// Method numbers are part of the `Rule::Login` record format.
-const LOGIN_METHOD_CONSOLE: u64 = 4;
-const LOGIN_METHOD_KEY: u64 = 2;
-const LOGIN_METHOD_SSH_KEX: u64 = 6;
-const LOGIN_METHOD_SSH_REQUEST: u64 = 7;
-/// `Rule::Login` reasons (the record's table in `azos_decision`).
-const LOGIN_ADMITTED: u64 = 0;
-const LOGIN_WRONG: u64 = 1;
-const LOGIN_LOCKED: u64 = 2;
-/// The method is not allowed on this transport.
-const LOGIN_NOT_ALLOWED: u64 = 3;
-/// The board holds no root to verify with: nobody can log in.
-const LOGIN_NO_ROOT: u64 = 4;
-/// No signed topology is loaded. That is not a table with nobody enrolled.
-const LOGIN_NO_TOPOLOGY: u64 = 5;
-
 /// The signed topology's login rows; `None` until a topology is read.
 pub(crate) type LoginRows<'a> = Option<&'a [azos_topology::LoginSpec<'a>]>;
 
@@ -293,18 +316,33 @@ fn login_rows() -> LoginRows<'static> {
     azos_topology::get().map(|t| t.logins())
 }
 
-/// Login name in the interface's words, and the row it names in `rows` (0: empty or unlisted). `None`: not a login name.
-pub(crate) fn name_row(rows: LoginRows<'_>, user: &[u64; NAME_WORDS]) -> Option<u32> {
+/// A login the signed topology lists and this device honours.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Account {
+    /// The place of its row.
+    pub at: usize,
+    /// The account id: the user's `owner_root`.
+    pub id: u32,
+}
+
+fn account_of(rows: &[azos_topology::LoginSpec<'_>], name: &[u8]) -> Option<Account> {
+    let at = rows.iter().position(|l| !name.is_empty() && l.name.as_bytes() == name).filter(|&i| account_held(&rows[i]))?;
+    // **Canary** `login-owner-by-row-canary`: the account is the row's place, so removing a row moves the ones after it.
+    let id = if cfg!(feature = "login-owner-by-row-canary") { at as u32 + 1 } else { rows[at].id };
+    Some(Account { at, id })
+}
+
+/// Login name in the interface's words, and the account it names (inner `None`: empty or unlisted). `None`: not a login name.
+pub(crate) fn name_account(rows: LoginRows<'_>, user: &[u64; NAME_WORDS]) -> Option<Option<Account>> {
     let name: [u8; ks::NAME_LEN] = bytes_of(user);
     let len = name.iter().position(|&b| b == 0).unwrap_or(LOGIN_NAME_MAX);
     if name[len..].iter().any(|&b| b != 0) || !login_name_ok(&name[..len]) {
         return None;
     }
-    let row = (len != 0).then(|| rows.and_then(|r| r.iter().position(|l| l.name.as_bytes() == &name[..len]))).flatten();
-    Some(row.map_or(0, |i| i as u32 + 1))
+    Some(rows.and_then(|r| account_of(r, &name[..len])))
 }
 
-/// Refusals for one account. The last counter is every name the topology does not list, together.
+/// Refusals for one account. The last two counters are every name nobody has, together, and the user the device made.
 #[derive(Clone, Copy)]
 struct Tries {
     fails: u32,
@@ -314,11 +352,12 @@ struct Tries {
 
 const NO_TRIES: Tries = Tries { fails: 0, locked_until_s: 0 };
 const UNKNOWN: usize = azos_topology::MAX_LOGINS;
-static TRIES: SpinLock<[Tries; UNKNOWN + 1]> = SpinLock::new([NO_TRIES; UNKNOWN + 1]);
+const FIRST_USER: usize = UNKNOWN + 1;
+static TRIES: SpinLock<[Tries; FIRST_USER + 1]> = SpinLock::new([NO_TRIES; FIRST_USER + 1]);
 
 pub(crate) const LOGIN_NAME_MAX: usize = ks::NAME_LEN;
 
-fn login_name_ok(n: &[u8]) -> bool {
+pub(crate) fn login_name_ok(n: &[u8]) -> bool {
     n.len() <= LOGIN_NAME_MAX && (n.is_empty() || azos_topology::types::import_name_ok(n))
 }
 
@@ -329,8 +368,8 @@ pub fn take_login_grant(tid: u32) -> Option<u32> {
 }
 
 /// The `login` decision for an attempt: the session's root (0 before one exists), how many refusals preceded it, and why.
-fn record_login(verdict: Verdict, session: u32, attempt: u32, reason: u64) {
-    azos_decision::record(Rule::Login, verdict, session, [LOGIN_METHOD_CONSOLE, u64::from(attempt), reason]);
+pub(crate) fn record_login(verdict: Verdict, session: u32, attempt: u32, reason: LoginWhy) {
+    azos_decision::record(Rule::Login, verdict, session, [LoginMethod::Console.code(), u64::from(attempt), reason.code()]);
 }
 
 fn record(tid: u32, handle: u32, op: Op, reason: Reason) {
@@ -427,7 +466,7 @@ impl Server {
         }
     }
 
-    fn read_message(&self, buf: u32, off: usize, msg: &mut [u8]) -> Result<(), u32> {
+    fn read_message(&self, buf: azos_abi::cap::HandleWord, off: usize, msg: &mut [u8]) -> Result<(), u32> {
         let len = msg.len();
         self.0.with_buffer(buf, SIGN_BUF_MIN, off + len, |base| {
             // SAFETY: `base` addresses at least `off + len` bytes of the object, kernel-mapped, held by the region table's lock for this closure.
@@ -436,7 +475,7 @@ impl Server {
     }
 
     /// Sign `msg` with `key` into the start of `buf`. The signature is computed with no lock held.
-    fn sign_into(&self, who: &Principal, key: u32, buf: u32, msg: &[u8]) -> Out<u32> {
+    fn sign_into(&self, who: &Principal, key: u32, buf: azos_abi::cap::HandleWord, msg: &[u8]) -> Out<u32> {
         let adm = match self.admit::<u32>(who, key, Op::Sign, ks::purpose::SIGN, true) {
             Ok(a) => a,
             Err(e) => return e,
@@ -451,7 +490,7 @@ impl Server {
         }
     }
 
-    fn write_signature(&self, buf: u32, sig: &[u8; SIG_BYTES]) -> Result<(), u32> {
+    fn write_signature(&self, buf: azos_abi::cap::HandleWord, sig: &[u8; SIG_BYTES]) -> Result<(), u32> {
         self.0.with_buffer(buf, SIGN_BUF_MIN, SIG_BYTES, |base| {
             // SAFETY: as above, for `SIG_BYTES` bytes, the object being read-write.
             unsafe { core::ptr::copy_nonoverlapping(sig.as_ptr(), base as *mut u8, SIG_BYTES) }
@@ -493,7 +532,10 @@ impl azos_devif::Keys for Server {
                 Some(s) => secret = s,
                 None => return Out::err(outcome::NOT_READY),
             }
-        } else if !crate::entropy::fill_kernel(&mut secret) {
+            if !bind_to_account(who.owner_root, &mut secret) {
+                return Out::err(outcome::NOT_READY);
+            }
+        } else if !crate::entropy::fill_for(azos_crypto::seed_policy::Use::Key, self.0.tid, &mut secret) {
             secure_zero(&mut secret);
             return Out::err(outcome::NOT_READY);
         }
@@ -720,6 +762,20 @@ impl azos_devif::Keys for Server {
         r
     }
 
+    /// Make the first user. Containment does not apply, as for a login.
+    fn first_user(&mut self, user: [u64; NAME_WORDS], credential: [u64; BLOCK_WORDS], code: u64) -> Out<u32> {
+        if !self.0.holds(CapPerms::EXEC) {
+            self.0.deny(CapPerms::EXEC);
+            return Out::err(outcome::DENIED);
+        }
+        let mut words = credential;
+        let mut cred: [u8; ks::KEY_LEN] = bytes_of(&words);
+        secure_zero(&mut words);
+        let r = crate::first_user::first_in(azos_limits::CONSOLE_FIRST_USER, login_rows(), self.0.tid, &user, &cred, code);
+        secure_zero(&mut cred);
+        r
+    }
+
     /// Record a key login, or a refused key exchange or request. The record names the user's row. An admitted login opens the key session.
     fn login_report(&mut self, kind: u32, admitted: u32, attempt: u32, reason: u32, user: [u64; NAME_WORDS]) -> Out<()> {
         if !self.0.holds(CapPerms::WRITE) {
@@ -812,33 +868,33 @@ pub(crate) fn report_in(
 ) -> Out<()> {
     use wire::report_kind;
     let method = match kind {
-        report_kind::KEY => LOGIN_METHOD_KEY,
-        report_kind::KEX => LOGIN_METHOD_SSH_KEX,
-        report_kind::REQUEST => LOGIN_METHOD_SSH_REQUEST,
+        report_kind::KEY => LoginMethod::Key,
+        report_kind::KEX => LoginMethod::SshKex,
+        report_kind::REQUEST => LoginMethod::SshRequest,
         _ => return Out::err(outcome::BAD_ARGUMENT),
     };
     let refusal_only = kind != report_kind::KEY;
-    if reason > LOGIN_NOT_ALLOWED
-        || admitted != (reason == LOGIN_ADMITTED)
-        || (refusal_only && reason != LOGIN_NOT_ALLOWED)
+    if reason > LoginWhy::NotAllowed.code()
+        || admitted != (reason == LoginWhy::Admitted.code())
+        || (refusal_only && reason != LoginWhy::NotAllowed.code())
     {
         return Out::err(outcome::BAD_ARGUMENT);
     }
-    let owner = name_row(rows, user).unwrap_or(0);
+    let account = name_account(rows, user).flatten();
     let verdict = if admitted { Verdict::Admit } else { Verdict::Refuse };
     // The server's word is not enough: an admission needs the kernel's own check of the client's signature, for a user the current signed table lists.
-    let unlisted = admitted && (owner == 0 || !crate::login_proof::take(tid, owner));
-    let (verdict, reason) = if unlisted { (Verdict::Refuse, LOGIN_WRONG) } else { (verdict, reason) };
+    let unlisted = admitted && !account.is_some_and(|a| crate::login_proof::take(tid, a.id));
+    let (verdict, reason) = if unlisted { (Verdict::Refuse, LoginWhy::WrongSecret.code()) } else { (verdict, reason) };
     // The rate cap's share is the caller's root Domain (`NONE` for a task already gone, which no live Domain is).
     let domain = azos_sched::idx_for_tid(tid)
         .map_or(azos_sched::domain::NONE, |i| azos_sched::domain::root_of(azos_sched::task_domain(i)));
-    azos_decision::record_keyed_with(Rule::Login, verdict, tid, domain, [method, u64::from(attempt), reason], owner);
+    azos_decision::record_keyed_with(Rule::Login, verdict, tid, domain, [method.code(), u64::from(attempt), reason], account.map_or(0, |a| a.at as u32 + 1));
     if unlisted {
         return Out::err(outcome::DENIED);
     }
-    if admitted && !cfg!(feature = "login-session-canary") {
+    if let Some(a) = account.filter(|_| admitted && !cfg!(feature = "login-session-canary")) {
         let dom = azos_sched::idx_for_tid(tid).map_or(azos_sched::domain::NONE, azos_sched::task_domain);
-        if !crate::login_proof::open_session(tid, dom, owner) {
+        if !crate::login_proof::open_session(tid, dom, a.id) {
             return Out::err(outcome::BUSY);
         }
     }
@@ -847,12 +903,13 @@ pub(crate) fn report_in(
 
 /// The caller checks the grant right before looking up the session.
 pub(crate) fn grant_in(rows: LoginRows<'_>, tid: u32, user: &[u64; NAME_WORDS]) -> Out<u32> {
-    let Some(owner) = name_row(rows, user) else { return Out::err(outcome::BAD_ARGUMENT) };
+    let Some(account) = name_account(rows, user) else { return Out::err(outcome::BAD_ARGUMENT) };
+    let Some(Account { id: owner, .. }) = account else { return Out::err(outcome::DENIED) };
     let open = crate::login_proof::session(tid);
     let Some(dom) = azos_sched::idx_for_tid(tid).map(azos_sched::task_domain) else {
         return Out::err(outcome::NOT_READY);
     };
-    let session_ok = matches!(open, Some((d, o)) if d == dom && o == owner && owner != 0)
+    let session_ok = matches!(open, Some((d, o)) if d == dom && o == owner)
         || cfg!(feature = "login-session-canary");
     if !session_ok {
         return Out::err(outcome::DENIED);
@@ -875,8 +932,15 @@ pub fn login_task_exit(tid: u32) {
     crate::login_proof::end_task(tid);
 }
 
+/// [`login_under`] with this build's Kconfig `CONSOLE_FIRST_USER`.
+pub(crate) fn login_in(rows: LoginRows<'_>, tid: u32, user: &[u64; NAME_WORDS], cred: &[u8; ks::KEY_LEN]) -> Out<u32> {
+    login_under(azos_limits::CONSOLE_FIRST_USER, rows, tid, user, cred)
+}
+
 /// The caller checks the login right and wipes its credential copy. Missing topology fails closed.
-pub(crate) fn login_in(
+/// `first_user_asked`: a console with no user opens for nobody but the one who makes the first.
+pub(crate) fn login_under(
+    first_user_asked: bool,
     rows: LoginRows<'_>,
     tid: u32,
     user: &[u64; NAME_WORDS],
@@ -892,19 +956,25 @@ pub(crate) fn login_in(
         return Out::err(outcome::BAD_ARGUMENT);
     }
     let Some(rows) = rows else {
-        record_login(Verdict::Refuse, 0, 0, LOGIN_NO_TOPOLOGY);
+        record_login(Verdict::Refuse, 0, 0, LoginWhy::NoTopology);
         return Out::err(outcome::NOT_READY);
     };
     let now = now_s();
     if rows.is_empty() && len == 0 {
+        if first_user_asked {
+            record_login(Verdict::Refuse, 0, 0, LoginWhy::NotAllowed);
+            return Out::err(outcome::DENIED);
+        }
         // Nobody is enrolled: the console session is the system's own.
         let ok = azos_sched::domain::arm_login_grant(dom, 0, now + azos_limits::LOGIN_GRANT_TTL_S as u64);
-        record_login(Verdict::Admit, 0, 0, LOGIN_ADMITTED);
+        record_login(Verdict::Admit, 0, 0, LoginWhy::Admitted);
         return if ok { Out::ok(0) } else { Out::err(outcome::NOT_READY) };
     }
-    let found = (len != 0).then(|| rows.iter().position(|l| l.name.as_bytes() == &name[..len])).flatten();
-    let slot = found.unwrap_or(UNKNOWN);
+    let found = account_of(rows, &name[..len]);
     let root = root_for(Backend::Boot);
+    // The user the device made, for a name the topology does not list.
+    let made = root.as_ref().filter(|_| found.is_none()).and_then(crate::first_user::held).filter(|u| u.name == name);
+    let slot = found.map_or(if made.is_some() { FIRST_USER } else { UNKNOWN }, |a| a.at);
     let (root, fails) = {
         let mut t = TRIES.lock();
         let e = &mut t[slot];
@@ -914,12 +984,12 @@ pub(crate) fn login_in(
         if e.locked_until_s != 0 {
             let fails = e.fails;
             drop(t);
-            record_login(Verdict::Refuse, 0, fails, LOGIN_LOCKED);
+            record_login(Verdict::Refuse, 0, fails, LoginWhy::LockedOut);
             return Out::err(outcome::DENIED);
         }
         let Some(root) = root else {
             drop(t);
-            record_login(Verdict::Refuse, 0, 0, LOGIN_NO_ROOT);
+            record_login(Verdict::Refuse, 0, 0, LoginWhy::NoSecretToVerify);
             return Out::err(outcome::NOT_READY);
         };
         e.fails = e.fails.saturating_add(1);
@@ -928,10 +998,14 @@ pub(crate) fn login_in(
         }
         (root, e.fails)
     };
-    // The account's root is its row's place in the signed topology plus one. A name nobody listed is checked as the root no row has, against no key.
-    let owner = found.map_or(u32::MAX, |i| i as u32 + 1);
+    // A name nobody listed is checked as an id no account has, against no key.
+    let owner = found.map(|a| a.id).or(made.map(|u| u.id)).unwrap_or(u32::MAX);
     let none: &[[u8; 32]] = &[];
-    let keys = found.map_or(none, |i| rows[i].keys());
+    let keys = match (&found, &made) {
+        (Some(a), _) => rows[a.at].keys(),
+        (None, Some(u)) => core::slice::from_ref(&u.public),
+        (None, None) => none,
+    };
     let public = ks::login_public(&root, owner, &name, cred);
     drop(root);
     let mut good = false;
@@ -940,13 +1014,13 @@ pub(crate) fn login_in(
             good |= azos_crypto::ct::ct_eq(k, p);
         }
     }
-    if good && found.is_some() {
+    if good && (found.is_some() || made.is_some()) {
         TRIES.lock()[slot] = NO_TRIES;
         let armed = azos_sched::domain::arm_login_grant(dom, owner, now + azos_limits::LOGIN_GRANT_TTL_S as u64);
-        record_login(Verdict::Admit, owner, fails - 1, LOGIN_ADMITTED);
+        record_login(Verdict::Admit, owner, fails - 1, LoginWhy::Admitted);
         return if armed { Out::ok(owner) } else { Out::err(outcome::NOT_READY) };
     }
-    record_login(Verdict::Refuse, 0, fails, LOGIN_WRONG);
+    record_login(Verdict::Refuse, 0, fails, LoginWhy::WrongSecret);
     Out::err(outcome::DENIED)
 }
 
@@ -966,6 +1040,8 @@ pub fn __keys_clear_for_tests() {
     VAULT_KDF.clear_for_tests();
     WINDOW_S.store(u64::MAX, Ordering::Relaxed);
     WINDOW_N.store(0, Ordering::Relaxed);
-    *TRIES.lock() = [NO_TRIES; UNKNOWN + 1];
+    *TRIES.lock() = [NO_TRIES; FIRST_USER + 1];
+    crate::first_user::clear_for_tests();
+    *ACCOUNTS.lock() = None;
     crate::login_proof::clear();
 }

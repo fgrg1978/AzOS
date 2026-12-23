@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Synchronous traps from EL1. `regs` is x0..x30 in the order the vector stub saved them.
 
+use super::ops;
 use crate::state::HYP;
 use core::sync::atomic::Ordering;
 #[cfg(feature = "entry-count")]
@@ -27,27 +28,20 @@ fn set(regs: *mut u64, n: usize, v: u64) {
 }
 
 fn this_pe() -> u32 {
-    let mpidr: u64;
-    unsafe { core::arch::asm!("mrs {}, MPIDR_EL1", out(reg) mpidr) };
-    (mpidr & 0xff) as u32
+    (ops::mpidr() & 0xff) as u32
 }
 
 pub fn handle(regs: *mut u64) {
     #[cfg(feature = "entry-count")]
     ENTRIES.fetch_add(1, Ordering::Relaxed);
-    let esr: u64;
-    unsafe { core::arch::asm!("mrs {}, ESR_EL2", out(reg) esr) };
+    let esr = ops::esr();
     let ec = (esr >> 26) & 0x3f;
     match ec {
         EC_HVC64 => hvc(regs),
         EC_SMC64 => super::psci::smc(regs, esr),
         EC_SYSREG => super::pin::trap(regs, esr),
         EC_IABORT_LOWER | EC_DABORT_LOWER => super::s2::fault(regs, esr, ec == EC_IABORT_LOWER),
-        _ => {
-            let elr: u64;
-            unsafe { core::arch::asm!("mrs {}, ELR_EL2", out(reg) elr) };
-            crate::record(Kind::UnexpectedTrap, this_pe(), esr, elr, 0);
-        }
+        _ => crate::record(Kind::UnexpectedTrap, this_pe(), esr, ops::elr(), 0),
     }
 }
 

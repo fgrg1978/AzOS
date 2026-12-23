@@ -4,9 +4,11 @@
 crates/domains/robot/behavior/src/payload.rs	PAYLOAD_GATE	-	extension	robot provider through azos_ext_api
 crates/domains/robot/flight/src/lib.rs	ARM_GATE	-	extension	robot provider through azos_ext_api
 crates/domains/robot/robot/src/lib.rs	CLEARED_AT	-	extension	robot provider through azos_ext_api
+crates/domains/robot/robot/src/motor.rs	MOTOR_ARMING	-	extension	robot provider through azos_ext_api
 crates/domains/robot/robot/src/motor.rs	MOTOR_CAP	-	extension	robot provider through azos_ext_api
 crates/domains/robot/robot/src/motor.rs	MOTOR_GATE	-	extension	robot provider through azos_ext_api
 crates/domains/robot/robot/src/motor.rs	MOTOR_HALT	-	extension	robot provider through azos_ext_api
+crates/domains/robot/robot/src/motor.rs	MOTOR_HOLD_OWNED	-	extension	robot provider through azos_ext_api
 crates/domains/robot/robot/src/motor.rs	MOTOR_RECORD	-	extension	robot provider through azos_ext_api
 crates/domains/robot/safety-core/src/estop_in.rs	ETH_TX	-	extension	robot provider through azos_ext_api
 crates/domains/robot/safety-core/src/estop_in.rs	UDP_TX	-	extension	robot provider through azos_ext_api

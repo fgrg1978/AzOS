@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Prefer a published architectural bit. The family/model table is only for a bug that has no such bit.
-//! In the tree: eIBRS or AutoIBRS, otherwise retpoline; `BHI_DIS_S` (SPEC_CTRL bit 10), otherwise the BHB-clearing loop on syscall entry and VM exit; an RSB fill on VM exit (every entry for retpoline, one round for PBRSB on eIBRS); `verw` for MDS, TAA and RFDS; GDS left on; the Zenbleed `DE_CFG` bit.
+//! In the tree: eIBRS or AutoIBRS, otherwise retpoline; `BHI_DIS_S` (SPEC_CTRL bit 10), otherwise the BHB-clearing loop on syscall entry and VM exit; an RSB fill on VM exit (every entry for retpoline, one round for PBRSB on eIBRS) and after an IBPB that keeps return predictions; `verw` for MDS, TAA and RFDS; GDS left on; the Zenbleed `DE_CFG` bit.
 //! L1TF is PTE inversion. A not-present PTE holds no frame address, and frame 0 is never allocated. KPTI, the return thunk and safe-RET are not in the tree.
 
 use azos_arch_api::isa::ExtPolicy;
@@ -65,6 +65,7 @@ mod bit {
     // CPUID.80000008H:EBX
     pub const AMD_IBRS: u32 = 14;
     pub const BTC_NO: u32 = 29;
+    pub const IBPB_RET: u32 = 30;
     // CPUID.80000021H:EAX
     pub const AUTO_IBRS: u32 = 8;
     pub const SRSO_NO: u32 = 29;
@@ -96,6 +97,8 @@ pub struct Probe {
     pub auto_ibrs: bool,
     /// CPUID.80000008H:EBX[29]: not affected by branch type confusion.
     pub btc_no: bool,
+    /// CPUID.80000008H:EBX[30]: IBPB also clears the return address predictor.
+    pub ibpb_ret: bool,
     /// CPUID.80000021H:EAX[29]: not affected by SRSO.
     pub srso_no: bool,
     /// CPUID.80000021H:EAX[30]: not affected by SRSO between user and kernel.
@@ -124,6 +127,7 @@ impl Probe {
             bhi_ctrl: has(r.l7_2_edx, bit::BHI_CTRL),
             auto_ibrs: has(r.e21_eax, bit::AUTO_IBRS),
             btc_no: has(r.e8_ebx, bit::BTC_NO),
+            ibpb_ret: has(r.e8_ebx, bit::IBPB_RET),
             srso_no: has(r.e21_eax, bit::SRSO_NO),
             srso_user_kernel_no: has(r.e21_eax, bit::SRSO_USER_KERNEL_NO),
             has_arch_caps,
@@ -161,6 +165,11 @@ impl Probe {
     /// eIBRS lets the last guest CALL predict the host's first unbalanced RET (post-barrier RSB predictions).
     fn pbrsb(&self) -> bool {
         !self.cap(arch_cap::PBRSB_NO) && !self.intel_model_in(INTEL_NO_PBRSB)
+    }
+
+    /// Return predictions survive IBPB (CVE-2022-23824) on a non-Intel core that does not report IBPB_RET.
+    pub fn ibpb_leaves_returns(&self) -> bool {
+        !self.intel() && !self.ibpb_ret
     }
 }
 
@@ -730,6 +739,34 @@ use crate::cpu::{rdmsr, wrmsr};
 #[cfg(target_arch = "x86_64")]
 const MSR_EFER: u32 = 0xC000_0080;
 
+/// `ecx` rounds of two CALLs whose return addresses are dropped. The lfence stops a mispredicted loop exit.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+macro_rules! rsb_fill_loop {
+    () => {
+        "3:
+        call 5f
+        int3
+        5:
+        call 6f
+        int3
+        6:
+        add rsp, 16
+        dec ecx
+        jnz 3b
+        lfence"
+    };
+}
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub(crate) use rsb_fill_loop;
+
+/// Overwrites every return stack entry.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+#[inline(always)]
+pub fn fill_return_stack() {
+    // SAFETY: the `add` pops both return addresses of each round, so rsp ends where it began; only ecx is clobbered.
+    unsafe { core::arch::asm!(rsb_fill_loop!(), inout("ecx") RSB_FILL_ALL as u32 => _) };
+}
+
 #[cfg(target_arch = "x86_64")]
 /// Boot plan's [`Plan::user_mit`]. `trap_entry.S` reads it on syscall entry and on the return to ring 3. The VM-exit stubs read it too.
 #[unsafe(no_mangle)]
@@ -769,6 +806,7 @@ pub fn select(pol: &Policies) -> (Probe, Report, Plan) {
     DE_CFG_ZENBLEED_ON.store(plan.de_cfg_zenbleed, Ordering::Relaxed);
     GDS_ENABLE.store(plan.gds_enable, Ordering::Relaxed);
     X86_USER_MIT.store(plan.user_mit(), Ordering::Release);
+    super::qos::set_ibpb_rsb_fill(pr.ibpb_leaves_returns());
     (pr, report, plan)
 }
 
@@ -890,6 +928,7 @@ mod tests {
         assert!(l(|r| r.l7_2_edx = 1 << 4).bhi_ctrl);
         assert!(l(|r| r.e21_eax = 1 << 8).auto_ibrs);
         assert!(l(|r| r.e8_ebx = 1 << 29).btc_no);
+        assert!(l(|r| r.e8_ebx = 1 << 30).ibpb_ret);
         assert!(l(|r| r.e21_eax = 1 << 29).srso_no);
         assert!(l(|r| r.e21_eax = 1 << 30).srso_user_kernel_no);
         // A neighbouring bit must not set any of these flags.
@@ -898,11 +937,12 @@ mod tests {
             r.l7_ebx = !(1 << 11);
             r.l7_edx = !((1 << 10) | (1 << 26) | (1 << 29));
             r.l7_2_edx = !(1 << 4);
-            r.e8_ebx = !((1 << 14) | (1 << 29));
+            r.e8_ebx = !((1 << 14) | (1 << 29) | (1 << 30));
             r.e21_eax = !((1 << 8) | (1 << 29) | (1 << 30));
         });
         assert!(!none.hypervisor && !none.avx && !none.rtm && !none.md_clear && !none.spec_ctrl);
         assert!(!none.bhi_ctrl && !none.auto_ibrs && !none.btc_no && !none.srso_no && !none.srso_user_kernel_no);
+        assert!(!none.ibpb_ret);
         // Those MSR reads stay closed unless the CPUID bit is set.
         assert!(needs_arch_caps(&CpuidLeaves { l7_edx: 1 << 29, ..CpuidLeaves::default() }));
         assert!(!needs_arch_caps(&CpuidLeaves { l7_edx: !(1 << 29), ..CpuidLeaves::default() }));
@@ -1155,6 +1195,16 @@ mod tests {
         let plan = decide(&skylake(), &PROBE).1;
         assert_eq!(plan.user_mit() >> 24, RSB_FILL_ALL as u32);
         assert_eq!(Plan { rsb_fill_on_exit: 0, ..plan }.user_mit() >> 24, 0);
+    }
+
+    #[test]
+    fn ibpb_keeps_returns_without_flag() {
+        assert!(rome().ibpb_leaves_returns(), "Zen 2 without IBPB_RET");
+        assert!(milan().ibpb_leaves_returns(), "Zen 3 without IBPB_RET");
+        assert!(!Probe { ibpb_ret: true, ..rome() }.ibpb_leaves_returns());
+        assert!(cpu(Vendor::Hygon, 0x18, 0).ibpb_leaves_returns());
+        assert!(cpu(Vendor::Unknown, 6, 1).ibpb_leaves_returns());
+        assert!(!skylake().ibpb_leaves_returns() && !icelake_server().ibpb_leaves_returns());
     }
 
     #[test]

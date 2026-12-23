@@ -46,6 +46,8 @@ snd-no-reset-canary = []
 virtio-map-fault-canary = []
 # Host canary (tests/host/drivers-tests): virtio-net TX reclaim walks the device-writable `flags`/`next` again.
 virtio-net-desc-walk-canary = []
+# Host canary (tests/host/drivers-tests): a virtio-net send that finds the transmit ring wedged runs the reset in its own call.
+virtio-net-reset-inline-canary = []
 # Host canary (tests/host/drivers-tests): a completed chain is freed by walking the device-writable table again, and its head is not checked.
 virtio-chain-table-walk-canary = []
 # The SoC driver sets, forwarded by the kernel's `starfive` / `spacemit` (Kconfig SOC_STARFIVE, SOC_SPACEMIT).

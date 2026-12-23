@@ -5,7 +5,7 @@
 
 use azos_records::{kerr, kprintln};
 use azos_seclog::ack::Page;
-use azos_seclog::pass::{Config, Note, Pass};
+use azos_seclog::pass::{land, Config, Note, Pass};
 use azos_seclog::{kind, Backend, Hash, Reason, CLASSES, FLAG_HARDWARE, FLAG_UNDELETABLE};
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -64,8 +64,8 @@ impl core::fmt::Display for HexHash<'_> {
     }
 }
 
-fn publish(k: u16, payload: &[u8]) -> u64 {
-    let Some(w) = azos_records::writer(azos_records::SOURCE_SECURITY) else { return 0 };
+fn publish(k: u16, payload: &[u8]) -> Option<u64> {
+    let w = azos_records::writer(azos_records::SOURCE_SECURITY)?;
     let h = azos_records::Head {
         ts: azos_time::now(),
         clock: azos_records::CLOCK_TIMEBASE,
@@ -74,7 +74,7 @@ fn publish(k: u16, payload: &[u8]) -> u64 {
         cpu: 0,
         flags: 0,
     };
-    w.publish(&h, |p| p.bytes(0, payload))
+    w.try_publish(&h, |p| p.bytes(0, payload)).ok()
 }
 
 /// The deadline limits when a TPM command may start. The device has its own completion timeout.
@@ -107,7 +107,7 @@ impl azos_seclog::pass::Host for KHost {
     fn tally(&self) -> ([u32; CLASSES], [u32; CLASSES], [(u32, u32); azos_seclog::Held::SUBJECTS]) {
         azos_decision::security_tally()
     }
-    fn publish(&mut self, k: u16, payload: &[u8]) -> u64 {
+    fn publish(&mut self, k: u16, payload: &[u8]) -> Option<u64> {
         publish(k, payload)
     }
     fn sealed(&mut self, seal: &azos_seclog::Seal, hardware: bool) {
@@ -129,6 +129,7 @@ impl azos_seclog::pass::Host for KHost {
             Note::Diverged => kerr!("[SECLOG] the TPM's anchor is not the one this seal extended: something else extended the index"),
             Note::ClaimsLapped => kerr!("[SECLOG] logd's page lapped the sealer: a sink-loss claim was not read"),
             Note::UrgentBudget => {}
+            Note::Unrecorded => kerr!("[SECLOG] the ring dropped a seal or a declaration on every try: the log lacks it"),
         }
     }
 }
@@ -179,7 +180,7 @@ fn seclog_task(_: usize) {
     }
     let (boot, sealer) = start::begin(backend, flags, reason, counter, anchor);
     let nonce = boot.nonce;
-    publish(kind::ANCHOR, &boot.encode());
+    land(&mut KHost, CLASS_LOG, kind::ANCHOR, &boot.encode());
     kprintln!(
         "[SECLOG] sealing to {}{} every {} s, boot {:016x}, anchor {}, counter {}",
         backend.name(),

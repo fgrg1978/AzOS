@@ -437,6 +437,19 @@ pub fn derive_persistent<R: RootKdf + ?Sized>(
     root.kdf(ROOT_INFO, &info, &mut out).then_some(out)
 }
 
+const ACCOUNT_INFO: &[u8] = b"azos account key v1";
+
+/// Bind a user's persistent key to the account's own secret: `HKDF-SHA256(salt = secret, ikm = key, info = ACCOUNT_INFO)`.
+/// With the secret destroyed the root alone does not give the key back.
+pub fn bind_account(key: &mut [u8; KEY_LEN], secret: &[u8; KEY_LEN]) {
+    let mut out = [0u8; KEY_LEN];
+    // 32 bytes is far below the HKDF limit: this cannot fail.
+    let ok = hkdf::hkdf(secret, key, ACCOUNT_INFO, &mut out);
+    debug_assert!(ok);
+    key.copy_from_slice(&out);
+    secure_zero(&mut out);
+}
+
 /// `HKDF-SHA256(salt = label, ikm = parent, info = CHILD_INFO || purpose)`.
 pub fn derive_child(parent: &[u8; KEY_LEN], label: &[u8; NAME_LEN], child_purpose: u8) -> [u8; KEY_LEN] {
     let mut info = [0u8; CHILD_INFO.len() + 1];
@@ -482,6 +495,29 @@ pub fn login_public<R: RootKdf + ?Sized>(
     secure_zero(&mut record);
     secure_zero(&mut seed);
     Some(public)
+}
+
+const FIRST_USER_LABEL: &[u8] = b"azos first user v1";
+/// [`first_user_key`]: what seals the record of the first user.
+pub const FIRST_USER_SEAL: &[u8] = b"seal";
+const FIRST_USER_CODE: &[u8] = b"code";
+/// Bits of the device's code: twelve characters of five.
+pub const FIRST_USER_CODE_BITS: u32 = 60;
+
+/// `HKDF-SHA256(salt = FIRST_USER_LABEL, ikm = root, info)`. `None` if the root is all zeros or refuses.
+pub fn first_user_key<R: RootKdf + ?Sized>(root: &R, info: &[u8]) -> Option<[u8; KEY_LEN]> {
+    let mut out = [0u8; KEY_LEN];
+    (root.is_set() && root.kdf(FIRST_USER_LABEL, info, &mut out)).then_some(out)
+}
+
+/// The code on the device's label, which lets whoever holds the device make its first user
+/// (`tools/sign/companion_pin_provision.py --user-code-out` prints it).
+pub fn first_user_code<R: RootKdf + ?Sized>(root: &R) -> Option<u64> {
+    let mut key = first_user_key(root, FIRST_USER_CODE)?;
+    let mut top = [0u8; 8];
+    top.copy_from_slice(&key[..8]);
+    secure_zero(&mut key);
+    Some(u64::from_be_bytes(top) >> (64 - FIRST_USER_CODE_BITS))
 }
 
 /// Child policy when `req` may derive from `parent` (`parent_left_s` 0: no expiry).

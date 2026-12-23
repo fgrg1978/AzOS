@@ -11,8 +11,9 @@ pub enum Backing {
     Anon { obj: usize },
     /// Shared pages are the cache's frames. A private mapping holds its own copies.
     File { obj: u32, shared: bool },
-    /// The object's own frames, mapped when the mapping was made.
-    Obj { obj: u32 },
+    /// The object's own frames, mapped when the mapping was made. `scratch`: a loan's own page (its
+    /// kernel address), what the holder touches once the lender took the object back; 0 for no loan.
+    Obj { obj: u32, scratch: usize },
     /// `off` is the frame number of `start`. `inherit`: a fork gives the child the same range, shared.
     Phys { mem: MemType, inherit: bool },
 }
@@ -58,7 +59,12 @@ impl Mapping {
 
     /// Write permission lives on the object's holder (`MemHolder::map_write`), not here.
     pub const fn obj(start: usize, end: usize, obj: u32, off: usize) -> Self {
-        Mapping { start, end, write: false, backing: Backing::Obj { obj }, off, lease: NO_LEASE }
+        Mapping { start, end, write: false, backing: Backing::Obj { obj, scratch: 0 }, off, lease: NO_LEASE }
+    }
+
+    /// [`Mapping::obj`] of an object another Domain can take back.
+    pub const fn loan(start: usize, end: usize, obj: u32, scratch: usize) -> Self {
+        Mapping { backing: Backing::Obj { obj, scratch }, ..Mapping::obj(start, end, obj, 0) }
     }
 
     /// The physical range `[pa, pa + len)` at `start`: `off` is its frame number.
@@ -139,6 +145,63 @@ pub enum MapError {
     Overlap,
     /// Empty, inverted or misaligned range.
     Invalid,
+    /// The range holds pages the loader sealed: they are not unmapped, remapped or made writable.
+    Sealed,
+}
+
+/// Ranges sealed per space. The loader seals one (an image's `PT_GNU_RELRO`).
+pub const SEALS_PER_SPACE: usize = 4;
+
+/// Page ranges no later call may change. Sealed by the loader after the image's bytes are in place, copied to a fork's child, gone with the space.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SealSet {
+    n: usize,
+    r: [(usize, usize); SEALS_PER_SPACE],
+}
+
+impl SealSet {
+    pub const fn new() -> Self {
+        SealSet { n: 0, r: [(0, 0); SEALS_PER_SPACE] }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+
+    pub fn clear(&mut self) {
+        self.n = 0;
+    }
+
+    pub fn as_slice(&self) -> &[(usize, usize)] {
+        &self.r[..self.n]
+    }
+
+    /// `Overlap` on a range that touches one already sealed: a seal is made once.
+    pub fn add(&mut self, s: usize, e: usize) -> Result<(), MapError> {
+        if !range_ok(s, e) {
+            return Err(MapError::Invalid);
+        }
+        if self.overlaps(s, e) {
+            return Err(MapError::Overlap);
+        }
+        if self.n == SEALS_PER_SPACE {
+            return Err(MapError::Full);
+        }
+        self.r[self.n] = (s, e);
+        self.n += 1;
+        Ok(())
+    }
+
+    /// Canary `seal-ignored-canary`: nothing is sealed.
+    pub fn overlaps(&self, s: usize, e: usize) -> bool {
+        !cfg!(feature = "seal-ignored-canary") && self.as_slice().iter().any(|&(a, b)| a < e && s < b)
+    }
+}
+
+impl Default for SealSet {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Sorted by `start`, never overlapping, adjacent joins folded. At most `N` records.

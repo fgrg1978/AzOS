@@ -123,7 +123,7 @@ fn mmap_refuses_a_request_that_would_exceed_the_frame_budget() {
     azos_sched::shim_set_page_limit(4);
 
     assert_eq!(
-        sys_mmap(0, (5 * PAGE_SIZE) as u64, 3, 0, ANON, 0), -1,
+        sys_mmap(0, (5 * PAGE_SIZE) as u64, 3, 0, ANON, 0), azos_abi::error::Status::Quota.to_syscall_ret(),
         "a request past the budget must be refused"
     );
     assert_eq!(
@@ -144,7 +144,7 @@ fn mmap_refuses_a_request_that_would_exceed_the_frame_budget() {
     assert_eq!(azos_sched::shim_user_pages(), 4);
 
     assert_eq!(
-        sys_mmap(0, PAGE_SIZE as u64, 3, 0, ANON, 0), -1,
+        sys_mmap(0, PAGE_SIZE as u64, 3, 0, ANON, 0), azos_abi::error::Status::Quota.to_syscall_ret(),
         "the budget is spent — one more page must be refused"
     );
 
@@ -301,17 +301,20 @@ fn munmap_end_ceiling_is_inclusive() {
     );
 }
 
-/// The end rounds up from `addr + len`, not from `len`: 0x200 bytes across a page boundary unmap both pages.
-/// Canary: `end = start + round_up(len)` keeps the second page.
+/// The end rounds up: a page and one byte unmap both pages. An address inside a page is refused whole.
+/// Canary `munmap-rounds-start-canary`: it takes the page around the address.
 #[test]
-fn munmap_frees_every_straddled_page() {
+fn unaligned_unmap_is_refused() {
     let _g = serial();
     let pt = fresh_user_pt();
     let base = 0x0100_0000;
     for i in 0..3 {
         azos_mm::vmm::map(pt, base + i * PAGE_SIZE, a_page(), PagePerms::USER_RW).unwrap();
     }
-    assert_eq!(sys_munmap((base + PAGE_SIZE - 0x100) as u64, 0x200), 0);
+    let invalid = azos_abi::error::Status::Invalid.to_syscall_ret();
+    assert_eq!(sys_munmap((base + PAGE_SIZE - 0x100) as u64, 0x200), invalid);
+    assert!(azos_mm::vmm::translate_user(pt, base, false).is_some(), "nothing went");
+    assert_eq!(sys_munmap(base as u64, (PAGE_SIZE + 1) as u64), 0);
     assert_eq!(azos_mm::vmm::translate_user(pt, base, false), None, "the first page");
     assert_eq!(azos_mm::vmm::translate_user(pt, base + PAGE_SIZE, false), None, "the page the range ends in");
     assert!(azos_mm::vmm::translate_user(pt, base + 2 * PAGE_SIZE, false).is_some(), "the page past the range");
@@ -790,7 +793,7 @@ fn mprotect_sets_write_exactly_and_respects_cow_and_exec() {
     assert_eq!(azos_mm::vmm::page_getref(data), 0);
 }
 
-/// While `root_holders` is non-zero, `destroy_user_pagetable` returns the mask and frees nothing. A hart can still have the root in `satp`.
+/// While `root_holders` is not empty, `destroy_user_pagetable` returns it and frees nothing. A hart can still have the root in `satp`.
 #[test]
 fn a_root_still_live_on_a_hart_is_refused_whole() {
     use core::sync::atomic::Ordering;
@@ -804,14 +807,14 @@ fn a_root_still_live_on_a_hart_is_refused_whole() {
     azos_arch::LIVE_ROOT.store(pt, Ordering::SeqCst);
     let held = azos_mm::vmm::destroy_user_pagetable(pt);
     azos_arch::LIVE_ROOT.store(0, Ordering::SeqCst);
-    assert_eq!(held, 1 << 2, "the holder mask comes back to the caller, who prints it");
+    assert_eq!(held.iter().collect::<Vec<_>>(), [2], "the holders come back to the caller, who prints them");
     assert_eq!(
         azos_mm::shim_pages_in_use(), before,
         "a teardown under a live root freed frames the holder still walks",
     );
     assert_eq!(azos_mm::vmm::LIVE_ROOT_REFUSALS.load(Ordering::SeqCst), refusals + 1);
 
-    assert_eq!(azos_mm::vmm::destroy_user_pagetable(pt), 0);
+    assert!(azos_mm::vmm::destroy_user_pagetable(pt).is_empty());
     assert_eq!(
         before - azos_mm::shim_pages_in_use(), 4,
         "released: root, L1, L0 and the leaf",
@@ -837,7 +840,7 @@ fn teardown_skips_unowned_frames() {
     azos_mm::vmm::map(pt, 0x2_2000, control, rw).unwrap();
     let bad = pmm::bad_frees();
 
-    assert_eq!(azos_mm::vmm::destroy_user_pagetable(pt), 0);
+    assert!(azos_mm::vmm::destroy_user_pagetable(pt).is_empty());
     assert_eq!(pmm::bad_frees(), bad, "the teardown offered pmm a frame no free takes");
     assert_eq!(pmm::frame_state(reserved), Some(F_RESERVED), "the reserved frame left its reservation");
     assert!(
@@ -1043,6 +1046,88 @@ fn mprotect_never_makes_the_vdso_writable() {
     assert_eq!(azos_mm::vmm::translate_user(pt, OWN, true), Some(own));
 }
 
+/// The counter goes by both signs a program may look at, the flag and the multiplier, in one generation.
+/// Mutants `vdso-drop-keeps-scale` and `vdso-drop-keeps-flag`.
+#[test]
+fn dropped_counter_sends_readers_in() {
+    use azos_abi::{time::{counter_ticks, COUNTER_MULT_ONE}, vdso::{VDSO_FLAG_RDTIME_NATIVE, VDSO_FLAG_SYSCALL_VDSO_ONLY}};
+    use azos_mm::vdso::{vdso_drop_counter, vdso_init, vdso_phys, vdso_set_counter_scale, vdso_set_flags, VdsoData};
+    let _g = serial();
+    vdso_init();
+    // SAFETY: the page `vdso_init` just made, kept by the arena until its reset.
+    let page = unsafe { &*(azos_mm::addr::phys_to_virt(vdso_phys()) as *const VdsoData) };
+    let flags = || page.flags.load(core::sync::atomic::Ordering::Relaxed);
+    vdso_set_flags(VDSO_FLAG_RDTIME_NATIVE | VDSO_FLAG_SYSCALL_VDSO_ONLY);
+    vdso_set_counter_scale(100, 7, COUNTER_MULT_ONE);
+    assert_eq!(counter_ticks(&page.clock, &page.counter, || 150), Some(57), "the control: the page converts");
+
+    vdso_drop_counter();
+    assert_eq!(counter_ticks(&page.clock, &page.counter, || 150), None, "the multiplier");
+    assert_eq!(flags(), VDSO_FLAG_SYSCALL_VDSO_ONLY, "the flag, and no other");
+}
+
+#[test]
+fn mprotect_vdso_owner_first() {
+    let _g = serial();
+    let pt = fresh_user_pt();
+    let va = azos_abi::vdso::VDSO_USER_BASE;
+    let end = va + PAGE_SIZE;
+    azos_mm::vdso::vdso_init();
+    let pa = azos_mm::vdso::vdso_phys();
+    let wb = azos_arch_api::MemType::WB;
+    azos_mm::pager::reserve_phys(azos_sched::shim_space(pt), va, end, false, pa, wb, true).unwrap();
+    azos_mm::vmm::map_phys(pt, va, pa, 1, false, wb).unwrap();
+    azos_sched::shim_set_page_limit(1);
+    assert!(azos_sched::mm_charge(1));
+    let before = azos_mm::shim_pages_in_use();
+    for start in [va, va - PAGE_SIZE] {
+        assert_eq!(sys_mprotect(start as u64, (end - start) as u64, 3), azos_abi::error::Status::Denied.to_syscall_ret());
+    }
+    assert_eq!(azos_mm::shim_pages_in_use(), before);
+    assert_eq!(azos_sched::shim_user_pages(), 1);
+    assert_eq!(azos_mm::vmm::translate_user(pt, va, false), Some(pa));
+    assert_eq!(azos_mm::vmm::translate_user(pt, va, true), None);
+    assert_eq!(sys_mprotect(end as u64, PAGE_SIZE as u64, 3), azos_abi::error::Status::NoMemory.to_syscall_ret());
+}
+
+/// A moved vDSO's data page keeps its owner's permission at the space's own base.
+///
+/// **Mutation.** `sys_mprotect` reads the fixed base: the moved page answers `Invalid`, not `Denied`.
+#[test]
+fn mprotect_guards_moved_vdso() {
+    let _g = serial();
+    let pt = fresh_user_pt();
+    let va = azos_abi::vdso::window_slot_base(7);
+    let end = va + PAGE_SIZE;
+    azos_mm::vdso::vdso_init();
+    let pa = azos_mm::vdso::vdso_phys();
+    let wb = azos_arch_api::MemType::WB;
+    let space = azos_sched::shim_space(pt);
+    space.set_vdso_base(va);
+    azos_mm::pager::reserve_phys(space, va, end, false, pa, wb, true).unwrap();
+    azos_mm::vmm::map_phys(pt, va, pa, 1, false, wb).unwrap();
+    assert_eq!(azos_sched::current_vdso_base(), va);
+    assert_eq!(sys_mprotect(va as u64, PAGE_SIZE as u64, 3), azos_abi::error::Status::Denied.to_syscall_ret());
+    assert_eq!(azos_mm::vmm::translate_user(pt, va, true), None);
+}
+
+/// `SYSCALL_VDSO_ONLY` pins the code page of the vDSO the process has, where it is, and no other slot of the window.
+///
+/// **Mutant** `munmap-pins-the-fixed-vdso`: `sys_munmap` asks about the fixed base, so the moved page goes.
+#[test]
+fn moved_vdso_code_page_stays() {
+    use azos_abi::vdso::{window_slot_base, VDSO_CODE_OFFSET, VDSO_USER_BASE};
+    let _g = serial();
+    let pt = fresh_user_pt();
+    let space = azos_sched::shim_space(pt);
+    space.set_vdso_base(window_slot_base(7));
+    let unmap = |base: usize| sys_munmap((base + VDSO_CODE_OFFSET) as u64, PAGE_SIZE as u64);
+    let pinned = if azos_limits::SYSCALL_VDSO_ONLY { azos_abi::error::Status::Denied.to_syscall_ret() } else { 0 };
+    assert_eq!(unmap(window_slot_base(7)), pinned, "the code page of this process");
+    assert_eq!(unmap(window_slot_base(8)), 0, "another slot");
+    assert_eq!(unmap(VDSO_USER_BASE), 0, "the fixed slot, which this process does not use");
+}
+
 fn leaf_word(pt: usize, va: usize) -> Option<u64> {
     let mut table = pt;
     for level in (0..3).rev() {
@@ -1077,4 +1162,179 @@ fn device_windows_replay_device_mapping() {
     azos_arch::mmu::svpbmt_select(false, false);
     assert_eq!(kernel, Some(MemType::Device), "the kernel's leaf of the UART window");
     assert_eq!(replayed, Some(MemType::Device), "the task table's replayed leaf");
+}
+
+/// The level-0 slot of `va`, as an address of the host arena.
+fn l0_slot_addr(pt: usize, va: usize) -> usize {
+    let mut table = pt;
+    for level in (1..3).rev() {
+        let idx = (va >> (12 + 9 * level)) & 511;
+        // SAFETY: `table` is a page-table frame of the host arena, 512 words.
+        let w = unsafe { core::ptr::read_volatile((azos_mm::addr::phys_to_virt(table) as *const u64).add(idx)) };
+        table = ((w >> 10) << 12) as usize;
+    }
+    azos_mm::addr::phys_to_virt(table) + ((va >> 12) & 511) * 8
+}
+
+mod rewrite_race {
+    use super::*;
+    use azos_arch_api::Mmu;
+    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    static SLOT: AtomicUsize = AtomicUsize::new(0);
+    static FRAME: AtomicUsize = AtomicUsize::new(0);
+    static LEFT: AtomicUsize = AtomicUsize::new(0);
+    static NEXT_WORD: AtomicU64 = AtomicU64::new(0);
+
+    fn slot() -> &'static AtomicU64 {
+        // SAFETY: a word of a live table page of the host arena, which the shim identity-maps.
+        unsafe { &*(SLOT.load(Ordering::SeqCst) as *const AtomicU64) }
+    }
+
+    /// Between the rewrite's load of the leaf and its store, `NEXT_WORD` replaces the leaf `LEFT` times.
+    fn another_writer_changes_the_leaf(pa: usize, level: usize) {
+        if level == 0 && pa == FRAME.load(Ordering::SeqCst) {
+            let left = LEFT.load(Ordering::SeqCst);
+            if left != 0 {
+                LEFT.store(left - 1, Ordering::SeqCst);
+                slot().store(NEXT_WORD.load(Ordering::SeqCst), Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn arm(pt: usize, va: usize, frame: usize, replacement: u64) {
+        SLOT.store(l0_slot_addr(pt, va), Ordering::SeqCst);
+        FRAME.store(frame, Ordering::SeqCst);
+        NEXT_WORD.store(replacement, Ordering::SeqCst);
+        LEFT.store(1, Ordering::SeqCst);
+        *azos_arch::MAKE_LEAF_HOOK.lock().unwrap() = Some(another_writer_changes_the_leaf);
+    }
+
+    fn disarm() {
+        *azos_arch::MAKE_LEAF_HOOK.lock().unwrap() = None;
+        assert_eq!(LEFT.load(Ordering::SeqCst), 0, "the hook ran: the race was staged");
+    }
+
+    /// **A downgrade keeps the dirty bit the MMU sets between the rewrite's load and its store.** The leaf is read clean; the MMU marks it dirty; the rewrite goes again on the word it finds.
+    ///
+    /// **Canary.** The leaf is stored with a plain write of the word computed from the first load: the bit is lost and a modified page looks clean to reclaim.
+    #[test]
+    fn downgrade_keeps_mmu_dirty_bit() {
+        let _g = serial();
+        let pt = fresh_user_pt();
+        const VA: usize = 0x2_0000;
+        let page = a_page();
+        let clean = PagePerms { accessed: true, dirty: false, ..PagePerms::USER_RW };
+        azos_mm::vmm::map(pt, VA, page, clean).unwrap();
+        let before = leaf_word(pt, VA).unwrap();
+        arm(pt, VA, page, before | azos_arch::mmu::PteFlags::DIRTY.bits());
+        assert_eq!(azos_mm::vmm::protect_user_range(pt, VA, VA + PAGE_SIZE, false), 1);
+        disarm();
+        let after = azos_arch::ARCH.pte_perms(leaf_word(pt, VA).unwrap());
+        assert!(!after.write, "the leaf lost write");
+        assert!(after.dirty, "the MMU's dirty bit survived the rewrite");
+        let _ = azos_mm::vmm::unmap_user_and_free(pt, VA);
+    }
+
+    #[test]
+    fn write_respects_fork_mark() {
+        let _g = serial();
+        let pt = fresh_user_pt();
+        const VA: usize = 0x2_0000;
+        let frame = a_page();
+        azos_mm::vmm::map(pt, VA, frame, PagePerms { write: false, ..PagePerms::USER_RW }).unwrap();
+        let shared = azos_arch::ARCH.pte_share_cow(leaf_word(pt, VA).unwrap());
+        arm(pt, VA, frame, shared);
+        let changed = azos_mm::vmm::protect_user_range(pt, VA, VA + PAGE_SIZE, true);
+        disarm();
+        assert_eq!(changed, 0);
+        assert_eq!(leaf_word(pt, VA), Some(shared));
+        azos_mm::vmm::unmap_user_and_free(pt, VA);
+    }
+
+    #[test]
+    fn write_stays_with_frame() {
+        let _g = serial();
+        let pt = fresh_user_pt();
+        const VA: usize = 0x2_0000;
+        let ro = PagePerms { write: false, ..PagePerms::USER_RW };
+        let frame = a_page();
+        azos_mm::vmm::map(pt, VA, frame, ro).unwrap();
+        let other = azos_arch::ARCH.pte_make_leaf(a_page(), ro, 0).unwrap();
+        arm(pt, VA, frame, other);
+        let changed = azos_mm::vmm::protect_user_range(pt, VA, VA + PAGE_SIZE, true);
+        disarm();
+        assert_eq!(changed, 0);
+        assert_eq!(leaf_word(pt, VA), Some(other));
+        azos_mm::vmm::unmap_user_and_free(pt, VA);
+        azos_mm::pmm::free_page(azos_mm::addr::PhysAddr::new(frame));
+    }
+
+    #[test]
+    fn downgrade_counts_covered_pages() {
+        let _g = serial();
+        let pt = fresh_user_pt();
+        const VA: usize = 0x2_0000;
+        let ro = PagePerms { write: false, ..PagePerms::USER_RW };
+        azos_mm::vmm::map(pt, VA, a_page(), ro).unwrap();
+        azos_mm::vmm::map(pt, VA + PAGE_SIZE, a_page(), PagePerms::USER_RW).unwrap();
+        let protect = azos_mm::vmm::protect_memobj_mapping;
+        assert_eq!(protect(pt, VA, 3, false, false), 2);
+        assert_eq!(protect(pt, VA, 3, false, true), 3);
+        assert!(azos_mm::vmm::translate_user(pt, VA + PAGE_SIZE, true).is_none());
+        azos_mm::vmm::unmap_user_and_free(pt, VA);
+        azos_mm::vmm::unmap_user_and_free(pt, VA + PAGE_SIZE);
+    }
+
+    /// **A downgrade judges the leaf again when a COW break replaced its frame between the load and the store.** The break's private writable copy takes the new write state; the rewrite never puts the old, shared frame back.
+    ///
+    /// **Canary.** The leaf is stored with a plain write of the word computed from the first load: the child maps the frame the break released and the copy leaks.
+    #[test]
+    fn downgrade_follows_a_cow_break() {
+        let _g = serial();
+        let pt = fresh_user_pt();
+        const VA: usize = 0x2_0000;
+        let shared = a_page();
+        let copy = a_page();
+        let rw = PagePerms { accessed: true, dirty: true, ..PagePerms::USER_RW };
+        azos_mm::vmm::map(pt, VA, shared, rw).unwrap();
+        let child = azos_mm::vmm::fork_cow(pt).expect("fork");
+        assert_eq!(azos_mm::vmm::page_getref(shared), 2);
+        let copy_word = azos_arch::ARCH.pte_make_leaf(copy, rw, 0).unwrap();
+        arm(child, VA, shared, copy_word);
+        assert_eq!(azos_mm::vmm::protect_user_range(child, VA, VA + PAGE_SIZE, false), 1);
+        disarm();
+        assert_eq!(azos_mm::vmm::translate_user(child, VA, false), Some(copy), "the break's frame stays mapped");
+        assert_eq!(azos_mm::vmm::translate_user(child, VA, true), None, "and lost write");
+        assert!(!azos_mm::vmm::page_decref(shared), "the break's own release: the parent still holds the frame");
+        azos_mm::vmm::destroy_user_pagetable(child);
+        let _ = azos_mm::vmm::unmap_user_and_free(pt, VA);
+    }
+}
+
+/// A device window over a live task's stack is refused and leaves no record, with no page of the stack in yet, and so while a fork's child
+/// has that stack. Once both are gone the same window maps, and a stack is not drawn there.
+///
+/// **Mutations.** `map_mmio_region` does not ask for live stacks: the first window maps. The child inherits no stack: the window maps once
+/// the parent is gone. `device_window_in` compares bytes, not 2 MiB blocks: the page beside the window passes.
+#[test]
+fn window_spares_live_stacks() {
+    let _g = serial();
+    azos_mm::vmm::init(azos_mm::shim_arena_base(), PAGE_SIZE).unwrap();
+    let (block, end) = (USER_VA_TOP - 8 * MEGA, USER_VA_TOP - 7 * MEGA);
+    let root = azos_mm::vmm::create_pagetable().unwrap();
+    azos_mm::vmm::note_stack(root, end - PAGE_SIZE, end);
+
+    let map = || azos_mm::vmm::map_mmio_region(block, PAGE_SIZE);
+    assert_eq!(map(), Err(azos_common::error::KernelError::PermissionDenied), "the window lies over a live stack");
+    assert!(!azos_mm::vmm::device_window_in(block, end), "a refused window left its record");
+    assert_eq!(azos_mm::vmm::map_mmio_region(block - MEGA, PAGE_SIZE), Ok(()), "the block below holds no stack");
+
+    let child = azos_mm::vmm::fork_cow(root).expect("fork");
+    let _ = azos_mm::vmm::destroy_user_pagetable(root);
+    assert_eq!(map(), Err(azos_common::error::KernelError::PermissionDenied), "the child has its parent's stack");
+    let _ = azos_mm::vmm::destroy_user_pagetable(child);
+    assert_eq!(map(), Ok(()));
+    assert!(azos_mm::vmm::device_window_in(end - PAGE_SIZE, end), "a stack would share the window's table");
+    assert!(!azos_mm::vmm::device_window_in(end, end + PAGE_SIZE));
 }

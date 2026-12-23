@@ -22,7 +22,7 @@ pub struct Sample {
     pub ts: u64,
     pub kind: u16,
     pub flags: u8,
-    pub cpu: u8,
+    pub cpu: u16,
     pub len: u16,
     pub payload: [u8; SAMPLE_BYTES],
 }

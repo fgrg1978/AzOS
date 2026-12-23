@@ -2,10 +2,26 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # crates/core/devhost/Kconfig.frame — Frame class
 
-# The frame class is the robot domain's (its camera); off USE_ROBOT the options
-# are hidden and keep their defaults, which the code every host suite builds reads.
+config CAMERA_PIPELINE
+    # cargo-feature: camera
+    bool "Camera pipeline: the frame pool and the Frame interface for a camera" if !USE_ROBOT
+    default y if USE_ROBOT
+    default n
+    help
+      Kernel feature `camera` (crates/core/devhost/src/frame_host.rs,
+      kernel/src/tasks/cam_pool.rs): the pool of frame buffers a camera
+      producer fills and ring-3 readers of the Frame interface read, with the
+      decision record and the indicator line of each opened reader, and
+      nothing else of the robot domain: no CSI capture task, no robot crate.
+      The robot extension turns it on; elsewhere it is off, because a camera is
+      a sensor and not a default function. With a USB host, USB_UVC (a UVC
+      webcam) is its producer and defaults on with it.
+      n: no frame pool, no Frame interface; a camera is not served to anyone.
+
+# The frame class belongs to the camera pipeline; without it the options are
+# hidden and keep their defaults, which the code every host suite builds reads.
 menu "Frame class (the camera's frames)"
-    visible if USE_ROBOT
+    visible if CAMERA_PIPELINE
 
 config FRAME_POOL_SLOTS
     int "Frame class: buffers in the pool"
@@ -30,7 +46,7 @@ config FRAME_POOL_SLOTS
       encoded once per frame, however many readers there are.
 
       Each buffer is a kernel-owned contiguous memory object of FRAME_BYTES
-      (as many buffers in one object as MAX_MEMOBJ_PAGES holds), made when the
+      (as many buffers in one object as MEMOBJ_RUN_PAGES holds), made when the
       first reader attaches; a boot where nobody reads takes none. The pool
       takes at most a quarter of MAX_MEMOBJS in objects, and fewer buffers
       than the readers need refuse the pool: a cam-capture decision record
@@ -50,7 +66,7 @@ config FRAME_BYTES
     range 38400 262144 if USB_UVC
     range 19200 262144
     help
-      The biggest frame a buffer holds: a JPEG up to csi::JPEG_MAX_SIZE
+      The biggest frame a buffer holds: a JPEG up to azos_cam_ring::JPEG_MAX_SIZE
       (19,200 B, the floor of the range) and, with USB_UVC, a raw YUY2 frame
       of the JPEG path's capture size (38,400 B, its floor). A bigger number only costs memory
       (FRAME_POOL_SLOTS x this, rounded up to pages). The most one memory

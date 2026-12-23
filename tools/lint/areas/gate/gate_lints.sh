@@ -3,6 +3,8 @@
 # gate-slot: api_surface_lint 100
 # The ring-3 image cache of a rows run (tools/gate/ci_cargo.py): every input, edited, rebuilds.
 lint "gate image cache" && { printf "  %-26s" "gate image cache..."; if out="$(python3 tools/gate/ci_cargo.py --self-test 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
+# The nightly random configuration run: seed, routing of a red to its guardian, the STOP-LAUNCH file.
+lint "randconfig nightly" && { printf "  %-26s" "randconfig nightly..."; if out="$(python3 tools/gate/test_randconfig_nightly.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
 # gate-slot: facade_bypass 390
 # The gate's row manifest (tools/gate/gate_rows.py --check: every row listed, its deps cover what it
 # reads) and the diff-to-rows map that reads it (tools/gate/rows_for_diff.py), after their canaries.
@@ -21,4 +23,9 @@ lint "console judge lint" && { printf "  %-26s" "console judge lint..."; if out=
 lint "skip allowlist lint" && { printf "  %-26s" "skip allowlist lint..."; if out="$(python3 tools/gate/skip_allow.py --self-test 2>&1 && python3 tools/gate/skip_allow.py lint 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
 # gate-slot: facade_bypass 430
 lint "executed-rows ledger lint" && { printf "  %-26s" "executed-rows ledger lint..."; if out="$(python3 tools/gate/ledger_check.py --self-test 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
-
+# gate-slot: facade_bypass 440
+# A gate pattern for a passing ktest ends in `$`, so `ok N - name # SKIP why` does not satisfy it.
+lint "ok anchor lint" && { printf "  %-26s" "ok anchor lint..."; if out="$(python3 tools/gate/ok_anchor_lint.py --self-test 2>&1 && python3 tools/gate/ok_anchor_lint.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
+# gate-slot: facade_bypass 450
+# A riscv64 boot leaves the Zkr hart only with `--no-zkr`, and each such place is listed with its reason.
+lint "zkr opt-out lint" && { printf "  %-26s" "zkr opt-out lint..."; if out="$(python3 tools/gate/zkr_optout_lint.py --self-test 2>&1 && python3 tools/gate/zkr_optout_lint.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }

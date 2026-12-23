@@ -8,10 +8,9 @@ use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use super::mmu;
 #[cfg(target_arch = "x86_64")]
 use azos_arch_api::Interrupts as _;
+use azos_percpu::{AtomicCpuMask, AtomicCpuSet, CpuMask, CpuSet};
 
 pub const TLB_MAX_HARTS: usize = azos_limits::NR_CPUS;
-// The masks are one `usize` bit per CPU.
-const _: () = assert!(TLB_MAX_HARTS <= usize::BITS as usize);
 
 /// `len` for the whole address space.
 pub const ALL: usize = usize::MAX;
@@ -30,11 +29,14 @@ pub static AZOS_HART_CR3: [AtomicUsize; TLB_MAX_HARTS] =
 /// One past the highest CPU id that has run. A bound, not a count.
 static TLB_HART_BOUND: AtomicUsize = AtomicUsize::new(0);
 
+/// False if `cpu` cannot be tracked and must be refused.
 #[inline]
-pub fn note_hart_online(cpu: usize) {
-    if cpu < TLB_MAX_HARTS {
-        TLB_HART_BOUND.fetch_max(cpu + 1, Ordering::SeqCst);
+pub fn note_hart_online(cpu: usize) -> bool {
+    if cpu >= TLB_MAX_HARTS {
+        return false;
     }
+    TLB_HART_BOUND.fetch_max(cpu + 1, Ordering::SeqCst);
+    true
 }
 
 #[inline]
@@ -43,46 +45,65 @@ pub fn hart_bound() -> usize {
 }
 
 /// PCID bits are ignored. `ANY_ROOT` is every other online CPU: a kernel-only CPU can still hold global entries. A zero word takes no interrupt.
-pub fn remote_mask(
+/// The scan stops at the set's own bound `N`: `published` is only asked for ids below it.
+pub fn remote_mask<const W: usize, const N: usize>(
     published: impl Fn(usize) -> usize,
     cpus: usize,
     self_cpu: usize,
     root_phys: usize,
-) -> usize {
+) -> CpuSet<W, N> {
+    let mut mask = CpuSet::EMPTY;
     let any = root_phys == ANY_ROOT;
     let want = mmu::cr3_root(root_phys as u64);
     if want == 0 && !any {
-        return 0;
+        return mask;
     }
-    let n = if cpus < TLB_MAX_HARTS { cpus } else { TLB_MAX_HARTS };
-    let mut mask = 0usize;
-    let mut c = 0;
-    while c < n {
+    let n = if cpus < N { cpus } else { N };
+    for c in 0..n {
         let p = mmu::cr3_root(published(c) as u64);
         if c != self_cpu && p != 0 && (any || p == want) {
-            mask |= 1 << c;
+            mask.set(c);
         }
-        c += 1;
     }
     mask
 }
 
-/// 0 means nobody can walk it. A CPU publishes before it installs, so this can only over-count.
-pub fn holders(root_phys: usize) -> usize {
+/// Empty means nobody can walk it. A CPU publishes before it installs, so this can only over-count.
+pub fn holders(root_phys: usize) -> CpuMask {
     // The caller's stores that moved every user off the table, before these loads.
     fence(Ordering::SeqCst);
     remote_mask(|c| AZOS_HART_CR3[c].load(Ordering::Relaxed), hart_bound(), usize::MAX, root_phys)
 }
 
-/// Publish, then flush. Call with interrupts masked, after the LAPIC accepts the shootdown vector: an earlier request can be refused by a disabled LAPIC and waited on forever.
-#[cfg(target_arch = "x86_64")]
-pub fn join(cpu: usize) {
-    note_hart_online(cpu);
-    publish(cpu, mmu::cpu::read_cr3() as usize);
-    mmu::cpu::flush_all();
+/// Online CPUs other than `self_cpu` that a kernel-wide shootdown would skip: at or past `bound`, or with no CR3 published.
+/// `published` is only asked for ids below `bound`.
+pub fn unreachable_online<const W: usize, const N: usize>(
+    online: &CpuSet<W, N>,
+    self_cpu: usize,
+    bound: usize,
+    published: impl Fn(usize) -> bool,
+) -> CpuSet<W, N> {
+    let mut missing = CpuSet::EMPTY;
+    for c in online.iter().filter(|&c| c != self_cpu) {
+        if c >= bound || !published(c) {
+            missing.set(c);
+        }
+    }
+    missing
 }
 
-/// Before the CR3 write.
+/// Publish, then flush. Call with interrupts masked, after the LAPIC accepts the shootdown vector: an earlier request can be refused by a disabled LAPIC and waited on forever.
+#[cfg(target_arch = "x86_64")]
+pub fn join(cpu: usize) -> bool {
+    if !note_hart_online(cpu) {
+        return false;
+    }
+    publish(cpu, mmu::cpu::read_cr3() as usize);
+    mmu::cpu::flush_all();
+    true
+}
+
+/// Before the CR3 write, but after it on the way out of a root that ends.
 #[inline(always)]
 pub fn publish(cpu: usize, cr3: usize) {
     if cpu < TLB_MAX_HARTS {
@@ -90,6 +111,55 @@ pub fn publish(cpu: usize, cr3: usize) {
         // The publication before the CR3 write and its walks.
         fence(Ordering::SeqCst);
     }
+}
+
+/// Take `slot`'s CPU out of the scan and return the root it published. When this returns, no request waits for that CPU and none will: a request in
+/// flight ended before the lock was free, and a later one finds the 0 ([`request_in`]). `serve` answers for the calling CPU, which the holder may be waiting for.
+pub fn leave_in(slot: &AtomicUsize, lock: &AtomicBool, mut serve: impl FnMut()) -> usize {
+    let old = slot.swap(0, Ordering::SeqCst);
+    while lock.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        serve();
+        core::hint::spin_loop();
+    }
+    lock.store(false, Ordering::Release);
+    old
+}
+
+/// [`leave_in`] for the calling CPU, which is about to stop. Interrupts masked until it has.
+pub fn leave(cpu: usize) -> usize {
+    leave_in(&AZOS_HART_CR3[cpu], &REQUEST_LOCK, || {
+        #[cfg(target_arch = "x86_64")]
+        serve_waiting();
+    })
+}
+
+/// Undo [`leave`] on a CPU that did not stop. Requests skipped it meanwhile: nothing it holds is trusted. Interrupts masked, the LAPIC on as before.
+pub fn stay(cpu: usize, cr3: usize) {
+    publish(cpu, cr3);
+    #[cfg(target_arch = "x86_64")]
+    mmu::cpu::flush_all();
+}
+
+/// One attempt at the request lock; `false` if another CPU has it. `mask` was chosen before the lock: a CPU that has left since publishes 0, answers
+/// nothing, and is dropped. `run` posts to the rest and returns once they have answered.
+pub fn request_in<const W: usize, const N: usize>(
+    lock: &AtomicBool,
+    mask: &CpuSet<W, N>,
+    published: impl Fn(usize) -> usize,
+    run: impl FnOnce(&CpuSet<W, N>),
+) -> bool {
+    if lock.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        return false;
+    }
+    let mut there = CpuSet::EMPTY;
+    for c in mask.iter().filter(|&c| published(c) != 0) {
+        there.set(c);
+    }
+    if !there.is_empty() {
+        run(&there);
+    }
+    lock.store(false, Ordering::Release);
+    true
 }
 
 /// 0 means the IPI path. Set once at boot.
@@ -206,13 +276,13 @@ static REQUEST: Request = Request {
     len: AtomicUsize::new(0),
 };
 
-static PENDING: AtomicUsize = AtomicUsize::new(0);
-/// Held by the CPU whose request is posted.
+static PENDING: AtomicCpuMask = AtomicCpuMask::new();
+/// Held by the CPU whose request is posted, and for a moment by one that leaves.
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code, reason = "only the x86_64 build sends shootdown IPIs"))]
 static REQUEST_LOCK: AtomicBool = AtomicBool::new(false);
 azos_common::ro_hook! {
     /// Unset means no sender yet.
-    static IPI_SENDER: fn(usize);
+    static IPI_SENDER: fn(&CpuMask);
 }
 azos_common::ro_hook! {
     /// Runs the closure with preemption off. This crate sits below the scheduler.
@@ -225,7 +295,7 @@ azos_common::ro_hook! {
 
 /// Once the ICR works, before any secondary CPU starts.
 pub fn register_ipi_sender(
-    send: fn(cpu_mask: usize),
+    send: fn(&CpuMask),
     no_preempt: fn(&mut dyn FnMut()),
     preempt_off: fn() -> bool,
 ) {
@@ -235,7 +305,7 @@ pub fn register_ipi_sender(
 }
 
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code, reason = "only the x86_64 build sends shootdown IPIs"))]
-fn ipi_sender() -> Option<fn(usize)> {
+fn ipi_sender() -> Option<fn(&CpuMask)> {
     IPI_SENDER.get()
 }
 
@@ -294,24 +364,42 @@ fn do_local_pcid(f: LocalFlush, pcid: u16) {
     }
 }
 
-pub fn post(mask: usize, root: usize, va: usize, len: usize) {
+pub fn post(mask: &CpuMask, root: usize, va: usize, len: usize) {
+    post_in(&PENDING, mask, root, va, len);
+}
+
+/// `pending` is generic so host tests can post to CPU ids past this build's `NR_CPUS`.
+pub fn post_in<const W: usize, const N: usize>(
+    pending: &AtomicCpuSet<W, N>,
+    mask: &CpuSet<W, N>,
+    root: usize,
+    va: usize,
+    len: usize,
+) {
     REQUEST.root.store(root, Ordering::Relaxed);
     REQUEST.va.store(va, Ordering::Relaxed);
     REQUEST.len.store(len, Ordering::Relaxed);
-    // The request before the bits (the targets' Acquire in `serve_with`).
-    PENDING.store(mask, Ordering::Release);
+    // Each word's Release publishes the request to the targets that read that word with Acquire.
+    pending.store(mask);
 }
 
-/// 0: every target has acked.
+/// Empty: every target has acked.
 #[inline]
-pub fn pending() -> usize {
-    PENDING.load(Ordering::Acquire)
+pub fn pending() -> CpuMask {
+    PENDING.load()
 }
 
 /// Interrupts masked on `cpu` itself. A vector in the middle could ack this request and clear the next one's bit unflushed.
 pub fn serve_with(cpu: usize, flush: impl FnOnce(LocalFlush)) -> Option<LocalFlush> {
-    let bit = 1usize << cpu;
-    if PENDING.load(Ordering::Acquire) & bit == 0 {
+    serve_in(&PENDING, cpu, flush)
+}
+
+pub fn serve_in<const W: usize, const N: usize>(
+    pending: &AtomicCpuSet<W, N>,
+    cpu: usize,
+    flush: impl FnOnce(LocalFlush),
+) -> Option<LocalFlush> {
+    if !pending.test(cpu) {
         return None;
     }
     // The shooter wrote the request before the Release that set our bit.
@@ -320,7 +408,7 @@ pub fn serve_with(cpu: usize, flush: impl FnOnce(LocalFlush)) -> Option<LocalFlu
     let len = REQUEST.len.load(Ordering::Relaxed);
     let f = local_flush_for(va, len, root == ANY_ROOT, FLUSH_CEILING_PAGES);
     flush(f);
-    PENDING.fetch_and(!bit, Ordering::AcqRel);
+    pending.clear(cpu);
     Some(f)
 }
 
@@ -351,28 +439,27 @@ fn serve_here() {
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub fn serve_waiting() {
-    if PENDING.load(Ordering::Relaxed) != 0 {
+    if !PENDING.is_empty() {
         serve_here();
     }
 }
 
 #[cfg(target_arch = "x86_64")]
-fn remote(mask: usize, root: usize, va: usize, len: usize) {
+fn remote(mask: &CpuMask, root: usize, va: usize, len: usize) {
     let Some(send) = ipi_sender() else {
         // Another online CPU may still translate the frame, and nothing can reach it.
-        panic!("x86_64 tlb: shootdown to CPU mask {mask:#x} with no IPI sender registered");
+        panic!("x86_64 tlb: shootdown to {} CPUs (mask words {:?}) with no IPI sender registered",
+               mask.weight(), mask.words());
     };
     let no_preempt = NO_PREEMPT.get().expect("registered with the sender");
     let done = core::cell::Cell::new(false);
     let mut attempt = || {
-        if REQUEST_LOCK
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
-        {
-            run_request(mask, root, va, len, send);
-            REQUEST_LOCK.store(false, Ordering::Release);
-            done.set(true);
-        }
+        done.set(request_in(
+            &REQUEST_LOCK,
+            mask,
+            |c| AZOS_HART_CR3[c].load(Ordering::Relaxed),
+            |there| run_request(there, root, va, len, send),
+        ));
     };
     // Preemptible between attempts, so waiting on another shooter costs no scheduling latency.
     while !done.get() {
@@ -390,7 +477,7 @@ fn remote(mask: usize, root: usize, va: usize, len: usize) {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn run_request(mask: usize, root: usize, va: usize, len: usize, send: fn(usize)) {
+fn run_request(mask: &CpuMask, root: usize, va: usize, len: usize, send: fn(&CpuMask)) {
     // An xAPIC ICR write is two registers. A handler on this CPU may send an IPI of its own.
     let irq = crate::X86_64.disable_all();
     post(mask, root, va, len);
@@ -401,8 +488,8 @@ fn run_request(mask: usize, root: usize, va: usize, len: usize, send: fn(usize))
     } else {
         None
     };
-    // The task may now be on a CPU in `mask`, with that CPU's vector held back.
-    while PENDING.load(Ordering::Acquire) != 0 {
+    // The task may now be on a CPU in `mask`, with that CPU's vector held back. Bits only fall until the next post, which needs the lock this CPU holds, so a word-by-word empty read is a true empty.
+    while !PENDING.is_empty() {
         serve_waiting();
         core::hint::spin_loop();
     }
@@ -449,7 +536,7 @@ pub fn canary_request_wait_masked() {
 
 /// `(preemption was off, interrupts were open)` at the start of the wait.
 #[cfg(target_arch = "x86_64")]
-pub fn ktest_request_window(mask: usize) -> (bool, bool) {
+pub fn ktest_request_window(mask: &CpuMask) -> (bool, bool) {
     REQUEST_WINDOW_PREEMPTIBLE.store(false, Ordering::Relaxed);
     REQUEST_WAIT_OPEN.store(false, Ordering::Relaxed);
     remote(mask, ANY_ROOT, 0, 0x1000);
@@ -457,6 +544,7 @@ pub fn ktest_request_window(mask: usize) -> (bool, bool) {
 }
 
 /// `me` is read in the same masked window as the local flush. A tick between them would leave out the CPU that never flushed. Frames may be freed after this returns.
+/// Returns how many remote CPUs were sent the request: 0 on the INVLPGB path.
 #[cfg(target_arch = "x86_64")]
 pub fn shootdown(root_phys: usize, va: usize, len: usize) -> usize {
     // `tlb-local-only` (gate canary) keeps the IPI path's local-only shape on a CPU with INVLPGB too, so the stale-access probe still has to fail.
@@ -481,23 +569,23 @@ pub fn shootdown(root_phys: usize, va: usize, len: usize) -> usize {
     azos_arch_api::tlb_gen::mark_space_stale(root_phys, me, pcid == 0);
     // PTE stores before the loads of the published roots.
     fence(Ordering::SeqCst);
-    let mask = remote_mask(|c| AZOS_HART_CR3[c].load(Ordering::Relaxed), hart_bound(), me, root_phys);
+    let mask: CpuMask = remote_mask(|c| AZOS_HART_CR3[c].load(Ordering::Relaxed), hart_bound(), me, root_phys);
     // `tlb-local-only` (gate canary): the mask is kept, the IPIs are not sent, so a CPU on the root keeps its stale entry.
     #[cfg(not(feature = "tlb-local-only"))]
-    if mask != 0 {
-        remote(mask, root_phys, va, len);
+    if !mask.is_empty() {
+        remote(&mask, root_phys, va, len);
     }
-    mask
+    mask.weight()
 }
 
 /// Global entries included. `len == 0` is `icache_sync_all` and stays on the IPI.
 #[cfg(target_arch = "x86_64")]
-pub fn shootdown_kernel(va: usize, len: usize) -> usize {
+pub fn shootdown_kernel(va: usize, len: usize) -> CpuMask {
     // An empty range stays on the IPI.
     if kernel_uses_invlpgb(invlpgb_on(), len) {
         fence(Ordering::SeqCst);
         broadcast(local_flush_for(va, len, true, FLUSH_CEILING_PAGES), true);
-        return 0;
+        return CpuMask::EMPTY;
     }
     let irq = crate::X86_64.disable_all();
     let me = crate::cpu::percpu_id();
@@ -505,9 +593,9 @@ pub fn shootdown_kernel(va: usize, len: usize) -> usize {
     crate::X86_64.restore(irq);
     azos_arch_api::tlb_gen::mark_all_stale(usize::MAX);
     fence(Ordering::SeqCst);
-    let mask = remote_mask(|c| AZOS_HART_CR3[c].load(Ordering::Relaxed), hart_bound(), me, ANY_ROOT);
-    if mask != 0 {
-        remote(mask, ANY_ROOT, va, len);
+    let mask: CpuMask = remote_mask(|c| AZOS_HART_CR3[c].load(Ordering::Relaxed), hart_bound(), me, ANY_ROOT);
+    if !mask.is_empty() {
+        remote(&mask, ANY_ROOT, va, len);
     }
     mask
 }
@@ -524,4 +612,93 @@ pub fn switch_root(me: usize, root_phys: usize, asid: u16) {
 pub fn install_word(me: usize, cr3: u64) {
     publish(me, cr3 as usize);
     mmu::cpu::write_cr3(cr3 & !mmu::CR3_NOFLUSH);
+}
+
+/// [`install_word`] for a root whose tables end (`tlb_gen::leave_root`). Its PCID's entries stay until the flush of the
+/// next user switch, which the mark asks for.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub fn leave_word(me: usize, cr3: u64) {
+    azos_arch_api::tlb_gen::leave_root(|| mmu::cpu::write_cr3(cr3 & !mmu::CR3_NOFLUSH), || {
+        azos_arch_api::tlb_gen::mark_stale(me);
+        publish(me, cr3 as usize);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Wide = CpuSet<3, 192>;
+
+    fn set(ids: &[usize]) -> Wide {
+        let mut m = Wide::EMPTY;
+        for &c in ids {
+            m.set(c);
+        }
+        m
+    }
+
+    #[test]
+    fn unpublished_found_in_every_word() {
+        let m = unreachable_online(&set(&[1, 64, 130]), 0, 192, |c| c == 1);
+        assert_eq!(m, set(&[64, 130]), "a CPU past the first word with no CR3 is not ready");
+    }
+
+    #[test]
+    fn all_published_none_missing() {
+        assert_eq!(unreachable_online(&set(&[1, 64, 130]), 0, 192, |_| true), Wide::EMPTY);
+    }
+
+    /// The holder waits for the leaving CPU, whose interrupts are off: it has to answer from the wait for the lock.
+    /// **Mutation.** Leave without the lock: the request stays pending, red.
+    #[test]
+    fn leaving_cpu_answers_first() {
+        let (slot, lock) = (AtomicUsize::new(0x5000), AtomicBool::new(true));
+        let pending = AtomicCpuSet::<3, 192>::new();
+        pending.store(&set(&[130]));
+        let old = leave_in(&slot, &lock, || {
+            assert_eq!(slot.load(Ordering::SeqCst), 0, "out of the scan before it waits");
+            pending.clear(130);
+            lock.store(false, Ordering::Release);
+        });
+        assert_eq!(old, 0x5000);
+        assert!(pending.is_empty(), "it stopped with a request unanswered");
+        assert!(!lock.load(Ordering::SeqCst), "the lock is free for the next request");
+    }
+
+    /// The other order: the targets are chosen, the CPU leaves, the request is posted.
+    /// **Mutation.** Post to the targets as chosen: red.
+    #[test]
+    fn cpu_that_left_is_dropped() {
+        let (slot, lock) = (AtomicUsize::new(0x5000), AtomicBool::new(false));
+        let published = |c: usize| match c {
+            64 => 0x5000,
+            130 => slot.load(Ordering::SeqCst),
+            _ => 0,
+        };
+        let chosen: Wide = remote_mask(published, 192, 0, ANY_ROOT);
+        assert_eq!(chosen, set(&[64, 130]));
+        assert_eq!(leave_in(&slot, &lock, || ()), 0x5000);
+        let mut posted = Vec::new();
+        while !request_in(&lock, &chosen, published, |m| posted.push(m.iter().collect::<Vec<_>>())) {}
+        assert_eq!(posted, [vec![64]]);
+        while !request_in(&lock, &set(&[130]), published, |_| panic!("nobody is left to answer")) {}
+        assert!(!lock.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn past_the_bound_is_missing() {
+        let m = unreachable_online(&set(&[1, 64, 130]), 0, 100, |c| {
+            assert!(c < 100, "published asked past the bound");
+            true
+        });
+        assert_eq!(m, set(&[130]));
+    }
+
+    #[test]
+    fn the_shooter_is_never_missing() {
+        assert_eq!(unreachable_online(&set(&[1, 64, 130]), 130, 192, |c| c != 130), Wide::EMPTY);
+        assert_eq!(unreachable_online(&set(&[1, 64, 130]), 130, 100, |_| true), Wide::EMPTY, "self past the bound");
+    }
 }

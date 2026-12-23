@@ -47,6 +47,9 @@ returns errno values, numbers its startup handles 0..=7 and has `dup2`, and
 - **Entry and arguments.** The ELF entry is `_azos_entry` (`stdrt::start`); the
   startup block of `SYS_SPAWN_EX` gives `std::env::args`, the environment and the
   working directory. fds 0..2 are the block's handles, or the console.
+  A program that also names `azos_libsys` holds a second copy of the runtime
+  crates with its own statics: the entry gives the vDSO base to that copy too
+  (`crates/core/rt-core/src/program.rs`).
 - **Memory.** `std::alloc::System` is `azos_ualloc`'s engine (size classes,
   checksummed headers, quarantine, guard pages, randomized placement) over
   `SYS_MO_MAP`, keyed by the process generator. Its knobs are Kconfig `USER_ALLOC_*`.
@@ -84,20 +87,15 @@ returns errno values, numbers its startup handles 0..=7 and has `dup2`, and
 - **Output.** stdout and stderr are the console handle's `WRITE` op (a handle
   the spawner passed is written with `NODE_WRITE`). The console has no read:
   console input belongs to the terminal server.
-- **Errors.** `io::ErrorKind` from the negative native result
-  (`pal::map_native_error`), never an errno.
+- **Errors.** `io::ErrorKind` from the native `Status` (`pal::map_status`), never an errno.
 
 Source: `crates/core/stdrt/src/` (`start.rs`, `alloc.rs`, `thread.rs`, `futex.rs`,
 `time.rs`, `net.rs`, `console.rs`), `sdk/std/sys/`.
 
-## Not provided
+## Limits
 
-`std::fs` and `std::process` answer `Unsupported`. The native file calls are
-path-named domain ops, which the interface lint (`crates/core/idl`) refuses as
-authority; a client of the file-system interface (a `Cap<Dir>` root) is a front
-of its own, and `sdktest` holds the edge (`fs_is_not_provided`). What of
-`std::net` the socket ops cannot serve is listed under Sockets above, and
-`sdktest` holds that edge too (`net_edges_and_udp_timeouts`).
+What `std::net` and `std::fs` cannot serve is listed above, and `sdktest` holds those
+edges. `std::process` and `std::io::pipe` are served as `Documentation/sdk.md` lists.
 
 Source: `userspace/tests/sdktest/src/main.rs`.
 

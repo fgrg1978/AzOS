@@ -2,10 +2,12 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! AzOS port of Rust `std`, on the native capability ABI. The platform overlay lives in `sdk/std`.
 #![no_std]
+#![cfg_attr(target_os = "azos", feature(linkage))]
 
 #[path = "../../libsys/src/pure.rs"]
 pub mod pure;
 
+pub use azos_abi::cap::HandleWord;
 pub use azos_abi::error::Status;
 
 pub mod entropy;
@@ -14,9 +16,9 @@ pub mod entropy;
 #[path = "../../libsys/src/rand.rs"]
 pub mod rand;
 #[cfg(target_os = "azos")]
-fn vdso_user_base() -> usize {
-    azos_abi::vdso::VDSO_USER_BASE
-}
+use azos_abi::vdso::user_base as vdso_user_base;
+#[cfg(target_os = "azos")]
+use time::vdso_layout_version;
 
 #[cfg(target_os = "azos")]
 mod dev {
@@ -27,12 +29,11 @@ mod dev {
         pub use crate::entropy::NOT_READY;
     }
 
-    pub(super) fn lookup(key: u16, badge: u32) -> Option<u32> {
-        let handle = crate::start::cap_lookup_host(key, badge);
-        (handle > 0).then_some(handle as u32)
+    pub(super) fn lookup(key: u16, badge: u32) -> Option<azos_abi::cap::HandleWord> {
+        crate::start::cap_lookup_host(key, badge)
     }
 
-    pub(super) fn entropy_read(ep: u32, key: &mut [u8]) -> Result<(), u32> {
+    pub(super) fn entropy_read(ep: azos_abi::cap::HandleWord, key: &mut [u8]) -> Result<(), u32> {
         crate::entropy::fill(&mut |m| crate::sys::ipc_call(ep, m), key)
     }
 }
@@ -51,7 +52,11 @@ pub mod fs;
 #[cfg(target_os = "azos")]
 pub mod futex;
 #[cfg(target_os = "azos")]
+pub mod identity;
+#[cfg(target_os = "azos")]
 pub mod mem;
+#[cfg(target_os = "azos")]
+pub mod native;
 #[cfg(target_os = "azos")]
 pub mod net;
 #[cfg(target_os = "azos")]
@@ -60,6 +65,8 @@ pub mod start;
 pub mod sys;
 #[cfg(target_os = "azos")]
 pub mod thread;
+#[cfg(target_os = "azos")]
+mod tp;
 #[cfg(target_os = "azos")]
 pub mod time;
 #[cfg(target_os = "azos")]

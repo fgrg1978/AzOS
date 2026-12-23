@@ -68,8 +68,8 @@ impl<T: Copy> Publisher<'_, T> {
     /// hart spins forever on an in-progress store the preempted publisher
     /// cannot finish. The masked window is those few stores.
     pub fn publish(&mut self, val: T, timestamp: u64) {
-        let _preempt = critical_section();
-        self.0.publish(Stamped { val, timestamp });
+        let held = critical_section();
+        self.0.publish_held(Stamped { val, timestamp }, &held);
     }
 }
 

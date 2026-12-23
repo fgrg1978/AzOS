@@ -3,9 +3,9 @@
 //! Startup `In`, `Out` and `Log`: handles the spawner lent, or the console. A stream not lent reads as end of input and swallows output.
 
 use crate::io;
-use crate::sys::map_native_error;
-use azos_stdrt::console::{self, E_BADF};
+use crate::sys::map_status;
 use azos_stdrt::start::Role;
+use azos_stdrt::{console, Status};
 
 pub const STDIN_BUF_SIZE: usize = crate::sys::io::DEFAULT_BUF_SIZE;
 
@@ -33,18 +33,16 @@ impl Stderr {
 
 fn write_role(out: Role, buf: &[u8]) -> io::Result<usize> {
     match console::write(out, buf) {
-        n if n >= 0 => Ok(n as usize),
-        E_BADF => Ok(buf.len()),
-        e => Err(map_native_error(e)),
+        Err(Status::BadHandle) => Ok(buf.len()),
+        done => done.map_err(map_status),
     }
 }
 
 impl io::Read for Stdin {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match console::read(buf) {
-            n if n >= 0 => Ok(n as usize),
-            E_BADF => Ok(0),
-            e => Err(map_native_error(e)),
+            Err(Status::BadHandle) => Ok(0),
+            done => done.map_err(map_status),
         }
     }
 }

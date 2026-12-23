@@ -110,7 +110,7 @@ fn a_fat32_file_fills_and_writes_back_by_page_and_does_not_lengthen_the_file() {
 }
 
 #[test]
-fn a_refused_write_is_an_error() {
+fn writeback_past_end_dropped() {
     let _g = serial();
     let name = b"pgcshort";
     let key = tmpfs_h::make(name);
@@ -118,7 +118,9 @@ fn a_refused_write_is_an_error() {
     let b = FsPageBacking::new(&tmpfs::TMPFS_TMP);
     // Past the tmpfs ceiling.
     let past = tmpfs::TMPFS_MAX_BYTES as u64;
-    assert_eq!(b.write_page(&PageKey(key.bytes), past, &[1u8; 64]), Err(PageIoError::Io));
+    assert_eq!(b.write_page(&PageKey(key.bytes), past, &[1u8; 64]), Ok(()));
+    assert_eq!(tmpfs_h::size(name), Some(16), "writeback beyond EOF never grows the file");
+    assert_eq!(tmpfs::TMPFS_TMP.write_at(&key, past, &[1u8; 64]), Err(vfs::FsErr::NoSpace));
     let _ = tmpfs_h::unlink(name);
 }
 
@@ -135,6 +137,7 @@ impl FileSystem for HalfWrites {
     fn unlink(&self, _: &vfs::InodeKey) -> Result<(), vfs::FsErr> { Err(vfs::FsErr::Io) }
     fn read_at(&self, _: &vfs::InodeKey, _: u64, _: &mut [u8]) -> Result<usize, vfs::FsErr> { Ok(0) }
     fn write_at(&self, _: &vfs::InodeKey, _: u64, src: &[u8]) -> Result<usize, vfs::FsErr> { Ok(src.len() / 2) }
+    fn write_inside(&self, _: &vfs::InodeKey, _: u64, src: &[u8]) -> Result<usize, vfs::FsErr> { Ok(src.len() / 2) }
 }
 
 static HALF: HalfWrites = HalfWrites;

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// The handler calls `socket_access_ok` before anything else. A refusal leaves the socket unbound: `socket_listen_bound` refuses a TCP socket whose stored port is 0.
+// A socket is bound by whoever holds its capability, and by nobody else. A refusal leaves the socket unbound: `socket_listen_bound` refuses a TCP socket whose stored port is 0.
 
 use super::harness::serial;
 use azos_arch_api::PagePerms;
@@ -18,10 +18,8 @@ struct Scene;
 
 impl Drop for Scene {
     fn drop(&mut self) {
-        for fd in 0..azos_net::MAX_SOCKETS as i32 {
-            if matches!(azos_net::socket_owner(fd), Some(A) | Some(B)) {
-                azos_net::socket_close(fd);
-            }
+        for tid in [A, B] {
+            azos_net::socket::socket_release_all(tid);
         }
     }
 }
@@ -36,7 +34,20 @@ fn scene(port: u16) -> Scene {
     let sa = azos_abi::net::SockAddr::v4([0; 4], port).to_bytes();
     unsafe { core::ptr::copy_nonoverlapping(sa.as_ptr(), phys as *mut u8, sa.len()) };
     azos_sched::set_current_user_pt(pt);
+    for (tid, slot) in [(A, 52), (B, 53)] {
+        ipc_task_pool::shim_bind(tid, slot);
+        azos_caps::cap_store::reset(tid);
+    }
     Scene
+}
+
+/// `tid`'s stream socket: its handle and its number.
+fn typed_socket_of(tid: u32) -> (u64, i32) {
+    as_task(tid);
+    let raw = super::sys_socket_typed(azos_abi::net::SocketKind::TCP4.word(), 0, 0);
+    assert!(raw >= 0, "socket_typed for tid {tid} failed: {raw}");
+    let fd = super::socket_fd_for(raw as u64, azos_abi::cap::CapPerms::NONE, azos_abi::invoke::NODE_BIND).expect("live");
+    (raw as u64, fd as i32)
 }
 
 fn as_task(tid: u32) {
@@ -52,18 +63,23 @@ fn tcp_socket_of(tid: u32) -> u64 {
 }
 
 #[test]
-fn bind_refuses_another_tasks_socket_and_leaves_it_unbound() {
+fn unheld_socket_is_not_bound() {
     let _g = serial();
     let _s = scene(7101);
-    let b_fd = tcp_socket_of(B);
+    let (word, b_fd) = typed_socket_of(B);
+    let stale = azos_abi::error::Status::CapStale.to_syscall_ret();
 
+    for tid in [A, 0] {
+        as_task(tid);
+        assert!(super::sys_bind_typed(word, ADDR_VA as u64, 24) < 0, "task {tid} bound B's socket with B's own handle word");
+    }
     as_task(A);
-    assert_eq!(super::sys_bind(b_fd, ADDR_VA as u64, 24), -1, "A bound B's socket");
+    assert_eq!(super::sys_bind_typed(word, ADDR_VA as u64, 24), stale);
 
     as_task(B);
-    assert_eq!(azos_net::socket_listen_bound(b_fd as i32), -1, "A's refused bind still set the port");
-    assert_eq!(super::sys_bind(b_fd, ADDR_VA as u64, 24), 0, "the owner could not bind");
-    assert_eq!(azos_net::socket_listen_bound(b_fd as i32), 0, "the owner could not listen once bound");
+    assert_eq!(azos_net::socket_listen_bound(b_fd), -1, "a refused bind still set the port");
+    assert_eq!(super::sys_bind_typed(word, ADDR_VA as u64, 24), 0, "the holder could not bind");
+    assert_eq!(azos_net::socket_listen_bound(b_fd), 0, "the holder could not listen once bound");
 }
 
 #[test]
@@ -81,21 +97,10 @@ fn bind_refuses_out_of_range_descriptors() {
     let _g = serial();
     let _s = scene(7103);
     as_task(A);
-    let max = azos_net::MAX_SOCKETS as u64;
-    for fd in [max, 16384, u64::MAX, (1u64 << 32) | 1] {
+    let mine = tcp_socket_of(A);
+    // The first is another generation of its index.
+    for fd in [mine + (1 << azos_net::socket::SOCKET_ID.idx_bits()), u64::MAX] {
         assert_eq!(super::sys_bind(fd, ADDR_VA as u64, 24), -1, "bind fd={fd:#x}");
         assert_eq!(azos_net::socket_listen_bound(fd as i32), -1, "listen fd={fd:#x}");
     }
-}
-
-#[test]
-fn a_ring3_caller_without_a_tid_cannot_bind_a_kernel_socket() {
-    let _g = serial();
-    let _s = scene(7104);
-    let k = azos_net::socket_create_owned(azos_abi::net::SocketKind::TCP4, azos_net::SOCK_OWNER_KERNEL);
-    assert!(k >= 0);
-    as_task(0);
-    let rc = super::sys_bind(k as u64, ADDR_VA as u64, 24);
-    azos_net::socket_close(k);
-    assert_eq!(rc, -1, "tid 0 in ring 3 bound a kernel socket");
 }

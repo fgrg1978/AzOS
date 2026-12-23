@@ -4,7 +4,7 @@
 //! On x86_64 the holder waits, interrupts masked, for every CPU's serialising IPI, so a waiter must not spin masked. `write_bp5` plants `int3` first. A fetch in between takes `#BP` and `bp_resume` continues as the new instruction.
 
 use crate::vmm;
-use azos_arch::{ArchPlatform, ARCH};
+use azos_arch::{ArchPlatform, SpinWait as _, ARCH};
 use azos_arch_api::{Mmu, PagePerms, PAGE_SIZE};
 use azos_sync::{IrqSaveGuard, SpinLock};
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -48,13 +48,16 @@ pub enum PokeError {
 
 /// Take `l` interrupts-masked, but wait with the caller's interrupt state.
 /// On x86_64 the holder waits, masked, for every CPU's shootdown and
-/// instruction-fetch IPI ([`sync_all`]); a spinner that was also masked would
-/// never take them.
+/// instruction-fetch IPI ([`sync_all`]); a spinner that was also masked, as one
+/// is that holds an outer lock, answers them from the wait loop.
+#[cfg_attr(feature = "lockdep", track_caller)]
 pub fn lock_text<T>(l: &SpinLock<T>) -> IrqSaveGuard<'_, T> {
+    l.will_wait();
     loop {
         if let Some(g) = l.try_lock_irqsave() {
             return g;
         }
+        ARCH.wait_service();
         core::hint::spin_loop();
     }
 }
@@ -355,8 +358,8 @@ pub fn bp_resume(rip: usize) -> Option<usize> {
 fn sync_all(alias: usize) {
     // riscv64: SBI `remote_sfence_vma` of the alias page to every hart (the
     // local `sfence.vma` too); aarch64: `TLBI VAAE1IS`, already broadcast.
-    ARCH.flush_tlb_page_all(alias);
+    crate::shoot::kernel_page(alias);
     // riscv64: local `fence rw, rw; fence.i`, then SBI remote fence.i;
     // aarch64: the broadcast I-cache invalidate.
-    ARCH.icache_sync_all();
+    crate::shoot::code();
 }

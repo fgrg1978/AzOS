@@ -89,7 +89,13 @@ pub const HCOUNTEREN_TM: u64 = 1 << 1;
 
 pub const SCAUSE_INTERRUPT: u64 = 1 << 63;
 pub const EXC_INST_MISALIGNED: u64 = 0;
+pub const EXC_INST_ACCESS: u64 = 1;
+pub const EXC_ILLEGAL_INSTRUCTION: u64 = 2;
 pub const EXC_BREAKPOINT: u64 = 3;
+pub const EXC_LOAD_MISALIGNED: u64 = 4;
+pub const EXC_LOAD_ACCESS: u64 = 5;
+pub const EXC_STORE_MISALIGNED: u64 = 6;
+pub const EXC_STORE_ACCESS: u64 = 7;
 pub const EXC_ECALL_VU: u64 = 8;
 pub const EXC_ECALL_VS: u64 = 10;
 pub const EXC_INST_PAGE_FAULT: u64 = 12;
@@ -100,10 +106,16 @@ pub const EXC_LOAD_GUEST_PAGE_FAULT: u64 = 21;
 pub const EXC_VIRTUAL_INSTRUCTION: u64 = 22;
 pub const EXC_STORE_GUEST_PAGE_FAULT: u64 = 23;
 
-/// Delegated to the guest through `hedeleg`: misaligned fetch, breakpoint, VU ecall, and the three VS-stage page faults (the set Linux KVM uses).
+/// Delegated to the guest through `hedeleg`: every exception its own code can raise. One left out ends the vCPU, so a guest user program could stop the machine.
 /// Guest-page faults 20, 21, and 23, the VS ecall (10), and virtual-instruction (22) cannot be delegated. Those are the exits the monitor has to see.
 pub const HEDELEG_GUEST: u64 = (1 << EXC_INST_MISALIGNED)
+    | (1 << EXC_INST_ACCESS)
+    | if cfg!(feature = "canary-guest-illegal-fatal") { 0 } else { 1 << EXC_ILLEGAL_INSTRUCTION }
     | (1 << EXC_BREAKPOINT)
+    | (1 << EXC_LOAD_MISALIGNED)
+    | (1 << EXC_LOAD_ACCESS)
+    | (1 << EXC_STORE_MISALIGNED)
+    | (1 << EXC_STORE_ACCESS)
     | (1 << EXC_ECALL_VU)
     | (1 << EXC_INST_PAGE_FAULT)
     | (1 << EXC_LOAD_PAGE_FAULT)

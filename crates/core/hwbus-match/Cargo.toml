@@ -5,3 +5,6 @@ edition = "2021"
 description = "Device identity patterns (PCI id or class, device-tree compatible, virtio id) and the selector text that spells them. Pure, no dependencies: the topology's device rows and the hardware bus both read it."
 license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
+
+[lints]
+workspace = true

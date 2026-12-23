@@ -240,7 +240,7 @@ class RowJudge(unittest.TestCase):
     def test_the_prompt_follows_the_console_program(self):
         self.assertEqual(debug_row.prompt_of("CONFIG_CONSOLE_PROGRAM_SH=y\n"), "azos$ ")
         self.assertEqual(debug_row.prompt_of("CONFIG_CONSOLE_PROGRAM_NONE=y\n"), "generic> ")
-        self.assertIsNone(debug_row.prompt_of("CONFIG_CONSOLE_PROGRAM_BUSYBOX_SH=y\n"))
+        self.assertIsNone(debug_row.prompt_of("CONFIG_CONSOLE_PROGRAM_HELLO=y\n"))
         self.assertIsNone(debug_row.prompt_of("# CONFIG_CONSOLE_PROGRAM_SH is not set\n"))
 
     def test_the_script_names_its_elf(self):

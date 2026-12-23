@@ -390,6 +390,107 @@ fn a_failed_effect_is_compensated_by_the_kernel() {
     assert!(records(base, Rule::Compensation).is_empty());
 }
 
+/// No recorder, and a console line that takes 5 ms: the line comes after the op, so it neither spends the 2 ms deadline nor holds a stop back.
+///
+/// Mutants `unrecorded-said-in-window`, `unrecorded-said-before-stop`.
+#[test]
+fn slow_console_holds_no_wheel() {
+    let _g = fresh();
+    let _s = Scene::new();
+    logger_shutdown();
+    beh_test_drivers::LINE_COST.with(|c| c.set(Some(5 * MS)));
+    let now = beh_test_drivers::clint::get_time;
+    for class in [Class::Reversible, Class::Safe] {
+        // The line comes at each power of two of a count that other tests move too.
+        let said = (0..100_000).any(|_| {
+            let asked = now();
+            let ran = effect_gate::issue(&effect(class, 1), &kernel_timing(), || (now(), true));
+            assert_eq!(ran.ok(), Some(asked), "the op waited for a console line");
+            now() != asked
+        });
+        assert!(said, "no line was said, so nothing was tried");
+    }
+    beh_test_drivers::LINE_COST.with(|c| c.set(None));
+    assert!(!safe_state::held(KIND_MOTOR, 1), "the kernel's own console line made the op late");
+}
+
+/// Mutant `hold-unsaid`: a wheel is held with nothing on the console. Mutant `hold-said-each-miss`.
+#[test]
+fn held_wheel_is_said_once() {
+    let _g = fresh();
+    let _s = Scene::new();
+    beh_test_drivers::SAID.with(|s| *s.borrow_mut() = Some(String::new()));
+    let first = safe_state::arm(&effect(Class::Reversible, 1), 2_000_000, OP_COAST).unwrap();
+    let second = safe_state::arm(&effect(Class::Reversible, 2), 2_000_000, OP_COAST).unwrap();
+    at(T0 + 5 * MS);
+    assert_eq!(safe_state::sweep(T0 + 5 * MS), 2);
+    assert!(!safe_state::complete(first) && !safe_state::complete(second));
+    let said = beh_test_drivers::SAID.with(|s| s.borrow_mut().take()).unwrap();
+    assert_eq!(said.matches("is held in its safe state").count(), 1, "{said}");
+    assert!(said.contains("the op of task 7 had not returned 3000 us past its deadline"), "{said}");
+    assert!(said.contains("until the operator's signed release of this hold"), "no way out: {said}");
+}
+
+/// Two wheels stall together and a console line takes 5 ms: both are driven before the first line, and the slot is free by then.
+///
+/// Mutant `sweep-said-between-drives`.
+#[test]
+fn sweep_drives_before_it_says() {
+    static LATEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static BUSY: AtomicU32 = AtomicU32::new(0);
+    let _g = fresh();
+    let _s = Scene::new();
+    safe_state::register(KIND_MOTOR, |_, _| {
+        LATEST.store(beh_test_drivers::clint::get_time(), Ordering::SeqCst);
+        true
+    }, mock_comp, |_| true);
+    let sweep_at = T0 + 5 * MS;
+    for subject in 0..2 {
+        safe_state::arm(&Effect { subject, ..effect(Class::Reversible, 1) }, 2_000_000, OP_COAST).expect("a free slot");
+    }
+    at(sweep_at);
+    beh_test_drivers::LINE_COST.with(|c| c.set(Some(5 * MS)));
+    assert_eq!(safe_state::sweep(sweep_at), 2);
+    beh_test_drivers::LINE_COST.with(|c| c.set(None));
+    assert_eq!(LATEST.load(Ordering::SeqCst), sweep_at, "a wheel waited for a console line");
+    assert_eq!(beh_test_drivers::clint::get_time(), sweep_at + 10 * MS, "each hold is said");
+
+    // A late return: its slot serves another effect while the line is written.
+    at(T0);
+    safe_state::clear_holds_for_test();
+    let k = safe_state::arm(&effect(Class::Reversible, 1), 2_000_000, OP_COAST).unwrap();
+    at(sweep_at);
+    BUSY.store(u32::MAX, Ordering::SeqCst);
+    beh_test_drivers::ON_LINE.with(|c| c.set(Some(|_| BUSY.store(safe_state::watching() as u32, Ordering::SeqCst))));
+    assert!(!safe_state::complete(k));
+    beh_test_drivers::ON_LINE.with(|c| c.set(None));
+    assert_eq!(BUSY.load(Ordering::SeqCst), 0);
+}
+
+/// A miss is the host's only when the op's own CPU left its timer interrupt untaken for at least half of the lateness.
+///
+/// Mutants `miss-blamed-on-the-host`, `miss-cpu-lost`.
+#[test]
+fn miss_names_a_stopped_cpu() {
+    use beh_test_drivers::watch::{HART, OVERDUE};
+    let _g = fresh();
+    let _s = Scene::new();
+    // The CPU whose timer interrupt is due, since when, and the verdict on an op of CPU 3 seen 4 ms late.
+    for (due, stopped) in [(None, false), (Some((3, T0 + 2 * MS)), true), (Some((1, T0 + 2 * MS)), false), (Some((3, T0 + 5 * MS)), false)] {
+        at(T0);
+        safe_state::clear_holds_for_test();
+        HART.store(3, Ordering::SeqCst);
+        safe_state::arm(&effect(Class::Reversible, 1), 2_000_000, OP_COAST).unwrap();
+        HART.store(0, Ordering::SeqCst);
+        *OVERDUE.lock().unwrap() = due;
+        assert!(!safe_state::held_on_stopped_cpu(KIND_MOTOR, 1), "not held");
+        at(T0 + 6 * MS);
+        assert_eq!(safe_state::sweep(T0 + 6 * MS), 1);
+        *OVERDUE.lock().unwrap() = None;
+        assert_eq!(safe_state::held_on_stopped_cpu(KIND_MOTOR, 1), stopped, "{due:?}");
+    }
+}
+
 #[test]
 fn a_miss_the_kernel_cannot_drive_is_recorded_as_refused() {
     let _g = fresh();
@@ -400,6 +501,8 @@ fn a_miss_the_kernel_cannot_drive_is_recorded_as_refused() {
     let recs = records(base, Rule::SafeState);
     assert_eq!((recs.len(), recs[0].verdict), (1, Verdict::Refuse as u8), "a drive that failed must not read as success");
     assert!(!DEVICE_SAFE.load(Ordering::SeqCst));
-    // The device is held all the same: it did not commit and could not be stopped.
+    // The device is held all the same: it did not commit and could not be stopped. So the machine is.
     assert!(safe_state::held(KIND_MOTOR, 1));
+    assert!(crate::estop::estop_is_active());
+    crate::estop::estop_release(crate::estop::ReleaseAuthority::for_test());
 }

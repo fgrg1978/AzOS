@@ -431,4 +431,37 @@ mod bhb_guest_exit {
         let gs = at("azos_hv_gexit_sync:");
         assert_eq!(gs + 3, exit, "the synchronous exit falls through into the common one");
     }
+
+    /// The lines of the item that starts with `head`.
+    fn body(head: &str) -> Vec<&'static str> {
+        let from = &STUB[STUB.find(head).unwrap_or_else(|| panic!("{head}"))..];
+        let end = from.find("\n}\n").expect("the item ends");
+        from[..end].lines().map(|l| l.split("//").next().unwrap_or("").trim()).filter(|l| !l.is_empty()).collect()
+    }
+
+    #[test]
+    fn block_pa_follows_image_slide() {
+        let run = body("unsafe fn run_guest(");
+        assert!(run.contains(&"let pa = crate::mmu::kaslr::kva_to_pa(block as u64);"), "{run:?}");
+    }
+
+    #[test]
+    fn mmuoff_words_have_own_granule() {
+        let at = STUB.find(".section .data.azos_hv_mmuoff").expect("their section");
+        let words: Vec<_> = STUB[at..].lines().skip(1).map(|l| l.split("//").next().unwrap_or("").trim())
+            .take_while(|l| *l != ".text").filter(|l| !l.is_empty()).collect();
+        assert_eq!((words.first(), words.last()), (Some(&".balign {mmuoff}"), Some(&".balign {mmuoff}")));
+        let labels: Vec<_> = words.iter().filter(|l| l.ends_with(':')).collect();
+        assert_eq!(labels, [&"azos_hv_trap:", &"azos_hv_state:"]);
+    }
+
+    #[test]
+    fn mmuoff_words_invalidated_before_load() {
+        for f in ["fn availability(", "fn last_trap("] {
+            let b = body(f);
+            let inv = b.iter().position(|l| l.contains("dcache_clean_and_invalidate(core::ptr::addr_of!(azos_hv_trap) as usize, MMUOFF_BYTES)"));
+            let load = b.iter().position(|l| l.contains(".load(")).expect("a load");
+            assert!(inv.is_some_and(|i| i < load), "{f}");
+        }
+    }
 }

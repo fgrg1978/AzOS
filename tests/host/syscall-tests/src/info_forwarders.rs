@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 // The console, info and query syscalls that had no host test:
 // `SYS_TEST` (0), `SYS_DISK_INFO`,
-// `SYS_DISK_SIZE`, `DOMAIN_MEMINFO`, `DOMAIN_UPTIME`, `SYS_NET_INFO`,
+// `SYS_DISK_SIZE`, `DOMAIN_UPTIME`, `SYS_NET_INFO`,
 // `DOMAIN_NET_GETIP`, `SYS_NET_GETMAC`, `SYS_NET_STATS`.
 //
 // **None of these handlers refuses anything.** They take no pointer, no
@@ -34,24 +34,14 @@ fn nic_log() -> Vec<String> {
 
 // ── Console ───────────────────────────────────────────────────────────────
 
-// ── Memory, time ─────────────────────────────────────────────────────────
-
-/// Free PAGES from the real PMM, not bytes, and live: one page taken is one
-/// fewer.
-#[test]
-fn meminfo_is_the_pmms_free_page_count() {
-    let _g = serial();
-    let before = super::sys_meminfo();
-    assert_eq!(before, azos_mm::pmm::free_pages() as i64);
-    let _p = azos_mm::pmm::alloc_page().expect("arena exhausted");
-    assert_eq!(super::sys_meminfo(), before - 1);
-}
+// ── Time ─────────────────────────────────────────────────────────
 
 #[test]
-fn uptime_is_the_raw_timer_count() {
+fn uptime_counts_nanoseconds() {
     let _g = serial();
+    // The shim's counter runs at 10 MHz.
     arm_dev(syscall_test_drivers::shim_fwd::Fwd { now: 0x1234_5678_9A, ..Default::default() });
-    assert_eq!(super::sys_uptime(), 0x1234_5678_9A);
+    assert_eq!(super::sys_uptime(), 0x1234_5678_9A * 100);
     assert_eq!(dev_log(), vec!["get_time"]);
 }
 

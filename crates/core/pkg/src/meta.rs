@@ -4,7 +4,7 @@
 //! Each key once, in order, no default. `[task.NAME]` rows are topology syntax, admitted like a signed topology.
 //!
 //! ```toml
-//! format = 1
+//! format = "1.0"
 //! name = "acme-vision"
 //! version = "1.2.0"
 //! abi = 1
@@ -16,12 +16,37 @@
 //! [image.VISION.ELF]
 //! size = 183264
 //! sha256 = "<64 hex>"
+//! [image.HELPER.ELF]
+//! size = 4096
+//! sha256 = "<64 hex>"
+//! row = "VISION.ELF"
+//! syscalls = [2, 8, 20]
+//! ops = [33025]
 //! ```
+//!
+//! An image name is 8.3 up to minor 3; from minor 4 its stem may be as long as a row name allows (`LONG_IMAGE_STEM_MAX`).
+//!
+//! `revokes` is reserved for a later revocation list and is refused until it has a meaning. An image runs under the row of its own name. From minor 1, `row` names the row of another image of the
+//! package instead (that image has no `row` itself), so one row covers a set of images. From minor 5,
+//! `syscalls` and `ops` name the calls the image makes, by number: its profile is what `azos_abi::package` allows of them. Without a
+//! key the image keeps the whole ceiling.
 
 use azos_limits::{PKG_MAX_API, PKG_MAX_IMAGES};
 
 /// The only metadata format.
 pub const META_FORMAT: u32 = 1;
+/// Minor of the canonical metadata form.
+pub const META_FORMAT_MINOR: u32 = 5;
+/// The minor that introduced the image key `row`; a file of an older minor that carries it is refused.
+pub const IMAGE_ROW_META_MINOR: u32 = 1;
+/// The minor from which an image name may be longer than 8.3 (see [`image_name_ok_at`]); a file of an older minor
+/// that carries one is refused.
+pub const LONG_IMAGE_NAME_META_MINOR: u32 = 4;
+/// Longest stem of a long image name: the longest row name (Kconfig `TOPOLOGY_NAME_MAX`) less `.ELF`, and not under
+/// the 8 an 8.3 name has.
+pub const LONG_IMAGE_STEM_MAX: usize = if azos_limits::TOPOLOGY_NAME_MAX > 12 { azos_limits::TOPOLOGY_NAME_MAX - 4 } else { 8 };
+/// The minor that introduced the image keys `syscalls` and `ops`; a file of an older minor that carries one is refused.
+pub const IMAGE_CALLS_META_MINOR: u32 = 5;
 /// Interfaces one package may require (Kconfig `PKG_MAX_API`).
 pub const MAX_API: usize = PKG_MAX_API as usize;
 /// Images one package may carry (Kconfig `PKG_MAX_IMAGES`).
@@ -68,12 +93,65 @@ impl HwClass {
 /// One image of the package.
 #[derive(Clone, Copy, Debug)]
 pub struct Image<'a> {
-    /// The program's file name, 8.3, upper case, `.ELF`: also its row's name.
+    /// The program's file name, 8.3, upper case, `.ELF`: also its row's name unless `row` gives another.
     pub name: &'a str,
     /// Its length in bytes.
     pub size: u32,
     /// Its SHA-256.
     pub sha256: [u8; 32],
+    /// The name of the image whose row this image runs under; empty: the row of its own name.
+    pub row: &'a str,
+    /// The syscalls it declares; `None`: it declares nothing.
+    pub syscalls: Option<Calls<'a>>,
+    /// The invoke ops it declares.
+    pub ops: Option<Calls<'a>>,
+}
+
+/// A list of call numbers as the metadata spells it, checked: `[1, 2]`, each once, in order.
+#[derive(Clone, Copy, Debug)]
+pub struct Calls<'a>(&'a [u8]);
+
+/// The numbers, not the spelling.
+impl PartialEq for Calls<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.iter().eq(other.iter())
+    }
+}
+
+impl<'a> Calls<'a> {
+    fn parse(v: &'a [u8]) -> Result<Self, MetaError> {
+        let calls = Calls(trim(v.strip_prefix(b"[").and_then(|v| v.strip_suffix(b"]")).ok_or(MetaError::Value)?));
+        let mut last = None;
+        for item in calls.items() {
+            let n = uint(item).and_then(|n| u16::try_from(n).ok()).ok_or(MetaError::Value)?;
+            if last.is_some_and(|l| l >= n) {
+                return Err(MetaError::Value);
+            }
+            last = Some(n);
+        }
+        Ok(calls)
+    }
+
+    fn items(self) -> impl Iterator<Item = &'a [u8]> {
+        self.0.split(|&b| b == b',').map(trim).filter(move |_| !self.0.is_empty())
+    }
+
+    /// The numbers.
+    pub fn iter(self) -> impl Iterator<Item = u16> + 'a {
+        self.items().filter_map(|i| u16::try_from(uint(i)?).ok())
+    }
+}
+
+impl<'a> Image<'a> {
+    /// The name of the row this image runs under.
+    pub fn row_name(&self) -> &'a str {
+        if self.row.is_empty() { self.name } else { self.row }
+    }
+
+    /// Does `other` run under the same row with the same calls declared?
+    pub fn runs_as(&self, other: &Self) -> bool {
+        self.row_name() == other.row_name() && self.syscalls == other.syscalls && self.ops == other.ops
+    }
 }
 
 /// The metadata, borrowed from its text.
@@ -139,6 +217,11 @@ pub enum MetaError {
     TooMany,
     /// `format` is not [`META_FORMAT`].
     Format,
+    /// A valid reserved declaration with no consumer yet.
+    Reserved,
+    /// `format = 1.0` written as a number: a TOML reader reads it as a float, and 1.10 as 1.1.
+    /// Write the string `format = "1.0"`.
+    FormatWriteAsString,
 }
 
 const K_FORMAT: u8 = 1;
@@ -175,6 +258,18 @@ pub fn image_name_ok(s: &[u8]) -> bool {
     let (stem, ext) = (&s[..dot], &s[dot + 1..]);
     let up = |b: &u8| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_';
     (1..=8).contains(&stem.len()) && stem.iter().all(up) && ext == b"ELF"
+}
+
+/// An image name in a file of format minor `minor`: 8.3 below [`LONG_IMAGE_NAME_META_MINOR`]; from it a stem of up to
+/// [`LONG_IMAGE_STEM_MAX`] of the same alphabet, so the name is still the one of its row.
+///
+/// **Canary:** `pkg-long-name-any-minor-canary` reads the long form at every minor.
+pub fn image_name_ok_at(minor: u32, s: &[u8]) -> bool {
+    if minor < LONG_IMAGE_NAME_META_MINOR && !cfg!(feature = "pkg-long-name-any-minor-canary") {
+        return image_name_ok(s);
+    }
+    let up = |b: &u8| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_';
+    s.strip_suffix(b".ELF").is_some_and(|stem| (1..=LONG_IMAGE_STEM_MAX).contains(&stem.len()) && stem.iter().all(up))
 }
 
 pub(crate) fn trim(s: &[u8]) -> &[u8] {
@@ -224,13 +319,15 @@ enum Sect {
     Top,
     Api,
     Image,
+    Object,
 }
 
 impl<'a> Meta<'a> {
     /// Metadata in `text`, or the first defect.
     pub fn parse(text: &'a [u8]) -> Result<Self, MetaError> {
         core::str::from_utf8(text).map_err(|_| MetaError::Text)?;
-        let empty = Image { name: "", size: 0, sha256: [0; 32] };
+        let empty = Image { name: "", size: 0, sha256: [0; 32], row: "", syscalls: None, ops: None };
+        let mut minor = 0u32;
         let mut m = Meta {
             name: "",
             version: "",
@@ -245,6 +342,8 @@ impl<'a> Meta<'a> {
         };
         let (mut seen, mut sect, mut api_seen) = (0u8, Sect::Top, false);
         let (mut size_set, mut hash_set) = (false, false);
+        let mut object_kind = false;
+        let mut has_object = false;
         for raw in text.split(|&b| b == b'\n') {
             let line = trim(raw.strip_suffix(b"\r").unwrap_or(raw));
             if line.is_empty() || line[0] == b'#' {
@@ -259,14 +358,27 @@ impl<'a> Meta<'a> {
                 if sect == Sect::Image && !(size_set && hash_set) {
                     return Err(MetaError::Missing);
                 }
-                if inner == b"api" {
+                if sect == Sect::Object && !object_kind {
+                    return Err(MetaError::Missing);
+                }
+                if inner == b"driver" {
+                    return Err(MetaError::Reserved);
+                }
+                if let Some(name) = inner.strip_prefix(b"object.") {
+                    if !name_ok(name) || matches!(name, b"." | b"..") {
+                        return Err(MetaError::Value);
+                    }
+                    sect = Sect::Object;
+                    object_kind = false;
+                    has_object = true;
+                } else if inner == b"api" {
                     if api_seen || m.images_len != 0 {
                         return Err(if api_seen { MetaError::Repeated } else { MetaError::Unknown });
                     }
                     api_seen = true;
                     sect = Sect::Api;
                 } else if let Some(name) = inner.strip_prefix(b"image.") {
-                    if !image_name_ok(name) {
+                    if !image_name_ok_at(minor, name) {
                         return Err(MetaError::Value);
                     }
                     if m.images_len == MAX_IMAGES {
@@ -277,7 +389,7 @@ impl<'a> Meta<'a> {
                     if m.images().iter().any(|i| i.name == name) {
                         return Err(MetaError::Repeated);
                     }
-                    m.images[m.images_len] = Image { name, size: 0, sha256: [0; 32] };
+                    m.images[m.images_len] = Image { name, ..empty };
                     m.images_len += 1;
                     (size_set, hash_set) = (false, false);
                     sect = Sect::Image;
@@ -298,6 +410,7 @@ impl<'a> Meta<'a> {
                         b"sec_epoch" => K_EPOCH,
                         b"hardware" => K_HARDWARE,
                         b"sbom_sha256" => K_SBOM,
+                        b"revokes" => return Err(MetaError::Reserved),
                         _ => return Err(MetaError::Unknown),
                     };
                     if seen & bit != 0 {
@@ -309,11 +422,7 @@ impl<'a> Meta<'a> {
                     }
                     seen |= bit;
                     match bit {
-                        K_FORMAT => {
-                            if uint(val) != Some(META_FORMAT) {
-                                return Err(MetaError::Format);
-                            }
-                        }
+                        K_FORMAT => minor = format_version(val)?,
                         K_NAME => {
                             let v = quoted(val).filter(|v| name_ok(v)).ok_or(MetaError::Value)?;
                             m.name = core::str::from_utf8(v).map_err(|_| MetaError::Text)?;
@@ -339,6 +448,16 @@ impl<'a> Meta<'a> {
                     m.api[m.api_len] = (core::str::from_utf8(key).map_err(|_| MetaError::Text)?, level);
                     m.api_len += 1;
                 }
+                Sect::Object => match key {
+                    b"kind" if !object_kind => {
+                        match quoted(val).unwrap_or(val) {
+                            b"driver" | b"firmware" | b"module" => object_kind = true,
+                            _ => return Err(MetaError::Value),
+                        }
+                    }
+                    b"kind" => return Err(MetaError::Repeated),
+                    _ => return Err(MetaError::Unknown),
+                },
                 Sect::Image => {
                     let img = &mut m.images[m.images_len - 1];
                     match key {
@@ -351,15 +470,55 @@ impl<'a> Meta<'a> {
                             hash_set = true;
                         }
                         b"size" | b"sha256" => return Err(MetaError::Repeated),
+                        b"row" if minor >= IMAGE_ROW_META_MINOR && img.row.is_empty() => {
+                            let r = quoted(val).filter(|r| image_name_ok_at(minor, r)).ok_or(MetaError::Value)?;
+                            img.row = core::str::from_utf8(r).map_err(|_| MetaError::Text)?;
+                        }
+                        b"row" if minor >= IMAGE_ROW_META_MINOR => return Err(MetaError::Repeated),
+                        b"syscalls" | b"ops" if minor >= IMAGE_CALLS_META_MINOR => {
+                            let calls = if key == b"ops" { &mut img.ops } else { &mut img.syscalls };
+                            if calls.is_some() {
+                                return Err(MetaError::Repeated);
+                            }
+                            *calls = Some(Calls::parse(val)?);
+                        }
+                        b"personality" => return Err(MetaError::Reserved),
                         _ => return Err(MetaError::Unknown),
                     }
                 }
             }
         }
+        if sect == Sect::Object && !object_kind {
+            return Err(MetaError::Missing);
+        }
+        if has_object {
+            return Err(MetaError::Reserved);
+        }
         if seen != K_ALL || m.images_len == 0 || (sect == Sect::Image && !(size_set && hash_set)) {
             return Err(MetaError::Missing);
         }
+        // A row is named after an image that runs under its own row: no chain, no row of its own name written twice.
+        let leads = |name: &str| m.images().iter().any(|l| l.name == name && l.row.is_empty());
+        if !cfg!(feature = "pkg-row-any-image-canary")
+            && m.images().iter().any(|i| !i.row.is_empty() && (i.row == i.name || !leads(i.row)))
+        {
+            return Err(MetaError::Value);
+        }
         Ok(m)
+    }
+}
+
+/// `"1.N"` with `N` up to [`META_FORMAT_MINOR`], or the bare major `1` (minor 0); an unquoted `1.0` is a float to a TOML reader.
+fn format_version(v: &[u8]) -> Result<u32, MetaError> {
+    let dotted = |s: &[u8]| s.iter().position(|&b| b == b'.').map(|dot| (uint(&s[..dot]), uint(&s[dot + 1..])));
+    match quoted(v) {
+        Some(text) => match dotted(text) {
+            Some((Some(META_FORMAT), Some(n))) if n <= META_FORMAT_MINOR => Ok(n),
+            _ => Err(MetaError::Format),
+        },
+        None if dotted(v).is_some_and(|(major, _)| major.is_some()) => Err(MetaError::FormatWriteAsString),
+        None if uint(v) == Some(META_FORMAT) => Ok(0),
+        _ => Err(MetaError::Format),
     }
 }
 

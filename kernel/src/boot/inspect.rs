@@ -51,6 +51,7 @@ struct Ids {
     peak_user_pages: NodeId,
     quota_refusals: NodeId,
     budget_growths: NodeId,
+    bad_frees: NodeId,
     domains: NodeId,
 }
 
@@ -85,6 +86,20 @@ pub(crate) fn refresh_now() {
     with_state(|st| st.refresh());
 }
 
+#[cfg(feature = "ktest")]
+pub(crate) fn bad_free_metric() -> Option<u64> {
+    let mut count = None;
+    with_state(|st| {
+        inspect_metrics::refresh(&st.public);
+        let Ok(reader) = Reader::open(st.public.region(), Class::Public) else { return };
+        let Ok(Some(id)) = reader.lookup("metrics/mm/bad_frees") else { return };
+        if let Ok(azos_inspect::Value::U64(value)) = reader.read(id) {
+            count = Some(value);
+        }
+    });
+    count
+}
+
 /// Per task slot: its list row. [`ROW_BUSY`] is the writer flag.
 static ROW_OF: [AtomicU8; azos_sched::MAX_TASKS] = [const { AtomicU8::new(0) }; azos_sched::MAX_TASKS];
 static ROW_BUSY: [AtomicU8; azos_sched::MAX_TASKS] = [const { AtomicU8::new(0) }; azos_sched::MAX_TASKS];
@@ -97,8 +112,11 @@ fn task_list() -> Option<&'static TaskList<'static>> {
     unsafe { TASKS.load(Ordering::Acquire).as_ref() }
 }
 
-/// The scheduler's row of slot `i`, as the list shows it.
+/// The scheduler's row of slot `i`, as the list shows it: none for a task its parent may already have reaped.
 fn slot_row(i: usize) -> Option<Task> {
+    if azos_sched::task_ended_at(i) {
+        return None;
+    }
     azos_sched::task_row_at(i)
         .map(|r| Task { tid: r.tid, parent: r.parent, priority: r.priority, state: r.state, name: r.name })
 }
@@ -273,6 +291,14 @@ fn inspect_task(_arg: usize) {
     loop {
         azos_syscall::sleep::sleep_ms(azos_limits::INSPECT_REFRESH_MS as u64);
         with_state(|st| st.refresh());
+        if azos_sched::wake_log::ENABLED && canary!("compmgr-wake-sample") {
+            let Some((_, manager)) = azos_sched::supervisor::sup_find_image(b"/fat/COMPMGR.ELF") else { continue };
+            if manager.tid == 0 { continue; }
+            let Some(wakes) = azos_sched::scheduler::tid_domain(manager.tid).and_then(azos_sched::domain::wakes)
+                else { continue };
+            azos_records::kprintln!("[compmgr-idle] tid={} at_ns={} wakes={}", manager.tid,
+                azos_time::vdso_ns(azos_time::now()), wakes);
+        }
     }
 }
 
@@ -347,6 +373,7 @@ fn build_public(b: &mut Builder<'_, 'static>, cpus: usize) -> Result<Ids, Error>
     let peak_user_pages = b.u64(mem, "peak_user_pages", 0)?;
     let quota_refusals = b.u64(mem, "quota_refusals", 0)?;
     let budget_growths = b.u64(mem, "budget_growths", 0)?;
+    let bad_frees = b.u64(mem, "bad_frees", 0)?;
     let domains = b.u64(mem, "domains", 0)?;
 
 
@@ -390,7 +417,7 @@ fn build_public(b: &mut Builder<'_, 'static>, cpus: usize) -> Result<Ids, Error>
 
     Ok(Ids {
         refreshes, ready, blocked, running, runq, blocked_on, rt, balance, moved, rt_load, pages_total, pages_free,
-        pages_used, peak_user_pages, quota_refusals, budget_growths, domains,
+        pages_used, peak_user_pages, quota_refusals, budget_growths, bad_frees, domains,
     })
 }
 
@@ -446,6 +473,7 @@ impl State {
         put(ids.peak_user_pages, azos_sched::mm_peak_global() as u64);
         put(ids.quota_refusals, azos_sched::mm_quota_refusals() as u64);
         put(ids.budget_growths, azos_sched::mm_budget_growths() as u64);
+        put(ids.bad_frees, azos_mm::pmm::bad_frees().0 as u64);
         put(ids.domains, azos_sched::domain::count() as u64);
         bad += inspect_metrics::refresh(w);
         bad += super::inspect_views::refresh(w);

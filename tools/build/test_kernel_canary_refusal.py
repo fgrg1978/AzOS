@@ -7,8 +7,8 @@ The build script is compiled on its own and run the way cargo runs it for a
 bare-metal kernel (CARGO_FEATURE_* variables, the target and KCONFIG_CONFIG in
 the environment):
 
-  1. a `*-canary` feature or a hook of tools/lint/areas/*/compile_time_hooks.tsv on a
-     BUILD_TYPE_DEV configuration builds;
+  1. a `*-canary` feature, a `DEV_ONLY_FEATURES` one or a hook of
+     tools/lint/areas/*/compile_time_hooks.tsv on a BUILD_TYPE_DEV configuration builds;
   2. the same feature on a release or certifiable configuration, or with no
      configuration at all, stops the build and names the feature;
   3. a release configuration with no canary or hook builds;
@@ -28,6 +28,7 @@ import azos_tools  # noqa: E402
 
 FAILS = []
 HOOKS = ("its-skip-mapti", "vdso-write-window", "console-format-in-lock")
+DEV_ONLY = ("qemu-demo-grants", "qemu-dev-keys", "qemu-dev-scenarios")
 
 
 def check(cond, what):
@@ -70,6 +71,12 @@ def main():
         for name, cfg in (("release", rel), ("certifiable", cert)):
             r = run(cfg, ["nvme-prp-canary", "pci"])
             check(r.returncode != 0 and "nvme-prp-canary" in r.stderr, f"a canary is refused on a {name} configuration")
+        for feature in DEV_ONLY:
+            r = run(dev, [feature, "qemu"])
+            check(r.returncode == 0, f"{feature} builds on a development configuration")
+            for name, cfg in (("release", rel), ("certifiable", cert), ("no", None)):
+                r = run(cfg, [feature, "qemu"])
+                check(r.returncode != 0 and feature in r.stderr, f"{feature} is refused with {name} configuration")
         r = run(None, ["pci", "msix-enable-canary"])
         check(r.returncode != 0 and "msix-enable-canary" in r.stderr, "a canary is refused with no configuration")
         r = run(rel, ["pci", "qemu"])

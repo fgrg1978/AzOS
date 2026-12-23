@@ -5,6 +5,10 @@
 use azos_inspect_lib::{str_in, u64_in, Inspector, Source, Value};
 use azos_libsys as sys;
 
+#[path = "notes.rs"]
+mod notes;
+use notes::Notes;
+
 /// A poll bounded by the guest's clock.
 ///
 /// `vdso_uptime_ms()` reads 0 when no vDSO page is published, and the wait falls back to a pass ceiling. A gap longer than `STALL_MS` is time the loop was not running, so the deadline moves by that much.
@@ -132,18 +136,15 @@ pub fn release_orphan(orphan: u32) -> isize {
     spawn_child(&[b"orphan-sentinel", dec(orphan as u64, &mut dec_buf)])
 }
 
-pub fn only_child_of(parent: u32) -> u32 {
-    match children_of(parent) {
-        (1, t) => t,
-        _ => 0,
-    }
-}
-
 /// Reap `pid` within 20 s of clock. `(reaped, exit status)`.
 pub fn reap_by_tid(pid: isize) -> (isize, i32) {
+    reap_within(pid, 20_000)
+}
+
+pub fn reap_within(pid: isize, timeout_ms: u64) -> (isize, i32) {
     let mut st: i32 = -12345;
     let mut got = -1isize;
-    let mut deadline = Deadline::in_ms(20_000);
+    let mut deadline = Deadline::in_ms(timeout_ms);
     while !deadline.expired() {
         got = wait_child(pid as u32, &mut st);
         if got > 0 {
@@ -155,31 +156,30 @@ pub fn reap_by_tid(pid: isize) -> (isize, i32) {
 }
 
 /// Unreaped `(tid, Domain handle)` pairs, and notes from a wait-any that reaped some other child.
-static KIDS: KidsCell = KidsCell(core::cell::UnsafeCell::new(([(0, 0); 32], [(0, 0); 8])));
+static KIDS: KidsCell = KidsCell(core::cell::UnsafeCell::new(([(0, 0); 32], Notes::new())));
 
-struct KidsCell(core::cell::UnsafeCell<([(u32, u32); 32], [(u32, i32); 8])>);
+struct KidsCell(core::cell::UnsafeCell<([(u32, azos_abi::cap::HandleWord); 32], Notes)>);
 // SAFETY: these programs spawn and reap from their main thread only.
 unsafe impl Sync for KidsCell {}
 
-#[expect(clippy::type_complexity, reason = "The child table borrows both fixed arrays for live tasks and reaped statuses")]
-fn kids() -> &'static mut ([(u32, u32); 32], [(u32, i32); 8]) {
+fn kids() -> &'static mut ([(u32, azos_abi::cap::HandleWord); 32], Notes) {
     // SAFETY: the main thread's alone (see `KidsCell`).
     unsafe { &mut *KIDS.0.get() }
 }
 
-pub fn handle_of(tid: u32) -> u32 {
+pub fn handle_of(tid: u32) -> azos_abi::cap::HandleWord {
     kids().0.iter().find(|k| k.0 == tid && tid != 0).map_or(0, |k| k.1)
 }
 
 pub fn forget(tid: u32) {
     if let Some(k) = kids().0.iter_mut().find(|k| k.0 == tid && tid != 0) {
-        let _ = sys::close_typed(k.1);
+        let _ = sys::caps::close(k.1);
         *k = (0, 0);
     }
 }
 
 /// One try, no sleep. Child id, with its note in `note`, or a negative status.
-pub fn wait_handle(h: u32, note: &mut i32) -> isize {
+pub fn wait_handle(h: azos_abi::cap::HandleWord, note: &mut i32) -> isize {
     let (r, rep) = sys::invoke(h, sys::invoke_abi::DOMAIN_WAIT, [0, 0, 0, 0]);
     if r > 0 {
         *note = rep[0] as u32 as i32;
@@ -187,20 +187,26 @@ pub fn wait_handle(h: u32, note: &mut i32) -> isize {
     r
 }
 
+/// One look by the kernel for any ended child: its id and note, or a negative status.
+fn reap_first() -> Result<(u32, i32), isize> {
+    let (r, rep) = sys::invoke(sys::invoke_abi::DOMAIN_SELF.to_word(), sys::invoke_abi::DOMAIN_WAIT, [0, 0, 0, 0]);
+    if r > 0 { Ok((r as u32, rep[0] as u32 as i32)) } else { Err(r) }
+}
+
 /// Does not block. A note saved for another child comes out first. `TimedOut` when nothing has exited.
 pub fn wait_any(note: &mut i32) -> isize {
-    if let Some(k) = kids().1.iter_mut().find(|k| k.0 != 0) {
-        let (tid, n) = *k;
-        *k = (0, 0);
+    if let Some((tid, n)) = kids().1.take_first() {
         *note = n;
         return tid as isize;
     }
-    let (r, rep) = sys::invoke(sys::invoke_abi::DOMAIN_SELF.as_raw(), sys::invoke_abi::DOMAIN_WAIT, [0, 0, 0, 0]);
-    if r > 0 {
-        *note = rep[0] as u32 as i32;
-        forget(r as u32);
+    match reap_first() {
+        Ok((tid, n)) => {
+            *note = n;
+            forget(tid);
+            tid as isize
+        }
+        Err(e) => e,
     }
-    r
 }
 
 /// Wait on the spawn's handle. With none, reap any child and keep the other notes. `TimedOut` while it is still running.
@@ -213,24 +219,16 @@ pub fn wait_child(tid: u32, note: &mut i32) -> isize {
         }
         return r;
     }
-    if let Some(k) = kids().1.iter_mut().find(|k| k.0 == tid && tid != 0) {
-        *note = k.1;
-        *k = (0, 0);
-        return tid as isize;
+    let mut reaped = 0;
+    let r = kids().1.wait_for(tid, || reap_first().inspect(|&(child, _)| reaped = child));
+    forget(reaped);
+    match r {
+        Ok(n) => {
+            *note = n;
+            tid as isize
+        }
+        Err(e) => e,
     }
-    let mut n = 0;
-    let r = wait_any(&mut n);
-    if r <= 0 {
-        return r;
-    }
-    if r as u32 == tid {
-        *note = n;
-        return r;
-    }
-    if let Some(k) = kids().1.iter_mut().find(|k| k.0 == 0) {
-        *k = (r as u32, n);
-    }
-    -(sys::Status::TimedOut as isize)
 }
 
 /// `receipt` mode. Two refusals land in the vDSO page as receipts 1 then 2. The other codes are no page, pledge refused, no receipt, or some other number.
@@ -253,15 +251,28 @@ pub const CHILD_IMAGE: &[u8] = b"/fat/ABICHILD.ELF\0";
 
 /// Child tid, or the kernel's negative code. The Domain handle is kept for [`wait_child`].
 pub fn spawn_child(args: &[&[u8]]) -> isize {
-    spawn_with(args, true)
+    spawn_with(args, &[], sys::SPAWN_F_DOMAIN_CAP)
 }
+
+/// [`spawn_child`], whose handle may be copied. The launch row of the caller has to say `transfer`.
+pub fn spawn_child_to_lend(args: &[&[u8]]) -> isize {
+    spawn_with(args, &[], sys::SPAWN_F_DOMAIN_CAP | sys::SPAWN_F_DOMAIN_LEND)
+}
+
+/// [`spawn_child`], with one thing lent to it.
+pub fn spawn_child_lent(args: &[&[u8]], lent: azos_abi::ushell::Move) -> isize {
+    spawn_with(args, &[lent], sys::SPAWN_F_DOMAIN_CAP)
+}
+
+/// Where `from-offset` starts in the file lent to it.
+pub const LENT_FROM: u64 = 8;
 
 /// No Domain handle: only a wait for any child can reap it. Held handles would fill the task table first.
 pub fn spawn_child_unheld(args: &[&[u8]]) -> isize {
-    spawn_with(args, false)
+    spawn_with(args, &[], 0)
 }
 
-fn spawn_with(args: &[&[u8]], held: bool) -> isize {
+fn spawn_with(args: &[&[u8]], moves: &[azos_abi::ushell::Move], flags: u32) -> isize {
     let mut argv = [0u8; 256];
     let mut len = 0usize;
     let mut put = |s: &[u8]| -> bool {
@@ -275,27 +286,25 @@ fn spawn_with(args: &[&[u8]], held: bool) -> isize {
     for a in args {
         if !put(a) { return sys::E_INVAL; }
     }
-    let mut req = sys::SpawnReq {
-        version: sys::SPAWN_REQ_VERSION,
-        flags: if held { sys::SPAWN_F_DOMAIN_CAP } else { 0 },
-        argv_ptr: argv.as_ptr() as u64,
-        argv_bytes: len as u32,
-        argc: (args.len() + 1) as u32,
-        ..sys::SpawnReq::default()
+    let mut storage = [0u8; azos_abi::ushell::SPAWN_REQ_SIZE + core::mem::size_of::<azos_abi::ushell::Move>() + 256];
+    let Some(req) = sys::spawn::encode(&mut storage, flags, moves, &argv[..len], &[]) else { return sys::E_INVAL };
+    let launch = match sys::domain::launch_for(CHILD_IMAGE) {
+        Ok(launch) => launch,
+        Err(e) => return e.word(),
     };
-    let tid = match sys::domain::launch_for(CHILD_IMAGE) {
-        Ok(launch) => sys::spawn_ex(launch, CHILD_IMAGE, Some(&mut req)),
-        Err(e) => e.word(),
-    };
-    if tid > 0 && held {
-        match kids().0.iter_mut().find(|k| k.0 == 0) {
-            Some(k) => *k = (tid as u32, req.domain_cap),
-            None => {
-                let _ = sys::close_typed(req.domain_cap);
-            }
-        }
+    if flags & sys::SPAWN_F_DOMAIN_CAP == 0 {
+        return sys::domain::spawn_unheld(launch, CHILD_IMAGE, Some(req)).map_or_else(|e| e.word(), |t| t.raw() as isize);
     }
-    tid
+    match sys::domain::spawn(launch, CHILD_IMAGE, Some(req)) {
+        Ok(child) => {
+            // With no room to keep it, the handle closes here.
+            if let Some(k) = kids().0.iter_mut().find(|k| k.0 == 0) {
+                *k = (child.id, child.task.map_or(0, sys::Cap::into_raw));
+            }
+            child.id as isize
+        }
+        Err(e) => e.word(),
+    }
 }
 
 pub fn dec(mut n: u64, buf: &mut [u8; 20]) -> &[u8] {

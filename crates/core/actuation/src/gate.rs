@@ -3,6 +3,8 @@
 //! Panic-path stop, the loader's gate flag, and the denial and e-stop seams.
 
 use core::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "effect-gate")]
+use azos_ipc::endpoint;
 use azos_records::kprintln;
 
 /// Lock-free: the panic handler and the timer interrupt call it.
@@ -16,6 +18,7 @@ pub fn run_fatal_stops() {
 }
 
 pub use crate::estop::latch_and_stop;
+use crate::fault_stop::{self, Outcome};
 
 /// False, and a receipt is recorded, when no provider serves this motor.
 #[inline]
@@ -44,13 +47,33 @@ pub struct Seams {
     pub exec_refused: fn(fn(action_code: u8, digest_head: u32)),
     pub topo_class_refused: fn(fn(site: u8, tid: u32)),
     pub donation_floored: fn(tid: u32),
-    pub estop: fn(fn()),
+    /// Make a ring-3 `motor.estop` run [`ring3_estop`].
+    pub arm_ring3_estop: fn(),
     /// May the caller write socket `fd` although containment is armed?
     pub link_send_exempt: fn(fd: i32) -> bool,
 }
 
+/// Preemption off around a write and its second look: a task switched out between them would leave the write standing for a quantum while the stop had already run.
+fn run_critical(f: &mut dyn FnMut()) {
+    let _off = azos_sync::critical_section();
+    f();
+}
+
+/// A ring-3 `motor.estop`: `fault_stop::by_program`, and its console line.
+pub fn ring3_estop() -> Outcome {
+    let did = fault_stop::by_program(azos_sched::current_task_tid());
+    match did {
+        Outcome::Stopped => azos_records::kwarn!("[SAFETY] ESTOP from ring 3 — motors stopped, envelope latched"),
+        Outcome::Landing { first: true } => azos_records::kwarn!("[SAFETY] ESTOP from ring 3 in the air — landing, latched once down"),
+        Outcome::Held | Outcome::Landing { first: false } => {}
+    }
+    did
+}
+
 pub fn install(seams: &Seams) {
     assert!(!ENTERED.swap(true, Ordering::AcqRel), "the actuation gate's install ran twice");
+    azos_common::order::set_critical(run_critical);
+    azos_common::envelope::set_setting_hold(|s| fault_stop::holds_setting(azos_sched::current_task_tid(), s));
     // `SAFETY_CAP_DENIED`: the denied caller will not report itself.
     fn record_cap_denial(kind_code: u8, target: u32, need_write: bool) {
         crate::logger::log_safety_violation(
@@ -104,6 +127,7 @@ pub fn install(seams: &Seams) {
         );
     }
     (seams.exec_refused)(record_exec_refused);
+    azos_sched::process::set_foreign_interp_recorder(crate::logger::record_foreign_interp);
     fn record_topo_class_refused(site: u8, tid: u32) {
         crate::logger::log_safety_violation(
             crate::logger::SAFETY_TOPO_CLASS_REFUSED,
@@ -115,30 +139,14 @@ pub fn install(seams: &Seams) {
     azos_sched::set_pi_floor_recorder(seams.donation_floored);
     kprintln!("[SAFETY] capability denials recorded to the flight recorder");
 
-    fn ring3_estop() {
-        // Read the clear before the latch: arming spends the stamp.
-        let cleared_at = crate::estop::estop_cleared_at();
-        // The record names the latching tid. A stop is never refused for it.
-        let (action, detail) = crate::estop::ring3_estop_record(
-            azos_sched::current_task_tid(), cleared_at,
-            azos_time::now());
-        // Already latched: arm again, but skip the durable record so a loop cannot evict it or hit the medium per syscall.
-        if !crate::estop::estop_stop(action, detail) {
-            return;
-        }
-        azos_records::kwarn!("[SAFETY] ESTOP from ring 3 — motors stopped, envelope latched");
-        // Durable: the reset that often follows an e-stop would drop an unflushed record.
-        let _ = crate::logger::log_safety_violation_durable(
-            crate::logger::SAFETY_ESTOP, action, detail);
-    }
-    (seams.estop)(ring3_estop);
+    (seams.arm_ring3_estop)();
     kprintln!("[SAFETY] ring-3 emergency stop armed (motor.estop)");
 
     #[cfg(feature = "effect-gate")]
     {
         // Without `IPC_LABELS` no task has a label, and the probe would only answer "none".
-        if azos_ipc::endpoint::label::ENABLED {
-            crate::effect_gate::set_provenance_probe(azos_ipc::endpoint::label::provenance_of);
+        if endpoint::label::ENABLED {
+            crate::effect_gate::set_provenance_probe(endpoint::label::provenance_of);
         }
         crate::envelope::install(seams.link_send_exempt);
     }

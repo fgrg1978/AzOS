@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! RSDP, then the XSDT or the RSDT, then MADT, HPET, MCFG, FADT, DMAR, IVRS, and PPTT. AML is not interpreted.
+//! RSDP, then the XSDT or the RSDT, then MADT, HPET, MCFG, FADT, DMAR, IVRS, PPTT, SRAT, and SLIT. AML is not interpreted.
 //! A bad checksum or a bad length is counted and the table is skipped.
 
 /// `len` bytes at `pa`, or `None` where that range is not mapped. On the kernel side this is the boot identity map.
@@ -314,6 +314,183 @@ pub fn parse_mcfg(t: &[u8], out: &mut [McfgEntry]) -> usize {
     n
 }
 
+/// Memory ranges kept from the SRAT, and localities kept from the SLIT. Past them the ranges are counted in `mem_skipped`, and a locality numbered past the cap has the default distance.
+pub const MAX_SRAT_MEM: usize = 64;
+pub const MAX_SLIT: usize = 64;
+/// Enabled CPUs kept from the SRAT; past it they are counted in `cpu_skipped`.
+pub const MAX_SRAT_CPU: usize = 256;
+
+/// The CPU with `apic_id` (LAPIC or x2APIC id) belongs to proximity domain `domain`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct CpuAffinity {
+    pub apic_id: u32,
+    pub domain: u32,
+}
+
+/// A range of memory that belongs to proximity domain `domain`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct MemAffinity {
+    pub base: u64,
+    pub len: u64,
+    pub domain: u32,
+}
+
+/// The enabled memory ranges and CPUs of the SRAT.
+#[derive(Clone, Copy, Debug)]
+pub struct Srat {
+    mem: [MemAffinity; MAX_SRAT_MEM],
+    n_mem: usize,
+    pub mem_skipped: usize,
+    cpu: [CpuAffinity; MAX_SRAT_CPU],
+    n_cpu: usize,
+    pub cpu_skipped: usize,
+}
+
+impl Srat {
+    pub const EMPTY: Srat = Srat {
+        mem: [MemAffinity { base: 0, len: 0, domain: 0 }; MAX_SRAT_MEM],
+        n_mem: 0,
+        mem_skipped: 0,
+        cpu: [CpuAffinity { apic_id: 0, domain: 0 }; MAX_SRAT_CPU],
+        n_cpu: 0,
+        cpu_skipped: 0,
+    };
+
+    pub fn memory(&self) -> &[MemAffinity] {
+        &self.mem[..self.n_mem]
+    }
+
+    pub fn cpus(&self) -> &[CpuAffinity] {
+        &self.cpu[..self.n_cpu]
+    }
+
+    /// The domain the SRAT gives the CPU with `apic_id`.
+    pub fn domain_of_cpu(&self, apic_id: u32) -> Option<u32> {
+        self.cpus().iter().find(|c| c.apic_id == apic_id).map(|c| c.domain)
+    }
+}
+
+/// SRAT: 36-byte header, 12 reserved bytes, then structures of `type, length, ...`. Type 1 is a memory range (40 bytes), type 0 a LAPIC (16 bytes) and type 2 an x2APIC (24 bytes) affinity; flag bit 0 says it is enabled.
+/// Any other type is skipped by its length. A length under 2, a structure that runs past the table, or a short memory, LAPIC or x2APIC structure means the table is not read whole: `false`, nothing is kept.
+pub fn parse_srat(t: &[u8], out: &mut Srat) -> bool {
+    out.n_mem = 0;
+    out.mem_skipped = 0;
+    out.n_cpu = 0;
+    out.cpu_skipped = 0;
+    let whole = srat_walk(t, out);
+    if !whole {
+        out.n_mem = 0;
+        out.n_cpu = 0;
+    }
+    whole && out.n_mem != 0
+}
+
+fn srat_walk(t: &[u8], out: &mut Srat) -> bool {
+    const FIRST: usize = SDT_HEADER_LEN + 12;
+    const MEMORY: u8 = 1;
+    const MEMORY_LEN: usize = 40;
+    const ENABLED: u32 = 1;
+    const LAPIC: u8 = 0;
+    const LAPIC_LEN: usize = 16;
+    const X2APIC: u8 = 2;
+    const X2APIC_LEN: usize = 24;
+    if t.len() < FIRST {
+        return false;
+    }
+    let mut o = FIRST;
+    while o < t.len() {
+        if o + 2 > t.len() {
+            return false;
+        }
+        let (kind, len) = (t[o], t[o + 1] as usize);
+        if len < 2 || (o + len > t.len() && !cfg!(feature = "x86-srat-length-canary")) {
+            return false;
+        }
+        if kind == LAPIC || (kind == X2APIC && !cfg!(feature = "x86-srat-x2apic-canary")) {
+            let need = if kind == LAPIC { LAPIC_LEN } else { X2APIC_LEN };
+            if len < need {
+                return false;
+            }
+            let (flags, cpu) = if kind == LAPIC {
+                // Domain bits 7:0 at byte 2, 31:8 at bytes 9 to 11.
+                let domain = t[o + 2] as u32 | (t[o + 9] as u32) << 8 | (t[o + 10] as u32) << 16 | (t[o + 11] as u32) << 24;
+                (le32(t, o + 4), CpuAffinity { apic_id: t[o + 3] as u32, domain })
+            } else {
+                (le32(t, o + 12), CpuAffinity { apic_id: le32(t, o + 8), domain: le32(t, o + 4) })
+            };
+            if flags & ENABLED != 0 {
+                if out.n_cpu < MAX_SRAT_CPU {
+                    out.cpu[out.n_cpu] = cpu;
+                    out.n_cpu += 1;
+                } else {
+                    out.cpu_skipped += 1;
+                }
+            }
+        }
+        if kind == MEMORY {
+            if len < MEMORY_LEN {
+                return false;
+            }
+            let (domain, base, size, flags) = (le32(t, o + 2), le64(t, o + 8), le64(t, o + 16), le32(t, o + 28));
+            if flags & ENABLED != 0 && size != 0 {
+                if out.n_mem < MAX_SRAT_MEM {
+                    out.mem[out.n_mem] = MemAffinity { base, len: size, domain };
+                    out.n_mem += 1;
+                } else {
+                    out.mem_skipped += 1;
+                }
+            }
+        }
+        o += len;
+    }
+    true
+}
+
+/// The SLIT matrix: `dist[i][j]` is the distance from locality `i` to locality `j`, which are proximity domain numbers.
+#[derive(Clone, Copy, Debug)]
+pub struct Slit {
+    dist: [[u8; MAX_SLIT]; MAX_SLIT],
+    /// Localities kept (the table's count, up to [`MAX_SLIT`]).
+    pub n: usize,
+    /// Localities the table has.
+    pub localities: u64,
+}
+
+impl Slit {
+    pub const EMPTY: Slit = Slit { dist: [[0; MAX_SLIT]; MAX_SLIT], n: 0, localities: 0 };
+
+    pub fn distance(&self, from: usize, to: usize) -> Option<u8> {
+        (from < self.n && to < self.n).then(|| self.dist[from][to])
+    }
+}
+
+/// SLIT: 36-byte header, the locality count `N` (8 bytes), then `N * N` distance bytes. A table shorter than that is not read whole: `false`.
+pub fn parse_slit(t: &[u8], out: &mut Slit) -> bool {
+    out.n = 0;
+    out.localities = 0;
+    const HEAD: usize = SDT_HEADER_LEN + 8;
+    if t.len() < HEAD {
+        return false;
+    }
+    let n = le64(t, SDT_HEADER_LEN);
+    let Some(cells) = n.checked_mul(n).and_then(|c| usize::try_from(c).ok()) else {
+        return false;
+    };
+    if n == 0 || cells > t.len() - HEAD {
+        return false;
+    }
+    let n = n as usize;
+    let keep = n.min(MAX_SLIT);
+    for i in 0..keep {
+        for j in 0..keep {
+            out.dist[i][j] = t[HEAD + i * n + j];
+        }
+    }
+    out.n = keep;
+    out.localities = n as u64;
+    true
+}
+
 /// Generic Address Structure, the form used for the 8-bit RESET_REG and SLEEP_CONTROL_REG.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Gas {
@@ -553,6 +730,48 @@ pub struct IoapicScope {
     pub rid: u16,
 }
 
+/// Device scopes, and IVHD device entries, kept from the table. One that does not fit leaves the coverage of every unit unknown.
+pub const MAX_SCOPES: usize = 64;
+pub const MAX_IVHD_RANGES: usize = 128;
+const MAX_HOPS: usize = 4;
+
+/// Requester ids `first..=last`, `bus << 8 | device << 3 | function`.
+pub type RidRange = (u16, u16);
+
+/// The buses behind a bridge, secondary to subordinate, by its requester id. `None`: no bridge there, or one that leads nowhere.
+pub type Bridges<'a> = &'a dyn Fn(u16) -> Option<(u8, u8)>;
+
+/// What a DRHD on segment 0 names as its own: one requester, or a bridge and all behind it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct DevScope {
+    /// Index into [`Dmar::units`].
+    unit: u8,
+    subtree: bool,
+    bus: u8,
+    hops: u8,
+    /// (device, function) from `bus` down.
+    path: [(u8, u8); MAX_HOPS],
+}
+
+impl DevScope {
+    /// Hands `sink` the requester ids it covers: none when a bridge on the path is not there, since nothing is behind it.
+    fn ids(&self, bridges: Bridges<'_>, sink: &mut dyn FnMut(RidRange)) {
+        let mut bus = self.bus;
+        let mut rid = 0;
+        for (i, &(device, function)) in self.path[..self.hops as usize].iter().enumerate() {
+            if i != 0 {
+                let Some((secondary, _)) = bridges(rid) else { return };
+                bus = secondary;
+            }
+            rid = (bus as u16) << 8 | (device as u16 & 0x1F) << 3 | function as u16 & 7;
+        }
+        sink((rid, rid));
+        if let Some((secondary, subordinate)) = bridges(rid).filter(|_| self.subtree) {
+            sink(((secondary as u16) << 8, (subordinate as u16) << 8 | 0xFF));
+        }
+    }
+}
+
 /// Intel VT-d DMA remapping table.
 #[derive(Clone, Copy, Debug)]
 pub struct Dmar {
@@ -568,6 +787,10 @@ pub struct Dmar {
     /// Segment 0 IOAPIC scopes with a one-hop path (a requester id read straight from the table).
     pub ioapics: [IoapicScope; MAX_IOAPICS],
     pub n_ioapics: usize,
+    scopes: [DevScope; MAX_SCOPES],
+    n_scopes: usize,
+    /// DRHDs or scopes on segment 0 that did not fit or do not read: which unit a requester is behind is then not known.
+    pub unread: usize,
     /// IOAPIC scopes behind a bridge: the bus needs the bridge's secondary bus register, which is not read here.
     pub ioapic_deep: usize,
     /// Entries that did not fit in `units`, `rmrr` or `ioapics`.
@@ -585,6 +808,9 @@ impl Dmar {
         n_rmrr: 0,
         ioapics: [IoapicScope { id: 0, rid: 0 }; MAX_IOAPICS],
         n_ioapics: 0,
+        scopes: [DevScope { unit: 0, subtree: false, bus: 0, hops: 0, path: [(0, 0); MAX_HOPS] }; MAX_SCOPES],
+        n_scopes: 0,
+        unread: 0,
         ioapic_deep: 0,
         skipped: 0,
         malformed: 0,
@@ -607,6 +833,18 @@ impl Dmar {
         let on0 = || self.units().iter().filter(|u| u.segment == 0 && u.base != 0);
         on0().find(|u| u.include_all).or_else(|| on0().next()).map(|u| u.base)
     }
+    /// What is behind the unit at `base`: `sink` gets the ranges it has with `true` and those of other units with `false`. The
+    /// answer is whether a requester no range names is behind it too, `None` when the table was not read whole.
+    pub fn coverage(&self, base: u64, bridges: Bridges<'_>, sink: &mut dyn FnMut(bool, RidRange)) -> Option<bool> {
+        if self.unread != 0 {
+            return None;
+        }
+        for s in &self.scopes[..self.n_scopes] {
+            let own = self.units[s.unit as usize].base == base;
+            s.ids(bridges, &mut |r| sink(own, r));
+        }
+        Some(self.units().iter().any(|u| u.segment == 0 && u.base == base && u.include_all))
+    }
 }
 
 pub fn parse_dmar(t: &[u8], out: &mut Dmar) {
@@ -623,6 +861,7 @@ pub fn parse_dmar(t: &[u8], out: &mut Dmar) {
         let len = le16(t, o + 2) as usize;
         if len < 4 || o + len > t.len() {
             out.malformed += 1;
+            out.unread += 1;
             break;
         }
         let e = &t[o..o + len];
@@ -631,6 +870,7 @@ pub fn parse_dmar(t: &[u8], out: &mut Dmar) {
             (0, 16..) => {
                 parse_ioapic_scopes(e, out);
                 if out.n_units < MAX_IOMMUS {
+                    parse_scopes(e, out);
                     out.units[out.n_units] = Drhd {
                         segment: le16(e, 6),
                         base: le64(e, 8),
@@ -640,6 +880,7 @@ pub fn parse_dmar(t: &[u8], out: &mut Dmar) {
                     out.n_units += 1;
                 } else {
                     out.skipped += 1;
+                    out.unread += 1;
                 }
             }
             // RMRR: segment at 6, base at 8, inclusive limit at 16.
@@ -656,9 +897,42 @@ pub fn parse_dmar(t: &[u8], out: &mut Dmar) {
                     out.skipped += 1;
                 }
             }
-            (0 | 1, _) => out.malformed += 1,
+            (0, _) => {
+                out.malformed += 1;
+                out.unread += 1;
+            }
+            (1, _) => out.malformed += 1,
             // ATSR, RHSA, ANDD, SATC, and SIDP are left unread.
             _ => {}
+        }
+        o += len;
+    }
+}
+
+/// Every device scope of one DRHD entry `e` on segment 0, the next in `units`.
+fn parse_scopes(e: &[u8], out: &mut Dmar) {
+    if le16(e, 6) != 0 {
+        return;
+    }
+    let mut o = 16;
+    while o < e.len() {
+        let len = e.get(o + 1).map_or(0, |&l| l as usize);
+        if len < 8 || o + len > e.len() {
+            out.unread += 1;
+            return;
+        }
+        let path = &e[o + 6..o + len];
+        // 1 a requester, 2 a bridge and what is behind it, 3 an IOAPIC, 4 an HPET, 5 a device the namespace names.
+        let room = out.n_scopes < MAX_SCOPES && path.len() % 2 == 0 && path.len() <= 2 * MAX_HOPS && matches!(e[o], 1..=5);
+        if room {
+            let s = &mut out.scopes[out.n_scopes];
+            *s = DevScope { unit: out.n_units as u8, subtree: e[o] == 2, bus: e[o + 5], hops: (path.len() / 2) as u8, ..DevScope::default() };
+            for (hop, p) in s.path.iter_mut().zip(path.chunks_exact(2)) {
+                *hop = (p[0], p[1]);
+            }
+            out.n_scopes += 1;
+        } else {
+            out.unread += 1;
         }
         o += len;
     }
@@ -708,6 +982,14 @@ pub struct Ivhd {
     pub efr: u64,
 }
 
+/// Requesters an IVHD names. `aliased`: their requests carry another id, so the unit's entry of their own does not hold them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+struct IvhdRange {
+    unit: u8,
+    aliased: bool,
+    ids: RidRange,
+}
+
 /// AMD-Vi I/O virtualization reporting structure.
 #[derive(Clone, Copy, Debug)]
 pub struct Ivrs {
@@ -718,6 +1000,10 @@ pub struct Ivrs {
     /// RAM that devices use with a unity mapping.
     pub ivmd: [DmaRegion; MAX_IOMMU_REGIONS],
     pub n_ivmd: usize,
+    ranges: [IvhdRange; MAX_IVHD_RANGES],
+    n_ranges: usize,
+    /// As [`Dmar::unread`].
+    pub unread: usize,
     pub skipped: usize,
     pub malformed: usize,
 }
@@ -729,6 +1015,9 @@ impl Ivrs {
         n_units: 0,
         ivmd: [DmaRegion { segment: 0, base: 0, len: 0 }; MAX_IOMMU_REGIONS],
         n_ivmd: 0,
+        ranges: [IvhdRange { unit: 0, aliased: false, ids: (0, 0) }; MAX_IVHD_RANGES],
+        n_ranges: 0,
+        unread: 0,
         skipped: 0,
         malformed: 0,
     };
@@ -738,9 +1027,86 @@ impl Ivrs {
     pub fn ivmd(&self) -> &[DmaRegion] {
         &self.ivmd[..self.n_ivmd]
     }
-    /// MMIO base of the first unit on PCI segment 0.
-    pub fn segment0_unit(&self) -> Option<u64> {
-        self.units().iter().find(|u| u.segment == 0 && u.base != 0).map(|u| u.base)
+    /// MMIO base and requester id of the first unit on PCI segment 0.
+    pub fn segment0_unit(&self) -> Option<(u64, u16)> {
+        self.units().iter().find(|u| u.segment == 0 && u.base != 0).map(|u| (u.base, u.device_id))
+    }
+    /// As [`Dmar::coverage`]. A requester no range names is behind no unit.
+    pub fn coverage(&self, base: u64, sink: &mut dyn FnMut(bool, RidRange)) -> Option<bool> {
+        if self.unread != 0 {
+            return None;
+        }
+        for r in &self.ranges[..self.n_ranges] {
+            let u = &self.units[r.unit as usize];
+            if u.segment == 0 {
+                sink(u.base == base && !r.aliased, r.ids);
+            }
+        }
+        Some(false)
+    }
+}
+
+/// The blocks of an IVRS, up to the first whose length does not read.
+fn ivrs_blocks(t: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut rest = t.get(SDT_HEADER_LEN + 12..).unwrap_or(&[]);
+    core::iter::from_fn(move || {
+        let len = le16(rest.get(..4)?, 2) as usize;
+        let e = rest.get(..len).filter(|_| len >= 4)?;
+        rest = &rest[len..];
+        Some(e)
+    })
+}
+
+/// The device entries of an IVHD, the next in `units`.
+fn parse_ivhd_devices(mut d: &[u8], out: &mut Ivrs) {
+    // (first id, aliased) of a range whose end is still to come.
+    let mut open: Option<(u16, bool)> = None;
+    while let Some(&kind) = d.first() {
+        let len = match kind {
+            0..0x80 => 4usize << (kind >> 6),
+            // A device the namespace names: its UID is as long as the byte before it says.
+            0xF0 => d.get(21).map_or(0, |&uid| 22 + uid as usize),
+            _ => 0,
+        };
+        let Some(e) = d.get(..len).filter(|_| len != 0) else {
+            out.unread += 1;
+            return;
+        };
+        d = &d[len..];
+        let id = le16(e, 1);
+        let alias = || le16(e, 5) != id;
+        let found = match (kind, open) {
+            (0, _) => None,
+            (1, None) => Some((false, (0, u16::MAX))),
+            (2 | 0x46 | 0xF0, None) => Some((false, (id, id))),
+            (0x42, None) => Some((alias(), (id, id))),
+            // An IOAPIC or an HPET, under the id its requests carry.
+            (0x48, None) => Some((false, (le16(e, 5), le16(e, 5)))),
+            (3 | 0x43 | 0x47, None) => {
+                open = Some((id, kind == 0x43));
+                None
+            }
+            (4, Some((first, aliased))) if first <= id => {
+                open = None;
+                Some((aliased, (first, id)))
+            }
+            _ => {
+                out.unread += 1;
+                return;
+            }
+        };
+        if let Some((aliased, ids)) = found {
+            match out.ranges.get_mut(out.n_ranges) {
+                Some(slot) => {
+                    *slot = IvhdRange { unit: out.n_units as u8, aliased, ids };
+                    out.n_ranges += 1;
+                }
+                None => out.unread += 1,
+            }
+        }
+    }
+    if open.is_some() {
+        out.unread += 1;
     }
 }
 
@@ -751,12 +1117,15 @@ pub fn parse_ivrs(t: &[u8], out: &mut Ivrs) {
         return;
     }
     out.info = le32(t, 36);
+    // One unit may be listed once per IVHD type; the highest type says the most.
+    let best = ivrs_blocks(t).map(|e| e[0]).filter(|k| matches!(k, 0x10 | 0x11 | 0x40)).max();
     let mut o = SDT_HEADER_LEN + 12;
     while o + 4 <= t.len() {
         let kind = t[o];
         let len = le16(t, o + 2) as usize;
         if len < 4 || o + len > t.len() {
             out.malformed += 1;
+            out.unread += 1;
             break;
         }
         let e = &t[o..o + len];
@@ -764,6 +1133,9 @@ pub fn parse_ivrs(t: &[u8], out: &mut Ivrs) {
             // IVHD 0x10: device id at 4, base at 8, segment at 16. Types 0x11 and 0x40 also carry EFR at 24.
             (0x10, 24..) | (0x11 | 0x40, 40..) => {
                 if out.n_units < MAX_IOMMUS {
+                    if best == Some(kind) {
+                        parse_ivhd_devices(&e[if kind == 0x10 { 24 } else { 40 }..], out);
+                    }
                     out.units[out.n_units] = Ivhd {
                         kind,
                         flags: e[1],
@@ -775,6 +1147,7 @@ pub fn parse_ivrs(t: &[u8], out: &mut Ivrs) {
                     out.n_units += 1;
                 } else {
                     out.skipped += 1;
+                    out.unread += 1;
                 }
             }
             // IVMD 0x20 (all devices), 0x21 (selected), 0x22 (a range): start at 16, length at 24.
@@ -790,7 +1163,11 @@ pub fn parse_ivrs(t: &[u8], out: &mut Ivrs) {
                     out.skipped += 1;
                 }
             }
-            (0x10 | 0x11 | 0x40 | 0x20..=0x22, _) => out.malformed += 1,
+            (0x10 | 0x11 | 0x40, _) => {
+                out.malformed += 1;
+                out.unread += 1;
+            }
+            (0x20..=0x22, _) => out.malformed += 1,
             _ => {}
         }
         o += len;
@@ -988,6 +1365,22 @@ fn pptt_cpu(t: &[u8], off: u32, leaf: &PpttNode<'_>) -> PpttCpu {
     cpu
 }
 
+/// What a register block of the platform is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoreBlock {
+    Interrupts,
+    Iommu,
+    Timer,
+    PciConfig,
+}
+
+/// Where the local APIC answers when no table says (Intel SDM vol. 3, "Local APIC"), and the range it and the interrupt
+/// messages take.
+const LAPIC_DEFAULT: u64 = 0xfee0_0000;
+const LAPIC_WINDOW: u64 = 1 << 20;
+/// A unit with performance counters takes 512 KiB, one without them the first 16.
+const IVHD_WINDOW: u64 = 512 << 10;
+
 #[derive(Clone, Copy, Debug)]
 pub struct AcpiInfo {
     pub rsdp: u64,
@@ -1002,6 +1395,9 @@ pub struct AcpiInfo {
     pub ivrs: Option<Ivrs>,
     /// Processor topology, when the firmware published a PPTT.
     pub pptt: Option<Pptt>,
+    /// Memory placement, when the firmware published a SRAT it could be read whole from; the distances come with a SLIT.
+    pub srat: Option<Srat>,
+    pub slit: Option<Slit>,
     pub mcfg: [McfgEntry; MAX_MCFG],
     pub n_mcfg: usize,
     /// Signature, physical address, and length of each table, root included, so those pages can be reserved.
@@ -1022,6 +1418,8 @@ impl AcpiInfo {
         dmar: None,
         ivrs: None,
         pptt: None,
+        srat: None,
+        slit: None,
         mcfg: [McfgEntry { base: 0, segment: 0, bus_start: 0, bus_end: 0 }; MAX_MCFG],
         n_mcfg: 0,
         tables: [([0; 4], 0, 0); MAX_TABLES],
@@ -1044,6 +1442,31 @@ impl AcpiInfo {
         if let Some(i) = &self.ivrs {
             i.ivmd().iter().for_each(|r| f(r.base, r.len));
         }
+    }
+
+    /// Every register block of the platform itself the tables name, `(what, base, len)`. `false`: they name more than was kept, or
+    /// a table could not be read, so some block is missing. A PC has no device tree to say it.
+    pub fn for_each_core_block(&self, mut f: impl FnMut(CoreBlock, u64, u64)) -> bool {
+        let mut whole = self.bad_tables == 0;
+        let lapic = self.madt.as_ref().map_or(0, |m| m.lapic_addr);
+        f(CoreBlock::Interrupts, if lapic == 0 { LAPIC_DEFAULT } else { lapic }, LAPIC_WINDOW);
+        if let Some(m) = &self.madt {
+            m.ioapics().iter().for_each(|i| f(CoreBlock::Interrupts, i.addr, 0x1000));
+            whole &= m.malformed == 0 && m.n_ioapics < MAX_IOAPICS;
+        }
+        if let Some(d) = &self.dmar {
+            d.units().iter().for_each(|u| f(CoreBlock::Iommu, u.base, u.size));
+            whole &= d.malformed == 0 && d.n_units < MAX_IOMMUS;
+        }
+        if let Some(i) = &self.ivrs {
+            i.units().iter().for_each(|u| f(CoreBlock::Iommu, u.base, IVHD_WINDOW));
+            whole &= i.malformed == 0 && i.n_units < MAX_IOMMUS;
+        }
+        if let Some(h) = &self.hpet {
+            f(CoreBlock::Timer, h.addr, 0x1000);
+        }
+        self.mcfg().iter().for_each(|m| f(CoreBlock::PciConfig, m.base + ((m.bus_start as u64) << 20), m.size()));
+        whole && self.n_mcfg < MAX_MCFG
     }
 
     pub fn iommu(&self) -> Option<(&'static str, usize)> {
@@ -1177,6 +1600,18 @@ pub fn parse<M: PhysMem>(mem: &M, rsdp_pa: u64, out: &mut AcpiInfo) -> Result<()
             b"IVRS" => parse_ivrs(t, out.ivrs.insert(Ivrs::EMPTY)),
             // Same reason as the MADT: fill `Pptt` in place. It is about 5 KiB.
             b"PPTT" => parse_pptt(t, out.pptt.insert(Pptt::EMPTY)),
+            b"SRAT" => {
+                if !parse_srat(t, out.srat.insert(Srat::EMPTY)) {
+                    out.srat = None;
+                    out.bad_tables += 1;
+                }
+            }
+            b"SLIT" => {
+                if !parse_slit(t, out.slit.insert(Slit::EMPTY)) {
+                    out.slit = None;
+                    out.bad_tables += 1;
+                }
+            }
             _ => {}
         }
     }

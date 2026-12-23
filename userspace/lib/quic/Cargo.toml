@@ -34,6 +34,7 @@ bytes = "1"
 # Canaries of the host suite (tests/host/quic-tests), the azos_tls ones. Never in a shipped build.
 canary-rsa-keys = ["azos_tls/canary-rsa-keys"]
 canary-nist = ["azos_tls/canary-nist"]
+canary-pq-groups = ["azos_tls/canary-pq-groups"]
 # Canary of the same suite: every CRYPTO read claims the Initial space, so a fragment left across a space change is accepted;
 # the test that refuses it must fail. Never in a shipped build.
 canary-flat-space = []

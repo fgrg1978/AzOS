@@ -13,13 +13,14 @@
 //
 // Included inside `mod handlers { .. }` like `link_key_guards.rs`.
 
-use super::harness::serial;
+use super::harness::{serial, table_handle, UserHandle};
 use azos_abi::cap::CapPerms;
 use azos_crypto::keystore as ks;
 use azos_decision::{Rule, Verdict};
 use azos_devif::keys::{self as wire, op, KeyBuf, Policy, SIGNER_OPS};
 use azos_devif::{key, outcome, Cap as WireCap, KeysCall, KeysClient, Out};
 use azos_idl::{IdlError, MsgDesc, Transport};
+use azos_topology::accounts::Accounts;
 use azos_ipc::memobj::{memobj_create_cap, memobj_with_span_ref, MemPerms, MemSpec};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -97,10 +98,29 @@ fn volatile(purpose: u8) -> Policy {
     Policy { purpose, envelope: wire::envelope::OWNER, backend: wire::backend::VOLATILE, ..Policy::default() }
 }
 
+/// The secret of account `id` in the record of these tests.
+fn account_secret(id: u32) -> [u8; 32] {
+    [id as u8 | 0x40; 32]
+}
+
+/// The accounts the test device holds: the users the rows name, and the owners the keys tests act as.
+fn accounts() -> Accounts {
+    let mut held = Accounts::new();
+    for (id, who) in [(1, &b"alice"[..]), (2, b"bob"), (3, b"carol"), (7, b"gina"), (8, b"hugo")] {
+        let settled = held.settle(&[account(id, who, &[[id as u8; 32]])], |s| {
+            *s = account_secret(id);
+            true
+        });
+        assert!(settled.changed);
+    }
+    held
+}
+
 fn reset() {
     // A test that failed while the system was contained must not leave it so.
     azos_caps::cap::degraded_set(false);
     crate::keys::__keys_clear_for_tests();
+    crate::keys::install_accounts(accounts());
     crate::link_key::set_link_key_read_hook(seed_hook);
     crate::entropy::set_entropy_hooks(pool_fill, pool_recorder, |_, _| ());
 }
@@ -132,7 +152,7 @@ const REFUSE: u8 = Verdict::Refuse as u8;
 /// task and ends its Domains.
 struct Holder {
     tid: u32,
-    ep: u32,
+    ep: azos_abi::cap::HandleWord,
     doms: Vec<azos_sched::domain::Key>,
 }
 
@@ -147,7 +167,7 @@ impl Holder {
         azos_caps::cap_store::reset(tid);
         azos_sched::set_current_task_tid(tid);
         let cap = azos_ipc::endpoint::kernel_endpoint_cap_ops(tid, perms, key::KEYS, 0, ops).expect("grant");
-        Holder { tid, ep: cap.raw().0, doms: vec![dom] }
+        Holder { tid, ep: cap.raw().to_word(), doms: vec![dom] }
     }
 
     /// Move the task into a fresh Domain; the one it leaves stays alive until the drop.
@@ -167,23 +187,23 @@ impl Holder {
 
     /// A one-page read-write memory object of this task's, for `sign`: its
     /// capability handle.
-    fn buffer(&self) -> u32 {
-        memobj_create_cap(self.tid, 1, &MemSpec::anon(MemPerms::ReadWrite)).expect("a buffer").raw().0
+    fn buffer(&self) -> azos_abi::cap::HandleWord {
+        memobj_create_cap(self.tid, 1, &MemSpec::anon(MemPerms::ReadWrite)).expect("a buffer").raw().user_word(self.tid) as usize
     }
 
     /// A contiguous read-write object of `pages` pages, which the kernel touches as one piece.
-    fn big_buffer(&self, pages: usize) -> u32 {
-        memobj_create_cap(self.tid, pages, &MemSpec::contig(MemPerms::ReadWrite, false)).expect("a buffer").raw().0
+    fn big_buffer(&self, pages: usize) -> azos_abi::cap::HandleWord {
+        memobj_create_cap(self.tid, pages, &MemSpec::contig(MemPerms::ReadWrite, false)).expect("a buffer").raw().user_word(self.tid) as usize
     }
 
-    fn region(&self, cap: u32) -> u32 {
-        azos_caps::cap_store::read_table(self.tid, |t| t.peek_raw(azos_abi::cap::CapHandle(cap)))
+    fn region(&self, cap: azos_abi::cap::HandleWord) -> u32 {
+        azos_caps::cap_store::read_table(self.tid, |t| t.peek_raw(table_handle(self.tid, cap as u64)))
             .flatten()
             .expect("the buffer is in the table")
             .2
     }
 
-    fn put(&self, cap: u32, bytes: &[u8]) {
+    fn put(&self, cap: azos_abi::cap::HandleWord, bytes: &[u8]) {
         let r = self.region(cap);
         let ok = memobj_with_span_ref(r, bytes.len(), |base| {
             // SAFETY: `base` addresses `bytes.len()` bytes of the object, held under the table's lock.
@@ -192,7 +212,7 @@ impl Holder {
         assert_eq!(ok.unwrap(), Some(()), "the buffer cannot be written from the kernel's side");
     }
 
-    fn get(&self, cap: u32, len: usize) -> Vec<u8> {
+    fn get(&self, cap: azos_abi::cap::HandleWord, len: usize) -> Vec<u8> {
         let r = self.region(cap);
         let mut out = vec![0u8; len];
         let ok = memobj_with_span_ref(r, len, |base| {
@@ -279,7 +299,8 @@ fn a_signer_opens_its_host_key_reads_the_public_part_and_signs() {
         max_uses: 0,
         ttl_s: 0,
     };
-    let secret = ks::derive_persistent(&boot_root(), &who, &p, &name_bytes(b"sshd.host")).unwrap();
+    let mut secret = ks::derive_persistent(&boot_root(), &who, &p, &name_bytes(b"sshd.host")).unwrap();
+    ks::bind_account(&mut secret, &account_secret(7));
     let pk = ks::public_key(&secret);
     assert_eq!(h.public(k.value), Out::ok(words(&pk)));
 
@@ -473,6 +494,25 @@ fn a_backend_without_a_root_is_not_ready() {
     tidy();
 }
 
+/// **An unseeded pool refuses a key and the refusal is counted.** Seeded, the same request
+/// makes the key and counts nothing more.
+///
+/// **Canary.** `unseeded-keygen-allowed-canary`: the draw runs on the unseeded pool.
+#[test]
+fn unseeded_key_is_counted() {
+    let _g = serial();
+    crate::entropy::__entropy_clear_for_tests();
+    reset();
+    crate::entropy::set_entropy_hooks(unseeded_pool, pool_recorder, |_, _| ());
+    let h = Holder::rw(7, IMAGE_X, 44);
+    assert_eq!(h.client().generate([0; 2], volatile(wire::purpose::SIGN)).unwrap(), Out::err(outcome::NOT_READY));
+    assert_eq!(crate::entropy::entropy_refusals(), 1);
+    crate::entropy::set_entropy_hooks(pool_fill, pool_recorder, |_, _| ());
+    assert!(h.client().generate([0; 2], volatile(wire::purpose::SIGN)).unwrap().is_ok());
+    assert_eq!(crate::entropy::entropy_refusals(), 1);
+    tidy();
+}
+
 /// **An installed root is a backend, and it is its own.** The TPM's secret makes
 /// `TpmNv` keys, the volume's makes `Volume` keys, and the same name under each
 /// (and under `Boot`) is three keys.
@@ -503,8 +543,14 @@ struct MemFiles {
     writable: bool,
 }
 
+/// The files are kept by their name beneath `/`.
+fn beneath_slash(path: &[u8]) -> &[u8] {
+    path.strip_prefix(b"/").unwrap_or(path)
+}
+
 impl crate::file_ops::FileOps for MemFiles {
-    fn open_at(&self, _root: &[u8], rel: &[u8], flags: azos_abi::fs::OpenFlags) -> i64 {
+    fn open_at(&self, _root: &[u8], path: &[u8], flags: azos_abi::fs::OpenFlags) -> i64 {
+        let rel = beneath_slash(path);
         if !self.writable {
             return -1;
         }
@@ -516,19 +562,17 @@ impl crate::file_ops::FileOps for MemFiles {
         (f.len() - 1) as i64
     }
     fn close(&self, _fd: i32) -> i64 { 0 }
-    fn read(&self, _fd: i32, _dst: &mut [u8]) -> i64 { -1 }
-    fn write(&self, fd: i32, src: &[u8]) -> i64 {
+    fn read(&self, _fd: i32, _: azos_abi::fs::Place, _dst: &mut [u8]) -> i64 { -1 }
+    fn write(&self, fd: i32, _: azos_abi::fs::Place, src: &[u8]) -> i64 {
         self.files.lock().unwrap()[fd as usize].1.extend_from_slice(src);
         src.len() as i64
     }
-    fn lseek(&self, _fd: i32, _offset: i64, _whence: i32) -> i64 { -1 }
     fn dup(&self, _fd: i32) -> i64 { -1 }
     fn mkdir(&self, _: &[u8], _path: &[u8]) -> i64 { -1 }
     fn unlink(&self, _: &[u8], _path: &[u8]) -> i64 { -1 }
-    fn readdir(&self, _path: &[u8], _index: u32) -> Option<([u8; azos_abi::syscall_nr::READDIR_NAME_BYTES], u32, bool)> { None }
     fn release_all(&self, _tid: u32) -> usize { 0 }
     fn stat(&self, path: &[u8]) -> Result<azos_abi::fs::Stat, i64> {
-        let rel = crate::file_ops::rel_to_root(path);
+        let rel = beneath_slash(path);
         if self.files.lock().unwrap().iter().any(|(p, _)| p == rel) {
             Ok(azos_abi::fs::Stat::from_bytes(&[0; azos_abi::syscall_nr::STAT_BYTES]))
         } else {
@@ -536,7 +580,7 @@ impl crate::file_ops::FileOps for MemFiles {
         }
     }
     fn read_whole(&self, path: &[u8], dst: &mut [u8]) -> usize {
-        let rel = crate::file_ops::rel_to_root(path);
+        let rel = beneath_slash(path);
         let f = self.files.lock().unwrap();
         match f.iter().find(|(p, _)| p == rel) {
             Some((_, data)) if data.len() <= dst.len() => {
@@ -574,6 +618,7 @@ fn the_volume_root_is_read_or_created_and_a_bad_file_is_no_root() {
     let first = h.client().generate(name(b"k"), Policy { backend: wire::backend::VOLUME, ..host_policy() }).unwrap();
     let pk1 = h.public(first.value).value;
     crate::keys::__keys_clear_for_tests();
+    crate::keys::install_accounts(accounts());
     assert_eq!(crate::keys::install_volume_root_at(path), crate::keys::VolumeRoot::Read);
     let again = h.client().generate(name(b"k"), Policy { backend: wire::backend::VOLUME, ..host_policy() }).unwrap();
     assert_eq!(h.public(again.value).value, pk1);
@@ -757,7 +802,7 @@ fn a_bad_buffer_or_length_is_refused_before_the_key_is_used() {
     let buf = h.buffer();
     h.put(buf, &[1; 32]);
     let mut c = h.client();
-    let mut call = |cap: u32, len: u32| c.sign(k, WireCap::<KeyBuf>::from_raw(cap), len).unwrap();
+    let mut call = |cap: azos_abi::cap::HandleWord, len: u32| c.sign(k, WireCap::<KeyBuf>::from_raw(cap), len).unwrap();
     assert_eq!(call(buf, 0), Out::err(outcome::BAD_ARGUMENT));
     assert_eq!(call(buf, 257), Out::err(outcome::BAD_ARGUMENT));
     assert_eq!(call(0x7777, 32), Out::err(outcome::BAD_ARGUMENT), "no such handle");
@@ -882,31 +927,36 @@ fn cred_words(c: &[u8; 32]) -> [u64; 4] {
 }
 
 /// The verifier an administrator would list for `who`: the root of `SEED`, the
-/// account's place in the table (`owner`), the credential.
+/// account's id (`owner`), the credential.
 fn verifier(owner: u32, who: &[u8], cred: &[u8; 32]) -> [u8; 32] {
     ks::login_public(&boot_root(), owner, &name_bytes(who), cred).unwrap()
 }
 
-fn account<'a>(who: &'a [u8], keys: &[[u8; 32]]) -> azos_topology::types::LoginSpec<'a> {
+fn account<'a>(id: u32, who: &'a [u8], keys: &[[u8; 32]]) -> azos_topology::types::LoginSpec<'a> {
     let mut a = azos_topology::types::LoginSpec::empty();
+    a.id = id;
     a.name = azos_topology::MaybeStr::from_bytes(who);
     a.keys[..keys.len()].copy_from_slice(keys);
     a.keys_len = keys.len() as u8;
     a
 }
 
-/// The table of the tests: alice (root 1) and bob (root 2), each with one
+/// The table of the tests: alice (id 1) and bob (id 2), each with one
 /// verifier; alice's second key is an ssh key, which no credential matches.
 fn table() -> [azos_topology::types::LoginSpec<'static>; 2] {
     [
-        account(b"alice", &[login_proof::ssh_key(b"alice"), verifier(1, b"alice", &credential(0xA1))]),
-        account(b"bob", &[login_proof::ssh_key(b"bob"), verifier(2, b"bob", &credential(0xB2))]),
+        account(1, b"alice", &[login_proof::ssh_key(b"alice"), verifier(1, b"alice", &credential(0xA1))]),
+        account(2, b"bob", &[login_proof::ssh_key(b"bob"), verifier(2, b"bob", &credential(0xB2))]),
     ]
 }
 
 mod login_proof {
     use super::*;
     include!("login_proof_guards.rs");
+}
+
+mod first_user {
+    include!("first_user_guards.rs");
 }
 
 /// What a sound server does for an admitted key login: show the signature, then report.
@@ -926,9 +976,9 @@ fn at_second(s: u64) {
 
 /// **The right credential admits the user, issues the user's root, and arms a
 /// grant that is spent once; a wrong one is a durable refusal.** The root is the
-/// row's place plus one, so bob is 2 whichever order the logins come in.
+/// row's `id`, so bob is 2 whichever order the logins come in.
 ///
-/// **Canary.** Return the root of the first row for every user: bob reads 1. Do
+/// **Canary.** Return the id of the first row for every user: bob reads 1. Do
 /// not write the record on a refusal: the last assertion is red. Leave the
 /// grant armed after `take_login_grant`: the second take is `Some`.
 #[test]
@@ -966,11 +1016,11 @@ fn a_credential_is_the_users_own() {
     reset();
     let h = Holder::new(0, IMAGE_X, 44, CapPerms::EXEC, 0);
     // Listed for owner 1 and name alice, offered for bob (owner 2).
-    let rows = [account(b"alice", &[verifier(1, b"alice", &credential(0xA1))]), account(b"bob", &[verifier(1, b"alice", &credential(0xA1))])];
+    let rows = [account(1, b"alice", &[verifier(1, b"alice", &credential(0xA1))]), account(2, b"bob", &[verifier(1, b"alice", &credential(0xA1))])];
     assert_eq!(login(&rows, h.tid, b"alice", &credential(0xA1)), Out::ok(1));
     assert_eq!(login(&rows, h.tid, b"bob", &credential(0xA1)), Out::err(outcome::DENIED), "a verifier is for one owner and one name");
     // An ssh key is not a credential.
-    let ssh = [account(b"carol", &[[0x11; 32]])];
+    let ssh = [account(3, b"carol", &[[0x11; 32]])];
     assert_eq!(login(&ssh, h.tid, b"carol", &[0x11; 32]), Out::err(outcome::DENIED));
     // An unknown name: the same answer, the same record shape.
     let n = azos_decision::total();
@@ -979,6 +1029,95 @@ fn a_credential_is_the_users_own() {
     // No grant came out of any refusal.
     crate::keys::take_login_grant(h.tid);
     assert_eq!(crate::keys::take_login_grant(h.tid), None);
+    tidy();
+}
+
+/// **An account is its id, not its row: with alice's row gone, bob is still 2, over the console and over SSH.**
+///
+/// **Canary.** `login-owner-by-row-canary`: bob, now the first row, becomes owner 1 and opens alice's keys.
+#[test]
+fn removed_row_keeps_other_owners() {
+    let _g = serial();
+    reset();
+    at_second(100);
+    let rows = &table()[1..];
+    let h = Holder::new(0, IMAGE_X, 44, CapPerms::EXEC, 0);
+    assert_eq!(login(rows, h.tid, b"bob", &credential(0xB2)), Out::ok(2));
+    assert_eq!(crate::keys::take_login_grant(h.tid), Some(2));
+    assert_eq!(login(rows, h.tid, b"alice", &credential(0xA1)), Out::err(outcome::DENIED), "alice is gone");
+    drop(h);
+    let ssh = Holder::new(0, IMAGE_X, 44, CapPerms::READ.union(CapPerms::WRITE), wire::SSH_OPS);
+    assert_eq!(admit_by_key(rows, ssh.tid, b"bob", 1), Out::ok(()));
+    assert_eq!(crate::keys::grant_in(Some(rows), ssh.tid, &name(b"bob")), Out::ok(2));
+    drop(ssh);
+    at_second(0);
+    tidy();
+}
+
+/// **A new user under a known id is not that account: the row names nobody.**
+///
+/// **Canary.** Return true from `account_held`: mallory is owner 1, with alice's keys.
+#[test]
+fn known_id_wrong_name_refused() {
+    let _g = serial();
+    reset();
+    at_second(100);
+    let rows = [account(1, b"mallory", &[login_proof::ssh_key(b"mallory"), verifier(1, b"mallory", &credential(0xC3))])];
+    let h = Holder::new(0, IMAGE_X, 44, CapPerms::EXEC, 0);
+    assert_eq!(login(&rows, h.tid, b"mallory", &credential(0xC3)), Out::err(outcome::DENIED));
+    assert_eq!(crate::keys::take_login_grant(h.tid), None);
+    drop(h);
+    let ssh = Holder::new(0, IMAGE_X, 44, CapPerms::READ.union(CapPerms::WRITE), wire::SSH_OPS);
+    assert_eq!(admit_with_proof_refused(&rows, ssh.tid, b"mallory"), Out::err(outcome::DENIED));
+    drop(ssh);
+    at_second(0);
+    tidy();
+}
+
+fn admit_with_proof_refused(rows: &[azos_topology::types::LoginSpec<'_>], tid: u32, who: &[u8]) -> Out<()> {
+    assert_eq!(login_proof::prove(rows, tid, who, &login_proof::ssh_proof(who, who, 1)), Out::err(outcome::DENIED));
+    crate::keys::report_in(Some(rows), tid, azos_devif::keys::report_kind::KEY, true, 0, 0, &name(who))
+}
+
+/// **A user's named key needs the account's secret: with the entry erased, or with no record store, nobody makes it
+/// again, and an account that starts over gets another key. The system's own keys need none.**
+///
+/// **Canary.** `account-key-unbound-canary`: the board's root alone gives the key, erased or not.
+#[test]
+fn erased_account_key_is_gone() {
+    let _g = serial();
+    reset();
+    let public = |owner: u32| {
+        let h = Holder::rw(owner, IMAGE_X, 44);
+        let k = h.client().generate(name(b"mail"), host_policy()).unwrap();
+        if k.is_ok() { Ok(h.public(k.value).value) } else { Err(k.code) }
+    };
+    let (before, system) = (public(7).unwrap(), public(0).unwrap());
+    let forget = |held: Option<Accounts>| {
+        crate::keys::__keys_clear_for_tests();
+        if let Some(a) = held {
+            crate::keys::install_accounts(a);
+        }
+    };
+
+    forget(Some(accounts()));
+    assert_eq!(public(7), Ok(before), "the same at every boot");
+
+    let gina = azos_topology::ErasedLogin { name: azos_topology::MaybeStr::from_bytes(b"gina"), id: 7 };
+    let mut held = accounts();
+    assert_eq!(held.erase(&[gina]), 1);
+    forget(Some(held));
+    assert_eq!(public(7), Err(outcome::NOT_READY), "erased");
+    assert_eq!(public(0), Ok(system));
+
+    forget(None);
+    assert_eq!(public(7), Err(outcome::NOT_READY), "no record store");
+    assert_eq!(public(0), Ok(system));
+
+    let mut fresh = Accounts::new();
+    assert!(fresh.settle(&[account(7, b"gina", &[[7; 32]])], |s| { *s = [0x99; 32]; true }).changed);
+    forget(Some(fresh));
+    assert_ne!(public(7).unwrap(), before, "another secret, another key");
     tidy();
 }
 
@@ -1187,11 +1326,12 @@ fn the_ssh_servers_decisions_are_the_kernels_records() {
     // record carries; `azos_decision`'s own tests hold that the origin reaches
     // the sealed copy).
     let rows = table();
-    assert_eq!(crate::keys::name_row(Some(&rows), &name(b"bob")), Some(2), "bob's row");
-    assert_eq!(crate::keys::name_row(Some(&rows), &name(b"alice")), Some(1), "alice's row");
-    assert_eq!(crate::keys::name_row(Some(&rows), &name(b"mallory")), Some(0), "nobody's");
-    assert_eq!(crate::keys::name_row(Some(&rows), &name(b"")), Some(0), "no user, no row");
-    assert_eq!(crate::keys::name_row(None, &name(b"bob")), Some(0), "no topology, no row");
+    let of = |rows: crate::keys::LoginRows<'_>, who: &[u8]| crate::keys::name_account(rows, &name(who)).unwrap().map(|a| (a.at, a.id));
+    assert_eq!(of(Some(&rows), b"bob"), Some((1, 2)), "bob's row and account");
+    assert_eq!(of(Some(&rows), b"alice"), Some((0, 1)), "alice's");
+    assert_eq!(of(Some(&rows), b"mallory"), None, "nobody's");
+    assert_eq!(of(Some(&rows), b""), None, "no user, no row");
+    assert_eq!(of(None, b"bob"), None, "no topology, no row");
     assert_eq!(admit_by_key(&rows, ssh.tid, b"bob", 1), Out::ok(()));
     assert_eq!(crate::keys::report_in(Some(&rows), ssh.tid, REQUEST, false, 0, 3, &name(b"alice")), Out::ok(()));
     assert_eq!(login_records(mark).len(), 7);
@@ -1252,6 +1392,12 @@ fn a_key_login_arms_a_grant_for_its_own_user_once_per_command() {
     assert_eq!(grant(ssh.tid, b"alice"), Out::ok(1));
     ssh.move_to_fresh_domain();
     assert_eq!(grant(ssh.tid, b"alice"), Out::err(outcome::DENIED), "another Domain under the same TID");
+    // Nor is it the next program's, in the same Domain. Mutant `exec-keeps-login`.
+    assert_eq!(admit_by_key(&rows, ssh.tid, b"alice", 3), Out::ok(()));
+    assert_eq!(grant(ssh.tid, b"alice"), Out::ok(1));
+    crate::families::install_exec(ssh.tid, "PLAIN.ELF", &[9; 32]);
+    assert_eq!(crate::keys::take_login_grant(ssh.tid), None, "the armed grant went with the image");
+    assert_eq!(grant(ssh.tid, b"alice"), Out::err(outcome::DENIED), "and so did its session");
     drop(other);
     at_second(0);
     tidy();
@@ -1353,7 +1499,8 @@ fn a_vaulted_root_derives_the_key_the_bytes_would_and_the_kernel_holds_none() {
         max_uses: 0,
         ttl_s: 0,
     };
-    let secret = ks::derive_persistent(&root, &who, &p, &name_bytes(b"sshd.host")).unwrap();
+    let mut secret = ks::derive_persistent(&root, &who, &p, &name_bytes(b"sshd.host")).unwrap();
+    ks::bind_account(&mut secret, &account_secret(7));
     assert_eq!(got, words(&ks::public_key(&secret)));
     assert!(VAULT_ASKED.load(Ordering::SeqCst) >= 1, "the monitor derived it");
     tidy();
@@ -1380,7 +1527,8 @@ fn the_boot_root_is_vaulted_when_it_is_first_asked_for() {
         max_uses: 0,
         ttl_s: 0,
     };
-    let secret = ks::derive_persistent(&boot_root(), &who, &p, &name_bytes(b"sshd.host")).unwrap();
+    let mut secret = ks::derive_persistent(&boot_root(), &who, &p, &name_bytes(b"sshd.host")).unwrap();
+    ks::bind_account(&mut secret, &account_secret(7));
     assert_eq!(got, words(&ks::public_key(&secret)));
     tidy();
 }

@@ -17,3 +17,13 @@ azos_limits = { package = "azos_limits_core", path = "../limits/core" }
 [features]
 # Gate canary (tests/host/time-tests): a deadline is converted rounding down.
 deadline-floor-canary = []
+# Gate canaries (tests/host/drivers-tests `discipline`): a source the topology does not trust steps
+# past the window; the window restarts at every step; a step lands before the floor.
+clock-first-step-unbounded-canary = []
+clock-step-window-reset-canary = []
+clock-floor-skip-canary = []
+clock-delay-floor-skip-canary = []
+clock-pending-reset-canary = []
+
+[lints]
+workspace = true

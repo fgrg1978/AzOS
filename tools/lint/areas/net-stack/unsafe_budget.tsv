@@ -11,7 +11,7 @@
 # its reason in the commit message.
 # crate	blocks	fns	impls	attrs	forbid	share
 crates/net/ethercat	0	0	0	0	1	-
-crates/net/stack	17	0	2	0	0	50
+crates/net/stack	17	0	2	0	0	49
 crates/net/tftp	0	0	0	0	1	-
 userspace/lib/mcp	0	0	0	0	1	-
 userspace/lib/zenoh	0	0	0	0	1	-

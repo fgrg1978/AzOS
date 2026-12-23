@@ -3,10 +3,20 @@
 # topology: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
 userspace/services/compmgr/**	topology
 tests/host/compmgr-tests/**	topology
+userspace/services/pressd/**	topology
+tests/host/sched-wake-tests/src/relro_tests.rs	topology
+tests/host/sched-wake-tests/src/aslr_tests.rs	topology
+Documentation/contracts/pressure-service.md	topology
+Documentation/contracts/image-relro.md	topology
+Documentation/contracts/topology.md	topology
+Documentation/contracts/image-placement.md	topology
 crates/core/topology/**	topology
-kernel/src/boot/{topology,launch}.rs	topology
-kernel/src/tasks/loader.rs	topology
+kernel/src/boot/{topology,launch,safe_set,floors}.rs	topology
+kernel/src/tasks/{loader,pressure_observer}.rs	topology
 tools/lint/check_neverallow.py	topology
+tools/lint/topo_golden.{py,tsv}	topology
+tools/lint/test_images_gen.py	topology
+tools/lint/format_registry_lint.py	topology
 tests/host/topology-tests/**	topology
 tests/fuzz/{topology-fuzz,elf-fuzz}/**	topology
 crates/core/image/**	topology

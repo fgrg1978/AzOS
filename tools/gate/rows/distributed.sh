@@ -6,6 +6,9 @@ gate_rows_rpc_boot_epoch_from_entropy_canary() {
 # A seed that must differ from run to run (the RPC boot epoch, beep's stream
 # badge): the canary seeds it with a constant, as a task id would.
 host_job host_canary_row "rpc: boot epoch from entropy canary" rpc-tests badge-from-pid-canary a_reboot_draws_its_epoch_from_its_entropy
+# The caveat kinds have one table (azos_abi::cap::caveat): a kind declared again in the wire's module.
+host_job mutant_row "caveat: kind copied in rpc canary" caveat-kind-copy-rpc
+host_job mutant_row "rpc: service by header canary" rpc-service-by-header
 } # gate rows
 
 # gate-slot: opt_s_canary_row 170

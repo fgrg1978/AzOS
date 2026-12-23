@@ -25,7 +25,6 @@ signal-sender-per-slot-canary	host-shared	crates/core/sched/src/signal_state.rs:
 exec-sig-handover-canary	pending	
 foreign-regs-canary	pending	
 linux-abi-fork-canary	pending	adds rows to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)
-linux-console-eof-canary	pending	
 linux-sig-thread-canary	pending	
 linux-signal-canary	pending	adds rows to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)
 linux-sigpipe-canary	pending	adds rows to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)

@@ -9,17 +9,28 @@ use azos_devif::{outcome, Out};
 use azos_idl::{IdlError, Lent, MsgDesc, Result as IdlResult};
 use endpoint::{EndpointFs, Link, REGION_BYTES};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Mutex, Once};
+use std::sync::Mutex;
 
 const AT: &str = "/ep";
 /// Handles the server lends: `BASE + slot`.
-const BASE: u32 = 100;
+const BASE: usize = 100;
 
 fn big() -> Vec<u8> {
     (0..10_000u32).map(|i| (i * 13 % 251) as u8).collect()
 }
 
-const FILES: &[(&str, &[u8])] = &[("hello.txt", b"hello from ring 3\n"), ("dir/a.txt", b"a\n"), ("dir/link", b"outside\n")];
+const FILES: &[(&str, &[u8])] =
+    &[("hello.txt", b"hello from ring 3\n"), ("dir/a.txt", b"a\n"), ("dir/hello.txt", b"jailed\n")];
+/// Links with an absolute target: the target restarts at the floor, never above it.
+const LINKS: &[(&str, &str)] = &[("dir/link", "/hello.txt"), ("dir/home", "/")];
+
+/// `name` as the server resolves it for a caller rooted at its first `floor` components.
+fn resolve(name: &str, floor: u32) -> String {
+    let Some(&(_, target)) = LINKS.iter().find(|l| l.0 == name) else { return name.to_string() };
+    let root: Vec<&str> = name.split('/').take(floor as usize).collect();
+    let rest = target.trim_start_matches('/');
+    [root.join("/").as_str(), rest].iter().filter(|p| !p.is_empty()).copied().collect::<Vec<_>>().join("/")
+}
 
 fn file(name: &str) -> Option<Vec<u8>> {
     if name == "big.bin" {
@@ -30,7 +41,7 @@ fn file(name: &str) -> Option<Vec<u8>> {
 
 struct Server {
     region: Vec<u8>,
-    badge: u32,
+    badge: usize,
     open: Vec<Option<(Vec<u8>, u64)>>,
     calls: u32,
 }
@@ -46,19 +57,16 @@ impl Server {
 impl Dir for Server {
     fn openat(&mut self, name: Extent, _flags: u32, floor: u32) -> Out<Lent<OpenNode>> {
         FLOORS.lock().unwrap().push(floor);
-        if floor > 0 && self.name(name).ends_with("link") {
-            return Out::new(outcome::DENIED, Lent::none());
-        }
-        let Some(data) = file(&self.name(name)) else { return Out::new(NOT_FOUND, Lent::none()) };
+        let Some(data) = file(&resolve(&self.name(name), floor)) else { return Out::new(NOT_FOUND, Lent::none()) };
         self.open.push(Some((data, 0)));
-        Out::ok(Lent::dup(BASE + self.open.len() as u32 - 1, 2))
+        Out::ok(Lent::dup(BASE + self.open.len() - 1, 2))
     }
     fn statat(&mut self, name: Extent, floor: u32, out: Extent) -> Out<()> {
         FLOORS.lock().unwrap().push(floor);
-        let n = self.name(name);
-        if floor > 0 && n.ends_with("link") {
+        if DENY.load(Ordering::SeqCst) {
             return Out::err(outcome::DENIED);
         }
+        let n = resolve(&self.name(name), floor);
         use azos_abi::fs::{NodeKind, Stat};
         let (size, kind) = match file(&n) {
             Some(d) => (d.len() as u64, NodeKind::File),
@@ -71,12 +79,9 @@ impl Dir for Server {
         Out::ok(())
     }
     fn readdir(&mut self, name: Extent, floor: u32, index: u32, out: Extent) -> Out<Entry> {
-        if floor > 0 && self.name(name).ends_with("link") {
-            return Out::err(outcome::DENIED);
-        }
-        let list: &[(&str, bool, u32)] = match self.name(name).as_str() {
+        let list: &[(&str, bool, u32)] = match resolve(&self.name(name), floor).as_str() {
             "" => &[("hello.txt", false, 18), ("big.bin", false, 10_000), ("dir", true, 0)],
-            "dir" | "dir/link" => &[("a.txt", false, 2)],
+            "dir" => &[("a.txt", false, 2), ("hello.txt", false, 7)],
             _ => return Out::err(NOT_FOUND),
         };
         let Some(&(n, is_dir, size)) = list.get(index as usize) else { return Out::ok(Entry::default()) };
@@ -88,12 +93,11 @@ impl Dir for Server {
         let r = &mut self.region[out.off as usize..out.off as usize + READDIR_NAME_BYTES];
         r.fill(0);
         r[..n.len()].copy_from_slice(n);
-        Out::ok(Entry { present: true, size, is_dir, cut: false })
+        Out::ok(Entry { present: true, size: u64::from(size), is_dir, cut: false })
     }
     fn statfs(&mut self, name: Extent, floor: u32, _out: Extent) -> Out<()> {
-        match self.name(name).as_str() {
-            n if floor > 0 && n.ends_with("link") => Out::err(outcome::DENIED),
-            "" | "dir/link" => Out::ok(()),
+        match resolve(&self.name(name), floor).as_str() {
+            "" => Out::ok(()),
             _ => Out::err(outcome::UNSUPPORTED),
         }
     }
@@ -157,6 +161,7 @@ static READS: AtomicU32 = AtomicU32::new(0);
 static LIE_FROM: AtomicU32 = AtomicU32::new(u32::MAX);
 static BAD_NAME: Mutex<Option<Vec<u8>>> = Mutex::new(None);
 static EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static DENY: AtomicBool = AtomicBool::new(false);
 static CHANGES: AtomicU32 = AtomicU32::new(0);
 static CLOSED: AtomicU32 = AtomicU32::new(0);
 /// An open whose file the mount already holds open reaches the server as a stat only.
@@ -165,7 +170,7 @@ static FLOORS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 struct TestLink(Mutex<Server>);
 
 impl Link for TestLink {
-    fn call(&self, node: Option<u32>, msg: &mut MsgDesc) -> IdlResult {
+    fn call(&self, node: Option<azos_abi::cap::HandleWord>, msg: &mut MsgDesc) -> IdlResult {
         let mut s = self.0.lock().unwrap();
         s.calls += 1;
         s.badge = node.unwrap_or(0);
@@ -181,7 +186,7 @@ impl Link for TestLink {
         }
         Ok(())
     }
-    fn close(&self, _node: u32) {
+    fn close(&self, _node: azos_abi::cap::HandleWord) {
         CLOSED.fetch_add(1, Ordering::SeqCst);
     }
     fn put(&self, off: usize, bytes: &[u8]) -> bool {
@@ -218,12 +223,13 @@ fn link() -> &'static TestLink {
 
 fn mounted() {
     super::vfs_root_once();
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
+    static FS: std::sync::OnceLock<&'static EndpointFs> = std::sync::OnceLock::new();
+    let fs = *FS.get_or_init(|| {
         let fs: &'static EndpointFs = Box::leak(Box::new(EndpointFs::new(vfs::FS_TYPE_EXT4)));
         fs.attach(link());
-        vfs::vfs_mount_fs(AT.as_bytes(), fs).expect("the mount table has room");
+        fs
     });
+    super::mounted_anew(AT.as_bytes(), fs);
 }
 
 fn read_path(path: &str, chunk: usize) -> Option<Vec<u8>> {
@@ -392,31 +398,51 @@ fn an_open_beneath_a_directory_names_its_floor_to_the_server() {
     assert!(seen.contains(&0), "an open beneath the mount or above it is rooted at the mount: {seen:?}");
 }
 
-/// **Canary.** `endpoint-floor-canary`: the server is never told the floor, and the first open succeeds.
+/// A link with an absolute target restarts at the opener's directory: the server is told the floor, so the file of the same name above it is not read.
+/// **Canary.** `endpoint-floor-canary`: the server is never told the floor, and the open below reads the mount's file.
 #[test]
-fn a_link_out_of_the_callers_directory_is_not_opened() {
+fn link_resolves_at_the_floor() {
     let _g = serial();
     mounted();
     let mut t = vfs::ScratchFds::new();
-    assert!(vfs::vfs_open_at(&mut t, b"/ep/dir", b"link", vfs::O_RDONLY) < 0);
-    let fd = vfs::vfs_open_at(&mut t, b"/ep", b"dir/link", vfs::O_RDONLY);
-    assert!(fd >= 0);
-    vfs::vfs_close(&mut t, fd);
+    let mut read = |dir: &[u8], name: &[u8]| {
+        let fd = vfs::vfs_open_at(&mut t, dir, name, vfs::O_RDONLY);
+        assert!(fd >= 0, "{}", String::from_utf8_lossy(name));
+        let mut b = [0u8; 64];
+        let n = vfs::vfs_read(&mut t, fd, b.as_mut_ptr(), 64);
+        vfs::vfs_close(&mut t, fd);
+        b[..n as usize].to_vec()
+    };
+    assert_eq!(read(b"/ep/dir", b"link"), b"jailed\n");
+    assert_eq!(read(b"/ep", b"dir/link"), b"hello from ring 3\n");
 }
 
-/// The server's `DENIED` is the mount's `Denied`, not an absent file or an empty listing.
-/// **Canary.** `endpoint-floor-canary`: none of the three says it, and each refusal below becomes an answer.
+/// Stat, listing and statfs of a link resolve at the caller's directory as an open does; from the mount the same link is the mount's own.
+/// **Canary.** `endpoint-floor-canary`: none of the three says the floor, and each answer below is the mount's.
 #[test]
-fn stat_listing_and_statfs_refuse_a_link_out_of_the_callers_directory() {
+fn stat_list_statfs_at_floor() {
     let _g = serial();
     mounted();
     let mut e = vfs::DirEnt::new();
-    assert_eq!(vfs::vfs_stat_beneath(b"/ep/dir", b"/ep/dir/link").err(), Some(vfs::FsErr::Denied));
-    assert!(vfs::vfs_stat_beneath(b"/ep", b"/ep/dir/link").is_ok());
-    assert_eq!(vfs::vfs_readdir_beneath(b"/ep/dir", b"/ep/dir/link", 0, &mut e).err(), Some(vfs::FsErr::Denied));
-    assert!(vfs::vfs_readdir_beneath(b"/ep", b"/ep/dir/link", 0, &mut e).unwrap().is_some());
-    assert_eq!(vfs::vfs_statfs_beneath(b"/ep/dir", b"/ep/dir/link").err(), Some(vfs::FsErr::Denied));
-    assert!(vfs::vfs_statfs_beneath(b"/ep", b"/ep/dir/link").is_ok());
+    assert_eq!(vfs::vfs_stat_beneath(b"/ep/dir", b"/ep/dir/link").unwrap().size, 7);
+    assert_eq!(vfs::vfs_stat_beneath(b"/ep", b"/ep/dir/link").unwrap().size, 18);
+    assert!(vfs::vfs_readdir_beneath(b"/ep/dir", b"/ep/dir/home", 0, &mut e).unwrap().is_some());
+    assert_eq!(e.name(), b"a.txt");
+    assert!(vfs::vfs_readdir_beneath(b"/ep", b"/ep/dir/home", 0, &mut e).unwrap().is_some());
+    assert_eq!(e.name(), b"hello.txt");
+    assert_eq!(vfs::vfs_statfs_beneath(b"/ep/dir", b"/ep/dir/home").err(), Some(vfs::FsErr::Unsupported));
+    assert!(vfs::vfs_statfs_beneath(b"/ep", b"/ep/dir/home").is_ok());
+}
+
+/// The server's `DENIED` is the mount's `Denied`, not an absent file or an empty listing.
+#[test]
+fn denied_is_the_mounts_denied() {
+    let _g = serial();
+    mounted();
+    DENY.store(true, Ordering::SeqCst);
+    let r = vfs::vfs_stat_beneath(b"/ep/dir", b"/ep/dir/a.txt");
+    DENY.store(false, Ordering::SeqCst);
+    assert_eq!(r.err(), Some(vfs::FsErr::Denied));
 }
 
 /// **Canary.** `mutate-floor-canary`: the stat before the refusal reaches the server through a key rooted at the mount, and the unlink answers for what the link names (`Io`, the server's own refusal, not `ReadOnly`).

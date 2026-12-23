@@ -14,14 +14,16 @@ pub use calls::Calls;
 pub use port::{Port, ServedError};
 
 fn accept_poll(req: &mut MsgDesc) -> Result<Option<u64>, IpcError> {
-    sys::ipc::accept_msg_poll(req)
+    let takes = req.n_caps;
+    sys::ipc::accept_msg_poll_taking(req, takes)
 }
 
 /// Returns `None` when woken without a call.
 fn accept_blocking(req: &mut MsgDesc) -> Result<Option<u64>, IpcError> {
-    sys::ipc::accept_msg(req)
+    let takes = req.n_caps;
+    sys::ipc::accept_msg_taking(req, takes)
 }
 
-fn reply(handle: u64, rep: &MsgDesc) -> Result<(), IpcError> {
+fn reply(handle: u64, rep: &mut MsgDesc) -> Result<(), IpcError> {
     sys::ipc::reply_msg(handle, rep)
 }

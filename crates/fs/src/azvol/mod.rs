@@ -44,6 +44,8 @@
 //! The volume format does not change. `verity_root` in the topology row is the trust anchor.
 //! Every block the engine reads is checked against that root.
 //!
+//! **Swap.** [`Volume::swap_hold`] takes free blocks for a swap area written raw, in memory only ([`swap`]).
+//!
 //! The limits sit in the engine, not in the format. The free-space map and each extent list are held in memory.
 //! A commit rewrites a changed inode's extent tree whole, and directories are scanned linearly.
 
@@ -62,6 +64,7 @@ pub mod key;
 pub mod layout;
 pub mod seal;
 pub mod snap;
+pub mod swap;
 pub mod verity;
 pub mod volume;
 
@@ -117,6 +120,8 @@ pub enum Error {
     NoSnapshot,
     /// A delete the caller's envelope row does not allow ([`Volume::set_delete_gate`]). Nothing was changed.
     Denied,
+    /// Blocks are held for swap ([`Volume::swap_hold`]): a second hold and a snapshot are refused until the release.
+    SwapHeld,
 }
 
 /// Asked before a delete the engine takes (a snapshot drop), with the op and the volume id, the first eight uuid bytes.

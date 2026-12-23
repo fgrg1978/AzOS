@@ -49,3 +49,6 @@ call-slot-share-caps-canary = []
 # Canary: the capabilities of an answer a client left unread are not given back
 # to close (`stuck_task_still_lets_closes` goes red).
 call-close-held-canary = []
+
+[lints]
+workspace = true

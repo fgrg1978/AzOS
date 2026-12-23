@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Kernel RT motor task, and the wheel write it goes through.
 
+use azos_actuation::{held, held_op, kind::KIND_MOTOR, liveness::Loop};
 use core::sync::atomic::Ordering;
 use azos_records::kprintln;
 
@@ -13,21 +14,30 @@ const RT_MOTOR_TICK_INTERVAL: u64 = azos_time::TIMER_FREQ / 1000;
 
 /// Kernel wheel write. Smoke duty comes from the write itself: two writers share each channel, and this loop rewrites both wheels every tick.
 #[inline]
-fn control_apply_wheel(id: u32, dir: azos_robot::MotorDir, speed_pct: u32) {
+fn control_apply_wheel(permit: azos_common::order::Permit, id: u32, dir: azos_robot::MotorDir, speed_pct: u32) {
     let (dir, speed_pct) = control_command(id, dir, speed_pct);
-    let (_rc, _applied) = azos_robot::motor_set_reporting(id, dir, speed_pct);
+    let (_rc, _applied) = azos_robot::motor::motor_set_reporting_at(permit, id, dir, speed_pct);
     #[cfg(feature = "actuation-smoke")]
     actsmoke_kernel_apply(id, _applied);
 }
 
-/// The computed command, or coast at duty 0 while `azos_actuation::held` after a missed deadline.
+/// The computed command, or the wheel's safe state at duty 0 while `azos_actuation::held` after a missed deadline.
 /// The hold outlasts every stop and lifts only with the operator's release. Writing the command again each tick would undo the safe-state drive.
 pub fn control_command(id: u32, dir: azos_robot::MotorDir, speed_pct: u32) -> (azos_robot::MotorDir, u32) {
-    if azos_actuation::held(azos_actuation::kind::KIND_MOTOR, id) {
-        (azos_robot::MotorDir::Coast, 0)
-    } else {
-        (dir, speed_pct)
+    match held_op(KIND_MOTOR, id) {
+        Some(op) => (azos_syscall::motor_host::rest_of(op), 0),
+        None => (dir, speed_pct),
     }
+}
+
+/// The direction in which wheel `id` rests now: Coast, unless it is held at its brake.
+fn rest(id: u32) -> azos_robot::MotorDir {
+    control_command(id, azos_robot::MotorDir::Coast, 0).0
+}
+
+/// The wheels held at their brake, a bit each.
+fn braked() -> u32 {
+    (0..2).filter(|&id| rest(id) == azos_robot::MotorDir::Brake).fold(0, |all, id| all | (1 << id))
 }
 
 /// Log the applied duty only when it changes. A line every tick floods the UART and shifts the measurement.
@@ -54,6 +64,10 @@ pub fn request_canary_panic() {
 }
 
 /// One `SAFETY_RT_WATCHDOG` repeats record (and console line) at most per window. 5 s under `rtwd-window-smoke`.
+/// While set, [`rt_motor_task`] makes no pass, as a wheel loop that hangs.
+#[cfg(feature = "loop-stall-smoke")]
+pub static STALLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 const RT_WD_WINDOW_S: u64 = if cfg!(feature = "rtwd-window-smoke") { 5 } else { 60 };
 
 /// `SAFETY_RT_WATCHDOG` for one transition. SAFE STOP is flushed before return: the motors are already stopped, and a reset often follows. Clear and repeats go through the ring, so this loop does not wait on the block device.
@@ -91,6 +105,8 @@ pub fn rt_motor_task(_: usize) {
     );
     kprintln!("[RT-MOTOR] Starting (watchdog timeout=500 ms, PID velocity control)");
     let mut safe_mode = false;
+    // Wheels that refused the safe stop, a bit each.
+    let mut turning = 0;
     let mut wd_reports = azos_behavior::logger::RtWatchdogReports::new(
         azos_time::now(), RT_WD_WINDOW_S * azos_time::TIMER_FREQ);
     // Edge-triggered. A command that stays over the cap logs once.
@@ -99,22 +115,38 @@ pub fn rt_motor_task(_: usize) {
     const MOTOR_ID_LEFT: u32 = 0;
     const MOTOR_ID_RIGHT: u32 = 1;
 
+    let mut seen_arming = azos_robot::motor_arming();
     loop {
+        #[cfg(feature = "loop-stall-smoke")]
+        while STALLED.load(Ordering::Acquire) {
+            azos_sched::task_block(azos_sched::WaitReason::Timer(azos_time::now() + RT_MOTOR_TICK_INTERVAL));
+        }
+        // Before the command, the sticks and the halt query: every wheel write of this tick is retracted if a stop and its signed release land after it.
+        let arming = azos_robot::motor_arming();
+        let permit = azos_common::order::Permit::at(arming);
+        // The integral and the previous output of a loop that ran under a latch, or across a stop, must not drive the wheel at the release.
+        if arming != seen_arming || azos_behavior::safety::estop_is_active() {
+            azos_drv_actuator::motor_pid::motor_pid_reset();
+            seen_arming = arming;
+        }
         let now = azos_time::now();
         let rc = crate::enforce::rc_override(now);
         let fired = rc.is_none() && azos_robot::motor_watchdog_fired();
 
         if fired && !safe_mode {
-            azos_robot::motor_stop(MOTOR_ID_LEFT);
-            azos_robot::motor_stop(MOTOR_ID_RIGHT);
+            turning = azos_robot::motor_rest_wheels(crate::actuation::WHEELS, rest);
             azos_drv_actuator::motor_pid::motor_pid_reset();
             // After the stop. The record is durable, and its flush must not sit between the watchdog and the motors.
             if let Some((action, detail)) = wd_reports.stop() {
                 rt_watchdog_report(action, detail);
             }
+            if turning != 0 {
+                azos_records::kerr!("[RT-MOTOR] SAFE STOP refused by wheels {:#x}: asked again on every tick", turning);
+            }
             safe_mode = true;
         } else if fired {
-            // Safe mode writes nothing. Without this, a per-wheel hold would keep its duty after the stop.
+            // Safe mode writes only to a wheel that has not stopped yet. Without the recap, a per-wheel hold would keep its duty after the stop.
+            turning = azos_robot::motor_rest_wheels(turning, rest);
             azos_robot::motor::motor_recap();
         } else {
             if safe_mode {
@@ -159,14 +191,14 @@ pub fn rt_motor_task(_: usize) {
                 cmd.speed_l = env_l;
                 cmd.speed_r = env_r;
                 // A held wheel is zeroed here too, so its encoder and PID target stay at 0. Lifting the hold releases no windup.
-                if azos_actuation::held(azos_actuation::kind::KIND_MOTOR, MOTOR_ID_LEFT) {
+                if held(KIND_MOTOR, MOTOR_ID_LEFT) {
                     cmd.speed_l = 0;
                 }
-                if azos_actuation::held(azos_actuation::kind::KIND_MOTOR, MOTOR_ID_RIGHT) {
+                if held(KIND_MOTOR, MOTOR_ID_RIGHT) {
                     cmd.speed_r = 0;
                 }
 
-                azos_robot::encoder_tick(cmd.speed_l, cmd.speed_r);
+                azos_robot::encoder_tick(cmd.speed_l, cmd.speed_r, azos_time::now());
 
                 if azos_drv_actuator::motor_pid::motor_pid_enabled() {
                     // Target is the command, in ticks/s.
@@ -190,8 +222,8 @@ pub fn rt_motor_task(_: usize) {
                     } else {
                         (azos_robot::MotorDir::Backward, (-pwm_r) as u32)
                     };
-                    control_apply_wheel(MOTOR_ID_LEFT, dir_l, spd_l);
-                    control_apply_wheel(MOTOR_ID_RIGHT, dir_r, spd_r);
+                    control_apply_wheel(permit, MOTOR_ID_LEFT, dir_l, spd_l);
+                    control_apply_wheel(permit, MOTOR_ID_RIGHT, dir_r, spd_r);
                 } else {
                     let (dir_l, spd_l) = if cmd.speed_l >= 0 {
                         (azos_robot::MotorDir::Forward,  cmd.speed_l as u32)
@@ -203,14 +235,19 @@ pub fn rt_motor_task(_: usize) {
                     } else {
                         (azos_robot::MotorDir::Backward, (-cmd.speed_r) as u32)
                     };
-                    control_apply_wheel(MOTOR_ID_LEFT, dir_l, spd_l);
-                    control_apply_wheel(MOTOR_ID_RIGHT, dir_r, spd_r);
+                    control_apply_wheel(permit, MOTOR_ID_LEFT, dir_l, spd_l);
+                    control_apply_wheel(permit, MOTOR_ID_RIGHT, dir_r, spd_r);
                 }
             }
         }
 
+        // In every mode: a stop and a dying commander coast every wheel, and one on a slope would roll until the release.
+        let _ = azos_robot::motor_rest_wheels(braked(), rest);
+
         // A finished iteration is this task's pulse. The timer ISR feeds the hardware watchdog only while this advances.
+        crate::watchdog::ran_here(Loop::Wheels);
         CONTROL_HEARTBEAT.fetch_add(1, Ordering::Relaxed);
+        azos_actuation::estop::say_stall();
 
         // canary: a panic in a safety task, at a point that holds no lock (no SpinLock, no Mutex, interrupts on), so the only containment check it fails is "a safety task".
         #[cfg(feature = "rt-panic-canary-safety")]

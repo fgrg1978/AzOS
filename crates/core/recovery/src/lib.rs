@@ -8,6 +8,8 @@
 mod authority;
 /// The answers for the commands an image was built without.
 pub mod unbuilt;
+/// Earlier faults the crash entry names.
+pub mod taint;
 #[cfg(feature = "boot-slots")]
 mod ota;
 #[cfg(feature = "key-rotation")]
@@ -18,6 +20,7 @@ pub use keys::key_rotation_record;
 pub use ota::ota_recv_task_entry;
 #[cfg(feature = "boot-slots")]
 use ota::cmd_ota;
+use azos_common::envelope::{setting_held, StopSetting};
 /// The config/OTA bodies, shared with ring 3.
 pub mod families;
 /// Minidump of a ring-3 task a fault killed. `why crash` reads what the trap path writes.
@@ -185,7 +188,7 @@ fn cmd_ls(args: &[&[u8]; MAX_ARGS], argc: usize) {
         azos_records::kconsole!("[FS] ls ");
         azos_console::uart::write_locked(path);
         azos_records::kconsoleln!(" (FAT32):");
-        azos_fs::fat32_ls_root(|name, size, is_dir| {
+        let whole = azos_fs::fat32_ls_root(|name, size, is_dir| {
             if is_dir {
                 azos_records::kconsole!("  [DIR]  ");
                 azos_console::uart::write_locked(name);
@@ -196,6 +199,7 @@ fn cmd_ls(args: &[&[u8]; MAX_ARGS], argc: usize) {
                 azos_records::kconsoleln!("  ({} B)", size);
             }
         });
+        if !whole { azos_records::kconsoleln!("[FS] read error: the listing is not complete"); }
         return;
     }
 
@@ -210,11 +214,18 @@ fn cmd_ls(args: &[&[u8]; MAX_ARGS], argc: usize) {
     azos_console::uart::write_locked(path);
     azos_records::kconsoleln!(":");
     let mut cookie = 0u64;
-    while let Ok(Some(next)) = azos_fs::vfs_readdir(path, cookie, &mut ent) {
+    loop {
+        match azos_fs::vfs_readdir(path, cookie, &mut ent) {
+            Ok(Some(next)) => cookie = next,
+            Ok(None) => break,
+            Err(e) => {
+                azos_records::kconsoleln!("[FS] {:?}: the listing is not complete", e);
+                break;
+            }
+        }
         azos_records::kconsole!("  {} ", if ent.is_dir { "[DIR] " } else { "[FILE]" });
         azos_console::uart::write_locked(ent.name());
         azos_records::kconsoleln!();
-        cookie = next;
     }
 }
 
@@ -235,6 +246,7 @@ fn cmd_cat(args: &[&[u8]; MAX_ARGS], argc: usize) {
     let mut buf = [0u8; 256];
     loop {
         let n = azos_fs::vfs_read(&mut fd_table, fd, buf.as_mut_ptr(), 256);
+        if n < 0 { azos_records::kconsoleln!("[FS] read error"); }
         if n <= 0 { break; }
         azos_console::uart::write_locked(&buf[..n as usize]);
     }
@@ -260,9 +272,12 @@ fn cmd_security() {
     #[cfg(not(target_arch = "riscv64"))]
     azos_records::kconsoleln!("[SEC]  VMSAv8-64 paging: (TTBR0_EL1 read not wired up yet)");
 
-    let (ok, total) = azos_sched::stack_canary_check();
-    azos_records::kconsoleln!(
-        "[SEC]  Stack canaries:  {}/{} intact  (magic=0xDEADBEEFCAFE1234)", ok, total);
+    if azos_sched::stack_guard_pages_active() {
+        azos_records::kconsoleln!("[SEC]  Kernel stacks:   guard pages (an overflow faults)");
+    } else {
+        let (ok, total) = azos_sched::stack_canary_check();
+        azos_records::kconsoleln!("[SEC]  Kernel stacks:   {}/{} canaries intact", ok, total);
+    }
 
     azos_actuation::providers::security_report();
 
@@ -287,7 +302,7 @@ fn cmd_crash(args: &[&[u8]; MAX_ARGS], argc: usize) {
         let n = azos_fs::vfs_read(&mut fd_table, fd, buf.as_mut_ptr(), buf.len());
         azos_fs::vfs_close(&mut fd_table, fd);
         if n <= 0 {
-            azos_records::kconsoleln!("[CRASH] Crash log empty");
+            azos_records::kconsoleln!("[CRASH] Crash log {}", if n < 0 { "could not be read" } else { "empty" });
             return;
         }
         azos_records::kconsoleln!("[CRASH] === /fat/CRASH.LOG ({} bytes) ===", n);
@@ -383,9 +398,21 @@ fn cmd_why(args: &[&[u8]; MAX_ARGS], argc: usize) {
     }
 }
 
+/// Actuators at rest, or a refusal in the air.
+fn power_down_begin() -> bool {
+    let ok = azos_actuation::power_down::begin();
+    if !ok {
+        azos_records::kconsoleln!("[RECOVERY] refused: the vehicle is armed for flight");
+    }
+    ok
+}
+
 /// Orderly power-off. Needs WRITE on `power` (`CMD_SHUTDOWN`); a refusal records the denial and returns to the prompt.
 fn cmd_shutdown() {
     if !authority::check_power_row(authority_policy::CMD_SHUTDOWN) {
+        return;
+    }
+    if !power_down_begin() {
         return;
     }
     azos_records::kconsoleln!("[RECOVERY] System shutdown...");
@@ -396,6 +423,7 @@ fn cmd_shutdown() {
     azos_console::uart::console_flush_for_reboot();
     // Same wrapper as `sys_shutdown`: not a behavior change on RISC-V.
     use azos_arch::Boot;
+    azos_wdt::wdt_going_down(true);
     azos_arch::ARCH.shutdown()
 }
 
@@ -404,11 +432,15 @@ fn cmd_reboot() {
     if !authority::check_power_row(authority_policy::CMD_REBOOT) {
         return;
     }
+    if !power_down_begin() {
+        return;
+    }
     azos_records::kconsoleln!("[RECOVERY] System reboot...");
     #[cfg(feature = "boot-slots")]
     let _ = azos_ota::ota_void_unconfirmed_boot();
     azos_console::uart::console_flush_for_reboot();
     use azos_arch::Boot;
+    azos_wdt::wdt_going_down(false);
     azos_arch::ARCH.reboot()
 }
 
@@ -431,24 +463,36 @@ fn parse_u16(s: &[u8]) -> u16 { parse_u32_sat(s).min(65535) as u16 }
 pub(crate) fn apply_config_to_subsystems() {
     use core::sync::atomic::Ordering;
 
+    // Any key applies the whole table: on a live machine the address and the tick rate stay as they are.
+    if !azos_actuation::fault_stop::live() {
+        apply_network_and_tick();
+    }
+
+    azos_actuation::providers::config_changed();
+
+    // `wdt_init` re-programs the hardware timer.
+    azos_wdt::wdt_init(azos_actuation::watchdog::armed_timeout_ms(
+        azos_config::CFG_WATCHDOG_MS.load(Ordering::Relaxed)));
+}
+
+fn apply_network_and_tick() {
+    use core::sync::atomic::Ordering;
+
     let ip   = azos_config::unpack_ip(
         azos_config::CFG_NET_IP.load(Ordering::Relaxed));
     let mask = azos_config::unpack_ip(
         azos_config::CFG_NET_MASK.load(Ordering::Relaxed));
     let gw   = azos_config::unpack_ip(
         azos_config::CFG_NET_GATEWAY.load(Ordering::Relaxed));
-    azos_net::net_set_ip(ip, mask, gw);
+    if azos_config::CFG_NET_DHCP.load(Ordering::Relaxed) == 0 {
+        azos_net::dhcp::forget();
+    }
+    azos_net::dhcp::configured_address(ip, mask, gw, azos_config::cfg_net_ip_stands_in());
 
     let hz = azos_config::cfg_get_u32(b"sched_hz", 100);
     if hz >= 10 {
         azos_time::sched_hz_set(hz as u64);
     }
-
-    azos_actuation::providers::config_changed();
-
-    // `wdt_init` re-programs the hardware timer.
-    azos_wdt::wdt_init(
-        azos_config::CFG_WATCHDOG_MS.load(Ordering::Relaxed));
 }
 
 /// `config list|get|set|save|defaults`. Same bodies as ring 3 (`families`).
@@ -460,9 +504,9 @@ fn cmd_config(args: &[&[u8]; MAX_ARGS], argc: usize) {
         azos_records::kconsoleln!("[CFG] {} entries:", count);
         for i in 0..count {
             if let Some((k, v)) = azos_config::cfg_iter(i) {
-                azos_console::uart::write_locked(k);
+                azos_console::uart::write_locked(&k);
                 azos_console::uart::putc_locked(b'=');
-                azos_console::uart::write_locked(v);
+                azos_console::uart::write_locked(&v);
                 azos_records::kconsoleln!();
             }
         }
@@ -484,7 +528,7 @@ fn cmd_config(args: &[&[u8]; MAX_ARGS], argc: usize) {
             Some(v) => {
                 azos_console::uart::write_locked(key);
                 azos_console::uart::putc_locked(b'=');
-                azos_console::uart::write_locked(v);
+                azos_console::uart::write_locked(&v);
                 azos_records::kconsoleln!();
             }
         }
@@ -537,7 +581,11 @@ fn cmd_config(args: &[&[u8]; MAX_ARGS], argc: usize) {
 
     // In memory only; `config save` persists.
     if sub == b"defaults" {
-        azos_config::cfg_defaults();
+        if setting_held(StopSetting::ConfigDefaults) {
+            azos_records::kconsoleln!("[CFG] refused: the machine is live, and a person's stop depends on these settings (press the stop first)");
+            return;
+        }
+        families::write_config(azos_config::cfg_defaults);
         azos_config::cfg_apply();
         apply_config_to_subsystems();
         azos_records::kconsoleln!("[CFG] factory defaults applied ({} entries)",
@@ -554,6 +602,10 @@ fn cmd_ifconfig() {
 }
 
 fn cmd_dhcp() {
+    if azos_net::net_address_held() {
+        azos_records::kconsoleln!("[DHCP] refused: the machine is live, and the signed stop comes in by this address (press the stop first)");
+        return;
+    }
     azos_records::kconsoleln!("[DHCP] Starting DHCP discovery...");
     let ok = azos_net::dhcp::dhcp_start(azos_sched::task_yield);
     if ok {

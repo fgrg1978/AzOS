@@ -4,8 +4,7 @@
 # tools/lint/unsafe_core.tsv and their sites. Rows only shrink or go:
 # python3 tools/lint/unsafe_location.py --update-debt
 # path	sites
-crates/core/decision/src/lib.rs	2
-crates/core/decision/src/security.rs	2
+crates/core/decision/src/short.rs	2
 crates/core/inspect/src/region.rs	2
 crates/core/records/src/lib.rs	10
 crates/core/records/src/log.rs	4
@@ -14,7 +13,8 @@ kernel/src/boot/inspect.rs	2
 kernel/src/boot/inspect_metrics.rs	1
 kernel/src/boot/inspect_views.rs	4
 kernel/src/boot/klog_region.rs	2
-kernel/src/ktest.rs	59
+kernel/src/ktest.rs	42
+kernel/src/ktest/mm_late.rs	17
 userspace/lib/audit/src/lib.rs	1
 userspace/lib/inspect/src/lib.rs	3
 userspace/services/decisd/src/main.rs	1

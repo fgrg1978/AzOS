@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Trait level 0 is ARM L3. Bits `[1:0]`: `0b11` is a table at L1/L2 and a page at L3. `0b01` is a block at L1/L2 and reserved at L3.
-//! Arm ARM §D8.3 leaves `[58:55]` for software. `SW_COW` is bit 55, `SW_DIRTY` bit 56. No hardware dirty state here.
+//! Arm ARM §D8.3 leaves `[58:55]` for software. `SW_COW` is bit 55, `SW_DIRTY` bit 56. Hardware dirty state: DBM and AP[2] of a leaf, with `TCR_EL1.HD` (`A64_HW_DIRTY`).
 
 use azos_arch_api::{MemType, PagePerms, MmuError};
 
@@ -18,6 +18,8 @@ pub mod kaslr_boot;
 pub mod ptwin;
 
 pub mod pie;
+
+pub mod mte;
 
 pub const PAGE_SIZE: usize = azos_arch_api::PAGE_SIZE;
 
@@ -250,8 +252,36 @@ const NG: u64 = 1 << 11;
 const SW_COW: u64 = 1 << 55;
 const SW_DIRTY: u64 = 1 << 56;
 
-/// DBM is the indirect write bit under `A64_S1PIE`. Otherwise 0: `TCR_EL1.HD` is never set, so direct permissions ignore it.
-pub const WRITE_DBM: u64 = if azos_limits::A64_S1PIE_PROBE || azos_limits::A64_S1PIE_REQUIRE { DBM } else { 0 };
+/// DBM is the indirect write bit under `A64_S1PIE`, and the dirty state's marker under `A64_HW_DIRTY` and `A64_DIRTY_FAULT` (neither with S1PIE).
+/// Without `TCR_EL1.HD` the PE ignores it on a direct permission.
+pub const WRITE_DBM: u64 = if azos_limits::A64_S1PIE_PROBE
+    || azos_limits::A64_S1PIE_REQUIRE
+    || azos_limits::A64_HW_DIRTY
+    || azos_limits::A64_DIRTY_FAULT
+{
+    DBM
+} else {
+    0
+};
+
+/// A leaf with DBM keeps its write permission in AP\[2\] as the dirty state: clear is dirty (the PE clears it on a store through the leaf with `TCR_EL1.HD`, the fault handler without it), set is clean.
+/// Only a leaf `A64_HW_DIRTY` or `A64_DIRTY_FAULT` marks this way carries state.
+#[inline]
+pub const fn hw_dirty(word: u64) -> Option<bool> {
+    if (azos_limits::A64_HW_DIRTY || azos_limits::A64_DIRTY_FAULT) && word & DBM != 0 { Some(word & AP_RO == 0) } else { None }
+}
+
+/// Write protection with DBM kept: the next store sets the state again without a fault.
+#[inline]
+pub const fn clear_hw_dirty(word: u64) -> u64 {
+    word | AP_RO
+}
+
+/// The state a store through the leaf would leave.
+#[inline]
+pub const fn set_hw_dirty(word: u64) -> u64 {
+    word & !AP_RO
+}
 
 /// AF is always set.
 fn attr_bits(perms: PagePerms) -> Result<u64, MmuError> {
@@ -326,7 +356,8 @@ pub const fn mair_has_tagged_normal() -> bool {
 fn perms_from_attr_bits(word: u64) -> PagePerms {
     let user = word & AP_EL0 != 0;
     // A GCS leaf has AP[2] clear but grants no plain store. Decode it read-only or a rebuild becomes writable.
-    let ro = word & AP_RO != 0 || pie::is_gcs_leaf(word);
+    let clean_writable = (azos_limits::A64_HW_DIRTY || azos_limits::A64_DIRTY_FAULT) && word & DBM != 0;
+    let ro = (word & AP_RO != 0 && !clean_writable) || pie::is_gcs_leaf(word);
     // User exec comes from UXN. PXN is set on every user page (ret2usr), so
     // reading exec from PXN would strip it on a rewrite. Kernel leaves always
     // have UXN, so their exec comes from PXN.
@@ -444,8 +475,20 @@ pub const fn tcr_e0pd1(tcr: u64) -> bool {
     tcr & TCR_E0PD1 != 0
 }
 
-/// Bit 39. `HD` (bit 40) stays clear: DBM on a writable leaf is the indirect write bit and must stay inert.
+/// Bit 39.
 pub const TCR_HA: u64 = 1 << 39;
+/// Bit 40: the PE clears AP\[2\] of a DBM leaf on a store. Never set under `A64_S1PIE`, where DBM is an index bit.
+pub const TCR_HD: u64 = 1 << 40;
+
+#[inline]
+pub const fn tcr_with_hd(tcr: u64) -> u64 {
+    tcr | TCR_HD
+}
+
+#[inline]
+pub const fn tcr_hd(tcr: u64) -> bool {
+    tcr & TCR_HD != 0
+}
 
 #[inline]
 pub const fn tcr_with_ha(tcr: u64) -> u64 {
@@ -457,10 +500,10 @@ pub const fn tcr_ha(tcr: u64) -> bool {
     tcr & TCR_HA != 0
 }
 
-/// The bits of `tcr` among `E0PD1` and `HA` that a PE without FEAT_E0PD / FEAT_HAFDBS cannot hold.
+/// The bits of `tcr` among `E0PD1`, `HA` and `HD` that a PE without FEAT_E0PD / FEAT_HAFDBS cannot hold, or that it must not (`hd_usable` false: no dirty-state update, or the Cortex-A55 erratum).
 #[inline]
-pub const fn tcr_controls_missing(tcr: u64, e0pd: bool, hafdbs: bool) -> u64 {
-    tcr & (if e0pd { 0 } else { TCR_E0PD1 } | if hafdbs { 0 } else { TCR_HA })
+pub const fn tcr_controls_missing(tcr: u64, e0pd: bool, hafdbs: bool, hd_usable: bool) -> u64 {
+    tcr & (if e0pd { 0 } else { TCR_E0PD1 } | if hafdbs { 0 } else { TCR_HA } | if hd_usable { 0 } else { TCR_HD })
 }
 
 /// Bits `[5:0]` of a live read, not the constant that asked for them.
@@ -488,8 +531,60 @@ pub const fn tcr_as(tcr: u64) -> u64 {
 }
 
 #[cfg(test)]
+#[path = "../cpu/midr.rs"]
+mod midr;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clean_dbm_leaf_reads_writable() {
+        let word = make_leaf(0x4000_0000, PagePerms::USER_RW, 0).unwrap();
+        if !(azos_limits::A64_HW_DIRTY || azos_limits::A64_DIRTY_FAULT) {
+            assert_eq!(hw_dirty(word), None, "no DBM, no state, whatever AP[2] says");
+            return;
+        }
+        assert_eq!(hw_dirty(word), Some(true), "a fresh writable leaf is dirty");
+        let clean = clear_hw_dirty(word);
+        assert_eq!(hw_dirty(clean), Some(false));
+        assert!(perms_of(clean).write, "a clean leaf with DBM is still writable");
+        assert_eq!(clean & !AP_RO, word, "only AP[2] differs");
+        assert_eq!(set_hw_dirty(clean), word, "the handler's store of the state undoes the clean");
+    }
+
+    #[test]
+    fn cow_leaf_never_carries_dbm() {
+        let word = make_leaf(0x4000_0000, PagePerms::USER_RW, 0).unwrap();
+        for w in [word, clear_hw_dirty(word)] {
+            let cow = share_cow(w);
+            assert_eq!(cow & DBM, 0, "a shared leaf must fault on a store");
+            assert!(!perms_of(cow).write);
+            assert_eq!(hw_dirty(cow), None);
+        }
+        let ro = make_leaf(0x4000_0000, PagePerms { write: false, ..PagePerms::USER_RW }, 0).unwrap();
+        assert_eq!(ro & DBM, 0, "a read-only leaf has no DBM");
+        assert!(!perms_of(ro).write);
+        assert_eq!(break_cow(share_cow(word)) & DBM, WRITE_DBM, "breaking the share restores it");
+    }
+
+    #[test]
+    fn dbm_erratum_cores_are_refused() {
+        use super::midr::Midr;
+        let mk = |implementer, part_num| Midr { raw: 0, implementer, variant: 2, architecture: 0xF, part_num, revision: 0 };
+        assert!(mk(Midr::IMPL_ARM, Midr::PART_CORTEX_A55).dbm_update_erratum());
+        assert!(mk(Midr::IMPL_QUALCOMM, Midr::PART_QCOM_KRYO_4XX_SILVER).dbm_update_erratum());
+        assert!(!mk(Midr::IMPL_ARM, Midr::PART_CORTEX_A76).dbm_update_erratum());
+        assert!(!mk(Midr::IMPL_QUALCOMM, Midr::PART_CORTEX_A55).dbm_update_erratum(), "the part field is per implementer");
+    }
+
+    #[test]
+    fn tcr_hd_follows_the_cpu() {
+        let tcr = tcr_with_hd(tcr_with_ha(0));
+        assert_eq!(tcr_controls_missing(tcr, true, true, true), 0);
+        assert_eq!(tcr_controls_missing(tcr, true, true, false), TCR_HD, "HD is stripped where it is not usable");
+        assert_eq!(tcr_controls_missing(tcr, true, false, true), TCR_HA);
+    }
 
     #[test]
     fn user_rx_sets_pxn_but_decodes_executable() {

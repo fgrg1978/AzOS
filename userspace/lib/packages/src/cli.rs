@@ -10,6 +10,7 @@
 //! pkg install FILE   admit it, stage it and journal the decision
 //! pkg list           the staged packages, by id
 //! pkg remove ID      unstage the package whose id is ID (64 hex digits)
+//! pkg remove F.PKG   delete the staged file F.PKG, which cannot be read
 //! pkg fetch          get the package from the source SOURCE.CFG describes and
 //!                    install it, as install does
 //! pkg update FILE    stage the whole-system update in FILE (a bundle, or a delta
@@ -25,12 +26,12 @@
 //!                    signed install path, in place of the staged one
 //! ```
 
-use crate::{id_words, name_words, standing, step, step_of, StepName, words_id, write_version, words_name, IdlError, PackagesCall, PkgMem, Cap};
+use crate::{id_words, io, name_words, staged_file_words, standing, status, step, step_of, StepName, words_id, words_staged_file, write_version, words_name, IdlError, PackagesCall, PkgMem, Cap, READS};
 use core::fmt::Write;
 
 /// Usage line.
 pub const USAGE: &str =
-    "usage: pkg admit FILE | install FILE | fetch | list | remove ID | update FILE | fetch-update | outdated | upgrade [NAME | --all]\n";
+    "usage: pkg admit FILE | install FILE | fetch | list | remove ID or FILE.PKG | update FILE | fetch-update | outdated | upgrade [NAME | --all]\n";
 
 /// Staged packages one `list` prints at most.
 #[cfg(feature = "azos_limits")]
@@ -52,6 +53,8 @@ pub enum Cmd<'a> {
     List,
     /// `remove ID`.
     Remove([u8; 32]),
+    /// `remove FILE.PKG`: a staged file that cannot be read, by the words of its name.
+    Discard([u64; 4]),
     /// `update FILE`.
     Update(&'a [u8]),
     /// `fetch-update`.
@@ -88,6 +91,17 @@ fn hex_id(a: &[u8]) -> Option<[u8; 32]> {
     Some(id)
 }
 
+/// Name the staged file a refusal `r` says cannot be read, and the way out.
+fn unreadable_file(out: &mut dyn Write, r: &[u64; 4]) -> core::fmt::Result {
+    match words_staged_file(&[0, 0, r[2], 0]) {
+        Some(name) if r[0] == status(step::IO, io::STAGED) => {
+            let name = core::str::from_utf8(&name).unwrap_or("?");
+            writeln!(out, "{name} cannot be read: nothing is installed or removed while it is staged (pkg remove {name})")
+        }
+        _ => Ok(()),
+    }
+}
+
 /// The command `args` (the program's arguments, not its name) ask for.
 pub fn parse<'a>(args: &[&'a [u8]]) -> Result<Cmd<'a>, &'static str> {
     match args {
@@ -95,6 +109,9 @@ pub fn parse<'a>(args: &[&'a [u8]]) -> Result<Cmd<'a>, &'static str> {
         [b"install", f] => Ok(Cmd::Install(f)),
         [b"fetch"] => Ok(Cmd::Fetch),
         [b"list"] => Ok(Cmd::List),
+        [b"remove", name] if name.ends_with(b".PKG") => {
+            Ok(Cmd::Discard(staged_file_words(name).ok_or("a staged file is eight upper-case hex digits and .PKG")?))
+        }
         [b"remove", id] => Ok(Cmd::Remove(hex_id(id).ok_or("an id is 64 hex digits")?)),
         [b"update", f] => Ok(Cmd::Update(f)),
         [b"fetch-update"] => Ok(Cmd::FetchUpdate),
@@ -285,6 +302,7 @@ pub fn run<C: PackagesCall, O: Opener>(
             let r = if install { client.install(cap, len) } else { client.admit(cap, len) }.map_err(Fail::Call)?;
             if r[0] != 0 {
                 writeln!(out, "refused: {} (status {:#x}, package {:016x})", StepName(r[0]), r[0], r[1])?;
+                unreadable_file(out, &r)?;
                 return Ok(1);
             }
             let verb = if install { "installed" } else { "would install" };
@@ -295,6 +313,7 @@ pub fn run<C: PackagesCall, O: Opener>(
             let r = client.fetch().map_err(Fail::Call)?;
             if r[0] != 0 {
                 writeln!(out, "refused: {} (status {:#x}, package {:016x})", StepName(r[0]), r[0], r[1])?;
+                unreadable_file(out, &r)?;
                 return Ok(1);
             }
             writeln!(out, "installed: package {:016x}, {} row(s) from row {}", r[1], r[2], r[3])?;
@@ -381,6 +400,12 @@ pub fn run<C: PackagesCall, O: Opener>(
                 if w == [0; 4] {
                     break;
                 }
+                // An id has no zero word where these two are.
+                if w[1] == 0 && w[3] == 0 {
+                    writeln!(out, "the list is not complete: {} (status {:#x})", StepName(w[0]), w[0])?;
+                    unreadable_file(out, &w)?;
+                    return Ok(1);
+                }
                 hex(out, &words_id(&w))?;
                 writeln!(out)?;
             }
@@ -390,9 +415,23 @@ pub fn run<C: PackagesCall, O: Opener>(
             let r = client.remove(id_words(id)).map_err(Fail::Call)?;
             if r[0] != 0 {
                 writeln!(out, "refused: {} (status {:#x})", StepName(r[0]), r[0])?;
+                unreadable_file(out, &r)?;
                 return Ok(1);
             }
             writeln!(out, "removed: package {:016x}", r[1])?;
+            Ok(0)
+        }
+        Cmd::Discard(name) => {
+            let r = client.remove(*name).map_err(Fail::Call)?;
+            if r[0] == status(step::NOT_STAGED, READS) {
+                writeln!(out, "refused: the file reads; remove its package by its id (pkg list)")?;
+                return Ok(1);
+            }
+            if r[0] != 0 {
+                writeln!(out, "refused: {} (status {:#x})", StepName(r[0]), r[0])?;
+                return Ok(1);
+            }
+            writeln!(out, "removed: a staged file that could not be read; its programs go at the next boot")?;
             Ok(0)
         }
     }

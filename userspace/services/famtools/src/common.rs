@@ -61,7 +61,7 @@ pub fn refused(tool: &[u8], what: &[u8], code: u32) -> i32 {
 /// The endpoint capability this image's row grants for the kernel-hosted
 /// interface `key` (0 when it grants none: no call resolves 0, and the kernel
 /// refuses and records it).
-pub fn endpoint(key: u16) -> u32 {
+pub fn endpoint(key: u16) -> sys::HandleWord {
     sys::dev::lookup(key, 0).unwrap_or(0)
 }
 

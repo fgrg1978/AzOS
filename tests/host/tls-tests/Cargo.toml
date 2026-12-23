@@ -15,6 +15,8 @@ canary-no-validity = ["azos_tls/canary-no-validity"]
 canary-rsa-keys = ["azos_tls/canary-rsa-keys"]
 canary-tls12 = ["azos_tls/canary-tls12"]
 canary-nist = ["azos_tls/canary-nist"]
+canary-tls-unseeded = ["azos_tls/canary-tls-unseeded"]
+canary-pq-groups = ["azos_tls/canary-pq-groups"]
 
 [dependencies]
 azos_tls = { path = "../../../userspace/lib/tls", features = ["packages"] }

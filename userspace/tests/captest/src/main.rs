@@ -24,6 +24,7 @@ use sys::dev::{Bytes, BlockCall, BlockClient, Ep, GpioCall, GpioClient, I2cCall,
 
 mod abi_cases;
 mod filemap;
+mod no_network;
 
 /// Handlers' permission denial (`NotOwner`), not dispatch's `-1`.
 const E_PERM: isize = -(sys::Status::NotOwner as isize);
@@ -39,7 +40,7 @@ unsafe fn raw_syscall3(nr: u64, a0: u64, a1: u64, a2: u64) -> isize {
     let ret: isize;
     unsafe {
         #[cfg(target_arch = "riscv64")]
-        core::arch::asm!(
+        azos_abi::syscall_asm!(riscv;
             "ecall",
             in("a7") nr,
             inlateout("a0") a0 as isize => ret,
@@ -47,10 +48,9 @@ unsafe fn raw_syscall3(nr: u64, a0: u64, a1: u64, a2: u64) -> isize {
             inlateout("a2") a2 => _,
             lateout("t0") _, lateout("t1") _, lateout("t2") _, lateout("t3") _,
             lateout("t4") _, lateout("t5") _, lateout("t6") _, lateout("a7") _,
-            options(nostack),
         );
         #[cfg(target_arch = "aarch64")]
-        core::arch::asm!(
+        azos_abi::syscall_asm!(aarch64;
             "svc #0",
             in("x8") nr,
             inlateout("x0") a0 as isize => ret,
@@ -59,17 +59,15 @@ unsafe fn raw_syscall3(nr: u64, a0: u64, a1: u64, a2: u64) -> isize {
             lateout("x7") _, lateout("x8") _, lateout("x9") _, lateout("x10") _,
             lateout("x11") _, lateout("x12") _, lateout("x13") _, lateout("x14") _,
             lateout("x15") _, lateout("x16") _, lateout("x17") _,
-            options(nostack),
         );
         #[cfg(target_arch = "x86_64")]
-        core::arch::asm!(
+        azos_abi::syscall_asm!(x86_64;
             "syscall",
             inlateout("rax") nr as isize => ret,
             in("rdi") a0,
             inlateout("rsi") a1 => _,
             inlateout("rdx") a2 => _,
             lateout("rcx") _, lateout("r11") _,
-            options(nostack),
         );
     }
     ret
@@ -80,10 +78,10 @@ struct RingThree;
 
 impl abi_cases::Env for RingThree {
     fn close_typed(&mut self, handle: usize) -> isize {
-        sys::close_typed(handle as u32)
+        sys::call_error::word_of(sys::caps::close(handle as azos_abi::cap::HandleWord))
     }
     fn cap_lookup(&mut self, kind: usize, resource: usize) -> isize {
-        sys::cap_lookup(kind as u8, resource as u32)
+        sys::call_error::word_of(sys::caps::lookup_kind(kind as u8, resource as u32))
     }
     fn fast_call(&mut self, endpoint: usize, words: [usize; 4]) -> isize {
         let w = words.map(|v| v as u64);
@@ -92,9 +90,9 @@ impl abi_cases::Env for RingThree {
             return -(sys::call_error::IpcError::Refused.code() as isize);
         }
         // SAFETY: not zero (checked above); the case sends a forged word to see the kernel refuse it.
-        let ep = unsafe { sys::CapRef::<sys::targets::Endpoint>::from_raw_unchecked(endpoint as u32) };
+        let ep = unsafe { sys::CapRef::<sys::targets::Endpoint>::from_raw_unchecked(endpoint as azos_abi::cap::HandleWord) };
         match sys::ipc::call(ep, w) {
-            Ok(r) => r[0] as isize,
+            Ok(_) => 0,
             Err(e) => -(e.code() as isize),
         }
     }
@@ -255,7 +253,8 @@ const SAMPLE_FLOOR_NS: u64 = 500_000_000;
 
 /// Length matches the type. The stamp shares the vDSO clock: inside the
 /// age bound before the call, never after it, and not backwards across two
-/// reads. A battery reading exists only where a converter is fitted (QEMU
+/// reads. Until the first wheel tick ODOM and ENCODER answer `NOT_READY`.
+/// A battery reading exists only where a converter is fitted (QEMU
 /// has none): a measured 2-byte sample, or `NOT_READY`. A simulated sample
 /// sets the synthetic flag.
 ///
@@ -285,6 +284,14 @@ fn stamped_reads() {
             let t0 = sys::vdso_now_ns();
             let r = sys::dev::sensor_read(cap, &mut buf);
             let t1 = sys::vdso_now_ns();
+            if prev == 0 && matches!(ty, sys::SENSOR_TYPE_ODOM | sys::SENSOR_TYPE_ENCODER)
+                && matches!(r, Err(sys::dev::outcome::NOT_READY))
+            {
+                if round == 0 {
+                    Line::new().s(b"[CAPTEST] sensorts: ").s(name).s(b" not ready").flush();
+                }
+                continue;
+            }
             let n = match r { Ok(smp) => smp.len as isize, Err(c) => -(c as isize) };
             let ok_len = n == plen as isize;
             let ok_hdr = r.is_ok();
@@ -326,7 +333,7 @@ fn stamped_reads() {
     report(b"sensor read(IMU, 23-byte buffer) reports the 24-byte record",
            matches!(imu.map(|e| sys::dev::sensor_read(e, &mut short)), Some(Ok(smp)) if smp.len == 24), 0);
     if unsafe { FAILURES } == before {
-        sys::println(b"[CAPTEST] sensorts: 4 sensors stamped on the vDSO clock, acquired within their bound before the call (IMU ODOM ENCODER RANGE), monotonic");
+        sys::println(b"[CAPTEST] sensorts: IMU and RANGE stamped, ODOM and ENCODER stamped or not ready, samples within bound and monotonic");
     }
 }
 
@@ -400,22 +407,26 @@ fn stamped_fail(name: &[u8], what: &[u8], rc: isize) {
 }
 
 struct BlockRing {
-    ring: sys::ring::Ring,
+    ring: sys::ring::Ring<'static>,
     /// `user_data` of the last entry pushed.
     tag: core::cell::Cell<u64>,
+    /// The last entry has not completed: the data window is still its own.
+    owed: core::cell::Cell<bool>,
 }
 
 const BLOCK_WAIT_MS: u64 = 2_000;
+/// Nothing completed within [`BLOCK_WAIT_MS`].
+const NOT_COMPLETED: isize = -3;
 
 impl BlockRing {
     fn open() -> Option<BlockRing> {
-        sys::ring::setup().ok().map(|ring| BlockRing { ring, tag: core::cell::Cell::new(0) })
+        sys::ring::setup().ok().map(|ring| BlockRing { ring, tag: core::cell::Cell::new(0), owed: core::cell::Cell::new(false) })
     }
 
     /// One entry: `len` bytes (whole sectors) of the partition `badge` names,
     /// at the partition-relative `sector`. `0` when every byte moved.
     /// Otherwise the completion's errno, a negative submit, `-3` when nothing
-    /// completed within [`BLOCK_WAIT_MS`], or `-4` for another entry's completion.
+    /// completed within [`BLOCK_WAIT_MS`] (and for every later entry of this ring), or `-4` for another entry's completion.
     ///
     /// Match the completion by tag. Under `IORING_ASYNC` an admitted block
     /// entry parks: submit returns 0 and the worker posts later, while a
@@ -427,6 +438,9 @@ impl BlockRing {
         if len > self.ring.data_len() {
             return -1;
         }
+        if self.owed.get() {
+            return NOT_COMPLETED;
+        }
         if write {
             // SAFETY: the data buffer is `data_len` bytes and `len` is at most
             // that (checked above).
@@ -434,9 +448,10 @@ impl BlockRing {
         }
         let tag = self.tag.get() + 1;
         self.tag.set(tag);
-        if !self.ring.block(write, badge, 0, len as u32, sector, tag) {
+        if !self.ring.block(write, badge, 0, len as u32, u64::from(sector), tag) {
             return -1;
         }
+        self.owed.set(true);
         if let Err(e) = sys::ring::enter(&self.ring) {
             return -(e.code() as isize);
         }
@@ -444,6 +459,7 @@ impl BlockRing {
         let result = loop {
             match self.ring.pop() {
                 Some(c) if c.tag() == tag => {
+                    self.owed.set(false);
                     break match c.result() {
                         Ok(n) => n as isize,
                         Err(e) => -(e.code() as isize),
@@ -451,7 +467,7 @@ impl BlockRing {
                 }
                 // One entry is in flight. Anything else is a stray.
                 Some(_) => return -4,
-                None if waited >= BLOCK_WAIT_MS => return -3,
+                None if waited >= BLOCK_WAIT_MS => return NOT_COMPLETED,
                 None => {
                     sys::sleep(1);
                     waited += 1;
@@ -474,7 +490,7 @@ impl BlockRing {
 }
 
 /// A missing endpoint is [`O_NO_SERVER`].
-fn speed_zero(ep: Option<u32>) -> isize {
+fn speed_zero(ep: Option<azos_abi::cap::HandleWord>) -> isize {
     match ep {
         Some(ep) => oc(MotorClient::new(Regs(ep)).speed(0)),
         None => O_NO_SERVER,
@@ -535,7 +551,7 @@ pub extern "C" fn _start() -> ! {
                          br.io(true, 1, 0, &mut first), E_CAPPERMS);
             expect_errno(b"block read(part 2) [no such endpoint held] -> refused",
                          br.io(false, 3, 0, &mut back), E_CAPPERMS);
-            let sectors = |ep: u32| sys::dev::value(BlockClient::new(Ep(ep)).sectors());
+            let sectors = |ep: azos_abi::cap::HandleWord| sys::dev::value(BlockClient::new(Ep(ep)).sectors());
             report(b"sectors(part 1) is its 64 sectors", sectors(part1) == Ok(PART1_SECTORS), 0);
             let n0 = sectors(part0).unwrap_or(0) as isize;
             report(b"sectors(part 0) is the FAT32 partition, not the medium",
@@ -621,18 +637,18 @@ pub extern "C" fn _start() -> ! {
         let f = open_root(sys::cstr!(b"/fat/HELLO.TXT"), sys::OpenFlags::READ);
         report(b"file_open_typed(HELLO.TXT, O_RDONLY)", f >= 0, f);
         if f >= 0 {
-            let c = f as u32;
+            let c = f as azos_abi::cap::HandleWord;
             let mut buf = [0u8; 64];
-            let n = sys::posix::file_read_typed(c, &mut buf);
+            let n = read_at_word(c, 0, &mut buf);
             report(b"file_read_typed returns the file's own bytes",
                    n == HELLO.len() as isize && &buf[..HELLO.len()] == HELLO, n);
             expect_errno(b"file_write_typed on a READ-only cap",
-                         sys::posix::file_write_typed(c, b"x"), E_CAPPERMS);
+                         write_at_word(c, 0, b"x"), E_CAPPERMS);
 
-            expect_errno(b"close_typed(file cap)", sys::close_typed(c), 0);
+            expect_errno(b"close_typed(file cap)", sys::call_error::word_of(sys::caps::close(c)), 0);
             expect_errno(b"file_read_typed after close_typed [stale]",
-                         sys::posix::file_read_typed(c, &mut buf), E_CAPSTALE);
-            expect_errno(b"close_typed twice [stale]", sys::close_typed(c), E_CAPSTALE);
+                         read_at_word(c, 0, &mut buf), E_CAPSTALE);
+            expect_errno(b"close_typed twice [stale]", sys::call_error::word_of(sys::caps::close(c)), E_CAPSTALE);
         }
         expect_errno(b"file_open_typed with neither READ nor WRITE",
                      open_root(sys::cstr!(b"/fat/HELLO.TXT"), sys::OpenFlags::CREATE), E_INVAL);
@@ -640,21 +656,24 @@ pub extern "C" fn _start() -> ! {
         // Handle 0 names no kind. `SYS_INVOKE` refuses it as a malformed call
         // (`Invalid`, same as `send_typed(0)` in abitest), not as a stale slot.
         expect_errno(b"file_read_typed(0) [forged cap]",
-                     sys::posix::file_read_typed(0, &mut scratch), E_INVAL);
+                     sys::invoke(0, sys::invoke_abi::NODE_READ, [scratch.as_mut_ptr() as u64, scratch.len() as u64, 0, 0]).0, E_INVAL);
     }
 
     // `/fat` is shared with other gate rows, so the checks here do not
     // mutate it. Mutating FAT32 paths live in `tests/host/fs-tests` on an
     // in-memory volume. mkdir and rmdir that must succeed use tmpfs `/tmp`.
-    {
+    'names: {
         const E_NOTEMPTY: isize = -(sys::Status::NotEmpty as isize);
         const E_INVAL: isize = -(sys::Status::Invalid as isize);
         // Names sit under the task's root `Cap<Dir>`, which is read-only.
         // Write authority is the row's tree on `/fat` and its scratch.
-        let root = root_dir();
-        let rc = |r: Result<(), sys::Status>| match r { Ok(()) => 0, Err(e) => e.to_syscall_ret() as isize };
+        let Ok(root) = sys::fs::root() else {
+            report(b"fs::root() [granted]", false, 0);
+            break 'names;
+        };
+        let rc = |r: Result<(), sys::call_error::FsError>| match r { Ok(()) => 0, Err(e) => e.word() };
         let mut st = [0u8; 48];
-        let r = rc(sys::posix::statfs_at(root, sys::cstr!(b"fat"), &mut st));
+        let r = rc(sys::fs::statfs_at(root, sys::cstr!(b"fat"), &mut st));
         report(b"statfs(/fat) -> 0", r == 0, r);
         let u32_at = |o: usize| u32::from_le_bytes([st[o], st[o + 1], st[o + 2], st[o + 3]]);
         let u64_at = |o: usize| {
@@ -666,16 +685,16 @@ pub extern "C" fn _start() -> ! {
         report(b"statfs(/fat) has blocks, free <= total",
                u64_at(8) > 0 && u64_at(16) <= u64_at(8), u64_at(16) as isize);
         let mut short = [0u8; 47];
-        expect_errno(b"statfs(short buffer) -> -EINVAL", rc(sys::posix::statfs_at(root, sys::cstr!(b"fat"), &mut short)), E_INVAL);
+        expect_errno(b"statfs(short buffer) -> -EINVAL", rc(sys::fs::statfs_at(root, sys::cstr!(b"fat"), &mut short)), E_INVAL);
 
         let f = open_root(sys::cstr!(b"/fat/HELLO.TXT"), sys::OpenFlags::READ);
         if f >= 0 {
-            expect_errno(b"fsync_typed(READ-only file cap) -> 0", sys::posix::fsync_typed(f as u32), 0);
-            let _ = sys::close_typed(f as u32);
+            expect_errno(b"fsync_typed(READ-only file cap) -> 0", fsync_word(f as azos_abi::cap::HandleWord), 0);
+            let _ = sys::caps::close(f as azos_abi::cap::HandleWord);
         } else {
             report(b"file_open_typed(HELLO.TXT) for fsync", false, f);
         }
-        expect_errno(b"fsync_typed(0) [forged cap]", sys::posix::fsync_typed(0), -(sys::Status::Invalid as isize));
+        expect_errno(b"fsync_typed(0) [forged cap]", sys::invoke(0, sys::invoke_abi::NODE_FSYNC, [0; 4]).0, -(sys::Status::Invalid as isize));
 
         // The calls below need a WRITE tree over the path. QEMU grants
         // autorun `/fat` and its scratch on tmpfs. Anything else is
@@ -683,51 +702,51 @@ pub extern "C" fn _start() -> ! {
         // about whether the name exists.
         const E_ACCES: isize = -(sys::Status::Denied as isize);
         expect_errno(b"truncate(/fat/NOSUCH.TXT) -> -ENOENT [tree /fat]",
-                     rc(sys::posix::truncate_at(root, sys::cstr!(b"fat/NOSUCH.TXT"), 0)), E_NOENT);
+                     rc(sys::fs::truncate_at(root, sys::cstr!(b"fat/NOSUCH.TXT"), 0)), E_NOENT);
         // FAT32 answers this itself: the target is not an 8.3 name.
         // A missing source is `NotFound`, checked below.
         expect_errno(b"rename(/fat/NOSUCH.TXT -> /fat/not-an-8.3-name) -> -EINVAL [tree /fat]",
-                     rc(sys::posix::rename_at(root, sys::cstr!(b"fat/NOSUCH.TXT"), sys::cstr!(b"fat/not-an-8.3-name"))), E_INVAL);
+                     rc(sys::fs::rename_at(root, sys::cstr!(b"fat/NOSUCH.TXT"), sys::cstr!(b"fat/not-an-8.3-name"))), E_INVAL);
         expect_errno(b"rename(/fat/HELLO.TXT -> /nomount/X) -> -EACCES [no tree on /nomount]",
-                     rc(sys::posix::rename_at(root, sys::cstr!(b"fat/HELLO.TXT"), sys::cstr!(b"nomount/X"))), E_ACCES);
+                     rc(sys::fs::rename_at(root, sys::cstr!(b"fat/HELLO.TXT"), sys::cstr!(b"nomount/X"))), E_ACCES);
         expect_errno(b"rmdir(/tmp/captest.d/nosuchdir) -> -ENOENT",
-                     rc(sys::posix::rmdir_at(root, sys::cstr!(b"tmp/captest.d/nosuchdir"))), E_NOENT);
-        expect_errno(b"rmdir(/nosuch) -> -EACCES [no tree on /]", rc(sys::posix::rmdir_at(root, sys::cstr!(b"nosuch"))), E_ACCES);
+                     rc(sys::fs::rmdir_at(root, sys::cstr!(b"tmp/captest.d/nosuchdir"))), E_NOENT);
+        expect_errno(b"rmdir(/nosuch) -> -EACCES [no tree on /]", rc(sys::fs::rmdir_at(root, sys::cstr!(b"nosuch"))), E_ACCES);
         expect_errno(b"unlink(/nosuch/x) -> -EACCES [no tree on /nosuch]",
-                     rc(sys::posix::unlink_at(root, sys::cstr!(b"nosuch/x"))), E_ACCES);
+                     rc(sys::fs::unlink_at(root, sys::cstr!(b"nosuch/x"))), E_ACCES);
         expect_errno(b"mkdir(/captest.d) -> -EACCES [no tree on /]",
-                     rc(sys::posix::mkdir_at(root, sys::cstr!(b"captest.d"))), E_ACCES);
+                     rc(sys::fs::mkdir_at(root, sys::cstr!(b"captest.d"))), E_ACCES);
         // `RESOLVE_BENEATH`: `..` stays under the directory. `tmp/../nosuch`
         // is `/nosuch`, and there is no tree there, so it is refused. A `..`
         // above the root, and an absolute name, are refused before any
         // filesystem is asked.
         expect_errno(b"rmdir_at(root, tmp/../nosuch) -> -EACCES [no tree on /nosuch]",
-                     rc(sys::posix::rmdir_at(root, sys::cstr!(b"tmp/../nosuch"))), E_ACCES);
+                     rc(sys::fs::rmdir_at(root, sys::cstr!(b"tmp/../nosuch"))), E_ACCES);
         expect_errno(b"mkdir_at(root, ../tmp/x) -> -EINVAL [.. above the directory]",
-                     rc(sys::posix::mkdir_at(root, sys::cstr!(b"../tmp/x"))), E_INVAL);
+                     rc(sys::fs::mkdir_at(root, sys::cstr!(b"../tmp/x"))), E_INVAL);
         expect_errno(b"mkdir_at(root, tmp/../../tmp/x) -> -EINVAL [.. above the directory]",
-                     rc(sys::posix::mkdir_at(root, sys::cstr!(b"tmp/../../tmp/x"))), E_INVAL);
+                     rc(sys::fs::mkdir_at(root, sys::cstr!(b"tmp/../../tmp/x"))), E_INVAL);
         expect_errno(b"mkdir_at(root, /tmp/x) -> -EINVAL [an absolute name]",
-                     rc(sys::posix::mkdir_at(root, sys::cstr!(b"/tmp/x"))), E_INVAL);
+                     rc(sys::fs::mkdir_at(root, sys::cstr!(b"/tmp/x"))), E_INVAL);
         // The sequence runs beneath `/tmp/captest.d`. A private scratch is that
         // directory, made before this image ran, and only names beneath it are
         // writable. A shared one is `/tmp`, where the directory is made here.
         let shared = azos_limits::SHARED_TMP;
         if shared {
-            expect_errno(b"mkdir(/tmp/captest.d) [shared /tmp]", rc(sys::posix::mkdir_at(root, sys::cstr!(b"tmp/captest.d"))), 0);
+            expect_errno(b"mkdir(/tmp/captest.d) [shared /tmp]", rc(sys::fs::mkdir_at(root, sys::cstr!(b"tmp/captest.d"))), 0);
         } else {
-            expect_errno(b"mkdir(/tmp/captest.d) [no write on parent]", rc(sys::posix::mkdir_at(root, sys::cstr!(b"tmp/captest.d"))), E_ACCES);
+            expect_errno(b"mkdir(/tmp/captest.d) [no write on parent]", rc(sys::fs::mkdir_at(root, sys::cstr!(b"tmp/captest.d"))), E_ACCES);
         }
-        expect_errno(b"mkdir(/tmp/captest.d/w)", rc(sys::posix::mkdir_at(root, sys::cstr!(b"tmp/captest.d/w"))), 0);
-        expect_errno(b"mkdir(/tmp/captest.d/w/x)", rc(sys::posix::mkdir_at(root, sys::cstr!(b"tmp/captest.d/w/x"))), 0);
+        expect_errno(b"mkdir(/tmp/captest.d/w)", rc(sys::fs::mkdir_at(root, sys::cstr!(b"tmp/captest.d/w"))), 0);
+        expect_errno(b"mkdir(/tmp/captest.d/w/x)", rc(sys::fs::mkdir_at(root, sys::cstr!(b"tmp/captest.d/w/x"))), 0);
         expect_errno(b"rmdir(/tmp/captest.d/w) [not empty] -> -ENOTEMPTY",
-                     rc(sys::posix::rmdir_at(root, sys::cstr!(b"tmp/captest.d/w"))), E_NOTEMPTY);
-        expect_errno(b"rmdir(/tmp/captest.d/w/x) -> 0", rc(sys::posix::rmdir_at(root, sys::cstr!(b"tmp/captest.d/w/x"))), 0);
-        expect_errno(b"rmdir(/tmp/captest.d/w) -> 0", rc(sys::posix::rmdir_at(root, sys::cstr!(b"tmp/captest.d/w"))), 0);
+                     rc(sys::fs::rmdir_at(root, sys::cstr!(b"tmp/captest.d/w"))), E_NOTEMPTY);
+        expect_errno(b"rmdir(/tmp/captest.d/w/x) -> 0", rc(sys::fs::rmdir_at(root, sys::cstr!(b"tmp/captest.d/w/x"))), 0);
+        expect_errno(b"rmdir(/tmp/captest.d/w) -> 0", rc(sys::fs::rmdir_at(root, sys::cstr!(b"tmp/captest.d/w"))), 0);
         expect_errno(b"rmdir(/tmp/captest.d/w) again -> -ENOENT",
-                     rc(sys::posix::rmdir_at(root, sys::cstr!(b"tmp/captest.d/w"))), E_NOENT);
+                     rc(sys::fs::rmdir_at(root, sys::cstr!(b"tmp/captest.d/w"))), E_NOENT);
         if shared {
-            expect_errno(b"rmdir(/tmp/captest.d) -> 0 [shared /tmp]", rc(sys::posix::rmdir_at(root, sys::cstr!(b"tmp/captest.d"))), 0);
+            expect_errno(b"rmdir(/tmp/captest.d) -> 0 [shared /tmp]", rc(sys::fs::rmdir_at(root, sys::cstr!(b"tmp/captest.d"))), 0);
         }
 
         // `mkdir` and `unlink` hit FAT32 under `/fat`, not only the ramfs,
@@ -736,30 +755,31 @@ pub extern "C" fn _start() -> ! {
         const E_EXIST: isize = -(sys::Status::Exists as isize);
         const E_ISDIR: isize = -(sys::Status::IsDir as isize);
         expect_errno(b"mkdir(/fat/HERMD) -> 0 [FAT32]",
-                     rc(sys::posix::mkdir_at(root, sys::cstr!(b"fat/HERMD"))), 0);
+                     rc(sys::fs::mkdir_at(root, sys::cstr!(b"fat/HERMD"))), 0);
         expect_errno(b"mkdir(/fat/HERMD) again -> -EEXIST",
-                     rc(sys::posix::mkdir_at(root, sys::cstr!(b"fat/HERMD"))), E_EXIST);
+                     rc(sys::fs::mkdir_at(root, sys::cstr!(b"fat/HERMD"))), E_EXIST);
         expect_errno(b"unlink(/fat/HERMD) [a directory] -> -EISDIR",
-                     rc(sys::posix::unlink_at(root, sys::cstr!(b"fat/HERMD"))), E_ISDIR);
+                     rc(sys::fs::unlink_at(root, sys::cstr!(b"fat/HERMD"))), E_ISDIR);
         expect_errno(b"unlink(/fat/NOSUCH.TXT) -> -ENOENT [FAT32]",
-                     rc(sys::posix::unlink_at(root, sys::cstr!(b"fat/NOSUCH.TXT"))), E_NOENT);
+                     rc(sys::fs::unlink_at(root, sys::cstr!(b"fat/NOSUCH.TXT"))), E_NOENT);
         expect_errno(b"rename(/fat/NOSUCH.TXT -> /fat/NEWNAME.TXT) -> -ENOENT [real errno]",
-                     rc(sys::posix::rename_at(root, sys::cstr!(b"fat/NOSUCH.TXT"), sys::cstr!(b"fat/NEWNAME.TXT"))), E_NOENT);
+                     rc(sys::fs::rename_at(root, sys::cstr!(b"fat/NOSUCH.TXT"), sys::cstr!(b"fat/NEWNAME.TXT"))), E_NOENT);
         let hf = open_root(sys::cstr!(b"/fat/HERMF.TXT"), sys::OpenFlags::WRITE | sys::OpenFlags::CREATE);
         report(b"file_open_typed(/fat/HERMF.TXT, CREATE) [tree /fat]", hf >= 0, hf);
         if hf >= 0 {
-            expect_errno(b"file_write_typed(HERMF.TXT, 1 byte)", sys::posix::file_write_typed(hf as u32, b"x"), 1);
-            expect_errno(b"close_typed(HERMF.TXT)", sys::close_typed(hf as u32), 0);
+            expect_errno(b"file_write_typed(HERMF.TXT, 1 byte)", write_at_word(hf as azos_abi::cap::HandleWord, 0, b"x"), 1);
+            expect_errno(b"close_typed(HERMF.TXT)", sys::call_error::word_of(sys::caps::close(hf as azos_abi::cap::HandleWord)), 0);
         }
         expect_errno(b"unlink(/fat/HERMF.TXT) -> 0 [FAT32]",
-                     rc(sys::posix::unlink_at(root, sys::cstr!(b"fat/HERMF.TXT"))), 0);
+                     rc(sys::fs::unlink_at(root, sys::cstr!(b"fat/HERMF.TXT"))), 0);
         expect_errno(b"unlink(/fat/HERMF.TXT) again -> -ENOENT",
-                     rc(sys::posix::unlink_at(root, sys::cstr!(b"fat/HERMF.TXT"))), E_NOENT);
+                     rc(sys::fs::unlink_at(root, sys::cstr!(b"fat/HERMF.TXT"))), E_NOENT);
         expect_errno(b"rmdir(/fat/HERMD) -> 0 [FAT32]",
-                     rc(sys::posix::rmdir_at(root, sys::cstr!(b"fat/HERMD"))), 0);
+                     rc(sys::fs::rmdir_at(root, sys::cstr!(b"fat/HERMD"))), 0);
     }
 
     filemap::run();
+    no_network::run();
 
     // Gpio, I2c and Pwm are hosted by the kernel. The task reaches one
     // through the endpoint its row grants; the badge is the resource. The
@@ -772,26 +792,26 @@ pub extern "C" fn _start() -> ! {
         // `i2c.0.0x68` — the simulated MPU-6050.
         let imu_badge = sys::dev::i2c::badge(0, 0x68);
 
-        let pwm_free   = sys::dev::lookup(PWM, 4);
+        let pwm_free   = sys::dev::lookup(PWM, 6);
         let pwm_motor  = sys::dev::lookup(PWM, 0);
-        let gpio_free  = sys::dev::lookup(GPIO, 20);
+        let gpio_free  = sys::dev::lookup(GPIO, 22);
         let gpio_motor = sys::dev::lookup(GPIO, 0);
         let i2c_imu    = sys::dev::lookup(I2C, imu_badge);
-        report(b"lookup(pwm.4) [granted]",       pwm_free.is_some(),   0);
+        report(b"lookup(pwm.6) [granted]",       pwm_free.is_some(),   0);
         report(b"lookup(pwm.0) [granted]",       pwm_motor.is_some(),  0);
-        report(b"lookup(gpio.20) [granted]",     gpio_free.is_some(),  0);
+        report(b"lookup(gpio.22) [granted]",     gpio_free.is_some(),  0);
         report(b"lookup(gpio.0) [granted]",      gpio_motor.is_some(), 0);
         report(b"lookup(i2c.0.0x68) [granted]",  i2c_imu.is_some(),    0);
 
         // Write, then read, through two ops. A handler that always returns 0
-        // fails the read-back. Pin 20 belongs to nothing else on this machine.
+        // fails the read-back. Pin 22 belongs to nothing else on this machine.
         if let Some(ep) = gpio_free {
             let mut g = GpioClient::new(Regs(ep));
-            expect_allowed(b"gpio set_dir(20, output)", oc(g.set_dir(sys::dev::gpio::DIR_OUTPUT)));
-            expect_allowed(b"gpio write(20, 1)", oc(g.write(1)));
-            expect_errno(b"gpio read(20) -> 1", val(g.read()), 1);
-            expect_allowed(b"gpio write(20, 0)", oc(g.write(0)));
-            expect_errno(b"gpio read(20) -> 0", val(g.read()), 0);
+            expect_allowed(b"gpio set_dir(22, output)", oc(g.set_dir(sys::dev::gpio::DIR_OUTPUT)));
+            expect_allowed(b"gpio write(22, 1)", oc(g.write(1)));
+            expect_errno(b"gpio read(22) -> 1", val(g.read()), 1);
+            expect_allowed(b"gpio write(22, 0)", oc(g.write(0)));
+            expect_errno(b"gpio read(22) -> 0", val(g.read()), 0);
         }
 
         // WHO_AM_I on an MPU-6050 is register 0x75 and reads 0x68, its own
@@ -814,10 +834,10 @@ pub extern "C" fn _start() -> ! {
         // is all that can be checked. The refusal below is the other observable.
         if let Some(ep) = pwm_free {
             let mut p = PwmClient::new(Regs(ep));
-            expect_allowed(b"pwm set_period(ch4)", oc(p.set_period(20_000_000)));
-            expect_allowed(b"pwm enable(ch4)", oc(p.enable()));
-            expect_allowed(b"pwm set_duty_pct(ch4, 40)", oc(p.set_duty_pct(40)));
-            expect_allowed(b"pwm disable(ch4)", oc(p.disable()));
+            expect_allowed(b"pwm set_period(ch6)", oc(p.set_period(20_000_000)));
+            expect_allowed(b"pwm enable(ch6)", oc(p.enable()));
+            expect_allowed(b"pwm set_duty_pct(ch6, 40)", oc(p.set_duty_pct(40)));
+            expect_allowed(b"pwm disable(ch6)", oc(p.disable()));
         }
 
         // These four hold a granted capability for a resource the drivetrain
@@ -957,7 +977,7 @@ pub extern "C" fn _start() -> ! {
     // SAFETY: the syscall takes plain integers; the vDSO data page is mapped read-only in every native task.
     let (rc, flags) = unsafe {
         (raw_syscall3(116, 1, 0x0001_0001, 0x3),
-         core::ptr::read_volatile((azos_abi::vdso::VDSO_USER_BASE + azos_abi::vdso::VDSO_FLAGS_OFFSET) as *const u32))
+         core::ptr::read_volatile((sys::vdso_user_base() + azos_abi::vdso::VDSO_FLAGS_OFFSET) as *const u32))
     };
     let want = if flags & azos_abi::vdso::VDSO_FLAG_SYSCALL_VDSO_ONLY != 0 { sys::Status::Denied } else { sys::Status::Unsupported };
     report(b"SYS_CAP_GRANT is refused", rc == -(want as isize), rc);
@@ -1030,8 +1050,8 @@ pub extern "C" fn _start() -> ! {
     // Those refusals stay last: denial records are bounded.
     irq_section();
 
-    // `DOMAIN_MMIO_MAP` takes a device handle on the hardware bus, never an
-    // address. The capability says whether the window may be written.
+    // `DEVICE_MMIO_MAP` is an op of the device's capability, never of an
+    // address or a bus number. It says whether the window may be written.
     // `mmio.<selector>` names a device by what it is (`cap_seed.rs`). This
     // program gets READ on a device nothing drives (riscv64 the
     // `sifive,test1` finisher, aarch64 the PL061) and READ|WRITE on the
@@ -1047,11 +1067,7 @@ pub extern "C" fn _start() -> ! {
     sys::println(b"[CAPTEST] skip: mmio by device handle (x86_64: no device of the hardware bus granted)");
     #[cfg(not(target_arch = "x86_64"))]
     {
-        const ACCESS_READ: u64 = CapPerms::READ.bits() as u64;
-        const E_INVAL: isize = -(sys::Status::Invalid as isize);
-        // Dispatch writes this refusal (`dispatch.rs`'s `E_PERM`). It is not
-        // the handlers' -99 that this file calls `E_PERM`.
-        const E_PERM_DISPATCH: isize = -1;
+        const E_CAP_PERMS: isize = -(sys::Status::CapPerms as isize);
 
         let ro = device_handle(rtc::RO_DEVICE);
         let rw = device_handle(rtc::DEVICE);
@@ -1063,7 +1079,7 @@ pub extern "C" fn _start() -> ! {
             let va = mmio_word(&ro_dev, CapPerms::READ);
             report(b"mmio_map(device, READ) [granted, read-only]", va > 0, va);
             expect_errno(b"mmio_map(device, READ|WRITE) [capability carries READ only]",
-                         mmio_word(&ro_dev, CapPerms::RW), E_PERM_DISPATCH);
+                         mmio_word(&ro_dev, CapPerms::RW), E_CAP_PERMS);
             let va = mmio_word(&rw_dev, CapPerms::READ);
             report(b"mmio_map(RTC, READ) [granted READ|WRITE]", va > 0, va);
             if va > 0 {
@@ -1079,13 +1095,9 @@ pub extern "C" fn _start() -> ! {
                        (low | high) != 0, high as isize);
             }
             if let Some(other) = device_handle_not(&[rtc::DEVICE, rtc::RO_DEVICE]) {
-                expect_errno(b"mmio_map(ungranted device, READ)",
-                             mmio_map_raw(other, ACCESS_READ), E_PERM_DISPATCH);
+                expect_errno(b"device::open(ungranted device)",
+                             mmio_word(&sys::device::open(other as u32), CapPerms::READ), -(sys::Status::NotFound as isize));
             }
-            // 4 GiB above a granted handle. The handle is range-checked as a
-            // whole, so it cannot alias a smaller one.
-            expect_errno(b"mmio_map(handle + 2^32, READ) [no alias]",
-                         mmio_map_raw(rw + (1 << 32), ACCESS_READ), E_INVAL);
         }
     }
 
@@ -1236,7 +1248,7 @@ fn port_rc(r: &Result<sys::Cap<sys::targets::Port>, sys::call_error::PortError>)
 /// or `None` if nothing arrived. `port::wait` is not the timeout: it
 /// gives up after eight empty blocks, not a clock this test controls.
 #[cfg(not(target_arch = "x86_64"))]
-fn poll_event(port: &sys::Cap<sys::targets::Port>, ms: u64) -> Option<(u8, u32, u64)> {
+fn poll_event(port: &sys::Cap<sys::targets::Port>, ms: u64) -> Option<(u8, u64, u64)> {
     let mut waited = 0;
     loop {
         if let Ok(Some(ev)) = sys::port::poll(port.as_ref()) {
@@ -1306,14 +1318,6 @@ fn mmio_word(dev: &Result<sys::device::Device, sys::call_error::DeviceError>, ac
     }
 }
 
-/// `DOMAIN_MMIO_MAP` on a handle no typed `Device` stands for. Either the
-/// task has no capability for that device, or the word is past 32 bits.
-/// Returns the kernel's refusal.
-#[cfg(not(target_arch = "x86_64"))]
-fn mmio_map_raw(handle: u64, access: u64) -> isize {
-    sys::invoke(azos_abi::invoke::DOMAIN_SELF.as_raw(), azos_abi::invoke::DOMAIN_MMIO_MAP, [handle, access, 0, 0]).0
-}
-
 /// 0 when the line is live, 1 when it is held, or the negative status.
 #[cfg(not(target_arch = "x86_64"))]
 fn ack_word(line: sys::CapRef<'_, sys::targets::Irq>) -> isize {
@@ -1353,7 +1357,7 @@ fn irq_section() {
 fn irq_section() {
     const SRC_IRQ: u8 = sys::PORT_EVENT_IRQ;
     let line = rtc::LINE;
-    let want = Some((SRC_IRQ, line, IRQ_KEY));
+    let want = Some((SRC_IRQ, u64::from(line), IRQ_KEY));
 
     let irq_cap = sys::device::irq(line);
     report(b"irq: cap_lookup(Irq, RTC line) [granted]", irq_cap.is_ok(), cap_word(&irq_cap));
@@ -1371,13 +1375,11 @@ fn irq_section() {
     Line::new().s(b"[CAPTEST] irq: device ").s(rtc::NAME).s(b", line ").i(line as isize).flush();
     rtc::quiet(va);
 
-    // Bound with an op of the line's own capability. The value is the CPU
-    // the line was routed to.
-    let rc = sys::device::irq_bind(irq_line, port.as_ref(), IRQ_KEY, None).map_or_else(|e| -(e.code() as isize), |c| c as isize);
-    report(b"irq: irq_bind(RTC line, port) -> CPU", rc >= 0, rc);
-    if rc < 0 {
-        return;
-    }
+    let bound = sys::device::irq_bind(irq_line, port.as_ref(), IRQ_KEY, None);
+    let rc = bound.as_ref().map_or_else(|e| -(e.code() as isize), |b| b.as_ref().map_or(0, |c| c.raw() as isize));
+    report(b"irq: irq_bind(RTC line, port) -> binding cap", rc > 0, rc);
+    let Ok(binding) = bound else { return };
+    let irq_line = binding.as_ref().map_or(irq_line, |b| b.as_ref());
 
     report(b"irq: RTC alarm raised", rtc::fire(va), 0);
     let first = poll_event(&port, 2000);
@@ -1442,7 +1444,7 @@ fn absent_line(port: &sys::Cap<sys::targets::Port>) {
     let Ok(absent_cap) = absent_cap else { return };
     expect_errno(b"irq: irq_bind(absent line) -> -ENODEV",
                  sys::device::irq_bind(absent_cap, port.as_ref(), IRQ_KEY, None)
-                     .map_or_else(|e| -(e.code() as isize), |c| c as isize),
+                     .map_or_else(|e| -(e.code() as isize), |_| 0),
                  E_NODEV);
 }
 
@@ -1468,9 +1470,21 @@ fn open_root(path: &[u8], flags: sys::OpenFlags) -> isize {
     sys::fs::open_root(path, flags).map_or_else(|e| e.word(), |f| f.into_raw() as isize)
 }
 
-/// The root directory's handle word, 0 without one.
-fn root_dir() -> u32 {
-    sys::fs::root().map_or(0, |d| d.raw())
+/// A file handle word as the borrowed handle its kind tag names: a closed one too, which the kernel refuses.
+fn file_of(c: azos_abi::cap::HandleWord) -> Result<sys::CapRef<'static, sys::targets::File>, isize> {
+    sys::CapRef::from_raw(c).ok_or(-(sys::Status::CapKind as isize))
+}
+
+fn read_at_word(c: azos_abi::cap::HandleWord, at: u64, buf: &mut [u8]) -> isize {
+    file_of(c).and_then(|f| sys::fs::read_at(f, at, buf).map(|n| n as isize).map_err(|e| e.word())).unwrap_or_else(|e| e)
+}
+
+fn write_at_word(c: azos_abi::cap::HandleWord, at: u64, buf: &[u8]) -> isize {
+    file_of(c).and_then(|f| sys::fs::write_at(f, at, buf).map(|n| n as isize).map_err(|e| e.word())).unwrap_or_else(|e| e)
+}
+
+fn fsync_word(c: azos_abi::cap::HandleWord) -> isize {
+    file_of(c).and_then(|f| sys::fs::fsync(f).map(|()| 0).map_err(|e| e.word())).unwrap_or_else(|e| e)
 }
 
 fn map_word(len: u64, prot: sys::Prot) -> isize {

@@ -3,3 +3,4 @@
 # Files a lint of this area reads that its gate_tier.sh block does not name: path, TAB, lint.
 tools/lint/pt_writes.tsv	pt writes lint
 tools/lint/unsafe_budget.py	unsafe location
+tools/lint/unsafe_budget.py	unsafe rule

@@ -1,73 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! One task JPEG-encodes each frame a single time. A ring-3 `Frame` reader takes the newest frame it has not seen, and does not wait on capture.
-//! With a USB camera (`USB_UVC`) the video class writes the camera's frames into the same pool from the `usb` task (`azos_cam_ring::FrameSink`). This task stays idle.
-//! The task does not wait on a reader. Under `FRAME_POOL_OVERWRITE_OLDEST` a slow TCP sender drops only frames it would have skipped.
+//! The CSI test-pattern capture task: one JPEG encode per frame into the frame pool. A ring-3 `Frame` reader takes the newest frame it has not seen, and does not wait on capture.
+//! With a USB camera as the source (`USB_UVC`) this task stays idle. It does not wait on a reader: under `FRAME_POOL_OVERWRITE_OLDEST` a slow TCP sender drops only frames it would have skipped.
 
 use crate::kprintln;
-use azos_cam_ring::{NoRoom, Policy};
-use azos_syscall::frame_host::{self as frames, POOL};
+use azos_syscall::frame_host::POOL;
 #[cfg(feature = "ktest")]
-use azos_syscall::frame_host::LINK;
-use azos_drv_sensor::csi::{self, JPEG_MAX_SIZE};
+use azos_syscall::frame_host::{self as frames, LINK};
+use azos_drv_sensor::csi;
 use azos_time::vdso_ns;
-use azos_ipc::memobj::{memobj_create_kernel, MemPerms, MemSpec, MAX_MEMOBJ_PAGES};
 #[cfg(feature = "ktest")]
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-/// Has to hold a JPEG, and on USB a YUY2 frame at the JPEG path's capture size.
-const _: () = assert!(frames::BYTES >= JPEG_MAX_SIZE, "FRAME_BYTES is below a JPEG of the capture path");
-#[cfg(feature = "usb-uvc")]
-const _: () = assert!(frames::BYTES >= 2 * csi::JPEG_CAP_W * csi::JPEG_CAP_H, "FRAME_BYTES is below a raw frame of the USB camera");
-
-const BUFFER_PAGES: usize = frames::BYTES.div_ceil(azos_arch::PAGE_SIZE);
-const _: () = assert!(BUFFER_PAGES <= MAX_MEMOBJ_PAGES, "FRAME_BYTES is more than one memory object holds");
-const PER_OBJECT: usize = MAX_MEMOBJ_PAGES / BUFFER_PAGES;
-/// Quarter of the memory-object table. The rest stays with the kernel and with tasks.
-const OBJECT_BUDGET: usize = if azos_mm::memobj::MAX_MEMOBJS >= 4 { azos_mm::memobj::MAX_MEMOBJS / 4 } else { 1 };
-
-/// On attach, if the pool is empty (`frames::set_lend`), lend up to [`OBJECT_BUDGET`] kernel-owned contiguous objects, packed with as many buffers as fit. A failed lend is retried on a later attach, up to `frames::LEND_TRIES`.
-/// Too few buffers for the readers: give the objects back and leave the camera with no readers.
-fn lend_buffers() {
-    let mut bases = [0usize; frames::SLOTS];
-    let mut objects = [0u32; OBJECT_BUDGET];
-    let (mut n, mut made) = (0, 0);
-    while n < frames::SLOTS && made < OBJECT_BUDGET {
-        let here = (frames::SLOTS - n).min(PER_OBJECT);
-        let Some((obj, phys)) = memobj_create_kernel(here * BUFFER_PAGES, &MemSpec::contig(MemPerms::ReadWrite, false)) else {
-            break;
-        };
-        objects[made] = obj;
-        made += 1;
-        let base = azos_mm::addr::phys_to_virt(phys) as usize;
-        for k in 0..here {
-            bases[n + k] = base + k * BUFFER_PAGES * azos_arch::PAGE_SIZE;
-        }
-        n += here;
-    }
-    match POOL.install(&bases[..n]) {
-        Ok(used) => kprintln!("[CAM] frame pool: {} buffers of {} B, {}", used, frames::BYTES, match POOL.policy() {
-            Policy::OverwriteOldest => "overwrite-oldest",
-            Policy::Backpressure => "backpressure",
-        }),
-        Err(NoRoom) => {
-            for obj in &objects[..made] {
-                let _ = azos_ipc::memobj::memobj_release_ref(azos_ipc::memobj::MEMOBJ_KERNEL_OWNER, *obj);
-            }
-            azos_syscall::frame_host::refuse_pool(n);
-            azos_records::kerr!("[CAM] no memory for the frame pool ({} of {} buffers): refused, failed lends so far {}", n, frames::SLOTS, frames::lend_failures() + 1);
-        }
-    }
-}
-
 /// 0 until the capture task runs. An attach wakes it out of an idle block.
 static CAPTURE_TID: AtomicU32 = AtomicU32::new(0);
 
-/// First reader: start USB streaming, and wake the capture task if it is parked.
-fn wake_producers(first: bool) {
-    #[cfg(feature = "usb-uvc")]
-    crate::boot::usb::uvc_kick();
+/// The first reader wakes the task if it is parked.
+pub(super) fn wake_capture(first: bool) {
     let tid = CAPTURE_TID.load(Ordering::Acquire);
     if first && tid != 0 {
         azos_sched::scheduler::wake_task_by_tid(
@@ -124,7 +74,7 @@ fn camera_with_frame<R>(f: impl FnOnce(&[u8], u64) -> R) -> Option<R> {
 #[cold]
 fn own_encode<R>(f: impl FnOnce(&[u8], u64) -> R) -> Option<R> {
     static BUSY: AtomicBool = AtomicBool::new(false);
-    static mut SCRATCH: [u8; JPEG_MAX_SIZE] = [0; JPEG_MAX_SIZE];
+    static mut SCRATCH: [u8; csi::JPEG_MAX_SIZE] = [0; csi::JPEG_MAX_SIZE];
     if BUSY.swap(true, Ordering::Acquire) {
         return None;
     }
@@ -136,9 +86,8 @@ fn own_encode<R>(f: impl FnOnce(&[u8], u64) -> R) -> Option<R> {
     r
 }
 
+/// After `camera_pool_init`, which installs the wake that unparks this task.
 pub(crate) fn camera_capture_init() {
-    frames::set_lend(lend_buffers);
-    frames::set_producer_wake(wake_producers);
     azos_sched::task_create("cam-capture", camera_capture_task, 0, azos_sched::DEFAULT_PRIORITY);
 }
 

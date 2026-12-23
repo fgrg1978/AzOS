@@ -9,4 +9,3 @@ formal/**	docs-editor
 .cargo/**	docs-editor
 .gitignore	docs-editor
 .gitattributes	docs-editor
-tools/gate/rows/docs-editor.{sh,tsv,d/**}	docs-editor

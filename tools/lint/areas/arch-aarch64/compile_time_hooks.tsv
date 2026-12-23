@@ -43,3 +43,4 @@ hyp-pt-probe	pending
 hyp-secondary-text-probe	pending	
 hyp-secondary-guard-probe	pending	
 hyp-cpu-on-probe	pending	
+its-six-device-probe	pending	kernel/src/entry/aarch64/ext/its_route.rs and kernel/src/boot/pci.rs: boot-only ITS probe

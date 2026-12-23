@@ -4,7 +4,7 @@
 
 use super::*;
 use azos_pkg::container::ParseError;
-use azos_pkg::meta::{Meta, MetaError};
+use azos_pkg::meta::{Meta, MetaError, LONG_IMAGE_NAME_META_MINOR, LONG_IMAGE_STEM_MAX, META_FORMAT_MINOR};
 use azos_pkg::Package;
 
 #[test]
@@ -109,4 +109,98 @@ fn a_malformed_metadata_is_refused() {
         .collect();
     let head = Spec::acme().meta().split("[image.").next().unwrap().to_string();
     assert_eq!(Meta::parse(format!("{head}{many}").as_bytes()).map(|_| ()), Err(MetaError::TooMany));
+}
+
+#[test]
+fn object_section_needs_known_kind() {
+    for kind in ["", "unknown", "\"\""] {
+        assert_eq!(meta_with(|t| format!("{t}\n[object.x]\nkind = {kind}\n")), Err(MetaError::Value));
+    }
+    assert_eq!(meta_with(|t| format!("{t}\n[object.x]\n")), Err(MetaError::Missing));
+    for kind in ["driver", "firmware", "module"] {
+        assert_eq!(meta_with(|t| format!("{t}\n[object.x]\nkind = {kind}\n")), Err(MetaError::Reserved));
+    }
+}
+
+/// **Discriminates.** A driver manifest is refused as reserved whatever place it names, and `place` outside the manifest is an unknown key.
+#[test]
+fn driver_manifest_is_reserved() {
+    for place in ["kernel", "ring3", "lx", "lxvm", "lxvm-user"] {
+        assert_eq!(meta_with(|t| format!("{t}\n[driver]\nplace = \"{place}\"\n")), Err(MetaError::Reserved), "{place}");
+    }
+    assert_eq!(meta_with(|t| format!("{t}\nplace = \"lxvm\"\n")), Err(MetaError::Unknown));
+}
+
+#[test]
+fn path_not_object_name() {
+    for name in ["../x", "x/y", "x\\y", ".", "..", ""] {
+        assert_eq!(meta_with(|t| format!("{t}\n[object.{name}]\nkind = firmware\n")), Err(MetaError::Value));
+    }
+}
+
+fn with_format(v: &str) -> Result<(), MetaError> {
+    meta_with(|t| t.replacen("format = 1", &format!("format = {v}"), 1))
+}
+
+/// The version is the string `"1.0"`; the bare major `1` still reads.
+#[test]
+fn string_metadata_version_read() {
+    assert_eq!(with_format("\"1.0\""), Ok(()));
+    assert_eq!(with_format("\"1.1\""), Ok(()));
+    assert_eq!(with_format("1"), Ok(()));
+    let beyond = format!("\"1.{}\"", META_FORMAT_MINOR + 1);
+    for v in [beyond.as_str(), "\"2.0\"", "\"1\"", "\"1.\"", "\".0\"", "\"1.0.0\"", "\"01.0\"", "\"\"", "\"1.0"] {
+        assert_eq!(with_format(v), Err(MetaError::Format), "{v}");
+    }
+}
+
+/// An unquoted `1.0` is a float to a TOML reader (1.10 reads as 1.1): refused with the error that names the fix.
+#[test]
+fn float_metadata_version_refused() {
+    for v in ["1.0", "1.1", "1.10", "2.0", "1.", "1.x"] {
+        assert_eq!(with_format(v), Err(MetaError::FormatWriteAsString), "{v}");
+    }
+    assert_eq!(with_format(".5"), Err(MetaError::Format));
+}
+
+const LONG: &str = "ACME_VISION_DAEMON.ELF";
+
+fn long_meta(minor: u32) -> String {
+    let head = format!("format = \"1.{minor}\"\n");
+    Spec::acme().meta().replacen("format = 1\n", &head, 1).replace("ACME.ELF", LONG)
+}
+
+/// **A long image name needs its minor**: below it the name is 8.3.
+///
+/// **Canary.** `pkg-long-name-any-minor-canary`: the long form is read at every minor.
+#[test]
+fn long_name_needs_its_minor() {
+    assert_eq!(Meta::parse(long_meta(1).as_bytes()).map(|_| ()), Err(MetaError::Value));
+    let text = long_meta(LONG_IMAGE_NAME_META_MINOR);
+    let m = Meta::parse(text.as_bytes()).unwrap();
+    assert_eq!(m.images()[0].name, LONG);
+}
+
+/// **A long name has its bound and its alphabet**: the stem is as long as a row name allows, upper case.
+#[test]
+fn long_name_is_bounded() {
+    let named = |n: &str| long_meta(LONG_IMAGE_NAME_META_MINOR).replace(LONG, n);
+    let at = format!("{}.ELF", "A".repeat(LONG_IMAGE_STEM_MAX));
+    assert!(Meta::parse(named(&at).as_bytes()).is_ok());
+    let over = format!("{}.ELF", "A".repeat(LONG_IMAGE_STEM_MAX + 1));
+    for bad in [over.as_str(), ".ELF", "acme_vision_daemon.ELF", "ACME-VISION.ELF", "ACME_VISION_DAEMON.BIN", "../ACME_VISION.ELF"] {
+        assert_eq!(Meta::parse(named(bad).as_bytes()).map(|_| ()), Err(MetaError::Value), "{bad}");
+    }
+}
+
+/// **A set's `row` names a long image** the way the image is named.
+#[test]
+fn long_name_row_key() {
+    let text = format!(
+        "{}\n[image.HELPER.ELF]\nrow = \"{LONG}\"\nsize = 1\nsha256 = \"{}\"\n",
+        long_meta(LONG_IMAGE_NAME_META_MINOR),
+        "00".repeat(32)
+    );
+    let m = Meta::parse(text.as_bytes()).unwrap();
+    assert_eq!(m.images()[1].row_name(), LONG);
 }

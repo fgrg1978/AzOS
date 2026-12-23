@@ -71,6 +71,18 @@ config ACCEL_DOMAIN_SLICE_US
     help
       The cap on the time share one Domain holds per ACCEL_PERIOD_US.
 
+config ACCEL_JOB_MAX_DIM
+    int "Accelerator job: largest dimension"
+    depends on ACCEL
+    range 16 16777216
+    default 4096 if HWCLASS_EMBEDDED
+    default 65536
+    help
+      The largest m, n or k a job may name; a job above it completes
+      BAD_ARGUMENT before the device is touched. The arena bounds the bytes a
+      job reads and writes; this bounds how long one job can be on a device
+      with a large arena.
+
 config ACCEL_EXAMPLE
     bool "Start the accelerator example at boot"
     depends on ACCEL_BACKEND_SOFT

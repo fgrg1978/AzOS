@@ -21,14 +21,24 @@ core::arch::global_asm!(
     ".pushsection .rodata.x86_ring3_code, \"a\"",
     ".globl x86_ring3_code_start",
     ".globl x86_ring3_code_end",
+    // A call refuses a register it does not name unless it is zero.
+    ".macro x86_ring3_no_args",
+    "    xorl %edi, %edi",
+    "    xorl %esi, %esi",
+    "    xorl %edx, %edx",
+    "    xorl %r10d, %r10d",
+    "    xorl %r8d, %r8d",
+    "    xorl %r9d, %r9d",
+    ".endm",
     "x86_ring3_code_start:",
     "    subq $64, %rsp",
     "    movabsq ${result}, %r15",
     "    movabsq ${mark}, %rax",
     "    movq %rax, %xmm0",
-    "    movl ${getpid}, %eax",
+    "    x86_ring3_no_args",
+    "    movl ${yield_}, %eax",
     "    leaq 8f(%rip), %r12",
-    "    movabsq ${getpid_e}, %r11",
+    "    movabsq ${yield__e}, %r11",
     "    jmp *%r11",
     "8:",
     "    movq %rax, 0(%r15)",
@@ -37,15 +47,16 @@ core::arch::global_asm!(
     "    cmpq %rcx, %rbx",
     "    jne 9f",
     "    movq $1, 8(%r15)",
+    "    x86_ring3_no_args",
     "    movl ${foreign_entry}, %eax",
     "    movl ${entry}, %edi",
-    "    xorl %esi, %esi",
     "    leaq 8f(%rip), %r12",
     "    movabsq ${foreign_entry_e}, %r11",
     "    jmp *%r11",
     "8:",
     "    testq %rax, %rax",
     "    jnz 9f",
+    "    x86_ring3_no_args",
     "    movl ${foreign_fork}, %eax",
     "    leaq 8f(%rip), %r12",
     "    movabsq ${foreign_fork_e}, %r11",
@@ -69,6 +80,7 @@ core::arch::global_asm!(
     "8:",
     "    cmpq %r14, %rax",
     "    je 2f",
+    "    x86_ring3_no_args",
     "    movl ${yield_}, %eax",
     "    leaq 8f(%rip), %r12",
     "    movabsq ${yield__e}, %r11",
@@ -113,9 +125,8 @@ core::arch::global_asm!(
     mark = const MARK,
     done = const DONE,
     bad = const BAD,
-    getpid = const azos_abi::syscall_nr::SYS_GETPID,
     invoke = const azos_abi::syscall_nr::SYS_INVOKE,
-    self_ = const azos_abi::invoke::DOMAIN_SELF.as_raw(),
+    self_ = const azos_abi::invoke::DOMAIN_SELF.to_word(),
     foreign_entry = const azos_abi::syscall_nr::SYS_FOREIGN_ENTRY,
     foreign_fork = const azos_abi::syscall_nr::SYS_FOREIGN_FORK,
     entry = const CODE_VA,
@@ -123,12 +134,11 @@ core::arch::global_asm!(
     wait_ns = const 1_000_000_000u64,
     yield_ = const azos_abi::syscall_nr::SYS_YIELD,
     exit = const azos_abi::syscall_nr::SYS_EXIT,
-    exit_e = const azos_abi::vdso::syscall_entry(azos_abi::syscall_nr::SYS_EXIT),
-    foreign_entry_e = const azos_abi::vdso::syscall_entry(azos_abi::syscall_nr::SYS_FOREIGN_ENTRY),
-    foreign_fork_e = const azos_abi::vdso::syscall_entry(azos_abi::syscall_nr::SYS_FOREIGN_FORK),
-    getpid_e = const azos_abi::vdso::syscall_entry(azos_abi::syscall_nr::SYS_GETPID),
-    invoke_e = const azos_abi::vdso::syscall_entry(azos_abi::syscall_nr::SYS_INVOKE),
-    yield__e = const azos_abi::vdso::syscall_entry(azos_abi::syscall_nr::SYS_YIELD),
+    exit_e = const azos_abi::vdso::syscall_entry_at(azos_abi::vdso::VDSO_USER_BASE, azos_abi::syscall_nr::SYS_EXIT),
+    foreign_entry_e = const azos_abi::vdso::syscall_entry_at(azos_abi::vdso::VDSO_USER_BASE, azos_abi::syscall_nr::SYS_FOREIGN_ENTRY),
+    foreign_fork_e = const azos_abi::vdso::syscall_entry_at(azos_abi::vdso::VDSO_USER_BASE, azos_abi::syscall_nr::SYS_FOREIGN_FORK),
+    invoke_e = const azos_abi::vdso::syscall_entry_at(azos_abi::vdso::VDSO_USER_BASE, azos_abi::syscall_nr::SYS_INVOKE),
+    yield__e = const azos_abi::vdso::syscall_entry_at(azos_abi::vdso::VDSO_USER_BASE, azos_abi::syscall_nr::SYS_YIELD),
     options(att_syntax),
 );
 
@@ -195,13 +205,13 @@ azos_ktest::ktest_late! {
         azos_sched::task_create("x86-ring3", user_task, 0, azos_sched::DEFAULT_PRIORITY);
         crate::ktest::wait("the ring-3 process never wrote its verdict", || result(4) != 0)?;
         if result(4) == BAD {
-            return Err("ring 3: XMM0 changed across SYS_GETPID, or the fork failed");
+            return Err("ring 3: XMM0 changed across SYS_YIELD, or the fork failed");
         }
         if result(4) != DONE {
             return Err("ring 3: the verdict word is neither done nor bad");
         }
-        if result(0) == 0 || result(0) > u32::MAX as u64 {
-            return Err("SYS_GETPID returned no TID");
+        if result(0) != 0 {
+            return Err("SYS_YIELD did not answer 0");
         }
         if result(1) != 1 {
             return Err("XMM0 did not survive the syscall");

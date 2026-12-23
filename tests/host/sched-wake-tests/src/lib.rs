@@ -56,6 +56,10 @@ mod domain_death;
 mod domain_narrow;
 #[cfg(test)]
 mod domain_receipts;
+#[cfg(test)]
+mod domain_nodump;
+#[cfg(test)]
+mod cpu_share_tests;
 
 // The rule a copy helper applies to a task with no user page table: a kernel
 // address is used, a user-range one is refused (pure: no arch).
@@ -72,6 +76,13 @@ pub mod qos;
 #[cfg(test)]
 mod qos_tests;
 
+// The root word of a first entry to user mode (pure: no arch).
+#[cfg_attr(not(test), expect(dead_code, reason = "the module is the real source file; only the tests use it"))]
+#[path = "../../../../crates/core/sched/src/root_entry.rs"]
+mod root_entry;
+#[cfg(test)]
+mod root_entry_tests;
+
 // Time protection's switch-time decision, pad and record (pure: no arch).
 #[path = "../../../../crates/core/sched/src/timeprot.rs"]
 pub mod timeprot;
@@ -87,10 +98,17 @@ mod subtree_policy;
 // Cross-class wake-up preemption (`scheduler/wake/preempt.rs`): pure, so it is
 // compiled as is, with the dispatch classes and the EDF rule it is built on.
 pub use azos_sched_core::{rt_core, sc};
+#[path = "../../../../crates/core/sched/src/eevdf_core.rs"]
+pub mod eevdf_core;
 #[path = "../../../../crates/core/sched/src/scheduler/wake/preempt.rs"]
 pub mod wake_preempt;
 #[cfg(test)]
 mod wake_preempt_tests;
+#[cfg(test)]
+#[path = "../../../../crates/core/sched/src/scheduler/wake/counts.rs"]
+mod wake_counts;
+#[cfg(test)]
+mod wake_count_tests;
 #[cfg(test)]
 mod call_park_tests;
 #[path = "../../../../crates/core/sched/src/scheduler/wake/attrib.rs"]
@@ -101,12 +119,21 @@ mod wake_attrib_tests;
 #[cfg_attr(not(test), expect(dead_code, reason = "the module is the real source file; only the tests use all of it"))]
 #[path = "../../../../crates/core/sched/src/task.rs"]
 pub mod task;
+// Where an exec from a thread stands.
+#[cfg_attr(not(test), expect(dead_code, reason = "the module is the real source file; only the tests use it"))]
+#[path = "../../../../crates/core/sched/src/exec_turn.rs"]
+mod exec_turn;
+#[cfg(test)]
+mod exec_turn_tests;
+// The thread-group entries and the slot index that finds them.
+#[path = "../../../../crates/core/sched/src/group_table.rs"]
+pub mod group_table;
+#[cfg(test)]
+mod group_table_tests;
 #[cfg(test)]
 mod personality_state_tests;
 #[cfg(test)]
 mod task_mem_tests;
-#[cfg(test)]
-mod tid_exchange_tests;
 
 // The signal words (`signal_state.rs`), compiled as they are; `group` is the
 // part of the thread-group table they ask about.
@@ -207,6 +234,9 @@ pub mod scheduler {
     /// The heap pass: no heap on the host (`timer_heap` is tested directly).
     pub fn wake_expired_timers_heap(_now_ticks: u64) -> usize { 0 }
 
+    /// The tick's end of asynchronous lends: none on the host (`sync-tests` drives the graph).
+    pub fn async_expire(_now_ticks: u64) {}
+
     /// Kconfig CHAOS stand-in: no injection on the host, the clock as given.
     pub fn chaos_sweep_now(now_ticks: u64) -> u64 { now_ticks }
 
@@ -234,7 +264,7 @@ pub mod wait;
 #[cfg(test)]
 mod tests {
     use super::scheduler::{self, Call};
-    use super::task::{TaskState, WaitReason, MAX_TASKS};
+    use super::task::{TaskState, WaitReason};
     use super::wait::{self, WakeAction};
     use core::sync::atomic::Ordering;
 
@@ -927,31 +957,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn broadcast_wakes_still_use_the_sweep() {
-        // These have no addressee TID. Routing them through the TID path
-        // would be the trap the targeted wake exists to avoid, so pin them here.
-        for (label, log) in [
-            ("ring", with_log(|| { wait::wake_by_ring(5); scheduler::log() })),
-            ("port", with_log(|| { wait::wake_by_port(5); scheduler::log() })),
-        ] {
-            assert_eq!(log.len(), MAX_TASKS, "{label}: must sweep the whole pool");
-            for c in &log {
-                assert!(matches!(c, Call::Sweep { .. }),
-                        "{label}: must not use the TID-directed path: {c:?}");
-            }
-        }
-    }
-
     // ── Port waiter: the TID-directed port wake (typed port calls) ───────────
     //
     // `crates/core/ipc/src/port.rs` registers a `SYS_PORT_WAIT` task as a waiter of
     // the port's packed reference in the hold of its empty poll, and wakes each
     // registered waiter through `wait::wake_port_waiter(tid, port_ref)`. The
-    // probe `Port(5)` stands for the reference. `wake_by_port` (the broadcast)
-    // stays pinned to the sweep above.
+    // probe `Port(5)` stands for the reference.
 
-    /// Canaries: route `wake_port_waiter` through `wake_matching`; match
+    /// Canaries: route `wake_port_waiter` through a sweep; match
     /// `WaitReason::Port(_)` without comparing the reference.
     #[test]
     fn wake_port_waiter_is_tid_directed_and_matches_the_exact_reference() {
@@ -966,7 +979,7 @@ mod tests {
     /// still Running with no reason published. The real transition stamps it
     /// and its block consumes the stamp.
     ///
-    /// Canary: route `wake_port_waiter` through the sweep (`wake_matching`),
+    /// Canary: route `wake_port_waiter` through a sweep,
     /// which passes `stamp_if_unblocked = false`; `only_by_tid` refuses it.
     #[test]
     fn a_port_event_before_the_waiter_blocks_is_not_lost() {
@@ -1439,16 +1452,6 @@ mod tests {
     // enqueue between `buf[tail] = idx` and `count += 1` and see a task whose
     // `queued` flag is set but whose ring entry is not yet counted.
     //
-    // This used to add: "Two documented writers
-    // (`boost_ready_task`/`restore_ready_task`) do not take the lock at all,
-    // so they can lose an update outright." **Fixed** (scan unit 4)
-    // — both now go through `cpu_remove_anywhere`, which takes each CPU's lock
-    // in turn. The audit turned up a second, worse half that this note never
-    // mentioned: they used the DONOR's hart, so on any other hart the removal
-    // silently missed and the task was left queued in another CPU's bucket
-    // under its old priority while `priority` said otherwise — a bucket no
-    // later removal could find. See `cpu_remove_anywhere`.
-    //
     // The torn-snapshot problem the filter defends against is unchanged: the
     // ISR still reads the rings without `CPU_LOCKS`, which is deliberate.
     //
@@ -1691,6 +1694,10 @@ pub mod hart_set;
 #[path = "../../../../crates/core/sched/src/exit_note.rs"]
 pub mod exit_note;
 
+// The counts asked "is there any?".
+#[path = "../../../../crates/core/sched/src/tally.rs"]
+pub mod tally;
+
 // Who may stop whom (`SYS_STOP`), and the stop word.
 #[path = "../../../../crates/core/sched/src/stop_policy.rs"]
 pub mod stop_policy;
@@ -1706,6 +1713,10 @@ pub mod tid_alloc;
 // the real `task::resident_load_contribution` full scan) runs here.
 #[path = "../../../../crates/core/sched/src/resident_histogram.rs"]
 pub mod resident_histogram;
+
+// Per-CPU count of the band tasks pinned to each CPU, read by the idle governor.
+#[path = "../../../../crates/core/sched/src/bound_band.rs"]
+pub mod bound_band;
 
 // the indexed timer min-heap behind the timer sleepers. Pure logic;
 // its `#[cfg(test)]` module (ordering, re-arm, cancel, top-of-range
@@ -1723,61 +1734,36 @@ pub mod ready_list;
 #[path = "../../../../crates/core/sched/src/ipc_direct.rs"]
 pub mod ipc_direct;
 
-// Priority donation: the counted boost and return and the lent set. Pure; its
-// `#[cfg(test)]` module runs here.
+// The slot lock and the one priority write (`donation.rs`). Pure; its `#[cfg(test)]` module runs here.
 #[path = "../../../../crates/core/sched/src/donation.rs"]
 pub mod donation;
 
-/// The donation-vs-last-restore race, forced.
+/// Two graph writes racing on one slot, forced.
 ///
-/// `donation::boost_locked` / `restore_locked` are the functions the kernel's
-/// `boost_ready_task` / `restore_ready_task` call, with
-/// `scheduler::TaskDonation` as the target. Here the target is `Cell`, whose
-/// lock is a real spin lock, and the restore's `between` hook — the window
-/// after the count reaches 0 and before the base priority is written — starts
-/// a boost on a second thread and gives it up to 300 ms to land.
+/// `donation::settle_locked` is what the kernel calls, with `scheduler::TaskDonation` as the cell. Here the cell
+/// holds a real spin lock. The first write reads the floor it sees (8), then waits inside `base` for a second write
+/// of 14 to finish, up to 300 ms. With the lock the second write cannot start: it waits for the first to apply, then
+/// applies its own, and the slot ends at 14. `use_lock: false` is the same cell without the lock: the second write
+/// lands inside the window and the first then writes its stale value over it, ending at 8.
 ///
-/// With the lock, the boost cannot land there: it waits for the restore to
-/// finish, and the target ends at the donated priority with one donation.
-/// `NoLock` is the same target with the lock removed: the boost lands inside
-/// the window and the restore then writes the base over it — the target ends
-/// at base with a donation outstanding, which is the bug.
-///
-/// **Canary (run by hand):** delete `c.lock()` /
-/// `c.unlock()` from `restore_locked` and `the_last_restore_cannot_swallow_a_racing_boost`
-/// goes red with `(24, 1)`.
+/// **Canary (run by hand):** delete `c.lock()` / `c.unlock()` from `with_lock` and
+/// `late_settle_keeps_newer_floor` goes red with `8`.
 #[cfg(test)]
 mod donation_race_tests {
-    use super::donation::{boost_locked, restore_locked, DonationCell};
+    use super::donation::{settle_locked, DonationCell};
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-    use std::sync::{mpsc, Arc};
+    use std::sync::{mpsc, Arc, Mutex};
     use std::time::Duration;
 
-    const BASE: u32 = 24;
-    const DONOR_A: u32 = 14;
-    const DONOR_B: u32 = 10;
+    const OWN: u32 = 24;
 
     struct Cell {
         locked: AtomicBool,
         use_lock: bool,
-        count: AtomicU32,
+        floor: AtomicU32,
         prio: AtomicU32,
-        base: u32,
-    }
-
-    impl Cell {
-        fn new(use_lock: bool) -> Arc<Self> {
-            Arc::new(Cell {
-                locked: AtomicBool::new(false),
-                use_lock,
-                count: AtomicU32::new(0),
-                prio: AtomicU32::new(BASE),
-                base: BASE,
-            })
-        }
-        fn state(&self) -> (u32, u32) {
-            (self.prio.load(Ordering::SeqCst), self.count.load(Ordering::SeqCst))
-        }
+        first_read: AtomicBool,
+        window: Mutex<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
     }
 
     impl DonationCell for Cell {
@@ -1785,10 +1771,7 @@ mod donation_race_tests {
             if !self.use_lock {
                 return;
             }
-            while self.locked
-                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                .is_err()
-            {
+            while self.locked.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
                 std::thread::yield_now();
             }
         }
@@ -1797,74 +1780,54 @@ mod donation_race_tests {
                 self.locked.store(false, Ordering::Release);
             }
         }
-        fn count(&self) -> u32 { self.count.load(Ordering::SeqCst) }
-        fn set_count(&self, c: u32) { self.count.store(c, Ordering::SeqCst) }
         fn prio(&self) -> u32 { self.prio.load(Ordering::SeqCst) }
-        fn base(&self) -> u32 { self.base }
+        fn base(&self) -> u32 {
+            let seen = OWN.min(self.floor.load(Ordering::SeqCst));
+            if self.first_read.swap(false, Ordering::SeqCst) {
+                let w = self.window.lock().unwrap();
+                let _ = w.0.send(());
+                let _ = w.1.recv_timeout(Duration::from_millis(300));
+            }
+            seen
+        }
         fn apply_prio(&self, p: u32) { self.prio.store(p, Ordering::SeqCst) }
     }
 
-    /// Donor A's last restore races donor B's boost, in the window.
-    fn race(use_lock: bool) -> (u32, u32) {
-        let c = Cell::new(use_lock);
-        boost_locked(&*c, DONOR_A, || {});
-        assert_eq!(c.state(), (DONOR_A, 1));
-        let (tx, rx) = mpsc::channel();
-        let c2 = Arc::clone(&c);
-        let mut booster = None;
-        restore_locked(&*c, || {
-            booster = Some(std::thread::spawn(move || {
-                boost_locked(&*c2, DONOR_B, || {});
-                let _ = tx.send(());
-            }));
-            // Unlocked, the boost lands in here; locked, it cannot, and the
-            // wait times out.
-            let _ = rx.recv_timeout(Duration::from_millis(300));
+    fn race(use_lock: bool) -> u32 {
+        let (in_tx, in_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        // `base` sends on the first channel pair's sender and waits on the second's receiver.
+        let (to_main, from_main) = (in_tx, done_rx);
+        let c = Arc::new(Cell {
+            locked: AtomicBool::new(false),
+            use_lock,
+            floor: AtomicU32::new(u32::MAX),
+            prio: AtomicU32::new(OWN),
+            first_read: AtomicBool::new(true),
+            window: Mutex::new((to_main, from_main)),
         });
-        booster.unwrap().join().unwrap();
-        c.state()
+        let a = Arc::clone(&c);
+        let first = std::thread::spawn(move || {
+            a.floor.store(8, Ordering::SeqCst);
+            settle_locked(&*a);
+        });
+        in_rx.recv_timeout(Duration::from_secs(5)).expect("the first write never read the floor");
+        c.floor.store(14, Ordering::SeqCst);
+        settle_locked(&*c);
+        let _ = done_tx.send(());
+        first.join().unwrap();
+        c.prio()
     }
 
     #[test]
-    fn the_last_restore_cannot_swallow_a_racing_boost() {
-        assert_eq!(race(true), (DONOR_B, 1),
-                   "donor B is waiting (count 1) but the target is not at its priority");
+    fn late_settle_keeps_newer_floor() {
+        assert_eq!(race(true), 14, "the slot is not at the floor the graph holds now");
     }
 
-    /// The instrument: without the lock the same interleaving reproduces the
-    /// race, so the test above discriminates.
+    /// The instrument: without the lock the same interleaving reproduces the race.
     #[test]
     fn without_the_lock_the_race_is_reproduced() {
-        assert_eq!(race(false), (BASE, 1));
-    }
-
-    /// Many donors on many threads, each a boost then a restore: every
-    /// interleaving ends at base with no donation outstanding, and while a
-    /// donor is between its boost and its restore the target is never at base.
-    #[test]
-    fn concurrent_donors_balance_and_never_expose_base_while_one_waits() {
-        let c = Cell::new(true);
-        let seen_base_while_waiting = Arc::new(AtomicBool::new(false));
-        let mut hs = Vec::new();
-        for t in 0..8u32 {
-            let c = Arc::clone(&c);
-            let seen = Arc::clone(&seen_base_while_waiting);
-            hs.push(std::thread::spawn(move || {
-                for _ in 0..2000 {
-                    boost_locked(&*c, 4 + t, || {});
-                    if c.prio() == BASE {
-                        seen.store(true, Ordering::SeqCst);
-                    }
-                    restore_locked(&*c, || {});
-                }
-            }));
-        }
-        for h in hs {
-            h.join().unwrap();
-        }
-        assert_eq!(c.state(), (BASE, 0));
-        assert!(!seen_base_while_waiting.load(Ordering::SeqCst),
-                "a donor between its boost and its return saw the target at base");
+        assert_eq!(race(false), 8);
     }
 }
 
@@ -2190,8 +2153,8 @@ mod stack_request_tests {
         assert_eq!(stack_bytes(0, 65536, 65536, 262144), Ok(65536));
     }
 
-    /// **A foreign image's request is clamped, never refused.** busybox built
-    /// with zig asks for 16 MiB; Linux ignores the field for the main thread,
+    /// **A foreign image's request is clamped, never refused.** A static
+    /// shell built with zig asks for 16 MiB; Linux ignores the field for the main thread,
     /// so the image runs with the ceiling. Under it, the request is honoured
     /// as for a native image, and no request is still the default.
     ///
@@ -2218,6 +2181,9 @@ mod elf_bounds_tests;
 
 #[cfg(test)]
 mod hart_set_tests;
+
+#[cfg(test)]
+mod bound_band_tests;
 
 /// The direct switch's WIRING, which `ipc_direct`'s own tests cannot
 /// see — `scheduler.rs` does not build on the host, so this reads its source.
@@ -2346,13 +2312,13 @@ mod ipc_direct_wiring {
     fn resume_points_are_left_before_and_spent_after_the_hand_off() {
         const FP: &str = include_str!("../../../../crates/core/syscall/src/fastpath.rs");
         for (park, handoff) in [
-            ("park(regs, caller_idx);", "ipc_fast_handoff(cpu, server_idx, WaitReason::FastIpcClient(handle), irq);"),
+            ("if let Some(regs) = leave {\n        park(regs, caller_idx);\n    }", "ipc_fast_handoff(cpu, server_idx, WaitReason::FastIpcClient(handle), irq);"),
             ("park(regs, server_idx);", "ipc_fast_handoff(cpu, client_idx, WaitReason::FastIpcServer(server_tid), irq);"),
         ] {
             let seq = format!("{park}\n    {handoff}");
             assert!(FP.contains(&seq), "left right before the hand-off: {seq}");
         }
-        let spend = "fast_resume_pc = RESUME_SPENT.load(Ordering::Relaxed);";
+        let spend = "fast_resume_pc.store(RESUME_SPENT.load(Ordering::Relaxed), Ordering::Relaxed);";
         let w = body_of("pub fn ipc_wake_then_block(");
         assert!(w.contains("direct_switch_block::<false>(cpu, ti, reason)"), "the ordinary IPC path's switch spends nothing");
         let h = body_of("pub fn ipc_fast_handoff(");
@@ -2370,7 +2336,7 @@ mod ipc_direct_wiring {
         let c = body_of("fn ipc_fast_spend(");
         assert!(c.contains(spend));
         let t = body_of("pub fn ipc_fast_take_resume(");
-        let take = t.find("t.fast_resume_pc = 0;").expect("a take spends the point");
+        let take = t.find("t.fast_resume_pc.store(0, Ordering::Relaxed);").expect("a take spends the point");
         let exec = t.find("t.exec_ctx_ready.load(").expect("an exec hand-off refuses the point");
         assert!(take < exec, "the point is spent whether or not it is used");
         let st = body_of("pub fn ipc_fast_start_at(");
@@ -2410,6 +2376,8 @@ mod ipc_direct_wiring {
 
 #[cfg(test)]
 mod stop_policy_tests;
+#[cfg(test)]
+mod tally_tests;
 
 /// The tick's reaper walks the task pool only when
 /// `STAMP_PENDING` was set, and the SCHED-RT set walks are skipped while the
@@ -2429,6 +2397,16 @@ mod reap_flag_gate;
 // (`SCHED_REMOTE_WAKE_DEFER`): lock-free MPSC push, FIFO drain.
 #[path = "../../../../crates/core/sched/src/wake_list.rs"]
 pub mod wake_list;
+#[path = "../../../../crates/core/sched/src/doorbell.rs"]
+pub mod doorbell;
+#[cfg(test)]
+mod interleave;
+#[cfg(test)]
+mod doorbell_tests;
+#[path = "../../../../crates/core/sched/src/idle_word.rs"]
+pub mod idle_word;
+#[cfg(test)]
+mod idle_word_tests;
 
 #[cfg(test)]
 mod wake_list_tests {
@@ -2446,7 +2424,7 @@ mod wake_list_tests {
         let next = links(8);
         assert!(is_empty(&head));
         for s in [3, 1, 7, 0] {
-            push(&head, &next, s);
+            let _ = push(&head, &next, s);
         }
         let mut got = Vec::new();
         assert_eq!(drain(&head, &next, |s| got.push(s)), 4);
@@ -2462,14 +2440,14 @@ mod wake_list_tests {
     fn repush_during_drain_is_kept_for_the_next_drain() {
         let head = AtomicU32::new(NIL);
         let next = links(4);
-        push(&head, &next, 0);
-        push(&head, &next, 1);
-        push(&head, &next, 2);
+        let _ = push(&head, &next, 0);
+        let _ = push(&head, &next, 1);
+        let _ = push(&head, &next, 2);
         let mut got = Vec::new();
         drain(&head, &next, |s| {
             got.push(s);
             if s == 0 {
-                push(&head, &next, 0);
+                let _ = push(&head, &next, 0);
             }
         });
         assert_eq!(got, vec![0, 1, 2]);
@@ -2491,7 +2469,7 @@ mod wake_list_tests {
                 let (h, n) = (head.clone(), next.clone());
                 std::thread::spawn(move || {
                     for k in 0..PER {
-                        push(&h, &n, p * PER + k);
+                        let _ = push(&h, &n, p * PER + k);
                     }
                 })
             })
@@ -2525,7 +2503,16 @@ mod marker_pte;
 #[cfg(test)]
 mod elf_walk;
 #[cfg(test)]
+mod foreign_dyn;
+#[cfg(test)]
 mod sysimage_walk;
+#[cfg(test)]
+mod relro_tests;
+#[cfg(test)]
+#[path = "../../../../crates/core/sched/src/aslr.rs"]
+mod aslr;
+#[cfg(test)]
+mod aslr_tests;
 
 /// A TID-directed wake whose slot changed hands after it was resolved.
 #[cfg(test)]

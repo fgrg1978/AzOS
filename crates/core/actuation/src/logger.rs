@@ -21,6 +21,8 @@ pub enum LogStorageError {
     Unavailable,
     /// The medium accepted the call and did not finish it (write, fsync, or close).
     Io,
+    /// The handle's file ended on the medium (unlinked, cut or renamed away): nothing more goes through it. The recorder opens its next file.
+    Gone,
     /// Real-time caller: the record is queued and the flusher woken. Not durable yet.
     Deferred,
 }
@@ -39,6 +41,12 @@ pub trait LogStorage: Sync {
 
     /// Close `handle`. This module ignores the result.
     fn close(&self, handle: LogHandle) -> Result<(), LogStorageError>;
+
+    /// Overwrite copy `copy` (0 or 1) of the stop state in place, and sync it. The files are fixed size and exist from the first write, so a full volume still takes it. A medium that keeps no stop state takes the write and keeps nothing.
+    fn write_state(&self, copy: u8, bytes: &[u8]) -> Result<(), LogStorageError> {
+        let _ = (copy, bytes);
+        Ok(())
+    }
 }
 
 /// Registered storage. `None` until [`logger_set_storage`] (once, at boot, before `logger_init`). No storage is [`LogStorageError::Unavailable`]. `SpinLock`: a pointer copy, never held across I/O. `logger_flush` takes this and releases it before `LOG_FILE`. `logger_shutdown` takes this while `LOG_FILE` is held, only for the pointer copy in `current_storage()`, never across the `fsync` and `close` that follow. `LOG_STORAGE` is never held while a caller acquires `LOG_FILE`.
@@ -64,6 +72,8 @@ pub const LOG_EVT_SKILL_END: u8 = 0x06;
 /// Waypoint reached or updated.
 pub const LOG_EVT_WAYPOINT: u8 = 0x07;
 pub const LOG_EVT_ERROR: u8 = 0x08;
+/// Reserved for the intent-hash record of a once-only effect permit ([`azos_abi::permit`]). Nothing writes it.
+pub const LOG_EVT_EFFECT_INTENT: u8 = azos_abi::permit::INTENT_RECORD_KIND;
 /// `flags` of a [`LOG_EVT_ACTUATOR_CMD`] write-ahead effect (`effect_gate`), committed before the device op. Payload is the effect's, not `log_actuator_cmd`'s channel values.
 pub const LOG_FLAG_EFFECT: u8 = 0x01;
 /// `flags` of a [`LOG_EVT_SAFETY_VIOLATION`] latch or release carried into a
@@ -75,17 +85,32 @@ pub const SAFETY_ENVELOPE_REFUSED: u8 = 0x01;
 
 /// Emergency stop. `action_code`: 0 = companion over TCP, 1 = companion over UART, 2 = the physical GPIO kill switch, 3 = cleared by an operator MODE command, 4 = a refused MODE clear, the refusal ordinal in `detail` (and, in records written before 6 existed, a ring-3 stop), 5 = restored at boot ([`ESTOP_ACTION_RESTORED`]), 6 = ring-3 `motor.estop`, `detail` the latching tid with the top bit set when it re-latched within 10 s of an operator clear (`safety::ring3_estop_record`). 7 is the boot self-check, not a source (`detail = 0xE5700000`). 8 = a geofence breach (`safety::ESTOP_ACTION_GEOFENCE`), `detail` the
 /// overshoot in metres. 9 = `sys-wdt`'s stack-canary check
-/// (`safety::ESTOP_ACTION_STACK_OVERFLOW`), `detail` the count of overwritten canaries. 10 = `sys-wdt`'s timer-liveness check (`safety::ESTOP_ACTION_TIMER_FROZEN`), `detail` the stall count. 11 = the config authority this device had is gone at boot (`safety::ESTOP_ACTION_CONFIG_AUTHORITY`), `detail` the `azos_config::AuthorityLoss` code. 15 = the hung-task or stuck-CPU detector's safe stop (`safety::ESTOP_ACTION_HANG`), `detail` the task's tid or the CPU's id with the top bit set. 16 = the UART e-stop line did not answer at boot (`safety::ESTOP_ACTION_LINE_DEAD`), `detail` 0.
+/// (`safety::ESTOP_ACTION_STACK_OVERFLOW`), `detail` the count of overwritten canaries. 10 = `sys-wdt`'s timer-liveness check (`safety::ESTOP_ACTION_TIMER_FROZEN`), `detail` the stall count. 11 = the config authority this device had is gone at boot (`safety::ESTOP_ACTION_CONFIG_AUTHORITY`), `detail` the `azos_config::AuthorityLoss` code. 15 = the hung-task or stuck-CPU detector's safe stop (`safety::ESTOP_ACTION_HANG`), `detail` the task's tid or the CPU's id with the top bit set. 21 = the component manager stays down (`safety::ESTOP_ACTION_MANAGER_LOST`), `detail` 0. 16 = the UART e-stop line did not answer at boot (`safety::ESTOP_ACTION_LINE_DEAD`), `detail` 0. 22 = a timer interrupt found a control loop stalled and latched (`estop::ESTOP_ACTION_LOOP_STALL`), `detail` the loops (1 wheel or enforcement, 2 flight). 24 = an output refused its safe state (`estop::ESTOP_ACTION_SAFE_STATE_REFUSED`), `detail` the device.
 pub const SAFETY_ESTOP: u8 = 0x02;
 
 /// Degraded mode entered, changed, or left. `action_code` is the level now in force (0 = full authority), `detail` the companion's reason.
 pub const SAFETY_DEGRADE: u8 = 0x03;
 
-/// Untyped `cap_check` refused. `action_code` is `CapKind::denial_code` (same number as the typed path). `detail` is the target (pin, channel, id) with the top bit set when the refused access was a write.
+/// A call that names its object by number was refused. `action_code` is `CapKind::denial_code` (same number as the typed path). `detail` is the target (pin, channel, id) with the top bit set when the refused access was a write.
 pub const SAFETY_CAP_DENIED: u8 = 0x04;
 
 /// The log serial wrapped and an older file was overwritten. `detail` is the serial reused. `make_log_path` takes `serial % 100_000` and opens with TRUNCATE, so the next file reuses the first name. Keeping the newest history is the point. The wrap itself is the record that it happened.
 pub const SAFETY_LOG_WRAPPED: u8 = 0x05;
+
+/// The recorder's current file ended under it (`LogStorageError::Gone`) and it went on in the next serial. `action_code` is 0. `detail` is the serial of the file that ended. Queued when the flush rotates, so it lands in the new file with the records that were waiting.
+pub const SAFETY_LOG_HANDLE_ENDED: u8 = 0x21;
+
+/// Ring 3 asked for a change to the recorder's own files or directory (`LOGnnnnn.BIN` in `/LOG`) and was refused. `action_code` is the operation (1 open for write or create, 2 truncate, 3 rename, 4 unlink, 5 remove the directory). `detail` is the serial named, [`RECORDER_DIR_NAMED`] for the directory. Recorded for the 1st, 2nd, 4th, 8th ... refusal, so a loop cannot fill the queue with them.
+pub const SAFETY_LOG_NAME_REFUSED: u8 = 0x22;
+
+/// The recorder could not open its next file and goes on without one. `detail` is the serial it will keep trying. Queued with the failure, so it is the first of what the next file receives.
+pub const SAFETY_LOG_OPEN_FAILED: u8 = 0x23;
+
+/// A file opened again after [`SAFETY_LOG_OPEN_FAILED`]. `action_code` is the failed attempts (at most 255). `detail` is the records lost while no file was open.
+pub const SAFETY_LOG_OPEN_RECOVERED: u8 = 0x24;
+
+/// The timer interrupt found a control loop that stood still and held the outputs for it. `action_code` is the loop in bits 0 and 1 (0 wheel, 1 enforcement, 2 flight), bit 2 the e-stop latched, bit 3 the loop's CPU took no timer interrupt either, bit 4 the CPU that judged it. `detail` is the loop's CPU in the high byte and the milliseconds it had stood below. The latch has its own `SAFETY_ESTOP` record.
+pub const SAFETY_LOOP_STALL: u8 = 0x25;
 
 /// Graded degrade level changed. `action_code` is the new level (0 = FULL … 3 = CONTAINED). `detail` is the level replaced. Every change is recorded, CAUTIOUS and SLOW included.
 /// `SAFETY_DEGRADE` already records the one-bit arm and clear. Recording only CONTAINED would hide a slow move.
@@ -124,7 +149,7 @@ pub const SAFETY_CAP_DENIED_SUPPRESSED: u8 = 0x0B;
 /// neighbouring records out, and the same task's capability denials cannot silence it.
 pub const SAFETY_SECCOMP_AUDIT: u8 = 0x0C;
 
-/// Exec refused: no seccomp image profile matches the image. Each profile is the SHA-256 of the ELF the build copies (`crates/core/caps/src/seccomp.rs`). A replaced, rebuilt, or unprofiled image does not load. `action_code`: 0 = autorun, 1 = shell `exec`, 2 = ring-3 `SYS_SPAWN_EX` or Linux `execve`, 3 = shell `spawn`. `detail` is the first four bytes of the SHA-256, big-endian. 4 = a bound image with no topology row (`crates/core/syscall/src/spawn.rs`, `SPAWN_REFUSED_ACTION_NO_ROW`). 5 = `SYS_SPAWN_EX` without the launch grant. 6 = a streamed image (larger than the exec bounce buffer) whose bytes at load did not hash to the digest it was planned by. 7 = autorun refused to stage (`kernel/src/tasks/loader.rs`): more frames than the Domain's budget, than the allocator forms in one run, or than are free. `detail` is the frames needed, not a digest. 8 = a package installed below its security floor (Kconfig `PKG_SEC_FLOOR_ENFORCE`). Autorun and the shell write it durably. A ring-3 refusal uses the denial bound on its own budget (summary `action_code` `0xFD`), so a retry loop neither writes per call nor pushes other records out.
+/// Exec refused: no seccomp image profile matches the image. Each profile is the SHA-256 of the ELF the build copies (`crates/core/caps/src/seccomp.rs`). A replaced, rebuilt, or unprofiled image does not load. `action_code`: 0 = autorun, 1 = shell `exec`, 2 = ring-3 `SYS_SPAWN_EX` or Linux `execve`, 3 = shell `spawn`. `detail` is the first four bytes of the SHA-256, big-endian. 4 = a bound image with no topology row (`crates/core/syscall/src/spawn.rs`, `SPAWN_REFUSED_ACTION_NO_ROW`). 5 = `SYS_SPAWN_EX` without the launch grant. 6 = a streamed image (larger than the exec bounce buffer) whose bytes at load did not hash to the digest it was planned by. 7 = autorun refused to stage (`kernel/src/tasks/loader.rs`): more frames than the Domain's budget, than the allocator forms in one run, or than are free. `detail` is the frames needed, not a digest. 8 = a package installed below its security floor (Kconfig `PKG_SEC_FLOOR_ENFORCE`). 9 = a native image that asks for a dynamic linker (`PT_INTERP`). 10 = a foreign interpreter refusal, with the window count at bytes 8..12. Autorun and the shell write it durably. A ring-3 refusal uses the denial bound on its own budget (summary `action_code` `0xFD`), so a retry loop neither writes per call nor pushes other records out.
 pub const SAFETY_EXEC_REFUSED: u8 = 0x0D;
 
 /// A capability the signed topology declares was refused by its minter, so the task started without it. `detail` is the `CapKind` discriminant. Not a kind with no minter. That gap says nothing about this topology. A second server on one endpoint, an exhausted pool, or a target that does not parse is this record.
@@ -155,6 +180,9 @@ pub const SAFETY_TXN_ROLLBACK: u8 = 0x1E;
 
 /// A ring-3 task was killed because the first touch of a reserved page needed kernel memory (`azos_mm::anon_obj`) its Domain's limit refused. The task was at its limit, not chasing a bad pointer. `action_code` 0 = the page-fault arm. `detail` is the faulting address. The task exits with `Limit(Pages)` (`azos_abi::exit_note`).
 pub const SAFETY_MM_QUOTA_FAULT: u8 = 0x1F;
+
+/// A flying drone was asked to land. `action_code` is the cause (`landing::LandCause`, or the `ESTOP_ACTION_*` of the fault, program or companion whose stop is taken once it is down), `detail` what that cause measured. Not a latch: replay does not take one from it.
+pub const SAFETY_LANDING: u8 = 0x20;
 
 /// Bytes of a release-key fingerprint: what fits a record's payload after the kind and its three reserved bytes.
 pub const OPERATOR_KEY_FP_BYTES: usize = LOG_PAYLOAD_BYTES - 4;
@@ -761,6 +789,13 @@ struct Flush {
     sync_failed: bool,
     /// Lowest number stepped over while its producer was still writing. `DURABLE_POS` stays below it until it is written.
     stalled: Option<u64>,
+    /// The serial the wrap notice was already queued for, so retries of one open do not repeat it.
+    wrap_noted: Option<u32>,
+    /// `LOG_DROPPED` when the first failed open of this run happened.
+    dropped_at_open_fail: u32,
+    /// The stop state last written, and the sequence number of that write.
+    stop_state: Option<StopState>,
+    state_seq: u32,
 }
 
 impl Flush {
@@ -773,6 +808,10 @@ impl Flush {
         taken: 0,
         sync_failed: false,
         stalled: None,
+        wrap_noted: None,
+        dropped_at_open_fail: 0,
+        stop_state: None,
+        state_seq: 0,
     };
 }
 
@@ -794,7 +833,7 @@ static DURABLE_WANT: AtomicU64 = AtomicU64::new(0);
 /// A `*_durable` record (e-stop, release-nonce floor, decision refusal) still waiting: queued or written, not yet covered by an `Ok` fsync. Condition for the block layer's real-time class (Kconfig `BLK_IOSCHED_RT_DEADLINE`), with [`rt_request_class_now`]. A failed fsync leaves this true until a later fsync covers the record.
 pub fn durable_record_pending() -> bool {
     LOG_ACTIVE.load(Ordering::Acquire)
-        && DURABLE_WANT.load(Ordering::Acquire) > DURABLE_POS.load(Ordering::Acquire)
+        && (DURABLE_WANT.load(Ordering::Acquire) > DURABLE_POS.load(Ordering::Acquire) || stop_state_pending())
 }
 
 /// Task inside [`logger_flush_locked`], else 0. That task's block requests carry the records.
@@ -846,7 +885,7 @@ pub fn logger_latch_stats() -> (u32, u32, bool) {
 /// If an `Ok` fsync covered the pending latch, clear it and print the durable marker. The row keys on that line.
 fn announce_latch_durable() {
     let pend = LATCH_PENDING.load(Ordering::Acquire);
-    if pend == 0 || DURABLE_POS.load(Ordering::Acquire) < pend {
+    if pend == 0 || DURABLE_POS.load(Ordering::Acquire) < pend || stop_state_pending() {
         return;
     }
     if LATCH_PENDING.compare_exchange(pend, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
@@ -914,11 +953,16 @@ pub fn logger_hold_flusher() {
 /// Hand durable records still owed to the flusher and wait, `pause` between looks, until `expired`. `false`: some are still owed. The caller may be real-time, so a stuck medium must not hold it past `expired`.
 pub fn logger_drain(expired: &dyn Fn() -> bool, pause: &dyn Fn()) -> bool {
     LOG_FLUSHER_HELD.store(false, Ordering::Release);
+    let mut queued = publish_interp_refusals(true);
     logger_request_flush();
-    while durable_record_pending() && !expired() {
+    while (!queued || durable_record_pending()) && !expired() {
         pause();
+        if !queued {
+            queued = publish_interp_refusals(true);
+            logger_request_flush();
+        }
     }
-    !durable_record_pending()
+    queued && !durable_record_pending()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -981,10 +1025,16 @@ pub fn logger_flusher_pass() -> u32 {
     let seen = FLUSH_REQ.load(Ordering::SeqCst);
     let pass = FLUSHER_PASSES.fetch_add(1, Ordering::Relaxed);
     azos_decision::flush_limited();
-    if LOG_ACTIVE.load(Ordering::Acquire)
-        && ring_len() > 0
+    publish_interp_refusals(false);
+    // A stall the timer interrupt latched: queued before this pass flushes. Best effort against the hardware reset that follows an uncut stall.
+    #[cfg(not(feature = "stall-record-in-tick-canary"))]
+    crate::estop::record_pending_stall();
+    // A stop state waiting to be written needs no queued record and no file, and the back-offs of a failing log do not hold it.
+    let state_waits = stop_state_pending() && state_retry_due(pass);
+    if (LOG_ACTIVE.load(Ordering::Acquire) || state_waits)
+        && (ring_len() > 0 || state_waits)
         && !LOG_FLUSHER_HELD.load(Ordering::Acquire)
-        && sync_retry_due(pass)
+        && ((sync_retry_due(pass) && open_retry_due(pass)) || state_waits)
     {
         let _ = logger_flush_now();
     }
@@ -1021,6 +1071,15 @@ fn sync_retry_due(pass: u32) -> bool {
     fails < 4 || pass % (1u32 << (fails - 3).min(6)) == 0
 }
 
+/// Failed opens in a row (0 once a file is open).
+static LOG_OPEN_FAILS: AtomicU32 = AtomicU32::new(0);
+
+/// With no file open, the flusher asks for one on every pass at first, then on every 2nd, 4th, ... 64th. A durable caller asks every time.
+fn open_retry_due(pass: u32) -> bool {
+    let fails = LOG_OPEN_FAILS.load(Ordering::Relaxed);
+    fails < 2 || pass % (1u32 << (fails - 1).min(6)) == 0
+}
+
 /// Request count the flusher had seen when its last completed pass began.
 pub fn logger_flusher_passes() -> u32 {
     FLUSH_DONE.load(Ordering::Acquire)
@@ -1048,6 +1107,7 @@ pub const LOG_FLUSH_WATERMARK: usize = LOG_QUEUE_CAPACITY / 2;
 pub const LOG_DIR_PATH: &[u8] = b"/LOG";
 pub const LOG_FILE_MAGIC: &[u8; 4] = b"RBL1";
 pub const LOG_FILE_VERSION: u16 = 2;
+const _: () = assert!(LOG_FILE_VERSION < azos_abi::permit::EFFECT_RECORD_RESERVED_PERMIT);
 /// State records a file opens with, at most: the latch, the nonce floor, and the key pin ([`write_file_header`]).
 const SNAPSHOT_MAX: usize = 3;
 /// Files a boot replay reads at most. Version 2 opens with the latch, nonce floor, and key pin, so the walk ends at the first such file. Spending this bound without a snapshot cannot rule a latch out.
@@ -1056,7 +1116,7 @@ pub const LOG_FILE_HEADER_BYTES: usize = 16;
 /// Records encoded per write inside a flush. 16 records is 512 B, one sector, so the frame stays small on a 16 KiB kernel stack (`CONFIG_KERNEL_STACK_SIZE_KB` on embedded) under the FAT32 write.
 pub const LOG_FLUSH_BATCH_MAX: usize = 16;
 
-/// Seed the serial [`logger_init`] opens next. Call before `logger_init`. That call reads it immediately. Pass [`BootReplay::next_serial`] from [`replay_boot`]: one past the highest serial [`replay_tail_serial`] found, so the new session does not reuse or truncate a file that holds bytes. A blank medium, or a scan that failed, is already `next_serial` 0.
+/// Seed the serial [`logger_init`] opens next. Call before `logger_init`. That call reads it immediately. Pass [`BootReplay::next_serial`] from [`replay_boot`]: one past the highest serial the listing found, so the new session does not reuse or truncate a file that holds bytes. A blank medium, or a scan that failed, is already `next_serial` 0.
 pub fn logger_seed_next_serial(next: u32) {
     LOG_SERIAL.store(next, Ordering::Relaxed);
 }
@@ -1064,6 +1124,7 @@ pub fn logger_seed_next_serial(next: u32) {
 /// Seed serial, latch, nonce floor, and key pin from [`replay_boot`], so a boot that records nothing still hands them on. Call before `logger_init`, as [`logger_seed_next_serial`].
 pub fn logger_seed_boot_state(r: &BootReplay) {
     logger_seed_next_serial(r.next_serial);
+    STATE_SEQ_SEED.store(r.state_seq, Ordering::Relaxed);
     let carried = match r.latch {
         BootLatch::Armed(action) => LATCH_SET | action as u32,
         BootLatch::Unreadable => LATCH_SET | ESTOP_ACTION_RESTORED as u32,
@@ -1080,8 +1141,10 @@ pub fn logger_seed_boot_state(r: &BootReplay) {
 pub fn logger_init() -> Result<(), LogStorageError> {
     if LOG_ACTIVE.load(Ordering::Acquire) { return Ok(()); }
 
-    let serial = LOG_SERIAL.fetch_add(1, Ordering::Relaxed);
+    STATE_OFF.store(false, Ordering::Release);
+    let serial = LOG_SERIAL.load(Ordering::Relaxed);
     open_log_file(serial)?;
+    LOG_SERIAL.store(serial.wrapping_add(1), Ordering::Relaxed);
     BOOT_SESSION.store(serial.wrapping_add(1), Ordering::Relaxed);
 
     LOG_INIT_TS.store(now_ticks(), Ordering::Relaxed);
@@ -1090,12 +1153,23 @@ pub fn logger_init() -> Result<(), LogStorageError> {
 }
 
 pub fn logger_shutdown() {
+    if !logger_active() { return; }
+    // Bound close even if another CPU continues to submit images.
+    for _ in 0..=LOG_QUEUE_CAPACITY.div_ceil(ORDINARY_QUEUE_LIMIT) {
+        if publish_interp_refusals(true) || !matches!(logger_flush(), Ok(n) if n != 0) { break; }
+    }
     if !LOG_ACTIVE.swap(false, Ordering::AcqRel) { return; }
+    // The carries are cleared below: the state on the medium must not follow them.
+    STATE_OFF.store(true, Ordering::Release);
+    LOG_OPEN_FAILS.store(0, Ordering::Relaxed);
     *KEY_PIN_CARRY.lock() = None;
     LATCH_CARRY.store(0, Ordering::Relaxed);
     NONCE_CARRY.store(0, Ordering::Relaxed);
     let _ = logger_flush();
     let mut guard = LOG_FILE.acquire();
+    guard.wrap_noted = None;
+    guard.stop_state = None;
+    guard.state_seq = 0;
     if let Some(open) = guard.file.take() {
         if let Ok(storage) = current_storage() {
             let _ = storage.fsync(open.handle);
@@ -1148,30 +1222,43 @@ fn logger_flush_locked() -> Result<usize, LogStorageError> {
     // Queues take no lock. Pushing while `LOG_FILE` is held (the wrap notice below) cannot invert lock order.
     let mut guard = LOG_FILE.acquire();
     let st: &mut Flush = &mut guard;
-    if st.file.is_none() {
-        LOG_FLUSH_ERRORS.fetch_add(1, Ordering::Relaxed);
-        return Err(LogStorageError::Unavailable);
-    }
+    // The state's writes are this flush's I/O, in the same disk class as the batch.
     let _flushing = FlushingHere::enter();
+    // Before anything that needs a file: a stop is on the medium when no file opens, the queue is empty or the recorder never started.
+    let state_written = commit_stop_state(storage, st, LOG_SERIAL.load(Ordering::Relaxed));
+    if st.file.is_none() {
+        // A recorder that never opened or was shut down stays closed. One that lost its file asks again, here and at the start of every flush.
+        if !LOG_ACTIVE.load(Ordering::Acquire) {
+            LOG_FLUSH_ERRORS.fetch_add(1, Ordering::Relaxed);
+            return Err(LogStorageError::Unavailable);
+        }
+        if !reopen_file(st) {
+            return Err(LogStorageError::Unavailable);
+        }
+    }
 
     let mut total = 0usize;
     let mut torn = false;
+    let mut gone = false;
+    let mut ended_serial = 0u32;
     let mut failure: Option<LogStorageError> = None;
 
     loop {
         let r = flush_one_batch(storage, st);
         total += r.consumed;
         torn |= r.torn;
+        gone |= r.failure == Some(LogStorageError::Gone);
         if failure.is_none() { failure = r.failure; }
         if r.stop { break; }
     }
 
     // The wrap notice belongs in the file being closed. Push it and drain while the old handle is still open. `open_file` is told not to emit it again.
     let rotate = torn || st.file.as_ref().is_some_and(|f| f.bytes_written >= LOG_FILE_ROTATE_BYTES);
-    // One read for the decision and the record. `fetch_add` below returns this value. Another flusher finds `LOG_FILE` empty and does not rotate.
+    // One read for the decision and the record. Another flusher finds `LOG_FILE` empty and does not rotate.
     let next_serial = LOG_SERIAL.load(Ordering::Relaxed);
     let wrapping = rotate && next_serial >= LOG_SERIAL_WRAP;
     if wrapping {
+        st.wrap_noted = Some(next_serial);
         log_safety_violation(SAFETY_LOG_WRAPPED, 0, next_serial);
         // Drain. One pass takes at most 16, and a torn write above may have left more queued ahead of the notice. `stop` ends it on failure or no progress.
         loop {
@@ -1183,30 +1270,94 @@ fn logger_flush_locked() -> Result<usize, LogStorageError> {
     }
 
     if rotate {
-        if let Some(open) = st.file.take() {
-            // Staged records are durable only if this sync succeeds. A later `Ok` does not repair an earlier failed fsync of the same batch.
-            let synced = storage.fsync(open.handle);
-            let trusted = !st.sync_failed || cfg!(feature = "durable-rotate-trust-canary");
-            if (synced.is_ok() && trusted) || cfg!(feature = "durable-rotate-sync-canary") {
-                total += staged_durable(st, st.taken);
-                LOG_SYNC_FAILS.store(0, Ordering::Relaxed);
-            } else if synced.is_err() {
-                LOG_FLUSH_ERRORS.fetch_add(1, Ordering::Relaxed);
+        let retry = gone;
+        let mut rotations = 0u8;
+        loop {
+            if let Some(serial) = close_open_file(storage, st, &mut total) {
+                ended_serial = serial;
             }
-            st.taken = 0;
-            st.sync_failed = false;
-            let _ = storage.close(open.handle);
+            rotations += 1;
+            // Opened under the claim, so no other flusher sees the recorder with no file. The serial moves on only once a file is open: a refused open is tried again with the same one.
+            if !reopen_file(st) { break; }
+            // The staged records go to the new file in this same flush: the caller of a durable record is not told it failed for a file that was already gone.
+            if !retry { break; }
+            if rotations == 1 {
+                log_safety_violation(SAFETY_LOG_HANDLE_ENDED, 0, ended_serial);
+            }
+            failure = None;
+            let mut tore = false;
+            loop {
+                let r = flush_one_batch(storage, st);
+                total += r.consumed;
+                tore |= r.torn;
+                if failure.is_none() { failure = r.failure; }
+                if r.stop { break; }
+            }
+            // A file that ends in half a record takes nothing more: it is closed there, and the records go to the next one.
+            if !tore { break; }
+            if rotations >= ROTATIONS_PER_FLUSH {
+                close_open_file(storage, st, &mut total);
+                break;
+            }
         }
-        // `debug_assert_eq!` does not evaluate its arguments in a release build. The `fetch_add` has to run.
-        let advanced = LOG_SERIAL.fetch_add(1, Ordering::Relaxed);
-        debug_assert_eq!(advanced, next_serial);
-        // Opened under the claim, so no other flusher sees the recorder with no file.
-        st.file = open_file(next_serial, wrapping).ok();
     }
 
-    match failure {
-        Some(e) => Err(e),
-        None => Ok(total),
+    match (failure, state_written) {
+        (Some(e), _) => Err(e),
+        (None, Err(e)) => Err(e),
+        (None, Ok(())) => Ok(total),
+    }
+}
+
+/// Files one flush opens at most when the next one keeps tearing. Then the recorder is left without a file and the next flush opens again.
+const ROTATIONS_PER_FLUSH: u8 = 3;
+
+/// Close the open file: fsync it, release the records that sync covered, close the handle. Returns its serial. Staged records are durable only if the sync succeeds. A later `Ok` does not repair an earlier failed fsync of the same batch.
+fn close_open_file(storage: &'static dyn LogStorage, st: &mut Flush, total: &mut usize) -> Option<u32> {
+    let open = st.file.take()?;
+    let synced = storage.fsync(open.handle);
+    let trusted = !st.sync_failed || cfg!(feature = "durable-rotate-trust-canary");
+    if (synced.is_ok() && trusted) || cfg!(feature = "durable-rotate-sync-canary") {
+        *total += staged_durable(st, st.taken);
+        LOG_SYNC_FAILS.store(0, Ordering::Relaxed);
+    } else if synced.is_err() {
+        LOG_FLUSH_ERRORS.fetch_add(1, Ordering::Relaxed);
+    }
+    st.taken = 0;
+    st.sync_failed = false;
+    let _ = storage.close(open.handle);
+    Some(open.serial)
+}
+
+/// Open the file for the next serial and make it the recorder's. `false` leaves the recorder without one, the serial where it was, and the failure counted and recorded once. The record is queued, so it is the first of what the next file holds.
+fn reopen_file(st: &mut Flush) -> bool {
+    let serial = LOG_SERIAL.load(Ordering::Relaxed);
+    let noted = serial < LOG_SERIAL_WRAP || st.wrap_noted == Some(serial);
+    if serial >= LOG_SERIAL_WRAP {
+        st.wrap_noted = Some(serial);
+    }
+    let opened = current_storage()
+        .and_then(|storage| commit_stop_state(storage, st, serial.wrapping_add(1)))
+        .and_then(|_| open_file(serial, noted));
+    match opened {
+        Ok(file) => {
+            st.file = Some(file);
+            let _ = LOG_SERIAL.compare_exchange(serial, serial.wrapping_add(1), Ordering::Relaxed, Ordering::Relaxed);
+            let fails = LOG_OPEN_FAILS.swap(0, Ordering::Relaxed);
+            if fails != 0 {
+                let lost = LOG_DROPPED.load(Ordering::Relaxed).wrapping_sub(st.dropped_at_open_fail);
+                log_safety_violation(SAFETY_LOG_OPEN_RECOVERED, fails.min(255) as u8, lost);
+            }
+            true
+        }
+        Err(_) => {
+            LOG_FLUSH_ERRORS.fetch_add(1, Ordering::Relaxed);
+            if LOG_OPEN_FAILS.fetch_add(1, Ordering::Relaxed) == 0 {
+                st.dropped_at_open_fail = LOG_DROPPED.load(Ordering::Relaxed);
+                log_safety_violation(SAFETY_LOG_OPEN_FAILED, 0, serial);
+            }
+            false
+        }
     }
 }
 
@@ -1361,10 +1512,11 @@ fn flush_one_batch(storage: &'static dyn LogStorage, st: &mut Flush) -> BatchOut
 
     if off != len {
         LOG_FLUSH_ERRORS.fetch_add(1, Ordering::Relaxed);
+        let failure = failure.unwrap_or(LogStorageError::Io);
         return BatchOutcome {
             consumed: 0,
-            torn: off % LOG_RECORD_SIZE != 0,
-            failure: Some(failure.unwrap_or(LogStorageError::Io)),
+            torn: off % LOG_RECORD_SIZE != 0 || (failure == LogStorageError::Gone && !cfg!(feature = "log-gone-stays-canary")),
+            failure: Some(failure),
             stop: true,
         };
     }
@@ -1373,7 +1525,7 @@ fn flush_one_batch(storage: &'static dyn LogStorage, st: &mut Flush) -> BatchOut
         LOG_FLUSH_ERRORS.fetch_add(1, Ordering::Relaxed);
         LOG_SYNC_FAILS.fetch_add(1, Ordering::Relaxed);
         st.sync_failed = true;
-        return BatchOutcome { consumed: 0, torn: false, failure: Some(e), stop: true };
+        return BatchOutcome { consumed: 0, torn: e == LogStorageError::Gone && !cfg!(feature = "log-gone-stays-canary"), failure: Some(e), stop: true };
     }
     LOG_SYNC_FAILS.store(0, Ordering::Relaxed);
     let consumed = if cfg!(feature = "durable-staging-canary") {
@@ -1483,13 +1635,29 @@ pub fn receipt_ages(device: u16, kind: u8) -> (u64, u64) {
 // REQ: SC-REC-001 SC-REC-002 SC-REC-003
 /// Commit a write-ahead effect record (`effect_gate`) to this CPU's queue. `refusable`: may be refused (`EffectCommit::Full`, nothing counted). Not `refusable` (toward a safe state, never refused): [`Admit::Stop`], using the safety reserve down to [`STOP_KEEPS_FREE`]. Past that, `Full` means this one was lost (counted dropped, and by the gate as unrecorded). Lock-free, no I/O. A commit past the flush watermark wakes the flusher, so the record waits for that pass, not the watchdog's cadence. A stop whose own queue is full goes to another queue's reserve.
 pub fn commit_effect_record(payload: [u8; LOG_PAYLOAD_BYTES], refusable: bool) -> EffectCommit {
+    commit_effect_record_as(payload, refusable, true)
+}
+
+/// [`commit_effect_record`] without the receipt: the gate notes it with [`note_effect_receipt`] once the op has run and landed, so a receipt never outruns the device.
+pub fn commit_effect_record_unreceipted(payload: [u8; LOG_PAYLOAD_BYTES], refusable: bool) -> EffectCommit {
+    commit_effect_record_as(payload, refusable, false)
+}
+
+/// The receipt of a committed effect whose op landed, at the time of the landing.
+pub fn note_effect_receipt(payload: &[u8; LOG_PAYLOAD_BYTES]) {
+    receipt_note(payload, now_ticks());
+}
+
+fn commit_effect_record_as(payload: [u8; LOG_PAYLOAD_BYTES], refusable: bool, receipt: bool) -> EffectCommit {
     if !LOG_ACTIVE.load(Ordering::Acquire) {
         return EffectCommit::Inactive;
     }
     let rec = LogRecord { ts: now_ticks(), kind: LOG_EVT_ACTUATOR_CMD, flags: LOG_FLAG_EFFECT, payload };
     match queue_push(&rec, if refusable { Admit::Commit } else { Admit::Stop }) {
         Ok(p) => {
-            receipt_note(&payload, rec.ts);
+            if receipt {
+                receipt_note(&payload, rec.ts);
+            }
             nudge_flusher(p.queued);
             EffectCommit::Committed(p.seq)
         }
@@ -1521,16 +1689,20 @@ pub enum DurableCommit {
 
 /// Commit a write-ahead record and return only once it is on the medium, for an effect no later effect can undo (`Class::Irreversible`). Queued as [`commit_effect_record`] queues a reversible one, then the caller flushes and waits for the fsync that covers it. A queue at its limit is drained once before the push is refused. Only a caller that may block can wait. A real-time or atomic one gets [`DurableCommit::NotDurable`] and no wait.
 pub fn commit_effect_record_durable(payload: [u8; LOG_PAYLOAD_BYTES]) -> DurableCommit {
+    commit_effect_record_durable_as(payload, cfg!(feature = "receipt-before-op-canary"))
+}
+
+fn commit_effect_record_durable_as(payload: [u8; LOG_PAYLOAD_BYTES], receipt: bool) -> DurableCommit {
     if !LOG_ACTIVE.load(Ordering::Acquire) {
         return DurableCommit::Inactive;
     }
     if flush_by() != FlushBy::Caller {
         return DurableCommit::NotDurable;
     }
-    let mut r = commit_effect_record(payload, true);
+    let mut r = commit_effect_record_as(payload, true, receipt);
     if matches!(r, EffectCommit::Full { .. } | EffectCommit::Busy) {
         let _ = logger_flush_now();
-        r = commit_effect_record(payload, true);
+        r = commit_effect_record_as(payload, true, receipt);
     }
     let seq = match r {
         EffectCommit::Committed(seq) => seq,
@@ -1551,6 +1723,76 @@ pub fn commit_effect_record_durable(payload: [u8; LOG_PAYLOAD_BYTES]) -> Durable
     DurableCommit::NotDurable
 }
 
+/// A counted foreign interpreter refusal. Payload 4..8 is the digest head, 8..12 the count, both little-endian.
+pub const EXEC_REFUSED_FOREIGN_INTERP: u8 = 10;
+
+#[derive(Clone, Copy)]
+struct InterpRefusal {
+    digest: [u8; 32],
+    first: u64,
+    window: u64,
+    count: u32,
+}
+
+impl InterpRefusal {
+    fn publish(&self) -> bool {
+        if !LOG_ACTIVE.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut payload = [0; LOG_PAYLOAD_BYTES];
+        payload[0] = SAFETY_EXEC_REFUSED;
+        payload[1] = EXEC_REFUSED_FOREIGN_INTERP;
+        let head = u32::from_be_bytes(self.digest[..4].try_into().unwrap());
+        payload[4..8].copy_from_slice(&head.to_le_bytes());
+        payload[8..12].copy_from_slice(&self.count.to_le_bytes());
+        let record = LogRecord { ts: self.first, kind: LOG_EVT_SAFETY_VIOLATION, flags: 0, payload };
+        let Ok(pushed) = queue_push(&record, Admit::Ordinary) else { return false };
+        DURABLE_WANT.fetch_max(pushed.seq + 1, Ordering::AcqRel);
+        true
+    }
+}
+
+/// Distinct (image, window) pairs held at once. Ring 3 chooses the images, so the table under the lock stays small; one more pair is dropped and counted.
+const INTERP_ROWS: usize = 16;
+static INTERP_REFUSALS: SpinLock<[Option<InterpRefusal>; INTERP_ROWS]> = SpinLock::new([None; INTERP_ROWS]);
+
+/// Called after the common loader releases the refused address space.
+pub fn record_foreign_interp(digest: &[u8; 32]) {
+    LOG_SAFETY_COUNT.fetch_add(1, Ordering::Relaxed);
+    let first = now_ticks();
+    let window = first / azos_time::TIMER_FREQ;
+    let mut rows = INTERP_REFUSALS.lock();
+    if let Some(row) = rows.iter_mut().flatten().find(|row| row.window == window && row.digest == *digest) {
+        row.count = row.count.saturating_add(1);
+    } else if let Some(free) = rows.iter_mut().find(|row| row.is_none()) {
+        *free = Some(InterpRefusal { digest: *digest, first, window, count: 1 });
+    } else {
+        LOG_DROPPED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Queue the counts of closed windows, or of every window. `false`: the queue refused one, which stays. An inactive recorder is owed nothing yet.
+/// The lock covers one copy; the queue is reached without it.
+fn publish_interp_refusals(close_window: bool) -> bool {
+    if !logger_active() {
+        return true;
+    }
+    let window = now_ticks() / azos_time::TIMER_FREQ;
+    for i in 0..INTERP_ROWS {
+        let taken = INTERP_REFUSALS.lock()[i].take_if(|row| close_window || row.window != window);
+        let Some(row) = taken else { continue };
+        if row.publish() {
+            continue;
+        }
+        match INTERP_REFUSALS.lock().iter_mut().find(|r| r.is_none()) {
+            Some(free) => *free = Some(row),
+            None => _ = LOG_DROPPED.fetch_add(row.count, Ordering::Relaxed),
+        }
+        return false;
+    }
+    true
+}
+
 fn latch_carry_note(violation_code: u8, action_code: u8) {
     if violation_code != SAFETY_ESTOP {
         return;
@@ -1558,8 +1800,9 @@ fn latch_carry_note(violation_code: u8, action_code: u8) {
     match estop_action_latches(action_code) {
         Some(true) => LATCH_CARRY.store(LATCH_SET | action_code as u32, Ordering::Relaxed),
         Some(false) => LATCH_CARRY.store(0, Ordering::Relaxed),
-        None => {}
+        None => return,
     }
+    stop_state_changed();
 }
 
 /// Log a safety violation. Bumps the violation counter.
@@ -1622,6 +1865,7 @@ pub fn log_release_nonce_floor_durable(nonce: u64) -> Result<usize, LogStorageEr
     payload[8..12].copy_from_slice(&((nonce >> 32) as u32).to_le_bytes());
     push_durable(payload)?;
     NONCE_CARRY.fetch_max(nonce, Ordering::Relaxed);
+    stop_state_changed();
     logger_flush()
 }
 
@@ -1632,15 +1876,21 @@ pub fn log_operator_key_pin_durable(
     let mut payload = [0u8; LOG_PAYLOAD_BYTES];
     payload[0] = SAFETY_OPERATOR_KEY;
     payload[4..].copy_from_slice(fp);
-    push_durable(payload)?;
-    let flushed = logger_flush()?;
-    *KEY_PIN_CARRY.lock() = Some(*fp);
-    Ok(flushed)
+    // In the carry before the flush, so the stop state that flush writes holds it. Undone when the call fails: the caller is told nothing was pinned.
+    let was = core::mem::replace(&mut *KEY_PIN_CARRY.lock(), Some(*fp));
+    stop_state_changed();
+    let flushed = push_durable(payload).and_then(|_| logger_flush());
+    if flushed.is_err() {
+        *KEY_PIN_CARRY.lock() = was;
+        stop_state_changed();
+    }
+    flushed
 }
 
 /// Carry a pin a previous boot wrote into this boot's files. Set by `estop::operator_key_pin_install` when the topology's key matches the replayed pin, so this boot's rotations keep it in the newest file ([`KEY_PIN_CARRY`]) even if [`log_operator_key_pin_durable`] is refused.
 pub fn logger_carry_key_pin(fp: &[u8; OPERATOR_KEY_FP_BYTES]) {
     *KEY_PIN_CARRY.lock() = Some(*fp);
+    stop_state_changed();
 }
 
 /// Push a `SAFETY_VIOLATION` record a `*_durable` caller is about to call
@@ -1911,293 +2161,89 @@ pub fn make_log_path(serial: u32, out: &mut [u8; 17]) {
     }
 }
 
+/// Which of the recorder's own names a path is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RecorderName {
+    /// The log directory.
+    Dir,
+    /// The session file of this serial.
+    File(u32),
+    /// Copy 0 or 1 of the stop state, at the root of the volume.
+    State(u8),
+}
+
+/// The stop state's two files, at the root of the volume that holds the log.
+pub const STOP_STATE_PATHS: [&[u8]; 2] = [b"/STOPST.A", b"/STOPST.B"];
+
+/// `detail` of [`SAFETY_LOG_NAME_REFUSED`] when the directory itself was named.
+pub const RECORDER_DIR_NAMED: u32 = u32::MAX;
+
+/// The recorder's name `path` is (below the volume root, with or without the leading `/`, any case), or `None`. A path under the directory that is not a session file is no recorder name: other services keep their own files there.
+pub fn recorder_name(path: &[u8]) -> Option<RecorderName> {
+    let end = path.iter().position(|&c| c == 0).unwrap_or(path.len());
+    let mut parts = path[..end].split(|&c| c == b'/').filter(|c| !c.is_empty());
+    let first = parts.next()?;
+    if let Some(copy) = STOP_STATE_PATHS.iter().position(|p| first.eq_ignore_ascii_case(&p[1..])) {
+        return parts.next().is_none().then_some(RecorderName::State(copy as u8));
+    }
+    if !first.eq_ignore_ascii_case(&LOG_DIR_PATH[1..]) {
+        return None;
+    }
+    let Some(file) = parts.next() else { return Some(RecorderName::Dir) };
+    if parts.next().is_some() {
+        return None;
+    }
+    log_serial_of_name(file).map(RecorderName::File)
+}
+
+static NAME_REFUSALS: AtomicU32 = AtomicU32::new(0);
+
+/// Refusals of a change to the recorder's names so far.
+pub fn recorder_name_refusals() -> u32 {
+    NAME_REFUSALS.load(Ordering::Relaxed)
+}
+
+/// Start the count over, so a host test sees the 1st refusal as the 1st. `cfg(test)` keeps it out of the kernel.
+#[cfg(test)]
+pub fn recorder_name_refusals_reset_for_test() {
+    NAME_REFUSALS.store(0, Ordering::Relaxed);
+}
+
+/// Whether the file layer may let a change through: `op` is 1 open for write or create, 2 truncate, 3 rename, 4 unlink, 5 remove a directory, 6 make a directory, and `path` the name it changes (a rename asks once for each name). Only the recorder writes, cuts, renames or removes its own files, by its own rotation, and it does not go through the file layer. Whatever right a task holds on the log directory, a change to these names is refused and recorded ([`SAFETY_LOG_NAME_REFUSED`]). Reading stays allowed, and so does every other name under the directory.
+pub fn recorder_name_admitted(path: &[u8], op: u8) -> bool {
+    if cfg!(feature = "recorder-names-open-canary") {
+        return true;
+    }
+    let Some(name) = recorder_name(path) else { return true };
+    let refused = NAME_REFUSALS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    if refused.is_power_of_two() {
+        let detail = match name {
+            RecorderName::Dir => RECORDER_DIR_NAMED,
+            RecorderName::File(serial) => serial,
+            RecorderName::State(copy) => RECORDER_DIR_NAMED - 1 - copy as u32,
+        };
+        log_safety_violation(SAFETY_LOG_NAME_REFUSED, op, detail);
+    }
+    false
+}
+
 /// Serial at which `make_log_path` reuses filenames. Named so the wrap notice and the path builder cannot drift: `make_log_path` takes `serial % LOG_SERIAL_WRAP`.
 pub const LOG_SERIAL_WRAP: u32 = 100_000;
 
-// At boot, the last `SAFETY_ESTOP` in the durable record decides whether the machine starts latched. A session that ended latched starts latched. A log file that exists but cannot be read also starts latched (fail safe). No volume and no log file is a fresh boot. A latch a power cycle clears is one anyone at the plug can clear. The durable e-stop write exists for the reset that follows it.
-// Run before `logger_init`. That call does not know `next_serial` unless this scan already ran (`logger_seed_next_serial`, [`BootReplay::next_serial`]). Read-only, and not part of `LogStorage`: the recorder's seam stays append-only. `replay_boot` is a pure function of what the four reads return.
+#[path = "logger_replay.rs"]
+mod replay;
+pub use replay::*;
 
-/// `SAFETY_ESTOP` action code of the record written when boot replay restores the latch. `detail` carries the action code that was replayed, or [`ESTOP_RESTORED_UNREADABLE`]. It latches like any source, so a machine reset again before anyone clears it stays stopped.
-pub const ESTOP_ACTION_RESTORED: u8 = 5;
-
-/// `detail` of a restore record whose cause was a recorder that could not be read, rather than a recorded stop.
-pub const ESTOP_RESTORED_UNREADABLE: u32 = 0xFFFF_FFFF;
-
-/// What one `SAFETY_ESTOP` record says about the latch after it: `Some(true)` latched, `Some(false)` released, `None` nothing at all. 3 is the operator clear and 7 the boot self-check's synthetic record, which is not a stop. Everything else latches: 0/1/2 are the sources, 4 is a refused clear and, in records written before 6 existed, the ring-3 stop (both are only written while the latch holds), 5 is a restore, 6 is the ring-3 stop, 14 (`ESTOP_ACTION_COMMANDER_LOST`) is a dead motor commander's SAFE STOP, recorded and never latched, and a code added later is a stop until someone says otherwise.
-pub const fn estop_action_latches(action: u8) -> Option<bool> {
-    match action {
-        crate::estop::ESTOP_ACTION_RELEASED => Some(false),
-        7 => None,
-        crate::estop::ESTOP_ACTION_COMMANDER_LOST => None,
-        _ => Some(true),
-    }
-}
-
-/// Last name of the run of session files from name 0, or `Ok(None)` on a blank medium. A gallop then a bisection: two lookups per doubling, not one per file. The run is contiguous. A rotation whose open failed on a full disk leaves a gap the search may land on either side of. Files above it are older attempts. Never past `LOG_SERIAL_WRAP - 1`. Before the serials wrap, the name is the serial. After, every name exists and [`replay_newest`] finds the newest by the serial in the header.
-pub fn replay_tail_serial(
-    mut size_of: impl FnMut(u32) -> Result<Option<u32>, LogStorageError>,
-) -> Result<Option<u32>, LogStorageError> {
-    let mut exists = |name: u32| size_of(name).map(|s| s.is_some());
-    if !exists(0)? {
-        return Ok(None);
-    }
-    let (mut lo, mut probe) = (0u32, 1u32);
-    while probe < LOG_SERIAL_WRAP && exists(probe)? {
-        lo = probe;
-        probe = probe.saturating_mul(2);
-    }
-    let mut hi = probe.min(LOG_SERIAL_WRAP);
-    while hi - lo > 1 {
-        let mid = lo + (hi - lo) / 2;
-        if exists(mid)? {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    Ok(Some(lo))
-}
-
-/// Serial the header names (version 2), or the file's own name for version 1. `Ok(None)` for an empty file (a crash between creating it and the header).
-fn header_serial(src: &mut dyn LogReplaySource, name: u32) -> Result<Option<u32>, LogStorageError> {
-    src.open(name)?;
-    let mut hdr = [0u8; LOG_FILE_HEADER_BYTES];
-    let got = read_full(src, &mut hdr);
-    src.close();
-    let got = got?;
-    if got == 0 {
-        return Ok(None);
-    }
-    if got != LOG_FILE_HEADER_BYTES || &hdr[0..4] != LOG_FILE_MAGIC {
-        return Err(LogStorageError::Io);
-    }
-    let version = u16::from_le_bytes([hdr[4], hdr[5]]);
-    Ok(Some(if version >= 2 { u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) } else { name }))
-}
-
-/// Newest session serial, or `Ok(None)` on a blank medium. Until [`LOG_SERIAL_WRAP`] it is the last name of the run from 0. Once every name exists, names below the cut hold the newer lap. Header serials fall at the cut. A bisection on "not below file 0's serial" finds it in `log2(LOG_SERIAL_WRAP)` header reads. An empty file counts as the newest (the one being opened).
-fn replay_newest(src: &mut dyn LogReplaySource) -> Result<Option<u32>, LogStorageError> {
-    let Some(last) = replay_tail_serial(|name| src.size(name))? else { return Ok(None) };
-    if last + 1 < LOG_SERIAL_WRAP || cfg!(feature = "wrap-tail-canary") {
-        return Ok(Some(last));
-    }
-    let first = header_serial(src, 0)?.unwrap_or(u32::MAX);
-    let (mut lo, mut hi) = (0u32, LOG_SERIAL_WRAP);
-    while hi - lo > 1 {
-        let mid = lo + (hi - lo) / 2;
-        if header_serial(src, mid)?.is_none_or(|s| s >= first) {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    match header_serial(src, lo)? {
-        Some(serial) => Ok(Some(serial)),
-        None => {
-            let before = header_serial(src, (lo + LOG_SERIAL_WRAP - 1) % LOG_SERIAL_WRAP)?;
-            Ok(Some(before.map_or(lo, |s| s.wrapping_add(1))))
-        }
-    }
-}
-
-pub trait LogReplaySource {
-    /// Size in bytes of session `serial`'s file, or `Ok(None)` if it does not exist. Any other failure is an `Err`: a file that may exist and cannot be looked at is not a blank medium.
-    fn size(&mut self, serial: u32) -> Result<Option<u32>, LogStorageError>;
-    fn open(&mut self, serial: u32) -> Result<(), LogStorageError>;
-    /// Read from the open file into `buf`. A short read is valid. `Ok(0)` only at end of file.
-    fn read(&mut self, buf: &mut [u8]) -> Result<usize, LogStorageError>;
-    fn close(&mut self);
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BootLatch {
-    /// No log file at all: a blank medium. Boot released.
-    NoRecord,
-    /// The record holds no e-stop, or its last one was cleared. Boot released.
-    Released,
-    /// The last e-stop was never cleared; carries its action code. Boot latched.
-    Armed(u8),
-    /// A log file exists and could not be read. Boot latched.
-    Unreadable,
-}
-
-impl BootLatch {
-    pub const fn latches(self) -> bool {
-        matches!(self, BootLatch::Armed(_) | BootLatch::Unreadable)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BootReplay {
-    pub latch: BootLatch,
-    /// Serial the new session's `logger_init` must open: one past the highest serial on the medium, so a new session never reuses or truncates a file that may still hold bytes. `0` on a blank medium.
-    pub next_serial: u32,
-    /// Highest operator-release nonce durably recorded before this boot, or `0` when none was (a blank or unreadable medium included). That is the value `safety::RELEASE_NONCE_FLOOR` already has for a fresh process, so seeding with `0` is a no-op.
-    pub release_nonce_floor: u64,
-    /// Newest release-key fingerprint durably recorded before this boot
-    /// ([`SAFETY_OPERATOR_KEY`]), or `None` when no boot ever pinned one.
-    pub operator_key_pin: Option<[u8; OPERATOR_KEY_FP_BYTES]>,
-}
-struct FileScan {
-    /// The last latch-relevant `SAFETY_ESTOP` action.
-    estop: Option<u8>,
-    /// The last `SAFETY_RELEASE_NONCE` value.
-    nonce: Option<u64>,
-    /// The last `SAFETY_OPERATOR_KEY` fingerprint.
-    key_pin: Option<[u8; OPERATOR_KEY_FP_BYTES]>,
-    /// The serial the header names (version 2).
-    serial: Option<u32>,
-    /// The file opens with the state it carried forward, and all of it is on the medium. Nothing in an older file can change what this one says.
-    snapshot: bool,
-}
-
-impl FileScan {
-    const EMPTY: FileScan =
-        FileScan { estop: None, nonce: None, key_pin: None, serial: None, snapshot: false };
-}
-
-impl BootReplay {
-    /// A medium that yielded no file: `latch`, serial 0, no nonce floor, no pinned key.
-    pub const fn blank(latch: BootLatch) -> BootReplay {
-        BootReplay { latch, next_serial: 0, release_nonce_floor: 0, operator_key_pin: None }
-    }
-}
-
-/// Boot latch, next serial, and operator-release nonce floor, one walk down from the highest existing serial. Newest file first. The walk continues until the latch, the nonce, and the key pin are answered, or a file opens with the state it carried forward ([`FileScan::snapshot`]): that file says what the older ones would, so the walk ends. Every file the recorder writes opens that way. Files without it are read down to [`REPLAY_MAX_FILES`], and a latch that walk has not ruled out is held.
-pub fn replay_boot(src: &mut dyn LogReplaySource) -> BootReplay {
-    let tail = match replay_newest(src) {
-        Ok(Some(tail)) => tail,
-        Ok(None) => return BootReplay::blank(BootLatch::NoRecord),
-        Err(_) => return BootReplay::blank(BootLatch::Unreadable),
-    };
-    let next_serial = tail.wrapping_add(1);
-    let mut serial = tail;
-    let mut walked = 0u32;
-    let mut latch: Option<BootLatch> = None;
-    let mut nonce_floor: Option<u64> = None;
-    let mut key_pin: Option<[u8; OPERATOR_KEY_FP_BYTES]> = None;
-    loop {
-        walked += 1;
-        match scan_open_log_file_for_boot(src, serial) {
-            // Bad magic, a short header, or an I/O failure fails the latch safe. It does not touch the nonce or key answers: an unreadable file's release history was never trusted, and a nonce this walk cannot see cannot be replayed by someone who could not read it either.
-            Err(_) if latch.is_none() => latch = Some(BootLatch::Unreadable),
-            Err(_) => {}
-            // An older lap of the names: this lineage's history ends above it. The newest file is found by its name.
-            Ok(file) if walked > 1 && file.serial.is_some_and(|s| s != serial) => break,
-            Ok(file) => {
-                if latch.is_none() {
-                    if let Some(action) = file.estop {
-                        latch = Some(match estop_action_latches(action) {
-                            Some(true) => BootLatch::Armed(action),
-                            _ => BootLatch::Released,
-                        });
-                    }
-                }
-                nonce_floor = nonce_floor.or(file.nonce);
-                key_pin = key_pin.or(file.key_pin);
-                if file.snapshot && !cfg!(feature = "replay-snapshot-canary") { break; }
-            }
-        }
-        if latch.is_some() && nonce_floor.is_some() && key_pin.is_some() { break; }
-        if serial == 0 { break; }
-        if walked >= REPLAY_MAX_FILES {
-            // No snapshot in the newest files: the latch may sit in a file this walk will not read, so it cannot be ruled out.
-            latch = latch.or(Some(BootLatch::Unreadable));
-            break;
-        }
-        serial -= 1;
-    }
-    BootReplay {
-        latch: latch.unwrap_or(BootLatch::Released),
-        next_serial,
-        release_nonce_floor: nonce_floor.unwrap_or(0),
-        operator_key_pin: key_pin,
-    }
-}
-
-// REQ: SC-ESTOP-007
-pub fn replay_boot_latch(src: &mut dyn LogReplaySource) -> BootLatch {
-    replay_boot(src).latch
-}
-
-/// The last latch-relevant `SAFETY_ESTOP` action, the last
-/// `SAFETY_RELEASE_NONCE` value and the last `SAFETY_OPERATOR_KEY` pin found
-/// in `serial`'s file, one read pass.
-fn scan_open_log_file_for_boot(
-    src: &mut dyn LogReplaySource, serial: u32,
-) -> Result<FileScan, LogStorageError> {
-    src.open(serial)?;
-    let found = scan_open_log_file_body(src);
-    src.close();
-    found
-}
-
-fn scan_open_log_file_body(
-    src: &mut dyn LogReplaySource,
-) -> Result<FileScan, LogStorageError> {
-    let mut hdr = [0u8; LOG_FILE_HEADER_BYTES];
-    let got = read_full(src, &mut hdr)?;
-    if got == 0 {
-        // Empty: a crash between `open` and the header, the only way a file this module creates is completely empty. Nothing was erased. The file below still holds what it held. Not corruption, so the latch is not failed safe. The walk falls through to the file below.
-        return Ok(FileScan::EMPTY);
-    }
-    if got != LOG_FILE_HEADER_BYTES || &hdr[0..4] != LOG_FILE_MAGIC {
-        // Short, or the wrong magic: corruption. Fail safe (the `Err` arm in `replay_boot`).
-        return Err(LogStorageError::Io);
-    }
-    // Sixteen records per read. A full tail is 32 768 records, and one read per record is a block-device round trip at boot.
-    let mut chunk = [0u8; LOG_RECORD_SIZE * 16];
-    let mut scan = FileScan::EMPTY;
-    let version = u16::from_le_bytes([hdr[4], hdr[5]]);
-    let carried = hdr[6] as usize;
-    if version >= 2 {
-        scan.serial = Some(u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]));
-    }
-    let mut seen = 0usize;
-    loop {
-        let got = read_full(src, &mut chunk)?;
-        // `chunks_exact` drops a trailing partial record, the write a reset cut short. The decision uses the last whole one.
-        for raw in chunk[..got].chunks_exact(LOG_RECORD_SIZE) {
-            seen += 1;
-            let mut buf = [0u8; LOG_RECORD_SIZE];
-            buf.copy_from_slice(raw);
-            let rec = LogRecord::decode(&buf);
-            if rec.kind != LOG_EVT_SAFETY_VIOLATION { continue; }
-            if rec.payload[0] == SAFETY_ESTOP && estop_action_latches(rec.payload[1]).is_some() {
-                if rec.flags & LOG_FLAG_HISTORY != 0 {
-                    continue;
-                }
-                scan.estop = Some(rec.payload[1]);
-            } else if rec.payload[0] == SAFETY_RELEASE_NONCE {
-                let lo = u32::from_le_bytes(rec.payload[4..8].try_into().unwrap()) as u64;
-                let hi = u32::from_le_bytes(rec.payload[8..12].try_into().unwrap()) as u64;
-                scan.nonce = Some(scan.nonce.unwrap_or(0).max((hi << 32) | lo));
-            } else if rec.payload[0] == SAFETY_OPERATOR_KEY {
-                scan.key_pin = Some(rec.payload[4..].try_into().unwrap());
-            }
-        }
-        if got < chunk.len() {
-            scan.snapshot = version >= 2 && seen >= carried;
-            return Ok(scan);
-        }
-    }
-}
-
-/// Fill `buf`, retrying short reads. Fewer bytes only at end of file.
-fn read_full(src: &mut dyn LogReplaySource, buf: &mut [u8]) -> Result<usize, LogStorageError> {
-    let mut got = 0;
-    while got < buf.len() {
-        let n = src.read(&mut buf[got..])?;
-        if n == 0 {
-            break;
-        }
-        got += n;
-    }
-    Ok(got)
-}
+#[path = "logger_state.rs"]
+mod state;
+pub use state::*;
 
 fn open_log_file(serial: u32) -> Result<(), LogStorageError> {
+    let storage = current_storage()?;
+    let mut guard = LOG_FILE.acquire();
+    commit_stop_state(storage, &mut guard, serial.wrapping_add(1))?;
     let file = open_file(serial, false)?;
-    LOG_FILE.acquire().file = Some(file);
+    guard.file = Some(file);
     Ok(())
 }
 
@@ -2219,9 +2265,12 @@ fn open_file(serial: u32, notice_already_written: bool) -> Result<OpenLogFile, L
     let (len, snap) = write_file_header(serial, &mut buf);
     let mut off = 0;
     while off < len {
-        match storage.write(handle, &buf[off..len])? {
-            0 => return Err(LogStorageError::Io),
-            w => off += w,
+        match storage.write(handle, &buf[off..len]) {
+            Ok(0) | Err(_) => {
+                let _ = storage.close(handle);
+                return Err(LogStorageError::Io);
+            }
+            Ok(w) => off += w,
         }
     }
     let _ = storage.fsync(handle);

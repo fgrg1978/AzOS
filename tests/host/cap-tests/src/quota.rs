@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::cap::targets::Port;
-use crate::cap::{caveat, quota, Caveat, Caveats, QUOTA_OVERRUN, QUOTA_SPENT};
+use crate::cap::{caveat, quota, Caveat, Caveats, Stamp, QUOTA_OVERRUN, QUOTA_SPENT};
 use azos_decision::{Record, Rule, Verdict};
 
 fn cav(list: &[(u8, u64)]) -> Caveats {
@@ -105,15 +105,15 @@ fn a_window_quota_counts_per_window_at_the_gate() {
     NOW.store(ms(1), Ordering::SeqCst);
     assert_eq!(use_plain(&t, h), Ok(7));
     assert_eq!(use_plain(&t, h), Ok(7));
-    assert_eq!(use_plain(&t, h), Err(CapError::Contained), "the third in the window");
+    assert_eq!(use_plain(&t, h), Err(CapError::Spent), "the third in the window");
     let r = records(since);
     assert_eq!((r.len(), r[0].n[2]), (1, 2), "the record names the window's budget: {r:?}");
     NOW.store(ms(15), Ordering::SeqCst);
-    assert_eq!(use_plain(&t, h), Err(CapError::Contained), "still the first window");
+    assert_eq!(use_plain(&t, h), Err(CapError::Spent), "still the first window");
     NOW.store(ms(16), Ordering::SeqCst);
     assert_eq!(use_plain(&t, h), Ok(7), "the next window is full");
     assert_eq!(use_plain(&t, h), Ok(7));
-    assert_eq!(use_plain(&t, h), Err(CapError::Contained));
+    assert_eq!(use_plain(&t, h), Err(CapError::Spent));
 }
 
 /// A stop is never refused by a quota: a `Safe` effect takes nothing, goes
@@ -128,7 +128,7 @@ fn a_safe_effect_is_never_refused_by_a_spent_quota() {
     let since = last_seq();
     NOW.store(ms(1), Ordering::SeqCst);
     assert_eq!(t.charge_effect(h, false), Ok(()), "the one reversible effect of the window");
-    assert_eq!(t.charge_effect(h, false), Err(CapError::Contained), "a spent window answers Contained");
+    assert_eq!(t.charge_effect(h, false), Err(CapError::Spent), "a spent window");
     assert_eq!(t.charge_effect(h, true), Ok(()), "the stop goes through the spent quota");
     let r = records(since);
     assert_eq!(r.len(), 2, "{r:?}");
@@ -271,6 +271,38 @@ fn hosted_view_refuses_lapsed_warrant() {
     assert_eq!(u.hosted_view(uh).map(|v| v.gated), Ok(true), "a live warrant is viewed");
 }
 
+#[test]
+fn hosted_possession_asks_the_gate() {
+    let _g = wguard();
+    crate::cap::set_clock(clock);
+    let t = Box::new(crate::cap::CapTable::empty());
+    let hold = |kind, list: &[(u8, u64)]| {
+        t.grant_warranted(kind, CapPerms::WRITE, 9, CapExt::NONE, Warrant { caveats: cav(list), ..Warrant::ROOT }).expect("a slot")
+    };
+    let admits = |h, op| t.hosted_admits(h, CapPerms::WRITE, op);
+    let plain = hold(ty::ENDPOINT, &[]);
+    assert!(admits(plain, 3) && admits(plain, 0), "no mask: every method and no method");
+    assert!(!t.hosted_admits(plain, CapPerms::RW, 3), "a right it lacks");
+    let masked = hold(ty::ENDPOINT, &[(caveat::OP_MASK, 0b110)]);
+    assert_eq!([1, 2, 3, 0, 64, u16::MAX].map(|op| admits(masked, op)), [true, true, false, false, false, false]);
+    let lapsed = hold(ty::ENDPOINT, &[(caveat::EXPIRY, 0)]);
+    assert!(!admits(lapsed, 3), "expired");
+    assert!(!admits(hold(ty::PORT, &[]), 3), "not an endpoint");
+    assert!(t.delete_raw(plain));
+    assert!(!admits(plain, 3), "closed");
+}
+
+#[test]
+fn usable_lookup_skips_expired() {
+    let _g = wguard();
+    let (t, lapsed) = table_with(&[(caveat::EXPIRY, 0)]);
+    let find = || t.usable_where(ty::PORT, |r, _, p| r == 7 && p.contains(CapPerms::READ));
+    assert_eq!(t.lookup_where(ty::PORT, |r, _, _| r == 7), Some(lapsed), "it is still in the table");
+    assert_eq!(find(), None);
+    let live = t.grant_warranted(ty::PORT, CapPerms::READ, 7, CapExt::NONE, Warrant::ROOT).expect("a slot");
+    assert_eq!(find(), Some(live));
+}
+
 /// With the record skipped, a refusal leaves none: a test that passes with it
 /// armed checks nothing.
 #[test]
@@ -334,10 +366,10 @@ fn a_badged_mint_takes_the_sources_quota() {
             Warrant { caveats: cav(&[(caveat::QUOTA, quota::count(5).unwrap())]), ..Warrant::ROOT },
         )
         .unwrap();
-    let m = t.mint_badged_issued(1, h, 7, CapPerms::WRITE, 0, &Caveats::NONE, 0).expect("the copy");
+    let m = t.mint_badged_issued(1, h, 7, CapPerms::WRITE, 0, &Caveats::NONE, Stamp::NONE).expect("the copy");
     let arg = |h| t.warrant_of(h).unwrap().caveats.as_slice()[0].arg;
     assert_eq!((arg(m), arg(h)), (5, 0));
-    assert_eq!(t.mint_badged_issued(1, h, 8, CapPerms::WRITE, 0, &Caveats::NONE, 0), Err(CapError::Revoked));
+    assert_eq!(t.mint_badged_issued(1, h, 8, CapPerms::WRITE, 0, &Caveats::NONE, Stamp::NONE), Err(CapError::Revoked));
     let _ = Cap::<Endpoint>::from_raw(m);
 }
 
@@ -359,7 +391,7 @@ fn a_call_through_a_capability_with_no_gate_asks_nothing() {
     let g = gated.hosted_view(gh).expect("live");
     assert_eq!((g.gated, g.ops), (true, gated.hosted_op_mask(gh)));
     assert_eq!(g.ops, 0b110);
-    assert_eq!(gated.hosted_view(CapHandle::pack(ty::PORT, 9, 200)).map(|v| v.gated), Err(CapError::Stale), "not live");
+    assert_eq!(gated.hosted_view(CapHandle::pack_checked(ty::PORT, 9, 200).expect("handle fields fit")).map(|v| v.gated), Err(CapError::Stale), "not live");
 }
 
 /// A window's index is 25 bits and wraps: past 2^25 windows the budget is still
@@ -379,18 +411,18 @@ fn a_window_index_past_its_25_bits_still_counts_and_a_count_cannot_be_a_window()
     assert_eq!(quota::count(u64::MAX), None);
 }
 
-/// A spent window answers `Contained` (`-EAGAIN`: the next window refills it) and
+/// A spent window answers `Spent` (the next window refills it) and
 /// a record with cause 2; a spent count answers `Revoked` (`-ECAPSTALE`) with
 /// cause 1; the refusal code of `khost` follows.
 #[test]
-fn a_spent_window_is_contained_not_revoked_and_says_which_it_was() {
+fn spent_window_not_revoked() {
     let _g = wguard();
     let (t, h) = table_with(&[(caveat::QUOTA, quota::window(1, 10))]);
     let since = last_seq();
     NOW.store(ms(1), Ordering::SeqCst);
     assert_eq!(use_plain(&t, h), Ok(7));
-    assert_eq!(use_plain(&t, h), Err(CapError::Contained));
-    assert_eq!(t.charge_use(h), Err(CapError::Contained));
+    assert_eq!(use_plain(&t, h), Err(CapError::Spent));
+    assert_eq!(t.charge_use(h), Err(CapError::Spent));
     let r = records(since);
     assert_eq!(what(&r[0]), (caveat::QUOTA as u64, 0, crate::cap::QUOTA_WINDOW), "{r:?}");
     let (c, ch) = table_with(&[(caveat::QUOTA, quota::count(1).unwrap())]);
@@ -400,7 +432,7 @@ fn a_spent_window_is_contained_not_revoked_and_says_which_it_was() {
     assert_eq!(what(&records(since)[0]).2, QUOTA_SPENT);
 }
 
-/// A fork copy (`grant_like`) is not made of a capability that carries a quota,
+/// A fork copy, into a free slot (Linux) or at the source's handle (native), is not made of a capability that carries a quota,
 /// count or window: the child does not get it, the refusal is a `cap-denial`
 /// record (`Refuse`) against the child, and the parent keeps all of its count.
 /// A capability with no quota is copied as before.
@@ -419,14 +451,16 @@ fn a_fork_does_not_copy_a_quota() {
     assert_eq!(cap_store::grant_like(parent.tid, counted, child.tid, 6), None, "a count");
     assert_eq!(cap_store::grant_like(parent.tid, windowed, child.tid, 7), None, "a window");
     assert!(cap_store::grant_like(parent.tid, plain, child.tid, 8).is_some(), "no quota: copied");
+    let same = cap_store::fork_copy(parent.tid, counted, child.tid, 6, cap_store::ForkAt::SameHandle, || {});
+    assert_eq!(same, Err(CapError::MissingPerms), "at the same handle");
     assert_eq!(cap_store::occupied(child.tid), 1, "only the plain one");
     let left = cap_store::with_table(parent.tid, |t| t.warrant_of(counted)).flatten().unwrap().caveats.as_slice()[0].arg;
     assert_eq!(left, 5, "the parent still has its count");
     let mut denials = Vec::new();
     azos_decision::for_each(|x| {
         if x.seq > since && x.rule == azos_decision::Rule::CapDenial as u8 && x.subject == child.tid {
-            denials.push((x.verdict, x.n[2]));
+            denials.push((x.verdict, x.n[1]));
         }
     });
-    assert_eq!(denials, vec![(Verdict::Refuse as u8, 2); 2], "one record a refused copy, against the child");
+    assert_eq!(denials, vec![(Verdict::Refuse as u8, azos_decision::numbers::DenialWhy::QuotaCopied.code()); 3], "one record a refused copy, against the child");
 }

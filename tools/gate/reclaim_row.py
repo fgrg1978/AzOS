@@ -26,11 +26,13 @@ import subprocess
 import sys
 import time
 
-CHECKS = ("attach", "past-ram", "contents", "verdicts", "swap-out", "purge", "pressure", "limit", "at-rest")
+CHECKS = ("attach", "past-ram", "contents", "verdicts", "swap-out", "purge", "pressure", "limit", "at-rest", "compacted")
 
 # name: (kernel selection, command line, checks that must be red)
 SCENARIOS = {
     "pass": ("", "", ()),
+    # Superpage reservations and a compaction budget: pages move while the program holds them, and read back whole.
+    "compact": ("CONFIG_MM_THP_RESV=y,CONFIG_MM_COMPACT_BUDGET_PAGES=512", "", ()),
     # The content check: a restored page has one bit changed.
     "content-canary": ("restore-flip-canary", "", ("contents",)),
     # The at-rest check: segments leave the kernel unencrypted.
@@ -184,8 +186,14 @@ def judge_kill_order(console):
     return None
 
 
-def boot(repo, env, selection, cmdline, accel, log, limit):
-    """`make qemu` until the program ended, in a process group of its own. Its console."""
+def compacted(console):
+    """Did a pass of the compactor move pages and leave a whole block free?"""
+    m = re.search(r"\[RECLAIM\] compaction cleared (\d+) block\(s\), (\d+) page\(s\) moved", console)
+    return bool(m and int(m[1]) and int(m[2]))
+
+
+def boot(repo, env, selection, cmdline, accel, log, limit, ended=PROGRAM_ENDED):
+    """`make qemu` until the console says `ended`, in a process group of its own. Its console."""
     # `qemu` builds first: the same selection, or it boots another kernel.
     args = ["make", "-C", repo, "qemu", selection, "QEMU_ACCEL=%s" % accel]
     if cmdline:
@@ -200,7 +208,7 @@ def boot(repo, env, selection, cmdline, accel, log, limit):
         while time.monotonic() < end and p.poll() is None:
             with open(log, "rb") as f:
                 text = f.read().decode("utf-8", "replace")
-            if PROGRAM_ENDED.search(text):
+            if ended.search(text):
                 # The console task prints the ring every 50 ms: its last records.
                 time.sleep(1)
                 break
@@ -259,6 +267,8 @@ def run(isa, scenario):
             data = f.read()
         os.unlink(swap_out)
     red = judge(console, ram, data)
+    if scenario == "compact" and not compacted(console):
+        red["compacted"] = "no `[RECLAIM] compaction cleared` line with a block and a page"
     missing = [c for c in want_red if c not in red]
     extra = [c for c in red if c not in want_red and not (want_red and c in ("limit", "purge", "pressure", "contents", "verdicts", "swap-out", "past-ram"))]
     for c in sorted(red):
@@ -328,6 +338,8 @@ def self_test():
     expect("segments and nothing on the medium", ["at-rest"], GOOD, bytes(SEGMENT))
     expect("every segment is looked at", ["at-rest"], GOOD, rnd + rnd[:-64] + bytes(64))
     expect("zero slots are not segments", [], GOOD, rnd + bytes(SEGMENT))
+    if not compacted("[RECLAIM] compaction cleared 1 block(s), 9 page(s) moved") or compacted("[RECLAIM] compaction cleared 0 block(s), 9 page(s) moved") or compacted(GOOD):
+        fails.append("the compaction line is not read")
     pin = "[MEMPRESS] contents of the partial fill PASS pages=9\n"
     if judge_pinned("pinned-storm", pin + "[DECISION] compress refuse subject=5 n=0,0,0\n"):
         fails.append("a refused storm did not pass")

@@ -87,6 +87,10 @@ fi
 
 # gate-slot: host_cfg_row 50
 gate_rows_lazy_fp_stale_slot_tag_canary() {
+# A shootdown during an ASID rollover: every place it can fall between the reset's stores.
+host_job host_canary_row "tlb: rollover table open canary" arch-api-tests tlb-reset-open-canary rollover_hides_no_hart
+host_job host_canary_row "tlb: rollover unseen canary" arch-api-tests tlb-reset-unseen-canary rollover_hides_no_hart
+
 # The user FP state machine every ISA shares (arch/api/src/lazy_fp.rs): each
 # canary puts back the hole one test of arch-api-tests `lazy_fp` closes.
 host_job host_canary_row "lazy fp: stale slot tag canary" arch-api-tests lazy-fp-stale-tag-canary a_reused_slot_starts_from_the_initial_state
@@ -107,8 +111,16 @@ host_job host_canary_row "lazy fp: scrub canary" arch-api-tests lazy-fp-scrub-ca
 # tools/lint/hw_rows_pending.tsv.
 host_job host_canary_row "qos: unfit tag masked canary" arch-api-tests qos-tag-masked-canary unfit_tag_is_refused
 host_job host_canary_row "qos: rdt clos unchecked canary" arch-tests rdt-clos-unchecked-canary rdt_tag_refuses_past_max
+host_job mutant_row "arch-hal: lpi tables pending unchecked canary" lpi-tables-pending-unchecked
+host_job mutant_row "arch-hal: lpi tables whole register canary" lpi-tables-whole-register
 host_job host_canary_row "qos: cbqri status ignored canary" arch-tests cbqri-status-ignored-canary cbqri_failed_request_refuses
 host_job host_canary_row "qos: mpam trapped probe canary" arch-tests mpam-probe-trap-ignored-canary mpam_trapped_probe_is_absent
+host_job host_canary_row "irq: ITS BASER readback canary" arch-api-tests its-baser-no-readback-canary readonly_page_refused
+host_job host_canary_row "irq: ITS DeviceID range canary" arch-api-tests its-devid-skip-canary geometry_checks_device_id
+host_job host_canary_row "irq: ITS free before sync canary" arch-api-tests its-free-before-sync-canary teardown_waits_before_release
+host_job host_canary_row "irq: ITS stalled queue canary" arch-api-tests its-stalled-skip-canary stalled_queue_refused
+host_job host_canary_row "irq: ITS pending LPI canary" arch-api-tests its-lpi-pending-skip-canary pending_lpi_blocks_release
+host_job host_canary_row "irq: ITS LPI disable canary" arch-api-tests its-lpi-disable-skip-canary lpi_disabled_before_discard
 } # gate rows
 
 # gate-slot: host_cfg_row 700
@@ -236,8 +248,8 @@ gate_rows_asym_build_row() {
     }
     # A CPU that differs from what the boot CPU committed to stays offline, on
     # record, and the machine goes on; the canary lets it up.
-    asym_refuse_row() { # asym_refuse_row <label> <rv|arm|x86> <PASS|FAIL> <canaries>
-        local label="$1" isa="$2" expect="$3" can="$4" log kimg i=0 pid
+    asym_refuse_row() { # asym_refuse_row <label> <rv|arm|x86> <PASS|FAIL> <canaries> [fact, "ASID bits"]
+        local label="$1" isa="$2" expect="$3" can="$4" fact="${5:-ASID bits}" log kimg i=0 pid
         printf "  %-26s" "${label}..."
         mkdir -p "$CI_LOG_DIR"
         log="$CI_LOG_DIR/$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-').log"; kimg="$log.kernel"; rm -f "$log"
@@ -249,7 +261,7 @@ gate_rows_asym_build_row() {
         par_ready
         while [ $(qemu_count) -ge 4 ]; do sleep 2; done
         case "$isa" in
-        rv) "$QEMU" -machine virt -nographic -bios default -kernel "$kimg" -smp 4 -append "canary=$can" </dev/null >"$log" 2>&1 & ;;
+        rv) "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp 4 -append "canary=$can" </dev/null >"$log" 2>&1 & ;;
         arm) "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 4 -nographic -kernel "$kimg" -append "canary=$can" </dev/null >"$log" 2>&1 & ;;
         x86) qemu-system-x86_64 -M microvm -cpu max -m 256M -nographic -no-reboot -smp 4 -kernel "$kimg" -append "canary=$can" </dev/null >"$log" 2>&1 & ;;
         esac
@@ -262,7 +274,7 @@ gate_rows_asym_build_row() {
         rm -f "$kimg" "$kimg.features"
         tr -d '\r' <"$log" >"$log.t" && mv "$log.t" "$log"
         local refused=0 went_on=1
-        grep -aq "\[SMP\] CPU 3 refused: ASID bits differs" "$log" && grep -aq "\[SMP\] 1 CPU(s) refused" "$log" && refused=1
+        grep -aq "\[SMP\] CPU 3 refused: $fact differs" "$log" && grep -aq "\[SMP\] 1 CPU(s) refused" "$log" && refused=1
         grep -aq "CPU(s) refused for differing" "$log" || went_on=0
         grep -aqE "\[FATAL\]|KERNEL PANIC|panicked" "$log" && went_on=0
         if [ "$expect" = PASS ] && [ "$refused" = 1 ] && [ "$went_on" = 1 ]; then
@@ -279,6 +291,13 @@ gate_rows_asym_build_row() {
 gate_rows_asym_cpu_refused_asym_isa() {
         par "asym cpu refused ($asym_isa)" asym_refuse_row "asym cpu refused ($asym_isa)" "$asym_isa" PASS "asym-cpu-mismatch-last"
         par "asym cpu refused canary ($asym_isa)" asym_refuse_row "asym cpu refused canary ($asym_isa)" "$asym_isa" FAIL "asym-cpu-mismatch-last,asym-cpu-refusal-off"
+} # gate rows
+
+# gate-slot: asym_y_asym_isa 30
+gate_rows_asym_hart_lacks_ext_rv() {
+        [ "$asym_isa" = rv ] || return 0
+        par "asym hart lacks ext (rv)" asym_refuse_row "asym hart lacks ext (rv)" rv PASS "rv-last-hart-lacks-ext" "a selected feature"
+        par "asym hart lacks ext canary (rv)" asym_refuse_row "asym hart lacks ext canary (rv)" rv FAIL "rv-last-hart-lacks-ext,asym-cpu-refusal-off" "a selected feature"
 } # gate rows
 
 # gate-slot: asym_y_asym_isa 40
@@ -382,7 +401,8 @@ gate_rows_x86_64_kernel_simd_free_robot() {
 gate_rows_vdso_only_row() {
     # Kconfig SYSCALL_VDSO_ONLY, end to end on the three ISAs: abitest reads the vDSO flag, issues
     # getpid through yield's vDSO entry (`check_vdso_call_site`) and the unclaimed number 999 raw from its
-    # own text (`check_missing_dispatch_arms`). `on`: both are refused (Denied) with a `[VDSO]` record
+    # own text (`check_missing_dispatch_arms`). `on` (and the canaries) run the default configuration, which
+    # must carry the option as `y`; only `off` forces it. `on`: both are refused (Denied) with a `[VDSO]` record
     # and the task goes on, and the code page survives an unmap (the libsys call after it still finds
     # its entry). `off`: both reach the dispatch. Canaries, each green only when red:
     # `entry` (vdso-entry-check-canary: every call site passes) must turn the refusal check FAIL;
@@ -403,7 +423,7 @@ gate_rows_vdso_only_row() {
         rm -f "$log" "$kimg" "$disk"
         case "$isa" in
         rv|arm)
-            { grep -v -E '^(# )?CONFIG_SYSCALL_VDSO_ONLY[= ]' "$([ "$isa" = rv ] && echo "$PRIMARY_CONFIG" || echo "$GATE_AARCH64_CONFIG")"; printf '%s\n' "$line"; } >"$cfg" \
+            { grep -v -E '^(# )?CONFIG_SYSCALL_VDSO_ONLY[= ]' "$([ "$isa" = rv ] && echo "$PRIMARY_CONFIG" || echo "$GATE_AARCH64_CONFIG")"; [ "$mode" != off ] || printf '%s\n' "$line"; } >"$cfg" \
                 && (cd "$REPO_ROOT" && KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1) \
                 && grep -qxF "$line" "$cfg" \
                 || { bad; echo "      could not make the Kconfig ($cfg)"; return; }
@@ -414,13 +434,13 @@ gate_rows_vdso_only_row() {
             else
                 AARCH64_CONFIG="$cfg" a64_kbuild "qemu${feats:+,$feats}" || { bad; echo "      aarch64 kernel did not build"; return; }
                 cp "$A64_IMG" "$kimg"
-                make $AZOS_OUT/build/disk-aarch64-abitest.img >/dev/null 2>&1 || { bad; echo "      disk image build failed"; return; }
+                make_disk $AZOS_OUT/build/disk-aarch64-abitest.img || return
                 cp $AZOS_OUT/build/disk-aarch64-abitest.img "$disk"
             fi
             par_ready
             while [ $(qemu_count) -ge 4 ]; do sleep 2; done
             if [ "$isa" = rv ]; then
-                "$QEMU" -machine virt -nographic -bios default -kernel "$kimg" -smp 4 -global virtio-mmio.force-legacy=false \
+                "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp 4 -global virtio-mmio.force-legacy=false \
                     -drive file="$disk",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 </dev/null >"$log" 2>&1 &
             else
                 "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic -kernel "$kimg" -global virtio-mmio.force-legacy=false \
@@ -433,12 +453,12 @@ gate_rows_vdso_only_row() {
             done
             sleep 3; kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null ;;
         x86)
-            { cat "config/defconfigs/$(gate_defc x86 qemu).config"; echo "$GATE_KCONFIG_EXTRA"; printf '%s\n' "$line"; } >"$cfg.def"
+            { cat "config/defconfigs/$(gate_defc x86 qemu).config"; echo "$GATE_KCONFIG_EXTRA"; [ "$mode" != off ] || printf '%s\n' "$line"; } >"$cfg.def"
             X86_KBUILD_OUT=$AZOS_OUT/build/kernel-x86_64-vdso.elf \
             X86_KBUILD_ARGS="X86_64_DEFCONFIG=$cfg.def X86_64_KCONFIG=$AZOS_OUT/build/x86_64-vdso-$mode.config X86_64_TARGET_DIR=$AZOS_OUT/target/x86_64-vdso-$mode X86_64_IMG=$AZOS_OUT/build/kernel-x86_64-vdso.elf" \
                 x86_kbuild "$feats" "$kimg" || { bad; echo "      make x86_64 did not build"; return; }
             grep -qxF "$line" "$AZOS_OUT/build/x86_64-vdso-$mode.config" || { bad; echo "      the x86_64 config lost: $line"; return; }
-            make $AZOS_OUT/build/disk-x86_64-abitest.img >/dev/null 2>&1 || { bad; echo "      disk image build failed"; return; }
+            make_disk $AZOS_OUT/build/disk-x86_64-abitest.img || return
             cp $AZOS_OUT/build/disk-x86_64-abitest.img "$disk"
             par_ready
             x86_qemu "$kimg" "$log" 300 'ABITEST\] [0-9]+ check\(s\) run|Killing user|KERNEL PANIC' -smp 2 \
@@ -461,7 +481,7 @@ gate_rows_vdso_only_row() {
                    grep -aqF "$survives" "$log" && why="canary did not bite: the code page survived" ;;
         esac
         if [ -z "$why" ]; then ok; rm -f "$log" "$cfg" "$cfg.def"; return; fi
-        bad; echo "      $why"; grep -aE "ABITEST\].*vdso|\[VDSO\]|Killing user" "$log" | sed -n 1,6p | sed 's/^/      /'; echo "      kept: $log"
+        bad; echo "      $why"; grep -aE "ABITEST\].*(vdso-only|unknown syscall)|^\[VDSO\] tid=|Killing user" "$log" | sed -n 1,8p | sed 's/^/      /'; echo "      kept: $log"
     }
 } # gate rows
 
@@ -541,7 +561,7 @@ gate_rows_thermal_row() {
         if [ "$isa" = rv ]; then
             kimg="$CI_LOG_DIR/${slug}-kernel.elf"; cp "$KERNEL" "$kimg"
             par_ready
-            "$QEMU" -machine virt -nographic -bios default -smp 2 -icount shift=0,sleep=off \
+            "$QEMU_RV" -machine virt -nographic -bios default -smp 2 -icount shift=0,sleep=off \
                 -kernel "$kimg" ${app:+-append "$app"} >"$log" 2>&1 &
         else
             if ! a64_kbuild "$feats"; then
@@ -616,10 +636,31 @@ gate_rows_thermal_th_name_class_canary() {
 
 # gate-slot: preset_boot_row 10
 gate_rows_preset_boot_row() {
-preset_boot_row() { # preset_boot_row <preset> <riscv64|aarch64|x86_64> [accelerator, default tcg] [canary]
+
+ram_sweep_log() { # <log> <firmware markers> <managed MiB> <page shift> <refusal or empty>
+    local log="$1" markers="$2" mib="$3" refusal="$5" line pages=$(( ($3 << 20) >> $4 ))
+    while IFS= read -r line; do
+        if ! tr -d '\r\0' <"$log" | grep -axF -- "$line" >/dev/null; then
+            echo "      missing: $line"; return 1
+        fi
+    done <<<"$markers"
+    if grep -aiE 'KERNEL PANIC|\[FATAL\]|\[EARLY-TRAP\]|\[X86-TRAP\]|AARCH64-TRAP\] unhandled' "$log"; then return 1; fi
+    if [ -n "$refusal" ]; then
+        tr -d '\r\0' <"$log" | grep -axF -- "$refusal" >/dev/null &&
+            ! grep -aqE 'azos\$ |\[MM\] PMM:' "$log"
+    else
+        local pmm="^\[MM\] PMM: $pages total pages, [0-9]+ free, [0-9]+ used, $mib MiB of RAM, [0-9]+ KiB of frame descriptors$"
+        tr -d '\r\0' <"$log" | grep -aqE 'azos\$ ' || { echo "      missing native shell prompt"; return 1; }
+        tr -d '\r\0' <"$log" | grep -aE "$pmm" | awk '$6 + $8 == $3 { found = 1 } END { exit !found }' || {
+            echo "      expected $pages PMM pages ($mib MiB) with balanced accounting"; return 1; }
+    fi
+}
+preset_boot_row() { # preset_boot_row <preset> <riscv64|aarch64|x86_64> [accelerator, default tcg] [canary] [RAM MiB|min|below-min]
     local preset="$1" isa="$2" accel="${3:-tcg}" label="preset boot: $1 $2" status run_accel="${3:-tcg}"
     [ "$accel" = tcg ] || label="$label ($accel)"
     if [ "${4:-}" = canary ]; then label="$label canary"; run_accel=tcg; fi
+    local sweep="${5:-}" ram="" minimum="" cap="" expected_ram="" refusal="" markers="" page_shift="" source=DTB base span
+    if [ -n "$sweep" ]; then label="ram sweep: $isa $sweep"; fi
     printf "  %-26s" "${label}..."
     if [ "$accel" = hvf ] && ! hvf_host; then
         skip_row; echo "skipped (this host has no HVF)"; return
@@ -627,13 +668,14 @@ preset_boot_row() { # preset_boot_row <preset> <riscv64|aarch64|x86_64> [acceler
     if ! status="$(python3 "$REPO_ROOT/tools/build/defconfig_menu.py" --status "$preset" "$isa" 2>&1)"; then
         bad; echo "      $status"; return
     fi
-    if [ "$status" != green ] && [ "${PRESET_BOOT_ALL:-0}" != 1 ]; then
+    if [ -z "$sweep" ] && [ "$status" != green ] && [ "${PRESET_BOOT_ALL:-0}" != 1 ]; then
         skip_row; echo "skipped (experimental in tools/gate/preset_boot_green.tsv; PRESET_BOOT_ALL=1 runs it)"
         return
     fi
-    local slug="$1-$2${3:+-$3}${4:+-$4}" cfg log fifo pid limit="${PRESET_BOOT_LIMIT:-240}"
+    local slug="$1-$2${3:+-$3}${4:+-$4}${sweep:+-ram-$sweep}" cfg log fifo pid limit="${PRESET_BOOT_LIMIT:-240}"
     local prog="" prompt cmd want verdict=""
     cfg="$AZOS_OUT/build/preset-$slug.config"; log="$CI_LOG_DIR/preset-$slug.log"; fifo="$CI_LOG_DIR/preset-$slug.fifo"
+    [ -z "$sweep" ] || cfg="$AZOS_OUT/build/preset-$preset-$isa-ram.config"
     mkdir -p "$AZOS_OUT/build" "$CI_LOG_DIR"; rm -f "$log" "$fifo" "$log.make"
     local mk=(env AZOS_OUT="$AZOS_OUT" KCONFIG_CONFIG="$cfg" make -C "$REPO_ROOT")
     if ! "${mk[@]}" defconfig ARCH="$isa" PRESET="$preset" </dev/null >"$log.make" 2>&1; then
@@ -642,6 +684,42 @@ preset_boot_row() { # preset_boot_row <preset> <riscv64|aarch64|x86_64> [acceler
     fi
     grep -qx "CONFIG_PRESET_$(printf '%s' "$preset" | tr a-z A-Z)=y" "$cfg" \
         || { bad; echo "      the expanded config does not select the preset $preset"; return; }
+    case "$preset" in
+        desktop|server)
+            if ! grep -qx 'CONFIG_USERLAND_NATIVE=y' "$cfg" ||
+               ! grep -qx 'CONFIG_CONSOLE_PROGRAM_SH=y' "$cfg" ||
+               grep -qx 'CONFIG_PERSONALITY_LINUX=y' "$cfg"; then
+                bad; echo "      $preset must select the native shell without the Linux personality"; return
+            fi ;;
+    esac
+    if [ -n "$sweep" ]; then
+        minimum="$(kconf_val "$cfg" BOOT_MIN_RAM_MIB)" && cap="$(kconf_val "$cfg" FW_MEM_CEILING_MIB)" &&
+            page_shift="$(kconf_val "$cfg" PAGE_SHIFT)" &&
+            [[ "$minimum" =~ ^[1-9][0-9]*$ && "$cap" =~ ^[0-9]+$ && "$page_shift" =~ ^(12|14|16)$ ]] || {
+            bad; echo "      missing RAM minimum, ceiling or page shift in $cfg"; return; }
+        case "$sweep" in
+            min) ram="$minimum" ;;
+            below-min) ram=$((minimum - 1)) ;;
+            *) ram="$sweep" ;;
+        esac
+        span="$ram"
+        case "$isa" in
+            riscv64) base=0x80000000 ;;
+            aarch64) base=0x40000000 ;;
+            x86_64) base=0; source='the firmware memory map'
+                # microvm remaps RAM above 3 GiB to 4 GiB; the PMM counts the hole as reserved frames.
+                if [ "$ram" -gt 3072 ]; then span=$((ram + 1024)); fi ;;
+        esac
+        markers="$(fw_ram_markers "$cfg" "$base" "$span" "$source")" || { bad; return; }
+        expected_ram="$span"
+        if [ "$cap" -ne 0 ] && [ "$span" -gt "$cap" ]; then expected_ram="$cap"; fi
+        if [ "$expected_ram" -lt "$minimum" ]; then
+            refusal="[MM] boot refused: $expected_ram MiB RAM below minimum $minimum MiB (BOOT_MIN_RAM_MIB)"
+        fi
+        if [ -z "$refusal" ] && [ "$sweep" = below-min ]; then
+            bad; echo "      below-min row does not exercise refusal"; return
+        fi
+    fi
     if ! "${mk[@]}" build </dev/null >"$log.make" 2>&1; then
         bad; echo "      make build failed:"; grep -a -m5 -E '^error|error\[|\*\*\*' "$log.make" | sed 's/^/        /'
         echo "      log kept: $log.make"; return
@@ -654,11 +732,16 @@ preset_boot_row() { # preset_boot_row <preset> <riscv64|aarch64|x86_64> [acceler
         NONE) prompt="${preset}> "; cmd='help'; want='^ *help +- this message$' ;;
         *)    bad; echo "      console program ${prog:-?}: the row has no way to reach it"; return ;;
     esac
+    if [ -n "$sweep" ] && [ "$prog" != SH ]; then
+        bad; echo "      RAM sweep requires the native shell"; return
+    fi
+    local ram_override=()
+    [ -z "$sweep" ] || ram_override=(QEMU_RAM="${ram}M")
     mkfifo "$fifo" || { bad; echo "      mkfifo failed: $fifo"; return; }
     : >"$log"
     while [ $(( $(par_qemu_count) + 1 )) -gt "$CI_QEMU_MAX" ]; do sleep 2; done
     par_ready
-    (exec python3 -c 'import os, sys; os.setpgid(0, 0); os.execvp(sys.argv[1], sys.argv[1:])' "${mk[@]}" qemu QEMU_ACCEL="$run_accel") <"$fifo" >"$log" 2>&1 &
+    (exec python3 -c 'import os, sys; os.setpgid(0, 0); os.execvp(sys.argv[1], sys.argv[1:])' "${mk[@]}" qemu QEMU_ACCEL="$run_accel" ${ram_override[@]+"${ram_override[@]}"}) <"$fifo" >"$log" 2>&1 &
     pid=$!
     : >"$GATE_PGROUP_DIR/$pid"
     exec 8>"$fifo"
@@ -672,15 +755,38 @@ preset_boot_row() { # preset_boot_row <preset> <riscv64|aarch64|x86_64> [acceler
         done
         verdict=timeout; return 1
     }
-    if preset_boot_wait "$prompt" "$limit"; then
+    preset_boot_type() { # preset_boot_type <line>: typed one byte at a time, with Enter
+        local c; for ((c = 0; c < ${#1}; c++)); do printf '%s' "${1:c:1}" >&8; sleep 0.03; done; printf '\r' >&8
+    }
+    preset_boot_first_user() { # a console with no user is shut: its first one needs the code of the device's label
+        local code
+        preset_boot_wait 'press Ctrl\+Alt\+Del' "$limit" || return 1
+        if tr -d '\r\0' <"$log" | grep -aqE -- "$prompt"; then verdict="the shell ran before there was a user"; return 1; fi
+        code="$(sed -n "s/^\[QEMU\] this device's label, asked of its first user: //p" "$log" | tr -d '\r')"
+        [ -n "$code" ] || { verdict="no label was printed"; return 1; }
+        printf '\035' >&8
+        preset_boot_wait 'device code: ' 30 && preset_boot_type "$code" &&
+            preset_boot_wait 'new user: ' 30 && preset_boot_type gate &&
+            preset_boot_wait 'passphrase: ' 30 && preset_boot_type 'the gate row' &&
+            preset_boot_wait 'passphrase again: ' 30 && preset_boot_type 'the gate row'
+    }
+    if [ -n "$refusal" ]; then
+        if preset_boot_wait 'boot refused: .* RAM below minimum' "$limit"; then
+            sleep 1
+            verdict=pass
+        fi
+    elif { ! grep -qx 'CONFIG_CONSOLE_FIRST_USER=y' "$cfg" || preset_boot_first_user; } && preset_boot_wait "$prompt" "$limit"; then
         sleep 2
-        local c; for ((c = 0; c < ${#cmd}; c++)); do printf '%s' "${cmd:c:1}" >&8; sleep 0.03; done; printf '\r' >&8
+        preset_boot_type "$cmd"
         preset_boot_wait "$want" 30 || true
         tr -d '\r\0' <"$log" | grep -aqE -- "$want" && verdict=pass
     fi
     gate_pgroup_kill "$pid"; wait "$pid" 2>/dev/null
     rm -f "$GATE_PGROUP_DIR/$pid"
     exec 8>&-; rm -f "$fifo"
+    if [ -n "$sweep" ] && [ "$verdict" = pass ]; then
+        if ! ram_sweep_log "$log" "$markers" "$expected_ram" "$page_shift" "$refusal"; then verdict="RAM sweep assertions failed"; fi
+    fi
     local wrong="booted under another accelerator than $accel"
     if [ "$verdict" = pass ] && [ "$isa" = aarch64 ] && ! grep -aq -- "-accel $accel " "$log"; then verdict="$wrong"; fi
     if [ "${4:-}" = canary ]; then

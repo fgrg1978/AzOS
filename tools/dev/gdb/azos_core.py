@@ -35,6 +35,7 @@ EXPIRES = 1 << 14
 NO_CPU = (1 << 64) - 1
 SOURCE_KLOG = 1
 REC_MAGIC = b"REC1"
+REC_MAJOR = 2
 REC_HDR = 192
 REC_RING_HDR = 64
 REC_TABLE = 64
@@ -238,6 +239,8 @@ def parse_region(read, base):
     hdr = read(base, REC_HDR)
     if hdr[:4] != REC_MAGIC:
         raise AzError("no record region at %#x (magic %r)" % (base, bytes(hdr[:4])))
+    if u(hdr, 4, 2) != REC_MAJOR:
+        raise AzError("record region of major %d, this reader knows %d" % (u(hdr, 4, 2), REC_MAJOR))
     count = u(hdr, 8, 4)
     rings = []
     for i in range(min(count, 8)):
@@ -257,7 +260,7 @@ def read_ring(read, ring):
         s = read(at, ring["slot"])
         if u(s, 0, 8) != 2 * c + 2 or u(s, 8, 8) != c:
             continue
-        clock, source, kind, length, cpu, flags = struct.unpack_from("<BBHHBB", s, 24)
+        _clock, flags, kind, length, cpu = struct.unpack_from("<BBHHH", s, 24)
         recs.append({"seq": c, "ts": u(s, 16, 8), "kind": kind, "len": length, "cpu": cpu, "flags": flags, "payload": bytes(s[32:])})
     return head, oldest, lapped, recs
 
@@ -307,7 +310,7 @@ def az_dmesg(t, last=0):
     head, oldest, lapped, recs = read_ring(lambda a, n: t.read(a, n), ring)
     if last:
         recs = recs[-last:]
-    lines = ["kernel log, %s at %#x: %d records claimed, oldest kept %d, %d torn by laps" % (which, base, head, oldest, lapped)]
+    lines = ["kernel log, %s at %#x: %d records claimed, oldest kept %d, %d dropped or lapped mid-store" % (which, base, head, oldest, lapped)]
     return lines + format_klog(recs, ts_hz)
 
 

@@ -3,6 +3,7 @@
 //! A registry of driver entries. It restarts nothing: nothing calls `driver_start`.
 //! The cold-restart supervisor is `supervisor.rs`, which shares this cooldown.
 
+use crate::supervisor::{SupPolicy, SUP_BURST_MAX};
 use azos_sync::SpinLock;
 
 const MAX_DRIVERS: usize = 16;
@@ -14,13 +15,25 @@ const MAX_IRQS_PER_DRIVER: usize = 4;
 /// Unresponsive after this many milliseconds.
 const DRIVER_TIMEOUT_MS: u64 = 5000;
 
-/// This table's restart cap. `supervisor.rs` uses `SUP_RESTART_BURST` within `SUP_RESTART_INTERVAL_S` instead.
+/// Restarts allowed within the recovery window (per boot in hard RT or certifiable/static builds).
 pub const DRIVER_MAX_RESTARTS: u8 = azos_limits::DRIVER_MAX_RESTARTS as u8;
 
 /// Cooldown in milliseconds. The supervisor's first restart is immediate. Later ones wait this long.
 pub const DRIVER_RESTART_COOLDOWN_MS: u64 = 1000;
 
 const DRIVER_NAME_LEN: usize = 32;
+
+const RESTART_POLICY: SupPolicy = SupPolicy {
+    burst: DRIVER_MAX_RESTARTS,
+    interval: if cfg!(feature = "driver-restart-per-boot-canary")
+        || azos_limits::DRIVER_RESTART_PER_BOOT
+    {
+        u64::MAX
+    } else {
+        azos_limits::SUP_RESTART_INTERVAL_S as u64 * 1000
+    },
+    cooldown: DRIVER_RESTART_COOLDOWN_MS,
+};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum DriverState {
@@ -53,7 +66,11 @@ pub struct DriverEntry {
     pub mmio_count: u8,
     pub irqs: [u32; MAX_IRQS_PER_DRIVER],
     pub irq_count: u8,
+    /// Lifetime crash count, saturated for diagnostics.
     pub restart_count: u8,
+    restart_window: [u64; SUP_BURST_MAX],
+    restart_window_n: u8,
+    restart_exhausted: bool,
     pub last_heartbeat: u64,
     pub last_crash: u64,
 }
@@ -69,9 +86,21 @@ impl DriverEntry {
             irqs: [0; MAX_IRQS_PER_DRIVER],
             irq_count: 0,
             restart_count: 0,
+            restart_window: [0; SUP_BURST_MAX],
+            restart_window_n: 0,
+            restart_exhausted: false,
             last_heartbeat: 0,
             last_crash: 0,
         }
+    }
+
+    fn note_crash(&mut self, now_ms: u64) {
+        self.state = DriverState::Crashed;
+        self.restart_count = self.restart_count.saturating_add(1);
+        self.last_crash = now_ms;
+        self.restart_exhausted = RESTART_POLICY
+            .charge_restart(&mut self.restart_window, &mut self.restart_window_n, now_ms)
+            .is_none();
     }
 }
 
@@ -153,7 +182,7 @@ pub fn driver_set_irq(id: usize, irq: u32) -> bool {
 }
 
 /// Bind `id` to TID `task_tid` and mark it running. `false`, nothing changed, when the slot is empty, `task_tid` is 0, or the restart budget is spent.
-/// `restart_count` is not reset. It saturates: `u8` with overflow checks and `panic = "abort"` would reset the board on wrap.
+/// The recovery window survives a new task binding.
 pub fn driver_start(id: usize, task_tid: u32) -> bool {
     let mut table = DRIVERS.lock();
     if id >= MAX_DRIVERS {
@@ -169,8 +198,8 @@ pub fn driver_start(id: usize, task_tid: u32) -> bool {
     if entry.state == DriverState::Empty {
         return false;
     }
-    if entry.restart_count > DRIVER_MAX_RESTARTS {
-        return false; // permanently failed — needs explicit operator action
+    if entry.restart_exhausted {
+        return false; // budget exhausted until reboot
     }
     entry.task_tid = task_tid;
     entry.state = DriverState::Running;
@@ -178,23 +207,7 @@ pub fn driver_start(id: usize, task_tid: u32) -> bool {
     true
 }
 
-/// The task `task_tid` exited. `last_crash` is left alone, so the cooldown does not apply. Callers with a clock use [`driver_on_crash_with_time`].
-pub fn driver_on_crash(task_tid: u32) {
-    let mut table = DRIVERS.lock();
-    if task_tid == 0 {
-        return; // sentinel, never a live task
-    }
-    for entry in table.entries.iter_mut() {
-        if entry.state == DriverState::Running && entry.task_tid == task_tid {
-            entry.state = DriverState::Crashed;
-            // Saturating: `restart_count` is u8, overflow checks are on, and `panic = "abort"` would reset the board.
-            entry.restart_count = entry.restart_count.saturating_add(1);
-            return;
-        }
-    }
-}
-
-/// As [`driver_on_crash`], and stamps `last_crash` so the cooldown applies. `now_ms` is milliseconds.
+/// The task exited. Stamp the crash in monotonic milliseconds for the budget and cooldown.
 pub fn driver_on_crash_with_time(task_tid: u32, now_ms: u64) {
     let mut table = DRIVERS.lock();
     if task_tid == 0 {
@@ -202,10 +215,7 @@ pub fn driver_on_crash_with_time(task_tid: u32, now_ms: u64) {
     }
     for entry in table.entries.iter_mut() {
         if entry.state == DriverState::Running && entry.task_tid == task_tid {
-            entry.state = DriverState::Crashed;
-            // See driver_on_crash for why this is saturating.
-            entry.restart_count = entry.restart_count.saturating_add(1);
-            entry.last_crash = now_ms;
+            entry.note_crash(now_ms);
             return;
         }
     }
@@ -222,14 +232,12 @@ pub fn driver_check_health(now_ms: u64) -> usize {
                 if entry.last_heartbeat > 0
                     && now_ms.saturating_sub(entry.last_heartbeat) > DRIVER_TIMEOUT_MS
                 {
-                    entry.state = DriverState::Crashed;
-                    entry.restart_count = entry.restart_count.saturating_add(1);
-                    entry.last_crash = now_ms;
+                    entry.note_crash(now_ms);
                 }
             }
             DriverState::Crashed => {
-                if entry.restart_count <= DRIVER_MAX_RESTARTS
-                    && now_ms.saturating_sub(entry.last_crash) >= DRIVER_RESTART_COOLDOWN_MS
+                if !entry.restart_exhausted
+                    && now_ms.saturating_sub(entry.last_crash) >= RESTART_POLICY.cooldown
                 {
                     entry.state = DriverState::Registered;
                     needs_restart += 1;
@@ -285,37 +293,6 @@ impl DriverDescriptor {
             irqs: [0; MAX_IRQS_PER_DRIVER],
             irq_count: 0,
         }
-    }
-}
-
-pub const MAX_SPAWN_DESCRIPTORS: usize = 8;
-
-/// Nothing populates or reads these. The kernel restarts `supervisor.rs`'s table. The component manager starts its own.
-static mut SPAWN_DESCRIPTORS: [DriverDescriptor; MAX_SPAWN_DESCRIPTORS] = {
-    const EMPTY: DriverDescriptor = DriverDescriptor::empty();
-    [EMPTY; MAX_SPAWN_DESCRIPTORS]
-};
-static mut SPAWN_COUNT: usize = 0;
-
-pub fn driver_add_spawn_descriptor(desc: DriverDescriptor) -> bool {
-    unsafe {
-        if SPAWN_COUNT >= MAX_SPAWN_DESCRIPTORS {
-            return false;
-        }
-        SPAWN_DESCRIPTORS[SPAWN_COUNT] = desc;
-        SPAWN_COUNT += 1;
-        true
-    }
-}
-
-pub fn driver_spawn_count() -> usize {
-    unsafe { SPAWN_COUNT }
-}
-
-pub fn driver_spawn_descriptor(idx: usize) -> Option<DriverDescriptor> {
-    unsafe {
-        if idx >= SPAWN_COUNT { return None; }
-        Some(SPAWN_DESCRIPTORS[idx])
     }
 }
 

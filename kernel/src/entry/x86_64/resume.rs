@@ -36,14 +36,9 @@ azos_cpu_save_run:                       // %rdi = area, %rsi = finisher, %rdx =
 
 .globl azos_cpu_resume_restore
 azos_cpu_resume_restore:                 // %rdi = area; the AP's own tables are live
-    movq {cpu}(%rdi), %rcx
+    // The root (the kernel's) is not published: a shootdown would wait for this CPU, whose LAPIC takes no IPI yet. `tlb::join` does it, and flushes.
     movq {cr3}(%rdi), %rax
-    cmpq ${max_harts}, %rcx
-    jae 1f
-    leaq AZOS_HART_CR3(%rip), %rdx       // publish before the write (tlb.rs)
-    movq %rax, (%rdx,%rcx,8)
-    mfence
-1:  movq %rax, %cr3
+    movq %rax, %cr3
     movq {rbx}(%rdi), %rbx
     movq {rbp}(%rdi), %rbp
     movq {r12}(%rdi), %r12
@@ -55,7 +50,6 @@ azos_cpu_resume_restore:                 // %rdi = area; the AP's own tables are
     ret
 .popsection
 "#,
-    cpu = const offset_of!(SaveArea, cpu),
     rbx = const offset_of!(SaveArea, rbx),
     rbp = const offset_of!(SaveArea, rbp),
     r12 = const offset_of!(SaveArea, r12),
@@ -64,7 +58,6 @@ azos_cpu_resume_restore:                 // %rdi = area; the AP's own tables are
     r15 = const offset_of!(SaveArea, r15),
     rsp = const offset_of!(SaveArea, rsp),
     cr3 = const offset_of!(SaveArea, cr3),
-    max_harts = const crate::MAX_HARTS,
     options(att_syntax)
 );
 

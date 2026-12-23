@@ -16,8 +16,8 @@ fn applied(t: &Topology<'_>, name: &[u8]) -> (String, u8, u8) {
 fn default_rows_resolve_to_the_documented_class_and_priority() {
     let t = default_minimal();
     // The generic loader row: what every image without a row of its own
-    // runs at. 16 = the scheduler's default, so nothing unnamed moves.
-    assert_eq!(applied(&t, b"autorun"), ("soft_rt".into(), 16, 16));
+    // runs at, one below the servers it calls.
+    assert_eq!(applied(&t, b"autorun"), ("soft_rt".into(), 17, 17));
     // The three board programs: best_effort at the service number, 24,
     // declared as such (no row relies on the clamp).
     use azos_topology::builder::{BEHAVIOR_ROW, COMPCLI_ROW, FLIGHT_ROW, REFLEX_ROW};
@@ -30,7 +30,7 @@ fn default_rows_resolve_to_the_documented_class_and_priority() {
     }
     // The ML service: one above `autorun`, its client.
     if azos_limits::USERSPACE_MLSRV {
-        assert_eq!(applied(&t, b"MLSRV.ELF"), ("hard_rt".into(), 15, 15));
+        assert_eq!(applied(&t, b"MLSRV.ELF"), ("soft_rt".into(), 16, 16));
     } else {
         assert_eq!(t.row_sched(b"MLSRV.ELF"), RowSched::NoRow);
     }
@@ -68,17 +68,19 @@ fn default_rows_resolve_to_the_documented_class_and_priority() {
         }
     }
     // Rows that name no task the kernel creates; resolved all the same.
-    assert_eq!(applied(&t, b"supervisor"), ("safety_critical".into(), 0, 0));
+    assert_eq!(applied(&t, b"supervisor"), ("best_effort".into(), 24, 24));
     if azos_topology::builder::COMPANION_LINK_ROW {
         assert_eq!(applied(&t, b"companion_link"), ("best_effort".into(), 24, 24));
     } else {
         assert_eq!(t.row_sched(b"companion_link"), RowSched::NoRow, "the companion link is the robot extension's");
     }
-    // Gate-only rows: the servers of `autorun` (16), one above it.
+    // Gate-only rows: the servers of `autorun`, one above it.
     #[cfg(feature = "ipc-endpoint-canary")]
     {
-        assert_eq!(applied(&t, b"VSSRV.ELF"), ("hard_rt".into(), 15, 15));
-        assert_eq!(applied(&t, b"EPSRV.ELF"), ("hard_rt".into(), 15, 15));
+        for (image, enabled) in [(b"VSSRV.ELF", azos_limits::USERSPACE_VSSRV), (b"EPSRV.ELF", azos_limits::USERSPACE_EPSRV)] {
+            if enabled { assert_eq!(applied(&t, image), ("soft_rt".into(), 16, 16)); }
+            else { assert_eq!(t.row_sched(image), RowSched::NoRow); }
+        }
     }
 }
 

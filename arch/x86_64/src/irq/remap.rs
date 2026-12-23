@@ -4,29 +4,21 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use azos_arch_api::MSI_RID_NONE;
-
-/// The MSI a function is programmed with, and the table index an IOAPIC RTE names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Entry {
-    pub address: u64,
-    pub data: u32,
-    pub index: u16,
-}
+use azos_arch_api::{RemapMsg, RemapRoute, RemapUnroute, MSI_RID_NONE};
 
 azos_common::ro_hook! {
     /// (requester id, vector, destination APIC id). One IDT, so vectors are unique: a second route of a vector replaces the first.
-    static ROUTE: fn(u32, u8, u32) -> Option<Entry>;
+    static ROUTE: RemapRoute;
 }
 azos_common::ro_hook! {
     /// Drops the entry of `vector`.
-    static UNROUTE: fn(u8);
+    static UNROUTE: RemapUnroute;
 }
 
 static ON: AtomicBool = AtomicBool::new(false);
 
 /// Before the boot seal.
-pub fn install(route: fn(u32, u8, u32) -> Option<Entry>, unroute: fn(u8)) {
+pub fn install(route: RemapRoute, unroute: RemapUnroute) {
     ROUTE.set(route);
     UNROUTE.set(unroute);
 }
@@ -42,7 +34,7 @@ pub fn on() -> bool {
 }
 
 /// `None` when remapping is off, the requester is unknown, or the router refuses.
-pub fn route(rid: u32, vector: u8, dest: u32) -> Option<Entry> {
+pub fn route(rid: u32, vector: u8, dest: u32) -> Option<RemapMsg> {
     if !on() || rid == MSI_RID_NONE {
         return None;
     }

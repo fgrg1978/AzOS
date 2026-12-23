@@ -4,11 +4,10 @@
 """check_board_keys.py — a board image never carries the TEST key (BOARDIMG).
 
 The Makefile builds two ML services: `$AZOS_OUT/build/mlsrv.elf` for the QEMU disks
-(`--features dev-key`, embeds `tools/keys/test_pub.bin`) and
+(the test key, `tools/keys/test_pub.bin`, in a development build only) and
 `$AZOS_OUT/build/board/mlsrv.elf` for the board volume (the key TOPOLOGY_PUBKEY_PATH
-names). The package installer is built the same two ways (`$AZOS_OUT/build/pkgd.elf`,
-`$AZOS_OUT/build/board/pkgd.elf`: it verifies the signed topology), and `disk` takes the
-image's name. These checks say what each board artifact contains, from the bytes:
+names). The package installer, which verifies the signed topology, is built the same two ways
+(`$AZOS_OUT/build/pkgd.elf`, `$AZOS_OUT/build/board/pkgd.elf`), and `disk` takes the image's name. These checks say what each board artifact contains, from the bytes:
 
     check_board_keys.py key  <keyfile> <test_pub>
         <keyfile> is a 32-byte key and is not the test key.
@@ -44,6 +43,8 @@ import re
 import subprocess
 import sys
 import tempfile
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "."))
 
 KEY_LEN = 32
 

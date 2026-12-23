@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
-use azos_arch::irq::remap::Entry;
+use azos_arch::ARCH;
+use azos_arch_api::{IntrRemap, RemapMsg};
 use azos_iommu::{Flavour, IntrMsi, IommuError};
 use azos_sync::SpinLock;
 
@@ -19,15 +20,15 @@ struct Route {
 /// By vector: one IDT, so a vector names one entry.
 static ROUTES: SpinLock<[Option<Route>; 256]> = SpinLock::new([const { None }; 256]);
 
-fn entry(msi: IntrMsi) -> Entry {
-    Entry { address: msi.address, data: msi.data, index: azos_iommu::vtd_ir::msi_index(msi.address) }
+fn entry(msi: IntrMsi) -> RemapMsg {
+    RemapMsg { address: msi.address, data: msi.data, index: azos_iommu::vtd_ir::msi_index(msi.address) }
 }
 
 /// The entry of `vector` for `rid` delivering to `dest`: the one it has, else a new one (the old one of another
 /// requester or destination is given back first).
-fn router_route(rid: u32, vector: u8, dest: u32) -> Option<Entry> {
+fn router_route(rid: u32, vector: u8, dest: u32) -> Option<RemapMsg> {
     let unit = (*UNIT.lock())?.unit;
-    let made: Result<Entry, (&str, IommuError)> = {
+    let made: Result<RemapMsg, (&str, IommuError)> = {
         let mut routes = ROUTES.lock();
         let slot = &mut routes[vector as usize];
         let held = *slot;
@@ -87,13 +88,15 @@ pub(super) fn init(f: &Found) {
     {
         return;
     }
-    if let Err(e) = f.unit.intr_remap_enable(azos_arch::irq::apic::x2apic()) {
+    if let Err(e) = f.unit.intr_remap_enable(ARCH.intr_remap_wide_ids()) {
         azos_records::kwarn!("[IR] interrupt remapping not enabled: {:?}", e);
         return;
     }
-    azos_arch::irq::remap::install(router_route, router_unroute);
-    azos_arch::irq::remap::set_on();
-    if !azos_arch::irq::ioapic::remap_live() {
+    if !ARCH.intr_remap_install(router_route, router_unroute) || !ARCH.intr_remap_set_on() {
+        azos_records::kwarn!("[IR] the arch refused the remapping router");
+        return;
+    }
+    if !ARCH.intr_remap_sources_closed() {
         azos_records::kwarn!("[IR] IOAPIC pin(s) not remappable: compatibility-format interrupts still pass");
         return;
     }

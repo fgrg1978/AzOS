@@ -4,10 +4,40 @@
 
 ok() {
     if ! ci_console_judge; then bad; printf '%s\n' "$CI_CONSOLE_OUT" | sed 's/^/      /'; return; fi
-    echo "ok"; PASS=$((PASS + 1)); ci_time_row ok
+    echo "ok"; PASS=$((PASS + 1)); ci_fail_note >/dev/null; ci_time_row ok
 }
 
-bad()  { ci_console_drop; echo "FAIL"; FAIL=$((FAIL + 1)); ci_time_row FAIL; }
+bad() {
+    ci_console_drop; echo "FAIL"; FAIL=$((FAIL + 1)); ci_time_row FAIL
+    ci_fail_note
+}
+
+# ci_fail_note: prints, once, what the builds that failed for this row left (`logged`).
+ci_fail_note() {
+    local note="${CI_LOG_ABS:-${CI_LOG_DIR:-}}/build-note${PAR_JOB:-}"
+    [ -f "$note" ] || return 0
+    sed 's/^/      /' "$note"
+    rm -f "${note:?}"
+}
+
+# logged <build command...>: its output goes to the row's build log. A failure leaves the errors, the last
+# lines and the path of the log for `bad`, in a file because rows also build in subshells.
+logged() {
+    local dir="${CI_LOG_ABS:-${CI_LOG_DIR:?}}" log at rc
+    log="$dir/build-$(builtin printf '%s' "${CI_ROW_LABEL:-setup}" | tr -c 'A-Za-z0-9' '-')${PAR_JOB:+-$PAR_JOB}.log"
+    at="$( [ ! -f "$log" ] || awk 'END {print NR}' "$log")"
+    "$@" >>"$log" 2>&1 && return 0
+    rc=$?
+    {
+        builtin printf 'build failed (exit %s): %s\n' "$rc" "$*"
+        LC_ALL=C awk -v at="${at:-0}" 'NR > at && !/^ *(Compiling|Checking|Fresh)/ {l[++n] = $0}
+            END {t = n > 15 ? n - 14 : 1
+                 for (i = 1; i < t && e < 20; i++) {if (l[i] ~ /^error|\*\*\* /) k = 5; if (k > 0) {k--; e++; print "| " l[i]}}
+                 for (i = t; i <= n; i++) print "| " l[i]}' "$log"
+        builtin printf 'build log: %s\n' "$log"
+    } >>"$dir/build-note${PAR_JOB:-}"
+    return "$rc"
+}
 
 # skip_row [label]: a row that did not run. It is counted and recorded; the end of
 # the run fails it unless tools/gate/skip_allow.tsv names it. A skip the tier

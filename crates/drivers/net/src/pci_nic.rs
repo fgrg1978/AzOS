@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Rings, interrupt and bring-up shared by e1000e and igc.
 //! No progress for `NET_TX_TIMEOUT_MS` resets the controller once (`DEVICE_TIMEOUT_RESETS`), then latches it dead.
+//! The reset runs in [`Nic::reap_tx`] (the network poller): a sender that finds it due only flags it and wakes the poller.
 
 use crate::e1000e::{
     icr_wakes_rx, rx_accept, rx_post, tx_done, Desc, Link, RxCursor, RxStatus, TxCursor, BUF_SIZE,
@@ -107,6 +108,9 @@ impl<W: Wire> Regs<W> {
         self.wr(self.irq.imc, !0);
     }
 }
+
+/// The canary resets in the sender's call (host row only).
+const RESET_INLINE_CANARY: bool = cfg!(all(test, feature = "nic-tx-reset-inline-canary"));
 
 fn now() -> u64 {
     azos_time::now()
@@ -238,6 +242,8 @@ pub struct Nic<W: Wire, B: DmaBuf, I: Irq, const RX_N: usize, const TX_N: usize>
     rx_irqs: AtomicU32,
     /// The transmit ring holds announced frames, so the watch takes the lock only then.
     tx_watched: AtomicBool,
+    /// A send found the budget spent and woke the poller; cleared when [`Nic::reap_tx`] looks.
+    tx_reset_due: AtomicBool,
     /// Live, being reset after a wedged transmit ring, or latched dead.
     recovery: Recovery,
     /// Transmit budget in guest-time milliseconds (Kconfig `NET_TX_TIMEOUT_MS`), and the clock that measures it.
@@ -288,6 +294,7 @@ impl<W: Wire, B: DmaBuf, I: Irq, const RX_N: usize, const TX_N: usize> Nic<W, B,
             irq_on: AtomicBool::new(false),
             rx_irqs: AtomicU32::new(0),
             tx_watched: AtomicBool::new(false),
+            tx_reset_due: AtomicBool::new(false),
             recovery: Recovery::new(Class::Net, W::NAME, azos_limits::DEVICE_TIMEOUT_RESETS as u8),
             tx_budget_ms,
             stall: StallClock::new(),
@@ -343,6 +350,11 @@ impl<W: Wire, B: DmaBuf, I: Irq, const RX_N: usize, const TX_N: usize> Nic<W, B,
             rings.rx_ring.sync_for_device(0, RX_N * DESC_BYTES, Direction::Bidirectional);
             rings.tx_ring.sync_for_device(0, TX_N * DESC_BYTES, Direction::Bidirectional);
         }
+    }
+
+    /// After a reset: [`go_live`](Self::go_live) over the same rings and address. The link is not waited for: its change is an event.
+    pub fn relive(&self, rings: Rings<B>, irq: bool) {
+        self.go_live(rings, self.mac(), 0, irq);
     }
 
     /// Last bring-up step: install the rings, hand over every receive descriptor but one, wait once for the link, then unmask.
@@ -424,7 +436,6 @@ impl<W: Wire, B: DmaBuf, I: Irq, const RX_N: usize, const TX_N: usize> Nic<W, B,
     }
 
     /// Up to `max` frames, copied out under the ring lock and handed to `f` with it dropped.
-    /// `f` may post, and a wedged ring resets the controller, which takes this lock.
     pub fn reap_rx(&self, max: usize, f: &mut dyn FnMut(&[u8])) -> usize {
         let mut buf = [0u8; ETH_FRAME_MAX];
         let mut n = 0;
@@ -544,8 +555,9 @@ impl<W: Wire, B: DmaBuf, I: Irq, const RX_N: usize, const TX_N: usize> Nic<W, B,
         Some((held as u64, tx.watch.waited(t)))
     }
 
-    /// Look at the transmit ring between sends, so a quiet sender still trips `TxWatch`.
+    /// Look at the transmit ring between sends, so a quiet sender still trips `TxWatch`. The poller's context: a reset runs here.
     pub fn reap_tx(&self) -> Option<u64> {
+        self.tx_reset_due.store(false, Ordering::Relaxed);
         if !self.tx_watched.load(Ordering::Relaxed) || !self.ready.load(Ordering::Acquire) {
             return None;
         }
@@ -598,6 +610,16 @@ impl<W: Wire, B: DmaBuf, I: Irq, const RX_N: usize, const TX_N: usize> Nic<W, B,
         }
     }
 
+    /// A send found the budget spent. The reset quiesces both paths and resets the controller, so it is the poller's, not the sender's.
+    #[cold]
+    fn reset_due(&self, held: u64, waited: u64) {
+        if RESET_INLINE_CANARY {
+            self.tx_timed_out(held, waited);
+        } else if !self.tx_reset_due.swap(true, Ordering::Relaxed) {
+            crate::net_queue::kick_worker();
+        }
+    }
+
     /// Stop for good: no send or receive, interrupts masked, both engines off. The buffers stay the driver's.
     pub(crate) fn stop(&self) {
         self.ready.store(false, Ordering::Release);
@@ -639,7 +661,7 @@ impl<W: Wire, B: DmaBuf, I: Irq, const RX_N: usize, const TX_N: usize> Nic<W, B,
         }
         if let Some((held, waited)) = self.reclaim_and_watch(&mut tx) {
             drop(tx);
-            self.tx_timed_out(held, waited);
+            self.reset_due(held, waited);
             return Err(NetError::NotReady);
         }
         if !self.ready.load(Ordering::Acquire) {
@@ -663,6 +685,11 @@ impl<W: Wire, B: DmaBuf, I: Irq, const RX_N: usize, const TX_N: usize> Nic<W, B,
 }
 
 impl<W: Wire, B: DmaBuf, const RX_N: usize, const TX_N: usize> Nic<W, B, MsiIrq, RX_N, TX_N> {
+    /// The vector's token while it is unmasked.
+    pub fn msi_token(&self) -> Option<u32> {
+        self.intr.bound_token()
+    }
+
     /// `true` when `token` is this NIC's vector and it was unmasked. [`Nic::on_irq`] has then run.
     #[inline]
     pub fn msi_irq(&self, token: u32) -> bool {
@@ -686,7 +713,7 @@ mod bring_up {
     };
     use azos_records::{kprintln, kwarn};
     use azos_drv_virtio::virtio::kit_dma::{KernelBuf, KernelDma, Storage};
-    use azos_drv_virtio::virtio::pci::msix_selftest::{map_bars, MsiRoute, SelftestError};
+    use azos_drv_virtio::virtio::pci::msix_selftest::{map_bars, settle, Lease, MsiRoute, SelftestError};
     use azos_drv_virtio::virtio::Dma as Domain;
     use azos_pci::{BarWindow, ConfigSpace, Function, FunctionInfo};
 
@@ -711,7 +738,7 @@ mod bring_up {
 
     pub trait Chip: Wire {
         type Model: Copy;
-        /// How long [`Nic::go_live`] waits for the link.
+        /// How long [`Nic::go_live`] waits for the link at bring-up. A reset does not wait ([`Nic::relive`]).
         const LINK_WAIT_US: u64;
         /// Which part this function is. Refused when this driver does not drive it. Before any register is touched.
         fn identify(info: &FunctionInfo) -> Result<Self::Model, NicError>;
@@ -835,7 +862,9 @@ mod bring_up {
                 return Err(NicError::NoRegisters);
             }
             self.set_bar(bar, C::irq_regs(model));
-            let r = self.bring_up(cfg, info, route, model, &dma);
+            let mut lease = Lease::new(route, R::release_quiesced);
+            let r = self.bring_up(cfg, info, &mut lease, model, &dma);
+            settle(&mut lease, cfg, info, r.is_ok());
             if r.is_err() {
                 let r = self.regs();
                 r.irq_mask_all();
@@ -851,7 +880,7 @@ mod bring_up {
             &self,
             cfg: &mut Cfg,
             info: &FunctionInfo,
-            route: &mut R,
+            route: &mut Lease<'_, R>,
             model: C::Model,
             dma: &KernelDma,
         ) -> Result<(), NicError> {
@@ -877,6 +906,7 @@ mod bring_up {
             }
             if let Some(t) = token {
                 self.intr.bind(t);
+                route.running();
             }
 
             // Every buffer is mapped: a translating domain now refuses the controller anything else.
@@ -925,7 +955,7 @@ mod bring_up {
             }
             self.prime(&sv.rings);
             C::start_queues(&r, sv.rings.rx_ring.bus(), sv.rings.tx_ring.bus(), RX_N, TX_N);
-            self.go_live(sv.rings, self.mac(), C::LINK_WAIT_US, sv.irq);
+            self.relive(sv.rings, sv.irq);
             kprintln!("[NET] {} {}: controller reset and brought up again", C::NAME, sv.info.bdf);
             true
         }

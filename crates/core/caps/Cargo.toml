@@ -12,10 +12,26 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 # Kconfig SHARED_SYSIMAGE: read SYSIMAGE_SHA256 from the image table.
 sysimage = []
 default = []
+# Kconfig PERSONALITY_FOREIGN: the test images whose peers are copies of them list the foreign entry and fork.
+personality-foreign = []
+# Kconfig PERSONALITY_LINUX: the rows of the Linux test images and the fork's descriptor copies.
+personality-linux = []
+# Kernel feature `lx-server`: the Linux driver server's row.
+lx-server = []
+# Canary: the forking test images list the foreign calls in a native build too.
+native-profile-foreign-canary = []
 # Host canary (tests/host/cap-tests, topology-tests): a message moves a capability whose badge the kernel stamped.
 stamped-move-canary = []
 # Gate canary (cap-tests `sticky_badge`): a copy of a sticky-badged capability drops the source's badge.
 sticky-badge-dropped-canary = []
+# Host canary (tests/host/cap-tests `file_label`): a badged copy may add the server's word that it takes files.
+files-right-widened-canary = []
+# Gate canary (cap-tests): a fork placeholder is installed at a resource index a wrap sweep is walking.
+install-at-swept-canary = []
+# Host canary (syscall-tests `swap_ctl`): a minted `Cap<Swap>` may also be handed on.
+swap-grant-lendable-canary = []
+# Gate canary (cap-tests): a fork reservation is a live root copy of the parent's capability.
+fork-reserve-live-canary = []
 # Host canary (tests/host/shell-tests): `ota rollback` and `config set watchdog_ms` are checked only under the lockdown.
 console-authority-canary = []
 # Host canary (tests/host/shell-tests): a console command the authority table does not name proceeds.
@@ -33,6 +49,7 @@ scratch-reach-canary = []
 minted-tree-never-freed-canary = []
 # Gate canary: a table wiped at a task's exit does not count its minted trees' handles out.
 minted-exit-kept-canary = []
+mint-share-ignored-canary = []
 # Gate canary: a covering mask's bit for a minted tree is trusted after the entry was freed and minted again.
 stale-mask-canary = []
 # Gate canary: a minted directory handle is a warrant root (sheds its parent's caveats and revocation).
@@ -46,13 +63,23 @@ msi-bound-canary = []
 cap-table-cross-type-canary = []
 # Gate canary (ipc-tests `port`): SYS_CAP_CLOSE of the last READ handle raises no capability event (`cap_store::close`), so a port binding made through it stays.
 cap-close-no-event-canary = []
+cap-close-mapping-kept-canary = []
 # Host canary (tests/host/cap-tests): `cap_store::close` names the slot and ignores the handle's generation, so a late close deletes the capability that reused the slot.
 cap-close-no-gen-canary = []
 # Gate canary (D3/L4 lazy revocation, `cap.rs` `revocation_in_flight`): a
 # capability derived from a revoked one is not refused before the sweep frees
 # it. Never in a real build.
 revoke-chain-canary = []
-# `cap_store.rs` `grant_like`: the copy of a fork is not checked against a revoke
+# Gate canary: a table is claimed from a domain that lives, and used though it changed hands before the lock.
+claim-from-live-canary = []
+# Gate canary: a table names its new owner before it is wiped.
+claim-owner-first-canary = []
+# Gate canary (cap-tests `handle_mask`; the hosted fork row): a fork child draws a handle mask of its own, so the
+# handles in the memory it copied name nothing.
+handle-mask-not-inherited-canary = []
+# Host canary (tests/host/cap-tests): an exec and an exit keep the Domain's handle mask.
+handle-mask-kept-canary = []
+# `cap_store.rs` `fork_copy`: the copy of a fork is not checked against a revoke
 # that finished while it was being made (host test in tests/host/cap-tests).
 fork-revoke-canary = []
 memobj-sweep-no-hook-canary = ["azos_mm/memobj-sweep-no-hook-canary"]
@@ -60,6 +87,13 @@ revoke-parks-loses-cap-canary = []
 file-message-transfer-canary = []
 # Host canary (tests/host/cap-tests): a message may carry a copy of a `Cap<Socket>`.
 socket-dup-message-canary = []
+# Host canaries (tests/host/cap-tests `file_label`): a `Cap<File>`'s label is claimed under the table locks; a refused move leaves it
+# with the receiver; an endpoint capability the server did not stamp takes files.
+file-move-no-reserve-canary = []
+file-move-no-release-canary = []
+file-push-unsolicited-canary = []
+# Host canary (tests/host/cap-tests `file_label`): a reply carries more capabilities than its caller declared.
+reply-count-unchecked-canary = []
 # Host canary (tests/host/cap-tests): a task's transfer does not ask for `TRANSFER`.
 move-without-transfer-canary = []
 # Host canary (tests/host/cap-tests): a refused move without keep consumes a `Cap<Socket>`.
@@ -68,16 +102,23 @@ forward-full-silent-canary = []
 forward-full-per-slot-canary = []
 file-lease-not-swept-canary = []
 file-lease-parent-lost-canary = []
-file-lease-bounded-cap-canary = []
 file-lease-reparent-eager-canary = []
 hooks-inflight-ignored-canary = []
 hooks-inflight-armed-late-canary = []
+file-lease-bounded-cap-canary = []
 cap-refusal-consumes-always-canary = []
 memobj-sweep-no-retain-canary = ["azos_mm/memobj-sweep-no-retain-canary"]
 # Delete is not revoke (20-10): a delete revokes the copies of the slot again.
 delete-revokes-canary = []
 quota-stop-refused-canary = []
 quota-racy-canary = []
+caveat-read-no-recheck-canary = []
+caveat-block-reused-canary = []
+quota-move-copies-canary = []
+escape-class-open-canary = []
+quota-charge-lockfree-canary = []
+io-resolve-quota-lockfree-canary = []
+sweep-mapped-deferred-canary = []
 quota-fork-copies-canary = []
 quota-window-no-refill-canary = []
 quota-window-index-unmasked-canary = []

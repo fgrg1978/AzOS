@@ -7,6 +7,7 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use azos_actuation::estop_ingress::{self as az, refusal, Ingress, Judge, Verdicts, View};
+use azos_records::kwarn;
 use azos_sync::SpinLock;
 
 pub const PERIOD_MS: u32 = azos_limits::ESTOP_INGRESS_POLL_MS as u32;
@@ -29,11 +30,28 @@ const _: () = assert!(SLOTS > 0 && STATUS_HZ > 0, "an ingress bound of 0");
 const _: () = assert!(DEADMAN_TIMEOUT_MS >= 2 * CHALLENGE_MS,
     "ESTOP_DEADMAN_TIMEOUT_MS below two challenge rotations: a delayed heartbeat would still feed the dead-man");
 
-pub static INGRESS_ENFORCER: azos_ext_api::Enforcer = azos_ext_api::Enforcer {
-    name: "estop-ingress",
-    period_ms: PERIOD_MS,
-    tick,
-};
+/// Task-phase hook (`BootHook::Tasks`): the reader of the signed stop has a task of its own, so a dead enforcement task does not take a person's stop with it.
+pub fn create_ingress_task(_: azos_ext_api::EnableLine) {
+    use azos_actuation::enforce::ENFORCE_PRIORITY;
+    let lost = azos_actuation::fault_stop::start_signed_stop(|| {
+        azos_sched::try_task_create_affinity("estop-ingress", ingress_task, 0, ENFORCE_PRIORITY, -1)
+            .map(azos_sched::rt::exempt_from_band_cap)
+            .is_some()
+    });
+    match lost {
+        None => azos_records::kprintln!("[SCHED] Created estop-ingress task (prio {})", ENFORCE_PRIORITY),
+        Some(_) => azos_records::kerr!("[ESTOP-IN] no task for the reader of the signed stop: latched"),
+    }
+}
+
+fn ingress_task(_: usize) {
+    loop {
+        azos_actuation::fault_stop::signed_stop_beat();
+        let now = azos_time::now();
+        tick(now);
+        azos_sched::task_block(azos_sched::WaitReason::Timer(now + ticks(PERIOD_MS as u64)));
+    }
+}
 
 /// Where a frame came from. STATUS goes back there once its tag verifies.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -134,15 +152,15 @@ fn ticks(ms: u64) -> u64 {
     (azos_time::freq() * ms / 1000).max(1)
 }
 
-/// Derive the stop key at boot, after the keystore roots and the device record, never inside the enforcer.
-/// The board seed may have to come off the medium, and the enforcer is real-time.
+/// Derive the stop key at boot, after the keystore roots and the device record, never inside the ingress task.
+/// The board seed may have to come off the medium, and that task is real-time.
 pub fn provision() {
     if !cfg!(any(feature = "estop-ingress-eth", feature = "estop-ingress-udp", feature = "estop-ingress-uart")) {
-        azos_records::kwarn!("[ESTOP-IN] no transport selected (ESTOP_INGRESS_ETH, _UDP, _UART): nothing reaches the ingress");
+        kwarn!("[ESTOP-IN] no transport selected (ESTOP_INGRESS_ETH, _UDP, _UART): nothing reaches the ingress");
     }
     let keyed = derive_key();
     if keyed.is_none() {
-        azos_records::kwarn!("[ESTOP-IN] no stop key (no keystore board root, or no device id outside a dev build): \
+        kwarn!("[ESTOP-IN] no stop key (no keystore board root, or no device id outside a dev build): \
                               every AZES frame is refused");
     }
     let mut st = STATE.lock();
@@ -150,11 +168,11 @@ pub fn provision() {
     st.judge = Judge::new(ticks(DEADMAN_TIMEOUT_MS), ticks(RELEASE_GAP_MS));
 }
 
-/// Keystore board root, HKDF under the ingress salt and the device id. A dev build with no device record uses an all-zero id, so a station that holds the board seed derives the same key.
+/// Keystore board root, HKDF under the ingress salt and the device id. With Kconfig `ESTOP_DEV_RELEASE` a device with no record uses an all-zero id, so a station that holds the board seed derives the same key.
 fn derive_key() -> Option<([u8; az::KEY_BYTES], [u8; az::DEVICE_ID_BYTES])> {
     let device = match azos_actuation::estop::release_device_id() {
         Some(id) => id,
-        None if azos_limits::BUILD_TYPE_DEV => [0; az::DEVICE_ID_BYTES],
+        None if azos_limits::ESTOP_DEV_RELEASE => [0; az::DEVICE_ID_BYTES],
         None => return None,
     };
     let key = azos_syscall::keys::derive_kernel_key(azos_crypto::keystore::Backend::Boot, az::KEY_CONTEXT, &device)?;
@@ -261,7 +279,7 @@ fn tick(now: u64) {
                     }
                     None if !st.no_entropy => {
                         st.no_entropy = true;
-                        azos_records::kwarn!("[ESTOP-IN] the entropy pool gives no boot id yet: every AZES frame is refused until it does");
+                        kwarn!("[ESTOP-IN] the entropy pool gives no boot id yet: every AZES frame is refused until it does");
                     }
                     None => {}
                 }
@@ -298,6 +316,9 @@ fn tick(now: u64) {
                 let mut flags = 0;
                 if latched {
                     flags |= az::status::LATCHED;
+                }
+                if azos_actuation::estop::landing() {
+                    flags |= az::status::LANDING;
                 }
                 if DEADMAN_ON && st.judge.deadman.armed() {
                     flags |= az::status::DEADMAN_ARMED;
@@ -337,26 +358,30 @@ fn act(out: &Verdicts<Src>, deadman: bool, now: u64) {
     if let Some((src, reason)) = out.stop {
         let detail = (az::Source::transport(&src) << 8) | reason as u32;
         if e::estop_stop(e::ESTOP_ACTION_REMOTE_FRAME, detail) {
-            azos_records::kwarn!("[ESTOP-IN] STOP frame verified ({:?}) — motors stopped", src);
+            kwarn!("[ESTOP-IN] STOP frame verified ({:?}) — motors stopped", src);
             let _ = log_safety_violation_durable(SAFETY_ESTOP, e::ESTOP_ACTION_REMOTE_FRAME, detail);
         } else {
             let n = RESTOPS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
             if n.is_power_of_two() {
-                azos_records::kwarn!("[ESTOP-IN] STOP frame verified ({:?}) on the held latch: armed again ({} so far)",
+                kwarn!("[ESTOP-IN] STOP frame verified ({:?}) on the held latch: armed again ({} so far)",
                                      src, n);
             }
         }
     }
     if deadman {
         if azos_limits::ESTOP_DEADMAN_LATCH {
-            if e::estop_stop(e::ESTOP_ACTION_DEADMAN, DEADMAN_TIMEOUT_MS as u32) {
-                azos_records::kwarn!("[ESTOP-IN] dead-man: no heartbeat for {} ms — motors stopped", DEADMAN_TIMEOUT_MS);
-                let _ = log_safety_violation_durable(SAFETY_ESTOP, e::ESTOP_ACTION_DEADMAN, DEADMAN_TIMEOUT_MS as u32);
-            } else {
-                azos_records::kwarn!("[ESTOP-IN] dead-man: no heartbeat for {} ms; the held latch is armed again", DEADMAN_TIMEOUT_MS);
-            }
+            use azos_actuation::fault_stop::{self, Fault, Outcome};
+            // Silence is a lost link, not a person's stop: it does not cut a vehicle in the air.
+            let did = match fault_stop::stop(Fault {
+                source: e::ESTOP_ACTION_DEADMAN, detail: DEADMAN_TIMEOUT_MS as u32, durable: true,
+            }) {
+                Outcome::Stopped => "motors stopped",
+                Outcome::Held => "the held latch is armed again",
+                Outcome::Landing { .. } => "in the air: landing, latched once down",
+            };
+            kwarn!("[ESTOP-IN] dead-man: no heartbeat for {} ms — {}", DEADMAN_TIMEOUT_MS, did);
         } else if azos_limits::ESTOP_DEADMAN_CONTAIN {
-            azos_records::kwarn!("[ESTOP-IN] dead-man: no heartbeat for {} ms — containment armed", DEADMAN_TIMEOUT_MS);
+            kwarn!("[ESTOP-IN] dead-man: no heartbeat for {} ms — containment armed", DEADMAN_TIMEOUT_MS);
             crate::frames::contain(now);
         }
     }
@@ -371,7 +396,7 @@ fn act(out: &Verdicts<Src>, deadman: bool, now: u64) {
         e::note_ingress_refusal(r.transport, r.why, r.ordinal, r.detail);
     }
     if out.more_refused != 0 {
-        azos_records::kwarn!("[ESTOP-IN] {} more verified RELEASE frames refused in one pass than it records", out.more_refused);
+        kwarn!("[ESTOP-IN] {} more verified RELEASE frames refused in one pass than it records", out.more_refused);
     }
 }
 
@@ -443,7 +468,7 @@ fn release(src: Src, r: &az::Release) {
         (0, _) => None,
         (_, Some(h)) => Some(h),
         (code, None) => {
-            azos_records::kwarn!("[ESTOP-IN] RELEASE refused ({:?}): it names held source {}, which this kernel has not", src, code);
+            kwarn!("[ESTOP-IN] RELEASE refused ({:?}): it names held source {}, which this kernel has not", src, code);
             e::record_ingress_refusal(t, refusal::RELEASE_UNKNOWN_SOURCE, code as u32, r.arming);
             return;
         }
@@ -452,27 +477,27 @@ fn release(src: Src, r: &az::Release) {
     let (why, cause) = match outcome {
         Ok(released @ (e::Release::Cleared | e::Release::ClearedPastDead(_))) => {
             match released {
-                e::Release::ClearedPastDead(h) => azos_records::kwarn!(
+                e::Release::ClearedPastDead(h) => kwarn!(
                     "[ESTOP-IN] RELEASE verified ({:?}): the latch at arming {} is clear past {:?}, no longer evaluated",
                     src, r.arming, h),
-                _ => azos_records::kwarn!("[ESTOP-IN] RELEASE verified ({:?}): the latch at arming {} is clear", src, r.arming),
+                _ => kwarn!("[ESTOP-IN] RELEASE verified ({:?}): the latch at arming {} is clear", src, r.arming),
             }
             let _ = log_safety_violation_durable(SAFETY_ESTOP, e::ESTOP_ACTION_RELEASED, r.arming as u32);
             e::record_ingress_release(t, refusal::RELEASED, r.arming);
             return;
         }
         Ok(e::Release::NotAtArming) => {
-            azos_records::kwarn!("[ESTOP-IN] RELEASE refused ({:?}): the latch is not armed at arming {}", src, r.arming);
+            kwarn!("[ESTOP-IN] RELEASE refused ({:?}): the latch is not armed at arming {}", src, r.arming);
             let _ = log_safety_violation_durable(SAFETY_ESTOP, e::ESTOP_ACTION_RELEASE_RACED, r.arming as u32);
             (refusal::RELEASE_RACED, 0)
         }
         Ok(e::Release::Relatched(held)) => {
-            azos_records::kwarn!("[ESTOP-IN] RELEASE refused ({:?}): {:?} still holds, the latch is armed again at arming {}",
+            kwarn!("[ESTOP-IN] RELEASE refused ({:?}): {:?} still holds, the latch is armed again at arming {}",
                                  src, held, e::arming_of(e::estop_state()));
             (refusal::RELEASE_RELATCHED, held.action() as u32)
         }
         Err(d) => {
-            azos_records::kwarn!("[ESTOP-IN] RELEASE refused ({:?}): the warrant for arming {} did not verify ({:?})",
+            kwarn!("[ESTOP-IN] RELEASE refused ({:?}): the warrant for arming {} did not verify ({:?})",
                                  src, r.arming, d);
             (refusal::RELEASE_DENIED, d.code() as u32)
         }

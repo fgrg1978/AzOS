@@ -9,6 +9,9 @@ pub mod pmp;
 /// exit decode and interrupt injection.
 pub mod hv;
 
+/// The extensions the boot selected, probed again on each hart before it goes online.
+pub mod commit;
+
 /// Svnapot: 64 KiB NAPOT leaves, the encoders and the probe-gated switch
 /// (Kconfig `RV_SVNAPOT`).
 pub mod napot;

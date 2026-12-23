@@ -2,7 +2,21 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The online hart set and stranded-hart computation.
 
-use super::hart_set::{mark_alive, online_prefix, stranded, HART_MASK_BITS};
+use super::hart_set;
+
+/// One word: the tests below name CPUs by its bits.
+type Set = azos_percpu::CpuSet<1, 64>;
+const HART_MASK_BITS: usize = 64;
+
+fn mark_alive(mask: u64, hart: usize) -> u64 {
+    hart_set::mark_alive(Set::from_low(mask), hart).low_word()
+}
+fn online_prefix(alive: u64, n: usize) -> usize {
+    hart_set::online_prefix(Set::from_low(alive), n)
+}
+fn stranded(alive: u64, n: usize) -> u64 {
+    hart_set::stranded(Set::from_low(alive), n).low_word()
+}
 
 /// The accounting `wake_harts` used before this tanda, reproduced so the
 /// tests can show exactly where it diverges — and where it does not.
@@ -210,4 +224,14 @@ fn the_boundary_bit_is_representable() {
     assert_eq!(alive, 1u64 << (HART_MASK_BITS - 1));
     assert_eq!(online_prefix(alive, HART_MASK_BITS), 0);
     assert_eq!(stranded(alive, HART_MASK_BITS), alive);
+}
+
+#[test]
+fn cpu_past_31_stays_parked() {
+    use super::hart_set::has;
+    assert!(has(1 << 40, 40), "a parked CPU above 31 reads as not parked");
+    assert!(has(1 << 31, 31));
+    assert!(!has(0, 40));
+    assert!(!has(u64::MAX, HART_MASK_BITS), "past the mask is never a member");
+    assert!(!has(u64::MAX, usize::MAX));
 }

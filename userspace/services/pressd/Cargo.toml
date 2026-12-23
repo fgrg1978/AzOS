@@ -1,0 +1,27 @@
+[package]
+name = "pressd"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+description = "The AzOS pressure service (Kconfig USERSPACE_PRESSD): the program a topology's [pressure_service] row names. It asks the Domains the row lists to give memory back when the system is pressed, ends them when they did not, and holds nothing but those Domains."
+
+[dependencies]
+azos_abi = { path = "../../../crates/core/abi" }
+azos_libsys = { path = "../../../crates/core/libsys" }
+azos_limits = { path = "../../../crates/core/limits" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+
+# Prevents Cargo from merging this crate into the workspace above (see
+# userspace/services/reflex/Cargo.toml).
+[workspace]
+
+# The FAT32 image this crate builds (tools/build/gen_userspace_kconfig.py ->
+# make config, "Userspace programs"). No built-in row: the signed topology
+# names the program, its [pressure_service] row and the victims' grants.
+[package.metadata.azos]
+images = ["PRESSD.ELF"]

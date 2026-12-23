@@ -2,19 +2,25 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 use super::*;
 
-/// No `USER` bit is never ours, nor a frame no free takes (device, reserved, pinned). `page_decref` refuses a page another task still holds.
-fn user_leaf_is_task_owned(l0: u64, tramp_phys: usize) -> bool {
-    if !ARCH.pte_perms(l0).user { return false; }
+/// Does the leaf hold one of the counts of its frame? No `USER` bit is never ours, nor a frame no free takes (device, reserved, pinned).
+fn user_leaf_is_counted(l0: u64, tramp_phys: usize) -> bool {
     let phys = ARCH.pte_phys(l0);
-    if tramp_phys != 0 && phys == tramp_phys { return false; }
-    frame_is_task_owned(phys)
+    ARCH.pte_perms(l0).user && (tramp_phys == 0 || phys != tramp_phys) && frame_is_counted(phys)
 }
 
-fn frame_is_task_owned(phys: usize) -> bool {
-    (cfg!(feature = "teardown-owns-any-canary") || pmm::is_freeable(phys)) && crate::cow::page_decref(phys)
+fn frame_is_counted(phys: usize) -> bool {
+    cfg!(feature = "teardown-owns-any-canary") || pmm::is_freeable(phys)
 }
 
-/// `page_decref` runs once inside the ownership check. A second call would drop a shared COW page.
+/// Give up a cleared leaf's count of `phys`, and free the frame if it was the last. After the shootdown: another holder that goes meanwhile must not be the last one while a CPU still translates here.
+fn drop_leaf_count(phys: usize) -> bool {
+    let last = crate::cow::page_decref(phys);
+    if last {
+        pmm::free_page(PhysAddr::new(phys));
+    }
+    last
+}
+
 pub fn unmap_user_and_free(pt_phys: usize, vaddr: usize) -> bool {
     // A page of a promoted block splits first. `false` if the block stays whole.
     if !split_user_mega(pt_phys, vaddr) {
@@ -22,14 +28,10 @@ pub fn unmap_user_and_free(pt_phys: usize, vaddr: usize) -> bool {
     }
     match take_user_leaf(pt_phys, vaddr, true) {
         None => false,
-        Some(owned) => {
+        Some((counted, _)) => {
             // Shoot down before the free: another hart must not read a frame already reissued.
             user_shootdown(pt_phys, vaddr & !(PAGE_SIZE - 1), PAGE_SIZE);
-            if owned != 0 {
-                pmm::free_page(PhysAddr::new(owned));
-                return true;
-            }
-            false
+            counted != 0 && drop_leaf_count(counted)
         }
     }
 }
@@ -39,12 +41,52 @@ pub const UNMAP_BATCH_PAGES: usize = 32;
 pub const UNMAP_GATHER_PAGES: usize = PAGE_SIZE / core::mem::size_of::<usize>();
 
 pub fn unmap_user_range_and_free(pt_phys: usize, start: usize, end: usize) -> u32 {
-    unmap_user_range(pt_phys, start, end, true)
+    unmap_user_range(pt_phys, start, end, true, &mut [])
+}
+
+/// A span of an unmapped range whose written pages the sweep reports: bit `i` of `bits` is its `i`-th part, of `memobj::written_part` pages: a page each up to 64.
+/// A page counts as written when the leaf it had read dirty, or the CPU keeps no dirty state ([`leaf_written`]); a page with no leaf is not.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct WrittenSpan {
+    pub start: usize,
+    pub end: usize,
+    pub bits: u64,
+}
+
+impl WrittenSpan {
+    pub const NONE: WrittenSpan = WrittenSpan { start: 0, end: 0, bits: 0 };
+
+    fn note(&mut self, va: usize) {
+        if va >= self.start && va < self.end {
+            let part = crate::memobj::written_part((self.end - self.start).div_ceil(PAGE_SIZE));
+            self.bits |= 1u64 << ((va - self.start) / PAGE_SIZE / part);
+        }
+    }
+}
+
+/// [`unmap_user_range_and_free`], and the pages of each `spans` entry the cleared leaves had written.
+pub fn unmap_user_range_and_free_tracking(pt_phys: usize, start: usize, end: usize, spans: &mut [WrittenSpan]) -> u32 {
+    unmap_user_range(pt_phys, start, end, true, spans)
 }
 
 /// No frame is freed. A level-1 leaf in the range goes too.
 pub fn unmap_user_range_keep(pt_phys: usize, start: usize, end: usize) {
-    unmap_user_range(pt_phys, start, end, false);
+    unmap_user_range(pt_phys, start, end, false, &mut []);
+}
+
+/// [`unmap_user_range_keep`], and which of the pages were written, as [`WrittenSpan`] tells it.
+pub fn unmap_user_range_written(pt_phys: usize, va: usize, pages: usize) -> u64 {
+    let end = va.saturating_add(pages.saturating_mul(PAGE_SIZE));
+    let mut span = [WrittenSpan { start: va & !(PAGE_SIZE - 1), end, bits: 0 }];
+    unmap_user_range(pt_phys, va, end, false, &mut span);
+    span[0].bits
+}
+
+/// Could a store have gone through the leaf `old`, now cleared? `true` for a CPU that keeps no dirty state and for a leaf with none: what cannot be told is taken as written.
+/// A TLB that cached the leaf dirty stores until the shootdown, and the leaf read dirty then, so a store after the clear is in the bits.
+#[inline]
+pub fn leaf_written(old: u64) -> bool {
+    !ARCH.store_marks_dirty() || ARCH.pte_hw_dirty(old) != Some(false)
 }
 
 /// On aarch64 without FEAT_BBM level 2 the run split's shootdown is a broadcast with no IPI.
@@ -53,9 +95,16 @@ pub fn clear_user_leaf_unflushed(pt_phys: usize, va: usize) -> LeafClear {
     match take_leaf0(pt_phys, va, false, true) {
         Took::Absent => LeafClear::Absent,
         Took::Refused => LeafClear::Refused,
-        Took::Cleared { split: Some((first, pages)), .. } => LeafClear::Cleared { va: first, pages },
-        Took::Cleared { split: None, .. } => LeafClear::Cleared { va, pages: 1 },
+        Took::Cleared { split: Some((first, pages)), written, .. } => {
+            LeafClear::Cleared { va: first, pages, written: u64::from(written) << ((va - first) / PAGE_SIZE).min(63) }
+        }
+        Took::Cleared { split: None, written, .. } => LeafClear::Cleared { va, pages: 1, written: u64::from(written) },
     }
+}
+
+/// The dirty state of `pages` user leaves from `va`, cleared as it is read ([`Mmu::harvest_dirty`]); the caller shoots the range down before it reads the pages.
+pub fn harvest_user_dirty(root: usize, va: usize, pages: usize) -> Option<u64> {
+    ARCH.harvest_dirty(root, va, pages)
 }
 
 /// Then wait out the user-copy sections that may have walked the leaf.
@@ -63,7 +112,7 @@ pub fn shootdown_user_range(root: usize, va: usize, len: usize) {
     let _ = user_shootdown(root, va, len);
 }
 
-fn unmap_user_range(pt_phys: usize, start: usize, end: usize, free: bool) -> u32 {
+fn unmap_user_range(pt_phys: usize, start: usize, end: usize, free: bool, spans: &mut [WrittenSpan]) -> u32 {
     // A locked row's region is cleared whole, and never freed.
     let mut freed: u32 = 0;
     if free {
@@ -75,17 +124,15 @@ fn unmap_user_range(pt_phys: usize, start: usize, end: usize, free: bool) -> u32
     let span = end.saturating_sub(va).div_ceil(PAGE_SIZE);
     let ceiling = azos_limits::TLB_FLUSH_CEILING_PAGES as usize;
     // `unmap-stack-batch-canary`: never borrowed, a shootdown per 32 pages.
-    let gather = if span > UNMAP_BATCH_PAGES && !cfg!(feature = "unmap-stack-batch-canary") {
-        pmm::alloc_page().ok()
+    let mut gather = if span > UNMAP_BATCH_PAGES && !cfg!(feature = "unmap-stack-batch-canary") {
+        pmm::NewFrames::one().ok()
     } else {
         None
     };
     let mut on_stack = [0usize; UNMAP_BATCH_PAGES];
-    let frames: &mut [usize] = match gather {
-        // SAFETY: a page just allocated, ours until it is freed below; the kernel's map of it, usize-aligned, this many words long.
-        Some(p) => unsafe {
-            core::slice::from_raw_parts_mut(crate::addr::phys_to_virt(p.as_usize()) as *mut usize, UNMAP_GATHER_PAGES)
-        },
+    // A word is written before it is read: the page need not be zeroed.
+    let frames: &mut [usize] = match gather.as_mut() {
+        Some(p) => &mut p.words()[..UNMAP_GATHER_PAGES],
         None => &mut on_stack,
     };
     while va < end {
@@ -94,9 +141,12 @@ fn unmap_user_range(pt_phys: usize, start: usize, end: usize, free: bool) -> u32
         let mut cleared = false;
         let mut i = 0;
         while i < frames.len() && va < end {
-            if let Some(owned) = take_user_leaf(pt_phys, va, free) {
+            if let Some((counted, written)) = take_user_leaf(pt_phys, va, free) {
                 cleared = true;
-                if owned != 0 { frames[n] = owned; n += 1; }
+                if written {
+                    spans.iter_mut().for_each(|s| s.note(va));
+                }
+                if counted != 0 { frames[n] = counted; n += 1; }
             }
             va += PAGE_SIZE;
             i += 1;
@@ -109,17 +159,51 @@ fn unmap_user_range(pt_phys: usize, start: usize, end: usize, free: bool) -> u32
             }
         }
         for &f in &frames[..n] {
-            pmm::free_page(PhysAddr::new(f));
-            freed = freed.saturating_add(1);
+            freed = freed.saturating_add(u32::from(drop_leaf_count(f)));
         }
-    }
-    if let Some(p) = gather {
-        pmm::free_page(p);
     }
     freed
 }
 
+/// Take the leaf table `word` names out of entry `vpn1` of the level-1 table `l1`, if no word of it is in use.
+/// `PT_META` for the look and the swap: a device window recorded meanwhile is merged into every root under that lock, into this table before the look or, after the swap, as a link to the kernel's own.
+/// Mutant `fork-prune-unlocked`: no lock.
+#[cfg(any(test, feature = "ktest", feature = "personality-linux", feature = "personality-foreign"))]
+pub(crate) fn unhook_blank_table(l1: usize, vpn1: usize, word: u64) -> bool {
+    let _merges = PT_META.lock();
+    let blank = next_present(ARCH.pte_phys(word), 0, entries_per_table()) >= entries_per_table();
+    if blank {
+        prune_hook();
+    }
+    blank && crate::pt::pt_cas(pt_word(l1, vpn1), word, ARCH.pte_empty()).is_ok()
+}
+
+/// Host suites only: run between the look of [`unhook_blank_table`] and its swap.
+#[cfg(not(target_os = "none"))]
+static PRUNE_HOOK: SpinLock<Option<fn()>> = SpinLock::new(None);
+
+#[cfg(not(target_os = "none"))]
+pub fn shim_set_prune_hook(hook: Option<fn()>) {
+    *PRUNE_HOOK.lock() = hook;
+}
+
+#[cfg(all(
+    not(target_os = "none"),
+    any(test, feature = "ktest", feature = "personality-linux", feature = "personality-foreign")
+))]
+fn prune_hook() {
+    let h = PRUNE_HOOK.lock().take();
+    if let Some(h) = h {
+        h();
+    }
+}
+
+#[cfg(all(target_os = "none", any(feature = "ktest", feature = "personality-linux", feature = "personality-foreign")))]
+#[inline(always)]
+fn prune_hook() {}
+
 /// After the caller's shootdown of that root.
+#[cfg(any(test, feature = "ktest", feature = "personality-linux", feature = "personality-foreign"))]
 pub(crate) fn release_pruned_tables(root: usize, tables: &[usize]) {
     for &t in tables {
         pmm::free_page(PhysAddr::new(t));
@@ -146,113 +230,146 @@ fn kernel_shared_user_frame(phys: usize) -> bool {
 }
 
 pub fn user_leaf_is_kernel_shared(pt_phys: usize, vaddr: usize) -> bool {
-    match user_l0_leaf(pt_phys, vaddr) {
-        Some(ptr) => {
-            let pte = unsafe { core::ptr::read_volatile(ptr) };
-            ARCH.pte_perms(pte).user && kernel_shared_user_frame(ARCH.pte_phys(pte))
-        }
-        None => false,
-    }
+    user_leaf(pt_phys, vaddr).is_some_and(|(pte, _)| ARCH.pte_perms(pte).user && kernel_shared_user_frame(ARCH.pte_phys(pte)))
 }
 
 pub fn user_page(pt_phys: usize, vaddr: usize) -> UserPage {
     if write_would_enter_kernel_table(pt_phys, vaddr) {
         return UserPage::Other;
     }
-    let Ok(ptr) = walk(pt_phys, vaddr, false) else { return UserPage::Missing };
-    let pte = unsafe { core::ptr::read_volatile(ptr) };
-    if pte == 0 {
-        return UserPage::Missing;
+    match settled(pt_phys, vaddr) {
+        Ok(l) => {
+            let f = ARCH.pte_perms(l.pte);
+            // A promoted block is one user leaf too.
+            let block = crate::resv::ENABLED && l.level == 1 && block_leaf(l.pte).is_some();
+            if f.user && (block || ARCH.pte_is_leaf(l.pte, 0)) { UserPage::Leaf { exec: f.exec } } else { UserPage::Other }
+        }
+        Err(w) if w == ARCH.pte_empty() => UserPage::Missing,
+        Err(_) => UserPage::Other,
     }
-    if !ARCH.pte_is_valid(pte) {
-        return UserPage::Other;
-    }
-    // `walk` returned the block's level-1 word. It is still one user leaf.
-    if let Some((_, w)) = promoted_leaf(pt_phys, vaddr) {
-        return UserPage::Leaf { exec: ARCH.pte_perms(w).exec };
-    }
-    if !ARCH.pte_is_leaf(pte, 0) {
-        return UserPage::Other;
-    }
-    let f = ARCH.pte_perms(pte);
-    if !f.user { UserPage::Other } else { UserPage::Leaf { exec: f.exec } }
 }
 
 /// Execute is never combined with write. A read-only leaf another space maps becomes COW.
 pub fn protect_user_range(pt_phys: usize, start: usize, end: usize, write: bool) -> usize {
-    let mut changed = protect_megas(pt_phys, start, end, write);
-    let first = start & !(PAGE_SIZE - 1);
-    let mut va = first;
-    while va < end {
-        if let Some(next) = skip_promoted(pt_phys, va, first) {
-            va = next;
-            continue;
-        }
-        if !write_would_enter_kernel_table(pt_phys, va) {
-            if let Ok(ptr) = walk(pt_phys, va, false) {
-                let _ = break_contig_run(pt_phys, va, ptr, false);
-                let pte = unsafe { core::ptr::read_volatile(ptr) };
-                if ARCH.pte_is_valid(pte) && ARCH.pte_is_leaf(pte, 0) {
-                    let f = ARCH.pte_perms(pte);
-                    let cow = ARCH.pte_is_cow(pte);
-                    let keep = !f.user
-                        || (write && (f.exec || kernel_shared_user_frame(ARCH.pte_phys(pte))))
-                        || (write && cow)
-                        || (f.write == write && !cow);
-                    // Under the refcount table: adding write to a frame another space maps is a COW grant.
-                    if !keep && rewrite_leaf_write(ptr, pte, f, write) {
-                        changed += 1;
-                    }
-                }
-            }
-        }
-        va += PAGE_SIZE;
-    }
-    if changed != 0 {
-        user_shootdown(pt_phys, first, va - first);
-    }
-    changed
+    change_user_write(pt_phys, start, end, write, ProtectCount::Changed)
 }
 
-/// A fork that addrefs between the two reads is caught by the second.
-/// Canary `mprotect-shared-canary`: the bit is set whatever the count.
-fn rewrite_leaf_write(ptr: *mut u64, pte: u64, f: PagePerms, write: bool) -> bool {
-    let phys = ARCH.pte_phys(pte);
-    let Ok(word) = ARCH.pte_make_leaf(phys, PagePerms { write, ..f }, 0) else { return false };
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProtectCount {
+    Changed,
+    Dense,
+    Sparse,
+}
+
+/// Count each page covered by a downgrade, including already read-only leaves.
+/// An empty slot in a sparse object takes its permissions from the holder on fault.
+pub fn protect_memobj_mapping(root: usize, va: usize, pages: usize, write: bool, sparse: bool) -> usize {
+    if va & (PAGE_SIZE - 1) != 0 { return 0; }
+    let Some(end) = pages.checked_mul(PAGE_SIZE).and_then(|bytes| va.checked_add(bytes)) else { return 0 };
+    let count = if sparse { ProtectCount::Sparse } else { ProtectCount::Dense };
+    change_user_write(root, va, end, write, count)
+}
+
+fn change_user_write(pt_phys: usize, start: usize, end: usize, write: bool, count: ProtectCount) -> usize {
+    if start >= end { return 0; }
+    let first = start & !(PAGE_SIZE - 1);
+    let mut va = first;
+    let mut covered = 0;
+    while va < end {
+        if crate::resv::ENABLED && (va == first || va & (MEGA_SIZE - 1) == 0) {
+            if let Some((next, pages)) = protect_mega(pt_phys, va, start, end, write, count) {
+                covered += pages;
+                va = next;
+                continue;
+            }
+        }
+        if !write_would_enter_kernel_table(pt_phys, va) {
+            match walk_level(pt_phys, va, false, false) {
+                Ok((ptr, 0)) => {
+                    break_contig_run(pt_phys, va, ptr, false);
+                    covered += usize::from(rewrite_leaf_write(ptr, write, count));
+                }
+                Err(KernelError::NotMapped) if !write && count == ProtectCount::Sparse => covered += 1,
+                _ => {}
+            }
+        }
+        va = va.saturating_add(PAGE_SIZE);
+    }
+    // A verified sparse hole can still have a reclaim shootdown in flight.
+    if covered != 0 {
+        user_shootdown(pt_phys, first, va - first);
+    }
+    covered
+}
+
+/// The leaf stays as it is: not a user page, execute or a kernel-shared frame never gains write, a COW leaf keeps its sharing, or it already says `write`.
+fn protect_keeps(pte: u64, write: bool) -> bool {
+    let f = ARCH.pte_perms(pte);
+    let cow = ARCH.pte_is_cow(pte);
+    !f.user
+        || (write && (f.exec || kernel_shared_user_frame(ARCH.pte_phys(pte))))
+        || (write && cow)
+        || (f.write == write && !cow)
+}
+
+/// A fresh arm64 descriptor sets AF. A permission rewrite must keep the sampled bit.
+fn write_leaf_word(w: u64, write: bool, level: usize) -> Option<u64> {
+    let f = ARCH.pte_perms(w);
+    let perms = PagePerms { write, dirty: f.dirty || (level == 1 && write), ..f };
+    let word = ARCH.pte_make_leaf(ARCH.pte_phys(w), perms, level).ok()?;
+    let accessed = ARCH.pte_accessed_bit();
+    Some((word & !accessed) | (w & accessed) | keep_global(w))
+}
+
+/// Rewrites the level-0 leaf at `ptr` to `write` if its permissions allow it. Every attempt starts from the word the entry holds then, so what the MMU (accessed, dirty), a COW break or reclaim did meanwhile is kept or judged again, never overwritten.
+fn rewrite_leaf_write(ptr: *mut u64, write: bool, count: ProtectCount) -> bool {
+    let slot = pt_slot(ptr);
+    // Canary `mprotect-shared-canary`: the bit is set whatever the count.
     let checked = write && !cfg!(feature = "mprotect-shared-canary");
-    let cow = checked && crate::cow_table::page_is_shared(phys);
-    let word = if cow { ARCH.pte_share_cow(word) } else { word };
-    // SAFETY: `ptr` is an aligned L0 entry of a live user table.
-    unsafe { crate::pt::pt_set(ptr, word) };
-    if checked && !cow && crate::cow_table::page_is_shared(phys) {
-        // SAFETY: as above.
-        unsafe { crate::pt::pt_set(ptr, ARCH.pte_share_cow(word)) };
+    let first = slot.load(Ordering::Acquire);
+    let next = |w: u64| {
+        if !ARCH.pte_is_valid(w) || !ARCH.pte_is_leaf(w, 0) || protect_keeps(w, write)
+            || (write && ARCH.pte_phys(w) != ARCH.pte_phys(first))
+        {
+            return None;
+        }
+        let phys = ARCH.pte_phys(w);
+        let word = write_leaf_word(w, write, 0)?;
+        // Adding write to a frame another space maps is a COW grant.
+        Some(if checked && crate::cow_table::page_is_shared(phys) { ARCH.pte_share_cow(word) } else { word })
+    };
+    // Canary `rewrite-leaf-store-canary`: the word of the first load is stored whatever the entry holds by then.
+    let replaced = if cfg!(feature = "rewrite-leaf-store-canary") {
+        next(first).map(|n| {
+            pt_put(ptr, n);
+            first
+        })
+    } else {
+        crate::pt::pt_replace_from(slot, first, next)
+    };
+    let Some(old) = replaced else {
+        if write || count == ProtectCount::Changed { return false; }
+        let w = slot.load(Ordering::Acquire);
+        let f = ARCH.pte_perms(w);
+        return (w == ARCH.pte_empty() && count == ProtectCount::Sparse)
+            || (ARCH.pte_is_valid(w) && ARCH.pte_is_leaf(w, 0) && f.user && !f.write && !ARCH.pte_is_cow(w));
+    };
+    if checked {
+        // A fork that addrefs between the first count and the install is caught by this second one.
+        let phys = ARCH.pte_phys(old);
+        crate::pt::pt_update(
+            slot,
+            |w| ARCH.pte_is_valid(w) && ARCH.pte_is_leaf(w, 0) && ARCH.pte_phys(w) == phys
+                && ARCH.pte_perms(w).write && !ARCH.pte_is_cow(w) && crate::cow_table::page_is_shared(phys),
+            |w| ARCH.pte_share_cow(w),
+        );
     }
     true
 }
 
 /// The removal's shootdown is what makes the loss of write a guarantee.
 pub fn set_user_range_write(pt_phys: usize, start: usize, end: usize, write: bool) -> usize {
-    let mut changed = protect_megas(pt_phys, start, end, write);
-    let first = start & !(PAGE_SIZE - 1);
-    let mut va = first;
-    while va < end {
-        if let Some(l0_ptr) = user_l0_leaf(pt_phys, va) {
-            let pte: u64 = unsafe { core::ptr::read_volatile(l0_ptr) };
-            let f = ARCH.pte_perms(pte);
-            if f.user && f.write != write
-                && !(write && (f.exec || kernel_shared_user_frame(ARCH.pte_phys(pte))))
-                && rewrite_leaf_write(l0_ptr, pte, f, write)
-            {
-                changed += 1;
-            }
-        }
-        va += PAGE_SIZE;
-    }
-    if changed != 0 {
-        user_shootdown(pt_phys, first, va - first);
-    }
-    changed
+    protect_user_range(pt_phys, start, end, write)
 }
 
 pub fn set_user_range_exec(pt_phys: usize, start: usize, end: usize) -> KResult<usize> {
@@ -307,7 +424,7 @@ pub fn freeze_user_range(pt_phys: usize, start: usize, end: usize) -> KResult<Ex
     let mut va = start;
     while va < end {
         let Some(l0_ptr) = user_l0_leaf(pt_phys, va) else { return Err(KernelError::InvalidArg) };
-        let pte: u64 = unsafe { core::ptr::read_volatile(l0_ptr) };
+        let pte: u64 = pt_peek(l0_ptr);
         let f = ARCH.pte_perms(pte);
         let phys = ARCH.pte_phys(pte);
         if !f.user || !f.read || !f.write || f.exec || ARCH.pte_is_cow(pte) || crate::cow::page_getref(phys) > 1 {
@@ -319,12 +436,12 @@ pub fn freeze_user_range(pt_phys: usize, start: usize, end: usize) -> KResult<Ex
     va = start;
     while va < end {
         if let Some(l0_ptr) = user_l0_leaf(pt_phys, va) {
-            let pte: u64 = unsafe { core::ptr::read_volatile(l0_ptr) };
+            let pte: u64 = pt_peek(l0_ptr);
             let f = ARCH.pte_perms(pte);
             // Host canary `exec-freeze-executable-canary`: executable already.
             let ro = PagePerms { write: false, exec: cfg!(feature = "exec-freeze-executable-canary"), ..f };
             let word = ARCH.pte_make_leaf(ARCH.pte_phys(pte), ro, 0).map_err(mmu_error_to_kernel_error)?;
-            unsafe { crate::pt::pt_set(l0_ptr, word) };
+            pt_put(l0_ptr, word);
         }
         va += PAGE_SIZE;
     }
@@ -340,12 +457,12 @@ impl ExecFreeze {
         let mut va = self.start;
         while va < self.end {
             if let Some(l0_ptr) = user_l0_leaf(self.pt, va) {
-                let pte: u64 = unsafe { core::ptr::read_volatile(l0_ptr) };
+                let pte: u64 = pt_peek(l0_ptr);
                 let f = ARCH.pte_perms(pte);
                 // Gate canary only (`lx-wx-canary`): leave the page writable too.
                 let rx = PagePerms { write: cfg!(feature = "lx-wx-canary"), exec: true, ..f };
                 if let Ok(word) = ARCH.pte_make_leaf(ARCH.pte_phys(pte), rx, 0) {
-                    unsafe { crate::pt::pt_set(l0_ptr, word) };
+                    pt_put(l0_ptr, word);
                     changed += 1;
                 }
             }
@@ -389,7 +506,7 @@ fn user_l0_leaf(pt_phys: usize, vaddr: usize) -> Option<*mut u64> {
     let l2t = l2_table(pt_phys, vaddr);
     if no_l2(l2t) { return None; }
     let vpn2 = ARCH.vpn(vaddr, 2);
-    let l2: u64 = unsafe { core::ptr::read_volatile((crate::addr::phys_to_virt(l2t + vpn2 * 8)) as *const u64) };
+    let l2: u64 = pt_read(l2t, vpn2);
     if !ARCH.pte_is_valid(l2) || ARCH.pte_is_leaf(l2, 2) { return None; }
     let vpn1 = ARCH.vpn(vaddr, 1);
     let l1 = l1_read(crate::addr::phys_to_virt(ARCH.pte_phys(l2) + vpn1 * 8) as *const u64);
@@ -397,16 +514,16 @@ fn user_l0_leaf(pt_phys: usize, vaddr: usize) -> Option<*mut u64> {
     let vpn0 = ARCH.vpn(vaddr, 0);
     let l0_ptr = (crate::addr::phys_to_virt(ARCH.pte_phys(l1) + vpn0 * 8)) as *mut u64;
     // A member of a contiguous run is handed out as a plain leaf.
-    let _ = break_contig_run(pt_phys, vaddr, l0_ptr, false);
-    let l0: u64 = unsafe { core::ptr::read_volatile(l0_ptr) };
+    break_contig_run(pt_phys, vaddr, l0_ptr, false);
+    let l0: u64 = pt_peek(l0_ptr);
     if !ARCH.pte_is_valid(l0) || !ARCH.pte_is_leaf(l0, 0) { return None; }
     Some(l0_ptr)
 }
 
-/// The caller shoots the address down before freeing the frame.
-fn take_user_leaf(pt_phys: usize, vaddr: usize, free: bool) -> Option<usize> {
+/// The frame whose count the caller gives up once it has shot the address down (0: none), and whether the leaf read as written.
+fn take_user_leaf(pt_phys: usize, vaddr: usize, free: bool) -> Option<(usize, bool)> {
     match take_leaf0(pt_phys, vaddr, free, false) {
-        Took::Cleared { owned, .. } => Some(owned),
+        Took::Cleared { counted, written, .. } => Some((counted, written)),
         Took::Absent | Took::Refused => None,
     }
 }
@@ -414,8 +531,8 @@ fn take_user_leaf(pt_phys: usize, vaddr: usize, free: bool) -> Option<usize> {
 enum Took {
     Absent,
     Refused,
-    /// `split`: the run was split in place and not yet shot down.
-    Cleared { owned: usize, split: Option<(usize, usize)> },
+    /// `counted`: the frame whose count the leaf held, 0 when none. `split`: the run was split in place and not yet shot down. `written`: the leaf read as written when it went ([`leaf_written`]); a split with no leaf of its own says `true`.
+    Cleared { counted: usize, split: Option<(usize, usize)>, written: bool },
 }
 
 fn take_leaf0(pt_phys: usize, vaddr: usize, free: bool, defer: bool) -> Took {
@@ -425,7 +542,7 @@ fn take_leaf0(pt_phys: usize, vaddr: usize, free: bool, defer: bool) -> Took {
     let l2t = l2_table(pt_phys, vaddr);
     if no_l2(l2t) { return Took::Absent; }
     let vpn2 = ARCH.vpn(vaddr, 2);
-    let l2: u64 = unsafe { core::ptr::read_volatile((crate::addr::phys_to_virt(l2t + vpn2 * 8)) as *const u64) };
+    let l2: u64 = pt_read(l2t, vpn2);
     if !ARCH.pte_is_valid(l2) { return Took::Absent; }
     if ARCH.pte_is_leaf(l2, 2) { return Took::Refused; }
 
@@ -438,32 +555,32 @@ fn take_leaf0(pt_phys: usize, vaddr: usize, free: bool, defer: bool) -> Took {
     let l0_ptr = (crate::addr::phys_to_virt(ARCH.pte_phys(l1) + vpn0 * 8)) as *mut u64;
     // Cleared alone, the rest of the run would keep translating it.
     let split = break_contig_run(pt_phys, vaddr, l0_ptr, defer);
-    let l0: u64 = unsafe { core::ptr::read_volatile(l0_ptr) };
+    let l0: u64 = pt_peek(l0_ptr);
     if !ARCH.pte_is_valid(l0) || !ARCH.pte_is_leaf(l0, 0) {
-        return if split.is_some() { Took::Cleared { owned: 0, split } } else { Took::Absent };
+        return if split.is_some() { Took::Cleared { counted: 0, split, written: true } } else { Took::Absent };
     }
     if !user_may_modify(l0, vaddr, 0) { return Took::Refused; }
     // The code page stays.
-    if crate::vdso::code_page_pinned(vaddr, vaddr + 1) && ARCH.pte_phys(l0) == crate::vdso::code_page_phys() {
+    if crate::vdso::code_frame_pinned(ARCH.pte_phys(l0)) {
         return Took::Refused;
     }
 
-    let owned = free && user_leaf_is_task_owned(l0, crate::vdso::code_page_phys());
-    let phys = ARCH.pte_phys(l0);
+    let slot = pt_slot(l0_ptr);
+    // The word replaced is the last one: a store the walker recorded since `l0` was read is in it, or the copy a break swapped in, whose frame is then the leaf's.
+    let old = crate::pt::pt_replace_from(slot, l0, |_| Some(ARCH.pte_empty())).unwrap_or(l0);
 
-    unsafe { crate::pt::pt_set(l0_ptr, ARCH.pte_empty()) };
-
-    Took::Cleared { owned: if owned { phys } else { 0 }, split }
+    let counted = free && user_leaf_is_counted(old, crate::vdso::code_page_phys());
+    Took::Cleared { counted: if counted { ARCH.pte_phys(old) } else { 0 }, split, written: leaf_written(old) }
 }
 
 /// Refused whole while any hart still translates through it: a reissued frame faults in kernel text.
-pub fn destroy_user_pagetable(pt_phys: usize) -> usize {
-    if pt_phys == 0 { return 0; }
+pub fn destroy_user_pagetable(pt_phys: usize) -> CpuMask {
+    if pt_phys == 0 { return CpuMask::EMPTY; }
     // Out of the roster before the first frame is freed. A refused teardown leaks the root.
     meta_set_merged(pt_phys, false);
 
     let holders = ARCH.root_holders(pt_phys);
-    if holders != 0 {
+    if !holders.is_empty() {
         LIVE_ROOT_REFUSALS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         return holders;
     }
@@ -477,16 +594,12 @@ pub fn destroy_user_pagetable(pt_phys: usize) -> usize {
             let vpn2 = crate::vmm::next_valid(u_l2, vpn2_next, l2_slots());
             if vpn2 >= l2_slots() { break; }
             vpn2_next = vpn2 + 1;
-            let l2: u64 = unsafe {
-                core::ptr::read_volatile((crate::addr::phys_to_virt(u_l2 + vpn2 * 8)) as *const u64)
-            };
+            let l2: u64 = pt_read(u_l2, vpn2);
             if !ARCH.pte_is_valid(l2) || ARCH.pte_is_leaf(l2, 2) { continue; }
             let u_l1 = ARCH.pte_phys(l2);
 
             let k_l1 = if k_l2 != 0 {
-                let kpte: u64 = unsafe {
-                    core::ptr::read_volatile((crate::addr::phys_to_virt(k_l2 + vpn2 * 8)) as *const u64)
-                };
+                let kpte: u64 = pt_read(k_l2, vpn2);
                 if ARCH.pte_is_valid(kpte) && !ARCH.pte_is_leaf(kpte, 2) { ARCH.pte_phys(kpte) } else { 0 }
             } else { 0 };
 
@@ -503,9 +616,7 @@ pub fn destroy_user_pagetable(pt_phys: usize) -> usize {
                 let vpn1 = crate::vmm::next_valid(u_l1, vpn1_next, entries_per_table());
                 if vpn1 >= entries_per_table() { break; }
                 vpn1_next = vpn1 + 1;
-                let l1: u64 = unsafe {
-                    core::ptr::read_volatile((crate::addr::phys_to_virt(u_l1 + vpn1 * 8)) as *const u64)
-                };
+                let l1: u64 = pt_read(u_l1, vpn1);
                 // A promoted block is the task's own frames. A locked region's are not.
                 if !ARCH.pte_is_valid(l1) { continue; }
                 if ARCH.pte_is_leaf(l1, 1) {
@@ -519,9 +630,7 @@ pub fn destroy_user_pagetable(pt_phys: usize) -> usize {
                 let u_l0 = ARCH.pte_phys(l1);
 
                 if k_l1 != 0 {
-                    let kl1: u64 = unsafe {
-                        core::ptr::read_volatile((crate::addr::phys_to_virt(k_l1 + vpn1 * 8)) as *const u64)
-                    };
+                    let kl1: u64 = pt_read(k_l1, vpn1);
                     if ARCH.pte_is_valid(kl1) && !ARCH.pte_is_leaf(kl1, 1) && ARCH.pte_phys(kl1) == u_l0 {
                         continue;
                     }
@@ -532,12 +641,17 @@ pub fn destroy_user_pagetable(pt_phys: usize) -> usize {
                     let vpn0 = crate::vmm::next_valid(u_l0, vpn0_next, entries_per_table());
                     if vpn0 >= entries_per_table() { break; }
                     vpn0_next = vpn0 + 1;
-                    let l0: u64 = unsafe {
-                        core::ptr::read_volatile((crate::addr::phys_to_virt(u_l0 + vpn0 * 8)) as *const u64)
-                    };
+                    let l0: u64 = pt_read(u_l0, vpn0);
                     if !ARCH.pte_is_valid(l0) || !ARCH.pte_is_leaf(l0, 0) { continue; }
-                    if user_leaf_is_task_owned(l0, tramp_phys) {
-                        pmm::free_page(PhysAddr::new(ARCH.pte_phys(l0)));
+                    // A run's words may all name its base (riscv64): each member frees its own frame.
+                    let l0 = if ARCH.pte_is_contig(l0) && !cfg!(feature = "teardown-run-base-canary") {
+                        ARCH.pte_contig_member(l0, vpn0 % ARCH.contig_run_pages().max(1))
+                    } else {
+                        l0
+                    };
+                    // No CPU is on this root: `root_holders` above.
+                    if user_leaf_is_counted(l0, tramp_phys) {
+                        let _ = drop_leaf_count(ARCH.pte_phys(l0));
                     }
                 }
                 pmm::free_page(PhysAddr::new(u_l0));
@@ -551,7 +665,7 @@ pub fn destroy_user_pagetable(pt_phys: usize) -> usize {
 
     meta_remove(pt_phys);
     pmm::free_page(PhysAddr::new(pt_phys));
-    0
+    CpuMask::EMPTY
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -614,28 +728,33 @@ pub fn user_runs(pt_phys: usize, out: &mut [UserRun]) -> (usize, usize) {
             } else { 0 };
             if k_l1 != 0 && k_l1 == u_l1 { continue; }
             if base == 0 && kernel_only_slot(vpn2) { continue; }
-            for vpn1 in 0..entries_per_table() {
-                let l1 = l1_load(pt_word(u_l1, vpn1));
-                if !ARCH.pte_is_valid(l1) { continue; }
+            let mut vpn1 = 0usize;
+            while vpn1 < entries_per_table() {
+                let slot = pt_word(u_l1, vpn1);
                 let l1_va = base | (vpn2 << L2_SHIFT) | (vpn1 << L1_SHIFT);
+                vpn1 += 1;
+                let l1 = l1_load(slot);
+                if !ARCH.pte_is_valid(l1) { continue; }
                 if ARCH.pte_is_leaf(l1, 1) {
                     if ARCH.pte_perms(l1).user { acc.page(l1_va, MEGA_SIZE, l1); }
                     continue;
                 }
                 let u_l0 = ARCH.pte_phys(l1);
                 if k_l1 != 0 {
-                    let kl1 = l1_load(pt_word(k_l1, vpn1));
+                    let kl1 = l1_load(pt_word(k_l1, vpn1 - 1));
                     if ARCH.pte_is_valid(kl1) && !ARCH.pte_is_leaf(kl1, 1) && ARCH.pte_phys(kl1) == u_l0 { continue; }
                 }
-                let mut vpn0_next = 0usize;
-                loop {
-                    let vpn0 = next_valid(u_l0, vpn0_next, entries_per_table());
-                    if vpn0 >= entries_per_table() { break; }
-                    vpn0_next = vpn0 + 1;
-                    let l0 = pt_word(u_l0, vpn0).load(Ordering::Relaxed);
-                    if !ARCH.pte_is_valid(l0) || !ARCH.pte_is_leaf(l0, 0) || !ARCH.pte_perms(l0).user { continue; }
-                    acc.page(l1_va | (vpn0 << PAGE_SHIFT), PAGE_SIZE, l0);
-                }
+                let scanned = crate::uaccess::walking(|| {
+                    if l1_peek(slot) != l1 { return false; }
+                    for (vpn0, e) in table_words(u_l0).iter().enumerate() {
+                        let l0 = e.load(Ordering::Relaxed);
+                        if !ARCH.pte_is_valid(l0) || !ARCH.pte_is_leaf(l0, 0) || !ARCH.pte_perms(l0).user { continue; }
+                        acc.page(l1_va | (vpn0 << PAGE_SHIFT), PAGE_SIZE, l0);
+                    }
+                    true
+                });
+                // A sibling promoted the block since the first read: the slot is looked at again.
+                if !scanned { vpn1 -= 1; }
             }
         }
         Ok(())
@@ -676,7 +795,7 @@ fn clear_user_megas(pt_phys: usize, start: usize, end: usize) {
     }
 }
 
-fn user_l1_slot(pt_phys: usize, vaddr: usize) -> Option<&'static core::sync::atomic::AtomicU64> {
+pub(super) fn user_l1_slot(pt_phys: usize, vaddr: usize) -> Option<&'static core::sync::atomic::AtomicU64> {
     if write_would_enter_kernel_table(pt_phys, vaddr) {
         return None;
     }
@@ -697,11 +816,14 @@ fn promoted_leaf(pt_phys: usize, vaddr: usize) -> Option<(&'static core::sync::a
     }
     let slot = user_l1_slot(pt_phys, vaddr)?;
     let w = l1_load(slot);
-    let ours = ARCH.pte_is_valid(w)
-        && ARCH.pte_is_leaf(w, 1)
-        && ARCH.pte_perms(w).user
-        && !locked_region_frame(ARCH.pte_phys(w));
-    ours.then_some((slot, w))
+    block_leaf(w).map(|_| (slot, w))
+}
+
+/// The permissions of `w` when it is a promoted user block of this space.
+fn block_leaf(w: u64) -> Option<PagePerms> {
+    let f = ARCH.pte_perms(w);
+    let ours = ARCH.pte_is_valid(w) && ARCH.pte_is_leaf(w, 1) && f.user && !locked_region_frame(ARCH.pte_phys(w));
+    ours.then_some(f)
 }
 
 /// A reservation is made only where no level-1 entry exists yet.
@@ -733,8 +855,10 @@ fn l1_replace(pt_phys: usize, block_va: usize, slot: &core::sync::atomic::Atomic
     let irq = ARCH.disable_all();
     let broke = crate::pt::pt_cas(slot, old, azos_arch_api::PTE_BBM_PARK).is_ok();
     if broke {
+        PARK.hold();
         user_shootdown(pt_phys, block_va, MEGA_SIZE);
         crate::pt::pt_store(slot, new, Ordering::Release);
+        PARK.leave();
         // The walker sees the word.
         ARCH.flush_tlb_page(block_va);
     }
@@ -793,6 +917,8 @@ pub(crate) fn split_user_mega(pt_phys: usize, vaddr: usize) -> bool {
     let Some((slot, w)) = promoted_leaf(pt_phys, vaddr) else { return true };
     let base = ARCH.pte_phys(w);
     let perms = ARCH.pte_perms(w);
+    // The pages of a block two spaces share are shared.
+    let cow = ARCH.pte_is_cow(w);
     let charged = table_charge(pt_phys, TableCharge::Take);
     let l0 = match pmm::alloc_page_zone(Zone::PageTable) {
         Ok(p) => p.as_usize(),
@@ -805,7 +931,7 @@ pub(crate) fn split_user_mega(pt_phys: usize, vaddr: usize) -> bool {
     };
     for i in 0..entries_per_table() {
         let word = ARCH.pte_make_leaf(base + i * PAGE_SIZE, perms, 0).expect("re-encoding a decoded leaf");
-        crate::pt::pt_store(pt_word(l0, i), word, Ordering::Relaxed);
+        crate::pt::pt_store(pt_word(l0, i), if cow { ARCH.pte_share_cow(word) } else { word }, Ordering::Relaxed);
     }
     let block = vaddr & !(MEGA_SIZE - 1);
     let Some(flushed) = l1_replace(pt_phys, block, slot, w, ARCH.pte_make_table(l0)) else {
@@ -821,7 +947,77 @@ pub(crate) fn split_user_mega(pt_phys: usize, vaddr: usize) -> bool {
     true
 }
 
-/// A promoted block the fork's walk skipped would be a hole in the child.
+/// The first frame of the promoted block at `block_va`.
+pub(crate) fn user_block(pt_phys: usize, block_va: usize) -> Option<usize> {
+    promoted_leaf(pt_phys, block_va).map(|(_, w)| ARCH.pte_phys(w))
+}
+
+/// Map the promoted block at `block_va` of `proot`, over the run at `pa`, in `croot` too: read-only in both, and copy-on-write when
+/// `write` (the mapping's own access) says a store has to be served. A reference of the child's is held on each frame. `Ok(false)`:
+/// the block is no longer there. Whatever the answer, the parent's leaf may have lost write: the caller shoots the parent down.
+pub(crate) fn share_user_block(proot: usize, croot: usize, block_va: usize, pa: usize, write: bool) -> KResult<bool> {
+    let Some((slot, first)) = promoted_leaf(proot, block_va) else { return Ok(false) };
+    let ours = |w: u64| block_leaf(w).is_some() && ARCH.pte_phys(w) == pa;
+    // Accessed, Dirty or a sibling's protect may change the word: taken again as it now is.
+    let mut cur = first;
+    while ours(cur) && ARCH.pte_perms(cur).write {
+        match crate::pt::pt_cas(slot, cur, ARCH.pte_share_cow(cur)) {
+            Ok(_) => cur = ARCH.pte_share_cow(cur),
+            Err(now) => cur = now,
+        }
+    }
+    if !ours(cur) {
+        return Ok(false);
+    }
+    map_mega(croot, block_va, pa, PagePerms { write: false, ..ARCH.pte_perms(cur) })?;
+    if write {
+        let leaf = promoted_leaf(croot, block_va).filter(|&(slot, w)| crate::pt::pt_cas(slot, w, ARCH.pte_share_cow(w)).is_ok());
+        // No CPU runs on the child yet, so nobody else writes its tables.
+        leaf.ok_or(KernelError::AlreadyMapped)?;
+    }
+    Ok(true)
+}
+
+/// Is a frame of the block at `pa` held by another space too?
+fn block_is_shared(pa: usize) -> bool {
+    (0..crate::resv::BLOCK_PAGES).any(|i| !crate::cow_table::page_is_sole(pa + i * PAGE_SIZE))
+}
+
+/// A store to a block that is copy-on-write. When this space is the last to hold every page of it, the block may be written again,
+/// whole; else it goes back to pages, and the caller breaks the one stored to. `Some(Ok(false))`: look again. `None`: no such
+/// block, the caller looks at the page.
+///
+/// Canary `mega-cow-no-split-canary`: the block is made writable under the other space.
+pub(crate) fn break_shared_block(pt_phys: usize, vaddr: usize) -> Option<KResult<bool>> {
+    let (slot, w) = promoted_leaf(pt_phys, vaddr)?;
+    let block = vaddr & !(MEGA_SIZE - 1);
+    if !ARCH.pte_is_cow(w) {
+        // A sibling's store got it back first, and this one faulted through the old translation.
+        return ARCH.pte_perms(w).write.then(|| {
+            ARCH.flush_tlb_page(vaddr);
+            Ok(true)
+        });
+    }
+    let pa = ARCH.pte_phys(w);
+    if block_is_shared(pa) && !cfg!(feature = "mega-cow-no-split-canary") {
+        return Some(if split_user_mega(pt_phys, vaddr) { Ok(false) } else { Err(KernelError::OutOfMemory) });
+    }
+    let Ok(whole) = ARCH.pte_make_leaf(pa, ARCH.pte_perms(ARCH.pte_break_cow(w)), 1) else {
+        return Some(Err(KernelError::EncodeFailed));
+    };
+    if crate::pt::pt_cas(slot, w, whole).is_err() {
+        return Some(Ok(false));
+    }
+    // A fork that counted a frame between the look and the swap loses nothing: the block is copy-on-write again before anybody is told.
+    let sole = (0..crate::resv::BLOCK_PAGES).all(|i| crate::cow_table::page_forget_if_sole(pa + i * PAGE_SIZE));
+    if !sole && !cfg!(feature = "mega-cow-no-split-canary") {
+        let _ = crate::pt::pt_cas(slot, whole, w);
+    }
+    user_shootdown(pt_phys, block, MEGA_SIZE);
+    Some(Ok(sole || cfg!(feature = "mega-cow-no-split-canary")))
+}
+
+/// Split every promoted block of a root.
 pub fn demote_all_user_megas(pt_phys: usize) -> bool {
     if !crate::resv::ENABLED {
         return true;
@@ -867,10 +1063,7 @@ fn free_mega_frames(base: usize) -> u32 {
     let mut n = 0u32;
     for i in 0..entries_per_table() {
         let pa = base + i * PAGE_SIZE;
-        if frame_is_task_owned(pa) {
-            pmm::free_page(PhysAddr::new(pa));
-            n += 1;
-        }
+        n += u32::from(frame_is_counted(pa) && drop_leaf_count(pa));
     }
     n
 }
@@ -905,39 +1098,39 @@ fn release_megas(pt_phys: usize, start: usize, end: usize) -> u32 {
 }
 
 /// A block that cannot be split is restricted whole when write is taken away.
-fn protect_megas(pt_phys: usize, start: usize, end: usize, write: bool) -> usize {
-    if !crate::resv::ENABLED {
-        return 0;
-    }
-    let mut changed = 0usize;
-    let mut b = start & !(MEGA_SIZE - 1);
-    while b < end {
-        if let Some((slot, w)) = promoted_leaf(pt_phys, b) {
-            let whole = b >= start && b + MEGA_SIZE <= end;
-            if !whole && split_user_mega(pt_phys, b) {
-
-            } else if whole || !write {
-                let f = ARCH.pte_perms(w);
-                if f.write != write {
-                    let perms = PagePerms { write, accessed: true, dirty: f.dirty || write, ..f };
-                    if let Ok(word) = ARCH.pte_make_leaf(ARCH.pte_phys(w), perms, 1) {
-                        if crate::pt::pt_cas(slot, w, word | keep_global(w)).is_ok() {
-                            changed += entries_per_table();
-                        }
-                    }
-                }
-            }
-        }
-        b = match b.checked_add(MEGA_SIZE) { Some(v) => v, None => break };
-    }
-    changed
-}
-
-/// The walk would return the level-1 word as if it were a level-0 entry.
-#[inline]
-fn skip_promoted(pt_phys: usize, va: usize, first: usize) -> Option<usize> {
-    if !crate::resv::ENABLED || (va != first && va & (MEGA_SIZE - 1) != 0) {
+fn protect_mega(pt_phys: usize, va: usize, start: usize, end: usize, write: bool, count: ProtectCount) -> Option<(usize, usize)> {
+    let (slot, first) = promoted_leaf(pt_phys, va)?;
+    let base = va & !(MEGA_SIZE - 1);
+    let limit = base.checked_add(MEGA_SIZE)?;
+    let whole = start <= base && limit <= end;
+    if !whole && split_user_mega(pt_phys, va) {
         return None;
     }
-    promoted_leaf(pt_phys, va).map(|_| (va | (MEGA_SIZE - 1)).saturating_add(1))
+    let next_va = limit.min(end);
+    let pages = (next_va - va).div_ceil(PAGE_SIZE);
+    if !whole && write {
+        return Some((next_va, 0));
+    }
+    let next = |w: u64| {
+        block_leaf(w)?;
+        if ARCH.pte_phys(w) != ARCH.pte_phys(first) || protect_keeps(w, write) {
+            return None;
+        }
+        let word = write_leaf_word(w, write, 1)?;
+        // A read-only block another space maps gains no write: a store breaks it.
+        Some(if write && block_is_shared(ARCH.pte_phys(w)) { ARCH.pte_share_cow(word) } else { word })
+    };
+    let replaced = if cfg!(feature = "protect-mega-single-cas-canary") {
+        next(first).is_some_and(|word| crate::pt::pt_cas(slot, first, word).is_ok())
+    } else {
+        crate::pt::pt_replace_from(slot, first, next).is_some()
+    };
+    if replaced {
+        return Some((next_va, pages));
+    }
+    let w = l1_load(slot);
+    let f = block_leaf(w)?; // A demotion leaves level-0 entries for the caller to visit.
+    let covered = !write && count != ProtectCount::Changed && ARCH.pte_phys(w) == ARCH.pte_phys(first)
+        && !f.write && !ARCH.pte_is_cow(w);
+    Some((next_va, if covered { pages } else { 0 }))
 }

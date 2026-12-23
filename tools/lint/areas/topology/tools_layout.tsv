@@ -2,3 +2,6 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # Tools of this area: role, TAB, entry, TAB, state, TAB, why (tools/lint/tools_layout.py).
 lint	check_neverallow.py	placed	-
+lint	format_registry_lint.py	placed	-
+lint	test_images_gen.py	placed	-
+lint	topo_golden.py	placed	-

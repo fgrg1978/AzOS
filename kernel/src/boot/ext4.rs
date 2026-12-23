@@ -28,7 +28,7 @@ static CALLS: CallTask<1, false, true> = CallTask::new("ext4-call", serve, close
 fn close_extra(msg: &mut MsgDesc, keep: usize) {
     let n = (msg.n_caps as usize).min(msg.caps.len());
     for c in &msg.caps[keep.min(n)..n] {
-        close_in(azos_sched::current_task_tid(), c.handle);
+        close_in(azos_sched::current_task_tid(), c.handle_word().unwrap_or(0));
     }
     msg.n_caps = keep.min(n) as u8;
 }
@@ -40,7 +40,7 @@ fn lends(req: &MsgDesc) -> bool {
 }
 
 /// The directory is the server's for this capability (`DIR_BADGE`). An open file is the capability it lent.
-fn serve(node: Option<u32>, msg: &mut MsgDesc) -> IdlResult {
+fn serve(node: Option<azos_abi::cap::HandleWord>, msg: &mut MsgDesc) -> IdlResult {
     let opens = lends(msg);
     let res = match node.or_else(|| kcall::endpoint_handle_badged(ENDPOINT, azos_devif::fs::DIR_BADGE)) {
         Some(h) => KernelEndpoint(h).call(msg),
@@ -56,16 +56,17 @@ fn serve(node: Option<u32>, msg: &mut MsgDesc) -> IdlResult {
 }
 
 /// Give back capability `h` of task `tid`. In the call task's own table, any kind. From another task, only an endpoint.
-fn close_in(tid: u32, h: u32) {
+fn close_in(tid: u32, h: azos_abi::cap::HandleWord) {
+    let h = azos_abi::cap::CapHandle::from_word(h).unwrap_or(azos_abi::cap::CAP_NULL);
     if tid == azos_sched::current_task_tid() {
-        let _ = azos_syscall::handlers::sys_close_typed(h as u64);
+        let _ = azos_syscall::handlers::sys_close_typed(azos_syscall::caps::seal_handle(tid, h));
     } else {
-        let _ = azos_syscall::handlers::close_endpoint_of(tid, azos_abi::cap::CapHandle::from_raw(h));
+        let _ = azos_syscall::handlers::close_endpoint_of(tid, h);
     }
 }
 
 fn is_endpoint(c: &azos_abi::ipc_msg::CapDesc) -> bool {
-    azos_abi::cap::CapType::from_raw(azos_abi::cap::CapHandle::from_raw(c.handle).kind()) == Some(azos_abi::cap::ty::ENDPOINT)
+    azos_abi::cap::CapType::from_raw(azos_abi::cap::CapHandle::from_word(c.handle_word().unwrap_or(0)).unwrap_or(azos_abi::cap::CAP_NULL).kind()) == Some(azos_abi::cap::ty::ENDPOINT)
 }
 
 struct KernelLink;
@@ -93,11 +94,11 @@ impl KernelLink {
 }
 
 impl Link for KernelLink {
-    fn call(&self, node: Option<u32>, msg: &mut MsgDesc) -> IdlResult {
+    fn call(&self, node: Option<azos_abi::cap::HandleWord>, msg: &mut MsgDesc) -> IdlResult {
         CALLS.call(node, msg, REPLY_MS)
     }
 
-    fn close(&self, node: u32) {
+    fn close(&self, node: azos_abi::cap::HandleWord) {
         if !CALLS.close(node) {
             kwarn!("[EXT4] close queue full: a lent capability stays in the call task's table");
         }

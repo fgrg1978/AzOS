@@ -6,6 +6,6 @@ license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
 description = "Host-side simulation and unit tests for drone flight algorithms (D07)."
 
-# No workspace deps — pure std Rust so `cargo test -p azos_flight_sim`
-# runs on the development machine without the RISC-V toolchain.
+# No kernel deps — runs on the development machine without the RISC-V toolchain.
 [dependencies]
+azos_flight_math = { path = "../../../crates/lib/control/flight-math" }

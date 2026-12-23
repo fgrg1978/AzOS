@@ -86,3 +86,34 @@ impl<A> core::ops::DerefMut for ArrPtr<A> {
 
 // SAFETY: the array is reached only under the lock that holds this pointer.
 unsafe impl<A> Send for ArrPtr<A> {}
+
+/// A `&'static` object written once at boot, read lock-free after.
+pub struct SetOnce<T: ?Sized + 'static> {
+    set: core::sync::atomic::AtomicBool,
+    v: core::cell::UnsafeCell<Option<&'static T>>,
+}
+
+// SAFETY: written once before `set` is published (Release), read after it is observed (Acquire); a second write panics.
+unsafe impl<T: ?Sized + Sync> Sync for SetOnce<T> {}
+
+impl<T: ?Sized + Sync> SetOnce<T> {
+    pub const fn new() -> Self {
+        SetOnce { set: core::sync::atomic::AtomicBool::new(false), v: core::cell::UnsafeCell::new(None) }
+    }
+
+    pub fn put(&self, v: &'static T) {
+        assert!(!self.set.load(Ordering::Acquire), "hook registered twice");
+        // SAFETY: single boot-time writer, no reader before `set`.
+        unsafe { *self.v.get() = Some(v) };
+        self.set.store(true, Ordering::Release);
+    }
+
+    pub fn get(&self) -> Option<&'static T> {
+        if self.set.load(Ordering::Acquire) {
+            // SAFETY: published above, never written again.
+            unsafe { *self.v.get() }
+        } else {
+            None
+        }
+    }
+}

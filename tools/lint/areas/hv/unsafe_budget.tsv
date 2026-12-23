@@ -12,5 +12,5 @@
 # crate	blocks	fns	impls	attrs	forbid	share
 crates/core/hv	3	1	0	0	0	5
 crates/core/hyp-api	0	0	0	0	1	0
-crates/core/hyp-mon	103	4	1	8	0	-
+crates/core/hyp-mon	80	3	1	7	0	-
 userspace/services/vmmd	23	5	2	0	0	-

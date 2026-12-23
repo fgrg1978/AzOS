@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Replay of a measured boot against the sealed log. The reference is the stage list a verifier derives from the release (kernel image ID, signed configuration, signed topology); the check recomputes from it what the kernel logged: the public digest of the log and each stage's PCR record, and with a TPM read the PCR values. Only sealed `Rule::MeasuredBoot` events count, so a record the seals do not cover is no evidence.
+//! Replay of a measured boot against the sealed log. The reference is the stage list a verifier derives from the release (kernel image ID, DMA posture, signed configuration, signed topology); the check recomputes from it what the kernel logged: the public digest of the log and each stage's PCR record, and with a TPM read the PCR values. Only sealed `Rule::MeasuredBoot` events count, so a record the seals do not cover is no evidence.
 
 use crate::{hex, hex32, Verdict};
 use azos_crypto::dice::{chain_replay, MeasureEvent};
-use azos_crypto::measure::{digest_prefix, extended, log_digest, pcr_after, CHAIN_RECORD};
+use azos_crypto::measure::{digest_prefix, extended, log_digest, pcr_after, CHAIN_RECORD, DMA_COUNTS_RECORD, STAGE_DMA};
 use azos_decision::{Rule, Verdict as Decision};
 use azos_seclog::{Event, Hash};
 
@@ -16,6 +16,15 @@ pub struct Replay {
     pub pcr_base: u8,
     /// The board has no TPM: no PCR record is expected and none is compared.
     pub no_tpm: bool,
+}
+
+impl Replay {
+    /// Overwrite the board seed with zeros (the field stays set): the process exits without running destructors.
+    pub fn wipe_seed(&mut self) {
+        if let Some(seed) = self.seed.as_mut() {
+            azos_crypto::ct::secure_zero(seed);
+        }
+    }
 }
 
 pub struct Outcome {
@@ -80,15 +89,36 @@ fn pcr_of(base: u8, stage: u8) -> u32 {
     (u32::from(base) + u32::from(stage)).saturating_sub(1)
 }
 
-pub fn check(events: &[Event], r: &Replay) -> Outcome {
+/// Replay the reference against the sealed `events`, then wipe the seed: a caller cannot keep it past the check.
+pub fn check(events: &[Event], r: &mut Replay) -> Outcome {
+    let o = replay(events, r);
+    r.wipe_seed();
+    o
+}
+
+fn replay(events: &[Event], r: &Replay) -> Outcome {
     let mut o = Outcome { verdict: Verdict::Intact, lines: Vec::new() };
     let boot = last_boot(events);
     if boot.is_empty() {
         o.note(Verdict::Incomplete, "no sealed measured-boot record".into());
     }
+    let (counts, boot): (Vec<&Event>, Vec<&Event>) = boot.into_iter().partition(|e| e.n[0] == DMA_COUNTS_RECORD);
+    let dma = r.reference.iter().find(|ev| ev.stage == STAGE_DMA);
+    match (counts.as_slice(), dma) {
+        ([], None) => {}
+        ([], Some(_)) => o.note(Verdict::Incomplete, "DMA outcome missing".into()),
+        ([e], Some(ev)) if u64::from(e.subject) == ev.how => {
+            o.lines.push(format!("DMA posture {}: {} blocked, {} pass-through, {} without IOMMU",
+                                 e.subject, e.n[1] as u32, e.n[1] >> 32, e.n[2]));
+            if e.verdict != Decision::Admit as u8 {
+                o.note(Verdict::Incomplete, "DMA enumeration incomplete".into());
+            }
+        }
+        _ => o.note(Verdict::Evidence, "unexpected DMA outcome or posture".into()),
+    }
     let (chain, stages): (Vec<&Event>, Vec<&Event>) = boot.into_iter().partition(|e| e.n[0] == CHAIN_RECORD);
     match chain.first() {
-        None if !stages.is_empty() => o.note(Verdict::Incomplete, "the boot has no closing record: it did not finish, or the record is not sealed".into()),
+        None if !stages.is_empty() || !counts.is_empty() => o.note(Verdict::Incomplete, "the boot has no closing record: it did not finish, or the record is not sealed".into()),
         None => {}
         Some(c) => check_chain(&mut o, c, r),
     }

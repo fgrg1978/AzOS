@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Four generations, 2 bits a page, from `Mmu::harvest_accessed`. Age 0 was used since the last pass. [`OLDEST`] has been idle for three or more. A first sighting is [`FIRST_IDLE`] when Accessed is clear, else 0. No Accessed bit ages every page to [`OLDEST`] and the walk is address order.
-//! [`AgeTable::mark_incompressible`] holds `Packed::Skip` out until a pass sees the page accessed. Chunks past `MM_AGING_CHUNKS` are never offered. Only the reclaim task touches the table.
+//! [`AgeTable::mark_incompressible`] holds `Packed::Skip` out until a pass sees the page accessed. The table takes its records from the page allocator, sized from the RAM ([`chunks_for`]) up to the ceiling `MM_AGING_CHUNKS`; chunks past its capacity are never offered. Only the reclaim task touches the table.
 
 pub const WINDOW: usize = 64;
 
@@ -15,10 +15,24 @@ pub const FIRST_IDLE: u8 = GENS - 2;
 
 pub const ENABLED: bool = azos_limits::MM_RECLAIM_COMPRESS;
 
-pub const CHUNKS: usize = if ENABLED { azos_limits::MM_AGING_CHUNKS } else { 0 };
+/// The most records the table may take (Kconfig `MM_AGING_CHUNKS`); 0 without reclaim.
+pub const CEILING: usize = if ENABLED { azos_limits::MM_AGING_CHUNKS } else { 0 };
+
+/// Fewest records a table asks for, however little RAM there is.
+pub const FLOOR: usize = 256;
+
+/// Records per window of RAM: one when every page of a window is resident, twice that for windows half used.
+pub const SLACK: usize = 2;
+
+/// Records for `ram_pages` of RAM, at least [`FLOOR`] and never past `ceiling`.
+pub const fn chunks_for(ram_pages: usize, ceiling: usize) -> usize {
+    let want = if cfg!(feature = "age-table-fixed-canary") { FLOOR } else { ram_pages.div_ceil(WINDOW).saturating_mul(SLACK) };
+    let want = if want < FLOOR { FLOOR } else { want };
+    if want < ceiling { want } else { ceiling }
+}
 
 #[derive(Clone, Copy)]
-struct Chunk {
+pub struct Chunk {
     space: usize,
     /// Planes `a1:a0` hold age `2*a1 + a0` of page `i`.
     a1: u64,
@@ -31,7 +45,7 @@ struct Chunk {
 }
 
 impl Chunk {
-    const EMPTY: Chunk = Chunk { space: 0, a1: 0, a0: 0, valid: 0, skip: 0, chunk: 0, owner: 0, visited: false };
+    pub const EMPTY: Chunk = Chunk { space: 0, a1: 0, a0: 0, valid: 0, skip: 0, chunk: 0, owner: 0, visited: false };
 
     const fn of_age(&self, age: u8) -> u64 {
         match age {
@@ -47,7 +61,7 @@ impl Chunk {
 pub struct Tally {
     pub pages: u32,
     pub chunks: u32,
-    /// Not offered until the table has room (`MM_AGING_CHUNKS`).
+    /// Not offered until the table has room (its capacity, at most `MM_AGING_CHUNKS`).
     pub overflow: u32,
 }
 
@@ -59,22 +73,131 @@ pub struct Cursor {
     bit: u32,
 }
 
-pub struct AgeTable<const N: usize> {
-    chunks: [Chunk; N],
-    len: usize,
-    overflow: u32,
+/// Where the records live: a slice the owner keeps, or frames the table took.
+enum Records {
+    Borrowed(&'static mut [Chunk]),
+    Frames(crate::pmm::FrameRecords<Chunk>),
 }
 
-impl<const N: usize> AgeTable<N> {
+impl core::ops::Deref for Records {
+    type Target = [Chunk];
+
+    fn deref(&self) -> &[Chunk] {
+        match self {
+            Records::Borrowed(s) => s,
+            Records::Frames(f) => f.as_slice(),
+        }
+    }
+}
+
+impl core::ops::DerefMut for Records {
+    fn deref_mut(&mut self) -> &mut [Chunk] {
+        match self {
+            Records::Borrowed(s) => s,
+            Records::Frames(f) => f.as_mut_slice(),
+        }
+    }
+}
+
+pub struct AgeTable {
+    chunks: Records,
+    len: usize,
+    /// Chunks first seen in this pass, sorted, right after the `len` sorted ones. `end` merges them in.
+    pend: usize,
+    overflow: u32,
+    /// This pass already tried to take the frames.
+    tried: bool,
+}
+
+impl AgeTable {
+    /// Without records: the first pass takes them ([`Self::reserve`]).
     pub const fn new() -> Self {
-        Self { chunks: [Chunk::EMPTY; N], len: 0, overflow: 0 }
+        Self { chunks: Records::Borrowed(&mut []), len: 0, pend: 0, overflow: 0, tried: false }
+    }
+
+    /// A table over `store`, which it never gives back.
+    pub fn from_store(store: &'static mut [Chunk]) -> Self {
+        Self { chunks: Records::Borrowed(store), len: 0, pend: 0, overflow: 0, tried: true }
+    }
+
+    /// Take the records from the page allocator, [`chunks_for`] the RAM, once; frames the allocator cannot give in one run are asked again at half the size down to [`FLOOR`]. The capacity in chunks, 0 when none was taken.
+    pub fn reserve(&mut self) -> usize {
+        self.tried = true;
+        if !self.chunks.is_empty() || CEILING == 0 {
+            return self.chunks.len();
+        }
+        let floor = FLOOR.min(CEILING);
+        let mut n = chunks_for(crate::pmm::total_pages(), CEILING);
+        while n >= floor {
+            if let Ok(frames) = crate::pmm::FrameRecords::new(n, Chunk::EMPTY) {
+                self.chunks = Records::Frames(frames);
+                return n;
+            }
+            n /= 2;
+        }
+        0
+    }
+
+    #[inline]
+    fn ensure(&mut self) {
+        if self.chunks.is_empty() && !self.tried {
+            self.reserve();
+        }
+    }
+
+    /// Records the table can hold.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.chunks.len()
     }
 
     fn find(&self, space: usize, chunk: u32) -> Result<usize, usize> {
         self.chunks[..self.len].binary_search_by(|c| (c.space, c.chunk).cmp(&(space, chunk)))
     }
 
+    /// The record of `(space, chunk)`, in the table or among the chunks of this pass; `Err`: where it would go among the latter.
+    fn lookup(&self, space: usize, chunk: u32) -> Result<usize, usize> {
+        match self.find(space, chunk) {
+            Ok(i) => Ok(i),
+            Err(_) => {
+                let new = &self.chunks[self.len..self.len + self.pend];
+                new.binary_search_by(|c| (c.space, c.chunk).cmp(&(space, chunk))).map(|i| self.len + i)
+            }
+        }
+    }
+
+    /// Fold the chunks of the pass into the sorted ones. From the back: each run of new chunks that falls into one gap of the old ones is moved there with a single rotation, so a pass costs a rotation per gap and not a shift per chunk.
+    fn merge_pending(&mut self) {
+        let mut a = self.len;
+        let mut b = self.pend;
+        let total = self.len + self.pend;
+        while b > 0 {
+            let key = |c: &Chunk| (c.space, c.chunk);
+            let last = key(&self.chunks[a + b - 1]);
+            let pos = self.chunks[..a].partition_point(|c| key(c) < last);
+            let group = if pos == 0 {
+                b
+            } else {
+                let floor = key(&self.chunks[pos - 1]);
+                b - self.chunks[a..a + b].partition_point(|c| key(c) < floor)
+            };
+            // [old tail | new before the group | group] becomes [new before the group | group | old tail].
+            let end = a + b;
+            let from = a - pos;
+            if from != 0 {
+                self.chunks[pos..end].rotate_left(from);
+            }
+            a = pos;
+            b -= group;
+        }
+        self.len = total;
+        self.pend = 0;
+    }
+
     pub fn begin(&mut self, owner: usize) {
+        self.merge_pending();
+        self.tried = !self.chunks.is_empty();
+        self.ensure();
         let owner = owner_tag(owner);
         for c in &mut self.chunks[..self.len] {
             if c.owner == owner {
@@ -86,19 +209,23 @@ impl<const N: usize> AgeTable<N> {
 
     /// `scope` bit `i` is page `i` of the walked region. `resident` may be taken. `accessed` was used since the last pass. `false`: new chunk, table full, not tracked.
     pub fn observe(&mut self, owner: usize, space: usize, chunk: u32, scope: u64, resident: u64, accessed: u64) -> bool {
+        self.ensure();
         let resident = resident & scope;
         let accessed = accessed & resident;
-        let i = match self.find(space, chunk) {
+        let i = match self.lookup(space, chunk) {
             Ok(i) => i,
             Err(_) if resident == 0 => return true,
-            Err(_) if self.len == N => {
+            Err(_) if self.len + self.pend == self.chunks.len() => {
                 self.overflow = self.overflow.saturating_add(1);
                 return false;
             }
             Err(at) => {
-                self.chunks.copy_within(at..self.len, at + 1);
+                // A pass walks a space in address order, so a new chunk is nearly always the last of the pass.
+                let at = self.len + at;
+                let end = self.len + self.pend;
+                self.chunks.copy_within(at..end, at + 1);
                 self.chunks[at] = Chunk { space, chunk, ..Chunk::EMPTY };
-                self.len += 1;
+                self.pend += 1;
                 at
             }
         };
@@ -126,6 +253,7 @@ impl<const N: usize> AgeTable<N> {
     }
 
     pub fn end(&mut self, owner: usize) -> Tally {
+        self.merge_pending();
         let owner = owner_tag(owner);
         let mut tally = Tally { overflow: self.overflow, ..Tally::default() };
         let mut w = 0;
@@ -147,6 +275,7 @@ impl<const N: usize> AgeTable<N> {
 
     /// A pass closes only its own Domain. A gone, locked, or low-watermark Domain would otherwise sit in the table for good.
     pub fn retain_owners(&mut self, keep: impl Fn(usize) -> bool) -> usize {
+        self.merge_pending();
         let before = self.len;
         let mut w = 0;
         for r in 0..self.len {
@@ -185,6 +314,36 @@ impl<const N: usize> AgeTable<N> {
         None
     }
 
+    /// How idle the pages of `owner` are: each tracked page counts its age, a page skipped as incompressible counts none.
+    #[must_use]
+    pub fn coldness(&self, owner: usize) -> u64 {
+        let tag = owner_tag(owner);
+        let mut sum = 0u64;
+        for c in self.chunks[..self.len].iter().filter(|c| c.owner == tag) {
+            for age in 1..GENS {
+                sum += u64::from(age) * u64::from((c.of_age(age) & c.valid & !c.skip).count_ones());
+            }
+        }
+        sum
+    }
+
+    /// Fill the score of each `(key, score)` with its owner's [`coldness`](Self::coldness) and order them coldest first. Equal
+    /// scores keep their order.
+    pub fn coldest_first<K: Copy>(&self, keys: &mut [(K, u64)], owner: impl Fn(K) -> usize) {
+        for k in keys.iter_mut() {
+            k.1 = self.coldness(owner(k.0));
+        }
+        for i in 1..keys.len() {
+            let k = keys[i];
+            let mut j = i;
+            while j > 0 && keys[j - 1].1 < k.1 {
+                keys[j] = keys[j - 1];
+                j -= 1;
+            }
+            keys[j] = k;
+        }
+    }
+
     pub fn evicted(&mut self, space: usize, page: usize) {
         if let Some((i, bit)) = self.locate(space, page) {
             let c = &mut self.chunks[i];
@@ -221,12 +380,12 @@ impl<const N: usize> AgeTable<N> {
 
     fn locate(&self, space: usize, page: usize) -> Option<(usize, u64)> {
         let chunk = u32::try_from(page >> WINDOW_SHIFT).ok()?;
-        let i = self.find(space, chunk).ok()?;
+        let i = self.lookup(space, chunk).ok()?;
         Some((i, 1u64 << (page & (WINDOW - 1))))
     }
 }
 
-impl<const N: usize> Default for AgeTable<N> {
+impl Default for AgeTable {
     fn default() -> Self {
         Self::new()
     }

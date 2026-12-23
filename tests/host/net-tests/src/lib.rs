@@ -125,7 +125,7 @@ pub fn net_poll() {
         if let Some((hdr, payload)) = ethernet::parse(&frame) {
             match hdr.ethertype() {
                 ethernet::ETH_TYPE_ARP => arp::handle(payload, &mac, &ip),
-                ethernet::ETH_TYPE_IP => ip::handle_wire(payload, &mac, &ip),
+                ethernet::ETH_TYPE_IP => ip::handle_wire(payload, &mac, &ip, &hdr.dst),
                 ethernet::ETH_TYPE_IPV6 => ipv6::ipv6_rx(payload, payload.len()),
                 _ => {}
             }
@@ -150,22 +150,8 @@ pub fn net_get_gateway() -> [u8; 4] {
     *gateway_cfg::GATEWAY.lock().unwrap()
 }
 
-pub mod netcfg {
-    use std::sync::Mutex;
-    pub static SET: Mutex<Vec<([u8; 4], [u8; 4], [u8; 4])>> = Mutex::new(Vec::new());
-    pub fn reset() {
-        SET.lock().unwrap().clear();
-    }
-    pub fn last() -> Option<([u8; 4], [u8; 4], [u8; 4])> {
-        SET.lock().unwrap().last().copied()
-    }
-}
-
-pub fn net_set_ip(ip: [u8; 4], mask: [u8; 4], gw: [u8; 4]) {
-    netcfg::SET.lock().unwrap().push((ip, mask, gw));
-    // TCP caches the local address for its checksum pseudo-header.
-    tcp::set_our_ip(ip);
-}
+pub mod netcfg;
+pub use netcfg::{net_address_held, net_set_ip};
 
 pub fn net_get_ip() -> [u8; 4] {
     [10, 0, 0, 2]
@@ -272,6 +258,9 @@ pub mod random {
     pub static SOURCE: Mutex<Option<fn(&mut [u8]) -> bool>> = Mutex::new(None);
 }
 
+/// The host harness always has a source.
+pub fn net_random_installed() -> bool { true }
+
 /// With no source installed the tests run as a seeded boot.
 pub fn net_random_fill(buf: &mut [u8]) -> bool {
     match *random::SOURCE.lock().unwrap() {
@@ -294,6 +283,10 @@ mod tcp;
 #[cfg(test)]
 mod tcp_handle;
 
+#[cfg(test)] mod tcp_index;
+
+#[cfg(test)] mod tcp_heap_fit;
+
 #[cfg(test)]
 mod tcp_loopback;
 
@@ -305,6 +298,9 @@ mod estop_udp;
 
 #[cfg(test)]
 mod connect_race;
+
+#[cfg(test)]
+mod tcp_slot_reuse;
 
 #[cfg(test)]
 mod pf_hooks;
@@ -459,6 +455,23 @@ mod tcp_syncookies;
 
 #[cfg(test)]
 mod tcp_backlog;
+#[cfg(test)]
+mod loopback_bind;
+
+#[cfg(test)]
+mod accept_owner;
+
+#[cfg(test)]
+mod bind_owner;
+
+#[cfg(test)]
+mod socket_generation;
+
+/// Two socket numbers of one table entry.
+#[cfg(test)]
+fn same_index(a: i32, b: i32) -> bool {
+    a >= 0 && b >= 0 && socket::SOCKET_ID.idx(a as u32) == socket::SOCKET_ID.idx(b as u32)
+}
 
 #[cfg(test)]
 mod tcp_sender;
@@ -486,6 +499,8 @@ mod conformance_igmp;
 mod parse_fuzz;
 #[cfg(test)]
 mod conformance_dhcp;
+#[cfg(test)]
+mod live_machine;
 #[cfg(test)]
 mod dhcp_lease;
 #[cfg(test)]
@@ -638,15 +653,7 @@ mod tcp_rx {
         wire::reset();
         super::raw::reset();
 
-        for fd in 0..crate::socket::MAX_SOCKETS {
-            crate::socket::socket_close(fd as i32);
-        }
-        for fd in 0..crate::socket::MAX_SOCKETS {
-            assert!(
-                crate::socket::socket_owner(fd as i32).is_none(),
-                "fd {fd} was left owned by the previous test",
-            );
-        }
+        crate::socket::close_all_for_test();
 
         azos_drv_irqchip::clint::set_test_time(10_000);
         // Without an ARP entry the first segment stays queued for address resolution.
@@ -1047,39 +1054,27 @@ mod tcp_rx_state {
         }
     }
 
-    /// `find_conn`'s one-slot hint must agree with the full scan on
-    /// EVERY lookup — a fresh connection, many repeats on the same
-    /// 4-tuple, a distinct second connection (a hint miss), and a slot
-    /// closed and reused — and it must turn "many consecutive segments on
-    /// one connection" into one slot touch each, not a walk of the table.
+    /// The demux index finds a connection at one slot touch per segment, a second connection on its own slot,
+    /// and a closed and reopened 4-tuple only in its new incarnation.
     #[test]
-    fn find_conn_hint_agrees_with_the_full_scan_and_costs_one_touch_per_repeat() {
+    fn demux_one_touch_per_segment() {
         let _g = begin();
         let (idx_a, ours_a, mut theirs_a) = establish(7120, 41200, 0x1000_0000);
 
-        // Many consecutive segments on the SAME connection. The hint should
-        // hit every time from here on, at one slot touch each — not up to
-        // `TCP_MAX_CONNS` touches each, which is what the plain linear scan
-        // this replaces would cost every single time.
-        let before = tcp::find_conn_slot_touches();
+        let before = tcp::lookup_slot_touches();
         const REPEATS: u64 = 20;
         for _ in 0..REPEATS {
             deliver(&segment(41200, 7120, theirs_a, ours_a, PSH | ACK, 4096, b"x"));
             theirs_a = theirs_a.wrapping_add(1);
         }
-        let touches = tcp::find_conn_slot_touches() - before;
-        assert_eq!(
-            touches, REPEATS,
-            "{REPEATS} consecutive segments on one connection cost {touches} \
-             slot touches with the hint; must be exactly {REPEATS} (one hint \
-             hit each), not up to {REPEATS} * {TCP_MAX_CONNS}",
-        );
+        let touches = tcp::lookup_slot_touches() - before;
+        assert_eq!(touches, REPEATS, "{REPEATS} segments on one connection cost {touches} slot touches, \
+            not one each (up to {REPEATS} * {TCP_MAX_CONNS} for a scan)");
         let mut buf = [0u8; 32];
         assert_eq!(tcp::recv(idx_a, &mut buf), REPEATS as i32,
             "precondition: every one of those segments actually landed on A");
 
-        // A distinct second connection: the hint (still pointing at A) must
-        // MISS and fall back to the full scan — and land on B, not A.
+        // A distinct second connection lands on B, not A.
         let (idx_b, ours_b, theirs_b) = establish(7121, 41201, 0x2000_0000);
         assert_ne!(idx_b, idx_a, "precondition: establish() gave B its own slot");
         deliver(&segment(41201, 7121, theirs_b, ours_b, PSH | ACK, 4096, b"y"));
@@ -1088,13 +1083,8 @@ mod tcp_rx_state {
         assert_eq!(&buf_b[..1], b"y");
         assert_eq!(tcp::recv(idx_a, &mut buf), 0, "and never on A");
 
-        // Close A, then re-establish the SAME 4-tuple. The hint (from the
-        // 20 repeats above) may still point at A's old slot; whether or not
-        // `alloc()` happens to hand the new SYN that exact slot back, the
-        // hint's `state != Closed` re-check must refuse a stale match the
-        // instant a slot actually is closed, and the new incarnation's own
-        // bytes must be the only ones a caller ever reads back — no bytes
-        // surviving from the previous occupant.
+        // Close A and re-establish the same 4-tuple: A's old entry may still be in the index, and only the new
+        // incarnation's bytes come back.
         tcp::abort(idx_a);
         assert!(tcp::conn_state(idx_a) == tcp::TcpState::Closed,
             "precondition: abort must close the slot, got {}", st(tcp::conn_state(idx_a)));
@@ -1166,6 +1156,21 @@ mod tcp_rx_state {
         let n = tcp::recv(idx, &mut buf);
         assert_eq!(n, 11, "recv returned {n}");
         assert_eq!(&buf[..11], b"hello world");
+    }
+
+    /// **Canary.** Do not stamp incoming TCP bytes in the connection's receive path.
+    #[test]
+    fn remote_tcp_data_stays_marked() {
+        let _g = begin();
+        let (idx, ours, theirs) = establish(7103, 41300, 0x4000_0000);
+        deliver(&segment(41300, 7103, theirs, ours, PSH | ACK, 4096, b"abc"));
+        let mut buf = [0; 2];
+        let mut remote = false;
+        assert_eq!(tcp::recv_labeled(idx, &mut buf, &mut remote), 2);
+        assert!(remote);
+        remote = false;
+        assert_eq!(tcp::recv_labeled(idx, &mut buf, &mut remote), 1);
+        assert!(remote);
     }
 
     /// Data outside the receive window must not be copied into the buffer.
@@ -2013,21 +2018,12 @@ mod socket_quota {
 
     /// The socket table is global state shared with every other suite in this
     /// file, so isolation is the same shape `socket_table` uses: take the net
-    /// serial lock, close every fd, and STATE the precondition rather than
-    /// inherit it. The first version of these tests used the TCP `begin()`,
+    /// serial lock and close every socket. The first version of these tests used the TCP `begin()`,
     /// which serialises but does not clear sockets — they then measured a table
     /// another test had filled, and left it full for the two after them.
     fn begin() -> std::sync::MutexGuard<'static, ()> {
         let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        for fd in 0..socket::MAX_SOCKETS {
-            socket::socket_close(fd as i32);
-        }
-        for fd in 0..socket::MAX_SOCKETS {
-            assert!(
-                socket::socket_owner(fd as i32).is_none(),
-                "fd {fd} was left owned by the previous test",
-            );
-        }
+        socket::close_all_for_test();
         g
     }
 
@@ -3684,8 +3680,9 @@ mod arp_cache {
     fn impossible_senders_are_never_cached() {
         let _g = begin();
 
+        // A probe for our address is answered, and that is all.
         deliver(&well_formed(OP_REQUEST, PEER_MAC, [0, 0, 0, 0], OUR_IP));
-        assert_eq!(arp::lookup(&[0, 0, 0, 0]), None, "0.0.0.0 must not be cached");
+        assert_eq!((arp::lookup(&[0, 0, 0, 0]), raw::count()), (None, 1), "0.0.0.0 must not be cached");
 
         deliver(&well_formed(OP_REQUEST, PEER_MAC, [255, 255, 255, 255], OUR_IP));
         assert_eq!(
@@ -3699,7 +3696,7 @@ mod arp_cache {
             arp::lookup(&PEER_IP), Some(mcast_mac),
             "a source MAC with the multicast bit set is RFC-illegal",
         );
-        assert_eq!(raw::count(), 0, "none of these deserve a reply either");
+        assert_eq!(raw::count(), 1, "none of the others deserves a reply either");
     }
 
     /// A packet shorter than the 28-byte fixed layout has no fields to read;
@@ -4209,6 +4206,33 @@ mod udp_icmp {
         assert_eq!(&buf[..7], b"payload");
     }
 
+    /// **Canary.** Drop the receive label or infer it from the packet's source address.
+    #[test]
+    fn socket_receive_marks_remote_data() {
+        use crate::socket::*;
+        use azos_abi::{ipc_msg::LABEL_REMOTE, net::SocketKind};
+        let _g = begin();
+        let fd = socket_create(SocketKind::UDP4);
+        assert_eq!(socket_bind(fd, &SockAddr::v4(OUR_IP, 6091)), 0);
+        let mut buf = [0; 32];
+        assert_eq!(socket_recv_labeled(fd, &mut buf), (udp::RECV_EMPTY, 0));
+        let d = datagram(45000, 6091, b"remote", None, None);
+        ip::handle_wire(&ipv4(PROTO_UDP, PEER_IP, OUR_IP, &d), &OUR_MAC, &OUR_IP, &OUR_MAC);
+        assert_eq!(socket_recv_labeled(fd, &mut buf), (6, LABEL_REMOTE));
+        assert_eq!(&buf[..6], b"remote");
+
+        // An empty wire datagram and a loopback datagram keep their own labels in the same queue.
+        let d = datagram(45000, 6091, b"", None, None);
+        ip::handle_wire(&ipv4(PROTO_UDP, PEER_IP, OUR_IP, &d), &OUR_MAC, &OUR_IP, &OUR_MAC);
+        assert_eq!(udp::send_raw(&OUR_MAC, &OUR_IP, &OUR_IP, 45000, 6091, b"local"), 0);
+        let mut from = SockAddr::new();
+        assert_eq!(socket_recvfrom_labeled(fd, &mut buf, &mut from), (0, LABEL_REMOTE));
+        assert_eq!(from.addr, PEER_IP);
+        assert_eq!(socket_recvfrom_labeled(fd, &mut buf, &mut from), (5, 0));
+        assert_eq!(&buf[..5], b"local");
+        socket_close(fd);
+    }
+
     /// A receive tells an empty queue (`Again`) from an empty datagram (`0`),
     /// by `recv` and by `recvfrom` (which also names the sender of the empty one).
     ///
@@ -4237,20 +4261,56 @@ mod udp_icmp {
         assert_eq!(udp::recv(sock as usize, &mut buf), udp::RECV_EMPTY);
     }
 
+    fn deliver_udp_with(d: &[u8], accept_zero: bool) {
+        udp::handle_ingress_with(&PEER_IP, &OUR_IP, d, true, accept_zero);
+    }
+
     /// RFC 768: on IPv4 the UDP checksum is OPTIONAL, and an all-zero field
-    /// means the sender computed none. Rejecting those would silently break
-    /// address acquisition — `dhcp.rs` transmits this way, and so do many real
-    /// DHCP and TFTP servers.
+    /// means the sender computed none. Under the posture that accepts those
+    /// (`NET_UDP_ZERO_CSUM_V4`), rejecting them would silently break address
+    /// acquisition: some DHCP and TFTP servers send this way.
     #[test]
-    fn a_datagram_with_no_checksum_is_accepted_because_rfc_768_allows_it() {
+    fn no_checksum_accepted_when_allowed() {
         let _g = begin();
         let sock = udp::bind(6001);
-        deliver_udp(&datagram(45001, 6001, b"nocsum", None, Some(0)));
+        deliver_udp_with(&datagram(45001, 6001, b"nocsum", None, Some(0)), true);
         let mut buf = [0u8; 32];
-        assert_eq!(
-            udp::recv(sock as usize, &mut buf), 6,
-            "a zero checksum means 'not computed', not 'invalid'",
-        );
+        assert_eq!(udp::recv(sock as usize, &mut buf), 6, "a zero checksum is 'not computed' here");
+        deliver_udp(&datagram(45001, 6001, b"nocsum", None, Some(0)));
+        let want = if azos_limits::NET_UDP_ZERO_CSUM_V4 { 6 } else { udp::RECV_EMPTY };
+        assert_eq!(udp::recv(sock as usize, &mut buf), want, "the configured posture decides on the wire path");
+    }
+
+    /// RFC 1122 section 4.1.3.4 lets a receiver discard datagrams with no
+    /// checksum. Under that posture one is dropped, and a datagram whose
+    /// checksum is right still arrives.
+    /// **Canary** `udp-zero-csum-canary`: a zero checksum is accepted anyway.
+    #[test]
+    fn no_checksum_dropped_when_refused() {
+        let _g = begin();
+        let sock = udp::bind(6101);
+        deliver_udp_with(&datagram(45101, 6101, b"nocsum", None, Some(0)), false);
+        let mut buf = [0u8; 32];
+        assert_eq!(udp::recv(sock as usize, &mut buf), udp::RECV_EMPTY, "a zero checksum was taken");
+        deliver_udp_with(&datagram(45101, 6101, b"summed", None, None), false);
+        assert_eq!(udp::recv(sock as usize, &mut buf), 6, "a summed datagram is not affected");
+    }
+
+    /// RFC 1122 section 4.1.3.4: a sender checksums by default. A peer that
+    /// refuses zero-checksum datagrams (`NET_UDP_ZERO_CSUM_V4` off) would drop
+    /// ours otherwise.
+    /// **Canary** `udp-send-zero-csum-canary`: the datagram leaves with a zero field.
+    #[test]
+    fn sent_datagram_carries_checksum() {
+        let _g = begin();
+        wire::clear_sent();
+        let dst = [255u8; 4];
+        assert!(udp::send_raw(&OUR_MAC, &OUR_IP, &dst, 45010, 6010, b"hello") >= 0);
+        let sent = wire::sent();
+        let s = sent.iter().find(|s| s.proto == ip::IP_PROTO_UDP).expect("a UDP datagram on the wire");
+        assert_ne!(&s.payload[6..8], &[0, 0], "the checksum field is zero");
+        let pseudo = ip::pseudo_checksum(&OUR_IP, &dst, PROTO_UDP, s.payload.len() as u16);
+        assert_eq!(tcp::tcp_checksum(pseudo, &s.payload), 0, "the checksum does not verify");
     }
 
     /// A checksum that is present and wrong is a different matter.
@@ -4288,7 +4348,7 @@ mod udp_icmp {
         );
 
         // Claims less than arrived: the tail is not part of the datagram.
-        deliver_udp(&datagram(45003, 6003, b"KEEPtail", Some(12), Some(0)));
+        deliver_udp_with(&datagram(45003, 6003, b"KEEPtail", Some(12), Some(0)), true);
         let n = udp::recv(sock as usize, &mut buf);
         assert_eq!(n, 4, "only the 4 bytes inside the declared length, got {n}");
         assert_eq!(&buf[..4], b"KEEP");
@@ -4378,44 +4438,44 @@ mod udp_icmp {
         );
     }
 
-    /// A caller whose buffer is smaller than the datagram gets the truncation
-    /// POSIX allows — and it is counted, because we cannot yet signal it.
+    /// A caller whose buffer is smaller than the datagram is told so, never
+    /// handed a cut-short copy that looks whole.
     ///
-    /// `recvmsg` raises `MSG_TRUNC` in `msg_flags` for exactly this case, and
-    /// returns the real datagram length when the caller asks for it. We have
-    /// no flag to raise: returning the full length from `recvfrom` instead of
-    /// the copied length would silently break every caller that slices
-    /// `&buf[..n]`, and adding the flag means widening the syscall ABI in all
-    /// three places it is declared. Until then the counter is the only
-    /// evidence the tail was discarded.
+    /// The datagram is consumed (a second `recv` does not return its tail,
+    /// and the socket is not blocked behind it), the answer is
+    /// `MessageTooLong`, and the drop is counted.
+    /// **Canary** `udp-truncate-canary`: the short copy is handed over.
     #[test]
-    fn a_delivery_into_a_short_buffer_is_truncated_and_counted() {
+    fn short_buffer_refused_and_counted() {
         let _g = begin();
         let sock = udp::bind(6008);
         assert!(sock >= 0);
 
-        let (_, _, trunc_before) = udp::rx_drop_stats();
+        let (_, _, short_before) = udp::rx_drop_stats();
 
         let body = vec![0xC3u8; 900];
         deliver_udp(&datagram(45008, 6008, &body, None, None));
+        deliver_udp(&datagram(45008, 6008, b"next", None, None));
 
         let mut small = [0u8; 100];
-        let n = udp::recv(sock as usize, &mut small);
-        assert_eq!(n, 100, "the caller gets what it asked for, no more");
-
-        let (_, _, trunc_after) = udp::rx_drop_stats();
         assert_eq!(
-            trunc_after, trunc_before + 1,
-            "the discarded tail must be counted",
+            udp::recv(sock as usize, &mut small), udp::RECV_TOO_LONG,
+            "a 900-byte datagram into 100 bytes must not look delivered",
         );
+        assert_eq!(small, [0u8; 100], "and nothing of it is copied out");
 
-        // The rest of the datagram is gone, not held back for a second read:
-        // a datagram is delivered once, whole or not at all.
-        let mut again = [0u8; 2048];
+        let (_, _, short_after) = udp::rx_drop_stats();
+        assert_eq!(short_after, short_before + 1, "the refusal must be counted");
+
         assert_eq!(
-            udp::recv(sock as usize, &mut again), udp::RECV_EMPTY,
-            "the remainder must not surface as a second datagram",
+            udp::recv(sock as usize, &mut small), 4,
+            "the datagram behind it is not lost, and the tail of the first is not read as one",
         );
+        assert_eq!(udp::recv(sock as usize, &mut small), udp::RECV_EMPTY);
+
+        let mut exact = [0u8; 900];
+        deliver_udp(&datagram(45008, 6008, &body, None, None));
+        assert_eq!(udp::recv(sock as usize, &mut exact), 900, "a buffer of exactly the datagram's size is enough");
     }
 
     /// Overrunning the ring depth drops, and says so.
@@ -4713,7 +4773,7 @@ mod udp_icmp {
     fn an_ipv6_datagram_socket_binds_connects_and_filters_by_peer() {
         use crate::ipv6;
         use crate::socket::{socket_bind6, socket_close, socket_connect6_with_yield, socket_create,
-                            socket_recv, socket_recvfrom6, SockAddr6, NO_DEADLINE};
+                            socket_recv, socket_recvfrom6_labeled, SockAddr6, NO_DEADLINE};
         use azos_abi::net::SocketKind;
         let _g = begin();
         let me = ipv6::ipv6_link_local();
@@ -4736,7 +4796,7 @@ mod udp_icmp {
         let mut buf = [0u8; 8];
         udp::udpv6_rx(&a, &me, &dgram(&a, 40200, 7200));
         let mut from = SockAddr6 { port: 0, addr: [0; 16] };
-        assert_eq!(socket_recvfrom6(fd, &mut buf, &mut from), 4);
+        assert_eq!(socket_recvfrom6_labeled(fd, &mut buf, &mut from), (4, azos_abi::ipc_msg::LABEL_REMOTE));
         assert_eq!((from.addr, from.port), (a, 40200), "the 128-bit sender");
         socket_close(fd);
 
@@ -5075,7 +5135,6 @@ mod mcast_sockets {
     use super::{igmp, ip, socket, udp, wire};
     use socket::{
         McastError, SockAddr, MAX_MCAST_GROUPS_PER_TASK, MAX_MCAST_PER_SOCKET,
-        MAX_SOCKETS,
     };
 
     const OUR_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
@@ -5090,9 +5149,7 @@ mod mcast_sockets {
 
     fn begin() -> std::sync::MutexGuard<'static, ()> {
         let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        for fd in 0..MAX_SOCKETS {
-            socket::socket_close(fd as i32);
-        }
+        socket::close_all_for_test();
         for i in 0..udp::UDP_MAX_SOCKETS {
             udp::unbind(i);
         }
@@ -5221,8 +5278,9 @@ mod mcast_sockets {
         assert!(igmp::is_joined(&shared), "closing one subscriber dropped the other's group");
         assert_eq!(igmp_sent(LEAVE_GROUP), vec![alone]);
 
+        socket::reuse_index_for_test(a);
         let again = udp_sock();
-        assert_eq!(again, a, "the allocator should hand back the same slot");
+        assert!(super::same_index(again, a));
         socket::socket_close(again);
         assert!(igmp::is_joined(&shared), "a recycled slot gave a membership back twice");
 
@@ -5247,7 +5305,7 @@ mod mcast_sockets {
         assert!(igmp::is_joined(&theirs), "another task's group went with it");
     }
 
-    /// A TCP socket, a free or out-of-range slot, and a group outside
+    /// A TCP socket, a closed socket or a number that never was one, and a group outside
     /// `224.0.0.0/4` or inside `224.0.0.0/24` are refused, and nothing reaches
     /// the wire.
     #[test]
@@ -5260,10 +5318,9 @@ mod mcast_sockets {
         assert_eq!(join(t, &g), Err(McastError::NotUdp));
         assert_eq!(leave(t, &g), Err(McastError::NotUdp));
         assert_eq!(join(-1, &g), Err(McastError::BadSocket));
-        assert_eq!(join(MAX_SOCKETS as i32, &g), Err(McastError::BadSocket));
-        let free = (0..MAX_SOCKETS as i32)
-            .find(|&fd| socket::socket_owner(fd).is_none())
-            .expect("no free slot");
+        assert_eq!(join(s + (1 << socket::SOCKET_ID.idx_bits()), &g), Err(McastError::BadSocket), "another generation");
+        let free = udp_sock();
+        socket::socket_close(free);
         assert_eq!(join(free, &g), Err(McastError::BadSocket));
 
         for bad in [
@@ -5504,32 +5561,13 @@ mod ipv6_input {
         m
     }
 
-    /// RFC 4291 §2.5.6: insert `FF:FE` in the middle of the MAC, flip the
-    /// Universal/Local bit, prepend `FE80::/64`.
-    #[test]
-    fn the_link_local_address_is_the_eui_64_of_the_mac() {
-        let a = ipv6::eui64_link_local(&[0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
-        assert_eq!(&a[0..2], &[0xFE, 0x80], "the FE80::/64 prefix");
-        assert_eq!(&a[2..8], &[0; 6], "bytes 2..8 of a link-local address are zero");
-        assert_eq!(
-            a[8], 0x50,
-            "0x52 with the U/L bit flipped is 0x50 — the MAC is administered \
-             locally, so the interface id must say so",
-        );
-        assert_eq!(&a[11..13], &[0xFF, 0xFE], "FF:FE goes in the middle");
-        assert_eq!(&a[13..16], &[0x12, 0x34, 0x56], "the low three MAC bytes");
-
-        // The flip is its own inverse, and it is bit 1 of the first octet.
-        let b = ipv6::eui64_link_local(&[0x50, 0x54, 0x00, 0x12, 0x34, 0x56]);
-        assert_eq!(b[8], 0x52, "a globally-unique MAC flips the other way");
-    }
-
     /// RFC 4291 §2.7.1: `FF02::1:FFXX:XXXX` from the LOW 24 BITS of the
     /// address. Neighbour Solicitations arrive on this group rather than
     /// all-nodes, so an interface that does not accept it cannot be resolved.
     #[test]
     fn the_solicited_node_group_uses_the_low_24_bits() {
-        let ll = ipv6::eui64_link_local(&OUR_MAC);
+        let _g = begin();
+        let ll = ipv6::ipv6_link_local();
         let g = ipv6::solicited_node(&ll);
         assert_eq!(&g[0..2], &[0xFF, 0x02]);
         assert_eq!(&g[2..11], &[0; 9]);
@@ -5557,7 +5595,7 @@ mod ipv6_input {
     #[test]
     fn membership_is_not_the_same_question_as_multicast_format() {
         let _g = begin();
-        let ll = ipv6::eui64_link_local(&OUR_MAC);
+        let ll = ipv6::ipv6_link_local();
 
         assert!(ipv6::is_joined_group(&ipv6::MCAST_ALL_NODES), "FF02::1 is joined");
         assert!(ipv6::is_joined_group(&ipv6::solicited_node(&ll)), "our own group is");
@@ -5609,7 +5647,7 @@ mod ipv6_input {
     #[test]
     fn the_receive_filter_admits_only_our_address_and_our_groups() {
         let _g = begin();
-        let ll = ipv6::eui64_link_local(&OUR_MAC);
+        let ll = ipv6::ipv6_link_local();
         let peer = [0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99];
 
         for i in 0..udp::UDP_MAX_SOCKETS {
@@ -5650,7 +5688,7 @@ mod ipv6_input {
     #[test]
     fn over_ipv6_a_zero_udp_checksum_is_malformed_not_optional() {
         let _g = begin();
-        let ll = ipv6::eui64_link_local(&OUR_MAC);
+        let ll = ipv6::ipv6_link_local();
         let peer = [0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99];
 
         for i in 0..udp::UDP_MAX_SOCKETS {
@@ -5697,7 +5735,7 @@ mod ipv6_input {
     #[test]
     fn a_crafted_zero_checksum_that_would_verify_is_still_refused() {
         let _g = begin();
-        let ll = ipv6::eui64_link_local(&OUR_MAC);
+        let ll = ipv6::ipv6_link_local();
         let peer = [0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99];
 
         for i in 0..udp::UDP_MAX_SOCKETS {
@@ -5742,7 +5780,7 @@ mod ipv6_input {
     #[test]
     fn malformed_headers_are_dropped() {
         let _g = begin();
-        let ll = ipv6::eui64_link_local(&OUR_MAC);
+        let ll = ipv6::ipv6_link_local();
         let peer = [0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99];
         let body = echo(ipv6::ICMPV6_ECHO_REQ, peer, ll, b"ping");
 
@@ -5770,7 +5808,7 @@ mod ipv6_input {
     #[test]
     fn an_echo_reply_is_well_formed_and_checksummed() {
         let _g = begin();
-        let ll = ipv6::eui64_link_local(&OUR_MAC);
+        let ll = ipv6::ipv6_link_local();
         let peer = [0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99];
 
         let req = echo(ipv6::ICMPV6_ECHO_REQ, peer, ll, b"abcdefgh");
@@ -5797,7 +5835,7 @@ mod ipv6_input {
     #[test]
     fn a_neighbour_solicitation_is_answered_only_for_our_own_address() {
         let _g = begin();
-        let ll = ipv6::eui64_link_local(&OUR_MAC);
+        let ll = ipv6::ipv6_link_local();
         let peer = [0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99];
 
         // Target: someone else's address. Both solicitations carry the source
@@ -5843,7 +5881,7 @@ mod ipv6_input {
     #[test]
     fn a_neighbour_advertisement_goes_to_the_solicitors_link_layer_address() {
         let _g = begin();
-        let ll = ipv6::eui64_link_local(&OUR_MAC);
+        let ll = ipv6::ipv6_link_local();
         let group = ipv6::solicited_node(&ll);
         let peer = [0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99];
 
@@ -5887,7 +5925,7 @@ mod ipv6_input {
     #[test]
     fn a_solicitation_without_a_source_link_layer_address_draws_no_advertisement() {
         let _g = begin();
-        let ll = ipv6::eui64_link_local(&OUR_MAC);
+        let ll = ipv6::ipv6_link_local();
         let peer = [0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99];
 
         let ns = solicitation(peer, ll, ll, &[]);
@@ -5905,7 +5943,7 @@ mod ipv6_input {
     #[test]
     fn a_group_address_in_the_source_option_draws_no_advertisement() {
         let _g = begin();
-        let ll = ipv6::eui64_link_local(&OUR_MAC);
+        let ll = ipv6::ipv6_link_local();
         let peer = [0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99];
         for mac in [
             [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
@@ -5925,7 +5963,7 @@ mod ipv6_input {
     #[test]
     fn a_malformed_option_discards_the_solicitation() {
         let _g = begin();
-        let ll = ipv6::eui64_link_local(&OUR_MAC);
+        let ll = ipv6::ipv6_link_local();
         let peer = [0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99];
 
         let zero_len = [14u8, 0, 0, 0, 0, 0, 0, 0];
@@ -5986,7 +6024,7 @@ mod ipv6_input {
     #[test]
     fn an_icmpv6_message_with_a_bad_checksum_is_dropped() {
         let _g = begin();
-        let ll = ipv6::eui64_link_local(&OUR_MAC);
+        let ll = ipv6::ipv6_link_local();
         let peer = [0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99];
 
         let mut req = vec![ipv6::ICMPV6_ECHO_REQ, 0, 0, 0, 0x12, 0x34, 0, 1];
@@ -6007,7 +6045,7 @@ mod ipv6_input {
     #[test]
     fn a_truncated_icmpv6_message_is_dropped() {
         let _g = begin();
-        let ll = ipv6::eui64_link_local(&OUR_MAC);
+        let ll = ipv6::ipv6_link_local();
         let peer = [0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99];
         let full = echo(ipv6::ICMPV6_ECHO_REQ, peer, ll, b"body");
         for n in 0..4usize {
@@ -6077,22 +6115,13 @@ mod socket_table {
 
     fn begin() -> std::sync::MutexGuard<'static, ()> {
         let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        for fd in 0..MAX_SOCKETS {
-            socket::socket_close(fd as i32);
-        }
+        socket::close_all_for_test();
         for i in 0..udp::UDP_MAX_SOCKETS {
             udp::unbind(i);
         }
         for idx in 0..azos_limits::TCP_MAX_CONNS {
             tcp::close(idx);
             tcp::close(idx);
-        }
-        // State the precondition rather than inherit it.
-        for fd in 0..MAX_SOCKETS {
-            assert!(
-                socket::socket_owner(fd as i32).is_none(),
-                "fd {fd} was left owned by the previous test",
-            );
         }
         wire::reset();
         azos_drv_irqchip::clint::set_test_time(400_000);
@@ -6112,6 +6141,10 @@ mod socket_table {
         socket::socket_create_owned(azos_abi::net::SocketKind::TCP4, owner)
     }
 
+    fn held_by(owner: u32) -> usize {
+        (0..MAX_SOCKETS).filter_map(socket::socket_at_for_test).filter(|&fd| socket::socket_owner(fd) == Some(owner)).count()
+    }
+
     /// **A recycled slot must never answer for its previous occupant.**
     ///
     /// This is the whole point of the module. `NEXT_TID` wraps, so a socket
@@ -6120,8 +6153,8 @@ mod socket_table {
     /// owner, would let the wrong task through.
     ///
     /// **Which half of that is load-bearing, measured rather than assumed.**
-    /// Two places guard it: `close_slot` resets the whole entry, and
-    /// `socket_create_owned` rewrites every field on the way in. Deleting the
+    /// Two places guard it: `close_entry` resets the whole entry, and
+    /// `make` rewrites every field on the way in. Deleting the
     /// write in `create` fails THREE tests. Deleting the reset in `close`
     /// fails none — `socket_owner` short-circuits on `kind == Free`, and any
     /// reuse goes through `create`, which overwrites the stale TID anyway. So
@@ -6142,9 +6175,11 @@ mod socket_table {
              for a task that never created this socket",
         );
 
-        // The same fd, drawn by a different task.
+        // The same index, drawn by a different task.
+        socket::reuse_index_for_test(fd);
         let again = udp_sock(TASK_B);
-        assert_eq!(again, fd, "the allocator should hand back the same slot");
+        assert!(super::same_index(again, fd));
+        assert_eq!(socket::socket_owner(fd), None, "the old number names the new socket");
         assert_eq!(
             socket::socket_owner(again), Some(TASK_B),
             "the new occupant owns it, and only the new occupant",
@@ -6265,9 +6300,9 @@ mod socket_table {
         assert!(a >= 0);
         let mut buf = [0u8; 4];
         assert_ne!(socket::socket_recv(a, &mut buf), -1, "a bound UDP socket receives");
-        let held = (0..MAX_SOCKETS as i32).filter(|&fd| socket::socket_owner(fd) == Some(TASK_A)).count();
+        let held = held_by(TASK_A);
         assert_eq!(socket::socket_open(SocketKind::UDP4, Some(&at), TASK_A), -1, "the port is taken");
-        let after = (0..MAX_SOCKETS as i32).filter(|&fd| socket::socket_owner(fd) == Some(TASK_A)).count();
+        let after = held_by(TASK_A);
         assert_eq!(after, held, "a failed bind leaves no socket");
 
         let l = socket::socket_open(SocketKind::TCP4, Some(&WireAddr::V4(sa([0; 4], 7411))), TASK_A);
@@ -6305,7 +6340,7 @@ mod socket_table {
         // Freeing one makes exactly one available again.
         socket::socket_close(fds[3]);
         let fresh = udp_sock(TASK_B);
-        assert_eq!(fresh, fds[3], "the freed slot is the one reused");
+        assert!(super::same_index(fresh, fds[3]), "the freed slot is the one reused");
         assert_eq!(udp_sock(TASK_A), -1, "and the table is full once more");
     }
 
@@ -6793,17 +6828,18 @@ mod accept_after_peer_fin {
     #[test]
     fn a_connection_the_peer_already_half_closed_is_accepted_and_drained() {
         let _g = begin();
-        let (idx, ours, theirs) = establish(7707, 45510, 0xA700_0000);
+        let listener = socket::socket_create_owned(azos_abi::net::SocketKind::TCP4, OWNER);
+        assert!(listener >= 0);
+        let addr = socket::SockAddr::v4([0; 4], 7707);
+        assert_eq!(socket::socket_bind(listener, &addr), 0);
+        assert_eq!(socket::socket_listen_bound(listener), 0);
+        let (idx, ours, theirs, _) = super::tcp_options::handshake(7707, 45510, 0xA700_0000, &[], 4096);
         deliver(&segment(45510, 7707, theirs, ours, FIN | ACK, 4096, b"payload"));
         assert!(
             tcp::conn_state(idx) == tcp::TcpState::CloseWait,
             "data plus FIN before any accept means CloseWait, got {}",
             st(tcp::conn_state(idx)),
         );
-        let listener = socket::socket_create_owned(azos_abi::net::SocketKind::TCP4, OWNER);
-        assert!(listener >= 0);
-        let addr = socket::SockAddr::v4([0; 4], 7707);
-        assert_eq!(socket::socket_bind(listener, &addr), 0);
         let fd = socket::socket_accept_owned(listener, OWNER);
         assert!(fd >= 0, "a half-closed connection with data was not accepted");
         let mut buf = [0u8; 16];

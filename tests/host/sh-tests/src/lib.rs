@@ -3,6 +3,21 @@
 //! Host tests for the shell's pure modules, the same sources `SH.ELF` and `TOOLBOX.ELF` are built from.
 //! The request block is checked with `azos_abi::ushell`'s shape check, which is what the kernel runs.
 
+/// `azos_libsys` leaves these items out on riscv32; the host builds them all.
+macro_rules! word64 {
+    ($($item:item)*) => { $( $item )* };
+}
+
+/// The close `spawn` gives a returned capability to; nothing is lent here.
+mod caps {
+    pub fn close(_word: azos_abi::cap::HandleWord) -> Result<(), ()> {
+        Ok(())
+    }
+}
+
+#[path = "../../../../crates/core/libsys/src/spawn.rs"]
+pub mod spawn;
+
 #[allow(dead_code, reason = "The host harness exercises a subset of the imported shell and toolbox modules")]
 #[path = "../../../../userspace/services/sh/src/parse.rs"]
 pub mod parse;
@@ -21,6 +36,62 @@ pub mod req;
 #[allow(dead_code, reason = "The host harness exercises a subset of the imported shell and toolbox modules")]
 #[path = "../../../../userspace/services/toolbox/src/ps_view.rs"]
 pub mod ps_view;
+
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported shell and toolbox modules")]
+#[path = "../../../../userspace/services/sh/src/jobs.rs"]
+pub mod jobs;
+
+/// A job is waited on by the handles its spawns gave, each until it ends and never again.
+#[cfg(test)]
+mod job_table {
+    use crate::jobs::{Job, Look, LOST};
+
+    fn job(stages: &[(u32, usize)]) -> Job {
+        let mut j = Job::new(1);
+        for &(tid, dom) in stages {
+            j.started(tid, dom);
+        }
+        j
+    }
+
+    /// **Canary.** Count a job done when its first stage ends (`any` for `all` in `finished`): the second assertion goes red.
+    #[test]
+    fn job_ends_with_every_stage() {
+        let mut j = job(&[(10, 0xa), (11, 0xb)]);
+        let mut closed = Vec::new();
+        assert!(j.reap(|d| if d == 0xa { Look::Ended(3) } else { Look::Running }, |d| closed.push(d)));
+        assert!(!j.finished());
+        assert_eq!((j.status, &closed[..]), (0, &[0xa][..]), "the status is the last stage's");
+        let mut asked = Vec::new();
+        assert!(j.reap(|d| { asked.push(d); Look::Ended(5) }, |d| closed.push(d)));
+        assert_eq!(asked, [0xb], "a stage that ended is not asked again");
+        assert!(j.finished());
+        assert_eq!((j.status, &closed[..]), (5, &[0xa, 0xb][..]), "each handle is closed once");
+        assert!(!j.reap(|_| panic!("asked"), |_| panic!("closed")));
+    }
+
+    /// **Canary.** Skip a stage with no handle instead of ending it as lost: the job never finishes.
+    #[test]
+    fn lost_stage_ends_as_lost() {
+        let mut j = job(&[(10, 0)]);
+        assert!(j.reap(|_| panic!("asked about no handle"), |_| panic!("closed no handle")));
+        assert!(j.finished());
+        assert_eq!(j.status, LOST);
+        let mut j = job(&[(10, 0xa)]);
+        assert!(j.reap(|_| Look::Lost, |_| {}));
+        assert_eq!((j.finished(), j.status), (true, LOST), "another wait took its end");
+    }
+
+    /// Only a stage that runs can be named or stopped. A task the shell did not start is none of its stages.
+    #[test]
+    fn stage_named_while_it_runs() {
+        let mut j = job(&[(10, 0xa), (11, 0xb)]);
+        assert_eq!((j.stage(11), j.stage(12)), (Some(0xb), None));
+        j.reap(|d| if d == 0xb { Look::Ended(0) } else { Look::Running }, |_| {});
+        assert_eq!(j.stage(11), None);
+        assert_eq!(j.running().collect::<Vec<_>>(), [0xa]);
+    }
+}
 
 #[cfg(test)]
 mod identity {
@@ -268,7 +339,7 @@ mod paths {
 
     #[test]
     fn applets_are_the_toolbox_table() {
-        for a in ["ls", "cat", "echo", "wc", "args", "spin", "yes", "sleep", "true", "false", "ps", "inspect", "host", "ntp"] {
+        for a in ["ls", "cat", "echo", "wc", "args", "spin", "yes", "sleep", "true", "false", "ps", "inspect", "host", "ntp", "swapon", "swapoff"] {
             assert!(is_applet(a.as_bytes()), "{a}");
         }
         assert!(!is_applet(b"cd"));
@@ -287,64 +358,62 @@ mod paths {
 
 #[cfg(test)]
 mod request_block {
-    use crate::req::{Lend, ReqBuilder};
-    use azos_abi::ushell::{Move, Role, SpawnReq, SPAWN_F_DIE_WITH_PARENT};
+    use crate::req::{Lend, ReqBuilder, REQUEST_CAPACITY};
+    use azos_abi::ushell::{Move, Role, SpawnReq, SPAWN_F_DIE_WITH_PARENT, SPAWN_REQ_SIZE};
+
+    pub(super) fn decode(b: &ReqBuilder, flags: u32) -> (SpawnReq, Vec<Move>, Vec<u8>) {
+        let mut storage = [0; REQUEST_CAPACITY];
+        let raw = b.finish(flags, &mut storage).unwrap();
+        let r = SpawnReq::from_bytes(raw).unwrap();
+        let end = SPAWN_REQ_SIZE + r.nmoves as usize * size_of::<Move>();
+        let moves: Vec<_> = raw[SPAWN_REQ_SIZE..end].chunks_exact(size_of::<Move>()).map(|m| Move::from_bytes(m).unwrap()).collect();
+        let argv = raw[end..].to_vec();
+        assert_eq!(r.check_shape(&moves, &argv, &[], 32, 256 * 1024), Ok(()));
+        assert_eq!(raw.len(), r.version.size as usize);
+        (r, moves, argv)
+    }
 
     #[test]
     fn the_builder_produces_a_block_the_kernel_shape_check_accepts() {
         let mut b = ReqBuilder::new();
         assert!(b.arg(b"args"));
         assert!(b.arg(b"one"));
-        assert!(b.env(b"FOO=bar"));
-        b.cwd(b"/fat");
         assert!(b.console());
         assert!(b.role(Role::Log, Lend::Handle(0x1234)));
         assert!(b.role(Role::In, Lend::Handle(0x55)));
-        let r: SpawnReq = b.finish(SPAWN_F_DIE_WITH_PARENT);
-        assert_eq!(r.check_shape(), Ok(()));
+        let (r, moves, argv) = decode(&b, SPAWN_F_DIE_WITH_PARENT);
         assert_eq!(r.argc, 2);
-        assert_eq!(r.envc, 1);
+        assert_eq!(r.pers_bytes, 0);
         assert_eq!(r.nmoves, 3);
-        assert!(r.moves[..3].contains(&Move::console()));
-        assert!(r.moves[..3].contains(&Move::handle(Role::Log, 0x1234)));
-        assert!(r.moves[..3].contains(&Move::handle(Role::In, 0x55)));
-        assert_eq!(&b.argv_blob()[..], b"args\0one\0");
+        assert!(moves.contains(&Move::console()));
+        assert!(moves.contains(&Move::handle(Role::Log, 0x1234)));
+        assert!(moves.contains(&Move::handle(Role::In, 0x55)));
+        assert_eq!(argv, b"args\0one\0");
     }
 
     #[test]
-    fn the_builder_bounds_argc_and_bytes() {
+    fn builder_handles_three_hundred_args() {
         let mut b = ReqBuilder::new();
-        for _ in 0..16 {
-            assert!(b.arg(b"x"));
-        }
-        assert!(!b.arg(b"x"), "a 17th argument is refused by the builder");
-        let mut b = ReqBuilder::new();
-        let big = [b'a'; 600];
-        assert!(b.arg(&big));
-        assert!(!b.arg(&big), "argv bytes stay under 1024");
-        let r = b.finish(0);
-        assert_eq!(r.check_shape(), Ok(()));
+        for _ in 0..300 { assert!(b.arg(b"x")); }
+        assert_eq!(decode(&b, 0).0.argc, 300);
+        assert!(!b.arg(b"bad\0arg"));
+        assert!(!b.arg(&[b'a'; 1040]));
     }
 
-    /// The lent terminal is an offered endpoint under `In` (moved only into a row that receives `term`). Every other role is a handle. The kernel's shape check takes both.
-    /// **Canary.** Build the terminal as a handle entry (`Lend::Handle`): the kind assertion goes red (the kernel would refuse the endpoint with `CapKind`).
     #[test]
     fn the_lent_terminal_is_an_offered_endpoint_entry() {
-        use azos_abi::ushell::{MOVE_F_OFFER, MOVE_KIND_ENDPOINT, MOVE_KIND_HANDLE};
         let mut b = ReqBuilder::new();
         b.arg(b"kibi");
         b.role(Role::In, Lend::Terminal(0x77));
         b.console();
-        let r = b.finish(0);
-        assert_eq!(r.check_shape(), Ok(()));
-        let t = r.moves[..2].iter().find(|m| m.role() == Some(Role::In)).unwrap();
-        assert_eq!((t.handle, t.kind), (0x77, MOVE_KIND_ENDPOINT | MOVE_F_OFFER));
+        let (_, moves, _) = decode(&b, 0);
+        let t = moves.iter().find(|m| m.role() == Some(Role::In)).unwrap();
+        assert_eq!(t.handle, 0x77);
         assert!(t.is_endpoint() && t.offered());
-        let c = r.moves[..2].iter().find(|m| m.role() == Some(Role::Console)).unwrap();
-        assert_eq!(c.kind, MOVE_KIND_HANDLE);
+        let c = moves.iter().find(|m| m.role() == Some(Role::Console)).unwrap();
+        assert_eq!(*c, Move::console());
     }
 
-    /// A role lent twice is lent once, as the last lend said (`2>&1` after `2> f`). The console is lent once. The list holds eight lends, the console among them.
     #[test]
     fn a_role_is_lent_once_and_the_list_is_bounded() {
         let mut b = ReqBuilder::new();
@@ -353,22 +422,18 @@ mod request_block {
         assert!(b.role(Role::Log, Lend::Handle(0x20)));
         assert!(b.console());
         assert!(b.console());
-        let r = b.finish(0);
+        let (r, moves, _) = decode(&b, 0);
         assert_eq!(r.nmoves, 2);
-        assert!(r.moves[..2].contains(&Move::handle(Role::Log, 0x20)));
-        assert_eq!(r.check_shape(), Ok(()));
+        assert!(moves.contains(&Move::handle(Role::Log, 0x20)));
         let mut b = ReqBuilder::new();
-        for n in 0..7 {
-            assert!(b.role(Role::Grant(n), Lend::Handle(1 + n as u32)));
-        }
-        assert!(b.console(), "the eighth lend");
-        assert!(!b.role(Role::In, Lend::Handle(9)), "a ninth is refused");
-        assert!(b.role(Role::Grant(0), Lend::Handle(9)), "over a held role still");
-        assert_eq!(b.finish(0).check_shape(), Ok(()));
+        for n in 0..31 { assert!(b.role(Role::Grant(n), Lend::Handle(1 + n as azos_abi::cap::HandleWord))); }
+        assert!(b.console());
+        assert!(!b.role(Role::In, Lend::Handle(9)));
+        assert!(b.role(Role::Grant(0), Lend::Handle(9)));
+        assert_eq!(decode(&b, 0).0.nmoves, 32);
     }
 }
 
-/// `ps` reads the task list from the introspection tree.
 #[cfg(test)]
 mod ps {
     use crate::ps_view::{Leaf, Table, HEADER, ROWS_MAX};
@@ -460,7 +525,7 @@ mod jails {
     use crate::jail::{split, JailError};
     use crate::req::{Lend, ReqBuilder};
     use azos_abi::cap::CapPerms;
-    use azos_abi::ushell::{Role, SPAWN_MAX_MOVES};
+    use azos_abi::ushell::Role;
 
     fn w(s: &[&'static str]) -> Vec<&'static [u8]> {
         s.iter().map(|x| x.as_bytes()).collect()
@@ -486,12 +551,32 @@ mod jails {
     fn jail_lends_the_dir_role() {
         let mut rb = ReqBuilder::new();
         assert!(rb.arg(b"ls"));
-        assert!(rb.role(Role::Dir, Lend::Handle(0x77)));
+        assert!(rb.role(Role::Dir, Lend::Directory(0x77, CapPerms::READ)));
         assert!(rb.console());
-        let r = rb.finish(0);
-        assert_eq!(r.check_shape(), Ok(()));
-        let moves = &r.moves[..r.nmoves as usize];
+        let (_, moves, _) = super::request_block::decode(&rb, 0);
         assert!(moves.iter().any(|m| m.role() == Some(Role::Dir) && m.handle == 0x77 && !m.is_endpoint()));
-        assert!(moves.len() <= SPAWN_MAX_MOVES);
+        assert!(moves.iter().any(|m| m.role() == Some(Role::Dir) && m.perms == CapPerms::READ.bits() as u16 && !m.same_rights()));
+    }
+}
+
+#[test]
+fn shell_explains_spawn_budget_refusal() {
+    assert_eq!(req::failure_reason(-(azos_abi::error::Status::Quota as isize)), b"image exceeds its topology memory budget");
+}
+
+#[cfg(test)]
+mod redirect {
+    use crate::parse::redirect_flags;
+    use azos_abi::fs::OpenFlags as F;
+
+    /// Canary `redirect-overwrites-canary`: the second program of `(a; b) > f` writes over the first.
+    #[test]
+    fn output_redirects_only_add() {
+        for append in [false, true] {
+            let f = redirect_flags(true, append);
+            assert!(f.contains(F::WRITE | F::CREATE | F::APPEND), "append {append}");
+            assert_eq!(f.contains(F::TRUNCATE), !append, "`>` empties the file, `>>` keeps it");
+        }
+        assert_eq!(redirect_flags(false, false), F::READ);
     }
 }

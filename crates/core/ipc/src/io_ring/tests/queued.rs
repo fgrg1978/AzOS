@@ -257,9 +257,9 @@ fn a_flush_ending_mid_pass_is_posted_at_the_release() {
 /// The RAM `IORING_MAX_PARKED` and `MAX_IO_RINGS` help texts quote.
 #[test]
 fn parked_slot_and_ring_state_sizes_match_the_kconfig_help() {
-    assert_eq!(core::mem::size_of::<Parked>(), 32);
+    assert_eq!(core::mem::size_of::<Parked>(), 40);
     if RING_MAX_PARKED == 8 {
-        assert_eq!(core::mem::size_of::<ParkedSet>(), 264);
+        assert_eq!(core::mem::size_of::<ParkedSet>(), 328);
     }
 }
 
@@ -303,7 +303,7 @@ fn an_rt_submitters_file_entries_are_handed_off_to_the_worker_in_order() {
     assert_eq!(unsafe { drain(phys) }, vec![(2, 8, CQE_F_QUEUED), (3, 0, 0), (4, 8, CQE_F_QUEUED)]);
     assert_eq!(
         io_seen(),
-        vec![(OWNER, FILE, true, 8), (OWNER, FILE, true, 8), (OWNER, FILE, false, 0)],
+        vec![(OWNER, FILE as u64, true, 8), (OWNER, FILE as u64, true, 8), (OWNER, FILE as u64, false, 0)],
         "the fsync asked for its flush before the writes it must cover"
     );
     assert_eq!(io_ring_worker_pass(), 0, "a second worker pass with nothing handed off");
@@ -331,7 +331,7 @@ fn an_rt_submitters_read_completes_from_the_worker() {
     assert_eq!(io_ring_worker_pass(), 1);
     // SAFETY: `phys` is this test's live ring page, no other user (see `drain`).
     assert_eq!(unsafe { drain(phys) }, vec![(1, 8, 0)]);
-    assert_eq!(io_seen(), vec![(OWNER, FILE, false, 8)]);
+    assert_eq!(io_seen(), vec![(OWNER, FILE as u64, false, 8)]);
     assert!(io_ring_destroy(id));
 }
 
@@ -641,7 +641,8 @@ fn a_block_read_the_write_back_cache_holds_goes_to_the_worker_not_the_submit() {
 /// the next one is run in the submit.
 #[test]
 fn a_ring_with_every_parked_slot_taken_runs_the_next_block_entry_synchronously() {
-    if !azos_limits::IORING_ASYNC { return; }
+    // The fallback entry needs room in both queues after the parked set is full.
+    if !azos_limits::IORING_ASYNC || RING_MAX_PARKED >= RING_SQ_SIZE.min(RING_CQ_SIZE) { return; }
     let (_g, id, phys) = block_ring();
     let mut batch = Vec::new();
     for i in 0..=RING_MAX_PARKED as u64 {

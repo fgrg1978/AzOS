@@ -37,9 +37,24 @@ pub fn user_window(handle: u32) -> Option<(u64, u64)> {
     with(|b| b.user_window(Handle(handle)))
 }
 
+/// Why the window of a device is not ring 3's whoever asks, `None` when it may be.
+pub fn window_refusal(handle: u32) -> Option<WindowRefusal> {
+    with(|b| b.window_refusal(Handle(handle)))
+}
+
 /// Hardware IRQ line, or `None` if the handle is stale or there is no line.
 pub fn line_of(handle: u32) -> Option<u32> {
     with(|b| b.get(Handle(handle)).map(|s| s.dev.irq)).filter(|&l| l != 0)
+}
+
+/// The PCI function of a device that is one, as `bus << 8 | device << 3 | function` (its requester id).
+pub fn pci_function_of(handle: u32) -> Option<u32> {
+    with(|b| {
+        b.get(Handle(handle)).filter(|s| s.dev.kind == BusKind::Pci).map(|s| {
+            let p = s.dev.pci;
+            u32::from(p.bus) << 8 | u32::from(p.device & 0x1f) << 3 | u32::from(p.function & 7)
+        })
+    })
 }
 
 /// Ring 3 may take the line only if no kernel-owned or claimable device raises it.
@@ -73,16 +88,12 @@ pub fn unclaim_user_ports(first: u16, last: u16) {
     with(|b| b.unclaim_user_ports(first, last))
 }
 
-pub fn claim_user_window(handle: u32) -> Option<(u64, u64)> {
-    with(|b| b.claim_user_window(Handle(handle)))
-}
-
 /// Release the window booking if the mapping failed.
 pub fn unclaim_user_window(handle: u32) {
     with(|b| b.unclaim_user_window(Handle(handle)))
 }
 
-/// [`claim_user_window`], and `tid` is noted as holding the registers.
+/// Book the register window for `tid`, refused while another task holds the device or its isolation group.
 pub fn claim_user_window_by(handle: u32, tid: u32) -> Option<(u64, u64)> {
     with(|b| b.claim_user_window_by(Handle(handle), tid))
 }

@@ -29,6 +29,24 @@ fn the_shell_row_is_in_the_class_that_declares_the_user_principal() {
     assert!(t.admission_check().is_ok(), "the topology with the new class is still admitted");
 }
 
+/// What an exec into a row compares with the process: the class speaks for a row that does not, and `system` as a class's default is no word.
+#[test]
+fn rows_name_their_principal() {
+    let mut t = Topology::empty();
+    parse_sched(b"[class.plain]\ncpu_budget_min_pct = 1\npolicy = \"fair\"\n[class.bots]\ncpu_budget_min_pct = 1\npolicy = \"fair\"\nprincipal = \"agent\"\n", &mut t).unwrap();
+    for (name, class, own) in [
+        (&b"A"[..], &b"plain"[..], None),
+        (b"B", b"bots", None),
+        (b"C", b"bots", Some(PrincipalKind::User)),
+        (b"D", b"plain", Some(PrincipalKind::System)),
+    ] {
+        t.push_task(MaybeStr::from_bytes(name), MaybeStr::from_bytes(class), 20, &[]).unwrap();
+        t.set_last_task_principal(own);
+    }
+    let named = [&b"A"[..], b"B", b"C", b"D", b"nobody"].map(|n| t.named_principal(n));
+    assert_eq!(named, [None, Some(PrincipalKind::Agent), Some(PrincipalKind::User), Some(PrincipalKind::System), None]);
+}
+
 #[test]
 fn only_the_session_class_is_a_user_and_only_the_shell_is_in_it() {
     let t = default_minimal();

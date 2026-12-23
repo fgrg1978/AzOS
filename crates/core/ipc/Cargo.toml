@@ -13,11 +13,35 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(loom)'] }
 lazy-claim-keeps-posted-canary = []
 # Gate canary (host suite `ipc-tests`): a kernel-hosted endpoint is looked for and created under two holds of the pool. Never in a real build.
 endpoint-find-then-create-canary = []
+# Gate canary (ipc-tests): the device generation of a kernel-hosted endpoint capability is read after its grant.
+endpoint-device-gen-after-grant-canary = []
+# Gate canary (ipc-tests): the rollback of a refused grant destroys by generation alone, not by incarnation.
+create-rollback-epochless-canary = []
+# Gate canary (ipc-tests): a capability for a named endpoint is granted without checking, under the table lock, that the endpoint is still the one found.
+named-grant-unguarded-canary = []
+# Gate canary (ipc-tests): the claim rollback of a refused server grant names the endpoint by generation alone.
+serves-rollback-epochless-canary = []
+# Gate canary (ipc-tests): the admin inspect region is granted after the task view is checked in a hold of its own.
+inspect-admin-check-apart-canary = []
+# Gate canary (topology-tests): a mint refused with the table full is reported as a plain decline.
+seed-room-ignored-canary = []
 # Gate canary (ipc-tests): an io_ring opcode this kernel does not execute
 # completes `Invalid`, not `Unsupported`.
 ioring-unknown-op-invalid-canary = []
 # Gate canary (ipc-tests `queued`): a block entry of a real-time ring owner is not asked of the block gate.
 ioring-block-gate-skipped-canary = []
+# Gate canary (ipc-tests `window`): a pass reads the bytes of an entry's window twice.
+ioring-window-double-copy-canary = []
+# Gate canaries (ipc-tests `urgency`): the worker sweeps the rings by slot; it is lent nothing for a ring's owner.
+ioring-sweep-by-index-canary = []
+ioring-worker-unlent-canary = []
+# Gate canary (ipc-tests `options`): the poller's and the registered buffers' opcodes are admitted whatever Kconfig says.
+ioring-options-ignored-canary = []
+# Gate canary (ipc-tests `urgency`): a retired poller runs one pass and leaves what was published during it.
+ioring-retire-leaves-entry-canary = []
+ring-reserved-op-honoured-canary = []
+# A vacated ring leaves its handoff and flush hints behind.
+ioring-vacate-keeps-handoff-canary = []
 # Kconfig DRIVER_SWAP: the object table's half of the live update (`azos_mm::memobj`).
 driver-swap = ["azos_mm/driver-swap"]
 # Host canary (tests/host/topology-tests): a writable window is granted on a
@@ -35,6 +59,17 @@ ioport-open-silent-canary = []
 line-grant-silent-canary = []
 # Host canary (tests/host/ipc-tests): a given-back MSI vector returns to the pool.
 msi-reissue-canary = []
+# Host canaries (tests/host/ipc-tests): the shared-line mediator delivers to every sharer, and keeps a sharer that answered without a delivery.
+intx-mediator-deliver-all-canary = ["azos_irq/intx-mediator-deliver-all-canary"]
+intx-false-claim-keeps-line-canary = ["azos_irq/intx-false-claim-keeps-line-canary"]
+intx-ack-ignores-owner-canary = ["azos_irq/intx-ack-ignores-owner-canary"]
+intx-undeliver-acks-canary = ["azos_irq/intx-undeliver-acks-canary"]
+intx-move-skips-line-canary = ["azos_irq/intx-move-skips-line-canary"]
+msi-dispatch-takes-sharer-canary = []
+intx-eject-by-owner-canary = []
+intx-eject-one-per-tick-canary = []
+intx-serve-by-function-canary = []
+intx-failed-bind-frees-place-canary = []
 # Host canary (tests/host/ipc-tests): one slot may take every vector of the pool.
 msi-slot-unbounded-canary = []
 # Host canary (tests/host/ipc-tests): a slot's entry in the issued-vector table outlives its last vector.
@@ -43,6 +78,10 @@ msi-out-leak-canary = []
 msi-stray-silent-canary = []
 # Host canary (tests/host/ipc-tests): an exec into another row leaves the interrupt bindings.
 exec-keeps-binding-canary = []
+# Host canary (tests/host/ipc-tests): a ring-3 interrupt binding is charged to nobody's kernel-memory ledger.
+irq-binding-uncharged-canary = []
+# Host canary (tests/host/ipc-tests): a ring-3 rebind on the same port replaces the port entry key before the store, even one the store refuses.
+irq-rebind-rekeys-early-canary = []
 # Host canary (tests/host/syscall-tests `mmio_map.rs`): a refused ring-3 map writes no decision record.
 dma-refusal-silent-canary = []
 # Host canary (tests/host/syscall-tests `mmio_map.rs`): ring 3 is given memory
@@ -63,6 +102,13 @@ text-poke-wx-canary = []
 # real build.
 inspect-view-canary = []
 default = []
+# The kernel-run pipe (`kpipe`): the Linux personality's pipe2, the boot self-tests, the ktests and the
+# in-kernel benches. Off, a native kernel carries none of it.
+kpipe = []
+# Kconfig PERSONALITY_LINUX: the pipe, the fork's endpoint copies and the exec's carried labels.
+personality-linux = ["kpipe"]
+# Kconfig PERSONALITY_FOREIGN: the fork's endpoint copies.
+personality-foreign = []
 # gates `seed_one_cap_outcome`'s actuation arms the
 # same way `crates/core/topology`'s parser and builder already gate the word
 # "motor" / the `CapSpec` rows — a non-actuating build must have ZERO live
@@ -78,6 +124,9 @@ ioring-sync-fsync-canary = []
 # non-zero field the opcode does not read, pass. Host suite ipc-tests.
 ioring-sqe-flags-unchecked-canary = []
 ioring-sqe-params-unchecked-canary = []
+# io_ring canary: an entry of an opcode from OP_TIMER up skips its seccomp and
+# pledge admission. Host suite ipc-tests.
+ioring-admit-skipped-canary = []
 # io_ring canary (host suite ipc-tests): an OP_NET_ACCEPT completion carries 0
 # and no CQE_F_HANDLE instead of the handle it minted.
 accept-cqe-no-handle-canary = []
@@ -87,6 +136,8 @@ ioring-regbuf-leak-canary = []
 # `port.rs`'s capability-binding canary: `port_cap_event`
 # ignores every event, so a binding outlives a revoke. Host suite only.
 port-revoke-canary = []
+# `port.rs`: a drained port owes no overflow event for the events its full queue dropped. Host suite only.
+port-overflow-silent-canary = []
 # `ep_queue.rs`'s call-source canary: a call that finds its queue empty hands
 # back no port link, so a server that waits on its port for calls never
 # hears of one. Host suites only (`tests/host/ipc-fast-tests`, `srv-tests`).
@@ -95,8 +146,9 @@ ipc-delegate-dead-canary = []
 # `ep_queue.rs` deadline chain: a ceiling outlives its call, read through the
 # stale handle (`a_ceiling_is_the_ceiling_of_its_call_only` goes red).
 ipc-ceiling-stale-canary = []
-# `ep_queue.rs` deadline chain: a server holding two live warrants is not
-# ambiguous (`two_live_deadline_warrants_bind_the_server_to_the_earliest_ceiling` goes red).
+# `ep_queue.rs` deadline chain: the hold word names the last warrant taken, whatever its
+# ceiling, and a release does not name the next earliest
+# (`two_live_deadline_warrants_bind_the_server_to_the_earliest_ceiling` goes red).
 ipc-hold-count-canary = []
 # `ep_queue.rs` deadline chain: a rescan stores its stale result over a hold that landed
 # meanwhile (`held_survives_a_stale_rescan` and `rescan_keeps_a_raced_count` go red).
@@ -118,6 +170,16 @@ ipc-flag-drop-canary = []
 call-abandon-answered-canary = []
 # `ep_queue.rs` `abandon_unanswered`: a call a server holds is left in place, so its late reply is delivered to the caller that left (`a_late_reply_is_dropped` goes red).
 call-abandon-keeps-served-canary = []
+# `ep_queue.rs` `withdraw`: a call withdrawn while served keeps no ceiling for its server, so the server's next call is held to nothing (`withdrawn_call_keeps_ceiling` goes red).
+ipc-withdraw-drops-ceiling-canary = []
+# `ep_queue.rs`: the caller's wait edge is dropped after its answer is published (sync-tests `next_call_edge`). Host suites only.
+ipc-late-retire-canary = []
+# `ep_queue.rs` `refused_ends_kept`: a reply that is refused leaves its server the ceiling it kept for that call (`refused_reply_ends_ceiling` goes red).
+ipc-refused-reply-keeps-canary = []
+# `retained.rs` `keep`: one withdrawn call per server, so answering the first leaves the next without a ceiling (`two_withdrawn_calls_both_kept` goes red).
+ipc-retain-single-canary = []
+# `retained.rs` `keep`: a server that exited keeps a ceiling for a call withdrawn after (`exited_server_keeps_nothing` goes red).
+ipc-retain-after-exit-canary = []
 # `io_ring.rs` pass deadline (`IoRing::deadline`): the pass reads none, so no
 # `OP_CALL` entry finds it expired (`a_header_deadline_refuses_the_entries_that_find_it_expired_with_a_receipt`
 # and `a_linked_batch_stops_at_the_first_entry_that_finds_the_deadline_expired` go red).
@@ -125,6 +187,10 @@ ring-deadline-canary = []
 # `ep_queue.rs` `keep_link_for`'s canary: a change of owner always drops the
 # call link (a live update's successor loses it; a same-owner grant unbinds).
 call-link-drop-canary = []
+# `ep_queue.rs` `release_image`: an exec leaves the calls the old image accepted; `exec_answers_accepted_calls` (ipc-fast-tests) must go red.
+exec-accepted-kept-canary = []
+# `endpoint.rs` `label::carry`: an exec by a thread sheds the process's principal; `principal_survives_thread_exec` (ipc-tests) must go red.
+exec-principal-lost-canary = []
 # `endpoint.rs` `calls_set_link`'s canary: any holder of a READ capability binds
 # an endpoint's calls (syscall-tests' only_the_server_binds_an_endpoints_calls).
 calls-any-binder-canary = []
@@ -133,6 +199,26 @@ io-ring-exit-keeps-charge-canary = []
 # `port.rs`'s doorbell canary: no futex wake reaches a doorbell source, so
 # `a_doorbell_reaches_the_ports_bound_to_its_word` goes red. Host suite only.
 port-doorbell-canary = []
+# Bound producers post to the port's bounded queue again, not to the entry the bind reserved: a full queue loses the event (`full_queue_keeps_irq` goes red).
+port-bound-post-fifo-canary = []
+# Gate canary (ipc-tests `port`): a take scans the source table for a ready entry again (`take_visits_one_entry` goes red).
+port-ready-scan-canary = []
+# Gate canary (ipc-tests `port`): a periodic timer's next deadline is the take's time plus the period, not the previous deadline plus the period (`periodic_timer_keeps_its_grid` goes red).
+port-timer-drift-canary = []
+# Gate canary (ipc-tests `io_ring`): a periodic `OP_TIMER` ends after its first completion (`periodic_ring_timer_counts_periods` goes red).
+ioring-timer-once-canary = []
+# Gate canary (ipc-tests `io_ring`): an `OP_TIMER` bound to cancel on a step ignores the step generation (`ring_timer_cancels_on_step` goes red).
+ioring-timer-gen-canary = []
+# Gate canary (ipc-tests `port`): a step of the wall clock moves a timer bound to cancel on it, like the others (`step_cancels_real_timer` goes red).
+port-timer-cancel-skip-canary = []
+# Gate canary (ipc-tests `port`): a server a post lent its urgency keeps it when it waits on the port again (`lend_ends_at_next_wait` goes red).
+port-lend-forever-canary = []
+# Gate canary (ipc-tests `port`): a lend carries no time bound (`lend_ends_by_time_bound` goes red).
+port-lend-unbounded-canary = []
+# Gate canary (ipc-tests `port`): a ring signal lends the urgency of the task that signals, not the ring owner's (`signal_lends_the_handed_urgency` goes red).
+port-lend-ring-worker-canary = []
+# Gate canary (ipc-tests `port`): a queued notice leaves its urgency with the oldest queued event, not its own (`notice_urgency_is_its_own` goes red).
+port-lend-queue-shared-canary = []
 # Gate canary (ipc-tests `port`): a Domain's end is queued on the port's bounded queue, where a full one drops it, not kept in the binding's slot.
 domain-gone-queued-canary = []
 # `port.rs`'s doorbell accounting canaries: a freed doorbell leaves its count
@@ -153,6 +239,7 @@ port-slot-unaligned-canary = []
 memobj-move-keeps-map-canary = ["azos_mm/memobj-move-keeps-map-canary"]
 memobj-share-no-narrow-canary = ["azos_mm/memobj-share-no-narrow-canary"]
 memobj-charge-stays-canary = ["azos_mm/memobj-charge-stays-canary"]
+memobj-move-refusal-ignored-canary = ["azos_mm/memobj-move-refusal-ignored-canary"]
 memobj-protect-max-canary = ["azos_mm/memobj-protect-max-canary"]
 file-private-lease-ignored-canary = ["azos_mm/file-private-lease-ignored-canary"]
 file-lease-child-unshared-canary = ["azos_mm/file-lease-child-unshared-canary"]
@@ -175,6 +262,8 @@ memobj-mapping-by-domain-canary = ["azos_mm/memobj-mapping-by-domain-canary"]
 memobj-holder-tid-fallback-canary = ["azos_mm/memobj-holder-tid-fallback-canary"]
 memobj-release-at-thread-exit-canary = ["azos_mm/memobj-release-at-thread-exit-canary"]
 memobj-sweep-every-domain-canary = ["azos_mm/memobj-sweep-every-domain-canary"]
+memobj-sweep-rights-ignored-canary = ["azos_mm/memobj-sweep-rights-ignored-canary"]
+memobj-sweep-max-write-kept-canary = ["azos_mm/memobj-sweep-max-write-kept-canary"]
 memobj-purge-held-canary = ["azos_mm/memobj-purge-held-canary"]
 memobj-purge-kernel-held-canary = ["azos_mm/memobj-purge-kernel-held-canary"]
 memobj-purge-locked-canary = ["azos_mm/memobj-purge-locked-canary"]
@@ -198,6 +287,8 @@ booking-wake-skipped-canary = ["azos_mm/booking-wake-skipped-canary"]
 clone-install-ignored-canary = ["azos_mm/clone-install-ignored-canary"]
 swap-exec-stale-canary = ["azos_mm/swap-exec-stale-canary"]
 swappable-volatile-canary = ["azos_mm/swappable-volatile-canary"]
+# Gate canary (syscall-tests mo_create_refusals): every reason a create or a MOVE is refused for reads as the allocator's (memobj.rs, refused).
+memobj-refusals-alike-canary = ["azos_mm/memobj-refusals-alike-canary"]
 swap-transit-ignored-canary = ["azos_mm/swap-transit-ignored-canary"]
 swap-put-back-lost-canary = ["azos_mm/swap-put-back-lost-canary"]
 swap-discharge-all-canary = ["azos_mm/swap-discharge-all-canary"]

@@ -1,106 +1,157 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// A socket fd is the caller's, not any fd below `MAX_SOCKETS`.
-// The socket table and the current-task shim are process statics, so every test takes the crate lock.
-use super::harness::serial;
+// Who may use a socket: whoever holds its capability, while the socket is open. The egress envelopes of its owner and of its user both hold.
+use super::harness::{serial, UserHandle};
+use azos_abi::cap::{ty, CapPerms};
+use azos_abi::error::Status;
+use azos_abi::net::SocketKind;
+use azos_arch_api::PagePerms;
+use azos_caps::cap::CapError;
+use azos_common::envelope::DestClass;
+use azos_net::socket::{self, SockAddr};
+use std::sync::Mutex;
 
-fn open_socket_owned_by(tid: u32) -> i32 {
-    let fd = azos_net::socket_create_owned(azos_abi::net::SocketKind::UDP4, tid);
-    assert!(fd >= 0, "socket_create_owned failed (table full?)");
+const OWNER: u32 = 6551;
+const HOLDER: u32 = 6552;
+const SCRATCH: usize = 0x0076_0000;
+const DATA: u64 = SCRATCH as u64;
+const ADDR: u64 = SCRATCH as u64 + 0x100;
+const ADDR_LEN: u64 = azos_abi::net::SOCKADDR_LEN as u64;
+const ME: [u8; 4] = [10, 0, 2, 15];
+const PEER: [u8; 4] = [10, 0, 2, 9];
+
+static SEEN: Mutex<Vec<(u8, u32)>> = Mutex::new(Vec::new());
+static ASKED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+static REFUSED: Mutex<u32> = Mutex::new(0);
+
+fn recorder(kind: u8, reason: u32) {
+    SEEN.lock().unwrap_or_else(|e| e.into_inner()).push((kind, reason));
+}
+
+fn gate(tid: u32, _class: DestClass, _dest: u32, _port: u16) -> bool {
+    ASKED.lock().unwrap().push(tid);
+    tid != *REFUSED.lock().unwrap()
+}
+
+struct Scene;
+
+impl Drop for Scene {
+    fn drop(&mut self) {
+        socket::clear_egress_gate_for_test();
+        socket::close_all_for_test();
+        azos_net::shim_arm_net_poll(false);
+    }
+}
+
+/// HOLDER in ring 3, with one readable and writable page and [`PEER`]'s address in it.
+fn scene() -> Scene {
+    socket::close_all_for_test();
+    azos_net::shim_fwd::arm(azos_net::shim_fwd::Fwd { ip: ME, mask: [255, 255, 255, 0], ..Default::default() });
+    azos_net::shim_arm_net_poll(true);
+    ipc_task_pool::shim_bind(HOLDER, 52);
+    azos_caps::cap_store::reset(HOLDER);
+    let pt = azos_mm::pmm::alloc_page().expect("arena exhausted").as_usize();
+    let page = azos_mm::pmm::alloc_page().expect("arena exhausted").as_usize();
+    azos_mm::vmm::map(pt, SCRATCH, page, PagePerms::USER_RW).expect("map");
+    azos_sched::set_current_user_pt(pt);
+    azos_sched::set_current_task_tid(HOLDER);
+    let to = azos_abi::net::SockAddr::v4(PEER, 9000).to_bytes();
+    azos_sched::UserSlice::<u8>::new(ADDR, to.len()).write_from(&to).expect("write");
+    SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    ASKED.lock().unwrap().clear();
+    *REFUSED.lock().unwrap() = 0;
+    super::__cap_deny_limiter_clear_for_tests();
+    super::set_cap_deny_typed_recorder(recorder);
+    Scene
+}
+
+fn made(owner: u32, kind: SocketKind) -> i32 {
+    let fd = azos_net::socket_create_owned(kind, owner);
+    assert!(fd >= 0, "socket table full");
     fd
 }
 
-/// Kernel callers (`user_pt == 0`) bypass entirely -- structurally, the real
-/// callers of `azos_net::socket_*` from kernel context
-/// (`kernel/src/main.rs`, `crates/core/shell`) never traverse this gate at all,
-/// but the handlers that DO call it must still let a kernel-context caller
-/// through. Bypass holds even for an fd that owns nothing and even one
-/// past `MAX_SOCKETS` -- the range check is skipped entirely, not merely
-/// satisfied.
-#[test]
-fn kernel_context_bypasses_the_gate_entirely() {
-    let _g = serial();
-    azos_sched::set_current_user_pt(0);
-    assert!(socket_access_ok(0));
-    assert!(socket_access_ok(azos_net::MAX_SOCKETS as u64 + 999));
+/// HOLDER's handle to socket `fd`.
+fn hold(fd: i32) -> u64 {
+    azos_caps::cap_store::grant::<azos_caps::cap::targets::Socket>(HOLDER, CapPerms::RW, fd as u32)
+        .expect("grant")
+        .raw()
+        .user_word(HOLDER)
 }
 
-/// The out-of-range check runs before narrowing `fd as i32` /
-/// `fd as u16` — a raw register value at or above `MAX_SOCKETS` must be
-/// denied for a user caller, not wrap into a bogus in-range index.
+/// **Canary** `socket-closed-unnamed-canary`: each op gives its own refusal.
 #[test]
-fn user_context_denies_an_out_of_range_fd() {
+fn closed_socket_is_stale_everywhere() {
     let _g = serial();
-    azos_sched::set_current_user_pt(0x1000);
-    azos_sched::set_current_task_tid(1);
-    assert!(!socket_access_ok(azos_net::MAX_SOCKETS as u64));
-    assert!(!socket_access_ok(u64::MAX));
+    let _s = scene();
+    let fd = made(HOLDER, SocketKind::TCP4);
+    let h = hold(fd);
+    azos_net::socket_close(fd);
+    let ops: [(&str, fn(u64) -> i64); 10] = [
+        ("bind", |h| super::sys_bind_typed(h, ADDR, ADDR_LEN)),
+        ("connect", |h| super::sys_connect_typed(h, ADDR, ADDR_LEN, u64::MAX)),
+        ("listen", super::sys_listen_typed),
+        ("accept", super::sys_accept_typed),
+        ("send", |h| super::sys_send_typed(h, DATA, 4)),
+        ("sendto", |h| super::sys_sendto_typed(h, DATA, 4, ADDR)),
+        ("recv", |h| super::sys_recv_typed(h, DATA, 4)),
+        ("recvfrom", |h| super::sys_recvfrom_typed(h, DATA, 4, ADDR)),
+        ("join", |h| super::sys_mcast_join_typed(h, 0xEF01_0203)),
+        ("leave", |h| super::sys_mcast_leave_typed(h, 0xEF01_0203)),
+    ];
+    for (op, call) in ops {
+        SEEN.lock().unwrap().clear();
+        assert_eq!(call(h), Status::CapStale.to_syscall_ret(), "{op}");
+        assert_eq!(*SEEN.lock().unwrap(), [(ty::SOCKET.denial_code(), CapError::Stale.code())], "{op} left no record");
+    }
+    assert_eq!(super::sys_close_typed(h), 0, "the handle itself is still released");
 }
 
-/// `current_task_tid() == 0` must never grant access, even to a socket
-/// somehow stamped with owner 0: a real TID is never 0 (0 is the
-/// "no current task" sentinel per the function's own doc), so treating it
-/// as a valid identity would make "no task" equivalent to "every socket
-/// nobody else has claimed."
+/// **Canary** `socket-guest-closes-canary`: the holder's close ends the owner's socket.
 #[test]
-fn tid_zero_is_never_granted_access() {
+fn holder_uses_but_never_closes() {
     let _g = serial();
-    let fd = open_socket_owned_by(7);
-    azos_sched::set_current_user_pt(0x1000);
+    let _s = scene();
+    let fd = made(OWNER, SocketKind::UDP4);
+    let h = hold(fd);
+    assert_eq!(super::sys_bind_typed(h, 0, ADDR_LEN), -1, "the call's own refusal, not the handle's");
+    assert_eq!(azos_net::socket_bind(fd, &SockAddr::v4([0; 4], 7830)), 0);
+    assert_eq!(super::sys_recv_typed(h, DATA, 4), Status::Again.to_syscall_ret(), "nothing queued: the socket was reached");
+    assert_eq!(super::sys_close_typed(h), 0);
+    assert_eq!(azos_net::socket_owner(fd), Some(OWNER), "the holder's close ended the owner's socket");
+    assert_eq!(super::sys_recv_typed(h, DATA, 4), Status::CapStale.to_syscall_ret(), "the handle is gone");
+}
+
+/// **Canary** `egress-guest-unasked-canary`: only OWNER is asked, and HOLDER sends past its own envelope.
+#[test]
+fn both_envelopes_hold() {
+    let _g = serial();
+    let _s = scene();
+    socket::set_egress_gate(gate);
+    let fd = made(OWNER, SocketKind::UDP4);
+    let h = hold(fd);
+    for (refused, who) in [(HOLDER, "the caller"), (OWNER, "the owner")] {
+        *REFUSED.lock().unwrap() = refused;
+        assert_eq!(super::sys_connect_typed(h, ADDR, ADDR_LEN, u64::MAX), Status::Denied.to_syscall_ret(), "{who}'s envelope was passed by");
+    }
+    assert_eq!(azos_net::socket_bind(fd, &SockAddr::v4([0; 4], 7831)), 0);
+    *REFUSED.lock().unwrap() = HOLDER;
+    assert_eq!(super::sys_sendto_typed(h, DATA, 4, ADDR), Status::Denied.to_syscall_ret(), "sendto");
+    *REFUSED.lock().unwrap() = 0;
+    ASKED.lock().unwrap().clear();
+    assert_eq!(super::sys_connect_typed(h, ADDR, ADDR_LEN, u64::MAX), 0);
+    assert_eq!(*ASKED.lock().unwrap(), [OWNER, HOLDER]);
+}
+
+/// A ring 3 caller with no task id is nobody: it owns nothing and uses nothing.
+#[test]
+fn nameless_task_uses_nothing() {
+    let _g = serial();
+    let _s = scene();
+    let fd = made(OWNER, SocketKind::UDP4) as u64;
+    assert!(super::socket_use(fd).is_some());
+    assert!(super::socket_use(fd + (1 << 32)).is_none(), "a number cut to 32 bits");
     azos_sched::set_current_task_tid(0);
-    assert!(!socket_access_ok(fd as u64));
-    azos_net::socket_close(fd);
-}
-
-/// The positive case: the task that created the socket may touch it.
-#[test]
-fn the_owning_task_may_access_its_own_socket() {
-    let _g = serial();
-    let fd = open_socket_owned_by(42);
-    azos_sched::set_current_user_pt(0x1000);
-    azos_sched::set_current_task_tid(42);
-    assert!(socket_access_ok(fd as u64));
-    azos_net::socket_close(fd);
-}
-
-/// The core vulnerability this gate closed: a DIFFERENT task must be
-/// denied, even though the fd is in range and genuinely owned by someone.
-/// Before this gate existed, this is exactly the fd-enumeration attack the
-/// module doc describes -- guessing 0..15 and landing on someone else's
-/// live connection.
-#[test]
-fn a_different_task_is_denied_access_to_someone_elses_socket() {
-    let _g = serial();
-    let fd = open_socket_owned_by(42);
-    azos_sched::set_current_user_pt(0x1000);
-    azos_sched::set_current_task_tid(43);
-    assert!(!socket_access_ok(fd as u64));
-    azos_net::socket_close(fd);
-}
-
-/// An in-range fd that nobody has claimed (`socket_owner` returns `None`)
-/// must be denied, not treated as fair game. `socket_owner` returning
-/// `None` for a free slot is exactly what makes denial the default for
-/// anything a user task did not create, per the function's own doc.
-#[test]
-fn an_unclaimed_in_range_fd_is_denied() {
-    let _g = serial();
-    // Never created -> free slot -> socket_owner(fd) == None.
-    azos_sched::set_current_user_pt(0x1000);
-    azos_sched::set_current_task_tid(1);
-    assert!(!socket_access_ok(0));
-}
-
-/// Closing a socket must revoke access for its former owner -- `socket_close`
-/// resets the slot to unowned, so a stale "I created this" belief must not
-/// survive the close.
-#[test]
-fn access_is_revoked_once_the_socket_is_closed() {
-    let _g = serial();
-    let fd = open_socket_owned_by(42);
-    azos_sched::set_current_user_pt(0x1000);
-    azos_sched::set_current_task_tid(42);
-    assert!(socket_access_ok(fd as u64));
-    azos_net::socket_close(fd);
-    assert!(!socket_access_ok(fd as u64), "a closed socket must not still grant its former owner access");
+    assert!(super::socket_use(fd).is_none());
+    assert_eq!(super::sys_connect_syscall(fd, ADDR, ADDR_LEN, u64::MAX), -1);
 }

@@ -14,11 +14,11 @@
 // for a null buffer or address: both handlers test that before touching the
 // network, and it is a different answer from any capability errno.
 
-use super::harness::serial;
+use super::harness::{serial, table_handle, UserHandle};
 use azos_abi::cap::{ty, CapType};
 use azos_abi::error::Status;
 use azos_caps::cap::targets::{Port, Socket};
-use azos_caps::cap::{Cap, CapError, CapHandle, CapPerms};
+use azos_caps::cap::{Cap, CapError, CapPerms};
 use std::sync::Mutex;
 
 // ── The typed flight-recorder hook ────────────────────────────────────────
@@ -60,14 +60,9 @@ impl Drop for Scene {
     }
 }
 
-/// Close every socket `tid` owns, straight on the table — the kernel's
-/// exit-time `socket_release_all` is not part of what `shims/net` exports.
+/// Close every socket `tid` owns, as its exit does.
 fn release_sockets_of(tid: u32) {
-    for fd in 0..azos_net::MAX_SOCKETS as i32 {
-        if azos_net::socket_owner(fd) == Some(tid) {
-            azos_net::socket_close(fd);
-        }
-    }
+    azos_net::socket::socket_release_all(tid);
 }
 
 fn ring3_caller(tid: u32) -> Scene {
@@ -93,19 +88,20 @@ fn udp_plain() -> i64 {
     super::sys_socket(azos_abi::net::SocketKind::UDP4.word())
 }
 
-fn socket_cap(raw: i64) -> Cap<Socket> {
-    Cap::from_raw(CapHandle::from_raw(raw as u32))
+fn socket_cap(tid: u32, raw: i64) -> Cap<Socket> {
+    Cap::from_raw(table_handle(tid, raw as u64))
 }
 
-/// The socket index a live `Cap<Socket>` names.
+/// The socket number a live `Cap<Socket>` names.
 fn socket_of(tid: u32, raw: i64) -> i32 {
-    azos_caps::cap_store::with_table(tid, |t| t.get(socket_cap(raw), CapPerms::NONE))
+    azos_caps::cap_store::with_table(tid, |t| t.get(socket_cap(tid, raw), CapPerms::NONE))
         .expect("tid does not resolve")
         .expect("not a live Cap<Socket>") as i32
 }
 
 fn owned_by(tid: u32) -> usize {
-    (0..azos_net::MAX_SOCKETS as i32)
+    (0..azos_net::MAX_SOCKETS)
+        .filter_map(azos_net::socket::socket_at_for_test)
         .filter(|&fd| azos_net::socket_owner(fd) == Some(tid))
         .count()
 }
@@ -122,7 +118,7 @@ fn a_create_mints_both_permissions_for_a_socket_the_caller_owns() {
 
     let raw = udp_typed();
     assert!(raw >= 0, "socket_typed returned {raw}");
-    let cap = socket_cap(raw);
+    let cap = socket_cap(TID, raw);
     let (r, w) = azos_caps::cap_store::with_table(TID, |t| {
         (t.get(cap, CapPerms::READ).is_ok(), t.get(cap, CapPerms::WRITE).is_ok())
     })
@@ -182,8 +178,8 @@ fn send_and_connect_need_write_and_recv_needs_read() {
     assert!(fd >= 0);
     let ro = azos_caps::cap_store::grant::<Socket>(TID, CapPerms::READ, fd as u32).unwrap();
     let wo = azos_caps::cap_store::grant::<Socket>(TID, CapPerms::WRITE, fd as u32).unwrap();
-    let ro = ro.raw().as_raw() as u64;
-    let wo = wo.raw().as_raw() as u64;
+    let ro = ro.raw().user_word(TID);
+    let wo = wo.raw().user_word(TID);
 
     assert_eq!(super::sys_send_typed(ro, 0, 4), err(Status::CapPerms));
     assert_eq!(super::sys_connect_typed(ro, 0, 24, u64::MAX), err(Status::CapPerms));
@@ -207,8 +203,8 @@ fn containment_refuses_send_and_connect_and_leaves_recv_and_close() {
     let raw = udp_typed();
     assert!(raw >= 0);
     azos_caps::cap::degraded_set(true);
-    assert_eq!(super::sys_send_typed(raw as u64, 0, 4), err(Status::Again));
-    assert_eq!(super::sys_connect_typed(raw as u64, 0, 24, u64::MAX), err(Status::Again));
+    assert_eq!(super::sys_send_typed(raw as u64, 0, 4), err(Status::Contained));
+    assert_eq!(super::sys_connect_typed(raw as u64, 0, 24, u64::MAX), err(Status::Contained));
     assert_eq!(super::sys_recv_typed(raw as u64, 0, 4), -1, "containment reached the receive, which is READ");
     assert!(seen().is_empty(), "containment recorded as a denial: {:?}", seen());
     assert_eq!(super::sys_close_typed(raw as u64), 0, "containment blocked the close");
@@ -277,10 +273,9 @@ fn a_forged_handle_is_stale_on_every_call_and_recorded() {
 }
 
 /// **OVSwrap review F2: a moved or stale `Cap<Socket>` closes only the
-/// holder's handle, never someone else's socket.** A `Cap<Socket>` holds a
-/// bare socket index, so a handle can name a socket its holder does not own
-/// (granted here directly, as a stale or foreign handle). B holds such a
-/// handle on A's socket:
+/// holder's handle, never someone else's socket.** A handle can name a socket
+/// its holder does not own (granted here directly, as a stale or foreign
+/// handle). B holds such a handle on A's socket:
 ///
 /// 1. while A is alive, B's `close_typed` releases B's handle (0) and A's
 ///    socket stays open and A's;
@@ -290,9 +285,8 @@ fn a_forged_handle_is_stale_on_every_call_and_recorded() {
 ///
 /// The second close of a released handle is stale, as for any handle.
 ///
-/// **Canary (by hand).** Drop the `socket_access_ok(fd)` test in
-/// `sys_close_typed`'s Socket arm (close unconditionally, as before): step 1
-/// fails on "B's close of a moved handle closed A's socket".
+/// **Canary** `socket-guest-closes-canary`: step 1 fails on "B's close of a
+/// moved handle closed A's socket".
 #[test]
 fn a_moved_or_stale_socket_handle_closes_only_the_holders_handle() {
     const A: u32 = 6511;
@@ -308,7 +302,7 @@ fn a_moved_or_stale_socket_handle_closes_only_the_holders_handle() {
         azos_caps::cap_store::grant::<Socket>(to, CapPerms::RW, fd as u32)
             .expect("cap table full")
             .raw()
-            .as_raw() as u64
+            .user_word(to)
     };
     bind(B, 53);
     bind(C, 54);
@@ -327,13 +321,16 @@ fn a_moved_or_stale_socket_handle_closes_only_the_holders_handle() {
     // 2. A exits; C's socket takes the index.
     let stale = gift(B, fd);
     release_sockets_of(A);
+    azos_net::socket::reuse_index_for_test(fd);
     azos_sched::set_current_task_tid(C);
     let raw_c = udp_typed();
     assert!(raw_c >= 0, "socket_typed returned {raw_c}");
-    assert_eq!(socket_of(C, raw_c), fd, "precondition: C's socket reuses A's index");
+    let fd_c = socket_of(C, raw_c);
+    let index = |fd: i32| azos_net::socket::SOCKET_ID.idx(fd as u32);
+    assert_eq!(index(fd_c), index(fd), "precondition: C's socket reuses A's index");
     azos_sched::set_current_task_tid(B);
     assert_eq!(super::sys_close_typed(stale), 0);
-    assert_eq!(azos_net::socket_owner(fd), Some(C), "a stale handle closed C's socket");
+    assert_eq!(azos_net::socket_owner(fd_c), Some(C), "a stale handle closed C's socket");
 
     release_sockets_of(C);
     azos_caps::cap_store::reset(B);
@@ -379,7 +376,7 @@ fn listen_takes_a_bound_tcp_port_and_write() {
     // A read-only handle on the same socket may not listen.
     let fd = socket_of(TID, raw);
     let ro = azos_caps::cap_store::grant::<Socket>(TID, CapPerms::READ, fd as u32).unwrap();
-    assert_eq!(super::sys_listen_typed(ro.raw().as_raw() as u64), err(Status::CapPerms));
+    assert_eq!(super::sys_listen_typed(ro.raw().user_word(TID)), err(Status::CapPerms));
     assert_eq!(super::sys_listen_typed(raw as u64), 0);
 
     let udp = udp_typed();
@@ -399,8 +396,8 @@ fn containment_refuses_listen_and_accept() {
     assert_eq!(bind_port(raw, 22024), 0);
     assert_eq!(super::sys_listen_typed(raw as u64), 0);
     azos_caps::cap::degraded_set(true);
-    assert_eq!(super::sys_listen_typed(raw as u64), err(Status::Again));
-    assert_eq!(super::sys_accept_typed(raw as u64), err(Status::Again));
+    assert_eq!(super::sys_listen_typed(raw as u64), err(Status::Contained));
+    assert_eq!(super::sys_accept_typed(raw as u64), err(Status::Contained));
     assert!(seen().is_empty(), "containment recorded as a denial: {:?}", seen());
 }
 
@@ -418,27 +415,32 @@ fn accept_with_nothing_waiting_is_eagain_and_needs_read() {
     assert_eq!(super::sys_accept_typed(raw as u64), err(Status::Again));
     let fd = socket_of(TID, raw);
     let wo = azos_caps::cap_store::grant::<Socket>(TID, CapPerms::WRITE, fd as u32).unwrap();
-    assert_eq!(super::sys_accept_typed(wo.raw().as_raw() as u64), err(Status::CapPerms));
+    assert_eq!(super::sys_accept_typed(wo.raw().user_word(TID)), err(Status::CapPerms));
     assert_eq!(super::sys_accept_typed(0), err(Status::CapStale));
     assert_eq!(owned_by(TID), 1, "an accept that found nothing made a socket");
 }
 
-/// A socket another task owns is refused whatever handle names it: the
-/// ownership stamp is the gate for the new calls as for the old.
+/// Listen and accept go by the capability, whoever owns the socket: the holder
+/// of a handle to another task's bound socket opens it, and takes no more than
+/// the handle's rights.
 #[test]
-fn listen_and_accept_are_refused_on_a_socket_the_caller_does_not_own() {
+fn listen_accept_by_capability() {
     const TID: u32 = 6513;
     let _g = serial();
     let _s = ring3_caller(TID);
 
     let other = azos_net::socket_create_owned(azos_abi::net::SocketKind::TCP4, TID + 1);
     assert!(other >= 0);
-    // A handle to it, as a moved capability would be.
-    let cap = azos_caps::cap_store::grant::<Socket>(TID, CapPerms::RW_DELEGATE, other as u32).unwrap();
-    let c = cap.raw().as_raw() as u64;
-    assert_eq!(super::sys_listen_typed(c), -1);
-    assert_eq!(super::sys_accept_typed(c), -1);
+    assert_eq!(azos_net::socket_bind(other, &azos_net::SockAddr::v4([0; 4], 22026)), 0);
+    let hold = |perms| azos_caps::cap_store::grant::<Socket>(TID, perms, other as u32).unwrap().raw().user_word(TID);
+    let (ro, wo) = (hold(CapPerms::READ), hold(CapPerms::WRITE));
+    assert_eq!(super::sys_listen_typed(ro), err(Status::CapPerms));
+    assert_eq!(super::sys_listen_typed(wo), 0);
+    assert_eq!(super::sys_accept_typed(wo), err(Status::CapPerms));
+    assert_eq!(super::sys_accept_typed(ro), err(Status::Again), "nobody has dialled");
+    assert_eq!(azos_net::socket_owner(other), Some(TID + 1), "using a socket took it");
     azos_net::socket_close(other);
+    assert_eq!(super::sys_accept_typed(ro), err(Status::CapStale), "a closed listener is not one with nobody waiting");
 }
 
 // ── Op masks ──────────────────────────────────────────────────────────────
@@ -521,7 +523,7 @@ impl Drop for Realtime {
 fn rt_socket_records(tid: u32) -> Vec<azos_decision::Record> {
     let mut v = Vec::new();
     azos_decision::for_each(|r| {
-        if r.rule == azos_decision::Rule::CapDenial as u8 && r.subject == tid && r.n[1] == crate::rt_socket::DENIAL_REALTIME_SOCKET_WAIT {
+        if r.rule == azos_decision::Rule::CapDenial as u8 && r.subject == tid && r.n[1] == azos_decision::numbers::DenialWhy::RealtimeSocketWait.code() {
             v.push(*r);
         }
     });

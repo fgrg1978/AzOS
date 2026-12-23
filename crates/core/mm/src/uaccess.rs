@@ -6,6 +6,7 @@
 use core::sync::atomic::{fence, AtomicU64, Ordering};
 
 use azos_arch::{ArchPlatform as _, PAGE_SIZE, ARCH};
+use azos_sync::lockdep::SECTION;
 
 use crate::vmm;
 
@@ -81,6 +82,18 @@ pub fn shim_set_hook(hook: Option<fn(usize)>) {
     *HOOK.lock() = hook;
 }
 
+/// Runs in the section, once the frame is known.
+#[cfg(not(target_os = "none"))]
+fn run_hook(pa: usize) {
+    let h = *HOOK.lock();
+    if let Some(h) = h {
+        h(pa);
+    }
+}
+#[cfg(target_os = "none")]
+#[inline(always)]
+fn run_hook(_: usize) {}
+
 /// Not `Send`: the word is this CPU's.
 pub struct Section {
     irq: usize,
@@ -93,6 +106,7 @@ pub struct Section {
 #[inline(always)]
 pub fn enter() -> Section {
     let irq = irq_off();
+    SECTION.hold();
     let word = &SEQ[slot(this_cpu())].0;
     let odd = word.load(Ordering::Relaxed) | 1;
     word.store(odd, Ordering::Relaxed);
@@ -106,15 +120,48 @@ impl Drop for Section {
     fn drop(&mut self) {
         // Every access of the section before the even store.
         self.word.store(self.odd.wrapping_add(1), Ordering::Release);
+        SECTION.leave();
         irq_restore(self.irq);
     }
 }
 
-/// After the leaf store and the shootdown, before the old frame is freed or reused.
+/// Run `f` in a section: a leaf table of a running space it reaches through the level-1 word is not freed until it ends. A walker that
+/// neither holds the space's lock nor finds its entry again under it walks here: a promotion trades the table for one leaf at any moment.
+/// Nothing in `f` may wait, fault, allocate, lock or shoot down.
+/// Mutant `walk-section-open`: `f` runs outside the section.
+#[inline(always)]
+pub(crate) fn walking<R>(f: impl FnOnce() -> R) -> R {
+    let _s = enter();
+    walk_hook();
+    f()
+}
+
+/// Host suites only: run at the start of each [`walking`] section.
+#[cfg(not(target_os = "none"))]
+static WALK_HOOK: azos_sync::SpinLock<Option<fn()>> = azos_sync::SpinLock::new(None);
+
+#[cfg(not(target_os = "none"))]
+pub fn shim_set_walk_hook(hook: Option<fn()>) {
+    *WALK_HOOK.lock() = hook;
+}
+
+#[cfg(not(target_os = "none"))]
+fn walk_hook() {
+    let h = *WALK_HOOK.lock();
+    if let Some(h) = h {
+        h();
+    }
+}
+#[cfg(target_os = "none")]
+#[inline(always)]
+fn walk_hook() {}
+
+/// After the leaf store and the shootdown, before the old frame, or the leaf table a promotion or a fork unhooked, is freed or reused.
 pub fn wait_readers() {
     if cfg!(feature = "uaccess-race-canary") {
         return;
     }
+    SECTION.wait();
     // The caller's leaf stores before the loads of the words.
     fence(Ordering::SeqCst);
     for s in &SEQ[..cpus()] {
@@ -150,13 +197,7 @@ fn with_frame<R>(pt: usize, va: usize, write: bool, f: impl FnOnce(usize) -> R) 
         {
             let _s = enter();
             if let Some(pa) = resident(pt, va, write) {
-                #[cfg(not(target_os = "none"))]
-                {
-                    let h = *HOOK.lock();
-                    if let Some(h) = h {
-                        h(pa);
-                    }
-                }
+                run_hook(pa);
                 // PAN/SUM do not gate the kernel map. The walk above is what makes the access safe.
                 let _ua = ARCH.user_access();
                 return Some(f(pa));
@@ -166,9 +207,16 @@ fn with_frame<R>(pt: usize, va: usize, write: bool, f: impl FnOnce(usize) -> R) 
     }
 }
 
+/// Bytes copied with interrupts off at most: a power of two, so a piece never leaves its page.
+pub const HOLD: usize = {
+    let asked = azos_limits::UACCESS_HOLD_BYTES;
+    1 << (if asked < PAGE_SIZE { asked } else { PAGE_SIZE }).ilog2()
+};
+
+/// What one section copies of the `left` bytes at `va`.
 #[inline(always)]
 fn chunk(va: usize, left: usize) -> usize {
-    (PAGE_SIZE - (va & (PAGE_SIZE - 1))).min(left)
+    (HOLD - (va & (HOLD - 1))).min(left)
 }
 
 /// # Safety
@@ -306,13 +354,7 @@ const SMALL: usize = 16;
 fn copy_small(pt: usize, user: usize, k: *mut u8, len: usize, to_user: bool) -> Option<()> {
     let _s = enter();
     let pa = resident(pt, user, to_user)?;
-    #[cfg(not(target_os = "none"))]
-    {
-        let h = *HOOK.lock();
-        if let Some(h) = h {
-            h(pa);
-        }
-    }
+    run_hook(pa);
     let _ua = ARCH.user_access();
     let u = crate::addr::phys_to_virt(pa) as *mut u8;
     // SAFETY: `pa` is a frame of `pt` resolved inside this section with the permission the direction needs, `len` bytes fit in its page, and `k` holds `len` bytes.
@@ -394,19 +436,42 @@ fn copy_in_pages(pt: usize, dst: *mut u8, va: usize, len: usize) -> bool {
     true
 }
 
-/// Never faults a page in. For a reader in interrupt context.
+/// Never faults a page in. For a reader in interrupt context, or one that holds a lock.
 pub fn copy_in_resident(pt: usize, dst: *mut u8, va: usize, len: usize) -> usize {
-    if small(va, len) {
-        return if copy_small(pt, va, dst, len, false).is_some() { len } else { 0 };
-    }
+    copy_resident(pt, va, dst, len, false)
+}
+
+/// [`copy_in_resident`] the other way: the bytes written before the first page that is not user-writable now. A
+/// copy-on-write page is not: breaking it is a fault.
+pub fn copy_out_resident(pt: usize, va: usize, src: *const u8, len: usize) -> usize {
+    copy_resident(pt, va, src as *mut u8, len, true)
+}
+
+/// A page of the caller that is the kernel's own end of the copy (it mapped the file it reads) also ends it.
+fn copy_resident(pt: usize, va: usize, k: *mut u8, len: usize, to_user: bool) -> usize {
     let mut done = 0;
     while done < len {
         let Some(at) = va.checked_add(done) else { break };
         let n = chunk(at, len - done);
         let _s = enter();
-        let Some(pa) = resident(pt, at, false) else { break };
-        // SAFETY: as `copy_in`.
-        unsafe { copy_bytes(dst.add(done), crate::addr::phys_to_virt(pa) as *const u8, n) };
+        let Some(pa) = resident(pt, at, to_user) else { break };
+        run_hook(pa);
+        let _ua = ARCH.user_access();
+        let (u, k) = (crate::addr::phys_to_virt(pa) as *mut u8, k.wrapping_add(done));
+        // The whole page, not this piece: a later piece would read what this one wrote.
+        let page = u as usize & !(PAGE_SIZE - 1);
+        if page < k as usize + n && (k as usize) < page + PAGE_SIZE {
+            break;
+        }
+        // SAFETY: `pa` is a frame of `pt` resolved inside this section with the permission the direction needs, `n` bytes stay
+        // inside its page, `k` holds `len` bytes, and the two do not overlap.
+        unsafe {
+            if to_user {
+                copy_bytes(u, k, n);
+            } else {
+                copy_bytes(k, u, n);
+            }
+        }
         done += n;
     }
     done
@@ -459,4 +524,21 @@ pub fn cas_u32(pt: usize, va: usize, old: u32, new: u32, fault: bool) -> Result<
         }
         None => Err(None),
     }
+}
+
+/// Copy into writable, resident pages of an address space nobody runs in yet. It takes no access section, so a
+/// published `user_pt` is a use after free: another CPU can unmap the frame under the copy.
+pub fn copy_to_unpublished(user_pt: usize, mut va: usize, mut src: &[u8]) -> Option<()> {
+    va.checked_add(src.len())?;
+    while !src.is_empty() {
+        let pa = vmm::translate_user_writable_nofault(user_pt, va)?;
+        let n = src.len().min(PAGE_SIZE - va % PAGE_SIZE);
+        // SAFETY: a writable user frame of the unpublished image, through the kernel's map of RAM; `n` stays in it.
+        unsafe {
+            core::ptr::copy_nonoverlapping(src.as_ptr(), crate::addr::phys_to_virt(pa) as *mut u8, n);
+        }
+        src = &src[n..];
+        va += n;
+    }
+    Some(())
 }

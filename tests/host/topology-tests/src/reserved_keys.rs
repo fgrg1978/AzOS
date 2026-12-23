@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The CAPS.TOML keys v1 reserves (`telemetry`, `tripwire`, `ttl`,
-//! `dtb_sha256`, `raise_effect`): a well formed one is refused as
+//! `raise_effect`): a well formed one is refused as
 //! `Reserved`, a malformed one by its own error, and the `false` default of
 //! the two flags says nothing. The effect rule only raises, and an lx row may
 //! hold the shared region of a USB class.
@@ -35,8 +35,10 @@ fn reserved_keys_are_refused() {
     assert_eq!(grant(&format!("{node}, label = \"secret\"")), Err(ParseError::Reserved));
     let hex = "ab".repeat(32);
     let top = format!("dtb_sha256 = \"{hex}\"\n[task.A.ELF]\n");
-    assert_eq!(caps(&top), Err(ParseError::Reserved));
-    assert_eq!(parse_binding(format!("format = 1\ndtb_sha256 = \"{hex}\"\n").as_bytes()), Err(ParseError::Reserved));
+    assert_eq!(caps(&top), Err(ParseError::UnknownField));
+    assert_eq!(parse_binding(format!("format = 1\ndtb_sha256 = \"{hex}\"\n").as_bytes()), Err(ParseError::UnknownField));
+    assert_eq!(caps("[storage]\nroot = \"gpt:x\"\n"), Err(ParseError::Reserved));
+    assert_eq!(caps("[device.x]\nirq.vectors = 8\n"), Err(ParseError::Reserved));
 }
 
 /// **Canary** `topo-effect-lower-canary`: a lowering passes.
@@ -82,4 +84,49 @@ fn lx_class_refused_when_off() {
     } else {
         assert_eq!(caps(row), Err(ParseError::ForeignDriversOff));
     }
+}
+
+#[test]
+fn an_unknown_key_is_refused() {
+    for body in ["[task.A.ELF]\nunknown = 1\n", "[device.x]\nunknown = 1\n"] {
+        assert_eq!(caps(body), Err(ParseError::UnknownField));
+    }
+    let mut topo = Box::new(azos_topology::Topology::empty());
+    assert_eq!(azos_topology::parse_sched(b"unknown = 1\n", &mut topo), Err(ParseError::UnknownField));
+    assert_eq!(azos_topology::parse_sched(b"[task.A.ELF]\nunknown = 1\n", &mut topo), Err(ParseError::UnknownSection));
+    assert_eq!(caps("[sched]\nunknown = 1\n"), Err(ParseError::UnknownSection));
+    assert_eq!(azos_topology::parse_sched(b"[energy]\nunknown = 1\n", &mut topo), Err(ParseError::UnknownField));
+    assert_eq!(azos_topology::parse_sched(b"[energy.domain.x]\nopps = [ { freq_khz = 1, capacity = 1, power_mw = 1, unknown = 1 } ]\n", &mut topo), Err(ParseError::UnknownField));
+    let later = azos_topology::parser::CAPS_FORMAT_MINOR + 1;
+    let opt = format!("format = \"1.{later}\"\nopt_unknown = 1\n");
+    assert_eq!(parse_binding(opt.as_bytes()).map(|b| b.minor), Ok(later));
+    let plain = format!("format = \"1.{later}\"\nunknown = 1\n");
+    assert_eq!(parse_binding(plain.as_bytes()), Err(ParseError::UnknownField));
+}
+
+#[test]
+fn hardened_refuses_dtb_firmware() {
+    use azos_topology::parser::{parse_binding_for_posture, DtbSource};
+    assert_eq!(parse_binding_for_posture(b"format = \"1.4\"\ndtb = firmware\n", true), Err(ParseError::DtbPosture));
+    let binding = parse_binding_for_posture(b"format = \"1.4\"\ndtb = image\n", true).unwrap();
+    assert_eq!(binding.dtb, Some(DtbSource::Image));
+    let mut emitted = String::new();
+    let topology = Box::new(azos_topology::Topology::empty());
+    azos_topology::emit::emit_caps(&topology, &binding, &mut emitted).unwrap();
+    assert_eq!(parse_binding_for_posture(emitted.as_bytes(), true).unwrap().dtb, Some(DtbSource::Image));
+}
+
+/// The reader the boot calls follows this build's option.
+#[test]
+fn firmware_dtb_follows_the_option() {
+    let r = azos_topology::parser::parse_binding(b"format = \"1.4\"\ndtb = firmware\n");
+    assert_eq!(r.is_ok(), azos_limits::TOPOLOGY_FIRMWARE_DTB);
+}
+
+#[test]
+fn general_accepts_dtb_firmware() {
+    use azos_topology::parser::{parse_binding_for_posture, DtbSource};
+    assert_eq!(parse_binding_for_posture(b"format = \"1.4\"\ndtb = firmware\n", false).unwrap().dtb, Some(DtbSource::Firmware));
+    assert_eq!(parse_binding_for_posture(b"dtb = firmware\ndtb = image\n", false), Err(ParseError::BadValue));
+    assert_eq!(parse_binding_for_posture(b"dtb = other\n", false), Err(ParseError::UnknownEnumValue));
 }

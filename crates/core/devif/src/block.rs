@@ -43,7 +43,8 @@ pub struct BlockRequest {
     pub deadline_ns: u64,
     /// Domain key (`azos_sched::domain::Key`), or [`OWNER_KERNEL`]. [`OWNER_NONE`] is refused. Only requests of one owner are merged.
     pub owner: u32,
-    pub mem: u32,
+    /// The MemObj's handle word, whole.
+    pub mem: u64,
     pub mem_off: u64,
 }
 
@@ -114,7 +115,7 @@ impl Wire for BlockRequest {
         let count = u32::get(r);
         let deadline_ns = u64::get(r);
         let owner = u32::get(r);
-        let mem = u32::get(r);
+        let mem = u64::get(r);
         BlockRequest { op, flags, sector, count, deadline_ns, owner, mem, mem_off: u64::get(r) }
     }
 }

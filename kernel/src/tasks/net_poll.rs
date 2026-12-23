@@ -60,6 +60,7 @@ pub(crate) fn net_poll_task(_: usize) {
     // that timer. It can still lose the CPU for longer than that.
     let mut rx_seen = azos_drv_net::net_queue::rx_irq_count();
     let mut announced = !azos_drv_net::net_queue::irq_driven();
+    let mut moderation = if irq_mode { rx_moderation() } else { None };
 
     loop {
         // Deadlines armed while this pass runs are seen below. They need no kick.
@@ -81,11 +82,18 @@ pub(crate) fn net_poll_task(_: usize) {
             azos_sched::task_yield();
             continue;
         }
+        let now = azos_time::now();
+        let wait = match moderation.as_mut().map(|m| m.pass(now)) {
+            // Frames may be waiting with no interrupt to come: look again.
+            Some(Moderated::Look) => continue,
+            Some(Moderated::Wait(us)) => Some(hz * u64::from(us) / 1_000_000),
+            Some(Moderated::Interrupt) | None => None,
+        };
         // Nearest TCP deadline, on the kernel timer. Capped by the poll period
         // on a polled NIC, or by the self-heal ceiling with RX interrupts or
         // no NIC. A 40 ms delayed ACK leaves at 40 ms, not on the next 100 ms tick.
-        let now = azos_time::now();
-        let ceiling = now + if !tick_on_demand { net_poll_interval } else { net_idle_ceiling_irq_mode };
+        // While the NIC waits for several frames before it interrupts, the first of them waits no longer than the moderation's bound.
+        let ceiling = now + wait.unwrap_or(if !tick_on_demand { net_poll_interval } else { net_idle_ceiling_irq_mode });
         let dl = match azos_net::tcp::next_deadline() {
             Some(d) => d.max(now + 1).min(ceiling),
             None => ceiling,
@@ -119,22 +127,73 @@ pub(crate) fn net_poll_task(_: usize) {
     }
 }
 
+/// The virtio NIC's receive moderation (`azos_irq::moderation`), fed once per pass.
+#[cfg(feature = "net")]
+struct RxModeration {
+    control: azos_irq::moderation::Moderator,
+    seen: u32,
+}
+
+/// What the poller does before its next pass.
+#[cfg(feature = "net")]
+enum Moderated {
+    Interrupt,
+    /// At most this many microseconds.
+    Wait(u32),
+    Look,
+}
+
+/// `None` where nothing is moderated: the option off, a NIC that counts no frames, or a signed topology with real-time rows.
+#[cfg(feature = "net")]
+fn rx_moderation() -> Option<RxModeration> {
+    let realtime = azos_topology::get().is_some_and(|t| azos_topology::boot_admission::rt_rows(t) != 0);
+    if !azos_limits::IRQ_MODERATION || realtime || !azos_drv_net::net_queue::moderate_rx(1) {
+        return None;
+    }
+    let seen = azos_drv_net::net_queue::virtio_queue_stats()?.rx_frames as u32;
+    kprintln!("[NET-POLL] receive interrupts moderated: a frame waits {} us at most", azos_irq::moderation::BOUND_US);
+    Some(RxModeration { control: azos_irq::moderation::Moderator::new(true), seen })
+}
+
+#[cfg(feature = "net")]
+impl RxModeration {
+    fn pass(&mut self, now: u64) -> Moderated {
+        let frames = azos_drv_net::net_queue::virtio_queue_stats().map_or(self.seen, |s| s.rx_frames as u32);
+        let taken = frames.wrapping_sub(self.seen);
+        self.seen = frames;
+        let now_us = azos_abi::time::ticks_to_ns(now, azos_time::freq()) / 1000;
+        if let Some(p) = self.control.record(taken, now_us) {
+            azos_drv_net::net_queue::moderate_rx(p.events);
+            if p.events == 1 {
+                return Moderated::Look;
+            }
+        }
+        match self.control.profile().usecs {
+            0 => Moderated::Interrupt,
+            us => Moderated::Wait(us),
+        }
+    }
+}
+
 /// Create the net-poll task once a NIC is bound. Boot does it after `net_init`
 /// finds one. The USB network function does it later (`boot::usb`). No NIC
 /// means no task: nothing arrives, and a waiter is woken by whoever delivers
 /// the event (`install_net_hooks`). CPU comes from `TASK_NET_POLL_PLACE`.
+/// `false`: there is a NIC, and no room for the task.
 #[cfg(feature = "net")]
-pub(crate) fn start_net_poll() {
+pub(crate) fn start_net_poll() -> bool {
     static STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-    if !azos_drv_net::net_queue::is_ready() || STARTED.swap(true, Ordering::AcqRel) {
-        return;
+    if !azos_drv_net::net_queue::is_ready() || STARTED.load(Ordering::Acquire) {
+        return true;
     }
     let cpu = azos_sched::place::pin(azos_sched::place::NET_POLL);
-    azos_sched::task_create_affinity("net-poll", net_poll_task, 0,
-        azos_sched::NET_POLL_PRIORITY, cpu);
+    if !crate::boot::start_once(&STARTED, "net-poll", net_poll_task, azos_sched::NET_POLL_PRIORITY, cpu) {
+        return false;
+    }
     // Print the bound the tick grants. The line is not a measured rate.
     kprintln!("[SCHED] Created net-poll task (IO-wait, <= sched_hz={} Hz) [hart {}]",
               azos_time::sched_hz_get(), cpu);
+    true
 }
 
 /// Tid of `net_poll_task`, stored by the task. 0 means it is not running.
@@ -166,6 +225,8 @@ pub(crate) fn net_msi_wake() -> bool {
 pub(crate) fn install_net_hooks() {
     azos_net::wait::enable();
     azos_net::tcp::set_timer_kick(net_timer_kick);
+    // A send that finds a transmit ring past its budget leaves the reset to this task's `reap_tx`.
+    azos_drv_net::net_queue::set_tx_kick(net_timer_kick);
     // A ring-3 NIC queue (`QUEUE_NICQ_ATTACH`) delivers into the program's ring.
     // The queue the link peer's route leaves by stays with the kernel.
     azos_net::nic_queue::set_hooks(azos_syscall::nicq::rx_sink, azos_syscall::nicq::rx_end, link_peer);
@@ -210,7 +271,7 @@ fn link_peer() -> Option<[u8; 4]> {
 }
 
 /// `tcp::set_timer_kick`: a TCP deadline earlier than this wake was armed
-/// somewhere else. Same wake as [`net_msi_wake`]. Stamped when the task is
+/// somewhere else; `net_queue::set_tx_kick`: a NIC reset is due. Same wake as [`net_msi_wake`]. Stamped when the task is
 /// not asleep, so a kick between `poll_sleep_until` and `task_block` is not
 /// lost. Counted on its own.
 #[cfg(feature = "net")]

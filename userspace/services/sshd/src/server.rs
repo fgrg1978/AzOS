@@ -877,8 +877,6 @@ impl<'c> Server<'c> {
             }
             // Signals have nothing to act on here. Not a refusal, and no answer unless one was asked for.
             b"signal" | b"eow@openssh.com" => {}
-            // Client environment variables are not handed to the command.
-            b"env" => ok = false,
             _ => {
                 ok = false;
                 env.decision(Decision {

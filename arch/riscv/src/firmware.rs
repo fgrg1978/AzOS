@@ -196,8 +196,8 @@ pub fn remote_sfence_vma_asid(
         [hart_mask, hart_mask_base, start_addr, size, asid, 0]).error
 }
 
-/// One SBI call per hardware-id group. First error, or 0.
-pub fn remote_sfence_vma_cpus(cpus: usize, start_addr: usize, size: usize) -> isize {
+/// One SBI call per hardware-id window. First error, or 0.
+pub fn remote_sfence_vma_cpus(cpus: &azos_percpu::CpuMask, start_addr: usize, size: usize) -> isize {
     let mut rc = 0;
     azos_percpu::for_each_hw_group(cpus, |mask, base| {
         let e = remote_sfence_vma(mask, base, start_addr, size);
@@ -209,7 +209,7 @@ pub fn remote_sfence_vma_cpus(cpus: usize, start_addr: usize, size: usize) -> is
 }
 
 
-pub fn remote_sfence_vma_asid_cpus(cpus: usize, start_addr: usize, size: usize, asid: usize) -> isize {
+pub fn remote_sfence_vma_asid_cpus(cpus: &azos_percpu::CpuMask, start_addr: usize, size: usize, asid: usize) -> isize {
     let mut rc = 0;
     azos_percpu::for_each_hw_group(cpus, |mask, base| {
         let e = remote_sfence_vma_asid(mask, base, start_addr, size, asid);
@@ -636,6 +636,7 @@ pub fn system_reset(reset_type: usize, reset_reason: usize) -> isize {
 #[cfg(target_arch = "riscv64")]
 pub fn shutdown() -> ! {
     system_reset(SRST_TYPE_SHUTDOWN, 0);
+    azos_arch_api::power_refused::power_off_refused();
     loop { crate::cpu::wfi(); }
 }
 

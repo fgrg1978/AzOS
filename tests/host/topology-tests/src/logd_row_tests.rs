@@ -27,7 +27,7 @@ fn the_sink_row_reads_the_ring_and_writes_its_tree() {
         let rwm = CapPerms::READ.union(CapPerms::WRITE).union(CapPerms::MAP);
         assert_eq!((caps[1].kind, caps[1].perms, caps[1].transfer, caps[1].target.as_bytes()), (CapKind::MemObj, rwm, false, &b"klog.ack"[..]));
     }
-    assert_eq!((caps[1 + page].kind, caps[1 + page].perms, caps[1 + page].target.as_bytes()), (CapKind::Node, CapPerms::RW, &b"/fat"[..]));
+    assert_eq!((caps[1 + page].kind, caps[1 + page].perms, caps[1 + page].target.as_bytes()), (CapKind::Node, CapPerms::RW, &b"/fat/LOG"[..]));
     assert!(caps.iter().all(|c| c.kind != CapKind::Endpoint), "it serves and calls nothing");
     assert_eq!(row.start, azos_limits::KLOG, "it starts exactly with the log");
     assert_eq!(row.restart, azos_topology::RestartPolicy::OnFailure);

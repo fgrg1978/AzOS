@@ -3,7 +3,7 @@
 
 // The classes `azos_caps::cap_store` charges are bytes, numbered as the ledger's.
 const _: () = {
-    use azos_caps::cap_store::{KMEM_BOUNCE, KMEM_CAP_TABLE, KMEM_EP_QUEUE, KMEM_IO_RING, KMEM_MEMOBJ_META, KMEM_PORT};
+    use azos_caps::cap_store::{KMEM_BOUNCE, KMEM_CAP_TABLE, KMEM_EP_QUEUE, KMEM_IO_RING, KMEM_IRQ_BINDING, KMEM_MEMOBJ_META, KMEM_PORT};
     use azos_sched::domain::KmemClass;
     assert!(KMEM_CAP_TABLE == KmemClass::CapTable as u8);
     assert!(KMEM_EP_QUEUE == KmemClass::EpQueue as u8);
@@ -11,6 +11,7 @@ const _: () = {
     assert!(KMEM_IO_RING == KmemClass::IoRing as u8);
     assert!(KMEM_PORT == KmemClass::Port as u8);
     assert!(KMEM_BOUNCE == KmemClass::Bounce as u8);
+    assert!(KMEM_IRQ_BINDING == KmemClass::IrqBinding as u8);
 };
 
 fn cap_event(e: azos_caps::cap_store::CapEvent) {
@@ -35,6 +36,15 @@ fn kmem_discharge(key: u32, class: u8, bytes: u64) {
     }
 }
 
+fn path_stop() -> bool {
+    azos_sched::scheduler::current_stop_request().is_some()
+}
+
+#[cfg(feature = "page-owner")]
+fn page_owner_domain() -> u32 {
+    azos_sched::scheduler::current_domain().unwrap_or(azos_sched::domain::NONE)
+}
+
 fn cap_clock_ns() -> u64 {
     azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::TIMER_FREQ)
 }
@@ -45,7 +55,13 @@ pub(super) fn install_cap_hooks() {
     azos_caps::cap_store::set_cap_event_hook(cap_event);
     azos_caps::cap_store::set_kmem_hooks(kmem_charge, kmem_discharge);
     azos_caps::cap_store::set_kmem_atomic_hook(kmem_charge_atomic);
+    azos_mm::path_reserve::set_hooks(
+        azos_sched::domain::kmem_charge, azos_sched::domain::kmem_try_charge, azos_sched::domain::kmem_discharge, path_stop,
+    );
+    #[cfg(feature = "page-owner")]
+    azos_mm::page_owner::set_owner_hook(page_owner_domain);
     azos_caps::cap::set_clock(cap_clock_ns);
     const _: () = assert!(azos_actuation::logger::NO_RECEIPT_AGE == azos_caps::cap::NO_RECEIPT);
     azos_caps::cap::set_receipt_probe(azos_actuation::logger::receipt_ages);
+    azos_caps::cap::set_window_probe(azos_sched::rt::window_open);
 }

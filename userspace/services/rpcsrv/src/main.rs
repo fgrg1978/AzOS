@@ -9,22 +9,36 @@
 #[cfg(target_os = "azos")]
 const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
+use azos_abi::invoke::ENDPOINT_DERIVE_CAVEATS_MAX;
 use azos_decisions::{DecisionsIdl, DECISIONS_ID};
 use azos_inspect_lib::{str_in, u64_in, Inspector, Source};
 use azos_libsys as sys;
 use azos_rpc::keys::{dh_words, NodeDh, Oracle, StaticDh};
 use azos_rpc::stream::ipv4;
-use azos_rpc::wire::{Asm, Caveat, CAVEATS_MAX, FRAME_MAX};
+use azos_rpc::wire::{Asm, Caveat, FRAME_MAX};
 use azos_rpc::{Config, Host, Link, MsgDesc, NodeId, Policy, Rpc, Service, Started};
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 /// Interfaces this server carries.
 static CATALOG: [Service; 1] = [Service { name: b"decisions", id: DECISIONS_ID, ops: &DecisionsIdl::OPS }];
 
+/// The word of `endpoint.rpc-<service>`, the proxy of `service`; 0 when the row does not serve it.
+fn proxy_endpoint(service: &[u8]) -> u64 {
+    const PREFIX: &[u8] = b"rpc-";
+    let mut name = [0u8; PREFIX.len() + azos_rpc::policy::NAME_MAX];
+    let n = PREFIX.len() + service.len();
+    if n > name.len() {
+        return 0;
+    }
+    name[..PREFIX.len()].copy_from_slice(PREFIX);
+    name[PREFIX.len()..n].copy_from_slice(service);
+    sys::served_endpoint(&name[..n]).unwrap_or(0)
+}
+
 /// `LinkKey::node_dh` on the endpoint `.0`: the node key stays in the kernel.
 #[derive(Clone)]
-struct KernelDh(u32);
+struct KernelDh(azos_abi::cap::HandleWord);
 
 impl Oracle for KernelDh {
     fn dh(&self, peer: &[u8; 32]) -> Result<[u8; 32], u32> {
@@ -35,7 +49,7 @@ impl Oracle for KernelDh {
 
 /// Kernel resources used by the engine.
 struct Kernel {
-    entropy_ep: u32,
+    entropy_ep: azos_abi::cap::HandleWord,
     node: Option<NodeDh<KernelDh>>,
 }
 
@@ -65,65 +79,53 @@ impl Host for Kernel {
         put(line);
     }
 
-    fn endpoint(&mut self, index: u32) -> Option<u32> {
-        let h = sys::cap_lookup(sys::ty::ENDPOINT.raw(), index);
-        (h > 0).then_some(h as u32)
+    fn endpoint(&mut self, index: u32) -> Option<azos_abi::cap::HandleWord> {
+        sys::caps::find::<sys::targets::Endpoint>(index).ok().map(|h| h.raw())
     }
 
-    fn derive(&mut self, ep: u32, rights: u16, badge: u32, expiry_ns: u64, caveats: &[Caveat]) -> Result<u32, i64> {
-        if caveats.len() > CAVEATS_MAX {
+    fn derive(&mut self, ep: azos_abi::cap::HandleWord, rights: u16, badge: u32, expiry_ns: u64, caveats: &[Caveat]) -> Result<azos_abi::cap::HandleWord, i64> {
+        if caveats.len() > ENDPOINT_DERIVE_CAVEATS_MAX {
             return Err(sys::E_INVAL as i64);
         }
-        let mut list = [(0u8, 0u64); CAVEATS_MAX];
+        let mut list = [(0u8, 0u64); ENDPOINT_DERIVE_CAVEATS_MAX];
         for (slot, c) in list.iter_mut().zip(caveats) {
             *slot = (c.kind, c.arg);
         }
-        let h = sys::endpoint_derive(ep, rights as u8, badge, expiry_ns, &list[..caveats.len()]);
-        if h > 0 { Ok(h as u32) } else { Err(h as i64) }
+        let rights = azos_abi::cap::CapPerms::from_bits_truncate(rights as u8);
+        sys::caps::derive_with(ep, rights, badge, expiry_ns, &list[..caveats.len()]).map(sys::Cap::into_raw).map_err(|e| e.word() as i64)
     }
 
-    fn close(&mut self, h: u32) {
-        let _ = sys::close_typed(h);
+    fn close(&mut self, h: azos_abi::cap::HandleWord) {
+        let _ = sys::caps::close(h);
     }
 
-    fn call(&mut self, ep: u32, msg: &mut MsgDesc) -> i64 {
+    fn call(&mut self, ep: azos_abi::cap::HandleWord, msg: &mut MsgDesc) -> i64 {
+        if !azos_limits::IPC_LABELS { msg.label = 0; }
+        // The caller is on the peer node; what the service returns is copied over and closed (`encode_reply`).
+        msg.reply_caps = azos_limits::IPC_MSG_MAX_CAPS as u8;
         sys::ipc::call_word(ep, msg).map_or_else(|e| e.word() as i64, |()| 0)
     }
 
-    fn mo_size(&mut self, h: u32) -> Option<usize> {
-        let mut info = [0u8; sys::SHM_INFO_BYTES];
-        if sys::shm_acquire_typed(h, &mut info) < 0 {
-            return None;
-        }
-        Some(u32::from_le_bytes([info[0], info[1], info[2], info[3]]) as usize * sys::PAGE_SIZE)
+    fn mo_size(&mut self, h: azos_abi::cap::HandleWord) -> Option<usize> {
+        sys::mem::acquire(h).ok().map(|region| region.pages * sys::PAGE_SIZE)
     }
 
-    fn mo_read(&mut self, h: u32, out: &mut [u8]) -> Option<usize> {
-        let va = sys::shm_map_typed(h);
-        if va <= 0 {
-            return None;
-        }
-        // SAFETY: the kernel just mapped the whole region at `va`, and the
-        // engine asks for no more than the size `mo_size` reported.
-        unsafe { core::ptr::copy_nonoverlapping(va as *const u8, out.as_mut_ptr(), out.len()) };
-        Some(out.len())
+    fn mo_read(&mut self, h: azos_abi::cap::HandleWord, out: &mut [u8]) -> Option<usize> {
+        // The caller of the node can take the object back during the copy: zeros travel, and this server lives.
+        let loan = sys::CapRef::from_raw(h).and_then(|c| sys::mem::borrow(c).ok())?;
+        let n = out.len().min(loan.bytes());
+        // SAFETY: the whole region is mapped until `loan` drops, and `n` is within it.
+        unsafe { core::ptr::copy_nonoverlapping(loan.base() as *const u8, out.as_mut_ptr(), n) };
+        Some(n)
     }
 
-    fn mo_create(&mut self, data: &[u8]) -> Result<u32, i64> {
+    fn mo_create(&mut self, data: &[u8]) -> Result<azos_abi::cap::HandleWord, i64> {
         let pages = data.len().div_ceil(sys::PAGE_SIZE).max(1);
-        let h = sys::shm_create_typed(pages as u64, sys::SHM_RW);
-        if h <= 0 {
-            return Err(h as i64);
-        }
-        let va = sys::shm_map_typed(h as u32);
-        if va <= 0 {
-            let _ = sys::close_typed(h as u32);
-            return Err(va as i64);
-        }
+        let (h, va) = sys::mem::create_mapped(pages as u64, sys::SHM_RW).map_err(|e| e.word() as i64)?;
         // SAFETY: a fresh region of `pages` pages, mapped read-write at `va`;
         // `data` fits in it. The rest of it is zero from the kernel.
-        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), va as *mut u8, data.len()) };
-        Ok(h as u32)
+        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), va.as_ptr(), data.len()) };
+        Ok(h.into_raw())
     }
 
     fn static_dh(&mut self) -> Option<NodeDh<KernelDh>> {
@@ -137,14 +139,14 @@ impl Host for Kernel {
 
 /// The datagram socket and the one peer it talks to.
 struct Udp {
-    sock: AtomicU32,
+    sock: core::sync::atomic::AtomicUsize,
     peer_node: NodeId,
     peer: sys::SockAddr,
 }
 
 impl Link for Udp {
     fn send(&mut self, peer: NodeId, frame: &[u8]) -> bool {
-        peer == self.peer_node && sys::sendto_typed(self.sock.load(Ordering::Relaxed), frame, Some(&self.peer)) >= 0
+        peer == self.peer_node && sys::net::send_to(self.sock.load(Ordering::Relaxed), frame, &self.peer).is_ok()
     }
 }
 
@@ -182,7 +184,7 @@ static SHARED: Shared = Shared {
     locked: AtomicBool::new(false),
     rpc: UnsafeCell::new(Rpc::empty(
         Kernel { entropy_ep: 0, node: None },
-        Udp { sock: AtomicU32::new(0), peer_node: 0, peer: sys::SockAddr { family: 0, pad: 0, port: [0; 2], scope_id: [0; 4], addr: [0; 16] } },
+        Udp { sock: core::sync::atomic::AtomicUsize::new(0), peer_node: 0, peer: sys::SockAddr { family: 0, pad: 0, port: [0; 2], scope_id: [0; 4], addr: [0; 16] } },
     )),
 };
 
@@ -250,7 +252,7 @@ fn read_policy() -> Policy {
                 let Ok(Some(dir)) = r.lookup_in(eps, ep.as_str()) else { return };
                 let Ok(Some(index)) = u64_in(r, dir, "index") else { return };
                 let Ok(index) = u32::try_from(index) else { return };
-                if sys::cap_lookup(sys::ty::ENDPOINT.raw(), index) > 0 {
+                if sys::caps::find::<sys::targets::Endpoint>(index).is_ok() {
                     p.add_export(ep.as_bytes(), index, class.as_bytes());
                 }
             })?;
@@ -267,19 +269,19 @@ extern "C" fn link_thread(_a0: u64, _stack: u64, _arg: u64) -> ! {
     let mut last = sys::vdso_now_ns();
     loop {
         let mut from = sys::SockAddr::v4([0; 4], 0);
-        let n = sys::recvfrom_typed(sock, &mut buf, Some(&mut from));
+        let got = sys::net::recv_from(sock, &mut buf, Some(&mut from));
         // Keep housekeeping live under sustained traffic.
         let now = sys::vdso_now_ns();
         if now.saturating_sub(last) >= tick_ns {
             last = now;
             with(|r| r.tick());
         }
-        if n > 0 {
+        if let Ok(n @ 1..) = got {
             // Anything from another source is not the peer's, whatever node id it states.
             if (from.ipv4(), from.port()) == (peer.ipv4(), peer.port()) {
                 // SAFETY: only this thread uses `ASM`.
                 let asm = unsafe { &mut *ASM.0.get() };
-                with(|r| r.on_frame(asm, &from.to_bytes(), &buf[..n as usize]));
+                with(|r| r.on_frame(asm, &from.to_bytes(), &buf[..n]));
             }
             continue;
         }
@@ -319,15 +321,14 @@ pub extern "C" fn _start(_a0: usize, a1: usize) -> ! {
         put(b"[rpcsrv] the topology pins no Noise key for the peer node: no session can be authenticated, refusing to run\n");
         sys::exit(2);
     }
-    let sock = sys::socket_typed(sys::SocketKind::UDP4, None);
-    if sock < 0 {
-        put(b"[rpcsrv] no socket\n");
+    if sys::net::authority().is_none() {
+        put(b"[rpcsrv] this row grants no network\n");
         sys::exit(2);
-    }
+    };
     let local = loop {
-        let ip = sys::net_getip();
+        let ip = sys::net::address().unwrap_or(0);
         if ip != 0 {
-            break (ip as u32).to_be_bytes();
+            break ip.to_be_bytes();
         }
         sys::sleep(100);
     };
@@ -340,10 +341,11 @@ pub extern "C" fn _start(_a0: usize, a1: usize) -> ! {
         };
         (peer_ip, azos_limits::RPC_UDP_PORT as u16)
     };
-    if sys::bind_typed(sock as u32, &sys::SockAddr::v4(local, azos_limits::RPC_UDP_PORT as u16)) != 0 {
+    let Ok(sock) = sys::net::datagram(&sys::SockAddr::v4(local, azos_limits::RPC_UDP_PORT as u16)) else {
         put(b"[rpcsrv] cannot bind the link port\n");
         sys::exit(2);
-    }
+    };
+    let sock = sock.into_raw();
     with(|r| {
         r.set_catalog(&CATALOG);
         r.configure(config(epoch));
@@ -352,7 +354,7 @@ pub extern "C" fn _start(_a0: usize, a1: usize) -> ! {
         r.host.node = Some(node);
         r.link.peer_node = azos_limits::RPC_PEER_NODE as NodeId;
         r.set_policy(policy);
-        r.link.sock.store(sock as u32, Ordering::Relaxed);
+        r.link.sock.store(sock as azos_abi::cap::HandleWord, Ordering::Relaxed);
         r.link.peer = sys::SockAddr::v4(link_ip, link_port);
     });
     let top = LINK_STACK.0.get() as usize + 16 * 1024;
@@ -360,14 +362,15 @@ pub extern "C" fn _start(_a0: usize, a1: usize) -> ! {
         put(b"[rpcsrv] cannot start the link thread\n");
         sys::exit(2);
     }
+    let proxies: [u64; CATALOG.len()] = core::array::from_fn(|i| proxy_endpoint(CATALOG[i].name));
     loop {
         let mut req = MsgDesc::default();
-        let Ok(Some(call)) = sys::ipc::accept_msg(&mut req) else {
+        let Ok(Some(call)) = sys::ipc::accept_msg_taking(&mut req, azos_limits::IPC_MSG_MAX_CAPS as u8) else {
             sys::yield_now();
             continue;
         };
         let subject = if req.flags & azos_abi::ipc_msg::MSG_BADGED != 0 { req.badge as u32 } else { 0 };
-        let rep = match with(|r| r.begin(&req, subject)) {
+        let mut rep = match with(|r| r.begin_through(&req, subject, &proxies)) {
             Started::Done(d) => d,
             Started::Pending(mut call) => loop {
                 if let Some(d) = with(|r| r.poll(&mut call)) {
@@ -376,7 +379,13 @@ pub extern "C" fn _start(_a0: usize, a1: usize) -> ! {
                 sys::sleep(1);
             },
         };
-        let _ = sys::ipc::reply_msg(call, &rep);
+        if !azos_limits::IPC_LABELS { rep.label = 0; }
+        if sys::ipc::reply_msg(call, &mut rep).is_err() && rep.n_caps != 0 {
+            // The peer's answer brought more capabilities than the local caller takes: the call ends as a refusal.
+            let mut no = MsgDesc { version: azos_abi::ipc_msg::MSG_VERSION, n_words: 1, ..MsgDesc::default() };
+            no.words[0] = azos_idl::IdlError::Refused.status();
+            let _ = sys::ipc::reply_msg(call, &mut no);
+        }
     }
 }
 

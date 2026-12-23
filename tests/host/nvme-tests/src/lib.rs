@@ -503,3 +503,64 @@ fn no_doorbell_is_rung_while_the_controller_is_being_reset() {
     assert!(!may_ring(true, true));
     assert!(!may_ring(false, false));
 }
+
+const ADMIN_LISTED: [&str; 6] = ["identify", "set_number_of_queues", "create_io_cq", "create_io_sq", "delete_io_sq", "delete_io_cq"];
+
+/// **Discriminates.** NVMe 1.4 admin opcodes 0x10 (Firmware Commit), 0x11 (Firmware Image Download) and the vendor range from 0xC0 are not the opcode of any admin constructor or constant.
+#[test]
+fn admin_set_has_no_firmware() {
+    let admin = [
+        identify(1, 0, CNS_CONTROLLER, 0).opcode(),
+        set_number_of_queues(1, 1, 1).opcode(),
+        create_io_cq(1, 1, 8, 0, 1, true).opcode(),
+        create_io_sq(1, 1, 8, 0, 1).opcode(),
+        delete_io_sq(1, 1).opcode(),
+        delete_io_cq(1, 1).opcode(),
+    ];
+    assert_eq!(admin, [0x06, 0x09, 0x05, 0x01, 0x00, 0x04]);
+    let consts = [OP_ADMIN_DELETE_SQ, OP_ADMIN_CREATE_SQ, OP_ADMIN_DELETE_CQ, OP_ADMIN_CREATE_CQ, OP_ADMIN_IDENTIFY, OP_ADMIN_SET_FEATURES];
+    for op in admin.into_iter().chain(consts) {
+        assert!(op != 0x10 && op != 0x11 && op < 0xC0, "admin opcode {op:#x}");
+    }
+    let src = include_str!("../../../../crates/drivers/nvme/src/lib.rs");
+    let ops: Vec<&str> = src.lines().filter_map(|l| l.trim().strip_prefix("pub const OP_ADMIN_")).collect();
+    assert_eq!(ops.len(), consts.len(), "an admin opcode the test does not list: {ops:?}");
+}
+
+/// **Discriminates.** The driver's admin queue takes only the listed constructors, is private, and no raw submission entry is built outside the nvme crate.
+#[test]
+fn bring_up_uses_listed_admin() {
+    let nvme = include_str!("../../../../crates/drivers/block/src/nvme.rs");
+    let mut calls = 0;
+    for part in nvme.split(".admin(|cid| proto::").skip(1) {
+        let name = part.split('(').next().unwrap();
+        assert!(ADMIN_LISTED.contains(&name), "admin command {name}");
+        calls += 1;
+    }
+    assert!(calls >= 4, "the scan found {calls} admin calls");
+    assert_eq!(nvme.matches("fn admin(").count(), 1);
+    assert!(!nvme.contains("pub fn admin(") && !nvme.contains("pub(crate) fn admin("));
+    for file in [nvme, include_str!("../../../../crates/drivers/block/src/nvme_boot.rs"), include_str!("../../../../crates/drivers/block/src/nvme_route.rs")] {
+        assert!(!file.contains("proto::Sqe(") && !file.contains("Sqe([") && !file.contains("proto::Sqe::"), "a raw submission entry");
+    }
+}
+
+/// **Discriminates.** A driver that leases an MSI route is disarmed before the route goes back, so a controller or device that failed late in
+/// its bring-up does not match the interrupts of the next holder of its vectors. The Intel NICs are not listed: their claim needs the line
+/// unmasked, and the failure path masks it.
+///
+/// Mutation: remove one `.disarmed_by(` call.
+#[test]
+fn leased_drivers_disarm_on_release() {
+    let sources = [
+        ("nvme", include_str!("../../../../crates/drivers/block/src/nvme.rs")),
+        ("ahci", include_str!("../../../../crates/drivers/block/src/ahci_boot.rs")),
+        ("virtio-snd", include_str!("../../../../crates/drivers/virtio/src/virtio/snd.rs")),
+        ("virtio-net", include_str!("../../../../crates/drivers/virtio/src/virtio/net.rs")),
+    ];
+    for (name, src) in sources {
+        let leases = src.matches("Lease::new(").count();
+        assert!(leases >= 1, "{name}: the scan found no lease");
+        assert_eq!(src.matches(".disarmed_by(").count(), leases, "{name}: a lease with nothing to disarm");
+    }
+}

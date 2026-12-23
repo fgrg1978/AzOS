@@ -99,7 +99,7 @@ pub enum Via {
     Targeted,
     /// `wake_task_by_tid_ipc`. The IPC hand-off.
     Ipc,
-    /// `try_wake_task`. A sweep of the pool for a predicate: the tick's timer sweep, or a ring or port broadcast.
+    /// `try_wake_task`. A sweep of the pool for a predicate: the tick's timer sweep.
     Sweep,
     /// `wq_wake_by_tid`.
     WaitQueue,

@@ -673,7 +673,8 @@ pub fn system_off() -> ! {
     }
     let _ = psci_call(PSCI_SYSTEM_OFF, 0, 0, 0);
     // PSCI promises SYSTEM_OFF never returns. If it does (broken
-    // firmware) we park forever.
+    // firmware) we park forever, watched.
+    azos_arch_api::power_refused::power_off_refused();
     loop {
         unsafe {
             core::arch::asm!("wfi", options(nomem, nostack, preserves_flags));

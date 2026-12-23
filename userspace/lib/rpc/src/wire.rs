@@ -3,7 +3,7 @@
 //! A [`MsgDesc`] crosses as it stands, with two exceptions. A deadline and a capability
 //! `expiry_ns` travel as time remaining. The receiver anchors both on its own clock. 0 means none.
 //! A MemObj's pages follow the entry and are minted again on the far side. The sender's object
-//! is consumed. Any other capability is refused. The sender's handle names the entry and opens nothing remotely.
+//! is consumed. Any other capability is refused. An entry carries its own position, never the sender's handle: a handle is a word of the sender's table and opens nothing remotely.
 //!
 //! A sealed frame authenticates the header and encrypts the fragment (16-byte tag). `ctr` is the
 //! Noise nonce. [`crate::chan`] refuses a replay. Hello, HelloAck, and CookieReply stay unsealed.
@@ -13,7 +13,7 @@
 //! frame = header (48) + body fragment + tag (16)
 //! body  = n_words u8, n_caps u8, reserved u16 (0)
 //!         words: n_words * u64
-//!         caps:  n_caps * 16 (handle u32, mode u8, pad u8, rights u16, expiry u64)
+//!         caps:  n_caps * 16 (ordinal u32, mode u8, pad u8, rights u16, expiry u64)
 //!         data:  per cap, len u32 then len bytes
 //! ```
 //!
@@ -25,9 +25,9 @@ use azos_crypto::hkdf::hmac_sha256;
 
 /// First two bytes of a frame ("RZ").
 pub const MAGIC: u16 = 0x5A52;
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
 /// Minor of the format. A frame carries the major only. A reader skips fields it does not know.
-pub const VERSION_MINOR: u8 = 1;
+pub const VERSION_MINOR: u8 = 2;
 /// Largest frame, header included. One UDP datagram inside an Ethernet frame, with room left over.
 pub const FRAME_MAX: usize = 1200;
 pub const HEADER_BYTES: usize = 48;
@@ -210,8 +210,8 @@ pub fn put_desc(d: &MsgDesc, out: &mut [u8], at: &mut usize) -> Option<()> {
         o[p..p + 8].copy_from_slice(&w.to_le_bytes());
         p += 8;
     }
-    for c in &d.caps[..nc] {
-        o[p..p + 4].copy_from_slice(&c.handle.to_le_bytes());
+    for (i, c) in d.caps[..nc].iter().enumerate() {
+        o[p..p + 4].copy_from_slice(&(i as u32).to_le_bytes());
         o[p + 4] = c.mode;
         o[p + 5] = c._pad;
         o[p + 6..p + 8].copy_from_slice(&c.rights.to_le_bytes());
@@ -222,7 +222,7 @@ pub fn put_desc(d: &MsgDesc, out: &mut [u8], at: &mut usize) -> Option<()> {
     Some(())
 }
 
-/// Descriptor at `*at`. `None` unless the counts fit the ABI, the reserved half-word is 0, and every pad is 0.
+/// Descriptor at `*at`. `None` unless the counts fit the ABI, the reserved half-word is 0, every pad is 0 and every entry names its own position. An entry's `handle` is that position.
 pub fn get_desc(body: &[u8], at: &mut usize) -> Option<MsgDesc> {
     let b = body.get(*at..)?;
     if b.len() < 4 || b[2] != 0 || b[3] != 0 {
@@ -238,15 +238,16 @@ pub fn get_desc(body: &[u8], at: &mut usize) -> Option<MsgDesc> {
         *w = u64_at(b, p);
         p += 8;
     }
-    for c in d.caps.iter_mut().take(nc) {
-        if b[p + 5] != 0 {
+    for (i, c) in d.caps.iter_mut().take(nc).enumerate() {
+        if b[p + 5] != 0 || u32_at(b, p) as usize != i {
             return None;
         }
         *c = CapDesc {
-            handle: u32_at(b, p),
+            handle: u64::from(u32_at(b, p)),
             mode: b[p + 4],
             _pad: 0,
             rights: u16_at(b, p + 6),
+            _pad2: 0,
             expiry_ns: u64_at(b, p + 8),
         };
         p += 16;
@@ -266,31 +267,25 @@ pub fn get_data<'a>(body: &'a [u8], at: &mut usize) -> Option<&'a [u8]> {
     Some(d)
 }
 
-/// Caveat kinds a token may carry. These are the kernel's numbers (`caveat` in `crates/core/caps/src/cap.rs`).
-/// 0 is not a caveat. A kind that is not listed is refused wherever a token is built or read.
+/// Caveat kinds a token may carry: the numbers are `azos_abi::cap::caveat`'s, the one table. 0 is not a
+/// caveat. A kind not listed in [`known`](cav::known) is refused wherever a token is built or read.
+/// On the wire `EXPIRY` is the nanoseconds left when the frame is sent (clocks differ: the receiver
+/// anchors it), `NODE` is checked against the receiver's own id, `RECEIPT` is a receipt the use
+/// has to leave behind, and `DECLASSIFY` is local only (a server refuses a token that carries one).
+/// `CONFIRM` is carried through to the kernel, which refuses a use: there is no evaluator.
 pub mod cav {
-    /// `arg`: nanoseconds left when the frame is sent. Clocks differ, so this is never an absolute time. The receiver anchors it.
-    pub const EXPIRY: u8 = 1;
-    /// `arg`: uses still left.
-    pub const QUOTA: u8 = 2;
-    /// `arg`: the node this warrant is good on. Checked against the receiver's own id.
-    pub const NODE: u8 = 3;
-    /// `arg`: which op classes this warrant may be invoked as.
-    pub const OP_MASK: u8 = 4;
-    /// `arg`: a receipt the use has to leave behind. The kernel reserved this kind.
-    pub const RECEIPT: u8 = 5;
-    /// `arg`: label bits a one-shot warrant strips. Local only. A server refuses a token that carries one.
-    pub const DECLASSIFY: u8 = 6;
-    /// Reserved. Carried through to the kernel, which refuses a use. There is no evaluator.
-    pub const CONFIRM: u8 = 7;
+    pub use azos_abi::cap::caveat::{
+        CEILING, CONFIRM, DECLASSIFY, EXPIRY, METHOD_MASK, NET, NODE, OP_MASK, PLAN, QUOTA, RANGE, RECEIPT, WINDOW,
+    };
 
+    /// Whether a token may carry this kind on the wire.
     pub const fn known(kind: u8) -> bool {
-        matches!(kind, EXPIRY | QUOTA | NODE | OP_MASK | RECEIPT | DECLASSIFY | CONFIRM)
+        azos_abi::cap::caveat::known(kind) && kind != WINDOW
     }
 }
 
-/// Most caveats one token carries. Same bound as the kernel's `CAVEATS_MAX`.
-pub const CAVEATS_MAX: usize = 4;
+/// Most caveats one token carries: the kernel's.
+pub use azos_abi::cap::caveat::CAVEATS_MAX;
 /// HMAC at the end of a token, in bytes.
 pub const SIG_BYTES: usize = 32;
 /// Longest token: issuer, interface, count, a full caveat list, then the signature.
@@ -312,6 +307,15 @@ impl Caveat {
 pub enum TokenError {
     Full,
     UnknownKind,
+    LocalOnly,
+}
+
+fn check_wire_kind(kind: u8) -> Result<(), TokenError> {
+    match kind {
+        cav::WINDOW => Err(TokenError::LocalOnly),
+        k if cav::known(k) => Ok(()),
+        _ => Err(TokenError::UnknownKind),
+    }
 }
 
 /// HMAC-SHA256 chain. Only a holder of the session key can start one. A holder may append a caveat, and cannot shorten or edit one.
@@ -354,9 +358,7 @@ impl Token {
 
     /// Append `c`. No key required. Appending is the only operation a holder has.
     pub fn attenuate(&mut self, c: Caveat) -> Result<(), TokenError> {
-        if !cav::known(c.kind) {
-            return Err(TokenError::UnknownKind);
-        }
+        check_wire_kind(c.kind)?;
         if self.n as usize >= CAVEATS_MAX {
             return Err(TokenError::Full);
         }
@@ -410,7 +412,7 @@ pub fn put_token(t: &Token, out: &mut [u8], at: &mut usize) -> Option<()> {
     Some(())
 }
 
-/// Token at `*at`. `None` unless the count is within [`CAVEATS_MAX`], the reserved byte is 0, and every kind is known.
+/// Token at `*at`. `None` unless the count is within [`CAVEATS_MAX`], the reserved byte is 0, and every kind is allowed on the wire.
 /// Parsing stops there. [`Token::verify`] checks the chain.
 pub fn get_token(body: &[u8], at: &mut usize) -> Option<Token> {
     let b = body.get(*at..)?;

@@ -13,6 +13,7 @@ azos_linux_abi = { path = "../../../crates/core/linux-abi" }
 azos_abi = { path = "../../../crates/core/abi" }
 
 [features]
+spawn-argc-unchecked-canary = ["azos_linux_abi/spawn-argc-unchecked-canary"]
 # Canaries of the pure half (crates/core/linux-abi): each makes the named test red.
 stat-size-wrap-canary = ["azos_linux_abi/stat-size-wrap-canary"]
 tally-unrecorded-canary = ["azos_linux_abi/tally-unrecorded-canary"]

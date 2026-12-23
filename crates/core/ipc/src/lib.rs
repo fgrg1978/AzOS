@@ -3,7 +3,8 @@
 #![no_std]
 
 // The capability modules under the names this crate's files use.
-use azos_caps::{cap, cap_store, file_cap};
+use azos_caps::{cap, cap_store, file_cap, swap_cap};
+#[cfg(feature = "kpipe")]
 pub mod kpipe;
 pub mod io_ring;
 pub mod port;
@@ -11,6 +12,7 @@ pub mod port;
 pub mod port_link;
 pub mod trace;
 pub mod irq_bind;
+pub mod irq_shared;
 pub use azos_mm::memobj as memobj_core;
 mod memobj_cap;
 /// The object table (`azos_mm::memobj`) and its capability face.
@@ -25,6 +27,7 @@ pub mod ep_queue;
 pub mod fastcall;
 pub mod endpoint;
 pub mod lazy_wake;
+pub mod lend;
 // `zerocopy.rs` deleted: 628 lines, a
 // 2 MiB `static mut BUF_POOL`, no caller anywhere in the tree
 // (`pipeline_acquire`/`_submit`/`_receive` matched only this module's own
@@ -92,7 +95,7 @@ pub use memobj::{
     memobj_create, memobj_release, memobj_info,
     memobj_owner, memobj_has_mapping, memobj_take_mapping,
     memobj_release_all,
-    MAX_MEMOBJS, MAX_MEMOBJ_PAGES, MAX_MEMOBJ_HOLDERS,
+    MAX_MEMOBJS, MAX_MEMOBJ_PAGES, MAX_MEMOBJ_HOLDERS, MEMOBJ_RUN_PAGES,
 };
 
 pub use fastcall::{FastIpcReply, FastIpcWait};
@@ -198,11 +201,18 @@ fn release_all<C: azos_irq::IrqChip>(chip: &C, tid: u32, keep_named_endpoints: b
     }
 }
 
+/// `azos_sched::TaskHooks::exec`: the old image's mapping records and the calls it had accepted go with it.
+pub fn task_exec(tid: u32, old_root: usize) {
+    memobj::memobj_exec(tid, old_root);
+    fastcall::image_replaced(tid);
+}
+
 // ---------------------------------------------------------------------------
 // Fork-time bootstrap capability grant
 // ---------------------------------------------------------------------------
 
-/// Grant `child_tid` a capability to every endpoint `parent_tid` itself owns
+/// Give `child_tid` its parent's handle mask ([`cap_store::inherit_handle_mask`]), and grant it a capability to every
+/// endpoint `parent_tid` itself owns
 /// — the single relation the owner's fork-inheritance design mints. See
 /// [`endpoint::endpoint_inherit_at_fork`] for the relation itself (not
 /// capability CLASS, `owner_tid == parent_tid`) and why the scan is over the
@@ -221,6 +231,8 @@ fn release_all<C: azos_irq::IrqChip>(chip: &C, tid: u32, keep_named_endpoints: b
 /// instruction — no window in which the child could observe its own empty
 /// table and miss the inheritance.
 ///
+/// Every fork passes here, native or Linux, and nothing was sealed for the child before.
+///
 /// Only ever adds capabilities, into free slots, after the fork's own setup
 /// of the child (a native child's inherited descriptors at the
 /// parent's handles and its row's capabilities, `azos_syscall::foreign_fork`;
@@ -232,6 +244,8 @@ fn release_all<C: azos_irq::IrqChip>(chip: &C, tid: u32, keep_named_endpoints: b
 /// unchanged by this addition, and what makes a re-let slot safe: a new
 /// occupant's table is wiped before this function, or anything else, can
 /// grant into it again.
+#[cfg(any(test, feature = "personality-linux", feature = "personality-foreign"))]
 pub fn task_fork_grant(parent_tid: u32, child_tid: u32) {
+    cap_store::inherit_handle_mask(parent_tid, child_tid);
     endpoint::endpoint_inherit_at_fork(parent_tid, child_tid);
 }

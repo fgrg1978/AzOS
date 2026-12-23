@@ -29,8 +29,7 @@ pub fn shim_after_shm_map(f: Box<dyn FnOnce() + Send>) {
     *AFTER_SHM_MAP.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
 }
 
-/// Test-only: what another hart does as an unmap takes the address-space lock,
-/// with the mapping's record already taken and its leaves still there. Runs once.
+/// Test-only: what another thread does while the caller waits for the address-space lock. Runs once.
 pub fn shim_at_mm_lock(f: Box<dyn FnOnce() + Send>) {
     *AT_MM_LOCK.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
 }
@@ -72,7 +71,7 @@ pub fn shim_end_space(pt: usize) {
         v.iter().position(|r| r.root() == pt).map(|i| v.swap_remove(i))
     };
     if let Some(r) = r {
-        assert_eq!(azos_mm::aspace::destroy(r), 0, "no hart is on the root");
+        assert!(azos_mm::aspace::destroy(r).is_empty(), "no hart is on the root");
     }
 }
 
@@ -189,6 +188,16 @@ pub fn mm_charge_request(pages: u32, may_grow: bool) -> bool {
 
 static CHARGE_TABLES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+static TABLE_KMEM: azos_mm::budget::KmemBudget = azos_mm::budget::KmemBudget::new();
+
+pub fn shim_set_table_kmem_kib(kib: u32) {
+    TABLE_KMEM.set_limit_kib(kib);
+}
+
+pub fn shim_table_kmem_bytes() -> u64 {
+    TABLE_KMEM.used()
+}
+
 /// The page-table hook of `scheduler/budget.rs`, for the current task's root:
 /// a table is charged like a page, one the first touch of a reserved page needs
 /// is charged past the limit, and one that goes back is discharged.
@@ -205,13 +214,25 @@ fn table_hook(root: usize, what: azos_mm::vmm::TableCharge) -> bool {
         }
         return true;
     }
+    let class = azos_mm::budget::KmemClass::PageTable;
+    let bytes = azos_arch::mmu::PAGE_SIZE as u64;
     match what {
-        TableCharge::Take => mm_charge(1),
+        TableCharge::Slot => TABLE_KMEM.charge_slot_frame(&BUDGET, bytes).is_ok(),
+        TableCharge::Take => {
+            if !mm_charge(1) { return false; }
+            if TABLE_KMEM.charge(class, bytes).is_err() {
+                mm_discharge(1);
+                return false;
+            }
+            true
+        }
         TableCharge::Promised => {
+            TABLE_KMEM.charge_unrefused(class, bytes);
             BUDGET.charge_restore(1);
             true
         }
         TableCharge::Return => {
+            TABLE_KMEM.discharge(class, bytes);
             mm_discharge(1);
             true
         }
@@ -264,6 +285,14 @@ pub fn shim_set_sched_class(class: u8) {
 
 pub fn current_sched_params() -> (u32, u8) {
     (base_priority_of(current_task_tid()), SCHED_CLASS.load(Ordering::SeqCst))
+}
+
+/// Mirrors `scheduler::set_current_sched_params`: the previous base priority comes back.
+pub fn set_current_sched_params(priority: u32, class_raw: u8) -> u32 {
+    let (before, _) = current_sched_params();
+    set_base(current_task_tid(), priority);
+    SCHED_CLASS.store(class_raw, Ordering::SeqCst);
+    before
 }
 
 /// The base priority each task was given with [`rt::set_base_priority`]; a
@@ -586,8 +615,16 @@ pub fn shim_unbind_domains() {
 /// topology slot, whose first row has no `mic` envelope; with the slot empty
 /// it is not asked).
 pub mod seed_row {
-    pub fn row_of(_tid: u32) -> Option<usize> {
-        Some(0)
+    static BOUND: std::sync::Mutex<Vec<(u32, usize)>> = std::sync::Mutex::new(Vec::new());
+
+    pub fn row_of(tid: u32) -> Option<usize> {
+        let bound = BOUND.lock().unwrap_or_else(|e| e.into_inner());
+        Some(bound.iter().find(|(t, _)| *t == tid).map_or(0, |(_, row)| *row))
+    }
+
+    /// Seed `tid` from `row` instead of row 0.
+    pub fn shim_bind_row(tid: u32, row: usize) {
+        BOUND.lock().unwrap_or_else(|e| e.into_inner()).push((tid, row));
     }
 }
 
@@ -774,6 +811,15 @@ pub fn copy_from_user_resident(kernel_dst: *mut u8, user_src: usize, len: usize)
     azos_mm::uaccess::copy_in_resident(user_pt, kernel_dst, user_src, len) == len
 }
 
+/// As the kernel's, over the real copies.
+pub fn user_copy_resident(user: usize, kernel: *mut u8, len: usize, to_user: bool) -> usize {
+    match current_user_pt() {
+        0 => 0,
+        pt if to_user => azos_mm::uaccess::copy_out_resident(pt, user, kernel, len),
+        pt => azos_mm::uaccess::copy_in_resident(pt, kernel, user, len),
+    }
+}
+
 /// Transcribed from `crates/core/sched/src/process.rs`. It uses the PROBE, not `translate_user(.., true)`:
 /// asking whether a write would be permitted must not break a COW page, which
 /// is what production does.
@@ -839,6 +885,21 @@ pub fn copy_to_user(user_dst: usize, kernel_src: *const u8, len: usize) -> bool 
 /// "not reached by any test in this crate", and it was true, because the file
 /// syscalls had no host coverage at all.
 pub fn copy_cstr_from_user(dst: &mut [u8], user_ptr: usize) -> Option<usize> {
+    let hook = *CSTR_COPIED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(f) = hook {
+        f();
+    }
+    copy_cstr_inner(dst, user_ptr)
+}
+
+static CSTR_COPIED: std::sync::Mutex<Option<fn()>> = std::sync::Mutex::new(None);
+
+/// Run `f` before every `copy_cstr_from_user`, so a test can change the user's memory between two copies of one name.
+pub fn shim_before_cstr_copy(f: Option<fn()>) {
+    *CSTR_COPIED.lock().unwrap_or_else(|e| e.into_inner()) = f;
+}
+
+fn copy_cstr_inner(dst: &mut [u8], user_ptr: usize) -> Option<usize> {
     let user_pt = current_user_pt();
     let mut len = 0usize;
 
@@ -1021,12 +1082,6 @@ pub fn shim_set_live_domains(live: &[(u32, u32)]) {
     t.live_domains = live.to_vec();
 }
 
-/// Mirrors `azos_sched::exit_stat` (`DOMAIN_EXIT_STATS`, 605): the three
-/// selectors answer 0 on the host, anything else `None`.
-pub fn exit_stat(which: u64) -> Option<u32> {
-    if which <= 2 { Some(0) } else { None }
-}
-
 /// Mirrors `azos_sched::WaitpidMiss`. `handlers.rs`'s `sys_waitpid`
 /// matches on it, so the shape must exist even though no test in this crate
 /// reaches the function that produces it.
@@ -1087,6 +1142,11 @@ pub fn user_mmap_area() -> (usize, usize) {
     (0x0200_0000, azos_abi::vdso::VDSO_USER_BASE)
 }
 
+/// The kernel's `current_vdso_base`, over the tests' current space.
+pub fn current_vdso_base() -> usize {
+    current_aspace().map_or(azos_abi::vdso::VDSO_USER_BASE, |s| s.vdso_base())
+}
+
 /// The kernel's semantics verbatim (`scheduler.rs:3147`): `addr == 0` reads
 /// the current break; anything else stores it and echoes it back.
 pub fn update_user_brk(addr: u64) -> u64 {
@@ -1134,7 +1194,31 @@ pub mod swcensus {
     pub fn dump_window() {}
 }
 
+#[path = "../../../../../../crates/core/sched/src/spawn/stack.rs"]
+pub mod startup_stack;
+
+#[path = "../../../../../../crates/core/sched/src/spawn/buffer.rs"]
+mod spawn_buffer;
+pub mod spawn {
+    pub use crate::spawn_buffer::SpawnBuffer;
+}
+
 pub mod scheduler {
+    pub fn row_note_start(_row: u16, _now: u64) {}
+    pub fn current_stop_request() -> Option<()> {
+        crate::current_task_killed().then_some(())
+    }
+    pub mod signal {
+        std::thread_local! {
+            pub static DELIVERABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        pub fn current_deliverable() -> bool { DELIVERABLE.get() }
+    }
+
+    pub fn current_domain() -> Option<crate::domain::Key> {
+        crate::tid_domain(crate::current_task_tid())
+    }
+
     /// `power.rs` asks the freezer for a full wake: no freeze is ever on here.
     pub mod freezer {
         pub fn request_full() -> bool {
@@ -1235,18 +1319,6 @@ pub mod scheduler {
         BASE_PRIO.store(p, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Mirrors `scheduler::ExecDethreadError` (plan 4a).
-    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-    pub enum ExecDethreadError {
-        Ending,
-    }
-
-    /// Mirrors `scheduler::exec_end_other_threads`: a host task has no
-    /// threads, so there is nothing to end.
-    pub fn exec_end_other_threads() -> Result<u32, ExecDethreadError> {
-        Ok(0)
-    }
-
     /// Mirrors `scheduler::take_current_forced_exit`: the exit code
     /// of a forced stop pending for the current task. A test arms one with
     /// [`shim_set_forced_exit`]; consumed on read, as the real one is.
@@ -1274,6 +1346,7 @@ pub mod scheduler {
     pub fn shim_reset() {
         crate::shim_assert_serial("scheduler::shim_reset");
         *FORCED_EXIT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        crate::TASK_KILLED.store(false, std::sync::atomic::Ordering::SeqCst);
         BASE_PRIO.store(20, std::sync::atomic::Ordering::SeqCst);
         *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = SyscallFilter::disabled();
         BY_TID.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -1287,6 +1360,7 @@ pub mod scheduler {
         pub tid: u32,
         pub switches_voluntary: u64,
         pub switches_preempted: u64,
+        pub syscalls: u64,
         pub ready_site: u16,
         pub hart: usize,
     }
@@ -1307,6 +1381,7 @@ pub mod scheduler {
             tid: crate::current_task_tid(),
             switches_voluntary: v,
             switches_preempted: p,
+            syscalls: crate::domain::calls(0),
             ready_site: 4,
             hart: crate::current_task_hart(),
         })
@@ -1431,9 +1506,17 @@ pub fn task_block_unless_killed(reason: WaitReason) {
     task_block(reason);
 }
 
-/// Host stand-in: no forced stop is ever pending in this crate's tests.
+static TASK_KILLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Host stand-in: a forced stop is pending only when a test armed one with [`shim_set_task_killed`].
 pub fn current_task_killed() -> bool {
-    false
+    TASK_KILLED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Test-only: a forced stop is pending for the current task until the next [`scheduler::shim_reset`].
+pub fn shim_set_task_killed(on: bool) {
+    shim_assert_serial("shim_set_task_killed");
+    TASK_KILLED.store(on, std::sync::atomic::Ordering::SeqCst);
 }
 
 pub fn task_block_outcome(reason: WaitReason) -> BlockOutcome {
@@ -1671,6 +1754,15 @@ pub use driver::{driver_register, driver_start, driver_info};
 
 /// `azos_sched::group` as host tests see it: a world
 /// with no thread groups, every task its own process.
+pub mod fp {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    /// Test-only: the last base the kernel was asked to install.
+    pub static SHIM_THREAD_POINTER: AtomicU64 = AtomicU64::new(0);
+    pub fn set_thread_pointer(base: u64) {
+        SHIM_THREAD_POINTER.store(base, Ordering::SeqCst);
+    }
+}
+
 pub mod group {
     use core::sync::atomic::{AtomicU64, Ordering};
     /// Test-only: one thread-group member, `(slot << 32) | leader TID`, or 0.
@@ -1848,6 +1940,8 @@ pub mod futex {
         crate::shim_assert_serial("futex::shim_reset");
         CALLS.lock().unwrap_or_else(|e| e.into_inner()).clear();
         *WAKE_ANSWER.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        MOVES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *MOVE_ANSWER.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0);
         *BEFORE_SECTION.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
@@ -1896,6 +1990,143 @@ pub mod futex {
         CALLS.lock().unwrap_or_else(|e| e.into_inner()).push(Call { is_wait: false, key, arg: n, deadline: None });
         *WAKE_ANSWER.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    /// The PI word of a requeue-PI call; the shim never reads it.
+    pub struct UserWord(pub u64);
+
+    impl PiWord for UserWord {
+        fn read(&self) -> Result<u32, azos_sync::pi_futex::UserFault> {
+            Err(azos_sync::pi_futex::UserFault)
+        }
+        fn cmpxchg(&self, _: u32, _: u32) -> Result<u32, azos_sync::pi_futex::UserFault> {
+            Err(azos_sync::pi_futex::UserFault)
+        }
+        fn fault_in(&self) -> bool {
+            false
+        }
+    }
+
+    /// One call that moves waiters between two words, as the edge asked it.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Move {
+        Requeue { from: Key, to: Key, nr_wake: u32, nr_requeue: u32, cmp: Option<u32> },
+        WaitPi { from: Key, to: Key, expected: u32, deadline: Option<u64>, names: azos_sync::pi_futex::Names },
+        SignalPi { from: Key, to: Key, nr_requeue: u32, cmp: u32, names: azos_sync::pi_futex::Names },
+    }
+
+    static MOVES: Mutex<Vec<Move>> = Mutex::new(Vec::new());
+    static MOVE_ANSWER: Mutex<(u32, u32)> = Mutex::new((0, 0));
+
+    /// Test-only: every move since the last, oldest first.
+    pub fn shim_take_moves() -> Vec<Move> {
+        std::mem::take(&mut *MOVES.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Test-only: `(woken, moved)` of the next requeues; a requeue-PI signal
+    /// answers their sum, a requeue-PI wait 0.
+    pub fn shim_set_move_answer(woken: u32, moved: u32) {
+        crate::shim_assert_serial("shim_set_move_answer");
+        *MOVE_ANSWER.lock().unwrap_or_else(|e| e.into_inner()) = (woken, moved);
+    }
+
+    /// The lock section's look, as the table's: `Fault` when the word cannot
+    /// be read, then `Invalid` for keys of two kinds (or, for `pi`, one word),
+    /// then `Again` when the word differs from `cmp`. `Ok` records `m`.
+    fn moved(
+        look: Look, settle: &dyn Fn() -> bool, to: Key, pi: bool, cmp: Option<u32>, m: impl FnOnce(Key) -> Move,
+    ) -> Result<(), i64> {
+        use azos_abi::error::Status;
+        let (from, v) = loop {
+            match look() {
+                Some(l) => break l,
+                None if settle() => {}
+                None => return Err(-(Status::Fault as i64)),
+            }
+        };
+        if !from.same_kind(&to) || (pi && from == to) {
+            return Err(-(Status::Invalid as i64));
+        }
+        if cmp.is_some_and(|c| c != v) {
+            return Err(-(Status::Again as i64));
+        }
+        MOVES.lock().unwrap_or_else(|e| e.into_inner()).push(m(from));
+        Ok(())
+    }
+
+    /// Mirrors `azos_sched::futex::requeue`'s answers.
+    pub fn requeue(
+        look: Look, settle: &dyn Fn() -> bool, to: Key, nr_wake: u32, nr_requeue: u32, cmp: Option<u32>,
+    ) -> Result<(u32, u32), i64> {
+        if !crate::futex_table::REQUEUE {
+            return Err(-(azos_abi::error::Status::Unsupported as i64));
+        }
+        moved(look, settle, to, false, cmp, |from| Move::Requeue { from, to, nr_wake, nr_requeue, cmp })?;
+        Ok(*MOVE_ANSWER.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Mirrors `azos_sched::futex::requeue_user`: `ring` gets the source's key from the look when a wake was asked.
+    pub fn requeue_user(
+        look: Look, settle: &dyn Fn() -> bool, to: Key, nr_wake: u32, nr_requeue: u32, cmp: Option<u32>,
+        ring: &dyn Fn(Key),
+    ) -> Result<(u32, u32), i64> {
+        let source = std::cell::Cell::new(None);
+        let keyed = || {
+            let l = look();
+            source.set(l.map(|(k, _)| k));
+            l
+        };
+        let moved = requeue(&keyed, settle, to, nr_wake, nr_requeue, cmp)?;
+        if let (true, Some(k)) = (nr_wake > 0, source.get()) {
+            ring(k);
+        }
+        Ok(moved)
+    }
+
+    /// Mirrors `azos_sched::futex::wait_requeue_pi_native`.
+    pub fn wait_requeue_pi_native(
+        look: Look, settle: &dyn Fn() -> bool, pi: u64, expected: u32, deadline: Option<u64>,
+    ) -> i64 {
+        let Some(to) = private_key(pi) else { return -(azos_abi::error::Status::Fault as i64) };
+        wait_requeue_pi(look, settle, to, expected, deadline, &UserWord(pi), azos_sync::pi_futex::Names::Native)
+    }
+
+    /// Mirrors `azos_sched::futex::cmp_requeue_pi_native`.
+    pub fn cmp_requeue_pi_native(look: Look, settle: &dyn Fn() -> bool, pi: u64, nr_requeue: u32, cmpval: u32) -> i64 {
+        let Some(to) = private_key(pi) else { return -(azos_abi::error::Status::Fault as i64) };
+        cmp_requeue_pi(look, settle, to, nr_requeue, cmpval, &UserWord(pi), azos_sync::pi_futex::Names::Native)
+    }
+
+    /// Mirrors `azos_sched::futex::wait_requeue_pi`'s answers before it would block.
+    pub fn wait_requeue_pi(
+        look: Look, settle: &dyn Fn() -> bool, to: Key, expected: u32, deadline: Option<u64>, _word: &dyn PiWord,
+        names: azos_sync::pi_futex::Names,
+    ) -> i64 {
+        if !azos_sync::pi_futex::ENABLED {
+            return -(azos_abi::error::Status::Unsupported as i64);
+        }
+        match moved(look, settle, to, true, Some(expected), |from| Move::WaitPi { from, to, expected, deadline, names }) {
+            Ok(()) => 0,
+            Err(e) => e,
+        }
+    }
+
+    /// Mirrors `azos_sched::futex::cmp_requeue_pi`'s answers.
+    pub fn cmp_requeue_pi(
+        look: Look, settle: &dyn Fn() -> bool, to: Key, nr_requeue: u32, cmpval: u32, _word: &dyn PiWord,
+        names: azos_sync::pi_futex::Names,
+    ) -> i64 {
+        if !azos_sync::pi_futex::ENABLED {
+            return -(azos_abi::error::Status::Unsupported as i64);
+        }
+        let signal = |from| Move::SignalPi { from, to, nr_requeue, cmp: cmpval, names };
+        match moved(look, settle, to, true, Some(cmpval), signal) {
+            Ok(()) => {
+                let (woken, moved) = *MOVE_ANSWER.lock().unwrap_or_else(|e| e.into_inner());
+                i64::from(woken + moved)
+            }
+            Err(e) => e,
+        }
+    }
 }
 
 /// The process id; with no thread groups, the task's own.
@@ -1933,6 +2164,8 @@ pub fn shim_reset() {
     foreign::shim_set_entry(0);
     BUDGET.set_limit(0);
     BUDGET.reset();
+    TABLE_KMEM.reset();
+    CHARGE_TABLES.store(false, Ordering::SeqCst);
     SCHED_CLASS.store(3, Ordering::SeqCst);
     OTHER_PT.lock().unwrap_or_else(|e| e.into_inner()).clear();
     OTHER.set_limit(0);

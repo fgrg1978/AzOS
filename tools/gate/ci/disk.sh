@@ -2,27 +2,55 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # Sourced by ci_check.sh: function definitions only.
 
+# disk_locked <lockfile> <command...>: runs the command holding an exclusive
+# flock(2) on <lockfile>, so two gates on one AZOS_OUT never run the make of the
+# images (and of the userspace ELFs they share) at once. The kernel drops the
+# lock when its holder dies: a lock left by a killed gate is no lock. Waits up
+# to CI_DISK_LOCK_WAIT seconds (default 3600), then fails with status 124.
+# CI_DISK_LOCK_CANARY=1 runs the command unlocked (tools/gate/disk_lock_selftest.sh).
+disk_locked() {
+    if [ "${CI_DISK_LOCK_CANARY:-}" = 1 ]; then "${@:2}"; return; fi
+    python3 -c '
+import fcntl, os, subprocess, sys, time
+f = open(sys.argv[1], "a+")
+end = time.monotonic() + float(sys.argv[2])
+said = False
+while True:
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except BlockingIOError:
+        if not said:
+            f.seek(0)
+            print("disk_locked: waiting for %s (held by pid %s)" % (sys.argv[1], f.read().strip() or "?"), flush=True)
+            said = True
+        if time.monotonic() > end:
+            print("disk_locked: gave up after %s s" % sys.argv[2], flush=True)
+            sys.exit(124)
+        time.sleep(0.2)
+f.seek(0); f.truncate(); f.write("%d\n" % os.getpid()); f.flush()
+sys.exit(subprocess.call(sys.argv[3:]))
+' "$1" "${CI_DISK_LOCK_WAIT:-3600}" "${@:2}"
+}
+
 # Disk images are PREREQUISITES, not part of the scenario under test: a
 # failed image build must abort the whole gate loudly, never hand QEMU 32 MB
-# of zeros. `mkfs.fat` (dosfstools) lives in
-# Homebrew's sbin, a PATH without it made every regenerated image
-# silently unformattable, and the result was NINE scenario FAILs that read
-# exactly like kernel regressions in the exec path. The `>/dev/null 2>&1`
-# on these make calls is fine for noise — swallowing the EXIT CODE was the
-# bug this helper exists to prevent.
+# of zeros (a PATH without `mkfs.fat` once made nine scenario FAILs that read
+# like kernel regressions). The make output goes to a log under CI_LOG_DIR and
+# its end is printed with the FATAL line.
 make_disk() {
     par_shared "make_disk $*" || return 1
-    if ! make "$@" >/dev/null 2>&1; then
+    local a log
+    log="${CI_LOG_DIR:?}/make-disk-$(basename "$1").log"
+    mkdir -p "$CI_LOG_DIR" "${AZOS_OUT:?}/build"
+    if ! disk_locked "$AZOS_OUT/build/.make_disk.lock" make "$@" >"$log" 2>&1; then
         echo ""
         echo "  FATAL: disk image build failed: make $*"
-        echo "         mkfs.fat missing from PATH? dosfstools may install it in"
-        echo "         an sbin directory — every userspace/secure-boot/link"
-        echo "         scenario would fail on a zeroed image, so aborting the"
-        echo "         gate here instead."
+        echo "         log: $log (its last lines follow); aborting the gate"
+        awk '{l[NR % 15] = $0} END {for (i = NR - 14; i <= NR; i++) if (i > 0) print "         | " l[i % 15]}' "$log"
         exit 1
     fi
     # Keep the image as built: `fresh_disk` restores it (see there).
-    local a
     for a in "$@"; do
         case "$a" in *.img)
             cp -p "$a" "$a.pristine"; MADE_DISKS="$MADE_DISKS $a "
@@ -30,8 +58,7 @@ make_disk() {
         esac
     done
     # Not the status of the loop's last test: outside a job `[ -n "$PAR_JOB" ]`
-    # is false, and `lx_busybox_ready` read that as a failed build and skipped
-    # the BusyBox rows as "no zig or no fetched BusyBox tree".
+    # is false, and a caller that tests this would read a failed build.
     return 0
 }
 

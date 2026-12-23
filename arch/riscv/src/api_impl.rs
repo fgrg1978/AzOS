@@ -76,6 +76,19 @@ impl Cpu for Riscv64 {
         azos_arch_api::ticks_to_us(self.now_ticks().wrapping_sub(t0), azos_limits::TIMER_FREQ as u64)
     }
 
+    /// `wrs.nto` on the word's reservation. A firmware suspend drops the reservation, so only the shallow state watches.
+    #[inline]
+    fn idle_watches(&self, depth: u8) -> bool {
+        depth == 0 && crate::spin::zawrs_on()
+    }
+
+    #[inline]
+    fn cpu_idle_on(&self, _depth: u8, word: &core::sync::atomic::AtomicU32, expected: u32) -> u64 {
+        let t0 = self.now_ticks();
+        azos_arch_api::SpinWait::wait_hint32(self, word, expected);
+        azos_arch_api::ticks_to_us(self.now_ticks().wrapping_sub(t0), azos_limits::TIMER_FREQ as u64)
+    }
+
     #[inline]
     fn halt(&self) -> ! {
         loop {
@@ -401,7 +414,7 @@ impl Mmu for Riscv64 {
     }
 
     #[inline]
-    fn root_holders(&self, root_phys: usize) -> usize {
+    fn root_holders(&self, root_phys: usize) -> azos_arch_api::CpuMask {
         crate::tlb::holders(root_phys)
     }
 
@@ -410,6 +423,23 @@ impl Mmu for Riscv64 {
 
     #[inline]
     fn accessed_in_hardware(&self) -> bool { crate::mmu::svadu_on() }
+
+    /// With Svadu a store sets D in the leaf itself. Under Svade a leaf with D clear faults, and a leaf with D set tells nothing.
+    #[inline]
+    fn dirty_in_hardware(&self) -> bool { crate::mmu::svadu_on() }
+
+    /// Kconfig `RV_DIRTY_FAULT`, and only where the hart does not set D itself (no Svadu): a leaf with W set and D clear faults on a store, and the handler sets D.
+    #[inline]
+    fn dirty_by_fault(&self) -> bool { azos_limits::RV_DIRTY_FAULT && !crate::mmu::svadu_on() }
+
+    #[inline]
+    fn pte_hw_dirty(&self, word: u64) -> Option<bool> { Some(word & crate::mmu::PteFlags::DIRTY.bits() != 0) }
+
+    #[inline]
+    fn pte_clear_dirty(&self, word: u64) -> u64 { word & !crate::mmu::PteFlags::DIRTY.bits() }
+
+    #[inline]
+    fn pte_set_dirty(&self, word: u64) -> u64 { word | crate::mmu::PteFlags::DIRTY.bits() }
 }
 
 /// Svpbmt field. `WC` and `NC` share an encoding, so `WC` reads back as `NC`.
@@ -484,3 +514,5 @@ impl Vector for Riscv64 {
 }
 // No port space. Devices are MMIO; the defaults load nothing.
 impl azos_arch_api::IoPorts for Riscv64 {}
+
+azos_arch_api::impl_intr_remap_unsupported!(Riscv64);

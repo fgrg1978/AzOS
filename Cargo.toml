@@ -27,12 +27,18 @@ exclude = [
     "userspace/tests/captest",
     # latbench — ring-3 syscall latency microbenchmark.
     "userspace/bench/latbench",
+    # mallocbench — the allocator under threads, one std source for AzOS and Linux.
+    "userspace/bench/mallocbench",
     "userspace/tests/abitest",
+    # ntest — the native system from ring 3, one module per kernel area.
+    "userspace/tests/ntest",
     # ipctest — ring-3 IPC probe: fast-path round trip, server impersonation,
     # and the shm/port/io_ring ownership gates.
     "userspace/tests/ipctest",
     # mempress — ring-3 memory pressure driver of the gate's reclaim rows.
     "userspace/tests/mempress",
+    # stress — ring-3 races from one seed, with what must hold checked after each.
+    "userspace/tests/stress",
     # vsbench — the same ring-3 work measured on Azos and on Linux/riscv64.
     # One shared core, two syscall backends; the binaries differ only in which
     # kernel they call.
@@ -293,6 +299,8 @@ exclude = [
     "tests/host/sync-tests",
     "tests/host/time-tests",
     "tests/host/sync-tests/shims/arch",
+    "tests/host/sync-tests/shims/ipc",
+    "tests/host/sync-tests/shims/sched",
     # pci-tests / dma-tests / iommu-tests — host-side tests for the new
     # crates (crates/drivers/pci, crates/drivers/dma, crates/drivers/iommu),
     # same pattern as drivers-tests: pulled #[path] modules + fakes.
@@ -355,6 +363,9 @@ exclude = [
     # ptpd: the PTP slave, a ring-3 image with its own [workspace]; ptpd-tests is its host suite.
     "userspace/services/ptpd",
     "tests/host/ptpd-tests",
+    # ntpd: the NTP client daemon, a ring-3 image with its own [workspace]; ntpd-tests is its host suite.
+    "userspace/services/ntpd",
+    "tests/host/ntpd-tests",
     # audiod: the audio server, a ring-3 image with its own [workspace]; audiod-tests is its host suite.
     "userspace/services/audiod",
     "tests/host/audiod-tests",
@@ -501,6 +512,9 @@ members = [
     "crates/domains/robot/telemetry",
     "crates/domains/robot/nav",
     "crates/core/libsys",
+    "crates/core/rt-core",
+    "userspace/lib/lx-sys",
+    "userspace/lib/posix-compat",
     "crates/core/ota",
     "crates/core/crypto",
     "crates/core/crypto/crng",
@@ -596,6 +610,15 @@ members = [
     "crates/core/relobj",
 ]
 
+# The unsafe rule (tools/lint/unsafe_rule.py): members take it with `[lints] workspace = true`.
+# Clippy is not part of the build, so its lint warns only where clippy runs; the lint tier
+# counts undocumented blocks instead.
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
 [workspace.dependencies]
 bitflags = "2"
 log = "0.4"
@@ -677,6 +700,9 @@ azos_flight_math = { path = "crates/lib/control/flight-math" }
 azos_telemetry = { path = "crates/domains/robot/telemetry" }
 azos_nav       = { path = "crates/domains/robot/nav" }
 azos_libsys    = { path = "crates/core/libsys" }
+azos_rt_core   = { path = "crates/core/rt-core" }
+azos_lx_sys    = { path = "userspace/lib/lx-sys" }
+azos_posix_compat = { path = "userspace/lib/posix-compat" }
 azos_ota       = { path = "crates/core/ota" }
 azos_scsi      = { path = "crates/drivers/scsi" }
 azos_trace     = { path = "crates/core/trace" }

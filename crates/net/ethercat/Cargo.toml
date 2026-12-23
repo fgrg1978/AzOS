@@ -12,3 +12,6 @@ name = "azos_ethercat"
 
 [dependencies]
 # No external dependencies.
+
+[lints]
+workspace = true

@@ -5,6 +5,7 @@
 //! On a refusal nothing of the operation happens, a `SAFETY_CAP_DENIED_TYPED`
 //! record is made (bounded per task, as every typed denial), and `[AUTHORITY] <cmd> REFUSED` prints only when that record was handed to the recorder.
 
+use azos_common::envelope::{setting_held, StopSetting};
 use azos_abi::cap::CapPerms;
 use azos_abi::power::*;
 use azos_devif::{outcome, Out};
@@ -21,6 +22,11 @@ impl Server {
         }
         self.0.deny_cmd(class, cmd);
         Err(Out::err(outcome::DENIED))
+    }
+
+    fn armed_for_flight(&self, cmd: &'static str) -> Out<()> {
+        azos_records::kwarn!("[POWER] {} REFUSED: the vehicle is armed for flight (tid {})", cmd, self.0.tid);
+        Out::err(outcome::REFUSED)
     }
 }
 
@@ -46,7 +52,8 @@ impl azos_devif::Power for Server {
             return o;
         }
         azos_records::kprintln!("[POWER] shutdown by tid {} (ring 3)", self.0.tid);
-        crate::handlers::power_off_orderly()
+        let crate::handlers::ArmedForFlight = crate::handlers::power_off_orderly();
+        self.armed_for_flight("shutdown")
     }
 
     fn reboot(&mut self) -> Out<()> {
@@ -54,7 +61,8 @@ impl azos_devif::Power for Server {
             return o;
         }
         azos_records::kprintln!("[POWER] reboot by tid {} (ring 3)", self.0.tid);
-        crate::handlers::reboot_orderly()
+        let crate::handlers::ArmedForFlight = crate::handlers::reboot_orderly();
+        self.armed_for_flight("reboot")
     }
 
     fn suspend(&mut self) -> Out<u32> {
@@ -103,6 +111,9 @@ impl azos_devif::Power for Server {
         }
         if !(POWER_SCHED_HZ_MIN..=POWER_SCHED_HZ_MAX).contains(&hz) {
             return Out::err(outcome::BAD_ARGUMENT);
+        }
+        if setting_held(StopSetting::TickRate { hz }) {
+            return Out::err(outcome::REFUSED);
         }
         azos_time::sched_hz_set(hz);
         azos_records::kprintln!("[SCHED] Scheduler rate set to {} Hz (tid {}, ring 3)", hz, self.0.tid);

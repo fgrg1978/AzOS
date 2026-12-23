@@ -440,6 +440,37 @@ fn only_unicast_for_other_hosts_is_forwarded() {
     assert_eq!(sent_by(MAC_W).len(), 1);
 }
 
+fn from_wire(pkt: &[u8], mac: [u8; 6], ip_: [u8; 4], eth_dst: [u8; 6]) {
+    ip::handle_wire(pkt, &mac, &ip_, &eth_dst);
+}
+
+#[test]
+fn foreign_l2_not_routed() {
+    let _g = begin();
+    let p = udp(HOST, REMOTE, 5000, 53, b"query");
+    let broadcast = crate::ethernet::MAC_BROADCAST;
+    let multicast = [0x01, 0x00, 0x5E, 0x00, 0x00, 0xFB];
+    let before = ip::foreign_l2_drops();
+    raw::reset();
+    for dst in [broadcast, multicast, HOST2_MAC] {
+        from_wire(&p, MAC_L, IP_L, dst);
+    }
+    assert!(nothing_on_the_wire(), "a frame not addressed to the router is not a routing request");
+    assert_eq!(ip::foreign_l2_drops() - before, 3, "each is counted");
+
+    from_wire(&p, MAC_L, IP_L, MAC_L);
+    assert_eq!(sent_by(MAC_W).len(), 1, "unicast to our MAC is routed");
+    assert_eq!(ip::foreign_l2_drops() - before, 3, "and is not counted");
+
+    let wan_port = sent_by(MAC_W)[0].pkt.sport();
+    let answer = udp(REMOTE, IP_W, 53, wan_port, b"answer");
+    raw::reset();
+    from_wire(&answer, MAC_W, IP_W, broadcast);
+    assert!(nothing_on_the_wire(), "a masqueraded reply in a broadcast frame is not translated");
+    from_wire(&answer, MAC_W, IP_W, MAC_W);
+    assert_eq!(sent_by(MAC_L).len(), 1, "the same reply to our MAC is");
+}
+
 #[test]
 fn udp_is_masqueraded_and_the_answer_is_translated_back() {
     let _g = begin();

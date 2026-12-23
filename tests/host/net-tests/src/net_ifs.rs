@@ -163,6 +163,113 @@ fn a_mask_with_a_hole_is_refused() {
     assert_eq!(ip::mask_prefix_len(&[255, 0, 255, 0]), None);
 }
 
+/// The one place an IPv4 address is written keeps the address of a live machine, whoever asks. An interface with none takes its first.
+///
+/// Mutants `live-address-moves`, `live-same-address-refused`, `live-first-address-refused`, `live-mask-moves`, `refused-address-in-tcp`, `assumed-address-kept-on`.
+#[test]
+fn live_machine_keeps_address() {
+    const MASK: [u8; 4] = [255, 255, 255, 0];
+    let _s = begin();
+    let m = crate::live_machine::Machine::new();
+    let setting = |n| ip::iface_get(n).map(|i| (i.ip, i.mask, i.gateway)).unwrap();
+    m.moves();
+    for other in [([10, 1, 0, 3], MASK, GW_B), (IP_B, [255, 255, 0, 0], GW_B), (IP_B, MASK, [0; 4]), ([0; 4], MASK, [0; 4])] {
+        assert!(!ip::iface_configure(2, other.0, other.1, other.2), "{other:?}");
+        assert_eq!((setting(2), m.refused()), ((IP_B, MASK, GW_B), 1));
+    }
+    assert!(ip::iface_configure(2, IP_B, MASK, GW_B), "the same setting is no change");
+    assert_eq!(ip::iface_attach(2, [0x02, 0xCC, 0, 0, 0, 3], 1500, [0; 16]), Some(3));
+    assert!(ip::iface_configure(3, [172, 16, 0, 2], MASK, [0; 4]), "it had no address to lose");
+    assert_eq!(m.refused(), 0);
+    ip::iface_assume(3);
+    assert!(ip::iface_configure(3, [172, 16, 0, 3], MASK, [0; 4]), "nobody was told of the built-in address");
+    assert!(!ip::iface_configure(3, [172, 16, 0, 4], MASK, [0; 4]), "the first address given is not kept");
+    m.stops();
+    assert!(ip::iface_configure(2, [192, 168, 7, 3], MASK, GW_B));
+    assert_eq!(setting(2).0, [192, 168, 7, 3]);
+    let net: String = include_str!("../../../../crates/net/stack/src/lib.rs").split_whitespace().collect();
+    assert!(net.contains("if!ip::iface_configure(PRIMARY_IF,ip,mask,gw){returnfalse;}"), "TCP takes an address the table refused");
+}
+
+/// Who, from which MAC, says it has which address: every broadcast request for its own sender's address.
+fn announced() -> Vec<([u8; 6], [u8; 4])> {
+    arp_frames().iter()
+        .filter(|f| dst_mac(f) == [0xFF; 6] && f[20..22] == [0, 1] && f[28..32] == f[38..42])
+        .map(|f| (src_mac(f), f[28..32].try_into().unwrap()))
+        .collect()
+}
+
+/// Another host claims our address, in a request or a reply. The link hears once in 10 s that it is ours, and the claim is never learned. A NIC of ours is no claimant, and the built-in address is not defended.
+///
+/// Mutants `claim-unanswered`, `claim-storm`, `claim-of-own-nic`, `assumed-address-defended`.
+#[test]
+fn claimed_address_is_defended() {
+    const SECOND: u64 = 10_000_000;
+    let _s = begin();
+    let claim = |op, sha| arp::handle(&arp_pkt(op, sha, IP_A, [0; 6], IP_A), &MAC_A, &IP_A);
+    raw::reset();
+    claim(1, MAC_B);
+    assert_eq!(announced(), vec![]);
+    claim(1, PEER_A_MAC);
+    assert_eq!(announced(), vec![(MAC_A, IP_A)], "the station believes the claimant");
+    for s in 0..10 {
+        azos_drv_irqchip::clint::set_test_time(T0 + s * SECOND);
+        claim(2, PEER_A_MAC);
+    }
+    assert_eq!(announced().len(), 1, "two hosts that answer each other flood the link");
+    arp::handle(&arp_pkt(1, PEER_B_MAC, IP_B, [0; 6], IP_B), &MAC_B, &IP_B);
+    assert_eq!(announced().last(), Some(&(MAC_B, IP_B)), "each interface answers for itself");
+    azos_drv_irqchip::clint::set_test_time(T0 + 10 * SECOND);
+    claim(2, PEER_A_MAC);
+    assert_eq!(announced().len(), 3);
+    assert_eq!((arp_frames().len(), arp::lookup_on(1, &IP_A)), (3, None));
+
+    ip::iface_assume(1);
+    azos_drv_irqchip::clint::set_test_time(T0 + 30 * SECOND);
+    claim(1, PEER_A_MAC);
+    assert_eq!(announced().len(), 3, "an address nobody gave it is taken from its owner");
+}
+
+/// The host the server gave our address to asks whether it is free, as RFC 5227 wants before it is used. It hears that it is not, and nothing is learned from it. The built-in address is nobody's, so it is not claimed.
+///
+/// Mutants `probe-unanswered`, `probe-for-assumed-address`, `probe-of-own-nic`.
+#[test]
+fn address_probe_is_answered() {
+    let _s = begin();
+    let probe = |sha| arp::handle(&arp_pkt(1, sha, [0; 4], [0; 6], IP_A), &MAC_A, &IP_A);
+    raw::reset();
+    probe(MAC_B);
+    assert_eq!(raw::count(), 0, "a NIC of ours takes no address");
+    probe(PEER_A_MAC);
+    let f = arp_frames();
+    assert_eq!(f.len(), 1, "the host takes our address");
+    assert_eq!((dst_mac(&f[0]), src_mac(&f[0]), &f[0][20..22]), (PEER_A_MAC, MAC_A, &[0u8, 2][..]));
+    assert_eq!((&f[0][28..32], &f[0][38..42]), (&IP_A[..], &[0u8; 4][..]));
+    assert_eq!((arp::lookup_on(1, &[0; 4]), arp::lookup_on(1, &IP_A)), (None, None));
+    ip::iface_assume(1);
+    probe(PEER_A_MAC);
+    assert_eq!(raw::count(), 1, "an address nobody gave it is kept from its owner");
+}
+
+/// The adapter comes back with another MAC and the address stays: the link hears the new one at once.
+///
+/// Mutants `new-mac-unsaid`, `announce-asks-gateway`.
+#[test]
+fn new_mac_is_announced() {
+    const AGAIN: [u8; 6] = [0x02, 0xBB, 0, 0, 0, 0x77];
+    let _s = begin();
+    raw::reset();
+    assert_eq!(ip::iface_attach(1, AGAIN, 1500, [0; 16]), Some(2));
+    arp::announce(2);
+    assert_eq!(announced(), vec![(AGAIN, IP_B)]);
+    assert_eq!(ip::iface_attach(2, [0x02, 0xCC, 0, 0, 0, 3], 1500, [0; 16]), Some(3));
+    arp::announce(3);
+    assert_eq!(announced().len(), 1, "it has no address to announce");
+    let net: String = include_str!("../../../../crates/net/stack/src/lib.rs").split_whitespace().collect();
+    let added = net.split("pubfnnet_nic_added(").nth(1).unwrap();
+    assert!(added.find("ip::iface_attach(").unwrap() < added.find("ifletSome(n)=ifindex{arp::announce(n);}").expect("a new MAC is not announced"));
+}
+
 #[test]
 fn connected_routes_pick_their_link_and_the_lease_default_takes_the_rest() {
     let _s = begin();

@@ -101,13 +101,27 @@ choice
         bool "Computers: Desktop (workstation, laptop, mini-PC)"
         help
           USE desktop on HWCLASS desktop, RT soft, hardened, demand paging;
-          VIRT hosted on x86_64 and aarch64.
+          USERLAND native; VIRT hosted on x86_64 and aarch64.
 
     config PRESET_SERVER
         bool "Computers: Server (rack server, cloud node, NAS)"
         help
           USE server on HWCLASS server (the Fleet cap tables), RT none,
-          hardened; VIRT hosted on x86_64 and aarch64.
+          hardened, USERLAND native; VIRT hosted on x86_64 and aarch64.
+
+    config PRESET_IA
+        bool "Computers: IA (intent environment)"
+        help
+          An exclusive profile, not an add-on: the same kernel and base as
+          every preset, with its own simplified graphic environment (apps
+          declare data, actions and a typed view and the system draws it).
+          On HWCLASS desktop, RT soft, hardened, USERLAND native (no Linux
+          personality by default), VIRT hosted on x86_64 and aarch64, the
+          Edge tables and the sealed shared system image as the desktop has
+          them. The profile does not exist on HWCLASS_EMBEDDED.
+          Every option of the IA layer (IA_*, AGENT*) sits in one
+          `if PRESET_IA` block, is declared with the mechanism that reads
+          it, and is invisible under every other preset.
 
     config PRESET_MICROVM
         bool "Computers: MicroVM (a guest of a hypervisor, virtio devices only)"

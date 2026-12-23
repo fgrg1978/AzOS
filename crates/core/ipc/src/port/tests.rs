@@ -180,14 +180,19 @@ fn out_of_range_and_boundary_port_ids_never_panic() {
     port_destroy(last);
 }
 
+/// Most sources one port holds in this build while the pool is untouched.
+fn table_room() -> usize {
+    __table_room_for_tests()
+}
+
 #[test]
-fn binding_is_bounded_by_port_max_sources() {
+fn bind_stops_at_table_room() {
     let _g = setup();
     let p = port_create(1).unwrap();
-    for i in 0..PORT_MAX_SOURCES {
+    for i in 0..table_room() {
         assert!(port_bind(p, PortSourceKind::Irq(i as u32), i as u64));
     }
-    assert!(!port_bind(p, PortSourceKind::Irq(99), 99));
+    assert!(!port_bind(p, PortSourceKind::Irq(99_999), 99));
 }
 
 #[test]
@@ -200,6 +205,8 @@ fn queued_events_are_bounded_and_polled_in_order() {
     for i in 0..PORT_MAX_SOURCES {
         assert_eq!(port_poll(p).unwrap().key, i as u64);
     }
+    let lost = port_poll(p).unwrap();
+    assert_eq!((lost.source_type, lost.code), (PORT_EVENT_OVERFLOW, 4));
     assert!(port_poll(p).is_none());
 }
 
@@ -211,6 +218,8 @@ use crate::cap_store;
 
 // `tests/host/ipc-tests`' scheduler shim maps a TID below `MAX_TASKS` to
 // the task-pool slot of the same number.
+/// The handle word a binding reports in its event, where no test reads it: a binding ends by its table slot and its source.
+const LABEL: u64 = 0x51;
 const A: u32 = 31;
 const B: u32 = 32;
 const C: u32 = 33;
@@ -461,7 +470,7 @@ fn waiter_state(tid: u32) -> WaiterState {
 /// half returns the event and deregisters.
 ///
 /// **Canaries.** Skip the registration in `port_wait_begin`: no wake is
-/// recorded. Wake through the broadcast `wake_by_port` in
+/// recorded. Wake through a sweep of the pool in
 /// `Detached::wake`: no TID-directed wake is recorded.
 #[test]
 fn an_event_between_the_poll_and_the_block_wakes_the_waiter_and_is_returned() {
@@ -798,7 +807,7 @@ fn bind_spends_one_source_use() {
     let cap = Cap::<IoRing>::from_raw(h);
     let obj = cap_store::with_table(A, |t| t.get_op(cap, CapPerms::READ, op)).unwrap().unwrap();
     let kind = PortSourceKind::Ring(obj);
-    let (link, _) = port_bind_object_as(r, kind, h.0, 7, cap_store::table_slot(A)).unwrap();
+    let (link, _) = port_bind_object_as(r, kind, LABEL, 7, cap_store::table_slot(A)).unwrap();
     cap_store::with_table(A, |t| {
         assert!(source_still_held(t, cap, obj, op));
         assert_eq!(t.get_op(cap, CapPerms::READ, op), Err(CapError::Revoked));
@@ -861,6 +870,8 @@ fn full_fault_drops_newest() {
     for key in 1..=PORT_MAX_SOURCES as u64 {
         assert_eq!(port_poll_ref(r).unwrap().key, key);
     }
+    let lost = port_poll_ref(r).unwrap();
+    assert_eq!((lost.source_type, lost.code), (PORT_EVENT_OVERFLOW, 1));
     assert_eq!(port_poll_ref(r), Err(PortCapError::Empty));
     port_destroy_ref(r).unwrap();
 }
@@ -936,17 +947,17 @@ fn a_channel_source_is_edge_triggered_and_coalesced() {
     assert!(added);
     assert!(port_has_events(LAYOUT.idx(r)) == false);
     for _ in 0..3 {
-        assert!(port_signal_ring(link, 0x0C01));
+        assert!(port_signal_ring(link, 0x0C01, lend::Hand::NOTHING));
     }
     assert!(port_has_events(LAYOUT.idx(r)), "a pending source counts as an event");
-    assert_eq!(port_poll_ref(r), Ok(PortEvent { key: 0xC0, source_type: PORT_EVENT_RING, source_id: 0x77, code: 0, cpu: 0 }));
+    assert_eq!(port_poll_ref(r), Ok(PortEvent { key: 0xC0, source_type: PORT_EVENT_RING, source_id: 0x77, code: 3, cpu: 0 }));
     assert_eq!(port_poll_ref(r), Err(PortCapError::Empty), "three sends, one event");
-    assert!(port_signal_ring(link, 0x0C01));
+    assert!(port_signal_ring(link, 0x0C01, lend::Hand::NOTHING));
     assert_eq!(port_poll_ref(r).map(|e| e.key), Ok(0xC0), "a send after the event is another");
 
     let (rl, _) = port_bind_object(r, RING, 0x55, 0xA0).expect("bind ring");
-    assert!(port_signal_ring(rl, 0x0A01));
-    assert_eq!(port_poll_ref(r), Ok(PortEvent { key: 0xA0, source_type: PORT_EVENT_RING, source_id: 0x55, code: 0, cpu: 0 }));
+    assert!(port_signal_ring(rl, 0x0A01, lend::Hand::NOTHING));
+    assert_eq!(port_poll_ref(r), Ok(PortEvent { key: 0xA0, source_type: PORT_EVENT_RING, source_id: 0x55, code: 1, cpu: 0 }));
 }
 
 /// A signal through a link that no longer names a live source answers
@@ -996,10 +1007,10 @@ fn the_source_table_is_bounded_and_one_object_takes_one_slot() {
     assert!(port_signal(first, CH));
     assert_eq!(port_poll_ref(r).map(|e| (e.key, e.source_id)), Ok((0x11, 2)), "the new key and handle");
 
-    for i in 1..PORT_MAX_SOURCES as u32 {
+    for i in 1..table_room() as u32 {
         port_arm_timer(r, 0x100 + i as u64, u64::MAX).expect("room");
     }
-    assert_eq!(sources(r), PORT_MAX_SOURCES);
+    assert_eq!(sources(r), table_room());
     assert_eq!(port_bind_object(r, CH2, 3, 3).err(), Some(PortCapError::Full));
     assert_eq!(port_arm_timer(r, 0x999, 5), Err(PortCapError::Full));
 
@@ -1008,7 +1019,7 @@ fn the_source_table_is_bounded_and_one_object_takes_one_slot() {
     let (l2, added) = port_bind_object(r, CH2, 3, 3).unwrap();
     assert!(added, "the freed slot takes it");
     port_unbind_link(l2, CH2);
-    assert_eq!(sources(r), PORT_MAX_SOURCES - 1, "the undo freed it");
+    assert_eq!(sources(r), table_room() - 1, "the undo freed it");
 }
 
 /// A call notice (`port_post_notice`, the endpoint's cancel and timeout
@@ -1024,15 +1035,15 @@ fn a_call_notice_is_one_queued_event_with_the_bindings_key() {
     const EP: PortSourceKind = PortSourceKind::Endpoint(0x55);
     let r = port_create_ref(A as usize).expect("create");
     let (link, _) = port_bind_object(r, EP, 9, 0x77).expect("bind");
-    assert!(port_post_notice(link, EP, PORT_EVENT_CALL_NOTICE, 125, 0xABCD));
+    assert!(port_post_notice(link, EP, PORT_EVENT_CALL_NOTICE, 125, 7 << 32 | 0xABCD, lend::Hand::NOTHING));
     let e = port_poll_ref(r).expect("the notice");
-    assert_eq!((e.key, e.source_type, e.source_id, e.code), (0x77, PORT_EVENT_CALL_NOTICE, 0xABCD, 125));
+    assert_eq!((e.key, e.source_type, e.source_id, e.code), (0x77, PORT_EVENT_CALL_NOTICE, 7 << 32 | 0xABCD, 125));
     assert_eq!(port_poll_ref(r), Err(PortCapError::Empty), "one event per notice");
     assert!(port_link_valid(link, EP), "the endpoint stays bound");
-    assert!(!port_post_notice(link, PortSourceKind::Endpoint(0x56), PORT_EVENT_CALL_NOTICE, 110, 1), "another endpoint");
-    assert!(!port_post_notice(PortLink::NONE, EP, PORT_EVENT_CALL_NOTICE, 110, 1));
+    assert!(!port_post_notice(link, PortSourceKind::Endpoint(0x56), PORT_EVENT_CALL_NOTICE, 110, 1, lend::Hand::NOTHING), "another endpoint");
+    assert!(!port_post_notice(PortLink::NONE, EP, PORT_EVENT_CALL_NOTICE, 110, 1, lend::Hand::NOTHING));
     assert_eq!(port_destroy_ref(r), Ok(()));
-    assert!(!port_post_notice(link, EP, PORT_EVENT_CALL_NOTICE, 110, 1), "the port is gone");
+    assert!(!port_post_notice(link, EP, PORT_EVENT_CALL_NOTICE, 110, 1, lend::Hand::NOTHING), "the port is gone");
 }
 
 fn fill_queue(r: u32) {
@@ -1071,16 +1082,88 @@ fn notice_full_queue_reports_drop() {
     let (link, _) = port_bind_object(r, EP, 9, 0x77).expect("bind");
     fill_queue(r);
     let drops = port_queue_drops();
-    assert!(!port_post_notice(link, EP, PORT_EVENT_CALL_NOTICE, 125, 0xABCD), "a dropped notice reported as posted");
+    assert!(!port_post_notice(link, EP, PORT_EVENT_CALL_NOTICE, 125, 0xABCD, lend::Hand::NOTHING), "a dropped notice reported as posted");
     assert_eq!(port_queue_drops(), drops + 1);
     assert!(port_link_valid(link, EP), "the source stays bound");
     let mut taken = 0;
     while let Ok(e) = port_poll_ref(r) {
         assert_ne!(e.source_type, PORT_EVENT_CALL_NOTICE, "the dropped notice came out");
-        taken += 1;
+        taken += usize::from(e.source_type != PORT_EVENT_OVERFLOW);
     }
     assert_eq!(taken, PORT_MAX_SOURCES);
-    assert!(port_post_notice(link, EP, PORT_EVENT_CALL_NOTICE, 125, 0xABCD), "the drained queue takes it");
+    assert!(port_post_notice(link, EP, PORT_EVENT_CALL_NOTICE, 125, 0xABCD, lend::Hand::NOTHING), "the drained queue takes it");
+}
+
+/// A reader whose port dropped events is told: once the queue is drained it gets one
+/// `PORT_EVENT_OVERFLOW` carrying how many were dropped, and the next poll finds the port empty.
+/// A wait that finds nothing else returns it at once, and a port with the notice owed has events.
+///
+/// **Canary** `port-overflow-silent-canary` (`overflow_locked` returns nothing): the reader never learns.
+#[test]
+fn reader_told_of_dropped_events() {
+    let _g = setup();
+    let r = port_create_ref(A as usize).expect("create");
+    fill_queue(r);
+    for k in 0..3 {
+        assert_eq!(port_queue_event_ref(r, evt(100 + k)), Err(PortCapError::Full));
+    }
+    for k in 0..PORT_MAX_SOURCES as u64 {
+        assert_eq!(port_poll_ref(r).map(|e| e.key), Ok(k), "the queued events come first, in order");
+    }
+    assert!(port_has_events(LAYOUT.idx(r)), "the notice is owed");
+    let e = port_poll_ref(r).expect("the overflow notice");
+    assert_eq!((e.source_type, e.code, e.key, e.source_id), (PORT_EVENT_OVERFLOW, 3, 0, 0));
+    assert_eq!(port_poll_ref(r).err(), Some(PortCapError::Empty), "told once");
+    assert!(!port_has_events(LAYOUT.idx(r)));
+    assert_eq!(port_queue_event_ref(r, evt(7)), Ok(()), "and the queue takes events again");
+}
+
+/// The count of dropped events saturates and a notice that was dequeued but not copied out
+/// goes back to the front of the queue with its count.
+///
+/// **Canary.** Make `lost` a plain `+ 1`: the count wraps to 0 and the reader is not told (debug builds panic).
+#[test]
+fn dropped_count_survives_faulted_copy() {
+    let _g = setup();
+    let r = port_create_ref(A as usize).expect("create");
+    fill_queue(r);
+    for _ in 0..70_000u32 {
+        let _ = port_queue_event_ref(r, evt(9));
+    }
+    for _ in 0..PORT_MAX_SOURCES {
+        port_poll_ref(r).expect("queued");
+    }
+    assert_eq!(port_poll_deliver(r, 0, |_| false), Ok(false), "the copy faulted");
+    let e = port_poll_ref(r).expect("the notice went back");
+    assert_eq!((e.source_type, e.code), (PORT_EVENT_OVERFLOW, u16::MAX));
+}
+
+/// An event a faulted copy puts back at the head of a queue that filled meanwhile pushes the
+/// newest one out; that loss is owed to the reader like any other.
+///
+/// **Canary.** Drop the count in `requeue_front_locked`: the notice is never delivered.
+#[test]
+fn requeue_push_out_is_counted() {
+    let _g = setup();
+    let r = port_create_ref(A as usize).expect("create");
+    assert_eq!(port_queue_event_ref(r, evt(1000)), Ok(()));
+    let copy = |_: &PortEvent| {
+        fill_queue(r);
+        false
+    };
+    assert_eq!(port_poll_deliver(r, 0, copy), Ok(false));
+    let mut keys = Vec::new();
+    let mut lost = 0;
+    while let Ok(e) = port_poll_ref(r) {
+        if e.source_type == PORT_EVENT_OVERFLOW {
+            lost = e.code;
+        } else {
+            keys.push(e.key);
+        }
+    }
+    assert_eq!(keys.len(), PORT_MAX_SOURCES);
+    assert_eq!(keys[0], 1000, "the event goes back first");
+    assert_eq!(lost, 1, "the newest one was pushed out");
 }
 
 /// A gone notice with no free table slot rides the queue, and with the
@@ -1095,7 +1178,7 @@ fn gone_notice_no_room_drops() {
     }
     let _g = setup();
     let r = port_create_ref(A as usize).expect("create");
-    for i in 0..PORT_MAX_SOURCES as u32 {
+    for i in 0..table_room() as u32 {
         assert!(port_bind(LAYOUT.idx(r), PortSourceKind::Irq(100 + i), i as u64));
     }
     let epoch = port_live_epoch(r).unwrap();
@@ -1126,7 +1209,9 @@ fn post_full_queue_says_so() {
     assert!(!port_queue_event_bound(r, epoch.wrapping_add(1), evt(5)));
     let mut keys = Vec::new();
     while let Ok(e) = port_poll_ref(r) {
-        keys.push(e.key);
+        if e.source_type != PORT_EVENT_OVERFLOW {
+            keys.push(e.key);
+        }
     }
     assert_eq!(keys, (0..PORT_MAX_SOURCES as u64).collect::<Vec<_>>(), "only the first events queued");
     assert_eq!(port_post_event_bound(r, epoch, evt(6)), PortPost::Queued);
@@ -1276,8 +1361,8 @@ fn a_binding_dies_when_its_capability_is_revoked_and_survives_a_move() {
     let slot_b = cap_store::table_slot(B).expect("B's table");
     let ca: Cap<ChannelTarget> = cap_store::grant(A, CapPerms::RW_DELEGATE, 0x0C01).expect("grant");
     let cb: Cap<ChannelTarget> = cap_store::grant(A, CapPerms::RW_DELEGATE, 0x0C02).expect("grant");
-    let (la, _) = port_bind_object_as(r, CH_A, ca.raw().as_raw(), 0xA, Some(slot_a)).expect("bind a");
-    let (lb, _) = port_bind_object_as(r, CH_B, cb.raw().as_raw(), 0xB, Some(slot_a)).expect("bind b");
+    let (la, _) = port_bind_object_as(r, CH_A, LABEL, 0xA, Some(slot_a)).expect("bind a");
+    let (lb, _) = port_bind_object_as(r, CH_B, LABEL, 0xB, Some(slot_a)).expect("bind b");
     assert_eq!(port_cap_bound_count(), 2);
 
     // MOVE: the binding follows the capability into B's table.
@@ -1334,7 +1419,7 @@ fn a_send_only_capability_revoke_or_move_keeps_the_binding() {
     let send: Cap<EpTarget> = cap_store::grant(A, CapPerms::WRITE, 0x0E01).expect("grant");
     let send2: Cap<EpTarget> =
         cap_store::grant(A, CapPerms::WRITE.union(CapPerms::TRANSFER), 0x0E01).expect("grant");
-    let (l, _) = port_bind_object_as(r, EP, recv.raw().as_raw(), 0xE, Some(slot_a)).expect("bind");
+    let (l, _) = port_bind_object_as(r, EP, LABEL, 0xE, Some(slot_a)).expect("bind");
     cap_store::revoke(A, send);
     assert!(port_link_valid(l, EP), "a send capability's revoke freed the receive one's binding");
     cap_store::move_cap(A, B, send2.raw(), None).expect("move");
@@ -1347,7 +1432,7 @@ fn a_send_only_capability_revoke_or_move_keeps_the_binding() {
     // A move that drops READ is the binding capability's revoke.
     const EP2: PortSourceKind = PortSourceKind::Endpoint(0x0E02);
     let recv2: Cap<EpTarget> = cap_store::grant(A, CapPerms::RW_DELEGATE, 0x0E02).expect("grant");
-    let (l2, _) = port_bind_object_as(r, EP2, recv2.raw().as_raw(), 0xF, Some(slot_a)).expect("bind");
+    let (l2, _) = port_bind_object_as(r, EP2, LABEL, 0xF, Some(slot_a)).expect("bind");
     cap_store::move_cap(A, B, recv2.raw(), Some(CapPerms::WRITE)).expect("move");
     assert!(!port_link_valid(l2, EP2), "a move that dropped READ kept the binding alive");
     assert_eq!(port_cap_bound_count(), 0);
@@ -1376,7 +1461,8 @@ fn a_binding_without_a_binder_is_not_tied_to_any_capability() {
 }
 
 /// An endpoint's calls source reports one event for any number of
-/// signals before it is taken, with the capability's handle as its id.
+/// signals before it is taken, with the capability's handle as its id and the
+/// number of signals as its code.
 #[test]
 fn a_calls_source_reports_once_per_signal_batch() {
     let _g = setup();
@@ -1387,7 +1473,7 @@ fn a_calls_source_reports_once_per_signal_batch() {
     assert!(port_signal(link, PortSourceKind::Calls(ep)));
     assert!(port_signal(link, PortSourceKind::Calls(ep)));
     let e = port_poll_ref(r).unwrap();
-    assert_eq!((e.source_type, e.key, e.source_id, e.code), (PORT_EVENT_CALLS, 0xCA11, 0x44, 0));
+    assert_eq!((e.source_type, e.key, e.source_id, e.code), (PORT_EVENT_CALLS, 0xCA11, 0x44, 2));
     assert_eq!(port_poll_ref(r), Err(PortCapError::Empty), "coalesced");
     assert!(!port_signal(link, PortSourceKind::Endpoint(ep)), "the notices are another source");
 }
@@ -1408,7 +1494,7 @@ fn a_doorbell_reaches_the_ports_bound_to_its_word() {
     port_ring_doorbell(obj, off);
     port_ring_doorbell(obj, off);
     let e = port_poll_ref(a).expect("the doorbell rang");
-    assert_eq!((e.source_type, e.key, e.source_id), (PORT_EVENT_DOORBELL, 0xB0, 3));
+    assert_eq!((e.source_type, e.key, e.source_id, e.code), (PORT_EVENT_DOORBELL, 0xB0, 3, 2), "the code counts the rings");
     assert_eq!(port_poll_ref(a), Err(PortCapError::Empty), "coalesced");
     assert_eq!(port_poll_ref(b).map(|e| e.key), Ok(0xB1));
     port_destroy_ref(b).unwrap();
@@ -1444,11 +1530,11 @@ fn a_freed_doorbell_leaves_the_filter_with_nothing_to_look_up() {
 fn a_full_port_does_not_take_another_tasks_doorbell() {
     let _g = setup();
     let (hog, inputd) = (port_create_ref(1).unwrap(), port_create_ref(2).unwrap());
-    for k in 0..PORT_MAX_SOURCES as u32 {
-        port_bind_doorbell(hog, 0x0100 + k, 0, 1, 1, None).unwrap();
+    for k in 0..table_room() as u32 {
+        port_bind_doorbell(hog, 0x0100_0000 + k, 0, 1, 1, None).unwrap();
     }
-    assert_eq!(port_bind_doorbell(hog, 0x0200, 0, 1, 1, None), Err(PortCapError::Full), "its own table is full");
-    assert_eq!(port_bind_doorbell(inputd, 0x0300, 0, 1, 1, None), Ok(()), "another port still binds");
+    assert_eq!(port_bind_doorbell(hog, 0x0200_0000, 0, 1, 1, None), Err(PortCapError::Full), "its own table is full");
+    assert_eq!(port_bind_doorbell(inputd, 0x0300_0000, 0, 1, 1, None), Ok(()), "another port still binds");
 }
 
 /// A revoked region capability takes its doorbell with it.
@@ -1515,7 +1601,7 @@ fn a_domains_end_reaches_every_port_bound_to_it_and_no_other() {
     port_bind_domain(c, 0x0002_0001, 1, 0xC, None).unwrap();
     port_domain_gone(0x0001_0001, -9);
     let (ea, eb) = (port_poll_ref(a).unwrap(), port_poll_ref(b).unwrap());
-    assert_eq!((ea.key, ea.source_id), (0xA, (-9i32) as u32));
+    assert_eq!((ea.key, ea.source_id), (0xA, u64::from((-9i32) as u32)));
     assert_eq!(eb.key, 0xB);
     assert_eq!(port_poll_ref(c), Err(PortCapError::Empty), "another Domain's port hears nothing");
 }
@@ -1579,7 +1665,7 @@ fn last_read_close_drops_binding() {
     let slot_a = cap_store::table_slot(A).expect("A's table");
     let one: Cap<DomTarget> = cap_store::grant(A, CapPerms::RW, DOM).expect("grant");
     let two: Cap<DomTarget> = cap_store::grant(A, CapPerms::READ, DOM).expect("grant");
-    port_bind_domain(r, DOM, one.raw().as_raw(), 0xD, Some(slot_a)).unwrap();
+    port_bind_domain(r, DOM, LABEL, 0xD, Some(slot_a)).unwrap();
     let closed = cap_store::close(A, one.raw(), ty::DOMAIN).expect("a live handle");
     assert!(!closed.last_read, "another READ handle remains");
     assert_eq!(DOMAIN_BOUND.load(Ordering::Relaxed), before + 1, "the binding stays with it");
@@ -1591,7 +1677,7 @@ fn last_read_close_drops_binding() {
 
     const EP: PortSourceKind = PortSourceKind::Endpoint(0x0E07);
     let recv: Cap<EpTarget> = cap_store::grant(A, CapPerms::RW, 0x0E07).expect("grant");
-    let (l, _) = port_bind_object_as(r, EP, recv.raw().as_raw(), 0xE, Some(slot_a)).expect("bind");
+    let (l, _) = port_bind_object_as(r, EP, LABEL, 0xE, Some(slot_a)).expect("bind");
     assert_eq!(cap_store::close(A, recv.raw(), ty::DOMAIN), None, "a close names its kind");
     assert!(cap_store::close(A, recv.raw(), ty::ENDPOINT).is_some());
     assert!(!port_link_valid(l, EP), "the endpoint's binding went with its last READ capability");
@@ -1688,4 +1774,768 @@ fn slots_own_their_cache_lines() {
     let at = |i: usize| &SLOTS[i] as *const PortSlot as usize;
     assert_eq!(at(0) % 64, 0, "and starts on one");
     assert_eq!(at(1) - at(0), size);
+}
+
+const VS: PortSourceKind = PortSourceKind::Vsync;
+
+/// A bound producer's posts take its reserved entry, not the bounded queue:
+/// with the queue full the event still arrives, once, with the count of the
+/// posts, and nothing is dropped or counted.
+///
+/// **Canary** `port-bound-post-fifo-canary`: the posts take the full queue and
+/// the event is lost.
+#[test]
+fn reserved_post_survives_full_queue() {
+    let _g = setup();
+    let r = port_create_ref(A as usize).unwrap();
+    let epoch = port_live_epoch(r).unwrap();
+    assert_eq!(port_reserve(r, epoch, VS, 0x5C, B), Ok(true));
+    assert_eq!(port_reserve(r, epoch, VS, 0x5D, B), Ok(false), "a second reserve only replaces the key");
+    fill_queue(r);
+    let drops = port_queue_drops();
+    for seq in 1..=3 {
+        assert_eq!(port_post_bound(r, epoch, VS, B, seq, 2), PortPost::Queued);
+    }
+    assert_eq!(port_queue_drops(), drops, "nothing was refused");
+    let mut seen = None;
+    while let Ok(e) = port_poll_ref(r) {
+        if e.key == 0x5D {
+            seen = Some((e.source_type, e.source_id, e.code, e.cpu));
+        }
+    }
+    assert_eq!(seen, Some((PORT_EVENT_FRAME, 3, 3, 2)), "one event: the last id, the count of three");
+    assert_eq!(port_poll_ref(r), Err(PortCapError::Empty));
+}
+
+/// The count of a burst saturates at `u16::MAX` and starts again once taken.
+///
+/// **Canary.** Let the count wrap in `port_post_bound`: the burst reads 4464.
+#[test]
+fn bound_count_saturates() {
+    let _g = setup();
+    let r = port_create_ref(A as usize).unwrap();
+    let epoch = port_live_epoch(r).unwrap();
+    port_reserve(r, epoch, VS, 1, B).unwrap();
+    for _ in 0..70_000 {
+        port_post_bound(r, epoch, VS, B, 0, 0);
+    }
+    assert_eq!(port_poll_ref(r).map(|e| e.code), Ok(u16::MAX));
+    port_post_bound(r, epoch, VS, B, 0, 0);
+    assert_eq!(port_poll_ref(r).map(|e| e.code), Ok(1));
+}
+
+/// A post finds `Gone` for a port that is gone, another epoch, an entry that
+/// was never reserved and one that was released; a producer stops on `Gone`
+/// and on nothing else.
+///
+/// **Canary.** Answer `Full` where the entry is missing: the `Gone` rows go red.
+#[test]
+fn post_finds_gone_not_full() {
+    let _g = setup();
+    let r = port_create_ref(A as usize).unwrap();
+    let epoch = port_live_epoch(r).unwrap();
+    assert_eq!(port_post_bound(r, epoch, VS, B, 0, 0), PortPost::Gone, "never reserved");
+    port_reserve(r, epoch, VS, 1, B).unwrap();
+    assert_eq!(port_post_bound(r, epoch, VS, C, 0, 0), PortPost::Gone, "another binder's");
+    assert_eq!(port_post_bound(r, epoch.wrapping_add(1), VS, B, 0, 0), PortPost::Gone, "another epoch");
+    port_release_bound(r, epoch, VS, B);
+    assert_eq!(port_post_bound(r, epoch, VS, B, 0, 0), PortPost::Gone, "released");
+    port_reserve(r, epoch, VS, 1, B).unwrap();
+    port_destroy_ref(r).unwrap();
+    assert_eq!(port_post_bound(r, epoch, VS, B, 0, 0), PortPost::Gone, "the port is gone");
+    assert_eq!(port_reserve(r, epoch, VS, 1, B), Err(PortCapError::Cap(CapError::Stale)));
+}
+
+/// A reserve is the binder's: the table's room, then the binder's quota, then
+/// the share the owner keeps, each refused as `Full` to the one that asks.
+///
+/// **Canary.** Count the quota against the port's owner, or drop it: the
+/// second binder takes the room and the owner's reserve answers `Full`.
+#[test]
+fn reserve_is_bounded_per_binder() {
+    let _g = setup();
+    if table_room() < PORT_SOURCES_CAP {
+        return;
+    }
+    let r = port_create_ref(A as usize).unwrap();
+    let epoch = port_live_epoch(r).unwrap();
+    let q = BINDER_QUOTA as u32;
+    for i in 0..q {
+        assert_eq!(port_reserve(r, epoch, PortSourceKind::Irq(i), 1, B), Ok(true));
+    }
+    assert_eq!(port_reserve(r, epoch, PortSourceKind::Irq(q), 1, B), Err(PortCapError::Full), "past the quota");
+    assert_eq!(port_reserve(r, epoch, PortSourceKind::Irq(0), 2, B), Ok(false), "a repeat takes no room");
+    let mut foreign = q as usize;
+    let mut who = C;
+    'binders: loop {
+        for i in 0..q {
+            match port_reserve(r, epoch, PortSourceKind::Irq(1000 * who + i), 1, who) {
+                Ok(true) => foreign += 1,
+                Err(PortCapError::Full) => break 'binders,
+                other => panic!("{other:?}"),
+            }
+        }
+        who += 1;
+        assert!(who < C + 64, "the owner's share never held");
+    }
+    assert!(foreign + BINDER_QUOTA >= PORT_SOURCES_CAP, "refused only once the owner's share was at stake");
+    for i in 0..q {
+        assert_eq!(port_reserve(r, epoch, PortSourceKind::Irq(900_000 + i), 1, A), Ok(true), "the owner still reserves");
+    }
+}
+
+/// Every way an entry's holder ends gives it back: the binder's exit, and the
+/// owner's exit with the port.
+///
+/// **Canary.** Drop the sweep in `port_release_all`: the binder's entries stay
+/// and the post after its exit still finds one.
+#[test]
+fn reserved_entries_end_with_holders() {
+    let _g = setup();
+    let r = port_create_ref(A as usize).unwrap();
+    let epoch = port_live_epoch(r).unwrap();
+    port_reserve(r, epoch, VS, 1, B).unwrap();
+    port_reserve(r, epoch, PortSourceKind::Lazy, 1, B).unwrap();
+    port_reserve(r, epoch, PortSourceKind::Vm(5), 1, C).unwrap();
+    port_release_all(B);
+    assert_eq!(port_post_bound(r, epoch, VS, B, 0, 0), PortPost::Gone);
+    assert_eq!(port_post_bound(r, epoch, PortSourceKind::Lazy, B, 0, 0), PortPost::Gone);
+    assert_eq!(port_post_bound(r, epoch, PortSourceKind::Vm(5), C, 0, 0), PortPost::Queued, "another binder's stays");
+    port_release_all(A);
+    assert_eq!(port_post_bound(r, epoch, PortSourceKind::Vm(5), C, 0, 0), PortPost::Gone, "the port went with its owner");
+    let again = port_create_ref(A as usize).unwrap();
+    let epoch = port_live_epoch(again).unwrap();
+    for i in 0..PORT_MAX_SOURCES as u32 {
+        assert_eq!(port_reserve(again, epoch, PortSourceKind::Irq(i), 1, A), Ok(true), "no entry leaked: {i}");
+    }
+}
+
+/// The end of a reserved producer takes its entry, so a full table and a full
+/// queue cannot lose it; without an entry it is the plain notice.
+///
+/// **Canary.** Post the end through `port_post_gone` only: the reserved row goes red.
+#[test]
+fn bound_end_keeps_its_entry() {
+    if !azos_limits::IPC_PORT_NOTICES {
+        return;
+    }
+    let _g = setup();
+    let r = port_create_ref(A as usize).unwrap();
+    let epoch = port_live_epoch(r).unwrap();
+    port_reserve(r, epoch, VS, 0x5C, B).unwrap();
+    for i in 0..table_room() as u32 - 1 {
+        assert!(port_bind(LAYOUT.idx(r), PortSourceKind::Irq(100 + i), 0));
+    }
+    fill_queue(r);
+    assert!(port_bound_gone(r, epoch, VS, B, 0x5C, 9, 4), "the entry takes it");
+    assert!(!port_bound_gone(r, epoch, PortSourceKind::Irq(7), B, 0x77, 7, 4), "no entry, no slot, no room: lost");
+    let mut seen = None;
+    while let Ok(e) = port_poll_ref(r) {
+        if e.key == 0x5C {
+            seen = Some((e.source_type, e.source_id, e.code));
+        }
+    }
+    assert_eq!(seen, Some((PORT_EVENT_SOURCE_GONE, 9, 4)));
+}
+
+/// A one-off notice finds a full queue and says so to its producer, which
+/// counts it.
+///
+/// **Canary.** Answer `true` after the drop in `port_post_notice`: the `false` row goes red.
+#[test]
+fn notice_full_reports_full() {
+    let _g = setup();
+    let r = port_create_ref(A as usize).unwrap();
+    let (link, _) = port_bind_object(r, CH, 0, 0xC).unwrap();
+    assert!(port_post_notice(link, CH, PORT_EVENT_CALL_NOTICE, 5, 1, lend::Hand::NOTHING), "room");
+    assert_eq!(port_poll_ref(r).map(|e| e.source_type), Ok(PORT_EVENT_CALL_NOTICE));
+    fill_queue(r);
+    let drops = port_queue_drops();
+    assert!(!port_post_notice(link, CH, PORT_EVENT_CALL_NOTICE, 5, 1, lend::Hand::NOTHING));
+    assert_eq!(port_queue_drops(), drops + 1);
+}
+
+/// **A refused grant's rollback destroys the port it created and no other.** The creator's
+/// reference is `(slot 0, last generation)`. Before the grant resolves, that port goes, the slot
+/// wraps, and another task draws the same packed reference under the next epoch: the rollback
+/// must leave that port alone.
+///
+/// **Canary** `create-rollback-epochless-canary`: the rollback compares the generation alone and
+/// destroys the other task's port.
+#[test]
+fn grant_rollback_spares_wrapped_port() {
+    let _g = setup();
+    fresh_tables();
+    __port_set_next_gen_for_tests(0, LAYOUT.gen_max());
+    let mut theirs = 0;
+    let made = create_granted(A, false, |r| {
+        assert_eq!((LAYOUT.idx(r), LAYOUT.gen(r)), (0, LAYOUT.gen_max()), "precondition: the last generation of slot 0");
+        assert!(port_destroy_ref(r).is_ok());
+        let wrapped = port_create_ref(B as usize).expect("the slot wraps and is reused");
+        assert_eq!(LAYOUT.gen(wrapped), 1);
+        assert!(port_destroy_ref(wrapped).is_ok());
+        __port_set_next_gen_for_tests(0, LAYOUT.gen_max());
+        theirs = port_create_ref(B as usize).expect("create");
+        assert_eq!(theirs, r, "precondition: the same packed reference again");
+        None
+    });
+    assert!(made.is_none());
+    assert_eq!(port_owner(0), B as usize, "the other task's port survived the rollback");
+    assert_eq!(port_ref(0), Some(theirs));
+}
+
+/// The rollback still frees the port when nothing intervened.
+#[test]
+fn refused_grant_destroys_its_port() {
+    let _g = setup();
+    fresh_tables();
+    let made = create_granted(A, false, |r| {
+        assert_eq!(port_owner(LAYOUT.idx(r)), A as usize);
+        None
+    });
+    assert!(made.is_none());
+    assert_eq!(port_owner(0), usize::MAX, "the port went with the refused grant");
+}
+
+/// Entries a take or a wait reads between two readings of the table's counter.
+fn visited(f: impl FnOnce()) -> usize {
+    let before = table::visits();
+    f();
+    table::visits() - before
+}
+
+/// A take reads the head of the ready list and nothing else, however many sources are
+/// bound: the cost is the same with one source and with a thousand.
+///
+/// **Canary.** `port-ready-scan-canary`: the take scans the table for a ready entry.
+#[test]
+fn take_visits_one_entry() {
+    let _g = setup();
+    let r = port_create_ref(A as usize).unwrap();
+    let epoch = port_live_epoch(r).unwrap();
+    port_reserve(r, epoch, VS, 7, A).unwrap();
+    port_post_bound(r, epoch, VS, A, 1, 0);
+    let quiet = visited(|| assert!(port_poll_ref(r).is_ok()));
+    for i in 0..table_room().min(1000) - 3 {
+        assert!(port_bind(LAYOUT.idx(r), PortSourceKind::Irq(5000 + i as u32), 0));
+    }
+    let last = PortSourceKind::Vm(9);
+    port_reserve(r, epoch, last, 8, A).unwrap();
+    assert_eq!(port_post_bound(r, epoch, last, A, 2, 0), PortPost::Queued);
+    let busy = visited(|| assert_eq!(port_poll_ref(r).map(|e| e.source_id), Ok(2)));
+    assert_eq!(busy, quiet, "the same reads with the table full of sources");
+    assert!(busy <= 8, "{busy} entries read");
+}
+
+/// Binding past the port's own entries takes a chunk of the pool and charges the
+/// Domain that binds, never the port's owner; a bind its Domain cannot pay for
+/// is `Full`, takes nothing and leaves the pool as it was; the entries and the
+/// charge go when the binder does.
+///
+/// **Canary.** Charge the owner (`domain_key_of(owner)` in `port_reserve`): the
+/// binder's row reads 0.
+#[test]
+fn growth_bills_the_binder() {
+    use crate::cap_store::{kmem_fake, KMEM_PORT};
+    let _g = setup();
+    if PORT_SOURCES_CAP < PORT_MAX_SOURCES + 3 || table::POOL_CHUNKS == 0 {
+        return;
+    }
+    kmem_fake::install();
+    let (owner_key, key) = (crate::cap_store::domain_key_of(A), crate::cap_store::domain_key_of(B));
+    kmem_fake::forget(owner_key);
+    kmem_fake::forget(key);
+    let r = port_create_ref(A as usize).unwrap();
+    let epoch = port_live_epoch(r).unwrap();
+    for i in 0..PORT_MAX_SOURCES {
+        assert!(port_bind(LAYOUT.idx(r), PortSourceKind::Irq(i as u32), 0));
+    }
+    let owner_before = kmem_fake::used(owner_key, KMEM_PORT);
+    let pool = table::pool_free();
+    kmem_fake::set_limit(key, 2 * SOURCE_KMEM_BYTES);
+    assert_eq!(port_reserve(r, epoch, PortSourceKind::Irq(900), 1, B), Ok(true));
+    assert_eq!(port_reserve(r, epoch, PortSourceKind::Irq(901), 1, B), Ok(true));
+    assert_eq!(kmem_fake::used(key, KMEM_PORT), 2 * SOURCE_KMEM_BYTES, "the binder pays");
+    assert_eq!(kmem_fake::used(owner_key, KMEM_PORT), owner_before, "the owner does not");
+    assert_eq!(table::pool_free(), pool - 1, "one chunk taken");
+    assert_eq!(port_reserve(r, epoch, PortSourceKind::Irq(902), 1, B), Err(PortCapError::Full), "its ledger is full");
+    assert_eq!(kmem_fake::used(key, KMEM_PORT), 2 * SOURCE_KMEM_BYTES, "a refusal charges nothing");
+    assert_eq!(table::pool_free(), pool - 1, "and takes no chunk");
+    port_release_all(B);
+    assert_eq!(kmem_fake::used(key, KMEM_PORT), 0, "the binder's exit gives the charge back");
+    assert_eq!(table::pool_free(), pool, "and the chunk");
+    kmem_fake::forget(key);
+    kmem_fake::forget(owner_key);
+}
+
+/// A refused charge on the first entry of a new chunk gives that chunk back.
+///
+/// **Canary.** Drop `trim` after the refusal in `insert_source_locked`: the pool
+/// stays one short.
+#[test]
+fn refused_charge_returns_the_chunk() {
+    use crate::cap_store::{kmem_fake, KMEM_PORT};
+    let _g = setup();
+    if PORT_SOURCES_CAP < PORT_MAX_SOURCES + 1 || table::POOL_CHUNKS == 0 {
+        return;
+    }
+    kmem_fake::install();
+    let key = crate::cap_store::domain_key_of(A);
+    kmem_fake::forget(key);
+    let r = port_create_ref(A as usize).unwrap();
+    let epoch = port_live_epoch(r).unwrap();
+    for i in 0..PORT_MAX_SOURCES {
+        assert!(port_bind(LAYOUT.idx(r), PortSourceKind::Irq(i as u32), 0));
+    }
+    let pool = table::pool_free();
+    kmem_fake::set_limit(key, port_kmem_now(key) + SOURCE_KMEM_BYTES / 2);
+    assert_eq!(port_reserve(r, epoch, PortSourceKind::Irq(900), 1, A), Err(PortCapError::Full));
+    assert_eq!(table::pool_free(), pool, "the chunk went back");
+    assert_eq!(kmem_fake::used(key, KMEM_PORT), port_kmem_now(key));
+    kmem_fake::forget(key);
+}
+
+/// What the Domain `key` is charged for ports and entries now.
+fn port_kmem_now(key: u32) -> u64 {
+    crate::cap_store::kmem_fake::total(key)
+}
+
+/// A post takes no memory: with the table's own entries all used, a post to a source nobody
+/// reserved is `Gone` and takes no chunk, and posts to a reserved one take none and charge
+/// nothing, with the binder's ledger full.
+///
+/// **Canary.** Make `port_post_bound` reserve the entry it does not find: the pool and
+/// the ledger rows go red.
+#[test]
+fn a_post_asks_for_nothing() {
+    use crate::cap_store::{kmem_fake, KMEM_PORT};
+    let _g = setup();
+    kmem_fake::install();
+    let key = crate::cap_store::domain_key_of(B);
+    kmem_fake::forget(key);
+    let r = port_create_ref(A as usize).unwrap();
+    let epoch = port_live_epoch(r).unwrap();
+    for i in 0..PORT_MAX_SOURCES - 1 {
+        assert!(port_bind(LAYOUT.idx(r), PortSourceKind::Irq(i as u32), 0));
+    }
+    port_reserve(r, epoch, VS, 1, B).unwrap();
+    kmem_fake::set_limit(key, kmem_fake::total(key).max(1));
+    let (pool, used) = (table::pool_free(), kmem_fake::used(key, KMEM_PORT));
+    let room = sources(r);
+    assert_eq!(port_post_bound(r, epoch, PortSourceKind::Vm(77), B, 1, 0), PortPost::Gone);
+    for _ in 0..1000 {
+        assert_eq!(port_post_bound(r, epoch, VS, B, 0, 0), PortPost::Queued);
+    }
+    assert_eq!((table::pool_free(), kmem_fake::used(key, KMEM_PORT), sources(r)), (pool, used, room));
+    assert_eq!(port_poll_ref(r).map(|e| e.code), Ok(1000));
+    kmem_fake::forget(key);
+}
+
+/// Two sources that are always ready take turns, and one source posted again and again
+/// before a take is one event: the ready list holds an entry once.
+///
+/// **Canary.** Chain an entry that is on the list already (drop the `listed` test in
+/// `ready_push`): the second take returns the same source again.
+#[test]
+fn ready_sources_take_turns() {
+    let _g = setup();
+    let r = port_create_ref(A as usize).unwrap();
+    let epoch = port_live_epoch(r).unwrap();
+    let (a, b) = (PortSourceKind::Vm(1), PortSourceKind::Vm(2));
+    port_reserve(r, epoch, a, 0xA, A).unwrap();
+    port_reserve(r, epoch, b, 0xB, A).unwrap();
+    for _ in 0..3 {
+        port_post_bound(r, epoch, a, A, 1, 0);
+    }
+    port_post_bound(r, epoch, b, A, 2, 0);
+    let first = port_poll_ref(r).unwrap();
+    assert_eq!((first.key, first.code), (0xA, 3), "one event for three posts");
+    assert_eq!(port_poll_ref(r).map(|e| e.key), Ok(0xB));
+    assert_eq!(port_poll_ref(r), Err(PortCapError::Empty), "nothing left on the list");
+    port_post_bound(r, epoch, a, A, 1, 0);
+    port_post_bound(r, epoch, b, A, 2, 0);
+    let mut order = Vec::new();
+    for _ in 0..6 {
+        let e = port_poll_ref(r).unwrap();
+        order.push(e.key);
+        port_post_bound(r, epoch, if e.key == 0xA { a } else { b }, A, 1, 0);
+    }
+    assert_eq!(order, vec![0xA, 0xB, 0xA, 0xB, 0xA, 0xB], "always-ready sources alternate");
+}
+
+/// A thousand timers armed: the next deadline is the head of a sorted list, a wait does
+/// not walk the table, and the timers fire in deadline order.
+///
+/// **Canary.** Scan for the earliest deadline (the old `next_timer_locked`): the visit
+/// count grows with the timers.
+#[test]
+fn timers_need_no_scan() {
+    let _g = setup();
+    let r = port_create_ref(A as usize).unwrap();
+    let n = table_room().min(1000) as u64 - 1;
+    for k in 0..n {
+        port_arm_timer(r, 0x100 + k, 10_000 - k).unwrap();
+    }
+    let next = {
+        let mut seen = u64::MAX;
+        let used = visited(|| {
+            let p = lock_live(r).unwrap();
+            seen = next_timer_locked(&p);
+        });
+        assert!(used <= 4, "{used} entries read");
+        seen
+    };
+    assert_eq!(next, 10_000 - (n - 1));
+    port_arm_timer(r, 0x100, 5).unwrap();
+    assert_eq!(lock_live(r).map(|p| next_timer_locked(&p)).unwrap(), 5, "a re-armed timer moves in the list");
+    let mut deadlines = Vec::new();
+    while let Ok(e) = port_poll_ref_at(r, u64::MAX) {
+        deadlines.push(e.key);
+    }
+    assert_eq!(deadlines.len() as u64, n);
+    assert_eq!(deadlines[0], 0x100, "the re-armed one is first");
+    let rest: Vec<u64> = deadlines[1..].to_vec();
+    let mut sorted = rest.clone();
+    sorted.sort_by(|a, b| b.cmp(a));
+    assert_eq!(rest, sorted, "later keys have earlier deadlines");
+}
+
+/// A source past index 255 is named by its link, and a signal through the link reaches it.
+///
+/// **Canary.** Make `PortLink::slot` a `u8` again: the link names another entry.
+#[test]
+fn link_names_slot_300() {
+    let _g = setup();
+    if table_room() <= 300 {
+        return;
+    }
+    let r = port_create_ref(A as usize).unwrap();
+    for i in 0..300 {
+        assert!(port_bind(LAYOUT.idx(r), PortSourceKind::Irq(i), 0));
+    }
+    let (link, added) = port_bind_object(r, CH, 5, 0xE1).unwrap();
+    assert!(added && link.slot >= 300, "slot {}", link.slot);
+    assert!(port_signal(link, CH));
+    assert_eq!(port_poll_ref(r).map(|e| (e.key, e.source_id)), Ok((0xE1, 5)));
+}
+
+/// The ring of one-off notices keeps its order across the wrap of its head.
+///
+/// **Canary.** Index the ring from 0 on every dequeue (no `pending_head`): the order breaks.
+#[test]
+fn notice_ring_wraps() {
+    let _g = setup();
+    let r = port_create_ref(A as usize).unwrap();
+    let mut next = 0u64;
+    let mut expect = 0u64;
+    for round in 0..3 {
+        for _ in 0..PORT_MAX_SOURCES - usize::from(round != 0) {
+            port_queue_event_ref(r, evt(next)).unwrap();
+            next += 1;
+        }
+        assert_eq!(port_queue_event_ref(r, evt(next)), Err(PortCapError::Full));
+        for _ in 0..PORT_MAX_SOURCES - 1 {
+            assert_eq!(port_poll_ref(r).map(|e| e.key), Ok(expect));
+            expect += 1;
+        }
+    }
+    while expect < next {
+        let e = port_poll_ref(r).unwrap();
+        assert_eq!(e.key, expect);
+        expect += 1;
+    }
+    assert_eq!(expect, next);
+    assert_eq!(port_poll_ref(r), Ok(PortEvent { key: 0, source_type: PORT_EVENT_OVERFLOW, source_id: 0, code: 3, cpu: 0 }));
+    assert_eq!(port_poll_ref(r), Err(PortCapError::Empty));
+}
+
+/// Destroying a port gives its chunks back to the pool.
+///
+/// **Canary.** Skip `release_all` in `clear_port_locked`: the pool stays short.
+#[test]
+fn destroy_gives_the_chunks_back() {
+    let _g = setup();
+    if PORT_SOURCES_CAP <= PORT_MAX_SOURCES || table::POOL_CHUNKS == 0 {
+        return;
+    }
+    let pool = table::pool_free();
+    let r = port_create_ref(A as usize).unwrap();
+    for i in 0..PORT_MAX_SOURCES + 1 {
+        assert!(port_bind(LAYOUT.idx(r), PortSourceKind::Irq(i as u32), 0));
+    }
+    assert_eq!(table::pool_free(), pool - 1);
+    port_destroy_ref(r).unwrap();
+    assert_eq!(table::pool_free(), pool);
+}
+
+/// One Domain takes at most `DOMAIN_CHUNKS` chunks of the pool, however many ports it
+/// binds into, and the binds charged to no Domain are one more such share; the refusal
+/// leaves the pool alone and another Domain still grows.
+///
+/// **Canary.** Drop the owner count in `SourceTable::grow`: the first Domain empties the pool.
+#[test]
+fn domain_takes_its_share_only() {
+    let _g = setup();
+    let (hog, other) = (0x0101_u32, 0x0202_u32);
+    if table::DOMAIN_CHUNKS == 0 || 2 * table::DOMAIN_CHUNKS + 2 > table::POOL_CHUNKS || table::PORT_CHUNKS == 0 {
+        return;
+    }
+    let mut tables = Vec::new();
+    let mut taken = 0;
+    loop {
+        let mut t = table::SourceTable::empty();
+        let before = taken;
+        while t.chunks_held() < table::PORT_CHUNKS && t.grow(hog) {
+            taken += 1;
+        }
+        tables.push(t);
+        if taken == before {
+            break;
+        }
+    }
+    assert_eq!(taken, table::DOMAIN_CHUNKS, "the ceiling holds across ports");
+    assert_eq!(table::pool_free(), table::POOL_CHUNKS - taken, "the refusal took nothing");
+    let mut t = table::SourceTable::empty();
+    assert!(t.grow(other), "another Domain still grows");
+    t.release_all();
+    let mut kernel = Vec::new();
+    for _ in 0..table::DOMAIN_CHUNKS {
+        let mut t = table::SourceTable::empty();
+        assert!(t.grow(0), "the kernel's own binds take their share");
+        kernel.push(t);
+    }
+    let mut t = table::SourceTable::empty();
+    assert!(!t.grow(0), "and no more than a Domain's");
+    for mut t in kernel {
+        t.release_all();
+    }
+    for mut t in tables {
+        t.release_all();
+    }
+    assert_eq!(table::pool_free(), table::POOL_CHUNKS);
+    let mut t = table::SourceTable::empty();
+    assert!(t.grow(hog), "the chunks it gave back count again");
+    t.release_all();
+}
+
+const SERVER: u32 = 40;
+
+/// A port with a reserved vsync entry, the stand-in scheduler installed and a fair publisher.
+fn lending_port() -> (std::sync::MutexGuard<'static, ()>, u32, u32) {
+    let g = setup();
+    lend::fake::install();
+    let r = port_create_ref(A as usize).unwrap();
+    let epoch = port_live_epoch(r).unwrap();
+    port_reserve(r, epoch, VS, 7, A).unwrap();
+    (g, r, epoch)
+}
+
+fn take_as_server(r: u32) -> PortEvent {
+    match port_wait_begin(r, SERVER).unwrap() {
+        PortWaitStart::Event(e) => e,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A source keeps the most urgent urgency published to it and not taken, and the task that takes the event holds it: a real-time publisher over a fair one lends its level.
+///
+/// **Canary.** Do not keep the publisher's urgency in the entry (`post_bound`): nothing is lent.
+#[test]
+fn lend_carries_the_rt_urgency() {
+    let (_g, r, epoch) = lending_port();
+    lend::fake::publish_as(0);
+    port_post_bound_lending(r, epoch, VS, A, 1, 0);
+    lend::fake::publish_as(51);
+    port_post_bound_lending(r, epoch, VS, A, 1, 0);
+    lend::fake::publish_as(80);
+    port_post_bound_lending(r, epoch, VS, A, 1, 0);
+    assert_eq!(lend::fake::live(), 0, "nobody waits: nothing is lent yet");
+    assert_eq!(take_as_server(r).code, 3);
+    assert_eq!(lend::fake::held_for(LAYOUT.idx(r) as usize), vec![(SERVER, 51, lend::BOUND_NS)]);
+}
+
+/// The server that waits on the port again is no longer lent.
+///
+/// **Canary.** `port-lend-forever-canary`: a wait does not end the lend.
+#[test]
+fn lend_ends_at_next_wait() {
+    let (_g, r, epoch) = lending_port();
+    lend::fake::publish_as(51);
+    port_post_bound_lending(r, epoch, VS, A, 1, 0);
+    take_as_server(r);
+    assert_eq!(lend::fake::live(), 1);
+    let PortWaitStart::Registered { slot, .. } = port_wait_begin(r, SERVER).unwrap() else { panic!("a wait") };
+    assert_eq!(lend::fake::live(), 0, "the server is back on the port");
+    assert_eq!(port_wait_end(slot, SERVER, r), Err(PortCapError::Empty));
+}
+
+/// A server that does not wait again is lent for one fair slice and no longer.
+///
+/// **Canary.** `port-lend-unbounded-canary`: the lend carries no time bound.
+#[test]
+fn lend_ends_by_time_bound() {
+    let (_g, r, epoch) = lending_port();
+    lend::fake::publish_as(51);
+    port_post_bound_lending(r, epoch, VS, A, 1, 0);
+    take_as_server(r);
+    lend::fake::expire(lend::fake::SLICE_NS - 1);
+    assert_eq!(lend::fake::live(), 1, "still inside the slice");
+    lend::fake::expire(1);
+    assert_eq!(lend::fake::live(), 0, "the bound ended it");
+}
+
+/// A fair publisher lends nothing, to the waiter it wakes or to the task that takes.
+///
+/// **Canary.** Lend a fair publisher's `NONE` urgency (drop the `NONE` test in `lend::lend`): a lend appears.
+#[test]
+fn fair_publisher_lends_nothing() {
+    let (_g, r, epoch) = lending_port();
+    let PortWaitStart::Registered { slot, .. } = port_wait_begin(r, SERVER).unwrap() else { panic!("a wait") };
+    port_post_bound_lending(r, epoch, VS, A, 1, 0);
+    assert_eq!(lend::fake::live(), 0);
+    assert!(port_wait_end(slot, SERVER, r).is_ok());
+    assert_eq!(lend::fake::live(), 0);
+}
+
+/// A waiter the post wakes is lent at the post, before it runs.
+///
+/// **Canary.** Wake with `wake` instead of `wake_handing`: the waiter is not lent until it takes.
+#[test]
+fn waiter_is_lent_at_post() {
+    let (_g, r, epoch) = lending_port();
+    let PortWaitStart::Registered { slot, .. } = port_wait_begin(r, SERVER).unwrap() else { panic!("a wait") };
+    lend::fake::publish_as(51);
+    port_post_bound_lending(r, epoch, VS, A, 1, 0);
+    assert_eq!(lend::fake::held_for(LAYOUT.idx(r) as usize), vec![(SERVER, 51, lend::BOUND_NS)]);
+    assert!(port_wait_end(slot, SERVER, r).is_ok());
+}
+
+/// A post from an interrupt names no publisher: whatever task it interrupted is not one.
+///
+/// **Canary.** Make `port_post_bound` read the publisher: the interrupted task's urgency is lent.
+#[test]
+fn an_interrupt_post_lends_nothing() {
+    let (_g, r, epoch) = lending_port();
+    lend::fake::publish_as(51);
+    port_post_bound(r, epoch, VS, A, 1, 0);
+    take_as_server(r);
+    assert_eq!(lend::fake::live(), 0);
+}
+
+/// Taking the event leaves no urgency behind for the next one.
+///
+/// **Canary.** Keep `urge` in the entry after the take: the next event, posted by a fair task, is lent the old level.
+#[test]
+fn a_take_clears_the_urgency() {
+    let (_g, r, epoch) = lending_port();
+    lend::fake::publish_as(51);
+    port_post_bound_lending(r, epoch, VS, A, 1, 0);
+    take_as_server(r);
+    lend::fake::install();
+    port_post_bound_lending(r, epoch, VS, A, 1, 0);
+    take_as_server(r);
+    assert_eq!(lend::fake::live(), 0);
+}
+
+/// A signal hands the waiter it wakes the urgency it names, whatever the task that signals runs at: the owner's level for a ring.
+///
+/// **Canary** `port-lend-ring-worker-canary`: the signal lends the signalling task's urgency in place of the one handed over.
+#[test]
+fn signal_lends_the_handed_urgency() {
+    let _g = setup();
+    lend::fake::install();
+    let r = port_create_ref(A as usize).unwrap();
+    let (link, _) = port_bind_object(r, CH, 0x77, 0xC0).unwrap();
+    let PortWaitStart::Registered { slot, .. } = port_wait_begin(r, SERVER).unwrap() else { panic!("a wait") };
+    lend::fake::publish_as(80);
+    assert!(port_signal_ring(link, 0x0C01, lend::Hand::Now(51)));
+    assert_eq!(lend::fake::held_for(LAYOUT.idx(r) as usize), vec![(SERVER, 51, lend::BOUND_NS)]);
+    assert!(port_wait_end(slot, SERVER, r).is_ok());
+}
+
+/// A notice a pick or tick posts lends nothing there: the urgency waits in the queue and the task that takes the notice holds it.
+///
+/// **Canary.** Do not keep the urgency in `queue_urging_locked`: the take lends nothing.
+#[test]
+fn notice_lends_when_taken() {
+    let _g = setup();
+    lend::fake::install();
+    const EP: PortSourceKind = PortSourceKind::Endpoint(0x55);
+    let r = port_create_ref(A as usize).unwrap();
+    let (link, _) = port_bind_object(r, EP, 9, 0x77).unwrap();
+    assert!(port_post_notice(link, EP, PORT_EVENT_CALL_NOTICE, 110, 1, lend::Hand::Later(51)));
+    assert_eq!(lend::fake::live(), 0, "nothing is lent where it was posted");
+    take_as_server(r);
+    assert_eq!(lend::fake::held_for(LAYOUT.idx(r) as usize), vec![(SERVER, 51, lend::BOUND_NS)]);
+    lend::fake::install();
+    assert!(port_post_notice(link, EP, PORT_EVENT_CALL_NOTICE, 110, 1, lend::Hand::NOTHING));
+    take_as_server(r);
+    assert_eq!(lend::fake::live(), 0, "a taken urgency is not held again");
+}
+
+/// A cancelled call's notice lends the caller's urgency to the waiter it wakes; the no-senders notice lends none, whoever drops the last sender.
+///
+/// **Canary.** Give `port_signal` the publisher's urgency: the no-senders half goes red.
+#[test]
+fn only_a_cancel_notice_lends() {
+    let _g = setup();
+    lend::fake::install();
+    const EP: PortSourceKind = PortSourceKind::Endpoint(0x55);
+    let r = port_create_ref(A as usize).unwrap();
+    let (link, _) = port_bind_object(r, EP, 9, 0x77).unwrap();
+    let PortWaitStart::Registered { slot, .. } = port_wait_begin(r, SERVER).unwrap() else { panic!("a wait") };
+    lend::fake::publish_as(51);
+    assert!(port_post_notice(link, EP, PORT_EVENT_CALL_NOTICE, 125, 1, lend::Hand::Now(lend::publisher())));
+    assert_eq!(lend::fake::held_for(LAYOUT.idx(r) as usize), vec![(SERVER, 51, lend::BOUND_NS)]);
+    assert!(port_wait_end(slot, SERVER, r).is_ok());
+    lend::fake::install();
+    let PortWaitStart::Registered { slot, .. } = port_wait_begin(r, SERVER).unwrap() else { panic!("a wait") };
+    lend::fake::publish_as(51);
+    assert!(port_signal(link, EP));
+    assert_eq!(lend::fake::live(), 0, "a drop of the last sender is nobody's request");
+    assert!(port_wait_end(slot, SERVER, r).is_ok());
+    assert_eq!(lend::fake::live(), 0, "nor does the take lend it");
+}
+
+/// A writer's wake of a word a doorbell names lends the writer's urgency to the port's waiter; a fair writer lends none.
+///
+/// **Canary.** Wake the doorbell's waiters with `wake` instead of `wake_handing`: the waiter is not lent.
+#[test]
+fn doorbell_lends_the_writers_urgency() {
+    let _g = setup();
+    lend::fake::install();
+    let r = port_create_ref(A as usize).unwrap();
+    let (obj, off) = (0x0055, 8);
+    port_bind_doorbell(r, obj, off, 3, 0xB0, None).unwrap();
+    let PortWaitStart::Registered { slot, .. } = port_wait_begin(r, SERVER).unwrap() else { panic!("a wait") };
+    port_ring_doorbell(obj, off);
+    assert_eq!(lend::fake::live(), 0, "a fair writer");
+    assert!(port_wait_end(slot, SERVER, r).is_ok());
+    let PortWaitStart::Registered { slot, .. } = port_wait_begin(r, SERVER).unwrap() else { panic!("a wait") };
+    lend::fake::publish_as(51);
+    port_ring_doorbell(obj, off);
+    assert_eq!(lend::fake::held_for(LAYOUT.idx(r) as usize), vec![(SERVER, 51, lend::BOUND_NS)]);
+    assert!(port_wait_end(slot, SERVER, r).is_ok());
+}
+
+/// A queued notice's urgency reaches the take of that notice only: the event queued before it is taken at its own level, and one taken again is not lent twice.
+///
+/// **Canary** `port-lend-queue-shared-canary`: the urgency is left with the oldest queued event.
+#[test]
+fn notice_urgency_is_its_own() {
+    let _g = setup();
+    lend::fake::install();
+    const EP: PortSourceKind = PortSourceKind::Endpoint(0x55);
+    let r = port_create_ref(A as usize).unwrap();
+    let (link, _) = port_bind_object(r, EP, 9, 0x77).unwrap();
+    assert!(port_post_notice(link, EP, PORT_EVENT_CALL_NOTICE, 110, 1, lend::Hand::NOTHING));
+    assert!(port_post_notice(link, EP, PORT_EVENT_CALL_NOTICE, 110, 2, lend::Hand::Later(51)));
+    assert!(port_post_notice(link, EP, PORT_EVENT_CALL_NOTICE, 110, 3, lend::Hand::NOTHING));
+    assert_eq!(take_as_server(r).source_id, 1);
+    assert_eq!(lend::fake::live(), 0, "the older notice was posted at no level");
+    assert_eq!(take_as_server(r).source_id, 2);
+    assert_eq!(lend::fake::held_for(LAYOUT.idx(r) as usize), vec![(SERVER, 51, lend::BOUND_NS)]);
+    lend::fake::install();
+    assert_eq!(take_as_server(r).source_id, 3);
+    assert_eq!(lend::fake::live(), 0, "nor the younger one");
 }

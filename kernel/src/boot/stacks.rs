@@ -9,9 +9,9 @@ const BOOT_STACK_PAINT: u64 = 0x5354_414B_5354_414B;
 
 /// Lowest word that no longer holds `BOOT_STACK_PAINT`. A word in the red zone is an overflow into the last statics.
 pub(crate) fn boot_stack_report() {
-    let redzone = unsafe { &_stack_redzone as *const u8 as usize };
-    let start   = unsafe { &_stack_start   as *const u8 as usize };
-    let end     = unsafe { &_stack_end     as *const u8 as usize };
+    let redzone = &raw const _stack_redzone as usize;
+    let start   = &raw const _stack_start as usize;
+    let end     = &raw const _stack_end as usize;
     let deepest = (redzone..end)
         .step_by(8)
         .find(|&a| unsafe { core::ptr::read_volatile(a as *const u64) } != BOOT_STACK_PAINT)

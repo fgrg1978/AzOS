@@ -4,7 +4,7 @@
 
 use core::sync::atomic::AtomicBool;
 
-use azos_ota::Crc32State;
+use azos_ota::{Crc32State, SLOT_A};
 
 use super::*;
 
@@ -19,7 +19,7 @@ pub(super) fn cmd_ota(args: &[&[u8]; MAX_ARGS], argc: usize) {
         azos_records::kconsoleln!("  verify       — CRC-32 check firmware slots");
         azos_records::kconsoleln!("  rollback     — revert to last good slot");
         azos_records::kconsoleln!("  keys [apply <path>] — the update key set; apply a signed record file");
-        azos_records::kconsoleln!("  bootmeta repair — rewrite a refused BOOTMETA (recovery slot only)");
+        azos_records::kconsoleln!("  bootmeta repair — rewrite a lost BOOTMETA (recovery slot only)");
         return;
     }
 
@@ -76,7 +76,7 @@ fn cmd_ota_status() {
 
 fn cmd_ota_verify() {
     for (label, slot) in [
-        ("A", azos_ota::SLOT_A),
+        ("A", SLOT_A),
         ("B", azos_ota::SLOT_B),
     ] {
         let (ver, size, crc) = azos_ota::ota_slot_info(slot);
@@ -194,13 +194,13 @@ fn cmd_ota_recv(port: u16) {
     let target_slot = azos_ota::ota_inactive_slot();
     let final_path  = azos_ota::ota_slot_path(target_slot);
     // Stage as .TMP; promote only after the payload checks out.
-    let target_path = if target_slot == azos_ota::SLOT_A {
+    let target_path = if target_slot == SLOT_A {
         azos_ota::OTA_SLOT_A_TMP_PATH
     } else {
         azos_ota::OTA_SLOT_B_TMP_PATH
     };
     azos_records::kconsoleln!("[OTA] Awaiting connection — target slot {}",
-        if target_slot == azos_ota::SLOT_A { 'A' } else { 'B' });
+        if target_slot == SLOT_A { 'A' } else { 'B' });
 
     let (client_fd, header) = 'accept_loop: loop {
         // Sleep between accept polls. A bare yield here starves every lower priority on this hart. The transfer loop stays tight.
@@ -402,7 +402,7 @@ fn cmd_ota_recv(port: u16) {
             azos_records::kconsoleln!(
                 "[OTA] REFUSED: staged image for slot {} is {} ({}) — \
                  {}; live slot left untouched, deleting .TMP",
-                if target_slot == azos_ota::SLOT_A { 'A' } else { 'B' },
+                if target_slot == SLOT_A { 'A' } else { 'B' },
                 trust.as_str(), trust_reason.as_str(),
                 if enforced {
                     "secure-boot-enforced is compiled in, refusing to install"
@@ -415,7 +415,7 @@ fn cmd_ota_recv(port: u16) {
             azos_records::kconsoleln!(
                 "[OTA] REFUSED: sign the image with tools/sign/sign_ota.py --fw-version <N> \
                  and push it with tools/dev/ota_send.py --sig <KERN_{}.SIG>",
-                if target_slot == azos_ota::SLOT_A { 'A' } else { 'B' });
+                if target_slot == SLOT_A { 'A' } else { 'B' });
             remove_staged(target_path);
             continue 'session;
         }
@@ -441,14 +441,14 @@ fn cmd_ota_recv(port: u16) {
                 "[OTA] REFUSED: staged image for slot {} carries a VALID signature for \
                  fw={}, below the anti-rollback floor of {} — live slot left untouched, \
                  deleting .TMP",
-                if target_slot == azos_ota::SLOT_A { 'A' } else { 'B' },
+                if target_slot == SLOT_A { 'A' } else { 'B' },
                 auth_fw_version, current_meta.min_fw_version);
             remove_staged(target_path);
             continue 'session;
         }
         azos_records::kconsoleln!(
             "[OTA] Signature VERIFIED for staged slot {} image (fw={})",
-            if target_slot == azos_ota::SLOT_A { 'A' } else { 'B' }, auth_fw_version);
+            if target_slot == SLOT_A { 'A' } else { 'B' }, auth_fw_version);
     }
 
     // On copy failure the TMP stays. `O_TRUNC` can still empty `.BIN` mid-copy. Closing that needs a FAT32 rename.
@@ -475,20 +475,20 @@ fn cmd_ota_recv(port: u16) {
             azos_records::kconsoleln!(
                 "[OTA] REFUSED: the signature file of slot {} was not written ({}) — the slot stays \
                  mismatched until the push is repeated; the record is not moved",
-                if target_slot == azos_ota::SLOT_A { 'A' } else { 'B' }, step);
+                if target_slot == SLOT_A { 'A' } else { 'B' }, step);
             continue 'session;
         }
     }
 
     azos_records::kconsoleln!("[OTA] CRC OK — {} bytes written to slot {}",
-        total_written, if target_slot == azos_ota::SLOT_A { 'A' } else { 'B' });
+        total_written, if target_slot == SLOT_A { 'A' } else { 'B' });
 
     // `active_slot` moves only after verify, or an explicit unenforced install.
     // Withdraw the slot's previous set first. A cut leaves a slot nobody boots, and the record zeroes its epoch so boot does not take the old set for this kernel.
     if azos_ota::ota_unstage_slot(target_slot).is_err() {
         azos_records::kconsoleln!("[OTA] WARNING: the previous system set of slot {} could not be withdrawn; \
             its epoch is cleared and the boot ignores it",
-            if target_slot == azos_ota::SLOT_A { 'A' } else { 'B' });
+            if target_slot == SLOT_A { 'A' } else { 'B' });
     }
     // Only a `Verified` install records `auth_fw_version`. An unverified install must not pin the anti-rollback floor from the sender's `fw_version`.
     if let Err(why) = azos_ota::ota_commit_kernel_install(
@@ -501,7 +501,7 @@ fn cmd_ota_recv(port: u16) {
     }
 
     azos_records::kconsoleln!("[OTA] Active slot → {} (fw={}). Reboot to apply.",
-        if target_slot == azos_ota::SLOT_A { 'A' } else { 'B' },
+        if target_slot == SLOT_A { 'A' } else { 'B' },
         header.fw_version);
 
     // Stay up for another push (the other slot, or a retry) before the reboot.

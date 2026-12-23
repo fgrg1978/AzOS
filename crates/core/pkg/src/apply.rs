@@ -62,23 +62,7 @@ pub const TABLE: &[u8] = b"APPLY.TBL";
 pub const DELETE_REQUESTS: &[u8] = b"SNAPDEL.REQ";
 /// Most bytes of [`DELETE_REQUESTS`] that the installer writes and the kernel reads; the rest is ignored.
 pub const DELETE_REQUESTS_MAX: usize = 8 * 1024;
-/// A staged package's name: eight upper-case hex digits and `.PKG`.
-pub const STAGED_LEN: usize = 12;
-/// Is `name` the file name of a staged package?
-pub fn staged_name(name: &[u8]) -> bool {
-    name.len() == STAGED_LEN
-        && name[8..] == *b".PKG"
-        && name[..8].iter().all(|c| c.is_ascii_digit() || (b'A'..=b'F').contains(c))
-}
-/// One 8.3 name: eight upper-case hex digits of `word`, then `.PKG`.
-pub fn stage_filename(word: &[u8; 4]) -> [u8; STAGED_LEN] {
-    let mut name = *b"00000000.PKG";
-    for (digits, byte) in name[..8].chunks_exact_mut(2).zip(word) {
-        digits[0] = b"0123456789ABCDEF"[(byte >> 4) as usize];
-        digits[1] = b"0123456789ABCDEF"[(byte & 15) as usize];
-    }
-    name
-}
+pub use crate::staged::{stage_filename, staged_name, STAGED_LEN};
 
 /// The label of the snapshot an apply takes.
 pub const SNAPSHOT_LABEL: &[u8] = b"pkg-apply";
@@ -315,13 +299,14 @@ pub enum BootWhy {
     StageName,
     /// Another staged file already supplied this authenticated package.
     Duplicate,
-    /// A program's SHA-256 is already bound this boot to another owner or row
-    /// name ([`binding_conflict`]).
+    /// A program's SHA-256 is already bound to another owner or row name, or
+    /// stands twice in the package with other calls ([`binding_conflict`]), or
+    /// its file name in `APPS/` is another package's.
     Binding,
 }
 
-/// Would binding `images` to `owner` give a program's SHA-256 a second owner
-/// or row name? `bound` holds this boot's bindings `(row name, SHA-256,
+/// Would binding `images` to `owner` give a program's SHA-256 a second owner,
+/// row name or set of declared calls? `bound` holds this boot's bindings `(row name, SHA-256,
 /// owner)`. The kernel finds a program's key and floor by digest alone, so
 /// the binding applied first stands. Digests `shipped` says belong to a
 /// shipped program are bound by the image, never by a package.
@@ -332,8 +317,8 @@ pub fn binding_conflict<'b>(
     shipped: impl Fn(&[u8; 32]) -> bool,
 ) -> bool {
     images.iter().enumerate().filter(|(_, im)| !shipped(&im.sha256)).any(|(i, im)| {
-        let name = im.name.as_bytes();
+        let name = im.row_name().as_bytes();
         bound.clone().any(|(n, s, o)| *s == im.sha256 && (o != owner || n != name))
-            || images[..i].iter().any(|p| p.sha256 == im.sha256 && p.name != im.name)
+            || images[..i].iter().any(|p| p.sha256 == im.sha256 && !p.runs_as(im))
     })
 }

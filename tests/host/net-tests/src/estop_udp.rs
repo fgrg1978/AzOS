@@ -119,13 +119,13 @@ fn ingress_datagram_reaches_receiver_only() {
     udp::unbind(sock as usize);
 }
 
-/// RFC 768: over IPv4 a zero checksum means none was computed. Canary: reject a zero checksum in `handle_checked`.
+/// RFC 768: over IPv4 a zero checksum means none was computed; the posture NET_UDP_ZERO_CSUM_V4 says whether it is taken. Canary: reject a zero checksum in `handle_checked`.
 #[test]
 fn datagram_without_checksum_is_taken() {
     let _g = begin();
     let _t = tap();
     poll(packet(&segment(PORT, STOP, Sum::Zero, None), 0));
-    assert_eq!(got().len(), 1);
+    assert_eq!(got().len(), usize::from(azos_limits::NET_UDP_ZERO_CSUM_V4), "the posture NET_UDP_ZERO_CSUM_V4 decides");
 }
 
 /// Canary: delete the checksum comparison in `handle_checked`, and the corrupt datagram is taken.

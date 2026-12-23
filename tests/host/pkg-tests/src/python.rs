@@ -164,6 +164,32 @@ fn the_tool_refuses_a_licence_off_the_allowlist_and_a_foreign_section() {
     assert!(!ok && out.contains("[operator]"), "{out}");
 }
 
+/// A set the tool built: the crate admits it with one row, and an image without a mark needs a row of its own.
+#[test]
+fn tool_builds_a_set() {
+    let Some((d, kid, _)) = built("set") else { eprintln!("skipped"); return };
+    let spec = format!("{PACKAGE_TOML}\n[image.\"HELPER.ELF\"]\npath = \"helper.elf\"\nlicence = \"MIT\"\n");
+    std::fs::write(d.join("helper.elf"), b"a second program").unwrap();
+    std::fs::write(d.join("package.toml"), &spec).unwrap();
+    let (ok, out) = run(&d, &["build", "package.toml", "-o", "s.azpkg"]).unwrap();
+    assert!(!ok && out.contains("not one to one"), "{out}");
+    let set = format!("{spec}row = \"PYVIS.ELF\"\n");
+    std::fs::write(d.join("package.toml"), set.replace("helper.elf", "vis.elf") + "ops = []\n").unwrap();
+    let (ok, out) = run(&d, &["build", "package.toml", "-o", "s.azpkg"]).unwrap();
+    assert!(!ok && out.contains("another image's bytes"), "{out}");
+    std::fs::write(d.join("package.toml"), set).unwrap();
+    for step in [&["build", "package.toml", "-o", "s.azpkg"][..], &["sign", "s.azpkg", "--key", "author.priv"], &["verify", "s.azpkg", "--signer", kid.as_str()]] {
+        let (ok, out) = run(&d, step).unwrap();
+        assert!(ok, "{out}");
+    }
+    let bytes = std::fs::read(d.join("s.azpkg")).unwrap();
+    let dev0 = device_for(&kid);
+    let mut topo = dev0.topology();
+    let v = verify(&bytes, &topo).expect("the tool's package verifies");
+    assert_eq!(v.meta.images().iter().map(|i| i.row_name()).collect::<Vec<_>>(), ["PYVIS.ELF"; 2]);
+    assert_eq!(admit(&v, v.pkg.rows, &mut topo, &device()).expect("and is admitted").rows, 1);
+}
+
 #[test]
 fn the_tools_own_selftest_passes() {
     let d = scratch("selftest");

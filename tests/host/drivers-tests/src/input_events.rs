@@ -69,11 +69,11 @@ fn published_events_come_out_in_order_and_a_full_ring_refuses_and_counts() {
     assert_eq!(publish(pack(EV_REL, 0, 8), true), Pushed::Wake);
     assert!(publish(pack(EV_REL, 0, 9), true).kept() && !publish(pack(EV_REL, 0, 10), true).wake());
 
-    // The stream, the second ring of the region: it holds exactly what was
+    // The stream, the second ring, on the focus page: it holds exactly what was
     // put in it, in order, counts a full ring in its own counter, and the
     // first ring neither sees it nor is disturbed by it.
-    let stream = SpscRing { base: base + STREAM_OFFSET, cap: STREAM_CAP };
-    let sdrops = || unsafe { &*((base + STREAM_DROPS_OFFSET) as *const AtomicU32) }.load(Ordering::Acquire);
+    let stream = SpscRing { base: fbase + STREAM_OFFSET, cap: STREAM_CAP };
+    let sdrops = || unsafe { &*((fbase + STREAM_DROPS_OFFSET) as *const AtomicU32) }.load(Ordering::Acquire);
     let first_len = ring.len();
     // Whatever Kconfig `INPUTD` let `publish` tee above is in it: drain.
     while stream.len() > 0 {
@@ -81,10 +81,10 @@ fn published_events_come_out_in_order_and_a_full_ring_refuses_and_counts() {
     }
     let before = sdrops();
     for i in 0..STREAM_CAP {
-        stream_push(base, pack(EV_KEY, 30, i));
+        stream_push(fbase, pack(EV_KEY, 30, i));
     }
     assert_eq!(sdrops(), before, "a stream that has room drops nothing");
-    stream_push(base, pack(EV_KEY, 30, 999));
+    stream_push(fbase, pack(EV_KEY, 30, 999));
     assert_eq!(sdrops(), before + 1, "a full stream counts the drop where its consumer can see it");
     assert_eq!(drops(), 2, "and not in the first ring's counter");
     assert_eq!(ring.len(), first_len, "the first ring is not touched by the stream");
@@ -97,8 +97,8 @@ fn published_events_come_out_in_order_and_a_full_ring_refuses_and_counts() {
     observe(pack(EV_KEY, 30, 1), true);
     assert_eq!(ring.len(), first_len, "a key the console took never reaches the first ring");
     assert_eq!(stream.len(), azos_limits::INPUTD as u32);
-    // The region fits the page the kernel makes it in.
-    assert!(RING_BYTES <= 4096);
+    // Each region fits the page the kernel makes it in.
+    assert!(RING_BYTES <= 4096 && FOCUS_BYTES <= 4096);
     if !azos_limits::INPUTD {
         assert!(console_holds(), "without the input server the keyboard is always the console's");
         return;
@@ -133,13 +133,15 @@ fn published_events_come_out_in_order_and_a_full_ring_refuses_and_counts() {
 
     // **Discriminates** the split: the terminal server maps the event region
     // read-write, and whatever it writes there (here: every byte after the
-    // stream's counter, and the whole region at the end of the test) does
-    // not move the decision, which only the focus page holds.
+    // first ring's counter, and the whole region at the end of the test) moves
+    // neither the decision nor the stream, which only the focus page holds.
     focus.store(7, Ordering::Release);
-    for i in STREAM_DROPS_OFFSET + 4..RING_BYTES {
+    let queued = stream.len();
+    for i in DROPS_OFFSET + 4..RING_BYTES {
         mem.0[i] = 0;
     }
     assert!(!console_holds(), "the console cannot take the keyboard back through its region");
+    assert_eq!(stream.len(), queued, "the stream is not in the region the console maps");
 
     // **Discriminates** the stream's wake (the input server used to poll it
     // on a timer): a push into a stream whose consumer announced a sleep
@@ -151,7 +153,7 @@ fn published_events_come_out_in_order_and_a_full_ring_refuses_and_counts() {
     assert_eq!(WAKES.load(Ordering::SeqCst), wakes, "nobody announced a sleep: no wake");
     let _ = stream.try_pop();
     let RingSleep::Wait { addr, .. } = stream.consumer_sleep() else { panic!("an empty stream lets its consumer sleep") };
-    assert_eq!(addr, base + STREAM_OFFSET + RING_HEAD);
+    assert_eq!(addr, fbase + STREAM_OFFSET + RING_HEAD);
     observe(pack(EV_KEY, 30, 0), false);
     assert_eq!(WAKES.load(Ordering::SeqCst), wakes + 1, "the push owes the sleeper a wake");
     assert_eq!(WOKE_AT.load(Ordering::SeqCst) as usize, STREAM_OFFSET + RING_HEAD, "on the word it sleeps on");
@@ -169,4 +171,26 @@ fn published_events_come_out_in_order_and_a_full_ring_refuses_and_counts() {
     assert!(!console_holds(), "no word of the event region is the focus");
     focus.store(0, Ordering::Release);
     assert!(console_holds());
+}
+
+/// The event region the terminal server maps read-write holds the first ring
+/// and nothing else: every stream write lands on the focus page.
+#[test]
+fn input_ring_is_driver_written() {
+    #[repr(align(64))]
+    struct Mem([u8; RING_BYTES]);
+    #[repr(align(64))]
+    struct Page([u8; FOCUS_BYTES]);
+    let region = Box::leak(Box::new(Mem([0xAA; RING_BYTES])));
+    let page = Box::leak(Box::new(Page([0; FOCUS_BYTES])));
+    let fbase = page.0.as_mut_ptr() as usize;
+    assert_eq!(RING_BYTES, DROPS_OFFSET + 64, "the region ends at the first ring's counter line");
+    assert!(STREAM_OFFSET + SpscRing::bytes(STREAM_CAP) <= STREAM_DROPS_OFFSET && STREAM_DROPS_OFFSET + 4 <= FOCUS_BYTES);
+    SpscRing { base: fbase + STREAM_OFFSET, cap: STREAM_CAP }.init();
+    for i in 0..=STREAM_CAP {
+        stream_push(fbase, pack(EV_KEY, 30, i));
+    }
+    assert!(region.0.iter().all(|&b| b == 0xAA), "no stream write reaches the region the terminal maps");
+    let stream = SpscRing { base: fbase + STREAM_OFFSET, cap: STREAM_CAP };
+    assert_eq!(stream.len(), STREAM_CAP, "the words are on the focus page");
 }

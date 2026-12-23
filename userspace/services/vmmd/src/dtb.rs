@@ -18,7 +18,7 @@ pub const MAX_CPUS: usize = 16;
 pub struct Platform {
     /// The first virtio-mmio window (`model::MMIO_BASE` is the host ISA's).
     pub mmio_base: u64,
-    /// First device interrupt: a PLIC source on riscv64, a GIC id on aarch64 (SPIs start at 32).
+    /// Line of the first device, as `Vcpu::inject` takes it: a PLIC source on riscv64, an SPI number on aarch64, an IOAPIC pin on x86_64. The tree carries the same number.
     pub irq_base: u32,
     /// riscv64: the PLIC; aarch64: the GICv3 distributor.
     pub intc_base: u64,
@@ -44,7 +44,7 @@ pub const fn platform(isa: Isa) -> Platform {
         },
         Isa::Aarch64 => Platform {
             mmio_base: 0x0a00_0000,
-            irq_base: 48,
+            irq_base: if cfg!(feature = "canary-line-is-intid") { 48 } else { 16 },
             intc_base: 0x0800_0000,
             intc_len: 0x1_0000,
             redist_base: 0x080a_0000,
@@ -427,8 +427,7 @@ pub fn build(c: &Config, out: &mut [u8]) -> Result<usize, DtbError> {
         if rv {
             f.cells("interrupts", &[line]);
         } else {
-            // A GIC interrupt id from 32 up is SPI `id - 32`.
-            f.cells("interrupts", &[GIC_SPI, line.saturating_sub(32), IRQ_LEVEL_HIGH]);
+            f.cells("interrupts", &[GIC_SPI, line, IRQ_LEVEL_HIGH]);
             // The model uses the same cache as the guest.
             f.flag("dma-coherent");
         }

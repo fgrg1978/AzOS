@@ -8,18 +8,23 @@
 //! it: another live task gets `Busy`, and a dead owner's transaction is
 //! discarded by the next change. The volume is a [`Claim`] because the owner
 //! waits on the device while holding it. A `verity_root` is read-only, and a
-//! block that does not hash into the root is never returned.
+//! block that does not hash into the root is never returned. A served row hands
+//! out its swap area by name ([`swap_extents_open`]), never by path.
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
+use azos_abi::fs::RenameMode;
 use azos_sync::claim::Claim;
+use azos_sync::SpinLock;
 
 use super::azvol::verity::{Hash, OpenError, Record, Tamper, VerityDev};
 use super::azvol::{BlockDev, Blocks, CheckReport, Error, Kind, MountReport, Volume, VolumeKey, BLOCK_SIZE};
 use super::probe::{probe_volume, VolumeKind};
 use crate::vfs::{
+    DirEach,
     DirEnt, FileStat, FileSystem, FsCheck, FsErr, InodeKey, SectorRun, StatFs, FS_TYPE_AZVOL, INODE_KEY_LEN, NAME_MAX, PATH_KEY_LEN,
     S_IFDIR, S_IFREG,
 };
@@ -36,11 +41,19 @@ pub trait Env: Sync {
     fn tampered(&self, t: &Tamper);
 }
 
+/// Entries read from the volume before they are handed on.
+const READDIR_CHUNK: usize = 16;
+
 struct State<D: BlockDev> {
     vol: Volume<D>,
     /// Owner of the open transaction. `Some` exactly while the change group is open.
     txn: Option<u32>,
+    /// Id of the swap object holding blocks, and the last id handed out.
+    swap: Option<u64>,
+    swaps: u64,
 }
+
+const BLOCK_SECTORS: u64 = (BLOCK_SIZE / azos_drv_api::block::SECTOR) as u64;
 
 pub struct AzvolFs<D: BlockDev + Send> {
     read_only: bool,
@@ -63,7 +76,7 @@ fn fs_err(e: Error) -> FsErr {
         Error::NameInvalid | Error::TooSmall | Error::NoGroup => FsErr::Invalid,
         // A bad seal is damaged data. A spent nonce clears on the next commit.
         // Key errors are mount-time only: a mounted volume already holds its key.
-        Error::GroupOpen | Error::NonceExhausted => FsErr::Busy,
+        Error::GroupOpen | Error::NonceExhausted | Error::SwapHeld => FsErr::Busy,
         Error::KeyRequired | Error::WrongKey => FsErr::Invalid,
         Error::Io
         | Error::BadMagic
@@ -143,7 +156,7 @@ impl<D: BlockDev + Send> AzvolFs<D> {
         // A snapshot drop through this mount asks the effect gate first.
         volume.set_delete_gate(crate::vfs::delete_admitted);
         let report = volume.report();
-        AzvolFs { read_only, env, report, damage: None, state: Claim::new(State { vol: volume, txn: None }) }
+        AzvolFs { read_only, env, report, damage: None, state: Claim::new(State { vol: volume, txn: None, swap: None, swaps: 0 }) }
     }
 
     pub fn damage(&self) -> Option<Damage> {
@@ -218,6 +231,106 @@ impl<D: BlockDev + Send> AzvolFs<D> {
         }
         g.vol.commit_group().map_err(fs_err)
     }
+
+    /// The swap object of this volume. [`swap_extents_open`] reaches a served row's by its name.
+    pub fn swap_extents(&'static self, sectors: u64) -> Result<SwapExtents, FsErr>
+    where
+        D: 'static,
+    {
+        Ok(SwapExtents { id: self.hold(sectors)?, host: self })
+    }
+}
+
+/// Free blocks of one volume held for swap and written raw by the holder: the capability to that area.
+/// The volume refuses a snapshot and a second hold while it lives. Dropping it releases the blocks.
+pub struct SwapExtents {
+    host: &'static dyn SwapHost,
+    id: u64,
+}
+
+impl SwapExtents {
+    /// The runs as device sectors, ascending, adjacent runs joined. More than `out` holds is `NoSpace`.
+    /// A device that is not a plain window onto the medium is `Unsupported`.
+    pub fn runs(&self, out: &mut [SectorRun]) -> Result<usize, FsErr> {
+        self.host.runs_of(self.id, out)
+    }
+
+    /// Free the blocks, once no write to them is in flight. Idempotent.
+    pub fn release(&self) -> Result<(), FsErr> {
+        self.host.release(self.id)
+    }
+}
+
+impl Drop for SwapExtents {
+    fn drop(&mut self) {
+        let _ = self.release();
+    }
+}
+
+trait SwapHost: Sync {
+    fn hold(&self, sectors: u64) -> Result<u64, FsErr>;
+    fn runs_of(&self, id: u64, out: &mut [SectorRun]) -> Result<usize, FsErr>;
+    fn release(&self, id: u64) -> Result<(), FsErr>;
+}
+
+impl<D: BlockDev + Send> SwapHost for AzvolFs<D> {
+    fn hold(&self, sectors: u64) -> Result<u64, FsErr> {
+        if self.read_only {
+            return Err(FsErr::Unsupported);
+        }
+        let mut g = self.state.acquire();
+        if g.swap.is_some() {
+            return Err(FsErr::Busy);
+        }
+        g.vol.swap_hold(sectors.div_ceil(BLOCK_SECTORS)).map_err(|e| match e {
+            Error::Unsupported(_) => FsErr::Unsupported,
+            e => fs_err(e),
+        })?;
+        g.swaps += 1;
+        g.swap = Some(g.swaps);
+        Ok(g.swaps)
+    }
+
+    fn runs_of(&self, id: u64, out: &mut [SectorRun]) -> Result<usize, FsErr> {
+        let g = self.state.acquire();
+        if g.swap != Some(id) {
+            return Err(FsErr::Stale);
+        }
+        let mut n = 0;
+        for &(first, count) in g.vol.swap_held() {
+            let lba = g.vol.device().raw_sector(first).ok_or(FsErr::Unsupported)?;
+            let sectors = u64::from(count) * BLOCK_SECTORS;
+            if n > 0 && out[n - 1].lba + u64::from(out[n - 1].sectors) == lba {
+                if let Ok(joined) = u32::try_from(u64::from(out[n - 1].sectors) + sectors) {
+                    out[n - 1].sectors = joined;
+                    continue;
+                }
+            }
+            let slot = out.get_mut(n).ok_or(FsErr::NoSpace)?;
+            *slot = SectorRun { lba, sectors: u32::try_from(sectors).map_err(|_| FsErr::Invalid)? };
+            n += 1;
+        }
+        Ok(n)
+    }
+
+    fn release(&self, id: u64) -> Result<(), FsErr> {
+        let mut g = self.state.acquire();
+        if g.swap == Some(id) {
+            g.vol.swap_release();
+            g.swap = None;
+        }
+        Ok(())
+    }
+}
+
+/// Served rows by name, for [`swap_extents_open`].
+static SWAP_ROWS: SpinLock<Vec<(Vec<u8>, &'static dyn SwapHost)>> = SpinLock::new(Vec::new());
+
+/// The swap object of the volume served for the topology row `row_name`: `sectors` rounded up to whole blocks, every block allocated.
+/// `NotFound`: no such row is served. `Busy`: an object is held. `Unsupported`: the row is read-only or sealed. `NoSpace`.
+pub fn swap_extents_open(row_name: &[u8], sectors: u64) -> Result<SwapExtents, FsErr> {
+    let host = SWAP_ROWS.lock().iter().find(|(n, _)| n.as_slice() == row_name).map(|&(_, h)| h).ok_or(FsErr::NotFound)?;
+    Ok(SwapExtents { id: host.hold(sectors)?, host })
 }
 
 /// One `[volume.NAME]` row, as the mount reads it.
@@ -360,14 +473,16 @@ pub fn open_verity<D: BlockDev + Send>(
     opened
 }
 
-/// Serve `fs` at `at` for the rest of boot. A volume is not unmounted yet.
-fn serve<D: BlockDev + Send + 'static>(fs: AzvolFs<D>, at: &[u8]) -> Result<Outcome, Why> {
+/// Serve `fs` at the row's mount point for the rest of boot. A volume is not unmounted yet.
+fn serve<D: BlockDev + Send + 'static>(fs: AzvolFs<D>, row: &Row<'_>) -> Result<Outcome, Why> {
     let outcome = match fs.damage() {
         Some(d) => Outcome::MountedReadOnly(fs.report(), d),
         None => Outcome::Mounted(fs.report()),
     };
     let fs: &'static AzvolFs<D> = Box::leak(Box::new(fs));
-    crate::vfs::vfs_mount_fs(at, fs).map_err(|()| Why::Vfs)?;
+    crate::vfs::vfs_mount_fs(row.mount, fs).map_err(|()| Why::Vfs)?;
+    let host: &'static dyn SwapHost = fs;
+    SWAP_ROWS.lock().push((row.name.to_vec(), host));
     Ok(outcome)
 }
 
@@ -387,8 +502,8 @@ pub fn mount_volume<D: BlockDev + Send + 'static>(
     }
     let key = key.filter(|_| row.aead);
     match &row.verity_root {
-        Some(root) => serve(open_verity(dev, root, env)?, row.mount),
-        None => serve(open_plain(dev, row.read_only, env, key, OnDamage::CONFIGURED)?, row.mount),
+        Some(root) => serve(open_verity(dev, root, env)?, row),
+        None => serve(open_plain(dev, row.read_only, env, key, OnDamage::CONFIGURED)?, row),
     }
 }
 
@@ -467,7 +582,7 @@ impl<D: BlockDev + Send> FileSystem for AzvolFs<D> {
             Ok(v.stat(ino)?)
         })
         .map(|st| file_stat(&st))
-        .map_err(|e| if e == FsErr::Stale { e } else { FsErr::NotFound })
+        .map_err(|e| if matches!(e, FsErr::Stale | FsErr::Io) { e } else { FsErr::NotFound })
     }
 
     fn handle_key(&self, key: &InodeKey) -> Result<InodeKey, FsErr> {
@@ -529,6 +644,14 @@ impl<D: BlockDev + Send> FileSystem for AzvolFs<D> {
 
     fn write_at(&self, key: &InodeKey, offset: u64, src: &[u8]) -> Result<usize, FsErr> {
         self.change_file(Some(key), |v, ino| Ok(v.write(ino, offset, src)?))
+    }
+
+    fn write_inside(&self, key: &InodeKey, offset: u64, src: &[u8]) -> Result<usize, FsErr> {
+        self.change_file(Some(key), |v, ino| {
+            let fits = src.len().min(v.stat(ino)?.size.saturating_sub(offset).min(usize::MAX as u64) as usize);
+            let n = if fits == 0 { 0 } else { v.write(ino, offset, &src[..fits])? };
+            Ok(if n == fits { src.len() } else { n })
+        })
     }
 
     fn streaming(&self) -> bool {
@@ -594,7 +717,7 @@ impl<D: BlockDev + Send> FileSystem for AzvolFs<D> {
         let n = v.file_runs(ino, len, &mut blocks).map_err(fs_err)?;
         for (o, &(first, count)) in out.iter_mut().zip(&blocks[..n]) {
             let lba = v.device().raw_sector(first).ok_or(FsErr::Unsupported)?;
-            let sectors = count.checked_mul((BLOCK_SIZE / 512) as u64).and_then(|c| u32::try_from(c).ok());
+            let sectors = count.checked_mul(BLOCK_SECTORS).and_then(|c| u32::try_from(c).ok());
             *o = SectorRun { lba, sectors: sectors.ok_or(FsErr::Invalid)? };
         }
         Ok(n)
@@ -630,16 +753,28 @@ impl<D: BlockDev + Send> FileSystem for AzvolFs<D> {
         })
     }
 
+    /// Keeps the time of the last change, in nanoseconds, and none of the last use.
+    fn set_times(&self, key: &InodeKey, _: Option<u64>, mtime: Option<u64>) -> Result<(), FsErr> {
+        self.change_file(Some(key), |v, ino| match mtime {
+            Some(ns) => Ok(v.set_mtime(ino, ns)?),
+            None => Ok(()),
+        })
+    }
+
     /// Atomic rename of the same inode, so an open descriptor follows it. An existing file is replaced and its descriptors go stale.
     /// Earlier changes commit first. Another live transaction is `Busy`. A directory cannot move under itself, and only an empty directory replaces a directory.
     fn rename(&self, from: &[u8], to: &[u8]) -> Result<(), FsErr> {
+        self.rename_as(from, to, RenameMode::Replace)
+    }
+
+    fn rename_as(&self, from: &[u8], to: &[u8], mode: RenameMode) -> Result<(), FsErr> {
         if !path_ok(from) || !path_ok(to) {
             return Err(FsErr::Invalid);
         }
         if self.read_only {
             return Err(FsErr::ReadOnly);
         }
-        if from == to {
+        if from == to && mode != RenameMode::NoReplace {
             return Ok(());
         }
         let mut g = self.state.acquire();
@@ -655,6 +790,18 @@ impl<D: BlockDev + Send> FileSystem for AzvolFs<D> {
         let r = (|| {
             let sdir = v.lookup_path(fp)?;
             let ddir = v.lookup_path(tp)?;
+            match mode {
+                RenameMode::Exchange => return v.exchange(sdir, fname, ddir, tname),
+                RenameMode::NoReplace => {
+                    v.lookup(sdir, fname)?;
+                    match v.lookup(ddir, tname) {
+                        Ok(_) => return Err(Error::Exists),
+                        Err(Error::NotFound) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                RenameMode::Replace => {}
+            }
             v.rename(sdir, fname, ddir, tname)
         })();
         match r {
@@ -700,23 +847,25 @@ impl<D: BlockDev + Send> FileSystem for AzvolFs<D> {
         })
     }
 
-    /// Cookie is the entry's position. The engine's order holds while the directory is unchanged.
-    fn readdir(&self, dir: &[u8], cookie: u64, out: &mut DirEnt) -> Result<Option<u64>, FsErr> {
+    /// Cookie is the byte of the directory file after the entry's record. A record never moves.
+    fn readdir_each(&self, dir: &[u8], cookie: u64, each: DirEach<'_>) -> Result<bool, FsErr> {
         let mut g = self.state.acquire();
         let v = &mut g.vol;
         let d = v.lookup_path(dir).map_err(fs_err)?;
-        let list = v.readdir(d).map_err(fs_err)?;
-        let mut i = usize::try_from(cookie).unwrap_or(usize::MAX);
-        while i < list.len() {
-            let e = &list[i];
-            i += 1;
-            let is_dir = e.kind == Kind::Dir;
-            let size = if is_dir { 0 } else { v.stat(e.ino).map_err(fs_err)?.size };
-            // A name the VFS cannot carry is skipped. The walk is not an error.
-            if out.set(&e.name, is_dir, size) {
-                return Ok(Some(i as u64));
+        let mut at = cookie;
+        let mut ent = DirEnt::new();
+        loop {
+            let (list, end) = v.readdir_from(d, at, READDIR_CHUNK).map_err(fs_err)?;
+            for (e, next) in &list {
+                let is_dir = e.kind == Kind::Dir;
+                let size = if is_dir { 0 } else { v.stat(e.ino).map_err(fs_err)?.size };
+                at = *next;
+                // A name the VFS cannot carry is skipped. The walk is not an error.
+                if ent.set(&e.name, is_dir, size) && !each(&ent, at) {
+                    return Ok(false);
+                }
             }
+            if end { return Ok(true); }
         }
-        Ok(None)
     }
 }

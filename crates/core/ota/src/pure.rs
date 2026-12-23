@@ -250,6 +250,79 @@ impl ModFloor {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ModFloorsFull;
 
+/// What [`ModFloorGate::admit`] asks of the caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModFloorStep {
+    /// The floor is held for the boot-good mark; nothing to write now.
+    Held,
+    /// The boot was confirmed already: raise the floor now.
+    RaiseNow,
+    /// The name is unfit or every held entry is taken: the floor cannot be kept.
+    Full,
+}
+
+/// The module floors whose entry returned success this boot. Like the topology and `CONFIG.SIG` floors they rise
+/// when the trusted boot-good path confirms the boot, never before: a module that ran in a boot that never
+/// confirmed leaves its floor where it was, so the slot the device falls back to still loads the module it had.
+///
+/// **Canaries:** `mod-floor-early-canary` (a floor is raised at admission), `mod-floor-refused-commit-canary` (a
+/// refused mark releases the held floors).
+#[derive(Clone, Copy, Debug)]
+pub struct ModFloorGate {
+    held: [ModFloor; MOD_FLOORS_MAX],
+    confirmed: bool,
+}
+
+impl ModFloorGate {
+    /// Nothing held, no boot confirmed.
+    pub const NEW: Self = Self { held: [ModFloor::FREE; MOD_FLOORS_MAX], confirmed: false };
+
+    /// The floor of `name` was admitted at `epoch`.
+    pub fn admit(&mut self, name: &[u8], epoch: u32) -> ModFloorStep {
+        let Some(n) = mod_floor_name(name) else { return ModFloorStep::Full };
+        if self.confirmed || cfg!(feature = "mod-floor-early-canary") {
+            return ModFloorStep::RaiseNow;
+        }
+        if epoch == 0 {
+            return ModFloorStep::Held;
+        }
+        if let Some(f) = self.held.iter_mut().find(|f| f.name == n) {
+            f.epoch = f.epoch.max(epoch);
+            return ModFloorStep::Held;
+        }
+        match self.held.iter_mut().find(|f| f.name().is_empty()) {
+            Some(free) => {
+                *free = ModFloor { name: n, epoch };
+                ModFloorStep::Held
+            }
+            None => ModFloorStep::Full,
+        }
+    }
+
+    /// The boot-good mark was asked; `granted` says whether it was. A granted mark returns the held floors, which
+    /// the caller raises, and every later admission raises at once. A refused mark returns none and keeps them.
+    pub fn on_boot_mark(&mut self, granted: bool) -> [ModFloor; MOD_FLOORS_MAX] {
+        if !granted && !cfg!(feature = "mod-floor-refused-commit-canary") {
+            return [ModFloor::FREE; MOD_FLOORS_MAX];
+        }
+        self.confirmed |= granted;
+        core::mem::replace(&mut self.held, [ModFloor::FREE; MOD_FLOORS_MAX])
+    }
+}
+
+/// Raise `meta` to the floors in `held`: how many rose, and whether one found no entry to be kept in.
+pub fn raise_held_mod_floors(meta: &mut BootMeta, held: &[ModFloor]) -> (usize, bool) {
+    let (mut rose, mut full) = (0, false);
+    for f in held.iter().filter(|f| !f.name().is_empty()) {
+        match meta.raise_mod_floor(f.name(), f.epoch) {
+            Ok(true) => rose += 1,
+            Ok(false) => {}
+            Err(ModFloorsFull) => full = true,
+        }
+    }
+    (rose, full)
+}
+
 fn mod_floor_name(name: &[u8]) -> Option<[u8; MOD_FLOOR_NAME_MAX]> {
     let mut n = [0u8; MOD_FLOOR_NAME_MAX];
     if name.is_empty() || !name.iter().all(u8::is_ascii_graphic) || name.contains(&b'=') {
@@ -339,7 +412,7 @@ impl BootMeta {
         }
     }
 
-    /// Unreadable format: every floor is `u32::MAX` and the slot is recovery, so only the signed recovery image can
+    /// No record to go by ([`MetaLoss`]): every floor is `u32::MAX` and the slot is recovery, so only the signed recovery image can
     /// repair it.
     /// `update-canary-refused-floors` leaves the floors at 0, `update-canary-refused-slot` the slot at A.
     #[must_use]
@@ -391,6 +464,16 @@ impl BootMeta {
         let free = self.mod_floors.iter_mut().find(|f| f.name().is_empty()).ok_or(ModFloorsFull)?;
         *free = ModFloor { name: n, epoch };
         Ok(true)
+    }
+
+    /// Is any floor here above the one in `stored`?
+    #[must_use]
+    pub fn raises_a_floor_of(&self, stored: &BootMeta) -> bool {
+        let floors = |m: &BootMeta| {
+            [m.min_fw_version, m.min_sec_epoch, m.min_key_epoch, m.min_key_seq, m.min_issued, m.min_mod_key_epoch]
+        };
+        floors(self).iter().zip(floors(stored)).any(|(new, old)| *new > old)
+            || self.mod_floors.iter().any(|f| f.epoch > stored.mod_floor(f.name()).unwrap_or(0))
     }
 
     /// Bit of `slot` in [`BootMeta::bad_slots`]. An unknown code is 0, so garbage cannot brand a real slot.
@@ -502,11 +585,17 @@ pub enum BootValidateOutcome {
     Exhausted,
     /// `last_good` failed secure boot. Staying put avoids booting an unsigned image. The count still climbs.
     RollbackRefused,
+    /// The recorded fallback image is absent from the boot volume.
+    FallbackMissing,
 }
 
 /// Increment `boot_count`. Past `max_attempts`, roll back unless there is nowhere to go or that slot failed secure
 /// boot.
 pub fn ota_boot_validate_pure(meta: &mut BootMeta, max_attempts: u32) -> BootValidateOutcome {
+    validate_with_fallback(meta, max_attempts, |_| true)
+}
+
+fn validate_with_fallback(meta: &mut BootMeta, max_attempts: u32, available: impl FnOnce(u8) -> bool) -> BootValidateOutcome {
     // Saturating add: a wrapping add aborts before rollback, and `u32::MAX` on the card must stay above `max_attempts`.
     meta.boot_count = meta.boot_count.saturating_add(1);
     if meta.boot_count > max_attempts {
@@ -518,11 +607,45 @@ pub fn ota_boot_validate_pure(meta: &mut BootMeta, max_attempts: u32) -> BootVal
         if meta.last_good == meta.active_slot {
             return BootValidateOutcome::Exhausted;
         }
+        if !available(meta.last_good) {
+            return BootValidateOutcome::FallbackMissing;
+        }
         meta.active_slot = meta.last_good;
         meta.boot_count = 1;
         BootValidateOutcome::RolledBack
     } else {
         BootValidateOutcome::Normal
+    }
+}
+
+/// A startup component the boot still waits for: its name and why it does not count yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BootHold<'a> {
+    pub component: &'a str,
+    pub why: &'a str,
+}
+
+/// Remembers the last [`BootHold`] announced, so a wait that lasts is said once and a changed reason again.
+pub struct HoldNote(core::sync::atomic::AtomicU64);
+
+impl HoldNote {
+    pub const fn new() -> Self {
+        Self(core::sync::atomic::AtomicU64::new(0))
+    }
+
+    /// `true` when `hold` differs from the one announced last.
+    pub fn changed(&self, hold: &BootHold<'_>) -> bool {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for b in hold.component.bytes().chain([0xff]).chain(hold.why.bytes()) {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+        self.0.swap(h | 1, core::sync::atomic::Ordering::Relaxed) != h | 1
+    }
+}
+
+impl Default for HoldNote {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -551,8 +674,13 @@ pub struct BootTick {
 
 /// [`ota_boot_validate_pure`], keeping the running slot (see [`BootTick`]).
 pub fn ota_boot_tick_pure(meta: &mut BootMeta, max_attempts: u32) -> BootTick {
+    ota_boot_tick_with_fallback(meta, max_attempts, |_| true)
+}
+
+/// Probe the last confirmed slot only when the trial counter would select it.
+pub fn ota_boot_tick_with_fallback(meta: &mut BootMeta, max_attempts: u32, available: impl FnOnce(u8) -> bool) -> BootTick {
     let running = meta.active_slot;
-    BootTick { outcome: ota_boot_validate_pure(meta, max_attempts), running }
+    BootTick { outcome: validate_with_fallback(meta, max_attempts, available), running }
 }
 
 /// True when validation left the count above `max_attempts`. A rollback resets it to 1, so it never is.
@@ -568,6 +696,16 @@ pub fn ota_void_boot_pure(meta: &mut BootMeta, this_slot: u8, this_count: u32) -
         return false;
     }
     meta.boot_count = this_count - 1;
+    true
+}
+
+/// A boot that failed after it was settled counts again as it did before: `count` is what it had written. `last_good`
+/// and the floors stay. `false` when the record has moved on, as after an install.
+pub fn ota_fail_boot_pure(meta: &mut BootMeta, this_slot: u8, this_count: u32) -> bool {
+    if meta.active_slot != this_slot || meta.boot_count != 0 || cfg!(feature = "update-canary-failed-boot") {
+        return false;
+    }
+    meta.boot_count = this_count;
     true
 }
 
@@ -599,6 +737,16 @@ pub enum ConfirmRefusal {
     UnknownRunning,
 }
 
+/// A boot that came up and whose slot nobody knows: it stops counting as a crash, and nothing else moves. `false`
+/// when the record no longer holds this boot's mark.
+pub fn ota_settle_unnamed_pure(meta: &mut BootMeta, recorded: Option<(u8, u32)>) -> bool {
+    if recorded != Some((meta.active_slot, meta.boot_count)) {
+        return false;
+    }
+    meta.boot_count = 0;
+    true
+}
+
 // REQ-014
 /// Confirm if BOOTMETA still matches the recorded slot and count. Without a recorded mark, match the running slot.
 pub fn ota_confirm_boot_pure(
@@ -607,18 +755,13 @@ pub fn ota_confirm_boot_pure(
     running: Option<u8>,
 ) -> Result<(), ConfirmRefusal> {
     if !cfg!(feature = "update-canary-confirm-slot") {
-        match (recorded, running) {
-            (Some((slot, count)), _) => {
-                if meta.active_slot != slot || meta.boot_count != count {
-                    return Err(ConfirmRefusal::RecordMoved);
-                }
+        let running = running.ok_or(ConfirmRefusal::UnknownRunning)?;
+        match recorded {
+            Some(mark) if mark != (meta.active_slot, meta.boot_count) => return Err(ConfirmRefusal::RecordMoved),
+            None if meta.active_slot != running => {
+                return Err(ConfirmRefusal::WrongSlot { running, record: meta.active_slot });
             }
-            (None, Some(r)) => {
-                if meta.active_slot != r {
-                    return Err(ConfirmRefusal::WrongSlot { running: r, record: meta.active_slot });
-                }
-            }
-            (None, None) => return Err(ConfirmRefusal::UnknownRunning),
+            _ => {}
         }
     }
     ota_mark_boot_good_pure(meta);
@@ -637,25 +780,34 @@ pub enum RecvRefusal {
     BootUnconfirmed,
     /// The slot that ran is not the record's active slot, so the inactive slot may be the image executing now.
     RecordNotRunning,
+    /// The boot entry carries its own kernel and reads no slot: an installed image would never run.
+    OwnKernel,
     /// The new boot selection could not be persisted.
     Storage,
+    /// There is no boot record to go by ([`MetaLoss`]).
+    NoRecord,
 }
 
 /// May the kernel-only receive replace the inactive slot? Same guards as the system switch, except floors. Safe mode
-/// never confirms, so that is not a reason to refuse.
+/// never confirms, so that is not a reason to refuse. `fallback_present`: the inactive slot, `last_good`, still holds an
+/// image; a trial with nothing to fall back to protects nothing, and the install is the way out.
 pub fn ota_recv_allowed_pure(
     meta: &BootMeta,
     boot_unconfirmed: bool,
     max_attempts: u32,
     running: Option<u8>,
+    fallback_present: bool,
 ) -> Result<(), RecvRefusal> {
     if cfg!(feature = "update-canary-recv-guards") {
         return Ok(());
     }
+    if meta.refused {
+        return Err(RecvRefusal::NoRecord);
+    }
     if running != Some(meta.active_slot) {
         return Err(RecvRefusal::RecordNotRunning);
     }
-    if meta.active_slot != meta.last_good {
+    if meta.active_slot != meta.last_good && fallback_present {
         return Err(RecvRefusal::TrialPending);
     }
     if boot_unconfirmed && !ota_boot_exhausted(meta, max_attempts) {
@@ -675,14 +827,28 @@ pub enum RunningSlot {
     Missing(u8),
     /// The loader named nothing and the build does not require it. The record is all there is.
     Unattested(u8),
+    /// Nothing says which slot ran: the boot entry carries its own kernel and no slot holds that image, or the loader
+    /// named nothing outside a development build.
+    Unnamed(u8),
 }
 
 impl RunningSlot {
+    /// The record alone names the slot only where `silent_loader_trusted`.
+    #[must_use]
+    pub fn believed(self, silent_loader_trusted: bool) -> Self {
+        match self {
+            RunningSlot::Unattested(s) if !silent_loader_trusted && !cfg!(feature = "update-canary-silent-loader") => {
+                RunningSlot::Unnamed(s)
+            }
+            r => r,
+        }
+    }
+
     /// The slot whose image the boot gate judges.
     #[must_use]
     pub fn slot(self) -> u8 {
         match self {
-            RunningSlot::Attested(s) | RunningSlot::Unattested(s) | RunningSlot::Missing(s) => s,
+            RunningSlot::Attested(s) | RunningSlot::Unattested(s) | RunningSlot::Missing(s) | RunningSlot::Unnamed(s) => s,
             RunningSlot::Mismatch { loader, .. } => loader,
         }
     }
@@ -693,8 +859,16 @@ impl RunningSlot {
         match self {
             RunningSlot::Attested(s) | RunningSlot::Unattested(s) => Some(s),
             RunningSlot::Mismatch { .. } | RunningSlot::Missing(_) => None,
+            RunningSlot::Unnamed(s) => cfg!(feature = "update-canary-own-kernel").then_some(s),
         }
     }
+}
+
+/// The slot of a kernel the boot entry carried itself, by content: the record's slot first, so identical images count as
+/// the one the record names.
+#[must_use]
+pub fn ota_own_kernel_slot_pure(record_active: u8, mut holds_it: impl FnMut(u8) -> bool) -> Option<u8> {
+    [record_active, SLOT_A, SLOT_B, SLOT_R].into_iter().find(|&s| holds_it(s))
 }
 
 /// Compare the loader's slot with `active_slot`. `require` means this build's loader always names it.
@@ -706,6 +880,16 @@ pub fn ota_running_slot_pure(record_active: u8, loader: Option<u8>, require: boo
         Some(l) if l == record_active || cfg!(feature = "update-canary-running-slot") => RunningSlot::Attested(record_active),
         Some(l) => RunningSlot::Mismatch { loader: l, record: record_active },
     }
+}
+
+/// With no record to go by, does this boot send the next one to recovery? Only where a loader that reads the plain file
+/// ran another slot, and only once: when that file (`plain`) already named recovery, the loader could not start it.
+/// **Canary:** `update-canary-lost-steer` asks again on every boot.
+#[must_use]
+pub fn ota_lost_record_steers_pure(refused: bool, attested: RunningSlot, plain: Option<u8>) -> bool {
+    refused
+        && matches!(attested, RunningSlot::Mismatch { loader, .. } if loader != SLOT_R)
+        && (plain != Some(SLOT_R) || cfg!(feature = "update-canary-lost-steer"))
 }
 
 /// `azos.slot=a|b|r` on the command line. The last occurrence wins.
@@ -1000,10 +1184,60 @@ pub fn ota_next_seq(current: Option<BootMetaRecord>) -> u32 {
     current.map_or(1, |r| r.seq.wrapping_add(1))
 }
 
+/// What reading a file of the boot volume gave. A failed read is never told as a shorter file or a missing one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileRead {
+    /// The directory was read and does not name it.
+    Absent,
+    /// This many bytes, up to the buffer's length.
+    Read(usize),
+    /// The volume, the directory or the file could not be read.
+    Unreadable,
+}
+
+/// Fill `out` from `next`, which gives 0 at the end of the file. **Canary:** `update-canary-prefix-read` keeps what came
+/// before an error.
+pub fn read_whole<E>(out: &mut [u8], mut next: impl FnMut(&mut [u8]) -> Result<usize, E>) -> FileRead {
+    let mut n = 0;
+    while n < out.len() {
+        match next(&mut out[n..]) {
+            Ok(0) => break,
+            Ok(k) => n = (n + k).min(out.len()),
+            Err(_) if cfg!(feature = "update-canary-prefix-read") => break,
+            Err(_) => return FileRead::Unreadable,
+        }
+    }
+    FileRead::Read(n)
+}
+
+/// A slot's signature sidecar as read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SidecarFile {
+    /// No sidecar, or an empty one: the slot is not signed.
+    Absent,
+    /// Whether the slot is signed is not known.
+    Unreadable,
+    Bytes(usize),
+}
+
+/// **Canary:** `update-canary-sidecar-unread` takes an unreadable sidecar for none.
+pub fn ota_sidecar_read(read: FileRead) -> SidecarFile {
+    match read {
+        FileRead::Absent | FileRead::Read(0) => SidecarFile::Absent,
+        FileRead::Read(n) => SidecarFile::Bytes(n),
+        FileRead::Unreadable if cfg!(feature = "update-canary-sidecar-unread") => SidecarFile::Absent,
+        FileRead::Unreadable => SidecarFile::Unreadable,
+    }
+}
+
 /// One of `BOOTMETA.A`/`.B` as read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MetaFile {
-    /// Missing, cut or torn (no `crc=` line, or the CRC does not hold): the next write may replace it.
+    /// No such file.
+    Absent,
+    /// It could not be read: what it holds, floors included, is unknown.
+    Unreadable,
+    /// Cut or torn (no `crc=` line, or the CRC does not hold): the next write may replace it.
     Unusable,
     /// A record of this build's format.
     Record(BootMetaRecord),
@@ -1022,6 +1256,16 @@ impl MetaFile {
     }
 }
 
+/// [`read_boot_meta_file`] of a file read into `buf`.
+#[must_use]
+pub fn boot_meta_file(read: FileRead, buf: &[u8]) -> MetaFile {
+    match read {
+        FileRead::Absent => MetaFile::Absent,
+        FileRead::Read(n) => read_boot_meta_file(buf.get(..n).unwrap_or_default()),
+        FileRead::Unreadable => MetaFile::Unreadable,
+    }
+}
+
 /// Read one BOOTMETA record file.
 #[must_use]
 pub fn read_boot_meta_file(data: &[u8]) -> MetaFile {
@@ -1035,10 +1279,12 @@ pub fn read_boot_meta_file(data: &[u8]) -> MetaFile {
 /// What the two record files hold together.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MetaState {
-    /// The newer record.
+    /// The newer record, whatever became of the other file: a raised floor is in both.
     Record(BootMetaRecord),
     /// Neither file holds one.
     Nothing,
+    /// Neither gave one and one could not be read.
+    Unreadable,
     /// A refused file: floors it may hold are unknown, so the state is refused whatever the other file holds.
     /// **Canary:**
     /// `update-canary-meta-refused-open` reads a refused file as an unusable one.
@@ -1053,7 +1299,52 @@ pub fn ota_boot_meta_state(a: MetaFile, b: MetaFile) -> MetaState {
     if a == MetaFile::Refused || b == MetaFile::Refused {
         return MetaState::Refused;
     }
-    ota_pick_boot_meta_record(a.record(), b.record()).map_or(MetaState::Nothing, MetaState::Record)
+    match ota_pick_boot_meta_record(a.record(), b.record()) {
+        Some(r) => MetaState::Record(r),
+        None if a == MetaFile::Unreadable || b == MetaFile::Unreadable => MetaState::Unreadable,
+        None => MetaState::Nothing,
+    }
+}
+
+/// Why the volume gives no boot record to go by. The state is then [`BootMeta::refused`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetaLoss {
+    /// A file of another format.
+    Format = 1,
+    /// No record, and a file that could not be read.
+    Unreadable = 2,
+    /// No record on a volume that is not a new one: deleted, or damaged past its CRC.
+    Gone = 3,
+}
+
+/// The boot record to go by. `new_volume` is asked only when neither file holds a record or failed to read.
+/// **Canary:** `update-canary-meta-lost-open` reads a lost record as a new volume's.
+pub fn ota_stored_meta_pure(a: MetaFile, b: MetaFile, new_volume: impl FnOnce() -> Option<BootMeta>) -> Result<BootMeta, MetaLoss> {
+    let loss = match ota_boot_meta_state(a, b) {
+        MetaState::Record(r) => return Ok(r.meta),
+        MetaState::Refused => return Err(MetaLoss::Format),
+        MetaState::Unreadable => MetaLoss::Unreadable,
+        MetaState::Nothing => match new_volume() {
+            Some(m) => return Ok(m),
+            None => MetaLoss::Gone,
+        },
+    };
+    if cfg!(feature = "update-canary-meta-lost-open") { Ok(BootMeta::default()) } else { Err(loss) }
+}
+
+/// The record a volume starts with when no boot has written one: the plain BOOTMETA of its recipe, which says
+/// `factory=1`. The first record write replaces that file with a projection, which never says it, so neither damage nor
+/// a deleted record looks like a new volume. `blank_is_new` (Kconfig `OTA_BLANK_BOOT_RECORD`) also takes a volume with no BOOTMETA at all.
+/// **Canary:** `update-canary-factory-mark` asks for no mark.
+#[must_use]
+pub fn ota_new_volume_pure(plain: FileRead, buf: &[u8], blank_is_new: bool) -> Option<BootMeta> {
+    let text = match plain {
+        FileRead::Absent => return blank_is_new.then(BootMeta::default),
+        FileRead::Read(n) => buf.get(..n)?,
+        FileRead::Unreadable => return None,
+    };
+    let factory = line_value(text, b"factory=") == Some(b"1") || cfg!(feature = "update-canary-factory-mark");
+    (factory && boot_meta_format_ok(text, false)).then(|| parse_boot_meta(text))
 }
 
 /// Which file the next record goes to, or `None` while a file is refused: a refused file is never overwritten.
@@ -1719,7 +2010,7 @@ pub struct SetBase<S: Store> {
     files: usize,
     total: u64,
     /// The open stream: handle, index of its file, bytes consumed from it.
-    open: Option<(u32, usize, u64)>,
+    open: Option<(crate::update::FileHandle, usize, u64)>,
 }
 
 impl<S: Store> SetBase<S> {

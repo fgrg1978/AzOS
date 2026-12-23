@@ -22,6 +22,8 @@ pub(crate) fn install_keystore_roots() {
             "[KEYS] {} cannot be read or made (no file system, a file that is not 32 bytes, or an \
              unseeded entropy pool): the volume backend has no root", azos_limits::KEYSTORE_VOLUME_ROOT_PATH),
     }
+    super::accounts::settle();
+    super::accounts::say_console_shut();
     let yn = |b: Backend| match (has_root(b), root_vaulted(b)) {
         (false, _) => "no",
         (true, false) => "kernel",

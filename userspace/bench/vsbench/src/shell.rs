@@ -70,6 +70,9 @@ pub(crate) fn shell_lanes(abi: &(impl Abi + Shell), floor_ns: u64) {
         report(abi, b"spawn+wait  ", t_spawn, N_SPAWN, floor_ns);
     }
 
+    #[cfg(feature = "azos")]
+    abi.spawn_variants();
+
     match abi.pipe_open() {
         Ok((r, w)) => {
             let mut buf = [0x5Au8; PIPE_MSG];

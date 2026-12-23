@@ -68,10 +68,6 @@ pub fn check(d: &MsgDesc, now_mono_ns: u64, caller_tid: u32) -> Result<(), i64> 
     Ok(())
 }
 
-/// The `reason` of the `cap-denial` record of a real-time caller on a proxy
-/// endpoint (after `CapError::code`'s 1 to 6, which it continues).
-pub const DENIAL_REALTIME_ON_PROXY: u64 = 7;
-
 /// `Ok` when a call to an endpoint that is (`is_proxy`) or is not a proxy may
 /// proceed for a caller of scheduler class `class_raw()`, else `RtProxy` and
 /// one `cap-denial` record. A proxy is a service on another node: the call
@@ -87,7 +83,7 @@ pub fn check_proxy(is_proxy: bool, class_raw: impl FnOnce() -> u8, caller_tid: u
             Verdict::Deny,
             caller_tid,
             crate::handlers::durable_bucket(caller_tid),
-            [azos_abi::cap::CapKind::Endpoint.denial_code() as u64, DENIAL_REALTIME_ON_PROXY, 0],
+            [azos_abi::cap::CapKind::Endpoint.denial_code() as u64, azos_decision::numbers::DenialWhy::RealtimeOnProxy.code(), 0],
         );
         return Err(Status::RtProxy.to_syscall_ret());
     }
@@ -100,12 +96,13 @@ pub fn check_proxy(is_proxy: bool, class_raw: impl FnOnce() -> u8, caller_tid: u
 pub fn check_caps(d: &MsgDesc, now_mono_ns: u64, sender_tid: u32) -> Result<(), i64> {
     for c in d.caps.iter().take(d.n_caps as usize) {
         if rederive::expired(c.expiry_ns, now_mono_ns) {
+            let held = crate::caps::open_handle(sender_tid, c.handle).map_or(0, |h| h.to_word() as u64);
             azos_decision::record_slack(
                 Rule::DeadlineExpired,
                 Verdict::Refuse,
                 sender_tid,
                 crate::handlers::durable_bucket(sender_tid),
-                [c.expiry_ns, now_mono_ns, c.handle as u64],
+                [c.expiry_ns, now_mono_ns, azos_decision::numbers::expired_handle(held)],
                 expired_slack(c.expiry_ns, now_mono_ns),
             );
             return Err(Status::Deadline.to_syscall_ret());
@@ -414,14 +411,22 @@ pub fn canary_chain_off() {
     CANARY_CHAIN_OFF.store(true, core::sync::atomic::Ordering::Relaxed);
 }
 
-/// The earliest ceiling `caller_tid` (slot `caller_idx`) works under, 0 for none.
+/// The sooner of two ceilings, 0 being none.
+pub(crate) const fn sooner(a: u64, b: u64) -> u64 {
+    if a == 0 || (b != 0 && b < a) { b } else { a }
+}
+
+/// The earliest ceiling `caller_tid` (slot `caller_idx`) works under, 0 for none: its live warrants, and a call its caller withdrew while it still worked on it.
 #[inline(always)]
 pub(crate) fn held_ceiling(caller_idx: usize, caller_tid: u32) -> u64 {
-    if !CHAIN_ON { return 0; }
-    match azos_ipc::fastcall::held(caller_idx, caller_tid) {
-        azos_ipc::fastcall::Held::Live { ceiling, .. } if !CANARY_CHAIN_OFF.load(core::sync::atomic::Ordering::Relaxed) => ceiling,
-        _ => 0,
+    if !CHAIN_ON || CANARY_CHAIN_OFF.load(core::sync::atomic::Ordering::Relaxed) {
+        return 0;
     }
+    let live = match azos_ipc::fastcall::held(caller_idx, caller_tid) {
+        azos_ipc::fastcall::Held::Live { ceiling, .. } => ceiling,
+        _ => 0,
+    };
+    sooner(live, azos_ipc::fastcall::retained_ceiling(caller_idx, caller_tid))
 }
 
 /// The deadline a call of `caller_tid` to `server` carries, asking `asked`: held to

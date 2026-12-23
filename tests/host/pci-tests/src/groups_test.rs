@@ -59,6 +59,7 @@ impl Fake {
                     bar_count: 0,
                     msi: None,
                     msix: None,
+                    msix_unplaced: false,
                     vendor_cap: None,
                 })
             })
@@ -265,4 +266,82 @@ fn note_all_names_the_lead() {
     assert_eq!(table.lead_of(lead), Some(lead));
     assert_eq!(table.lead_of(Bdf::new(0, 5, 1).requester_id()), Some(lead));
     assert_eq!(table.lead_of(Bdf::new(0, 6, 0).requester_id()), None, "alone in its group");
+}
+
+use azos_pci::allow::{judge, route_of, Refusal, Verdict};
+
+fn verdicts(t: &mut Fake, named: &dyn Fn(&FunctionInfo, &[(u8, u8)]) -> bool) -> HashMap<(u8, u8, u8), Verdict> {
+    let funcs = t.funcs();
+    let mut out = vec![Verdict::Unlisted; funcs.len()];
+    judge(t, &funcs, false, named, &mut out);
+    (0..funcs.len()).map(|i| ((funcs[i].unwrap().bdf.bus, funcs[i].unwrap().bdf.device, funcs[i].unwrap().bdf.function), out[i])).collect()
+}
+
+fn behind_root_port() -> Fake {
+    let mut t = Fake::default();
+    t.bridge((0, 1, 0), ROOT_PORT, 1, 1, Some(ACS_SV_RR_CR_UF));
+    t.endpoint((1, 0, 0), false, None);
+    t
+}
+
+#[test]
+fn route_walks_the_bridges() {
+    let mut t = behind_root_port();
+    let funcs = t.funcs();
+    let end = funcs[1].unwrap();
+    assert_eq!(route_of(&mut t, &funcs, &end).unwrap().hops(), &[(1, 0), (0, 0)]);
+    let root = funcs[0].unwrap();
+    assert_eq!(route_of(&mut t, &funcs, &root).unwrap().hops(), &[(1, 0)]);
+
+    let mut deep = Fake::default();
+    for (i, bus) in (0u8..4).enumerate() {
+        deep.bridge((bus, if i == 0 { 1 } else { 0 }, 0), DOWNSTREAM, bus + 1, bus + 1, None);
+    }
+    deep.endpoint((4, 0, 0), false, None);
+    let funcs = deep.funcs();
+    let end = funcs[4].unwrap();
+    assert_eq!(route_of(&mut deep, &funcs, &end), None, "five hops are more than a route holds");
+}
+
+#[test]
+fn allowance_covers_a_lone_endpoint() {
+    let mut t = behind_root_port();
+    let v = verdicts(&mut t, &|_, r| r == [(1, 0), (0, 0)]);
+    assert_eq!(v[&(1, 0, 0)], Verdict::Allowed);
+    assert_eq!(v[&(0, 1, 0)], Verdict::Unlisted);
+    let v = verdicts(&mut t, &|_, r| r == [(2, 0), (0, 0)]);
+    assert_eq!(v[&(1, 0, 0)], Verdict::Unlisted, "the route is part of the name");
+}
+
+#[test]
+fn allowance_refuses_a_bridge() {
+    let mut t = behind_root_port();
+    let v = verdicts(&mut t, &|_, r| r == [(1, 0)]);
+    assert_eq!(v[&(0, 1, 0)], Verdict::Refused(Refusal::Bridge));
+}
+
+#[test]
+fn allowance_refuses_a_hotplug_port() {
+    let mut t = behind_root_port();
+    let port = t.f.get_mut(&(0, 1, 0)).unwrap();
+    port[0x40 / 4] |= 1 << 24;
+    port[0x54 / 4] = 1 << 6;
+    let v = verdicts(&mut t, &|_, r| r == [(1, 0), (0, 0)]);
+    assert_eq!(v[&(1, 0, 0)], Verdict::Refused(Refusal::Hotplug));
+    let port = t.f.get_mut(&(0, 1, 0)).unwrap();
+    port[0x40 / 4] &= !(1 << 24);
+    let v = verdicts(&mut t, &|_, r| r == [(1, 0), (0, 0)]);
+    assert_eq!(v[&(1, 0, 0)], Verdict::Allowed, "a port with no slot is not hot-plug");
+}
+
+#[test]
+fn allowance_needs_the_whole_group() {
+    let mut t = Fake::default();
+    t.endpoint((0, 5, 0), true, None);
+    t.endpoint((0, 5, 1), true, None);
+    let v = verdicts(&mut t, &|f, _| f.bdf.function == 0);
+    assert_eq!(v[&(0, 5, 0)], Verdict::Refused(Refusal::Group));
+    assert_eq!(v[&(0, 5, 1)], Verdict::Unlisted);
+    let v = verdicts(&mut t, &|_, _| true);
+    assert_eq!((v[&(0, 5, 0)], v[&(0, 5, 1)]), (Verdict::Allowed, Verdict::Allowed));
 }

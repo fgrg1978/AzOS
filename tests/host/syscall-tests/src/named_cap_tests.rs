@@ -90,6 +90,28 @@ fn a_granted_right_not_held_is_told_from_one_not_granted() {
     done(&[]);
 }
 
+/// An expired capability still sits in the table and is not the answer to a lookup.
+#[test]
+fn expired_right_is_not_found() {
+    use azos_caps::cap::{caveat, Caveat, Caveats, Warrant};
+    let _g = serial();
+    bind();
+    let gate = row(b"HOGATE");
+    let live = grant(&[b"ho_login"])[0];
+    let ask = || lookup(GATE, gate, b"ho_login", CapPerms::WRITE, CapPerms::READ);
+    assert_eq!(ask(), Ok(live));
+    let lapsed = cap_store::with_table(GATE, |t| {
+        let ((kind, perms, res), ext) = t.peek_raw(live).zip(t.ext_of(live)).expect("live");
+        let caveats = Caveats::NONE.with(Caveat::new(caveat::EXPIRY, 0)).expect("an expiry");
+        let h = t.grant_warranted(kind, perms, res, ext, Warrant { caveats, ..Warrant::ROOT }).expect("a slot");
+        assert!(t.delete_raw(live) && t.peek_raw(h).is_some());
+        h
+    })
+    .expect("a table");
+    assert_eq!(ask(), Err(Status::CapStale));
+    done(&[lapsed]);
+}
+
 /// The endpoints a test made, destroyed when it ends (a panic included), so
 /// the pool is whole for the next test.
 struct Made(Vec<u32>);

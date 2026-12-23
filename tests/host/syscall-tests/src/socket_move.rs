@@ -2,10 +2,10 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 // The claim hook moves the owner with the capability. Stamp rules live in `tests/host/net-tests`.
 
-use super::harness::serial;
+use super::harness::{serial, table_handle, UserHandle};
 use azos_abi::error::Status;
 use azos_caps::cap::targets::Socket;
-use azos_caps::cap::{CapError, CapHandle, CapPerms};
+use azos_caps::cap::{CapError, CapPerms};
 use azos_caps::cap_store::{self, CapXfer};
 
 const A: u32 = 6531;
@@ -27,11 +27,7 @@ impl Drop for Scene {
 }
 
 fn release_sockets_of(tid: u32) {
-    for fd in 0..azos_net::MAX_SOCKETS as i32 {
-        if azos_net::socket_owner(fd) == Some(tid) {
-            azos_net::socket_close(fd);
-        }
-    }
+    azos_net::socket::socket_release_all(tid);
 }
 
 fn scene() -> Scene {
@@ -51,26 +47,26 @@ fn as_task(tid: u32) {
 }
 
 /// A UDP socket `tid` creates: its handle and its index.
-fn socket_of(tid: u32) -> (u32, i32) {
+fn socket_of(tid: u32) -> (azos_abi::cap::HandleWord, i32) {
     as_task(tid);
     let raw = super::sys_socket_typed(azos_abi::net::SocketKind::UDP4.word(), 0, 0);
     assert!(raw >= 0, "socket_typed returned {raw}");
-    let cap = azos_caps::cap::Cap::<Socket>::from_raw(CapHandle::from_raw(raw as u32));
+    let cap = azos_caps::cap::Cap::<Socket>::from_raw(table_handle(tid, raw as u64));
     let fd = cap_store::with_table(tid, |t| t.get(cap, CapPerms::NONE)).expect("no table").expect("not live");
-    (raw as u32, fd as i32)
+    (raw as azos_abi::cap::HandleWord, fd as i32)
 }
 
 /// Send `raw` from `from` to `to` as a message does; the receiver's handle.
-fn send(from: u32, to: u32, raw: u32, dup: bool) -> Result<u32, CapError> {
-    let x = [CapXfer::new(CapHandle::from_raw(raw), dup)];
-    cap_store::check_message_caps(from, &x)?;
-    let mut out = [CapHandle::from_raw(0)];
+fn send(from: u32, to: u32, raw: azos_abi::cap::HandleWord, dup: bool) -> Result<azos_abi::cap::HandleWord, CapError> {
+    let x = [CapXfer::new(table_handle(from, raw as u64), dup)];
+    cap_store::check_message_caps(from, &x, false)?;
+    let mut out = [azos_abi::cap::CAP_NULL];
     cap_store::move_caps(from, to, &x, false, &mut out)?;
-    Ok(out[0].as_raw())
+    Ok(out[0].user_word(to) as usize)
 }
 
-fn grant(tid: u32, perms: CapPerms, fd: i32) -> u32 {
-    cap_store::grant::<Socket>(tid, perms, fd as u32).expect("cap table full").raw().as_raw()
+fn grant(tid: u32, perms: CapPerms, fd: i32) -> azos_abi::cap::HandleWord {
+    cap_store::grant::<Socket>(tid, perms, fd as u32).expect("cap table full").raw().user_word(tid) as usize
 }
 
 /// **Canary** `socket-move-no-restamp-canary`: the stamp stays A's.
@@ -82,12 +78,11 @@ fn moved_socket_serves_its_receiver() {
     let got = send(A, B, raw, false).expect("move");
     assert_eq!(azos_net::socket_owner(fd), Some(B), "the stamp did not follow the move");
     as_task(B);
-    assert!(super::socket_access_ok(fd as u64), "the receiver was refused its socket");
-    assert_eq!(super::sys_close_typed(u64::from(got)), 0);
+    assert_eq!(super::sys_close_typed(got as u64), 0);
     assert_eq!(azos_net::socket_owner(fd), None, "the receiver's close left the socket open");
 }
 
-/// **Canary** `socket-move-no-restamp-canary`: A's access is admitted.
+/// **Canary** `socket-move-no-restamp-canary`: A's exit closes B's socket.
 #[test]
 fn moved_socket_leaves_its_sender() {
     let _g = serial();
@@ -96,9 +91,8 @@ fn moved_socket_leaves_its_sender() {
     let leftover = grant(A, CapPerms::RW, fd);
     send(A, B, raw, false).expect("move");
     as_task(A);
-    assert!(!super::socket_access_ok(fd as u64), "the sender still reaches the socket");
-    assert_eq!(super::sys_close_typed(u64::from(raw)), Status::CapStale.to_syscall_ret());
-    assert_eq!(super::sys_close_typed(u64::from(leftover)), 0, "the leftover handle is released");
+    assert_eq!(super::sys_close_typed(raw as u64), Status::CapStale.to_syscall_ret());
+    assert_eq!(super::sys_close_typed(leftover as u64), 0, "the leftover handle is released");
     release_sockets_of(A);
     assert_eq!(azos_net::socket_owner(fd), Some(B), "the sender closed the receiver's socket");
 }
@@ -108,14 +102,14 @@ fn undone_move_returns_the_socket() {
     let _g = serial();
     let _s = scene();
     let (raw, fd) = socket_of(A);
-    let x = [CapXfer::new(CapHandle::from_raw(raw), false)];
+    let x = [CapXfer::new(table_handle(A, raw as u64), false)];
     let got = send(A, B, raw, false).expect("move");
-    assert_eq!(cap_store::undo_move_caps(A, B, &x, &[CapHandle::from_raw(got)]), 0, "the sender lost it");
+    assert_eq!(cap_store::undo_move_caps(A, B, &x, &[table_handle(B, got as u64)], &mut [azos_abi::cap::CAP_NULL]), 0, "the sender lost it");
     assert_eq!(azos_net::socket_owner(fd), Some(A), "the stamp did not come back");
-    let back = azos_caps::cap_store::with_table(A, |t| t.lookup(azos_abi::cap::ty::SOCKET, fd as u32)).flatten();
-    let back = back.expect("no handle came back").as_raw();
+    let back = azos_caps::cap_store::with_table(A, |t| t.lookup(azos_abi::cap::ty::SOCKET, azos_net::socket::SOCKET_ID.idx(fd as u32))).flatten();
+    let back = back.expect("no handle came back").user_word(A) as usize;
     as_task(A);
-    assert_eq!(super::sys_close_typed(u64::from(back)), 0);
+    assert_eq!(super::sys_close_typed((back) as u64), 0);
     assert_eq!(azos_net::socket_owner(fd), None, "the sender's close left the socket open");
 }
 
@@ -126,10 +120,9 @@ fn moved_stale_handle_takes_nothing() {
     let (_, fd) = socket_of(A);
     let stale = grant(B, CapPerms::RW_DELEGATE, fd);
     let got = send(B, C, stale, false).expect("move");
-    assert_eq!(azos_net::socket_owner(fd), Some(A), "a stale handle took A's socket");
+    assert_eq!(azos_net::socket_owner(fd), Some(A), "a handle alone took A's socket");
     as_task(C);
-    assert!(!super::socket_access_ok(fd as u64));
-    assert_eq!(super::sys_close_typed(u64::from(got)), 0);
+    assert_eq!(super::sys_close_typed(got as u64), 0);
     assert_eq!(azos_net::socket_owner(fd), Some(A));
 }
 
@@ -187,7 +180,7 @@ fn full_receiver_refuses_the_move() {
     assert_eq!(cap_store::occupied(B), 0, "a handle reached the receiver");
 }
 
-fn held(tid: u32, raw: u32) -> bool {
-    let cap = azos_caps::cap::Cap::<Socket>::from_raw(CapHandle::from_raw(raw));
+fn held(tid: u32, raw: azos_abi::cap::HandleWord) -> bool {
+    let cap = azos_caps::cap::Cap::<Socket>::from_raw(table_handle(tid, raw as u64));
     cap_store::with_table(tid, |t| t.get(cap, CapPerms::NONE).is_ok()).unwrap_or(false)
 }

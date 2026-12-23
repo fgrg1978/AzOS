@@ -77,9 +77,19 @@ kconf_val() { # kconf_val <resolved .config> <symbol without CONFIG_>
 # where nothing moved.
 kbuild() { # kbuild <comma-separated-features> [extra cargo args...]
     local feats="$1"; shift
+    # Deferred here, before the cell routing: the routed build runs under another
+    # KCONFIG_CONFIG, which the deferral refuses, and the flush replays this call.
+    if [ $# -eq 0 ] && [ -z "${KB_ROBOT_DONE:-}${KB_LX_DONE:-}" ] && ci_kb_defer rv "$feats"; then return 0; fi
     # A robot kernel builds from the robot cell unless the row named its own.
     if [ -z "${KB_ROBOT_DONE:-}" ] && [ "${KCONFIG_CONFIG:-}" = "$PRIMARY_CONFIG" ] && ci_robot_feats "$feats"; then
         KB_ROBOT_DONE=1 KCONFIG_CONFIG="$ROBOT_PRIMARY_CONFIG" kbuild "$feats" "$@"; return
+    fi
+    # A kernel that hosts Linux programs builds from the cell with the personality.
+    if [ -z "${KB_LX_DONE:-}" ] && ci_lx_feats "$feats"; then
+        case "${KCONFIG_CONFIG:-}" in
+        "$PRIMARY_CONFIG") KB_LX_DONE=1 KCONFIG_CONFIG="$LX_PRIMARY_CONFIG" kbuild "$feats" "$@"; return ;;
+        "$ROBOT_PRIMARY_CONFIG") KB_LX_DONE=1 KCONFIG_CONFIG="$LX_ROBOT_PRIMARY_CONFIG" kbuild "$feats" "$@"; return ;;
+        esac
     fi
     KB_FEATS="$feats"  # the selection of the kernel being built, for `companion_pin_topology`
     # Kconfig KASAN: the sanitizer's codegen flags join the target's rustflags of .cargo/config.toml.
@@ -87,7 +97,6 @@ kbuild() { # kbuild <comma-separated-features> [extra cargo args...]
         set -- "$@" --config "target.riscv64imac-unknown-none-elf.rustflags=[$(python3 tools/build/kconfig_to_cargo.py --kasan-rustflags --toml "$KCONFIG_CONFIG")]"
     fi
     par_shared "kbuild $feats" || return 1
-    if [ $# -eq 0 ] && ci_kb_defer rv "$feats"; then return 0; fi
     # Built now (a row's own build, or an environment the deferral does not
     # cover, e.g. secure boot's PROD_PUBKEY_PATH): it supersedes a pending
     # deferred build, which a later `par` would otherwise flush OVER it and
@@ -196,7 +205,7 @@ build_board() { # build_board <label> <board> [<rustflags>] [<target> <linker>]
     if [ -n "$target" ]; then
         tflags=(--target "$target" -p azos_kernel); tenv=("CARGO_TARGET_DIR=$AZOS_OUT/target/board-${feat}")
     fi
-    out="$(env ${tenv[@]+"${tenv[@]}"} TOPOLOGY_PUBKEY_PATH="$GATE_RELEASE_PUB" PROD_PUBKEY_PATH="$GATE_RELEASE_PUB" KCONFIG_CONFIG="$AZOS_OUT/target/board-${feat}/${feat}.config" \
+    out="$(env ${tenv[@]+"${tenv[@]}"} TOPOLOGY_PUBKEY_PATH="$GATE_RELEASE_PUB" PROD_PUBKEY_PATH="$GATE_RELEASE_PUB" ROOT_PUBKEY_PATH="$GATE_RELEASE_ROOT_PUB" KCONFIG_CONFIG="$AZOS_OUT/target/board-${feat}/${feat}.config" \
            RUSTFLAGS="-C link-arg=-T$ld $isa" "$CARGO" build --release ${tflags[@]+"${tflags[@]}"} \
            --config "build.rustflags=['-C','link-arg=-T$ld']" 2>&1)"; rc=$?
     # The exit status counts here too, as in `build`. Warnings do too, as of
@@ -315,12 +324,25 @@ ci_robot_feats() { # ci_robot_feats <features>: 0 when they close over use-robot
     return 1
 }
 
+ci_lx_feats() { # ci_lx_feats <features>: 0 when they close over the Linux personality
+    local f IFS=,
+    for f in $1; do case "$CI_LX_FEATS" in *",$f,"*) return 0 ;; esac; done
+    return 1
+}
+
 gate_defc() { # gate_defc rv|a64|x86 <features>: the defconfig a kernel with these features builds from
-    if ci_robot_feats "$2"; then
-        case "$1" in rv) echo "$GATE_ROBOT_DEFC_RV" ;; a64) echo "$GATE_ROBOT_DEFC_A64" ;; x86) echo "$GATE_ROBOT_DEFC_X86" ;; esac
-    else
-        case "$1" in rv) echo "$GATE_DEFC_RV" ;; a64) echo "$GATE_DEFC_A64" ;; x86) echo "$GATE_DEFC_X86" ;; esac
-    fi
+    local lx="" robot=""
+    ci_lx_feats "$2" && lx=LX_
+    ci_robot_feats "$2" && robot=ROBOT_
+    case "$1" in rv) eval "echo \$GATE_${lx}${robot}DEFC_RV" ;; a64) eval "echo \$GATE_${lx}${robot}DEFC_A64" ;; x86) eval "echo \$GATE_${lx}${robot}DEFC_X86" ;; esac
+}
+
+gate_hardened_defconfig() { # gate_hardened_defconfig <defconfig name> <file>: that cell in the Hardened posture
+    # The gate's own volumes hold no signed slot and no link key, and canary= needs secure boot off: relaxed by hand, and the
+    # boot says so (`[SECURITY] WEAKER THAN ITS LEVEL`).
+    { cat "${REPO_ROOT}/config/defconfigs/$1.config"
+      printf '%s\n' CONFIG_SECURITY_HARDENED=y '# CONFIG_SECURE_BOOT_ENFORCED is not set' '# CONFIG_LINK_PROVISIONING_ENFORCED is not set'
+    } >"$2"
 }
 
 primary_config() {
@@ -349,6 +371,25 @@ aarch64_config() {
     rc=$?
     rm -rf "$tmp"
     return $rc
+}
+
+# Expand a normal gate cell with a reproducible mask enabled.
+cap_mask_cfg() {
+    local input="$1" cfg="$2" seed=0x1
+    mkdir -p "${cfg%/*}" || return 1
+    sed '/^CONFIG_CAP_HANDLE_MASK[=_]/d; /^# CONFIG_CAP_HANDLE_MASK is not set$/d' "$input" >"$cfg" &&
+        printf 'CONFIG_CAP_HANDLE_MASK=y\nCONFIG_CAP_HANDLE_MASK_SEED=%s\n' "$seed" >>"$cfg" &&
+        KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1 &&
+        grep -qx 'CONFIG_CAP_HANDLE_MASK=y' "$cfg" &&
+        grep -qxF "CONFIG_CAP_HANDLE_MASK_SEED=$seed" "$cfg"
+}
+
+ipc_group_cfg() { # ipc_group_cfg <config> <expanded file>: the same kernel with four servers for an endpoint
+    mkdir -p "${2%/*}" || return 1
+    sed '/^CONFIG_IPC_GROUP_MAX=/d' "$1" >"$2" &&
+        echo 'CONFIG_IPC_GROUP_MAX=4' >>"$2" &&
+        KCONFIG_CONFIG="$2" python3 -m olddefconfig >/dev/null 2>&1 &&
+        grep -qx 'CONFIG_IPC_GROUP_MAX=4' "$2"
 }
 
 gate_config() { # gate_config <defconfig name> <expanded file> <line it must hold>
@@ -847,7 +888,7 @@ qemu_run() { # qemu_run <label> <success-marker> <timeout-s> <qemu-args...>
         args[${#args[@]}]="$a"
     done
     par_ready
-    "$QEMU" -machine virt -nographic -bios default -kernel "$KERNEL" ${args[@]+"${args[@]}"} >"$log" 2>&1 &
+    "$QEMU_RV" -machine virt -nographic -bios default -kernel "$KERNEL" ${args[@]+"${args[@]}"} >"$log" 2>&1 &
     local pid=$!
     local i=0
     while [ "$i" -lt "$((limit * 2))" ]; do
@@ -987,6 +1028,12 @@ a64_kbuild_out() { # a64_kbuild_out <features>: builds into A64_KERNEL_OUT / A64
 a64_kbuild() { # a64_kbuild <comma-separated-features>
     if [ -z "${KB_ROBOT_DONE:-}" ] && [ "$AARCH64_CONFIG" = "$GATE_AARCH64_CONFIG" ] && ci_robot_feats "$1"; then
         KB_ROBOT_DONE=1 AARCH64_CONFIG="$ROBOT_AARCH64_CONFIG" a64_kbuild "$@"; return
+    fi
+    if [ -z "${KB_LX_DONE:-}" ] && ci_lx_feats "$1"; then
+        case "$AARCH64_CONFIG" in
+        "$GATE_AARCH64_CONFIG") KB_LX_DONE=1 AARCH64_CONFIG="$LX_AARCH64_CONFIG" a64_kbuild "$@"; return ;;
+        "$ROBOT_AARCH64_CONFIG") KB_LX_DONE=1 AARCH64_CONFIG="$LX_ROBOT_AARCH64_CONFIG" a64_kbuild "$@"; return ;;
+        esac
     fi
     par_shared "a64_kbuild $1" || return 1
     if [ $# -eq 1 ] && ci_kb_defer a64 "$1"; then return 0; fi

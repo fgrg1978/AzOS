@@ -21,13 +21,20 @@ effect-spec = ["effect-gate"]
 # effect; the chain's limit is not enforced; a commit trusts the hold's
 # admission; the watchdog's pass drops no chain.
 spec-hold-safe-canary = []
+# Host canary: the loss of the component manager changes nothing (`manager_lost.rs`).
+manager-lost-ignored-canary = []
 spec-limit-canary = []
 spec-commit-trusts-hold-canary = []
 spec-no-abort-canary = []
-# A payload whose reserved bytes 16..20 are not zero does not decode.
-canary-effect-tail-compared = []
+# A payload that carries a permit id in bytes 16..20 decodes as if it carried none.
+effect-permit-ignored-canary = []
 # A commit ends its chain without looking for an effect held while it ran.
 spec-commit-drops-late-canary = []
+# effect_spec.rs: a held chain survives a stop and is committed after it.
+spec-chain-survives-stop-canary = []
+# effect_gate.rs: the receipt is noted when the record commits, before the op runs.
+receipt-before-op-canary = []
+move-receipt-after-op-canary = []
 # Kconfig ESTOP_INGRESS (kernel feature `estop-ingress`): the AZES frame parser
 # of the TCP-independent e-stop ingress (`estop_ingress.rs`). Off: the module is
 # not linked.
@@ -153,6 +160,11 @@ envelope-row-canary = []
 # may use the queues' safety reserve, so a full queue has no slot for the
 # e-stop record and the reserve tests must go red.
 ring-reserve-canary = []
+# operator_key.rs: every build takes the unsigned key of the volume; the unsigned key leaves no record.
+operator-unsigned-key-canary = []
+operator-unsigned-key-silent-canary = []
+# operator_key.rs: a pinned signed key, or a refused signed topology, does not bar the volume's unsigned key.
+operator-volume-key-unbarred-canary = []
 # Gate canaries only (host suites `actuation-tests`, `behavior-tests`): the
 # flusher writes the per-CPU queues one after another instead of in push
 # order; a full queue answers as if it took the record and drops it; a batch
@@ -173,6 +185,8 @@ durable-nowake-canary = []
 durable-rotate-sync-canary = []
 durable-gap-skip-canary = []
 durable-resnap-canary = []
+log-gone-stays-canary = []
+recorder-names-open-canary = []
 durable-rotate-trust-canary = []
 durable-stall-cap-canary = []
 durable-full-mask-canary = []
@@ -206,6 +220,24 @@ estop-line-dead-ready-canary = []
 effect-wmb-canary = []
 # estop.rs: the release stamps after the latch bit drops; a raced release has the refused-clear code.
 estop-stamp-after-canary = []
+# estop.rs: a stop spends the clear stamp after its latch hooks ran, with a store: a release inside the hooks loses its stamp.
+estop-spend-after-hooks-canary = []
+# estop.rs: no device-order barrier between the latch and the stop's writes.
+estop-stop-unfenced-canary = []
+# estop.rs: the interrupt latch is never taken.
+isr-latch-skipped-canary = []
+# estop.rs: the interrupt latch keeps the arming number when the latch already holds.
+isr-latch-keeps-number-canary = []
+# estop.rs: the signed release leaves the stop's holds on the outputs.
+stop-holds-kept-canary = []
+# liveness.rs: a stalled loop of either kind cuts, flight included.
+stall-cuts-flight-canary = []
+# liveness.rs: the flight loop is judged while the ESCs are not armed.
+flight-unarmed-judged-canary = []
+ground-hold-skipped-canary = []
+stall-record-in-tick-canary = []
+# estop.rs: the hooks an interrupt latch left pending never run.
+isr-hooks-lost-canary = []
 release-race-code-canary = []
 # effect_gate.rs: a Safe effect of a kind no provider serves is refused.
 unserved-safe-canary = []

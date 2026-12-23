@@ -22,3 +22,6 @@ foreign-drivers-lx = ["dep:azos_limits"]
 # row, so a second environment's window and tokens are not served;
 # `a_second_row_is_served` fails.
 driver-env-first-row-canary = []
+
+[lints]
+workspace = true

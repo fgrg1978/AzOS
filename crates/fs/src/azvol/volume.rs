@@ -267,9 +267,12 @@ impl<D: BlockDev> Volume<D> {
         let mut itable = Inode::from_disk(0, &sb.itable);
         let mut core = Core::new(dev, geo, sb.generation, bitmap, used);
         core.seal = sealer;
-        let (exts, nodes) = core.load_tree(&sb.itable, 0)?;
-        itable.extents = exts;
-        itable.nodes = nodes;
+        // Format's reserved slot has no backing block until the root commit.
+        if need_root {
+            let (exts, nodes) = core.load_tree(&sb.itable, 0)?;
+            itable.extents = exts;
+            itable.nodes = nodes;
+        }
         let (snaptab, deadf) = snap::load_aux(&mut core, &sb)?;
         let mut v = Volume {
             core,
@@ -384,10 +387,6 @@ impl<D: BlockDev> Volume<D> {
             let (e, n) = self.core.load_tree(&d, ino)?;
             inode.extents = e;
             inode.nodes = n;
-            let end = inode.extents.last().map_or(0, |e| e.file_end());
-            if end.checked_mul(BS).map_or(true, |b| b > MAX_FILE_BYTES) {
-                return Err(Error::Corrupt("file too large"));
-            }
         }
         self.inodes.insert(ino, inode);
         Ok(())
@@ -414,11 +413,11 @@ impl<D: BlockDev> Volume<D> {
     }
 
     /// Call `f(file_block, block)` over the directory's blocks until it returns `true`.
-    pub(super) fn dir_scan<F: FnMut(u64, &[u8]) -> Result<bool, Error>>(&mut self, dir: u64, mut f: F) -> Result<(), Error> {
+    pub(super) fn dir_scan<F: FnMut(u64, &[u8]) -> Result<bool, Error>>(&mut self, dir: u64, first: u64, mut f: F) -> Result<(), Error> {
         let Volume { core, inodes, .. } = self;
         let d = inodes.get(&dir).ok_or(Error::NotFound)?;
         let nb = d.size / BS;
-        let mut fb = 0;
+        let mut fb = first;
         let mut buf = Vec::new();
         while fb < nb {
             let c = (nb - fb).min(DIR_BATCH);
@@ -436,7 +435,7 @@ impl<D: BlockDev> Volume<D> {
 
     fn dir_find(&mut self, dir: u64, name: &[u8]) -> Result<Option<(u64, dir::Rec, Vec<u8>)>, Error> {
         let mut hit = None;
-        self.dir_scan(dir, |fb, blk| {
+        self.dir_scan(dir, 0, |fb, blk| {
             if let Some(r) = dir::find(blk, name)? {
                 hit = Some((fb, r, blk.to_vec()));
                 return Ok(true);
@@ -459,7 +458,7 @@ impl<D: BlockDev> Volume<D> {
 
     fn dir_add(&mut self, dir: u64, name: &[u8], ino: u64, kind: u8) -> Result<(), Error> {
         let mut slot: Option<(u64, Vec<u8>)> = None;
-        self.dir_scan(dir, |fb, blk| {
+        self.dir_scan(dir, 0, |fb, blk| {
             let mut copy = blk.to_vec();
             if dir::insert(&mut copy, name, ino, kind)? {
                 slot = Some((fb, copy));
@@ -480,7 +479,7 @@ impl<D: BlockDev> Volume<D> {
 
     fn dir_is_empty(&mut self, dir: u64) -> Result<bool, Error> {
         let mut empty = true;
-        self.dir_scan(dir, |_, blk| {
+        self.dir_scan(dir, 0, |_, blk| {
             if dir::has_entries(blk)? {
                 empty = false;
                 return Ok(true);
@@ -517,18 +516,32 @@ impl<D: BlockDev> Volume<D> {
     }
 
     pub fn readdir(&mut self, dir: u64) -> Result<Vec<DirEntry>, Error> {
+        let (list, _) = self.readdir_from(dir, 0, usize::MAX)?;
+        Ok(list.into_iter().map(|(e, _)| e).collect())
+    }
+
+    /// At most `max` entries of `dir` whose records begin at byte `pos` or later, in the order they lie, each with the byte
+    /// after its record, and whether they are the last. `pos` need not be one of those bytes.
+    pub fn readdir_from(&mut self, dir: u64, pos: u64, max: usize) -> Result<(Vec<(DirEntry, u64)>, bool), Error> {
         self.begin()?;
         self.live(dir, Some(Kind::Dir))?;
         let mut raw = Vec::new();
-        self.dir_scan(dir, |_, blk| {
-            dir::list(blk, &mut raw)?;
-            Ok(false)
+        let mut end = true;
+        self.dir_scan(dir, pos / BS, |fb, blk| {
+            dir::each_live(blk, |r| {
+                if fb * BS + (r.off as u64) < pos { return true; }
+                end = raw.len() < max;
+                if end { raw.push((dir::name_of(blk, r).to_vec(), r.ino, r.kind, fb * BS + (r.off + r.rec_len) as u64)); }
+                end
+            })?;
+            Ok(!end)
         })?;
-        raw.into_iter()
-            .map(|(name, ino, k)| {
-                Ok(DirEntry { name, ino, kind: Kind::from_u8(k).ok_or(Error::Corrupt("directory entry kind"))? })
+        let list = raw.into_iter()
+            .map(|(name, ino, k, next)| {
+                Ok((DirEntry { name, ino, kind: Kind::from_u8(k).ok_or(Error::Corrupt("directory entry kind"))? }, next))
             })
-            .collect()
+            .collect::<Result<Vec<_>, Error>>()?;
+        Ok((list, end))
     }
 
     pub fn stat(&mut self, ino: u64) -> Result<Stat, Error> {
@@ -642,19 +655,7 @@ impl<D: BlockDev> Volume<D> {
         }
         let src = self.lookup(dir, name)?;
         self.live(to_dir, Some(Kind::Dir))?;
-        if src.kind == Kind::Dir {
-            let mut at = to_dir;
-            for _ in 0..self.sb.inode_slots {
-                if at == src.ino {
-                    return Err(Error::NameInvalid);
-                }
-                if at == ROOT_INO {
-                    break;
-                }
-                self.live(at, Some(Kind::Dir))?;
-                at = self.inodes[&at].link;
-            }
-        }
+        self.not_inside(to_dir, &src)?;
         match self.lookup(to_dir, to_name) {
             Ok(t) if t.ino == src.ino => return Ok(()),
             Ok(t) => match (src.kind, t.kind) {
@@ -673,14 +674,70 @@ impl<D: BlockDev> Volume<D> {
         let (fb, rec, mut blk) = self.dir_find(dir, name)?.ok_or(Error::NotFound)?;
         dir::remove(&mut blk, &rec);
         self.dir_write_block(dir, fb, &blk)?;
-        if src.kind == Kind::Dir {
-            self.live(src.ino, Some(Kind::Dir))?;
-            let Volume { core, inodes, .. } = self;
-            let d = inodes.get_mut(&src.ino).ok_or(Error::NotFound)?;
-            d.link = to_dir;
-            d.gen = core.txn_gen();
-            d.dirty = true;
+        self.set_parent(&src, to_dir)
+    }
+
+    /// `NameInvalid` when the directory `dir` is `e` or beneath it: `e` cannot move there.
+    fn not_inside(&mut self, dir: u64, e: &DirEntry) -> Result<(), Error> {
+        if e.kind != Kind::Dir {
+            return Ok(());
         }
+        let mut at = dir;
+        for _ in 0..self.sb.inode_slots {
+            if at == e.ino {
+                return Err(Error::NameInvalid);
+            }
+            if at == ROOT_INO {
+                return Ok(());
+            }
+            self.live(at, Some(Kind::Dir))?;
+            at = self.inodes[&at].link;
+        }
+        Err(Error::Corrupt("directory parent cycle"))
+    }
+
+    /// A moved directory knows its new parent. A file keeps none.
+    fn set_parent(&mut self, e: &DirEntry, dir: u64) -> Result<(), Error> {
+        if e.kind != Kind::Dir {
+            return Ok(());
+        }
+        self.live(e.ino, Some(Kind::Dir))?;
+        let Volume { core, inodes, .. } = self;
+        let d = inodes.get_mut(&e.ino).ok_or(Error::NotFound)?;
+        d.link = dir;
+        d.gen = core.txn_gen();
+        d.dirty = true;
+        Ok(())
+    }
+
+    /// Swap what `name` in `dir` and `to_name` in `to_dir` name. Both exist. The records stay in place.
+    pub fn exchange(&mut self, dir: u64, name: &[u8], to_dir: u64, to_name: &[u8]) -> Result<(), Error> {
+        self.begin()?;
+        let a = self.lookup(dir, name)?;
+        let b = self.lookup(to_dir, to_name)?;
+        if a.ino == b.ino {
+            return Ok(());
+        }
+        self.not_inside(to_dir, &a)?;
+        self.not_inside(dir, &b)?;
+        for (at, held, new) in [(dir, name, &b), (to_dir, to_name, &a)] {
+            self.live(at, Some(Kind::Dir))?;
+            let (fb, rec, mut blk) = self.dir_find(at, held)?.ok_or(Error::NotFound)?;
+            dir::point(&mut blk, &rec, new.ino, new.kind as u8);
+            self.dir_write_block(at, fb, &blk)?;
+            self.set_parent(new, at)?;
+        }
+        Ok(())
+    }
+
+    /// Set the change time of `ino`.
+    pub fn set_mtime(&mut self, ino: u64, ns: u64) -> Result<(), Error> {
+        self.begin()?;
+        self.live(ino, None)?;
+        let Volume { core, inodes, .. } = self;
+        let i = inodes.get_mut(&ino).ok_or(Error::NotFound)?;
+        Self::touch(core, i);
+        i.mtime_ns = ns;
         Ok(())
     }
 
@@ -844,7 +901,7 @@ impl<D: BlockDev> Volume<D> {
         // Superblock, into the copy that does not hold the newest generation.
         let mut new_sb = *sb;
         new_sb.generation = txn;
-        new_sb.used_blocks = core.used - core.pending_total;
+        new_sb.used_blocks = core.used - core.pending_total - core.bitmap.held_count();
         new_sb.itable = itable.to_disk();
         new_sb.snaptab = snaptab.to_disk();
         new_sb.deadlist = deadf.to_disk();

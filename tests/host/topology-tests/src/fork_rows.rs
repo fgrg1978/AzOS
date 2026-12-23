@@ -17,7 +17,6 @@ const FORKING_ROWS: &[(&str, bool)] = &[
     ("IPCTEST.ELF", cfg!(feature = "ipc-endpoint-canary") && azos_limits::USERSPACE_IPCTEST && !cfg!(feature = "vsbench-row")),
     ("VSBENCH.ELF", cfg!(feature = "vsbench-row")),
     ("LXHELLO.ELF", azos_topology::builder::LXHELLO_ROW),
-    ("BUSYBOX.ELF", azos_topology::builder::BUSYBOX_ROW),
     ("LXTHR.ELF", azos_topology::builder::LXTHR_ROW),
 ];
 

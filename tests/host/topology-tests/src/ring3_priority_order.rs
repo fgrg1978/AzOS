@@ -116,7 +116,7 @@ fn the_ceiling_rule_reads_grants_imports_and_receives() {
     let serve = CapSpec {
         kind: CapKind::Endpoint,
         perms: CapPerms::READ,
-        target: MaybeStr::from_bytes(b"endpoint.demo"), transfer: false, ops: 0,
+        target: MaybeStr::from_bytes(b"endpoint.demo"), transfer: false, actuator: false, ops: 0,
     };
     let call = CapSpec { perms: CapPerms::WRITE, ..serve };
     let build = |server: u8, client: u8| {

@@ -8,6 +8,10 @@ publish = false
 [features]
 # Host canary (tests/host/cap-tests devgen.rs): the device generation wraps to 0.
 devgen-wrap-zero-canary = []
+# Canary (host suite `behavior-tests`): `order::write_fenced` never looks again, so a write that raced the stop stays.
+stop-look-skipped-canary = []
+# Host canary (tests/host/behavior-tests): the write and its look run with preemption on.
+write-preemptible-canary = []
 # Canary (host suite `actuation-tests`): the companion-link keys are ordinary
 # tuning again. Never in a real build.
 config-companion-tune-canary = []

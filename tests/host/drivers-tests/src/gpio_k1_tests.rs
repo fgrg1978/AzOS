@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! K1 GPIO over a register model from Linux v7.2.9 `drivers/gpio/gpio-spacemit-k1.c` (no K1 manual) [verify on silicon].
+//! K1 GPIO over a register model from Linux v7.3.10 `drivers/gpio/gpio-spacemit-k1.c` (no K1 manual) [verify on silicon].
 //! Unconfirmed: `GPLR` of an output follows the latch, the `GPDR` reset state, and the edge registers' offsets and write-one-to-clear.
 
 use super::gpio_k1::*;

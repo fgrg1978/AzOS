@@ -6,7 +6,7 @@ use super::harness::serial;
 use azos_abi::cap::{CapPerms, ty};
 use azos_abi::error::Status;
 use azos_abi::families::*;
-use azos_devif::{families::{BEHAVIOR_LAYERS, KEY_WORDS, VALUE_WORDS}, outcome, Behavior, Config, Flight, Ota, Out};
+use azos_devif::{families::{BEHAVIOR_LAYERS, KEY_WORDS, VALUE_WORDS}, outcome, Behavior, Config, Flight, Ota, Out, StopTaken};
 use crate::khost::Caller;
 use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -20,6 +20,8 @@ static ENDPOINT_RECORDS: AtomicU32 = AtomicU32::new(0);
 static CALLS: AtomicU32 = AtomicU32::new(0);
 static LAST: AtomicU64 = AtomicU64::new(0);
 static CONFIG: Mutex<Vec<(Vec<u8>, Vec<u8>)>> = Mutex::new(Vec::new());
+/// What the stand-in answers a flight op.
+static FLIGHT_ANSWER: AtomicI64 = AtomicI64::new(0);
 /// What the stand-in answers `OTA_OP_SWITCH` (the epoch, or a negative errno).
 static SWITCH_ANSWER: AtomicI64 = AtomicI64::new(5);
 
@@ -29,7 +31,7 @@ impl crate::families::FamilyOps for Rec {
     fn flight(&self, op: u64) -> i64 {
         CALLS.fetch_add(1, Ordering::SeqCst);
         LAST.store(0x100 | op, Ordering::SeqCst);
-        0
+        FLIGHT_ANSWER.load(Ordering::SeqCst)
     }
     fn behavior(&self, op: u64, layer: u64) -> i64 {
         CALLS.fetch_add(1, Ordering::SeqCst);
@@ -114,13 +116,31 @@ fn flight_needs_write() {
     let mut ro = crate::families::FlightServer(who(tid, CapPerms::READ));
     assert_eq!(ro.arm(), Out::err(outcome::DENIED));
     assert_eq!(ro.disarm(), Out::err(outcome::DENIED));
+    FLIGHT_ANSWER.store(StopTaken::Stopped as i64, Ordering::SeqCst);
     assert_eq!(calls(), 0, "a refused flight op ran");
     assert_eq!(ENDPOINT_RECORDS.load(Ordering::SeqCst), 2, "one record per refusal");
     let mut rw = crate::families::FlightServer(who(tid, CapPerms::RW));
     assert_eq!(rw.arm(), Out::ok(()));
     assert_eq!(LAST.load(Ordering::SeqCst), 0x100 | FLIGHT_OP_ARM);
-    assert_eq!(rw.disarm(), Out::ok(()));
+    assert_eq!(rw.disarm(), Out::ok(StopTaken::Stopped));
     assert_eq!(calls(), 2);
+}
+
+/// The caller learns that its disarm is a landing, and that a robot which is not a drone does not arm.
+///
+/// Mutant `disarm-landing-unsaid`.
+#[test]
+fn flight_answers_are_typed() {
+    let _g = serial();
+    let tid = setup();
+    let mut rw = crate::families::FlightServer(who(tid, CapPerms::RW));
+    FLIGHT_ANSWER.store(StopTaken::Landing as i64, Ordering::SeqCst);
+    assert_eq!(rw.disarm(), Out::ok(StopTaken::Landing));
+    FLIGHT_ANSWER.store(Status::Unsupported.to_syscall_ret(), Ordering::SeqCst);
+    assert_eq!(rw.arm(), Out::err(outcome::UNSUPPORTED));
+    FLIGHT_ANSWER.store(Status::Again.to_syscall_ret(), Ordering::SeqCst);
+    assert_ne!(rw.arm().code, outcome::UNSUPPORTED, "a latch reads as a robot that does not fly");
+    assert_eq!(rw.disarm().value, StopTaken::NotTaken);
 }
 
 /// Behavior: `WRITE` switches a layer 1..3, `READ` reads the mask and

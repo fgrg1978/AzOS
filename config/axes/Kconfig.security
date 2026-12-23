@@ -17,16 +17,19 @@ choice
     prompt "Security posture (SECURITY)"
     default SECURITY_SEPARATION_STATIC if PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE
     default SECURITY_HARDENED if PRESET_IOT_HMI || PRESET_GATEWAY || PRESET_DESKTOP || \
-                                 PRESET_SERVER || PRESET_FIRMWARE || PRESET_WEARABLE || PRESET_MICROVM
+                                 PRESET_IA || PRESET_SERVER || PRESET_FIRMWARE || PRESET_WEARABLE || PRESET_MICROVM
     default SECURITY_GENERAL
     help
       How much the image trusts what runs on it, and so who it defends
       against (the threat model, which was a separate THREAT choice).
-      It sets the default of OTA_SIG_MANDATORY, of the
-      mitigation switches it implies below ("Mitigations", "Security") and,
-      for Hardened, of KASLR (require); it never forces one (`imply`, not
-      `select`), and a switch set by hand wins. Each posture includes the
-      ones above it. Every mitigation that exists in code is on by default
+      The one place that decides trust policy: each policy is an option of
+      its own whose default follows this choice (a default or an `imply`,
+      never `select`), so a value set by hand wins, and the code reads the
+      option, never the posture. tools/lint/kconfig_posture.tsv lists the
+      options with their value under each posture; a value weaker than the
+      posture's default is printed at boot (SECURITY_WEAKER). Each posture
+      includes the ones above it, except where predictable timing is the
+      point of Separation static (ALLOC_RANDOM). Every mitigation that exists in code is on by default
       in every posture (MITIGATION_SPECTRE_V1_INDEX),
       so only the physical-access postures change a mitigation default.
 
@@ -40,11 +43,13 @@ choice
     config SECURITY_HARDENED
         bool "Hardened"
         imply SEC_LOG
+        imply TOPOLOGY_EARLY_FLOOR
         help
           Third-party code runs in ring 3 (applications, drivers, models). Unsigned OTA images are refused
           (OTA_SIG_MANDATORY starts on), the kernel image must be slid at
           boot (KASLR starts at require: an image without a seed does not
-          boot) and the security records are sealed (SEC_LOG starts on).
+          boot) and the security records are sealed (SEC_LOG starts on) and a signed
+          topology's early-floor mark is honoured (TOPOLOGY_EARLY_FLOOR starts on).
 
     config SECURITY_SEPARATION_STATIC
         bool "Separation, static"
@@ -53,6 +58,7 @@ choice
         imply OTA_SIG_MANDATORY
         imply LINK_PROVISIONING_ENFORCED
         imply SEC_LOG
+        imply TOPOLOGY_EARLY_FLOOR
         help
           The device can be touched and its partitions are fixed at build
           time: the console, the removable FAT
@@ -84,6 +90,7 @@ choice
         imply OTA_SIG_MANDATORY
         imply LINK_PROVISIONING_ENFORCED
         imply SEC_LOG
+        imply TOPOLOGY_EARLY_FLOOR
         help
           As separation-static (the same implied switches), for workloads kept
           apart from the host. It needs a resident monitor under the kernel
@@ -91,6 +98,313 @@ choice
           selected: a request for it is refused, not run as another posture.
 
 endchoice
+
+# The options of tools/lint/kconfig_posture.tsv that this configuration sets weaker than the default of its SECURITY posture.
+# Hidden and derived: the boot names each one that is on (`[SECURITY] WEAKER THAN ITS LEVEL`) and writes one
+# `hardening-fallback` record with how many there are (subject 23, crates/core/decision). tools/lint/kconfig_posture.py
+# checks that they are the table's, that a weaker value turns its own on, and that no preset starts with one on.
+    # generated from tools/lint/kconfig_posture.tsv: python3 tools/lint/kconfig_posture.py --write
+config SECURITY_WEAKER_A64_BTI_NEVER
+    def_bool ARCH_AARCH64 && A64_BTI_NEVER && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_A64_E0PD_NEVER
+    def_bool ARCH_AARCH64 && A64_E0PD_NEVER && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_A64_MIT_BHB_NEVER
+    def_bool ARCH_AARCH64 && A64_MIT_BHB_NEVER && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_A64_MIT_SPECTRE_V2_NEVER
+    def_bool ARCH_AARCH64 && A64_MIT_SPECTRE_V2_NEVER && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_A64_MIT_SSB_NEVER
+    def_bool ARCH_AARCH64 && A64_MIT_SSB_NEVER && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_A64_MTE_NEVER
+    def_bool ARCH_AARCH64 && A64_MTE_NEVER && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_A64_PAN_NEVER
+    def_bool ARCH_AARCH64 && A64_PAN_NEVER && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_A64_PAUTH_NEVER
+    def_bool ARCH_AARCH64 && A64_PAUTH_NEVER && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_A64_POE_NEVER
+    def_bool ARCH_AARCH64 && A64_POE_NEVER && !HV && !PRESET_INDUSTRIAL && !PRESET_AUTOMOTIVE && (SECURITY_HARDENED || SECURITY_SEPARATION_STATIC)
+
+config SECURITY_WEAKER_ALLOC_RANDOM
+    def_bool !ALLOC_RANDOM && !SECURITY_GENERAL && (SECURITY_GENERAL || SECURITY_HARDENED || SECURITY_CONFIDENTIAL)
+
+config SECURITY_WEAKER_AUDIT
+    def_bool !AUDIT && SEC_LOG && !MICRO && (SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL)
+
+config SECURITY_WEAKER_AZ_MODULE_FLOOR_STRICT
+    def_bool !AZ_MODULE_FLOOR_STRICT && AZ_MODULES && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_BOOT_SLOTS
+    def_bool !BOOT_SLOTS && !SECURITY_GENERAL && !PRESET_MICROVM
+
+config SECURITY_WEAKER_BUILTIN_EFFECTS_FULL
+    def_bool BUILTIN_EFFECTS_FULL && (!SECURITY_GENERAL || !BUILD_TYPE_DEV)
+
+config SECURITY_WEAKER_CLOCK_FIRST_STEP_MAX_S
+    def_bool CLOCK_FIRST_STEP_MAX_S > 86400 && !BUILD_TYPE_DEV
+
+config SECURITY_WEAKER_CONSOLE_FIRST_USER
+    def_bool !CONSOLE_FIRST_USER && CONSOLE_LOGIN && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_CONSOLE_LOCKDOWN
+    def_bool !CONSOLE_LOCKDOWN && !DEV_RELAXED_ACCESS && !MICRO && !CONSOLE_PROGRAM_NONE && (!SECURITY_GENERAL || !BUILD_TYPE_DEV)
+
+config SECURITY_WEAKER_CONSOLE_LOGIN
+    def_bool !CONSOLE_LOGIN && !DEV_RELAXED_ACCESS && !MICRO && CONSOLE_PROGRAM_SH && (!SECURITY_GENERAL || !BUILD_TYPE_DEV)
+
+config SECURITY_WEAKER_DECISION_REFUSALS_DURABLE
+    def_bool !DECISION_REFUSALS_DURABLE && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_DEVICE_FAIL_CLOSED
+    def_bool !DEVICE_FAIL_CLOSED && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_DRIVER_RESTART_PER_BOOT
+    def_bool !DRIVER_RESTART_PER_BOOT && (SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL)
+
+config SECURITY_WEAKER_ENTROPY_UNSEEDED_FAIL_CLOSED
+    def_bool !ENTROPY_UNSEEDED_FAIL_CLOSED && (SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL)
+
+config SECURITY_WEAKER_ESTOP_DEV_RELEASE
+    def_bool ESTOP_DEV_RELEASE && (!SECURITY_GENERAL || !BUILD_TYPE_DEV)
+
+config SECURITY_WEAKER_EXEC_REMOVABLE_REHASH
+    def_bool !EXEC_REMOVABLE_REHASH && USB_STORAGE_VOLUME && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_FS_PKG_DIR_RESERVED
+    def_bool !FS_PKG_DIR_RESERVED && !SECURITY_GENERAL && USERSPACE_PKGD
+
+config SECURITY_WEAKER_FW_MEM_VET
+    def_bool !FW_MEM_VET && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_HWBUS_AUTOBIND_TOPOLOGY
+    def_bool !HWBUS_AUTOBIND_TOPOLOGY && (SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL)
+
+config SECURITY_WEAKER_IORING_BLOCK_OWN_DEADLINE
+    def_bool IORING_BLOCK_OWN_DEADLINE && IORING_ASYNC && IPC_DEADLINE_CHAIN && (SECURITY_GENERAL || SECURITY_HARDENED || SECURITY_CONFIDENTIAL)
+
+config SECURITY_WEAKER_IRQ_INTX_SHARE
+    def_bool IRQ_INTX_SHARE && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_KASLR_PRINT_SLIDE
+    def_bool KASLR_PRINT_SLIDE && (!SECURITY_GENERAL || !BUILD_TYPE_DEV)
+
+config SECURITY_WEAKER_KASLR_REQUIRE
+    def_bool !KASLR_REQUIRE && KASLR_AVAILABLE && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_KERNEL_CMDLINE_INIT
+    def_bool KERNEL_CMDLINE_INIT && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_KEYSTORE_TPM_NV
+    def_bool !KEYSTORE_TPM_NV && !SECURITY_GENERAL && TPM
+
+config SECURITY_WEAKER_KEYSTORE_TPM_NV_AUTHORIZE
+    def_bool !KEYSTORE_TPM_NV_AUTHORIZE && KEYSTORE_TPM_NV && BOOT_SLOTS && (!SECURITY_GENERAL || !BUILD_TYPE_DEV)
+
+config SECURITY_WEAKER_KEYSTORE_TPM_NV_VACUOUS_REFUSE
+    def_bool !KEYSTORE_TPM_NV_VACUOUS_REFUSE && KEYSTORE_TPM_NV && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_KEY_ROTATION
+    def_bool !KEY_ROTATION && OTA_SIG_MANDATORY && (!SECURITY_GENERAL || !BUILD_TYPE_DEV)
+
+config SECURITY_WEAKER_KHEAP_MTE_SYNC
+    def_bool ARCH_AARCH64 && !KHEAP_MTE_SYNC && !RT_HARD && !RT_MIXED && !A64_MTE_NEVER && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_KLOG
+    def_bool !KLOG && !SECURITY_GENERAL && !HWCLASS_EMBEDDED
+
+config SECURITY_WEAKER_LINK_PROVISIONING_ENFORCED
+    def_bool !LINK_PROVISIONING_ENFORCED && USE_ROBOT && (!SECURITY_GENERAL || !BUILD_TYPE_DEV)
+
+config SECURITY_WEAKER_LX_SERVER_PER_DEVICE
+    def_bool !LX_SERVER_PER_DEVICE && LX_MODULE_MAP_PER_ID && (SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL)
+
+config SECURITY_WEAKER_MITIGATION_SPECTRE_V1_INDEX
+    def_bool !MITIGATION_SPECTRE_V1_INDEX && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_NTPD_MIN_SOURCES
+    def_bool NTPD_MIN_SOURCES < 2 && NTPD && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_OTA_BLANK_BOOT_RECORD
+    def_bool OTA_BLANK_BOOT_RECORD && (!SECURITY_GENERAL || !BUILD_TYPE_DEV)
+
+config SECURITY_WEAKER_OTA_FLOOR_TPM_NV
+    def_bool !OTA_FLOOR_TPM_NV && TPM && KEY_ROTATION && (!SECURITY_GENERAL || !BUILD_TYPE_DEV)
+
+config SECURITY_WEAKER_OTA_SIG_MANDATORY
+    def_bool !OTA_SIG_MANDATORY && BOOT_SLOTS && (!SECURITY_GENERAL || !BUILD_TYPE_DEV)
+
+config SECURITY_WEAKER_PKG_FETCH_TFTP
+    def_bool PKG_FETCH_TFTP && (!SECURITY_GENERAL || !BUILD_TYPE_DEV)
+
+config SECURITY_WEAKER_PKG_SEC_FLOOR_ENFORCE
+    def_bool !PKG_SEC_FLOOR_ENFORCE && USERSPACE_PKGD && (!SECURITY_GENERAL || !BUILD_TYPE_DEV)
+
+config SECURITY_WEAKER_PKG_TLS13_ONLY
+    def_bool !PKG_TLS13_ONLY && USERSPACE_PKGD && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_PMM_BAD_FREE_HALT
+    def_bool !PMM_BAD_FREE_HALT && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_PMM_TYPE_ZONES
+    def_bool !PMM_TYPE_ZONES && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_PMU_USER
+    def_bool PMU_USER && (!SECURITY_GENERAL || !BUILD_TYPE_DEV)
+
+config SECURITY_WEAKER_QEMU_DEMO_GRANTS
+    def_bool QEMU_DEMO_GRANTS && (!SECURITY_GENERAL || !BUILD_TYPE_DEV)
+
+config SECURITY_WEAKER_QEMU_DEV_SCENARIOS
+    def_bool QEMU_DEV_SCENARIOS && (!SECURITY_GENERAL || !BUILD_TYPE_DEV)
+
+config SECURITY_WEAKER_QOS_PARTITION_REFUSE
+    def_bool !QOS_PARTITION_REFUSE && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_RECEIPT_PROVENANCE
+    def_bool !RECEIPT_PROVENANCE && DECISION_REFUSALS_DURABLE && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_RV_ZICFILP_NEVER
+    def_bool ARCH_RISCV64 && RV_ZICFILP_NEVER && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_RV_ZICFISS_NEVER
+    def_bool ARCH_RISCV64 && RV_ZICFISS_NEVER && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_SECURE_BOOT_ENFORCED
+    def_bool !SECURE_BOOT_ENFORCED && OTA_SIG_MANDATORY && (!SECURITY_GENERAL || !BUILD_TYPE_DEV)
+
+config SECURITY_WEAKER_SEC_LOG
+    def_bool !SEC_LOG && KLOG && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_SEC_LOG_IMAGE
+    def_bool !SEC_LOG_IMAGE && SEC_LOG && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_SSHD_REQUIRE_STRICT_KEX
+    def_bool !SSHD_REQUIRE_STRICT_KEX && !SECURITY_GENERAL && SSHD
+
+config SECURITY_WEAKER_SSHD_SEALED_REFUSALS
+    def_bool !SSHD_SEALED_REFUSALS && !SECURITY_GENERAL && SSHD
+
+config SECURITY_WEAKER_SYSCALL_VDSO_ONLY
+    def_bool !SYSCALL_VDSO_ONLY && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_SYSIMAGE_CRYPTO
+    def_bool SYSIMAGE_CRYPTO && (SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL)
+
+config SECURITY_WEAKER_TOPOLOGY_DEFERRED_ROWS
+    def_bool TOPOLOGY_DEFERRED_ROWS && (SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL)
+
+config SECURITY_WEAKER_TOPOLOGY_DEVICE_ALLOW
+    def_bool TOPOLOGY_DEVICE_ALLOW && (SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL)
+
+config SECURITY_WEAKER_TOPOLOGY_EARLY_FLOOR
+    def_bool !TOPOLOGY_EARLY_FLOOR && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_TOPOLOGY_FIRMWARE_DTB
+    def_bool TOPOLOGY_FIRMWARE_DTB && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_TOPOLOGY_FLOOR_REFUSE_UNREADABLE
+    def_bool !TOPOLOGY_FLOOR_REFUSE_UNREADABLE && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_TOPOLOGY_MISSING_IMAGE_SAFE_MODE
+    def_bool !TOPOLOGY_MISSING_IMAGE_SAFE_MODE && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_TOPOLOGY_SOURCE_SIGNED_REQUIRED
+    def_bool !TOPOLOGY_SOURCE_SIGNED_REQUIRED && !SECURITY_GENERAL && !BOARD_QEMU
+
+config SECURITY_WEAKER_TPM
+    def_bool !TPM && !SECURITY_GENERAL && !HWCLASS_EMBEDDED && !PRESET_MICROVM
+
+config SECURITY_WEAKER_USB_ADMIT_WITHOUT_ROWS
+    def_bool USB_ADMIT_WITHOUT_ROWS && (!SECURITY_GENERAL || !BUILD_TYPE_DEV)
+
+config SECURITY_WEAKER_USB_FAULT_BAN
+    def_bool !USB_FAULT_BAN && USB_HOST && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_USB_HID_ADMIT
+    def_bool USB_HID_ADMIT && (SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL)
+
+config SECURITY_WEAKER_USB_HID_REFUSE_COMPOSITE
+    def_bool !USB_HID_REFUSE_COMPOSITE && !SECURITY_GENERAL && USB_HID
+
+config SECURITY_WEAKER_USB_MSC_MEDIUM_CHANGE
+    def_bool !USB_MSC_MEDIUM_CHANGE && USB_STORAGE && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_USER_ALLOC_POISON_FREED
+    def_bool !USER_ALLOC_POISON_FREED && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_USER_ALLOC_QUARANTINE_KB
+    def_bool USER_ALLOC_QUARANTINE_KB < 64 && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_USER_ALLOC_RANDOMIZE
+    def_bool !USER_ALLOC_RANDOMIZE && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_USER_ASLR_2MIB
+    def_bool USER_ASLR_2MIB && !BUILD_TYPE_CERTIFIABLE && !SECURITY_SEPARATION_STATIC
+
+config SECURITY_WEAKER_USER_ASLR_NEVER
+    def_bool USER_ASLR_NEVER && !BUILD_TYPE_CERTIFIABLE && (SECURITY_GENERAL || SECURITY_HARDENED || SECURITY_CONFIDENTIAL)
+
+config SECURITY_WEAKER_X86_CET_IBT_NEVER
+    def_bool ARCH_X86_64 && X86_CET_IBT_NEVER && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_X86_CET_SHSTK_NEVER
+    def_bool ARCH_X86_64 && X86_CET_SHSTK_NEVER && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_X86_INTR_REMAP_REQUIRE
+    def_bool ARCH_X86_64 && !X86_INTR_REMAP_REQUIRE && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_X86_IOMMU_REQUIRED
+    def_bool ARCH_X86_64 && !X86_IOMMU_REQUIRED && SECURITY_CONFIDENTIAL
+
+config SECURITY_WEAKER_X86_MIT_BHI_NEVER
+    def_bool ARCH_X86_64 && X86_MIT_BHI_NEVER && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_X86_MIT_GDS_NEVER
+    def_bool ARCH_X86_64 && X86_MIT_GDS_NEVER && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_X86_MIT_L1TF_NEVER
+    def_bool ARCH_X86_64 && X86_MIT_L1TF_NEVER && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_X86_MIT_MDS_TAA_NEVER
+    def_bool ARCH_X86_64 && X86_MIT_MDS_TAA_NEVER && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_X86_MIT_MELTDOWN_NEVER
+    def_bool ARCH_X86_64 && X86_MIT_MELTDOWN_NEVER && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_X86_MIT_RETBLEED_NEVER
+    def_bool ARCH_X86_64 && X86_MIT_RETBLEED_NEVER && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_X86_MIT_RFDS_NEVER
+    def_bool ARCH_X86_64 && X86_MIT_RFDS_NEVER && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_X86_MIT_SPECTRE_V2_NEVER
+    def_bool ARCH_X86_64 && X86_MIT_SPECTRE_V2_NEVER && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_X86_MIT_SRSO_NEVER
+    def_bool ARCH_X86_64 && X86_MIT_SRSO_NEVER && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_X86_MIT_ZENBLEED_NEVER
+    def_bool ARCH_X86_64 && X86_MIT_ZENBLEED_NEVER && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_X86_PKS_NEVER
+    def_bool ARCH_X86_64 && X86_PKS_NEVER && !PRESET_INDUSTRIAL && !PRESET_AUTOMOTIVE && (SECURITY_HARDENED || SECURITY_SEPARATION_STATIC)
+
+config SECURITY_WEAKER_X86_SMAP_REQUIRE
+    def_bool ARCH_X86_64 && !X86_SMAP_REQUIRE && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_X86_SMEP_REQUIRE
+    def_bool ARCH_X86_64 && !X86_SMEP_REQUIRE && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_X86_UMIP_REQUIRE
+    def_bool ARCH_X86_64 && !X86_UMIP_REQUIRE && !SECURITY_GENERAL
+
+    # end of the generated lines
 
 menu "Mitigations"
 
@@ -209,7 +523,7 @@ config ELF_REFUSE_EXEC_HEADERS
       as code. tools/lint/elf_page_perms.py checks the built images, section
       headers included, at the page size the kernel maps.
 
-      Every image the build makes, BusyBox (lld) included, keeps the
+      Every image the build makes, the lld-linked C ones included, keeps the
       headers out of its text segment. Off: such an image loads, its
       `.rodata` executable (what Linux does). Turn it off only to run an
       unmodified Linux binary linked that way; relinking it with

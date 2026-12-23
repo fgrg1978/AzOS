@@ -11,10 +11,10 @@ const _: () = assert!(wire::PAYLOAD_BYTES == azos_records::KLOG_PAYLOAD);
 
 /// Hart id stored on every record. Display only.
 #[inline]
-pub fn cpu_tag() -> u8 {
+pub fn cpu_tag() -> u16 {
     use azos_arch::Cpu;
     // percpu-hint: the cpu tag of a record: display only
-    azos_arch::ARCH.hart_id() as u8
+    azos_arch::ARCH.hart_id() as u16
 }
 
 /// One kernel line. `msg` has no newline. `partial` is a `kprint!` fragment. `truncated` means formatting hit the pre-format buffer.

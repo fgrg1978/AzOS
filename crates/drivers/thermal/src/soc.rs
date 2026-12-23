@@ -14,10 +14,6 @@
 //! move. A board that can move the rail has to add the voltage step (rail
 //! first on the way up, clock first on the way down) with its own regulator
 //! provider.
-//!
-//! On the VisionFive 2 the kernel builds one of these per tick. [`cpu_clock`]
-//! is the clock the first CPU node names, and the rate read at boot is the
-//! ceiling.
 
 use azos_energy::opp::ActuateError;
 use azos_soc::clk::{Clk, ClockTree};

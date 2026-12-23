@@ -5,7 +5,7 @@
 use crate::io;
 use azos_stdrt::{console, sys, terminal};
 
-fn lent() -> io::Result<u32> {
+fn lent() -> io::Result<azos_stdrt::HandleWord> {
     console::terminal()
         .ok_or(io::const_error!(io::ErrorKind::Unsupported, "this program was lent no terminal of its own"))
 }

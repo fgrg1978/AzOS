@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "."))
 from ledger_check import read_multi, manifest_keys, MULTI
 
 HERE = os.path.dirname(os.path.abspath(__file__))

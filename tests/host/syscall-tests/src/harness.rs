@@ -3,7 +3,24 @@
 // One lock. `cargo test` runs functions on several threads, and the targets share process-global tables.
 // `serial` resets that state. `shim_pages_in_use` is an assertion target.
 
+use azos_abi::cap::CapHandle;
 use std::sync::Mutex;
+
+/// The handle word ring 3 of the receiving task holds.
+pub trait UserHandle {
+    fn user_word(self, tid: u32) -> u64;
+}
+
+impl UserHandle for CapHandle {
+    fn user_word(self, tid: u32) -> u64 {
+        crate::caps::seal_handle(tid, self)
+    }
+}
+
+/// Open a fixture's user word before inspecting the holder's kernel table.
+pub fn table_handle(tid: u32, word: u64) -> CapHandle {
+    crate::caps::open_handle(tid, word).expect("a handle word")
+}
 
 pub static SERIAL: Mutex<()> = Mutex::new(());
 
@@ -45,6 +62,40 @@ pub fn live_domains() -> usize {
     (0..azos_sched::domain::DOMAINS_MAX).filter(|&i| azos_sched::domain::slot_entries(i).is_some()).count()
 }
 
+/// The level-1 entry of `va` under `root`, by hand. The root has a level-1 table there.
+fn table_slot(root: usize, va: usize) -> *mut u64 {
+    use azos_arch::mmu::{vpn1, vpn2, Pte};
+    let at = |table: usize, i: usize| azos_mm::addr::phys_to_virt(table + i * 8) as *mut u64;
+    // SAFETY: a page-table frame of the host arena, 512 words.
+    let l2 = Pte(unsafe { *at(root, vpn2(va)) });
+    assert!(l2.is_valid() && !l2.is_leaf());
+    at(l2.phys_addr(), vpn1(va))
+}
+
+/// The level-0 entry of `va` under `root`, by hand. The page has a leaf table.
+pub fn leaf_slot(root: usize, va: usize) -> *mut u64 {
+    use azos_arch::mmu::{vpn0, Pte};
+    // SAFETY: as in `table_slot`.
+    let l1 = Pte(unsafe { *table_slot(root, va) });
+    assert!(l1.is_valid() && !l1.is_leaf());
+    azos_mm::addr::phys_to_virt(l1.phys_addr() + vpn0(va) * 8) as *mut u64
+}
+
+/// Hook a copy of `va`'s leaf table in its place, as if a promotion had taken the table and a split brought another. The entry of
+/// `va` in the old table, which stays allocated so that a test can see a late write to it.
+pub fn move_leaf_table(root: usize, va: usize) -> *mut u64 {
+    use azos_arch_api::Mmu;
+    let old = leaf_slot(root, va);
+    let new = azos_mm::pmm::alloc_page().expect("arena").as_usize();
+    let page = azos_arch::mmu::PAGE_SIZE;
+    // SAFETY: two whole frames of the arena, and the level-1 entry that names the first.
+    unsafe {
+        core::ptr::copy_nonoverlapping((old as usize & !(page - 1)) as *const u8, azos_mm::addr::phys_to_virt(new) as *mut u8, page);
+        core::ptr::write_volatile(table_slot(root, va), azos_arch::ARCH.pte_make_table(new));
+    }
+    old
+}
+
 /// The reset half of [`serial`], without the lock.
 ///
 /// For a test that needs a second clean arena mid-test — a boundary test that
@@ -82,9 +133,12 @@ pub fn reset_state() {
     // failed in 1 shuffled run of 3, "a reservation committed 16416 pages").
     azos_sched::shim_forget_all_spaces();
     azos_sched::shim_reset();
+    azos_ipc::endpoint::__endpoint_reset_for_tests();
     azos_mm::shim_reset();
     azos_mm::pager::shim_forget_pool();
     azos_ipc::memobj::install_host();
+    azos_ipc::memobj::set_protect_hook(azos_mm::vmm::protect_memobj_mapping);
+    azos_ipc::memobj::set_reap_hook(crate::file_map::reap_idle_window);
     crate::effect::install_test_indicator();
     // The page was a frame of the arena just rebuilt: it is free again.
     azos_mm::vdso::shim_forget_page();
@@ -164,11 +218,13 @@ pub fn op_masked(tid: u32, h: u64, mask: u64) -> u64 {
 pub fn caveated(tid: u32, h: u64, kind: u8, arg: u64) -> u64 {
     use azos_caps::cap::{CapExt, Caveat, Caveats, Warrant};
     let w = Warrant { caveats: Caveats::NONE.with(Caveat::new(kind, arg)).expect("a known caveat"), ..Warrant::ROOT };
+    let handle = table_handle(tid, h);
     azos_caps::cap_store::with_table(tid, |t| {
-        let (ty, perms, resource) = t.peek_raw(azos_abi::cap::CapHandle::from_raw(h as u32)).expect("a live capability");
-        t.grant_warranted(ty, perms, resource, CapExt::NONE, w).expect("a free slot and caveat block").as_raw() as u64
+        let (ty, perms, resource) = t.peek_raw(handle).expect("a live capability");
+        t.grant_warranted(ty, perms, resource, CapExt::NONE, w).expect("a free slot and caveat block")
     })
     .expect("a live capability table")
+    .user_word(tid)
 }
 
 /// The `OP_MASK` argument naming exactly the op classes in `classes`.
@@ -213,7 +269,8 @@ pub mod sensor_rig {
 
     impl SensorChip for Encoder {
         fn read(&self) -> Result<Sample, ReadError> {
-            let ((l, r), acq) = azos_robot::encoder_read_stamped();
+            let ((l, r), acq) = azos_abi::sensor_sample::wheel_reading(azos_robot::encoder_read_stamped())
+                .ok_or(ReadError::NotReady)?;
             Ok(board::ENCODER_SENSOR.pack(&[l, r], 0, azos_time::vdso_ns(acq)))
         }
         fn may_sleep(&self) -> bool {
@@ -271,4 +328,33 @@ fn the_serial_guard_counts_the_domains_a_test_leaves_live() {
     assert!(left.is_err(), "the guard's check passed with a Domain live");
     azos_sched::domain::leave(k);
     assert_eq!(live_domains(), 0);
+}
+
+type Sibling = Box<dyn FnOnce() + Send>;
+static AT_SHOT: Mutex<Option<Sibling>> = Mutex::new(None);
+static SHOTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SHOTS_WITHIN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn count_shot(_root: usize, _va: usize, _len: usize) {
+    use std::sync::atomic::Ordering::SeqCst;
+    SHOTS.fetch_add(1, SeqCst);
+    let sibling = AT_SHOT.lock().unwrap().take();
+    if let Some(f) = sibling {
+        let before = SHOTS.load(SeqCst);
+        f();
+        SHOTS_WITHIN.store(SHOTS.load(SeqCst) - before, SeqCst);
+    }
+}
+
+/// Run `act`, with `sibling` as what another CPU does while the first shootdown of `act` is on its way. The shootdowns `sibling`
+/// made of its own: with none, the addresses it gave back are still in a TLB.
+pub fn shots_within(sibling: impl FnOnce() + Send + 'static, act: impl FnOnce()) -> usize {
+    use std::sync::atomic::Ordering::SeqCst;
+    SHOTS_WITHIN.store(0, SeqCst);
+    *AT_SHOT.lock().unwrap() = Some(Box::new(sibling));
+    *azos_arch::SHOOTDOWN_HOOK.lock().unwrap() = Some(count_shot);
+    act();
+    *azos_arch::SHOOTDOWN_HOOK.lock().unwrap() = None;
+    assert!(AT_SHOT.lock().unwrap().take().is_none(), "nothing was shot down");
+    SHOTS_WITHIN.load(SeqCst)
 }

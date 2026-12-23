@@ -3,3 +3,5 @@
 # Tools of this area: role, TAB, entry, TAB, state, TAB, why (tools/lint/tools_layout.py).
 lint	spdx_headers.py	placed	-
 lint	test_c_runtime_notice.py	placed	-
+lint	model_licenses.py	placed	-
+lint	image_crates.py	placed	-

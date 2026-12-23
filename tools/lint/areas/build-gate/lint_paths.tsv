@@ -4,13 +4,13 @@
 @src	*.rs *.S *.s *.ld *.c *.h
 @cargo	*Cargo.toml *Cargo.lock
 @cargocore	Cargo.toml kernel/Cargo.toml *Cargo.lock crates/core/topology/Cargo.toml crates/core/limits/Cargo.toml
-@kconfig	Kconfig *Kconfig* config/** userspace/*/*/Cargo.toml userspace/*/*/azos.toml third_party/busybox.fragment tools/build/kconfig_dropped.py
+@kconfig	Kconfig *Kconfig* config/** userspace/*/*/Cargo.toml userspace/*/*/azos.toml tools/build/kconfig_dropped.py
 @k2c	tools/build/kconfig_to_cargo.py tools/build/limits_split.py tools/build/gen_userspace_kconfig.py tools/image/gen_board_manifest.py tools/lint/feature_source_lint.py tools/lint/x86_64_direct_calls_check.sh tools/lint/x86_64_simd_free_check.sh
-@sigalg	tools/sign/sigalg.py tools/sign/gen_dev_key.py tools/sign/gen_test_key.py
-@maint	MAINTAINERS.d/** MAINTAINERS.tsv third_party/known_cves.tsv
+@sigalg	tools/sign/sigalg.py tools/sign/gen_dev_key.py tools/sign/gen_test_key.py tools/build/requirements-build.txt
+@maint	MAINTAINERS.d/** MAINTAINERS.tsv third_party/known_cves.tsv third_party/models/MODELS.tsv
 @areas	tools/lint/areas/** tools/lint/file_size.tsv tools/lint/area_tables.py tools/lint/maintainers_lint.py
-@mutate	tools/test/mutate.py tools/test/mutants.tsv tools/lint/test_names.py @areas tools/dev/rename_tests.py tools/gate/ci_check.sh tools/gate/rows/*.sh
-@gaterows	tools/gate/ci/** tools/gate/ci_split.py tools/gate/ci_shell.py tools/gate/gen_driver.py tools/gate/rows_for_diff.py tools/gate/gate_rows.py tools/gate/row_paths.tsv tools/gate/row_layout.py @maint @areas tools/gate/rows/*.tsv tools/gate/rows/*.d/*.py tools/gate/skip_allow.py tools/gate/skip_allow.tsv tools/gate/layers.tsv tools/gate/gate_needs.tsv tools/gate/gate_pgroup.sh tools/gate/fake_companion.py tools/gate/relibc_random_disk.sh tools/build/sdk_std.py @mutate
+@mutate	tools/test/mutate.py tools/test/mutants.tsv tools/lint/test_names.py @areas tools/dev/rename_tests.py tools/gate/ci_check.sh tools/gate/rows/*.sh tests/host/decisions-tests/src/record_numbers.tsv tools/gate/nightly_mutants.py tools/gate/nightly_rows.py
+@gaterows	tools/gate/ci/** tools/gate/ci_split.py tools/gate/ci_shell.py tools/gate/gen_driver.py tools/gate/rows_for_diff.py tools/gate/gate_rows.py tools/gate/row_kernels.py tools/gate/row_paths.tsv tools/gate/linux_native.tsv tools/gate/row_layout.py @maint @areas tools/gate/rows/*.tsv tools/gate/rows/*.d/*.py tools/gate/skip_allow.py tools/gate/skip_allow.tsv tools/gate/layers.tsv tools/gate/gate_needs.tsv tools/gate/gate_pgroup.sh tools/gate/fake_companion.py tools/gate/relibc_package_disk.sh tools/build/sdk_std.py @mutate tests/host/decisions-tests/src/record_numbers.tsv tools/gate/nightly_mutants.py tools/gate/nightly_rows.py
 @archcfg	tools/lint/arch_cfg_lint.py tools/lint/arch_cfg_lint.baseline
 @depdir	tools/lint/dep_direction_lint.py tools/lint/layers.tsv tools/lint/dep_direction.baseline tools/lint/host_cfg_features.py
 @defconfigs	tools/build/gen_defconfigs.py
@@ -29,24 +29,27 @@ native lx-free lint	@src @cargo @kconfig @depdir tools/build/lx_device_table.py
 maintainers lint	*
 hooks lint	@src @areas @maint
 vdso entry lint	@src userspace/** sdk/**
+vdso image trap scan	tools/lint/vdso_entry_lint.py tools/lint/stack_frames.py tools/lib/out_dir.py userspace/image_hashes.py
 host cfg features	@src @cargo
 hardware rows pending	@kconfig arch/** kernel/src/** tests/host/** Documentation/**
 dead code lint	@src
-gate selections	Makefile tools/gate/** tools/build/** @kconfig kernel/Cargo.toml @k2c @gaterows
+gate selections	Makefile mk/lints.mk tools/lint/gate_select_lint.py tests/host/gate-tools-tests/test_build_rows.py tools/gate/** tools/build/** @kconfig kernel/Cargo.toml @k2c @gaterows
 gate marker literals	tools/gate/** tools/lint/gate_literals_lint.* tools/lib/azos_tools.py
 profile-cut lint	@kconfig *Cargo.toml Cargo.lock Makefile tools/build/kconfig_to_cargo.py
 extension lint	@src @cargo @kconfig
 config colors	Makefile
 vendor bump	tools/build/vendor.py
-zig repro	tools/build/zig_repro.sh tools/build/relibc_cc.sh tools/build/busybox_cc.sh tools/build/relibc_build.sh tools/build/third_party_fetch.sh
-host-test suite	Makefile mk/lints.mk mk/vars.mk tests/host/libsys-tests/** tests/host/gate-tools-tests/** tools/test/host_env.sh tools/build/gen_userspace_kconfig.py tools/build/test_host_test_suite.py
+zig repro	tools/build/zig_repro.sh tools/build/relibc_cc.sh tools/build/zig_cc.sh tools/build/relibc_build.sh tools/build/third_party_fetch.sh
+qemu machine	Makefile mk/vars.mk mk/qemu.mk config/arch/Kconfig.platform tools/build/test_qemu_machine.py tools/gate/rows/arch-x86_64.sh tools/gate/skip_allow.tsv @kconfig
+volume contents	mk/*.mk Makefile tools/lint/volume_contents.py tools/lint/test_volume_contents.py LICENSES/** NOTICE
+host-test suite	Makefile mk/lints.mk mk/vars.mk tests/host/libsys-tests/** tests/host/gate-tools-tests/** tools/test/host_env.sh tools/build/gen_userspace_kconfig.py tools/build/test_host_test_suite.py tools/gate/check_compile.sh tools/gate/ci/gate_tier.sh.in
 kconfig_to_cargo golden	@kconfig @cargo tools/build/** @k2c @sigalg
 doc lint	*
 table shape lint	*.md tools/lint/doc_lint.py tools/lint/public_docs_lint.py tools/lint/public_docs_lint.baseline tools/lint/public_docs_lint.tsv
 public docs lint	*.md Documentation/** formal/** @kconfig *Cargo.toml tools/lint/public_docs_lint.tsv tools/lint/public_docs_lint.baseline tools/lint/doc_lint.py
 doc refs lint	*
 negative claims lint	*
-file size ratchet	*.rs *.S *.sh *.py tools/lint/areas/*/file_size.tsv tools/lint/maintainers_lint.py MAINTAINERS.d/** third_party/known_cves.tsv @areas @maint
+file size ratchet	*.rs *.S *.sh *.py tools/lint/areas/*/file_size.tsv tools/lint/maintainers_lint.py MAINTAINERS.d/** third_party/known_cves.tsv third_party/models/MODELS.tsv @areas @maint
 allow attributes	*.rs tools/lint/allow_attr.tsv
 forbid unsafe	*.rs *Cargo.toml tools/lint/forbid_unsafe.tsv tools/lint/unsafe_budget.py @areas @maint
 parser shared state	@src tools/lint/parser_shared_state_lint.py @areas @maint
@@ -54,25 +57,24 @@ duplication lint	crates/** kernel/** arch/** userspace/** micro/** @areas @maint
 comment ratio	*.rs *Cargo.toml
 comment strip	tools/lint/comment_strip.py tools/lib/codestrip.py tools/lint/comment_ratio.* tools/lint/test_names.py tools/dev/rename_tests.py @areas @maint
 test names	*.rs @mutate @areas @maint
-mutants apply	tools/test/** @src @mutate @areas @maint
+mutants apply	tools/test/** @src @mutate @areas @maint tools/gate/rows/** tools/gate/ci/**
 area tables, ELF deps	tools/lint/areas/** tools/lint/*.py mk/** Makefile @cargo MAINTAINERS.d/** tools/build/** tests/host/gate-tools-tests/** @areas @maint
 tools layout lint	*
-buildq, compile plan	@gaterows @k2c @areas @maint tools/build/build_slot.sh tools/build/build_slot.py tools/build/test_build_slot.py
-config index	@kconfig Documentation/config.md tools/build/** tools/dev/config_doc_hint.py MAINTAINERS.d/** MAINTAINERS.tsv tools/lint/maintainers_lint.py third_party/known_cves.tsv
+buildq, compile plan	@gaterows @k2c @areas @maint tools/build/build_slot.sh tools/build/build_slot.py tools/build/test_build_slot.py tools/build/sdk_build.py tools/build/sdk_cargo.py tools/build/userspace_check.sh tools/build/userspace_elfs.py tools/build/optional_programs.py
+config index	@kconfig Documentation/config.md tools/build/** tools/dev/config_doc_hint.py MAINTAINERS.d/** MAINTAINERS.tsv tools/lint/maintainers_lint.py third_party/known_cves.tsv third_party/models/MODELS.tsv
 claims scanner	-
 kconfig lint	@kconfig @cargo Makefile tools/** @areas @maint
 conflict markers	*
 feature matrix	@kconfig Documentation/**
 make help targets	Makefile mk/fetch.mk tools/build/make_help.txt @defconfigs
 cargo deny	@cargo deny.toml
-third_party versions	third_party/** .gitmodules config/**
+third_party versions	*
 fetch inventory	tools/** Makefile mk/fetch.mk .gitmodules rust-toolchain.toml third_party/** @kconfig *.sh
 deny ignores	@cargo deny.toml mk/vars.mk third_party/advisory-db/** third_party/vendor/paste/Cargo.toml tests/host/tls-tests/tests/rsa.rs tests/host/tls-tests/tests/nist.rs tools/lint/deny_stale_ignore.py tools/lint/deny_ignore_guards.tsv
 lock freshness	@cargo tools/lint/lock_fresh.py
-tcb crate boundary	@cargo tools/lint/tcb_check.sh tools/lint/test_tcb_check.sh tools/lint/tcb_off_image.tsv
+tcb crate boundary	@cargo tools/lint/tcb_check.sh tools/lint/test_tcb_check.sh tools/lint/tcb_off_image.tsv tools/build/pick_python.sh tools/build/python_ok.py
 lint selection	tools/lint/lint_touched.sh @gaterows @areas @maint
 pub caller lint	@src *.py @areas @maint tools/lint/pub_caller_allow.tsv
 kconfig range lint	@kconfig *.rs *.frag *.fragment
-mutant gate rows	@gaterows
 topology deps	Makefile crates/core/topology/src/**
 linux vdso objects	crates/core/linux-vdso/** crates/core/crypto/crng/** crates/core/linux-abi/** crates/core/abi/src/vdso.rs tests/host/linux-vdso-tests/test_elf.py mk/userspace.mk

@@ -12,7 +12,20 @@ description = "Host-side tests for the scheduler classes and RT arithmetic. Excl
 #
 # Run with:  cd tests/host/sched-policy-tests && cargo +stable test
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(feature, values("personality-linux", "personality-foreign"))',
+    # The shared slot bitmap exposes its inspection method to kernel tests.
+    'cfg(feature, values("ktest"))',
+] }
+
 [features]
+# The CPU pressure cells (psi.rs): two tasks ready together count twice; `two_ready_tasks_one_stall` must go red.
+psi-some-double-count-canary = []
+ring-claim-audit-probe = []
+ring-claim-audit-overflow-canary = []
+# The freezer (freeze_rule.rs): the interrupt of the suspend's caller is not a full wake.
+freezer-irq-ignored-canary = []
 # The freezer (freeze_rule.rs): a call from a thawed row does not widen the
 # set (sched-policy-tests `a_call_widens_the_set` must FAIL). Never in a build.
 freeze-no-widen-canary = []
@@ -23,6 +36,9 @@ x86-region-round-canary = []
 decision-dev = ["azos_decision/on"]
 # Host canary: a pledge refusal is not caller-paced (crates/core/decision).
 pledge-unpaced-canary = ["azos_decision/pledge-unpaced-canary"]
+# Host canaries: the refusal limiter is held with interrupts on; a waiter for it never gives up.
+limiter-irqs-on-canary = ["azos_decision/limiter-irqs-on-canary"]
+limiter-spins-canary = ["azos_decision/limiter-spins-canary"]
 # Canaries of `eevdf_core.rs`, never in a build: each breaks one rule of the
 # fair class and the named host test must go red (see `eevdf_tests.rs`).
 # weight ignored in the virtual clock; eligibility always true; the first
@@ -38,6 +54,8 @@ eevdf-noclamp-canary = []
 # `eevdf_core.rs`: the anchor of the mean never moves while the set is not
 # empty; `mean_survives_a_full_queue` must go red.
 eevdf-norebase-canary = []
+# `fair_wake_preempts` never preempts; `fair_wake_truth_table` must go red.
+fair-wake-preempt-canary = []
 # `task_hooks.rs`: the install leaves the fork hook unset;
 # `every_lifecycle_point_reaches_its_hook_after_the_install` must go red.
 task-hook-unset-canary = []
@@ -59,9 +77,14 @@ qos-rt-slack-canary = ["azos_sched_core/qos-rt-slack-canary"]
 # `a_reservation_the_row_holds_is_refused_and_leaves_one_record` must go red.
 rt-envelope-canary = []
 rt-mask32-canary = ["azos_sched_core/rt-mask32-canary"]
+# Canary of `slot_bitmap.rs`: a freed slot's bit is not set; `a_freed_slot_is_reused` must go red.
+slot-bitmap-stale-canary = []
+# `hart_set.rs` (pulled by `cpu_power`) names the parked-mask canary in a `cfg!`; declared, never enabled.
+park-mask32-canary = []
 # Gate canary of `rt_core.rs`, never in a build: a throttled reservation is
 # exhausted again by each accounting point (`cbs_overrun_is_counted_once`).
 cbs-recount-canary = ["azos_sched_core/cbs-recount-canary"]
+irq-charge-interrupted-canary = ["azos_sched_core/irq-charge-interrupted-canary"]
 # Gate canary of `rt_core.rs`, never in a build: admission ignores
 # `RT_DL_CAP_PCT` (`admission_stops_at_the_dl_cap`).
 rt-dl-cap-canary = ["azos_sched_core/rt-dl-cap-canary"]
@@ -91,11 +114,16 @@ rt-hart-load-canary = []
 # Canary of `row_gate.rs`: a fork child is never refused past its row's
 # `instances`; `a_fork_child_is_refused_past_its_rows_instances` must go red.
 fork-row-instance-canary = []
+# Canary of `row_gate::row_end`: `failed_run_is_not_done` must go red.
+row-failure-done-canary = []
 # Canary of `row_gate::exec_pin`: `an_exec_pins_to_the_rows_hart_or_to_none` must go red.
 exec-pin-kept-canary = []
 # Canary of `tid_scan.rs`: a TID match is not confirmed after the acquire fence;
 # `a_reallocated_slot_never_matches` must go red.
 tid-noconfirm-canary = []
+# Pulled in by #[path] from arch/x86_64/src/firmware/acpi.rs.
+x86-srat-length-canary = []
+x86-srat-x2apic-canary = []
 
 [dependencies]
 # Kconfig CHAOS / DECISION_RECORDS_DEV sites in the #[path]-pulled sources
@@ -107,9 +135,12 @@ azos_decision = { path = "../../../crates/core/decision", features = ["durable"]
 azos_chaos = { path = "../../../crates/core/chaos" }
 # Kconfig SCHED_ASYM_CPUS in the #[path]-pulled `topo.rs`.
 azos_limits = { path = "../../../crates/core/limits" }
+azos_percpu = { path = "../../../crates/core/percpu" }
 azos_sched_core = { path = "../../../crates/core/sched-core" }
 azos_abi = { path = "../../../crates/core/abi" }
 # The ask gate `rt_receipt::held_by_row` asks (the real hook, a model gate behind it).
 azos_common = { path = "../../../crates/core/common" }
+# The lock order `topo.rs` tells lockdep.
+azos_sync = { path = "../cap-tests/shims/sync", package = "cap_test_sync" }
 
 [dev-dependencies]

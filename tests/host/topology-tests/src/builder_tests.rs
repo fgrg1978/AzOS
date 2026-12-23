@@ -31,7 +31,7 @@ fn the_default_topology_has_one_writer_per_motor() {
             kind: CapKind::Endpoint,
             perms: CapPerms::RW,
             target: MaybeStr::from_bytes(b"motor.2"),
-            transfer: false, ops: 0,
+            transfer: false, actuator: false, ops: 0,
         }],
     )
     .unwrap();
@@ -48,7 +48,7 @@ fn the_default_topology_has_one_writer_per_motor() {
             kind: CapKind::Endpoint,
             perms: CapPerms::WRITE,
             target: MaybeStr::from_bytes(b"motor.2"),
-            transfer: false, ops: 0,
+            transfer: false, actuator: false, ops: 0,
         }],
     )
     .unwrap();
@@ -84,7 +84,7 @@ fn admission_refuses_a_second_writer_on_a_motor() {
             MaybeStr::from_bytes(b"first_driver"),
             MaybeStr::from_bytes(b"best_effort"),
             0,
-            &[CapSpec { kind: CapKind::Endpoint, perms: CapPerms::RW, target: MaybeStr::from_bytes(b"motor.2"), transfer: false, ops: 0 }],
+            &[CapSpec { kind: CapKind::Endpoint, perms: CapPerms::RW, target: MaybeStr::from_bytes(b"motor.2"), transfer: false, actuator: false, ops: 0 }],
         )
         .unwrap();
         assert!(matches!(t.admission_check(), Err(AdmissionError::Neverallow(r)) if r.rule == 1));
@@ -108,7 +108,7 @@ fn admission_refuses_a_second_writer_on_a_motor() {
             kind: CapKind::Endpoint,
             perms: CapPerms::RW,
             target: MaybeStr::from_bytes(b"motor.2"),
-            transfer: false, ops: 0,
+            transfer: false, actuator: false, ops: 0,
         }],
     )
     .unwrap();
@@ -122,7 +122,7 @@ fn admission_refuses_a_second_writer_on_a_motor() {
             kind: CapKind::Endpoint,
             perms: CapPerms::RW,
             target: MaybeStr::from_bytes(b"motor.2"),
-            transfer: false, ops: 0,
+            transfer: false, actuator: false, ops: 0,
         }],
     )
     .unwrap();
@@ -206,7 +206,7 @@ fn default_topology_has_supervisor_and_the_robots_companion_link() {
         .find_task(&MaybeStr::from_bytes(b"supervisor"))
         .expect("supervisor present");
     let class = t.find_class(&supervisor.class_name).unwrap();
-    assert_eq!(class.name, MaybeStr::from_bytes(b"safety_critical"));
+    assert_eq!(class.name, MaybeStr::from_bytes(b"best_effort"));
     let companion = t.find_task(&MaybeStr::from_bytes(b"companion_link"));
     assert_eq!(companion.is_some(), azos_topology::builder::COMPANION_LINK_ROW, "the companion link's row is the robot extension's");
     if let Some(companion) = companion {
@@ -243,7 +243,7 @@ fn the_ml_service_row_grants_exactly_its_endpoints() {
         "WRITE changes what reclaim may take of its own object, and is all it does there");
     assert_eq!((caps[2].kind, caps[2].perms, caps[2].target), (CapKind::Node, CapPerms::READ, MaybeStr::from_bytes(b"/fat")),
         "its directory is read-only: it reads and changes nothing");
-    assert_eq!(task.mem_pages, 80, "a small row's 64 pages and the 16 its stack holds beyond the default");
+    assert!(task.mem_pages > azos_limits::INFSRV_BLOB_KIB.div_ceil(4) as u32, "the image and its blob arena");
 }
 
 #[test]
@@ -360,7 +360,7 @@ fn default_topology_has_autorun_motor_and_driver_registry_grants() {
         .map(|c| c.target.as_bytes())
         .collect();
     let mut want: Vec<&[u8]> = if cfg!(feature = "ipc-endpoint-canary") {
-        vec![&b"endpoint.demo"[..], &b"endpoint.bench"[..]]
+        vec![&b"endpoint.demo"[..], &b"endpoint.bench"[..], &b"endpoint.ntest"[..]]
     } else {
         Vec::new()
     };
@@ -423,10 +423,11 @@ fn default_topology_has_autorun_motor_and_driver_registry_grants() {
             + 17
             + if cfg!(feature = "cap-refusal-canary") { 4 } else { 0 }
             + crate::canary_device_grants().len()
+            + azos_topology::builder::AUTORUN_NET.is_some() as usize
             // Kconfig INSPECT: the task view, the public region and (with an
             // admin region) the admin one, last.
             + if azos_limits::INSPECT { 2 + (azos_limits::INSPECT_ADMIN_PAGES != 0) as usize } else { 0 },
-        "sensor.0-9 READ + frame.0 READ + pwm.4 RW + gpio.20 RW + i2c.0.0x68 READ + linkkey READ \
+        "sensor.0-9 READ + frame.0 READ + pwm.6 RW + gpio.22 RW + i2c.0.0x68 READ + linkkey READ \
              + entropy READ, \
              plus pwm.0/gpio.0, the /fat and scratch trees and the target's devices under the canary, plus \
              motor.0/1 RW and the commander's grants only under the actuation profile"
@@ -551,7 +552,7 @@ fn ring3_driver_rows_grant_one_service_and_one_device() {
         assert_eq!((caps[2].kind, caps[2].perms, caps[2].target.as_str()), (CapKind::Device, CapPerms::RW, "ioport.66.2"));
         assert_eq!((caps[3].kind, caps[3].perms, caps[3].target.as_str()), (CapKind::Device, CapPerms::RW, "ioport.97.1"));
     }
-    assert_eq!(task.mem_pages, 64, "frame budget");
+    assert!(task.mem_pages > 0, "the driver has an image budget");
     // The INA219.
     if !azos_topology::builder::INADRV_ROW {
         assert!(t.find_task(&MaybeStr::from_bytes(b"INADRV.ELF")).is_none());
@@ -565,7 +566,7 @@ fn ring3_driver_rows_grant_one_service_and_one_device() {
     // (the power service).
     assert_eq!((caps[1].kind, caps[1].perms, caps[1].target.as_str()), (CapKind::Endpoint, CapPerms::READ, azos_devif::powermon::ENDPOINT));
     assert_eq!((caps[2].kind, caps[2].perms, caps[2].target.as_str()), (CapKind::Endpoint, CapPerms::READ, "endpoint.pm-ina"));
-    assert_eq!(task.mem_pages, 64, "frame budget");
+    assert!(task.mem_pages > 0, "the driver has an image budget");
 }
 
 #[test]

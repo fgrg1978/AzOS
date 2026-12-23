@@ -7,6 +7,7 @@
 #[allow(dead_code, reason = "shared by source with the kernel driver, which uses the rest")]
 mod fmt;
 
+use super::ops::{self, clean};
 use crate::state::{SpinLock, HYP};
 use azos_hyp_api::{
     smmu_attach_error, smmu_init_error, DENIED, INVALID, INV_SMMU, NOT_SUPPORTED, OK, SMMU_BLOCK, SMMU_NESTED, SMMU_S2_ONLY,
@@ -46,36 +47,21 @@ static LOCK: SpinLock = SpinLock::new();
 static mut UNIT: Unit = Unit { base: 0, nstreams: 0, cmdq_log2: 0, evtq_log2: 0, prod: 0, evt_cons: 0 };
 static UP: AtomicU64 = AtomicU64::new(0);
 static WINDOW: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-static LOCKED: AtomicU64 = AtomicU64::new(0);
 
 fn pa<T>(p: *const T) -> u64 {
     p as u64
 }
 
-/// Push `[addr, addr + len)` to a unit that does not snoop, then wait until it has landed.
-fn clean(addr: u64, len: u64) {
-    let mut a = addr & !15;
-    while a < addr + len {
-        // SAFETY: cache maintenance by VA on memory the monitor owns.
-        unsafe { core::arch::asm!("dc civac, {a}", a = in(reg) a) };
-        a += 16;
-    }
-    unsafe { core::arch::asm!("dsb sy") };
-}
-
 fn r32(u: &Unit, off: usize) -> u32 {
-    // SAFETY: the unit's registers, mapped Device in the monitor's map.
-    unsafe { core::ptr::read_volatile((u.base + off as u64) as *const u32) }
+    ops::read32(u.base + off as u64)
 }
 
 fn w32(u: &Unit, off: usize, v: u32) {
-    // SAFETY: as `r32`.
-    unsafe { core::ptr::write_volatile((u.base + off as u64) as *mut u32, v) }
+    ops::write32(u.base + off as u64, v)
 }
 
 fn w64(u: &Unit, off: usize, v: u64) {
-    // SAFETY: as `r32`.
-    unsafe { core::ptr::write_volatile((u.base + off as u64) as *mut u64, v) }
+    ops::write64(u.base + off as u64, v)
 }
 
 fn wait_for(mut cond: impl FnMut() -> bool) -> bool {
@@ -133,7 +119,7 @@ fn ste_ptr(sid: u64) -> *mut u64 {
 /// Before the lock, and only once.
 pub fn init(base: u64, size: u64, max_sid: u64) -> Result<u64, i64> {
     let (hole, hole_end) = super::s2::monitor_range();
-    if smmu_init_error(base, size, max_sid, hole, hole_end, super::mmu::DEVICE_GIBS).is_some() {
+    if smmu_init_error(base, size, max_sid, hole, hole_end, super::DEVICE_GIBS).is_some() {
         return Err(INVALID);
     }
     LOCK.lock();
@@ -295,7 +281,7 @@ pub fn event() -> Option<[u64; 3]> {
         let rec = pa(core::ptr::addr_of!(EVTQ)) + (u.evt_cons & (size - 1)) as u64 * 32;
         // SAFETY: a record of the monitor's queue page.
         unsafe {
-            core::arch::asm!("dc ivac, {a}", "dsb sy", a = in(reg) rec);
+            ops::drop_line(rec);
             let w = rec as *const u64;
             let r = [core::ptr::read_volatile(w), core::ptr::read_volatile(w.add(1)), core::ptr::read_volatile(w.add(2))];
             u.evt_cons = (u.evt_cons + 1) & wrap;
@@ -310,22 +296,25 @@ pub fn event() -> Option<[u64; 3]> {
     out
 }
 
-/// Host stage-2 changed underneath the streams. Drop the copies the unit is holding.
-pub fn host_s2_changed() {
+/// Host stage-2 changed underneath the streams. Drop the copies the unit is holding. `false`: the unit did not finish, and may still use them.
+#[must_use]
+pub fn host_s2_changed() -> bool {
     if UP.load(Ordering::Acquire) == 0 {
-        return;
+        return true;
     }
     LOCK.lock();
     // SAFETY: under `LOCK`.
     let u = unsafe { &mut *core::ptr::addr_of_mut!(UNIT) };
-    let _ = command(u, cmd_tlbi_s12_vmall(0)) && sync(u);
+    let done = command(u, cmd_tlbi_s12_vmall(0)) && sync(u);
     LOCK.unlock();
+    done
 }
 
-/// The lock installed the host's final stage-2. Point every live stream at it.
-pub fn locked(_vtcr: u64, root: u64) {
+/// The lock installed the host's final stage-2. Point every live stream at it. `false`: the unit did not finish, and may still use the old one.
+#[must_use]
+pub fn locked(_vtcr: u64, root: u64) -> bool {
     if UP.load(Ordering::Acquire) == 0 {
-        return;
+        return true;
     }
     LOCK.lock();
     // SAFETY: under `LOCK`.
@@ -342,10 +331,11 @@ pub fn locked(_vtcr: u64, root: u64) {
             }
         }
     }
-    let _ = command(u, cmd_cfgi_all()) && command(u, cmd_tlbi_s12_vmall(0)) && sync(u);
+    let done = command(u, cmd_cfgi_all()) && command(u, cmd_tlbi_s12_vmall(0)) && sync(u);
     LOCK.unlock();
-    LOCKED.store(1, Ordering::Release);
-    if !cfg!(feature = "hyp-smmu-window-canary") {
+    // A unit that did not take the new root confines nothing.
+    if done && !cfg!(feature = "hyp-smmu-window-canary") {
         HYP.set_invariant(INV_SMMU);
     }
+    done
 }

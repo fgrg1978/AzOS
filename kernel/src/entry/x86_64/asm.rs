@@ -11,6 +11,7 @@ global_asm!(
     x86_level = const X86_64_LEVEL,
     // 1 assembles `_limine_start` too.
     x86_limine = const cfg!(feature = "x86-limine") as u32,
+    x86_efi = const cfg!(feature = "x86-efi") as u32,
     // Rust, this asm, and linker-x86_64.ld's ASSERT. A drift fails to link.
     kva = const azos_arch::mmu::KERNEL_VA_OFFSET,
     // boot.S maps RAM and the page tables from here.

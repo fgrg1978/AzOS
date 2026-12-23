@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Written by tools/lint/test_images_gen.py from `TEST_ROWS` (crates/core/topology/src/builder/test_rows.rs); never by hand.
 # The images the gate starts from the shell beyond the shell's own tools (SH_LAUNCHES in
 # crates/core/topology/src/builder.rs), and the three bindings each needs: a seccomp row
 # (crates/core/caps/src/seccomp.rs), a topology row and the shell's launch grant. Without one
@@ -12,5 +13,4 @@
 LXHELLO.ELF	linux-abi-test	linux	TASK_LXHELLO_IMAGE
 LXTHR.ELF	linux-threads-test	linux	TASK_LXTHR_IMAGE
 HELLOC.ELF	relibc-hello-test	native	TASK_HELLOC_IMAGE
-BUSYBOX.ELF	linux-busybox-test	linux	TASK_BUSYBOX_IMAGE
 PKG.ELF	-	native	TASK_PKG_IMAGE

@@ -11,7 +11,7 @@
 # its reason in the commit message.
 # crate	blocks	fns	impls	attrs	forbid	share
 crates/core/chaos	0	0	0	0	1	0
-crates/core/decision	2	0	2	0	0	61
+crates/core/decision	1	0	1	0	0	1
 crates/core/inspect	1	1	0	0	0	3
 crates/core/ktest	3	0	0	1	0	66
 crates/core/records	12	1	1	0	0	100
@@ -22,5 +22,6 @@ userspace/lib/decisions	0	0	0	0	1	-
 userspace/lib/inspect	2	1	0	0	0	-
 userspace/services/audref	0	0	0	0	1	-
 userspace/services/decisd	1	0	0	0	0	-
+userspace/services/pressd	0	0	0	0	1	-
 userspace/services/tracectl	2	0	2	0	0	-
 userspace/services/why	1	0	0	0	0	-

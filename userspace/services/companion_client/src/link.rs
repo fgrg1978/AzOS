@@ -70,13 +70,13 @@ fn session() -> &'static mut Session {
 
 /// The robot's static key as the kernel holds it (`LinkKey::link_dh` behind `ep`): the handshake gets Diffie-Hellman results and the public key, never the key.
 pub struct LinkDh {
-    ep: u32,
+    ep: azos_abi::cap::HandleWord,
     public: [u8; 32],
 }
 
 impl LinkDh {
     /// `None` if the kernel will not answer, or answers a zero key.
-    pub fn acquire(ep: u32) -> Option<Self> {
+    pub fn acquire(ep: azos_abi::cap::HandleWord) -> Option<Self> {
         let mut public = [0u8; 32];
         if sys::dev::link_dh(ep, &BASEPOINT, &mut public).is_err() || public.iter().all(|&b| b == 0) {
             return None;
@@ -109,14 +109,11 @@ pub(crate) fn wipe(buf: &mut [u8]) {
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
-fn recv_exact(sock: u32, buf: &mut [u8]) -> bool {
+fn recv_exact(sock: azos_abi::cap::HandleWord, buf: &mut [u8]) -> bool {
     let mut got = 0usize;
     let mut polls = 0u32;
     while got < buf.len() {
-        let n = sys::recv_typed(sock, &mut buf[got..]);
-        if n < 0 {
-            return false;
-        }
+        let Ok(n) = sys::net::recv(sock, &mut buf[got..]) else { return false };
         if n == 0 {
             polls += 1;
             if polls >= HS_POLLS {
@@ -125,19 +122,16 @@ fn recv_exact(sock: u32, buf: &mut [u8]) -> bool {
             sys::sleep(HS_POLL_MS);
             continue;
         }
-        got += n as usize;
+        got += n;
     }
     true
 }
 
-fn send_all(sock: u32, buf: &[u8]) -> bool {
+fn send_all(sock: azos_abi::cap::HandleWord, buf: &[u8]) -> bool {
     let mut off = 0usize;
     let mut polls = 0u32;
     while off < buf.len() {
-        let n = sys::send_typed(sock, &buf[off..]);
-        if n < 0 {
-            return false;
-        }
+        let Ok(n) = sys::net::send(sock, &buf[off..]) else { return false };
         if n == 0 {
             polls += 1;
             if polls >= HS_POLLS {
@@ -146,7 +140,7 @@ fn send_all(sock: u32, buf: &[u8]) -> bool {
             sys::sleep(HS_POLL_MS);
             continue;
         }
-        off += n as usize;
+        off += n;
     }
     true
 }
@@ -165,7 +159,7 @@ fn say_num(prefix: &[u8], v: i64) {
 
 /// `true` means [`seal_frame`] and [`feed`] may run.
 /// Any failure is `false`: the caller closes the socket. There is no REJECT frame.
-pub fn handshake(sock: u32, entropy_cap: u32, dh: LinkDh, pin: &[u8; 32], rekey_interval_ns: u64) -> bool {
+pub fn handshake(sock: azos_abi::cap::HandleWord, entropy_cap: azos_abi::cap::HandleWord, dh: LinkDh, pin: &[u8; 32], rekey_interval_ns: u64) -> bool {
     let s = session();
     s.link = None; // Drop wipes the previous session's keys.
     s.carry_len = 0;
@@ -278,7 +272,7 @@ fn seal(frame: &[u8]) -> Option<usize> {
 }
 
 /// `false` ends the session.
-pub fn seal_frame(sock: u32, frame: &[u8]) -> bool {
+pub fn seal_frame(sock: azos_abi::cap::HandleWord, frame: &[u8]) -> bool {
     match seal(frame) {
         Some(w) => send_all(sock, &session().wire[..w]),
         None => false,
@@ -314,17 +308,14 @@ pub enum Pump {
     Failed,
 }
 
-pub fn pump(sock: u32, now_ms: u64) -> Pump {
+pub fn pump(sock: azos_abi::cap::HandleWord, now_ms: u64) -> Pump {
     let s = session();
     while s.tx.pending() {
-        let n = sys::send_typed(sock, &s.wire[s.tx.off..s.tx.len]);
-        if n < 0 {
-            return Pump::Failed;
-        }
+        let Ok(n) = sys::net::send(sock, &s.wire[s.tx.off..s.tx.len]) else { return Pump::Failed };
         if n == 0 {
             break;
         }
-        s.tx.advance(n as usize);
+        s.tx.advance(n);
     }
     if !s.tx.pending() {
         return Pump::Idle;

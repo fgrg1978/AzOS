@@ -12,13 +12,14 @@
 config SECURE_BOOT_ENFORCED
     # cargo-feature: secure-boot-enforced
     bool "Enforce Ed25519 signature verification at boot" if !BUILD_TYPE_CERTIFIABLE
-    default y if !BUILD_TYPE_DEV
+    default y if !BUILD_TYPE_DEV || !SECURITY_GENERAL
     default n
     depends on OTA_SIG_MANDATORY
     help
-      Default: y on every build except BUILD_TYPE_DEV (release-safe;
-      the QEMU board is a development build, the boards are release
-      builds). A development build keeps the TEST key and unsigned boot.
+      Default: y on every build except a development one of the General
+      posture: above General the posture decides, whatever the build type. A
+      development build signs its slot with the TEST key (`make build` writes
+      it to the system volume). CANARY_RUNTIME and CHAOS need this off.
       When enabled, the kernel verifies the signature of the slot's image
       file early in its boot (kernel/src/boot/ota.rs), with the Ed25519
       public key embedded at build time (crates/core/ota). If it is absent
@@ -34,13 +35,13 @@ config SECURE_BOOT_ENFORCED
 config LINK_PROVISIONING_ENFORCED
     # cargo-feature: link-provisioning-enforced
     bool "Companion link provisioning: no boot without a link key" if !BUILD_TYPE_CERTIFIABLE
-    default y if !BUILD_TYPE_DEV
+    default y if !BUILD_TYPE_DEV || !SECURITY_GENERAL
     default n
     depends on USE_ROBOT
     help
       Robot domain only: the companion link exists only there.
-      Default: y on every build except BUILD_TYPE_DEV (the link fails
-      closed), as SECURE_BOOT_ENFORCED: the
+      Default: y on every build except a General development one (the link
+      fails closed), as SECURE_BOOT_ENFORCED: the
       release robot images (vf2, k1, rpi5, robot-embedded, robot-fleet)
       need a provisioned link key, a development build keeps a keyless
       boot going with the link down. A BUILD_TYPE_CERTIFIABLE build has it

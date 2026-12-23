@@ -7,13 +7,22 @@ name = "azos-config"
 version = "0.1.0"
 
 [[package]]
+name = "azos_abi"
+version = "1.0.0"
+
+[[package]]
 name = "azos_common"
+version = "0.1.0"
+
+[[package]]
+name = "azos_flight_math"
 version = "0.1.0"
 
 [[package]]
 name = "azos_flight_tests"
 version = "0.1.0"
 dependencies = [
+ "azos_flight_math",
  "cap_test_sync",
 ]
 
@@ -34,6 +43,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_rings"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+]
+
+[[package]]
 name = "block-buffer"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -48,6 +64,7 @@ version = "0.1.0"
 dependencies = [
  "azos_common",
  "azos_limits",
+ "azos_rings",
 ]
 
 [[package]]

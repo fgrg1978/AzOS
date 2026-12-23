@@ -41,7 +41,7 @@ static ALLOC: UserAlloc = UserAlloc::new();
 /// The principal id the operator's warrant is issued to: the console.
 const OPERATOR: u32 = 1;
 /// The call right a warrant carries: `WRITE` only.
-const CALL: u8 = CapPerms::WRITE.bits();
+const CALL: CapPerms = CapPerms::WRITE;
 
 fn put(line: &str) {
     let _ = sys::console_write(sys::STDOUT, line.as_bytes());
@@ -49,7 +49,7 @@ fn put(line: &str) {
 
 struct Kernel {
     endpoints: Endpoints<Sys>,
-    decisions: u32,
+    decisions: azos_abi::cap::HandleWord,
 }
 
 impl Host for Kernel {
@@ -66,7 +66,10 @@ impl Host for Kernel {
         // `QUOTA` 1: the copy answers one call and the handle is closed after it.
         // No op mask: an endpoint call names no op, and a copy that carries one refuses every call. The bridge tested the mask already.
         // The kernel decides whether the row may derive it. The call decides whether the server is reached. Both leave their decision records.
-        let derive = |ep| sys::endpoint_derive(ep, CALL, w.badge, w.expiry_ns, &[(cav::QUOTA, 1)]);
+        let derive = |ep: sys::HandleWord| match sys::caps::derive_with_ref(ep, CALL, w.badge, w.expiry_ns, &[(cav::QUOTA, 1)]) {
+            Ok((copy, warrant)) => (copy.into_raw() as isize, warrant),
+            Err(e) => (e.word(), 0),
+        };
         self.endpoints.call_derived(endpoint, req, w, derive)
     }
 
@@ -89,8 +92,7 @@ fn read_view() -> catalog::View {
             r.children(dir, &mut |info, _| {
                 let Ok(Some(index)) = u64_in(r, info.id, "index") else { return };
                 let Ok(index) = u32::try_from(index) else { return };
-                let h = sys::cap_lookup(sys::ty::ENDPOINT.raw(), index);
-                let ok = h > 0 && sys::cap_info(h as u32).is_ok_and(|c| CapPerms::from_bits_truncate(c.rights).contains(lends));
+                let ok = sys::caps::find::<sys::targets::Endpoint>(index).and_then(sys::caps::info).is_ok_and(|c| CapPerms::from_bits_truncate(c.rights).contains(lends));
                 if ok {
                     held.push((String::from(info.name.as_str()), index));
                 }
@@ -117,11 +119,10 @@ fn main() -> ! {
         put("[mcpd] the row holds no call capability on endpoint.decisions: no receipts, refusing to run\n");
         sys::exit(2);
     };
-    let decisions = sys::cap_lookup(sys::ty::ENDPOINT.raw(), dec_index);
-    if decisions <= 0 {
+    let Ok(decisions) = sys::caps::find::<sys::targets::Endpoint>(dec_index).map(|h| h.raw()) else {
         put("[mcpd] cannot resolve the decisions endpoint\n");
         sys::exit(2);
-    }
+    };
     let Some(peer) = ipv4(azos_limits::MCP_PEER_ADDR) else {
         put("[mcpd] MCP_PEER_ADDR is not a dotted quad\n");
         sys::exit(2);
@@ -160,7 +161,7 @@ fn main() -> ! {
         proposal_ttl_ns: azos_limits::MCP_PROPOSAL_TTL_MS as u64 * 1_000_000,
         grant_max_ns: azos_limits::MCP_GRANT_MAX_MS as u64 * 1_000_000,
         // Our decisions are written under the process id (one thread).
-        me: sys::domain::self_id().map_or(0, |t| t.raw()),
+        me: sys::domain::task_id().map_or(0, |t| t.raw()),
     };
     put(&format!("[mcpd] {} interface(s) fronted, epoch {:#x}\n", view.exports.len(), cfg.epoch));
     let until = sys::vdso_now_ns() + azos_limits::MCP_ENROL_TTL_MS as u64 * 1_000_000;
@@ -168,7 +169,7 @@ fn main() -> ! {
         Some(hex) => put(&format!("[mcpd] operator warrant (principal {OPERATOR}, until {until} ns): {hex}\n")),
         None => put("[mcpd] no operator warrant is printed: grants are unavailable\n"),
     }
-    let mut kernel = Kernel { endpoints: Endpoints::default(), decisions: decisions as u32 };
+    let mut kernel = Kernel { endpoints: Endpoints::default(), decisions: decisions as azos_abi::cap::HandleWord };
     let mut bridge = Bridge::new(cfg, keys, view.exports);
     remote.serve(peer, port, stream::MCP, |link| {
         bridge.reset();

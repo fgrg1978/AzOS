@@ -16,3 +16,6 @@ narrow-acc-canary = []
 
 [dependencies]
 azos_accel = { path = "../../core/accel" }
+
+[lints]
+workspace = true

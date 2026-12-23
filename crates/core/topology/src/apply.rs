@@ -130,4 +130,44 @@ impl<'a> Topology<'a> {
         });
         found
     }
+
+    /// Check the reply wait (ms) on kernel and reserved caller edges at load.
+    pub fn edge_deadline_admission(&self, wait_ms: u64) -> Result<(), crate::AdmissionError> {
+        if cfg!(all(feature = "topo-edge-deadline-ignored-canary", not(target_os = "none"))) {
+            return Ok(());
+        }
+        let rows = self.tasks();
+        let reserved = |i: usize| {
+            let row = &rows[i];
+            row.profile.is_declared() && self.find_class(&row.class_name).is_some_and(|c| c.admission_control)
+        };
+        let limit = crate::builder::proxy_server_deadline_us(u32::MAX, wait_ms);
+        let check = |server: usize, caller: Option<usize>| {
+            let p = rows[server].profile;
+            let deadline = p.relative_deadline_us();
+            if wait_ms == 0 || deadline > limit || p.runtime_us > deadline {
+                return Err(crate::AdmissionError::EdgeDeadline { server, caller, deadline, wait: wait_ms });
+            }
+            Ok(())
+        };
+        let mut reservations = 0;
+        for (i, row) in rows.iter().enumerate() {
+            let has_reservation = reserved(i);
+            if row.kernel_proxy && (has_reservation || wait_ms == 0) {
+                check(i, None)?;
+            }
+            if has_reservation {
+                reservations += 1;
+            }
+        }
+        let mut result = Ok(());
+        if reservations >= 2 {
+            self.for_each_service_edge(|e| {
+                if result.is_ok() && reserved(e.client) && reserved(e.server) {
+                    result = check(e.server, Some(e.client));
+                }
+            });
+        }
+        result
+    }
 }

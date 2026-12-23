@@ -26,33 +26,54 @@ impl super::bench_core::Threads for AzosAbi {
         }
     }
     fn thread_exit() -> ! { sys::thread_exit(0) }
-    fn futex_wait(w: &core::sync::atomic::AtomicU32, val: u32) -> i64 { sys::futex_wait(w, val, 0) as i64 }
-    fn futex_wake(w: &core::sync::atomic::AtomicU32, n: u32) -> i64 { sys::futex_wake(w, n) as i64 }
-    fn join_wait(w: &core::sync::atomic::AtomicU32, val: u32) -> i64 { sys::futex_wait(w, val, 0) as i64 }
+    fn futex_wait(w: &core::sync::atomic::AtomicU32, val: u32) -> i64 { sys::call_error::word_of(sys::futex::wait(w, val, sys::WAIT_FOREVER)) as i64 }
+    fn futex_wake(w: &core::sync::atomic::AtomicU32, n: u32) -> i64 { sys::call_error::word_of(sys::futex::wake(w, n)) as i64 }
+    fn join_wait(w: &core::sync::atomic::AtomicU32, val: u32) -> i64 { sys::call_error::word_of(sys::futex::wait(w, val, sys::WAIT_FOREVER)) as i64 }
     fn thread_yield() { core::hint::black_box(sys::yield_now()); }
+}
+
+impl super::bench_core::Sched for AzosAbi {
+    fn now_ns() -> u64 { sys::vdso_now_ns() }
+    fn sleep_until_ns(deadline_ns: u64) { let _ = sys::time::sleep_until(deadline_ns); }
+    /// Needs the row's `time` endpoint with `WRITE`: the warrant `SYS_SCHEDCTL` checks.
+    fn declare_rt(prio: u32) -> Result<(), i64> {
+        let ep = sys::caps::lookup_endpoint(b"time", sys::CapPerms::WRITE, sys::CapPerms::NONE)
+            .map_err(|e| e.word() as i64)?;
+        sys::sched::schedule(sys::sched::Class::RealTime { prio, runtime_ns: 900_000_000, period_ns: 1_000_000_000, warrant: ep.as_ref() })
+            .map_err(|e| e.word() as i64)
+    }
+    fn fd_read(fd: u64, buf: &mut [u8]) -> isize { Shell::fd_read(&AzosAbi, fd, buf) }
+    fn fd_write(fd: u64, buf: &[u8]) -> isize { Shell::fd_write(&AzosAbi, fd, buf) }
+    fn fd_close(fd: u64) { Shell::fd_close(&AzosAbi, fd) }
+}
+
+/// The end `pipe_open` handed the bench as a word.
+#[inline(always)]
+fn pipe_end(w: u64) -> sys::pipe::PipeEnd {
+    sys::pipe::PipeEnd::from_word(w as usize).expect("a word pipe_open made")
 }
 
 impl super::bench_core::Scale for AzosAbi {
     fn shared_page() -> Result<usize, i64> {
-        let cap = sys::shm_create_typed(1, sys::SHM_RW);
+        let cap = sys::call_error::word_of(sys::mem::create(1, sys::SHM_RW));
         if cap <= 0 { return Err(cap as i64); }
-        match sys::shm_map_typed(cap as u32) {
+        match sys::call_error::word_of(sys::mem::map(cap as azos_libsys::HandleWord)) {
             va if va <= 0 => Err(va as i64),
             va => Ok(va as usize),
         }
     }
     /// The native call on a word of a mapped shm region is the shared futex. The kernel keys it by the mapping it resolves.
-    fn shared_wake(w: &core::sync::atomic::AtomicU32, n: u32) -> i64 { sys::futex_wake(w, n) as i64 }
-    fn shared_wait(w: &core::sync::atomic::AtomicU32, val: u32) -> i64 { sys::futex_wait(w, val, 0) as i64 }
+    fn shared_wake(w: &core::sync::atomic::AtomicU32, n: u32) -> i64 { sys::call_error::word_of(sys::futex::wake(w, n)) as i64 }
+    fn shared_wait(w: &core::sync::atomic::AtomicU32, val: u32) -> i64 { sys::call_error::word_of(sys::futex::wait(w, val, sys::WAIT_FOREVER)) as i64 }
     fn map_cycle() -> i64 {
-        let cap = sys::shm_create_typed(1, sys::SHM_RW);
+        let cap = sys::call_error::word_of(sys::mem::create(1, sys::SHM_RW));
         if cap <= 0 { return if cap == 0 { -1 } else { cap as i64 }; }
-        let va = sys::shm_map_typed(cap as u32);
+        let va = sys::call_error::word_of(sys::mem::map(cap as azos_libsys::HandleWord));
         if va > 0 {
             // SAFETY: the first word of the page just mapped read-write.
             unsafe { core::ptr::write_volatile(va as *mut u32, 1) };
         }
-        let rel = sys::shm_release_typed(cap as u32);
+        let rel = sys::call_error::word_of(sys::mem::release(cap as azos_libsys::HandleWord));
         if va <= 0 { return if va == 0 { -1 } else { va as i64 }; }
         if rel < 0 { rel as i64 } else { 0 }
     }
@@ -63,14 +84,11 @@ impl super::bench_core::Scale for AzosAbi {
 impl super::bench_core::Handles for AzosAbi {
     /// Nothing to acquire. The bench endpoint capability is in this task's table from boot. `spawn_peer` resolves the same one.
     fn handle_setup(&self) -> Result<u64, i64> {
-        match sys::cap_lookup(sys::ty::ENDPOINT.raw(), 1) {
-            h if h > 0 => Ok(1),
-            rc => Err(rc as i64),
-        }
+        sys::caps::find::<sys::targets::Endpoint>(1).map(|_| 1).map_err(|e| e.word() as i64)
     }
     #[inline(always)]
     fn handle_lookup(&self, res: u64) -> i64 {
-        sys::cap_lookup(sys::ty::ENDPOINT.raw(), res as u32) as i64
+        sys::call_error::word_of(sys::caps::find::<sys::targets::Endpoint>(res as u32)) as i64
     }
     fn handle_release(&self, _h: u64) {}
 }
@@ -93,7 +111,7 @@ impl Abi for AzosAbi {
     }
 
     fn null_syscall(&self) {
-        let _ = core::hint::black_box(sys::domain::self_id());
+        let _ = core::hint::black_box(azos_lx_sys::null_call());
     }
 
     #[inline(always)]
@@ -133,13 +151,18 @@ impl Abi for AzosAbi {
         stamp
     }
 
+    /// The vDSO page's timer-interrupt count, every hart's entries; 0 is a page with bad magic.
+    fn timer_irqs(&self) -> Option<u64> {
+        Some(sys::vdso_uptime_ticks()).filter(|&t| t != 0)
+    }
+
     /// `/fat/VSBLANES.TXT`, which only a filtered run's disk carries.
     fn lanes(&self) -> super::bench_core::Lanes {
         let h = open_root(b"/fat/VSBLANES.TXT\0", sys::OpenFlags::READ);
         if h < 0 { return super::bench_core::Lanes::all(); }
         let mut buf = [0u8; super::bench_core::LANES_MAX];
-        let n = sys::posix::file_read_typed(h as u32, &mut buf);
-        let _ = sys::close_typed(h as u32);
+        let n = read_at_word(h, 0, &mut buf);
+        let _ = sys::caps::close(h as azos_libsys::HandleWord);
         if n <= 0 { return super::bench_core::Lanes::all(); }
         super::bench_core::Lanes::from_bytes(&buf[..n as usize])
     }
@@ -151,14 +174,9 @@ impl Ipc for AzosAbi {
     fn spawn_peer(&self) -> Option<Role> {
         let path = sys::cstr!(b"/fat/VSSRV.ELF");
         let launch = sys::domain::launch_for(path).ok()?;
-        if sys::spawn_ex(launch, path, None) <= 0 {
-            return None;
-        }
+        sys::domain::spawn_unheld(launch, path, None).ok()?;
         // Pool index 1 is `endpoint.bench`. 0 is `endpoint.demo`. Ring 3 has no by-name lookup, so this is the topology row order. A reorder fails the topology test instead of aiming this bench at the wrong service.
-        match sys::cap_lookup(sys::ty::ENDPOINT.raw(), 1) {
-            h if h > 0 => Some(Role::Client(h as u64)),
-            _ => None,
-        }
+        sys::caps::find::<sys::targets::Endpoint>(1).ok().map(|h| Role::Client(h.raw() as u64))
     }
 
     /// One `SYS_IPC_CALL`: request, block, and the reply. The Linux side needs two syscalls. That difference is what this measures.
@@ -166,7 +184,7 @@ impl Ipc for AzosAbi {
     #[inline(always)]
     fn round_trip(&self, peer: u64, val: u64) -> Result<u64, i64> {
         // SAFETY: `peer` is the non-zero handle `spawn_peer` looked up.
-        let ep = unsafe { sys::CapRef::<sys::targets::Endpoint>::from_raw_unchecked(peer as u32) };
+        let ep = unsafe { sys::CapRef::<sys::targets::Endpoint>::from_raw_unchecked(peer as azos_libsys::HandleWord) };
         // A failed round trip is retried and never timed. Decoding the error here would cost the timed path its frame.
         match sys::ipc::call(ep, [val, 0, 0, 0]) {
             Ok(r) => Ok(r[0]),
@@ -184,6 +202,28 @@ impl Ipc for AzosAbi {
     }
 }
 
+#[cfg(feature = "pmm-counters")]
+pub(crate) fn pmm_begin() -> Option<u32> {
+    let tid = sys::domain::task_id().ok()?.raw();
+    AzosAbi.write(b"[VSBENCH] azos map+touch/pg PMM begin tid=");
+    crate::put_u(&AzosAbi, u64::from(tid));
+    AzosAbi.write(b"\n");
+    sys::domain::task_id_with_pmm_snapshot().ok().map(|id| id.raw()).filter(|&id| id == tid)
+}
+
+#[cfg(feature = "pmm-counters")]
+pub(crate) fn pmm_end(tid: Option<u32>) {
+    if let Some(tid) = tid {
+        if sys::domain::task_id_with_pmm_snapshot().is_ok_and(|id| id.raw() == tid) {
+            AzosAbi.write(b"[VSBENCH] azos map+touch/pg PMM end tid=");
+            crate::put_u(&AzosAbi, u64::from(tid));
+            AzosAbi.write(b"\n");
+            return;
+        }
+    }
+    AzosAbi.write(b"[VSBENCH] azos map+touch/pg PMM snapshot unavailable\n");
+}
+
 impl Mem for AzosAbi {
     /// Anonymous memory placed by the kernel, read-write. The Linux side uses `PROT_READ | PROT_WRITE`.
     fn map(&self, len: u64) -> Result<u64, i64> {
@@ -194,6 +234,15 @@ impl Mem for AzosAbi {
         let at = core::ptr::NonNull::new(base as usize as *mut u8).ok_or(sys::call_error::MemError::Invalid.word() as i64)?;
         sys::mem::unmap_anon(at, len as usize).map_err(|e| e.word() as i64)
     }
+}
+
+/// The kernel has no per-Domain share or ceiling yet: the lanes print that and no number. The Domain group of `domain-share` and `domain-cap` goes here once the kernel has it.
+impl super::bench_core::Domains for AzosAbi {
+    fn domain_prepare(&self) -> Result<(), i64> { Err(sys::Status::Unsupported.to_syscall_ret()) }
+    fn domain_group(&self, _g: u8, _weight: u32, _cap_pct: u32) -> Result<(), i64> { Err(sys::Status::Unsupported.to_syscall_ret()) }
+    fn domain_enter(&self, _g: u8) -> Result<(), i64> { Err(sys::Status::Unsupported.to_syscall_ret()) }
+    fn domain_id(&self) -> Option<u64> { None }
+    fn domain_config(&self) {}
 }
 
 impl Proc for AzosAbi {
@@ -207,8 +256,10 @@ impl Proc for AzosAbi {
     }
 
     fn spawn_peer_raw(&self) -> Option<bool> {
-        fork_gate();
-        match sys::foreign_fork() {
+        if !fork_gate() {
+            return None;
+        }
+        match azos_lx_sys::foreign_fork() {
             0 => Some(true),
             tid if tid > 0 => Some(false),
             _ => None,
@@ -223,8 +274,10 @@ impl Proc for AzosAbi {
     }
 
     fn fork_exit_wait(&self) -> Result<(), i64> {
-        fork_gate();
-        let child = match sys::foreign_fork() {
+        if !fork_gate() {
+            return Err(sys::Status::Unsupported.to_syscall_ret());
+        }
+        let child = match azos_lx_sys::foreign_fork() {
             0 => sys::exit(0),
             tid if tid > 0 => tid,
             e => return Err(e as i64),
@@ -253,10 +306,10 @@ const LANE_NO_HANDLE: i64 = -2006;
 /// Image the `spawn+wait` lane starts, NUL-terminated for `SYS_SPAWN_EX`. The autorun row grants `Cap<Launch>` on it in QEMU builds only (feature `ipc-endpoint-canary`).
 const SPAWN_IMAGE: &[u8] = b"/fat/TOOLBOX.ELF\0";
 /// argv: the applet that exits 0 at once.
-const SPAWN_ARGV: &[u8] = b"true\0";
+const SPAWN_ARGV: &[u8] = b"true\0one\0two\0";
 
 /// Launch grant on [`SPAWN_IMAGE`], looked up once. The lookup is not what the lane measures.
-static SPAWN_LAUNCH: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static SPAWN_LAUNCH: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 fn spawn_launch() -> Result<sys::CapRef<'static, sys::targets::Launch>, i64> {
     if let Some(l) = sys::CapRef::from_raw(SPAWN_LAUNCH.load(core::sync::atomic::Ordering::Relaxed)) {
@@ -283,24 +336,56 @@ fn open_root(path: &[u8], flags: sys::OpenFlags) -> isize {
     sys::fs::open_root(path, flags).map_or_else(|e| e.word(), |f| f.into_raw() as isize)
 }
 
-fn fork_gate() {
-    static DONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-    if !DONE.swap(true, core::sync::atomic::Ordering::Relaxed) {
-        let _ = sys::foreign_entry(fork_gate_entry as *const () as usize as u64);
-    }
+/// The file a lane's word names: a handle `open_root` returned, never 0.
+fn file_of(h: isize) -> Result<sys::CapRef<'static, sys::targets::File>, isize> {
+    sys::CapRef::from_raw(h as sys::HandleWord).ok_or(-(sys::Status::CapKind as isize))
 }
 
-impl Shell for AzosAbi {
-    fn spawn_wait(&self) -> Result<(), i64> {
-        let mut req = sys::SpawnReq {
-            version: sys::SPAWN_REQ_VERSION,
-            argv_ptr: SPAWN_ARGV.as_ptr() as u64,
-            argv_bytes: SPAWN_ARGV.len() as u32,
-            argc: 1,
-            ..sys::SpawnReq::default()
-        };
+fn read_at_word(h: isize, at: u64, buf: &mut [u8]) -> isize {
+    file_of(h).map_or_else(|e| e, |f| io_word(sys::fs::read_at(f, at, buf)))
+}
+
+fn write_at_word(h: isize, at: u64, buf: &[u8]) -> isize {
+    file_of(h).map_or_else(|e| e, |f| io_word(sys::fs::write_at(f, at, buf)))
+}
+
+fn file_fsync(h: isize) -> isize {
+    file_of(h).map_or_else(|e| e, |f| sys::fs::fsync(f).map_or_else(|e| e.word(), |()| 0))
+}
+
+/// `false`: a kernel without the foreign-ABI family, whose profile ends a process that asks for it.
+fn fork_gate() -> bool {
+    static DONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if !azos_limits::PERSONALITY_FOREIGN {
+        return false;
+    }
+    if !DONE.swap(true, core::sync::atomic::Ordering::Relaxed) {
+        let _ = azos_lx_sys::foreign_entry(fork_gate_entry as *const () as usize as u64);
+    }
+    true
+}
+
+impl AzosAbi {
+    fn measure_spawn(&self, label: &[u8], storage: &mut [u8], moves: &[sys::Move], argv: &[u8], pers: &[u8]) {
+        use super::bench_core::{batch_tail, ticks_to_ns, N_SPAWN};
+        let mut error = 0;
+        let samples = batch_tail(N_SPAWN, || {
+            if error == 0 {
+                let result = sys::spawn::encode(storage, 0, moves, argv, pers).ok_or(-22i64)
+                    .and_then(|req| self.spawn_request(req));
+                if let Err(e) = result { error = e; }
+            }
+        });
+        if error != 0 { crate::fail_line(self, label, error); return; }
+        self.write(b"[VSBENCH] "); self.write(label);
+        self.write(b" p50 ns="); crate::put_u(self, ticks_to_ns(samples.quantile_ticks(500)));
+        self.write(b" p99 ns="); crate::put_u(self, ticks_to_ns(samples.quantile_ticks(990)));
+        self.write(b"\n");
+    }
+
+    fn spawn_request(&self, req: &mut [u8]) -> Result<(), i64> {
         // The spawn mints the child's `Cap<Domain>` and the wait takes it. The Linux side frees the pid in `waitpid`.
-        let child = match sys::domain::spawn(spawn_launch()?, SPAWN_IMAGE, Some(&mut req)) {
+        let child = match sys::domain::spawn(spawn_launch()?, SPAWN_IMAGE, Some(req)) {
             Ok(c) => c,
             Err(e) => return Err(-i64::from(e.code())),
         };
@@ -319,20 +404,60 @@ impl Shell for AzosAbi {
         Err(-2002)
     }
 
+}
+
+impl Shell for AzosAbi {
+    fn spawn_wait(&self) -> Result<(), i64> {
+        let mut storage = [0; core::mem::size_of::<sys::SpawnReq>() + SPAWN_ARGV.len()];
+        let req = sys::spawn::encode(&mut storage, 0, &[], SPAWN_ARGV, &[]).ok_or(-22i64)?;
+        self.spawn_request(req)
+    }
+
+    fn spawn_variants(&self) {
+        const LARGE_BYTES: usize = 100 * 1024;
+        const PREFIX: usize = core::mem::size_of::<sys::SpawnReq>();
+        static ARGV: [u8; LARGE_BYTES] = {
+            let mut a = [b'x'; LARGE_BYTES];
+            a[0] = b't'; a[1] = b'r'; a[2] = b'u'; a[3] = b'e'; a[4] = 0;
+            a[LARGE_BYTES - 1] = 0;
+            a
+        };
+        static STORAGE: sys::Lock<[u8; PREFIX + LARGE_BYTES + 32 * core::mem::size_of::<sys::Move>()]> =
+            sys::Lock::new([0; PREFIX + LARGE_BYTES + 32 * core::mem::size_of::<sys::Move>()]);
+        let mut storage = STORAGE.lock();
+        self.measure_spawn(b"spawn-3-args", &mut *storage, &[], SPAWN_ARGV, &[]);
+        self.measure_spawn(b"spawn-100KiB-argv", &mut *storage, &[], &ARGV, &[]);
+        self.measure_spawn(b"spawn-100KiB-pers", &mut *storage, &[], SPAWN_ARGV, &ARGV);
+        let Ok(ends) = sys::pipe::create() else {
+            crate::fail_line(self, b"spawn-32-moves: pipe", -1);
+            return;
+        };
+        if let Ok((cap, _)) = sys::pipe::region_of(ends[1]) {
+            let mut moves = core::array::from_fn::<_, 32, _>(|i| sys::Move::handle(sys::Role::Grant(i as u8), cap as u64));
+            self.measure_spawn(b"spawn-32-moves", &mut *storage, &moves, SPAWN_ARGV, &[]);
+            let expiry = sys::vdso_now_ns().saturating_add(60_000_000_000);
+            for m in &mut moves { m.expiry_ns = expiry; }
+            self.measure_spawn(b"spawn-32-expiry", &mut *storage, &moves, SPAWN_ARGV, &[]);
+        } else {
+            crate::fail_line(self, b"spawn-32-moves: region", -1);
+        }
+        for end in ends { let _ = sys::pipe::close(end); }
+    }
+
     fn pipe_open(&self) -> Result<(u64, u64), i64> {
         // A byte ring in a shared region. The ends are tokens, read and written with no kernel entry.
         match sys::pipe::create() {
-            Ok(ends) => Ok((ends[0] as u64, ends[1] as u64)),
+            Ok(ends) => Ok((ends[0].to_word() as u64, ends[1].to_word() as u64)),
             Err(e) => Err(e.word() as i64),
         }
     }
 
     fn pipe_rw(&self, r: u64, w: u64, buf: &mut [u8]) -> Result<(), i64> {
-        let n = io_word(sys::pipe::write(w as u32, buf));
+        let n = io_word(sys::pipe::write(pipe_end(w), buf));
         if n != buf.len() as isize {
             return Err(n as i64);
         }
-        let m = io_word(sys::pipe::read(r as u32, buf));
+        let m = io_word(sys::pipe::read(pipe_end(r), buf));
         if m != buf.len() as isize {
             return Err(m as i64);
         }
@@ -340,23 +465,23 @@ impl Shell for AzosAbi {
     }
 
     fn pipe_close(&self, r: u64, w: u64) {
-        let _ = sys::pipe::close(r as u32);
-        let _ = sys::pipe::close(w as u32);
+        let _ = sys::pipe::close(pipe_end(r));
+        let _ = sys::pipe::close(pipe_end(w));
     }
 
-    fn fd_read(&self, fd: u64, buf: &mut [u8]) -> isize { io_word(sys::pipe::read(fd as u32, buf)) }
+    fn fd_read(&self, fd: u64, buf: &mut [u8]) -> isize { io_word(sys::pipe::read(pipe_end(fd), buf)) }
 
-    fn fd_write(&self, fd: u64, buf: &[u8]) -> isize { io_word(sys::pipe::write(fd as u32, buf)) }
+    fn fd_write(&self, fd: u64, buf: &[u8]) -> isize { io_word(sys::pipe::write(pipe_end(fd), buf)) }
 
-    fn fd_close(&self, fd: u64) { let _ = sys::pipe::close(fd as u32); }
+    fn fd_close(&self, fd: u64) { let _ = sys::pipe::close(pipe_end(fd)); }
 
     fn file_open_read_close(&self, buf: &mut [u8]) -> Result<(), i64> {
         let h = open_root(b"/fat/VSBENCH.ELF\0", sys::OpenFlags::READ);
         if h < 0 {
             return Err(h as i64);
         }
-        let n = sys::posix::file_read_typed(h as u32, buf);
-        let _ = sys::close_typed(h as u32);
+        let n = read_at_word(h, 0, buf);
+        let _ = sys::caps::close(h as azos_libsys::HandleWord);
         if n != buf.len() as isize {
             return Err(n as i64);
         }
@@ -377,7 +502,7 @@ impl Shell for AzosAbi {
     }
 
     fn file_release(&self, fd: u64) {
-        let _ = sys::close_typed(fd as u32);
+        let _ = sys::caps::close(fd as azos_libsys::HandleWord);
     }
 
     fn tmp_setup(&self) -> Result<(), i64> {
@@ -387,8 +512,8 @@ impl Shell for AzosAbi {
         if h < 0 {
             return Err(h as i64);
         }
-        let n = sys::posix::file_write_typed(h as u32, &[0x5Au8; 64]);
-        let _ = sys::close_typed(h as u32);
+        let n = write_at_word(h, 0, &[0x5Au8; 64]);
+        let _ = sys::caps::close(h as azos_libsys::HandleWord);
         if n != 64 {
             return Err(n as i64);
         }
@@ -402,9 +527,9 @@ impl Shell for AzosAbi {
         if h < 0 {
             return Err(h as i64);
         }
-        let n = sys::posix::file_write_typed(h as u32, data);
-        let s = if fsync { sys::posix::fsync_typed(h as u32) } else { 0 };
-        let c = sys::close_typed(h as u32);
+        let n = write_at_word(h, 0, data);
+        let s = if fsync { file_fsync(h) } else { 0 };
+        let c = sys::call_error::word_of(sys::caps::close(h as azos_libsys::HandleWord));
         if n != data.len() as isize { return Err(n as i64); }
         if s != 0 { return Err(s as i64); }
         if c != 0 { return Err(c as i64); }
@@ -416,8 +541,8 @@ impl Shell for AzosAbi {
         if h < 0 {
             return Err(h as i64);
         }
-        let n = sys::posix::file_read_typed(h as u32, buf);
-        let _ = sys::close_typed(h as u32);
+        let n = read_at_word(h, 0, buf);
+        let _ = sys::caps::close(h as azos_libsys::HandleWord);
         if n != buf.len() as isize {
             return Err(n as i64);
         }
@@ -432,6 +557,8 @@ const SCRATCH_DIR: &[u8] = b"tmp/captest.d\0";
 const TMP_PATH: &[u8] = b"/tmp/captest.d/VSB.TMP\0";
 /// `uaccess-read-*`'s file, beside it.
 const UA_PATH: &[u8] = b"/tmp/captest.d/VSBUA.TMP\0";
+/// `file-read-1m`'s file, beside it.
+const UA_BIG_PATH: &[u8] = b"/tmp/captest.d/VSB1M.TMP\0";
 
 fn scratch_ready() {
     if let Ok(root) = sys::fs::root() {
@@ -447,10 +574,10 @@ impl super::bench_core::Uaccess for AzosAbi {
     const UA_AGAIN: i64 = sys::Status::Again.to_syscall_ret();
     const UA_NOT_FOUND: i64 = sys::Status::NotFound.to_syscall_ret();
     fn ua_get(&self, w: &core::sync::atomic::AtomicU32, wrong: u32) -> i64 {
-        sys::futex_wait(w, wrong, 0) as i64
+        sys::call_error::word_of(sys::futex::wait(w, wrong, sys::WAIT_FOREVER)) as i64
     }
 
-    /// `NODE_STATAT` under the root. `sys::posix::stat_at` scans for the NUL in ring 3, which Linux `newfstatat` does not. The kernel copies the whole name before it resolves it.
+    /// `NODE_STATAT` under the root. `sys::fs::stat_at` scans for the NUL in ring 3, which Linux `newfstatat` does not. The kernel copies the whole name before it resolves it.
     fn ua_cstr(&self, path: &[u8]) -> i64 {
         let mut st = [0u8; 64];
         let root = match sys::fs::root() {
@@ -470,14 +597,14 @@ impl super::bench_core::Uaccess for AzosAbi {
         let chunk = [0x5Au8; UA_CALL_MAX];
         let mut done = 0;
         while done < super::bench_core::UA_FILE_BYTES {
-            let n = sys::posix::file_write_typed(h as u32, &chunk);
+            let n = write_at_word(h, done as u64, &chunk);
             if n != UA_CALL_MAX as isize {
-                let _ = sys::close_typed(h as u32);
+                let _ = sys::caps::close(h as azos_libsys::HandleWord);
                 return Err(n as i64);
             }
             done += UA_CALL_MAX;
         }
-        let _ = sys::close_typed(h as u32);
+        let _ = sys::caps::close(h as azos_libsys::HandleWord);
         Ok(())
     }
 
@@ -488,15 +615,48 @@ impl super::bench_core::Uaccess for AzosAbi {
         }
         let mut done = 0;
         while done < buf.len() {
-            let n = sys::posix::file_read_typed(h as u32, &mut buf[done..]);
+            let n = read_at_word(h, done as u64, &mut buf[done..]);
             if n <= 0 {
-                let _ = sys::close_typed(h as u32);
+                let _ = sys::caps::close(h as azos_libsys::HandleWord);
                 return Err(if n < 0 { n as i64 } else { -(sys::Status::Io as i64) });
             }
             done += n as usize;
         }
-        let _ = sys::close_typed(h as u32);
+        let _ = sys::caps::close(h as azos_libsys::HandleWord);
         Ok(())
+    }
+
+    fn ua_big_open(&self, data: &[u8]) -> Result<u64, i64> {
+        scratch_ready();
+        let file = sys::fs::open_root(UA_BIG_PATH, REWRITE).map_err(|e| e.word() as i64)?;
+        let mut done = 0;
+        while done < data.len() {
+            match sys::fs::write_at(file.as_ref(), done as u64, &data[done..]) {
+                Ok(0) => return Err(-(sys::Status::Io as i64)),
+                Ok(n) => done += n,
+                Err(e) => return Err(e.word() as i64),
+            }
+        }
+        Ok(file.into_raw() as u64)
+    }
+
+    fn ua_big_read(&self, h: u64, buf: &mut [u8]) -> Result<(), i64> {
+        let mut done = 0;
+        while done < buf.len() {
+            let left = &mut buf[done..];
+            let args = [left.as_mut_ptr() as u64, left.len() as u64, done as u64, 0];
+            let n = sys::invoke(h as _, sys::invoke_abi::NODE_READ, args).0;
+            if n <= 0 {
+                return Err(if n < 0 { n as i64 } else { -(sys::Status::Io as i64) });
+            }
+            done += n as usize;
+        }
+        Ok(())
+    }
+
+    fn ua_big_close(&self, h: u64) {
+        let _ = sys::caps::close(h as azos_libsys::HandleWord);
+        let _ = sys::fs::open_root(UA_BIG_PATH, REWRITE);
     }
 }
 /// `file-write`: a FAT32 file on the boot disk.
@@ -506,7 +666,7 @@ const DISK_PATH: &[u8] = b"/fat/VSBW.DAT\0";
 const POLL_BOUND: u32 = 100_000;
 
 /// The entropy endpoint, looked up once by `random_open`; 0 before.
-static ENTROPY_EP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static ENTROPY_EP: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 impl Random for AzosAbi {
     fn random_open(&self) -> bool {
@@ -535,8 +695,8 @@ impl Vdso for AzosAbi {
 
     #[inline(always)]
     fn clock_syscall(&self) -> u64 {
-        // `DOMAIN_UPTIME`, the same quantity the page serves, through the trap. Different units would fold the conversion into the ratio.
-        sys::uptime_ecall() as u64
+        // `DOMAIN_UPTIME`: the nanoseconds `clock_vdso` reads, through the trap.
+        sys::uptime_ecall()
     }
 
     /// No CPU identity in the vDSO page. Reported absent. The Linux vDSO serves `getcpu`, and a substitute would hide that.
@@ -544,77 +704,69 @@ impl Vdso for AzosAbi {
     fn cpu_syscall(&self) -> Option<u64> { None }
 }
 
-/// The process's local socket, set by `net_setup`. `UnsafeCell` rather than `static mut`: this tree rejects `static_mut_refs`.
-struct NetSlot(core::cell::UnsafeCell<(isize, bool)>);
+/// The process's local socket and peer, set by `net_setup`. `UnsafeCell` rather than `static mut`: this tree rejects `static_mut_refs`.
+struct DatagramSlot(core::cell::UnsafeCell<Option<(sys::HandleWord, sys::SockAddr)>>);
+unsafe impl Sync for DatagramSlot {}
+static NET: DatagramSlot = DatagramSlot(core::cell::UnsafeCell::new(None));
+/// The egress lane's socket and destination (`egress_setup`).
+static EGRESS: DatagramSlot = DatagramSlot(core::cell::UnsafeCell::new(None));
+struct NetSlot(core::cell::UnsafeCell<Option<sys::HandleWord>>);
 unsafe impl Sync for NetSlot {}
-static NET: NetSlot = NetSlot(core::cell::UnsafeCell::new((-1isize, false)));
-/// The egress lane's socket (`egress_setup`).
-static EGRESS: NetSlot = NetSlot(core::cell::UnsafeCell::new((-1isize, false)));
 /// The TCP bulk lanes' stream (`tcp_open`).
-static TCP: NetSlot = NetSlot(core::cell::UnsafeCell::new((-1isize, false)));
+static TCP: NetSlot = NetSlot(core::cell::UnsafeCell::new(None));
 /// Sends the current TCP bulk stream answered with a refusal. See `tcp_send`.
 static TCP_REFUSED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 impl Net for AzosAbi {
     fn net_ready(&self) -> bool {
         // With no address there is no local delivery. Loopback in `ip::send` requires `dst == our_ip`, and `0.0.0.0` leaves it off.
-        sys::net_getip() > 0
+        sys::net::address().is_ok_and(|ip| ip != 0)
     }
 
     fn net_setup(&self, local_port: u16, peer_port: u16) -> Result<(), i64> {
-        let raw = sys::net_getip();
-        if raw <= 0 { return Err(-1); }
-        let ip = (raw as u32).to_be_bytes();
+        let raw = sys::net::address().map_err(|_| -1i64)?;
+        if raw == 0 { return Err(-1); }
+        let ip = raw.to_be_bytes();
 
-        let fd = sys::socket_typed(sys::SocketKind::UDP4, None);
-        if fd < 0 { return Err(-2000 + fd as i64); }
-        let rb = sys::bind_typed(fd as u32, &sys::SockAddr::v4(ip, local_port));
-        if rb != 0 { return Err(-3000 + rb as i64); }
-        let rc = sys::connect_typed(fd as u32, &sys::SockAddr::v4(ip, peer_port), sys::NO_DEADLINE);
-        if rc != 0 { return Err(-4000 + rc as i64); }
-        unsafe { *NET.0.get() = (fd, true) };
+        let fd = sys::net::datagram(&sys::SockAddr::v4(ip, local_port)).map_err(|e| -2000 + e.word() as i64)?.into_raw();
+        unsafe { *NET.0.get() = Some((fd, sys::SockAddr::v4(ip, peer_port))) };
         Ok(())
     }
 
     #[inline(always)]
     fn net_round_trip(&self) -> Option<usize> {
-        let (fd, ok) = unsafe { *NET.0.get() };
-        if !ok { return None; }
+        let (fd, peer) = unsafe { *NET.0.get() }?;
         let out = [0xA5u8; NET_PAYLOAD];
-        if sys::send_typed(fd as u32, &out) != NET_PAYLOAD as isize { return None; }
+        if sys::call_error::word_of(sys::net::send_to(fd, &out, &peer)) != NET_PAYLOAD as isize { return None; }
 
         // `recv` does not block, so this polls and yields. The Linux side uses `MSG_DONTWAIT` for the same algorithm.
         let mut buf = [0u8; NET_PAYLOAD];
         for _ in 0..NET_POLL_BUDGET {
-            let n = sys::recv_typed(fd as u32, &mut buf);
-            if n > 0 { return Some(n as usize); }
+            let mut from = sys::SockAddr::v4([0; 4], 0);
+            let n = sys::call_error::word_of(sys::net::recv_from(fd, &mut buf, Some(&mut from)));
+            if n > 0 && from == peer { return Some(n as usize); }
             sys::yield_now();
         }
         None
     }
 
     fn net_stop_echo(&self) {
-        let (fd, ok) = unsafe { *NET.0.get() };
-        if !ok { return; }
-        let _ = sys::send_typed(fd as u32, &[super::bench_core::NET_STOP; NET_PAYLOAD]);
+        let Some((fd, peer)) = (unsafe { *NET.0.get() }) else { return };
+        let _ = sys::net::send_to(fd, &[super::bench_core::NET_STOP; NET_PAYLOAD], &peer);
     }
 
     fn egress_setup(&self) -> Result<(), i64> {
-        if sys::net_getip() <= 0 { return Err(-1); }
-        let fd = sys::socket_typed(sys::SocketKind::UDP4, None);
-        if fd < 0 { return Err(-2000 + fd as i64); }
-        let rc = sys::connect_typed(fd as u32, &sys::SockAddr::v4([255, 255, 255, 255], 9), sys::NO_DEADLINE);
-        if rc != 0 { return Err(-4000 + rc as i64); }
-        unsafe { *EGRESS.0.get() = (fd, true) };
+        if !self.net_ready() { return Err(-1); }
+        let fd = sys::net::datagram(&sys::SockAddr::v4([0; 4], 0)).map_err(|e| -2000 + e.word() as i64)?.into_raw();
+        unsafe { *EGRESS.0.get() = Some((fd, sys::SockAddr::v4([255; 4], 9))) };
         Ok(())
     }
 
     #[inline(always)]
     fn egress_send(&self) -> bool {
-        let (fd, ok) = unsafe { *EGRESS.0.get() };
-        if !ok { return false; }
+        let Some((fd, peer)) = (unsafe { *EGRESS.0.get() }) else { return false };
         let out = [0x5Au8; NET_PAYLOAD];
-        sys::send_typed(fd as u32, &out) == NET_PAYLOAD as isize
+        sys::call_error::word_of(sys::net::send_to(fd, &out, &peer)) == NET_PAYLOAD as isize
     }
 
     /// `/fat/VSBTCP.TXT`: the port, in decimal. Only the TCP pass's disk
@@ -623,8 +775,8 @@ impl Net for AzosAbi {
         let h = open_root(b"/fat/VSBTCP.TXT\0", sys::OpenFlags::READ);
         if h < 0 { return None; }
         let mut buf = [0u8; 8];
-        let n = sys::posix::file_read_typed(h as u32, &mut buf);
-        let _ = sys::close_typed(h as u32);
+        let n = read_at_word(h, 0, &mut buf);
+        let _ = sys::caps::close(h as azos_libsys::HandleWord);
         if n <= 0 { return None; }
         super::bench_core::parse_port(&buf[..n as usize])
     }
@@ -632,16 +784,11 @@ impl Net for AzosAbi {
     /// `connect` asks for local port 0. The TCP layer picks a free ephemeral port, so back-to-back streams never share a 4-tuple.
     fn tcp_open(&self, port: u16) -> Result<(), i64> {
         use core::sync::atomic::Ordering::Relaxed;
-        let fd = sys::socket_typed(sys::SocketKind::TCP4, None);
-        if fd < 0 { return Err(-2000 + fd as i64); }
         TCP_REFUSED.store(0, Relaxed);
         // Blocks until the handshake completes or fails.
-        let rc = sys::connect_typed(fd as u32, &sys::SockAddr::v4(super::bench_core::TCP_HOST_IP, port), sys::NO_DEADLINE);
-        if rc != 0 {
-            let _ = sys::close_typed(fd as u32);
-            return Err(-4000 + rc as i64);
-        }
-        unsafe { *TCP.0.get() = (fd, true) };
+        let fd = sys::net::connect(&sys::SockAddr::v4(super::bench_core::TCP_HOST_IP, port), sys::NO_DEADLINE)
+            .map_err(|e| -4000 + e.word() as i64)?.into_raw();
+        unsafe { *TCP.0.get() = Some(fd) };
         Ok(())
     }
 
@@ -649,9 +796,8 @@ impl Net for AzosAbi {
     /// -1 is answered as 0 and counted. `tcp::send_data` uses -1 both when the connection cannot send and when the segment did not leave (the bytes come back, the connection stays up). The next `recv` catches a dead connection. A stream that stops moving fails on `TCP_STALL_NS`.
     #[inline(always)]
     fn tcp_send(&self, buf: &[u8]) -> isize {
-        let (fd, ok) = unsafe { *TCP.0.get() };
-        if !ok { return -1; }
-        let r = sys::send_typed(fd as u32, buf);
+        let Some(fd) = (unsafe { *TCP.0.get() }) else { return -1 };
+        let r = sys::call_error::word_of(sys::net::send(fd, buf));
         if r == -1 {
             TCP_REFUSED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             return 0;
@@ -666,28 +812,27 @@ impl Net for AzosAbi {
     /// Runs the stack's receive path (`net_poll`) first, then at most 4096 bytes. -1 once the peer has closed and nothing is left.
     #[inline(always)]
     fn tcp_recv(&self, buf: &mut [u8]) -> isize {
-        let (fd, ok) = unsafe { *TCP.0.get() };
-        if !ok { return -1; }
-        sys::recv_typed(fd as u32, buf)
+        let Some(fd) = (unsafe { *TCP.0.get() }) else { return -1 };
+        sys::call_error::word_of(sys::net::recv(fd, buf))
     }
 
     fn tcp_close(&self) {
-        let (fd, ok) = unsafe { *TCP.0.get() };
-        if !ok { return; }
-        let _ = sys::close_typed(fd as u32);
-        unsafe { *TCP.0.get() = (-1, false) };
+        let Some(fd) = (unsafe { *TCP.0.get() }) else { return };
+        let _ = sys::caps::close(fd);
+        unsafe { *TCP.0.get() = None };
     }
 
     fn net_echo(&self, n: u64) {
-        let (fd, ok) = unsafe { *NET.0.get() };
-        if !ok { return; }
+        let Some((fd, peer)) = (unsafe { *NET.0.get() }) else { return };
         let mut buf = [0u8; NET_PAYLOAD];
         let mut served = 0u64;
         while served < n {
-            let got = sys::recv_typed(fd as u32, &mut buf);
+            let mut from = sys::SockAddr::v4([0; 4], 0);
+            let got = sys::call_error::word_of(sys::net::recv_from(fd, &mut buf, Some(&mut from)));
+            if got > 0 && from != peer { continue; }
             if got > 0 && buf[0] == super::bench_core::NET_STOP { return; }
             if got > 0 {
-                let _ = sys::send_typed(fd as u32, &buf[..got as usize]);
+                let _ = sys::net::send_to(fd, &buf[..got as usize], &peer);
                 served += 1;
             } else {
                 sys::yield_now();

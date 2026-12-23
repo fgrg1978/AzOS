@@ -143,3 +143,51 @@ fn every_alignment_pairing_copies_exactly() {
         }
     }
 }
+
+/// A copy for a caller that holds a lock moves what is there, stops at the first page that is not, and brings none in. A
+/// write also stops at a page it may only read.
+///
+/// Mutant: `resident-copy-faults`.
+#[test]
+fn resident_copy_stops_short() {
+    use azos_mm::uaccess::{copy_in_resident, copy_out_resident};
+    let _g = serial();
+    let (pt, f) = two_pages();
+    let src: Vec<u8> = (0..2 * PAGE_SIZE).map(|i| (i % 251) as u8 + 1).collect();
+    let at0 = PAGE_SIZE - 300;
+    assert_eq!(copy_out_resident(pt, VA + at0, src.as_ptr(), 600), 600);
+    assert!((0..600).all(|k| unsafe { *at(&f, at0 + k) } == src[k]));
+    let mut back = vec![0u8; 600];
+    assert_eq!(copy_in_resident(pt, back.as_mut_ptr(), VA + at0, 600), 600);
+    assert_eq!(back, src[..600]);
+
+    azos_mm::vmm::unmap(pt, VA + PAGE_SIZE);
+    assert_eq!(copy_out_resident(pt, VA + at0, src.as_ptr(), 600), 300);
+    assert_eq!(copy_in_resident(pt, back.as_mut_ptr(), VA + at0, 600), 300);
+    assert_eq!(copy_out_resident(pt, VA + PAGE_SIZE, src.as_ptr(), 8), 0);
+
+    azos_mm::vmm::map(pt, VA + PAGE_SIZE, f[1], PagePerms::USER_RO).expect("map");
+    assert_eq!(copy_out_resident(pt, VA + at0, src.as_ptr(), 600), 300);
+    assert_eq!(copy_in_resident(pt, back.as_mut_ptr(), VA + at0, 600), 600);
+}
+
+/// A caller that reads a file into its own mapping of it: the page is both ends of the copy, so nothing is copied.
+///
+/// Mutant: `resident-copy-onto-itself`.
+#[test]
+fn resident_copy_never_overlaps() {
+    let _g = serial();
+    let (pt, f) = two_pages();
+    unsafe { core::ptr::write_bytes(f[0] as *mut u8, 7, PAGE_SIZE) };
+    let same = azos_mm::addr::phys_to_virt(f[0]) as *mut u8;
+    // The last one shares no byte with its first piece, only with a later one.
+    for (off, len) in [(0, 200), (100, 200), (PAGE_SIZE / 2, PAGE_SIZE / 2)] {
+        // SAFETY: inside the frame.
+        let k = unsafe { same.add(off) };
+        assert_eq!(azos_mm::uaccess::copy_out_resident(pt, VA, k, len), 0, "{off}");
+        assert_eq!(azos_mm::uaccess::copy_in_resident(pt, k, VA, len), 0, "{off}");
+    }
+    // Another frame is no overlap.
+    let other = azos_mm::addr::phys_to_virt(f[1]) as *mut u8;
+    assert_eq!(azos_mm::uaccess::copy_out_resident(pt, VA, other, 200), 200);
+}

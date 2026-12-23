@@ -4,4 +4,5 @@
 Documentation/security.md	security
 config/axes/Kconfig.security	security
 config/kernel/Kconfig.hardening	security
-Documentation/attack-classes.md	security
+kernel/src/boot/weaker.rs	security
+{Documentation/attack-classes.md,rfcs/roadmap/8-attack-class-rows.md}	security

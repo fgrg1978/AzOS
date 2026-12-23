@@ -48,7 +48,9 @@ fn abichild_entropy_authority() {
     let _guard = crate::harness::serial();
     crate::endpoint::__endpoint_reset_for_tests();
     let topo = azos_topology::default_minimal();
-    let row = topo.find_task(&MaybeStr::from_bytes(b"ABICHILD.ELF")).unwrap();
+    let row = topo.find_task(&MaybeStr::from_bytes(b"ABICHILD.ELF"));
+    if !azos_limits::USERSPACE_ABICHILD { assert!(row.is_none()); return; }
+    let row = row.unwrap();
     let mut grants = topo.caps_of(row).iter().filter(|cap| cap.target.as_bytes() == b"entropy");
     let grant = grants.next().expect("ABICHILD needs an Entropy grant for rekey");
     assert!(grants.next().is_none());
@@ -57,7 +59,7 @@ fn abichild_entropy_authority() {
     let child = fresh_tid();
     let SeedOutcome::Minted(handle) = seed_one_cap_ops(child, grant.kind, grant.grant_perms(), grant.target.as_str(), grant.ops)
         else { panic!("failed to mint the child's Entropy grant") };
-    let owner = endpoint_dest_for(child, handle.as_raw()).expect("read-only hosted endpoint accepts calls");
+    let owner = endpoint_dest_for(child, handle.to_word()).expect("read-only hosted endpoint accepts calls");
     assert_eq!(host_key(owner), Some(ENTROPY));
     cap_store::with_table(child, |t| {
         assert!(crate::endpoint::table_holds_host_badge_right(t, ENTROPY, 0, CapPerms::READ));
@@ -66,7 +68,7 @@ fn abichild_entropy_authority() {
 
     let other = topo.find_task(&MaybeStr::from_bytes(b"UHELLO.ELF")).unwrap();
     assert!(topo.caps_of(other).is_empty());
-    assert!(endpoint_dest_for(fresh_tid(), handle.as_raw()).is_err(),
+    assert!(endpoint_dest_for(fresh_tid(), handle.to_word()).is_err(),
             "the same handle must be refused in the ungranted child's table");
 }
 
@@ -89,7 +91,7 @@ fn the_input_servers_grant_can_derive_warrants() {
         kind: CapKind::Endpoint,
         perms: CapPerms::READ.union(CapPerms::WRITE),
         target: MaybeStr::from_bytes(b"endpoint.input"),
-        transfer: true, ops: 0,
+        transfer: true, actuator: false, ops: 0,
     };
     let src = crate::cap_seed::seed_one_cap(tid, CapKind::Endpoint, spec.grant_perms(), "endpoint.input")
         .expect("the server's grant mints");
@@ -128,25 +130,25 @@ fn a_decl_with_gpio_i2c_pwm_motor_grants_produces_exactly_those_mints() {
                 kind: CapKind::Endpoint,
                 perms: CapPerms::RW,
                 target: MaybeStr::from_bytes(b"gpio.9"),
-                transfer: false, ops: 0,
+                transfer: false, actuator: false, ops: 0,
             },
             CapSpec {
                 kind: CapKind::Endpoint,
                 perms: CapPerms::READ,
                 target: MaybeStr::from_bytes(b"i2c.1.0x76"),
-                transfer: false, ops: 0,
+                transfer: false, actuator: false, ops: 0,
             },
             CapSpec {
                 kind: CapKind::Endpoint,
                 perms: CapPerms::WRITE,
                 target: MaybeStr::from_bytes(b"pwm.3"),
-                transfer: false, ops: 0,
+                transfer: false, actuator: false, ops: 0,
             },
             CapSpec {
                 kind: CapKind::Endpoint,
                 perms: CapPerms::RW,
                 target: MaybeStr::from_bytes(b"motor.1"),
-                transfer: false, ops: 0,
+                transfer: false, actuator: false, ops: 0,
             },
         ],
     )
@@ -280,6 +282,7 @@ fn default_minimal_autorun_entry_seeds_a_write_satisfying_motor_pair() {
     let task = topo
         .find_task(&MaybeStr::from_bytes(b"autorun"))
         .expect("autorun task declared in default_minimal()");
+    let row = topo.tasks().iter().position(|t| t.name == task.name).unwrap();
     let tid = fresh_tid();
     let _g = crate::harness::serial();
     crate::endpoint::__endpoint_reset_for_tests();
@@ -290,7 +293,7 @@ fn default_minimal_autorun_entry_seeds_a_write_satisfying_motor_pair() {
     let mut minted = 0;
     let mut devices = Vec::new();
     for cap in topo.caps_of(task) {
-        let outcome = crate::cap_seed::seed_one_cap_ops(tid, cap.kind, cap.grant_perms(), cap.target.as_str(), cap.ops);
+        let outcome = crate::cap_seed::seed_row_cap_ops(tid, row, cap.kind, cap.grant_perms(), cap.target.as_str(), cap.ops);
         let ok = matches!(outcome, crate::cap_seed::SeedOutcome::Minted(_));
         minted += ok as usize;
         let t = cap.target.as_str();
@@ -307,6 +310,7 @@ fn default_minimal_autorun_entry_seeds_a_write_satisfying_motor_pair() {
         minted,
         motors + crate::AUTORUN_COMMANDER.len()
             + crate::AUTORUN_IPC_GRANTS
+            + usize::from(azos_topology::builder::AUTORUN_NET.is_some())
             + 17
             + if cfg!(feature = "cap-refusal-canary") { 4 } else { 0 }
             + crate::canary_device_grants().len()
@@ -356,8 +360,8 @@ fn topology_seeded_endpoints_satisfy_the_pair_rule_only_when_both_wheels_are_dec
     let _g = crate::harness::serial();
     crate::endpoint::__endpoint_reset_for_tests();
     let both = [
-        CapSpec { kind: CapKind::Endpoint, perms: CapPerms::RW, target: MaybeStr::from_bytes(b"motor.0"), transfer: false, ops: 0 },
-        CapSpec { kind: CapKind::Endpoint, perms: CapPerms::RW, target: MaybeStr::from_bytes(b"motor.1"), transfer: false, ops: 0 },
+        CapSpec { kind: CapKind::Endpoint, perms: CapPerms::RW, target: MaybeStr::from_bytes(b"motor.0"), transfer: false, actuator: false, ops: 0 },
+        CapSpec { kind: CapKind::Endpoint, perms: CapPerms::RW, target: MaybeStr::from_bytes(b"motor.1"), transfer: false, actuator: false, ops: 0 },
     ];
     let tids = [fresh_tid(), fresh_tid()];
     for (tid, caps) in [(tids[0], &both[..]), (tids[1], &both[..1])] {
@@ -374,4 +378,46 @@ fn topology_seeded_endpoints_satisfy_the_pair_rule_only_when_both_wheels_are_dec
     };
     assert_eq!(pair(tids[0]), Some(true), "both wheels declared: the pair rule is satisfied");
     assert_eq!(pair(tids[1]), Some(false), "one wheel declared: driving the shared drivetrain must be refused");
+}
+
+/// A row's mint refused for want of room is not a decision of the topology. The spawn that meets it
+/// must stop, not release the child with less than its row declares. `seed_with_room_check` is what
+/// tells the two refusals apart: a decline leaves the table with room, a full table does not.
+///
+/// **Canary** `seed-room-ignored-canary`: every refusal is a plain one, so the full table is read as
+/// a decline and the spawn would go on.
+#[test]
+fn room_refusal_differs_from_decline() {
+    use crate::cap_seed::{seed_one_cap_outcome, seed_with_room_check, SeedOutcome, Seeding};
+
+    let _guard = crate::harness::serial();
+    crate::endpoint::__endpoint_reset_for_tests();
+    let tid = fresh_tid();
+    let declined = seed_with_room_check(tid, || seed_one_cap_outcome(tid, CapKind::Endpoint, CapPerms::WRITE, "pwm.left"));
+    assert_eq!(declined, Seeding::Outcome(SeedOutcome::Refused), "an unparseable target is a decline");
+    let minted = seed_with_room_check(tid, || seed_one_cap_outcome(tid, CapKind::Endpoint, CapPerms::WRITE, "pwm.0"));
+    assert!(matches!(minted, Seeding::Outcome(SeedOutcome::Minted(_))), "{minted:?}");
+
+    while cap_store::grant::<targets::Port>(tid, CapPerms::READ, 0).is_some() {}
+    let full = seed_with_room_check(tid, || seed_one_cap_outcome(tid, CapKind::Endpoint, CapPerms::WRITE, "pwm.1"));
+    assert_eq!(full, Seeding::NoRoom, "a full table is no decline");
+    let still_declined =
+        seed_with_room_check(tid, || seed_one_cap_outcome(tid, CapKind::Endpoint, CapPerms::WRITE, "pwm.left"));
+    assert_eq!(still_declined, Seeding::NoRoom, "with no room left every refusal is for want of room");
+}
+
+/// **A grant of a row's Domain by name mints nothing at seeding.** The service asks for each victim when it needs
+/// it (`CAP_INFO_VICTIM`): a row not running yet, or restarted, is no refusal, and no other kind of Domain grant
+/// follows the name. The view `tasks` still seeds.
+///
+/// **Mutation.** Mint (or refuse) at seeding: the first assertion goes red.
+#[test]
+fn victim_grant_seeds_nothing() {
+    use crate::cap_seed::{seed_one_cap_outcome as seed, SeedOutcome};
+    let _guard = crate::harness::serial();
+    let tid = fresh_tid();
+    assert_eq!(seed(tid, CapKind::Domain, CapPerms::RW, "victim.VICTIM.ELF"), SeedOutcome::NoMinter);
+    assert_eq!(seed(tid, CapKind::Domain, CapPerms::RW, "victim."), SeedOutcome::NoMinter);
+    assert_eq!(seed(tid, CapKind::Domain, CapPerms::RW, "tasks"), SeedOutcome::Refused, "the view is READ alone");
+    assert!(matches!(seed(tid, CapKind::Domain, CapPerms::READ, "tasks"), SeedOutcome::Minted(_)));
 }

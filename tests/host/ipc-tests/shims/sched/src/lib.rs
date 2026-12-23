@@ -4,8 +4,17 @@
 
 use std::sync::Mutex;
 
+#[cfg(feature = "driver-swap")]
+#[path = "../../../../../../crates/core/sched/src/domain.rs"]
+pub mod real_domain;
+#[cfg(feature = "driver-swap")]
+pub mod swap;
+
 /// `irq_bind.rs` tells the freezer an interrupt reached a row: never frozen here.
 pub mod scheduler {
+    pub mod irq_time {
+        pub fn note(_owner: u32) {} // No interrupt is entered on the host.
+    }
     pub mod freezer {
         pub fn pending() -> bool {
             false
@@ -197,6 +206,10 @@ pub fn mm_discharge_tid(tid: u32, pages: u32) {
 
 /// `azos_sched::mm_charge_domain`: the Domain `key` names, all or nothing.
 pub fn mm_charge_domain(key: u32, pages: u32) -> bool {
+    #[cfg(feature = "driver-swap")]
+    if swap::active() {
+        return real_domain::charge(key, pages).is_some();
+    }
     with(|s| {
         let limit = s.limits.iter().find(|(t, _)| *t == key).map_or(0, |(_, l)| *l);
         let c = charged_mut(s, key);
@@ -211,9 +224,19 @@ pub fn mm_charge_domain(key: u32, pages: u32) -> bool {
 
 /// `azos_sched::mm_discharge_domain`. Applied at once here (the kernel posts
 /// it for the Domain's next charge to fold in; the observable is the same).
-pub fn mm_charge_restore_domain(_key: u32) {}
+pub fn mm_charge_restore_domain(_key: u32) {
+    #[cfg(feature = "driver-swap")]
+    if swap::active() {
+        real_domain::charge_restore(_key);
+    }
+}
 
 pub fn mm_discharge_domain(key: u32, pages: u32) {
+    #[cfg(feature = "driver-swap")]
+    if swap::active() {
+        real_domain::discharge(key, pages);
+        return;
+    }
     with(|s| {
         let c = charged_mut(s, key);
         *c = c.saturating_sub(pages);
@@ -411,6 +434,10 @@ pub mod group {
 /// is the one at its pool slot, so the table index a test sees is the slot.
 /// This shim is identity-mapped (TID == slot), so the TID is the generation.
 pub fn task_domain(idx: usize) -> u32 {
+    #[cfg(feature = "driver-swap")]
+    if swap::active() {
+        return swap::task_domain(idx);
+    }
     let lead = leader_of(idx as u32);
     ((lead & 0xFFFF).max(1) << 16) | lead
 }
@@ -422,6 +449,10 @@ fn leader_of(tid: u32) -> u32 {
 
 /// D2: does the Domain of `tid` have another member?
 pub fn domain_shared(tid: u32) -> bool {
+    #[cfg(feature = "driver-swap")]
+    if swap::active() {
+        return real_domain::shared(task_domain(tid as usize));
+    }
     if let Some(v) = with(|s| s.shared.iter().find(|&&(t, _)| t == tid).map(|&(_, v)| v)) {
         return v;
     }
@@ -432,8 +463,20 @@ pub fn domain_shared(tid: u32) -> bool {
 /// The slice of `azos_sched::domain` the capability store reads.
 pub mod domain {
     pub const NONE: u32 = 0;
-    pub const fn index(key: u32) -> usize {
+    pub fn index(key: u32) -> usize {
+        #[cfg(feature = "driver-swap")]
+        if super::swap::active() {
+            return super::real_domain::index(key);
+        }
         (key & 0xFFFF) as usize
+    }
+    /// Members of the domain `key`: 0 once another took its index.
+    pub fn live(key: u32) -> u32 {
+        #[cfg(feature = "driver-swap")]
+        if super::swap::active() {
+            return super::real_domain::live(key);
+        }
+        u32::from(key != NONE && super::task_domain(index(key)) == key)
     }
 }
 

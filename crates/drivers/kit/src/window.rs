@@ -4,7 +4,7 @@
 use crate::{Mmio, Width};
 use azos_arch_api::mmio;
 
-/// Mapped VA of the block: the kernel identity map, or a `DOMAIN_MMIO_MAP`.
+/// Mapped VA of the block: the kernel identity map, or a `DEVICE_MMIO_MAP`.
 #[derive(Clone, Copy)]
 pub struct Window {
     base: usize,

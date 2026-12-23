@@ -1,0 +1,28 @@
+[package]
+name = "stress"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+description = "Ring-3 stress: memory, lent memory, process life, rings, calls and futexes, raced on every CPU from one printed seed, with what must hold checked after each phase."
+
+[dependencies]
+azos_libsys = { path = "../../../crates/core/libsys" }
+azos_abi = { path = "../../../crates/core/abi" }
+azos_rt_core = { path = "../../../crates/core/rt-core" }
+azos_inspect_lib = { path = "../../lib/inspect" }
+azos_limits = { package = "azos_limits_core", path = "../../../crates/core/limits/core" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+
+# Prevents Cargo from merging this crate into the workspace above (see
+# userspace/tests/uhello/Cargo.toml).
+[workspace]
+
+# The topology starts it on an image that names it and asks for the run (the stress overlay); no preset does.
+[package.metadata.azos]
+images = ["STRESS.ELF"]
+start = "STRESS_RUN"

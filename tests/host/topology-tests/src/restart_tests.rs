@@ -66,7 +66,7 @@ fn restart_is_per_row_with_on_failure_by_default() {
 
 /// The built-in topology: every row restarts on failure, the user shell
 /// included (its "exit gives the console back" depends on it), but the
-/// one-shot accelerator example and memory-pressure tool, and the buzzer's
+/// one-shot accelerator example, memory-pressure and stress tools, and the buzzer's
 /// ring-3 row under the gate's `restart-smoke` topology.
 #[test]
 fn built_in_rows_restart_on_failure() {
@@ -75,7 +75,7 @@ fn built_in_rows_restart_on_failure() {
         let want = match t.name.as_bytes() {
             #[cfg(feature = "restart-smoke")]
             b"BUZZDRV.ELF" => RestartPolicy::No,
-            b"ACCEL.ELF" | b"MEMPRESS.ELF" => RestartPolicy::No,
+            b"ACCEL.ELF" | b"MEMPRESS.ELF" | b"STRESS.ELF" => RestartPolicy::No,
             _ => RestartPolicy::OnFailure,
         };
         assert_eq!(t.restart, want, "{}", t.name.as_str());

@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 use super::swap::{
-    slots_for, swap_grow, swap_in, swap_out_storm, swap_trim, Policy, Run, RunMap, Stop, Swap, SwapDev, SwapError,
-    SwapRecord, GROW_SLOTS, SECTOR, SHRINK_POLLS,
+    slots_for, swap_detach, swap_grow, swap_hold, swap_in, swap_out_storm, swap_reattach, swap_release, swap_trim, DetachError, Policy, Run, RunMap,
+    Stop, Swap, SwapDev, SwapError, SwapRecord, GROW_SLOTS, SECTOR, SHRINK_POLLS,
 };
+use super::swap_extents::{self, AttachError, Bounds, Extents, Grant, RunIo, RunsDev};
 use super::zpool::{Backing, Codec, Error, Packed, Pool};
 use azos_arch_api::PAGE_SIZE;
-use std::alloc::{alloc, dealloc, Layout};
 use std::cell::{Cell, RefCell};
-use std::ptr::NonNull;
 use std::rc::Rc;
 
 const SEG: usize = 4 * PAGE_SIZE;
@@ -24,13 +23,11 @@ type SF = Swap<'static, SWF, SEG>;
 struct Heap;
 
 impl Backing for Heap {
-    fn alloc(&self, bytes: usize) -> Option<NonNull<u8>> {
-        // SAFETY: a non-zero size.
-        NonNull::new(unsafe { alloc(Layout::from_size_align(bytes, 4096).unwrap()) })
+    fn alloc(&self, bytes: usize) -> Option<&'static mut [u8]> {
+        Some(super::zpool_rows::segment(bytes))
     }
-    fn free(&self, p: NonNull<u8>, bytes: usize) {
-        // SAFETY: `p` came from `alloc` above with this layout.
-        unsafe { dealloc(p.as_ptr(), Layout::from_size_align(bytes, 4096).unwrap()) }
+    fn free(&self, seg: &'static mut [u8]) {
+        super::zpool_rows::drop_segment(seg);
     }
 }
 
@@ -151,6 +148,14 @@ macro_rules! rig_impl {
                 assert!(pool.swap_attach(slots_for(dev.len.get(), SEG, SWF)));
                 let swap = Swap::new(dev, Policy { pinned, record, tamper }, &SKEY);
                 Rig { pool: Rc::new(RefCell::new(pool)), swap: Rc::new(RefCell::new(swap)), dev }
+            }
+
+            /// The same pool and medium, with the swap state built on `area`, which reaches the medium.
+            fn over(area: &'static dyn SwapDev, medium: &'static Flex, slots: usize) -> Self {
+                let mut pool = <$t>::new(Heap);
+                assert!(pool.swap_attach(slots));
+                let swap = Swap::new(area, Policy { pinned, record, tamper }, &SKEY);
+                Rig { pool: Rc::new(RefCell::new(pool)), swap: Rc::new(RefCell::new(swap)), dev: medium }
             }
 
             fn store(&self, obj: u64, pg: u64, seed: u32) {
@@ -476,4 +481,374 @@ fn a_segment_leaving_keeps_the_area_as_it_is() {
     rig.pool.borrow_mut().swap_abort(&pick);
     assert!(rig.pool.borrow_mut().swap_set_cap(GROW_SLOTS));
     assert!(!rig.pool.borrow_mut().swap_set_cap(0), "never none");
+}
+
+/// The medium's sectors are the device's: a run's `lba` is a sector of the medium.
+struct Raw(&'static Flex);
+
+impl RunIo for Raw {
+    fn write(&self, lba: u64, sectors: u32, buf: &[u8]) -> Result<(), ()> {
+        assert_eq!(buf.len(), sectors as usize * SECTOR);
+        self.0.write(lba, buf)
+    }
+    fn read(&self, lba: u64, sectors: u32, buf: &mut [u8]) -> Result<(), ()> {
+        assert_eq!(buf.len(), sectors as usize * SECTOR);
+        self.0.read(lba, buf)
+    }
+    fn discard(&self, lba: u64, sectors: u32) -> Result<(), ()> {
+        self.0.discard(lba, sectors)
+    }
+}
+
+/// The object an azvol mount hands over, with a count of the times it was given back.
+struct Object {
+    volume: u8,
+    bounds: Bounds,
+    runs: Vec<Run>,
+}
+
+impl Extents for Object {
+    fn volume(&self) -> u8 {
+        self.volume
+    }
+    fn bounds(&self) -> Bounds {
+        self.bounds
+    }
+    fn runs(&self, out: &mut [Run]) -> Result<usize, ()> {
+        if self.runs.len() > out.len() {
+            return Err(());
+        }
+        out[..self.runs.len()].copy_from_slice(&self.runs);
+        Ok(self.runs.len())
+    }
+}
+
+const PART_START: u64 = 1000;
+const PART_SECTORS: u64 = 8192;
+
+fn bounds() -> Bounds {
+    Bounds { device_sectors: PART_START + PART_SECTORS + 500, part_start: PART_START, part_sectors: PART_SECTORS }
+}
+
+/// One volume (row 3) whose extents are two runs of the partition, a segment slot's worth each.
+fn object() -> Object {
+    Object { volume: 3, bounds: bounds(), runs: vec![run(PART_START + 64, SEG_SECTORS as u32 * 2), run(PART_START + 4096, SEG_SECTORS as u32 * 2)] }
+}
+
+/// A medium whose first sectors the area never touches: the runs sit at `PART_START`.
+fn medium() -> &'static Flex {
+    Flex::new(false, 0, 0).grown_to(bounds().device_sectors)
+}
+
+impl Flex {
+    fn grown_to(&'static self, sectors: u64) -> &'static Flex {
+        self.bytes.borrow_mut().resize(sectors as usize * SECTOR, 0);
+        self.len.set(sectors);
+        self
+    }
+}
+
+type Area = RunsDev<4, Raw>;
+
+fn area(m: &'static Flex) -> &'static Area {
+    Box::leak(Box::new(RunsDev::new(Raw(m))))
+}
+
+#[test]
+fn swap_needs_the_capability() {
+    let a = area(medium());
+    assert_eq!(swap_extents::load(None, &object(), a), Err(AttachError::NoAuthority));
+    assert_eq!(a.sectors(), 0, "nothing was loaded");
+    assert_eq!(swap_extents::load(Some(&Grant::for_volume(3)), &object(), a), Ok(4 * SEG_SECTORS));
+}
+
+#[test]
+fn attach_without_authority_refused() {
+    let a = area(medium());
+    assert_eq!(swap_extents::load(Some(&Grant::for_volume(4)), &object(), a), Err(AttachError::NoAuthority), "a grant for another volume");
+    assert_eq!(a.sectors(), 0);
+}
+
+#[test]
+fn extent_past_partition_refused() {
+    let b = bounds();
+    let ok = [run(PART_START, 8), run(PART_START + 8, 8)];
+    assert_eq!(swap_extents::validate(&ok, &b), Ok(16));
+    assert_eq!(swap_extents::validate(&[run(PART_START - 1, 8)], &b), Err(AttachError::OutOfBounds), "starts before the partition");
+    assert_eq!(swap_extents::validate(&[run(PART_START + PART_SECTORS - 4, 8)], &b), Err(AttachError::OutOfBounds), "ends past it");
+    assert_eq!(swap_extents::validate(&[run(u64::MAX - 2, 8)], &b), Err(AttachError::OutOfBounds), "wraps");
+    assert_eq!(swap_extents::validate(&[run(PART_START, 0)], &b), Err(AttachError::Empty));
+    assert_eq!(swap_extents::validate(&[], &b), Err(AttachError::Empty));
+    assert_eq!(swap_extents::validate(&[run(PART_START, 8), run(PART_START + 4, 8)], &b), Err(AttachError::Overlap));
+    let past_device = Bounds { device_sectors: PART_START + PART_SECTORS - 1, ..b };
+    assert_eq!(swap_extents::validate(&ok, &past_device), Err(AttachError::OutOfBounds), "a partition longer than the device");
+}
+
+/// Attached on `a`, with the pool and swap state over it.
+fn attached(m: &'static Flex, a: &'static Area) -> Rig<PF> {
+    swap_extents::load(Some(&Grant::for_volume(3)), &object(), a).unwrap();
+    Rig::<PF>::over(a, m, 4)
+}
+
+/// The scheme of `swap.rs`, for a block written as the first of an attach: the keystream of `key`, counter 1.
+fn first_counter(key: &[u8; 32], buf: &mut [u8]) {
+    let e = azos_crypto::hkdf::hmac_sha256(key, &[b"azos swap enc"]);
+    let mut k = [0u8; 16];
+    k.copy_from_slice(&e[..16]);
+    let mut n = [0u8; 12];
+    n[..8].copy_from_slice(&1u64.to_le_bytes());
+    azos_crypto::aes::Aes128::new(&k).ctr_encrypt(&n, buf).unwrap();
+}
+
+#[test]
+fn attach_draws_fresh_key() {
+    const SECOND: [u8; 32] = *b"the second attach draws another.";
+    let m = medium();
+    let a = area(m);
+    let rig = attached(m, a);
+    let first_slot = |m: &Flex| m.bytes.borrow()[(PART_START as usize + 64) * SECTOR..][..SEG].to_vec();
+    rig.fill_one_segment(7);
+    assert!(rig.storm(1).unwrap().paid());
+    let before = first_slot(m);
+    let mut plain = before.clone();
+    first_counter(&SKEY, &mut plain);
+    rig.restore(7).unwrap();
+    swap_detach(&*rig.pool, &*rig.swap, &|| true, &|| {}).unwrap();
+    swap_extents::load(Some(&Grant::for_volume(3)), &object(), a).unwrap();
+    let draws = Cell::new(0u32);
+    let draw = |k: &mut [u8; 32]| {
+        draws.set(draws.get() + 1);
+        *k = SECOND;
+        true
+    };
+    assert_eq!(swap_reattach(&*rig.pool, &*rig.swap, a, 4 * SEG_SECTORS, &draw), Ok(4));
+    assert_eq!(draws.get(), 1, "one draw for one attach");
+    m.bytes.borrow_mut().fill(0);
+    assert!(rig.storm(1).unwrap().paid());
+    let after = first_slot(m);
+    let mut again = after.clone();
+    first_counter(&SECOND, &mut again);
+    assert_eq!(again, plain, "the block opens under the key of the second attach");
+    assert_ne!(after, before, "the same block under the same slot and counter reads differently under another key");
+}
+
+#[test]
+fn detach_releases_the_freeze() {
+    let m = medium();
+    let a = area(m);
+    let rig = attached(m, a);
+    let released = Cell::new(0u32);
+    rig.fill_one_segment(7);
+    assert!(rig.storm(1).unwrap().paid());
+    assert_eq!(swap_detach(&*rig.pool, &*rig.swap, &|| true, &|| released.set(released.get() + 1)), Err(DetachError::InUse), "a parked segment is not left behind");
+    assert_eq!(released.get(), 0);
+    rig.restore(7).unwrap();
+    assert_eq!(swap_detach(&*rig.pool, &*rig.swap, &|| true, &|| released.set(released.get() + 1)), Ok(()));
+    assert_eq!(released.get(), 1);
+    assert_eq!(swap_detach(&*rig.pool, &*rig.swap, &|| true, &|| released.set(released.get() + 1)), Err(DetachError::NotAttached));
+    assert_eq!(released.get(), 1, "given back once");
+    rig.fill_one_segment(8);
+    let r = rig.storm(1).unwrap();
+    assert!(!r.paid() && r.stop == Stop::NoSwap, "no segment is written once the area is gone: {r:?}");
+}
+
+#[test]
+fn detach_drains_before_unfreeze() {
+    let m = medium();
+    let a = area(m);
+    let rig = attached(m, a);
+    rig.fill_one_segment(7);
+    assert!(rig.storm(1).unwrap().paid());
+    let released = Rc::new(Cell::new(false));
+    let waited = Rc::new(Cell::new(false));
+    let (pool, swap) = (rig.pool.clone(), rig.swap.clone());
+    let (rel, wai) = (released.clone(), waited.clone());
+    // The discard that follows a restore runs inside its step: the step is on the medium, and a detach starts there.
+    *m.on_discard.borrow_mut() = Some(Box::new(move || {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            swap_detach(&*pool, &*swap, &|| {
+                wai.set(true);
+                panic!("the step is still on the medium");
+            }, &|| rel.set(true))
+        }));
+    }));
+    rig.restore(7).unwrap();
+    assert!(waited.get(), "the detach waited for the step");
+    assert!(!released.get(), "the extents were not given back under a step on the medium");
+}
+
+/// A wait that `idle` ends leaves the area attached with its writes on, and the next detach may try again.
+/// **Canary** `swap-detach-waits-forever-canary`: the answer of `idle` is not looked at. **Canary** `swap-detach-stays-closing-canary`: the writes stay stopped.
+#[test]
+fn give_up_keeps_the_area() {
+    let m = medium();
+    let a = area(m);
+    let rig = attached(m, a);
+    rig.fill_one_segment(7);
+    assert!(rig.storm(1).unwrap().paid());
+    let released = Rc::new(Cell::new(0u32));
+    let looks = Rc::new(Cell::new(0u32));
+    let answers = Rc::new(RefCell::new(Vec::new()));
+    let (pool, swap, rel, lk, ans) = (rig.pool.clone(), rig.swap.clone(), released.clone(), looks.clone(), answers.clone());
+    *m.on_discard.borrow_mut() = Some(Box::new(move || {
+        let idle = || {
+            lk.set(lk.get() + 1);
+            assert!(lk.get() < 50, "the wait went on after idle said stop");
+            lk.get() < 3
+        };
+        let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| swap_detach(&*pool, &*swap, &idle, &|| rel.set(rel.get() + 1))));
+        let second = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| swap_detach(&*pool, &*swap, &|| false, &|| rel.set(rel.get() + 1))));
+        ans.borrow_mut().extend([first.ok(), second.ok()]);
+    }));
+    rig.restore(7).unwrap();
+    assert_eq!(*answers.borrow(), [Some(Err(DetachError::Draining)), Some(Err(DetachError::Draining))], "ended, and again: it is still attached");
+    assert_eq!(looks.get(), 3, "idle was asked until it said stop");
+    assert_eq!(released.get(), 0, "the extents stayed");
+    rig.fill_one_segment(8);
+    assert!(rig.storm(1).unwrap().paid(), "the writes are on again");
+    rig.restore(8).unwrap();
+    assert_eq!(swap_detach(&*rig.pool, &*rig.swap, &|| true, &|| released.set(released.get() + 1)), Ok(()));
+}
+
+/// The cipher key does not outlive the area.
+/// **Canary** `swap-detach-keeps-key-canary`: only the tag key is wiped.
+#[test]
+fn detach_wipes_the_cipher() {
+    let rig = Rig::<PF>::new(1, SWF);
+    let before = rig.swap.borrow().__cipher_probe_for_tests();
+    swap_detach(&*rig.pool, &*rig.swap, &|| true, &|| {}).unwrap();
+    let after = rig.swap.borrow().__cipher_probe_for_tests();
+    let mut zero_key = [0u8; 16];
+    azos_crypto::aes::Aes128::new(&[0u8; 16]).encrypt_block(&mut zero_key);
+    assert_ne!(before, after);
+    assert_eq!(after, zero_key, "the old key is replaced by nothing");
+}
+
+/// While the area is held for a suspend nothing reaches the medium: a storm stops, a page-in is told `Busy`, and a release lets both go on.
+/// **Canary** `swap-hold-lets-steps-in-canary`: the hold is not looked at by a step.
+#[test]
+fn held_area_takes_no_step() {
+    let rig = Rig::<PF>::new(2, SWF);
+    rig.fill_one_segment(10);
+    assert!(rig.storm(1).unwrap().paid());
+    assert!(swap_hold(&*rig.swap, &|| true), "no step is on the medium");
+    let writes = rig.dev.writes.get();
+    rig.fill_one_segment(11);
+    assert_eq!(rig.storm(1).map(|r| r.segments), Err(SwapError::Busy), "no segment is written while held");
+    assert_eq!(rig.restore(10), Err(SwapError::Busy), "a page-in waits");
+    assert_eq!(rig.dev.writes.get(), writes, "the medium was not written");
+    swap_release(&*rig.swap);
+    rig.restore(10).unwrap();
+    assert!(rig.storm(1).unwrap().paid(), "released: the writes go on");
+}
+
+/// A hold waits for the steps on the medium and gives up when `idle` says so, leaving the area free.
+/// **Canary** `swap-hold-no-drain-canary`: the hold does not wait for them.
+#[test]
+fn hold_waits_for_the_medium() {
+    let m = medium();
+    let a = area(m);
+    let rig = attached(m, a);
+    rig.fill_one_segment(7);
+    assert!(rig.storm(1).unwrap().paid());
+    let waited = Rc::new(Cell::new(0u32));
+    let held = Rc::new(RefCell::new(None));
+    let (swap, w, h) = (rig.swap.clone(), waited.clone(), held.clone());
+    *m.on_discard.borrow_mut() = Some(Box::new(move || {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            swap_hold(&*swap, &|| {
+                w.set(w.get() + 1);
+                false
+            })
+        }));
+        *h.borrow_mut() = Some(r.ok());
+    }));
+    rig.restore(7).unwrap();
+    assert_eq!(*held.borrow(), Some(Some(false)), "the restore was on the medium: the hold gave up");
+    assert_eq!(waited.get(), 1, "and looked once");
+    rig.fill_one_segment(8);
+    assert!(rig.storm(1).unwrap().paid(), "a hold that gave up holds nothing");
+}
+
+/// A page still out is looked for before any step is stopped, so the page-in below, which has to write a segment first, is never refused for a detach that was going to fail.
+/// **Canary** `swap-detach-closes-first-canary`: the writing steps stop first and the detach waits for the restore it is inside of.
+#[test]
+fn detach_looks_before_it_stops() {
+    let dev = Flex::new(true, SWF, SWF);
+    let rig = Rig::<PT>::on(dev);
+    rig.fill_one_segment(10);
+    rig.storm(1).unwrap();
+    rig.fill_one_segment(20);
+    rig.storm(1).unwrap();
+    rig.fill_one_segment(11);
+    rig.store(12, 0, 12);
+    assert_eq!(rig.segments(), 2, "the pool is full: coming back needs a segment written first");
+    let waited = Rc::new(Cell::new(false));
+    let answer = Rc::new(RefCell::new(None));
+    let (pool, swap, w, a) = (rig.pool.clone(), rig.swap.clone(), waited.clone(), answer.clone());
+    *dev.on_discard.borrow_mut() = Some(Box::new(move || {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            swap_detach(&*pool, &*swap, &|| {
+                w.set(true);
+                panic!("the restore is still on the medium");
+            }, &|| {})
+        }));
+        *a.borrow_mut() = Some(r.ok());
+    }));
+    rig.restore(10).unwrap();
+    assert_eq!(*answer.borrow(), Some(Some(Err(DetachError::InUse))), "a page is out: refused at once");
+    assert!(!waited.get(), "nothing was stopped, so there was nothing to wait for");
+    rig.restore(20).expect("the writes were never stopped: the page comes back");
+}
+
+/// A medium whose side grows in two runs and refuses past a size; it notes the length it was told was current.
+struct Growing {
+    room: u64,
+    told: &'static Cell<u64>,
+}
+
+impl RunIo for Growing {
+    const RESIZABLE: bool = true;
+
+    fn write(&self, _lba: u64, _sectors: u32, _buf: &[u8]) -> Result<(), ()> {
+        Ok(())
+    }
+    fn read(&self, _lba: u64, _sectors: u32, _buf: &mut [u8]) -> Result<(), ()> {
+        Ok(())
+    }
+    fn discard(&self, _lba: u64, _sectors: u32) -> Result<(), ()> {
+        Ok(())
+    }
+    fn resize(&self, before: u64, sectors: u64, load: &dyn Fn(&[Run]) -> bool) -> Result<(), ()> {
+        self.told.set(before);
+        if sectors > self.room {
+            return Err(());
+        }
+        let half = sectors as u32 / 2;
+        load(&[run(100, half), run(900, sectors as u32 - half)]).then_some(()).ok_or(())
+    }
+}
+
+#[test]
+fn resize_follows_the_medium() {
+    let told: &'static Cell<u64> = Box::leak(Box::new(Cell::new(0)));
+    let a: RunsDev<2, Growing> = RunsDev::new(Growing { room: 64, told });
+    assert!(a.resizable());
+    assert_eq!(a.resize(8), Ok(()));
+    assert_eq!(a.sectors(), 8);
+    assert_eq!(a.resize(4), Ok(()));
+    assert_eq!(a.sectors(), 4);
+    assert_eq!(a.resize(128), Err(()), "the medium has no room");
+    assert_eq!(a.sectors(), 4, "a refused step leaves the map as it was");
+    assert_eq!(told.get(), 4, "the medium is told the length now");
+}
+
+#[test]
+fn resize_refused_by_the_map() {
+    let a: RunsDev<1, Growing> = RunsDev::new(Growing { room: 64, told: Box::leak(Box::new(Cell::new(0))) });
+    assert_eq!(a.resize(8), Err(()), "two runs do not fit a map of one");
+    assert_eq!(a.sectors(), 0);
+    let fixed: Area = RunsDev::new(Raw(medium()));
+    assert!(!fixed.resizable(), "fixed extents do not resize");
+    assert_eq!(fixed.resize(8), Err(()));
 }

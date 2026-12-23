@@ -2,16 +2,18 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
 use crate::job::JobError;
-use azos_decision::{ProvenanceRecord, Rule, Verdict};
+use azos_decision::numbers::{accel_admission, Accel, AccelWhy};
+use azos_decision::{ProvenanceRecord, Verdict};
 
 pub mod reason {
-    pub const NO_BACKEND: u32 = 1;
-    pub const DEVICE_MEMORY: u32 = 2;
-    pub const CONTEXTS: u32 = 5;
-    pub const DEVICE_TIME: u32 = 6;
-    pub const DOMAIN_MEMORY: u32 = 7;
-    pub const DOMAIN_TIME: u32 = 8;
-    pub const ARENA: u32 = 9;
+    use azos_decision::numbers::AccelWhy;
+    pub const NO_BACKEND: AccelWhy = AccelWhy::NoBackend;
+    pub const DEVICE_MEMORY: AccelWhy = AccelWhy::DeviceMemory;
+    pub const CONTEXTS: AccelWhy = AccelWhy::NoContext;
+    pub const DEVICE_TIME: AccelWhy = AccelWhy::DeviceTime;
+    pub const DOMAIN_MEMORY: AccelWhy = AccelWhy::DomainMemory;
+    pub const DOMAIN_TIME: AccelWhy = AccelWhy::DomainTime;
+    pub const ARENA: AccelWhy = AccelWhy::Arena;
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -20,6 +22,8 @@ pub struct Limits {
     pub period_us: u32,
     pub domain_mem_bytes: u64,
     pub domain_slice_us: u32,
+    /// The largest dimension a job may name.
+    pub max_dim: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,7 +57,7 @@ impl Lease {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Refusal {
     pub domain: u32,
-    pub reason: u32,
+    pub reason: AccelWhy,
     pub need: u64,
     pub free: u64,
 }
@@ -66,22 +70,12 @@ impl Refusal {
     pub fn record(&self, backend: u32) -> ProvenanceRecord {
         let memory = matches!(self.reason, reason::DEVICE_MEMORY | reason::DOMAIN_MEMORY);
         let (need, free) = if memory { (kib_up(self.need), self.free / 1024) } else { (self.need, self.free) };
-        ProvenanceRecord::new(
-            Rule::AccelAdmission as u8,
-            Verdict::Refuse as u8,
-            self.domain,
-            [(backend as u64) << 32, need, free & 0xFFFF_FFFF | (self.reason as u64) << 32],
-        )
+        accel_admission(Verdict::Refuse, self.domain, Accel::Device(backend), need, free, self.reason)
     }
 }
 
 fn admit_record(backend: u32, r: &Request, free_mem: u64) -> ProvenanceRecord {
-    ProvenanceRecord::new(
-        Rule::AccelAdmission as u8,
-        Verdict::Admit as u8,
-        r.domain,
-        [(backend as u64) << 32, kib_up(r.mem_bytes), free_mem / 1024 & 0xFFFF_FFFF],
-    )
+    accel_admission(Verdict::Admit, r.domain, Accel::Device(backend), kib_up(r.mem_bytes), free_mem / 1024, AccelWhy::Admitted)
 }
 
 #[derive(Clone, Copy)]
@@ -115,11 +109,13 @@ impl<const N: usize> Ledger<N> {
         let held = self.accounts.iter().flatten().find(|a| a.domain == r.domain).map_or((0, 0), |a| (a.mem_bytes, a.slice_us as u64));
         let refuse = |reason, need, free| Err(Refusal { domain: r.domain, reason, need, free });
         if !cfg!(feature = "domain-canary") {
-            if held.0 + r.mem_bytes > self.lim.domain_mem_bytes {
-                return refuse(reason::DOMAIN_MEMORY, r.mem_bytes, self.lim.domain_mem_bytes.saturating_sub(held.0));
+            let room = self.lim.domain_mem_bytes.saturating_sub(held.0);
+            if r.mem_bytes > room {
+                return refuse(reason::DOMAIN_MEMORY, r.mem_bytes, room);
             }
-            if held.1 + r.slice_us as u64 > self.lim.domain_slice_us as u64 {
-                return refuse(reason::DOMAIN_TIME, r.slice_us as u64, (self.lim.domain_slice_us as u64).saturating_sub(held.1));
+            let room = (self.lim.domain_slice_us as u64).saturating_sub(held.1);
+            if r.slice_us as u64 > room {
+                return refuse(reason::DOMAIN_TIME, r.slice_us as u64, room);
             }
         }
         let (free_mem, free_time) = self.free();
@@ -194,5 +190,10 @@ impl Slice {
 
     pub fn refund(&mut self, unused_us: u32) {
         self.spent_us = self.spent_us.saturating_sub(unused_us);
+    }
+
+    /// Time a job took beyond what it was charged; the window may end above its budget.
+    pub fn overcharge(&mut self, extra_us: u32) {
+        self.spent_us = self.spent_us.saturating_add(extra_us);
     }
 }

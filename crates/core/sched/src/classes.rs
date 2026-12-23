@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The class is written at slot creation, base-priority changes, and reservation admission. Never on the switch path.
-//! The wait-graph floor is a Legacy priority in `PI_PRIO`. A counted donation's base reads that floor, so a returning donation lands on the boost.
+//! The wait-graph floor is a Legacy priority in `PI_PRIO`. The live priority is the base held up by that floor, and nothing else writes it.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -10,8 +10,7 @@ use azos_sync::waitgraph::{self, PiAttr, SchedPi, TaskId, WaitObj};
 
 use crate::rt_core::LevelOrder;
 use crate::sc::{classify, walk, Class, ClassStep, SchedContext, Step, WalkCtx, NO_CPU};
-use crate::donation::{Lenders, LEND_LEVELS};
-use crate::task::{TaskState, IDLE_PRIORITY, NUM_PRIORITIES, RT_PRIORITY_THRESHOLD};
+use crate::task::{TaskState, IDLE_PRIORITY, RT_PRIORITY_THRESHOLD};
 
 use super::{fairq, ncpu, rt, task_ref, CpuLockIrqsOff, MAX_TASKS, PER_CPU};
 
@@ -107,7 +106,7 @@ pub fn current() -> Option<usize> {
     let cpu = crate::smp::current_cpu_id();
     #[cfg(feature = "ktest")]
     crate::percpu_audit::note(cpu);
-    let idx = unsafe { PER_CPU[cpu].current_idx.load(Ordering::Relaxed) };
+    let idx = PER_CPU[cpu].current_idx.load(Ordering::Relaxed);
     #[cfg(not(feature = "percpu-hazard-canary"))]
     azos_arch::ARCH.restore(irq);
     (idx < MAX_TASKS).then_some(idx)
@@ -154,6 +153,11 @@ pub fn on_task_exit(idx: usize) {
     DL_BOOST[idx].store(u64::MAX, Ordering::Relaxed);
 }
 
+/// The PI futexes the old image held go to their waiters. Who calls or waits on the task for anything else goes on.
+pub fn on_task_exec(idx: usize) {
+    waitgraph::release_owned(idx as TaskId, waitgraph::EdgeKind::FutexPi);
+}
+
 static CANARY_EXIT_KEEPS_GRAPH: AtomicBool = AtomicBool::new(false);
 
 /// Runtime canary `exit-keeps-graph`: the exit path leaves the graph state until the slot is reused.
@@ -172,8 +176,7 @@ pub(super) fn on_reserved(idx: usize, r: &rt::Reservation) {
 pub(super) fn on_released(idx: usize) {
     if let Some(sc) = sc_of(idx) {
         sc.set_times(0, 0, 0);
-        // SAFETY: `sc_of` bounds `idx`, and only an atomic of the slot is read.
-        let base = unsafe { task_ref(idx) }.base_priority.load(Ordering::Relaxed);
+        let base = task_ref(idx).base_priority.load(Ordering::Relaxed);
         store_class(sc, idx, Class::Fair, None, base);
         on_base_priority(idx, base);
     }
@@ -226,7 +229,7 @@ unsafe fn prev_class(ctx: &PickCtx) -> Option<Class> {
     if !ctx.prev_competes || ctx.force || ctx.prev >= MAX_TASKS {
         return None;
     }
-    let t = unsafe { task_ref(ctx.prev) };
+    let t = task_ref(ctx.prev);
     if t.state() != TaskState::Running {
         return None;
     }
@@ -301,7 +304,7 @@ impl ClassStep<PickCtx> for FairClass {
             return Step::Pass;
         }
         // The running fair task is a candidate: still the best, it keeps the CPU.
-        match unsafe { fairq::take(ctx.cpu, true) } {
+        match unsafe { fairq::take(ctx.cpu, ctx.prev_competes) } {
             fairq::Fair::Task(idx) => Step::Run { idx, force: ctx.force },
             fairq::Fair::Keep => Step::Keep,
             // Only reservations queued at these levels.
@@ -332,7 +335,7 @@ pub(super) unsafe fn pick(cpu: usize, prev: usize, prev_competes: bool, active: 
         prev_competes,
         prev_class: None,
         active,
-        bm: unsafe { PER_CPU[cpu].ready_bitmap.load(Ordering::Relaxed) },
+        bm: PER_CPU[cpu].ready_bitmap.load(Ordering::Relaxed),
         resv: false,
         force: false,
         keep: None,
@@ -351,8 +354,8 @@ pub(super) unsafe fn pick(cpu: usize, prev: usize, prev_competes: bool, active: 
 /// From `cpu`'s own tick with interrupts off, `cur < MAX_TASKS` the slot it runs.
 #[inline]
 pub(super) unsafe fn tick(cpu: usize, cur: usize) -> bool {
-    let p = unsafe { task_ref(cur) }.priority.load(Ordering::Relaxed);
-    let bm = unsafe { PER_CPU[cpu].ready_bitmap.load(Ordering::Relaxed) };
+    let p = task_ref(cur).priority.load(Ordering::Relaxed);
+    let bm = PER_CPU[cpu].ready_bitmap.load(Ordering::Relaxed);
     if crate::task::is_rt_priority(p) {
         return bm != 0 && bm.trailing_zeros() < p;
     }
@@ -366,7 +369,7 @@ pub(super) unsafe fn tick(cpu: usize, cur: usize) -> bool {
 pub fn runnable_here() -> bool {
     let s = azos_arch::ARCH.disable_all();
     let cpu = crate::smp::current_cpu_id();
-    let r = cpu < ncpu() && unsafe { PER_CPU[cpu].ready_bitmap.load(Ordering::Relaxed) } != 0;
+    let r = cpu < ncpu() && PER_CPU[cpu].ready_bitmap.load(Ordering::Relaxed) != 0;
     azos_arch::ARCH.restore(s);
     r
 }
@@ -403,7 +406,7 @@ fn dl_boost_for(idx: usize, to: PiAttr) -> u64 {
     }
 }
 
-/// `u32::MAX` means none. A counted donation's base is `min(base_priority, this)`.
+/// `u32::MAX` means none. The live priority is `min(base_priority, this)`.
 #[inline]
 pub(super) fn pi_floor(idx: usize) -> u32 {
     PI_PRIO.get(idx).map_or(u32::MAX, |p| p.load(Ordering::Relaxed))
@@ -430,106 +433,28 @@ pub fn quiet_key(idx: usize) -> u32 {
     QUIET_KEY.get(idx).map_or(waitgraph::QUIET_DL, |k| k.load(Ordering::Relaxed))
 }
 
-/// Priorities lent and not yet returned, kept apart from `priority` so a graph boost is not read back as base.
-static LENT: [Lenders; MAX_TASKS] = [const { Lenders::new() }; MAX_TASKS];
-const _: () = assert!(LEND_LEVELS == NUM_PRIORITIES && MAX_TASKS < u16::MAX as usize);
-
-static CANARY_PI_DONATION_BASE: AtomicBool = AtomicBool::new(false);
-static CANARY_PI_LENT_CLASS: AtomicBool = AtomicBool::new(false);
-static CANARY_PI_LENT_STICKY: AtomicBool = AtomicBool::new(false);
-
-/// Runtime canary `pi-donation-base-key`: a lent priority is no part of the waiter's attribute.
-pub fn canary_pi_donation_base_key() {
-    CANARY_PI_DONATION_BASE.store(true, Ordering::Relaxed);
-}
-
-/// Runtime canary `pi-lent-keeps-class`: the lent number stays in the lent-to task's class, so an RT client lends a fair priority.
-pub fn canary_pi_lent_class() {
-    CANARY_PI_LENT_CLASS.store(true, Ordering::Relaxed);
-}
-
-/// Runtime canary `pi-lent-sticky`: a returned lender stays in the set.
-pub fn canary_pi_lent_sticky() {
-    CANARY_PI_LENT_STICKY.store(true, Ordering::Relaxed);
-}
-
-#[inline(always)]
-fn lent_min(idx: usize) -> u32 {
-    if CANARY_PI_DONATION_BASE.load(Ordering::Relaxed) {
-        return u32::MAX;
-    }
-    lent_floor(idx)
-}
-
-/// The lent priority the queue follows, which no graph canary hides.
-pub(super) fn lent_floor(idx: usize) -> u32 {
-    LENT.get(idx).map_or(u32::MAX, Lenders::min)
-}
-
-pub(super) fn lent_count(idx: usize) -> u32 {
-    LENT.get(idx).map_or(0, Lenders::total)
-}
-
-/// A more urgent lent priority replaces the task's own, except a reservation or stop task.
-#[inline(always)]
-fn lent_adjust(idx: usize, class: Option<Class>, base: u32) -> (Option<Class>, u32) {
-    let lent = lent_min(idx);
-    if lent >= base || matches!(class, Some(Class::Dl | Class::Stop | Class::Idle)) {
-        return (class, base);
-    }
-    if CANARY_PI_LENT_CLASS.load(Ordering::Relaxed) {
-        return (class, lent);
-    }
-    let c = if lent < RT_THRESHOLD { Class::Rt } else { class.unwrap_or(Class::Fair) };
-    (Some(c), lent)
-}
-
-#[inline(always)]
-fn graph_class(idx: usize) -> (Option<Class>, u32) {
-    lent_adjust(idx, class_of(idx), own_base(idx))
-}
-
 #[inline(always)]
 fn own_base(idx: usize) -> u32 {
-    // SAFETY: only an atomic of the slot is read. Every caller bounds `idx` first.
-    unsafe { task_ref(idx) }.base_priority.load(Ordering::Relaxed)
+    task_ref(idx).base_priority.load(Ordering::Relaxed)
 }
 
-/// Callers of `lent_add`, `lent_remove` and `lent_clear` hold the slot's donation lock.
-pub(super) fn lent_add(idx: usize, prio: u32) {
-    if let Some(l) = LENT.get(idx) {
-        l.add(prio);
-    }
+/// The level a fair task has in the wait graph. Under a CPU ceiling it is the last of all, so any waiter from outside counts as more
+/// urgent and the graph tells the owner it is waited for, at whatever priority; one held back by the same ceiling does not.
+#[inline(always)]
+fn fair_level(idx: usize) -> u8 {
+    if capped(idx) { u8::MAX } else { own_base(idx).min(u8::MAX as u32) as u8 }
 }
 
-pub(super) fn lent_remove(idx: usize, prio: u32) {
-    if CANARY_PI_LENT_STICKY.load(Ordering::Relaxed) {
-        return;
-    }
-    if let Some(l) = LENT.get(idx) {
-        l.remove(prio);
-    }
+#[inline(always)]
+fn capped(idx: usize) -> bool {
+    crate::domain::cpu_share::any_capped() && crate::domain::cpu_capped(task_ref(idx).domain())
 }
 
-/// A new occupant of slot `idx`: nothing is lent to it.
-pub(super) fn lent_clear(idx: usize) {
-    if let Some(l) = LENT.get(idx) {
-        l.clear();
-    }
-}
-
-/// No lock held: the quiet key follows and the graph re-sorts.
-pub(super) fn lent_changed(idx: usize) {
-    if idx >= MAX_TASKS {
-        return;
-    }
-    if let Some(k) = QUIET_KEY.get(idx) {
-        let (cls, base) = graph_class(idx);
-        if let Some(cls) = cls {
-            k.store(quiet_key_of(cls, base), Ordering::Relaxed);
-        }
-    }
-    pi_attr_changed(idx);
+/// Somebody the graph counts as more urgent waits for `idx`. The floor alone does not say so: once lent, it goes back to the base and
+/// not to none.
+#[inline]
+pub(super) fn waited_for(idx: usize) -> bool {
+    pi_floor(idx) < fair_level(idx) as u32
 }
 
 /// Every class write goes through here, and stores the quiet key for base priority `base`.
@@ -540,8 +465,7 @@ fn store_class(sc: &SchedContext, idx: usize, class: Class, prio: Option<u32>, b
         None => sc.class.store(class as u8, Ordering::Relaxed),
     }
     if let Some(k) = QUIET_KEY.get(idx) {
-        let (c, b) = lent_adjust(idx, Some(class), base);
-        k.store(quiet_key_of(c.unwrap_or(class), b), Ordering::Relaxed);
+        k.store(quiet_key_of(class, base), Ordering::Relaxed);
     }
 }
 
@@ -572,14 +496,11 @@ impl ClassPi {
         self.write_floor(idx, pi_prio(to));
     }
 
-    /// The floor joins the base the donation settles on (`donation::settle_locked`).
+    /// The floor joins the base the live priority settles on (`donation::settle_locked`).
     fn write_floor(&self, idx: usize, p: u32) {
         if idx >= MAX_TASKS {
             return;
         }
-        // A floor equal to the task's own lent attribute is not a graph boost: the donation would return to the lent priority.
-        let own = graph_class(idx).1;
-        let p = if own < own_base(idx) && p >= own { u32::MAX } else { p };
         let floored = graph_floored(idx, p);
         if floored != u32::MAX {
             super::note_pi_boost(idx, floored != p);
@@ -587,6 +508,21 @@ impl ClassPi {
         let p = floored;
         PI_PRIO[idx].store(p, Ordering::Relaxed);
         crate::donation::settle_locked(&super::TaskDonation::new(idx, 0));
+        fairq::regroup(idx);
+    }
+}
+
+/// The floor of a waiter on slot `idx`, written as the graph writes it.
+#[cfg(feature = "ktest")]
+pub(super) fn ktest_floor(idx: usize, p: u32) {
+    PI.write_floor(idx, p);
+}
+
+/// The floor word alone, with no settle.
+#[cfg(feature = "ktest")]
+pub(super) fn ktest_floor_raw(idx: usize, p: u32) {
+    if let Some(f) = PI_PRIO.get(idx) {
+        f.store(p, Ordering::Relaxed);
     }
 }
 
@@ -601,6 +537,23 @@ fn graph_floored(idx: usize, p: u32) -> u32 {
 
 static CANARY_PI_RING3_UNCLAMPED: AtomicBool = AtomicBool::new(false);
 
+/// What a publisher on an asynchronous source lends slot `idx`, as a graph attribute. `None`: nothing (a fair publisher, or no gain).
+/// `port_ceiling` is the most urgent priority number the port's warrant lets through.
+pub(super) fn async_attr(idx: usize, publisher: PiAttr, port_ceiling: u32) -> Option<PiAttr> {
+    if idx >= MAX_TASKS {
+        return None;
+    }
+    let in_band = matches!(class_of(idx), Some(Class::Rt | Class::Dl | Class::Stop));
+    let level = azos_sync::pi_attr::async_level(publisher, port_ceiling, own_base(idx), in_band, RT_THRESHOLD)?;
+    let level = level.min(u8::MAX as u32) as u8;
+    Some(if (level as u32) < RT_THRESHOLD { PiAttr::Rt { prio: level } } else { PiAttr::Fair { prio: level } })
+}
+
+/// The first priority number outside the real-time band: what an asynchronous lend never passes for a server with no declared band.
+pub const fn async_floor() -> u32 {
+    RT_THRESHOLD
+}
+
 /// Runtime canary `pi-ring3-unclamped`: a graph boost lifts a ring-3 owner past `RT_PRIORITY_THRESHOLD`.
 pub fn canary_pi_ring3_unclamped() {
     CANARY_PI_RING3_UNCLAMPED.store(true, Ordering::Relaxed);
@@ -612,7 +565,7 @@ impl SchedPi for ClassPi {
         if idx >= MAX_TASKS {
             return PiAttr::Idle;
         }
-        let (class, base) = graph_class(idx);
+        let (class, base) = (class_of(idx), own_base(idx));
         let rt = PiAttr::Rt { prio: base.min(u8::MAX as u32) as u8 };
         match class {
             Some(Class::Stop) => PiAttr::Stop,
@@ -626,7 +579,7 @@ impl SchedPi for ClassPi {
             }
             Some(Class::Rt) => rt,
             Some(Class::Idle) => PiAttr::Idle,
-            Some(Class::Fair) | None => PiAttr::Fair { prio: base.min(u8::MAX as u32) as u8 },
+            Some(Class::Fair) | None => PiAttr::Fair { prio: fair_level(idx) },
         }
     }
 
@@ -666,9 +619,9 @@ impl SchedPi for ClassPiInline {
         if idx >= MAX_TASKS {
             return PiAttr::Idle;
         }
-        let (class, base) = graph_class(idx);
+        let (class, base) = (class_of(idx), own_base(idx));
         match class {
-            Some(Class::Fair) => PiAttr::Fair { prio: base.min(u8::MAX as u32) as u8 },
+            Some(Class::Fair) => PiAttr::Fair { prio: fair_level(idx) },
             Some(Class::Rt) => PiAttr::Rt { prio: base.min(u8::MAX as u32) as u8 },
             Some(Class::Idle) => PiAttr::Idle,
             Some(Class::Stop) => PiAttr::Stop,
@@ -679,7 +632,11 @@ impl SchedPi for ClassPiInline {
     /// One load of [`QUIET_KEY`] instead of the class read and compare.
     #[inline(always)]
     fn quiet_key(&self, t: TaskId) -> u32 {
-        quiet_key(t as usize)
+        let idx = t as usize;
+        if crate::domain::cpu_share::any_capped() && idx < MAX_TASKS && class_of(idx) == Some(Class::Fair) && capped(idx) {
+            return PiAttr::Fair { prio: u8::MAX }.quiet_key();
+        }
+        quiet_key(idx)
     }
 
     #[inline]

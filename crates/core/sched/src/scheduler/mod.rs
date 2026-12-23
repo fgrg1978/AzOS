@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-/// `do_schedule` runs with interrupts disabled. Ready-queue ops take `CPU_LOCKS[cpu]` for one operation and never across `context_switch`. They skip `POOL_LOCK`: they touch priority and queue membership, not slot allocation.
-/// `POOL_LOCK` covers `TASKS[]`, `TASK_VALID[]` and `NEXT_TID` during creation. `rebalance_from_offline_cpus` is boot-only, before any task is dispatched.
+//! Ready-queue operations hold one CPU lock. The pool lock serializes slot allocation and TID assignment.
 
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-// Interrupt state goes through `azos_arch::ARCH`.
 use azos_arch::Interrupts;
+use azos_sync::lockdep::OrderClass;
 use crate::task::{
     Task, TaskContext, TaskState, CtxReg, MAX_TASKS, STACK_SIZE,
     NUM_PRIORITIES, is_rt_priority,
@@ -18,12 +17,11 @@ use crate::topo::{self, Claim, CorePick, Level};
 use wcet_macro::wcet;
 use azos_crypto::seeded_word::SeededWord;
 
-/// Size of every per-CPU array. Must not sit below `MAX_HARTS`: the boot hart is whoever wins `boot_lock`, and `PER_CPU` is indexed by `current_cpu_id()` with no clamp. On the VF2 (S7 as 0, U74s as 1..4) a boot hart of 4 against a 4-entry array resets the board. `kernel_main` also clamps the DTB count with `min(MAX_CPUS, info.num_cpus)`.
+/// Capacity of per-CPU arrays, including a nonzero boot hart.
 pub const MAX_CPUS: usize = azos_percpu::NR_CPUS;
 
-// `cpu_affinity` is an `i8` (-1 = any), `hart_set` is one `u64`, and the resident histogram packs a CPU under `CPU_MASK`.
+// `cpu_affinity` is an `i8` (-1 = any), and the resident histogram packs a CPU under `CPU_MASK`.
 const _: () = assert!(MAX_CPUS <= i8::MAX as usize + 1, "cpu_affinity is an i8");
-const _: () = assert!(MAX_CPUS <= crate::smp::hart_set::HART_MASK_BITS, "hart_set's liveness mask is a u64");
 
 /// One past the highest CPU this boot can run. A CPU at or past it has no per-CPU area. Possible CPUs are `0..ncpu()`.
 #[inline(always)]
@@ -31,15 +29,12 @@ pub(crate) fn ncpu() -> usize {
     azos_percpu::nr_cpu_ids()
 }
 
-/// Resident-placement histogram, O(`NUM_PRIORITIES`).
 #[path = "../resident_histogram.rs"]
 pub mod resident_histogram;
 
-/// Fast-IPC same-hart direct switch ([`ipc_wake_then_block`]).
 #[path = "../ipc_direct.rs"]
 pub mod ipc_direct;
 
-/// Per-hart RT-band budget and EDF + CBS.
 #[path = "../rt.rs"]
 pub mod rt;
 
@@ -47,11 +42,9 @@ pub mod rt;
 #[path = "../classes.rs"]
 pub mod classes;
 
-/// Fair run queue: EEVDF over the fair levels' ready lists.
 #[path = "../fairq.rs"]
 pub mod fairq;
 
-/// Fair-class load balance (`SCHED_BALANCE`).
 mod balance;
 
 /// Utilisation signals and the energy model (`energy`).
@@ -64,11 +57,31 @@ const _: () = assert!(
     "ipc_direct::BITMAP_BUCKETS drifted from task::NUM_PRIORITIES",
 );
 
-// The histogram keeps its own `MAX_CPUS`. This fails the build if the two diverge.
 const _: () = assert!(
     resident_histogram::MAX_CPUS == MAX_CPUS,
     "resident_histogram::MAX_CPUS drifted from scheduler::MAX_CPUS",
 );
+
+#[path = "../bound_band.rs"]
+pub mod bound_band;
+mod band;
+mod runnable;
+use runnable::{runnable_reaccount, runnable_reaccount_pair};
+pub use runnable::{canary_runnable_lost_leave, domain_runnable};
+#[cfg(any(feature = "ktest", feature = "ipc-census"))]
+pub use runnable::domain_runnable_drift;
+mod psi_hooks;
+use psi_hooks::{psi_ready, psi_reset, psi_switched, psi_unready};
+pub use psi_hooks::{canary_psi_lost_unready, cpu_pressure_at};
+pub use band::{bound_band_tasks, canary_bound_band_drift};
+#[cfg(any(feature = "ktest", feature = "ipc-census"))]
+pub use band::bound_band_drift;
+use band::band_reaccount;
+mod slot_pool;
+pub use slot_pool::{canary_slot_free_on_wake_list, slot_free_on_wake_list};
+#[cfg(feature = "ktest")]
+pub use slot_pool::{ktest_slot_free_probe, slot_pool_drift};
+use slot_pool::{alloc_slot, off_wake_list, ON_WAKE_LIST};
 
 /// What `find_best_cpu` consults instead of scanning `MAX_TASKS` when `sched-o1-placement` is on.
 #[cfg(feature = "sched-o1-placement")]
@@ -93,7 +106,7 @@ fn resident_home(task: &Task) -> usize {
 /// `TASK_VALID` and not `Zombie`, the same filter `find_best_cpu_scan` applies.
 #[cfg(feature = "sched-o1-placement")]
 #[inline]
-unsafe fn hist_key_of(idx: usize) -> u32 {
+fn hist_key_of(idx: usize) -> u32 {
     if !TASK_VALID[idx].load(Ordering::Relaxed) {
         return resident_histogram::key::NONE;
     }
@@ -113,7 +126,7 @@ unsafe fn hist_key_of(idx: usize) -> u32 {
 /// A compare-exchange in the recorded word would close that window. It measured +42/+62 instructions on ipc-roundtrip (aarch64/riscv64) and did not change the drift audit's count, so it is not applied.
 #[cfg(feature = "sched-o1-placement")]
 #[inline]
-unsafe fn hist_reaccount(idx: usize) {
+fn hist_account(idx: usize) {
     if idx >= MAX_TASKS {
         return;
     }
@@ -127,7 +140,7 @@ unsafe fn hist_reaccount(idx: usize) {
 #[cfg_attr(not(feature = "sched-ipc-affinity"), allow(dead_code, reason = "used only with sched-ipc-affinity"))]
 #[cfg(feature = "sched-o1-placement")]
 #[inline(always)]
-unsafe fn hist_reaccount_pair(a: usize, b: usize) {
+fn hist_account_pair(a: usize, b: usize) {
     if a >= MAX_TASKS || b >= MAX_TASKS {
         return;
     }
@@ -138,30 +151,29 @@ unsafe fn hist_reaccount_pair(a: usize, b: usize) {
     {
         if HIST_KEY[b].compare_exchange(ob, oa, Ordering::Relaxed, Ordering::Relaxed).is_err() {
             // SAFETY: `b < MAX_TASKS`, checked above.
-            unsafe { hist_pair_b_moved(oa, ob, b) };
+            hist_pair_b_moved(oa, ob, b);
         }
         return;
     }
-    // SAFETY: both checked above.
-    unsafe { hist_reaccount_pair_full(a, b) };
+    hist_account_pair_full(a, b);
 }
 
-/// [`hist_reaccount_pair`]'s crosswise store landed for `a` but `b` was
+/// [`hist_account_pair`]'s crosswise store landed for `a` but `b` was
 /// re-accounted meanwhile: apply `a`'s new key alone, re-account `b`.
 #[cfg_attr(not(feature = "sched-ipc-affinity"), allow(dead_code, reason = "used only with sched-ipc-affinity"))]
 #[cfg(feature = "sched-o1-placement")]
 #[inline(never)]
-unsafe fn hist_pair_b_moved(oa: u32, ob: u32, b: usize) {
+fn hist_pair_b_moved(oa: u32, ob: u32, b: usize) {
     RESIDENT_HIST.apply(oa, ob);
-    hist_reaccount(b);
+    hist_account(b);
 }
 
-/// [`hist_reaccount_pair`] when the keys are not the hand-off's swap: both
+/// [`hist_account_pair`] when the keys are not the hand-off's swap: both
 /// re-accounted, the histogram touched unless the two deltas cancel.
 #[cfg_attr(not(feature = "sched-ipc-affinity"), allow(dead_code, reason = "used only with sched-ipc-affinity"))]
 #[cfg(feature = "sched-o1-placement")]
 #[inline(never)]
-unsafe fn hist_reaccount_pair_full(a: usize, b: usize) {
+fn hist_account_pair_full(a: usize, b: usize) {
     let (na, nb) = (hist_key_of(a), hist_key_of(b));
     let oa = HIST_KEY[a].swap(na, Ordering::Relaxed);
     let ob = HIST_KEY[b].swap(nb, Ordering::Relaxed);
@@ -175,12 +187,27 @@ unsafe fn hist_reaccount_pair_full(a: usize, b: usize) {
 #[cfg_attr(not(feature = "sched-ipc-affinity"), allow(dead_code, reason = "used only with sched-ipc-affinity"))]
 #[cfg(not(feature = "sched-o1-placement"))]
 #[inline(always)]
-unsafe fn hist_reaccount_pair(_a: usize, _b: usize) {}
+fn hist_account_pair(_a: usize, _b: usize) {}
 
 /// No reader, so the call sites compile to nothing.
 #[cfg(not(feature = "sched-o1-placement"))]
 #[inline(always)]
-unsafe fn hist_reaccount(_idx: usize) {}
+fn hist_account(_idx: usize) {}
+
+/// The histogram and the Domain run counts, after a write that can change either.
+#[inline(always)]
+fn hist_reaccount(idx: usize) {
+    hist_account(idx);
+    runnable_reaccount(idx);
+}
+
+/// [`hist_reaccount`] for the two tasks of a hand-off.
+#[cfg_attr(not(feature = "sched-ipc-affinity"), allow(dead_code, reason = "used only with sched-ipc-affinity"))]
+#[inline(always)]
+fn hist_reaccount_pair(a: usize, b: usize) {
+    hist_account_pair(a, b);
+    runnable_reaccount_pair(a, b);
+}
 
 /// A name that fills the array has no NUL. This is the fallback length.
 const TASK_NAME_MAX_LEN: usize = TASK_NAME_CAPACITY - 1;
@@ -210,11 +237,9 @@ pub fn set_stack_canary(value: u64, seeded: bool) -> bool {
     if STACK_CANARY_LOCKED.swap(true, Ordering::AcqRel) || value == 0 {
         return false;
     }
-    unsafe {
-        for i in 0..MAX_TASKS {
-            if TASK_VALID[i].load(Ordering::Acquire) {
-                return false;
-            }
+    for i in 0..MAX_TASKS {
+        if TASK_VALID[i].load(Ordering::Acquire) {
+            return false;
         }
     }
     STACK_CANARY_WORD.set(value, seeded);
@@ -339,7 +364,7 @@ pub fn task_from_task_cache(addr: usize) -> bool {
 /// Which slots are in use. `Relaxed`: writers already hold `POOL_LOCK`, and readers scan with no lock. A plain `bool` racing a write is undefined.
 /// A standalone fence synchronises only through an atomic on the same memory. The release fence orders `tid = 0` before `store(true)`, and a reader that observes `true` pairs its acquire fence with that release.
 /// `tid` is still a plain `u32`, so the first probe can race a reallocation. Same `lb`/`sb` on RV64, no new fence or AMO.
-static mut TASK_VALID: [AtomicBool; MAX_TASKS] =
+static TASK_VALID: [AtomicBool; MAX_TASKS] =
     [const { AtomicBool::new(false) }; MAX_TASKS];
 
 /// Lowest mapped byte of the kernel stack, 0 if none. Written under `POOL_LOCK` at create and reap.
@@ -393,6 +418,7 @@ static TID_SLOT: [AtomicU16; TID_SLOT_LEN] = [const { AtomicU16::new(u16::MAX) }
 
 /// Covers `TASKS`, `TASK_VALID`, and `NEXT_TID`.
 static POOL_LOCK: AtomicBool = AtomicBool::new(false);
+static POOL_ORDER: OrderClass = OrderClass::raw();
 
 /// `Relaxed` so [`ring_claim_audit`] can read from the timer ISR without `CPU_LOCKS[cpu]` (taking it deadlocks). A plain field racing a store is undefined. On RV64 `Relaxed` is `ld`/`sd`: no fence, no AMO. Never `fetch_add`. Mutators hoist `head`/`count` because the compiler will not.
 /// Intrusive lists through [`RQ_LINKS`]. A walk stops at `count`, at `MAX_TASKS`, and at an out-of-range link, so a raced audit read cannot loop.
@@ -425,35 +451,34 @@ const EMPTY_CPU: PerCpuSched = PerCpuSched {
 /// Both `context_switch` sites call this immediately before the switch, and only for this hart, so `Relaxed` matches the read in `current_syscall_verdict`. `prev_gone`: the task left has exited, so write nothing of it.
 ///
 /// # Safety
-/// Caller may touch `PER_CPU[cpu]`, and `cpu` is a real hart index.
+/// The caller dispatches on the attached hart `cpu` with interrupts masked.
 #[inline]
 unsafe fn set_current_task(cpu: usize, next_idx: usize, prev_gone: bool) {
-    unsafe {
-        let filter = if next_idx < MAX_TASKS {
-            if azos_limits::PERSONALITY_LINUX {
-                // Filter address, or 0 when traps are foreign. One load instead of the address arithmetic.
-                FILTER_WORD[next_idx].load(Ordering::Relaxed)
-            } else {
-                core::ptr::addr_of!(TASKS[next_idx].syscall_filter) as usize
-            }
+    let filter = if next_idx < MAX_TASKS {
+        if azos_limits::PERSONALITY_LINUX {
+            // Filter address, or 0 when traps are foreign. One load instead of the address arithmetic.
+            FILTER_WORD[next_idx].load(Ordering::Relaxed)
         } else {
-            0
-        };
-        let prev = PER_CPU[cpu].current_idx.load(Ordering::Relaxed);
-        // Every task's thread pointer follows it (aarch64 TPIDR_EL0, x86_64 FS base; riscv64 `tp` lives in the trap frame).
-        crate::fp::switch_thread_pointer(cpu, prev, next_idx);
-        // Incoming thread's open I/O ports. Nothing on an ISA with no port space.
-        crate::ioport::switch(cpu, next_idx);
-        // riscv64: save a Linux task's live F/D state as it leaves, and load the arriver's if it has used the file.
-        if crate::fp::SWITCH_STATE && next_idx < MAX_TASKS {
-            crate::fp::switch(cpu, !prev_gone, next_idx, TASKS[next_idx].tid());
+            core::ptr::addr_of!(TASKS[next_idx].syscall_filter) as usize
         }
-        classes::on_switch(cpu, prev, next_idx);
-        // EEVDF charges the task that stops and stamps the one that starts. Every dispatch path comes through here.
-        fairq::on_switch(prev, next_idx);
-        PER_CPU[cpu].current_idx.store(next_idx, Ordering::Relaxed);
-        PER_CPU[cpu].current_filter.store(filter, Ordering::Relaxed);
+    } else {
+        0
+    };
+    let prev = PER_CPU[cpu].current_idx.load(Ordering::Relaxed);
+    // Every task's thread pointer follows it (aarch64 TPIDR_EL0, x86_64 FS base; riscv64 `tp` lives in the trap frame).
+    crate::fp::switch_thread_pointer(cpu, prev, next_idx);
+    // Incoming thread's open I/O ports. Nothing on an ISA with no port space.
+    crate::ioport::switch(cpu, next_idx);
+    // riscv64: save a Linux task's live F/D state as it leaves, and load the arriver's if it has used the file.
+    if crate::fp::SWITCH_STATE && next_idx < MAX_TASKS {
+        crate::fp::switch(cpu, !prev_gone, next_idx, TASKS[next_idx].tid());
     }
+    classes::on_switch(cpu, prev, next_idx);
+    // SAFETY: dispatch owns this hart with interrupts masked.
+    unsafe { fairq::on_switch(cpu, prev, next_idx) };
+    psi_switched(cpu, next_idx);
+    PER_CPU[cpu].current_idx.store(next_idx, Ordering::Relaxed);
+    PER_CPU[cpu].current_filter.store(filter, Ordering::Relaxed);
 }
 
 /// Run `read` with this hart's id and interrupts masked.
@@ -523,33 +548,42 @@ pub(crate) fn set_current_trap_reflection(reflected: bool) {
     let irqs = azos_arch::ARCH.disable_all();
     if let Some(idx) = current_slot() {
         let cpu = current_cpu_id();
-        // SAFETY: the current task's own slot, read for its address.
         let word = if reflected {
             0
         } else {
             core::ptr::addr_of!(TASKS[idx].syscall_filter) as usize
         };
         FILTER_WORD[idx].store(word, Ordering::Relaxed);
-        // SAFETY: this CPU's own entry, interrupts off.
-        unsafe { PER_CPU[cpu].current_filter.store(word, Ordering::Relaxed) };
+        PER_CPU[cpu].current_filter.store(word, Ordering::Relaxed);
     }
     azos_arch::ARCH.restore(irqs);
 }
 
-static mut PER_CPU: [PerCpuSched; MAX_CPUS] = [const { EMPTY_CPU }; MAX_CPUS];
+static PER_CPU: [PerCpuSched; MAX_CPUS] = [const { EMPTY_CPU }; MAX_CPUS];
 
-/// Split from `PerCpuSched`. Beside `current_idx` the struct was 17,168 B on qemu and `&raw PER_CPU[cpu]` was a `mul` (`tools/bench/vsbench_compare.sh VSBENCH_ICOUNT=1`). At 16 B the index is a shift.
-/// `NUM_PRIORITIES` list heads per CPU. Links live in [`RQ_LINKS`]. Boot-allocated for the possible CPUs. All-zero is the empty list. Wakeups enqueue on another CPU's queue.
-pub(crate) static PER_CPU_QUEUES: azos_percpu::PerCpuRemote<[PrioQueue; NUM_PRIORITIES]> =
-    // SAFETY: a `ReadyList` is atomics only; all-zero is the empty list.
+/// Boot-allocated scheduler state for each possible CPU. Remote enqueues write
+/// the queues; the wake counters occupy their own cache line and have one writer.
+#[repr(C)]
+pub(crate) struct PerCpuQueues {
+    queues: [PrioQueue; NUM_PRIORITIES],
+    wakes: WakeCounters,
+}
+
+pub(crate) static PER_CPU_QUEUES: azos_percpu::PerCpuRemote<PerCpuQueues> =
+    // SAFETY: all fields are atomics, and zero means empty queues and counters.
     unsafe { azos_percpu::PerCpuRemote::zeroed() };
 
 /// `cpu` must be below [`ncpu`]. Past it the area is `azos_percpu::POISON` and the access faults.
 #[inline(always)]
-pub(crate) fn cpu_queues(cpu: usize) -> &'static [PrioQueue; NUM_PRIORITIES] {
+fn cpu_queue_state(cpu: usize) -> &'static PerCpuQueues {
     // SAFETY: attached at boot, before any task exists, for every CPU below
-    // `ncpu()`, and never freed; a `PrioQueue` is atomics, shared by `&`.
+    // `ncpu()`, and never freed; fields use atomics, shared by `&`.
     unsafe { &*PER_CPU_QUEUES.ptr(cpu) }
+}
+
+#[inline(always)]
+pub(crate) fn cpu_queues(cpu: usize) -> &'static [PrioQueue; NUM_PRIORITIES] {
+    &cpu_queue_state(cpu).queues
 }
 
 /// Separate from `PerCpuSched` so that struct stays small. Length is `MAX_CPUS`, same as `PER_CPU`: a literal 4 compiled, then indexed out of bounds when `MAX_CPUS` grew.
@@ -572,6 +606,7 @@ impl PoolGuard {
     fn acquire() -> Self {
         let prev_sstatus = azos_arch::ARCH.disable_all();
 
+        POOL_ORDER.acquire(&POOL_LOCK);
         while POOL_LOCK
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
@@ -584,61 +619,9 @@ impl PoolGuard {
 
 impl Drop for PoolGuard {
     fn drop(&mut self) {
+        POOL_ORDER.release(&POOL_LOCK);
         POOL_LOCK.store(false, Ordering::Release);
         azos_arch::ARCH.restore(self.prev_sstatus);
-    }
-}
-
-/// Disables interrupts before the spin. Releases the lock, then restores interrupts, so a pending IRQ sees the lock free.
-/// The only way to take `CPU_LOCKS`. A plain spin on the same lock deadlocks: the IRQ would spin for the holder it preempted. `do_schedule` runs from task context and from the timer ISR.
-struct CpuLockGuard {
-    cpu: usize,
-    prev_sstatus: azos_arch::InterruptState,
-}
-
-impl CpuLockGuard {
-    fn acquire(cpu: usize) -> Self {
-        let prev_sstatus = azos_arch::ARCH.disable_all();
-
-        cpu_lock_spin(cpu);
-        CpuLockGuard { cpu, prev_sstatus }
-    }
-}
-
-impl Drop for CpuLockGuard {
-    fn drop(&mut self) {
-        CPU_LOCKS[self.cpu].store(0, Ordering::Release);
-        azos_arch::ARCH.restore(self.prev_sstatus);
-    }
-}
-
-/// Test-and-set, then spin on a plain load, so waiters send no AMO traffic.
-#[inline(always)]
-fn cpu_lock_spin(cpu: usize) {
-    while CPU_LOCKS[cpu].swap(1, Ordering::Acquire) != 0 {
-        while CPU_LOCKS[cpu].load(Ordering::Relaxed) != 0 {
-            core::hint::spin_loop();
-        }
-    }
-}
-
-/// `CPU_LOCKS[cpu]` when interrupts are already masked. Skips the save and restore [`CpuLockGuard`] does, twice per switch.
-struct CpuLockIrqsOff {
-    cpu: usize,
-}
-
-impl CpuLockIrqsOff {
-    #[inline(always)]
-    fn acquire(cpu: usize) -> Self {
-        cpu_lock_spin(cpu);
-        CpuLockIrqsOff { cpu }
-    }
-}
-
-impl Drop for CpuLockIrqsOff {
-    #[inline(always)]
-    fn drop(&mut self) {
-        CPU_LOCKS[self.cpu].store(0, Ordering::Release);
     }
 }
 
@@ -647,14 +630,14 @@ fn prio_bucket(priority: u32) -> usize {
     (priority as usize).min(NUM_PRIORITIES - 1)
 }
 
-/// Caller holds `CPU_LOCKS[cpu]`. `false`: this call added nothing. Only `Full` can drop work.
+/// Enqueue an allocated task under `CPU_LOCKS[cpu]`. Returns whether it was appended.
 unsafe fn cpu_enqueue(cpu: usize, idx: usize) -> bool {
     cpu_enqueue_as(cpu, idx, false)
 }
 
-/// `requeue`: `idx` was just running, or a pick put back, and keeps its fair-order place.
+/// Caller holds the queue lock and `idx` names an allocated task. Requeue preserves its fair-order place.
 unsafe fn cpu_enqueue_as(cpu: usize, idx: usize, requeue: bool) -> bool {
-    let task = task_mut(idx);
+    let task = task_ref(idx);
     let prio = prio_bucket(task.priority.load(Ordering::Relaxed));
     // `CPU_LOCKS[cpu]` covers one CPU. Two wakers can pick different CPUs (`state` flips without `POOL_LOCK`, `wake_target_cpu` is approximate). A load-then-store lets both append. The swap is the arbitration.
     let already = task.queued.swap(true, Ordering::AcqRel);
@@ -677,7 +660,7 @@ unsafe fn cpu_enqueue_as(cpu: usize, idx: usize, requeue: bool) -> bool {
             // `&`, not `&mut`: `ring_claim_audit` shares these bytes from another hart's timer ISR.
             // `count` was loaded under this lock. Plain stores, no AMO.
             #[cfg(feature = "ktest")]
-            ktest_enqueue_window(idx);
+            ktest_enqueue_window(idx, task);
             if (fairq::is_fair(prio as u32) || cfg!(feature = "eevdf-place-reread-canary"))
                 && !fairq::place(cpu, idx, requeue, prio)
             {
@@ -687,6 +670,7 @@ unsafe fn cpu_enqueue_as(cpu: usize, idx: usize, requeue: bool) -> bool {
             q.push_back(&RQ_LINKS, idx, count);
             let bm = &PER_CPU[cpu].ready_bitmap;
             bm.store(bm.load(Ordering::Relaxed) | (1 << prio), Ordering::Relaxed);
+            psi_ready(idx);
             true
         }
     }
@@ -750,27 +734,28 @@ unsafe fn cpu_dequeue_as<const WITH_RUNNING: bool>(cpu: usize) -> Option<usize> 
     };
     let count = count - 1;
     if count == 0 {
-        // The lock is held, so this is the value just loaded. A reload is no safer against `boost_ready_task` / `restore_ready_task`: `&=` is not an atomic RMW. Those two need the lock.
+        // The lock is held, so this is the value just loaded. A reload is no safer against a priority write: `&=` is not an atomic RMW. A priority write needs the lock.
         bm.store(bitmap & !(1 << prio), Ordering::Relaxed);
     }
     // The only pop, so the only place `queued` is released. Left set, the task can never be enqueued again.
     if idx < MAX_TASKS {
-        task_mut(idx).queued.store(false, Ordering::Release);
+        psi_unready(idx);
+        task_ref(idx).queued.store(false, Ordering::Release);
     }
     Some(idx)
 }
 
-/// SMT siblings plus itself, or 0 when core scheduling is off or `cpu` has no sibling.
+/// SMT siblings plus itself, or none when core scheduling is off or `cpu` has no sibling.
 #[inline(always)]
 fn core_smt(cpu: usize) -> topo::Mask {
     if !azos_limits::SCHED_CORE {
-        return 0;
+        return topo::Mask::EMPTY;
     }
     let m = topo::mask(Level::Smt, cpu);
-    if m.count_ones() > 1 { m } else { 0 }
+    if m.weight() > 1 { m } else { topo::Mask::EMPTY }
 }
 
-/// Domain of `idx`, strong for the band and for a reservation. Idle claims nothing.
+/// Idle claims nothing. Reservation lookup requires the attached RT area of `cpu`.
 unsafe fn core_claim_of(cpu: usize, idx: usize) -> Claim {
     let t = task_ref(idx);
     let prio = t.priority.load(Ordering::Relaxed);
@@ -793,13 +778,13 @@ const CORE_PATIENCE: u64 =
 /// On a core-scheduled hart, only when `cur` and `ti` hold the same claim. The hand-off skips the pick that admits a claim.
 #[inline(always)]
 unsafe fn core_direct_ok(cpu: usize, cur: usize, ti: usize) -> bool {
-    core_smt(cpu) == 0 || core_claim_of(cpu, cur) == core_claim_of(cpu, ti)
+    core_smt(cpu).is_empty() || core_claim_of(cpu, cur) == core_claim_of(cpu, ti)
 }
 
 /// `start` records the first task's claim. Nothing can be refused yet, so it is not asked.
 unsafe fn core_started(cpu: usize, idx: usize) {
     let smt = core_smt(cpu);
-    if smt != 0 {
+    if !smt.is_empty() {
         topo::CORE.force(smt, cpu, core_claim_of(cpu, idx));
     }
 }
@@ -820,7 +805,8 @@ unsafe fn cpu_take_idle(cpu: usize) -> Option<usize> {
     }
     let idx = idx?;
     if idx < MAX_TASKS {
-        task_mut(idx).queued.store(false, Ordering::Release);
+        psi_unready(idx);
+        task_ref(idx).queued.store(false, Ordering::Release);
     }
     Some(idx)
 }
@@ -844,13 +830,19 @@ unsafe fn cpu_requeue_self(cpu: usize, idx: usize) -> bool {
     cpu_enqueue_as(cpu, idx, true)
 }
 
-/// Takes `CPU_LOCKS[cpu]` for the enqueue only.
-unsafe fn cpu_enqueue_locked(cpu: usize, idx: usize) -> bool {
-    let appended = {
+/// Takes `CPU_LOCKS[cpu]` for the enqueue only. `WAKE` accounts a successful
+/// wake under the same IRQ mask, so migration cannot change its source CPU.
+unsafe fn cpu_enqueue_locked<const WAKE: bool>(cpu: usize, idx: usize) -> bool {
+    let (appended, ring) = {
         let _g = CpuLockGuard::acquire(cpu);
-        cpu_enqueue(cpu, idx)
+        let appended = cpu_enqueue(cpu, idx);
+        if WAKE && appended {
+            let from = current_cpu_id();
+            wake_counts_on(from).direct(from, cpu);
+        }
+        (appended, appended && doorbell_due(cpu, idx))
     };
-    ring_doorbell(cpu, idx, appended);
+    ring_doorbell(cpu, idx, ring);
     restart_local_tick(cpu, appended);
     appended
 }
@@ -866,20 +858,22 @@ fn restart_local_tick(cpu: usize, appended: bool) {
 // The stop is decided in the tick, not in `do_schedule`: an RT task with nothing better returns from `schedule()` without reaching it. Sleepers and RT instants compare against the stop deadline (`timebase::arm_if_earlier`), never rounded to it.
 
 /// `isolcpus` under NOHZ_FULL.
-static NOHZ_CPUS: AtomicU64 = AtomicU64::new(0);
+static NOHZ_CPUS: azos_percpu::AtomicCpuMask = azos_percpu::AtomicCpuMask::new();
 
 /// Task the last tick saw alone, and for how many ticks (`nohz::pack`). Written only by that CPU's tick.
 static NOHZ_SEEN: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
 /// RCU first: user mode must count as quiescent before any tick may stop.
-pub(crate) fn nohz_publish(mask: u64) {
-    azos_sync::qsbr::set_isolated_cpus(mask);
+pub(crate) fn nohz_publish(mask: &topo::Mask) {
+    // RCU names 64 CPUs, as the topology's `isolcpus` this comes from does.
+    azos_sync::qsbr::set_isolated_cpus(mask.low_word());
+    azos_irq::managed::isolate(mask);
     if !azos_limits::NOHZ_FULL {
         return;
     }
-    azos_sync::qsbr::set_tickless_cpus(mask);
-    NOHZ_CPUS.store(mask, Ordering::Release);
-    if mask != 0 {
+    azos_sync::qsbr::set_tickless_cpus(mask.low_word());
+    NOHZ_CPUS.store(mask);
+    if !mask.is_empty() {
         azos_time::set_tick_stop_hook(nohz_tick_hook);
     }
 }
@@ -888,14 +882,11 @@ pub(crate) fn nohz_publish(mask: u64) {
 fn nohz_tick_hook() -> bool {
     use azos_time::nohz;
     let cpu = current_cpu_id();
-    if !nohz::in_mask(NOHZ_CPUS.load(Ordering::Acquire), cpu) {
+    if !NOHZ_CPUS.test(cpu) {
         return false;
     }
     let Some(seen) = NOHZ_SEEN.get(cpu) else { return false };
-    // SAFETY: the tables are static; a tick reads the interrupted task as
-    // `current_task_vdso_facts` does, and a stale answer only delays or
-    // hastens a stop that the next tick revises.
-    let (tid, lone) = unsafe {
+    let (tid, lone) = {
         let idx = PER_CPU[cpu].current_idx.load(Ordering::Relaxed);
         if idx >= MAX_TASKS {
             (0, false)
@@ -937,6 +928,38 @@ pub fn canary_wake_no_ipi() {
     CANARY_WAKE_NO_IPI.store(true, Ordering::Relaxed);
 }
 
+/// `idx` was just queued on `cpu`: ring it? Caller holds `CPU_LOCKS[cpu]`. Counts a doorbell another CPU does not need.
+#[inline]
+unsafe fn doorbell_due(cpu: usize, idx: usize) -> bool {
+    let from = current_cpu_id();
+    if cpu == from || fairq::must_ring(cpu, idx) {
+        return true;
+    }
+    wake_counts_on(from).add(Counter::IpisSkipped, 1);
+    false
+}
+
+/// An idle CPU with tasks held back by a Domain's ceiling wakes when the budget returns.
+#[inline]
+fn rearm_refill(cpu: usize) {
+    let at = fairq::budget_instant(cpu, usize::MAX);
+    if at != u64::MAX {
+        azos_time::arm_if_earlier(at);
+    }
+}
+
+/// No deferred wake waits for `cpu` to queue it.
+#[inline(always)]
+fn no_wake_pending(cpu: usize) -> bool {
+    crate::wake_list::is_empty(&REMOTE_WAKE_HEAD[cpu])
+}
+
+/// May the tick of `cpu` be stopped?
+#[inline(always)]
+fn tickless(cpu: usize) -> bool {
+    azos_limits::NOHZ_FULL && NOHZ_CPUS.test(cpu)
+}
+
 /// Doorbell shared with the deferred remote wake.
 #[inline(always)]
 unsafe fn ring_doorbell(cpu: usize, idx: usize, appended: bool) {
@@ -949,6 +972,11 @@ unsafe fn ring_doorbell(cpu: usize, idx: usize, appended: bool) {
         if azos_limits::CPU_HOTPLUG && crate::smp::cpu_is_stopped(cpu) && stopped_cpu_wake(cpu) {
             return;
         }
+        // An idle CPU that watches its word wakes at a store.
+        if idle::woken_by_word(cpu) {
+            on_this_hart(|from| wake_counts_on(from).add(Counter::IpisSkipped, 1));
+            return;
+        }
         #[cfg(target_arch = "riscv64")]
         let rc = azos_arch::firmware::send_ipi(cpu);
         // aarch64: GICv3 SGI (`ICC_SGI1R_EL1`) has no completion status. `0` means the write was issued.
@@ -959,6 +987,7 @@ unsafe fn ring_doorbell(cpu: usize, idx: usize, appended: bool) {
             0
         };
         let _ = rc;
+        on_this_hart(|from| wake_counts_on(from).add(Counter::IpisSent, 1));
         #[cfg(feature = "ipc-census")]
         {
             wakelat::rang(idx);
@@ -969,53 +998,70 @@ unsafe fn ring_doorbell(cpu: usize, idx: usize, appended: bool) {
 
 // Another CPU's queue is tried once. If the lock is held, the slot goes on `wake_list` and the doorbell's interrupt arm queues it. Measured (riscv64 `-icount`, rt7): 0-2 times a boot, every `try_wake_task` stage under 3 us.
 
+#[path = "wake/counts.rs"]
+mod wake_counts;
+pub use wake_counts::WakeCounts;
+use wake_counts::{Counter, WakeCounters};
+
+#[inline(always)]
+fn wake_counts_on(cpu: usize) -> &'static WakeCounters {
+    &cpu_queue_state(cpu).wakes
+}
+
+/// Wake counters since boot, summed over all attached CPUs.
+pub fn wake_counts() -> WakeCounts {
+    wake_counts::sum((0..ncpu()).filter(|&cpu| PER_CPU_QUEUES.attached(cpu)).map(wake_counts_on))
+}
+
+#[cfg(feature = "ktest")]
+pub fn ktest_wake_counts_on(cpu: usize) -> WakeCounts {
+    wake_counts::sum(core::iter::once(wake_counts_on(cpu)))
+}
+
 /// `wake_list::NIL` when empty.
 static REMOTE_WAKE_HEAD: [AtomicU32; MAX_CPUS] =
     [const { AtomicU32::new(crate::wake_list::NIL) }; MAX_CPUS];
 /// Link while the slot waits on a deferred list.
 static REMOTE_WAKE_NEXT: [AtomicU32; MAX_TASKS] =
     [const { AtomicU32::new(crate::wake_list::NIL) }; MAX_TASKS];
-/// Deferred, drained, and dropped because the slot was no longer valid.
-static REMOTE_WAKE_DEFERRED: AtomicU32 = AtomicU32::new(0);
-static REMOTE_WAKE_DRAINED: AtomicU32 = AtomicU32::new(0);
-static REMOTE_WAKE_STALE: AtomicU32 = AtomicU32::new(0);
-
-/// (deferred, drained, stale) since boot.
+/// (deferred, drained, stale) since boot, modulo 2^32 for existing callers.
 pub fn remote_wake_counts() -> (u32, u32, u32) {
-    (
-        REMOTE_WAKE_DEFERRED.load(Ordering::Relaxed),
-        REMOTE_WAKE_DRAINED.load(Ordering::Relaxed),
-        REMOTE_WAKE_STALE.load(Ordering::Relaxed),
-    )
+    let counts = wake_counts();
+    (counts.remote_deferred as u32, counts.drained as u32, counts.stale as u32)
 }
 
 /// `Some(appended)` when the lock was free and the deferred list empty. `None`: the caller must defer. The list is tested and drained under the same lock, so a direct wake cannot pass a deferred one.
 /// Past the online prefix the path stays direct: nothing runs `do_schedule` to drain, and `rebalance_from_offline_cpus` only rescues what is already queued.
 #[inline(always)]
-unsafe fn remote_wake_try(cpu: usize, idx: usize) -> Option<bool> {
+unsafe fn remote_wake_try<const WAKE: bool>(cpu: usize, idx: usize) -> Option<bool> {
     if cpu >= NUM_ONLINE_CPUS.load(Ordering::Relaxed) {
-        return Some(cpu_enqueue_locked(cpu, idx));
+        return Some(cpu_enqueue_locked::<WAKE>(cpu, idx));
     }
     let prev = azos_arch::ARCH.disable_all();
-    if CPU_LOCKS[cpu].swap(1, Ordering::Acquire) != 0 {
+    if !cpu_lock_try(cpu) {
         azos_arch::ARCH.restore(prev);
         return None;
     }
     if !crate::wake_list::is_empty(&REMOTE_WAKE_HEAD[cpu]) {
-        CPU_LOCKS[cpu].store(0, Ordering::Release);
+        cpu_lock_free(cpu);
         azos_arch::ARCH.restore(prev);
         return None;
     }
     let appended = cpu_enqueue(cpu, idx);
-    CPU_LOCKS[cpu].store(0, Ordering::Release);
+    if WAKE && appended {
+        let from = current_cpu_id();
+        wake_counts_on(from).direct(from, cpu);
+    }
+    let ring = appended && doorbell_due(cpu, idx);
+    cpu_lock_free(cpu);
     azos_arch::ARCH.restore(prev);
-    ring_doorbell(cpu, idx, appended);
+    ring_doorbell(cpu, idx, ring);
     Some(appended)
 }
 
-/// Oldest first, from the doorbell's interrupt arm. Not at `do_schedule` entry: every switch would pay it. Every push rings the doorbell, which ends `wfi`. One relaxed load when empty.
+/// Oldest first, from the doorbell's interrupt arm, and from a CPU about to stop, whose doorbell will not be taken. Not at `do_schedule` entry: every switch would pay it. The push that finds the list empty rings the doorbell, which ends `wfi`. One relaxed load when empty.
 #[inline(always)]
-unsafe fn remote_wake_drain_on(cpu: usize) {
+pub(crate) unsafe fn remote_wake_drain_on(cpu: usize) {
     if azos_limits::SCHED_REMOTE_WAKE_DEFER
         && !crate::wake_list::is_empty(&REMOTE_WAKE_HEAD[cpu])
     {
@@ -1032,29 +1078,26 @@ pub fn drain_remote_wakes() {
     unsafe { remote_wake_drain_on(current_cpu_id()) }
 }
 
-/// From `cpu` itself, interrupts off. Its doorbell will not be taken before it stops.
-pub(crate) unsafe fn remote_wake_drain_here(cpu: usize) {
-    remote_wake_drain_on(cpu);
-}
-
 #[inline(never)]
 unsafe fn remote_wake_drain_slow(cpu: usize) {
     let valid = |i: usize| i < MAX_TASKS && TASK_VALID[i].load(Ordering::Relaxed);
     let _g = CpuLockGuard::acquire(cpu);
+    let counts = wake_counts_on(current_cpu_id());
     let n = crate::wake_list::drain(&REMOTE_WAKE_HEAD[cpu], &REMOTE_WAKE_NEXT, |i| {
+        off_wake_list(i);
         if !valid(i) {
-            REMOTE_WAKE_STALE.fetch_add(1, Ordering::Relaxed);
+            counts.add(Counter::Stale, 1);
         } else if !cpu_enqueue(cpu, i) {
             WAKE_ENQ_REFUSED.fetch_add(1, Ordering::Relaxed);
         }
     });
-    REMOTE_WAKE_DRAINED.fetch_add(n as u32, Ordering::Relaxed);
+    counts.add(Counter::Drained, n as u64);
 }
 
 /// `false`: the queue refused the enqueue. Callers count that as `WAKE_ENQ_REFUSED`.
 #[inline]
 unsafe fn wake_enqueue_locked(cpu: usize, idx: usize) -> bool {
-    let appended = enqueue_remote_aware(cpu, idx);
+    let appended = enqueue_remote_aware::<true>(cpu, idx);
 
     if azos_trace::sched_on() {
         azos_trace::raw::sched_wakeup(task_ref(idx).tid(), cpu as u32, current_task_tid());
@@ -1062,9 +1105,9 @@ unsafe fn wake_enqueue_locked(cpu: usize, idx: usize) -> bool {
     appended
 }
 
-/// `true` when queued, or deferred and therefore certain to be.
+/// `true` when queued, or deferred and therefore certain to be. A balance move (`WAKE` false) counts only when it is deferred: that count pairs with the drains.
 #[inline(always)]
-unsafe fn enqueue_remote_aware(cpu: usize, idx: usize) -> bool {
+unsafe fn enqueue_remote_aware<const WAKE: bool>(cpu: usize, idx: usize) -> bool {
     #[cfg(feature = "ktest")]
     if KTEST_PLACED_DEFER.load(Ordering::Relaxed) && KTEST_PLACED_TID.load(Ordering::Relaxed) == task_ref(idx).tid() {
         defer_remote_wake(cpu, idx);
@@ -1072,7 +1115,7 @@ unsafe fn enqueue_remote_aware(cpu: usize, idx: usize) -> bool {
     }
     // Another CPU's queue is never spun on. A held lock defers. This CPU stays direct.
     if azos_limits::SCHED_REMOTE_WAKE_DEFER && cpu != current_cpu_id() {
-        match remote_wake_try(cpu, idx) {
+        match remote_wake_try::<WAKE>(cpu, idx) {
             Some(appended) => appended,
             None => {
                 defer_remote_wake(cpu, idx);
@@ -1081,7 +1124,7 @@ unsafe fn enqueue_remote_aware(cpu: usize, idx: usize) -> bool {
             }
         }
     } else {
-        cpu_enqueue_locked(cpu, idx)
+        cpu_enqueue_locked::<WAKE>(cpu, idx)
     }
 }
 
@@ -1096,10 +1139,22 @@ static KTEST_PLACED_DEFER: core::sync::atomic::AtomicBool = core::sync::atomic::
 /// The fence pairs with `drain_stopped_cpu`: the drain sees the push, or the doorbell sees `cpu` stopped.
 #[cold]
 unsafe fn defer_remote_wake(cpu: usize, idx: usize) {
-    crate::wake_list::push(&REMOTE_WAKE_HEAD[cpu], &REMOTE_WAKE_NEXT, idx);
-    REMOTE_WAKE_DEFERRED.fetch_add(1, Ordering::Relaxed);
-    core::sync::atomic::fence(Ordering::SeqCst);
-    ring_doorbell(cpu, idx, true);
+    ON_WAKE_LIST[idx].store(true, Ordering::Relaxed);
+    // Masked from the push to the doorbell: a waker that finds the list non-empty relies on this one ringing, so it must not lose the CPU
+    // in between. The CAS retries only when another CPU's push succeeded.
+    on_this_hart(|from| {
+        wake_counts_on(from).deferred();
+        let first = crate::wake_list::push(&REMOTE_WAKE_HEAD[cpu], &REMOTE_WAKE_NEXT, idx);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        if !first {
+            wake_counts_on(from).add(Counter::IpisSkipped, 1);
+        } else if cpu == from {
+            // The waker moved here after it read its CPU. The drain is still the doorbell's.
+            kick_hart(cpu);
+        } else {
+            ring_doorbell(cpu, idx, true);
+        }
+    });
 }
 
 /// Move what a stopped `cpu` still held. Whether anything moved.
@@ -1146,100 +1201,73 @@ const _: () = assert!(
 static PREV_CLAIM_NO_ENTRY: [core::sync::atomic::AtomicU64; SLOT_WORDS] =
     [const { core::sync::atomic::AtomicU64::new(0) }; SLOT_WORDS];
 
-/// `(claim_no_entry, entry_no_claim, duplicate_entries, persistent)`, counts of slots. The census treats `Ready && !queued` as healthy, so a claim with no list entry is invisible there.
-/// Runs from the timer ISR without `CPU_LOCKS`: taking one deadlocks against a hart interrupted while holding it. One sample can disagree for a few instructions. `persistent` is two consecutive samples.
-/// The walk is `ReadyList::iter`, bounded by `count` and `MAX_TASKS`, every link range-checked. A raced value is never used in arithmetic. `panic = "abort"` inside the timer ISR resets the board.
-/// `Relaxed` makes each read legal and is `ld`/`sd` on RV64. It is not a snapshot. A seqlock would deadlock: the timer ISR can land on the writing hart between the two `fetch_add`s.
-/// `t.name` stays a plain `[u8; 32]` because the callers need a contiguous `&[u8]`. `t.tid` stays a plain `u32`: it is the sentinel payload (`tid` zeroed, fence, then publish), and a stale match let an owner-mismatch wipe hit the wrong capability table.
+/// Count claims without entries, entries without claims, duplicates, and claims missing twice.
+/// The timer ISR cannot take a queue lock. The bounded walk samples atomics and can miss a concurrent move.
 pub fn ring_claim_audit() -> (u32, u32, u32, u32) {
-    // On the stack: every hart's timer interrupt can run this at once. 8 B at 64 slots, 512 B at 4096. Kernel stacks are 32 KiB on RV64, 16 on embedded.
+    // Each concurrent timer interrupt needs its own sample.
     let mut present = slot_bitmap::SlotBitmap::<SLOT_WORDS>::new();
     let mut dup: u32 = 0;
-    unsafe {
-        for cpu in 0..ncpu() {
-            // The first tick can land before `setup_per_cpu_areas`. An unattached CPU holds POISON (`0xdeadc0de00000000`).
-            if !PER_CPU_QUEUES.attached(cpu) {
-                continue;
-            }
-            for prio in 0..NUM_PRIORITIES {
-                let q = &cpu_queues(cpu)[prio];
-                // No lock. Bounded by `count` and `MAX_TASKS`. A raced list ends early or shows a stale slot. The two-sample filter absorbs that.
-                for idx in q.iter(&RQ_LINKS) {
-                    if idx < MAX_TASKS && present.insert(idx) {
-                        dup += 1;
-                    }
+    for cpu in 0..ncpu() {
+        // The first tick can precede per-CPU setup.
+        if !PER_CPU_QUEUES.attached(cpu) {
+            continue;
+        }
+        for prio in 0..NUM_PRIORITIES {
+            let q = &cpu_queues(cpu)[prio];
+            for idx in q.iter(&RQ_LINKS) {
+                if idx < MAX_TASKS && present.insert(idx) {
+                    dup += 1;
                 }
             }
         }
-
-        // One word of 64 slots at a time. A clean tick restarts that slot's two-sample count. Concurrent audits can tear a multi-word sample. The filter absorbs that. At 64 slots there is one word.
-        let counts = slot_bitmap::claim_pass(
-            &present,
-            MAX_TASKS,
-            |i| {
-                if i < MAX_TASKS && TASK_VALID[i].load(Ordering::Relaxed) {
-                    Some(TASKS[i].queued.load(Ordering::Acquire))
-                } else {
-                    None
-                }
-            },
-            |w, mask| match PREV_CLAIM_NO_ENTRY.get(w) {
-                Some(prev) => prev.swap(mask, Ordering::Relaxed),
-                None => 0,
-            },
-            crate::task::claim_audit_persistent,
-            |i| {
-                if i >= MAX_TASKS { return; }
-                let t = &TASKS[i];
-                let len = t.name.iter().position(|&b| b == 0)
-                    .unwrap_or(TASK_NAME_MAX_LEN);
-                let name = core::str::from_utf8(&t.name[..len]).unwrap_or("<?>");
-                azos_records::kprintln!(
-                    "[SCHED] CLAIM-NO-ENTRY tid={} name={} state={:?} prio={} \
-                     — claims a queue slot that no ring holds, twice running",
-                    t.tid(), name, t.state(), t.priority.load(Ordering::Relaxed),
-                );
-            },
-        );
-
-        (counts.claim_no_entry, counts.entry_no_claim, dup, counts.persistent)
     }
+
+    let counts = slot_bitmap::claim_pass(
+        &present,
+        MAX_TASKS,
+        |i| TASKS.get(i, Ordering::Relaxed).map(|t| t.queued.load(Ordering::Acquire)),
+        |w, mask| match PREV_CLAIM_NO_ENTRY.get(w) {
+            Some(prev) => prev.swap(mask, Ordering::Relaxed),
+            None => 0,
+        },
+        crate::task::claim_audit_persistent,
+        |i| {
+            if i >= MAX_TASKS { return; }
+            let t = &TASKS[i];
+            let len = t.name.iter().position(|&b| b == 0)
+                .unwrap_or(TASK_NAME_MAX_LEN);
+            let name = core::str::from_utf8(&t.name[..len]).unwrap_or("<?>");
+            azos_records::kprintln!(
+                "[SCHED] CLAIM-NO-ENTRY tid={} name={} state={:?} prio={} \
+                 — claims a queue slot that no ring holds, twice running",
+                t.tid(), name, t.state(), t.priority.load(Ordering::Relaxed),
+            );
+        },
+    );
+
+    (counts.claim_no_entry, counts.entry_no_claim, dup, counts.persistent)
 }
 
-/// Caller holds `POOL_LOCK`. `tid` is cleared to 0 (a value `NEXT_TID` never issues) before `TASK_VALID` publishes the slot. RVWMO reorders plain stores, so the Release fence is what orders that clear. A stale TID match wiped the new task's capability table.
-unsafe fn alloc_slot() -> Option<usize> {
-    for i in 0..MAX_TASKS {
-        if !TASK_VALID[i].load(Ordering::Relaxed) {
-            if TASKS.ensure(i).is_none() {
-                return None;
-            }
-            task_mut(i).set_tid(0);
-            // Previous occupant's "exiting" bit. Same Release fence as the tid clear, before `TASK_VALID` publishes the slot.
-            TASK_EXITING[i].store(false, Ordering::Relaxed);
-            DOMAIN_DEPART[i].store(DEPART_NONE, Ordering::Relaxed);
-            SUBREAPER[i].store(false, Ordering::Relaxed);
-            EXIT_REPARENTS[i].store(false, Ordering::Relaxed);
-            // A forced stop the previous occupant left counted is settled.
-            stop_policy::forced_clear(&FORCED_ACCT[i], &FORCED_PENDING);
-            core::sync::atomic::fence(Ordering::Release);
-            TASK_VALID[i].store(true, Ordering::Relaxed);
-            return Some(i);
-        }
+/// Gate-only census from the shared timer wake path on every ISA.
+#[cfg(feature = "ring-claim-audit-probe")]
+pub(crate) fn ring_claim_audit_probe() {
+    static CHECKED: AtomicBool = AtomicBool::new(false);
+    if !CHECKED.swap(true, Ordering::Relaxed) {
+        slot_bitmap::check_full_bitmap();
     }
-    None
+    let _ = ring_claim_audit();
+    azos_records::kprintln!("[RING-CLAIM-AUDIT] pass cpus={}", NUM_ONLINE_CPUS.load(Ordering::Relaxed));
 }
 
 /// # Safety
 /// `idx < MAX_TASKS`, and the caller owns every non-atomic field it writes: it runs as the slot's task, or holds `POOL_LOCK` or the slot's CPU lock. Atomic-only users take [`task_ref`].
 unsafe fn task_mut(idx: usize) -> &'static mut Task {
+    // SAFETY: the retained slot is allocated and the caller provides exclusive access.
     unsafe { &mut *TASKS.get_mut(idx) }
 }
 
-/// Scores who lives on a hart, not who is runnable this instant. `rt-motor` and `flight-ctrl` are periodic, so a queue sample calls their hart idle and then strands the child behind them.
-/// Order is `(rt_blocking, blocking, total)`. `total` only breaks ties: fifty same-priority tasks still dispatch a newcomer, one higher-priority resident never does.
-/// Home is `cpu_affinity` when pinned, else `context.tp`. `exclude` is the task being placed (`usize::MAX` for none).
-/// From the timer ISR (`#[wcet(30_us)]` on `schedule`). At most `MAX_TASKS` slots, two cache lines each (`context.tp` at 120, `state`/`priority`/`cpu_affinity` at 132..145). A stale sample misplaces once.
-/// `NUM_ONLINE_CPUS` is Acquire against the SeqCst stores around `wake_harts`, so a hart that never started is not scored as idle. Kept when `sched-o1-placement` is on so `ipc-census` can cross-check the histogram.
+/// Rank harts by resident RT blockers, all blockers, then total residents. Sleeping tasks can contend again.
+/// Sample affinity or the last CPU and omit the slot being placed. A stale sample affects this placement only.
 #[cfg_attr(
     all(feature = "sched-o1-placement", not(feature = "ipc-census")),
     allow(dead_code, reason = "read only by the ipc-census cross-check")
@@ -1248,10 +1276,10 @@ unsafe fn find_best_cpu_scan(prio: u32, exclude: usize, num_online: usize) -> [C
     let bucket = prio_bucket(prio);
     let mut loads = [CpuLoad { rt_blocking: 0, blocking: 0, total: 0 }; MAX_CPUS];
     for i in 0..MAX_TASKS {
-        if i == exclude || !TASK_VALID[i].load(Ordering::Relaxed) {
+        if i == exclude {
             continue;
         }
-        let t = &TASKS[i];
+        let Some(t) = TASKS.get(i, Ordering::Relaxed) else { continue };
         // A zombie will not contend again.
         if t.state() == TaskState::Zombie {
             continue;
@@ -1342,20 +1370,12 @@ unsafe fn find_best_cpu(prio: u32, exclude: usize) -> usize {
     pick_for(&loads[..num_online])
 }
 
-/// `ipc-census` cross-check of the histogram against `find_best_cpu_scan`,
-/// run on every placement query: how many queries were checked, how many
-/// disagreed on any online CPU's score, and how many of those changed the
-/// CPU picked. A wiring bug drifts the histogram permanently, so it shows
-/// as a mismatch on nearly every query after the first; a query racing a
-/// transition on another hart shows as a rare one.
+/// Compare histogram scores and placement decisions against the slot scan.
 #[cfg(all(feature = "sched-o1-placement", feature = "ipc-census"))]
 #[path = "../hist_check.rs"]
 pub mod hist_check;
 
-/// U02-3 task 3a: `find_best_cpu` via the O(`NUM_PRIORITIES`) histogram
-/// instead of the O(`MAX_TASKS`) scan above. `exclude`'s recorded key is
-/// subtracted (`load_excluding`) — the histogram equivalent of the scan's
-/// `if i == exclude { continue }`.
+/// Subtract the excluded task from its recorded bucket.
 #[cfg(feature = "sched-o1-placement")]
 unsafe fn find_best_cpu(prio: u32, exclude: usize) -> usize {
     let num_online = NUM_ONLINE_CPUS.load(Ordering::Acquire).min(MAX_CPUS);
@@ -1470,6 +1490,9 @@ unsafe fn do_schedule(why: SwitchReason) {
         let ci = PER_CPU[cpu].current_idx.load(Ordering::Relaxed);
         if ci < MAX_TASKS { SCHED_BY_TASK[ci].fetch_add(1, Ordering::Relaxed); }
     }
+    // Before any queue-lock section of this pass: from here a wake from another CPU rings.
+    fairq::lower_cover(cpu);
+    idle::leave_idle(cpu);
     // Charge a running fair task to now. A yield moves its deadline a slice on.
     fairq::begin(cpu, matches!(why, SwitchReason::Voluntary));
     // A CPU left with idle takes work from another before it picks.
@@ -1487,14 +1510,19 @@ unsafe fn do_schedule(why: SwitchReason) {
     }
     // A sibling that reserved the core for another Domain displaces this hart onto its idle task.
     let smt = core_smt(cpu);
-    let core_idle = if smt != 0 && topo::CORE.must_yield(smt, cpu, core_now()) {
+    let core_idle = if !smt.is_empty() && topo::CORE.must_yield(smt, cpu, core_now()) {
         cpu_take_idle(cpu)
     } else {
         None
     };
     // The running task competes unless a misfit sends it away. `Keep` is what an empty queue returns. RT state is charged once, before the walk.
     let active = rt::active(cpu);
-    let prev_competes = misfit_to.is_none();
+    let mut prev_competes = misfit_to.is_none();
+    // Its Domain is past its CPU ceiling: it leaves even if only idle remains.
+    if core_idle.is_none() && fairq::out_of_budget(cpu) {
+        prev_competes = false;
+        rt_force = true;
+    }
     if active && core_idle.is_none() {
         rt::pick_begin(cpu, PER_CPU[cpu].current_idx.load(Ordering::Relaxed));
     }
@@ -1512,7 +1540,7 @@ unsafe fn do_schedule(why: SwitchReason) {
             // True for the timer tick. `block_current` returns to ring 3 with this task already `Blocked`.
             None => {
                 #[cfg(feature = "ipc-census")]
-                unsafe {
+                {
                     unswitched::bump(if current_is_blocked(cpu) {
                         &unswitched::QUEUE_EMPTY_BLOCKED
                     } else { &unswitched::QUEUE_EMPTY_OK });
@@ -1559,6 +1587,7 @@ unsafe fn do_schedule(why: SwitchReason) {
                 cpu as u32, nearest_timer_deadline(), true,
             );
             rt::rearm(cpu);
+            rearm_refill(cpu);
         }
 
         clear_saving_on_no_switch(cpu);
@@ -1566,7 +1595,7 @@ unsafe fn do_schedule(why: SwitchReason) {
     }
 
     // A candidate that does not fit the siblings' Domains goes back, and the next best is taken. The running task is not kept when RT forces it off, or when a sibling is displaced.
-    let (mut next_idx, mut next_t) = if smt != 0 {
+    let (mut next_idx, mut next_t) = if !smt.is_empty() {
         let old_runs = !rt_force
             && core_idle.is_none()
             && old_idx < MAX_TASKS
@@ -1599,10 +1628,8 @@ unsafe fn do_schedule(why: SwitchReason) {
                 SCHED_ENQ_REFUSED.fetch_add(1, Ordering::Relaxed);
             }
         }
-        let mut sib = pick.kick;
-        while sib != 0 {
-            kick_hart(sib.trailing_zeros() as usize);
-            sib &= sib - 1;
+        for sib in pick.kick.iter() {
+            kick_hart(sib);
         }
         match pick.run {
             Some(i) => (i, task_mut(i) as *mut Task),
@@ -1623,7 +1650,7 @@ unsafe fn do_schedule(why: SwitchReason) {
             && !wait_context_saved(next);
         if expired {
             // Restoring an unfinished save is the corruption this gate exists to prevent. The stuck task goes back Ready. The next candidate runs.
-            match redraw_past_stuck(cpu, old_idx, smt != 0, &mut rt_force, next_idx, prev_competes, active) {
+            match redraw_past_stuck(cpu, old_idx, !smt.is_empty(), &mut rt_force, next_idx, prev_competes, active) {
                 Some(j) => {
                     next_idx = j;
                     next_t = task_mut(j);
@@ -1703,7 +1730,7 @@ unsafe fn do_schedule(why: SwitchReason) {
                         Ordering::Relaxed,
                     );
                     // `Ready` is already published. A refusal strands the task on no queue.
-                    if !cpu_enqueue_locked(cpu, old_idx) {
+                    if !cpu_enqueue_locked::<false>(cpu, old_idx) {
                         SCHED_ENQ_REFUSED.fetch_add(1, Ordering::Relaxed);
                     } else {
                         // This hart already picked `next`. Idle then `wfi`s at `u64::MAX` and never looks at the queue. A doorbell pending across the switch makes that `wfi` return. vsbench spawn+wait: autorun `Ready` on hart 3, every hart in `wfi`.
@@ -1771,7 +1798,9 @@ unsafe fn do_schedule(why: SwitchReason) {
     }
 
     // After the tickless write, so that write cannot move the comparator past the next enforcement instant.
-    rt::on_switch_prio(cpu, next_idx);
+    let slice_end = fairq::slice_end(cpu, next_idx);
+    rt::on_switch_prio(cpu, next_idx, slice_end.min(fairq::budget_instant(cpu, next_idx)));
+    fairq::raise_cover(cpu, slice_end);
 
     // The outgoing task stops and `next` starts accruing
     // utilisation (a freed or first-run `old` has no signal to close).
@@ -1788,23 +1817,15 @@ unsafe fn do_schedule(why: SwitchReason) {
             ctx_probe::fail(ctx_probe::TAIL, cpu, old_idx, on, "tail_not_on_old_stack", ctx_probe::sp_now());
         }
     }
-    // The sched class's switch record (Kconfig
-    // `KTRACE_CLASS_SCHED`; no instruction when compiled out).
     if azos_trace::sched_on() {
         let (prev, prev_state) = if old_ptr.is_null() { (0, 0) } else { ((*old_ptr).tid(), (*old_ptr).state() as u32) };
         azos_trace::raw::sched_switch(prev, next.tid(), prev_state, why as u32);
     }
-    // Lockdep (Kconfig LOCKDEP): this CPU's held locks go with `old`
-    // and `next`'s come back. An exiting task (no saved context, or a
-    // zombie) must hold none. No instruction with lockdep off.
     if azos_sync::lockdep::ON {
         let keep = !old_ptr.is_null() && (*old_ptr).state() != TaskState::Zombie;
         azos_sync::lockdep::switch(if keep { Some(old_idx) } else { None }, next_idx);
     }
-    // QSBR (Kconfig RCU_QSBR): a context switch is a quiescent state.
-    // One store; nothing with the option off.
     azos_sync::qsbr::switch();
-    // re-tag `next`'s ASID if a rollover took it; set the flush word.
     crate::asid::prepare_switch(next as *mut Task);
     context_switch(old_ptr, next as *mut Task);
     // Returns here when the old task is rescheduled: `old_t` is this task.
@@ -1812,9 +1833,7 @@ unsafe fn do_schedule(why: SwitchReason) {
     crate::swcensus::after_switch();
 }
 
-/// A new thread-group member in slot `idx` runs on its creator's address
-/// space: the same root and translation word, nothing reset (the budget and
-/// the break stay the leader's, `proc_slot`).
+/// Install the creator's root on the new thread. Its leader owns the budget and break.
 pub(crate) fn set_task_thread_info(idx: usize, task_satp: u64, aspace: Option<azos_mm::aspace::SpaceRef>) {
     unsafe {
         if idx < MAX_TASKS && TASK_VALID[idx].load(Ordering::Relaxed) {
@@ -1837,9 +1856,7 @@ pub(crate) fn set_current_task_satp(task_satp: u64) {
     }
 }
 
-/// Update the task_satp, address space and user_brk of the current task (and
-/// start its mmap cursor over: a new address space has handed nothing out).
-/// Called by exec_user after a new user page table has been built.
+/// Install the current task's new root and break, and reset its mmap cursor.
 pub fn set_current_user_info(task_satp: u64, aspace: Option<azos_mm::aspace::SpaceRef>, brk: u64) {
     let idx = my_idx();
     unsafe {
@@ -1873,10 +1890,9 @@ pub fn set_current_sched_params(priority: u32, class_raw: u8) -> u32 {
             classes::on_row_class(idx, class_raw);
             task.base_priority.store(priority, Ordering::Relaxed);
             classes::on_base_priority(idx, priority);
-            if task.donation_count.load(Ordering::Relaxed) == 0 {
-                task.priority.store(priority, Ordering::Relaxed);
-                hist_reaccount(idx);
-            }
+            task.priority.store(priority.min(classes::pi_floor(idx)), Ordering::Relaxed);
+            hist_reaccount(idx);
+            band_reaccount(idx);
         }
     }
     azos_arch::ARCH.restore(sstatus);
@@ -1888,18 +1904,16 @@ pub fn set_current_sched_params(priority: u32, class_raw: u8) -> u32 {
 /// `(base priority, sched_class_raw)`. A fork child inherits both.
 pub fn current_sched_params() -> (u32, u8) {
     let idx = my_idx();
-    unsafe {
-        if idx >= MAX_TASKS {
-            return (crate::DEFAULT_PRIORITY, crate::task::DEFAULT_SCHED_CLASS_RAW);
-        }
-        let task = task_ref(idx);
-        (task.base_priority.load(Ordering::Relaxed), task.sched_class_raw)
+    if idx >= MAX_TASKS {
+        return (crate::DEFAULT_PRIORITY, crate::task::DEFAULT_SCHED_CLASS_RAW);
     }
+    let task = task_ref(idx);
+    (task.base_priority.load(Ordering::Relaxed), task.sched_class_raw)
 }
 
 /// Class discriminant of a live `tid`.
 pub fn task_class_raw(tid: u32) -> Option<u8> {
-    unsafe { idx_for_tid(tid).map(|i| task_ref(i).sched_class_raw) }
+    idx_for_tid(tid).map(|i| task_ref(i).sched_class_raw)
 }
 
 /// `mem = "locked"`, a real-time thread, or a task holding a deadline reservation or a declared real-time budget at any priority.
@@ -1921,9 +1935,7 @@ pub fn domain_pinning_task(key: crate::domain::Key) -> Option<u32> {
         return None;
     }
     (0..MAX_TASKS)
-        // SAFETY: reads of the slot table, as `idx_for_tid`'s scan makes them;
-        // a slot freed meanwhile answers a TID that names no task, or 0.
-        .filter(|&i| unsafe { TASK_VALID[i].load(Ordering::Acquire) } && task_domain(i) == key)
+        .filter(|&i| TASK_VALID[i].load(Ordering::Acquire) && task_domain(i) == key)
         .map(|i| TASKS[i].tid())
         .find(|&tid| tid != 0 && thread_pins_memory(tid))
 }
@@ -1941,7 +1953,7 @@ pub fn thread_is_realtime(tid: u32) -> bool {
 
 /// Address space of a live `tid`. It may end before the caller locks it.
 pub fn task_aspace(tid: u32) -> Option<azos_mm::aspace::SpaceRef> {
-    unsafe { idx_for_tid(tid).and_then(|i| task_ref(i).aspace.get()) }
+    idx_for_tid(tid).and_then(|i| task_ref(i).aspace.get())
 }
 
 /// `addr == 0` reads. Anything else stores. The value is returned either way.
@@ -1967,7 +1979,7 @@ fn update_group_word(addr: u64, pick: fn(&mut Task) -> &mut u64) -> u64 {
     }
 }
 
-/// Fork copies the parent's break and cursor. Spawn starts at cursor 0.
+/// Fork copies the parent's break and cursor. Spawn starts at the drawn mmap base, 0 when it did not move.
 pub fn set_task_user_info(idx: usize, task_satp: u64, aspace: Option<azos_mm::aspace::SpaceRef>, brk: u64, mmap_low: u64) {
     unsafe {
         if idx < MAX_TASKS && TASK_VALID[idx].load(Ordering::Relaxed) {
@@ -2069,16 +2081,14 @@ fn clear_syscall_clobbers(r: &mut crate::task::UserRegs) {
 /// By value, onto the kernel stack. The restore runs after `csrw satp`, and the kernel `.bss` is not something this path may assume is mapped. The stack is: `csrw sscratch, sp` already relies on that. 256 bytes, once per fork.
 pub fn take_current_task_fork_ctx() -> Option<(u64, u64, u64, crate::task::UserRegs)> {
     let idx = my_idx();
-    unsafe {
-        if idx == usize::MAX { return None; }
-        let task = task_mut(idx);
-        if !task.fork_ctx_ready.swap(false, Ordering::Acquire) {
-            return None;
-        }
-        // Fork and spawn share this register restore.
-        crate::pac::install_current();
-        Some((task.fork_entry, task.fork_user_sp, task.fork_satp, task.fork_regs))
+    if idx == usize::MAX { return None; }
+    let task = task_ref(idx);
+    if !task.fork_ctx_ready.swap(false, Ordering::Acquire) {
+        return None;
     }
+    // Fork and spawn share this register restore.
+    crate::pac::install_current();
+    Some((task.fork_entry, task.fork_user_sp, task.fork_satp, task.fork_regs))
 }
 
 /// Payload first, `Release` flag last. No pool lock: the writer is the current task, and the only reader is that same task later in this trap.
@@ -2101,55 +2111,49 @@ pub(crate) fn set_current_task_exec_slots(
         task.exec_seed    = seed_word;
         task.exec_old_space.set(old);
         if !task.exec_ctx_ready.swap(true, Ordering::Release) {
-            EXEC_HANDOFFS.fetch_add(1, Ordering::Relaxed);
+            crate::syscall_work::up(crate::syscall_work::EXEC);
         }
     }
 }
 
-/// One load on every syscall return instead of the per-task lookup (13 instructions). Written only when the per-task flag actually flips. A count left high only sends a syscall to the per-task test.
-pub(crate) static EXEC_HANDOFFS: AtomicU32 = AtomicU32::new(0);
-
 /// A plain load. The publisher is this task earlier in this trap, so `false` means nothing was published. A racing reuse leaves the slow path's swap answering `None`.
 #[inline(always)]
 pub(crate) fn current_task_exec_ctx_pending() -> bool {
-    if EXEC_HANDOFFS.load(Ordering::Relaxed) == 0 {
+    if !crate::syscall_work::EXEC.any(crate::syscall_work::word()) {
         return false;
     }
     let idx = my_idx();
-    unsafe {
-        if idx == usize::MAX { return false; }
-        (*core::ptr::addr_of!(TASKS[idx].exec_ctx_ready)).load(Ordering::Relaxed)
-    }
+    if idx == usize::MAX { return false; }
+    task_ref(idx).exec_ctx_ready.load(Ordering::Relaxed)
 }
 
 /// `(entry, user_sp, sstatus, satp, seed word, old space)`. `Acquire` pairs with the publish. The satp switch and the old-space destroy live in `process::take_current_task_exec_ctx`.
 pub(crate) fn take_current_task_exec_slots() -> Option<(u64, u64, u64, u64, u64, Option<azos_mm::aspace::SpaceRef>)> {
     let idx = my_idx();
-    unsafe {
-        if idx == usize::MAX { return None; }
-        let task = task_mut(idx);
-        if !task.exec_ctx_ready.swap(false, Ordering::Acquire) {
-            return None;
-        }
-        EXEC_HANDOFFS.fetch_sub(1, Ordering::Relaxed);
-
-        crate::pac::install_current();
-        Some((
-            task.exec_entry,
-            task.exec_user_sp,
-            task.exec_sstatus,
-            task.exec_satp,
-            task.exec_seed,
-            task.exec_old_space.take(),
-        ))
+    if idx == usize::MAX { return None; }
+    let task = task_ref(idx);
+    if !task.exec_ctx_ready.swap(false, Ordering::Acquire) {
+        return None;
     }
+    crate::syscall_work::down(crate::syscall_work::EXEC);
+
+    crate::pac::install_current();
+    Some((
+        task.exec_entry,
+        task.exec_user_sp,
+        task.exec_sstatus,
+        task.exec_satp,
+        task.exec_seed,
+        task.exec_old_space.take(),
+    ))
 }
 
-/// Serialises `donation_count` and `priority`. Held across the CPU lock, so the order is donation lock then `CPU_LOCKS`.
+/// Serialises a priority write and a slot reuse. Held across the CPU lock, so the order is slot lock then `CPU_LOCKS`.
 static DONATION_LOCKS: [AtomicBool; MAX_TASKS] = {
     const F: AtomicBool = AtomicBool::new(false);
     [F; MAX_TASKS]
 };
+static DONATION_ORDER: OrderClass = OrderClass::raw();
 
 /// Remove a specific task `idx` from its current ready bucket, if present.
 /// Returns `true` if it was found and removed.
@@ -2173,13 +2177,14 @@ unsafe fn cpu_remove_at(cpu: usize, idx: usize, prio: usize) -> bool {
         if !cfg!(feature = "eevdf-late-unlink-canary") {
             ktest_late_waker_window(cpu, idx);
         }
+        psi_unready(idx);
         // the task no longer occupies a queue slot, so release the
         // invariant — otherwise the re-enqueue at its new priority (the whole
         // point of this call) is refused as a duplicate and the task is lost.
         // Last, because the store hands the node to whichever hart claims the
         // task next, under another CPU's lock, and unlinking needs it as it is.
         if cfg!(feature = "eevdf-late-unlink-canary") {
-            task_mut(idx).queued.store(false, Ordering::Release);
+            task_ref(idx).queued.store(false, Ordering::Release);
             #[cfg(feature = "ktest")]
             ktest_late_waker_window(cpu, idx);
         }
@@ -2187,38 +2192,13 @@ unsafe fn cpu_remove_at(cpu: usize, idx: usize, prio: usize) -> bool {
             fairq::unlink(cpu, idx);
         }
         if !cfg!(feature = "eevdf-late-unlink-canary") {
-            task_mut(idx).queued.store(false, Ordering::Release);
+            task_ref(idx).queued.store(false, Ordering::Release);
         }
     }
     found
 }
 
-/// Remove `idx` from whichever CPU's ready queue holds it, under that CPU's
-/// lock. Returns the CPU it came off, or `None` if it was in no queue.
-///
-/// **Scan unit 4 finding: the priority-donation pair was the one live
-/// `CPU_LOCKS` bypass, and it had the wrong CPU as well as no lock.**
-/// `boost_ready_task` and `restore_ready_task` called the RAW `cpu_remove` /
-/// `cpu_enqueue` on `current_cpu_id()` — the *donor's* hart, not the boosted
-/// task's. Two defects for the price of one:
-///
-///  1. **Unlocked.** Those two mutate the ring buffer, its head/tail/count and
-///     the ready bitmap. Another hart inside `cpu_dequeue_locked` on the same
-///     queue is a torn run queue.
-///  2. **Wrong queue.** An unpinned task sits in whichever hart enqueued it. On
-///     any other hart, `cpu_remove(donor_cpu, idx)` simply misses — and then the
-///     code wrote `priority` anyway and skipped the re-enqueue. The task is left
-///     queued in ANOTHER CPU's bucket keyed by its OLD priority while its
-///     `priority` field says something else. `cpu_remove` derives the bucket
-///     from `priority`, so the next removal looks in the wrong bucket and
-///     misses too: the task is stuck in a queue nothing can take it out of.
-///     That is worse than the inversion the donation exists to prevent.
-///
-/// A search, because `cpu_affinity` says where a task *may* run, not where it
-/// *is*, and only the holder of a queue's lock may trust its answer. Four harts, one lock at a time,
-/// acquired and dropped before the next — no nesting, so no new ordering
-/// obligation. And the callers hold no other lock, which is what keeps this from
-/// becoming the first edge in a lock graph that has none.
+/// Find and unlink the task under its actual queue lock. Affinity alone cannot identify that queue.
 unsafe fn cpu_remove_anywhere(idx: usize) -> Option<usize> {
     for cpu in 0..ncpu() {
         let _g = CpuLockGuard::acquire(cpu);
@@ -2271,10 +2251,10 @@ unsafe fn ktest_late_waker_window(cpu: usize, idx: usize) {
 static KTEST_ENQUEUE_PRIO: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 
 #[cfg(feature = "ktest")]
-unsafe fn ktest_enqueue_window(idx: usize) {
+fn ktest_enqueue_window(idx: usize, task: &Task) {
     if KTEST_ENQUEUE_PRIO[0].load(Ordering::Relaxed) == idx + 1 {
         KTEST_ENQUEUE_PRIO[0].store(0, Ordering::Relaxed);
-        task_mut(idx).priority.store(KTEST_ENQUEUE_PRIO[1].load(Ordering::Relaxed) as u32, Ordering::Relaxed);
+        task.priority.store(KTEST_ENQUEUE_PRIO[1].load(Ordering::Relaxed) as u32, Ordering::Relaxed);
         hist_reaccount(idx);
     }
 }
@@ -2318,7 +2298,7 @@ pub fn ktest_restore_during_enqueue(tid: u32, band: u32) -> Result<(), &'static 
     let idx = idx_for_tid(tid).ok_or("no such task")?;
     let cpu = current_cpu_id();
     unsafe {
-        let task = task_mut(idx);
+        let task = task_ref(idx);
         let fair = task.priority.load(Ordering::Relaxed);
         task.priority.store(band, Ordering::Relaxed);
         hist_reaccount(idx);
@@ -2370,12 +2350,13 @@ pub fn ktest_take_stale(tid: u32) -> Result<(), &'static str> {
     wq_wake_by_tid(tid);
     unsafe {
         let _g = CpuLockGuard::acquire(cpu);
-        let task = task_mut(idx);
+        let task = task_ref(idx);
         let prio = prio_bucket(task.priority.load(Ordering::Relaxed));
         if cpu_queues(cpu)[prio].remove(&RQ_LINKS, idx) == Some(0) {
             let bm = &PER_CPU[cpu].ready_bitmap;
             bm.store(bm.load(Ordering::Relaxed) & !(1 << prio), Ordering::Relaxed);
         }
+        psi_unready(idx);
         task.queued.store(false, Ordering::Release);
         let before = fairq::tree_stats().recovered;
         let mut taken = 0;
@@ -2494,10 +2475,8 @@ pub fn stack_canary_check() -> (usize, usize) {
     if GUARD_PAGES_ACTIVE.load(Ordering::Acquire) {
         // `(total, total)`: a fault is the check, so the watchdog reads this as intact.
         let mut total = 0usize;
-        unsafe {
-            for i in 0..MAX_TASKS {
-                if TASK_VALID[i].load(Ordering::Relaxed) { total += 1; }
-            }
+        for i in 0..MAX_TASKS {
+            if TASK_VALID[i].load(Ordering::Relaxed) { total += 1; }
         }
         return (total, total);
     }
@@ -2512,18 +2491,38 @@ pub fn stack_canary_check() -> (usize, usize) {
 }
 
 mod wake;
+mod idle;
+pub use idle::{canary_idle_word_ignored, idle_enter};
+#[cfg(feature = "ktest")]
+pub use idle::ktest_idle_poll_us;
 mod ipc_fast;
 pub(crate) mod held;
 #[cfg(feature = "ktest")]
 pub use held::ktest_spawn_held;
 mod lifecycle;
+#[cfg(feature = "personality-linux")]
+mod exec;
 mod budget;
+#[cfg(feature = "driver-swap")]
+use crate::domain;
+#[cfg(feature = "driver-swap")]
+mod adopt;
+#[cfg(feature = "driver-swap")]
+pub use adopt::task_adopt_domain;
 mod donation;
+mod cpu_lock;
+use cpu_lock::{cpu_lock_free, cpu_lock_try, CpuLockGuard, CpuLockIrqsOff};
+#[cfg(feature = "ktest")]
+pub use cpu_lock::{ktest_raw_orders, ktest_shoot_under_pool_lock};
 #[cfg(feature = "ktest")]
 pub mod accessor_audit;
 pub use wake::*;
 pub use ipc_fast::*;
 pub use lifecycle::*;
+#[cfg(feature = "personality-linux")]
+pub use exec::{exec_enter, ExecError, ExecImage};
+#[cfg(feature = "personality-linux")]
+pub(crate) use exec::Handed;
 pub use budget::*;
 pub use donation::*;
 
@@ -2607,12 +2606,12 @@ pub mod timer_sleepers;
 // to user mode.
 #[path = "../freezer.rs"]
 pub mod freezer;
+pub mod irq_time;
 
 
-/// # Safety
-/// No mutable reference to the same slot is live.
+/// The slot's task, shared. Bounds-checked by the table; a slot nobody filled reads as the empty task. A mutable access goes through `task_mut`, whose caller owns the exclusion.
 #[inline(always)]
-unsafe fn task_ref(idx: usize) -> &'static Task {
+fn task_ref(idx: usize) -> &'static Task {
     &TASKS[idx]
 }
 

@@ -13,3 +13,6 @@ name = "azos_pcspk"
 # Path, not `workspace = true`: userspace/drivers/buzz_drv builds standalone.
 azos_buzzer = { path = "../buzzer" }
 azos_drvkit = { path = "../kit" }
+
+[lints]
+workspace = true

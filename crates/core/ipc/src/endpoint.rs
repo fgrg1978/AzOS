@@ -16,7 +16,7 @@ const LAYOUT: objref::Layout = objref::ENDPOINT;
 /// Live endpoints at once (`IPC_ENDPOINTS`). The call queues are the same size.
 pub const MAX_ENDPOINTS: usize = azos_limits::IPC_ENDPOINTS;
 
-/// Endpoints one task may own (`IPC_ENDPOINTS_PER_TASK`). Counted under the allocating lock, or two harts both pass and both take a slot.
+/// Endpoints one Domain may own (`IPC_ENDPOINTS_PER_TASK`). Counted under the allocating lock, or two harts both pass and both take a slot.
 pub const MAX_ENDPOINTS_PER_TASK: usize = azos_limits::IPC_ENDPOINTS_PER_TASK;
 
 const _: () = assert!(MAX_ENDPOINTS as u64 <= 1u64 << LAYOUT.idx_bits());
@@ -37,7 +37,7 @@ pub struct Endpoint {
     pub name: [u8; ENDPOINT_NAME_MAX],
     /// Bytes of `name` in use.
     pub name_len: u8,
-    /// From this slot's `next_gen`. `0` while free. Per-slot, so a wrap sweep is `objref::sweep_index` and no epoch is needed.
+    /// From this slot's `next_gen`. `0` while free. Per-slot, so a wrap sweep is `objref::sweep_index`. The epoch only tells a create's rollback its own incarnation.
     pub generation: u32,
     /// The slot holds a live endpoint.
     pub active: bool,
@@ -47,6 +47,8 @@ pub struct Endpoint {
     pub successor: u32,
     /// Handover has begun. New calls wait for `successor`.
     pub handover: bool,
+    /// Tasks besides the owner serve it (the identity word's [`GROUPED`] bit): a call picks the member it is for.
+    pub grouped: bool,
     /// Domain charged for [`EP_KMEM_BYTES`]. `0` is nobody's (kernel-served or not yet claimed). Given back by [`unpublish`].
     pub kmem_key: u32,
 }
@@ -104,6 +106,7 @@ impl Endpoint {
             link: crate::port_link::PortLink::NONE,
             successor: 0,
             handover: false,
+            grouped: false,
             kmem_key: 0,
         }
     }
@@ -114,6 +117,11 @@ impl Endpoint {
             crate::cap_store::kmem_discharge(self.kmem_key, crate::cap_store::KMEM_EP_QUEUE, EP_KMEM_BYTES);
             self.kmem_key = 0;
         }
+    }
+
+    /// Whether the quota of `tid` counts this endpoint: its Domain (`key`) pays for it, or, outside every Domain, it owns it.
+    fn counts_for(&self, key: u32, tid: u32) -> bool {
+        if key != 0 { self.kmem_key == key } else { self.owner_tid == tid }
     }
 
     fn name_bytes(&self) -> &[u8] {
@@ -128,6 +136,8 @@ struct EndpointTable {
     eps: ArrPtr<EndpointArray>,
     /// Next generation `create` stamps. Starts at 1. `0` marks a slot mid-sweep and is cleared only by that slot's wrap sweep.
     next_gen: [u32; MAX_ENDPOINTS],
+    /// Bumped when the slot wraps. With the generation it names one incarnation, which a rollback needs after a wrap.
+    epoch: [u32; MAX_ENDPOINTS],
 }
 
 impl core::ops::Deref for EndpointTable {
@@ -194,6 +204,7 @@ impl EndpointCell {
 static ENDPOINTS: EndpointCell = EndpointCell(SpinLock::new(EndpointTable {
     eps: ArrPtr::null(),
     next_gen: [1u32; MAX_ENDPOINTS],
+    epoch: [0u32; MAX_ENDPOINTS],
 }));
 
 /// Make the array now. `false` when the memory is not there. With `MM_PRELOAD_CACHES` the cache is then sealed.
@@ -206,6 +217,9 @@ pub fn provision() -> bool {
 
 #[cfg(target_os = "none")]
 pub fn array_sealed() -> bool { EP_CACHE.is_sealed() }
+
+/// The bit of the identity word that says the endpoint has a server group. The generation has 24 bits, so the bits above it are free.
+const GROUPED_SHIFT: u32 = 63;
 
 /// `generation << 32 | owner_tid` while active, else 0. One store, so a reused slot answers `Stale` rather than the new owner.
 static LOOKUP: [AtomicU64; MAX_ENDPOINTS] = [const { AtomicU64::new(0) }; MAX_ENDPOINTS];
@@ -285,8 +299,78 @@ pub fn flush_notices() {
     }
 }
 
-/// Call `handle` ended (`Canceled` or `TimedOut`): one `PORT_EVENT_CALL_NOTICE`, `source_id` the handle's low 32 bits. Nothing if unbound or `IPC_PORT_NOTICES` is off. Takes `ENDPOINTS`, then the port lock.
-pub fn post_call_notice(i: usize, handle: u64, code: u16) {
+/// Slots whose serve capability left a table since the last [`flush_serve`].
+static SERVE_NOTICE: [AtomicU64; NOTICE_WORDS] = [const { AtomicU64::new(0) }; NOTICE_WORDS];
+
+/// A `READ` capability to `r` left a table. Under the cap-table lock, takes none. `true` when `r` has a group: it is marked for [`flush_serve`]. Registered only with `IPC_GROUP_MAX` above 1.
+pub fn serve_gone(r: u32) -> bool {
+    let i = LAYOUT.idx(r) as usize;
+    // The slot was cleared before this load; a join publishes the group bit before it reads the table again (`endpoint_join`).
+    core::sync::atomic::fence(Ordering::SeqCst);
+    match (SERVE_NOTICE.get(i), lookup_group(r)) {
+        (Some(word), Ok((_, true))) => {
+            word.fetch_or(1u64 << (i % 64), Ordering::AcqRel);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// For each endpoint [`serve_gone`] marked: if the Domain of its server holds no serve capability to it any more, the members leave. No cap-table lock held.
+pub fn flush_serve() {
+    for (wi, word) in SERVE_NOTICE.iter().enumerate() {
+        let mut bits = word.swap(0, Ordering::AcqRel);
+        while bits != 0 {
+            let i = wi * 64 + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let target = {
+                let eps = ENDPOINTS.lock_irqsave();
+                let e = &eps[i];
+                (e.active && e.grouped).then(|| (LAYOUT.pack(i as u32, e.generation), e.owner_tid, e.generation))
+            };
+            let Some((r, owner, gen)) = target else { continue };
+            // A server that left the table (its exit) takes its members out itself.
+            let held = crate::cap_store::read_table(owner, |t| t.holds_serve(r)).unwrap_or(true);
+            if !held {
+                group_revoked(i, gen);
+            }
+        }
+    }
+}
+
+/// The group of slot `i` lost its serve capability: every member is out at once, the calls queued for them go to the owner, the calls they held in service end `Revoked`, and the endpoint is no longer grouped. A member that was in its accept finds nothing for it from here.
+fn group_revoked(i: usize, gen: u32) {
+    let gone = {
+        let mut eps = ENDPOINTS.lock_irqsave();
+        if i >= MAX_ENDPOINTS || !eps[i].active || eps[i].generation != gen {
+            return;
+        }
+        let Some(gone) = glue::group_revoke(i, gen) else { return };
+        if eps[i].grouped {
+            eps[i].grouped = false;
+            publish(&eps, i);
+        }
+        gone
+    };
+    for &t in &gone.gone[..gone.n] {
+        glue::drain_served(i, REVOKED, t);
+    }
+    glue::wake_each(&gone.gone[..gone.n]);
+    if gone.woke != 0 {
+        glue::wake_members(&gone.tids[..gone.woke]);
+    }
+}
+
+/// The members [`glue::group_revoke`] took out, and the tasks to wake for calls that wait.
+struct GroupRevoked {
+    gone: GroupTids,
+    n: usize,
+    tids: GroupTids,
+    woke: usize,
+}
+
+/// Call `handle` ended (`Canceled` or `TimedOut`): one `PORT_EVENT_CALL_NOTICE`, `source_id` the handle. Nothing if unbound or `IPC_PORT_NOTICES` is off. Takes `ENDPOINTS`, then the port lock.
+pub fn post_call_notice(i: usize, handle: u64, code: u16, hand: crate::lend::Hand) {
     if !azos_limits::IPC_PORT_NOTICES {
         return;
     }
@@ -301,7 +385,8 @@ pub fn post_call_notice(i: usize, handle: u64, code: u16) {
             crate::port::PortSourceKind::Endpoint(r),
             azos_abi::syscall_nr::PORT_EVENT_CALL_NOTICE,
             code,
-            handle as u32,
+            handle,
+            hand,
         );
     }
 }
@@ -367,7 +452,7 @@ fn post_gone(link: crate::port_link::PortLink, r: u32, code: u16) {
 /// Write slot `i`'s identity word and tell [`VIEW_HOOK`]. Caller holds `ENDPOINTS`.
 fn publish(eps: &[Endpoint; MAX_ENDPOINTS], i: usize) {
     let e = &eps[i];
-    let w = if e.active { (u64::from(e.generation) << 32) | u64::from(e.owner_tid) } else { 0 };
+    let w = if e.active { (u64::from(e.generation) << 32) | u64::from(e.owner_tid) | (u64::from(e.grouped) << GROUPED_SHIFT) } else { 0 };
     LOOKUP[i].store(w, Ordering::Release);
     if e.name_len != 0 {
         view_note(e.name_bytes(), e.active.then_some(i as u32), e.owner_tid);
@@ -497,6 +582,45 @@ mod glue {
     pub fn clear_call_link(i: usize, gen: u32, link: PortLink) {
         crate::ep_queue::clear_call_link(i, gen, link)
     }
+    use super::GroupError;
+    fn group_map(e: crate::ep_queue::GroupError) -> GroupError {
+        use crate::ep_queue::GroupError as Q;
+        match e {
+            Q::Stale => GroupError::Cap(super::CapError::Stale),
+            Q::Unserved => GroupError::Unserved,
+            Q::Handover => GroupError::Handover,
+            Q::Member => GroupError::Member,
+            Q::NotMember => GroupError::NotMember,
+            Q::Owner => GroupError::Owner,
+            Q::Full => GroupError::Full,
+            Q::InService(n) => GroupError::InService(n),
+        }
+    }
+    pub fn group_join(i: usize, gen: u32, tid: u32, idx: usize) -> Result<usize, GroupError> {
+        crate::ep_queue::join(i, gen, tid, idx).map_err(group_map)
+    }
+    pub fn group_leave(i: usize, gen: u32, tid: u32) -> Result<usize, GroupError> {
+        crate::ep_queue::leave(i, gen, tid).map_err(group_map)
+    }
+    /// The founder `old` of slot `i` is gone: its first member takes over. The new owner, the members left, the tasks to wake and how many.
+    pub fn promote(i: usize, gen: u32, old: u32) -> Option<(u32, usize, super::GroupTids, usize)> {
+        let p = crate::ep_queue::promote_owner(i, gen, old)?;
+        Some((p.tid, p.left, p.tids, p.woke))
+    }
+    /// Every member of the group of slot `i` out at once.
+    pub fn group_revoke(i: usize, gen: u32) -> Option<super::GroupRevoked> {
+        let r = crate::ep_queue::revoke_members(i, gen)?;
+        Some(super::GroupRevoked { gone: r.gone, n: r.n, tids: r.tids, woke: r.woke })
+    }
+    pub fn drain_served(i: usize, code: i32, server: u32) {
+        crate::fastcall::drain_served_endpoint(i, code, server)
+    }
+    pub fn wake_members(tids: &[u32]) {
+        crate::fastcall::wake_members(0, tids)
+    }
+    pub fn wake_each(tids: &[u32]) {
+        crate::fastcall::wake_each(tids)
+    }
 
     #[repr(C)]
     struct Head(UnsafeCell<RcuHead>);
@@ -520,6 +644,14 @@ mod glue {
             // SAFETY: see `Head`; `HEADS` is static.
             unsafe { qsbr::call_rcu(h.0.get(), release) };
         }
+    }
+
+    /// Sleep between two looks at the slots a grace period holds. `false` once that period would be a stall, where the
+    /// caller cannot sleep, and for a task told to stop.
+    pub fn look_again(looks: &mut u64) -> bool {
+        *looks += 1;
+        *looks * qsbr::GP_POLL_MS <= qsbr::STALL_TIMEOUT_MS
+            && azos_sync::wait_seam::block_until_killable(azos_time::deadline_after_ms(qsbr::GP_POLL_MS))
     }
 }
 
@@ -583,7 +715,98 @@ mod glue {
         Ok(LinkSet::Stored { ready: false })
     }
     pub fn clear_call_link(_i: usize, _gen: u32, _link: PortLink) {}
+    use super::GroupError;
+    /// The members the host stands in for the queue's table: `(slot, tid)`, in join order.
+    #[cfg(test)]
+    static GROUP: std::sync::Mutex<Vec<(usize, u32)>> = std::sync::Mutex::new(Vec::new());
+    #[cfg(test)]
+    pub fn group_reset() {
+        GROUP.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+    #[cfg(test)]
+    pub fn group_join(i: usize, _gen: u32, tid: u32, _idx: usize) -> Result<usize, GroupError> {
+        let mut g = GROUP.lock().unwrap_or_else(|e| e.into_inner());
+        if g.contains(&(i, tid)) {
+            return Err(GroupError::Member);
+        }
+        if g.iter().filter(|m| m.0 == i).count() + 1 >= 3 {
+            return Err(GroupError::Full);
+        }
+        g.push((i, tid));
+        Ok(g.iter().filter(|m| m.0 == i).count() + 1)
+    }
+    #[cfg(test)]
+    pub fn group_leave(i: usize, _gen: u32, tid: u32) -> Result<usize, GroupError> {
+        let mut g = GROUP.lock().unwrap_or_else(|e| e.into_inner());
+        let pos = g.iter().position(|m| *m == (i, tid)).ok_or(GroupError::NotMember)?;
+        g.remove(pos);
+        Ok(g.iter().filter(|m| m.0 == i).count() + 1)
+    }
+    #[cfg(test)]
+    pub fn group_revoke(i: usize, _gen: u32) -> Option<super::GroupRevoked> {
+        let mut g = GROUP.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = super::GroupRevoked { gone: [0; azos_limits::IPC_GROUP_MAX], n: 0, tids: [0; azos_limits::IPC_GROUP_MAX], woke: 0 };
+        g.retain(|m| {
+            let mine = m.0 == i;
+            if mine {
+                if let Some(slot) = out.gone.get_mut(out.n) {
+                    *slot = m.1;
+                    out.n += 1;
+                }
+            }
+            !mine
+        });
+        (out.n != 0).then_some(out)
+    }
+    #[cfg(not(test))]
+    pub fn group_revoke(_i: usize, _gen: u32) -> Option<super::GroupRevoked> { None }
+    #[cfg(test)]
+    pub fn promote(i: usize, _gen: u32, _old: u32) -> Option<(u32, usize, super::GroupTids, usize)> {
+        let mut g = GROUP.lock().unwrap_or_else(|e| e.into_inner());
+        let pos = g.iter().position(|m| m.0 == i)?;
+        let (_, tid) = g.remove(pos);
+        Some((tid, g.iter().filter(|m| m.0 == i).count(), [0; azos_limits::IPC_GROUP_MAX], 0))
+    }
+    #[cfg(not(test))]
+    pub fn promote(_i: usize, _gen: u32, _old: u32) -> Option<(u32, usize, super::GroupTids, usize)> { None }
+    /// The in-service calls the host would have completed: `(slot, code, server)`.
+    #[cfg(test)]
+    static SERVED: std::sync::Mutex<Vec<(usize, i32, u32)>> = std::sync::Mutex::new(Vec::new());
+    #[cfg(test)]
+    pub fn drain_served(i: usize, code: i32, server: u32) {
+        SERVED.lock().unwrap_or_else(|e| e.into_inner()).push((i, code, server));
+    }
+    #[cfg(not(test))]
+    pub fn drain_served(_i: usize, _code: i32, _server: u32) {}
+    #[cfg(test)]
+    pub fn drained_served() -> Vec<(usize, i32, u32)> {
+        core::mem::take(&mut *SERVED.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+    pub fn wake_members(_tids: &[u32]) {}
+    pub fn wake_each(_tids: &[u32]) {}
+    #[cfg(not(test))]
+    pub fn group_join(_i: usize, _gen: u32, _tid: u32, _idx: usize) -> Result<usize, GroupError> { Ok(2) }
+    #[cfg(not(test))]
+    pub fn group_leave(_i: usize, _gen: u32, _tid: u32) -> Result<usize, GroupError> { Ok(1) }
+    /// Looks a grace period of the tests lasts; 0 for none, `u64::MAX` for one that never ends.
+    #[cfg(test)]
+    pub static GRACE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    #[cfg(test)]
+    pub fn look_again(looks: &mut u64) -> bool {
+        use core::sync::atomic::Ordering::SeqCst;
+        *looks += 1;
+        if *looks == GRACE.load(SeqCst) {
+            super::HELD.iter().for_each(|h| h.store(false, SeqCst));
+        }
+        *looks <= 100
+    }
+    #[cfg(not(test))]
+    pub fn look_again(_looks: &mut u64) -> bool { false }
     pub fn retire(i: usize) {
+        #[cfg(test)]
+        if GRACE.load(core::sync::atomic::Ordering::SeqCst) != 0 {
+            return;
+        }
         if let Some(h) = super::HELD.get(i) {
             h.store(false, core::sync::atomic::Ordering::Release);
         }
@@ -598,7 +821,7 @@ const REVOKED: i32 = -(azos_abi::error::Status::Revoked as i32);
 pub enum EndpointCapError {
     /// A destroyed or reused endpoint is `Cap(Stale)`.
     Cap(CapError),
-    /// The pool is full, or this task already owns `MAX_ENDPOINTS_PER_TASK`.
+    /// The pool is full, or this Domain already owns `MAX_ENDPOINTS_PER_TASK`.
     Full,
     /// The caller is not the endpoint's owner.
     NotOwner,
@@ -616,21 +839,23 @@ fn live_index(eps: &[Endpoint; MAX_ENDPOINTS], r: u32) -> Result<usize, Endpoint
     Ok(i)
 }
 
-/// Packed reference of a new endpoint. A slot at `gen_max` is marked `next_gen = 0`, swept with `ENDPOINTS` dropped (`sweep_index` revokes only stale caps at that index), then reset to 1. Do not call with a cap-table lock held.
-fn create_core(owner_tid: u32, name: Option<&[u8]>, quota: bool) -> Option<u32> {
-    create_or_find(owner_tid, name, quota, false).map(|(r, _)| r)
+/// `(packed reference, wrap epoch)` of a new endpoint. A slot at `gen_max` is marked `next_gen = 0`, swept with `ENDPOINTS` dropped (`sweep_index` revokes only stale caps at that index), its epoch bumped, then reset to 1. Do not call with a cap-table lock held.
+fn create_core(owner_tid: u32, name: Option<&[u8]>, quota: bool) -> Option<(u32, u32)> {
+    create_or_find(owner_tid, name, quota, false).map(|(r, epoch, _)| (r, epoch))
 }
 
-/// [`create_core`], or with `reuse_owner` the endpoint `owner_tid` already owns, found under the same `ENDPOINTS` hold. `(reference, created)`.
-fn create_or_find(owner_tid: u32, name: Option<&[u8]>, quota: bool, reuse_owner: bool) -> Option<(u32, bool)> {
+/// [`create_core`], or with `reuse_owner` the endpoint `owner_tid` already owns, found under the same `ENDPOINTS` hold. `(reference, epoch, created)`.
+fn create_or_find(owner_tid: u32, name: Option<&[u8]>, quota: bool, reuse_owner: bool) -> Option<(u32, u32, bool)> {
     // Charged before the table lock. A kernel-served or unclaimed endpoint is nobody's until the claim. Any refusal below gives it back.
-    let mut kmem = KmemPrecharge::new(crate::cap_store::domain_key_of(owner_tid), 1)?;
-    // Second pass runs only after this call's own per-slot wrap sweep.
-    for _ in 0..2 {
+    let key = crate::cap_store::domain_key_of(owner_tid);
+    let mut kmem = KmemPrecharge::new(key, 1)?;
+    let mut looks = 0;
+    // Again only after this call's own per-slot wrap sweep, or for a slot that is on its way back.
+    loop {
         let mut eps = ENDPOINTS.lock_irqsave();
         if reuse_owner {
             if let Some(i) = eps.iter().position(|e| e.active && e.owner_tid == owner_tid) {
-                return Some((LAYOUT.pack(i as u32, eps[i].generation), false));
+                return Some((LAYOUT.pack(i as u32, eps[i].generation), eps.epoch[i], false));
             }
         }
         // A name is one object. A second create of the same name is refused.
@@ -640,14 +865,23 @@ fn create_or_find(owner_tid: u32, name: Option<&[u8]>, quota: bool, reuse_owner:
             }
         }
         if quota {
-            let held = eps.iter().filter(|e| e.active && e.owner_tid == owner_tid).count();
+            let held = eps.iter().filter(|e| e.active && e.counts_for(key, owner_tid)).count();
             if held >= MAX_ENDPOINTS_PER_TASK {
                 return None;
             }
         }
         // `next_gen[i] == 0` is a slot this call marked mid-sweep.
-        let slot = (0..MAX_ENDPOINTS)
-            .find(|&i| !eps[i].active && eps.next_gen[i] != 0 && !HELD[i].load(Ordering::Acquire))?;
+        let Some(slot) = (0..MAX_ENDPOINTS)
+            .find(|&i| !eps[i].active && eps.next_gen[i] != 0 && !HELD[i].load(Ordering::Acquire))
+        else {
+            let coming = (0..MAX_ENDPOINTS).any(|i| !eps[i].active && HELD[i].load(Ordering::Acquire));
+            drop(eps);
+            // Only a task's own create may sleep: others run at boot or for the kernel.
+            if quota && coming && glue::look_again(&mut looks) {
+                continue;
+            }
+            return None;
+        };
         // Taken only once a free slot is known, so a full pool or a quota refusal burns no generation.
         let gen = match objref::take_slot_gen(eps.next_gen[slot], LAYOUT) {
             objref::SlotGen::Gen(g) => g,
@@ -656,6 +890,7 @@ fn create_or_find(owner_tid: u32, name: Option<&[u8]>, quota: bool, reuse_owner:
                 drop(eps);
                 objref::sweep_index(ty::ENDPOINT, slot as u32);
                 eps = ENDPOINTS.lock_irqsave();
+                eps.epoch[slot] = eps.epoch[slot].wrapping_add(1);
                 eps.next_gen[slot] = 1;
                 continue;
             }
@@ -675,14 +910,13 @@ fn create_or_find(owner_tid: u32, name: Option<&[u8]>, quota: bool, reuse_owner:
         SENDERS[slot].store(u64::from(gen) << 32, Ordering::Release);
         publish(&eps, slot);
         glue::open(slot, gen, owner_tid);
-        return Some((LAYOUT.pack(slot as u32, gen), true));
+        return Some((LAYOUT.pack(slot as u32, gen), eps.epoch[slot], true));
     }
-    None
 }
 
 /// Packed reference, no capability minted. Ring 3 never sees this. A handle names a table slot. This is what that slot holds.
 pub fn endpoint_create(owner_tid: u32) -> Option<u32> {
-    create_core(owner_tid, None, true)
+    create_core(owner_tid, None, true).map(|(r, _)| r)
 }
 
 /// Create an endpoint and mint it into `tid`'s table. `perms` is what the topology asked, not forced `RW`. A refused grant destroys the endpoint, or the slot leaks with nobody able to name it. Do not call with a cap-table lock held.
@@ -690,15 +924,21 @@ pub fn endpoint_create_cap(
     tid: u32,
     perms: CapPerms,
 ) -> Option<crate::cap::Cap<crate::cap::targets::Endpoint>> {
-    let r = create_core(tid, None, true)?;
     // `DELEGATE`: the creator of an anonymous endpoint may copy and gift it. Fork inheritance never grants `TRANSFER`, and a named grant is the topology's.
-    match objref::grant_packed::<crate::cap::targets::Endpoint>(tid, perms.union(CapPerms::DELEGATE), r) {
-        Some(cap) => Some(cap),
-        None => {
-            let _ = destroy_ref(r);
-            None
-        }
+    create_granted(tid, |r| objref::grant_packed::<crate::cap::targets::Endpoint>(tid, perms.union(CapPerms::DELEGATE), r))
+}
+
+/// Create an endpoint for `tid`, then `grant` its reference. A refused grant destroys the endpoint it drew, and only that incarnation.
+fn create_granted(
+    tid: u32,
+    grant: impl FnOnce(u32) -> Option<crate::cap::Cap<crate::cap::targets::Endpoint>>,
+) -> Option<crate::cap::Cap<crate::cap::targets::Endpoint>> {
+    let (r, epoch) = create_core(tid, None, true)?;
+    let cap = grant(r);
+    if cap.is_none() {
+        let _ = destroy_in_epoch(r, Some(epoch));
     }
+    cap
 }
 
 /// Named, and no server has claimed. Not a TID. `endpoint_release_all` refuses it so a stray call cannot sweep every unclaimed endpoint.
@@ -721,6 +961,11 @@ pub const fn host_key(owner: u32) -> Option<u16> {
     if owner >= KERNEL_HOST_BASE && k >= 1 && k < KERNEL_HOST_KEYS as u32 { Some(k as u16) } else { None }
 }
 
+/// The word an accept names `r` by.
+pub const fn word_of_ref(r: u32) -> u64 {
+    azos_abi::ipc_msg::endpoint_word(LAYOUT.idx(r), LAYOUT.gen(r))
+}
+
 /// Host key of `r` when the kernel serves it and `r` is live.
 pub fn host_key_of_ref(r: u32) -> Option<u16> {
     let i = LAYOUT.idx(r) as usize;
@@ -730,15 +975,15 @@ pub fn host_key_of_ref(r: u32) -> Option<u16> {
     host_key(lookup_ref(r).ok()?)
 }
 
-/// `table` holds every right in `need` on the kernel endpoint `key`. A syscall `cap_check` answers true for a kernel task, so the console gates ask this instead.
+/// `table` holds every right in `need` on the kernel endpoint `key`. The console gates, which run in a kernel task, ask this.
 /// While containment is armed, a `need` with `WRITE` is false even if the capability is held. `bool` cannot tell "no grant" from "contained".
 pub fn table_holds_host_right(table: &CapTable, key: u16, need: CapPerms) -> bool {
     if need.contains(CapPerms::WRITE) && crate::cap::degraded_active() {
         return false;
     }
     table
-        .lookup_where(ty::ENDPOINT, |r, _, perms| perms.contains(need) && host_key_of_ref(r) == Some(key))
-        .is_some()
+        .handles_where(ty::ENDPOINT, move |r, _, perms| perms.contains(need) && host_key_of_ref(r) == Some(key))
+        .any(|h| table.hosted_admits(h, need, 0))
 }
 
 /// As [`table_holds_host_right`], and the capability's badge is `badge`. The badge is the resource, so the endpoint and pin 17 are different questions.
@@ -752,10 +997,20 @@ pub fn table_holds_host_badge_right(table: &CapTable, key: u16, badge: u32, need
 /// [`table_holds_host_badge_right`] without the containment step. The caller refuses one level down.
 pub fn table_holds_host_badge_right_uncontained(table: &CapTable, key: u16, badge: u32, need: CapPerms) -> bool {
     table
-        .lookup_where(ty::ENDPOINT, |r, b, perms| {
+        .handles_where(ty::ENDPOINT, move |r, b, perms| {
             b == badge && perms.contains(need) && host_key_of_ref(r) == Some(key)
         })
-        .is_some()
+        .any(|h| table.hosted_admits(h, need, 0))
+}
+
+/// The badge of the endpoint `handle` names, if it passes what [`table_holds_host_badge_right_uncontained`] asks of a capability to `key`.
+pub fn host_badge_of_uncontained(table: &CapTable, handle: azos_abi::cap::CapHandle, key: u16, need: CapPerms) -> Option<u32> {
+    let cap = crate::cap::Cap::<crate::cap::targets::Endpoint>::from_raw(handle);
+    let r = table.get_hosted_uncontained(cap, need).ok()?;
+    if host_key_of_ref(r) != Some(key) || !table.hosted_admits(handle, need, 0) {
+        return None;
+    }
+    Some(table.hosted_view(handle).ok()?.ext.badge)
 }
 
 /// Grant `tid` the kernel endpoint `key`. The first grant creates it. `READ` observes, `WRITE` acts, `EXEC` controls. `badge` is the resource (0 is resource 0). Seeding only.
@@ -779,13 +1034,13 @@ pub fn kernel_endpoint_cap_ops(
 ) -> Option<crate::cap::Cap<crate::cap::targets::Endpoint>> {
     let owner = kernel_host(key);
     host_key(owner)?;
-    let (r, _) = if cfg!(feature = "endpoint-find-then-create-canary") {
+    let (r, _, _) = if cfg!(feature = "endpoint-find-then-create-canary") {
         let found = {
             let eps = ENDPOINTS.lock_irqsave();
-            eps.iter().position(|e| e.active && e.owner_tid == owner).map(|i| LAYOUT.pack(i as u32, eps[i].generation))
+            eps.iter().position(|e| e.active && e.owner_tid == owner).map(|i| (LAYOUT.pack(i as u32, eps[i].generation), eps.epoch[i], false))
         };
         match found {
-            Some(r) => (r, false),
+            Some(f) => f,
             None => {
                 // The window between the scan and the create.
                 (0..2000).for_each(|_| core::hint::spin_loop());
@@ -795,6 +1050,21 @@ pub fn kernel_endpoint_cap_ops(
     } else {
         create_or_find(owner, None, false, true)?
     };
+    grant_device_cap(tid, perms, key, badge, ops, r, || {})
+}
+
+/// Grant `r` and stamp the device generation read before the grant: a `devgen::bump` that lands between the read and the grant leaves the capability stale, as a bump after the grant would. `window` runs between the read and the grant.
+fn grant_device_cap(
+    tid: u32,
+    perms: CapPerms,
+    key: u16,
+    badge: u32,
+    ops: u64,
+    r: u32,
+    window: impl FnOnce(),
+) -> Option<crate::cap::Cap<crate::cap::targets::Endpoint>> {
+    let read = azos_common::devgen::current(key, badge);
+    window();
     let granted = if ops != 0 {
         crate::cap_store::grant_op_masked::<crate::cap::targets::Endpoint>(tid, perms, r, badge, ops)
     } else if badge == 0 {
@@ -802,9 +1072,8 @@ pub fn kernel_endpoint_cap_ops(
     } else {
         crate::cap_store::grant_badged::<crate::cap::targets::Endpoint>(tid, perms, r, badge)
     };
-    // The device as it is now. `devgen::bump` makes this capability and every copy stale.
+    let gen = if cfg!(feature = "endpoint-device-gen-after-grant-canary") { azos_common::devgen::current(key, badge) } else { read };
     if let Some(cap) = granted {
-        let gen = azos_common::devgen::current(key, badge);
         if gen != 0 {
             crate::cap_store::with_table(tid, |t| t.stamp_device_gen(cap.raw(), gen));
         }
@@ -842,10 +1111,10 @@ pub fn mint_badged_caveated(
     expiry_ns: u64,
     caveats: &crate::cap::Caveats,
 ) -> Result<azos_abi::cap::CapHandle, CapError> {
-    mint_badged_issued(tid, handle, badge, rights, expiry_ns, caveats, 0)
+    mint_badged_issued(tid, handle, badge, rights, expiry_ns, caveats, crate::cap::Stamp::NONE)
 }
 
-/// [`mint_badged_caveated`] plus a one-shot declassify warrant for bits `declassify` (`0` none). Only a user principal may ask. `MissingPerms` otherwise, and with labels off. The copy moves. Presenting it spends it.
+/// [`mint_badged_caveated`] plus what the issuer stamps (`Stamp`). A one-shot declassify warrant for bits `declassify` (`0` none): only a user principal may ask, `MissingPerms` otherwise, and with labels off; the copy moves, presenting it spends it. `files`: the copy's server takes open files; only the endpoint's own unbadged capability may add it.
 pub fn mint_badged_issued(
     tid: u32,
     handle: azos_abi::cap::CapHandle,
@@ -853,8 +1122,9 @@ pub fn mint_badged_issued(
     rights: CapPerms,
     expiry_ns: u64,
     caveats: &crate::cap::Caveats,
-    declassify: u32,
+    stamp: crate::cap::Stamp,
 ) -> Result<azos_abi::cap::CapHandle, CapError> {
+    let declassify = stamp.declassify;
     if declassify != 0 && (!label::ENABLED || label::principal_of(tid) & azos_abi::ipc_msg::LABEL_USER == 0) {
         return Err(CapError::MissingPerms);
     }
@@ -865,7 +1135,87 @@ pub fn mint_badged_issued(
     if hosted {
         return Err(CapError::MissingPerms);
     }
-    crate::cap_store::mint_badged_issued(tid, handle, badge, rights, expiry_ns, caveats, declassify)
+    crate::cap_store::mint_badged_issued(tid, handle, badge, rights, expiry_ns, caveats, stamp)
+}
+
+/// Why a group step was refused.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GroupError {
+    /// The capability does not name a live endpoint, lacks `READ` (receiving), or its `OP_MASK` leaves out the op.
+    Cap(CapError),
+    /// Nobody serves it, or the kernel does: there is no group to join.
+    Unserved,
+    /// A live update is under way.
+    Handover,
+    /// The task is not in the owner's Domain. A call moves its capabilities into the owner's table, which the members must share.
+    Domain,
+    /// The task serves it already.
+    Member,
+    /// The task is not in the group.
+    NotMember,
+    /// The owner ends the endpoint, it does not leave it.
+    Owner,
+    /// The group has `IPC_GROUP_MAX` tasks.
+    Full,
+    /// The member holds `n` calls in service: it answers them first.
+    InService(usize),
+}
+
+/// The endpoint `cap_raw` names for a group step of `tid`: `READ` on the capability (the right to receive) and `op` in its `OP_MASK`, as every resolve of the syscall layer asks.
+fn group_ref(tid: u32, cap_raw: azos_abi::cap::HandleWord, op: u16) -> Result<u32, GroupError> {
+    let cap: crate::cap::Cap<crate::cap::targets::Endpoint> =
+        crate::cap::Cap::from_raw(azos_abi::cap::CapHandle::from_word(cap_raw).unwrap_or(azos_abi::cap::CAP_NULL));
+    match crate::cap_store::read_table(tid, |t| t.get_op(cap, CapPerms::READ, op)) {
+        None => Err(GroupError::Cap(CapError::Stale)),
+        Some(Err(e)) => Err(GroupError::Cap(e)),
+        Some(Ok(r)) => Ok(r),
+    }
+}
+
+/// `tid` joins the server group of the endpoint `cap_raw` names, `op` being the op the caller invoked (the join of the serve class). Returns the tasks that serve it now. Refused unless the capability may receive and the op is in its mask, the endpoint is served by a task of `tid`'s own Domain, no live update is open and the group has room. Do not call with a cap-table lock held.
+pub fn endpoint_join(tid: u32, cap_raw: azos_abi::cap::HandleWord, op: u16) -> Result<usize, GroupError> {
+    let r = group_ref(tid, cap_raw, op)?;
+    let mut eps = ENDPOINTS.lock_irqsave();
+    let i = live_index(&eps, r).map_err(|_| GroupError::Cap(CapError::Stale))?;
+    let owner = eps[i].owner_tid;
+    if owner == UNCLAIMED || owner == 0 || host_key(owner).is_some() {
+        return Err(GroupError::Unserved);
+    }
+    if eps[i].handover {
+        return Err(GroupError::Handover);
+    }
+    let key = crate::cap_store::domain_key_of(owner);
+    if key == 0 || key != crate::cap_store::domain_key_of(tid) {
+        return Err(GroupError::Domain);
+    }
+    let idx = azos_sched::idx_for_tid(tid).ok_or(GroupError::Cap(CapError::Stale))?;
+    let gen = eps[i].generation;
+    let n = glue::group_join(i, gen, tid, idx)?;
+    if !eps[i].grouped {
+        eps[i].grouped = true;
+        publish(&eps, i);
+    }
+    drop(eps);
+    // The capability may have gone between the resolve above and the join, before the group bit was out for [`serve_gone`] to see.
+    core::sync::atomic::fence(Ordering::SeqCst);
+    if !crate::cap_store::read_table(tid, |t| t.holds_serve(r)).unwrap_or(false) {
+        group_revoked(i, gen);
+        return Err(GroupError::Cap(CapError::Revoked));
+    }
+    Ok(n)
+}
+
+/// `tid` leaves the server group of the endpoint `cap_raw` names. Returns the tasks that serve it now. The owner does not leave (it destroys the endpoint), and a member with calls in service answers them first. Do not call with a cap-table lock held.
+pub fn endpoint_leave(tid: u32, cap_raw: azos_abi::cap::HandleWord, op: u16) -> Result<usize, GroupError> {
+    let r = group_ref(tid, cap_raw, op)?;
+    let mut eps = ENDPOINTS.lock_irqsave();
+    let i = live_index(&eps, r).map_err(|_| GroupError::Cap(CapError::Stale))?;
+    let n = glue::group_leave(i, eps[i].generation, tid)?;
+    if n == 1 && eps[i].grouped {
+        eps[i].grouped = false;
+        publish(&eps, i);
+    }
+    Ok(n)
 }
 
 /// Create `name` unclaimed unless it exists. `true` when created. Boot only, in row order, so the index does not depend on spawn order. A later `READ` grant claims it.
@@ -919,26 +1269,48 @@ fn named_cap_core(
     badge: u32,
     sticky: bool,
 ) -> Option<crate::cap::Cap<crate::cap::targets::Endpoint>> {
+    named_cap_in(tid, perms, name, badge, sticky, || {})
+}
+
+/// `r` is the live endpoint of epoch `epoch`, with `ENDPOINTS` held. A reused slot that drew the same generation after a wrap is another endpoint, and its epoch tells.
+fn live_in_epoch(eps: &EndpointTable, r: u32, epoch: u32) -> Result<usize, EndpointCapError> {
+    let i = live_index(eps, r)?;
+    if eps.epoch[i] != epoch {
+        return Err(EndpointCapError::Cap(CapError::Stale));
+    }
+    Ok(i)
+}
+
+/// [`named_cap_core`] with `window` run after the endpoint is found or made and claimed, before the grant.
+fn named_cap_in(
+    tid: u32,
+    perms: CapPerms,
+    name: &[u8],
+    badge: u32,
+    sticky: bool,
+    window: impl FnOnce(),
+) -> Option<crate::cap::Cap<crate::cap::targets::Endpoint>> {
     if name.is_empty() || name.len() > ENDPOINT_NAME_MAX {
         return None;
     }
     let serves = perms.contains(CapPerms::READ);
 
     // `created` so a failed mint rolls back only what this call made. An endpoint another task uses must survive.
-    let (r, created) = {
+    // The epoch of an endpoint found is read in the hold that found it: `(r, epoch)` names one incarnation.
+    let (r, epoch, created) = {
         let found = {
             let eps = ENDPOINTS.lock_irqsave();
             eps.iter()
                 .position(|e| e.active && e.name_bytes() == name)
-                .map(|i| LAYOUT.pack(i as u32, eps[i].generation))
+                .map(|i| (LAYOUT.pack(i as u32, eps[i].generation), eps.epoch[i]))
         };
         match found {
-            Some(r) => (r, false),
+            Some((r, epoch)) => (r, epoch, false),
             None => {
                 // No per-task quota. The name comes from the topology, and the quota would bill whoever was seeded first.
                 let owner = if serves { tid } else { UNCLAIMED };
-                let r = create_core(owner, Some(name), false)?;
-                (r, true)
+                let (r, epoch) = create_core(owner, Some(name), false)?;
+                (r, epoch, true)
             }
         }
     };
@@ -949,7 +1321,7 @@ fn named_cap_core(
         // The first server pays. Charged before the table lock, given back unless used.
         let mut kmem = KmemPrecharge::new(crate::cap_store::domain_key_of(tid), 1)?;
         let mut eps = ENDPOINTS.lock_irqsave();
-        let i = live_index(&eps, r).ok()?;
+        let i = live_in_epoch(&eps, r, epoch).ok()?;
         if eps[i].owner_tid != UNCLAIMED && eps[i].owner_tid != tid {
             // Someone else serves it, unless a swap is open and this is the successor. The successor holds the cap and claims nothing. The rebind makes it the server.
             if eps[i].successor != SWAP_OPEN && eps[i].successor != tid {
@@ -970,24 +1342,32 @@ fn named_cap_core(
         wake(i);
     }
 
-    let granted = if badge == 0 {
-        objref::grant_packed::<crate::cap::targets::Endpoint>(tid, perms, r)
-    } else if sticky {
-        crate::cap_store::grant_badged_sticky::<crate::cap::targets::Endpoint>(tid, perms, r, badge)
-    } else {
-        crate::cap_store::grant_badged::<crate::cap::targets::Endpoint>(tid, perms, r, badge)
+    window();
+
+    // Granted with the table's lock held and the endpoint checked live in its epoch there: a destroy
+    // and wrap sweep walks this table under the same lock, so a capability cannot land behind it.
+    let live = |_: &crate::cap::CapTable| cfg!(feature = "named-grant-unguarded-canary") || {
+        let eps = ENDPOINTS.lock_irqsave();
+        live_in_epoch(&eps, r, epoch).is_ok()
     };
+    let granted = crate::cap_store::grant_live::<crate::cap::targets::Endpoint>(tid, perms, r, badge, sticky, &live);
     match granted {
         Some(cap) => Some(cap),
         None => {
             if created {
-                let _ = destroy_ref(r);
+                let _ = destroy_in_epoch(r, Some(epoch));
             } else if serves {
                 // The grant failed, so this task serves nothing. Leaving its TID would lock the name.
                 let mut eps = ENDPOINTS.lock_irqsave();
-                if let Ok(i) = live_index(&eps, r) {
+                let found = if cfg!(feature = "serves-rollback-epochless-canary") {
+                    live_index(&eps, r)
+                } else {
+                    live_in_epoch(&eps, r, epoch)
+                };
+                if let Ok(i) = found {
                     if eps[i].owner_tid == tid {
                         eps[i].owner_tid = UNCLAIMED;
+                        eps[i].grouped = false;
                         eps[i].release_kmem();
                         publish(&eps, i);
                         glue::set_owner(i, eps[i].generation, UNCLAIMED);
@@ -1000,7 +1380,9 @@ fn named_cap_core(
 }
 
 /// Serving TID of `cap_raw` in `caller_tid`'s table. Needs a live `Cap<Endpoint>` with `WRITE` and a server. Containment refuses `WRITE`. [`UNCLAIMED`] is `Unserved`. The three failures collapse, so a refusal does not report a capability the caller does not hold.
-pub fn endpoint_dest_for(caller_tid: u32, cap_raw: u32) -> Result<u32, EndpointCapError> {
+// `inline`: a kernel where nothing calls it carries no copy of it.
+#[inline]
+pub fn endpoint_dest_for(caller_tid: u32, cap_raw: azos_abi::cap::HandleWord) -> Result<u32, EndpointCapError> {
     endpoint_resolve(caller_tid, cap_raw).map(|d| d.owner)
 }
 
@@ -1012,9 +1394,11 @@ pub struct Dest {
     /// Serving task.
     pub owner: u32,
     /// Handle whose `QUOTA` the call still owes. `0` means none. Charged by [`charge_dest`] once the call can no longer be refused, refunded by [`refund_dest`] when no slot is free. The resolve cache never sets it.
-    pub charge: u32,
+    pub charge: azos_abi::cap::HandleWord,
     /// The badge of the capability the call goes through, `0` unbadged (always `0` without Kconfig `CAP_SLOT_EXT`). The resolve cache keeps only unbadged ones, so a hit is `0`.
     pub badge: u32,
+    /// The endpoint has a server group: the call picks the member it is for (`fastcall::call`), and the fast path does not take it.
+    pub grouped: bool,
 }
 
 /// Take the `QUOTA` use `d` owes. A call refused after it was queued keeps the charge. It reached the queue.
@@ -1023,15 +1407,24 @@ pub fn charge_dest(caller_tid: u32, d: &Dest) -> Result<(), crate::cap::CapError
     if d.charge == 0 {
         return Ok(());
     }
-    crate::cap_store::charge_call(caller_tid, azos_abi::cap::CapHandle::from_raw(d.charge))
+    crate::cap_store::charge_call(caller_tid, azos_abi::cap::CapHandle::from_word(d.charge).unwrap_or(azos_abi::cap::CAP_NULL))
 }
 
 /// Give back a use [`charge_dest`] took for a call that was not made.
 #[inline]
 pub fn refund_dest(caller_tid: u32, d: &Dest) {
     if d.charge != 0 {
-        crate::cap_store::refund_call(caller_tid, azos_abi::cap::CapHandle::from_raw(d.charge));
+        crate::cap_store::refund_call(caller_tid, azos_abi::cap::CapHandle::from_word(d.charge).unwrap_or(azos_abi::cap::CAP_NULL));
     }
+}
+
+/// Pass a call's outcome through: a refused call was not made, so its use goes back, once. Any other outcome keeps the charge.
+#[inline]
+pub fn refund_if_refused<T, E>(caller_tid: u32, d: &Dest, outcome: Result<T, E>) -> Result<T, E> {
+    if outcome.is_err() {
+        refund_dest(caller_tid, d);
+    }
+    outcome
 }
 
 impl Dest {
@@ -1047,24 +1440,24 @@ impl Dest {
 
 /// [`endpoint_dest_for`] plus the endpoint reference the fast call queues on. No lock: the cap read is lock-free and the identity word is a QSBR load.
 #[inline]
-pub fn endpoint_resolve(caller_tid: u32, cap_raw: u32) -> Result<Dest, EndpointCapError> {
+pub fn endpoint_resolve(caller_tid: u32, cap_raw: azos_abi::cap::HandleWord) -> Result<Dest, EndpointCapError> {
     let cap: crate::cap::Cap<crate::cap::targets::Endpoint> =
-        crate::cap::Cap::from_raw(azos_abi::cap::CapHandle::from_raw(cap_raw));
+        crate::cap::Cap::from_raw(azos_abi::cap::CapHandle::from_word(cap_raw).unwrap_or(azos_abi::cap::CAP_NULL));
     let (r, pending) = match crate::cap_store::get_call(caller_tid, cap, CapPerms::WRITE) {
         Ok(r) => r,
         // A kernel-hosted endpoint is called with any right. Op class and containment are checked inside the call. Only a missing `WRITE` or containment lands here.
-        Err(e @ (CapError::MissingPerms | CapError::Contained)) => {
+        Err(e @ (CapError::MissingPerms | CapError::Contained | CapError::Spent)) => {
             return kernel_hosted(caller_tid, cap).ok_or(EndpointCapError::Cap(e));
         }
         Err(e) => return Err(EndpointCapError::Cap(e)),
     };
-    let owner = lookup_ref(r)?;
+    let (owner, grouped) = lookup_group(r)?;
     if owner == UNCLAIMED {
         return Err(EndpointCapError::Unserved);
     }
     // A task serves it, so the caller owes the quota and takes it in [`charge_dest`] once nothing else can refuse the call. A kernel interface spends it in `khost::admit`.
     let served_by_task = host_key(owner).is_none();
-    let charge = if pending && served_by_task { cap.raw().as_raw() } else { 0 };
+    let charge = if pending && served_by_task { cap.raw().to_word() } else { 0 };
     let badge = if crate::cap::SLOT_EXT && served_by_task {
         crate::cap_store::read_table(caller_tid, |t| t.ext_of(cap.raw()))
             .flatten()
@@ -1073,7 +1466,7 @@ pub fn endpoint_resolve(caller_tid: u32, cap_raw: u32) -> Result<Dest, EndpointC
     } else {
         0
     };
-    let d = Dest { r, owner, charge, badge };
+    let d = Dest { r, owner, charge, badge, grouped };
     // Canary `quota-charge-at-resolve-canary`: the use is taken here, so a later refusal has already paid.
     if cfg!(feature = "quota-charge-at-resolve-canary") {
         charge_dest(caller_tid, &d).map_err(EndpointCapError::Cap)?;
@@ -1093,19 +1486,25 @@ fn kernel_hosted(caller_tid: u32, cap: crate::cap::Cap<crate::cap::targets::Endp
     }
     let owner = lookup_ref(r).ok()?;
     host_key(owner)?;
-    Some(Dest { r, owner, charge: 0, badge: 0 })
+    Some(Dest { r, owner, charge: 0, badge: 0, grouped: false })
 }
 
 /// Serving task of `r`, one QSBR load, no `ENDPOINTS`. `Stale` unless the generation matches.
 #[inline]
 fn lookup_ref(r: u32) -> Result<u32, EndpointCapError> {
+    lookup_group(r).map(|(owner, _)| owner)
+}
+
+/// [`lookup_ref`] and whether the endpoint has a server group, from the same load.
+#[inline]
+fn lookup_group(r: u32) -> Result<(u32, bool), EndpointCapError> {
     let i = LAYOUT.idx(r) as usize;
     let g = LAYOUT.gen(r);
     let w = glue::load_word(i);
-    if g == 0 || (w >> 32) as u32 != g {
+    if g == 0 || (w >> 32) as u32 & !(1 << (GROUPED_SHIFT - 32)) != g {
         return Err(EndpointCapError::Cap(CapError::Stale));
     }
-    Ok(w as u32)
+    Ok((w as u32, w >> GROUPED_SHIFT != 0))
 }
 
 /// Last destination a task resolved, plus the cap-slot word and `LOOKUP[i]` (`IPC_RESOLVE_CACHE`). A hit requires both words unchanged and containment off.
@@ -1149,24 +1548,25 @@ pub mod resolve_cache {
     static ENTRIES: [Entry; if ENABLED { SLOTS } else { 0 }] = [EMPTY; if ENABLED { SLOTS } else { 0 }];
 
     #[inline(always)]
-    fn key(tid: u32, cap_raw: u32) -> u64 {
-        (u64::from(tid) << 32) | u64::from(cap_raw)
+    fn key(tid: u32, cap_raw: azos_abi::cap::HandleWord) -> Option<u64> {
+        let h = CapHandle::from_word(cap_raw)?;
+        Some((u64::from(tid) << 32) | h.to_word() as u64)
     }
 
     /// Last destination `tid` in slot `idx` resolved for `cap_raw`, if both words still match and containment is off.
     #[inline(always)]
-    pub fn hit(idx: usize, tid: u32, cap_raw: u32) -> Option<Dest> {
+    pub fn hit(idx: usize, tid: u32, cap_raw: azos_abi::cap::HandleWord) -> Option<Dest> {
         hit_at(idx, tid, cap_raw).map(|(d, _)| d)
     }
 
     /// [`hit`] plus the server slot recorded at fill (`u32::MAX` if none). A hint. An exec can move a TID to another slot, which this entry does not see.
     #[inline(always)]
-    pub fn hit_at(idx: usize, tid: u32, cap_raw: u32) -> Option<(Dest, u32)> {
+    pub fn hit_at(idx: usize, tid: u32, cap_raw: azos_abi::cap::HandleWord) -> Option<(Dest, u32)> {
         if !ENABLED {
             return None;
         }
         let e = ENTRIES.get(idx)?;
-        if e.key.load(Relaxed) != key(tid, cap_raw) {
+        if e.key.load(Relaxed) != key(tid, cap_raw)? {
             return None;
         }
         // A revoked ancestor is in the warrant, not the slot word. While a revocation is in flight the full resolution decides. Asked before the load.
@@ -1175,7 +1575,7 @@ pub mod resolve_cache {
         }
         #[cfg(test)]
         crate::cap::between_loads::run();
-        let w = crate::cap_store::slot_word(e.table.load(Relaxed) as usize, CapHandle(cap_raw));
+        let w = crate::cap_store::slot_word(e.table.load(Relaxed) as usize, CapHandle::from_word(cap_raw).unwrap_or(azos_abi::cap::CAP_NULL));
         if w != e.cap.load(Relaxed) {
             return None;
         }
@@ -1185,12 +1585,12 @@ pub mod resolve_cache {
         if lw != e.lookup.load(Relaxed) || crate::cap::degraded_active() {
             return None;
         }
-        Some((Dest { r, owner: lw as u32, charge: 0, badge: 0 }, e.server.load(Relaxed)))
+        Some((Dest { r, owner: lw as u32, charge: 0, badge: 0, grouped: lw >> super::GROUPED_SHIFT != 0 }, e.server.load(Relaxed)))
     }
 
     /// Keep `d` with the two words it was read from, if they still say that. A badged destination is never kept: a hit would have to carry its badge.
     #[inline(never)]
-    pub fn fill(idx: usize, tid: u32, cap_raw: u32, d: Dest) {
+    pub fn fill(idx: usize, tid: u32, cap_raw: azos_abi::cap::HandleWord, d: Dest) {
         if !ENABLED {
             return;
         }
@@ -1199,7 +1599,7 @@ pub mod resolve_cache {
             return;
         }
         let Some(table) = crate::cap_store::table_of(tid) else { return };
-        let raw = CapHandle(cap_raw);
+        let raw = CapHandle::from_word(cap_raw).unwrap_or(azos_abi::cap::CAP_NULL);
         let w = crate::cap_store::slot_word(table, raw);
         if CapTable::word_grants(w, raw, ty::ENDPOINT, CapPerms::WRITE) != Some(d.r) {
             return;
@@ -1214,7 +1614,9 @@ pub mod resolve_cache {
         e.server.store(azos_sched::idx_for_tid(d.owner).map_or(u32::MAX, |s| s as u32), Relaxed);
         e.cap.store(w, Relaxed);
         e.lookup.store(lw, Relaxed);
-        e.key.store(key(tid, cap_raw), Relaxed);
+        if let Some(key) = key(tid, cap_raw) {
+            e.key.store(key, Relaxed);
+        }
     }
 
     /// Drop slot `idx`. Exit and exec.
@@ -1233,9 +1635,9 @@ pub mod resolve_cache {
     }
 
     /// `(tid, cap_raw)` slot `idx` holds, if any.
-    pub fn cached(idx: usize) -> Option<(u32, u32)> {
+    pub fn cached(idx: usize) -> Option<(u32, azos_abi::cap::HandleWord)> {
         let k = ENTRIES.get(idx)?.key.load(Relaxed);
-        (k != 0).then_some(((k >> 32) as u32, k as u32))
+        (k != 0).then_some(((k >> 32) as u32, (k & u64::from(u32::MAX)) as azos_abi::cap::HandleWord))
     }
 }
 
@@ -1247,9 +1649,9 @@ pub fn endpoint_name_owner(i: usize) -> Option<([u8; ENDPOINT_NAME_MAX], usize, 
 }
 
 /// Index and name when `cap_raw` is a live named `WRITE` endpoint with no server. `None` for every other case, including the capability's own refusals.
-pub fn unserved_name(caller_tid: u32, cap_raw: u32) -> Option<(usize, [u8; ENDPOINT_NAME_MAX], usize)> {
+pub fn unserved_name(caller_tid: u32, cap_raw: azos_abi::cap::HandleWord) -> Option<(usize, [u8; ENDPOINT_NAME_MAX], usize)> {
     let cap: crate::cap::Cap<crate::cap::targets::Endpoint> =
-        crate::cap::Cap::from_raw(azos_abi::cap::CapHandle::from_raw(cap_raw));
+        crate::cap::Cap::from_raw(azos_abi::cap::CapHandle::from_word(cap_raw).unwrap_or(azos_abi::cap::CAP_NULL));
     let (r, _) = crate::cap_store::get_call(caller_tid, cap, CapPerms::WRITE).ok()?;
     if lookup_ref(r) != Ok(UNCLAIMED) {
         return None;
@@ -1285,9 +1687,17 @@ pub fn endpoint_owner_ref(r: u32) -> Result<u32, EndpointCapError> {
 
 /// Free `r`. A second call is `Cap(Stale)`. The generation dies, not the index.
 pub fn destroy_ref(r: u32) -> Result<(), EndpointCapError> {
+    destroy_in_epoch(r, None)
+}
+
+/// [`destroy_ref`], and with `Some(epoch)` only the incarnation drawn under that wrap epoch: a rollback must not take an endpoint that reused the same generation after a wrap.
+fn destroy_in_epoch(r: u32, epoch: Option<u32>) -> Result<(), EndpointCapError> {
     let (i, owner, link) = {
         let mut eps = ENDPOINTS.lock_irqsave();
         let i = live_index(&eps, r)?;
+        if epoch.is_some_and(|e| e != eps.epoch[i]) && !cfg!(feature = "create-rollback-epochless-canary") {
+            return Err(EndpointCapError::Cap(CapError::Stale));
+        }
         let (owner, link) = (eps[i].owner_tid, eps[i].link);
         unpublish(&mut eps, i);
         (i, owner, link)
@@ -1330,16 +1740,24 @@ pub fn endpoint_release_all(tid: u32) {
     let mut from = 0usize;
     while from < MAX_ENDPOINTS {
         let mut hit = None;
+        let mut promoted = None;
         {
             let mut eps = ENDPOINTS.lock_irqsave();
             while from < MAX_ENDPOINTS && hit.is_none() {
                 let i = from;
                 from += 1;
                 if eps[i].active && eps[i].owner_tid == tid {
+                    if let Some(p) = promote_locked(&mut eps, i, tid) {
+                        promoted = Some(p);
+                        break;
+                    }
                     hit = Some((i, LAYOUT.pack(i as u32, eps[i].generation), eps[i].link));
                     unpublish(&mut eps, i);
                 }
             }
+        }
+        if let Some(p) = promoted.take() {
+            promote_finish(p, tid);
         }
         // The server died. Callers end `PEER_DIED`. A bound port hears the endpoint is gone.
         if let Some((i, r, link)) = hit {
@@ -1369,16 +1787,75 @@ pub fn endpoint_orphan_all(tid: u32) -> usize {
                 if !(eps[i].active && eps[i].owner_tid == tid) {
                     continue;
                 }
+                if let Some(p) = promote_locked(&mut eps, i, tid) {
+                    kept += 1;
+                    hit = Some(Left::Promoted(p));
+                    continue;
+                }
                 let o = orphan_locked(&mut eps, i);
                 kept += usize::from(!o.freed);
-                hit = Some(o);
+                hit = Some(Left::Orphaned(o));
             }
         }
-        if let Some(o) = hit {
-            orphan_finish(o, tid);
+        match hit {
+            Some(Left::Orphaned(o)) => orphan_finish(o, tid),
+            Some(Left::Promoted(p)) => promote_finish(p, tid),
+            None => {}
         }
     }
     kept
+}
+
+/// The tasks of a group, as many as `IPC_GROUP_MAX` allows.
+pub type GroupTids = [u32; azos_limits::IPC_GROUP_MAX];
+
+/// Endpoint slot `ep` (generation `gen`) has no member left: its identity word drops the group bit.
+pub fn group_emptied(ep: usize, gen: u32) {
+    let mut eps = ENDPOINTS.lock_irqsave();
+    if ep < MAX_ENDPOINTS && eps[ep].active && eps[ep].generation == gen && eps[ep].grouped {
+        eps[ep].grouped = false;
+        publish(&eps, ep);
+    }
+}
+
+/// What an exit found at an endpoint it served: the endpoint stopped, or a member took it over.
+enum Left {
+    Orphaned(Orphaned),
+    Promoted(Promotion),
+}
+
+/// What [`promote_locked`] decided, finished once `ENDPOINTS` is released.
+struct Promotion {
+    slot: usize,
+    r: u32,
+    link: crate::port_link::PortLink,
+    tids: GroupTids,
+    woke: usize,
+}
+
+/// Under `ENDPOINTS`: the founder `old` of slot `i` stopped serving and members remain: the first becomes the owner and the endpoint lives, queued calls and all. `None` with nothing changed when it has no member.
+fn promote_locked(eps: &mut [Endpoint; MAX_ENDPOINTS], i: usize, old: u32) -> Option<Promotion> {
+    if !eps[i].grouped {
+        return None;
+    }
+    let (tid, left, tids, woke) = glue::promote(i, eps[i].generation, old)?;
+    let (r, link) = (LAYOUT.pack(i as u32, eps[i].generation), eps[i].link);
+    eps[i].owner_tid = tid;
+    eps[i].grouped = left != 0;
+    eps[i].link = crate::port_link::PortLink::NONE;
+    eps[i].successor = 0;
+    eps[i].handover = false;
+    publish(eps, i);
+    Some(Promotion { slot: i, r, link, tids, woke })
+}
+
+/// `ENDPOINTS` released. The calls the founder had in service end `PEER_DIED`, its port hears the endpoint's server is gone, and the members that serve the queued calls are woken.
+fn promote_finish(p: Promotion, old: u32) {
+    glue::drain_served(p.slot, PEER_DIED, old);
+    post_gone(p.link, p.r, CODE_PEER_DIED);
+    if p.woke != 0 {
+        glue::wake_members(&p.tids[..p.woke]);
+    }
 }
 
 /// What [`orphan_locked`] decided, finished once `ENDPOINTS` is released.
@@ -1399,6 +1876,7 @@ fn orphan_locked(eps: &mut [Endpoint; MAX_ENDPOINTS], i: usize) -> Orphaned {
         unpublish(eps, i);
     } else {
         eps[i].owner_tid = UNCLAIMED;
+        eps[i].grouped = false;
         eps[i].release_kmem();
         eps[i].link = crate::port_link::PortLink::NONE;
         // A death during a swap ends it. The same `set_owner` overwrites the queue. The drain below is `PEER_DIED`.
@@ -1431,6 +1909,11 @@ pub fn endpoint_orphan_ref(r: u32, tid: u32) -> bool {
         let Ok(i) = live_index(&eps, r) else { return false };
         if eps[i].owner_tid != tid {
             return false;
+        }
+        if let Some(p) = promote_locked(&mut eps, i, tid) {
+            drop(eps);
+            promote_finish(p, tid);
+            return true;
         }
         orphan_locked(&mut eps, i)
     };
@@ -1653,6 +2136,7 @@ fn wake_after_abort(old: u32) {
 
 /// At `fork`, mint `child_tid` `WRITE` (no `TRANSFER`) on every endpoint `parent_tid` owns. Endpoints the parent merely holds are not inherited. A failed mint is not counted and does not fail the fork.
 /// Grants happen after `ENDPOINTS` drops. No cap-table lock under that lock.
+#[cfg(any(test, feature = "personality-linux", feature = "personality-foreign"))]
 pub fn endpoint_inherit_at_fork(parent_tid: u32, child_tid: u32) -> usize {
     // `0` is not a live TID (`cap_store::NO_OWNER`). `UNCLAIMED` is a sentinel `create_core` never stamps.
     if parent_tid == 0 || parent_tid == UNCLAIMED || child_tid == 0 {
@@ -1697,14 +2181,24 @@ pub fn __endpoint_reset_for_tests() {
     for i in 0..MAX_ENDPOINTS {
         eps[i] = Endpoint::empty();
         eps.next_gen[i] = 1;
+        eps.epoch[i] = 0;
         LOOKUP[i].store(0, Ordering::Relaxed);
         HELD[i].store(false, Ordering::Relaxed);
         SENDERS[i].store(0, Ordering::Relaxed);
     }
-    for w in NOTICE.iter() {
+    for w in NOTICE.iter().chain(SERVE_NOTICE.iter()) {
         w.store(0, Ordering::Relaxed);
     }
+    #[cfg(test)]
+    glue::group_reset();
     label::__reset_for_tests();
+}
+
+/// The in-service calls a group step completed since the last call, as `(slot, code, server)`.
+#[cfg(test)]
+#[doc(hidden)]
+pub fn __drained_served_for_tests() -> std::vec::Vec<(usize, i32, u32)> {
+    glue::drained_served()
 }
 
 /// Fast-forward slot `i`'s generation so a host test can hit the wrap.
@@ -1746,6 +2240,21 @@ pub mod label {
                 true
             }
             _ => false,
+        }
+    }
+
+    /// The thread in slot `from` execs, and its process's leader in `to` runs the image: it sheds neither who the thread
+    /// was besides the process nor what it had read. The leader's own scope was the old image's.
+    #[cfg(any(test, feature = "personality-linux"))]
+    pub fn carry(from: usize, to: usize) {
+        if cfg!(feature = "exec-principal-lost-canary") {
+            return;
+        }
+        if let (Some(a), Some(b)) = (PRINCIPAL.get(from), PRINCIPAL.get(to)) {
+            b.fetch_or(a.load(Ordering::Acquire), Ordering::AcqRel);
+        }
+        if let (Some(a), Some(b)) = (SCOPE.get(from), SCOPE.get(to)) {
+            b.store(a.load(Ordering::Acquire), Ordering::Release);
         }
     }
 
@@ -1893,6 +2402,7 @@ pub mod label {
     }
 
     /// A fork child keeps the parent's principal and starts with an empty scope.
+    #[cfg(any(test, feature = "personality-linux", feature = "personality-foreign"))]
     pub(super) fn inherit(parent: u32, child: u32) {
         let (Some(p), Some(c)) = (slot(parent), slot(child)) else { return };
         PRINCIPAL[c].store(PRINCIPAL[p].load(Ordering::Acquire), Ordering::Release);

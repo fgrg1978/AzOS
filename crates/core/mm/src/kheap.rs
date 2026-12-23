@@ -5,13 +5,14 @@
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::null_mut;
-use core::sync::atomic::{AtomicUsize, Ordering};
 use azos_arch::ARCH;
 use azos_arch_api::{ArchPlatform, Cpu};
 use azos_arch::PAGE_SIZE;
 use crate::addr::{phys_to_virt, virt_to_phys, PhysAddr};
 use crate::buddy::order_for;
 use crate::kheap_guard as guard;
+use crate::kheap_tags::{self as tags, TagOps, Tags};
+use crate::kheap_pages::{ceiling, held as held_pages, release_block, release_run, set_ceiling, take, give};
 use crate::pmm::{self, Pfn};
 use crate::slab::{Backing, Params, Slab, NO_CLASS};
 
@@ -78,8 +79,7 @@ unsafe impl Backing for KBacking {
     #[inline]
     fn free(&self, p: *mut u8, size: usize, _align: usize) {
         let order = order_for(size.div_ceil(PAGE_SIZE));
-        pmm::free(Pfn::from_phys(virt_to_phys(p as usize)), order);
-        give(1 << order);
+        release_block(Pfn::from_phys(virt_to_phys(p as usize)), order);
     }
     #[inline(always)]
     fn irq_off(&self) -> usize { irq_off() }
@@ -151,8 +151,7 @@ fn run_alloc(layout: Layout) -> *mut u8 {
 
 fn run_free(ptr: *mut u8, layout: Layout) {
     let n = run_pages(layout);
-    pmm::free_run(PhysAddr::new(virt_to_phys(ptr as usize)), n);
-    give(n);
+    release_run(PhysAddr::new(virt_to_phys(ptr as usize)), n);
 }
 
 /// A small request the inline path did not serve (its magazine was empty,
@@ -191,6 +190,23 @@ fn dealloc_small(ptr: *mut u8, layout: Layout) {
 
 struct KernelHeap;
 
+/// The tag instructions of this CPU, through the architecture.
+struct ArchTags;
+
+impl TagOps for ArchTags {
+    fn on(&self) -> bool { ARCH.mem_tags_on() }
+    fn load(&self, p: *const u8) -> u8 { ARCH.mem_tag_load(p) }
+    fn set(&self, p: *mut u8, len: usize, avoid: u16) -> *mut u8 { ARCH.mem_tag_set(p, len, avoid) }
+    fn async_fault(&self) -> bool { ARCH.mem_tag_async_fault() }
+}
+
+static TAGS: Tags<ArchTags> = Tags::new(ArchTags);
+
+/// Kconfig `KHEAP_MTE_ASYNC`: called from each CPU's timer tick, so an asynchronous tag-check fault is found without waiting for a free.
+pub fn tags_poll() {
+    if tags::BUILT { TAGS.poll(); }
+}
+
 unsafe impl GlobalAlloc for KernelHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // Kconfig CHAOS, point `heap-alloc` (test scope only): null, as an
@@ -200,7 +216,9 @@ unsafe impl GlobalAlloc for KernelHeap {
         }
         #[cfg(feature = "kheap-census")]
         let t0 = crate::kheap_census::now();
-        let p = if guard::ENABLED { unsafe { guard::alloc(layout, RAW) } } else { unsafe { inner_alloc(layout) } };
+        let served = tags::served(layout);
+        let p = if guard::ENABLED { guard::alloc(served, RAW) } else { unsafe { inner_alloc(served) } };
+        let p = if tags::BUILT { TAGS.on_alloc(p, served.size()) } else { p };
         #[cfg(feature = "kheap-census")]
         {
             let t = crate::kheap_census::now().wrapping_sub(t0);
@@ -212,50 +230,123 @@ unsafe impl GlobalAlloc for KernelHeap {
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         #[cfg(feature = "kheap-census")]
         let t0 = crate::kheap_census::now();
-        if guard::ENABLED { unsafe { guard::dealloc(ptr, layout, RAW) } } else { unsafe { inner_dealloc(ptr, layout) } };
+        let served = tags::served(layout);
+        let ptr = if tags::BUILT { TAGS.on_free(ptr, served.size()) } else { ptr };
+        if guard::ENABLED { unsafe { guard::dealloc(ptr, served, RAW) } } else { unsafe { inner_dealloc(ptr, served) } };
         #[cfg(feature = "kheap-census")]
         crate::kheap_census::on_free(layout.size(), crate::kheap_census::now().wrapping_sub(t0));
     }
 }
 
-/// The allocator under the heap guard (Kconfig `KHEAP_GUARD_*`).
-const RAW: guard::Raw = guard::Raw { alloc: inner_alloc, free: inner_dealloc };
+/// The allocator under the heap guard (Kconfig `KHEAP_GUARD_*`). Only this module builds one, from the global allocator's own pair.
+#[derive(Clone, Copy)]
+pub struct Raw {
+    alloc: unsafe fn(Layout) -> *mut u8,
+    free: unsafe fn(*mut u8, Layout),
+}
 
-#[global_allocator]
-static HEAP: KernelHeap = KernelHeap;
+const RAW: Raw = Raw { alloc: inner_alloc, free: inner_dealloc };
 
-/// Pages the heap holds (slabs, magazines and large runs) and the most it may
-/// hold (Kconfig `KERNEL_HEAP_SIZE`; 0 until `init`).
-static HELD: AtomicUsize = AtomicUsize::new(0);
-static CEILING: AtomicUsize = AtomicUsize::new(0);
+impl Raw {
+    /// `total` bytes aligned to `align`, or `None` when the heap refuses or the pair is no layout.
+    pub(crate) fn alloc(&self, total: usize, align: usize) -> Option<Block> {
+        let layout = Layout::from_size_align(total, align).ok()?;
+        // SAFETY: the global allocator, and a valid layout.
+        let p = unsafe { (self.alloc)(layout) };
+        // SAFETY: a non-null answer is a live block of `total` bytes that nothing else reaches.
+        (!p.is_null()).then(|| unsafe { Block::new(p, total, align) })
+    }
 
-/// Count `n` more pages against the ceiling; `false` (nothing counted) when
-/// they would pass it.
-pub(crate) fn take(n: usize) -> bool {
-    let ceil = CEILING.load(Ordering::Relaxed);
-    let mut h = HELD.load(Ordering::Relaxed);
-    loop {
-        // Canary `kheap-ceiling-canary`: the ceiling is not checked, so the
-        // heap can hold more than KERNEL_HEAP_SIZE.
-        if h + n > ceil && !cfg!(feature = "kheap-ceiling-canary") { return false; }
-        match HELD.compare_exchange_weak(h, h + n, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => return true,
-            Err(x) => h = x,
-        }
+    /// Give a block back. The guard's own bookkeeping ends here.
+    pub(crate) fn free(&self, b: Block) {
+        // SAFETY: `b` is one block the global allocator gave out with this size and alignment, and it is consumed here.
+        unsafe { (self.free)(b.base, Layout::from_size_align_unchecked(b.total, b.align)) }
     }
 }
 
-pub(crate) fn give(n: usize) { HELD.fetch_sub(n, Ordering::Relaxed); }
+/// One live block of the global allocator that the heap guard alone touches until it hands the block back. Every access is checked against its size, so the guard's fills and reads of zones need no unsafe of their own.
+pub(crate) struct Block {
+    base: *mut u8,
+    total: usize,
+    align: usize,
+}
+
+impl Block {
+    /// # Safety
+    /// `[base, base + total)` is a live block of the global allocator, allocated with alignment `align`, that nothing else reads or writes while this value exists and that is freed once.
+    #[inline(always)]
+    pub(crate) unsafe fn new(base: *mut u8, total: usize, align: usize) -> Self {
+        Self { base, total, align }
+    }
+
+    #[inline(always)]
+    fn within(&self, off: usize, n: usize) {
+        assert!(off <= self.total && n <= self.total - off, "heap guard access outside its block");
+    }
+
+    /// The address `off` bytes into the block, not checked.
+    #[inline(always)]
+    pub(crate) fn ptr(&self, off: usize) -> *mut u8 {
+        self.base.wrapping_add(off)
+    }
+
+    #[inline(always)]
+    pub(crate) fn addr(&self, off: usize) -> usize {
+        self.base as usize + off
+    }
+
+    #[inline(always)]
+    pub(crate) fn fill(&self, off: usize, byte: u8, n: usize) {
+        self.within(off, n);
+        // SAFETY: inside the block, which this value owns the access to.
+        unsafe { core::ptr::write_bytes(self.base.add(off), byte, n) }
+    }
+
+    /// The first offset in `[off, off + n)` whose byte is not `byte`.
+    #[inline(always)]
+    pub(crate) fn first_other(&self, off: usize, byte: u8, n: usize) -> Option<usize> {
+        self.within(off, n);
+        // SAFETY: inside the block, as above.
+        (0..n).find(|&i| unsafe { *self.base.add(off + i) } != byte).map(|i| off + i)
+    }
+
+    #[inline(always)]
+    pub(crate) fn byte(&self, off: usize) -> u8 {
+        self.within(off, 1);
+        // SAFETY: inside the block, as above.
+        unsafe { *self.base.add(off) }
+    }
+
+    fn aligned<T>(&self, off: usize) {
+        self.within(off, core::mem::size_of::<T>());
+        assert!(self.addr(off) % core::mem::align_of::<T>() == 0, "heap guard record is not aligned");
+    }
+
+    pub(crate) fn read<T: Copy>(&self, off: usize) -> T {
+        self.aligned::<T>(off);
+        // SAFETY: inside the block and aligned, as checked; `T` is `Copy` data the guard wrote there.
+        unsafe { self.base.add(off).cast::<T>().read() }
+    }
+
+    pub(crate) fn write<T>(&self, off: usize, v: T) {
+        self.aligned::<T>(off);
+        // SAFETY: inside the block and aligned, as checked.
+        unsafe { self.base.add(off).cast::<T>().write(v) }
+    }
+}
+
+#[global_allocator]
+static HEAP: KernelHeap = KernelHeap;
 
 /// Set the heap's ceiling to `ceiling` bytes. Pages are taken from the page
 /// allocator on demand from here on, so this must run after `pmm::init` and
 /// before the first heap allocation.
 pub fn init(ceiling: usize) {
-    CEILING.store(ceiling / PAGE_SIZE, Ordering::Relaxed);
+    set_ceiling(ceiling / PAGE_SIZE);
 }
 
 /// Bytes the heap holds from the page allocator now.
-pub fn held() -> usize { HELD.load(Ordering::Relaxed) * PAGE_SIZE }
+pub fn held() -> usize { held_pages() * PAGE_SIZE }
 
 /// Bytes in use: pages held, less free cache objects and the guard's
 /// quarantine. Headers, magazines, and a large request's unused tail count.
@@ -267,12 +358,12 @@ pub fn used() -> usize {
 /// Release the heap guard's quarantine now, checking every block in it: how
 /// many it held (0 with the guard off).
 pub fn guard_drain() -> usize {
-    if guard::ENABLED { unsafe { guard::drain(RAW) } } else { 0 }
+    if guard::ENABLED { guard::drain(RAW) } else { 0 }
 }
 
 /// The heap's ceiling in bytes (Kconfig `KERNEL_HEAP_SIZE`).
 pub fn size() -> usize {
-    CEILING.load(Ordering::Relaxed) * PAGE_SIZE
+    ceiling() * PAGE_SIZE
 }
 
 /// Bytes the heap may still take: the ceiling less what is in use.

@@ -140,7 +140,7 @@ pub fn tx_frame(buf: &[u8; nq::SLOT_PAYLOAD], len: u32, mac: [u8; 6]) -> (Desc, 
 
 /// One taken queue.
 struct Attachment {
-    /// The task that attached.
+    /// The thread that attached; its exit ends the attachment.
     owner: u32,
     /// Which attachment of the interface this is (bumped by every attach).
     gen: u32,
@@ -149,6 +149,13 @@ struct Attachment {
     tx: TxRing,
     /// A kick is draining the transmit ring.
     draining: bool,
+}
+
+impl Attachment {
+    /// Is `tid` of the process that attached? Its threads act on the queue by the capability they hold.
+    fn is_of(&self, tid: u32) -> bool {
+        azos_sched::group::proc_tid(self.owner) == azos_sched::group::proc_tid(tid)
+    }
 }
 
 /// The attachments, by `ifindex - 1`, and the last generation each slot gave.
@@ -172,7 +179,7 @@ pub(crate) fn nicq_op(c: &mut Call) -> i64 {
             return e;
         }
     }
-    let cap: Cap<targets::NicQueue> = Cap::from_raw(CapHandle::from_raw(c.handle));
+    let cap: Cap<targets::NicQueue> = Cap::from_raw(CapHandle::from_word(c.handle).unwrap_or(azos_abi::cap::CAP_NULL));
     let r = azos_caps::cap_store::read_table(c.tid, |t| {
         if contained_ok { t.get_op_uncontained(cap, need, c.op) } else { t.get_op(cap, need, c.op) }
     });
@@ -222,11 +229,15 @@ fn errno_refusal(e: Refusal) -> i64 {
 /// [`QUEUE_NICQ_ATTACH`]: the interface's MAC, or the errno.
 fn attach(tid: u32, ifindex: IfIndex, queue: u8, rx_raw: u64, tx_raw: u64) -> Result<[u8; 6], i64> {
     let Some(i) = index(ifindex) else { return Err(Status::NoDevice.to_syscall_ret()) };
-    let (Ok(rx_raw), Ok(tx_raw)) = (u32::try_from(rx_raw), u32::try_from(tx_raw)) else {
+    // The frames of a taken interface go to its program, a signed stop's among them.
+    if azos_common::envelope::setting_held(azos_common::envelope::StopSetting::Nic { ifindex }) {
+        return Err(Status::Refused.to_syscall_ret());
+    }
+    let (Some(rx), Some(tx)) = (crate::caps::open_handle(tid, rx_raw).ok(), crate::caps::open_handle(tid, tx_raw).ok()) else {
         return Err(Status::Invalid.to_syscall_ret());
     };
-    let (rx_region, rx_bytes) = ring_region(tid, rx_raw, CapPerms::WRITE, 2).map_err(errno_region)?;
-    let (tx_region, tx_bytes) = ring_region(tid, tx_raw, CapPerms::READ, 2).map_err(errno_region)?;
+    let (rx_region, rx_bytes) = ring_region(tid, rx, CapPerms::WRITE, azos_decision::numbers::RingSite::NicQueue).map_err(errno_region)?;
+    let (tx_region, tx_bytes) = ring_region(tid, tx, CapPerms::READ, azos_decision::numbers::RingSite::NicQueue).map_err(errno_region)?;
     if rx_region == tx_region {
         return Err(Status::Invalid.to_syscall_ret());
     }
@@ -311,14 +322,14 @@ pub fn rx_end(ifindex: IfIndex) {
     }
 }
 
-/// [`QUEUE_NICQ_KICK`]: drain the transmit ring of `tid`'s attachment on
+/// [`QUEUE_NICQ_KICK`]: drain the transmit ring of the attachment `tid`'s process has on
 /// `ifindex` into the NIC.
 fn kick(tid: u32, ifindex: IfIndex) -> i64 {
     let Some(i) = index(ifindex) else { return Status::NotFound.to_syscall_ret() };
     let (gen, tx, mac) = {
         let mut t = ATTACHED.lock();
         match t[i].0.as_mut() {
-            Some(a) if a.owner == tid => {
+            Some(a) if a.is_of(tid) => {
                 if a.draining {
                     return Status::Busy.to_syscall_ret();
                 }
@@ -393,11 +404,11 @@ fn kick(tid: u32, ifindex: IfIndex) -> i64 {
     sent
 }
 
-/// [`QUEUE_NICQ_DETACH`]: give `tid`'s attachment on `ifindex` back.
+/// [`QUEUE_NICQ_DETACH`]: give the attachment `tid`'s process has on `ifindex` back.
 fn detach(tid: u32, ifindex: IfIndex) -> i64 {
     let Some(i) = index(ifindex) else { return Status::NotFound.to_syscall_ret() };
     let gen = match ATTACHED.lock()[i].0.as_ref() {
-        Some(a) if a.owner == tid => a.gen,
+        Some(a) if a.is_of(tid) => a.gen,
         _ => return Status::NotFound.to_syscall_ret(),
     };
     end(ifindex, Some(gen));

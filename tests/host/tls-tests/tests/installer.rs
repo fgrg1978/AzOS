@@ -7,7 +7,7 @@ mod common;
 
 use std::collections::BTreeMap;
 
-use azos_packages::update::{IoErr, Source, Store, NAME_BUF};
+use azos_packages::update::{FileHandle, IoErr, Source, Store, NAME_BUF};
 use azos_packages::{status, step, step_name, step_of, Cap, FetchErr, Packages, PkgMem, Read, Service, VolErr, Volume, Work};
 use azos_pkg::{Device, HwClass};
 use azos_topology::Topology;
@@ -21,19 +21,19 @@ struct Mem {
 }
 
 impl Store for Mem {
-    fn open_read(&mut self, _: &[u8]) -> Result<u32, IoErr> {
+    fn open_read(&mut self, _: &[u8]) -> Result<FileHandle, IoErr> {
         unreachable!("a fetch reads no stream")
     }
-    fn read(&mut self, _: u32, _: &mut [u8]) -> Result<usize, IoErr> {
+    fn read(&mut self, _: FileHandle, _: &mut [u8]) -> Result<usize, IoErr> {
         unreachable!()
     }
-    fn open_write(&mut self, _: &[u8]) -> Result<u32, IoErr> {
+    fn open_write(&mut self, _: &[u8]) -> Result<FileHandle, IoErr> {
         unreachable!()
     }
-    fn write(&mut self, _: u32, _: &[u8]) -> Result<(), IoErr> {
+    fn write(&mut self, _: FileHandle, _: &[u8]) -> Result<(), IoErr> {
         unreachable!()
     }
-    fn close(&mut self, _: u32) -> Result<(), IoErr> {
+    fn close(&mut self, _: FileHandle) -> Result<(), IoErr> {
         unreachable!()
     }
     fn remove(&mut self, _: &[u8]) -> Result<(), IoErr> {
@@ -42,7 +42,7 @@ impl Store for Mem {
     fn ensure_dir(&mut self, _: &[u8]) -> Result<(), IoErr> {
         unreachable!()
     }
-    fn entry(&mut self, _: &[u8], _: usize, _: &mut [u8; NAME_BUF]) -> Option<usize> {
+    fn entry(&mut self, _: &[u8], _: usize, _: &mut [u8; NAME_BUF]) -> Result<Option<usize>, IoErr> {
         unreachable!()
     }
 }
@@ -115,7 +115,7 @@ fn zeroed_work() -> Box<Work> {
 fn fetch(vol: Mem) -> ([u64; 4], Mem) {
     let mut work = zeroed_work();
     let mut topo = Box::new(Topology::empty());
-    let dev = Device { hwclass: HwClass::Sbc, abi: azos_abi::ABI_VERSION, epoch_floor: 0, api: &[] };
+    let dev = Device { hwclass: HwClass::Sbc, abi: azos_abi::ABI_VERSION, epoch_floor: 0, api: &[], floor: None };
     let mut svc = Service::new(vol, HttpsRemote::new(at(NOW)), &mut work, &mut topo, [7; 32], dev);
     let reply = svc.fetch();
     (reply, svc.vol)

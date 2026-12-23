@@ -46,9 +46,8 @@
 //! capability entries than the op allows, never more.
 //!
 //! Word 0 of the reply is the status: 0 means served, anything else is an
-//! [`IdlError`] status. It stays small and non-negative because the fast path
-//! shares reply word 0 with its error code. The return value follows, in the
-//! same shape as the arguments.
+//! [`IdlError`] status, small and non-negative. The return value follows, in
+//! the same shape as the arguments.
 //!
 //! A method's op number is its position in the trait, counted from 1. Op 0 is
 //! never valid, so a zeroed message is refused. When every method names
@@ -99,12 +98,13 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-pub const API_LEVEL: u16 = 1;
+pub const API_LEVEL: u16 = 3;
 
-pub use azos_abi::ipc_msg::{CapDesc, MsgDesc, CAP_MODE_DUP, CAP_MODE_MOVE, MSG_CAPS_MAX, MSG_VERSION, MSG_WORDS_MAX};
+pub use azos_abi::ipc_msg::{CapDesc, MsgDesc, CAP_MODE_DUP, CAP_MODE_MOVE, CAP_MODE_SAME_RIGHTS, MSG_CAPS_MAX, MSG_VERSION, MSG_WORDS_MAX};
 pub use azos_idl_macros::azos_interface;
 pub use azos_idl_macros::unstable_layout;
 
+use azos_abi::cap::{CapHandle, HandleWord};
 use core::marker::PhantomData;
 
 /// ABI ceiling for inline words. An interface's `words = W` cannot go past it.
@@ -231,17 +231,17 @@ pub trait RingTransport {
 /// the sender's handle goes stale, and the receiver gets its own.
 #[repr(transparent)]
 pub struct Cap<T> {
-    handle: u32,
+    handle: HandleWord,
     _t: PhantomData<fn() -> T>,
 }
 
 impl<T> Cap<T> {
     /// Handle from the raw value a libsys call returned.
-    pub const fn from_raw(handle: u32) -> Cap<T> {
+    pub const fn from_raw(handle: HandleWord) -> Cap<T> {
         Cap { handle, _t: PhantomData }
     }
     /// Raw handle value.
-    pub const fn raw(self) -> u32 {
+    pub const fn raw(self) -> HandleWord {
         self.handle
     }
 }
@@ -265,10 +265,10 @@ impl<T> core::fmt::Debug for Cap<T> {
 /// (a link in the warrant tree) that lapses at [`Lent::expiry_ns`]. Zero means
 /// it lapses with the server's own. The server keeps its handle.
 /// [`Lent::none`] sends no entry, so nothing is lent. Rights are never 0 here:
-/// 0 on the wire means "the sender's own".
+/// the kernel refuses an entry with 0 rights.
 #[repr(C)]
 pub struct Lent<T> {
-    handle: u32,
+    handle: HandleWord,
     rights: u16,
     present: bool,
     expiry_ns: u64,
@@ -281,16 +281,16 @@ impl<T> Lent<T> {
         Lent { handle: 0, rights: 0, present: false, expiry_ns: 0, _t: PhantomData }
     }
     /// Lend the server's `handle` with `rights` (`CapPerms` bits). Rights of 0
-    /// lend nothing. On the wire 0 means "the sender's own", which is not an
-    /// attenuation, so this fails closed.
-    pub const fn dup(handle: u32, rights: u16) -> Lent<T> {
+    /// lend nothing: the kernel refuses an entry with no rights, so this fails
+    /// closed earlier.
+    pub const fn dup(handle: HandleWord, rights: u16) -> Lent<T> {
         Lent::dup_until(handle, rights, 0)
     }
     /// [`Lent::dup`] that lapses at `expiry_ns`. Absolute nanoseconds on the
     /// MONO clock, as `Warrant::expiry_ns`. Zero lapses with the server's own
     /// capability. The kernel keeps the earlier of the two deadlines, so a
     /// lease cannot outlive its parent.
-    pub const fn dup_until(handle: u32, rights: u16, expiry_ns: u64) -> Lent<T> {
+    pub const fn dup_until(handle: HandleWord, rights: u16, expiry_ns: u64) -> Lent<T> {
         if rights == 0 { Lent::none() } else { Lent { handle, rights, present: true, expiry_ns, _t: PhantomData } }
     }
     /// Receiver's handle, if a capability was lent.
@@ -473,9 +473,9 @@ impl<'a> Writer<'a> {
         }
         self.w += 1;
     }
-    pub fn cap(&mut self, handle: u32) {
+    pub fn cap(&mut self, handle: HandleWord) {
         if let Some(s) = self.d.caps.get_mut(self.c) {
-            *s = CapDesc { handle, mode: CAP_MODE_MOVE, _pad: 0, rights: 0, expiry_ns: 0 };
+            *s = CapDesc { handle: CapHandle::from_wire(handle as u64).map_or(handle as u64, CapHandle::to_wire), mode: CAP_MODE_MOVE | CAP_MODE_SAME_RIGHTS, _pad: 0, rights: 0, _pad2: 0, expiry_ns: 0 };
         }
         self.c += 1;
     }
@@ -483,9 +483,9 @@ impl<'a> Writer<'a> {
     /// sender's. `expiry_ns` is the deadline, or 0 to lapse with the sender's
     /// own capability. The receiver gets an attenuated child. The sender keeps
     /// its handle.
-    pub fn cap_dup(&mut self, handle: u32, rights: u16, expiry_ns: u64) {
+    pub fn cap_dup(&mut self, handle: HandleWord, rights: u16, expiry_ns: u64) {
         if let Some(s) = self.d.caps.get_mut(self.c) {
-            *s = CapDesc { handle, mode: CAP_MODE_DUP, _pad: 0, rights, expiry_ns };
+            *s = CapDesc { handle: CapHandle::from_wire(handle as u64).map_or(handle as u64, CapHandle::to_wire), mode: CAP_MODE_DUP, _pad: 0, rights, _pad2: 0, expiry_ns };
         }
         self.c += 1;
     }
@@ -518,8 +518,8 @@ impl<'a> Reader<'a> {
         }
     }
     /// Next capability handle. Past `n_caps`, returns 0 and sticks a failure.
-    pub fn cap(&mut self) -> u32 {
-        let v = if self.c < self.d.n_caps as usize { self.d.caps.get(self.c).map(|c| c.handle) } else { None };
+    pub fn cap(&mut self) -> HandleWord {
+        let v = if self.c < self.d.n_caps as usize { self.d.caps.get(self.c).and_then(CapDesc::handle_word) } else { None };
         self.c += 1;
         match v {
             Some(v) => v,
@@ -528,18 +528,19 @@ impl<'a> Reader<'a> {
     }
     /// Mark the message malformed, when a value does not fit its type.
     pub fn fail(&mut self) { self.bad = true; }
-    /// Require at least `words` words and exactly `caps` capability entries.
-    /// Extra words are allowed. A register transport pads, and a newer client
-    /// at the same level may append. Extra capabilities are not: one that
-    /// nobody reads would leak.
+    /// Require at least `words` words, zero in every word past them, and
+    /// exactly `caps` capability entries. The padding is a register transport's,
+    /// which always carries the same count. A surplus word that is set asks for
+    /// something this op does not have, and a surplus capability would leak.
     pub fn expect(&self, words: usize, caps: usize) -> Result {
-        if (self.d.n_words as usize) < words || self.d.n_caps as usize != caps {
-            return Err(IdlError::Malformed);
+        match self.d.words.get(words..self.d.n_words as usize) {
+            Some(surplus) if surplus.iter().all(|&w| w == 0) && self.d.n_caps as usize == caps => Ok(()),
+            _ => Err(IdlError::Malformed),
         }
-        Ok(())
     }
     /// A reply needs at least `words` words and at most `caps` capability
-    /// entries. An op that sometimes skips the capability it usually returns
+    /// entries. Words past `words` are ignored, whatever they hold: a reply may
+    /// grow, and what it adds never changes what the first words mean. An op that sometimes skips the capability it usually returns
     /// ([`Lent`]) sends fewer. More are refused, as in [`Reader::expect`]: an
     /// unread capability would leak.
     pub fn expect_reply(&self, words: usize, caps: usize) -> Result {

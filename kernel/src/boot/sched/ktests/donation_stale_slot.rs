@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
-// The hook frees and refills the slot between the lookup and the donation lock. A boost that landed would stay for the new task's life.
+// The hook frees and refills the slot between the lookup and the slot lock. A floor that landed would stay for the new task's life.
 // Canary `donation-stale-slot-canary`: the lock does not check the slot's TID.
 
 use azos_sched::scheduler::idx_for_tid;
@@ -42,7 +42,7 @@ azos_ktest::ktest_late! {
             let tid = OLD.load(Ordering::Acquire);
             let Some(slot) = idx_for_tid(tid) else { return Err("the old task has no slot") };
             let mut fail = None;
-            azos_sched::scheduler::ktest_boost_between(tid, BOOST, || {
+            azos_sched::scheduler::ktest_stale_floor(tid, BOOST, || {
                 GO.store(true, Ordering::Release);
                 if let Err(e) = crate::ktest::wait("the old slot was never freed", || idx_for_tid(tid).is_none()) {
                     fail = Some(e);
@@ -65,7 +65,7 @@ azos_ktest::ktest_late! {
                 continue;
             }
             return if prio != Some(PRIO) {
-                Err("a boost for an exited TID raised the slot's new task")
+                Err("a floor for an exited TID raised the slot's new task")
             } else {
                 Ok(())
             };

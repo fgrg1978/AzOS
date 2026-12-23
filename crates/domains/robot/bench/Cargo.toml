@@ -12,3 +12,6 @@ azos_wcet = { workspace = true }
 azos_behavior = { workspace = true }
 azos_bench    = { workspace = true, features = ["all"] }
 azos_ext_api  = { workspace = true }
+
+[lints]
+workspace = true

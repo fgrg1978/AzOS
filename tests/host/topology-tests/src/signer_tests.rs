@@ -19,7 +19,7 @@ fn signer(name: &str, extra: &str) -> String {
 }
 
 fn grant(kind: CapKind, target: &'static [u8]) -> CapSpec<'static> {
-    CapSpec { kind, perms: CapPerms::RW, target: MaybeStr::from_bytes(target), transfer: false, ops: 0 }
+    CapSpec { kind, perms: CapPerms::RW, target: MaybeStr::from_bytes(target), transfer: false, actuator: false, ops: 0 }
 }
 
 #[test]

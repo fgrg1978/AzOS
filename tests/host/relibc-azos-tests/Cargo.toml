@@ -9,11 +9,13 @@ description = "Host-side tests for the pure helpers of the relibc platform layer
 # Run with:  cd tests/host/relibc-azos-tests && cargo test --release
 
 [dependencies]
+azos_limits = { package = "azos_limits_core", path = "../../../crates/core/limits/core" }
 azos_abi = { path = "../../../crates/core/abi" }
+
+azos_linux_abi = { path = "../../../crates/core/linux-abi" }
 
 [dev-dependencies]
 azos_crng = { path = "../../../crates/core/crypto/crng" }
-azos_linux_abi = { path = "../../../crates/core/linux-abi" }
 
 [profile.release]
 overflow-checks = true

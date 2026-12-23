@@ -34,6 +34,15 @@ fn bad_yuyv_size_gives_nothing() {
     assert_eq!(yuyv_luma(&[0; 16], 2, 4, &mut dst, 0, 8), None);
 }
 
+#[test]
+fn yuyv_size_overflow_refused() {
+    use azos_cam_ring::yuyv_luma;
+    let mut dst = [0u8; 16];
+    // `w * h` wraps to 0, so a wrapped size check would pass and the copy would run past both buffers.
+    assert_eq!(yuyv_luma(&[0; 16], usize::MAX / 4 + 1, 4, &mut dst, usize::MAX, 8), None);
+    assert_eq!(yuyv_luma(&[0; 16], usize::MAX / 8 + 1, 4, &mut dst, usize::MAX, 8), None, "only 2 * w * h wraps");
+}
+
 /// SOI, an APP0 and a DQT segment, then SOF0 for `w` x `h`.
 fn jpeg_head(w: u16, h: u16) -> Vec<u8> {
     let mut j = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x06, 1, 2, 3, 4, 0xff, 0xdb, 0x00, 0x04, 9, 9];

@@ -70,7 +70,7 @@ pub const LX: ForeignDriverEnv = ForeignDriverEnv {
     emul: "crates/drivers/lx/emul",
     server_crate: "userspace/services/lxsrv",
     server: "LXSRV.ELF",
-    window: ModuleWindow { base: azos_limits::LX_MODULE_WINDOW_BASE, size: azos_limits::LX_MODULE_WINDOW_SIZE },
+    window: ModuleWindow { base: azos_limits::AZ_MODULE_WINDOW_BASE, size: azos_limits::AZ_MODULE_WINDOW_SIZE },
     tokens: azos_limits::LX_MODULE_TOKENS,
     modules_per_server: azos_limits::LX_MODULES_PER_SERVER,
     licence: Licence::Gpl2Only,

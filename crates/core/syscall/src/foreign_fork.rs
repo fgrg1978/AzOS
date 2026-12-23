@@ -7,20 +7,24 @@
 //! own topology row, never from the parent's table. It runs the parent's
 //! image, so the row is the one `crate::seed_row` stored for the parent.
 //!
-//! The runtime names a file or a pipe by its raw handle. That table is
-//! copied copy-on-write, so [`child_setup`] rebuilds it at the parent's handles:
+//! The runtime names a file or a pipe by its handle word. That table is
+//! copied copy-on-write, so the child takes its parent's handle mask
+//! (`cap_store::inherit_handle_mask`) and [`child_setup`] rebuilds the
+//! capabilities at the parent's handles:
 //!
 //! 1. A file (not a directory-tree authority) or a pipe end is duplicated at
 //!    the parent's handle (`ops.dup` with the owner moved, or another
-//!    reference to the same pipe end). Any other entry is a placeholder, so
-//!    row seeding cannot occupy a slot the parent uses.
-//! 2. A minted row capability that matches a placeholder (kind, permissions,
+//!    reference to the same pipe end). Any other entry is a reservation: an
+//!    inert slot that resolves nothing and counts as no sender, so row seeding
+//!    cannot occupy a slot the parent uses.
+//! 2. A minted row capability that matches a reservation (kind, permissions,
 //!    resource) keeps that handle, and the fresh copy is dropped, so a handle
 //!    the parent looked up still names the same capability. Anything the
 //!    parent no longer holds, and anything that is not a plain root (a badge,
 //!    an op mask, or a deadline), keeps the slot it was minted in. A
-//!    placeholder would shed those caveats, so the parent's handle is stale.
-//! 3. Leftover placeholders are removed and keep their generation, so a later
+//!    reservation would shed those caveats, so the parent's handle is stale.
+//! 3. Once seeding ends, the matched reservations are filled and the leftover
+//!    ones are freed with their generation, so a later
 //!    grant in that slot is newer. A parent handle for something the child
 //!    does not hold stays stale.
 //!
@@ -42,12 +46,14 @@
 //! table (`memobj`), then the child's table. This runs in the parent before
 //! the child can run. Siblings share one table, so a close between chunks can
 //! omit a descriptor. A close, unmap, move, or revoke of a mapped `Cap<Shm>`
-//! during the copy fails the fork with `Again`, and the child never runs.
+//! during the copy fails the fork with `Again`, and the child never runs. So
+//! does a revoke of any copied capability; one with a `QUOTA` fails it with `CapPerms`.
 
 use azos_abi::cap::ty;
 use azos_abi::cap::{CapHandle, CapPerms, CapType};
 use azos_abi::error::Status;
-use azos_caps::cap::{Warrant, MAX_CAPS_PER_TASK};
+use azos_caps::cap::{CapError, Warrant, MAX_CAPS_PER_TASK};
+use azos_caps::cap_store::ForkAt;
 use core::sync::atomic::Ordering;
 
 use crate::seed_row::{record_row, row_of};
@@ -56,7 +62,6 @@ use crate::seed_row::{record_row, row_of};
 const CHUNK: usize = 16;
 /// Parent entries a row capability may take over. Past this many, it keeps the slot it was minted in.
 const CANDIDATES: usize = 64;
-const WORDS: usize = MAX_CAPS_PER_TASK.div_ceil(64);
 
 /// Build `child`'s table from `parent`'s descriptors and their shared row. If a
 /// duplicate fails, the fork fails with that error and the child never runs.
@@ -68,31 +73,37 @@ pub(crate) fn child_setup(parent: u32, child: u32) -> Result<(), Status> {
         return Err(Status::NoMemory);
     }
     let row_kinds = row.map_or(0u64, row_kind_mask);
-    let mut placeholder = [0u64; WORDS];
-    let mut cand = [(CapHandle::from_raw(0), CapPerms::NONE, 0u32); CANDIDATES];
+    let mut cand = [(azos_abi::cap::CAP_NULL, CapPerms::NONE, 0u32); CANDIDATES];
+    let mut taken = [false; CANDIDATES];
     let mut ncand = 0usize;
 
     let t_ph = azos_sched::prof::t();
     let mut from = 0usize;
     loop {
-        let mut chunk = [(CapHandle::from_raw(0), CapPerms::NONE, 0u32); CHUNK];
+        let mut chunk = [(azos_abi::cap::CAP_NULL, CapPerms::NONE, 0u32); CHUNK];
         let Some((n, next)) =
             azos_caps::cap_store::with_table(parent, |t| t.scan(from, &mut chunk, |_| true))
         else {
             return Err(Status::NoMemory);
         };
-        // Each duplicate runs with no table lock. Placeholders for the chunk then take one hold of the child's table.
+        // Each duplicate runs with no table lock. Reservations for the chunk then take one hold of the child's table.
         let mut keep = [false; CHUNK];
-        for (k, &(h, perms, res)) in chunk[..n].iter().enumerate() {
+        for (k, &(h, _, res)) in chunk[..n].iter().enumerate() {
             let kind = CapType::from_raw(h.kind()).unwrap_or(CapType::NULL);
             if inherits(parent, kind, res) {
-                inherit_one(parent, child, h, perms, kind, res)?;
+                inherit_one(parent, child, h, kind, res)?;
             } else {
                 keep[k] = true;
             }
         }
         let placed = azos_caps::cap_store::with_table(child, |t| {
-            chunk[..n].iter().zip(keep).all(|(&(h, perms, res), k)| !k || t.install_at(h, perms, res, &Warrant::ROOT))
+            chunk[..n].iter().zip(keep).all(|(&(h, perms, res), k)| {
+                !k || if cfg!(feature = "native-fork-copy-canary") {
+                    t.install_at(h, perms, res, &Warrant::ROOT)
+                } else {
+                    t.reserve_at(h, perms, res)
+                }
+            })
         });
         if placed != Some(true) {
             return Err(Status::NoMemory);
@@ -101,8 +112,6 @@ pub(crate) fn child_setup(parent: u32, child: u32) -> Result<(), Status> {
             if !k {
                 continue;
             }
-            let s = h.slot() as usize;
-            placeholder[s / 64] |= 1 << (s % 64);
             // Only a plain root can stand in for a row capability. The slot
             // has no badge, caveat, or warrant of its own.
             if row_kinds & (1u64 << (h.kind() & 63)) != 0
@@ -124,24 +133,26 @@ pub(crate) fn child_setup(parent: u32, child: u32) -> Result<(), Status> {
     if let Some(row) = row {
         record_row(child, row);
         let filter = azos_sched::scheduler::current_syscall_filter();
-        seed_child_row(child, row, &filter, &mut placeholder, &mut cand[..ncand]);
+        seed_child_row(child, row, &filter, &mut cand[..ncand], &mut taken[..ncand]);
     }
 
     azos_sched::prof::add(9, t_ph);
     let t_ph = azos_sched::prof::t();
-    // Clear a parent handle the child does not hold, so that handle stays stale in the child.
+    // The row capabilities that took a reserved slot go live there, the other reservations are freed
+    // with the parent's generation, so a parent handle the child does not hold stays stale in it.
     #[cfg(not(feature = "native-fork-copy-canary"))]
     {
-        let _ = azos_caps::cap_store::with_table(child, |t| {
-            for (w, bits) in placeholder.iter().enumerate() {
-                let mut b = *bits;
-                while b != 0 {
-                    let s = w * 64 + b.trailing_zeros() as usize;
-                    b &= b - 1;
-                    t.clear_slot(s);
-                }
-            }
+        let ok = azos_caps::cap_store::with_table(child, |t| {
+            let filled = cand[..ncand]
+                .iter()
+                .zip(&taken[..ncand])
+                .all(|(&(h, perms, res), &took)| !took || t.fill_reserved(h, perms, res, &Warrant::ROOT));
+            t.release_reserved_all();
+            filled
         });
+        if ok != Some(true) {
+            return Err(Status::NoMemory);
+        }
     }
     azos_sched::prof::add(10, t_ph);
     Ok(())
@@ -166,18 +177,18 @@ fn inherits(parent: u32, kind: CapType, res: u32) -> bool {
 /// Give `child` the parent's mapped `Cap<Shm>` `h` (reference `r`) at the same
 /// handle and address. Later maps cannot land on it, teardown leaves the
 /// frames alone, and a failed step undoes what it did.
-fn inherit_shm(parent: u32, child: u32, h: CapHandle, perms: CapPerms, r: u32, warrant: &Warrant) -> Result<(), Status> {
+fn inherit_shm(parent: u32, child: u32, h: CapHandle, r: u32) -> Result<(), Status> {
     // A volatile object is not purged while the child's leaves are copied
     // and booked. A purged object is not inherited.
     let pinned = azos_ipc::memobj::memobj_pin_for_map(r).map_err(|_| Status::Again)?;
-    let inherited = inherit_shm_pinned(parent, child, h, perms, r, warrant);
+    let inherited = inherit_shm_pinned(parent, child, h, r);
     if pinned {
         azos_ipc::memobj::memobj_frames_unpin(r);
     }
     inherited
 }
 
-fn inherit_shm_pinned(parent: u32, child: u32, h: CapHandle, perms: CapPerms, r: u32, warrant: &Warrant) -> Result<(), Status> {
+fn inherit_shm_pinned(parent: u32, child: u32, h: CapHandle, r: u32) -> Result<(), Status> {
     use azos_ipc::memobj::{self, MemObjError};
     let Ok(Some((va, pages))) = memobj::memobj_mapping_of_ref(parent, r) else { return Err(Status::Again) };
     let (Some(parent_space), Some(child_space)) = (azos_sched::task_aspace(parent), azos_sched::task_aspace(child)) else {
@@ -216,7 +227,8 @@ fn inherit_shm_pinned(parent: u32, child: u32, h: CapHandle, perms: CapPerms, r:
     // back in the other order: the booking, the record with its leaves,
     // then the reference.
     let recorded = azos_mm::pager::reserve_obj(child_space, va, end, r).is_ok();
-    if !recorded || azos_caps::cap_store::with_table(child, |t| t.install_at(h, perms, r, warrant)) != Some(true) {
+    let copied = if recorded { copy_cap(parent, child, h, r) } else { Err(Status::NoMemory) };
+    if copied.is_err() {
         let _ = memobj::memobj_unmap_begin_ref(child, r);
         if recorded {
             let _ = azos_mm::pager::release_range(child_space, va, end);
@@ -225,22 +237,26 @@ fn inherit_shm_pinned(parent: u32, child: u32, h: CapHandle, perms: CapPerms, r:
         }
         memobj::memobj_unmap_end_ref(child, r);
         release_child();
-        return Err(Status::NoMemory);
     }
-    Ok(())
+    copied
+}
+
+/// The child's copy of `parent`'s `h`, at the same handle and naming `resource`.
+fn copy_cap(parent: u32, child: u32, h: CapHandle, resource: u32) -> Result<(), Status> {
+    match azos_caps::cap_store::fork_copy(parent, h, child, resource, ForkAt::SameHandle, || {}) {
+        Ok(_) => Ok(()),
+        Err(CapError::MissingPerms) => Err(Status::CapPerms),
+        Err(CapError::NoSpace) => Err(Status::NoMemory),
+        Err(_) => Err(Status::Again),
+    }
 }
 
 /// Give `child` its own reference to what `parent`'s `h` names, at the same handle.
-fn inherit_one(parent: u32, child: u32, h: CapHandle, perms: CapPerms, kind: CapType, res: u32) -> Result<(), Status> {
-    // The copy stays a sibling in the warrant tree, so a fork drops neither a revoke nor a deadline or quota.
-    // A handle revoked since the scan is not inherited.
-    let Some(warrant) = azos_caps::cap_store::read_table(parent, |t| t.warrant_of(h)).flatten() else {
-        return Err(Status::Again);
-    };
-    let installed = match kind {
-        ty::SHM => return inherit_shm(parent, child, h, perms, res, &warrant),
-        // The console is one kernel object. The child holds it at the parent's handle and warrant place.
-        ty::CONSOLE => azos_caps::cap_store::with_table(child, |t| t.install_at(h, perms, res, &warrant)) == Some(true),
+fn inherit_one(parent: u32, child: u32, h: CapHandle, kind: CapType, res: u32) -> Result<(), Status> {
+    let resource = match kind {
+        ty::SHM => return inherit_shm(parent, child, h, res),
+        // One kernel object, which a console handle of any task names.
+        ty::CONSOLE => res,
         _ => {
             let Some(ops) = crate::file_ops::file_ops() else { return Err(Status::NoMemory) };
             let nfd = ops.dup(res as i32);
@@ -251,17 +267,18 @@ fn inherit_one(parent: u32, child: u32, h: CapHandle, perms: CapPerms, kind: Cap
                 let _ = ops.close(nfd as i32);
                 return Err(Status::NoMemory);
             }
-            // The child owns it from here, so its exit closes it if the install fails.
-            azos_caps::cap_store::with_table(child, |t| t.install_at(h, perms, nfd as u32, &warrant)) == Some(true)
+            // The child owns it from here, so its exit closes it if the copy fails.
+            nfd as u32
         }
     };
-    if installed { Ok(()) } else { Err(Status::NoMemory) }
+    copy_cap(parent, child, h, resource)
 }
 
 /// The candidate that is exactly `(kind, perms, res)`, searched from `cursor`.
 /// Rows mint in a fixed order, so the next search is usually one step.
 fn find_candidate(
     cand: &[(CapHandle, CapPerms, u32)],
+    taken: &[bool],
     cursor: &mut usize,
     kind: CapType,
     perms: CapPerms,
@@ -271,7 +288,7 @@ fn find_candidate(
     for k in 0..n {
         let i = (*cursor + k) % n;
         let (h, p, r) = cand[i];
-        if r == res && h.kind() == kind.raw() && p == perms {
+        if !taken[i] && r == res && h.kind() == kind.raw() && p == perms {
             *cursor = i + 1;
             return Some(i);
         }
@@ -394,27 +411,27 @@ fn template_put(row: usize, n: usize, ents: &[TEnt; TMAX]) {
 
 /// Seed `child` from row `row` under the parent's `filter`. Use the template
 /// where it has an answer, otherwise the minters, and record a template on
-/// the row's first fork. A capability that matches a parent placeholder keeps
-/// that slot.
+/// the row's first fork. A capability that matches a parent reservation keeps
+/// that slot, marked in `taken`.
 fn seed_child_row(
     child: u32,
     row: usize,
     filter: &azos_sched::filter::SyscallFilter,
-    placeholder: &mut [u64; WORDS],
-    cand: &mut [(CapHandle, CapPerms, u32)],
+    cand: &[(CapHandle, CapPerms, u32)],
+    taken: &mut [bool],
 ) {
     let Some(topo) = azos_topology::get() else { return };
     let Some(task) = topo.tasks().get(row) else { return };
     let specs = topo.caps_of(task);
     let n = specs.len();
     let tpl = if n <= TMAX { template_get(row) } else { None };
-    let mut al = Aligner { cand, cursor: 0, placeholder };
+    let mut al = Aligner { cand, taken, cursor: 0 };
     let mut remint = [false; TMAX];
     if let Some(tpl) = tpl {
         // One hold of the child's table for every entry the template answers.
         let _ = azos_caps::cap_store::with_table(child, |t| {
             for (i, cap) in specs.iter().enumerate() {
-                if crate::spawn::withheld(cap, filter) {
+                if crate::spawn::withheld(cap, filter) || azos_topology::signed::launch_grant_withheld(topo, cap) {
                     continue;
                 }
                 let e = tpl.ents[i];
@@ -433,7 +450,7 @@ fn seed_child_row(
         });
         for (i, cap) in specs.iter().enumerate() {
             if remint[i] {
-                let _ = mint_one(child, cap, &mut al);
+                let _ = mint_one(child, row, cap, &mut al);
             }
         }
         return;
@@ -441,10 +458,10 @@ fn seed_child_row(
     // No template: every minter, recording what each pure kind produced.
     let mut ents = [TENT_NONE; TMAX];
     for (i, cap) in specs.iter().enumerate() {
-        if crate::spawn::withheld(cap, filter) {
+        if crate::spawn::withheld(cap, filter) || azos_topology::signed::launch_grant_withheld(topo, cap) {
             continue;
         }
-        let got = mint_one(child, cap, &mut al);
+        let got = mint_one(child, row, cap, &mut al);
         if i < TMAX && !azos_caps::cap::objref::is_packed_kind(cap.kind.into()) {
             ents[i] = match got {
                 Some((kind, perms, res)) => {
@@ -459,34 +476,33 @@ fn seed_child_row(
     }
 }
 
-/// Finds the parent placeholder that is exactly a minted row capability ([`find_candidate`]).
+/// Finds the parent reservation that is exactly a minted row capability ([`find_candidate`]).
 struct Aligner<'a> {
-    cand: &'a mut [(CapHandle, CapPerms, u32)],
+    cand: &'a [(CapHandle, CapPerms, u32)],
+    taken: &'a mut [bool],
     cursor: usize,
-    placeholder: &'a mut [u64; WORDS],
 }
 
 impl Aligner<'_> {
-    /// True when a parent placeholder is exactly `(kind, perms, res)`. It stays, and it is no longer a placeholder.
+    /// True when a parent reservation is exactly `(kind, perms, res)`. It is filled with that capability once seeding ends.
     fn take(&mut self, kind: CapType, perms: CapPerms, res: u32) -> bool {
-        let Some(i) = find_candidate(self.cand, &mut self.cursor, kind, perms, res) else {
+        let Some(i) = find_candidate(self.cand, self.taken, &mut self.cursor, kind, perms, res) else {
             return false;
         };
-        let s = self.cand[i].0.slot() as usize;
-        self.cand[i].0 = CapHandle::from_raw(0); // taken: kind Null matches nothing
-        self.placeholder[s / 64] &= !(1 << (s % 64));
+        self.taken[i] = true;
         true
     }
 }
 
-/// Mint one row capability into `child`. If a parent placeholder is already that capability, drop the fresh mint.
+/// Mint one row capability into `child`. If a parent reservation is already that capability, drop the fresh mint.
 fn mint_one(
     child: u32,
+    row: usize,
     cap: &azos_topology::CapSpec<'_>,
     al: &mut Aligner<'_>,
 ) -> Option<(CapType, CapPerms, u32)> {
     let azos_ipc::cap_seed::SeedOutcome::Minted(m) =
-        azos_ipc::cap_seed::seed_one_cap_ops(child, cap.kind, cap.grant_perms(), cap.target.as_str(), cap.ops)
+        azos_ipc::cap_seed::seed_row_cap_ops(child, row, cap.kind, cap.grant_perms(), cap.target.as_str(), cap.ops)
     else {
         return None;
     };

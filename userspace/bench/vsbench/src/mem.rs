@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Memory lanes: map/unmap, first-touch faults and the kernel's user-memory accesses.
-use crate::bench_core::{batch, ns_per_op, Abi, Mem, Uaccess, N_UA, UA_FILE_BYTES, rdtime, N_FAULT_PAGES, N_MEM, N_MEM_ROUNDS, PAGE};
+use crate::bench_core::{batch, ns_per_op, Abi, Mem, Uaccess, N_UA, N_UA_BIG, UA_BIG_BYTES, UA_FILE_BYTES, rdtime, N_FAULT_PAGES, N_MEM, N_MEM_ROUNDS, PAGE};
 use crate::{report, fail_line};
 
 pub(crate) fn mem_lanes(abi: &(impl Abi + Mem), floor_ns: u64) {
@@ -24,6 +24,8 @@ pub(crate) fn mem_lanes(abi: &(impl Abi + Mem), floor_ns: u64) {
     // Map and touch one byte per page, both timed. AzOS `sys_mmap` (`crates/core/syscall/src/handlers.rs`) populates with ACCESSED|DIRTY, so a touch-only window is a store. Linux demand-pages. The number is usable memory, paid wherever each kernel pays it.
     let len = N_FAULT_PAGES * PAGE;
     let mut failed_touch = false;
+    #[cfg(all(feature = "azos", feature = "pmm-counters"))]
+    let pmm_tid = crate::abi_azos::pmm_begin();
     let t_ready = batch(N_MEM_ROUNDS, || {
         match abi.map(len) {
             Err(_) => failed_touch = true,
@@ -38,6 +40,8 @@ pub(crate) fn mem_lanes(abi: &(impl Abi + Mem), floor_ns: u64) {
             }
         }
     });
+    #[cfg(all(feature = "azos", feature = "pmm-counters"))]
+    crate::abi_azos::pmm_end(pmm_tid);
     if failed_touch {
         abi.write(b"[VSBENCH] map+touch: FAILED, no number\n");
     } else {
@@ -87,8 +91,8 @@ const UA_CSTR_HEAD: &[u8] = b"/vsbnx";
 const UA_CSTR_LONG: usize = 256;
 
 /// The kernel's user-memory accesses, the same call on both sides ([`crate::bench_core::Uaccess`]).
-/// `uaccess-get-u32` is a futex wait whose word does not match (`Again`): one 4-byte read and nothing else. `uaccess-cstr-7` / `-256` is `stat` of a missing first component, 7 and 256 bytes with the NUL. `NotFound` is required. The difference is 249 bytes of string copy. `uaccess-read-8` / `-4k` / `-64k` is open + read from the start + close of a RAM file. The differences are the copy out of 4,088 and 65,528 bytes (on AzOS also the bounce through the kernel's 4 KiB buffer, and from 4 KiB on, one call per 4 KiB).
-pub(crate) fn uaccess_lanes<U: Abi + Uaccess>(abi: &U, floor_ns: u64) {
+/// `uaccess-get-u32` is a futex wait whose word does not match (`Again`): one 4-byte read and nothing else. `uaccess-cstr-7` / `-256` is `stat` of a missing first component, 7 and 256 bytes with the NUL. `NotFound` is required. The difference is 249 bytes of string copy. `uaccess-read-8` / `-4k` / `-64k` is open + read from the start + close of a RAM file. The differences are the copy out of 4,088 and 65,528 bytes.
+pub(crate) fn uaccess_lanes<U: Abi + Mem + Uaccess>(abi: &U, floor_ns: u64) {
     static WORD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
     let mut rc = 0i64;
     let t = batch(N_UA, || rc = abi.ua_get(&WORD, 1));
@@ -115,6 +119,8 @@ pub(crate) fn uaccess_lanes<U: Abi + Uaccess>(abi: &U, floor_ns: u64) {
         }
     }
 
+    file_read_1m_lane(abi, floor_ns);
+
     if let Err(e) = abi.ua_file_setup() {
         fail_line(abi, b"uaccess-read setup", e);
         return;
@@ -134,4 +140,38 @@ pub(crate) fn uaccess_lanes<U: Abi + Uaccess>(abi: &U, floor_ns: u64) {
             report(abi, label, t, N_UA, floor_ns);
         }
     }
+}
+
+/// `file-read-1m`: 1 MiB from the start of an open RAM file into memory that is already there. The copy is the cost, so a
+/// second one through a kernel buffer shows here.
+fn file_read_1m_lane<U: Abi + Mem + Uaccess>(abi: &U, floor_ns: u64) {
+    const BYTE: u8 = 0x5A;
+    let base = match abi.map(UA_BIG_BYTES as u64) {
+        Ok(b) => b,
+        Err(e) => { fail_line(abi, b"file-read-1m buffer", e); return; }
+    };
+    // SAFETY: the mapping just made, which only this function names, until the unmap below.
+    let buf = unsafe { core::slice::from_raw_parts_mut(base as *mut u8, UA_BIG_BYTES) };
+    buf.fill(BYTE);
+    match abi.ua_big_open(buf) {
+        Err(e) => fail_line(abi, b"file-read-1m setup", e),
+        Ok(h) => {
+            buf.fill(0);
+            let mut err = 0i64;
+            let t = batch(N_UA_BIG, || {
+                if err == 0 {
+                    if let Err(e) = abi.ua_big_read(h, buf) { err = e; }
+                }
+            });
+            abi.ua_big_close(h);
+            if err != 0 {
+                fail_line(abi, b"file-read-1m", err);
+            } else if buf.iter().any(|&b| b != BYTE) {
+                fail_line(abi, b"file-read-1m (wrong bytes)", 0);
+            } else {
+                report(abi, b"file-read-1m", t, N_UA_BIG, floor_ns);
+            }
+        }
+    }
+    let _ = abi.unmap(base, UA_BIG_BYTES as u64);
 }

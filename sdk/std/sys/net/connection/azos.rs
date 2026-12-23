@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `std::net` over the native socket ops (`azos_stdrt::net`): a socket is a `Cap<Socket>`, a call is one `invoke`, and a failure is a negative result (no descriptor, no `errno`).
-//! Waits are polls with an absolute sleep between looks (no blocking receive), so a timeout is exact to a few ms. The stack has TCP over IPv6, the 28-byte form is already encoded, and the connect call is made, but the ops read a 16-byte `sockaddr_in`, so it works the day the kernel reads that form.
+//! `std::net` over the network objects the program's row lets it make (`azos_stdrt::net`): a call is one `invoke`, and a failure is a negative result (no descriptor, no `errno`). A program with no network grant is `PermissionDenied`.
+//! Waits are polls with an absolute sleep between looks (no blocking receive), so a timeout is exact to a few ms. A dial waits in the kernel.
 
 use super::each_addr;
 use crate::fmt;
@@ -9,7 +9,7 @@ use crate::io::{self, BorrowedCursor, IoSlice, IoSliceMut};
 use crate::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, ToSocketAddrs};
 use crate::sync::Mutex;
 use crate::sys::unsupported;
-use crate::time::{Duration, Instant};
+use crate::time::Duration;
 use azos_stdrt::net as rt;
 use azos_stdrt::netpure;
 
@@ -39,22 +39,16 @@ pub struct TcpStream {
 impl TcpStream {
     pub fn connect<A: ToSocketAddrs>(addr: A) -> io::Result<TcpStream> {
         each_addr(addr, |a| {
-            let sock = rt::Socket::new(a.is_ipv6(), true).map_err(io_err)?;
-            sock.connect(&to_addr(a)).map_err(io_err)?;
+            let sock = rt::Socket::dial(&to_addr(a), None).map_err(io_err)?;
             Ok(TcpStream { sock, peer: Some(*a) })
         })
     }
 
-    /// The stack's handshake budget is the bound (connect blocks in the kernel), so a shorter `timeout` cannot cut it. Failure after `timeout` is `TimedOut`, not a refusal.
     pub fn connect_timeout(addr: &SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
-        timeout_ns(Some(timeout))?;
-        let start = Instant::now();
-        let sock = rt::Socket::new(addr.is_ipv6(), true).map_err(io_err)?;
-        match sock.connect(&to_addr(addr)) {
-            Ok(()) => Ok(TcpStream { sock, peer: Some(*addr) }),
-            Err(_) if start.elapsed() >= timeout => Err(io::Error::from(io::ErrorKind::TimedOut)),
-            Err(k) => Err(io_err(k)),
-        }
+        let ns = timeout_ns(Some(timeout))?;
+        let deadline = ns.map(|ns| azos_stdrt::time::now_ns().saturating_add(ns));
+        let sock = rt::Socket::dial(&to_addr(addr), deadline).map_err(io_err)?;
+        Ok(TcpStream { sock, peer: Some(*addr) })
     }
 
     pub fn set_read_timeout(&self, d: Option<Duration>) -> io::Result<()> {
@@ -181,7 +175,7 @@ impl fmt::Debug for TcpStream {
     }
 }
 
-/// IPv4 listener: `NODE_BIND` and `NODE_LISTEN` on a stream socket, `NODE_ACCEPT` per connection. `accept` waits unless the listener is nonblocking (`WouldBlock`).
+/// IPv4 listener. `accept` waits unless the listener is nonblocking (`WouldBlock`).
 pub struct TcpListener {
     sock: rt::Socket,
     local: SocketAddr,
@@ -197,11 +191,10 @@ impl TcpListener {
             if a.is_ipv6() {
                 return Err(io::const_error!(
                     io::ErrorKind::Unsupported,
-                    "TcpListener: the socket ops read a 16-byte sockaddr_in"
+                    "TcpListener: this port listens on IPv4 only"
                 ));
             }
-            let sock = rt::Socket::new(false, true).map_err(io_err)?;
-            let port = sock.listen(&to_addr(a)).map_err(io_err)?;
+            let (sock, port) = rt::Socket::listener(&to_addr(a)).map_err(io_err)?;
             let mut local = *a;
             local.set_port(port);
             Ok(TcpListener { sock, local })
@@ -254,6 +247,7 @@ impl fmt::Debug for TcpListener {
     }
 }
 
+/// A UDP port. The native object has no peer of its own, so a connected socket keeps it here.
 pub struct UdpSocket {
     sock: rt::Socket,
     local: SocketAddr,
@@ -273,8 +267,7 @@ impl UdpSocket {
     pub fn bind<A: ToSocketAddrs>(addr: A) -> io::Result<UdpSocket> {
         each_addr(addr, |a| {
             udp_v4(a)?;
-            let sock = rt::Socket::new(false, false).map_err(io_err)?;
-            let port = sock.bind(&to_addr(a)).map_err(io_err)?;
+            let (sock, port) = rt::Socket::port(&to_addr(a)).map_err(io_err)?;
             let mut local = *a;
             local.set_port(port);
             Ok(UdpSocket { sock, local, peer: Mutex::new(None) })
@@ -398,7 +391,7 @@ impl UdpSocket {
     }
 
     pub fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
-        self.sock.recv(buf).map_err(io_err)
+        self.sock.recv_of(buf, &to_addr(&self.peer_addr()?)).map_err(io_err)
     }
 
     pub fn peek(&self, _: &mut [u8]) -> io::Result<usize> {
@@ -406,13 +399,13 @@ impl UdpSocket {
     }
 
     pub fn send(&self, buf: &[u8]) -> io::Result<usize> {
-        self.sock.send(buf).map_err(io_err)
+        self.send_to(buf, &self.peer_addr()?)
     }
 
+    /// Only sets the peer of `send` and `recv`.
     pub fn connect<A: ToSocketAddrs>(&self, addr: A) -> io::Result<()> {
         each_addr(addr, |a| {
             udp_v4(a)?;
-            self.sock.connect(&to_addr(a)).map_err(io_err)?;
             *self.peer.lock().unwrap_or_else(|e| e.into_inner()) = Some(*a);
             Ok(())
         })

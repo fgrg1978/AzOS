@@ -6,10 +6,12 @@ crates/core/{abi,idl,idl-macros,limits,azos-config,config,common,rings,bytepipe,
 tests/host/{abi,idl,rings,bytepipe,config,names}-tests/**	core-abi
 Documentation/{abi,idl}.md	core-abi
 tests/fuzz/config-fuzz/**	core-abi
-tools/build/{syscall_defs,export_kernel_consts}.py	core-abi
+tools/build/{syscall_defs,export_kernel_consts,gen_abi_tables}.py	core-abi
 tools/lint/abi_snapshot.*	core-abi
+tools/lint/abi_{numbers,stride}_lint.py	core-abi
 tools/lint/service_*	core-abi
 tests/host/audit-tests/**	core-abi
 userspace/services/audref/Kconfig.audit	core-abi
 tools/gate/rows/core-abi.{sh,tsv,d/**}	core-abi
 tools/lint/areas/core-abi/**	core-abi
+tools/lint/handle_cast*	core-abi

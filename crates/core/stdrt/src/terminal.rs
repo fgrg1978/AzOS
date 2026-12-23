@@ -38,8 +38,8 @@ pub const LINE_MAX: usize = 255;
 /// Bit 16 of a chunk's word 0: the line exists (`azos_term::pack_chunk`).
 const CHUNK_VALID: u64 = 1 << 16;
 
-/// Endpoint call. Request in `*msg`, reply written over it, 0 when answered.
-pub type Call<'a> = &'a mut dyn FnMut(&mut MsgDesc) -> isize;
+/// Endpoint call. Request in `*msg`, reply written over it.
+pub type Call<'a> = &'a mut dyn FnMut(&mut MsgDesc) -> Result<(), azos_abi::error::Status>;
 
 /// One call: header `op`, then `args`. Reply words after the status, or `None`
 /// when the call failed or the server refused it (no focus, or a revoked badge).
@@ -47,7 +47,7 @@ fn call(c: Call<'_>, op: u64, args: &[u64]) -> Option<MsgDesc> {
     let mut m = MsgDesc { version: MSG_VERSION, n_words: 1 + args.len() as u8, ..MsgDesc::default() };
     m.words[0] = (TERMINAL_ID as u64) << 32 | LEVEL << 16 | op;
     m.words[1..1 + args.len()].copy_from_slice(args);
-    (c(&mut m) == 0 && m.words[0] == 0).then_some(m)
+    (c(&mut m).is_ok() && m.words[0] == 0).then_some(m)
 }
 
 /// Window size, `(columns, rows)`.

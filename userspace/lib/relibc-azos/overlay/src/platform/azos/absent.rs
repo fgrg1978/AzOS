@@ -7,7 +7,7 @@
 //! `ptrace` needs a thread-control warrant. The calls return `ENOSYS`, so a
 //! program sees a missing facility.
 
-use super::{check, nosys, Sys};
+use super::{errno_of, nosys, Sys};
 #[expect(deprecated, reason = "The platform imports the POSIX timer type required by the relibc signal trait")]
 use crate::header::sys_time::itimerval;
 use crate::{
@@ -39,10 +39,11 @@ impl PalSignal for Sys {
     /// probe form, so signal 0 and process groups are refused.
     fn kill(pid: pid_t, sig: c_int) -> Result<()> {
         use azos_libsys::StopReason;
-        let (how, reason) = match sig {
-            s if s == SIGKILL as c_int => (azos_libsys::KILL_FORCE, StopReason::OPERATOR),
-            s if s == SIGTERM as c_int => (azos_libsys::KILL_REQUEST, StopReason::OPERATOR),
-            1..64 => (azos_libsys::KILL_REQUEST, StopReason::OPERATOR.with_tag(sig as u8)),
+        use azos_libsys::domain::Stop;
+        let how = match sig {
+            s if s == SIGKILL as c_int => Stop::force(StopReason::OPERATOR),
+            s if s == SIGTERM as c_int => Stop::request(StopReason::OPERATOR),
+            1..64 => Stop::request(StopReason::OPERATOR.with_tag(sig as u8)),
             _ => return nosys(),
         };
         if pid <= 0 {
@@ -50,10 +51,7 @@ impl PalSignal for Sys {
         }
         // A domain handle exists only for a child this process has not reaped.
         let Some(domain) = super::proc::child_domain(pid) else { return Err(Errno(ESRCH)) };
-        match check(azos_libsys::domain_stop(domain, how, reason, 0))? {
-            0 => Err(Errno(ESRCH)),
-            _ => Ok(()),
-        }
+        azos_libsys::domain::stop(domain, how).map(|_| ()).map_err(errno_of)
     }
 
     fn sigqueue(_pid: pid_t, _sig: c_int, _val: sigval) -> Result<()> {

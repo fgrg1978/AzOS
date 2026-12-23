@@ -183,6 +183,108 @@ fn riscv64_trap_returns_publish_the_root_before_csrw_satp() {
     assert!(at(&native, "sd   a0, 0(t3)") < at(&native, "csrw satp, a0"), "the native return installs before it publishes");
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Step {
+    /// `context_saving` cleared: another CPU may run the old task, end it and free its root.
+    Release,
+    /// This CPU's published root names the new one.
+    Publish,
+    /// This CPU stops walking the old one.
+    Install,
+}
+
+/// (file, comment mark, publish, install, the line that makes the install effective).
+const SWITCHES: [(&str, &str, &str, &str, &str); 4] = [
+    ("kernel/src/entry/aarch64/asm/context_switch.S", "//", "str  x16, [x15, x12, lsl #3]", "msr TTBR0_EL1, x10", "isb"),
+    ("kernel/src/entry/riscv64/asm/context_switch.S", "#", "sd   t1, 0(t3)", "csrw satp, t1", "csrw satp, t1"),
+    ("kernel/src/entry/riscv64/asm/context_switch_rvv.S", "#", "sd   t1, 0(t3)", "csrw satp, t1", "csrw satp, t1"),
+    ("kernel/src/entry/x86_64/asm/context_switch.S", "//", "movq %r8, (%r10,%r9,8)", "movq %rcx, %cr3", "movq %rcx, %cr3"),
+];
+
+/// The steps of a switch that changes the root, in the order the shipped assembly runs them.
+fn switch_steps((rel, comment, publish, install, effective): (&str, &str, &str, &str, &str)) -> Vec<Step> {
+    let asm = code(rel, comment);
+    let release = |l: &String| {
+        l.contains("TASK_CTX_SAVING_OFFSET") && ["sb ", "strb ", "movb "].iter().any(|op| l.starts_with(op))
+    };
+    let releases: Vec<_> = (0..asm.len()).filter(|&i| release(&asm[i])).collect();
+    assert_eq!(releases.len(), 1, "{rel}: the old task is released once");
+    let written = at(&asm, install);
+    let installed = written + at(&asm[written..], effective);
+    let mut steps = [(releases[0], Step::Release), (at(&asm, publish), Step::Publish), (installed, Step::Install)];
+    if cfg!(feature = "switch-early-release-canary") {
+        steps[0].0 = 0;
+    }
+    steps.sort_by_key(|s| s.0);
+    steps.map(|s| s.1).to_vec()
+}
+
+/// Another CPU ends the old task after each step that leaves it free to: what its teardown (`destroy_user_pagetable`) does to the root.
+fn teardown_during(steps: &[Step]) -> Vec<&'static str> {
+    let (mut released, mut names_old, mut walks_old) = (false, true, true);
+    let mut harm = Vec::new();
+    for s in steps {
+        match s {
+            Step::Release => released = true,
+            Step::Publish => names_old = false,
+            Step::Install => walks_old = false,
+        }
+        if released && names_old {
+            harm.push("refused: the root leaks");
+        } else if released && walks_old {
+            harm.push("freed under a CPU that walks it");
+        }
+    }
+    harm
+}
+
+#[test]
+fn release_follows_root_install() {
+    for sw in SWITCHES {
+        let steps = switch_steps(sw);
+        assert_eq!(teardown_during(&steps), [""; 0], "{}: {steps:?}", sw.0);
+    }
+}
+
+#[test]
+fn teardown_model_sees_harm() {
+    use Step::*;
+    assert_eq!(teardown_during(&[Release, Publish, Install]), ["refused: the root leaks", "freed under a CPU that walks it"]);
+    assert_eq!(teardown_during(&[Publish, Release, Install]), ["freed under a CPU that walks it"]);
+    assert_eq!(teardown_during(&[Publish, Install, Release]), [""; 0]);
+}
+
+/// A NULL old (first switch, a freed zombie slot) skips the release.
+#[test]
+fn null_old_releases_nothing() {
+    for (rel, comment, skip) in [
+        ("kernel/src/entry/aarch64/asm/context_switch.S", "//", "cbz  x0, 5f"),
+        ("kernel/src/entry/riscv64/asm/context_switch.S", "#", "beqz a0, 3f"),
+        ("kernel/src/entry/riscv64/asm/context_switch_rvv.S", "#", "beqz t6, 3f"),
+        ("kernel/src/entry/x86_64/asm/context_switch.S", "//", "jz 2f"),
+    ] {
+        let asm = code(rel, comment);
+        let release = asm.iter().rposition(|l| l.contains("TASK_CTX_SAVING_OFFSET")).expect("the release");
+        assert!(asm[release - 2..release].iter().any(|l| l == skip), "{rel}: {:?}", &asm[release - 2..=release]);
+    }
+}
+
+/// A DMB does not order the store before the table walks of the root installed after it.
+#[test]
+fn aarch64_root_publish_uses_dsb() {
+    for (rel, store) in [
+        ("kernel/src/entry/aarch64/asm/context_switch.S", "str  x16, [x15, x12, lsl #3]"),
+        ("kernel/src/entry/aarch64/asm/trap_entry.S", "str     x12, [x11, x10, lsl #3]"),
+        ("kernel/src/entry/aarch64/resume.rs", "str     x12, [x11, x10, lsl #3]"),
+    ] {
+        let asm = code(rel, "//");
+        let next = &asm[at(&asm, store) + 1];
+        assert_eq!(next.split_whitespace().collect::<Vec<_>>(), ["dsb", "ish"], "{rel}");
+    }
+    let resume = between("kernel/src/entry/aarch64/resume.rs", "//", "azos_cpu_resume_restore:", "ret");
+    assert!(at(&resume, "[x11, x10, lsl #3]") < at(&resume, "ttbr0_el1, x9"), "the resume installs before it publishes");
+}
+
 /// The arms join before the first `%gs:` use (Kconfig MITIGATION_SPECTRE_V1_INDEX).
 #[test]
 fn x86_64_trap_common_fences_the_swapgs_test() {
@@ -237,4 +339,43 @@ fn crash_dump_decisions_per_task() {
     let cap = &rs[rs.find("pub(super) fn capture").expect("capture")..];
     assert!(cap[..cap.find("read_stack").unwrap()].contains("own_decisions(tid, &mut decisions)"),
         "capture does not take the filtered decisions");
+}
+
+#[test]
+fn unresolved_el0_abort_not_paged() {
+    let rs = read("kernel/src/entry/aarch64/trap.rs");
+    let class = &rs[rs.find("fn class(&self) -> TrapClass").expect("class()")..];
+    let class = &class[..class.find("fn came_from_user").expect("end of class()")];
+    let el0 = class.find("EC_DATA_ABORT_EL0 if el0_abort(self.esr_el1) != El0Abort::Paged => TrapClass::OtherException")
+        .expect("class() sends an EL0 abort with any status to the page-fault path");
+    let all = class.find("=> TrapClass::PageFault").expect("the page-fault arm");
+    assert!(el0 < all, "the status test comes after the arm that takes every abort");
+    let kill = &rs[rs.find("fn kill_status_of").expect("kill_status_of")..];
+    let kill = &kill[..kill.find('}').unwrap()];
+    assert!(kill.contains("EC_DATA_ABORT_EL0") && kill.contains("El0Abort::Alignment => es::FAULT_ALIGNMENT"),
+        "an EL0 alignment fault does not end the task with FAULT_ALIGNMENT: {kill}");
+}
+
+#[test]
+fn el0_serror_ends_its_task() {
+    let rs = read("kernel/src/entry/aarch64/trap.rs");
+    let st = &rs[rs.find("fn user_kill_status").expect("user_kill_status()")..];
+    let st = &st[..st.find("\n    }\n").unwrap()];
+    assert!(st.contains("VEC_SERROR_LOWER_EL") && st.contains("serror_verdict_of(self) == SerrorVerdict::KillTask"),
+        "an SError from EL0 has no kill path: {st}");
+    let v = &rs[rs.find("fn serror_verdict_of").expect("serror_verdict_of")..];
+    let v = &v[..v.find("\n}\n").unwrap()];
+    assert!(v.contains("VEC_SERROR_LOWER_EL && frame.came_from_user()") && v.contains("SCTLR_EL1_IESB") && v.contains(".ras()"),
+        "the verdict skips the vector, IESB or FEAT_RAS: {v}");
+    let sl = read("kernel/src/entry/aarch64/asm/trap_entry.S");
+    assert!(sl.contains("TRAP_SLOT_EL0 serr_lower64,  VEC_SERR_LO"), "the lower-EL SError slot has its own literal again");
+}
+
+#[test]
+fn every_pe_sets_iesb() {
+    for (f, after) in [("kernel/src/entry/aarch64/boot_hooks.rs", "init_el0_state();"), ("kernel/src/entry/aarch64/arch_entry.rs", "init_el0_state();")] {
+        let src = read(f);
+        let at = src.find(after).unwrap_or_else(|| panic!("{f}: no {after}"));
+        assert!(src[at..].lines().nth(1).unwrap().contains("features::init_ras()"), "{f}: init_ras does not follow init_el0_state");
+    }
 }

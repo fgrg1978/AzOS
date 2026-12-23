@@ -90,6 +90,20 @@ pub fn read_cntvct_el0() -> u64 {
     v
 }
 
+/// The virtual counter's event stream, which ends a `WFE` at a fixed rate.
+pub const CNTKCTL_EVNTEN: u64 = 1 << 2;
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+pub fn event_stream_on() -> bool {
+    let v: u64;
+    // SAFETY: an EL1 read of a control register.
+    unsafe {
+        core::arch::asm!("mrs {0}, CNTKCTL_EL1", out(reg) v, options(nomem, nostack, preserves_flags));
+    }
+    v & CNTKCTL_EVNTEN != 0
+}
+
 pub const CNTKCTL_EL0PCTEN: u64 = 1 << 0;
 pub const CNTKCTL_EL0VCTEN: u64 = 1 << 1;
 pub const CNTKCTL_EL0VTEN: u64 = 1 << 8;
@@ -423,6 +437,63 @@ pub const ESR_DFSC_ALIGNMENT: u64 = 0b10_0001;
 /// That trap goes to `azos_safety_core::txn`. Any other abort stays on the page-fault path.
 pub const fn el1_alignment_fault(esr: u64) -> bool {
     (esr >> 26) & 0x3F == ESR_EC_DATA_ABORT_CUR && esr & 0x3F == ESR_DFSC_ALIGNMENT
+}
+
+/// How an EL0 Data or Instruction Abort is resolved, from the fault status code (ESR ISS[5:0]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum El0Abort {
+    /// Translation, access-flag or permission fault, at any level: the page tables can resolve it.
+    Paged,
+    /// Alignment fault.
+    Alignment,
+    /// Anything else (external abort, parity or ECC, tag check, TLB conflict, address size, lockdown): no page-table update changes it.
+    Other,
+}
+
+/// `fsc` is ESR bits [5:0]. 0b0001xx..0b0011xx are translation, access flag and permission at levels 0 to 3, and 0b101011 is translation at level -1 (FEAT_LPA2).
+pub const fn el0_abort(esr: u64) -> El0Abort {
+    match esr & 0x3F {
+        0x04..=0x0F | 0x2B => El0Abort::Paged,
+        ESR_DFSC_ALIGNMENT => El0Abort::Alignment,
+        _ => El0Abort::Other,
+    }
+}
+
+pub const ESR_EC_SERROR: u64 = 0x2F;
+/// `SCTLR_EL1.IESB` (FEAT_IESB): an implicit error synchronization event on every exception entry to EL1 and every `eret` from it.
+pub const SCTLR_EL1_IESB: u64 = 1 << 21;
+
+const ESR_SERROR_IDS: u64 = 1 << 24;
+const ESR_SERROR_AET_SHIFT: u64 = 10;
+const ESR_SERROR_DFSC_ASYNC: u64 = 0b01_0001;
+const AET_UER: u64 = 0b011;
+const AET_UEO: u64 = 0b010;
+const AET_CE: u64 = 0b110;
+
+/// What the kernel does with an SError.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SerrorVerdict {
+    /// Report and halt: the error is the kernel's, or its extent is unknown.
+    Fatal,
+    /// Report and resume: nothing the interrupted context holds is lost.
+    Log,
+    /// The error is in the state of the EL0 task that was running: end that task only.
+    KillTask,
+}
+
+/// `ras`: FEAT_RAS is implemented, so ESR.AET is defined (RES0 otherwise, which reads as uncontainable).
+/// `iesb`: `SCTLR_EL1.IESB` is set. With it, an implicit error synchronization event runs before each `eret` from EL1, while the kernel has `PSTATE.A` masked, so errors the kernel caused are settled before EL0 runs and an SError taken at EL0 was raised at EL0.
+/// Without it nothing separates the kernel's errors from the task's, and an SError from EL0 stays fatal.
+/// `from_el0`: the exception was taken from EL0.
+pub const fn serror_verdict(esr: u64, ras: bool, iesb: bool, from_el0: bool) -> SerrorVerdict {
+    if (esr >> 26) & 0x3F != ESR_EC_SERROR || esr & ESR_SERROR_IDS != 0 || !ras || esr & 0x3F != ESR_SERROR_DFSC_ASYNC {
+        return SerrorVerdict::Fatal;
+    }
+    match (esr >> ESR_SERROR_AET_SHIFT) & 0b111 {
+        AET_CE | AET_UEO => SerrorVerdict::Log,
+        AET_UER if from_el0 && iesb => SerrorVerdict::KillTask,
+        _ => SerrorVerdict::Fatal,
+    }
 }
 
 /// Clears `PSTATE.PAN` for its lifetime. `msr PAN, #imm` is FEAT_PAN and UNDEFINED on Armv8.0.

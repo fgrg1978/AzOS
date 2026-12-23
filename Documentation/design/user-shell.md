@@ -18,12 +18,12 @@ kernel, and each one's row is its whole authority.
 |---|---|---|
 | `TERMD.ELF` | The terminal server. Owns console input, runs the line discipline (editing, echo, history, type-ahead) and serves the `Terminal` object. It is the *console program*. | Serves `endpoint.term`; claims console input; maps the kernel's input event ring (`input.events`, with a keyboard or mouse driver) and console screen (`console.screen`, with `FB_CONSOLE`); with the login service, the call right on `endpoint.login`. |
 | `NAMESD.ELF` | The name server. Lends the shell an attenuated capability on `endpoint.term`. | Serves `endpoint.names`; may lend `endpoint.term`. |
-| `SH.ELF` | The shell: parses a line, starts programs, owns the job table, builtins and environment. | The right to start a fixed list of images, the `/fat` tree and its scratch `/tmp/SH`, a read-only root directory. No hardware. |
+| `SH.ELF` | The shell: parses a line, starts programs, owns the job table and builtins. | The right to start a fixed list of images, the `/fat` tree and its scratch `/tmp/SH`, a read-only root directory. No hardware. |
 | `COREUTIL.ELF` | One multicall image for the basic utilities (section 8): the file and text tools. | `/fat` and its own scratch `/tmp/COREUTIL` read-write (the scratch alone under the lockdown; never the USB stick) and the read-only root directory they are opened beneath. No endpoint, no region, no task view. |
 | `TOOLBOX.ELF` | One multicall image for the system and device tools. | Read-only root directory (no write tree), the task view, the introspection regions (Kconfig `INSPECT`), `READ` on `net` and `clock`, the audio server's endpoint or `sound.0`, the call rights on the input server and the compositor where their rows exist, and `imports = ["vmctl"]` where the monitor's row exists. |
 | `POWER.ELF`, `FLIGHT.ELF`, `BEHAVIOR.ELF`, `CONFIG.ELF`, `OTA.ELF` | One image per privileged family. | Their own family endpoint with read and write rights (`POWER.ELF` also reads one sensor endpoint and calls the `DevicePower` endpoints of the devices it manages). |
 | `LOGIND.ELF` (Kconfig `CONSOLE_LOGIN`) | The login service (section 13). | Serves `endpoint.login`; the `login` op of `keys`; the right to start `SH.ELF`; the `inspect.logins` view. |
-| `TRACECTL.ELF`, `WHY.ELF`, optional `PKG.ELF` and `BUSYBOX.ELF` | Tracer reader, decision query, package tool, BusyBox. | Their own rows. |
+| `TRACECTL.ELF`, `WHY.ELF`, optional `PKG.ELF` | Tracer reader, decision query, package tool. | Their own rows. |
 
 Beside the session sits the **recovery console**: a small kernel task that
 takes the UART only when no user shell can (section 9).
@@ -50,11 +50,11 @@ Source: `crates/core/topology/src/builder.rs` (`SH_CAPS`, `TERMD_CAPS`,
    seccomp profile and its row by the SHA-256 of the file, not by the path that
    was typed. A renamed or copied binary gains nothing.
 4. **No inherited authority.** A child gets its row's capabilities, the
-   handles in the caller's move list, an argument and environment block and a
+   handles in the caller's move list, a counted argument tail and a
    working directory. Not the parent's filter, its capabilities or its
    descriptors.
 5. **One mechanism per need.** For a native program, duplicating descriptors,
-   the working directory, the environment and terminal size are user-space
+   the shell’s directory selection and terminal size are user-space
    state; the kernel has no `dup`, no per-task path and no process groups. (A
    child under the in-kernel Linux personality has its descriptors and working
    directory kept by that personality instead.)
@@ -75,35 +75,38 @@ without one the call is refused with `Denied`.
 
 ### 3.1 The request block
 
-`SpawnReq` is a little-endian `repr(C)` structure of 192 bytes (version 1.0),
-starting with the version header (`azos_abi::version`).
+`SpawnReq` 3.0 is a 64-byte little-endian `repr(C)` prefix, followed by
+`nmoves` consecutive 32-byte `Move` entries, the NUL-separated argument bytes,
+and opaque personality bytes. The header's `size` covers all three tails.
 
-| Field | Meaning | Limit |
-|---|---|---|
-| `version` | `SPAWN_REQ_VERSION`: another major, an older minor or a short size is `Invalid` | a newer minor is read for the fields it shares |
-| `flags` | `SPAWN_F_DIE_WITH_PARENT` (1), `SPAWN_F_CONSOLE_IN` (4), `SPAWN_F_USER` (8), `SPAWN_F_DOMAIN_CAP` (16) | other bits, including 2, are `Invalid` |
-| `argv_ptr`, `argv_bytes`, `argc` | NUL-separated arguments | 1024 bytes, 16 strings |
-| `env_ptr`, `env_bytes`, `envc` | NUL-separated `KEY=VALUE` strings | 1024 bytes, 16 strings |
-| `cwd_ptr` | NUL-terminated working directory, or 0 | 64 bytes |
-| `nmoves`, `moves[8]` | The lend list | 8 entries, one per role |
+| Field | Meaning |
+|---|---|
+| `version` | `SPAWN_REQ_VERSION` with the total request size |
+| `flags` | `SPAWN_F_DIE_WITH_PARENT` (1), `SPAWN_F_CONSOLE_IN` (4), `SPAWN_F_USER` (8), `SPAWN_F_DOMAIN_CAP` (16), `SPAWN_F_DOMAIN_LEND` (32, with 16: section 4) |
+| `domain_cap` | Zero on entry, the caller's child Domain handle on success when requested |
+| `argc`, `argv_bytes` | Count and byte length of NUL-separated arguments |
+| `pers_bytes` | Length of personality data (zero for a native command) |
+| `nmoves` | Count of move entries, bounded by `SPAWN_MOVES_MAX` |
 
-`check_shape` validates everything that needs no user memory or capability
-table. The kernel copies the block and what it points at before it looks at a
-handle.
+The kernel bounds the header and copies one contiguous request, then checks
+its shape and capabilities. `SPAWN_ARGS_MAX` bounds the combined byte tails.
 
 ### 3.2 The lend list
 
 The lend list is what replaces `dup2` for a child: nothing in it is a
 descriptor number. An entry names the **role** the child reads the handle by
-(`Role`: `In`, `Out`, `Log`, `Console`, `Dir`, `Grant(n)` for n below 8), the
+(`Role`: `In`, `Out`, `Log`, `Console`, `Dir`, `Grant(n)` for n below 32), the
 `shape` of what flows through it (`Bytes`, or `Records` for a record ring),
-a `handle` the caller holds and the `perms` the child gets (0 keeps the
-caller's). Three kinds of entry are accepted:
+a `handle` the caller holds, the `perms` the child gets, an expiry ceiling and,
+for a file, the byte `at` where the child begins (where the spawner stood).
+The kernel checks that only a file has one, moves the open file there before the
+child runs, and tells the child in its `RoleEntry`. One file lent as two roles
+has one offset. It grants nothing: the handle reaches every byte anyway. `MOVE_F_SAME_RIGHTS`
+keeps the caller’s rights. Three kinds of entry are accepted:
 
 - A **file descriptor** (`Cap<File>`, not a directory tree). It is **moved**:
   the caller needs `TRANSFER` on it, the caller's handle goes stale, and the
-  descriptor's owner is re-stamped to the child so the child's first read is
-  not refused.
+  descriptor's owner is re-stamped to the child, whose exit closes it.
 - A **pipe region** (`Cap<Shm>`, section 5). It is **shared**: the child gets a
   derived copy, the caller keeps its handle and mapping, and the caller needs
   `DUP` and `TRANSFER`. Lent as `In` it is the child's read end; as any other
@@ -119,13 +122,17 @@ It is **moved** by the kernel (no `TRANSFER` on it: a minted directory is
 never sent, only lent here), its place in the warrant tree kept, with rights
 kept or lowered to `READ` and/or `WRITE`. A directory a topology row granted is
 not lent (`CapPerms`): the spawner narrows it first, so what a child can be
-given is always strictly less than what its spawner holds. It goes only into a
+given is always strictly less than what its spawner holds. A Domain names at
+most `FS_SUBDIR_CAPS_PER_DOMAIN` minted directories at once; the next mint is
+`TableFull` until it closes one. It goes only into a
 row that says `receives_dir = true` (CAPS.TOML; any other row, or no
 row, is `Denied`). The child reads it from its startup block
 (`fs::startup_dir`), and `fs::root()` is that directory: the child's absolute
 names are beneath it. A child lent none holds none and keeps its row's root.
 The shell's `jail [-w] DIR command` mints `DIR` with `READ` (and `WRITE` with
-`-w`) and lends it.
+`-w`) and lends it. A selected non-root directory becomes the command’s
+root, so operands are named relative to that directory. A program whose
+row does not accept a directory must be launched from the shell root.
 
 An endpoint entry (`MOVE_KIND_ENDPOINT`) hands a badged call right under a
 role (the shell lends a job its terminal as `In`), moved only into a row that
@@ -140,27 +147,22 @@ moved is returned to the caller and the child is not released.
 
 ### 3.3 The startup block
 
-Before the child runs, the kernel writes a `StartupBlock` and the argument,
-environment and directory strings at the top of its user stack, and passes the
-block's address in the **second argument register** (`a1` on riscv64, `x1` on
-aarch64, `rsi` on x86_64); the first register is zeroed by the spawn hand-off.
-The block is 128 bytes, begins with the version header (1.0) and the
-magic `"KSB2"`, and carries up to eight
-`RoleEntry` slots (`role`, `shape`, `handle`): the roles lent, in lend-list
-order, which the child never relies on. A role is found by its word
-(`role_entry`), wherever its slot sits; the console's slot carries no handle.
-`azos_libsys::startup_init` validates it and builds the process state behind
-`argc`/`arg`, `config`/`env_at`, the starting place (`fs::here`) and
-`roles::role`. A program that never reads the
-register is unaffected. The console program the kernel starts gets the
-console lent and `SPAWN_F_CONSOLE_IN` in the block's flags.
+Before the child runs, the kernel writes a startup region and passes its
+address in the **second argument register** (`a1` on riscv64, `x1` on aarch64,
+`rsi` on x86_64). The 64-byte `StartupBlock` 3.0 prefix has magic `KSB3`,
+counted roles, argument and personality tails and the vDSO address. The
+roles are 24-byte `RoleEntry` values indexed by role word. A console role
+carries no handle. `azos_libsys::startup_init` reads the complete region
+before adopting pipe ends, and ends the program with `EXIT_STARTUP_REFUSED`
+when it cannot. `argc`/`arg` and `roles::role` read that state;
+`fs::here` starts at the designated directory root.
 
 ### 3.4 Roles in user space
 
 A native program asks `azos_libsys::roles::role(Role)` for what it was lent:
-the console, a pipe end (adopted into its token) or a handle, with its shape.
+the console, a pipe end (`PipeEnd`, mapped before `main`) or a handle, with its shape.
 Nothing is numbered. The Linux personality alone turns roles into
-descriptors (`Role::linux_fd`: `In` 0, `Out` 1, `Log` 2, `Grant(n)` 3 + n;
+descriptors (`azos_linux_abi::startup::fd_of`: `In` 0, `Out` 1, `Log` 2, `Grant(n)` 3 + n;
 `azos_linux_abi::startup::fds_from_roles` gives 1 and 2 the console where it
 was lent and no handle took the role, and 0 the console when input was
 lent), in the in-kernel personality, the ring-3 runtime and relibc.
@@ -185,7 +187,8 @@ is lent: `roles::write` takes `Out` and `Log` to it in `libsys` and in `stdrt`
   in (console login, section 13). The caller must hold the one-shot login grant
   that the `keys` interface's `login` op armed for its Domain when it admitted a
   credential; the spawn spends it, and the child's Domain (and every Domain
-  beneath it) is owned by the user's root (`owner_root`). Without a live grant
+  beneath it) is owned by the user's root (`owner_root`, the opaque account id of
+  the user's `[login.NAME]` row). Without a live grant
   the spawn is refused with `Denied` and nothing starts.
 
 Source: `crates/core/abi/src/ushell.rs` (`SpawnReq`, `Move`, `Role`, `Shape`,
@@ -193,7 +196,7 @@ Source: `crates/core/abi/src/ushell.rs` (`SpawnReq`, `Move`, `Role`, `Shape`,
 `crates/core/linux-abi/src/startup.rs`, `crates/core/abi/src/syscall_nr.rs`
 (`SYS_SPAWN_EX`), `crates/core/syscall/src/ushell.rs`
 (`sys_spawn_ex`, `console_lender`), `crates/core/libsys/src/lib.rs`
-(`startup_init`, `argc`, `arg`, `config`, `env_at`), `crates/core/libsys/src/roles.rs`,
+(`startup_init`, `argc`, `arg`), `crates/core/libsys/src/roles.rs`,
 `crates/core/libsys-macros/src/lib.rs`,
 `crates/core/sched/src/scheduler/lifecycle.rs` (`set_die_with_parent`,
 `stop_die_with_parent_children`).
@@ -212,6 +215,13 @@ caps = [ { kind = "node", target = "TOOLBOX.ELF", perm = "x" },
          { kind = "node", target = "pkg.00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", perm = "x" } ]
 ```
 
+With `transfer = true` the grant also carries `DUP`: its holder may lend the Domain
+handle of the child it starts. It never carries `TRANSFER`, so the grant itself
+stays with the task the topology gave it to. The handle a
+spawn returns is `READ | WRITE`. `SPAWN_F_DOMAIN_LEND` asks for one that can be lent;
+for a child of another row than the caller's the spawn is `Denied` unless the grant
+it names carries `DUP`, because that child may hold more than its parent.
+
 A spawn names the grant it exercises: `SYS_SPAWN_EX` takes its handle, which
 a program finds with `SYS_CAP_INFO` `CAP_INFO_LAUNCH` by the target's name
 (`libsys::caps::launch`, or `domain::launch_for` with the file's name); a word
@@ -228,7 +238,7 @@ with a distinct action code. Admitted or refused, the exec is one `exec-grant`
 decision record (a refusal is no `cap-denial` record as well): the digest prefix, the basis (an image grant, a package
 grant, the caller's own row; no grant, bytes bound to no image, a native row,
 no topology row) and the site. A shell that starts many programs of one
-package (a BusyBox-like set) holds one grant, not one per program. The package
+package (a multi-call set) holds one grant, not one per program. The package
 table holds `MAX_LAUNCH_PACKAGES` ids, apart from the table of image names.
 
 The grant is the lockdown mechanism (section 9). The default row of the shell
@@ -265,12 +275,12 @@ and wake, and to give an end up.
   write may interleave with other writers.
 - The writers take a lock word around the head and the readers one around the
   tail, so several holders of one end are safe. The lock word records the
-  owner's process id so the kernel can open a lock a dying holder owned.
-- A process holds at most eight pipe regions (`MAX_PIPES`). A pipe end in a
-  program is a *token*, a `u32` whose kind field is zero so it can never be
-  mistaken for a capability; `posix::file_read_typed`, `posix::file_write_typed` and
-  `close_typed` answer for a token, so a program that reads a descriptor needs no
-  pipe-specific code.
+  owner's Domain so the kernel can open a lock a dying holder owned.
+- A process holds at most eight pipe regions (`MAX_PIPES`). A program names an end
+  by a `PipeEnd`, a type of its own that is no handle and no integer. The layers that
+  keep every descriptor as an integer (relibc, the Linux runtime) keep its word, whose
+  kind field is zero so it is never a capability; `file_read_typed`, `file_write_typed`
+  and `close_typed` of `azos_posix_compat` tell the two apart.
 
 A pipeline of up to four stages makes one region between each pair, shares the
 write end with the producer at one of its fds and the read end with the
@@ -354,8 +364,8 @@ shell's mode and echo, so a program that dies in raw mode leaves a cooked termin
 The std runtime reads fd 0 through this capability (`azos_stdrt::terminal`), and
 `std::os::azos::terminal` gives a program raw mode and the size (kibi uses both).
 
-**Terminal size** comes from the server (`size`, default 80 by 24) and the shell
-exports it as `COLUMNS` and `LINES`. There is no terminal-size syscall.
+**Terminal size** comes from the server (`size`, default 80 by 24), queried
+by programs holding the terminal call right.
 
 **Keys and the mouse.** Keys with no console byte (arrows, Home/End, Page
 Up/Down, Insert/Delete, F1-F12, with their modifiers) and mouse events arrive
@@ -409,22 +419,21 @@ The shell uses it for `^C`: it asks, remembers the time, forces after a grace of
 300 ms or a second `^C`. Together with
 `SPAWN_F_DIE_WITH_PARENT` this means a crashed shell leaves no runaway job.
 
-The shell is also a child **subreaper** (`DOMAIN_SUBREAPER`), so what a job
-leaves running is adopted by the shell and reaped there.
-
 The shell waits on each stage by the stage's `Cap<Domain>` (`DOMAIN_WAIT` on
-the handle) and reaps an adopted orphan, which no handle names, by the wait on
-`DOMAIN_SELF`; it asks without blocking: the wait reaps a finished child or
-answers `-1` when none has finished. A blocked call to the terminal server does not wake when a
+the handle), without blocking, and on nothing else. It is no subreaper: a job is
+the Domains its spawns handed over, and it ends when each of them has. `DOMAIN_WAIT`
+tells the end of the Domain it names, not of the Domains beneath it, so a process
+that outlives its stage is no longer the shell's: `kill` reaches it only while the
+stage runs (`KILL_SUBTREE`), and its end is told to nobody. A blocked call to the terminal server does not wake when a
 child exits either, so the shell asks the server for events with a timeout that
 starts at 1 ms and doubles to 32 ms while a foreground job runs, and looks at its
 jobs between calls.
 
 Source: `crates/core/abi/src/syscall_nr.rs` (`SYS_STOP`),
 `crates/core/abi/src/ushell.rs` (`KILL_*`, `StopReason`), `crates/core/syscall/src/domain_cap.rs`
-(`sys_stop`), `crates/core/abi/src/invoke.rs` (`DOMAIN_WAIT`,
-`DOMAIN_SUBREAPER`), `userspace/services/sh/src/main.rs` (`wait_job_inline`,
-`Job`).
+(`sys_stop`), `crates/core/abi/src/invoke.rs` (`DOMAIN_WAIT`),
+`userspace/services/sh/src/main.rs` (`wait_job_inline`),
+`userspace/services/sh/src/jobs.rs` (`Job`).
 
 ## 8. Names, syntax and builtins
 
@@ -438,14 +447,14 @@ redirect := '<' word | '>' word | '>>' word | '2>' word | '2>>' word | '2>&1'
 ```
 
 Single quotes quote everything; inside double quotes `\"`, `\\` and `\$` escape
-and `$NAME`, `${NAME}` and `$?` expand. An unset variable expands to nothing.
+and `$?` expands to the previous status. Other variable names expand to nothing.
 `;`, `&&`, `||`, `$(` and backquotes are refused, not guessed at. The limits are four
 stages per pipeline, sixteen words per command and 1024 bytes of expanded words
 per line.
 
 **Resolution order.** A builtin (a name in the shell); then an *applet* (a name
 compiled into the shell's table that runs inside `TOOLBOX.ELF`); then each
-directory of `PATH` (default `/fat`) as `<DIR>/<NAME>.ELF`. A builtin that is
+fixed image directory `/fat` as `<DIR>/<NAME>.ELF`. A builtin that is
 not also an applet cannot run in a pipeline or in the background; a name that
 is both (`echo`, `cat`, `ls`) is a builtin as a single foreground command and
 the applet in a pipeline.
@@ -457,11 +466,11 @@ row of the file's *bytes*, so a copied binary does not gain authority. Inside
 the multicall image an applet is chosen by `argv[0]`; the authority is the
 image's row whatever `argv[0]` says.
 
-**Builtins:** `help echo cd pwd exit export unset env jobs wait kill history
+**Builtins:** `help echo cd pwd exit jobs wait kill history
 true false ls cat uptime type`.
 
-**Applets of `TOOLBOX.ELF`:** `args beep cat echo false fsck host input inspect log ls
-ntp ps sleep spin true vm wc window yes`. **Applets of `COREUTIL.ELF`:** the basic
+**Applets of `TOOLBOX.ELF`:** `args beep cat clock echo false fsck host input inspect log ls
+ntp ps sleep spin swapoff swapon true vm wc window yes`. **Applets of `COREUTIL.ELF`:** the basic
 utilities below. The authority to change files is not the authority to look at the
 system, so they are two images with two rows. `mkdir` and `rm` are applets, not
 builtins, so `-p` and `-r` work in a single command as in a pipeline.
@@ -496,7 +505,7 @@ The shell does no globbing and takes 16 words per command: name files with
 | `cut -f LIST [-d DELIM] [-s]`, `cut -c LIST` | positions `N`, `N-M`, `N-`, `-M`, comma-separated; `-c` and `-b` count bytes. |
 | `tee [-a] [FILE...]` | standard input to standard output and up to four files. |
 | `date [-u] [+FORMAT]` | the wall clock in UTC (the only zone): `%Y %m %d %H %M %S %s %F %T %a %b %j %Z %%`. Before a time source has set the clock it says so and fails. It does not set the clock. |
-| `env`, `pwd`, `basename NAME [SUFFIX]`, `dirname NAME...`, `seq [-s SEP] [FIRST [STEP]] LAST`, `printf FORMAT [ARG...]` | `env` prints the environment the shell gave the tool; `printf` takes `%s %d %i %u %x %X %o %c %%` with `-` `0` and a width, and the escapes `\n \t \r \\ \a \0`, and reuses the format while arguments remain. |
+| `pwd`, `basename NAME [SUFFIX]`, `dirname NAME...`, `seq [-s SEP] [FIRST [STEP]] LAST`, `printf FORMAT [ARG...]` | `printf` takes `%s %d %i %u %x %X %o %c %%` with `-` `0` and a width, and the escapes `\n \t \r \\ \a \0`, and reuses the format while arguments remain. |
 
 Missing on purpose: `xargs` (a tool holds no launch grant and no spawn call; adding
 them would make every applet a spawner), `tail -f`, `find -exec`.
@@ -523,9 +532,7 @@ shell's row holds a launch grant for them, and each calls its family's typed
 interface, where the kernel checks the *calling image's* capability on every
 call.
 
-**State kept by the shell:** the environment (at most 16 strings, 1024 bytes;
-there is no global environment), the working directory (the kernel has none;
-paths are made absolute in user space before any call), a table of eight jobs
+**State kept by the shell:** the selected directory for path resolution, a table of eight jobs
 and the status for `$?`. Redirections open beneath the root directory
 capability the row grants (`NODE_OPENAT`; there is no open by absolute path),
 and a change to the tree additionally needs a writable tree that covers the
@@ -558,7 +565,7 @@ prompt joins services other rows start; it does not become one.
 **The shell's seccomp profile** lists exactly the calls its source issues:
 `SYS_EXIT`, `SYS_INVOKE`, `SYS_SLEEP_UNTIL`, `SYS_CAP_CLOSE`, `SYS_CAP_INFO`,
 `SYS_SPAWN_EX`, `SYS_STOP`, `SYS_IPC_CALL`, `SYS_MO_CREATE`, `SYS_MO_MAP`,
-`SYS_MO_UNMAP`, and the `SYS_INVOKE` ops for console write, the subreaper mark,
+`SYS_MO_UNMAP`, and the `SYS_INVOKE` ops for console write,
 stat, open beneath a directory, file read and write, wait, and
 `MEMOBJ_END_DROP`. It has no fork, no hardware or network call, and no console
 wait. `tests/host/seccomp-tests` derives each image's set from its sources and
@@ -594,7 +601,7 @@ Source: `crates/core/topology/src/builder.rs` (`SH_CAPS`, `SH_CAPS_LOCKDOWN`,
 
 **Choosing the console program.** The Kconfig choice `CONSOLE_PROGRAM` names
 what the kernel starts on the console: the native shell session (the default
-on the edge and fleet profiles), BusyBox `sh` under the Linux personality, an
+on the edge and fleet profiles), an
 enabled image whose program metadata declares it as a console program, or none.
 For example, in `make config` enable `HELLO.ELF` under **Userspace programs → tests**,
 then choose it under **Console program (started on the console at boot)**.
@@ -626,6 +633,12 @@ The recovery console takes the console at boot, without waiting, when:
 - the machine is in safe mode,
 - the topology does not start the console program, or
 - the volume does not carry its image.
+
+An image the volume cannot read is not one it does not carry. The recovery
+console does not open then, at boot or after the timeout: the console program
+counts as a required component that is missing, with a `boot-chain` record
+(stage 8), and the boot is not confirmed. The boots that follow end as any run
+of unconfirmed boots does.
 
 It takes the console later when:
 
@@ -703,8 +716,8 @@ Source: `userspace/services/sh/src/main.rs` (`terminal_gone`, `quit`),
   noticed within one such wait. A job's terminal cannot be handed
   on (the copy carries no `TRANSFER`).
 - **For native programs the kernel has no working directory, `dup` or
-  environment**, by design; user space keeps them, so a program that does not
-  use `libsys` sees none.
+  environment**, by design. A child receives a designated directory capability
+  and arguments.
 - **Privileged operations other than the five families** have no ring-3 form
   and remain in the recovery console.
 
@@ -719,8 +732,7 @@ With Kconfig `CONSOLE_LOGIN`, the login service's image on the volume (`USERSPAC
 user enrolled in the signed topology (a `[login.NAME]` row), `SH.ELF` is not started
 by the component manager: `LOGIND.ELF` starts it as the session of a user after a
 secure-attention login (`SPAWN_F_USER`, section 3.5). The chain, the credential and the grant
-are in [security.md](../security.md#console-login). The shell sees `USER=<name>` in its
-environment and the prompt `<name>@azos$ ` (the system's shell keeps `azos$ `). Exiting the
+are in [security.md](../security.md#console-login). The shell receives the display name as an argument and uses the prompt `<name>@azos$ ` (the system's shell keeps `azos$ `). Exiting the
 shell logs the user out and the terminal server returns to the locked console.
 
 Source: `userspace/services/sh/src/ident.rs`, `userspace/services/logind/src/{main,daemon}.rs`,

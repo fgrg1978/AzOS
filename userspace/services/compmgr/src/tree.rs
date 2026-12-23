@@ -8,10 +8,10 @@
 
 use azos_idl::OnFailure;
 
-/// Components at once. At most 32: the dependency sets are one `u32` each.
-pub const MAX_COMPONENTS: usize = 24;
+/// Components at once (Kconfig `COMPMGR_MAX_COMPONENTS`, at most 256: `order` holds `u8` indexes).
+pub const MAX_COMPONENTS: usize = azos_limits::COMPMGR_MAX_COMPONENTS;
 /// Longest image name kept (an 8.3 name is 12).
-pub const NAME_MAX: usize = 16;
+pub const NAME_MAX: usize = azos_limits::TOPOLOGY_NAME_MAX;
 /// Longest image directory kept (`/pkg/APPS` is 9).
 pub const DIR_MAX: usize = 16;
 /// Most modules one class server is handed (Kconfig `LX_MODULES_PER_SERVER`).
@@ -22,7 +22,58 @@ pub const ARGS_MAX: usize = MODULES_MAX * (azos_abi::syscall_nr::MODULE_ARG_MAX 
 /// Largest `burst` an [`Intensity`] may name.
 pub const BURST_MAX: usize = 16;
 
-const _: () = assert!(MAX_COMPONENTS <= 32);
+/// Fallback for a child whose exit cannot be reported on the port.
+const POLL_NS: u64 = 20_000_000;
+
+pub fn sleep_deadline(now: u64, wake_at: Option<u64>, unwatched: bool) -> u64 {
+    let deadline = wake_at.unwrap_or(u64::MAX).max(now);
+    if unwatched || cfg!(feature = "compmgr-poll-canary") {
+        deadline.min(now.saturating_add(POLL_NS))
+    } else {
+        deadline
+    }
+}
+
+const _: () = assert!(MAX_COMPONENTS <= 256);
+
+/// 64-bit words of a [`Set`].
+pub const WORDS: usize = MAX_COMPONENTS.div_ceil(64);
+
+/// A set of component indexes, as wide as the table.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Set([u64; WORDS]);
+
+impl Set {
+    pub const EMPTY: Set = Set([0; WORDS]);
+
+    fn slot(i: usize) -> Option<(usize, u64)> {
+        (!cfg!(feature = "compmgr-mask32-canary") || i < 32).then_some((i / 64, 1 << (i % 64)))
+    }
+
+    pub fn insert(&mut self, i: usize) {
+        if let Some((w, m)) = Set::slot(i) {
+            self.0[w] |= m;
+        }
+    }
+
+    fn remove(&mut self, i: usize) {
+        if let Some((w, m)) = Set::slot(i) {
+            self.0[w] &= !m;
+        }
+    }
+
+    pub fn has(&self, i: usize) -> bool {
+        Set::slot(i).is_some_and(|(w, m)| self.0[w] & m != 0)
+    }
+
+    fn within(&self, outer: &Set) -> bool {
+        self.0.iter().zip(&outer.0).all(|(a, b)| a & !b == 0)
+    }
+
+    fn meets(&self, other: &Set) -> bool {
+        self.0.iter().zip(&other.0).any(|(a, b)| a & b != 0)
+    }
+}
 
 /// What ends of a component are restarted: the row's `restart` key.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -124,7 +175,13 @@ pub enum EventKind {
     /// The kernel will not start the row (`start = 0` of the view): it is not
     /// a component, and what needs it is blocked.
     Unstartable,
+    /// A deferred row (`install = deferred`) whose image has not arrived: it is
+    /// not a component yet, and only what needs it is blocked ([`BLOCKED_PENDING`]).
+    Pending,
 }
+
+/// The `code` of a [`EventKind::Blocked`] whose cause is a pending row.
+pub const BLOCKED_PENDING: i32 = 1;
 
 /// One record.
 #[derive(Clone, Copy, Debug)]
@@ -147,6 +204,11 @@ pub trait Host {
     /// image's own name (empty: none). For a Linux driver server, they are
     /// the modules the kernel decided it loads.
     fn spawn(&mut self, dir: &[u8], image: &[u8], args: &[u8]) -> Result<u32, i32>;
+    /// As [`Host::spawn`], from the file `path` the row declared (`image = "/path"`).
+    /// A host that cannot start from a declared path refuses.
+    fn spawn_path(&mut self, _path: &[u8], _image: &[u8], _args: &[u8]) -> Result<u32, i32> {
+        Err(-22)
+    }
     /// Ask the task `tid` to stop (`SYS_STOP`, forced).
     fn stop(&mut self, tid: u32);
     /// The monotonic clock, nanoseconds.
@@ -165,6 +227,8 @@ struct Comp {
     name_len: u8,
     dir: [u8; DIR_MAX],
     dir_len: u8,
+    path: [u8; PATH_MAX],
+    path_len: u8,
     args: [u8; ARGS_MAX],
     args_len: u16,
     restart: Restart,
@@ -173,7 +237,7 @@ struct Comp {
     strategy: Strategy,
     contract: Option<OnFailure>,
     /// Components this one waits for: bit `i` is component `i`.
-    deps: u32,
+    deps: Set,
     state: State,
     /// The task standing for it, 0 for none. Kept while `Blocked` or `Down`
     /// until its exit is seen.
@@ -198,13 +262,15 @@ impl Comp {
             name_len: 0,
             dir: [0; DIR_MAX],
             dir_len: 0,
+            path: [0; PATH_MAX],
+            path_len: 0,
             args: [0; ARGS_MAX],
             args_len: 0,
             restart: Restart::OnFailure,
             lazy: false,
             strategy: Strategy::OneForOne,
             contract: None,
-            deps: 0,
+            deps: Set::EMPTY,
             state: State::Wanted,
             tid: 0,
             dead: 0,
@@ -249,31 +315,64 @@ pub struct Row<'a> {
     pub needs: &'a [u8],
     /// The directory of the image; empty for `/fat`.
     pub dir: &'a [u8],
+    /// The row's declared image file (`image = "/path"`); empty: `dir` and `image`.
+    pub path: &'a [u8],
     /// The arguments to start it with, space separated (`modules` of the view).
     pub args: &'a [u8],
     /// The row is lazy (`lazy` of the view): started by [`Tree::wake`], not at load.
     pub lazy: bool,
+    /// `install = deferred`: when the kernel cannot start it, it waits for its image.
+    pub deferred: bool,
 }
 
 /// The directory of a row with an empty `dir`.
 pub const FAT_DIR: &[u8] = b"/fat";
 
-/// The longest spawn path, NUL included; an image is at most 12 bytes there.
-pub const PATH_MAX: usize = DIR_MAX + 1 + 12 + 1;
+/// The longest path built from a directory and an 8.3 image name, NUL included.
+const RULE_PATH_MAX: usize = DIR_MAX + 1 + 12 + 1;
+
+/// The longest spawn path, NUL included: a row's declared path or a directory and an image name.
+pub const PATH_MAX: usize = if azos_limits::TOPOLOGY_IMAGE_PATH_MAX + 1 > RULE_PATH_MAX {
+    azos_limits::TOPOLOGY_IMAGE_PATH_MAX + 1
+} else {
+    RULE_PATH_MAX
+};
+
+/// An absolute path with no empty, `.` or `..` component that fits [`PATH_MAX`].
+fn declared_path_ok(p: &[u8]) -> bool {
+    p.len() < PATH_MAX
+        && p.first() == Some(&b'/')
+        && p[1..].split(|&b| b == b'/').all(|c| !c.is_empty() && c != b"." && c != b"..")
+}
 
 /// A row that is a component: its restart key, or `None`.
 fn valid(r: &Row<'_>) -> Option<Restart> {
     let restart = Restart::parse(r.restart)?;
     let dir_ok = r.dir.len() <= DIR_MAX && (r.dir.is_empty() || r.dir[0] == b'/');
-    let path = if r.dir.is_empty() { FAT_DIR.len() } else { r.dir.len() } + 1 + r.image.len() + 1;
-    let fits = r.image.len() <= NAME_MAX && path <= PATH_MAX && r.args.len() <= ARGS_MAX;
-    (!r.image.is_empty() && dir_ok && fits).then_some(restart)
+    let file = if r.dir.is_empty() { FAT_DIR.len() } else { r.dir.len() } + 1 + r.image.len() + 1;
+    let located = dir_ok && if r.path.is_empty() { file <= RULE_PATH_MAX } else { declared_path_ok(r.path) };
+    let fits = r.image.len() <= NAME_MAX && r.args.len() <= ARGS_MAX;
+    (!r.image.is_empty() && located && fits).then_some(restart)
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Settled {
+    pub started: usize,
+    pub dormant: usize,
+    pub blocked: usize,
+    pub unstartable: usize,
+    /// Deferred rows still waiting for their image.
+    pub pending: usize,
+    pub of: usize,
 }
 
 /// The tree.
 pub struct Tree {
     comps: [Comp; MAX_COMPONENTS],
     n: usize,
+    whole: bool,
+    listed: usize,
+    pending: usize,
     /// Start order: indexes into `comps`, dependencies first.
     order: [u8; MAX_COMPONENTS],
     order_n: usize,
@@ -294,6 +393,9 @@ impl Tree {
         Tree {
             comps: [Comp::empty(); MAX_COMPONENTS],
             n: 0,
+            whole: false,
+            listed: 0,
+            pending: 0,
             order: [0; MAX_COMPONENTS],
             order_n: 0,
             intensity: Intensity { burst, ..intensity },
@@ -307,6 +409,8 @@ impl Tree {
     /// cycle, or one that needs what a skipped row serves, is recorded and
     /// [`State::Blocked`]. Call once, on a tree from [`Self::new`].
     pub fn load_with(&mut self, rows: &[Row<'_>], unstartable: &[Row<'_>], whole: bool, host: &mut impl Host) {
+        self.whole = whole;
+        self.listed = rows.len() + unstartable.len();
         if !whole {
             host.record(&Event {
                 kind: EventKind::ViewRejected, name: b"(plan cut: rows missing)", tid: 0, code: 0, attempt: 0,
@@ -316,7 +420,10 @@ impl Tree {
         let mut kept = [0usize; MAX_COMPONENTS];
         for r in unstartable {
             let shown = &r.image[..r.image.len().min(NAME_MAX)];
-            host.record(&Event { kind: EventKind::Unstartable, name: shown, tid: 0, code: 0, attempt: 0 });
+            let pending = r.deferred && !cfg!(feature = "compmgr-pending-hard-canary");
+            self.pending += usize::from(pending);
+            let kind = if pending { EventKind::Pending } else { EventKind::Unstartable };
+            host.record(&Event { kind, name: shown, tid: 0, code: 0, attempt: 0 });
         }
         for (k, r) in rows.iter().enumerate() {
             let Some(restart) = valid(r).filter(|_| self.n < MAX_COMPONENTS) else {
@@ -329,6 +436,8 @@ impl Tree {
             c.name_len = r.image.len() as u8;
             c.dir[..r.dir.len()].copy_from_slice(r.dir);
             c.dir_len = r.dir.len() as u8;
+            c.path[..r.path.len()].copy_from_slice(r.path);
+            c.path_len = r.path.len() as u8;
             c.args[..r.args.len()].copy_from_slice(r.args);
             c.args_len = r.args.len() as u16;
             c.restart = restart;
@@ -353,42 +462,51 @@ impl Tree {
         // can never be met.
         let serves = |r: &Row<'_>, need: &[u8]| split_list(r.serves).any(|s| s == need);
         let skipped = |k: usize| !kept[..self.n].contains(&k);
-        let mut unmet = 0u32;
+        let mut unmet = Set::EMPTY;
+        let mut hard = Set::EMPTY;
+        let pending = |r: &Row<'_>| r.deferred && !cfg!(feature = "compmgr-pending-hard-canary");
         for i in 0..self.n {
             for need in split_list(rows[kept[i]].needs) {
                 let mut met = false;
                 for k in 0..self.n {
                     if k != i && serves(&rows[kept[k]], need) {
-                        self.comps[i].deps |= 1 << k;
+                        self.comps[i].deps.insert(k);
                         met = true;
                     }
                 }
                 let refused = rows.iter().enumerate().any(|(k, r)| skipped(k) && serves(r, need));
-                if !met && (refused || unstartable.iter().any(|r| serves(r, need))) {
-                    unmet |= 1 << i;
+                let down = unstartable.iter().any(|r| !pending(r) && serves(r, need));
+                let waits = unstartable.iter().any(|r| pending(r) && serves(r, need));
+                if !met && (refused || down || waits) {
+                    unmet.insert(i);
+                    if refused || down {
+                        hard.insert(i);
+                    }
                 }
             }
         }
         // Stable topological order: the first component, in view order, whose
         // dependencies are all placed.
-        let mut placed = 0u32;
+        let mut placed = Set::EMPTY;
         loop {
-            let next = (0..self.n).find(|&j| placed & (1 << j) == 0 && self.comps[j].deps & !placed == 0);
+            let next = (0..self.n).find(|&j| !placed.has(j) && self.comps[j].deps.within(&placed));
             let Some(j) = next else { break };
             self.order[self.order_n] = j as u8;
             self.order_n += 1;
-            placed |= 1 << j;
+            placed.insert(j);
         }
         for j in 0..self.n {
-            if placed & (1 << j) == 0 || unmet & (1 << j) != 0 {
+            if !placed.has(j) || unmet.has(j) {
                 self.comps[j].state = State::Blocked;
                 let c = self.comps[j];
-                host.record(&Event { kind: EventKind::Blocked, name: c.name(), tid: 0, code: 0, attempt: 0 });
+                let code = if unmet.has(j) && !hard.has(j) { BLOCKED_PENDING } else { 0 };
+                host.record(&Event { kind: EventKind::Blocked, name: c.name(), tid: 0, code, attempt: 0 });
             }
         }
         for j in 0..self.n {
-            if unmet & (1 << j) != 0 {
-                self.block_dependents(j, host);
+            if unmet.has(j) {
+                let code = if hard.has(j) { 0 } else { BLOCKED_PENDING };
+                self.block_dependents(j, code, host);
             }
         }
     }
@@ -396,6 +514,33 @@ impl Tree {
     /// Start every component that can start now, in order.
     pub fn start_all(&mut self, host: &mut impl Host) {
         self.reconcile(host);
+    }
+
+    pub fn live_children(&self) -> usize {
+        self.comps[..self.n].iter().filter(|c| c.tid != 0).count()
+    }
+
+    pub fn settled(&self) -> Option<Settled> {
+        if !self.whole {
+            return None;
+        }
+        let mut s = Settled {
+            of: self.listed,
+            unstartable: self.listed - self.n - self.pending,
+            pending: self.pending,
+            ..Settled::default()
+        };
+        for c in &self.comps[..self.n] {
+            match c.state {
+                State::Wanted if self.deps_satisfied(c) => return None,
+                State::Stopping => return None,
+                State::Running | State::Exited => s.started += 1,
+                State::Dormant => s.dormant += 1,
+                State::Wanted | State::Blocked => s.blocked += 1,
+                State::Down => s.unstartable += 1,
+            }
+        }
+        Some(s)
     }
 
     /// The earliest time a component that is waiting only for its cooldown
@@ -432,22 +577,24 @@ impl Tree {
 
     fn deps_satisfied(&self, c: &Comp) -> bool {
         (0..self.n).all(|d| {
-            c.deps & (1 << d) == 0 || matches!(self.comps[d].state, State::Running | State::Exited | State::Dormant)
+            !c.deps.has(d) || matches!(self.comps[d].state, State::Running | State::Exited | State::Dormant)
         })
     }
 
     /// The components that depend on `i`, directly or not.
-    fn dependents_of(&self, i: usize) -> u32 {
-        let mut set = 1u32 << i;
+    fn dependents_of(&self, i: usize) -> Set {
+        let mut set = Set::EMPTY;
+        set.insert(i);
         loop {
             let mut more = set;
             for j in 0..self.n {
-                if self.comps[j].deps & set != 0 {
-                    more |= 1 << j;
+                if self.comps[j].deps.meets(&set) {
+                    more.insert(j);
                 }
             }
             if more == set {
-                return set & !(1 << i);
+                set.remove(i);
+                return set;
             }
             set = more;
         }
@@ -468,11 +615,17 @@ impl Tree {
     // The canary feature is the host suite's (`tests/host/compmgr-tests`); no crate
     // that ships declares it.
     fn launch(&mut self, i: usize, host: &mut impl Host) {
-        let (name, dir, args) = (self.comps[i].name, self.comps[i].dir, self.comps[i].args);
+        let (name, dir, path, args) = (self.comps[i].name, self.comps[i].dir, self.comps[i].path, self.comps[i].args);
         let name = &name[..self.comps[i].name_len as usize];
         // Gate canary: the arguments of the row are not passed.
         let args = if cfg!(feature = "compmgr-args-canary") { &[][..] } else { &args[..self.comps[i].args_len as usize] };
-        match host.spawn(&dir[..self.comps[i].dir_len as usize], name, args) {
+        let path = &path[..self.comps[i].path_len as usize];
+        let started = if path.is_empty() {
+            host.spawn(&dir[..self.comps[i].dir_len as usize], name, args)
+        } else {
+            host.spawn_path(path, name, args)
+        };
+        match started {
             Ok(tid) => {
                 let c = &mut self.comps[i];
                 c.tid = tid;
@@ -529,7 +682,7 @@ impl Tree {
                     let name = &name[..c.name_len as usize];
                     host.record(&Event { kind: EventKind::Exit, name, tid, code, attempt: c.window_n });
                     if down {
-                        self.block_dependents(i, host);
+                        self.block_dependents(i, 0, host);
                     }
                 } else {
                     self.fail(i, code, clean, host);
@@ -552,7 +705,7 @@ impl Tree {
                 Some(OnFailure::Escalate) => {
                     host.record(&Event { kind: EventKind::Escalate, name, tid: self.comps[i].dead, code, attempt: self.comps[i].window_n });
                     self.comps[i].state = State::Down;
-                    self.block_dependents(i, host);
+                    self.block_dependents(i, 0, host);
                     return;
                 }
                 Some(OnFailure::SafeState) => {
@@ -575,7 +728,7 @@ impl Tree {
         if kept >= burst as usize {
             c.state = State::Down;
             host.record(&Event { kind: EventKind::GiveUp, name, tid: c.dead, code, attempt: c.window_n });
-            self.block_dependents(i, host);
+            self.block_dependents(i, 0, host);
             return;
         }
         // First one in the window runs now. Any later one waits out the cooldown.
@@ -595,7 +748,7 @@ impl Tree {
     fn stop_dependents(&mut self, i: usize, host: &mut impl Host) {
         let set = self.dependents_of(i);
         for j in 0..self.n {
-            if set & (1 << j) == 0 {
+            if !set.has(j) {
                 continue;
             }
             let c = &mut self.comps[j];
@@ -612,10 +765,10 @@ impl Tree {
     }
 
     /// `i` is down for good, so its dependents can never run.
-    fn block_dependents(&mut self, i: usize, host: &mut impl Host) {
+    fn block_dependents(&mut self, i: usize, code: i32, host: &mut impl Host) {
         let set = self.dependents_of(i);
         for j in 0..self.n {
-            if set & (1 << j) == 0 {
+            if !set.has(j) {
                 continue;
             }
             let c = &mut self.comps[j];
@@ -631,7 +784,7 @@ impl Tree {
                 host.stop(tid);
                 host.record(&Event { kind: EventKind::Stopped, name, tid, code: 0, attempt: 0 });
             }
-            host.record(&Event { kind: EventKind::Blocked, name, tid: 0, code: 0, attempt: 0 });
+            host.record(&Event { kind: EventKind::Blocked, name, tid: 0, code, attempt: 0 });
         }
     }
 }

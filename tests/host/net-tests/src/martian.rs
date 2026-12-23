@@ -258,3 +258,59 @@ fn ipv6_loopback_source_dropped() {
     ipv6::ipv6_rx(&v6_frame(peer), 40);
     assert_eq!(ip::martian_drops() - before, 1, "a link-local peer is no martian");
 }
+
+#[test]
+fn ipv6_martian_source_dropped() {
+    let _g = begin();
+    let mut mapped = [0u8; 16];
+    mapped[10] = 0xFF;
+    mapped[11] = 0xFF;
+    mapped[12..].copy_from_slice(&PEER_IP);
+    let before = ip::martian_drops();
+    ipv6::ipv6_rx(&v6_frame(mapped), 40);
+    assert_eq!(ip::martian_drops() - before, 1);
+    mapped[11] = 0xFE;
+    ipv6::ipv6_rx(&v6_frame(mapped), 40);
+    assert_eq!(ip::martian_drops() - before, 1, "only the ::ffff:0:0/96 prefix is a martian");
+}
+
+fn with_options(opts: &[u8], proto: u8, body: &[u8]) -> Vec<u8> {
+    let mut p = ipv4(proto, PEER_IP, OUR_IP, body);
+    p[0] = 0x40 | (5 + opts.len() / 4) as u8;
+    p.splice(20..20, opts.iter().copied());
+    let total = p.len() as u16;
+    p[2..4].copy_from_slice(&total.to_be_bytes());
+    p[10..12].copy_from_slice(&[0, 0]);
+    let ck = ip::checksum(&p[..20 + opts.len()]);
+    p[10..12].copy_from_slice(&ck.to_be_bytes());
+    p
+}
+
+#[test]
+fn ip_options_refused_locally() {
+    let _g = begin();
+    let _l = links();
+    let listener = tcp::TcpHandle::listen(PORT).expect("listen");
+    let sock = udp::bind(UDP_PORT);
+    assert!(sock >= 0);
+    let option_sets: [&[u8]; 4] = [
+        &[1, 1, 1, 1],
+        &[0x94, 4, 0, 0],
+        &[0x83, 7, 4, 10, 9, 9, 9, 0],
+        &[0x07, 7, 4, 0, 0, 0, 0, 0],
+    ];
+    for opts in option_sets {
+        poll_one(with_options(opts, PROTO_UDP, &datagram(UDP_PORT)));
+        poll_one(with_options(opts, PROTO_ICMP, &echo_request()));
+        poll_one(with_options(opts, wire::IP_PROTO_TCP, &syn(PEER_IP, OUR_IP)));
+        let mut buf = [0u8; 16];
+        assert_eq!(udp::recv(sock as usize, &mut buf), udp::RECV_EMPTY, "{opts:02x?}: the datagram arrived");
+        assert_eq!(count_in(tcp::TcpState::SynRcvd), 0, "{opts:02x?}: the SYN took a slot");
+        assert_eq!(wire::sent_count(), 0, "{opts:02x?}: something was answered");
+    }
+    poll_one(ipv4(PROTO_UDP, PEER_IP, OUR_IP, &datagram(UDP_PORT)));
+    let mut buf = [0u8; 16];
+    assert_eq!(udp::recv(sock as usize, &mut buf), 4, "the same datagram without options is served");
+    udp::unbind(sock as usize);
+    listener.close();
+}

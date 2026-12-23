@@ -48,3 +48,7 @@ lint "trap layer lint" && { printf "  %-26s" "trap layer lint..."; if out="$(pyt
 # gate-slot: facade_bypass 110
 # The three ISAs share one file layout (tools/lint/arch_layout_lint.py): same module set, ISA-only code under ext/.
 lint "arch layout lint" && { printf "  %-26s" "arch layout lint..."; if out="$(python3 tools/lint/arch_layout_lint.py --self-test 2>&1 && python3 tools/lint/arch_layout_lint.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
+
+# gate-slot: facade_bypass 120
+# One CPU ceiling (tools/lint/cpu_ceiling_lint.py): a per-CPU table is sized from azos_limits::NR_CPUS, never from a literal.
+lint "cpu ceiling lint" && { printf "  %-26s" "cpu ceiling lint..."; if out="$(python3 tools/lint/cpu_ceiling_lint.py --self-test 2>&1 && python3 tools/lint/cpu_ceiling_lint.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }

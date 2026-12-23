@@ -58,7 +58,7 @@ For `trait Name`:
 | Item | What it is |
 |---|---|
 | `Name` | the trait as written, with the op attributes removed |
-| `NameIdl` | a unit struct holding `ID`, `LEVEL`, `WORDS`, the per-op constants `OP_<METHOD>`, `REQ_WORDS_<METHOD>`, `REQ_CAPS_<METHOD>`, `REP_WORDS_<METHOD>`, `REP_CAPS_<METHOD>`, the op table `OPS: [OpInfo; N]` (one row per method, in method order) and the server dispatcher `dispatch` |
+| `NameIdl` | a unit struct holding `ID`, `LEVEL`, `WORDS`, the per-op constants `OP_<METHOD>`, `REQ_WORDS_<METHOD>`, `REQ_CAPS_<METHOD>`, `REP_WORDS_<METHOD>`, `REP_CAPS_<METHOD>`, the op table `OPS: [OpInfo; N]` (one row per method, in method order), `REQ_CAPS_MAX` (the most capabilities one request carries, what the server's accept declares) and the server dispatcher `dispatch` |
 | `NameCall` | the caller's trait, implemented by both stubs below; its methods return `azos_idl::Result<T>` |
 | `NameClient<T: Transport>` | the endpoint-call stub: packs the arguments into a `MsgDesc`, calls the transport, unpacks the reply. `NameClient::new(transport)`; `with_deadline(ns)` makes every call carry that absolute deadline (monotonic clock; 0 none) |
 | `NameDirect<S: Name>` | the direct-call stub: the same calls on an implementation in this address space, with no message |
@@ -102,7 +102,8 @@ The request is a `MsgDesc`.
 
 - Word 0 is the header: `id << 32 | level << 16 | op` (`header`, `header_id`,
   `header_level`, `header_op`). The op number of a method is its position in
-  the trait, counted from 1; op 0 is never valid, so a zeroed message is
+  the trait, counted from 1, unless it is `#[unstable]` or declares `#[op = N]`
+  ([op numbers](#op-numbers)); op 0 is never valid, so a zeroed message is
   refused.
 - Then each argument in order. A scalar is one word. An array is its elements
   in order. A `Cap<T>` is one capability entry of mode MOVE and no word. A
@@ -111,9 +112,8 @@ The request is a `MsgDesc`.
   capability that lapses at the deadline); a reply may carry fewer entries than
   the op's bound, never more.
 - The reply's word 0 is the status: 0 (`STATUS_OK`) when served, else an
-  `IdlError` status. It is always small and non-negative because the fast path
-  shares reply word 0 with its error code. The return value follows in the same
-  form.
+  `IdlError` status, always small and non-negative. The return value follows in
+  the same form.
 
 Wire types (trait `Wire`, with `WORDS` and `CAPS` constants and `put`/`get`):
 
@@ -131,11 +131,18 @@ Wire types (trait `Wire`, with `WORDS` and `CAPS` constants and `put`/`get`):
 
 Nothing else is an interface type. `Reader` decoding is sticky: a read that does
 not fit returns 0 and `Reader::finish` reports it. `Reader::expect` requires at
-least the op's words and exactly its capability entries (extra words are
-tolerated, since a register transport pads; extra capabilities are not, because
-a capability nobody reads would leak); `Reader::expect_reply` allows fewer
-entries than the bound for an op that may answer without the capability it
-usually returns.
+least the op's words, zero in every word past them (a register transport pads)
+and exactly its capability entries, and the dispatcher calls it for every op
+before it reads an argument: a surplus word that is set or a surplus capability
+answers `Malformed`. `Reader::expect_reply` allows fewer entries than the bound
+for an op that may answer without the capability it usually returns, and more
+words.
+
+**A request is exact and a reply may grow.** A client ignores the reply words
+past the ones its op returns, whatever they hold, so a server may add words to
+the end of a reply. An added word never changes what the first ones mean: a
+client that ignores it is right about the rest. Capabilities do not grow: one the
+client did not expect is refused.
 
 `IdlError` and the status word it travels as:
 
@@ -169,10 +176,14 @@ Attributes on a method:
 | `#[on_failure(..)]` | `degrade`, `safe_state`, `restart` or `escalate` | what the system does when the service that runs the op fails |
 | `#[deadline_ns = N]` | positive integer literal | the longest the op may take from request to reply, in nanoseconds |
 | `#[budget_us = N]` | positive integer literal | the longest the server may compute for one request, in microseconds of CPU |
+| `#[effect(..)]` | one class, `safe`, `reversible` or `irreversible`, then optionally `physical` | what the op does to the world ([effect](#effect)) |
+| `#[unstable]` | none | the op is outside what the interface's level promises ([op numbers](#op-numbers)) |
+| `#[op = N]` | a `u16` constant expression | the op number, instead of the method's position ([op numbers](#op-numbers)) |
 
 At most one of the three delivery attributes per method; each of `on_failure`,
-`deadline_ns` and `budget_us` at most once; `N` is a non-zero literal (zero
-"declares nothing"). A `#[once_only]` op must declare `#[on_failure(..)]`
+`deadline_ns`, `budget_us`, `effect`, `unstable` and `op` at most once; `N` of
+`deadline_ns` and `budget_us` is a non-zero literal (zero "declares nothing").
+A `#[once_only]` op must declare `#[on_failure(..)]`
 ([lint rule 5](#the-idl-lint)). All of these are removed from the emitted trait
 and carried in the op table.
 
@@ -189,17 +200,20 @@ One row of the op table is an `OpInfo`:
 
 | Field | Meaning |
 |---|---|
-| `op: u16` | op number, from 1 |
+| `op: u16` | op number ([op numbers](#op-numbers)) |
 | `name: &'static str` | method name |
-| `flags: u8` | `OP_IDEMPOTENT`, `OP_AT_MOST_ONCE` or `OP_ONCE_ONLY`, at most one |
+| `flags: u8` | `OP_IDEMPOTENT`, `OP_AT_MOST_ONCE` or `OP_ONCE_ONLY`, at most one (`OP_DELIVERY_MASK`), and the effect word in bits 3-5 |
 | `req_words`, `req_caps` | words (header included) and capability entries of the request |
 | `rep_words`, `rep_caps` | words (status included) and capability entries of the reply |
 | `on_failure: Option<OnFailure>` | `None` for an op that declares nothing |
 | `deadline_ns: u64` | 0 when none declared |
 | `budget_us: u32` | 0 when none declared |
+| `unstable: bool` | set by `#[unstable]` |
 
 Methods: `idempotent()`, `at_most_once()`, `once_only()`, `retry_safe()` (true
-for an idempotent op) and `delivery() -> Option<Delivery>`. `delivery()` is
+for an idempotent op), `delivery() -> Option<Delivery>`, `effect_class()`,
+`agent_effect_class()`, `physical()` and `served()` (false for an unstable op
+this build does not serve). `delivery()` is
 `None` for an op that declares no delivery class; a transport that can lose a
 request or its reply carries no such op, since it would have to guess between
 running the op twice and not at all.
@@ -211,6 +225,55 @@ no delivery class instead of sending it over a link; the kernel's motor host
 a motor op as the deadline and the placement latency it hands the actuation
 gate.
 
+### Effect
+
+Three separate questions describe what an op does to the world:
+
+- **Device effect**: does the op act on a physical device? `physical` says
+  yes (a motor turns or stops); `physical()` reads it.
+- **Undo**: can its change be taken back? The class answers: `safe` leaves
+  nothing to undo (a read, or a move toward the safe state such as an
+  emergency stop), `reversible` can be undone (a speed set back), and
+  `irreversible` cannot (an unlink, an OTA slot switch).
+- **Information flow**: where may what the op reads or receives go? The IDL
+  declares nothing about it.
+  An op that declares no label policy, now or in a later version, is read at
+  the strictest policy, as an undeclared effect class reads as irreversible;
+  a declaration can only tighten what an earlier one said.
+
+The axes are independent: `physical` says nothing about undo, the class says
+nothing about the device, and neither says anything about information flow. A
+consumer does not derive one from another.
+
+The class is two bits of `flags` at `OP_EFFECT_SHIFT` (3): `EFFECT_SAFE` 1,
+`EFFECT_REVERSIBLE` 2, `EFFECT_IRREVERSIBLE` 3, and `EFFECT_UNDECLARED` 0 for
+an op with no `#[effect(..)]`; `physical` is bit 5 (`OP_EFFECT_PHYSICAL`).
+`effect_class()` returns the class as declared; `agent_effect_class()` reads an
+undeclared class as irreversible. `#[effect(..)]` takes exactly one class;
+`physical` alone or twice is refused at expansion. The MCP service
+(`userspace/services/mcpd/src/catalog.rs`) only proposes an op that is
+irreversible, or physical and not safe: a human confirms it before it runs
+once. An op that declares no class is proposed there when it is
+`#[once_only]`. The ABI snapshot lint (`tools/lint/abi_snapshot.py`) records
+the effect of a stable op apart from its signature: the class only rises, with
+the interface's level.
+
+### Op numbers
+
+A stable op is numbered by its position among the stable methods, from 1; an
+`#[unstable]` op by its position among the unstable ones, from
+`UNSTABLE_OP_BASE` (`0x8000`). Adding, dropping or stabilising an unstable op
+therefore moves no stable number. `#[op = N]` gives the number instead (a
+`u16` constant expression, for an interface whose numbers are fixed elsewhere);
+the methods without it keep their position number. Checked while compiling: no
+op is 0, no two ops of an interface share a number, and an op is at or above
+`UNSTABLE_OP_BASE` exactly when it is unstable.
+
+An unstable op is outside the ABI of its interface's level. Unless the build
+serves it (`SERVE_UNSTABLE`: the `unstable` feature of `azos_idl`, Kconfig
+`IDL_UNSTABLE_OPS`), the dispatcher and the direct stub answer it
+`IdlError::Unsupported` before the implementation runs.
+
 Source: `crates/core/idl/src/lib.rs`, `crates/core/idl-macros/src/lib.rs`.
 
 ## Interface ids and the registry
@@ -218,7 +281,11 @@ Source: `crates/core/idl/src/lib.rs`, `crates/core/idl-macros/src/lib.rs`.
 An interface id is a non-zero `u32` chosen by the author of the interface; the
 ids in `azos_devif` are four-character ASCII tags (`GPIO_ID` is `0x4750_494F`,
 "GPIO"). It is the high half of every request header, so a server answers
-`IdlError::BadInterface` for a request that names another interface.
+`IdlError::BadInterface` for a request that names another interface. Two
+interfaces with one id would answer each other's requests, and the macro sees
+one crate at a time, so the ABI snapshot lint refuses an id that two interfaces
+anywhere in the tree declare, in any spelling of the number, also when the two
+share a name in two crates.
 
 The kernel-hosted and driver interfaces are listed in the registry
 `azos_devif::IFACES`. Each `Iface` has:

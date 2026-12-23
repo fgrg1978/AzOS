@@ -108,19 +108,39 @@ fn a_loop_of_refused_images_is_bounded_under_its_own_kind() {
     disarm();
 }
 
+/// **Bounded.** A loop of images that ask for a dynamic linker writes at most `DENIAL_RECORDS_PER_WINDOW`
+/// records per window, each carrying the interpreter action and the digest head; the rest come out as one
+/// summary under `DENIAL_KIND_EXEC_REFUSED`.
+///
+/// **Canary.** Make `record_interp_refused` call the recorder without the denial bound, or pass
+/// `EXEC_REFUSED_ACTION_RING3`: this test goes red.
+#[test]
+fn interpreter_refusals_are_bounded() {
+    let _g = serial();
+    arm();
+    let digest = azos_caps::seccomp::image_digest(NOT_SHIPPED);
+    for _ in 0..20 {
+        record_interp_refused(&digest);
+    }
+    let head = digest_head(NOT_SHIPPED);
+    assert_eq!(refusals(), vec![(EXEC_REFUSED_ACTION_INTERP, head); DENIAL_RECORDS_PER_WINDOW as usize]);
+    NOW.store(WINDOW, Ordering::SeqCst);
+    cap_denial_flush_pending();
+    assert_eq!(summaries(), vec![(DENIAL_KIND_EXEC_REFUSED, 20 - DENIAL_RECORDS_PER_WINDOW)]);
+    disarm();
+}
+
 /// A file system whose one file is [`NOT_SHIPPED`], with a content stamp, so
 /// the image is read through the verified-image cache.
 struct StampedDisk { hashed: std::sync::atomic::AtomicU32 }
 impl crate::file_ops::FileOps for StampedDisk {
     fn open_at(&self, _: &[u8], _: &[u8], _: azos_abi::fs::OpenFlags) -> i64 { -1 }
     fn close(&self, _: i32) -> i64 { -1 }
-    fn read(&self, _: i32, _: &mut [u8]) -> i64 { -1 }
-    fn write(&self, _: i32, _: &[u8]) -> i64 { -1 }
-    fn lseek(&self, _: i32, _: i64, _: i32) -> i64 { -1 }
+    fn read(&self, _: i32, _: azos_abi::fs::Place, _: &mut [u8]) -> i64 { -1 }
+    fn write(&self, _: i32, _: azos_abi::fs::Place, _: &[u8]) -> i64 { -1 }
     fn dup(&self, _: i32) -> i64 { -1 }
     fn mkdir(&self, _: &[u8], _: &[u8]) -> i64 { -1 }
     fn unlink(&self, _: &[u8], _: &[u8]) -> i64 { -1 }
-    fn readdir(&self, _: &[u8], _: u32) -> Option<([u8; azos_abi::syscall_nr::READDIR_NAME_BYTES], u32, bool)> { None }
     fn release_all(&self, _: u32) -> usize { 0 }
     fn read_whole(&self, _: &[u8], dst: &mut [u8]) -> usize {
         dst[..NOT_SHIPPED.len()].copy_from_slice(NOT_SHIPPED);

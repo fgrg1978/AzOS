@@ -12,16 +12,21 @@ struct Mem {
     /// Refuse every append while set.
     down: bool,
     appends: usize,
+    /// Files that are there and cannot be read.
+    unread: Vec<Vec<u8>>,
 }
 
 impl Vol for Mem {
-    fn read_file(&mut self, name: &[u8], f: &mut dyn FnMut(&[u8])) -> bool {
-        let Some(data) = self.files.get(name) else { return false };
+    fn read_file(&mut self, name: &[u8], f: &mut dyn FnMut(&[u8])) -> Result<bool, ()> {
+        if self.unread.iter().any(|n| n == name) {
+            return Err(());
+        }
+        let Some(data) = self.files.get(name) else { return Ok(false) };
         // Chunks that do not align with lines, as the real volume's chunks do.
         for c in data.chunks(7) {
             f(c);
         }
-        true
+        Ok(true)
     }
     fn append(&mut self, name: &[u8], truncate: bool, data: &[u8]) -> bool {
         if self.down {
@@ -107,6 +112,35 @@ fn recover_picks_the_highest_serial_not_the_highest_slot_or_sequence() {
     let f = &v.files[&name(newest_slot)];
     assert!(String::from_utf8_lossy(f).ends_with("line 0\n"), "the new boot's line was appended to the newest file");
     // Canary: choose the slot with the greatest sequence number in `recover` and this goes red when sequence numbers restart.
+}
+
+/// A file that cannot be read at start may be the newest: it is never emptied for a new one.
+/// Canary `canary-logd-unread-slot-emptied`: the first write or a rotation empties it.
+#[test]
+fn unread_log_is_never_emptied() {
+    for bad in 0..3u8 {
+        let mut v = Mem::default();
+        let (mut s, _) = Store::recover(&mut v, &Files::KLOG, 3, 300);
+        for i in 0..30u64 {
+            assert!(s.write(&mut v, &batch(1000 + i, 1001 + i), i, 1_000_000));
+        }
+        let old = v.files[&name(bad)].clone();
+        v.unread = vec![name(bad)];
+        let (mut s, _) = Store::recover(&mut v, &Files::KLOG, 3, 300);
+        for i in 0..30u64 {
+            assert!(s.write(&mut v, &batch(i, i + 1), i, 1_000_000), "slot {bad} unread, write {i}");
+        }
+        assert!(v.files[&name(bad)] == old, "slot {bad} was written over");
+        // The rest is a ring as before: the next start finds the newest record.
+        let (_, tail) = Store::recover(&mut v, &Files::KLOG, 3, 300);
+        assert_eq!(tail.and_then(|t| t.rec_seq()), Some(29), "slot {bad} unread");
+    }
+    // None can be read: nothing is written.
+    let mut v = Mem::default();
+    v.unread = (0..3).map(name).collect();
+    let (mut s, tail) = Store::recover(&mut v, &Files::KLOG, 3, 300);
+    assert!(tail.is_none() && !s.write(&mut v, &batch(0, 1), 0, 1_000_000));
+    assert_eq!(v.appends, 0);
 }
 
 #[test]

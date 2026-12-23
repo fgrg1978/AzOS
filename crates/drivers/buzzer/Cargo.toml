@@ -13,3 +13,6 @@ name = "azos_buzzer"
 [dependencies]
 # Path, not `workspace = true`: userspace/drivers/buzz_drv builds standalone.
 azos_devif = { path = "../../core/devif" }
+
+[lints]
+workspace = true

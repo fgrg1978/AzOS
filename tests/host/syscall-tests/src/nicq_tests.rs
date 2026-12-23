@@ -13,8 +13,8 @@
 //
 // Included inside `mod handlers { .. }`, like `h3_hosts.rs`.
 
-use super::harness::serial;
-use azos_abi::cap::{CapPerms, CapHandle};
+use super::harness::{serial, table_handle, UserHandle};
+use azos_abi::cap::CapPerms;
 use azos_abi::error::Status;
 use azos_abi::invoke::{QUEUE_NICQ_ATTACH, QUEUE_NICQ_DETACH, QUEUE_NICQ_KICK, INVOKE_REGS};
 use azos_abi::nic_queue::{self as nq, Desc};
@@ -67,7 +67,7 @@ fn scene() -> Scene {
 
 /// The capability for queue `queue` of `ifindex`, with `perms`.
 fn queue_cap(s: &Scene, ifindex: u8, queue: u8, perms: CapPerms) -> u64 {
-    azos_caps::cap_store::grant::<NicQueue>(s.tid, perms, nq::resource(ifindex, queue)).expect("a handle").raw().0 as u64
+    azos_caps::cap_store::grant::<NicQueue>(s.tid, perms, nq::resource(ifindex, queue)).expect("a handle").raw().user_word(s.tid)
 }
 
 /// A ring region the program made: `pages` zero-filled contiguous pages.
@@ -75,7 +75,7 @@ fn queue_cap(s: &Scene, ifindex: u8, queue: u8, perms: CapPerms) -> u64 {
 fn region(s: &Scene, pages: usize) -> (u64, u32) {
     let cap = memobj_create_cap(s.tid, pages, &MemSpec::contig(MemPerms::ReadWrite, false)).expect("a region");
     let r = azos_caps::cap_store::get(s.tid, cap, CapPerms::READ).expect("the capability resolves");
-    (cap.raw().0 as u64, r)
+    (cap.raw().user_word(s.tid), r)
 }
 
 /// The program's view of the ring in region `r`, from the header the attach
@@ -238,7 +238,7 @@ static HOOK_RX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 fn lose_the_receive_ring() {
     let tid = HOOK_TID.load(SeqCst);
     let rx_cap: azos_caps::cap::Cap<azos_caps::cap::targets::Shm> =
-        azos_caps::cap::Cap::from_raw(CapHandle::from_raw(HOOK_RX.load(SeqCst) as u32));
+        azos_caps::cap::Cap::from_raw(table_handle(tid, HOOK_RX.load(SeqCst) as u64));
     azos_caps::cap_store::with_table(tid, |t| memobj_release_cap(tid, t, rx_cap)).expect("table").expect("freed");
     crate::nicq::rx_sink(2, &frame(MAC_A, 60, 7), 1);
 }
@@ -290,12 +290,37 @@ fn the_attach_refuses_the_primary_interface_and_every_malformed_request() {
     assert_eq!(try_attach(2, 0, CapPerms::RW, rx.0, rx.0), Status::Invalid.to_syscall_ret(), "one region for both");
     assert_eq!(try_attach(2, 0, CapPerms::READ, rx.0, tx.0), Status::CapPerms.to_syscall_ret(), "READ takes no queue");
     let ro = azos_caps::cap::objref::grant_packed::<azos_caps::cap::targets::Shm>(s.tid, CapPerms::READ, rx.1)
-        .expect("a handle").raw().0 as u64;
+        .expect("a handle").raw().user_word(s.tid);
     assert_eq!(try_attach(2, 0, CapPerms::RW, ro, tx.0), Status::CapPerms.to_syscall_ret(), "the kernel fills rx");
     assert!(!azos_net::nic_queue::taken(2), "nothing refused took eth1");
     assert_eq!(try_attach(2, 0, CapPerms::RW, rx.0, tx.0), 0);
     let (rx2, tx2) = (region(&s, PAGES), region(&s, PAGES));
     assert_eq!(try_attach(2, 0, CapPerms::RW, rx2.0, tx2.0), Status::Busy.to_syscall_ret(), "held");
+}
+
+/// The attachment is the process's: another thread of it that holds the queue kicks and detaches, and a task of
+/// another process that holds the same queue finds none.
+#[test]
+fn sibling_thread_runs_queue() {
+    const LEADER: u32 = 0x7e43_8001;
+    const LEADER_SLOT: usize = 42;
+    let s = scene();
+    let _a = attach(&s);
+    ipc_task_pool::shim_bind(LEADER, LEADER_SLOT);
+    azos_caps::cap_store::reset(LEADER);
+    azos_sched::set_current_task_tid(LEADER);
+    let q = azos_caps::cap_store::grant::<NicQueue>(LEADER, CapPerms::RW, nq::resource(2, 0)).expect("a handle").raw().user_word(LEADER);
+    assert_eq!(invoke(q, QUEUE_NICQ_KICK, 0, 0).0, Status::NotFound.to_syscall_ret(), "another process");
+    assert_eq!(invoke(q, QUEUE_NICQ_DETACH, 0, 0).0, Status::NotFound.to_syscall_ret(), "another process");
+    azos_sched::group::shim_set_member(SLOT, LEADER);
+    azos_sched::group::shim_set_member_tid(s.tid);
+    assert_eq!(invoke(q, QUEUE_NICQ_KICK, 0, 0).0, 0, "the ring is empty");
+    assert_eq!(invoke(q, QUEUE_NICQ_DETACH, 0, 0).0, 0);
+    azos_sched::group::shim_reset();
+    assert!(!azos_net::nic_queue::taken(2), "given back");
+    azos_caps::cap_store::reset(LEADER);
+    ipc_task_pool::shim_kill(LEADER);
+    azos_sched::set_current_task_tid(s.tid);
 }
 
 /// **Discriminates.** The attachment ends three ways, and each gives the queue
@@ -318,7 +343,7 @@ fn the_queue_goes_back_to_the_stack_on_detach_exit_and_a_lost_region() {
 
     let c = attach(&s);
     let rx_cap: azos_caps::cap::Cap<azos_caps::cap::targets::Shm> =
-        azos_caps::cap::Cap::from_raw(CapHandle::from_raw(c.rx.0 as u32));
+        azos_caps::cap::Cap::from_raw(table_handle(s.tid, c.rx.0 as u64));
     azos_caps::cap_store::with_table(s.tid, |t| memobj_release_cap(s.tid, t, rx_cap)).expect("table").expect("freed");
     crate::nicq::rx_sink(2, &frame(MAC_A, 60, 7), 1);
     assert!(!azos_net::nic_queue::taken(2), "a lost receive ring ends the attachment");
@@ -347,7 +372,7 @@ fn rt_nic_queue_open() {
     let records = |tid: u32| {
         let mut n = 0;
         azos_decision::for_each(|r| {
-            n += usize::from(r.rule == azos_decision::Rule::CapDenial as u8 && r.subject == tid && r.n[1] == crate::rt_socket::DENIAL_REALTIME_SOCKET_WAIT);
+            n += usize::from(r.rule == azos_decision::Rule::CapDenial as u8 && r.subject == tid && r.n[1] == azos_decision::numbers::DenialWhy::RealtimeSocketWait.code());
         });
         n
     };

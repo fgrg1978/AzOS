@@ -28,7 +28,7 @@ fn a_header_round_trips_at_its_documented_offsets() {
     let h = hdr(Kind::Req);
     let f = frame(&h, b"xyz");
     assert_eq!(&f[0..2], b"RZ");
-    assert_eq!((f[2], f[3]), (1, 3), "version, kind");
+    assert_eq!((f[2], f[3]), (2, 3), "version, kind");
     assert_eq!(u32::from_le_bytes(f[4..8].try_into().unwrap()), 9, "session");
     assert_eq!(u64::from_le_bytes(f[8..16].try_into().unwrap()), 0x0102_0304_0506_0708, "seq");
     assert_eq!(u64::from_le_bytes(f[16..24].try_into().unwrap()), 5, "remaining ns");
@@ -91,8 +91,8 @@ fn a_handshake_frame_is_one_unsealed_message() {
 fn desc() -> MsgDesc {
     let mut d = MsgDesc { version: MSG_VERSION, n_words: 3, n_caps: 2, ..MsgDesc::default() };
     d.words[..3].copy_from_slice(&[0x1122_3344_5566_7788, 2, u64::MAX]);
-    d.caps[0] = CapDesc { handle: 41, mode: CAP_MODE_MOVE, _pad: 0, rights: 3, expiry_ns: 1234 };
-    d.caps[1] = CapDesc { handle: 42, mode: CAP_MODE_MOVE, _pad: 0, rights: 0, expiry_ns: 0 };
+    d.caps[0] = CapDesc { handle: 41, mode: CAP_MODE_MOVE, _pad: 0, rights: 3, _pad2: 0, expiry_ns: 1234 };
+    d.caps[1] = CapDesc { handle: 42, mode: CAP_MODE_MOVE, _pad: 0, rights: 3, _pad2: 0, expiry_ns: 0 };
     d
 }
 
@@ -106,7 +106,7 @@ fn a_message_is_the_descriptor_and_the_pages_of_its_objects() {
     assert_eq!(&out[..4], &[3, 2, 0, 0]);
     assert_eq!(&out[4..12], &0x1122_3344_5566_7788u64.to_le_bytes());
     let c0 = 4 + 24;
-    assert_eq!(&out[c0..c0 + 4], &41u32.to_le_bytes());
+    assert_eq!(&out[c0..c0 + 4], &0u32.to_le_bytes(), "the entry's own position, not the sender's handle");
     assert_eq!(out[c0 + 4], CAP_MODE_MOVE);
     assert_eq!(&out[c0 + 6..c0 + 8], &3u16.to_le_bytes());
     assert_eq!(&out[c0 + 8..c0 + 16], &1234u64.to_le_bytes());
@@ -120,11 +120,37 @@ fn a_message_is_the_descriptor_and_the_pages_of_its_objects() {
     let back = get_desc(body, &mut p).unwrap();
     assert_eq!((back.n_words, back.n_caps, back.version), (3, 2, MSG_VERSION));
     assert_eq!(back.words[..3], d.words[..3]);
-    assert_eq!(back.caps[..2], d.caps[..2]);
+    for (i, (b, a)) in back.caps[..2].iter().zip(&d.caps[..2]).enumerate() {
+        assert_eq!((b.handle, b.mode, b.rights, b.expiry_ns), (i as u64, a.mode, a.rights, a.expiry_ns));
+    }
     assert_eq!(get_data(body, &mut p), Some(&b"abcd"[..]));
     assert_eq!(get_data(body, &mut p), Some(&b""[..]));
     assert_eq!(get_data(body, &mut p), None, "nothing left");
     assert_eq!(p, body.len());
+}
+
+/// **The body of a message holds no word of the sender's handle table**: eight
+/// entries with distinctive handles serialize to bytes that contain none of
+/// them, and read back as their positions. Mutation: `put_desc` writes
+/// `handle` again.
+#[test]
+fn entry_names_no_local_handle() {
+    let mut d = MsgDesc { version: MSG_VERSION, n_words: 1, n_caps: 8, ..MsgDesc::default() };
+    for (i, c) in d.caps.iter_mut().enumerate() {
+        let h = 0x5A00_0000_5A5A_0000u64 | (i as u64 + 1) << 8;
+        *c = CapDesc { handle: h, mode: CAP_MODE_MOVE, _pad: 0, rights: 3, _pad2: 0, expiry_ns: 0 };
+    }
+    let mut out = vec![0u8; 512];
+    let mut at = 0;
+    put_desc(&d, &mut out, &mut at).unwrap();
+    let body = &out[..at];
+    for c in &d.caps {
+        let (low, wide) = ((c.handle as u32).to_le_bytes(), c.handle.to_le_bytes());
+        assert!(!body.windows(4).any(|w| w == low), "the low word of handle {:#x}", c.handle);
+        assert!(!body.windows(8).any(|w| w == wide), "handle {:#x}", c.handle);
+    }
+    let back = get_desc(body, &mut 0).unwrap();
+    assert_eq!(back.caps.map(|c| c.handle), core::array::from_fn(|i| i as u64));
 }
 
 #[test]
@@ -147,6 +173,9 @@ fn a_malformed_body_is_refused() {
     let mut b = body.clone();
     b[1] = 9;
     assert!(get_desc(&b, &mut 0).is_none(), "nine capabilities");
+    let mut b = body.clone();
+    b[4 + 24] = 1;
+    assert!(get_desc(&b, &mut 0).is_none(), "an entry that names another position");
     let data = [255u8, 255, 255, 255, 1];
     assert_eq!(get_data(&data, &mut 0), None, "a length past the end");
     assert_eq!(get_data(&[1, 0, 0], &mut 0), None, "no room for a length");

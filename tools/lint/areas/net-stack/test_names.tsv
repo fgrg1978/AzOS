@@ -12,7 +12,7 @@ tests/host/ethercat-tests/src/reg_tests.rs	1
 tests/host/mcp-tests/src/json.rs	1
 tests/host/mcp-tests/src/jsonrpc.rs	3
 tests/host/mcp-tests/src/mcp.rs	1
-tests/host/mcpd-tests/src/tests.rs	31
+tests/host/mcpd-tests/src/tests.rs	30
 tests/host/net-tests/src/conformance_dhcp.rs	7
 tests/host/net-tests/src/conformance_dns.rs	5
 tests/host/net-tests/src/conformance_igmp.rs	14
@@ -25,7 +25,7 @@ tests/host/net-tests/src/dns_resolver.rs	14
 tests/host/net-tests/src/envelope_egress.rs	13
 tests/host/net-tests/src/fw_rules.rs	28
 tests/host/net-tests/src/ipv6_tcp.rs	28
-tests/host/net-tests/src/lib.rs	197
+tests/host/net-tests/src/lib.rs	194
 tests/host/net-tests/src/net_ifs.rs	26
 tests/host/net-tests/src/nic_queue_tests.rs	5
 tests/host/net-tests/src/ntp_client.rs	8

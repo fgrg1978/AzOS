@@ -2,9 +2,9 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 // `TRANSFER` gives a capability away. `MAP` puts a region in an address space. `READ` alone does not map.
 
-use super::harness::serial;
+use super::harness::{serial, table_handle, UserHandle};
 use crate::ipc_handlers::*;
-use azos_abi::cap::{CapHandle, CapKind, CapPerms};
+use azos_abi::cap::{CapKind, CapPerms};
 use azos_abi::error::Status;
 use azos_arch_api::PagePerms;
 use azos_caps::cap::targets::Shm;
@@ -70,23 +70,23 @@ fn handle(ret: i64) -> u64 {
     ret as u64
 }
 
-fn cap(h: u64) -> Cap<Shm> {
-    Cap::from_raw(CapHandle::from_raw(h as u32))
+fn cap(tid: u32, h: u64) -> Cap<Shm> {
+    Cap::from_raw(table_handle(tid, h as u64))
 }
 
 /// The packed reference `tid`'s capability `h` stores.
 fn resource_of(tid: u32, h: u64) -> u32 {
-    cap_store::get(tid, cap(h), CapPerms::NONE).expect("a live capability")
+    cap_store::get(tid, cap(tid, h), CapPerms::NONE).expect("a live capability")
 }
 
 /// The rights `tid`'s capability `h` resolves with.
 fn rights_of(tid: u32, h: u64) -> CapPerms {
-    cap_store::with_table(tid, |t| t.peek_raw(CapHandle::from_raw(h as u32))).flatten().expect("a live capability").1
+    cap_store::with_table(tid, |t| t.peek_raw(table_handle(tid, h as u64))).flatten().expect("a live capability").1
 }
 
 /// Grant `tid` a `Cap<Shm>` on `resource` straight into its table.
 fn held(tid: u32, perms: CapPerms, resource: u32) -> u64 {
-    cap_store::grant::<Shm>(tid, perms, resource).expect("cap table full").raw().as_raw() as u64
+    cap_store::grant::<Shm>(tid, perms, resource).expect("cap table full").raw().user_word(tid)
 }
 
 /// The references the region `r` holds in all.
@@ -112,7 +112,7 @@ fn a_region_maps_with_map_and_read_alone_maps_nothing() {
     let pt_a = ring3(a, SLOT_A);
     let pt_b = ring3(b, SLOT_B);
     become_task(a, pt_a);
-    let rw = handle(sys_shm_create_typed(1, 1));
+    let rw = handle(sys_shm_create_typed(1, 1, 0));
     let r = resource_of(a, rw);
     let creator = rights_of(a, rw);
     assert!(creator.contains(CapPerms::RW.union(CapPerms::MAP)), "the creator maps its own region: {creator:?}");
@@ -128,7 +128,7 @@ fn a_region_maps_with_map_and_read_alone_maps_nothing() {
     assert_eq!(sys_shm_map_typed(map_no_read, 0), errno(Status::CapPerms), "MAP without READ reads nothing");
     assert_eq!(shm_refs(r), refs, "a refused map took no reference");
     // The capability still reads the region through the kernel.
-    assert_eq!(cap_store::get(b, cap(no_map), CapPerms::READ), Ok(r));
+    assert_eq!(cap_store::get(b, cap(b, no_map), CapPerms::READ), Ok(r));
 
     let va = sys_shm_map_typed(view, 0);
     assert!(va > 0, "READ|MAP maps: {va}");
@@ -151,12 +151,12 @@ fn a_share_maps_only_if_the_rights_it_carries_include_map() {
     let pt_a = ring3(a, SLOT_A);
     let pt_b = ring3(b, SLOT_B);
     become_task(a, pt_a);
-    let rw = handle(sys_shm_create_typed(1, 1));
+    let rw = handle(sys_shm_create_typed(1, 1, 0));
     let share = |rights: CapPerms| -> u64 {
-        let x = CapXfer { rights: Some(rights), ..CapXfer::new(CapHandle::from_raw(rw as u32), true) };
-        let mut out = [CapHandle(0); 1];
+        let x = CapXfer { rights: Some(rights), ..CapXfer::new(table_handle(a, rw as u64), true) };
+        let mut out = [azos_abi::cap::CAP_NULL; 1];
         cap_store::move_caps(a, b, &[x], true, &mut out).expect("the share is made");
-        out[0].as_raw() as u64
+        out[0].user_word(b)
     };
     let blind = share(CapPerms::RW);
     let sighted = share(VIEW);
@@ -182,12 +182,12 @@ fn a_region_capability_moves_with_transfer_and_is_shared_with_transfer_and_dup()
     ring3(a, SLOT_A);
     ring3(b, SLOT_B);
     become_task(a, azos_sched::current_user_pt());
-    let rw = handle(sys_shm_create_typed(1, 1));
+    let rw = handle(sys_shm_create_typed(1, 1, 0));
     let r = resource_of(a, rw);
-    let try_move = |perms: CapPerms| cap_store::move_cap(a, b, CapHandle::from_raw(held(a, perms, r) as u32), None);
+    let try_move = |perms: CapPerms| cap_store::move_cap(a, b, table_handle(a, held(a, perms, r) as u64), None);
     let try_share = |perms: CapPerms| {
-        let x = CapXfer::new(CapHandle::from_raw(held(a, perms, r) as u32), true);
-        cap_store::move_caps(a, b, &[x], true, &mut [CapHandle(0); 1]).map(|_| ())
+        let x = CapXfer::new(table_handle(a, held(a, perms, r) as u64), true);
+        cap_store::move_caps(a, b, &[x], true, &mut [azos_abi::cap::CAP_NULL; 1]).map(|_| ())
     };
     let seen = CapPerms::RW.union(CapPerms::MAP);
     assert_eq!(try_move(seen), Err(CapError::MissingPerms), "READ, WRITE and MAP give nothing away");
@@ -198,7 +198,7 @@ fn a_region_capability_moves_with_transfer_and_is_shared_with_transfer_and_dup()
     assert!(try_share(seen.union(CapPerms::DELEGATE)).is_ok(), "both: shared");
     // The creator's own capability carries both, so the common flow (make a
     // region, hand it on) needs no extra grant.
-    assert!(cap_store::move_cap(a, b, CapHandle::from_raw(rw as u32), None).is_ok(), "the creator may gift its region");
+    assert!(cap_store::move_cap(a, b, table_handle(a, rw as u64), None).is_ok(), "the creator may gift its region");
 }
 
 /// A socket the task opens is the creator's to give away or lend: `RW` and
@@ -226,8 +226,8 @@ fn the_creator_of_a_socket_may_give_it_away() {
 /// carries `TRANSFER` and `DUP` (a lend is a DUP entry); every introspection
 /// region is `READ|MAP` and nothing else (the tool maps it, and cannot write it
 /// or hand it on), and the terminal server's two (`input.events`,
-/// `console.screen`) are `READ|WRITE|MAP`, its alone but for the input server's
-/// `input.events` (its own ring of the same object), and so is the log sink's page
+/// `console.screen`) are `READ|WRITE|MAP`, its alone, and so are the input server's
+/// focus page and the log sink's page
 /// (`klog.ack`: the sink writes which records it lost); nothing else in a built-in
 /// row says `TRANSFER`, `DUP` or `MAP`.
 ///
@@ -279,7 +279,6 @@ fn the_default_topology_hands_each_row_the_rights_its_flows_need() {
                 let rw = matches!(c.target.as_bytes(), b"input.events" | b"console.screen" | b"input.focus" | b"klog.ack");
                 let want = if rw { VIEW.union(CapPerms::WRITE) } else { VIEW };
                 assert_eq!((given, c.transfer), (want, false), "{who:?}: a region is mapped and read (and written only by the terminal server's two), nothing more");
-                // The input server writes the tail of its own ring of the events region.
                 assert!(
                     !rw || matches!(task.name.as_str(), "TERMD.ELF" | "INPUTD.ELF" | "LOGD.ELF"),
                     "{who:?}: only the terminal, input and log servers hold a writable region"
@@ -310,7 +309,7 @@ fn the_default_topology_hands_each_row_the_rights_its_flows_need() {
         kind: CapKind::Endpoint,
         perms: CapPerms::WRITE,
         target: MaybeStr::from_bytes(b"endpoint.term"),
-        transfer: true, ops: 0,
+        transfer: true, actuator: false, ops: 0,
     };
     assert_eq!(lend.grant_perms(), CapPerms::WRITE.union(CapPerms::DELEGATE));
     assert_eq!(CapSpec { transfer: false, ..lend }.grant_perms(), CapPerms::WRITE);

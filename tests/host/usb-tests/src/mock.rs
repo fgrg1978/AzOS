@@ -17,8 +17,10 @@ const DBOFF: usize = 0x2000;
 const OP: usize = CAPLENGTH;
 const PORT0: usize = OP + 0x400;
 const IR0: usize = RTSOFF + 0x20;
-/// The extended capability list: USB Legacy Support, alone.
+/// Where the extended capability list starts by default: USB Legacy Support, alone.
 const XECP: usize = 0x1c00;
+/// The register window by default: the highest doorbell ends at 0x2084.
+pub const WINDOW: usize = 0x3000;
 
 pub struct Config {
     pub ac64: bool,
@@ -36,11 +38,19 @@ pub struct Config {
     pub noncoherent: bool,
     /// The DMA domain refuses to translate ([`Memory::enable`] fails).
     pub refuse_dma: bool,
+    /// Bytes of registers the controller's BAR holds. An access past it faults the mock.
+    pub window: usize,
+    /// Where the extended capability list starts.
+    pub xecp: usize,
+    /// USB Legacy Support's next-capability pointer, in dwords.
+    pub legacy_next: u32,
+    /// A short packet on a non-last TRB is followed by an event for the descriptor's last TRB (xHCI 1.2 4.10.1.1). NEC and Etron parts omit it.
+    pub trailing_short: bool,
 }
 
 impl Default for Config {
     fn default() -> Config {
-        Config { ac64: true, csz64: false, scratch: 0, max_slots: 32, ports: 4, ppc: false, pagesize: 1, reset_us: 20_000, bios_owned: false, noncoherent: false, refuse_dma: false }
+        Config { ac64: true, csz64: false, scratch: 0, max_slots: 32, ports: 4, ppc: false, pagesize: 1, reset_us: 20_000, bios_owned: false, noncoherent: false, refuse_dma: false, window: WINDOW, xecp: XECP, legacy_next: 0, trailing_short: true }
     }
 }
 
@@ -164,6 +174,8 @@ pub struct St {
     lose_commands: u32,
     /// HCRST never completes (the bit stays set).
     hcrst_stuck: bool,
+    /// The command the ring is stopped at: its device does not answer.
+    held_command: Option<u64>,
     /// Host controller resets done (HCRST writes that completed).
     pub hc_resets: u32,
     /// Command TRB types executed, in order.
@@ -359,7 +371,7 @@ impl St {
     }
 
     fn commands(&mut self) {
-        if self.fault.is_some() || self.usbcmd & 1 == 0 {
+        if self.fault.is_some() || self.usbcmd & 1 == 0 || self.held_command.is_some() {
             return;
         }
         loop {
@@ -383,11 +395,29 @@ impl St {
                 continue;
             }
             self.commands.push(ty);
+            if ty == 11 && self.address_naked(&t) {
+                self.held_command = Some(at);
+                return;
+            }
             let (code, slot) = match self.refuse.iter().position(|r| r.0 == ty) {
                 Some(i) => (self.refuse.remove(i).1, (t[3] >> 24) as usize),
                 None => self.exec_cmd(ty, &t),
             };
             self.post([at as u32, (at >> 32) as u32, (code as u32) << 24, 33 << 10 | (slot as u32) << 24]);
+        }
+    }
+
+    /// The device an Address Device command is for answers SET_ADDRESS with NAK for ever.
+    fn address_naked(&mut self, t: &[u32; 4]) -> bool {
+        let sc = self.ctx(t[0] as u64 | (t[1] as u64) << 32, 1);
+        self.find_dev(((sc[1] >> 16) & 0xff) as usize, sc[0] & 0xf_ffff).is_some_and(|d| d.borrow().naks(0x00, 5))
+    }
+
+    /// CRCR.CA: the command the ring stands at ends aborted, and the ring stops behind it (xHCI 1.2 section 4.6.1.2).
+    fn abort_command(&mut self) {
+        let Some(at) = self.held_command.take() else { return };
+        for (at, code) in [(at, 25u32), (self.cmd_ptr, 24)] {
+            self.post([at as u32, (at >> 32) as u32, code << 24, 33 << 10]);
         }
     }
 
@@ -695,6 +725,10 @@ impl St {
                 if moved <= acc + n {
                     if t[3] & (1 << 2) != 0 {
                         st.post_xfer(slot, dci, *bus, 13, (acc + n - moved) as u32);
+                        // The descriptor's own last TRB reports too, unless this was it. A control transfer's status stage reports anyway.
+                        if !is_ctl && *bus != last.0 && st.cfg.trailing_short {
+                            st.post_xfer(slot, dci, last.0, 1, (last.1[2] & 0x1_ffff) as u32);
+                        }
                         return true;
                     }
                     return false;
@@ -812,11 +846,11 @@ impl St {
             0x04 => cfg.max_slots | 1 << 8 | cfg.ports << 24,
             0x08 => ((cfg.scratch >> 5) & 0x1f) << 21 | (cfg.scratch & 0x1f) << 27,
             0x0c => 0,
-            0x10 => cfg.ac64 as u32 | (cfg.csz64 as u32) << 2 | (cfg.ppc as u32) << 3 | ((XECP / 4) as u32) << 16,
+            0x10 => cfg.ac64 as u32 | (cfg.csz64 as u32) << 2 | (cfg.ppc as u32) << 3 | ((cfg.xecp / 4) as u32) << 16,
             0x14 => DBOFF as u32,
             0x18 => RTSOFF as u32,
-            XECP => self.legsup,
-            o if o == XECP + 4 => self.legctl,
+            o if o == cfg.xecp => self.legsup,
+            o if o == cfg.xecp + 4 => self.legctl,
             o if o == OP => self.usbcmd,
             o if o == OP + 0x04 => self.usbsts,
             o if o == OP + 0x08 => cfg.pagesize,
@@ -841,14 +875,14 @@ impl St {
 
     fn write(&mut self, off: usize, v: u32) {
         match off {
-            XECP => {
+            o if o == self.cfg.xecp => {
                 // The OS-owned semaphore: the firmware lets go at once.
                 self.legsup = (self.legsup & !(1 << 24)) | (v & 1 << 24);
                 if v & 1 << 24 != 0 {
                     self.legsup &= !(1 << 16);
                 }
             }
-            o if o == XECP + 4 => {
+            o if o == self.cfg.xecp + 4 => {
                 // Enables are plain bits. The status bits (31:29) are RW1C.
                 self.legctl = (v & !(7 << 29)) | (self.legctl & !v & (7 << 29));
             }
@@ -877,6 +911,13 @@ impl St {
                 // RW1C: HSE, EINT, PCD.
                 self.usbsts &= !(v & (1 << 2 | 1 << 3 | 1 << 4));
             }
+            // A running command ring takes only the abort.
+            o if o == OP + 0x18 && self.usbcmd & 1 != 0 => {
+                if v & 4 != 0 {
+                    self.abort_command();
+                }
+            }
+            o if o == OP + 0x1c && self.usbcmd & 1 != 0 => {}
             o if o == OP + 0x18 => {
                 self.crcr = (self.crcr & !0xffff_ffff) | v as u64;
             }
@@ -924,6 +965,7 @@ impl St {
 
     fn hc_reset(&mut self) {
         self.hc_resets += 1;
+        self.held_command = None;
         self.usbcmd = 0;
         self.usbsts = 1;
         self.ev_size = 0;
@@ -1018,11 +1060,12 @@ impl Hw {
                 ehb: false,
                 slots: Vec::new(),
                 ports: (0..ports).map(|_| RootPort { pp, ..RootPort::default() }).collect(),
-                legsup: 1 | if bios_owned { 1 << 16 } else { 0 },
+                legsup: 1 | cfg.legacy_next << 8 | if bios_owned { 1 << 16 } else { 0 },
                 legctl: if bios_owned { 1 | 1 << 4 | 1 << 13 } else { 0 },
                 inject: Vec::new(),
                 lose_commands: 0,
                 hcrst_stuck: false,
+                held_command: None,
                 hc_resets: 0,
                 commands: Vec::new(),
                 interrupts_raised: 0,
@@ -1041,6 +1084,10 @@ impl Hw {
 
     pub fn regs(self: &Rc<Hw>) -> MockRegs {
         MockRegs(self.clone())
+    }
+    /// Bytes of registers the controller's BAR holds.
+    pub fn window(&self) -> usize {
+        self.st.borrow().cfg.window
     }
     pub fn clock(self: &Rc<Hw>) -> MockClock {
         MockClock(self.clone())
@@ -1218,10 +1265,21 @@ pub struct MockMem(Rc<Hw>);
 
 impl MockRegs {
     fn rd(&self, off: usize) -> u32 {
-        self.0.st.borrow_mut().read(off)
+        let mut st = self.0.st.borrow_mut();
+        let window = st.cfg.window;
+        if off + 4 > window {
+            st.fault(format!("register read at {off:#x}, past the {window:#x}-byte window"));
+            return 0;
+        }
+        st.read(off)
     }
     fn wr(&self, off: usize, val: u32) {
         let mut st = self.0.st.borrow_mut();
+        let window = st.cfg.window;
+        if off + 4 > window {
+            st.fault(format!("register write at {off:#x}, past the {window:#x}-byte window"));
+            return;
+        }
         if off >= DBOFF {
             st.doorbell((off - DBOFF) / 4, val);
             return;

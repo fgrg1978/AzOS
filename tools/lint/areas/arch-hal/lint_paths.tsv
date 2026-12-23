@@ -6,3 +6,4 @@ boot seq lint	kernel/src/** arch/**
 facade bypass	@src @cargo
 trap layer lint	kernel/src/** crates/core/**
 arch layout lint	arch/** kernel/src/**
+cpu ceiling lint	arch/** crates/** kernel/src/** tools/lint/cpu_ceiling.baseline

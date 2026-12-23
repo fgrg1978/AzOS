@@ -35,8 +35,10 @@ Source: `tools/build/third_party_fetch.sh`, `tools/build/relibc_build.sh`, `conf
   module that knows how a file is reached, so the filesystem interface (IDL)
   replaces it there. The kernel keeps no working directory, so `fs.rs` keeps one
   and passes absolute paths. **A descriptor acts on its handle or not at all**: a
-  file handle has read, write and fsync, so `ftruncate`, `fstat` and `fstatvfs`
-  (and `statvfs(path)`, which upstream does as open + `fstatvfs`) are refused
+  file handle reads and writes at an offset, says its record, takes a size and
+  fsyncs. The offset `read`, `write` and `lseek` use is the library's own, shared
+  by `dup`. `fstatvfs`
+  (and `statvfs(path)`, which upstream does as open + `fstatvfs`) is refused
   with `ENOSYS` instead of being run on the name the file was opened by, which
   may by then be another file. A directory has no native handle: `opendir`
   reads its entries once and `getdents` serves that snapshot; `fchdir` and a
@@ -44,6 +46,8 @@ Source: `tools/build/third_party_fetch.sh`, `tools/build/relibc_build.sh`, `conf
   (`EINVAL`, as the Linux personality does): the native open cannot refuse an
   existing file, and a check before it would race with it. `mkstemp`, `tmpfile`
   and `fopen("x")` fail until the native open can say "create only".
+  `access` compares the mode with the rights the kernel reports for the name:
+  `EACCES` for a missing one, `EINVAL` for an unknown bit. `X_OK` asks for `READ`.
 - **Processes**: `posix_spawn` is `SYS_SPAWN_EX`, the file actions become its move
   list (a moved handle leaves the parent); `waitpid` polls `DOMAIN_WAIT` on the child's Domain handle.
   `fork` and `exec*` do not exist.
@@ -63,11 +67,11 @@ Source: `tools/build/third_party_fetch.sh`, `tools/build/relibc_build.sh`, `conf
   `CONFIG_ENTROPY_UNSEEDED_FAIL_CLOSED=n`. Unknown bits and the combination of
   `GRND_RANDOM` and `GRND_INSECURE` return `EINVAL` before drawing.
 - **Entry** (`start.rs`): `_azos_entry` (the entry the target spec names) reads the startup block and lays out the System V
-  stack relibc expects. On **x86_64** ring 3 cannot set its FS base, so the first
-  thread builds the TCB and hands `main` to a second thread created with it as
-  thread pointer.
+  stack relibc expects. On **x86_64** ring 3 cannot set its FS base, so the main
+  thread installs its TLS with `DOMAIN_SET_THREAD_POINTER`; a refusal ends the
+  process with 127.
 - **Refused with `ENOSYS`** (`absent.rs` and `mod.rs`): signals (`kill` is a stop
-  request, `SYS_STOP`), sockets, `epoll`, `ptrace`, links, modes, owners, seek.
+  request, `SYS_STOP`), sockets, `epoll`, `ptrace`, links, modes, owners.
 
 Source: `userspace/lib/relibc-azos/overlay/src/platform/azos/` (`mod.rs`,
 `fdtab.rs`, `fs.rs`, `proc.rs`, `mem.rs`, `time.rs`, `start.rs`, `absent.rs`).
@@ -84,9 +88,10 @@ target spec (`tools/build/user_link_args.py --driver`: a static executable at it
 and entry) and `libc.a`.
 
 The programs: `userspace/tests/relibc/hello.c` (the startup), `tinybox.c` (cat, wc,
-ls, mkdir, rm, run, threads, sleep, ...).
+ls, mkdir, rm, run, threads, sleep, ...), `stackguard.c` (descends one page past the end of
+main's stack: the task must die on the store, and the program says so when it does not).
 
-`hello.c` runs in QEMU on aarch64 as `HELLOC.ELF` on the `relibc` volume: the gate row "relibc: hello runs (arm)"
+`hello.c` runs in QEMU on the three ISAs as `HELLOC.ELF` on the `relibc` volume: the gate row "relibc: hello runs"
 asserts its output (the greeting and its arguments), and a canary row asserts the same text against
 a run with other arguments, which must fail. Its seccomp row is a native one in `crates/core/caps/src/seccomp.rs`.
 

@@ -30,8 +30,6 @@ hand; a row the tree no longer matches fails until it is dropped.
   mmio_accessors.py              check the tree; prints what it scanned
   mmio_accessors.py --self-test  the lint's own canaries
 """
-import area_tables
-
 import os
 import re
 import sys
@@ -39,6 +37,7 @@ import tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
 import azos_tools  # noqa: E402
+import area_tables  # noqa: E402
 from arch_cfg_lint import strip_rust  # noqa: E402
 
 REPO = azos_tools.ROOT

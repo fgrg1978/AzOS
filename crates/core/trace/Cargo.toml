@@ -23,3 +23,6 @@ azos_arch_api = { workspace = true }
 # on one slot and a reader sees one record per ring; `trace: tracectl reads
 # live` must fail.
 producer-canary = ["azos_rings/trace-producer-canary"]
+
+[lints]
+workspace = true

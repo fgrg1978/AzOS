@@ -9,6 +9,8 @@ MAINTAINERS.tsv	build-gate
 tools/build/zig_repro.sh	build-gate
 tools/build/test_zig_repro.py	build-gate
 tools/build/user_lto.sh	build-gate
+tools/build/optional_programs.py	build-gate
+tests/host/gate-tools-tests/test_optional_programs.py	build-gate
 tests/host/gate-tools-tests/test_user_lto.py	build-gate
 tests/host/gate-tools-tests/test_user_lto_bench_row.py	build-gate
 kernel/src/boot/mod.rs	build-gate

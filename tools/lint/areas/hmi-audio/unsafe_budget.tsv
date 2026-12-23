@@ -10,4 +10,4 @@
 # the same commit (python3 tools/lint/unsafe_budget.py --update); a growth needs
 # its reason in the commit message.
 # crate	blocks	fns	impls	attrs	forbid	share
-userspace/services/audiod	4	0	1	1	0	-
+userspace/services/audiod	5	0	1	1	0	-

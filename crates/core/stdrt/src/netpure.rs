@@ -2,20 +2,10 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! No trap, so a host test can pin the address layout, the error map, and the wait back-off. One 24-byte `SockAddr` covers both families. Sendto and recvfrom are IPv4 only.
 
-use azos_abi::net::{SockAddr, SocketKind};
+use azos_abi::net::SockAddr;
 
 /// Address bytes the socket calls read and write.
 pub const SOCKADDR_LEN: usize = azos_abi::net::SOCKADDR_LEN;
-
-/// Kind `Socket::new(v6, stream)` asks for. `None` is UDP over IPv6: the stack does not offer it.
-pub const fn socket_kind(v6: bool, stream: bool) -> Option<SocketKind> {
-    match (v6, stream) {
-        (false, true) => Some(SocketKind::TCP4),
-        (true, true) => Some(SocketKind::TCP6),
-        (false, false) => Some(SocketKind::UDP4),
-        (true, false) => None,
-    }
-}
 
 /// Socket address, in host byte order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -64,27 +54,25 @@ impl Addr {
 /// Which call a result came from. A bare `-1` means something different for each.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Op {
-    /// `DOMAIN_SOCKET`: `-1` means no socket (per-task quota, or the table).
-    Socket,
-    /// `NODE_BIND`: `-1` means the stack cannot bind it (no UDP slot, or the wrong family).
+    /// `NET_DGRAM`: `-1` is the port taken, or no UDP slot left. The stack does not say which.
     Bind,
-    /// `NODE_CONNECT`: `-1` is a handshake that missed the kernel's budget, or a refused address.
+    /// `NET_CONNECT`: `-1` is a handshake that missed the kernel's budget, or a refused address.
     Connect,
-    /// Stream `NODE_SEND` / `NODE_SENDTO`: `-1` is a closed connection.
+    /// `NET_SEND`: `-1` is a closed connection.
     SendStream,
-    /// Datagram `NODE_SEND` / `NODE_SENDTO`: `-1` is no route (an ARP miss) or an unconnected socket.
+    /// `NET_SENDTO`: `-1` is no route (an ARP miss).
     SendDgram,
-    /// Datagram `NODE_RECV` / `NODE_RECVFROM`: `-1` is an unbound socket.
+    /// `NET_RECVFROM`: `-1` is an unbound socket.
     RecvDgram,
-    /// Stream `NODE_RECV`: end of stream is [`is_eof`], so `-1` is no connection, or a buffer the kernel cannot write.
+    /// `NET_RECV`: end of stream is [`is_eof`], so `-1` is no connection, or a buffer the kernel cannot write.
     RecvStream,
-    /// `NODE_LISTEN`: `-1` is the port taken, or no listener slot left. The stack does not say which.
+    /// `NET_LISTEN`: `-1` is the port taken, or no listener slot left. The stack does not say which.
     Listen,
-    /// `NODE_ACCEPT`: `-1` is a socket that is not listening. `Again` (nothing waiting) is a separate code.
+    /// `NET_ACCEPT`: `-1` is a socket that is not listening. `Again` (nothing waiting) is a separate code.
     Accept,
 }
 
-/// Whether `code` from stream `NODE_RECV` is end of stream: the connection is done and nothing is left. Not an error. Every other negative result is.
+/// Whether `code` from `NET_RECV` is end of stream: the connection is done and nothing is left. Not an error. Every other negative result is.
 pub fn is_eof(code: isize) -> bool {
     code as i64 == azos_abi::error::Status::Eof.to_syscall_ret()
 }
@@ -118,6 +106,11 @@ pub fn recv_step(stream: bool, r: isize) -> RecvStep {
     }
 }
 
+/// Is a datagram from `from` for a reader that listens to `only`? A reader with no peer takes any.
+pub fn is_from(only: Option<&Addr>, from: Option<&Addr>) -> bool {
+    only.is_none() || only == from
+}
+
 /// A failed call, in `std::io::ErrorKind` terms. This crate is `no_std` and cannot name that type. The port maps one to the other.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -143,8 +136,7 @@ pub enum Kind {
 pub fn kind_of(code: isize, op: Op) -> Kind {
     match code {
         -1 => match op {
-            Op::Socket => Kind::QuotaExceeded,
-            Op::Bind => Kind::AddrNotAvailable,
+            Op::Bind => Kind::AddrInUse,
             Op::Connect => Kind::ConnectionRefused,
             Op::SendStream => Kind::BrokenPipe,
             Op::SendDgram => Kind::HostUnreachable,
@@ -157,10 +149,10 @@ pub fn kind_of(code: isize, op: Op) -> Kind {
             use azos_abi::error::Status as S;
             match S::from_syscall_ret(code as i64) {
                 Some(S::Interrupted) => Kind::Interrupted,
-                Some(S::BadHandle | S::Invalid | S::CapKind | S::CapStale) => Kind::InvalidInput,
+                Some(S::BadHandle | S::Invalid | S::CapKind | S::CapStale | S::MessageTooLong) => Kind::InvalidInput,
                 Some(S::Again) => Kind::WouldBlock,
                 Some(S::NoMemory) => Kind::OutOfMemory,
-                Some(S::Denied | S::NotOwner | S::CapPerms) => Kind::PermissionDenied,
+                Some(S::Denied | S::NotOwner | S::CapPerms | S::Contained | S::Topology) => Kind::PermissionDenied,
                 Some(S::TableFull | S::NoSpace | S::Quota) => Kind::QuotaExceeded,
                 Some(S::BrokenPipe) => Kind::BrokenPipe,
                 Some(S::Unsupported) => Kind::Unsupported,
@@ -171,7 +163,7 @@ pub fn kind_of(code: isize, op: Op) -> Kind {
     }
 }
 
-/// Back-off for a blocking wait. Recv and send poll (`NODE_RECV` does not block; the only sleep is the absolute one), so the wait starts short, doubles up to a cap, and stops at the caller's deadline.
+/// Back-off for a blocking wait. Recv and send poll (`NET_RECV` does not block; the only sleep is the absolute one), so the wait starts short, doubles up to a cap, and stops at the caller's deadline.
 #[derive(Clone, Copy, Debug)]
 pub struct Backoff {
     next_ns: u64,
@@ -232,6 +224,5 @@ pub const fn ephemeral_port(random: u16) -> u16 {
     EPHEMERAL_FIRST + random % (u16::MAX - EPHEMERAL_FIRST + 1)
 }
 
-/// One datagram or segment. Longest buffer one `NODE_SEND` takes (longer is clamped, not refused) and one `NODE_RECV` returns. Matches `libsys::SOCK_SEND_MAX` and `SOCK_RECV_MAX`.
-pub const SEND_MAX: usize = 1460;
+/// Longest buffer one `NET_RECV` returns. Matches `libsys::SOCK_RECV_MAX`.
 pub const RECV_MAX: usize = 4096;

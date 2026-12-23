@@ -17,6 +17,11 @@ use azos_sync::spinlock::SpinLock;
 
 use crate::task::MAX_TASKS;
 
+#[path = "cpu_share.rs"]
+pub mod cpu_share;
+#[path = "domain_cbs.rs"]
+pub mod domain_cbs;
+
 /// A task that got a slot always finds a domain: one domain slot per task slot.
 pub const DOMAINS_MAX: usize = MAX_TASKS;
 
@@ -24,6 +29,42 @@ pub const DOMAINS_MAX: usize = MAX_TASKS;
 pub type Key = u32;
 
 pub const NONE: Key = 0;
+
+/// A live scratch buffer's charge stays with the Domain that acquired it.
+pub struct BounceCharge(Key, u64);
+
+impl BounceCharge {
+    pub fn new(owner: Key, bytes: usize) -> Option<Self> {
+        let bytes = bytes as u64;
+        kmem_charge(owner, KmemClass::Bounce, bytes).then(|| Self(owner, bytes))
+    }
+}
+
+impl Drop for BounceCharge {
+    fn drop(&mut self) {
+        kmem_discharge(self.0, KmemClass::Bounce, self.1);
+    }
+}
+
+/// A buffer of a fixed kernel pool, on the ledger of the Domain that holds it and outside its limit ([`KmemBudget::lend`]).
+pub struct PoolLoan(Key, u64);
+
+impl PoolLoan {
+    pub fn new(owner: Key, bytes: usize) -> Self {
+        if let Some(d) = get(owner) {
+            d.kmem.lend(KmemClass::Bounce, bytes as u64);
+        }
+        Self(owner, bytes as u64)
+    }
+}
+
+impl Drop for PoolLoan {
+    fn drop(&mut self) {
+        if let Some(d) = get(self.0) {
+            d.kmem.lend_end(KmemClass::Bounce, self.1);
+        }
+    }
+}
 
 /// The index takes the fewest bits that hold every slot; the generation takes the rest.
 pub const LAYOUT: Layout = Layout::for_slots(DOMAINS_MAX);
@@ -38,6 +79,28 @@ pub const MEM_LOCKED: u8 = 1;
 
 /// Slot 0 counts calls with no case. Slots `1..=CASES` are the cases.
 pub const ENTRY_SLOTS: usize = CASES + 1;
+
+/// A read that keeps meeting a fold gives up after this many tries and answers with the last pass: a folder descheduled mid-fold must not hang a fault report. Host tests wait for it.
+const READ_TRIES: usize = if cfg!(test) { usize::MAX } else { 64 };
+
+const ENTRY_LINES_LEN: usize = if azos_limits::DOMAIN_ENTRY_COUNTERS { MAX_TASKS } else { 0 };
+
+/// The entries of the task that runs in one slot, on a line of their own. Only that task writes `count` (plain load and store, no read-modify-write), and `owner` is the Domain they are charged to; a fold ([`fold_line`]) moves them into it.
+#[repr(C, align(64))]
+struct EntryLine {
+    owner: AtomicU32,
+    count: [AtomicU32; ENTRY_SLOTS],
+    /// Every entry of the task in this slot since it started: never folded, 0 for the slot's next task.
+    calls: AtomicU64,
+}
+
+impl EntryLine {
+    const fn new() -> Self {
+        Self { owner: AtomicU32::new(NONE), count: [const { AtomicU32::new(0) }; ENTRY_SLOTS], calls: AtomicU64::new(0) }
+    }
+}
+
+static ENTRY_LINES: [EntryLine; ENTRY_LINES_LEN] = [const { EntryLine::new() }; ENTRY_LINES_LEN];
 
 pub const WALK_MAX: usize = 8;
 
@@ -145,24 +208,36 @@ struct Domain {
     down: AtomicU64,
     /// Limits of [`narrow`] and of ended ancestors ([`detach`]). [`set_policy`] does not clear it.
     floor: AtomicU64,
+    /// What exited tasks and Domain changes folded in; the live tasks' lines hold the rest ([`entries`]).
     entries: [AtomicU64; ENTRY_SLOTS],
+    /// A fold is `fold_begin` raised, the moves, then `fold_end` raised: equal and unchanged around a read means no fold overlapped it.
+    fold_begin: AtomicU32,
+    fold_end: AtomicU32,
     written: AtomicU64,
+    /// Ticks of interrupt work done for its tasks' lines ([`add_irq_ticks`]).
+    irq_ticks: AtomicU64,
     pledge: AtomicU32,
     refused: AtomicU32,
     receipts: AtomicU64,
     /// Three words move together. Leaf lock, never taken around another.
     pressure_port: SpinLock<Option<PressureBind>>,
+    /// The Port of the one holder of the Domain's capability that is told its pressure (`PORT_SRC_PRESSURE` on a `Cap<Domain>`). A leaf lock like `pressure_port`.
+    pressure_observer: SpinLock<Option<PressureBind>>,
     /// One-shot `(owner_root, lapse second)`. A reused slot starts without one.
     login_grant: SpinLock<Option<(u32, u64)>>,
     /// Any hart's switch path reads this.
     partition: AtomicU16,
     tp_noted: AtomicU16,
     flags: AtomicU32,
+    /// The CPU share it runs in, [`cpu_share`] slot plus one. 0: none.
+    share: AtomicU8,
     /// 0 means no page cap. An exec's own limit is held to it.
     page_cap: AtomicU32,
     exit: AtomicI32,
     ended: AtomicBool,
     mem_policy: AtomicU8,
+    /// Times the slot's generation wrapped: the high half of [`label`].
+    wraps: AtomicU32,
     /// User root warrant id. 0 is the system.
     owner_root: AtomicU32,
     /// Written at exec while other members may read it, so a reader never sees half of it.
@@ -184,19 +259,25 @@ impl Domain {
             down: AtomicU64::new(0),
             floor: AtomicU64::new(0),
             entries: [const { AtomicU64::new(0) }; ENTRY_SLOTS],
+            fold_begin: AtomicU32::new(0),
+            fold_end: AtomicU32::new(0),
             written: AtomicU64::new(0),
+            irq_ticks: AtomicU64::new(0),
             pledge: AtomicU32::new(PLEDGE_ALL),
             refused: AtomicU32::new(0),
             receipts: AtomicU64::new(0),
             pressure_port: SpinLock::new(None),
+            pressure_observer: SpinLock::new(None),
             login_grant: SpinLock::new(None),
             partition: AtomicU16::new(0),
             tp_noted: AtomicU16::new(0),
             flags: AtomicU32::new(0),
+            share: AtomicU8::new(0),
             page_cap: AtomicU32::new(0),
             exit: AtomicI32::new(0),
             ended: AtomicBool::new(false),
             mem_policy: AtomicU8::new(0),
+            wraps: AtomicU32::new(0),
             owner_root: AtomicU32::new(0),
             measurement: SpinLock::new([0; 32]),
         }
@@ -252,6 +333,13 @@ const FLAG_HANDLE_MINTED: u32 = 2;
 const FLAG_ISOLATED: u32 = 4;
 const FLAG_TIME_PROTECT: u32 = 8;
 const FLAG_EXPORT_DECISIONS: u32 = 16;
+/// The share is this Domain's own, not its parent's.
+const FLAG_OWN_SHARE: u32 = 32;
+const FLAG_NO_DUMP: u32 = 64;
+const TRUST_SHIFT: u32 = 8;
+const TRUST_MASK: u32 = 0xFF << TRUST_SHIFT;
+/// The label of no Domain. No set label equals it.
+pub const TRUST_NONE: u8 = u8::MAX;
 
 #[inline(always)]
 pub const fn index(key: Key) -> usize {
@@ -287,6 +375,16 @@ pub fn root_of(key: Key) -> Key {
     k
 }
 
+/// The number ring 3 tells a Domain by (`VTP_DOMAIN_LABEL`, `DOMAIN_LABEL`): never given to another before a reboot, and
+/// no call takes it. Its low half is the key, its high half counts the wraps of the slot, so it is the same after the
+/// Domain ended. 0 for [`NONE`]. The key must be one a held handle or a live task names: the wrap sweeps those first.
+pub fn label(key: Key) -> u64 {
+    match DOMAINS.get(index(key)) {
+        Some(d) if key != NONE => u64::from(d.wraps.load(Ordering::Acquire)) << 32 | u64::from(key),
+        _ => 0,
+    }
+}
+
 /// `None` when every slot is in use.
 pub fn create() -> Option<Key> {
     create_child(NONE)
@@ -315,6 +413,7 @@ pub fn create_child(parent: Key) -> Option<Key> {
             sweep(slot as u32);
         }
         let _g = LIFECYCLE.lock();
+        DOMAINS[slot].wraps.fetch_add(1, Ordering::Release);
         DOMAINS[slot].gen.store(0, Ordering::Relaxed);
     }
 }
@@ -351,23 +450,28 @@ fn take_slot(parent: Key) -> Option<Result<Key, usize>> {
         d.kmem.reset();
         d.kids.store(0, Ordering::Relaxed);
         d.own.store(0, Ordering::Relaxed);
-        d.down.store(0, Ordering::Relaxed);
-        d.floor.store(0, Ordering::Relaxed);
+        // Release, and the parent below: a walk that still looks here for the Domain that ended then sees that it did, and what it
+        // left in its children's floors.
+        d.down.store(0, Ordering::Release);
+        d.floor.store(0, Ordering::Release);
         for e in &d.entries {
             e.store(0, Ordering::Relaxed);
         }
         // The previous occupant's bytes stay in the machine total.
         WRITTEN_UNOWNED.fetch_add(d.written.swap(0, Ordering::Relaxed), Ordering::Relaxed);
+        d.irq_ticks.store(0, Ordering::Relaxed);
         WAKES_ENDED.fetch_add(WAKES[i].swap(0, Ordering::Relaxed), Ordering::Relaxed);
         d.pledge.store(p.map_or(PLEDGE_ALL, |p| p.pledge.load(Ordering::Acquire)), Ordering::Relaxed);
         d.refused.store(0, Ordering::Relaxed);
         d.receipts.store(0, Ordering::Relaxed);
         d.partition.store(p.map_or(0, |p| p.partition.load(Ordering::Relaxed)), Ordering::Relaxed);
         *d.pressure_port.lock() = None;
+        *d.pressure_observer.lock() = None;
         *d.login_grant.lock() = None;
-        let kept = if cfg!(feature = "tp-group-not-inherited-canary") { FLAG_ISOLATED } else { FLAG_ISOLATED | FLAG_TIME_PROTECT };
+        let kept = if cfg!(feature = "tp-group-not-inherited-canary") { FLAG_ISOLATED } else { FLAG_ISOLATED | FLAG_TIME_PROTECT } | TRUST_MASK | FLAG_NO_DUMP;
         d.flags.store(p.map_or(0, |p| p.flags.load(Ordering::Relaxed) & kept), Ordering::Relaxed);
         d.tp_noted.store(0, Ordering::Relaxed);
+        inherit_share(d, p);
         // Each child gets the cap itself, not a share of it. Canary `narrow-cap-not-inherited-canary`: a child starts without it.
         let cap = if cfg!(feature = "narrow-cap-not-inherited-canary") {
             0
@@ -378,7 +482,7 @@ fn take_slot(parent: Key) -> Option<Result<Key, usize>> {
         d.exit.store(0, Ordering::Relaxed);
         d.ended.store(false, Ordering::Relaxed);
         d.departing.store(0, Ordering::Relaxed);
-        d.parent.store(if p.is_some() { parent } else { NONE }, Ordering::Relaxed);
+        d.parent.store(if p.is_some() { parent } else { NONE }, Ordering::Release);
         d.depth.store(depth, Ordering::Relaxed);
         if let Some(p) = p {
             p.kids.fetch_add(1, Ordering::Relaxed);
@@ -437,7 +541,11 @@ fn leave_as(key: Key, departed: bool) -> bool {
                 detach(key, d);
                 d.budget.release_growth();
             }
-            d.live.fetch_sub(1, Ordering::AcqRel) == 1
+            let last = d.live.fetch_sub(1, Ordering::AcqRel) == 1;
+            if last {
+                drop_share(d);
+            }
+            last
         }
         None => false,
     }
@@ -457,18 +565,135 @@ fn detach(key: Key, d: &Domain) {
                 c.depth.fetch_sub(1, Ordering::Relaxed);
             }
         }
-        for c in DOMAINS.iter() {
-            if c.live.load(Ordering::Relaxed) != 0 && c.parent.load(Ordering::Relaxed) == key {
-                let floor = Limits::unpack(c.floor.load(Ordering::Relaxed)).narrow(reach);
-                c.floor.store(floor.pack(), Ordering::Release);
-                c.parent.store(up, Ordering::Release);
-            }
+        narrow_children(key, reach);
+        for c in children(key) {
+            c.parent.store(up, Ordering::Release);
         }
     }
     if let Some(u) = get(up) {
         // One less child (this one), `kids` more.
         u.kids.fetch_add(kids, Ordering::Relaxed);
         u.kids.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Under [`LIFECYCLE`].
+fn children(key: Key) -> impl Iterator<Item = &'static Domain> {
+    DOMAINS.iter().filter(move |c| c.live.load(Ordering::Relaxed) != 0 && c.parent.load(Ordering::Relaxed) == key)
+}
+
+/// Under [`LIFECYCLE`]: `limits` go into the floor of every child of `key`.
+fn narrow_children(key: Key, limits: Limits) {
+    for c in children(key) {
+        let floor = Limits::unpack(c.floor.load(Ordering::Relaxed)).narrow(limits);
+        c.floor.store(floor.pack(), Ordering::Release);
+    }
+}
+
+/// Under [`LIFECYCLE`]: `d` runs in the share of `parent`, or in none.
+fn inherit_share(d: &Domain, parent: Option<&Domain>) {
+    let share = parent.map_or(0, |p| p.share.load(Ordering::Relaxed));
+    if share != 0 {
+        cpu_share::hold(usize::from(share) - 1);
+    }
+    d.share.store(share, Ordering::Release);
+}
+
+/// Under [`LIFECYCLE`].
+fn drop_share(d: &Domain) {
+    let share = d.share.swap(0, Ordering::AcqRel);
+    if share != 0 {
+        cpu_share::release(usize::from(share) - 1);
+    }
+}
+
+/// `cpu_weight` of the row the Domain runs: against the other Domains and tasks of each CPU, [`cpu_share::DEFAULT_WEIGHT`] is one task of
+/// the default priority, however many tasks the Domain has. Its children that declare none run in the same share. 0: the row declares
+/// none, and the Domain keeps its parent's. `false`: every slot is held, and nothing changed.
+pub fn set_cpu_weight(key: Key, weight: u32) -> bool {
+    let _g = LIFECYCLE.lock();
+    let Some(d) = get(key) else { return false };
+    let own = d.flags.load(Ordering::Relaxed) & FLAG_OWN_SHARE != 0;
+    if weight == 0 {
+        if own {
+            d.flags.fetch_and(!FLAG_OWN_SHARE, Ordering::Relaxed);
+            drop_share(d);
+            inherit_share(d, get(d.parent.load(Ordering::Relaxed)));
+        }
+        return true;
+    }
+    if own {
+        cpu_share::set_weight(usize::from(d.share.load(Ordering::Relaxed)) - 1, weight);
+        return true;
+    }
+    let Some(slot) = cpu_share::take(weight) else { return false };
+    drop_share(d);
+    d.share.store(slot as u8 + 1, Ordering::Release);
+    d.flags.fetch_or(FLAG_OWN_SHARE, Ordering::Relaxed);
+    true
+}
+
+/// `cpu_max_us` and `cpu_period_us` of the row: the fair tasks of the Domain, and of those beneath it in the same share, run for at most
+/// `max_us` in each `period_us`, over all CPUs. 0: no ceiling. Only a Domain with a share of its own has one ([`set_cpu_weight`]).
+pub fn set_cpu_max(key: Key, max_us: u32, period_us: u32) -> bool {
+    let _g = LIFECYCLE.lock();
+    let Some(d) = get(key) else { return false };
+    if d.flags.load(Ordering::Relaxed) & FLAG_OWN_SHARE == 0 {
+        return max_us == 0;
+    }
+    cpu_share::set_max(usize::from(d.share.load(Ordering::Relaxed)) - 1, max_us, period_us);
+    true
+}
+
+/// The CPU share of a Domain whose image is replaced in place by one of a row with this `weight` and ceiling (0: not declared). It
+/// never gets more CPU than the image before it had: it stays in the share it runs in, whose weight and ceiling only go down when the
+/// share is its own. For a ceiling below that of a share it inherited, it leaves for one of its own. `false`: every slot is held, and
+/// nothing changed.
+pub fn narrow_share(key: Key, weight: u32, max_us: u32, period_us: u32) -> bool {
+    let _g = LIFECYCLE.lock();
+    let Some(d) = get(key) else { return false };
+    let held = match d.share.load(Ordering::Relaxed) {
+        0 => None,
+        s => Some(usize::from(s) - 1),
+    };
+    let had = held.map_or(cpu_share::DEFAULT_WEIGHT, cpu_share::weight_of);
+    let weight = if weight == 0 { had } else { weight.min(had) };
+    let lower = cpu_share::is_lower(held, max_us, period_us);
+    let slot = match held.filter(|_| d.flags.load(Ordering::Relaxed) & FLAG_OWN_SHARE != 0) {
+        Some(own) => {
+            cpu_share::set_weight(own, weight);
+            own
+        }
+        None if lower || (held.is_none() && weight < had) => {
+            let Some(slot) = cpu_share::take(weight) else { return false };
+            drop_share(d);
+            d.share.store(slot as u8 + 1, Ordering::Release);
+            d.flags.fetch_or(FLAG_OWN_SHARE, Ordering::Relaxed);
+            slot
+        }
+        None => return true,
+    };
+    if lower {
+        cpu_share::set_max(slot, max_us, period_us);
+    }
+    true
+}
+
+/// Does `key` run under a CPU ceiling?
+#[inline]
+pub fn cpu_capped(key: Key) -> bool {
+    cpu_share::any_capped() && share_of(key).is_some_and(|s| cpu_share::pool(s).capped())
+}
+
+/// The [`cpu_share`] slot the tasks of `key` run in. A live task's Domain is live, so the key's generation is not looked at.
+#[inline(always)]
+pub fn share_of(key: Key) -> Option<usize> {
+    if cpu_share::SLOTS == 0 || key == NONE {
+        return None;
+    }
+    match DOMAINS.get(index(key)).map_or(0, |d| d.share.load(Ordering::Acquire)) {
+        0 => None,
+        s => Some(usize::from(s) - 1),
     }
 }
 
@@ -797,6 +1022,37 @@ pub fn clear_pressure_port(key: Key, is: impl FnOnce(&PressureBind) -> bool) -> 
     }
 }
 
+/// Make `bind` the Port that observes the pressure of the domain `key` names, when the observer now
+/// is `expected` (none, or the one the caller found stale or its own): one observer per Domain, and a
+/// bind that finds another live one is refused by the caller, which read it first. `Err(true)` when
+/// the slot holds something else (read again), `Err(false)` for a key that names no live domain.
+pub fn set_pressure_observer(key: Key, bind: PressureBind, expected: Option<PressureBind>) -> Result<(), bool> {
+    let Some(d) = get(key) else { return Err(false) };
+    let mut slot = d.pressure_observer.lock();
+    if *slot != expected {
+        return Err(true);
+    }
+    *slot = Some(bind);
+    Ok(())
+}
+
+/// Stop telling the observer of the domain `key` names, if `is` says it is the one meant.
+pub fn clear_pressure_observer(key: Key, is: impl FnOnce(&PressureBind) -> bool) -> bool {
+    let Some(d) = get(key) else { return false };
+    let mut slot = d.pressure_observer.lock();
+    if slot.as_ref().is_some_and(is) {
+        *slot = None;
+        true
+    } else {
+        false
+    }
+}
+
+/// The Port that observes the pressure of the domain `key` names, if one is bound.
+pub fn pressure_observer(key: Key) -> Option<PressureBind> {
+    get(key).and_then(|d| *d.pressure_observer.lock())
+}
+
 /// The Port the domain `key` names is told its pressure on, if one is bound.
 pub fn pressure_port(key: Key) -> Option<PressureBind> {
     get(key).and_then(|d| *d.pressure_port.lock())
@@ -835,25 +1091,35 @@ pub fn kmem_charge_atomic(key: Key, class: KmemClass, bytes: u64) -> bool {
     charge_with(key, class, bytes, Verdict::Deny)
 }
 
+/// [`kmem_charge`] for memory the caller can do without: it is served anyway, so a refusal is no decision to record.
+pub fn kmem_try_charge(key: Key, class: KmemClass, bytes: u64) -> bool {
+    get(key).is_none_or(|d| d.kmem.charge(class, bytes).is_ok())
+}
+
 fn charge_with(key: Key, class: KmemClass, bytes: u64, verdict: Verdict) -> bool {
     let Some(d) = get(key) else { return true };
-    match d.kmem.charge(class, bytes) {
-        Ok(()) => true,
-        Err(r) => {
-            azos_decision::record_slack(
-                Rule::KmemCharge,
-                verdict,
-                key,
-                key,
-                [r.bytes, r.used, r.limit],
-                azos_decision::Slack::of(
-                    azos_decision::slack::unit::BYTES,
-                    azos_decision::rederive::kmem_over_by(r.used, r.bytes, r.limit),
-                ),
-            );
-            false
-        }
-    }
+    d.kmem.charge(class, bytes).map_err(|r| record_kmem_refusal(key, r, verdict)).is_ok()
+}
+
+/// The slot storage of an admitted page, charged to both of its Domain's ledgers.
+pub fn charge_slot_frame(key: Key, bytes: u64) -> Option<u32> {
+    let d = get(key)?;
+    d.kmem.charge_slot_frame(&d.budget, bytes).map_err(|r| record_kmem_refusal(key, r, Verdict::Deny)).ok()?;
+    Some(d.budget.used())
+}
+
+fn record_kmem_refusal(key: Key, r: azos_mm::budget::KmemRefusal, verdict: Verdict) {
+    azos_decision::record_slack(
+        Rule::KmemCharge,
+        verdict,
+        key,
+        key,
+        [r.bytes, r.used, r.limit],
+        azos_decision::Slack::of(
+            azos_decision::slack::unit::BYTES,
+            azos_decision::rederive::kmem_over_by(r.used, r.bytes, r.limit),
+        ),
+    );
 }
 
 /// Charge `bytes` of `class` to the domain `key` names whatever its limit says
@@ -938,10 +1204,15 @@ pub fn slot_mem_locked(slot: usize) -> bool {
 /// "self"` row, `subtree_row` from its `scope = "subtree"` row ([`Limits::NONE`]
 /// for a row it has not). Replaces what an earlier image bound, so a new image
 /// is bound by its own rows only; what an ancestor imposes (its subtree row
-/// and the floor) is not here and stays.
+/// and the floor) is not here and stays. The children the earlier image left
+/// alive keep its subtree row in their floor, as they do when it ends.
 pub fn set_policy(key: Key, self_row: Limits, subtree_row: Limits) {
     let _g = LIFECYCLE.lock();
     if let Some(d) = get(key) {
+        let old = Limits::unpack(d.down.load(Ordering::Relaxed));
+        if old != subtree_row && d.kids.load(Ordering::Relaxed) != 0 {
+            narrow_children(key, old);
+        }
         d.own.store(self_row.narrow(subtree_row).pack(), Ordering::Release);
         d.down.store(subtree_row.pack(), Ordering::Release);
     }
@@ -1008,21 +1279,57 @@ pub fn narrow(key: Key, n: Narrow) -> Result<(), NarrowError> {
 /// them. `None` allows it, and for a key that names no domain (the kernel's own
 /// objects).
 pub fn refusal(key: Key, what: Create) -> Option<Refusal> {
+    refusal_in(key, what, || {})
+}
+
+/// [`refusal`], calling `window` before each step another CPU can come before.
+///
+/// A limit only moves down, from a Domain into its children's floors ([`narrow_children`]), and the floors are written first. So the
+/// walk climbs, then reads from the top down: whoever finds a limit gone finds it in the floor it reads after.
+#[doc(hidden)]
+pub fn refusal_in(key: Key, what: Create, mut window: impl FnMut()) -> Option<Refusal> {
     let d = get(key)?;
-    let hit = |policy: Key, depth: u8| Some(Refusal { policy, depth, action: what.action() });
-    if Limits::unpack(d.own.load(Ordering::Acquire)).narrow(Limits::unpack(d.floor.load(Ordering::Acquire))).refuses(what) {
-        return hit(key, 0);
-    }
-    let mut up = d.parent.load(Ordering::Acquire);
-    for hop in 1..=WALK_MAX {
-        // [`NONE`] names no domain: the root ends the walk.
-        let Some(a) = get(up) else { break };
-        if a.reach().refuses(what) {
-            return hit(up, hop as u8);
+    let mut line = [NONE; WALK_MAX + 1];
+    line[0] = key;
+    let hops = climb(&mut line, &mut window).or_else(|_| {
+        let _g = LIFECYCLE.lock();
+        climb(&mut line, &mut || {})
+    });
+    let mut nearest = None;
+    let mut ask = |limits: Limits, policy: Key, depth: u8| {
+        if limits.refuses(what) {
+            nearest = Some(Refusal { policy, depth, action: what.action() });
         }
-        up = a.parent.load(Ordering::Acquire);
+    };
+    for hop in (1..=hops.unwrap_or_else(|n| n)).rev() {
+        window();
+        // One that ended meanwhile speaks through the floor below it.
+        if let Some(reach) = get(line[hop]).map(Domain::reach).filter(|_| get(line[hop]).is_some()) {
+            ask(reach, line[hop], hop as u8);
+        }
     }
-    None
+    window();
+    ask(Limits::unpack(d.own.load(Ordering::Acquire)).narrow(Limits::unpack(d.floor.load(Ordering::Acquire))), key, 0);
+    nearest
+}
+
+/// The ancestors of `line[0]` after it, the nearest first, and how many. `Err`, with those before it: one ended meanwhile, and its
+/// children have moved up. Under [`LIFECYCLE`] none does.
+fn climb(line: &mut [Key; WALK_MAX + 1], window: &mut impl FnMut()) -> Result<usize, usize> {
+    for n in 0..WALK_MAX {
+        window();
+        let Some(up) = get(line[n]).map(|d| d.parent.load(Ordering::Acquire)) else { return Err(n.saturating_sub(1)) };
+        window();
+        // The slot may have been taken again before its parent was read.
+        if get(line[n]).is_none() {
+            return Err(n.saturating_sub(1));
+        }
+        if up == NONE {
+            return Ok(n);
+        }
+        line[n + 1] = up;
+    }
+    Ok(WALK_MAX)
 }
 
 /// May the Domain `key` names create `what`? A refusal leaves a
@@ -1041,37 +1348,99 @@ pub fn check_create(key: Key, what: Create) -> Result<(), Refusal> {
 }
 
 
-/// The syscall prologue's call: count one entry of `case` (`0`: no case) in the
-/// Domain `key` names. A key that names no domain (a kernel task) counts
-/// nothing.
+/// The syscall prologue's call: count one entry of `case` (`0`: no case) for
+/// the Domain `key` names, in the line of the task in slot `idx`. A key that
+/// names no domain (a kernel task) counts nothing.
 ///
-/// Reads the slot straight from the key's index, with no generation check: the
-/// key is the running task's own, whose Domain cannot end under it.
+/// `idx` is the running task's slot and `key` its own Domain, which cannot end
+/// under it: the line has one writer and no shared word is written.
 #[inline(always)]
-pub fn count_entry(key: Key, case: u8) {
-    if key == NONE || !azos_limits::DOMAIN_ENTRY_COUNTERS {
-        return;
-    }
-    if let Some(d) = DOMAINS.get(index(key)) {
-        d.entries[(case as usize).min(CASES)].fetch_add(1, Ordering::Relaxed);
+pub fn count_entry(idx: usize, key: Key, case: u8) {
+    if key != NONE && azos_limits::DOMAIN_ENTRY_COUNTERS {
+        bump(idx, key, case);
     }
 }
 
-/// The whole prologue entry of one syscall in the running task's Domain `key`:
-/// count it ([`count_entry`], `case`) and judge it by the pledge mask. `bit` is
-/// the mask bit that judges the call (`azos_abi::invoke::pledge_bit`), `nr` its
-/// number, `tid` the calling task (the receipt's subject). `true`: run it. `false`: the mask refuses it and the receipt is
-/// written (see the module doc); the caller answers `Denied`. A refused call
-/// is counted too: it entered the kernel.
+#[inline(always)]
+fn bump(idx: usize, key: Key, case: u8) {
+    let Some(line) = ENTRY_LINES.get(idx) else { return };
+    if line.owner.load(Ordering::Relaxed) != key {
+        rebind(line, key);
+    }
+    line.calls.store(line.calls.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+    let c = &line.count[(case as usize).min(CASES)];
+    let mut n = c.load(Ordering::Relaxed);
+    if n == u32::MAX {
+        fold_line(line);
+        n = 0;
+    }
+    c.store(n + 1, Ordering::Relaxed);
+}
+
+/// The task took another Domain: what it counted so far stays with the one it
+/// had.
+#[cold]
+#[inline(never)]
+fn rebind(line: &EntryLine, key: Key) {
+    fold_line(line);
+    line.owner.store(key, Ordering::Relaxed);
+}
+
+/// Move the line's counts into the Domain they are charged to (dropped when it
+/// has ended). Only the task of the slot calls it, or the one that frees the
+/// slot after it ran its last instruction.
+fn fold_line(line: &EntryLine) {
+    let n: [u32; ENTRY_SLOTS] = core::array::from_fn(|i| line.count[i].load(Ordering::Relaxed));
+    if n == [0; ENTRY_SLOTS] {
+        return;
+    }
+    let Some(d) = get(line.owner.load(Ordering::Relaxed)) else {
+        line.count.iter().for_each(|c| c.store(0, Ordering::Relaxed));
+        return;
+    };
+    d.fold_begin.fetch_add(1, Ordering::Relaxed);
+    fence(Ordering::Release);
+    for ((e, c), n) in d.entries.iter().zip(&line.count).zip(n) {
+        e.fetch_add(u64::from(n), Ordering::Relaxed);
+        c.store(0, Ordering::Relaxed);
+    }
+    d.fold_end.fetch_add(1, Ordering::Release);
+}
+
+/// The task in slot `idx` is gone: its counts join its Domain, which still
+/// counts it as a member, before the slot can serve another task.
+pub fn fold_exit(idx: usize) {
+    let Some(line) = ENTRY_LINES.get(idx) else { return };
+    if !cfg!(feature = "entry-fold-lost-canary") {
+        fold_line(line);
+    }
+    line.owner.store(NONE, Ordering::Relaxed);
+    if !cfg!(feature = "calls-kept-canary") {
+        line.calls.store(0, Ordering::Relaxed);
+    }
+}
+
+/// The entries the task in slot `idx` has made since it started, whatever their case: the published `VTP_SYSCALLS`. 0
+/// without entry counters ([`azos_limits::DOMAIN_ENTRY_COUNTERS`]).
+pub fn calls(idx: usize) -> u64 {
+    ENTRY_LINES.get(idx).map_or(0, |l| l.calls.load(Ordering::Relaxed))
+}
+
+/// The whole prologue entry of one syscall of the task in slot `idx`, running
+/// in its Domain `key`: count it ([`count_entry`], `case`) and judge it by the
+/// pledge mask. `bit` is the mask bit that judges the call
+/// (`azos_abi::invoke::pledge_bit`), `nr` its number, `tid` the calling task
+/// (the receipt's subject). `true`: run it. `false`: the mask refuses it and
+/// the receipt is written (see the module doc); the caller answers `Denied`. A
+/// refused call is counted too: it entered the kernel.
 ///
 /// The common case is a Domain nobody narrowed: one relaxed load and a
-/// compare. Like [`count_entry`] it trusts the key to be the running task's.
+/// compare. Like [`count_entry`] it trusts `idx` and `key` to be the running
+/// task's.
 #[inline(always)]
-pub fn enter(key: Key, tid: u32, nr: u64, case: u8, bit: u8) -> bool {
+pub fn enter(idx: usize, key: Key, tid: u32, nr: u64, case: u8, bit: u8) -> bool {
     let Some(d) = DOMAINS.get(index(key)).filter(|_| key != NONE) else { return true };
-    if azos_limits::DOMAIN_ENTRY_COUNTERS {
-        d.entries[(case as usize).min(CASES)].fetch_add(1, Ordering::Relaxed);
-    }
+    count_entry(idx, key, case);
     judge(d, key, tid, Door::Trap, nr, bit)
 }
 
@@ -1200,12 +1569,59 @@ pub fn pledge_narrow(key: Key, req: u32) -> Result<u32, PledgeError> {
 }
 
 /// Entries counted for the Domain `key` names, by slot ([`ENTRY_SLOTS`]);
-/// zeroes for a key that names no domain.
+/// zeroes for a key that names no domain. The folded part and the lines of the
+/// tasks charged to it, read between two equal fold counts; a read that keeps
+/// meeting folds answers with its last pass.
 pub fn entries(key: Key) -> [u64; ENTRY_SLOTS] {
-    match get(key) {
-        Some(d) => core::array::from_fn(|i| d.entries[i].load(Ordering::Relaxed)),
-        None => [0; ENTRY_SLOTS],
+    get(key).map_or([0; ENTRY_SLOTS], |d| read_entries(d, key))
+}
+
+fn read_entries(d: &Domain, key: Key) -> [u64; ENTRY_SLOTS] {
+    let mut sum = [0; ENTRY_SLOTS];
+    for t in 0..READ_TRIES {
+        let seen = d.fold_end.load(Ordering::Acquire);
+        // The last try reads all the same: a fold that never ends must not answer zeros.
+        if d.fold_begin.load(Ordering::Relaxed) != seen && t + 1 < READ_TRIES {
+            core::hint::spin_loop();
+            continue;
+        }
+        sum = core::array::from_fn(|i| d.entries[i].load(Ordering::Relaxed));
+        #[cfg(test)]
+        mid_read();
+        for line in ENTRY_LINES.iter().filter(|l| l.owner.load(Ordering::Relaxed) == key) {
+            for (s, c) in sum.iter_mut().zip(&line.count) {
+                *s += u64::from(c.load(Ordering::Relaxed));
+            }
+        }
+        fence(Ordering::Acquire);
+        if cfg!(feature = "entry-fold-no-seq-canary") || d.fold_begin.load(Ordering::Relaxed) == seen {
+            break;
+        }
     }
+    sum
+}
+
+#[cfg(test)]
+static MID_READ: SpinLock<Option<fn()>> = SpinLock::new(None);
+
+/// Test seam: what another hart does between a read of the folded part and of the lines. Tests are serialized.
+#[cfg(test)]
+pub fn set_mid_read(f: Option<fn()>) {
+    *MID_READ.lock() = f;
+}
+
+#[cfg(test)]
+fn mid_read() {
+    let f = *MID_READ.lock();
+    if let Some(f) = f {
+        f();
+    }
+}
+
+/// Test seam: the task in slot `idx` has counted `n` of slot `case` already.
+#[cfg(test)]
+pub fn preset_entries(idx: usize, case: u8, n: u32) {
+    ENTRY_LINES[idx].count[case as usize].store(n, Ordering::Relaxed);
 }
 
 /// The Domain in table slot `slot` and its entries, if it is alive. For a
@@ -1213,7 +1629,7 @@ pub fn entries(key: Key) -> [u64; ENTRY_SLOTS] {
 pub fn slot_entries(slot: usize) -> Option<(Key, [u64; ENTRY_SLOTS])> {
     let d = DOMAINS.get(slot).filter(|d| d.live.load(Ordering::Acquire) != 0)?;
     let key = key_of(slot, d);
-    Some((key, core::array::from_fn(|i| d.entries[i].load(Ordering::Relaxed))))
+    Some((key, read_entries(d, key)))
 }
 
 /// A task of the Domain `key` names was woken (`scheduler::wake`, Kconfig
@@ -1300,6 +1716,18 @@ pub fn slot_written(slot: usize) -> Option<(Key, [u64; 1])> {
     Some((key, [d.written.load(Ordering::Relaxed)]))
 }
 
+
+/// `ticks` of interrupt work were done for a line a task of the Domain `key` names bound. `false`, nothing counted, when it has ended.
+/// Atomics only, callable in the interrupt path.
+pub fn add_irq_ticks(key: Key, ticks: u64) -> bool {
+    get(key).map(|d| d.irq_ticks.fetch_add(ticks, Ordering::Relaxed)).is_some()
+}
+
+/// The Domain in table slot `slot` and its interrupt ticks, if it is alive, as [`slot_written`].
+pub fn slot_irq_ticks(slot: usize) -> Option<(Key, [u64; 1])> {
+    let d = DOMAINS.get(slot).filter(|d| d.live.load(Ordering::Acquire) != 0)?;
+    Some((key_of(slot, d), [d.irq_ticks.load(Ordering::Relaxed)]))
+}
 
 /// A copy of a domain's hook fields.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1399,6 +1827,22 @@ pub fn set_time_protection(key: Key, on: bool) {
     }
 }
 
+/// Label the Domain `key` names with a trust class (below [`TRUST_NONE`]); a Domain created beneath it keeps it. `false` for a stale key or the reserved class.
+pub fn set_trust(key: Key, class: u8) -> bool {
+    let Some(d) = get(key).filter(|_| class != TRUST_NONE) else { return false };
+    let _ = d.flags.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |f| Some(f & !TRUST_MASK | (class as u32) << TRUST_SHIFT));
+    true
+}
+
+/// The trust class of the Domain `key` names; [`TRUST_NONE`] for none. The switch path's read, like [`partition_of`].
+#[inline(always)]
+pub fn trust_of(key: Key) -> u8 {
+    if key == NONE {
+        return TRUST_NONE;
+    }
+    DOMAINS.get(index(key)).map_or(TRUST_NONE, |d| (d.flags.load(Ordering::Relaxed) >> TRUST_SHIFT) as u8)
+}
+
 /// Some Domain was put in a time-protection group since boot.
 static TP_ANY: AtomicBool = AtomicBool::new(false);
 
@@ -1482,19 +1926,62 @@ pub fn exports_decisions(key: Key) -> bool {
     get(key).is_some_and(|d| d.flags.load(Ordering::Relaxed) & FLAG_EXPORT_DECISIONS != 0)
 }
 
+/// One way: a Domain that may hold private input never loses it, and the
+/// Domains it creates are born with it.
+pub fn mark_no_dump(key: Key) {
+    if let Some(d) = get(key) {
+        d.flags.fetch_or(FLAG_NO_DUMP, Ordering::Relaxed);
+    }
+}
+
+pub fn no_dump(key: Key) -> bool {
+    get(key).is_some_and(|d| d.flags.load(Ordering::Relaxed) & FLAG_NO_DUMP != 0)
+}
+
 /// Take the one handle a relationship may mint for the Domain `key` names:
 /// `true` the first time, `false` once a handle was minted (whoever holds it
 /// now, and whether it was closed since) or for a key that names no Domain.
 pub fn claim_handle(key: Key) -> bool {
-    let Some(d) = get(key) else { return false };
+    claim_handle_in(key, || {})
+}
+
+/// [`claim_handle`] with `window` run between the unlocked look-up and the lock.
+/// The flag is set under [`LIFECYCLE`] on the key checked again there, so a
+/// Domain that ended in the window never marks the slot's next occupant.
+/// Canary `domain-claim-unlocked-canary`: the look-up before the window is used.
+#[doc(hidden)]
+pub fn claim_handle_in(key: Key, window: impl FnOnce()) -> bool {
+    let Some(early) = get(key) else { return false };
+    window();
+    let _g = LIFECYCLE.lock();
+    let Some(d) = rechecked(key, early) else { return false };
     let was = d.flags.fetch_or(FLAG_HANDLE_MINTED, Ordering::AcqRel);
     was & FLAG_HANDLE_MINTED == 0
 }
 
 /// Give back a claim whose mint failed (a full table), so it can be asked again.
 pub fn unclaim_handle(key: Key) {
-    if let Some(d) = get(key) {
+    unclaim_handle_in(key, || {});
+}
+
+/// [`unclaim_handle`] with `window` run as in [`claim_handle_in`]: a stale key
+/// never clears the claim of the Domain that took its slot.
+#[doc(hidden)]
+pub fn unclaim_handle_in(key: Key, window: impl FnOnce()) {
+    let Some(early) = get(key) else { return };
+    window();
+    let _g = LIFECYCLE.lock();
+    if let Some(d) = rechecked(key, early) {
         d.flags.fetch_and(!FLAG_HANDLE_MINTED, Ordering::AcqRel);
+    }
+}
+
+/// Under [`LIFECYCLE`]: `key` looked up again, `early` with the canary.
+fn rechecked(key: Key, early: &'static Domain) -> Option<&'static Domain> {
+    if cfg!(feature = "domain-claim-unlocked-canary") {
+        Some(early)
+    } else {
+        get(key)
     }
 }
 
@@ -1505,10 +1992,8 @@ pub fn held(key: Key) -> bool {
     get(key).is_some()
 }
 
-/// The key of the live Domain in table slot `index`, [`NONE`] for a free one:
-/// what a resolver that ignored the generation would take a handle to name
-/// (canary `domain-cap-no-gen-check-canary`, `azos_syscall::domain_cap`).
-#[cfg(feature = "domain-cap-no-gen-check-canary")]
+/// The key of the live Domain in table slot `index`, [`NONE`] for a free one.
+/// This names whoever holds the slot now, without checking a generation. No authority may be derived from it.
 pub fn key_at(index: usize) -> Key {
     DOMAINS.get(index).filter(|d| d.live.load(Ordering::Acquire) != 0).map_or(NONE, |d| {
         key_of(index, d)

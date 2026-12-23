@@ -376,7 +376,12 @@ mod with_option {
     fn every_ingress_symbol_belongs_to_the_robot_domain_and_is_off_unless_chosen() {
         let kconfig = include_str!("../../../../crates/domains/robot/Kconfig.estop");
         let (head, rest) = kconfig.split_once("\nif ESTOP_INGRESS\n").expect("the option's block");
-        assert!(rest.trim_end().ends_with("endif"), "every other symbol sits inside `if ESTOP_INGRESS`");
+        let (rest, after) = rest.split_once("\nendif\n").expect("the end of the option's block");
+        let outside = after.lines().filter_map(|l| l.strip_prefix("config "));
+        assert_eq!(outside.collect::<Vec<_>>(), ["ESTOP_DEV_RELEASE", "ESTOP_STALL_GROUND_MS", "ESTOP_STALL_FLIGHT_MS", "ESTOP_STALL_FLIGHT_CUT"]);
+        let dev = after.split_once("config ESTOP_DEV_RELEASE\n").unwrap().1.split("\nconfig ").next().unwrap();
+        assert!(dev.contains("depends on BUILD_TYPE_DEV\n"));
+        assert_eq!(dev.lines().map(str::trim).filter(|l| l.starts_with("default ")).collect::<Vec<_>>(), ["default y if SECURITY_GENERAL", "default n"]);
         assert_eq!(head.matches("\nconfig ").count(), 2, "only ESTOP_INGRESS and ESTOP_LEGACY_UART stand outside the block");
         let legacy = head.split("config ESTOP_LEGACY_UART\n").nth(1).expect("ESTOP_LEGACY_UART");
         let legacy_defaults: Vec<&str> = legacy.lines().map(str::trim).filter(|l| l.starts_with("default ")).collect();
@@ -411,14 +416,14 @@ mod with_option {
     fn the_status_frame_names_boot_challenge_and_arming_under_the_stop_key() {
         let mut i = fresh();
         let arming = (1u64 << 40) + 7;
-        let f = i.status(arming, status::LATCHED | status::DEADMAN_ARMED, (0b10, 0b10));
+        let f = i.status(arming, status::LATCHED | status::DEADMAN_ARMED | status::LANDING, (0b10, 0b10));
         assert_eq!(f.len(), 56);
         assert_eq!(&f[..4], &[b'A', b'E', 1, 0x81]);
         assert_eq!(&f[4..8], &dev_tag(&DEVICE));
         assert_eq!(&f[8..12], &BOOT.to_be_bytes());
         assert_eq!(&f[12..20], &1u64.to_be_bytes());
         assert_eq!(&f[20..24], &0x2222u32.to_be_bytes());
-        assert_eq!(f[24], 3);
+        assert_eq!(f[24], 0b1011);
         assert_eq!((f[25], f[26]), (0b10, 0b10), "the held sources asserted and no longer evaluated");
         assert!(f[27..32].iter().all(|&b| b == 0));
         assert_eq!(&f[32..40], &arming.to_be_bytes(), "the arming at its full 64 bits");
@@ -1135,6 +1140,8 @@ mod restop {
         assert_eq!(i.step(&f, &view), Action::Drop(Why::StaleArming));
     }
 
+    /// Mutants `deadman-cuts-flight`, `companion-frame-cuts-flight`.
+    // REQ: SC-ESTOP-009
     #[test]
     fn every_operator_stop_source_goes_through_the_one_rule() {
         let ingress = include_str!("../../../../crates/domains/robot/safety-core/src/estop_in.rs");
@@ -1144,20 +1151,26 @@ mod restop {
         let switch = include_str!("../../../../crates/drivers/kill-switch/src/lib.rs");
         for (what, src, call) in [
             ("an AZES STOP on any transport", ingress, "e::estop_stop(e::ESTOP_ACTION_REMOTE_FRAME, detail)"),
-            ("the dead-man", ingress, "e::estop_stop(e::ESTOP_ACTION_DEADMAN,"),
-            ("the companion's PKT_ESTOP (TCP and the UART line)", frames, "PKT_ESTOP => {\n            if azos_actuation::estop::estop_stop(0, 0)"),
-            ("ring 3", gate, "crate::estop::estop_stop(action, detail)"),
+            ("the dead-man", ingress, "source: e::ESTOP_ACTION_DEADMAN, detail: DEADMAN_TIMEOUT_MS as u32, durable: true,"),
+            ("the companion's PKT_ESTOP (TCP and the UART line)", frames, "fault_stop::by_companion()"),
+            ("ring 3", gate, "fault_stop::by_program(azos_sched::current_task_tid())"),
             ("the GPIO kill switch", switch, "Held::KillSwitch.stop(a.switch.pressed(), a.pin)"),
         ] {
-            assert!(src.contains(call), "{what} does not stop through estop_stop");
+            assert!(src.contains(call), "{what} does not stop through its rule");
+        }
+        assert!(!ingress.contains("estop_stop(e::ESTOP_ACTION_DEADMAN"), "silence cuts a vehicle in the air");
+        for (what, src) in [("the companion", frames), ("a program", gate)] {
+            assert!(!src.contains("estop_stop("), "{what} cuts a vehicle in the air");
         }
         assert_eq!(enforce.matches("authority_frame(azos_behavior::companion_protocol::PKT_ESTOP").count(), 2,
                    "the UART line's legacy readers hand PKT_ESTOP to the companion's handler");
         for (what, src) in [("estop_in.rs", ingress), ("frames.rs", frames), ("kill-switch", switch)] {
             assert!(!src.contains("latch_and_stop();"), "{what} latches around the one rule");
         }
-        let ring3 = gate.split("fn ring3_estop()").nth(1).and_then(|b| b.split("\n    }\n").next()).unwrap();
+        let ring3 = gate.split("fn ring3_estop()").nth(1).and_then(|b| b.split("\n}\n").next()).unwrap();
         assert!(!ring3.contains("latch_and_stop()") && !ring3.contains("estop_is_active()"));
+        let arm = frames.split("        PKT_ESTOP => {").nth(1).and_then(|b| b.split("\n        }\n").next()).unwrap();
+        assert!(!arm.contains("body") && !arm.contains("payload"), "bytes the companion writes decide who asked for the stop");
     }
 }
 
@@ -1292,23 +1305,24 @@ mod held {
     fn every_held_source_reads_its_condition_on_every_pass() {
         let enforce = include_str!("../../../../crates/domains/robot/safety-core/src/enforce.rs");
         let flight = include_str!("../../../../crates/domains/robot/safety-core/src/flight_ctrl.rs");
+        let rc_link = include_str!("../../../../crates/domains/robot/behavior/src/rc_link.rs");
         let safety = include_str!("../../../../crates/domains/robot/behavior/src/safety.rs");
         let wdt = include_str!("../../../../crates/core/actuation/src/sys_wdt.rs");
         let boot = include_str!("../../../../crates/core/actuation/src/boot_latch.rs");
         for (what, src, call) in [
-            ("the RC lost link", enforce, "rc_stop(Held::RcLinkLoss, lost.is_some(),"),
-            ("the RC kill switch", enforce, "rc_stop(Held::RcKill, kill.is_some(),"),
+            ("the RC lost link", enforce, "Held::RcLinkLoss.stop(lost.is_some(),"),
+            ("the RC kill switch", rc_link, "Held::RcKill.stop(pulse.is_some(),"),
             ("the geofence", safety, "Held::Geofence.stop(outside, overshoot_m)"),
             ("the flight's Disarm verdict", flight, "failsafe_disarm(true);"),
-            ("the flight's ESC check", flight, "failsafe_disarm(refused.is_some());"),
-            ("a hang finding, already an edge", wdt, "estop_stop(crate::estop::ESTOP_ACTION_HANG, detail)"),
+            ("the flight's ESC check", flight, "failsafe_disarm(failed && !lands);"),
+            ("a hang finding, already an edge", wdt, "fault_stop(crate::estop::ESTOP_ACTION_HANG, detail)"),
         ] {
             assert!(src.contains(call), "{what} does not go through its edge");
         }
-        let rc = enforce.split("fn rc_stop(").nth(1).and_then(|b| b.split("\n}\n").next()).unwrap();
+        let rc = enforce.split("fn rc_enforce(").nth(1).and_then(|b| b.split("\n}\n").next()).unwrap();
         let fence = safety.split("pub fn geofence_breach_latch(").nth(1).and_then(|b| b.split("\n}\n").next()).unwrap();
         let fs = flight.split("fn failsafe_disarm(").nth(1).and_then(|b| b.split("\n}\n").next()).unwrap();
-        for (what, body) in [("rc_stop", rc), ("geofence_breach_latch", fence), ("failsafe_disarm", fs)] {
+        for (what, body) in [("rc_enforce", rc), ("geofence_breach_latch", fence), ("failsafe_disarm", fs)] {
             assert!(!body.contains("latch_and_stop()") && !body.contains("estop_is_active()"),
                     "{what} latches around its edge");
         }

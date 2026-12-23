@@ -8,3 +8,6 @@ publish = false
 [dependencies]
 azos_sync = { workspace = true }
 azos_rings = { workspace = true }
+
+[lints]
+workspace = true

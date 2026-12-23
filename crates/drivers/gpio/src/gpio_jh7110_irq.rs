@@ -4,7 +4,7 @@
 //! (`starfive,jh7110-sys-pinctrl`, `sysgpio: pinctrl@13040000`).
 //!
 //! `DOUT`, `DOEN`, and `GPIOIN` live in `gpio.rs`. The SoC pinctrl driver
-//! leaves this block alone. Offsets follow U-Boot v2025.07
+//! leaves this block alone. Offsets follow U-Boot v2026.10
 //! `pinctrl-jh7110-sys.c` (`JH7110_SYS_GPIOEN` through `JH7110_SYS_GPIOMIS1`).
 //! Bit polarity follows Linux `pinctrl-starfive-jh7110.c`. Verify on silicon.
 //!

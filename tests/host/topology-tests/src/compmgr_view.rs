@@ -63,8 +63,10 @@ fn plan_rows(view: &str) -> Vec<Row<'_>> {
                 serves: f[2].as_bytes(),
                 needs: f[3].as_bytes(),
                 dir: f.get(4).copied().unwrap_or("").as_bytes(),
+                path: b"",
                 args: b"",
                 lazy: false,
+                deferred: false,
             }
         })
         .collect()

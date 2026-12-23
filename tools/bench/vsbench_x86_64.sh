@@ -26,7 +26,8 @@
 # ## Lanes not run on this line (printed as SKIPPED, never silently absent)
 # `net`, `tcp`: the microvm line has no NIC (the riscv64 compare attaches one
 # with its host peers). Override with VSBENCH_LANES (a comma list of
-# sections: ipc mem proc disk thread vdso ioring shell timer net tcp switch).
+# sections: ipc mem proc disk thread vdso ioring shell timer net tcp switch,
+# and idle, which runs only when named).
 #
 # Usage:
 #   bash tools/bench/vsbench_x86_64.sh
@@ -41,6 +42,7 @@ set -u
 AZOS_OUT="${AZOS_OUT:-$(python3 "$(dirname "$0")/../lib/out_dir.py")}"; export AZOS_OUT
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+. "$REPO_ROOT/tools/lib/kconfiglib.sh"
 CARGO="${CARGO:-cargo}"
 QEMU_X86_64="${QEMU_X86_64:-qemu-system-x86_64}"
 WAIT_SECS="${WAIT_SECS:-90}"
@@ -88,6 +90,8 @@ for l in $X86_SKIP_LANES; do
     printf ',%s,' "$VSBENCH_LANES" | grep -q ",$l," \
         || echo "vsbench_x86_64: SKIPPED $l: $X86_SKIP_REASON" >&2
 done
+# The idle lane's window (vdso.rs IDLE_WINDOW_NS) on top of the boot.
+printf ',%s,' "$VSBENCH_LANES" | grep -q ',idle,' && WAIT_SECS=$((WAIT_SECS + 30))
 
 # ── AzOS x86_64: disk image, then a bench-minimal kernel in its own target ─
 VSBENCH_LOG_LEVEL="${VSBENCH_LOG_LEVEL:-warn}"
@@ -103,11 +107,11 @@ AZ_LEVEL="CONFIG_LOG_LEVEL_$(printf '%s' "$VSBENCH_LOG_LEVEL" | tr '[:lower:]' '
 X_CONFIG="$WORK/qemu-x86_64.config"
 # X86_TSC_CLOCK_ALWAYS: QEMU's TSC is not invariant, and the default
 # (INVARIANT) would put the bench on the HPET with the vDSO fast path off.
-{ grep -v 'LOG_LEVEL' "$REPO_ROOT/config/defconfigs/robot-sbc-x86_64-dev+qemu+linux+gui.config" && echo "$AZ_LEVEL" \
+{ grep -v 'LOG_LEVEL' "$REPO_ROOT/config/defconfigs/robot-sbc-x86_64-dev+qemu+native+gui.config" && echo "$AZ_LEVEL" \
     && echo CONFIG_X86_TSC_CLOCK_ALWAYS=y; } >"$X_CONFIG" \
     && ( cd "$REPO_ROOT" && KCONFIG_CONFIG="$X_CONFIG" python3 -m olddefconfig >/dev/null 2>&1 ) \
     && grep -q '^CONFIG_ARCH_X86_64=y$' "$X_CONFIG" && grep -q "^$AZ_LEVEL\$" "$X_CONFIG" \
-    || die "could not expand config/defconfigs/robot-sbc-x86_64-dev+qemu+linux+gui.config"
+    || die "could not expand config/defconfigs/robot-sbc-x86_64-dev+qemu+native+gui.config"
 # The Makefile's `x86_64` recipe, into this script's own target directory.
 X_ELF="$BENCH_TARGET/azos-x86_64/x86_64-unknown-none/release/kernel"
 ( cd "$REPO_ROOT" && args="$(python3 tools/build/kconfig_to_cargo.py --out "$X_CONFIG.sel" "$X_CONFIG" \
@@ -199,6 +203,9 @@ if grep -q "FAIL rc=" "$X_LOG" 2>/dev/null; then
 fi
 if printf ',%s,' "$VSBENCH_LANES" | grep -q ',vdso,'; then
     python3 "$REPO_ROOT/tools/bench/vsbench_random_gate.py" "$X_LOG" "$L_LOG" || rc=1
+fi
+if printf ',%s,' "$VSBENCH_LANES" | grep -q ',idle,'; then
+    python3 "$REPO_ROOT/tools/bench/vsbench_idle_gate.py" "$X_LOG" "$L_LOG" || rc=1
 fi
 tr -d '\r' <"$X_LOG" 2>/dev/null | grep -qF "$BENCH_MINIMAL_BANNER" \
     || { echo "vsbench_x86_64: REFUSED the x86_64 column: its log lacks the bench-minimal banner ($X_LOG)" >&2; rc=1; }

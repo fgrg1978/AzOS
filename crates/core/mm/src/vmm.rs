@@ -4,8 +4,10 @@
 
 use azos_arch::ARCH;
 use azos_arch::ArchPlatform;
+use azos_sync::lockdep::PARK;
 use azos_arch_api::{MemType, Mmu, MmuError, PagePerms, PAGE_SHIFT, PAGE_SIZE};
 use azos_sync::SpinLock;
+pub use azos_percpu::CpuMask;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use azos_common::error::{KResult, KernelError};
 use crate::addr::PhysAddr;
@@ -45,7 +47,7 @@ fn l2_table_upper(root: usize, vaddr: usize) -> usize {
     let mut pt = root;
     let mut level = root_level();
     while level > 2 {
-        let e = unsafe { core::ptr::read_volatile((crate::addr::phys_to_virt(pt + ARCH.vpn(vaddr, level) * 8)) as *const u64) };
+        let e = pt_read(pt, ARCH.vpn(vaddr, level));
         if !ARCH.pte_is_table(e, level) {
             return 0;
         }
@@ -71,8 +73,8 @@ fn l2_table_alloc_upper(root: usize, vaddr: usize) -> KResult<(usize, usize)> {
     let mut level = root_level();
     while level > 2 {
         let vpn = ARCH.vpn(vaddr, level);
-        let pte_ptr = (crate::addr::phys_to_virt(pt + vpn * 8)) as *mut u64;
-        let pte = pt_word(pt, vpn).load(Ordering::Relaxed);
+        let slot = pt_word(pt, vpn);
+        let pte = slot.load(Ordering::Relaxed);
         if ARCH.pte_is_table(pte, level) {
             pt = ARCH.pte_phys(pte);
             if kt != 0 {
@@ -84,8 +86,7 @@ fn l2_table_alloc_upper(root: usize, vaddr: usize) -> KResult<(usize, usize)> {
         } else {
             let new_pt = alloc_table(root, false, level - 1)?;
             let new_pte = ARCH.pte_make_table(new_pt.as_usize());
-            // SAFETY: `pte_ptr` is an aligned entry of a live table page. Threads share the root, so the install is a CAS.
-            let slot = unsafe { &*(pte_ptr as *const core::sync::atomic::AtomicU64) };
+            // Threads share the root, so the install is a CAS.
             match crate::pt::pt_cas(slot, pte, new_pte) {
                 Ok(_) => pt = new_pt.as_usize(),
                 Err(cur) => {
@@ -146,11 +147,11 @@ fn user_l2_upper(u: usize, k: usize, level: usize, base: usize,
         let i = next_valid(u, next, n);
         if i >= n { break; }
         next = i + 1;
-        let ue = unsafe { core::ptr::read_volatile((crate::addr::phys_to_virt(u + i * 8)) as *const u64) };
+        let ue = pt_read(u, i);
         if !ARCH.pte_is_table(ue, level) { continue; }
         let uc = ARCH.pte_phys(ue);
         let kc = if k != 0 {
-            let ke = unsafe { core::ptr::read_volatile((crate::addr::phys_to_virt(k + i * 8)) as *const u64) };
+            let ke = pt_read(k, i);
             if ARCH.pte_is_table(ke, level) { ARCH.pte_phys(ke) } else { 0 }
         } else { 0 };
         if kc != 0 && kc == uc {
@@ -174,11 +175,11 @@ fn free_upper(u: usize, k: usize, level: usize) {
     if level <= 2 { return; }
     let n = if level == root_level() { root_entries() } else { entries_per_table() };
     for i in 0..n {
-        let ue = unsafe { core::ptr::read_volatile((crate::addr::phys_to_virt(u + i * 8)) as *const u64) };
+        let ue = pt_read(u, i);
         if !ARCH.pte_is_table(ue, level) { continue; }
         let uc = ARCH.pte_phys(ue);
         let kc = if k != 0 {
-            let ke = unsafe { core::ptr::read_volatile((crate::addr::phys_to_virt(k + i * 8)) as *const u64) };
+            let ke = pt_read(k, i);
             if ARCH.pte_is_table(ke, level) { ARCH.pte_phys(ke) } else { 0 }
         } else { 0 };
         if kc != 0 && kc == uc { continue; }
@@ -239,6 +240,8 @@ pub enum TableCharge {
     Take,
     /// A reserved page's first touch already promised the frame, so the hook must take it and answer `true`.
     Promised,
+    /// A slot page backing an admitted reservation. The frame is promised, its kernel memory is bounded.
+    Slot,
     /// The table was not allocated after all, or has been freed.
     Return,
 }
@@ -333,12 +336,14 @@ const MAX_PT_TRACKED: usize = azos_limits::MAX_TASKS;
 struct PtMetadata {
     pt: usize,
     refcount: i32,
-    /// Kernel half is installed and teardown has not started. Fits in the padding, so the slot stays 16 bytes.
+    /// Kernel half is installed and teardown has not started. Fits in the padding.
     merged: bool,
+    /// The [`WINDOW_BLOCK`]s of the task's stack, `[first, end)`, from before its first page is mapped until teardown starts ([`note_stack`]). A page may be reserved or swapped out: no walk of the table would find it.
+    stack: [u32; 2],
 }
 
 static PT_META: SpinLock<[PtMetadata; MAX_PT_TRACKED]> = SpinLock::new({
-    const EMPTY: PtMetadata = PtMetadata { pt: 0, refcount: 0, merged: false };
+    const EMPTY: PtMetadata = PtMetadata { pt: 0, refcount: 0, merged: false, stack: [0; 2] };
     [EMPTY; MAX_PT_TRACKED]
 });
 
@@ -359,6 +364,7 @@ fn meta_add(pt: usize) -> KResult<()> {
             slot.pt = pt;
             slot.refcount = 1;
             slot.merged = false;
+            slot.stack = [0; 2];
             return Ok(());
         }
     }
@@ -375,6 +381,7 @@ fn meta_remove(pt: usize) {
         meta[idx].pt = 0;
         meta[idx].refcount = 0;
         meta[idx].merged = false;
+        meta[idx].stack = [0; 2];
     }
 }
 
@@ -386,6 +393,9 @@ fn meta_set_merged(pt: usize, merged: bool) {
     let mut meta = PT_META.lock();
     if let Some(idx) = meta_find(&meta, pt) {
         meta[idx].merged = merged;
+        if !merged {
+            meta[idx].stack = [0; 2];
+        }
     }
 }
 
@@ -399,6 +409,7 @@ pub fn pt_release(pt: usize) -> KResult<i32> {
             meta[idx].pt = 0;
             meta[idx].refcount = 0;
             meta[idx].merged = false;
+            meta[idx].stack = [0; 2];
             // Drop the lock first: `destroy_pagetable` may allocate locks.
             drop(meta);
             destroy_pagetable(pt);
@@ -451,13 +462,13 @@ fn kernel_table_at(vaddr: usize, vpn1: Option<usize>) -> usize {
     let kpt = l2_table(*KERNEL_PT.lock(), vaddr);
     if kpt == 0 { return 0; }
     let vpn2 = ARCH.vpn(vaddr, 2);
-    let kl2: u64 = unsafe { core::ptr::read_volatile((crate::addr::phys_to_virt(kpt + vpn2 * 8)) as *const u64) };
+    let kl2: u64 = pt_read(kpt, vpn2);
     if !ARCH.pte_is_valid(kl2) || ARCH.pte_is_leaf(kl2, 2) { return 0; }
     let k_l1 = ARCH.pte_phys(kl2);
     match vpn1 {
         None => k_l1,
         Some(v) => {
-            let kl1: u64 = unsafe { core::ptr::read_volatile((crate::addr::phys_to_virt(k_l1 + v * 8)) as *const u64) };
+            let kl1: u64 = pt_read(k_l1, v);
             if ARCH.pte_is_valid(kl1) && !ARCH.pte_is_leaf(kl1, 1) { ARCH.pte_phys(kl1) } else { 0 }
         }
     }
@@ -473,7 +484,7 @@ pub fn write_would_enter_kernel_table(pt_phys: usize, vaddr: usize) -> bool {
     // A PML4 or PML5 entry copied from the kernel makes the whole level-2 table the kernel's.
     if root_level() > 2 && ul2 == l2_table(kpt, vaddr) { return true; }
     let vpn2 = ARCH.vpn(vaddr, 2);
-    let l2: u64 = unsafe { core::ptr::read_volatile((crate::addr::phys_to_virt(ul2 + vpn2 * 8)) as *const u64) };
+    let l2: u64 = pt_read(ul2, vpn2);
     if !ARCH.pte_is_valid(l2) { return false; }  // nothing there yet; walk will allocate ours
     if ARCH.pte_is_leaf(l2, 2) { return false; } // a gigapage is not a table to descend into
 
@@ -483,7 +494,7 @@ pub fn write_would_enter_kernel_table(pt_phys: usize, vaddr: usize) -> bool {
     }
 
     let vpn1 = ARCH.vpn(vaddr, 1);
-    let l1: u64 = unsafe { core::ptr::read_volatile((crate::addr::phys_to_virt(u_l1 + vpn1 * 8)) as *const u64) };
+    let l1: u64 = pt_read(u_l1, vpn1);
     if !ARCH.pte_is_valid(l1) || ARCH.pte_is_leaf(l1, 1) { return false; }
     ARCH.pte_phys(l1) == kernel_table_at(vaddr, Some(vpn1))
 }
@@ -501,26 +512,25 @@ pub fn user_range_vacant(pt_phys: usize, start: usize, end: usize) -> bool {
         if write_would_enter_kernel_table(pt_phys, va) {
             return false;
         }
-        if let Ok(p) = walk(pt_phys, va, false) {
-            // A higher leaf is already valid, so the first read refuses it.
-            let n = (stop - va) >> azos_arch_api::PAGE_SHIFT;
-            for i in 0..n {
-                // SAFETY: entries `vpn0(va)..vpn0(va) + n` lie in one leaf-table page. `stop` never crosses its span.
-                if unsafe { core::ptr::read_volatile(p.add(i)) } != empty {
-                    return false;
+        // `stop` never crosses the span of one leaf table.
+        let first = ARCH.vpn(va, 0);
+        let entries = first..first + ((stop - va) >> azos_arch_api::PAGE_SHIFT);
+        let vacant = match user_l1_slot(pt_phys, va) {
+            None => l1_slot_is_empty(pt_phys, va),
+            // A block, or one being made or split (parked), is not vacant.
+            Some(slot) => crate::uaccess::walking(|| match l1_peek(slot) {
+                w if ARCH.pte_is_table(w, 1) => {
+                    table_words(ARCH.pte_phys(w))[entries].iter().all(|e| e.load(Ordering::Relaxed) == empty)
                 }
-            }
+                w => w == empty,
+            }),
+        };
+        if !vacant {
+            return false;
         }
         va = stop;
     }
     true
-}
-
-/// Concurrent installs go through [`crate::pte_install`].
-#[inline(always)]
-fn pt_word<'a>(table: usize, i: usize) -> &'a core::sync::atomic::AtomicU64 {
-    // SAFETY: `table` is a live, mapped page-table frame and `i` indexes it. `AtomicU64` has the layout of the `u64` word.
-    unsafe { &*((crate::addr::phys_to_virt(table + i * 8)) as *const core::sync::atomic::AtomicU64) }
 }
 
 /// Reading [`azos_arch_api::PTE_BBM_PARK`] as empty would build a table over a promotion in flight. A plain load when promotion is compiled out.
@@ -528,6 +538,9 @@ fn pt_word<'a>(table: usize, i: usize) -> &'a core::sync::atomic::AtomicU64 {
 fn l1_load(slot: &core::sync::atomic::AtomicU64) -> u64 {
     let mut w = slot.load(Ordering::Acquire);
     if crate::resv::ENABLED {
+        if w == azos_arch_api::PTE_BBM_PARK {
+            PARK.wait();
+        }
         while w == azos_arch_api::PTE_BBM_PARK {
             core::hint::spin_loop();
             w = slot.load(Ordering::Acquire);
@@ -536,22 +549,16 @@ fn l1_load(slot: &core::sync::atomic::AtomicU64) -> u64 {
     w
 }
 
+/// The word as it is, a park included: a reader that may not wait for the CPU that parked it reads this and takes the word for absent ([`azos_arch_api::PTE_BBM_PARK`] is not valid on any ISA).
+#[inline(always)]
+fn l1_peek(slot: &core::sync::atomic::AtomicU64) -> u64 {
+    slot.load(Ordering::Acquire)
+}
+
 /// [`l1_load`] for a slot reached by raw pointer.
 #[inline(always)]
 fn l1_read(slot: *const u64) -> u64 {
-    // SAFETY: `slot` is an aligned entry of a live table page. `AtomicU64` has the layout of the `u64` word.
-    l1_load(unsafe { &*(slot as *const core::sync::atomic::AtomicU64) })
-}
-
-/// The whole page-table frame at physical `table`, as atomic words.
-fn table_words<'a>(table: usize) -> &'a [core::sync::atomic::AtomicU64] {
-    // SAFETY: as `pt_word`, for every index below `entries_per_table()`.
-    unsafe {
-        core::slice::from_raw_parts(
-            crate::addr::phys_to_virt(table) as *const core::sync::atomic::AtomicU64,
-            entries_per_table(),
-        )
-    }
+    l1_load(pt_slot(slot))
 }
 
 /// 0 for the kernel's own table, and before `init` set one.

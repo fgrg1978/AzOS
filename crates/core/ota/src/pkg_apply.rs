@@ -14,7 +14,7 @@
 //! admission (the caller's `check`). A package that passes has its rows merged
 //! into the candidate and its programs written to `APPS/NAME.ELF` on the
 //! staging volume, where the loader finds them (`image_path`); once the
-//! candidate is published, each program's SHA-256 is bound to its own row
+//! candidate is published, each program's SHA-256 is bound to its row
 //! (`pkg_boot::Staged::finish`), without which no exec site would start it.
 //!
 //! ```text
@@ -135,6 +135,8 @@ pub struct Applied {
     pub first_row: usize,
     /// Rows packages added.
     pub rows: usize,
+    /// Deferred rows packages filled, which keep their place in the topology.
+    pub filled: usize,
     /// Packages whose rows joined.
     pub packages: usize,
     /// Of those, the ones whose programs were written by this apply.
@@ -145,6 +147,8 @@ pub struct Applied {
     /// and the SHA-256 the signed metadata states, which is the digest of the
     /// bytes in `APPS/` (checked byte for byte at every apply).
     pub images: Vec<AppliedImage>,
+    /// Installed versions whose upgrade could not be applied and that could not be put back either: a component this boot runs without.
+    pub skipped: usize,
 }
 
 /// What the apply knows of one signer's floors.
@@ -158,6 +162,8 @@ enum SignerFloors {
     Remembered,
     /// No index from this signer was ever seen: no floors.
     Nothing,
+    /// The volume holds one that cannot be read, and the device remembers none: any floor may be missed.
+    Unread,
 }
 
 /// What the apply keeps while it judges floors: each signer's floors once read,
@@ -198,10 +204,13 @@ fn below_floor<D: BlockDev>(
     let key = index::mark_key(&v.signer.key_id);
     if !cx.cache.iter().any(|(s, _)| *s == signer) {
         let root = vol.root();
-        let bytes = find(vol, root, &index::slot_name(&v.signer.key_id))
-            .ok()
-            .flatten()
-            .and_then(|e| read_file(vol, e.ino, index::FILE_MAX, true).ok());
+        let stored = match find(vol, root, &index::slot_name(&v.signer.key_id)) {
+            Ok(Some(e)) => read_file(vol, e.ino, index::FILE_MAX, true).map(Some),
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        };
+        let unread = stored.is_err();
+        let bytes = stored.ok().flatten();
         let (floors, raise) = index::judge(bytes.as_deref(), topo, signer, boot.marks.mark(&key));
         let state = match floors {
             index::Floors::Known(ix) => {
@@ -268,6 +277,13 @@ fn below_floor<D: BlockDev>(
                 sink.record(&receipt::index_event(signer as u32 + 1, 0, 0, index::MarkEvent::Judged, boot.now_ns));
                 SignerFloors::Remembered
             }
+            index::Floors::None if unread => {
+                sink.note(format_args!(
+                    "[PKG] signer {}: its repository index cannot be read and the device remembers none; its packages are held below their floors",
+                    signer + 1
+                ));
+                SignerFloors::Unread
+            }
             index::Floors::None => SignerFloors::Nothing,
         };
         cx.cache.push((signer, state));
@@ -282,6 +298,7 @@ fn below_floor<D: BlockDev>(
         Some(SignerFloors::Remembered) => {
             boot.marks.floor(&key, v.meta.name).is_some_and(|f| index::below_remembered(v.meta.version, f))
         }
+        Some(SignerFloors::Unread) => true,
         _ => false,
     };
     judged || (cx.untrusted && !cx.recovered.contains(&signer))
@@ -305,11 +322,20 @@ fn package_name_matches(name: &[u8], id: &[u8; 32]) -> bool {
     id.as_chunks::<4>().0.iter().any(|word| azos_pkg::apply::stage_filename(word) == name)
 }
 
-fn staged_heads<D: BlockDev>(vol: &mut Volume<D>, root: u64, names: &[Vec<u8>], topo: &Topology<'static>) -> Vec<Staged> {
+/// The staged packages' heads, and whether every one could be read.
+fn staged_heads<D: BlockDev>(vol: &mut Volume<D>, root: u64, names: &[Vec<u8>], topo: &Topology<'static>) -> (Vec<Staged>, bool) {
     let mut out = Vec::new();
+    let mut whole = true;
     for name in names {
-        let Ok(Some(e)) = find(vol, root, name) else { continue };
-        let Ok(head) = read_file(vol, e.ino, HEAD_MAX, false) else { continue };
+        let head = match find(vol, root, name) {
+            Ok(Some(e)) => read_file(vol, e.ino, HEAD_MAX, false),
+            Ok(None) => continue,
+            Err(e) => Err(e),
+        };
+        let Ok(head) = head else {
+            whole = false;
+            continue;
+        };
         let Ok(pk) = Package::parse_head(&head) else { continue };
         if !package_name_matches(name, &pk.id()) {
             continue;
@@ -320,14 +346,14 @@ fn staged_heads<D: BlockDev>(vol: &mut Volume<D>, root: u64, names: &[Vec<u8>], 
         };
         out.push(Staged { name: name.clone(), id: pk.id(), images, verifies, pkg });
     }
-    out
+    (out, whole)
 }
 
 /// The upgrades the installer recorded and the boot has not settled yet.
-fn read_supersede<D: BlockDev>(vol: &mut Volume<D>, root: u64) -> Vec<([u8; 32], [u8; 32])> {
-    match find(vol, root, SUPERSEDE) {
-        Ok(Some(e)) => read_file(vol, e.ino, SUPERSEDE_FILE_MAX, true).map(|b| supersede_iter(&b).collect()).unwrap_or_default(),
-        _ => Vec::new(),
+fn read_supersede<D: BlockDev>(vol: &mut Volume<D>, root: u64) -> Result<Vec<([u8; 32], [u8; 32])>, Error> {
+    match find(vol, root, SUPERSEDE)? {
+        Some(e) => read_file(vol, e.ino, SUPERSEDE_FILE_MAX, true).map(|b| supersede_iter(&b).collect()),
+        None => Ok(Vec::new()),
     }
 }
 
@@ -400,17 +426,15 @@ fn settle_supersede<D: BlockDev>(
 
 /// An old version applied again in the boot its upgrade could not be applied.
 struct Reinstated {
-    id: [u8; 32],
-    owner: [u8; 32],
     /// The package's name and its admit receipt, recorded once the final set is known.
     name: String,
     receipt: ProvenanceRecord,
-    images: Vec<(Vec<u8>, [u8; 32])>,
-    low: bool,
+    images: Vec<AppliedImage>,
 }
 
 /// Apply the parked old versions `olds` (staged file name and id) as the kept
 /// path does: their programs are in `APPS/` still, only their rows have to join.
+/// The second list is the versions the volume did not give back. One the signed topology refuses is on record as such and is not in it.
 fn reinstate<D: BlockDev>(
     vol: &mut Volume<D>,
     root: u64,
@@ -421,14 +445,33 @@ fn reinstate<D: BlockDev>(
     sink: &mut dyn Sink,
     floors: &mut FloorCtx,
     bound: &mut Bound,
-) -> Vec<Reinstated> {
-    let mut out = Vec::new();
+) -> (Vec<Reinstated>, Vec<[u8; 32]>) {
+    let (mut out, mut skipped) = (Vec::new(), Vec::new());
     for (name, id) in olds {
-        let Ok(Some(e)) = find(vol, root, name) else { continue };
-        let Ok(bytes) = read_file(vol, e.ino, PKG_MAX, true) else { continue };
-        let Ok(v) = verify(&bytes, topo) else { continue };
+        let shown = core::str::from_utf8(name).unwrap_or("?");
+        let read = match find(vol, root, name) {
+            Ok(Some(e)) => read_file(vol, e.ino, PKG_MAX, true),
+            Ok(None) => Err(Error::NotFound),
+            Err(e) => Err(e),
+        };
+        let bytes = match read {
+            Ok(b) => b,
+            Err(e) => {
+                sink.note(format_args!("[PKG] {}: its upgrade cannot be applied and it cannot be read ({:?})", shown, e));
+                skipped.push(*id);
+                continue;
+            }
+        };
+        let v = match verify(&bytes, topo) {
+            Ok(v) => v,
+            Err(r) => {
+                sink.record(&receipt::refused(id, 0, &r, boot.now_ns));
+                continue;
+            }
+        };
         if !holds_images(vol, apps, &v) {
-            sink.note(format_args!("[PKG] {}: its upgrade cannot be applied and its own programs are not in place", core::str::from_utf8(name).unwrap_or("?")));
+            sink.note(format_args!("[PKG] {}: its upgrade cannot be applied and its own programs are not in place", shown));
+            skipped.push(*id);
             continue;
         }
         let rows: &'static [u8] = Box::leak(v.pkg.rows.to_vec().into_boxed_slice());
@@ -436,39 +479,46 @@ fn reinstate<D: BlockDev>(
             Ok(a) => {
                 let low = below_floor(vol, topo, boot, sink, floors, &v);
                 out.push(Reinstated {
-                    id: *id,
-                    owner: v.owner(),
                     name: String::from(v.meta.name),
                     receipt: receipt::admitted(&v, &a, boot.now_ns),
-                    images: v.meta.images().iter().map(|im| (im.name.as_bytes().to_vec(), im.sha256)).collect(),
-                    low,
+                    images: v.meta.images().iter().map(|im| AppliedImage::new(&v, im, low)).collect(),
                 });
             }
             Err(r) => sink.record(&receipt::refused(id, v.signer_index as u64 + 1, &r, boot.now_ns)),
         }
     }
-    out
+    if cfg!(feature = "pkg-reinstate-silent-canary") {
+        skipped.clear();
+    }
+    (out, skipped)
 }
 
-/// This boot's program bindings: row name, SHA-256, owner.
-type Bound = Vec<(Vec<u8>, [u8; 32], [u8; 32])>;
+/// This boot's program bindings: row name, SHA-256, owner, file name.
+type Bound = Vec<(Vec<u8>, [u8; 32], [u8; 32], Vec<u8>)>;
 
 /// [`admit`], refused first when a program of `v` is bound to another owner
-/// or row name; the admitted package's programs join `bound`.
+/// or row name, or its file in `APPS/` is another package's; the admitted
+/// package's programs join `bound`. Two programs that each have a row of the
+/// name are left to the row check.
 fn admit_bound(v: &Verified<'_, 'static>, rows: &'static [u8], topo: &mut Topology<'static>, boot: &Boot<'_>, bound: &mut Bound) -> Result<Admitted, Refusal> {
     let owner = v.owner();
-    if binding_conflict(bound.iter().map(|(n, s, o)| (n.as_slice(), s, o)), &owner, v.meta.images(), boot.shipped) {
+    let file_taken = v.meta.images().iter().any(|im| {
+        bound.iter().any(|(row, _, _, file)| file == im.name.as_bytes() && (row != file || !im.row.is_empty()))
+    });
+    if file_taken || binding_conflict(bound.iter().map(|(n, s, o, _)| (n.as_slice(), s, o)), &owner, v.meta.images(), boot.shipped) {
         return Err(Refusal::Boot(BootWhy::Binding));
     }
     let a = admit(v, rows, topo, &boot.device)?;
-    bound.extend(v.meta.images().iter().map(|im| (im.name.as_bytes().to_vec(), im.sha256, owner)));
+    bound.extend(v.meta.images().iter().map(|im| (im.row_name().as_bytes().to_vec(), im.sha256, owner, im.name.as_bytes().to_vec())));
     Ok(a)
 }
 
 /// One program of an applied package.
 pub struct AppliedImage {
-    /// Its file name in `APPS/`, which is also the name of its row.
+    /// Its file name in `APPS/`.
     pub name: Vec<u8>,
+    /// The row it runs under: of its own name, or of the image of its package that leads its set.
+    pub row: Vec<u8>,
     /// Its SHA-256.
     pub sha256: [u8; 32],
     /// The id of the package that carries it.
@@ -480,6 +530,31 @@ pub struct AppliedImage {
     /// meet it), and the policy says to enforce it: the exec check refuses to
     /// start the program.
     pub below_floor: bool,
+    /// The calls its package's metadata declares for it; `None`: nothing declared.
+    pub syscalls: Option<Vec<u16>>,
+    /// The invoke ops it declares.
+    pub ops: Option<Vec<u16>>,
+}
+
+impl AppliedImage {
+    /// Program `im` of the admitted package `v`.
+    fn new(v: &Verified<'_, '_>, im: &azos_pkg::meta::Image<'_>, below_floor: bool) -> Self {
+        Self {
+            name: im.name.as_bytes().to_vec(),
+            row: im.row_name().as_bytes().to_vec(),
+            sha256: im.sha256,
+            package: v.id,
+            owner: v.owner(),
+            below_floor,
+            syscalls: im.syscalls.map(|c| c.iter().collect()),
+            ops: im.ops.map(|c| c.iter().collect()),
+        }
+    }
+
+    /// Its row in the published topology `topo`. Its bytes are bound to that row; the path an exec names decides nothing.
+    pub fn row_in<'t, 'a>(&self, topo: &'t Topology<'a>) -> Option<&'t azos_topology::TaskSpec<'a>> {
+        topo.tasks().iter().find(|r| r.name.as_bytes() == self.row.as_slice())
+    }
 }
 
 // ─── The volume, through the engine ──────────────────────────────────────────
@@ -579,7 +654,8 @@ struct State {
 fn load_state<D: BlockDev>(v: &mut Volume<D>) -> Result<State, Error> {
     let root = v.root();
     let bytes = match find(v, root, TABLE)? {
-        Some(e) => read_file(v, e.ino, TABLE_MAX, true).ok(),
+        // Without it an open trial would pass for a restore point, and never roll back.
+        Some(e) => Some(read_file(v, e.ino, TABLE_MAX, true)?),
         None => None,
     };
     let table = bytes.as_deref().and_then(|b| Table::parse(b).ok());
@@ -844,7 +920,7 @@ fn grant_launches(topo: &mut Topology<'static>, first_row: usize, images: &[Appl
             if !names.contains(&name.as_bytes()) {
                 names.push(name.as_bytes());
             }
-            grants.push(CapSpec { kind: CapKind::Node, perms: CapPerms::EXEC, target: name, transfer: false, ops: 0 });
+            grants.push(CapSpec { kind: CapKind::Node, perms: CapPerms::EXEC, target: name, transfer: false, actuator: false, ops: 0 });
             None
         };
         slot += 1;
@@ -875,6 +951,7 @@ pub fn apply<D: BlockDev>(
     boot: &Boot<'_>,
     sink: &mut dyn Sink,
 ) -> Applied {
+    let fills_before = topo.fills_len();
     let mut out = Applied { first_row: topo.tasks_len(), ..Applied::default() };
     vol.set_time_ns(boot.now_ns);
     let mut st = match load_state(vol) {
@@ -923,8 +1000,15 @@ pub fn apply<D: BlockDev>(
 
     // 2. Snapshots the installer asked to drop.
     let root = vol.root();
-    if let Ok(Some(req)) = find(vol, root, DELETE_REQUESTS) {
-        if let Ok(bytes) = read_file(vol, req.ino, DELETE_REQUESTS_MAX, false) {
+    let requests = match find(vol, root, DELETE_REQUESTS) {
+        Ok(Some(req)) => read_file(vol, req.ino, DELETE_REQUESTS_MAX, false).map(Some),
+        Ok(None) => Ok(None),
+        Err(e) => Err(e),
+    };
+    match requests {
+        Ok(None) => {}
+        Err(e) => sink.note(format_args!("[PKG] the deletion requests cannot be read ({:?}): they stand", e)),
+        Ok(Some(bytes)) => {
             for id in requested(&bytes) {
                 // Never the trial's: a rollback needs it.
                 if !st.recs.iter().any(|r| r.id == id && r.state == SnapState::Kept) {
@@ -935,12 +1019,12 @@ pub fn apply<D: BlockDev>(
                     Err(e) => sink.note(format_args!("[PKG] snapshot {} not deleted ({:?})", id, e)),
                 }
             }
-        }
-        if let Err(e) = grouped(vol, |v| {
-            remove(v, root, DELETE_REQUESTS)?;
-            write_table(v, &st)
-        }) {
-            sink.note(format_args!("[PKG] the deletion requests could not be cleared ({:?})", e));
+            if let Err(e) = grouped(vol, |v| {
+                remove(v, root, DELETE_REQUESTS)?;
+                write_table(v, &st)
+            }) {
+                sink.note(format_args!("[PKG] the deletion requests could not be cleared ({:?})", e));
+            }
         }
     }
 
@@ -948,7 +1032,11 @@ pub fn apply<D: BlockDev>(
     // with one cannot displace it.
     let apps = match find(vol, root, APPS_DIR) {
         Ok(Some(e)) if e.kind == Kind::Dir => Some(e.ino),
-        _ => None,
+        Ok(_) => None,
+        Err(e) => {
+            sink.note(format_args!("[PKG] the programs' directory cannot be read ({:?}): no package applied", e));
+            return out;
+        }
     };
     let entries = match vol.readdir(root) {
         Ok(entries) => entries,
@@ -976,7 +1064,15 @@ pub fn apply<D: BlockDev>(
     // volume) applies the old one in this same boot, so the component is never
     // out for a failed upgrade.
     let canary_supersede = cfg!(feature = "pkg-supersede-canary");
-    let pairs = if canary_supersede { Vec::new() } else { read_supersede(vol, root) };
+    let pairs = match read_supersede(vol, root) {
+        _ if canary_supersede => Vec::new(),
+        Ok(pairs) => pairs,
+        Err(e) => {
+            sink.note(format_args!("[PKG] the upgrades in flight cannot be read ({:?}): no new package this boot", e));
+            waiting = true;
+            Vec::new()
+        }
+    };
     if boot.sec_floor_enforce {
         let cond = boot.marks.condition();
         if cond.unreadable {
@@ -998,9 +1094,11 @@ pub fn apply<D: BlockDev>(
             sink.record(&receipt::index_event(0, cond.erased as u64, 0, index::MarkEvent::Lost, boot.now_ns));
         }
     }
-    let heads = if pairs.is_empty() && !boot.sec_floor_enforce { Vec::new() } else { staged_heads(vol, root, &names, topo) };
+    let (heads, heads_whole) = if pairs.is_empty() && !boot.sec_floor_enforce { (Vec::new(), true) } else { staged_heads(vol, root, &names, topo) };
     let new_verifies = |n: &[u8; 32]| heads.iter().any(|h| h.id == *n && h.verifies);
     let mut parked: Vec<(Vec<u8>, [u8; 32])> = Vec::new();
+    // The programs of the parked versions, by id: theirs in `APPS/` until the upgrade is settled.
+    let mut parked_files: Vec<([u8; 32], Vec<u8>)> = Vec::new();
     let mut floors = FloorCtx {
         cache: Vec::new(),
         staged: heads.iter().filter_map(|h| h.pkg.as_ref().map(|(n, s)| (*s, n.clone()))).collect(),
@@ -1015,11 +1113,24 @@ pub fn apply<D: BlockDev>(
     // Packages the apply refused for what they are (not for the volume's state).
     let mut refused: Vec<([u8; 32], u64, Refusal)> = Vec::new();
     let mut bound: Bound = Vec::new();
+    // A staged package that could not be read: its rows and programs are not known, so nothing is judged against the rest alone.
+    let mut unread = false;
     for name in &names {
-        let Ok(Some(e)) = find(vol, root, name) else { continue };
-        let bytes = match read_file(vol, e.ino, PKG_MAX, true) {
+        let read = match find(vol, root, name) {
+            Ok(Some(e)) => read_file(vol, e.ino, PKG_MAX, true),
+            Ok(None) => continue,
+            Err(e) => Err(e),
+        };
+        let bytes = match read {
             Ok(b) => b,
-            Err(_) => continue,
+            // Larger than a package may be: not one.
+            Err(Error::TooBig) => continue,
+            Err(e) => {
+                sink.note(format_args!("[PKG] {} cannot be read ({:?}): not applied, its programs stay on the volume", core::str::from_utf8(name).unwrap_or("?"), e));
+                sink.record(&receipt::refused(&[0; 32], 0, &Refusal::Boot(BootWhy::Volume), boot.now_ns));
+                unread = !cfg!(feature = "pkg-apply-unread-canary");
+                continue;
+            }
         };
         let Ok(pkg) = Package::parse(&bytes) else { continue };
         let id = pkg.id();
@@ -1047,6 +1158,7 @@ pub fn apply<D: BlockDev>(
         if is_parked(pairs.iter().copied(), &id, &new_verifies) {
             sink.note(format_args!("[PKG] {} is superseded by a version on trial: left out while that one is applied", core::str::from_utf8(name).unwrap_or("?")));
             parked.push((name.clone(), id));
+            parked_files.extend(v.meta.images().iter().map(|im| (id, im.name.as_bytes().to_vec())));
             continue;
         }
         if !holds_images(vol, apps, &v) {
@@ -1069,7 +1181,7 @@ pub fn apply<D: BlockDev>(
                 }
                 for im in v.meta.images() {
                     kept_images.push(im.name.as_bytes().to_vec());
-                    out.images.push(AppliedImage { name: im.name.as_bytes().to_vec(), sha256: im.sha256, package: v.id, owner: v.owner(), below_floor: low });
+                    out.images.push(AppliedImage::new(&v, im, low));
                 }
             }
             Err(r) => {
@@ -1079,9 +1191,15 @@ pub fn apply<D: BlockDev>(
         }
     }
 
+    if unread && !fresh.is_empty() {
+        sink.note(format_args!("[PKG] {} new package(s) wait: one already staged cannot be read", fresh.len()));
+        fresh.clear();
+    }
+
     // Settle: a new version applied and confirmed takes its old version's staged
     // file away; a pair whose new version is gone is dropped.
-    let pairs = if pairs.is_empty() {
+    let pairs = if pairs.is_empty() || !heads_whole {
+        // A version whose head cannot be read is not a version that is gone.
         pairs
     } else {
         settle_supersede(vol, root, pairs, &heads, &kept_ok, &st.ids, boot, sink)
@@ -1104,8 +1222,16 @@ pub fn apply<D: BlockDev>(
                 continue;
             }
         };
-        let rows: &'static [u8] = Box::leak(v.pkg.rows.to_vec().into_boxed_slice());
-        match admit_bound(&v, rows, topo, boot, &mut bound) {
+        // Only its own upgrade writes over a program of a version that may be applied again this boot.
+        let kept_back = |file: &[u8]| {
+            parked_files.iter().any(|(old, f)| f == file && pairs.iter().any(|(o, n)| o == old && *n != v.id))
+        };
+        let result = if v.meta.images().iter().any(|im| kept_back(im.name.as_bytes())) {
+            Err(Refusal::Boot(BootWhy::Binding))
+        } else {
+            admit_bound(&v, Box::leak(v.pkg.rows.to_vec().into_boxed_slice()), topo, boot, &mut bound)
+        };
+        match result {
             Ok(a) => admitted.push((v, a)),
             Err(r) => {
                 sink.record(&receipt::refused(&v.id, v.signer_index as u64 + 1, &r, boot.now_ns));
@@ -1124,14 +1250,16 @@ pub fn apply<D: BlockDev>(
     // Canary `pkg-park-canary`: the old version is out as soon as the new one's head verifies,
     // whatever becomes of the new one (the behaviour before the old version was applied again).
     let kept_or_admitted = |n: &[u8; 32]| cfg!(feature = "pkg-park-canary") || kept_ok.contains(n) || admitted.iter().any(|(v, _)| v.id == *n);
-    let mut reinstated = reinstate(vol, root, apps, &olds_to_apply(&kept_or_admitted), topo, boot, sink, &mut floors, &mut bound);
+    let (mut reinstated, mut skipped) = reinstate(vol, root, apps, &olds_to_apply(&kept_or_admitted), topo, boot, sink, &mut floors, &mut bound);
     let wanted: Vec<&[u8]> = kept_images
         .iter()
         .map(|n| n.as_slice())
         .chain(admitted.iter().flat_map(|(v, _)| v.meta.images().iter().map(|im| im.name.as_bytes())))
-        .chain(reinstated.iter().flat_map(|r| r.images.iter().map(|(n, _)| n.as_slice())))
+        .chain(reinstated.iter().flat_map(|r| r.images.iter().map(|im| im.name.as_slice())))
         .collect();
-    let stray = apps.is_some_and(|a| vol.readdir(a).is_ok_and(|es| es.iter().any(|e| !wanted.contains(&e.name.as_slice()))));
+    // The programs of a package that is staged and not applied are not strays.
+    let keep_programs = unread || !skipped.is_empty();
+    let stray = !keep_programs && apps.is_some_and(|a| vol.readdir(a).is_ok_and(|es| es.iter().any(|e| !wanted.contains(&e.name.as_slice()))));
 
     if !admitted.is_empty() {
         let fail = |topo: &mut Topology<'static>, sink: &mut dyn Sink, why: &str, admitted: &[(azos_pkg::Verified<'_, 'static>, azos_pkg::Admitted)]| {
@@ -1172,7 +1300,7 @@ pub fn apply<D: BlockDev>(
                             ids.push(pv.id);
                         }
                         for e in v.readdir(dir)? {
-                            if !wanted.contains(&e.name.as_slice()) {
+                            if !keep_programs && !wanted.contains(&e.name.as_slice()) {
                                 v.unlink(dir, &e.name)?;
                             }
                         }
@@ -1194,7 +1322,7 @@ pub fn apply<D: BlockDev>(
                                     sink.note(format_args!("[PKG] {} {} is below its security floor: its programs are not launched", pv.meta.name, pv.meta.version));
                                 }
                                 for im in pv.meta.images() {
-                                    out.images.push(AppliedImage { name: im.name.as_bytes().to_vec(), sha256: im.sha256, package: pv.id, owner: pv.owner(), below_floor: low });
+                                    out.images.push(AppliedImage::new(pv, im, low));
                                 }
                             }
                             out.fresh = ids;
@@ -1214,7 +1342,7 @@ pub fn apply<D: BlockDev>(
             bound.truncate(kept_bound);
             // None of the new versions is applied: every parked old version is.
             // The rollback took the rows of the ones reinstated above with it.
-            reinstated = reinstate(vol, root, apps, &olds_to_apply(&|n: &[u8; 32]| cfg!(feature = "pkg-park-canary") || kept_ok.contains(n)), topo, boot, sink, &mut floors, &mut bound);
+            (reinstated, skipped) = reinstate(vol, root, apps, &olds_to_apply(&|n: &[u8; 32]| cfg!(feature = "pkg-park-canary") || kept_ok.contains(n)), topo, boot, sink, &mut floors, &mut bound);
         }
     } else if stray {
         // Programs of packages that are gone: removed, no snapshot (it only
@@ -1231,15 +1359,18 @@ pub fn apply<D: BlockDev>(
         });
     }
     out.packages += reinstated.len();
-    for r in &reinstated {
+    for r in &mut reinstated {
         // Once, for the set that stands: a first attempt rolled back with the new
         // versions' rows is not on record.
         sink.record(&r.receipt);
         sink.note(format_args!("[PKG] {} stays applied: the version that was to replace it could not be", r.name));
-        for (name, sha) in &r.images {
-            out.images.push(AppliedImage { name: name.clone(), sha256: *sha, package: r.id, owner: r.owner, below_floor: r.low });
-        }
+        out.images.append(&mut r.images);
     }
+
+    for id in &skipped {
+        sink.record(&receipt::refused(id, 0, &Refusal::Boot(BootWhy::Volume), boot.now_ns));
+    }
+    out.skipped = skipped.len();
 
     // A new version refused for what it is (not applied this boot) is taken out
     // of the staging directory with its refusal on record, so the pair ends and
@@ -1258,6 +1389,7 @@ pub fn apply<D: BlockDev>(
     }
 
     out.rows = topo.tasks_len() - out.first_row;
+    out.filled = topo.fills_len() - fills_before;
     grant_launches(topo, out.first_row, &out.images, boot, sink);
     out
 }

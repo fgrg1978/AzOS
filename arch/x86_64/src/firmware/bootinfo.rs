@@ -44,6 +44,7 @@ pub const MAX_MODULES: usize = 4;
 pub const PVH_MAGIC: u32 = 0x336e_c578;
 /// No Xen start-info flag uses this bit. Set on a PC. Clear on a microvm.
 pub const START_INFO_LIMINE: u32 = 1 << 31;
+pub const START_INFO_EFI: u32 = 1 << 30;
 pub const E820_RAM: u32 = 1;
 pub const E820_RESERVED: u32 = 2;
 pub const E820_ACPI: u32 = 3;
@@ -61,6 +62,30 @@ pub fn ram_span(map: &[MemEntry], limit: u64) -> Option<(u64, u64)> {
         .filter(|&end| end > 0)
         .max()?;
     Some((0, end & !0xFFF))
+}
+
+/// Every reserved entry that is no memory ([`for_each_memory`]): registers the firmware says are at a fixed place.
+pub fn for_each_fixed(map: &[MemEntry], mut f: impl FnMut(u64, u64)) {
+    for e in map.iter().filter(|e| e.kind == E820_RESERVED && e.size != 0) {
+        let mut memory = false;
+        for_each_memory(map, |base, _| memory |= base == e.addr);
+        if !memory {
+            f(e.addr, e.size);
+        }
+    }
+}
+
+/// Every entry that is memory, whoever owns it: RAM, the ACPI tables, bad RAM, and what the firmware took out of RAM (SMRAM, a
+/// graphics carve-out), which is reserved and touches one of those. Any other reserved entry is a fixed device's registers.
+pub fn for_each_memory(map: &[MemEntry], mut f: impl FnMut(u64, u64)) {
+    let end = |e: &MemEntry| e.addr.saturating_add(e.size);
+    let is_memory = |e: &MemEntry| e.size != 0 && matches!(e.kind, E820_RAM | E820_ACPI | E820_NVS | E820_UNUSABLE);
+    let carved = |r: &MemEntry| {
+        r.size != 0 && map.iter().any(|e| is_memory(e) && e.addr <= end(r) && r.addr <= end(e))
+    };
+    for e in map.iter().filter(|e| is_memory(e) || carved(e)) {
+        f(e.addr, e.size);
+    }
 }
 
 /// Page-aligned gaps, in address order. Overlaps and an unsorted map are fine.

@@ -24,7 +24,7 @@ impl Kernel for Calls {
         accept_blocking(req)
     }
 
-    fn reply(&mut self, handle: u64, rep: &MsgDesc) -> Result<(), IpcError> {
+    fn reply(&mut self, handle: u64, rep: &mut MsgDesc) -> Result<(), IpcError> {
         reply(handle, rep)
     }
 

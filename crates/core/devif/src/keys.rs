@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Keys the kernel holds, used by handle. The secret stays in the keystore. A handle is a name in one owner's table (`owner_root`, 0 is the system). Another owner presenting it is refused and recorded.
-//! `READ` uses a key and takes its public part, and stays allowed while contained. `WRITE` mints a key and is refused while contained, except a named [`Keys::generate`] (the board determines it). [`Keys::destroy`] needs `WRITE` and is always allowed. `EXEC` lets a key leave, wrapped, or opens a console session. A use outside [`Policy`] is [`outcome::DENIED`] and a `key-use` record. `NO_RESOURCE`: no such handle. `BAD_ARGUMENT`: a malformed policy, name, message or buffer. `BUSY`: the table, or this owner's share, is full. `REFUSED`: the name exists under another policy. `NOT_READY`: the pool is unseeded, or the backend has no root.
+//! `READ` uses a key and takes its public part, and stays allowed while contained. `WRITE` mints a key and is refused while contained, except a named [`Keys::generate`] (the board determines it). [`Keys::destroy`] needs `WRITE` and is always allowed. `EXEC` lets a key leave, wrapped, or opens a console session. A use outside [`Policy`] is [`outcome::DENIED`] and a `key-use` record. `NO_RESOURCE`: no such handle. `BAD_ARGUMENT`: a malformed policy, name, message or buffer. `BUSY`: the table, or this owner's share, is full. `REFUSED`: the name exists under another policy. `NOT_READY`: the pool is unseeded, the backend has no root, or the device holds no secret for this user's account.
 
 use crate::outcome::Out;
 use azos_idl::{azos_interface, Cap, Reader, Wire, Writer};
@@ -148,8 +148,8 @@ pub trait Keys {
     fn destroy(&mut self, key: u32) -> Out<()>;
 
     /// Log `user` in on the console with `credential`: 32 bytes the caller made of what was typed. The terminal server hashes the line. The typed text never reaches here. The `[login.NAME]` row of the signed topology lists the public part of the Ed25519 key that credential derives on this board (`azos_crypto::keystore::login_public`: the board's root, the user's root and name, the credential). No secret and no hash of one is stored.
-    /// The answer is the user's root (`owner_root`, never 0). The caller's Domain holds a one-shot login grant: the next `SYS_SPAWN_EX` with `SPAWN_F_USER` starts that session and spends the grant, which also lapses with time. With no `[login.NAME]` row nobody is enrolled, the console session is the system's, and an empty `user` is admitted with root 0 and recorded. Once any user is enrolled an empty `user` is refused.
-    /// `DENIED`: unknown user or a credential that does not verify (the same answer, the same work), or locked after too many failures. A `login` record (`Rule::Login`, method 4 local console) is written for every call, a refusal durably. `BAD_ARGUMENT`: not a login name. `NOT_READY`: the board holds no root, or no signed topology is loaded. A table that cannot be read is not one with nobody in it. Needs `EXEC`.
+    /// The answer is the user's root (`owner_root`, never 0): the opaque, stable id of the account, not a position and never reused. The caller's Domain holds a one-shot login grant: the next `SYS_SPAWN_EX` with `SPAWN_F_USER` starts that session and spends the grant, which also lapses with time. With no `[login.NAME]` row nobody is enrolled, the console session is the system's, and an empty `user` is admitted with root 0 and recorded. Once any user is enrolled an empty `user` is refused.
+    /// `DENIED`: unknown user, an account this device does not hold, or a credential that does not verify (the same answer, the same work), or locked after too many failures. A `login` record (`Rule::Login`, method 4 local console) is written for every call, a refusal durably. `BAD_ARGUMENT`: not a login name. `NOT_READY`: the board holds no root, or no signed topology is loaded. A table that cannot be read is not one with nobody in it. Needs `EXEC`.
     fn login(&mut self, user: [u64; NAME_WORDS], credential: [u64; BLOCK_WORDS]) -> Out<u32>;
 
     /// A decision the SSH server took, recorded as the kernel's own `login` record (`Rule::Login`) in the sealed security log, as the console's is. `kind` is [`report_kind::KEY`] (a public-key login: the signature verified against an authorized key, or not), [`report_kind::KEX`] (a key exchange refused) or [`report_kind::REQUEST`] (a request refused).
@@ -173,6 +173,10 @@ pub trait Keys {
     /// Sign the SSH exchange hash (RFC 4253 section 8) with the `purpose::SIGN` key `key`. `buf` holds the hash's input, the first `len` bytes (1..=[`KEX_INPUT_MAX`]); the kernel hashes it with SHA-256 and signs that. The fourth string, the server KEXINIT, must carry the caller's [`Keys::kex_cookie`], which this call spends; the hash becomes the session id [`Keys::login_prove`] accepts. The signature replaces the input; the answer is its length.
     /// `DENIED`: no cookie, or not in the input. `UNSUPPORTED` for a buffer the kernel cannot touch as one piece (an input over one page needs a contiguous object). Needs `READ`.
     fn sign_kex(&mut self, key: u32, buf: Cap<KeyBuf>, len: u32) -> Out<u32>;
+
+    /// Make `user` the first user of a device whose topology lists none, with `credential` as [`Keys::login`] takes it and `code`, the code on the device's label. The answer is the user's root and the caller's Domain holds the one-shot grant, as after a login.
+    /// An empty `user` asks: 0, a first user can be made. `UNSUPPORTED`: the build opens a console with no user (Kconfig `CONSOLE_FIRST_USER` off). `NO_RESOURCE`: there is a user already. `DENIED`: a wrong code, or locked after too many. `NOT_READY`: the board has no root, its record of the first user is not one it sealed, or it could not keep the user. Needs `EXEC`.
+    fn first_user(&mut self, user: [u64; NAME_WORDS], credential: [u64; BLOCK_WORDS], code: u64) -> Out<u32>;
 }
 
 pub use azos_abi::keys_ops::{op, LOGIN_OPS, SIGNER_OPS, SSH_OPS};

@@ -6,6 +6,7 @@
 //! `t2` and `t4` are the wall clock after the datagram is taken off the socket. `t3` is just before the send. The leftover error is receive-path latency: the host poll period plus kernel queueing. It sits on one side of the exchange, so half of it shows up in the offset. The grandmaster rate ratio is ignored. Over a 125 ms Sync, 10 ppm is under a nanosecond, smaller than the timestamp error.
 
 use crate::bmc::{Foreign, Table, DEFAULT_INTERVAL_NS};
+use crate::masters::{Identity, Masters};
 use crate::wire::{self, flag, mt, Body, Header, PortId, MSG_MAX, TS_1588};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,13 +27,16 @@ pub enum Event {
     MasterLost,
     /// Master time is not PTP scale with a valid UTC offset, so no sample is offered.
     NoUtc,
+    /// An Announce from a grandmaster the `[clock]` row does not list. Said once per change of identity.
+    Ignored(Identity),
     Sample { offset_ns: i64, delay_ns: u64, how: Sampled },
 }
 
 pub trait Host {
     /// Software transmit stamp: wall clock just before the send. `None` if the message did not leave.
     fn send(&mut self, msg: &[u8]) -> Option<i128>;
-    fn sample(&mut self, offset_ns: i64, delay_ns: u64) -> Sampled;
+    /// `trusted`: the master is one the `[clock]` row pins, so the sample goes under the pinned label.
+    fn sample(&mut self, offset_ns: i64, delay_ns: u64, trusted: bool) -> Sampled;
     fn event(&mut self, e: Event);
 }
 
@@ -42,6 +46,8 @@ pub struct Config {
     pub domain: u8,
     /// This clock's identity: any 8 bytes unique on the network.
     pub identity: [u8; 8],
+    /// Grandmasters to follow and to trust, from the `[clock]` row.
+    pub masters: Masters,
 }
 
 /// Delay_Req spacing until a Delay_Resp states the master's interval.
@@ -142,6 +148,8 @@ pub struct Port {
     master: Option<Foreign>,
     /// `NoUtc` already reported for the current master.
     warned: bool,
+    /// The last grandmaster `Ignored` reported.
+    ignored: Option<Identity>,
     sync: Option<SyncRx>,
     last_sync: Option<SyncDone>,
     sync_interval: u64,
@@ -159,6 +167,7 @@ impl Port {
             table: Table::new(),
             master: None,
             warned: false,
+            ignored: None,
             sync: None,
             last_sync: None,
             sync_interval: DEFAULT_SYNC_INTERVAL_NS,
@@ -182,7 +191,12 @@ impl Port {
         }
         match body {
             Body::Announce(a) => {
-                if hdr.flags & flag::ALTERNATE_MASTER == 0 && a.steps_removed < 255 {
+                if !self.cfg.masters.follows(&a.identity) {
+                    if self.ignored != Some(a.identity) {
+                        self.ignored = Some(a.identity);
+                        h.event(Event::Ignored(a.identity));
+                    }
+                } else if hdr.flags & flag::ALTERNATE_MASTER == 0 && a.steps_removed < 255 {
                     let iv = interval_ns(hdr.log_interval, DEFAULT_INTERVAL_NS);
                     self.table.announce(hdr.source, hdr.flags, &a, iv, now);
                     self.select(h, now);
@@ -269,7 +283,7 @@ impl Port {
             }
             return;
         }
-        let how = h.sample(m.offset_ns, m.delay_ns);
+        let how = h.sample(m.offset_ns, m.delay_ns, self.cfg.masters.trusts(&master.data.identity));
         if how == Sampled::Stepped {
             // Stamps taken so far belong to the clock as it was. An old `t2` beside a new `t3` feeds half the step straight back into the discipline.
             self.sync = None;

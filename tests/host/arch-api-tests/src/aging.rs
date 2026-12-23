@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Stub word layout: A is bit 4, D is bit 5, a contiguous-run member is bit 6.
 
-use crate::tests::{Stub, AGING_BIT, AGING_FLUSHES, AGING_RUN, STUB_A, STUB_CONTIG, STUB_D};
+use crate::tests::{Stub, AGING_BIT, AGING_FLUSHES, AGING_RUN, DIRTY_FAULT, DIRTY_ON, STUB_A, STUB_CONTIG, STUB_D, STUB_UNTRACKED};
 use azos_arch_api::{Mmu, PagePerms};
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -209,4 +209,197 @@ fn resolve_sets_every_member_of_a_run() {
     for i in 0..4 {
         assert_eq!(Tables::slot(l0, i).load(Ordering::Relaxed), leaf(true, STUB_CONTIG | STUB_A), "member {i}");
     }
+}
+
+fn dirty_on(run: usize) {
+    DIRTY_ON.with(|c| c.set(true));
+    aging_on(run);
+}
+
+#[test]
+fn no_hardware_dirty_reads_nothing() {
+    DIRTY_ON.with(|c| c.set(false));
+    let mut t = Tables::new();
+    let l0 = t.l0(0);
+    Tables::slot(l0, 0).store(leaf(true, STUB_D), Ordering::Relaxed);
+    assert_eq!(Stub.harvest_dirty(t.root(), 0, 1), None);
+    assert_eq!(Tables::slot(l0, 0).load(Ordering::Relaxed), leaf(true, STUB_D));
+}
+
+#[test]
+fn dirty_harvest_clears_reported() {
+    dirty_on(0);
+    let mut t = Tables::new();
+    let l0 = t.l0(0);
+    for i in 0..8 {
+        let d = if matches!(i, 1 | 3) { STUB_D } else { 0 };
+        Tables::slot(l0, i).store(leaf(true, STUB_A | d), Ordering::Relaxed);
+    }
+    assert_eq!(Stub.harvest_dirty(t.root(), 0, 8), Some(0b1010));
+    for i in 0..8 {
+        assert_eq!(Tables::slot(l0, i).load(Ordering::Relaxed), leaf(true, STUB_A), "word {i}");
+    }
+    assert_eq!(Stub.harvest_dirty(t.root(), 0, 8), Some(0), "a second harvest has nothing left");
+}
+
+#[test]
+fn untracked_leaf_stays_dirty() {
+    dirty_on(0);
+    let mut t = Tables::new();
+    let l0 = t.l0(0);
+    Tables::slot(l0, 0).store(leaf(true, STUB_UNTRACKED), Ordering::Relaxed);
+    for _ in 0..2 {
+        assert_eq!(Stub.harvest_dirty(t.root(), 0, 2), Some(0b01));
+    }
+    assert_eq!(Tables::slot(l0, 0).load(Ordering::Relaxed), leaf(true, STUB_UNTRACKED));
+}
+
+/// The kernel stores into a user page through its own map: it sets the state the walker would have set.
+/// **Canary**: `mark_user_written` doing nothing leaves the clean leaf clean, and the harvest reads no store.
+#[test]
+fn kernel_store_sets_state() {
+    dirty_on(0);
+    let mut t = Tables::new();
+    let l0 = t.l0(0);
+    Tables::slot(l0, 0).store(leaf(true, STUB_A), Ordering::Relaxed);
+    Tables::slot(l0, 1).store(leaf(true, STUB_UNTRACKED), Ordering::Relaxed);
+    Tables::slot(l0, 2).store(leaf(false, 0), Ordering::Relaxed);
+    Tables::slot(l0, 3).store(leaf(true, STUB_A | STUB_D), Ordering::Relaxed);
+    for i in 0..4 {
+        Stub.mark_user_written(Tables::slot(l0, i), 0);
+    }
+    assert_eq!(Tables::slot(l0, 0).load(Ordering::Relaxed), leaf(true, STUB_A | STUB_D), "a clean tracked leaf is marked");
+    assert_eq!(Tables::slot(l0, 1).load(Ordering::Relaxed), leaf(true, STUB_UNTRACKED), "a leaf with no state is left");
+    assert_eq!(Tables::slot(l0, 2).load(Ordering::Relaxed), leaf(false, 0), "a kernel leaf is left");
+    assert_eq!(Tables::slot(l0, 3).load(Ordering::Relaxed), leaf(true, STUB_A | STUB_D));
+    assert_eq!(Stub.harvest_dirty(t.root(), 0, 1), Some(0b1), "the harvest sees the store");
+}
+
+#[test]
+fn kernel_store_without_state() {
+    DIRTY_ON.with(|c| c.set(false));
+    let mut t = Tables::new();
+    let l0 = t.l0(0);
+    Tables::slot(l0, 0).store(leaf(true, STUB_A), Ordering::Relaxed);
+    Stub.mark_user_written(Tables::slot(l0, 0), 0);
+    assert_eq!(Tables::slot(l0, 0).load(Ordering::Relaxed), leaf(true, STUB_A), "no hardware state, no change");
+}
+
+#[test]
+fn dirty_harvest_skips_kernel_leaves() {
+    dirty_on(0);
+    let mut t = Tables::new();
+    let l0 = t.l0(0);
+    Tables::slot(l0, 0).store(leaf(false, STUB_D), Ordering::Relaxed);
+    assert_eq!(Stub.harvest_dirty(t.root(), 0, 1), Some(0));
+    assert_ne!(Tables::slot(l0, 0).load(Ordering::Relaxed) & STUB_D, 0);
+}
+
+#[test]
+fn dirty_run_cleared_whole() {
+    dirty_on(4);
+    let mut t = Tables::new();
+    let l0 = t.l0(0);
+    for i in 0..8 {
+        let d = if i == 2 { STUB_D } else { 0 };
+        Tables::slot(l0, i).store(leaf(true, STUB_CONTIG | d), Ordering::Relaxed);
+    }
+    assert_eq!(Stub.harvest_dirty(t.root(), 0, 8), Some(0x0F));
+    for i in 0..8 {
+        assert_eq!(Tables::slot(l0, i).load(Ordering::Relaxed) & STUB_D, 0, "word {i}");
+    }
+}
+
+const STUB_COW: u64 = 0b100;
+
+/// The handler's model: no CPU state, a fault sets it.
+fn fault_on() {
+    DIRTY_ON.with(|c| c.set(false));
+    DIRTY_FAULT.with(|c| c.set(true));
+    aging_on(0);
+}
+
+/// A clean writable leaf is set dirty (and accessed), once, with this hart's entry flushed; a second fault finds nothing to do.
+/// **Canary** `dirty-fault-ignored-canary`: the handler answers `true` and writes nothing.
+#[test]
+fn fault_sets_dirty_once() {
+    fault_on();
+    let mut t = Tables::new();
+    let l0 = t.l0(0);
+    Tables::slot(l0, 0).store(leaf(true, 0), Ordering::Relaxed);
+    assert!(Stub.resolve_dirty_fault(t.root(), 0), "a clean writable leaf is resolved");
+    assert_eq!(Tables::slot(l0, 0).load(Ordering::Relaxed), leaf(true, STUB_A | STUB_D), "D and A are set");
+    assert_eq!(AGING_FLUSHES.with(|c| c.get()), 1, "this hart's entry goes");
+    assert!(!Stub.resolve_dirty_fault(t.root(), 0), "a leaf already dirty is another fault's");
+    assert_eq!(AGING_FLUSHES.with(|c| c.get()), 1, "nothing to flush the second time");
+}
+
+/// A copy-on-write share is the COW path's: its write bit is gone, and the stub's share mark alone does not make it resolvable.
+/// **Canary** `dirty-fault-cow-canary`: the share is resolved too.
+#[test]
+fn fault_skips_cow_leaf() {
+    fault_on();
+    let mut t = Tables::new();
+    let l0 = t.l0(0);
+    Tables::slot(l0, 0).store(leaf(true, STUB_COW), Ordering::Relaxed);
+    assert!(!Stub.resolve_dirty_fault(t.root(), 0), "a COW share is not resolved here");
+    assert_eq!(Tables::slot(l0, 0).load(Ordering::Relaxed), leaf(true, STUB_COW));
+    let ro = Stub.pte_make_leaf(0x8000_0000, PagePerms::USER_RO, 0).unwrap();
+    Tables::slot(l0, 1).store(ro, Ordering::Relaxed);
+    assert!(!Stub.resolve_dirty_fault(t.root(), PAGE), "a read-only leaf is not writable by policy");
+    assert_eq!(Tables::slot(l0, 1).load(Ordering::Relaxed), ro);
+}
+
+#[test]
+fn fault_skips_kernel_leaf() {
+    fault_on();
+    let mut t = Tables::new();
+    let l0 = t.l0(0);
+    Tables::slot(l0, 0).store(leaf(false, 0), Ordering::Relaxed);
+    assert!(!Stub.resolve_dirty_fault(t.root(), 0));
+    assert_eq!(Tables::slot(l0, 0).load(Ordering::Relaxed), leaf(false, 0));
+    assert!(!Stub.resolve_dirty_fault(t.root(), 4 * PAGE), "a hole has no leaf");
+}
+
+/// The handler never installs a word over one that changed: an unmap and a harvest that ran first win.
+#[test]
+fn fault_races_a_clear() {
+    fault_on();
+    let mut t = Tables::new();
+    let l0 = t.l0(0);
+    Tables::slot(l0, 0).store(leaf(true, STUB_A | STUB_D), Ordering::Relaxed);
+    assert!(!Stub.resolve_dirty_fault(t.root(), 0), "dirty already: nothing");
+    Tables::slot(l0, 0).store(Stub.pte_clear_dirty(leaf(true, STUB_A | STUB_D)), Ordering::Relaxed);
+    assert!(Stub.resolve_dirty_fault(t.root(), 0), "a harvest cleared it: the next store faults and sets it again");
+    Tables::slot(l0, 0).store(0, Ordering::Relaxed);
+    assert!(!Stub.resolve_dirty_fault(t.root(), 0), "an unmapped slot stays empty");
+    assert_eq!(Tables::slot(l0, 0).load(Ordering::Relaxed), 0);
+}
+
+/// Where the CPU keeps no state and the handler does, the kernel's store marks the leaf, the harvest reads it, and a CPU with neither reads nothing.
+/// **Canary** `store-flag-hw-only-canary`: the flag looks at the CPU alone.
+#[test]
+fn kernel_store_marks_by_fault() {
+    fault_on();
+    let mut t = Tables::new();
+    let l0 = t.l0(0);
+    Tables::slot(l0, 0).store(leaf(true, STUB_A), Ordering::Relaxed);
+    Stub.mark_user_written(Tables::slot(l0, 0), 0);
+    assert_eq!(Tables::slot(l0, 0).load(Ordering::Relaxed), leaf(true, STUB_A | STUB_D), "the direct-map store marks the leaf");
+    assert_eq!(Stub.harvest_dirty(t.root(), 0, 1), Some(0b1), "the harvest reads the handler's state");
+    DIRTY_FAULT.with(|c| c.set(false));
+    assert_eq!(Stub.harvest_dirty(t.root(), 0, 1), None, "neither the CPU nor the handler: nothing read");
+}
+
+/// Dirty by fault is off where the CPU keeps the state itself or no option asked for it: the handler answers nothing.
+#[test]
+fn fault_off_resolves_nothing() {
+    DIRTY_ON.with(|c| c.set(true));
+    DIRTY_FAULT.with(|c| c.set(false));
+    aging_on(0);
+    let mut t = Tables::new();
+    let l0 = t.l0(0);
+    Tables::slot(l0, 0).store(leaf(true, 0), Ordering::Relaxed);
+    assert!(!Stub.resolve_dirty_fault(t.root(), 0));
+    assert_eq!(Tables::slot(l0, 0).load(Ordering::Relaxed), leaf(true, 0));
 }

@@ -49,16 +49,16 @@ pub fn fail(site: u8, cpu: usize, idx: usize, other: usize, what: &str, val: usi
     }
     let name = |i: usize| -> &'static str {
         if i >= MAX_TASKS { return "-"; }
-        let t = unsafe { task_ref(i) };
+        let t = task_ref(i);
         let n = t.name.iter().position(|&b| b == 0).unwrap_or(TASK_NAME_MAX_LEN);
         core::str::from_utf8(&t.name[..n]).unwrap_or("?")
     };
     let (tid, st, rs, ra, ssp) = if idx < MAX_TASKS {
-        let t = unsafe { task_ref(idx) };
+        let t = task_ref(idx);
         (t.tid(), t.state() as u32, t.ready_site.load(Ordering::Relaxed),
          t.context.ra as usize, t.context.sp as usize)
     } else { (0, 0, 0, 0, 0) };
-    let otid = if other < MAX_TASKS { unsafe { task_ref(other).tid() } } else { 0 };
+    let otid = if other < MAX_TASKS { task_ref(other).tid() } else { 0 };
     azos_records::log::bypass_for_halt();
     azos_records::kerr!(
         "[CTXPROBE] site={} cpu={} slot={} tid={} ({}) state={} ready_site={:#x} saved ra={:#x} sp={:#x}; other slot={} tid={} ({}); {}={:#x}",
@@ -68,7 +68,7 @@ pub fn fail(site: u8, cpu: usize, idx: usize, other: usize, what: &str, val: usi
 
 pub fn check_unique(site: u8, cpu: usize, idx: usize) {
     for c in 0..ncpu() {
-        if c != cpu && unsafe { PER_CPU[c].current_idx.load(Ordering::Acquire) } == idx {
+        if c != cpu && PER_CPU[c].current_idx.load(Ordering::Acquire) == idx {
             fail(site, cpu, idx, usize::MAX, "also_current_on_cpu", c);
         }
     }
@@ -76,8 +76,8 @@ pub fn check_unique(site: u8, cpu: usize, idx: usize) {
 
 pub fn check_dispatch(site: u8, cpu: usize, next_idx: usize) {
     if next_idx >= MAX_TASKS { return; }
-    let t = unsafe { task_ref(next_idx) };
-    if !unsafe { TASK_VALID[next_idx].load(Ordering::Acquire) } {
+    let t = task_ref(next_idx);
+    if !TASK_VALID[next_idx].load(Ordering::Acquire) {
         fail(site, cpu, next_idx, usize::MAX, "invalid_slot", 0);
     }
     let sp = t.context.sp as usize;
@@ -95,7 +95,7 @@ pub fn check_running(site: u8) {
     // percpu-hint: gate probe, called from do_schedule and the resume path with interrupts off
     let cpu = current_cpu_id();
     if cpu >= MAX_CPUS { return; }
-    let idx = unsafe { PER_CPU[cpu].current_idx.load(Ordering::Relaxed) };
+    let idx = PER_CPU[cpu].current_idx.load(Ordering::Relaxed);
     let th = true_hart();
     if th != usize::MAX && th != cpu {
         fail(site, cpu, idx, usize::MAX, "tp_is_not_this_hart_which_is", th);
@@ -114,7 +114,7 @@ pub fn check_reap(cpu: usize, idx: usize) {
         fail(REAP, cpu, idx, idx, "reaping_own_stack", sp_now());
     }
     for c in 0..ncpu() {
-        if unsafe { PER_CPU[c].current_idx.load(Ordering::Acquire) } == idx {
+        if PER_CPU[c].current_idx.load(Ordering::Acquire) == idx {
             fail(REAP, cpu, idx, usize::MAX, "reaping_current_of_cpu", c);
         }
     }

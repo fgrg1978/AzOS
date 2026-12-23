@@ -37,7 +37,7 @@ Stamp { gen: u32, seq: u32, ts_ns: u64 }     16 bytes
 ```
 
 * `gen`: the device generation at the write. Never 0. A per-device counter
-  (`GenCounter`) that starts at 1 and moves whenever the kernel re-initialises
+  that starts at 1 and moves whenever the kernel re-initialises
   the device: a rebind, a reset, a driver restart by the component manager. It
   lives with the device's record in the kernel, one word per device.
 * `seq`: the stream's sequence number of the sample (the `seq` the slot header
@@ -261,7 +261,7 @@ refused.
   IDL ops, the `EffectStale` rule: phase 2, after the R1 change to
   `effect_gate.rs` lands.
 * A kernel sensor producer that calls `push_stamped` and the device registry's
-  `GenCounter`: the first stamped stream is phase 2's. Nothing in the kernel
+  generation counter: the first stamped stream is phase 2's. Nothing in the kernel
   publishes a sensor stream through `BytesProducer` today; the only in-kernel
   `BytesProducer` is the NIC queue, which is not a sensor.
 * A QEMU row (an effect refused for a stale or reset sample): waits for the

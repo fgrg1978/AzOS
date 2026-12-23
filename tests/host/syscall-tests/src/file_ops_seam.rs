@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 // The file syscalls against a `FileOps` that records what each handler passed down.
 
-use super::harness::serial;
+use super::harness::{serial, UserHandle};
 use azos_arch_api::PagePerms;
 use std::sync::Mutex;
 
@@ -13,11 +13,10 @@ enum Call {
     Close { fd: i32 },
     Read  { fd: i32, len: usize },
     Write { fd: i32, bytes: Vec<u8> },
-    Lseek { fd: i32, offset: i64, whence: i32 },
     Dup   { fd: i32 },
     Mkdir { path: Vec<u8> },
     Unlink{ path: Vec<u8> },
-    Readdir { path: Vec<u8>, index: u32 },
+    Readdir { path: Vec<u8>, cookie: u64 },
     ReadWhole { path: Vec<u8>, cap: usize },
 }
 
@@ -34,20 +33,16 @@ impl crate::file_ops::FileOps for Recorder {
         LOG.lock().unwrap().push(Call::Close { fd });
         0
     }
-    fn read(&self, fd: i32, dst: &mut [u8]) -> i64 {
+    fn read(&self, fd: i32, _: azos_abi::fs::Place, dst: &mut [u8]) -> i64 {
         LOG.lock().unwrap().push(Call::Read { fd, len: dst.len() });
         // Fill with a pattern the caller can check byte-for-byte, so a handler
         // that returned the right COUNT while copying the wrong bytes fails.
         for (i, b) in dst.iter_mut().enumerate() { *b = (i as u8).wrapping_add(0xA0); }
         dst.len() as i64
     }
-    fn write(&self, fd: i32, src: &[u8]) -> i64 {
+    fn write(&self, fd: i32, _: azos_abi::fs::Place, src: &[u8]) -> i64 {
         LOG.lock().unwrap().push(Call::Write { fd, bytes: src.to_vec() });
         src.len() as i64
-    }
-    fn lseek(&self, fd: i32, offset: i64, whence: i32) -> i64 {
-        LOG.lock().unwrap().push(Call::Lseek { fd, offset, whence });
-        4242
     }
     fn dup(&self, fd: i32) -> i64 {
         LOG.lock().unwrap().push(Call::Dup { fd });
@@ -62,14 +57,10 @@ impl crate::file_ops::FileOps for Recorder {
         0
     }
     // Lexical names: the root is nothing to this recorder.
-    fn readdir_beneath(&self, _: &[u8], path: &[u8], index: u32) -> Result<Option<([u8; azos_abi::syscall_nr::READDIR_NAME_BYTES], u32, bool)>, i64> {
-        Ok(self.readdir(path, index))
-    }
-    fn readdir(&self, path: &[u8], index: u32) -> Option<([u8; azos_abi::syscall_nr::READDIR_NAME_BYTES], u32, bool)> {
-        LOG.lock().unwrap().push(Call::Readdir { path: path.to_vec(), index });
-        let mut name = [0u8; azos_abi::syscall_nr::READDIR_NAME_BYTES];
-        name[..5].copy_from_slice(b"HELLO");
-        Some((name, 1234, true))
+    fn list(&self, _: &[u8], path: &[u8], cookie: u64, each: &mut dyn FnMut(&azos_abi::fs::DirItem<'_>) -> bool) -> Result<bool, i64> {
+        LOG.lock().unwrap().push(Call::Readdir { path: path.to_vec(), cookie });
+        each(&azos_abi::fs::DirItem { next: cookie + 1, size: 1234, kind: azos_abi::fs::NodeKind::Dir, name: b"HELLO" });
+        Ok(true)
     }
     fn release_all(&self, _tid: u32) -> usize { 0 }
     fn read_whole(&self, path: &[u8], dst: &mut [u8]) -> usize {
@@ -126,7 +117,7 @@ fn the_file_syscalls_route_through_the_seam() {
     let dir = azos_caps::file_cap::file_tree_grant_cap(1, "/fat", azos_abi::cap::CapPerms::RW)
         .expect("tree grant")
         .raw()
-        .as_raw() as u64;
+        .user_word(1);
     let name = b"CONFIG.INI\0";
     let p = name.as_ptr() as u64;
     let mut buf = [0u8; 32];
@@ -134,7 +125,6 @@ fn the_file_syscalls_route_through_the_seam() {
 
     assert_eq!(super::sys_read(3, buf.as_mut_ptr() as u64, 8), enosys, "read answered");
     assert_eq!(super::sys_write(3, buf.as_ptr() as u64, 8), enosys, "write answered");
-    assert_eq!(super::sys_lseek(3, 0, 0), enosys, "lseek answered");
     assert_eq!(super::sys_mkdirat(dir, p), enosys, "mkdirat answered");
     assert_eq!(super::sys_unlinkat(dir, p, 0), enosys, "unlinkat answered");
     assert!(drain().is_empty(), "something was called with nothing installed");
@@ -170,17 +160,6 @@ fn the_file_syscalls_route_through_the_seam() {
     assert_eq!(super::sys_write(7, src.as_ptr() as u64, 5), 5);
     assert_eq!(drain(), vec![Call::Write { fd: 7, bytes: src.to_vec() }]);
 
-    // Argument order and sign for the rest. `lseek`'s offset is signed and a
-    // negative seek is legitimate. Since the VFS trait surface it is the WHOLE 64-bit
-    // register (a two's-complement `i64`): a 5 GiB offset arrives intact,
-    // where the old `as i32` cast cut it to 1 GiB. A caller that passes a
-    // 32-bit value zero-extended now means that positive value, as the
-    // 64-bit ABI says.
-    assert_eq!(super::sys_lseek(7, (-9i64) as u64, 2), 4242);
-    assert_eq!(drain(), vec![Call::Lseek { fd: 7, offset: -9, whence: 2 }]);
-    assert_eq!(super::sys_lseek(7, 5u64 << 30, 0), 4242);
-    assert_eq!(drain(), vec![Call::Lseek { fd: 7, offset: 5 << 30, whence: 0 }]);
-
     // Name-taking calls: the name joined beneath the directory, trimmed at
     // its NUL.
     assert_eq!(super::sys_mkdirat(dir, p), 0);
@@ -189,35 +168,27 @@ fn the_file_syscalls_route_through_the_seam() {
     assert_eq!(super::sys_unlinkat(dir, p, 0), 0);
     assert_eq!(drain(), vec![Call::Unlink { path: b"/fat/CONFIG.INI".to_vec() }]);
 
-    // `readdir` writes the name NUL-padded to the full record it promises
-    // and answers the size and the directory flag.
-    let mut name_out = [0xFFu8; azos_abi::syscall_nr::READDIR_NAME_BYTES];
-    let rc = super::sys_readdirat(dir, p, 3, name_out.as_mut_ptr() as u64, azos_abi::syscall_nr::READDIR_NAME_BYTES as u64);
-    assert_eq!(rc, Ok(Some((1234, true, false))), "readdir failed");
+    // `readdir` answers whole records, and what they take.
+    use azos_abi::fs::{DirItem, DirItems, NodeKind, DIR_BUF_MIN};
+    let hello = DirItem { next: 4, size: 1234, kind: NodeKind::Dir, name: b"HELLO" };
+    let one = Ok(super::DirRead { count: 1, used: hello.record_len(), end: true });
+    let mut recs = [0xFFu8; DIR_BUF_MIN];
 
-    // **The name-buffer length gate**: the record is
-    // `READDIR_NAME_BYTES` bytes ALWAYS, so a shorter declared buffer is
-    // refused, and refused before the filesystem is CALLED (what separates
-    // the gate from a lookup that also fails).
+    // **The buffer gate**: any entry fits the smallest buffer, so a shorter one
+    // is refused, and refused before the filesystem is CALLED.
     let _ = drain();
-    for declared in [0u64, 1, 16, 63, azos_abi::syscall_nr::READDIR_NAME_BYTES as u64 - 1] {
+    for declared in [0u64, 1, 24, 63, DIR_BUF_MIN as u64 - 1] {
         assert_eq!(
-            super::sys_readdirat(dir, p, 3, name_out.as_mut_ptr() as u64, declared),
+            super::sys_readdirat(dir, p, 3, recs.as_mut_ptr() as u64, declared),
             Err(azos_abi::error::Status::Invalid.to_syscall_ret()),
-            "a name buffer declared {declared} must be refused",
+            "a buffer declared {declared} must be refused",
         );
         assert!(drain().is_empty(), "declared {declared}: the refusal still reached the filesystem");
     }
-    // And at the full length it DOES reach the filesystem — without this the
-    // loop above would hold for a readdir that refused everything.
-    assert_eq!(
-        super::sys_readdirat(dir, p, 3, name_out.as_mut_ptr() as u64, azos_abi::syscall_nr::READDIR_NAME_BYTES as u64),
-        Ok(Some((1234, true, false))),
-    );
-    assert_eq!(drain(), vec![Call::Readdir { path: b"/fat/CONFIG.INI".to_vec(), index: 3 }]);
-    assert_eq!(&name_out[..5], b"HELLO");
-    assert!(name_out[5..].iter().all(|&b| b == 0),
-        "readdir left the tail of the name buffer unwritten");
+    assert_eq!(super::sys_readdirat(dir, p, 3, recs.as_mut_ptr() as u64, DIR_BUF_MIN as u64), one);
+    assert_eq!(drain(), vec![Call::Readdir { path: b"/fat/CONFIG.INI".to_vec(), cookie: 3 }]);
+    assert_eq!(DirItems::new(&recs[..hello.record_len()]).collect::<Vec<_>>(), [hello]);
+    assert!(recs[hello.record_len()..].iter().all(|&b| b == 0xFF), "wrote past the records");
 
     // ── User context: the path must be trimmed at its NUL ──────────────────
     //
@@ -235,10 +206,10 @@ fn the_file_syscalls_route_through_the_seam() {
     }
     let _ = drain();
 
-    // `open`: the name must arrive trimmed at its NUL, without the terminator,
-    // beneath the root of the directory capability, and the flags must arrive
-    // unchanged. A handler that passed the whole 512-byte buffer, or kept the
-    // NUL, would open a different file.
+    // `open`: the name must arrive joined to the root of the directory
+    // capability, trimmed at its NUL, and the flags must arrive unchanged. A
+    // handler that passed a whole buffer, or kept the NUL, would open a
+    // different file.
     unsafe { core::ptr::copy_nonoverlapping(b"CONFIG.INI\0".as_ptr(), up.add(64), 11); }
     use azos_abi::fs::OpenFlags as F;
     let rewrite = F::WRITE | F::CREATE | F::TRUNCATE;
@@ -246,7 +217,7 @@ fn the_file_syscalls_route_through_the_seam() {
     assert!(h >= 0, "open through the directory failed: {h}");
     assert_eq!(
         drain(),
-        vec![Call::Open { root: b"/fat".to_vec(), path: b"CONFIG.INI".to_vec(), flags: rewrite }],
+        vec![Call::Open { root: b"/fat".to_vec(), path: b"/fat/CONFIG.INI".to_vec(), flags: rewrite }],
         "the ring-3 open path did not trim its buffer at the NUL"
     );
 
@@ -257,68 +228,15 @@ fn the_file_syscalls_route_through_the_seam() {
     // with `copy_to_user`, not a raw store.
     let out = map_scratch(pt, SCRATCH + 0x1000);
     assert_eq!(
-        super::sys_readdirat(dir, SCRATCH as u64, 3, (SCRATCH + 0x1000) as u64, azos_abi::syscall_nr::READDIR_NAME_BYTES as u64),
-        Ok(Some((1234, true, false))),
+        super::sys_readdirat(dir, SCRATCH as u64, 3, (SCRATCH + 0x1000) as u64, DIR_BUF_MIN as u64),
+        one,
     );
     assert_eq!(
         drain(),
-        vec![Call::Readdir { path: b"/fat/CONFIG.INI".to_vec(), index: 3 }],
+        vec![Call::Readdir { path: b"/fat/CONFIG.INI".to_vec(), cookie: 3 }],
         "the ring-3 readdir path did not trim its buffer at the NUL"
     );
     unsafe {
-        assert_eq!(core::slice::from_raw_parts(out, 5), b"HELLO");
+        assert_eq!(core::slice::from_raw_parts(out.add(azos_abi::fs::DIR_REC_HDR), 5), b"HELLO");
     }
-}
-
-// ── Descriptor ownership ────────────────────────────────────────────────────
-//
-// The rule that decides whether a caller may touch a descriptor. It is applied
-// in `KernelFileOps`, which no host test can enter, so the DECISION lives in
-// `file_ops.rs` and is tested here. What that costs: these tests prove the
-// rule, not that all six operations apply it — the six call sites are checked
-// by reading them.
-
-/// Sentinel matching `azos_fs::FD_NO_OWNER`, restated rather than imported
-/// because `crates/fs` is not in this suite's dependency graph — the seam
-/// exists precisely so it is not.
-const NO_OWNER: u32 = 0;
-
-#[test]
-fn a_task_may_use_the_descriptors_it_owns() {
-    // The positive half. Without it, refusing everything would pass every
-    // other test in this section.
-    assert!(super::super::file_ops::fd_access_allowed(Some(7), 7, false, NO_OWNER));
-}
-
-#[test]
-fn a_task_may_not_use_another_tasks_descriptor() {
-    // The hole this closed: one machine-wide table of 16 slots, an opt-in
-    // syscall filter, and no check between the stamp at `open` and the sweep
-    // at task death.
-    assert!(!super::super::file_ops::fd_access_allowed(Some(7), 8, false, NO_OWNER));
-}
-
-#[test]
-fn ring_three_may_not_use_an_unowned_descriptor() {
-    // `None` is out of range, not in use, OR opened by a kernel task. All
-    // three must fail closed for a user caller — a kernel descriptor is
-    // deliberately unowned so ring 3 cannot reach it by matching.
-    assert!(!super::super::file_ops::fd_access_allowed(None, 7, false, NO_OWNER));
-}
-
-#[test]
-fn a_caller_whose_tid_is_the_vacant_marker_is_refused() {
-    // Otherwise "no owner" would match "no caller" and every unowned
-    // descriptor in the table would be open to it.
-    assert!(!super::super::file_ops::fd_access_allowed(Some(NO_OWNER), NO_OWNER, false, NO_OWNER));
-    assert!(!super::super::file_ops::fd_access_allowed(None, NO_OWNER, false, NO_OWNER));
-}
-
-#[test]
-fn a_kernel_caller_passes_regardless_of_the_owner() {
-    // The kernel reads and writes descriptors it did not open — the loader and
-    // the flight recorder among them. Refusing it here would break boot, and
-    // the check is not for it: ring 3 is what the table needs protecting from.
-    assert!(super::super::file_ops::fd_access_allowed(None, 0, true, NO_OWNER));
-    assert!(super::super::file_ops::fd_access_allowed(Some(9), 7, true, NO_OWNER));
 }

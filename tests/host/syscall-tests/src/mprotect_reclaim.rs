@@ -118,3 +118,25 @@ fn module_map_x_waits_out_a_store_in_flight() {
     azos_sched::shim_forget_space(pt);
     azos_sched::set_current_user_pt(0);
 }
+
+/// **An unmap shoots down a page the reclaimer has lifted and not shot down yet.** The sweep finds no leaf there, and the address goes to
+/// a mapping whose stores would reach the old frame.
+/// Mutant `unmap-lifted-unshot`.
+#[test]
+fn unmap_shoots_lifted_page() {
+    let _g = serial();
+    let (pt, va) = resident_page();
+    let roots = [Some(azos_sched::shim_space(pt))];
+    let mut ages = Ages::new();
+    let mut reclaim = DomainReclaim::new(&roots, 0, 0, &mut ages);
+    let victim = Victim::Anon { space: pt, va };
+    let shots = super::harness::shots_within(
+        move || assert_eq!(sys_munmap(va as u64, PAGE_SIZE as u64), 0),
+        || assert!(reclaim.unmap(victim), "the page is taken out"),
+    );
+    assert_ne!(shots, 0, "the address went back with a translation of it alive");
+    reclaim.keep(victim);
+    assert!(azos_mm::vmm::translate(pt, va).is_none(), "the page came back to an address given away");
+    azos_sched::shim_forget_space(pt);
+    azos_sched::set_current_user_pt(0);
+}

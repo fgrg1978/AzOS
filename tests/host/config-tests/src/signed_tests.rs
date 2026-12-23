@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Shares `crate::tests::TEST_LOCK`. Every test touches `azos_config`'s one `static mut` entry table.
+//! Shares `crate::tests::TEST_LOCK`. Every test touches `azos_config`'s one entry table.
 
 use std::sync::atomic::Ordering;
 
@@ -51,7 +51,7 @@ fn fail_closed_disarms_every_dangerous_key() {
         "no OTA listener may spawn from an unverified file"
     );
     assert_eq!(
-        cfg_get(b"autorun"),
+        cfg_get(b"autorun").as_deref(),
         None,
         "autorun must be refused — the drivetrain goes to nobody, not to HIJACK.ELF"
     );
@@ -160,7 +160,7 @@ fn verified_but_ambiguous_fails_closed() {
         CFG_ESTOP_GPIO_PIN.load(Ordering::Relaxed),
         ESTOP_GPIO_PIN_FAIL_CLOSED
     );
-    assert_eq!(cfg_get(b"autorun"), None, "no line of an ambiguous file runs");
+    assert_eq!(cfg_get(b"autorun").as_deref(), None, "no line of an ambiguous file runs");
 }
 
 // `config_authority_decision` is the whole policy. The kernel only gathers its two inputs.
@@ -170,8 +170,8 @@ mod authority {
         ConfigSigCheck as C, DeviceFloor as F,
     };
 
-    const NOT_VALID: [C; 8] =
-        [C::NoIni, C::NoSig, C::NoDeviceId, C::V1, C::BadFormat, C::WrongDevice, C::BadSignature, C::TooLarge];
+    const NOT_VALID: [C; 9] =
+        [C::NoIni, C::NoSig, C::NoDeviceId, C::V1, C::BadFormat, C::WrongDevice, C::BadSignature, C::TooLarge, C::Unreadable];
 
     /// No id to bind a signature to, and no record that a signed file was ever accepted.
     #[test]
@@ -221,10 +221,19 @@ mod authority {
         assert_eq!(L::BadSignature.code(), 7);
     }
 
+    /// A disk error is not an absent file: on an unprovisioned device too, where only `NoIni` lets the boot write defaults.
+    #[test]
+    fn unreadable_file_own_loss() {
+        assert_eq!(config_authority_decision(F::Provisioned(1), C::Unreadable), D::LatchEstop(L::Unreadable));
+        assert_eq!(config_authority_decision(F::Provisioned(0), C::Unreadable), D::Defaults(L::Unreadable));
+        assert_eq!(config_authority_decision(F::Unprovisioned, C::Unreadable), D::Defaults(L::Unreadable));
+        assert_eq!(L::Unreadable.code(), 11);
+    }
+
     #[test]
     fn every_loss_has_its_own_nonzero_code() {
         let all = [L::NoIni, L::NoSig, L::Unprovisioned, L::V1, L::BadFormat, L::WrongDevice,
-                   L::BadSignature, L::Replay, L::Ambiguous, L::TooLarge];
+                   L::BadSignature, L::Replay, L::Ambiguous, L::TooLarge, L::Unreadable];
         let mut codes: Vec<u32> = all.iter().map(|l| l.code()).collect();
         codes.sort();
         codes.dedup();

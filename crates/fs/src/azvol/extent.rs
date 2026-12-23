@@ -24,6 +24,7 @@ pub fn containing(exts: &[Extent], fb: u64) -> Option<usize> {
 /// Known flags, inside the data area, ordered, non-overlapping, generation at most `max_gen`.
 pub fn validate(exts: &[Extent], geo: &Geometry, max_gen: u64) -> Result<(), Error> {
     let mut prev_end = 0u64;
+    let mut remaining = geo.block_count - geo.data_start;
     for e in exts {
         if e.nblocks == 0 {
             return Err(Error::Corrupt("empty extent"));
@@ -42,6 +43,7 @@ pub fn validate(exts: &[Extent], geo: &Geometry, max_gen: u64) -> Result<(), Err
         if e.gen > max_gen {
             return Err(Error::Corrupt("extent from the future"));
         }
+        remaining = remaining.checked_sub(e.nblocks as u64).ok_or(Error::Corrupt("extent blocks exceed volume"))?;
         prev_end = file_end;
     }
     Ok(())

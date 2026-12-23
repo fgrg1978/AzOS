@@ -72,13 +72,11 @@ impl Medium {
 impl FileOps for Medium {
     fn open_at(&self, _: &[u8], _: &[u8], _: azos_abi::fs::OpenFlags) -> i64 { -1 }
     fn close(&self, _: i32) -> i64 { -1 }
-    fn read(&self, _: i32, _: &mut [u8]) -> i64 { -1 }
-    fn write(&self, _: i32, _: &[u8]) -> i64 { -1 }
-    fn lseek(&self, _: i32, _: i64, _: i32) -> i64 { -1 }
+    fn read(&self, _: i32, _: azos_abi::fs::Place, _: &mut [u8]) -> i64 { -1 }
+    fn write(&self, _: i32, _: azos_abi::fs::Place, _: &[u8]) -> i64 { -1 }
     fn dup(&self, _: i32) -> i64 { -1 }
     fn mkdir(&self, _: &[u8], _: &[u8]) -> i64 { -1 }
     fn unlink(&self, _: &[u8], _: &[u8]) -> i64 { -1 }
-    fn readdir(&self, _: &[u8], _: u32) -> Option<([u8; azos_abi::syscall_nr::READDIR_NAME_BYTES], u32, bool)> { None }
     fn release_all(&self, _: u32) -> usize { 0 }
     fn read_whole(&self, _: &[u8], dst: &mut [u8]) -> usize {
         self.plain_reads.fetch_add(1, Ordering::SeqCst);
@@ -173,6 +171,28 @@ fn a_write_during_a_hit_is_hashed() {
     assert_eq!(v.digest, sha(&new), "the digest of what is in the buffer");
 }
 
+/// A cached file changes between lookup and reading its first header. The refusal must name the new bytes.
+#[test]
+fn streamed_refusal_identifies_read_bytes() {
+    let old = image(1, 200);
+    let new = image(2, old.len());
+    let _g = start(&old);
+    let old_stamp = M.content_stamp(PATH).unwrap();
+    image_cache::remember(&old_stamp, &sha(&old));
+    let mut header = [0; 32];
+    let mut chunk = [0; 16];
+    let mut off = 0;
+    let v = image_cache::read_verified_stream(&M, PATH, Some(old_stamp), new.len(), &mut header, &mut chunk, |dst| {
+        if off == 0 { M.rewrite(&new); }
+        dst.copy_from_slice(&new[off..off + dst.len()]);
+        off += dst.len();
+        dst.len()
+    }).unwrap();
+    assert_eq!(&header[..], &new[..header.len()]);
+    assert!(!v.hit && v.stamp.is_none());
+    assert_eq!(v.digest, sha(&new));
+}
+
 /// **A write that lands while a miss reads: the digest of what was read is
 /// answered, and nothing is remembered under either stamp.**
 #[test]
@@ -222,20 +242,51 @@ fn a_file_that_does_not_fit_is_refused() {
 fn the_table_replaces_the_least_recently_used() {
     let _g = start(&image(10, 100));
     let st = |id: u64| ContentStamp { fs: 1, epoch: 1_000_000, id, size: 100 };
-    for id in 0..image_cache::DIGEST_SLOTS as u64 {
+    let slots = azos_limits::EXEC_DIGEST_SLOTS;
+    for id in 0..slots as u64 {
         image_cache::remember(&st(id), &[id as u8; 32]);
     }
     // Touch 0, so 1 is now the oldest.
     assert_eq!(image_cache::digest_for(&st(0)), Some([0u8; 32]));
-    image_cache::remember(&st(99), &[99u8; 32]);
-    assert_eq!(image_cache::live_entries(), image_cache::DIGEST_SLOTS);
+    let new = st(slots as u64);
+    image_cache::remember(&new, &[99u8; 32]);
+    assert_eq!(image_cache::live_entries(), slots);
     assert_eq!(image_cache::digest_for(&st(1)), None, "the LRU entry went");
     assert_eq!(image_cache::digest_for(&st(0)), Some([0u8; 32]));
-    assert_eq!(image_cache::digest_for(&st(99)), Some([99u8; 32]));
+    assert_eq!(image_cache::digest_for(&new), Some([99u8; 32]));
     // A lookup at a later epoch drops every entry of that backend.
     let later = ContentStamp { epoch: 1_000_001, ..st(0) };
     assert_eq!(image_cache::digest_for(&later), None);
     assert_eq!(image_cache::live_entries(), 0);
+}
+
+#[test]
+fn exec_limits_fifth_digest() {
+    let _g = start(&[]);
+    let stamp = |id| ContentStamp { fs: 1, epoch: 1, id, size: 100 };
+    for id in 0..5 {
+        image_cache::remember(&stamp(id), &[id as u8; 32]);
+    }
+    let first = (azos_limits::EXEC_DIGEST_SLOTS >= 5).then_some([0; 32]);
+    assert_eq!(image_cache::digest_for(&stamp(0)), first);
+    assert_eq!(image_cache::digest_for(&stamp(4)), Some([4; 32]));
+}
+
+#[test]
+fn exec_limits_image_sizes() {
+    assert_eq!(core::mem::size_of::<ExecBounce>(), azos_limits::EXEC_BOUNCE_KB * 1024);
+    assert_eq!(STREAM_MAX_BYTES, azos_limits::EXEC_STREAM_MAX_MB * 1024 * 1024);
+}
+
+#[test]
+fn exec_limits_config_ranges() {
+    let suite = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let status = std::process::Command::new("python3")
+        .arg(suite.join("exec_limits.py"))
+        .current_dir(suite.join("../../.."))
+        .status()
+        .expect("run Kconfig range checks");
+    assert!(status.success());
 }
 
 /// Restores Kconfig `EXEC_REMOVABLE_REHASH` when a test that flips it ends.

@@ -3,7 +3,7 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 """No user ELF maps read-only data executable.
 
-Three checks per image, at the page size the kernel maps (`--page`, the
+Four checks per image, at the page size the kernel maps (`--page`, the
 aarch64 granule of a 16/64 KiB build; 4096 by default):
 
   * no page is touched by two PT_LOAD segments mapped differently. The
@@ -21,6 +21,11 @@ aarch64 granule of a 16/64 KiB build; 4096 by default):
     puts `.rodata` in it (GNU ld without PHDRS). The loader never reads the
     section headers (a streamed exec has only the program headers), so this
     check lives here, on every built image.
+
+  * the PT_GNU_RELRO of a native image (one with the AZOS ABI note) ends on the
+    page: the kernel seals only whole pages of it (`elf_bounds::relro_range`),
+    so a range that stops short of the page leaves its tail writable. A
+    foreign image is not looked at: it seals its own RELRO.
 
 The lint names each image so a linker change that brings any of these back
 is named here instead of as an exec refused at boot (or not refused at all).
@@ -104,6 +109,45 @@ def exec_data_sections(data):
     return out
 
 
+PT_NOTE = 4
+PT_GNU_RELRO = 0x6474E552
+ABI_NOTE_NAME = b"AZOS\0"
+
+
+def is_native(data):
+    """The image carries the AZOS ABI note: a native image (a Linux program has none)."""
+    phoff, = struct.unpack_from("<Q", data, 32)
+    phentsize, phnum = struct.unpack_from("<HH", data, 54)
+    for i in range(phnum):
+        p_type, _fl, off, _va, _pa, filesz, _ms, _al = struct.unpack_from(
+            "<IIQQQQQQ", data, phoff + i * phentsize)
+        if p_type != PT_NOTE:
+            continue
+        at, end = off, off + filesz
+        while at + 12 <= end:
+            namesz, descsz, _ty = struct.unpack_from("<III", data, at)
+            name = data[at + 12:at + 12 + namesz]
+            if name == ABI_NOTE_NAME:
+                return True
+            at += 12 + ((namesz + 3) & ~3) + ((descsz + 3) & ~3)
+    return False
+
+
+def relro_gaps(data, page=PAGE):
+    """[end] of each PT_GNU_RELRO of a native image whose end is not on a page."""
+    if not is_native(data):
+        return []
+    phoff, = struct.unpack_from("<Q", data, 32)
+    phentsize, phnum = struct.unpack_from("<HH", data, 54)
+    out = []
+    for i in range(phnum):
+        p_type, _fl, _off, vaddr, _pa, _fs, memsz, _al = struct.unpack_from(
+            "<IIQQQQQQ", data, phoff + i * phentsize)
+        if p_type == PT_GNU_RELRO and memsz and (vaddr + memsz) % page:
+            out.append(vaddr + memsz)
+    return out
+
+
 def findings(data, page=PAGE, *, mixed_only=False):
     """Each check's findings as lines; None when not a 64-bit LE ELF."""
     mixed = mixed_pages(data, page)
@@ -114,6 +158,7 @@ def findings(data, page=PAGE, *, mixed_only=False):
         return out
     out += [f"executable segment at {va:#x} maps the ELF headers" for va in exec_headers(data)]
     out += [f"{nm} at {a:#x} lies in an executable segment" for nm, a in exec_data_sections(data)]
+    out += [f"RELRO ends at {e:#x}, short of the page: its tail stays writable" for e in relro_gaps(data, page)]
     return out
 
 
@@ -144,6 +189,21 @@ def crafted(text_end, ro_start, text_off=0x1000, sections=()):
     return bytes(hdr)
 
 
+def with_relro(end, native=True):
+    """`crafted` plus a PT_GNU_RELRO ending at `end` and, when `native`, a PT_NOTE with the AZOS ABI note."""
+    base = bytearray(crafted(0x10850, 0x11850))
+    note = struct.pack("<III", len(ABI_NOTE_NAME), 4, 2) + ABI_NOTE_NAME + b"\0\0\0" + b"\0" * 4
+    if not native:
+        note = struct.pack("<III", 4, 4, 2) + b"GNU\0" + b"\0" * 4
+    hdr = bytearray(64 + 4 * 56)
+    hdr[:64] = base[:64]
+    struct.pack_into("<HH", hdr, 54, 56, 4)
+    hdr[64:176] = base[64:176]
+    struct.pack_into("<IIQQQQQQ", hdr, 176, PT_GNU_RELRO, 4, 0, 0x20000, 0x20000, 0, end - 0x20000, 1)
+    struct.pack_into("<IIQQQQQQ", hdr, 232, PT_NOTE, 4, len(hdr), 0, 0, len(note), len(note), 4)
+    return bytes(hdr) + note
+
+
 def self_test():
     shared = mixed_pages(crafted(0x10850, 0x10850))
     split = mixed_pages(crafted(0x10850, 0x11850))
@@ -166,6 +226,12 @@ def self_test():
     if exec_data_sections(ro_in_text) != [(".rodata", 0x10800)] or exec_data_sections(ro_apart) != []:
         print(f"self-test: .rodata in the text segment read {exec_data_sections(ro_in_text)}, "
               f"apart read {exec_data_sections(ro_apart)}")
+        return 1
+    if relro_gaps(with_relro(0x21000)) != [] or relro_gaps(with_relro(0x20800)) != [0x20800]:
+        print(f"self-test: RELRO end read {relro_gaps(with_relro(0x21000))} and {relro_gaps(with_relro(0x20800))}")
+        return 1
+    if relro_gaps(with_relro(0x20800, native=False)) != [] or relro_gaps(with_relro(0x20800), 0x800) != []:
+        print("self-test: a foreign image, or a RELRO on a 2 KiB page, was reported")
         return 1
     return 0
 

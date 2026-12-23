@@ -6,4 +6,3 @@
 # appear; when one shrinks or goes, lower it in the same commit with
 # `python3 tools/lint/duplication_lint.py --update`.
 # tokens	file	file
-1945	crates/drivers/dtb/src/lib.rs	crates/drivers/dtb/src/lib.rs

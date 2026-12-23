@@ -79,13 +79,6 @@ fn a_backend_that_is_ahead_is_never_lowered_by_a_stale_cache() {
     assert_eq!(floor::lift(0), 12);
 }
 
-#[test]
-fn the_nv_password_follows_the_index_and_is_never_empty() {
-    assert_eq!(floor::nv_auth(0x0150_0001), floor::nv_auth(0x0150_0001));
-    assert_ne!(floor::nv_auth(0x0150_0001), floor::nv_auth(0x0150_0002));
-    assert_ne!(floor::nv_auth(0x0150_0001), [0u8; 32]);
-}
-
 static KEY_HELD: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 
 fn key_raise(i: usize, to: u32) -> Option<u32> {

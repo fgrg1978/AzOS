@@ -17,7 +17,7 @@ mod namesd {
     #[derive(Default)]
     struct World {
         view: Vec<u8>,
-        handles: Vec<(u32, u32)>,
+        handles: Vec<(u32, azos_abi::cap::HandleWord)>,
         console: Vec<u8>,
         view_reads: u32,
         now: u64,
@@ -54,7 +54,7 @@ mod namesd {
             });
             found
         }
-        fn handle(&mut self, index: u32) -> Option<u32> {
+        fn handle(&mut self, index: u32) -> Option<azos_abi::cap::HandleWord> {
             self.0.borrow().handles.iter().find(|(i, _)| *i == index).map(|(_, h)| *h)
         }
         fn log(&mut self, line: &[u8]) {
@@ -196,7 +196,7 @@ mod namesd {
         let l = lp(7, &w);
         let _ = NamesClient::new(&l).lookup(name("term")).unwrap();
         let rights = CapPerms::from_bits_truncate(l.last.borrow().caps[0].rights as u8);
-        assert_ne!(l.last.borrow().caps[0].rights, 0, "0 on the wire is the sender's own rights");
+        assert_ne!(l.last.borrow().caps[0].rights, 0, "the kernel refuses 0 rights");
         assert_eq!(rights, CapPerms::WRITE);
         assert!(!rights.contains(CapPerms::DUP), "the borrower must not be able to gift it");
         assert!(!rights.contains(CapPerms::READ), "a borrower is not the server");
@@ -245,16 +245,16 @@ mod namesd {
     struct Kernel {
         svc: RefCell<Service<Fake>>,
         world: Fake,
-        leases: RefCell<Vec<(u32, u64)>>,
-        closed: RefCell<Vec<u32>>,
-        next: std::cell::Cell<u32>,
+        leases: RefCell<Vec<(azos_abi::cap::HandleWord, u64)>>,
+        closed: RefCell<Vec<azos_abi::cap::HandleWord>>,
+        next: std::cell::Cell<azos_abi::cap::HandleWord>,
         ttl_ns: u64,
     }
 
-    const NAMES_H: u32 = 0x77;
+    const NAMES_H: azos_abi::cap::HandleWord = 0x77;
 
     impl azos_names::Call for &Kernel {
-        fn call(&self, handle: u32, msg: &mut MsgDesc) -> isize {
+        fn call(&self, handle: azos_abi::cap::HandleWord, msg: &mut MsgDesc) -> isize {
             let now = self.world.0.borrow().now;
             if handle == NAMES_H {
                 let mut svc = self.svc.borrow_mut();
@@ -268,7 +268,7 @@ mod namesd {
                     self.next.set(h + 1);
                     let dl = rep.caps[0].expiry_ns;
                     self.leases.borrow_mut().push((h, dl));
-                    rep.caps[0].handle = h;
+                    rep.caps[0].handle = h as u64;
                 }
                 *msg = rep;
                 return 0;
@@ -282,7 +282,7 @@ mod namesd {
                 _ => -1,
             }
         }
-        fn close(&self, handle: u32) {
+        fn close(&self, handle: azos_abi::cap::HandleWord) {
             self.closed.borrow_mut().push(handle);
         }
     }

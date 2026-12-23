@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Name lookup sits here. The slot record is `azos_sched::seed_row`, under the capability layer and the effect gate.
 
-pub use azos_sched::seed_row::{hand_over, record_row, row_of};
+pub use azos_sched::seed_row::{record_row, row_of};
 
 /// [`record_row`] by the row's name, for the autorun loader.
 pub fn record_row_named(tid: u32, key: &[u8]) {

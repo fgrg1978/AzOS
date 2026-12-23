@@ -2,10 +2,13 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 #[path = "../../../../userspace/services/inputd/src/focus.rs"]
 pub mod focus;
+#[path = "../../../../userspace/services/inputd/src/stream.rs"]
+pub mod stream;
 
 #[cfg(test)]
 mod inputd {
     use crate::focus::*;
+    use crate::stream::Stream;
     use azos_abi::cap::CapPerms;
     use azos_devif::input::*;
     use azos_devif::{outcome, InputClient, InputIdl};
@@ -28,6 +31,8 @@ mod inputd {
     #[derive(Default)]
     struct World {
         stream: VecDeque<u64>,
+        /// A real ring in memory, read through the server's own `Stream`; the queue above is unused while set.
+        wire: Option<Stream>,
         stream_drops: u32,
         now: u64,
         rings: Vec<FakeRing>,
@@ -36,26 +41,32 @@ mod inputd {
         ring_limit: usize,
         no_ring: bool,
         no_warrant: bool,
-        warrants: Vec<(u32, u32)>,
-        revoked: Vec<u32>,
+        warrants: Vec<(u32, azos_abi::cap::HandleWord)>,
+        revoked: Vec<azos_abi::cap::HandleWord>,
         sak: Vec<u64>,
         console: Vec<u8>,
         focus: Vec<u32>,
     }
 
-    const RING_HANDLE0: u32 = 100;
-    const WARRANT_HANDLE0: u32 = 500;
-    const PAGE_HANDLE: u32 = 900;
+    const RING_HANDLE0: azos_abi::cap::HandleWord = 100;
+    const WARRANT_HANDLE0: azos_abi::cap::HandleWord = 500;
+    const PAGE_HANDLE: azos_abi::cap::HandleWord = 900;
 
     #[derive(Clone, Default)]
     struct Fake(Rc<RefCell<World>>);
 
     impl Host for Fake {
         fn pop(&mut self) -> Option<u64> {
-            self.0.borrow_mut().stream.pop_front()
+            let mut guard = self.0.borrow_mut();
+            let w = &mut *guard;
+            match w.wire.as_mut() {
+                Some(s) => s.pop(),
+                None => w.stream.pop_front(),
+            }
         }
         fn stream_drops(&mut self) -> u32 {
-            self.0.borrow().stream_drops
+            let w = self.0.borrow();
+            w.wire.as_ref().map_or(w.stream_drops, |s| s.drops())
         }
         fn now_ns(&mut self) -> u64 {
             self.0.borrow().now
@@ -67,7 +78,7 @@ mod inputd {
                 return None;
             }
             let cap = w.ring_cap;
-            let n = w.rings.len() as u32;
+            let n = w.rings.len();
             w.rings.push(FakeRing { cap, ..FakeRing::default() });
             Some(Ring { handle: RING_HANDLE0 + n, base: ((RING_HANDLE0 + n) as usize) << 12 })
         }
@@ -88,19 +99,19 @@ mod inputd {
         fn revoke_ring(&mut self, ring: &Ring) {
             self.0.borrow_mut().rings[(ring.handle - RING_HANDLE0) as usize].revoked = true;
         }
-        fn derive_warrant(&mut self, generation: u32) -> Option<u32> {
+        fn derive_warrant(&mut self, generation: u32) -> Option<azos_abi::cap::HandleWord> {
             let mut w = self.0.borrow_mut();
             if w.no_warrant {
                 return None;
             }
-            let h = WARRANT_HANDLE0 + w.warrants.len() as u32;
+            let h = WARRANT_HANDLE0 + w.warrants.len();
             w.warrants.push((generation, h));
             Some(h)
         }
-        fn revoke(&mut self, warrant: u32) {
+        fn revoke(&mut self, warrant: azos_abi::cap::HandleWord) {
             self.0.borrow_mut().revoked.push(warrant);
         }
-        fn trusted_page(&mut self) -> Option<u32> {
+        fn trusted_page(&mut self) -> Option<azos_abi::cap::HandleWord> {
             Some(PAGE_HANDLE)
         }
         fn note_sak(&mut self, now_ns: u64) {
@@ -195,10 +206,10 @@ mod inputd {
         let rep = *l.last.borrow();
         assert_eq!(rep.n_caps, 2);
         let (warrant, ring) = (rep.caps[0], rep.caps[1]);
-        assert_eq!((warrant.handle, warrant.mode), (WARRANT_HANDLE0, CAP_MODE_DUP));
+        assert_eq!((warrant.handle, warrant.mode), (WARRANT_HANDLE0 as u64, CAP_MODE_DUP));
         assert_eq!(warrant.rights, CapPerms::WRITE.bits() as u16, "the call right and nothing else");
         assert_eq!(WARRANT_RIGHTS, CapPerms::WRITE);
-        assert_eq!((ring.handle, ring.mode), (RING_HANDLE0, CAP_MODE_DUP));
+        assert_eq!((ring.handle, ring.mode), (RING_HANDLE0 as u64, CAP_MODE_DUP));
         assert_eq!(ring.rights, RING_RIGHTS.bits() as u16);
         assert_eq!(w.0.borrow().warrants, [(1, WARRANT_HANDLE0)]);
         assert_eq!(generation_of(warrant_badge(1)), Some(1));
@@ -565,7 +576,7 @@ mod inputd {
         let r = InputClient::new(&l).trusted().unwrap();
         assert!(r.is_ok() && r.value.page.get().is_some());
         let rep = *l.last.borrow();
-        assert_eq!((rep.caps[0].handle, rep.caps[0].mode), (PAGE_HANDLE, CAP_MODE_DUP));
+        assert_eq!((rep.caps[0].handle, rep.caps[0].mode), (PAGE_HANDLE as u64, CAP_MODE_DUP));
         assert_eq!(rep.caps[0].rights, PAGE_RIGHTS.bits() as u16);
     }
 
@@ -779,5 +790,92 @@ mod inputd {
         assert_ne!(a, b);
         assert_eq!(l.svc.borrow().holder(), b);
         assert!(w.0.borrow().rings[0].closed);
+    }
+
+    /// A zeroed, initialized focus page held for the rest of the process, read as the server reads it.
+    fn live_stream() -> Stream {
+        #[repr(align(64))]
+        struct Page([u8; FOCUS_BYTES]);
+        let page = Box::leak(Box::new(Page([0; FOCUS_BYTES])));
+        let s = Stream::new(page.0.as_mut_ptr() as usize);
+        s.ring.init();
+        s
+    }
+
+    fn store(base: usize, off: usize, v: u32) {
+        azos_rings::region::atomic_at::<std::sync::atomic::AtomicU32>(base, off).store(v, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn load(base: usize, off: usize) -> u32 {
+        azos_rings::region::atomic_at::<std::sync::atomic::AtomicU32>(base, off).load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// A head or a tail written by anyone but the drivers can say anything. The
+    /// server never reads past one capacity of it, and counts the skip as a drop.
+    /// **Canary.** Take `len()` on trust in `Stream::pop`: red.
+    #[test]
+    fn hostile_head_tail_are_clamped() {
+        use azos_rings::region::{RING_HEAD, RING_TAIL};
+        let mut s = live_stream();
+        let base = s.ring.base;
+        for i in 0..STREAM_CAP {
+            assert!(s.ring.try_push(pack(EV_KEY, KEY_A, i)) != azos_rings::region::RingStep::Blocked);
+        }
+        for i in 0..STREAM_CAP {
+            assert_eq!(s.pop(), Some(pack(EV_KEY, KEY_A, i)), "a full ring is legitimate: slot {i}");
+        }
+        assert_eq!((s.pop(), s.drops()), (None, 0), "drained, nothing skipped");
+
+        // The head far ahead of the tail.
+        let tail = load(base, RING_TAIL);
+        store(base, RING_HEAD, tail.wrapping_add(STREAM_CAP + 1));
+        assert_eq!(s.pop(), None, "one more than a ring holds is not a fill");
+        assert_eq!(s.ring.len(), 0, "the tail went to the head");
+        assert_eq!(s.drops(), 1, "and the skip is a drop");
+
+        // The tail ahead of the head: the wrapping fill is huge.
+        store(base, RING_TAIL, load(base, RING_HEAD).wrapping_add(5));
+        assert_eq!(s.pop(), None);
+        assert_eq!(s.ring.len(), 0);
+        assert_eq!(s.drops(), 2);
+
+        // The ring works after both.
+        assert!(s.ring.try_push(pack(EV_KEY, KEY_A, 9)) != azos_rings::region::RingStep::Blocked);
+        assert_eq!(s.pop(), Some(pack(EV_KEY, KEY_A, 9)));
+        assert_eq!(s.drops(), 2);
+    }
+
+    /// A page of Ctrl, Alt, Delete under a head no driver wrote is no chord:
+    /// nothing is counted, nobody loses the focus. The same words under an honest head are.
+    /// **Canary.** Take `len()` on trust in `Stream::pop`: red.
+    #[test]
+    fn a_forged_sak_is_ignored() {
+        use azos_rings::region::{RING_HEAD, RING_TAIL};
+        let chord = [CTRL, ALT, DEL, DEL_UP];
+        let fill = |s: &Stream| {
+            for i in 0..STREAM_CAP as usize {
+                let (t, c, v) = chord[i % chord.len()];
+                assert!(s.ring.try_push(pack(t, c, v)) != azos_rings::region::RingStep::Blocked);
+            }
+        };
+
+        let honest = live_stream();
+        fill(&honest);
+        let w = Fake::default();
+        w.0.borrow_mut().wire = Some(honest);
+        let l = lp(&w);
+        pump(&l);
+        assert!(!w.0.borrow().sak.is_empty(), "the chord under an honest head is counted");
+
+        let forged = live_stream();
+        fill(&forged);
+        let base = forged.ring.base;
+        store(base, RING_HEAD, load(base, RING_HEAD).wrapping_add(1000));
+        let w = Fake::default();
+        w.0.borrow_mut().wire = Some(forged);
+        let l = lp(&w);
+        pump(&l);
+        assert_eq!(w.0.borrow().sak.len(), 0, "a forged head makes no chord");
+        assert_eq!(load(base, RING_TAIL), load(base, RING_HEAD), "the forged span was skipped, not read");
     }
 }

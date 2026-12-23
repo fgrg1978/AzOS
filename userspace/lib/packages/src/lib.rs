@@ -89,6 +89,10 @@ pub use azos_idl::{Cap, IdlError, MsgDesc, Transport};
 use azos_idl::azos_interface;
 
 pub mod cli;
+/// The client links no `azos_pkg`: its topology build wants a key.
+#[path = "../../../../crates/core/pkg/src/staged.rs"]
+#[doc(hidden)]
+pub mod staged;
 #[cfg(feature = "service")]
 pub mod service;
 
@@ -130,12 +134,14 @@ pub trait Packages {
     fn install(&mut self, pkg: Cap<PkgMem>, len: u32) -> [u64; 4];
     /// Unstage the package whose id is `id` (four big-endian words),
     /// journalling it. Never retried by a transport. If the installer fails
-    /// the device keeps the packages it has.
+    /// the device keeps the packages it has. A staged file that cannot be read has no known id: its name is given instead
+    /// ([`staged_file_words`]), and it is deleted.
     #[once_only]
     #[on_failure(degrade)]
     fn remove(&mut self, id: [u64; 4]) -> [u64; 4];
     /// The id of the `index`-th staged package file, as four big-endian words;
-    /// all zero past the last. Read from the file's head and not verified: the
+    /// all zero past the last. A failed listing is a status, 0, the third word of
+    /// [`staged_file_words`] when one file cannot be read, and 0. Read from the file's head and not verified: the
     /// installer lists what is on the volume, the boot decides what applies.
     #[idempotent]
     fn installed(&mut self, index: u32) -> [u64; 4];
@@ -257,6 +263,11 @@ pub mod io {
     pub const INDEX_SLOT: u64 = 6;
     /// The supersede file (`azos_pkg::apply::SUPERSEDE`) cannot be read or written.
     pub const SUPERSEDE: u64 = 7;
+    /// `/fat/PKG` could not be listed to its end: what is staged is not known.
+    pub const LISTING: u64 = 8;
+    /// A staged package is there and cannot be read: a new one cannot be judged against it. The reply's third word names the file
+    /// ([`super::staged_file_word`]), and `remove` takes that name.
+    pub const STAGED: u64 = 9;
 }
 
 /// The standing of a report row, the detail of a [`step::ROW`] status: bits 0..3
@@ -324,6 +335,12 @@ pub struct StepName(pub u64);
 impl core::fmt::Display for StepName {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(step_name(self.0))?;
+        if step_of(self.0) == 16 {
+            let detail = ((self.0 & 0xff) as usize).wrapping_sub(1);
+            if let Some(reason) = ADMISSION_REASONS.get(detail) {
+                write!(f, " {reason}")?;
+            }
+        }
         if unrecorded(self.0) {
             f.write_str(" (decision not recorded)")?;
         }
@@ -338,12 +355,12 @@ pub const UPDATE_STEP_FIRST: usize = 48;
 /// The names of the update's refusal steps (`update::Refusal::code`), in order
 /// from [`UPDATE_STEP_FIRST`]. Here and not in `update`, because the client of
 /// this interface links none of the update's code and still prints them.
-pub const UPDATE_STEPS: [&str; 20] = [
+pub const UPDATE_STEPS: [&str; 21] = [
     "update truncated", "update format", "update signature", "update reserved field", "update part",
     "update shape", "update platform", "update trial pending", "update epoch floor", "update firmware floor",
     "update slot", "update length", "update kernel too large", "update volume", "update part hash",
     "update not staged", "update extra file", "update kernel signature", "update held by envelope",
-    "update expired",
+    "update expired", "update boot slot not reported",
 ];
 
 /// Why a delta was refused, by `DeltaError::code` minus one.
@@ -354,6 +371,20 @@ pub const DELTA_REASONS: [&str; 8] = [
 
 /// Why a package was not fetched, by `FetchErr::code` minus one.
 pub const FETCH_REASONS: [&str; 6] = ["no source rows", "source rows", "connect", "tls", "http status", "transfer"];
+
+/// Low-byte reasons of step 16, in `azos_topology::AdmissionError::code` order.
+const ADMISSION_REASONS: [&str; 38] = [
+    "budget-overflow", "unknown-class", "duplicate-task", "duplicate-class",
+    "invalid-priority-range", "unknown-cap-kind", "motor-write-conflict", "flight-without-drivetrain",
+    "deadline", "edge-deadline", "memory", "duplicate-pipeline",
+    "duplicate-device", "bad-device", "lease", "foreign-row-holds-hardware",
+    "linux-server-row-holds-effect", "bad-import", "too-many-imports", "unknown-import",
+    "unknown-receive", "lent-login-call", "bad-signer", "too-many-signers",
+    "bad-export", "too-many-exports", "unknown-export", "bad-peer",
+    "duplicate-peer", "bad-row", "duplicate-row", "neverallow",
+    "too-many-msi-slots", "wake-set-open", "too-many-classes", "too-many-tasks",
+    "too-many-caps", "too-many-components",
+];
 
 /// Why an index was refused, by `IndexWhy` minus one.
 pub const INDEX_REASONS: [&str; 19] = [
@@ -373,15 +404,16 @@ pub const UPGRADE_REASONS: [&str; 12] = [
     "the previous upgrade is not confirmed yet",
 ];
 
-/// The names of the steps of a status word, by step number: 1..26 are
+/// The names of the steps of a status word, by step number: 1..29 are
 /// `azos_pkg::Refusal::code`'s, 32.. the installer's [`step`]s. Empty where no
 /// step has the number.
 pub fn step_name(status: u64) -> &'static str {
-    const PACKAGE: [&str; 27] = [
+    const PACKAGE: [&str; 30] = [
         "ok", "container", "algorithm", "signer", "signature", "metadata", "images", "hardware", "abi",
         "interface level", "foreign section", "rows", "rows and images", "warrants", "real time", "frames",
         "admission", "imports", "epoch floor", "boot admission", "unconfirmed trial", "volume", "repository index",
-        "upgrade", "floor quota", "receives", "auditor",
+        "upgrade", "floor quota", "receives", "auditor", "required", "deferred filler",
+        "profile",
     ];
     let detail = ((status & 0xFF_FFFF) as usize).wrapping_sub(1);
     match step_of(status) {
@@ -391,6 +423,7 @@ pub fn step_name(status: u64) -> &'static str {
         32 => "no signed topology",
         33 => "already staged",
         34 => "no room",
+        35 if status & 0xFF_FFFF == io::NO_STAGE_DIR => "no package volume mounted at /pkg",
         35 => "volume",
         36 => "not staged",
         37 => "no boot record",
@@ -442,6 +475,35 @@ pub fn words_name(w: &[u64; 4]) -> ([u8; 32], usize) {
     }
     let n = b.iter().position(|&c| c == 0).unwrap_or(32);
     (b, n)
+}
+
+/// Detail of [`step::NOT_STAGED`]: the file named reads, so its package is removed by its id.
+pub const READS: u64 = 1;
+
+/// Set in the word that carries a staged file's name.
+const STAGED_FILE: u64 = 1 << 32;
+
+/// The name `XXXXXXXX.PKG` of a staged file as one word, never 0.
+pub fn staged_file_word(name: &[u8]) -> Option<u64> {
+    let digits = name.strip_suffix(b".PKG").filter(|d| d.len() == 8)?;
+    digits.iter().try_fold(0u64, |v, &c| match c {
+        b'0'..=b'9' => Some(v << 4 | (c - b'0') as u64),
+        b'A'..=b'F' => Some(v << 4 | (c - b'A' + 10) as u64),
+        _ => None,
+    }).map(|v| v | STAGED_FILE)
+}
+
+/// The words `remove` takes for a staged file's name. No id has them: its second half is not zero.
+pub fn staged_file_words(name: &[u8]) -> Option<[u64; 4]> {
+    Some([0, 0, staged_file_word(name)?, 0])
+}
+
+/// The file [`staged_file_words`] names, `None` for an id.
+pub fn words_staged_file(w: &[u64; 4]) -> Option<[u8; 12]> {
+    if w[0] != 0 || w[1] != 0 || w[3] != 0 || w[2] >> 32 != 1 {
+        return None;
+    }
+    Some(staged::stage_filename(&(w[2] as u32).to_be_bytes()))
 }
 
 /// A package id as the four big-endian words `remove` and `installed` carry.

@@ -5,22 +5,57 @@
 /// Convert a `rdtime` tick count to nanoseconds at `hz`. The kernel's own conversion, not a copy: `SYS_SLEEP_UNTIL` turns a `vdso_now_ns` deadline back with `azos_abi::time::ns_to_ticks_ceil`, and both directions live in that module so they cannot drift. `hz == 0` returns 0 (the vDSO timebase is still unpublished). Divides first and saturates past `u64::MAX` nanoseconds (~584 years) instead of wrapping. `t * 1_000_000_000 / hz` overflows `u64` after about 30 minutes at 10 MHz.
 pub use azos_abi::time::ticks_to_ns;
 
-pub use azos_abi::time::{clock_now_with, ClockError, ClockId, ClockOffsets, ClockWords};
+pub use azos_abi::time::{clock_now_with, ClockError, ClockId, ClockOffsets, ClockRateWords, ClockWords};
 
 /// The vDSO page's magic (same value as `VDSO_MAGIC` in `crates/core/mm/src/vdso.rs`).
 pub const VDSO_MAGIC: u32 = 0x5644_534F;
 
-/// The clock offsets a vDSO page publishes: its `words` if `magic` is [`VDSO_MAGIC`], else [`ClockOffsets::ZERO`] (no page is mapped, every clock reads as the monotonic one). The one reader both ring-3 layers go through (`azos_libsys::vdso_clock_offsets`, `azos_stdrt::time`): each only loads the two page fields, so the check and the seqlock cannot drift apart.
-pub fn page_clock_offsets(magic: u32, words: &ClockWords) -> ClockOffsets {
+/// The clock offsets a vDSO page publishes: its `words` and `rate` if `magic` is [`VDSO_MAGIC`], else [`ClockOffsets::ZERO`] (no page is mapped, every clock reads as the monotonic one). The one reader both ring-3 layers go through (`azos_libsys::vdso_clock_offsets`, `azos_stdrt::time`): each only loads the page fields, so the check and the seqlock cannot drift apart.
+pub fn page_clock_offsets(magic: u32, words: &ClockWords, rate: &ClockRateWords) -> ClockOffsets {
     if magic == VDSO_MAGIC {
-        words.read()
+        rate.read(words)
     } else {
         ClockOffsets::ZERO
     }
 }
 
-/// vDSO `flags` bit 0: `rdtime` reads the counter from ring 3 without a trap into the kernel on this machine (`VDSO_FLAG_RDTIME_NATIVE` in `crates/core/mm/src/vdso.rs`).
-pub const VDSO_FLAG_RDTIME_NATIVE: u32 = 1;
+/// Is the page's layout of the major this reader was built against? Its words are read at fixed offsets, so a page of another major, or a zero page, is not read as one.
+#[inline(always)]
+pub fn layout_served(layout_word: u32) -> bool {
+    azos_abi::version::Version::from_word(layout_word)
+        .serves(azos_abi::version::Version::new(azos_abi::vdso::VDSO_LAYOUT.major, 0))
+        .is_ok()
+}
+
+/// `page` on a page [`layout_served`] accepts, else `fallback`: the one gate of every reader of a fixed word of the page.
+#[inline(always)]
+pub fn on_page<T>(layout_word: u32, page: impl FnOnce() -> T, fallback: impl FnOnce() -> T) -> T {
+    if layout_served(layout_word) {
+        page()
+    } else {
+        fallback()
+    }
+}
+
+/// Now on clock `id`: [`clock_now_with`] on a page [`layout_served`] accepts; else the monotonic clock through `call_mono` and every other clock [`ClockError::Unsupported`] (no call returns the offsets).
+pub fn clock_now_checked(
+    id: ClockId,
+    layout_word: u32,
+    page_mono: impl FnOnce() -> u64,
+    call_mono: impl FnOnce() -> u64,
+    offsets: impl FnOnce() -> ClockOffsets,
+) -> Result<u64, ClockError> {
+    if layout_served(layout_word) {
+        return clock_now_with(id, page_mono, offsets);
+    }
+    if id == ClockId::MONO {
+        Ok(call_mono())
+    } else {
+        Err(ClockError::Unsupported)
+    }
+}
+
+pub use azos_abi::vdso::VDSO_FLAG_RDTIME_NATIVE;
 
 /// Does a vDSO page reading `magic` and `flags` say `rdtime` is native? A page with the wrong magic is not a page, and its flags mean nothing.
 #[inline]
@@ -77,13 +112,13 @@ pub enum Stream {
     Unlent,
     /// The console, as the stream the console handle's `WRITE` op takes (`STDOUT` or `STDERR`). The console has no read.
     Console(u64),
-    /// A handle in this process's table (a `Cap<File>`) or a pipe token.
-    Handle(u32),
+    /// A handle in this process's table (a `Cap<File>`, or the region of a pipe).
+    Handle(azos_abi::cap::HandleWord),
 }
 
 /// What `role` leads to, given the roles of the process's startup block, or `None` without one. `Out` and `Log` are the console when the console was lent (always, without a block) and no handle took the role. `In` is never the console. Two roles naming one handle (`2>&1`) lead to the same one.
 pub fn stream_of(
-    roles: Option<&[azos_abi::ushell::RoleEntry; azos_abi::ushell::STARTUP_ROLES]>,
+    roles: Option<&[azos_abi::ushell::RoleEntry]>,
     role: azos_abi::ushell::Role,
 ) -> Stream {
     use azos_abi::ushell::{role_entry, Role};
@@ -96,7 +131,7 @@ pub fn stream_of(
         return console_stream.map_or(Stream::Unlent, Stream::Console);
     };
     match role_entry(roles, role) {
-        Some(e) if e.handle != 0 => Stream::Handle(e.handle),
+        Some(e) if e.handle != 0 => Stream::Handle(e.handle as azos_abi::cap::HandleWord),
         Some(_) => Stream::Unlent,
         None => match console_stream {
             Some(s) if role_entry(roles, Role::Console).is_some() => Stream::Console(s),
@@ -105,22 +140,19 @@ pub fn stream_of(
     }
 }
 
-/// The `i`-th of the NUL-terminated strings in `blob`.
-pub fn cstr_at(blob: &[u8], i: usize) -> Option<&[u8]> {
-    blob.split(|&b| b == 0).take(azos_abi::ushell::count_cstrs(blob)?).nth(i)
-}
-
-/// The value of `key` in a blob of `KEY=VALUE` strings.
-pub fn env_lookup<'a>(blob: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
-    let n = azos_abi::ushell::count_cstrs(blob)?;
-    blob.split(|&b| b == 0).take(n).find_map(|kv| {
-        kv.strip_prefix(key).and_then(|rest| rest.strip_prefix(b"="))
-    })
-}
+pub use azos_rt_core::startup::{cstr_at, startup_at};
 
 pub use azos_abi::syscall_nr::{port_event_decode, PortEventInfo};
 
 /// Does a kernel of ABI `kernel` serve this program (`abi_matches`'s rule): its major, and a minor at least the program's?
 pub fn kernel_serves(kernel: azos_abi::version::Version) -> bool {
     kernel.serves(azos_abi::ABI).is_ok()
+}
+
+/// Is the vDSO's page word one a program built for page `floor` runs on: a layout that has the word (1.2, same major)
+/// and a power of two from `floor` to 64 KiB?
+pub fn page_word_valid(layout_word: u32, word: u32, floor: usize) -> bool {
+    let required = azos_abi::version::Version::new(azos_abi::vdso::VDSO_LAYOUT.major, azos_abi::vdso::VDSO_LAYOUT_MINOR_PAGE_SIZE);
+    azos_abi::version::Version::from_word(layout_word).serves(required).is_ok()
+        && azos_abi::vdso::page_word_ok(word, floor)
 }

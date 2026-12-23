@@ -165,10 +165,13 @@ fn arp_refuses_every_truncation_and_every_hostile_field() {
         ("opcode 0", arp_pkt(1, 0x0800, 6, 4, 0, PEER_MAC, PEER_IP, [0; 6], OUR_IP)),
         ("opcode 3 (RARP request)", arp_pkt(1, 0x0800, 6, 4, 3, PEER_MAC, PEER_IP, [0; 6], OUR_IP)),
         ("opcode 0xFFFF", arp_pkt(1, 0x0800, 6, 4, 0xFFFF, PEER_MAC, PEER_IP, [0; 6], OUR_IP)),
-        ("sender IP 0.0.0.0", arp_request(PEER_MAC, [0; 4])),
+        ("probe for another address", arp_pkt(1, 0x0800, 6, 4, 1, PEER_MAC, [0; 4], [0; 6], [10, 0, 0, 77])),
+        ("probe in a reply", arp_pkt(1, 0x0800, 6, 4, 2, PEER_MAC, [0; 4], [0; 6], OUR_IP)),
+        ("probe from a group MAC", arp_request([0x01, 0, 0x5E, 0, 0, 1], [0; 4])),
+        ("probe from no MAC", arp_request([0; 6], [0; 4])),
+        ("probe from OUR MAC", arp_request(OUR_MAC, [0; 4])),
         ("sender IP in 0.0.0.0/8", arp_request(PEER_MAC, [0, 1, 2, 3])),
         ("sender IP broadcast", arp_request(PEER_MAC, [255; 4])),
-        ("sender IP is OUR address", arp_request(PEER_MAC, OUR_IP)),
         ("sender IP loopback", arp_request(PEER_MAC, [127, 0, 0, 1])),
         ("sender IP multicast", arp_request(PEER_MAC, [224, 0, 0, 251])),
         ("sender IP reserved", arp_request(PEER_MAC, [240, 0, 0, 1])),
@@ -187,6 +190,13 @@ fn arp_refuses_every_truncation_and_every_hostile_field() {
         assert_eq!(arp::lookup(&PEER_IP), None, "{name}: taught a binding");
         assert_eq!(arp::lookup(&OUR_IP), None, "{name}: taught a binding for OUR address");
     }
+
+    // A claim on our address is answered to the whole link, and taught to nobody.
+    arp::cache_reset_for_test();
+    raw::reset();
+    arp_deliver(&arp_request(PEER_MAC, OUR_IP));
+    assert_eq!((raw::count(), &raw::all()[0][0..6]), (1, &[0xFF; 6][..]));
+    assert_eq!(arp::lookup(&OUR_IP), None);
 
     // Our own address unconfigured: no question can be about it.
     arp::cache_reset_for_test();
@@ -228,7 +238,8 @@ fn arp_random_input_never_panics_and_replies_only_to_a_valid_sender() {
                 assert!(p.len() >= 28, "iteration {it}: replied to a short packet");
                 let spa: [u8; 4] = p[14..18].try_into().unwrap();
                 let sha: [u8; 6] = p[8..14].try_into().unwrap();
-                assert!(arp_sender_ok(&spa, &sha), "iteration {it}: replied to {spa:?}/{sha:02x?}");
+                let probe = spa == [0; 4] && arp_sender_ok(&PEER_IP, &sha);
+                assert!(probe || arp_sender_ok(&spa, &sha), "iteration {it}: replied to {spa:?}/{sha:02x?}");
                 assert_eq!(&f[0..6], &sha, "iteration {it}: not unicast to the asker");
             }
         }
@@ -924,7 +935,7 @@ mod nd {
         g
     }
 
-    fn ll() -> [u8; 16] { ipv6::eui64_link_local(&MAC6) }
+    fn ll() -> [u8; 16] { ipv6::ipv6_link_local() }
 
     /// ICMPv6 checksum over the pseudo-header, into octets 2-3.
     fn sign(src: [u8; 16], dst: [u8; 16], msg: &mut [u8]) {
@@ -1182,10 +1193,7 @@ mod nd {
     }
 
     fn our_global() -> [u8; 16] {
-        let mut g = [0u8; 16];
-        g[..8].copy_from_slice(&PREFIX);
-        g[8..].copy_from_slice(&ll()[8..]);
-        g
+        ipv6::opaque_addr(&PREFIX, &MAC6, 0).expect("a seeded pool").0
     }
 
     /// Target of the DAD probe (`::` source, RFC 4862 §5.4.2), sent while the address is still tentative.
@@ -1275,11 +1283,55 @@ mod nd {
             let hop = if it % 7 == 0 { r.next() as u8 } else { 255 };
             deliver_ra(hop, PEER6, &m);
             if let Some(g) = formed() {
-                assert_eq!(&g[8..], &ll()[8..], "iteration {it}: interface id");
+                let p: [u8; 8] = g[..8].try_into().unwrap();
+                assert_eq!(Some((g, 0)), ipv6::opaque_addr(&p, &MAC6, 0), "iteration {it}: interface id");
                 assert!(g[0] != 0x00 && g[0] != 0xFF && !(g[0] == 0xFE && g[1] & 0xC0 == 0x80),
                         "iteration {it}: prefix {:02x?}", &g[..8]);
                 assert!(g[..8] != [0u8; 8], "iteration {it}");
             }
         }
     }
+}
+
+#[test]
+fn random_ipv4_headers_never_panic() {
+    let _g = arp_begin();
+    let sock = crate::udp::bind(9411);
+    assert!(sock >= 0);
+    let mut r = Rng::new(0x1F40_0970);
+    let mut delivered = 0;
+    for it in 0..6000 {
+        let words = r.below(11);
+        let opts = r.noise(words * 4);
+        let mut p = vec![0u8; 20];
+        p[0] = 0x40 | (5 + words) as u8;
+        p[8] = 64;
+        p[9] = 17;
+        p[12..16].copy_from_slice(&PEER_IP);
+        p[16..20].copy_from_slice(&OUR_IP);
+        p.extend_from_slice(&opts);
+        p.extend_from_slice(&45000u16.to_be_bytes());
+        p.extend_from_slice(&9411u16.to_be_bytes());
+        p.extend_from_slice(&12u16.to_be_bytes());
+        p.extend_from_slice(&[0, 0]);
+        p.extend_from_slice(b"data");
+        let total = p.len() as u16;
+        p[2..4].copy_from_slice(&total.to_be_bytes());
+        let ck = ocsum(&[&p[..20 + opts.len()]]);
+        p[10..12].copy_from_slice(&ck.to_be_bytes());
+        let p = match it % 3 {
+            0 => p,
+            1 => mutate(&mut r, &p),
+            _ => { let n = r.below(80); r.noise(n) }
+        };
+        ip::handle_wire(&p, &OUR_MAC, &OUR_IP, &OUR_MAC);
+        let mut buf = [0u8; 16];
+        if crate::udp::recv(sock as usize, &mut buf) >= 0 {
+            delivered += 1;
+            assert_eq!(p[0] & 0x0F, 5, "iteration {it}: a datagram with options reached the socket");
+        }
+        raw::reset();
+    }
+    assert!(delivered > 0, "no header without options was delivered: the generator proves nothing");
+    crate::udp::unbind(sock as usize);
 }

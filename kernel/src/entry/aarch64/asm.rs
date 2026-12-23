@@ -44,7 +44,10 @@ global_asm!(
     vec_irq_cur     = const entry::aarch64::VEC_IRQ_CURRENT_EL_SP0,
     vec_sync_lo     = const entry::aarch64::VEC_SYNC_LOWER_EL,
     vec_irq_lo      = const entry::aarch64::VEC_IRQ_LOWER_EL,
+    vec_serr_cur    = const entry::aarch64::VEC_SERROR_CURRENT_EL_SPX,
+    vec_serr_lo     = const entry::aarch64::VEC_SERROR_LOWER_EL,
     max_harts       = const MAX_HARTS,
+    baddr_mask      = const azos_arch::tlb::BADDR_MASK,
     irq_stack_size  = const IRQ_STACK_SIZE,
     // the frame tag it tests, and its canary.
     syscall_lean    = const azos_limits::SYSCALL_LEAN_ENTRY as u32,
@@ -76,6 +79,7 @@ const _: () = assert!(core::mem::size_of::<azos_sched::task::TaskContext>() == 1
 global_asm!(
     include_str!("asm/context_switch.S"),
     tlb_max_harts = const azos_arch_api::tlb_gen::HARTS,
+    baddr_mask = const azos_arch::tlb::BADDR_MASK,
     ctx_ra  = const core::mem::offset_of!(azos_sched::task::TaskContext, ra),
     ctx_sp  = const core::mem::offset_of!(azos_sched::task::TaskContext, sp),
     ctx_x19 = const core::mem::offset_of!(azos_sched::task::TaskContext, callee.x19),

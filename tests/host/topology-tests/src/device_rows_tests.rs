@@ -170,7 +170,7 @@ fn an_lx_class_row_holds_no_effect_capability() {
         perms: azos_abi::cap::CapPerms::WRITE,
         target: MaybeStr::from_bytes(b"motor.0"),
         transfer: false,
-        ops: 0,
+        actuator: false, ops: 0,
     }];
     let mut topo = Topology::empty();
     topo.push_task(MaybeStr::from_bytes(b"LXFS.ELF"), MaybeStr::from_bytes(b"best-effort"), 1, &motor).unwrap();

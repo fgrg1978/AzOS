@@ -6,7 +6,8 @@
 
 use alloc::vec::Vec;
 
-use azos_abi::cap::{CapHandle, CapPerms};
+use azos_abi::cap::{CapPerms, HandleWord};
+use azos_arch::PAGE_SIZE;
 use azos_arch_api::{
     GuestCtx, HvKind, HvStatus, HypercallHost, Hypervisor, MmioAccess, RemoteFence, StagePerms, StageTableMem,
     VcpuStartError, STAGE_PAGE,
@@ -28,7 +29,9 @@ use azos_ipc::memobj::{
     memobj_acquire_ref, memobj_describe_ref, memobj_page_phys_ref, memobj_pin_ref, memobj_release_ref,
     memobj_with_span_ref, MemKind, MemPerms, ATTR_NO_KERNEL_MAP, ATTR_SWAPPABLE, ATTR_VOLATILE, MEMOBJ_KERNEL_OWNER,
 };
-use azos_ipc::port::{port_live_epoch, port_queue_event_bound, PortEvent, PORT_EVENT_RING};
+use azos_ipc::port::{
+    port_live_epoch, port_post_bound, port_release_bound, port_reserve, PortPost, PortSourceKind,
+};
 use azos_mm::addr::{phys_to_virt, PhysAddr};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -55,20 +58,20 @@ struct Tables;
 
 impl Tables {
     const fn frames(pages: usize) -> usize {
-        (pages * STAGE_PAGE as usize).div_ceil(azos_arch::PAGE_SIZE)
+        (pages * STAGE_PAGE as usize).div_ceil(PAGE_SIZE)
     }
 }
 
 impl StageTableMem for Tables {
     fn alloc(&mut self, pages: usize) -> Option<u64> {
         let bytes = pages * STAGE_PAGE as usize;
-        let pa = azos_mm::pmm::alloc_contiguous_aligned(Self::frames(pages), bytes.max(azos_arch::PAGE_SIZE)).ok()?;
+        let pa = azos_mm::pmm::alloc_contiguous_aligned(Self::frames(pages), bytes.max(PAGE_SIZE)).ok()?;
         Some(pa.as_usize() as u64)
     }
 
     fn free(&mut self, pa: u64, pages: usize) {
         for i in 0..Self::frames(pages) {
-            azos_mm::pmm::free_page(PhysAddr::new(pa as usize + i * azos_arch::PAGE_SIZE));
+            azos_mm::pmm::free_page(PhysAddr::new(pa as usize + i * PAGE_SIZE));
         }
     }
 
@@ -98,7 +101,7 @@ impl FrameSource for ObjFrames {
         memobj_page_phys_ref(self.obj, idx).ok().flatten().map(|p| p as u64)
     }
     fn frame_bytes(&self) -> u64 {
-        azos_arch::PAGE_SIZE as u64
+        PAGE_SIZE as u64
     }
 }
 
@@ -126,8 +129,14 @@ struct Link {
     /// The port, by packed reference and the epoch of its slot.
     port: u32,
     epoch: u32,
-    /// The key the event carries.
-    key: u64,
+    /// The task that attached: the owner of the port entry reserved for the VM.
+    binder: u32,
+}
+
+impl Link {
+    fn kind(&self) -> PortSourceKind {
+        PortSourceKind::Vm(self.page)
+    }
 }
 
 /// What a vCPU's thread works from, built when it starts.
@@ -215,14 +224,14 @@ const fn vm_of(badge: u32) -> Option<usize> {
 /// right the handle lacks is recorded as a typed denial; anything that is not
 /// such a handle is `BAD_ARGUMENT`. Attaching an object steers its life (the VM
 /// pins it), so the use is the `CTL` class.
-fn resolve<T: CapTarget>(who: &Caller, raw: u32, need: CapPerms) -> Result<u32, u32> {
-    let cap: Cap<T> = Cap::from_raw(CapHandle::from_raw(raw));
+fn resolve<T: CapTarget>(who: &Caller, raw: HandleWord, need: CapPerms) -> Result<u32, u32> {
+    let cap: Cap<T> = Cap::from_raw(crate::caps::open_handle(who.tid, raw as u64).map_err(|_| outcome::BAD_ARGUMENT)?);
     match azos_caps::cap_store::with_table(who.tid, |t| t.get_op(cap, need, class_op(T::TYPE, CLASS_CTL))) {
         Some(Ok(r)) => Ok(r),
         Some(Err(e)) => {
             crate::handlers::note_typed_denial_for(who.tid, T::TYPE, e);
             Err(match e {
-                CapError::MissingPerms | CapError::Contained => outcome::DENIED,
+                CapError::MissingPerms | CapError::Contained | CapError::Spent => outcome::DENIED,
                 _ => outcome::BAD_ARGUMENT,
             })
         }
@@ -258,7 +267,7 @@ fn guest_object(obj: u32) -> Result<usize, u32> {
     {
         return Err(outcome::BAD_ARGUMENT);
     }
-    Ok(d.page_count * azos_arch::PAGE_SIZE)
+    Ok(d.page_count * PAGE_SIZE)
 }
 
 /// Is `obj` already attached to a VM, in any role? One memory object plays one
@@ -307,6 +316,7 @@ fn destroy(m: &mut Monitor, idx: usize) -> Result<(), u32> {
         unpin(*obj);
     }
     if let Some(l) = held.traps {
+        port_release_bound(l.port, l.epoch, l.kind(), l.binder);
         unpin(l.page);
     }
     if let Some(n) = held.nic {
@@ -320,7 +330,7 @@ fn destroy(m: &mut Monitor, idx: usize) -> Result<(), u32> {
 }
 
 /// Attach the memory object behind the caller's `raw` as RAM at `gpa`.
-fn attach_ram(m: &mut Monitor, who: &Caller, idx: usize, raw: u32, gpa: u64) -> Result<(), u32> {
+fn attach_ram(m: &mut Monitor, who: &Caller, idx: usize, raw: HandleWord, gpa: u64) -> Result<(), u32> {
     let hv = m.hv;
     let obj = resolve::<targets::Shm>(who, raw, CapPerms::RW)?;
     if attached_anywhere(m, obj) {
@@ -338,7 +348,7 @@ fn attach_ram(m: &mut Monitor, who: &Caller, idx: usize, raw: u32, gpa: u64) -> 
     held.ram_objs.try_reserve(1).map_err(|_| outcome::FAULT)?;
     held.ram_segs.try_reserve(1).map_err(|_| outcome::FAULT)?;
     pin(obj)?;
-    let src = ObjFrames { obj, frames: (bytes / azos_arch::PAGE_SIZE as u64) as usize };
+    let src = ObjFrames { obj, frames: (bytes / PAGE_SIZE as u64) as usize };
     let mut mem = Tables;
     if map_frames(hv, &s2, &mut mem, gpa, &src, StagePerms { write: true, exec: true }).is_err() {
         unpin(obj);
@@ -351,7 +361,7 @@ fn attach_ram(m: &mut Monitor, who: &Caller, idx: usize, raw: u32, gpa: u64) -> 
 }
 
 /// Attach the trap page and the event port.
-fn attach_traps(m: &mut Monitor, who: &Caller, idx: usize, page: u32, events: u32, key: u64) -> Result<(), u32> {
+fn attach_traps(m: &mut Monitor, who: &Caller, idx: usize, page: HandleWord, events: HandleWord, key: u64) -> Result<(), u32> {
     let page = resolve::<targets::Shm>(who, page, CapPerms::RW)?;
     let port = resolve::<targets::Port>(who, events, CapPerms::WRITE)?;
     if attached_anywhere(m, page) {
@@ -362,17 +372,24 @@ fn attach_traps(m: &mut Monitor, who: &Caller, idx: usize, page: u32, events: u3
         return Err(outcome::BAD_ARGUMENT);
     }
     let epoch = port_live_epoch(port).map_err(|_| outcome::BAD_ARGUMENT)?;
-    pin(page)?;
+    let link = Link { page, port, epoch, binder: who.tid };
+    port_reserve(port, epoch, link.kind(), key, who.tid).map_err(|_| outcome::NO_RESOURCE)?;
+    let undo = || port_release_bound(port, epoch, link.kind(), who.tid);
+    if let Err(e) = pin(page) {
+        undo();
+        return Err(e);
+    }
     if m.table.traps_attached(idx).is_err() {
         unpin(page);
+        undo();
         return Err(outcome::BUSY);
     }
-    m.held[idx].traps = Some(Link { page, port, epoch, key });
+    m.held[idx].traps = Some(link);
     Ok(())
 }
 
 /// Attach the NIC ring region, if the VM's envelope allows a network.
-fn attach_net(m: &mut Monitor, who: &Caller, idx: usize, raw: u32) -> Result<(), u32> {
+fn attach_net(m: &mut Monitor, who: &Caller, idx: usize, raw: HandleWord) -> Result<(), u32> {
     let ring = resolve::<targets::Shm>(who, raw, CapPerms::RW)?;
     if attached_anywhere(m, ring) {
         return Err(outcome::BAD_ARGUMENT);
@@ -870,10 +887,12 @@ impl RunHost for KHost {
         })
         .unwrap_or(Err(PostError::Gone))?;
         // Every trap signals: a signal withheld because the ring was not
-        // empty could be lost to a model that was about to sleep. Events that
-        // pile up on a full queue are dropped and still wake.
-        let ev = PortEvent { key: link.key, source_type: PORT_EVENT_RING, source_id: 0, code: 0, cpu: 0 };
-        if port_queue_event_bound(link.port, link.epoch, ev) { Ok(()) } else { Err(PostError::Gone) }
+        // empty could be lost to a model that was about to sleep. The signals
+        // that pile up are one entry's count, so none is dropped.
+        match port_post_bound(link.port, link.epoch, link.kind(), link.binder, 0, 0) {
+            PortPost::Gone => Err(PostError::Gone),
+            _ => Ok(()),
+        }
     }
 
     fn answer(&mut self) -> Option<Completion> {

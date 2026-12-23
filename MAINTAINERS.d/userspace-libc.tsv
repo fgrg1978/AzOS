@@ -2,11 +2,11 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # userspace-libc: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
 userspace/lib/relibc-azos/**	userspace-libc
+userspace/lib/posix-compat/**	userspace-libc
 tests/host/relibc-azos-tests/**	userspace-libc
 userspace/tests/relibc/**	userspace-libc
 third_party/relibc	userspace-libc
 third_party/ports/**	userspace-libc
-third_party/busybox*	userspace-libc
-tools/build/{busybox_cc,relibc_build,relibc_cc}.sh	userspace-libc
+tools/build/{relibc_build,relibc_cc,zig_cc}.sh	userspace-libc
 tools/gate/rows/userspace-libc.{sh,tsv,d/**}	userspace-libc
 tools/lint/areas/userspace-libc/**	userspace-libc

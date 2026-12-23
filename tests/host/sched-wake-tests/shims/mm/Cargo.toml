@@ -23,7 +23,12 @@ kmem-class-wrap-canary = []
 kmem-racy-charge-canary = []
 pressure-flap-canary = []
 budget-restore-refused-canary = []
+# Pulled in by #[path] from crates/core/mm/src/stall.rs.
+stall-average-stalls-canary = []
+stall-not-counted-canary = []
+stall-old-seat-canary = []
 
 [dependencies]
+azos_sync = { path = "../../../cap-tests/shims/sync", package = "cap_test_sync" }
 # The comparison the pulled budget.rs shares with the decision replay.
 azos_decision = { path = "../../../../../crates/core/decision" }

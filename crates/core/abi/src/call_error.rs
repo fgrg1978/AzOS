@@ -7,9 +7,10 @@
 //! the error path only. Every family has the same frame:
 //!
 //! * `Cap(CapError)`: the capability table refused the handle the call named
-//!   (`CapStale`, `CapKind`, `CapPerms`, and `TableFull` for a table with no
-//!   free slot). `CapError::Contained` and `CapError::Revoked` never come out
-//!   of a word: the kernel answers them as `Again` and `CapStale`.
+//!   (`CapStale`, `CapKind`, `CapPerms`, `TableFull` for a table with no
+//!   free slot, and `Contained` for a use containment holds back).
+//!   `CapError::Revoked`, `CapError::Spent` and `CapError::OverQuota` never come
+//!   out of a word: the kernel answers them as `CapStale` and `Quota`.
 //! * `Invalid`, `Fault`, `NoMemory` and `Unsupported`. `Unsupported` is an op
 //!   or a class this kernel was built without; a syscall number it was built
 //!   without answers `-1`.
@@ -26,8 +27,9 @@
 
 use core::mem::size_of;
 use core::num::NonZeroU16;
+use core::ptr::NonNull;
 
-use crate::cap::{targets, Cap, CapError};
+use crate::cap::{targets, Cap, CapError, CapRef, CapTarget};
 use crate::error::Status;
 
 /// The `Other` payload of a word that is not a negative status (zero, a
@@ -42,10 +44,12 @@ const CAP_STALE: u16 = Status::CapStale as u16;
 const CAP_KIND: u16 = Status::CapKind as u16;
 const CAP_PERMS: u16 = Status::CapPerms as u16;
 const TABLE_FULL: u16 = Status::TableFull as u16;
-const AGAIN: u16 = Status::Again as u16;
+const CONTAINED: u16 = Status::Contained as u16;
 
-/// Is the word a call answered a failure: a negative status, `-1..=-65535`?
-/// Anything else is the call's value. A handle or an address is a value even
+/// Is the word a call answered a failure: a negative status,
+/// `-1..=-`[`Status::RESERVED_MAX`] (`-4095`)? Anything else is the call's value.
+/// No status is numbered past `RESERVED_MAX`, so a wider window would shadow
+/// values and name no failure. A handle or an address is a value even
 /// where it reads as negative: on a 32-bit ISA a handle of a type numbered 32
 /// or more, or an address in the upper half, has its top bit set.
 #[inline(always)]
@@ -55,7 +59,7 @@ pub const fn is_error_word(w: isize) -> bool {
 
 #[inline(always)]
 const fn status_of(w: isize) -> Option<NonZeroU16> {
-    if w >= 0 || w < -(u16::MAX as isize) {
+    if w >= 0 || w < -(Status::RESERVED_MAX as isize) {
         return None;
     }
     NonZeroU16::new(w.unsigned_abs() as u16)
@@ -68,6 +72,7 @@ const fn cap_error(e: u16) -> Option<CapError> {
         CAP_KIND => Some(CapError::WrongKind),
         CAP_PERMS => Some(CapError::MissingPerms),
         TABLE_FULL => Some(CapError::NoSpace),
+        CONTAINED => Some(CapError::Contained),
         _ => None,
     }
 }
@@ -80,7 +85,77 @@ const fn cap_status(c: CapError) -> u16 {
         CapError::WrongKind => CAP_KIND,
         CapError::MissingPerms => CAP_PERMS,
         CapError::NoSpace => TABLE_FULL,
-        CapError::Contained => AGAIN,
+        CapError::Contained => CONTAINED,
+        CapError::Spent | CapError::OverQuota => Status::Quota as u16,
+    }
+}
+
+/// A value a call answers as one word.
+pub trait AnswerWord {
+    /// Convert this value to the native word returned by a successful call.
+    fn answer_word(self) -> isize;
+}
+
+impl AnswerWord for () {
+    #[inline(always)]
+    fn answer_word(self) -> isize {
+        0
+    }
+}
+
+impl AnswerWord for usize {
+    #[inline(always)]
+    fn answer_word(self) -> isize {
+        self as isize
+    }
+}
+
+impl AnswerWord for u32 {
+    #[inline(always)]
+    fn answer_word(self) -> isize {
+        self as isize
+    }
+}
+
+impl AnswerWord for u64 {
+    #[inline(always)]
+    fn answer_word(self) -> isize {
+        self as isize
+    }
+}
+
+impl<T> AnswerWord for NonNull<T> {
+    #[inline(always)]
+    fn answer_word(self) -> isize {
+        self.as_ptr() as isize
+    }
+}
+
+impl<T: CapTarget> AnswerWord for Cap<T> {
+    /// The handle's word, which stays open.
+    #[inline(always)]
+    fn answer_word(self) -> isize {
+        self.into_raw() as isize
+    }
+}
+
+impl<T: CapTarget> AnswerWord for CapRef<'_, T> {
+    #[inline(always)]
+    fn answer_word(self) -> isize {
+        self.raw() as isize
+    }
+}
+
+/// The word the kernel answered for a typed result: the value, or the negative status. For a layer that still hands words on,
+/// and for a program that judges the kernel's own answer.
+#[inline(always)]
+pub fn word_of<T: AnswerWord, E: Into<Status>>(r: Result<T, E>) -> isize {
+    match r {
+        Ok(v) => v.answer_word(),
+        Err(e) => {
+            let s: Status = e.into();
+            s.to_syscall_ret() as isize
+        }
     }
 }
 
@@ -157,8 +232,16 @@ macro_rules! family {
             }
         }
 
+        impl From<$name> for Status {
+            /// The status the wire carried, `Io` for a number this ABI does not name.
+            #[inline(always)]
+            fn from(e: $name) -> Status {
+                Status::from_code(e.code() as u64).unwrap_or(Status::Io)
+            }
+        }
+
         const _: () = assert!(size_of::<Result<(), $name>>() == 4);
-        const _: () = assert!(size_of::<Result<Cap<targets::File>, $name>>() <= 8);
+        const _: () = assert!(size_of::<Result<Cap<targets::File>, $name>>() <= 2 * size_of::<usize>());
     };
 }
 
@@ -202,12 +285,28 @@ family! {
 }
 
 family! {
+    /// Swapping on and off the area of a `[swap.NAME]` row (`NODE_SWAP_ON`, `NODE_SWAP_OFF`). `Invalid`: no area of that row is attached.
+    SwapError {
+        /// The volume gives no fixed extents, or the area was refused (`-1`).
+        Refused = Refused,
+        /// The topology has no such row or volume any more (`NotFound`).
+        NotFound = NotFound,
+        /// Another call runs, or an area is already attached (`Busy`).
+        Busy = Busy,
+        /// A page still lives on the area; swap stays attached (`Again`).
+        Again = Again,
+    }
+}
+
+family! {
     /// Starting a task (`SYS_SPAWN_EX`).
     SpawnError {
         /// The image could not be found, read or loaded (`-1`).
         Refused = Refused,
         /// The image, its row, a receive the request needs or the pledge does not allow it (`Denied`).
         NoGrant = Denied,
+        /// Loading the image would exceed its topology row's frame budget.
+        OverBudget = Quota,
         /// The image's real-time row does not fit what is admitted now (`Busy`).
         Busy = Busy,
         /// The image was built for an ABI this kernel does not serve: another
@@ -223,8 +322,6 @@ family! {
         Refused = Refused,
         /// The Domain has no live task left to stop (`NoTask`).
         NoTask = NoTask,
-        /// Degraded mode contains the stop: the handle's `WRITE` is held back (`Again`).
-        Contained = Again,
         /// The Domain's pledge does not cover the call (`Denied`).
         Denied = Denied,
     }
@@ -263,17 +360,15 @@ family! {
         Busy = Busy,
         /// The reservation is outside the caller's envelope, or the pledge does not cover the call (`Denied`).
         Denied = Denied,
-        /// Degraded mode contains the time warrant (`Again`).
-        Contained = Again,
     }
 }
 
 family! {
     /// Mapping and protecting memory, shared memory objects.
     MemError {
-        /// Refused without a more specific word (`-1`: no room, a charge the budget refuses, a kernel task).
+        /// Refused without a more specific word (`-1`: no room, a kernel task).
         Refused = Refused,
-        /// The mapping asks for more than the object allows, writable and executable, or the pledge does not cover it (`Denied`).
+        /// The mapping asks for more than the object allows, writable and executable, the range is one the loader sealed, or the pledge does not cover it (`Denied`).
         Denied = Denied,
         /// The range or object is in use (`Busy`).
         Busy = Busy,
@@ -283,8 +378,8 @@ family! {
         Exists = Exists,
         /// The region was given up, or has no room for another holder (`BadHandle`).
         Closed = BadHandle,
-        /// Degraded mode contains a writable mapping (`Again`).
-        Contained = Again,
+        /// The Domain has its share of memory objects, or its page budget or its kernel memory has no room for this object or mapping (`Quota`).
+        Quota = Quota,
     }
 }
 
@@ -316,6 +411,16 @@ family! {
         Busy = Busy,
         /// The device failed (`Io`).
         Io = Io,
+        /// The medium could not be read (`Medium`).
+        Medium = Medium,
+        /// What was read does not check (`DataCheck`).
+        Damaged = DataCheck,
+        /// The two names are on different volumes: copy instead (`CrossDevice`).
+        CrossDevice = CrossDevice,
+        /// The file would pass the largest size (`FileTooLarge`).
+        FileTooLarge = FileTooLarge,
+        /// The path goes through too many symbolic links (`LinkLoop`).
+        LinkLoop = LinkLoop,
     }
 }
 
@@ -328,7 +433,7 @@ family! {
         Eof = Eof,
         /// A stop request ended the wait (`Interrupted`).
         Interrupted = Interrupted,
-        /// Degraded mode contains the write, or nothing is ready yet (`Again`).
+        /// Nothing is ready yet (`Again`).
         Again = Again,
         /// The device failed (`Io`).
         Io = Io,
@@ -336,6 +441,12 @@ family! {
         NoSpace = NoSpace,
         /// The filesystem is read-only (`ReadOnly`).
         ReadOnly = ReadOnly,
+        /// The medium could not be read (`Medium`). Never 0 bytes or [`Eof`](Self::Eof).
+        Medium = Medium,
+        /// What was read does not check (`DataCheck`). Never 0 bytes or [`Eof`](Self::Eof).
+        Damaged = DataCheck,
+        /// The write would pass the largest size of the file (`FileTooLarge`).
+        FileTooLarge = FileTooLarge,
         /// Every read end of the pipe is closed (`BrokenPipe`).
         BrokenPipe = BrokenPipe,
         /// A linked ring entry before this one failed (`Canceled`).
@@ -352,13 +463,13 @@ family! {
         Refused = Refused,
         /// The connection has ended and nothing is left to read (`Eof`).
         Eof = Eof,
-        /// Nothing is ready yet, or degraded mode contains the send (`Again`).
+        /// Nothing is ready yet (`Again`).
         WouldBlock = Again,
         /// The wait ran out (`TimedOut`).
         Timeout = TimedOut,
         /// The address or port is taken (`Busy`).
         Busy = Busy,
-        /// The socket is not the caller's (`NotOwner`).
+        /// Retired: whoever holds a socket's capability may use it, so no socket op answers this. Never reused.
         NotOwner = NotOwner,
         /// Not granted (`Denied`).
         Denied = Denied,
@@ -368,6 +479,10 @@ family! {
         Replay = Replay,
         /// The socket has joined as many multicast groups as it may (`Quota`).
         Quota = Quota,
+        /// The peer reset the connection (`PeerReset`).
+        Reset = PeerReset,
+        /// There is no route to the destination (`Unreachable`).
+        Unreachable = Unreachable,
     }
 }
 
@@ -413,6 +528,10 @@ family! {
         /// a cycle of owners or put it behind more than the build's
         /// `PI_MAX_DEPTH` of them (`Deadlock`).
         Deadlock = Deadlock,
+        /// The message is longer than the endpoint takes (`MessageTooLong`).
+        TooLong = MessageTooLong,
+        /// The endpoint capability's budget for this window is spent (`Quota`).
+        Quota = Quota,
     }
 }
 
@@ -424,8 +543,6 @@ family! {
         /// The completion queue had no room for a pending entry: nothing ran;
         /// take completions and enter again (`Busy`).
         Full = Busy,
-        /// Degraded mode contains the call (`Again`).
-        Contained = Again,
         /// Not granted (`Denied`).
         Denied = Denied,
         /// The submission failed as a whole (`Io`).
@@ -446,9 +563,6 @@ family! {
         /// The source reports to another port, or the scheduler refused to
         /// block the wait (`Busy`).
         Busy = Busy,
-        /// Degraded mode contains the call (`Again`; a poll with nothing
-        /// pending is not an error).
-        Contained = Again,
         /// No source of that type was bound with the key (`NotFound`).
         NoSource = NotFound,
         /// The port was destroyed (`BadHandle`).

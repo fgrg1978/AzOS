@@ -15,6 +15,27 @@ pub enum SeedOutcome {
     Refused,
 }
 
+/// A seeded mint: what the minter said, or that it could not run for want of room.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Seeding {
+    Outcome(SeedOutcome),
+    /// The mint was refused with the task's table full or a kernel-memory charge refused. The task would run with less than its topology declares, for a reason that is no decision of the topology.
+    NoRoom,
+}
+
+/// Run `mint` for `tid` and tell a refusal for want of room (a full table, a refused charge) from any other. Under canary `seed-room-ignored-canary` every refusal is a plain one.
+pub fn seed_with_room_check(tid: u32, mint: impl FnOnce() -> SeedOutcome) -> Seeding {
+    // What a mint charges, it charges to the Domain of the task it is for.
+    let key = crate::cap_store::domain_key_of(tid);
+    let charges = crate::cap_store::kmem_refusals(key);
+    let outcome = mint();
+    let no_room = outcome == SeedOutcome::Refused
+        && !cfg!(feature = "seed-room-ignored-canary")
+        && (crate::cap_store::kmem_refusals(key) != charges
+            || crate::cap_store::with_table(tid, |t| !t.has_free_slot()).unwrap_or(true));
+    if no_room { Seeding::NoRoom } else { Seeding::Outcome(outcome) }
+}
+
 pub fn seed_one_cap_outcome(
     tid: u32,
     kind: CapKind,
@@ -35,6 +56,10 @@ pub fn seed_one_cap_ops(
     if ops != 0 && (kind != CapKind::Endpoint || azos_devif::parse_target(target).is_none()) {
         return SeedOutcome::Refused;
     }
+    // No row is named here, so there is no badge to stamp: [`seed_row_cap_ops`] mints it.
+    if is_infer_call(kind, target, perms) {
+        return SeedOutcome::Refused;
+    }
     fn done(o: Option<CapHandle>) -> SeedOutcome {
         match o {
             Some(h) => SeedOutcome::Minted(h),
@@ -51,6 +76,10 @@ pub fn seed_one_cap_ops(
         // A leading `/` is a directory tree. Anything else is an image name. Descriptors are minted by the opener, not here.
         CapKind::Node if target.starts_with('/') => crate::file_cap::file_tree_grant_cap(tid, target, perms)
             .map(|c| c.raw()),
+        // `swap.NAME` is the right to swap the area of that `[swap.NAME]` row.
+        CapKind::Node if target.starts_with(azos_abi::cap::swap_name::PREFIX) => {
+            crate::swap_cap::swap_grant_cap(tid, target, perms).map(|c| c.raw())
+        }
         CapKind::Node => crate::launch_cap::launch_grant_cap(tid, target, perms)
             .map(|c| c.raw()),
         // A devif spelling is kernel-hosted and badged. Anything else is `endpoint.<name>`. `"endpoint.0"` is refused, not endpoint zero.
@@ -63,15 +92,13 @@ pub fn seed_one_cap_ops(
                 if iface.key == azos_devif::key::BLOCK && !block_grantable(badge, perms) => None,
             Some((iface, badge)) => crate::endpoint::kernel_endpoint_cap_ops(tid, perms, iface.key, badge, ops)
                 .map(|c| c.raw()),
-            // Calling grants (no READ) on power, infer, input and the compositor are badged. READ is the server and stays unbadged.
+            // Calling grants (no READ) on power, input and the compositor are badged. READ is the server and stays unbadged.
             // Input with EXEC is the trusted surface (focus after the Secure Attention Key). Compositor with EXEC is a safety display.
             None => match azos_devif::power::runtime::grant_badge(target, perms.bits()).or_else(|| {
                 if target == azos_devif::decisions::ENDPOINT {
                     azos_devif::decisions::grant_badge(perms.bits())
                 } else if target == azos_devif::input::ENDPOINT {
                     azos_devif::input::grant_badge(perms.bits())
-                } else if target == azos_devif::infer::ENDPOINT {
-                    azos_devif::infer::grant_badge(perms.bits())
                 } else if target == azos_devif::compositor::ENDPOINT {
                     azos_devif::compositor::grant_badge(perms.bits())
                 } else {
@@ -97,20 +124,23 @@ pub fn seed_one_cap_ops(
             crate::cap_store::grant::<crate::cap::targets::Task>(tid, perms, 0)
                 .map(|c| c.raw())
         }
+        // `"victim.<ROW>"` is authority the task asks for later, row by row (`CAP_INFO_VICTIM`, `mint_victim`): the Domain it names may not exist yet, and a restart is another one.
+        CapKind::Domain if target.starts_with(VICTIM_PREFIX) => return SeedOutcome::NoMinter,
         CapKind::Domain => None,
         // Unknown targets are `Refused`, not `NoMinter`: a region missing at boot has no name to seed.
         CapKind::MemObj => shm_mint(tid, target, perms),
+        CapKind::Net => net_grant(tid, perms, target),
         // Early return so a missing minter is `NoMinter`, not the `Refused` that `done(None)` would report.
         _ => return SeedOutcome::NoMinter,
     })
 }
 
-/// `"irq.<N>"`, `"irq.<selector>"`, `"msi.<k>"`, `"mmio.<selector>"`, `"ioport.<first>.<count>"`, `"nicq.eth<N>.<queue>"`. Anything else is refused.
+/// `"irq.<N>"`, `"irq.<selector>"`, `"irqs.<selector>"` (a PCI function that shares its line), `"msi.<k>"`, `"mmio.<selector>"`, `"ioport.<first>.<count>"`, `"nicq.eth<N>.<queue>"`. Anything else is refused.
 fn device_seed(tid: u32, perms: CapPerms, target: &str) -> Option<CapHandle> {
     if let Some(n) = parse_dotted(target, "irq") {
-        // A line a kernel device raises stays the kernel's.
+        // Topology grants the bind seed. The live ACK capability is issued by PORT_BIND.
         if !crate::mmio_cap::mmio_line_free(n) {
-            crate::irq_bind::line_refused(tid, n, 0);
+            crate::irq_bind::line_refused(tid, n, azos_decision::numbers::LineWhy::KernelLine);
             return None;
         }
         return crate::irq_bind::irq_grant_cap(tid, n, perms).map(|c| c.raw());
@@ -118,6 +148,9 @@ fn device_seed(tid: u32, perms: CapPerms, target: &str) -> Option<CapHandle> {
     if let Some(selector) = target.strip_prefix("irq.") {
         let line = crate::mmio_cap::mmio_device_line(tid, selector)?;
         return crate::irq_bind::irq_grant_cap(tid, line, perms).map(|c| c.raw());
+    }
+    if let Some(selector) = target.strip_prefix("irqs.") {
+        return crate::mmio_cap::irq_shared_grant(tid, selector, perms).map(|c| c.raw());
     }
     if let Some(k) = parse_dotted(target, "msi") {
         return crate::irq_bind::irq_grant_msi_cap(tid, k, perms).map(|c| c.raw());
@@ -151,6 +184,18 @@ fn nicq_grant_cap(tid: u32, spec: &str, perms: CapPerms) -> Option<crate::cap::C
     )
 }
 
+/// The network authority of a row: exactly `READ|WRITE`, so it never leaves the row, an op mask that opens the constructors `target`
+/// names and the read of the node's address, and the scope `target` limits them to.
+fn net_grant(tid: u32, perms: CapPerms, target: &str) -> Option<CapHandle> {
+    if perms != CapPerms::RW {
+        return None;
+    }
+    let (makes, scope) = azos_abi::net::grant::parse(target.as_bytes())?;
+    let classes = makes | 1 << azos_abi::invoke::CLASS_READ;
+    let scope = if scope == azos_abi::net::grant::Scope::ANY { None } else { Some(crate::cap_store::net_scope::number_of(&scope)?) };
+    crate::cap_store::grant_network(tid, classes, scope).map(|c| c.raw())
+}
+
 /// No sign and no leading zero. `"0"` is the one number that starts with `0`.
 fn parse_plain_u8(s: &str) -> Option<u8> {
     if s.is_empty() || (s.len() > 1 && s.starts_with('0')) || !s.bytes().all(|b| b.is_ascii_digit()) {
@@ -158,6 +203,9 @@ fn parse_plain_u8(s: &str) -> Option<u8> {
     }
     s.parse().ok()
 }
+
+/// The target prefix of a grant of a row's Domain.
+pub const VICTIM_PREFIX: &str = "victim.";
 
 pub type ShmMinter = fn(u32, &str, CapPerms) -> Option<CapHandle>;
 
@@ -179,6 +227,30 @@ fn shm_mint(tid: u32, target: &str, perms: CapPerms) -> Option<CapHandle> {
 /// `WRITE` on `endpoint.names`, badged with the row's identity. `Refused` for badge 0: callers must stay distinguishable.
 pub fn seed_names_import(tid: u32, badge: u32) -> SeedOutcome {
     match crate::endpoint::endpoint_named_cap_badged(tid, CapPerms::WRITE, NAMES_ENDPOINT, badge) {
+        Some(c) => SeedOutcome::Minted(c.raw()),
+        None => SeedOutcome::Refused,
+    }
+}
+
+/// The badge of the topology's row `row` at a server that tells rows apart: its index plus one, so no row is 0 (an
+/// unbadged call). The topology is installed once, so a restarted row keeps it and no two rows share one.
+pub const fn row_badge(row: usize) -> u32 {
+    row as u32 + 1
+}
+
+/// Any grant on the inference service but the serving one (`READ`).
+pub fn is_infer_call(kind: CapKind, target: &str, perms: CapPerms) -> bool {
+    kind == CapKind::Endpoint && target == azos_devif::infer::ENDPOINT && !perms.contains(CapPerms::READ)
+}
+
+/// [`seed_one_cap_ops`] for a grant of the topology's row `row`. A call right on the inference service carries
+/// [`row_badge`]: the service keeps the quota, the log and the receipts of its callers by it.
+pub fn seed_row_cap_ops(tid: u32, row: usize, kind: CapKind, perms: CapPerms, target: &str, ops: u64) -> SeedOutcome {
+    if !is_infer_call(kind, target, perms) {
+        return seed_one_cap_ops(tid, kind, perms, target, ops);
+    }
+    let name = if ops == 0 { parse_endpoint_name(target) } else { None };
+    match name.and_then(|n| crate::endpoint::endpoint_named_cap_badged(tid, perms, n, row_badge(row))) {
         Some(c) => SeedOutcome::Minted(c.raw()),
         None => SeedOutcome::Refused,
     }
@@ -359,8 +431,8 @@ mod tests {
         let sh = crate::cap_store::with_table(server, |t| t.lookup(crate::cap::ty::ENDPOINT, 0)).flatten().unwrap();
         assert_eq!(badge_of(server, sh), Some(0));
         assert_eq!(
-            crate::endpoint::endpoint_dest_for(a, ha.as_raw()),
-            crate::endpoint::endpoint_dest_for(b, hb.as_raw())
+            crate::endpoint::endpoint_dest_for(a, ha.to_word()),
+            crate::endpoint::endpoint_dest_for(b, hb.to_word())
         );
         assert_eq!(seed_names_import(tests_support::fresh_tid(), 0), SeedOutcome::Refused);
         assert!(crate::endpoint::endpoint_named_cap_badged(a, CapPerms::READ, b"fresh", 3).is_none());
@@ -377,26 +449,30 @@ mod tests {
         assert_eq!(badge_of(a, slow), Some(azos_common::envelope::ota_badge(2)));
         assert_eq!(badge_of(b, full), Some(azos_common::envelope::ota_badge(0)));
         assert_eq!(
-            crate::endpoint::endpoint_dest_for(a, slow.as_raw()),
-            crate::endpoint::endpoint_dest_for(b, full.as_raw())
+            crate::endpoint::endpoint_dest_for(a, slow.to_word()),
+            crate::endpoint::endpoint_dest_for(b, full.to_word())
         );
     }
 
-    /// **Canary.** Drop the `endpoint.infer` arm of the badge choice in
-    /// `seed_one_cap_outcome`: the caller's badge reads 0 and the test goes red.
+    /// **Canary.** Drop the `is_infer_call` refusal of `seed_one_cap_ops`: the call right is minted with no badge.
     #[test]
-    fn the_inference_call_grant_carries_the_callers_badge() {
+    fn infer_call_needs_a_row() {
         let _g = crate::harness::serial();
         crate::endpoint::__endpoint_reset_for_tests();
         let tid = tests_support::fresh_tid();
         let badge_of = |h: CapHandle| crate::cap_store::with_table(tid, |t| t.ext_of(h)).flatten().map(|e| e.badge);
         let SeedOutcome::Minted(serving) = seed_one_cap_outcome(tid, CapKind::Endpoint, CapPerms::READ, "endpoint.infer")
         else { panic!("the serving grant was refused") };
-        let SeedOutcome::Minted(calling) = seed_one_cap_outcome(tid, CapKind::Endpoint, CapPerms::WRITE, "endpoint.infer")
+        assert_eq!(
+            seed_one_cap_outcome(tid, CapKind::Endpoint, CapPerms::WRITE, "endpoint.infer"),
+            SeedOutcome::Refused,
+            "a call right with no row behind it",
+        );
+        let SeedOutcome::Minted(calling) = seed_row_cap_ops(tid, 0, CapKind::Endpoint, CapPerms::WRITE, "endpoint.infer", 0)
         else { panic!("the calling grant was refused") };
         assert_eq!(badge_of(serving), Some(0));
-        assert_eq!(badge_of(calling), Some(azos_devif::infer::CALLER_BADGE));
-        assert!(crate::endpoint::endpoint_dest_for(tid, calling.as_raw()).is_ok(), "the calling grant reaches the endpoint");
+        assert_eq!(badge_of(calling), Some(row_badge(0)));
+        assert!(crate::endpoint::endpoint_dest_for(tid, calling.to_word()).is_ok(), "the calling grant reaches the endpoint");
     }
 
     #[test]
@@ -491,7 +567,7 @@ mod tests {
         }).unwrap_or(false));
     }
 
-    /// Line 0 is SBI/M-mode, never a PLIC source.
+    /// A wired seed carries just the line (generation zero). Line zero is never a PLIC source.
     #[test]
     fn irq_cap_mints_within_the_plic_range_and_refuses_outside_it() {
         let tid = tests_support::fresh_tid();

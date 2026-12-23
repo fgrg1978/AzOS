@@ -71,19 +71,44 @@ fn pending_signal_keeps_first_poster() {
     assert_eq!(drain(), vec![(USR1, 9999)], "a signal taken starts afresh");
 }
 
+/// The leader runs the image a thread execs: with the thread's mask and the signals sent to it alone, and its own. What the
+/// thread held for the process goes back to it when the thread ends. Canary `exec-sig-handover-canary`.
 #[test]
-fn exec_hands_senders_over() {
+fn thread_signals_follow_exec() {
+    const HUP: u64 = 1;
     let _g = lock();
-    let from = task(3);
-    let to = task(4);
-    sig::post_thread(from, USR1, 4242);
-    sig::post_thread(from, CHLD, 0);
-    sig::hand_over(3, 4);
-    host::swap_tids(3, 4);
+    let lead = task(4);
+    let thread = task(3);
+    crate::group::LEAD[3].store(lead, std::sync::atomic::Ordering::SeqCst);
+    host::set_current(3);
+    sig::set_current_blocked(HUP);
+    sig::post_thread(thread, USR1, 4242);
+    sig::post_thread(lead, USR2, 777);
     host::set_current(4);
+    sig::set_current_suspend_saved(!0);
+    sig::set_current_restart(9);
+    sig::carry(3, 4);
+    assert_eq!(sig::current_blocked(), Some(HUP), "the new image has another mask than the thread that execs");
+    assert_eq!((sig::take_current_suspend_saved(), sig::take_current_restart()), (None, None), "the call the leader was in outlives the old image");
     let got = drain();
-    assert!(got.contains(&(USR1, 4242)) && got.contains(&(CHLD, 0)), "{got:?}");
-    let _ = to;
+    assert!(got.contains(&(USR1, 4242)), "a signal sent to the thread is lost: {got:?}");
+    assert!(got.contains(&(USR2, 777)), "one of the process is lost: {got:?}");
+    sig::detach(thread);
+    assert_eq!(drain(), vec![], "a signal is delivered twice");
+    crate::group::LEAD[3].store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// A signal is posted while its task blocks it. The count of the word every return reads must not fall for it: the task it
+/// falls for goes back to user mode with its own work pending. Mutant `signal-counted-late`.
+#[test]
+fn racing_block_undercounts_nobody() {
+    let _g = lock();
+    let tid = task(6);
+    host::set_current(6);
+    let fell = host::return_work::fell_by(|| sig::set_current_blocked(!0), || {
+        sig::post_thread(tid, USR1, 1);
+    });
+    assert_eq!(fell, 0, "another task's work was hidden");
 }
 
 #[test]

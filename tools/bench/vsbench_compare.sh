@@ -215,10 +215,15 @@
 # `getppid` (173, not listed) after installing the filter, and that run passes
 # only if the launcher dies there.
 set -u
+if [ "${1:-}" = --idle-wakeups ]; then
+    shift
+    exec python3 "$(dirname "$0")/vsbench_idle.py" "$@"
+fi
 # Outputs live under $AZOS_OUT (tools/lib/out_dir.py), never in the checkout.
 AZOS_OUT="${AZOS_OUT:-$(python3 "$(dirname "$0")/../lib/out_dir.py")}"; export AZOS_OUT
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+. "$REPO_ROOT/tools/lib/kconfiglib.sh"
 QEMU="${QEMU:-qemu-system-riscv64}"
 
 # ── VSBENCH_ICOUNT=1: measure instructions instead of nanoseconds ───────────
@@ -378,11 +383,15 @@ VSBENCH_SECCOMP="${VSBENCH_SECCOMP:-0}"
 #
 # A comma list of section keys (see `Lanes` in
 # userspace/bench/vsbench/src/bench_core.rs): ipc, mem, proc, thread, vdso,
-# ioring, shell, timer, net, tcp, switch, disk, uaccess, scale. `tcp` selects
+# ioring, shell, timer, net, tcp, switch, disk, uaccess, scale, chain, sched, cyclic, domain, idle.
+# `sched` (wake latency under load, hackbench) is part of an unfiltered run;
+# `cyclic` (real-time threads under load) runs only when named. `tcp` selects
 # only the TCP pass (VSBENCH_TCP below); `scale` (futex calls on several harts
-# at once, front memobj-multihart) runs ONLY when named, and means something
+# at once, front memobj-multihart) and `domain` (domain-share, domain-cap: AzOS Domains against cgroup v2 `cpu.weight` and `cpu.max`) run ONLY when named; `scale` means something
 # only at VSBENCH_SMP=4, the default here (see `scale_lanes` in main.rs for
-# what -icount does to it); the other keys filter the main boots. The floors and the unloaded yield always
+# what -icount does to it); `idle` (idle-wakeups/s, judged by
+# tools/bench/vsbench_idle_gate.py) runs only when named and adds its window
+# to WAIT_SECS; the other keys filter the main boots. The floors and the unloaded yield always
 # run. Unset (the default) changes nothing: no file is added to the AzOS disk
 # and no word to the Linux command line. Set, AzOS reads it from
 # /fat/VSBLANES.TXT in its own disk copy and Linux from init's environment.
@@ -428,11 +437,15 @@ if [ "$VSBENCH_GATE_ONLY" = "1" ]; then
     VSBENCH_TCP=0
 fi
 if [ -n "$VSBENCH_LANES" ]; then
-    printf '%s' "$VSBENCH_LANES" | grep -qE '^(ipc|mem|proc|thread|vdso|ioring|shell|timer|net|tcp|switch|disk|uaccess|scale|chain)(,(ipc|mem|proc|thread|vdso|ioring|shell|timer|net|tcp|switch|disk|uaccess|scale|chain))*$' \
-        || { echo "vsbench: VSBENCH_LANES=$VSBENCH_LANES: want a comma list of ipc,mem,proc,thread,vdso,ioring,shell,timer,net,tcp,switch,disk,uaccess,scale,chain" >&2; exit 1; }
+    printf '%s' "$VSBENCH_LANES" | grep -qE '^(ipc|mem|proc|thread|vdso|ioring|shell|timer|net|tcp|switch|disk|uaccess|scale|chain|sched|cyclic|domain|idle)(,(ipc|mem|proc|thread|vdso|ioring|shell|timer|net|tcp|switch|disk|uaccess|scale|chain|sched|cyclic|domain|idle))*$' \
+        || { echo "vsbench: VSBENCH_LANES=$VSBENCH_LANES: want a comma list of ipc,mem,proc,thread,vdso,ioring,shell,timer,net,tcp,switch,disk,uaccess,scale,chain,sched,cyclic,domain,idle" >&2; exit 1; }
     [ "$VSBENCH_SECCOMP" = "1" ] && { echo "vsbench: VSBENCH_LANES and VSBENCH_SECCOMP=1 do not mix" >&2; exit 1; }
     echo "vsbench: lanes filtered to: $VSBENCH_LANES" >&2
 fi
+# The idle lane's window (vdso.rs IDLE_WINDOW_NS).
+IDLE_WINDOW_S=30
+IDLE_ON=0
+printf ',%s,' "$VSBENCH_LANES" | grep -q ',idle,' && { IDLE_ON=1; WAIT_SECS=$((WAIT_SECS + IDLE_WINDOW_S)); }
 
 # ── VSBENCH_BENCH_FEATURES: extra cargo features of the vsbench binary ─────
 #
@@ -569,7 +582,7 @@ KP_FEATURES="vsbench-row${VSBENCH_PRODUCT_EXTRA_FEATURES:+,$VSBENCH_PRODUCT_EXTR
 [ -n "${VSBENCH_PRODUCT_EXTRA_FEATURES:-}" ] && echo "vsbench: CANARY/diagnostic product features: $KP_FEATURES" >&2
 # Both AzOS kernels are release builds (owner, round 65): the caller's
 # configuration (`$KCONFIG_CONFIG`, the gate's primary column; else
-# config/defconfigs/robot-sbc-riscv64-dev+qemu+linux+gui.config) with the kernel log level set to
+# config/defconfigs/robot-sbc-riscv64-dev+qemu+native+gui.config) with the kernel log level set to
 # VSBENCH_LOG_LEVEL, warn by default, so the numbers are those of a kernel
 # that prints only errors and refusals, not of the gate's debug console. A
 # diagnostic run that reads info lines from the boot log (e.g.
@@ -582,7 +595,7 @@ esac
 AZ_LEVEL="CONFIG_LOG_LEVEL_$(printf '%s' "$VSBENCH_LOG_LEVEL" | tr '[:lower:]' '[:upper:]')=y"
 AZ_CONFIG="$BENCH_TARGET/azos.config"
 mkdir -p "$BENCH_TARGET"
-{ grep -v 'LOG_LEVEL' "${KCONFIG_CONFIG:-$REPO_ROOT/config/defconfigs/robot-sbc-riscv64-dev+qemu+linux+gui.config}" \
+{ grep -v 'LOG_LEVEL' "${KCONFIG_CONFIG:-$REPO_ROOT/config/defconfigs/robot-sbc-riscv64-dev+qemu+native+gui.config}" \
     && echo "$AZ_LEVEL"; } >"$AZ_CONFIG.new" \
     && ( cd "$REPO_ROOT" && KCONFIG_CONFIG="$AZ_CONFIG.new" python3 -m olddefconfig >/dev/null 2>&1 ) \
     && grep -q "^$AZ_LEVEL\$" "$AZ_CONFIG.new" \
@@ -1021,6 +1034,11 @@ if [ -n "$L_LOG" ]; then
         echo "vsbench: a Linux lane failed:" >&2
         grep "FAIL rc=" "$L_LOG" >&2
         rc=1
+    fi
+    if [ "$IDLE_ON" = 1 ]; then
+        for k in "$KM_LOG" "$KP_LOG"; do
+            python3 "$REPO_ROOT/tools/bench/vsbench_idle_gate.py" "$k" "$L_LOG" || { echo "vsbench: idle-wakeups/s judge failed for $k" >&2; rc=1; }
+        done
     fi
 
     lane_values "$KM_LOG" azos >"$WORK/km.tsv.all"

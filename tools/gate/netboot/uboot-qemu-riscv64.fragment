@@ -24,3 +24,7 @@ CONFIG_RSA_VERIFY=y
 # CONFIG_EFI_LOADER is not set
 # CONFIG_CMD_BOOTEFI_SELFTEST is not set
 # CONFIG_UNIT_TEST is not set
+# Off: the rows use a serial console, DHCP and TFTP. A display brings bitmap
+# decoders (VIDEO_LOGO selects VIDEO_BMP_RLE8), wget brings a TCP stack.
+# CONFIG_VIDEO is not set
+# CONFIG_CMD_WGET is not set

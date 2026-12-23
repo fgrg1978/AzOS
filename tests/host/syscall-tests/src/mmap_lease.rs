@@ -2,8 +2,9 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 // Tests of the lease a shared file mapping holds on its `Cap<File>`; part of `mmap_file`.
 
+use super::harness::table_handle;
 use azos_abi::cap::CapHandle;
-use azos_caps::cap_store::{self, CapXfer};
+use azos_caps::cap_store;
 
 struct Hooks;
 
@@ -29,8 +30,8 @@ fn hooked(t: &Task) -> Hooks {
 
 fn revoke_cap(t: &Task, cap: u64) -> u64 {
     enter(t);
-    let h = cap_store::revoke_confirmed(t.tid, CapHandle::from_raw(cap as u32)).expect("revoke");
-    h.as_raw() as u64
+    let h = cap_store::revoke_confirmed(t.tid, table_handle(t.tid, cap as u64)).expect("revoke");
+    h.user_word(t.tid)
 }
 
 /// A leaf in `t`'s tables, looked up as another task: the owner's own lookup would fault the page in again.
@@ -46,10 +47,21 @@ fn booked(t: &Task, obj: u32) -> bool {
 }
 
 fn send_copy(from: &Task, to: &Task, cap: u64) -> u64 {
-    let mut out = [CapHandle::from_raw(0); 1];
-    let x = [CapXfer::new(CapHandle::from_raw(cap as u32), true)];
-    assert_eq!(cap_store::move_caps(from.tid, to.tid, &x, false, &mut out), Ok(1), "a copy of the file capability");
-    out[0].as_raw() as u64
+    use crate::file_ops::FileOps;
+    use azos_caps::cap::{derive_warrant, CapExt, DeriveSpec};
+    let h = table_handle(from.tid, cap);
+    let owner = cap_store::domain_key_of(from.tid);
+    let parent = azos_decision::warrant_ref(owner, h.slot().try_into().unwrap(), h.generation().try_into().unwrap());
+    let (fd, rights, warrant) = cap_store::with_table(from.tid, |t| {
+        let (_, rights, fd) = t.peek_raw(h).unwrap();
+        let (rights, warrant) = derive_warrant(parent, rights, &t.warrant_of(h).unwrap(), &DeriveSpec::SAME).unwrap();
+        t.note_child(h);
+        (fd, rights, warrant)
+    }).unwrap();
+    let fd = u32::try_from(Disk.dup(fd as i32)).expect("independent descriptor");
+    cap_store::with_table(to.tid, |t| {
+        t.grant_warranted(azos_abi::cap::ty::FILE, rights, fd, CapExt::NONE, warrant).unwrap()
+    }).unwrap().user_word(to.tid)
 }
 
 fn close_cap(t: &Task, cap: u64) {
@@ -89,6 +101,29 @@ fn revoke_ends_shared_mappings() {
 
     revoke_cap(&a, fb);
     assert!(!mapped(&a, ro) && !booked(&a, o_ro), "a read-only shared mapping ends with its capability as well");
+    drop(a);
+    clean();
+}
+
+/// One window of a file at two addresses of a process, with different access: a revoke ends both.
+/// Mutant `lease-sweeps-one-map`.
+#[test]
+fn revoke_ends_both_maps() {
+    let _g = serial();
+    clean();
+    fill_file(0, 2 * PAGE_SIZE);
+    let a = task(7261, 51);
+    let _h = hooked(&a);
+    let fa = open_as(&a, b'A', READ_WRITE);
+    let rw = mmap_ok(&a, fa, 2 * PAGE_SIZE, 0, RW, SHARED);
+    let ro = mmap_ok(&a, fa, 2 * PAGE_SIZE, 0, RO, SHARED);
+    let obj = touch(&a, rw);
+    assert_eq!(touch(&a, ro), obj, "one object behind both");
+    assert!(mapped(&a, rw) && mapped(&a, ro));
+
+    revoke_cap(&a, fa);
+    assert!(!mapped(&a, rw) && !mapped(&a, ro), "a second address outlives the revoke");
+    assert!(!booked(&a, obj), "nor is the process a holder of the object");
     drop(a);
     clean();
 }
@@ -182,7 +217,7 @@ fn revoke_before_booking_leaves_none() {
     static CAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     fn revoke_now() {
         let (who, cap) = (WHO.load(std::sync::atomic::Ordering::SeqCst), CAP.load(std::sync::atomic::Ordering::SeqCst));
-        cap_store::revoke_confirmed(who as u32, CapHandle::from_raw(cap as u32)).expect("revoke");
+        cap_store::revoke_confirmed(who as u32, table_handle(who as u32, cap as u64)).expect("revoke");
     }
     let _g = serial();
     clean();
@@ -262,7 +297,7 @@ fn revokers_return_after_every_hook() {
             let (gate, tid, pt) = (gate.clone(), t.tid, t.pt);
             std::thread::spawn(move || {
                 gate.wait();
-                let r = cap_store::revoke_confirmed(tid, CapHandle::from_raw(cap as u32));
+                let r = cap_store::revoke_confirmed(tid, table_handle(tid, cap as u64));
                 let live = azos_mm::vmm::translate_user(pt, va, false).is_some();
                 let held = azos_ipc::memobj::memobj_has_mapping_ref(tid, obj) == Ok(true);
                 (r, live, held)
@@ -282,7 +317,7 @@ fn revokers_return_after_every_hook() {
         assert_eq!(munmap_as(&b, vb, PAGE_SIZE), 0);
         for (t, r) in [(&a, ra.0), (&b, rb.0)] {
             if let Ok(h) = r {
-                close_cap(t, h.as_raw() as u64);
+                close_cap(t, h.user_word(t.tid));
             }
         }
     }
@@ -313,10 +348,10 @@ fn two_revokers_leave_no_mapping() {
             let gate = gate.clone();
             std::thread::spawn(move || {
                 gate.wait();
-                let r = cap_store::revoke_confirmed(tid, CapHandle::from_raw(fa as u32));
+                let r = cap_store::revoke_confirmed(tid, table_handle(tid, fa as u64));
                 let live = azos_mm::vmm::translate_user(pt, va, false).is_some();
                 let held = azos_ipc::memobj::memobj_has_mapping_ref(tid, oa) == Ok(true);
-                (r.ok().map(|h| h.as_raw() as u64), live, held)
+                (r.ok().map(|h| h.user_word(tid)), live, held)
             })
         };
         let (t1, t2) = (spawn(), spawn());
@@ -355,7 +390,7 @@ fn lease_paths_do_not_deadlock() {
     let va = mmap_ok(&a, fa, PAGE_SIZE, 0, RW, SHARED);
     let obj = touch(&a, va);
     azos_sched::set_current_user_pt(0);
-    let cur = Arc::new(AtomicU32::new(fa as u32));
+    let cur = Arc::new(core::sync::atomic::AtomicUsize::new(table_handle(a.tid, fa).to_word()));
     let (tid, other) = (a.tid, b.tid);
     let (tx, rx) = mpsc::channel();
     let spawn = |body: Box<dyn FnOnce() + Send>| {
@@ -368,17 +403,17 @@ fn lease_paths_do_not_deadlock() {
     let c = cur.clone();
     spawn(Box::new(move || {
         for _ in 0..400 {
-            if let Ok((id, _)) = crate::file_lease::enter(tid, 0, c.load(Ordering::SeqCst), &[obj], 0) {
+            if let Ok(id) = crate::file_lease::enter(tid, 0, c.load(Ordering::SeqCst), &[(obj, va)], 0) {
                 crate::file_lease::alive(id);
             }
-            crate::file_lease::forget_all(tid, &[obj]);
+            crate::file_lease::forget_all(tid, &[(obj, va)]);
         }
     }));
     let c = cur.clone();
     spawn(Box::new(move || {
         for _ in 0..400 {
-            match cap_store::revoke_confirmed(tid, CapHandle::from_raw(c.load(Ordering::SeqCst))) {
-                Ok(h) => c.store(h.as_raw(), Ordering::SeqCst),
+            match cap_store::revoke_confirmed(tid, CapHandle::from_word(c.load(Ordering::SeqCst)).expect("a table handle")) {
+                Ok(h) => c.store(h.to_word(), Ordering::SeqCst),
                 Err(_) => break,
             }
         }
@@ -386,7 +421,7 @@ fn lease_paths_do_not_deadlock() {
     let c = cur.clone();
     spawn(Box::new(move || {
         for _ in 0..400 {
-            if let Ok(l) = cap_store::derive_lease(tid, CapHandle::from_raw(c.load(Ordering::SeqCst)), 0x00FF_FFFF) {
+            if let Ok(l) = cap_store::derive_lease(tid, CapHandle::from_word(c.load(Ordering::SeqCst)).expect("a table handle"), 0x00FF_FFFF) {
                 cap_store::close_lease(tid, l);
             }
         }
@@ -427,7 +462,7 @@ fn forged_lease_ops_are_refused() {
     for (what, r) in [
         ("cap_close", crate::caps::sys_cap_close(lease)),
         ("close", crate::handlers::sys_close_typed(lease)),
-        ("cap_revoke", crate::caps::sys_cap_revoke(lease)),
+        ("cap_revoke", crate::caps::sys_cap_revoke(lease, &mut crate::dispatch::SyscallOut::new())),
         ("shm map", crate::ipc_handlers::sys_shm_map_typed(lease, 0)),
         ("shm protect", crate::ipc_handlers::sys_shm_map_typed(lease, SHM_MAP_OP_PROTECT)),
     ] {
@@ -441,6 +476,22 @@ fn forged_lease_ops_are_refused() {
     clean();
 }
 
+/// Exhaust the cache object's spare holder rows so a new mapping fails after lease admission.
+fn refuse_next_mapping(t: &Task, file: u64, obj: u32) {
+    use azos_ipc::memobj::{memobj_acquire_ref, memobj_release_ref, MAX_MEMOBJ_HOLDERS};
+    let mut held = 0;
+    while memobj_acquire_ref(t.tid, obj).is_ok() {
+        held += 1;
+        assert!(held < MAX_MEMOBJ_HOLDERS);
+    }
+    let slots = cap_store::occupied(t.tid);
+    assert_eq!(mmap_as(t, file, PAGE_SIZE, 0, RW, SHARED), Status::NoMemory.to_syscall_ret());
+    assert_eq!(cap_store::occupied(t.tid), slots, "the failed map leaves no lease slot");
+    for _ in 0..held {
+        memobj_release_ref(t.tid, obj).unwrap();
+    }
+}
+
 #[test]
 fn refused_remap_keeps_first_lease() {
     let _g = serial();
@@ -451,11 +502,15 @@ fn refused_remap_keeps_first_lease() {
     let fa = open_as(&a, b'A', READ_WRITE);
     let va = mmap_ok(&a, fa, PAGE_SIZE, 0, RW, SHARED);
     let obj = touch(&a, va);
-    assert!(mmap_as(&a, fa, PAGE_SIZE, 0, RW, SHARED) < 0, "a process maps an object once");
+    let second = mmap_ok(&a, fa, PAGE_SIZE, 0, RW, SHARED);
+    assert_ne!(second, va);
+    assert_eq!(touch(&a, second), obj);
+    refuse_next_mapping(&a, fa, obj);
     assert!(mapped(&a, va) && booked(&a, obj), "the refusal leaves the first mapping");
 
     revoke_cap(&a, fa);
     assert!(!mapped(&a, va) && !booked(&a, obj), "the first mapping is still under its lease");
+    assert!(!mapped(&a, second), "the same lease also revoked the second mapping");
     drop(a);
     clean();
 }
@@ -470,7 +525,7 @@ fn refused_map_takes_no_lease() {
     let (f1, f2) = (open_as(&a, b'A', READ_WRITE), open_as(&a, b'A', READ_WRITE));
     let va = mmap_ok(&a, f1, PAGE_SIZE, 0, RW, SHARED);
     let obj = touch(&a, va);
-    assert!(mmap_as(&a, f2, PAGE_SIZE, 0, RW, SHARED) < 0, "a process maps an object once");
+    refuse_next_mapping(&a, f2, obj);
 
     revoke_cap(&a, f2);
     assert!(mapped(&a, va) && booked(&a, obj), "the capability the mapping was not made through does not end it");

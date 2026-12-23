@@ -7,7 +7,7 @@
 pub use azos_limits::MAX_TASKS;
 
 use azos_arch::{ArchImpl, ArchPlatform};
-use core::sync::atomic::{AtomicU16, AtomicU32, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU16, AtomicU32, AtomicUsize, Ordering::Relaxed};
 
 /// The `fork()` hand-off register file, the ISA's own shape
 /// (`ArchPlatform::ForkRegs`): riscv64 the trap frame's `[u64; 32]` itself,
@@ -768,49 +768,30 @@ pub struct Task {
     /// unchanged. Zero-initialized = `Ready` + no stamp, which is the same
     /// default the two separate fields had.
     pub state_word: core::sync::atomic::AtomicU32,
-    /// `AtomicU32`, `Relaxed` — same treatment as `TASK_VALID` and the ring,
-    /// and for the same reason: `boost_ready_task` and
-    /// `restore_ready_task` write this field with
-    /// no `POOL_LOCK` or `CPU_LOCKS[cpu]` held (see their doc comments — the
-    /// donation protocol is deliberately lock-free), while `ring_claim_audit`,
-    /// `current_snapshot`, `task_census`, `ready_unqueued_ids`,
-    /// `find_best_cpu` and the SCHED-RT pick (`rt.rs`) all read it with no lock
-    /// either, several from the timer ISR. A plain `u32` read racing a plain
-    /// `u32` write is undefined behaviour regardless of outcome; `Relaxed`
-    /// legalises it without changing any caller's behaviour — every reader
-    /// already tolerated a stale value (this is a scheduling *hint* raced
-    /// against a live donation, not a value anything synchronises on), and
-    /// `AtomicU32::load/store(Relaxed)` compiles to the same `lw`/`sw` as the
-    /// plain field on RV64. Same size and alignment as `u32`, so this does
-    /// not move `base_priority` or anything declared after it.
+    /// `AtomicU32`, `Relaxed` — same treatment as `TASK_VALID` and the ring:
+    /// the wait graph's settle writes it under the slot lock, with no `POOL_LOCK`
+    /// or `CPU_LOCKS[cpu]` held, while `ring_claim_audit`, `current_snapshot`,
+    /// `task_census`, `ready_unqueued_ids`, `find_best_cpu` and the SCHED-RT pick
+    /// (`rt.rs`) read it with no lock, several from the timer ISR. A plain `u32`
+    /// read racing a plain `u32` write is undefined behaviour regardless of
+    /// outcome; `Relaxed` legalises it without changing any caller's behaviour:
+    /// every reader tolerates a stale value (a scheduling hint, not a value
+    /// anything synchronises on). Same size and alignment as `u32`.
     ///
-    /// Unlike `TASK_VALID`, converting this stayed inside `scheduler.rs`/
-    /// `task.rs` for a documented reason, not an assumption: `priority` is a
-    /// `pub` field, but nothing outside this crate ever names `Task` at all
-    /// (`azos_sched::task::Task` is reachable in principle — `task` is a
-    /// `pub mod` — but grepping the tree turns up zero uses of it outside
-    /// `crates/core/sched/`).
     /// Everything that reads a task's priority from outside `scheduler.rs`
     /// goes through a function here that already returns a plain `u32`
-    /// (`task_priority`) or a `kprintln!`
-    /// argument — no caller's signature changes.
+    /// (`task_priority`) or a `kprintln!` argument.
     pub priority:      core::sync::atomic::AtomicU32,
-    /// `AtomicU32` for the same reason as `priority`, and specifically
-    /// because of `priority`: `restore_ready_task` reads this field with no lock
-    /// to feed `priority`'s own atomic store (`TASKS[i].priority.store(
-    /// TASKS[i].base_priority, ..)`), and `restore_ready_task` does the same.
-    /// Both calls are on the unlocked donation path documented on `priority`.
-    /// Leaving `base_priority` a plain field would have meant `priority`'s
-    /// store — now legal in isolation — was still fed by a racing plain read
-    /// one expression to its right; converting `priority` without this one
-    /// would have moved the UB sideways rather than removed it. Written at
+    /// `AtomicU32` for the same reason as `priority`: the settle reads this field
+    /// with no lock to feed `priority`'s own atomic store, and a plain field would
+    /// have moved the UB sideways rather than removed it. Written at
     /// task creation (`task.base_priority = priority` in
     /// `try_task_create_init`, under `POOL_LOCK`, before the slot is
-    /// published) and,, once more by the task ITSELF when the
+    /// published) and once more by the task ITSELF when the
     /// autorun loader applies its topology row
     /// (`scheduler::set_current_sched_params`, interrupts off). Neither write
-    /// has a concurrent writer: the donation paths only READ this field.
-    pub base_priority: core::sync::atomic::AtomicU32,  // original priority (for PI restore)
+    /// has a concurrent writer: the settle only reads this field.
+    pub base_priority: core::sync::atomic::AtomicU32,  // the priority the task asked for, under any graph boost
     cpu_affinity:      core::sync::atomic::AtomicI8,  // -1 = any CPU, 0..NR_CPUS-1 = pinned to that hart; see `affinity`
     pub _pad:          [u8; 3],  // explicit padding for repr(C) alignment
 
@@ -840,8 +821,8 @@ pub struct Task {
     pub aspace:    azos_mm::aspace::SpaceSlot,
     pub user_brk:  u64,
     /// A Linux task's mmap cursor: the lowest address its mmap area has
-    /// handed out, 0 before the first (the area's ceiling,
-    /// `process::USER_MMAP_CEILING`). The area below it is vacant. One per
+    /// handed out; before the first, the base drawn at spawn or exec (Kconfig
+    /// `USER_ASLR`), or 0 (the area's ceiling, `process::USER_MMAP_CEILING`). The area below it is vacant. One per
     /// thread group, on the leader's slot, like the break.
     pub user_mmap_low: u64,
 
@@ -901,7 +882,7 @@ pub struct Task {
     // must move under one CAS. It is now bit 3 of `state_word`; see
     // [`sched_word`] for the full protocol and the history.
 
-    // == K-A15: fork() child hand-off, per-task instead of one global slot ==
+    // Child register hand-off, shared by spawn, thread creation and fork.
     //
     // `sys_fork_impl()` (parent) writes where the newly created child should
     // resume in userspace (entry PC + user SP + child's own SATP);
@@ -1001,63 +982,6 @@ pub struct Task {
     /// `process::take_current_task_exec_ctx` for the full safety argument.
     pub exec_old_space:  azos_mm::aspace::SpaceSlot,
 
-    // == priority-inheritance donation count ==
-    //
-    // Number of priority donations currently active on this task. Incremented by
-    // every `boost_ready_task`, decremented by the matching
-    // `restore_ready_task` — that pair is strictly balanced (one boost, one
-    // restore, per donor). `priority`
-    // returns to `base_priority` only when this reaches 0.
-    //
-    // Without it, restores clobber each other. Two donors boosting the same
-    // target each remember the priority they *observed* before boosting, and
-    // nothing forces them to restore in LIFO order — each waits on its own
-    // reply, and replies can come in any order. If the
-    // outer donor restores first it drops the target below the inner donor's
-    // level (reopening the very inversion that donation paid to avoid), and the
-    // inner donor then restores to a stale value, leaving the task boosted
-    // forever. Counting makes restore order irrelevant.
-    //
-    // The trade is deliberate: a task stays at the *highest* donation until the
-    // last donor leaves, so it can be over-boosted briefly. That is bounded and
-    // harmless; under-boosting reopens priority inversion and a leaked boost is
-    // permanent. Fail towards over-boosting.
-    //
-    // Atomic because `boost_ready_task`/`restore_ready_task` are a documented
-    // exception to this crate's POOL_LOCK discipline (see the module header):
-    // they touch `TASKS[]` without holding it. A plain `u32` read-modify-write
-    // would let two harts donating to the same task concurrently lose an
-    // increment, and an undercounted task restores early — reintroducing the
-    // exact clobber this field exists to prevent. It stays atomic (readers
-    // outside the donation lock), but its read-modify-write
-    // happens under the slot's donation lock, together with `priority`'s.
-    //
-    // `priority` is `AtomicU32` too (see its own doc), which closes the DATA
-    // RACE next to this one — the individual load and the individual store
-    // are each legal. Two donors racing each other are serialised by the
-    // donation lock, so both land: the task ends at the more urgent of the two.
-    //
-    // The window that used to stay open — a boost racing the LAST restore,
-    // landing between the restore's count-to-0 and its base-priority store
-    // and being overwritten by the base — is closed: every boost
-    // and restore of this pair (proxy and Mutex donors alike) runs
-    // under the slot's donation lock (`scheduler::DONATION_LOCKS`, protocol in
-    // `donation::boost_locked`/`restore_locked`), held across the run-queue
-    // re-bucketing and its IPI. The host suite forces that interleaving
-    // (`tests/host/sched-wake-tests`, `donation_race_tests`).
-    //
-    // Declared last by convention, not by necessity — and the difference
-    // matters, because the version of this note that said "everything above
-    // `task_satp` is layout-frozen against `TASK_SATP_OFFSET` in
-    // context_switch.S" was FALSE and caused a wrong fix. The
-    // assembly is handed that offset by `offset_of!` at the injection site
-    // (the `global_asm!` blocks in `kernel/src/main.rs`), so it cannot go stale. What the assert
-    // at the bottom of this file does is make a layout change deliberate.
-    // Appending is still the right habit: it keeps the diff of a new field to
-    // one place and the tripwire to one number. `AtomicU32` matches `u32` in
-    // size and alignment, and zero-init via `mem::zeroed()` is valid for it.
-    pub donation_count: core::sync::atomic::AtomicU32,
-
     /// K-C12 · `true` while this task occupies **exactly one** slot in
     /// **exactly one** per-CPU ready queue.
     ///
@@ -1091,8 +1015,7 @@ pub struct Task {
     /// silent starvation this field exists to prevent.
     ///
     /// Zero-init via `mem::zeroed()` gives `false`, which is correct: a fresh
-    /// task is in no queue. Declared after `donation_count` for the same
-    /// layout-freeze reason documented there. A word ([`QueuedFlag`]) since
+    /// task is in no queue. A word ([`QueuedFlag`]) since
     /// The claim is one `amoswap.w` instead of a masked byte AMO.
     pub queued: QueuedFlag,
 
@@ -1147,7 +1070,7 @@ pub struct Task {
     /// into this task. Appended at the end so `TASK_SATP_OFFSET` stays
     /// stable; all-zero (generation 0 never exists) is the empty memo.
     pub tlb_memo_word: u64,
-    pub tlb_memo_harts: u64,
+    pub tlb_memo_harts: azos_percpu::CpuMask,
     pub tlb_memo_gen: u32,
 
     /// Kconfig IPC_FASTPATH_RESUME (Chain E commit 9): this task's resume
@@ -1160,8 +1083,8 @@ pub struct Task {
     /// it, read under the dispatch claim; never read by a task's own code
     /// otherwise. `sp == 0` keeps the saved stack pointer. Appended at the
     /// end so `TASK_SATP_OFFSET` stays stable; all-zero is "none".
-    pub fast_resume_sp: usize,
-    pub fast_resume_pc: usize,
+    pub fast_resume_sp: AtomicUsize,
+    pub fast_resume_pc: AtomicUsize,
 
     /// What the task's personality keeps per task
     /// (`azos_personality::Personality::State`). Stored here, cleared for
@@ -1323,17 +1246,6 @@ impl Task {
     #[inline(always)]
     pub fn publish_tid(&self, tid: u32) {
         self.tid_word.store(tid, core::sync::atomic::Ordering::Release)
-    }
-
-    /// Exec from a thread: the two slots trade TIDs, under the pool lock.
-    #[inline(always)]
-    pub fn exchange_tid(&self, other: &Task) {
-        if cfg!(feature = "tid-exchange-canary") {
-            return;
-        }
-        let held = self.tid();
-        self.set_tid(other.tid());
-        other.set_tid(held);
     }
 
     /// Clear the TID of a slot whose publication is ordered by the caller's fence.

@@ -13,6 +13,11 @@ gate_rows_iommu_vt_d_registers_past_the_window_canary() {
 # every ISA; the mock holds the controller's side of it.
 host_job host_canary_row "iommu: vt-d registers past the window canary" iommu-tests vtd-window-canary \
     a_vtd_unit_whose_registers_leave_the_window_is_refused
+# A PC with several units: a function behind one nobody drives is held by nothing.
+host_job mutant_row "iommu: other unit's function held canary" iommu-other-unit-held
+host_job mutant_row "iommu: coverage overflow canary" iommu-cover-overflow
+host_job mutant_row "iommu: interrupt entry past the unit canary" iommu-intr-past-unit
+host_job mutant_row "dma: sibling thread cannot unmap canary" dma-unmap-thread-owner
 # A driver's own PCI function (`azos_pci::Function`, the kit's PciConfig):
 # its MSI programmed through it lands on that function, as over the kit's fake.
 host_job host_canary_row "pci: function view reaches its device canary" pci-tests function-is-dev0-canary function_view_matches_fake
@@ -24,10 +29,14 @@ host_job host_canary_row "virtio-pci: reset waits for status 0 canary" pci-tests
     reset_reports_a_silent_device
 host_job host_canary_row "pci: bus master cleared when failing closed canary" pci-tests master-left-on-canary \
     master_cleared_when_closed
+host_job host_canary_row "pci: an IOMMU closes every posture canary" pci-tests unit-fails-open-canary \
+    a_unit_closes_every_posture
 host_job host_canary_row "pci: bus master after settle canary" pci-tests master-left-on-canary \
     after_settle_only_unheld_clears
 host_job host_canary_row "pci: bus master boot pass canary" pci-tests master-left-on-canary \
     boot_pass_clears_endpoints_only
+host_job host_canary_row "pci: command writers share one path canary" pci-tests command-rmw-direct-canary \
+    command_writers_share_one_path
 host_job host_canary_row "virtio-pci: given-up device loses its bus master canary" pci-tests master-left-on-canary \
     give_up_turns_the_master_off_and_waits_for_the_reset
 } # gate rows
@@ -97,6 +106,8 @@ host_job host_canary_row "iommu: amd-vi block is never mode 0 canary" iommu-test
     amd_blocks_every_device_it_was_not_told_about_and_never_passes_through_zero
 host_job host_canary_row "dma: failed map frees unconfirmed block canary" dma-tests map-failed-frees-canary \
     a_block_whose_map_may_have_landed_stays_allocated_and_counted
+host_job host_canary_row "dma: ranged page source canary" dma-tests alloc-below-loop-canary \
+    ranged_source_skips_high_node
 } # gate rows
 
 # gate-slot: iommu_net_row_aarch64 10
@@ -154,9 +165,11 @@ gate_rows_x86_iommu_row() {
     # (DEVICE_FAIL_CLOSED=y, IOMMU_DOMAINS=1), `iommu_pool_verdict`. `boot`: one
     # NIC on a kernel built failing closed (`x86_fc_defconfig`),
     # `iommu_boot_verdict`; its canary builds `azos_iommu/translate-starts-open-canary`.
-    x86_iommu_row() { # x86_iommu_row <label> <qemu IOMMU device> <flavour> <PASS|CANARY> [bail|pool|boot]
+    x86_iommu_row() { # x86_iommu_row <label> <qemu IOMMU device> <flavour> <PASS|CANARY> [bail|pool|boot|measure]
         local label="$1" unit="$2" flavour="$3" expect="$4" mode="${5:-}" feats="dhcp-smoke" stop='DHCPSMOKE\]|KERNEL PANIC|\[X86-TRAP\]' armed="" bail=""
+        amd_vi_missing "$label" "$unit" && return
         case "$mode" in bail|pool) bail=1; [ "$expect" = CANARY ] && armed=iommu-fail-open ;; esac
+        [ "$mode" = measure ] && stop='\[MEASURE\] chain of|KERNEL PANIC|\[X86-TRAP\]'
         # A bail or pool row's kernel is its PASS row's: its canary is on the command line.
         local tdir="$expect"; [ -n "$bail" ] && tdir=PASS
         local def=config/defconfigs/robot-sbc-x86_64-dev+qemu+linux+pci.config
@@ -171,14 +184,14 @@ gate_rows_x86_iommu_row() {
             pool)
                 tdir=pool def="$CI_LOG_DIR/x86-${tag}.defconfig"
                 { cat config/defconfigs/robot-sbc-x86_64-dev+qemu+linux+pci.config; printf 'CONFIG_DEVICE_FAIL_CLOSED=y\nCONFIG_IOMMU_DOMAINS=1\n'; } >"$def" ;;
-            boot)
+            boot|measure)
                 tdir=fc def="$(x86_fc_defconfig)"
                 [ "$expect" = CANARY ] && feats="$feats,azos_iommu/translate-starts-open-canary" tdir=fc-open ;;
         esac
         rm -f "$kimg" "$kimg.features"
         # One target directory per feature set: the two PASS rows share theirs.
-        make x86_64 X86_64_DEFCONFIG="$def" X86_64_KCONFIG="$kcfg" \
-            X86_64_TARGET_DIR="$AZOS_OUT/target/x86_64-iommu-$tdir" X86_64_IMG="$kimg" X86_64_SELECT="$feats" >/dev/null 2>&1 \
+        logged make x86_64 X86_64_DEFCONFIG="$def" X86_64_KCONFIG="$kcfg" \
+            X86_64_TARGET_DIR="$AZOS_OUT/target/x86_64-iommu-$tdir" X86_64_IMG="$kimg" X86_64_SELECT="$feats" \
             && builtin printf '%s\n' "$feats" >"$kimg.features" \
             || { bad; echo "      make x86_64 ($def, $feats) did not build"; return; }
         if [ "$mode" = pool ] && { ! grep -qx 'CONFIG_DEVICE_FAIL_CLOSED=y' "$kcfg" || ! grep -qx 'CONFIG_IOMMU_DOMAINS=1' "$kcfg"; }; then
@@ -189,19 +202,46 @@ gate_rows_x86_iommu_row() {
         fi
         par_ready
         local X86_MACHINE=q35
-        x86_qemu "$kimg" "$log" 90 "$stop" -smp 1 -nic none -device "$unit" \
+        local -a iommu=()
+        [ -n "$unit" ] && iommu=(-device "$unit")
+        x86_qemu "$kimg" "$log" 90 "$stop" -smp 1 -nic none ${iommu[@]+"${iommu[@]}"} \
             -netdev user,id=net0 -device virtio-net-pci,netdev=net0,disable-legacy=on,iommu_platform=on \
             ${bail:+-netdev user,id=net1 -device virtio-net-pci,netdev=net1,disable-legacy=on,iommu_platform=on} \
             ${armed:+-append canary=$armed} \
             || { rm -f "$kimg" "$kimg.features"; return; }
         rm -f "$kimg" "$kimg.features"
         case "$mode" in
+            measure)
+                local found translated blocked=0 passed=0 outside
+                found="$(sed -n 's/.*\[PCI\] bus 0 enumeration: \([0-9][0-9]*\) function(s) found.*/\1/p' "$log")"
+                if ! [[ "$found" =~ ^[1-9][0-9]*$ ]]; then
+                    bad; echo "      missing PCI census: $log"; return
+                fi
+                outside=$found
+                if [ -n "$unit" ]; then
+                    grep -aqF "[IOMMU] $flavour at " "$log" || { bad; echo "      missing $flavour: $log"; return; }
+                    grep -aqE 'virtio-net-pci: translating$' "$log" || { bad; echo "      NIC did not translate: $log"; return; }
+                    translated="$(grep -acE '\[IOMMU\] .*: translating$' "$log")"
+                    passed="$(grep -acF 'DMA NOT translated (pass-through): the IOMMU itself' "$log")"
+                    blocked=$((found - translated - passed))
+                    outside=0
+                fi
+                if grep -aqF "[MEASURE] DMA posture 1: $blocked blocked, $passed pass-through, $outside without IOMMU, complete=true" "$log" &&
+                   grep -aqF '[MEASURE] chain of 4 stages' "$log"; then
+                    ok; rm -f "$log"
+                else
+                    bad; echo "      incomplete DMA measurement or unexpected PCI placements: $log"
+                fi ;;
             pool) iommu_pool_verdict "$log" "$flavour" "$expect" 'KERNEL PANIC|\[X86-TRAP\]' ;;
             bail) iommu_bail_verdict "$log" "$flavour" "$expect" 'KERNEL PANIC|\[X86-TRAP\]' ;;
             boot) iommu_boot_verdict "$log" "$flavour" "$expect" 'KERNEL PANIC|\[X86-TRAP\]' ;;
             *) iommu_net_verdict "$log" "$flavour" "$expect" 'KERNEL PANIC|\[X86-TRAP\]' ;;
         esac
     }
+    par "x86_64 iommu: measured DMA posture" x86_iommu_row "x86_64 iommu: measured DMA posture" \
+        amd-iommu,dma-remap=on amd-vi PASS measure
+    par "x86_64 iommu: measured DMA without unit" x86_iommu_row "x86_64 iommu: measured DMA without unit" \
+        "" none PASS measure
     par "x86_64 iommu: amd-vi translates the NIC" x86_iommu_row "x86_64 iommu: amd-vi translates the NIC" \
         amd-iommu,dma-remap=on amd-vi PASS
     par "x86_64 iommu: amd-vi refuses unmapped" x86_iommu_row "x86_64 iommu: amd-vi refuses unmapped" \
@@ -240,7 +280,7 @@ gate_rows_net_reset_row() {
             -drive "file=$disk,if=none,format=raw,id=hd0" -device virtio-blk-device,drive=hd0
             -netdev user,id=n0 -device virtio-net-device,netdev=n0)
         if [ "$isa" = riscv64 ]; then
-            "$QEMU" -machine virt -nographic -bios default -smp 2 -kernel "$kcopy" "${dev[@]}" <"$fifo" >"$log" 2>&1 &
+            "$QEMU_RV" -machine virt -nographic -bios default -smp 2 -kernel "$kcopy" "${dev[@]}" <"$fifo" >"$log" 2>&1 &
         else
             "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic -kernel "$kcopy" "${dev[@]}" <"$fifo" >"$log" 2>&1 &
         fi

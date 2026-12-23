@@ -19,7 +19,7 @@ pub(crate) fn orderly_reboot_smoke_task(_: usize) {
     azos_sched::task_block(azos_sched::WaitReason::Timer(t));
     let up_ms = azos_time::now() / (azos_time::TIMER_FREQ / 1000).max(1);
     kprintln!("[ORDERLY] smoke: sys_reboot at {} ms of uptime, before the boot is confirmed", up_ms);
-    azos_syscall::handlers::reboot_orderly();
+    let _ = azos_syscall::handlers::reboot_orderly();
 }
 
 /// Past the boot-good mark, so an unconfirmed boot's OTA void cannot hide a missing sync.
@@ -28,7 +28,7 @@ pub(crate) fn orderly_reboot_smoke_task(_: usize) {
 pub(crate) fn power_off_durability_smoke_task(_: usize) {
     use azos_time::{now, TIMER_FREQ};
     const BODY: &[u8] = b"durable-ok\n";
-    let past = (u64::from(azos_ota::OTA_BOOT_GOOD_DELAY_S) + 5) * TIMER_FREQ;
+    let past = (azos_ota::OTA_BOOT_GOOD_BY_S + 5) * TIMER_FREQ;
     while now() < past {
         azos_sched::task_block(azos_sched::WaitReason::Timer(past));
     }
@@ -42,7 +42,7 @@ pub(crate) fn power_off_durability_smoke_task(_: usize) {
     }
     let (dirty, _) = azos_fs::fat32_writeback_dirty();
     kprintln!("[ORDERLY] smoke: /fat/DURSMOKE.TXT written ({} dirty cache lines), power-off now", dirty);
-    azos_syscall::handlers::power_off_orderly();
+    let _ = azos_syscall::handlers::power_off_orderly();
 }
 
 /// Past the boot-good mark, queue a latching e-stop with the flusher held and no wake.
@@ -51,7 +51,7 @@ pub(crate) fn power_off_durability_smoke_task(_: usize) {
 pub(crate) fn orderly_drain_smoke_task(_: usize) {
     use azos_actuation::logger;
     use azos_time::{now, TIMER_FREQ};
-    let past = (u64::from(azos_ota::OTA_BOOT_GOOD_DELAY_S) + 5) * TIMER_FREQ;
+    let past = (azos_ota::OTA_BOOT_GOOD_BY_S + 5) * TIMER_FREQ;
     while now() < past {
         azos_sched::task_block(azos_sched::WaitReason::Timer(past));
     }
@@ -68,7 +68,7 @@ pub(crate) fn orderly_drain_smoke_task(_: usize) {
         return;
     }
     kprintln!("[ORDERLY] drain smoke: record queued, power-off now");
-    azos_syscall::handlers::power_off_orderly();
+    let _ = azos_syscall::handlers::power_off_orderly();
 }
 
 /// Safe-mode boot: actuators must refuse, and BOOTMETA stays unconfirmed past the boot-good mark.

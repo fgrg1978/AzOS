@@ -65,11 +65,15 @@ config PKG_MAX_IMAGES
     range 1 64
     default 8
     help
-      Every image of a package is a program with exactly one row, so this is
-      also the most rows one package adds to the topology. The metadata parser
-      keeps a table of this many images on its stack.
+      Every image of a package runs under exactly one row, its own or the one
+      of another image of the package, so this is also the most rows one
+      package adds to the topology. The metadata parser keeps a table of this
+      many images on its stack. The boot binds each image of the applied
+      packages by its SHA-256: at most PKG_MAX_STAGED x PKG_MAX_IMAGES
+      entries, asked in digest order.
 
-      Cost: stack per entry while a package is read, either ISA.
+      Cost: stack per entry while a package is read, and one entry of the
+      digest table on the heap per image of an applied package, any ISA.
 
 config PKG_MAX_STAGED
     int "Packages staged at once"
@@ -121,7 +125,8 @@ config PKG_MAX_API
 config PKG_FETCH_TFTP
     bool "Installer may fetch a package from a TFTP server (development builds)"
     depends on BUILD_TYPE_DEV && USERSPACE_PKGD
-    default y
+    default y if SECURITY_GENERAL
+    default n
     help
       `pkg fetch` gets a package, and `pkg fetch-update` a whole-system update
       bundle, from the source the rows in /fat/PKG/SOURCE.CFG describe: a
@@ -165,7 +170,7 @@ config PKG_INDEX_MAX_ENTRIES
 config FS_PKG_DIR_RESERVED
     bool "Only the package installer's own tree may change /fat/PKG"
     depends on USERSPACE_PKGD
-    default y if PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE || PRESET_IOT_HMI || PRESET_GATEWAY || PRESET_DESKTOP || PRESET_SERVER || PRESET_GENERIC
+    default y
     help
       The installer (PKGD.ELF) keeps its state in /fat/PKG on the boot
       volume: staged packages, its journal, the stored index with the serial
@@ -181,11 +186,12 @@ config FS_PKG_DIR_RESERVED
       holds; reading is not restricted. The shell and the tools can no longer
       rewrite the installer's state, whoever started them.
 
-      On in every preset that carries the installer.
+      On wherever the installer is built, whatever the posture.
 
 config PKG_TLS13_ONLY
     bool "The installer's HTTPS package source speaks TLS 1.3 only"
     depends on USERSPACE_PKGD
+    default y if !SECURITY_GENERAL
     default y if PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE || PRESET_IOT_HMI || PRESET_GATEWAY || PRESET_DESKTOP || PRESET_SERVER
     help
       The pinned client the installer fetches packages with (`pkg fetch`:
@@ -197,14 +203,15 @@ config PKG_TLS13_ONLY
       this on the client offers 1.3 and nothing else: a source whose server
       speaks only 1.2 is refused as a TLS failure and has to be updated.
 
-      On in every preset that carries the installer but the general one,
-      which evaluates against whatever server the developer has.
+      On in every posture above General and in the presets that carry the
+      installer; a generic General image evaluates against whatever server
+      the developer has.
 
 config PKG_SEC_FLOOR_ENFORCE
     bool "Refuse to launch a program of a package installed below its security floor"
     depends on USERSPACE_PKGD
     # cargo-feature: pkg-sec-floor
-    default n if BUILD_TYPE_DEV
+    default n if BUILD_TYPE_DEV && SECURITY_GENERAL
     default y
     help
       The signed repository index can declare, per package, the lowest version
@@ -217,9 +224,9 @@ config PKG_SEC_FLOOR_ENFORCE
       way out is `pkg upgrade`, which installs the fixed version through the
       normal signed path.
 
-      On by default in every release and certifiable build (and so in the
-      hardened presets, which are release); off in development builds, where a
-      stale package is a nuisance and not a hole.
+      On by default in every release and certifiable build and in every
+      posture above General; off in a General development build, where a stale
+      package is a nuisance and not a hole.
       With it off nothing is refused: the report still names the package.
 
       The slot of each signer's index is judged against what the device

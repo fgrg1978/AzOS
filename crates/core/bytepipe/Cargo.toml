@@ -8,3 +8,9 @@ description = "The POSIX byte pipe over the azos_rings byte ring in a Cap<Shm> r
 
 [dependencies]
 azos_rings = { workspace = true }
+
+# What a crate inside the std build graph (azos_stdrt) names core by; unused outside it.
+core = { version = "1.0.0", optional = true, package = "rustc-std-workspace-core" }
+
+[features]
+rustc-dep-of-std = ["core", "azos_rings/rustc-dep-of-std"]

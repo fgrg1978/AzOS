@@ -56,6 +56,24 @@ impl Tap {
     }
 }
 
+/// A record that cannot have the rate cap is held and counted, and the call returns.
+#[test]
+fn seclog_busy_cap_holds() {
+    let _g = guard();
+    clock();
+    TIME.store(TIME.load(Ordering::Relaxed) + 10_000, Ordering::Relaxed);
+    let mic = SecClass::Microphone as usize;
+    let before = azos_decision::security_tally().1[mic];
+    let mut t = Tap::new();
+    azos_decision::set_irqs_off(|_| {});
+    t.record(Rule::AudioCapture, Verdict::Admit, 91, [1, 2, 3]);
+    azos_decision::set_irqs_off(|f| f());
+    assert_eq!(t.events(), vec![]);
+    assert_eq!(azos_decision::security_tally().1[mic], before + 1);
+    t.record(Rule::AudioCapture, Verdict::Admit, 91, [1, 2, 3]);
+    assert_eq!(t.events().len(), 1);
+}
+
 /// Test clock in milliseconds, moved by hand.
 static TIME: AtomicU64 = AtomicU64::new(1);
 

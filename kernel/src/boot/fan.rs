@@ -48,10 +48,7 @@ impl BoardFans {
     pub(crate) fn with(wired: &[Wired]) -> Self {
         let mut b = Self::NONE;
         for (slot, w) in b.fans.iter_mut().zip(wired) {
-            *slot = claim(*w, 0);
-            if let Some(w) = slot {
-                start(w);
-            }
+            *slot = claim(*w, 0).filter(|w| started(w, 0));
         }
         b
     }
@@ -65,12 +62,13 @@ impl BoardFans {
                 continue;
             };
             let w = Wired { ch, supply: node.supply_gpio.and_then(|l| line_pin(&l).map(|p| (p, l.active_high))), tach: node.tach_gpio.and_then(|l| tach_pin(&l)) };
-            b.fans[k] = claim(w, k);
-            if let Some(w) = &b.fans[k] {
+            b.fans[k] = claim(w, k).filter(|w| {
                 if node.period_ns != 0 && azos_drv_actuator::pwm::pwm_set_period(w.ch, node.period_ns) != 0 {
                     kprintln!("[THERMAL] fan {}: PWM channel {} refused the period {} ns", k, w.ch, node.period_ns);
                 }
-                start(w);
+                started(w, k)
+            });
+            if let Some(w) = &b.fans[k] {
                 kprintln!(
                     "[THERMAL] fan {}: PWM channel {}, supply {}, tachometer {}",
                     k, w.ch, if w.supply.is_some() { "switched" } else { "fixed" },
@@ -99,7 +97,7 @@ fn claim(mut w: Wired, k: usize) -> Option<Wired> {
     }
     if let Some(pin) = w.tach {
         let counted = azos_drv_gpio::claim::claim(pin) && {
-            let _ = azos_drv_gpio::gpio::gpio_irq_route(super::blk_irq::enable_line);
+            let _ = azos_drv_gpio::gpio::gpio_irq_route(super::line_handlers::enable_gpio_line);
             azos_drv_gpio::gpio::gpio_count_arm(pin)
         };
         if !counted {
@@ -111,13 +109,18 @@ fn claim(mut w: Wired, k: usize) -> Option<Wired> {
 }
 
 /// Supply on, output enabled, full duty until the first command: the fan runs while the heat is unknown.
-fn start(w: &Wired) {
-    if let Some((pin, high)) = w.supply {
-        let _ = azos_drv_gpio::gpio::gpio_set_direction(pin, azos_drv_gpio::gpio::GpioDir::Output);
-        let _ = azos_drv_gpio::gpio::gpio_write(pin, high as u32);
+/// A fan whose supply, duty or enable was refused is not driven: the framework sees no fan rather than one that does not turn.
+fn started(w: &Wired, k: usize) -> bool {
+    let supply = w.supply.is_none_or(|(pin, high)| {
+        azos_drv_gpio::gpio::gpio_set_direction(pin, azos_drv_gpio::gpio::GpioDir::Output) == 0
+            && azos_drv_gpio::gpio::gpio_write(pin, high as u32) == 0
+    });
+    let duty = azos_drv_actuator::pwm::pwm_set_duty_pct(w.ch, 100) == 0;
+    let enable = azos_drv_actuator::pwm::pwm_enable(w.ch) == 0;
+    if !(supply && duty && enable) {
+        kprintln!("[THERMAL] fan {}: start refused (supply {}, duty {}, enable {}): not driven", k, supply, duty, enable);
     }
-    let _ = azos_drv_actuator::pwm::pwm_set_duty_pct(w.ch, 100);
-    let _ = azos_drv_actuator::pwm::pwm_enable(w.ch);
+    supply && duty && enable
 }
 
 #[cfg(feature = "starfive")]
@@ -164,13 +167,12 @@ fn duty_pct(duty: u8) -> u32 {
 impl FanActuator for BoardFans {
     fn set_fan(&mut self, fan: u8, out: FanOut) -> Result<(), ActuateError> {
         let w = self.fans.get(fan as usize).copied().flatten().ok_or(ActuateError::Unsupported)?;
-        let supply = |on: bool| {
-            if let Some((pin, high)) = w.supply {
-                let _ = azos_drv_gpio::gpio::gpio_write(pin, (on == high) as u32);
-            }
+        let supply = |on: bool| match w.supply {
+            Some((pin, high)) if azos_drv_gpio::gpio::gpio_write(pin, (on == high) as u32) != 0 => Err(ActuateError::Refused),
+            _ => Ok(()),
         };
         if out.power {
-            supply(true);
+            supply(true)?;
         }
         if azos_drv_actuator::pwm::pwm_set_duty_pct(w.ch, duty_pct(out.duty)) != 0 {
             return Err(ActuateError::Refused);
@@ -179,7 +181,7 @@ impl FanActuator for BoardFans {
             if w.supply.is_none() {
                 return Err(ActuateError::Unsupported);
             }
-            supply(false);
+            supply(false)?;
         }
         Ok(())
     }

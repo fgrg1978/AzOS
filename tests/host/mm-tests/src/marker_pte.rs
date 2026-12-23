@@ -57,22 +57,18 @@ use super::zpool::{
 };
 use azos_arch::mmu::{Pte, PteFlags};
 use azos_arch_api::PAGE_SIZE;
-use std::alloc::{alloc, dealloc, Layout};
 use std::collections::HashMap;
-use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 struct Heap;
 
 impl Backing for Heap {
-    fn alloc(&self, bytes: usize) -> Option<NonNull<u8>> {
-        // SAFETY: a non-zero size.
-        NonNull::new(unsafe { alloc(Layout::from_size_align(bytes, 4096).unwrap()) })
+    fn alloc(&self, bytes: usize) -> Option<&'static mut [u8]> {
+        Some(super::zpool_rows::segment(bytes))
     }
-    fn free(&self, p: NonNull<u8>, bytes: usize) {
-        // SAFETY: `p` came from `alloc` above with this layout.
-        unsafe { dealloc(p.as_ptr(), Layout::from_size_align(bytes, 4096).unwrap()) }
+    fn free(&self, seg: &'static mut [u8]) {
+        super::zpool_rows::drop_segment(seg);
     }
 }
 

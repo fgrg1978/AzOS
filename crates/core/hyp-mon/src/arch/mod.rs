@@ -6,6 +6,7 @@ pub mod its;
 pub mod kdf;
 pub mod keys;
 pub mod mmu;
+pub mod ops;
 pub mod pin;
 pub mod pt;
 pub mod ptcheck;
@@ -20,6 +21,9 @@ pub mod psci;
 pub const MAX_PES: usize = 8;
 
 pub const STACK_SIZE: usize = 64 * 1024;
+
+/// Device gigabytes (`CONFIG_HYP_MON_DEVICE_GIBS`). The monitor's own gigabyte must not be one: exclusives need Normal memory.
+pub const DEVICE_GIBS: u64 = azos_hyp_api::parse_gib_mask(env!("AZOS_HYP_MON_DEVICE_GIBS"));
 
 extern "C" {
     static _hyp_image_start: u8;

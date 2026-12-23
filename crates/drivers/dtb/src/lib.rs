@@ -111,11 +111,11 @@ pub struct DtbInfo {
     pub isa_sstc: bool,
     /// Every enabled hart declares Zicboz. The kernel probes `cbo.zero` before using it.
     pub isa_zicboz: bool,
-    /// `cpu@0`'s `riscv,cboz-block-size` in bytes. Zero means unknown.
+    /// The smallest `riscv,cboz-block-size` over the enabled CPUs, in bytes. Zero: some CPU states none.
     pub cboz_block_size: u32,
     /// Every enabled hart declares Zicbom. The kernel probes cache-block management before use.
     pub isa_zicbom: bool,
-    /// `riscv,cbom-block-size` from `/cpus/cpu@0`: the block size in bytes the
+    /// The smallest `riscv,cbom-block-size` over the enabled CPUs: the block size in bytes the
     /// cache-block management instructions operate on. `0`: absent or
     /// malformed, never to be guessed.
     pub cbom_block_size: u32,
@@ -443,6 +443,35 @@ unsafe fn parse_header(base: *const u8) -> Option<FdtHeader> {
     })
 }
 
+/// Where the blocks of a blob are. Every later bound is one of these.
+struct Extents {
+    struct_off: usize,
+    strings_off: usize,
+    strings_end: usize,
+    totalsize: usize,
+}
+
+/// The extents a header declares, `None` for a null pointer, a version before 16 or a block outside the blob.
+///
+/// # Safety
+/// Same precondition as [`dtb_parse`].
+unsafe fn checked_extents(ptr: *const u8) -> Option<Extents> {
+    if ptr.is_null() {
+        return None;
+    }
+    let hdr = parse_header(ptr)?;
+    let totalsize = hdr.totalsize as usize;
+    let struct_off = hdr.off_dt_struct as usize;
+    let strings_off = hdr.off_dt_strings as usize;
+    // Two `u32` can overflow a 32-bit `usize`. A strings block may end exactly at the last byte: dtc lays it out so.
+    let strings_end = strings_off.checked_add(hdr.size_dt_strings as usize)?;
+    let sound = hdr.version >= 16
+        && (FDT_HEADER_SIZE..=MAX_DTB_SIZE).contains(&totalsize)
+        && struct_off < totalsize
+        && strings_end <= totalsize;
+    sound.then_some(Extents { struct_off, strings_off, strings_end, totalsize })
+}
+
 // ---------------------------------------------------------------
 // Structure-block walker
 // ---------------------------------------------------------------
@@ -470,13 +499,15 @@ struct Walker {
     in_memory: bool,
     in_cpus: bool,
     in_cpu_child: bool,
-    /// Block sizes come from `cpu@0`. ISA flags are intersected across enabled CPUs.
-    in_cpu0: bool,
     /// [`isa_bits`] of the ISA properties of the `cpu@` node being read.
     cpu_isa: Option<u32>,
     /// What every enabled `cpu@` node so far declares.
     cpus_isa: u32,
     cpus_isa_seen: bool,
+    /// `cpu_isa` of each entry of `cpu_reg`.
+    cpu_isas: [u32; MAX_CPU_REG],
+    /// And its `cbo_blocks`.
+    cpu_cbo_blocks: [[u32; 2]; MAX_CPU_REG],
     /// True when we are inside a node whose name starts with
     /// "serial" or "uart" at any depth.
     in_uart: bool,
@@ -534,6 +565,10 @@ struct Walker {
     cpu_disabled: bool,
     /// That node's `reg` went into `cpu_reg`.
     cpu_reg_taken: bool,
+    /// `riscv,cboz-block-size` and `riscv,cbom-block-size` of the `cpu@` node being read.
+    cbo_blocks: [u32; 2],
+    /// The smallest over the CPUs read so far ([`smaller_blocks`]).
+    cbo_shared: Option<[u32; 2]>,
 
     /// [`dtb_pci_host`]'s per-node scratch and result.
     pci: PciScratch,
@@ -548,15 +583,94 @@ struct Walker {
 /// Enabled CPUs beyond this many are counted, but their `reg` values are omitted.
 pub const MAX_CPU_REG: usize = azos_limits::NR_CPUS;
 
+/// The cache blocks `[cboz, cbom]` of the CPUs so far and of one more: the smallest, since a smaller step still covers a larger
+/// block. One CPU that states none leaves 0, which is "do not use".
+fn smaller_blocks(shared: Option<[u32; 2]>, hart: [u32; 2]) -> [u32; 2] {
+    shared.map_or(hart, |s| [s[0].min(hart[0]), s[1].min(hart[1])])
+}
+
 impl Walker {
+    /// Walk the blob at `ptr` to its end or to where it is malformed. A walk that stopped inside a `cpu@` node still
+    /// commits what it read of it.
+    ///
+    /// # Safety
+    /// Same precondition as [`dtb_parse`].
+    unsafe fn walked(ptr: *const u8) -> Option<Self> {
+        let Extents { struct_off, strings_off, strings_end, totalsize } = checked_extents(ptr)?;
+        let mut walker = Walker {
+            base: ptr,
+            struct_off,
+            strings_off,
+            strings_end,
+            totalsize,
+            cursor: 0,
+            depth: 0,
+            info: DtbInfo::zeroed(),
+            in_memory: false,
+            in_cpus: false,
+            in_cpu_child: false,
+            cpu_isa: None,
+            cpus_isa: !0,
+            cpus_isa_seen: false,
+            cpu_isas: [0; MAX_CPU_REG],
+            cpu_cbo_blocks: [[0; 2]; MAX_CPU_REG],
+            in_uart: false,
+            in_intc: false,
+            aia_kind: 0,
+            aia_reg: 0,
+            aia_num_field: 0,
+            aia_has_children: false,
+            aia_s_ext: false,
+            aia_guest_bits: 0,
+            intc_is_plic: false,
+            address_cells: 2,
+            size_cells: 1,
+            cells_stack: [(2, 1); 8],
+            uart_depth: 0,
+            intc_depth: 0,
+            cpu_reg: [0u64; MAX_CPU_REG],
+            cpu_reg_count: 0,
+            cpu_disabled: false,
+            cpu_reg_taken: false,
+            cbo_blocks: [0; 2],
+            cbo_shared: None,
+            pci: PciScratch::NEW,
+            pci_host: None,
+            #[cfg(not(target_arch = "riscv64"))]
+            con: ConsoleScratch::NEW,
+            #[cfg(not(target_arch = "riscv64"))]
+            pl011: None,
+        };
+        walker.walk();
+        walker.commit_cpu_isa();
+        walker.commit_cbo_blocks();
+        Some(walker)
+    }
+
     /// The `cpu@` node ends. A task may run on any CPU that runs at all, so the
     /// ISA reported is what they all declare, and one that declares none has none.
     fn commit_cpu_isa(&mut self) {
         if self.in_cpu_child && !self.cpu_disabled {
-            self.cpus_isa &= self.cpu_isa.unwrap_or(0);
+            let isa = self.cpu_isa.unwrap_or(0);
+            self.cpus_isa &= isa;
             self.cpus_isa_seen = true;
+            if self.cpu_reg_taken {
+                self.cpu_isas[self.cpu_reg_count - 1] = isa;
+            }
         }
         self.cpu_isa = None;
+    }
+
+    fn commit_cbo_blocks(&mut self) {
+        if !self.in_cpu_child || self.cpu_disabled {
+            return;
+        }
+        if self.cpu_reg_taken {
+            self.cpu_cbo_blocks[self.cpu_reg_count - 1] = self.cbo_blocks;
+        }
+        let shared = smaller_blocks(self.cbo_shared, self.cbo_blocks);
+        self.cbo_shared = Some(shared);
+        [self.info.cboz_block_size, self.info.cbom_block_size] = shared;
     }
 
     /// # Safety
@@ -685,7 +799,7 @@ impl Walker {
         if self.depth == 3 && self.in_cpus {
             if starts_with(self.base, name_off, end, b"cpu@") {
                 self.in_cpu_child = true;
-                self.in_cpu0 = streq(self.base, name_off, end, b"cpu@0");
+                self.cbo_blocks = [0; 2];
                 self.info.num_cpus += 1;
                 self.cpu_disabled = false;
                 self.cpu_reg_taken = false;
@@ -731,6 +845,7 @@ impl Walker {
         }
         if self.depth == 3 {
             self.commit_cpu_isa();
+            self.commit_cbo_blocks();
             if self.in_cpu_child && self.cpu_disabled {
                 // Not a CPU of this boot: out of the count and the `reg` list.
                 self.info.num_cpus -= 1;
@@ -739,7 +854,6 @@ impl Walker {
                 }
             }
             self.in_cpu_child = false;
-            self.in_cpu0 = false;
         }
         if self.in_uart && self.depth == self.uart_depth {
             self.in_uart = false;
@@ -866,14 +980,12 @@ impl Walker {
                 return true;
             }
         }
-        if self.depth == 3 && self.in_cpu_child && self.in_cpu0 {
-            if self.prop_name_eq(nameoff, b"riscv,cboz-block-size") && prop_len == 4 {
-                self.info.cboz_block_size = read_be32(self.base, data_off);
-                return true;
-            }
-            if self.prop_name_eq(nameoff, b"riscv,cbom-block-size") && prop_len == 4 {
-                self.info.cbom_block_size = read_be32(self.base, data_off);
-                return true;
+        if self.depth == 3 && self.in_cpu_child && prop_len == 4 {
+            for (i, name) in [b"riscv,cboz-block-size", b"riscv,cbom-block-size"].into_iter().enumerate() {
+                if self.prop_name_eq(nameoff, name) {
+                    self.cbo_blocks[i] = read_be32(self.base, data_off);
+                    return true;
+                }
             }
         }
 
@@ -1381,69 +1493,8 @@ pub fn dma_ranges_window(ranges: &[u8], child_ac: u32, parent_ac: u32, size_cell
 /// # Safety
 /// Same precondition as [`dtb_parse`].
 pub unsafe fn dtb_pci_host(ptr: *const u8) -> Option<PciHost> {
-    if ptr.is_null() {
-        return None;
-    }
-    let hdr = unsafe { parse_header(ptr) }?;
-    if hdr.magic != FDT_MAGIC || hdr.version < 16 {
-        return None;
-    }
-    let totalsize = hdr.totalsize as usize;
-    if totalsize < FDT_HEADER_SIZE || totalsize > MAX_DTB_SIZE {
-        return None;
-    }
-    let struct_off = hdr.off_dt_struct as usize;
-    if struct_off >= totalsize {
-        return None;
-    }
-    let strings_off = hdr.off_dt_strings as usize;
-    let strings_end = strings_off.checked_add(hdr.size_dt_strings as usize)?;
-    if strings_end > totalsize {
-        return None;
-    }
-
-    let mut walker = Walker {
-        base: ptr,
-        struct_off,
-        strings_off,
-        strings_end,
-        totalsize,
-        cursor: 0,
-        depth: 0,
-        info: DtbInfo::zeroed(),
-        in_memory: false,
-        in_cpus: false,
-        in_cpu_child: false,
-        in_cpu0: false,
-        cpu_isa: None,
-        cpus_isa: !0,
-        cpus_isa_seen: false,
-        in_uart: false,
-        in_intc: false,
-        aia_kind: 0,
-        aia_reg: 0,
-        aia_num_field: 0,
-        aia_has_children: false,
-        aia_s_ext: false,
-        aia_guest_bits: 0,
-        intc_is_plic: false,
-        address_cells: 2,
-        size_cells: 1,
-        cells_stack: [(2, 1); 8],
-        uart_depth: 0,
-        intc_depth: 0,
-        cpu_reg: [0u64; MAX_CPU_REG],
-        cpu_reg_count: 0,
-        cpu_disabled: false,
-        cpu_reg_taken: false,
-        pci: PciScratch::NEW,
-        pci_host: None,
-        #[cfg(not(target_arch = "riscv64"))]
-        con: ConsoleScratch::NEW,
-        #[cfg(not(target_arch = "riscv64"))]
-        pl011: None,
-    };
-    walker.walk();
+    // SAFETY: the caller's contract.
+    let mut walker = unsafe { Walker::walked(ptr) }?;
     // As `dtb_pl011_irq`: a walk that stopped inside the node still commits
     // what it read in full.
     walker.pci_commit();
@@ -1664,26 +1715,7 @@ struct TokCursor {
 
 impl TokCursor {
     unsafe fn new(ptr: *const u8) -> Option<Self> {
-        if ptr.is_null() {
-            return None;
-        }
-        let hdr = unsafe { parse_header(ptr) }?;
-        if hdr.version < 16 {
-            return None;
-        }
-        let totalsize = hdr.totalsize as usize;
-        if totalsize < FDT_HEADER_SIZE || totalsize > MAX_DTB_SIZE {
-            return None;
-        }
-        let struct_off = hdr.off_dt_struct as usize;
-        if struct_off >= totalsize {
-            return None;
-        }
-        let strings_off = hdr.off_dt_strings as usize;
-        let strings_end = strings_off.checked_add(hdr.size_dt_strings as usize)?;
-        if strings_end > totalsize {
-            return None;
-        }
+        let Extents { struct_off, strings_off, strings_end, totalsize } = unsafe { checked_extents(ptr) }?;
         Some(Self { base: ptr, struct_off, strings_off, strings_end, totalsize, cursor: 0, name_off: 0, name_len: 0 })
     }
 
@@ -1922,98 +1954,7 @@ pub unsafe fn dtb_irq_triggers(ptr: *const u8, ctrl: IrqController) -> Option<Ir
 /// defensive against a hostile or truncated blob; this first 40 bytes is
 /// not, and cannot be.
 pub unsafe fn dtb_parse(ptr: *const u8) -> Option<DtbInfo> {
-    if ptr.is_null() {
-        return None;
-    }
-
-    let hdr = parse_header(ptr)?;
-    if hdr.magic != FDT_MAGIC {
-        return None;
-    }
-    // Minimal sanity: version >= 16 (the oldest version we support).
-    if hdr.version < 16 {
-        return None;
-    }
-
-    // Every subsequent per-read check relies on the extents in this header.
-    let totalsize = hdr.totalsize as usize;
-    if totalsize < FDT_HEADER_SIZE {
-        return None;
-    }
-    if totalsize > MAX_DTB_SIZE {
-        return None;
-    }
-
-    // The structure block must start inside the blob; walk() bounds the
-    // cursor relative to it, so an out-of-blob `struct_off` would make
-    // every subsequent bound meaningless.
-    let struct_off = hdr.off_dt_struct as usize;
-    if struct_off >= totalsize {
-        return None;
-    }
-
-    // The strings block must lie wholly inside the blob. `<=` (not `<`) is
-    // correct and deliberate: a blob whose strings block runs exactly to
-    // the last byte — the normal layout emitted by dtc — has
-    // off_dt_strings + size_dt_strings == totalsize.
-    let strings_off = hdr.off_dt_strings as usize;
-    let strings_end = match strings_off.checked_add(hdr.size_dt_strings as usize) {
-        Some(v) => v,
-        // Two u32 cannot overflow a 64-bit usize, but this crate also
-        // builds for 32-bit RISC-V targets where they trivially can — and
-        // `overflow-checks = true` turns that into a panic, i.e. a board
-        // reset. Check it rather than rely on the pointer width.
-        None => return None,
-    };
-    if strings_end > totalsize {
-        return None;
-    }
-
-    let mut walker = Walker {
-        base: ptr,
-        struct_off,
-        strings_off,
-        strings_end,
-        totalsize,
-        cursor: 0,
-        depth: 0,
-        info: DtbInfo::zeroed(),
-        in_memory: false,
-        in_cpus: false,
-        in_cpu_child: false,
-        in_cpu0: false,
-        cpu_isa: None,
-        cpus_isa: !0,
-        cpus_isa_seen: false,
-        in_uart: false,
-        in_intc: false,
-        aia_kind: 0,
-        aia_reg: 0,
-        aia_num_field: 0,
-        aia_has_children: false,
-        aia_s_ext: false,
-        aia_guest_bits: 0,
-        intc_is_plic: false,
-        address_cells: 2,
-        size_cells: 1,
-        cells_stack: [(2, 1); 8],
-        uart_depth: 0,
-        intc_depth: 0,
-        cpu_reg: [0u64; MAX_CPU_REG],
-        cpu_reg_count: 0,
-        cpu_disabled: false,
-        cpu_reg_taken: false,
-        pci: PciScratch::NEW,
-        pci_host: None,
-        #[cfg(not(target_arch = "riscv64"))]
-        con: ConsoleScratch::NEW,
-        #[cfg(not(target_arch = "riscv64"))]
-        pl011: None,
-    };
-
-    walker.walk();
-    // A walk that stopped inside a `cpu@` node still commits what it read.
-    walker.commit_cpu_isa();
+    let mut walker = Walker::walked(ptr)?;
     let isa = if walker.cpus_isa_seen { walker.cpus_isa } else { 0 };
     apply_isa(&mut walker.info, isa);
     Some(walker.info)
@@ -2035,80 +1976,54 @@ pub unsafe fn dtb_parse(ptr: *const u8) -> Option<DtbInfo> {
 /// `ptr` must be readable, extending to the blob's own `totalsize` once that
 /// is known.
 pub unsafe fn dtb_cpu_regs(ptr: *const u8, out: &mut [u64]) -> Option<usize> {
-    if ptr.is_null() {
-        return None;
-    }
-
-    let hdr = unsafe { parse_header(ptr) }?;
-    if hdr.magic != FDT_MAGIC || hdr.version < 16 {
-        return None;
-    }
-
-    let totalsize = hdr.totalsize as usize;
-    if totalsize < FDT_HEADER_SIZE || totalsize > MAX_DTB_SIZE {
-        return None;
-    }
-
-    let struct_off = hdr.off_dt_struct as usize;
-    if struct_off >= totalsize {
-        return None;
-    }
-
-    let strings_off = hdr.off_dt_strings as usize;
-    let strings_end = match strings_off.checked_add(hdr.size_dt_strings as usize) {
-        Some(v) => v,
-        None => return None,
-    };
-    if strings_end > totalsize {
-        return None;
-    }
-
-    let mut walker = Walker {
-        base: ptr,
-        struct_off,
-        strings_off,
-        strings_end,
-        totalsize,
-        cursor: 0,
-        depth: 0,
-        info: DtbInfo::zeroed(),
-        in_memory: false,
-        in_cpus: false,
-        in_cpu_child: false,
-        in_cpu0: false,
-        cpu_isa: None,
-        cpus_isa: !0,
-        cpus_isa_seen: false,
-        in_uart: false,
-        in_intc: false,
-        aia_kind: 0,
-        aia_reg: 0,
-        aia_num_field: 0,
-        aia_has_children: false,
-        aia_s_ext: false,
-        aia_guest_bits: 0,
-        intc_is_plic: false,
-        address_cells: 2,
-        size_cells: 1,
-        cells_stack: [(2, 1); 8],
-        uart_depth: 0,
-        intc_depth: 0,
-        cpu_reg: [0u64; MAX_CPU_REG],
-        cpu_reg_count: 0,
-        cpu_disabled: false,
-        cpu_reg_taken: false,
-        pci: PciScratch::NEW,
-        pci_host: None,
-        #[cfg(not(target_arch = "riscv64"))]
-        con: ConsoleScratch::NEW,
-        #[cfg(not(target_arch = "riscv64"))]
-        pl011: None,
-    };
-
-    walker.walk();
+    // SAFETY: the caller's contract.
+    let walker = unsafe { Walker::walked(ptr) }?;
     let n = walker.cpu_reg_count.min(out.len());
     out[..n].copy_from_slice(&walker.cpu_reg[..n]);
     Some(walker.cpu_reg_count)
+}
+
+/// Harts of the tree the boot leaves out ([`dtb_drop_harts`]), as raw `reg`.
+pub struct DroppedHarts {
+    regs: [u64; MAX_CPU_REG],
+    n: usize,
+}
+
+impl DroppedHarts {
+    pub const NONE: Self = DroppedHarts { regs: [0; MAX_CPU_REG], n: 0 };
+
+    pub fn regs(&self) -> &[u64] {
+        &self.regs[..self.n]
+    }
+}
+
+/// Leave out of `info` every hart `usable` refuses. `usable` reads the `isa_*` fields of one hart. A refused hart is no longer counted,
+/// and the extensions of `info` are those the kept harts share. `boot` is always kept, so `info` still shows what it lacks.
+///
+/// # Safety
+/// Same precondition as [`dtb_parse`], and `info` is what it returned for `ptr`.
+pub unsafe fn dtb_drop_harts(ptr: *const u8, info: &mut DtbInfo, boot: u64, usable: impl Fn(&DtbInfo) -> bool) -> DroppedHarts {
+    let mut out = DroppedHarts::NONE;
+    // SAFETY: the caller's contract.
+    let Some(w) = (unsafe { Walker::walked(ptr) }) else { return out };
+    let (mut shared, mut blocks) = (None, None);
+    for ((&reg, &isa), &cbo) in w.cpu_reg.iter().zip(&w.cpu_isas).zip(&w.cpu_cbo_blocks).take(w.cpu_reg_count) {
+        let mut hart = DtbInfo::zeroed();
+        apply_isa(&mut hart, isa);
+        if reg != boot && !usable(&hart) {
+            out.regs[out.n] = reg;
+            out.n += 1;
+        } else {
+            shared = Some(shared.unwrap_or(!0) & isa);
+            blocks = Some(smaller_blocks(blocks, cbo));
+        }
+    }
+    if out.n != 0 {
+        apply_isa(info, shared.unwrap_or(0));
+        [info.cboz_block_size, info.cbom_block_size] = blocks.unwrap_or([0; 2]);
+        info.num_cpus -= out.n;
+    }
+    out
 }
 
 /// The first node whose `compatible` names `arm,pl011` and that carries a
@@ -2129,67 +2044,8 @@ pub unsafe fn dtb_cpu_regs(ptr: *const u8, out: &mut [u64]) -> Option<usize> {
 /// Same precondition as [`dtb_parse`].
 #[cfg(not(target_arch = "riscv64"))]
 pub unsafe fn dtb_pl011_irq(ptr: *const u8) -> Option<Pl011Irq> {
-    if ptr.is_null() {
-        return None;
-    }
-    let hdr = unsafe { parse_header(ptr) }?;
-    if hdr.magic != FDT_MAGIC || hdr.version < 16 {
-        return None;
-    }
-    let totalsize = hdr.totalsize as usize;
-    if totalsize < FDT_HEADER_SIZE || totalsize > MAX_DTB_SIZE {
-        return None;
-    }
-    let struct_off = hdr.off_dt_struct as usize;
-    if struct_off >= totalsize {
-        return None;
-    }
-    let strings_off = hdr.off_dt_strings as usize;
-    let strings_end = strings_off.checked_add(hdr.size_dt_strings as usize)?;
-    if strings_end > totalsize {
-        return None;
-    }
-
-    let mut walker = Walker {
-        base: ptr,
-        struct_off,
-        strings_off,
-        strings_end,
-        totalsize,
-        cursor: 0,
-        depth: 0,
-        info: DtbInfo::zeroed(),
-        in_memory: false,
-        in_cpus: false,
-        in_cpu_child: false,
-        in_cpu0: false,
-        cpu_isa: None,
-        cpus_isa: !0,
-        cpus_isa_seen: false,
-        in_uart: false,
-        in_intc: false,
-        aia_kind: 0,
-        aia_reg: 0,
-        aia_num_field: 0,
-        aia_has_children: false,
-        aia_s_ext: false,
-        aia_guest_bits: 0,
-        intc_is_plic: false,
-        address_cells: 2,
-        size_cells: 1,
-        cells_stack: [(2, 1); 8],
-        uart_depth: 0,
-        intc_depth: 0,
-        cpu_reg: [0u64; MAX_CPU_REG],
-        cpu_reg_count: 0,
-        cpu_disabled: false,
-        cpu_reg_taken: false,
-        pci: PciScratch::NEW,
-        pci_host: None,
-        con: ConsoleScratch::NEW,
-        pl011: None,
-    };
-    walker.walk();
+    // SAFETY: the caller's contract.
+    let mut walker = unsafe { Walker::walked(ptr) }?;
     // A blob whose structure block ends without closing the node leaves
     // the last one uncommitted; `walk` stopping early is not a reason to
     // ignore what was fully read.
@@ -2206,71 +2062,13 @@ pub unsafe fn dtb_pl011_irq(ptr: *const u8) -> Option<Pl011Irq> {
 /// # Safety
 /// Same precondition as [`dtb_parse`].
 pub unsafe fn dtb_bootargs(ptr: *const u8, out: &mut [u8]) -> Option<usize> {
-    if ptr.is_null() {
-        return None;
-    }
-    let hdr = unsafe { parse_header(ptr) }?;
-    if hdr.magic != FDT_MAGIC || hdr.version < 16 {
-        return None;
-    }
-    let end = hdr.totalsize as usize;
-    if end < FDT_HEADER_SIZE || end > MAX_DTB_SIZE {
-        return None;
-    }
-    let mut off = hdr.off_dt_struct as usize;
-    let strings_off = hdr.off_dt_strings as usize;
-    let strings_end = strings_off.checked_add(hdr.size_dt_strings as usize)?;
-    if off >= end || strings_end > end {
-        return None;
-    }
-    // Depth 1 is the root node, so `/chosen` opens at depth 2.
-    let (mut depth, mut in_chosen) = (0usize, false);
-    loop {
-        if off.checked_add(4)? > end {
-            return None;
-        }
-        let tok = unsafe { read_be32(ptr, off) };
-        off += 4;
-        match tok {
-            FDT_BEGIN_NODE => {
-                let n = unsafe { strlen_bounded(ptr, off, end) }?;
-                depth += 1;
-                in_chosen = depth == 2 && unsafe { streq(ptr, off, end, b"chosen") };
-                off = align4_checked(off + n + 1)?;
-            }
-            FDT_END_NODE => {
-                if depth == 2 {
-                    in_chosen = false;
-                }
-                depth = depth.checked_sub(1)?;
-            }
-            FDT_PROP => {
-                if off.checked_add(8)? > end {
-                    return None;
-                }
-                let len = unsafe { read_be32(ptr, off) } as usize;
-                let name = strings_off.checked_add(unsafe { read_be32(ptr, off + 4) } as usize)?;
-                off += 8;
-                if off.checked_add(len)? > end {
-                    return None;
-                }
-                if in_chosen && name < strings_end && unsafe { streq(ptr, name, strings_end, b"bootargs") } {
-                    let mut n = len;
-                    while n > 0 && unsafe { *ptr.add(off + n - 1) } == 0 {
-                        n -= 1;
-                    }
-                    let n = n.min(out.len());
-                    for (i, b) in out[..n].iter_mut().enumerate() {
-                        *b = unsafe { *ptr.add(off + i) };
-                    }
-                    return Some(n);
-                }
-                off = align4_checked(off + len)?;
-            }
-            FDT_NOP => {}
-            _ => return None,
-        }
-    }
+    // SAFETY: the caller's contract.
+    let (off, len) = unsafe { root_child_prop(ptr, b"chosen", b"bootargs") }?;
+    // SAFETY: `root_child_prop` bounded the value by the blob.
+    let line = trim_trailing_nuls(unsafe { core::slice::from_raw_parts(ptr.add(off), len) });
+    let n = line.len().min(out.len());
+    out[..n].copy_from_slice(&line[..n]);
+    Some(n)
 }
 
 /// Copy the available prefix of `/chosen/rng-seed` and erase its entire value.
@@ -2551,12 +2349,7 @@ pub unsafe fn dtb_plic_contexts(ptr: *const u8) -> Option<PlicContexts> {
 /// # Safety
 /// Same precondition as [`dtb_parse`].
 unsafe fn node_at_path(ptr: *const u8, path: &[u8]) -> Option<u32> {
-    let hdr = unsafe { parse_header(ptr) }?;
-    let end = hdr.totalsize as usize;
-    if end < FDT_HEADER_SIZE || end > MAX_DTB_SIZE {
-        return None;
-    }
-    let base = hdr.off_dt_struct as usize;
+    let Extents { struct_off: base, totalsize: end, .. } = unsafe { checked_extents(ptr) }?;
     let mut off = base;
     let want: &[u8] = path.strip_prefix(b"/")?;
     // `matched` is how many leading components of `want` the open nodes
@@ -2640,23 +2433,7 @@ pub struct SpinCpu {
 /// # Safety
 /// Same precondition as [`dtb_parse`].
 pub unsafe fn dtb_spin_table(ptr: *const u8, out: &mut [SpinCpu]) -> Option<usize> {
-    if ptr.is_null() {
-        return None;
-    }
-    let hdr = unsafe { parse_header(ptr) }?;
-    if hdr.magic != FDT_MAGIC || hdr.version < 16 {
-        return None;
-    }
-    let end = hdr.totalsize as usize;
-    if end < FDT_HEADER_SIZE || end > MAX_DTB_SIZE {
-        return None;
-    }
-    let mut off = hdr.off_dt_struct as usize;
-    let strings_off = hdr.off_dt_strings as usize;
-    let strings_end = strings_off.checked_add(hdr.size_dt_strings as usize)?;
-    if off >= end || strings_end > end {
-        return None;
-    }
+    let Extents { struct_off: mut off, strings_off, strings_end, totalsize: end } = unsafe { checked_extents(ptr) }?;
     let cell = |at: usize| -> u64 { unsafe { read_be32(ptr, at) as u64 } };
     let (mut depth, mut in_cpus, mut in_cpu, mut cpus_ac) = (0usize, false, false, 1usize);
     let (mut reg, mut spin, mut release) = (None, false, None);
@@ -2779,23 +2556,7 @@ pub struct SimpleFb {
 /// # Safety
 /// Same precondition as [`dtb_parse`].
 pub unsafe fn dtb_simple_framebuffer(ptr: *const u8) -> Option<SimpleFb> {
-    if ptr.is_null() {
-        return None;
-    }
-    let hdr = unsafe { parse_header(ptr) }?;
-    if hdr.magic != FDT_MAGIC || hdr.version < 16 {
-        return None;
-    }
-    let end = hdr.totalsize as usize;
-    if end < FDT_HEADER_SIZE || end > MAX_DTB_SIZE {
-        return None;
-    }
-    let mut off = hdr.off_dt_struct as usize;
-    let strings_off = hdr.off_dt_strings as usize;
-    let strings_end = strings_off.checked_add(hdr.size_dt_strings as usize)?;
-    if off >= end || strings_end > end {
-        return None;
-    }
+    let mut c = unsafe { TokCursor::new(ptr) }?;
 
     const DEPTH: usize = 16;
     // (address cells, size cells) a node's children are read with.
@@ -2809,14 +2570,9 @@ pub unsafe fn dtb_simple_framebuffer(ptr: *const u8) -> Option<SimpleFb> {
     let mut format = [0u8; 16];
     let mut has_format = false;
     loop {
-        if off.checked_add(4)? > end {
-            return None;
-        }
-        let tok = unsafe { read_be32(ptr, off) };
-        off += 4;
-        match tok {
-            FDT_BEGIN_NODE => {
-                let n = unsafe { strlen_bounded(ptr, off, end) }?;
+        // SAFETY: the cursor bounds every token and name against the validated header.
+        match unsafe { c.next() }? {
+            Tok::Begin => {
                 depth += 1;
                 if depth < DEPTH {
                     cells[depth] = (2, 1);
@@ -2826,9 +2582,8 @@ pub unsafe fn dtb_simple_framebuffer(ptr: *const u8) -> Option<SimpleFb> {
                 reg = None;
                 (width, height, stride) = (None, None, None);
                 has_format = false;
-                off = align4_checked(off + n + 1)?;
             }
-            FDT_END_NODE => {
+            Tok::End => {
                 if is_fb && enabled {
                     if let (Some((base, size)), Some(width), Some(height), Some(stride), true) =
                         (reg, width, height, stride, has_format)
@@ -2839,55 +2594,56 @@ pub unsafe fn dtb_simple_framebuffer(ptr: *const u8) -> Option<SimpleFb> {
                 is_fb = false;
                 depth = depth.checked_sub(1)?;
             }
-            FDT_PROP => {
-                if off.checked_add(8)? > end {
-                    return None;
+            Tok::Prop(name, off, len) if depth > 0 && depth < DEPTH => {
+                // SAFETY: `next` bounded the value.
+                let val = unsafe { c.bytes(off, len) };
+                let is = |n: &[u8]| unsafe { c.name_is(name, n) };
+                let u32_val = || if len == 4 { Some(u32::from_be_bytes([val[0], val[1], val[2], val[3]])) } else { None };
+                if is(b"#address-cells") {
+                    cells[depth].0 = u32_val().unwrap_or(2);
+                } else if is(b"#size-cells") {
+                    cells[depth].1 = u32_val().unwrap_or(1);
+                } else if is(b"compatible") {
+                    is_fb = compatible_has(val, b"simple-framebuffer");
+                } else if is(b"status") {
+                    enabled = val.starts_with(b"okay\0") || val.starts_with(b"ok\0");
+                } else if is(b"width") {
+                    width = u32_val();
+                } else if is(b"height") {
+                    height = u32_val();
+                } else if is(b"stride") {
+                    stride = u32_val();
+                } else if is(b"format") {
+                    let n = len.min(format.len() - 1);
+                    format = [0u8; 16];
+                    format[..n].copy_from_slice(&val[..n]);
+                    has_format = true;
+                } else if is(b"reg") {
+                    let (ac, sc) = cells[depth - 1];
+                    reg = match (cells_at(val, 0, ac), cells_at(val, ac as usize * 4, sc)) {
+                        (Some(b), Some(z)) if (1..=2).contains(&ac) && (1..=2).contains(&sc) => Some((b, z)),
+                        _ => None,
+                    };
                 }
-                let len = unsafe { read_be32(ptr, off) } as usize;
-                let name = strings_off.checked_add(unsafe { read_be32(ptr, off + 4) } as usize)?;
-                off += 8;
-                if off.checked_add(len)? > end {
-                    return None;
-                }
-                if name < strings_end && depth > 0 && depth < DEPTH {
-                    // SAFETY: `off..off + len` was bounds-checked against the blob.
-                    let val = unsafe { core::slice::from_raw_parts(ptr.add(off), len) };
-                    let is = |n: &[u8]| unsafe { streq(ptr, name, strings_end, n) };
-                    let u32_val = || if len == 4 { Some(u32::from_be_bytes([val[0], val[1], val[2], val[3]])) } else { None };
-                    if is(b"#address-cells") {
-                        cells[depth].0 = u32_val().unwrap_or(2);
-                    } else if is(b"#size-cells") {
-                        cells[depth].1 = u32_val().unwrap_or(1);
-                    } else if is(b"compatible") {
-                        is_fb = compatible_has(val, b"simple-framebuffer");
-                    } else if is(b"status") {
-                        enabled = val.starts_with(b"okay\0") || val.starts_with(b"ok\0");
-                    } else if is(b"width") {
-                        width = u32_val();
-                    } else if is(b"height") {
-                        height = u32_val();
-                    } else if is(b"stride") {
-                        stride = u32_val();
-                    } else if is(b"format") {
-                        let n = len.min(format.len() - 1);
-                        format = [0u8; 16];
-                        format[..n].copy_from_slice(&val[..n]);
-                        has_format = true;
-                    } else if is(b"reg") {
-                        let (ac, sc) = cells[depth - 1];
-                        reg = match (cells_at(val, 0, ac), cells_at(val, ac as usize * 4, sc)) {
-                            (Some(b), Some(z)) if (1..=2).contains(&ac) && (1..=2).contains(&sc) => Some((b, z)),
-                            _ => None,
-                        };
-                    }
-                }
-                off = align4_checked(off + len)?;
             }
-            FDT_NOP => {}
-            FDT_END => return None,
-            _ => return None,
+            Tok::Prop(..) | Tok::Nop => {}
         }
     }
+}
+
+/// `reg` entries [`Regs`] keeps of a node. A GIC-400 has four, a GICv3 one
+/// more for each redistributor region.
+pub const DT_REGS: usize = 8;
+
+/// The `reg` of a node, each entry translated to the CPU's address space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Regs {
+    /// `(base, size)` by entry number; size 0 for an entry past the last, and
+    /// for one no `ranges` gives a CPU address.
+    pub entries: [(u64, u64); DT_REGS],
+    /// `false`: the node has more entries than [`DT_REGS`], and the rest are
+    /// not here.
+    pub whole: bool,
 }
 
 /// One enabled node that carries a `compatible` and a `reg`, as the hardware
@@ -2907,6 +2663,8 @@ pub struct DtDevice<'a> {
     /// `None` when the node has one entry or the second does not translate.
     /// The ARM GIC (v2) puts its CPU interface here, the distributor first.
     pub reg2: Option<(u64, u64)>,
+    /// Every `reg` entry, the two above included.
+    pub regs: Regs,
     /// The first interrupt of the node: a 3-cell GIC specifier (`<type number
     /// flags>`, SPI/PPI numbering applied) or a 1-cell one (PLIC, APLIC
     /// source); 0 when the node has none or its `interrupts` has another
@@ -2946,6 +2704,57 @@ pub struct DtDevice<'a> {
     pub dt_node: u32,
 }
 
+/// What a node says it is by the properties the bindings require of it,
+/// whatever its `compatible`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Marks {
+    /// `interrupt-controller`.
+    pub interrupts: bool,
+    /// `msi-controller`.
+    pub msi: bool,
+    /// `#iommu-cells`.
+    pub iommu: bool,
+    /// `gpio-controller`: with `interrupts`, the pins' own cascade.
+    pub gpio: bool,
+    /// A GPIO controller another node takes an interrupt from.
+    pub feeds: bool,
+}
+
+/// A block whose registers decide what reaches a CPU or a device's memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoreBlock {
+    Interrupts,
+    Iommu,
+}
+
+impl Marks {
+    /// The core block these properties name. A GPIO controller is none while
+    /// the interrupts it controls are only its own pins': once another node
+    /// takes one, its registers mask a line someone else owns.
+    pub fn core(self) -> Option<CoreBlock> {
+        if self.iommu {
+            Some(CoreBlock::Iommu)
+        } else if self.msi || (self.interrupts && (!self.gpio || self.feeds)) {
+            Some(CoreBlock::Interrupts)
+        } else {
+            None
+        }
+    }
+}
+
+/// Call `f` with the `compatible` (empty when it has none), the registers and
+/// the marks of every node that has a `reg`, whatever its `status` or its
+/// ancestors': a disabled block still answers at its address. Return whether
+/// that is all of them, `false` when the tree nests deeper than the walk
+/// follows; `None` for a blob [`dtb_devices`] refuses.
+///
+/// # Safety
+/// Same precondition as [`dtb_parse`].
+pub unsafe fn dtb_frames(ptr: *const u8, f: &mut dyn FnMut(&[u8], &Regs, Marks)) -> Option<bool> {
+    // SAFETY: the caller's precondition.
+    unsafe { dtb_walk(ptr, &mut |d, marks, _| f(d.compatible, &d.regs, marks)) }
+}
+
 /// Call `f` for every device node of the tree, in document order, and return
 /// how many there were; `None` for an invalid header or a malformed blob (the
 /// nodes read before the damage were still reported).
@@ -2970,32 +2779,56 @@ pub struct DtDevice<'a> {
 /// # Safety
 /// Same precondition as [`dtb_parse`].
 pub unsafe fn dtb_devices(ptr: *const u8, f: &mut dyn FnMut(&DtDevice<'_>)) -> Option<usize> {
-    if ptr.is_null() {
-        return None;
+    let mut count = 0usize;
+    // SAFETY: the caller's precondition.
+    let walked = unsafe {
+        dtb_walk(ptr, &mut |d, _, device| {
+            if device {
+                f(d);
+                count += 1;
+            }
+        })
+    };
+    walked.map(|_| count)
+}
+
+/// Whether a node of the tree names `phandle` as where an interrupt of its own
+/// or of its children goes. Any cell of an `interrupts-extended` or
+/// `interrupt-map` counts: a specifier that happens to equal it only makes the
+/// answer stricter.
+///
+/// # Safety
+/// Same precondition as [`dtb_parse`].
+unsafe fn names_interrupt_parent(ptr: *const u8, phandle: u32) -> bool {
+    // SAFETY: the caller's precondition; the cursor bounds every property.
+    unsafe {
+        let Some(mut c) = TokCursor::new(ptr) else { return true };
+        while let Some(tok) = c.next() {
+            let Tok::Prop(name, off, len) = tok else { continue };
+            let names = c.name_is(name, b"interrupt-parent") || c.name_is(name, b"interrupts-extended") || c.name_is(name, b"interrupt-map");
+            if names && (0..len / 4).any(|i| c.be32(off, i) == phandle) {
+                return true;
+            }
+        }
+        false
     }
-    let hdr = unsafe { parse_header(ptr) }?;
-    if hdr.magic != FDT_MAGIC || hdr.version < 16 {
-        return None;
-    }
-    let end = hdr.totalsize as usize;
-    if end < FDT_HEADER_SIZE || end > MAX_DTB_SIZE {
-        return None;
-    }
-    let mut off = hdr.off_dt_struct as usize;
-    let strings_off = hdr.off_dt_strings as usize;
-    let strings_end = strings_off.checked_add(hdr.size_dt_strings as usize)?;
-    if off >= end || strings_end > end {
-        return None;
-    }
+}
+
+/// Every node with a `reg`, and whether it is a device node as [`dtb_devices`]
+/// says. Whether the walk reached every node.
+///
+/// # Safety
+/// Same precondition as [`dtb_parse`].
+unsafe fn dtb_walk(ptr: *const u8, f: &mut dyn FnMut(&DtDevice<'_>, Marks, bool)) -> Option<bool> {
+    let Extents { struct_off, strings_off, strings_end, totalsize: end } = unsafe { checked_extents(ptr) }?;
+    let mut off = struct_off;
 
     const DEPTH: usize = 16;
     #[derive(Clone, Copy)]
     struct Node<'a> {
         name: &'a [u8],
         compatible: Option<&'a [u8]>,
-        reg: Option<(u64, u64)>,
-        /// The second `reg` entry (`DtDevice::reg2`).
-        reg2: Option<(u64, u64)>,
+        reg: Option<&'a [u8]>,
         irq: u32,
         enabled: bool,
         /// `(#address-cells, #size-cells)` this node's children are read with.
@@ -3015,12 +2848,22 @@ pub unsafe fn dtb_devices(ptr: *const u8, f: &mut dyn FnMut(&DtDevice<'_>)) -> O
         /// `device_type = "pci"` (or `"pciex"`): its children's addresses
         /// are PCI addresses, matched by space ([`ranges_to_cpu`]).
         pci_bus: bool,
+        marks: Marks,
+        /// 0: the node has none.
+        phandle: u32,
+        /// The node has `interrupts`.
+        interrupted: bool,
+        /// A node below has `interrupts` and inherits its parent from here.
+        fed: bool,
+        /// The node has an `interrupt-parent` of its own.
+        names_parent: bool,
         /// Offset of the node's `FDT_BEGIN_NODE` in the structure block.
         at: u32,
     }
     let blank = Node {
-        name: &[], compatible: None, reg: None, reg2: None, irq: 0, enabled: true, cells: (2, 1), ranges: None,
+        name: &[], compatible: None, reg: None, irq: 0, enabled: true, cells: (2, 1), ranges: None,
         dma_ranges: None, dma_coherent: false, dma_noncoherent: false, has_iommu: false, pci_bus: false, at: 0,
+        marks: Marks { interrupts: false, msi: false, iommu: false, gpio: false, feeds: false }, phandle: 0, interrupted: false, fed: false, names_parent: false,
     };
     /// An address of `cells` cells at `off` of `v`: a 3-cell one is its
     /// first cell (the PCI `phys.hi`, or a flags cell) and a 64-bit address;
@@ -3090,9 +2933,26 @@ pub unsafe fn dtb_devices(ptr: *const u8, f: &mut dyn FnMut(&DtDevice<'_>)) -> O
         hi.is_none().then_some(addr)
     }
 
+    /// The entries of `reg`, a property of a child of the last of `path`, and whether there are no more. `None`: an entry past the
+    /// last, or one with no CPU address.
+    fn reg_entries(path: &[Node<'_>], reg: &[u8]) -> ([Option<(u64, u64)>; DT_REGS], bool) {
+        let mut out = [None; DT_REGS];
+        // The root has no parent: its own `reg` (none in practice) is read with the defaults.
+        let (ac, sc) = if path.len() >= 2 { path[path.len() - 1].cells } else { (2, 1) };
+        if !(1..=2).contains(&ac) || !(1..=2).contains(&sc) {
+            return (out, true);
+        }
+        let entry_len = (ac + sc) as usize * 4;
+        for (entry, at) in out.iter_mut().zip(reg.chunks_exact(entry_len)) {
+            let window = cells_at(at, 0, ac).zip(cells_at(at, ac as usize * 4, sc));
+            *entry = window.and_then(|(b, z)| ranges_to_cpu(path, b, z).map(|b| (b, z)));
+        }
+        (out, reg.len() / entry_len <= DT_REGS)
+    }
+
     let mut stack = [blank; DEPTH];
     let mut depth = 0usize;
-    let mut count = 0usize;
+    let mut reached_all = true;
     loop {
         if off.checked_add(4)? > end {
             return None;
@@ -3103,10 +2963,11 @@ pub unsafe fn dtb_devices(ptr: *const u8, f: &mut dyn FnMut(&DtDevice<'_>)) -> O
             FDT_BEGIN_NODE => {
                 let n = unsafe { strlen_bounded(ptr, off, end) }?;
                 depth += 1;
+                reached_all &= depth < DEPTH;
                 if depth < DEPTH {
                     // SAFETY: `off..off + n` was bounds-checked against the blob.
                     let name = unsafe { core::slice::from_raw_parts(ptr.add(off), n) };
-                    let at = (off - 4 - hdr.off_dt_struct as usize) as u32;
+                    let at = (off - 4 - struct_off) as u32;
                     stack[depth] = Node { name, at, ..blank };
                 }
                 off = align4_checked(off + n + 1)?;
@@ -3116,9 +2977,22 @@ pub unsafe fn dtb_devices(ptr: *const u8, f: &mut dyn FnMut(&DtDevice<'_>)) -> O
                     return None;
                 }
                 if depth < DEPTH {
-                    let n = stack[depth];
+                    let mut n = stack[depth];
+                    // An interrupt controller is its children's parent, so what is below it stops there.
+                    if (n.interrupted || (n.fed && !n.marks.interrupts)) && !n.names_parent {
+                        stack[depth - 1].fed = true;
+                    }
+                    if n.marks.interrupts && n.marks.gpio {
+                        // SAFETY: the caller's precondition.
+                        n.marks.feeds = n.fed || (n.phandle != 0 && unsafe { names_interrupt_parent(ptr, n.phandle) });
+                    }
                     let enabled = stack[1..=depth].iter().all(|a| a.enabled);
-                    if let (Some(compatible), Some((base, size)), true) = (n.compatible, n.reg, enabled) {
+                    if let Some(reg) = n.reg {
+                        let (found, whole) = reg_entries(&stack[..depth], reg);
+                        // A node whose first entry has no CPU address is no device of this bus.
+                        let device = n.compatible.is_some() && found[0].is_some() && enabled;
+                        let (compatible, (base, size)) = (n.compatible.unwrap_or(&[]), found[0].unwrap_or((0, 0)));
+                        let (reg2, regs) = (found[1], Regs { entries: found.map(|w| w.unwrap_or((0, 0))), whole });
                         // A node's `dma-ranges` describes its CHILDREN's
                         // DMA, so only the ancestors' count, not the node's
                         // own; the tightest limit wins, and the one ancestor
@@ -3143,8 +3017,7 @@ pub unsafe fn dtb_devices(ptr: *const u8, f: &mut dyn FnMut(&DtDevice<'_>)) -> O
                         let dma_noncoherent = stack[1..=depth].iter().any(|a| a.dma_noncoherent);
                         // `iommus` of a bus node (a GENI wrapper's) names the IOMMU for the engines behind it.
                         let has_iommu = stack[1..=depth].iter().any(|a| a.has_iommu);
-                        f(&DtDevice { name: n.name, compatible, base, size, reg2: n.reg2, irq: n.irq, depth, dma_mask, dma_offset, dma_coherent, dma_coherent_own: n.dma_coherent, dma_noncoherent, has_iommu, pci_host: n.pci_bus, dt_node: n.at });
-                        count += 1;
+                        f(&DtDevice { name: n.name, compatible, base, size, reg2, regs, irq: n.irq, depth, dma_mask, dma_offset, dma_coherent, dma_coherent_own: n.dma_coherent, dma_noncoherent, has_iommu, pci_host: n.pci_bus, dt_node: n.at }, n.marks, device);
                     }
                 }
                 depth -= 1;
@@ -3173,23 +3046,7 @@ pub unsafe fn dtb_devices(ptr: *const u8, f: &mut dyn FnMut(&DtDevice<'_>)) -> O
                     } else if is(b"status") {
                         stack[depth].enabled = val.starts_with(b"okay\0") || val.starts_with(b"ok\0");
                     } else if is(b"reg") {
-                        // The root has no parent: its own `reg` (none in
-                        // practice) is read with the defaults.
-                        let (ac, sc) = if depth >= 2 { stack[depth - 1].cells } else { (2, 1) };
-                        stack[depth].reg = match (cells_at(val, 0, ac), cells_at(val, ac as usize * 4, sc)) {
-                            (Some(b), Some(z)) if (1..=2).contains(&ac) && (1..=2).contains(&sc) => {
-                                ranges_to_cpu(&stack[..depth], b, z).map(|b| (b, z))
-                            }
-                            _ => None,
-                        };
-                        // The entry after the first, when the property has one.
-                        let second = (ac + sc) as usize * 4;
-                        stack[depth].reg2 = match (cells_at(val, second, ac), cells_at(val, second + ac as usize * 4, sc)) {
-                            (Some(b), Some(z)) if (1..=2).contains(&ac) && (1..=2).contains(&sc) => {
-                                ranges_to_cpu(&stack[..depth], b, z).map(|b| (b, z))
-                            }
-                            _ => None,
-                        };
+                        stack[depth].reg = Some(val);
                     } else if is(b"ranges") {
                         stack[depth].ranges = Some(val);
                     } else if is(b"dma-ranges") {
@@ -3200,9 +3057,22 @@ pub unsafe fn dtb_devices(ptr: *const u8, f: &mut dyn FnMut(&DtDevice<'_>)) -> O
                         stack[depth].dma_noncoherent = true;
                     } else if is(b"iommus") || is(b"iommu-map") {
                         stack[depth].has_iommu = true;
+                    } else if is(b"interrupt-controller") {
+                        stack[depth].marks.interrupts = true;
+                    } else if is(b"msi-controller") {
+                        stack[depth].marks.msi = true;
+                    } else if is(b"#iommu-cells") {
+                        stack[depth].marks.iommu = true;
+                    } else if is(b"gpio-controller") {
+                        stack[depth].marks.gpio = true;
                     } else if is(b"device_type") {
                         stack[depth].pci_bus = val.starts_with(b"pci\0") || val.starts_with(b"pciex\0");
+                    } else if is(b"phandle") || is(b"linux,phandle") {
+                        stack[depth].phandle = u32_val().unwrap_or(0);
+                    } else if is(b"interrupt-parent") {
+                        stack[depth].names_parent = true;
                     } else if is(b"interrupts") {
+                        stack[depth].interrupted = true;
                         let w = |i: usize| val.get(i * 4..i * 4 + 4)
                             .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
                         stack[depth].irq = match len {
@@ -3220,8 +3090,87 @@ pub unsafe fn dtb_devices(ptr: *const u8, f: &mut dyn FnMut(&DtDevice<'_>)) -> O
                 off = align4_checked(off + len)?;
             }
             FDT_NOP => {}
-            FDT_END => return if depth == 0 { Some(count) } else { None },
+            FDT_END => return if depth == 0 { Some(reached_all) } else { None },
             _ => return None,
+        }
+    }
+}
+
+/// Call `f` for every range of memory the tree names: each `reg` entry of each `memory` node, enabled or not, each region of
+/// `/reserved-memory`, and the header's reservation block. `None` for a blob that does not read to its end, or a memory node
+/// whose cells are not one or two wide: some range is then missing.
+///
+/// # Safety
+/// Same precondition as [`dtb_parse`].
+pub unsafe fn dtb_memory(ptr: *const u8, f: &mut dyn FnMut(u64, u64)) -> Option<()> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Holds {
+        Nothing,
+        /// This node's `reg` is memory.
+        Memory,
+        /// Its children's are.
+        Regions,
+    }
+    // SAFETY: the caller's precondition; every read below is bounds-checked against the blob first.
+    unsafe {
+        let mut c = TokCursor::new(ptr)?;
+        let mut entry = read_be32(ptr, 16) as usize;
+        // A blob with no reservation block says so with a zero offset.
+        while entry != 0 {
+            if entry.checked_add(16)? > c.totalsize {
+                return None;
+            }
+            let (base, size) = (read_be64(ptr, entry), read_be64(ptr, entry + 8));
+            if (base, size) == (0, 0) {
+                break;
+            }
+            f(base, size);
+            entry += 16;
+        }
+
+        // The root is depth 1; a region sits at depth 3.
+        let mut cells = [(2u32, 1u32); 4];
+        let mut holds = [Holds::Nothing; 4];
+        let mut depth = 0usize;
+        loop {
+            match c.next() {
+                Some(Tok::Begin) => {
+                    depth += 1;
+                    if depth < cells.len() {
+                        cells[depth] = (2, 1);
+                        let name = c.node_name();
+                        holds[depth] = match depth {
+                            2 if name == b"memory" || name.starts_with(b"memory@") => Holds::Memory,
+                            2 if name == b"reserved-memory" => Holds::Regions,
+                            3 if holds[2] == Holds::Regions => Holds::Memory,
+                            _ => Holds::Nothing,
+                        };
+                    }
+                }
+                Some(Tok::End) => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 {
+                        return Some(());
+                    }
+                }
+                Some(Tok::Prop(name, off, len)) if depth > 0 && depth < cells.len() => {
+                    if c.name_is(name, b"#address-cells") && len == 4 {
+                        cells[depth].0 = c.be32(off, 0);
+                    } else if c.name_is(name, b"#size-cells") && len == 4 {
+                        cells[depth].1 = c.be32(off, 0);
+                    } else if holds[depth] == Holds::Memory && c.name_is(name, b"reg") {
+                        let (ac, sc) = cells[depth - 1];
+                        if !(1..=2).contains(&ac) || !(1..=2).contains(&sc) {
+                            return None;
+                        }
+                        for at in c.bytes(off, len).chunks_exact((ac + sc) as usize * 4) {
+                            f(cells_at(at, 0, ac)?, cells_at(at, ac as usize * 4, sc)?);
+                        }
+                    }
+                }
+                Some(Tok::Prop(..) | Tok::Nop) => {}
+                None => return None,
+            }
         }
     }
 }
@@ -3255,8 +3204,7 @@ pub unsafe fn dtb_mem_windows(ptr: *const u8, lo: u64, hi: u64, out: &mut [(u64,
             if d.compatible.split(|&b| b == 0).any(|c| RAM_BACKED.contains(&c)) {
                 return;
             }
-            note(d.base, d.size);
-            if let Some((b, s)) = d.reg2 {
+            for (b, s) in d.regs.entries {
                 note(b, s);
             }
         })
@@ -3296,23 +3244,7 @@ pub struct DtSpiSlave {
 /// # Safety
 /// Same precondition as [`dtb_parse`].
 pub unsafe fn dtb_spi_slave(ptr: *const u8, compatible: &[u8]) -> Option<DtSpiSlave> {
-    if ptr.is_null() {
-        return None;
-    }
-    let hdr = unsafe { parse_header(ptr) }?;
-    if hdr.version < 16 {
-        return None;
-    }
-    let end = hdr.totalsize as usize;
-    if end < FDT_HEADER_SIZE || end > MAX_DTB_SIZE {
-        return None;
-    }
-    let mut off = hdr.off_dt_struct as usize;
-    let strings_off = hdr.off_dt_strings as usize;
-    let strings_end = strings_off.checked_add(hdr.size_dt_strings as usize)?;
-    if off >= end || strings_end > end {
-        return None;
-    }
+    let mut c = unsafe { TokCursor::new(ptr) }?;
 
     const DEPTH: usize = 16;
     #[derive(Clone, Copy)]
@@ -3328,21 +3260,15 @@ pub unsafe fn dtb_spi_slave(ptr: *const u8, compatible: &[u8]) -> Option<DtSpiSl
     let mut stack = [blank; DEPTH];
     let mut depth = 0usize;
     loop {
-        if off.checked_add(4)? > end {
-            return None;
-        }
-        let tok = unsafe { read_be32(ptr, off) };
-        off += 4;
-        match tok {
-            FDT_BEGIN_NODE => {
-                let n = unsafe { strlen_bounded(ptr, off, end) }?;
+        // SAFETY: the cursor bounds every token and name against the validated header.
+        match unsafe { c.next() }? {
+            Tok::Begin => {
                 depth += 1;
                 if depth < DEPTH {
                     stack[depth] = blank;
                 }
-                off = align4_checked(off + n + 1)?;
             }
-            FDT_END_NODE => {
+            Tok::End => {
                 if depth == 0 {
                     return None;
                 }
@@ -3354,39 +3280,25 @@ pub unsafe fn dtb_spi_slave(ptr: *const u8, compatible: &[u8]) -> Option<DtSpiSl
                 }
                 depth -= 1;
             }
-            FDT_PROP => {
-                if off.checked_add(8)? > end {
-                    return None;
+            Tok::Prop(name, off, len) if depth > 0 && depth < DEPTH => {
+                // SAFETY: `next` bounded the value.
+                let val = unsafe { c.bytes(off, len) };
+                let is = |n: &[u8]| unsafe { c.name_is(name, n) };
+                if is(b"#address-cells") && len == 4 {
+                    stack[depth].addr_cells = u32::from_be_bytes([val[0], val[1], val[2], val[3]]);
+                } else if is(b"compatible") {
+                    stack[depth].matches = compatible_has(val, compatible);
+                } else if is(b"status") {
+                    stack[depth].enabled = val.starts_with(b"okay\0") || val.starts_with(b"ok\0");
+                } else if is(b"reg") {
+                    // The chip select is the low cell of the first address.
+                    let ac = if depth >= 2 { stack[depth - 1].addr_cells } else { 2 };
+                    stack[depth].cs = cells_at(val, 0, ac).and_then(|v| u32::try_from(v).ok());
+                } else if is(b"spi-max-frequency") && len == 4 {
+                    stack[depth].hz = u32::from_be_bytes([val[0], val[1], val[2], val[3]]);
                 }
-                let len = unsafe { read_be32(ptr, off) } as usize;
-                let name = strings_off.checked_add(unsafe { read_be32(ptr, off + 4) } as usize)?;
-                off += 8;
-                if off.checked_add(len)? > end {
-                    return None;
-                }
-                if name < strings_end && depth > 0 && depth < DEPTH {
-                    // SAFETY: `off..off + len` was bounds-checked against the blob.
-                    let val: &[u8] = unsafe { core::slice::from_raw_parts(ptr.add(off), len) };
-                    let is = |n: &[u8]| unsafe { streq(ptr, name, strings_end, n) };
-                    if is(b"#address-cells") && len == 4 {
-                        stack[depth].addr_cells = u32::from_be_bytes([val[0], val[1], val[2], val[3]]);
-                    } else if is(b"compatible") {
-                        stack[depth].matches = compatible_has(val, compatible);
-                    } else if is(b"status") {
-                        stack[depth].enabled = val.starts_with(b"okay\0") || val.starts_with(b"ok\0");
-                    } else if is(b"reg") {
-                        // The chip select is the low cell of the first address.
-                        let ac = if depth >= 2 { stack[depth - 1].addr_cells } else { 2 };
-                        stack[depth].cs = cells_at(val, 0, ac).and_then(|v| u32::try_from(v).ok());
-                    } else if is(b"spi-max-frequency") && len == 4 {
-                        stack[depth].hz = u32::from_be_bytes([val[0], val[1], val[2], val[3]]);
-                    }
-                }
-                off = align4_checked(off + len)?;
             }
-            FDT_NOP => {}
-            FDT_END => return None,
-            _ => return None,
+            Tok::Prop(..) | Tok::Nop => {}
         }
     }
 }
@@ -3403,3 +3315,6 @@ pub use dt_topology::*;
 #[path = "dt_dma.rs"]
 mod dt_dma;
 pub use dt_dma::*;
+#[path = "dt_numa.rs"]
+mod dt_numa;
+pub use dt_numa::*;

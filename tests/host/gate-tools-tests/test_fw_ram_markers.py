@@ -19,7 +19,7 @@ class FwRamMarkers(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.functions = gate_rows.functions(azos_tools.gate_text(REPO))
-        cls.lib = "\n".join(cls.functions[name][2] for name in ("kconf_val", "fw_ram_markers"))
+        cls.lib = "\n".join(cls.functions[name][2] for name in ("kconf_val", "fw_ram_markers", "ram_sweep_log"))
 
     def markers(self, config_lines, base, mib):
         with tempfile.TemporaryDirectory() as tmp:
@@ -51,6 +51,37 @@ class FwRamMarkers(unittest.TestCase):
                 rc, lines = self.markers([line], 0, 960)
                 self.assertNotEqual(rc, 0)
                 self.assertEqual(lines, [])
+
+    def sweep(self, lines, markers, mib=128, shift=12, refusal=""):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "boot.log"
+            log.write_text("\n".join(lines) + "\n")
+            run = subprocess.run(["bash", "-c", f'set -uo pipefail\n{self.lib}\nram_sweep_log "$1" "$2" "$3" "$4" "$5"',
+                                  "x", str(log), "\n".join(markers), str(mib), str(shift), refusal],
+                                 capture_output=True, text=True)
+        return run.returncode
+
+    def test_ram_sweep_checks_totals(self):
+        markers = ["[MM] firmware RAM 0x80000000 + 6144 MiB cut to the ceiling of 128 MiB (FW_MEM_CEILING_MIB)",
+                   "[MM] RAM detected via DTB: 0x80000000 - 0x88000000 (128 MiB)"]
+        pmm = "[MM] PMM: 32768 total pages, 30000 free, 2768 used, 128 MiB of RAM, 1024 KiB of frame descriptors"
+        self.assertEqual(self.sweep([*markers, pmm, "azos$ "], markers), 0)
+        for lines in ([markers[1], pmm, "azos$ "], [*markers, pmm],
+                      [*markers, pmm.replace("32768", "32767").replace("2768", "2767"), "azos$ "],
+                      [*markers, pmm.replace("2768", "2767"), "azos$ "],
+                      [*markers, pmm.replace("128 MiB", "127 MiB"), "azos$ "],
+                      [*markers, pmm, "azos$ ", "[FATAL] fault"]):
+            with self.subTest(lines=lines):
+                self.assertNotEqual(self.sweep(lines, markers), 0)
+
+    def test_ram_sweep_checks_refusal(self):
+        markers = ["[MM] RAM detected via DTB: 0x80000000 - 0x87f00000 (127 MiB)"]
+        refusal = "[MM] boot refused: 127 MiB RAM below minimum 128 MiB (BOOT_MIN_RAM_MIB)"
+        self.assertEqual(self.sweep([*markers, refusal], markers, 127, refusal=refusal), 0)
+        for lines in ([*markers], [*markers, refusal, "azos$ "],
+                      [*markers, refusal, "[FATAL] fault"]):
+            with self.subTest(lines=lines):
+                self.assertNotEqual(self.sweep(lines, markers, 127, refusal=refusal), 0)
 
     def test_raspi3b_row_derives_its_ram_line(self):
         row = self.functions["raspi3b_row"][2]

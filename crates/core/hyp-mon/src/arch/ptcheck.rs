@@ -7,7 +7,7 @@
 #[allow(dead_code, reason = "shared by source with the kernel's page-table code, which uses the rest")]
 pub mod pte_fmt;
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use pte_fmt::*;
 
 /// Set once the page has a level. `TAG_IMAGE` means the page maps the locked image, or leads to a table that does.
@@ -250,30 +250,47 @@ pub const AFF_MASK: u64 = 0x0000_00FF_00FF_FFFF;
 pub struct PeSlots<const N: usize> {
     pub keys: [AtomicU64; N],
     ctx: [AtomicU64; N],
+    /// `ctx` waits for its core. The callers' lock orders it with the rest.
+    pending: [AtomicBool; N],
 }
 
 impl<const N: usize> PeSlots<N> {
     pub const fn new() -> Self {
-        PeSlots { keys: [const { AtomicU64::new(0) }; N], ctx: [const { AtomicU64::new(0) }; N] }
-    }
-
-    /// Save `ctx` (the kernel's x0 on resume) for `aff`. Hands back the slot firmware gets, and whether this call took it.
-    pub fn record(&self, aff: u64, ctx: u64) -> Option<(usize, bool)> {
-        let (slot, fresh) = self.claim(aff)?;
-        self.ctx[slot].store(ctx, Ordering::Release);
-        Some((slot, fresh))
-    }
-
-    /// Free a slot `record` just took, when that core never started.
-    pub fn release(&self, slot: usize, aff: u64) {
-        if let Some(k) = self.keys.get(slot) {
-            let _ = k.compare_exchange(Self::key(aff), 0, Ordering::AcqRel, Ordering::Acquire);
+        PeSlots {
+            keys: [const { AtomicU64::new(0) }; N],
+            ctx: [const { AtomicU64::new(0) }; N],
+            pending: [const { AtomicBool::new(false) }; N],
         }
     }
 
-    /// Context stored for `slot`. 0 when `slot` is out of range.
-    pub fn ctx_of(&self, slot: usize) -> u64 {
-        self.ctx.get(slot).map_or(0, |c| c.load(Ordering::Acquire))
+    /// Save `ctx` (the kernel's x0 on resume) for `aff`. Hands back the slot firmware gets, and whether this call took it.
+    /// `None` while the core still has a context to come back with: a second start does not replace it.
+    pub fn record(&self, aff: u64, ctx: u64) -> Option<(usize, bool)> {
+        let (slot, fresh) = self.claim(aff)?;
+        if self.pending[slot].load(Ordering::Relaxed) && !cfg!(feature = "hyp-pending-ctx-canary") {
+            return None;
+        }
+        self.ctx[slot].store(ctx, Ordering::Relaxed);
+        self.pending[slot].store(true, Ordering::Relaxed);
+        Some((slot, fresh))
+    }
+
+    /// Undo a `record` whose core did not go through the entry. The slot is freed too when that call took it (`fresh`).
+    pub fn cancel(&self, slot: usize, aff: u64, fresh: bool) {
+        if self.keys.get(slot).is_some_and(|k| k.load(Ordering::Acquire) == Self::key(aff)) {
+            self.pending[slot].store(false, Ordering::Relaxed);
+            if fresh {
+                self.keys[slot].store(0, Ordering::Release);
+            }
+        }
+    }
+
+    /// The context waiting for `slot`, once. 0 when there is none.
+    pub fn take_ctx(&self, slot: usize) -> u64 {
+        match self.pending.get(slot) {
+            Some(p) if p.swap(false, Ordering::Relaxed) => self.ctx[slot].load(Ordering::Relaxed),
+            _ => 0,
+        }
     }
 
     /// Word a slot holds for an affinity. Never 0, because 0 means free. The entry stub builds the same word from `MPIDR_EL1`.

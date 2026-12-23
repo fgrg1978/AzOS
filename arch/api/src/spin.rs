@@ -75,10 +75,16 @@ pub trait SpinWait {
         }
     }
 
+    /// First step of a queued lock whose caller runs the slow half itself. 0: the lock is taken. Else the word the slow half starts from.
+    #[inline(always)]
+    fn qlock_start32(&self, a: &AtomicU32) -> u32 {
+        a.fetch_or(1, Ordering::Acquire)
+    }
+
     /// A CAS fast path that wrote nothing on failure passes the observed word with bit 0 set.
     #[inline(always)]
     fn qlock_acquire32(&self, a: &AtomicU32) {
-        let old = a.fetch_or(1, Ordering::Acquire);
+        let old = self.qlock_start32(a);
         if old != 0 {
             // SAFETY: the symbol is the lock's slow half (azos_sync), with
             // this signature; `a` is a valid word.
@@ -90,6 +96,14 @@ pub trait SpinWait {
     #[inline(always)]
     fn unlock_low_byte32(&self, a: &AtomicU32) {
         a.fetch_and(!0xff, Ordering::Release);
+    }
+
+    /// Before the store that frees any lock: this CPU's device writes reach the device before the next holder's.
+    /// `pinned`: the caller cannot change CPU. Nothing to do where a release store orders device writes too: aarch64 `stlr` (Device
+    /// accesses are in its ordering) and x86_64 (stores retire in order, uncached ones included).
+    #[inline(always)]
+    fn order_device_writes(&self, pinned: bool) {
+        let _ = pinned;
     }
 
     #[inline(always)]
@@ -117,22 +131,14 @@ pub trait SpinWait {
     /// Reads are Relaxed. The caller orders what follows.
     #[inline(always)]
     fn wait_while32(&self, a: &AtomicU32, expected: u32) -> u32 {
-        let mut spins = 0u32;
-        loop {
-            let v = a.load(Ordering::Relaxed);
-            if v != expected {
-                return v;
-            }
-            if spins < RELAX_SPINS {
-                spins += 1;
-                self.cpu_relax();
-            } else {
-                if !cfg!(feature = "spin-service-canary") {
-                    self.wait_service();
-                }
-                self.wait_hint32(a, expected);
-            }
-        }
+        wait_while32(self, a, expected, &mut || {})
+    }
+
+    /// Calls `spin` once for each wait iteration, before the ISA relax or wait hint.
+    #[inline(always)]
+    fn wait_while32_observed(&self, a: &AtomicU32, expected: u32, spin: &mut impl FnMut()) -> u32
+    where Self: Sized {
+        wait_while32(self, a, expected, spin)
     }
 
     fn boot_site_wanted(&self, key: u32) -> bool {
@@ -157,6 +163,29 @@ pub trait SpinWait {
                 }
                 self.wait_hint64(a, expected);
             }
+        }
+    }
+}
+
+#[inline(always)]
+fn wait_while32<S: SpinWait + ?Sized>(
+    isa: &S, a: &AtomicU32, expected: u32, spin: &mut impl FnMut(),
+) -> u32 {
+    let mut spins = 0u32;
+    loop {
+        let v = a.load(Ordering::Relaxed);
+        if v != expected {
+            return v;
+        }
+        spin();
+        if spins < RELAX_SPINS {
+            spins += 1;
+            isa.cpu_relax();
+        } else {
+            if !cfg!(feature = "spin-service-canary") {
+                isa.wait_service();
+            }
+            isa.wait_hint32(a, expected);
         }
     }
 }

@@ -28,13 +28,18 @@ pub(crate) fn wire_virtio_snd_irq() {
     if !snd::set_irq_line(line) {
         return;
     }
+    if !super::line_handlers::bind(line, self::line, super::line_handlers::THREADABLE) {
+        snd::irq_line_off();
+        return;
+    }
     if !super::blk_irq::enable_line(line) {
+        super::line_handlers::unbind(line);
         snd::irq_line_off();
         kprintln!("[VIRTIO-SND] line {} not routable: polled", line);
         return;
     }
     kprintln!("[VIRTIO-SND] completions by interrupt on line {} (slot {})", line, slot);
-    crate::irq_thread::register(line);
+    crate::irq_thread::register(line, crate::irq_thread::IrqLineClass::Sound);
 }
 
 /// `None` when it is not the sound device's. Otherwise the device is acknowledged, and the pump is woken when a stream is open. `true` when a task was made ready.

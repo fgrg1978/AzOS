@@ -81,6 +81,7 @@ pub fn take_of_domain(table: &mut [ExitNote], parent: u32, domain: u32) -> Optio
     Some(r)
 }
 
+#[cfg(any(test, feature = "personality-linux", feature = "personality-foreign", feature = "domain-child-cap-canary"))]
 pub fn domain_of(table: &[ExitNote], parent: u32, child: u32) -> Option<u32> {
     if parent == 0 || child == 0 {
         return None;

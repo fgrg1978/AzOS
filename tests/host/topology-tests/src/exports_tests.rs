@@ -140,7 +140,7 @@ fn the_emitter_round_trips_exports_and_peers() {
 }
 
 fn cap(perms: CapPerms, target: &'static [u8]) -> CapSpec<'static> {
-    CapSpec { kind: CapKind::Endpoint, perms, target: MaybeStr::from_bytes(target), transfer: false, ops: 0 }
+    CapSpec { kind: CapKind::Endpoint, perms, target: MaybeStr::from_bytes(target), transfer: false, actuator: false, ops: 0 }
 }
 
 fn row(name: &'static [u8], profile: SchedProfile, caps: &[CapSpec<'static>]) -> Box<Topology<'static>> {
@@ -167,7 +167,7 @@ fn rule(id: &str) -> u8 {
 /// caller's `WRITE` grant is refused and the same assertion goes red.
 #[test]
 fn a_proxy_endpoint_is_called_by_ordinary_rows_and_served_by_rpcsrv_only() {
-    let env = Env { desktop: false };
+    let env = Env { desktop: false, certifiable: false };
     let rt = SchedProfile { period_us: 1000, runtime_us: 100, deadline_us: 0, cpu_mask: 0, core_class: None };
     let call = cap(CapPerms::WRITE, b"endpoint.rpc-decisions");
     let serve = cap(CapPerms::READ, b"endpoint.rpc-decisions");

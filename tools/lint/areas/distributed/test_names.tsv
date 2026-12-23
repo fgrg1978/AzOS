@@ -9,5 +9,5 @@ tests/host/rpc-tests/src/cookie.rs	20
 tests/host/rpc-tests/src/derive.rs	10
 tests/host/rpc-tests/src/dice.rs	4
 tests/host/rpc-tests/src/engine.rs	54
-tests/host/rpc-tests/src/macaroon_wire.rs	9
+tests/host/rpc-tests/src/macaroon_wire.rs	8
 tests/host/rpc-tests/src/xnode.rs	10

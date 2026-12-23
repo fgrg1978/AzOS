@@ -95,10 +95,7 @@ impl KernelHost {
         if self.chip.sample_count() != before {
             self.acq_ns = self.bus.first_read_ns;
         }
-        STATE_TX
-            .lock()
-            .get_or_insert_with(|| STATE.writer().expect("INA219: second state writer"))
-            .publish(Published { chip: self.chip, acq_ns: self.acq_ns });
+        STATE.publish(&mut STATE_TX.lock(), Published { chip: self.chip, acq_ns: self.acq_ns });
         HOST_TID.store(tid, Ordering::Release);
         self.chip.is_initialized()
     }
@@ -129,7 +126,7 @@ static MODULE_TX: SpinLock<Option<Writer<'static, ModuleSample, 1>>> = SpinLock:
 /// Publish the module host's sample; `tid` is the host task's.
 #[cfg(feature = "kmodule")]
 pub fn publish_module(s: ModuleSample, tid: u32) {
-    MODULE_TX.lock().get_or_insert_with(|| MODULE.writer().expect("INA219: second module writer")).publish(s);
+    MODULE.publish(&mut MODULE_TX.lock(), s);
     HOST_TID.store(tid, Ordering::Release);
 }
 

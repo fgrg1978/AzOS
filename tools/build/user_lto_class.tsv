@@ -7,9 +7,6 @@ accel.elf	other
 audiod.elf	hmi
 audref.elf	other
 behavior.elf	other
-busybox-aarch64.elf	other
-busybox-riscv64.elf	other
-busybox-x86_64.elf	other
 buzz_drv.elf	other
 captest.elf	other
 companion_client.elf	other
@@ -37,14 +34,18 @@ lxhello.elf	other
 lxsrv.elf	other
 lxthr-aarch64.elf	other
 lxthr-riscv64.elf	other
+mallocbench.elf	other
 mcpd.elf	other
 mempress.elf	other
 mlsrv.elf	other
 namesd.elf	other
+ntest.elf	other
+ntpd.elf	net-stack
 ota.elf	other
 pkg.elf	other
 pkgd.elf	other
 power.elf	other
+pressd.elf	other
 ptpd.elf	net-stack
 reflex.elf	other
 rg.elf	other
@@ -55,6 +56,7 @@ rtc_drv.elf	other
 sdktest.elf	other
 sh.elf	other
 sshd.elf	other
+stress.elf	other
 syscall_test.elf	other
 termd.elf	other
 tls-probe.elf	other

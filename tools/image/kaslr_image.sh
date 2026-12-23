@@ -36,6 +36,7 @@ case "$isa" in riscv64|aarch64|x86_64) ;; *) echo "usage: $0 <riscv64|aarch64|x8
 case "$mode" in slid|plain) ;; *) echo "usage: $0 <riscv64|aarch64|x86_64> <slid|plain> [outdir]" >&2; exit 2 ;; esac
 
 here="$(cd "$(dirname "$0")/../.." && pwd)"
+. "$here/tools/lib/kconfiglib.sh"
 cd "$here"
 export AZOS_OUT="${AZOS_OUT:-$(python3 tools/lib/out_dir.py)}"
 out="${3:-$AZOS_OUT/build/kaslr-$isa-$mode}"
@@ -45,9 +46,9 @@ tdir="$out/target"
 cargo="${CARGO:-$(command -v cargo || echo "$HOME/.cargo/bin/cargo")}"
 
 case "$isa" in
-    riscv64) defcfg=config/defconfigs/robot-sbc-riscv64-dev+qemu+linux+gui.config ;;
-    aarch64) defcfg=config/defconfigs/robot-sbc-aarch64-dev+qemu+linux+gui.config ;;
-    x86_64)  defcfg=config/defconfigs/robot-sbc-x86_64-dev+qemu+linux+gui.config ;;
+    riscv64) defcfg=config/defconfigs/robot-sbc-riscv64-dev+qemu+native+gui.config ;;
+    aarch64) defcfg=config/defconfigs/robot-sbc-aarch64-dev+qemu+native+gui.config ;;
+    x86_64)  defcfg=config/defconfigs/robot-sbc-x86_64-dev+qemu+native+gui.config ;;
 esac
 cp "$defcfg" "$cfg"
 if [ "$mode" = slid ]; then echo "CONFIG_KASLR_PROBE=y" >>"$cfg"; else echo "CONFIG_KASLR_NEVER=y" >>"$cfg"; fi

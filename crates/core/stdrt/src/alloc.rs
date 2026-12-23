@@ -1,14 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `std::alloc::System` runs `azos_ualloc`'s engine over [`mem`](crate::mem) and the process generator, under a spin lock.
+//! `std::alloc::System` runs `azos_ualloc`'s engine over [`mem`](crate::mem) and the process generator, under `azos_ualloc`'s lock (a short spin, then a futex sleep).
 //! The `USER_ALLOC_*` knobs ([`config`](crate::config)) are the same ones `azos_ualloc::UserAlloc` uses.
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::mem::{align_of, size_of};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use azos_ualloc::engine::{Config, Fault, Heap, SeedStatus, Sys};
+use azos_ualloc::lock::{Lock, Park};
+use azos_ualloc::tcache::{Shared, TCache};
 
-use crate::{config, mem, rand, sys};
+use crate::{config, futex, mem, rand, sys, thread};
+
+struct Sleep;
+
+impl Park for Sleep {
+    fn wait(word: &AtomicU32, expected: u32) {
+        futex::wait(word, expected, None);
+    }
+
+    fn wake(word: &AtomicU32) {
+        futex::wake(word, 1);
+    }
+}
 
 struct NativeSys;
 
@@ -65,31 +80,104 @@ const CFG: Config = Config {
 type NativeHeap = Heap<NativeSys, { config::USER_ALLOC_MAX_MAPS }, { config::USER_ALLOC_QUARANTINE_SLOTS }>;
 
 struct Global {
-    lock: AtomicBool,
+    lock: Lock<Sleep>,
     heap: UnsafeCell<NativeHeap>,
 }
 
 // SAFETY: every access to `heap` holds `lock`.
 unsafe impl Sync for Global {}
 
-static HEAP: Global = Global { lock: AtomicBool::new(false), heap: UnsafeCell::new(Heap::new(NativeSys, CFG)) };
+static HEAP: Global = Global { lock: Lock::new(), heap: UnsafeCell::new(Heap::new(NativeSys, CFG)) };
+
+impl Shared<NativeSys, { config::USER_ALLOC_MAX_MAPS }, { config::USER_ALLOC_QUARANTINE_SLOTS }> for Global {
+    fn locked<R>(&self, f: impl FnOnce(&mut NativeHeap) -> R) -> R {
+        with(f)
+    }
+}
 
 fn with<R>(f: impl FnOnce(&mut NativeHeap) -> R) -> R {
-    while HEAP.lock.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-        core::hint::spin_loop();
-    }
+    let _held = HEAP.lock.lock();
     // SAFETY: the lock is held. A fault never returns, so the lock is never left held for a thread that survives it.
-    let r = f(unsafe { &mut *HEAP.heap.get() });
-    HEAP.lock.store(false, Ordering::Release);
-    r
+    f(unsafe { &mut *HEAP.heap.get() })
+}
+
+const CACHE_BYTES: usize = config::USER_ALLOC_THREAD_CACHE_KB * 1024;
+
+/// The thread-local key under which each thread keeps its cache; 0 until the first use.
+static CACHE_KEY: AtomicUsize = AtomicUsize::new(0);
+
+fn cache_key() -> Option<usize> {
+    let k = CACHE_KEY.load(Ordering::Acquire);
+    if k != 0 {
+        return Some(k);
+    }
+    let fresh = thread::key_create(Some(cache_exit))?;
+    match CACHE_KEY.compare_exchange(0, fresh, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => Some(fresh),
+        Err(won) => {
+            thread::key_destroy(fresh);
+            Some(won)
+        }
+    }
+}
+
+/// The calling thread's cache, made on first use. `None` when the cache is off or cannot be had, and for a thread this layer did not start: it takes the shared heap's lock like any other call.
+fn cache() -> Option<*mut TCache> {
+    if CACHE_BYTES == 0 {
+        return None;
+    }
+    let me = thread::me()?;
+    let key = cache_key()?;
+    let have = me.key_get(key) as *mut TCache;
+    if !have.is_null() {
+        return Some(have);
+    }
+    let fresh = malloc_shared(size_of::<TCache>(), align_of::<TCache>()) as *mut TCache;
+    if fresh.is_null() {
+        return None;
+    }
+    // SAFETY: a block of the right size and alignment, owned by this thread from here.
+    unsafe { fresh.write(TCache::new(CACHE_BYTES)) };
+    if !me.key_set(key, fresh as *mut u8) {
+        free_shared(fresh as *mut u8, size_of::<TCache>());
+        return None;
+    }
+    Some(fresh)
+}
+
+/// Run `f` on the calling thread's cache.
+fn with_cache<R>(f: impl FnOnce(&mut TCache) -> R) -> Option<R> {
+    let c = cache()?;
+    // SAFETY: only this thread holds the pointer, and it lives until `cache_exit` runs at thread exit.
+    Some(f(unsafe { &mut *c }))
+}
+
+/// Thread exit: the cache goes back to the heap.
+unsafe extern "C" fn cache_exit(p: *mut u8) {
+    // SAFETY: `p` is the cache `cache` stored for this thread; the registry cleared the slot before calling.
+    let c = unsafe { &mut *(p as *mut TCache) };
+    c.flush(&HEAP);
+    free_shared(p, size_of::<TCache>());
 }
 
 /// `size` bytes at alignment `align`, not zeroed. Null on failure.
 pub fn malloc(size: usize, align: usize) -> *mut u8 {
-    with(|h| h.alloc(size, align))
+    with_cache(|c| c.alloc(&HEAP, size, align)).unwrap_or_else(|| malloc_shared(size, align))
 }
 
 /// Free a [`malloc`] block of the size it was given. Any other pointer or size is a recorded fault.
 pub fn free(p: *mut u8, size: usize) {
+    if with_cache(|c| c.free(&HEAP, p, Some(size))).is_none() {
+        free_shared(p, size);
+    }
+}
+
+/// [`malloc`] straight on the shared heap, for what the thread cache itself needs.
+pub fn malloc_shared(size: usize, align: usize) -> *mut u8 {
+    with(|h| h.alloc(size, align))
+}
+
+/// [`free`] straight on the shared heap.
+pub fn free_shared(p: *mut u8, size: usize) {
     with(|h| h.free(p, Some(size)))
 }

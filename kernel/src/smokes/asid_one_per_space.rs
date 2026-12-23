@@ -24,8 +24,8 @@ azos_ktest::ktest_late! {
         // A re-tag of `old` allocates nothing while it still owns its ASID, so an unrelated allocation rolls the generation.
         asid::force_rollover_next();
         let _ = asid::alloc_asid();
-        let t1 = asid::switch_word(old);
-        let t2 = asid::switch_word(old);
+        let (t1, _) = asid::switch_word(old);
+        let (t2, _) = asid::switch_word(old);
         let a1 = ARCH.user_root_asid(t1);
         let a2 = ARCH.user_root_asid(t2);
         let rec = tlb_gen::SPACES.asid_of(ARCH.user_root_frame(old));

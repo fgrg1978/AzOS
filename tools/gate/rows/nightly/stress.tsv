@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# An hour of STRESS.ELF on each ISA, with lockdep in every lock and the allocator's checks on, from the day's seed.
+# key	command	report
+stress: riscv64 for an hour	nice -n 15 python3 tools/gate/stress_row.py riscv64 night	-
+stress: aarch64 for an hour	nice -n 15 python3 tools/gate/stress_row.py aarch64 night	-
+stress: x86_64 for an hour	nice -n 15 python3 tools/gate/stress_row.py x86_64 night	-

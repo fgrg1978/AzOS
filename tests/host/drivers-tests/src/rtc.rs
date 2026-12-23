@@ -23,6 +23,9 @@ const NS: u64 = 1_000_000_000;
 #[path = "../../../../kernel/src/boot/rtc/mmio_window.rs"]
 mod mmio_window;
 
+#[path = "rtc_alarm.rs"]
+mod alarm;
+
 #[test]
 fn an_rtc_probe_requires_an_aligned_complete_register_window() {
     let window_ok = |base, size, min| mmio_window::window_ok(base, size, min, 0x1000);

@@ -44,8 +44,7 @@ pub(crate) fn walk_level(pt_phys: usize, vaddr: usize, alloc: bool, promised: bo
             let new_pt = alloc_table(pt_phys, promised, level - 1)?;
             let new_pte = ARCH.pte_make_table(new_pt.as_usize());
             // Two threads of one process may both find the slot empty. The loser frees its table and follows the winner's.
-            // SAFETY: `pte_ptr` is an aligned entry of a live table page.
-            let slot = unsafe { &*(pte_ptr as *const core::sync::atomic::AtomicU64) };
+            let slot = pt_slot(pte_ptr);
             let child = match crate::pt::pt_cas(slot, pte, new_pte) {
                 Ok(_) => new_pt.as_usize(),
                 Err(cur) => {
@@ -73,6 +72,59 @@ pub(crate) fn walk_level(pt_phys: usize, vaddr: usize, alloc: bool, promised: bo
     Ok(((crate::addr::phys_to_virt(pt + vpn0 * 8)) as *mut u64, 0))
 }
 
+/// The word `i` of the page-table page at physical `table`: the one place an index becomes an address. The page is live, as for every function here that takes a
+/// table by its number. Concurrent installs go through [`crate::pte_install`].
+#[inline(always)]
+pub(crate) fn pt_word<'a>(table: usize, i: usize) -> &'a core::sync::atomic::AtomicU64 {
+    pt_slot(word_at(table, i))
+}
+
+/// [`pt_word`] as it is now. The MMU and other CPUs may change it meanwhile.
+#[inline(always)]
+pub(crate) fn pt_read(table: usize, i: usize) -> u64 {
+    pt_peek(word_at(table, i))
+}
+
+#[inline(always)]
+pub(crate) fn word_at(table: usize, i: usize) -> *mut u64 {
+    debug_assert!(table % PAGE_SIZE == 0 && i < PAGE_SIZE / 8, "vmm: word {i} of a table at {table:#x}");
+    crate::addr::phys_to_virt(table + i * 8) as *mut u64
+}
+
+/// An entry a walk answered ([`walk`]), as it is now.
+#[inline(always)]
+pub(crate) fn pt_peek(slot: *const u64) -> u64 {
+    // SAFETY: `slot` is an aligned entry of a live table page.
+    unsafe { core::ptr::read_volatile(slot) }
+}
+
+/// [`pt_peek`]'s entry as an atomic word.
+#[inline(always)]
+pub(crate) fn pt_slot<'a>(slot: *const u64) -> &'a core::sync::atomic::AtomicU64 {
+    // SAFETY: `slot` is an aligned entry of a live table page. `AtomicU64` has the layout of the `u64` word.
+    unsafe { &*(slot as *const core::sync::atomic::AtomicU64) }
+}
+
+/// Write an entry a walk answered, in a table nobody else writes meanwhile.
+#[inline(always)]
+pub(crate) fn pt_put(slot: *mut u64, word: u64) {
+    // SAFETY: `slot` is an aligned entry of a live table page.
+    unsafe { crate::pt::pt_set(slot, word) }
+}
+
+/// The whole page-table page at physical `table`, as atomic words.
+pub(crate) fn table_words<'a>(table: usize) -> &'a [core::sync::atomic::AtomicU64] {
+    run_slots(word_at(table, 0), entries_per_table())
+}
+
+/// The level-0 entry of `vaddr`, if it is still the one an earlier walk ended at (`slot`): a promotion may have freed that table since. The caller holds the space's lock, which every promotion takes, and uses the entry under it.
+pub(crate) fn leaf0_again<'a>(pt_phys: usize, vaddr: usize, slot: *const u64) -> Option<&'a core::sync::atomic::AtomicU64> {
+    match walk_level(pt_phys, vaddr, false, false) {
+        Ok((p, 0)) if core::ptr::eq(p, slot) => Some(pt_slot(p)),
+        _ => None,
+    }
+}
+
 /// First valid index at or after `from`, below `n`; `n` if none. Validity is one bit, so an OR of entries is valid iff one of them is.
 #[inline]
 pub(crate) fn next_valid(table: usize, from: usize, n: usize) -> usize {
@@ -80,6 +132,7 @@ pub(crate) fn next_valid(table: usize, from: usize, n: usize) -> usize {
 }
 
 /// First non-zero index at or after `from`. `n` means the table is blank from there, the whole-table test a fork's pruning needs.
+#[cfg(any(test, feature = "ktest", feature = "personality-linux", feature = "personality-foreign"))]
 #[inline]
 pub(crate) fn next_present(table: usize, from: usize, n: usize) -> usize {
     next_entry::<true>(table, from, n)
@@ -139,8 +192,8 @@ pub fn for_each_leaf_in(root: usize, s: usize, e: usize, mut f: impl FnMut(usize
         let table_end = (va | (span - 1)).saturating_add(1).min(e);
         if let Ok(p) = walk(root, va, false) {
             for k in 0..(table_end - va).div_ceil(PAGE_SIZE) {
-                // SAFETY: entries `vpn0(va) + k` of one leaf table, all below `table_end`, the table's own end.
-                let w = unsafe { core::ptr::read_volatile(p.add(k)) };
+                // Entries `vpn0(va) + k` of one leaf table, all below `table_end`, the table's own end.
+                let w = pt_peek(p.wrapping_add(k));
                 if ARCH.pte_is_valid(w) && ARCH.pte_is_leaf(w, 0) {
                     f(va + k * PAGE_SIZE, ARCH.pte_phys(w));
                 }
@@ -172,15 +225,14 @@ fn map_with(pt_phys: usize, vaddr: usize, paddr: usize, leaf: impl FnOnce() -> R
     }
 
     let pte_ptr = walk(pt_phys, vaddr, true)?;
-    let old = unsafe { core::ptr::read_volatile(pte_ptr) };
+    let old = pt_peek(pte_ptr);
     if ARCH.pte_is_valid(old) {
         return Err(KernelError::AlreadyMapped);
     }
 
     let pte = leaf().map_err(mmu_error_to_kernel_error)? | kernel_global_bit(pt_phys, vaddr);
     // In a level-0 table the root shares with the kernel-half merge, the push or another thread may have installed a leaf since the read. A plain store would overwrite it.
-    // SAFETY: `walk` returned an aligned entry of a live table page, and `AtomicU64` has the layout of the `u64` word.
-    let slot = unsafe { &*(pte_ptr as *const core::sync::atomic::AtomicU64) };
+    let slot = pt_slot(pte_ptr);
     crate::pte_install::install(slot, old, pte).map_err(|_| KernelError::AlreadyMapped)
 }
 
@@ -246,7 +298,7 @@ pub fn add_user_leaf_perms(pt_phys: usize, vaddr: usize, add: PagePerms) -> KRes
     for level in (0..root_level() + 1).rev() {
         let vpn = ARCH.vpn(vaddr, level);
         let pte_ptr = (crate::addr::phys_to_virt(pt + vpn * 8)) as *mut u64;
-        let pte: u64 = unsafe { core::ptr::read_volatile(pte_ptr) };
+        let pte: u64 = pt_peek(pte_ptr);
         if !ARCH.pte_is_valid(pte) { return Err(KernelError::InvalidArg); }
         if ARCH.pte_is_leaf(pte, level) {
             if level != 0 { return Err(KernelError::InvalidArg); }
@@ -261,9 +313,7 @@ pub fn add_user_leaf_perms(pt_phys: usize, vaddr: usize, add: PagePerms) -> KRes
                 Ok(w) => w | keep_global(pte),
                 Err(e) => return Err(mmu_error_to_kernel_error(e)),
             };
-            unsafe {
-                crate::pt::pt_set(pte_ptr, new_word);
-            }
+            pt_put(pte_ptr, new_word);
             ARCH.flush_tlb_page(vaddr);
             return Ok(());
         }
@@ -304,10 +354,9 @@ fn flush(pt_phys: usize, va: usize, len: usize, how: Flush) {
 }
 
 /// Then wait out kernel user-copies still walking the old leaf. Those copies use the kernel's map, which the shootdown does not reach.
+#[cfg_attr(feature = "lockdep", track_caller)]
 pub(crate) fn user_shootdown(root: usize, va: usize, len: usize) -> usize {
-    let r = ARCH.tlb_shootdown(root, va, len);
-    crate::uaccess::wait_readers();
-    r
+    crate::shoot::user(root, va, len)
 }
 
 /// Unmaps the page at `vaddr`, or its whole megapage when the `left` bytes from `vaddr` cover it; returns the bytes done.
@@ -319,7 +368,7 @@ fn unmap_inner(pt_phys: usize, vaddr: usize, left: usize, how: Flush) -> usize {
     let l2t = l2_table(pt_phys, vaddr);
     if no_l2(l2t) { return PAGE_SIZE; }
     let vpn2 = ARCH.vpn(vaddr, 2);
-    let l2_pte = unsafe { core::ptr::read_volatile((crate::addr::phys_to_virt(l2t + vpn2 * 8)) as *const u64) };
+    let l2_pte = pt_read(l2t, vpn2);
     if !ARCH.pte_is_valid(l2_pte) || ARCH.pte_is_leaf(l2_pte, 2) {
         return PAGE_SIZE;
     }
@@ -338,7 +387,7 @@ fn unmap_inner(pt_phys: usize, vaddr: usize, left: usize, how: Flush) -> usize {
     }
 
     if ARCH.pte_is_leaf(l1_pte, 1) && vaddr & (MEGA_SIZE - 1) == 0 && left >= MEGA_SIZE {
-        unsafe { crate::pt::pt_set(l1_pte_ptr, ARCH.pte_empty()) };
+        pt_put(l1_pte_ptr, ARCH.pte_empty());
         flush(pt_phys, vaddr, MEGA_SIZE, how);
         return MEGA_SIZE;
     }
@@ -362,11 +411,12 @@ fn unmap_inner(pt_phys: usize, vaddr: usize, left: usize, how: Flush) -> usize {
             // A decoded leaf re-encodes: alignment and perms are unchanged.
             let pte = ARCH.pte_make_leaf(paddr, flags, 0).expect("re-encoding a decoded leaf")
                 | keep_global(l1_pte);
-            unsafe { crate::pt::pt_set((crate::addr::phys_to_virt(l0_pt + i * 8)) as *mut u64, pte) };
+            let pte = if user_root && ARCH.pte_is_cow(l1_pte) { ARCH.pte_share_cow(pte) } else { pte };
+            pt_put(word_at(l0_pt, i), pte);
         }
 
         let new_l1_pte = ARCH.pte_make_table(l0_pt);
-        unsafe { crate::pt::pt_set(l1_pte_ptr, new_l1_pte) };
+        pt_put(l1_pte_ptr, new_l1_pte);
 
         // The megapage's TLB entry covers the whole block.
         if how == Flush::Shoot {
@@ -379,12 +429,12 @@ fn unmap_inner(pt_phys: usize, vaddr: usize, left: usize, how: Flush) -> usize {
     if let Ok(pte_ptr) = walk(pt_phys, vaddr, false) {
         if how == Flush::Shoot {
             // One page of a contiguous run: the run goes back to plain leaves first.
-            let _ = break_contig_run(pt_phys, vaddr, pte_ptr, false);
+            break_contig_run(pt_phys, vaddr, pte_ptr, false);
         }
-        if user_root && !user_may_modify(unsafe { core::ptr::read_volatile(pte_ptr) }, vaddr, 0) {
+        if user_root && !user_may_modify(pt_peek(pte_ptr), vaddr, 0) {
             return PAGE_SIZE;
         }
-        unsafe { crate::pt::pt_set(pte_ptr, ARCH.pte_empty()) };
+        pt_put(pte_ptr, ARCH.pte_empty());
         flush(pt_phys, vaddr, PAGE_SIZE, how);
     }
     PAGE_SIZE
@@ -399,8 +449,7 @@ pub fn leaf(pt_phys: usize, vaddr: usize) -> Option<(usize, u64)> {
     let mut pt = pt_phys;
     for level in (0..root_level() + 1).rev() {
         let slot = crate::addr::phys_to_virt(pt + ARCH.vpn(vaddr, level) * 8) as *const u64;
-        // SAFETY: an aligned entry of a live table page.
-        let pte: u64 = if level == 1 { l1_read(slot) } else { unsafe { core::ptr::read_volatile(slot) } };
+        let pte: u64 = if level == 1 { l1_read(slot) } else { pt_peek(slot) };
         if !ARCH.pte_is_valid(pte) { return None; }
         if ARCH.pte_is_leaf(pte, level) { return Some((level, pte)); }
         pt = ARCH.pte_phys(pte);
@@ -431,7 +480,7 @@ pub fn map_user_mega_range(pt_phys: usize, vaddr: usize, paddr: usize, len: usiz
             let mut undo = 0;
             while undo < off {
                 if let Ok(p) = walk(pt_phys, vaddr + undo, false) {
-                    unsafe { crate::pt::pt_set(p, ARCH.pte_empty()) };
+                    pt_put(p, ARCH.pte_empty());
                 }
                 undo += MEGA_SIZE;
             }
@@ -446,9 +495,7 @@ pub fn map_user_mega_range(pt_phys: usize, vaddr: usize, paddr: usize, len: usiz
 pub fn l1_slot_is_empty(pt_phys: usize, vaddr: usize) -> bool {
     let l2t = l2_table(pt_phys, vaddr);
     if no_l2(l2t) { return true; }
-    let l2: u64 = unsafe {
-        core::ptr::read_volatile((crate::addr::phys_to_virt(l2t + ARCH.vpn(vaddr, 2) * 8)) as *const u64)
-    };
+    let l2: u64 = pt_read(l2t, ARCH.vpn(vaddr, 2));
     if !ARCH.pte_is_valid(l2) { return true; }
     if ARCH.pte_is_leaf(l2, 2) { return false; }
     let l1 = l1_read(crate::addr::phys_to_virt(ARCH.pte_phys(l2) + ARCH.vpn(vaddr, 1) * 8) as *const u64);
@@ -503,21 +550,31 @@ fn map_contig_run(pt_phys: usize, va: usize, run_pa: usize, pages: usize, flags:
     ARCH.pte_make_contig_leaf(run_pa, 0, flags).map_err(mmu_error_to_kernel_error)?;
     let first = walk(pt_phys, va, true)?;
     debug_assert!(pages <= entries_per_table() && ARCH.vpn(va, 0) % pages == 0);
-    let g = kernel_global_bit(pt_phys, va);
-    // SAFETY: `first` is the aligned level-0 entry for `va`, and the run's `pages` entries follow it in the same table. `AtomicU64` has the layout of the word.
-    let slot = |k: usize| unsafe { &*(first.add(k) as *const core::sync::atomic::AtomicU64) };
+    let run = run_slots(first, pages);
     // A leaf there (`walk` also answers a megapage's entry) or any valid slot refuses the run before the first store.
-    for k in 0..pages {
-        if ARCH.pte_is_valid(slot(k).load(Ordering::Acquire)) {
-            return Err(KernelError::AlreadyMapped);
-        }
+    if run.iter().any(|s| ARCH.pte_is_valid(s.load(Ordering::Acquire))) {
+        return Err(KernelError::AlreadyMapped);
     }
-    for k in 0..pages {
-        let old = slot(k).load(Ordering::Acquire);
+    store_contig_run(pt_phys, va, run, run_pa, flags)
+}
+
+/// The `n` entries from `first` on, an entry of a live table page as in [`pt_slot`]. A run that would leave its page stops the kernel.
+#[inline(always)]
+fn run_slots<'a>(first: *const u64, n: usize) -> &'a [core::sync::atomic::AtomicU64] {
+    assert!(first.is_aligned() && first as usize % PAGE_SIZE + n * 8 <= PAGE_SIZE, "vmm: {n} entries from {first:p} leave their table");
+    // SAFETY: aligned entries of one table page (above), live for the caller's walk. `AtomicU64` has the layout of the word.
+    unsafe { core::slice::from_raw_parts(first as *const core::sync::atomic::AtomicU64, n) }
+}
+
+/// The run's words, each compare-and-swapped over the one read. A slot taken meanwhile rolls back the ones written.
+fn store_contig_run(pt_phys: usize, va: usize, run: &[core::sync::atomic::AtomicU64], run_pa: usize, flags: PagePerms) -> KResult<()> {
+    let g = kernel_global_bit(pt_phys, va);
+    for (k, slot) in run.iter().enumerate() {
+        let old = slot.load(Ordering::Acquire);
         let word = ARCH.pte_make_contig_leaf(run_pa, k, flags).map_err(mmu_error_to_kernel_error)? | g;
-        if crate::pte_install::install(slot(k), old, word).is_err() {
-            for j in 0..k {
-                crate::pt::pt_store(slot(j), ARCH.pte_empty(), Ordering::Release);
+        if crate::pte_install::install(slot, old, word).is_err() {
+            for done in &run[..k] {
+                crate::pt::pt_store(done, ARCH.pte_empty(), Ordering::Release);
             }
             return Err(KernelError::AlreadyMapped);
         }
@@ -525,12 +582,47 @@ fn map_contig_run(pt_phys: usize, va: usize, run_pa: usize, pages: usize, flags:
     Ok(())
 }
 
+/// The fault of one page of a region maps its whole aligned run. Nothing is allocated, so the caller may hold the space's lock; the leaf table is made before (`walk_level` with `alloc`). `Ok(false)`, nothing written: no table, a block leaf, or a leaf of the run that is not empty.
+pub(crate) fn map_empty_run(pt_phys: usize, va: usize, run_pa: usize, flags: PagePerms) -> KResult<bool> {
+    let pages = ARCH.contig_run_pages();
+    if pages < 2 || va & (pages * PAGE_SIZE - 1) != 0 {
+        return Err(KernelError::InvalidArg);
+    }
+    ARCH.pte_make_contig_leaf(run_pa, 0, flags).map_err(mmu_error_to_kernel_error)?;
+    let Ok((first, 0)) = walk_level(pt_phys, va, false, false) else { return Ok(false) };
+    debug_assert!(pages <= entries_per_table() && ARCH.vpn(va, 0) % pages == 0);
+    let run = run_slots(first, pages);
+    if run.iter().any(|s| s.load(Ordering::Acquire) != ARCH.pte_empty()) {
+        return Ok(false);
+    }
+    match store_contig_run(pt_phys, va, run, run_pa, flags) {
+        Ok(()) => Ok(true),
+        Err(KernelError::AlreadyMapped) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// The page at `va` is about to leave the table alone, and the caller holds its space's lock: the run it belongs to goes back to plain leaves first. Nothing is allocated; a page of no run is left as it is.
+/// `Some((first va, pages))`: the range the caller shoots down once the lock is dropped. A CPU that needs break-before-make shoots down inside and answers `None`.
+pub(crate) fn split_contig_deferred(pt_phys: usize, va: usize) -> Option<(usize, usize)> {
+    if ARCH.contig_run_pages() == 0 {
+        return None;
+    }
+    let Ok((slot, 0)) = walk_level(pt_phys, va, false, false) else { return None };
+    break_contig_run(pt_phys, va, slot, true)
+}
+
+/// A leaf of `va`'s run: the hardware may cache the run as one entry, so the run is made 4 KiB leaves first. A word not in a run is left.
+pub(crate) fn split_contig_leaf(pt_phys: usize, va: usize, slot: &core::sync::atomic::AtomicU64) {
+    break_contig_run(pt_phys, va, slot.as_ptr(), false);
+}
+
 /// Without break-before-make each member is compare-and-swapped (again on the word found when the MMU changed it first) and the range shot down after. With it, members are parked, shot down with interrupts off, then stored plain. A walker waits in [`l0_read`].
 /// `defer` (no BBM only) skips the shootdown and returns `(first va, pages)` to flush before reusing a frame.
 /// Canary `contig-split-shoots-at-once-canary`: `defer` is not read.
 pub(super) fn break_contig_run(pt_phys: usize, vaddr: usize, slot: *mut u64, defer: bool) -> Option<(usize, usize)> {
-    // SAFETY: `slot` is an aligned level-0 entry of a live table page.
-    let here = unsafe { core::ptr::read_volatile(slot) };
+    // A word another CPU has parked is about to be a leaf again: waited out, or the page would read as absent and the change be lost.
+    let here = if cfg!(feature = "contig-run-raw-read-canary") { pt_peek(slot) } else { l0_read(slot) };
     if !ARCH.pte_is_contig(here) {
         return None;
     }
@@ -538,11 +630,12 @@ pub(super) fn break_contig_run(pt_phys: usize, vaddr: usize, slot: *mut u64, def
     if run == 0 {
         return None;
     }
+    split_hook();
     let idx = (vaddr >> PAGE_SHIFT) & (run - 1);
     let base_va = vaddr & !(run * PAGE_SIZE - 1);
-    // SAFETY: the run's slots are consecutive in one table and `idx` is this slot's place in it.
-    let first = unsafe { slot.sub(idx) };
-    let member = |k: usize| unsafe { &*(first.add(k) as *const core::sync::atomic::AtomicU64) };
+    // The run's slots are consecutive in one table and `idx` is this slot's place in it.
+    let first = slot.wrapping_sub(idx);
+    let member = |k: usize| pt_slot(first.wrapping_add(k));
     if !ARCH.block_change_needs_bbm() {
         for k in 0..run {
             crate::pt::pt_update(member(k), |w| ARCH.pte_is_contig(w), |w| ARCH.pte_contig_member(w, k));
@@ -564,30 +657,64 @@ pub(super) fn break_contig_run(pt_phys: usize, vaddr: usize, slot: *mut u64, def
         }
     }
     if broke {
+        PARK.hold();
         user_shootdown(pt_phys, base_va, run * PAGE_SIZE);
         for k in 0..run {
             if old[k] != 0 {
                 crate::pt::pt_store(member(k), ARCH.pte_contig_member(old[k], k), Ordering::Release);
             }
         }
+        PARK.leave();
         // The barrier every install ends with: the walker sees the words.
         ARCH.flush_tlb_page(base_va);
     }
     ARCH.restore(irq);
+    // Another CPU may have parked the run between the first read and the loop: this word is not a leaf again until it lifts it.
+    if !cfg!(feature = "contig-run-parked-return-canary") {
+        let _ = l0_read(slot);
+    }
     None
 }
+
+/// Host suites only: run between a split's first read and its parking loop.
+#[cfg(not(target_os = "none"))]
+static SPLIT_HOOK: azos_sync::SpinLock<Option<fn()>> = azos_sync::SpinLock::new(None);
+
+#[cfg(not(target_os = "none"))]
+pub fn shim_set_split_hook(hook: Option<fn()>) {
+    *SPLIT_HOOK.lock() = hook;
+}
+
+#[cfg(not(target_os = "none"))]
+fn split_hook() {
+    let h = *SPLIT_HOOK.lock();
+    if let Some(h) = h {
+        h();
+    }
+}
+
+#[cfg(target_os = "none")]
+#[inline(always)]
+fn split_hook() {}
 
 /// While the word is [`azos_arch_api::PTE_BBM_PARK`] the page is about to be mapped again, not unmapped.
 #[inline(always)]
 fn l0_read(slot: *const u64) -> u64 {
-    // SAFETY: `slot` is an aligned entry of a live table page.
-    let mut w = unsafe { core::ptr::read_volatile(slot) };
+    let mut w = pt_peek(slot);
+    if w == azos_arch_api::PTE_BBM_PARK {
+        PARK.wait();
+    }
     while w == azos_arch_api::PTE_BBM_PARK {
         core::hint::spin_loop();
-        // SAFETY: as above.
-        w = unsafe { core::ptr::read_volatile(slot) };
+        w = pt_peek(slot);
     }
     w
+}
+
+/// [`l0_read`] that never waits: a parked word is returned as it is, and is not valid.
+#[inline(always)]
+fn l0_peek(slot: *const u64) -> u64 {
+    pt_peek(slot)
 }
 
 /// Another CPU has the run broken-before-made, so the page is about to return as a plain leaf. Wait and return `true` so the access retries. `false` where break-before-make is off.
@@ -595,14 +722,14 @@ pub(super) fn wait_out_parked_fault(pt: usize, fault_addr: usize) -> bool {
     if !ARCH.block_change_needs_bbm() {
         return false;
     }
-    let Ok(slot) = walk(pt, fault_addr & !(PAGE_SIZE - 1), false) else {
-        return false;
-    };
-    // SAFETY: `walk` answers an aligned entry of a live table page.
-    if unsafe { core::ptr::read_volatile(slot) } != azos_arch_api::PTE_BBM_PARK {
+    let parked = || crate::uaccess::walking(|| look(pt, fault_addr)).err() == Some(azos_arch_api::PTE_BBM_PARK);
+    if !parked() {
         return false;
     }
-    let _ = l0_read(slot);
+    PARK.wait();
+    while parked() {
+        core::hint::spin_loop();
+    }
     true
 }
 
@@ -617,21 +744,20 @@ fn table_frames_at(pt: usize, level: usize) -> usize {
     let mut n = 1usize;
     let slots = if level == root_level() { root_entries() } else { entries_per_table() };
     for i in 0..slots {
-        let e: u64 = unsafe {
-            core::ptr::read_volatile((crate::addr::phys_to_virt(pt + i * 8)) as *const u64)
-        };
+        let e: u64 = pt_read(pt, i);
         if !ARCH.pte_is_table(e, level) { continue; }
         n += if level == 1 { 1 } else { table_frames_at(ARCH.pte_phys(e), level - 1) };
     }
     n
 }
 
+/// For the kernel's own table and a root no CPU runs on. A running space is asked through [`user_frame`] or [`translate_user`]: its leaf tables may be freed under this walk.
 pub fn translate(pt_phys: usize, vaddr: usize) -> Option<usize> {
     let mut pt = l2_table(pt_phys, vaddr);
     if no_l2(pt) { return None; }
 
     let vpn2 = ARCH.vpn(vaddr, 2);
-    let l2_pte = unsafe { core::ptr::read_volatile((crate::addr::phys_to_virt(pt + vpn2 * 8)) as *const u64) };
+    let l2_pte = pt_read(pt, vpn2);
     if !ARCH.pte_is_valid(l2_pte) { return None; }
     if ARCH.pte_is_leaf(l2_pte, 2) {
         return Some(ARCH.pte_phys(l2_pte) + (vaddr & (GIGA_SIZE - 1)));
@@ -692,20 +818,49 @@ pub fn shim_set_miss_hook(hook: Option<fn()>) {
     *MISS_HOOK.lock() = hook;
 }
 
-/// Already writable. Never breaks COW, commits, allocates, or shoots a TLB down (a futex word under a spinlock).
-/// `None`: drop the lock, [`translate_user`] with `write`, and retry.
+/// Already writable. Never breaks COW, commits, allocates, waits for another CPU, or shoots a TLB down (a futex word under a spinlock).
+/// `None`, a word another CPU has parked included: leave the section or drop the lock, [`translate_user`] with `write`, and retry.
+///
+/// The answer is for a store through the kernel's map of RAM, which no walker sees: the leaf's dirty state is set here, before the caller stores
+/// (see [`mark_written`]). Every kernel write into user memory resolves its frame through this function (`uaccess`), so none can forget it.
+/// A caller that only asks (the fork's probe) uses [`user_page_writable`].
 pub fn translate_user_writable_nofault(pt_phys: usize, vaddr: usize) -> Option<usize> {
-    let (pte, mask) = user_leaf(pt_phys, vaddr)?;
+    let leaf = user_leaf_nowait(pt_phys, vaddr)?;
+    let pa = writable_pa(leaf.pte, leaf.mask, vaddr)?;
+    mark_written(&leaf);
+    Some(pa)
+}
+
+/// [`translate_user_writable_nofault`] that changes nothing: the page is writable now.
+pub fn user_page_writable(pt_phys: usize, vaddr: usize) -> bool {
+    user_leaf(pt_phys, vaddr).is_some_and(|(pte, mask)| writable_pa(pte, mask, vaddr).is_some())
+}
+
+#[inline(always)]
+fn writable_pa(pte: u64, mask: usize, vaddr: usize) -> Option<usize> {
     let f = ARCH.pte_perms(pte);
     let pa = ARCH.pte_phys(pte) + (vaddr & mask);
     (f.user && f.read && f.write && kernel_reaches(f.mem, pa)).then_some(pa)
 }
 
-/// Already readable. Never commits, breaks COW, allocates, or takes a lock (the sampler reads a user stack from the timer interrupt).
+/// Set the leaf's dirty state when it keeps one and reads clean: the store that follows is the kernel's, so the CPU will not record it.
+/// The write-back clears the state, shoots the range down, waits for every kernel store in flight (`uaccess::wait_readers`) and only then copies,
+/// so a store whose mark was cleared is finished before the copy and one that starts later marks again.
+///
+/// Canary `kernel-store-unmarked-canary`: the state is never set.
+#[inline(always)]
+fn mark_written(leaf: &UserLeaf) {
+    if cfg!(feature = "kernel-store-unmarked-canary") || ARCH.pte_hw_dirty(leaf.pte) != Some(false) {
+        return;
+    }
+    ARCH.mark_user_written(leaf.slot.cast(), leaf.level);
+}
+
+/// Already readable. Never commits, breaks COW, allocates, takes a lock or waits for another CPU (the sampler reads a user stack from the timer interrupt). A parked word is `None`.
 pub fn translate_user_readable_nofault(pt_phys: usize, vaddr: usize) -> Option<usize> {
-    let (pte, mask) = user_leaf(pt_phys, vaddr)?;
-    let f = ARCH.pte_perms(pte);
-    let pa = ARCH.pte_phys(pte) + (vaddr & mask);
+    let leaf = user_leaf_nowait(pt_phys, vaddr)?;
+    let f = ARCH.pte_perms(leaf.pte);
+    let pa = ARCH.pte_phys(leaf.pte) + (vaddr & leaf.mask);
     (f.user && f.read && kernel_reaches(f.mem, pa)).then_some(pa)
 }
 
@@ -747,71 +902,107 @@ fn reserved_write_permitted(pt_phys: usize, vaddr: usize) -> bool {
     crate::aspace::current_with_root(pt_phys).and_then(|r| crate::pager::reserved_writable(r, vaddr)) == Some(true)
 }
 
-/// The leaf and its in-page mask. One walk for [`translate_user`] and [`user_write_would_be_permitted`].
+/// [`look`] on a running space, once no CPU has the word parked. Each look is one read section; the park is waited for between two of them (that CPU's shootdown waits for the section), so never call this inside one. The slot it answers may be freed by then.
+#[inline(always)]
+pub(super) fn settled(pt_phys: usize, vaddr: usize) -> Result<UserLeaf, u64> {
+    // Told to lockdep on every walk that may wait, not only on the one that does.
+    PARK.wait();
+    loop {
+        match crate::uaccess::walking(|| look(pt_phys, vaddr)) {
+            Err(azos_arch_api::PTE_BBM_PARK) => core::hint::spin_loop(),
+            seen => return seen,
+        }
+    }
+}
+
+/// The leaf and its in-page mask. One walk for [`translate_user`] and [`user_write_would_be_permitted`]. It waits as [`settled`] does.
+#[inline(always)]
 pub(super) fn user_leaf(pt_phys: usize, vaddr: usize) -> Option<(u64, usize)> {
+    settled(pt_phys, vaddr).ok().map(|l| (l.pte, l.mask))
+}
+
+/// The frame byte a user leaf of a running space maps `vaddr` to. It says nothing of who may read it: compare it, never dereference it.
+pub fn user_frame(pt_phys: usize, vaddr: usize) -> Option<usize> {
+    let (pte, mask) = user_leaf(pt_phys, vaddr)?;
+    ARCH.pte_perms(pte).user.then(|| ARCH.pte_phys(pte) + (vaddr & mask))
+}
+
+/// [`user_leaf`] for the `*_nofault` translations, which run inside user-copy sections and under spinlocks: a parked word is absent, the caller leaves the section and waits in [`translate_user`].
+/// Canary `parked-walk-waits-canary`: it waits as [`user_leaf`] does.
+fn user_leaf_nowait(pt_phys: usize, vaddr: usize) -> Option<UserLeaf> {
+    if cfg!(feature = "parked-walk-waits-canary") {
+        PARK.wait();
+    }
+    loop {
+        match look(pt_phys, vaddr) {
+            Err(azos_arch_api::PTE_BBM_PARK) if cfg!(feature = "parked-walk-waits-canary") => core::hint::spin_loop(),
+            seen => return seen.ok(),
+        }
+    }
+}
+
+/// A leaf found by [`look`]: its word, the slot it was read from and the level of that slot.
+pub(crate) struct UserLeaf {
+    pub pte: u64,
+    pub mask: usize,
+    pub slot: *const u64,
+    pub level: usize,
+}
+
+impl UserLeaf {
+    /// The entry itself, inside the read section of the look.
+    #[inline(always)]
+    pub fn entry(&self) -> &core::sync::atomic::AtomicU64 {
+        pt_slot(self.slot)
+    }
+}
+
+/// One walk to the valid leaf that maps `vaddr`; `Err`: the word where it ended, not valid (`PTE_BBM_PARK`: another CPU is about to put a leaf there). It never waits.
+/// On a space that runs, inside a read section, and the slot is good until that ends.
+#[inline(always)]
+pub(crate) fn look(pt_phys: usize, vaddr: usize) -> Result<UserLeaf, u64> {
     let mut pt = l2_table(pt_phys, vaddr);
-    if no_l2(pt) { return None; }
+    if no_l2(pt) { return Err(ARCH.pte_empty()); }
 
     // Kernel gigapages are copied into user tables, so the USER check applies here too.
-    let l2_pte = unsafe { core::ptr::read_volatile((crate::addr::phys_to_virt(pt + ARCH.vpn(vaddr, 2) * 8)) as *const u64) };
-    if !ARCH.pte_is_valid(l2_pte) { return None; }
-    if ARCH.pte_is_leaf(l2_pte, 2) { return Some((l2_pte, GIGA_SIZE - 1)); }
+    let slot2 = crate::addr::phys_to_virt(pt + ARCH.vpn(vaddr, 2) * 8) as *const u64;
+    let l2_pte = pt_peek(slot2);
+    if !ARCH.pte_is_valid(l2_pte) { return Err(l2_pte); }
+    if ARCH.pte_is_leaf(l2_pte, 2) { return Ok(UserLeaf { pte: l2_pte, mask: GIGA_SIZE - 1, slot: slot2, level: 2 }); }
     pt = ARCH.pte_phys(l2_pte);
 
     // Kernel megapages (MMIO, the image) reach this leaf.
-    let l1_pte = l1_read(crate::addr::phys_to_virt(pt + ARCH.vpn(vaddr, 1) * 8) as *const u64);
-    if !ARCH.pte_is_valid(l1_pte) { return None; }
-    if ARCH.pte_is_leaf(l1_pte, 1) { return Some((l1_pte, MEGA_SIZE - 1)); }
+    let slot1 = crate::addr::phys_to_virt(pt + ARCH.vpn(vaddr, 1) * 8) as *const u64;
+    let l1_pte = l1_peek(pt_slot(slot1));
+    if !ARCH.pte_is_valid(l1_pte) { return Err(l1_pte); }
+    if ARCH.pte_is_leaf(l1_pte, 1) { return Ok(UserLeaf { pte: l1_pte, mask: MEGA_SIZE - 1, slot: slot1, level: 1 }); }
     pt = ARCH.pte_phys(l1_pte);
 
-    let l0_pte = l0_read(crate::addr::phys_to_virt(pt + ARCH.vpn(vaddr, 0) * 8) as *const u64);
-    if !ARCH.pte_is_valid(l0_pte) { return None; }
+    let slot0 = crate::addr::phys_to_virt(pt + ARCH.vpn(vaddr, 0) * 8) as *const u64;
+    let l0_pte = l0_peek(slot0);
+    if !ARCH.pte_is_valid(l0_pte) { return Err(l0_pte); }
     // A NAPOT word names its whole run (`pte_leaf0_span`).
-    Some((l0_pte, ARCH.pte_leaf0_span(l0_pte) - 1))
+    Ok(UserLeaf { pte: l0_pte, mask: ARCH.pte_leaf0_span(l0_pte) - 1, slot: slot0, level: 0 })
 }
 
-/// `offset_mask` selects the in-page offset for the leaf's page size.
+/// `mask` selects the in-page offset for the leaf's page size.
 #[inline]
-fn user_leaf_ok(
-    pt_phys: usize,
-    vaddr: usize,
-    pte: u64,
-    offset_mask: usize,
-    write: bool,
-) -> Option<usize> {
-    let f = ARCH.pte_perms(pte);
-    // No USER bit, unreadable, or a user device window.
-    if !f.user || !f.read || !kernel_reaches(f.mem, ARCH.pte_phys(pte) + (vaddr & offset_mask)) {
-        return None;
-    }
-    if write && !f.write {
-        // Break a COW page and re-walk. Any other read-only page is rejected.
-        if ARCH.pte_is_cow(pte) {
-            crate::cow::handle_cow_fault(pt_phys, vaddr).ok()?;
-            // The fresh leaf has WRITE. Read it; do not fault again.
-            let mut pt = l2_table(pt_phys, vaddr);
-            if no_l2(pt) { return None; }
-            let l2 = unsafe { core::ptr::read_volatile((crate::addr::phys_to_virt(pt + ARCH.vpn(vaddr, 2) * 8)) as *const u64) };
-            if !ARCH.pte_is_valid(l2) { return None; }
-            if ARCH.pte_is_leaf(l2, 2) {
-                return if ARCH.pte_perms(l2).write {
-                    Some(ARCH.pte_phys(l2) + (vaddr & (GIGA_SIZE - 1)))
-                } else { None };
-            }
-            pt = ARCH.pte_phys(l2);
-            let l1 = unsafe { core::ptr::read_volatile((crate::addr::phys_to_virt(pt + ARCH.vpn(vaddr, 1) * 8)) as *const u64) };
-            if !ARCH.pte_is_valid(l1) { return None; }
-            if ARCH.pte_is_leaf(l1, 1) {
-                return if ARCH.pte_perms(l1).write {
-                    Some(ARCH.pte_phys(l1) + (vaddr & (MEGA_SIZE - 1)))
-                } else { None };
-            }
-            pt = ARCH.pte_phys(l1);
-            let l0 = unsafe { core::ptr::read_volatile((crate::addr::phys_to_virt(pt + ARCH.vpn(vaddr, 0) * 8)) as *const u64) };
-            if !ARCH.pte_is_valid(l0) || !ARCH.pte_perms(l0).write { return None; }
-            return Some(ARCH.pte_phys(l0) + (vaddr & (PAGE_SIZE - 1)));
+fn user_leaf_ok(pt_phys: usize, vaddr: usize, mut pte: u64, mut mask: usize, write: bool) -> Option<usize> {
+    loop {
+        let f = ARCH.pte_perms(pte);
+        let pa = ARCH.pte_phys(pte) + (vaddr & mask);
+        // No USER bit, unreadable, or a user device window.
+        if !f.user || !f.read || !kernel_reaches(f.mem, pa) {
+            return None;
         }
-        return None;
+        if !write || f.write {
+            return Some(pa);
+        }
+        if !ARCH.pte_is_cow(pte) {
+            return None;
+        }
+        // A break that lost its swap (another thread, the MMU, a table promoted away) changed nothing: the leaf is looked at again.
+        crate::cow::handle_cow_fault(pt_phys, vaddr).ok()?;
+        (pte, mask) = user_leaf(pt_phys, vaddr)?;
     }
-    Some(ARCH.pte_phys(pte) + (vaddr & offset_mask))
 }

@@ -96,3 +96,10 @@ canary-decision-exact-length = []
 pledge-unpaced-canary = []
 # Host canary (trap-tests), never in a real build: a first pledge refusal passes the bucket too.
 pledge-refuse-paced-canary = []
+# Host canaries (sched-policy-tests), never in a real build: the refusal limiter
+# is held with interrupts on; a waiter for it never gives up.
+limiter-irqs-on-canary = []
+limiter-spins-canary = []
+
+[lints]
+workspace = true

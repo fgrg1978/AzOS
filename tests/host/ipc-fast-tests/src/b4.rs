@@ -6,13 +6,13 @@ use crate::ipc_msg::{
     inherited_principal, principal_bit, send_label, MsgDesc, CapDesc, LABEL_AGENT, LABEL_KNOWN, LABEL_REMOTE, LABEL_SERVICE, LABEL_SYSTEM, LABEL_USER,
 };
 
-/// The label stays at 228 when the descriptor grows by the minor-1 tail: the size is 248 bytes. **Canary.** Add a field to `MsgDesc`: the asserts go red.
+/// The fixed fields come first: the label sits at 36 and the size is 320 bytes. **Canary.** Add a field to `MsgDesc`: the asserts go red.
 #[test]
 fn the_label_keeps_its_offset_and_the_size_is_the_minor_one_size() {
-    assert_eq!(core::mem::size_of::<MsgDesc>(), 248);
-    assert_eq!(core::mem::size_of::<CapDesc>(), 16);
-    assert_eq!(core::mem::offset_of!(MsgDesc, label), 228);
-    assert_eq!(core::mem::offset_of!(MsgDesc, clock_id), 224);
+    assert_eq!(core::mem::size_of::<MsgDesc>(), 320);
+    assert_eq!(core::mem::size_of::<CapDesc>(), 24);
+    assert_eq!(core::mem::offset_of!(MsgDesc, label), 36);
+    assert_eq!(core::mem::offset_of!(MsgDesc, clock_id), 32);
     assert_eq!(MsgDesc::default().label, 0, "an old sender's zero means no upstream provenance");
 }
 

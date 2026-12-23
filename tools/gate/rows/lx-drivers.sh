@@ -84,7 +84,7 @@ gate_rows_lx_emul() {
 #   `--self-test`, which breaks each rule once in a throwaway tree and fails
 #   unless every rule reports it.
 # * `third_party: submodule == pin`: every third-party tree of .gitmodules
-#   (BusyBox, Limine, Linux, relibc, U-Boot) is a shallow `update = none`
+#   (Limine, Linux, relibc, U-Boot) is a shallow `update = none`
 #   gitlink, and a checked-out tree is at it, carries its tag and zero
 #   patches; relibc's MIT notice
 #   travels (LICENSES/MIT.txt, NOTICE). A fresh clone fetches a tree with

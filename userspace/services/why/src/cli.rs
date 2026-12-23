@@ -151,6 +151,7 @@ pub fn write_mark(out: &mut impl Write, m: &Mark) -> core::fmt::Result {
             }
         }
         Mark::Pending { at } => write!(out, "  sealed    not yet: security record {}, the next seal covers it\n", at),
+        Mark::Forgotten { at } => write!(out, "  sealed    forgotten: security record {} lost its content, its digest stays in the chain\n", at),
         Mark::NotCarried => write!(out, "  sealed    never: not a security rule, the sealed log does not carry it\n"),
         Mark::Gone => write!(out, "  sealed    unknown: the security ring no longer holds its record, or the rate cap held it back (the exported log says)\n"),
         Mark::NotHeld => write!(out, "  sealed    unknown: the decision is no longer held\n"),

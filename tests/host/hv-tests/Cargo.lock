@@ -48,6 +48,7 @@ dependencies = [
  "azos_arch_api",
  "azos_common",
  "azos_limits_core",
+ "azos_percpu",
 ]
 
 [[package]]

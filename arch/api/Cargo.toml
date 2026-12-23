@@ -22,6 +22,10 @@ azos_percpu = { workspace = true }
 # above the tag field is masked into it instead of refused; `unfit_tag_is_refused`
 # must fail.
 qos-tag-masked-canary = []
+# Canaries of `src/aging.rs` dirty-by-fault (tests/host/arch-api-tests `aging`): the handler answers true and writes nothing; resolves a COW share; the store flag looks at the CPU alone.
+dirty-fault-ignored-canary = []
+dirty-fault-cow-canary = []
+store-flag-hw-only-canary = []
 # Masked-window tracer bookkeeping (`src/lat.rs`). Off: the module is absent.
 lat-trace = []
 # Translation granule (Kconfig AARCH64_PAGE_*; aarch64 only). Neither = 4 KiB.
@@ -33,6 +37,10 @@ page-64k = []
 # waits for (tests/host/arch-tests `shootdown_wait`, ktest
 # `shootdown_reaches_a_masked_lock_waiter`: the run hangs).
 spin-service-canary = []
+# Canaries of the ASID rollover in `src/tlb_gen.rs` (tests/host/arch-api-tests `tlb_space_mask_tests`): the table empties with no flag
+# up, or a shootdown that began before the reset does not see that one ended. Either leaves a hart with a stale translation unmarked.
+tlb-reset-open-canary = []
+tlb-reset-unseen-canary = []
 # Canaries of `src/lazy_fp.rs` (tests/host/arch-api-tests `lazy_fp`): each puts
 # back the hole one of its tests closes.
 lazy-fp-stale-tag-canary = []

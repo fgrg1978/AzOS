@@ -3,7 +3,8 @@
 //! **Canary**: `dhcp_maintain` returning at once fails every test here but the first.
 
 use super::conformance_dhcp::{begin, last_frame, offer, server_reply, BOOTP_AT, OFFERED, SERVER_ID};
-use super::{arp, dhcp, inbound, netcfg, raw};
+use super::live_machine::Machine;
+use super::{arp, dhcp, inbound, ip, netcfg, raw};
 use std::sync::Mutex;
 
 const TICKS_PER_S: u64 = 10_000_000;
@@ -16,6 +17,8 @@ fn nop() {}
 enum Answer {
     Nothing,
     Ack { server: [u8; 4], secs: u32 },
+    /// The same address with a mask of 16 bits.
+    Moved { server: [u8; 4], secs: u32 },
     Nak { server: [u8; 4] },
 }
 
@@ -55,12 +58,13 @@ fn serve() {
     if *ANSWERED.lock().unwrap() == Some(xid) { return; }
     let (server, opts) = match *ANSWER.lock().unwrap() {
         Answer::Nothing => return,
-        Answer::Ack { server, secs } => {
+        a @ (Answer::Ack { server, secs } | Answer::Moved { server, secs }) => {
             let mut o = vec![0x35, 1, 5, 0x36, 4];
             o.extend_from_slice(&server);
             o.extend_from_slice(&[0x33, 4]);
             o.extend_from_slice(&secs.to_be_bytes());
-            o.extend_from_slice(&[0x01, 4, 255, 255, 255, 0, 0xFF]);
+            let third = if matches!(a, Answer::Moved { .. }) { 0 } else { 255 };
+            o.extend_from_slice(&[0x01, 4, 255, 255, third, 0, 0xFF]);
             (server, o)
         }
         Answer::Nak { server } => {
@@ -215,5 +219,299 @@ fn a_nak_or_the_end_of_the_lease_drops_the_address_and_starts_over() {
         );
         assert_eq!(dhcp::lease_deadline(), None, "{what}: no lease is held");
     }
+    inbound::reset();
+}
+
+fn discovers() -> usize {
+    raw::all().iter().filter_map(|f| bootp(f)).filter(|b| option(b, 53) == Some(vec![1])).count()
+}
+
+/// The machine moves off between the OFFER and the ACK. The address it had stays, nothing is asked while it is live, and the client asks again once it has stopped.
+///
+/// Mutants `live-address-moves`, `refused-address-lost`, `refused-ack-taken`, `address-asked-while-live`.
+#[test]
+fn move_during_exchange_keeps_address() {
+    const HAD: ([u8; 4], [u8; 4], [u8; 4]) = ([10, 0, 0, 77], [255, 255, 255, 0], [10, 0, 0, 1]);
+    let _g = begin();
+    let m = Machine::new();
+    assert!(super::net_set_ip(HAD.0, HAD.1, HAD.2));
+    // No lease from an earlier test.
+    bind(&secs(51, 100));
+    serve_with(Answer::Nothing);
+    at(azos_time::now() + 100 * TICKS_PER_S);
+    dhcp::dhcp_maintain(nop);
+    assert_eq!(dhcp::lease_deadline(), None);
+    assert!(super::net_set_ip(HAD.0, HAD.1, HAD.2));
+
+    dhcp::dhcp_discover();
+    let xid: [u8; 4] = last_frame()[BOOTP_AT + 4..BOOTP_AT + 8].try_into().unwrap();
+    assert!(dhcp::dhcp_handle_offer(&offer(xid)).is_some());
+    dhcp::dhcp_request(OFFERED, SERVER_ID);
+    m.moves();
+    let ack = server_reply(xid, &[0x35, 1, 5, 0x36, 4, 10, 0, 0, 1, 0x01, 4, 255, 255, 255, 0, 0xFF]);
+    assert!(!dhcp::dhcp_handle_ack(&ack), "the address moved under a live machine");
+    assert_eq!((netcfg::last(), m.refused(), dhcp::lease_deadline()), (Some(HAD), 1, None));
+
+    raw::reset();
+    dhcp::dhcp_maintain(nop);
+    assert_eq!((raw::count(), netcfg::last()), (0, Some(HAD)), "asked for an address it cannot take");
+    m.stops();
+    dhcp::dhcp_maintain(nop);
+    assert_eq!(discovers(), 1, "the refused address is never asked for again");
+    dhcp::dhcp_maintain(nop);
+    assert_eq!(discovers(), 2, "a server that stays silent once is given up");
+    bind(&secs(51, 100));
+    assert_eq!(netcfg::last().map(|c| c.0), Some(OFFERED));
+    inbound::reset();
+}
+
+/// A renewal of a live machine's own address is taken; one with another mask waits, and the lease in hand runs on.
+///
+/// Mutants `live-address-moves`, `live-same-address-refused`.
+#[test]
+fn live_renewal_keeps_setting() {
+    let _g = begin();
+    let m = Machine::new();
+    let t = bind(&secs(51, 1000));
+    let had = netcfg::last();
+    m.moves();
+    serve_with(Answer::Ack { server: SERVER_ID, secs: 1000 });
+    at(t + 500 * TICKS_PER_S);
+    dhcp::dhcp_maintain(nop);
+    assert!(dhcp::dhcp_state() == dhcp::DhcpState::Bound, "a live machine loses its lease at T1");
+    assert_eq!((netcfg::last(), m.refused()), (had, 0));
+
+    serve_with(Answer::Moved { server: SERVER_ID, secs: 1000 });
+    at(dhcp::lease_deadline().unwrap());
+    dhcp::dhcp_maintain(nop);
+    assert_eq!((netcfg::last(), m.refused()), (had, 1), "another mask moved under a live machine");
+    let next = dhcp::lease_deadline().expect("the lease in hand is lost with the refusal");
+    m.stops();
+    serve_with(Answer::Moved { server: SERVER_ID, secs: 1000 });
+    at(next);
+    dhcp::dhcp_maintain(nop);
+    assert_eq!(netcfg::last().map(|c| c.1), Some([255, 255, 0, 0]), "the refused setting is never asked for again");
+    inbound::reset();
+}
+
+/// The server takes the address back, or the lease ends, while the machine is live. It keeps the address, each look is recorded, and the first look after the stop drops it and asks for another.
+///
+/// Mutants `live-lease-end-drops`, `kept-lease-forgotten`.
+#[test]
+fn live_lease_end_keeps_address() {
+    let _g = begin();
+    let m = Machine::new();
+    for (what, answer, when) in [("NAK", Answer::Nak { server: SERVER_ID }, 50u64), ("end", Answer::Nothing, 100)] {
+        let t = bind(&secs(51, 100));
+        let had = netcfg::last();
+        m.moves();
+        serve_with(answer);
+        at(t + when * TICKS_PER_S);
+        dhcp::dhcp_maintain(nop);
+        assert_eq!((netcfg::last(), m.refused()), (had, 1), "{what}: a live machine lost the road of the signed stop");
+        let next = dhcp::lease_deadline().expect("nobody looks at the end again");
+        let wait = next - (t + when * TICKS_PER_S);
+        assert!((60 * TICKS_PER_S..75 * TICKS_PER_S).contains(&wait), "{what}: looked at again after {wait} ticks");
+        raw::reset();
+        at(next);
+        dhcp::dhcp_maintain(nop);
+        assert_eq!((netcfg::last(), m.refused(), discovers()), (had, 1, 0), "{what}");
+        m.stops();
+        at(dhcp::lease_deadline().unwrap());
+        dhcp::dhcp_maintain(nop);
+        assert_eq!(netcfg::last().map(|c| c.0), Some([0; 4]), "{what}: an ended lease is used for ever");
+        assert_eq!((discovers(), dhcp::lease_deadline()), (1, None), "{what}");
+    }
+    inbound::reset();
+}
+
+/// The primary interface with a NIC, so the real table answers for it.
+struct Attached;
+
+impl Attached {
+    fn new() -> Self {
+        assert_eq!(ip::iface_attach(0, [0x02, 0, 0, 0, 0, 2], 1500, [0; 16]), Some(1));
+        Attached
+    }
+}
+
+impl Drop for Attached {
+    fn drop(&mut self) {
+        dhcp::forget();
+        inbound::reset();
+        ip::ifaces_reset_for_test();
+    }
+}
+
+const BUILT_IN: ip::Ipv4Setting = ([10, 0, 2, 15], [255, 255, 255, 0], [10, 0, 2, 2]);
+
+/// The DHCP server is down across the end of a live machine's lease and comes back. The address is asked for, so the lease lives again and the server gives it to nobody else.
+///
+/// Mutant `kept-lease-unasked`.
+#[test]
+fn kept_lease_lives_again() {
+    let _g = begin();
+    let m = Machine::new();
+    let t = bind(&secs(51, 100));
+    let had = netcfg::last();
+    m.moves();
+    serve_with(Answer::Nothing);
+    raw::reset();
+    at(t + 100 * TICKS_PER_S);
+    dhcp::dhcp_maintain(nop);
+    assert_eq!((netcfg::last(), m.refused(), requests().len(), discovers()), (had, 1, 1, 0), "nobody asks for the address it keeps");
+    let (eth, ask) = requests().pop().unwrap();
+    assert_eq!((&eth[0..6], &ask[12..16]), (&[0xFF; 6][..], &OFFERED[..]), "any server may answer, and it names the address");
+
+    serve_with(Answer::Ack { server: OTHER_SERVER, secs: 1000 });
+    at(dhcp::lease_deadline().unwrap());
+    let asked = azos_time::now();
+    dhcp::dhcp_maintain(nop);
+    assert!(dhcp::dhcp_state() == dhcp::DhcpState::Bound, "the server answers and the lease stays ended");
+    assert_eq!((netcfg::last().map(|c| c.0), m.refused()), (Some(OFFERED), 1));
+    assert!(dhcp::lease_deadline().unwrap() >= asked + 500 * TICKS_PER_S, "looked at as an ended lease");
+    inbound::reset();
+}
+
+/// A ground robot moves before its first DHCP answer. The built-in address, which nobody was told of, yields to that answer; the leased one is kept from then on. A setting changed at rest does not write the built-in address over the lease.
+///
+/// Mutants `assumed-address-held`, `assumed-address-unsaid`, `config-over-lease`.
+#[test]
+fn moving_machine_takes_first_lease() {
+    let _g = begin();
+    let _nic = Attached::new();
+    let m = Machine::new();
+    dhcp::forget();
+    dhcp::configured_address(BUILT_IN.0, BUILT_IN.1, BUILT_IN.2, true);
+    assert_eq!(ip::iface_get(1).map(|i| (i.ip, i.assumed)), Some((BUILT_IN.0, true)));
+    m.moves();
+    dhcp::ask();
+    raw::reset();
+    serve_with(Answer::Nothing);
+    dhcp::dhcp_maintain(nop);
+    assert_eq!((discovers(), m.refused()), (1, 0), "a moving robot stays on an address nobody knows");
+    bind(&secs(51, 1000));
+    assert_eq!(ip::iface_get(1).map(|i| (i.ip, i.assumed)), Some((OFFERED, false)));
+    let had = netcfg::last();
+    assert!(!super::net_set_ip([10, 0, 0, 88], BUILT_IN.1, [0; 4]), "the leased address moved under a live machine");
+
+    m.stops();
+    dhcp::configured_address(BUILT_IN.0, BUILT_IN.1, BUILT_IN.2, true);
+    assert_eq!(netcfg::last(), had, "a setting that has nothing to do with it took the lease's address");
+    dhcp::forget();
+    dhcp::configured_address(BUILT_IN.0, BUILT_IN.1, BUILT_IN.2, false);
+    assert_eq!(netcfg::last(), Some(BUILT_IN), "with DHCP off the static address is the one");
+    m.moves();
+    assert!(super::net_address_held());
+}
+
+/// The boot asks, whichever NIC the machine has, and asks until an ACK. A NIC that comes during an exchange is asked for after it.
+///
+/// Mutants `boot-lease-unasked`, `new-nic-ask-lost`, `new-nic-unasked`.
+#[test]
+fn every_nic_is_asked_for() {
+    let _g = begin();
+    let _nic = Attached::new();
+    dhcp::forget();
+    serve_with(Answer::Nothing);
+    raw::reset();
+    dhcp::dhcp_maintain(nop);
+    assert_eq!(discovers(), 0, "nobody wants a lease");
+    dhcp::ask();
+    dhcp::dhcp_maintain(nop);
+    dhcp::dhcp_maintain(nop);
+    assert_eq!(discovers(), 2, "a server that was silent once is given up");
+    bind(&secs(51, 1000));
+    raw::reset();
+    dhcp::dhcp_maintain(nop);
+    assert_eq!(raw::count(), 0, "asked for again with the lease in hand");
+
+    dhcp::dhcp_discover();
+    let xid: [u8; 4] = last_frame()[BOOTP_AT + 4..BOOTP_AT + 8].try_into().unwrap();
+    dhcp::ask();
+    assert!(dhcp::dhcp_handle_offer(&offer(xid)).is_some());
+    dhcp::dhcp_request(OFFERED, SERVER_ID);
+    let ack = server_reply(xid, &[0x35, 1, 5, 0x36, 4, 10, 0, 0, 1, 0x01, 4, 255, 255, 255, 0, 0xFF]);
+    assert!(dhcp::dhcp_handle_ack(&ack));
+    raw::reset();
+    dhcp::dhcp_maintain(nop);
+    assert_eq!(discovers(), 1, "the NIC that came during the exchange has no lease");
+
+    let code = |s: &str| s.lines().map(|l| l.split("//").next().unwrap()).collect::<String>().split_whitespace().collect::<String>();
+    let task = code(include_str!("../../../../kernel/src/tasks/net_clients.rs"));
+    assert!(task.contains("ifleases()&&!canary!(\"dhcp-boot-unasked\"){azos_net::dhcp::ask();}wait_for_network();"), "the boot sends no DISCOVER");
+    let wait = task.split("fnwait_for_network(){").nth(1).unwrap();
+    assert!(wait.find("ifleases(){azos_net::dhcp::dhcp_maintain(").unwrap() < wait.find("return;").unwrap());
+    let usb = code(include_str!("../../../../kernel/src/boot/usb.rs"));
+    assert!(usb.contains("ifazos_net::net_nic_added(n)==Some(azos_net::PRIMARY_IF){#[cfg(feature=\"net\")]crate::lease_for_new_nic();}"));
+    let net = code(include_str!("../../../../kernel/src/boot/net.rs"));
+    assert!(net.contains("azos_net::dhcp::configured_address(ip,mask,gw,azos_config::cfg_net_ip_stands_in());"));
+}
+
+/// The lease of a robot at rest ends with nobody to renew it, and its stop comes in by UDP. The address stays, live or not, and each minute asks for it once and for another once; another offered then takes its place. A server that says no takes it away.
+///
+/// Mutants `silence-drops-udp-stop`, `ended-lease-undiscovered`, `rest-nak-ignored`.
+#[test]
+fn silence_keeps_udp_stop_address() {
+    let _g = begin();
+    let _nic = Attached::new();
+    let t = bind(&secs(51, 100));
+    let had = netcfg::last();
+    serve_with(Answer::Nothing);
+    at(t + 100 * TICKS_PER_S);
+    for minute in 0..3 {
+        raw::reset();
+        dhcp::maintain(true, nop);
+        assert_eq!((netcfg::last(), requests().len(), discovers()), (had, 1, 1), "minute {minute}");
+        let next = dhcp::lease_deadline().expect("nobody asks again");
+        assert!(next > azos_time::now(), "asked without a pause");
+        raw::reset();
+        dhcp::maintain(true, nop);
+        assert_eq!(raw::count(), 0, "asked before its minute");
+        at(next);
+    }
+    // The answer to such a DISCOVER, from a server that has another address for it.
+    dhcp::dhcp_discover();
+    let xid: [u8; 4] = last_frame()[BOOTP_AT + 4..BOOTP_AT + 8].try_into().unwrap();
+    assert!(dhcp::dhcp_handle_offer(&offer(xid)).is_some());
+    dhcp::dhcp_request(OFFERED, SERVER_ID);
+    let ack = server_reply(xid, &[0x35, 1, 5, 0x36, 4, 10, 0, 0, 1, 0x33, 4, 0, 0, 0, 100, 0x01, 4, 255, 255, 0, 0, 0xFF]);
+    assert!(dhcp::dhcp_handle_ack(&ack));
+    assert_eq!(netcfg::last().map(|c| c.1), Some([255, 255, 0, 0]), "the setting in place refuses the new one");
+
+    serve_with(Answer::Nak { server: OTHER_SERVER });
+    at(azos_time::now() + 100 * TICKS_PER_S);
+    dhcp::maintain(true, nop);
+    assert_eq!(netcfg::last().map(|c| c.0), Some([0; 4]), "an address the server took back is used for ever");
+    let dhcp = include_str!("../../../../crates/net/stack/src/dhcp.rs");
+    assert!(dhcp.contains("const STOP_BY_UDP: bool = cfg!(feature = \"estop-ingress-udp\");") && dhcp.contains("maintain(STOP_BY_UDP, yield_fn)"));
+}
+
+/// A server, or any host on the link, grants a lease of no time. The client asks once in 10 s, live or at rest.
+///
+/// Mutant `zero-lease-spins`.
+#[test]
+fn zero_lease_is_paced() {
+    let _g = begin();
+    let m = Machine::new();
+    for live in [false, true] {
+        m.stops();
+        bind(&secs(51, 0));
+        if live { m.moves(); }
+        serve_with(Answer::Ack { server: SERVER_ID, secs: 0 });
+        raw::reset();
+        for _ in 0..50 {
+            dhcp::maintain(true, nop);
+        }
+        assert_eq!(raw::count(), 0, "live {live}: asked without a pause");
+        let next = dhcp::lease_deadline().expect("a lease that is over is never looked at");
+        assert!(next >= azos_time::now() + 9 * TICKS_PER_S, "live {live}");
+        at(next);
+        for _ in 0..50 {
+            dhcp::maintain(true, nop);
+        }
+        assert_eq!(requests().len(), 1, "live {live}");
+    }
+    m.stops();
     inbound::reset();
 }

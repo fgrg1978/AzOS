@@ -6,10 +6,12 @@
 //! The deposit is written under the endpoint lock, and only after the server is claimed. A failed claim leaves nothing written.
 //! The fast edge is recorded only while it stays lazy. Any other call takes the ordinary path.
 //! Runtime canary `ipc-force-slow` is not armed.
+//! A descriptor-form call (`a1` the `MsgDesc`) runs the arm's own body, and only its delivery to a parked server differs (`call_desc`): the checks are made once, by the same code.
+//! Runtime canary `ipc-typed-fast-skip-canary` queues every descriptor-form call.
 //! Runtime canary `ipc-call-no-edge` leaves the fast call without an edge as it leaves the ordinary one.
 //! `pifast-donation-canary`: the donation rule is what condition 8 checks.
 //! A side that blocks in the hand-off leaves a resume point. The next claim finishes its syscall under the endpoint lock.
-//! Tracing, pending signal work, or an exec slot set are reasons not to finish at the claim. A kill is not checked at this exit.
+//! Tracing, pending signal work, or an exec slot set are reasons not to finish at the claim. A forced stop is not checked at this exit, nor at the ordinary one: it ends the task at its next syscall (the emptied filter) or user tick, never inside a syscall.
 
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -88,15 +90,21 @@ pub const RESUME: bool = ENABLED && azos_sched::scheduler::IPC_FAST_RESUME
 /// the point needs anyway (the stub's address), so the canary is free.
 static STUB: AtomicUsize = AtomicUsize::new(0);
 
-/// Per caller task slot: calls the fast path finished (each one a server
-/// claimed and handed the CPU or enqueued). Per slot, not one counter, so a
-/// test reads its own task's and not the rest of the machine's. Counted in
-/// ktest builds only, the ones whose tests read them ([`hits_of`]).
-#[cfg(feature = "ktest")]
-static CALL_HITS: [core::sync::atomic::AtomicU32; azos_limits::MAX_TASKS] = [const { core::sync::atomic::AtomicU32::new(0) }; azos_limits::MAX_TASKS];
-/// Per replying task slot: replies the fast path finished (ktest builds).
-#[cfg(feature = "ktest")]
-static REPLY_HITS: [core::sync::atomic::AtomicU32; azos_limits::MAX_TASKS] = [const { core::sync::atomic::AtomicU32::new(0) }; azos_limits::MAX_TASKS];
+/// Per task slot: calls and replies the fast path finished (each call one a server
+/// claimed and handed the CPU or enqueued), and calls that took the ordinary path. Per
+/// slot, so a test reads its own task's and not the rest of the machine's.
+static COUNTS: crate::ipc_path_count::PathCounts<{ azos_limits::MAX_TASKS }> = crate::ipc_path_count::PathCounts::new();
+
+/// What every slot counted since boot (`ipc_path_count`).
+pub fn path_totals() -> crate::ipc_path_count::Totals {
+    COUNTS.totals()
+}
+
+/// The task in `slot` waits on a call that took the ordinary path.
+#[inline(always)]
+pub(crate) fn slow_call(slot: usize) {
+    COUNTS.slow_call(slot);
+}
 
 /// Arm the runtime canary `ipc-force-slow`: every call takes the ordinary
 /// path for the rest of the boot.
@@ -125,19 +133,7 @@ pub fn resume_stub() -> usize {
 /// builds only.
 #[cfg(feature = "ktest")]
 pub fn hits_of(slot: usize) -> (u32, u32) {
-    match (CALL_HITS.get(slot), REPLY_HITS.get(slot)) {
-        (Some(c), Some(r)) => (c.load(Ordering::Relaxed), r.load(Ordering::Relaxed)),
-        _ => (0, 0),
-    }
-}
-
-/// Bump `counter`'s word for task slot `slot` (in range: the scheduler's).
-#[cfg(feature = "ktest")]
-#[inline(always)]
-fn hit(counter: &[core::sync::atomic::AtomicU32; azos_limits::MAX_TASKS], slot: usize) {
-    if let Some(c) = counter.get(slot) {
-        c.fetch_add(1, Ordering::Relaxed);
-    }
+    COUNTS.fast_of(slot)
 }
 
 /// Is `num` one of the two calls the fast path may take, with the fast path
@@ -260,20 +256,35 @@ impl<R: IpcRegs, const HAND: bool> fastcall::Claim for &mut Parked<R, HAND> {
         true
     }
 
-    /// The server's accept, resumed: `a0` the handle, then the caller and
+    /// The server's accept, resumed: `a0` the handle, then the endpoint and
     /// the words, as [`reply_accept`] writes what its take of the deposit
     /// finds (the same record: this call's, ACCEPTED in the server's service).
     #[inline(always)]
-    fn hand_call(&mut self, handle: u64, caller: u32, words: &[u64; fastcall::WORDS]) -> bool {
-        self.hand(handle as i64, &[caller as u64, words[0], words[1], words[2], words[3], NO_CAP_MOVED])
+    fn hand_call(&mut self, handle: u64, endpoint: u64, words: &[u64; fastcall::WORDS]) -> bool {
+        self.hand(handle as i64, &[endpoint, words[0], words[1], words[2], words[3], NO_CAP_MOVED])
     }
 
     /// The caller's call, resumed: what [`call_parked`] writes for the
     /// answer its collect finds (a call without a donation).
     #[inline(always)]
     fn hand_reply(&mut self, words: &[u64; fastcall::WORDS]) -> bool {
-        self.hand(words[0] as i64, &[words[1], words[2], words[3], 0, 0, NO_CAP_MOVED])
+        self.hand(0, &answer_out(words))
     }
+}
+
+/// The extra return registers of an answered call, as [`SyscallOut::answer`] sets them.
+#[inline(always)]
+fn answer_out(words: &[u64; fastcall::WORDS]) -> [u64; 6] {
+    [words[0], words[1], words[2], words[3], 0, NO_CAP_MOVED]
+}
+
+/// Write an answered call's registers; the 0 its `a0` takes.
+#[inline(always)]
+fn answer<R: IpcRegs>(regs: &mut R, words: &[u64; fastcall::WORDS]) -> i64 {
+    for (n, v) in answer_out(words).into_iter().enumerate() {
+        regs.set_out(n, v);
+    }
+    0
 }
 
 #[cfg(feature = "ipc-census")]
@@ -287,8 +298,7 @@ fn census_turn() {
 fn census_turn() {}
 
 /// `SYS_IPC_CALL` in the register form: `a0` the endpoint capability, `a1 == 0`,
-/// `a2..a5` the words (the descriptor form, `a1 != 0`, takes the ordinary
-/// path from the start). Once the
+/// `a2..a5` the words (the descriptor form, `a1 != 0`, is [`call_desc`]). Once the
 /// destination is resolved the call is always finished here: by the fast
 /// path, or by the arm's own code from the resolved destination on
 /// ([`call_ordinary`]), so a miss does not resolve it (nor record a denial)
@@ -296,7 +306,7 @@ fn census_turn() {}
 #[inline(always)]
 fn call<R: IpcRegs>(regs: &mut R) -> Option<i64> {
     if regs.arg(1) != 0 {
-        return None;
+        return Some(call_desc(regs));
     }
     let (caller_idx, caller_tid) = current()?;
     // The arm's own refusal, answered here so the denial is recorded once.
@@ -307,18 +317,11 @@ fn call<R: IpcRegs>(regs: &mut R) -> Option<i64> {
     // An interface the kernel hosts has no server task to hand off to: it is
     // answered from the registers on this stack (`khost`).
     if let Some(key) = azos_ipc::endpoint::host_key(dest.owner) {
-        let who = match u32::try_from(regs.arg(0)).map_err(|_| azos_caps::cap::CapError::Stale).and_then(|h| crate::khost::admit(key, caller_tid, h, words[0])) {
+        let who = match crate::khost::admit_word(key, caller_tid, regs.arg(0), words[0]) {
             Ok(who) => who,
             Err(e) => return Some(crate::khost::refusal_code(e, crate::dispatch::E_PERM)),
         };
-        let r = crate::khost::serve_regs(key, &who, words);
-        regs.set_out(0, r[1]);
-        regs.set_out(1, r[2]);
-        regs.set_out(2, r[3]);
-        regs.set_out(3, 0);
-        regs.set_out(4, 0);
-        regs.set_out(5, NO_CAP_MOVED);
-        return Some(r[0] as i64);
+        return Some(answer(regs, &crate::khost::serve_regs(key, &who, words)));
     }
     // A service on another node (the RPC server accepts a v1 call as well as a
     // v2 one): a real-time caller is refused here as it is on the v2 call.
@@ -342,6 +345,83 @@ fn call<R: IpcRegs>(regs: &mut R) -> Option<i64> {
     }
 }
 
+/// The slot of the server `dest` names when it is parked in its accept and nothing keeps the fast path from claiming it. `hint`: the server's slot as the resolve cache last saw it, used when it still holds the server (else the lookup).
+#[inline(always)]
+fn parked_server(caller_tid: u32, dest: &azos_ipc::endpoint::Dest, hint: usize) -> Option<usize> {
+    let server = dest.owner;
+    if server == caller_tid || dest.grouped {
+        return None;
+    }
+    let server_idx = if azos_sched::scheduler::slot_holds(hint, server) {
+        hint
+    } else {
+        azos_sched::idx_for_tid(server)?
+    };
+    if azos_sched::scheduler::slot_is_exiting(server_idx)
+        || !ipc_fast_parked(server_idx, server, WaitReason::FastIpcServer(server))
+    {
+        return None;
+    }
+    Some(server_idx)
+}
+
+/// The request a claim hands to the server it takes.
+enum Msg<'a> {
+    /// A register-form call: the words alone.
+    Regs,
+    /// A descriptor-form call: the whole message, through a capability badged `badge`.
+    Desc { badge: u32, msg: &'a azos_ipc::fastcall::Payload },
+}
+
+/// Claim the parked server in slot `server_idx` for the call and hand the CPU to it: the call's handle, with the caller resumed, or `None` with nothing done (a precondition under the lock failed). `leave`: the caller's registers when it leaves a resume point for its answer. `label`: the scope the server works in.
+#[inline(always)]
+fn claim_switch<R: IpcRegs>(
+    caller_idx: usize, caller_tid: u32, dest: azos_ipc::endpoint::Dest, server_idx: usize, words: [u64; 4], label: u32,
+    msg: &Msg<'_>, leave: Option<&R>,
+) -> Option<u64> {
+    let parked = WaitReason::FastIpcServer(dest.owner);
+    // Interrupts off from the claim to the switch, as `ipc_wake_then_block`:
+    // a tick in between would run the scheduler with the claimed server in
+    // no queue.
+    let irq = azos_arch::ARCH.disable_all();
+    let cpu = azos_sched::smp::current_cpu_id();
+    // The server works in the scope of this request (`Carry`).
+    let carry = Carry::Enter(label);
+    let claimed = if azos_sync::preempt::disabled() {
+        None
+    } else if RESUME && azos_sched::scheduler::ipc_fast_marked(server_idx) {
+        let mut claim = Parked::<R, true>::new(parked, carry);
+        let h = place(caller_idx, caller_tid, dest, server_idx, words, msg, &mut claim);
+        claim.start(server_idx);
+        h
+    } else {
+        place(caller_idx, caller_tid, dest, server_idx, words, msg, &mut Parked::<R, false>::new(parked, carry))
+    };
+    let Some(handle) = claimed else {
+        azos_arch::ARCH.restore(irq);
+        return None;
+    };
+    COUNTS.fast_call(caller_idx);
+    census_turn();
+    if let Some(regs) = leave {
+        park(regs, caller_idx);
+    }
+    ipc_fast_handoff(cpu, server_idx, WaitReason::FastIpcClient(handle), irq);
+    Some(handle)
+}
+
+/// The call's record, written under the endpoint lock with the server claimed (`fastcall::fast_call`, or `fast_call_v2`).
+#[inline(always)]
+fn place(
+    caller_idx: usize, caller_tid: u32, dest: azos_ipc::endpoint::Dest, server_idx: usize, words: [u64; 4], msg: &Msg<'_>,
+    claim: impl fastcall::Claim,
+) -> Option<u64> {
+    match msg {
+        Msg::Regs => fastcall::fast_call(caller_idx, caller_tid, dest, server_idx, words, claim),
+        Msg::Desc { badge, msg } => fastcall::fast_call_v2(caller_idx, caller_tid, dest, server_idx, words, *badge, msg, claim),
+    }
+}
+
 /// [`call`] to a server parked in its accept: `None`, with nothing done,
 /// when a precondition fails. `hint`: the server's slot as the resolve cache
 /// last saw it, used when it still holds the server (else the lookup).
@@ -350,65 +430,22 @@ fn call_parked<R: IpcRegs>(
     caller_idx: usize, caller_tid: u32, dest: azos_ipc::endpoint::Dest, hint: usize, words: [u64; 4], regs: &mut R,
 ) -> Option<i64> {
     let server = dest.owner;
-    if server == caller_tid {
-        return None;
-    }
-    let server_idx = if azos_sched::scheduler::slot_holds(hint, server) {
-        hint
-    } else {
-        azos_sched::idx_for_tid(server)?
-    };
-    let parked = WaitReason::FastIpcServer(server);
     // The donation is the call edge, decided in `fastcall::fast_call` (quiet
     // or the ordinary path).
-    if azos_sched::scheduler::slot_is_exiting(server_idx)
-        || !ipc_fast_parked(server_idx, server, parked)
-    {
-        return None;
-    }
+    let server_idx = parked_server(caller_tid, &dest, hint)?;
     // The call's `QUOTA` use, now that its preconditions held; given back if
     // the claim fails (the ordinary arm takes it again).
     if let Err(e) = azos_ipc::endpoint::charge_dest(caller_tid, &dest) {
         return Some(crate::invoke::errno_cap(e));
     }
-    // Interrupts off from the claim to the switch, as `ipc_wake_then_block`:
-    // a tick in between would run the scheduler with the claimed server in
-    // no queue.
-    let irq = azos_arch::ARCH.disable_all();
-    let cpu = azos_sched::smp::current_cpu_id();
-    // The server works in the scope of this request (`Carry`).
-    let carry = Carry::Enter(azos_ipc::endpoint::label::outgoing(caller_tid, 0));
-    let claimed = if azos_sync::preempt::disabled() {
-        None
-    } else if RESUME && azos_sched::scheduler::ipc_fast_marked(server_idx) {
-        let mut claim = Parked::<R, true>::new(parked, carry);
-        let h = fastcall::fast_call(caller_idx, caller_tid, dest, server_idx, words, &mut claim);
-        claim.start(server_idx);
-        h
-    } else {
-        fastcall::fast_call(caller_idx, caller_tid, dest, server_idx, words, &mut Parked::<R, false>::new(parked, carry))
-    };
-    let Some(handle) = claimed else {
-        azos_arch::ARCH.restore(irq);
+    let label = azos_ipc::endpoint::label::outgoing(caller_tid, 0);
+    let Some(handle) = claim_switch(caller_idx, caller_tid, dest, server_idx, words, label, &Msg::Regs, Some(&*regs)) else {
         azos_ipc::endpoint::refund_dest(caller_tid, &dest);
         return None;
     };
-    #[cfg(feature = "ktest")]
-    hit(&CALL_HITS, caller_idx);
-    census_turn();
-    park(regs, caller_idx);
-    ipc_fast_handoff(cpu, server_idx, WaitReason::FastIpcClient(handle), irq);
     // Running again: the answer is normally in the record.
     match fastcall::collect(handle, caller_tid) {
-        Collected::Reply(reply) => {
-            regs.set_out(0, reply[1]);
-            regs.set_out(1, reply[2]);
-            regs.set_out(2, reply[3]);
-            regs.set_out(3, 0);
-            regs.set_out(4, 0);
-            regs.set_out(5, NO_CAP_MOVED);
-            Some(reply[0] as i64)
-        }
+        Collected::Reply(reply) => Some(answer(regs, &reply)),
         // Completed without an answer (the server died, the endpoint was
         // destroyed): the code is the call's answer, as in the arm.
         Collected::Done(code) => {
@@ -440,6 +477,41 @@ fn call_wait<R: IpcRegs>(handle: u64, caller_tid: u32, server: u32, regs: &mut R
     let r = crate::dispatch::fast_ipc_call_wait(handle, caller_tid, server, &mut out, true);
     copy_out(&out, regs);
     r
+}
+
+/// Whether the descriptor form may be handed straight to a parked server (cleared by the runtime canary `ipc-typed-fast-skip-canary`, boot only).
+static DESC_ON: AtomicBool = AtomicBool::new(true);
+
+/// Arm the runtime canary `ipc-typed-fast-skip-canary`: a descriptor-form call is always queued.
+pub fn desc_slow() {
+    DESC_ON.store(false, Ordering::Relaxed);
+}
+
+/// `SYS_IPC_CALL` in the descriptor form (`a1` the `MsgDesc`): the arm's own body (`ipc_v2::sys_ipc_call_v2_with`) with the delivery to a parked server tried before the call is queued, so the checks the call meets are the ordinary path's, once. The caller leaves no resume point: its answer is a descriptor, written into its memory after it runs.
+#[inline(never)]
+fn call_desc<R: IpcRegs>(regs: &mut R) -> i64 {
+    crate::ipc_v2::sys_ipc_call_v2_with(regs.arg(0), regs.arg(1), &mut DescHop::<R> { regs: core::marker::PhantomData })
+}
+
+/// The delivery of an eligible descriptor-form call to a server parked in its accept (`ipc_v2::Hop`).
+struct DescHop<R> {
+    regs: core::marker::PhantomData<R>,
+}
+
+impl<R: IpcRegs> crate::ipc_v2::Hop for DescHop<R> {
+    const ON: bool = true;
+
+    #[inline(always)]
+    fn parked(&mut self, c: &crate::ipc_v2::HopCall<'_>) -> Option<u64> {
+        if !DESC_ON.load(Ordering::Relaxed) || azos_sched::wait::current_task_killed() {
+            return None;
+        }
+        let server_idx = parked_server(c.caller_tid, &c.dest, c.hint)?;
+        claim_switch::<R>(
+            c.caller_idx, c.caller_tid, c.dest, server_idx, c.words, c.label,
+            &Msg::Desc { badge: c.badge, msg: c.msg }, None,
+        )
+    }
 }
 
 /// `SYS_IPC_REPLY_ACCEPT`: `a0` the handle answered, `a2..a5` the
@@ -474,14 +546,13 @@ fn reply_accept<R: IpcRegs>(regs: &mut R) -> Option<i64> {
     // Out of the request it answered; the next one's label is entered by the
     // call that claims this server, before it can run.
     azos_ipc::endpoint::label::enter_slot(server_idx, 0);
-    #[cfg(feature = "ktest")]
-    hit(&REPLY_HITS, server_idx);
+    COUNTS.fast_reply(server_idx);
     census_turn();
     park(regs, server_idx);
     ipc_fast_handoff(cpu, client_idx, WaitReason::FastIpcServer(server_tid), irq);
     // Running again: normally a fast call deposited the next request.
     if let Some((rec, h)) = fastcall::take_deposit(server_idx, server_tid) {
-        regs.set_out(0, fastcall::deposit_caller(rec) as u64);
+        regs.set_out(0, fastcall::deposit_endpoint(server_idx));
         regs.set_out(1, fastcall::deposit_word(rec, 0));
         regs.set_out(2, fastcall::deposit_word(rec, 1));
         regs.set_out(3, fastcall::deposit_word(rec, 2));

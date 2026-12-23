@@ -10,7 +10,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-pub const API_LEVEL: u16 = 1;
+pub const API_LEVEL: u16 = 3;
 
 use azos_arch::ARCH;
 use azos_arch_api::{Cpu, Interrupts};
@@ -240,6 +240,11 @@ pub fn programmed() -> u64 {
     // percpu-hint: callers read this before a decision they take masked (dispatch, tick, idle)
     record(ARCH.hart_id())
         .map_or(timer_arm::NOT_ARMED, |s| s.load(Ordering::Relaxed))
+}
+
+/// [`timer_arm::overdue`] of CPU `cpu`, from any CPU.
+pub fn timer_overdue(cpu: usize, now: u64) -> u64 {
+    timer_arm::overdue(PROGRAMMED.get(cpu).map_or(timer_arm::NOT_ARMED, |s| s.load(Ordering::Relaxed)), now)
 }
 
 azos_common::ro_hook! {

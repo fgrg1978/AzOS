@@ -11,3 +11,6 @@ azos_time = { workspace = true }
 azos_drv_bus = { workspace = true }
 azos_devif   = { workspace = true }
 azos_sync    = { workspace = true }
+
+[lints]
+workspace = true

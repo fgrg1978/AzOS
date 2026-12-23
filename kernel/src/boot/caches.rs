@@ -3,12 +3,15 @@
 //! Boot object caches. `MM_PRELOAD_CACHES` fills and seals them.
 
 use azos_memory_api::BootCache;
-use azos_mm::cache::{run_boot_caches, Cache, Failed};
-use azos_net::tcp::ConnArray;
+use azos_mm::cache::{reserve_boot_bytes, run_boot_caches, Failed};
+use azos_net::tcp::{self, TcpConn};
 
-static TCP_CONNS: Cache<ConnArray> = Cache::new();
+const _: () = assert!(core::mem::align_of::<TcpConn>() <= azos_arch::PAGE_SIZE);
 
-fn tcp_conns() -> *mut ConnArray { TCP_CONNS.alloc() }
+fn tcp_conns(len: usize) -> *mut TcpConn {
+    if canary!("tcp-table-alloc-fail") { return core::ptr::null_mut(); }
+    reserve_boot_bytes(tcp::conn_table_bytes(len)).cast()
+}
 
 struct Tcp;
 struct Endpoint;
@@ -27,11 +30,20 @@ fn ok_or(done: bool, name: &'static str) -> Result<(), &'static str> {
 
 impl BootCache for Tcp {
     fn provision() -> Result<(), &'static str> {
-        azos_net::tcp::set_conn_source(tcp_conns);
-        ok_or(azos_net::tcp::provision(), "TCP connection table")
+        let pages = azos_mm::pmm::total_pages();
+        let len = if azos_limits::TCP_SIZING {
+            azos_limits::sizing::sublinear(pages, azos_limits::TCP_SIZING_PER_ISQRT as u32,
+                azos_limits::TCP_SIZING_RAM_SHARE as u32, core::mem::size_of::<TcpConn>(),
+                4, tcp::TCP_MAX_CONNS)
+        } else { tcp::TCP_MAX_CONNS };
+        tcp::set_conn_source(tcp_conns);
+        ok_or(tcp::provision(len), "TCP connection table")?;
+        azos_records::kprintln!("[MM] TCP table: {} of {} connections ({} MiB RAM)",
+            tcp::capacity(), tcp::TCP_MAX_CONNS, (pages * azos_arch::PAGE_SIZE) >> 20);
+        Ok(())
     }
-    fn preload() -> bool { TCP_CONNS.preload(1) }
-    fn sealed() -> bool { TCP_CONNS.is_sealed() }
+    fn preload() -> bool { true }
+    fn sealed() -> bool { tcp::capacity() != 0 }
 }
 
 impl BootCache for Endpoint {
@@ -43,7 +55,7 @@ impl BootCache for Endpoint {
 impl BootCache for MemObj {
     fn provision() -> Result<(), &'static str> { ok_or(azos_mm::memobj::provision(), "MemObj headers") }
     fn preload() -> bool { true }
-    fn sealed() -> bool { azos_mm::memobj::array_sealed() }
+    fn sealed() -> bool { azos_mm::memobj::table_complete() }
 }
 
 impl BootCache for FatBoot {

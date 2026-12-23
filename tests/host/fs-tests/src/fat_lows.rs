@@ -65,21 +65,25 @@ fn an_overwrite_record_with_a_misaligned_offset_is_discarded() {
     raw_dirent(&mut img, root, 0, b"A       DAT", 0x20, 3, 1);
     // Offset 16 reads its start cluster from B's name[4..6], the last extension byte and the attribute, all zero.
     raw_dirent(&mut img, root, 1, b"BBBB\0\0  DA\0", 0, 0, 0);
+    // And its name from A's stamps on: no end marker, or the slot would be refused as a free one.
+    img[root * SECTOR + 16] = b'A';
+    set_fat(&mut img, &g, 4, EOC);
     let before = img[root * SECTOR..(root + 1) * SECTOR].to_vec();
     let j = fat32::JOURNAL_SECTOR as usize * SECTOR;
     img[j..j + 4].copy_from_slice(b"JRNL");
     img[j + 4] = 0x01; // PENDING
     img[j + 5] = 5; // OVERWRITE
-    img[j + 8..j + 12].copy_from_slice(&0u32.to_le_bytes()); // the new chain
-    img[j + 12..j + 16].copy_from_slice(&3u32.to_le_bytes()); // the old chain: A's
+    img[j + 8..j + 12].copy_from_slice(&4u32.to_le_bytes()); // the new chain
+    img[j + 12..j + 16].copy_from_slice(&0u32.to_le_bytes()); // the old chain: none, as offset 16 reads
     img[j + 16..j + 20].copy_from_slice(&(root as u32).to_le_bytes());
     img[j + 20..j + 22].copy_from_slice(&16u16.to_le_bytes());
-    img[j + 22..j + 26].copy_from_slice(&0x0BAD_F00Du32.to_le_bytes());
+    img[j + 22..j + 26].copy_from_slice(&0x0101u32.to_le_bytes());
+    img.copy_within(root * SECTOR + 16..root * SECTOR + 27, j + 26 + 17); // the slot's name
     mount(img);
     let after = fs_test_drivers::disk_peek(root as u64).unwrap();
     assert_eq!(after, before, "the record was replayed across two entries");
     let fat = fs_test_drivers::disk_peek(g.rsvd as u64).unwrap();
-    assert_eq!(fat_of(&fat, 3), EOC, "the chain the record named was freed");
+    assert_eq!(fat_of(&fat, 3), EOC, "A's chain is whole");
 }
 
 #[test]
@@ -95,7 +99,7 @@ fn a_name_with_a_slash_or_a_nul_is_not_listed() {
     mount(img);
     let mut it = fat32::fat32_opendir(fat32::Volume::assume_mounted(), b"/").expect("opendir");
     let mut listed = Vec::new();
-    while let Some(e) = it.next() {
+    while let Some(e) = it.next().expect("the directory reads") {
         listed.push(e.name[..e.name_len as usize].to_vec());
     }
     assert_eq!(listed, vec![b"OK.TXT".to_vec()]);
@@ -105,14 +109,19 @@ fn a_name_with_a_slash_or_a_nul_is_not_listed() {
 }
 
 #[test]
-fn a_mount_that_fails_in_recovery_leaves_nothing_for_the_next_medium() {
+fn unread_journal_mounts_read_only() {
     let _g = serial();
     let first = Geom { spc: 2, rsvd: 40, total_sectors: 512, ..Geom::default() };
     let mut a = build(&first);
-    set_fat(&mut a, &first, 2, EOC);
+    for c in [2, 3] { set_fat(&mut a, &first, c, EOC); }
+    raw_dirent(&mut a, cluster_sector(&first, 2), 0, b"A       TXT", 0x20, 3, 5);
     super::swap_medium(a);
     fs_test_drivers::disk_bad_sector(fat32::JOURNAL_SECTOR as u64);
-    assert_eq!(fat32::fat32_mount(), Err(()), "recovery cannot read the journal");
+    assert_eq!(fat32::fat32_mount(), Ok(()), "what can be read is served");
+    assert!(fat32::fat32_read_only() && fat32::fat32_mount_report().read_only, "a record nobody read may be there");
+    assert_eq!(fat32::fat32_lookup_root(b"A       TXT"), Ok((3, 5)));
+    assert_eq!(crate::root_io::unlink_root(b"A       TXT"), Err(()));
+    assert!(fat32::fat32_unmount(fat32::Volume::assume_mounted()).is_err());
 
     let g = Geom::default();
     let mut b = build(&g);
@@ -121,6 +130,7 @@ fn a_mount_that_fails_in_recovery_leaves_nothing_for_the_next_medium() {
     raw_dirent(&mut b, cluster_sector(&g, 2), 0, b"C       TXT", 0x20, 3, 5);
     fs_test_drivers::disk_load(b);
     assert_eq!(fat32::fat32_mount(), Ok(()));
+    assert!(!fat32::fat32_read_only());
     assert_eq!(fat32::fat32_lookup_root(b"C       TXT"), Ok((3, 5)), "the second medium was read with the first one's geometry");
 }
 

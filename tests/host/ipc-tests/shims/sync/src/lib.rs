@@ -74,8 +74,24 @@ impl<T> SpinLock<T> {
 /// root re-export; `cap_store.rs` uses the module path.
 pub mod spinlock {
     pub use super::{Guard, IrqSaveGuard, SpinLock, SpinLockGuard};
+
+    /// No interrupts on the host.
+    pub fn irqs_masked<R>(f: impl FnOnce() -> R) -> R {
+        f()
+    }
 }
 
 // The real file: atomics only.
 #[path = "../../../../../../crates/core/sync/src/once_obj.rs"]
 pub mod once_obj;
+
+/// The order tracker of the Domain's CPU ceiling, with no scheduler on the host.
+pub mod lockdep {
+    pub struct OrderClass;
+
+    impl OrderClass {
+        pub const fn raw() -> Self { Self }
+        pub fn acquire<T>(&self, _word: &T) {}
+        pub fn release<T>(&self, _word: &T) {}
+    }
+}

@@ -14,9 +14,9 @@ quirk drivers.
 Out of scope, always: a Linux subsystem core (block layer, net core, DRM core,
 V4L2 core, USB core, a filesystem), and any driver that is a DMA bus master.
 
-## LTS pin
+## Release pin
 
-One Linux LTS is pinned, as the `third_party/linux` gitlink. Bumping it is a
+One Linux stable release is pinned, as the `third_party/linux` gitlink. Bumping it is a
 reviewed change that reruns every adapter; the `third_party: submodule == pin` gate
 row keeps the checkout on the pin.
 

@@ -27,7 +27,8 @@ exactly once (stale).
   mutate.py --id ID [--id ID ...]   run those mutants
   mutate.py --all                   run every mutant
   mutate.py --list                  the ids, their suite and test
-  mutate.py --check                 static: every row applies once, its suite and test exist
+  mutate.py --check                 static: every row applies once, its suite and test exist, and a gate row
+                                    (`mutant_row`) or the nightly job (tools/gate/nightly_mutants.py) runs it
   mutate.py --from-canaries F... [--write]
         turn inline canary features into rows: each `cfg!(feature = "F")` term
         (`&& !cfg!`, `!cfg! &&`, `|| cfg!`, `cfg! ||`), each `if cfg!(F) {..}`
@@ -46,7 +47,9 @@ exactly once (stale).
   mutate.py --self-test             canaries on a fixture tree with a stub cargo
 """
 
+import contextlib
 import fcntl
+import glob
 import json
 import os
 import re
@@ -70,6 +73,10 @@ HEADER = ("# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only\n"
           "# Snippets escape newline, tab and backslash as \\n, \\t, \\\\.\n"
           "# " + "\t".join(COLS) + "\n")
 MIRROR_SKIP = ("third_party/",)
+ROW_FILES = ("tools/gate/rows/**/*.sh", "tools/gate/ci/**/*.sh", "tools/gate/ci/*.in")
+NIGHTLY_ROWS = "tools/gate/rows/nightly/*.tsv"
+NIGHTLY_JOB = "tools/gate/nightly_mutants.py"
+ROW_RE = re.compile(r'\bmutant_row\s+("[^"]*"|[^\s"]+)\s+([^\s;&|]+)')
 
 
 class Interrupted(Exception):
@@ -108,6 +115,48 @@ def group(rows):
     for r in rows:
         out.setdefault(r["id"], []).append(r)
     return out
+
+
+def id_conflicts(rows):
+    """The rows of one mutant sit together and agree; a reused id elsewhere is another mutant under its name."""
+    errs = []
+    at = {}
+    for i, r in enumerate(rows):
+        at.setdefault(r["id"], []).append(i)
+    for mid, rs in group(rows).items():
+        if at[mid][-1] - at[mid][0] != len(rs) - 1:
+            errs.append("%s: the id is repeated at lines %s; one mutant's rows are adjacent"
+                        % (mid, ", ".join(str(r["line"]) for r in rs)))
+        if len({(r["suite"], r["test"], r["args"]) for r in rs}) > 1:
+            errs.append("%s: rows disagree on the suite, test or args" % mid)
+        if len({(r["file"], r["snippet"]) for r in rs}) < len(rs):
+            errs.append("%s: two rows mutate the same snippet of one file" % mid)
+    return errs
+
+
+def read_code(root, pattern):
+    """The files of `pattern` as one text: no comment line, a continued line joined."""
+    out = []
+    for path in sorted(glob.glob(os.path.join(root, pattern), recursive=True)):
+        with open(path, encoding="utf-8") as f:
+            out += [ln for ln in f.read().split("\n") if not ln.lstrip().startswith("#")]
+    return "\n".join(out).replace("\\\n", " ")
+
+
+def gate_row_ids(root):
+    """{mutant id: label} of every `mutant_row` a gate row calls."""
+    return {m[2]: m[1].strip('"') for p in ROW_FILES for m in ROW_RE.finditer(read_code(root, p))}
+
+
+def without_row(root):
+    """The ids no gate row runs, in file order: what the nightly job runs."""
+    rowed = gate_row_ids(root)
+    return [mid for mid in group(read_mutants(root)) if mid not in rowed]
+
+
+def nightly_job(root):
+    """Does a nightly row (tools/gate/nightly_rows.py) start the job of the mutants with no gate row?"""
+    return any(NIGHTLY_JOB in ln.split("\t")[1].split() for ln in read_code(root, NIGHTLY_ROWS).split("\n") if ln.count("\t") == 2)
 
 
 def suite_dir(suite):
@@ -262,20 +311,41 @@ def run_test(tree, suite, args, test, key, out_root, timeout=None):
                 proc.kill()
 
 
+@contextlib.contextmanager
+def scratch(root, out_root, suite):
+    """(tree, key) of `suite`'s scratch copy, synced with the checkout and locked."""
+    key = suite_dir(suite).replace("/", "-")
+    base = os.path.join(out_root, "mutate", key)
+    os.makedirs(base, exist_ok=True)
+    with open(os.path.join(base, "lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        sync(root, os.path.join(base, "tree"))
+        yield os.path.join(base, "tree"), key
+
+
+def target_of(rows):
+    """(suite, args, test) of a mutant."""
+    r = rows[0]
+    return r["suite"], () if r["args"] in ("", "-") else tuple(shlex.split(r["args"])), r["test"]
+
+
+def prime(root, mutants, out_root, unmutated):
+    """Fill `unmutated` before any mutant: one build for each suite and args, where a run between two mutants would build again."""
+    for suite, args, test in sorted({target_of(rows) for rows in mutants}):
+        with scratch(root, out_root, suite) as (tree, key):
+            out, rc = run_test(tree, suite, list(args), test, key, out_root)
+            unmutated[suite, args, test] = judge_unmutated(out, test, rc)
+
+
 def run_mutant(root, mid, rows, out_root, unmutated=None, judges=(judge_unmutated, judge), timeout=None):
     """`unmutated` caches, per suite, args and test, the verdict of the run without the mutant."""
     suite = rows[0]["suite"]
     for r in rows[1:]:
         if (r["suite"], r["test"], r["args"]) != (suite, rows[0]["test"], rows[0]["args"]):
             return False, "rows of %s disagree on the suite, test or args" % mid
-    test, args = rows[0]["test"], ([] if rows[0]["args"] in ("", "-") else shlex.split(rows[0]["args"]))
-    key = suite_dir(suite).replace("/", "-")
-    base = os.path.join(out_root, "mutate", key)
-    tree = os.path.join(base, "tree")
-    os.makedirs(base, exist_ok=True)
-    with open(os.path.join(base, "lock"), "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        sync(root, tree)
+    _, args, test = target_of(rows)
+    args = list(args)
+    with scratch(root, out_root, suite) as (tree, key):
         paths = [suite_dir(suite)] + [r["file"] for r in rows]
         if any(not os.path.realpath(os.path.join(tree, p)).startswith(os.path.realpath(tree) + os.sep) for p in paths):
             return False, "suite and mutant files must be inside the scratch copy"
@@ -323,6 +393,13 @@ def run_ids(root, ids):
     out_root = out_dir.out_root(root)
     bad = 0
     unmutated = {}
+    if len(ids) > 1:
+        try:
+            prime(root, [muts[i] for i in ids if i in muts], out_root, unmutated)
+        except (Interrupted, KeyboardInterrupt) as e:
+            print("mutate: interrupted before the first mutant (%s)" % (str(e) or "SIGINT"))
+            return 130
+        ids = sorted(ids, key=lambda i: target_of(muts[i])[:2] if i in muts else ("", ()))
     for mid in ids:
         if mid not in muts:
             print("mutate: %s: no such mutant in %s" % (mid, MUTANTS))
@@ -333,7 +410,7 @@ def run_ids(root, ids):
         except (Interrupted, KeyboardInterrupt) as e:
             print("mutate: %s: interrupted (%s); the scratch copy is restored" % (mid, str(e) or "SIGINT"))
             return 130
-        print("mutate: %s %s" % (mid, msg))
+        print("mutate: %s %s" % (mid, msg), flush=True)
         bad |= not ok
     return 1 if bad else 0
 
@@ -341,6 +418,17 @@ def run_ids(root, ids):
 def known_tests(root):
     import test_names
     return {n for ts in test_names.scan(root).values() for _, n in ts}
+
+
+def run_by_nothing(root):
+    """A mutant neither a gate row nor the nightly job runs, and a gate row that names no mutant."""
+    ids = set(group(read_mutants(root)))
+    out = ["gate row %r names mutant %s, which %s lacks" % (label, i, MUTANTS)
+           for i, label in gate_row_ids(root).items() if i not in ids and "$" not in i]
+    if not nightly_job(root):
+        out += ["%s: nothing runs it: no `mutant_row` gate row, and no row of %s starts %s" % (i, NIGHTLY_ROWS, NIGHTLY_JOB)
+                for i in without_row(root)]
+    return out
 
 
 def check(root):
@@ -368,8 +456,8 @@ def check(root):
                 errs.append("%s: no suite %s" % (mid, r["suite"]))
             if r["test"] not in tests:
                 errs.append("%s: no test named %s" % (mid, r["test"]))
-        if len({(r["suite"], r["test"], r["args"]) for r in rs}) > 1:
-            errs.append("%s: rows disagree on the suite, test or args" % mid)
+    errs += id_conflicts(rows)
+    errs += run_by_nothing(root)
     for e in errs:
         print("mutate: " + e)
     print("mutate: %d mutants, %d rows%s" % (len(group(rows)), len(rows), ", stale or broken: %d" % len(errs) if errs else ""))
@@ -913,6 +1001,17 @@ def self_test():
     expect("canary: a compile error caught", not judge("error[E1]: x\n", "t", 101)[0])
     expect("canary: another failure caught", not judge("test t ... FAILED\ntest u ... FAILED\n", "t", 101)[0])
     expect("canary: a test that did not run caught", not judge("test u ... ok\n", "t", 0)[0])
+
+    def mrow(mid, snippet, test="t", line=0):
+        return dict(id=mid, file="f.rs", snippet=snippet, replacement="x", suite="s", test=test, args="-", line=line)
+    expect("one mutant over two adjacent rows", id_conflicts([mrow("a", "p"), mrow("a", "q"), mrow("b", "p")]) == [])
+    expect("canary: an id reused further down",
+           any("repeated at lines 1, 3" in e for e in id_conflicts([mrow("a", "p", line=1), mrow("b", "p", line=2),
+                                                                     mrow("a", "q", line=3)])))
+    expect("canary: rows of one id on two tests", any("disagree" in e for e in id_conflicts([mrow("a", "p"),
+                                                                                              mrow("a", "q", "u")])))
+    expect("canary: one snippet mutated twice", any("same snippet" in e for e in id_conflicts([mrow("a", "p"),
+                                                                                                mrow("a", "p")])))
     with tempfile.TemporaryDirectory() as d:
         root, out = os.path.join(d, "repo"), os.path.join(d, "out")
 

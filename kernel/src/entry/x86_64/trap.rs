@@ -80,10 +80,10 @@ impl Frame for TrapFrame {
             return None;
         }
         Some(match v {
-            idt::BP | idt::DB => es::FAULT_TRAP,
-            idt::AC => es::FAULT_ALIGN,
-            idt::GP | idt::SS | idt::NP => es::FAULT_SEGV,
-            _ => es::FAULT_ILL,
+            idt::BP | idt::DB => es::FAULT_DEBUG,
+            idt::AC => es::FAULT_ALIGNMENT,
+            idt::GP | idt::SS | idt::NP => es::FAULT_ACCESS,
+            _ => es::FAULT_INSTRUCTION,
         })
     }
 }
@@ -189,7 +189,7 @@ impl ArchFrame for TrapFrame {
             self.regs = old;
         }
         self.regs[gpr::RDX] = ctx.seed_word;
-        ctx.satp
+        0
     }
 
     /// Nothing yet: Linux signal delivery is not here (the
@@ -552,7 +552,7 @@ fn split_lock_fault(frame: &mut TrapFrame) -> Disposition {
             azos_records::kwarn!("[SPLIT-LOCK] task '{}' (tid {}) split-locked an atomic at rip {:#x} on cpu {}: killed",
                 azos_sched::current_task_name(), tid, frame.rip, cpu);
         }
-        return Disposition::Kill(es::FAULT_ALIGN);
+        return Disposition::Kill(es::FAULT_ALIGNMENT);
     }
     if azos_limits::X86_SPLIT_LOCK_KERNEL_PANIC {
         panic!("[SPLIT-LOCK] the kernel split-locked an atomic at rip {:#x} on cpu {}", frame.rip, cpu);

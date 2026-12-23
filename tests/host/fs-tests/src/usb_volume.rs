@@ -4,8 +4,9 @@
 
 use super::{fat32, image::*, serial, usbvol, vfs, vfs_open_close::fresh_volume};
 use azos_drv_api::block::FlushError;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
+use usbvol::Ejected;
 use vfs::FileSystem as _;
 
 const AT: &[u8] = b"/usb";
@@ -17,6 +18,8 @@ struct Stick {
     writes: AtomicU32,
     /// From this flush on (counted from 1) the stick answers `Unsupported`; 0: never.
     no_flush_from: AtomicU32,
+    /// Every write that covers this sector fails; 0: none.
+    bad_write: AtomicU64,
 }
 
 impl Stick {
@@ -27,6 +30,7 @@ impl Stick {
             flushes: AtomicU32::new(0),
             no_flush_from: AtomicU32::new(0),
             writes: AtomicU32::new(0),
+            bad_write: AtomicU64::new(0),
         }))
     }
     fn image(&self) -> Vec<u8> {
@@ -52,6 +56,10 @@ impl usbvol::Disk for Stick {
             return Err(());
         }
         self.writes.fetch_add(1, Ordering::SeqCst);
+        let bad = self.bad_write.load(Ordering::SeqCst);
+        if bad != 0 && (sector..sector + u64::from(count)).contains(&bad) {
+            return Err(());
+        }
         let mut img = self.img.lock().unwrap();
         let (o, n) = (sector as usize * SECTOR, count as usize * SECTOR);
         img.get_mut(o..o + n).ok_or(())?.copy_from_slice(&buf[..n]);
@@ -212,7 +220,7 @@ fn an_eject_writes_back_marks_clean_and_flushes() {
     assert!(!clean_bit(&s.image()), "a mounted volume is marked dirty");
     write_file(b"/usb/CRASH.LOG", b"panic: test record\n");
     let flushes = s.flushes.load(Ordering::SeqCst);
-    assert_eq!(usbvol::eject(), Some(Ok(())));
+    assert_eq!(usbvol::eject(), Some(Ok(Ejected::Clean)));
     assert!(!usbvol::mounted());
     assert!(clean_bit(&s.image()), "an ejected volume is clean");
     assert!(s.flushes.load(Ordering::SeqCst) > flushes, "an eject flushes the stick");
@@ -238,7 +246,7 @@ fn an_eject_whose_last_flush_is_unsupported_is_not_safe() {
     let probe = Stick::leak(stick_image());
     usbvol::mount(probe, AT).expect("mounts");
     let before = probe.flushes.load(Ordering::SeqCst);
-    assert_eq!(usbvol::eject(), Some(Ok(())));
+    assert_eq!(usbvol::eject(), Some(Ok(Ejected::Clean)));
     let sent = probe.flushes.load(Ordering::SeqCst) - before;
     assert!(sent >= 2, "the unmount flushes, then the eject does once more");
 
@@ -329,4 +337,42 @@ fn a_dirty_stick_is_checked_but_repaired_only_when_the_option_is_on() {
         no_stick();
     }
     fat32::set_removable_repair(azos_limits::USB_VOLUME_REPAIR);
+}
+
+/// Everything is written: the eject says so, and that the next mount has clusters to look for.
+///
+/// **Mutant** `fat-check-leaves-lost`: the lost cluster nobody gave back is behind a clean flag, and no later mount looks for it.
+#[test]
+fn unreclaimed_stick_stays_dirty() {
+    let _g = serial();
+    fresh_volume();
+    no_stick();
+    for repair in [false, true] {
+        fat32::set_removable_repair(repair);
+        let stick = Stick::leak(dirty_stick_with_a_lost_cluster());
+        assert!(usbvol::mount(stick, AT).is_ok());
+        assert!(!fat32::fat32_read_only_on(&usbvol::USB), "a leak is no damage");
+        write_file(b"/usb/KEPT.TXT", b"all of it");
+        assert_eq!(usbvol::eject(), Some(Ok(if repair { Ejected::Clean } else { Ejected::Dirty })), "option {repair}");
+        assert!(stick.image().windows(9).any(|w| w == b"all of it"));
+        assert_eq!(clean_bit(&stick.image()), repair, "option {repair}");
+    }
+    fat32::set_removable_repair(azos_limits::USB_VOLUME_REPAIR);
+}
+
+/// **Mutant** `fat-lost-entry-is-only-space`: the size and chain of a write reached no entry, and the eject says everything is written.
+#[test]
+fn unwritten_entry_fails_the_eject() {
+    let _g = serial();
+    fresh_volume();
+    no_stick();
+    let s = Stick::leak(stick_image());
+    usbvol::mount(s, AT).expect("mounts");
+    write_file(b"/usb/LOG.TXT", b"first");
+    let k = usbvol::USB_FS.key_for(b"LOG.TXT").unwrap();
+    s.bad_write.store(2048 + cluster_sector(&Geom::default(), 2) as u64, Ordering::SeqCst);
+    assert!(usbvol::USB_FS.write_at(&k, 5, &[7; 600]).is_err());
+    s.bad_write.store(0, Ordering::SeqCst);
+    assert_eq!(usbvol::eject(), Some(Err(())));
+    assert!(!clean_bit(&s.image()));
 }

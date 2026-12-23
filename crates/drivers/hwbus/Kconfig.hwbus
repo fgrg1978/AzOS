@@ -8,6 +8,7 @@
 
 choice HWBUS_AUTOBIND
     prompt "Hardware bus: which detected devices get a driver (HWBUS_AUTOBIND)"
+    default HWBUS_AUTOBIND_TOPOLOGY if SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL
     default HWBUS_AUTOBIND_TOPOLOGY if PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE
     default HWBUS_AUTOBIND_TOPOLOGY if PRESET_FIRMWARE || PRESET_WEARABLE
     default HWBUS_AUTOBIND_AUTO
@@ -21,7 +22,8 @@ choice HWBUS_AUTOBIND
 
       Presets: desktop, server, IoT/HMI, gateway and generic bind
       automatically; robot, industrial, automotive, firmware and wearable
-      bind only what the signed topology declares.
+      bind only what the signed topology declares, and so does any image
+      with the separation-static or confidential posture.
 
     config HWBUS_AUTOBIND_AUTO
         bool "Auto: bind every device a driver table matches"

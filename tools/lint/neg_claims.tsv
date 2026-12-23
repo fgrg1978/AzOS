@@ -7,7 +7,8 @@ Documentation/drivers.md	The interface is not served from an io_ring pass	crates
 Documentation/ipc.md	so it is not offered	crates/core/ipc/src/fastcall.rs
 Documentation/memory.md	break is not supported	crates/core/sched/src/scheduler/mod.rs
 Documentation/memory.md	never offered.	crates/core/mm/src/vmm_user.rs crates/core/mm/src/pmm.rs
-Documentation/sdk.md	### Not provided	sdk/std/sys/fs/azos.rs
+Documentation/network.md	The parts not served say so.	crates/core/syscall/src/net_cap.rs
+Documentation/network.md	is not served to ring 3;	crates/core/syscall/src/net_cap.rs
 Documentation/security.md	A refused interface is never offered to a driver	crates/drivers/usb/src/admit.rs
 Documentation/services.md	802.1AS over raw Ethernet is not served	userspace/services/ptpd/src/link.rs
 Documentation/services.md	of the interface is not served	userspace/services/infsrv/src/service.rs
@@ -15,6 +16,7 @@ Documentation/storage.md	a sealed volume is never served as a plain one	kernel/s
 Documentation/time.md	is not served and the Linux	crates/core/linux-abi/src/lib.rs
 Documentation/update.md	references to data are not supported	crates/core/mm/src/livepatch_fmt.rs
 Documentation/virtualization.md	`Vcpu::inject_msi` is unsupported	crates/core/syscall/src/vm.rs
-sdk/README.md	## Not provided	sdk/std/sys/fs/azos.rs
 sdk/README.md	Not served yet: `TcpListener`	crates/core/stdrt/src/net.rs
 sdk/README.md	Not served, and `Unsupported` rather than faked	sdk/std/sys/fs/azos.rs
+Documentation/building.md	Initrd and firmware command-line loading are unsupported.	mk/qemu.mk arch/x86_64/boot/efi_main.rs
+Documentation/network.md	not provided.	crates/net/stack/src/nic_queue.rs

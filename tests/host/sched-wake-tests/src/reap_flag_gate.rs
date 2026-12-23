@@ -206,3 +206,12 @@ fn a_stamp_whose_flag_was_forgotten_is_reaped_when_idle() {
     assert_eq!(sched_word::state_of(w.load(Ordering::Acquire)), TaskState::Ready);
 }
 
+/// Teardown, off the task list, notice: a parent on another CPU may reap in the instant the notice is out.
+#[test]
+fn ended_task_unlisted_before_notice() {
+    let exit = code(body_of(SCHED, "pub fn task_exit_with_code("));
+    let at = |what: &str| exit.find(what).unwrap_or_else(|| panic!("`{what}` not found"));
+    let (teardown, unlisted, notice) = (at("release_address_space_at_exit(idx)"), at("view_note(idx)"), at("note_exit(idx, code)"));
+    assert!(teardown < unlisted, "the row goes only once nothing of the task is left");
+    assert!(unlisted < notice, "a reaped child is still on the task list");
+}

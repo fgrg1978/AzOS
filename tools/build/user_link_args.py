@@ -34,6 +34,8 @@ def link_args(spec):
         args += ["-static", "-pie", "--no-dynamic-linker", "-z", "text"]
     if spec.get("relro-level") == "off":
         args += ["-z", "norelro"]
+    elif spec.get("relro-level") == "full":
+        args += ["-z", "relro", "-z", "now"]
     if spec.get("eh-frame-header") is False:
         args += ["--no-eh-frame-hdr"]
     return args
@@ -41,7 +43,7 @@ def link_args(spec):
 
 # What a compiler driver gets (see the module doc): the layout of a static,
 # not position-independent executable.
-DRIVER_DROP = {"--apply-dynamic-relocs", "--fix-cortex-a53-843419", "-static", "-pie", "--no-dynamic-linker"}
+DRIVER_DROP = {"--apply-dynamic-relocs", "--pack-dyn-relocs=relr", "--fix-cortex-a53-843419", "-static", "-pie", "--no-dynamic-linker"}
 
 
 def driver_args(args):

@@ -10,5 +10,6 @@ pub mod pump;
 pub mod relay;
 pub mod suite;
 
+pub use azos_tls::pq;
 pub use identity::Identity;
 pub use pump::{Event, Pump, Role, Sender, Settings, FRAME_MAX};

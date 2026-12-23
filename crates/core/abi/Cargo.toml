@@ -20,6 +20,11 @@ default = []
 # Canary of the vDSO call-site predicate (`abi-tests` enables it): a trap
 # anywhere in the entries passes, whatever its number.
 vdso-entry-range-canary = []
+# Canaries of the moved vDSO (`abi-tests`; the first also in a kernel build
+# through `azos_sched/vdso-fixed-canary`): every draw takes the fixed slot; a
+# device window is mapped over a slot a vDSO holds.
+vdso-fixed-canary = []
+vdso-slot-claim-canary = []
 rustc-dep-of-std = ["core"]
 # Canaries of `rt_levels::levels_check`, never in a build (host suites
 # `sched-policy-tests` and `topology-tests` enable them): the cross-level
@@ -29,6 +34,10 @@ rt-levels-never-canary = []
 # Canary of the typed handle, never in a build (`abi-tests` enables it): a
 # `Cap<T>` that is `Copy` and closes nothing on drop.
 cap-is-copy-canary = []
+# Canary of the rate model, never in a build (`abi-tests` enables it): a rebase
+# drops the drift accrued under the old rate, as a slew folded into the offset
+# would, and REAL steps back.
+clock-offset-slew-canary = []
 # Canary of the call families (`abi-tests` enables it): the first errno each
 # family names decodes to `Other`.
 other-is-documented-canary = []
@@ -47,9 +56,21 @@ accel-kind-live-canary = []
 # Canaries of the reservations (`abi-tests` enables them): a reserved capability
 # class, mobility class, budget kind or message tail value is served.
 reserved-domain-class-live-canary = []
+ring-restrict-unused-bit-canary = []
 mobility-class-served-canary = []
+# Canary of `permit::check` (`abi-tests` enables it): any permit id is served.
+permit-served-canary = []
 budget-kind-reserved-live-canary = []
 msg-tail-ignored-canary = []
+msg-read-whole-canary = []
+msg-header-reread-canary = []
+msg-handover-known-canary = []
+memobj-retain-known-canary = []
+memobj-secret-known-canary = []
+memobj-class-known-canary = []
+port-bind-share-known-canary = []
+ring-multishot-flag-known-canary = []
+handover-unused-word-canary = []
 ring-tail-ignored-canary = []
 # Canary of the startup roles (`abi-tests`, `libsys-tests` enable it): a role
 # is read from the slot its word indexes, not found by its word.
@@ -81,3 +102,14 @@ version-newer-served-canary = []
 # Canary of `MsgDesc::write_back_len` (`abi-tests`): the kernel writes its whole
 # descriptor back, past the size the caller declared.
 msg-write-back-whole-canary = []
+# Canary of `CapHandle::from_wire`, never in a build (`abi-tests` enables it): a
+# word past the handle's width is cut down onto the handle its low half names.
+cap-open-truncates-canary = []
+# Canary of the spawn shapes: a start offset for a pipe, a directory or past the largest offset is taken.
+role-offset-unchecked-canary = []
+# Canaries of the unused registers and words (`abi-tests`, `trap-tests`,
+# `syscall-tests`, `micro-tests` enable them): one that is set is ignored.
+unused-args-ignored-canary = []
+unused-words-ignored-canary = []
+# Canary of the 32-bit register pairs (`abi-tests`): the high half goes first.
+pair-high-first-canary = []

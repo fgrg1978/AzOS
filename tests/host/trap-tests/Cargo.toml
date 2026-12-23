@@ -27,6 +27,8 @@ azos_mm = { path = "shims/mm", package = "trap_test_mm" }
 azos_sync = { path = "shims/sync", package = "trap_test_sync" }
 
 [features]
+# The entry ignores a register the call does not name (`unnamed_register_refuses_the_call` goes red).
+unused-args-ignored-canary = ["azos_abi/unused-args-ignored-canary"]
 # Canary (host row, sched-wake-tests): an exec admits its image without counting what the objects keep.
 exec-admit-ignores-objects-canary = []
 domain-cap-no-gen-check-canary = []
@@ -38,6 +40,14 @@ death-notice-on-thread-exit-canary = []
 domain-last-member-snapshot-canary = []
 # Gate canary (sched-wake-tests `domain_death`): the exit code is read only while the Domain has a member (`exit_code`), so a binder after the last leave hears nothing.
 domain-exit-code-through-get-canary = []
+# Gate canary (trap-tests `entry_fold`): an exiting task does not fold its entries into its Domain.
+entry-fold-lost-canary = []
+calls-kept-canary = []
+# Gate canaries (trap-tests `work_word_tests`, `syscall_tests`): the return skips the exec hand-off / the freeze point.
+syscall-work-skip-exec-canary = []
+syscall-work-skip-freeze-canary = []
+# Gate canary (trap-tests `entry_fold`): a read does not check that no fold overlapped it.
+entry-fold-no-seq-canary = []
 # Gate canary (sched-wake-tests `domain_narrow`): a Domain created beneath a narrowed one starts without its page limit (`create_child`).
 narrow-cap-not-inherited-canary = []
 fresh-reset-walks-hook-canary = []
@@ -46,6 +56,7 @@ kmem-default-off-canary = []
 domain-wrap-no-sweep-canary = []
 domain-nest-past-walk-canary = []
 domain-orphan-root-canary = []
+domain-claim-unlocked-canary = []
 # Mirrors the kernel's `personality-linux` (Kconfig PERSONALITY_LINUX): on, because the tests drive the
 # return-to-user work the pulled-in trap code runs for the Linux personality.
 default = ["personality-linux", "personality-foreign"]

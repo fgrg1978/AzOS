@@ -137,9 +137,23 @@ stands at the last good one) and is reported. Nothing but the chain is trusted
 state, so a forged file adds nothing.
 
 **Writing.** A record is written whole, `good bytes of the kept mirror || record`,
-to the mirror that was NOT kept; the kept one is never opened for writing. A power
-cut at any byte leaves the kept mirror whole, so the device boots on the chain it
-had, or on the one it gets. A partial tail of a mirror is dropped and nothing is
+to the mirror that was NOT kept. The kept one is written only after that, with the
+same bytes, once the first is durable and reads back whole. A power cut at any byte
+leaves one mirror whole, so the device boots on the chain it had, or on the one it
+gets; the boot writes a mirror left behind again from the other (`trust::mirror_behind`).
+With both level, losing either one to a bad sector loses no record: an enforced build
+would otherwise find the chain below its floor and trust no key, the recovery slot's
+included.
+
+**One mirror that cannot be written.** A compromised key must be revocable on a failing
+volume, so a revoke or a raise is then appended to the healthy mirror, in place: the
+records before it are not rewritten, and a cut leaves a partial tail that a replay drops.
+An add or a rotation is refused (`Storage`): trust that is not durable twice can wait for a
+sound volume. The state is an alarm: `[KEYS] DEGRADED` on the console, a line in `ota keys`, and
+0x200 in the `op` of the `key-rotation` decision record, which a boot that finds one mirror lost also
+writes with `op` 0.
+
+A partial tail of a mirror is dropped and nothing is
 appended to it: the next record goes where the good bytes end. (An earlier version truncated and rewrote
 a single file; a cut in that window after a rotation left no key that verifies.)
 Before a record is written, the set in force must equal what the mirrors replay to

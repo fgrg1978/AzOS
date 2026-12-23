@@ -10,3 +10,6 @@ azos_ahrs    = { workspace = true }
 azos_gps     = { workspace = true }
 azos_imu     = { workspace = true }
 azos_records = { workspace = true }
+
+[lints]
+workspace = true

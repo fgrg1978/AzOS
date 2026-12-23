@@ -1,0 +1,45 @@
+[package]
+name = "sync_test_ipc"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+description = "The kernel's fast call (crates/core/ipc/src/fastcall.rs) over its queues (ep_queue.rs) as a library, used only by tests/host/sync-tests. NOT part of the kernel."
+
+# The queues' own suite is ipc-fast-tests.
+[lib]
+test = false
+doctest = false
+
+# The suite's crate is `azos_sync` here: a call's edge is one of the kernel's own wait graph.
+[dependencies]
+azos_common = { path = "../../../../../crates/core/common" }
+azos_abi = { path = "../../../../../crates/core/abi" }
+azos_limits = { package = "azos_limits_core", path = "../../../../../crates/core/limits/core" }
+azos_sched = { path = "../sched", package = "sync_test_sched" }
+azos_sync = { path = "../..", package = "azos_sync_tests" }
+
+[features]
+# The caller's wait edge is dropped after its answer is published (tests/next_call_edge.rs).
+ipc-late-retire-canary = []
+# An exec leaves the calls the old image had accepted without an answer (tests/fastcall_exec.rs).
+exec-accepted-kept-canary = []
+# Named by ep_queue.rs, never on here.
+port-calls-canary = []
+ipc-delegate-dead-canary = []
+call-link-drop-canary = []
+ipc-ceiling-stale-canary = []
+ipc-flag-drop-canary = []
+call-abandon-answered-canary = []
+call-abandon-keeps-served-canary = []
+ipc-hold-count-canary = []
+ipc-held-store-canary = []
+ipc-hold-recount-canary = []
+ipc-hold-owed-canary = []
+ipc-hold-gen-canary = []
+ipc-refused-reply-keeps-canary = []
+ipc-withdraw-drops-ceiling-canary = []
+ipc-retain-after-exit-canary = []
+ipc-retain-single-canary = []
+port-lend-unbounded-canary = []
+port-lend-forever-canary = []

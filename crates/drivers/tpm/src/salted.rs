@@ -4,7 +4,8 @@
 
 use crate::policy::{self, Digest};
 use crate::tis::{Duration, RESP_MAX};
-use crate::tpm::{floor_level, nv_definition, Adopted, Auth, CHAIN_ATTRS, COUNTER_ATTRS, FLOOR_ATTRS, NvPublic, Tpm, AUTH_MAX, CHAIN_BYTES, COUNTER_BYTES, FLOOR_BYTES, FLOOR_MAX, NV_WRITTEN};
+use crate::root::Binding;
+use crate::tpm::{floor_level, nv_definition, Adopted, Auth, Bound, NvPublic, Tpm, AUTH_MAX, CHAIN_BYTES, COUNTER_BYTES, FLOOR_BYTES, FLOOR_MAX, NV_WRITTEN};
 use crate::wire::{self, Cmd, Reader};
 use crate::{Error, Transport};
 use azos_crypto::{aes::Aes128, ct::{ct_eq, secure_zero}, hkdf::hmac_sha256, sha256::sha256};
@@ -242,7 +243,10 @@ impl<T: Transport> Sealed<'_, T> {
     fn command(&mut self, cc: u32, shape: Shape, handles: &[u32], name: &[u8], auth: Auth, input: &[u8], suffix: &[u8],
         output: &mut [u8]) -> Result<usize, Error>
     {
-        if !self.is_salted() {
+        let extra = !matches!(auth, Auth::Session(_));
+        // Nothing to encrypt: a second session that only authenticates needs the audit attribute (swtpm takes it, hardware TPMs are not assumed to),
+        // so the caller proves the state by reading it back under the session.
+        if !self.is_salted() || extra && matches!(shape, Shape::Plain | Shape::Report) {
             return self.plain(cc, shape, handles, auth, [input, suffix], output);
         }
         let mut key = Zeroizing::new([0; 32 + AUTH_MAX]);
@@ -258,9 +262,7 @@ impl<T: Transport> Sealed<'_, T> {
         if !(self.rng)(&mut caller) {
             return Err(Error::NoEntropy);
         }
-        let extra = !matches!(auth, Auth::Session(_));
         let attrs = wire::SA_CONTINUE | match shape {
-            Shape::Plain | Shape::Report if extra => return Err(Error::BadArgument),
             Shape::Plain | Shape::Report => 0,
             Shape::Seal => wire::SA_DECRYPT,
             Shape::Unseal | Shape::Describe => wire::SA_ENCRYPT,
@@ -474,93 +476,114 @@ impl<T: Transport> Sealed<'_, T> {
     }
 
     /// `out` holds the index's value, or zeros while the TPM proved it was never written.
-    fn load(&mut self, index: u32, auth: &[u8], out: &mut [u8]) -> Result<NvPublic, Error> {
+    fn load(&mut self, index: u32, out: &mut [u8]) -> Result<NvPublic, Error> {
         let public = self.state(index)?;
         if public.attrs & NV_WRITTEN != 0 {
-            self.nv_read(&public, Auth::Session(auth), 0, out)?;
+            self.nv_read(&public, Auth::Session(&[]), 0, out)?;
         } else {
             out.fill(0);
         }
         Ok(public)
     }
 
-    /// As `load`, for an index that must be the driver's definition `attrs`/`size` (no policy): the definition the
-    /// TPM proved is the one classified and the one read, so the hierarchy reported is that of the index whose value
-    /// comes back.
-    fn load_adopted(&mut self, index: u32, auth: &[u8], attrs: u32, size: u16, out: &mut [u8]) -> Result<Adopted, Error> {
+    /// As `load`, for an index that must be `kind` under `binding`: the definition the TPM proved is the one classified
+    /// and the one read, so the hierarchy reported is that of the index whose value comes back.
+    fn load_adopted(&mut self, index: u32, binding: &Binding, kind: Bound, out: &mut [u8]) -> Result<Adopted, Error> {
         let public = self.state(index)?;
-        let kind = nv_definition(&public, attrs, size, &[])?;
+        let adopted = nv_definition(&public, kind.attrs(), kind.size(), &binding.nv_policy(kind)?)?;
         if public.attrs & NV_WRITTEN != 0 {
-            self.nv_read(&public, Auth::Session(auth), 0, out)?;
+            self.nv_read(&public, Auth::Session(&[]), 0, out)?;
         } else {
             out.fill(0);
         }
-        Ok(kind)
+        Ok(adopted)
     }
 
-    pub fn floor_read_adopted(&mut self, index: u32, auth: &[u8]) -> Result<(u32, Adopted), Error> {
+    /// `op` with a policy session that allows `cc` once the PCRs of `mask` hold the values the index's policy was made at.
+    fn bound<R>(&mut self, mask: u32, cc: u32, op: impl FnOnce(&mut Self, Auth) -> Result<R, Error>) -> Result<R, Error> {
+        let session = self.tpm.policy_session()?;
+        let result = self.tpm.policy_command_code(session, cc)
+            .and_then(|()| self.tpm.policy_pcr(session, mask))
+            .and_then(|()| op(self, Auth::Policy(session)));
+        if result.is_err() {
+            let _ = self.tpm.flush(session);
+        }
+        result
+    }
+
+    pub fn floor_read_adopted(&mut self, index: u32, binding: &Binding) -> Result<(u32, Adopted), Error> {
         let mut b = [0; FLOOR_BYTES as usize];
-        let kind = self.load_adopted(index, auth, FLOOR_ATTRS, FLOOR_BYTES, &mut b)?;
+        let kind = self.load_adopted(index, binding, Bound::Floor, &mut b)?;
         Ok((floor_level(b), kind))
     }
 
-    pub fn counter_read_adopted(&mut self, index: u32, auth: &[u8]) -> Result<(u64, Adopted), Error> {
+    pub fn counter_read_adopted(&mut self, index: u32, binding: &Binding) -> Result<(u64, Adopted), Error> {
         let mut b = [0; COUNTER_BYTES as usize];
-        let kind = self.load_adopted(index, auth, COUNTER_ATTRS, COUNTER_BYTES, &mut b)?;
+        let kind = self.load_adopted(index, binding, Bound::Counter, &mut b)?;
         Ok((u64::from_be_bytes(b), kind))
     }
 
-    pub fn chain_read_adopted(&mut self, index: u32, auth: &[u8]) -> Result<(Digest, Adopted), Error> {
+    pub fn chain_read_adopted(&mut self, index: u32, binding: &Binding) -> Result<(Digest, Adopted), Error> {
         let mut b = [0; CHAIN_BYTES as usize];
-        let kind = self.load_adopted(index, auth, CHAIN_ATTRS, CHAIN_BYTES, &mut b)?;
+        let kind = self.load_adopted(index, binding, Bound::Chain, &mut b)?;
         Ok((b, kind))
     }
 
-    pub fn floor_read(&mut self, index: u32, auth: &[u8]) -> Result<u32, Error> {
+    /// The bound indexes are `AUTHREAD` with an empty auth value: the session's HMAC proves the read.
+    pub fn floor_read(&mut self, index: u32) -> Result<u32, Error> {
         let mut b = [0; FLOOR_BYTES as usize];
-        self.load(index, auth, &mut b)?;
+        self.load(index, &mut b)?;
         Ok(floor_level(b))
     }
 
-    /// As [`Tpm::floor_raise`].
-    pub fn floor_raise(&mut self, index: u32, auth: &[u8], to: u32) -> Result<u32, Error> {
+    /// Raise the floor of a [`Bound::Floor`] index to `to` if higher, and read it back: `NV_SetBits` runs under a policy
+    /// session, so its answer is not authenticated: a level other than `to` afterwards (dropped, or saturated higher) is `Integrity`.
+    pub fn floor_raise(&mut self, index: u32, mask: u32, to: u32) -> Result<u32, Error> {
         if to > FLOOR_MAX {
             return Err(Error::BadArgument);
         }
         let mut b = [0; FLOOR_BYTES as usize];
-        let public = self.load(index, auth, &mut b)?;
+        let public = self.load(index, &mut b)?;
         let cur = floor_level(b);
         if to <= cur {
             return Ok(cur);
         }
-        self.nv_set_bits(&public, Auth::Session(auth), policy::floor_bits(to))?;
+        self.bound(mask, wire::CC_NV_SET_BITS, |s, auth| s.nv_set_bits(&public, auth, policy::floor_bits(to)))?;
+        if self.floor_read(index)? != to {
+            return Err(Error::Integrity);
+        }
         Ok(to)
     }
 
-    pub fn counter_read(&mut self, index: u32, auth: &[u8]) -> Result<u64, Error> {
+    pub fn counter_read(&mut self, index: u32) -> Result<u64, Error> {
         let mut b = [0; COUNTER_BYTES as usize];
-        self.load(index, auth, &mut b)?;
+        self.load(index, &mut b)?;
         Ok(u64::from_be_bytes(b))
     }
 
-    pub fn counter_increment(&mut self, index: u32, auth: &[u8]) -> Result<u64, Error> {
+    /// The counter after the increment, as the TPM proved it: a value not above the one read before is `Integrity`.
+    pub fn counter_increment(&mut self, index: u32, mask: u32) -> Result<u64, Error> {
+        let before = self.counter_read(index)?;
         let mut public = self.state(index)?;
-        self.nv_increment(&public, Auth::Session(auth))?;
+        self.bound(mask, wire::CC_NV_INCREMENT, |s, auth| s.nv_increment(&public, auth))?;
         public.attrs |= NV_WRITTEN;
         let mut b = [0; COUNTER_BYTES as usize];
-        self.nv_read(&public, Auth::Session(auth), 0, &mut b)?;
-        Ok(u64::from_be_bytes(b))
+        self.nv_read(&public, Auth::Session(&[]), 0, &mut b)?;
+        match u64::from_be_bytes(b) {
+            after if after > before => Ok(after),
+            _ => Err(Error::Integrity),
+        }
     }
 
-    pub fn chain_read(&mut self, index: u32, auth: &[u8]) -> Result<Digest, Error> {
+    pub fn chain_read(&mut self, index: u32) -> Result<Digest, Error> {
         let mut b = [0; CHAIN_BYTES as usize];
-        self.load(index, auth, &mut b)?;
+        self.load(index, &mut b)?;
         Ok(b)
     }
 
-    pub fn chain_extend(&mut self, index: u32, auth: &[u8], data: &[u8]) -> Result<(), Error> {
+    pub fn chain_extend(&mut self, index: u32, mask: u32, data: &[u8]) -> Result<(), Error> {
         let public = self.state(index)?;
-        self.nv_extend(&public, Auth::Session(auth), data)
+        self.bound(mask, wire::CC_NV_EXTEND, |s, auth| s.nv_extend(&public, auth, data))
     }
 
     /// The TPM uses the new owner auth for the response. A first installation uses the empty

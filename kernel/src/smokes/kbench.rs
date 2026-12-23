@@ -8,12 +8,12 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use azos_abi::syscall_nr::{SYS_IPC_ACCEPT, SYS_IPC_CALL, SYS_IPC_REPLY_ACCEPT};
+use azos_abi::syscall_nr::{SYS_IPC_ACCEPT, SYS_IPC_REPLY_ACCEPT};
 use azos_caps::cap::CapPerms;
 use azos_syscall::fastpath;
 use azos_time::{freq, now};
 
-use super::ipc_fastpath::call;
+use super::ipc_fastpath::{call, call_word};
 
 const PRIO: u32 = 12;
 /// Tasks of the widest scenario.
@@ -296,7 +296,7 @@ fn ipc_server(me: usize) {
 fn ipc_client(me: usize) {
     let name = ep_name(SC.load(Ordering::Acquire) as u8, T_EP[me].load(Ordering::Acquire));
     let tid = azos_sched::current_task_tid();
-    let Some(cap) = azos_ipc::endpoint::endpoint_named_cap(tid, CapPerms::WRITE, &name).map(|c| c.raw().0 as u64)
+    let Some(cap) = azos_ipc::endpoint::endpoint_named_cap(tid, CapPerms::WRITE, &name).map(|c| azos_syscall::caps::seal_handle(azos_sched::current_task_tid(), c.raw()))
     else {
         T_BAD[me].store(1, Ordering::Release);
         READY.fetch_add(1, Ordering::AcqRel);
@@ -314,7 +314,7 @@ fn ipc_client(me: usize) {
     for n in 0..WARMUP + SAMPLES {
         let w = 0x1000 + n as u64;
         let t0 = now();
-        let (rc, _) = call(SYS_IPC_CALL, [cap, 0, w, 0, 0, 0]);
+        let rc = call_word(cap, w);
         let dt = now().saturating_sub(t0).max(1);
         if rc != (w + 1) as i64 {
             T_BAD[me].fetch_add(1, Ordering::AcqRel);

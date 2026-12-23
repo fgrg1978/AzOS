@@ -160,7 +160,15 @@ impl Kernel for KernelSide {
     }
 
     fn raise_floor(&mut self, name: &[u8], epoch: u32) -> bool {
-        azos_syscall::module_ops::raise_az_floor(name, epoch)
+        let kept = azos_syscall::module_ops::raise_az_floor(name, epoch);
+        if !kept {
+            azos_syscall::module_ops::note_floor_unkept(0, name, epoch);
+        }
+        kept
+    }
+
+    fn strict_floor(&self) -> bool {
+        azos_syscall::module_ops::FLOOR_STRICT
     }
 
     fn slot(&mut self, slot: usize) -> Option<(u64, u64)> {
@@ -268,32 +276,14 @@ pub(crate) fn host(i2c: (u8, u8)) -> KernelHost {
     )
 }
 
-/// All of the file at `path`, up to `max` bytes; `None` when absent or larger.
+/// All of the file at `path`, up to `max` bytes; `None` when absent, unreadable or larger.
 pub(crate) fn read_file(path: &[u8], max: usize) -> Option<alloc::vec::Vec<u8>> {
-    let mut fds = azos_fs::ScratchFds::new();
-    let fd = azos_fs::vfs_open(&mut fds, path, azos_fs::O_RDONLY);
-    if fd < 0 {
-        return None;
-    }
     let mut buf = alloc::vec::Vec::new();
-    if buf.try_reserve_exact(max + 1).is_err() {
-        azos_fs::vfs_close(&mut fds, fd);
-        return None;
-    }
-    buf.resize(max + 1, 0);
-    let mut n = 0;
-    while n < buf.len() {
-        let r = azos_fs::vfs_read(&mut fds, fd, buf[n..].as_mut_ptr(), buf.len() - n);
-        if r <= 0 {
-            break;
-        }
-        n += r as usize;
-    }
-    azos_fs::vfs_close(&mut fds, fd);
-    (n <= max).then(|| {
-        buf.truncate(n);
-        buf
-    })
+    buf.try_reserve_exact(max).ok()?;
+    buf.resize(max, 0);
+    let azos_fs::WholeFile::Read(n) = azos_fs::vfs_read_whole(path, &mut buf, usize::MAX, &mut |_| {}) else { return None };
+    buf.truncate(n);
+    Some(buf)
 }
 
 /// What a host is asked to do between two calls into its module.

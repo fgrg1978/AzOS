@@ -44,7 +44,6 @@ import azos_tools  # noqa: E402  (the one companion-repo resolver)
 # ── trees: the .config symbol that makes a tree needed, and where the build reads it ──
 # u-boot has no symbol: only the netboot gate row (tools/gate/netboot/uboot_build.sh) builds it.
 TREES = {
-    "busybox": ("BUSYBOX", "mk/userspace.mk"),
     "limine": ("X86_BOOT_LIMINE", "mk/qemu.mk"),
     "linux": ("FOREIGN_DRIVERS_LX", "mk/userspace.mk"),
     "lvgl": (None, "tools/build/third_party_fetch.sh"),
@@ -52,14 +51,12 @@ TREES = {
     "u-boot": (None, "tools/gate/netboot/uboot_build.sh"),
 }
 TAG_RE = {  # which upstream tags count as a stable release of each tree
-    "busybox": r"^\d+_\d+_\d+$",
     "limine": r"^v\d+\.\d+\.\d+-binary$",
     "linux": r"^v\d+\.\d+(\.\d+)?$",
     "lvgl": r"^v\d+\.\d+\.\d+$",
     "u-boot": r"^v\d{4}\.\d{2}$",
 }
 REBUILD = {
-    "busybox": "make busybox; the BUSYBOX.ELF digest rows (seccomp table) and the sh/busybox QEMU rows on the three ISAs",
     "limine": "the x86_pc and netboot x86 rows (make x86-pc-esp, tools/gate/netboot/row.sh)",
     "linux": "an Lbump: make lx-kbuild lx-kbuild-repro, LX_LINUX_RELEASE (module vermagic), the sparse set in third_party_fetch.sh, every validated lx module row",
     "lvgl": "nothing builds it yet: the licence lint and the pin rows (the graphics front owns its build)",
@@ -83,7 +80,7 @@ INVENTORY = [
          pinned="@rust-toolchain.toml", source="https://static.rust-lang.org (rustup)", sum="-",
          provides=["cargo", "rustc", "llvm-objcopy", "llvm-objdump", "llvm-nm", "llvm-readelf", "llvm-readobj", "llvm-strip", "llvm-size", "llvm-cov", "llvm-profdata", "llvm-tools", "llvm-ar", "rust-lld", "ld.lld"]),
     dict(id="zig", cat="build", kind="pkg", pkg=pkg("zig"), provides=["zig"],
-         used="make busybox, make relibc (C compiler and linker: tools/build/busybox_cc.sh, relibc_cc.sh)",
+         used="make lxthreads, make relibc (C compiler and linker: tools/build/zig_cc.sh, relibc_cc.sh)",
          pinned="0.17.0 (tools/build/zig_repro.sh refuses any other)", source="https://ziglang.org (Homebrew zig)", sum="-"),
     dict(id="qemu", cat="build", kind="pkg", pkg=pkg("qemu", "qemu-system-misc qemu-system-arm qemu-system-x86 qemu-utils", "qemu-system-riscv qemu-system-aarch64 qemu-system-x86 qemu-img"),
          provides=["qemu-system-riscv64", "qemu-system-riscv32", "qemu-system-aarch64", "qemu-system-x86_64", "qemu-img"],
@@ -100,17 +97,19 @@ INVENTORY = [
     dict(id="llvm", cat="build", kind="pkg", pkg=pkg("llvm", "clang lld", "clang lld"), provides=["clang"],
          used="LX_CC (mk/userspace.mk): the Linux-targeting clang of the lx module fixtures and the static Linux test program",
          pinned="the formula's current release", source="https://llvm.org (Homebrew llvm)", sum="-"),
-    dict(id="python-build", cat="build", kind="pip", venv="build", packages=["kconfiglib", "cryptography"],
+    dict(id="python-build", cat="build", kind="pip", venv="build", packages=["cryptography"], lock="tools/build/requirements-build.txt",
          provides=["python3", "python3.14", "python3.13", "python3.12", "python3.11"],
-         used="make config and every olddefconfig (kconfiglib), the signing and image tools (cryptography); mk/kernel.mk picks the interpreter",
-         pinned="latest compatible (unpinned)", source="https://pypi.org", sum="-"),
+         used="the build tools (tomllib; kconfiglib is in third_party/), the signing and image tools (cryptography); mk/kernel.mk picks the interpreter",
+         pinned="the exact versions of tools/build/requirements-build.txt", source="https://pypi.org", sum="sha256 per wheel in tools/build/requirements-build.txt"),
     dict(id="cbindgen", cat="build", kind="cargo", crate="cbindgen", version="0.29.2", root="~/azos-tools/cbindgen", provides=["cbindgen"],
          used="make relibc (tools/build/relibc_build.sh headers)", pinned="0.29.2 (--locked)", source="https://crates.io/crates/cbindgen", sum="crates.io lockfile (--locked)"),
     dict(id="dtc+uboot-tools", cat="gate", kind="pkg", pkg=pkg("dtc u-boot-tools", "device-tree-compiler u-boot-tools", "dtc uboot-tools"),
-         provides=["dtc", "mkimage"], used="the netboot rows (tools/gate/netboot), nvme_dma_mask_row.sh, the U-Boot boot script (mk/host.mk)",
+         provides=["dtc", "fdtput", "mkimage"], used="the netboot and entropy firmware rows, nvme_dma_mask_row.sh, the U-Boot boot script (mk/host.mk)",
          pinned="the formulas' current releases", source="https://git.kernel.org (dtc), https://source.denx.de (U-Boot tools)", sum="-"),
-    dict(id="riscv-gcc", cat="gate", kind="pkg", pkg=pkg("riscv-gnu-toolchain", "gcc-riscv64-unknown-elf", "gcc-riscv64-linux-gnu", tap="riscv-software-src/riscv"),
-         provides=["riscv64-unknown-elf-gcc"], used="the S-mode U-Boot of the riscv64 netboot row (tools/gate/netboot/uboot_build.sh); no other row needs a GCC",
+    dict(id="riscv-gcc", cat="build", kind="pkg", pkg=pkg("riscv-gnu-toolchain", "gcc-riscv64-unknown-elf", "gcc-riscv64-linux-gnu", tap="riscv-software-src/riscv"),
+         provides=["riscv64-unknown-elf-gcc", "riscv64-unknown-elf-as", "riscv64-unknown-elf-objcopy"],
+         used="riscv64-unknown-elf-as: the hand-assembled riscv64 test ELFs (mk/userspace.mk RISCV_AS) in $AZOS_OUT/build/image_hashes.rs, which every kernel build and host suite reads, on every host; "
+              "-objcopy: the VF2 and U-Boot kernel binaries (mk/kernel.mk, mk/host.mk); -gcc: the S-mode U-Boot of the riscv64 netboot row (tools/gate/netboot/uboot_build.sh)",
          pinned="the tap's current release", source="https://github.com/riscv-software-src/homebrew-riscv", sum="-"),
     dict(id="podman", cat="gate", kind="pkg", pkg=pkg("podman"), provides=["podman"],
          used="make lx-kbuild (Linux's Kbuild in a pinned container); without it the target prints SKIP",
@@ -168,7 +167,7 @@ VERB_RE = re.compile(r"(?:\bcurl\s|\bwget\s|\bgit\s+clone\b|\bgit\s+fetch\b|\bgi
                      r"|\bcargo\s+install\s+(?:--[a-z-]+(?:\s+=?[0-9.]+)?\s+)*([A-Za-z0-9_-]+)|\bbrew\s+install\s+([A-Za-z0-9@._-]+)"
                      r"|\brustup\s+(?:component|target|toolchain)\s+(?:add\s+|install\s+)?([A-Za-z0-9_.-]+)|https?://[A-Za-z0-9./_:~?=&%-]+)")
 CMD_RE = re.compile(r"\b(qemu-system-[a-z0-9_]+|qemu-img|mkfs\.[a-z0-9]+|m(?:copy|format|mmd|dir|del|type)|llvm-(?:objcopy|objdump|nm|readelf|readobj|strip|size|cov|profdata|ar|tools|config|mc|lipo)|cargo-(?:deny|fuzz|nextest)"
-                    r"|riscv64-[a-z-]*gcc|zig|cbindgen|dtc|mkimage|podman|docker(?![.\w/-])|gdb|lldb|picocom|minicom|dfu-util|openocd|esptool\.py)\b")
+                    r"|riscv64-[a-z-]*-(?:gcc|as|objcopy)|zig|cbindgen|dtc|fdtput|mkimage|podman|docker(?![.\w/-])|gdb|lldb|picocom|minicom|dfu-util|openocd|esptool\.py)\b")
 
 
 VSBENCH_SUBDIR = ("build", "vsbench-linux")  # where run.sh vsbench writes, under $AZOS_OUT
@@ -373,13 +372,26 @@ def venv_dir(it):
     return os.path.join(out_dir(), "venv", it["venv"])
 
 
+def locked_version(root, it, package):
+    """The version the lock file of an inventory item pins for `package`."""
+    return re.search(rf"^{re.escape(package)}==(\S+)", open(os.path.join(root, it["lock"])).read(), re.M).group(1)
+
+
+def python_runs_the_tools(exe):
+    here = os.path.dirname(os.path.abspath(__file__))
+    want = locked_version(ROOT, next(i for i in INVENTORY if i["id"] == "python-build"), "cryptography")
+    return all(subprocess.run(cmd, capture_output=True).returncode == 0
+               for cmd in ([exe, os.path.join(here, "python_ok.py")],
+                           [exe, "-c", "import cryptography, sys; sys.exit(cryptography.__version__ != sys.argv[1])", want]))
+
+
 def build_python_ok():
     for p in ("python3.14", "python3.13", "python3.12", "python3.11", "python3"):
         exe = which(p)
-        if exe and subprocess.run([exe, "-c", "import kconfiglib, tomllib, cryptography"], capture_output=True).returncode == 0:
+        if exe and python_runs_the_tools(exe):
             return exe
     v = os.path.join(out_dir(), "venv", BUILD_VENV, "bin", "python")
-    if os.path.exists(v) and subprocess.run([v, "-c", "import kconfiglib, tomllib, cryptography"], capture_output=True).returncode == 0:
+    if os.path.exists(v) and python_runs_the_tools(v):
         return v
     return None
 
@@ -677,6 +689,10 @@ def install(root, it, dry):
     return "FAILED" if rc else ("would install" if dry else "installed")
 
 
+# A source archive runs its setup.py as the user who builds.
+WHEELS_ONLY = "--only-binary=:all:"
+
+
 def install_pip(root, it, dry):
     v = venv_dir(it)
     if "requirements" in it:
@@ -686,8 +702,10 @@ def install_pip(root, it, dry):
             print(f"  {gone[0]} is absent (the sibling AzOSRobotBrain checkout and its lock files): skipped")
             return 1
         pkgs = ["--require-hashes"] + [a for p in locks for a in ("-r", p)]
+    elif "lock" in it:
+        pkgs = [WHEELS_ONLY, "--require-hashes", "-r", os.path.join(root, it["lock"])]
     else:
-        pkgs = it["packages"]
+        pkgs = [WHEELS_ONLY, *it["packages"]]
     py = next((which(p) for p in ("python3.14", "python3.13", "python3.12", "python3.11") if which(p)), None) or which("python3")
     if run([py, "-m", "venv", v], dry or os.path.exists(os.path.join(v, "bin", "python"))):
         return 1
@@ -770,7 +788,7 @@ def scan_files(root):
 def inventory_words():
     names = {it["id"] for it in INVENTORY}
     cmds = {c for it in INVENTORY for c in it["provides"]}
-    pips = {p for it in INVENTORY if it["kind"] == "pip" for p in it.get("packages", [])} | {"kconfiglib", "cryptography", "pyserial"}
+    pips = {p for it in INVENTORY if it["kind"] == "pip" and "lock" not in it for p in it.get("packages", [])}
     crates = {it["crate"] for it in INVENTORY if it["kind"] == "cargo"}
     brews = {n for it in INVENTORY if it["kind"] == "pkg" for n in it["pkg"]["brew"].split()}
     comps = {c for it in INVENTORY if it["kind"] == "rustup" for c in it.get("components", [])} | {"rust-src", "llvm-tools", "llvm-tools-preview", "rust-lld"}
@@ -801,7 +819,11 @@ def scan_findings(root, files=None):
                     findings.append(f"{rel}:{n}: URL not in the inventory: {hit}")
                     continue
                 pip, crate, brew, comp = m.group(1), m.group(2), m.group(3), m.group(4)
-                if pip and pip not in pips:
+                if pip and pip.startswith("-"):
+                    # a locked package is installed through its lock, with hashes, never by name
+                    if not any(f"pip install --require-hashes -r {it['lock']}" in ln for it in INVENTORY if "lock" in it):
+                        findings.append(f"{rel}:{n}: pip install without a lock of the inventory and --require-hashes")
+                elif pip and pip not in pips:
                     findings.append(f"{rel}:{n}: pip package {pip} not in the inventory")
                 elif crate and crate not in crates:
                     findings.append(f"{rel}:{n}: cargo crate {crate} not in the inventory")
@@ -830,16 +852,16 @@ def self_test():
         if sym:
             kc = "".join(open(os.path.join(dp, f)).read() for dp, _, fs in os.walk(os.path.join(root, "config")) for f in fs if f.startswith("Kconfig"))
             assert re.search(rf"^\s*config {sym}\b", kc, re.M), f"no Kconfig symbol {sym}"
-    cases = {"": [], "CONFIG_BUSYBOX=y\n": ["busybox"], "# CONFIG_BUSYBOX is not set\nCONFIG_RELIBC=y\n": ["relibc"],
+    cases = {"": [], "CONFIG_RELIBC=y\n": ["relibc"], "# CONFIG_RELIBC is not set\nCONFIG_FOREIGN_DRIVERS_LX=y\n": ["linux"],
              "CONFIG_X86_BOOT_LIMINE=y\nCONFIG_FOREIGN_DRIVERS_LX=y\n": ["limine", "linux"],
-             "CONFIG_BUSYBOX=m\nCONFIG_RELIBC=n\n": []}
+             "CONFIG_X86_BOOT_LIMINE=m\nCONFIG_RELIBC=n\n": []}
     for text, want in cases.items():
         assert trees_for_config(text) == want, (text, trees_for_config(text), want)
     # canary: a table that maps a tree to the wrong symbol is caught by the cases
-    saved = TREES["busybox"]
-    TREES["busybox"] = ("RELIBC", saved[1])
-    assert trees_for_config("CONFIG_BUSYBOX=y\n") != ["busybox"], "canary: the mapping test does not discriminate"
-    TREES["busybox"] = saved
+    saved = TREES["limine"]
+    TREES["limine"] = ("RELIBC", saved[1])
+    assert trees_for_config("CONFIG_X86_BOOT_LIMINE=y\n") != ["limine"], "canary: the mapping test does not discriminate"
+    TREES["limine"] = saved
     # 2. rewriting a pin on a temp copy, no network
     with tempfile.TemporaryDirectory() as d:
         os.makedirs(os.path.join(d, "third_party"))
@@ -852,25 +874,25 @@ def self_test():
         assert tpv.check_manifest(d, manifest(d)) == [], tpv.check_manifest(d, manifest(d))
         before = open(os.path.join(d, "third_party/MANIFEST.json")).read()
         new = "ab" * 20
-        rewrite_pin(d, "busybox", "1_37_0", new, "2030-01-02")
+        rewrite_pin(d, "linux", "v7.3.1", new, "2030-01-02")
         errs = tpv.check_manifest(d, manifest(d))
         assert errs == [], errs
-        t = tree_entry(d, "busybox")
-        assert (t["tag"], t["version"], t["commit"], t["pinned"]) == ("1_37_0", "1.37.0", new, "2030-01-02"), t
-        assert tpv.gitlinks(d)["third_party/busybox"] == new
-        assert tpv.submodules(d)["third_party/busybox"]["tag"] == "1_37_0"
+        t = tree_entry(d, "linux")
+        assert (t["tag"], t["version"], t["commit"], t["pinned"]) == ("v7.3.1", "7.3.1", new, "2030-01-02"), t
+        assert tpv.gitlinks(d)["third_party/linux"] == new
+        assert tpv.submodules(d)["third_party/linux"]["tag"] == "v7.3.1"
         assert open(os.path.join(d, "third_party/MANIFEST.json")).read().count("\n") == before.count("\n")
         rewrite_pin(d, "relibc", None, new, "2030-01-02")  # a commit pin: no tag, version null
         assert tpv.check_manifest(d, manifest(d)) == []
         assert tree_entry(d, "relibc")["version"] is None and "tag" not in tpv.submodules(d)["third_party/relibc"]
         # canary: a rewrite that leaves the gitlink behind is flagged by the same check
-        subprocess.run(["git", "-C", d, "update-index", "--add", "--cacheinfo", f"160000,{'cd' * 20},third_party/busybox"], check=True)
+        subprocess.run(["git", "-C", d, "update-index", "--add", "--cacheinfo", f"160000,{'cd' * 20},third_party/linux"], check=True)
         assert tpv.check_manifest(d, manifest(d)), "canary: the rewrite check does not discriminate"
         # canary: a rewrite that leaves the .gitmodules tag behind
         rewrite_pin(d, "limine", "v10.9.0-binary", new, "2030-01-02")
         subprocess.run(["git", "config", "-f", os.path.join(d, ".gitmodules"), "submodule.third_party/limine.tag", "v1.0.0-binary"], check=True)
         assert tpv.check_manifest(d, manifest(d)), "canary: a stale .gitmodules tag is not caught"
-    assert version_of("1_36_1") == "1.36.1" and version_of("v10.8.5-binary") == "10.8.5" and version_of("v2025.07") == "2025.07"
+    assert version_of("1_36_1") == "1.36.1" and version_of("v10.8.5-binary") == "10.8.5" and version_of("v2026.10") == "2026.10"
     # 3a. every explicit toolchain in mk/ and tools/ is the dated channel
     undated = [f"{os.path.relpath(p, root)}:{n}" for p in scan_files(root) if os.path.relpath(p, root) != "tools/build/fetch.py"
                for n, ln in enumerate(open(p, errors="replace").read().splitlines(), 1)
@@ -880,7 +902,8 @@ def self_test():
     found = scan_findings(root)
     assert not found, "not in the inventory:\n  " + "\n  ".join(found)
     with tempfile.TemporaryDirectory() as d:
-        for text in ("curl -O https://example.org/x.tar\n", "pip install notinlist\n", "cargo install notacrate --locked\n",
+        for text in ("curl -O https://example.org/x.tar\n", "pip install notinlist\n", "pip install cryptography\n",
+                     "pip install -r tools/build/requirements-build.txt\n", "pip install --require-hashes -r other.txt\n", "cargo install notacrate --locked\n",
                      "brew install notaformula\n", "git clone u d\n"):
             p = os.path.join(d, "mk.sh")
             open(p, "w").write(text)
@@ -906,6 +929,22 @@ def self_test():
     from test_bootstrap import run_tests
     if not run_tests():
         return 1
+    # the interpreter's packages come as wheels, never as a source archive that runs its setup.py
+    calls, real = [], globals()["run"]
+    globals()["run"] = lambda cmd, dry: calls.append(cmd) or 0
+    try:
+        install_pip(root, next(it for it in INVENTORY if it["id"] == "python-build"), True)
+    finally:
+        globals()["run"] = real
+    pips = [c for c in calls if "pip" in c]
+    assert len(pips) == 1 and all(WHEELS_ONLY in c and "--require-hashes" in c for c in pips), pips
+    assert "cryptography" not in pips[0], "the package is asked by name, not through the lock"
+    build = next(it for it in INVENTORY if it["id"] == "python-build")
+    entries = re.split(r"\n(?=\S)", "\n".join(ln for ln in open(os.path.join(root, build["lock"])).read().splitlines() if not ln.startswith("#")))
+    for e in entries:
+        assert re.fullmatch(r"[\w-]+==\d[\w.]*( \\\n    --hash=sha256:[0-9a-f]{64})+", e.strip()), f"not `name==version` with sha256 hashes: {e[:60]}"
+    assert {e.split("==")[0] for e in entries} >= set(build["packages"])
+    assert locked_version(root, build, "cryptography") in entries[0]
     print("fetch self-test ok")
     return 0
 

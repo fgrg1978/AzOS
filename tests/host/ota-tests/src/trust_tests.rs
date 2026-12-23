@@ -209,6 +209,215 @@ mod chain {
         assert_eq!(m.replay.set.seq(), 1);
     }
 
+    /// A mirror that cannot be read hides records unless the floors vouch for the other.
+    /// **Canary:** `trust-canary-unreadable-absent`.
+    #[test]
+    fn unreadable_mirror_is_not_absent() {
+        use crate::trust::unproven;
+        let old = record(A, 1, Op::Add, 0, &pk(B));
+        let mut torn = old.clone();
+        torn.extend_from_slice(&[7u8; 40]);
+        let (none, whole, short) = (mirrors([&[], &[]], 0, 0), mirrors([&old, &[]], 0, 1), mirrors([&torn, &[]], 0, 1));
+        assert!(unproven(&none, true, true), "nothing says there was no record");
+        assert!(!unproven(&none, false, true), "a device without records");
+        assert!(!unproven(&whole, true, true), "the other mirror reaches the floor");
+        assert!(unproven(&whole, true, false), "with the floors lost too, nothing vouches for it");
+        assert!(!unproven(&whole, false, false) && !unproven(&none, false, false));
+        assert!(unproven(&short, false, false), "a chain that stops early beside lost floors");
+        assert!(!unproven(&short, false, true), "a torn tail the floors know nothing of");
+    }
+
+    /// A volume with a chain of one record and the second about to be applied, the floors not raised yet.
+    fn one_applied() -> ([Vec<u8>; 2], Vec<u8>, Vec<u8>) {
+        let old = record(A, 1, Op::Rotate, 1, &pk(B));
+        let new = record(A, 2, Op::Add, 1, &pk(0x43));
+        let whole = [&old[..], &new[..]].concat();
+        ([old.clone(), old], new, whole)
+    }
+
+    /// A volume: `store(write, bytes)` is what the n-th mirror write leaves, and whether it said it worked; `append` is how
+    /// many bytes of a record written in place land.
+    struct Volume<'a, S> {
+        files: &'a mut [Vec<u8>; 2],
+        store: S,
+        writes: usize,
+        append: usize,
+    }
+
+    impl<S: Fn(usize, &[u8]) -> (Vec<u8>, bool)> trust::MirrorFiles for Volume<'_, S> {
+        fn write(&mut self, i: usize, bytes: &[u8]) -> bool {
+            let (left, ok) = (self.store)(self.writes, bytes);
+            self.writes += 1;
+            self.files[i] = left;
+            ok
+        }
+        fn append(&mut self, i: usize, at: usize, rec: &[u8]) -> bool {
+            let n = rec.len().min(self.append);
+            let file = &mut self.files[i];
+            file.resize(file.len().max(at + n), 0);
+            file[at..at + n].copy_from_slice(&rec[..n]);
+            n == rec.len()
+        }
+        fn read(&mut self, i: usize, out: &mut [u8]) -> Option<usize> {
+            let file = &self.files[i];
+            out[..file.len()].copy_from_slice(file);
+            Some(file.len())
+        }
+    }
+
+    /// `rec`, a record that adds trust, applied to `files`.
+    fn persist(files: &mut [Vec<u8>; 2], rec: &[u8], store: impl Fn(usize, &[u8]) -> (Vec<u8>, bool)) -> Result<bool, azos_crypto::keyset::Refusal> {
+        persist_op(files, rec, Op::Add, store, usize::MAX)
+    }
+
+    fn persist_op(
+        files: &mut [Vec<u8>; 2], rec: &[u8], op: Op, store: impl Fn(usize, &[u8]) -> (Vec<u8>, bool), append: usize,
+    ) -> Result<bool, azos_crypto::keyset::Refusal> {
+        let m = mirrors([&files[0], &files[1]], 0, 1);
+        let mut chain = Box::new([[0u8; trust::CHAIN_MAX]; 2]);
+        for (buf, file) in chain.iter_mut().zip(files.iter()) {
+            buf[..file.len()].copy_from_slice(file);
+        }
+        trust::persist_mirrors(&mut chain, &m, rec, op as u8, &mut Volume { files, store, writes: 0, append })
+    }
+
+    fn unwritable(_: usize, _: &[u8]) -> (Vec<u8>, bool) {
+        (Vec::new(), false)
+    }
+
+    /// One mirror cannot be written: a revocation is appended to the healthy one, and a cut at any byte of it leaves the
+    /// chain it had or the one it gets. **Canary:** `trust-canary-lone-mirror-refuses`.
+    #[test]
+    fn revocation_lands_on_healthy_mirror() {
+        let add = record(A, 1, Op::Add, 0, &pk(B));
+        let revoke = record(A, 2, Op::Revoke, 0, &key_id(1, &pk(B)));
+        for healthy in [0, 1] {
+            for landed in 0..=revoke.len() {
+                let mut files = [Vec::new(), Vec::new()];
+                files[healthy] = add.clone();
+                let done = persist_op(&mut files, &revoke, Op::Revoke, unwritable, landed);
+                let whole = landed == revoke.len();
+                assert_eq!(done, if whole { Ok(false) } else { Err(azos_crypto::keyset::Refusal::Storage) }, "{landed} bytes");
+                let m = mirrors([&files[0], &files[1]], 0, 1);
+                assert!(!m.cut, "{landed} bytes");
+                assert_eq!((m.replay.set.seq(), can_sign(&m.replay.set, B)), if whole { (2, false) } else { (1, true) });
+            }
+            let mut files = [Vec::new(), Vec::new()];
+            files[healthy] = [&add[..], &[7; 300]].concat();
+            assert_eq!(persist_op(&mut files, &revoke, Op::Revoke, unwritable, usize::MAX), Ok(false));
+            assert_eq!(mirrors([&files[0], &files[1]], 0, 2).replay.set.seq(), 2, "over a partial tail");
+        }
+    }
+
+    /// A record that adds trust can wait for a volume that takes both mirrors. **Canary:** `trust-canary-lone-mirror-adds`.
+    #[test]
+    fn added_trust_needs_both_mirrors() {
+        for op in [Op::Add, Op::Rotate] {
+            let (files, new, _) = one_applied();
+            let mut left = files.clone();
+            assert_eq!(persist_op(&mut left, &new, op, unwritable, usize::MAX), Err(azos_crypto::keyset::Refusal::Storage));
+            assert_eq!(left[0], files[0], "the healthy mirror was not touched");
+        }
+        assert!(trust::takes_trust_away(Op::Raise as u8) && trust::takes_trust_away(Op::Revoke as u8));
+        assert!(![0, Op::Add as u8, Op::Rotate as u8, 9].into_iter().any(trust::takes_trust_away));
+    }
+
+    #[test]
+    fn one_mirror_is_recorded() {
+        use crate::trust::{Judged, ONE_MIRROR, RECOVERY_UNCHECKED};
+        use azos_crypto::keyset::Outcome;
+        let revoked = Judged::plain(Outcome { op: 3, seq: 2, key8: 0, floor: 0, result: Ok(()) });
+        assert_eq!(revoked.numbers()[0], 3);
+        assert_eq!(Judged { one_mirror: true, ..revoked }.numbers()[0], 3 | ONE_MIRROR);
+        assert_eq!(Judged { one_mirror: true, recovery_unchecked: true, ..revoked }.numbers()[0], 3 | ONE_MIRROR | RECOVERY_UNCHECKED);
+    }
+
+    /// Once a record is applied, either mirror may be damaged, deleted or unreadable: the other reaches the floors.
+    /// **Canary:** `trust-canary-one-mirror`.
+    #[test]
+    fn either_mirror_lost_keeps_chain() {
+        use crate::trust::{in_force_after_load, unproven, InForce};
+        for kept in [0, 1] {
+            let (mut files, new, whole) = one_applied();
+            files[1 - kept].clear();
+            assert_eq!(persist(&mut files, &new, |_, b| (b.to_vec(), true)), Ok(true));
+            assert_eq!(files, [whole.clone(), whole.clone()]);
+            for lost in [0, 1] {
+                let mut torn = whole.clone();
+                torn[20] ^= 1;
+                for damage in [torn, whole[..whole.len() - 1].to_vec(), Vec::new()] {
+                    let unreadable = damage.is_empty();
+                    let mut left = [&files[0][..], &files[1][..]];
+                    left[lost] = &damage;
+                    let m = mirrors(left, 1, 2);
+                    assert!(!m.cut && !unproven(&m, unreadable, true), "mirror {lost} lost");
+                    let InForce::Set(set) = in_force_after_load(&m, true) else { panic!("an enforced build keeps its keys") };
+                    assert!(can_sign(&set, B) && can_sign(&set, 0x43));
+                }
+            }
+        }
+    }
+
+    /// Power fails between the two mirrors, or at any byte of the second: the record stands, and the boot gives the
+    /// second mirror the same chain. **Canary:** `trust-canary-mirror-left-behind`.
+    #[test]
+    fn cut_between_mirrors_is_levelled() {
+        use crate::trust::mirror_behind;
+        let (_, new, whole) = one_applied();
+        // Before the second write, then after each byte of it.
+        for cut in core::iter::once(None).chain((0..=whole.len()).map(Some)) {
+            let (mut files, ..) = one_applied();
+            let before = files.clone();
+            let done = persist(&mut files, &new, |n, b| match (n, cut) {
+                (0, _) => (b.to_vec(), true),
+                (_, Some(k)) => (b[..k].to_vec(), false),
+                (_, None) => (before[0].clone(), false),
+            });
+            assert_eq!(done, Ok(false), "the first mirror holds the record");
+            let m = mirrors([&files[0], &files[1]], 1, 1);
+            assert!(!m.cut);
+            assert_eq!(m.replay.set.seq(), 2, "cut at {cut:?}");
+            let behind = mirror_behind(&m, [&files[0], &files[1]], false, true);
+            assert_eq!(behind.is_some(), cut != Some(whole.len()), "cut at {cut:?}");
+            if let Some(i) = behind {
+                files[i] = files[m.source][..m.good_len].to_vec();
+            }
+            assert_eq!(files, [whole.clone(), whole.clone()], "cut at {cut:?}");
+        }
+    }
+
+    /// A first mirror that says it was written and does not read back leaves the kept one alone.
+    /// **Canary:** `trust-canary-mirror-unread`.
+    #[test]
+    fn bad_first_mirror_spares_kept() {
+        let stores: [fn(&[u8]) -> Vec<u8>; 3] = [|b| b[..b.len() - 1].to_vec(), |b| b.iter().map(|x| x ^ 1).collect(), |_| Vec::new()];
+        for bad in stores {
+            let (mut files, new, _) = one_applied();
+            let before = files.clone();
+            assert_eq!(persist(&mut files, &new, |_, b| (bad(b), true)), Err(azos_crypto::keyset::Refusal::Storage));
+            assert_eq!(files.iter().filter(|f| **f == before[0]).count(), 1, "the kept mirror was not touched");
+            assert!(can_sign(&mirrors([&files[0], &files[1]], 1, 1).replay.set, B));
+        }
+    }
+
+    /// No mirror is written again from a chain that may not be the longest one.
+    #[test]
+    fn doubtful_chain_levels_nothing() {
+        use crate::trust::mirror_behind;
+        let ([old, _], _, whole) = one_applied();
+        let ask = |files: [&[u8]; 2], seq, unreadable, floors_known| mirror_behind(&mirrors(files, 1, seq), files, unreadable, floors_known);
+        assert_eq!(ask([&old, &[]], 1, false, true), Some(1));
+        assert_eq!(ask([&old, &[]], 1, true, true), None, "the other one could not be read");
+        assert_eq!(ask([&old, &[]], 1, false, false), None, "no floor says the chain is whole");
+        assert_eq!(ask([&old, &[]], 2, false, true), None, "the chain is cut");
+        assert_eq!(ask([&[], &[]], 0, false, true), None, "a device without records");
+        let mut tail = old.clone();
+        tail.extend_from_slice(&[7; 40]);
+        assert_eq!(ask([&old, &tail], 1, false, true), None, "it holds all of this one and a record this build may not know");
+        assert_eq!(ask([&tail, &[]], 1, false, true), None, "the kept one stops early");
+        assert_eq!(ask([&whole, &whole], 2, false, true), None, "level");
+    }
+
     /// Shorter than BOOTMETA remembers means cut: that set takes no record. **Canary:** `trust-canary-cut-chain`.
     #[test]
     fn a_chain_shorter_than_the_volume_remembers_is_cut() {

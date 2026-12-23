@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Defaults that name some of the control domains (robot, industrial, automotive) and leave the others out on purpose, read by tools/lint/domain_scope_safety.py.
+# symbol (choice:NAME for a choice)<TAB>domains left out (comma-separated)<TAB>why
+AUDIT	robot	the robot preset seals its log (SEC_LOG) and keeps the auditor contract opt-in
+USERSPACE_AUDREF	robot	follows AUDIT
+BOARD_IO	robot	the robot extension turns it on (EXT_ROBOT implies it)
+FAN	robot,automotive	FAN follows THERMAL, and ENERGY, hence THERMAL, is off in every control preset
+THERMAL	industrial,automotive	thermal capping needs the energy framework, which the control presets do not start; the robot's entry is dead there too
+MM_DEMAND_PAGING	robot	industrial and automotive commit at map time; the robot keeps demand paging and pre-commits its real-time tasks (MM_PRECOMMIT_RT)
+MM_PRELOAD_CACHES	robot	the robot gets it through RT_HARD
+SCHED_BALANCE	robot	the robot balances its general CPUs and leaves the real-time ones alone; industrial and automotive keep each task on the CPU its row chose
+SHARED_SYSIMAGE	industrial,automotive	denied for the robot alone; the others share the system image as any large-board domain
+choice:SECURITY_GENERAL	robot	the robot keeps the general posture; separation-static is the physical-access posture of industrial and automotive
+choice:VIRT_NONE	robot	the robot runs no static partitions; VIRT static is industrial's and automotive's
+choice:A64_POE_NEVER	robot	the robot keeps the general posture; the overlay is probed only under the hardened and static separation postures
+choice:X86_PKS_NEVER	robot	the robot keeps the general posture; supervisor keys are probed only under the hardened and static separation postures

@@ -33,25 +33,6 @@ pub fn date<H: Host>(h: &mut H, args: &[&[u8]], _scratch: &mut [u8]) -> i32 {
     OK
 }
 
-pub fn env<H: Host>(h: &mut H, args: &[&[u8]], _scratch: &mut [u8]) -> i32 {
-    if !args.is_empty() {
-        return usage(h, b"env", b"env (prints the environment; it starts no program)");
-    }
-    let mut i = 0;
-    while let Some(kv) = h.env(i) {
-        // Copy first so the borrow of `h` ends, then write the line whole.
-        let mut line = [0u8; 256];
-        let k = kv.len().min(line.len() - 1);
-        line[..k].copy_from_slice(&kv[..k]);
-        line[k] = b'\n';
-        if h.out(&line[..k + 1]).is_err() {
-            return FAILED;
-        }
-        i += 1;
-    }
-    OK
-}
-
 pub fn pwd<H: Host>(h: &mut H, args: &[&[u8]], _scratch: &mut [u8]) -> i32 {
     if !args.is_empty() {
         return usage(h, b"pwd", b"pwd");

@@ -145,7 +145,7 @@ fn refused_package_leaves_no_binding() {
 #[test]
 fn same_owner_row_no_conflict() {
     let (sha, owner) = ([7u8; 32], [1u8; 32]);
-    let im = |name| Image { name, size: 1, sha256: sha };
+    let im = |name| Image { name, size: 1, sha256: sha, row: "", syscalls: None, ops: None };
     let bound = [(b"ACME.ELF".as_slice(), &sha, &owner)];
     let none = |_: &[u8; 32]| false;
     assert!(!binding_conflict(bound.iter().copied(), &owner, &[im("ACME.ELF")], none));

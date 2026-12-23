@@ -18,14 +18,7 @@ a64clk_ppi_canary_row	$CI_LOG_DIR/a64clk-ppi-canary.log	1
 a64clk_tick_row	$CI_LOG_DIR/a64clk-tick.img	1
 a64clk_tick_row	$CI_LOG_DIR/a64clk-tick.log	1
 aarch64_abitest_row	$AZOS_OUT/build/disk-aarch64-abitest.img	3
-aarch64_abitest_row	$CI_LOG_DIR/aarch64-abitest.log	1
-aarch64_abitest_row	$CI_LOG_DIR/disk-aarch64-abitest-run.img	1
-aarch64_abitest_row	$CI_LOG_DIR/kernel-aarch64-abitest.img	1
-aarch64_captest_group	$CI_LOG_DIR/aarch64-captest.log	2
 aarch64_captest_row	$AZOS_OUT/build/disk-aarch64-captest.img	3
-aarch64_captest_row	$CI_LOG_DIR/aarch64-captest.log	1
-aarch64_captest_row	$CI_LOG_DIR/disk-aarch64-captest-run.img	1
-aarch64_captest_row	$CI_LOG_DIR/kernel-aarch64-captest.img	1
 aarch64_console_route_row	$AZOS_OUT/build/disk-aarch64.img	4
 aarch64_console_route_row	$CI_LOG_DIR/aarch64-console-route.log	1
 aarch64_console_route_row	$CI_LOG_DIR/disk-aarch64-console-route.img	1
@@ -53,10 +46,9 @@ aarch64_granule_row	$CI_LOG_DIR/aarch64-granule-${g}k.log	1
 aarch64_granule_row	$CI_LOG_DIR/disk-aarch64-${g}k-run.img	1
 aarch64_granule_row	$CI_LOG_DIR/kernel-aarch64-${g}k.img	1
 aarch64_ipctest_row	$AZOS_OUT/build/disk-aarch64-ipctest.img	3
-aarch64_ipctest_row	$CI_LOG_DIR/aarch64-ipctest.log	1
-aarch64_ipctest_row	$CI_LOG_DIR/disk-aarch64-ipctest-run.img	1
-aarch64_ipctest_row	$CI_LOG_DIR/kernel-aarch64-ipctest.img	1
+aarch64_lent_revoke_canary	$AZOS_OUT/build/disk-aarch64-ipctest.img	2
 aarch64_net_probe_row	$CI_LOG_DIR/kernel-aarch64-netprobe.img	1
+aarch64_ntest_row	$AZOS_OUT/build/disk-aarch64-ntest.img	3
 aarch64_phase3_qemu_row	$CI_LOG_DIR/aarch64-phase3-qemu.log	1
 aarch64_phase3_qemu_row	$CI_LOG_DIR/kernel-aarch64-phase3-qemu.img	1
 aarch64_ring3_drivers_row	$AZOS_OUT/build/disk-aarch64-drv.img	4
@@ -64,7 +56,6 @@ aarch64_ring3_drivers_row	$AZOS_OUT/build/disk-aarch64-drvbase.img	1
 aarch64_ring3_drivers_row	$CI_LOG_DIR/aarch64-ring3-drivers.log	1
 aarch64_ring3_drivers_row	$CI_LOG_DIR/disk-aarch64-drv-run.img	1
 aarch64_ring3_drivers_row	$CI_LOG_DIR/kernel-aarch64-drv.img	1
-aarch64_ring3_irq_row	$CI_LOG_DIR/aarch64-captest.log	1
 aarch64_sdktest_row	$AZOS_OUT/build/disk-aarch64-sdktest.img	3
 aarch64_sdktest_row	$CI_LOG_DIR/${tag}-disk.img	1
 aarch64_sdktest_row	$CI_LOG_DIR/${tag}-kernel.img	1
@@ -82,14 +73,14 @@ aarch64_userspace_row	$CI_LOG_DIR/disk-aarch64-systest.img	1
 aarch64_userspace_row	$CI_LOG_DIR/kernel-aarch64-userspace.img	1
 aarch64_watchdog_row	$CI_LOG_DIR/aarch64-watchdog.log	1
 aarch64_watchdog_row	$CI_LOG_DIR/kernel-aarch64-watchdog.img	1
+aslr_places_row	$AZOS_OUT/build/disk-aarch64-abitest.img	3
 asym_late_row	$CI_LOG_DIR/asym-late.log	1
 audref_row	$work/boot.log	1
 audref_row	$work/build.log	5
 audref_row	$work/disk.img	1
-behave_engine_row	$AZOS_OUT/build/disk-aarch64-compcli.img	3
-behave_engine_row	$AZOS_OUT/build/disk.img	3
-behave_engine_row	$CI_LOG_DIR/${slug}-disk.img	2
-behave_engine_row	$CI_LOG_DIR/${slug}-kernel.img	1
+behave_engine_row	$AZOS_OUT/build/disk-aarch64-compcli.img	1
+behave_engine_row	$AZOS_OUT/build/disk.img	1
+behave_engine_row	$CI_LOG_DIR/${slug}-disk.img	1
 behave_engine_row	$CI_LOG_DIR/${slug}.log	1
 behavior_arp_sleep_row	$AZOS_OUT/build/disk-aarch64.img	2
 behavior_arp_sleep_row	$AZOS_OUT/build/disk.img	2
@@ -122,6 +113,8 @@ boot_good_row	$CI_LOG_DIR/$isa-boot-good-1.log	1
 boot_good_row	$CI_LOG_DIR/$isa-boot-good-2.log	1
 boot_good_row	$CI_LOG_DIR/disk-$isa-boot-good-run.img	1
 boot_good_row	$CI_LOG_DIR/kernel-aarch64-boot-good.img	1
+boot_held_row	$AZOS_OUT/build/disk-aarch64-drv.img	2
+boot_held_row	$AZOS_OUT/build/disk-aarch64-drvbase.img	1
 cap_denial_record_scenario	$AZOS_OUT/build/disk-captest.img	3
 cap_denial_record_scenario	$CI_LOG_DIR/cap-denial-record.log	1
 cfgauth_boot	$CI_LOG_DIR/${slug}-boot$1.log	1
@@ -139,6 +132,7 @@ companion_lies_scenario	$CI_LOG_DIR/companion-lies-peer.log	1
 companion_lies_scenario	$CI_LOG_DIR/companion-lies.log	1
 con_row	$CI_LOG_DIR/con-${slug}.img	1
 con_row	$CI_LOG_DIR/con-${slug}.log	1
+con_row (call)	$AZOS_OUT/build/disk-sh.img	1
 con_row (call)	$AZOS_OUT/build/disk-signed.img	2
 config_authority_row	$AZOS_OUT/build/disk-aarch64.img	1
 config_authority_row	$AZOS_OUT/build/disk.img	1
@@ -166,6 +160,9 @@ dead_client_row	$AZOS_OUT/build/disk-ipctest.img	3
 dead_client_row	$CI_LOG_DIR/${slug}-disk.img	1
 dead_client_row	$CI_LOG_DIR/${slug}.log	1
 debug_row	$CI_LOG_DIR/debug-$isa.log	1
+dhcp_boot_row	$AZOS_OUT/build/disk-aarch64.img	1
+dhcp_boot_row	$AZOS_OUT/build/disk-x86_64.img	1
+dhcp_boot_row	$AZOS_OUT/build/disk.img	1
 disk_part_row_scenario	$AZOS_OUT/build/disk-captest.img	1
 disk_part_row_scenario	$AZOS_OUT/build/disk-parted.img	3
 disk_part_row_scenario	$CI_LOG_DIR/disk-part-row.log	1
@@ -211,9 +208,6 @@ entropy_process_row	$AZOS_OUT/build/disk-abitest.img	1
 entropy_process_row	$AZOS_OUT/build/disk-drv.img	1
 entropy_process_row	$AZOS_OUT/build/disk-x86_64-abitest.img	1
 entropy_process_row	$AZOS_OUT/build/disk-x86_64.img	1
-entropy_process_row	$base.fixture.log	2
-entropy_process_row	$base.img	6
-entropy_process_row	$base.log	12
 entropy_scenario	$CI_LOG_DIR/entropy-$i.log	1
 entropy_scenario	$CI_LOG_DIR/entropy-1.log	2
 entropy_scenario	$CI_LOG_DIR/entropy-2.log	2
@@ -244,7 +238,6 @@ entseed_rotate_row	$AZOS_OUT/build/disk.img	1
 entseed_rotate_row	$CI_LOG_DIR/entseed-rotate-$isa-1.log	1
 entseed_rotate_row	$CI_LOG_DIR/entseed-rotate-$isa-2.log	1
 entseed_rotate_row	$CI_LOG_DIR/entseed-rotate-$isa.img	1
-estop_ingress_eth_boot	$CI_LOG_DIR/estop-in-eth-$1.img	1
 estop_ingress_eth_scenario	$AZOS_OUT/build/disk-aarch64-drvbase.img	1
 estop_ingress_eth_scenario	$AZOS_OUT/build/disk-aarch64-sh.img	2
 estop_ingress_eth_scenario	$CI_LOG_DIR/${tag}-$seq-station.log	3
@@ -275,12 +268,10 @@ fat_lat_canary_row	$CI_LOG_DIR/${slug}-kernel.img	1
 fat_lat_canary_row	$CI_LOG_DIR/${slug}.log	1
 fleet_boot_scenario	$AZOS_OUT/build/disk-fleet-gatekey.img	1
 fleet_boot_scenario	$CI_LOG_DIR/fleet-boot.log	1
-foreign_canary_row	$AZOS_OUT/build/disk-aarch64-abitest.img	3
+foreign_canary_row	$AZOS_OUT/build/disk-aarch64-abitest.img	2
 foreign_canary_row	$AZOS_OUT/build/disk-abitest.img	3
 foreign_canary_row	$CI_LOG_DIR/${slug}-disk.img	1
 foreign_canary_row	$CI_LOG_DIR/${slug}.log	1
-foreign_off_row	$AZOS_OUT/target/linux-$mode-$isa/build.log	1
-foreign_off_row	$AZOS_OUT/target/linux-on-$isa/build.log	1
 fork_refusal_probe_row	$CI_LOG_DIR/kernel-fork-probe.img	1
 fork_stale_canary_row	$AZOS_OUT/build/disk-aarch64-ipctest.img	3
 fork_stale_canary_row	$AZOS_OUT/build/disk-ipctest.img	3
@@ -297,6 +288,8 @@ generic_boot_row	$CI_LOG_DIR/disk-generic-a64.img	1
 generic_boot_row	$CI_LOG_DIR/disk-generic-rv.img	1
 generic_boot_row	$CI_LOG_DIR/generic-boot-${isa}.log	1
 generic_boot_row	$CI_LOG_DIR/kernel-generic-a64.img	1
+has	$work/$1.log	1
+held_boot	$work/$1.log	1
 huge_rows	$AZOS_OUT/build/disk-uhello.img	1
 huge_rows	$CI_LOG_DIR/mem-locked-region-0-faults.log	1
 hung_row	$AZOS_OUT/build/disk-aarch64-drv.img	4
@@ -355,13 +348,11 @@ latch_survives_reboot_scenario	$AZOS_OUT/build/disk-estopgpio.img	3
 latch_survives_reboot_scenario	$CI_LOG_DIR/killswitch-gpio.log	1
 latch_survives_reboot_scenario	$CI_LOG_DIR/latch-reboot-peer.log	1
 latch_survives_reboot_scenario	$CI_LOG_DIR/latch-reboot.log	1
+line	$work/$1.log	1
 link_peer_scenario	$AZOS_OUT/build/disk-${tag}.img	1
 link_peer_scenario	$AZOS_OUT/build/disk-linkkey.img	3
 link_peer_scenario	$CI_LOG_DIR/${tag}-peer.log	1
 link_peer_scenario	$CI_LOG_DIR/${tag}.log	1
-linux_off_row	$AZOS_OUT/target/linux-off-$isa/build.log	1
-linux_off_row	$AZOS_OUT/target/linux-on-$isa/build.log	1
-lo_kernel	$dir/build.log	3
 login_row	$AZOS_OUT/build/disk-aarch64-drvbase.img	1
 login_row	$AZOS_OUT/build/disk-aarch64-sh.img	2
 login_row	$AZOS_OUT/build/disk-drvbase.img	1
@@ -439,6 +430,10 @@ nvme_reset_row	$AZOS_OUT/build/disk-aarch64.img	1
 nvme_reset_row	$AZOS_OUT/build/disk.img	1
 nvme_reset_row	$CI_LOG_DIR/nvme-reset-$mode-$isa.img	1
 nvme_reset_row	$CI_LOG_DIR/nvme-reset-$mode-$isa.log	1
+operator_key_row	$AZOS_OUT/build/disk-aarch64-sh.img	1
+operator_key_row	$AZOS_OUT/build/disk-sh.img	1
+operator_key_row	$AZOS_OUT/build/disk-x86_64.img	1
+operator_key_row	${disk%-sh.img}-drvbase.img	1
 operator_key_scenario_setup	$AZOS_OUT/build/disk-companionestop.img	3
 orderly_reboot_row	$AZOS_OUT/build/disk.img	3
 orderly_reboot_row	$CI_LOG_DIR/disk-orderly${want:+-$want}.img	1
@@ -468,6 +463,8 @@ ota_rollback_row	$work/boot-b$n.log	1
 ota_rollback_row	$work/boot-b4.log	1
 ota_rollback_row	$work/boot1.log	11
 ota_rollback_row	$work/disk.img	1
+ota_two_kernels_row	$AZOS_OUT/build/disk-aarch64.img	3
+ota_two_kernels_row	$AZOS_OUT/build/disk.img	3
 ota_update_row	$AZOS_OUT/build/disk-aarch64-signed.img	3
 ota_update_row	$AZOS_OUT/build/disk-aarch64.img	2
 ota_update_row	$AZOS_OUT/build/disk-signed.img	3
@@ -507,21 +504,25 @@ pifast_row	$AZOS_OUT/build/disk-ipctest.img	1
 pifast_row	$CI_LOG_DIR/${slug}-disk.img	1
 pifast_row	$CI_LOG_DIR/${slug}-kernel.img	1
 pifast_row	$CI_LOG_DIR/${slug}.log	1
+pkgset_row	$AZOS_OUT/build/disk-aarch64-sh.img	1
+pkgset_row	$AZOS_OUT/build/disk-sh.img	1
 pkgup_row	$AZOS_OUT/build/disk-aarch64-sh.img	3
 pkgup_row	$AZOS_OUT/build/disk-sh.img	3
 pkgup_row	$work/boot1.log	1
 pkgup_row	$work/boot2.log	1
 pkgup_row	$work/disk.img	1
-pkgup_row	$work/topo.log	1
-pkgup_volume	$work/topo.log	1
+pkgup_row	$work/prepare.log	2
+pkgup_volume	$work/topo.log	2
 pl011_rx_irq_row	$CI_LOG_DIR/pl011-rx-irq.log	1
+port_shell_row	$AZOS_OUT/build/disk-aarch64-sh.img	1
+port_shell_row	$AZOS_OUT/build/disk-sh.img	1
 portwait_row	$AZOS_OUT/build/disk-aarch64-ipctest.img	3
 portwait_row	$AZOS_OUT/build/disk-ipctest.img	1
 portwait_row	$CI_LOG_DIR/${slug}-disk.img	1
 portwait_row	$CI_LOG_DIR/${slug}-kernel.img	1
 portwait_row	$CI_LOG_DIR/${slug}.log	1
-power_off_durable_row	$AZOS_OUT/build/disk-aarch64.img	1
-power_off_durable_row	$AZOS_OUT/build/disk.img	1
+power_off_durable_row	$AZOS_OUT/build/disk-aarch64-sh.img	1
+power_off_durable_row	$AZOS_OUT/build/disk-sh.img	1
 power_off_durable_row	$CI_LOG_DIR/durable-$isa-$want.img	1
 power_off_durable_row	$CI_LOG_DIR/durable-$isa-$want.log	1
 preset_boot_row	$CI_LOG_DIR/preset-$slug.log	1
@@ -541,6 +542,7 @@ qemu_run (call)	$AZOS_OUT/build/disk-latbench.img	2
 qemu_run (call)	$AZOS_OUT/build/disk-linkkey.img	1
 qemu_run (call)	$AZOS_OUT/build/disk-linkrel-keyed.img	1
 qemu_run (call)	$AZOS_OUT/build/disk-linkrel-keyless.img	1
+qemu_run (call)	$AZOS_OUT/build/disk-ntest.img	1
 qemu_run (call)	$AZOS_OUT/build/disk-reflex.img	1
 qemu_run (call)	$AZOS_OUT/build/disk-signed.img	1
 qemu_run (call)	$AZOS_OUT/build/disk-systest.img	1
@@ -705,10 +707,6 @@ tickless_idle_wakeups_row_aarch64	$CI_LOG_DIR/tickless-idle-aarch64${mode:+-$mod
 tickless_idle_wakeups_row_aarch64	$CI_LOG_DIR/tickless-idle-aarch64.img	1
 topo_prep	$AZOS_OUT/build/disk-aarch64.img	1
 topo_prep	$AZOS_OUT/build/disk.img	1
-toposign_bind_row	$CI_LOG_DIR/${slug}-boot1.log	1
-toposign_bind_row	$CI_LOG_DIR/${slug}-boot2.log	3
-toposign_bind_row	$dir/old.img	4
-toposign_bind_row	$dir/vol.img	12
 toposign_required_row	$AZOS_OUT/build/disk-aarch64.img	1
 toposign_required_row	$AZOS_OUT/build/disk.img	1
 toposign_required_row	$CI_LOG_DIR/${slug}.img	1
@@ -725,9 +723,8 @@ udp_empty_canary_row	$CI_LOG_DIR/${slug}-disk.img	1
 udp_empty_canary_row	$CI_LOG_DIR/${slug}.log	1
 usb_deny_row	$dir/stick.img	1
 usb_export_row	$dir/stick.img	1
-usb_hid3_row	$AZOS_OUT/build/disk-aarch64.img	1
-usb_hid3_row	$AZOS_OUT/build/disk.img	1
-usb_hid3_row	$CI_LOG_DIR/usb-hid3-$isa.log	1
+usb_hid3_row	$AZOS_OUT/build/disk-aarch64-drv.img	1
+usb_hid3_row	$AZOS_OUT/build/disk-drv.img	1
 usb_listed_row	$dir/stick.img	1
 usb_mount_row	$dir/stick.img	1
 usb_pkg_row	$dir/stick.img	1
@@ -761,7 +758,7 @@ views_row	$AZOS_OUT/build/disk-aarch64-abitest.img	3
 views_row	$AZOS_OUT/build/disk-abitest.img	3
 views_row	$CI_LOG_DIR/${slug}-disk.img	1
 views_row	$CI_LOG_DIR/${slug}.log	1
-wait_handle_row	$AZOS_OUT/build/disk-aarch64-abitest.img	3
+wait_handle_row	$AZOS_OUT/build/disk-aarch64-abitest.img	2
 wait_handle_row	$AZOS_OUT/build/disk-abitest.img	3
 wait_handle_row	$CI_LOG_DIR/${slug}-disk.img	1
 wait_handle_row	$CI_LOG_DIR/${slug}.log	1
@@ -769,6 +766,7 @@ wx_row	$AZOS_OUT/build/disk-aarch64-abitest.img	3
 wx_row	$AZOS_OUT/build/disk-abitest.img	3
 wx_row	$CI_LOG_DIR/${slug}-disk.img	1
 wx_row	$CI_LOG_DIR/${slug}.log	1
+x86_64_lent_revoke_canary	$AZOS_OUT/build/disk-x86_64-ipctest.img	1
 x86_above_4g_canary_row	$CI_LOG_DIR/ktest-${tag}.log	1
 x86_ahci_row	$AZOS_OUT/build/disk-x86_64.img	3
 x86_ahci_row	$CI_LOG_DIR/disk-x86-${tag}.img	1
@@ -811,6 +809,9 @@ x86_lxrt_row	$AZOS_OUT/build/disk-x86_64.img	1
 x86_lxrt_row	$CI_LOG_DIR/disk-x86-lxrt.img	1
 x86_lxrt_row	$CI_LOG_DIR/x86-lxrt.log	1
 x86_master_row	$CI_LOG_DIR/x86-${tag}.log	1
+x86_ntest_row	$AZOS_OUT/build/disk-x86_64-ntest.img	1
+x86_ntest_row	$CI_LOG_DIR/disk-x86-ntest.img	1
+x86_ntest_row	$CI_LOG_DIR/x86-ntest.log	1
 x86_panic_splice_row	$CI_LOG_DIR/x86-${tag}.log	1
 x86_pc_row	$CI_LOG_DIR/x86pc-${tag}.log	1
 x86_pci_row	$AZOS_OUT/build/disk-x86_64.img	3

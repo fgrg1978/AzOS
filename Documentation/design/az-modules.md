@@ -110,7 +110,7 @@ exports of its device class; the power monitor's are
 What a driver needs in ring 3 that the kit does not give yet: an interrupt
 notification (`IRQ`: a port bound to the line, `DEVICE_IRQ_ACK`), a register
 window mapped into the host (`MMIO`: the grant carries the base the host
-mapped with `DOMAIN_MMIO_MAP`, and the module's `Mmio` is a `Window` over it,
+mapped with `DEVICE_MMIO_MAP`, and the module's `Mmio` is a `Window` over it,
 so register access is an inline load or store, never a call), DMA buffers
 (`DMA`: a memory object bound with `DEVICE_DMA_MAP`, with its device address),
 and bus handles other than I2C (SPI, UART, CAN). Each is a new minor with its
@@ -264,11 +264,22 @@ floors (`azfloor.<NAME>=<epoch>`, one line per name, at most
 `MOD_FLOORS_MAX` names, `ota_mod_floor` / `ota_raise_mod_floor`). VERIFY
 refuses a module whose epoch is below the floor of its signed name
 (`Refusal::Rollback(epoch, floor)`), and a module above epoch 0 under a new
-name when every entry is taken (`FloorsFull`). The floor rises when the
-module's text is made executable (MAP_X, after the address-space lock is
-released), not when its entry returns: a module that verified, was bound
-and became executable pins its epoch even if its entry then fails. The
-OTA floor waits for a confirmed boot; a module has no such confirmation yet.
+name when every entry is taken (`FloorsFull`). With no boot record to read
+(no boot volume, or a lost BOOTMETA) every module is refused, epoch 0 too
+(`FloorUnknown`): a module needs a floor to be judged. The floor rises
+only after the module's entry has returned success: MAP_X records the
+epoch for the task and the text, and the host confirms the start with
+`DOMAIN_MODULE_STARTED` (ring 0 raises it from the host itself). A
+failed entry, or a host that exits first, leaves the floor as it was; the
+exit leaves one refusal record per start it never confirmed. The
+floor so admitted is held until the boot-good mark and rises in one
+BOOTMETA write with the other floors; a module admitted after the
+confirmed boot raises it at once. A
+store that could not keep the floor stops the module under Kconfig
+`AZ_MODULE_FLOOR_STRICT` (`Refusal::Floor`); otherwise the module runs, the
+failure is a refusal record and a sticky mark. A crash between the entry's
+success and the store leaves the floor one start behind. The OTA floor waits
+for a confirmed boot; a module's floor waits for its start.
 Without Kconfig `BOOT_SLOTS` there is no BOOTMETA and no floor is kept: the
 boot says so (`[AZ] no BOOT_SLOTS`). BOOTMETA is advisory against whoever
 can write the volume, as it is for the update's floors.
@@ -312,7 +323,9 @@ host loads, built once for both rings, and the same lifecycle
   A module whose `hardening` lacks a defence the kernel was built with
   (`A64_BTI`, `A64_PAUTH`, `X86_CET_IBT` not `n`; `X86_MIT_SPECTRE_V2` =
   probe, the thunk build) is refused before anything is written
-  (`Refusal::Hardening`, the missing bits); a ring-3 host requires none.
+  (`Refusal::Hardening`, the missing bits); a ring-3 host requires the
+  defences its own build has (`azos_azmod::defences`; riscv64 needs
+  `RV_ZICFILP_NEVER`).
   The byte is the signer's attestation of its build: the host checks
   landing pads only at the entry and the class exports and `RETURN_SIGNED`
   not at all, so it is as trustworthy as the module key. A new bit is a new
@@ -337,8 +350,8 @@ host loads, built once for both rings, and the same lifecycle
   then is the text flipped to read-execute (`kmod_set_exec`: each leaf read
   back, every CPU's TLB entry shot down, the data cache cleaned and every
   CPU's instruction fetch synchronised). The RAM map is the frames' only
-  mapping, so the sealed text has no writable alias. The floor rises at the
-  seal, as at MAP_X.
+  mapping, so the sealed text has no writable alias. The floor rises when the
+  host reports the entry's success, not at the seal.
 - **Calls.** The kernel calls the entry and the class exports indirectly,
   each checked to be a landing pad before the seal; a kit call is a direct
   branch to the kit's kernel backend (`kernel/src/az_ring0.rs`: the I2C
@@ -377,7 +390,9 @@ stubs decoded on every ISA), `unbound_text_is_refused` (canary
 `text-unbound-canary`); QEMU `drivers: .az text changed refused` (runtime
 canary `lx-postreloc-tamper` flips a bit after relocation). Rollback:
 `azmod-tests` `rolled_back_module_is_refused` (canary
-`floor-ignored-canary`), `ota-tests` `a_module_floor_only_rises` (canary
+`floor-ignored-canary`), `floor_rises_after_the_entry` (canary
+`floor-before-entry-canary`), `strict_posture_stops_unkept` (canary
+`unkept-floor-ignored-canary`), `ota-tests` `a_module_floor_only_rises` (canary
 `update-canary-mod-floor`), `a_full_floor_store_refuses`; QEMU `drivers: .az
 below its floor refused` (two boots of one disk with BOOT_SLOTS).
 
@@ -388,7 +403,8 @@ byte for byte, canary `ring0-bound-base-canary`), `ring0_kit_calls_are_direct`,
 `ring0_unload_revokes_all` (canary `ring0-unload-keeps-grant-canary`),
 `ring0_replace_swaps_slots`, `ring0_refuses_linked_only` (canary
 `placement-ignored-canary`), `ring0_needs_landing_pads`,
-`ring0_refuses_weaker_module` (canary `hardening-ignored-canary`),
+`ring0_refuses_weaker_module`, `ring3_refuses_weaker_module`,
+`riscv64_ring3_needs_the_option` (canary `hardening-ignored-canary`),
 `ring0_far_stub_needs_retpoline` (the far x86_64 stub, canary
 `far-stub-bare-canary` on `ring0_kit_calls_are_direct`); QEMU (`drvkaz_row`)
 `drivers: INA219.AZ in ring 0` (load, readings, then replace, unload and

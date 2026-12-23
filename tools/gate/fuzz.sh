@@ -47,6 +47,7 @@ set -uo pipefail
 AZOS_OUT="${AZOS_OUT:-$(python3 "$(dirname "$0")/../lib/out_dir.py")}"; export AZOS_OUT
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+. "$REPO_ROOT/tools/lib/kconfiglib.sh"
 CARGO="${CARGO:-cargo}"
 FUZZ_SECS="${FUZZ_SECS:-}"
 FUZZ_SEED="${FUZZ_SEED:-}"
@@ -67,6 +68,7 @@ elf:elf_load
 topology:topology_toml
 companion-link:link_frames
 fs:fat32_image
+fs:azvol_image
 net:eth_frame
 net:dhcp_dns
 net:tcp_segment
@@ -76,6 +78,7 @@ usb:usb_desc
 seclog:seclog_export
 pkg:azpkg
 estop-ingress:estop_ingress
+crypto:keyset_record
 "
 
 die() { echo "fuzz.sh: $*" >&2; exit 2; }

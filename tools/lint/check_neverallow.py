@@ -19,7 +19,8 @@ cargo features of the kernel it asks for (tools/build/kconfig_to_cargo.py) are
 followed through kernel/Cargo.toml to the `azos_topology/...` features they
 turn on, which is what `make topology-files` does with `cargo tree`; the rows
 only a kernel of one ISA declares come with `emit-target-<isa>`. The checker
-runs under that configuration's `.config` (the image's domain, the limits).
+(built `verdict-only`: it signs nothing, so it stands in for a program that
+is not built) runs under that configuration's `.config` (the image's domain, the limits).
 `azos_limits` refuses a configuration whose sizes cannot be a kernel (a heap
 as large as the RAM, say); the topology does not read those sizes, so such a
 configuration is checked under the same `.config` with the failing size symbols
@@ -397,7 +398,7 @@ def run_checker(cfg_path, features, files=(), key=None):
     """`(returncode, output)` of topo_neverallow built for this configuration."""
     env = dict(os.environ, KCONFIG_CONFIG=os.path.abspath(cfg_path), CARGO_TARGET_DIR=target_dir(key))
     feats = " ".join(f if f in ("dev-key",) or f.startswith("emit-target-") else f"azos_topology/{f}"
-                     for f in features)
+                     for f in (*features, "verdict-only"))
     exe, failure = checker_binary(cfg_path, feats, env)
     if failure:
         return failure

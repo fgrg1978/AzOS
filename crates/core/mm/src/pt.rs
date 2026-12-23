@@ -14,18 +14,29 @@ pub fn pt_cas(slot: &AtomicU64, seen: u64, new: u64) -> Result<u64, u64> {
     slot.compare_exchange(seen, new, Ordering::AcqRel, Ordering::Acquire)
 }
 
-/// Replaces the word with `new(word)` while `want(word)` holds, again when another writer (the MMU setting accessed or dirty) changed it first.
-/// `Some(word)` is the one replaced, `None` that `want` no longer holds.
+/// Replaces the word with `next(word)`, again on the word found when another writer (the MMU setting accessed or dirty, a fault, reclaim) changed it first.
+/// `Some(word)` is the one replaced, `None` that `next` refused the word it saw.
 #[inline]
-pub fn pt_update(slot: &AtomicU64, want: impl Fn(u64) -> bool, new: impl Fn(u64) -> u64) -> Option<u64> {
-    let mut w = slot.load(Ordering::Acquire);
-    while want(w) {
-        match pt_cas(slot, w, new(w)) {
+pub fn pt_replace(slot: &AtomicU64, next: impl Fn(u64) -> Option<u64>) -> Option<u64> {
+    pt_replace_from(slot, slot.load(Ordering::Acquire), next)
+}
+
+/// The caller already inspected the first word (for example to bind a write grant to its frame).
+#[inline]
+pub(crate) fn pt_replace_from(slot: &AtomicU64, mut w: u64, next: impl Fn(u64) -> Option<u64>) -> Option<u64> {
+    while let Some(new) = next(w) {
+        match pt_cas(slot, w, new) {
             Ok(_) => return Some(w),
             Err(now) => w = now,
         }
     }
     None
+}
+
+/// [`pt_replace`] with the replacement computed apart from the condition.
+#[inline]
+pub fn pt_update(slot: &AtomicU64, want: impl Fn(u64) -> bool, new: impl Fn(u64) -> u64) -> Option<u64> {
+    pt_replace(slot, |w| want(w).then(|| new(w)))
 }
 
 #[inline(always)]

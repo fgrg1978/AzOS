@@ -64,13 +64,10 @@ fn census_sweep() {
         );
     }
     for i in 0..MAX_TASKS {
-        let reapable = unsafe {
-            let t = &*core::ptr::addr_of!(super::TASKS[i]);
-            let w = t.state_word.load(Ordering::Acquire);
-            super::TASK_VALID[i].load(Ordering::Relaxed)
-                && w & WAKE_STAMP != 0
-                && state_of(w) == super::TaskState::Blocked
-        };
+        let w = super::task_ref(i).state_word.load(Ordering::Acquire);
+        let reapable = super::TASK_VALID[i].load(Ordering::Relaxed)
+            && w & WAKE_STAMP != 0
+            && state_of(w) == super::TaskState::Blocked;
         if !reapable || marked(i) {
             continue;
         }

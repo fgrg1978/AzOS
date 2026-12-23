@@ -25,7 +25,7 @@ pub(crate) fn run() {
     };
     let name = &MAPPED[1..];
     let seeded = match sys::fs::open_at(root, name, sys::OpenFlags::WRITE | sys::OpenFlags::CREATE) {
-        Ok(f) => sys::fs::write(f.as_ref(), SEED).map_or(-1, |n| n as isize),
+        Ok(f) => sys::fs::write_at(f.as_ref(), 0, SEED).map_or(-1, |n| n as isize),
         Err(e) => e.word(),
     };
     report(b"filemap: the scratch file holds its seed", seeded == SEED.len() as isize, seeded);
@@ -45,7 +45,7 @@ pub(crate) fn run() {
         let at = at as u64;
         let live = takes(at, SEED.len() as u64);
         report(b"filemap: the kernel reads the live mapping", live == SEED.len() as isize, live);
-        let stored = sys::invoke(hello.raw(), NODE_READ, [at, HELLO_LEN, 0, 0]).0;
+        let stored = sys::invoke(hello.raw(), NODE_READ, [at, HELLO_LEN, 0 /* the file's first byte */, 0]).0;
         report(b"filemap: the kernel stores through the mapping", stored == HELLO_LEN as isize, stored);
         let shown = takes(at, HELLO_LEN);
         report(b"filemap: the kernel reads the stored bytes", shown == HELLO_LEN as isize, shown);

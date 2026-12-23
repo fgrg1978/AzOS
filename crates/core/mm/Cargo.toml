@@ -23,6 +23,11 @@ azos_decision = { workspace = true }
 # Sealed frame runs (`sealed`): the system image's window, the Linux
 # runtime's shared segments and the Linux vDSO object. Off, nothing is sealed and no frame is one.
 sealed = []
+# Kconfig PERSONALITY_LINUX and PERSONALITY_FOREIGN: a process copies itself (`fork`): the copy-on-write
+# walk of `cow`, the inherited shared mappings and pipe ends of `memobj`. Off (and without `ktest`),
+# a native kernel carries none of it.
+personality-linux = []
+personality-foreign = []
 # Kconfig AZ_MODULES_KERNEL: the pool `.az` modules are loaded into ring 0 from
 # (src/vmm_kmod.rs), reserved at boot, its text flipped RW <-> RX per module.
 kmod = []
@@ -52,6 +57,12 @@ kheap-census = []
 kheap-token-canary = []
 kheap-guard-hold-canary = []
 exec-reclaim-canary = []
+# The kernel's last resort ignores the pressure service's last act (src/last_resort.rs).
+kernel-kills-while-service-alive-canary = []
+# The silence of a frozen service counts (hold does nothing).
+last-resort-hold-noop-canary = []
+# A gap of more than two deadlines between looks keeps the old clock.
+last-resort-gap-ignored-canary = []
 # A range unmap holds its frames on the stack, one shootdown per 32 pages;
 # `a_release_unmaps_a_region_with_one_shootdown_per_batch` goes red.
 unmap-stack-batch-canary = []
@@ -87,6 +98,8 @@ kmem-cache-cross-type-canary = []
 kmem-preload-canary = []
 # Reaped stack slots are reused without the TLB invalidation on every CPU (the `kstack reuse` ktest goes red).
 kstack-reuse-no-shootdown-canary = []
+pmm-counters = []
+pcp-miss-uncounted-canary = ["pmm-counters"]
 pcp-refill-canary = []
 pcp-drain-canary = []
 frame-index-canary = []
@@ -98,6 +111,12 @@ pmm-inflight-canary = []
 # a frame no free takes (host rows, tests/host/mm-tests and syscall-tests).
 pmm-claim-reserved-canary = []
 pmm-bad-free-uncounted-canary = []
+bad-free-unrecorded-canary = []
+# Kconfig `PMM_PAGE_OWNER`: the allocating site and Domain in every frame descriptor (`page_owner.rs`).
+page-owner = []
+page-owner-unrecorded-canary = ["page-owner"]
+page-owner-live-canary = ["page-owner"]
+kheap-refused-give-canary = []
 teardown-owns-any-canary = []
 # Canary only: the frame budget's charge tests the limit and stores in two steps (host row, tests/host/mm-tests).
 budget-racy-charge-canary = []
@@ -147,6 +166,9 @@ phys-memtype-canary = []
 # Host-suite canary: a fork inverts what a physical range says about being
 # inherited: `syscall-tests` phys_ranges.rs.
 phys-inherit-ignored-canary = []
+# Host-suite canaries: a sealed range is not held (`SealSet::overlaps`), a fork's child does not inherit the seals: `syscall-tests` relro_seal.rs.
+seal-ignored-canary = []
+fork-seal-dropped-canary = []
 # Host-suite canary: a fork's walk passes no mapping of the parent's:
 # `syscall-tests` mmap_guards.rs.
 fork-passes-nothing-canary = []
@@ -191,15 +213,26 @@ fault-block-leaf-canary = []
 # frame about to be freed: `mm-tests` marker_pte.rs
 # `a_failed_store_writes_no_leaf_for_a_slot_that_is_not_its_own` fails.
 keep-leaf-first-canary = []
+# Canary: the age table takes the minimum size whatever the RAM:
+# `age_table_follows_the_ram` fails.
+age-table-fixed-canary = []
 # Host-suite canary: a fork's hold on its parent ends with the walk, before the
 # child's mappings are cloned, so a sibling's restore or the reclaimer's store
 # runs while the markers are copied: `syscall-tests` pte_truth.rs fork rows fail.
 fork-hold-canary = []
+mega-cow-no-split-canary = []
+fork-demotes-canary = []
 # Host-suite canary: a restore that was supplying when a fork began holding
 # the space installs during the hold, so the child's copy of the markers
 # misses the page: `syscall-tests` pte_truth.rs
 # `a_restore_begun_before_the_fork_does_not_install_during_it` fails.
 fork-install-recheck-canary = []
+loan-lost-kills-canary = []
+loan-lost-aliases-canary = []
+loan-record-reaped-canary = []
+loan-restore-kills-canary = []
+loan-publish-any-address-canary = []
+loan-taken-at-install-kills-canary = []
 # Host-suite canary: the install of a fault believes the mapping its lookup
 # found, so a page `munmap` released while the fault supplied it is installed
 # after the release: `syscall-tests` pte_truth.rs
@@ -270,10 +303,36 @@ uaccess-race-canary = []
 # like any other, so a touch of a reserved page at the Domain's limit dies for
 # its table: `syscall-tests`' `table_promised` fails.
 table-refusable-canary = []
+# Canary: `pager`'s fault never takes a 64 KiB run (Kconfig `MM_ANON_RUNS`
+# off): `syscall-tests`' `anon_runs` `anon_fault_maps_whole_run` fails.
+anon-run-off-canary = []
+# Canary: the fork's clone leaves a parent leaf in its run while it shares
+# the page copy-on-write: `anon_runs` `fork_splits_a_run` fails.
+fork-run-kept-canary = []
+# Canary: the reclaimer takes a page of a run without splitting the run, and
+# refuses it: `anon_runs` `reclaim_takes_run_members` fails.
+reclaim-run-kept-canary = []
+# Canary: the reclaimer splits a run before it takes the space's lock, so an
+# ended or paused space is split too: `anon_runs`
+# `reclaim_split_follows_checks` fails.
+reclaim-split-early-canary = []
+# Canary: a change that meets a member another CPU has parked reads it as
+# absent: `anon_runs` `change_waits_for_parked_member` fails.
+contig-run-raw-read-canary = []
+contig-run-parked-return-canary = []
+# Canary: a take refused after it split a run does not shoot the run down:
+# `anon_runs` `refused_take_shoots_split` fails.
+reclaim-refused-split-unshot-canary = []
+# Compaction lifts a page of a run and does not shoot the split run down.
+compact-split-unshot-canary = []
+# Canary: the space's teardown frees the frame a run's word names for every
+# member: `anon_runs` `teardown_frees_each_member` fails.
+teardown-run-base-canary = []
 # Canary (front uaccess-mmio-buffer): `vmm::kernel_reaches` answers `true`,
 # so a user device window passes the user walk again: `syscall-tests`'
 # `uaccess_mmio` and ktest `uaccess_refuses_a_user_device_window` fail.
 uaccess-mmio-canary = []
+parked-walk-waits-canary = []
 # Canary only (DEMANDPAGE): the fault path never asks the pagers, so
 # the first touch of a page of a mapping (`mmap`, `brk`) kills the task (and a
 # kernel copy into one fails). Host rows in syscall-tests must go red.
@@ -293,9 +352,13 @@ image-share-all-canary = []
 # fork child's mprotect(RW) writes its parent's page. The `linux: fork child
 # mprotect` rows and syscall-tests `mprotect_shared` must go red.
 mprotect-shared-canary = []
+protect-mega-single-cas-canary = []
+rewrite-leaf-store-canary = []
 vdso-write-canary = []
 # Gate canary (syscall-tests `receipt_page`): a receipt is written into a page another task owns.
 vdso-receipt-any-owner-canary = []
+# Gate canary (syscall-tests `vdso_cpus`): the publisher leaves the system call word of the per-task page unwritten.
+vdso-syscalls-unpublished-canary = []
 # SYSCALL_VDSO_ONLY: the vDSO code page can be unmapped (its gate row must fail).
 vdso-code-unmap-canary = []
 # Canary only (Kconfig PMM_TYPE_ZONES): `pmm::free` drops a zoned frame's tag and
@@ -306,7 +369,9 @@ zone-share-canary = []
 # A `ktest` kernel runs the frame zones whatever Kconfig PMM_TYPE_ZONES says
 # (as LOCKDEP_KTEST does for lockdep): `mm_zone_no_cross_type_reuse` and its
 # canary row need them on in the gate's ktest build.
-ktest = []
+ktest = ["lockdep"]
+# Kconfig LOCKDEP: a shootdown knows its caller, for the report that names it.
+lockdep = []
 # Canary only (Kconfig MM_SWAP_BACKEND): the swap-out storm asks the pool for a
 # segment as if no Domain were pinned. Host rows in tests/host/mm-tests (swap.rs).
 swap-pinned-canary = []
@@ -322,6 +387,75 @@ storm-ignore-locked-canary = []
 # A storm cut short by a full pool does not go on below the high watermark
 # (host row, tests/host/mm-tests).
 storm-no-resume-canary = []
+# The slow allocation path leaves the free count unchecked: no reclaim kick (host row, tests/host/mm-tests).
+reclaim-kick-ignored-canary = []
+# A storm for system-wide pressure asks only a Domain over its own high watermark.
+storm-own-limit-only-canary = []
+# A fault that finds no frame fails at once instead of waiting for reclaim.
+alloc-no-wait-canary = []
+# Compaction treats a pinned frame as one it may move.
+compact-moves-pinned-canary = []
+# Compaction copies a page before the CPUs have dropped their translations of it.
+compact-copy-first-canary = []
+# A block goes back whole with any allocated frame in it taken as the pass's own.
+compact-merge-any-canary = []
+# A Domain's stall clock does not run while its tasks wait for memory.
+stall-not-counted-canary = []
+numa-node-ignored-canary = []
+numa-node-unchecked-canary = []
+numa-merge-across-canary = []
+# A firmware domain number is the node number: a sparse numbering puts memory on the wrong node.
+numa-domain-sparse-canary = []
+# Every node's lists wait behind one lock.
+numa-one-lock-canary = []
+# Refills and runs start at node 0, not at the caller's node.
+numa-home-ignored-canary = []
+numa-cpu-id-ignored-canary = []
+numa-limit-ignored-canary = []
+# The total of free frames is read while allocations run.
+numa-freeze-ignored-canary = []
+stall-old-seat-canary = []
+stall-average-stalls-canary = []
+compact-free-giveup-canary = []
+# The way back of a lifted page that was unmapped meanwhile frees its frame with no shootdown.
+compact-undo-no-shoot-canary = []
+mte-retag-off-canary = []
+mte-neighbour-canary = []
+# A real-time task waits for reclaim like any other.
+rt-alloc-waits-canary = []
+# A sleeper counts the reclaim pass already running as the one it waited for.
+reclaim-stale-pass-canary = []
+alloc-full-queue-spins-canary = []
+# A pass is judged by the free level after it, not by what it freed.
+reclaim-level-judged-canary = []
+# A re-attach keeps the key of the attach before it.
+swap-key-reuse-canary = []
+# A detach gives the extents back without waiting for the steps in flight.
+swap-detach-no-drain-canary = []
+# A detach stops the writing steps before it looks for a parked segment.
+swap-detach-closes-first-canary = []
+# A detach keeps waiting after the caller said to stop.
+swap-detach-waits-forever-canary = []
+# A detach that gave up leaves the writing steps stopped.
+swap-detach-stays-closing-canary = []
+# A detach wipes the tag key and leaves the cipher key.
+swap-detach-keeps-key-canary = []
+# A held area still takes steps.
+swap-hold-lets-steps-in-canary = []
+# A hold does not wait for the steps on the medium.
+swap-hold-no-drain-canary = []
+# A placed run starts at its block's first frame.
+buddy-run-block-only-canary = []
+# A stopping CPU keeps its frame cache (`cpu_cache_stop` does nothing).
+cpu-cache-kept-canary = []
+# A retirement that found the frame busy is not remembered.
+retire-busy-forgotten-canary = []
+# Extents outside the volume's partition are accepted.
+swap-extent-unchecked-canary = []
+swap-claim-shared-canary = []
+swap-hold-any-row-canary = []
+# Extents attach without a grant from the topology.
+swap-path-attach-canary = []
 # A store takes the last resident slot, which a restore wrote a segment out for.
 swap-no-restore-slot-canary = []
 # A swap step told Busy rings the faults that wait for a step to end.
@@ -332,6 +466,7 @@ swap-busy-rings-canary = []
 memobj-move-keeps-map-canary = []
 memobj-share-no-narrow-canary = []
 memobj-charge-stays-canary = []
+memobj-move-refusal-ignored-canary = []
 memobj-protect-max-canary = []
 file-private-lease-ignored-canary = []
 file-lease-child-unshared-canary = []
@@ -350,6 +485,23 @@ contain-holder-skipped-canary = []
 contain-booked-as-given-canary = []
 contain-asked-ignored-canary = []
 contain-dirty-skipped-canary = []
+hw-dirty-ignored-canary = []
+clean-no-shootdown-canary = []
+scan-unmarked-canary = []
+scan-early-clear-canary = []
+fill-after-cut-canary = []
+readahead-waste-ignored-canary = []
+readahead-off-canary = []
+cache-share-ignored-canary = []
+memobj-table-fixed-canary = []
+page-map-inline-only-canary = []
+page-map-out-bit-lost-canary = []
+kernel-word-unmarked-canary = []
+kernel-word-uncharged-canary = []
+unmap-dirty-ignored-canary = []
+unmap-all-dirty-canary = []
+span-file-page-canary = []
+kernel-store-unmarked-canary = []
 contain-worker-trusts-edge-canary = []
 memobj-cow-no-break-canary = []
 memobj-no-kernel-map-canary = []
@@ -375,10 +527,16 @@ memobj-release-at-thread-exit-canary = []
 memobj-sweep-no-hook-canary = []
 memobj-sweep-no-retain-canary = []
 memobj-sweep-every-domain-canary = []
+memobj-sweep-rights-ignored-canary = []
+memobj-sweep-max-write-kept-canary = []
 memobj-purge-held-canary = []
 memobj-purge-kernel-held-canary = []
 memobj-purge-locked-canary = []
 swappable-ignored-canary = []
+swap-opaque-canary = []
+protect-short-count-canary = []
+memobj-share-split-canary = []
+memobj-create-no-reap-canary = []
 object-mapper-pin-canary = []
 swap-rmap-skip-canary = []
 swap-building-gone-canary = []
@@ -398,6 +556,8 @@ booking-wake-skipped-canary = []
 clone-install-ignored-canary = []
 swap-exec-stale-canary = []
 swappable-volatile-canary = []
+# Gate canary (syscall-tests mo_create_refusals): every reason a create or a MOVE is refused for reads as the allocator's (memobj.rs, refused).
+memobj-refusals-alike-canary = []
 swap-transit-ignored-canary = []
 swap-put-back-lost-canary = []
 swap-discharge-all-canary = []
@@ -427,3 +587,8 @@ memobj-inherit-unmarked-canary = []
 # shm word and a private word evict each other's
 # (a_process_alternating_a_shm_word_and_a_private_word_keeps_both_answers).
 memobj-resolve-one-answer-canary = []
+retire-ignored-canary = []
+# A merged block is looked at, not claimed: a frame retired after the look is freed.
+merge-held-late-store-canary = []
+retire-no-cap-canary = []
+scrub-skip-canary = []

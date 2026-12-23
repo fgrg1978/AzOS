@@ -9,3 +9,6 @@ description = "Degrade taxonomy and speed-ceiling mapping. Dep-free leaf crate; 
 [dependencies]
 
 [dev-dependencies]
+
+[lints]
+workspace = true

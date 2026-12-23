@@ -8,6 +8,7 @@
 #[allow(dead_code, reason = "shared by source with the kernel drivers, which use the rest")]
 mod fmt;
 
+use super::ops::{self, pa};
 use crate::state::{SpinLock, HYP};
 use azos_hyp_api::{
     its_init_error, its_vector_error, mmio_store, rd_has_vlpi_frame, rd_write_refused, RD_FRAME_SHIFT, RD_VLPI_FRAME, Kind, DENIED, INVALID, INV_ITS, ITS_DEVICES_MAX,
@@ -56,27 +57,6 @@ static LOCK: SpinLock = SpinLock::new();
 static mut ST: State = State { its: 0, rd: 0, stride: 0, ncpu: 0, wr: 0, target: 0, ndev: 0, devs: [0; ITS_DEVICES_MAX as usize] };
 static UP: AtomicU64 = AtomicU64::new(0);
 
-fn pa<T>(p: *const T) -> u64 {
-    p as u64
-}
-
-fn r32(a: u64) -> u32 {
-    // SAFETY: a register of the GIC, mapped Device in the monitor's map.
-    unsafe { core::ptr::read_volatile(a as *const u32) }
-}
-fn r64(a: u64) -> u64 {
-    // SAFETY: as `r32`.
-    unsafe { core::ptr::read_volatile(a as *const u64) }
-}
-fn w32(a: u64, v: u32) {
-    // SAFETY: as `r32`.
-    unsafe { core::ptr::write_volatile(a as *mut u32, v) }
-}
-fn w64(a: u64, v: u64) {
-    // SAFETY: as `r32`.
-    unsafe { core::ptr::write_volatile(a as *mut u64, v) }
-}
-
 fn wait_for(mut cond: impl FnMut() -> bool) -> bool {
     for _ in 0..ITS_MAX_SPINS {
         if cond() {
@@ -94,23 +74,23 @@ fn submit(st: &mut State, cmd: ItsCommand) {
         for (i, w) in cmd.iter().enumerate() {
             core::ptr::write_volatile(q.add(i), *w);
         }
-        core::arch::asm!("dsb ishst");
     }
+    ops::publish();
     st.wr = (st.wr + 32) % 4096;
-    w64(st.its + regs::GITS_CWRITER as u64, st.wr as u64);
+    ops::write64(st.its + regs::GITS_CWRITER as u64, st.wr as u64);
 }
 
 fn drain(st: &mut State) -> bool {
     submit(st, cmd_sync(st.target));
     let (its, wr) = (st.its, st.wr as u64);
-    wait_for(|| r64(its + regs::GITS_CREADR as u64) == wr)
+    wait_for(|| ops::read64(its + regs::GITS_CREADR as u64) == wr)
 }
 
 /// Call once, before stage-2 is locked.
 pub fn init(its_base: u64, rd_base: u64, a3: u64) -> i64 {
     let (stride, ncpu) = (a3 & 0xffff_ffff, a3 >> 32);
     let (hole, hole_end) = super::s2::monitor_range();
-    if its_init_error(its_base, rd_base, stride, ncpu, hole, hole_end, super::mmu::DEVICE_GIBS).is_some() {
+    if its_init_error(its_base, rd_base, stride, ncpu, hole, hole_end, super::DEVICE_GIBS).is_some() {
         return INVALID;
     }
     LOCK.lock();
@@ -132,28 +112,28 @@ fn init_locked(its: u64, rd: u64, stride: u64, ncpu: u64) -> i64 {
     let st = unsafe { &mut *core::ptr::addr_of_mut!(ST) };
     *st = State { its, rd, stride, ncpu, wr: 0, target: 0, ndev: 0, devs: [0; ITS_DEVICES_MAX as usize] };
     let ctlr = its + regs::GITS_CTLR as u64;
-    if !wait_for(|| r32(ctlr) & regs::GITS_CTLR_QUIESCENT != 0) {
+    if !wait_for(|| ops::read32(ctlr) & regs::GITS_CTLR_QUIESCENT != 0) {
         return NOT_SUPPORTED;
     }
-    let typer = r64(its + regs::GITS_TYPER as u64);
+    let typer = ops::read64(its + regs::GITS_TYPER as u64);
     if !typer_plpis(typer) {
         return NOT_SUPPORTED;
     }
     let hcc = typer_hcc(typer);
-    w64(its + regs::GITS_CBASER as u64, cbaser_value(pa(core::ptr::addr_of!(CMDQ)), 0, true));
-    w64(its + regs::GITS_CWRITER as u64, 0);
+    ops::write64(its + regs::GITS_CBASER as u64, cbaser_value(pa(core::ptr::addr_of!(CMDQ)), 0, true));
+    ops::write64(its + regs::GITS_CWRITER as u64, 0);
     // The BASER that resets with type `ty` receives `table`. The index is read off the register, not assumed.
     let give = |ty: u8, table: u64, entries: usize| -> bool {
         for n in 0..8u64 {
             let off = its + regs::GITS_BASER0 as u64 + n * 8;
-            let reset = r64(off);
+            let reset = ops::read64(off);
             if baser_type(reset) != ty {
                 continue;
             }
             if entries * baser_entry_size(reset) as usize > 4096 {
                 return false;
             }
-            w64(off, baser_value(reset, table, 0, true));
+            ops::write64(off, baser_value(reset, table, 0, true));
             return true;
         }
         false
@@ -164,14 +144,14 @@ fn init_locked(its: u64, rd: u64, stride: u64, ncpu: u64) -> i64 {
     if hcc == 0 && !give(BASER_TYPE_COLLECTION, pa(core::ptr::addr_of!(COLTAB)), 1) {
         return NOT_SUPPORTED;
     }
-    w32(ctlr, r32(ctlr) | regs::GITS_CTLR_ENABLE);
-    w64(rd + GICR_PROPBASER_OFF as u64, propbaser_value(prop_pa, LPI_ID_BITS));
-    w64(rd + GICR_PENDBASER_OFF as u64, pendbaser_value(pend_pa, true));
-    if !wait_for(|| r32(rd) & GICR_CTLR_RWP == 0) {
+    ops::write32(ctlr, ops::read32(ctlr) | regs::GITS_CTLR_ENABLE);
+    ops::write64(rd + GICR_PROPBASER_OFF as u64, propbaser_value(prop_pa, LPI_ID_BITS));
+    ops::write64(rd + GICR_PENDBASER_OFF as u64, pendbaser_value(pend_pa, true));
+    if !wait_for(|| ops::read32(rd) & GICR_CTLR_RWP == 0) {
         return NOT_SUPPORTED;
     }
-    w32(rd, r32(rd) | GICR_CTLR_ENABLE_LPIS);
-    let rd_typer = r64(rd + 0x0008);
+    ops::write32(rd, ops::read32(rd) | GICR_CTLR_ENABLE_LPIS);
+    let rd_typer = ops::read64(rd + 0x0008);
     st.target = if typer_pta(typer) {
         collection_target_rdbase(rd)
     } else {
@@ -226,8 +206,8 @@ pub fn map_vector(a1: u64, lpi: u64) -> i64 {
         unsafe {
             let b = (core::ptr::addr_of_mut!(PROP) as *mut u8).add((lpi - LPI_INTID_BASE as u64) as usize);
             core::ptr::write_volatile(b, lpi_config_byte(LPI_DEFAULT_PRIORITY, true));
-            core::arch::asm!("dsb ishst");
         }
+        ops::publish();
         // Canary `hyp-its-skip-mapti-canary`: the event never resolves to the LPI.
         if !cfg!(feature = "hyp-its-skip-mapti-canary") {
             submit(st, cmd_mapti(dev, event as u32, lpi as u32, 0));
@@ -280,21 +260,10 @@ pub fn rd_write(regs: *mut u64, esr: u64, ipa: u64) -> bool {
     // SAFETY: `regs` holds x0..x30 as the vector saved them; Rt 31 is XZR.
     let value = if rt == 31 { 0 } else { unsafe { *regs.add(rt as usize) } };
     if rd_write_refused((ipa - st.rd) / st.stride, (ipa - st.rd) % st.stride, value) {
-        let mpidr: u64;
-        unsafe { core::arch::asm!("mrs {}, MPIDR_EL1", out(reg) mpidr) };
-        crate::record(Kind::MmioRefused, (mpidr & 0xff) as u32, esr, ipa, value);
+        crate::record(Kind::MmioRefused, (ops::mpidr() & 0xff) as u32, esr, ipa, value);
     } else {
-        // SAFETY: a register of the redistributor, Device in the monitor's map.
-        unsafe {
-            match size {
-                1 => core::ptr::write_volatile(ipa as *mut u8, value as u8),
-                2 => core::ptr::write_volatile(ipa as *mut u16, value as u16),
-                4 => core::ptr::write_volatile(ipa as *mut u32, value as u32),
-                _ => core::ptr::write_volatile(ipa as *mut u64, value),
-            }
-        }
+        ops::store(ipa, size, value);
     }
-    // SAFETY: steps this PE's return address past the trapped store.
-    unsafe { core::arch::asm!("mrs {t}, ELR_EL2", "add {t}, {t}, #4", "msr ELR_EL2, {t}", t = out(reg) _) };
+    ops::skip_insn();
     true
 }

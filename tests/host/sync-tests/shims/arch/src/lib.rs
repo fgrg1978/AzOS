@@ -274,7 +274,20 @@ pub use azos_arch_api::Cpu;
 /// fallback every ISA has (`compare_exchange`, `spin_loop`). The same
 /// bodies a kernel built with RV_ZACAS / RV_ZAWRS / A64_LSE / X86_WAITPKG
 /// all `n` runs, so this suite is the forced-fallback build's host half.
-impl azos_arch_api::SpinWait for HostArch {}
+impl azos_arch_api::SpinWait for HostArch {
+    fn order_device_writes(&self, pinned: bool) {
+        ON_RELEASE.with(|h| {
+            if let Some(f) = h.borrow().as_ref() {
+                f(pinned);
+            }
+        });
+    }
+}
+
+std::thread_local! {
+    /// What a release does where riscv64 orders device writes, on this thread.
+    pub static ON_RELEASE: std::cell::RefCell<Option<Box<dyn Fn(bool)>>> = const { std::cell::RefCell::new(None) };
+}
 pub use azos_arch_api::{CasOrder, SpinWait};
 
 /// `Pmu` for the host: lockdep's hold stamps read the cycle counter, which the

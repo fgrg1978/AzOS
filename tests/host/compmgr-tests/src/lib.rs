@@ -3,6 +3,21 @@
 //! The tree, the plan reader, the scratch and the failure contracts `COMPMGR.ELF`
 //! is built from, driven over a [`World`], a written view and an in-memory tree of files.
 
+/// `azos_libsys` leaves these items out on riscv32; the host builds them all.
+macro_rules! word64 {
+    ($($item:item)*) => { $( $item )* };
+}
+
+/// The close `spawn` gives a returned capability to; nothing is lent here.
+mod caps {
+    pub fn close(_word: azos_abi::cap::HandleWord) -> Result<(), ()> {
+        Ok(())
+    }
+}
+
+#[path = "../../../../crates/core/libsys/src/spawn.rs"]
+pub mod spawn;
+
 #[path = "../../../../userspace/services/compmgr/src/tree.rs"]
 pub mod tree;
 
@@ -20,7 +35,6 @@ mod libsys_pure;
 /// shipped, and the directory calls over an in-memory tree of files.
 pub mod sys {
     pub use crate::libsys_pure::name_beneath;
-    pub use azos_abi::syscall_nr::READDIR_NAME_BYTES;
 
     pub mod targets {
         pub struct Dir;
@@ -35,8 +49,9 @@ pub mod sys {
     impl<T> Copy for CapRef<'_, T> {}
 
     pub mod fs {
-        use super::{targets::Dir, CapRef, READDIR_NAME_BYTES};
+        use super::{targets::Dir, CapRef};
         use azos_abi::call_error::FsError;
+        use azos_abi::fs::{DirItem, NodeKind};
         use std::cell::RefCell;
         use std::collections::{BTreeMap, BTreeSet};
 
@@ -46,8 +61,6 @@ pub mod sys {
         pub struct Files {
             pub nodes: BTreeMap<Vec<u8>, bool>,
             pub no_own_dir: bool,
-            /// Names the listing cuts.
-            pub cut: BTreeSet<Vec<u8>>,
             /// Names whose unlink or rmdir fails.
             pub stuck: BTreeSet<Vec<u8>>,
             pub reads: u32,
@@ -55,11 +68,6 @@ pub mod sys {
 
         thread_local! {
             pub static FILES: RefCell<Files> = RefCell::new(Files::default());
-        }
-
-        pub struct DirEntry {
-            pub is_dir: bool,
-            pub cut: bool,
         }
 
         fn key(name: &[u8]) -> Vec<u8> {
@@ -90,13 +98,13 @@ pub mod sys {
             })
         }
 
+        pub struct Listing<const N: usize> {
+            entries: std::vec::IntoIter<(Vec<u8>, bool)>,
+            last: Vec<u8>,
+        }
+
         /// `.` and `..` first, then the children in name order.
-        pub fn readdir_at(
-            _: CapRef<'_, Dir>,
-            name: &[u8],
-            index: u32,
-            out: &mut [u8; READDIR_NAME_BYTES],
-        ) -> Result<Option<DirEntry>, FsError> {
+        pub fn list<const N: usize>(_: CapRef<'_, Dir>, name: &[u8]) -> Result<Listing<N>, FsError> {
             let k = key(name);
             FILES.with(|f| {
                 let mut f = f.borrow_mut();
@@ -104,16 +112,19 @@ pub mod sys {
                 if f.nodes.get(&k) != Some(&true) {
                     return Err(FsError::NotFound);
                 }
-                let mut list: Vec<(Vec<u8>, bool, bool)> = vec![(b".".to_vec(), true, false), (b"..".to_vec(), true, false)];
-                for (n, &d) in f.nodes.iter().filter(|(n, _)| parent(n) == k.as_slice()) {
-                    list.push((n[k.len() + 1..].to_vec(), d, f.cut.contains(n)));
-                }
-                let Some((leaf, is_dir, cut)) = list.into_iter().nth(index as usize) else { return Ok(None) };
-                let shown = if cut { &leaf[..leaf.len() / 2] } else { &leaf[..] };
-                out.fill(0);
-                out[..shown.len()].copy_from_slice(shown);
-                Ok(Some(DirEntry { is_dir, cut }))
+                let mut list = vec![(b".".to_vec(), true), (b"..".to_vec(), true)];
+                list.extend(f.nodes.iter().filter(|(n, _)| parent(n) == k.as_slice()).map(|(n, &d)| (n[k.len() + 1..].to_vec(), d)));
+                Ok(Listing { entries: list.into_iter(), last: Vec::new() })
             })
+        }
+
+        impl<const N: usize> Listing<N> {
+            pub fn next(&mut self) -> Result<Option<DirItem<'_>>, FsError> {
+                let Some((name, is_dir)) = self.entries.next() else { return Ok(None) };
+                self.last = name;
+                let kind = if is_dir { NodeKind::Dir } else { NodeKind::File };
+                Ok(Some(DirItem { next: 0, size: 0, kind, name: &self.last }))
+            }
         }
 
         fn remove(name: &[u8], dir: bool) -> Result<(), FsError> {
@@ -168,6 +179,7 @@ mod tests {
         spawned: Vec<(String, u32)>,
         /// "" is `/fat`.
         dirs: Vec<String>,
+        files: Vec<String>,
         args: Vec<String>,
         stopped: Vec<u32>,
         log: Vec<(EventKind, String, u32, i32, u8)>,
@@ -183,6 +195,7 @@ mod tests {
                 refuse: HashMap::new(),
                 spawned: Vec::new(),
                 dirs: Vec::new(),
+                files: Vec::new(),
                 args: Vec::new(),
                 stopped: Vec::new(),
                 log: Vec::new(),
@@ -206,6 +219,11 @@ mod tests {
         fn count(&self, k: EventKind, name: &str) -> usize {
             self.log.iter().filter(|e| e.0 == k && e.1 == name).count()
         }
+
+        /// The `code` of the first `Blocked` record of `name`.
+        fn blocked_code(&self, name: &str) -> Option<i32> {
+            self.log.iter().find(|e| e.0 == EventKind::Blocked && e.1 == name).map(|e| e.3)
+        }
     }
 
     impl Host for World {
@@ -219,6 +237,10 @@ mod tests {
             self.next_tid += 1;
             self.spawned.push((name, self.next_tid));
             Ok(self.next_tid)
+        }
+        fn spawn_path(&mut self, file: &[u8], image: &[u8], args: &[u8]) -> Result<u32, i32> {
+            self.files.push(String::from_utf8(file.to_vec()).unwrap());
+            self.spawn(b"", image, args)
         }
         fn stop(&mut self, tid: u32) {
             self.stopped.push(tid);
@@ -277,7 +299,7 @@ mod tests {
         let lazy = f.last() == Some(&"lazy");
         let f = if lazy { &f[..f.len() - 1] } else { f };
         if f.len() < 4 || f.len() > 5 {
-            return Row { image: f.first().copied().unwrap_or("").as_bytes(), restart: b"", serves: b"", needs: b"", dir: b"", args: b"", lazy: false };
+            return Row { image: f.first().copied().unwrap_or("").as_bytes(), restart: b"", serves: b"", needs: b"", dir: b"", path: b"", args: b"", lazy: false, deferred: false };
         }
         Row {
             image: f[0].as_bytes(),
@@ -285,8 +307,10 @@ mod tests {
             serves: f[2].as_bytes(),
             needs: f[3].as_bytes(),
             dir: f.get(4).copied().unwrap_or("").as_bytes(),
+            path: b"",
             args: b"",
             lazy,
+            deferred: false,
         }
     }
 
@@ -297,6 +321,90 @@ mod tests {
     const SESSION: &str = "NAMESD.ELF on-failure endpoint.names -\n\
                            TERMD.ELF on-failure endpoint.term -\n\
                            SH.ELF on-failure - endpoint.names,endpoint.term\n";
+
+    #[test]
+    fn watched_children_sleep_indefinitely() {
+        assert_eq!(sleep_deadline(SEC, None, false), u64::MAX);
+        assert_eq!(sleep_deadline(SEC, Some(3 * SEC), false), 3 * SEC);
+        assert_eq!(sleep_deadline(SEC, Some(0), false), SEC);
+    }
+
+    #[test]
+    fn unwatched_children_bound_sleep() {
+        assert_eq!(sleep_deadline(SEC, None, true), SEC + 20_000_000);
+        assert_eq!(sleep_deadline(SEC, Some(SEC + 1), true), SEC + 1);
+        assert_eq!(sleep_deadline(u64::MAX - 1, None, true), u64::MAX);
+    }
+
+    #[test]
+    fn settled_counts_blocked_rows() {
+        let mut w = World::new();
+        let mut t = load("APP no - -\nLAZY no - - lazy\nA no a b\nB no b a\nBAD no - - unstartable\nMALFORMED", 2, &mut w);
+        assert_eq!(t.settled(), None);
+        t.start_all(&mut w);
+        assert_eq!(t.live_children(), 1);
+        assert_eq!(t.settled(), Some(Settled { started: 1, dormant: 1, blocked: 2, unstartable: 2, pending: 0, of: 6 }));
+        assert!(t.exit(w.tid_of("APP"), 0, &mut w));
+        assert_eq!(t.live_children(), 0);
+        assert_eq!(t.settled().unwrap().started, 1);
+        assert_eq!(load_plan("", false, 2, &mut w).settled(), None);
+    }
+
+    #[test]
+    fn cooldown_defers_settlement() {
+        let mut w = World::new();
+        let mut t = load("SERVER on-failure - -", 2, &mut w);
+        t.start_all(&mut w);
+        for _ in 0..2 {
+            assert!(t.exit(w.tid_of("SERVER"), 1, &mut w));
+        }
+        assert_eq!(t.settled(), None);
+        w.now = t.wake_at().unwrap();
+        t.tick(&mut w);
+        assert_eq!(t.settled().unwrap().started, 1);
+    }
+
+    #[test]
+    fn death_before_first_accept() {
+        use azos_srv_tests::ep_queue::{self, Collected, NO_DONEE};
+
+        for one_for_one in [false, true] {
+            let mut w = World::new();
+            if one_for_one {
+                w.contracts.insert("svc", OnFailure::Restart);
+            }
+            let mut t = load("CLIENT on-failure - svc\nSERVER on-failure svc -", 2, &mut w);
+            t.start_all(&mut w);
+            assert_eq!(w.spawned_names(), ["SERVER", "CLIENT"]);
+            let (server, client) = (w.tid_of("SERVER"), w.tid_of("CLIENT"));
+            const EP: usize = 0;
+            const GEN: u32 = 1;
+            ep_queue::open(EP, GEN, server);
+            let call = ep_queue::call(1, client, EP, GEN, server, 0, [0; 4], 0, NO_DONEE).unwrap();
+            assert_eq!(ep_queue::collect(call, client), Collected::Nothing);
+
+            // The kernel orphans the endpoint and drains it before the exit is reaped.
+            ep_queue::set_owner(EP, GEN, ep_queue::UNCLAIMED);
+            let mut woken = Vec::new();
+            ep_queue::drain(EP, ep_queue::PEER_DIED, server, |c| woken.push(c.caller));
+            assert_eq!(woken, [client]);
+            assert_eq!(ep_queue::collect(call, client),
+                Collected::Done(azos_abi::error::Status::PeerDied.to_syscall_ret() as i32, NO_DONEE));
+
+            assert!(t.exit(server, 1, &mut w));
+            assert_ne!(w.tid_of("SERVER"), server);
+            if one_for_one {
+                assert!(w.stopped.is_empty());
+                assert_eq!(w.tid_of("CLIENT"), client);
+            } else {
+                assert_eq!(w.stopped, [client]);
+                assert_eq!(t.settled(), None);
+                assert!(t.exit(client, 1, &mut w));
+                assert_ne!(w.tid_of("CLIENT"), client);
+            }
+            assert_eq!(t.settled().unwrap().started, 2);
+        }
+    }
 
     #[test]
     fn starts_follow_the_dependencies_the_endpoints_imply() {
@@ -950,11 +1058,13 @@ mod tests {
     fn a_child_is_started_with_the_console_lent() {
         use crate::request;
         use azos_abi::ushell::{Move, Role, SPAWN_F_DIE_WITH_PARENT, SPAWN_F_DOMAIN_CAP};
-        let req = request::child_request();
-        assert_eq!(req.check_shape(), Ok(()));
+        let mut storage = [0u8; azos_abi::ushell::SPAWN_REQ_SIZE + size_of::<Move>()];
+        let raw = request::child_request(&mut storage, &[]).unwrap();
+        let req = azos_abi::ushell::SpawnReq::from_bytes(raw).unwrap();
+        let lent = [Move::from_bytes(&raw[64..]).unwrap()];
+        assert_eq!(req.check_shape(&lent, &[], &[], 32, 4096), Ok(()));
         assert_eq!(req.flags, SPAWN_F_DIE_WITH_PARENT | SPAWN_F_DOMAIN_CAP, "the child's Domain handle is what a stop uses");
-        assert_eq!((req.argv_ptr, req.env_ptr, req.cwd_ptr), (0, 0, 0));
-        let lent = &req.moves[..req.nmoves as usize];
+        assert_eq!((req.argv_bytes, req.pers_bytes), (0, 0));
         assert!(lent.iter().any(|m| *m == Move::console()), "the console is lent");
         assert!(lent.iter().all(|m| m.handle == 0), "no handle is lent");
         assert!(!lent.iter().any(|m| m.role() == Some(Role::In)), "no input");
@@ -973,10 +1083,9 @@ mod tests {
     #[test]
     fn a_server_is_started_with_the_modules_its_row_carries() {
         use crate::request::argv_block;
-        use azos_abi::ushell::SPAWN_ARGV_MAX;
         let rows = [
-            Row { image: b"LXSRV.ELF", restart: b"on-failure", serves: b"-", needs: b"-", dir: b"", args: b"LXBASE.KO:0:2 XZ_DEC.KO:3:5", lazy: false },
-            Row { image: b"OTHER.ELF", restart: b"on-failure", serves: b"-", needs: b"-", dir: b"", args: b"", lazy: false },
+            Row { image: b"LXSRV.ELF", restart: b"on-failure", serves: b"-", needs: b"-", dir: b"", path: b"", args: b"LXBASE.KO:0:2 XZ_DEC.KO:3:5", lazy: false, deferred: false },
+            Row { image: b"OTHER.ELF", restart: b"on-failure", serves: b"-", needs: b"-", dir: b"", path: b"", args: b"", lazy: false, deferred: false },
         ];
         let mut w = World::new();
         let mut t = Tree::new(intensity(3));
@@ -987,14 +1096,14 @@ mod tests {
         t.exit(w.tid_of("LXSRV.ELF"), 1, &mut w);
         assert_eq!(w.args.last().unwrap(), "LXBASE.KO:0:2 XZ_DEC.KO:3:5", "a restart lost the list");
         // The block the kernel takes: the image's name and each module, NUL-ended.
-        let mut buf = [0u8; SPAWN_ARGV_MAX];
+        let mut buf = [0u8; ARGS_MAX + 129];
         let (bytes, argc) = argv_block(b"LXSRV.ELF", rows[0].args, &mut buf).unwrap();
         assert_eq!((bytes, argc), (10 + 14 + 14, 3));
         assert_eq!(&buf[..bytes as usize], b"LXSRV.ELF\0LXBASE.KO:0:2\0XZ_DEC.KO:3:5\0");
         // A list too long for the kernel is refused, never cut.
         let long = vec![b'A'; 600].into_iter().chain([b' ']).chain(vec![b'B'; 600]).collect::<Vec<u8>>();
-        assert_eq!(argv_block(b"X.ELF", &long, &mut buf), None);
-        assert_eq!(argv_block(b"X.ELF", "A ".repeat(16).as_bytes(), &mut buf), None, "more arguments than the kernel takes");
+        assert_eq!(argv_block(b"X.ELF", &long, &mut [0; 1024]), None);
+        assert_eq!(argv_block(b"X.ELF", "A ".repeat(16).as_bytes(), &mut buf).unwrap().1, 17);
     }
 
     /// **The longest module list the kernel hands a server fits every layer.**
@@ -1005,17 +1114,16 @@ mod tests {
     fn the_longest_module_list_fits_every_layer() {
         use crate::request::argv_block;
         use azos_abi::syscall_nr::MODULE_ARG_MAX;
-        use azos_abi::ushell::SPAWN_ARGV_MAX;
         let entry = |c: u8| [c; MODULE_ARG_MAX].to_vec();
         let full: Vec<u8> = (0..azos_limits::LX_MODULES_PER_SERVER as u8).map(|i| entry(b'A' + i)).collect::<Vec<_>>().join(&b' ');
         assert!(full.len() <= ARGS_MAX);
-        let mut buf = [0u8; SPAWN_ARGV_MAX];
+        let mut buf = [0u8; ARGS_MAX + 129];
         let (_, argc) = argv_block(b"LXSRV.ELF", &full, &mut buf).expect("the longest list does not fit a spawn");
         assert_eq!(argc as usize, azos_limits::LX_MODULES_PER_SERVER + 1);
         let over = [&full[..], b" X"].concat();
         let rows = [
-            Row { image: b"LXSRV.ELF", restart: b"on-failure", serves: b"-", needs: b"-", dir: b"", args: &full, lazy: false },
-            Row { image: b"LXOVER.ELF", restart: b"on-failure", serves: b"-", needs: b"-", dir: b"", args: &over, lazy: false },
+            Row { image: b"LXSRV.ELF", restart: b"on-failure", serves: b"-", needs: b"-", dir: b"", path: b"", args: &full, lazy: false, deferred: false },
+            Row { image: b"LXOVER.ELF", restart: b"on-failure", serves: b"-", needs: b"-", dir: b"", path: b"", args: &over, lazy: false, deferred: false },
         ];
         let mut w = World::new();
         let mut t = Tree::new(intensity(3));
@@ -1224,10 +1332,11 @@ mod tests {
         start: u64,
         modules: Vec<String>,
         row: Option<u64>,
+        deferred: bool,
     }
 
     fn view_row(image: &'static str, serves: &'static str, needs: &'static str, start: u64) -> ViewRow {
-        ViewRow { image, serves, needs, start, modules: Vec::new(), row: Some(7) }
+        ViewRow { image, serves, needs, start, modules: Vec::new(), row: Some(7), deferred: false }
     }
 
     fn text(b: &mut Builder<'_, '_>, d: NodeId, name: &str, s: &str) -> Result<NodeId, azos_inspect::Error> {
@@ -1248,6 +1357,7 @@ mod tests {
                 text(b, d, "serves", r.serves)?;
                 text(b, d, "needs", r.needs)?;
                 text(b, d, "dir", "")?;
+                text(b, d, "install", if r.deferred { "deferred" } else { "required" })?;
                 if !r.modules.is_empty() {
                     let m = b.dir(d, "modules")?;
                     for (k, name) in r.modules.iter().enumerate() {
@@ -1279,6 +1389,7 @@ mod tests {
     struct Read {
         got: Result<(), azos_inspect::Error>,
         plan: Box<Plan>,
+        kept: Box<List>,
         notes: Vec<String>,
     }
 
@@ -1288,7 +1399,7 @@ mod tests {
         let got = plan::read(&r, &mut plan, &mut scratch, &mut |image, why| {
             notes.push(format!("{}: {}", String::from_utf8_lossy(image), String::from_utf8_lossy(why)))
         });
-        Read { got, plan, notes }
+        Read { got, plan, kept: scratch, notes }
     }
 
     /// The rows the kernel starts, and those it will not.
@@ -1304,8 +1415,10 @@ mod tests {
             serves: p.serves.as_bytes(),
             needs: p.needs.as_bytes(),
             dir: p.dir.as_bytes(),
+            path: p.path.as_bytes(),
             args: p.modules.as_bytes(),
             lazy: p.lazy,
+            deferred: p.deferred,
         }
     }
 
@@ -1330,6 +1443,54 @@ mod tests {
         assert!(w.spawned.is_empty(), "{:?}", w.spawned);
         assert_eq!((w.count(EventKind::Unstartable, "SRV.ELF"), w.count(EventKind::Blocked, "CLI.ELF")), (1, 1));
         assert!(w.kinds(EventKind::ViewRejected).is_empty(), "the plan was whole");
+    }
+
+    /// A deferred row whose image has not arrived is pending, counted apart from the rows
+    /// the kernel refused, and blocks only what needs it.
+    ///
+    /// **Canary** `compmgr-pending-hard-canary`: a pending row counts as unstartable.
+    #[test]
+    fn pending_blocks_only_dependents() {
+        let mut late = view_row("LATE.ELF", "late", "-", 0);
+        late.deferred = true;
+        let rows = [
+            late,
+            view_row("USER.ELF", "-", "late", 1),
+            view_row("FREE.ELF", "-", "-", 1),
+            view_row("GONE.ELF", "-", "-", 0),
+        ];
+        let v = write_view(&rows, 4, &[]);
+        let r = read_view(&v);
+        assert_eq!(r.got, Ok(()));
+        assert!(r.plan.rows[..r.plan.n].iter().flatten().any(|p| p.deferred && p.image.as_bytes() == b"LATE.ELF"));
+        let mut w = World::new();
+        let mut t = Tree::new(intensity(3));
+        let (rows, unstartable) = rows_of(&r.plan);
+        t.load_with(&rows, &unstartable, r.plan.whole, &mut w);
+        t.start_all(&mut w);
+        assert_eq!(w.spawned.iter().map(|s| s.0.as_str()).collect::<Vec<_>>(), ["FREE.ELF"]);
+        assert_eq!(w.count(EventKind::Pending, "LATE.ELF"), 1);
+        assert_eq!(w.count(EventKind::Unstartable, "LATE.ELF"), 0);
+        assert_eq!(w.count(EventKind::Unstartable, "GONE.ELF"), 1);
+        assert_eq!(w.blocked_code("USER.ELF"), Some(BLOCKED_PENDING));
+        assert_eq!(t.state_of(b"USER.ELF"), Some(State::Blocked));
+        let s = t.settled().unwrap();
+        assert_eq!((s.pending, s.unstartable, s.started, s.blocked, s.of), (1, 1, 1, 1, 4));
+    }
+
+    /// A row that needs a refused row and a pending one is blocked for the refusal, not for the wait.
+    #[test]
+    fn refusal_outranks_pending_row() {
+        let mut late = view_row("LATE.ELF", "late", "-", 0);
+        late.deferred = true;
+        let rows = [late, view_row("GONE.ELF", "gone", "-", 0), view_row("USER.ELF", "-", "late,gone", 1)];
+        let v = write_view(&rows, 3, &[]);
+        let r = read_view(&v);
+        let mut w = World::new();
+        let mut t = Tree::new(intensity(3));
+        let (rows, unstartable) = rows_of(&r.plan);
+        t.load_with(&rows, &unstartable, r.plan.whole, &mut w);
+        assert_eq!(w.blocked_code("USER.ELF"), Some(0));
     }
 
     /// A module list the server cannot be handed keeps the row, not started,
@@ -1474,18 +1635,24 @@ mod tests {
         assert_eq!(left(), ["c", "d", "d/keep"]);
     }
 
-    /// An entry the listing cuts cannot be named, so cannot be removed: the
-    /// scratch is refused, not handed over with it inside.
+    /// An entry whose path is longer than the kernel takes cannot be named, so
+    /// cannot be removed: the scratch is refused, not handed over with it inside.
     ///
-    /// **Canary** `compmgr-scratch-skip-canary`: the entry is passed over and
-    /// the start goes ahead.
+    /// **Canary** `compmgr-scratch-skip-canary`: the entry is passed over.
     #[test]
     fn cut_name_refuses_scratch() {
-        files(&["c/", "c/a/", "c/a/planted"], |f| {
-            f.cut.insert(b"c/a/planted".to_vec());
-        });
+        let mut path = String::from("c/");
+        let mut dirs = vec![path.clone()];
+        while path.len() < azos_abi::syscall_nr::PATH_MAX_BYTES {
+            path.push_str(&"a".repeat(250));
+            path.push('/');
+            dirs.push(path.clone());
+        }
+        let planted = format!("{path}planted");
+        dirs.push(planted.clone());
+        files(&dirs.iter().map(String::as_str).collect::<Vec<_>>(), |_| {});
         assert_eq!(list(&[("C.ELF", "/tmp/c")]).fresh(b"C.ELF"), Err(FsError::NameTooLong));
-        assert!(left().contains(&"c/a/planted".to_string()));
+        assert!(left().contains(&planted));
     }
 
     #[test]
@@ -1521,13 +1688,190 @@ mod tests {
         assert_eq!(list(&[("C.ELF", "/tmp/c")]).fresh(b"C.ELF"), Err(FsError::Denied));
     }
 
-    #[test]
-    fn make_all_names_unmade_scratch() {
-        files(&["b/"], |_| {});
+    /// Make the directories of the view, as the manager does after it read it.
+    fn make_view(v: &[AtomicU64], done: &mut usize) -> Vec<(String, FsError)> {
+        let r = Reader::open(Region::from_atomics(v), Class::Public).unwrap();
         let mut refused = Vec::new();
-        list(&[("A.ELF", "/tmp/q/a"), ("B.ELF", "/tmp/b"), ("C.ELF", "/tmp/c")])
-            .make_all(|image, e| refused.push((String::from_utf8_lossy(image).into_owned(), e)));
-        assert_eq!(refused, [("A.ELF".to_string(), FsError::NotFound)]);
+        plan::make_scratch(&r, done, &mut |image, e| refused.push((String::from_utf8_lossy(image).into_owned(), e))).unwrap();
+        refused
+    }
+
+    #[test]
+    fn make_scratch_names_unmade_scratch() {
+        files(&["b/"], |_| {});
+        let rows = [view_row("A.ELF", "-", "-", 1)];
+        let v = write_view(&rows, 1, &[("A.ELF", Some("/tmp/q/a")), ("B.ELF", Some("/tmp/b")), ("C.ELF", Some("/tmp/c")), ("D.ELF", None)]);
+        assert_eq!(make_view(&v, &mut 0), [("A.ELF".to_string(), FsError::NotFound)]);
         assert_eq!(left(), ["b", "c"]);
+    }
+
+    /// Reading the plan makes nothing: the directories come from a second
+    /// read, after the first came out whole.
+    ///
+    /// **Canary.** Make the directories inside `read_scratch`: `left()` is not
+    /// empty after the read.
+    #[test]
+    fn plan_read_creates_no_directory() {
+        files(&[], |_| {});
+        let v = write_view(&[view_row("A.ELF", "-", "-", 1)], 1, &[("A.ELF", Some("/tmp/a")), ("K.ELF", Some("/tmp/k"))]);
+        assert_eq!(read_view(&v).got, Ok(()));
+        assert!(left().is_empty());
+        let mut row = view_row("A.ELF", "-", "-", 1);
+        row.row = None;
+        let v = write_view(&[row], 1, &[("A.ELF", Some("/tmp/a"))]);
+        assert_eq!(read_view(&v).got, Err(azos_inspect::Error::Corrupt));
+        assert!(left().is_empty(), "a view that did not read makes nothing");
+    }
+
+    /// A read that is repeated does not make or report an entry twice.
+    #[test]
+    fn repeated_read_resumes_after_done() {
+        files(&[], |_| {});
+        let v = write_view(&[], 0, &[("A.ELF", Some("/tmp/q/a")), ("B.ELF", Some("/tmp/b"))]);
+        let mut done = 0;
+        assert_eq!(make_view(&v, &mut done).len(), 1);
+        assert_eq!(done, 2);
+        files(&[], |_| {});
+        assert!(make_view(&v, &mut done).is_empty());
+        assert!(left().is_empty(), "every entry was already handled");
+    }
+
+    /// More rows than the manager has components: every directory is made, only
+    /// the rows it starts are kept, and the start of one empties its own and
+    /// no other.
+    ///
+    /// **Canary.** Skip `empty` in `List::fresh`: `A.ELF`'s leftover stays.
+    #[test]
+    fn all_managed_scratch_kept() {
+        let total = crate::tree::MAX_COMPONENTS * 3;
+        let names: Vec<(String, String)> = (0..total).map(|i| (format!("R{i}.ELF"), format!("/tmp/r{i}"))).collect();
+        let mut entries: Vec<(&str, Option<&str>)> = names.iter().map(|(i, p)| (i.as_str(), Some(p.as_str()))).collect();
+        entries.insert(0, ("A.ELF", Some("/tmp/a")));
+        entries.push(("B.ELF", Some("/tmp/b")));
+        let rows = [view_row("A.ELF", "-", "-", 1), view_row("B.ELF", "-", "-", 1), view_row("NOT.ELF", "-", "-", 0)];
+        let v = write_view(&rows, 3, &entries);
+        files(&["a/", "a/old", "b/", "b/old", "r3/", "r3/mine"], |_| {});
+        let r = read_view(&v);
+        assert!(r.got == Ok(()) && r.plan.whole && r.notes.is_empty(), "{:?}", r.notes);
+        let kept = r.kept;
+        assert_eq!(kept.rows.iter().flatten().count(), 2);
+        assert!(make_view(&v, &mut 0).is_empty());
+        assert_eq!(left().len(), total + 5);
+        assert_eq!(kept.fresh(b"A.ELF"), Ok(()));
+        assert_eq!(kept.fresh(b"R3.ELF"), Ok(()), "a row another task starts has no entry here");
+        assert!(!left().contains(&"a/old".to_string()));
+        assert!(left().contains(&"b/old".to_string()) && left().contains(&"r3/mine".to_string()));
+    }
+
+    /// A row the manager starts whose scratch cannot be kept refuses its
+    /// start; one it does not start and a row with none are not affected.
+    ///
+    /// **Canary.** Drop the `unusable` entry in `read_scratch`: `B.ELF` starts
+    /// with its scratch as the last run left it.
+    #[test]
+    fn managed_row_requires_kept_scratch() {
+        files(&["b/", "b/old"], |_| {});
+        let rows = [view_row("A.ELF", "-", "-", 1), view_row("B.ELF", "-", "-", 1)];
+        let v = write_view(&rows, 2, &[("A.ELF", Some("/tmp/a")), ("B.ELF", None), ("K.ELF", None)]);
+        let r = read_view(&v);
+        let kept = r.kept;
+        assert!(!r.plan.whole);
+        assert_eq!(r.notes, ["B.ELF: scratch not kept: it is never emptied", "K.ELF: scratch not kept: it is never emptied"]);
+        assert_eq!(kept.fresh(b"A.ELF"), Ok(()));
+        assert_eq!(kept.fresh(b"B.ELF"), Err(FsError::Denied));
+        assert_eq!(kept.fresh(b"K.ELF"), Ok(()), "not a row this manager starts");
+        assert!(left().contains(&"b/old".to_string()));
+    }
+
+    /// No room to keep a scratch: no row is known to be without one.
+    #[test]
+    fn full_list_refuses_unknown_rows() {
+        let mut l = List::EMPTY;
+        for i in 0..crate::tree::MAX_COMPONENTS {
+            l.keep(Scratch::new(format!("R{i}.ELF").as_bytes(), format!("/tmp/r{i}").as_bytes()).unwrap());
+        }
+        files(&[], |_| {});
+        assert_eq!(l.fresh(b"NONE.ELF"), Ok(()));
+        l.keep(Scratch::new(b"X.ELF", b"/tmp/x").unwrap());
+        assert_eq!(l.fresh(b"NONE.ELF"), Err(FsError::NoSpace));
+        assert_eq!(l.fresh(b"R0.ELF"), Ok(()));
+    }
+    fn path_row<'a>(image: &'a [u8], path: &'a [u8]) -> Row<'a> {
+        Row { image, restart: b"on-failure", serves: b"-", needs: b"-", dir: b"", path, args: b"", lazy: false, deferred: false }
+    }
+
+    #[test]
+    fn row_path_starts_from_it() {
+        let mut w = World::new();
+        let mut t = Tree::new(intensity(3));
+        t.load(&[path_row(b"BROKER.ELF", b"/sys/bin/session-broker"), path_row(b"PLAIN.ELF", b"")], true, &mut w);
+        t.start_all(&mut w);
+        assert_eq!(w.spawned_names(), ["BROKER.ELF", "PLAIN.ELF"]);
+        assert_eq!(w.files, ["/sys/bin/session-broker"]);
+    }
+
+    #[test]
+    fn row_path_bad_shape_rejected() {
+        let long = format!("/{}", "a".repeat(PATH_MAX));
+        for path in ["sys/bin/x", "/sys/../fat/x", "/sys/./x", "/sys//x", "/sys/bin/", long.as_str()] {
+            let mut w = World::new();
+            let mut t = Tree::new(intensity(3));
+            t.load(&[path_row(b"BROKER.ELF", path.as_bytes())], true, &mut w);
+            t.start_all(&mut w);
+            assert_eq!(w.kinds(EventKind::ViewRejected).len(), 1, "{path}");
+            assert!(w.files.is_empty() && w.spawned.is_empty(), "{path}");
+        }
+    }
+
+    #[test]
+    fn set_holds_past_32() {
+        let last = WORDS * 64 - 1;
+        let mut s = Set::EMPTY;
+        for i in [0, 31, 32, 40, last] {
+            assert!(!s.has(i), "{i}");
+            s.insert(i);
+            assert!(s.has(i), "{i}");
+        }
+        assert!(!s.has(33));
+    }
+
+    #[test]
+    fn wide_table_keeps_order() {
+        let n = MAX_COMPONENTS.min(40);
+        let view: String = (0..n)
+            .rev()
+            .map(|k| {
+                let needs = if k == 0 { "-".to_string() } else { format!("ep{}", k - 1) };
+                format!("R{k}.ELF on-failure ep{k} {needs}\n")
+            })
+            .collect();
+        let mut w = World::new();
+        let mut t = load(&view, 3, &mut w);
+        t.start_all(&mut w);
+        let want: Vec<String> = (0..n).map(|k| format!("R{k}.ELF")).collect();
+        assert_eq!(order(&t), want);
+        assert_eq!(w.spawned_names(), want.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(t.len(), n);
+    }
+
+    #[test]
+    fn wide_dependents_are_blocked() {
+        let n = MAX_COMPONENTS.min(40);
+        let view: String = (0..n)
+            .map(|k| {
+                let needs = if k == 0 { "-".to_string() } else { format!("ep{}", k - 1) };
+                format!("R{k}.ELF on-failure ep{k} {needs}\n")
+            })
+            .collect();
+        let mut w = World::new();
+        w.refuse.insert("R0.ELF", -12);
+        let mut t = load(&view, 1, &mut w);
+        t.start_all(&mut w);
+        t.tick(&mut w);
+        t.tick(&mut w);
+        for k in 1..n {
+            assert_eq!(t.state_of(format!("R{k}.ELF").as_bytes()), Some(State::Blocked), "R{k}");
+        }
+        assert!(w.spawned.is_empty());
     }
 }

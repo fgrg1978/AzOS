@@ -4,9 +4,10 @@
 
 pub const ROBOT_TYPE_ID: usize = 0;
 
-/// Kconfig `SAFETY_COMMS_TIMEOUT_S` / `SAFETY_DRONE_COMMS_TIMEOUT_S`, at their defaults. The safety layer scales them by `TIMER_FREQ`.
+/// Kconfig `SAFETY_COMMS_TIMEOUT_S`, at its default. The safety layer scales it by `TIMER_FREQ`.
 pub const SAFETY_COMMS_TIMEOUT_S: usize = 5;
-pub const SAFETY_DRONE_COMMS_TIMEOUT_S: usize = 3;
+
+pub const DRONE_TILT_LAND_DEG: usize = 35;
 
 pub const RC_INPUT: bool = true;
 pub const RC_FAILSAFE_ESTOP: bool = true;
@@ -42,3 +43,4 @@ pub const EFFECT_LEASE_MAX: usize = 16;
 pub const COMPANION_TX_STALL_MS: u64 = 2_000;
 /// The host suites stand for the QEMU development build. The release-without-a-recorder tests state the other build type through `verify_operator_release_for`.
 pub const BUILD_TYPE_DEV: bool = true;
+pub const ESTOP_DEV_RELEASE: bool = true;

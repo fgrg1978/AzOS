@@ -74,6 +74,21 @@ fn authorized_root_keeps_firmware_binding() {
     assert!(policy::root(Some(&signer_name), 0x180, &[[0; 32], firmware]).is_ok());
 }
 
+/// Digests of `PolicyCommandCode(cc)` then `PolicyPCR(0x90, SHA-256("bound policy test values"))`, computed outside the driver.
+#[test]
+fn bound_policy_vectors() {
+    let values = azos_crypto::sha256::sha256(b"bound policy test values");
+    let hex = |d: [u8; 32]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    for (kind, want) in [
+        (tpm::Bound::Floor, "374c56e91f55f334aa5e0547c2663591212d2b4ea1f34873384dbabebda74b06"),
+        (tpm::Bound::Chain, "da09191cf24d97e267c7c3f2d07a2f546d0e0412ca53fc2c52b0fc02420fd83e"),
+        (tpm::Bound::Counter, "5e2c0d2bdeee259db667dd6e167477a97958705028bbdbc46f90d6f61c0dd47e"),
+    ] {
+        assert_eq!(hex(policy::bound(kind.command(), 0x90, &values).unwrap()), want, "{kind:?}");
+    }
+    assert_eq!(policy::bound(tpm::Bound::Floor.command(), 0, &values), Err(Error::BadArgument));
+}
+
 #[test]
 fn floor_names_match_nv_area() {
     let name = [0x53; 34];
@@ -411,6 +426,40 @@ fn strict_root_gate_verdicts() {
     assert_eq!(root_gate(&Binding::read(&mut driver, firmware, own).unwrap(), true, true), Gate::Unmeasured,
         "an extended PCR 4 outside the mask is not bound");
     rig.assert_clean();
+}
+
+#[test]
+fn floor_gate_verdicts() {
+    use azos_tpm::gate::{floor_gate, Gate};
+    use azos_tpm::root::Binding;
+    let (_, respond) = device();
+    let (mut driver, rig) = rig(Kind::Direct, 0);
+    rig.dev.borrow_mut().responder = Some(Box::new(respond));
+    let own = 0b111 << 8;
+    let loader = own | 1 << 7 | 1 << 4;
+    assert_eq!(floor_gate(&Binding::read(&mut driver, loader, own).unwrap(), true), Gate::Unmeasured);
+    driver.pcr_event(7, b"firmware").unwrap();
+    assert_eq!(floor_gate(&Binding::read(&mut driver, loader, own).unwrap(), true), Gate::Unmeasured, "PCR 7 is no loader");
+    driver.pcr_event(4, b"BOOTX64.EFI").unwrap();
+    let pcr4 = Binding::read(&mut driver, loader, own).unwrap();
+    assert_eq!(floor_gate(&pcr4, true), Gate::Admit);
+    assert_eq!(floor_gate(&pcr4, false), Gate::Unchained);
+    rig.assert_clean();
+}
+
+#[test]
+fn seclog_reason_mapping() {
+    use azos_tpm::gate::{seclog_why, Why};
+    for rebound in [false, true] {
+        assert_eq!(seclog_why(&Error::BadApproval, rebound), Why::Unmeasured);
+    }
+    assert_eq!(seclog_why(&Error::NvMismatch, true), Why::BindingChanged);
+    assert_eq!(seclog_why(&Error::NvMismatch, false), Why::IndexUnusable);
+    assert_eq!(seclog_why(&Error::Tpm(0x98e), false), Why::IndexUnusable);
+    assert_eq!(seclog_why(&Error::Tpm(0x98e), true), Why::BindingChanged);
+    assert_eq!(seclog_why(&Error::Integrity, false), Why::ReadFailed);
+    assert_eq!(seclog_why(&Error::Tpm(0x922), false), Why::ReadFailed);
+    assert_eq!(seclog_why(&Error::Integrity, true), Why::BindingChanged);
 }
 
 #[test]

@@ -269,6 +269,14 @@ impl azos_drv_power::pm::suspend::Platform for KernelSuspend {
         azos_sched::energy::assert_live()
     }
 
+    fn hold_cpus(&self) -> bool {
+        azos_sched::smp::hold_cpus()
+    }
+
+    fn release_cpus(&self) {
+        azos_sched::smp::release_cpus();
+    }
+
     fn online_cpus(&self) -> u32 {
         azos_percpu::online().weight() as u32
     }
@@ -288,6 +296,10 @@ impl azos_drv_power::pm::suspend::Platform for KernelSuspend {
         install_wake_sources();
         azos_sched::scheduler::freezer::set_full_waker(caller);
         n
+    }
+
+    fn masked_wake_line(&self, caller: u32) -> Option<u32> {
+        azos_irq::lines::unacknowledged(caller)
     }
 
     fn live_effects(&self) -> u32 {
@@ -402,6 +414,7 @@ impl azos_drv_power::pm::suspend::Platform for KernelSuspend {
 
     fn add_boot_ns(&self, ns: u64) {
         azos_mm::vdso::vdso_add_suspended(ns);
+        azos_ipc::port::port_clock_stepped(&azos_mm::vdso::clock_offsets(), azos_abi::time::ClockId::KIND_BOOT);
     }
 
     fn record(&self, subject: u32, r: azos_drv_power::pm::suspend::Record) {
@@ -411,8 +424,8 @@ impl azos_drv_power::pm::suspend::Platform for KernelSuspend {
         match r.verdict {
             Verdict::Admit => kprintln!("[PM] suspend: state {} (domain {})", r.state & 0xFF, subject),
             Verdict::Refuse => kprintln!(
-                "[PM] suspend refused: {} (blockers {}, domain {}, recorded)",
-                Reason::of(r.reason as u8).map_or("?", Reason::name), r.blockers, subject,
+                "[PM] suspend refused: {} (blockers {}, detail {}, domain {}, recorded)",
+                Reason::of(r.reason as u8).map_or("?", Reason::name), r.blockers, (r.reason >> 8) as i32, subject,
             ),
         }
     }

@@ -16,7 +16,7 @@ use std::rc::Rc;
 
 use azos_abi::cap::CapPerms;
 use azos_abi::error::Status;
-use azos_abi::ipc_msg::{CAP_MODE_DUP, CAP_MODE_MOVE};
+use azos_abi::ipc_msg::{CAP_MODE_DUP, CAP_MODE_MOVE, CAP_MODE_SAME_RIGHTS};
 use azos_devif::infer::{model_ref, Done, Tensor, HINT_NONE};
 use azos_devif::{outcome, Cap, IdlError, IdlResult, Infer, InferIdl, MsgDesc, Out, Transport};
 
@@ -342,7 +342,7 @@ fn lending_rewrites_only_the_move_entries() {
     let mut m = MsgDesc::default();
     m.n_caps = 3;
     m.words[0] = 0xAB;
-    m.caps[0].mode = CAP_MODE_MOVE;
+    m.caps[0].mode = CAP_MODE_MOVE | CAP_MODE_SAME_RIGHTS;
     m.caps[1].mode = CAP_MODE_MOVE;
     m.caps[2].mode = CAP_MODE_DUP;
     m.caps[2].rights = 0x5;
@@ -421,6 +421,15 @@ fn a_reply_that_does_not_come_stops_the_robot() {
     assert_eq!(o, MlOutcome::Late);
     assert!(h.budgets.is_empty(), "no second call behind the one that is out");
     stop(o);
+}
+
+/// A reply that lands at or after the deadline is not taken, whatever the flag says: the stop is already chosen.
+#[test]
+fn a_late_reply_is_dropped() {
+    assert_eq!(poll(7, 7, 0), Poll::Late);
+    assert_eq!(poll(6, 7, 0), Poll::Late);
+    assert_eq!(poll(7, 7, 1), Poll::Take);
+    assert_eq!(poll(6, 7, 5), Poll::Wait(5));
 }
 
 /// `NO_RESOURCE`: signature failed, never loaded. `NOT_READY`: not runnable. `REFUSED`: cost does not fit the deadline.

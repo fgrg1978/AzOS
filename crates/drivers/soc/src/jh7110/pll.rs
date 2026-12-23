@@ -9,7 +9,7 @@
 //! node's single `clocks` entry. The binding does not name it.
 //!
 //! Offsets are from the syscon base. The map is U-Boot
-//! `drivers/clk/starfive/clk-jh7110-pll.c` (v2025.07):
+//! `drivers/clk/starfive/clk-jh7110-pll.c` (v2026.10):
 //!
 //! ```text
 //!          dacpd dsmpd  fbdiv          frac   postdiv1  pd    prediv

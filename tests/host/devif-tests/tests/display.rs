@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Wire form, and the checks applied before a pixel is touched.
 
+use azos_abi::cap::HandleWord;
 use azos_devif::display::{
     self, band_rows, band_take, Claim, ConnectorInfo, Mode, Present, Rect, SurfaceBand, VsyncPort, CONNECTORS,
     CONN_CONNECTED, DAMAGE_MAX, FORMAT_RGB565, FORMAT_RGB888, FORMAT_XBGR8888, FORMAT_XRGB8888,
@@ -261,9 +262,9 @@ struct Mock {
     claim: Claim,
     me: u32,
     /// `(stride, format, bands)` per surface.
-    surfaces: Vec<(u32, u32, Vec<u32>)>,
+    surfaces: Vec<(u32, u32, Vec<HandleWord>)>,
     frames: u64,
-    vsync: Option<(u32, u64)>,
+    vsync: Option<(HandleWord, u64)>,
 }
 
 impl Display for Mock {

@@ -59,6 +59,17 @@ impl ArchPlatform for Aarch64 {
         // SAFETY: the caller's contract.
         unsafe { crate::firmware::stop_current() }
     }
+    /// `SP_EL1` at the `eret` is where the next exception from EL0 stores its frame.
+    unsafe fn restart_stack(&self, top: usize, f: extern "C" fn() -> !) -> ! {
+        // SAFETY: the caller's contract. `br x16` may land on the `bti c` a function starts with (`A64_BTI`), and pushes
+        // nothing. `x29` and `x30` 0 end a frame walk; the frames left behind are never authenticated.
+        unsafe {
+            core::arch::asm!(
+                "mov sp, {top}", "mov x29, xzr", "mov x30, xzr", "br x16",
+                top = in(reg) top, in("x16") f, options(noreturn),
+            )
+        }
+    }
     #[inline]
     fn cpu_stop_resumed(&self, r: isize) -> bool {
         r == crate::firmware::RESUMED
@@ -88,6 +99,22 @@ impl ArchPlatform for Aarch64 {
     }
     fn pt_tag_leaf(&self, word: u64) -> u64 {
         crate::mmu::ptwin::tag(word)
+    }
+    #[inline(always)]
+    fn mem_tags_on(&self) -> bool {
+        crate::mmu::mte::on()
+    }
+    #[inline(always)]
+    fn mem_tag_load(&self, p: *const u8) -> u8 {
+        crate::mmu::mte::load(p)
+    }
+    #[inline(always)]
+    fn mem_tag_set(&self, p: *mut u8, len: usize, avoid: u16) -> *mut u8 {
+        crate::mmu::mte::set(p, len, avoid)
+    }
+    #[inline(always)]
+    fn mem_tag_async_fault(&self) -> bool {
+        crate::mmu::mte::take_async_fault()
     }
     fn pt_key_present(&self) -> bool {
         let regs = crate::cpu::features::read_id_regs();
@@ -249,13 +276,16 @@ impl ArchPlatform for Aarch64 {
         }
     }
 
-    /// Published and installed with this CPU's stale entries flushed. No generation mark: the next user switch flushes.
+    /// Installed with this CPU's stale entries flushed, then published. No generation mark: the next user switch flushes.
     #[inline]
     fn leave_user_root_local(&self, _word: usize, published: usize) {
         if published != 0 {
             // percpu-hint: the arch contract: called on the exit path with interrupts off
-            crate::tlb::publish(crate::cpu::hart_id(), published);
-            crate::sysregs::install_ttbr0_flush_local(published);
+            let pe = crate::cpu::hart_id();
+            azos_arch_api::tlb_gen::leave_root(
+                || crate::sysregs::install_ttbr0_flush_local(published),
+                || crate::tlb::publish(pe, published),
+            );
         }
     }
 

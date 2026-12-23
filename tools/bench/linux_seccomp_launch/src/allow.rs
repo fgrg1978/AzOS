@@ -72,7 +72,7 @@ const fn v(nr: u32, x86_64: u32, name: &'static str) -> Syscall {
 
 /// Ascending by number. BPF compares in this order, the same linear scan as
 /// `SyscallFilter::is_allowed` (`crates/core/sched/src/filter.rs`).
-pub const ALLOWED: [Syscall; 40] = [
+pub const ALLOWED: [Syscall; 43] = [
     // `ipc-roundtrip-port`'s Linux twin: an epoll set on the request pipe.
     v(20, 291, "SYS_EPOLL_CREATE1"),
     v(21, 233, "SYS_EPOLL_CTL"),
@@ -89,9 +89,14 @@ pub const ALLOWED: [Syscall; 40] = [
     v(59, 293, "SYS_PIPE2"),
     v(63, 0, "SYS_READ"),
     v(64, 1, "SYS_WRITE"),
+    // `file-read-1m`: from the start of the file, the descriptor kept open.
+    v(67, 17, "SYS_PREAD64"),
     // uaccess lanes (`stat`: the kernel copies the path string in).
     v(79, 262, "SYS_NEWFSTATAT"),
     v(82, 74, "SYS_FSYNC"),
+    // `periodic-1khz`'s Linux twin: a timerfd the kernel re-arms.
+    v(85, 283, "SYS_TIMERFD_CREATE"),
+    v(86, 286, "SYS_TIMERFD_SETTIME"),
     v(93, 60, "SYS_EXIT"),
     v(98, 202, "SYS_FUTEX"),
     v(113, 228, "SYS_CLOCK_GETTIME"),

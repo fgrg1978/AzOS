@@ -21,7 +21,9 @@ pub(crate) fn init_scheduler(num_cpus: usize, dtb_ptr: usize) {
     boot::qos::discover(dtb_ptr);
 
     // Before the scheduler, so a spawn can take its caps and class from the rows.
-    install_topology(num_cpus);
+    let installed = install_topology(num_cpus);
+    azos_syscall::clock::topology_installed(installed.0);
+    install_safety_authority(installed);
     #[cfg(feature = "sysimage")]
     boot::install_sysimage();
     #[cfg(feature = "hv")]
@@ -37,8 +39,10 @@ pub(crate) fn init_scheduler(num_cpus: usize, dtb_ptr: usize) {
     }
     #[cfg(feature = "usb-hid-ring3")]
     boot::usb_hid::install_region();
-    // Before the first task. Other backends do nothing here.
+    // Before the first task. Each does nothing unless its backend is the one built.
     boot::swap::install_swap_file();
+    boot::swap::install_swap_extents();
+    boot::swap::install_swap_ctl();
     // Mounts and the entropy pool exist now.
     boot::keys::install_keystore_roots();
     #[cfg(feature = "estop-ingress")]
@@ -56,6 +60,8 @@ pub(crate) fn init_scheduler(num_cpus: usize, dtb_ptr: usize) {
     #[cfg(feature = "fb-generic")]
     boot::fb::init(dtb_ptr);
     boot::klog_region::install();
+    #[cfg(feature = "mm-reclaim")]
+    crate::tasks::install_pressure_victim_minter();
     // The input ring exists before any input line is enabled.
     #[cfg(any(feature = "virtio-input", feature = "ps2", feature = "usb-hid", feature = "fb-console"))]
     boot::term_regions::install();

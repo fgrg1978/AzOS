@@ -18,23 +18,18 @@ cpu_budget_min_pct = 5
 policy             = \"fair\"
 ";
 
-/// A row declares a message-signalled interrupt slot with the `msi.<k>`
-/// device target (`cap_seed.rs` mints it as a `Cap<Irq>` where the
-/// platform has MSI for ring 3): the parser takes a device target as an
-/// opaque string, so the convention needs nothing on the declaration side.
-///
-/// **Canary.** Make `parse_caps` validate a device target against
-/// `irq.`/`mmio.`: this row is refused.
+/// Parsing retains the spelling so admission can refuse the retired grant.
+/// Canary: remove the zero-slot check from `admission_check`.
 #[test]
-fn an_msi_slot_is_declared_by_a_device_row() {
-    let caps = b"[task.nic_drv]\ncaps = [ { kind = \"device\", target = \"msi.0\", perm = \"r\" } ]\n";
-    let mut topo = Topology::empty();
-    parse_caps(caps, &mut topo).unwrap();
-    let task = topo.tasks()[0];
-    let list = topo.caps_of(&task);
-    assert_eq!(list.len(), 1);
-    assert_eq!(list[0].kind, CapKind::Device);
-    assert_eq!(list[0].target.as_str(), "msi.0");
+fn msi_slot_row_refused() {
+    for (target, expected) in [("msi.0", Err(AdmissionError::TooManyMsiSlots)), ("irq.10", Ok(()))] {
+        let caps = format!("[task.nic_drv]\nclass = \"best_effort\"\ncaps = [ {{ kind = \"device\", target = \"{target}\", perm = \"r\" }} ]\n");
+        let mut topo = Topology::empty();
+        parse_sched(SCHED_PRIMER, &mut topo).unwrap();
+        parse_caps(caps.as_bytes(), &mut topo).unwrap();
+        assert_eq!(topo.caps_of(&topo.tasks()[0])[0].target.as_str(), target);
+        assert_eq!(topo.admission_check(), expected);
+    }
 }
 
 // `motor` is a profile word; without `profile-actuation`
@@ -212,7 +207,7 @@ fn a_full_table_is_not_a_duplicate_task() {
     }
     let last = MaybeStr::from_bytes(names[azos_topology::MAX_TASKS].as_bytes());
     assert_eq!(topo.push_task(last, MaybeStr::from_bytes(b"c"), 0, &[]), Err(AdmissionError::TooManyTasks));
-    let grants = vec![CapSpec { kind: CapKind::Endpoint, perms: CapPerms::WRITE, target: MaybeStr::from_bytes(b"endpoint.x"), transfer: false, ops: 0 }; azos_topology::MAX_CAPS_TOTAL + 1];
+    let grants = vec![CapSpec { kind: CapKind::Endpoint, perms: CapPerms::WRITE, target: MaybeStr::from_bytes(b"endpoint.x"), transfer: false, actuator: false, ops: 0 }; azos_topology::MAX_CAPS_TOTAL + 1];
     let mut topo = Box::new(Topology::empty());
     assert_eq!(topo.push_task(MaybeStr::from_bytes(b"T"), MaybeStr::from_bytes(b"c"), 0, &grants), Err(AdmissionError::TooManyCaps));
 }
@@ -262,6 +257,8 @@ fn realistic_caps_example_from_the_format_spec() {
 [task.rt_motor]
 class    = \"hard_rt\"
 priority = 5
+period_us  = 1000
+runtime_us = 200
 caps = [
     { kind = \"endpoint\",    target = \"motor.0\",     perm = \"rw\" },
     { kind = \"endpoint\",    target = \"motor.1\",     perm = \"rw\" },
@@ -274,6 +271,8 @@ caps = [
 [task.sensor_ahrs]
 class    = \"hard_rt\"
 priority = 4
+period_us  = 1000
+runtime_us = 200
 caps = [
     { kind = \"endpoint\",    target = \"i2c.0.0x68\",  perm = \"rw\" },
     { kind = \"endpoint\",    target = \"i2c.0.0x76\",  perm = \"rw\" },

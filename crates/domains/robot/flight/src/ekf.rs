@@ -45,10 +45,9 @@ static EKF_TX: SpinLock<Option<Writer<'static, EkfState, 1>>> = SpinLock::new(No
 
 fn ekf_apply(f: impl FnOnce(&mut EkfState)) {
     let mut tx = EKF_TX.lock();
-    let w = tx.get_or_insert_with(|| EKF.writer().expect("EKF: second writer"));
     let mut s = EKF.latest().1;
     f(&mut s);
-    w.publish(s);
+    EKF.publish(&mut tx, s);
 }
 
 /// `init_alt_mm` is MSL altitude at takeoff.

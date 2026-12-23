@@ -5,7 +5,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use azos_arch_api::isa::{x86_64 as policy, ExtPolicy};
-use azos_arch_api::SpinWait;
+use azos_arch_api::{CasOrder, SpinWait};
 
 /// Probe verdict. `Never` and `Require` ignore it.
 static WAITPKG_ON: AtomicBool = AtomicBool::new(false);
@@ -85,6 +85,14 @@ impl SpinWait for crate::X86_64 {
                 addr = in(reg) a.as_ptr(),
                 t = out(reg) _,
             );
+        }
+    }
+
+    #[inline(always)]
+    fn qlock_start32(&self, a: &AtomicU32) -> u32 {
+        match self.cas32(a, 0, 1, CasOrder::Acquire) {
+            Ok(_) => 0,
+            Err(old) => old | 1,
         }
     }
 

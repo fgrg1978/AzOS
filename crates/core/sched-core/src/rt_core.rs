@@ -105,6 +105,13 @@ impl Budget {
         self.since = now;
     }
 
+    /// An interrupt came in the run in progress: its time is not the task's.
+    pub fn interrupted(&mut self, left: &crate::irq_time::Left) {
+        if self.since != u64::MAX {
+            self.since = left.past(self.since);
+        }
+    }
+
     /// Book the run in progress up to `now`, which stays open. Whether the period holds more than `c` ticks of it.
     pub fn charge(&mut self, now: u64) -> bool {
         if self.since == u64::MAX || now <= self.since {
@@ -673,6 +680,11 @@ impl CallMeter {
         let total = if total > 0xFFFF_FFFF { 0xFFFF_FFFF } else { total };
         CallMeter((key & 0xFFFF_FFFF) << 32 | total)
     }
+}
+
+/// Ticks one call may spend on its caller's reservation, from the server row's `call_budget_us`; 0 when it declares none.
+pub fn turn_limit(call_budget_us: u64, freq: u64) -> u64 {
+    if call_budget_us == 0 { 0 } else { us_to_ticks(call_budget_us, freq) }
 }
 
 /// Whether call `key` has used its server's `limit` ticks. 0 means no per-call budget. True at the limit, the instant enforcement arms for.

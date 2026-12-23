@@ -29,6 +29,7 @@ fence-refuse-smoke	pending
 fork-refusal-probe	pending	a smoke kernel_main starts (kernel/src/smokes/): its task, a runtime smoke= name
 geofence-smoke	pending	a smoke kernel_main starts (kernel/src/smokes/): its task, a runtime smoke= name
 irq-order-probe	pending	a smoke kernel_main starts (kernel/src/smokes/): its task, a runtime smoke= name
+loop-stall-smoke	hot	crates/domains/robot/safety-core/src/rt_motor.rs: the 1 kHz wheel loop would read a flag on every pass
 orderly-drain-smoke	pending	
 pifast-smoke	pending	a smoke kernel_main starts (kernel/src/smokes/): its task, a runtime smoke= name
 power-off-durability-smoke	pending	
@@ -42,3 +43,4 @@ sensor-ts-freeze	pending
 sensor-ts-smoke	pending	a smoke kernel_main starts (kernel/src/smokes/): its task, a runtime smoke= name
 tail-smoke	pending	a smoke kernel_main starts (kernel/src/smokes/): its task, a runtime smoke= name
 timer-heap-smoke	pending	a smoke kernel_main starts (kernel/src/smokes/): its task, a runtime smoke= name
+pifast-desc-smoke	pending	kernel/src/smokes/pifast_smoke.rs: selects descriptor form in smoke task

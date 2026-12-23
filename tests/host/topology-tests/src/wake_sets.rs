@@ -150,3 +150,23 @@ fn wake_sets_round_trip() {
     assert!(caps.contains("wakes = true"), "{caps}");
     assert_eq!(crate::topo_rows::round_trip(&t), None);
 }
+
+/// A package's rows that were parsed in and then refused leave no wake source and no wake closure behind.
+/// **Canary** `rollback-wakes-canary`: the checkpoint does not hold the two tables.
+#[test]
+fn rollback_undoes_wake_sources() {
+    let (mut t, r) = parsed("[task.UI.ELF]\ncaps = []\n");
+    assert_eq!(r, Ok(()));
+    let mark = t.checkpoint();
+    let more = "format = 1\n[task.BUTTOND.ELF]\n\
+        caps = [ { kind = \"device\", target = \"irq.33\", perm = \"r\", thaws = \"UI.ELF\" } ]\n\
+        wake_closure = [\"UI.ELF\"]\n";
+    let r = azos_topology::parse_caps(Box::leak(more.to_string().into_boxed_str()).as_bytes(), &mut t);
+    if !ON {
+        assert_eq!(r, Err(ParseError::Unsupported));
+        return;
+    }
+    assert_eq!((t.wakes().len(), t.closure_of(b"BUTTOND.ELF").is_some()), (1, true));
+    t.rollback(mark);
+    assert_eq!((t.wakes().len(), t.closure_of(b"BUTTOND.ELF").is_some(), t.tasks_len()), (0, false, 1));
+}

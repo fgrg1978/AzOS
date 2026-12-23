@@ -37,6 +37,13 @@ pub const fn weight_of_prio(prio: u32, nice0: u32) -> u32 {
     weight_of_nice(prio as i32 - nice0 as i32)
 }
 
+/// Weight and slice of a task of `weight` that hinted `qos`: the hint picks the slice, so how soon the task is served, and never the
+/// weight, so not how much CPU it gets. That needs a better priority, and a warrant. An unknown hint reads as none.
+#[inline]
+pub fn hinted(weight: u32, qos: u32, slices: &[u64]) -> (u32, u64) {
+    (weight, slices.get(qos as usize).copied().unwrap_or(slices[0]))
+}
+
 /// One entity's numbers. `vruntime` and `deadline` are virtual time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ent {
@@ -135,6 +142,20 @@ pub fn charge(e: &mut Ent, dt: u64) -> bool {
     } else {
         false
     }
+}
+
+/// Real time `e` can still run before its virtual runtime reaches its deadline: the slice it was picked for, less what it has used.
+#[inline]
+pub fn slice_left(e: &Ent) -> u64 {
+    let v = e.deadline.saturating_sub(e.vruntime).max(1) as u64;
+    (v.saturating_mul(e.weight.max(1) as u64) / NICE_0_WEIGHT as u64).max(1)
+}
+
+/// When the timer is to fire for the slice of a task that starts at `now` with `left` to run: only when another fair task is queued,
+/// since a task alone has nobody to yield to and a timer would only wake an idle CPU for nothing. `u64::MAX`: no timer.
+#[inline]
+pub fn slice_end(now: u64, left: u64, contested: bool) -> u64 {
+    if contested { now.saturating_add(left) } else { u64::MAX }
 }
 
 /// `e` gives up the CPU voluntarily: its deadline moves one slice on, so an
@@ -292,6 +313,25 @@ pub fn place_wake(others: &Avg, e: &mut Ent, lag: Option<i64>, tick: u64) {
         }
     }
     e.deadline = e.vruntime.saturating_add(vslice(e));
+}
+
+/// Does a task just queued, `cand`, take the CPU from the running `cur` now? `avg` is the mean over every entity on the CPU, both included.
+/// `prot` is the virtual runtime up to which `cur` keeps the CPU it was picked for (its deadline then): once it is past that
+/// point, or no longer eligible, the plain pick decides. A shorter slice in `cand` cancels the protection.
+/// The tick and the wake of a task ask this one rule, on the same CPU or from another.
+/// `fair-wake-preempt-canary`: never.
+#[inline]
+pub fn fair_wake_preempts(cur: &Ent, cand: &Ent, avg: &Avg, prot: i64) -> bool {
+    if cfg!(feature = "fair-wake-preempt-canary") || !avg.eligible(cand) {
+        return false;
+    }
+    if !avg.eligible(cur) {
+        return true;
+    }
+    if cur.vruntime < prot && cand.slice >= cur.slice {
+        return false;
+    }
+    cand.deadline < cur.deadline
 }
 
 /// What the pick ([`Tree::pick`](crate::eevdf_tree::Tree::pick)) decided.

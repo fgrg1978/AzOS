@@ -79,3 +79,4 @@ panic = "abort"
 [package.metadata.azos]
 topology = true
 images = ["MLSRV.ELF"]
+check_addons = ["dev-key"]

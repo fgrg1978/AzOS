@@ -9,13 +9,15 @@ use crate::path::{self, PathBuf};
 use crate::{fmt, io};
 
 pub fn getcwd() -> io::Result<PathBuf> {
-    let cwd = azos_stdrt::fs::getcwd().map_err(super::map_native_error)?.bytes().to_vec();
+    let mut cwd = vec![0u8; azos_stdrt::fs::MAX_PATH];
+    let n = azos_stdrt::fs::getcwd(&mut cwd).unwrap_or(0);
+    cwd.truncate(n);
     // SAFETY: bytes of the spawner's choosing are a valid OsString on this platform (the encoding is bytes).
     Ok(PathBuf::from(unsafe { OsString::from_encoded_bytes_unchecked(cwd) }))
 }
 
 pub fn chdir(p: &path::Path) -> io::Result<()> {
-    azos_stdrt::fs::chdir(p.as_os_str().as_encoded_bytes()).map_err(super::map_native_error)
+    azos_stdrt::fs::chdir(p.as_os_str().as_encoded_bytes()).map_err(super::map_status)
 }
 
 pub struct SplitPaths<'a>(!, PhantomData<&'a ()>);
@@ -67,5 +69,6 @@ pub fn exit(code: i32) -> ! {
 }
 
 pub fn getpid() -> u32 {
-    azos_stdrt::start::getpid()
+    // `std` has 32 bits for it. The number names no process to the kernel.
+    azos_stdrt::identity::process_label() as u32
 }

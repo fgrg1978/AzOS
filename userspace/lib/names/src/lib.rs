@@ -60,13 +60,13 @@ pub trait Names {
 }
 
 /// How a borrower makes its calls on lent handles: the v2 call and the close
-/// of a handle (`libsys::ipc::call_msg`, `libsys::close_typed`).
+/// of a handle (`libsys::ipc::call_msg`, `libsys::caps::close`).
 pub trait Call {
     /// Call `handle` with `msg`: 0 when served (the reply is in `msg`), else
     /// the kernel's negative code.
-    fn call(&self, handle: u32, msg: &mut MsgDesc) -> isize;
+    fn call(&self, handle: azos_abi::cap::HandleWord, msg: &mut MsgDesc) -> isize;
     /// Release a handle that will not be used again.
-    fn close(&self, handle: u32);
+    fn close(&self, handle: azos_abi::cap::HandleWord);
 }
 
 /// A call that failed the way a lapsed lease fails. The v2 call reports an
@@ -85,16 +85,16 @@ pub const fn lease_lapsed(rc: isize) -> bool {
 /// call once on the new handle.
 pub struct Renewing<C: Call> {
     call: C,
-    names: u32,
+    names: azos_abi::cap::HandleWord,
     name: PackedName,
-    handle: Cell<u32>,
+    handle: Cell<azos_abi::cap::HandleWord>,
 }
 
 /// The name server's transport: the same [`Call`], on the `endpoint.names`
 /// handle.
 struct Dial<'a, C: Call> {
     call: &'a C,
-    names: u32,
+    names: azos_abi::cap::HandleWord,
 }
 
 impl<C: Call> Transport for Dial<'_, C> {
@@ -110,12 +110,12 @@ impl<C: Call> Renewing<C> {
     /// A client of the endpoint `name` the name server lent as `handle` (0:
     /// not lent yet; the first call asks). `names` is this task's handle on
     /// `endpoint.names`.
-    pub const fn new(call: C, names: u32, name: PackedName, handle: u32) -> Self {
+    pub const fn new(call: C, names: azos_abi::cap::HandleWord, name: PackedName, handle: azos_abi::cap::HandleWord) -> Self {
         Renewing { call, names, name, handle: Cell::new(handle) }
     }
 
     /// The handle in use now.
-    pub fn handle(&self) -> u32 {
+    pub fn handle(&self) -> azos_abi::cap::HandleWord {
         self.handle.get()
     }
 

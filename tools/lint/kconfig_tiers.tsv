@@ -1,0 +1,22 @@
+# symbol	zero	desktop_floor	server_floor	source	capacity limits whose desktop default must exceed the SBC's and the server's reach the desktop's (zero: 0 means unbounded); a floor is a reference value with its source, - for none
+MAX_FDS	-	1024	1024	Linux RLIMIT_NOFILE soft default (INR_OPEN_CUR, include/uapi/linux/fs.h)
+MAX_SOCKETS	-	-	-	-
+TCP_MAX_CONNS	-	-	-	-
+VFS_MAX_FILES	-	-	-	-
+TMPFS_MAX_FILES	-	-	-	-
+TMPFS_MAX_KB	-	-	-	-
+USER_STACK_MAX_KB	-	-	-	-
+MM_REGIONS_PER_SPACE	-	-	-	-
+KERNEL_HEAP_SIZE	-	-	-	-
+FS_BLOCK_CACHE_KB	-	-	-	-
+EXEC_IMAGE_CACHE_KB	-	-	-	-
+RING3_MEM_PAGES_DEFAULT	-	-	-	-
+MEM_KERNEL_RESERVE_KB	-	-	-	-
+MM_ZPOOL_ENTRIES	-	-	-	-
+MM_ZPOOL_SEGMENTS	-	-	-	-
+MM_ZPOOL_DOMAIN_KIB	y	-	-	-
+MM_AGING_CHUNKS	-	-	-	-
+MM_SWAP_SEGMENTS	-	-	-	-
+KMEM_DEFAULT_KIB	-	-	-	-
+HWBUS_MAX_DEVICES	-	-	-	-
+HWBUS_PROTECTED_RANGES	-	-	-	-

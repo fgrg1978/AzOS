@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
+use crate::estop::Held;
+
 pub const RC_CENTER_US: i32 = 1500;
 /// Pulse width of a stick at either end, as a deflection from centre.
 pub const RC_HALF_TRAVEL_US: i32 = 500;
@@ -105,4 +107,15 @@ pub const fn link_loss_detail(age_ms: Option<u32>) -> u32 {
         Some(0) => 1,
         Some(ms) => ms,
     }
+}
+
+/// The receiver's kill switch: a person's stop, at once and in the air too. The flight loop reads it and so does the enforcement task, so it outlives either one.
+/// Both may take the same press: the edge is [`Held`]'s. `Some(pulse)` when this call took the latch, for the caller's record.
+pub fn kill_step(verdict: RcVerdict) -> Option<u16> {
+    let pulse = match verdict {
+        RcVerdict::Kill { pulse_us } => Some(pulse_us),
+        _ => None,
+    };
+    let took = Held::RcKill.stop(pulse.is_some(), pulse.unwrap_or(0) as u32) == Some(true);
+    pulse.filter(|_| took)
 }

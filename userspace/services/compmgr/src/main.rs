@@ -20,14 +20,12 @@ mod tree;
 
 use azos_idl::OnFailure;
 use azos_libsys as sys;
+use azos_libsys::spawn;
 use core::fmt::Write as _;
 use azos_inspect_lib::{Error, Inspector, Source};
 use plan::Plan;
 use tree::{Event, EventKind, Host, Intensity, Row, Tree, ARGS_MAX, DIR_MAX, FAT_DIR, MAX_COMPONENTS, NAME_MAX, PATH_MAX};
 
-/// How long the loop sleeps when no restart is due. A child's end can sit
-/// unnoticed for this long.
-const POLL_NS: u64 = 20_000_000;
 /// Pause between two restarts of one component inside its window.
 const COOLDOWN_NS: u64 = 1_000_000_000;
 /// Exit code when the plan cannot be read (sysexits `EX_NOINPUT`). A panic
@@ -79,6 +77,9 @@ impl Kernel {
     /// Open the port child ends are reported on. With no port, the loop polls.
     fn open_port(&mut self) {
         self.port = sys::port::create().ok();
+        if self.port.is_none() {
+            let _ = sys::console_write(sys::STDOUT, b"[compmgr] no event port; polling every 20 ms\n");
+        }
     }
 
     fn bind_lazy(&mut self) {
@@ -91,12 +92,13 @@ impl Kernel {
     /// Sleep until `until` (absolute, ns), or until a watched child's end or
     /// a lazy-row wake is reported. Returns the lazy row that woke it.
     fn sleep_until(&mut self, until: u64) -> Option<u32> {
-        if let (Some(port), true) = (&self.port, self.watched != 0 || self.lazy_bound) {
+        if let Some(port) = &self.port {
             if let Ok(ev) = sys::port::wait(port.as_ref(), until) {
                 return ev.as_ref().and_then(sys::port::lazy_row);
             }
         }
-        let _ = sys::time::sleep_until(until);
+        // A failed port wait cannot wake the fallback timer.
+        let _ = sys::time::sleep_until(tree::sleep_deadline(sys::vdso_now_ns(), Some(until), true));
         None
     }
 
@@ -142,15 +144,27 @@ impl Kernel {
     }
 }
 
-/// Plan of the view this row grants, and every row's private scratch.
-/// Map or read failure is [`NoPlan`]. An empty plan is a view that listed no rows.
-fn read_plan(plan: &mut Plan, scratch: &mut scratch::List) -> Result<(), NoPlan> {
-    let public = sys::inspect_map(azos_abi::cap::SHM_INSPECT_COMPONENTS).map_err(NoPlan::Map)?;
+/// Plan of the view this row grants, and the scratch of the rows this manager
+/// starts. Map or read failure is [`NoPlan`]. An empty plan is a view that
+/// listed no rows. Gives the view back for [`make_scratch`].
+fn read_plan(plan: &mut Plan, scratch: &mut scratch::List) -> Result<Inspector<'static>, NoPlan> {
+    let public = sys::inspect_map(azos_abi::cap::SHM_INSPECT_COMPONENTS).map_err(|e| NoPlan::Map(e.word()))?;
     // SAFETY: the mapping lives as long as the task, read-only, and the kernel
     // writes the region only with aligned 64-bit stores.
     let mut view = unsafe { Inspector::from_mapped(public, None) }.map_err(NoPlan::Tree)?;
     view.with(Source::Public, |r| plan::read(r, plan, scratch, &mut |image, why| note(image, why, None)))
-        .map_err(NoPlan::Tree)
+        .map_err(NoPlan::Tree)?;
+    Ok(view)
+}
+
+/// Create the directory of every row's scratch, whoever starts the row. The
+/// view is read again, so no directory is made from a view that did not read.
+fn make_scratch(mut view: Inspector<'_>) -> Result<(), NoPlan> {
+    let mut done = 0;
+    view.with(Source::Public, |r| {
+        plan::make_scratch(r, &mut done, &mut |image, e| note(image, b"scratch not made", Some(-i64::from(e.code()))))
+    })
+    .map_err(NoPlan::Tree)
 }
 
 fn note(image: &[u8], why: &[u8], code: Option<i64>) {
@@ -174,12 +188,26 @@ enum NoPlan {
     Tree(Error),
 }
 
-const _: () = assert!(NAME_MAX <= 128 && DIR_MAX <= 128);
-// The image name plus the longest module list has to fit in one spawn's arguments.
-const _: () = assert!(
-    NAME_MAX + 1 + ARGS_MAX <= azos_abi::ushell::SPAWN_ARGV_MAX
-        && azos_limits::LX_MODULES_PER_SERVER < azos_abi::ushell::SPAWN_ARGC_MAX
-);
+const _: () = assert!(NAME_MAX <= 128 && DIR_MAX <= 128 && PATH_MAX <= azos_abi::syscall_nr::PATH_MAX_BYTES);
+impl Kernel {
+    fn start(&mut self, path: &[u8], image: &[u8], args: &[u8]) -> Result<u32, i32> {
+        let mut argv = [0u8; NAME_MAX + 1 + ARGS_MAX + 1];
+        let bytes = if args.is_empty() { 0 } else {
+            request::argv_block(image, args, &mut argv).ok_or(-(sys::Status::Invalid as i32))?.0 as usize
+        };
+        let mut storage = [0; azos_abi::ushell::SPAWN_REQ_SIZE + core::mem::size_of::<azos_abi::ushell::Move>() + NAME_MAX + 1 + ARGS_MAX + 1];
+        let req = request::child_request(&mut storage, &argv[..bytes]).ok_or(-(sys::Status::Invalid as i32))?;
+        let launch = sys::domain::launch_for(image).map_err(|e| -i32::from(e.code()))?;
+        self.scratch.fresh(image).map_err(|e| -i32::from(e.code()))?;
+        match sys::domain::spawn(launch, path, Some(req)) {
+            Ok(child) => {
+                self.hold(child.id, image, child.task);
+                Ok(child.id)
+            }
+            Err(e) => Err(-i32::from(e.code())),
+        }
+    }
+}
 
 impl Host for Kernel {
     fn spawn(&mut self, dir: &[u8], image: &[u8], args: &[u8]) -> Result<u32, i32> {
@@ -192,22 +220,16 @@ impl Host for Kernel {
         path[..dir.len()].copy_from_slice(dir);
         path[dir.len()] = b'/';
         path[dir.len() + 1..n].copy_from_slice(image);
-        let mut req = request::child_request();
-        let mut argv = [0u8; azos_abi::ushell::SPAWN_ARGV_MAX];
-        if !args.is_empty() {
-            let (bytes, argc) =
-                request::argv_block(image, args, &mut argv).ok_or(-(sys::Status::Invalid as i32))?;
-            (req.argv_ptr, req.argv_bytes, req.argc) = (argv.as_ptr() as u64, bytes, argc);
+        self.start(&path[..n + 1], image, args)
+    }
+
+    fn spawn_path(&mut self, file: &[u8], image: &[u8], args: &[u8]) -> Result<u32, i32> {
+        let mut path = [0u8; PATH_MAX];
+        if file.len() + 1 > PATH_MAX {
+            return Err(-(sys::Status::Invalid as i32));
         }
-        let launch = sys::domain::launch_for(image).map_err(|e| -i32::from(e.code()))?;
-        self.scratch.fresh(image).map_err(|e| -i32::from(e.code()))?;
-        match sys::domain::spawn(launch, &path[..n + 1], Some(&mut req)) {
-            Ok(child) => {
-                self.hold(child.id, image, child.task);
-                Ok(child.id)
-            }
-            Err(e) => Err(-i32::from(e.code())),
-        }
+        path[..file.len()].copy_from_slice(file);
+        self.start(&path[..file.len() + 1], image, args)
     }
 
     fn stop(&mut self, tid: u32) {
@@ -237,6 +259,7 @@ impl Host for Kernel {
             EventKind::Wake => b"wake",
             EventKind::Dormant => b"dormant",
             EventKind::Unstartable => b"unstartable",
+            EventKind::Pending => b"pending",
         };
         let mut line = Line::new();
         line.put(b"[compmgr] ");
@@ -345,7 +368,7 @@ fn main() -> ! {
     // No plan, so nothing to supervise. Exit, and the kernel's supervision
     // of the manager sees the failure and restarts it. An idle manager would
     // look healthy and would have started nothing.
-    if let Err(e) = got {
+    if let Err(e) = got.and_then(make_scratch) {
         let mut line = Line::new();
         let _ = match e {
             NoPlan::Map(rc) => writeln!(line, "[compmgr] cannot map the plan rc={rc}"),
@@ -354,9 +377,8 @@ fn main() -> ! {
         let _ = sys::console_write(sys::STDOUT, line.bytes());
         sys::exit(NO_VIEW_EXIT);
     }
-    host.scratch.make_all(|image, e| note(image, b"scratch not made", Some(-i64::from(e.code()))));
     // Rows the kernel will start, ahead of the ones it will not.
-    let mut rows = [Row { image: b"", restart: b"", serves: b"", needs: b"", dir: b"", args: b"", lazy: false }; MAX_COMPONENTS];
+    let mut rows = [Row { image: b"", restart: b"", serves: b"", needs: b"", dir: b"", path: b"", args: b"", lazy: false, deferred: false }; MAX_COMPONENTS];
     let listed = || plan.rows[..plan.n].iter().flatten();
     let startable = listed().filter(|p| p.start).count();
     let ordered = listed().filter(|p| p.start).chain(listed().filter(|p| !p.start));
@@ -367,19 +389,23 @@ fn main() -> ! {
             serves: p.serves.as_bytes(),
             needs: p.needs.as_bytes(),
             dir: p.dir.as_bytes(),
+            path: p.path.as_bytes(),
             args: p.modules.as_bytes(),
             lazy: p.lazy,
+            deferred: p.deferred,
         };
     }
     // The one reference, for the life of the program.
     let tree = TREE.lock().leak();
-    if plan.any_lazy() {
+    let has_lazy = plan.any_lazy();
+    if has_lazy {
         host.bind_lazy();
     }
     let (rows, unstartable) = rows[..plan.n].split_at(startable);
     tree.load_with(rows, unstartable, plan.whole, host);
     tree.start_all(host);
     let mut woke = None;
+    let mut reported = false;
     loop {
         while let Ok((task, note)) = sys::domain::reap_any(0) {
             host.ended(task.raw());
@@ -391,8 +417,26 @@ fn main() -> ! {
             }
         }
         tree.tick(host);
-        let now = sys::vdso_now_ns();
-        let until = tree.wake_at().map_or(now + POLL_NS, |t| t.clamp(now, now + POLL_NS));
+        if !reported {
+            if let Some(s) = tree.settled() {
+                let blocked = if cfg!(feature = "compmgr-settled-lie-canary") { 1 } else { s.blocked };
+                let mut line = Line::new();
+                let _ = write!(line, "[compmgr] settled started={} dormant={} blocked={} unstartable={} of={}",
+                    s.started, s.dormant, blocked, s.unstartable, s.of);
+                if s.pending != 0 {
+                    let _ = write!(line, " pending={}", s.pending);
+                }
+                let _ = writeln!(line);
+                let _ = sys::console_write(sys::STDOUT, line.bytes());
+                reported = true;
+            }
+        }
+        if has_lazy && !host.lazy_bound && host.port.is_some() {
+            host.bind_lazy();
+        }
+        let unwatched = host.port.is_none() || (has_lazy && !host.lazy_bound)
+            || tree.live_children() != host.watched as usize;
+        let until = tree::sleep_deadline(sys::vdso_now_ns(), tree.wake_at(), unwatched);
         woke = host.sleep_until(until);
     }
 }

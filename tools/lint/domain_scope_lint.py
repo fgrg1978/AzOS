@@ -10,9 +10,8 @@ availability analysis of tools/build/gen_domain_matrix.py
 
     only     a symbol AVAILABLE in a domain outside the family's list (strict:
              the feature exists only there)
-    default  a symbol ON BY DEFAULT outside the list, or NOT AVAILABLE in some
-             domain (a driver stays selectable by hand everywhere; the robot
-             turns it on)
+    default  a symbol ON BY DEFAULT outside the list, OFF BY DEFAULT inside
+             the list, or NOT AVAILABLE in some domain
     common   a symbol NOT AVAILABLE in some domain (a shared mechanism)
 
 It reports every violation; an `only` option that is unavailable only because
@@ -31,13 +30,17 @@ import tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
 import azos_tools  # noqa: E402
+import domain_constraints  # noqa: E402
+import domain_scope_defaults  # noqa: E402
+import domain_scope_limits  # noqa: E402
+import domain_scope_safety  # noqa: E402
 import gen_domain_matrix as gdm  # noqa: E402
 
 ROOT = azos_tools.ROOT
 DATA = "tools/lint/domain_scope.tsv"
 
 
-MODES = ("only", "default", "common")
+MODES = ("only", "default", "common", "optin")
 
 
 def load_families(path):
@@ -51,31 +54,43 @@ def load_families(path):
             if len(cols) != 5 or not all(c.strip() for c in cols) or cols[1] not in MODES:
                 raise SystemExit(f"domain_scope_lint: {path}:{n}: want family, mode ({'/'.join(MODES)}), "
                                  "glob, domains, reason, tab-separated")
+            if (cols[1] == "optin") != (cols[3] == "-"):
+                raise SystemExit(f"domain_scope_lint: {path}:{n}: an optin row has `-` as its domains and no other row does")
             out.append((cols[0], cols[1], cols[2], {d for d in cols[3].split(",")}, cols[4]))
     return out
 
 
-def lint(root, data, only=None):
-    """(violations, notes, domains). A violation is (family, symbol, domain,
+def lint(root, data, only=None, check_tree=False):
+    """Return violations, notes, domains, enabled defaults and limits errors.
+
+    A violation is (family, symbol, domain,
     what, root). `what` is `available` (mode only: the symbol can be enabled
     outside its domains), `default-on` (mode default: it is on by default
-    outside them) or `unavailable` (mode common: it cannot be enabled in a
-    domain). For `available`, root is True when the symbol is available there
+    outside them), `default-off` (mode default: expected on), or `unavailable`
+    (mode common or default: it cannot be enabled in a domain).
+    For `available`, root is True when the symbol is available there
     on its own and False when it needs another violating symbol of the family."""
     from kconfiglib import BOOL, TRISTATE
 
-    fams = [f for f in load_families(data) if only is None or f[0] == only]
-    domains, rows, kconf, per = gdm.analyse(root)
+    every = load_families(data)
+    optin = [(f[0], f[2].split(",")) for f in every if f[1] == "optin"]
+    fams = [f for f in every if f[1] != "optin" and (only is None or f[0] == only)]
+    domains, _, kconf, per = gdm.analyse(root)
     names = [d[0] for d in domains]
-    on = {(it.name, d) for _, _, it, _, cells, _ in rows for d, (a, v) in cells.items()
-          if a and v not in ("n", "") and getattr(it, "name", None)}
+    on = {(s.name, d) for d in names for s in kconf.unique_defined_syms
+          if per[d][1][id(s)] in ("y", "m")}
     notes = []
     for fam, mode, glob, allowed, _ in fams:
-        for d in allowed - set(names):
-            notes.append(f"{fam} {glob}: unknown domain {d}")
+        for d in sorted(allowed - set(names)):
+            message = f"{fam} {glob}: unknown domain {d}"
+            if mode == "default":
+                raise SystemExit(message)
+            notes.append(message)
     members = {}  # symbol -> (family, mode, allowed)
     for fam, mode, glob, allowed, _ in fams:
         hits = [s for s in kconf.unique_defined_syms if fnmatch.fnmatchcase(s.name, glob)]
+        if mode == "default" and (not hits or any(s.orig_type not in (BOOL, TRISTATE) for s in hits)):
+            raise SystemExit(f"{fam} {glob}: default family must match bool or tristate symbols")
         if not hits:
             notes.append(f"{fam} {glob}: matches no symbol")
         for s in hits:
@@ -95,6 +110,8 @@ def lint(root, data, only=None):
                     out.append((fam, s.name, dname, "default-on", True))
                 elif mode in ("default", "common") and not avail:
                     out.append((fam, s.name, dname, "unavailable", True))
+                elif mode == "default" and dname in allowed and (s.name, dname) not in on:
+                    out.append((fam, s.name, dname, "default-off", True))
         presets = {d[0]: d[1] for d in domains}
         for dname, syms in sorted(viol.items()):
             fixed, _ = gdm.domain_fixed(kconf, presets[dname])
@@ -107,14 +124,36 @@ def lint(root, data, only=None):
     finally:
         os.chdir(cwd)
     out.sort()
-    return out, notes, names, on
+    errors = []
+    if check_tree:
+        errors += [f"limits: {e}" for e in domain_scope_limits.lint(
+            kconf, domain_scope_limits.load_axes(), domain_scope_limits.load_debt())]
+        vocab, rows = domain_constraints.load()
+        values = {d: {s.name: per[d][1][id(s)] for s in kconf.unique_defined_syms} for d in names}
+        errors += [f"constraints: {e}" for e in domain_constraints.lint(names, values, vocab, rows)]
+        table, boards = domain_constraints.load_ptprot()
+        pt = domain_constraints.pt_inputs(kconf, domains, gdm.config_values)
+        errors += [f"constraints: {e}" for e in domain_constraints.lint_ptprot(names, pt, table)]
+        errors += [f"constraints: {e}" for e in domain_constraints.lint_boards(kconf, boards)]
+        errors += [f"constraints: {e}" for e in domain_constraints.lint_pool(
+            pt, domain_scope_limits.load_scale(), domain_constraints.load_ptram(domain_scope_limits.load_scale()))]
+        errors += [f"scale: {e}" for e in domain_scope_limits.lint_scale(kconf, domain_scope_limits.load_scale())]
+        errors += [f"defaults: {e}" for e in domain_scope_defaults.lint_allow_list(
+            kconf, domain_scope_defaults.load_debt())]
+        errors += [f"safety: {e}" for e in domain_scope_safety.lint(kconf, domain_scope_safety.load())]
+        dead = domain_scope_defaults.default_dead(kconf, kconf.syms["ARCH_RISCV64"].choice, [d[1] for d in domains])
+        errors += [f"dead: {e}" for e in domain_scope_defaults.lint_dead(dead, optin)]
+    return out, notes, names, on, errors
 
 
-def report(violations, notes, names, on, say=print):
+def report(violations, notes, names, on, say=print, errors=()):
     for n in notes:
         say(f"note: {n}")
     if not violations:
-        say("domain_scope_lint: ok")
+        if errors:
+            say(f"domain_scope_lint: {len(errors)} error(s)")
+        else:
+            say("domain_scope_lint: ok")
         return 0
     by = {}
     for fam, sym, dom, what, rootc in violations:
@@ -128,6 +167,8 @@ def report(violations, notes, names, on, say=print):
             say(f"  {fam}: {sym} available in {shown} [{'root' if rootc else 'via'}]{extra}")
         elif what == "default-on":
             say(f"  {fam}: {sym} on by default in {shown}")
+        elif what == "default-off":
+            say(f"  {fam}: {sym} off by default in {shown}")
         else:
             say(f"  {fam}: {sym} not available in {shown}")
     return 1
@@ -171,6 +212,14 @@ def self_test():
         v, *_ = run([("drv", "default", "ROBOT_ON", "server", "t")])
         if not any(w == "default-on" and dom == "robot" for _, _, dom, w, _ in v):
             bad.append("a default-on outside the listed domains passed")
+        if not any(w == "default-off" and dom == "server" for _, _, dom, w, _ in v):
+            bad.append("a default-off inside the listed domains passed")
+        hidden = gdm.SELF_KCONFIG + '\nconfig HIDDEN\n\tdef_bool USE_ROBOT\n'
+        v, *_ = run([("drv", "default", "HIDDEN", "robot", "t")], hidden)
+        if not any(w == "unavailable" and dom == "server" for _, _, dom, w, _ in v):
+            bad.append("a default family unavailable outside its domain passed")
+        if any(dom == "robot" for _, _, dom, _, _ in v):
+            bad.append("a hidden symbol on by default in its domain failed")
         # mode common: available in every domain
         v, *_ = run([("core", "common", "COMMON", "robot", "t")])
         if v:
@@ -181,6 +230,10 @@ def self_test():
         _, notes, *_ = run([("estop", "only", "NOSUCH*", "robot", "t")])
         if not any("matches no symbol" in n for n in notes):
             bad.append("an empty glob was not noted")
+        bad.extend(domain_scope_limits.self_test())
+        bad.extend(domain_scope_defaults.self_test())
+        bad.extend(domain_scope_safety.self_test())
+        bad.extend(domain_constraints.self_test())
     for b in bad:
         print("domain_scope_lint self-test FAIL:", b)
     if not bad:
@@ -194,8 +247,11 @@ def main():
     only = None
     if "--family" in sys.argv:
         only = sys.argv[sys.argv.index("--family") + 1]
-    v, notes, names, on = lint(ROOT, os.path.join(ROOT, DATA), only)
-    return report(v, notes, names, on)
+    v, notes, names, on, errors = lint(ROOT, os.path.join(ROOT, DATA), only, check_tree=only is None)
+    status = report(v, notes, names, on, errors=errors)
+    for error in errors:
+        print(error)
+    return status or int(bool(errors))
 
 
 if __name__ == "__main__":

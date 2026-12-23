@@ -37,8 +37,11 @@ import os
 import re
 import struct
 import sys
+import tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lint"))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "."))
+import limits_split  # noqa: E402
 import lx_license_lint  # noqa: E402  (the .ko symbol readers K3 uses)
 
 NAME_RE = re.compile(r"^[A-Z0-9_]{1,8}\.KO$")
@@ -109,14 +112,14 @@ def max_modules():
     return int(m.group(1))
 
 
-def per_server():
-    """Kconfig `LX_MODULES_PER_SERVER` of the .config the build reads."""
-    path = os.environ.get("KCONFIG_CONFIG", os.path.join(REPO, ".config"))
+def per_server(path=None):
+    """Kconfig `LX_MODULES_PER_SERVER` as the crates compile it: a .config that hides the option has its default."""
+    path = path or os.environ.get("KCONFIG_CONFIG", os.path.join(REPO, ".config"))
     try:
-        with open(path, encoding="utf-8") as f:
-            m = re.search(r"^CONFIG_LX_MODULES_PER_SERVER=(\d+)$", f.read(), re.M)
-    except OSError as e:
+        lines, _decl, _files = limits_split.resolve(REPO, path)
+    except (OSError, limits_split.SplitError) as e:
         raise MapError(f"cannot read {path}: {e}")
+    m = re.fullmatch(r"CONFIG_LX_MODULES_PER_SERVER=(\d+)", lines.get("LX_MODULES_PER_SERVER", ""))
     if not m:
         raise MapError(f"{path} has no CONFIG_LX_MODULES_PER_SERVER (run olddefconfig)")
     return int(m.group(1))
@@ -338,6 +341,12 @@ def self_test(ignore_depends=False, ignore_caps=False):
     build_map([], dict(list(many.items())[:64]), set(many), caps=caps(15), **kw)
     refused("a map longer than the kernel's closure", lambda: build_map([], many, set(many), caps=caps(15), **kw))
     assert max_modules() == 64, "module_map.rs MAX_MODULES is no longer 64: review the 8.3 rows above"
+    with tempfile.TemporaryDirectory() as d:
+        for text, want in (("# CONFIG_FOREIGN_DRIVERS_LX is not set\n", 8), ("CONFIG_LX_MODULES_PER_SERVER=3\n", 3)):
+            cfg = os.path.join(d, "c")
+            with open(cfg, "w", encoding="utf-8") as f:
+                f.write(text)
+            assert per_server(cfg) == want, f"modules per server of {text!r}"
     print("lx_module_map: self-test ok")
 
 

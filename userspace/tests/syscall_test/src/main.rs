@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! aarch64 and x86_64 counterpart of `test.S` (phase 6 prep, aarch64 parity).
 //!
-//! Same checks as the RISC-V original, in the same order: `SYS_GETPID`,
+//! Same checks as the RISC-V original, in the same order: `SYS_GETPID` refused,
 //! the console `WRITE` (banner), `SYS_MO_MAP` (one anonymous page), a store
 //! and a load through that page, the console `WRITE` (verdict). Raw traps —
 //! no `libsys` — matching `test.S`'s own character.
@@ -61,51 +61,12 @@ const MSG_FAIL: &[u8; 26] = b"[SYSCALL_TEST] FAILED!\n\0\0\0";
 
 #[inline(always)]
 unsafe fn syscall0(nr: u64) -> i64 {
-    let ret: i64;
-    unsafe {
-        // Through the vDSO entry; the contract's clobbers (syscall_nr.rs,
-        // "Register contract"): aarch64 x7-x17, x86_64 rcx and r11, and the
-        // link into the entry (x30, r12).
-        #[cfg(target_arch = "aarch64")]
-        core::arch::asm!(
-            "blr {entry}", entry = in(reg) azos_abi::vdso::syscall_entry(nr), in("x8") nr, lateout("x0") ret,
-            lateout("x7") _, lateout("x8") _, lateout("x9") _, lateout("x10") _,
-            lateout("x11") _, lateout("x12") _, lateout("x13") _, lateout("x14") _,
-            lateout("x15") _, lateout("x16") _, lateout("x17") _, out("x30") _,
-            options(nostack),
-        );
-        #[cfg(target_arch = "x86_64")]
-        core::arch::asm!(
-            "lea r12, [rip + 2f]", "jmp {entry}", "2:", entry = in(reg) azos_abi::vdso::syscall_entry(nr),
-            inlateout("rax") nr as i64 => ret,
-            lateout("rcx") _, lateout("r11") _, out("r12") _,
-            options(nostack),
-        );
-    };
-    ret
+    unsafe { syscall5(nr, 0, 0, 0, 0, 0) }
 }
 
 #[inline(always)]
 unsafe fn syscall1(nr: u64, x0: u64) -> i64 {
-    let ret: i64;
-    unsafe {
-        #[cfg(target_arch = "aarch64")]
-        core::arch::asm!(
-            "blr {entry}", entry = in(reg) azos_abi::vdso::syscall_entry(nr), in("x8") nr, inlateout("x0") x0 as i64 => ret,
-            lateout("x7") _, lateout("x8") _, lateout("x9") _, lateout("x10") _,
-            lateout("x11") _, lateout("x12") _, lateout("x13") _, lateout("x14") _,
-            lateout("x15") _, lateout("x16") _, lateout("x17") _, out("x30") _,
-            options(nostack),
-        );
-        #[cfg(target_arch = "x86_64")]
-        core::arch::asm!(
-            "lea r12, [rip + 2f]", "jmp {entry}", "2:", entry = in(reg) azos_abi::vdso::syscall_entry(nr),
-            inlateout("rax") nr as i64 => ret, in("rdi") x0,
-            lateout("rcx") _, lateout("r11") _, out("r12") _,
-            options(nostack),
-        );
-    };
-    ret
+    unsafe { syscall5(nr, x0, 0, 0, 0, 0) }
 }
 
 /// Write `msg` on the console: find the handle, then the `WRITE` op on it.
@@ -120,26 +81,26 @@ unsafe fn console_write(msg: &[u8]) -> i64 {
     }
 }
 
+/// Through the vDSO entry; the contract's clobbers (syscall_nr.rs, "Register contract"): aarch64 x7-x17, x86_64
+/// rcx and r11, and the link into the entry (x30, r12). The sixth argument is zero, as an unnamed one must be.
 #[inline(always)]
 unsafe fn syscall5(nr: u64, x0: u64, x1: u64, x2: u64, x3: u64, x4: u64) -> i64 {
     let ret: i64;
     unsafe {
         #[cfg(target_arch = "aarch64")]
-        core::arch::asm!(
+        azos_abi::syscall_asm!(aarch64;
             "blr {entry}", entry = in(reg) azos_abi::vdso::syscall_entry(nr), in("x8") nr, inlateout("x0") x0 as i64 => ret,
-            in("x1") x1, in("x2") x2, in("x3") x3, in("x4") x4,
+            in("x1") x1, in("x2") x2, in("x3") x3, in("x4") x4, in("x5") 0u64,
             lateout("x7") _, lateout("x8") _, lateout("x9") _, lateout("x10") _,
             lateout("x11") _, lateout("x12") _, lateout("x13") _, lateout("x14") _,
             lateout("x15") _, lateout("x16") _, lateout("x17") _, out("x30") _,
-            options(nostack),
         );
         #[cfg(target_arch = "x86_64")]
-        core::arch::asm!(
+        azos_abi::syscall_asm!(x86_64;
             "lea r12, [rip + 2f]", "jmp {entry}", "2:", entry = in(reg) azos_abi::vdso::syscall_entry(nr),
             inlateout("rax") nr as i64 => ret,
-            in("rdi") x0, in("rsi") x1, in("rdx") x2, in("r10") x3, in("r8") x4,
+            in("rdi") x0, in("rsi") x1, in("rdx") x2, in("r10") x3, in("r8") x4, in("r9") 0u64,
             lateout("rcx") _, lateout("r11") _, out("r12") _,
-            options(nostack),
         );
     };
     ret
@@ -162,10 +123,17 @@ fn fail() -> ! {
 
 /// The program, called by `_azos_entry` above.
 #[unsafe(no_mangle)]
-pub extern "C" fn _start() -> ! {
+pub extern "C" fn _start(_arg: usize, startup: usize) -> ! {
+    if startup != 0 {
+        // SAFETY: the kernel mapped the startup block it names in the second register.
+        let block = unsafe { core::slice::from_raw_parts(startup as *const u8, azos_abi::ushell::STARTUP_BLOCK_SIZE) };
+        azos_abi::vdso::adopt_base(block);
+    }
     unsafe {
-        // Test 1: SYS_GETPID.
-        let _tid = syscall0(SYS_GETPID);
+        // Test 1: a native program has no process id to ask for.
+        if syscall0(SYS_GETPID) != -(azos_abi::error::Status::Unsupported as i64) {
+            fail();
+        }
 
         // Test 2: the console WRITE (banner). Must write exactly 30 bytes.
         let n = console_write(MSG_BANNER);

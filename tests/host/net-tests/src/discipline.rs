@@ -63,6 +63,9 @@ fn a_boot_exchange_measures_the_whole_unix_time() {
     assert_eq!(delay, 2 * MS);
 }
 
+/// The wall clock the exchanges are measured against: nothing set it.
+const WALL: u64 = 0;
+
 static FED: Mutex<Option<Discipline>> = Mutex::new(None);
 static MEASURED: Mutex<Vec<(Exchange, i64, u64, Verdict)>> = Mutex::new(Vec::new());
 
@@ -70,8 +73,8 @@ static MEASURED: Mutex<Vec<(Exchange, i64, u64, Verdict)>> = Mutex::new(Vec::new
 fn feed(ex: &Exchange) {
     let (off, delay) = ex.measure(0);
     let mut d = FED.lock().unwrap_or_else(|e| e.into_inner());
-    let d = d.get_or_insert_with(|| Discipline::new(Params::DEFAULT));
-    let v = d.sample(ex.t4_mono_ns, off, delay, source::NTP);
+    let d = d.get_or_insert_with(|| Discipline::new(Params::DEVELOPMENT));
+    let v = d.sample(ex.t4_mono_ns, WALL, off, delay, source::NTP);
     MEASURED.lock().unwrap_or_else(|e| e.into_inner()).push((*ex, off, delay, v));
 }
 

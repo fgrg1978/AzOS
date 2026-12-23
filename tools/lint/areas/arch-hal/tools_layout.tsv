@@ -13,3 +13,5 @@ lint	elf_page_perms.py	placed	-
 lint	elf_relocs.py	placed	-
 lint	trap_lint.py	placed	-
 lint	isa_neutral_names.py	incoming	-
+lint	cpu_ceiling_lint.py	placed	-
+lint	cpu_ceiling.baseline	placed	-

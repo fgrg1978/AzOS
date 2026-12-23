@@ -124,8 +124,10 @@ class LayerSkips(unittest.TestCase):
         text = (REPO / "tools/gate/ci/ci_check.sh.in").read_text()
         layers = skip_allow.load_layers(skip_allow.DEFAULT_LAYERS)
         entries = skip_allow.load(skip_allow.DEFAULT_ALLOW, layers)
-        labels = [l for call in re.findall(r"ci_opt_in \w+ ([^;]*); then", text, re.M) for l in re.findall(r'"([^"]+)"', call)]
+        labels = [l for call in re.findall(r'ci_opt_in \w+ ((?:"[^"]+"\s*)+)', text) for l in re.findall(r'"([^"]+)"', call)]
         self.assertGreaterEqual(len(labels), 10)
+        # The one opt-in inside a loop: it is asked for these two gaps of riscv64 only.
+        labels = [l.replace("$gap", gap).replace("$ush_isa", "rv") for l in labels for gap in ("futex", "threads")]
         for label in labels:
             self.assertTrue([e for e in entries if e[0].fullmatch(label) and not isinstance(e[3], str)], label)
 

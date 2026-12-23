@@ -101,6 +101,185 @@ impl SocketKind {
     }
 }
 
+/// The target of a `net` grant of a topology row: the objects the row may make, joined with `+`, each once, and how far each reaches.
+///
+/// ```text
+///   connect                       dial anybody
+///   connect>10.0.0.0/8:443        dial port 443 of that network
+///   connect>*:123-124             dial those ports of anybody
+///   connect>[fd00::]/8            an IPv6 prefix is in brackets
+///   listen:22                     open that port
+///   listen:22>10.0.0.0/8          and take connections from that network alone
+///   dgram:319-320>224.0.1.129     open those ports and send to that address alone
+/// ```
+pub mod grant {
+    use super::{SockAddr, FAMILY_V4, FAMILY_V6};
+    use crate::registry::op_class::net;
+
+    /// An inclusive range of ports.
+    pub type Ports = (u16, u16);
+
+    const ANY_PORTS: Ports = (0, u16::MAX);
+
+    /// How far one kind of object reaches: the local ports it opens and the peers it talks to.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub struct Reach {
+        local: Ports,
+        remote: Ports,
+        /// The address family of `net`, 0 for a peer of any.
+        family: u8,
+        /// Bits of `net` that a peer must share.
+        bits: u8,
+        net: [u8; 16],
+    }
+
+    impl Reach {
+        /// No limit.
+        pub const ANY: Self = Self { local: ANY_PORTS, remote: ANY_PORTS, family: 0, bits: 0, net: [0; 16] };
+        /// Words of a stored reach.
+        pub const WORDS: usize = 4;
+
+        /// May the object open local port `port`? A port the stack picks is 0, and only a reach with no local limit has it.
+        pub const fn opens(&self, port: u16) -> bool {
+            self.local.0 <= port && port <= self.local.1
+        }
+
+        /// May the object talk to `peer`?
+        pub fn reaches(&self, peer: &SockAddr) -> bool {
+            self.remote.0 <= peer.port() && peer.port() <= self.remote.1 && self.covers(peer)
+        }
+
+        /// Is the address of `peer` within the reach, whatever its port?
+        pub fn covers(&self, peer: &SockAddr) -> bool {
+            self.family == 0 || (peer.family == self.family && shares(&self.net, &peer.addr, self.bits))
+        }
+
+        /// The reach as words, for a table of atomics.
+        pub fn to_words(&self) -> [u64; Self::WORDS] {
+            let half = |r: core::ops::Range<usize>| self.net[r].iter().fold(0u64, |w, &b| w << 8 | u64::from(b));
+            [
+                u64::from(self.local.0) | u64::from(self.local.1) << 16 | u64::from(self.remote.0) << 32 | u64::from(self.remote.1) << 48,
+                u64::from(self.family) | u64::from(self.bits) << 8,
+                half(0..8),
+                half(8..16),
+            ]
+        }
+
+        /// The reach [`to_words`](Self::to_words) gave.
+        pub fn from_words(w: &[u64; Self::WORDS]) -> Self {
+            let mut net = [0; 16];
+            net[..8].copy_from_slice(&w[2].to_be_bytes());
+            net[8..].copy_from_slice(&w[3].to_be_bytes());
+            Self {
+                local: (w[0] as u16, (w[0] >> 16) as u16),
+                remote: ((w[0] >> 32) as u16, (w[0] >> 48) as u16),
+                family: w[1] as u8,
+                bits: (w[1] >> 8) as u8,
+                net,
+            }
+        }
+    }
+
+    /// Do the first `bits` bits of `a` and `b` agree?
+    fn shares(a: &[u8; 16], b: &[u8; 16], bits: u8) -> bool {
+        let (whole, rest) = (usize::from(bits / 8).min(16), bits % 8);
+        a[..whole] == b[..whole] && (rest == 0 || whole == 16 || (a[whole] ^ b[whole]) >> (8 - rest) == 0)
+    }
+
+    /// The objects a grant names and the reach of each.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub struct Scope {
+        /// Streams the holder dials.
+        pub connect: Reach,
+        /// Listeners.
+        pub listen: Reach,
+        /// UDP ports.
+        pub dgram: Reach,
+    }
+
+    impl Scope {
+        /// No limit on any object.
+        pub const ANY: Self = Self { connect: Reach::ANY, listen: Reach::ANY, dgram: Reach::ANY };
+    }
+
+    /// The op classes `target` opens on the authority, as an `OP_MASK` argument, and how far each object reaches; `None` for a target
+    /// that is not one. `raw` is no word of it: no kernel makes a raw object, so no row asks for one.
+    pub fn parse(target: &[u8]) -> Option<(u64, Scope)> {
+        let (mut classes, mut scope) = (0u64, Scope::ANY);
+        for item in core::str::from_utf8(target).ok()?.split('+') {
+            let (own, peer) = item.split_once('>').map_or((item, None), |(a, b)| (a, Some(b)));
+            let (word, local) = own.split_once(':').map_or((own, None), |(a, b)| (a, Some(b)));
+            let (class, reach) = match word {
+                // The local port of a dial is the stack's to pick.
+                "connect" if local.is_none() => (net::CONNECT, &mut scope.connect),
+                "listen" => (net::LISTEN, &mut scope.listen),
+                "dgram" => (net::DGRAM, &mut scope.dgram),
+                _ => return None,
+            };
+            if classes >> class & 1 != 0 {
+                return None;
+            }
+            classes |= 1 << class;
+            if let Some(p) = local {
+                reach.local = ports(p)?;
+            }
+            if let Some(p) = peer {
+                peers(p, reach)?;
+            }
+        }
+        Some((classes, scope))
+    }
+
+    /// `N` or `A-B`, neither 0, in order.
+    fn ports(s: &str) -> Option<Ports> {
+        let (a, b) = s.split_once('-').unwrap_or((s, s));
+        let (a, b) = (number(a)?, number(b)?);
+        (a != 0 && a <= b).then_some((a, b))
+    }
+
+    /// Decimal digits alone, with no leading zero.
+    fn number(s: &str) -> Option<u16> {
+        let plain = !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit());
+        if plain { s.parse().ok() } else { None }
+    }
+
+    /// `ADDRESS[/BITS][:PORTS]` into `reach`: the address `*`, IPv4, or IPv6 in brackets.
+    fn peers(s: &str, reach: &mut Reach) -> Option<()> {
+        let (addr, rest, family, all) = if let Some(rest) = s.strip_prefix('*') {
+            ([0; 16], rest, 0, 0)
+        } else if let Some(v6) = s.strip_prefix('[') {
+            let (a, rest) = v6.split_once(']')?;
+            (a.parse::<core::net::Ipv6Addr>().ok()?.octets(), rest, FAMILY_V6, 128)
+        } else {
+            let end = s.find(['/', ':']).unwrap_or(s.len());
+            let mut addr = [0; 16];
+            addr[..4].copy_from_slice(&s[..end].parse::<core::net::Ipv4Addr>().ok()?.octets());
+            (addr, &s[end..], FAMILY_V4, 32)
+        };
+        let (prefix, port) = rest.split_once(':').map_or((rest, None), |(a, b)| (a, Some(b)));
+        let bits = match prefix.strip_prefix('/') {
+            Some("0") if family != 0 => 0,
+            Some(n) if family != 0 => u8::try_from(number(n)?).ok().filter(|&n| n <= all)?,
+            None if prefix.is_empty() => all,
+            _ => return None,
+        };
+        // A bit past the prefix would be dropped without a word.
+        let mut kept = addr;
+        for (i, b) in kept.iter_mut().enumerate() {
+            let left = u32::from(bits).saturating_sub(8 * i as u32).min(8);
+            *b &= !(0xFFu32 >> left) as u8;
+        }
+        if kept != addr || (family == 0 && port.is_none()) {
+            return None;
+        }
+        (reach.family, reach.bits, reach.net) = (family, bits, addr);
+        if let Some(p) = port {
+            reach.remote = ports(p)?;
+        }
+        Some(())
+    }
+}
+
 /// [`SockAddr::family`] of an IPv4 address.
 pub const FAMILY_V4: u8 = 4;
 /// [`SockAddr::family`] of an IPv6 address.

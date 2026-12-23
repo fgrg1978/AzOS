@@ -46,6 +46,14 @@ host_job host_canary_row "usb: reset event ring canary" usb-tests canary-xhci-re
     a_command_timeout_resets_the_controller_and_the_device_comes_back
 host_job host_canary_row "usb: HSE latches canary" usb-tests canary-xhci-hse-latches \
     a_host_system_error_resets_the_controller_and_a_second_latches_it
+# Registers the controller names stay inside its BAR, and a transfer event that names no queued
+# descriptor completes nothing (tests/host/usb-tests `window`, `short`).
+host_job host_canary_row "usb: window unbounded canary" usb-tests canary-xhci-window-unbounded \
+    no_room_means_no_start
+host_job host_canary_row "usb: xecp unbounded canary" usb-tests canary-xhci-window-unbounded \
+    xecp_past_window_refused
+host_job host_canary_row "usb: stray event canary" usb-tests canary-xhci-stray-completes \
+    trailing_event_completes_nothing
 # The DWC2 host driver under the same core (tests/host/usb-tests, `dwc2`, over a
 # register-level DWC2 mock): HPRT0 written back as read, the data toggle never
 # read back, an IN tail received in place, a split skipped.
@@ -86,6 +94,7 @@ host_job host_canary_row "usb: refused reset endpoint taken for done canary" usb
     a_refused_reset_endpoint_resets_the_controller
 host_job host_canary_row "usb: dead controller frees its memory canary" usb-tests canary-dead-hc-frees \
     a_dead_controller_keeps_the_memory_it_was_given
+host_job mutant_row "usb: mute device resets the controller canary" usb-xhci-mute-resets
 host_job host_canary_row "usb: DWC2 stuck channel taken for halted canary" usb-tests canary-dwc2-halt-ignored \
     a_channel_that_will_not_halt_kills_the_controller
 } # gate rows
@@ -252,7 +261,7 @@ gate_rows_usb_reset_row() {
         local dev=(-m 256M -append "chaos=xhci-command-drop:$rate" -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0
             -drive "if=none,id=stick,format=raw,file=$stick" -device usb-storage,bus=xhci.0,drive=stick)
         if [ "$isa" = riscv64 ]; then
-            "$QEMU" -machine virt -nographic -bios default -smp 2 -kernel "$kcopy" "${dev[@]}" </dev/null >"$log" 2>&1 &
+            "$QEMU_RV" -machine virt -nographic -bios default -smp 2 -kernel "$kcopy" "${dev[@]}" </dev/null >"$log" 2>&1 &
         else
             "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic -kernel "$kcopy" "${dev[@]}" </dev/null >"$log" 2>&1 &
         fi

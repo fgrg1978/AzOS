@@ -35,3 +35,6 @@ azos_drvkit  = { workspace = true }
 azos_time    = { workspace = true }
 azos_devif   = { workspace = true }
 azos_rings   = { workspace = true }
+
+[lints]
+workspace = true

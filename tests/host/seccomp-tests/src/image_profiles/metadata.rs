@@ -141,6 +141,7 @@ fn every_userspace_elf_is_built_with_path_independent_metadata() {
     // +1 on each of riscv64, aarch64 and x86_64 with the RPC server (RPCSRV.ELF).
     // +1 on each of riscv64, aarch64 and x86_64 with the Zenoh gateway (ZENOHD.ELF).
     // +1 on each of riscv64, aarch64 and x86_64 with the PTP daemon (PTPD.ELF).
+    // +1 on each of riscv64, aarch64 and x86_64 with the NTP daemon (NTPD.ELF).
     // +1 on each of riscv64, aarch64 and x86_64 with the audio server (AUDIOD.ELF).
     // +0: the relay of the QUIC link (RPCQUIC.ELF) is a std program on the vendored
     // tree, built by tools/build/sdk_cargo.py like the TLS probe, not by `$(USPACE_BUILD)`.
@@ -174,17 +175,17 @@ fn every_userspace_elf_is_built_with_path_independent_metadata() {
     // (HIDDRV.ELF; riscv64's is in `rust_images`).
     // +1 on each of riscv64 (in `rust_images`), aarch64 and x86_64 with the
     // basic utilities' image (COREUTIL.ELF), and again with the ring-3 ext4
-    // server (EXT4D.ELF), and again with the reference auditor (AUDREF.ELF).
+    // server (EXT4D.ELF), again with the reference auditor (AUDREF.ELF), and again
+    // with the pressure service (PRESSD.ELF).
     // +1 on each of riscv64 (in `rust_images`), aarch64 and x86_64 with the
-    // accelerator example (ACCEL.ELF).
+    // accelerator example (ACCEL.ELF), and again with STRESS.ELF and with NTEST.ELF.
     assert_eq!(
         recipes,
-        rust_images + 50 + 1 + 49 + 3 + 3,
-        "expected {rust_images} riscv64 + 50 aarch64 + 1 board + 49 x86_64 + 3 runtime + 3 vDSO $(USPACE_BUILD) recipes",
+        rust_images + 54 + 1 + 53 + 3 + 3,
+        "expected {rust_images} riscv64 + 54 aarch64 + 1 board + 53 x86_64 + 3 runtime + 3 vDSO $(USPACE_BUILD) recipes",
     );
-    // The SDK's recipes: WHY.ELF on three ISAs and the SDK's own test, sdktest,
-    // on three.
-    assert_eq!(sdk_recipes, 3 + 3, "expected 3 WHY.ELF and 3 sdktest $(SDK_BUILD_<isa>) recipes");
+    // The SDK's recipes, each on three ISAs: WHY.ELF, the SDK's own test (sdktest) and mallocbench.
+    assert_eq!(sdk_recipes, 3 + 3 + 3, "expected 3 WHY.ELF, 3 sdktest and 3 mallocbench $(SDK_BUILD_<isa>) recipes");
     const SDK_CARGO: &str = include_str!("../../../../../tools/build/sdk_cargo.py");
     assert!(
         SDK_CARGO.contains(r#"env["RUSTC_WRAPPER"] = WRAPPER"#)

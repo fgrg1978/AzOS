@@ -29,6 +29,8 @@ pub mod state {
     /// Users are enrolled, and no user session is active.
     pub const LOCKED: u32 = 1;
     pub const SESSION: u32 = 2;
+    /// Nobody can log in yet: [`Login::first`](super::Login::first) is the one thing taken.
+    pub const FIRST_USER: u32 = 3;
 }
 
 pub mod ended {
@@ -51,7 +53,7 @@ pub mod status {
 }
 
 /// `termd` is the sole client and the login service is the server.
-#[azos_interface(id = 0x4C4F_474E, level = 1, words = 8)]
+#[azos_interface(id = 0x4C4F_474E, level = 2, words = 8)]
 pub trait Login {
     #[idempotent]
     fn state(&self) -> u32;
@@ -60,6 +62,35 @@ pub trait Login {
     /// Stop the user's shell and everything beneath it. [`ended::OK`] also covers no active session.
     /// [`ended::RUNNING`] leaves the session recorded and blocks another login.
     fn end(&mut self) -> u32;
+    /// Make the device's first user with the code on its label ([`parse_code`]) and start its session; the answer is a
+    /// [`status`], [`status::NOT_NOW`] in any state but [`state::FIRST_USER`].
+    fn first(&mut self, user: [u64; NAME_WORDS], credential: [u64; CREDENTIAL_WORDS], code: u64) -> u32;
+}
+
+/// Characters of the device's code, without its dashes.
+pub const CODE_CHARS: usize = 12;
+/// Crockford's base 32: no I, L, O or U.
+const CODE_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+/// The shortest passphrase the first user may take.
+pub const FIRST_PASSPHRASE_MIN: usize = 8;
+
+/// The device's code as typed: twelve characters, dashes, blanks and case aside, with O read as 0 and I and L as 1.
+pub fn parse_code(typed: &[u8]) -> Option<u64> {
+    let (mut code, mut n) = (0u64, 0);
+    for &b in typed.iter().filter(|b| !matches!(b, b'-' | b' ')) {
+        let c = match b.to_ascii_uppercase() {
+            b'O' => b'0',
+            b'I' | b'L' => b'1',
+            c => c,
+        };
+        let v = CODE_ALPHABET.iter().position(|&a| a == c)?;
+        code = code << 5 | v as u64;
+        n += 1;
+        if n > CODE_CHARS {
+            return None;
+        }
+    }
+    (n == CODE_CHARS).then_some(code)
 }
 
 /// Pack the name for both this interface and the kernel's login op.

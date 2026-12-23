@@ -43,12 +43,18 @@ ROOT = azos_tools.ROOT
 SITE_BYTES = 8  # azos_arch_api::isa::PATCH_SITE_BYTES
 
 
+def script_text(path: str) -> str:
+    """The script without comments, each `INCLUDE arch/...` replaced by that file: what the linker lays out."""
+    src = re.sub(r"/\*.*?\*/", "", open(path, encoding="utf-8").read(), flags=re.S)
+    return re.sub(r"^\s*INCLUDE\s+(arch/\S+\.ld)\s*$", lambda m: script_text(os.path.join(ROOT, m.group(1))), src, flags=re.M)
+
+
 def check_scripts() -> list[str]:
     bad: list[str] = []
     scripts = sorted(glob.glob(os.path.join(ROOT, "arch", "*", "boot", "linker*.ld")))
     for path in scripts:
         name = os.path.relpath(path, ROOT)
-        src = re.sub(r"/\*.*?\*/", "", open(path, encoding="utf-8").read(), flags=re.S)
+        src = script_text(path)
         for needle in (".text.patch_pool", "__patch_pool_start = .", "__patch_pool_end = .",
                        ".azos_patch", "__azos_patch_start = .", "__azos_patch_end = .",
                        "__patch_pool_bytes", ".patch_pool_anchor"):

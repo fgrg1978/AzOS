@@ -7,7 +7,7 @@
 use crate::kprintln;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering::SeqCst};
 use azos_ipc::io_ring::{
-    self as ring, IoRing, IoRingOps, OpResult, OpResult64, SqEntry, CQE_F_DURABLE, CQE_F_QUEUED,
+    self as ring, IoRing, IoRingOps, OpResult, OpResult64, SharedWindow, SqEntry, CQE_F_DURABLE, CQE_F_QUEUED,
     OP_FILE_WRITE, OP_FSYNC, RING_CQ_SIZE, RING_SQ_SIZE, SQE_F_LINK,
 };
 
@@ -16,6 +16,8 @@ const N_WRITES: usize = RING_SQ_SIZE - 1;
 /// The file the disk path writes (8.3).
 const NAME: &[u8] = b"IORINGK1.BIN";
 const FSYNC_UD: u64 = 0xF5;
+/// Where in the data buffer the writes' place word is, past the bytes they write: zero, the start of the file.
+const PLACE_AT: u16 = 1024;
 
 static RING_PHYS: AtomicU64 = AtomicU64::new(0);
 static SUBMIT_N: AtomicI32 = AtomicI32::new(i32::MIN);
@@ -41,7 +43,7 @@ fn on_rt() -> bool {
     azos_sched::scheduler::current_task_base_priority() < azos_sched::RT_PRIORITY_THRESHOLD
 }
 
-fn k1_file_io(_owner: u32, _cap: u32, write: bool, buf: *mut u8, len: usize) -> OpResult {
+fn k1_file_io(_owner: u32, _cap: u64, _place: azos_abi::fs::Place, write: bool, buf: SharedWindow<'_>) -> OpResult {
     if on_rt() {
         RAN_ON_RT.fetch_add(1, SeqCst);
     }
@@ -49,18 +51,18 @@ fn k1_file_io(_owner: u32, _cap: u32, write: bool, buf: *mut u8, len: usize) -> 
         return Ok(-1);
     }
     if disk() {
-        // SAFETY: `dispatch_sqe` bounded the window inside the ring's buffer.
-        let data = unsafe { core::slice::from_raw_parts(buf, len) };
+        let mut data = [0u8; ring::RING_DATA_BUF_SIZE];
+        let n = buf.copy_out(&mut data);
         use azos_fs::{FileSystem as _, FAT32_FS};
-        let wrote = FAT32_FS.key_for(NAME).is_some_and(|k| FAT32_FS.write_all(&k, data).is_ok());
+        let wrote = FAT32_FS.key_for(NAME).is_some_and(|k| FAT32_FS.write_all(&k, &data[..n]).is_ok());
         if !wrote {
             return Ok(-(azos_abi::error::Status::Io as i32));
         }
     }
-    Ok(len as i32)
+    Ok(buf.len() as i32)
 }
 
-fn k1_file_fsync(_owner: u32, _cap: u32) -> OpResult64 {
+fn k1_file_fsync(_owner: u32, _cap: u64) -> OpResult64 {
     if on_rt() {
         RAN_ON_RT.fetch_add(1, SeqCst);
     }
@@ -113,7 +115,7 @@ fn k1_probe(_: usize) {
                 (*r).sq_entries[i] = SqEntry {
                     opcode: OP_FILE_WRITE,
                     flags: if i + 1 == N_WRITES { SQE_F_LINK } else { 0 },
-                    param0: 0, param1: 0, param2: 64, addr: 0, reg: 0,
+                    param0: 0, param1: 0, param2: 64, addr: PLACE_AT, reg: 0,
                     param3: 0,
                     user_data: i as u64,
                 };

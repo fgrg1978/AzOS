@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! A walk over a tree without recursion: the path buffer is the stack and one
-//! directory index per level is the rest. `cp -r`, `rm -r`, `find`, `du` and
+//! directory cookie per level is the rest. `cp -r`, `rm -r`, `find`, `du` and
 //! `grep -r` share it.
 
 use crate::host::{Error, Host, Kind, NAME_MAX};
@@ -21,8 +21,8 @@ pub enum Ev {
 
 pub struct Walk {
     path: PathBuf,
-    /// Index of the next entry of each open directory (`idx[1]` is the root).
-    idx: [u32; DEPTH + 2],
+    /// Cookie of the next entry of each open directory (`at[1]` is the root).
+    at: [u64; DEPTH + 2],
     /// How many directories are open.
     depth: usize,
     /// The name of the last child yielded is still on the path.
@@ -34,7 +34,7 @@ pub struct Walk {
 
 impl Walk {
     pub fn new(root: PathBuf, kind: Kind) -> Walk {
-        Walk { path: root, idx: [0; DEPTH + 2], depth: 0, child_on_path: false, root: Some(kind), finished: false, last: Ev::File }
+        Walk { path: root, at: [0; DEPTH + 2], depth: 0, child_on_path: false, root: Some(kind), finished: false, last: Ev::File }
     }
 
     /// The entry the last event is about.
@@ -52,7 +52,7 @@ impl Walk {
 
     fn enter(&mut self) {
         self.depth += 1;
-        self.idx[self.depth] = 0;
+        self.at[self.depth] = 0;
     }
 
     fn leave(&mut self) {
@@ -67,15 +67,6 @@ impl Walk {
         self.leave();
         if self.depth == 0 {
             self.finished = true;
-        }
-    }
-
-    /// The last entry was removed, so the next read of its directory
-    /// stays on this index.
-    pub fn removed(&mut self) {
-        let d = self.depth;
-        if d > 0 && self.idx[d] > 0 {
-            self.idx[d] -= 1;
         }
     }
 
@@ -109,7 +100,7 @@ impl Walk {
         }
         let mut name = [0u8; NAME_MAX];
         let (entry, l) = loop {
-            let entry = match h.readdir(self.path.as_bytes(), self.idx[self.depth], &mut name) {
+            let entry = match h.readdir(self.path.as_bytes(), self.at[self.depth], &mut name) {
                 Ok(e) => e,
                 Err(e) => {
                     self.finished = true;
@@ -119,8 +110,8 @@ impl Walk {
             let l = name.iter().position(|&b| b == 0).unwrap_or(NAME_MAX);
             // A FAT directory lists its own `.` and `..`.
             #[cfg(not(feature = "walk-dots-canary"))]
-            if entry.is_some() && matches!(&name[..l], b"." | b"..") {
-                self.idx[self.depth] += 1;
+            if let Some(dot) = entry.as_ref().filter(|_| matches!(&name[..l], b"." | b"..")) {
+                self.at[self.depth] = dot.next;
                 continue;
             }
             break (entry, l);
@@ -132,7 +123,7 @@ impl Walk {
             }
             return Some(Ok(Ev::DirPost));
         };
-        self.idx[self.depth] += 1;
+        self.at[self.depth] = entry.next;
         if let Err(e) = self.path.push(&name[..l]) {
             self.finished = true;
             return Some(Err(e));

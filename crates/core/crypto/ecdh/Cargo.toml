@@ -9,3 +9,6 @@ description = "NIST P-256 ECDH over RustCrypto p256, for the TPM's salted sessio
 [dependencies]
 p256 = { version = "0.13.2", default-features = false, features = ["ecdh"] }
 azos_crypto = { path = ".." }
+
+[lints]
+workspace = true

@@ -112,8 +112,9 @@ fn a_reused_fd_connects_from_a_new_port() {
     assert_eq!(socket_connect(fd, &peer, 0), 0);
     let (p1, _) = last_syn();
     socket_close(fd);
+    super::socket::reuse_index_for_test(fd);
     let fd2 = socket_create(azos_abi::net::SocketKind::TCP4);
-    assert_eq!(fd2, fd, "precondition: the fd is reused");
+    assert!(super::same_index(fd2, fd), "precondition: the index is reused");
     assert_eq!(socket_connect(fd2, &peer, 0), 0);
     let (p2, _) = last_syn();
     socket_close(fd2);

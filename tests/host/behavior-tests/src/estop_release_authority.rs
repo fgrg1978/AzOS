@@ -190,12 +190,9 @@ fn a_nonce_older_than_the_floor_is_refused() {
 /// What a real boot hands `logger::replay_boot`: the mock medium's file 0.
 struct Replay { pos: usize }
 impl super::logger::LogReplaySource for Replay {
-    fn size(&mut self, serial: u32) -> Result<Option<u32>, super::logger::LogStorageError> {
-        Ok(if serial == 0 {
-            Some(super::log_storage_mock::file_bytes(0).len() as u32)
-        } else {
-            None
-        })
+    fn list(&mut self, f: &mut dyn FnMut(u32)) -> Result<(), super::logger::LogStorageError> {
+        f(0);
+        Ok(())
     }
     fn open(&mut self, serial: u32) -> Result<(), super::logger::LogStorageError> {
         if serial == 0 { self.pos = 0; Ok(()) } else { Err(super::logger::LogStorageError::Unavailable) }
@@ -454,12 +451,9 @@ fn the_replay_returns_the_pinned_key_fingerprint() {
 /// One mock file as serial 0, which is all a boot sees once the wrap has overwritten older files.
 struct ReplayOnly { index: usize, pos: usize }
 impl super::logger::LogReplaySource for ReplayOnly {
-    fn size(&mut self, serial: u32) -> Result<Option<u32>, super::logger::LogStorageError> {
-        Ok(if serial == 0 {
-            Some(super::log_storage_mock::file_bytes(self.index).len() as u32)
-        } else {
-            None
-        })
+    fn list(&mut self, f: &mut dyn FnMut(u32)) -> Result<(), super::logger::LogStorageError> {
+        f(0);
+        Ok(())
     }
     fn open(&mut self, serial: u32) -> Result<(), super::logger::LogStorageError> {
         if serial == 0 { self.pos = 0; Ok(()) } else { Err(super::logger::LogStorageError::Unavailable) }

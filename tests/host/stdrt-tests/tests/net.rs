@@ -17,13 +17,14 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
 use azos_abi::error::Status;
 use azos_stdrt::netpure::{
-    deadline, ephemeral_port, is_eof, kind_of, recv_step, socket_kind, timeout_ns, Addr, Backoff, Kind, Op, RecvStep,
-    EPHEMERAL_FIRST, RECV_MAX, SEND_MAX, SOCKADDR_LEN,
+    deadline, ephemeral_port, is_eof, is_from, kind_of, recv_step, timeout_ns, Addr, Backoff, Kind, Op, RecvStep,
+    EPHEMERAL_FIRST, RECV_MAX, SOCKADDR_LEN,
 };
 
 const KERNEL_HANDLERS: &str = include_str!("../../../../crates/core/syscall/src/handlers.rs");
 const KERNEL_SOCKET: &str = include_str!("../../../../crates/net/stack/src/socket.rs");
 const LIBSYS: &str = include_str!("../../../../crates/core/libsys/src/lib.rs");
+const LIBSYS_NET: &str = include_str!("../../../../crates/core/libsys/src/net.rs");
 const STDRT_NET: &str = include_str!("../../../../crates/core/stdrt/src/net.rs");
 const STD_NET: &str = include_str!("../../../../sdk/std/sys/net/connection/azos.rs");
 
@@ -82,14 +83,15 @@ fn what_is_not_an_address_does_not_decode() {
     assert_eq!(Addr::decode(&[]), None);
 }
 
-/// UDP over IPv6 is not offered.
+/// A connected datagram reader takes its peer's datagrams alone: address and port. Mutant `udp-peer-any`.
 #[test]
-fn a_socket_is_asked_for_by_its_kind() {
-    use azos_abi::net::SocketKind;
-    assert_eq!(socket_kind(false, true), Some(SocketKind::TCP4));
-    assert_eq!(socket_kind(true, true), Some(SocketKind::TCP6));
-    assert_eq!(socket_kind(false, false), Some(SocketKind::UDP4));
-    assert_eq!(socket_kind(true, false), None);
+fn connected_reader_takes_its_peer() {
+    let peer = Addr::V4 { ip: [10, 0, 0, 1], port: 53 };
+    let other = [Addr::V4 { ip: [10, 0, 0, 2], port: 53 }, Addr::V4 { ip: [10, 0, 0, 1], port: 54 }];
+    assert!(is_from(Some(&peer), Some(&peer)));
+    assert!(is_from(None, Some(&peer)) && is_from(None, None), "no peer: any sender");
+    assert!(other.iter().all(|o| !is_from(Some(&peer), Some(o))));
+    assert!(!is_from(Some(&peer), None), "a sender the kernel did not name");
 }
 
 #[test]
@@ -143,8 +145,7 @@ fn kinds_map_to_io_error_kinds() {
 fn native_results_map_per_call() {
     let ret = |e: Status| e.to_syscall_ret() as isize;
     assert_eq!(kind_of(-1, Op::Connect), Kind::ConnectionRefused);
-    assert_eq!(kind_of(-1, Op::Socket), Kind::QuotaExceeded);
-    assert_eq!(kind_of(-1, Op::Bind), Kind::AddrNotAvailable);
+    assert_eq!(kind_of(-1, Op::Bind), Kind::AddrInUse);
     assert_eq!(kind_of(-1, Op::SendStream), Kind::BrokenPipe);
     assert_eq!(kind_of(-1, Op::SendDgram), Kind::HostUnreachable);
     assert_eq!(kind_of(-1, Op::RecvDgram), Kind::InvalidInput);
@@ -152,7 +153,7 @@ fn native_results_map_per_call() {
     assert_eq!(kind_of(-1, Op::Listen), Kind::AddrInUse);
     assert_eq!(kind_of(-1, Op::Accept), Kind::InvalidInput);
     // A coded result does not depend on which call answered.
-    for op in [Op::Socket, Op::Bind, Op::Connect, Op::SendStream, Op::SendDgram, Op::RecvDgram, Op::RecvStream, Op::Listen, Op::Accept] {
+    for op in [Op::Bind, Op::Connect, Op::SendStream, Op::SendDgram, Op::RecvDgram, Op::RecvStream, Op::Listen, Op::Accept] {
         assert_eq!(kind_of(ret(Status::Again), op), Kind::WouldBlock);
         assert_eq!(kind_of(ret(Status::Interrupted), op), Kind::Interrupted);
         assert_eq!(kind_of(ret(Status::Invalid), op), Kind::InvalidInput);
@@ -162,6 +163,7 @@ fn native_results_map_per_call() {
         assert_eq!(kind_of(ret(Status::CapPerms), op), Kind::PermissionDenied);
         assert_eq!(kind_of(ret(Status::NotOwner), op), Kind::PermissionDenied);
         assert_eq!(kind_of(ret(Status::Denied), op), Kind::PermissionDenied);
+        assert_eq!(kind_of(ret(Status::Topology), op), Kind::PermissionDenied);
         assert_eq!(kind_of(ret(Status::TableFull), op), Kind::QuotaExceeded);
         assert_eq!(kind_of(ret(Status::Quota), op), Kind::QuotaExceeded);
         assert_eq!(kind_of(ret(Status::NoSpace), op), Kind::QuotaExceeded);
@@ -189,23 +191,24 @@ fn only_the_eof_code_ends_a_stream() {
     assert!(KERNEL_SOCKET.contains("pub fn socket_stream_ended(fd: i32) -> bool"));
 }
 
-/// Native listener: `NODE_LISTEN`, then `NODE_ACCEPT` (`Again` when nobody is waiting). A taken port is `AddrInUse`.
+/// Native listener: `NET_LISTEN`, then `NET_ACCEPT` (`Again` when nobody is waiting). A taken port is `AddrInUse`.
 /// **Canary:** the old `TcpListener(!)`, whose `bind` answered `Unsupported`, fails the first two rows.
 #[test]
 fn the_std_listener_listens_and_accepts_through_the_native_ops() {
-    assert!(STD_NET.contains("let port = sock.listen(&to_addr(a)).map_err(io_err)?;"));
+    assert!(STD_NET.contains("let (sock, port) = rt::Socket::listener(&to_addr(a)).map_err(io_err)?;"));
     assert!(STD_NET.contains("let sock = self.sock.accept().map_err(io_err)?;"));
     assert!(!STD_NET.contains("TcpListener(!)"));
-    assert!(STDRT_NET.contains("invoke(held.h(), inv::NODE_LISTEN, [0; 4])"));
-    assert!(STDRT_NET.contains("invoke(held.h(), inv::NODE_ACCEPT, [0; 4])"));
+    assert!(STDRT_NET.contains("make_at(inv::NET_LISTEN, addr, Op::Listen)"));
+    assert!(STDRT_NET.contains("invoke(held.h(), inv::NET_ACCEPT, [0; 4])"));
+    assert!(!STDRT_NET.contains("DOMAIN_SOCKET"), "the std port makes no socket without a grant");
     assert_eq!(kind_of(Status::Again.to_syscall_ret() as isize, Op::Accept), Kind::WouldBlock);
     assert_eq!(kind_of(-1, Op::Listen), Kind::AddrInUse);
     // A failed accept goes through `accept_failure`: EAGAIN when nobody is waiting, EACCES only when the egress gate refused.
     assert!(KERNEL_HANDLERS.contains("    if conn < 0 {\n        return Err(accept_failure(conn));"));
     assert!(KERNEL_HANDLERS.contains("azos_abi::error::Status::Again.to_syscall_ret()\n    }\n}"));
-    assert!(KERNEL_HANDLERS.contains("azos_net::socket_listen_bound(fd as i32) as i64"));
-    assert!(LIBSYS.contains("invoke(cap, invoke_abi::NODE_LISTEN, [0; 4]).0"));
-    assert!(LIBSYS.contains("invoke(cap, invoke_abi::NODE_ACCEPT, [0; 4]).0"));
+    assert!(KERNEL_HANDLERS.contains("azos_net::socket_listen_bound_backlog(fd as i32, backlog as usize) as i64"));
+    assert!(LIBSYS_NET.contains("minted(make(NET_LISTEN, [p, n, backlog as u64, 0]))"));
+    assert!(LIBSYS_NET.contains("invoke(listener.name(), NET_ACCEPT, [0; 4]).0"));
 }
 
 #[test]
@@ -258,13 +261,20 @@ fn ephemeral_ports_stay_in_the_dynamic_range() {
     assert_eq!(ephemeral_port(u16::MAX - EPHEMERAL_FIRST), u16::MAX);
 }
 
-/// libsys's limits. The kernel clamps a send to the first and a receive to the second.
+/// libsys's limit. The kernel clamps a receive to it; a send is never clamped.
 #[test]
 fn the_buffer_limits_are_the_kernels() {
-    assert!(LIBSYS.contains(&format!("pub const SOCK_SEND_MAX: usize = {SEND_MAX};")));
-    assert!(LIBSYS.contains(&format!("pub const SOCK_RECV_MAX: usize = {RECV_MAX};")));
-    assert!(KERNEL_HANDLERS.contains("let count = (len as usize).min(1460);"));
+    assert!(LIBSYS_NET.contains(&format!("pub const SOCK_RECV_MAX: usize = {RECV_MAX};")));
+    assert!(!LIBSYS.contains("SOCK_SEND_MAX") && !LIBSYS_NET.contains("SOCK_SEND_MAX"));
     assert!(KERNEL_HANDLERS.contains("(len as usize).min(4096)"));
+    assert!(!KERNEL_HANDLERS.contains("(len as usize).min(1460)"));
+}
+
+/// A datagram the stack cannot carry whole is refused, not cut: the caller sees a bad parameter.
+#[test]
+fn long_datagram_invalid() {
+    let code = azos_abi::error::Status::MessageTooLong.to_syscall_ret() as isize;
+    assert_eq!(kind_of(code, Op::SendDgram), Kind::InvalidInput);
 }
 
 /// A datagram's `0` is an empty datagram. A stream's `0` means nothing yet.

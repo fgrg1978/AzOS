@@ -8,15 +8,24 @@ use azos_abi::ushell::{StartSeedSlot, START_SEED_BYTES, START_SEED_STRONG};
 use azos_abi::vdso::{VDSO_RNG_FLAGS_OFFSET, VDSO_RNG_GEN_OFFSET, VDSO_RNG_READY};
 use std::sync::atomic::{AtomicU32, AtomicU64};
 use std::sync::{Mutex, MutexGuard, OnceLock};
-pub use azos_ualloc::engine;
+pub use azos_ualloc::{engine, lock};
 
 #[expect(dead_code, reason = "the module is the real source file; the seed test drives part of it")]
 #[path = "../../../../userspace/lib/ualloc/src/native.rs"]
 mod native;
 #[path = "../../../../crates/core/libsys/src/rand.rs"]
 mod rand;
+#[path = "../../../../crates/core/libsys/src/pure.rs"]
+#[allow(dead_code, reason = "the test reads part of the shared file")]
+mod pure;
+
+/// The page below has this reader's layout.
+fn vdso_layout_version() -> u32 {
+    azos_abi::vdso::VDSO_LAYOUT_VERSION
+}
 
 const PAGE_SIZE: usize = 4096;
+const LARGE: usize = azos_ualloc::engine::MAX_SMALL + 1;
 const USER_ALLOC_BLOCK_KB: usize = 16;
 const USER_ALLOC_MAX_MAPS: usize = 16;
 const USER_ALLOC_POISON_FREED: bool = false;
@@ -106,6 +115,18 @@ fn println(line: &[u8]) {
     panic!("{}", String::from_utf8_lossy(line))
 }
 
+mod futex {
+    use std::sync::atomic::AtomicU32;
+
+    pub fn wait(_: &AtomicU32, _: u32, _: u64) -> Result<(), ()> {
+        panic!("one thread never meets its own lock held")
+    }
+
+    pub fn wake(_: &AtomicU32, _: u32) -> Result<u32, ()> {
+        panic!("nobody sleeps on an uncontended lock")
+    }
+}
+
 /// One heap per process, seeded once from a strong startup slot, as at native entry.
 fn heap() -> (MutexGuard<'static, ()>, &'static native::UserAlloc) {
     static SERIAL: Mutex<()> = Mutex::new(());
@@ -144,9 +165,9 @@ fn spawn_seed_without_grant() {
 #[test]
 fn large_maps_have_adjacent_guards() {
     let (_serial, heap) = heap();
-    let p = heap.malloc(5000, 8) as usize;
+    let p = heap.malloc(LARGE, 8) as usize;
     let (b, len) = guarded(&arena().maps);
-    assert!(p >= b && p + 5000 <= b + len);
+    assert!(p >= b && p + LARGE <= b + len);
 
     // A set that comes back apart is dropped (its body unmapped) and mapped again.
     let (n, u) = {
@@ -154,11 +175,11 @@ fn large_maps_have_adjacent_guards() {
         a.gap = true;
         (a.maps.len(), a.unmaps.len())
     };
-    let q = heap.malloc(5000, 8) as usize;
+    let q = heap.malloc(LARGE, 8) as usize;
     let a = arena();
     assert_eq!(a.maps.len() - n, 6, "{:x?}", &a.maps[n..]);
     let (apart, apart_len, _) = a.maps[n + 1];
     assert_eq!(a.unmaps[u..], [(apart, apart_len)]);
     let (b, len) = guarded(&a.maps);
-    assert!(q >= b && q + 5000 <= b + len);
+    assert!(q >= b && q + LARGE <= b + len);
 }

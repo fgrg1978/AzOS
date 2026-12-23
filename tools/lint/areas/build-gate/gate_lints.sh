@@ -9,6 +9,7 @@
 if lint "host paths lint"; then
     printf "  %-26s" "host paths lint..."
     if out="$(python3 tools/build/test_portable_tools.py 2>&1)" \
+       && out="$(python3 tools/build/test_python_ok.py 2>&1)" \
        && out="$(python3 tools/lint/host_paths_lint.py --self-test 2>&1)" \
        && out="$(python3 tools/lint/host_paths_lint.py 2>&1)"; then
         echo ok
@@ -64,6 +65,7 @@ fi
 # crate takes it from (tools/lint/limits_presence_lint.py); the resolver and split of the groups
 # (tools/build/limits_split.py).
 lint "limits presence lint" && { printf "  %-26s" "limits presence lint..."; if out="$(python3 tools/build/limits_split.py --self-test 2>&1 && python3 tools/lint/limits_presence_lint.py --self-test 2>&1 && python3 tools/lint/limits_presence_lint.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
+# gate-slot: api_surface_lint 85
 # gate-slot: api_surface_lint 90
 # A build script reads CARGO_MANIFEST_DIR at run time (tools/lint/build_script_paths_lint.py).
 lint "build script paths lint" && { printf "  %-26s" "build script paths lint..."; if out="$(python3 tools/lint/build_script_paths_lint.py --self-test 2>&1 && python3 tools/lint/build_script_paths_lint.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
@@ -153,6 +155,10 @@ fi
 # No native program traps itself; every native call goes through its vDSO entry (tools/lint/vdso_entry_lint.py, Kconfig SYSCALL_VDSO_ONLY).
 lint "vdso entry lint" && { printf "  %-26s" "vdso entry lint..."; if out="$(python3 tools/lint/vdso_entry_lint.py --self-test 2>&1 && python3 tools/lint/vdso_entry_lint.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
 
+# gate-slot: facade_bypass 105
+# The same rule on the bytes: no image the last build bound traps itself (tools/lint/vdso_image_trap_scan.py); exit 3 is a SKIP, never ok.
+lint "vdso image trap scan" && { printf "  %-26s" "vdso image trap scan..."; if ! out="$(python3 tools/lint/vdso_image_trap_scan.py --self-test 2>&1)"; then echo FAIL; fail=1; printf '%s\n' "$out" | red_head; else out="$(python3 tools/lint/vdso_image_trap_scan.py 2>&1)"; case $? in 0) echo ok ;; 3) echo SKIP; printf '%s\n' "$out" | red_head ;; *) echo FAIL; fail=1; printf '%s\n' "$out" | red_head ;; esac; fi; }
+
 # gate-slot: facade_bypass 120
 # Every feature a host suite's #[path]-pulled files test is declared by that suite (tools/lint/host_cfg_features.py).
 lint "host cfg features" && { printf "  %-26s" "host cfg features..."; if out="$(python3 tools/lint/host_cfg_features.py --self-test 2>&1 && python3 tools/lint/host_cfg_features.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
@@ -168,7 +174,7 @@ lint "ci split" && { printf "  %-26s" "ci split..."; if out="$(python3 -BI tests
 # A kernel with no personality (Kconfig PERSONALITY_LINUX off) depends on no Linux crate
 # on any ISA (`cargo tree`, nothing built; the self-test sees it with the gate's cell).
 # Every build selection the gate names is one `--select` accepts (tools/lint/gate_select_lint.py).
-lint "gate selections" && { printf "  %-26s" "gate selections..."; if out="$(python3 tools/lint/gate_select_lint.py --self-test 2>&1 && python3 tools/lint/gate_select_lint.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
+lint "gate selections" && { printf "  %-26s" "gate selections..."; if out="$(python3 tools/lint/gate_select_lint.py --self-test 2>&1 && python3 tools/lint/gate_select_lint.py 2>&1 && python3 -BI tests/host/gate-tools-tests/test_build_rows.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
 
 # gate-slot: facade_bypass 205
 lint "gate marker literals" && { printf "  %-26s" "gate marker literals..."; if out="$(python3 tools/lint/gate_literals_lint.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
@@ -183,6 +189,10 @@ lint "config colors" && { printf "  %-26s" "config colors..."; if out="$(python3
 lint "vendor bump" && { printf "  %-26s" "vendor bump..."; if out="$(python3 tools/build/vendor.py --self-test 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
 # gate-slot: facade_bypass 220
 lint "zig repro" && { printf "  %-26s" "zig repro..."; if out="$(python3 tools/build/test_zig_repro.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
+# gate-slot: facade_bypass 222
+lint "qemu machine" && { printf "  %-26s" "qemu machine..."; if out="$(python3 tools/build/test_qemu_machine.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
+# gate-slot: facade_bypass 223
+lint "volume contents" && { printf "  %-26s" "volume contents..."; if out="$(python3 tools/lint/test_volume_contents.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
 # gate-slot: facade_bypass 225
 lint "host-test suite" && { printf "  %-26s" "host-test suite..."; if out="$(python3 tools/build/test_host_test_suite.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
 # gate-slot: facade_bypass 230
@@ -214,8 +224,8 @@ lint "comment strip" && { printf "  %-26s" "comment strip..."; if out="$(python3
 # tool's own canaries run here too (tools/dev/rename_tests.py).
 lint "test names" && { printf "  %-26s" "test names..."; if out="$(python3 tools/lint/test_names.py --self-test 2>&1 && python3 tools/dev/rename_tests.py --self-test 2>&1 && python3 tools/lint/test_names.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
 # gate-slot: facade_bypass 310
-# Every mutant still applies exactly once and names a suite and a test that exist
-# (tools/test/mutate.py --check: no build; the gate's mutant rows run them).
+# Every mutant still applies exactly once, names a suite and a test that exist, and is run by a gate row or by the
+# nightly job (tools/test/mutate.py --check: no build).
 lint "mutants apply" && { printf "  %-26s" "mutants apply..."; if out="$(python3 tools/test/mutate.py --self-test 2>&1 && python3 tools/test/mutate.py --check 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
 # gate-slot: facade_bypass 320
 lint "tools layout lint" && { printf "  %-26s" "tools layout lint..."; if out="$(python3 tools/lint/tools_layout.py --self-test 2>&1 && python3 tools/lint/tools_layout.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
@@ -386,10 +396,12 @@ fi
 
 # gate-slot: unsafe_budget 170
 # Third-party pins: third_party/MANIFEST.json against .gitmodules and the index, VENDOR_PIN well formed,
-# and no pin below a fixed_in version of third_party/known_cves.tsv (tools/lint/third_party_versions.py).
+# every pin with a CVE check of 90 days or less and none below a fixed_in version of
+# third_party/known_cves.tsv (tools/lint/third_party_versions.py).
+# The vendored kconfiglib is the one every tool reads (tools/build/test_kconfiglib_vendored.py).
 if lint "third_party versions"; then
     printf "  %-26s" "third_party versions..."
-    if out="$(python3 tools/lint/third_party_versions.py --self-test 2>&1 && python3 tools/lint/third_party_versions.py --quiet 2>&1)"; then
+    if out="$(python3 tools/lint/third_party_versions.py --self-test 2>&1 && python3 tools/lint/third_party_versions.py --quiet 2>&1 && python3 tools/build/test_kconfiglib_vendored.py 2>&1)"; then
         echo ok
     else
         echo FAIL; fail=1
@@ -433,8 +445,6 @@ advisory_lint() { # <label> <script> [block]
 lint "pub caller lint" && advisory_lint "pub caller lint" tools/lint/pub_caller_lint.py
 # A Kconfig range against the defaults, fragments and hand copies of its value (tools/lint/kconfig_range_lint.py).
 lint "kconfig range lint" && advisory_lint "kconfig range lint" tools/lint/kconfig_range_lint.py
-# Every mutant of tools/test/mutants.tsv has a mutant_row gate row (tools/lint/mutant_rows_lint.py).
-lint "mutant gate rows" && advisory_lint "mutant gate rows" tools/lint/mutant_rows_lint.py
 
 # gate-slot: facade_bypass 495
 # The Linux personality's vDSO, built for each ISA, has the shape of a vDSO (tests/host/linux-vdso-tests/test_elf.py): one read-execute segment, __vdso_getrandom under the ISA's version node, no relocation, no needed library. The self-test plants each defect in a copy and requires it reported.

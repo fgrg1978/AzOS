@@ -50,12 +50,11 @@ impl ZeroWord for Native {
 /// Startup data supplied to a child.
 pub struct Startup<'a> {
     pub argv: &'a [u8],
-    pub argc: usize,
-    pub env: &'a [u8],
-    pub envc: usize,
-    pub cwd: &'a [u8],
+    pub argc: u32,
+    pub pers: &'a [u8],
+    pub console: bool,
     pub flags: u32,
-    pub roles: &'a [azos_abi::ushell::RoleEntry; azos_abi::ushell::STARTUP_ROLES],
+    pub roles: &'a [azos_abi::ushell::RoleEntry],
 }
 
 /// What starting a task asks of its personality.
@@ -106,6 +105,11 @@ azos_personality::personalities! {
     pub(crate) fn exec_layout[id](
         child: &mut azos_sched::spawn::SpawnPrepared, st: Option<&Startup<'_>>, name: &[u8],
     ) -> Option<bool> = exec_layout(child, st, name) else None;
+}
+
+/// Does the row named `row` run native images? A name no row has counts as native.
+pub fn row_is_native(row: &str) -> bool {
+    azos_topology::get().is_none_or(|t| t.abi_of(row.as_bytes()) == PersonalityId::NATIVE)
 }
 
 /// Encode prologue refusals for the hosted program's ABI or the native ABI for its runtime.

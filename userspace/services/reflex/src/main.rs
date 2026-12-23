@@ -11,7 +11,10 @@
 const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
 use azos_libsys as sys;
-use sys::dev::{MotorCall, MotorClient, Regs};
+use sys::dev::{outcome, MotorCall, MotorClient, Regs, StopTaken};
+
+#[path = "../../companion_client/src/stopask.rs"]
+mod stopask;
 
 const OBSTACLE_CRITICAL_MM: u16 = 150;
 const OBSTACLE_WARNING_MM: u16 = 400;
@@ -113,12 +116,12 @@ fn abs_i32(v: i32) -> i32 {
 
 /// Looked up once: the lookup is a syscall on the stop path. Nothing revokes these, so a live handle does not go stale.
 /// `0` is `Cap::NULL` and is refused as stale, so check it before use.
-static mut CAP_LEFT: u32 = 0;
-static mut CAP_RIGHT: u32 = 0;
+static mut CAP_LEFT: sys::HandleWord = 0;
+static mut CAP_RIGHT: sys::HandleWord = 0;
 
 /// Sensor endpoints, looked up with the motors.
-static mut CAP_RANGE: u32 = 0;
-static mut CAP_IMU: u32 = 0;
+static mut CAP_RANGE: sys::HandleWord = 0;
+static mut CAP_IMU: sys::HandleWord = 0;
 
 /// `false` if a motor or sensor grant is missing. No fallback: a reflex that cannot stop the motors must not look like it is running.
 fn motor_caps_init() -> bool {
@@ -154,31 +157,44 @@ fn motor_caps_init() -> bool {
 }
 
 /// `speed(0)` actuates now. `pid_target` only aims the control loop at zero, which arrives when the loop converges.
-fn motor_stop() {
+/// Both wheels are asked each time; a zero either refused is asked again, then the e-stop latch.
+fn motor_stop() -> stopask::Stop<StopTaken> {
     // SAFETY: written once by `motor_caps_init` before `run()` starts.
     let (l, r) = unsafe { (CAP_LEFT, CAP_RIGHT) };
-    let _ = MotorClient::new(Regs(l)).speed(0);
-    let _ = MotorClient::new(Regs(r)).speed(0);
+    let did = stopask::stop_or_latch(
+        || {
+            let left = stopask::at_rest(sys::dev::value(MotorClient::new(Regs(l)).speed(0)));
+            let right = stopask::at_rest(sys::dev::value(MotorClient::new(Regs(r)).speed(0)));
+            left && right
+        },
+        || sys::dev::value(MotorClient::new(Regs(l)).estop()).ok().filter(|did| *did != StopTaken::NotTaken),
+    );
+    if !did.taken() {
+        sys::print(b"[reflex] STOP UNCONFIRMED: the zero and the e-stop were both refused\n");
+    }
+    did
+}
+
+/// One manoeuvre: both wheels driven, held for `ms`, then stopped. A drive either wheel refused is not held: the wheels stop at once.
+fn manoeuvre(left: u32, right: u32, pct: u32, ms: u64) {
+    // SAFETY: written once by `motor_caps_init` before `run()` starts.
+    let (l, r) = unsafe { (CAP_LEFT, CAP_RIGHT) };
+    let driven_l = sys::dev::value(MotorClient::new(Regs(l)).drive(left, pct)).is_ok();
+    let driven_r = sys::dev::value(MotorClient::new(Regs(r)).drive(right, pct)).is_ok();
+    if driven_l && driven_r {
+        sys::sleep(ms);
+    }
+    motor_stop();
 }
 
 /// `drive` carries direction and speed. `speed` cannot reverse.
 fn motor_backup() {
-    // SAFETY: written once by `motor_caps_init` before `run()` starts.
-    let (l, r) = unsafe { (CAP_LEFT, CAP_RIGHT) };
-    let _ = MotorClient::new(Regs(l)).drive(sys::dev::motor::DIR_BACKWARD, BACKUP_SPEED_PCT);
-    let _ = MotorClient::new(Regs(r)).drive(sys::dev::motor::DIR_BACKWARD, BACKUP_SPEED_PCT);
-    sys::sleep(BACKUP_DURATION_MS);
-    motor_stop();
+    manoeuvre(sys::dev::motor::DIR_BACKWARD, sys::dev::motor::DIR_BACKWARD, BACKUP_SPEED_PCT, BACKUP_DURATION_MS);
 }
 
 /// Spin in place: left reverses, right drives.
 fn motor_turn_away() {
-    // SAFETY: written once by `motor_caps_init` before `run()` starts.
-    let (l, r) = unsafe { (CAP_LEFT, CAP_RIGHT) };
-    let _ = MotorClient::new(Regs(l)).drive(sys::dev::motor::DIR_BACKWARD, TURN_SPEED_PCT);
-    let _ = MotorClient::new(Regs(r)).drive(sys::dev::motor::DIR_FORWARD, TURN_SPEED_PCT);
-    sys::sleep(TURN_DURATION_MS);
-    motor_stop();
+    manoeuvre(sys::dev::motor::DIR_BACKWARD, sys::dev::motor::DIR_FORWARD, TURN_SPEED_PCT, TURN_DURATION_MS);
 }
 
 fn run() {

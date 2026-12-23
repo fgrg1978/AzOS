@@ -26,7 +26,8 @@ import sys
 import tempfile
 
 REPO = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../../.."))
-sys.path.insert(0, os.path.join(REPO, "tools/build"))
+sys.path.insert(0, os.path.join(REPO, "tools/lib"))
+import azos_tools  # noqa: E402,F401  (tools/build and the vendored kconfiglib)
 import gen_defconfigs  # noqa: E402
 
 KCONFIG_FILE = "userspace/services/compositor/Kconfig.display"

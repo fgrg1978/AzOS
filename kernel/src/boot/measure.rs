@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Measured boot with or without a TPM. Each stage (kernel, configuration, topology) appends an event to a fixed log (Kconfig `MEASURE_LOG_MAX`) and, with a TPM, extends its PCR (`tpm.rs`). The log replays into the DICE chain ([`chain_cdi`]) that attestation and sealing derive from, so another kernel, configuration or topology is another chain. The node's pinned link identity does not derive from it (`azos_crypto::dice::LinkIdentity`): the topology stage hashes the file that holds the pins. `azos_syscall::link_key` serves a node key only while the chain is complete: a stage the log cannot hold leaves no chain and no node key this boot.
+//! Measured boot with or without a TPM. Each stage (kernel, DMA posture, configuration, topology) appends an event to a fixed log (Kconfig `MEASURE_LOG_MAX`) and, with a TPM, extends its PCR (`tpm.rs`). The log replays into the DICE chain ([`chain_cdi`]) that attestation and sealing derive from, so another kernel, configuration or topology is another chain. The node's pinned link identity does not derive from it (`azos_crypto::dice::LinkIdentity`): the topology stage hashes the file that holds the pins. `azos_syscall::link_key` serves a node key only while the chain is complete: a stage the log cannot hold leaves no chain and no node key this boot.
 //! [`finish`] seals the log and records the event count and the first eight bytes of the public log digest in a stage 0 `Rule::MeasuredBoot` decision.
 
 use azos_crypto::dice::{kernel_measurement, Cdi, MeasureEvent};
@@ -15,6 +15,8 @@ use super::isa;
 pub(super) const KERNEL: u8 = STAGE_KERNEL;
 pub(super) const CONFIG: u8 = STAGE_CONFIG;
 pub(super) const TOPOLOGY: u8 = STAGE_TOPOLOGY;
+
+const _: () = assert!(azos_limits::MEASURE_LOG_MAX >= 4);
 
 static LOG: SpinLock<Log<{ azos_limits::MEASURE_LOG_MAX as usize }>> = SpinLock::new(Log::new());
 
@@ -39,10 +41,21 @@ fn stage(number: u8, digest: [u8; 32], how: u64) {
     super::tpm::extend_stage(number, digest, how);
 }
 
-/// The kernel image, once, after the TPM probe and before the configuration is read.
+/// The kernel image, once, after the TPM probe and before the configuration is read. The line tells two kernels apart on the console.
 pub(crate) fn kernel() {
     let (digest, how) = kernel_measurement(isa::image_id(), isa::build_id, isa::text_hash);
+    kprintln!("[MEASURE] kernel image {:016x}", digest_prefix(&digest));
     stage(KERNEL, digest, how);
+}
+
+/// Snapshot after device discovery, including on machines without PCI.
+pub(super) fn dma(counts: azos_crypto::measure::DmaCounts) {
+    let event = counts.measurement(azos_limits::DEVICE_FAIL_CLOSED, azos_limits::IOMMU_BYPASS, azos_limits::DMA_RING3_WITHOUT_IOMMU);
+    stage(event.stage, event.digest, event.how);
+    let verdict = if counts.incomplete { Verdict::Refuse } else { Verdict::Admit };
+    azos_decision::record(Rule::MeasuredBoot, verdict, event.how as u32, counts.record());
+    kprintln!("[MEASURE] DMA posture {}: {} blocked, {} pass-through, {} without IOMMU, complete={}",
+              event.how, counts.blocked, counts.passed, counts.without_iommu, !counts.incomplete);
 }
 
 /// Configuration the boot loaded. `Some`: CONFIG.INI bytes whose signature verified. `None`: factory defaults.

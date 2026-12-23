@@ -26,6 +26,9 @@ pub mod port_link;
 #[path = "../../../../../../crates/core/ipc/src/lazy_wake.rs"]
 pub mod lazy_wake;
 
+#[path = "../../../../../../crates/core/ipc/src/lend.rs"]
+pub mod lend;
+
 // The authority check lives here. A stand-in would make the denial test assert the stand-in.
 #[path = "../../../../../../crates/core/ipc/src/endpoint.rs"]
 pub mod endpoint;
@@ -50,6 +53,9 @@ pub mod io_ring;
 #[path = "../../../../../../crates/core/ipc/src/irq_bind.rs"]
 pub mod irq_bind;
 
+#[path = "../../../../../../crates/core/ipc/src/irq_shared.rs"]
+pub mod irq_shared;
+
 // Both sides of the syscall see one bus.
 #[path = "../../../../../../crates/core/ipc/src/mmio_cap.rs"]
 pub mod mmio_cap;
@@ -63,6 +69,9 @@ pub mod dma_bind;
 
 #[path = "../../../../../../crates/core/caps/src/file_cap.rs"]
 pub mod file_cap;
+
+#[path = "../../../../../../crates/core/caps/src/swap_cap.rs"]
+pub mod swap_cap;
 
 #[path = "../../../../../../crates/core/ipc/src/launch_cap.rs"]
 pub mod launch_cap;
@@ -129,7 +138,7 @@ pub mod fastcall {
 
     /// Stand-in for the deadline hold's move (`ep_queue::move_hold`, tested in
     /// `tests/host/ipc-fast-tests`): a move carries no [`shim_hold`] ceiling.
-    pub fn move_hold(_from: usize, _to: usize, _to_tid: u32, _handle: u64) {}
+    pub fn move_hold(_from: usize, _from_tid: u32, _to: usize, _to_tid: u32, _handle: u64) {}
 
     /// Test-only: every call is answered.
     pub fn shim_answer_all() {
@@ -162,9 +171,25 @@ pub mod fastcall {
         HOLDS.lock().unwrap_or_else(|e| e.into_inner()).push((slot, holder, ceiling));
     }
 
-    /// Test-only: no task holds a deadline warrant.
+    /// `(slot, holder, ceiling)` of every ceiling a test set as kept for a call its caller withdrew.
+    static KEPT: std::sync::Mutex<Vec<(usize, u32, u64)>> = std::sync::Mutex::new(Vec::new());
+
+    /// Stand-in for `ep_queue::retained::ceiling` (tested in `tests/host/ipc-fast-tests`): the
+    /// lowest ceiling a test kept for `holder` in `slot`, 0 for none.
+    pub fn retained_ceiling(slot: usize, holder: u32) -> u64 {
+        let v = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        v.iter().filter(|&&(s, h, _)| s == slot && h == holder).map(|&(_, _, c)| c).min().unwrap_or(0)
+    }
+
+    /// Test-only: `holder` in `slot` keeps `ceiling` for a call its caller withdrew.
+    pub fn shim_retain(slot: usize, holder: u32, ceiling: u64) {
+        KEPT.lock().unwrap_or_else(|e| e.into_inner()).push((slot, holder, ceiling));
+    }
+
+    /// Test-only: no task holds a deadline warrant or keeps a ceiling.
     pub fn shim_unhold_all() {
         HOLDS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        KEPT.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }
 

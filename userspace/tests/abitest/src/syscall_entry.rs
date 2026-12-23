@@ -8,7 +8,7 @@ use crate::*;
 compile_error!("abitest: no syscall instruction for this ISA (riscv64, aarch64, x86_64)");
 
 // On return, ring 3 may rely on the callee-saved registers, sp/gp/tp and the call's outputs. Everything else is clobbered, and with SYSCALL_LEAN_ENTRY comes back zeroed.
-// The second argument register carries `SYSCALL_ABI_CANARY_A1`. A kernel built with `syscall-abi-canary` flips a callee-saved bit on the native exit for exactly that value, and the `survive` checks go red.
+// The cap_info probe passes `SYSCALL_ABI_CANARY_A1` in the second argument register. A kernel built with `syscall-abi-canary` flips a callee-saved bit on the native exit for exactly that value, and its `survive` check goes red.
 
 /// Pattern base of the callee-saved registers (register k gets base + k).
 const SYSABI_PAT: u64 = 0x5A00;
@@ -32,7 +32,7 @@ struct SysAbiRec {
 fn sysabi_probe(nr: u64, a0: u64, a1: u64, r: &mut SysAbiRec, entry: usize) -> isize {
     let rc: isize;
     unsafe {
-        core::arch::asm!(
+        azos_abi::syscall_asm!(riscv;
             "sd s0, 0({b})", "sd s1, 8({b})", "sd s2, 16({b})", "sd s3, 24({b})",
             "sd s4, 32({b})", "sd s5, 40({b})", "sd s6, 48({b})", "sd s7, 56({b})",
             "sd s8, 64({b})", "sd s9, 72({b})", "sd s10, 80({b})", "sd s11, 88({b})",
@@ -43,7 +43,7 @@ fn sysabi_probe(nr: u64, a0: u64, a1: u64, r: &mut SysAbiRec, entry: usize) -> i
             "li s10, {p10}", "li gp, {p12}", "li tp, {p13}",
             "li ra, {q}", "li t0, {q}", "li t1, {q}", "li t2, {q}", "li t3, {q}",
             "li t4, {q}", "li t5, {q}", "li t6, {q}",
-            "jalr a5",
+            "jalr a6",
             "sd s0, 112(s11)", "sd s1, 120(s11)", "sd s2, 128(s11)", "sd s3, 136(s11)",
             "sd s4, 144(s11)", "sd s5, 152(s11)", "sd s6, 160(s11)", "sd s7, 168(s11)",
             "sd s8, 176(s11)", "sd s9, 184(s11)", "sd s10, 192(s11)", "sd s11, 200(s11)",
@@ -66,14 +66,14 @@ fn sysabi_probe(nr: u64, a0: u64, a1: u64, r: &mut SysAbiRec, entry: usize) -> i
             in("a7") nr,
             inlateout("a0") a0 as isize => rc,
             in("a1") a1,
+            in("a2") 0u64, in("a3") 0u64, in("a4") 0u64, in("a5") 0u64,
             // The template writes every s, t and ra register: the entry rides
-            // in a5, which none of the probed calls reads.
-            in("a5") entry,
+            // in a6, which is no argument and which the probed calls leave alone.
+            in("a6") entry,
             // ra: the link into the vDSO entry and back.
             out("ra") _,
             lateout("t0") _, lateout("t1") _, lateout("t2") _, lateout("t3") _,
             lateout("t4") _, lateout("t5") _, lateout("t6") _, lateout("a7") _,
-            options(nostack),
         );
     }
     rc
@@ -86,7 +86,7 @@ fn sysabi_probe(nr: u64, a0: u64, a1: u64, r: &mut SysAbiRec, entry: usize) -> i
 fn sysabi_probe(nr: u64, a0: u64, a1: u64, r: &mut SysAbiRec, entry: usize) -> isize {
     let rc: isize;
     unsafe {
-        core::arch::asm!(
+        azos_abi::syscall_asm!(aarch64;
             "stp x18, x19, [{b}]", "stp x20, x21, [{b}, #16]", "stp x22, x23, [{b}, #32]",
             "stp x24, x25, [{b}, #48]", "stp x26, x27, [{b}, #64]", "stp x28, x29, [{b}, #80]",
             "mov x28, {b}",
@@ -96,7 +96,7 @@ fn sysabi_probe(nr: u64, a0: u64, a1: u64, r: &mut SysAbiRec, entry: usize) -> i
             "mov x7, #{q}", "mov x9, #{q}", "mov x10, #{q}", "mov x11, #{q}",
             "mov x12, #{q}", "mov x13, #{q}", "mov x14, #{q}", "mov x15, #{q}",
             "mov x16, #{q}", "mov x17, #{q}", "mov x30, #{q}",
-            "blr x5",
+            "blr x6",
             "stp x18, x19, [x28, #112]", "stp x20, x21, [x28, #128]", "stp x22, x23, [x28, #144]",
             "stp x24, x25, [x28, #160]", "stp x26, x27, [x28, #176]", "stp x28, x29, [x28, #192]",
             "stp x7, x8, [x28, #224]", "stp x9, x10, [x28, #240]", "stp x11, x12, [x28, #256]",
@@ -113,14 +113,14 @@ fn sysabi_probe(nr: u64, a0: u64, a1: u64, r: &mut SysAbiRec, entry: usize) -> i
             in("x8") nr,
             inlateout("x0") a0 as isize => rc,
             in("x1") a1,
-            // As riscv64's a5: a register the template and the calls leave alone.
-            in("x5") entry,
+            in("x2") 0u64, in("x3") 0u64, in("x4") 0u64, in("x5") 0u64,
+            // As riscv64's a6: a register the template and the calls leave alone.
+            in("x6") entry,
             lateout("x7") _, lateout("x8") _, lateout("x9") _, lateout("x10") _,
             lateout("x11") _, lateout("x12") _, lateout("x13") _, lateout("x14") _,
             lateout("x15") _, lateout("x16") _, lateout("x17") _,
             // x30: the link into the vDSO entry and back.
             out("x30") _,
-            options(nostack),
         );
     }
     rc
@@ -132,13 +132,13 @@ fn sysabi_probe(nr: u64, a0: u64, a1: u64, r: &mut SysAbiRec, entry: usize) -> i
 fn sysabi_probe(nr: u64, a0: u64, a1: u64, r: &mut SysAbiRec, entry: usize) -> isize {
     let rc: isize;
     unsafe {
-        core::arch::asm!(
+        azos_abi::syscall_asm!(x86_64;
             "mov [{b}], rbx", "mov [{b} + 8], rbp", "mov [{b} + 16], r12",
             "mov [{b} + 24], r13", "mov [{b} + 32], r14", "mov [{b} + 40], r15",
             "mov r15, {b}",
             "mov rbx, {p0}", "mov rbp, {p1}", "mov r12, {p2}", "mov r13, {p3}", "mov r14, {p4}",
             "lea r12, [rip + 2f]",
-            "jmp r9",
+            "jmp r11",
             "2:",
             "mov [r15 + 112], rbx", "mov [r15 + 120], rbp", "mov [r15 + 128], r12",
             "mov [r15 + 136], r13", "mov [r15 + 144], r14", "mov [r15 + 152], r15",
@@ -151,11 +151,10 @@ fn sysabi_probe(nr: u64, a0: u64, a1: u64, r: &mut SysAbiRec, entry: usize) -> i
             inlateout("rax") nr as isize => rc,
             in("rdi") a0,
             in("rsi") a1,
-            // As riscv64's a5.
-            in("r9") entry,
+            in("rdx") 0u64, in("r10") 0u64, in("r8") 0u64, in("r9") 0u64,
             lateout("rcx") _,
-            lateout("r11") _,
-            options(nostack),
+            // The entry rides in what `syscall` overwrites: every other free register is written above.
+            inlateout("r11") entry => _,
         );
     }
     rc
@@ -205,12 +204,13 @@ pub(crate) fn check_syscall_register_contract() {
     // raw `ecall`'s a7 from its call sites (getpid 10, yield 11, cap_info 1).
     let mut clean = true;
     let mut r = SysAbiRec { saved: [0; 14], after: [0; 14], clob: [0; 12] };
-    let rc = sysabi_probe(10, 0, sys::SYSCALL_ABI_CANARY_A1, &mut r, azos_abi::vdso::syscall_entry(10));
+    let rc = sysabi_probe(10, 0, 0, &mut r, azos_abi::vdso::syscall_entry(10));
     report(b"sysabi: callee-saved registers survive getpid (answered before the table)", sysabi_callee_ok(&r), rc);
     clean &= sysabi_clobbered_clean(&r, 10);
-    let rc = sysabi_probe(11, 0, sys::SYSCALL_ABI_CANARY_A1, &mut r, azos_abi::vdso::syscall_entry(11));
+    let rc = sysabi_probe(11, 0, 0, &mut r, azos_abi::vdso::syscall_entry(11));
     report(b"sysabi: callee-saved registers survive yield (a switch away and back)", sysabi_callee_ok(&r), rc);
     clean &= sysabi_clobbered_clean(&r, 11);
+    // The one of the three that names `a1`: it carries the kernel canary's mark.
     let rc = sysabi_probe(1, 0, sys::SYSCALL_ABI_CANARY_A1, &mut r, azos_abi::vdso::syscall_entry(1));
     report(b"sysabi: callee-saved registers survive cap_info (through the table)", sysabi_callee_ok(&r), rc);
     clean &= sysabi_clobbered_clean(&r, 1);
@@ -225,12 +225,12 @@ pub(crate) fn check_kernel_stubs() {
     //
     // `stat` is implemented (it was a `-1` stub asserted
     // here as one): the root is a directory.
-    let root = root_dir();
-    let stat_rc = |r: &Result<sys::Stat, sys::Status>| match r { Ok(_) => 0, Err(e) => e.to_syscall_ret() as isize };
-    let st = sys::posix::stat_at(root, sys::cstr!(b"."));
+    let root = sys::fs::root();
+    let stat_rc = |r: &Result<sys::Stat, sys::call_error::FsError>| match r { Ok(_) => 0, Err(e) => e.word() };
+    let st = root.and_then(|d| sys::fs::stat_at(d, sys::cstr!(b".")));
     expect_eq(b"stat_at(root, .) -> 0", stat_rc(&st), 0);
     expect_true(b"stat_at(root, .) is a directory", st.is_ok_and(|s| s.is_dir()));
-    expect_err(b"stat_at(root, no/such) -> negative", stat_rc(&sys::posix::stat_at(root, sys::cstr!(b"no/such"))));
+    expect_err(b"stat_at(root, no/such) -> negative", stat_rc(&root.and_then(|d| sys::fs::stat_at(d, sys::cstr!(b"no/such")))));
 
     // sys_taskinfo is `{ 0 }` too — it reports nothing but is not an error.
     // `taskinfo` was a stub returning 0 with an untouched buffer; it reports
@@ -243,7 +243,8 @@ pub(crate) fn check_kernel_stubs() {
                   info_word(sys::taskinfo(&mut ti)), sys::TASKINFO_BYTES as isize);
         let tid = u64::from_le_bytes([ti[0], ti[1], ti[2], ti[3],
                                       ti[4], ti[5], ti[6], ti[7]]);
-        expect_eq(b"taskinfo() reports OUR tid", tid as isize, self_tid());
+        let owner = sys::vdso_task_map().ok().map(|p| p.counters()).map_or(-1, |c| c.owner_tid as isize);
+        expect_eq(b"taskinfo() reports OUR tid", tid as isize, owner);
         expect_err(b"taskinfo() refuses a short buffer",
                    info_word(sys::taskinfo(&mut ti[..sys::TASKINFO_BYTES - 1])));
     }
@@ -264,25 +265,25 @@ pub(crate) fn check_missing_dispatch_arms() {
 /// Does this kernel refuse a native trap outside the vDSO (its flag)?
 fn vdso_only() -> bool {
     // SAFETY: the data page is mapped read-only in every native task.
-    let flags = unsafe { core::ptr::read_volatile((azos_abi::vdso::VDSO_USER_BASE + azos_abi::vdso::VDSO_FLAGS_OFFSET) as *const u32) };
+    let flags = unsafe { core::ptr::read_volatile((sys::vdso_user_base() + azos_abi::vdso::VDSO_FLAGS_OFFSET) as *const u32) };
     flags & azos_abi::vdso::VDSO_FLAG_SYSCALL_VDSO_ONLY != 0
 }
 
-/// getpid through yield's vDSO entry: `Denied` with SYSCALL_VDSO_ONLY, runs
-/// without. With it, the code page also survives an unmap.
+/// Call 10 through yield's vDSO entry: `Denied` with SYSCALL_VDSO_ONLY, runs
+/// without (and answers `Unsupported`: it is a foreign runtime's). With it, the code page also survives an unmap.
 pub(crate) fn check_vdso_call_site() {
     let on = vdso_only();
-    let pid = sys::domain::self_id().map_or(-1, |t| t.raw() as isize);
+    const NOT_SERVED: isize = -(sys::Status::Unsupported as isize);
     let mut r = SysAbiRec { saved: [0; 14], after: [0; 14], clob: [0; 12] };
     let rc = sysabi_probe(10, 0, 0, &mut r, azos_abi::vdso::syscall_entry(azos_abi::syscall_nr::SYS_YIELD));
     if on {
         report(b"vdso-only: another number's entry is refused (Denied)", rc == -(sys::Status::Denied as isize), rc);
-        let code = core::ptr::NonNull::new(azos_abi::vdso::VDSO_CODE_VA as *mut u8).expect("nonzero");
+        let code = core::ptr::NonNull::new((sys::vdso_user_base() + azos_abi::vdso::VDSO_CODE_OFFSET) as *mut u8).expect("nonzero");
         let _ = sys::mem::unmap_anon(code, 0x1000);
-        let again = sys::domain::self_id().map_or(-1, |t| t.raw() as isize);
-        report(b"vdso-only: the code page survives an unmap", again == pid, again);
+        let again = azos_lx_sys::null_call() as isize;
+        report(b"vdso-only: the code page survives an unmap", again == NOT_SERVED, again);
     } else {
-        report(b"vdso-off: a call through another entry runs", rc == pid, rc);
+        report(b"vdso-off: a call through another entry runs", rc == NOT_SERVED, rc);
     }
 }
 
@@ -293,32 +294,29 @@ fn unknown_syscall() -> isize {
     let ret: isize;
     unsafe {
         #[cfg(target_arch = "riscv64")]
-        core::arch::asm!(
+        azos_abi::syscall_asm!(riscv;
             "ecall",
             in("a7") 999u64,
             lateout("a0") ret,
             lateout("t0") _, lateout("t1") _, lateout("t2") _, lateout("t3") _,
             lateout("t4") _, lateout("t5") _, lateout("t6") _, lateout("a7") _,
-            options(nostack),
         );
         // x8 mirrors a7.
         #[cfg(target_arch = "aarch64")]
-        core::arch::asm!(
+        azos_abi::syscall_asm!(aarch64;
             "svc #0",
             in("x8") 999u64,
             lateout("x0") ret,
             lateout("x7") _, lateout("x8") _, lateout("x9") _, lateout("x10") _,
             lateout("x11") _, lateout("x12") _, lateout("x13") _, lateout("x14") _,
             lateout("x15") _, lateout("x16") _, lateout("x17") _,
-            options(nostack),
         );
         #[cfg(target_arch = "x86_64")]
-        core::arch::asm!(
+        azos_abi::syscall_asm!(x86_64;
             "syscall",
             inlateout("rax") 999isize => ret,
             lateout("rcx") _,
             lateout("r11") _,
-            options(nostack),
         );
     }
     ret
@@ -331,11 +329,11 @@ pub(crate) fn check_inline_dispatch_arms_refuse() {
     // otherwise). The handle carries the line's type in its top six bits
     // (`CapHandle::KIND_SHIFT` = 26) and names a slot this image never granted.
     // The bind is a `PORT_BIND` on a port: a real one, so the refusal is the line's.
-    let Some(forged_irq) = sys::CapRef::from_raw((sys::ty::IRQ.raw() as u32) << 26 | 0x1FF) else { return };
-    expect_eq(b"irq_ack(forged Irq handle) -> ECAPSTALE",
+    let Some(forged_irq) = azos_abi::cap::CapHandle::pack_checked(sys::ty::IRQ, 0, 0x1FF).and_then(|h| sys::CapRef::from_raw(h.to_word())) else { return };
+    expect_eq(b"irq_ack(forged Irq handle) -> CapStale",
               word(sys::device::irq_ack(forged_irq).map(drop)), -(sys::Status::CapStale as isize));
     let port = sys::port::create();
-    expect_eq(b"irq_bind(forged Irq handle) -> ECAPSTALE",
+    expect_eq(b"irq_bind(forged Irq handle) -> CapStale",
               match &port {
                   Ok(p) => word(sys::device::irq_bind(forged_irq, p.as_ref(), 0, None).map(drop)),
                   Err(e) => -(e.code() as isize),

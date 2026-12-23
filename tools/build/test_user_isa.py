@@ -4,9 +4,9 @@
 """Host test that a ring-3 image is built with the codegen flags of its own ISA:
 
   1. sdk_cargo.py refuses a configuration of another ISA, before it runs cargo;
-  2. for every (ISA of .config) x (ARCH of `make check`), the configuration each
-     SDK image of `make -n check` is built from is an expansion of that image's
-     ISA;
+  2. for every (ISA of .config) x (image table of an ISA), the configuration each
+     SDK image of the table is built from is an expansion of that image's ISA
+     (`make check` itself builds no image: it reads the tables that exist);
   3. the signed topology of each ISA is emitted from a configuration of that ISA;
   4. an expansion (qemu-dev.config, aarch64.config, x86_64.config) that an earlier make
      left for another ISA's configuration does not give the images the flags of the
@@ -68,7 +68,8 @@ def image_configs_follow_arch(tmp):
         with open(cfg, "w") as f:
             f.write(f"CONFIG_ARCH_{cfg_isa.upper()}=y\nCONFIG_USERSPACE_WHY=y\n")  # a std program: an SDK image in the table
         for arch in ISAS:
-            r = make(["-n", f"ARCH={arch}", f"KCONFIG_CONFIG={cfg}", "check"], out)
+            table = "image_hashes.rs" if arch == "riscv64" else f"image_hashes_{arch}.rs"
+            r = make(["-n", f"ARCH={arch}", f"KCONFIG_CONFIG={cfg}", os.path.join(out, "build", table)], out)
             seen = re.findall(r"sdk_cargo\.py --isa (\w+) --kconfig (\S+)", r.stdout)
             wrong = []
             for isa, path in seen:
@@ -76,7 +77,7 @@ def image_configs_follow_arch(tmp):
                 of = cfg_isa if name == "qemu-dev.config" else next((i for i in ISAS if name.startswith(i)), "?")
                 if of != isa:
                     wrong.append(f"--isa {isa} from {name} ({of})")
-            check(seen and not wrong, f".config {cfg_isa}, make check ARCH={arch}: {len(seen)} SDK images, "
+            check(seen and not wrong, f".config {cfg_isa}, image table of {arch}: {len(seen)} SDK images, "
                   + ("each from its own ISA" if not wrong else "; ".join(sorted(set(wrong)))))
 
 

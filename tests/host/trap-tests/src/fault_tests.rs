@@ -76,6 +76,29 @@ fn an_accessed_fault_is_resolved_last_and_silently() {
     }
 }
 
+/// A write to a leaf the write-back cleaned is the dirty handler's, after COW and demand and before the accessed walk. A read is never asked.
+#[test]
+fn dirty_asked_on_write_only() {
+    on_each_isa!(true, true, 0x7000, |f| {
+        with(|s| { s.dirty_ok = true; s.accessed_ok = true; });
+        assert!(matches!(pf(&mut f), Ended::Returned));
+        let log = logged();
+        let at = |what: &str| log.iter().position(|l| l.starts_with(what));
+        assert!(at("demand 0x").unwrap() < at("dirty 0x8000 0x7000").unwrap(), "{log:?}");
+        assert!(!saw("accessed 0x") && !saw("kill"), "resolved by the dirty handler: {log:?}");
+    });
+    on_each_isa!(true, false, 0x7000, |f| {
+        with(|s| { s.dirty_ok = true; s.accessed_ok = true; });
+        assert!(matches!(pf(&mut f), Ended::Returned));
+        assert!(!saw("dirty 0x"), "a read has no dirty state to set: {:?}", logged());
+    });
+    on_each_isa!(true, true, 0x7000, |f| {
+        with(|s| s.accessed_ok = true);
+        assert!(matches!(pf(&mut f), Ended::Returned));
+        assert!(saw("dirty 0x") && saw("accessed 0x"), "a leaf nothing cleaned falls to the accessed walk: {:?}", logged());
+    });
+}
+
 /// A kernel fault cannot be an Access Flag fault: it reads user frames through its own map.
 #[test]
 fn the_accessed_walk_is_not_asked_when_something_else_resolved_the_fault() {
@@ -99,7 +122,7 @@ fn the_accessed_walk_is_not_asked_when_something_else_resolved_the_fault() {
 #[test]
 fn an_unresolved_user_fault_kills_the_task_with_sigsegv() {
     on_each_isa!(true, true, 0x7000, |f| {
-        assert!(matches!(pf(&mut f), Ended::Killed(s) if s == es::FAULT_SEGV));
+        assert!(matches!(pf(&mut f), Ended::Killed(s) if s == es::FAULT_ACCESS));
         let w = logged().into_iter().find(|l| l.contains("[PAGE FAULT]")).expect("a report");
         assert!(w.contains("write at 0x7000") && w.contains("pc=0x1234") && w.contains("tid=42"), "{w}");
         // The gate counts a kill as exactly two `PAGE FAULT` lines. The second is `[PAGE FAULT] Killing user task`.
@@ -139,7 +162,7 @@ fn a_fault_below_the_stack_says_so() {
 fn a_suppressed_report_still_kills() {
     on_each_isa!(true, false, 0x9000, |f| {
         with(|s| s.report = false);
-        assert!(matches!(pf(&mut f), Ended::Killed(s) if s == es::FAULT_SEGV));
+        assert!(matches!(pf(&mut f), Ended::Killed(s) if s == es::FAULT_ACCESS));
         assert!(!saw("warn"), "{:?}", logged());
     });
 }
@@ -154,7 +177,7 @@ fn a_cow_out_of_memory_is_named_and_killed_as_a_memory_death() {
     });
 }
 
-/// Canary `mm-quota-as-segv-canary`: a SIGSEGV death with no record.
+/// Canary `mm-quota-as-segv-canary`: a `Faulted(Access)` death with no record.
 #[test]
 fn a_demand_fault_at_the_memory_limit_is_named_and_killed_as_such() {
     on_each_isa!(true, false, 0xC000, |f| {
@@ -214,18 +237,18 @@ fn an_isa_may_resolve_a_page_fault_itself() {
 
 #[test]
 fn a_user_exception_kills_with_the_signal_the_cause_names() {
-    for (cause, want) in [(2u64, es::FAULT_ILL), (3, es::FAULT_TRAP), (4, es::FAULT_ALIGN), (5, es::FAULT_SEGV)] {
+    for (cause, want) in [(2u64, es::FAULT_INSTRUCTION), (3, es::FAULT_DEBUG), (4, es::FAULT_ALIGNMENT), (5, es::FAULT_ACCESS)] {
         reset();
         let mut f = RvFrame { scause: cause, ..Default::default() };
         assert!(matches!(ex(&mut f), Ended::Killed(s) if s == want), "riscv64 cause {cause}");
         assert!(saw("print riscv64 user fault") && saw("Killing user task 'tester' (tid 42)"), "{:?}", logged());
     }
-    for (ec, want) in [(0u64, es::FAULT_ILL), (0x22, es::FAULT_ALIGN), (0x3C, es::FAULT_TRAP)] {
+    for (ec, want) in [(0u64, es::FAULT_INSTRUCTION), (0x22, es::FAULT_ALIGNMENT), (0x3C, es::FAULT_DEBUG)] {
         reset();
         let mut f = ArmFrame { esr: ec << 26, lower_el_sync: true, ..Default::default() };
         assert!(matches!(ex(&mut f), Ended::Killed(s) if s == want), "aarch64 EC {ec:#x}");
     }
-    for (v, want) in [(X86Frame::UD, es::FAULT_ILL), (X86Frame::GP, es::FAULT_SEGV), (3, es::FAULT_TRAP), (17, es::FAULT_ALIGN)] {
+    for (v, want) in [(X86Frame::UD, es::FAULT_INSTRUCTION), (X86Frame::GP, es::FAULT_ACCESS), (3, es::FAULT_DEBUG), (17, es::FAULT_ALIGNMENT)] {
         reset();
         let mut f = X86Frame { vector: v, cs: 3, ..Default::default() };
         assert!(matches!(ex(&mut f), Ended::Killed(s) if s == want), "x86_64 vector {v}");
@@ -237,7 +260,7 @@ fn a_suppressed_exception_report_still_kills() {
     reset();
     with(|s| s.report = false);
     let mut f = RvFrame { scause: 2, ..Default::default() };
-    assert!(matches!(ex(&mut f), Ended::Killed(s) if s == es::FAULT_ILL));
+    assert!(matches!(ex(&mut f), Ended::Killed(s) if s == es::FAULT_INSTRUCTION));
     assert!(logged().iter().all(|l| !l.contains("print") && !l.contains("Killing")), "{:?}", logged());
 }
 
@@ -271,9 +294,9 @@ fn an_isa_decides_its_own_exceptions_before_the_policy() {
     assert!(!saw("halt_begin") && !saw("kill"), "{:?}", logged());
     // Kill: x86_64's split lock.
     reset();
-    with(|s| s.arch_exc = Disposition::Kill(es::FAULT_ALIGN));
+    with(|s| s.arch_exc = Disposition::Kill(es::FAULT_ALIGNMENT));
     let mut f = X86Frame { vector: 17, cs: 0, ..Default::default() };
-    assert!(matches!(ex(&mut f), Ended::Killed(s) if s == es::FAULT_ALIGN), "whoever caused it: the hook said kill");
+    assert!(matches!(ex(&mut f), Ended::Killed(s) if s == es::FAULT_ALIGNMENT), "whoever caused it: the hook said kill");
     // Fatal: a failed FP trap, even from user mode.
     reset();
     with(|s| s.arch_exc = Disposition::Fatal);

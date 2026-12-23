@@ -1,0 +1,25 @@
+[package]
+name = "azos_crypto_fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "cargo-fuzz (libFuzzer) target for the key-set record parser and chain replay (crates/core/crypto keyset). Its own workspace; run with tools/gate/fuzz.sh."
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+azos_crypto = { path = "../../../crates/core/crypto" }
+
+[[bin]]
+name = "keyset_record"
+path = "fuzz_targets/keyset_record.rs"
+test = false
+doc = false
+bench = false
+
+# Its own workspace: cargo-fuzz builds it with nightly + -Zbuild-std, which
+# the kernel workspace and the stable-pinned *-tests crates never see.
+[workspace]
+members = ["."]

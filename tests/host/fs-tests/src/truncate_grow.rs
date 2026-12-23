@@ -13,7 +13,7 @@ use super::vfs::{FileSystem as _, FsErr};
 use super::{fat32, serial};
 
 /// 4096 sectors of one-sector clusters: a megabyte of data fits.
-fn mount_big_volume() {
+pub(super) fn mount_big_volume() {
     let g = Geom { fat_sz32: 32, total_sectors: 4096, ..Geom::default() };
     let mut img = build(&g);
     set_fat(&mut img, &g, 2, 0x0FFF_FFFF);
@@ -56,6 +56,7 @@ fn a_shrink_keeps_the_head_and_frees_the_tail() {
     mount_big_volume();
     let k = key(b"S.BIN");
     let data: Vec<u8> = (0..4000u32).map(|i| (i % 251) as u8).collect();
+    assert_eq!(fat32::FAT32_FS.create(&k), Ok(()));
     assert_eq!(fat32::FAT32_FS.write_at(&k, 0, &data), Ok(data.len()));
     let free = free_clusters();
     alloc_peak::reset();
@@ -73,6 +74,7 @@ fn a_grow_that_runs_out_of_space_leaves_the_file_as_it_was() {
     let _g = serial();
     mount_big_volume();
     let k = key(b"F.BIN");
+    assert_eq!(fat32::FAT32_FS.create(&k), Ok(()));
     assert_eq!(fat32::FAT32_FS.write_at(&k, 0, b"keep me"), Ok(7));
     let free = free_clusters();
     let r = fat32::FAT32_FS.truncate(&k, 3 << 20);

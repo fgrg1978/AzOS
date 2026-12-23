@@ -4,7 +4,7 @@
 // Denial records share the in-memory ring, which overwrites its oldest record.
 // An admitted GPIO or PWM call hits the probe. Console and I2C hit an MMIO `todo!()`. An admitted socket fails the copy with -1. A contained one answers `Again` before copying.
 
-use super::harness::serial;
+use super::harness::{serial, UserHandle};
 use crate::ipc_handlers::*;
 use azos_abi::error::Status;
 use azos_arch_api::PagePerms;
@@ -27,8 +27,8 @@ const SCRATCH: usize = 0x0074_0000;
 /// A non-null address no test here ever maps: a copy from it fails.
 const UNMAPPED: u64 = 0x0078_0000;
 
-fn eagain() -> i64 {
-    Status::Again.to_syscall_ret()
+fn contained() -> i64 {
+    Status::Contained.to_syscall_ret()
 }
 
 /// Puts back every process static a test here can touch, panic or not.
@@ -45,11 +45,7 @@ impl Drop for Scene {
         azos_robot::motor::shim_clear_motor_pins();
         azos_robot::motor::shim_clear_motor_channels();
         crate::file_ops::__file_ops_clear_for_tests();
-        for fd in 0..azos_net::MAX_SOCKETS as i32 {
-            if azos_net::socket_owner(fd) == Some(self.tid) {
-                azos_net::socket_close(fd);
-            }
-        }
+        azos_net::socket::socket_release_all(self.tid);
         azos_caps::cap_store::reset(self.tid);
     }
 }
@@ -77,7 +73,7 @@ fn map_scratch() {
 }
 
 /// Grant `tid` a capability of `kind` for `resource` straight into its table:
-/// the object an untyped call's `cap_check` names.
+/// the object an untyped call names.
 fn hold(tid: u32, kind: CapType, resource: u32, perms: CapPerms) {
     assert!(
         azos_caps::cap_store::with_table(tid, |t| t.grant_raw(kind, perms, resource))
@@ -100,16 +96,14 @@ struct Disk;
 impl crate::file_ops::FileOps for Disk {
     fn open_at(&self, _root: &[u8], _path: &[u8], _flags: azos_abi::fs::OpenFlags) -> i64 { -1 }
     fn close(&self, _fd: i32) -> i64 { -1 }
-    fn read(&self, _fd: i32, _dst: &mut [u8]) -> i64 { -1 }
-    fn write(&self, fd: i32, src: &[u8]) -> i64 {
+    fn read(&self, _fd: i32, _: azos_abi::fs::Place, _dst: &mut [u8]) -> i64 { -1 }
+    fn write(&self, fd: i32, _: azos_abi::fs::Place, src: &[u8]) -> i64 {
         WRITES.lock().unwrap_or_else(|e| e.into_inner()).push((fd, src.len()));
         src.len() as i64
     }
-    fn lseek(&self, _fd: i32, _offset: i64, _whence: i32) -> i64 { -1 }
     fn dup(&self, _fd: i32) -> i64 { -1 }
     fn mkdir(&self, _: &[u8], _path: &[u8]) -> i64 { -1 }
     fn unlink(&self, _: &[u8], _path: &[u8]) -> i64 { -1 }
-    fn readdir(&self, _path: &[u8], _index: u32) -> Option<([u8; azos_abi::syscall_nr::READDIR_NAME_BYTES], u32, bool)> { None }
     fn release_all(&self, _tid: u32) -> usize { 0 }
     fn read_whole(&self, _path: &[u8], _dst: &mut [u8]) -> usize { 0 }
 }
@@ -155,7 +149,7 @@ fn a_file_write_is_contained_and_live_once_cleared() {
     install_disk();
 
     azos_caps::cap::degraded_set(true);
-    assert_eq!(sys_write(7, SCRATCH as u64, 4), eagain(), "a file write went through containment");
+    assert_eq!(sys_write(7, SCRATCH as u64, 4), contained(), "a file write went through containment");
     assert!(writes().is_empty(), "the filesystem saw {:?} while contained", writes());
 
     azos_caps::cap::degraded_set(false);
@@ -177,7 +171,7 @@ fn descriptors_1_and_2_are_contained_as_files() {
     install_disk();
     azos_caps::cap::degraded_set(true);
     for fd in [1, 2] {
-        assert_eq!(sys_write(fd, SCRATCH as u64, 4), eagain(), "fd {fd} went through containment");
+        assert_eq!(sys_write(fd, SCRATCH as u64, 4), contained(), "fd {fd} went through containment");
     }
     assert!(writes().is_empty(), "the filesystem saw {:?} while contained", writes());
     azos_caps::cap::degraded_set(false);
@@ -202,10 +196,10 @@ fn socket_writes_are_contained_and_receive_stays_live() {
     let fd = fd as u64;
 
     azos_caps::cap::degraded_set(true);
-    assert_eq!(sys_send_syscall(fd, UNMAPPED, 4, 0), eagain(), "send");
-    assert_eq!(sys_sendto_syscall(fd, UNMAPPED, 4, 0), eagain(), "sendto without an address");
-    assert_eq!(sys_sendto_syscall(fd, UNMAPPED, 4, UNMAPPED), eagain(), "sendto with an address");
-    assert_eq!(sys_connect_syscall(fd, UNMAPPED, 24, u64::MAX), eagain(), "connect");
+    assert_eq!(sys_send_syscall(fd, UNMAPPED, 4, 0), contained(), "send");
+    assert_eq!(sys_sendto_syscall(fd, UNMAPPED, 4, 0), contained(), "sendto without an address");
+    assert_eq!(sys_sendto_syscall(fd, UNMAPPED, 4, UNMAPPED), contained(), "sendto with an address");
+    assert_eq!(sys_connect_syscall(fd, UNMAPPED, 24, u64::MAX), contained(), "connect");
     // Receive: the null-buffer guard answers, not containment.
     assert_eq!(sys_recv_syscall(fd, 0, 4, 0), -1, "receive");
     assert_eq!(sys_recvfrom_syscall(fd, 0, 4, 0), -1, "recvfrom");
@@ -219,28 +213,24 @@ fn socket_writes_are_contained_and_receive_stays_live() {
 }
 
 /// **A caller that does not hold the object keeps its usual refusal.**
-/// Containment runs after the authority check, so it tells a stranger nothing.
+/// Containment runs after the capability resolves, so it tells a stranger nothing.
 ///
-/// **Canary.** Move the check above `socket_access_ok` in `sys_send_syscall`:
-/// the first assertion reads `Again`.
+/// **Canary.** Ask `untyped_write_contained` before `socket_fd_for` in
+/// `on_socket`: the first assertion reads `Again`.
 #[test]
-fn an_unheld_object_keeps_its_own_refusal_while_contained() {
+fn unheld_refusal_survives_containment() {
     let _g = serial();
     let s = ring3(fresh_tid());
 
-    // A socket some other task owns.
-    let other = fresh_tid();
-    azos_sched::set_current_task_tid(other);
-    let theirs = sys_socket(azos_abi::net::SocketKind::UDP4.word());
-    assert!(theirs >= 0);
-    azos_sched::set_current_task_tid(s.tid);
-    let _other = Scene { tid: other };
+    // Another task's handle word, in a caller that holds none.
+    let theirs = held::<azos_caps::cap::targets::Socket>(s.tid, CapPerms::RW, 0);
+    azos_caps::cap_store::reset(s.tid);
 
     azos_caps::cap::degraded_set(true);
-    let theirs = theirs as u64;
-    assert_eq!(sys_send_syscall(theirs, UNMAPPED, 4, 0), -1, "send");
-    assert_eq!(sys_sendto_syscall(theirs, UNMAPPED, 4, UNMAPPED), -1, "sendto");
-    assert_eq!(sys_connect_syscall(theirs, UNMAPPED, 24, u64::MAX), -1, "connect");
+    let stale = azos_abi::error::Status::CapStale.to_syscall_ret();
+    assert_eq!(sys_send_typed(theirs, UNMAPPED, 4), stale, "send");
+    assert_eq!(sys_sendto_typed(theirs, UNMAPPED, 4, UNMAPPED), stale, "sendto");
+    assert_eq!(sys_connect_typed(theirs, UNMAPPED, 24, u64::MAX), stale, "connect");
 }
 
 /// **A kernel-context caller is not contained.** It holds no capability, and
@@ -351,8 +341,8 @@ fn arm_limiter() {
     set_cap_deny_limiter(clock, WINDOW, summary_hook);
 }
 
-/// Become `tid`, an unprivileged caller holding nothing. `cap_check` never
-/// dereferences the page table, so a sentinel is enough.
+/// Become `tid`, an unprivileged caller holding nothing. Nothing dereferences
+/// the page table, so a sentinel is enough.
 fn become_user(tid: u32) {
     azos_sched::set_current_user_pt(0xBAD0_0000);
     azos_sched::set_current_task_tid(tid);
@@ -362,7 +352,7 @@ fn become_user(tid: u32) {
 /// same budget arithmetic, and `Endpoint` is the one every kernel-hosted
 /// interface refuses under.
 fn gpio_denial(pin: u32) {
-    assert!(!cap_check(ty::ENDPOINT, pin, true), "the caller was not denied");
+    record_cap_denial(ty::ENDPOINT, pin, true);
 }
 
 fn typed_gpio_denial() {
@@ -601,7 +591,7 @@ fn typed_and_untyped_share_one_budget_and_mixed_kinds_are_marked() {
     assert_eq!(records_of(a), 4);
 
     typed_gpio_denial(); // suppressed, endpoint
-    assert!(!cap_check(ty::IRQ, 1, true)); // suppressed, irq
+    record_cap_denial(ty::IRQ, 1, true); // suppressed, irq
     assert_eq!(records_of(a), 4, "the typed path has a budget of its own");
 
     set_now(WINDOW);
@@ -634,7 +624,7 @@ fn containment_refusals_do_not_spend_the_budget() {
     azos_caps::cap::degraded_set(true);
     for _ in 0..10 {
         note_typed_denial(ty::ENDPOINT, CapError::Contained);
-        assert_eq!(sys_write(7, SCRATCH as u64, 4), eagain());
+        assert_eq!(sys_write(7, SCRATCH as u64, 4), contained());
     }
     assert!(writes().is_empty(), "the filesystem saw {:?} while contained", writes());
     assert!(seen().is_empty(), "a containment refusal was recorded: {:?}", seen());
@@ -866,8 +856,8 @@ fn every_typed_call_records_one_denial_under_its_own_kind() {
         ("shm_map", ty::SHM, || sys_shm_map_typed(0, 0)),
         ("ioring_submit", ty::IORING, || sys_ioring_submit_typed(0, 0, 0)),
         ("ioring_destroy", ty::IORING, || sys_ioring_destroy_typed(0)),
-        ("file_read", ty::FILE, || sys_file_read_typed(0, S, 4)),
-        ("file_write", ty::FILE, || sys_file_write_typed(0, S, 4)),
+        ("file_read", ty::FILE, || sys_file_read_at(0, S, 4, 0)),
+        ("file_write", ty::FILE, || sys_file_write_at(0, S, 4, 0)),
         ("close", ty::FILE, || sys_close_typed(0)),
         // 600, owner round 23.
         ("fsync", ty::FILE, || sys_fsync_typed(0)),
@@ -893,7 +883,7 @@ fn every_typed_call_records_one_denial_under_its_own_kind() {
         // capability it copies; its arm delegates the step to this.
         ("cap_mint_badged", ty::ENDPOINT, || {
             let t = azos_sched::current_task_tid();
-            crate::handlers::mint_badged_recording(t, 0, 1, azos_abi::cap::CapPerms::WRITE, 0).map_or(-1, |h| h.0 as i64)
+            crate::handlers::mint_badged_recording(t, 0, 1, azos_abi::cap::CapPerms::WRITE, 0, &azos_caps::cap::Caveats::NONE).map_or(-1, |h| h.to_ret())
         }),
         // 638: `SYS_SCHEDCTL` checks the time warrant for RT
         // and DL through this step (`crate::schedctl`, not compiled here).
@@ -971,11 +961,11 @@ fn a_tracer_op_without_its_grant_is_refused_by_the_table_through_invoke() {
     __cap_deny_limiter_clear_for_tests();
     set_cap_deny_recorder(untyped_hook);
     set_cap_deny_typed_recorder(typed_hook);
-    let invoke = |handle: u32, op: u16| {
+    let invoke = |handle: azos_abi::cap::HandleWord, op: u16| {
         let mut out = crate::dispatch::SyscallOut::new();
         crate::invoke::sys_invoke(handle as u64, INVOKE_REGS | op as u64, 0, 0, 0, 0, &mut out)
     };
-    let no_slot = azos_abi::cap::CapHandle::pack(ty::TRACE, 0, 0).as_raw();
+    let no_slot = azos_abi::cap::CapHandle::pack_checked(ty::TRACE, 0, 0).expect("handle fields fit").to_word();
     for op in [LOG_TRACE_INFO, LOG_TRACE_SET_MASK] {
         SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
         assert_eq!(invoke(no_slot, op), Status::CapStale.to_syscall_ret(), "op {op:#06x}: not the table's refusal");
@@ -1022,7 +1012,7 @@ fn held<T: azos_caps::cap::CapTarget>(
     azos_caps::cap_store::grant::<T>(tid, perms, resource)
         .expect("cap table full")
         .raw()
-        .as_raw() as u64
+        .user_word(tid)
 }
 
 /// **Destroying a port or an io_ring is live while contained and still needs
@@ -1132,10 +1122,11 @@ fn grant_link(tid: u32) {
 /// retries on `EAGAIN`, and each retry would close the next queued connection.
 /// **Canary** `accept-refusal-canary`.
 #[test]
-fn a_refused_accept_is_eacces_not_eagain() {
+fn refused_accept_is_eacces() {
     use azos_abi::error::Status;
     assert_eq!(accept_failure(azos_net::socket::EGRESS_REFUSED), Status::Denied.to_syscall_ret());
     assert_eq!(accept_failure(-1), Status::Again.to_syscall_ret());
+    assert_eq!(accept_failure(azos_net::socket::ACCEPT_NO_SOCKET), Status::TableFull.to_syscall_ret());
 }
 
 /// The exemption's predicate: the grant, a destination, and that destination
@@ -1183,12 +1174,12 @@ fn a_contained_engine_writes_only_its_companion_socket() {
     assert_eq!(sys_send_syscall(link, UNMAPPED, 4, 0), -1, "the companion socket was refused");
     assert_eq!(sys_sendto_syscall(link, UNMAPPED, 4, 0), -1, "sendto on the companion socket was refused");
     assert_eq!(sys_send_typed(link_cap, UNMAPPED, 4), -1, "typed send on the companion socket was refused");
-    assert_eq!(sys_send_syscall(other_stream, UNMAPPED, 4, 0), eagain(), "another stream socket");
-    assert_eq!(sys_send_typed(other_cap, UNMAPPED, 4), eagain(), "typed send, another stream socket");
-    assert_eq!(sys_send_syscall(datagram, UNMAPPED, 4, 0), eagain(), "a datagram socket");
+    assert_eq!(sys_send_syscall(other_stream, UNMAPPED, 4, 0), contained(), "another stream socket");
+    assert_eq!(sys_send_typed(other_cap, UNMAPPED, 4), contained(), "typed send, another stream socket");
+    assert_eq!(sys_send_syscall(datagram, UNMAPPED, 4, 0), contained(), "a datagram socket");
     // A connect: the address is read, so it must be the companion's.
     assert_eq!(sys_connect_syscall(other_stream, UNMAPPED, 24, u64::MAX), -1, "the holder's connect did not reach its address");
-    assert_eq!(sys_connect_syscall(datagram, UNMAPPED, 24, u64::MAX), eagain(), "connect of a datagram socket");
+    assert_eq!(sys_connect_syscall(datagram, UNMAPPED, 24, u64::MAX), contained(), "connect of a datagram socket");
 
     map_scratch();
     let put = |peer: ([u8; 4], u16)| {
@@ -1196,17 +1187,17 @@ fn a_contained_engine_writes_only_its_companion_socket() {
         azos_sched::UserSlice::<u8>::new(SCRATCH as u64, raw.len()).write_from(&raw).expect("write");
     };
     put(STRANGER);
-    assert_eq!(sys_connect_syscall(other_stream, SCRATCH as u64, 24, u64::MAX), eagain(), "a connect to another host");
-    assert_eq!(sys_connect_typed(other_cap, SCRATCH as u64, 24, u64::MAX), eagain(), "typed connect to another host");
+    assert_eq!(sys_connect_syscall(other_stream, SCRATCH as u64, 24, u64::MAX), contained(), "a connect to another host");
+    assert_eq!(sys_connect_typed(other_cap, SCRATCH as u64, 24, u64::MAX), contained(), "typed connect to another host");
 
     // The same companion socket, without the grant: another task.
     let thief = fresh_tid();
     let _t = ring3(thief);
     map_scratch();
     let theirs = stream_to(COMPANION);
-    assert_eq!(sys_send_syscall(theirs, UNMAPPED, 4, 0), eagain(), "a task without the grant");
+    assert_eq!(sys_send_syscall(theirs, UNMAPPED, 4, 0), contained(), "a task without the grant");
     put(COMPANION);
-    assert_eq!(sys_connect_syscall(theirs, SCRATCH as u64, 24, u64::MAX), eagain(), "connect without the grant");
+    assert_eq!(sys_connect_syscall(theirs, SCRATCH as u64, 24, u64::MAX), contained(), "connect without the grant");
 
     azos_sched::set_current_task_tid(s.tid);
     azos_caps::cap::degraded_set(false);
@@ -1224,5 +1215,5 @@ fn an_unconfigured_companion_exempts_nothing() {
     grant_link(s.tid);
     let fd = stream_to(([0, 0, 0, 0], 0));
     azos_caps::cap::degraded_set(true);
-    assert_eq!(sys_send_syscall(fd, UNMAPPED, 4, 0), eagain());
+    assert_eq!(sys_send_syscall(fd, UNMAPPED, 4, 0), contained());
 }

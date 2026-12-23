@@ -9,7 +9,7 @@ const TAIL: usize = 12;
 const TAIL_FT: u8 = 0xDE;
 /// `EXT4_DIR_REC_LEN(1)`: the smallest entry.
 const REC_MIN: usize = 12;
-/// [`Volume::resolve`] refuses anything nested deeper. Ancestors are kept so `..` does not trust the volume's.
+/// [`Volume::resolve_at`] refuses anything nested deeper. Ancestors are kept so `..` does not trust the volume's.
 const DEPTH_MAX: usize = 64;
 
 #[derive(Clone, Copy)]
@@ -162,20 +162,6 @@ impl<S: BlockSource> Volume<S> {
         Err(Error::NotFound)
     }
 
-    /// The inode `path` names, from the volume's root (a leading `/` is the root too).
-    /// Symlinks are followed beneath the root: an absolute target starts again at the root, `..` never climbs above it, and the last component's symlink is followed only with `follow_last`.
-    pub fn resolve(&mut self, path: &[u8], follow_last: bool) -> Result<Inode, Error> {
-        self.resolve_in(ROOT_INO, false, path, follow_last)
-    }
-
-    /// Resolve `path` beneath `base`. A `..` at `base`, or a symlink with an absolute target, is [`Error::Escape`], as `openat2`'s `RESOLVE_BENEATH` refuses them.
-    pub fn resolve_beneath(&mut self, base: &Inode, path: &[u8], follow_last: bool) -> Result<Inode, Error> {
-        if !base.is_dir() {
-            return Err(Error::NotDir);
-        }
-        self.resolve_in(base.ino, !cfg!(feature = "escape-canary"), path, follow_last)
-    }
-
     /// The directory `path` names from the volume's root: every component is a directory and none is a symlink.
     /// A symlink is [`Error::Escape`], so a directory granted by name is the one the image holds there and a link cannot move the grant.
     pub fn resolve_plain(&mut self, path: &[u8]) -> Result<Inode, Error> {
@@ -194,7 +180,20 @@ impl<S: BlockSource> Volume<S> {
         if cur.is_dir() { Ok(cur) } else { Err(Error::NotDir) }
     }
 
-    fn resolve_in(&mut self, base: u32, strict: bool, path: &[u8], follow_last: bool) -> Result<Inode, Error> {
+    /// The inode `path` names, from the volume's root: [`Volume::resolve_at`] with the root as the floor.
+    pub fn resolve(&mut self, path: &[u8], follow_last: bool) -> Result<Inode, Error> {
+        let root = self.inode(ROOT_INO)?;
+        self.resolve_at(&root, path, follow_last)
+    }
+
+    /// The inode `path` names with `floor` as its root (`openat2`'s `RESOLVE_IN_ROOT`): a leading `/` or an absolute
+    /// symlink target starts again at `floor`, `..` at `floor` stays there, and the last component's symlink is followed only with `follow_last`.
+    pub fn resolve_at(&mut self, floor: &Inode, path: &[u8], follow_last: bool) -> Result<Inode, Error> {
+        if !floor.is_dir() {
+            return Err(Error::NotDir);
+        }
+        // Where a restart or a `..` at the floor lands. The canary lets it be the volume's root.
+        let top = if cfg!(feature = "escape-canary") { ROOT_INO } else { floor.ino };
         let mut work = [0u8; PATH_MAX];
         if path.len() > PATH_MAX {
             return Err(Error::NameTooLong);
@@ -202,9 +201,9 @@ impl<S: BlockSource> Volume<S> {
         work[..path.len()].copy_from_slice(path);
         let mut wlen = path.len();
         let mut at = 0usize;
-        let mut stack = [base; DEPTH_MAX];
+        let mut stack = [floor.ino; DEPTH_MAX];
         let mut depth = 0usize;
-        let mut cur = self.inode(base)?;
+        let mut cur = *floor;
         let mut links = 0u32;
         loop {
             while at < wlen && work[at] == b'/' {
@@ -230,8 +229,8 @@ impl<S: BlockSource> Volume<S> {
                 continue;
             }
             if comp == b".." {
-                if strict && depth == 0 {
-                    return Err(Error::Escape);
+                if depth == 0 {
+                    stack[0] = top;
                 }
                 depth = depth.saturating_sub(1);
                 cur = self.inode(stack[depth])?;
@@ -260,11 +259,9 @@ impl<S: BlockSource> Volume<S> {
                 wlen = tlen + rest;
                 at = 0;
                 if target[0] == b'/' {
-                    if strict {
-                        return Err(Error::Escape);
-                    }
                     depth = 0;
-                    cur = self.inode(base)?;
+                    stack[0] = top;
+                    cur = self.inode(top)?;
                 }
                 continue;
             }

@@ -10,5 +10,11 @@ crates/core/actuation/src/sys_wdt.rs	BOOT_GOOD_HOOK	-	trait-pending	effect-gate 
 crates/core/actuation/src/sys_wdt.rs	DENIAL_FLUSH_HOOK	-	trait-pending	effect-gate Provider and sink trait of azos_actuation
 crates/core/actuation/src/sys_wdt.rs	set_boot_good_hook	kernel/src/boot/ota.rs	trait-pending	effect-gate Provider and sink trait of azos_actuation
 crates/core/actuation/src/sys_wdt.rs	set_denial_flush_hook	crates/core/actuation/src/gate.rs	trait-pending	effect-gate Provider and sink trait of azos_actuation
+crates/core/actuation/src/sys_wdt.rs	STALE_OUTPUT_DUE	-	trait-pending	effect-gate Provider and sink trait of azos_actuation
+crates/core/actuation/src/sys_wdt.rs	STALE_OUTPUT_APPLY	-	trait-pending	effect-gate Provider and sink trait of azos_actuation
+crates/core/actuation/src/sys_wdt.rs	set_stale_output_hooks	kernel/src/boot/seams.rs	trait-pending	effect-gate Provider and sink trait of azos_actuation
 crates/drivers/rc-esc/src/esc.rs	THROTTLE_GATE	-	extension	robot provider through azos_ext_api
 crates/drivers/rc-esc/src/esc.rs	WHEEL_CHANNEL	-	extension	robot provider through azos_ext_api
+crates/core/actuation/src/estop.rs	GROUND_HOLD	-	trait-pending	effect-gate Provider and sink trait of azos_actuation
+crates/core/actuation/src/estop.rs	STOP_RELEASE	-	trait-pending	effect-gate Provider and sink trait of azos_actuation
+crates/drivers/rc-esc/src/esc.rs	ARMING	-	extension	robot provider through azos_ext_api

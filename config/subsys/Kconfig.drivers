@@ -101,6 +101,24 @@ config AZ_MODULES
       unless FOREIGN_DRIVERS_LX has them). Generic default n: no driver is a
       module unless its placement says so.
 
+config AZ_MODULE_FLOOR_STRICT
+    bool "Stop a native module whose rollback floor could not be kept"
+    depends on AZ_MODULES
+    default y if USE_ROBOT || USE_INDUSTRIAL || USE_AUTOMOTIVE || SECURITY_HARDENED || SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL
+    default n
+    help
+      A native module's rollback floor rises only after its entry returned
+      success. If the floor store cannot keep the new epoch (BOOTMETA full or
+      unwritable), a strict image stops the module: the host or the kernel
+      unloads it and the load is refused (`Refusal::Floor`). With this off the
+      module runs, the failure is recorded (a module refusal record with the
+      epoch, and a console line) and a sticky mark stays set until reboot
+      (`azos_syscall::module_ops::az_floor_unkept`). Default on for the
+      robot, industrial and automotive uses and for the Hardened posture and
+      above, where a module that can be rolled back later is worse than one
+      that does not run. Without BOOT_SLOTS no floor is kept at all, and
+      nothing here applies.
+
 config MODULE_TOKENS
     int "Module verification tokens live at once"
     range 1 64

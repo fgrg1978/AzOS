@@ -6,8 +6,8 @@
 // `smp::ktest_hook` on the stopping CPU. Late; a kernel without CPU_HOTPLUG has no
 // saved-context path, so these skip and the `ktest hotplug` rows run them on a
 // kernel with it. Canaries `rcu-stop-holds-gp`,
-// `rcu-back-unseen`, `hotplug-wake-list-skip`, `hotplug-stale-wake-stays`: `not ok`,
-// each in its test.
+// `rcu-back-unseen`, `hotplug-wake-list-skip`, `hotplug-stale-wake-stays`,
+// `hotplug-timers-stay`: `not ok`, each in its test.
 
 use azos_sched::smp::ktest_hook::{self, Stage};
 use azos_sched::WaitReason;
@@ -139,6 +139,60 @@ azos_ktest::ktest_late! {
     }
 }
 
+const NOT_YET: u32 = 0;
+const WINDOW_OPEN: u32 = 1;
+const SENDING: u32 = 2;
+const ANSWERED: u32 = 3;
+static SHOOT: AtomicU32 = AtomicU32::new(NOT_YET);
+
+/// On a third CPU: a request every online CPU must answer, sent while the stopping one has its interrupts off.
+fn shooter(_: usize) {
+    if settle(|| SHOOT.load(Ordering::Acquire) == WINDOW_OPEN) {
+        SHOOT.store(SENDING, Ordering::Release);
+        azos_mm::shoot::code();
+        SHOOT.store(ANSWERED, Ordering::Release);
+    }
+}
+
+/// Hold the window open until the request is posted: it cannot end here, and the CPU stops with it pending.
+fn shoot_in_the_window(stage: Stage, _cpu: usize) {
+    if stage == Stage::Stopping {
+        let ms = azos_time::TIMER_FREQ / 1000;
+        SHOOT.store(WINDOW_OPEN, Ordering::Release);
+        let end = azos_time::now() + 100 * ms;
+        while SHOOT.load(Ordering::Acquire) == WINDOW_OPEN && azos_time::now() < end {
+            core::hint::spin_loop();
+        }
+        let posted = azos_time::now() + 20 * ms;
+        while azos_time::now() < posted {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+azos_ktest::ktest_late! {
+    fn hotplug_stop_ends_shootdown() {
+        run(|cpu| {
+            // percpu-hint: the driver is pinned
+            let home = azos_sched::smp::current_cpu_id();
+            let Some(third) = (0..cpu).find(|&c| c != home && azos_percpu::cpu_online(c)) else {
+                return azos_ktest::skip!("needs 3 CPUs: the driver's, the shooter's, the one that stops");
+            };
+            SHOOT.store(NOT_YET, Ordering::Release);
+            azos_sched::task_create_affinity("hotplug-shoot", shooter, 0, PARKED_PRIO, third as i8);
+            ktest_hook::set(Some(shoot_in_the_window));
+            offline(cpu)?;
+            if settle(|| SHOOT.load(Ordering::Acquire) == ANSWERED) {
+                return Ok(());
+            }
+            Err(match SHOOT.load(Ordering::Acquire) {
+                SENDING => "a shootdown still waits for a stopped CPU",
+                _ => "the shooter never saw the window",
+            })
+        })
+    }
+}
+
 fn snapshot_on_the_way_back(stage: Stage, _cpu: usize) {
     if stage == Stage::Back {
         let gp = Gp::start(rcu_ms(), 0);
@@ -188,7 +242,7 @@ azos_ktest::ktest_late! {
     fn hotplug_irq_line_moves_off_the_stopped_cpu() {
         run(|cpu| {
             use azos_ipc::irq_bind::{self, Route};
-            const LINE: u32 = 0x7EC;
+            const LINE: u32 = irq_bind::SPARE_LINE;
             let tid = azos_sched::current_task_tid();
             let Some(port) = azos_ipc::port::port_create_ref(tid as usize) else { return Err("no port") };
             irq_bind::set_test_line(Some(LINE));
@@ -221,6 +275,72 @@ azos_ktest::ktest_late! {
     }
 }
 
+/// Where the test's queue vector was last pointed, plus one; 0 for nowhere.
+static POINTED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+fn point_vector(_arg: u32, cpu: Option<u32>) -> bool {
+    POINTED.store(cpu.map_or(0, |c| c + 1), core::sync::atomic::Ordering::Release);
+    true
+}
+
+// A queue's vector (`azos_irq::managed`) leaves the CPU that stops for another one of its device and is home when the CPU is back.
+azos_ktest::ktest_late! {
+    fn hotplug_queue_vector_follows_its_cpu() {
+        run(|cpu| {
+            use azos_irq::managed::{manage, unmanage, Vector};
+            use core::sync::atomic::Ordering::Acquire;
+            const DEVICE: u32 = u32::MAX;
+            for home in [0, cpu as u32] {
+                let vector = Vector { desc: u32::MAX, device: DEVICE, home, arg: 0, point: point_vector };
+                if !manage(vector, home) {
+                    unmanage(DEVICE);
+                    return Err("the managed table is full");
+                }
+            }
+            let verdict = (|| {
+                offline(cpu)?;
+                if POINTED.load(Acquire) != 1 {
+                    return Err("the vector stayed on the stopped CPU");
+                }
+                azos_sched::smp::cpu_online(cpu).map_err(|w| w.name())?;
+                if POINTED.load(Acquire) != cpu as u32 + 1 {
+                    return Err("the vector did not come home");
+                }
+                Ok(())
+            })();
+            unmanage(DEVICE);
+            verdict
+        })
+    }
+}
+
+fn refuse_vector(_arg: u32, _cpu: Option<u32>) -> bool {
+    false
+}
+
+// A CPU whose device will not move its vector is refused with the reason, and is online after it.
+azos_ktest::ktest_late! {
+    fn hotplug_stuck_interrupt_keeps_cpu() {
+        run(|cpu| {
+            use azos_irq::managed::{manage, unmanage, Vector};
+            const DEVICE: u32 = u32::MAX - 1;
+            let vector = Vector { desc: u32::MAX, device: DEVICE, home: cpu as u32, arg: 0, point: refuse_vector };
+            if !manage(vector, cpu as u32) {
+                return Err("the managed table is full");
+            }
+            let refused = offline(cpu);
+            unmanage(DEVICE);
+            if refused != Err(azos_sched::smp::hart_set::HotplugReason::InterruptStays.name()) {
+                return Err("the CPU stopped with a vector on it, or the refusal has another reason");
+            }
+            if !azos_percpu::cpu_online(cpu) || azos_sched::smp::NUM_ONLINE_CPUS.load(Ordering::Acquire) != cpu + 1 {
+                return Err("the CPU that stayed is not online");
+            }
+            offline(cpu)
+        })
+    }
+}
+
 azos_ktest::ktest_late! {
     fn hotplug_wake_placed_on_the_stopped_cpu_runs() {
         run(|cpu| {
@@ -247,6 +367,45 @@ azos_ktest::ktest_late! {
                 settle(|| RAN.iter().all(|r| r.load(Ordering::Acquire)));
             }
             verdict
+        })
+    }
+}
+
+/// Longer than a stop takes, shorter than [`settle`] waits.
+const TIMED_MS: u64 = 1_500;
+static TIMED_TID: AtomicU32 = AtomicU32::new(0);
+static TIMED_WOKE: AtomicBool = AtomicBool::new(false);
+
+fn timed_sleeper(_: usize) {
+    let due = azos_time::now() + azos_time::TIMER_FREQ / 1000 * TIMED_MS;
+    TIMED_TID.store(azos_sched::current_task_tid(), Ordering::Release);
+    azos_sched::task_block(WaitReason::Timer(due));
+    TIMED_WOKE.store(true, Ordering::Release);
+}
+
+azos_ktest::ktest_late! {
+    fn hotplug_deadline_outlives_its_cpu() {
+        run(|cpu| {
+            TIMED_TID.store(0, Ordering::Release);
+            TIMED_WOKE.store(false, Ordering::Release);
+            azos_sched::task_create_affinity("hotplug-timed", timed_sleeper, 0, PARKED_PRIO, cpu as i8);
+            let asleep = settle(|| {
+                let t = TIMED_TID.load(Ordering::Acquire);
+                t != 0 && azos_sched::scheduler::ktest_parked(t)
+            });
+            if !asleep {
+                return Err("the sleeper never slept on the CPU that stops");
+            }
+            // Its deadline is on that CPU's heap already; a pin would refuse the stop.
+            azos_sched::scheduler::ktest_set_pin(TIMED_TID.load(Ordering::Acquire), -1);
+            offline(cpu)?;
+            if TIMED_WOKE.load(Ordering::Acquire) {
+                return Err("the stop took longer than the deadline: nothing was shown");
+            }
+            if !settle(|| TIMED_WOKE.load(Ordering::Acquire)) {
+                return Err("a deadline set on the stopped CPU never came");
+            }
+            Ok(())
         })
     }
 }

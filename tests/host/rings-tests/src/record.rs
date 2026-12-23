@@ -9,7 +9,10 @@ use azos_rings::region::record::{
 };
 use azos_rings::version::{FormatError, Version};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+/// The reader's test hook is one per process: its tests take turns.
+static HOOK: Mutex<()> = Mutex::new(());
 
 const KLOG: u8 = 1;
 const DECISION: u8 = 2;
@@ -54,6 +57,19 @@ fn put(r: &Region, ring: usize, ts: u64, kind: u16, body: &[u8]) -> u64 {
     let w = unsafe { r.writer(ring).unwrap() };
     let h = Head { ts, clock: CLOCK_TIMEBASE, kind, len: body.len() as u16, cpu: 0, flags: 0 };
     w.publish(&h, |p| p.bytes(0, body))
+}
+
+/// **Canary** `canary-record-cpu-byte`: CPU 0x1234 reads as 0x34.
+#[test]
+fn envelope_keeps_every_field_whole() {
+    let (_m, r) = region(&three(8));
+    let h = Head { ts: 9, clock: 0xA1, kind: 0xB2B3, len: 4, cpu: 0x1234, flags: 0xC4 };
+    // SAFETY: the test owns the region.
+    unsafe { r.writer(1).unwrap() }.publish(&h, |p| p.bytes(0, b"body"));
+    let (mut at, mut env, mut buf) = (0, Envelope::default(), [0u8; 32]);
+    assert_eq!(r.ring(1).unwrap().read(&mut at, &mut env, &mut buf), Read::Record);
+    let want = Envelope { seq: 0, ts: 9, clock: 0xA1, source: DECISION, kind: 0xB2B3, len: 4, cpu: 0x1234, flags: 0xC4 };
+    assert_eq!((env, &buf[..4]), (want, &b"body"[..]));
 }
 
 #[test]
@@ -279,7 +295,7 @@ fn a_later_minor_of_the_region_opens_and_every_ring_reads() {
     let (mut m, _) = region(&specs);
     let bytes = region_bytes(&specs);
     let base = m.as_mut_ptr() as *mut u8;
-    assert_eq!(VERSION, 1, "the first layout's word is 1.0");
+    assert_eq!(VERSION, 2, "the layout's word is 2.0");
     // SAFETY: inside the test's region.
     let r = unsafe {
         core::ptr::write(base.add(4) as *mut u32, VERSION | 3 << 16);
@@ -313,13 +329,13 @@ fn a_region_of_a_later_major_is_refused_by_name() {
     let base = m.as_mut_ptr() as *mut u8;
     // SAFETY: inside the test's region.
     let got = unsafe {
-        core::ptr::write(base.add(4) as *mut u32, 2 | 5 << 16);
+        core::ptr::write(base.add(4) as *mut u32, 3 | 5 << 16);
         Region::open(base, bytes).map(|_| ())
     };
-    let want = FormatError { surface: "records", reader: VERSION_OF, record: Version::new(2, 5) };
+    let want = FormatError { surface: "records", reader: VERSION_OF, record: Version::new(3, 5) };
     assert_eq!(got, Err(OpenError::Format(want)));
     assert!(want.newer());
-    assert_eq!(want.to_string(), "records format 2.5 is newer than this reader's 1.0");
+    assert_eq!(want.to_string(), "records format 3.5 is newer than this reader's 2.0");
     // SAFETY: as above.
     unsafe {
         core::ptr::write(base.add(4) as *mut u32, 0);
@@ -334,6 +350,7 @@ fn a_region_of_a_later_major_is_refused_by_name() {
 #[test]
 fn a_record_overwritten_during_the_copy_is_not_handed_on() {
     static R: std::sync::OnceLock<Region> = std::sync::OnceLock::new();
+    let _turn = HOOK.lock().unwrap_or_else(|e| e.into_inner());
     let (mem, r) = region(&three(4));
     let _keep = mem;
     let _ = R.set(r);
@@ -359,6 +376,7 @@ fn a_record_overwritten_during_the_copy_is_not_handed_on() {
 #[test]
 fn the_hook_waits_for_its_own_region() {
     static FIRED: AtomicU64 = AtomicU64::new(0);
+    let _turn = HOOK.lock().unwrap_or_else(|e| e.into_inner());
     let (mem_a, a) = region(&three(4));
     let (mem_b, b) = region(&three(4));
     put(&a, 1, 0, 0, b"a");
@@ -381,24 +399,145 @@ fn the_hook_waits_for_its_own_region() {
     drop((mem_a, mem_b));
 }
 
-/// Three producers, one reader, no lap of a producer mid-store expected but
-/// none ruled out on a loaded host: every torn or stale record the reader
-/// sees must be one the ring counted as lapped (the protocol's residual, see
-/// record.rs), and every record is read or counted lost, but for the lapped
-/// ones the ring counts.
+/// What a pass of `ring` hands out: the sequences read and the ones lost.
+fn sweep(r: &Region, ring: usize, mut c: u64) -> (Vec<(u64, Vec<u8>)>, Vec<u64>) {
+    let ring = r.ring(ring).unwrap();
+    let (mut env, mut buf) = (Envelope::default(), [0u8; 32]);
+    let (mut read, mut lost) = (Vec::new(), Vec::new());
+    loop {
+        match ring.read(&mut c, &mut env, &mut buf) {
+            Read::Record => read.push((env.seq, buf[..env.len as usize].to_vec())),
+            Read::Lost(n) => lost.extend(c - n..c),
+            Read::Empty => return (read, lost),
+            s => panic!("unexpected {s:?} at {c}"),
+        }
+    }
+}
+
+/// A producer takes index 0 and stalls before its slot; the ring goes round.
+/// **Canary** `canary-record-steal`: it writes over record 4.
+#[test]
+fn late_producer_keeps_newer_record() {
+    let (mut mem, r) = region(&three(4));
+    let head = head_word(&mut mem, 1);
+    head.store(1, Ordering::Relaxed);
+    for i in 1..=4u64 {
+        assert_eq!(put(&r, 1, i, 0, &[i as u8]), i);
+    }
+    // The head as the slow producer found it, so its store starts only now.
+    head.store(0, Ordering::Relaxed);
+    assert_eq!(put(&r, 1, 0, 0, &[0xee]), 0);
+    head.store(5, Ordering::Relaxed);
+    let (read, lost) = sweep(&r, 1, 0);
+    assert_eq!(read, (1..=4u64).map(|i| (i, vec![i as u8])).collect::<Vec<_>>(), "record 4 stays as it was stored");
+    assert_eq!(lost, [0], "the late record is the one lost");
+    assert_eq!(r.ring(1).unwrap().lapped(), 1);
+}
+
+/// A producer stalls inside its store while two laps go by. **Canaries**
+/// `canary-record-steal` (record 4 shares the slot with record 0's late bytes)
+/// and `canary-record-void-unmarked` (the reader waits at the dropped index).
+#[test]
+fn held_slot_is_not_shared() {
+    let (_m, r) = region(&three(4));
+    // SAFETY: the test owns the region.
+    let w = unsafe { r.writer(1).unwrap() };
+    let first = w.publish(&Head { ts: 0, len: 2, ..Head::default() }, |p| {
+        p.bytes(0, &[0xaa]);
+        for i in 1..=5u64 {
+            put(&r, 1, i, 0, &[i as u8; 2]);
+        }
+        let (read, lost) = sweep(&r, 1, 1);
+        assert_eq!(read.iter().map(|x| x.0).collect::<Vec<_>>(), [2, 3, 5], "the held slot does not stop the reader");
+        assert_eq!(lost, [1, 4], "1 to the lap, 4 to the held slot");
+        for i in 6..=8u64 {
+            put(&r, 1, i, 0, &[i as u8; 2]);
+        }
+        p.bytes(1, &[0xaa]);
+    });
+    assert_eq!(first, 0);
+    let (read, lost) = sweep(&r, 1, 5);
+    assert_eq!(read, [5u64, 6, 7].map(|i| (i, vec![i as u8; 2])));
+    assert_eq!(lost, [8], "still held in the second lap");
+    assert_eq!(r.ring(1).unwrap().lapped(), 3, "0, 4 and 8");
+    for i in 9..=12u64 {
+        put(&r, 1, i, 0, &[i as u8; 2]);
+    }
+    let (read, lost) = sweep(&r, 1, 9);
+    assert_eq!((read.len(), lost.len()), (4, 0), "the slot is free once the slow producer ends");
+    assert_eq!(r.ring(1).unwrap().lapped(), 3);
+}
+
+/// **Canary** `canary-record-void-unmarked`: the copy waits at index 4.
+#[test]
+fn replay_keeps_a_dropped_index() {
+    let (_e, early) = region(&three(4));
+    // SAFETY: the test owns the region.
+    unsafe { early.writer(1).unwrap() }.publish(&Head::default(), |_| {
+        for i in 1..=5u64 {
+            put(&early, 1, i, 0, &[i as u8]);
+        }
+    });
+    let (_m, big) = region(&three(16));
+    // SAFETY: both regions are the test's; nobody writes either meanwhile.
+    unsafe { big.writer(1).unwrap().replay(&early.ring(1).unwrap()) };
+    let (read, lost) = sweep(&big, 1, 2);
+    assert_eq!(read.iter().map(|x| x.0).collect::<Vec<_>>(), [2, 3, 5]);
+    assert_eq!(lost, [4]);
+    assert_eq!(big.ring(1).unwrap().lapped(), 2, "the count crosses the handover");
+}
+
+/// The ring table is read when the region opens and not again.
+#[test]
+fn ring_table_is_read_once() {
+    let (mut m, r) = region(&three(8));
+    put(&r, 1, 5, 3, b"before");
+    // SAFETY: inside the test's region: the three descriptors of the table.
+    unsafe { core::ptr::write_bytes((m.as_mut_ptr() as *mut u8).add(64), 0xff, 3 * 16) };
+    let ring = r.ring(1).unwrap();
+    assert_eq!((ring.source(), ring.entries()), (DECISION, 8));
+    assert_eq!(sweep(&r, 1, 0), (vec![(0, b"before".to_vec())], vec![]));
+}
+
+/// A payload offset whose end wraps stores nothing: 8 below the payload is the envelope.
+#[test]
+fn wrapping_payload_offset_stores_nothing() {
+    let (_m, r) = region(&three(8));
+    // SAFETY: the test owns the region.
+    let w = unsafe { r.writer(1).unwrap() };
+    w.publish(&Head { ts: 1, kind: 7, len: 8, ..Head::default() }, |p| {
+        p.word(0, 1);
+        p.word(usize::MAX - 7, u64::MAX);
+    });
+    let (mut c, mut env, mut buf) = (0u64, Envelope::default(), [0u8; 32]);
+    assert_eq!(r.ring(1).unwrap().read(&mut c, &mut env, &mut buf), Read::Record);
+    assert_eq!((env.kind, env.len, env.cpu, buf[0]), (7, 8, 0, 1));
+}
+
+/// Three producers and one reader: no record is torn, and each one is read or
+/// counted lost, exactly once.
 #[test]
 fn many_producers_one_reader_every_record_whole() {
-    let (mem, r) = region(&three(64));
+    stress(64, 3, 20_000);
+}
+
+/// The same with more producers than slots, so they lap each other mid-store.
+#[test]
+fn tiny_ring_laps_tear_nothing() {
+    stress(2, 6, 5_000);
+}
+
+fn stress(entries: u32, producers: u64, per: u64) {
+    let (mem, r) = region(&three(entries));
     let _keep = mem;
     let stop = Arc::new(AtomicBool::new(false));
-    const PER: u64 = 20_000;
     // Made before any record exists, so every record is the reader's to see.
     let mut m = Merge::<288>::oldest(r);
-    let producers: Vec<_> = (0..3u64)
+    let threads: Vec<_> = (0..producers)
         .map(|p| {
             let r = r;
             std::thread::spawn(move || {
-                for i in 0..PER {
+                for i in 0..per {
                     let v = p << 32 | i;
                     // Every byte of the payload says the same value: a torn
                     // record would mix two.
@@ -417,6 +556,9 @@ fn many_producers_one_reader_every_record_whole() {
             let (mut env, mut buf) = (Envelope::default(), [0u8; 288]);
             let (mut read, mut torn, mut skipped, mut pending_at) = (0u64, 0u64, 0u64, (0u64, 0u32));
             loop {
+                // Before the read: an empty ring ends the pass only if every
+                // producer was done by then.
+                let ended = stop.load(Ordering::Acquire);
                 match m.next(&mut env, &mut buf) {
                     Step::Record { .. } => {
                         let v = u64::from_le_bytes(buf[..8].try_into().unwrap());
@@ -428,9 +570,8 @@ fn many_producers_one_reader_every_record_whole() {
                     Step::Pending { ring } => {
                         let c = m.cursor(ring);
                         pending_at = if pending_at.0 == c { (c, pending_at.1 + 1) } else { (c, 1) };
-                        // A producer the host descheduled mid-store, or one a
-                        // lapping producer overtook in the same slot: the
-                        // sink gives up on it and counts it, as `logd` does.
+                        // A producer the host descheduled mid-store: the sink
+                        // gives up on it and counts it, as `logd` does.
                         if pending_at.1 > 1_000_000 {
                             m.skip(ring);
                             skipped += 1;
@@ -446,7 +587,7 @@ fn many_producers_one_reader_every_record_whole() {
                     }
                     Step::Lost { .. } | Step::Stale { .. } => {}
                     Step::Empty => {
-                        if stop.load(Ordering::Acquire) && m.next(&mut env, &mut buf) == Step::Empty {
+                        if ended {
                             return (read, m.lost(0) + skipped, m.stale(0), torn);
                         }
                     }
@@ -454,20 +595,14 @@ fn many_producers_one_reader_every_record_whole() {
             }
         })
     };
-    for p in producers {
+    for p in threads {
         p.join().unwrap();
     }
     stop.store(true, Ordering::Release);
     let (read, lost, stale, torn) = reader.join().unwrap();
     let lapped = r.ring(0).unwrap().lapped();
-    assert!(torn + stale <= lapped, "{torn} torn and {stale} stale records, but only {lapped} producers lapped");
-    // A record whose producer was lapped mid-store is counted by the ring
-    // (`lapped`); the reader may have counted it lost too, or not seen it at
-    // all: that is the whole tolerance.
-    let total = read + lost;
-    assert!(
-        total <= 3 * PER && total + lapped >= 3 * PER,
-        "every record is read or counted lost (read {read} lost {lost} torn {torn} lapped {lapped})"
-    );
+    assert_eq!((torn, stale), (0, 0), "a record of two producers was handed on (lapped {lapped})");
+    assert_eq!(read + lost, producers * per, "every record is read or counted lost (read {read} lost {lost} lapped {lapped})");
+    assert!(lapped <= lost, "a dropped record is a lost one (lost {lost} lapped {lapped})");
     assert!(read > 0);
 }

@@ -16,6 +16,13 @@ description = "Host-side tests for write-ahead receipts (innovation B1): the eff
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [features]
+# Pulled in by #[path] from crates/domains/robot/safety-core/src/esc_rule.rs.
+esc-halt-canary = []
+esc-no-look-canary = []
+esc-record-canary = []
+esc-arm-unconditional-canary = []
+esc-arm-order-canary = []
+esc-arm-recheck-canary = []
 # common's envelope.rs canary: the companion-link keys are `Tune` again.
 config-companion-tune-canary = ["azos_common/config-companion-tune-canary"]
 # Kconfig EFFECT_LEASES: the lease table (`lease.rs`) and its tests are built.
@@ -25,8 +32,9 @@ default = ["effect-leases", "estop-ingress", "estop-ingress-release"]
 effect-leases = []
 # lease.rs: a lapsed lease is never fired. A known value, off unless the canary row builds with it.
 lease-never-expires-canary = []
-# effect_gate.rs: the reader compares the payload's bytes 16..20.
-canary-effect-tail-compared = []
+manager-lost-ignored-canary = []
+# effect_gate.rs: the reader skips the permit id in the payload's bytes 16..20.
+effect-permit-ignored-canary = []
 # estop.rs: a stop on a held latch neither arms it again nor records.
 estop-restop-no-bump-canary = []
 # estop.rs: a stop source whose condition holds stops again on every pass
@@ -120,6 +128,8 @@ durable-nowake-canary = []
 durable-rotate-sync-canary = []
 durable-gap-skip-canary = []
 durable-resnap-canary = []
+log-gone-stays-canary = []
+recorder-names-open-canary = []
 durable-rotate-trust-canary = []
 durable-stall-cap-canary = []
 durable-full-mask-canary = []
@@ -144,6 +154,20 @@ estop-line-dead-ready-canary = []
 effect-wmb-canary = []
 # estop.rs: the release stamps after the latch bit drops; a raced release has the refused-clear code.
 estop-stamp-after-canary = []
+# estop.rs: a stop spends the clear stamp after its latch hooks ran, with a store: a release inside the hooks loses its stamp.
+estop-spend-after-hooks-canary = []
+# estop.rs: no device-order barrier between the latch and the stop's writes.
+estop-stop-unfenced-canary = []
+# estop.rs: the interrupt latch is never taken.
+isr-latch-skipped-canary = []
+isr-latch-keeps-number-canary = []
+stop-holds-kept-canary = []
+stall-cuts-flight-canary = []
+ground-hold-skipped-canary = []
+stall-record-in-tick-canary = []
+flight-unarmed-judged-canary = []
+# estop.rs: the hooks an interrupt latch left pending never run.
+isr-hooks-lost-canary = []
 release-race-code-canary = []
 # effect_gate.rs: a Safe effect of a kind no provider serves is refused.
 unserved-safe-canary = []
@@ -169,6 +193,11 @@ spec-commit-trusts-hold-canary = []
 spec-no-abort-canary = []
 # A commit ends its chain without looking for an effect held while it ran.
 spec-commit-drops-late-canary = []
+# effect_spec.rs: a held chain survives a stop and is committed after it.
+spec-chain-survives-stop-canary = []
+# effect_gate.rs: the receipt is noted when the record commits, before the op runs.
+receipt-before-op-canary = []
+move-receipt-after-op-canary = []
 # estop.rs: the release checks the arming, then drops the bit with a plain store.
 estop-latch-store-canary = []
 # estop.rs: a release warrant does not bind the arming; it releases whichever is current.

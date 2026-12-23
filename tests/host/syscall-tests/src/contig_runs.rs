@@ -35,7 +35,7 @@ impl Drop for ContigScene {
 /// A's swappable object of 16 pages, recorded at `va` over a contiguous run
 /// of 16 leaves; the frames the run names.
 fn object_over_a_run(a: u32, pt: usize, va: usize) -> (u32, Vec<usize>) {
-    let cap = handle(sys_shm_create_typed(16, SWAPPABLE));
+    let cap = handle(sys_shm_create_typed(16, SWAPPABLE, 0));
     let r = resource_of::<Shm>(a, cap);
     let base = azos_mm::pmm::alloc_contiguous_aligned(16, 16 * PAGE_SIZE).expect("a run of frames").as_usize();
     let frames: Vec<usize> = (0..16).map(|k| base + k * PAGE_SIZE).collect();
@@ -149,4 +149,75 @@ fn split_drops_touched_member_hint() {
             }
         }
     }
+}
+
+/// The CPU that breaks a run holds the park from before its shootdown until every word is back, and the shootdown waits for the copies.
+#[test]
+fn lockdep_hears_a_run_parked() {
+    let _g = serial();
+    let a = fresh_tid();
+    let _s = Scene::new(&[a]);
+    let _c = ContigScene::new(true);
+    let pt = ring3(a, SLOT_A);
+    let va = 0x4000_0000;
+    let base = azos_mm::pmm::alloc_contiguous_aligned(16, 16 * PAGE_SIZE).expect("a run of frames").as_usize();
+    let frames: Vec<usize> = (0..16).map(|k| base + k * PAGE_SIZE).collect();
+    azos_mm::vmm::map_contig_range(pt, va, &frames, PagePerms::USER_RW).expect("the run");
+    let mut heard = azos_sync::lockdep::heard(|| {
+        assert_eq!(azos_mm::vmm::set_user_range_write(pt, va + 3 * PAGE_SIZE, va + 4 * PAGE_SIZE, false), 1);
+    });
+    heard.retain(|h| h.0 != "raw");
+    let at = heard.iter().position(|h| *h == ("park", "hold")).expect("the park is held");
+    let want = [("park", "hold"), ("shoot", "enter"), ("section", "wait"), ("shoot", "leave"), ("park", "leave")];
+    assert_eq!(heard.get(at..at + want.len()), Some(&want[..]), "{heard:?}");
+}
+
+static PARKED: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
+
+/// Another CPU's split of the run: every member parked now, and a plain leaf 100 ms later.
+fn park_the_run(_: u64) {
+    *azos_arch::CONTIG_PROBE_HOOK.lock().unwrap() = None;
+    let old: Vec<u64> = (0..16).map(|k| member_slot(k).swap(azos_arch_api::PTE_BBM_PARK, Ordering::SeqCst)).collect();
+    *PARKED.lock().unwrap() = Some(std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        for (k, w) in old.into_iter().enumerate() {
+            member_slot(k).store(w & !azos_arch::CONTIG_HINT, Ordering::SeqCst);
+        }
+    }));
+}
+
+/// The member at page 3 of a run loses write while another CPU parks the run, `before` this one reads the word or right after.
+fn write_goes_from_a_parked_run(before: bool) {
+    let _g = serial();
+    let a = fresh_tid();
+    let _s = Scene::new(&[a]);
+    let _c = ContigScene::new(true);
+    let pt = ring3(a, SLOT_A);
+    let va = 0x4000_0000;
+    let base = azos_mm::pmm::alloc_contiguous_aligned(16, 16 * PAGE_SIZE).expect("a run of frames").as_usize();
+    let frames: Vec<usize> = (0..16).map(|k| base + k * PAGE_SIZE).collect();
+    azos_mm::vmm::map_contig_range(pt, va, &frames, PagePerms::USER_RW).expect("the run");
+    RUN_SLOT0.store(l0_slot(pt, va), Ordering::SeqCst);
+    if before {
+        park_the_run(0);
+    } else {
+        *azos_arch::CONTIG_PROBE_HOOK.lock().unwrap() = Some(park_the_run);
+    }
+    let changed = azos_mm::vmm::set_user_range_write(pt, va + 3 * PAGE_SIZE, va + 4 * PAGE_SIZE, false);
+    PARKED.lock().unwrap().take().expect("the run was parked").join().unwrap();
+    assert_eq!(changed, 1, "the change was lost");
+    let writable = |k: usize| azos_arch::mmu::Pte(member_slot(k).load(Ordering::SeqCst)).flags().contains(azos_arch::mmu::PteFlags::WRITE);
+    assert_eq!([writable(2), writable(3), writable(4)], [true, false, true]);
+}
+
+/// Canary `contig-run-raw-read-canary`.
+#[test]
+fn change_waits_for_parked_member() {
+    write_goes_from_a_parked_run(true);
+}
+
+/// Canary `contig-run-parked-return-canary`: the split finds nothing to park and returns with its word parked.
+#[test]
+fn change_waits_when_run_parked() {
+    write_goes_from_a_parked_run(false);
 }

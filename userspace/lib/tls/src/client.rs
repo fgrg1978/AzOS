@@ -40,6 +40,7 @@ pub fn connect<S: Read + Write>(
     host: &str,
     mut stream: S,
 ) -> io::Result<StreamOwned<ClientConnection, S>> {
+    crate::seed::require()?;
     let name = ServerName::try_from(host.to_owned()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let mut conn = ClientConnection::new(config, name).map_err(io::Error::other)?;
     while conn.is_handshaking() {

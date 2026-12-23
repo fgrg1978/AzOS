@@ -13,6 +13,45 @@ if lint "pt writes lint"; then
     fi
 fi
 
+# gate-slot: api_surface_lint 150
+# Nothing inside a user-copy section waits for another CPU (tools/lint/uaccess_wait_lint.py).
+if lint "uaccess wait lint"; then
+    printf "  %-26s" "uaccess wait lint..."
+    if out="$(python3 tools/lint/uaccess_wait_lint.py --self-test 2>&1)" \
+       && out="$(python3 tools/lint/uaccess_wait_lint.py 2>&1)"; then
+        echo ok
+    else
+        echo FAIL; fail=1
+        printf '%s\n' "$out" | red_head
+    fi
+fi
+
+# gate-slot: api_surface_lint 155
+# Every invalidation that waits for other CPUs goes through the wrapper lockdep hears (tools/lint/shootdown_lint.py).
+if lint "shootdown lint"; then
+    printf "  %-26s" "shootdown lint..."
+    if out="$(python3 tools/lint/shootdown_lint.py --self-test 2>&1)" \
+       && out="$(python3 tools/lint/shootdown_lint.py 2>&1)"; then
+        echo ok
+    else
+        echo FAIL; fail=1
+        printf '%s\n' "$out" | red_head
+    fi
+fi
+
+# gate-slot: api_surface_lint 156
+# A leaf table of a running space is read in a section, or in a function with its reason (tools/lint/leaf_reads_lint.py).
+if lint "leaf reads lint"; then
+    printf "  %-26s" "leaf reads lint..."
+    if out="$(python3 tools/lint/leaf_reads_lint.py --self-test 2>&1)" \
+       && out="$(python3 tools/lint/leaf_reads_lint.py 2>&1)"; then
+        echo ok
+    else
+        echo FAIL; fail=1
+        printf '%s\n' "$out" | red_head
+    fi
+fi
+
 # gate-slot: unsafe_budget 10
 # The unsafe budget (tools/lint/unsafe_budget.py): a crate may not carry more
 # `unsafe` than tools/lint/areas/*/unsafe_budget.tsv says, lose its #![forbid(unsafe_code)],
@@ -39,4 +78,30 @@ if lint "unsafe location"; then
         printf '%s\n' "$out" | sed -n 1,10p | sed 's/^/      /'
     fi
 fi
+# gate-slot: unsafe_budget 30
+# The unsafe rule (tools/lint/unsafe_rule.py): per area, no new unsafe block without SAFETY and
+# no new bare unsafe fn outside a checked crate; a member with no unsafe fn takes the workspace lints.
+if lint "unsafe rule"; then
+    printf "  %-26s" "unsafe rule..."
+    if out="$(python3 tools/lint/unsafe_rule.py --self-test 2>&1)" \
+       && out="$(python3 tools/lint/unsafe_rule.py 2>&1)"; then
+        echo ok
+    else
+        echo FAIL; fail=1
+        printf '%s\n' "$out" | red_head
+    fi
+fi
 
+
+# gate-slot: api_surface_lint 150
+# A pub fn of the memory-object table that hands out a kernel address refuses file pages or marks them (tools/lint/memobj_addr_lint.py).
+if lint "memobj addr lint"; then
+    printf "  %-26s" "memobj addr lint..."
+    if out="$(python3 tools/lint/memobj_addr_lint.py --self-test 2>&1)" \
+       && out="$(python3 tools/lint/memobj_addr_lint.py 2>&1)"; then
+        echo ok
+    else
+        echo FAIL; fail=1
+        printf '%s\n' "$out" | red_head
+    fi
+fi

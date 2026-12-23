@@ -62,11 +62,15 @@ pub const fn client_tid(badge: u32) -> u32 {
 #[derive(Default)]
 pub struct World {
     pub now: u64,
-    mems: HashMap<u32, Mem>,
+    mems: HashMap<azos_abi::cap::HandleWord, Mem>,
     /// Capabilities whose object is read-only.
-    pub read_only: Vec<u32>,
+    pub read_only: Vec<azos_abi::cap::HandleWord>,
+    /// A second handle to the object of another.
+    pub same_as: HashMap<azos_abi::cap::HandleWord, azos_abi::cap::HandleWord>,
+    /// Objects mapped now, by address: the kernel maps one once.
+    pub mapped: Vec<usize>,
     /// Capabilities the server let go of, in order.
-    pub released: Vec<u32>,
+    pub released: Vec<azos_abi::cap::HandleWord>,
     pub woken: usize,
     pub logs: Vec<String>,
     // The device.
@@ -108,7 +112,7 @@ pub struct DevState {
 }
 
 impl World {
-    pub fn add(&mut self, cap: u32, bytes: usize) -> usize {
+    pub fn add(&mut self, cap: azos_abi::cap::HandleWord, bytes: usize) -> usize {
         let m = Mem::new(bytes);
         let va = m.va();
         self.mems.insert(cap, m);
@@ -158,12 +162,23 @@ impl Env for Fake {
     fn now_ns(&mut self) -> u64 {
         self.0.borrow().now
     }
-    fn map(&mut self, cap: u32) -> Option<Mapped> {
-        let w = self.0.borrow();
-        let m = w.mems.get(&cap)?;
-        Some(Mapped { va: m.va(), bytes: m.bytes(), rw: !w.read_only.contains(&cap) })
+    fn map(&mut self, cap: azos_abi::cap::HandleWord) -> Option<Mapped> {
+        let mut w = self.0.borrow_mut();
+        let object = w.same_as.get(&cap).copied().unwrap_or(cap);
+        let m = w.mems.get(&object)?;
+        let m = Mapped { va: m.va(), bytes: m.bytes(), rw: !w.read_only.contains(&cap) };
+        if w.mapped.contains(&m.va) {
+            return None;
+        }
+        w.mapped.push(m.va);
+        Some(m)
     }
-    fn release(&mut self, cap: u32) {
+    fn unmap(&mut self, m: &Mapped) {
+        let mut w = self.0.borrow_mut();
+        let i = w.mapped.iter().position(|&va| va == m.va).expect("unmapped once, after it was mapped");
+        w.mapped.remove(i);
+    }
+    fn release(&mut self, cap: azos_abi::cap::HandleWord) {
         self.0.borrow_mut().released.push(cap);
     }
     fn wake(&mut self, _addr: usize) {
@@ -209,16 +224,19 @@ impl Env for Fake {
         let _ = &d.mem;
         w.dev_closes += 1;
     }
-    fn lease_open(&mut self, params: Params, _ready: u32, _done: u32, _arena: u32, on_behalf: u64) -> Result<Opened, u32> {
+    fn lease_open(&mut self, params: Params, _ready: azos_abi::cap::HandleWord, _done: azos_abi::cap::HandleWord, _arena: azos_abi::cap::HandleWord, on_behalf: u64) -> Result<Opened, u32> {
         let mut w = self.0.borrow_mut();
         w.lease_open_calls += 1;
         // The kernel's gate, with its own rules (`azos_devif::sound`): whose
         // effect, then why not, then the record; a refusal is `REFUSED`.
         let subject = snd::capture_subject(SERVER_TID, on_behalf, |call| w.served.get(&call).copied());
         let reason = match subject {
-            Some(t) => snd::capture_reason(!w.withheld.contains(&t), true, w.lease_active),
+            Some(t) => snd::capture_reason(!w.withheld.contains(&t), true),
             None => snd::MIC_NO_REQUEST,
         };
+        if reason == snd::MIC_ADMITTED && w.lease_active {
+            return Err(outcome::BUSY);
+        }
         let admitted = reason == snd::MIC_ADMITTED;
         w.gate.push((subject.unwrap_or(SERVER_TID), admitted, reason));
         if !admitted {
@@ -280,13 +298,13 @@ pub fn params() -> Params {
 
 /// The handle `h` as a client lends it to the server (`beep`'s rights); 0 is
 /// an object the client did not lend.
-pub fn lend<T>(h: u32) -> Lent<T> {
+pub fn lend<T>(h: azos_abi::cap::HandleWord) -> Lent<T> {
     if h == 0 { Lent::none() } else { Lent::dup(h, azos_devif::sound::QUEUE_RIGHTS) }
 }
 
 /// A client's side of one stream: the objects it made and lent.
 pub struct Client {
-    pub caps: [u32; 3],
+    pub caps: [azos_abi::cap::HandleWord; 3],
     pub ready: SpscSlots<{ SLOT_WORDS }>,
     pub done: SpscSlots<{ SLOT_WORDS }>,
     pub arena: usize,
@@ -295,7 +313,7 @@ pub struct Client {
 }
 
 impl Client {
-    pub fn new(w: &Rc<RefCell<World>>, badge: u32, caps: [u32; 3], p: &Params) -> Client {
+    pub fn new(w: &Rc<RefCell<World>>, badge: u32, caps: [azos_abi::cap::HandleWord; 3], p: &Params) -> Client {
         let geo = p.check().unwrap();
         let mut wm = w.borrow_mut();
         let (rv, dv) = (wm.add(caps[0], 4096), wm.add(caps[1], 4096));

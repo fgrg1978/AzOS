@@ -317,6 +317,21 @@ fn a_child_follows_its_parent_label_and_purpose() {
     assert_ne!(c, parent);
 }
 
+/// **Canary.** Return from `bind_account` without touching the key: the first `assert_ne` is red.
+#[test]
+fn bound_key_needs_both_halves() {
+    let bound = |key: [u8; 32], secret: [u8; 32]| {
+        let mut k = key;
+        bind_account(&mut k, &secret);
+        k
+    };
+    let base = bound([1; 32], [2; 32]);
+    assert_ne!(base, [1; 32]);
+    assert_eq!(base, bound([1; 32], [2; 32]));
+    assert_ne!(base, bound([1; 32], [3; 32]), "another account secret");
+    assert_ne!(base, bound([4; 32], [2; 32]), "another derived key");
+}
+
 /// **Canary.** Leave `owner_root` out of the record key's info: the "another user" line finds the same verifier.
 #[test]
 fn a_console_verifier_follows_board_user_name_and_credential() {

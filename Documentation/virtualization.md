@@ -121,6 +121,7 @@ Source: `crates/core/hv/src/run.rs`, `crates/core/hv/src/vplic.rs`.
 | `Wait` (`wfi`, `wfe`, `hlt`) | The thread sleeps until a virtual interrupt is raised or a stop is asked. |
 | `HostInterrupt` | The thread gives the hart up and enters again. |
 | `Hypercall` (the firmware interface a guest boots through: the SBI on riscv64, PSCI and SMCCC on aarch64) | Served by the ISA through `Hypervisor::hypercall`: answered (the fences it asked of other vCPUs done before the guest runs on), or the vCPU ends, or the guest ends the machine (SBI `system_reset`, PSCI `SYSTEM_OFF` / `SYSTEM_RESET`: `fault::SHUTDOWN`). |
+| An exception the guest's own code raised (an illegal instruction, a misaligned access, an SVE or SME instruction, a hypervisor register) | The guest's: delegated by the hardware where it can be (riscv64 `hedeleg`), else entered into the guest's kernel by the ISA layer as an illegal (riscv64) or undefined (aarch64) instruction. A guest program never ends its machine this way. |
 | Anything else (CPUID, trapped system registers, port I/O, undecoded stage-2 faults, shutdown, a hypercall the ISA does not serve) | The vCPU faults: the thread ends and `fault_code` says why. |
 
 `Vcpu::stop` sets a flag the loop reads before every entry and while it waits for a device
@@ -221,11 +222,13 @@ Source: `userspace/services/vmmd/src/main.rs`, `userspace/services/vmmd/src/mode
 `VMMD.ELF` does the following, in order:
 
 1. Finds `vm.0` and its `vcpu.0.k` endpoints and reads `Vm::config`. A VM left created by a
-   monitor that ended is stopped and given back first. It then serves `VmCtl` (below) on a
-   service thread; everything after this step runs when a guest is asked for (`vm start`, or the
-   start-up request of step 5), from `ctl::Control::create`.
-2. Calls `Vm::create`, then makes the guest's RAM one memory object at a time (a memory object
-   holds at most `MAX_MEMOBJ_PAGES` pages), maps each into its own task and attaches it with
+   monitor that ended is stopped and given back first. It then starts the machine's thread and
+   serves `VmCtl` (below) on the thread the program started as, the only one the kernel delivers
+   the calls of its endpoint to; everything after this step runs on the machine's thread, when a
+   guest is asked for (`vm start`, or the start-up request of step 5), from
+   `ctl::Control::create`.
+2. Calls `Vm::create`, then makes the guest's RAM (one memory object where the kernel makes one that
+   large, `MM_MEMOBJ_MAX_PAGES`; else objects of half the size, and so on), maps each into its own task and attaches it with
    `Vm::ram`. The RAM, the trap page and the NIC ring are charged to the monitor's Domain, so the
    `mem_pages` of its row must cover the guest's `mem_mib`; the boot refuses a guest the row
    cannot hold (`vmmd_pages` in `crates/core/topology/src/builder.rs`). A task holds at most
@@ -266,9 +269,9 @@ the row's memory, which the guest never sees.
 
 `VMMD.ELF` serves the `VmCtl` interface (`crates/core/devif/src/vmctl.rs`) on `endpoint.vmctl`.
 The name server lends the call right on it to the rows that import `vmctl` (`TOOLBOX.ELF`, not
-under `CONSOLE_LOCKDOWN`): **the caller's authority is its warrant for that endpoint**. A service
-thread accepts each call and hands it to the monitor's loop, which owns the machine; the state
-machine is `ctl.rs`.
+under `CONSOLE_LOCKDOWN`): **the caller's authority is its warrant for that endpoint**. The
+program's first thread accepts each call and hands it to the monitor's loop, which owns the
+machine; the state machine is `ctl.rs`.
 
 | Command | Call | Effect |
 |---|---|---|
@@ -361,6 +364,11 @@ written to the decision ring. The rules, in order:
 | `UnknownDevice` | A row lists a backend nobody serves. |
 | `NotEnoughHarts` | A static partition needs a hart per vCPU and there are fewer. |
 
+What the host has free is counted before the table is read: the memory of every ring-3 row, each
+counted twice because it may fork, except the monitor's, whose budget holds the guests' RAM
+(`admit::guest_capacity_mib`). When those rows alone do not fit, no guest is admitted and the boot
+line carries the memory admission's refusal.
+
 No rows at all is always an empty plan. In the plan, hosted guests may run on
 every non-real-time online hart; a static guest takes the next free harts, lowest first, and
 each of its vCPUs is pinned to one.
@@ -370,3 +378,21 @@ An accepted row becomes a VM with the endpoint `vm.<n>`. A VM owns no memory unt
 `VMMD.ELF`, with `mem_pages` of at least `vmmd_pages(guests)`; the built-in topology declares no
 guest and carries only the monitor's own frames (`VMMD_MEM_PAGES`), unless `HV_EXAMPLE_GUEST`
 adds its row.
+
+## The two Linux guests
+
+Reserved names for two kinds of guest that run Linux code. Both are ordinary `[guest.NAME]` rows. The names add no type, call or constant to the hypervisor core, the monitor or the native ABI; Linux-named items of the native crates sit under the Linux features, which `tools/lint/native_lx_free_lint.py` checks.
+
+| Name | What it is | Rules |
+|---|---|---|
+| `lxvm-drv` | The driver VM: a Linux kernel that drives one assigned device and serves it to the native side through a virtio backend. | One physical device, named in the row's `passthrough` and behind an IOMMU unit. Its own Domain and label. |
+| `lxvm-user` | The guest distribution: a Linux userland that runs as a guest of the monitor, with its display, audio and input over virtio to the native compositor and services. | No physical device. Its own Domain and label. |
+
+State today:
+
+- The names are reserved: no row, preset or image uses them.
+- `passthrough` is parsed and checked by the topology only. The hypervisor core and the monitor do not read it, so no device is handed to a guest and `lxvm-drv` cannot start.
+- The monitor charges every guest's RAM, trap page and NIC ring to its own Domain, so guests do not yet have a Domain or label each.
+- Guest network leaves only through the NIC ring (`Vm::net`), which the envelope gates (`Rule::GuestEgress`, held by `hv-tests` in `monitor.rs`). The ring's far end is a `Link` in the monitor, and nothing in the tree bridges a `Link` to a network, so no guest frame leaves the machine. Reaching a network needs a native network capability held by the monitor for that guest; a frame past it is recorded. The capability, its per-guest record and the bridge are reserved.
+- A package `place = "lxvm"` maps to `lxvm-drv` and is reserved with the package driver manifest ([packages.md](packages.md#placement-names)). `lxvm-user` is a guest image and has no package placement.
+

@@ -14,12 +14,16 @@
 // `child-cap-ancestry-canary` (`a_grandparent_without_a_handle_is_refused_one`),
 // `spawn-mint-unclaimed-canary` (`a_read_watcher_is_refused_a_read_write_handle`)
 // and, with `personality-foreign`, `child-cap-linux-only-canary`
-// (`a_foreign_runtime_thread_is_given_its_childs_handle`).
+// (`a_foreign_runtime_thread_is_given_its_childs_handle`). `DOMAIN_TRIM`:
+// `trim-needs-read-canary` (`trim_needs_write`), `trim-no-clamp-canary`
+// (`trim_posts_and_clamps`), `trim-no-listener-ok-canary` (`trim_without_listener`),
+// `trim-unused-word-canary` (`trim_refuses_bad_words`).
+// Mutants: `spawn-lends-by-default`, `spawn-lends-any-row` (`child_lending_is_checked`).
 
-use super::harness::serial;
+use super::harness::{op_masked, serial, table_handle, UserHandle};
 use crate::dispatch::SyscallOut;
 use crate::invoke::sys_invoke;
-use azos_abi::cap::{ty, CapHandle, CapPerms};
+use azos_abi::cap::{ty, CapHandle, CapPerms, HandleWord};
 use azos_abi::error::Status;
 use azos_abi::invoke::*;
 use azos_abi::ushell::SPAWN_REQ_DOMAIN_CAP_OFFSET;
@@ -66,9 +70,9 @@ fn errno(e: Status) -> i64 {
 }
 
 /// `DOMAIN_INFO` on `h`: the return and the four reply words.
-fn info(h: CapHandle) -> (i64, [u64; 4]) {
+fn info(me: u32, h: CapHandle) -> (i64, [u64; 4]) {
     let mut out = SyscallOut::new();
-    let rc = sys_invoke(u64::from(h.as_raw()), INVOKE_REGS | u64::from(DOMAIN_INFO), 0, 0, 0, 0, &mut out);
+    let rc = sys_invoke(h.user_word(me), INVOKE_REGS | u64::from(DOMAIN_INFO), 0, 0, 0, 0, &mut out);
     (rc, [out.regs[0], out.regs[1], out.regs[2], out.regs[3]])
 }
 
@@ -83,22 +87,52 @@ fn a_spawn_mints_a_handle_to_the_childs_domain_that_describes_it() {
     let child = child_in(cd);
     domain::set_security_boundary(cd, true);
     domain::set_partition(cd, 7);
-    let h = crate::domain_cap::mint(me, child).expect("every build mints a handle");
+    let h = crate::domain_cap::mint(me, child, CapPerms::RW).expect("every build mints a handle");
     assert_eq!(CapType_of(h), ty::DOMAIN, "class 2 of the Domain kind");
-    // The slot is the caller's, with the rights a parent gets and no more.
+    // The slot is the caller's, with the rights over an object it created.
     let perms = azos_caps::cap_store::read_table(me, |t| t.peek_raw(h)).flatten().map(|(_, p, _)| p);
-    assert_eq!(perms, Some(CapPerms::RW));
+    assert_eq!(perms, Some(CapPerms::RW), "the parent acts on it and cannot lend it");
     if !azos_limits::DOMAIN_CAP {
-        assert_eq!(info(h).0, errno(Status::Unsupported), "no describe without the option");
+        assert_eq!(info(me, h).0, errno(Status::Unsupported), "no describe without the option");
         done(&[me], &[pd, cd]);
         return;
     }
-    let (rc, w) = info(h);
+    let (rc, w) = info(me, h);
     assert_eq!(rc, 0);
     assert_eq!(w[0] & 0xFFFF_FFFF, 1, "one member");
     assert_eq!(w[0] >> 32, 0, "a root");
     assert_eq!(w[2] & DOMAIN_INFO_F_SECURITY_BOUNDARY, DOMAIN_INFO_F_SECURITY_BOUNDARY, "the row's boundary bit");
     assert_eq!(w[2] >> 32, 7, "the partition");
+    done(&[me], &[pd, cd]);
+}
+
+/// **`DOMAIN_INFO` on `DOMAIN_SELF` answers the caller's own numbers**, in every build: not its parent's, and nothing of
+/// what is above it. A handle word that is not the self handle is no way to them.
+/// Mutants `own-info-of-parent`, `own-info-tells-above`.
+#[test]
+fn own_info_is_the_callers() {
+    let _g = serial();
+    let pd = domain::create().unwrap();
+    let cd = domain::create_child(pd).unwrap();
+    let me = task_in(SLOT_PARENT, cd);
+    domain::set_limit(pd, 900);
+    domain::set_limit(cd, 100);
+    domain::set_security_boundary(cd, true);
+    domain::set_partition(cd, 7);
+    assert!(domain::set_owner_root(cd, 0x77));
+    let own = || {
+        let mut out = SyscallOut::new();
+        let rc = sys_invoke(DOMAIN_SELF.to_wire(), INVOKE_REGS | u64::from(DOMAIN_INFO), 0, 0, 0, 0, &mut out);
+        (rc, out.regs[..4].to_vec())
+    };
+    let (used, limit) = domain::used_limit(cd);
+    assert_eq!(limit, 100);
+    assert_eq!(own(), (0, vec![1, u64::from(used) | 100 << 32, 0, 0]));
+    assert!(domain::charge(cd, 3).is_some());
+    assert_eq!(own().1[1] as u32, used + 3, "a charge is seen at once");
+    domain::discharge(cd, 3);
+    let mut out = SyscallOut::new();
+    assert_eq!(sys_invoke(DOMAIN_SELF.to_wire(), INVOKE_REGS | u64::from(DOMAIN_INFO), 1, 0, 0, 0, &mut out), errno(Status::Invalid), "it names no word");
     done(&[me], &[pd, cd]);
 }
 
@@ -119,23 +153,23 @@ fn a_handle_does_not_outlive_its_domain_or_name_the_next() {
     let (pd, cd) = (domain::create().unwrap(), domain::create().unwrap());
     let me = task_in(SLOT_PARENT, pd);
     let child = child_in(cd);
-    let h = crate::domain_cap::mint(me, child).unwrap();
-    assert_eq!(info(h).0, 0);
+    let h = crate::domain_cap::mint(me, child, CapPerms::RW).unwrap();
+    assert_eq!(info(me, h).0, 0);
     // The Domain ends.
     assert!(domain::leave(cd));
-    assert_eq!(info(h).0, errno(Status::CapStale), "its Domain has ended");
+    assert_eq!(info(me, h).0, errno(Status::CapStale), "its Domain has ended");
     // Another Domain takes the slot: the old handle still names the old one.
     let next = domain::create().unwrap();
     assert_eq!(domain::index(next), domain::index(cd), "the slot is reused");
     assert_ne!(next, cd, "under another generation");
-    assert_eq!(info(h).0, errno(Status::CapStale), "and the handle does not name it");
+    assert_eq!(info(me, h).0, errno(Status::CapStale), "and the handle does not name it");
     // A sibling that was never given the handle.
     let other = task_in(SLOT_OTHER, next);
-    assert_eq!(info(h).0, errno(Status::CapStale), "a task without the slot has nothing at the word");
+    assert_eq!(info(me, h).0, errno(Status::CapStale), "a task without the slot has nothing at the word");
     azos_sched::set_current_task_tid(me);
     // Closing a handle to a Domain that ended works like any close.
-    assert_eq!(crate::handlers::sys_close_typed(u64::from(h.as_raw())), 0);
-    assert_eq!(crate::handlers::sys_close_typed(u64::from(h.as_raw())), errno(Status::CapStale), "and once");
+    assert_eq!(crate::handlers::sys_close_typed(h.user_word(me)), 0);
+    assert_eq!(crate::handlers::sys_close_typed(h.user_word(me)), errno(Status::CapStale), "and once");
     done(&[me, other], &[pd, next]);
 }
 
@@ -149,10 +183,10 @@ fn wrap_sweep_revokes_the_handle() {
     let _g = serial();
     let (pd, cd) = (domain::create().unwrap(), domain::create().unwrap());
     let me = task_in(SLOT_PARENT, pd);
-    let h = crate::domain_cap::mint(me, child_in(cd)).unwrap();
-    assert_eq!(info(h).0, 0);
+    let h = crate::domain_cap::mint(me, child_in(cd), CapPerms::RW).unwrap();
+    assert_eq!(info(me, h).0, 0);
     assert_eq!(azos_caps::cap::objref::sweep_index(ty::DOMAIN, domain::index(cd) as u32), 1);
-    assert_eq!(info(h).0, errno(Status::CapStale), "revoked while its Domain lives");
+    assert_eq!(info(me, h).0, errno(Status::CapStale), "revoked while its Domain lives");
     done(&[me], &[pd, cd]);
 }
 
@@ -167,15 +201,15 @@ fn describing_a_domain_needs_read_and_closing_the_handle_leaves_it_running() {
     let (pd, cd) = (domain::create().unwrap(), domain::create().unwrap());
     let me = task_in(SLOT_PARENT, pd);
     let write_only: Cap<DomainTarget> = azos_caps::cap_store::grant(me, CapPerms::WRITE, cd).unwrap();
-    assert_eq!(info(write_only.raw()).0, errno(Status::CapPerms));
-    let both = crate::domain_cap::mint(me, child_in(cd)).unwrap();
-    assert_eq!(crate::handlers::sys_close_typed(u64::from(both.as_raw())), 0);
+    assert_eq!(info(me, write_only.raw()).0, errno(Status::CapPerms));
+    let both = crate::domain_cap::mint(me, child_in(cd), CapPerms::RW).unwrap();
+    assert_eq!(crate::handlers::sys_close_typed(both.user_word(me)), 0);
     assert_eq!(domain::live(cd), 1, "closing is not stopping");
     // An op the Domain kind's class 2 does not have.
     let mut out = SyscallOut::new();
     let other = op(azos_abi::cap::CapKind::Domain, CLASS_READ, 60);
     assert_eq!(
-        sys_invoke(u64::from(write_only.raw().as_raw()), INVOKE_REGS | u64::from(other), 0, 0, 0, 0, &mut out),
+        sys_invoke(write_only.raw().user_word(me), INVOKE_REGS | u64::from(other), 0, 0, 0, 0, &mut out),
         errno(Status::Unsupported)
     );
     done(&[me], &[pd, cd]);
@@ -185,9 +219,9 @@ fn describing_a_domain_needs_read_and_closing_the_handle_leaves_it_running() {
 /// a caller can write:** the offset is the one `SpawnReq` asserts.
 #[test]
 fn the_out_word_is_at_the_offset_the_block_names() {
-    let req = azos_abi::ushell::SpawnReq { domain_cap: 0xABCD, ..Default::default() };
-    let bytes: [u8; core::mem::size_of::<azos_abi::ushell::SpawnReq>()] = unsafe { core::mem::transmute(req) };
-    assert_eq!(&bytes[SPAWN_REQ_DOMAIN_CAP_OFFSET..SPAWN_REQ_DOMAIN_CAP_OFFSET + 4], &0xABCDu32.to_ne_bytes());
+    let req = azos_abi::ushell::SpawnReq { domain_cap: 0x1122_3344_5566_7788, ..Default::default() };
+    let bytes = req.to_bytes();
+    assert_eq!(&bytes[SPAWN_REQ_DOMAIN_CAP_OFFSET..SPAWN_REQ_DOMAIN_CAP_OFFSET + 8], &req.domain_cap.to_le_bytes());
 }
 
 /// **`SYS_STOP` takes a Domain handle with `WRITE` and nothing else:** a
@@ -201,11 +235,11 @@ fn an_alert_needs_write_on_the_domain_handle() {
     let (pd, cd) = (domain::create().unwrap(), domain::create().unwrap());
     let me = task_in(SLOT_PARENT, pd);
     let child = child_in(cd);
-    let both = crate::domain_cap::mint(me, child).unwrap();
-    assert_eq!(crate::domain_cap::resolve_alert(me, u64::from(both.as_raw())), Ok(cd), "the child's Domain");
+    let both = crate::domain_cap::mint(me, child, CapPerms::RW).unwrap();
+    assert_eq!(crate::domain_cap::resolve_alert(me, both.user_word(me)), Ok(cd), "the child's Domain");
     let read_only: Cap<DomainTarget> = azos_caps::cap_store::grant(me, CapPerms::READ, cd).unwrap();
     assert_eq!(
-        crate::domain_cap::resolve_alert(me, u64::from(read_only.raw().as_raw())),
+        crate::domain_cap::resolve_alert(me, read_only.raw().user_word(me)),
         Err(errno(Status::CapPerms)),
         "READ does not stop a Domain"
     );
@@ -213,21 +247,21 @@ fn an_alert_needs_write_on_the_domain_handle() {
     assert_eq!(crate::domain_cap::resolve_alert(me, 1 << 33), Err(errno(Status::CapStale)), "not even 32 bits");
     let own: Cap<DomainTarget> = azos_caps::cap_store::grant(me, CapPerms::RW, pd).unwrap();
     assert_eq!(
-        crate::domain_cap::resolve_alert(me, u64::from(own.raw().as_raw())),
+        crate::domain_cap::resolve_alert(me, own.raw().user_word(me)),
         Err(errno(Status::Invalid)),
         "a task does not stop its own Domain"
     );
     assert!(domain::leave(cd));
-    assert_eq!(crate::domain_cap::resolve_alert(me, u64::from(both.as_raw())), Err(errno(Status::CapStale)), "it ended");
+    assert_eq!(crate::domain_cap::resolve_alert(me, both.user_word(me)), Err(errno(Status::CapStale)), "it ended");
     done(&[me], &[pd]);
 }
 
 /// `DOMAIN_CHILD_CAP` asked by the running task for `tid`.
-#[cfg(feature = "personality-linux")]
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 fn ask_child_cap(tid: u32) -> i64 {
     let mut out = SyscallOut::new();
     sys_invoke(
-        u64::from(azos_abi::invoke::DOMAIN_SELF.as_raw()),
+        azos_abi::invoke::DOMAIN_SELF.to_wire(),
         INVOKE_REGS | u64::from(DOMAIN_CHILD_CAP),
         u64::from(tid),
         0,
@@ -256,10 +290,10 @@ fn a_linux_parent_is_given_its_childs_handle_once() {
     assert_eq!(ask_child_cap(0x7fff_0000), errno(Status::NoTask), "no such task");
     let h = ask_child_cap(child);
     assert!(h > 0, "a handle: {h}");
-    let h = CapHandle::from_raw(h as u32);
+    let h = table_handle(me, h as u64);
     assert_eq!(CapType_of(h), ty::DOMAIN);
-    assert_eq!(crate::domain_cap::resolve_alert(me, u64::from(h.as_raw())), Ok(cd));
-    assert_eq!(info(h).0, if azos_limits::DOMAIN_CAP { 0 } else { errno(Status::Unsupported) });
+    assert_eq!(crate::domain_cap::resolve_alert(me, h.user_word(me)), Ok(cd));
+    assert_eq!(info(me, h).0, if azos_limits::DOMAIN_CAP { 0 } else { errno(Status::Unsupported) });
     assert_eq!(ask_child_cap(child), errno(Status::Denied), "a second handle while the first is held");
     assert_eq!(crate::domain_cap::close(h), 0);
     assert_eq!(ask_child_cap(child), errno(Status::Denied), "nor after it is closed");
@@ -315,12 +349,12 @@ fn a_read_watcher_is_refused_a_read_write_handle() {
     azos_sched::shim_set_linux(true);
     let child = child_in(cd);
     azos_sched::scheduler::shim_set_parent(child, me);
-    let spawned = crate::domain_cap::mint(me, child).unwrap();
+    let spawned = crate::domain_cap::mint(me, child, CapPerms::RW).unwrap();
     let watcher: Cap<DomainTarget> = azos_caps::cap_store::grant(me, CapPerms::READ, cd).unwrap();
     assert_eq!(crate::domain_cap::close(spawned), 0);
     assert_eq!(ask_child_cap(child), errno(Status::Denied));
     assert_eq!(
-        crate::domain_cap::resolve_alert(me, u64::from(watcher.raw().as_raw())),
+        crate::domain_cap::resolve_alert(me, watcher.raw().user_word(me)),
         Err(errno(Status::CapPerms)),
         "the watcher still cannot stop it"
     );
@@ -328,9 +362,11 @@ fn a_read_watcher_is_refused_a_read_write_handle() {
 }
 
 /// **A native thread that registered a foreign entry (the ring-3 runtime
-/// hosting a program) is given its child's handle, as a Linux task is.**
-/// Canary `child-cap-linux-only-canary` asks the Linux tag alone: red.
-#[cfg(all(feature = "personality-linux", feature = "personality-foreign"))]
+/// hosting a program) is given its child's handle, as a Linux task is**, also
+/// in a build without the Linux personality: it is the one way to stop or wait
+/// for the child it forked. Canary `child-cap-linux-only-canary` asks the Linux
+/// tag alone: red. Mutant `child-cap-needs-linux`.
+#[cfg(feature = "personality-foreign")]
 #[test]
 fn a_foreign_runtime_thread_is_given_its_childs_handle() {
     let _g = serial();
@@ -340,15 +376,17 @@ fn a_foreign_runtime_thread_is_given_its_childs_handle() {
     azos_sched::scheduler::shim_set_parent(child, me);
     assert_eq!(ask_child_cap(child), errno(Status::Invalid), "no entry registered");
     azos_sched::foreign::shim_set_entry(0x40_0000);
-    assert!(ask_child_cap(child) > 0, "with one");
+    let given = ask_child_cap(child);
+    azos_sched::foreign::shim_set_entry(0);
+    assert!(given > 0, "with one: {given}");
     done(&[me], &[pd, cd]);
 }
 
-/// **Without the Linux personality a Domain handle comes only from a spawn:**
+/// **With neither personality option a Domain handle comes only from a spawn:**
 /// `DOMAIN_CHILD_CAP` is not an op of the build (`Unsupported`), though the task
 /// asking is the child's parent and looks like a Linux task. Canary
 /// `domain-child-cap-canary` serves it anyway and the test goes red.
-#[cfg(not(feature = "personality-linux"))]
+#[cfg(not(any(feature = "personality-linux", feature = "personality-foreign")))]
 #[test]
 fn without_the_personality_a_domain_handle_comes_only_from_a_spawn() {
     let _g = serial();
@@ -359,7 +397,7 @@ fn without_the_personality_a_domain_handle_comes_only_from_a_spawn() {
     azos_sched::scheduler::shim_set_parent(child, me);
     let mut out = SyscallOut::new();
     let r = sys_invoke(
-        u64::from(azos_abi::invoke::DOMAIN_SELF.as_raw()),
+        azos_abi::invoke::DOMAIN_SELF.to_wire(),
         INVOKE_REGS | u64::from(DOMAIN_CHILD_CAP),
         u64::from(child),
         0,
@@ -384,9 +422,9 @@ fn a_parent_narrows_a_child_and_never_widens_it() {
     let child = child_in(cd);
     let narrow = |h: CapHandle, w: [u64; 3]| {
         let mut out = SyscallOut::new();
-        sys_invoke(u64::from(h.as_raw()), INVOKE_REGS | u64::from(DOMAIN_NARROW), w[0], w[1], w[2], 0, &mut out)
+        sys_invoke(h.user_word(me), INVOKE_REGS | u64::from(DOMAIN_NARROW), w[0], w[1], w[2], 0, &mut out)
     };
-    let h = crate::domain_cap::mint(me, child).unwrap();
+    let h = crate::domain_cap::mint(me, child, CapPerms::RW).unwrap();
     if !azos_limits::DOMAIN_CAP {
         assert_eq!(narrow(h, [DOMAIN_NARROW_NO_PORTS, 0, 0]), errno(Status::Unsupported));
         assert!(domain::refusal(cd, domain::Create::Port).is_none(), "and nothing is narrowed");
@@ -429,10 +467,10 @@ fn exit_note(parent: u32, child: u32, code: i32, domain: Key) -> azos_sched::Shi
 }
 
 /// `DOMAIN_WAIT` on the word `h`, not blocking: the answer and the reply word.
-fn wait_on(h: u32) -> (i64, u64) {
+fn wait_on(h: azos_abi::cap::HandleWord) -> (i64, u64) {
     let mut out = SyscallOut::new();
     out.regs[0] = 0xEEEE;
-    let rc = sys_invoke(u64::from(h), INVOKE_REGS | u64::from(DOMAIN_WAIT), 0, 0, 0, 0, &mut out);
+    let rc = sys_invoke(h as u64, INVOKE_REGS | u64::from(DOMAIN_WAIT), 0, 0, 0, 0, &mut out);
     (rc, out.regs[0])
 }
 
@@ -447,26 +485,288 @@ fn a_parent_waits_on_one_child_by_its_handle() {
     let (pd, ad, bd) = (domain::create().unwrap(), domain::create().unwrap(), domain::create().unwrap());
     let me = task_in(SLOT_PARENT, pd);
     let (a, b) = (child_in(ad), child_in(bd));
-    let (ha, hb) = (crate::domain_cap::mint(me, a).unwrap(), crate::domain_cap::mint(me, b).unwrap());
+    let (ha, hb) = (crate::domain_cap::mint(me, a, CapPerms::RW).unwrap(), crate::domain_cap::mint(me, b, CapPerms::RW).unwrap());
     assert!(domain::leave(bd), "B's Domain ends with B");
     azos_sched::shim_program_exit_notes(&[exit_note(me, a, 7, ad), exit_note(me, b, 3, bd)], &[]);
     azos_sched::shim_set_live_domains(&[]);
-    assert_eq!(wait_on(hb.as_raw()), (i64::from(b), 3), "B, with B's note");
-    assert_eq!(wait_on(hb.as_raw()).0, errno(Status::NotChild), "B is reaped");
+    assert_eq!(wait_on(hb.user_word(me) as usize), (i64::from(b), 3), "B, with B's note");
+    assert_eq!(wait_on(hb.user_word(me) as usize).0, errno(Status::NotChild), "B is reaped");
     let (left, _) = azos_sched::shim_take_exit_table().unwrap();
     assert_eq!(left, vec![exit_note(me, a, 7, ad)], "A's notice stays");
     azos_sched::shim_program_exit_notes(&[], &[]);
     azos_sched::shim_set_live_domains(&[(me, ad)]);
-    assert_eq!(wait_on(ha.as_raw()), (errno(Status::TimedOut), 0xEEEE), "A runs");
+    assert_eq!(wait_on(ha.user_word(me) as usize), (errno(Status::TimedOut), 0xEEEE), "A runs");
     // A stranger holding a handle to A's Domain is not A's parent.
     let xd = domain::create().unwrap();
     let stranger = task_in(SLOT_OTHER, xd);
     let theirs: Cap<DomainTarget> = azos_caps::cap_store::grant(stranger, CapPerms::READ, ad).unwrap();
     azos_sched::shim_program_exit_notes(&[exit_note(me, a, 7, ad)], &[]);
-    assert_eq!(wait_on(theirs.raw().as_raw()).0, errno(Status::NotChild), "a holder that is not the parent");
+    assert_eq!(wait_on(theirs.raw().user_word(stranger) as usize).0, errno(Status::NotChild), "a holder that is not the parent");
     let (left, _) = azos_sched::shim_take_exit_table().unwrap();
     assert_eq!(left.len(), 1, "the parent's notice stays");
     done(&[me, stranger], &[pd, ad, xd]);
+}
+
+/// **A ring reaps the child its owner's handle names, once:** nothing while it
+/// runs, then its note; `NotChild` when it is reaped or the owner is not its
+/// parent; and a handle with no `WAIT` class or gone from the table reaches no
+/// notice.
+#[test]
+fn ring_reaps_child_by_handle() {
+    let look = crate::ioring_ops::KERNEL_IORING_OPS.child_note;
+    let _g = serial();
+    let (pd, ad, xd) = (domain::create().unwrap(), domain::create().unwrap(), domain::create().unwrap());
+    let me = task_in(SLOT_PARENT, pd);
+    let a = child_in(ad);
+    let ha = crate::domain_cap::mint(me, a, CapPerms::RW).unwrap().user_word(me);
+    let refused = |e| Some(Err(errno(e) as i32));
+    azos_sched::shim_program_exit_notes(&[], &[]);
+    azos_sched::shim_set_live_domains(&[(me, ad)]);
+    assert_eq!(look(me, ha), None, "it runs");
+
+    azos_sched::shim_program_exit_notes(&[exit_note(me, a, 7, ad)], &[]);
+    let blind = op_masked(me, ha, ((1 << CLASS_PER_KIND) - 1) & !(1 << CLASS_WAIT));
+    assert_eq!(look(me, blind), refused(Status::CapPerms));
+    let stranger = task_in(SLOT_OTHER, xd);
+    let theirs: Cap<DomainTarget> = azos_caps::cap_store::grant(stranger, CapPerms::READ, ad).unwrap();
+    assert_eq!(look(stranger, theirs.raw().user_word(stranger)), refused(Status::NotChild));
+    assert_eq!(look(me, ha), Some(Ok(7)));
+    assert_eq!(look(me, ha), refused(Status::NotChild), "reaped");
+
+    azos_sched::shim_program_exit_notes(&[exit_note(me, a, 7, ad)], &[]);
+    azos_caps::cap_store::with_table(me, |t| t.delete_raw(table_handle(me, ha)));
+    assert_eq!(look(me, ha), refused(Status::CapStale));
+    assert_eq!(azos_sched::shim_take_exit_table().unwrap().0.len(), 1, "the notice stays");
+    done(&[me, stranger], &[pd, ad, xd]);
+}
+
+/// **The authority to wait is op class `WAIT`:** a parent's handle whose mask
+/// leaves the class out does not reap the child although it carries `READ`, the
+/// notice stays, and a handle with that class alone reaps it. The handle a spawn
+/// gives has no mask, so it waits.
+#[test]
+fn wait_needs_wait_class() {
+    let _g = serial();
+    let (pd, bd) = (domain::create().unwrap(), domain::create().unwrap());
+    let me = task_in(SLOT_PARENT, pd);
+    let b = child_in(bd);
+    let hb = crate::domain_cap::mint(me, b, CapPerms::RW).unwrap().user_word(me);
+    azos_sched::shim_program_exit_notes(&[exit_note(me, b, 3, bd)], &[]);
+    azos_sched::shim_set_live_domains(&[]);
+    let shared = (1u64 << CLASS_PER_KIND) - 1;
+    let blind = op_masked(me, hb, shared & !(1 << CLASS_WAIT));
+    assert_eq!(wait_on(blind as usize), (errno(Status::CapPerms), 0xEEEE), "every shared class but WAIT");
+    assert_eq!(wait_on(op_masked(me, hb, 1 << CLASS_WAIT) as usize), (i64::from(b), 3), "WAIT alone");
+    done(&[me], &[pd, bd]);
+}
+
+/// **A parent lends its child's handle without the wait:** the derived copy has the
+/// rights asked and every class but `WAIT`, cannot be waited on, cannot be copied
+/// again, and closing it leaves the parent's, which still reaps.
+///
+/// Nothing widens it: a right the source lacks and a class of the kind's own are
+/// `CapPerms`; a bit past the classes and a badge are `Invalid`.
+#[test]
+fn lent_handle_without_wait() {
+    use crate::caps::sys_cap_derive;
+    let _g = serial();
+    let (pd, bd) = (domain::create().unwrap(), domain::create().unwrap());
+    let me = task_in(SLOT_PARENT, pd);
+    let b = child_in(bd);
+    let hb = crate::domain_cap::mint(me, b, CapPerms::RW_DELEGATE).unwrap().user_word(me);
+    azos_sched::shim_program_exit_notes(&[exit_note(me, b, 3, bd)], &[]);
+    azos_sched::shim_set_live_domains(&[]);
+    let read = u64::from(CapPerms::READ.bits());
+    let blind = ((1u64 << CLASS_PER_KIND) - 1) & !(1 << CLASS_WAIT);
+
+    let copy = sys_cap_derive(hb, read, 0, 0, blind);
+    assert!(copy > 0, "{copy}");
+    let copy = copy as u64;
+    let perms = azos_caps::cap_store::read_table(me, |t| t.peek_raw(table_handle(me, copy))).flatten().map(|(_, p, _)| p);
+    assert_eq!(perms, Some(CapPerms::READ));
+    assert_eq!(wait_on(copy as usize), (errno(Status::CapPerms), 0xEEEE), "no WAIT");
+    assert_eq!(sys_cap_derive(copy, read, 0, 0, 0), errno(Status::CapPerms), "no DUP");
+
+    assert_eq!(sys_cap_derive(hb, u64::from(CapPerms::EXEC.bits()), 0, 0, 0), errno(Status::CapPerms));
+    for class in CLASS_PER_KIND..CLASSES {
+        assert_eq!(sys_cap_derive(hb, read, 0, 0, 1 << class), errno(Status::CapPerms), "class {class}");
+    }
+    assert_eq!(sys_cap_derive(hb, read, 0, 0, 1 << CLASSES), errno(Status::Invalid));
+    assert_eq!(sys_cap_derive(hb, read, 7, 0, 0), errno(Status::Invalid), "a Domain has no badge");
+
+    assert_eq!(crate::handlers::sys_close_typed(copy), 0);
+    assert_eq!(wait_on(hb as usize), (i64::from(b), 3), "the parent's handle is whole");
+    done(&[me], &[pd, bd]);
+}
+
+/// `DOMAIN_LABEL` on the word `h`: the return and the label.
+fn label_on(h: u64) -> (i64, u64) {
+    let mut out = SyscallOut::new();
+    let rc = sys_invoke(h, INVOKE_REGS | u64::from(DOMAIN_LABEL), 0, 0, 0, 0, &mut out);
+    (rc, out.regs[0])
+}
+
+/// **A parent learns its child's label at any time:** alive, ended, and ended with another Domain in the slot, until it
+/// closes the handle. It is the number the child reads for itself. It needs `READ`, and names nothing as a handle.
+///
+/// Mutants: `domain-label-live-only`, `domain-label-by-slot`.
+#[test]
+fn label_outlives_the_child() {
+    let _g = serial();
+    let (pd, cd) = (domain::create().unwrap(), domain::create().unwrap());
+    let me = task_in(SLOT_PARENT, pd);
+    let h = crate::domain_cap::mint(me, child_in(cd), CapPerms::READ).unwrap().user_word(me);
+    let (rc, label) = label_on(h);
+    assert_eq!(rc, 0);
+    assert_eq!(label_on(DOMAIN_SELF.to_wire()), (0, domain::label(pd)));
+    assert_ne!(label, domain::label(pd));
+
+    assert!(domain::leave(cd));
+    assert_eq!(label_on(h), (0, label), "ended");
+    let next = domain::create().unwrap();
+    assert_eq!(domain::index(next), domain::index(cd));
+    assert_eq!(label_on(h), (0, label), "its slot is another's");
+    let child = task_in(SLOT_OTHER, next);
+    assert_eq!(label_on(DOMAIN_SELF.to_wire()), (0, domain::label(next)));
+    assert_ne!(domain::label(next), label);
+    azos_sched::set_current_task_tid(me);
+
+    let write_only: Cap<DomainTarget> = azos_caps::cap_store::grant(me, CapPerms::WRITE, cd).unwrap();
+    assert_eq!(label_on(write_only.raw().user_word(me)).0, errno(Status::CapPerms));
+    assert!(label_on(label).0 < 0, "a label is no handle");
+    assert_eq!(crate::handlers::sys_close_typed(h), 0);
+    assert_eq!(label_on(h).0, errno(Status::CapStale));
+    done(&[me, child], &[pd, next]);
+}
+
+/// **A spawn lends its child's handle only when asked, and only a child its row answers for:** one of the
+/// caller's own row, or one whose launch row says `transfer`. A task with no row answers for none.
+#[test]
+fn child_lending_is_checked() {
+    use crate::domain_cap::handed;
+    use crate::exec_grant::launch_lends;
+    let _g = serial();
+    let pd = domain::create().unwrap();
+    let me = task_in(SLOT_PARENT, pd);
+    let grant = |target: &str, rights| azos_ipc::launch_cap::launch_grant_cap(me, target, rights).map(|c| c.raw().user_word(me));
+    let plain = grant("XLEND01.ELF", CapPerms::EXEC).unwrap();
+    let lending = grant("XLEND02.ELF", CapPerms::EXEC.union(CapPerms::DELEGATE)).unwrap();
+    assert_eq!(grant("XLEND01.ELF", CapPerms::EXEC.union(CapPerms::WRITE)), None);
+    let port: Cap<azos_caps::cap::targets::Port> = azos_caps::cap_store::grant(me, CapPerms::ALL, 0).unwrap();
+    let ask = |lend, own, child, launch| handed(lend, own, child, || launch_lends(me, launch));
+    assert_eq!(ask(false, Some(1), Some(1), lending), Ok(CapPerms::RW), "not asked");
+    assert_eq!(ask(true, Some(1), Some(1), plain), Ok(CapPerms::RW_DELEGATE), "its own row");
+    assert_eq!(ask(true, Some(1), Some(2), lending), Ok(CapPerms::RW_DELEGATE), "the row says transfer");
+    assert_eq!(ask(true, Some(1), Some(2), plain), Err(Status::Denied));
+    assert_eq!(ask(true, None, None, plain), Err(Status::Denied), "no row is not the same row");
+    assert_eq!(ask(true, Some(1), Some(2), port.raw().user_word(me)), Err(Status::Denied), "no launch grant");
+    assert_eq!(ask(true, Some(1), Some(2), 0), Err(Status::Denied));
+    done(&[me], &[pd]);
+}
+
+/// The kernel's side of abitest's `lent_wait`: a parent `me` whose launch grant `launch` is on an image of another row.
+struct LentWait {
+    me: u32,
+    launch: u64,
+    child: Key,
+    failed: Vec<String>,
+    checks: usize,
+}
+
+impl LentWait {
+    fn copy(&self, held: HandleWord, classes: u16) -> Result<HandleWord, isize> {
+        let rc = crate::caps::sys_cap_derive(held as u64, u64::from(CapPerms::READ.bits()), 0, 0, u64::from(classes));
+        if rc > 0 { Ok(rc as HandleWord) } else { Err(rc as isize) }
+    }
+}
+
+impl crate::lent_wait::Env for LentWait {
+    fn spawn(&mut self, code: i32, lend: bool) -> Result<(isize, HandleWord), isize> {
+        self.child = domain::create().unwrap();
+        let child = child_in(self.child);
+        let rights = crate::domain_cap::handed(lend, Some(1), Some(2), || crate::exec_grant::launch_lends(self.me, self.launch))
+            .map_err(|e| errno(e) as isize)?;
+        let held = crate::domain_cap::mint(self.me, child, rights).expect("a free slot").user_word(self.me);
+        azos_sched::shim_program_exit_notes(&[exit_note(self.me, child, code, self.child)], &[]);
+        azos_sched::shim_set_live_domains(&[]);
+        Ok((child as isize, held as HandleWord))
+    }
+    fn masked(&mut self, held: HandleWord, classes: u16) -> Result<HandleWord, isize> {
+        self.copy(held, classes)
+    }
+    fn read_only(&mut self, held: HandleWord) -> Result<HandleWord, isize> {
+        self.copy(held, 0)
+    }
+    fn label(&mut self, held: HandleWord) -> Result<u64, isize> {
+        let (rc, label) = label_on(held as u64);
+        if rc == 0 { Ok(label) } else { Err(rc as isize) }
+    }
+    fn own_label(&mut self) -> Result<u64, isize> {
+        self.label(DOMAIN_SELF.to_word())
+    }
+    fn wait(&mut self, held: HandleWord) -> (isize, i32) {
+        let (rc, note) = wait_on(held);
+        (rc as isize, note as u32 as i32)
+    }
+    fn reap(&mut self, held: HandleWord) -> (isize, i32) {
+        let end = self.wait(held);
+        assert!(domain::leave(self.child));
+        end
+    }
+    fn stop(&mut self, held: HandleWord) -> isize {
+        let reason = u64::from(azos_abi::ushell::StopReason::TEST.word());
+        crate::domain_cap::sys_stop(held as u64, azos_abi::ushell::KILL_FORCE, reason, 0, 0) as isize
+    }
+    fn close(&mut self, held: HandleWord) {
+        assert_eq!(crate::handlers::sys_close_typed(held as u64), 0);
+    }
+    fn report(&mut self, name: &[u8], ok: bool, rc: isize) {
+        self.checks += 1;
+        if !ok {
+            self.failed.push(format!("{} rc={rc}", String::from_utf8_lossy(name)));
+        }
+    }
+}
+
+/// **abitest's own check of a lent child handle passes over the handlers it reaches in ring 3:** the program asks for a
+/// handle it may lend, by a launch row that lends, and looks at the handle only while it holds it.
+///
+/// Mutants: `abitest-child-not-lent`, `abitest-label-after-close`.
+#[test]
+fn lent_wait_check_holds() {
+    let _g = serial();
+    let pd = domain::create().unwrap();
+    let me = task_in(SLOT_PARENT, pd);
+    let launch = azos_ipc::launch_cap::launch_grant_cap(me, "XLEND03.ELF", CapPerms::EXEC.union(CapPerms::DELEGATE)).unwrap();
+    let mut env = LentWait { me, launch: launch.raw().user_word(me), child: domain::NONE, failed: Vec::new(), checks: 0 };
+    crate::lent_wait::run(&mut env);
+    let (failed, checks) = (env.failed, env.checks);
+    done(&[me], &[pd]);
+    assert!(failed.is_empty(), "{failed:?}");
+    assert_eq!(checks, 7, "a check is not reached");
+}
+
+/// **A launch grant that may lend a child stays with its holder:** a message can neither move nor copy it, so nobody
+/// else starts the image by it. A port with every right is the control.
+///
+/// Mutant: `launch-grant-sendable`.
+#[test]
+fn lending_grant_is_not_sent() {
+    use azos_caps::cap::{targets, CapError};
+    use azos_caps::cap_store::{move_caps, CapXfer};
+    let _g = serial();
+    let (pd, od) = (domain::create().unwrap(), domain::create().unwrap());
+    let other = task_in(SLOT_OTHER, od);
+    let me = task_in(SLOT_PARENT, pd);
+    let grant = azos_ipc::launch_cap::launch_grant_cap(me, "XLEND02.ELF", CapPerms::EXEC.union(CapPerms::DELEGATE)).unwrap();
+    let port: Cap<targets::Port> = azos_caps::cap_store::grant(me, CapPerms::ALL, 0).unwrap();
+    let send = |h: CapHandle, dup: bool| move_caps(me, other, &[CapXfer::new(h, dup)], true, &mut [azos_abi::cap::CAP_NULL]);
+    for dup in [false, true] {
+        assert_eq!(send(grant.raw(), dup), Err(CapError::MissingPerms), "dup {dup}");
+    }
+    assert!(crate::exec_grant::launch_grant(me, grant.raw().user_word(me)).is_ok(), "the holder keeps it");
+    assert_eq!(send(port.raw(), true), Ok(1));
+    done(&[me, other], &[pd, od]);
 }
 
 /// **A task id or a closed handle reaches no child:** B's id as the word, a
@@ -479,24 +779,24 @@ fn a_task_id_or_a_closed_handle_reaches_no_child() {
     let (pd, bd) = (domain::create().unwrap(), domain::create().unwrap());
     let me = task_in(SLOT_PARENT, pd);
     let b = child_in(bd);
-    let hb = crate::domain_cap::mint(me, b).unwrap();
+    let hb = crate::domain_cap::mint(me, b, CapPerms::RW).unwrap();
     azos_sched::shim_program_exit_notes(&[exit_note(me, b, 3, bd)], &[(me, b)]);
     azos_sched::shim_set_live_domains(&[]);
-    let refused = |w: u32, what: &str| {
+    let refused = |w: azos_abi::cap::HandleWord, what: &str| {
         let (rc, rep) = wait_on(w);
         assert!(rc < 0 && rc != errno(Status::TimedOut), "{what}: {rc}");
         assert_eq!(rep, 0xEEEE, "{what}: no note");
     };
-    refused(b, "B's task id");
-    refused(CapHandle::pack(ty::DOMAIN, 1, 900).as_raw(), "a forged Domain word");
+    refused(b as azos_abi::cap::HandleWord, "B's task id");
+    refused(CapHandle::pack_checked(ty::DOMAIN, 1, 900).expect("handle fields fit").to_word(), "a forged Domain word");
     let write_only: Cap<DomainTarget> = azos_caps::cap_store::grant(me, CapPerms::WRITE, bd).unwrap();
-    assert_eq!(wait_on(write_only.raw().as_raw()).0, errno(Status::CapPerms), "a wait needs READ");
+    assert_eq!(wait_on(write_only.raw().user_word(me) as usize).0, errno(Status::CapPerms), "a wait needs READ");
     let mut out = SyscallOut::new();
-    let rc = sys_invoke(u64::from(hb.as_raw()), INVOKE_REGS | u64::from(DOMAIN_WAIT), 0, u64::from(b), 0, 0, &mut out);
+    let rc = sys_invoke(hb.user_word(me), INVOKE_REGS | u64::from(DOMAIN_WAIT), 0, u64::from(b), 0, 0, &mut out);
     assert_eq!(rc, errno(Status::Invalid), "a second word");
     let copy = hb;
-    assert_eq!(crate::handlers::sys_close_typed(u64::from(hb.as_raw())), 0);
-    assert_eq!(wait_on(copy.as_raw()).0, errno(Status::CapStale), "a closed handle");
+    assert_eq!(crate::handlers::sys_close_typed(hb.user_word(me)), 0);
+    assert_eq!(wait_on(copy.user_word(me) as usize).0, errno(Status::CapStale), "a closed handle");
     let (left, _) = azos_sched::shim_take_exit_table().unwrap();
     assert_eq!(left, vec![exit_note(me, b, 3, bd)], "B's notice stays");
     done(&[me], &[pd, bd]);
@@ -512,12 +812,12 @@ fn a_give_up_names_the_dead_childs_domain_by_its_handle() {
     let (pd, bd) = (domain::create().unwrap(), domain::create().unwrap());
     let me = task_in(SLOT_PARENT, pd);
     let b = child_in(bd);
-    let hb = crate::domain_cap::mint(me, b).unwrap();
+    let hb = crate::domain_cap::mint(me, b, CapPerms::RW).unwrap();
     let give_up = |w: u64| {
         *crate::ushell::GAVE_UP.lock().unwrap() = None;
         let mut out = SyscallOut::new();
         let rc = sys_invoke(
-            u64::from(DOMAIN_SELF.as_raw()),
+            DOMAIN_SELF.to_wire(),
             INVOKE_REGS | u64::from(DOMAIN_SUP_GIVE_UP),
             w,
             0,
@@ -528,11 +828,11 @@ fn a_give_up_names_the_dead_childs_domain_by_its_handle() {
         (rc, crate::ushell::GAVE_UP.lock().unwrap().take())
     };
     assert_eq!(give_up(u64::from(b)).1, None, "B's task id");
-    assert_eq!(give_up(u64::from(CapHandle::pack(ty::DOMAIN, 1, 900).as_raw())).1, None, "a forged word");
+    assert_eq!(give_up(CapHandle::pack_checked(ty::DOMAIN, 1, 900).expect("handle fields fit").to_wire()).1, None, "a forged word");
     let read_only: Cap<DomainTarget> = azos_caps::cap_store::grant(me, CapPerms::READ, bd).unwrap();
-    assert_eq!(give_up(u64::from(read_only.raw().as_raw())), (errno(Status::CapPerms), None), "READ gives nothing up");
+    assert_eq!(give_up(read_only.raw().user_word(me)), (errno(Status::CapPerms), None), "READ gives nothing up");
     assert!(domain::leave(bd), "B ended");
-    assert_eq!(give_up(u64::from(hb.as_raw())), (crate::ushell::REACHED, Some((me, bd))), "B's Domain, by the handle");
+    assert_eq!(give_up(hb.user_word(me)), (crate::ushell::REACHED, Some((me, bd))), "B's Domain, by the handle");
     done(&[me], &[pd]);
 }
 
@@ -553,13 +853,166 @@ fn an_ended_forked_child_is_waited_on_by_a_child_handle() {
     azos_sched::shim_set_live_domains(&[]);
     let ask = |tid: u32| {
         let mut out = SyscallOut::new();
-        sys_invoke(u64::from(DOMAIN_SELF.as_raw()), INVOKE_REGS | u64::from(DOMAIN_CHILD_CAP), u64::from(tid), 0, 0, 0, &mut out)
+        sys_invoke(DOMAIN_SELF.to_wire(), INVOKE_REGS | u64::from(DOMAIN_CHILD_CAP), u64::from(tid), 0, 0, 0, &mut out)
     };
     assert_eq!(ask(other), errno(Status::NoTask), "another parent's child");
     let h = ask(kid);
     assert!(h > 0, "a handle for the ended child: {h}");
-    assert_eq!(wait_on(h as u32), (i64::from(kid), 9));
+    assert_eq!(wait_on(h as azos_abi::cap::HandleWord), (i64::from(kid), 9));
     let _ = azos_sched::shim_take_exit_table();
     azos_sched::shim_set_linux(false);
     done(&[me], &[pd]);
+}
+
+/// **A spawn whose handle cannot be minted (the caller's table is full) gives the claim back:**
+/// the relationship's one handle is still to be minted. Canary `spawn-mint-claim-kept-canary`
+/// keeps the claim after the refusal: red.
+#[test]
+fn refused_mint_leaves_domain_claimable() {
+    let _g = serial();
+    let (pd, cd) = (domain::create().unwrap(), domain::create().unwrap());
+    let me = task_in(SLOT_PARENT, pd);
+    let child = child_in(cd);
+    while azos_caps::cap_store::grant::<azos_caps::cap::targets::Port>(me, CapPerms::READ, 0).is_some() {}
+    assert!(crate::domain_cap::mint(me, child, CapPerms::RW).is_none(), "the table is full");
+    assert!(domain::claim_handle(cd), "the refused mint left the Domain claimed");
+    done(&[me], &[pd, cd]);
+}
+
+// ── DOMAIN_TRIM ─────────────────────────────────────────────────────────────
+
+/// `DOMAIN_TRIM` on `h` asking for `pages` and `wait_ms`, `w2` and `w3` as given.
+fn trim(me: u32, h: CapHandle, pages: u64, wait_ms: u64, w2: u64, w3: u64) -> i64 {
+    let mut out = SyscallOut::new();
+    sys_invoke(h.user_word(me), INVOKE_REGS | u64::from(DOMAIN_TRIM), pages, wait_ms, w2, w3, &mut out)
+}
+
+/// A Domain `vd` with one task that listens on a Port it bound for its own pressure under `key`.
+fn listener(vd: Key, key: u64) -> (u32, u32) {
+    let vic = task_in(SLOT_OTHER, vd);
+    let r = azos_ipc::port::port_create_ref(vic as usize).expect("a port");
+    let epoch = azos_ipc::port::port_live_epoch(r).unwrap();
+    assert!(domain::set_pressure_port(vd, domain::PressureBind { port: r, epoch, key }));
+    (vic, r)
+}
+
+fn trim_records(vd: Key) -> Vec<(u8, [u64; 3])> {
+    let mut v = Vec::new();
+    azos_decision::for_each(|r| {
+        if r.rule == azos_decision::Rule::TrimRequest as u8 && r.subject == vd {
+            v.push((r.verdict, r.n));
+        }
+    });
+    v
+}
+
+/// **A request on a handle with `WRITE` posts one `PORT_EVENT_TRIM` on the Port the Domain bound for its
+/// pressure, with the key it bound, and records it.** The pages are held to what the Domain has charged
+/// (at least 1); a holder that asks for more gets the Domain's own figure.
+///
+/// **Canary.** `trim-no-clamp-canary`: the pages asked for go through.
+#[test]
+fn trim_posts_and_clamps() {
+    let _g = serial();
+    let (pd, vd) = (domain::create().unwrap(), domain::create().unwrap());
+    let (vic, r) = listener(vd, 0x77);
+    let me = task_in(SLOT_PARENT, pd);
+    let h = azos_caps::cap_store::grant::<DomainTarget>(me, CapPerms::WRITE, vd).unwrap().raw();
+    if !azos_limits::DOMAIN_CAP {
+        assert_eq!(trim(me, h, 10, 2000, 0, 0), errno(Status::Unsupported));
+        done(&[me, vic], &[pd, vd]);
+        return;
+    }
+    domain::set_limit(vd, 100);
+    domain::charge(vd, 30).expect("charged");
+    let before = trim_records(vd).len();
+    assert_eq!(trim(me, h, 10, 2000, 0, 0), 0);
+    let e = azos_ipc::port::port_poll_ref(r).expect("one event");
+    assert_eq!((e.source_type, e.key, e.source_id, e.code), (azos_abi::syscall_nr::PORT_EVENT_TRIM, 0x77, 10, 2000));
+    assert!(azos_ipc::port::port_poll_ref(r).is_err(), "only one");
+    assert_eq!(trim(me, h, 500, 1, 0, 0), 0);
+    assert_eq!(azos_ipc::port::port_poll_ref(r).unwrap().source_id, 30, "held to what the Domain holds");
+    assert_eq!(trim(me, h, 1, TRIM_WAIT_MS_MAX, 0, 0), 0, "the longest wait");
+    assert_eq!(azos_ipc::port::port_poll_ref(r).unwrap().code, TRIM_WAIT_MS_MAX as u16);
+    let rec = trim_records(vd);
+    assert_eq!(rec.len(), before + 3, "each request is recorded");
+    assert!(rec.contains(&(azos_decision::Verdict::Admit as u8, [10, 2000, 0])));
+    done(&[me, vic], &[pd, vd]);
+}
+
+/// **A request needs `WRITE` on the handle:** a handle with `READ` is `CapPerms` and nothing is posted.
+///
+/// **Canary.** `trim-needs-read-canary`: `READ` is enough.
+#[test]
+fn trim_needs_write() {
+    if !azos_limits::DOMAIN_CAP {
+        return;
+    }
+    let _g = serial();
+    let (pd, vd) = (domain::create().unwrap(), domain::create().unwrap());
+    let (vic, r) = listener(vd, 1);
+    let me = task_in(SLOT_PARENT, pd);
+    let read = azos_caps::cap_store::grant::<DomainTarget>(me, CapPerms::READ, vd).unwrap().raw();
+    assert_eq!(trim(me, read, 1, 100, 0, 0), errno(Status::CapPerms));
+    assert!(azos_ipc::port::port_poll_ref(r).is_err(), "nothing was posted");
+    done(&[me, vic], &[pd, vd]);
+}
+
+/// **A Domain with no Port for its pressure, or whose Port is gone, is `NotFound`, and the dead binding is taken away.**
+/// The request is recorded as refused with the status.
+///
+/// **Canary.** `trim-no-listener-ok-canary`: a Domain with no Port is answered 0.
+#[test]
+fn trim_without_listener() {
+    if !azos_limits::DOMAIN_CAP {
+        return;
+    }
+    let _g = serial();
+    let (pd, vd) = (domain::create().unwrap(), domain::create().unwrap());
+    let me = task_in(SLOT_PARENT, pd);
+    let h = azos_caps::cap_store::grant::<DomainTarget>(me, CapPerms::WRITE, vd).unwrap().raw();
+    let before = trim_records(vd).len();
+    assert_eq!(trim(me, h, 1, 100, 0, 0), errno(Status::NotFound), "no Port");
+    let (vic, r) = listener(vd, 1);
+    azos_sched::set_current_task_tid(me);
+    azos_ipc::port::port_destroy_ref(r).unwrap();
+    assert_eq!(trim(me, h, 1, 100, 0, 0), errno(Status::NotFound), "a Port that is gone");
+    assert_eq!(domain::pressure_port(vd), None, "and the binding with it");
+    let rec = trim_records(vd);
+    assert_eq!(rec.len(), before + 2);
+    assert!(rec.contains(&(azos_decision::Verdict::Deny as u8, [1, 100, Status::NotFound as u64])));
+    done(&[me, vic], &[pd, vd]);
+}
+
+/// **A request the event cannot carry is `Invalid`:** no pages, no wait, a wait past the longest, pages past
+/// 32 bits, a word past `w1`. A full queue is `Again`, and the next poll still finds the events that fit.
+///
+/// **Canary.** `trim-unused-word-canary`: `w2` and `w3` pass.
+#[test]
+fn trim_refuses_bad_words() {
+    if !azos_limits::DOMAIN_CAP {
+        return;
+    }
+    let _g = serial();
+    let (pd, vd) = (domain::create().unwrap(), domain::create().unwrap());
+    let (vic, r) = listener(vd, 1);
+    let me = task_in(SLOT_PARENT, pd);
+    let h = azos_caps::cap_store::grant::<DomainTarget>(me, CapPerms::WRITE, vd).unwrap().raw();
+    let bad = errno(Status::Invalid);
+    assert_eq!(trim(me, h, 0, 100, 0, 0), bad);
+    assert_eq!(trim(me, h, 1, 0, 0, 0), bad);
+    assert_eq!(trim(me, h, 1, TRIM_WAIT_MS_MAX + 1, 0, 0), bad);
+    assert_eq!(trim(me, h, 1 << 32, 100, 0, 0), bad);
+    assert_eq!(trim(me, h, 1, 100, 1, 0), bad);
+    assert_eq!(trim(me, h, 1, 100, 0, 1), bad);
+    assert!(azos_ipc::port::port_poll_ref(r).is_err(), "nothing was posted");
+    let mut posted = 0;
+    let mut rc = 0;
+    while rc == 0 && posted < 4096 {
+        rc = trim(me, h, 1, 100, 0, 0);
+        posted += i32::from(rc == 0);
+    }
+    assert_eq!(rc, errno(Status::Again), "a full queue is told");
+    assert!(posted > 0);
+    done(&[me, vic], &[pd, vd]);
 }

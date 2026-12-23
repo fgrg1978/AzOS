@@ -17,3 +17,6 @@ Host-tested by tests/host/azmod-tests and tests/host/lx-loader-tests.
 """
 
 [dependencies]
+
+[lints]
+workspace = true

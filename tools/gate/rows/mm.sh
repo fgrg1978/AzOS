@@ -55,7 +55,7 @@ fork_refusal_probe_row() { # <label> <isa: rv|arm>
             bad; echo "      riscv64 kernel (qemu,fork-refusal-probe) did not build"; return
         fi
         par_ready
-        "$QEMU" -machine virt -nographic -bios default -kernel "$KERNEL" -smp 4 \
+        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$KERNEL" -smp 4 \
             >"$log" 2>&1 &
     else
         if ! a64_kbuild "qemu,fork-refusal-probe"; then
@@ -140,13 +140,13 @@ fork_stale_canary_row() { # <label> <isa: rv|arm>
         make_disk $AZOS_OUT/build/disk-ipctest.img
         cp "$KERNEL" "$kcopy"; cp $AZOS_OUT/build/disk-ipctest.img "$dcopy"
         par_ready
-        "$QEMU" -machine virt -nographic -bios default -kernel "$kcopy" -smp 4 \
+        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kcopy" -smp 4 \
             -global virtio-mmio.force-legacy=false \
             -drive file="$dcopy",if=none,format=raw,id=hd0 \
             -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
     else
         if ! a64_kbuild "qemu,native-fork-copy-canary"; then bad; echo "      aarch64 kernel (native-fork-copy-canary) did not build"; return; fi
-        if ! make $AZOS_OUT/build/disk-aarch64-ipctest.img >/dev/null 2>&1; then
+        if ! logged make $AZOS_OUT/build/disk-aarch64-ipctest.img; then
             bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-ipctest.img"; return
         fi
         cp "$A64_IMG" "$kcopy"; cp $AZOS_OUT/build/disk-aarch64-ipctest.img "$dcopy"
@@ -194,7 +194,7 @@ gate_rows_wx_row() {
 # private WRITABLE copy that kept the execute bit (found by SIGNALS). Only
 # writable pages are COW now; code and rodata are shared read-only. abitest's
 # `check_code_is_read_only`: a child process's store to its code and to its
-# rodata die with `Faulted(Segv)` and a `read()` into its code is refused (three `wx:`
+# rodata die with `Faulted(Access)` and a `read()` into its code is refused (three `wx:`
 # checks). The copy-on-write path itself is the hosted fork's now (the Linux
 # personality, `lxhello`), and `cow-ro-canary` (the old marking, and the COW
 # break's execute-bit refusal off) is held by the host suite
@@ -214,13 +214,13 @@ wx_row() { # <label> <isa: rv|arm> <features> <ok>
         make_disk $AZOS_OUT/build/disk-abitest.img
         cp "$KERNEL" "$kcopy"; cp $AZOS_OUT/build/disk-abitest.img "$dcopy"
         par_ready
-        "$QEMU" -machine virt -nographic -bios default -kernel "$kcopy" -smp 4 \
+        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kcopy" -smp 4 \
             -global virtio-mmio.force-legacy=false \
             -drive file="$dcopy",if=none,format=raw,id=hd0 \
             -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
     else
         if ! a64_kbuild "$feats"; then bad; echo "      aarch64 kernel ($feats) did not build"; return; fi
-        if ! make $AZOS_OUT/build/disk-aarch64-abitest.img >/dev/null 2>&1; then
+        if ! logged make $AZOS_OUT/build/disk-aarch64-abitest.img; then
             bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-abitest.img"; return
         fi
         cp "$A64_IMG" "$kcopy"; cp $AZOS_OUT/build/disk-aarch64-abitest.img "$dcopy"
@@ -269,7 +269,7 @@ gate_rows_mprot_row() {
 #
 # `mmap` mapped every page read-write whatever `prot` said, so a PROT_READ
 # mapping took stores. abitest's `check_mmap_prot` (native): a store to a
-# PROT_READ page and to a PROT_NONE reservation die with `Faulted(Segv)`, a `read()`
+# PROT_READ page and to a PROT_NONE reservation die with `Faulted(Access)`, a `read()`
 # into PROT_READ memory is refused, PROT_READ|PROT_WRITE takes stores (seven
 # `mprot:` checks). The Linux side (`mprotect` too) is in the LXHELLO rows.
 # Canary `mmap-prot-canary`: read-write mappings and a no-op `mprotect`.
@@ -287,13 +287,13 @@ mprot_row() { # <label> <isa: rv|arm> <features> <ok|canary>
         make_disk $AZOS_OUT/build/disk-abitest.img
         cp "$KERNEL" "$kcopy"; cp $AZOS_OUT/build/disk-abitest.img "$dcopy"
         par_ready
-        "$QEMU" -machine virt -nographic -bios default -kernel "$kcopy" -smp 4 \
+        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kcopy" -smp 4 \
             -global virtio-mmio.force-legacy=false \
             -drive file="$dcopy",if=none,format=raw,id=hd0 \
             -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
     else
         if ! a64_kbuild "$feats"; then bad; echo "      aarch64 kernel ($feats) did not build"; return; fi
-        if ! make $AZOS_OUT/build/disk-aarch64-abitest.img >/dev/null 2>&1; then
+        if ! logged make $AZOS_OUT/build/disk-aarch64-abitest.img; then
             bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-abitest.img"; return
         fi
         cp "$A64_IMG" "$kcopy"; cp $AZOS_OUT/build/disk-aarch64-abitest.img "$dcopy"
@@ -380,7 +380,7 @@ riscv64_guard_fault_row() { # <label> <feature> [<extra-marker>]
         bad; echo "      riscv64 kernel (--features qemu,$feat) did not build"; return
     fi
     par_ready
-    "$QEMU" -machine virt -nographic -bios default -kernel "$KERNEL" -smp 4 \
+    "$QEMU_RV" -machine virt -nographic -bios default -kernel "$KERNEL" -smp 4 \
         >"$log" 2>&1 &
     local pid=$! i=0
     while [ "$i" -lt 40 ]; do
@@ -503,7 +503,7 @@ gate_rows_aarch64_granule_row() {
 #     makes that line worth reading: run by hand, forcing TG0's 4 KiB
 #     encoding under page-16k stops the boot at the MMU switch);
 #   - the shell prompt;
-#   - abitest's own summary with only the known aarch64 gap;
+#   - as many abitest checks as `abitest_verdict` states, none failed;
 #   - `map granted N of N pages` with N = 1 MiB / page (64, 16): the budget,
 #     converted from 4 KiB topology pages to frames, does not bind real work,
 #     and abitest counted in this granule's pages (libsys::PAGE_SIZE);
@@ -568,7 +568,7 @@ aarch64_granule_row() { # aarch64_granule_row <16|64>
     sleep 1
     kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
     rm -f "$img" "$disk"
-    local pages=$(( 1048576 / bytes )) fail_lines fails
+    local pages=$(( 1048576 / bytes )) fails
     if grep -aq "AARCH64-TRAP\] unhandled" "$log"; then
         bad; echo "      the kernel took an exception — log kept: $log"; return
     fi
@@ -580,9 +580,8 @@ aarch64_granule_row() { # aarch64_granule_row <16|64>
     if ! grep -aqE "$RECOVERY_PROMPT_RE" "$log"; then
         bad; echo "      the shell prompt never appeared — log kept: $log"; return
     fi
-    if ! grep -aqE "\[ABITEST\] [0-9]+ check\(s\) run" "$log"; then
-        bad; echo "      abitest never printed its summary — log kept: $log"; return
-    fi
+    fails="$(abitest_verdict "$log")"
+    if [ -n "$fails" ]; then bad; echo "      $fails"; echo "      log kept: $log"; return; fi
     if ! grep -aq "\[ABITEST\] map granted ${pages} of ${pages} pages" "$log"; then
         bad; echo "      expected 'map granted ${pages} of ${pages} pages':"
         grep -a "map granted" "$log" | tr -d '\r' | sed 's|^|        |'
@@ -590,13 +589,6 @@ aarch64_granule_row() { # aarch64_granule_row <16|64>
     fi
     if grep -aq "\[MM\] page-table root" "$log"; then
         bad; echo "      a teardown found its root still live — log kept: $log"; return
-    fi
-    fail_lines="$(grep -a '\[ABITEST\]  FAIL  ' "$log" | sed 's/^\[ABITEST\]  FAIL  //')"
-    fails="$(printf '%s\n' "$fail_lines" | grep -c .)"
-    if [ "$fails" -gt 1 ] || { [ "$fails" -eq 1 ] && ! printf '%s\n' "$fail_lines" | qgrep -qF "vdso flags bit 0: rdtime native"; }; then
-        bad; echo "      abitest reported $fails failure(s), not the one known aarch64 gap:"
-        printf '%s\n' "$fail_lines" | sed 's|^|        |'
-        echo "      log kept: $log"; return
     fi
     # `aarch64 elf: .rodata not executable` at this granule: abitest's own
     # check ran and its `.rodata` call died (a skipped check prints no FAIL).
@@ -682,13 +674,144 @@ host_group_row() { # <label> <suite> <filter>
 host_job host_feature_row "mm: pool funnel (model)" mm-tests hyp-monitor words_in_the_armed_pool_go_to_the_monitor_and_nothing_else_does
 host_job host_feature_row "mm: pool sizing (model)" mm-tests hyp-monitor the_pool_is_sized_from_the_ram_the_stack_window_and_the_margin
 host_job host_group_row "mm: firmware RAM vet" mm-tests fw_ram_
+host_job host_group_row "mm: ram sweep math" mm-tests ram_sweep_
+host_job host_canary_row "mm: ram sweep riscv64 canary" mm-tests mem-ceiling-skip-canary ram_sweep_riscv64
+host_job host_canary_row "mm: ram sweep aarch64 canary" mm-tests mem-ceiling-skip-canary ram_sweep_aarch64
+host_job host_canary_row "mm: ram sweep x86_64 canary" mm-tests mem-ceiling-skip-canary ram_sweep_x86_64
 host_job host_canary_row "mm: firmware RAM ceiling canary" mm-tests mem-ceiling-skip-canary fw_ram_claim_past_the_ceiling_is_cut_before_the_array_is_sized_from_it
 host_job host_canary_row "mm: firmware RAM window canary" mm-tests mem-window-skip-canary fw_ram_device_window_inside_the_claim_is_cut_out_of_it
 host_job host_canary_row "mm: firmware RAM image canary" mm-tests mem-image-skip-canary fw_ram_window_over_the_image_or_a_claim_without_it_is_refused
 host_job host_canary_row "mm: free refuses reserved canary" mm-tests pmm-claim-reserved-canary free_refuses_a_reserved_frame
+host_job host_feature_row "mm: buddy spin accounting" mm-tests pmm-counters buddy_spins_sum_waits
+host_job host_feature_row "mm: PCP miss per batch" mm-tests pmm-counters pcp_miss_per_refill_batch
+host_job host_feature_row "mm: stopped CPU cache" mm-tests pmm-counters stopped_cpu_keeps_no_frame
+host_job host_feature_row "mm: cached frame retired" mm-tests pmm-counters cached_frame_retired_later
+host_job host_canary_row "mm: retire busy forgotten canary" mm-tests retire-busy-forgotten-canary cached_frame_retired_later
+host_job host_canary_row "mm: stopped CPU cache kept canary" mm-tests cpu-cache-kept-canary stopped_cpu_keeps_no_frame
+host_job host_canary_row "mm: PCP miss uncounted canary" mm-tests pcp-miss-uncounted-canary pcp_miss_per_refill_batch
 host_job host_canary_row "mm: bad free counted canary" mm-tests pmm-bad-free-uncounted-canary a_refused_free_is_counted
 host_job host_canary_row "mm: slab seed address canary" mm-tests slab-seed-address-canary slab_placement_follows_draw
+host_job host_canary_row "mm: ualloc unkeyed header canary" ualloc-tests ualloc-csum-unkeyed-canary unkeyed_header_refused
+host_job host_canary_row "mm: ualloc spin-only lock canary" ualloc-tests ualloc-spin-only-canary waiters_sleep_not_spin
+host_job host_canary_row "mm: ualloc fixed maps canary" ualloc-tests ualloc-fixed-maps-canary maps_past_initial_tracked
+host_job host_canary_row "mm: ualloc cache double free canary" ualloc-tests ualloc-tcache-no-check-canary cache_double_free_faults
+host_job host_canary_row "mm: ualloc cache exit check canary" ualloc-tests ualloc-tcache-exit-canary cache_header_fault
 host_job host_value_row "mm: bad free halts (PMM_BAD_FREE_HALT=y)" mm-tests PMM_BAD_FREE_HALT=y
+host_job host_feature_row "mm: refused free names owner" mm-tests page-owner refused_free_names_its_owner
+host_job host_feature_row "mm: free keeps last owner" mm-tests page-owner free_keeps_last_owner
+host_job host_feature_row "mm: sites resolve" mm-tests page-owner sites_resolve_and_differ
+host_job host_canary_row "mm: owner unrecorded canary" mm-tests page-owner-unrecorded-canary refused_free_names_its_owner
+host_job host_canary_row "mm: owner live canary" mm-tests page-owner-live-canary free_keeps_last_owner
+host_job host_canary_row "mm: kheap refused give canary" mm-tests kheap-refused-give-canary refused_kheap_free_keeps_budget
+# A write-back of a Paged object writes the pages a store reached, reading the leaf's dirty state, clearing it, and shooting down before the copy.
+host_job host_feature_row "mm: msync writes touched pages" ipc-tests "" msync_writes_touched_pages
+host_job host_feature_row "mm: clean waits for shootdown" ipc-tests "" clean_waits_for_shootdown
+host_job host_feature_row "mm: no dirty state writes all" ipc-tests "" no_dirty_state_writes_all
+host_job host_feature_row "mm: installing page is dirty" ipc-tests "" installing_page_is_dirty
+host_job host_feature_row "mm: store during copy is kept" ipc-tests "" store_during_copy_is_kept
+host_job host_canary_row "mm: hw dirty ignored canary" ipc-tests hw-dirty-ignored-canary \
+    msync_writes_touched_pages
+host_job host_canary_row "mm: hw dirty ignored canary (store)" ipc-tests hw-dirty-ignored-canary \
+    store_during_copy_is_kept
+host_job host_canary_row "mm: clean without shootdown canary" ipc-tests clean-no-shootdown-canary \
+    clean_waits_for_shootdown
+
+# A frame taken out of service never returns to the allocator; retirements stop at the cap; the scrub reads each frame once and retires an immutable frame that changed.
+host_job host_feature_row "mm: retired frame stays out" mm-tests "" retired_frame_stays_out
+host_job host_feature_row "mm: retire names the holder" mm-tests page-owner retire_held_notifies_domain
+host_job host_feature_row "mm: retires stop at cap" mm-tests "" retires_stop_at_cap
+host_job host_feature_row "mm: patrol reads each frame once" mm-tests "" patrol_reads_each_frame_once
+host_job host_feature_row "mm: immutable mismatch retires" mm-tests "" immutable_mismatch_retires
+host_job host_canary_row "mm: retire ignored canary" mm-tests retire-ignored-canary retired_frame_stays_out
+host_job host_canary_row "mm: merge held late store canary" mm-tests merge-held-late-store-canary merge_claims_before_it_frees
+host_job host_canary_row "mm: retire no cap canary" mm-tests retire-no-cap-canary retires_stop_at_cap
+host_job host_canary_row "mm: scrub skip canary" mm-tests scrub-skip-canary immutable_mismatch_retires
+# The frames of a kept program image are watched while it is kept: one that changed drops the image, a dropped image is not watched, and the scrub holds the frame it reads.
+host_job host_feature_row "mm: changed kept frame drops image" syscall-tests "" changed_kept_frame_drops_image
+host_job mutant_row "mm: kept image unwatched canary" kept-image-unwatched
+host_job mutant_row "mm: changed kept image served canary" kept-image-changed-served
+host_job mutant_row "mm: dropped image still watched canary" kept-image-still-watched
+host_job mutant_row "mm: scrub reads unheld canary" scrub-reads-unheld
+host_job mutant_row "mm: new frames leak canary" new-frames-leak
+host_job mutant_row "mm: new frames kept owned canary" new-frames-kept-owned
+host_job mutant_row "mm: copy of any address canary" new-frames-copy-any
+host_job mutant_row "mm: leaked bytes kept canary" leaked-bytes-kept
+host_job mutant_row "mm: frame words any address canary" frame-words-any-address
+host_job mutant_row "mm: peek past frame canary" peek-past-frame
+host_job mutant_row "mm: cut frees twice canary" cut-frees-twice
+# Two write-backs at once: the second sees the page the first took from the leaf still in flight, until the first has written it.
+host_job host_feature_row "mm: second msync sees page in flight" ipc-tests "" second_msync_not_early
+host_job host_canary_row "mm: scan unmarked canary" ipc-tests scan-unmarked-canary second_msync_not_early
+host_job host_canary_row "mm: scan early clear canary" ipc-tests scan-early-clear-canary second_msync_not_early
+# A device or the kernel writes a page no leaf records: a futex word of a file page is marked in its object, and no pin or span hands out a file page.
+host_job host_feature_row "mm: kernel word write marks page" ipc-tests "" kernel_word_write_is_written
+host_job host_canary_row "mm: kernel word unmarked canary" ipc-tests kernel-word-unmarked-canary kernel_word_write_is_written
+host_job host_feature_row "mm: kernel word write charged" ipc-tests "" kernel_word_write_is_charged
+host_job host_canary_row "mm: kernel word uncharged canary" ipc-tests kernel-word-uncharged-canary kernel_word_write_is_charged
+# A mapping that ends marks the pages its cleared leaves read as written (revoke, containment), all of them where nothing can be read, or while a leaf is in flight.
+host_job host_feature_row "mm: revoke marks only touched" ipc-tests "" revoke_marks_only_touched
+host_job host_feature_row "mm: contain marks only touched" ipc-tests "" contain_marks_only_touched
+host_job host_feature_row "mm: no state marks whole window" ipc-tests "" no_state_marks_whole_window
+host_job host_feature_row "mm: installing page survives revoke" ipc-tests "" installing_page_survives_revoke
+host_job host_feature_row "mm: pending scan keeps its bits" ipc-tests "" pending_scan_keeps_its_bits
+host_job host_canary_row "mm: unmap dirty ignored canary" ipc-tests unmap-dirty-ignored-canary revoke_marks_only_touched
+host_job host_canary_row "mm: unmap dirty ignored canary (whole)" ipc-tests unmap-dirty-ignored-canary no_state_marks_whole_window
+host_job host_canary_row "mm: unmap all dirty canary" ipc-tests unmap-all-dirty-canary revoke_marks_only_touched
+host_job host_canary_row "mm: scan unmarked canary (end)" ipc-tests scan-unmarked-canary pending_scan_keeps_its_bits
+host_job host_feature_row "mm: munmap marks only touched" ipc-tests "" munmap_marks_only_touched
+host_job host_feature_row "mm: held window is all dirty" ipc-tests "" held_window_is_all_dirty
+host_job host_feature_row "mm: kernel pins refuse file pages" ipc-tests "" kernel_pins_refuse_files
+host_job host_canary_row "mm: span file page canary" ipc-tests span-file-page-canary kernel_pins_refuse_files
+# A store of the kernel's own into a mapped page marks the leaf the write-back reads.
+host_job host_feature_row "arch api: kernel store sets state" arch-api-tests "" kernel_store_sets_state
+host_job host_feature_row "arch api: kernel store without state" arch-api-tests "" kernel_store_without_state
+# A copy section never waits for a word another CPU parked: that CPU's shootdown waits for the section (parked-walk-waits-canary: the nofault walk waits as the fault walk does).
+host_job host_canary_row "mm: parked run walk canary" syscall-tests parked-walk-waits-canary section_skips_parked_member
+host_job thp_host_canary_row "mm: parked block walk canary" parked-walk-waits-canary section_skips_parked_block
+host_job host_canary_row "mm: parked copy waits outside canary" syscall-tests parked-walk-waits-canary copy_waits_outside_section
+# Dirty state by fault where the CPU keeps none: a store to a leaf the write-back cleaned faults, the handler sets the state, the kernel's own store and the harvest follow the same flag.
+host_job host_feature_row "arch api: fault sets dirty once" arch-api-tests "" fault_sets_dirty_once
+host_job host_feature_row "arch api: fault skips cow leaf" arch-api-tests "" fault_skips_cow_leaf
+host_job host_feature_row "arch api: fault skips kernel leaf" arch-api-tests "" fault_skips_kernel_leaf
+host_job host_feature_row "arch api: fault races a clear" arch-api-tests "" fault_races_a_clear
+host_job host_feature_row "arch api: fault off resolves nothing" arch-api-tests "" fault_off_resolves_nothing
+host_job host_feature_row "arch api: kernel store marks by fault" arch-api-tests "" kernel_store_marks_by_fault
+host_job host_canary_row "arch api: dirty fault ignored canary" arch-api-tests dirty-fault-ignored-canary fault_sets_dirty_once
+host_job host_canary_row "arch api: dirty fault cow canary" arch-api-tests dirty-fault-cow-canary fault_skips_cow_leaf
+host_job host_canary_row "arch api: store flag hw only canary" arch-api-tests store-flag-hw-only-canary kernel_store_marks_by_fault
+host_job host_feature_row "trap: dirty fault asked for a write" trap-tests "" dirty_asked_on_write_only
+# The per-page state of an object answers what a plain model of it answers.
+host_job host_feature_row "mm: page map matches its model" ipc-tests "" page_map_matches_its_model
+host_job host_canary_row "mm: page map out bit lost canary" ipc-tests page-map-out-bit-lost-canary page_map_matches_its_model
+# An object of more than 64 pages: its page map is a tree, the Domain pays it, a failed node gives everything back, and the map and its leaves are whole.
+host_job host_feature_row "mm: large map matches its model" ipc-tests "" large_map_matches_its_model
+host_job host_canary_row "mm: page map inline only canary" ipc-tests page-map-inline-only-canary large_map_matches_its_model
+host_job host_feature_row "mm: sparse map spans a GiB" ipc-tests "" sparse_map_spans_a_gib
+host_job host_feature_row "mm: failed node gives everything back" ipc-tests "" failed_node_gives_everything_back
+host_job host_feature_row "mm: page map is the Domains" ipc-tests "" page_map_is_the_domains
+host_job host_feature_row "mm: object past one run maps whole" syscall-tests "" multi_run_object_maps_whole
+host_job host_canary_row "mm: page map inline only canary (map)" syscall-tests page-map-inline-only-canary multi_run_object_maps_whole
+# The object table grows a segment at a time, and an index keeps its generation through it.
+host_job host_feature_row "mm: object table grows" ipc-tests "" object_table_grows
+host_job host_canary_row "mm: memobj table fixed canary" ipc-tests memobj-table-fixed-canary object_table_grows
+host_job host_feature_row "mm: old reference stays stale after growth" ipc-tests "" old_reference_stale_after_growth
+# A file is one cache object, a process maps several ranges of it, and a Domain that streams one gives back its own pages.
+host_job host_feature_row "mm: large file is one object" syscall-tests "" large_file_is_one_object
+host_job host_canary_row "mm: cache window split canary" syscall-tests cache-window-split-canary large_file_is_one_object
+host_job host_feature_row "mm: two ranges of a file" syscall-tests "" two_ranges_of_a_file
+host_job host_feature_row "mm: stream keeps to its share" syscall-tests "" stream_keeps_to_its_share
+host_job host_canary_row "mm: cache share ignored canary" syscall-tests cache-share-ignored-canary stream_keeps_to_its_share
+host_job host_feature_row "mm: walks and cuts agree" ipc-tests "" walks_and_cuts_agree
+host_job host_feature_row "mm: wide unmap marks its parts" ipc-tests "" wide_unmap_marks_its_parts
+# Readahead: windows double for a reader in order, a random one reads a page at a time, waste shrinks them, and bytes read before a cut are not cached after it.
+host_job host_feature_row "mm: windows double in order" ipc-tests "" windows_double_in_order
+host_job host_canary_row "mm: readahead off canary" ipc-tests readahead-off-canary windows_double_in_order
+host_job host_feature_row "mm: random reads take one page" ipc-tests "" random_reads_take_one_page
+host_job host_feature_row "mm: waste shrinks the windows" ipc-tests "" waste_shrinks_the_windows
+host_job host_canary_row "mm: readahead waste ignored canary" ipc-tests readahead-waste-ignored-canary waste_shrinks_the_windows
+host_job host_feature_row "mm: no old bytes after a cut" ipc-tests "" cut_discards_old_bytes
+host_job host_canary_row "mm: fill after cut canary" ipc-tests fill-after-cut-canary cut_discards_old_bytes
+host_job host_feature_row "mm: readahead stays in the mapping" ipc-tests "" readahead_stays_in_the_mapping
 } # gate rows
 
 # gate-slot: host_cfg_row 760
@@ -718,6 +841,49 @@ hv_host_canary_row() { # <label> <feature> <test fn>
 gate_rows_shm_monitor_worst_case_canary() {
 host_job hv_host_canary_row "shm: monitor worst case canary" mm-rmap-missing-canary \
     a_space_maps_as_many_objects_as_it_has_records_and_ends_without_freeing_them
+} # gate rows
+
+# gate-slot: anon_run_host_row 10
+gate_rows_anon_run_host_row() {
+# The anon_runs rows return at once without Kconfig MM_ANON_RUNS, so they run on a cell that has it on (a riscv64 robot cell, which no Kconfig default turns it on in).
+anon_run_host_cfg() { # anon_run_host_cfg <file>
+    cp "${REPO_ROOT}/config/defconfigs/${GATE_LX_ROBOT_DEFC_RV}.config" "$1"
+    echo 'CONFIG_MM_ANON_RUNS=y' >>"$1"
+    (cd "$REPO_ROOT" && KCONFIG_CONFIG="$1" python3 -m olddefconfig >/dev/null 2>&1) && grep -q '^CONFIG_MM_ANON_RUNS=y$' "$1"
+}
+anon_run_host_row() { # <label>
+    local out cfg="$AZOS_OUT/build/anon-run-host.config"
+    ci_tier_skips "$1" && return 0
+    printf "  %-26s" "${1}..."
+    anon_run_host_cfg "$cfg" || { bad; echo "      $cfg lost MM_ANON_RUNS"; return; }
+    KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/syscall-tests-anon-run" \
+        host_cargo out "${REPO_ROOT}/tests/host/syscall-tests" test --release -- --nocapture anon_runs
+    if echo "$out" | qgrep -q "NOT RUN"; then
+        bad; echo "      a test skipped itself: the cell lost MM_ANON_RUNS"
+    elif echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
+    else
+        bad; echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
+    fi
+}
+anon_run_host_canary_row() { # <label> <feature> <test fn>
+    local cfg="$AZOS_OUT/build/anon-run-host-canary.config"
+    ci_tier_skips "$1" && return 0
+    anon_run_host_cfg "$cfg" || { printf "  %-26s" "${1}..."; bad; echo "      $cfg lost MM_ANON_RUNS"; return; }
+    KCONFIG_CONFIG="$cfg" host_canary_row "$1" syscall-tests "$2" "$3"
+}
+} # gate rows
+
+# gate-slot: anon_run_host_row 20
+gate_rows_anon_run_host_suite() {
+host_job anon_run_host_row "anon runs: host suite, runs on"
+host_job anon_run_host_canary_row "anon runs: no run taken canary" anon-run-off-canary anon_fault_maps_whole_run
+host_job anon_run_host_canary_row "anon runs: fork keeps a run canary" fork-run-kept-canary fork_splits_a_run
+host_job anon_run_host_canary_row "anon runs: reclaim refused a run canary" reclaim-run-kept-canary reclaim_takes_run_members
+host_job anon_run_host_canary_row "anon runs: teardown frees the base canary" teardown-run-base-canary teardown_frees_each_member
+host_job anon_run_host_canary_row "anon runs: split before the lock canary" reclaim-split-early-canary reclaim_split_follows_checks
+host_job anon_run_host_canary_row "anon runs: parked member read raw canary" contig-run-raw-read-canary change_waits_for_parked_member
+host_job anon_run_host_canary_row "anon runs: refused split unshot canary" reclaim-refused-split-unshot-canary refused_take_shoots_split
+host_job anon_run_host_canary_row "anon runs: parked return canary" contig-run-parked-return-canary change_ends_when_run_parked
 } # gate rows
 
 # gate-slot: domain_host_row 180
@@ -755,6 +921,37 @@ gate_rows_budget_keep_the_base_canary() {
 # (PageBudget::base). budget-keep-grown-canary: from the grown limit.
 host_job host_canary_row "budget: keep the base canary" mm-tests budget-keep-grown-canary \
     the_base_is_the_declared_limit_not_the_grown_one
+} # gate rows
+
+# gate-slot: age_table_host_row 10
+gate_rows_age_table_host_row() {
+# The age table takes its records from the page allocator (syscall-tests age_table.rs). The test skips itself without MM_RECLAIM_COMPRESS and says so; the row runs it on a cell that has it and refuses a skip.
+age_table_host_row() { # <label>
+    local out cfg="$AZOS_OUT/build/age-table-host.config"
+    ci_tier_skips "$1" && return 0
+    printf "  %-26s" "${1}..."
+    zpool_host_cfg "$cfg" || { bad; echo "      $cfg lost MM_RECLAIM_COMPRESS"; return; }
+    KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/syscall-tests-age-table" \
+        host_cargo out "${REPO_ROOT}/tests/host/syscall-tests" test --release -- --nocapture age_table
+    if echo "$out" | qgrep -q "NOT RUN"; then
+        bad; echo "      the test skipped itself: the cell lost MM_RECLAIM_COMPRESS"
+    elif echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
+    else
+        bad; echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
+    fi
+}
+} # gate rows
+
+# gate-slot: age_table_host_row 20
+gate_rows_age_table_host_suite() {
+host_job age_table_host_row "age table: host suite, compression on"
+} # gate rows
+
+# gate-slot: domain_host_row 305
+gate_rows_age_table_fixed_canary() {
+# The age table is sized from the RAM (aging::chunks_for). age-table-fixed-canary: the minimum, whatever the RAM.
+host_job host_canary_row "age table: sized from the RAM canary" mm-tests age-table-fixed-canary \
+    age_table_follows_the_ram
 } # gate rows
 
 # gate-slot: domain_host_row 330
@@ -834,6 +1031,86 @@ host_job host_canary_row "mm: swap Busy spins the fault canary" mm-tests swap-bu
 gate_rows_mm_storm_cut_short_stops_canary() {
 host_job host_canary_row "mm: storm cut short stops canary" mm-tests storm-no-resume-canary \
     a_storm_cut_short_by_a_full_pool_goes_on_below_high
+host_job host_canary_row "mm: reclaim kick ignored canary" mm-tests reclaim-kick-ignored-canary \
+    low_free_raises_kick_once
+host_job host_canary_row "mm: storm own limit only canary" mm-tests storm-own-limit-only-canary \
+    global_storm_ignores_own_limit
+host_job host_canary_row "mm: alloc no wait canary" mm-tests alloc-no-wait-canary \
+    alloc_waits_before_enomem
+host_job host_canary_row "mm: rt alloc waits canary" mm-tests rt-alloc-waits-canary \
+    rt_alloc_never_waits
+host_job host_canary_row "mm: reclaim stale pass canary" mm-tests reclaim-stale-pass-canary \
+    waiter_needs_a_later_pass
+host_job host_canary_row "mm: full wait queue spins canary" mm-tests alloc-full-queue-spins-canary \
+    full_queue_waiter_naps
+host_job host_canary_row "mm: numa node ignored canary" mm-tests numa-node-ignored-canary \
+    node_request_served_there
+host_job host_canary_row "mm: numa node unchecked canary" mm-tests numa-node-unchecked-canary \
+    bad_firmware_node_is_zero
+host_job host_canary_row "mm: numa merge across canary" mm-tests numa-merge-across-canary \
+    no_block_spans_two_nodes
+host_job host_canary_row "mm: numa domain sparse canary" mm-tests numa-domain-sparse-canary \
+    sparse_domains_get_dense_nodes
+host_job host_canary_row "mm: numa one lock canary" mm-tests numa-one-lock-canary \
+    nodes_have_their_own_lock
+host_job host_canary_row "mm: numa home ignored canary" mm-tests numa-home-ignored-canary \
+    chains_start_at_home_node
+host_job host_canary_row "mm: numa limit ignored canary" mm-tests numa-limit-ignored-canary \
+    runs_below_a_limit
+host_job host_canary_row "mm: numa freeze ignored canary" mm-tests numa-freeze-ignored-canary \
+    total_holds_other_nodes_off
+host_job host_canary_row "mm: numa cpu id ignored canary" mm-tests numa-cpu-id-ignored-canary \
+    cpus_follow_firmware_ids
+host_job host_canary_row "mm: reclaim level judged canary" mm-tests reclaim-level-judged-canary \
+    crowded_pass_not_held_off
+host_job host_canary_row "mm: compact moves pinned canary" mm-tests compact-moves-pinned-canary \
+    pinned_frame_never_moved
+host_job host_canary_row "mm: compact copy first canary" mm-tests compact-copy-first-canary \
+    migration_shoots_before_copy
+host_job host_canary_row "mm: swap path attach canary" mm-tests swap-path-attach-canary \
+    swap_needs_the_capability
+host_job host_canary_row "mm: swap extent unchecked canary" mm-tests swap-extent-unchecked-canary \
+    extent_past_partition_refused
+host_job host_canary_row "mm: swap key reuse canary" mm-tests swap-key-reuse-canary \
+    attach_draws_fresh_key
+host_job host_canary_row "mm: swap detach no drain canary" mm-tests swap-detach-no-drain-canary \
+    detach_drains_before_unfreeze
+host_job host_canary_row "mm: swap detach closes first canary" mm-tests swap-detach-closes-first-canary \
+    detach_looks_before_it_stops
+host_job host_canary_row "mm: swap detach waits forever canary" mm-tests swap-detach-waits-forever-canary \
+    give_up_keeps_the_area
+host_job host_canary_row "mm: swap detach stays closing canary" mm-tests swap-detach-stays-closing-canary \
+    give_up_keeps_the_area
+host_job host_canary_row "mm: swap detach keeps key canary" mm-tests swap-detach-keeps-key-canary \
+    detach_wipes_the_cipher
+host_job host_canary_row "mm: swap hold lets steps in canary" mm-tests swap-hold-lets-steps-in-canary \
+    held_area_takes_no_step
+host_job host_canary_row "mm: swap hold no drain canary" mm-tests swap-hold-no-drain-canary \
+    hold_waits_for_the_medium
+host_job host_canary_row "mm: placed run block only canary" mm-tests buddy-run-block-only-canary \
+    placed_run_reaches_every_start
+host_job host_canary_row "mm: compact give-up free canary" mm-tests compact-free-giveup-canary \
+    refused_lift_restores_block
+host_job host_canary_row "mm: stall not counted canary" mm-tests stall-not-counted-canary \
+    some_counts_wall_time
+host_job host_canary_row "mm: stall old seat canary" mm-tests stall-old-seat-canary \
+    old_seat_spares_new_domain
+host_job host_canary_row "mm: stall average stalls canary" mm-tests stall-average-stalls-canary \
+    average_reaches_zero
+host_job host_canary_row "mm: stall wait not counted canary" mm-tests stall-not-counted-canary \
+    waiting_task_counts_as_stalled
+host_job host_group_row "mm: heap memory tags (model)" mm-tests kheap_tags_tests
+host_job host_canary_row "mm: heap retag off canary" mm-tests mte-retag-off-canary \
+    free_retags_the_block
+host_job host_canary_row "mm: heap neighbour tag canary" mm-tests mte-neighbour-canary \
+    neighbours_never_share_a_tag
+host_job host_group_row "mm: swap hold" mm-tests swap_hold_tests
+host_job host_canary_row "mm: swap claim shared canary" mm-tests swap-claim-shared-canary \
+    a_second_call_is_busy
+host_job host_canary_row "mm: swap hold any row canary" mm-tests swap-hold-any-row-canary \
+    a_foreign_row_keeps_out
+host_job host_canary_row "mm: compact merge any canary" mm-tests compact-merge-any-canary \
+    frame_freed_midway_stays_out
 host_job host_canary_row "mm: restore loses its slot to a store canary" mm-tests swap-no-restore-slot-canary \
     a_store_does_not_take_the_slot_a_restore_made_room_in
 host_job host_canary_row "mm: budget racy charge canary" mm-tests budget-racy-charge-canary \
@@ -866,6 +1143,12 @@ host_job host_canary_row "budget: pressure flaps canary" mm-tests pressure-flap-
     an_oscillation_around_a_watermark_is_one_change
 host_job host_canary_row "budget: restore refused canary" mm-tests budget-restore-refused-canary \
     a_promised_restore_is_charged_at_and_over_the_limit
+host_job host_canary_row "last resort: kills while service alive canary" mm-tests kernel-kills-while-service-alive-canary \
+    timely_service_keeps_kernel_out
+host_job host_canary_row "last resort: frozen silence counts canary" mm-tests last-resort-hold-noop-canary \
+    frozen_service_not_silent
+host_job host_canary_row "last resort: sleep gap counts canary" mm-tests last-resort-gap-ignored-canary \
+    sleep_between_looks_restarts_deadline
 } # gate rows
 
 # gate-slot: noext_host_row 220
@@ -1007,7 +1290,7 @@ gate_rows_x86_ktest_row_pks() {
     # purpose. The canary skips the lock: the early ktest fails.
     x86_ktest_row_pks() { KCFG_TAG=pks KCFG_LINE="CONFIG_X86_PKS_PROBE=y" x86_ktest_row_cfgline "$@"; }
     par "ktest pt-protection (x86)" x86_ktest_row_pks "ktest pt-protection (x86)" "" "" "" "" \
-        $'^\\[MM\\] page tables: kernel-root tables write-protected \\([0-9]+ pool pages\n^ok [0-9]+ - mm_pt_pool_is_write_protected$\n^ok [0-9]+ - mm_pt_pool_is_write_protected_on_every_cpu$\n^ok [0-9]+ - mm_pt_pool_refuses_a_store_outside_a_window$'
+        $'^\\[MM\\] page tables: kernel-root tables write-protected \\([0-9]+ pool pages\n^ok [0-9]+ - mm_pt_pool_is_write_protected$\n^ok [0-9]+ - mm_pt_pool_is_write_protected_on_every_cpu$\n^ok [0-9]+ - mm_pt_pool_refuses_a_store_outside_a_window$\n^ok [0-9]+ - mm_pt_protection_is_recorded$'
 } # gate rows
 
 # gate-slot: irq_order_row 20
@@ -1083,7 +1366,7 @@ gate_rows_dma_contig_row() {
             log="$CI_LOG_DIR/${slug}.log"; rm -f "$log"; crashed=""
             par_ready
             if [ "$isa" = rv ]; then
-                "$QEMU" -machine virt -nographic -bios default -kernel "$kimg" -smp 2 \
+                "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp 2 \
                     -global virtio-mmio.force-legacy=false \
                     -drive file="$img",if=none,format=raw,id=hd0 \
                     -device virtio-blk-device,drive=hd0 </dev/null >"$log" 2>&1 &
@@ -1151,7 +1434,7 @@ gate_rows_trace_wx_row() {
             kbuild "qemu,trace-wx-canary" || { bad; echo "      riscv64 canary kernel did not build"; return; }
             cp "$KERNEL" "$kimg"
             par_ready
-            "$QEMU" -machine virt -nographic -bios default -smp 4 -kernel "$kimg" </dev/null >"$log" 2>&1 &
+            "$QEMU_RV" -machine virt -nographic -bios default -smp 4 -kernel "$kimg" </dev/null >"$log" 2>&1 &
         else
             a64_kbuild "qemu,trace-wx-canary" || { bad; echo "      aarch64 canary kernel did not build"; return; }
             cp "$A64_IMG" "$kimg"
@@ -1247,27 +1530,6 @@ gate_rows_boot_x86_64_desktop_reaches_the_shell() {
         "$ush_desk_script" 150 "has the console" "desktop-ok"
 } # gate rows
 
-# gate-slot: linux_busybox_shared_offset_canary_ush_isa 10
-gate_rows_linux_busybox_shared_offset_canary_ush_isa() {
-            # Two subshells write one inherited descriptor in turn (the main
-            # row's `bbfork-2`: two lines). Canary
-            # `fd-private-offset-busybox-canary` (private offsets): the second
-            # subshell overwrites the first's line, one line is left.
-            USH_DISK=busybox USH_FORBID="$RECOVERY_PROMPT_RE" par_row ushell_row "linux: busybox shared offset canary ($ush_isa)" "$ush_isa" "$ush_feat,fd-private-offset-busybox-canary" FAIL \
-                "$bb_count_cmd" 150 \
-                "bbfork-2"
-} # gate rows
-
-# gate-slot: linux_fork_past_the_row_s_instances_ush_isa 10
-gate_rows_linux_fork_past_the_row_s_instances_ush_isa() {
-                USH_DISK=busybox USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|SECCOMP" par_row ushell_row "linux: fork past the row's instances ($ush_isa)" "$ush_isa" "$ush_feat,linux-busybox-test" PASS \
-                    "$fork_cap_script" 150 \
-                    "can't fork" "fork-cap-done"
-                USH_DISK=busybox USH_FORBID="$RECOVERY_PROMPT_RE" par_row ushell_row "linux: fork instances canary ($ush_isa)" "$ush_isa" "$ush_feat,linux-busybox-test,fork-row-instance-canary" FAIL \
-                    "$fork_cap_script" 150 \
-                    "can't fork" "fork-cap-done"
-} # gate rows
-
 # gate-slot: mm_halt_row 10
 gate_rows_mm_halt_row() {
     # A failed read-back of the page table stops the boot: the kernel text
@@ -1287,10 +1549,7 @@ gate_rows_mm_halt_row() {
         par_ready
         while [ $(qemu_count) -ge 4 ]; do sleep 2; done
         case "$isa" in
-        rv) local -a cpu=()
-            # The alias needs a slide; a boot that continues also needs a seeded entropy pool.
-            if [ "$can" = data-alias-keep ] || [ "$expect" = FAIL ]; then cpu=(-cpu rv64,zkr=on); fi
-            "$QEMU" -machine virt -nographic -bios default ${cpu[@]+"${cpu[@]}"} -kernel "$kimg" -smp 4 -append "canary=$can" </dev/null >"$log" 2>&1 & ;;
+        rv) "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp 4 -append "canary=$can" </dev/null >"$log" 2>&1 & ;;
         arm) "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 4 -nographic -kernel "$kimg" -append "canary=$can" </dev/null >"$log" 2>&1 & ;;
         esac
         pid=$!
@@ -1372,6 +1631,7 @@ host_row_reclaim_judge() {
     if out="$(python3 "$REPO_ROOT/tools/gate/reclaim_row.py" --self-test 2>&1)"; then ok; else bad; printf '%s\n' "$out" | sed 's/^/      /'; fi
 }
 par "reclaim: the row's judge" host_row_reclaim_judge
+par -s "reclaim: aarch64 compaction clears a block" reclaim_row aarch64 compact "reclaim: aarch64 compaction clears a block"
 } # gate rows
 
 # gate-slot: reclaim_rc_isa_past_ram_swap_purge_pressure 10
@@ -1384,4 +1644,17 @@ gate_rows_reclaim_rc_isa_past_ram_swap_purge_pressure() {
 # gate-slot: reclaim_aarch64_rc_case 10
 gate_rows_reclaim_aarch64_rc_case() {
     par -s "reclaim: aarch64 $rc_case" reclaim_row aarch64 "$rc_case" "reclaim: aarch64 $rc_case"
+} # gate rows
+
+# gate-slot: thp_host_row 110
+gate_rows_compact_pass_canaries() {
+    local cfg="$AZOS_OUT/build/thp-host-mutants.config"
+    thp_host_cfg "$cfg" || { bad; echo "      $cfg lost MM_THP_RESV"; return; }
+    KCONFIG_CONFIG="$cfg" host_job mutant_row "mm: compaction pass moves a pinned space canary" compact-pass-ignores-pinned
+    KCONFIG_CONFIG="$cfg" host_job mutant_row "mm: compaction pass moves a page without its bytes canary" compact-pass-no-copy
+} # gate rows
+
+# gate-slot: host_cfg_row 350
+gate_rows_file_page_under_the_old_name_canary() {
+host_job mutant_row "file: a page read under the old name is kept canary" memobj-fill-of-the-old-name
 } # gate rows

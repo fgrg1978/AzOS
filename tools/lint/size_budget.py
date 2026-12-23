@@ -9,7 +9,7 @@ Each group is the sum of the ELF's output sections whose name starts with it
 .data.ro_after_init and .data), plus riscv's small-data twins (.srodata,
 .sdata, .sbss), as `llvm-size -A` reports them. The ELF is a build of a
 pinned configuration (`make size-check` builds the robot gate cell
-config/defconfigs/robot-sbc-riscv64-dev+qemu+linux+gui.config,
+config/defconfigs/robot-sbc-riscv64-dev+qemu+native+gui.config,
 never the developer's .config), so the number does not depend on who runs it.
 
 tools/lint/size_budget.tsv: `label<TAB>group<TAB>bytes` lines and one
@@ -254,7 +254,7 @@ NAMED_BUFFERS = (
     ("azos_mm::pmm::PCP", "per-hart frame caches (PCP)"),
     ("cap_store::CAP_TABLES", "capability tables (CAP_TABLES)"),
     ("cmd_exec::ELF_BUF", "shell exec buffer (ELF_BUF)"),
-    ("handlers::EXEC_BOUNCE", "exec bounce buffer (EXEC_BOUNCE)"),
+    ("exec_bounce::EXEC_BOUNCE", "exec bounce slots (EXEC_BOUNCE)"),
 )
 HWCLASSES = ("EMBEDDED", "SBC", "DESKTOP", "SERVER")
 

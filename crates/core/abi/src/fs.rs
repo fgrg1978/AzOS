@@ -6,6 +6,7 @@
 //! `azos_linux_abi`.
 
 use crate::cap::CapPerms;
+use crate::error::Status;
 use crate::syscall_nr::{STAT_BYTES, STAT_OFF_ATIME, STAT_OFF_CTIME, STAT_OFF_KIND, STAT_OFF_MTIME, STAT_OFF_RIGHTS, STAT_OFF_SIZE};
 
 /// How `NODE_OPENAT` opens a name: a bit set, at least one of `READ` and
@@ -86,6 +87,90 @@ impl core::ops::BitOr for OpenFlags {
     }
 }
 
+/// Where a read or a write of an open file lands: `w2` of `NODE_READ` and
+/// `NODE_WRITE`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Place {
+    /// At this offset, at most [`OFFSET_MAX`]. No cursor is read or moved, so
+    /// two of them on one handle run side by side. A write through a handle
+    /// opened `APPEND` refuses it: such a handle only adds.
+    At(u64),
+    /// At the end the file has when the bytes land. Writes only.
+    End,
+    /// At the place the programs of a Linux layer share in one open file
+    /// (`dup`, `fork`, `execve`), which moves past the bytes. The foreign
+    /// ABI's, with `NODE_SEEK`: `Unsupported` to a thread that registered no
+    /// foreign entry. A native library keeps a [`Cursor`].
+    Cursor,
+}
+
+/// The largest offset a [`Place::At`] names.
+pub const OFFSET_MAX: u64 = i64::MAX as u64;
+/// The word of [`Place::End`].
+pub const FILE_END: u64 = u64::MAX - 1;
+/// The word of [`Place::Cursor`].
+pub const FILE_CURSOR: u64 = u64::MAX;
+
+impl Place {
+    /// The place a register word names, `None` for a word that names none.
+    #[inline(always)]
+    pub const fn from_word(w: u64) -> Option<Self> {
+        match w {
+            FILE_CURSOR => Some(Self::Cursor),
+            FILE_END => Some(Self::End),
+            0..=OFFSET_MAX => Some(Self::At(w)),
+            _ => None,
+        }
+    }
+
+    /// The register word. An offset past [`OFFSET_MAX`] gives a word that
+    /// names no place, never another one.
+    #[inline(always)]
+    pub const fn word(self) -> u64 {
+        match self {
+            Self::At(o) if o <= OFFSET_MAX => o,
+            Self::At(_) => OFFSET_MAX + 1,
+            Self::End => FILE_END,
+            Self::Cursor => FILE_CURSOR,
+        }
+    }
+
+    /// The place `moved` bytes into a call that began here.
+    #[inline(always)]
+    pub const fn after(self, moved: usize) -> Self {
+        match self {
+            Self::At(o) => Self::At(o.saturating_add(moved as u64)),
+            p => p,
+        }
+    }
+}
+
+/// What a rename does with an entry that has the new name: `w2` of
+/// `NODE_RENAMEAT`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u64)]
+pub enum RenameMode {
+    /// A file there is replaced.
+    Replace = 0,
+    /// The rename is refused (`Exists`).
+    NoReplace = 1,
+    /// The two entries swap names. Both have to exist.
+    Exchange = 2,
+}
+
+impl RenameMode {
+    /// The mode a register word names.
+    #[inline(always)]
+    pub const fn from_word(w: u64) -> Option<Self> {
+        match w {
+            0 => Some(Self::Replace),
+            1 => Some(Self::NoReplace),
+            2 => Some(Self::Exchange),
+            _ => None,
+        }
+    }
+}
+
 /// What a name in the tree is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[non_exhaustive]
@@ -122,6 +207,88 @@ impl NodeKind {
             Self::Stream => 3,
             Self::Other(w) => w,
         }
+    }
+}
+
+/// Bytes of a directory record before its name.
+pub const DIR_REC_HDR: usize = 24;
+/// The longest name a directory record carries.
+pub const DIR_NAME_MAX: usize = 255;
+/// The smallest buffer `NODE_READDIR` takes: one record with the longest name.
+pub const DIR_BUF_MIN: usize = (DIR_REC_HDR + DIR_NAME_MAX + 7) & !7;
+
+/// One entry of a directory, as a record of `NODE_READDIR`'s buffer carries it:
+/// `next` u64, `size` u64, the kind's word u32, the name's length u16, two zero
+/// bytes, the name, zeros up to a multiple of 8. All little endian.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DirItem<'a> {
+    /// The cookie that continues the listing after this entry.
+    pub next: u64,
+    /// Bytes (0 for a directory).
+    pub size: u64,
+    /// What the name is.
+    pub kind: NodeKind,
+    /// The whole name, with no NUL.
+    pub name: &'a [u8],
+}
+
+impl DirItem<'_> {
+    /// Bytes the record takes.
+    #[inline(always)]
+    pub const fn record_len(&self) -> usize {
+        (DIR_REC_HDR + self.name.len() + 7) & !7
+    }
+
+    /// Write the record at the start of `out`. Its length, or `None`, with
+    /// nothing written, when it does not fit whole or the name is too long.
+    pub fn put(&self, out: &mut [u8]) -> Option<usize> {
+        if self.name.len() > DIR_NAME_MAX {
+            return None;
+        }
+        let rec = out.get_mut(..self.record_len())?;
+        rec.fill(0);
+        rec[..8].copy_from_slice(&self.next.to_le_bytes());
+        rec[8..16].copy_from_slice(&self.size.to_le_bytes());
+        rec[16..20].copy_from_slice(&self.kind.word().to_le_bytes());
+        rec[20..22].copy_from_slice(&(self.name.len() as u16).to_le_bytes());
+        rec[DIR_REC_HDR..DIR_REC_HDR + self.name.len()].copy_from_slice(self.name);
+        Some(rec.len())
+    }
+}
+
+/// The records of a buffer `NODE_READDIR` filled. A record cut short or with an
+/// empty name ends it.
+#[derive(Clone, Debug)]
+pub struct DirItems<'a>(&'a [u8]);
+
+impl<'a> DirItems<'a> {
+    /// `filled` is the part of the buffer the call wrote.
+    #[inline(always)]
+    pub const fn new(filled: &'a [u8]) -> Self {
+        Self(filled)
+    }
+}
+
+impl<'a> Iterator for DirItems<'a> {
+    type Item = DirItem<'a>;
+
+    fn next(&mut self) -> Option<DirItem<'a>> {
+        let b = self.0;
+        let hdr = b.get(..DIR_REC_HDR)?;
+        let u64_at = |o: usize| {
+            let mut w = [0u8; 8];
+            w.copy_from_slice(&hdr[o..o + 8]);
+            u64::from_le_bytes(w)
+        };
+        let len = u16::from_le_bytes([hdr[20], hdr[21]]) as usize;
+        let item = DirItem {
+            next: u64_at(0),
+            size: u64_at(8),
+            kind: NodeKind::from_word(u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]])),
+            name: b.get(DIR_REC_HDR..DIR_REC_HDR + len).filter(|n| !n.is_empty())?,
+        };
+        self.0 = b.get(item.record_len()..)?;
+        Some(item)
     }
 }
 
@@ -195,5 +362,75 @@ impl Stat {
     #[inline(always)]
     pub fn writable(&self) -> bool {
         self.rights.contains(CapPerms::WRITE)
+    }
+}
+
+/// What `NODE_STAT` answers for a handle opened `APPEND`, which only adds; 0
+/// for any other.
+pub const FILE_ADDS: u64 = 1;
+
+/// Where an open file is read and written next, for the libraries whose
+/// callers expect one. The kernel keeps no such place: every call names its
+/// offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cursor {
+    at: u64,
+    /// The handle was opened `APPEND`: it takes no offset to write at.
+    adds: bool,
+}
+
+impl Cursor {
+    /// Past what was appended last. Where that is, the file says when it is asked.
+    const AT_END: u64 = u64::MAX;
+
+    /// `adds`: the handle was opened `APPEND`. Whoever did not open it asks
+    /// `NODE_STAT` once ([`FILE_ADDS`]).
+    pub const fn new(at: u64, adds: bool) -> Self {
+        Cursor { at, adds }
+    }
+
+    fn offset(&mut self, size: impl FnOnce() -> Result<u64, Status>) -> Result<u64, Status> {
+        if self.at == Self::AT_END {
+            self.at = size()?;
+        }
+        Ok(self.at)
+    }
+
+    /// Read at the place and move past the bytes. `size` answers the file's size.
+    pub fn read(&mut self, size: impl FnOnce() -> Result<u64, Status>, read: impl FnOnce(u64) -> Result<usize, Status>) -> Result<usize, Status> {
+        let at = self.offset(size)?;
+        let n = read(at)?;
+        self.at = at.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    /// Write at the place and move past the bytes. With `append`, or through a
+    /// handle that only adds, they go to the end.
+    pub fn write(&mut self, append: bool, size: impl FnOnce() -> Result<u64, Status>, write: impl FnOnce(Place) -> Result<usize, Status>) -> Result<usize, Status> {
+        if append || self.adds {
+            let n = write(Place::End)?;
+            if n > 0 {
+                self.at = Self::AT_END;
+            }
+            return Ok(n);
+        }
+        let at = self.offset(size)?;
+        let n = write(Place::At(at))?;
+        self.at = at.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    /// Move `offset` bytes from the start (`whence` 0), from here (1) or from
+    /// the end (2). The new offset; a refusal moves nothing.
+    pub fn seek(&mut self, offset: i64, whence: u32, size: impl FnOnce() -> Result<u64, Status>) -> Result<u64, Status> {
+        let from = match whence {
+            0 => 0,
+            1 => self.offset(size)?,
+            2 => size()?,
+            _ => return Err(Status::Invalid),
+        };
+        let to = i64::try_from(from).ok().and_then(|f| f.checked_add(offset)).and_then(|t| u64::try_from(t).ok());
+        self.at = to.ok_or(Status::Invalid)?;
+        Ok(self.at)
     }
 }

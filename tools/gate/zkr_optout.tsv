@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# The gate sources that boot riscv64 on the stock hart (`--no-zkr`, tools/gate/qemu_rv.py): file, TAB, count, TAB, why.
+# tools/gate/zkr_optout_lint.py: the count of each file is exact, and no other way out exists.
+tools/gate/ci/entropy.sh	1	the rows on a board with no CPU entropy source: they judge the persisted and the device seed, which a Zkr hart would hide
+tools/gate/rows/fs.sh	1	the orderly seed refresh reads the persisted seed back: a Zkr hart would seed the pool itself
+tools/gate/rows/net-stack.sh	1	the debugger reads a symbol at its link-time address: a slid image is elsewhere
+tools/gate/rows/sched.sh	1	the debugger reads a symbol at its link-time address: a slid image is elsewhere

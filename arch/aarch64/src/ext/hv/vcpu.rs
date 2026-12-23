@@ -26,7 +26,7 @@ const RESUME_BUDGET: u32 = 32;
 const PPI_HYP_TIMER: u32 = 26;
 
 /// Harts the redistributor cache covers. A hart id past this refuses the entry.
-const HARTS: usize = 64;
+const HARTS: usize = azos_limits::NR_CPUS;
 
 struct State {
     block: Block,

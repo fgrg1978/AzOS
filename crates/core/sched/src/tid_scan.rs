@@ -33,6 +33,7 @@ fn confirmed(s: &impl Slots, idx: usize, tid: u32) -> bool {
 }
 
 /// `tid` (never 0) in the first `len` slots. A wrong `hint` only costs the scan.
+/// A miss is final: a TID stays in one slot from its task's creation to its end.
 #[inline(always)]
 pub fn find(s: &impl Slots, hint: usize, tid: u32, len: usize) -> Option<Found> {
     if tid == 0 {

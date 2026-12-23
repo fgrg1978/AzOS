@@ -14,8 +14,8 @@ use core::arch::global_asm;
 // that EL2 was kept. Every PE that enters at EL2 takes this path. Without
 // `hv`, EL2 is dropped and the stub is not in the image.
 //
-// Order: VBAR_EL2 and SP_EL2 (hv only); HCR_EL2.RW plus API/APK, other bits
-// 0 (a stale TGE/E2H); CPTR_EL2 = 0x22FF (RES1, FP/SVE/SME not trapped);
+// Order: VBAR_EL2 and SP_EL2 (hv only); HCR_EL2.RW plus API/APK and EnSCXT,
+// and ATA for the tagged heap, other bits 0 (a stale TGE/E2H); CPTR_EL2 = 0x22FF (RES1, FP/SVE/SME not trapped);
 // HCRX_EL2 GCSEn 0 and TCR2En where FEAT_HCX (boot.S zeroes TCR2_EL1 under
 // the stub); CNTHCTL_EL2 physical timer for a foreign EL1 (this kernel uses
 // the virtual timer, which needs no grant); CNTVOFF_EL2 = CNTVOFF_INIT
@@ -35,7 +35,7 @@ global_asm!(r#"
 .section .text.azos_boot, "ax"
 .globl _azos_drop_to_el1
 _azos_drop_to_el1:
-    // HCR_EL2 = RW | API | APK, everything else 0. API and APK (bits 41, 40)
+    // HCR_EL2 = RW | API | APK, plus the conditional EnSCXT and ATA below. API and APK (bits 41, 40)
     // stop EL1's pointer-authentication key writes and PAC instructions from
     // trapping to EL2: with them clear, `azos_cfi_prepare`'s first
     // `msr APIAKeyLo_EL1` took EC=0x18 into the stub and the kernel never
@@ -44,6 +44,17 @@ _azos_drop_to_el1:
     // where the write is ignored.
     movz    x10, #0x300, lsl #32
     movk    x10, #0x8000, lsl #16
+    // EnSCXT (bit 53) where CSV2 >= 2: with it clear, EL1's SCXTNUM_EL0 access can trap here.
+    mrs     x11, ID_AA64PFR0_EL1
+    ubfx    x11, x11, #56, #4
+    cmp     x11, #2
+    b.lo    1f
+    orr     x10, x10, #(1 << 53)
+1:
+    // ATA (bit 56, RES0 without FEAT_MTE): with it clear EL1's tag instructions and GCR_EL1 trap to EL2. Only an image whose kernel heap asks for tags.
+.if {mte}
+    orr     x10, x10, #(1 << 56)
+.endif
     msr     HCR_EL2, x10
 
 .if {hyp_mon}
@@ -142,6 +153,10 @@ _azos_drop_to_el1:
     msr     S3_4_C1_C2_2, x11       // HCRX_EL2
 8:
 
+    // The SCXTNUM probe also saves/restores VBAR_EL1 and DAIF and writes ELR_EL1.
+    // NV is clear. VBAR_EL1 and SCXTNUM_EL0 are positive FGT bits (38 and 31).
+    // The heap writes GCR_EL1/TFSR_EL1 under ATA and its stage-1 registers
+    // with TVM/TRVM clear. Reading CNTKCTL_EL1 needs no FP or debug grant.
     // FEAT_FGT: HFGRTR_EL2, HFGWTR_EL2, HFGITR_EL2, HDFGRTR_EL2 and
     // HDFGWTR_EL2 are UNKNOWN out of reset, and a plain trap bit left set
     // traps a register or instruction EL1 uses (SCTLR_EL1, TCR_EL1, TTBRx_EL1,
@@ -244,6 +259,7 @@ _azos_drop_to_el1:
     sctlr_hi = const ((crate::sysregs::SCTLR_EL1_BOOT >> 16) & 0xFFFF) as u16,
     hv = const cfg!(all(feature = "hv", target_os = "none")) as u8,
     hyp_mon = const cfg!(all(feature = "hyp-monitor", target_os = "none")) as u8,
+    mte = const (azos_limits::KHEAP_MTE_SYNC || azos_limits::KHEAP_MTE_ASYNC) as u8,
     poe = const (!azos_limits::A64_POE_NEVER) as u8,
     pie = const (!azos_limits::A64_S1PIE_NEVER) as u8,
     npir = const crate::mmu::pie::HFGXTR_NPIR_EL1 | crate::mmu::pie::HFGXTR_NPIRE0_EL1,

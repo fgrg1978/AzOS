@@ -37,7 +37,7 @@ fn recorded(tid: u32, since: u64, verdict: Verdict, basis: Basis, site: Site) ->
 
 fn admitted(tid: u32) -> Verdict_ {
     let cap = azos_ipc::launch_cap::launch_grant_cap(tid, GRANTED, CapPerms::EXEC).ok_or("the launch grant was not minted")?;
-    let grant = launch_grant(tid, cap.raw().as_raw() as u64).map_err(|_| "the minted handle did not resolve")?;
+    let grant = launch_grant(tid, azos_syscall::caps::seal_handle(tid, cap.raw())).map_err(|_| "the minted handle did not resolve")?;
     let since = azos_decision::total();
     if decide(tid, Site::SpawnEx, Some(grant), GRANTED, &DIGEST) != Ok(Basis::Image) {
         return Err("a spawn naming the grant was refused");
@@ -130,6 +130,7 @@ azos_ktest::ktest_late! {
                 azos_abi::personality::PersonalityId::NATIVE,
                 false,
                 -1,
+                false,
             )
             .err()
         };

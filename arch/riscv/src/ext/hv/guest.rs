@@ -8,7 +8,7 @@ use core::mem::size_of;
 use azos_arch_api::{Exit as CommonExit, GuestCtx, MmioAccess, MmioDone, GUEST_FRAME_WORDS};
 
 use super::csr::{self, HSTATUS_VTW};
-use super::enter::GuestFrame;
+use super::enter::{GuestFrame, SSTATUS_SIE, SSTATUS_SPIE, SSTATUS_SPP};
 use super::fault::{self, FaultInsn};
 use super::inject::{self, hvip_level, hvip_with, VsIrq};
 use super::vscsr::VsCsrs;
@@ -122,6 +122,32 @@ pub fn finish(st: &mut VcpuState, ctx: &mut GuestCtx) -> CommonExit {
     exit
 }
 
+/// The guest's own exception behind an exit the monitor does not serve: `(cause, stval)`.
+/// A delegated cause still arrives here when firmware redirected it to HS-mode.
+/// A virtual-instruction trap is an instruction this machine does not have.
+fn guest_trap(f: &GuestFrame) -> Option<(u64, u64)> {
+    match f.scause {
+        csr::EXC_VIRTUAL_INSTRUCTION => {
+            (!cfg!(feature = "canary-guest-illegal-fatal")).then_some((csr::EXC_ILLEGAL_INSTRUCTION, f.stval))
+        }
+        c if c < 64 && csr::HEDELEG_GUEST >> c & 1 != 0 => Some((c, f.stval)),
+        _ => None,
+    }
+}
+
+/// Trap into VS-mode, as the hart does for a delegated exception.
+fn trap_into_guest(st: &mut VcpuState, cause: u64, stval: u64) {
+    let (f, vs) = (&mut st.frame, &mut st.vs);
+    let from_vs = f.sstatus & SSTATUS_SPP != 0;
+    let was_on = vs.vsstatus & SSTATUS_SIE != 0;
+    vs.vsstatus &= !(SSTATUS_SIE | SSTATUS_SPIE | SSTATUS_SPP);
+    vs.vsstatus |= if was_on { SSTATUS_SPIE } else { 0 } | if from_vs { SSTATUS_SPP } else { 0 };
+    (vs.vsepc, vs.vscause, vs.vstval) = (f.sepc, cause, stval);
+    // An exception enters at the base in either `vstvec` mode.
+    f.sepc = vs.vstvec & !3;
+    f.sstatus |= SSTATUS_SPP;
+    f.rearm();
+}
 
 pub trait Hart {
     fn irqs_off(&mut self) -> bool;
@@ -130,6 +156,11 @@ pub trait Hart {
     fn hart_id(&mut self) -> u64;
     /// GEILEN. 0 means none, or guest files are not wired.
     fn guest_files(&mut self) -> u32 {
+        0
+    }
+    /// Note that `vcpu` ([`vcpu_tag`]) enters on `hart` now, and return who did before it. 0: unknown.
+    fn swap_vcpu(&mut self, hart: u64, vcpu: u64) -> u64 {
+        let _ = (hart, vcpu);
         0
     }
     /// `clear` drops the previous owner's state, then the `msi` identities are pending.
@@ -184,6 +215,11 @@ fn fill_trap_info<H: Hart>(h: &mut H, f: &mut GuestFrame) {
     }
 }
 
+/// Never 0.
+fn vcpu_tag(ctx: &GuestCtx) -> u64 {
+    1 << 63 | u64::from(ctx.vmid) << 8 | u64::from(ctx.vcpu)
+}
+
 /// The hart id is read with interrupts off, so `last_hart` is the hart the guest actually ran on.
 ///
 /// # Safety
@@ -197,7 +233,10 @@ pub unsafe fn enter_vcpu<H: Hart>(h: &mut H, ctx: &mut GuestCtx, hgatp: u64) -> 
         h.irqs_restore(irqs_were_on);
         return CommonExit::InvalidState;
     }
-    let prep = begin(&mut st, ctx, hart);
+    let mut prep = begin(&mut st, ctx, hart);
+    // The vCPUs of a VM share its VMID, and each one's kernel tags its address spaces as if the hart were its own.
+    let me = vcpu_tag(ctx);
+    prep.flush |= h.swap_vcpu(hart, me) != me && !cfg!(feature = "canary-guest-tlb-shared");
     let exit = enter_loop(h, &mut st, ctx, hart, hgatp, prep);
     store(ctx, &st);
     h.irqs_restore(irqs_were_on);
@@ -247,6 +286,11 @@ fn enter_loop<H: Hart>(
             st.frame.rearm();
             continue;
         }
+        if let (CommonExit::Other(_), Some((cause, stval))) = (exit, guest_trap(&st.frame)) {
+            trap_into_guest(st, cause, stval);
+            // Out to the monitor's loop, which looks at a stop before it enters again.
+            return CommonExit::HostInterrupt;
+        }
         return exit;
     }
 }
@@ -264,8 +308,17 @@ fn bind_file<H: Hart>(h: &mut H, st: &mut VcpuState, ctx: &GuestCtx, hart: u64) 
 #[cfg(target_arch = "riscv64")]
 pub struct Csr;
 
+/// Per hart: the [`vcpu_tag`] that entered on it last.
+#[cfg(target_arch = "riscv64")]
+static LAST_VCPU: [core::sync::atomic::AtomicU64; azos_limits::NR_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; azos_limits::NR_CPUS];
+
 #[cfg(target_arch = "riscv64")]
 impl Hart for Csr {
+    fn swap_vcpu(&mut self, hart: u64, vcpu: u64) -> u64 {
+        // Only this hart touches its word, with interrupts off.
+        LAST_VCPU.get(hart as usize).map_or(0, |w| w.swap(vcpu, core::sync::atomic::Ordering::Relaxed))
+    }
     fn irqs_off(&mut self) -> bool {
         csr_clear_sie()
     }
@@ -361,7 +414,7 @@ unsafe extern "C" {
 /// H is available. `hgatp` names a live G-stage root. `sstatus.SIE` is clear.
 #[cfg(target_arch = "riscv64")]
 unsafe fn run(st: &mut VcpuState, hgatp: u64, vmid: u16, flush: bool) {
-    use super::{enter, gstage, probe, vscsr::VmCtl};
+    use super::{enter, gstage, probe, vscsr::{write_ctl, VmCtl}};
     use gstage::Fence;
 
     let caps = inject::caps(st.vsfile != 0);
@@ -370,7 +423,7 @@ unsafe fn run(st: &mut VcpuState, hgatp: u64, vmid: u16, flush: bool) {
     let (counteren, envcfg) = (read_csr_scounteren(), read_csr_senvcfg());
     // SAFETY: the caller's contract; the hart is H-capable, `ctl` names its VM.
     unsafe {
-        VmCtl::new(hgatp, st.htimedelta, caps).load();
+        VmCtl::new(hgatp, st.htimedelta, caps).load_with(|a, v| write_ctl(a, v));
         let fence = gstage::fence_for(flush, vmid, probe::vmid_bits_cached(), gstage::MAX_VMID);
         gstage::issue(fence);
         // The guest's own tables may have changed under this VMID, on the hart it last ran on.

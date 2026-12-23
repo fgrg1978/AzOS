@@ -3,15 +3,19 @@
 //! `SYS_SPAWN_EX` and `LOG_CONSOLE_WAIT`. Every wait is a `Timer` with a short ceiling, woken early by a TID wake, and re-tested after. A wake that lands first is stamped, so the block returns at once. The ceiling bounds a lost wake.
 
 use azos_abi::cap::ty;
-use azos_abi::cap::CapHandle;
 use azos_abi::error::Status;
 use azos_abi::ushell::{
-    layout_startup, count_cstrs, role_set, Role, RoleEntry, SpawnReq, CONSOLE_WAIT_FOREVER,
-    SPAWN_ARGV_MAX, SPAWN_CWD_MAX, SPAWN_ENV_MAX, SPAWN_F_CONSOLE_IN, SPAWN_F_DIE_WITH_PARENT,
-    SPAWN_F_USER, STARTUP_ROLES,
+    startup_size, Move, role_set, Role, RoleEntry, SpawnReq, CONSOLE_WAIT_FOREVER,
+    SPAWN_F_CONSOLE_IN, SPAWN_F_DIE_WITH_PARENT,
+    SPAWN_F_USER, ROLE_NONE,
 };
 use azos_time::{now, TIMER_FREQ};
 use azos_sched::WaitReason;
+
+use crate::name_lease::NameAndPath;
+
+/// The buffer of a spawn's [`NameAndPath`] with the image's normal absolute path.
+const IMAGE_PATH: usize = 1;
 
 /// `SAFETY_EXEC_REFUSED` action code for a `SYS_SPAWN_EX` refused because the
 /// caller holds no `Cap<Launch>` for the image. 4 is "no topology row"
@@ -34,19 +38,7 @@ pub(crate) fn park_until(deadline: u64) {
     azos_sched::task_block(WaitReason::Timer(deadline));
 }
 
-/// Should an interruptible wait end with `Interrupted` now? A stop request
-/// (`SYS_STOP`), or, for a Linux task, a signal its mask does not block
-/// (it is delivered at this call's return to user mode).
-pub(crate) fn stop_requested() -> bool {
-    if azos_sched::scheduler::current_stop_request().is_some() {
-        return true;
-    }
-    #[cfg(feature = "personality-linux")]
-    if azos_sched::scheduler::signal::current_deliverable() {
-        return true;
-    }
-    false
-}
+pub(crate) use crate::sleep::stop_requested;
 
 /// Is `[ptr, ptr+len)` writable user memory? Checked by writing zeros, before
 /// anything is consumed that a failed copy-out would lose.
@@ -99,6 +91,10 @@ pub fn sys_console_wait(buf: u64, len: u64, timeout_ns: u64, a3: u64) -> i64 {
     } else {
         now().saturating_add(azos_abi::time::ns_to_ticks_ceil(timeout_ns, TIMER_FREQ))
     };
+    let input_wait = azos_sched::hung::ON && want != 0 && timeout_ns == CONSOLE_WAIT_FOREVER;
+    if input_wait {
+        uart::INPUT_READER.store(me, core::sync::atomic::Ordering::Release);
+    }
     azos_sched::scheduler::set_current_waits_child(true);
     let rc = loop {
         if stop_requested() || azos_sched::scheduler::has_exit_note(me) {
@@ -140,6 +136,9 @@ pub fn sys_console_wait(buf: u64, len: u64, timeout_ns: u64, a3: u64) -> i64 {
             uart::rx_waiter_disarm();
         }
     };
+    if input_wait {
+        let _ = uart::INPUT_READER.compare_exchange(me, 0, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Relaxed);
+    }
     azos_sched::scheduler::set_current_waits_child(false);
     rc
 }
@@ -193,15 +192,13 @@ pub fn set_console_start_hook(f: fn(&[u8], u32) -> Option<&'static [u8]>) {
     *CONSOLE_START_HOOK.lock() = Some(f);
 }
 
-/// The working directory of a console program the kernel starts.
-const CONSOLE_CWD: &[u8] = b"/fat";
 
 /// `SYS_SPAWN_EX`: see `azos_abi::syscall_nr::SYS_SPAWN_EX`.
 ///
 /// **The console program.** When the kernel's hook says the caller (the
 /// component manager) is starting the console program, the child gets what a
 /// terminal's program needs, whatever the request says: a Linux row (`abi =
-/// "linux"`, e.g. BusyBox `sh`) gets the initial stack with the hook's
+/// "linux"`) gets the initial stack with the hook's
 /// arguments, the console lent (`Role::Console`, with `SPAWN_F_CONSOLE_IN`
 /// in the block: descriptors 0-2 on the console) and working directory
 /// `/fat`, and console input claimed for it and lent to it (its reads go
@@ -220,59 +217,42 @@ pub fn sys_spawn_ex(launch: u64, req_ptr: u64, path_ptr: u64) -> i64 {
     if path_ptr == 0 {
         return err(Status::Fault);
     }
-    let mut path_buf = [0u8; 256];
-    if azos_sched::UserCStr::new(path_ptr).read_into(&mut path_buf).is_err() {
-        return err(Status::Fault);
+    let mut paths = NameAndPath::empty();
+    if let Err(e) = paths.copy(path_ptr) {
+        return e;
     }
-    let path_len = path_buf.iter().position(|&b| b == 0).unwrap_or(0);
-    if path_len == 0 {
-        return err(Status::Invalid);
+    // The spelling the file system reads; the one typed is what the console program and the hooks are told.
+    if let Err(e) = paths.join_absolute(IMAGE_PATH) {
+        return e;
     }
+    // The image is read under this path, and both spellings are told after it.
+    paths.give_back(0);
+    let (typed, image_path) = (paths.name(), paths.get(IMAGE_PATH));
 
-    // The request block and everything it points at, copied in first.
-    let mut req = SpawnReq { version: azos_abi::ushell::SPAWN_REQ_VERSION, ..SpawnReq::default() };
-    if req_ptr != 0 {
-        // `SpawnReq` is `Pod` (`azos_sched::uptr`): integers, no padding.
-        req = match azos_sched::UserPtr::<SpawnReq>::new(req_ptr).read() {
-            Ok(r) => r,
-            Err(_) => return err(Status::Fault),
+    let mut moves = [Move::default(); azos_limits::SPAWN_MOVES_MAX];
+    let bytes;
+    let (req, argv, pers) = if req_ptr == 0 {
+        (SpawnReq { version: azos_abi::ushell::SPAWN_REQ_VERSION, ..SpawnReq::default() }, &[][..], &[][..])
+    } else {
+        bytes = match crate::spawn_handoff::copy_request(|dst| {
+            azos_sched::UserSlice::<u8>::new(req_ptr, dst.len()).read_into(dst).map_err(|_| Status::Fault)
+        }) {
+            Ok(b) => b,
+            Err(e) => return err(e),
         };
-    }
-    if req.check_shape().is_err() {
-        return err(Status::Invalid);
-    }
-    // A request for the child's Domain handle is answered in the block: a
-    // block that cannot be written is refused before anything is created.
-    if req_ptr != 0
-        && req.flags & azos_abi::ushell::SPAWN_F_DOMAIN_CAP != 0
-        && azos_sched::UserPtr::<u32>::new(req_ptr + azos_abi::ushell::SPAWN_REQ_DOMAIN_CAP_OFFSET as u64)
-            .write(&0)
-            .is_err()
-    {
-        return err(Status::Fault);
-    }
-    let mut argv = [0u8; SPAWN_ARGV_MAX];
-    let mut env = [0u8; SPAWN_ENV_MAX];
-    let (al, el) = (req.argv_bytes as usize, req.env_bytes as usize);
-    if (al > 0 && azos_sched::UserSlice::<u8>::new(req.argv_ptr, al).read_into(&mut argv[..al]).is_err())
-        || (el > 0 && azos_sched::UserSlice::<u8>::new(req.env_ptr, el).read_into(&mut env[..el]).is_err())
-    {
-        return err(Status::Fault);
-    }
-    if count_cstrs(&argv[..al]) != Some(req.argc as usize) || count_cstrs(&env[..el]) != Some(req.envc as usize) {
-        return err(Status::Invalid);
-    }
-    let mut cwd = [0u8; SPAWN_CWD_MAX + 2];
-    let mut cl = 0;
-    if req.cwd_ptr != 0 {
-        if azos_sched::UserCStr::new(req.cwd_ptr).read_into(&mut cwd).is_err() {
-            return err(Status::Fault);
+        match crate::spawn_handoff::decode_request(&bytes, &mut moves) {
+            Ok(parts) => parts,
+            Err(e) => return err(e),
         }
-        cl = cwd.iter().position(|&b| b == 0).unwrap_or(cwd.len());
-        if cl > SPAWN_CWD_MAX {
-            return err(Status::Invalid);
-        }
-    }
+    };
+    let domain_out = if req.flags & azos_abi::ushell::SPAWN_F_DOMAIN_CAP != 0 {
+        let Some(at) = req_ptr.checked_add(azos_abi::ushell::SPAWN_REQ_DOMAIN_CAP_OFFSET as u64) else { return err(Status::Fault) };
+        let out = azos_sched::UserPtr::<u64>::new(at);
+        if out.write(&0).is_err() { return err(Status::Fault); }
+        Some(out)
+    } else {
+        None
+    };
 
     // The lend list, validated whole before anything moves: each distinct
     // handle once, a File descriptor, a Pipe end or a pipe's region (shared,
@@ -280,11 +260,21 @@ pub fn sys_spawn_ex(launch: u64, req_ptr: u64, path_ptr: u64) -> i64 {
     // (`crate::spawn_handoff`), whose row check waits for the child's row.
     let console_args = {
         let hook = *CONSOLE_START_HOOK.lock();
-        hook.and_then(|f| f(&path_buf[..path_len], me))
+        hook.and_then(|f| f(typed, me))
     };
-    let console_block = console_args.map(|a| azos_abi::ushell::console_argv(&path_buf[..path_len], a));
-    let mut roles = [RoleEntry::default(); STARTUP_ROLES];
-    let mut plan = match crate::spawn_handoff::plan(me, &req.moves[..req.nmoves as usize]) {
+    let mut console_buf;
+    let console_block = if let Some(args) = console_args {
+        let size = args.len().max(typed.len()).saturating_add(1).min(azos_limits::SPAWN_ARGS_MAX - pers.len());
+        let Some(buf) = azos_sched::spawn::SpawnBuffer::new(size) else { return err(Status::NoMemory) };
+        console_buf = buf;
+        let Some(pair) = azos_abi::ushell::console_argv(typed, args, &mut console_buf) else {
+            return err(Status::Invalid);
+        };
+        if !crate::spawn_handoff::pointers_fit(pair.1) { return err(Status::Invalid); }
+        Some((&console_buf[..pair.0], pair.1 as u32))
+    } else { None };
+    let mut roles = [RoleEntry::default(); azos_limits::SPAWN_MOVES_MAX];
+    let mut plan = match crate::spawn_handoff::plan(me, &moves[..req.nmoves as usize]) {
         Ok(p) => p,
         Err(e) => return err(e),
     };
@@ -306,9 +296,10 @@ pub fn sys_spawn_ex(launch: u64, req_ptr: u64, path_ptr: u64) -> i64 {
         None
     };
     let refusal = core::cell::Cell::new(0i64);
-    let domain_cap = core::cell::Cell::new(0u32);
+    let domain_cap = core::cell::Cell::new(azos_abi::cap::CAP_NULL);
+    let lend = flags & azos_abi::ushell::SPAWN_F_DOMAIN_LEND != 0;
     let rc = crate::spawn::spawn_path_ex(
-        &path_buf[..path_len],
+        image_path,
         &mut |image: &str, digest: &[u8; 32]| {
             // The launch grant the caller named is checked against the
             // image the BYTES are, not the path typed.
@@ -336,10 +327,37 @@ pub fn sys_spawn_ex(launch: u64, req_ptr: u64, path_ptr: u64) -> i64 {
                     return false;
                 }
             }
+            let child_row = crate::seed_row::row_of(ctid);
+            let handed = match crate::domain_cap::handed(lend, crate::seed_row::row_of(me), child_row, || crate::exec_grant::launch_lends(me, launch)) {
+                Ok(rights) => rights,
+                Err(e) => {
+                    azos_records::kwarn!("[SPAWN] REFUSED: tid={} may not lend the Domain of tid={}, a child of another row", me, ctid);
+                    refusal.set(err(e));
+                    return false;
+                }
+            };
             // An endpoint goes only into a row that receives it: asked of
             // every entry before anything moves.
-            if let Err(e) = plan.decide_rows(crate::seed_row::row_of(ctid)) {
+            if let Err(e) = plan.decide_rows(child_row) {
                 azos_records::kwarn!("[SPAWN] REFUSED: tid={} hands tid={} an endpoint its row does not receive", me, ctid);
+                refusal.set(err(e));
+                return false;
+            }
+            // The console program (see above): a Linux or hosted child, or a
+            // native one with arguments.
+            let console = console_block
+                .as_ref()
+                .filter(|_| child.is_linux() || child.is_hosted() || console_args.is_some_and(|a| !a.is_empty()));
+            let (argv, argc) = match console {
+                Some(&args) => args,
+                None => (argv, req.argc),
+            };
+            #[cfg(feature = "personality-linux")]
+            if child.is_linux() && !crate::linux::valid_spawn_input(argv, argc, pers, &moves[..req.nmoves as usize]) {
+                refusal.set(err(Status::Invalid));
+                return false;
+            }
+            if let Err(e) = plan.place_files() {
                 refusal.set(err(e));
                 return false;
             }
@@ -347,36 +365,10 @@ pub fn sys_spawn_ex(launch: u64, req_ptr: u64, path_ptr: u64) -> i64 {
             let (order, norder) = plan.order();
             for &i in &order[..norder] {
                 let mv = plan.moving[i];
-                let res = if mv.kind == ty::ENDPOINT {
-                    crate::spawn_handoff::hand(me, ctid, CapHandle::from_raw(mv.handle))
-                } else if mv.tree {
-                    // A directory the spawner minted: the kernel moves it, its
-                    // place in the warrant tree kept, and the lend list was
-                    // its authority (`spawn_handoff::dir_entry`).
-                    let mut out = [CapHandle::from_raw(0); 1];
-                    let mut x = azos_caps::cap_store::CapXfer::new(CapHandle::from_raw(mv.handle), false);
-                    x.rights = Some(mv.rights);
-                    azos_caps::cap_store::move_kernel(me, ctid, &[x], &mut out).map(|_| out[0])
-                } else if mv.kind == ty::SHM {
-                    // Shared: the child gets a derived copy and the caller
-                    // keeps its handle and its mapping.
-                    let mut out = [CapHandle::from_raw(0); 1];
-                    let mut x = azos_caps::cap_store::CapXfer::new(CapHandle::from_raw(mv.handle), true);
-                    x.rights = Some(mv.rights);
-                    // The caller closes its own ends once the stages exist:
-                    // that deletes its slot and leaves the stage's copy (and
-                    // the stage's pipe mapping) alone, as every delete does.
-                    azos_caps::cap_store::move_caps(me, ctid, &[x], false, &mut out).map(|_| out[0])
-                } else {
-                    azos_caps::cap_store::move_cap(me, ctid, CapHandle::from_raw(mv.handle), Some(mv.rights))
-                };
-                let ok = match res {
+                let ok = match mv.transfer(me, ctid) {
                     Ok(h) => {
-                        plan.moving[i].moved = h.as_raw();
+                        plan.moving[i].moved = h;
                         match mv.kind {
-                            ty::FILE if mv.tree => true,
-                            ty::FILE => crate::file_ops::file_ops()
-                                .is_some_and(|o| o.set_owner(mv.resource as i32, me, ctid) == 0),
                             // The child holds a reference to the region from
                             // now on: the caller may release its own the
                             // moment this returns, before the child has run
@@ -394,7 +386,6 @@ pub fn sys_spawn_ex(launch: u64, req_ptr: u64, path_ptr: u64) -> i64 {
                     }
                     Err(_) => false,
                 };
-                plan.moving[i].landed = ok;
                 if !ok {
                     plan.undo(me, ctid);
                     refusal.set(err(Status::TableFull));
@@ -402,11 +393,6 @@ pub fn sys_spawn_ex(launch: u64, req_ptr: u64, path_ptr: u64) -> i64 {
                 }
             }
             plan.startup_roles(&mut roles);
-            // The console program (see above): a Linux or hosted child, or a
-            // native one with arguments.
-            let console = console_block
-                .as_ref()
-                .filter(|_| child.is_linux() || child.is_hosted() || console_args.is_some_and(|a| !a.is_empty()));
             // The console program is lent the console whatever the request
             // said; a list that left no slot for it is refused, not started
             // with its output going nowhere.
@@ -415,31 +401,24 @@ pub fn sys_spawn_ex(launch: u64, req_ptr: u64, path_ptr: u64) -> i64 {
                 refusal.set(err(Status::Invalid));
                 return false;
             }
-            let (argv, al, argc, cwd): (&[u8], usize, usize, &[u8]) = match console {
-                Some((b, l, c)) => (&b[..], *l, *c, CONSOLE_CWD),
-                None => (&argv[..], al, req.argc as usize, &cwd[..cl]),
-            };
-            // The block's flags: the request's, and console input for the
+            let nroles = roles.iter().take_while(|r| r.role != ROLE_NONE).count();
+            let roles = &roles[..nroles];
+            // The block's flags: those of the request a child reads, and console input for the
             // console program, which the kernel lends it below (a Linux
             // child reads the console as `In` when input is lent and no
             // handle took the role: `azos_linux_abi::startup`).
-            let block_flags = flags | if console.is_some() { SPAWN_F_CONSOLE_IN } else { 0 };
+            let block_flags = flags & azos_abi::ushell::STARTUP_F_KNOWN | if console.is_some() { SPAWN_F_CONSOLE_IN } else { 0 };
             // Three kinds of child. One hosted by the ring-3 runtime gets the
             // startup block a native child gets (its roles and working
             // directory, the runtime keeps them) below the initial stack a
             // Linux binary reads. One under the in-kernel personality has its
             // descriptors and working directory put in the personality's
             // table. A native one gets the startup block alone.
-            let write_native = |child: &mut azos_sched::spawn::SpawnPrepared| {
-                child.write_startup(azos_abi::ushell::STARTUP_BLOCK_SIZE + al + el + cwd.len() + 32, &mut |base, out| {
-                    layout_startup(out, base, &argv[..al], argc as u32, &env[..el], req.envc, cwd, block_flags, &roles)
-                })
-            };
             let st = crate::personality::Startup {
-                argv: &argv[..al], argc, env: &env[..el], envc: req.envc as usize, cwd, flags: block_flags, roles: &roles,
+                argv, argc, pers, console: console.is_some(), flags: block_flags, roles,
             };
             let wrote = crate::personality::exec_layout(child.personality(), child, Some(&st), &[])
-                .unwrap_or_else(|| write_native(child));
+                .unwrap_or_else(|| write_startup(child, argv, argc, pers, block_flags, roles));
             if !wrote {
                 plan.undo(me, ctid);
                 refusal.set(err(Status::NoMemory));
@@ -457,13 +436,20 @@ pub fn sys_spawn_ex(launch: u64, req_ptr: u64, path_ptr: u64) -> i64 {
             // The child's Domain handle, last: nothing above can refuse after
             // it is minted, so a spawn refused late mints nothing.
             if flags & azos_abi::ushell::SPAWN_F_DOMAIN_CAP != 0 {
-                match crate::domain_cap::mint(me, ctid) {
-                    Some(h) => domain_cap.set(h.as_raw()),
+                match crate::domain_cap::mint(me, ctid, handed) {
+                    Some(h) => domain_cap.set(h),
                     None => {
                         plan.undo(me, ctid);
                         refusal.set(err(Status::TableFull));
                         return false;
                     }
+                }
+            }
+            if let Some(out) = domain_out {
+                if out.write(&crate::caps::seal_handle(me, domain_cap.get())).is_err() {
+                    plan.undo(me, ctid);
+                    refusal.set(err(Status::Fault));
+                    return false;
                 }
             }
             // The console program, Linux: it reads the console, so console
@@ -474,6 +460,7 @@ pub fn sys_spawn_ex(launch: u64, req_ptr: u64, path_ptr: u64) -> i64 {
             }
             // The foreground Linux job reads the console the caller
             // owns, for its life (a native child has no console read).
+            #[cfg(feature = "personality-linux")]
             if flags & SPAWN_F_CONSOLE_IN != 0 && child.is_linux() {
                 if let Some(owner) = console_lender(me) {
                     let _ = azos_console::uart::CONSOLE_RX.lend(owner, ctid);
@@ -482,56 +469,52 @@ pub fn sys_spawn_ex(launch: u64, req_ptr: u64, path_ptr: u64) -> i64 {
             true
         },
     );
-    let hand_over = |started: bool| {
+    let close_domain = || {
         let h = domain_cap.get();
-        if h == 0 {
-            return;
-        }
-        let at = req_ptr + azos_abi::ushell::SPAWN_REQ_DOMAIN_CAP_OFFSET as u64;
-        if !started || azos_sched::UserPtr::<u32>::new(at).write(&h).is_err() {
-            let _ = crate::domain_cap::close(CapHandle::from_raw(h));
+        if !h.is_null() {
+            if let Some(out) = domain_out { let _ = out.write(&0); }
+            let _ = crate::domain_cap::close(h);
         }
     };
+    // The words the spawner has for what moved and came back are stale.
+    let told = plan.tell_back(me, &moves[..req.nmoves as usize], |i, word| {
+        crate::spawn_handoff::moves_at(&req).is_some_and(|at| {
+            let at = at + i * core::mem::size_of::<Move>() + core::mem::offset_of!(Move, handle);
+            azos_sched::UserPtr::<u64>::new(req_ptr + at as u64).write(&word).is_ok()
+        })
+    });
+    let failed = |e: i64| if told { e } else { err(Status::Fault) };
     match rc {
         crate::spawn::SpawnEx::Started(tid) => {
-            hand_over(true);
             if let Some(f) = SPAWN_EX_HOOK.get() {
-                f(&path_buf[..path_len], tid as u32);
+                f(typed, tid as u32);
             }
             tid as i64
         }
         crate::spawn::SpawnEx::Refused => {
-            hand_over(false);
+            close_domain();
             crate::handlers::record_exec_refused(SPAWN_REFUSED_ACTION_NO_LAUNCH, 0);
-            refusal.get()
+            failed(refusal.get())
         }
         crate::spawn::SpawnEx::Aborted => {
-            hand_over(false);
-            refusal.get()
+            close_domain();
+            failed(refusal.get())
         }
         crate::spawn::SpawnEx::Failed(e) => {
-            hand_over(false);
-            e
+            close_domain();
+            failed(e)
         }
     }
 }
 
-/// A child hosted by a ring-3 runtime (`crate::foreign`): the startup block
-/// of a native child, with the roles and the working directory of `st` and
-/// no strings; its personality lays its own initial stack out below it. `a1`
-/// carries the block's address at the runtime's first instruction, where the
-/// runtime builds its descriptor table from it
-/// (`azos_linux_rt::Runtime::init`); the hosted program never sees it.
-#[cfg(feature = "personality-linux")]
-pub(crate) fn write_hosted_startup(
-    child: &mut azos_sched::spawn::SpawnPrepared,
-    st: &crate::personality::Startup<'_>,
+pub(crate) fn write_startup(
+    child: &mut azos_sched::spawn::SpawnPrepared, argv: &[u8], argc: u32, pers: &[u8],
+    flags: u32, roles: &[RoleEntry],
 ) -> bool {
-    // `hosted-startup-canary`: no block, the runtime starts on its defaults.
-    cfg!(feature = "hosted-startup-canary")
-        || child.write_startup(azos_abi::ushell::STARTUP_BLOCK_SIZE + st.cwd.len() + 8, &mut |base, out| {
-            layout_startup(out, base, &[], 0, &[], 0, st.cwd, st.flags, st.roles)
-        })
+    let Some(size) = startup_size(roles.len(), argv.len(), pers.len()) else { return false };
+    let startup = crate::spawn_handoff::ChildStartup { argv, argc, pers, flags, roles, vdso: child.vdso_base() as u64 };
+    let tid = child.tid();
+    child.write_startup(size, &mut |base, out| startup.write(tid, base, out))
 }
 
 /// Who may lend console input on `me`'s behalf: the input owner itself, or a
@@ -545,6 +528,7 @@ pub(crate) fn write_hosted_startup(
 /// task id; the lend itself is still the owner's, one at a time
 /// ([`azos_console::console_rx::RxOwner::lend`]), and it ends with the job.
 /// Returns the OWNER's id (what `lend` checks), `None` if `me` is neither.
+#[cfg(feature = "personality-linux")]
 fn console_lender(me: u32) -> Option<u32> {
     let owner = azos_console::uart::CONSOLE_RX.owner();
     if owner == azos_console::console_rx::RX_OWNER_NONE || owner == azos_console::console_rx::RX_OWNER_KERNEL {

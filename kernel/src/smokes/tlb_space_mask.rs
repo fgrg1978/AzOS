@@ -6,7 +6,7 @@
 //! A rollover between the record and the shootdown (another task forking through the last ASID) resets the table. The test then reports the miss.
 
 use azos_arch::ARCH;
-use azos_arch_api::{ArchPlatform, Cpu, Mmu};
+use azos_arch_api::{ArchPlatform, Cpu};
 use azos_arch_api::tlb_gen;
 use azos_mm::pmm;
 
@@ -34,14 +34,16 @@ azos_ktest::ktest_late! {
         let me = ARCH.hart_id();
         let other = (me + 1) % n;
         tlb_gen::note_ran(key, other);
-        let _ = ARCH.tlb_shootdown(root, VA, azos_arch::PAGE_SIZE);
-        let marked = tlb_gen::LAST_MARKED[me].load(core::sync::atomic::Ordering::Relaxed);
+        let _ = azos_mm::shoot::space(root, VA, azos_arch::PAGE_SIZE);
+        let marked = tlb_gen::LAST_MARKED[me].load();
+        let mut expected = azos_percpu::CpuMask::EMPTY;
+        expected.set(other);
         let ran = tlb_gen::SPACES.lookup(key, tlb_gen::SPACE_PROBE);
         pmm::free_page(frame);
-        if ran != Some(1 << other) {
+        if ran != Some(expected) {
             return Err("the table does not name exactly the hart that ran the space");
         }
-        if marked & (1 << other) == 0 {
+        if !marked.contains_all(&expected) {
             return Err("the shootdown did not mark the hart that ran the space");
         }
         Ok(())

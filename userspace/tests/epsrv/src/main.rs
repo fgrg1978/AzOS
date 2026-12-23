@@ -47,7 +47,7 @@ pub extern "C" fn _start() -> ! {
                 sys::println(b"[epsrv] FAILED: no capability moved with the request");
                 sys::exit(1);
             }
-            if sys::close_typed(req.moved_cap) < 0 {
+            if sys::call_error::word_of(sys::caps::close(req.moved_cap)) < 0 {
                 sys::println(b"[epsrv] FAILED: the moved capability does not resolve here");
                 sys::exit(1);
             }

@@ -7,7 +7,7 @@
 
 use azos_idl::Cap;
 use azos_common::envelope::OtaOp;
-use azos_packages::update::{Apply, IoErr, Source, Store, NAME_BUF};
+use azos_packages::update::{Apply, FileHandle, IoErr, Source, Store, NAME_BUF};
 use azos_packages::{PkgMem, Read, VolErr, Volume};
 
 /// A path longer than this is not one the installer builds.
@@ -36,21 +36,24 @@ pub enum Unlinked {
     Failed,
 }
 
-/// Paths are absolute bytes with no NUL. Handles are the kernel's `u32`.
+const _: fn(azos_abi::cap::HandleWord) -> FileHandle = |word| word;
+
+/// Paths are absolute bytes with no NUL. A handle is the whole capability word.
 pub trait Files {
-    fn open(&mut self, path: &[u8], flags: OpenFlags) -> Option<u32>;
-    fn read(&mut self, h: u32, buf: &mut [u8]) -> Result<usize, ()>;
+    fn open(&mut self, path: &[u8], flags: OpenFlags) -> Option<FileHandle>;
+    fn read(&mut self, h: FileHandle, buf: &mut [u8]) -> Result<usize, ()>;
     /// Bytes written (a short write is the caller's to repeat).
-    fn write(&mut self, h: u32, data: &[u8]) -> Result<usize, ()>;
+    fn write(&mut self, h: FileHandle, data: &[u8]) -> Result<usize, ()>;
     /// Make the writes of the volume durable (`fsync`).
-    fn sync(&mut self, h: u32) -> Result<(), ()>;
-    fn close(&mut self, h: u32) -> Result<(), ()>;
+    fn sync(&mut self, h: FileHandle) -> Result<(), ()>;
+    fn close(&mut self, h: FileHandle) -> Result<(), ()>;
     fn unlink(&mut self, path: &[u8]) -> Unlinked;
     /// Is there a file or directory at `path`?
-    fn exists(&mut self, path: &[u8]) -> bool;
+    /// `Err` when the volume does not say.
+    fn exists(&mut self, path: &[u8]) -> Result<bool, ()>;
     fn mkdir(&mut self, path: &[u8]) -> bool;
-    /// Entry `index`: name and length. FAT32 lists `.` and `..` first; [`Paths`] skips them.
-    fn entry(&mut self, dir: &[u8], index: usize, name: &mut [u8; NAME_BUF]) -> Option<usize>;
+    /// Entry `index`: name and length, `None` past the last. FAT32 lists `.` and `..` first; [`Paths`] skips them.
+    fn entry(&mut self, dir: &[u8], index: usize, name: &mut [u8; NAME_BUF]) -> Result<Option<usize>, ()>;
 }
 
 /// Memory, OTA and clock calls beside the files.
@@ -79,7 +82,8 @@ fn under(path: &[u8], root: &[u8]) -> bool {
 impl<F: Files> Paths<F> {
     /// Detect [`STAGE_MOUNT`] to select the path mapping.
     pub fn new(mut files: F) -> Self {
-        let volume = files.exists(STAGE_MOUNT);
+        // Without an answer it is not in use: `dir_exists` then refuses every install.
+        let volume = files.exists(STAGE_MOUNT) == Ok(true);
         Paths { files, volume }
     }
 
@@ -106,17 +110,19 @@ impl<F: Files> Paths<F> {
         Some(path)
     }
 
-    fn open(&mut self, path: &[u8], flags: OpenFlags) -> Result<u32, VolErr> {
+    fn open(&mut self, path: &[u8], flags: OpenFlags) -> Result<FileHandle, VolErr> {
         let mut buf = [0u8; PATH_MAX];
         let p = self.route(path, &mut buf).ok_or(VolErr::Io)?;
         match self.files.open(p, flags) {
+            // **Canary** `pkg-handle-narrow-canary`: the handle is cut to 32 bits.
+            Some(h) if cfg!(feature = "pkg-handle-narrow-canary") => Ok(h as u32 as FileHandle),
             Some(h) => Ok(h),
-            None if self.files.exists(p) => Err(VolErr::Io),
-            None => Err(VolErr::Missing),
+            None if self.files.exists(p) == Ok(false) => Err(VolErr::Missing),
+            None => Err(VolErr::Io),
         }
     }
 
-    fn write_all(&mut self, h: u32, data: &[u8]) -> Result<(), VolErr> {
+    fn write_all(&mut self, h: FileHandle, data: &[u8]) -> Result<(), VolErr> {
         let mut at = 0;
         while at < data.len() {
             match self.files.write(h, &data[at..]) {
@@ -128,7 +134,7 @@ impl<F: Files> Paths<F> {
     }
 
     /// Fill `buf` from handle `h`; `more` says the file goes on past it.
-    fn read_up_to(&mut self, h: u32, buf: &mut [u8]) -> Result<Read, VolErr> {
+    fn read_up_to(&mut self, h: FileHandle, buf: &mut [u8]) -> Result<Read, VolErr> {
         let mut n = 0;
         while n < buf.len() {
             match self.files.read(h, &mut buf[n..]) {
@@ -176,30 +182,30 @@ impl<F: Files> Paths<F> {
         }
         let mut buf = [0u8; PATH_MAX];
         match self.route(dir, &mut buf) {
-            Some(p) => self.files.exists(p),
+            Some(p) => self.files.exists(p) == Ok(true),
             None => false,
         }
     }
 }
 
 impl<F: Files + Clone> Store for Paths<F> {
-    fn open_read(&mut self, path: &[u8]) -> Result<u32, IoErr> {
-        self.open(path, OpenFlags::READ).map_err(|_| IoErr::Missing)
+    fn open_read(&mut self, path: &[u8]) -> Result<FileHandle, IoErr> {
+        self.open(path, OpenFlags::READ).map_err(|e| if e == VolErr::Missing { IoErr::Missing } else { IoErr::Io })
     }
 
-    fn read(&mut self, h: u32, buf: &mut [u8]) -> Result<usize, IoErr> {
+    fn read(&mut self, h: FileHandle, buf: &mut [u8]) -> Result<usize, IoErr> {
         self.files.read(h, buf).map_err(|()| IoErr::Io)
     }
 
-    fn open_write(&mut self, path: &[u8]) -> Result<u32, IoErr> {
+    fn open_write(&mut self, path: &[u8]) -> Result<FileHandle, IoErr> {
         self.open(path, REWRITE).map_err(|_| IoErr::Io)
     }
 
-    fn write(&mut self, h: u32, data: &[u8]) -> Result<(), IoErr> {
+    fn write(&mut self, h: FileHandle, data: &[u8]) -> Result<(), IoErr> {
         self.write_all(h, data).map_err(|_| IoErr::Io)
     }
 
-    fn close(&mut self, h: u32) -> Result<(), IoErr> {
+    fn close(&mut self, h: FileHandle) -> Result<(), IoErr> {
         self.files.close(h).map_err(|()| IoErr::Io)
     }
 
@@ -216,25 +222,25 @@ impl<F: Files + Clone> Store for Paths<F> {
     fn ensure_dir(&mut self, path: &[u8]) -> Result<(), IoErr> {
         let mut buf = [0u8; PATH_MAX];
         let p = self.route(path, &mut buf).ok_or(IoErr::Io)?;
-        if self.files.exists(p) || self.files.mkdir(p) { Ok(()) } else { Err(IoErr::Io) }
+        if self.files.exists(p) == Ok(true) || self.files.mkdir(p) { Ok(()) } else { Err(IoErr::Io) }
     }
 
-    fn entry(&mut self, dir: &[u8], index: usize, name: &mut [u8; NAME_BUF]) -> Option<usize> {
+    fn entry(&mut self, dir: &[u8], index: usize, name: &mut [u8; NAME_BUF]) -> Result<Option<usize>, IoErr> {
         let mut buf = [0u8; PATH_MAX];
-        let p = self.route(dir, &mut buf)?;
+        let p = self.route(dir, &mut buf).ok_or(IoErr::Io)?;
         // Skip `.` and `..` or `clear_dir` unlinks the directory itself.
         let mut real = 0;
         for listed in 0.. {
-            let len = self.files.entry(p, listed, name)?;
+            let Some(len) = self.files.entry(p, listed, name).map_err(|()| IoErr::Io)? else { break };
             if matches!(&name[..len], b"." | b"..") {
                 continue;
             }
             if real == index {
-                return Some(len);
+                return Ok(Some(len));
             }
             real += 1;
         }
-        None
+        Ok(None)
     }
 }
 
@@ -255,19 +261,19 @@ impl<F: Files + Clone, P: Platform> Store for Stage<F, P> {
         };
         cfg!(feature = "pkg-stage-gate-canary") || op.held_by_badge(self.caller)
     }
-    fn open_read(&mut self, path: &[u8]) -> Result<u32, IoErr> {
+    fn open_read(&mut self, path: &[u8]) -> Result<FileHandle, IoErr> {
         self.paths.open_read(path)
     }
-    fn read(&mut self, h: u32, buf: &mut [u8]) -> Result<usize, IoErr> {
+    fn read(&mut self, h: FileHandle, buf: &mut [u8]) -> Result<usize, IoErr> {
         Store::read(&mut self.paths, h, buf)
     }
-    fn open_write(&mut self, path: &[u8]) -> Result<u32, IoErr> {
+    fn open_write(&mut self, path: &[u8]) -> Result<FileHandle, IoErr> {
         self.paths.open_write(path)
     }
-    fn write(&mut self, h: u32, data: &[u8]) -> Result<(), IoErr> {
+    fn write(&mut self, h: FileHandle, data: &[u8]) -> Result<(), IoErr> {
         Store::write(&mut self.paths, h, data)
     }
-    fn close(&mut self, h: u32) -> Result<(), IoErr> {
+    fn close(&mut self, h: FileHandle) -> Result<(), IoErr> {
         Store::close(&mut self.paths, h)
     }
     fn remove(&mut self, path: &[u8]) -> Result<(), IoErr> {
@@ -276,7 +282,7 @@ impl<F: Files + Clone, P: Platform> Store for Stage<F, P> {
     fn ensure_dir(&mut self, path: &[u8]) -> Result<(), IoErr> {
         self.paths.ensure_dir(path)
     }
-    fn entry(&mut self, dir: &[u8], index: usize, name: &mut [u8; NAME_BUF]) -> Option<usize> {
+    fn entry(&mut self, dir: &[u8], index: usize, name: &mut [u8; NAME_BUF]) -> Result<Option<usize>, IoErr> {
         self.paths.entry(dir, index, name)
     }
 }

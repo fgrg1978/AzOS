@@ -5,7 +5,6 @@
 
 use crate::gw::{self, Config, Gw, Host, Invoked, Link, Warrant};
 use azos_rpc::endpoint::Minted;
-use azos_abi::cap::{ty, CapHandle};
 use crate::route::{Export, Iface};
 use azos_decision::{Rule, Verdict};
 use azos_decisions::{DecisionsIdl, Filter, ProvenanceRecord, Service, Source};
@@ -138,11 +137,11 @@ impl Kernel {
     }
 
     /// A derive record as the kernel writes one: the copy's reference in `domain`'s table, its expiry third.
-    pub fn derive(&mut self, domain: u32, slot: u16, expiry_ns: u64) -> u32 {
-        let copy = CapHandle::pack(ty::ENDPOINT, self.invokes as u16, slot);
+    pub fn derive(&mut self, domain: u32, slot: u16, expiry_ns: u64) -> u64 {
+        let copy = azos_decision::warrant_ref(domain, slot, self.invokes as u16);
         self.record_n(Rule::CapDerive, Verdict::Admit, domain, [0, 0, expiry_ns]);
-        self.journal.last_mut().unwrap().warrant = azos_decision::warrant_ref(domain, slot, copy.generation());
-        copy.0
+        self.journal.last_mut().unwrap().warrant = copy;
+        copy
     }
 
     fn held(&self) -> Held {
@@ -173,18 +172,18 @@ impl Host for Kernel {
             self.derive(DOMAIN + 2, 41, expiry_ns + 7);
         }
         if self.foreign_same_expiry {
-            self.derive(DOMAIN + 2, 41, expiry_ns);
+            self.derive(DOMAIN + 2, 40, expiry_ns);
         }
         let copy = if self.keep_admits {
             self.derive(DOMAIN, 40, expiry_ns)
         } else {
-            CapHandle::pack(ty::ENDPOINT, self.invokes as u16, 40).0
+            azos_decision::warrant_ref(DOMAIN, 40, self.invokes as u16)
         };
         if self.foreign_during_op {
             self.record(Rule::CapDenial, Verdict::Deny, ME + 1);
             self.derive(DOMAIN + 1, 42, expiry_ns + 1);
         }
-        let minted = Some(Minted::of(copy, expiry_ns));
+        let minted = Some(Minted { expiry_ns, copy });
         if self.refuse_call {
             self.record(Rule::CapDenial, Verdict::Deny, ME);
             return Invoked { result: Err(-1), minted };

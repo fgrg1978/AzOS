@@ -4,8 +4,8 @@
 //!
 //! In its own file only so the host test runner (`tests/host/sched-wake-tests`)
 //! can compile it: `smp.rs` reads `tp` with inline RISC-V assembly and links
-//! against `_secondary_start`, so it can never leave the target. Nothing here
-//! has a dependency, and `smp.rs` calls it rather than keeping a copy.
+//! against `_secondary_start`, so it can never leave the target. Only the CPU set
+//! is not its own, and `smp.rs` calls it rather than keeping a copy.
 //!
 //! # What "online" means, and why it is not a headcount
 //!
@@ -32,22 +32,22 @@
 //! fix. The result stays conservative rather than unsafe: a live hart past a
 //! hole sits idle (see [`stranded`]) instead of a dead hart receiving work.
 
-/// Width of the liveness mask. Harts at or above this index cannot be
-/// represented; the Kconfig `NR_CPUS` range stops at 64 for this reason (the
-/// scheduler asserts `MAX_CPUS <= HART_MASK_BITS`).
-pub const HART_MASK_BITS: usize = u64::BITS as usize;
+use azos_percpu::{CpuSet, MASK_WORDS, NR_CPUS};
 
-/// Set the bit for `hart_id`, ignoring ids the mask cannot hold.
-///
-/// The bounds check is not decoration: `1u64 << hart_id` with `hart_id >= 64`
-/// is an overflow, and under this profile (`overflow-checks = true`,
-/// `panic = "abort"`) that is a board reset. `num_cpus` comes from the DTB.
+/// Set the bit for `hart_id`, ignoring ids the mask cannot hold: `num_cpus` comes from the firmware's tables.
 #[inline]
-pub fn mark_alive(mask: u64, hart_id: usize) -> u64 {
-    if hart_id >= HART_MASK_BITS {
-        return mask;
+pub fn mark_alive<const W: usize, const N: usize>(mut mask: CpuSet<W, N>, hart_id: usize) -> CpuSet<W, N> {
+    mask.set(hart_id);
+    mask
+}
+
+/// Whether `hart` is in `mask`, one of an interface that names 64 CPUs. A hart it cannot hold is not.
+#[inline]
+pub const fn has(mask: u64, hart: usize) -> bool {
+    if cfg!(feature = "park-mask32-canary") && hart >= 32 {
+        return false;
     }
-    mask | (1u64 << hart_id)
+    hart < u64::BITS as usize && mask >> hart & 1 != 0
 }
 
 /// Length of the longest run of live harts starting at hart 0, capped at
@@ -58,13 +58,8 @@ pub fn mark_alive(mask: u64, hart_id: usize) -> u64 {
 /// whole module exists to avoid; both consumers already guard the zero case
 /// (`rebalance_from_offline_cpus` returns early on `online == 0`,
 /// `find_best_cpu` on `num_online <= 1`).
-pub fn online_prefix(alive: u64, num_cpus: usize) -> usize {
-    let n = num_cpus.min(HART_MASK_BITS);
-    let mut count = 0;
-    while count < n && (alive >> count) & 1 != 0 {
-        count += 1;
-    }
-    count
+pub fn online_prefix<const W: usize, const N: usize>(alive: CpuSet<W, N>, num_cpus: usize) -> usize {
+    (0..num_cpus).take_while(|&c| alive.test(c)).count()
 }
 
 /// Harts that are alive but sit past the first dead one, so the prefix
@@ -72,21 +67,8 @@ pub fn online_prefix(alive: u64, num_cpus: usize) -> usize {
 ///
 /// Exists to be logged. Silently idling a working CPU is the kind of thing
 /// that gets diagnosed months later as "SMP is slower than it should be".
-pub fn stranded(alive: u64, num_cpus: usize) -> u64 {
-    let n = num_cpus.min(HART_MASK_BITS);
-    let p = online_prefix(alive, num_cpus);
-    alive & low_mask(n) & !low_mask(p)
-}
-
-/// `bits` low bits set. Split out because `1u64 << 64` is an overflow panic,
-/// and `bits == 64` is reachable through `HART_MASK_BITS`.
-#[inline]
-fn low_mask(bits: usize) -> u64 {
-    if bits >= HART_MASK_BITS {
-        u64::MAX
-    } else {
-        (1u64 << bits) - 1
-    }
+pub fn stranded<const W: usize, const N: usize>(alive: CpuSet<W, N>, num_cpus: usize) -> CpuSet<W, N> {
+    alive & CpuSet::first_n(num_cpus) & !CpuSet::first_n(online_prefix(alive, num_cpus))
 }
 
 // ---------------------------------------------------------------------------
@@ -151,6 +133,10 @@ pub enum HotplugReason {
     /// to resume and no idle task of its own to run (a CPU that failed to
     /// start at boot had its queue, idle task included, moved off it).
     NeverStopped = 14,
+    /// Offline only: an interrupt that lands on the CPU would not move (the
+    /// controller refused, its handler's reservation is there, or nobody can
+    /// move it). The CPU stays online with all its interrupts.
+    InterruptStays = 15,
 }
 
 impl HotplugReason {
@@ -176,15 +162,16 @@ impl HotplugReason {
             Self::Timeout => "timed out",
             Self::FirmwareRefused => "firmware refused",
             Self::NeverStopped => "CPU never ran here",
+            Self::InterruptStays => "an interrupt would not move",
         }
     }
 }
 
 /// What the policy knows of the machine when a request arrives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Machine {
+pub struct Machine<const W: usize = MASK_WORDS, const N: usize = NR_CPUS> {
     /// Running CPUs (bit n = CPU n), as [`mark_alive`] builds it.
-    pub alive: u64,
+    pub alive: CpuSet<W, N>,
     /// CPUs the firmware reports (`nr_cpu_ids`): bits at or above are not CPUs.
     pub num_cpus: usize,
     /// The boot CPU.
@@ -192,35 +179,29 @@ pub struct Machine {
     /// The CPU the request runs on.
     pub caller: usize,
     /// CPUs with real-time state now (a band task, a reservation).
-    pub rt: u64,
+    pub rt: CpuSet<W, N>,
     /// CPUs of `isolcpus`.
-    pub isolated: u64,
+    pub isolated: CpuSet<W, N>,
     /// CPUs that were stopped here and hold a saved context.
-    pub stopped: u64,
+    pub stopped: CpuSet<W, N>,
     /// The firmware can stop and start CPUs.
     pub firmware: bool,
     /// Another change is running.
     pub busy: bool,
 }
 
-/// The CPU mask bit for `cpu`, 0 when the mask cannot hold it.
-#[inline]
-const fn bit_of(cpu: usize) -> u64 {
-    if cpu >= HART_MASK_BITS { 0 } else { 1u64 << cpu }
-}
-
 /// Whether CPU `cpu` may be taken offline, given `pinned` tasks pinned to it.
 /// The checks run in the order a caller wants to hear them: the cheap and
 /// permanent ones first, the ones that may pass later last.
-pub fn check_offline(m: &Machine, cpu: usize, pinned: u32) -> Result<(), HotplugReason> {
+pub fn check_offline<const W: usize, const N: usize>(m: &Machine<W, N>, cpu: usize, pinned: u32) -> Result<(), HotplugReason> {
     use HotplugReason as R;
-    if cpu >= m.num_cpus.min(HART_MASK_BITS) {
+    if cpu >= m.num_cpus.min(CpuSet::<W, N>::CAPACITY) {
         return Err(R::NotPossible);
     }
     if m.busy {
         return Err(R::Busy);
     }
-    if m.alive & bit_of(cpu) == 0 {
+    if !m.alive.test(cpu) {
         return Err(R::NoChange);
     }
     if cpu == m.boot {
@@ -229,13 +210,13 @@ pub fn check_offline(m: &Machine, cpu: usize, pinned: u32) -> Result<(), Hotplug
     if cpu == m.caller {
         return Err(R::CallerCpu);
     }
-    if (m.alive & low_mask(m.num_cpus.min(HART_MASK_BITS))).count_ones() <= 1 {
+    if (m.alive & CpuSet::first_n(m.num_cpus)).weight() <= 1 {
         return Err(R::LastCpu);
     }
-    if m.isolated & bit_of(cpu) != 0 {
+    if m.isolated.test(cpu) {
         return Err(R::Isolated);
     }
-    if m.rt & bit_of(cpu) != 0 {
+    if m.rt.test(cpu) {
         return Err(R::RealTime);
     }
     if !m.firmware {
@@ -255,18 +236,18 @@ pub fn check_offline(m: &Machine, cpu: usize, pinned: u32) -> Result<(), Hotplug
 }
 
 /// Whether CPU `cpu` may be brought online.
-pub fn check_online(m: &Machine, cpu: usize) -> Result<(), HotplugReason> {
+pub fn check_online<const W: usize, const N: usize>(m: &Machine<W, N>, cpu: usize) -> Result<(), HotplugReason> {
     use HotplugReason as R;
-    if cpu >= m.num_cpus.min(HART_MASK_BITS) {
+    if cpu >= m.num_cpus.min(CpuSet::<W, N>::CAPACITY) {
         return Err(R::NotPossible);
     }
     if m.busy {
         return Err(R::Busy);
     }
-    if m.alive & bit_of(cpu) != 0 {
+    if m.alive.test(cpu) {
         return Err(R::NoChange);
     }
-    if m.stopped & bit_of(cpu) == 0 {
+    if !m.stopped.test(cpu) {
         return Err(R::NeverStopped);
     }
     if !m.firmware {
@@ -280,17 +261,16 @@ pub fn check_online(m: &Machine, cpu: usize) -> Result<(), HotplugReason> {
 }
 
 /// The liveness mask after `cpu` goes offline (`on == false`) or online.
-pub fn alive_after(alive: u64, cpu: usize, on: bool) -> u64 {
-    if on { mark_alive(alive, cpu) } else { alive & !bit_of(cpu) }
+pub fn alive_after<const W: usize, const N: usize>(alive: CpuSet<W, N>, cpu: usize, on: bool) -> CpuSet<W, N> {
+    if on { mark_alive(alive, cpu) } else { alive & !CpuSet::of(cpu) }
 }
 
 /// The CPU that takes over the timers and the work of `cpu`: the lowest live
 /// CPU other than it. The same CPU every time, so a sleeper does not hop
 /// around while CPUs come and go, and it is inside the prefix whenever any CPU
 /// is (the prefix starts at CPU 0).
-pub fn takeover_cpu(alive: u64, num_cpus: usize, cpu: usize) -> Option<usize> {
-    let live = alive & low_mask(num_cpus.min(HART_MASK_BITS)) & !bit_of(cpu);
-    if live == 0 { None } else { Some(live.trailing_zeros() as usize) }
+pub fn takeover_cpu<const W: usize, const N: usize>(alive: CpuSet<W, N>, num_cpus: usize, cpu: usize) -> Option<usize> {
+    (alive & CpuSet::first_n(num_cpus) & !CpuSet::of(cpu)).first()
 }
 
 /// What the drain of an offline CPU's ready queue does with one entry.

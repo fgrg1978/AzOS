@@ -13,7 +13,7 @@ use std::cell::RefCell;
 const BADGE: u32 = 0x77;
 const STORAGE: usize = 64 * 1024;
 
-fn call(c: &mut InferClient<Loopback<'_, '_>>, model_ref: u64, caps: (u32, u32)) -> Out<Done> {
+fn call(c: &mut InferClient<Loopback<'_, '_>>, model_ref: u64, caps: (azos_abi::cap::HandleWord, azos_abi::cap::HandleWord)) -> Out<Done> {
     c.infer(model_ref, Cap::<Tensor>::from_raw(caps.0), Cap::<Tensor>::from_raw(caps.1), 0).expect("the call reached the service")
 }
 
@@ -90,7 +90,7 @@ fn the_rebuild_is_out_of_the_callers_deadline() {
     let ask = |base: u32| {
         let now = host.now.get();
         let mut c = InferClient::new(Loopback { svc: &svc, badge: Some(BADGE), clock: 0 }).with_deadline(now + 1_000_000);
-        let caps = host.tensors(base, &[1.0; 4]);
+        let caps = host.tensors(base as azos_abi::cap::HandleWord, &[1.0; 4]);
         call(&mut c, model_ref(), caps)
     };
     assert_eq!(ask(10).code, outcome::OK, "kept: 1 ms is enough for variant 2");

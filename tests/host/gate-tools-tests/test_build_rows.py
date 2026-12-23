@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "tools/lint"))
@@ -54,6 +55,26 @@ class BuildRows(unittest.TestCase):
                     else:
                         self.assertEqual(cfg["CONFIG_BOARD_QEMU"], "y")
                         self.assertEqual(cfg.get("CONFIG_USERSPACE_MLSRV", "n"), "n")
+
+    def test_smoke_compile_checks_the_whole_selection_on_each_isa(self):
+        feats = gate.k2c.cargo_features(gate.k2c.KERNEL_CARGO_TOML)
+        plan = gate.smoke_plan('par_row thermal_row "thermal: riscv64 fan" rv "qemu,thermal-smoke,fan,fan-tach" PASS\n'
+                               'par_row thermal_row "thermal: aarch64 fan" arm "qemu,thermal-smoke,fan,fan-tach" PASS\n', feats)
+        expected = [("aarch64", "fan,fan-tach,thermal-smoke"), ("riscv64", "fan,fan-tach,thermal-smoke")]
+        self.assertEqual(plan, expected)
+        cells = [(arch, "generic", b"config", sel, "/stub.config") for arch, sel in expected]
+        with mock.patch.object(gate, "smoke_cells", return_value=(cells, [])), \
+                mock.patch.object(gate.subprocess, "run") as run, redirect_stdout(StringIO()):
+            run.side_effect = [subprocess.CompletedProcess([], 0, stdout=""), subprocess.CompletedProcess([], 1, stdout="error")]
+            self.assertEqual(gate.compile_smokes(plan, "/tmp", [], feats), 1)
+        self.assertEqual(run.call_count, 2)
+        for (arch, sel), call in zip(expected, run.call_args_list):
+            cmd = call.args[0]
+            self.assertIn(f"ARCH={arch}", cmd)
+            self.assertIn(f"CHECK_SELECT={sel}", cmd)
+            self.assertIn("KCONFIG_CONFIG=/stub.config", cmd)
+            self.assertEqual(cmd[-1], "check")
+        self.assertIn("--compile-smokes", (ROOT / "tools/gate/ci/gate_tier.sh.in").read_text())
 
     def test_build_prints_selector_error(self):
         output = self.shell(self.function("build") + """
@@ -102,6 +123,7 @@ FAIL=0
 
     def test_pci_ecam_from_config(self):
         script = "\n".join([self.function("kconf_val"), self.function("x86_pci_row"), """
+logged() { "$@"; }
 make() {
     for arg; do
         case "$arg" in
@@ -135,6 +157,125 @@ x86_pci_row pci "" PASS
                 with self.subTest(value=value):
                     output = self.shell(script, AZOS_OUT=work, CI_LOG_DIR=work, ECAM_LOG=value)
                     self.assertIn(verdict, output.splitlines()[0])
+
+    def test_stall_dump_judge(self):
+        parser = self.function("stall_dump_paths")
+        checker = parser + "\n" + self.function("stall_check")
+        report = ("stalled: 20 s of console silence before the marker; state dumped twice: "
+                  "/home/box/azos-out/AzOS-317060d6a0-a66e9548/build/ci-logs/stall-stall-attach-rv-boot.stall-a.txt "
+                  "/home/box/azos-out/AzOS-317060d6a0-a66e9548/build/ci-logs/stall-stall-attach-rv-boot.stall-b.txt")
+        call = checker + '\nstall_check "$REPORT"; echo "rc=$?"'
+        result = self.shell(parser + '\nstall_dump_paths "$REPORT"', REPORT=report)
+        self.assertEqual(result.splitlines(), report.split("dumped twice: ", 1)[1].split())
+        with tempfile.TemporaryDirectory(prefix="stall+row-") as work:
+            a = Path(work, "stall-a.txt")
+            b = Path(work, "stall-b.txt")
+            output = f"stalled: state dumped twice: {a} {b}\r"
+            result = self.shell(call, REPORT=output)
+            self.assertIn(f"stall dump missing: {a}", result)
+            self.assertIn("rc=2", result)
+            a.write_text("==== dump a  23:59:55  isa riscv64\n"
+                         "approximate: this build has no frame pointers\n"
+                         "hart 0: pc=0x1234 kernel+0x4\n"
+                         "task table (1)\nBlocked\ninterrupt controller:\n")
+            b.touch()
+            result = self.shell(call, REPORT=output)
+            self.assertIn(f"stall dump empty: {b}", result)
+            self.assertIn("rc=2", result)
+            b.write_text("==== dump b  00:00:05  isa riscv64\n")
+            self.assertEqual(self.shell(call, REPORT=output).strip(), "rc=0")
+            b.write_text("==== dump b  23:59:56  isa riscv64\n")
+            self.assertIn("dumps not 10 s apart", self.shell(call, REPORT=output))
+            self.assertIn("rc=1", self.shell(call, REPORT="canary failed as it must"))
+            produce = self.function("stall_report")
+            b.unlink()
+            result = self.shell(produce + "\nSTALL_VERDICT=stalled; stall_report", STALL_PREFIX=work + "/stall")
+            self.assertIn("attach incomplete", result)
+            self.assertNotIn("dumped twice:", result)
+            self.assertIn("rc=2", self.shell(call, REPORT=result))
+            result = self.shell(produce + "\nSTALL_VERDICT=failed; stall_report", STALL_PREFIX=work + "/stall")
+            self.assertIn("watcher did not write a verdict", result)
+            self.assertIn("rc=2", self.shell(call, REPORT=result))
+
+    def test_behavior_engine_judge(self):
+        checker = self.function("behave_engine_verdict")
+        still = "[BEHAVESMOKE] PASS: no motion without upstream command\n"
+        enabled = "[behave] L1 switch read: enabled\n"
+        disabled = "[behave] L1 switch read: disabled\n"
+        turn = "[behave] L1 chose limit (60,20) at front mm=300 ml=turn\n"
+        stop = "[behave] L1 chose limit (0,0) at front mm=100 ml=stop\n"
+        with tempfile.TemporaryDirectory() as work:
+            log = Path(work, "engine.log")
+            for want, body, rc in (
+                ("PASS", enabled + turn + stop + still, 0), ("FAIL", disabled + still, 0),
+                ("PASS", enabled + still, 1), ("PASS", enabled + turn + still, 1),
+                ("PASS", enabled + stop + turn + still, 1),
+                ("PASS", enabled + turn.replace("ml=turn", "ml=off") + stop + still, 1),
+                ("FAIL", disabled + turn + still, 1),
+                ("FAIL", enabled + still, 1), ("PASS", disabled + still, 1),
+                ("FAIL", still, 1), ("FAIL", disabled, 1),
+                ("FAIL", disabled + enabled + still, 1),
+                ("FAIL", disabled + still + "[FATAL] kernel fault\n", 1),
+                ("FAIL", "[BEHAVESMOKE] FAIL: turn at 300 mm false, stop at 100 mm true\n", 1),
+            ):
+                with self.subTest(want=want, body=body):
+                    log.write_text(body)
+                    output = self.shell(checker + '\nbehave_engine_verdict "$LOG" "$WANT"; echo "rc=$?"',
+                                        LOG=str(log), WANT=want)
+                    self.assertIn(f"rc={rc}", output)
+
+    def test_behavior_engine_binds_its_robot_image_table(self):
+        checker = self.function("behave_engine_verdict")
+        row = self.function("behave_engine_row")
+        stubs = r"""
+make_disk() {
+    local target
+    for target; do
+        printf '%s\n' "$KCONFIG_CONFIG" >"$target"
+    done
+}
+kbuild() {
+    [ "$(cat "$AZOS_OUT/build/image_hashes.rs")" = "$ROBOT_PRIMARY_CONFIG" ] || return 1
+    printf '%s\n' "$KCONFIG_CONFIG" >"$KERNEL"
+}
+a64_kbuild() {
+    [ "$(cat "$AZOS_OUT/build/image_hashes_aarch64.rs")" = "$ROBOT_AARCH64_CONFIG" ] || return 1
+    printf '%s\n' "$AARCH64_CONFIG" >"$A64_IMG"
+}
+boot_stub() {
+    local kernel disk arg
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            -kernel) kernel="$2"; shift ;;
+            -drive) disk="${2#file=}"; disk="${disk%%,*}"; shift ;;
+        esac
+        shift
+    done
+    [ "$(cat "$kernel")" = "$(cat "$disk")" ] || return 1
+    [ "$(cat "$kernel")" = "$EXPECTED" ] || return 1
+    [ "$(cat "$TABLE")" = "$KCONFIG_CONFIG" ] || return 1
+    echo '[behave] L1 switch read: enabled'
+    echo '[behave] L1 chose limit (60,20) at front mm=300 ml=turn'
+    echo '[behave] L1 chose limit (0,0) at front mm=100 ml=stop'
+    echo '[BEHAVESMOKE] PASS: no motion without upstream command'
+}
+ok() { echo ok; }
+bad() { echo FAIL; }
+mkdir -p "$AZOS_OUT/build"
+behave_engine_row "engine" "$ISA" behave-smoke PASS
+"""
+        for isa, config, table in (("rv", "robot-rv", "image_hashes.rs"),
+                                   ("arm", "robot-arm", "image_hashes_aarch64.rs")):
+            with self.subTest(isa=isa), tempfile.TemporaryDirectory() as work:
+                output = self.shell(checker + "\n" + row + "\n" + stubs,
+                                    ISA=isa, AZOS_OUT=work, CI_LOG_DIR=work, KCONFIG_CONFIG="generic",
+                                    ROBOT_PRIMARY_CONFIG="robot-rv", ROBOT_AARCH64_CONFIG="robot-arm",
+                                    EXPECTED=config, TABLE=f"{work}/build/{table}",
+                                    KERNEL=f"{work}/rv-kernel", A64_IMG=f"{work}/arm-kernel",
+                                    QEMU="boot_stub", QEMU_RV="boot_stub", QEMU_A64="boot_stub")
+                self.assertIn("ok", output)
+                self.assertNotIn("FAIL", output)
+                self.assertEqual(Path(work, "build", table).read_text().strip(), "generic")  # out-dir-lint: ok
 
     def test_literal_baseline_rejects_growth(self):
         with tempfile.TemporaryDirectory() as work, redirect_stdout(StringIO()):

@@ -35,6 +35,9 @@ pub(crate) fn held_table_lock() -> HeldTableGuard {
 
 pub mod watchdog;
 
+#[cfg(test)]
+mod io_order;
+
 #[path = "../../../../crates/core/sync/src/preempt_core.rs"]
 pub mod preempt_core;
 
@@ -52,6 +55,8 @@ pub mod preempt;
 #[expect(dead_code, reason = "The harness runs spinlocks without the kernel's lock-level checks")]
 #[path = "../../../../crates/core/sync/src/spinlock.rs"]
 pub mod spinlock;
+// Named as `azos_sync` by shims/sched, which pulls the real futex table.
+pub use spinlock::SpinLock;
 
 // The queued SpinLock's slow half, which `spinlock.rs` calls
 // and which defines `azos_spin_mcs_slow32` for the trait's portable fast
@@ -106,6 +111,8 @@ pub mod kmutex;
 // Priority inheritance across a device wait, and the bounded bus wait.
 #[path = "../../../../crates/core/sync/src/pi_owner.rs"]
 pub mod pi_owner;
+#[path = "../../../../crates/core/sync/src/once_obj.rs"]
+pub mod once_obj;
 #[path = "../../../../crates/core/sync/src/pi_futex.rs"]
 pub mod pi_futex;
 #[path = "../../../../crates/core/sync/src/pi_names.rs"]
@@ -200,25 +207,33 @@ mod interface_tests {
 
     #[test]
     fn futex_word_protocol_is_linux_bit_exact() {
+        const N77: PiName = PiName::new(77).unwrap();
         assert_eq!(FUTEX_TID_MASK, 0x3FFF_FFFF);
         assert_eq!(FUTEX_OWNER_DIED, 0x4000_0000);
         assert_eq!(FUTEX_WAITERS, 0x8000_0000);
         assert_eq!(FUTEX_TID_MASK | FUTEX_OWNER_DIED | FUTEX_WAITERS, u32::MAX);
         assert_eq!(word_owner(0), None);
         assert_eq!(word_owner(FUTEX_WAITERS | FUTEX_OWNER_DIED), None);
-        assert_eq!(word_owner(FUTEX_WAITERS | 77), Some(77));
+        assert_eq!(word_owner(FUTEX_WAITERS | 77), Some(N77));
+        // A name is a value of the owner field: nobody, a flag bit or a wider number is none.
+        for raw in [0, FUTEX_TID_MASK + 1, 77 | FUTEX_OWNER_DIED, 77 | FUTEX_WAITERS] {
+            assert_eq!(PiName::new(raw), None, "{raw:#x}");
+        }
         // A handover always sets FUTEX_WAITERS, even to the last waiter
         // (Linux).
-        assert_eq!(handover_word(77, false), 77 | FUTEX_WAITERS);
-        assert_eq!(handover_word(77, true), 77 | FUTEX_WAITERS | FUTEX_OWNER_DIED);
-        assert_eq!(handover_word(77 | FUTEX_OWNER_DIED, false), 77 | FUTEX_WAITERS);
+        assert_eq!(handover_word(N77, false), 77 | FUTEX_WAITERS);
+        assert_eq!(handover_word(N77, true), 77 | FUTEX_WAITERS | FUTEX_OWNER_DIED);
         // The heir of an exited owner (Linux
         // fixup_pi_state_owner): OWNER_DIED only when the robust walk
         // marked the word; a non-robust owner's word goes over plain.
-        assert_eq!(heir_word(549 | FUTEX_WAITERS, 77), 77 | FUTEX_WAITERS);
-        assert_eq!(heir_word(549, 77), 77 | FUTEX_WAITERS);
-        assert_eq!(heir_word(FUTEX_OWNER_DIED | FUTEX_WAITERS, 77),
+        assert_eq!(heir_word(549 | FUTEX_WAITERS, N77, false), 77 | FUTEX_WAITERS);
+        assert_eq!(heir_word(549, N77, false), 77 | FUTEX_WAITERS);
+        assert_eq!(heir_word(FUTEX_OWNER_DIED | FUTEX_WAITERS, N77, false),
                    77 | FUTEX_WAITERS | FUTEX_OWNER_DIED);
+        // Native words: every owner's death is reported.
+        assert_eq!(heir_word(549 | FUTEX_WAITERS, N77, true), 77 | FUTEX_WAITERS | FUTEX_OWNER_DIED);
+        assert_eq!(ended_takeover_word(549, N77), 77 | FUTEX_OWNER_DIED);
+        assert_eq!(ended_takeover_word(549 | FUTEX_WAITERS, N77), 77 | FUTEX_WAITERS | FUTEX_OWNER_DIED);
         assert_eq!(PiStateId::from_raw(0), None);
         assert_eq!(PiStateId::from_raw(5).map(|p| p.raw()), Some(5));
     }
@@ -239,8 +254,12 @@ mod pi_futex_tests {
     use super::waitgraph::TaskId;
 
     /// TIDs are slot + 100 here, so a slot/TID mix-up cannot pass.
-    fn tid(t: TaskId) -> Option<u32> {
-        (t < 50).then_some(t + 100)
+    fn tid(t: TaskId) -> Option<PiName> {
+        (t < 50).then(|| n(t + 100))
+    }
+
+    const fn n(raw: u32) -> PiName {
+        PiName::new(raw).unwrap()
     }
 
     struct Bucket {
@@ -258,11 +277,12 @@ mod pi_futex_tests {
             if seen == expected { *w = new; }
             Ok(seen)
         }
-        fn owner_task(&self, t: u32) -> Option<TaskId> {
+        fn owner_task(&self, name: PiName) -> Option<TaskId> {
+            let t = name.raw();
             ((100..150).contains(&t) && self.exiting != Some(t)).then(|| t - 100)
         }
-        fn owner_exiting(&self, t: u32) -> bool { self.exiting == Some(t) }
-        fn name_of(&self, t: TaskId) -> Option<u32> { tid(t) }
+        fn owner_exiting(&self, name: PiName) -> bool { self.exiting == Some(name.raw()) }
+        fn name_of(&self, t: TaskId) -> Option<PiName> { tid(t) }
     }
     fn b(w: u32) -> Bucket { Bucket { word: Some(w), slot: 0, exiting: None } }
     /// `lock`'s answer for `LockPiStep::Retry` (no errno has this value).
@@ -303,19 +323,22 @@ mod pi_futex_tests {
     #[test]
     fn requeue_pi_proxy_lock_takes_only_a_free_word_for_the_top_waiter() {
         let mut k = b(0);
-        assert_eq!(proxy_lock(&mut k, 101, false), Ok(true));
+        assert_eq!(proxy_lock(&mut k, 1, false), Ok(true));
         assert_eq!(k.word, Some(101));
         let mut k = b(FUTEX_OWNER_DIED);
-        assert_eq!(proxy_lock(&mut k, 101, true), Ok(true));
+        assert_eq!(proxy_lock(&mut k, 1, true), Ok(true));
         assert_eq!(k.word, Some(101 | FUTEX_OWNER_DIED | FUTEX_WAITERS));
         let mut k = b(102);
-        assert_eq!(proxy_lock(&mut k, 101, true), Ok(false), "owned: the top is requeued");
+        assert_eq!(proxy_lock(&mut k, 1, true), Ok(false), "owned: the top is requeued");
         assert_eq!((k.word, k.slot), (Some(102), 0));
         let mut k = b(101);
-        assert_eq!(proxy_lock(&mut k, 101, false), Ok(false), "its own LOCK_PI answers EDEADLK");
+        assert_eq!(proxy_lock(&mut k, 1, false), Ok(false), "its own LOCK_PI answers EDEADLK");
         assert_eq!(k.word, Some(101));
         let mut k = Bucket { word: None, slot: 0, exiting: None };
-        assert_eq!(proxy_lock(&mut k, 101, false), Err(-FAULT));
+        assert_eq!(proxy_lock(&mut k, 1, false), Err(-FAULT));
+        let mut k = b(0);
+        assert_eq!(proxy_lock(&mut k, 60, false), Ok(false), "a top with no name runs its own LOCK_PI");
+        assert_eq!(k.word, Some(0));
     }
 
     /// Mirrors Linux `rt_mutex_start_proxy_lock`: the proxy
@@ -327,33 +350,33 @@ mod pi_futex_tests {
     fn requeue_pi_proxy_enqueue_refuses_what_its_own_lock_pi_must_answer() {
         for (w, why) in [(0, "a free word"), (FUTEX_OWNER_DIED, "a free OWNER_DIED word"), (101, "the waiter's own word"), (160, "a gone owner")] {
             let mut k = b(w);
-            assert!(!proxy_enqueue(&mut k, 101), "{why}");
+            assert!(!proxy_enqueue(&mut k, 1), "{why}");
             assert_eq!((k.word, k.slot), (Some(w), 0), "{why}: untouched");
         }
         let mut k = b(102);
         k.exiting = Some(102);
-        assert!(!proxy_enqueue(&mut k, 101), "an owner mid-exit");
+        assert!(!proxy_enqueue(&mut k, 1), "an owner mid-exit");
         assert_eq!((k.word, k.slot), (Some(102), 0));
         let mut k = b(102);
-        assert!(!proxy_enqueue(&mut k, 160), "a waiter with no task");
+        assert!(!proxy_enqueue(&mut k, 60), "a waiter with no name");
         assert_eq!(k.word, Some(102));
         let mut k = Bucket { word: None, slot: 0, exiting: None };
-        assert!(!proxy_enqueue(&mut k, 101), "a fault");
+        assert!(!proxy_enqueue(&mut k, 1), "a fault");
     }
 
     #[test]
     fn word_transitions_are_linux_futex_lock_pi_atomic() {
-        assert_eq!(lock_word(0, 101), LockWord::Take { new: 101 });
-        assert_eq!(lock_word(FUTEX_OWNER_DIED, 101), LockWord::Take { new: 101 | FUTEX_OWNER_DIED });
-        assert_eq!(lock_word(FUTEX_WAITERS, 101), LockWord::Take { new: 101 });
-        assert_eq!(lock_word(101 | FUTEX_WAITERS, 101), LockWord::SelfOwned);
-        assert_eq!(lock_word(102, 101), LockWord::Owned { tid: 102, marked: 102 | FUTEX_WAITERS });
-        assert_eq!(takeover_word(102, 101), None);
-        assert_eq!(takeover_word(102 | FUTEX_OWNER_DIED | FUTEX_WAITERS, 101),
+        assert_eq!(lock_word(0, n(101)), LockWord::Take { new: 101 });
+        assert_eq!(lock_word(FUTEX_OWNER_DIED, n(101)), LockWord::Take { new: 101 | FUTEX_OWNER_DIED });
+        assert_eq!(lock_word(FUTEX_WAITERS, n(101)), LockWord::Take { new: 101 });
+        assert_eq!(lock_word(101 | FUTEX_WAITERS, n(101)), LockWord::SelfOwned);
+        assert_eq!(lock_word(102, n(101)), LockWord::Owned { owner: n(102), marked: 102 | FUTEX_WAITERS });
+        assert_eq!(takeover_word(102, n(101)), None);
+        assert_eq!(takeover_word(102 | FUTEX_OWNER_DIED | FUTEX_WAITERS, n(101)),
                    Some(101 | FUTEX_OWNER_DIED | FUTEX_WAITERS));
-        assert!(may_unlock(101 | FUTEX_WAITERS | FUTEX_OWNER_DIED, 101));
-        assert!(!may_unlock(102, 101));
-        assert!(!may_unlock(0, 101));
+        assert!(may_unlock(101 | FUTEX_WAITERS | FUTEX_OWNER_DIED, n(101)));
+        assert!(!may_unlock(102, n(101)));
+        assert!(!may_unlock(0, n(101)));
         assert_eq!(death_word(101 | FUTEX_WAITERS), FUTEX_OWNER_DIED | FUTEX_WAITERS);
         assert_eq!(death_word(101), FUTEX_OWNER_DIED);
     }
@@ -421,6 +444,9 @@ mod nohz;
 
 #[cfg(test)]
 mod qsbr_cpuid;
+
+#[cfg(test)]
+mod preempt_depth;
 
 #[cfg(test)]
 mod qsbr_tests {
@@ -597,6 +623,9 @@ mod qsbr_tests {
 }
 
 #[cfg(test)]
+mod lockdep_cycles;
+
+#[cfg(test)]
 mod lockdep_tests {
     use super::lockdep::*;
     use core::panic::Location;
@@ -627,11 +656,11 @@ mod lockdep_tests {
         let g = G::new();
         let (ca, cb) = (class(Kind::Spin), class(Kind::Spin));
         let (a, b) = (held(&ca, 0x100), held(&cb, 0x200));
-        assert!(g.check(&[], &a).is_none());
-        assert!(g.check(&[a], &b).is_none(), "A then B is a first order, not a violation");
+        assert!(g.check(&[], &a, &mut Search::<64>::new()).is_none());
+        assert!(g.check(&[a], &b, &mut Search::<64>::new()).is_none(), "A then B is a first order, not a violation");
         assert!(g.edge(ca.key(), cb.key()).is_some());
-        assert!(g.check(&[a], &b).is_none(), "the same chain again is cached");
-        let r = g.check(&[b], &a).expect("B then A after A then B is an inversion");
+        assert!(g.check(&[a], &b, &mut Search::<64>::new()).is_none(), "the same chain again is cached");
+        let r = g.check(&[b], &a, &mut Search::<64>::new()).expect("B then A after A then B is an inversion");
         assert_eq!(r.what, What::Inversion);
         assert_eq!(r.held.key, cb.key());
         assert_eq!(r.taken.key, ca.key());
@@ -662,7 +691,7 @@ mod lockdep_tests {
         let (ca, cb) = (class(Kind::Spin), class(Kind::Spin));
         let a = held(&ca, 1);
         let b_irq = Held { irq_ctx: true, ..held(&cb, 2) };
-        assert!(g.check(&[a], &b_irq).is_none());
+        assert!(g.check(&[a], &b_irq, &mut Search::<64>::new()).is_none());
         assert!(g.edge(ca.key(), cb.key()).is_none());
     }
 
@@ -671,12 +700,12 @@ mod lockdep_tests {
         let g = G::new();
         let c = class(Kind::Spin);
         let a = held(&c, 1);
-        assert_eq!(g.check(&[a], &a).map(|r| r.what), Some(What::Recursive));
+        assert_eq!(g.check(&[a], &a, &mut Search::<64>::new()).map(|r| r.what), Some(What::Recursive));
         // A wrapper and the SpinLock at its address are two locks.
         let w = Held { kind: Kind::Mutex, key: class_key("w", 1, 1, 2), ..a };
-        assert!(g.check(&[w], &a).map_or(true, |r| r.what != What::Recursive));
+        assert!(g.check(&[w], &a, &mut Search::<64>::new()).map_or(true, |r| r.what != What::Recursive));
         let a2 = held(&c, 2);
-        let r = g.check(&[a], &a2).expect("same class nested is a note");
+        let r = g.check(&[a], &a2, &mut Search::<64>::new()).expect("same class nested is a note");
         assert!(r.what.is_note());
     }
 
@@ -685,9 +714,9 @@ mod lockdep_tests {
         let g: Graph<2, 64> = Graph::new();
         // Four classes by key (a closure has one call site, one class).
         let k: Vec<Held> = (1..=4u32).map(|i| Held { key: class_key("x", i, 0, 1), addr: i as usize, ..Held::EMPTY }).collect();
-        assert!(g.check(&[k[0]], &k[1]).is_none());
-        assert!(g.check(&[k[0]], &k[2]).is_none());
-        assert_eq!(g.check(&[k[0]], &k[3]).map(|r| r.what), Some(What::TableFull));
+        assert!(g.check(&[k[0]], &k[1], &mut Search::<64>::new()).is_none());
+        assert!(g.check(&[k[0]], &k[2], &mut Search::<64>::new()).is_none());
+        assert_eq!(g.check(&[k[0]], &k[3], &mut Search::<64>::new()).map(|r| r.what), Some(What::TableFull));
     }
 
     #[test]
@@ -2504,6 +2533,34 @@ mod spin_tests {
         hs.sort_unstable();
         hs.dedup();
         assert_eq!(hs.len(), 4, "two live threads shared a hart: {hs:?}");
+    }
+
+    #[test]
+    fn irqsave_counts_wait_iterations() {
+        use std::{sync::mpsc, time::Duration};
+
+        let _serial = crate::tests::guard();
+        static LOCK: SpinLock<()> = SpinLock::new(());
+        let held = LOCK.lock_irqsave_observed(|| panic!("uncontended acquisition spun"));
+        let (waiting, arrived) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            azos_arch::set_hart(2);
+            let mut spins = 0;
+            let _guard = LOCK.lock_irqsave_observed(|| {
+                spins += 1;
+                if spins == 3 {
+                    waiting.send(()).unwrap();
+                    released.recv().unwrap();
+                }
+            });
+            spins
+        });
+        let observed = arrived.recv_timeout(Duration::from_secs(5));
+        drop(held);
+        let _ = release.send(());
+        assert_eq!(waiter.join().unwrap(), 3);
+        observed.expect("waiter did not report its spins");
     }
 
     #[test]

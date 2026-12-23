@@ -234,12 +234,84 @@ pub fn emit_preset_prompt(cfg: &ConfigMap, out: &mut String) {
     ));
 }
 
+/// Why a drone build for a real board is refused, `None` when it is not: its landing holds a fixed throttle and reads no altitude, so the builder says so with `FLIGHT_CONTROL_UNPROVEN`.
+pub fn drone_board_refusal(cfg: &ConfigMap) -> Option<&'static str> {
+    let on = |key: &str| cfg.get(key).is_some_and(|v| v == "y");
+    (on("ROBOT_DRONE") && !on("BOARD_QEMU") && !on("FLIGHT_CONTROL_UNPROVEN")).then_some(
+        "a drone for a real board needs FLIGHT_CONTROL_UNPROVEN=y: its landing holds a fixed throttle and reads \
+         no altitude, and a lost link has no return flight. Fix: build for QEMU, or read the option's help and set it.",
+    )
+}
+
+/// Why a drone build is refused for the stops it carries, `None` when it is not.
+/// A program and a fault only land a drone, and nothing reads the ground: after a landing the motors turn until a person stops them.
+pub fn drone_stop_refusal(cfg: &ConfigMap) -> Option<&'static str> {
+    let on = |key: &str| cfg.get(key).is_some_and(|v| v == "y");
+    if !on("ROBOT_DRONE") {
+        return None;
+    }
+    if on("GEOFENCE_BREACH_LATCH") {
+        return Some(
+            "GEOFENCE_BREACH_LATCH=y cuts the motors at the fence, and a drone lands there. Fix: remove it; \
+             GEOFENCE_BREACH_LAND is the drone's.",
+        );
+    }
+    (!on("KILL_SWITCH")).then_some(
+        "a drone needs the stop pin, a button on the machine: only a person ends a landing, and a radio stop (the \
+         receiver's kill switch, the signed stop) is gone with its link. Fix: set KILL_SWITCH=y; it needs BOARD_IO=y.",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn cfg(pairs: &[(&str, &str)]) -> ConfigMap {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    /// A drone for a real board stops the build until its builder says the flight control is not proven; QEMU and every other robot build freely.
+    #[test]
+    fn board_drone_needs_its_option() {
+        let drone = ("ROBOT_DRONE", "y");
+        for board in ["BOARD_VF2", "BOARD_K1", "BOARD_RPI5", "BOARD_GENERIC"] {
+            assert!(drone_board_refusal(&cfg(&[drone, (board, "y")])).is_some(), "{board} built a drone unasked");
+            assert!(drone_board_refusal(&cfg(&[drone, (board, "y"), ("FLIGHT_CONTROL_UNPROVEN", "n")])).is_some());
+            assert_eq!(drone_board_refusal(&cfg(&[drone, (board, "y"), ("FLIGHT_CONTROL_UNPROVEN", "y")])), None);
+            assert_eq!(drone_board_refusal(&cfg(&[("ROBOT_WHEELED", "y"), (board, "y")])), None, "{board}");
+        }
+        assert_eq!(drone_board_refusal(&cfg(&[drone, ("BOARD_QEMU", "y")])), None, "QEMU stays free");
+    }
+
+    /// The radio stops do not stand in for the button: they go with the link.
+    ///
+    /// Mutants `drone-builds-without-pin`, `drone-build-unasked`.
+    #[test]
+    fn drone_needs_the_stop_pin() {
+        let radio = [("RC_INPUT", "y"), ("RC_KILL_CHANNEL", "6"), ("ESTOP_INGRESS", "y"), ("ESTOP_INGRESS_ETH", "y"),
+                     ("ESTOP_INGRESS_UDP", "y"), ("ESTOP_INGRESS_UART", "y")];
+        for more in [&radio[..0], &radio[..2], &radio[2..], &radio[..]] {
+            let mut image = vec![("ROBOT_DRONE", "y")];
+            image.extend_from_slice(more);
+            let why = drone_stop_refusal(&cfg(&image)).expect("a drone builds with nothing but radio stops");
+            assert!(why.contains("KILL_SWITCH=y"), "the message does not say what to set: {why}");
+            image.push(("KILL_SWITCH", "y"));
+            assert_eq!(drone_stop_refusal(&cfg(&image)), None);
+        }
+        assert_eq!(drone_stop_refusal(&cfg(&[("ROBOT_WHEELED", "y")])), None, "a ground robot stops itself");
+        let build = include_str!("../../limits/build.rs");
+        assert!(build.contains("azos_config::limits::drone_stop_refusal(cfg)"), "the build does not ask");
+    }
+
+    /// A `.config` edited by hand passes no Kconfig dependency.
+    ///
+    /// Mutant `drone-builds-with-fence-latch`.
+    #[test]
+    fn drone_fence_does_not_latch() {
+        let latch = ("GEOFENCE_BREACH_LATCH", "y");
+        let why = drone_stop_refusal(&cfg(&[("ROBOT_DRONE", "y"), ("KILL_SWITCH", "y"), latch])).expect("a drone falls at its fence");
+        assert!(why.contains("GEOFENCE_BREACH_LATCH"), "{why}");
+        assert_eq!(drone_stop_refusal(&cfg(&[("ROBOT_WHEELED", "y"), latch])), None);
     }
 
     #[test]

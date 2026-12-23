@@ -21,12 +21,19 @@ const I_CHECKSUM_HI: usize = 0x82;
 /// The largest inode [`Volume::inode`] reads (the superblock check bounds `inode_size` by it).
 const INODE_MAX: usize = 1024;
 
+/// The file type from the mode's `S_IFMT` bits. Owner, group and permission bits are foreign metadata, never kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    File,
+    Dir,
+    Symlink,
+    Other,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Inode {
     pub ino: u32,
-    pub mode: u16,
-    pub uid: u32,
-    pub gid: u32,
+    kind: Kind,
     pub size: u64,
     pub links: u16,
     pub flags: u32,
@@ -43,13 +50,13 @@ pub struct Inode {
 
 impl Inode {
     pub fn is_dir(&self) -> bool {
-        self.mode & S_IFMT == S_IFDIR
+        self.kind == Kind::Dir
     }
     pub fn is_file(&self) -> bool {
-        self.mode & S_IFMT == S_IFREG
+        self.kind == Kind::File
     }
     pub fn is_symlink(&self) -> bool {
-        self.mode & S_IFMT == S_IFLNK
+        self.kind == Kind::Symlink
     }
     /// A symlink whose target is in the inode itself.
     pub(crate) fn fast_symlink(&self) -> bool {
@@ -102,7 +109,12 @@ impl<S: BlockSource> Volume<S> {
         if self.sb.features.metadata_csum() && !cfg!(feature = "csum-skip-canary") {
             verify(raw, seed)?;
         }
-        let mode = le16(raw, 0x00)?;
+        let kind = match le16(raw, 0x00)? & S_IFMT {
+            S_IFREG => Kind::File,
+            S_IFDIR => Kind::Dir,
+            S_IFLNK => Kind::Symlink,
+            _ => Kind::Other,
+        };
         let flags = le32(raw, 0x20)?;
         let size = le32(raw, 0x04)? as u64 | (le32(raw, 0x6C)? as u64) << 32;
         // A file's blocks are numbered by a u32: no size reaches past them.
@@ -116,9 +128,7 @@ impl<S: BlockSource> Volume<S> {
         let ea_sectors = if has_acl { bs / 512 } else { 0 };
         Ok(Inode {
             ino,
-            mode,
-            uid: le16(raw, 0x02)? as u32 | (le16(raw, 0x78)? as u32) << 16,
-            gid: le16(raw, 0x18)? as u32 | (le16(raw, 0x7A)? as u32) << 16,
+            kind,
             size,
             links: le16(raw, 0x1A)?,
             flags,

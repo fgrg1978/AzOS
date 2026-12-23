@@ -28,6 +28,14 @@ pub struct SpinLock<T> {
 unsafe impl<T: Send> Send for SpinLock<T> {}
 unsafe impl<T: Send> Sync for SpinLock<T> {}
 
+/// Runs `f` with this CPU's interrupts off, for a raw lock an interrupt of this CPU also takes.
+pub fn irqs_masked<R>(f: impl FnOnce() -> R) -> R {
+    let was = ARCH.disable_all();
+    let r = f();
+    ARCH.restore(was);
+    r
+}
+
 impl<T> SpinLock<T> {
     #[cfg_attr(feature = "lockdep", track_caller)]
     pub const fn new(data: T) -> Self {
@@ -99,7 +107,7 @@ impl<T> SpinLock<T> {
         SpinLockGuard { lock: self, _preempt }
     }
 
-    #[cfg(feature = "ktest")]
+    #[cfg(any(test, feature = "ktest"))]
     pub fn word_addr(&self) -> usize {
         &self.locked as *const AtomicU32 as usize
     }
@@ -123,6 +131,31 @@ impl<T> SpinLock<T> {
 
     #[cfg_attr(any(feature = "lat-trace", feature = "lockdep"), track_caller)]
     pub fn lock_irqsave(&self) -> IrqSaveGuard<'_, T> {
+        self.irqsave_with(|| self.acquire_spin())
+    }
+
+    /// Same IRQ and queue discipline as `lock_irqsave`; observe each busy wait.
+    #[cfg_attr(any(feature = "lat-trace", feature = "lockdep"), track_caller)]
+    pub fn lock_irqsave_observed(&self, mut spin: impl FnMut()) -> IrqSaveGuard<'_, T> {
+        self.irqsave_with(|| {
+            if crate::qspinlock::ON {
+                let old = ARCH.qlock_start32(&self.locked);
+                if old != UNLOCKED {
+                    crate::qspinlock::slow_observed(&self.locked, old, &mut spin);
+                }
+            } else {
+                while ARCH.swap32(&self.locked, LOCKED, CasOrder::Acquire) != UNLOCKED {
+                    ARCH.wait_while32_observed(&self.locked, LOCKED, &mut spin);
+                }
+            }
+            #[cfg(feature = "lockdep")]
+            crate::lockdep::taken(self as *const Self as usize, crate::lockdep::Kind::Spin);
+        })
+    }
+
+    #[inline(always)]
+    #[cfg_attr(any(feature = "lat-trace", feature = "lockdep"), track_caller)]
+    fn irqsave_with(&self, acquire: impl FnOnce()) -> IrqSaveGuard<'_, T> {
         // The ISA owns the enable bit (`sstatus.SIE`, `DAIF.I` with the opposite polarity). This file owns only the order around it.
         let prev_sstatus = ARCH.disable_all();
 
@@ -130,7 +163,7 @@ impl<T> SpinLock<T> {
         let _preempt = critical_section();
         #[cfg(feature = "lockdep")]
         self.ld_acquire(true);
-        self.acquire_spin();
+        acquire();
         IrqSaveGuard {
             lock: self,
             prev_sstatus,
@@ -149,6 +182,15 @@ impl<T> SpinLock<T> {
         self.ld_acquire(true);
         self.acquire_spin();
         IrqsOffGuard { lock: self }
+    }
+
+    /// Before a caller's own wait, a loop over `try_lock`: the order is checked as [`lock`](Self::lock) checks it.
+    #[inline(always)]
+    #[cfg_attr(feature = "lockdep", track_caller)]
+    pub fn will_wait(&self) {
+        #[cfg(feature = "lockdep")]
+        crate::lockdep::check(&self.class, self as *const Self as usize,
+            crate::lockdep::Kind::Spin, core::panic::Location::caller());
     }
 
     #[cfg_attr(any(feature = "lat-trace", feature = "lockdep"), track_caller)]
@@ -197,6 +239,7 @@ impl<T> SpinLock<T> {
     fn release(&self) {
         #[cfg(feature = "lockdep")]
         crate::lockdep::release(self as *const Self as usize, crate::lockdep::Kind::Spin);
+        ARCH.order_device_writes(true);
         self.unlock_word();
     }
 

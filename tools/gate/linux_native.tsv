@@ -1,0 +1,126 @@
+# Native counterpart of each Linux gate row (checked by gate_rows.py --check-linux-native).
+# <row key><TAB><kind><TAB><value>. Kinds: native (value: key of a gate row that is not a linux row, the mechanism
+# this row shadows), abi (value: why a Linux ABI row has no native mechanism to shadow, 20 characters or more),
+# gap (value: the mechanism whose only test is this row).
+linux: the personality's stat and listing ask no tree canary (syscall)	gap	covering-tree floor of stat and listing is probed only through the personality
+linux-rt: children table of 2	abi	child-handle table of the ring-3 Linux runtime; no native object
+linux-rt: children table of 2 canary	abi	child-handle table of the ring-3 Linux runtime; no native object
+linux-rt: fork past the table canary	abi	child-handle table of the ring-3 Linux runtime; no native object
+linux-rt: a pipe call waits by its descriptor canary	native	pipe: blocking O_NONBLOCK canary
+linux-rt: a path past the stack buffer refused canary	native	fs: a call leases a unit less than its paths canary
+linux-abi: an mmap hint is dropped canary	abi	Linux mmap hint and MAP_FIXED_NOREPLACE placement; no native analogue
+linux: socket(2) protocol ignored canary	abi	socket(2) argument translation; the native net API has no such arguments
+linux: sockaddr_in6 flow info ignored canary	abi	socket(2) argument translation; the native net API has no such arguments
+linux: stat of a huge size canary (linux-abi)	abi	Linux ABI argument or errno translation; no native analogue
+linux: sigreturn pc canary (linux-abi)	abi	Linux ABI argument or errno translation; no native analogue
+linux: unanswered tally canary (linux-abi)	abi	Linux ABI argument or errno translation; no native analogue
+linux: kill how canary (linux-rt)	abi	Linux ABI argument or errno translation; no native analogue
+linux: unmapped native word canary (linux-abi)	abi	Linux ABI argument or errno translation; no native analogue
+linux: append maps to truncate canary (linux-abi)	abi	Linux ABI argument or errno translation; no native analogue
+linux: exec pin canary (sched)	gap	exec pin to the row's hart is probed only through the Linux exec row
+linux: fork past instances canary (sched)	native	topology: fork gate admits IPCTEST.ELF's children
+linux: strict unseeded draw refused	native	aarch64: process random strict refusal
+linux: identity calls, one body over memory only	abi	Linux pid, ppid and tid identity calls; no native analogue
+linux: identity mask unkept canary	abi	Linux pid, ppid and tid identity calls; no native analogue
+linux: getppid fixed at 1 canary	abi	Linux pid, ppid and tid identity calls; no native analogue
+linux rt: pi thread names canary	native	pi futex: thread name canary
+linux: gettid is the pid canary (linux-abi)	abi	Linux pid, ppid and tid identity calls; no native analogue
+linux vdso: stale generation refused canary	native	aarch64: process random rekey
+linux vdso: cached bytes kept across a generation change canary	native	aarch64: process random rekey
+linux vdso: key not replaced canary	native	aarch64: process random rekey
+linux vdso: no recheck after the fill canary	native	aarch64: process random rekey
+linux vdso: chacha constant canary	native	aarch64: process random rekey
+linux module: refusal decision canary	gap	a refused module decision record is probed only through the Linux module shim
+x86_64 linux: hosted by the ring-3 runtime	abi	Linux binary hosting and ENOSYS surface; no native analogue to shadow
+linux: static ELF under the personality (rv)	abi	Linux binary hosting and ENOSYS surface; no native analogue to shadow
+linux: static ELF under the personality (arm)	abi	Linux binary hosting and ENOSYS surface; no native analogue to shadow
+linux: hosted by the ring-3 runtime (rv)	abi	Linux binary hosting and ENOSYS surface; no native analogue to shadow
+linux: hosted by the ring-3 runtime (arm)	abi	Linux binary hosting and ENOSYS surface; no native analogue to shadow
+linux: hosted spawn canary, no startup block (rv)	abi	Linux binary hosting and ENOSYS surface; no native analogue to shadow
+linux: hosted spawn canary, no startup block (arm)	abi	Linux binary hosting and ENOSYS surface; no native analogue to shadow
+linux: hosted fork canary foreign-fork-template-tamper-canary (rv)	abi	sealed foreign fork template of the Linux runtime; no native analogue
+linux: hosted fork canary foreign-fork-template-tamper-canary (arm)	abi	sealed foreign fork template of the Linux runtime; no native analogue
+linux: hosted fork canary native-fork-no-inherit-canary (rv)	native	fork: stale parent handles canary (rv)
+linux: hosted fork canary handle-mask-not-inherited-canary (rv)	abi	handle words a hosted fork child finds in the memory it copied; a native program has no fork
+linux: hosted fork canary foreign-fork-template-noseal-canary (rv)	abi	sealed foreign fork template of the Linux runtime; no native analogue
+linux: hosted fork canary native-fork-no-inherit-canary (arm)	native	fork: stale parent handles canary (arm)
+linux: hosted fork canary handle-mask-not-inherited-canary (arm)	abi	handle words a hosted fork child finds in the memory it copied; a native program has no fork
+linux: hosted fork canary foreign-fork-template-noseal-canary (arm)	abi	sealed foreign fork template of the Linux runtime; no native analogue
+linux: runtime gap canary lseek answers ENOSYS (rv)	abi	Linux binary hosting and ENOSYS surface; no native analogue to shadow
+linux: runtime gap canary mprotect answers ENOSYS (rv)	abi	Linux binary hosting and ENOSYS surface; no native analogue to shadow
+linux: runtime gap canary futex answers ENOSYS (rv)	abi	Linux binary hosting and ENOSYS surface; no native analogue to shadow
+linux: runtime gap canary kill answers ENOSYS (rv)	abi	Linux binary hosting and ENOSYS surface; no native analogue to shadow
+linux: runtime gap canary threads answers ENOSYS (rv)	abi	Linux binary hosting and ENOSYS surface; no native analogue to shadow
+linux: runtime gap canary execve answers ENOSYS (rv)	abi	Linux binary hosting and ENOSYS surface; no native analogue to shadow
+linux: runtime gap canary lseek answers ENOSYS (arm)	abi	Linux binary hosting and ENOSYS surface; no native analogue to shadow
+linux: runtime gap canary mprotect answers ENOSYS (arm)	abi	Linux binary hosting and ENOSYS surface; no native analogue to shadow
+linux: runtime gap canary futex answers ENOSYS (arm)	abi	Linux binary hosting and ENOSYS surface; no native analogue to shadow
+linux: runtime gap canary kill answers ENOSYS (arm)	abi	Linux binary hosting and ENOSYS surface; no native analogue to shadow
+linux: runtime gap canary threads answers ENOSYS (arm)	abi	Linux binary hosting and ENOSYS surface; no native analogue to shadow
+linux: runtime gap canary execve answers ENOSYS (arm)	abi	Linux binary hosting and ENOSYS surface; no native analogue to shadow
+linux: runtime canary, in-kernel personality (rv)	abi	Linux binary hosting and ENOSYS surface; no native analogue to shadow
+linux: runtime canary, in-kernel personality (arm)	abi	Linux binary hosting and ENOSYS surface; no native analogue to shadow
+linux: caps canary, row granted /fat (rv)	gap	row-granted file authority is probed only through the Linux open path
+linux: caps canary, row granted /fat (arm)	gap	row-granted file authority is probed only through the Linux open path
+linux: tag canary, native table (rv)	abi	Linux binary hosting and ENOSYS surface; no native analogue to shadow
+linux: tag canary, native table (arm)	abi	Linux binary hosting and ENOSYS surface; no native analogue to shadow
+linux: mmap prot canary (rv)	native	mmap: prot canary
+linux: mmap prot canary (arm)	native	aarch64 mmap: prot canary
+linux: exec regs canary, old image's registers kept (rv)	gap	register state after exec is probed only through the Linux exec
+linux: exec regs canary, old image's registers kept (arm)	gap	register state after exec is probed only through the Linux exec
+linux: shared offset canary (rv)	gap	shared file offset across fork is probed only through the Linux fd table
+linux: shared offset canary (arm)	gap	shared file offset across fork is probed only through the Linux fd table
+linux: fork canary, child beyond its row (rv)	native	topology: fork gate admits IPCTEST.ELF's children
+linux: fork canary, child beyond its row (arm)	native	topology: fork gate admits IPCTEST.ELF's children
+linux: fp canary, file not switched (rv)	native	lazy fp: acquire canary
+linux: fp dirty canary, written state not saved (rv)	native	lazy fp: clean state save canary
+linux: tls canary, TPIDR_EL0 not switched (arm)	native	threads: tls zero canary
+linux: signal canary, nothing delivered (rv)	gap	signal delivery has no native row beyond sender-per-slot; probed only here
+linux: signal canary, nothing delivered (arm)	gap	signal delivery has no native row beyond sender-per-slot; probed only here
+linux: sigchld canary (rv)	gap	signal delivery has no native row beyond sender-per-slot; probed only here
+linux: sigchld canary (arm)	gap	signal delivery has no native row beyond sender-per-slot; probed only here
+linux: sigpipe canary (rv)	native	pipe: no EPIPE canary
+linux: sigpipe canary (arm)	native	pipe: no EPIPE canary
+linux: orphan canary, no re-parent (rv)	native	exit: orphans canary
+linux: orphan canary, no re-parent (arm)	native	exit: orphans canary
+linux: orphan canary, mark never set (rv)	abi	Linux PR_SET_CHILD_SUBREAPER mark; a native program has no subreaper mark
+linux: orphan canary, mark never set (arm)	abi	Linux PR_SET_CHILD_SUBREAPER mark; a native program has no subreaper mark
+linux: a new open keeps the old place canary	abi	shared file position of a Linux descriptor; a native handle has no shared place
+linux: a native program has the shared place canary	abi	shared file position of a Linux descriptor; a native handle has no shared place
+linux: a dead descriptor fails the fork canary	abi	Linux fork copies the descriptor table; a native spawn passes handles and has no fork
+linux: pthreads (rv)	native	threads: native groups
+linux: pthreads (arm)	native	threads: native groups
+linux: thread signal canary, leader only (rv)	gap	signal delivery has no native row beyond sender-per-slot; probed only here
+linux: thread signal canary, leader only (arm)	gap	signal delivery has no native row beyond sender-per-slot; probed only here
+linux: tgkill canary, posted to the process (rv)	gap	signal delivery has no native row beyond sender-per-slot; probed only here
+linux: tgkill canary, posted to the process (arm)	gap	signal delivery has no native row beyond sender-per-slot; probed only here
+linux: wait4 canary, signalled child exited (rv)	native	exit note: wait4 codes canary
+linux: wait4 canary, signalled child exited (arm)	native	exit note: wait4 codes canary
+linux: pthreads tls canary (rv)	native	threads: tls zero canary
+linux: pthreads tls canary (arm)	native	threads: tls zero canary
+linux: leader clear-tid canary (rv)	native	threads: clear-tid canary
+linux: leader clear-tid canary (arm)	native	threads: clear-tid canary
+linux: exec from a thread: dethread canary (rv)	gap	exec from a thread group is probed only through the Linux exec
+linux: exec from a thread: dethread canary (arm)	gap	exec from a thread group is probed only through the Linux exec
+linux: writev one transfer canary (rv)	gap	scatter write atomicity of one transfer is probed only through writev
+linux: writev one transfer canary (arm)	gap	scatter write atomicity of one transfer is probed only through writev
+linux: fork child mprotect is private (rv)	native	fork: clone shares read-only canary
+linux: fork child mprotect is private (arm)	native	fork: clone shares read-only canary
+linux: fork mprotect canary (rv)	native	fork: clone shares read-only canary
+linux: fork mprotect canary (arm)	native	fork: clone shares read-only canary
+linux off proof (riscv64)	abi	Linux binary hosting and ENOSYS surface; no native analogue to shadow
+linux off proof (aarch64)	abi	Linux binary hosting and ENOSYS surface; no native analogue to shadow
+linux off proof (x86_64)	abi	Linux binary hosting and ENOSYS surface; no native analogue to shadow
+linux: signals across a thread's exec (rv)	gap	signal delivery has no native row beyond sender-per-slot; probed only here
+linux: signals across a thread's exec (arm)	gap	signal delivery has no native row beyond sender-per-slot; probed only here
+linux: exec-sig handover canary (rv)	gap	signal delivery has no native row beyond sender-per-slot; probed only here
+linux: exec-sig handover canary (arm)	gap	signal delivery has no native row beyond sender-per-slot; probed only here
+linux: robust list and signal retarget at a thread's exit (rv)	gap	signal delivery has no native row beyond sender-per-slot; probed only here
+linux: robust list and signal retarget at a thread's exit (arm)	gap	signal delivery has no native row beyond sender-per-slot; probed only here
+linux: robust list canary (rv)	native	pi futex: exited owner set canary
+linux: robust list canary (arm)	native	pi futex: exited owner set canary
+linux: udf kills the task canary (arm)	gap	undefined-instruction kill of a task is probed only through the personality
+linux: fork storm (rv)	abi	only the personality forks; the native races are the stress rows of STRESS.ELF
+linux: fork storm canary (rv)	abi	only the personality forks; the native races are the stress rows of STRESS.ELF
+linux: fork storm (arm)	abi	only the personality forks; the native races are the stress rows of STRESS.ELF
+linux: fork storm canary (arm)	abi	only the personality forks; the native races are the stress rows of STRESS.ELF

@@ -3,7 +3,6 @@
 //! The ABI cases are `userspace/tests/captest/src/abi_cases.rs`, compiled against this kernel's `ecall`.
 
 use azos_abi::syscall_nr::{CAP_INFO_LAUNCH, CAP_INFO_LOOKUP, SYS_CAP_CLOSE, SYS_CAP_INFO, SYS_IPC_CALL, SYS_IPC_REPLY, SYS_SPAWN_EX};
-use azos_abi::invoke::{DOMAIN_SELF, DOMAIN_UPTIME};
 use azos_micro::kernel::{StartInfo, REGION_CONTIG, REGION_PHYS};
 
 use azos_libsys as sys;
@@ -35,7 +34,7 @@ impl abi_cases::Env for Run {
     }
 
     fn uptime(&mut self) -> usize {
-        sys::invoke(DOMAIN_SELF.as_raw(), DOMAIN_UPTIME, [0; 4]).0 as usize
+        sys::uptime_ns() as usize
     }
 
     fn report(&mut self, name: &[u8], ok: bool, rc: isize) {
@@ -60,26 +59,25 @@ pub extern "C" fn main(_region: usize, info: usize) -> ! {
     let run = &mut run;
     let mut check = |name: &[u8], ok: bool, rc: isize| abi_cases::Env::report(run, name, ok, rc);
 
-    // The timebase counter is 64 bits wide on every word size: a0 and a1.
-    let uptime = sys::uptime_counter;
-    let (t0, t1) = (uptime(), uptime());
-    check(b"micro: uptime (a0, a1) is a 64-bit counter that does not run backwards", t1 >= t0 && t0 > 0, t1.wrapping_sub(t0) as isize);
+    // The clock is 64 bits wide on every word size: two reply words here.
+    let (t0, t1) = (sys::uptime_ns(), sys::uptime_ns());
+    check(b"micro: uptime (a1, a2) is a 64-bit clock that does not run backwards", t1 >= t0 && t0 > 0, t1.wrapping_sub(t0) as isize);
 
-    // A number the ABI has not assigned answers -1, as in the main kernel;
+    // A number the ABI has not assigned answers `Unsupported`, as in the main kernel;
     // zero, the table's length and a number far past it are unassigned.
     for nr in [0x7fff, 0, 34] {
         let rc = sys::syscall(nr, [0; 6]);
-        check(b"micro: unassigned or absent syscall -> -1", rc == -1, rc);
+        check(b"micro: unassigned or absent syscall -> Unsupported", rc == -(azos_abi::error::Status::Unsupported as isize), rc);
     }
 
     // The granted endpoint: a call is answered by the server, which adds
     // one to the first word and leaves the rest.
-    match sys::cap_lookup(azos_abi::cap::ty::ENDPOINT.raw(), 0) {
-        ep if ep > 0 => match sys::fast_ipc_call_ep_status(ep as u32, [1, 2, 3, 4]) {
+    match sys::caps::find::<azos_abi::cap::targets::Endpoint>(0) {
+        Ok(ep) => match sys::fast_ipc_call_ep_status(ep.raw(), [1, 2, 3, 4]) {
             Ok(r) => check(b"micro: echo call answers [2,2,3,4]", r == [2, 2, 3, 4], r[0] as isize),
-            Err(e) => check(b"micro: echo call answers [2,2,3,4]", false, e),
+            Err(e) => check(b"micro: echo call answers [2,2,3,4]", false, e.word()),
         },
-        _ => check(b"micro: cap_lookup(Endpoint, 0) [granted]", false, -1),
+        Err(e) => check(b"micro: cap_lookup(Endpoint, 0) [granted]", false, e.word()),
     }
 
     // The device window and the contiguous block the capabilities map are in
@@ -97,7 +95,7 @@ pub extern "C" fn main(_region: usize, info: usize) -> ! {
     match phys {
         Some(r) => {
             // SAFETY: the window the `mmio.0` capability maps (the UART's
-            // transmit register, write-only here by the PMP rights).
+            // transmit register, read and write by the row).
             unsafe { core::ptr::write_volatile(r.base as *mut u8, b'.') };
             sys::print(b"\n");
             check(b"micro: device window mapped (UART byte written)", true, 0);

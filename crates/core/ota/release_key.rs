@@ -18,9 +18,12 @@ pub fn release_key_refusal_as(key: &[u8], keys_dir: &Path, require_key: bool, ow
     }
     if key.is_empty() || key.iter().all(|&b| b == 0) {
         return require_key.then(|| {
-            "a release image needs the fleet's public key: set PROD_PUBKEY_PATH or install \
-             tools/keys/prod_pub.bin (non-zero; tools/sign/check_prod_key.sh checks it)"
-                .to_string()
+            let (what, var) = if own == "root_pub.bin" {
+                ("a release image with key rotation needs the rotation root key", "ROOT_PUBKEY_PATH")
+            } else {
+                ("a release image needs the fleet's public key", "PROD_PUBKEY_PATH")
+            };
+            format!("{what}: set {var} or install tools/keys/{own} (non-zero; tools/sign/check_prod_key.sh checks it)")
         });
     }
     let mut names: Vec<String> = std::fs::read_dir(keys_dir)

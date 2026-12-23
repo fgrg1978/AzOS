@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A build that fails closed never leaves a function in pass-through: each path that used to fail open ends in Block.
+//! The boot fails closed behind a unit in every posture (`false` below is its canary), and never leaves a function in pass-through: each path that used to fail open ends in Block.
 
 use crate::common::TestMem;
 use crate::domain::FakeUnit;
@@ -144,9 +144,9 @@ fn every_block_has_a_reason() {
 fn reason_codes_stay_documented() {
     let all = [
         Why::NoDriver, Why::PhysicalAddresses, Why::PoolExhausted, Why::NoPageTableMemory, Why::RegistryFull,
-        Why::UntilEnabled, Why::NotEnabled, Why::NotBound, Why::AttachRefused,
+        Why::UntilEnabled, Why::NotEnabled, Why::NotBound, Why::AttachRefused, Why::Uncovered,
     ];
-    assert_eq!(all.map(Why::code), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert_eq!(all.map(Why::code), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
 }
 
 /// An alias id no function owns is held in Block, and one the unit refuses is reported, not counted.

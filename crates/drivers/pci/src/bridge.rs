@@ -8,7 +8,7 @@ use core::fmt;
 use crate::window::{BarWindow, Pool};
 use crate::{
     set_command_bits, Bar, BarKind, Bdf, ConfigSpace, FunctionInfo, CMD_BUS_MASTER, CMD_MEM_SPACE,
-    HEADER_TYPE_BRIDGE, HEADER_TYPE_MASK, OFF_HEADER_TYPE, OFF_SECONDARY_BUS, OFF_SUBORDINATE_BUS,
+    HEADER_TYPE_BRIDGE, HEADER_TYPE_MASK, OFF_BAR0, OFF_COMMAND, OFF_HEADER_TYPE, OFF_SECONDARY_BUS, OFF_SUBORDINATE_BUS,
 };
 
 /// Bridges one plan covers. More and the rest are left as found.
@@ -384,4 +384,16 @@ pub fn place_behind_bridges<C: ConfigSpace>(
         }
     }
     plan
+}
+
+/// `f` with its memory BARs where its registers are now, 0 for all while it does not decode them.
+pub fn placed_now<C: ConfigSpace>(cfg: &C, f: &FunctionInfo) -> FunctionInfo {
+    let mut f = *f;
+    let decodes = cfg.read16(f.bdf, OFF_COMMAND) & CMD_MEM_SPACE != 0;
+    for bar in f.bars.iter_mut().flatten().filter(|b| b.kind != BarKind::Io) {
+        let reg = OFF_BAR0 + 4 * bar.index as u16;
+        let high = if bar.kind == BarKind::Mem64 { cfg.read32(f.bdf, reg + 4) as u64 } else { 0 };
+        bar.address = if decodes { (cfg.read32(f.bdf, reg) & !0xf) as u64 | high << 32 } else { 0 };
+    }
+    f
 }

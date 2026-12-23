@@ -283,13 +283,13 @@ fn a_domain_is_noted_translating_only_once_the_unit_took_it() {
     assert_eq!(log.get(0x30), Some(Attached::Translate));
 }
 
-/// Allow one binding per object. Only its owner may end it, and exit drains that owner's bindings alone.
-/// Canary: remove the owner match from `Table::take` to let another task end it.
+/// Allow one binding per object. Only the owner's process may end it, by any thread, and exit drains that
+/// owner's bindings alone. Canary: remove the process match from `Table::take` to let another one end it.
 #[test]
 fn the_table_keeps_one_binding_per_object_and_its_owner() {
     let mut t: Table<8> = Table::new();
     let a = object(0x8040_0000);
-    let b = Binding { owner: 9, group: 9, obj: 0x102, ..object(0x8050_0000) };
+    let b = Binding { owner: 9, group: 8, obj: 0x102, ..object(0x8050_0000) };
     t.insert(a).unwrap();
     assert_eq!(t.insert(Binding { dev: 4, ..a }), Err(BindError::Busy), "an object bound to a second device");
     assert_eq!(t.can_insert(a.group, 4, a.obj), Err(BindError::Busy));
@@ -299,8 +299,9 @@ fn the_table_keeps_one_binding_per_object_and_its_owner() {
         t.insert(Binding { owner, group: owner, obj, ..a }).unwrap();
     }
     assert_eq!(t.insert(Binding { owner: 25, group: 25, obj: 0x115, ..a }), Err(BindError::Full));
-    assert_eq!(t.take(b.owner, a.dev, a.obj), None, "another task ended the binding");
-    let ta = t.take(a.owner, a.dev, a.obj).expect("the owner's take");
+    assert_eq!(t.take(b.group, a.dev, a.obj), None, "another process ended the binding");
+    assert_eq!(t.take(b.owner, b.dev, b.obj), None, "a thread is no process");
+    let ta = t.take(a.group, a.dev, a.obj).expect("the owner's take");
     assert_eq!(ta.binding, a);
     t.finish(ta, false);
     let mut drained = 0;

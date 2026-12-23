@@ -58,6 +58,7 @@ die() { echo "vsbench_split: $*" >&2; exit 1; }
 AZOS_OUT="${AZOS_OUT:-$(python3 "$(dirname "$0")/../lib/out_dir.py")}" || die "could not resolve AZOS_OUT"
 export AZOS_OUT
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+. "$REPO_ROOT/tools/lib/kconfiglib.sh"
 CARGO="${CARGO:-cargo}"
 QEMU_AARCH64="${QEMU_AARCH64:-qemu-system-aarch64}"
 WAIT_SECS="${WAIT_SECS:-90}"
@@ -110,7 +111,7 @@ bash "$REPO_ROOT/tools/build/hyp_mon.sh" aarch64 "$AZOS_OUT/build/aarch64/hyp-mo
     || die "could not build the monitor blob hyp-mon-entry-count.bin, see $WORK/build-monitor.log"
 
 CONFIG="$WORK/aarch64.config"
-{ grep -v 'LOG_LEVEL' "$REPO_ROOT/config/defconfigs/robot-sbc-aarch64-dev+qemu+linux+gui.config" \
+{ grep -v 'LOG_LEVEL' "$REPO_ROOT/config/defconfigs/robot-sbc-aarch64-dev+qemu+native+gui.config" \
     && echo "CONFIG_LOG_LEVEL_WARN=y"; } >"$CONFIG" \
     && ( cd "$REPO_ROOT" && KCONFIG_CONFIG="$CONFIG" python3 -m olddefconfig >/dev/null 2>&1 ) \
     || die "could not expand the aarch64 configuration"

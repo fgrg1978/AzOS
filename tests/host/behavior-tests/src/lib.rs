@@ -34,6 +34,16 @@ mod ml;
 mod ml_tests;
 #[cfg(test)]
 mod behave_tests;
+// `stopask.rs` names the outcomes as its two programs import them.
+#[cfg(test)]
+use azos_devif::outcome;
+#[cfg(test)]
+#[path = "../../../../userspace/services/companion_client/src/stopask.rs"]
+mod stopask;
+#[cfg(test)]
+mod stopask_tests;
+#[cfg(test)]
+mod refused_writes;
 #[allow(dead_code, reason = "The host harness exercises a subset of the imported module")]
 #[path = "../../../../crates/domains/robot/behavior/src/containment.rs"]
 mod containment;
@@ -278,6 +288,10 @@ mod types;
 #[path = "../../../../crates/domains/robot/behavior/src/safety.rs"]
 mod safety;
 
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported module")]
+#[path = "../../../../crates/domains/robot/behavior/src/landing.rs"]
+mod landing;
+
 // `safety.rs` re-exports this latch, so the kernel and this crate share the same file.
 #[allow(dead_code, reason = "The host harness exercises a subset of the imported module")]
 #[path = "../../../../crates/core/actuation/src/estop.rs"]
@@ -285,6 +299,9 @@ mod estop;
 #[allow(dead_code, reason = "The host harness exercises a subset of the imported module")]
 #[path = "../../../../crates/core/actuation/src/providers.rs"]
 mod providers;
+#[allow(dead_code, reason = "Only the landing clock is used here; the loop watch has its own suite")]
+#[path = "../../../../crates/core/actuation/src/liveness.rs"]
+mod liveness;
 
 // The companion may request an e-stop release and must never clear the latch.
 // `cfg(test)` because `ReleaseAuthority::for_test` exists only under `cfg(test)`.
@@ -292,6 +309,10 @@ mod providers;
 mod estop_release_authority;
 #[cfg(test)]
 mod motor_stop_latch;
+mod estop_races; mod geofence_policy; #[cfg(test)] mod drone_landing; #[cfg(test)] mod flight_ops; #[cfg(test)] mod tilt_limits;
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported module")]
+#[path = "../../../../crates/core/actuation/src/operator_key.rs"]
+mod operator_key;
 #[cfg(test)]
 mod operator_key_source;
 
@@ -818,17 +839,22 @@ mod geofence {
             "a disabled fence must not evaluate distance at all");
     }
 
-    /// A drone breach returns to launch: both types raise `GeofenceViolation`, and the action is what diverges.
+    /// A drone's breach has one owner, `geofence_breach`: it lands, and the sensor check says nothing of its own.
     #[test]
-    fn a_drone_outside_its_fence_returns_to_launch_not_estop() {
+    fn drone_outside_fence_lands() {
         let _g = serial();
         reset();
+        geofence_test_reset();
         safety_set_robot_type(ROBOT_TYPE_DRONE);
         geofence_set(0, 0, 10);
-        let r = safety_check(&far_outside_fix());
-        assert_eq!(r.violation, SafetyViolation::GeofenceViolation);
-        assert_eq!(r.action, SafetyAction::ReturnToLaunch,
-            "a drone can fly back; it must RTL, not e-stop");
+        assert_eq!(safety_check(&far_outside_fix()).action, SafetyAction::None);
+        assert!(geofence_breach(&far_outside_fix()).is_some());
+        assert!(super::estop::take_land_request(), "a drone outside its fence is asked to land");
+        assert!(!estop_is_active(), "and is not stopped in the air");
+        super::estop::land_clear();
+        geofence_test_reset();
+        super::estop::test_reset_held();
+        reset();
     }
 
     /// Quality 1 with 4 satellites is the weakest trusted fix; one less of either is unknown.
@@ -3008,12 +3034,63 @@ mod esc_guards {
         armed();
         assert!(!esc_set_throttle(0, 500), "a wheel's channel");
         assert!(esc_set_throttle(3, 500), "a free channel");
-        fn refuse(_ch: u8, _asked: u16, _write: &mut dyn FnMut(u16) -> bool) -> bool { false }
+        fn refuse(_ch: u8, _asked: u16, _permit: azos_common::order::Permit, _write: &mut dyn FnMut(u16) -> bool) -> bool { false }
         set_throttle_gate(refuse);
         assert!(!esc_set_throttle(3, 100), "a refusal by the gate");
         esc_disarm();
         assert!(!esc_set_throttle(3, 100), "disarmed");
         clear_hooks_for_test();
+    }
+
+    /// The throttle kept is the one the channel took.
+    /// Canary `esc-write-failure-kept-canary`: the refused 70 % is kept while the channel stays at 50 %.
+    #[test]
+    fn refused_throttle_keeps_last() {
+        let _g = super::envelope::serial();
+        clear_hooks_for_test();
+        armed();
+        assert!(esc_set_throttle(2, 500));
+        let refusal = azos_drv_actuator::pwm::refuse_channel_for_test(2);
+        assert!(!esc_set_throttle(2, 700), "a refused write was reported");
+        drop(refusal);
+        assert_eq!((esc_get_throttle(2), pwm_pct(2)), (500, Some(50)));
+        done();
+    }
+
+    /// A flight that is over zeroes its ESCs, and a zero an armed ESC refused disarms them.
+    /// Canary `esc-zero-refusal-ignored-canary`: the refused zero leaves the ESCs armed at 60 %.
+    #[test]
+    fn refused_zero_disarms_esc() {
+        let _g = super::envelope::serial();
+        clear_hooks_for_test();
+        armed();
+        assert!(esc_set_throttle(3, 600));
+        assert!(esc_zero_or_disarm(4));
+        assert!(esc_is_armed() && pwm_pct(3) == Some(0), "a zero that landed disarms nothing");
+        assert!(esc_set_throttle(3, 600));
+        fn refuse(_ch: u8, _asked: u16, _permit: azos_common::order::Permit, _write: &mut dyn FnMut(u16) -> bool) -> bool { false }
+        set_throttle_gate(refuse);
+        assert!(esc_zero_or_disarm(4));
+        assert!(!esc_is_armed(), "an armed ESC kept a refused zero");
+        assert_eq!((pwm_pct(3), esc_get_throttle(3)), (Some(0), 0));
+        assert!(esc_zero_or_disarm(4), "disarmed ESCs refuse every throttle, and are at 0");
+        done();
+    }
+
+    /// A disarm write the controller refused is asked again through the holding write.
+    /// Canary `esc-disarm-unconfirmed-canary`: the channel stays at 60 % and the disarm reads as done.
+    #[test]
+    fn refused_disarm_is_retried() {
+        let _g = super::envelope::serial();
+        clear_hooks_for_test();
+        armed();
+        assert!(esc_set_throttle(3, 600));
+        let refusal = azos_drv_actuator::pwm::refuse_channel_for_test(3);
+        let zeroed = esc_disarm_confirmed();
+        drop(refusal);
+        assert!(zeroed);
+        assert_eq!((pwm_pct(3), esc_get_throttle(3)), (Some(0), 0), "the disarm left the channel turning");
+        done();
     }
 
     /// The installed gate chooses the throttle the write carries, and can refuse the write.
@@ -3022,10 +3099,10 @@ mod esc_guards {
         let _g = super::envelope::serial();
         wheels_on_0_and_1();
         armed();
-        fn clamp(_ch: u8, asked: u16, write: &mut dyn FnMut(u16) -> bool) -> bool {
+        fn clamp(_ch: u8, asked: u16, _permit: azos_common::order::Permit, write: &mut dyn FnMut(u16) -> bool) -> bool {
             write(asked.min(300))
         }
-        fn refuse(_ch: u8, _asked: u16, _write: &mut dyn FnMut(u16) -> bool) -> bool {
+        fn refuse(_ch: u8, _asked: u16, _permit: azos_common::order::Permit, _write: &mut dyn FnMut(u16) -> bool) -> bool {
             false
         }
         set_throttle_gate(clamp);
@@ -3052,6 +3129,7 @@ mod esc_guards {
     /// **Canary** (`esc-halt-canary`): the halt rule is ignored, so a halted throttle is not forced to zero.
     #[test]
     fn a_halted_throttle_is_zero_and_the_envelope_caps_the_rest() {
+        // The halt of a ground vehicle, or the e-stop latch. A drone in the air: `drone_landing`.
         assert_eq!(esc_allowed_tenths(800, true, 100), 0);
         assert_eq!(esc_allowed_tenths(800, false, 30), 300);
         assert_eq!(esc_allowed_tenths(200, false, 30), 200);
@@ -3237,13 +3315,19 @@ mod estop_latch_survives_a_reset {
     #[derive(Default)]
     struct Disk {
         files: Vec<Option<Vec<u8>>>,
-        size_fails_at: Option<u32>,
+        list_fails: bool,
         read_fails: bool,
         open: Option<(usize, usize)>,
         /// Every serial `open` was called with, in order.
         opened: Vec<u32>,
-        /// Directory lookups (`size`).
-        sizes: usize,
+        /// Directory listings (`list`).
+        lists: usize,
+        /// The source keeps a stop state; without it boot decides from the log files.
+        with_state: bool,
+        copies: [Option<Vec<u8>>; 2],
+        /// Reads of each copy that fail before one succeeds.
+        copy_errs: [usize; 2],
+        state_reads: usize,
     }
 
     impl Disk {
@@ -3253,12 +3337,34 @@ mod estop_latch_survives_a_reset {
     }
 
     impl LogReplaySource for Disk {
-        fn size(&mut self, serial: u32) -> Result<Option<u32>, LogStorageError> {
-            self.sizes += 1;
-            if self.size_fails_at == Some(serial) {
+        fn state(&mut self, copy: u8, buf: &mut [u8; STOP_STATE_BYTES]) -> Result<Option<usize>, LogStorageError> {
+            if !self.with_state {
+                return Err(LogStorageError::Unavailable);
+            }
+            self.state_reads += 1;
+            let c = copy as usize;
+            if self.copy_errs[c] > 0 {
+                self.copy_errs[c] -= 1;
                 return Err(LogStorageError::Io);
             }
-            Ok(self.files.get((serial % LOG_SERIAL_WRAP) as usize).and_then(|f| f.as_ref()).map(|f| f.len() as u32))
+            Ok(self.copies[c].as_ref().map(|b| {
+                let n = b.len().min(buf.len());
+                buf[..n].copy_from_slice(&b[..n]);
+                n
+            }))
+        }
+
+        fn list(&mut self, f: &mut dyn FnMut(u32)) -> Result<(), LogStorageError> {
+            self.lists += 1;
+            if self.list_fails {
+                return Err(LogStorageError::Io);
+            }
+            for (name, file) in self.files.iter().enumerate() {
+                if file.is_some() {
+                    f(name as u32);
+                }
+            }
+            Ok(())
         }
 
         fn open(&mut self, serial: u32) -> Result<(), LogStorageError> {
@@ -3380,7 +3486,7 @@ mod estop_latch_survives_a_reset {
         assert_eq!(replay_boot_latch(&mut d), BootLatch::Unreadable);
 
         let mut d = Disk::of(vec![Some(file(&[estop(3)]))]);
-        d.size_fails_at = Some(0);
+        d.list_fails = true;
         assert_eq!(replay_boot_latch(&mut d), BootLatch::Unreadable);
 
         assert!(BootLatch::Unreadable.latches());
@@ -3430,7 +3536,7 @@ mod estop_latch_survives_a_reset {
         ]);
         assert_eq!(replay_boot_latch(&mut d), BootLatch::Armed(2));
         // The newest file decides the latch. The walk continues because neither file has a release-nonce floor.
-        assert_eq!(d.opened, vec![1, 0]);
+        assert_eq!(d.opened, vec![0, 1, 0]);
     }
 
     /// The newest stop or clear decides the latch, but the walk continues to serial 0 when no file has a nonce floor.
@@ -3442,7 +3548,7 @@ mod estop_latch_survives_a_reset {
             Some(file(&[])),
         ]);
         assert_eq!(replay_boot_latch(&mut d), BootLatch::Armed(0));
-        assert_eq!(d.opened, vec![2, 1, 0]);
+        assert_eq!(d.opened, vec![0, 2, 1, 0]);
     }
 
     /// `n` files. File 10's stop is carried forward, a clear at `clear_at` ends it, and nonce 41 starts at file 20.
@@ -3470,16 +3576,15 @@ mod estop_latch_survives_a_reset {
     }
 
     /// Latch and nonce floor come from the newest of 300 files,
-    /// and the directory is probed a handful of times, not 300.
+    /// and the directory is listed once, not once per file.
     /// **Canary.** Ignore `FileScan::snapshot` in `replay_boot`: the walk reads 64 files, red.
-    /// **Canary.** Probe `0..` in `replay_tail_serial`: `sizes` is 300, red.
     #[test]
     fn a_long_history_costs_one_file_and_a_few_lookups() {
         let mut d = Disk::of(lineage(300, None));
         let r = replay_boot(&mut d);
         assert_eq!((r.latch, r.release_nonce_floor, r.next_serial), (BootLatch::Armed(2), 41, 300));
-        assert_eq!(d.opened, vec![299], "one file");
-        assert!(d.sizes <= 2 * 9 + 2, "{} lookups", d.sizes);
+        assert_eq!(d.opened, vec![0, 299], "lowest header then newest snapshot");
+        assert_eq!(d.lists, 1, "one listing");
     }
 
     /// The clear is the newest decision, so the walk does not go back to the older stop.
@@ -3489,7 +3594,7 @@ mod estop_latch_survives_a_reset {
         let mut d = Disk::of(lineage(300, Some(12)));
         let r = replay_boot(&mut d);
         assert_eq!(r.latch, BootLatch::Released);
-        assert_eq!(d.opened, vec![299]);
+        assert_eq!(d.opened, vec![0, 299]);
     }
 
     /// Files without a snapshot cannot rule a stop out, so the latch is held rather than guessed released.
@@ -3502,7 +3607,8 @@ mod estop_latch_survives_a_reset {
         let mut d = Disk::of(files);
         let r = replay_boot(&mut d);
         assert!(r.latch.latches(), "{:?}", r.latch);
-        assert_eq!(d.opened.len() as u32, REPLAY_MAX_FILES);
+        assert_eq!(d.opened[0], 0, "lowest header");
+        assert_eq!(d.opened[1..], (100 - REPLAY_MAX_FILES..100).rev().collect::<Vec<_>>());
     }
 
     /// Past the wrap the newest file is the one its header serial names, and an older lap's stop is not the latest.
@@ -3523,8 +3629,11 @@ mod estop_latch_survives_a_reset {
         assert_eq!(r.next_serial, w + 5_000);
         assert_eq!(r.latch, BootLatch::Released, "the older lap's stop");
         assert!(d.opened.len() <= 17 + 4, "a bisection over the names, then the newest file: {}", d.opened.len());
-        assert!(d.sizes <= 40, "{} lookups", d.sizes);
+        assert_eq!(d.lists, 1, "one listing");
     }
+
+    mod boot_listing;
+    mod boot_state;
 }
 
 #[cfg(test)]
@@ -3536,12 +3645,9 @@ mod logger_serial_survives_a_reboot {
     /// Reads `fsmock` files by open-call index, which these two inits make identical to the serial.
     struct MockReplay;
     impl LogReplaySource for MockReplay {
-        fn size(&mut self, serial: u32) -> Result<Option<u32>, LogStorageError> {
-            if (serial as usize) < fsmock::file_count() {
-                Ok(Some(fsmock::file_bytes(serial as usize).len() as u32))
-            } else {
-                Ok(None)
-            }
+        fn list(&mut self, f: &mut dyn FnMut(u32)) -> Result<(), LogStorageError> {
+            (0..fsmock::file_count() as u32).for_each(f);
+            Ok(())
         }
         fn open(&mut self, _serial: u32) -> Result<(), LogStorageError> { Ok(()) }
         fn read(&mut self, _buf: &mut [u8]) -> Result<usize, LogStorageError> {
@@ -3566,9 +3672,7 @@ mod logger_serial_survives_a_reboot {
         );
 
         // Boot 2 seeds from a real scan, the way the kernel does.
-        let next_serial = replay_tail_serial(|s| MockReplay.size(s))
-            .expect("scan must not fail on a medium with one clean file")
-            .map_or(0, |tail| tail + 1);
+        let next_serial = replay_boot(&mut MockReplay).next_serial;
         assert_eq!(next_serial, 1, "boot 2 must resume ONE PAST boot 1's serial, not reuse it");
         logger_seed_next_serial(next_serial);
         logger_init().expect("boot 2 logger_init");
@@ -3755,6 +3859,34 @@ mod motor_gate_and_record {
         assert!(seen().is_empty(), "already at 0 — a repeated refusal must not record again");
 
         motor::set_motor_halt(|| false);
+    }
+
+    /// A wheel whose channel refuses its setup is not wired: no channel of it is a wheel's.
+    /// **Canary** `motor-init-ignores-setup-canary`: the wheel is wired on a channel that does not exist.
+    #[test]
+    fn refused_channel_leaves_wheel_unwired() {
+        let _g = begin();
+        const MISSING_CH: u32 = 9;
+        assert_eq!(motor::motor_init(3, MISSING_CH, 40, 41), -1, "a wheel was wired on a channel that refused its duty");
+        assert!(!motor::pwm_channel_is_wheel(MISSING_CH));
+        assert_eq!(motor::gpio_pin_motor_id(40), None);
+    }
+
+    /// A direction pin that refuses its level: the command is an error, the duty falls to 0, and the table holds what the pins hold.
+    /// **Canary** `motor-write-failure-ignored-canary`: the command answers 0 and the table says backward at 50.
+    #[test]
+    fn refused_direction_preserves_pins() {
+        let _g = begin();
+        motor::set_motor_gate(passthrough_gate);
+        assert_eq!(motor::motor_set_reporting(WHEEL, MotorDir::Forward, 30), (0, Some(30)));
+        let lock = azos_drv_gpio::gpio::lock_pin_for_test(PIN_A);
+        let (rc, applied) = motor::motor_set_reporting(WHEEL, MotorDir::Backward, 50);
+        drop(lock);
+        assert_eq!((rc, applied), (-1, Some(0)), "a refused pin was reported driven");
+        assert_eq!(azos_drv_actuator::pwm::pwm_duty_pct(WHEEL_CH), Some(0), "the wheel kept a duty on a half-written bridge");
+        // Pin A kept its forward level and pin B took the backward one: both high, a brake.
+        assert_eq!(motor::motor_state(WHEEL), Some((MotorDir::Brake, 0)));
+        assert_eq!(motor::motor_set_reporting(WHEEL, MotorDir::Coast, 0), (0, Some(0)));
     }
 }
 

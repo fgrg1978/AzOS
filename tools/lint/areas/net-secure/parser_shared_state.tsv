@@ -4,3 +4,4 @@
 # `unreviewed` is debt the owner of the path turns into a reason or removes.
 userspace/lib/quic/src/suite.rs::P	unreviewed
 userspace/services/sshd/src/main.rs::LOGINS_VIEW	read-only view of the kernel-signed logins mapping, set once and read by the main thread only; holds no peer input
+userspace/lib/tls/src/seed.rs::PROBE	thread-local test hook: a function pointer that answers for the entropy pool; holds no peer input

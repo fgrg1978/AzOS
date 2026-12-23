@@ -28,6 +28,7 @@
 use super::harness::serial;
 use azos_arch::mmu::PAGE_SIZE;
 use azos_arch_api::PagePerms;
+use azos_mm::uaccess::HOLD;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -54,8 +55,12 @@ fn fresh_root() -> usize {
 }
 
 /// The hook: park the copy between resolving its frame and touching it.
+///
+/// Only the first section parks: a copy longer than [`HOLD`] enters several.
 fn park(_pa: usize) {
-    STAGE.store(1, SeqCst);
+    if STAGE.compare_exchange(0, 1, SeqCst, SeqCst).is_err() {
+        return;
+    }
     let t = Instant::now();
     // Bounded: a broken test must fail, not hang the suite.
     while STAGE.load(SeqCst) != 2 && t.elapsed() < Duration::from_secs(10) {
@@ -156,8 +161,8 @@ fn unmap(pt: usize) -> u32 {
 
 fn nothing(_: *mut u8) {}
 
-/// The write direction: the kernel copies 4 KiB out to a user page another
-/// thread unmaps.
+/// The write direction: the kernel copies one section's bytes out to a user
+/// page another thread unmaps.
 ///
 /// **Divergence:** without the readers' wait (`uaccess-race-canary`, or the
 /// code before the sections) the unmap returns while the copy is parked, the
@@ -167,8 +172,8 @@ fn nothing(_: *mut u8) {}
 fn copy_to_user_keeps_its_frame_until_the_copy_ends() {
     let _g = serial();
     fn copy(pt: usize) -> bool {
-        let src = [0xA5u8; PAGE_SIZE];
-        azos_mm::uaccess::copy_out(pt, VA, src.as_ptr(), PAGE_SIZE)
+        let src = [0xA5u8; HOLD];
+        azos_mm::uaccess::copy_out(pt, VA, src.as_ptr(), HOLD)
     }
     fn zero(p: *mut u8) {
         unsafe { core::ptr::write_bytes(p, 0, PAGE_SIZE) };
@@ -184,8 +189,8 @@ fn copy_to_user_keeps_its_frame_until_the_copy_ends() {
     assert_eq!(o.freed, 1, "the unmap releases the frame, after the copy");
 }
 
-/// The read direction: the kernel copies 4 KiB in from a user page another
-/// thread unmaps.
+/// The read direction: the kernel copies one section's bytes in from a user
+/// page another thread unmaps.
 ///
 /// **Divergence:** without the readers' wait the frame is reissued under the
 /// parked read, its new owner writes 0x5E into it, and the read hands those
@@ -195,8 +200,8 @@ fn copy_from_user_keeps_its_frame_until_the_copy_ends() {
     let _g = serial();
     static LEAKED: AtomicBool = AtomicBool::new(false);
     fn copy(pt: usize) -> bool {
-        let mut dst = [0u8; PAGE_SIZE];
-        let ok = azos_mm::uaccess::copy_in(pt, dst.as_mut_ptr(), VA, PAGE_SIZE);
+        let mut dst = [0u8; HOLD];
+        let ok = azos_mm::uaccess::copy_in(pt, dst.as_mut_ptr(), VA, HOLD);
         LEAKED.store(dst.iter().any(|&b| b == 0x5E), SeqCst);
         ok
     }
@@ -226,8 +231,8 @@ fn copy_from_user_keeps_its_frame_until_the_copy_ends() {
 fn a_write_protect_waits_for_a_write_in_flight() {
     let _g = serial();
     fn copy(pt: usize) -> bool {
-        let src = [0xA5u8; PAGE_SIZE];
-        azos_mm::uaccess::copy_out(pt, VA, src.as_ptr(), PAGE_SIZE)
+        let src = [0xA5u8; HOLD];
+        azos_mm::uaccess::copy_out(pt, VA, src.as_ptr(), HOLD)
     }
     fn protect(pt: usize) -> u32 {
         azos_mm::vmm::protect_user_range(pt, VA, VA + PAGE_SIZE, false) as u32
@@ -249,8 +254,8 @@ fn a_fork_waits_for_a_write_in_flight() {
     let _g = serial();
     static CHILD: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
     fn copy(pt: usize) -> bool {
-        let src = [0xA5u8; PAGE_SIZE];
-        azos_mm::uaccess::copy_out(pt, VA, src.as_ptr(), PAGE_SIZE)
+        let src = [0xA5u8; HOLD];
+        azos_mm::uaccess::copy_out(pt, VA, src.as_ptr(), HOLD)
     }
     fn fork(pt: usize) -> u32 {
         let child = azos_mm::vmm::fork_cow(pt).expect("fork");
@@ -293,4 +298,41 @@ fn a_scalar_copy_keeps_its_frame_until_it_ends() {
     );
     assert!(o.copied);
     assert_eq!(o.freed, 1);
+}
+
+/// A long copy leaves its section after every [`HOLD`] bytes, in all three loops, and again at a page's end.
+///
+/// Mutant: `uaccess-holds-a-page`.
+#[test]
+fn a_copy_lets_interrupts_in() {
+    use azos_mm::uaccess::{copy_in, copy_in_resident, copy_out, copy_out_resident, shim_set_hook};
+    static SECTIONS: AtomicU32 = AtomicU32::new(0);
+    fn count(_pa: usize) {
+        SECTIONS.fetch_add(1, SeqCst);
+    }
+    let _g = serial();
+    assert!(HOLD < PAGE_SIZE, "the configuration under test keeps a whole page: nothing to see");
+    let pt = fresh_root();
+    for i in 0..2 {
+        let frame = azos_mm::pmm::alloc_page().expect("arena").as_usize();
+        azos_mm::vmm::map(pt, VA + i * PAGE_SIZE, frame, PagePerms::USER_RW).expect("map");
+    }
+    let mut k = vec![0x3Cu8; PAGE_SIZE];
+    let p = k.as_mut_ptr();
+    // From the middle of a step: one section more than the bytes alone need.
+    let (whole, shifted) = ((PAGE_SIZE / HOLD) as u32, (PAGE_SIZE / HOLD) as u32 + 1);
+    for (at, want) in [(VA, whole), (VA + HOLD / 2, shifted)] {
+        let sections = |copy: &dyn Fn() -> bool| {
+            SECTIONS.store(0, SeqCst);
+            shim_set_hook(Some(count));
+            let ok = copy();
+            shim_set_hook(None);
+            assert!(ok);
+            SECTIONS.load(SeqCst)
+        };
+        assert_eq!(sections(&|| copy_out(pt, at, p, PAGE_SIZE)), want);
+        assert_eq!(sections(&|| copy_in(pt, p, at, PAGE_SIZE)), want);
+        assert_eq!(sections(&|| copy_out_resident(pt, at, p, PAGE_SIZE) == PAGE_SIZE), want);
+        assert_eq!(sections(&|| copy_in_resident(pt, p, at, PAGE_SIZE) == PAGE_SIZE), want);
+    }
 }

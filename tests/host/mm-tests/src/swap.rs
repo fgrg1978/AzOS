@@ -34,9 +34,7 @@ use super::swap::{
 };
 use super::zpool::{fill_page, Backing, Codec, Error, Fetched, Packed, Pool, SwapPick, SwapSlots, Swapped};
 use azos_arch_api::PAGE_SIZE;
-use std::alloc::{alloc, dealloc, Layout};
 use std::cell::{Cell, RefCell};
-use std::ptr::NonNull;
 use std::rc::Rc;
 
 /// Segments (and the staging segment) from the heap, counting those outstanding.
@@ -52,15 +50,13 @@ impl Heap {
 }
 
 impl Backing for Heap {
-    fn alloc(&self, bytes: usize) -> Option<NonNull<u8>> {
+    fn alloc(&self, bytes: usize) -> Option<&'static mut [u8]> {
         self.out.set(self.out.get() + 1);
-        // SAFETY: a non-zero size.
-        NonNull::new(unsafe { alloc(Layout::from_size_align(bytes, 4096).unwrap()) })
+        Some(super::zpool_rows::segment(bytes))
     }
-    fn free(&self, p: NonNull<u8>, bytes: usize) {
+    fn free(&self, seg: &'static mut [u8]) {
         self.out.set(self.out.get() - 1);
-        // SAFETY: `p` came from `alloc` above with this layout.
-        unsafe { dealloc(p.as_ptr(), Layout::from_size_align(bytes, 4096).unwrap()) }
+        super::zpool_rows::drop_segment(seg);
     }
 }
 
@@ -654,6 +650,8 @@ struct VanishingPool {
 }
 
 impl Parkable for VanishingPool {
+    fn detach(&mut self) -> bool { unreachable!("storm does not detach") }
+    fn attach(&mut self, _: usize) -> bool { unreachable!("storm does not attach") }
     fn pick(&mut self, _: &dyn Fn(usize) -> bool) -> Result<SwapPick, Error> {
         if std::mem::replace(&mut self.picked, true) {
             return Err(Error::NoSegment);
@@ -669,16 +667,16 @@ impl Parkable for VanishingPool {
     fn abort(&mut self, _: &SwapPick) {
         self.aborts += 1;
     }
-    fn in_begin(&mut self, _: &Swapped) -> Result<NonNull<u8>, Error> {
+    fn in_begin(&mut self, _: &Swapped) -> Result<&'static mut [u8], Error> {
         unreachable!()
     }
-    fn in_commit(&mut self, _: &Swapped, _: NonNull<u8>) -> Result<(), Error> {
+    fn in_commit(&mut self, _: &Swapped, _: &'static mut [u8]) -> Result<(), Error> {
         unreachable!()
     }
     fn in_current(&self, _: &Swapped) -> bool {
         unreachable!()
     }
-    fn in_abort(&mut self, _: NonNull<u8>) {
+    fn in_abort(&mut self, _: &'static mut [u8]) {
         unreachable!()
     }
     fn slots(&self) -> SwapSlots {

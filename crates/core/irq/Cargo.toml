@@ -11,9 +11,13 @@ azos_irq_time_api = { path = "../irq-time-api" }
 # The controllers' register code and the line counts.
 azos_arch     = { workspace = true }
 azos_limits   = { package = "azos_limits_core", path = "../limits/core" }
+# `user_irq`, `user_msi`: the CPU masks.
+azos_percpu   = { workspace = true }
 # `lines`: the table's lock and its overrun record.
 azos_sync     = { workspace = true }
 azos_decision = { workspace = true }
+# `desc`: a kernel handler is held in an `AtomicFn`.
+azos_common   = { workspace = true }
 
 [features]
 # Gate canary (host suite `irq-tests`): a hotplug move overtaken by an unbind leaves the line owned. Never in a real build.
@@ -22,7 +26,56 @@ irq-move-leaves-line-canary = []
 ktest = []
 # Host canaries (tests/host/irq-tests); never set in a kernel build.
 irq-throttle-no-mask-canary = []
+irq-throttle-ignores-stamp-canary = []
 irq-ack-ignores-budget-canary = []
+irq-ack-idle-line-canary = []
+irq-ack-on-wait-skip-canary = []
+irq-ack-on-wait-stale-binding-canary = []
 irq-store-takes-busy-canary = []
+irq-binding-global-cap-canary = []
+irq-era-wrap-unswept-canary = []
+irq-dispatch-locks-table-canary = []
 irq-move-records-asked-canary = []
 msi-drop-unrecorded-canary = []
+msi-remote-disable-lost-canary = []
+msi-free-reissue-pending-disable-canary = []
+msi-settle-unlocked-canary = []
+msi-pending-ends-early-canary = []
+msi-own-write-unrecorded-canary = []
+# Host canaries (tests/host/irq-tests): the ready set cut to 32 harts, the route tables back to 8 bits, the MSI tables back to 256 identities.
+ext-ready-u32-canary = []
+irq-route-u8-canary = []
+msi-id-ceiling-canary = []
+
+# Fault injection for the simulated host controller.
+irq-ack-unmask-outside-hold-canary = []
+irq-ack-stale-binding-canary = []
+irq-ack-seed-cap-acks-canary = []
+irq-move-in-service-canary = []
+irq-move-refused-masked-canary = []
+irq-move-deferred-kept-on-unbind-canary = []
+# Host canary (tests/host/irq-tests): a descriptor is reused without waiting for the grace period.
+irq-desc-stale-read-canary = []
+intx-mediator-deliver-all-canary = []
+intx-false-claim-keeps-line-canary = []
+intx-ack-ignores-owner-canary = []
+intx-undeliver-acks-canary = []
+intx-move-skips-line-canary = []
+irq-desc-lpi-by-intid-canary = []
+irq-store-skips-charge-canary = []
+irq-desc-stale-mark-canary = []
+msi-domain-double-alloc-canary = []
+msi-domain-early-reissue-canary = []
+lease-release-unquiet-canary = []
+lease-release-armed-canary = []
+irq-desc-pending-lost-canary = []
+managed-irq-isolated-canary = []
+dim-stuck-profile-canary = []
+x86-edge-mask-canary = []
+irq-edge-repeat-lost-canary = []
+irq-edge-mask-unchecked-canary = []
+irq-desc-handler-skip-canary = []
+irq-desc-unregister-same-era-canary = []
+
+[lints]
+workspace = true

@@ -6,11 +6,13 @@
 use azos_arch::ARCH;
 use azos_arch_api::{Mmu, PAGE_SIZE};
 use azos_common::error::{KResult, KernelError};
-use crate::addr::PhysAddr;
+#[cfg(any(test, feature = "ktest", feature = "personality-linux", feature = "personality-foreign"))]
 use crate::aspace::SpaceRef;
-use crate::{pmm, vmm};
+use crate::pmm::{self, NewFrames};
+use crate::vmm;
 
-pub use crate::cow_table::{page_addref, page_decref, page_forget_if_sole, page_getref, page_is_sole};
+pub use crate::held_frame::HeldFrame;
+pub use crate::cow_table::{page_addref, page_addref_shared, page_decref, page_forget_if_sole, page_getref, page_is_sole};
 pub use crate::cow_table::{cow_break_frames, note_cow_break};
 #[cfg(not(target_os = "none"))]
 pub use crate::cow_table::shim_set_cow_breaks;
@@ -19,6 +21,7 @@ pub use crate::cow_table::shim_set_cow_breaks;
 /// Shared, file and physical frames stay writable in the parent: making them
 /// COW would free an owner's frame on the second decref. On error the partial
 /// child root is torn down here, because `fork` can leak it from ring 3.
+#[cfg(any(test, feature = "ktest", feature = "personality-linux", feature = "personality-foreign"))]
 pub fn fork_cow(parent_pt: usize) -> KResult<usize> {
     let parent = crate::aspace::current_with_root(parent_pt);
     fork_cow_walk_held(parent, parent_pt, false).map(|(pt, _)| pt)
@@ -40,8 +43,7 @@ pub fn fork_share_range(parent_pt: usize, child_pt: usize, va: usize, pages: usi
                 Err(_) if sparse => continue,
                 Err(e) => return Err(e),
             };
-            // SAFETY: `walk` answered a pointer to the parent's leaf entry for `v`.
-            let pte = unsafe { core::ptr::read_volatile(src) };
+            let pte = vmm::pt_peek(src);
             if !ARCH.pte_is_valid(pte) || !ARCH.pte_is_leaf(pte, 0) || !ARCH.pte_perms(pte).user {
                 if sparse && pte == ARCH.pte_empty() {
                     continue;
@@ -49,9 +51,7 @@ pub fn fork_share_range(parent_pt: usize, child_pt: usize, va: usize, pages: usi
                 return Err(KernelError::NotMapped);
             }
             let dst = vmm::walk(child_pt, v, true)?;
-            // SAFETY: the child's leaf entry for `v`, in a table its root owns
-            // and no CPU runs on yet.
-            unsafe { crate::pt::pt_set(dst, pte) };
+            vmm::pt_put(dst, pte);
         }
         Ok(())
     })();
@@ -64,6 +64,7 @@ pub fn fork_share_range(parent_pt: usize, child_pt: usize, va: usize, pages: usi
 }
 
 /// A fork child's leaves for one inherited shm mapping.
+#[cfg(any(test, feature = "ktest", feature = "personality-linux", feature = "personality-foreign"))]
 pub struct ForkLeaves {
     pub parent_pt: usize,
     pub child_pt: usize,
@@ -74,13 +75,14 @@ pub struct ForkLeaves {
     pub sparse: bool,
 }
 
+#[cfg(any(test, feature = "ktest", feature = "personality-linux", feature = "personality-foreign"))]
 impl crate::memobj::ChildLeaves for ForkLeaves {
     fn copy(&mut self) -> bool {
         fork_share_range(self.parent_pt, self.child_pt, self.va, self.pages, self.sparse).is_ok()
     }
     fn leaf(&self, va: usize) -> Option<(usize, bool)> {
         let phys = vmm::translate_user_readable_nofault(self.child_pt, va)?;
-        Some((phys, vmm::translate_user_writable_nofault(self.child_pt, va).is_some()))
+        Some((phys, vmm::user_page_writable(self.child_pt, va)))
     }
     fn set_write(&mut self, write: bool) {
         let _ = vmm::set_user_range_write(self.child_pt, self.va, self.va + self.pages * PAGE_SIZE, write);
@@ -96,17 +98,19 @@ impl crate::memobj::ChildLeaves for ForkLeaves {
 /// each is compare-and-swapped and retaken if it changed. Returns the child's
 /// root and a [`crate::pager::ForkHold`] to drop after `pager::fork_clone`,
 /// so the parent's pages stay as the walk saw them.
+#[cfg(any(test, feature = "ktest", feature = "personality-linux", feature = "personality-foreign"))]
 pub fn fork_cow_shared_held(parent: SpaceRef, concurrent: bool) -> KResult<(usize, crate::pager::ForkHold)> {
     fork_cow_walk_held(Some(parent), parent.root(), concurrent)
 }
 
 /// Walk `parent_pt` with the pager held off (`parent`: none when the root has no records).
+#[cfg(any(test, feature = "ktest", feature = "personality-linux", feature = "personality-foreign"))]
 fn fork_cow_walk_held(
     parent: Option<SpaceRef>,
     parent_pt: usize,
     concurrent: bool,
 ) -> KResult<(usize, crate::pager::ForkHold)> {
-    // The walk skips level-1 leaves, so promoted blocks are split first and none may be promoted while it runs.
+    // The walk skips level-1 leaves: a promoted block lies in an anonymous mapping, which the clone passes on, and none may be promoted while it runs.
     if let Some(p) = parent {
         if !crate::pager::fork_begin(p) {
             crate::pager::fork_end(p);
@@ -123,8 +127,10 @@ fn fork_cow_walk_held(
     Ok((pt, hold))
 }
 
+#[cfg(any(test, feature = "ktest", feature = "personality-linux", feature = "personality-foreign"))]
 fn fork_cow_walk(parent_pt: usize, anon: &[PassedRange], concurrent: bool) -> KResult<usize> {
     let child_pt = vmm::create_pagetable()?;
+    vmm::inherit_stack(parent_pt, child_pt);
 
     let mut pruned = Pruned { tables: [0; PRUNE_MAX], n: 0 };
     let skip = Skip { anon };
@@ -152,11 +158,13 @@ fn fork_cow_walk(parent_pt: usize, anon: &[PassedRange], concurrent: bool) -> KR
 }
 
 /// Leaf tables a fork unhooks from its parent per call, at most.
+#[cfg(any(test, feature = "ktest", feature = "personality-linux", feature = "personality-foreign"))]
 const PRUNE_MAX: usize = 16;
 
 /// Blank leaf tables the walk unhooked. `munmap` frees pages, not tables, so
 /// the first fork that finds an empty one unhooks it; the caller frees it
 /// after the shootdown.
+#[cfg(any(test, feature = "ktest", feature = "personality-linux", feature = "personality-foreign"))]
 struct Pruned {
     tables: [usize; PRUNE_MAX],
     n: usize,
@@ -165,20 +173,24 @@ struct Pruned {
 /// A range the walk passes: start, end, whether the clone fills the child's
 /// pages, and whether another owner's frames are mapped (those walkers reach
 /// the table without the space's lock).
+#[cfg(any(test, feature = "ktest", feature = "personality-linux", feature = "personality-foreign"))]
 pub(crate) type PassedRange = (usize, usize, bool, bool);
 
+#[cfg(any(test, feature = "ktest", feature = "personality-linux", feature = "personality-foreign"))]
 struct Skip<'a> {
     anon: &'a [PassedRange],
 }
 
 /// How much of a leaf table's span the anonymous mappings hold.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg(any(test, feature = "ktest", feature = "personality-linux", feature = "personality-foreign"))]
 enum Held {
     None,
     Part,
     All,
 }
 
+#[cfg(any(test, feature = "ktest", feature = "personality-linux", feature = "personality-foreign"))]
 impl Skip<'_> {
     /// The anonymous mappings' hold on `[lo, hi)`.
     #[inline]
@@ -215,6 +227,7 @@ impl Skip<'_> {
     }
 }
 
+#[cfg(any(test, feature = "ktest", feature = "personality-linux", feature = "personality-foreign"))]
 fn fork_cow_inner<const CONCURRENT: bool>(
     parent_pt: usize,
     child_pt: usize,
@@ -237,6 +250,7 @@ fn fork_cow_inner<const CONCURRENT: bool>(
 /// One level-2 table of the parent (`k_l2` is the kernel table beside it, `base` the VA of index 0).
 #[inline(always)]
 #[allow(clippy::too_many_arguments, reason = "one parameter per input of a level-2 table copy")]
+#[cfg(any(test, feature = "ktest", feature = "personality-linux", feature = "personality-foreign"))]
 fn fork_cow_l2<const CONCURRENT: bool>(
     parent_l2: usize,
     k_l2: usize,
@@ -253,9 +267,7 @@ fn fork_cow_l2<const CONCURRENT: bool>(
         let vpn2 = crate::vmm::next_valid(parent_l2, vpn2_next, entries);
         if vpn2 >= entries { break; }
         vpn2_next = vpn2 + 1;
-        let l2_pte = unsafe {
-            core::ptr::read_volatile((crate::addr::phys_to_virt(parent_l2 + vpn2 * 8)) as *const u64)
-        };
+        let l2_pte = vmm::pt_read(parent_l2, vpn2);
         if !ARCH.pte_is_valid(l2_pte) || ARCH.pte_is_leaf(l2_pte, 2) {
             continue;
         }
@@ -273,9 +285,7 @@ fn fork_cow_l2<const CONCURRENT: bool>(
             let vpn1 = crate::vmm::next_valid(l1_pt, vpn1_next, entries);
             if vpn1 >= entries { break; }
             vpn1_next = vpn1 + 1;
-            let l1_pte = unsafe {
-                core::ptr::read_volatile((crate::addr::phys_to_virt(l1_pt + vpn1 * 8)) as *const u64)
-            };
+            let l1_pte = vmm::pt_read(l1_pt, vpn1);
             if !ARCH.pte_is_valid(l1_pte) || ARCH.pte_is_leaf(l1_pte, 1) {
                 continue;
             }
@@ -283,9 +293,7 @@ fn fork_cow_l2<const CONCURRENT: bool>(
 
             // Same guard one level down: user L1 slots can point at the kernel's L0 (CLINT, PLIC, UART).
             if let Some(k_l1) = kernel_l1 {
-                let kl1_pte = unsafe {
-                    core::ptr::read_volatile((crate::addr::phys_to_virt(k_l1 + vpn1 * 8)) as *const u64)
-                };
+                let kl1_pte = vmm::pt_read(k_l1, vpn1);
                 if ARCH.pte_is_valid(kl1_pte) && !ARCH.pte_is_leaf(kl1_pte, 1)
                     && ARCH.pte_phys(kl1_pte) == l0_pt
                 {
@@ -318,10 +326,8 @@ fn fork_cow_l2<const CONCURRENT: bool>(
             if !CONCURRENT
                 && pruned.n < PRUNE_MAX
                 && !skip.shared_holds(lo, hi)
-                && crate::vmm::next_present(l0_pt, 0, entries) >= entries
+                && vmm::unhook_blank_table(l1_pt, vpn1, l1_pte)
             {
-                let l1_ptr = crate::addr::phys_to_virt(l1_pt + vpn1 * 8) as *mut u64;
-                unsafe { crate::pt::pt_set(l1_ptr, 0) };
                 pruned.tables[pruned.n] = l0_pt;
                 pruned.n += 1;
                 continue;
@@ -331,7 +337,7 @@ fn fork_cow_l2<const CONCURRENT: bool>(
                 if vpn0 >= entries { break; }
                 vpn0_next = vpn0 + 1;
                 let l0_pte_ptr = (crate::addr::phys_to_virt(l0_pt + vpn0 * 8)) as *mut u64;
-                let l0_pte = unsafe { core::ptr::read_volatile(l0_pte_ptr) };
+                let l0_pte = vmm::pt_peek(l0_pte_ptr);
                 if !ARCH.pte_is_valid(l0_pte) {
                     continue;
                 }
@@ -354,7 +360,7 @@ fn fork_cow_l2<const CONCURRENT: bool>(
                 // The child's leaf table, before any reference: a failure here leaves nothing to give back.
                 if child_l0.is_null() {
                     let p = vmm::walk(child_pt, vaddr, true)?;
-                    child_l0 = unsafe { p.sub(vpn0) };
+                    child_l0 = p.wrapping_sub(vpn0);
                 }
 
                 let mut l0_pte = l0_pte;
@@ -363,8 +369,7 @@ fn fork_cow_l2<const CONCURRENT: bool>(
 
                 // The sigreturn trampoline is the kernel's RX page. Never COW, or a store fault would make a private writable copy of an executable page.
                 if tramp != 0 && phys == tramp {
-                    // SAFETY: the child's leaf table walked above, entry vpn0.
-                    unsafe { crate::pt::pt_set(child_l0.add(vpn0), l0_pte) };
+                    vmm::pt_put(child_l0.wrapping_add(vpn0), l0_pte);
                     break None;
                 }
 
@@ -374,17 +379,16 @@ fn fork_cow_l2<const CONCURRENT: bool>(
                 // Only a writable page becomes COW. Text and rodata stay as they are: a COW break would hand back a private writable copy that kept execute. Canary `cow-ro-canary` brings that back.
                 let writable = perms.write;
                 if !writable && !cfg!(feature = "cow-ro-canary") {
-                    unsafe { crate::pt::pt_set(child_l0.add(vpn0), l0_pte) };
+                    vmm::pt_put(child_l0.wrapping_add(vpn0), l0_pte);
                     break None;
                 }
                 // Clear WRITE, set COW. Another thread may break or unmap meanwhile (the fork holds the layout lock, not faults); then the reference goes back and the entry is retaken.
                 let cow_pte = ARCH.pte_share_cow(l0_pte);
                 if !CONCURRENT {
-                    unsafe { crate::pt::pt_set(l0_pte_ptr, cow_pte) };
+                    vmm::pt_put(l0_pte_ptr, cow_pte);
                     break Some(cow_pte);
                 }
-                // SAFETY: an aligned entry of the parent's live leaf table.
-                let slot = unsafe { &*(l0_pte_ptr as *const core::sync::atomic::AtomicU64) };
+                let slot = vmm::pt_slot(l0_pte_ptr);
                 match crate::pt::pt_cas(slot, l0_pte, cow_pte) {
                     Ok(_) => break Some(cow_pte),
                     Err(cur) => {
@@ -399,7 +403,7 @@ fn fork_cow_l2<const CONCURRENT: bool>(
                 };
                 let Some(cow_pte) = cow_pte else { continue };
 
-                unsafe { crate::pt::pt_set(child_l0.add(vpn0), cow_pte) };
+                vmm::pt_put(child_l0.wrapping_add(vpn0), cow_pte);
             }
         }
     }
@@ -408,6 +412,7 @@ fn fork_cow_l2<const CONCURRENT: bool>(
 
 /// Virtual address of leaf `vpn0` under `vpn2`/`vpn1` (shifts of a page of 8-byte entries).
 #[inline(always)]
+#[cfg(any(test, feature = "ktest", feature = "personality-linux", feature = "personality-foreign"))]
 fn leaf_vaddr(vpn2: usize, vpn1: usize, vpn0: usize) -> usize {
     const VPN0_SHIFT: usize = azos_arch_api::PAGE_SHIFT;
     const VPN1_SHIFT: usize = VPN0_SHIFT + (VPN0_SHIFT - 3);
@@ -418,11 +423,74 @@ fn leaf_vaddr(vpn2: usize, vpn1: usize, vpn0: usize) -> usize {
 /// Break the COW page at `fault_addr`. `NotMapped` if the leaf is not COW.
 /// A copy that finds the space held by a fork waits and tries again.
 pub fn handle_cow_fault(pt: usize, fault_addr: usize) -> KResult<()> {
-    while !cow_break_once(pt, fault_addr)? {}
+    // A break that meets a parked word waits for the CPU that parked it.
+    azos_sync::lockdep::PARK.wait();
+    while !cow_break_once(pt, fault_addr)? {
+        core::hint::spin_loop();
+    }
     Ok(())
 }
 
-/// One try of [`handle_cow_fault`]: `false` when a fork held the space and the break should be tried again.
+enum InPlace {
+    Answer(KResult<bool>),
+    /// The entry changed: the caller shoots the page down.
+    Swapped,
+    /// Another space maps the frame. `slot` may be freed once the read section ends: [`crate::pager::cow_swap`] checks it.
+    Copy { slot: *const u64, pte: u64, held: HeldFrame },
+}
+
+/// The part of a break that needs no new frame, in one read section (`uaccess::walking`): a sibling's fault or the gathering pass may promote the block and free the table this walks.
+fn break_in_place(pt: usize, va: usize) -> InPlace {
+    use InPlace::Answer;
+    let leaf = match vmm::look(pt, va) {
+        Ok(l) => l,
+        Err(azos_arch_api::PTE_BBM_PARK) => return Answer(Ok(false)),
+        Err(_) => return Answer(Err(KernelError::NotMapped)),
+    };
+    let pte = leaf.pte;
+    // The block became one leaf since `break_shared_block` looked.
+    if crate::resv::ENABLED && leaf.level != 0 && ARCH.pte_is_cow(pte) {
+        return Answer(Ok(false));
+    }
+    if !ARCH.pte_is_cow(pte) || !ARCH.pte_is_leaf(pte, 0) {
+        // Already broken by the other thread, faulted through a stale read-only translation. Retry only an entry a store cannot fault on (writable, accessed, dirty). Canary `cow-spurious-canary`: the old `NotMapped`.
+        let p = ARCH.pte_perms(pte);
+        if ARCH.pte_is_leaf(pte, 0) && p.user && p.write && p.dirty && p.accessed && !cfg!(feature = "cow-spurious-canary") {
+            ARCH.flush_tlb_page(va);
+            return Answer(Ok(true));
+        }
+        return Answer(Err(KernelError::NotMapped));
+    }
+    // A writable page is never executable, so an executable COW entry is not one this kernel made.
+    if ARCH.pte_perms(pte).exec && !cfg!(feature = "cow-ro-canary") {
+        return Answer(Err(KernelError::NotMapped));
+    }
+    let phys = ARCH.pte_phys(pte);
+    // The frame cannot be freed in this section: whoever takes it out of this space waits for it first.
+    let held = if cfg!(feature = "cow-reuse-canary") { HeldFrame::any(phys) } else { HeldFrame::shared(phys) };
+    if let Some(held) = held {
+        return InPlace::Copy { slot: leaf.slot, pte, held };
+    }
+    // No count to trust: never written in place.
+    if pmm::desc_of(phys).is_none() {
+        return Answer(Err(KernelError::NotMapped));
+    }
+    // The last holder keeps the frame. The count, the entry and the clear are three steps: a fork that addrefs between the read and the clear loses `page_forget_if_sole` and the entry goes back to COW, so nobody writes a frame the child maps. No wait for a fork hold: the frame stays the parent's.
+    let Ok(new_pte) = ARCH.pte_make_leaf(phys, ARCH.pte_perms(ARCH.pte_break_cow(pte)), 0) else {
+        return Answer(Err(KernelError::EncodeFailed));
+    };
+    if crate::pt::pt_cas(leaf.entry(), pte, new_pte).is_err() {
+        // The access retries on whatever the entry says.
+        return Answer(Ok(true));
+    }
+    if !crate::cow_table::page_forget_if_sole(phys) {
+        // A fork counted the frame since the read: undo the write bit. A lost swap means that fork already rewrote the entry.
+        let _ = crate::pt::pt_cas(leaf.entry(), new_pte, pte);
+    }
+    InPlace::Swapped
+}
+
+/// One try of [`handle_cow_fault`]: `false` when a fork held the space, or a shared block went back to pages, and the break should be tried again.
 fn cow_break_once(pt: usize, fault_addr: usize) -> KResult<bool> {
     // The loader rejects `p_vaddr` only from above, so an image can map VA 0 and children inherit it COW. A store through null must kill the task, and `translate_user` must fail here instead of breaking COW first.
     if crate::vmm::in_null_guard(fault_addr) {
@@ -430,89 +498,44 @@ fn cow_break_once(pt: usize, fault_addr: usize) -> KResult<bool> {
     }
 
     let aligned_addr = fault_addr & !(PAGE_SIZE - 1);
-    let pte_ptr = vmm::walk(pt, aligned_addr, false)?;
-    let pte = unsafe { core::ptr::read_volatile(pte_ptr) };
-
-    if !ARCH.pte_is_valid(pte) || !ARCH.pte_is_cow(pte) || !ARCH.pte_is_leaf(pte, 0) {
-        // Already broken by the other thread, faulted through a stale read-only translation. Retry only an entry a store cannot fault on (writable, accessed, dirty). Canary `cow-spurious-canary`: the old `NotMapped`.
-        if ARCH.pte_is_valid(pte) && ARCH.pte_is_leaf(pte, 0) && !ARCH.pte_is_cow(pte)
-            && !cfg!(feature = "cow-spurious-canary")
-        {
-            let p = ARCH.pte_perms(pte);
-            if p.user && p.write && p.dirty && p.accessed {
-                ARCH.flush_tlb_page(aligned_addr);
-                return Ok(true);
-            }
-        }
-        return Err(KernelError::NotMapped);
+    if let Some(done) = vmm::break_shared_block(pt, aligned_addr) {
+        return done;
     }
-    // A writable page is never executable, so an executable COW entry is not one this kernel made.
-    if ARCH.pte_perms(pte).exec && !cfg!(feature = "cow-ro-canary") {
-        return Err(KernelError::NotMapped);
-    }
-
-    let old_phys = ARCH.pte_phys(pte);
-
-    // The last holder keeps the frame. The count, the entry and the clear are three steps: a fork that addrefs between the read and the clear loses `page_forget_if_sole` and the entry goes back to COW, so nobody writes a frame the child maps. No wait for a fork hold: the frame stays the parent's.
-    if !cfg!(feature = "cow-reuse-canary") {
-        if crate::cow_table::page_is_sole(old_phys) {
-            let broken = ARCH.pte_break_cow(pte);
-            let Ok(new_pte) = ARCH.pte_make_leaf(old_phys, ARCH.pte_perms(broken), 0) else {
-                return Err(KernelError::EncodeFailed);
-            };
-            // SAFETY: `pte_ptr` is an aligned entry of a live table page.
-            let slot = unsafe { &*(pte_ptr as *const core::sync::atomic::AtomicU64) };
-            let won = crate::pt::pt_cas(slot, pte, new_pte).is_ok();
-            if won && !crate::cow_table::page_forget_if_sole(old_phys) {
-                // A fork counted the frame since the read: undo the write bit. A lost swap means that fork already rewrote the entry.
-                let _ = crate::pt::pt_cas(slot, new_pte, pte);
-                crate::vmm::user_shootdown(pt, aligned_addr, PAGE_SIZE);
-                return Ok(true);
-            }
-            if won {
-                // Drop the stale read-only translation, or the next store faults again.
-                crate::vmm::user_shootdown(pt, aligned_addr, PAGE_SIZE);
-            }
-            // Lost the swap: the access retries on whatever the entry says.
+    let (slot, pte, held) = match crate::uaccess::walking(|| break_in_place(pt, aligned_addr)) {
+        InPlace::Answer(r) => return r,
+        InPlace::Swapped => {
+            // Drop the stale read-only translation, or the next store faults again.
+            crate::vmm::user_shootdown(pt, aligned_addr, PAGE_SIZE);
             return Ok(true);
         }
-    }
+        InPlace::Copy { slot, pte, held } => (slot, pte, held),
+    };
+    let old_phys = ARCH.pte_phys(pte);
 
-    // Uninitialised: the copy below overwrites every byte before the PTE is installed. The pager's zero page still uses `alloc_page`.
-    // SAFETY: initialised immediately below, before the PTE (the only way anything can reach this frame) is installed.
-    let new_page = unsafe { pmm::alloc_page_uninit()? };
-    let new_phys = new_page.as_usize();
+    // `held` keeps the frame while it is read.
+    let copy = NewFrames::copy_of(old_phys)?;
+    let new_phys = copy.phys();
     // Counted, not charged: refusing a break the reservation already promised is the wrong shape. Past the only failure left (`OutOfMemory` returned above).
     note_cow_break();
-    unsafe {
-        core::ptr::copy_nonoverlapping(
-            crate::addr::phys_to_virt(old_phys) as *const u8,
-            crate::addr::phys_to_virt(new_phys) as *mut u8,
-            PAGE_SIZE,
-        );
-    }
 
     let broken = ARCH.pte_break_cow(pte);
     let new_pte = match ARCH.pte_make_leaf(new_phys, ARCH.pte_perms(broken), 0) {
         Ok(w) => w,
         Err(_) => {
-            pmm::free_page(PhysAddr::new(new_phys));
             // `EncodeFailed`, not the null-guard `InvalidArg`: the inputs were built here, so the task did nothing wrong.
             return Err(KernelError::EncodeFailed);
         }
     };
     // Another thread may have broken or unmapped the page. The loser frees its copy and leaves the old frame's count alone.
-    // SAFETY: `pte_ptr` is an aligned entry of a live table page.
-    let slot = unsafe { &*(pte_ptr as *const core::sync::atomic::AtomicU64) };
     match crate::pager::cow_swap(pt, aligned_addr, slot, pte, new_pte) {
-        crate::pager::Swap::Swapped => {}
-        crate::pager::Swap::Lost => {
-            pmm::free_page(PhysAddr::new(new_phys));
-            return Ok(true);
+        crate::pager::Swap::Swapped => {
+            let _ = copy.hand_over();
         }
+        crate::pager::Swap::Lost => return Ok(true),
         // A fork holds the space: drop the copy, wait, and fault again.
         crate::pager::Swap::Held(seq) => {
-            pmm::free_page(PhysAddr::new(new_phys));
+            drop(copy);
+            drop(held);
             crate::pager::wait_fork_end(seq);
             return Ok(false);
         }
@@ -521,9 +544,8 @@ fn cow_break_once(pt: usize, fault_addr: usize) -> KResult<bool> {
     // Shoot the old translation down before the old frame can be freed: a stale entry would read a frame this space no longer owns.
     crate::vmm::user_shootdown(pt, aligned_addr, PAGE_SIZE);
 
-    if page_decref(old_phys) {
-        pmm::free_page(PhysAddr::new(old_phys));
-    }
-
+    // This space's reference first; the break's own is the last to go, and frees the frame if every other holder left meanwhile.
+    let _ = page_decref(old_phys);
+    drop(held);
     Ok(true)
 }

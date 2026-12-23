@@ -41,7 +41,7 @@ MAX_CRATES = int(os.environ.get("AFFECTED_MAX_CRATES", "60"))
 NO_COMPILE = ["Documentation/**", "rfcs/**", "*.md", "tools/*.tsv", "tools/gate/**", "tools/lint/**", "tools/test/**",
               "tools/dev/**", "tools/bench/**", "tests/qemu/**", "tests/*.md", "tools/image/**", "tools/sign/**",
               "tools/build/test_*", "tools/build/defconfig_menu.py", "tools/build/gen_defconfigs.py", "tools/build/gen_domain_matrix.py",
-              "tools/build/gen_feature_matrix.py", "tools/build/gen_config_index.py", "tools/build/make_help.txt",
+              "tools/build/gen_feature_matrix.py", "tools/build/gen_config_index.py", "tools/build/gen_abi_tables.py", "tools/build/make_help.txt",
               "tools/build/affected.py", "tools/build/affected_inputs.py", "tools/build/fetch.py", "userspace/lib/tls-probe/vendor.py", "tools/build/third_party_fetch.sh", "tools/build/prune_build.py", "tools/build/wcet_points.py",
               "mk/images.mk", "mk/host.mk", "mk/lints.mk"]
 FULL = ["Cargo.toml", "rust-toolchain.toml", ".cargo/**", "*/.cargo/**", "Kconfig", "config/Kconfig*",

@@ -574,6 +574,33 @@ mod below {
 
     const MASK32: u64 = 0xffff_ffff;
 
+    /// A caller on a node wholly above 4 GiB: `alloc` hands out only high blocks, and the lists of low addresses can be asked.
+    struct HighNode {
+        low: Option<u64>,
+        asked: RefCell<usize>,
+    }
+
+    impl PageSource for HighNode {
+        fn alloc(&self, _len: usize) -> Option<u64> {
+            Some(0x2_0000_0000)
+        }
+        fn free(&self, _pa: u64, _len: usize) {}
+        fn alloc_within(&self, _len: usize, top: u64) -> Option<Option<u64>> {
+            *self.asked.borrow_mut() += 1;
+            Some(self.low.filter(|&pa| pa + PAGE as u64 - 1 <= top))
+        }
+    }
+
+    /// Canary `alloc-below-loop-canary`: a source that can ask is not asked.
+    #[test]
+    fn ranged_source_skips_high_node() {
+        let s = HighNode { low: Some(0x7000_0000), asked: RefCell::new(0) };
+        assert_eq!(alloc_below(&s, MASK32, PAGE), Ok(0x7000_0000), "a block under the mask exists although the caller's node has none");
+        assert_eq!(*s.asked.borrow(), 1);
+        let none = HighNode { low: None, asked: RefCell::new(0) };
+        assert_eq!(alloc_below(&none, MASK32, PAGE), Err(DmaError::NeedsBounce), "no run under the mask is a refusal, not a loop");
+    }
+
     #[test]
     fn a_page_above_the_mask_is_held_then_given_back_when_a_low_one_turns_up() {
         let s = Fake::new(&[0x2_0000_0000, 0x1_0000_0000, 0x7000_0000]);

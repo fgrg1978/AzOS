@@ -8,6 +8,8 @@
 use core::sync::atomic::{AtomicU8, Ordering};
 use azos_channel::Channel;
 
+mod bearing;
+
 pub static CH_OBSTACLES: Channel<ObstacleSet> = Channel::new(ObstacleSet::new());
 
 pub static CH_PROXIMITY: Channel<ProximityData> = Channel::new(ProximityData::new());
@@ -187,7 +189,7 @@ pub fn nav_update(
         }, true);
     }
 
-    let bearing_cdeg = atan2_cdeg(dx_mm, dy_mm);
+    let bearing_cdeg = bearing::bearing_cdeg(dx_mm, dy_mm);
 
     let current_hdg = current.course_cdeg as i32;
     let mut hdg_error = bearing_cdeg - current_hdg;
@@ -198,8 +200,8 @@ pub fn nav_update(
                     else if hdg_error < -3000 { -3000 }
                     else { hdg_error };
 
-    let pitch_cdeg = if dist_mm > 10000 { -1500 }
-                     else { -(dist_mm * 1500 / 10000) };
+    let pitch_cdeg = if dist_mm > 10000 { 1500 }
+                     else { dist_mm * 1500 / 10000 };
 
     let alt_error = target.alt_mm - current.alt_mm;
     let throttle_adj = if alt_error > 1000 { 100 }
@@ -306,44 +308,6 @@ fn isqrt(n: u64) -> u64 {
         y = (x + n / x) / 2;
     }
     x
-}
-
-/// Centidegrees, 0 = north (+Y), clockwise. Math atan2 is 0 = east.
-fn atan2_cdeg(x: i32, y: i32) -> i32 {
-    if x == 0 && y == 0 { return 0; }
-
-    let math_angle = math_atan2_cdeg(y, x); // (y, x): math atan2 is 0 = east
-    let mut bearing = 9000 - math_angle;
-    if bearing < 0 { bearing += 36000; }
-    if bearing >= 36000 { bearing -= 36000; }
-    bearing
-}
-
-/// Centidegrees, -18000..+18000, 0 = east.
-fn math_atan2_cdeg(y: i32, x: i32) -> i32 {
-    if x == 0 && y == 0 { return 0; }
-
-    let abs_y = (y as i64).unsigned_abs().max(1) as i64;
-    let abs_x = (x as i64).unsigned_abs() as i64;
-
-    let (ratio_num, ratio_den) = if abs_x >= abs_y {
-        (abs_y, abs_x)
-    } else {
-        (abs_x, abs_y)
-    };
-
-    let r_1000 = (ratio_num * 1000 / ratio_den) as i32;
-    let r2 = r_1000 as i64 * r_1000 as i64 / 1000;
-    let numer = r_1000 as i64 * 4500;
-    let denom = 1000 + 280 * r2 / 1000;
-    let atan_cdeg = if denom == 0 { 4500 } else { (numer / denom) as i32 };
-
-    let angle = if abs_x >= abs_y { atan_cdeg } else { 9000 - atan_cdeg };
-
-    if x >= 0 && y >= 0 { angle }
-    else if x < 0 && y >= 0 { 18000 - angle }
-    else if x < 0 && y < 0 { -(18000 - angle) }
-    else { -angle }
 }
 
 pub const SCAN_MAX_POINTS: usize = 360;

@@ -36,10 +36,14 @@ pub enum Site {
     /// A caller waiting for a bus another task's session owns
     /// (`pi_owner::PiOwner`, the SPI masters).
     SpiBus,
+    /// A task waiting in line for spill units of its Domain's path reserve (`mm::path_reserve`).
+    PathSpill,
+    /// An allocation waiting for the reclaim task to end a pass (`mm::assist`).
+    ReclaimWait,
 }
 
 /// How many sites there are.
-pub const SITES: usize = 11;
+pub const SITES: usize = 13;
 
 impl Site {
     /// Every site, in the order of the counters.
@@ -55,6 +59,8 @@ impl Site {
         Site::PagerStore,
         Site::PagerSwap,
         Site::SpiBus,
+        Site::PathSpill,
+        Site::ReclaimWait,
     ];
 
     /// The node name under `metrics/sync/`.
@@ -71,6 +77,8 @@ impl Site {
             Site::PagerStore => "pager_store",
             Site::PagerSwap => "pager_swap",
             Site::SpiBus => "spi_bus",
+            Site::PathSpill => "path_spill",
+            Site::ReclaimWait => "reclaim_wait",
         }
     }
 }

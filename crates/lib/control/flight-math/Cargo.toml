@@ -10,3 +10,6 @@ publish = false
 name = "azos_flight_math"
 
 [dependencies]
+
+[lints]
+workspace = true

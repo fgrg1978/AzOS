@@ -19,5 +19,5 @@ config PROXY_REPLY_TIMEOUT_MS
       deadline (at most its 100 ms period), because IPC admission refuses a
       call whose server promises more than the caller still waits
       (proxy_server_deadline_us in crates/core/topology/src/builder.rs).
-      A wait under 10 ms cannot hold the host's 5 ms budget and does not
-      build.
+      The 10 ms minimum allows the host's 5 ms budget. Topology admission
+      checks the reservation against the configured wait when it loads.

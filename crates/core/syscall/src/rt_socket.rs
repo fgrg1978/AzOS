@@ -8,11 +8,6 @@ use crate::denial_record::{record_denial_decision, running_tid};
 use crate::handlers::admit_denial_record_for;
 use azos_abi::cap::ty;
 
-/// The `reason` of the `cap-denial` record of a task with a guarantee that
-/// waits on a socket, after [`crate::ipc_deadline::DENIAL_REALTIME_ON_PROXY`].
-/// The wait went ahead.
-pub const DENIAL_REALTIME_SOCKET_WAIT: u64 = 8;
-
 /// One `cap-denial` record under the per-task denial bound when `tid` holds a
 /// reservation or a declared budget ([`azos_sched::thread_has_guarantee`]).
 /// Canary `rt-socket-wait-unrecorded-canary`: no record.
@@ -22,7 +17,7 @@ fn note_socket_wait(tid: u32) {
     }
     let kind = ty::SOCKET.denial_code();
     if admit_denial_record_for(tid, kind) {
-        record_denial_decision(tid, kind, DENIAL_REALTIME_SOCKET_WAIT);
+        record_denial_decision(tid, kind, azos_decision::numbers::DenialWhy::RealtimeSocketWait.code());
     }
 }
 

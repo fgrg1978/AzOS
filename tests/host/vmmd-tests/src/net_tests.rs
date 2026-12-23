@@ -274,3 +274,13 @@ mod joined {
         assert_eq!(j.tx.used_idx(&j.ram), 16);
     }
 }
+
+/// A driver that sets no receive queue up: the monitor sleeps rather than polls it.
+#[test]
+fn unready_rx_queue_is_idle() {
+    let mut ram = Ram::new();
+    let mut t = Transport::new(Net::new(TestLink::default(), MAC));
+    bring_up(&mut t, &mut ram, 0, &[]);
+    t.poll(&mut ram);
+    assert!(!t.busy());
+}

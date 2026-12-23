@@ -401,6 +401,8 @@ pub mod msix_selftest {
     pub trait MsiRoute {
         /// Make vectors `0..n` deliverable. `false` = no route on this machine.
         fn prepare(&mut self, n: u16) -> bool;
+        /// The source has confirmed reset and MSI-X is disabled.
+        fn release_quiesced(&mut self) {}
         /// The (address, data) pair to program into MSI-X table entry `vec`.
         fn target(&self, vec: u16) -> (u64, u32);
         /// Deliveries counted so far for vector `vec`.
@@ -412,19 +414,49 @@ pub mod msix_selftest {
         }
     }
 
+    pub use azos_irq::lease::Lease;
+
+    /// Turn the function's MSI and MSI-X off and read them back. `true` only when it can no longer send a message.
+    pub fn messages_off<C: azos_pci::ConfigSpace>(cfg: &mut C, info: &FunctionInfo) -> bool {
+        let mut off = true;
+        if let Some(m) = info.msix {
+            azos_pci::msix_set_enable(cfg, info.bdf, &m, false);
+            off &= !azos_pci::msix_is_enabled(cfg, info.bdf, &m);
+        }
+        if let Some(m) = info.msi {
+            azos_pci::msi_disable(cfg, info.bdf, &m);
+            off &= !azos_pci::msi_is_enabled(cfg, info.bdf, &m);
+        }
+        off
+    }
+
+    /// End of a driver's bring-up: a driver that failed, or that took no interrupt from the route, has its messages turned off and
+    /// its [`azos_irq::lease::Lease`] told the source is quiet, so the route goes back when the lease drops. A driver that runs
+    /// on the route keeps it.
+    pub fn settle<C: azos_pci::ConfigSpace, R>(lease: &mut azos_irq::lease::Lease<'_, R>, cfg: &mut C, info: &FunctionInfo, ok: bool) {
+        if ok && lease.is_running() {
+            return;
+        }
+        if messages_off(cfg, info) {
+            lease.quiet();
+        } else {
+            azos_records::kwarn!("[PCI] {}: MSI still enabled: its vectors are kept", info.bdf);
+        }
+    }
+
     /// riscv64 AIA route: identities allocated on `hart`'s IMSIC file.
-    // arch-only: the riscv64 AIA route; x86_64's is ApicMsiRoute below,
-    // aarch64's the kernel's ITS route.
+    // arch-only: the riscv64 AIA route; x86_64 and aarch64 routes are the kernel's (entry/<isa>/ext).
     #[cfg(target_arch = "riscv64")]
     pub struct AiaRoute {
         hart: u32,
         first: u32,
+        count: u32,
     }
 
     #[cfg(target_arch = "riscv64")]
     impl AiaRoute {
         pub fn new(hart: u32) -> Self {
-            AiaRoute { hart, first: 0 }
+            AiaRoute { hart, first: 0, count: 0 }
         }
     }
 
@@ -436,57 +468,32 @@ pub mod msix_selftest {
             }
             let Some(first) = azos_irq::irqchip::alloc_msi_ids(n as u32) else { return false };
             self.first = first;
+            self.count = n as u32;
             // `false` from `enable_irq`: `hart` has already brought its IMSIC file up, so the identity is never enabled and its MSI is never taken.
-            // The route is not made. The caller goes without it, and the identities allocated stay unused.
-            (0..n as u32).all(|i| azos_irq::irqchip::enable_irq(self.hart, first + i))
+            // No message was handed out yet, so the block goes back at once.
+            if (0..n as u32).all(|i| azos_irq::irqchip::enable_irq(self.hart, first + i)) {
+                return true;
+            }
+            self.release_quiesced();
+            false
+        }
+        fn release_quiesced(&mut self) {
+            for id in self.first..self.first + self.count {
+                let end = azos_time::now().saturating_add(azos_irq::desc::leave_ticks(azos_time::TIMER_FREQ));
+                if !azos_irq::desc::retire(id, || azos_time::now() >= end) {
+                    azos_records::kwarn!("[IRQ] MSI identity {}: a call of its handler is still running: not reused until it leaves", id);
+                }
+            }
+            if self.count != 0 && !azos_irq::irqchip::free_msi_ids(self.first, self.count, self.hart) {
+                azos_records::kwarn!("[IRQ] MSI identities {}..+{} were not given back", self.first, self.count);
+            }
+            self.count = 0;
         }
         fn target(&self, vec: u16) -> (u64, u32) {
             (azos_irq::irqchip::msi_target_addr(self.hart).unwrap_or(0), self.first + vec as u32)
         }
         fn delivered(&self, vec: u16) -> u64 {
             azos_irq::irqchip::delivered(self.first + vec as u32) as u64
-        }
-    }
-
-    /// MSI-X straight to a LAPIC (address 0xFEE0_0000 | dest APIC ID << 12, data = vector), vectors from `msi_alloc` above the IOAPIC lines, to dense CPU `hart`.
-    /// `rid` is the function's requester id: with interrupt remapping on, the message names a table entry only that function may use.
-    // arch-only: the x86_64 LAPIC route; riscv64's is AiaRoute above.
-    #[cfg(target_arch = "x86_64")]
-    pub struct ApicMsiRoute {
-        hart: u32,
-        rid: u32,
-        first: u8,
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    impl ApicMsiRoute {
-        pub fn new(hart: u32, rid: u32) -> Self {
-            ApicMsiRoute { hart, rid, first: 0 }
-        }
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    impl MsiRoute for ApicMsiRoute {
-        fn prepare(&mut self, n: u16) -> bool {
-            let Ok(n) = u8::try_from(n) else { return false };
-            // A CPU an 8-bit-destination MSI cannot name (xAPIC ID above 255) gets no route, never a (0, 0) pair that would DMA to address 0.
-            if !azos_arch::irq::apic::msi_reachable(self.hart as usize) {
-                return false;
-            }
-            let Some(first) = azos_arch::irq::apic::msi_alloc(n) else { return false };
-            // Entries are made here, so `target` finds each one and never hands out a (0, 0) pair.
-            if (0..n).any(|i| azos_arch::irq::apic::msi_for(self.rid, self.hart as usize, first + i).is_none()) {
-                (0..n).for_each(|i| azos_arch::irq::apic::msi_free(first + i));
-                return false;
-            }
-            self.first = first;
-            true
-        }
-        fn target(&self, vec: u16) -> (u64, u32) {
-            azos_arch::irq::apic::msi_for(self.rid, self.hart as usize, self.first + vec as u8).unwrap_or((0, 0))
-        }
-        fn delivered(&self, vec: u16) -> u64 {
-            azos_arch::irq::apic::msi_delivered(self.first + vec as u8) as u64
         }
     }
 
@@ -682,6 +689,7 @@ pub mod msix_selftest {
         let stopped = if run.is_ok() { dev.reset(&azos_time::Timebase) } else { dev.give_up(cfg, info, &azos_time::Timebase) };
         azos_pci::msix_set_enable(cfg, info.bdf, &msix, false);
         if stopped {
+            route.release_quiesced();
             pages.release(dma);
         } else {
             azos_records::kerr!("[PCI] msix {}: the device did not confirm its reset: its ring pages are kept", info.bdf);

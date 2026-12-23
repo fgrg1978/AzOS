@@ -30,7 +30,8 @@
 //!    flight recorder.
 //! 4. `GiveUp` (a failure after `SUP_RESTART_BURST` restarts within
 //!    `SUP_RESTART_INTERVAL_S`): the hook releases everything; the supervisor
-//!    records it. The image stays down.
+//!    records it. The image stays down, and when it is the component manager
+//!    the machine stops or resets (`boot::manager_lost`).
 //! 5. `Exited` (the task exited 0): released like any task, not restarted
 //!    and not recorded — systemd's `Restart=on-failure`. Its row's `restart`
 //!    key changes that: `always` restarts an exit 0 as in step 2, `no` ends
@@ -162,7 +163,11 @@ pub(crate) fn start() {
 #[cfg(feature = "board-io")]
 pub(crate) fn start_kernel_host(name: &'static str, entry: fn(usize), priority: u32) -> Option<u32> {
     start();
-    let idx = azos_sched::task_create(name, entry, 0, priority);
+    // A driver moves back from ring 3 with the machine running.
+    let Some(idx) = azos_sched::task_create_if_room(name, entry, 0, priority, -1) else {
+        azos_records::kwarn!("[SUP] no room for the kernel host {}", name);
+        return None;
+    };
     let tid = azos_sched::tid_for_idx(idx)?;
     match azos_sched::supervisor::sup_note_kernel_host(tid, name.as_bytes()) {
         Some(slot) => {
@@ -181,7 +186,8 @@ pub(crate) fn start_kernel_host(name: &'static str, entry: fn(usize), priority: 
 ///
 pub(crate) fn spawn_supervised(path: &[u8]) -> i64 {
     let mut slot = None;
-    let restart = row_restart(path);
+    // The manager has no end that is one: nothing else in the machine starts it again.
+    let restart = if is_manager(path) { SupRestart::Always } else { row_restart(path) };
     let mut hook = |tid| {
         slot = sup_note_started(tid, path);
         if let Some(s) = slot {
@@ -212,6 +218,11 @@ pub(crate) fn row_restart(path: &[u8]) -> SupRestart {
         Some(azos_topology::RestartPolicy::No) => SupRestart::No,
         _ => SupRestart::OnFailure,
     }
+}
+
+/// Is `path` the component manager's image?
+fn is_manager(path: &[u8]) -> bool {
+    crate::boot::row_of_image_path(path) == Some(azos_topology::builder::TASK_COMPMGR_IMAGE)
 }
 
 /// The row word for `r`.
@@ -384,8 +395,13 @@ fn wake_supervisor(dying: u32) {
     if azos_sched::tid_holds_address_space(dying) {
         EARLY_SUP_WAKES.fetch_add(1, Ordering::Relaxed);
     }
+    poke();
+}
+
+/// Wake the supervisor task to look at its work again. Nothing when it is the caller.
+pub(crate) fn poke() {
     let sup = SUP_TID.load(Ordering::Acquire);
-    if sup != 0 {
+    if sup != 0 && sup != azos_sched::current_task_tid() {
         azos_sched::scheduler::wake_task_by_tid(
             sup, &|r| matches!(r, WaitReason::Timer(_)));
     }
@@ -421,6 +437,9 @@ fn supervisor_task(_: usize) {
                 }
             }
             sup_mark_recorded(slot);
+            if is_manager(e.image()) {
+                crate::boot::manager_lost();
+            }
         }
         // A driver's move between hosts, asked for by a fault in its kernel
         // host or by its measured cost.
@@ -436,14 +455,14 @@ fn supervisor_task(_: usize) {
             swap(slot);
             continue;
         }
+        let ask_again = crate::boot::manager_lost_in_the_air().unwrap_or(u64::MAX);
         match sup_next_due(now()) {
             (Some(slot), _) => respawn(slot),
             // The timer sweep ends the wait at the earliest due restart; an
             // exit hook's wake ends it earlier. A wake that lands before the
             // block is stamped and the block returns at once, so the
             // re-test above never misses one.
-            (None, Some(due)) => azos_sched::task_block(WaitReason::Timer(due)),
-            (None, None) => azos_sched::task_block(WaitReason::Timer(u64::MAX)),
+            (None, due) => azos_sched::task_block(WaitReason::Timer(due.unwrap_or(u64::MAX).min(ask_again))),
         }
     }
 }
@@ -499,7 +518,7 @@ fn respawn_spawned(slot: usize, e: &SupEntry) {
     let dead = e.dead_tid;
     let refusal = if !azos_actuation::gate::gate_installed() {
         Some("the actuation gate is not installed")
-    } else if azos_actuation::estop::safe_mode_active() {
+    } else if !crate::boot::safe_set::admits_row(crate::boot::row_of_image_path(e.image()).unwrap_or(b"")) {
         Some("safe mode")
     } else {
         None
@@ -576,7 +595,7 @@ fn swap(slot: usize) {
         Some("not a serving spawned image")
     } else if !azos_actuation::gate::gate_installed() {
         Some("the actuation gate is not installed")
-    } else if azos_actuation::estop::safe_mode_active() {
+    } else if !crate::boot::safe_set::admits_row(crate::boot::row_of_image_path(e.image()).unwrap_or(b"")) {
         Some("safe mode")
     } else {
         None
@@ -591,6 +610,8 @@ fn swap(slot: usize) {
     let rc = {
         let mut hook = |tid: u32| {
             new = tid;
+            // It will serve from the old server's table, with the handles its own identical seed gave it.
+            azos_caps::cap_store::inherit_handle_mask(old, tid);
             begun = sup_swap_begin(slot, tid);
             if begun {
                 begin_err = endpoint_handover_begin_all(old, tid).err();
@@ -658,11 +679,14 @@ fn swap(slot: usize) {
         return;
     }
     azos_caps::cap_store::reset(new);
-    if !azos_sched::task_adopt_domain(new, old) {
-        give_up("the successor could not join the old server's domain", new);
+    let Some(held) = azos_ipc::memobj::memobj_rekey_reserve(own, joined) else {
+        give_up("the old server's domain cannot take the successor's memory", new);
+        return;
+    };
+    if !azos_ipc::memobj::memobj_rekey(own, joined, held, || azos_sched::task_adopt_domain(new, old)) {
+        give_up("the successor's memory does not fit the old server's domain or the join was refused", new);
         return;
     }
-    azos_ipc::memobj::memobj_rekey(own, joined);
     azos_ipc::endpoint::resolve_cache::clear(oi);
     azos_ipc::endpoint::resolve_cache::clear(ni);
     match endpoint_rebind_all(old, new) {
@@ -977,6 +1001,7 @@ pub(crate) fn start_smoke() {
 #[cfg(feature = "sup-smoke")]
 mod smoke {
     use super::*;
+    use azos_abi::cap::HandleWord;
     use azos_devif::powermon::ENDPOINT_NAME;
     use azos_devif::{PowerMonCall as _, PowerMonClient};
     use azos_syscall::kcall::{self, KernelEndpoint, KernelNamed, Purpose};
@@ -1030,7 +1055,7 @@ mod smoke {
     }
 
     /// A call through the capability `h`, held since before the first kill.
-    fn held_answers(h: u32) -> bool {
+    fn held_answers(h: HandleWord) -> bool {
         matches!(PowerMonClient::new(KernelEndpoint(h)).stats(), Ok(o) if o.is_ok())
     }
 
@@ -1072,7 +1097,7 @@ mod smoke {
 
     /// Kill `step`, which must be restarted: the successor's TID and the ms
     /// from the death to its first answer, or `None` with a FAIL printed.
-    fn kill_and_back(step: u32, h: u32) -> Option<(u32, u32, u64)> {
+    fn kill_and_back(step: u32, h: HandleWord) -> Option<(u32, u32, u64)> {
         let victim = kill(step)?;
         let t0 = now();
         let Some(heir) = serving(victim, BACK_WITHIN_MS) else {
@@ -1106,12 +1131,62 @@ mod smoke {
         #[cfg(feature = "sup-window-smoke")]
         window(h);
         #[cfg(not(feature = "sup-window-smoke"))]
-        budget(h);
+        if canary!("sup-manager-spent") {
+            manager_spent();
+        } else {
+            budget(h);
+        }
+    }
+
+    /// Every restart of the manager used up, then one more death: the machine's own answer (`MANAGER_LOST_*`).
+    /// A machine that resets prints no verdict here: the row reads the boot after it.
+    #[cfg(not(feature = "sup-window-smoke"))]
+    fn manager_spent() {
+        for _ in 0..RESTART_BURST {
+            if manager_restarted().is_none() { return }
+        }
+        let mut path = [0u8; azos_sched::supervisor::SUP_IMAGE_MAX];
+        let n = manager_path(&mut path);
+        let Some(last) = current_tid(&path[..n]) else {
+            kprintln!("[SUP] FAIL manager spent: it is not supervised by the kernel");
+            return;
+        };
+        kprintln!("[SUP] {} restarts of the manager spent: tid={} stopped for the last time", RESTART_BURST, last);
+        azos_sched::scheduler::task_stop(last, true, azos_abi::ushell::StopReason::SUPERVISOR);
+        let t0 = now();
+        while !azos_actuation::estop::safe_mode_active() {
+            if ms_since(t0) > SETUP_MS {
+                kprintln!("[SUP] FAIL manager spent: neither safe mode nor a reset within {} ms", SETUP_MS);
+                return;
+            }
+            sleep_ms(20);
+        }
+        if !azos_actuation::estop::estop_is_active() {
+            kprintln!("[SUP] FAIL manager spent: safe mode with the actuators free");
+            return;
+        }
+        // Safe mode starts no ring-3 program: the manager stays down.
+        sleep_ms(DOWN_FOR_MS);
+        match current_tid(&path[..n]).filter(|&t| t != last) {
+            Some(t) => kprintln!("[SUP] FAIL manager spent: tid={} was started in safe mode", t),
+            None => kprintln!("[SUP] PASS manager spent: {} restarts, then safe mode with the e-stop latched", RESTART_BURST),
+        }
+    }
+
+    /// `/fat/COMPMGR.ELF`, and its length.
+    #[cfg(not(feature = "sup-window-smoke"))]
+    fn manager_path(path: &mut [u8; azos_sched::supervisor::SUP_IMAGE_MAX]) -> usize {
+        const DIR: &[u8] = b"/fat/";
+        let name = azos_topology::builder::TASK_COMPMGR_IMAGE;
+        let n = DIR.len() + name.len();
+        path[..DIR.len()].copy_from_slice(DIR);
+        path[DIR.len()..n].copy_from_slice(name);
+        n
     }
 
     /// Kills 1..=burst restarted, the next one final.
     #[cfg(not(feature = "sup-window-smoke"))]
-    fn budget(h: u32) {
+    fn budget(h: HandleWord) {
         let mut back = [0u64; azos_sched::supervisor::SUP_BURST_MAX];
         for step in 1..=RESTART_BURST as u32 {
             let Some((_, _, ms)) = kill_and_back(step, h) else { return };
@@ -1217,12 +1292,8 @@ mod smoke {
     /// or `None` with a FAIL printed.
     #[cfg(not(feature = "sup-window-smoke"))]
     fn manager_restarted() -> Option<u64> {
-        const DIR: &[u8] = b"/fat/";
-        let name = azos_topology::builder::TASK_COMPMGR_IMAGE;
         let mut path = [0u8; azos_sched::supervisor::SUP_IMAGE_MAX];
-        let n = DIR.len() + name.len();
-        path[..DIR.len()].copy_from_slice(DIR);
-        path[DIR.len()..n].copy_from_slice(name);
+        let n = manager_path(&mut path);
         let Some(old) = current_tid(&path[..n]) else {
             kprintln!("[SUP] FAIL manager: {} is not supervised by the kernel", image_str(&path[..n]));
             return None;
@@ -1257,7 +1328,7 @@ mod smoke {
 
     /// A restart older than the interval no longer counts.
     #[cfg(feature = "sup-window-smoke")]
-    fn window(h: u32) {
+    fn window(h: HandleWord) {
         if RESTART_INTERVAL_S > 30 {
             kprintln!("[SUP] FAIL window smoke needs SUP_RESTART_INTERVAL_S <= 30, built with {}",
                       RESTART_INTERVAL_S);
@@ -1286,6 +1357,12 @@ pub(crate) fn start_hung_smoke() {
                                          azos_sched::DEFAULT_PRIORITY, -1);
 }
 
+/// See [`hung_act::setup_from_cmdline`]. `early_main`.
+#[cfg(feature = "hung-smoke")]
+pub(crate) fn hung_setup_from_cmdline(read: impl FnOnce(&mut [u8]) -> Option<usize>) {
+    hung_act::setup_from_cmdline(read);
+}
+
 /// The hung-task detector's action, end to end (Kconfig `HUNG_ACTION`, the
 /// watchdog's own pass, no test hook in between). A kernel task blocks on a
 /// wait-graph edge owned by the ring-3 buzzer driver, as a task waiting for a
@@ -1300,9 +1377,20 @@ pub(crate) fn start_hung_smoke() {
 mod hung_act {
     use super::*;
     use azos_sync::waitgraph::{self, EdgeKind, PiWaiters, UnblockReason};
-    use core::sync::atomic::{AtomicBool, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-    const SETUP_MS: u64 = 60_000;
+    /// How long the driver may take to serve. The gate row gives it as `hung_setup_s=`, a part of its own timeout, so a slow host gets both.
+    static SETUP_S: AtomicU32 = AtomicU32::new(60);
+
+    pub(super) fn setup_from_cmdline(read: impl FnOnce(&mut [u8]) -> Option<usize>) {
+        let mut line = [0u8; azos_limits::KERNEL_CMDLINE_MAX as usize];
+        let n = read(&mut line).unwrap_or(0).min(line.len());
+        let asked = line[..n].split(|&b| b == b' ').find_map(|w| w.strip_prefix(b"hung_setup_s="));
+        if let Some(s) = asked.and_then(|w| core::str::from_utf8(w).ok()).and_then(|w| w.parse().ok()) {
+            SETUP_S.store(s, Ordering::Relaxed);
+        }
+    }
+
     /// The report plus the action, with the watchdog's 500 ms pass and a loaded host.
     const ACT_WITHIN_MS: u64 = 20_000;
 
@@ -1349,8 +1437,9 @@ mod hung_act {
         if canary!("hung-action-skip") {
             azos_actuation::sys_wdt::canary_skip_action();
         }
-        let Some(b0) = buzzer_serving(0, SETUP_MS) else {
-            kprintln!("[HUNGACT] FAIL setup: buzzer not serving within {} ms", SETUP_MS);
+        let setup_s = SETUP_S.load(Ordering::Relaxed);
+        let Some(b0) = buzzer_serving(0, u64::from(setup_s) * 1_000) else {
+            kprintln!("[HUNGACT] FAIL setup: buzzer not serving within {} s", setup_s);
             return;
         };
         let Some(slot) = azos_sched::idx_for_tid(b0) else {

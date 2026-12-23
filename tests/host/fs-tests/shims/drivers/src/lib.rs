@@ -16,9 +16,14 @@ struct Disk {
     write_fail_after: Option<u32>,
     /// Fail only the write whose ordinal (`writes` before it) is this, then let later writes through.
     write_fail_nth: Option<u32>,
+    write_fail_until: u32,
+    /// `(sector, n)`: the next `n` writes covering `sector` land, every later one fails.
+    write_fail_sector: Option<(u64, u32)>,
     /// `Some` while the write cache is volatile: what survives a power cut.
     durable: Option<Vec<u8>>,
     flush_mode: FlushMode,
+    /// Only this flush from now fails (0 is the next).
+    flush_fail_nth: Option<u32>,
     events: Vec<DiskEvent>,
     log: Vec<LogEntry>,
     fua: bool,
@@ -26,6 +31,46 @@ struct Disk {
     flushes: u32,
     discards: Vec<DiscardEntry>,
     discard_calls: u32,
+    /// `Some` while a failed flush loses writes ([`disk_lossy`]).
+    lossy: Option<Unflushed>,
+}
+
+/// The writes since the last good flush, and what the medium held then.
+struct Unflushed {
+    base: Vec<u8>,
+    since: Vec<(u64, Vec<u8>)>,
+    keep: u64,
+}
+
+impl Unflushed {
+    /// Sectors `[sector, sector + bytes)` are on the medium, ahead of any flush.
+    fn landed(&mut self, sector: u64, bytes: &[u8]) {
+        let at = sector as usize * SHIM_SECTOR;
+        self.base[at..at + bytes.len()].copy_from_slice(bytes);
+        let end = sector + (bytes.len() / SHIM_SECTOR) as u64;
+        self.since.retain(|(s, _)| !(sector..end).contains(s));
+    }
+}
+
+impl Disk {
+    /// A flush failed. The medium holds what it held at the last good one and the writes `keep` names. The log then tells the same: those
+    /// writes are durable, and the lost ones were never made.
+    fn lose(&mut self) {
+        let Some(u) = self.lossy.as_mut() else { return };
+        let keep = u.keep;
+        let kept: Vec<(u64, Vec<u8>)> = core::mem::take(&mut u.since).into_iter().enumerate()
+            .filter(|(i, _)| (keep >> (i % 64)) & 1 != 0).map(|(_, w)| w).collect();
+        for (s, bytes) in &kept {
+            let at = *s as usize * SHIM_SECTOR;
+            u.base[at..at + SHIM_SECTOR].copy_from_slice(bytes);
+        }
+        self.data.clone_from(&u.base);
+        if let Some(durable) = self.durable.as_mut() { durable.clone_from(&self.data); }
+        let epoch = self.log.iter().rposition(|e| !matches!(e, LogEntry::Write(..))).map_or(0, |i| i + 1);
+        self.log.truncate(epoch);
+        self.log.extend(kept.into_iter().map(|(s, bytes)| LogEntry::Write(s, bytes)));
+        self.log.push(LogEntry::Flush);
+    }
 }
 
 /// One discard the device took: the sectors, and how many writes and confirmed flushes it had seen before (what ordered it).
@@ -45,6 +90,14 @@ pub enum DiskEvent { Write(u64), Flush }
 
 static DISK: Mutex<Option<Disk>> = Mutex::new(None);
 
+/// Every request of the caller is refused before the device sees it, as the kernel's block layer does to a real-time task.
+static REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Refuse block I/O from now on, or not. The next `disk_load` ends it.
+pub fn disk_refuse(on: bool) {
+    REFUSED.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
 static ON_DISCARD: Mutex<Option<fn(&[(u64, u32)])>> = Mutex::new(None);
 
 /// Install or remove the hook run on every discard before the device lock is taken: the volume as it is while the chain is discarded.
@@ -54,11 +107,20 @@ pub fn disk_on_discard(f: Option<fn(&[(u64, u32)])>) {
 
 /// Install `image`. The length need not be sector-aligned. Reads past the end fail, as a short image does on hardware.
 pub fn disk_load(image: Vec<u8>) {
+    disk_refuse(false);
     *DISK.lock().unwrap() = Some(Disk {
-        data: image, reads: 0, writes: 0, fail_after: None, bad_sector: None, write_fail_after: None, write_fail_nth: None,
-        durable: None, flush_mode: FlushMode::Ok, events: Vec::new(), log: Vec::new(),
-        fua: false, discard: false, flushes: 0, discards: Vec::new(), discard_calls: 0,
+        data: image, reads: 0, writes: 0, fail_after: None, bad_sector: None, write_fail_after: None, write_fail_nth: None, write_fail_until: 0,
+        write_fail_sector: None, durable: None, flush_mode: FlushMode::Ok, flush_fail_nth: None, events: Vec::new(), log: Vec::new(),
+        fua: false, discard: false, flushes: 0, discards: Vec::new(), discard_calls: 0, lossy: None,
     });
+}
+
+/// From now a flush that fails with `Io` loses the writes since the last good one, all but those whose bit in `keep` is set, the first
+/// in bit 0. A device acknowledges writes it holds in a cache, and may put them on the medium in any order.
+pub fn disk_lossy(keep: u64) {
+    if let Some(d) = DISK.lock().unwrap().as_mut() {
+        d.lossy = Some(Unflushed { base: d.data.clone(), since: Vec::new(), keep });
+    }
 }
 
 /// Native FUA on or off. With it, `fua_commit` answers yes and a `write_run` with `fua` is durable when it returns.
@@ -111,6 +173,11 @@ pub fn disk_flush_mode(m: FlushMode) {
     if let Some(d) = DISK.lock().unwrap().as_mut() { d.flush_mode = m; }
 }
 
+/// Fail only the `n`-th flush from now (`0` is the next) with `Io`.
+pub fn disk_flush_fail_nth(n: u32) {
+    if let Some(d) = DISK.lock().unwrap().as_mut() { d.flush_fail_nth = Some(n); }
+}
+
 /// Write/flush sequence issued since the last call (or `disk_load`). The call clears it.
 pub fn disk_events() -> Vec<DiskEvent> {
     DISK.lock().unwrap().as_mut().map(|d| core::mem::take(&mut d.events)).unwrap_or_default()
@@ -136,8 +203,30 @@ pub fn disk_write_fail_nth(n: u32) {
     if let Some(d) = DISK.lock().unwrap().as_mut() { d.write_fail_nth = Some(d.writes + n); }
 }
 
+/// Fail the next `n` writes and let later ones through. The device is not touched.
+pub fn disk_write_fail_next(n: u32) {
+    if let Some(d) = DISK.lock().unwrap().as_mut() { d.write_fail_until = d.writes + n; }
+}
+
+/// Let the next `n` writes covering `sector` through, then fail every one. The device is not touched by a failed write.
+pub fn disk_write_fail_sector(sector: u64, n: u32) {
+    if let Some(d) = DISK.lock().unwrap().as_mut() { d.write_fail_sector = Some((sector, n)); }
+}
+
+/// A one-shot failure of [`disk_write_fail_nth`] or [`disk_flush_fail_nth`] nothing has met yet.
+pub fn disk_fault_armed() -> bool {
+    DISK.lock().unwrap().as_ref().is_some_and(|d| d.write_fail_nth.is_some() || d.flush_fail_nth.is_some())
+}
+
+/// Every injected write or flush failure off.
 pub fn disk_write_fail_clear() {
-    if let Some(d) = DISK.lock().unwrap().as_mut() { d.write_fail_after = None; d.write_fail_nth = None; }
+    if let Some(d) = DISK.lock().unwrap().as_mut() {
+        d.write_fail_after = None;
+        d.write_fail_nth = None;
+        d.write_fail_until = 0;
+        d.write_fail_sector = None;
+        d.flush_fail_nth = None;
+    }
 }
 
 /// `(reads, writes)` issued since `disk_load`.
@@ -160,6 +249,7 @@ pub fn disk_poke(sector: u64, bytes: &[u8]) {
         let end = (off + bytes.len()).min(d.data.len());
         if end > off {
             d.data[off..end].copy_from_slice(&bytes[..end - off]);
+            if let Some(u) = d.lossy.as_mut() { u.landed(sector, &bytes[..end - off]); }
         }
     }
 }
@@ -210,7 +300,12 @@ pub mod blkdev {
         DISK.lock().unwrap().as_ref().map_or(0, |d| (d.data.len() / SHIM_SECTOR) as u64)
     }
 
+    pub fn refused() -> bool {
+        REFUSED.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub fn read_quiet(sector: u64, count: u32, buf: &mut [u8]) -> Result<(), ()> {
+        if refused() { return Err(()); }
         {
             let mut g = DISK.lock().unwrap();
             let d = g.as_mut().ok_or(())?;
@@ -256,6 +351,7 @@ pub mod blkdev {
     }
 
     pub fn write_quiet(sector: u64, count: u32, buf: &[u8]) -> Result<(), ()> {
+        if refused() { return Err(()); }
         let hook = *BEFORE_WRITE.lock().unwrap();
         if let Some(f) = hook { f(); }
         let mut g = DISK.lock().unwrap();
@@ -263,10 +359,20 @@ pub mod blkdev {
         if let Some(n) = d.write_fail_after {
             if d.writes >= n { d.writes += 1; return Err(()); }
         }
+        if d.writes < d.write_fail_until {
+            d.writes += 1;
+            return Err(());
+        }
         if d.write_fail_nth == Some(d.writes) {
             d.write_fail_nth = None;
             d.writes += 1;
             return Err(());
+        }
+        if let Some((s, n)) = d.write_fail_sector {
+            if (sector..sector + count as u64).contains(&s) {
+                if n == 0 { d.writes += 1; return Err(()); }
+                d.write_fail_sector = Some((s, n - 1));
+            }
         }
         let len = (count as usize) * SHIM_SECTOR;
         let off = (sector as usize).checked_mul(SHIM_SECTOR).ok_or(())?;
@@ -276,33 +382,36 @@ pub mod blkdev {
         d.writes += 1;
         d.events.push(DiskEvent::Write(sector));
         for i in 0..count as usize {
-            d.log.push(LogEntry::Write(
-                sector + i as u64, buf[i * SHIM_SECTOR..(i + 1) * SHIM_SECTOR].to_vec()));
+            let (s, bytes) = (sector + i as u64, &buf[i * SHIM_SECTOR..(i + 1) * SHIM_SECTOR]);
+            d.log.push(LogEntry::Write(s, bytes.to_vec()));
+            if let Some(u) = d.lossy.as_mut() { u.since.push((s, bytes.to_vec())); }
         }
         Ok(())
     }
 
-    use azos_drv_api::block::FlushError;
+    use azos_drv_api::block::{BlockError, FlushError};
 
     /// With `preflush`, a flush first (`Unsupported` passes, as there is nothing to order; any other failure stops the write), then the device write.
     /// With `fua`, those sectors are durable when it returns.
-    pub fn write_run(sector: u64, count: u32, buf: &[u8], preflush: bool, fua: bool) -> Result<(), ()> {
+    pub fn write_run(sector: u64, count: u32, buf: &[u8], preflush: bool, fua: bool) -> Result<(), BlockError> {
+        if refused() { return Err(BlockError::Refused); }
         if fua && !fua_commit() {
-            return Err(());
+            return Err(BlockError::Unsupported);
         }
         if preflush {
             match flush() {
                 Ok(()) | Err(FlushError::Unsupported) => {}
-                Err(FlushError::Io) => return Err(()),
+                Err(FlushError::Io) => return Err(BlockError::PreFlush),
             }
         }
-        write_quiet(sector, count, buf)?;
+        write_quiet(sector, count, buf).map_err(|()| BlockError::Io)?;
         if fua {
             let mut g = DISK.lock().unwrap();
-            let d = g.as_mut().ok_or(())?;
+            let d = g.as_mut().ok_or(BlockError::Io)?;
             let (lo, hi) = (sector as usize * SHIM_SECTOR, (sector as usize + count as usize) * SHIM_SECTOR);
             let now = d.data[lo..hi].to_vec();
             if let Some(dur) = d.durable.as_mut() { dur[lo..hi].copy_from_slice(&now); }
+            if let Some(u) = d.lossy.as_mut() { u.landed(sector, &now); }
             d.log.push(LogEntry::Fua);
         }
         Ok(())
@@ -331,24 +440,43 @@ pub mod blkdev {
             if hi > d.data.len() { return Err(DiscardError::Io); }
             d.data[lo..hi].fill(0);
             if let Some(dur) = d.durable.as_mut() { dur[lo..hi].fill(0); }
+            if let Some(u) = d.lossy.as_mut() { u.landed(sector, &vec![0; hi - lo]); }
             d.discards.push(DiscardEntry { sector, count, writes_before: d.writes, flushes_before: d.flushes });
         }
         Ok(())
     }
 
-    /// Answer per `disk_flush_mode`. On `Ok`, everything written so far becomes durable. A failed flush makes nothing durable.
+    /// Answer per `disk_flush_mode`. On `Ok`, everything written so far becomes durable. A failed flush makes nothing durable, and loses
+    /// writes on a [`disk_lossy`] disk.
     pub fn flush() -> Result<(), FlushError> {
+        if refused() { return Err(FlushError::Io); }
         let mut g = DISK.lock().unwrap();
         let d = g.as_mut().ok_or(FlushError::Io)?;
         match d.flush_mode {
             FlushMode::Unsupported => return Err(FlushError::Unsupported),
-            FlushMode::Io => return Err(FlushError::Io),
+            FlushMode::Io => {
+                d.lose();
+                return Err(FlushError::Io);
+            }
             FlushMode::Ok => {}
+        }
+        match d.flush_fail_nth {
+            Some(0) => {
+                d.flush_fail_nth = None;
+                d.lose();
+                return Err(FlushError::Io);
+            }
+            Some(n) => d.flush_fail_nth = Some(n - 1),
+            None => {}
         }
         d.events.push(DiskEvent::Flush);
         d.log.push(LogEntry::Flush);
         d.flushes += 1;
         if d.durable.is_some() { d.durable = Some(d.data.clone()); }
+        if let Some(u) = d.lossy.as_mut() {
+            u.base.clone_from(&d.data);
+            u.since.clear();
+        }
         Ok(())
     }
 }

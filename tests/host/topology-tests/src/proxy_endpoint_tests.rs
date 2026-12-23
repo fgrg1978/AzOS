@@ -36,9 +36,9 @@ fn an_endpoint_is_a_proxy_when_its_name_says_so() {
         else { panic!("the caller's grant") };
     let SeedOutcome::Minted(plain) = seed_one_cap_outcome(client, CapKind::Endpoint, CapPerms::WRITE, "endpoint.plain")
         else { panic!("the plain grant") };
-    let d = endpoint::endpoint_resolve(client, call.as_raw()).expect("resolves");
+    let d = endpoint::endpoint_resolve(client, call.to_word()).expect("resolves");
     assert!(endpoint::is_proxy(&d));
-    let p = endpoint::endpoint_resolve(client, plain.as_raw()).expect("resolves");
+    let p = endpoint::endpoint_resolve(client, plain.to_word()).expect("resolves");
     assert!(!endpoint::is_proxy(&p));
     // Destroying the proxy clears the flag of its slot.
     endpoint::destroy_ref(d.r).expect("destroyed");

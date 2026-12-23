@@ -34,3 +34,6 @@ bind-skip-pinctrl-canary = []
 # the end of its own window. The row that holds every provider to its window
 # must fail with this on.
 window-escape-canary = []
+
+[lints]
+workspace = true

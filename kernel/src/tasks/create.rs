@@ -68,6 +68,7 @@ pub(crate) fn create_service_tasks(hart_id: usize) {
     if azos_fs::fat32_mounted() {
         create_fs_writeback_task();
     }
+    create_readahead_task();
     create_ioring_worker_task();
     crate::boot::seclog::create_task();
     #[cfg(all(feature = "qemu", feature = "use-robot"))]
@@ -75,9 +76,13 @@ pub(crate) fn create_service_tasks(hart_id: usize) {
         azos_sched::task_create("bench-boot", bench_boot_task, 0, azos_limits::BOOT_BENCH_PRIORITY as u32);
     }
     create_rcu_callback_task();
+    create_capsweep_task();
     create_contain_task();
     #[cfg(feature = "mm-reclaim")]
     create_reclaim_task();
+    if azos_limits::SCHED_PSI {
+        azos_sched::task_create("psi", psi_task, 0, azos_sched::DEFAULT_PRIORITY);
+    }
     #[cfg(feature = "decisions-console")]
     create_decision_console_task();
     #[cfg(feature = "energy")]
@@ -99,6 +104,7 @@ pub(crate) fn create_service_tasks(hart_id: usize) {
     wire_ps2_irq();
     #[cfg(feature = "virtio-snd")]
     boot::snd_irq::wire_virtio_snd_irq();
+    boot::line_handlers::register_vectors();
     #[cfg(feature = "boot-selftests")]
     azos_sched::task_create("ipc-demo", ipc_demo_task, 0, azos_sched::DEFAULT_PRIORITY);
     #[cfg(feature = "boot-selftests")]
@@ -166,8 +172,7 @@ pub(crate) fn create_service_tasks(hart_id: usize) {
     #[cfg(feature = "net")]
     if boot::network_allowed() {
         install_net_hooks();
-        start_net_poll();
-        start_net_clients();
+        assert!(start_net_poll() && start_net_clients(), "sched: task pool full");
     }
     // The unit's own interrupts stay off.
     #[cfg(any(feature = "iommu-riscv", feature = "iommu-smmuv3", feature = "iommu-vtd", feature = "iommu-amdvi"))]
@@ -270,15 +275,15 @@ pub(crate) fn create_service_tasks(hart_id: usize) {
         let host: fn(usize) = ina219_kmod_host_task;
         #[cfg(not(feature = "ina219-kmodule"))]
         let host: fn(usize) = ina219_host_task;
-        let _ = drv_supervisor::start_kernel_host("ina219", host,
-                                                  azos_sched::DEFAULT_PRIORITY);
-        kprintln!("[INA219] placement: kernel (host task created)");
+        if drv_supervisor::start_kernel_host("ina219", host, azos_sched::DEFAULT_PRIORITY).is_some() {
+            kprintln!("[INA219] placement: kernel (host task created)");
+        }
     }
     #[cfg(feature = "board-io")]
     if buzzer::init() == Some(azos_topology::placement::Host::Kernel) {
-        let _ = drv_supervisor::start_kernel_host(buzzer::HOST_NAME, buzzer_host_task,
-                                                  azos_sched::DEFAULT_PRIORITY);
-        kprintln!("[BUZZER] placement: kernel (host task created)");
+        if drv_supervisor::start_kernel_host(buzzer::HOST_NAME, buzzer_host_task, azos_sched::DEFAULT_PRIORITY).is_some() {
+            kprintln!("[BUZZER] placement: kernel (host task created)");
+        }
     }
 
     #[cfg(feature = "rtc-ring3")]

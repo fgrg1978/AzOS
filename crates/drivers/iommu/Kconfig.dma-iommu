@@ -78,26 +78,28 @@ config DEVICE_FAIL_CLOSED
     bool "Refuse a device that cannot be confined instead of passing it through"
     default y if SECURITY_HARDENED || SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL
     help
-      y: a device the kernel cannot confine is refused. With an IOMMU_*
-      unit, every PCI function but the unit's own starts attached blocked:
-      no pass-through window while the boot runs. One whose driver
+      Where the boot finds an IOMMU, a device the unit cannot confine is
+      refused in every posture, whatever this option says: every PCI
+      function but the unit's own starts attached blocked, one whose driver
       declares `dma` in its hwbus.ids switches to its translating domain
-      when the driver enables it. A function past IOMMU_DOMAINS or whose
+      when the driver enables it, and the others stay blocked
+      (`[IOMMU] ... DMA blocked`): a function past IOMMU_DOMAINS or whose
       domain could not be made, one whose driver hands its device physical
       addresses, and a bound function whose driver never enabled its
-      domain stay blocked (`[IOMMU] ... DMA blocked`); a blocked function
-      whose driver maps all its DMA is not probed. PCI bus mastering
-      (Command.BME) is cleared on every endpoint before the drivers bind,
-      and after they bind on a function the IOMMU does not hold blocked or
-      translating, or, with no unit, on one no driver bound (`[PCI] ...
-      bus master off`). If the hardware bus cannot record the ranges no
-      device window may overlap (RAM, the kernel image), no window is
-      handed to ring 3. On by default under every security posture but
-      General.
-      n: they pass through, said per function and per window: what the
-      General posture keeps (the generic and robot presets). IOMMU_BYPASS,
-      an explicit choice, still passes every function through, but the
-      Bus Master Enable cut stays: it then judges as with no unit.
+      domain. A blocked function whose driver maps all its DMA is not
+      probed. PCI bus mastering (Command.BME) is cleared on every endpoint
+      before the drivers bind, and after they bind on a function the IOMMU
+      does not hold (`[PCI] ... bus master off`). IOMMU_BYPASS is the way
+      out, for all functions at once.
+      This option is about a machine with no IOMMU, or IOMMU_BYPASS.
+      y: bus mastering is cleared there too, before the drivers bind and
+      afterwards on a function no driver bound. If the hardware bus cannot
+      record the ranges no device window may overlap (RAM, the kernel
+      image), no window is handed to ring 3. On by default under every
+      security posture but General.
+      n: the devices pass through, and the boot records each function left
+      mastering the bus (`why`, rule `dma-gate`, gate 3): what the General
+      posture keeps (the generic and robot presets).
 
 config DMA_NONCOHERENT
     bool "Devices are NOT cache-coherent with the CPU (cache maintenance around every DMA transfer)"
@@ -149,7 +151,7 @@ config IOMMU_RISCV
       puts each PCI function in the domain its driver needs
       (kernel/src/boot/dma.rs): a translating domain of its own when its
       driver declares `dma` in its hwbus.ids (it maps all its DMA),
-      unconfined (DEVICE_FAIL_CLOSED) when it does not, blocked when no
+      blocked when it does not, or when no
       kernel driver binds it. From then on a DMA to a
       page the driver did not map is refused and the fault is logged
       (`[IOMMU]`). A machine without the function runs without an IOMMU.
@@ -214,14 +216,15 @@ config IOMMU_BYPASS
       device can read and write all of memory, the kernel's included (what
       Linux `iommu.passthrough=1` does). The boot log says so per function.
       For measuring what confinement costs, or for a device a driver cannot
-      yet map through its domain. It is an explicit choice and wins over
-      DEVICE_FAIL_CLOSED for the IOMMU; the Bus Master Enable cut of
-      DEVICE_FAIL_CLOSED still runs, as on a machine with no unit. Only
+      yet map through its domain. It is an explicit choice: the boot then
+      treats the machine as one with no unit, so the Bus Master Enable cut
+      runs only with DEVICE_FAIL_CLOSED, and otherwise each function left
+      mastering is recorded. Only
       the General posture offers it. n (the default): every function is
       confined as IOMMU_RISCV describes.
 
 config IOMMU_STORAGE_TRANSLATE
-    bool "Translate NVMe and AHCI DMA through the IOMMU (the controller reaches only the pages its driver mapped)"
+    bool "Translate NVMe and AHCI DMA through the IOMMU (the controller reaches only the pages its driver mapped)" if IOMMU_BYPASS
     default y if IOMMU_RISCV || IOMMU_SMMUV3 || IOMMU_VTD || IOMMU_AMDVI
     depends on IOMMU_RISCV || IOMMU_SMMUV3 || IOMMU_VTD || IOMMU_AMDVI
     help
@@ -237,9 +240,10 @@ config IOMMU_STORAGE_TRANSLATE
       controller cannot reach the rest of RAM. NVMe's mappings stay
       across a controller reset (the pages are reused) and are taken back
       before a failed bring-up gives its pages away.
-      n: the controller is handed physical addresses, so its function is
-      unconfined (DEVICE_FAIL_CLOSED: its DMA blocked, else in
-      pass-through; the boot says which for it). On a machine with no IOMMU
+      n: the controller is handed physical addresses, which an IOMMU
+      blocks: the disk would be missing at boot. So n is offered only with
+      IOMMU_BYPASS, and a configuration that asks for it without is refused
+      by name (tools/build/kconfig_dropped.py). With no IOMMU
       unit it is handed physical addresses whatever this option says.
       y wherever an IOMMU unit the kernel drives is selected, on every
       preset: the unit exists to confine DMA, and a storage controller left

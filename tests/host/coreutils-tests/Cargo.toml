@@ -12,6 +12,7 @@ description = "Host-side tests for the native basic utilities (userspace/lib/cor
 cp-no-truncate-canary = ["azos_coreutils/cp-no-truncate-canary"]
 rm-dir-without-r-canary = ["azos_coreutils/rm-dir-without-r-canary"]
 mkdir-p-parent-canary = ["azos_coreutils/mkdir-p-parent-canary"]
+mkdir-p-existing-canary = ["azos_coreutils/mkdir-p-existing-canary"]
 grep-invert-canary = ["azos_coreutils/grep-invert-canary"]
 sort-numeric-canary = ["azos_coreutils/sort-numeric-canary"]
 head-count-canary = ["azos_coreutils/head-count-canary"]

@@ -7,6 +7,9 @@ pub const LPI_INTID_BASE: u32 = 8192;
 /// `GICR_PROPBASER.IDbits`. 13 is the floor the LPI range needs.
 pub const LPI_ID_BITS: u8 = 13;
 
+/// LPIs the property table of `LPI_ID_BITS` covers: INTIDs `LPI_INTID_BASE` up to `2^(LPI_ID_BITS + 1)`.
+pub const LPI_COUNT: u32 = (1u32 << (LPI_ID_BITS as u32 + 1)) - LPI_INTID_BASE;
+
 /// `2^(id_bits+1)` bytes. 16 KiB when `id_bits` is 13.
 pub const fn lpi_prop_table_size(id_bits: u8) -> usize {
     1usize << (id_bits as u32 + 1)
@@ -43,6 +46,12 @@ pub const fn pendbaser_value(phys_base: u64, ptz: bool) -> u64 {
         | if ptz { PTZ_BIT } else { 0 }
 }
 
+/// Whether a redistributor whose registers read `propbaser` and `pendbaser` uses the tables at these addresses. The other fields may read
+/// back as the hardware chose, and `PTZ` reads as 0.
+pub const fn tables_are_ours(propbaser: u64, pendbaser: u64, prop_pa: u64, pend_pa: u64) -> bool {
+    (propbaser ^ propbaser_value(prop_pa, 0)) & 0x000f_ffff_ffff_f000 == 0
+        && (pendbaser ^ pendbaser_value(pend_pa, false)) & 0x000f_ffff_ffff_0000 == 0
+}
 
 /// Inclusive on both ends. `hi == 63` skips `1u64 << 64`, which panics in debug.
 pub const fn genmask(hi: u32, lo: u32) -> u64 {
@@ -65,6 +74,15 @@ pub const fn typer_pta(typer: u64) -> bool {
 /// Hardware collection slots. Zero means software has to build the Collections table.
 pub const fn typer_hcc(typer: u64) -> u8 {
     ((typer >> 24) & 0xff) as u8
+}
+
+/// Number of DeviceID bits advertised by the ITS.
+pub const fn typer_devbits(typer: u64) -> u8 {
+    ((typer >> 13) & 0x1f) as u8 + 1
+}
+
+pub const fn typer_itt_entry_size(typer: u64) -> usize {
+    (((typer >> 4) & 0xf) + 1) as usize
 }
 
 pub const GITS_CMD_MOVI: u8 = 0x01;
@@ -108,6 +126,12 @@ pub const fn cmd_mapti(dev: u32, event_id: u32, phys_id: u32, col: u16) -> ItsCo
     [dw0, dw1, dw2, 0]
 }
 
+
+/// Event `event_id` of `dev` to collection `col`, a pending interrupt with it. The `SYNC` after it names the redistributor it leaves.
+pub const fn cmd_movi(dev: u32, event_id: u32, col: u16) -> ItsCommand {
+    let [dw0, dw1, _, dw3] = cmd_dev_event(GITS_CMD_MOVI, dev, event_id);
+    [dw0, dw1, (col as u64) & genmask(15, 0), dw3]
+}
 
 pub const fn cmd_invall(col: u16) -> ItsCommand {
     let dw0 = GITS_CMD_INVALL as u64 & genmask(7, 0);
@@ -171,17 +195,49 @@ pub const fn baser_entry_size(reg: u64) -> u32 {
     (((reg >> 48) & 0x1f) as u32) + 1
 }
 
-/// Type, EntrySize and Indirect come from the reset value and have to be kept. `phys_base` is 4 KiB aligned.
+pub const BASER_PAGE_SIZE_4K: u64 = 0b00;
+
+/// Only Type and EntrySize come from `existing`. Indirect, Page_Size and OuterCache reset to UNKNOWN values.
 pub const fn baser_value(existing: u64, phys_base: u64, n_pages_minus1: u8, valid: bool) -> u64 {
-    let preserved = existing & (genmask(62, 62) | genmask(58, 48)); // bit 62 Indirect; 58:48 Type, EntrySize
+    let preserved = existing & (genmask(58, 56) | genmask(52, 48));
     preserved
         | (BASER_CACHE_RAWAWB << 59)
         | (BASER_SHAREABILITY_INNER << 10)
+        | (BASER_PAGE_SIZE_4K << 8)
         | (phys_base & genmask(47, 12))
         | (n_pages_minus1 as u64 & genmask(7, 0))
         | if valid { genmask(63, 63) } else { 0 }
 }
 
+/// Encode a table whose backing has the selected hardware page alignment.
+pub fn baser_layout(existing: u64, pa: u64, pages: usize, page: usize, indirect: bool) -> Option<u64> {
+    let (encoding, address) = match page {
+        4096 => (0, pa),
+        16384 => (1, pa),
+        65536 => (2, (pa & genmask(47, 16)) | ((pa >> 36) & genmask(15, 12))),
+        _ => return None,
+    };
+    if !(1..=256).contains(&pages) || pa % page as u64 != 0 { return None; }
+    let last = pa.checked_add((page * pages - 1) as u64)?;
+    if last >> (if page == 65536 { 52 } else { 48 }) != 0 { return None; }
+    Some(baser_value(existing, address, (pages - 1) as u8, true)
+        | (encoding << 8) | if indirect { 1 << 62 } else { 0 })
+}
+
+/// Refuse geometry or coherency different from the one used to allocate and publish the table.
+pub const fn baser_took(written: u64, read: u64) -> bool {
+    written == read
+}
+
+pub const fn cbaser_took(written: u64, read: u64) -> bool {
+    let checked = genmask(63, 63) | genmask(61, 59) | genmask(55, 53) | genmask(51, 10) | genmask(7, 0);
+    written & checked == read & checked
+}
+
+/// A flat table holds DeviceIDs `0..table_bytes / entry_size`.
+pub const fn device_id_in_table(dev: u32, entry_size: u32, table_bytes: usize) -> bool {
+    entry_size != 0 && (dev as u64 + 1) * entry_size as u64 <= table_bytes as u64
+}
 
 pub const fn cbaser_value(phys_base: u64, n_pages_minus1: u8, valid: bool) -> u64 {
     (BASER_CACHE_RAWAWB << 59)

@@ -111,6 +111,19 @@ impl Cpu for Aarch64 {
         azos_arch_api::ticks_to_us(self.now_ticks().wrapping_sub(t0), crate::timer::freq_hz())
     }
 
+    /// `WFE` on the word's exclusive monitor. Not while the timer's event stream runs: it would end every wait after a few microseconds.
+    #[inline]
+    fn idle_watches(&self, depth: u8) -> bool {
+        depth == 0 && !crate::sysregs::event_stream_on()
+    }
+
+    #[inline]
+    fn cpu_idle_on(&self, _depth: u8, word: &core::sync::atomic::AtomicU32, expected: u32) -> u64 {
+        let t0 = self.now_ticks();
+        crate::spin::wfe_while32(word, expected);
+        azos_arch_api::ticks_to_us(self.now_ticks().wrapping_sub(t0), crate::timer::freq_hz())
+    }
+
     #[inline]
     fn halt(&self) -> ! {
         loop {
@@ -186,6 +199,11 @@ impl Cpu for Aarch64 {
     #[inline]
     fn time_protect(&self, mask: u8) -> u8 {
         crate::ext::qos::flush(mask)
+    }
+
+    #[inline]
+    fn time_protect_into(&self, mask: u8, domain: u32) -> u8 {
+        crate::ext::qos::flush_into(mask, domain)
     }
 }
 
@@ -406,7 +424,8 @@ impl Mmu for Aarch64 {
 
     /// `TLBI ... IS` is broadcast to every PE in the inner-shareable domain
     /// and `DSB ISH` waits for all of them, so the shootdown needs no IPI and
-    /// no per-address-space hart mask. One `DSB ISH` covers a whole range.
+    /// no per-address-space hart mask, and returns 0 (no PE interrupted). One
+    /// `DSB ISH` covers a whole range.
     ///
     /// ASID-scoped (Kconfig `TLB_ASID_SCOPED`): `TLBI ASIDE1IS` / `VAE1IS`
     /// on the space's recorded ASID, leaving every other space's retained
@@ -498,7 +517,7 @@ impl Mmu for Aarch64 {
     /// Every PE whose published `TTBR0_EL1` base is `root_phys`
     /// (`tlb::AZOS_HART_TTBR0`, written before each install).
     #[inline]
-    fn root_holders(&self, root_phys: usize) -> usize {
+    fn root_holders(&self, root_phys: usize) -> azos_arch_api::CpuMask {
         crate::tlb::holders(root_phys)
     }
 
@@ -520,6 +539,27 @@ impl Mmu for Aarch64 {
     fn accessed_in_hardware(&self) -> bool {
         crate::mmu::tcr_ha(crate::mmu::setup::TCR_BOOT_VALUE.load(core::sync::atomic::Ordering::Acquire))
     }
+
+    /// `TCR_EL1.HD` in `TCR_BOOT_VALUE` (Kconfig `A64_HW_DIRTY`): a secondary that cannot hold it stays offline.
+    #[inline]
+    fn dirty_in_hardware(&self) -> bool {
+        crate::mmu::tcr_hd(crate::mmu::setup::TCR_BOOT_VALUE.load(core::sync::atomic::Ordering::Acquire))
+    }
+
+    /// Kconfig `A64_DIRTY_FAULT`, and only where `TCR_EL1.HD` is off: a DBM leaf with AP\[2\] set faults on a store, and the handler clears AP\[2\].
+    #[inline]
+    fn dirty_by_fault(&self) -> bool {
+        azos_limits::A64_DIRTY_FAULT && !self.dirty_in_hardware()
+    }
+
+    #[inline]
+    fn pte_hw_dirty(&self, word: u64) -> Option<bool> { crate::mmu::hw_dirty(word) }
+
+    #[inline]
+    fn pte_clear_dirty(&self, word: u64) -> u64 { crate::mmu::clear_hw_dirty(word) }
+
+    #[inline]
+    fn pte_set_dirty(&self, word: u64) -> u64 { crate::mmu::set_hw_dirty(word) }
 }
 
 // Boot
@@ -583,6 +623,8 @@ impl Vector for Aarch64 {
     }
 }
 
-// No port space: devices are memory-mapped (`DOMAIN_MMIO_MAP`). The default
+// No port space: devices are memory-mapped (`DEVICE_MMIO_MAP`). The default
 // impl loads nothing; opening a port answers NoDevice before any handle.
 impl azos_arch_api::IoPorts for Aarch64 {}
+
+azos_arch_api::impl_intr_remap_unsupported!(Aarch64);

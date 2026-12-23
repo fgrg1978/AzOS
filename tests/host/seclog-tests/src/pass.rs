@@ -40,6 +40,25 @@ impl Rig {
         self.w.publish(&h, |x| x.bytes(0, p))
     }
 
+    fn try_publish(&self, ts: u64, k: u16, p: &[u8]) -> Option<u64> {
+        let h = Head { ts, clock: 0, kind: k, len: p.len() as u16, cpu: 0, flags: 0 };
+        self.w.try_publish(&h, |x| x.bytes(0, p)).ok()
+    }
+
+    /// What a sink that keeps up has from `cursor` on. It gives up on a record not finished.
+    fn collect(&self, cursor: &mut u64, log: &mut Vec<(Envelope, [u8; PAYLOAD])>) {
+        let ring = self.region.ring(0).unwrap();
+        let (mut env, mut p) = (Envelope::default(), [0u8; PAYLOAD]);
+        loop {
+            match ring.read(cursor, &mut env, &mut p) {
+                Read::Record => log.push((env, p)),
+                Read::Pending => ring.skip(cursor),
+                Read::Lost(_) | Read::Stale => {}
+                Read::Empty => return,
+            }
+        }
+    }
+
     fn event(&self, ts: u64, class: Class, subject: u32) -> u64 {
         let e = Event::of(0, subject, 1, 0, class, [0; 3]);
         self.publish(ts, kind::EVENT, &e.encode())
@@ -84,8 +103,8 @@ impl Host for FakeHost<'_> {
     fn tally(&self) -> ([u32; CLASSES], [u32; CLASSES], [(u32, u32); Held::SUBJECTS]) {
         (self.copied, self.held, [(0, 0); Held::SUBJECTS])
     }
-    fn publish(&mut self, k: u16, p: &[u8]) -> u64 {
-        self.rig.publish(self.now, k, p)
+    fn publish(&mut self, k: u16, p: &[u8]) -> Option<u64> {
+        self.rig.try_publish(self.now, k, p)
     }
     fn sealed(&mut self, s: &Seal, hardware: bool) {
         self.seals.push((*s, hardware));
@@ -410,6 +429,46 @@ fn pass_a_declaration_has_its_own_seal_budget() {
     pass(&mut p, &rig, &mut host, Some(&mut tpm), None);
     assert_eq!(host.seals.len(), before + 1, "the loss is sealed all the same");
     assert!(!kinds(&rig.records(), kind::LOSS).is_empty());
+}
+
+/// A slow producer holds the slot the seal's record needs. The seal is in the log all the same, on
+/// the next index; the one it could not use is declared, a later seal covers that, and the log
+/// verifies. With one try only, the log lacks a seal the TPM took, which reads as edited.
+#[test]
+fn dropped_seal_is_published_again() {
+    let rig = Rig::new();
+    let mut host = FakeHost::new(&rig);
+    let mut tpm = FakeTpm { anchor: [0; 32], counter: 0, refuse: false, foreign: false, lose: false, unreadable: false };
+    let mut p = new_boot(&rig, &mut host, &tpm);
+    host.event(Class::Login, 1);
+    pass(&mut p, &rig, &mut host, Some(&mut tpm), None);
+    let (mut at, mut log) = (0, Vec::new());
+    rig.collect(&mut at, &mut log);
+    let ring = rig.region.ring(0).unwrap();
+    rig.w.publish(&Head::default(), |_| {
+        let held = ring.head() - 1;
+        // The sealer gives up on the unfinished record and declares it.
+        for _ in 0..4 {
+            pass(&mut p, &rig, &mut host, Some(&mut tpm), None);
+        }
+        while ring.head() < held + ENTRIES as u64 {
+            host.event(Class::Login, 2);
+        }
+        rig.collect(&mut at, &mut log);
+        host.now += 61 * HZ;
+        let seal = pass(&mut p, &rig, &mut host, Some(&mut tpm), None);
+        assert_eq!(seal, Some(held + ENTRIES as u64 + 1), "the index after the held slot");
+    });
+    assert!(!host.notes.contains(&Note::Unrecorded));
+    host.now += 61 * HZ;
+    assert!(pass(&mut p, &rig, &mut host, Some(&mut tpm), None).is_some(), "the declaration is sealed");
+    rig.collect(&mut at, &mut log);
+    let lost: Vec<_> = kinds(&log, kind::LOSS).iter().map(|r| Loss::decode(&r.1).unwrap()).map(|l| (l.first, l.count)).collect();
+    let held = lost[0].0;
+    assert_eq!(lost, [(held, 1), (held + ENTRIES as u64, 1)], "the unfinished record and the index the seal could not use");
+    assert_eq!(kinds(&log, kind::SEAL).len(), host.seals.len());
+    let f = verify(&log);
+    assert!(f.iter().all(|x| !x.is_evidence()), "{f:?}");
 }
 
 #[test]

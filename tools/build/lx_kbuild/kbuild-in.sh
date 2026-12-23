@@ -136,7 +136,7 @@ quiet_leaf() {
     grep -v -E 'modpost: suppressed|vmlinux.o is missing|Module.symvers is missing|Modules may not have|You may get many|KBUILD_MODPOST_WARN=1 to turn|proceed at your own risk' "$o/step.log" || true
 }
 for m in "$@"; do quiet_leaf KBUILD_EXTRA_SYMBOLS="/work/glue-$arch/Module.symvers" "${m#*=}"; done
-# arm64: Linux 7.2 always compiles its atomics, load-acquire and per-CPU base
+# arm64: Linux always compiles its atomics, load-acquire and per-CPU base
 # reads with run-time alternatives (LSE atomics, LDAPR, and TPIDR_EL1 vs
 # TPIDR_EL2 under VHE), so any module that takes a spinlock or touches a
 # per-CPU variable carries a `.altinstructions` table, which the loader

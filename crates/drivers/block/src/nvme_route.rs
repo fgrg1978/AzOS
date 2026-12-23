@@ -3,6 +3,7 @@
 //! Which MSI-X vector belongs to which NVMe queue, and whether a completion belongs to the queue it was read from.
 
 use azos_drv_virtio::virtio::blk_proto::queue_of;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 /// I/O queue pairs at most (Kconfig `NVME_QUEUES`).
 pub const MAXQ: usize = azos_limits::NVME_QUEUES as usize;
@@ -18,6 +19,8 @@ pub trait CpuVectors {
     fn prepare(&mut self, n: u16) -> bool;
     fn target(&self, vec: u16) -> (u64, u32);
     fn isr_token(&self, vec: u16) -> u32;
+    /// The source is quiet: give the vectors back. Nothing for a route that was never prepared.
+    fn release_quiesced(&mut self) {}
 }
 
 /// Vector 0 is the admin queue. Vector `q` (1-based) is I/O queue `q` on CPU `q - 1`.
@@ -26,8 +29,10 @@ pub trait QueueRoute {
     fn prepare(&mut self, queues: u16) -> u16;
     fn target(&self, vec: u16) -> (u64, u32);
     fn isr_token(&self, vec: u16) -> u32;
-    /// Queue `q`'s interrupt lands on CPU `q - 1` only while that CPU runs. Otherwise every vector is the boot CPU.
+    /// Queue `q`'s vector is prepared on CPU `q - 1`. Otherwise every vector is on the boot CPU.
     fn per_cpu(&self) -> bool;
+    /// The controller's MSI-X is off: give every vector back. Nothing for a route that was never prepared.
+    fn release_quiesced(&mut self) {}
 }
 
 pub struct PerCpuRoute<R: CpuVectors, F: FnMut(usize) -> R> {
@@ -78,6 +83,10 @@ impl<R: CpuVectors, F: FnMut(usize) -> R> QueueRoute for PerCpuRoute<R, F> {
     fn per_cpu(&self) -> bool {
         true
     }
+
+    fn release_quiesced(&mut self) {
+        self.routes.iter_mut().flatten().for_each(CpuVectors::release_quiesced);
+    }
 }
 
 /// Min of `maxq`, slots and CPUs, and at least one.
@@ -100,9 +109,9 @@ pub fn queues_granted(queues: usize, nsq: u16, ncq: u16) -> usize {
     queues.min(nsq as usize).min(ncq as usize)
 }
 
-/// Bit `qi` when that queue's completions are taken: every queue if polled or not per-CPU, else the CPUs that are online.
-pub fn served_queues(queues: usize, irq: bool, per_cpu: bool, online: impl Fn(usize) -> bool) -> u32 {
-    (0..queues).fold(0, |m, qi| if !irq || !per_cpu || online(qi) { m | 1 << qi } else { m })
+/// Bit `qi` when that queue's completions are taken: every queue if polled, else those whose vector lands on a CPU that runs (`taken`).
+pub fn served_queues(queues: usize, irq: bool, taken: impl Fn(usize) -> bool) -> u32 {
+    (0..queues).fold(0, |m, qi| if !irq || taken(qi) { m | 1 << qi } else { m })
 }
 
 /// Rank of slot `t` for a CPU that prefers queue `pref`: 0 its queue, 1 another served queue, 2 a queue only polling completes.
@@ -178,4 +187,67 @@ pub struct SlotNow {
 /// a claimed command waits for its `Timeout`.
 pub const fn unanswered_ends(dead: bool, claimed: bool) -> bool {
     dead && !claimed
+}
+
+/// The tokens a controller answers for: its admin vector and one per I/O queue. `u32::MAX` is none, and no token matches it.
+pub struct QueueTokens {
+    admin: AtomicU32,
+    io: [AtomicU32; MAXQ],
+}
+
+impl QueueTokens {
+    pub const fn new() -> Self {
+        QueueTokens { admin: AtomicU32::new(u32::MAX), io: [const { AtomicU32::new(u32::MAX) }; MAXQ] }
+    }
+
+    pub fn arm_admin(&self, token: u32) {
+        self.admin.store(token, Ordering::Relaxed);
+    }
+
+    pub fn arm_io(&self, queue: usize, token: u32) {
+        self.io[queue].store(token, Ordering::Relaxed);
+    }
+
+    /// Every token armed, the admin queue's first.
+    pub fn armed(&self, mut each: impl FnMut(u32)) {
+        for t in core::iter::once(&self.admin).chain(&self.io) {
+            let t = t.load(Ordering::Acquire);
+            if t != u32::MAX {
+                each(t);
+            }
+        }
+    }
+
+    /// I/O queue `queue`'s token, `u32::MAX` for none.
+    pub fn io_token(&self, queue: usize) -> u32 {
+        self.io.get(queue).map_or(u32::MAX, |t| t.load(Ordering::Acquire))
+    }
+
+    /// The controller stops answering: its vectors go back to the pool, and the next holder is not matched by this one.
+    pub fn disarm(&self) {
+        self.admin.store(u32::MAX, Ordering::Release);
+        for t in &self.io {
+            t.store(u32::MAX, Ordering::Release);
+        }
+    }
+
+    /// `None` when `token` is not this controller's; `Some(true)` for an I/O queue's, `Some(false)` for the admin queue's.
+    pub fn matches(&self, token: u32) -> Option<bool> {
+        if token == u32::MAX {
+            return None;
+        }
+        if self.io.iter().any(|t| t.load(Ordering::Acquire) == token) {
+            Some(true)
+        } else if self.admin.load(Ordering::Acquire) == token {
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
+
+impl Default for QueueTokens {
+    fn default() -> Self {
+        Self::new()
+    }
 }

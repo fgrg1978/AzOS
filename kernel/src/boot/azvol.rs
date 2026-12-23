@@ -16,6 +16,7 @@
 //! [`install_azvol`] installs that hook for every mounted volume, including FAT32.
 //! The row and the `block` endpoint badge number partitions from 1. [`open`] subtracts one for the block table.
 
+use azos_decision::numbers::{DeviceBus, VolumeWhy};
 use azos_drv_api::block::{BlockData, BlockDev, BlockError, BlockOp, BlockReq, Geometry, Part, FLAG_PREFLUSH, SECTOR};
 use azos_drv_block::blkdev::Boot;
 use azos_drv_block::partition;
@@ -84,10 +85,9 @@ static ENV: KernelEnv = KernelEnv;
 
 /// The wall-ish clock the volumes stamp their files with.
 pub(super) fn clock_ns() -> u64 {
-    use azos_abi::time::{clock_now_with, posix_clock, ClockId};
-    let Some(real) = ClockId::from_posix(posix_clock::REALTIME) else { return 0 };
+    use azos_abi::time::{clock_now_with, ClockId};
     clock_now_with(
-        real,
+        ClockId::REAL,
         || azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::TIMER_FREQ),
         azos_mm::vdso::clock_offsets,
     )
@@ -172,8 +172,8 @@ pub(crate) fn install_azvol() {
         let at = core::str::from_utf8(row.mount).unwrap_or("?");
         // Record missing keys, key mismatches, and damage found by the mount-time check.
         let receipt = match outcome {
-            Outcome::Refused(Why::NoKey) => Some(admission_receipt(row.partition, REFUSED_NO_KEY)),
-            Outcome::Refused(Why::Engine(Error::WrongKey)) => Some(admission_receipt(row.partition, REFUSED_WRONG_KEY)),
+            Outcome::Refused(Why::NoKey) => Some(admission_receipt(row.partition, VolumeWhy::NoKey)),
+            Outcome::Refused(Why::Engine(Error::WrongKey)) => Some(admission_receipt(row.partition, VolumeWhy::WrongKey)),
             Outcome::Refused(Why::CheckFailed(_)) => Some(record_check_failed(row.partition, true)),
             Outcome::MountedReadOnly(..) => Some(record_check_failed(row.partition, false)),
             _ => None,
@@ -232,19 +232,6 @@ fn volume_check(n: u32, scrub: bool) -> Result<azos_devif::VolumeReport, u32> {
     })
 }
 
-/// `DeviceAdmission` `bus` of a volume row (0 PCI, 1 device tree, 2 virtio-mmio, 3 platform).
-const BUS_VOLUME_ROW: u64 = 4;
-/// `DeviceAdmission` `why` 3: a sealed row, and the system holds no key for it.
-const REFUSED_NO_KEY: u64 = 3;
-/// `DeviceAdmission` `why` 4: a sealed row whose volume the system's key does not open.
-const REFUSED_WRONG_KEY: u64 = 4;
-/// `DeviceAdmission` `why` 5: the check after an unclean mount found damage;
-/// the volume is served read-only (Kconfig `FS_CHECK_FAILED_READ_ONLY`).
-const CHECK_FAILED_READ_ONLY: u64 = 5;
-/// `DeviceAdmission` `why` 6: the same, and the volume was not mounted
-/// (Kconfig `FS_CHECK_FAILED_REFUSE`).
-const CHECK_FAILED_REFUSED: u64 = 6;
-
 /// What the FAT32 boot volume's mount-time check found: the counts when it ran.
 /// A volume it made read-only or refused is a warning with its record.
 pub(crate) fn fat32_check_report(r: &azos_fs::MountReport) {
@@ -270,16 +257,16 @@ pub(crate) fn fat32_check_report(r: &azos_fs::MountReport) {
 /// `refused`. `partition` is the row's (1-based), 0 for the FAT32 boot volume.
 /// Returns the receipt (0: decision records are off in this build).
 fn record_check_failed(partition: u8, refused: bool) -> u64 {
-    admission_receipt(partition, if refused { CHECK_FAILED_REFUSED } else { CHECK_FAILED_READ_ONLY })
+    admission_receipt(partition, if refused { VolumeWhy::DamagedNotMounted } else { VolumeWhy::DamagedReadOnly })
 }
 
 /// Record the admission reason with the partition as both the subject and the device ID.
-fn admission_receipt(partition: u8, why: u64) -> u64 {
+fn admission_receipt(partition: u8, why: VolumeWhy) -> u64 {
     azos_decision::record_receipt(
         azos_decision::Rule::DeviceAdmission,
         azos_decision::Verdict::Refuse,
         u32::from(partition),
-        [BUS_VOLUME_ROW, u64::from(partition), why],
+        [DeviceBus::Volume.code(), u64::from(partition), why.code()],
     )
 }
 

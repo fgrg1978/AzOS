@@ -111,7 +111,7 @@ pub(super) fn cookie_synack(mac: &[u8; 6], local: &IpAddr, remote: &IpAddr, lpor
 /// cookie this listener made for the 4-tuple and SEG.SEQ - 1. Its slot index,
 /// or `None` (not a cookie, too old, no cookie sent lately, no free slot).
 pub(super) fn cookie_accept(local: &IpAddr, remote: &IpAddr, lport: u16, rport: u16, seq: u32,
-                 ack_num: u32, peer_win: u16, ts: Option<(u32, u32)>, now: u64) -> Option<usize> {
+                 ack_num: u32, peer_win: u16, ts: Option<(u32, u32)>, now: u64, from_wire: bool) -> Option<usize> {
     use core::sync::atomic::Ordering::Relaxed;
     let sent = COOKIE_SENT_AT.load(Relaxed);
     if sent == 0 || now.wrapping_sub(sent.wrapping_sub(1)) >= 2 * COOKIE_PERIOD_TICKS {
@@ -121,7 +121,8 @@ pub(super) fn cookie_accept(local: &IpAddr, remote: &IpAddr, lport: u16, rport: 
     let mss = cookie_check(local, remote, lport, rport, seq.wrapping_sub(1), iss, now)?;
     let ts_off = generate_isn(local, remote, lport, rport).1;
     let mut t = TCP.lock();
-    if t.accept_queue_full(lport) {
+    let listener = t.listener_id(lport, local.is_v6(), from_wire)?;
+    if t.accept_queue_full(listener) {
         drop(t);
         inbound_dropped(true, local, remote, lport, rport);
         return None;
@@ -132,6 +133,7 @@ pub(super) fn cookie_accept(local: &IpAddr, remote: &IpAddr, lport: u16, rport: 
         return None;
     };
     let c = &mut t.conns[idx];
+    c.listener    = listener;
     c.local_ip    = *local;
     c.local_port  = lport;
     c.remote_ip   = *remote;
@@ -161,5 +163,10 @@ pub(super) fn cookie_accept(local: &IpAddr, remote: &IpAddr, lport: u16, rport: 
     c.remote_window = (peer_win as u32) << c.snd_wscale;
     c.ts_last_ack   = c.ack;
     c.open_window();
+    if !t.index(idx) {
+        drop(t);
+        inbound_dropped(false, local, remote, lport, rport);
+        return None;
+    }
     Some(idx)
 }

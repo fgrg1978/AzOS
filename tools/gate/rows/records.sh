@@ -38,13 +38,13 @@ views_row() { # <label> <isa: rv|arm> <features> <held|canary|stale>
         make_disk $AZOS_OUT/build/disk-abitest.img
         cp "$KERNEL" "$kcopy"; cp $AZOS_OUT/build/disk-abitest.img "$dcopy"
         par_ready
-        "$QEMU" -machine virt -nographic -bios default -kernel "$kcopy" -smp 4 \
+        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kcopy" -smp 4 \
             -global virtio-mmio.force-legacy=false -device virtio-rng-device \
             -drive file="$dcopy",if=none,format=raw,id=hd0 \
             -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
     else
         if ! a64_kbuild "$feats"; then bad; echo "      aarch64 kernel ($feats) did not build"; return; fi
-        if ! make $AZOS_OUT/build/disk-aarch64-abitest.img >/dev/null 2>&1; then
+        if ! logged make $AZOS_OUT/build/disk-aarch64-abitest.img; then
             bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-abitest.img"; return
         fi
         cp "$A64_IMG" "$kcopy"; cp $AZOS_OUT/build/disk-aarch64-abitest.img "$dcopy"
@@ -181,6 +181,9 @@ host_cfg_canary_row() {
 
 # gate-slot: usb_limits_row 280
 gate_rows_decisions_reserved_rule_canary() {
+# The refusal limiter (crates/core/decision short.rs): held with interrupts off, and never waited for without a bound.
+host_job host_canary_row "decisions: limiter irqs on canary" sched-policy-tests limiter-irqs-on-canary limiter_masks_interrupts
+host_job host_canary_row "decisions: limiter spins canary" sched-policy-tests limiter-spins-canary busy_limiter_counts_and_returns
 host_job host_canary_row "decisions: reserved rule canary" decisions-tests reserved-rule-known-canary reserved_numbers_name_no_rule
 } # gate rows
 
@@ -267,6 +270,9 @@ host_job host_canary_row "decisions: resolve per task canary" decisions-tests ca
 
 # gate-slot: domain_host_row 790
 gate_rows_inspect_decision_counts_admin_only_canary() {
+# A dropped record: the counts by rule go on past it, and it is counted by ring.
+host_job mutant_row "inspect: dropped decision waits canary" inspect-dropped-decision-waits
+host_job mutant_row "inspect: dropped records count canary" inspect-dropped-records-halved
 # Every Domain's decision counts are in the admin region only
 # (decision-metrics-public-canary: the public tree carries them).
 host_job host_canary_row "inspect: decision counts admin-only canary" inspect-tests decision-metrics-public-canary \
@@ -312,6 +318,10 @@ gate_rows_inspect_bytes_from_words_canary() {
 # `wake-public-tid-canary` (`inspect_metrics.rs`): the public region's wake row carries
 # the TID of the task woken, so a reader of the region without the admin right sees
 # another Domain's task: the inspect-tests row must fail.
+host_job mutant_row "inspect: exit counts swapped canary" exit-counts-swapped
+host_job mutant_row "records: shared number moved canary" record-number-moved
+host_job mutant_row "accel: bundle word unmarked canary" accel-bundle-unmarked
+host_job mutant_row "records: guard number moved canary" guard-number-moved
 host_job host_canary_row "inspect: bytes from words canary" inspect-tests bytes-words-len-canary \
     bytes_from_words_read_back
 host_job host_canary_row "wake: public TID canary (host)" inspect-tests wake-public-tid-canary \
@@ -351,7 +361,7 @@ if ! (cd "$REPO_ROOT" && KCONFIG_CONFIG="$ds_cfg" python3 -m olddefconfig >/dev/
     bad; echo "      $ds_cfg: olddefconfig lost SEC_LOG or SEC_LOG_IMAGE"
 else
     ds_run() { (cd "${REPO_ROOT}/tests/host/decisions-tests" && KCONFIG_CONFIG="$ds_cfg" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/decisions-seclog" "$CARGO" test --release --features "seclog$1" -- seclog_ 2>&1); }
-    if ds_out=$(ds_run "") && echo "$ds_out" | qgrep -qE "^test result: ok\. 16 passed"; then
+    if ds_out=$(ds_run "") && echo "$ds_out" | qgrep -qE "^test result: ok\. 17 passed"; then
         ds_c=$(ds_run ",canary-no-security-copy"); ds_g=$(ds_run ",canary-global-security-bucket")
         ds_one=""
         for ds_pair in canary-lineage-unwritten:seclog_a_tasks_event_names_its_parent_and_domain \
@@ -359,7 +369,7 @@ else
             canary-image-every-exec:seclog_an_image_is_recorded_once_a_boot; do
             ds_o=$(ds_run ",${ds_pair%%:*}")
             echo "$ds_o" | qgrep -qE "^test seclog::${ds_pair#*:} \.\.\. FAILED" \
-                && echo "$ds_o" | qgrep -qE "^test result: FAILED\. 15 passed; 1 failed" || ds_one="$ds_one ${ds_pair%%:*}"
+                && echo "$ds_o" | qgrep -qE "^test result: FAILED\. 16 passed; 1 failed" || ds_one="$ds_one ${ds_pair%%:*}"
         done
         ds_off="$CI_LOG_DIR/decisions-seclog-noimage.config"
         grep -v '^CONFIG_SEC_LOG_IMAGE=' "$ds_cfg" >"$ds_off"; echo '# CONFIG_SEC_LOG_IMAGE is not set' >>"$ds_off"
@@ -367,8 +377,8 @@ else
         ds_offrun() { (cd "${REPO_ROOT}/tests/host/decisions-tests" && KCONFIG_CONFIG="$ds_off" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/decisions-seclog-noimage" "$CARGO" test --release --features "seclog$1" -- imageoff_ 2>&1); }
         ds_offrun "" | qgrep -qE "^test result: ok\. 1 passed" || ds_one="$ds_one SEC_LOG_IMAGE=n"
         ds_offrun ",canary-image-ignores-option" | qgrep -qE "^test result: FAILED\. 0 passed; 1 failed" || ds_one="$ds_one canary-image-ignores-option"
-        if echo "$ds_c" | qgrep -qE "^test result: FAILED\. 3 passed; 13 failed" \
-            && echo "$ds_g" | qgrep -qE "^test result: FAILED\. 12 passed; 4 failed" && [ -z "$ds_one" ]; then
+        if echo "$ds_c" | qgrep -qE "^test result: FAILED\. 3 passed; 14 failed" \
+            && echo "$ds_g" | qgrep -qE "^test result: FAILED\. 13 passed; 4 failed" && [ -z "$ds_one" ]; then
             ok
         else
             bad; echo "      a canary did not turn its tests red (nothing copied: the ring's readers; shared bucket: exactly four; lineage and image: their one test):${ds_one}"; { echo "$ds_c"; echo "$ds_g"; } | grep "^test result" | sed 's/^/      /'
@@ -486,7 +496,7 @@ gate_rows_ktest_row() {
         while [ $(qemu_count) -ge 4 ]; do sleep 2; done
         stall_setup "$isa" "$tag"
         if [ "$isa" = rv ]; then
-            "$QEMU" -machine virt -nographic -bios default -kernel "$kimg" -smp "${KTEST_SMP:-4}" ${KTEST_QEMU_EXTRA:-} \
+            "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp "${KTEST_SMP:-4}" ${KTEST_QEMU_EXTRA:-} \
                 ${app[@]+"${app[@]}"} ${drv[@]+"${drv[@]}"} ${STALL_ARGS[@]+"${STALL_ARGS[@]}"} </dev/null >"$log" 2>&1 &
         else
             # Kconfig KTEST_SEMIHOSTING_EXIT: the runner's exit status rides
@@ -553,6 +563,7 @@ gate_rows_ktest_row() {
         fi
         # A test that wants CPUs may skip only on a machine without them.
         [ -n "$why" ] || { why="$(ktest_cpu_skip "$log" "${KTEST_SMP:-4}")" && why="skipped for want of CPUs on a -smp ${KTEST_SMP:-4} machine: $why" || why=""; }
+        [ -n "$why" ] || { why="$(ktest_host_skip "$log" "${KTEST_QEMU_EXTRA:-}")" && why="skipped for a stopped CPU the log does not show: $why" || why=""; }
         local qwhy=""
         if [ "$qrc" = timeout ]; then qwhy="QEMU did not power off"
         elif [ -z "$want" ] && [ "$qrc" != 0 ]; then qwhy="QEMU exit status $qrc after a clean run"
@@ -760,8 +771,8 @@ gate_rows_ktest_gpio_two_controllers_arm() {
     par "ktest tid stamp canary (arm)" ktest_row "ktest tid stamp canary (arm)" arm ",tid-stamp-canary" "tid_wake_leaves_a_reused_slot_alone tid_wake_after_read_leaves_a_reused_slot_alone" "" "^not ok [0-9]+ - tid_wake_leaves_a_reused_slot_alone # .*stamped the slot's new task
 ^not ok [0-9]+ - tid_wake_after_read_leaves_a_reused_slot_alone # .*stamped the slot's new task"
     par "ktest tid stamp reuse canary (arm)" ktest_row "ktest tid stamp reuse canary (arm)" arm ",tid-reuse-gen-canary" "tid_wake_after_read_leaves_a_reused_slot_alone" "" "^not ok [0-9]+ - tid_wake_after_read_leaves_a_reused_slot_alone # .*stamped the slot's new task"
-    par "ktest signal stale slot canary (rv)" ktest_row "ktest signal stale slot canary (rv)" rv "" "signal_post_leaves_a_reused_slot_alone" "canary=sig-stale-slot"
-    par "ktest signal stale slot canary (arm)" ktest_row "ktest signal stale slot canary (arm)" arm "" "signal_post_leaves_a_reused_slot_alone" "canary=sig-stale-slot"
+    par "ktest signal stale slot canary (rv)" ktest_row "ktest signal stale slot canary (rv)" rv ",personality-linux" "signal_post_leaves_a_reused_slot_alone" "canary=sig-stale-slot"
+    par "ktest signal stale slot canary (arm)" ktest_row "ktest signal stale slot canary (arm)" arm ",personality-linux" "signal_post_leaves_a_reused_slot_alone" "canary=sig-stale-slot"
     par "ktest donation stale slot canary (rv)" ktest_row "ktest donation stale slot canary (rv)" rv ",donation-stale-slot-canary" "donation_boost_leaves_a_reused_slot_alone"
     par "ktest donation stale slot canary (arm)" ktest_row "ktest donation stale slot canary (arm)" arm ",donation-stale-slot-canary" "donation_boost_leaves_a_reused_slot_alone"
     par "ktest unswitched block canary (rv)" ktest_row "ktest unswitched block canary (rv)" rv "" "unswitched_block_returns_running" "canary=unswitched-block-stays"
@@ -779,14 +790,20 @@ gate_rows_ktest_gpio_two_controllers_arm() {
 gate_rows_ktest_cap_generation_canary_rv() {
     par "ktest cap generation canary (rv)" ktest_row "ktest cap generation canary (rv)" rv "" "cap_slot_restarts_past_its_last_generation" "canary=cap-gen-retire"
     par "ktest cap full record canary (rv)" ktest_row "ktest cap full record canary (rv)" rv "" "cap_table_full_refuses_with_a_record" "canary=cap-full-silent"
+    par "ktest stack restart canary (rv)" ktest_row "ktest stack restart canary (rv)" rv "" "restarted_stack_starts_at_top" "canary=stack-restart-deep"
     par "ktest exec grant canary (rv)" ktest_row "ktest exec grant canary (rv)" rv "" "exec_without_a_launch_grant_is_refused_with_a_record" "canary=exec-grant-skip"
     par "ktest pre-freeze image at spawn (rv)" ktest_row "ktest pre-freeze image at spawn (rv)" rv "" "" "" '^ok [0-9]+ - a_pre_freeze_image_is_refused_at_spawn$'
     par "ktest cap generation canary (arm)" ktest_row "ktest cap generation canary (arm)" arm "" "cap_slot_restarts_past_its_last_generation" "canary=cap-gen-retire"
     par "ktest cap full record canary (arm)" ktest_row "ktest cap full record canary (arm)" arm "" "cap_table_full_refuses_with_a_record" "canary=cap-full-silent"
+    par "ktest stack restart canary (arm)" ktest_row "ktest stack restart canary (arm)" arm "" "restarted_stack_starts_at_top" "canary=stack-restart-deep"
     par "ktest exec grant canary (arm)" ktest_row "ktest exec grant canary (arm)" arm "" "exec_without_a_launch_grant_is_refused_with_a_record" "canary=exec-grant-skip"
     par "ktest pre-freeze image at spawn (arm)" ktest_row "ktest pre-freeze image at spawn (arm)" arm "" "" "" '^ok [0-9]+ - a_pre_freeze_image_is_refused_at_spawn$'
     par "ktest pi boost racing wake canary (rv)" ktest_row "ktest pi boost racing wake canary (rv)" rv "" "pi_boost_lands_on_a_racing_wake" "canary=pi-boost-stale-bucket"
+    par "ktest bound band drift canary (rv)" ktest_row "ktest bound band drift canary (rv)" rv "" "bound_band_follows_pin_and_priority" "canary=bound-band-drift"
+    par "ktest slot freed on a wake list canary (rv)" ktest_row "ktest slot freed on a wake list canary (rv)" rv "" "slot_free_sees_wake_list" "canary=slot-free-on-wake-list"
     par "ktest pi boost racing wake canary (arm)" ktest_row "ktest pi boost racing wake canary (arm)" arm "" "pi_boost_lands_on_a_racing_wake" "canary=pi-boost-stale-bucket"
+    par "ktest bound band drift canary (arm)" ktest_row "ktest bound band drift canary (arm)" arm "" "bound_band_follows_pin_and_priority" "canary=bound-band-drift"
+    par "ktest slot freed on a wake list canary (arm)" ktest_row "ktest slot freed on a wake list canary (arm)" arm "" "slot_free_sees_wake_list" "canary=slot-free-on-wake-list"
 } # gate rows
 
 # gate-slot: ktest_heap_guard_rv 10
@@ -900,10 +917,22 @@ gate_rows_ktest_sched_tpidr_canary_arm() {
     par "ktest slab canary (arm)" ktest_row "ktest slab canary (arm)" arm ",slab-freelist-canary" "kheap_slab_selftest"
     par "ktest zone canary (rv)" ktest_row "ktest zone canary (rv)" rv ",zone-share-canary" "mm_zone_no_cross_type_reuse"
     par "ktest zone canary (arm)" ktest_row "ktest zone canary (arm)" arm ",zone-share-canary" "mm_zone_no_cross_type_reuse"
-    par "ktest free reserved canary (rv)" ktest_row "ktest free reserved canary (rv)" rv ",pmm-claim-reserved-canary" "mm_free_refuses_reserved_and_counts_bad_frees"
-    par "ktest free reserved canary (arm)" ktest_row "ktest free reserved canary (arm)" arm ",pmm-claim-reserved-canary" "mm_free_refuses_reserved_and_counts_bad_frees"
-    par "ktest bad free count canary (rv)" ktest_row "ktest bad free count canary (rv)" rv ",pmm-bad-free-uncounted-canary" "mm_free_refuses_reserved_and_counts_bad_frees"
-    par "ktest bad free count canary (arm)" ktest_row "ktest bad free count canary (arm)" arm ",pmm-bad-free-uncounted-canary" "mm_free_refuses_reserved_and_counts_bad_frees"
+    par "ktest free reserved canary (rv)" ktest_row "ktest free reserved canary (rv)" rv ",pmm-claim-reserved-canary" "mm_reports_bad_free"
+    par "ktest free reserved canary (arm)" ktest_row "ktest free reserved canary (arm)" arm ",pmm-claim-reserved-canary" "mm_reports_bad_free"
+    par "ktest bad free count canary (rv)" ktest_row "ktest bad free count canary (rv)" rv ",pmm-bad-free-uncounted-canary" "mm_reports_bad_free"
+    par "ktest bad free record canary (rv)" ktest_row "ktest bad free record canary (rv)" rv ",inspect,bad-free-unrecorded-canary" "mm_reports_bad_free" \
+        "" 'not ok [0-9]+ - mm_reports_bad_free # the refused free left no matching decision record'
+    par "ktest bad free count canary (arm)" ktest_row "ktest bad free count canary (arm)" arm ",pmm-bad-free-uncounted-canary" "mm_reports_bad_free"
+    par "ktest crash taint canary (rv)" ktest_row "ktest crash taint canary (rv)" rv ",crash-report-omits-bad-frees-canary" "mm_reports_bad_free" \
+        "" 'not ok [0-9]+ - mm_reports_bad_free # a counted refused free is not a taint of the next crash entry'
+    par "ktest crash taint canary (arm)" ktest_row "ktest crash taint canary (arm)" arm ",crash-report-omits-bad-frees-canary" "mm_reports_bad_free" \
+        "" 'not ok [0-9]+ - mm_reports_bad_free # a counted refused free is not a taint of the next crash entry'
+    par "ktest page owner (rv)" ktest_row "ktest page owner (rv)" rv ",page-owner" ""
+    par "ktest page owner canary (rv)" ktest_row "ktest page owner canary (rv)" rv ",page-owner-unrecorded-canary" "mm_frame_owner_names_site"
+    par "ktest page owner live canary (rv)" ktest_row "ktest page owner live canary (rv)" rv ",page-owner-live-canary" "mm_frame_owner_names_site"
+    par "ktest page owner (arm)" ktest_row "ktest page owner (arm)" arm ",page-owner" ""
+    par "ktest page owner canary (arm)" ktest_row "ktest page owner canary (arm)" arm ",page-owner-unrecorded-canary" "mm_frame_owner_names_site"
+    par "ktest page owner live canary (arm)" ktest_row "ktest page owner live canary (arm)" arm ",page-owner-live-canary" "mm_frame_owner_names_site"
     # QoS timer tolerance: `sc::timer_slack_us` gives the stop, deadline and
     # real-time classes the fair class's window (`qos-rt-slack-canary`, a
     # cargo feature: the arm path takes no runtime canary).
@@ -962,6 +991,12 @@ gate_rows_ktest_runtime_canaries_rv() {
 gate_rows_ktest_sum_switch_canary_rv() {
     # `rv-sum-switch-canary`: the riscv64 context switch keeps the outgoing task's `sstatus.SUM`.
     par "ktest SUM switch canary (rv)" ktest_row "ktest SUM switch canary (rv)" rv ",rv-sum-switch-canary" "rv_context_switch_clears_sum"
+} # gate rows
+
+# gate-slot: ktest_runtime_canaries_rv 25
+gate_rows_ktest_rvv_rv() {
+    ktest_rvv_row() { KTEST_QEMU_EXTRA="-cpu rv64,v=true,vlen=256,elen=64" ktest_row "$@"; }
+    par "ktest rvv (rv)" ktest_rvv_row "ktest rvv (rv)" rv ",CONFIG_RV_V_PROBE=y" "" "" '^ok [0-9]+ - rvv_matmul_matches_scalar_at_every_k$'
 } # gate rows
 
 # gate-slot: ktest_lockdep_canaries_rv 10
@@ -1133,8 +1168,23 @@ gate_rows_ktest_wait_graph_canary_rv() {
 
 # gate-slot: ktest_sched_canary_rv 10
 gate_rows_ktest_sched_canary_rv() {
-    par "ktest sched canary (rv)" ktest_row "ktest sched canary (rv)" rv "" "$KTEST_SCHED_CANARIED" "$KTEST_SCHED_CANARIES"
-    par "ktest sched canary (arm)" ktest_row "ktest sched canary (arm)" arm "" "$KTEST_SCHED_CANARIED" "$KTEST_SCHED_CANARIES"
+    par "ktest sched canary (rv)" ktest_row "ktest sched canary (rv)" rv ",personality-linux" "$KTEST_SCHED_CANARIED" "$KTEST_SCHED_CANARIES"
+    par "ktest sched canary (arm)" ktest_row "ktest sched canary (arm)" arm ",personality-linux" "$KTEST_SCHED_CANARIED" "$KTEST_SCHED_CANARIES"
+} # gate rows
+
+# gate-slot: ktest_sched_canary_rv 20
+gate_rows_ktest_linux_personality_rv() {
+    par "ktest linux personality (rv)" ktest_row "ktest linux personality (rv)" rv ",personality-linux" ""
+    par "ktest linux personality (arm)" ktest_row "ktest linux personality (arm)" arm ",personality-linux" ""
+} # gate rows
+
+# gate-slot: ktest_sched_canary_rv 30
+gate_rows_ktest_hardened_posture_off_rv() {
+    # The canary of `ktest hardened bad free halts`: the plain cell has no PMM_BAD_FREE_HALT, so the armed test fails instead of halting.
+    par "ktest hardened bad free canary, posture off (rv)" ktest_row "ktest hardened bad free canary, posture off (rv)" rv "" \
+        "mm_refused_free_halts" "canary=pmm-expect-halt" '^not ok [0-9]+ - mm_refused_free_halts # a refused free did not halt'
+    par "ktest hardened bad free canary, posture off (arm)" ktest_row "ktest hardened bad free canary, posture off (arm)" arm "" \
+        "mm_refused_free_halts" "canary=pmm-expect-halt" '^not ok [0-9]+ - mm_refused_free_halts # a refused free did not halt'
 } # gate rows
 
 # gate-slot: netboot_riscv64_u_boot_tftpboot 20
@@ -1195,6 +1245,7 @@ gate_rows_x86_ktest_row() {
         # The verdict also rides on QEMU's exit status (isa-debug-exit, see
         # kernel/src/ktest.rs power_off): 1 after a clean run, 3 after a failed one.
         [ -n "$why" ] || { why="$(ktest_cpu_skip "$log" "${KTEST_SMP:-4}")" && why="skipped for want of CPUs on a -smp ${KTEST_SMP:-4} machine: $why" || why=""; }
+        [ -n "$why" ] || { why="$(ktest_host_skip "$log" "${KTEST_QEMU_EXTRA:-}")" && why="skipped for a stopped CPU the log does not show: $why" || why=""; }
         local qwhy=""
         if [ "$X86_QRC" = stopped ]; then qwhy="QEMU did not power off"
         elif [ -z "$want" ] && [ "$X86_QRC" != 1 ]; then qwhy="QEMU exit status $X86_QRC after a clean run, not 1"
@@ -1223,6 +1274,8 @@ gate_rows_x86_ktest_row() {
 # gate-slot: ktest_x86 10
 gate_rows_ktest_x86() {
     par "ktest (x86)" x86_ktest_row "ktest (x86)" "" "" "" "" "$x86_hv_ok_lines"
+    # As on riscv64 and aarch64: no irq-thread, so the console's COM1 line has no thread to serve it.
+    par "ktest irq-thread canary (x86)" x86_ktest_row "ktest irq-thread canary (x86)" "" "irq_thread_serves_kernel_lines" "canary=irq-thread-skip"
 } # gate rows
 
 # gate-slot: ktest_x86 30
@@ -1243,8 +1296,13 @@ gate_rows_ktest_ipc_direct_canary_x86() {
     par "ktest kheap guard hold canary (x86)" x86_ktest_row "ktest kheap guard hold canary (x86)" ",kheap-guard-hold-canary" "kheap_guard_quarantine_never_holds_more_than_its_slots"
     par "ktest kheap irq token canary (x86)" x86_ktest_row "ktest kheap irq token canary (x86)" ",kheap-token-canary" "kheap_irq_token_follows_the_interrupt_state"
     par "ktest free_pages in flight canary (x86)" x86_ktest_row "ktest free_pages in flight canary (x86)" ",pmm-inflight-canary" "pmm_free_pages_counts_frames_in_flight"
-    par "ktest free reserved canary (x86)" x86_ktest_row "ktest free reserved canary (x86)" ",pmm-claim-reserved-canary" "mm_free_refuses_reserved_and_counts_bad_frees"
-    par "ktest bad free count canary (x86)" x86_ktest_row "ktest bad free count canary (x86)" ",pmm-bad-free-uncounted-canary" "mm_free_refuses_reserved_and_counts_bad_frees"
+    par "ktest free reserved canary (x86)" x86_ktest_row "ktest free reserved canary (x86)" ",pmm-claim-reserved-canary" "mm_reports_bad_free"
+    par "ktest bad free count canary (x86)" x86_ktest_row "ktest bad free count canary (x86)" ",pmm-bad-free-uncounted-canary" "mm_reports_bad_free"
+    par "ktest crash taint canary (x86)" x86_ktest_row "ktest crash taint canary (x86)" ",crash-report-omits-bad-frees-canary" "mm_reports_bad_free" \
+        "" "" 'not ok [0-9]+ - mm_reports_bad_free # a counted refused free is not a taint of the next crash entry'
+    par "ktest page owner (x86)" x86_ktest_row "ktest page owner (x86)" ",page-owner" ""
+    par "ktest page owner canary (x86)" x86_ktest_row "ktest page owner canary (x86)" ",page-owner-unrecorded-canary" "mm_frame_owner_names_site"
+    par "ktest page owner live canary (x86)" x86_ktest_row "ktest page owner live canary (x86)" ",page-owner-live-canary" "mm_frame_owner_names_site"
     par "ktest buddy rotate canary (x86)" x86_ktest_row "ktest buddy rotate canary (x86)" ",buddy-rotate-hot-canary" "pmm_new_seed_walks_no_list_on_alloc"
     par "ktest kstack reuse canary (x86)" x86_ktest_row "ktest kstack reuse canary (x86)" ",kstack-reuse-no-shootdown-canary" "kstack_reused_slot_is_seen_fresh_on_every_cpu"
     # The VM-exit stubs are built without the BHB-clearing loop.
@@ -1291,7 +1349,7 @@ gate_rows_ktest_driver_disk_in_use_refuses_unbind_x86() {
     par "ktest tid stamp canary (x86)" x86_ktest_row "ktest tid stamp canary (x86)" ",tid-stamp-canary" "tid_wake_leaves_a_reused_slot_alone tid_wake_after_read_leaves_a_reused_slot_alone" "" "" "^not ok [0-9]+ - tid_wake_leaves_a_reused_slot_alone # .*stamped the slot's new task
 ^not ok [0-9]+ - tid_wake_after_read_leaves_a_reused_slot_alone # .*stamped the slot's new task"
     par "ktest tid stamp reuse canary (x86)" x86_ktest_row "ktest tid stamp reuse canary (x86)" ",tid-reuse-gen-canary" "tid_wake_after_read_leaves_a_reused_slot_alone" "" "" "^not ok [0-9]+ - tid_wake_after_read_leaves_a_reused_slot_alone # .*stamped the slot's new task"
-    par "ktest signal stale slot canary (x86)" x86_ktest_row "ktest signal stale slot canary (x86)" "" "signal_post_leaves_a_reused_slot_alone" "canary=sig-stale-slot"
+    par "ktest signal stale slot canary (x86)" x86_ktest_row "ktest signal stale slot canary (x86)" ",personality-linux" "signal_post_leaves_a_reused_slot_alone" "canary=sig-stale-slot"
     par "ktest donation stale slot canary (x86)" x86_ktest_row "ktest donation stale slot canary (x86)" ",donation-stale-slot-canary" "donation_boost_leaves_a_reused_slot_alone"
     par "ktest unswitched block canary (x86)" x86_ktest_row "ktest unswitched block canary (x86)" "" "unswitched_block_returns_running" "canary=unswitched-block-stays"
     par "ktest failed unmap frees canary (x86)" x86_ktest_row "ktest failed unmap frees canary (x86)" "" "dma_failed_unmap_keeps_the_frame" "canary=dma-unmap-frees"
@@ -1303,9 +1361,12 @@ gate_rows_ktest_driver_disk_in_use_refuses_unbind_x86() {
 gate_rows_ktest_cap_generation_canary_x86() {
     par "ktest cap generation canary (x86)" x86_ktest_row "ktest cap generation canary (x86)" "" "cap_slot_restarts_past_its_last_generation" "canary=cap-gen-retire"
     par "ktest cap full record canary (x86)" x86_ktest_row "ktest cap full record canary (x86)" "" "cap_table_full_refuses_with_a_record" "canary=cap-full-silent"
+    par "ktest stack restart canary (x86)" x86_ktest_row "ktest stack restart canary (x86)" "" "restarted_stack_starts_at_top" "canary=stack-restart-deep"
     par "ktest exec grant canary (x86)" x86_ktest_row "ktest exec grant canary (x86)" "" "exec_without_a_launch_grant_is_refused_with_a_record" "canary=exec-grant-skip"
     par "ktest pre-freeze image at spawn (x86)" x86_ktest_row "ktest pre-freeze image at spawn (x86)" "" "" "" "" '^ok [0-9]+ - a_pre_freeze_image_is_refused_at_spawn$'
     par "ktest pi boost racing wake canary (x86)" x86_ktest_row "ktest pi boost racing wake canary (x86)" "" "pi_boost_lands_on_a_racing_wake" "canary=pi-boost-stale-bucket"
+    par "ktest bound band drift canary (x86)" x86_ktest_row "ktest bound band drift canary (x86)" "" "bound_band_follows_pin_and_priority" "canary=bound-band-drift"
+    par "ktest slot freed on a wake list canary (x86)" x86_ktest_row "ktest slot freed on a wake list canary (x86)" "" "slot_free_sees_wake_list" "canary=slot-free-on-wake-list"
 } # gate rows
 
 # gate-slot: asym_y_without_energy_x86 160
@@ -1428,8 +1489,16 @@ gate_rows_ktest_futex_canary_x86() {
     par "ktest wait-graph canary (x86)" x86_ktest_row "ktest wait-graph canary (x86)" "" \
         "$KTEST_WG_CANARIED" "$KTEST_WG_CANARIES"
     # N6a + N7: see `ktest sched canary (rv)`.
-    par "ktest sched canary (x86)" x86_ktest_row "ktest sched canary (x86)" "" \
+    par "ktest sched canary (x86)" x86_ktest_row "ktest sched canary (x86)" ",personality-linux" \
         "$KTEST_SCHED_CANARIED" "$KTEST_SCHED_CANARIES"
+    par "ktest linux personality (x86)" x86_ktest_row "ktest linux personality (x86)" ",personality-linux" ""
+} # gate rows
+
+# gate-slot: ktest_hold_bound_icount_x86 100
+gate_rows_ktest_hardened_posture_off_x86() {
+    # See `ktest hardened bad free canary, posture off (rv)`.
+    par "ktest hardened bad free canary, posture off (x86)" x86_ktest_row "ktest hardened bad free canary, posture off (x86)" "" \
+        "mm_refused_free_halts" "canary=pmm-expect-halt" "" '^not ok [0-9]+ - mm_refused_free_halts # a refused free did not halt'
 } # gate rows
 
 # gate-slot: receipts_cost_row 10

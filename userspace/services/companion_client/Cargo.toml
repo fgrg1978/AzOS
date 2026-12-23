@@ -28,6 +28,7 @@ ml-grant-canary = []
 ml-unaskable-canary = []
 range-stale-canary = []
 l1-start-canary = []
+stop-unconfirmed-canary = []
 l1-raise-canary = []
 rx-silence-canary = []
 

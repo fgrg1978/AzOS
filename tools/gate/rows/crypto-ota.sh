@@ -130,6 +130,12 @@ gate_rows_crypto_jitter_credit_canary() {
 host_job mutant_row "crypto: jitter credit canary" jitter-no-credit
 } # gate rows
 
+# gate-slot: host_cfg_row 690
+gate_rows_unseeded_keygen_canary() {
+host_job host_canary_row "crypto: unseeded keygen canary" crypto-tests unseeded-keygen-allowed-canary unseeded_keygen_stays_refused
+host_job host_canary_row "keys: unseeded keygen canary" syscall-tests unseeded-keygen-allowed-canary a_backend_without_a_root_is_not_ready
+} # gate rows
+
 # gate-slot: host_cfg_row 870
 gate_rows_seclog_dropped_record_canary() {
 host_job host_canary_row "seclog: dropped record canary" seclog-tests canary-no-gap-check a_dropped_record_is_an_undeclared_gap
@@ -137,6 +143,10 @@ host_job host_canary_row "seclog: rewritten record canary" seclog-tests canary-n
 host_job host_canary_row "seclog: tpm latch canary" seclog-tests canary-hw-latch pass_a_transient_tpm_refusal_is_retried_and_a_persistent_one_goes_advisory
 host_job host_canary_row "seclog: sink claim canary" seclog-tests canary-sink-claim-unmarked pass_a_sink_loss_says_whether_the_sink_was_running
 host_job host_canary_row "seclog: tpm readback canary" seclog-tests canary-extend-readback pass_an_extend_the_tpm_took_with_its_answer_lost_is_not_taken_again
+host_job mutant_row "seclog: dropped seal published once canary" seclog-publish-once
+host_job mutant_row "tpm: kernel measured by its text canary" tpm-image-text
+host_job mutant_row "tpm: measurement method misnamed canary" tpm-image-how
+host_job mutant_row "tpm: build id measured as the image canary" tpm-image-build
 host_job host_canary_row "seclog: reordered pair canary" seclog-tests canary-no-order-check a_reordered_pair_is_reported
 host_job host_canary_row "seclog: forged head canary" seclog-tests canary-no-anchor-check a_forged_head_breaks_the_link_to_the_next_boot
 host_job host_canary_row "seclog: live anchor canary" seclog-tests canary-no-external-check tool_a_forgery_consistent_with_itself_is_refuted_by_the_live_tpm
@@ -155,6 +165,8 @@ host_job host_canary_row "seclog: backend 3 canary" seclog-tests canary-backend-
 
 # gate-slot: pid_max_dt_row 510
 gate_rows_crypto_key_erasure_canary() {
+host_job host_canary_row "crypto: DMA stage canary" crypto-tests measure-dma-skipped-canary dma_posture_changes_cdi --test=measure_log
+host_job host_canary_row "crypto: DMA counts canary" crypto-tests measure-counts-in-seal-canary counts_preserve_sealing --test=measure_log
 # The fast-key-erasure generator behind every random draw: a draw must erase the key it came from and wipe its subkey.
 host_job host_canary_row "crypto: key erasure canary" crypto-tests canary-key-kept draw_erases_its_source_key
 host_job host_canary_row "crypto: subkey wipe canary" crypto-tests canary-subkey-kept a_dropped_subkey_is_wiped
@@ -169,6 +181,7 @@ host_job opt_s_canary_row "crypto: block state wipe canary" crypto-tests canary-
 host_job opt_s_group_row "crypto: generator stack at opt s" crypto-tests _stack
 host_job opt_2_group_row "crypto: generator stack at opt 2" crypto-tests _stack
 host_job host_canary_row "crypto: generator scrub canary" crypto-tests canary-no-stack-scrub stack_scrub_clears_call_residue --test=crng_stack
+host_job host_canary_row "crypto: hybrid noise name canary" crypto-tests canary-noise-hybrid hybrid_protocol_name_is_refused --test=noise_handshakes
 host_job host_canary_row "crypto: rsig kind canary" crypto-tests rsig-canary-kind-ignored a_signature_is_good_for_its_own_payload_kind_only
 # The update key set (Kconfig KEY_ROTATION; crypto-tests keyset_tests, ota-tests
 # trust_tests): a revoked key and a key below the epoch floor verify nothing, a record
@@ -228,6 +241,15 @@ host_job host_canary_row "logind: credential kept canary" logind-tests logind-ke
     the_credential_is_overwritten_whatever_the_verdict
 host_job host_canary_row "logind: grant kept canary" logind-tests logind-keep-grant-canary \
     a_shell_that_does_not_start_leaves_no_grant_armed
+# The first user of a device that has none.
+host_job mutant_row "login: no user opens the console canary" first-user-opens-the-console
+host_job mutant_row "login: first user with any code canary" first-user-any-code
+host_job mutant_row "login: device code tried without end canary" first-user-code-unlimited
+host_job mutant_row "login: first user not on the medium canary" first-user-unwritten
+host_job mutant_row "login: no user is an open console canary" logind-first-user-is-open
+host_job mutant_row "login: lost first user is nobody yet canary" first-user-lost-is-nobody
+host_job mutant_row "login: no login service opens the console canary" console-open-without-login-service
+host_job mutant_row "login: terminal drops the device code canary" termd-first-user-no-code
 } # gate rows
 
 # gate-slot: aead_link_enforced 10
@@ -334,7 +356,7 @@ gate_rows_login_row() {
             && python3 tools/sign/companion_pin_provision.py "$img" "$work/seed" \
             || { bad; echo "      could not write a board seed into the volume"; return; }
         seed="$(od -An -tx1 "$work/seed" | tr -d ' \n')"
-        pub="$(login_enroll --seed "$seed" --user alice --owner 1 --passphrase "$pass")" \
+        pub="$(login_enroll --seed "$seed" --user alice --id 1 --passphrase "$pass")" \
             || { bad; echo "      login_enroll failed"; return; }
         par_shared "make topo-volume" || return 1
         if ! make topo-volume TOPO_IMAGE="$img" TOPO_ISA="$tisa" TOPO_KCONFIG_RISCV64="$cfg" TOPO_KCONFIG_AARCH64="$cfg" \
@@ -342,7 +364,7 @@ gate_rows_login_row() {
             bad; echo "      make topo-volume failed; log kept: $work/topo.log"; return
         fi
         if ! mcopy -n -i "$img" ::CAPS.TOM "$work/CAPS.TOM" \
-           || ! printf '\n[login.alice]\nssh_key = ["%s"]\n' "$pub" >>"$work/CAPS.TOM" \
+           || ! printf '\n[login.alice]\nid = 1\nssh_key = ["%s"]\n' "$pub" >>"$work/CAPS.TOM" \
            || ! python3 tools/sign/gen_config_sig.py "$work/CAPS.TOM" --priv tools/keys/test_priv.bin --out "$work/CAPS.SIG" >/dev/null \
            || ! mcopy -o -i "$img" "$work/CAPS.TOM" ::CAPS.TOM || ! mcopy -o -i "$img" "$work/CAPS.SIG" ::CAPS.SIG; then
             bad; echo "      could not enrol alice in the volume's signed topology"; return
@@ -357,7 +379,7 @@ gate_rows_login_row() {
         par_ready
         while [ $(qemu_count) -ge 4 ]; do sleep 2; done
         if [ "$isa" = rv ]; then
-            "$QEMU" -machine virt -nographic -bios default -kernel "$kimg" -smp 4 -global virtio-mmio.force-legacy=false \
+            "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp 4 -global virtio-mmio.force-legacy=false \
                 -drive file="$img",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 -device virtio-rng-device \
                 ${vkbd[@]+"${vkbd[@]}"} <"$fifo" >"$log" 2>&1 &
         else
@@ -476,7 +498,7 @@ gate_rows_sshd_row() {
             && python3 tools/sign/companion_pin_provision.py "$img" "$work/seed" \
             || { bad; echo "      could not write a board seed into the volume"; return; }
         seed="$(od -An -tx1 "$work/seed" | tr -d ' \n')"
-        pub="$(login_enroll --seed "$seed" --user alice --owner 1 --passphrase "test passphrase")" \
+        pub="$(login_enroll --seed "$seed" --user alice --id 1 --passphrase "test passphrase")" \
             || { bad; echo "      login_enroll failed"; return; }
         par_shared "make topo-volume" || return 1
         if ! make topo-volume TOPO_IMAGE="$img" TOPO_ISA="$tisa" TOPO_KCONFIG_RISCV64="$cfg" TOPO_KCONFIG_AARCH64="$cfg" \
@@ -486,7 +508,7 @@ gate_rows_sshd_row() {
         if ! mcopy -n -i "$img" ::CAPS.TOM "$work/CAPS.TOM"; then
             bad; echo "      could not read the volume's topology"; return
         fi
-        if [ "$mode" = login ] && ! printf '\n[login.alice]\nssh_key = ["%s"]\n' "$pub" >>"$work/CAPS.TOM"; then
+        if [ "$mode" = login ] && ! printf '\n[login.alice]\nid = 1\nssh_key = ["%s"]\n' "$pub" >>"$work/CAPS.TOM"; then
             bad; echo "      could not enrol alice"; return
         fi
         if ! python3 tools/sign/gen_config_sig.py "$work/CAPS.TOM" --priv tools/keys/test_priv.bin --out "$work/CAPS.SIG" >/dev/null \
@@ -496,7 +518,7 @@ gate_rows_sshd_row() {
         par_ready
         while [ $(qemu_count) -ge 4 ]; do sleep 2; done
         if [ "$isa" = rv ]; then
-            "$QEMU" -machine virt -nographic -bios default -kernel "$kimg" -smp 4 -global virtio-mmio.force-legacy=false \
+            "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp 4 -global virtio-mmio.force-legacy=false \
                 -drive file="$img",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 -device virtio-rng-device </dev/null >"$log" 2>&1 &
         else
             "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic -kernel "$kimg" \

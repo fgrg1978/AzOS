@@ -156,10 +156,10 @@ pub fn try_acquire(lock: &AtomicU32) -> bool {
 
 /// Wait (reading only) until none of `mask`'s bits is set; the word read.
 #[inline(always)]
-fn wait_clear(lock: &AtomicU32, mask: u32) -> u32 {
+fn wait_clear(lock: &AtomicU32, mask: u32, spin: &mut impl FnMut()) -> u32 {
     let mut v = lock.load(Ordering::Relaxed);
     while v & mask != 0 {
-        v = ARCH.wait_while32(lock, v);
+        v = ARCH.wait_while32_observed(lock, v, spin);
     }
     v
 }
@@ -168,9 +168,14 @@ fn wait_clear(lock: &AtomicU32, mask: u32) -> u32 {
 /// `fetch_or(LOCKED)` returned (not 0); a fast path that wrote nothing (a
 /// failed CAS) passes its observed word with `LOCKED` set, which is the
 /// same thing to this function: no lock was taken by it.
+#[inline]
+pub fn slow(lock: &AtomicU32, val: u32) {
+    slow_observed(lock, val, &mut || {});
+}
+
 #[inline(never)]
 #[cold]
-pub fn slow(lock: &AtomicU32, mut val: u32) {
+pub(crate) fn slow_observed(lock: &AtomicU32, mut val: u32, spin: &mut impl FnMut()) {
     if val & LOCKED_MASK == 0 {
         // The fetch_or set `locked` on a free word whose pending or queued
         // waiter owns the next turn: give it back (nothing ran under it).
@@ -187,11 +192,11 @@ pub fn slow(lock: &AtomicU32, mut val: u32) {
             // Ours. Wait for the holder, then take the lock and clear
             // pending in one CAS that requires `locked` clear (a give-back
             // in flight may have set it).
-            let mut v = wait_clear(lock, LOCKED_MASK);
+            let mut v = wait_clear(lock, LOCKED_MASK, spin);
             loop {
                 match ARCH.cas32(lock, v, (v & !PENDING) | LOCKED, CasOrder::Acquire) {
                     Ok(_) => return,
-                    Err(o) => v = if o & LOCKED_MASK != 0 { wait_clear(lock, LOCKED_MASK) } else { o },
+                    Err(o) => v = if o & LOCKED_MASK != 0 { wait_clear(lock, LOCKED_MASK, spin) } else { o },
                 }
             }
         }
@@ -205,7 +210,7 @@ pub fn slow(lock: &AtomicU32, mut val: u32) {
     // percpu-hint: SpinLock::lock / lock_irqsave hold preemption off before the spin
     let cpu = ARCH.hart_id();
     if cpu >= NCPU {
-        spin_trylock(lock);
+        spin_trylock(lock, spin);
         return;
     }
     let set = &QNODES[cpu].0;
@@ -216,7 +221,7 @@ pub fn slow(lock: &AtomicU32, mut val: u32) {
     compiler_fence(Ordering::AcqRel);
     if idx as usize >= NODES {
         // Out of nodes (deeper nesting than SPINLOCK_MCS_NODES).
-        spin_trylock(lock);
+        spin_trylock(lock, spin);
         set[0].count.store(idx, Ordering::Relaxed);
         return;
     }
@@ -242,13 +247,13 @@ pub fn slow(lock: &AtomicU32, mut val: u32) {
     if old & TAIL_MASK != 0 {
         node_of(old).next.store(tail, Ordering::Release);
         // Our turn: the predecessor's hand-off store (local spin).
-        ARCH.wait_while32(&node.locked, 0);
+        ARCH.wait_while32_observed(&node.locked, 0, spin);
         fence(Ordering::Acquire);
         next = node.next.load(Ordering::Acquire);
     }
 
     // The queue head: wait for the holder and the pending waiter.
-    let mut val = wait_clear(lock, LOCKED_MASK | PENDING);
+    let mut val = wait_clear(lock, LOCKED_MASK | PENDING, spin);
     loop {
         if val & TAIL_MASK == tail {
             // The last waiter: take the lock and clear the tail together.
@@ -268,13 +273,13 @@ pub fn slow(lock: &AtomicU32, mut val: u32) {
         // Lost to a give-back in flight, a pending bit being undone or a new
         // tail: wait again if the word is held.
         if val & (LOCKED_MASK | PENDING) != 0 {
-            val = wait_clear(lock, LOCKED_MASK | PENDING);
+            val = wait_clear(lock, LOCKED_MASK | PENDING, spin);
         }
     }
 
     // Hand the head to the successor (it may still be linking itself).
     if next == 0 {
-        next = ARCH.wait_while32(&node.next, 0);
+        next = ARCH.wait_while32_observed(&node.next, 0, spin);
         fence(Ordering::Acquire);
     }
     node_of(next).locked.store(1, Ordering::Release);
@@ -284,12 +289,13 @@ pub fn slow(lock: &AtomicU32, mut val: u32) {
 /// No node (deeper nesting than the nodes, or a CPU id past NR_CPUS):
 /// spin on the uncontended trylock, as Linux does.
 #[inline(never)]
-fn spin_trylock(lock: &AtomicU32) {
+fn spin_trylock(lock: &AtomicU32, spin: &mut impl FnMut()) {
     loop {
         if lock.load(Ordering::Relaxed) == 0 && try_acquire(lock) {
             return;
         }
         // As the lock's other waits (`SpinWait::wait_while32`).
+        spin();
         ARCH.wait_service();
         ARCH.cpu_relax();
     }

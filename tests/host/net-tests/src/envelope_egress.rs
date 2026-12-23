@@ -19,14 +19,24 @@ const MAC: [u8; 6] = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
 
 static ASKED: Mutex<Vec<(u32, u8, u32, u16)>> = Mutex::new(Vec::new());
 static LEVEL: Mutex<u8> = Mutex::new(0);
+/// A holder of TASK's sockets, with a level of its own.
+const GUEST: u32 = 63;
+const GUEST_DOMAIN: u32 = domain(5, 1);
+
+/// A Domain key: index and generation.
+const fn domain(index: u32, gen: u32) -> u32 {
+    gen << 8 | index
+}
+static GUEST_LEVEL: Mutex<u8> = Mutex::new(0);
 
 fn gate(owner: u32, class: DestClass, dest: u32, port: u16) -> bool {
     ASKED.lock().unwrap().push((owner, class as u8, dest, port));
-    class.permitted(*LEVEL.lock().unwrap())
+    class.permitted(level_probe(owner))
 }
 
-fn level_probe(_owner: u32) -> u8 {
-    *LEVEL.lock().unwrap()
+fn level_probe(owner: u32) -> u8 {
+    let level = if owner == GUEST { &GUEST_LEVEL } else { &LEVEL };
+    *level.lock().unwrap()
 }
 
 struct Session {
@@ -44,9 +54,7 @@ impl Drop for Session {
 
 fn begin(level: u8) -> Session {
     let g = NET_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    for fd in 0..socket::MAX_SOCKETS {
-        socket::socket_close(fd as i32);
-    }
+    socket::close_all_for_test();
     for i in 0..udp::UDP_MAX_SOCKETS {
         udp::unbind(i);
     }
@@ -64,6 +72,7 @@ fn begin(level: u8) -> Session {
     }
     ASKED.lock().unwrap().clear();
     *LEVEL.lock().unwrap() = level;
+    *GUEST_LEVEL.lock().unwrap() = 0;
     socket::set_egress_gate(gate);
     socket::set_egress_level_probe(level_probe);
     Session { _g: g }
@@ -270,6 +279,26 @@ fn an_accepted_connection_is_held_to_the_owners_envelope() {
     assert!(tcp::TcpHandle::accept(7740).is_none(), "the refused connection is not left to be accepted");
 }
 
+/// **Canary** `sendto-stream-ungated-canary`: the stream goes on past the tighter level.
+#[test]
+fn sendto_on_stream_asks_envelope() {
+    use super::tcp_options::{handshake, mss};
+    let _s = begin(0);
+    tcp::init([0x02, 0, 0, 0, 0, 0x02], [10, 0, 0, 2]);
+    let lfd = socket::socket_create_owned(azos_abi::net::SocketKind::TCP4, TASK);
+    assert_eq!(socket::socket_bind(lfd, &SockAddr::v4([0; 4], 7741)), 0);
+    assert_eq!(socket::socket_listen_bound(lfd), 0);
+    handshake(7741, 41742, 0x4000_2000, &mss(1460), 4096);
+    let fd = socket::socket_accept_owned(lfd, TASK);
+    assert!(fd >= 0);
+    assert_eq!(socket::socket_sendto(fd, b"x", &to(PRIVATE, 1)), 1, "a level that reaches the peer lets it through");
+    *LEVEL.lock().unwrap() = 2; // the local link only
+    assert_eq!(socket::socket_send(fd, b"x"), EGRESS_REFUSED);
+    wire::clear_sent();
+    assert_eq!(socket::socket_sendto(fd, b"x", &to(LINK, 1)), EGRESS_REFUSED, "the address named is not the peer");
+    assert_eq!(wire::sent_count(), 0, "a refused segment reached the wire");
+}
+
 /// **Canary** `egress-level-cache-canary`.
 #[test]
 fn a_tighter_level_asks_again_for_an_ipv6_peer_too() {
@@ -316,6 +345,106 @@ fn moved_socket_asks_new_owner() {
     assert_eq!((asked(), last_owner()), (before + 1, Some(NEW)), "v6: the new owner was not asked");
     assert_ne!(socket::socket_send(fd6, b"x"), EGRESS_REFUSED);
     assert_eq!(asked(), before + 1, "the new owner's clearance holds");
+}
+
+/// **Canary** `egress-guest-unasked-canary`: a holder sends past its own envelope through the owner's.
+#[test]
+fn guest_needs_both_envelopes() {
+    let _s = begin(1);
+    let fd = udp_sock(TASK);
+    let guest = socket::Use::by(fd, GUEST, GUEST_DOMAIN);
+    let who = |from: usize| ASKED.lock().unwrap()[from..].iter().map(|q| q.0).collect::<Vec<_>>();
+    assert_eq!(socket::socket_sendto(guest, b"x", &to(PUBLIC, 53)), EGRESS_REFUSED, "the guest reaches it, the owner does not");
+    *LEVEL.lock().unwrap() = 0;
+    *GUEST_LEVEL.lock().unwrap() = 1;
+    assert_eq!(socket::socket_sendto(guest, b"x", &to(PUBLIC, 53)), EGRESS_REFUSED, "the owner reaches it, the guest does not");
+    assert_eq!(datagrams_to(PUBLIC), 0);
+
+    let from = asked();
+    assert_ne!(socket::socket_sendto(fd, b"x", &to(PRIVATE, 53)), EGRESS_REFUSED);
+    assert_ne!(socket::socket_sendto(guest, b"x", &to(PRIVATE, 53)), EGRESS_REFUSED);
+    assert_eq!(who(from), [TASK, GUEST], "the owner's clearance is not the guest's");
+    for u in [guest, fd.into(), guest] {
+        assert_ne!(socket::socket_sendto(u, b"x", &to(PRIVATE, 53)), EGRESS_REFUSED);
+    }
+    assert_eq!(asked(), from + 2, "cleared for both, asked no more");
+
+    *GUEST_LEVEL.lock().unwrap() = 2;
+    assert_eq!(socket::socket_sendto(guest, b"x", &to(PRIVATE, 53)), EGRESS_REFUSED, "the guest's level tightened");
+    assert_ne!(socket::socket_sendto(fd, b"x", &to(PRIVATE, 53)), EGRESS_REFUSED, "which is not the owner's");
+}
+
+/// The gate as the kernel's: one record per question.
+fn recording_gate(tid: u32, class: DestClass, dest: u32, _port: u16) -> bool {
+    azos_decision::record(azos_decision::Rule::EnvelopeEgress, azos_decision::Verdict::Admit, tid, [dest as u64, class as u64, 0]);
+    true
+}
+
+/// Two holders and the owner use one socket in turns, each with a destination of its own: each is recorded once, not on every send. A Domain that came later on the same index is another one.
+/// **Canary** `egress-one-guest-canary`: two records on every round.
+#[test]
+fn holders_in_turns_record_once() {
+    const OTHER: u32 = 64;
+    let _s = begin(0);
+    socket::set_egress_gate(recording_gate);
+    let fd = udp_sock(TASK);
+    let records = |since: u64| {
+        let mut n = 0;
+        azos_decision::for_each(|r| n += usize::from(r.seq > since && r.rule == azos_decision::Rule::EnvelopeEgress as u8));
+        n
+    };
+    let since = azos_decision::total();
+    let turns = [
+        (fd.into(), PUBLIC),
+        (socket::Use::by(fd, GUEST, GUEST_DOMAIN), PRIVATE),
+        (socket::Use::by(fd, OTHER, domain(6, 1)), LINK),
+    ];
+    for _ in 0..6 {
+        for (user, dst) in turns {
+            assert_ne!(socket::socket_sendto(user, b"x", &to(dst, 53)), EGRESS_REFUSED);
+        }
+    }
+    assert_eq!(records(since), 5, "the owner once per destination, each holder once");
+
+    let since = azos_decision::total();
+    assert_ne!(socket::socket_sendto(socket::Use::by(fd, GUEST, domain(5, 2)), b"x", &to(PRIVATE, 53)), EGRESS_REFUSED);
+    assert!(records(since) > 0, "a new Domain was let through on the old one's clearance");
+}
+
+/// The peer the owner connected to is shown to the guest's envelope before the guest's first send, over either family.
+/// **Canary** `egress-guest-unasked-canary`.
+#[test]
+fn guest_asked_for_connected_peer() {
+    let _s = begin(0);
+    let mut a = [0u8; 16];
+    a[..4].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8]);
+    let dst = socket::SockAddr6 { port: 443, addr: a };
+    let v4 = udp_sock(TASK);
+    let v6 = socket::socket_create_owned(azos_abi::net::SocketKind::UDP6, TASK);
+    assert_eq!(socket::socket_connect(v4, &to(PUBLIC, 53), 0), 0);
+    assert_eq!(socket::socket_connect6_with_yield(v6, &dst, 0, socket::NO_DEADLINE, || {}), 0);
+    *GUEST_LEVEL.lock().unwrap() = 1;
+    for fd in [v4, v6] {
+        assert_ne!(socket::socket_send(fd, b"x"), EGRESS_REFUSED);
+        assert_eq!(socket::socket_send(socket::Use::by(fd, GUEST, GUEST_DOMAIN), b"x"), EGRESS_REFUSED, "socket {fd:#x}");
+    }
+}
+
+/// A connection taken from another task's listener is shown to that task's envelope too.
+/// **Canary** `egress-guest-unasked-canary`.
+#[test]
+fn accept_asks_the_listeners_owner() {
+    use super::tcp_options::{handshake, mss};
+    let _s = begin(2); // the local link only
+    tcp::init([0x02, 0, 0, 0, 0, 0x02], [10, 0, 0, 2]);
+    let lfd = socket::socket_create_owned(azos_abi::net::SocketKind::TCP4, TASK);
+    assert_eq!(socket::socket_bind(lfd, &SockAddr::v4([0; 4], 7742)), 0);
+    assert_eq!(socket::socket_listen_bound(lfd), 0);
+    handshake(7742, 41743, 0x4000_3000, &mss(1460), 4096);
+    assert_eq!(socket::socket_accept_owned(lfd, GUEST), EGRESS_REFUSED);
+    *LEVEL.lock().unwrap() = 0;
+    handshake(7742, 41744, 0x4000_4000, &mss(1460), 4096);
+    assert!(socket::socket_accept_owned(lfd, GUEST) >= 0);
 }
 
 fn exempt_everything(_fd: i32) -> bool {

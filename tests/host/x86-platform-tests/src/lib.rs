@@ -8,6 +8,17 @@ mod acpi;
 #[path = "../../../../arch/x86_64/src/firmware/bootinfo.rs"]
 mod bootinfo;
 
+#[allow(dead_code, reason = "The host checks the pure EFI converter")]
+#[path = "../../../../arch/x86_64/src/firmware/efi.rs"]
+mod efi;
+
+#[cfg(test)]
+mod efi_tests;
+
+#[allow(dead_code, reason = "The decision is exercised only under cfg(test)")]
+#[path = "../../../../arch/x86_64/src/firmware/ir_policy.rs"]
+mod ir_policy;
+
 #[allow(dead_code, reason = "The ACPI reset and power-off helpers are exercised only under cfg(test)")]
 #[path = "../../../../arch/x86_64/src/firmware/power.rs"]
 mod power;
@@ -44,6 +55,9 @@ mod ucode;
 #[allow(dead_code, reason = "The host checks the user-guard decision without booting a CPU")]
 #[path = "../../../../arch/x86_64/src/cpu/guards.rs"]
 mod x86_guards;
+#[allow(dead_code, reason = "The host checks the erratum table without a CPU that has it")]
+#[path = "../../../../arch/x86_64/src/cpu/errata.rs"]
+mod errata;
 mod cpu {
     pub(crate) use super::x86_features as features;
 }
@@ -640,6 +654,21 @@ mod tests {
         }
     }
 
+    /// Masking and opening a remapped line touches the mask bit alone: its table index, format and pin stay, so the entry keeps naming the
+    /// same interrupt.
+    ///
+    /// Mutation: clear or set any other bit in `rte_masked`, or drop the bit.
+    #[test]
+    fn mask_keeps_remap_index() {
+        for i in [0u16, 5, 0x8005, 0xFFFF] {
+            let open = encode::rte_remapped(i, 23, true, true, false);
+            let masked = encode::rte_remapped(i, 23, true, true, true);
+            assert_eq!(encode::rte_masked(open as u32, true), masked as u32);
+            assert_eq!(encode::rte_masked(masked as u32, false), open as u32);
+            assert_eq!(open >> 32, masked >> 32);
+        }
+    }
+
     #[test]
     fn remap_differs_in_spec_fields() {
         for (v, level, low, masked) in [(72u8, true, false, false), (52, false, true, true), (0xDF, true, true, false)] {
@@ -684,6 +713,39 @@ mod tests {
             let v = encode::gsi_vector(48, g).unwrap();
             assert!(v < first || v >= first + n);
         }
+    }
+
+    /// A block of `n` takes a run of returned vectors whole, the lowest one, and never a run that wraps its word.
+    ///
+    /// Mutation: test one set bit instead of the whole mask in `encode::take_run`: a block takes a vector with a taken neighbour.
+    #[test]
+    fn freed_run_is_taken_whole() {
+        assert_eq!(encode::take_run(0b0111_0110, 3), Some(4));
+        assert_eq!(encode::take_run(0b0111_0110, 2), Some(1));
+        assert_eq!(encode::take_run(0b0101_0101, 2), None);
+        assert_eq!(encode::take_run(u64::MAX, 64), Some(0));
+        assert_eq!(encode::take_run(u64::MAX, 65), None);
+        assert_eq!(encode::take_run(u64::MAX, 0), None);
+        assert_eq!(encode::take_run(0, 1), None);
+        assert_eq!(encode::take_run(1 << 63, 1), Some(63));
+        assert_eq!(encode::run_mask(60, 5), 0, "past the word");
+        assert_eq!(encode::run_mask(2, 3), 0b11100);
+    }
+
+    /// A returned vector whose handler is still running is passed over, and so is every block it would be part of; it is taken once the
+    /// call has left.
+    ///
+    /// Mutant `x86-busy-vector-reissued`.
+    #[test]
+    fn busy_vector_is_passed_over() {
+        let freed = 0b0111_0110;
+        let take = |n, busy: Option<u32>| encode::take_run(encode::settled_bits(freed, |b| Some(b) != busy), n);
+        assert_eq!(take(1, Some(1)), Some(2));
+        assert_eq!(take(2, Some(1)), Some(4));
+        assert_eq!(take(3, Some(5)), None);
+        assert_eq!(take(3, None), Some(4));
+        assert_eq!(encode::settled_bits(1 << 63 | 1, |b| b == 63), 1 << 63, "only returned vectors are asked about");
+        assert_eq!(encode::settled_bits(0, |_| true), 0);
     }
 
     #[test]
@@ -809,6 +871,33 @@ mod tests {
         assert_eq!(watch(3_000_000_000, 3_000_000_000, 0, span, 500), Rebase);
         assert_eq!(watch(5, 0, 0, span, 500), Rebase);
         assert_eq!(encode::count_ns(3_579_545, encode::PMTMR_HZ), 1_000_000_000);
+    }
+}
+
+#[cfg(test)]
+mod errata_tests {
+    use super::errata::pcid_refused;
+    use super::x86_features::{CpuIdent, Vendor};
+
+    fn intel(model: u16) -> CpuIdent {
+        CpuIdent { vendor: Vendor::Intel, family: 6, model, stepping: 0 }
+    }
+
+    #[test]
+    fn pcid_waits_for_fixed_microcode() {
+        for (model, fixed) in [(0x97, 0x2E), (0x9A, 0x42C), (0xBE, 0x11), (0xB7, 0x118), (0xBA, 0x4117), (0xBF, 0x2E)] {
+            assert_eq!(pcid_refused(&intel(model), || fixed - 1), Some((fixed - 1, fixed)), "model {model:#x}");
+            assert_eq!(pcid_refused(&intel(model), || fixed), None, "model {model:#x}");
+        }
+    }
+
+    /// Reading the revision takes an MSR: no other part is asked.
+    #[test]
+    fn unlisted_part_keeps_pcid() {
+        let asked = || -> u32 { panic!("the revision was read") };
+        assert_eq!(pcid_refused(&intel(0x8F), asked), None);
+        assert_eq!(pcid_refused(&CpuIdent { vendor: Vendor::Amd, ..intel(0x97) }, asked), None);
+        assert_eq!(pcid_refused(&CpuIdent { family: 0x19, ..intel(0x97) }, asked), None);
     }
 }
 

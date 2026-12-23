@@ -173,18 +173,32 @@ pub enum Winner {
 
 /// Percent per wheel, and the layer that chose it. `None` when nothing was asked.
 /// L1 only bounds an upstream command: no faster, and never the other way. It never starts motion on its own.
+#[cfg(test)]
 pub fn arbitrate(layers: Layers, i: &Inputs) -> Option<((i32, i32), Winner)> {
-    if cfg!(feature = "l1-start-canary") && upstream(layers, i).is_none() {
-        return layers.avoid.then(|| avoid(i, Bias::None)).flatten().map(|c| (c, Winner::Avoid));
+    decide(layers, i).command
+}
+
+pub struct Decision {
+    pub limit: Option<(i32, i32)>,
+    pub command: Option<((i32, i32), Winner)>,
+}
+
+pub fn decide(layers: Layers, i: &Inputs) -> Decision {
+    let source = upstream(layers, i);
+    let bias = i.predict.map_or(Bias::None, |p| p.bias(i.now_ms));
+    let limit = layers.avoid.then(|| avoid(i, bias)).flatten();
+    if cfg!(feature = "l1-start-canary") && source.is_none() {
+        return Decision { limit, command: layers.avoid.then(|| avoid(i, Bias::None)).flatten().map(|c| (c, Winner::Avoid)) };
     }
-    let (asked, winner) = upstream(layers, i)?;
-    let bias = if layers.avoid { i.predict.map_or(Bias::None, |p| p.bias(i.now_ms)) } else { Bias::None };
-    let cmd = match layers.avoid.then(|| avoid(i, bias)).flatten() {
-        Some(limit) if cfg!(feature = "l1-raise-canary") => limit,
-        Some(limit) => bounded(limit, asked),
-        None => asked,
-    };
-    Some((cmd, if cmd == asked { winner } else { Winner::Avoid }))
+    let command = source.map(|(asked, winner)| {
+        let cmd = match limit {
+            Some(limit) if cfg!(feature = "l1-raise-canary") => limit,
+            Some(limit) => bounded(limit, asked),
+            None => asked,
+        };
+        (cmd, if cmd == asked { winner } else { Winner::Avoid })
+    });
+    Decision { limit, command }
 }
 
 /// A wheel that would reverse stops the whole command. A spin must not become motion forward.

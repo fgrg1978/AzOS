@@ -32,6 +32,7 @@ use crate::{
     pthread,
 };
 
+use azos_abi::error::Status;
 use azos_libsys::rand;
 
 mod absent;
@@ -42,6 +43,7 @@ mod proc;
 mod pure;
 mod random;
 pub(crate) mod start;
+mod startup_layout;
 mod time;
 
 pub use self::start::thread_pointer;
@@ -49,30 +51,14 @@ pub use self::start::thread_pointer;
 /// The AzOS native-ABI implementation of [`Pal`].
 pub struct Sys;
 
-pub(crate) fn errno_of(ret: isize) -> Errno {
-    Errno(pure::errno_of_native(ret) as c_int)
+/// The errno of a native refusal: its status, or the call family's error that carries one.
+pub(crate) fn errno_of(e: impl Into<Status>) -> Errno {
+    Errno(pure::errno_of(e.into()))
 }
 
-pub(crate) fn errno_code(code: u16) -> Errno {
-    errno_of(-(code as isize))
-}
-
-/// POSIX reports EOF as a zero-byte transfer.
-pub(crate) fn io_check(r: core::result::Result<usize, azos_libsys::call_error::IoError>) -> Result<usize> {
-    match r {
-        Ok(n) => Ok(n),
-        Err(azos_libsys::call_error::IoError::Eof) => Ok(0),
-        Err(e) => Err(errno_code(e.code())),
-    }
-}
-
-pub(crate) fn check(ret: isize) -> Result<usize> {
-    if ret < 0 { Err(errno_of(ret)) } else { Ok(ret as usize) }
-}
-
-/// A native end-of-stream status is a successful zero-byte read.
-pub(crate) fn read_check(ret: isize) -> Result<usize> {
-    pure::read_of_native(ret).map_err(Errno)
+/// The bytes of a read. The end of a stream is a clean end (0).
+pub(crate) fn read_count(r: core::result::Result<usize, impl Into<Status>>) -> Result<usize> {
+    pure::read_count(r.map_err(Into::into)).map_err(Errno)
 }
 
 pub(crate) const fn nosys<T>() -> Result<T> {
@@ -204,8 +190,9 @@ impl Pal for Sys {
         unsafe { proc::futex_wake(addr, num) }
     }
 
-    unsafe fn utimensat(_dirfd: c_int, _path: CStr, _times: *const timespec, _flag: c_int) -> Result<()> {
-        nosys()
+    /// The volumes make no links, so `AT_SYMLINK_NOFOLLOW` changes nothing.
+    unsafe fn utimensat(dirfd: c_int, path: CStr, times: *const timespec, _flag: c_int) -> Result<()> {
+        unsafe { fs::utimensat(dirfd, path, times) }
     }
 
     fn getcwd(buf: Out<[u8]>) -> Result<()> {
@@ -251,7 +238,17 @@ impl Pal for Sys {
     }
 
     fn getpid() -> pid_t {
-        azos_libsys::domain::self_id().map_or(-1, |t| t.raw() as pid_t)
+        use core::sync::atomic::{AtomicI32, Ordering};
+        // Asked once: a relibc process never forks.
+        static PID: AtomicI32 = AtomicI32::new(0);
+        match PID.load(Ordering::Relaxed) {
+            0 => azos_libsys::domain::self_label().map_or(-1, |label| {
+                let pid = pure::pid_of(label);
+                PID.store(pid, Ordering::Relaxed);
+                pid
+            }),
+            pid => pid,
+        }
     }
 
     fn getppid() -> pid_t {
@@ -438,9 +435,8 @@ impl Pal for Sys {
         fs::read(fildes, buf)
     }
 
-    fn pread(_fildes: c_int, _buf: &mut [u8], _offset: off_t) -> Result<usize> {
-        // Native node reads use the current file offset.
-        Err(Errno(ESPIPE))
+    fn pread(fildes: c_int, buf: &mut [u8], offset: off_t) -> Result<usize> {
+        fs::pread(fildes, buf, offset)
     }
 
     unsafe fn readv(fildes: c_int, iov: *const iovec, iovcnt: c_int) -> Result<usize> {
@@ -459,10 +455,7 @@ impl Pal for Sys {
         new_path: CStr,
         flags: c_uint,
     ) -> Result<()> {
-        if flags != 0 {
-            return Err(Errno(EINVAL));
-        }
-        fs::renameat(old_dir, old_path, new_dir, new_path)
+        fs::renameat(old_dir, old_path, new_dir, new_path, flags)
     }
 
     fn sched_yield() -> Result<()> {
@@ -553,8 +546,8 @@ impl Pal for Sys {
         fs::write(fildes, buf)
     }
 
-    fn pwrite(_fildes: c_int, _buf: &[u8], _offset: off_t) -> Result<usize> {
-        Err(Errno(ESPIPE))
+    fn pwrite(fildes: c_int, buf: &[u8], offset: off_t) -> Result<usize> {
+        fs::pwrite(fildes, buf, offset)
     }
 
     unsafe fn writev(fildes: c_int, iov: *const iovec, iovcnt: c_int) -> Result<usize> {

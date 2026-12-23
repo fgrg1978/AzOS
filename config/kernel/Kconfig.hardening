@@ -62,9 +62,29 @@ config USER_ALLOC_MAX_MAPS
     range 16 4096
     default 256
     help
-      Capacity of the table the allocator checks every freed pointer
-      against (16 bytes each). A block or large allocation that does not
-      fit fails the allocation (null), it is never untracked.
+      Entries of the table the allocator checks every freed pointer
+      against, held inside the program image (24 bytes each). It is the
+      initial size: a block or large allocation that does not fit moves
+      the table to mappings of its own, twice as large, and a table that
+      empties moves back. A mapping is never left untracked; the
+      allocation fails (null) only when the system refuses the memory.
+
+config USER_ALLOC_THREAD_CACHE_KB
+    int "Ring-3 allocator: per-thread cache ceiling, KiB (0 = off)"
+    range 0 1024
+    default 16
+    help
+      The most slot bytes one thread keeps in its own cache of small chunks
+      (up to 1024 bytes), so the common malloc and free take no lock. The
+      cache holds chunks the allocator handed over and chunks the thread
+      freed; freed chunks return to the allocator in batches and pass its
+      quarantine, so the quarantine delay and the randomized placement are
+      unchanged. A chunk in either magazine keeps its header in a "cached"
+      state: a second free of it, from any thread, is a detected double
+      free, and the header and the poison are checked when the chunk is
+      allocated. A thread returns its cache when it exits. Cost: the bytes
+      are resident per thread while held. 0 sends every call through the
+      lock.
 
 config USER_ALLOC_RANDOMIZE
     bool "Ring-3 allocator: randomize chunk placement"
@@ -98,6 +118,67 @@ config USER_ALLOC_POISON_FREED
       handed out again): a write through a stale pointer is a recorded
       fault, not silent corruption. Cost: a fill and a compare of that prefix
       per free.
+
+# ---------------------------------------------------------------------------
+# Native program placement (ASLR)
+# ---------------------------------------------------------------------------
+
+choice USER_ASLR
+    prompt "Native programs: randomize where the image is loaded (ASLR)"
+    default USER_ASLR_NEVER if BUILD_TYPE_CERTIFIABLE || SECURITY_SEPARATION_STATIC
+    default USER_ASLR_PAGE
+    help
+      A native program is a static-PIE image. With this on, each spawn loads
+      it a random distance above its linked address, in steps of the
+      policy below, and the kernel applies the image's relative relocations
+      (`R_*_RELATIVE` in `.rela.dyn`, or a `DT_RELR` table) with that
+      distance before the image is sealed and before any task runs in it.
+      The distance is `HMAC-SHA256(boot key, spawn count)`, the key drawn
+      from the kernel generator once it is seeded and never leaving the
+      loader. A boot with no seed does not fall back to a weak one: the
+      image runs at its linked address, the spawn is recorded
+      (`aslr-spawn`, Deny) and counted (`azos_sched::aslr_draw::unseeded_spawns`).
+      Every spawn that is placed is recorded too (`aslr-spawn`, Admit; security
+      class `ImageLoad`): the record holds the distance, not the key.
+
+      What moves: the image (code, data, bss, the break), and the vDSO of
+      a native child spawned with a startup block, to a 2 MiB slot drawn
+      apart (`vdso-place`, Documentation/abi.md); and the stack and the
+      mmap area of a native image, each by its own draw, up to 128 MiB
+      below their fixed tops (`aslr-areas`). What does not: the image of a
+      program that names a system image or is a fixed-address `ET_EXEC`,
+      and anything of a foreign (Linux) image. Text holds no relocations, so its bytes are the same
+      at every distance. The kernel relocates writable words only.
+
+      Room: the image sits under the end of the low area (32 MiB), so the
+      places are `(32 MiB - image end) / step + 1`. A 1 MiB image linked at
+      2 MiB has about 7400 places at a 4 KiB page (~13 bits), 464 at a 64 KiB
+      page (~9 bits), and 15 at 2 MiB (~4 bits). A larger low area, or an
+      image linked lower, adds bits; this option does not move the area.
+      The stack and the mmap area have 14 bits each at a 4 KiB page, 12 or
+      more at 16 KiB, 10 or more at 64 KiB, and 6 in steps of 2 MiB; the
+      vDSO at most 7
+      (Documentation/contracts/image-placement.md). A build whose page policy
+      leaves the stack or the mmap area under 9 bits fails.
+
+      A verified image kept for faster spawns holds frames at the linked
+      address, so an image is not kept while this is on: its spawns read and
+      verify the file again.
+
+      n: every image runs at its linked address. page: steps of the kernel
+      page size. 2mib: steps of 2 MiB (a program linked on 2 MiB boundaries
+      keeps its large-page leaves; fewer bits).
+
+      Default n for BUILD_TYPE_CERTIFIABLE and SECURITY_SEPARATION_STATIC
+      (the same inputs must give the same addresses), page everywhere else.
+
+    config USER_ASLR_NEVER
+        bool "n: images run at their linked address"
+    config USER_ASLR_PAGE
+        bool "page: a random number of pages"
+    config USER_ASLR_2MIB
+        bool "2mib: a random number of 2 MiB steps"
+endchoice
 
 # MITIGATION_SPECTRE_V1_INDEX and CONSOLE_LOCKDOWN moved to the Mitigations menu
 # (config/axes/Kconfig.security).
@@ -213,6 +294,25 @@ config PT_PROTECTION
       monitor's routing already has. aarch64's key is the stage-1
       permission overlay (A64_POE); riscv64 has no supervisor key hardware
       (PT_PROTECTION_SOFT is its window).
+      Coverage: the Hardened and separation-static postures start the keys at
+      probe, but for the industrial and automotive presets. A key exists on
+      an x86_64 CPU with PKS (Sapphire Rapids and later Xeon) and an aarch64
+      CPU with FEAT_S1POE (Armv8.9; a Cortex-A76 has none); aarch64 with the
+      hypervisor (HV) cannot select it. Elsewhere the pool is built, a kernel
+      page-table write pays one range compare, nothing is protected, and the
+      boot records it. Documentation/domain-matrix.md lists the coverage per
+      domain and ISA. This is bug hardening, not a boundary.
+
+config PT_PROTECTION_ASKED
+    # cargo-feature: pt-protection-asked
+    bool
+    default y if !SECURITY_GENERAL && !HYP_MONITOR
+    help
+      The posture expects the kernel's page tables to be protected. Derived,
+      never asked: it makes the boot record whether PT_PROTECTION is active or
+      why it is absent (a CPU without the key, the hypervisor, an ISA without
+      one, the preset, or the key set off by hand), so an image above General
+      never says nothing.
 
 # ---------------------------------------------------------------------------
 # Allocator hardening (audit findings D and E, allocator side)
@@ -262,7 +362,7 @@ config KASLR_AVAILABLE
 choice
     prompt "Kernel address-space layout randomization (KASLR)"
     depends on KASLR_AVAILABLE
-    default KASLR_REQUIRE if BUILD_TYPE_CERTIFIABLE || SECURITY_HARDENED
+    default KASLR_REQUIRE if BUILD_TYPE_CERTIFIABLE || !SECURITY_GENERAL
     default KASLR_PROBE
     help
       Where the kernel image sits in virtual memory. Any policy but n
@@ -317,9 +417,10 @@ choice
       the image window takes the image's recorded base instead of the one
       constant (an add and a compare more).
 
-      The default is require for BUILD_TYPE_CERTIFIABLE and for
-      SECURITY_HARDENED (an image that runs third-party code, or is certified,
-      must not run at a fixed layout by accident), probe everywhere else,
+      The default is require for BUILD_TYPE_CERTIFIABLE and for every
+      posture above General (an image that runs third-party code, can be
+      touched, or is certified, must not run at a fixed layout by accident),
+      probe everywhere else,
       BUILD_TYPE_DEV included: a development image slides like a release one,
       so a layout bug shows up where it is written, not on the first release
       build. A debugger or a trace that needs fixed addresses sets n by hand
@@ -340,10 +441,22 @@ choice
         bool "require: refuse to boot without a seed"
 endchoice
 
+config KASLR_PRINT_SLIDE
+    bool "KASLR: print the address the image was slid to"
+    depends on BUILD_TYPE_DEV && KASLR_AVAILABLE && !KASLR_NEVER
+    default y if SECURITY_GENERAL
+    default n
+    help
+      The boot line `[KASLR] image slid to 0x<base>`, which a debugger, the
+      stall watcher and the backtrace tools read. The line is also in the
+      crash log, so whoever reads either knows the layout. n: the line gives
+      the number of random bits and no address. Development builds only, and
+      off above General. Cost: none.
+
 config SYSCALL_VDSO_ONLY
     bool "Native syscalls only from their vDSO entry (call-site check)"
     depends on !MICRO
-    default y if SECURITY_HARDENED || SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL
+    default y
     help
       The kernel takes a native syscall only when the trapping instruction
       is the one of that number's entry in the vDSO code page (the page at
@@ -365,10 +478,64 @@ config SYSCALL_VDSO_ONLY
 
       Cost: on every native syscall a subtract, a shift and two compares
       against constants (the page is at one address in every space); 0
-      with the option off. Defaults to y on the Hardened posture and above
-      (third-party code runs in ring 3 there); n on General.
+      with the option off. Defaults to y on every posture.
+
+      Residual: the vDSO code page sits at the fixed VDSO_CODE_VA, so a
+      return-oriented chain can still jump to the right entry with the
+      registers set. The check refuses a trap injected or present in a
+      program's own text; it does not stop code that reaches the vDSO.
 
       AzOS-micro (no MMU) has no vDSO, so the option does not exist there.
+
+config CAP_HANDLE_MASK
+    bool "Mask capability handles per Domain"
+    depends on !MICRO
+    default y if ENTROPY_CPU_SOURCE_CREDIT || ENTROPY_SEED_SOURCE_CREDIT || ENTROPY_DT_SEED_CREDIT || \
+                 ENTROPY_EFI_SEED_CREDIT || ENTROPY_JITTER_SOURCE_CREDIT || ENTROPY_TPM_SOURCE_CREDIT
+    default n
+    help
+      XOR the generation and slot fields of user handles with a mask drawn
+      for each Domain. Kind and null retain their encoding.
+      Detects accidental reuse of a handle across Domains; the table and
+      generation remain the authority. Handles are opaque to user programs.
+      RPC receipts carry the kernel's warrant reference independently of the
+      handle encoding.
+
+      A spawn and an exec draw a new mask. A fork child keeps its parent's:
+      the handles it inherits are words in the memory it copied, which the
+      kernel cannot rewrite, and that memory already gives the mask away.
+
+      Defaults to y where a boot source credits the entropy pool. A boot
+      that is still unseeded masks every handle all the same, with a mask
+      that can be guessed, and records `hardening-fallback` subject 14; a
+      Domain or an exec that starts after the seed draws a strong one.
+
+      Each handle that enters or leaves the kernel reads its Domain's mask.
+
+config CAP_HANDLE_MASK_SEED
+    hex "Fixed handle-mask boot seed (0: draw from entropy)"
+    depends on CAP_HANDLE_MASK
+    default 0
+    help
+      Reproduce handle words for deterministic runs. Zero draws a boot seed.
+      The mask detects confusion even when its seed is public.
+
+config NET_CAP_REQUIRED
+    bool "Programs reach the network only through a grant of their topology row"
+    depends on !MICRO
+    default y
+    help
+      The network of a program is the `net` grant of its row in the signed
+      topology: it names whether the program may dial, listen or open a UDP
+      port, and the program makes each object from it.
+
+      With y a program without the grant has no network: the ops of the
+      program's own Domain that made a socket or told the node's address
+      without a grant answer `Topology`, and the refusal is recorded. With
+      n both ways work.
+
+      The tasks of the kernel (recovery, the sensor stream, the boot tests)
+      hold their own sockets and are not asked.
 
 # ---------------------------------------------------------------------------
 # Resource partitions and time protection
@@ -433,8 +600,7 @@ config TIME_PROTECTION
       Domain and the last protected Domain whose state it still holds is
       another one (whatever ran in between), the switch flushes what the
       CPU allows: the L1 data cache (x86_64
-      X86_L1D_FLUSH), the branch predictors (x86_64 X86_IBPB, aarch64
-      A64_SPECRES; riscv64 has no architected way), and counts the cache
+      X86_L1D_FLUSH), and counts the cache
       partitions of step QOS_PARTITION when the two Domains hold distinct
       isolated ones. With TIME_PROTECTION_PAD_NS the switch is padded to a
       fixed time. Each Domain gets a `time-protection` decision record the
@@ -454,3 +620,28 @@ config TIME_PROTECTION_PAD_NS
       is not padded: the record leaves the pad bit out and the overrun is
       counted. Every nanosecond here is taken from the incoming task on
       every protected switch.
+
+choice
+    prompt "Branch-predictor barrier between user Domains"
+    default PREDICTOR_BARRIER_OPT_IN
+    help
+      A hart that ran user code of one Domain and now runs user code of
+      another may run the CPU's predictor barrier first (x86_64 IBPB, aarch64
+      SPECRES; riscv64 has no architected one). Kernel tasks in between do
+      not reset which Domain the hart remembers: A, kernel thread, B pays.
+      A task with no Domain is a context of its own, never a free pass.
+      Independent of TIME_PROTECTION and of its L1D flush and pad. The
+      first switch into each Domain writes a `time-protection` record naming
+      the mechanism, or a Deny when the CPU has none: a barrier the CPU
+      cannot run is a declared gap. SMT siblings that run another Domain at
+      the same time are not covered.
+
+    config PREDICTOR_BARRIER_NEVER
+        bool "never: no barrier on any switch"
+    config PREDICTOR_BARRIER_OPT_IN
+        bool "opt-in: between two Domains whose rows set time_protection"
+    config PREDICTOR_BARRIER_TRUST
+        bool "trust: between Domains of different trust class"
+    config PREDICTOR_BARRIER_ALL
+        bool "all: on every switch between two Domains"
+endchoice

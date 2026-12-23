@@ -64,24 +64,78 @@ config DRIVER_MAX_RESTARTS
     range 1 16
     default 3
     help
-      The driver table (crates/core/sched/src/driver.rs) restarts a driver
-      that stopped answering at most this many times; the next failure
-      leaves it Down until an explicit restart. Independent of the
-      cold-restart supervisor above, which counts within an interval.
+      The driver table (crates/core/sched/src/driver.rs) grants at most
+      this many restarts within SUP_RESTART_INTERVAL_S, or per boot with
+      DRIVER_RESTART_PER_BOOT. The next failure leaves the entry crashed
+      and ineligible for restart until reboot. The cold-restart supervisor
+      uses SUP_RESTART_BURST with the same window calculation.
 
-      Cost: none.
+      Cost: 16 timestamps per driver table slot.
+
+config DRIVER_RESTART_PER_BOOT
+    bool "Driver registry: limit restarts per boot"
+    default y if RT_HARD || BUILD_TYPE_CERTIFIABLE || SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL
+    default n
+    help
+      Count the registry's recovery budget over the entire boot, as required
+      by safety-critical presets. Otherwise use SUP_RESTART_INTERVAL_S.
+      A spent budget is terminal in either mode.
 
 config SUP_RESTART_INTERVAL_S
     int "Supervised driver: restart-limit interval (seconds)"
     range 1 86400
     default 300
     help
-      The window SUP_RESTART_BURST counts restarts in: a restart older than
+      The window SUP_RESTART_BURST counts restarts in. DRIVER_MAX_RESTARTS
+      uses it when DRIVER_RESTART_PER_BOOT is off. A restart older than
       this no longer counts against the budget, so a driver that fails
-      rarely is restarted every time and one in a crash loop is given up
+      rarely can restart every time and one in a crash loop is given up
       on.  systemd's StartLimitIntervalSec.  The default leaves the gate's
       four-kill supervisor row (worst case ~80 s under host load) inside
       one window.
+
+choice
+    prompt "When the component manager stays down"
+    default MANAGER_LOST_SAFE_MODE if CONTROL_DOMAIN || !BOOT_SLOTS
+    default MANAGER_LOST_RESET
+    help
+      The component manager (COMPMGR.ELF) starts every ring-3 service, and
+      they stop with it. The kernel starts it again at most
+      SUP_RESTART_BURST times within SUP_RESTART_INTERVAL_S; this is what
+      the machine does after that, or when its first start is refused or its
+      image is not on the volume (a development build boots on without an
+      image), instead of staying up with no service.
+      A vehicle in the air first lands with its motors on, and the
+      machine flies on until it is disarmed.
+      Both choices then latch the e-stop, so every actuator goes to its safe state,
+      and make this boot count as a failed one even when it had been
+      confirmed (BOOT_SLOTS): boots that keep losing the manager
+      reach the rollback or safe mode after
+      OTA_DEFAULT_MAX_BOOT_ATTEMPTS. In safe mode the manager is not a
+      reason to do anything: the recovery console stays.
+
+      Default: safe mode for a robot, an industrial controller and a
+      vehicle, which a reset would take from a person who has to look at
+      it; reset everywhere else, where nobody may be near and the services
+      come back with the next boot.
+
+    config MANAGER_LOST_SAFE_MODE
+        bool "Enter safe mode and stay up"
+        help
+          The actuators stay held and no ring-3 program starts for the rest
+          of this boot. The kernel's recovery console and its OTA receiver
+          stay alive.
+
+    config MANAGER_LOST_RESET
+        bool "Reset the machine"
+        depends on BOOT_SLOTS
+        help
+          Volumes are written back and the machine resets, as in an orderly
+          reboot, except that the boot counts as failed. The boot counter of
+          the A/B slots bounds the resets; when this boot could not be
+          recorded in it, the machine enters safe mode instead.
+
+endchoice
 
 # ---------------------------------------------------------------------------
 # Driver placement (Phase 4 elasticity)
@@ -164,7 +218,8 @@ config KILL_SWITCH
       `estop_gpio_pin` names the line; a press latches the e-stop and stops
       the actuators. A physical e-stop is what machinery needs (ISO 13850,
       IEC 60204-1), so it exists in the robot domain (on by default) and the
-      industrial one (off by default), and nowhere else; an image without it
+      industrial one (off by default), and nowhere else. A drone does not
+      build without it, nor arm until the pin is read; any other image without it
       reports a configured pin at boot as NOT armed and records it.
 
 config KILL_SWITCH_PRIORITY
@@ -323,7 +378,8 @@ config HUNG_DETECT
       HUNG_TASK_TIMEOUT_MS with no context switch in between: a synchronous
       IPC call whose reply has not come, or a wait on a lock or futex whose
       owner is known to the wait graph. A server waiting for
-      calls, an idle worker, an event or a ring wait and a timed sleep have
+      calls, an accepted terminal read waiting indefinitely for console input,
+      an idle worker, an event or a ring wait and a timed sleep have
       no owner and are never reported, however long they last.
 
       A stuck CPU is one that stayed in the kernel for HUNG_CPU_TIMEOUT_MS
@@ -342,7 +398,7 @@ choice
     prompt "Hung task / stuck CPU: action after the report"
     depends on HUNG_DETECT
     default HUNG_ACTION_SAFE_STOP if (USE_ROBOT || USE_INDUSTRIAL) && !BUILD_TYPE_DEV
-    default HUNG_ACTION_RESTART if (USE_SERVER || USE_GATEWAY) && !BUILD_TYPE_DEV
+    default HUNG_ACTION_RESTART if (USE_SERVER || USE_GATEWAY || USE_AUTOMOTIVE) && !BUILD_TYPE_DEV
     default HUNG_ACTION_NONE
     help
       What the system does besides the warning and the record. Development
@@ -369,10 +425,11 @@ choice
     config HUNG_ACTION_SAFE_STOP
         bool "Safe stop (latch the e-stop: actuators to their safe state)"
         help
-          Any report latches the e-stop (azos_actuation::gate::latch_and_stop):
+          Any report latches the e-stop (azos_actuation::fault_stop):
           the actuators go to their safe state and stay there until an
-          operator's signed release. For a machine that must not keep
-          moving while part of it does not answer.
+          operator's signed release. A vehicle in the air lands first, with
+          its motors on, and is latched once it is disarmed. For a machine
+          that must not keep moving while part of it does not answer.
 
 endchoice
 
@@ -395,21 +452,22 @@ config HUNG_TASK_TIMEOUT_MS
     int "Hung task: blocked with no switch for this long (ms)"
     depends on HUNG_DETECT
     range 1000 3600000
-    default 2000 if (USE_ROBOT || USE_INDUSTRIAL) && !BUILD_TYPE_DEV
+    default 2000 if (USE_ROBOT || USE_INDUSTRIAL || USE_AUTOMOTIVE) && !BUILD_TYPE_DEV
     default 30000
     help
       How long a task may sit on a wait with an owner, with no context
       switch, before it is reported (once per hang). The scan runs every
       sys-wdt pass, so the report comes up to one pass (WDT_PASS_MS) later.
       Development builds wait longer for the reason HUNG_ACTION gives. A
-      robot or an industrial machine answers within seconds or is stopped.
+      robot, an industrial machine or a vehicle answers within seconds or is
+      stopped or degraded.
       No cost: a compare in the sys-wdt pass.
 
 config HUNG_CPU_TIMEOUT_MS
     int "Stuck CPU: in the kernel with no progress for this long (ms)"
     depends on HUNG_DETECT
     range 1000 3600000
-    default 2000 if (USE_ROBOT || USE_INDUSTRIAL) && !BUILD_TYPE_DEV
+    default 2000 if (USE_ROBOT || USE_INDUSTRIAL || USE_AUTOMOTIVE) && !BUILD_TYPE_DEV
     default 10000
     help
       How long a CPU may run kernel code without one kernel entry, exit,

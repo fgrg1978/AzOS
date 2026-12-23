@@ -7,7 +7,8 @@
 tests/host/board-tests/src/lib.rs	7
 tests/host/dtb-tests/src/device_nodes.rs	26
 tests/host/dtb-tests/src/hwcap_isa.rs	1
-tests/host/dtb-tests/src/lib.rs	87
+tests/host/dtb-tests/src/lib.rs	85
+tests/host/dtb-tests/src/placement.rs	1
 tests/host/energy-tests/src/apply.rs	7
 tests/host/energy-tests/src/assertion.rs	7
 tests/host/energy-tests/src/cpuid.rs	20

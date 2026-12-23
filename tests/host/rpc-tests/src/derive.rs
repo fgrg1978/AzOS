@@ -58,7 +58,7 @@ fn tokens_with_different_caveats_get_different_warrants() {
         ],
     );
     let st = w.b.st.borrow();
-    let handles: Vec<u32> = st.derives.iter().map(|d| d.0).collect();
+    let handles: Vec<azos_abi::cap::HandleWord> = st.derives.iter().map(|d| d.0).collect();
     assert_eq!(handles.len(), 4);
     assert!(handles.windows(2).all(|p| p[0] != p[1]) && st.warrants().len() == 4, "four warrants");
     assert_eq!(w.b.svc.borrow().reads, 5, "and every call ran");

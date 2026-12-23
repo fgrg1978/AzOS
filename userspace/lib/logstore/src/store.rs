@@ -41,8 +41,8 @@ impl Files {
 pub const START_FRESH: &[u8] = b"start: from the oldest record in the ring";
 
 pub trait Vol {
-    /// Stream NUL-terminated `name` to `f`. False when it cannot be opened.
-    fn read_file(&mut self, name: &[u8], f: &mut dyn FnMut(&[u8])) -> bool;
+    /// Stream NUL-terminated `name` to `f`. `Ok(false)` when there is no such file, `Err` when it could not be read to its end.
+    fn read_file(&mut self, name: &[u8], f: &mut dyn FnMut(&[u8])) -> Result<bool, ()>;
     /// Append `data` to NUL-terminated `name`, emptying it when `truncate`. True means durable (`fsync`).
     fn append(&mut self, name: &[u8], truncate: bool, data: &[u8]) -> bool;
 }
@@ -81,8 +81,8 @@ impl Scan {
     const EMPTY: Scan = Scan { size: 0, serial: None, tail: None, seam: false };
 }
 
-/// False when `slot` cannot be opened. Fills `s` in place so the line buffer stays on the caller's stack.
-fn scan<V: Vol>(vol: &mut V, files: &Files, slot: u8, s: &mut Scan) -> bool {
+/// `Ok(false)` when `slot` has no file. Fills `s` in place so the line buffer stays on the caller's stack.
+fn scan<V: Vol>(vol: &mut V, files: &Files, slot: u8, s: &mut Scan) -> Result<bool, ()> {
     let mut lines = Lines::new();
     *s = Scan::EMPTY;
     let mut first = true;
@@ -136,6 +136,8 @@ pub struct Store {
     size: u64,
     keep: u8,
     limit: u64,
+    /// Slots whose file could not be read at recovery. It may be the newest, so this run never empties one.
+    held: u16,
 }
 
 impl Store {
@@ -145,9 +147,16 @@ impl Store {
         let keep = keep.clamp(1, wire::FILE_SLOTS_MAX as u8);
         let (mut s, mut p) = (Scan::EMPTY, Scan::EMPTY);
         let mut best: Option<(u8, u64)> = None;
+        let mut held = 0u16;
         for slot in 0..keep {
-            if !scan(vol, files, slot, &mut p) {
-                continue;
+            match scan(vol, files, slot, &mut p) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(()) => {
+                    // Canary: a file that cannot be read is no file.
+                    held |= u16::from(!cfg!(feature = "canary-logd-unread-slot-emptied")) << slot;
+                    continue;
+                }
             }
             let Some(serial) = p.serial else { continue };
             if best.map_or(true, |b| serial > b.1) {
@@ -156,7 +165,7 @@ impl Store {
             }
         }
         let Some((slot, serial)) = best else {
-            return (Store { files: *files, slot: 0, serial: 0, size: 0, keep, limit }, None);
+            return (Store { files: *files, slot: 0, serial: 0, size: 0, keep, limit, held }, None);
         };
         // A source with no line in the newest file (rotated a moment ago, or rare) is filled from older files, newest first.
         // The ring's oldest record would write those lines twice.
@@ -176,7 +185,7 @@ impl Store {
             }
             let Some(want) = serial.checked_sub(back).filter(|&w| w > 0) else { break };
             // Serial n was written to slot (n - 1) % keep: the files rotate in order.
-            if !scan(vol, files, ((want - 1) % u64::from(keep)) as u8, &mut p) || p.serial != Some(want) {
+            if scan(vol, files, ((want - 1) % u64::from(keep)) as u8, &mut p) != Ok(true) || p.serial != Some(want) {
                 break;
             }
             crossed = p.seam;
@@ -189,15 +198,23 @@ impl Store {
             tail.last_security = tail.last_security.or(p.last_security);
         }
         let any = tail.rec.is_some() || tail.last_decision.is_some() || tail.last_telemetry.is_some() || tail.last_security.is_some();
-        (Store { files: *files, slot, serial, size: s.size, keep, limit }, if any { s.tail } else { None })
+        (Store { files: *files, slot, serial, size: s.size, keep, limit, held }, if any { s.tail } else { None })
     }
 
     /// Append `batch`. Opens the next file when it would not fit, with the opening line at timebase tick `ts` (in `hz`).
-    /// False when the volume refused. The state then says what is on it.
+    /// False when the volume refused, or no slot is free of a file that could not be read. The state then says what is on it.
     pub fn write<V: Vol>(&mut self, vol: &mut V, batch: &[u8], ts: u64, hz: u64) -> bool {
         if self.serial == 0 || (self.size > 0 && self.size + batch.len() as u64 > self.limit) {
-            let slot = if self.serial == 0 { 0 } else { (self.slot + 1) % self.keep };
-            let serial = self.serial + 1;
+            let mut slot = if self.serial == 0 { 0 } else { (self.slot + 1) % self.keep };
+            let mut serial = self.serial + 1;
+            // A slot passed over takes its serial with it: a file's serial says its slot.
+            while self.held & 1 << slot != 0 {
+                if serial > self.serial + u64::from(self.keep) {
+                    return false;
+                }
+                slot = (slot + 1) % self.keep;
+                serial += 1;
+            }
             let mut msg = [0u8; 24];
             let n = wire::file_head(serial, &mut msg);
             let rec = wire::Record::make(0, ts, wire::LEVEL_INFO, 0, 0, STORE_MODULE, &msg[..n]);

@@ -7,6 +7,7 @@ use azos_behavior::companion_protocol::*;
 use azos_behavior::logger;
 use azos_behavior::safety;
 use azos_records::kprintln;
+use azos_syscall::authority_host::StopTaken;
 
 azos_common::ro_hook! {
     static BUZZER_BEEP_FN: fn() -> bool;
@@ -25,11 +26,12 @@ pub fn set_buzzer(beep: fn() -> bool, siren: fn() -> bool, off: fn() -> bool) {
     BUZZER_OFF_FN.set(off);
 }
 
-pub fn submitted(kind: u8, payload: &[u8], _tid: u32) {
-    authority_frame(kind, payload);
+pub fn submitted(kind: u8, payload: &[u8], _tid: u32) -> StopTaken {
+    authority_frame(kind, payload)
 }
 
-pub fn authority_frame(kind: u8, payload: &[u8]) {
+/// What a stop frame did, `NotTaken` for the other kinds and for a refused frame.
+pub fn authority_frame(kind: u8, payload: &[u8]) -> StopTaken {
     let contained = azos_caps::cap::degraded_active();
     let body = match relax_body_len(kind, payload, contained, azos_caps::cap::degrade_level()) {
         None => payload,
@@ -38,7 +40,7 @@ pub fn authority_frame(kind: u8, payload: &[u8]) {
             None => {
                 safety::record_unsigned_relax(kind, payload.first().copied().unwrap_or(0));
                 azos_records::kwarn!("[COMPANION] frame 0x{:02x} refused: relaxing needs the operator's warrant", kind);
-                return;
+                return StopTaken::NotTaken;
             }
         },
     };
@@ -61,10 +63,14 @@ pub fn authority_frame(kind: u8, payload: &[u8]) {
             }
         }
         PKT_ESTOP => {
-            if azos_actuation::estop::estop_stop(0, 0) {
-                azos_records::kwarn!("[COMPANION] ESTOP received — motors stopped");
-                let _ = logger::log_safety_violation_durable(logger::SAFETY_ESTOP, 0, 0);
+            use azos_actuation::fault_stop::{self, Outcome};
+            let did = fault_stop::by_companion();
+            match did {
+                Outcome::Stopped => azos_records::kwarn!("[COMPANION] ESTOP received — motors stopped"),
+                Outcome::Landing { first: true } => azos_records::kwarn!("[COMPANION] ESTOP received in the air — landing, latched once down"),
+                Outcome::Held | Outcome::Landing { first: false } => {}
             }
+            return StopTaken::of(did.is_landing());
         }
         PKT_DEGRADE => degrade(body),
         PKT_LINK_STATE => link_state(body),
@@ -88,6 +94,7 @@ pub fn authority_frame(kind: u8, payload: &[u8]) {
         }
         _ => logger::log_safety_violation(logger::SAFETY_UNKNOWN_PKT, kind, payload.len() as u32),
     }
+    StopTaken::NotTaken
 }
 
 /// The first `n` bytes, once the nonce and signature that follow verify for `kind` and exactly those bytes.

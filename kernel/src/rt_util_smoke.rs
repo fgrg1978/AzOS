@@ -173,17 +173,15 @@ static STATS: [JobStats; SLOTS] = [const { JobStats::new() }; SLOTS];
 /// One task of a phase.
 #[derive(Clone, Copy)]
 struct Spec { q_us: u64, t_us: u64, d_us: u64, work: u64, prio: u32, hart: usize, offset: u64, end: u64 }
-static mut SPECS: [Option<Spec>; SLOTS] = [None; SLOTS];
+static SPECS: azos_sync::SpinLock<[Option<Spec>; SLOTS]> = azos_sync::SpinLock::new([None; SLOTS]);
 
 /// Written by the spawning task before a phase starts, read by the phase's tasks.
 fn spec(slot: usize) -> Option<Spec> {
-    // SAFETY: no writer runs while a phase is read.
-    unsafe { (*core::ptr::addr_of!(SPECS))[slot] }
+    SPECS.lock_irqsave()[slot]
 }
 
 fn set_spec(slot: usize, s: Option<Spec>) {
-    // SAFETY: only the spawning task writes, before the phase's tasks run.
-    unsafe { (*core::ptr::addr_of_mut!(SPECS))[slot] = s };
+    SPECS.lock_irqsave()[slot] = s;
 }
 
 fn us(us: u64) -> u64 {

@@ -4,6 +4,7 @@
 //! What each op needs is `azos_caps::authority_policy`'s table, the one the console checks its commands against: `READ` observes, `WRITE` changes.
 
 use crate::outcome::Out;
+use crate::stop::StopTaken;
 use azos_idl::azos_interface;
 
 /// The interface id of `Flight` (ASCII "FLGT").
@@ -27,12 +28,12 @@ const _: () = assert!(KEY_MAX as u64 == azos_abi::families::CONFIG_KEY_MAX);
 /// Longest value (bytes).
 pub const VALUE_MAX: usize = VALUE_WORDS * 8;
 
-#[azos_interface(id = 0x464C_4754, level = 1)]
+#[azos_interface(id = 0x464C_4754, level = 2)]
 pub trait Flight {
-    /// Arm the flight controller and the ESCs (`flight arm`). Needs `WRITE`.
+    /// Arm the flight controller and the ESCs (`flight arm`). `UNSUPPORTED` for a robot that is not a drone, `NO_RESOURCE` on a board where no stop pin is read. Needs `WRITE`.
     fn arm(&mut self) -> Out<()>;
-    /// Disarm (`flight disarm`). Needs `WRITE`.
-    fn disarm(&mut self) -> Out<()>;
+    /// Disarm (`flight disarm`): [`StopTaken::Stopped`]. A drone in the air lands instead ([`StopTaken::Landing`]): only a person's stop cuts it there. `FAULT` when an ESC refused its zero. Needs `WRITE`.
+    fn disarm(&mut self) -> Out<StopTaken>;
 }
 
 #[azos_interface(id = 0x4245_4856, level = 1)]

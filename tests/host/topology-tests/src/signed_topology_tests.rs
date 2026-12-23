@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
 use azos_abi::cap::CapKind;
-use azos_topology::device_record::{topo_floor_decode, topo_floor_encode};
+use azos_topology::device_record::{topo_floor_decode, topo_floor_encode, FloorStep, PendingFloor, StoredFloor, FLOOR_UNKNOWN};
 use azos_topology::emit::{emit_caps, emit_sched, first_difference, EMIT_FORMAT};
 use azos_topology::parser::cap_kind_word;
 use azos_topology::signed::{
@@ -15,26 +15,28 @@ use ed25519_dalek::{Signer, SigningKey};
 const DEV: [u8; 16] = [0xd0; 16];
 const OTHER: [u8; 16] = [0x0e; 16];
 
-fn builtin() -> Box<Topology<'static>> {
+pub(crate) fn builtin() -> Box<Topology<'static>> {
     let mut t = Box::new(Topology::empty());
     azos_topology::fill_default_minimal(&mut t);
     // A signed topology with the SSH server's row enrols a user.
     if azos_topology::builder::SSHD_ROW {
-        t.push_login(azos_topology::MaybeStr::from_bytes(b"alice"), &[[7u8; 32]]).unwrap();
+        t.push_login(azos_topology::MaybeStr::from_bytes(b"alice"), 1, &[[7u8; 32]]).unwrap();
     }
     t
 }
 
 /// The built-in topology as (CAPS.TOM, SCHED.TOM), bound to `device` and
 /// `counter` and to its own SCHED.TOM.
-fn emitted_bound(t: &Topology<'_>, device: Option<[u8; 16]>, counter: Option<u64>) -> (String, String) {
+pub(crate) fn emitted_bound(t: &Topology<'_>, device: Option<[u8; 16]>, counter: Option<u64>) -> (String, String) {
     let mut sched = String::new();
     emit_sched(t, &mut sched).expect("emit SCHED.TOM");
     let b = Binding {
+        dtb: None,
         format: EMIT_FORMAT,
         minor: 0,
         device,
         counter,
+        floor_now: false,
         sched_sha256: Some(azos_crypto::sha256::sha256(sched.as_bytes())),
     };
     let mut caps = String::new();
@@ -46,7 +48,7 @@ fn emitted(t: &Topology<'_>) -> (String, String) {
     emitted_bound(t, Some(DEV), Some(1))
 }
 
-fn key() -> SigningKey {
+pub(crate) fn key() -> SigningKey {
     SigningKey::from_bytes(&[0x5a; 32])
 }
 
@@ -80,7 +82,8 @@ fn builtin_topology_round_trips_through_its_emitted_text() {
 fn first_difference_sees_a_changed_priority() {
     let built = builtin();
     let (caps, sched) = emitted(&built);
-    let caps = caps.replacen("priority = 0", "priority = 1", 1);
+    let line = caps.lines().find(|l| l.starts_with("priority = ")).expect("a task priority");
+    let caps = caps.replacen(line, if line == "priority = 1" { "priority = 2" } else { "priority = 1" }, 1);
     let mut parsed = Box::new(Topology::empty());
     parse_sched(sched.as_bytes(), &mut parsed).unwrap();
     parse_caps(caps.as_bytes(), &mut parsed).unwrap();
@@ -95,8 +98,9 @@ fn every_cap_kind_word_parses_back_to_its_kind() {
     for raw in 0u8..64 {
         let Some(kind) = CapKind::from_raw(raw) else { continue };
         let Some(word) = cap_kind_word(kind) else { continue };
-        let (target, perm) = if kind == CapKind::Node { ("T.ELF", "x") } else { ("t", "r") };
-        let text = format!("[task.x]\ncaps = [\n    {{ kind = \"{word}\", target = \"{target}\", perm = \"{perm}\" }},\n]\n");
+        let (target, perm) = match kind { CapKind::Node => ("T.ELF", "x"), CapKind::Net => ("connect", "rw"), _ => ("t", "r") };
+        let minor = azos_topology::parser::CAPS_FORMAT_MINOR;
+        let text = format!("format = \"1.{minor}\"\n[task.x]\ncaps = [\n    {{ kind = \"{word}\", target = \"{target}\", perm = \"{perm}\" }},\n]\n");
         let mut t = Box::new(Topology::empty());
         parse_sched(sched, &mut t).unwrap();
         parse_caps(text.as_bytes(), &mut t).unwrap_or_else(|e| panic!("{word}: {e:?}"));
@@ -124,8 +128,8 @@ fn signed_bound_pair_loads_and_equals_the_builtin_topology() {
 fn tampered_caps_is_refused_by_its_signature() {
     let (caps, sched) = emitted(&builtin());
     let sig = crate::topo_rows::dsig(key().sign(caps.as_bytes()).to_bytes());
-    let tampered = caps.replacen("priority = 16", "priority = 17", 1);
-    assert_ne!(tampered, caps, "the built-in topology has a priority-16 row to tamper with");
+    let tampered = caps.replacen("priority = 17", "priority = 18", 1);
+    assert_ne!(tampered, caps, "the built-in topology has a priority-17 row to tamper with");
     let mut probe = Box::new(Topology::empty());
     parse_sched(sched.as_bytes(), &mut probe).unwrap();
     parse_caps(tampered.as_bytes(), &mut probe).expect("the tampered file still parses");
@@ -246,6 +250,132 @@ fn the_topology_floor_record_round_trips() {
     assert_eq!(topo_floor_decode(&sector), None, "a torn record is no record");
 }
 
+#[test]
+fn stored_floor_tells_damage() {
+    let mut sector = [0u8; 512];
+    sector[100] = 7;
+    assert_eq!(StoredFloor::of(Some(&sector)), StoredFloor::Unset, "the account record beside it does not count");
+    sector[..17].copy_from_slice(&topo_floor_encode(5));
+    assert_eq!(StoredFloor::of(Some(&sector)), StoredFloor::At(5));
+    for byte in 0..17 {
+        let mut torn = sector;
+        torn[byte] ^= 1;
+        assert_eq!(StoredFloor::of(Some(&torn)), StoredFloor::Unreadable, "byte {byte}");
+    }
+    assert_eq!(StoredFloor::of(Some(&sector[..16])), StoredFloor::Unreadable);
+    assert_eq!(StoredFloor::of(None), StoredFloor::Unreadable, "a read that failed");
+}
+
+/// Above General an unknown floor admits no counter; in General it is 0. Canary `topo-floor-unreadable-canary`: 0 in both.
+#[test]
+fn unreadable_floor_refuses_every_counter() {
+    for (counter, stored) in [1, 9, u64::MAX].into_iter().flat_map(|c| [(c, StoredFloor::Unreadable), (c, StoredFloor::Unset)]) {
+        let (caps, sched) = emitted_bound(&builtin(), Some(DEV), Some(counter));
+        assert_eq!(load(&caps, &sched, &ctx(stored.judged_by(true))), Err(SignedRefusal::FloorUnreadable), "{stored:?} counter {counter}");
+        assert_eq!(load(&caps, &sched, &ctx(stored.judged_by(false))), Ok(Some(counter)));
+    }
+    let (caps, sched) = emitted(&builtin());
+    let unprov = DeviceContext { device_id: None, ..ctx(FLOOR_UNKNOWN) };
+    assert_eq!(load(&caps, &sched, &unprov), Err(SignedRefusal::Unprovisioned), "no device id is said first");
+}
+
+#[test]
+fn known_floor_ignores_the_policy() {
+    for refuse in [false, true] {
+        assert_eq!(StoredFloor::At(0).judged_by(refuse), 0, "what provisioning writes");
+        assert_eq!(StoredFloor::At(4).judged_by(refuse), 4);
+    }
+}
+
+/// The stored floor as the device holds it between boots, and the two moves a boot makes on it.
+struct Volume {
+    floor: u64,
+    pending: PendingFloor,
+}
+
+impl Volume {
+    fn boot(&mut self, counter: u64) -> Result<Option<u64>, SignedRefusal> {
+        let (caps, sched) = emitted_bound(&builtin(), Some(DEV), Some(counter));
+        let admitted = load(&caps, &sched, &ctx(self.floor))?;
+        if let Some(c) = admitted {
+            match self.pending.admit(self.floor, c, true) {
+                FloorStep::Raise(c) => self.floor = c,
+                FloorStep::Hold(_) | FloorStep::Keep => {}
+            }
+        }
+        Ok(admitted)
+    }
+
+    fn boot_good(&mut self) {
+        if let Some(c) = self.pending.commit(self.floor) {
+            self.floor = c;
+        }
+    }
+}
+
+/// A topology that never reaches boot-good leaves the floor where it was: the previous topology still loads on
+/// the next boot, and one older than the stored floor stays refused through the whole window.
+///
+/// **Canary.** `topo-floor-early-canary`: the floor rises at admission.
+#[test]
+fn floor_holds_until_boot_good() {
+    let mut v = Volume { floor: 2, pending: PendingFloor::new() };
+    assert_eq!(v.boot(4), Ok(Some(4)));
+    assert_eq!(v.floor, 2, "the floor rose before boot-good");
+    assert_eq!(v.boot(2), Ok(Some(2)), "the previous topology no longer loads after a boot that was never confirmed");
+    assert_eq!(v.boot(1), Err(SignedRefusal::Replay { counter: 1, floor: 2 }), "a topology below the stored floor was accepted");
+    assert_eq!(v.floor, 2);
+}
+
+/// Boot-good raises the floor to the counter admitted, once; after it the older topology is a replay.
+#[test]
+fn boot_good_raises_admitted_counter() {
+    let mut v = Volume { floor: 1, pending: PendingFloor::new() };
+    assert_eq!(v.boot(3), Ok(Some(3)));
+    v.boot_good();
+    assert_eq!(v.floor, 3);
+    assert_eq!(v.boot(2), Err(SignedRefusal::Replay { counter: 2, floor: 3 }));
+    v.boot_good();
+    assert_eq!(v.floor, 3, "a second boot-good raised it again");
+}
+
+/// The commit never lowers the floor: a floor that moved past the held counter stays where it is, and a
+/// commit with nothing held (a refused boot-good never calls it) changes nothing.
+///
+/// **Canary.** Make `commit` return the held counter whatever the stored floor is: the first assertion fails.
+#[test]
+fn commit_never_lowers_floor() {
+    let p = PendingFloor::new();
+    assert_eq!(p.admit(1, 3, true), FloorStep::Hold(3));
+    assert_eq!(p.commit(5), None);
+    assert_eq!(p.commit(1), None, "a commit took a counter it had already taken");
+    assert_eq!(p.admit(1, 3, true), FloorStep::Hold(3));
+    assert_eq!(p.commit(1), Some(3));
+}
+
+/// The held counter keeps all 64 bits, and a second admission before boot-good replaces it.
+#[test]
+fn held_counter_keeps_high_word() {
+    let p = PendingFloor::new();
+    let wide = (7u64 << 32) | 5;
+    assert_eq!(p.admit(1, wide - 1, true), FloorStep::Hold(wide - 1));
+    assert_eq!(p.admit(1, wide, true), FloorStep::Hold(wide));
+    assert_eq!(p.commit(u64::from(u32::MAX)), Some(wide));
+    assert_eq!(p.commit(0), None);
+}
+
+/// A counter not above the floor raises nothing and holds nothing; without a boot-good path the floor rises at
+/// admission, as it did before.
+#[test]
+fn no_confirmation_raises_at_admission() {
+    let p = PendingFloor::new();
+    assert_eq!(p.admit(4, 4, true), FloorStep::Keep);
+    assert_eq!(p.admit(4, 2, false), FloorStep::Keep);
+    assert_eq!(p.commit(4), None);
+    assert_eq!(p.admit(4, 6, false), FloorStep::Raise(6));
+    assert_eq!(p.commit(4), None, "an unconfirmed boot held a counter that had already been raised");
+}
+
 // REQ-015
 #[test]
 fn the_source_policy_table() {
@@ -281,4 +411,5 @@ fn refusal_codes_name_the_step_and_the_file() {
     assert_eq!(SignedRefusal::Unbound { missing: UNBOUND_DEVICE }.code(), 0xA100_0001);
     assert_eq!(SignedRefusal::Unprovisioned.code(), 0xB000_0000);
     assert_eq!(SignedRefusal::Partition { row: 2, why: 4 }.code(), 0xC100_0204);
+    assert_eq!(SignedRefusal::FloorUnreadable.code(), 0xF000_0000);
 }

@@ -67,6 +67,12 @@ pub(super) fn admit_changed() {
 /// The refusal `admit_fit` gives when other admissions changed the hart under every try: not a verdict on the set.
 const BUSY_RACED: &str = "admission-raced";
 
+/// `cpu` went offline after the request chose among the online harts. Asked with [`ADMIT`] held: a CPU that stops leaves the online
+/// ones first and asks for its load under the same lock after, so one of the two sees the other.
+pub(super) fn cpu_left(cpu: usize) -> bool {
+    cpu >= crate::smp::NUM_ONLINE_CPUS.load(Ordering::Acquire)
+}
+
 pub(super) fn raced(e: Refusal, cause: &mut &'static str) -> Refusal {
     if e == Refusal::Busy {
         *cause = BUSY_RACED;

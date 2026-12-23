@@ -6,7 +6,7 @@
 # file	over
 tests/host/coreutils-tests/src/args_and_paths.rs	5
 tests/host/coreutils-tests/src/fs_tools.rs	26
-tests/host/coreutils-tests/src/misc_tools.rs	8
+tests/host/coreutils-tests/src/misc_tools.rs	7
 tests/host/coreutils-tests/src/text_tools.rs	15
-tests/host/sh-tests/src/lib.rs	19
+tests/host/sh-tests/src/lib.rs	18
 tests/host/shell-tests/src/lib.rs	6

@@ -53,6 +53,7 @@ NODE_CAP = (BLOCK - NODE_HDR) // ENTRY
 NODE_MAGIC = 0x4E585A41
 MIN_DATA_BLOCKS = 16
 MAX_NAME = 255
+MAX_FILE_BYTES = 1 << 62
 ROOT_INO = 1
 KIND_FREE, KIND_FILE, KIND_DIR, KIND_TABLE = 0, 1, 2, 3
 VERITY_MAGIC = b"AZVERITY"
@@ -402,6 +403,8 @@ class Image:
                 raise VolError("unsupported volume (version %d, log2 %d, incompat %#x)"
                                % (version, log2, incompat))
             gen, count = struct.unpack_from("<QQ", b, 24)
+            if count > self.blocks:
+                continue
             free_head, slots, used = struct.unpack_from("<QQQ", b, 88)
             key_alg, = struct.unpack_from("<I", b, 192)
             if key_alg:
@@ -435,14 +438,22 @@ class Image:
         if level > 3 or count > INLINE_CAP:
             raise VolError("bad extent root in inode %d" % owner)
         out = []
+        end, room = 0, self.geo.block_count - self.geo.data_start
 
         def walk(entries, lvl):
+            nonlocal end, room
             for i in range(entries[1]):
                 raw = entries[0][i * ENTRY:(i + 1) * ENTRY]
                 if lvl == 0:
                     f, d, n, flags, g = struct.unpack("<QQIIQ", raw)
                     if flags or n == 0:
                         raise VolError("unsupported extent in inode %d" % owner)
+                    if d < self.geo.data_start or d + n > self.geo.block_count:
+                        raise VolError("extent of inode %d outside the data area" % owner)
+                    room -= n
+                    if f < end or room < 0:
+                        raise VolError("extents of inode %d out of order or larger than the volume" % owner)
+                    end = f + n
                     out.append((f, d, n))
                     for b in range(d, d + n):
                         used.add(b)
@@ -457,6 +468,16 @@ class Image:
                     walk((node[NODE_HDR:], ncount), lvl - 1)
 
         walk((rec[64:64 + INLINE_CAP * ENTRY], count), level)
+        size, kind = struct.unpack_from("<Q", rec, 8)[0], rec[52]
+        if size > MAX_FILE_BYTES or end * BLOCK > MAX_FILE_BYTES:
+            raise VolError("inode %d: file too large" % owner)
+        if kind in (KIND_DIR, KIND_TABLE):
+            if kind == KIND_DIR and size % BLOCK:
+                raise VolError("inode %d: directory size" % owner)
+            if sum(n for _, _, n in out) != end:
+                raise VolError("inode %d: metadata file hole" % owner)
+            if end != div_ceil(size, BLOCK):
+                raise VolError("inode %d: metadata file length" % owner)
         return out
 
     def read_file(self, exts, size):
@@ -490,11 +511,17 @@ def verify(image, verity_root=None):
         if rec[52] != KIND_FREE:
             recs[ino] = rec
     listing = {}
+    named = set()
 
     def load(ino):
         rec = recs[ino]
         fsize = struct.unpack_from("<Q", rec, 8)[0]
         exts = img.extents(rec, ino, used)
+        if fsize > img.geo.block_count * BLOCK:
+            for _, d, n in exts:
+                for b in range(d, d + n):
+                    img.block(b)
+            return rec, fsize, None
         return rec, fsize, img.read_file(exts, fsize)
 
     def walk(ino, prefix):
@@ -513,12 +540,16 @@ def verify(image, verity_root=None):
                     path = prefix + "/" + os.fsdecode(name)
                     if child not in recs or recs[child][52] != kind:
                         raise VolError("%s names a missing or mistyped inode" % path)
+                    if child == ROOT_INO or child in named:
+                        raise VolError("%s: inode %d is named twice" % (path, child))
+                    named.add(child)
                     if kind == KIND_DIR:
                         listing[path] = ("dir", "-")
                         walk(child, path)
                     else:
                         _, csize, cdata = load(child)
-                        listing[path] = (str(csize), hashlib.sha256(cdata).hexdigest())
+                        # A sparse file larger than the volume: its blocks are checked, its holes are not hashed.
+                        listing[path] = (str(csize), "-" if cdata is None else hashlib.sha256(cdata).hexdigest())
                 pos += rec_len
 
     if ROOT_INO not in recs or recs[ROOT_INO][52] != KIND_DIR:

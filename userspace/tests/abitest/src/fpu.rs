@@ -129,6 +129,7 @@ fn neon_fill_syscall_check(p: u64, fpcr: u64, nr: u64, a0: u64, a1: u64) -> (isi
             acc = inout(reg) acc,
             inout("x0") a0 as isize => rc,
             in("x1") a1,
+            in("x2") 0u64, in("x3") 0u64, in("x4") 0u64, in("x5") 0u64,
             in("x8") nr,
             out("x10") _, out("x11") _, out("x12") _,
             out("v0") _,
@@ -246,14 +247,18 @@ pub(crate) fn check_neon_state_is_per_task() {
 #[cfg(target_arch = "x86_64")]
 fn sse_fill_syscall_check(p: u64, rc: u32, nr: u64, a0: u64, a1: u64) -> (isize, u64) {
     const MXCSR_DEFAULT: u32 = 0x1F80;
-    let input: [u64; 32] = core::array::from_fn(|k| p + (k / 2) as u64);
-    let mut output = [0u64; 32];
-    let mx_in: u32 = MXCSR_DEFAULT | rc;
-    let mut mx_out: u32 = 0;
+    // Past the XMM words: the MXCSR to load, then the default to put back. The argument registers the call
+    // does not name are zero, so the block has three registers left for its pointers.
+    let input: [u64; 34] = core::array::from_fn(|k| match k {
+        32 => u64::from(MXCSR_DEFAULT | rc),
+        33 => u64::from(MXCSR_DEFAULT),
+        _ => p + (k / 2) as u64,
+    });
+    let mut output = [0u64; 33];
     let rv: isize;
     unsafe {
         core::arch::asm!(
-            "ldmxcsr [{mxi}]",
+            "ldmxcsr [{i} + 256]",
             "movdqu xmm0, [{i} + 0]",
             "movdqu xmm1, [{i} + 16]",
             "movdqu xmm2, [{i} + 32]",
@@ -289,17 +294,15 @@ fn sse_fill_syscall_check(p: u64, rc: u32, nr: u64, a0: u64, a1: u64) -> (isize,
             "movdqu [{o} + 208], xmm13",
             "movdqu [{o} + 224], xmm14",
             "movdqu [{o} + 240], xmm15",
-            "stmxcsr [{mxo}]",
-            "ldmxcsr [{mxd}]",
+            "stmxcsr [{o} + 256]",
+            "ldmxcsr [{i} + 264]",
             entry = in(reg) azos_abi::vdso::syscall_entry(nr),
             i = in(reg) input.as_ptr(),
             o = in(reg) output.as_mut_ptr(),
-            mxi = in(reg) &mx_in,
-            mxo = in(reg) &mut mx_out,
-            mxd = in(reg) &MXCSR_DEFAULT,
             inlateout("rax") nr as isize => rv,
             in("rdi") a0,
             in("rsi") a1,
+            in("rdx") 0u64, in("r10") 0u64, in("r8") 0u64, in("r9") 0u64,
             // Not late: `syscall` writes them, and the pointers above are
             // read after it.
             out("rcx") _,
@@ -324,10 +327,7 @@ fn sse_fill_syscall_check(p: u64, rc: u32, nr: u64, a0: u64, a1: u64) -> (isize,
             options(nostack),
         );
     }
-    let mut acc = (mx_out ^ mx_in) as u64;
-    for k in 0..32 {
-        acc |= output[k] ^ input[k];
-    }
+    let acc = output.iter().zip(&input).fold(0, |acc, (o, i)| acc | (o ^ i));
     (rv, acc)
 }
 

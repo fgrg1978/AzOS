@@ -35,8 +35,6 @@ the `--report` total at the release commit.
   unsafe_budget.py --report     per-crate table and total
   unsafe_budget.py --self-test  the tool's own canaries, on fixtures
 """
-import area_tables
-
 import bisect
 import json
 import os
@@ -47,6 +45,7 @@ import tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
 import azos_tools  # noqa: E402
+import area_tables  # noqa: E402
 
 ROOT = azos_tools.ROOT
 BASELINE = "tools/lint/unsafe_budget.tsv"
@@ -196,6 +195,45 @@ def _skip_item(toks, i, test_mods):
 
 # Attributes the unsafe_code lint flags without an `unsafe(..)` wrapper (edition 2021), bare or in a cfg_attr.
 _UNSAFE_ATTR = re.compile(r"(?:^|[(,])(?:no_mangle(?=$|[,)])|export_name=|link_section=)")
+_ABOVE = re.compile(r"(?://|/\*|\*(?:/|\s|$)|#!?\[)")
+RULE = ("undoc", "bare")
+
+
+def documented(src, at):
+    """The `unsafe` at offset `at` has a `SAFETY:` comment, read as
+    clippy::undocumented_unsafe_blocks reads it: before it on its line, or in the
+    unbroken run of comment and attribute lines right above that line."""
+    start = src.rfind("\n", 0, at) + 1
+    if "SAFETY:" in src[start:at].upper():
+        return True
+    while start:
+        prev = src.rfind("\n", 0, start - 1) + 1
+        line = src[prev:start - 1].strip()
+        if not _ABOVE.match(line):
+            return False
+        if "SAFETY:" in line.upper():
+            return True
+        start = prev
+    return False
+
+
+def bare_body(toks, i):
+    """toks[i] is the name of an `unsafe fn`: its body holds no `unsafe` block (a
+    declaration without a body is not bare)."""
+    depth = 0
+    while i < len(toks):
+        t = toks[i]
+        if t[0] == "p" and t[1] in "([":
+            depth += 1
+        elif t[0] == "p" and t[1] in ")]":
+            depth -= 1
+        elif t == ("p", ";") and depth == 0:
+            return False
+        elif t == ("p", "{") and depth == 0:
+            end = _match(toks, i, "{", "}")
+            return not any(toks[k] == ("id", "unsafe") and toks[k + 1] == ("p", "{") for k in range(i + 1, end - 1))
+        i += 1
+    return False
 
 
 def _is_test_attr(body):
@@ -205,11 +243,14 @@ def _is_test_attr(body):
 
 def count(src):
     """-> (counts dict, set of `#[cfg(test)] mod x;` names, whole-file-is-test flag,
-    code lines). Code lines are the source lines on which a token outside a test
-    item starts: blank lines, comments and tests do not count."""
+    code lines, rule dict). Code lines are the source lines on which a token outside a test
+    item starts: blank lines, comments and tests do not count. The rule dict holds
+    `undoc`, the unsafe blocks and impls without documented(), and `bare`, the
+    unsafe fns whose body is bare_body()."""
     pos = []
     toks = lex(src, pos)
     c = dict.fromkeys(FIELDS, 0)
+    rule = dict.fromkeys(RULE, 0)
     test_mods = set()
     skipped = []  # [from, to) token ranges of test items
     plain_mods = set()
@@ -227,7 +268,7 @@ def count(src):
                 body = "".join(x[1] for x in toks[j + 1:end - 1])
                 if _is_test_attr(body) and inner:
                     if file_level:
-                        return c, test_mods, True, 0
+                        return c, test_mods, True, 0, rule
                 elif _is_test_attr(body):
                     # the attributes that follow belong to the same item
                     first, i = i, end
@@ -250,14 +291,16 @@ def count(src):
         if t == ("id", "unsafe"):
             a = toks[i + 1] if i + 1 < n else ("", "")
             b = toks[i + 2] if i + 2 < n else ("", "")
-            d = toks[i + 3] if i + 3 < n else ("", "")
             if a == ("p", "{"):
                 c["blocks"] += 1
+                rule["undoc"] += not documented(src, pos[i])
             elif a == ("id", "fn"):
                 if b[0] == "id":  # a definition, not `unsafe fn(..)`
                     c["fns"] += 1
+                    rule["bare"] += bare_body(toks, i + 2)
             elif a in (("id", "impl"), ("id", "trait")):
                 c["impls"] += 1
+                rule["undoc"] += a == ("id", "impl") and not documented(src, pos[i])
             elif a == ("id", "extern"):
                 abi = 2 if b[0] == "str" else 1
                 nxt = toks[i + 1 + abi] if i + 1 + abi < n else ("", "")
@@ -266,8 +309,9 @@ def count(src):
                     c["blocks"] += 1
                 elif nxt == ("id", "fn") and after[0] == "id":
                     c["fns"] += 1
+                    rule["bare"] += bare_body(toks, i + 2 + abi)
         i += 1
-    return c, test_mods - plain_mods, False, _code_lines(src, pos, skipped)
+    return c, test_mods - plain_mods, False, _code_lines(src, pos, skipped), rule
 
 
 def _code_lines(src, pos, skipped):
@@ -340,12 +384,17 @@ def scan(root, kernel=None):
 
 def file_counts(root):
     """-> {path: (FIELDS counts, code lines)} for every tracked non-test .rs file."""
+    return {rel: v[:2] for rel, v in file_scan(root).items()}
+
+
+def file_scan(root):
+    """-> {path: (FIELDS counts, code lines, RULE counts)} for every tracked non-test .rs file."""
     files = tracked_rs(root)
     per_file, excluded = {}, set()
     for rel in files:
         with open(os.path.join(root, rel), encoding="utf-8", errors="replace") as f:
-            counts, test_mods, test_file, lines = count(f.read())
-        per_file[rel] = counts, lines
+            counts, test_mods, test_file, lines, rule = count(f.read())
+        per_file[rel] = counts, lines, rule
         if test_file:
             excluded.add(rel)
         d, base = os.path.dirname(rel), os.path.basename(rel)
@@ -417,21 +466,31 @@ def crate_roots(root, crate):
 
 def has_forbid(src):
     """The source carries the inner attribute `#![forbid(.., unsafe_code, ..)]`."""
+    return has_inner(src, "unsafe_code", ("forbid",))
+
+
+def has_inner(src, lint, levels):
+    """The source carries an inner attribute `#![<level>(.., <lint>, ..)]`, level in `levels`."""
     toks = lex(src)
     for i in range(len(toks) - 2):
         if toks[i] == ("p", "#") and toks[i + 1] == ("p", "!") and toks[i + 2] == ("p", "["):
             body = toks[i + 3:_match(toks, i + 2, "[", "]") - 1]
-            if body[:2] == [("id", "forbid"), ("p", "(")] and ("id", "unsafe_code") in body:
+            if body[:1] and body[0][1] in levels and body[1:2] == [("p", "(")] and ("id", lint) in body:
                 return True
     return False
 
 
 def forbids_unsafe(root, crate):
     """Every root of the crate forbids unsafe code (a crate with no root does not)."""
+    return roots_carry(root, crate, "unsafe_code", ("forbid",))
+
+
+def roots_carry(root, crate, lint, levels):
+    """Every root of the crate carries has_inner(lint, levels) (a crate with no root does not)."""
     roots = crate_roots(root, crate)
     for r in roots:
         with open(os.path.join(root, r), encoding="utf-8", errors="replace") as f:
-            if not has_forbid(f.read()):
+            if not has_inner(f.read(), lint, levels):
                 return False
     return bool(roots)
 
@@ -722,6 +781,25 @@ def self_test():
     eq("deny is not forbid", has_forbid("#![deny(unsafe_code)]"), False)
     eq("commented forbid", has_forbid("// #![forbid(unsafe_code)]\n"), False)
     eq("outer forbid", has_forbid("#[forbid(unsafe_code)]\nfn f() {}"), False)
+    eq("deny unsafe op", has_inner("#![deny(unsafe_op_in_unsafe_fn)]", "unsafe_op_in_unsafe_fn", ("deny", "forbid")), True)
+    eq("warn is not deny", has_inner("#![warn(unsafe_op_in_unsafe_fn)]", "unsafe_op_in_unsafe_fn", ("deny", "forbid")), False)
+
+    def rule(src):
+        return tuple(count(src)[4][k] for k in RULE)
+    eq("safety above", rule("fn f() {\n    // SAFETY: p is valid.\n    unsafe { g() }\n}"), (0, 0))
+    eq("safety above let, through attrs and comments", rule(
+        "fn f() {\n    // Safety: aligned.\n    // more\n    #[allow(x)]\n    let v = unsafe { g() };\n}"), (0, 0))
+    eq("safety on the line", rule("fn f() { /* SAFETY: x */ unsafe { g() } }"), (0, 0))
+    eq("blank line breaks it", rule("// SAFETY: x\n\nfn f() { unsafe { g() } }"), (1, 0))
+    eq("code line breaks it", rule("// SAFETY: x\nlet a = 1;\nunsafe { g() }"), (1, 0))
+    eq("trailing comment does not count", rule("unsafe { g() } // SAFETY: x"), (1, 0))
+    eq("undocumented impl, not trait", rule("unsafe impl Send for X {}\nunsafe trait T {}"), (1, 0))
+    eq("SAFETY in a string does not count", rule('let s = "SAFETY:";\nunsafe { g() }'), (1, 0))
+    eq("bare fn", rule("unsafe fn f(p: *const u8) -> u8 { *p }"), (0, 1))
+    eq("wrapped fn", rule("unsafe fn f(p: *const [u8; 2]) -> u8 {\n    // SAFETY: caller.\n    unsafe { (*p)[0] }\n}"), (0, 0))
+    eq("declaration is not bare", rule("trait T { unsafe fn f(&self); }"), (0, 0))
+    eq("bare extern fn", rule('unsafe extern "C" fn f() { g() }'), (0, 1))
+    eq("bare test fn skipped", rule("#[cfg(test)]\nmod t { unsafe fn f() { g() } }"), (0, 0))
 
     # the tree walk: crates, exclusions
     with tempfile.TemporaryDirectory() as root:

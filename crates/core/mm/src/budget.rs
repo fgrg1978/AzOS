@@ -88,6 +88,8 @@ pub struct PageBudget {
     grown: AtomicU32,
     /// The limit as declared, before any growth.
     base: AtomicU32,
+    /// Time the Domain's tasks wait for memory.
+    pub stall: crate::stall::Stall,
 }
 
 /// Pages every Domain's growth past its base may take, together. Growth takes
@@ -235,6 +237,7 @@ impl PageBudget {
             ceiling: AtomicU32::new(0),
             grown: AtomicU32::new(0),
             base: AtomicU32::new(0),
+            stall: crate::stall::Stall::new(),
         }
     }
 
@@ -351,6 +354,13 @@ impl PageBudget {
         last == 0 || now.saturating_sub(last) >= interval
     }
 
+    /// [`aging_due`](Self::aging_due) while the whole system is short of frames: a Domain with no limit or below its `low` is aged too.
+    #[must_use]
+    pub fn aging_due_global(&self, now: u64, interval: u64) -> bool {
+        let last = self.aged.load(Ordering::Relaxed);
+        self.used.load(Ordering::Relaxed) != 0 && (last == 0 || now.saturating_sub(last) >= interval)
+    }
+
     /// Watermarks, and the charge above `low`. What stops being true drops
     /// the Domain's chunks from the age table.
     #[must_use]
@@ -369,13 +379,23 @@ impl PageBudget {
     /// and no storm is open. `locked` and `rt_hart` are arguments so that
     /// rule is one decision, not two call sites.
     pub fn storm_begin(&self, locked: bool, rt_hart: bool) -> Result<(), NoStorm> {
+        self.storm_open(locked, rt_hart, true)
+    }
+
+    /// [`storm_begin`](Self::storm_begin) for system-wide pressure: the charge need not be at `high`, and a Domain with no frame
+    /// limit may be asked. The locked and real-time refusals are the same decision.
+    pub fn storm_begin_global(&self, locked: bool, rt_hart: bool) -> Result<(), NoStorm> {
+        self.storm_open(locked, rt_hart, false)
+    }
+
+    fn storm_open(&self, locked: bool, rt_hart: bool, own_limit: bool) -> Result<(), NoStorm> {
         if locked && !cfg!(feature = "storm-ignore-locked-canary") {
             return Err(NoStorm::Locked);
         }
         if rt_hart {
             return Err(NoStorm::RtHart);
         }
-        if !self.over_high() {
+        if own_limit && !self.over_high() {
             return Err(NoStorm::BelowHigh);
         }
         self.storm
@@ -393,6 +413,12 @@ impl PageBudget {
             return 0;
         }
         self.used.load(Ordering::Relaxed).saturating_sub(self.low.load(Ordering::Relaxed))
+    }
+
+    /// Pages the open storm has stored so far.
+    #[must_use]
+    pub fn storm_stored(&self) -> u32 {
+        self.storm_pages.load(Ordering::Relaxed)
     }
 
     /// A page left the Domain's frames for the pool, `bytes_out` bytes there
@@ -572,6 +598,7 @@ impl PageBudget {
         self.used.store(0, Ordering::Release);
         self.peak.store(0, Ordering::Relaxed);
         self.cut_short.store(false, Ordering::Relaxed);
+        self.stall.reset();
     }
 }
 
@@ -594,12 +621,16 @@ pub enum KmemClass {
     IoRing = 4,
     /// One event port.
     Port = 5,
-    /// A block call's bounce buffer, kernel heap sized by the call's `len`.
+    /// Transient kernel buffers for block I/O and spawn.
     Bounce = 6,
+    /// One 4 KiB spill unit of a Domain's path reserve ([`crate::path_reserve`]).
+    PathSpill = 7,
+    /// One ring-3 interrupt binding of the Domain.
+    IrqBinding = 8,
 }
 
 /// Number of [`KmemClass`] values.
-pub const KMEM_CLASSES: usize = 7;
+pub const KMEM_CLASSES: usize = 9;
 
 impl KmemClass {
     /// Every class, by index.
@@ -612,6 +643,8 @@ impl KmemClass {
         KmemClass::IoRing,
         KmemClass::Port,
         KmemClass::Bounce,
+        KmemClass::PathSpill,
+        KmemClass::IrqBinding,
     ];
 
     /// The class with index `i`.
@@ -625,6 +658,8 @@ impl KmemClass {
             4 => Some(KmemClass::IoRing),
             5 => Some(KmemClass::Port),
             6 => Some(KmemClass::Bounce),
+            7 => Some(KmemClass::PathSpill),
+            8 => Some(KmemClass::IrqBinding),
             _ => None,
         }
     }
@@ -648,11 +683,14 @@ pub struct KmemRefusal {
 /// KiB does not fit in 32 bits as bytes.
 ///
 /// No lock: `charge` is a compare-and-swap on `used`, `discharge` a saturating
-/// subtract, so a caller may charge from under another lock. `used` equals the
-/// sum of the classes: a discharge removes at most what its class holds.
+/// subtract, so a caller may charge from under another lock. `used` and `lent`
+/// are the sum of the classes: a discharge removes at most what its class holds.
 #[derive(Debug, Default)]
 pub struct KmemBudget {
+    /// What the limit is compared with.
     used: AtomicU64,
+    /// What the kernel lent out of a pool of its own ([`Self::lend`]). Apart from `used`, so one compare-and-swap still decides a charge.
+    lent: AtomicU64,
     limit: AtomicU64,
     by_class: [AtomicU64; KMEM_CLASSES],
 }
@@ -661,14 +699,15 @@ impl KmemBudget {
     pub const fn new() -> Self {
         Self {
             used: AtomicU64::new(0),
+            lent: AtomicU64::new(0),
             limit: AtomicU64::new(0),
             by_class: [const { AtomicU64::new(0) }; KMEM_CLASSES],
         }
     }
 
-    /// Bytes held, all classes.
+    /// Bytes held, all classes, loans included.
     #[must_use]
-    pub fn used(&self) -> u64 { self.used.load(Ordering::Acquire) }
+    pub fn used(&self) -> u64 { self.used.load(Ordering::Acquire).saturating_add(self.lent.load(Ordering::Acquire)) }
 
     /// Bytes held by `class`.
     #[must_use]
@@ -723,6 +762,14 @@ impl KmemBudget {
         }
     }
 
+    /// Slot storage for a page already admitted to the frame budget. Only the
+    /// kernel-memory ceiling can refuse the touch. Both ledgers count the frame.
+    pub fn charge_slot_frame(&self, frames: &PageBudget, bytes: u64) -> Result<(), KmemRefusal> {
+        self.charge(KmemClass::PageTable, bytes)?;
+        frames.charge_restore(1);
+        Ok(())
+    }
+
     /// Charge `bytes` whatever the limit says: memory the Domain was promised
     /// (a reserved page's first table). The ledger may pass its limit.
     /// Canary `kmem-promised-refused-canary`: past the limit it is dropped.
@@ -737,6 +784,20 @@ impl KmemBudget {
         let _ = self.used.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |u| Some(u.saturating_add(bytes)));
         let _ = self.by_class[class as usize]
             .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |u| Some(u.saturating_add(bytes)));
+    }
+
+    /// Put `bytes` of a buffer the kernel owns either way on the ledger while the Domain holds it. The limit bounds what
+    /// the Domain makes the kernel allocate, so it neither refuses a loan nor counts it. End it with [`Self::lend_end`].
+    pub fn lend(&self, class: KmemClass, bytes: u64) {
+        self.lent.fetch_add(bytes, Ordering::AcqRel);
+        self.by_class[class as usize].fetch_add(bytes, Ordering::AcqRel);
+    }
+
+    /// `bytes` lent by [`Self::lend`] are back.
+    pub fn lend_end(&self, class: KmemClass, bytes: u64) {
+        for word in [&self.by_class[class as usize], &self.lent] {
+            let _ = word.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |l| Some(l.saturating_sub(bytes)));
+        }
     }
 
     /// Give `bytes` of `class` back; at most what the class holds. Returns the
@@ -764,6 +825,7 @@ impl KmemBudget {
     /// and its slot is being reused. Not for a Domain that is being charged.
     pub fn reset(&self) {
         for c in &self.by_class { c.store(0, Ordering::Relaxed); }
+        self.lent.store(0, Ordering::Relaxed);
         self.used.store(0, Ordering::Release);
         self.limit.store(0, Ordering::Relaxed);
     }

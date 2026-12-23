@@ -8,14 +8,16 @@ use core::sync::atomic::{AtomicU32, Ordering};
 pub const NIL: u32 = u32::MAX;
 
 /// Release: the waker's writes to the task (state, `tp`, reason) are visible to the drain that takes this entry.
+/// `true` when the list was empty: that waker rings the doorbell. Any other finds an entry whose waker rings, and the drain takes both.
 #[inline]
-pub fn push(head: &AtomicU32, next: &[AtomicU32], slot: usize) {
+#[must_use]
+pub fn push(head: &AtomicU32, next: &[AtomicU32], slot: usize) -> bool {
     let me = slot as u32;
     let mut h = head.load(Ordering::Relaxed);
     loop {
         next[slot].store(h, Ordering::Relaxed);
         match head.compare_exchange_weak(h, me, Ordering::Release, Ordering::Relaxed) {
-            Ok(_) => return,
+            Ok(_) => return h == NIL,
             Err(cur) => h = cur,
         }
     }

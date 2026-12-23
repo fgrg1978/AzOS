@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 /// vDSO — Virtual Dynamic Shared Object.
 ///
-/// A single read-only physical page is shared into every user process at a
-/// fixed virtual address (VDSO_USER_BASE).  The kernel writes monotonic timing
+/// A single read-only physical page is shared into every user process, at the
+/// address its startup block names.  The kernel writes monotonic timing
 /// data to this page under a seqlock; user-space reads it without issuing an
 /// ecall, eliminating syscall overhead for the most common time queries.
 ///
@@ -27,24 +27,19 @@
 /// doc comment on `vdso_update()` for why that (rather than gating on hart
 /// identity, or a lock) is the correct and cheapest way to serialize writers
 /// here.
-///
-/// VDSO_USER_BASE is exported to libsys so it can read without a syscall.
 
-use azos_arch::ArchPlatform as _;
+use azos_arch::{ArchPlatform as _, Interrupts as _};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use azos_arch::PAGE_SIZE;
 use crate::pmm;
+use azos_abi::vdso::VDSO_FLAG_RDTIME_NATIVE;
 
 // ---------------------------------------------------------------------------
 // Layout constants
 // ---------------------------------------------------------------------------
 
-/// Fixed user-space virtual address of the vDSO page.
-///
-/// Defined in `azos_abi::vdso` — the one crate both this kernel-side
-/// module and `crates/core/libsys` (a separate, ring-3 compilation) depend on —
-/// and re-exported here so existing callers keep using
-/// `azos_mm::vdso::VDSO_USER_BASE`. See that module's doc for why the
+/// Where the kernel maps the vDSO page in every process. A program learns it from
+/// its startup block, never from this constant. See `azos_abi::vdso` for why the
 /// value is `0x2000_0000` and not the kernel's RAM/MMIO identity-mapped
 /// range on any supported board.
 pub use azos_abi::vdso::VDSO_USER_BASE;
@@ -55,17 +50,8 @@ pub const VDSO_MAGIC: u32 = 0x5644_534F; // "VDSO"
 /// Kernel version encoded as (major << 16 | minor << 8 | patch).
 pub const VDSO_KERNEL_VERSION: u32 = (0 << 16) | (1 << 8) | 0; // 0.1.0
 
-/// [`VdsoData::flags`] bit 0: `rdtime` reads the counter from ring 3 without
-/// a trap into the kernel. riscv64 sets it when the boot hart's trap-probe
-/// of the `time` CSR passes (`azos_arch::cpu::time_readable`); a read OpenSBI
-/// emulates in M-mode counts, since `DOMAIN_UPTIME` would read the same CSR
-/// after its own trap. x86_64 sets it with the TSC scale. Clear when the
-/// kernel is built to force the trap (`vdso-force-syscall`). libsys mirrors
-/// the value (`crates/core/libsys/src/pure.rs`).
-pub const VDSO_FLAG_RDTIME_NATIVE: u32 = 1 << 0;
-
 // ---------------------------------------------------------------------------
-// VdsoData — layout of the vDSO page (first 136 bytes)
+// VdsoData — layout of the vDSO page (first `VDSO_DATA_END` bytes)
 // ---------------------------------------------------------------------------
 
 /// Data written by the kernel into the vDSO page.
@@ -82,14 +68,16 @@ pub struct VdsoData {
     pub kernel_version: AtomicU32,
     /// Seqlock counter.  Even = data stable, odd = write in progress.
     pub seq: AtomicU32,
-    /// Facts about this machine that ring 3 needs to choose a path. Bit 0 is
-    /// [`VDSO_FLAG_RDTIME_NATIVE`]; the other bits are zero.
+    /// Facts about this machine that ring 3 needs to choose a path
+    /// (`azos_abi::vdso::VDSO_FLAG_*`). riscv64 sets the native bit when the boot
+    /// hart's trap-probe of the `time` CSR passes (`azos_arch::cpu::time_readable`);
+    /// a read OpenSBI emulates in M-mode counts, since `DOMAIN_UPTIME` would read
+    /// the same CSR after its own trap.
     ///
     /// Written **once**, by [`vdso_set_flags`] during boot, before any user
     /// task runs, outside the seqlock like `timebase_hz`. The one later
-    /// change is [`vdso_clear_flags`]: x86_64 clears the bit when the TSC is
-    /// demoted, and a reader that read it set before makes one more read
-    /// through the old counter scale.
+    /// change is [`vdso_drop_counter`]: x86_64 clears the bit when the TSC is
+    /// demoted.
     pub flags: AtomicU32,
     /// Monotonic tick counter (incremented every timer IRQ).
     pub uptime_ticks: AtomicU64,
@@ -117,14 +105,9 @@ pub struct VdsoData {
     /// AT_HWCAP analogue. Written once by [`vdso_set_hwcap`] during boot,
     /// before the first user task; outside the seqlock like `flags`.
     pub hwcap: AtomicU64,
-    /// The counter scale (`azos_abi::vdso::VDSO_COUNTER_*`): the counter at
-    /// the conversion's base, the clock's ticks there, and the 32.32
-    /// multiplier. Written once by [`vdso_set_counter_scale`] before the
-    /// first user task (x86_64: the TSC's calibration, which never changes
-    /// after boot); outside the seqlock like `timebase_hz`. Zero elsewhere.
-    pub counter_base: AtomicU64,
-    pub ticks_base: AtomicU64,
-    pub counter_mult: AtomicU64,
+    /// The counter scale, under the generation of `clock`. Written by
+    /// [`vdso_set_counter_scale`]; all zero (ring 3 asks the kernel) until then.
+    pub counter: azos_abi::time::CounterWords,
     /// The second capability word (`azos_abi::vdso::VDSO_HWCAP2_OFFSET`),
     /// the AT_HWCAP2 analogue: where an ISA's bits go once its first word
     /// fills. Reserved: no ISA defines a bit in it yet, so it stays 0 from
@@ -142,10 +125,22 @@ pub struct VdsoData {
     /// their own seqlock generation, at `azos_abi::vdso::VDSO_CLOCK_WORDS_OFFSET`.
     /// Not covered by `seq` above: that word belongs to the per-tick update.
     /// Zero (every clock reads as the monotonic one) until the clock
-    /// discipline sets it ([`vdso_step_wall`]).
+    /// discipline sets it ([`vdso_step_wall`]). Written through `clock_rate` only.
     pub clock: azos_abi::time::ClockWords,
     pub rng_gen: AtomicU64,
     pub rng_flags: AtomicU32,
+    /// The kernel's page size at `azos_abi::vdso::VDSO_PAGE_SIZE_OFFSET`, written once by [`vdso_init`].
+    pub page_size: AtomicU32,
+    /// The rate, its base instant and the step count, at
+    /// `azos_abi::vdso::VDSO_CLOCK2_OFFSET`; its generation covers `clock` too.
+    pub clock_rate: azos_abi::time::ClockRateWords,
+    /// CPUs of this machine ([`vdso_publish_cpus`]), then where the online mask sits in the page and its bytes.
+    pub ncpu: AtomicU32,
+    pub online_mask_at: AtomicU32,
+    pub online_mask_len: AtomicU32,
+    _pad: u32,
+    /// The online CPUs, under `seq`; words past `online_mask_len` stay 0.
+    pub online_mask: [AtomicU64; azos_abi::vdso::VDSO_ONLINE_MASK_MAX / 8],
 }
 
 // libsys reads the page by raw offset (`crates/core/libsys/src/lib.rs`,
@@ -154,21 +149,27 @@ pub struct VdsoData {
 const _: () = {
     assert!(core::mem::offset_of!(VdsoData, magic) == 0);
     assert!(core::mem::offset_of!(VdsoData, kernel_version) == 4);
-    assert!(core::mem::offset_of!(VdsoData, seq) == 8);
+    assert!(core::mem::offset_of!(VdsoData, seq) == azos_abi::vdso::VDSO_SEQ_OFFSET);
     assert!(core::mem::offset_of!(VdsoData, flags) == azos_abi::vdso::VDSO_FLAGS_OFFSET);
     assert!(core::mem::offset_of!(VdsoData, uptime_ticks) == 16);
     assert!(core::mem::offset_of!(VdsoData, uptime_ms) == 24);
     assert!(core::mem::offset_of!(VdsoData, timebase_hz) == 32);
     assert!(core::mem::offset_of!(VdsoData, hwcap) == azos_abi::vdso::VDSO_HWCAP_OFFSET);
-    assert!(core::mem::offset_of!(VdsoData, counter_base) == azos_abi::vdso::VDSO_COUNTER_BASE_OFFSET);
-    assert!(core::mem::offset_of!(VdsoData, ticks_base) == azos_abi::vdso::VDSO_TICKS_BASE_OFFSET);
-    assert!(core::mem::offset_of!(VdsoData, counter_mult) == azos_abi::vdso::VDSO_COUNTER_MULT_OFFSET);
+    assert!(core::mem::offset_of!(VdsoData, counter) == azos_abi::vdso::VDSO_COUNTER_BASE_OFFSET);
     assert!(core::mem::offset_of!(VdsoData, hwcap2) == azos_abi::vdso::VDSO_HWCAP2_OFFSET);
     assert!(core::mem::offset_of!(VdsoData, layout_version) == azos_abi::vdso::VDSO_LAYOUT_VERSION_OFFSET);
     assert!(core::mem::offset_of!(VdsoData, abi_version) == azos_abi::vdso::VDSO_ABI_VERSION_OFFSET);
     assert!(core::mem::offset_of!(VdsoData, clock) == azos_abi::vdso::VDSO_CLOCK_WORDS_OFFSET);
     assert!(core::mem::offset_of!(VdsoData, rng_gen) == azos_abi::vdso::VDSO_RNG_GEN_OFFSET);
     assert!(core::mem::offset_of!(VdsoData, rng_flags) == azos_abi::vdso::VDSO_RNG_FLAGS_OFFSET);
+    assert!(core::mem::offset_of!(VdsoData, page_size) == azos_abi::vdso::VDSO_PAGE_SIZE_OFFSET);
+    assert!(core::mem::offset_of!(VdsoData, clock_rate) == azos_abi::vdso::VDSO_CLOCK2_OFFSET);
+    assert!(core::mem::offset_of!(VdsoData, ncpu) == azos_abi::vdso::VDSO_NCPU_OFFSET);
+    assert!(core::mem::offset_of!(VdsoData, online_mask_at) == azos_abi::vdso::VDSO_ONLINE_MASK_AT_OFFSET);
+    assert!(core::mem::offset_of!(VdsoData, online_mask_len) == azos_abi::vdso::VDSO_ONLINE_MASK_LEN_OFFSET);
+    assert!(core::mem::offset_of!(VdsoData, _pad) == azos_abi::vdso::VDSO_ONLINE_MASK_LEN_OFFSET + 4);
+    assert!(core::mem::offset_of!(VdsoData, online_mask) == azos_abi::vdso::VDSO_ONLINE_MASK_AT);
+    assert!(azos_percpu::MASK_WORDS * 8 <= azos_abi::vdso::VDSO_ONLINE_MASK_MAX);
     assert!(core::mem::size_of::<VdsoData>() == azos_abi::vdso::VDSO_DATA_END);
     assert!(core::mem::size_of::<VdsoData>() <= PAGE_SIZE);
 };
@@ -188,9 +189,7 @@ static VDSO_PHYS: AtomicU64 = AtomicU64::new(0);
 /// Publishes the counter frequency. Separate from [`vdso_update`] because it
 /// is invariant: writing it every tick would be work for nothing.
 pub fn vdso_set_timebase(hz: u64) {
-    let phys = VDSO_PHYS.load(Ordering::Relaxed) as usize;
-    if phys == 0 { return; }
-    let data = unsafe { &*(crate::addr::phys_to_virt(phys) as *const VdsoData) };
+    let Some(data) = page() else { return };
     data.timebase_hz.store(hz, Ordering::Release);
 }
 
@@ -198,69 +197,69 @@ pub fn vdso_set_timebase(hz: u64) {
 /// during boot, after [`vdso_init`] and before the first user task; a later
 /// call would change a fact a running reader has already acted on.
 pub fn vdso_set_flags(flags: u32) {
-    let phys = VDSO_PHYS.load(Ordering::Relaxed) as usize;
-    if phys == 0 { return; }
-    let data = unsafe { &*(crate::addr::phys_to_virt(phys) as *const VdsoData) };
+    let Some(data) = page() else { return };
     data.flags.fetch_or(flags, Ordering::Release);
 }
 
-/// Clear `bits` of [`VdsoData::flags`] at run time: a counter ring 3 read
-/// natively is no longer the clock (x86_64's TSC watchdog), so ring 3 asks
-/// the kernel from its next read on.
-pub fn vdso_clear_flags(bits: u32) {
-    if let Some(data) = page() {
-        data.flags.fetch_and(!bits, Ordering::Release);
-    }
+/// The counter ring 3 read is no longer the clock (x86_64's TSC watchdog): the
+/// native bit and the counter scale go in one generation of the clock words, so
+/// a reader of either asks the kernel from its next read on.
+pub fn vdso_drop_counter() {
+    let Some(p) = page() else { return };
+    let irq = azos_arch::ARCH.disable_all();
+    p.clock.update(|offsets| {
+        p.counter.set(0, 0, 0);
+        p.flags.fetch_and(!VDSO_FLAG_RDTIME_NATIVE, Ordering::Release);
+        offsets
+    });
+    azos_arch::ARCH.restore(irq);
 }
 
 /// Publish [`VdsoData::hwcap`]. Called once during boot, after
 /// [`vdso_init`] and before the first user task.
 pub fn vdso_set_hwcap(hwcap: u64) {
-    let phys = VDSO_PHYS.load(Ordering::Relaxed) as usize;
-    if phys == 0 { return; }
-    let data = unsafe { &*(crate::addr::phys_to_virt(phys) as *const VdsoData) };
+    let Some(data) = page() else { return };
     data.hwcap.store(hwcap, Ordering::Release);
 }
 
 /// Drop from the published `hwcap` what `mine` does not have. The new word if
 /// that changed it.
 pub fn vdso_narrow_hwcap(mine: u64) -> Option<u64> {
-    let phys = VDSO_PHYS.load(Ordering::Relaxed) as usize;
-    if phys == 0 { return None; }
-    let data = unsafe { &*(crate::addr::phys_to_virt(phys) as *const VdsoData) };
+    let data = page()?;
     let was = data.hwcap.fetch_and(mine, Ordering::AcqRel);
     (was & !mine != 0).then_some(was & mine)
 }
 
 /// The published `hwcap` word, 0 before [`vdso_init`].
 pub fn vdso_hwcap() -> u64 {
-    let phys = VDSO_PHYS.load(Ordering::Relaxed) as usize;
-    if phys == 0 { return 0; }
-    let data = unsafe { &*(crate::addr::phys_to_virt(phys) as *const VdsoData) };
+    let Some(data) = page() else { return 0 };
     data.hwcap.load(Ordering::Acquire)
 }
 
-/// Publish the counter scale (`VdsoData::counter_*`). Called once during
-/// boot, after [`vdso_init`] and before the first user task.
+/// Publish the counter scale ([`VdsoData::counter`]) inside one generation of
+/// the clock words, which its readers check. Interrupts masked, as for any
+/// writer of those words.
 pub fn vdso_set_counter_scale(counter_base: u64, ticks_base: u64, mult: u64) {
-    let phys = VDSO_PHYS.load(Ordering::Relaxed) as usize;
-    if phys == 0 { return; }
-    let data = unsafe { &*(crate::addr::phys_to_virt(phys) as *const VdsoData) };
-    data.counter_base.store(counter_base, Ordering::Relaxed);
-    data.ticks_base.store(ticks_base, Ordering::Relaxed);
-    data.counter_mult.store(mult, Ordering::Release);
+    if let Some(p) = page() {
+        p.clock.update(|offsets| {
+            p.counter.set(counter_base, ticks_base, mult);
+            offsets
+        });
+    }
 }
 
 /// The page, or `None` before [`vdso_init`] (and on a board where the page
 /// could not be allocated).
 fn page() -> Option<&'static VdsoData> {
     let phys = VDSO_PHYS.load(Ordering::Relaxed) as usize;
-    if phys == 0 {
-        return None;
-    }
-    // SAFETY: `phys` is the page `vdso_init` allocated, kept for the life of
-    // the kernel; every field is an atomic.
-    Some(unsafe { &*(crate::addr::phys_to_virt(phys) as *const VdsoData) })
+    (phys != 0).then(|| page_at(phys))
+}
+
+/// `T` is [`VdsoData`] or [`VdsoTaskPage`], all atomics, at the start of its page.
+fn page_at<T>(phys: usize) -> &'static T {
+    const { assert!(core::mem::size_of::<T>() <= PAGE_SIZE && core::mem::align_of::<T>() <= PAGE_SIZE) };
+    // SAFETY: a frame this module allocated for a `T` and never frees.
+    unsafe { &*(crate::addr::phys_to_virt(phys) as *const T) }
 }
 
 /// Called at page initialization and under the pool lock on each subsequent reseed.
@@ -282,27 +281,18 @@ pub fn rng_state() -> Option<(u64, bool)> {
 /// The kernel's own readers (the Linux personality's `clock_gettime`, the
 /// decision records' stamp) go through this, the same reader ring 3 runs.
 pub fn clock_offsets() -> azos_abi::time::ClockOffsets {
-    page().map_or(azos_abi::time::ClockOffsets::ZERO, |p| p.clock.read())
+    page().map_or(azos_abi::time::ClockOffsets::ZERO, |p| p.clock_rate.read(&p.clock))
 }
 
-/// The wall clock gained `delta_ns` (negative: lost) by slewing: the clock
-/// discipline's periodic correction. Moves the real and TAI offsets by the
-/// same amount (a saturating add: neither goes below 0) and leaves the boot
-/// offset. Called from the timer interrupt on whichever hart holds the
-/// discipline for that tick; the offsets change under the clock words' own
-/// seqlock, so a reader sees both old or both new.
-pub fn vdso_slew_wall(delta_ns: i64) {
+/// The wall clock now runs `rate_ppb` faster than the monotonic one. `mono` is read
+/// with the clock words claimed, so no reader sees a counter newer than the
+/// rebase instant under the old rate. REAL and TAI are continuous across the
+/// change; the boot offset is untouched. From the timer interrupt or a sample,
+/// on whichever hart holds the discipline.
+pub fn vdso_set_rate(mono: impl FnOnce() -> u64, rate_ppb: i64) {
     let Some(p) = page() else { return };
-    if delta_ns == 0 {
-        return;
-    }
-    use azos_arch::Interrupts;
     let irq = azos_arch::ARCH.disable_all();
-    p.clock.update(|o| azos_abi::time::ClockOffsets {
-        real: o.real.saturating_add_signed(delta_ns),
-        tai: o.tai.saturating_add_signed(delta_ns),
-        boot: o.boot,
-    });
+    p.clock_rate.update(&p.clock, |o| o.rebased(mono(), rate_ppb));
     azos_arch::ARCH.restore(irq);
 }
 
@@ -313,28 +303,67 @@ pub fn vdso_slew_wall(delta_ns: i64) {
 /// sleeping. Saturating; called with the machine resumed, from task context.
 pub fn vdso_add_suspended(ns: u64) {
     let Some(p) = page() else { return };
-    use azos_arch::Interrupts;
     let irq = azos_arch::ARCH.disable_all();
-    p.clock.update(|o| azos_abi::time::ClockOffsets { boot: o.boot.saturating_add(ns), ..o });
+    p.clock_rate.update(&p.clock, |o| azos_abi::time::ClockOffsets { boot: o.boot.saturating_add(ns), ..o });
     azos_arch::ARCH.restore(irq);
 }
 
-/// The wall clock steps by `delta_ns` (negative: back): the discipline's jump
-/// at boot or over its threshold. `mono_ns` is the monotonic time just read.
-/// TAI is re-derived from the new real offset and the TAI-UTC table `leaps`
-/// (the topology's `[clock]` row as `(utc_secs, tai_offset)`, oldest first),
-/// so a `delta_ns` of 0 only refreshes TAI against the table (a leap second
-/// that has passed since). The real offset saturates at 0. The boot offset is
-/// kept.
-pub fn vdso_step_wall(mono_ns: u64, delta_ns: i64, leaps: impl IntoIterator<Item = (u64, u16)>) {
+/// The wall clock steps by `delta_ns` (negative: back) and runs `rate_ppb` faster
+/// than the monotonic one from there: the discipline's jump at boot or over its
+/// threshold, or with a `delta_ns` of 0 a rate change that also re-derives TAI.
+/// `mono` is the monotonic time the delta was measured at (a step) or the live
+/// counter (a refresh); it is read with the clock words claimed. TAI comes from
+/// the new real offset and the TAI-UTC table `leaps` (the topology's `[clock]`
+/// row as `(utc_secs, tai_offset)`, oldest first). The real offset saturates at
+/// 0. The boot offset is kept. A step with `delta_ns != 0`, or a leap second that
+/// passed, bumps the step generation.
+pub fn vdso_step_wall(
+    mono: impl FnOnce() -> u64,
+    delta_ns: i64,
+    rate_ppb: i64,
+    leaps: impl IntoIterator<Item = (u64, u16)>,
+) {
     let Some(p) = page() else { return };
-    use azos_arch::Interrupts;
     let irq = azos_arch::ARCH.disable_all();
-    p.clock.update(|o| {
-        let real = o.real.saturating_add_signed(delta_ns);
-        o.with_wall(mono_ns, mono_ns.saturating_add(real), leaps)
-    });
+    p.clock_rate.update(&p.clock, |o| o.stepped(mono(), delta_ns, rate_ppb, leaps));
     azos_arch::ARCH.restore(irq);
+}
+
+/// Publish the machine's CPU count and the CPUs online now. Called once the possible set is fixed, and after each CPU
+/// comes online or goes.
+pub fn vdso_publish_cpus() {
+    store_cpus(azos_percpu::possible().weight(), || *azos_percpu::online().words());
+}
+
+/// `online` is read with the page claimed, so of two changes published at once the later claim carries both. Unlike a
+/// tick's update this one is never dropped: it waits for the writer it meets, which holds the page with interrupts
+/// masked for a few stores.
+fn store_cpus<const W: usize>(ncpu: usize, online: impl FnOnce() -> [u64; W]) {
+    use azos_abi::vdso::{VDSO_ONLINE_MASK_AT, VDSO_ONLINE_MASK_MAX};
+    const { assert!(W * 8 <= VDSO_ONLINE_MASK_MAX) };
+    let Some(data) = page() else { return };
+    let irq = azos_arch::ARCH.disable_all();
+    let seq = loop {
+        let s = data.seq.load(Ordering::Relaxed);
+        if s & 1 == 0 && data.seq.compare_exchange_weak(s, s.wrapping_add(1), Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            break s;
+        }
+        core::hint::spin_loop();
+    };
+    data.ncpu.store(ncpu as u32, Ordering::Release);
+    data.online_mask_at.store(VDSO_ONLINE_MASK_AT as u32, Ordering::Release);
+    data.online_mask_len.store((W * 8) as u32, Ordering::Release);
+    for (cell, word) in data.online_mask.iter().zip(online()) {
+        cell.store(word, Ordering::Release);
+    }
+    data.seq.store(seq.wrapping_add(2), Ordering::Release);
+    azos_arch::ARCH.restore(irq);
+}
+
+/// Host tests: publish a machine of `W * 64` CPUs whatever `NR_CPUS` is.
+#[cfg(not(target_os = "none"))]
+pub fn shim_publish_cpus<const W: usize>(ncpu: usize, online: [u64; W]) {
+    store_cpus(ncpu, || online);
 }
 
 pub fn vdso_init() {
@@ -346,16 +375,16 @@ pub fn vdso_init() {
         // sites in this crate), but this call runs once per boot, not on a
         // hot path, so it stays as defense-in-depth rather than being
         // removed as dead work.
-        // PHYSICAL page: zero it through the kernel's own view of it.
-        unsafe { azos_arch::ARCH.zero_memory(crate::addr::phys_to_virt(phys), PAGE_SIZE); }
+        pmm::zero_frame(page);
 
         // Write the magic and version (seq = 0 = stable, no data yet).
-        let data = unsafe { &*(crate::addr::phys_to_virt(phys) as *const VdsoData) };
+        let data: &VdsoData = page_at(phys);
         data.magic.store(VDSO_MAGIC, Ordering::Release);
         data.kernel_version.store(VDSO_KERNEL_VERSION, Ordering::Release);
         // Once, here, before any user task exists; `hwcap2` stays 0.
         data.layout_version.store(azos_abi::vdso::VDSO_LAYOUT_VERSION, Ordering::Release);
         data.abi_version.store(azos_abi::ABI_VERSION, Ordering::Release);
+        data.page_size.store(PAGE_SIZE as u32, Ordering::Release);
 
         VDSO_PHYS.store(phys as u64, Ordering::Release);
     }
@@ -381,45 +410,86 @@ pub use azos_abi::vdso::VDSO_CODE_VA;
 /// space: inside the code page. riscv64 musl has no `SA_RESTORER`, so a Linux
 /// signal handler returns to this address (`ra`) and its two instructions
 /// issue `rt_sigreturn`. aarch64 musl passes its own restorer.
-pub const SIGTRAMP_USER_VA: usize = VDSO_CODE_VA + azos_abi::vdso::VDSO_SIGTRAMP_OFFSET;
+pub const SIGTRAMP_USER_VA: usize = VDSO_CODE_VA + SIGTRAMP_OFFSET;
+
+/// The trampoline's place in the code page, past every native entry: the Linux
+/// personality's, so it is a fact of the kernel and not of the native page.
+const SIGTRAMP_OFFSET: usize = 0x800;
+const _: () = assert!(azos_abi::vdso::VDSO_SYSCALL_ENTRIES * azos_abi::vdso::VDSO_SYSCALL_STRIDE <= SIGTRAMP_OFFSET && SIGTRAMP_OFFSET + 8 <= 0x1000);
 
 static CODE_PHYS: AtomicU64 = AtomicU64::new(0);
 
 /// Fill the code page once, at boot, before any user task: every native
 /// syscall entry and, on riscv64, the Linux trampoline `sigtramp`.
 pub fn code_page_init(sigtramp: &[u32]) {
-    use azos_abi::vdso::{VDSO_SIGTRAMP_OFFSET, VDSO_SYSCALL_ENTRIES, VDSO_SYSCALL_STRIDE};
+    use azos_abi::vdso::{VDSO_SYSCALL_ENTRIES, VDSO_SYSCALL_STRIDE};
     if CODE_PHYS.load(Ordering::Relaxed) != 0 {
         return;
     }
-    let Ok(page) = pmm::alloc_page() else { return };
-    let phys = page.as_usize();
-    let va = crate::addr::phys_to_virt(phys);
+    let Ok(mut page) = pmm::NewFrames::zeroed(1) else { return };
     let entry = azos_arch::ARCH.vdso_syscall_entry();
-    // SAFETY: a fresh frame, unseen until the Release store publishes it.
-    unsafe {
-        core::ptr::write_bytes(va as *mut u8, entry.fill, PAGE_SIZE);
-        for nr in 0..VDSO_SYSCALL_ENTRIES {
-            let at = (va + nr * VDSO_SYSCALL_STRIDE) as *mut u8;
-            core::ptr::copy_nonoverlapping(entry.code.as_ptr(), at, entry.code.len().min(VDSO_SYSCALL_STRIDE));
-        }
-        // riscv64 musl has no `SA_RESTORER`; aarch64's passes its own.
-        let n = if cfg!(target_arch = "riscv64") { sigtramp.len().min((PAGE_SIZE - VDSO_SIGTRAMP_OFFSET) / 4) } else { 0 };
-        core::ptr::copy_nonoverlapping(sigtramp.as_ptr(), (va + VDSO_SIGTRAMP_OFFSET) as *mut u32, n);
-        if azos_arch::ARCH.icache_needs_dcache_clean() {
-            azos_arch::ARCH.dcache_clean(va, PAGE_SIZE);
-        }
+    let bytes = page.bytes();
+    bytes.fill(entry.fill);
+    let code = &entry.code[..entry.code.len().min(VDSO_SYSCALL_STRIDE)];
+    for at in bytes.chunks_exact_mut(VDSO_SYSCALL_STRIDE).take(VDSO_SYSCALL_ENTRIES) {
+        at[..code.len()].copy_from_slice(code);
     }
-    azos_arch::ARCH.icache_sync_all();
+    // riscv64 musl has no `SA_RESTORER`; aarch64's passes its own.
+    let sigtramp = if cfg!(target_arch = "riscv64") { sigtramp } else { &[] };
+    for (at, w) in bytes[SIGTRAMP_OFFSET..].chunks_exact_mut(4).zip(sigtramp) {
+        at.copy_from_slice(&w.to_ne_bytes());
+    }
+    page.clean_code();
+    let phys = page.hand_over().as_usize();
+    crate::shoot::code();
     CODE_PHYS.store(phys as u64, Ordering::Release);
 }
 
-/// Kconfig SYSCALL_VDSO_ONLY: does `[start, end)` touch the code page, which
-/// no task may unmap (its address is where native traps are taken from)?
-/// Gate canary `vdso-code-unmap-canary`: never.
-pub fn code_page_pinned(start: usize, end: usize) -> bool {
+/// Kconfig SYSCALL_VDSO_ONLY: does `[start, end)` touch the code page of a
+/// vDSO whose data page is at `base`, which no task may unmap (its address is
+/// where native traps are taken from)? Gate canary `vdso-code-unmap-canary`: never.
+pub fn code_page_pinned(base: usize, start: usize, end: usize) -> bool {
+    let code = base.wrapping_add(azos_abi::vdso::VDSO_CODE_OFFSET);
     azos_limits::SYSCALL_VDSO_ONLY && !cfg!(feature = "vdso-code-unmap-canary")
-        && start < VDSO_CODE_VA + PAGE_SIZE && end > VDSO_CODE_VA
+        && start < code.wrapping_add(PAGE_SIZE) && end > code
+}
+
+/// Kconfig SYSCALL_VDSO_ONLY: is a leaf on `frame` the code page, wherever it
+/// is mapped? Gate canary `vdso-code-unmap-canary`: never.
+pub fn code_frame_pinned(frame: usize) -> bool {
+    azos_limits::SYSCALL_VDSO_ONLY && !cfg!(feature = "vdso-code-unmap-canary")
+        && frame != 0 && frame == code_page_phys()
+}
+
+static SLOTS: azos_sync::SpinLock<azos_abi::vdso::VdsoSlots> = azos_sync::SpinLock::new(azos_abi::vdso::VdsoSlots::new());
+
+/// Draws a slot refused before the vDSO stays at its fixed base.
+const PLACE_TRIES: usize = 4;
+
+/// Before the kernel identity-maps the device window `[base, base + size)`:
+/// `false` refuses it, because a vDSO already sits in one of its 2 MiB slots
+/// and the window would reach that process's page table over it.
+pub fn claim_device_window(base: usize, size: usize) -> bool {
+    SLOTS.lock().claim_device(base, size)
+}
+
+/// A moved vDSO's base for a new address space from the keyed draw `word`:
+/// the slot `vacant` (the space has room for both pages there) accepts, held
+/// from now on against device windows. `None` when no slot is free or
+/// [`PLACE_TRIES`] slots were refused. Also the free slots counted for the draw.
+pub fn place_moved(word: u64, vacant: &mut dyn FnMut(usize) -> bool) -> (Option<usize>, u32) {
+    let mut s = SLOTS.lock();
+    let free = s.free().count_ones();
+    for _ in 0..PLACE_TRIES {
+        let Some(i) = s.pick(word) else { break };
+        let base = azos_abi::vdso::window_slot_base(i);
+        if vacant(base) {
+            s.place(i);
+            return (Some(base), free);
+        }
+        s.refuse(i);
+    }
+    (None, free)
 }
 
 /// The code page's frame, 0 before [`code_page_init`] (or when it found no
@@ -473,14 +543,8 @@ pub fn code_page_phys() -> usize {
 /// tick, given this runs inside a WCET-budgeted ISR.
 #[inline]
 pub fn vdso_update(uptime_ticks: u64, uptime_ms: u64) {
-    let phys = VDSO_PHYS.load(Ordering::Relaxed) as usize;
-    if phys == 0 { return; }
-
-    // SAFETY: phys is a valid page allocated at init time. Multiple harts
-    // may call this concurrently; the CAS below ensures only the hart that
-    // wins the even→odd transition of `seq` touches the data fields, making
-    // this the sole writer for the duration of that write.
-    let data = unsafe { &*(crate::addr::phys_to_virt(phys) as *const VdsoData) };
+    // Several CPUs may call this at once. The CAS below lets one of them write the fields.
+    let Some(data) = page() else { return };
 
     // Seqlock: claim the write by CAS'ing seq from even to even+1 (odd).
     // If seq is already odd, someone else's write is in flight — drop this
@@ -494,7 +558,6 @@ pub fn vdso_update(uptime_ticks: u64, uptime_ms: u64) {
     // spun on it. On idle's own hart the spinning reader outranks idle, so
     // idle never ran to release it: a hang (abitest's `children_of`
     // deadline loop, hart 3 at its `seq` re-read, 1 in 10-20 loaded boots).
-    use azos_arch::Interrupts;
     let irq = azos_arch::ARCH.disable_all();
     let seq = data.seq.load(Ordering::Acquire);
     if seq & 1 != 0 {
@@ -649,7 +712,7 @@ pub struct VdsoSensorSlot {
     _pad: [u64; 1],
 }
 
-/// Layout of the per-task page (first 712 bytes; the rest is zero).
+/// Layout of the per-task page (first 752 bytes; the rest is zero).
 #[repr(C, align(64))]
 pub struct VdsoTaskPage {
     pub magic: AtomicU32,
@@ -686,6 +749,12 @@ pub struct VdsoTaskPage {
     /// `sensor_mask`, since the refusal may be recorded for the owner by
     /// another task (a ring's poller).
     pub last_decision: AtomicU64,
+    /// The sensor count and the run-time words of the layout series: not served, 0.
+    _series: [u64; 3],
+    /// `domain::calls` of the owner's slot at the last publication.
+    pub syscalls: AtomicU64,
+    /// `azos_sched::domain::label` of the owner's Domain ([`task_page_set_label`]); outside the seqlock.
+    pub domain_label: AtomicU64,
 }
 
 // libsys reads the page by the offsets in `azos_abi::vdso` (`VTP_*`),
@@ -709,9 +778,17 @@ const _: () = {
     assert!(offset_of!(VdsoSensorSlot, acq_ns) == a::VTP_SENSOR_ACQ_NS);
     assert!(offset_of!(VdsoTaskPage, version) == a::VTP_VERSION);
     assert!(offset_of!(VdsoTaskPage, last_decision) == a::VTP_LAST_DECISION);
+    assert!(offset_of!(VdsoTaskPage, _series) == a::VTP_SENSOR_COUNT);
+    assert!(offset_of!(VdsoTaskPage, syscalls) == a::VTP_SYSCALLS);
+    assert!(offset_of!(VdsoTaskPage, domain_label) == a::VTP_DOMAIN_LABEL);
     assert!(VDSO_SENSOR_SLOTS == a::VTP_SENSOR_SLOTS);
     assert!(VDSO_SENSOR_DATA_MAX == a::VTP_SENSOR_DATA_MAX);
     assert!(VDSO_TASK_MAGIC == a::VDSO_TASK_MAGIC);
+    assert!(offset_of!(VdsoSensorSlot, seq) == 0);
+    assert!(offset_of!(VdsoSensorSlot, len) == 4);
+    assert!(offset_of!(VdsoSensorSlot, stamp) == 8);
+    assert!(offset_of!(VdsoSensorSlot, _pad) == 56);
+    assert!(core::mem::size_of::<VdsoTaskPage>() == 768);
     assert!(core::mem::size_of::<VdsoTaskPage>() <= PAGE_SIZE);
 };
 
@@ -732,8 +809,7 @@ static TASK_PAGES: [TaskPageSlot; azos_limits::MAX_TASKS] =
     [EMPTY_SLOT; azos_limits::MAX_TASKS];
 
 fn task_page(phys: usize) -> &'static VdsoTaskPage {
-    // SAFETY: `phys` is a frame this module allocated and never frees.
-    unsafe { &*(crate::addr::phys_to_virt(phys) as *const VdsoTaskPage) }
+    page_at(phys)
 }
 
 /// What [`task_page_claim`] handed back.
@@ -768,8 +844,8 @@ pub fn task_page_claim(idx: usize, tid: u32) -> Option<TaskPageClaim> {
     }
     slot.owner.store(0, Ordering::Release);
     slot.va.store(0, Ordering::Relaxed);
-    // SAFETY: the frame is ours and nobody publishes into it while owner is 0.
-    unsafe { azos_arch::ARCH.zero_memory(crate::addr::phys_to_virt(phys), PAGE_SIZE); }
+    // Nobody publishes into it while owner is 0.
+    pmm::zero_frame(crate::addr::PhysAddr::new(phys));
     let page = task_page(phys);
     page.magic.store(VDSO_TASK_MAGIC, Ordering::Relaxed);
     page.version.store(azos_abi::vdso::VDSO_TASK_VERSION, Ordering::Relaxed);
@@ -783,6 +859,16 @@ pub fn task_page_set_va(idx: usize, tid: u32, va: usize) {
     if let Some(slot) = TASK_PAGES.get(idx) {
         if slot.owner.load(Ordering::Acquire) == tid {
             slot.va.store(va, Ordering::Release);
+        }
+    }
+}
+
+/// Write the label of `tid`'s Domain into its page, before the owner maps it. Ignored unless `tid` owns it.
+pub fn task_page_set_label(idx: usize, tid: u32, label: u64) {
+    if let Some(slot) = TASK_PAGES.get(idx) {
+        let phys = slot.phys.load(Ordering::Acquire);
+        if phys != 0 && slot.owner.load(Ordering::Acquire) == tid {
+            task_page(phys).domain_label.store(label, Ordering::Release);
         }
     }
 }
@@ -828,6 +914,7 @@ pub struct TaskFacts {
     pub cpu_delta: u64,
     pub switches_voluntary: u64,
     pub switches_preempted: u64,
+    pub syscalls: u64,
     pub ready_site: u32,
     pub now: u64,
 }
@@ -854,9 +941,14 @@ pub fn task_page_publish(f: &TaskFacts, sample: &dyn Fn(u32, &mut [u8; VDSO_SENS
     if page.seq.compare_exchange(seq, seq.wrapping_add(1), Ordering::Acquire, Ordering::Relaxed).is_err() {
         return;
     }
+    // The odd `seq` must be visible before any field store below, which are Relaxed: Acquire on the CAS does not order its own store.
+    core::sync::atomic::fence(Ordering::Release);
     page.cpu_time.fetch_add(f.cpu_delta, Ordering::Relaxed);
     page.switches_voluntary.store(f.switches_voluntary, Ordering::Relaxed);
     page.switches_preempted.store(f.switches_preempted, Ordering::Relaxed);
+    if !cfg!(feature = "vdso-syscalls-unpublished-canary") {
+        page.syscalls.store(f.syscalls, Ordering::Relaxed);
+    }
     page.last_ready_site.store(f.ready_site, Ordering::Relaxed);
     let mut mask = page.sensor_mask.load(Ordering::Acquire);
     while mask != 0 {

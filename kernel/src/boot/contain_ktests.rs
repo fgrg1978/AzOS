@@ -61,7 +61,7 @@ fn settled() -> bool {
 
 /// A leaf for page 0 as a fault of the record's space would install it.
 fn fault_in(r: u32, root: usize, pt: usize) -> Result<(usize, bool), &'static str> {
-    let (frame, write) = memobj_paged_frame_mapped_ref(r, root, 0, true).map_err(|_| "the page was not read in for the mapping")?;
+    let (frame, write) = memobj_paged_frame_mapped_ref(r, root, 0, VA, true).map_err(|_| "the page was not read in for the mapping")?;
     let leaf = if write { PagePerms::USER_RW } else { PagePerms::USER_RO };
     let mapped = vmm::map(pt, VA, frame, leaf);
     memobj_install_done_ref(r, 0);

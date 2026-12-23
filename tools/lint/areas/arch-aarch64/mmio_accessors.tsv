@@ -4,7 +4,7 @@
 # <count><TAB><file><TAB><what they touch>. Edited by hand: memory, or a device
 # register the ISA crate or the EL2 monitor reaches itself; a driver's register
 # goes through azos_drvkit::Mmio instead.
-2	arch/aarch64/src/irq/its.rs	the LPI configuration table and command queue, in RAM
+6	arch/aarch64/src/irq/its.rs	the device, LPI configuration and pending tables and the command queue, in RAM
 6	arch/aarch64/src/mmu/setup.rs	page table entries
 1	arch/aarch64/src/smp.rs	the spin-table release word, in RAM
 2	kernel/src/entry/aarch64/boot_hooks.rs	a static and the PAN probe's user page

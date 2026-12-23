@@ -21,6 +21,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "azvol_image"
+path = "fuzz_targets/azvol_image.rs"
+test = false
+doc = false
+bench = false
+
 # Its own workspace: cargo-fuzz builds it with nightly + -Zbuild-std, which
 # the kernel workspace and the stable-pinned *-tests crates never see.
 [workspace]

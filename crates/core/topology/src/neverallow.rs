@@ -18,9 +18,18 @@
 //! | `decision-records-readers` | a grant on the decision server's endpoint (`endpoint.decisions`) or its proxy (`endpoint.rpc-decisions`) by any row but the server, the readers named here and the rows of the auditor role: whoever may call it reads every Domain's decisions |
 //! | `record-objects-designated-rows` | a grant on one of the kernel's record objects (`MemObj klog.ring`, `klog.ack`, `klog.sec`) by any row but the one designated for it: the log sink (`LOGD.ELF`) for the record region and its page, the decision server (`DECISD.ELF`) and the rows of the auditor role for the security ring alone |
 //! | `keys-grant-masked` | a `keys` grant with no op mask, or with the session ops outside the SSH server and the login service |
-//! | `safety-read-device-not-ring3` | a ring-3 row holding the registers or the line (`mmio.<selector>`, `irq.<selector>`) of a device whose driver a safety decision reads ([`placement::safety_read_device`](crate::placement::safety_read_device)) |
+//! | `safety-read-device-not-ring3` | a ring-3 row holding the registers or the line (`mmio.<selector>`, `irq.<selector>`, `irqs.<selector>`) of a device whose driver a safety decision reads ([`placement::safety_read_device`](crate::placement::safety_read_device)) |
 //! | `linux-row-native-only` | a row of a non-native class (a personality process, a foreign driver server) that acts as an agent |
 //! | `projection-endpoint-reserved` | a grant on a projection endpoint (`endpoint.proj-*`) |
+//! | `input-regions-designated-rows` | a grant on the input regions (`MemObj input.events`, `input.focus`) by any row but the one designated for it: the terminal server for the console's ring, the input server for the focus page, where the drivers write the stream the server trusts as theirs |
+//! | `agent-row-needs-egress-limit` | a row that acts as an agent whose class has no `[envelope.NAME]` row of kind `egress` below `full`: with none, the effect gate lets the agent's first packet out |
+//! | `required-row-system` | a `required = true` row that is not platform code the component manager starts at boot: lazy or not started, kernel-hosted, of a foreign class, or acting as a service, a user or an agent, or `install = "deferred"` |
+//! | `safe-row-minimal-authority` | a `safe = true` row that is not `NAMESD.ELF` or `LOGD.ELF`, or that holds a grant beyond the ones its own row needs |
+//! | `pressure-service-holds-only-its-list` | a grant of a row's Domain (`kind = "domain"`, `victim.<ROW>`) held by any row but the `[pressure_service]` task, or by it for a row it does not end, or with rights other than `READ` and `WRITE`; and any other Domain grant of that task |
+//! | `pressure-service-needs-reserve` | the row of the `[pressure_service]` task without its own reserve: frames declared `mem = "locked"` and a declared CPU profile, so the policy that frees memory is not stalled by the pressure it resolves |
+//! | `bus-actuator-outside-actuation-row` | a ring-3 row that is not an actuation row holding `WRITE` on an I2C or SPI device (`i2c.<bus>.<address>`, `spi.<bus>.<chip select>`) the topology marks `class = "actuator"` on any grant: the mark belongs to the device, so a row that lists it without the mark is refused too |
+//! | `device-allow-not-on-certifiable` | a `[device_allow.NAME]` row in a build without Kconfig `TOPOLOGY_DEVICE_ALLOW` (certifiable, separation static, confidential): no function there may master the bus unconfined |
+//! | `net-grant-stays` | a network grant (`kind = "net"`) carrying `DUP` or `TRANSFER`: the authority stays in the row it was given to |
 //!
 //! An exception lives in this table, in the kernel image. A topology file cannot add one. It excuses those grants of that holder from that rule only.
 //! A role (`auditor = true`) is the topology's word. A package row takes it only under a signer the owner certified, before this table. A row cannot vouch for itself.
@@ -36,11 +45,16 @@ use crate::types::{CapSpec, TaskSpec, Topology};
 pub struct Env {
     /// The image is a desktop (Kconfig `USE_DESKTOP`).
     pub desktop: bool,
+    /// The build takes no `[device_allow.NAME]` row (Kconfig `TOPOLOGY_DEVICE_ALLOW` off, as in a certifiable build).
+    pub certifiable: bool,
 }
 
 impl Env {
     /// The environment of this build, from the Kconfig the kernel is built with.
-    pub const BUILD: Self = Self { desktop: azos_limits::USE_DESKTOP };
+    pub const BUILD: Self = Self {
+        desktop: azos_limits::USE_DESKTOP,
+        certifiable: !azos_limits::TOPOLOGY_DEVICE_ALLOW,
+    };
 }
 
 /// Why a topology was refused: the first grant a rule forbids.
@@ -161,10 +175,13 @@ pub struct Rule {
     /// is, which a row with no grants would otherwise escape. Exceptions do
     /// not apply to it.
     row_breaks: Option<fn(&Env, &Topology<'_>, &TaskSpec<'_>) -> bool>,
+    /// Does the topology break the rule through a table that is no row's grant (the `[device_allow.NAME]` rows)?
+    /// Exceptions do not apply to it; the refusal names row 0.
+    table_breaks: Option<fn(&Env, &Topology<'_>) -> bool>,
 }
 
 /// Is `c` an endpoint grant of the interface whose resources are named
-/// `<iface>.<n>` (`motor.0`, `pwm.4`, `gpio.20`)?
+/// `<iface>.<n>` (`motor.0`, `pwm.6`, `gpio.22`)?
 fn is_iface(c: &CapSpec<'_>, iface: &str) -> bool {
     c.kind == CapKind::Endpoint
         && c.target.as_str().strip_prefix(iface).is_some_and(|rest| rest.starts_with('.'))
@@ -203,15 +220,33 @@ fn names_import_and_service_export(_: &Env, _t: &Topology<'_>, row: &TaskSpec<'_
         && c.perms.contains(CapPerms::READ)
 }
 
-fn actuation_grant_not_transferable(_: &Env, _t: &Topology<'_>, _: &TaskSpec<'_>, c: &CapSpec<'_>) -> bool {
-    hands_on(c) && actuates(c)
+fn actuation_grant_not_transferable(_: &Env, t: &Topology<'_>, _: &TaskSpec<'_>, c: &CapSpec<'_>) -> bool {
+    hands_on(c) && (actuates(c) || is_actuator_device(t, c))
+}
+
+/// A grant of an I2C or SPI device the topology marks as an actuator (`class = "actuator"` on any grant of it).
+fn is_actuator_device(t: &Topology<'_>, c: &CapSpec<'_>) -> bool {
+    c.is_bus_device() && t.bus_device_is_actuator(c.target.as_bytes())
+}
+
+/// Is `row` one of the rows that actuate (the holders [`RULES`] excuses the actuation grants of)?
+pub fn is_actuation_row(row: &TaskSpec<'_>) -> bool {
+    ACTUATION_ROWS.iter().any(|e| e.holder.holds(row))
+}
+
+fn bus_actuator_outside_actuation_row(_: &Env, t: &Topology<'_>, row: &TaskSpec<'_>, c: &CapSpec<'_>) -> bool {
+    if cfg!(feature = "bus-actuator-ignored-canary") {
+        return false;
+    }
+    row.is_ring3() && c.perms.contains(CapPerms::WRITE) && is_actuator_device(t, c) && !is_actuation_row(row)
 }
 
 /// `login_report` and `login_grant` (ops 12 and 13 of `keys`, bit n = op n:
 /// `azos_devif::keys::op`, held to these by `tests/host/topology-tests`), and
-/// `login_drop` (op 14).
+/// `login_drop` (op 14). `first_user` (op 18) is the login service's alone.
 const KEYS_SESSION_OPS: u64 = 1 << 12 | 1 << 13;
 const KEYS_DROP_OP: u64 = 1 << 14;
+const KEYS_FIRST_USER_OP: u64 = 1 << 18;
 
 /// A `keys` grant with no op mask is every op, the ones that start a session as
 /// a user among them; the session ops are held by the images that run one.
@@ -223,12 +258,13 @@ fn keys_grant_masked(_: &Env, _t: &Topology<'_>, row: &TaskSpec<'_>, c: &CapSpec
     let sshd = name == crate::builder::TASK_SSHD_IMAGE;
     let logind = name == crate::builder::TASK_LOGIND_IMAGE;
     c.ops == 0 || (c.ops & KEYS_SESSION_OPS != 0 && !sshd) || (c.ops & KEYS_DROP_OP != 0 && !sshd && !logind)
+        || (c.ops & KEYS_FIRST_USER_OP != 0 && !logind)
 }
 
 /// A row of a non-native class: a personality process (`abi` other than
 /// native), a foreign driver server (`lx_class`). A guest has no grants and no
 /// row keys of these kinds, so it is covered by the parser's reserved keys.
-fn foreign_class_row(row: &TaskSpec<'_>) -> bool {
+fn non_native_row(row: &TaskSpec<'_>) -> bool {
     #[cfg(feature = "foreign-drivers-lx")]
     if !row.lx_class.is_empty() {
         return true;
@@ -248,12 +284,53 @@ fn row_principal(t: &Topology<'_>, row: &TaskSpec<'_>) -> crate::types::Principa
 /// Canary `linux-innovation-neverallow-canary`: the rule finds nothing.
 fn foreign_row_native_only(_: &Env, t: &Topology<'_>, row: &TaskSpec<'_>) -> bool {
     !cfg!(feature = "linux-innovation-neverallow-canary")
-        && foreign_class_row(row)
+        && non_native_row(row)
         && row_principal(t, row) == crate::types::PrincipalKind::Agent
 }
 
 fn no_grant_breaks(_: &Env, _: &Topology<'_>, _: &TaskSpec<'_>, _: &CapSpec<'_>) -> bool {
     false
+}
+
+fn safe_row_holds_grant(_: &Env, _: &Topology<'_>, row: &TaskSpec<'_>, _: &CapSpec<'_>) -> bool {
+    row.safe
+}
+
+fn safe_row_not_listed(_: &Env, _: &Topology<'_>, row: &TaskSpec<'_>) -> bool {
+    row.safe && !crate::types::SAFE_MODE_ROWS.contains(&row.name.as_bytes())
+}
+
+/// The task a `[pressure_service]` row names holds a memory reservation and a CPU one in its own
+/// row. Canary `pressure-reserve-skipped-canary`: the rule finds nothing.
+fn pressure_service_without_reserve(_: &Env, t: &Topology<'_>, row: &TaskSpec<'_>) -> bool {
+    !cfg!(feature = "pressure-reserve-skipped-canary")
+        && t.pressure_service().is_some_and(|p| p.task == row.name)
+        && !(row.mem_locked && row.mem_pages != 0 && row.profile.is_declared())
+}
+
+/// A boot waits for a required row, so no code but the platform's may be one, and none a package fills later: until it is filled
+/// the boot is never confirmed, and the package's row then replaces this one without the requirement.
+fn required_row_not_system(_: &Env, t: &Topology<'_>, row: &TaskSpec<'_>) -> bool {
+    row.required
+        && (row.lazy
+            || (row.install == crate::install::InstallMode::Deferred && !cfg!(feature = "required-deferred-admitted-canary"))
+            || !crate::builder::manager_starts(row)
+            || non_native_row(row)
+            || row_principal(t, row) != crate::types::PrincipalKind::System)
+}
+
+/// The authority to end a Domain is a `Cap<Domain>` with `READ|WRITE` on `victim.<ROW>`, and only the `[pressure_service]`
+/// task holds one, for the rows its `terminates` list names. Canary `pressure-grant-any-domain-canary`: the rule finds nothing.
+fn pressure_service_grant_off_list(_: &Env, t: &Topology<'_>, row: &TaskSpec<'_>, c: &CapSpec<'_>) -> bool {
+    if c.kind != CapKind::Domain || cfg!(feature = "pressure-grant-any-domain-canary") {
+        return false;
+    }
+    let service = t.pressure_service().filter(|p| p.task == row.name);
+    let Some(target) = c.target.as_str().strip_prefix(crate::types::VICTIM_PREFIX) else {
+        return service.is_some();
+    };
+    let on_list = service.is_some_and(|p| p.terminates().iter().any(|n| n.as_bytes() == target.as_bytes()));
+    !(on_list && c.perms == CapPerms::RW && !c.transfer)
 }
 
 fn projection_endpoint_held(_: &Env, _: &Topology<'_>, _: &TaskSpec<'_>, c: &CapSpec<'_>) -> bool {
@@ -275,7 +352,7 @@ fn is_proxy(c: &CapSpec<'_>) -> bool {
 
 /// The scheduler classes that are real time (`azos_sched::class::SchedClass`:
 /// the first three), by the names a row gives them.
-const REALTIME_CLASSES: [&[u8]; 3] = [b"safety_critical", b"hard_rt", b"soft_rt"];
+pub(crate) const REALTIME_CLASSES: [&[u8]; 3] = [b"safety_critical", b"hard_rt", b"soft_rt"];
 
 /// A call over a link takes as long as the link does, and a real-time caller
 /// has a reservation (a declared profile) or a class that is a promise about
@@ -322,6 +399,12 @@ fn msi_grant_not_transferable(_: &Env, t: &Topology<'_>, row: &TaskSpec<'_>, c: 
         && !cfg!(feature = "msi-transfer-canary")
 }
 
+/// The network authority opens a port or dials in its row's name: a copy in another Domain would do it unseen by the row that
+/// was reviewed. What it makes (a connection, a port) may be handed on.
+fn net_grant_leaves(_: &Env, _t: &Topology<'_>, _row: &TaskSpec<'_>, c: &CapSpec<'_>) -> bool {
+    c.kind == CapKind::Net && hands_on(c)
+}
+
 /// A slot's vector is kept for the slot when its holder gives it back
 /// (`irq_bind`), so every row holding `msi.<k>` must drive the same devices.
 fn msi_slot_one_device(_: &Env, t: &Topology<'_>, row: &TaskSpec<'_>, c: &CapSpec<'_>) -> bool {
@@ -366,6 +449,19 @@ fn record_objects_designated_rows(_: &Env, _t: &Topology<'_>, _: &TaskSpec<'_>, 
     c.kind == CapKind::MemObj && RECORD_OBJECTS.contains(&c.target.as_str()) && !cfg!(feature = "record-objects-any-row-canary")
 }
 
+/// The input regions (`azos_ipc::kregion`): the console's event ring and the focus page that holds the stream the input server takes for the drivers'. A row that maps the page can forge any key and the Secure Attention chord.
+const INPUT_REGIONS: [&str; 2] = ["input.events", "input.focus"];
+
+fn input_regions_designated_rows(_: &Env, _t: &Topology<'_>, _: &TaskSpec<'_>, c: &CapSpec<'_>) -> bool {
+    c.kind == CapKind::MemObj && INPUT_REGIONS.contains(&c.target.as_str()) && !cfg!(feature = "input-regions-any-row-canary")
+}
+
+fn agent_row_without_egress_limit(_: &Env, t: &Topology<'_>, row: &TaskSpec<'_>) -> bool {
+    row_principal(t, row) == crate::types::PrincipalKind::Agent
+        && t.effect_ceiling(row.class_name.as_bytes(), crate::types::EffectKind::Egress) == crate::types::Envelope::Full
+        && !cfg!(feature = "agent-envelope-canary")
+}
+
 /// The decision server's endpoint and its proxy: the right to call them is
 /// the right to read every Domain's decisions.
 const DECISION_ENDPOINTS: [&str; 2] = ["endpoint.decisions", "endpoint.rpc-decisions"];
@@ -383,7 +479,7 @@ fn safety_read_device_not_ring3(_: &Env, _t: &Topology<'_>, row: &TaskSpec<'_>, 
     let t = c.target.as_str();
     row.is_ring3()
         && c.kind == CapKind::Device
-        && t.strip_prefix("mmio.").or_else(|| t.strip_prefix("irq.")).and_then(placement::safety_read_device).is_some()
+        && t.strip_prefix("mmio.").or_else(|| t.strip_prefix("irq.")).or_else(|| t.strip_prefix("irqs.")).and_then(placement::safety_read_device).is_some()
         && !cfg!(feature = "safety-read-neverallow-canary")
 }
 
@@ -399,49 +495,54 @@ fn ssh_row_starts_without_login(_: &Env, t: &Topology<'_>, row: &TaskSpec<'_>, _
         && !cfg!(feature = "sshd-open-canary")
 }
 
+/// The rows that actuate: the holders the rule on actuation grants excuses. What an "actuation row" is, for every rule that
+/// says so.
+const ACTUATION_ROWS: &[Exception] = &[
+    Exception {
+        holder: Holder::Row("autorun"),
+        permits: &[
+            Permit { kind: CapKind::Endpoint, target: "motor.0" },
+            Permit { kind: CapKind::Endpoint, target: "motor.1" },
+            Permit { kind: CapKind::Endpoint, target: "pwm.6" },
+            Permit { kind: CapKind::Endpoint, target: "gpio.22" },
+            // The motor-bound channel and pin only the gate's
+            // `cap-refusal-canary` build grants, so that the kernel's
+            // family guard is seen to refuse them.
+            #[cfg(feature = "cap-refusal-canary")]
+            Permit { kind: CapKind::Endpoint, target: "pwm.0" },
+            #[cfg(feature = "cap-refusal-canary")]
+            Permit { kind: CapKind::Endpoint, target: "gpio.0" },
+        ],
+        reason: "the row every image without a row of its own runs under, and the one the cap-seed \
+                 bridge seeds the drivetrain and the free PWM and GPIO channels from",
+    },
+    Exception {
+        holder: Holder::Row("FLIGHT.ELF"),
+        permits: &[
+            Permit { kind: CapKind::Endpoint, target: "motor.0" },
+            Permit { kind: CapKind::Endpoint, target: "motor.1" },
+        ],
+        reason: "the flight tool, which under `flight-tool-drivetrain` owns the drivetrain instead \
+                 of autorun (one writer per motor)",
+    },
+    Exception {
+        holder: Holder::Row("BUZZDRV.ELF"),
+        permits: &[Permit { kind: CapKind::Endpoint, target: "pwm.5" }],
+        reason: "the ring-3 buzzer driver: pwm.5 is the buzzer's channel and the driver is the only \
+                 thing that may drive it",
+    },
+];
+
 /// The rules, in the order they are checked. The index is what a decision
 /// record names.
-pub const RULES: [Rule; 16] = [
+pub const RULES: [Rule; 25] = [
     Rule {
         id: "actuation-outside-actuation-row",
         text: "no ring-3 row holds a motor, a PWM or GPIO write grant, or the buzzer, unless the row is an actuation row",
         always: false,
-        exceptions: &[
-            Exception {
-                holder: Holder::Row("autorun"),
-                permits: &[
-                    Permit { kind: CapKind::Endpoint, target: "motor.0" },
-                    Permit { kind: CapKind::Endpoint, target: "motor.1" },
-                    Permit { kind: CapKind::Endpoint, target: "pwm.4" },
-                    Permit { kind: CapKind::Endpoint, target: "gpio.20" },
-                    // The motor-bound channel and pin only the gate's
-                    // `cap-refusal-canary` build grants, so that the kernel's
-                    // family guard is seen to refuse them.
-                    #[cfg(feature = "cap-refusal-canary")]
-                    Permit { kind: CapKind::Endpoint, target: "pwm.0" },
-                    #[cfg(feature = "cap-refusal-canary")]
-                    Permit { kind: CapKind::Endpoint, target: "gpio.0" },
-                ],
-                reason: "the row every image without a row of its own runs under, and the one the cap-seed \
-                         bridge seeds the drivetrain and the free PWM and GPIO channels from",
-            },
-            Exception {
-                holder: Holder::Row("FLIGHT.ELF"),
-                permits: &[
-                    Permit { kind: CapKind::Endpoint, target: "motor.0" },
-                    Permit { kind: CapKind::Endpoint, target: "motor.1" },
-                ],
-                reason: "the flight tool, which under `flight-tool-drivetrain` owns the drivetrain instead \
-                         of autorun (one writer per motor)",
-            },
-            Exception {
-                holder: Holder::Row("BUZZDRV.ELF"),
-                permits: &[Permit { kind: CapKind::Endpoint, target: "pwm.5" }],
-                reason: "the ring-3 buzzer driver: pwm.5 is the buzzer's channel and the driver is the only \
-                         thing that may drive it",
-            },
-        ],
+        exceptions: ACTUATION_ROWS,
         breaks: actuation_outside_actuation_row,
+        table_breaks: None,
         row_breaks: None,
     },
     Rule {
@@ -450,6 +551,7 @@ pub const RULES: [Rule; 16] = [
         always: false,
         exceptions: &[],
         breaks: desktop_grants_no_motor,
+        table_breaks: None,
         row_breaks: None,
     },
     Rule {
@@ -458,6 +560,7 @@ pub const RULES: [Rule; 16] = [
         always: false,
         exceptions: &[],
         breaks: names_import_and_service_export,
+        table_breaks: None,
         row_breaks: None,
     },
     Rule {
@@ -466,6 +569,7 @@ pub const RULES: [Rule; 16] = [
         always: false,
         exceptions: &[],
         breaks: actuation_grant_not_transferable,
+        table_breaks: None,
         row_breaks: None,
     },
     Rule {
@@ -474,6 +578,7 @@ pub const RULES: [Rule; 16] = [
         always: false,
         exceptions: &[],
         breaks: proxy_endpoint_not_realtime,
+        table_breaks: None,
         row_breaks: None,
     },
     Rule {
@@ -482,6 +587,7 @@ pub const RULES: [Rule; 16] = [
         always: false,
         exceptions: &[],
         breaks: proxy_endpoint_served_by_rpcsrv_only,
+        table_breaks: None,
         row_breaks: None,
     },
     Rule {
@@ -490,6 +596,7 @@ pub const RULES: [Rule; 16] = [
         always: true,
         exceptions: &[],
         breaks: msi_slot_one_device,
+        table_breaks: None,
         row_breaks: None,
     },
     Rule {
@@ -498,6 +605,7 @@ pub const RULES: [Rule; 16] = [
         always: true,
         exceptions: &[],
         breaks: msi_grant_not_transferable,
+        table_breaks: None,
         row_breaks: None,
     },
     Rule {
@@ -542,22 +650,25 @@ pub const RULES: [Rule; 16] = [
             },
         ],
         breaks: endpoint_grant_transfer_server_only,
+        table_breaks: None,
         row_breaks: None,
     },
     Rule {
         id: "keys-grant-masked",
-        text: "no row holds `keys` with every op (no ops mask); login_report and login_grant, which start a session as any listed user, are the SSH server's alone, and login_drop the SSH server's and the login service's",
+        text: "no row holds `keys` with every op (no ops mask); login_report and login_grant, which start a session as any listed user, are the SSH server's alone, login_drop the SSH server's and the login service's, and first_user the login service's alone",
         always: false,
         exceptions: &[],
         breaks: keys_grant_masked,
+        table_breaks: None,
         row_breaks: None,
     },
     Rule {
         id: "safety-read-device-not-ring3",
-        text: "no ring-3 row holds the registers or the line (mmio.<selector>, irq.<selector>) of a device whose driver a safety decision reads (`# safety-read:` in config/subsys/Kconfig.drivers)",
+        text: "no ring-3 row holds the registers or the line (mmio.<selector>, irq.<selector>, irqs.<selector>) of a device whose driver a safety decision reads (`# safety-read:` in config/subsys/Kconfig.drivers)",
         always: true,
         exceptions: &[],
         breaks: safety_read_device_not_ring3,
+        table_breaks: None,
         row_breaks: None,
     },
     Rule {
@@ -591,6 +702,7 @@ pub const RULES: [Rule; 16] = [
             },
         ],
         breaks: record_objects_designated_rows,
+        table_breaks: None,
         row_breaks: None,
     },
     Rule {
@@ -647,6 +759,7 @@ pub const RULES: [Rule; 16] = [
             },
         ],
         breaks: decision_records_readers,
+        table_breaks: None,
         row_breaks: None,
     },
     Rule {
@@ -655,6 +768,7 @@ pub const RULES: [Rule; 16] = [
         always: true,
         exceptions: &[],
         breaks: ssh_row_starts_without_login,
+        table_breaks: None,
         row_breaks: None,
     },
     Rule {
@@ -663,6 +777,7 @@ pub const RULES: [Rule; 16] = [
         always: true,
         exceptions: &[],
         breaks: no_grant_breaks,
+        table_breaks: None,
         row_breaks: Some(foreign_row_native_only),
     },
     Rule {
@@ -671,9 +786,126 @@ pub const RULES: [Rule; 16] = [
         always: true,
         exceptions: &[],
         breaks: projection_endpoint_held,
+        table_breaks: None,
+        row_breaks: None,
+    },
+    Rule {
+        id: "input-regions-designated-rows",
+        text: "no row but the one designated for it holds a grant on input.events (the terminal server) or input.focus (the input server)",
+        always: true,
+        exceptions: &[
+            Exception {
+                holder: Holder::Row("TERMD.ELF"),
+                permits: &[Permit { kind: CapKind::MemObj, target: "input.events" }],
+                reason: "the terminal server drains the console's event ring and moves its tail",
+            },
+            Exception {
+                holder: Holder::Row("INPUTD.ELF"),
+                permits: &[Permit { kind: CapKind::MemObj, target: "input.focus" }],
+                reason: "the input server writes the focus word and consumes the stream the drivers write on the same page",
+            },
+        ],
+        breaks: input_regions_designated_rows,
+        table_breaks: None,
+        row_breaks: None,
+    },
+    Rule {
+        id: "agent-row-needs-egress-limit",
+        text: "a row that acts as an agent has an [envelope.NAME] row of kind egress below full for its class",
+        always: true,
+        exceptions: &[],
+        breaks: no_grant_breaks,
+        table_breaks: None,
+        row_breaks: Some(agent_row_without_egress_limit),
+    },
+    Rule {
+        id: "safe-row-minimal-authority",
+        text: "a row with `safe = true` is the name server or the log sink and holds only the grants those rows need to run: nothing that actuates, releases the e-stop, changes power, writes the configuration or writes an image",
+        always: true,
+        exceptions: &[
+            Exception {
+                holder: Holder::Row("NAMESD.ELF"),
+                permits: &[
+                    Permit { kind: CapKind::Endpoint, target: "endpoint.names" },
+                    Permit { kind: CapKind::Endpoint, target: "endpoint.term" },
+                    Permit { kind: CapKind::Endpoint, target: "endpoint.vmctl" },
+                    Permit { kind: CapKind::MemObj, target: "inspect.names" },
+                ],
+                reason: "the name server serves the names and lends the call right on the endpoints it brokers",
+            },
+            Exception {
+                holder: Holder::Row("LOGD.ELF"),
+                permits: &[
+                    Permit { kind: CapKind::MemObj, target: "klog.ring" },
+                    Permit { kind: CapKind::MemObj, target: "klog.ack" },
+                    Permit { kind: CapKind::Node, target: "/fat/LOG" },
+                ],
+                reason: "the log sink drains the record region into its files in its own directory of the volume",
+            },
+        ],
+        breaks: safe_row_holds_grant,
+        table_breaks: None,
+        row_breaks: Some(safe_row_not_listed),
+    },
+    Rule {
+        id: "pressure-service-needs-reserve",
+        text: "the task a `[pressure_service]` row names has its own reserve in its row: locked frames (`mem = \"locked\"` with `mem_pages`) and a CPU profile, so the service that frees memory or CPU is not stalled by the pressure it resolves",
+        always: false,
+        exceptions: &[],
+        breaks: no_grant_breaks,
+        table_breaks: None,
+        row_breaks: Some(pressure_service_without_reserve),
+    },
+    Rule {
+        id: "required-row-system",
+        text: "a row with `required = true`, which can hold back the confirmation of a boot, is platform code the component manager starts at boot",
+        always: true,
+        exceptions: &[],
+        breaks: no_grant_breaks,
+        table_breaks: None,
+        row_breaks: Some(required_row_not_system),
+    },
+    Rule {
+        id: "bus-actuator-outside-actuation-row",
+        text: "no ring-3 row that is not an actuation row holds a write grant on an I2C or SPI device the topology marks as an actuator",
+        always: true,
+        exceptions: &[],
+        breaks: bus_actuator_outside_actuation_row,
+        table_breaks: None,
+        row_breaks: None,
+    },
+    Rule {
+        id: "device-allow-not-on-certifiable",
+        text: "a build without TOPOLOGY_DEVICE_ALLOW lists no PCI function that may master the bus unconfined",
+        always: true,
+        exceptions: &[],
+        breaks: |_, _, _, _| false,
+        table_breaks: Some(device_allow_on_certifiable),
+        row_breaks: None,
+    },
+    Rule {
+        id: "pressure-service-holds-only-its-list",
+        text: "the only Domain grants of a row are the `victim.<ROW>` ones of the `[pressure_service]` task, `READ|WRITE` and not to be handed on, one for each row its `terminates` list names: the right to end a Domain is not held by any other row, and the service holds no other Domain",
+        always: false,
+        exceptions: &[],
+        breaks: pressure_service_grant_off_list,
+        table_breaks: None,
+        row_breaks: None,
+    },
+    Rule {
+        id: "net-grant-stays",
+        text: "no network grant (kind net) carries DUP or TRANSFER",
+        always: true,
+        exceptions: &[],
+        breaks: net_grant_leaves,
+        table_breaks: None,
         row_breaks: None,
     },
 ];
+
+fn device_allow_on_certifiable(env: &Env, t: &Topology<'_>) -> bool {
+    env.certifiable && !t.device_allows().is_empty()
+}
 
 /// Check every rule against every grant of every row of `t`; the first grant
 /// that breaks one is the refusal. A grant an exception of that rule lists for
@@ -694,6 +926,9 @@ fn check_where(t: &Topology<'_>, env: &Env, wanted: impl Fn(&Rule) -> bool) -> R
         return Ok(());
     }
     for (ri, rule) in RULES.iter().enumerate().filter(|(_, r)| wanted(r)) {
+        if rule.table_breaks.is_some_and(|f| f(env, t)) {
+            return Err(NeverallowRefusal { rule: ri as u8, row: 0, kind: CapKind::Null.denial_code(), grant: 0 });
+        }
         for (row_i, row) in t.tasks().iter().enumerate() {
             if rule.row_breaks.is_some_and(|f| f(env, t, row)) {
                 return Err(NeverallowRefusal {

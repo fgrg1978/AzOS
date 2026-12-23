@@ -3,7 +3,8 @@
 //! Same `Topology::admission_check` as a signed CAPS.TOM, plus the signer's ceiling.
 //! A refusal rolls `topo` back. Rows borrow the caller's text, so a later read must not overwrite it.
 
-use azos_topology::{parse_caps, Topology};
+use azos_topology::install::Fill;
+use azos_topology::{parse_caps_filling, Topology};
 
 use crate::meta::HwClass;
 use crate::verify::Verified;
@@ -20,17 +21,26 @@ pub struct Device<'d> {
     pub epoch_floor: u32,
     /// Served interface names and levels, used to check the package's `[api]` requirements.
     pub api: &'d [(&'d str, u32)],
+    /// The security floor the device remembers for the package being admitted (its name under its signer,
+    /// [`crate::index::Marks::floor`]); `None` when it remembers none. Callers that cannot read it pass `None`.
+    pub floor: Option<crate::index::Version>,
 }
 
 impl<'d> Device<'d> {
     /// This build's class and ABI, with the interface table `api`.
     pub const fn this(api: &'d [(&'d str, u32)]) -> Self {
-        Self { hwclass: HwClass::THIS, abi: azos_abi::ABI_VERSION, epoch_floor: 0, api }
+        Self { hwclass: HwClass::THIS, abi: azos_abi::ABI_VERSION, epoch_floor: 0, api, floor: None }
     }
 
     /// The same device with epoch floor `floor`.
     pub const fn with_epoch_floor(mut self, floor: u32) -> Self {
         self.epoch_floor = floor;
+        self
+    }
+
+    /// The same device with the remembered security floor `floor` of the package to admit.
+    pub const fn with_floor(mut self, floor: Option<crate::index::Version>) -> Self {
+        self.floor = floor;
         self
     }
 }
@@ -40,8 +50,12 @@ impl<'d> Device<'d> {
 pub struct Admitted {
     /// Index of the first row the package added to the topology.
     pub first_row: usize,
-    /// How many rows it added: one per image.
+    /// How many rows it appended.
     pub rows: usize,
+    /// How many deferred rows it filled in place: `rows + filled` is one per image.
+    pub filled: usize,
+    /// Index of the first row it filled; meaningful when `filled` is not 0.
+    pub first_filled: usize,
 }
 
 /// Every section must be `[task.NAME]`. Grant-list continuation lines begin with `{` or `]`.
@@ -70,13 +84,36 @@ pub fn admit<'a>(
     if !cfg!(feature = "pkg-epoch-canary") && meta.sec_epoch < dev.epoch_floor {
         return Err(Refusal::Epoch { have: meta.sec_epoch, floor: dev.epoch_floor });
     }
+    // A version that has no order cannot show it meets a floor the device remembers.
+    if let Some(floor) = dev.floor {
+        let meets = crate::index::Version::parse(meta.version).is_ok_and(|have| have >= floor);
+        if !meets && !cfg!(feature = "pkg-manifest-floor-canary") {
+            return Err(Refusal::Upgrade(crate::index::UpgradeWhy::BelowFloor));
+        }
+    }
     for (i, (name, need)) in meta.api().iter().enumerate() {
         if !dev.api.iter().any(|(n, have)| n == name && have >= need) {
             return Err(Refusal::Api(i as u16));
         }
     }
+    // A package gives calls up; it never asks for one past the ceiling, and one that does is not cut down in silence.
+    use azos_abi::package::{OPS, SYSCALLS};
+    let past = |calls: Option<crate::meta::Calls<'_>>, ceiling: &[u16]| calls.is_some_and(|c| c.iter().any(|n| !ceiling.contains(&n)));
+    if let Some(i) = meta.images().iter().position(|i| past(i.syscalls, SYSCALLS) || past(i.ops, OPS)) {
+        return Err(Refusal::Profile(i as u16));
+    }
     if !only_task_sections(rows) {
         return Err(Refusal::ForeignSection);
+    }
+    // Before the rows are parsed, so a wrong filler is named and not reported as a duplicate row. Every program that would run
+    // under the deferred row is asked, not only the one that has its name.
+    for (n, i) in meta.images().iter().enumerate() {
+        let wrong = [i.name, i.row_name()].iter().any(|name| {
+            topo.filler_of(name.as_bytes()).is_some_and(|f| !f.admits(v.signer.name.as_bytes(), &i.sha256))
+        });
+        if wrong && !cfg!(feature = "pkg-filler-canary") {
+            return Err(Refusal::DeferredFiller(n as u16));
+        }
     }
     let mark = topo.checkpoint();
     let r = merge(v, rows, topo);
@@ -89,19 +126,33 @@ pub fn admit<'a>(
 fn merge<'a>(v: &Verified<'_, 'a>, rows: &'a [u8], topo: &mut Topology<'a>) -> Result<Admitted, Refusal> {
     let meta = &v.meta;
     let first_row = topo.tasks_len();
-    parse_caps(rows, topo).map_err(Refusal::Rows)?;
-    let rows = topo.tasks_len() - first_row;
+    let fills_before = topo.fills_len();
+    let digest_of = |name: &[u8]| meta.images().iter().find(|i| i.name.as_bytes() == name).map(|i| i.sha256);
+    parse_caps_filling(rows, topo, &Fill { signer: v.signer.name.as_bytes(), digest_of: &digest_of }).map_err(Refusal::Rows)?;
+    let added = topo.tasks_len() - first_row;
+    let filled = topo.fills_len() - fills_before;
+    let total = added + filled;
+    // The rows touched: those appended, then those a deferred row was replaced by.
+    let row_at = |r: usize| if r < added { Some(first_row + r) } else { topo.fill_slot(fills_before + r - added) };
 
-    // One row per image, by name. A repeated name would leave an image without a row.
-    if rows == 0
-        || rows != meta.images().len()
-        || !topo.tasks()[first_row..].iter().all(|t| meta.images().iter().any(|i| i.name.as_bytes() == t.name.as_bytes()))
+    // One row per leading image, by name, and every image under a row of this package. A repeated row name would leave
+    // an image without a row; an image that names the row of another package, or of none, has no row here. Membership is
+    // decided against the verified table, never the file system.
+    let leaders = meta.images().iter().filter(|i| i.row.is_empty()).count();
+    let leads = |ti: usize| meta.images().iter().any(|i| i.row.is_empty() && i.name.as_bytes() == topo.tasks()[ti].name.as_bytes());
+    let covered = |image: &crate::meta::Image<'_>| (0..total).any(|r| row_at(r).is_some_and(|ti| topo.tasks()[ti].name.as_bytes() == image.row_name().as_bytes()));
+    if total == 0
+        || total != leaders
+        || !(0..total).all(|r| row_at(r).is_some_and(&leads))
+        || (!cfg!(feature = "pkg-row-any-image-canary") && !meta.images().iter().all(covered))
     {
         return Err(Refusal::RowsImages);
     }
 
     let signer = &v.signer;
-    for (r, ti) in (first_row..first_row + rows).enumerate() {
+    let held = if cfg!(feature = "pkg-fill-ceiling-canary") { added } else { total };
+    for r in 0..held {
+        let ti = row_at(r).ok_or(Refusal::RowsImages)?;
         let task = &topo.tasks()[ti];
         for (g, c) in topo.caps_of(task).iter().enumerate() {
             if !topo.signer_covers(signer, c) {
@@ -133,6 +184,9 @@ fn merge<'a>(v: &Verified<'_, 'a>, rows: &'a [u8], topo: &mut Topology<'a>) -> R
         if task.auditor && !signer.auditor && !cfg!(feature = "pkg-auditor-ceiling-canary") {
             return Err(Refusal::Auditor(r as u16));
         }
+        if task.required && !cfg!(feature = "pkg-required-row-canary") {
+            return Err(Refusal::Required(r as u16));
+        }
         // The ceiling covers every instance, growth to `mem_pages_max`, and 256 pages per huge MiB.
         let base = if task.mem_pages == 0 { azos_topology::RING3_DEFAULT_PAGES } else { task.mem_pages } as u64;
         let one = base.max(task.mem_pages_max as u64);
@@ -143,5 +197,5 @@ fn merge<'a>(v: &Verified<'_, 'a>, rows: &'a [u8], topo: &mut Topology<'a>) -> R
     }
 
     topo.admission_check().map_err(Refusal::Admission)?;
-    Ok(Admitted { first_row, rows })
+    Ok(Admitted { first_row, rows: added, filled, first_filled: topo.fill_slot(fills_before).unwrap_or(first_row) })
 }

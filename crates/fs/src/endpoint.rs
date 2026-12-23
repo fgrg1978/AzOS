@@ -4,8 +4,10 @@
 //! The shared region is copied out and checked. A short read that does not end the file is an error. Not page-cached, or a refused read would be stored as zeros.
 
 use crate::vfs::{
+    DirEach,
     DirEnt, FileStat, FileSystem, FsErr, InodeKey, StatFs, INODE_KEY_LEN, S_IFCHR,
 };
+use azos_abi::cap::HandleWord;
 use azos_abi::syscall_nr::{
     READDIR_NAME_BYTES, STATFS_BYTES, STATFS_OFF_BFREE, STATFS_OFF_BLOCKS, STATFS_OFF_BSIZE, STATFS_OFF_FFREE,
     STATFS_OFF_FILES, STATFS_OFF_TYPE, STAT_BYTES, STAT_OFF_RIGHTS,
@@ -39,9 +41,9 @@ const NODES: usize = 8;
 pub trait Link: Sync {
     /// One file-protocol call. `node` of `None` is the server's endpoint. Otherwise it is the open file's lent capability.
     /// The answer replaces `msg`. A lent capability is the answer's first capability entry, and the caller's to keep.
-    fn call(&self, node: Option<u32>, msg: &mut MsgDesc) -> IdlResult;
+    fn call(&self, node: Option<HandleWord>, msg: &mut MsgDesc) -> IdlResult;
     /// Give back a capability the server lent.
-    fn close(&self, node: u32);
+    fn close(&self, node: HandleWord);
     /// Copy `bytes` into the shared region at `off`. `false` when they do not fit.
     fn put(&self, off: usize, bytes: &[u8]) -> bool;
     /// Copy the shared region at `off` into `out`. `false` when it does not hold that many.
@@ -50,7 +52,7 @@ pub trait Link: Sync {
     fn epoch(&self) -> u64;
 }
 
-struct Via<'a>(&'a dyn Link, Option<u32>);
+struct Via<'a>(&'a dyn Link, Option<HandleWord>);
 
 impl Transport for Via<'_> {
     fn call(&self, msg: &mut MsgDesc) -> IdlResult {
@@ -61,7 +63,7 @@ impl Transport for Via<'_> {
 #[derive(Clone, Copy)]
 struct Open {
     key: InodeKey,
-    node: u32,
+    node: HandleWord,
     pos: u64,
     used: u64,
     epoch: u64,
@@ -100,7 +102,7 @@ fn name_of(key: &InodeKey) -> &[u8] {
     &room[..n]
 }
 
-/// Leading path components that root the opener's authority. The server refuses a link that leaves them.
+/// Leading path components that root the opener's authority. The server resolves every link at them, never above.
 fn floor_of(key: &InodeKey) -> u32 {
     u32::from(key.bytes[INODE_KEY_LEN - 1])
 }
@@ -159,7 +161,7 @@ impl EndpointFs {
     }
 
     /// Open `key` on the server: the capability it lent.
-    fn open(link: &dyn Link, key: &InodeKey) -> Result<u32, FsErr> {
+    fn open(link: &dyn Link, key: &InodeKey) -> Result<HandleWord, FsErr> {
         let n = Self::name(link, name_of(key))?;
         let lent = Self::served(DirClient::new(Via(link, None)).openat(n, azos_abi::fs::OpenFlags::READ.bits() as u32, floor_of(key)))?;
         lent.get().map(|c| c.raw()).ok_or(FsErr::Io)
@@ -318,7 +320,7 @@ impl FileSystem for EndpointFs {
     }
 
     fn read_all(&self, key: &InodeKey, _st: &FileStat, dst: &mut [u8]) -> Result<usize, FsErr> {
-        Ok(self.read(key, 0, dst).unwrap_or(0))
+        self.read(key, 0, dst)
     }
 
     fn write_all(&self, _key: &InodeKey, _src: &[u8]) -> Result<(), FsErr> {
@@ -338,6 +340,11 @@ impl FileSystem for EndpointFs {
     }
 
     fn write_at(&self, _key: &InodeKey, _offset: u64, _src: &[u8]) -> Result<usize, FsErr> {
+        Err(FsErr::Io)
+    }
+
+    /// The protocol has no write. One that gets it needs this as an operation of its own: only the server can hold the size.
+    fn write_inside(&self, _key: &InodeKey, _offset: u64, _src: &[u8]) -> Result<usize, FsErr> {
         Err(FsErr::Io)
     }
 
@@ -397,12 +404,27 @@ impl FileSystem for EndpointFs {
         })
     }
 
-    fn readdir(&self, dir: &[u8], cookie: u64, out: &mut DirEnt) -> Result<Option<u64>, FsErr> {
-        self.readdir_beneath(dir, 0, cookie, out)
+    fn readdir_each(&self, dir: &[u8], cookie: u64, each: DirEach<'_>) -> Result<bool, FsErr> {
+        self.readdir_each_beneath(dir, 0, cookie, each)
     }
 
-    fn readdir_beneath(&self, dir: &[u8], floor: usize, cookie: u64, out: &mut DirEnt) -> Result<Option<u64>, FsErr> {
-        let index = u32::try_from(cookie).map_err(|_| FsErr::Invalid)?;
+    /// The cookie is the server's entry number. It holds because the server changes no directory.
+    fn readdir_each_beneath(&self, dir: &[u8], floor: usize, cookie: u64, each: DirEach<'_>) -> Result<bool, FsErr> {
+        let mut index = u32::try_from(cookie).map_err(|_| FsErr::Invalid)?;
+        let mut ent = DirEnt::new();
+        while self.entry(dir, floor, index, &mut ent)? {
+            index = index.checked_add(1).ok_or(FsErr::Io)?;
+            if !each(&ent, u64::from(index)) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+impl EndpointFs {
+    /// Entry `index` of `dir` into `out`, or `false` past the last.
+    fn entry(&self, dir: &[u8], floor: usize, index: u32, out: &mut DirEnt) -> Result<bool, FsErr> {
         let link = self.link()?;
         let _one = self.state.acquire();
         let n = Self::name(link, dir)?;
@@ -413,7 +435,7 @@ impl FileSystem for EndpointFs {
             Extent { off: OUT_OFF as u64, len: READDIR_NAME_BYTES as u32 },
         ))?;
         if !e.present {
-            return Ok(None);
+            return Ok(false);
         }
         let mut b = [0u8; READDIR_NAME_BYTES];
         if !link.get(OUT_OFF, &mut b) {
@@ -426,9 +448,9 @@ impl FileSystem for EndpointFs {
         if !one && !cfg!(feature = "endpoint-name-canary") {
             return Err(FsErr::Io);
         }
-        if e.cut || !out.set(name, e.is_dir, e.size as u64) {
+        if e.cut || !out.set(name, e.is_dir, e.size) {
             return Err(FsErr::NameTooLong);
         }
-        Ok(Some(cookie + 1))
+        Ok(true)
     }
 }

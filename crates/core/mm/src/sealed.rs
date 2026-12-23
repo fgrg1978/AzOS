@@ -2,10 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The kernel's own hold keeps the count above zero, so no task exit frees a frame another maps.
 
-use azos_arch::{ArchPlatform as _, ARCH};
 use azos_arch_api::{PagePerms, PAGE_SIZE};
 use core::sync::atomic::{AtomicUsize, Ordering};
-use crate::addr::phys_to_virt;
 use crate::{cow_table, pmm, vmm};
 
 pub const MAX_RUNS: usize = 5;
@@ -34,17 +32,13 @@ pub fn seal_with(pages: usize, exec: bool, fill: impl FnOnce(&mut [u8])) -> Opti
     if slot >= MAX_RUNS {
         return None;
     }
-    let pa = pmm::alloc_contiguous(pages).ok()?.as_usize();
-    // SAFETY: a fresh run of `pages` zeroed frames, reached through the
-    // kernel's map of RAM, published only by the stores below.
-    fill(unsafe { core::slice::from_raw_parts_mut(phys_to_virt(pa) as *mut u8, pages * PAGE_SIZE) });
+    let mut run = pmm::NewFrames::zeroed(pages).ok()?;
+    fill(run.bytes());
     if exec {
-        if ARCH.icache_needs_dcache_clean() {
-            // SAFETY: the run just written, through the kernel's alias of it.
-            unsafe { ARCH.dcache_clean(phys_to_virt(pa), pages * PAGE_SIZE) };
-        }
-        ARCH.icache_sync_all();
+        run.clean_code();
+        crate::shoot::code();
     }
+    let pa = run.hand_over().as_usize();
     PAGES[slot].store(pages, Ordering::Relaxed);
     BASE[slot].store(pa, Ordering::Release);
     Some(Run { pa, pages, exec })

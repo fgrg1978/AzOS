@@ -161,6 +161,22 @@ choice
         bool "require: baseline; refuse to boot without it"
 endchoice
 
+config RV_DIRTY_FAULT
+    bool "Dirty state by page fault where the hart does not set D (Svade)"
+    default n
+    depends on MM_HW_DIRTY
+    help
+      A leaf cleaned by a write-back has W set and D clear, so the next store
+      through it faults (Svade) and `Mmu::resolve_dirty_fault` sets D and A
+      and retries, as a hart with Svadu does in hardware. It gives a hart
+      without Svadu the write-back of only the pages a store reached, at one
+      fault for each page stored to after a write-back. It takes effect only
+      where the device tree does not declare Svadu. A hart that sets D
+      itself anyway loses nothing: the leaf reads dirty at once.
+      n: a writable mapping's pages are all written back. Off by default
+      until the Svade/Svadu rules of the Privileged ISA (the fence after a
+      software D update, menvcfg.ADUE) are read again.
+
 choice
     prompt "Svinval (fine-grained TLB invalidation)"
     default RV_SVINVAL_PROBE

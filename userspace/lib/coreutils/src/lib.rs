@@ -39,7 +39,7 @@ pub const SMALL_SCRATCH_BYTES: usize = 4096;
 
 /// Every command this crate answers to.
 pub const NAMES: &[&[u8]] = &[
-    b"basename", b"chgrp", b"chmod", b"chown", b"cp", b"cut", b"date", b"df", b"dirname", b"du", b"env", b"find",
+    b"basename", b"chgrp", b"chmod", b"chown", b"cp", b"cut", b"date", b"df", b"dirname", b"du", b"find",
     b"grep", b"head", b"kill", b"ln", b"mkdir", b"mkfifo", b"mv", b"printf", b"pwd", b"rm", b"rmdir", b"seq",
     b"sort", b"stat", b"tail", b"tee", b"touch", b"tr", b"umask", b"uniq",
 ];
@@ -70,7 +70,6 @@ pub fn run<H: Host>(h: &mut H, name: &[u8], args: &[&[u8]], scratch: &mut [u8]) 
         b"df" => f::df(h, args, scratch),
         b"dirname" => m::dirname(h, args, scratch),
         b"du" => f::du(h, args, scratch),
-        b"env" => m::env(h, args, scratch),
         b"find" => f::find(h, args, scratch),
         b"grep" => t::grep(h, args, scratch),
         b"head" => t::head(h, args, scratch),

@@ -16,17 +16,17 @@ asks for `--update`.
   control  `control=ELF`, a kernel with the personalities on: every marker of
          CONTROL must find a symbol there and their data must be there, so a
          0 above is the code's absence, not a pattern that matches nothing.
-  src    lines of crates/core/{abi,libsys,stdrt} (comments stripped, files whose
+  src    lines of crates/core/{abi,libsys,rt-core,stdrt} (comments stripped, files whose
          path names linux exempt) that spell a Unix concept: signal numbers,
          uid/gid, mode bits, O_* flags, AF_*/SOCK_*, the `128 +` exit code.
   doc    docs that say the native SDK has "no file descriptor numbers" or "no
          errno, no signals" while KILL_SIGNO_MAX or FD_TABLE_LEN exist in the
          tree (they count under `src`, rule doc_claim).
-  isize  `pub fn ... -> isize` in libsys: the errno-as-return-value shape
-         (`libsys/src/posix.rs`, where the POSIX layers' handle-as-integer calls
-         live, is not counted).
+  isize  `pub fn ... -> isize` (or `-> i64`, a tuple led by an `isize`, or a
+         `Result<_, isize>`) in libsys, stdrt and rt-core, one count each: the
+         errno-as-return-value shape.
   native lines of the native crates, services, tests and kernel (comments
-         stripped; paths that name linux, lxrt, relibc or lx/emul exempt) that
+         stripped; paths that name linux, lxrt, lx-sys, posix-compat, relibc or lx/emul exempt) that
          spell an errno (`errno` rule: the `Errno` type or an `E*` errno name),
          a Unix verb (`unix_verb`: mmap, munmap, waitpid, getpid, dup, fork,
          kill, ioctl, fcntl called or defined, `MAP_ANON_FD`), a status by
@@ -39,12 +39,10 @@ asks for `--update`.
          file-operations seam or an invoke handler (`bare_neg1`: `return -1`, `{ -1 }`,
          `Err(-1)`, `=> -1` in a file that defines FileOps or an invoke function), an abi
          field that spells a Unix concept (`abi_unix_field`: `pub uid|gid|mode|umask: ..` in
-         crates/core/abi), the POSIX module of libsys (`posix_import`: any `::posix` path or
-         `posix` inside a `use path::{...}` list, whatever the crate is renamed
-         to). Only the exempt compatibility crates (relibc, lxrt, linux_rt)
-         and POSIX_ALLOW, the four ABI conformance and benchmark programs that
-         drive raw handle words (forged and stale ones no `Cap` can express),
-         may name it; any other native program that does is a rise. `posix_control` fails when the
+         crates/core/abi), the POSIX compatibility crate (`posix_import`: any mention of
+         `azos_posix_compat`, whatever it is renamed to by `use .. as`). Only the
+         exempt compatibility crates (relibc, lxrt, linux_rt) may name it; any native program that does, the conformance and benchmark
+         images included, is a rise. `posix_control` fails when the
          compatibility crates themselves show no such import, so a pattern
          that matches nothing cannot read as a clean tree.
   posix  lines of the POSIX side that read a native word (relibc's azos
@@ -66,9 +64,9 @@ from out_dir import out_root  # noqa: E402
 
 ROOT = azos_tools.ROOT
 BASELINE = os.path.join(ROOT, "tools/lint/native_not_unix.tsv")
-CRATES = ["crates/core/abi/src", "crates/core/libsys/src", "crates/core/stdrt/src"]
+CRATES = ["crates/core/abi/src", "crates/core/libsys/src", "crates/core/rt-core/src", "crates/core/stdrt/src"]
 LIBSYS = "crates/core/libsys/src"
-POSIX_MODULE = "crates/core/libsys/src/posix.rs"
+ISIZE_CRATES = {"libsys": LIBSYS, "stdrt": "crates/core/stdrt/src", "rt-core": "crates/core/rt-core/src"}
 
 SYM_DENY = {
     "signal_state": r"signal_state|lifecycle::signal::",
@@ -94,11 +92,13 @@ SRC_RULES = {
     "o_flags": r"\bO_[A-Z]+\b",
     "af_sock": r"\bAF_[A-Z0-9]+\b|\bSOCK_[A-Z]+\b",
     "exit_128": r"\b128\s*\+",
+    # A pipe end is a PipeEnd; an integer that may be a handle or a pipe belongs to the descriptor layers.
+    "pipe_token": r"\bis_token\b|\btoken_of\b",
 }
 SRC_RE = {k: re.compile(v) for k, v in SRC_RULES.items()}
 NATIVE_ROOTS = ["crates/core", "kernel/src", "micro/src", "userspace/services", "userspace/tests",
                 "userspace/lib", "userspace/bench", "userspace/drivers"]
-NATIVE_EXEMPT = re.compile(r"linux|lxrt|relibc|lx/emul|/vendor/|(?<!/userspace)/tests/|/benches/")
+NATIVE_EXEMPT = re.compile(r"linux|lxrt|lx-sys|posix-compat|relibc|lx/emul|/vendor/|(?<!/userspace)/tests/|/benches/")
 ERRNO_NAMES = ("PERM|NOENT|SRCH|INTR|IO|BADF|CHILD|AGAIN|NOMEM|ACCES|FAULT|BUSY|EXIST|NODEV|NOTDIR|ISDIR|"
                "INVAL|MFILE|NOSPC|ROFS|PIPE|NOSYS|NAMETOOLONG|NOTEMPTY|TIMEDOUT|CANCELED|NOTOWNER|CAPKIND|"
                "CAPPERMS|CAPSTALE|TOPOLOGY|SAFETY|AUTH|REPLAY|OTASIG|ROLLBACK|QUOTA|ABIVERSION|PEERDIED|"
@@ -110,14 +110,13 @@ NATIVE_RULES = {
     "stdio_fd": r"\bfd\s*==\s*[12]\b|\bmatches!\(\s*fd\s*,\s*[12]\s*\|\s*[12]\s*\)",
 }
 NATIVE_RULES["personality_word"] = (r"foreign_|auxv|subreaper|set_clear_tid|getpid|\bfork\b", re.I)
+# A wait for whichever child ends first: a native program waits for what it started by its handle.
+NATIVE_RULES["wait_any"] = r"\breap_any\b"
 NATIVE_RULES["bare_neg1"] = r"\breturn\s+-1\b|\{\s*-1\s*\}|\bErr\(-1\)|=>\s*-1\b"
 NATIVE_RULES["abi_unix_field"] = r"^\s*pub\s+(?:e?uid|e?gid|mode|umask)\s*:"
 ABI_SRC = "crates/core/abi/src/"
 NEG1_SCOPE = re.compile(r"\btrait\s+FileOps\b|\bimpl\b[^{;]*\bFileOps\s+for\b|\bfn\s+\w*invoke\w*\s*[(<]")
-POSIX_IMPORT = re.compile(r"::posix\b|::\{[^{}]*\bposix\b")
-POSIX_ALLOW = (
-    "userspace/tests/abitest/", "userspace/tests/captest/", "userspace/tests/abichild/", "userspace/bench/vsbench/",
-)
+POSIX_IMPORT = re.compile(r"\bazos_posix_compat\b")
 CANARY_LINE = re.compile(r'feature\s*=\s*"[\w-]+-canary"')
 NATIVE_RE = {k: re.compile(*v) if isinstance(v, tuple) else re.compile(v) for k, v in NATIVE_RULES.items()}
 POSIX_ROOTS = ["userspace/lib/relibc-azos/overlay", "userspace/lib/linux_rt/src"]
@@ -125,7 +124,9 @@ POSIX_RULES = {
     "raw_native": r"\bErrno\(\s*\(?\s*-|\bErrno\(\s*[a-z_]\w*\s+as\s+c_int\s*\)|\bneg\(\s*-|(?<!errno_of\()(?<!errno_from_native\()-\(?\s*[a-z_]\w*\.code\(\)",
 }
 POSIX_RE = {k: re.compile(v) for k, v in POSIX_RULES.items()}
-ISIZE_RE = re.compile(r"\bpub\s+(?:unsafe\s+)?(?:extern\s+\"[^\"]*\"\s+)?fn\b[^{;]*?\)\s*->\s*isize\b", re.S)
+ISIZE_RE = re.compile(
+    r"\bpub\s+(?:unsafe\s+)?(?:extern\s+\"[^\"]*\"\s+)?fn\b(?:[^{;\[]|\[[^\]]*\])*?\)\s*->\s*"
+    r"(?:isize\b|i64\b|\(\s*isize\s*,|Result<(?:[^{;\[]|\[[^\]]*\])*?,\s*isize\s*>)", re.S)
 
 ISA_ELF = {
     "riscv64": ("native-riscv64", "riscv64imac-unknown-none-elf"),
@@ -288,7 +289,7 @@ def native_counts(root, roots=NATIVE_ROOTS):
                             continue
                         if rx.search(code):
                             out[(rel, k)] = out.get((rel, k), 0) + 1
-                n = 0 if rel.startswith(POSIX_ALLOW) else len(POSIX_IMPORT.findall(text))
+                n = len(POSIX_IMPORT.findall(text))
                 if n:
                     out[(rel, "posix_import")] = n
     return out
@@ -329,19 +330,23 @@ def doc_counts(root, doc_roots=DOC_ROOTS, facts=DOC_FACTS):
     return out
 
 
-def isize_count(root, libsys=LIBSYS):
-    n = 0
-    for d, _, files in os.walk(os.path.join(root, libsys)):
-        for f in files:
-            if f.endswith(".rs") and os.path.relpath(os.path.join(d, f), root) != POSIX_MODULE:
-                with open(os.path.join(d, f), encoding="utf-8", errors="replace") as fh:
-                    text = "".join(strip_comment(l) + "\n" for l in fh.read().splitlines())
-                n += len(ISIZE_RE.findall(text))
-    return n
+def isize_counts(root, crates=ISIZE_CRATES):
+    """{(crate,): count} of the public signatures that return a status as a signed word."""
+    out = {}
+    for name, rel in crates.items():
+        n = 0
+        for d, _, files in os.walk(os.path.join(root, rel)):
+            for f in files:
+                if f.endswith(".rs"):
+                    with open(os.path.join(d, f), encoding="utf-8", errors="replace") as fh:
+                        text = "".join(strip_comment(l) + "\n" for l in fh.read().splitlines())
+                    n += len(ISIZE_RE.findall(text))
+        out[(name,)] = n
+    return out
 
 
 def read_baseline(path=BASELINE):
-    sym, src, isz = {}, {}, None
+    sym, src, isz = {}, {}, {}
     if not os.path.exists(path):
         return sym, src, isz
     for line in open(path, encoding="utf-8"):
@@ -355,7 +360,7 @@ def read_baseline(path=BASELINE):
         elif f[0] == "src" and len(f) == 4:
             src[(f[1], f[2])] = int(f[3])
         elif f[0] == "isize":
-            isz = int(f[2])
+            isz[(f[1],)] = int(f[2])
     return sym, src, isz
 
 
@@ -363,7 +368,7 @@ HEADER = """# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # Baseline of tools/lint/native_not_unix.py. Counts may only fall; after a fall,
 # `python3 tools/lint/native_not_unix.py --update [isa=ELF ...]` locks it in.
-# kind	key	key	count   (sym: isa, symbol marker | bss: isa, bytes | src: file, rule | isize: libsys, count)
+# kind	key	key	count   (sym: isa, symbol marker | bss: isa, bytes | src: file, rule | isize: crate, count)
 """
 
 
@@ -376,7 +381,8 @@ def write_baseline(sym, src, isz, path=BASELINE):
             lines.append(f"sym\t{isa}\t{k}\t{n}\n")
     for (f, k), n in sorted(src.items()):
         lines.append(f"src\t{f}\t{k}\t{n}\n")
-    lines.append(f"isize\tlibsys\t{isz}\n")
+    for (name,), n in sorted(isz.items()):
+        lines.append(f"isize\t{name}\t{n}\n")
     with open(path, "w", encoding="utf-8") as fh:
         fh.write("".join(lines))
 
@@ -453,18 +459,25 @@ def self_test():
             "crates/core/abi/src/linux_compat.rs": "pub const SIGTERM: u32 = 15;\n",
             "crates/core/abi/src/k.rs": "let ops = op::SIGN | op::SIGN_KEX | SIGNER_OPS;\nlet sizes = (SIG_BYTES, SIGN_MSG_MAX);\n",
             "crates/core/libsys/src/lib.rs": "pub fn a() -> isize { 0 }\npub unsafe fn b(\n    x: usize,\n) -> isize { 0 }\npub fn c() -> usize { 0 }\n// pub fn d() -> isize\n",
-            "crates/core/stdrt/src/n.rs": "let s = AF_INET; let m = S_IFREG | 0o7777;\nlet g = gid;\n",
+            "crates/core/stdrt/src/n.rs": "let s = AF_INET; let m = S_IFREG | 0o7777;\nlet g = gid;\nif pipe::is_token(h) {}\n",
         }.items():
             os.makedirs(os.path.dirname(os.path.join(t, rel)), exist_ok=True)
             open(os.path.join(t, rel), "w").write(text)
         s = src_counts(t)
         want = {("crates/core/abi/src/a.rs", "signal"): 3, ("crates/core/abi/src/a.rs", "exit_128"): 1,
                 ("crates/core/abi/src/a.rs", "o_flags"): 1, ("crates/core/stdrt/src/n.rs", "af_sock"): 1,
-                ("crates/core/stdrt/src/n.rs", "mode_bits"): 1, ("crates/core/stdrt/src/n.rs", "uid_gid"): 1}
+                ("crates/core/stdrt/src/n.rs", "mode_bits"): 1, ("crates/core/stdrt/src/n.rs", "uid_gid"): 1,
+                ("crates/core/stdrt/src/n.rs", "pipe_token"): 1}
         if s != want:
             bad.append(f"source lint: {s} != {want}")
-        if isize_count(t) != 2:
-            bad.append(f"isize count {isize_count(t)} != 2 (multi-line, unsafe, comment, other return)")
+        if isize_counts(t)[("libsys",)] != 2:
+            bad.append(f"isize count {isize_counts(t)[('libsys',)]} != 2 (multi-line, unsafe, comment, other return)")
+        os.makedirs(os.path.join(t, "crates/core/rt-core/src"), exist_ok=True)
+        open(os.path.join(t, "crates/core/rt-core/src/t.rs"), "w").write(
+            "pub fn a() -> i64 { 0 }\npub fn b() -> (isize, [u64; 4]) { (0, [0; 4]) }\n"
+            "pub fn c() -> Result<u8, isize> { Ok(0) }\npub fn d() -> Result<u8, Status> { Ok(0) }\n")
+        if isize_counts(t)[("rt-core",)] != 3:
+            bad.append(f"isize shapes {isize_counts(t)[('rt-core',)]} != 3 (i64, tuple, Result<_, isize>; not Result<_, Status>)")
     with tempfile.TemporaryDirectory() as t:
         for rel, text in {
             "crates/core/syscall/src/a.rs": "return Errno::EINVAL.to_syscall_ret();\nif r == -11 { }\n=> -1,\n// EBUSY\n",
@@ -476,12 +489,12 @@ def self_test():
             "userspace/tests/t/src/main.rs": "if rc != -13 { }\nmatch r { -22 => 0, -1 => 1, x => x - 2 }\n",
             "crates/core/idl/tests/roundtrip.rs": "Errno::EPERM\n",
             "userspace/services/y/src/main.rs":
-                "use azos_libsys::posix;\nlet r = sys::posix::stat_at(d, n);\nuse azos_libsys::{\n    self as sys,\n    posix,\n};\n"
-                "use azos_libsys as azos;\nlet q = azos::posix::file_read_typed(h, b);\n"
-                "// sys::posix::file_read_typed\nlet fine = sys::fs::stat_at(d, n);\n",
-            "userspace/services/lxrt/src/posix.rs": "sys::posix::file_read_typed(h, b);\n",
-            "userspace/lib/relibc-azos/overlay/src/a.rs": "azos_libsys::posix::mkdir_at(d, n);\n",
-            "userspace/tests/captest/src/main.rs": "sys::posix::mkdir_at(root, n);\n",
+                "use azos_posix_compat as posix;\nlet r = azos_posix_compat::stat_at(d, n);\n"
+                "let q = posix::file_read_typed(h, b);\nuse azos_posix_compat::{self, file_read_typed};\n"
+                "// azos_posix_compat::file_read_typed\nlet fine = sys::fs::stat_at(d, n);\n",
+            "userspace/services/lxrt/src/posix.rs": "azos_posix_compat::file_read_typed(h, b);\n",
+            "userspace/lib/relibc-azos/overlay/src/a.rs": "azos_posix_compat::mkdir_at(d, n);\n",
+            "userspace/tests/captest/src/main.rs": "azos_posix_compat::mkdir_at(root, n);\n",
         }.items():
             os.makedirs(os.path.dirname(os.path.join(t, rel)), exist_ok=True)
             open(os.path.join(t, rel), "w").write(text)
@@ -489,16 +502,18 @@ def self_test():
         want = {("crates/core/syscall/src/a.rs", "errno"): 1, ("crates/core/syscall/src/a.rs", "status_lit"): 1,
                 ("crates/core/syscall/src/w.rs", "stdio_fd"): 2,
                 ("crates/core/libsys/src/m.rs", "unix_verb"): 2, ("userspace/tests/t/src/main.rs", "status_lit"): 2,
-                ("userspace/services/y/src/main.rs", "posix_import"): 4}
+                ("userspace/services/y/src/main.rs", "posix_import"): 3,
+                ("userspace/tests/captest/src/main.rs", "posix_import"): 1}
         if n != want:
             bad.append(f"native lint: {n} != {want}")
         if not compare(n, {k: v for k, v in n.items() if k[1] != "posix_import"}, "src")[0]:
-            bad.append("posix import: a native program naming libsys::posix did not rise")
+            bad.append("posix import: a native program naming azos_posix_compat did not rise")
         if posix_control(t) != 2:
             bad.append(f"posix control: {posix_control(t)} != 2 (lxrt and relibc imports)")
     with tempfile.TemporaryDirectory() as t:
         for rel, text in {
             "crates/core/syscall/src/p.rs": "fn foreign_fork() {}\nlet a = AT_AUXV_X; let b = set_clear_tid(0);\nlet c = SYS_GETPID; fork();\nlet fine = forked + prefork;\n// subreaper\n",
+            "userspace/services/sh/src/w.rs": "while let Ok(_) = sys::domain::reap_any(0) {}\nsys::domain::wait(d, 0);\n",
             "crates/core/syscall/src/fo.rs": "impl FileOps for K {\n  fn a(&self) -> i64 { -1 }\n  fn b(&self) -> i64 { return -1; }\n  fn c(&self) -> Result<u8, i64> { Err(-1) }\n  fn d(&self) -> i64 { -2 }\n}\n",
             "crates/core/syscall/src/plain.rs": "fn a() -> i64 { -1 }\n",
             "crates/core/abi/src/s.rs": "pub struct S {\n    pub uid: u32,\n    pub mode: u16,\n    pub modes: u16,\n    pub id: u32,\n}\n",
@@ -509,6 +524,7 @@ def self_test():
             open(os.path.join(t, rel), "w").write(text)
         n = native_counts(t)
         want = {("crates/core/syscall/src/p.rs", "personality_word"): 3,
+                ("userspace/services/sh/src/w.rs", "wait_any"): 1,
                 ("crates/core/syscall/src/fo.rs", "bare_neg1"): 3,
                 ("crates/core/abi/src/s.rs", "abi_unix_field"): 2}
         if n != want:
@@ -568,24 +584,23 @@ def main(argv):
     cur_src.update(doc_counts(ROOT))
     cur_src.update(native_counts(ROOT))
     cur_src.update(posix_counts(ROOT))
-    cur_isz = isize_count(ROOT)
+    cur_isz = isize_counts(ROOT)
     if not update and posix_control(ROOT) == 0:
-        print("native_not_unix: posix_control: no compatibility crate imports libsys::posix; the posix_import pattern matches nothing")
+        print("native_not_unix: posix_control: no compatibility crate imports azos_posix_compat; the posix_import pattern matches nothing")
         return 1
     if update:
         sym = {k: v for k, v in bsym.items() if k[0] in missing}
         sym.update(cur_sym)
         write_baseline(sym, cur_src, cur_isz)
-        print(f"native_not_unix: baseline written ({len(sym)} sym, {len(cur_src)} src, isize {cur_isz})")
+        print(f"native_not_unix: baseline written ({len(sym)} sym, {len(cur_src)} src, isize {sum(cur_isz.values())})")
         return 0
     rises, falls = [], []
     r, f = compare(cur_src, bsrc, "src")
     rises += r
     falls += f
-    if cur_isz > (bisz or 0):
-        rises.append(f"isize libsys: {bisz} -> {cur_isz}")
-    elif bisz is not None and cur_isz < bisz:
-        falls.append(f"isize libsys: {bisz} -> {cur_isz}")
+    r, f = compare(cur_isz, bisz, "isize")
+    rises += r
+    falls += f
     if missing and require:
         rises.append("no native kernel ELF for " + ", ".join(missing) + " (make native-not-unix)")
     if control:

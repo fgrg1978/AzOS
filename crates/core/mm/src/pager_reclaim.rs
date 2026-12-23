@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 use super::*;
 
-/// Not COW, not a contiguous-run member, not executable. Module text would come back writable.
+/// Not COW, not a contiguous-run member (a run is split first, `unmap_anon`), not executable. Module text would come back writable.
 #[inline]
 fn victim_leaf(w: u64) -> bool {
     let p = ARCH.pte_perms(w);
@@ -22,22 +22,22 @@ pub enum Victim {
 }
 
 /// `age_slots` feeds it. [`AnonReclaim`] reads victim order from it.
-pub type Ages = aging::AgeTable<{ aging::CHUNKS }>;
+pub type Ages = aging::AgeTable;
 
 /// The page is out of the table. The slot holds the `InTransit` marker `ticket` names.
 #[derive(Clone, Copy)]
-struct Flight {
-    space: SpaceRef,
-    va: usize,
-    frame: PhysAddr,
+pub(super) struct Flight {
+    pub(super) space: SpaceRef,
+    pub(super) va: usize,
+    pub(super) frame: PhysAddr,
     /// The leaf word that mapped the page, for a store that does not happen.
-    original: u64,
-    ticket: u32,
-    state: FlightState,
+    pub(super) original: u64,
+    pub(super) ticket: u32,
+    pub(super) state: FlightState,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum FlightState {
+pub(super) enum FlightState {
     /// Not stored yet (or refused): the slot holds the marker.
     Out,
     /// The pool holds it and the slot says so.
@@ -95,7 +95,7 @@ impl<'a> DomainReclaim<'a> {
     }
 
     /// End the flight: the space counts one store fewer, the waiters are woken.
-    fn finish(f: Flight) {
+    pub(super) fn finish(f: Flight) {
         if let Some(mut sp) = f.space.lock().filter(|sp| sp.recorded) {
             sp.reclaiming = sp.reclaiming.saturating_sub(1);
         }
@@ -104,18 +104,17 @@ impl<'a> DomainReclaim<'a> {
     }
 
     /// Under the space's lock. `None` when no anonymous mapping holds the page any more.
-    fn slot_of<'t>(sp: &'t Space, f: &Flight) -> Option<&'t AtomicU64> {
+    pub(super) fn slot_of<'t>(sp: &'t Space, f: &Flight) -> Option<&'t AtomicU64> {
         anon_slot(sp, f.va)
     }
 
     /// Under the space's lock. `None` when the space has no records or no table there.
-    fn leaf_of<'t>(sp: &'t Space, f: &Flight) -> Option<&'t AtomicU64> {
+    pub(super) fn leaf_of<'t>(sp: &'t Space, f: &Flight) -> Option<&'t AtomicU64> {
         if !sp.recorded {
             return None;
         }
         let p = vmm::walk(f.space.root(), f.va, false).ok()?;
-        // SAFETY: an aligned entry of a live table page: the space has records, and `forget` (which precedes the teardown of its tables) takes the lock the caller holds.
-        Some(unsafe { &*(p as *const AtomicU64) })
+        Some(vmm::pt_slot(p))
     }
 }
 
@@ -251,15 +250,26 @@ impl DomainReclaim<'_> {
         let Some(space) = self.space_of(root) else { return false };
         // A page that leaves must not rejoin its reservation's run. Outside the space's lock: the reservations' lock is never taken under it.
         break_range(root, va, va + PAGE_SIZE);
+        // Canary `reclaim-split-early-canary`: the split comes before the lock, and so before the checks that refuse a dead or paused space.
+        if cfg!(feature = "reclaim-split-early-canary") {
+            if let Some((first, pages)) = vmm::split_contig_deferred(root, va) {
+                crate::vmm::user_shootdown(root, first, pages * PAGE_SIZE);
+            }
+        }
         let ticket = TICKET.fetch_add(1, Ordering::Relaxed);
         RECLAIMING.fetch_add(1, Ordering::AcqRel);
-        let taken = space.lock().and_then(|mut sp| Self::take_out_locked(&mut sp, root, va, ticket));
+        let mut split = None;
+        let taken = space.lock().and_then(|mut sp| Self::take_out_locked(&mut sp, root, va, ticket, &mut split));
+        // The run the take split is shot down whether the take went through or not; it covers the victim, so one shootdown serves both. Until it returns a hart can still write the frame through a cached translation.
+        let (from, len) = split.map_or((va, PAGE_SIZE), |(first, pages)| (first, pages * PAGE_SIZE));
         let Some((frame, original)) = taken else {
+            if split.is_some() && !cfg!(feature = "reclaim-refused-split-unshot-canary") {
+                crate::vmm::user_shootdown(root, from, len);
+            }
             RECLAIMING.fetch_sub(1, Ordering::AcqRel);
             return false;
         };
-        // Until this returns a hart can still write the frame through a cached translation.
-        crate::vmm::user_shootdown(root, va, PAGE_SIZE);
+        crate::vmm::user_shootdown(root, from, len);
         self.flight = Some(Flight { space, va, frame, original, ticket, state: FlightState::Out });
         true
     }
@@ -331,8 +341,8 @@ impl DomainReclaim<'_> {
         Self::finish(f);
     }
 
-    /// Under the space's lock: check the page again, turn its slot into the `InTransit` marker and clear its leaf. The frame and the leaf word it held.
-    fn take_out_locked(sp: &mut Space, root: usize, va: usize, ticket: u32) -> Option<(PhysAddr, u64)> {
+    /// Under the space's lock: check the page again, turn its slot into the `InTransit` marker and clear its leaf. The frame and the leaf word it held. A page of a run splits the run first, once the checks of the space have passed (the members of a run age together, so a cold page is a cold run); `split` is the range left to shoot down.
+    pub(super) fn take_out_locked(sp: &mut Space, root: usize, va: usize, ticket: u32, split: &mut Option<(usize, usize)>) -> Option<(PhysAddr, u64)> {
         if !sp.recorded {
             return None;
         }
@@ -345,9 +355,13 @@ impl DomainReclaim<'_> {
             return None;
         }
         let slot = anon_slot(sp, va)?;
+        if !cfg!(any(feature = "reclaim-run-kept-canary", feature = "reclaim-split-early-canary")) {
+            if let Some(range) = vmm::split_contig_deferred(root, va) {
+                let _ = split.replace(range);
+            }
+        }
         let p = vmm::walk(root, va, false).ok()?;
-        // SAFETY: an aligned entry of a live table page (the space has a slot).
-        let leaf = unsafe { &*(p as *const AtomicU64) };
+        let leaf = vmm::pt_slot(p);
         let w = leaf.load(Ordering::Acquire);
         let frame = ARCH.pte_phys(w);
         // Shared, untracked, or not the frame the slot names: not ours to free.
@@ -371,7 +385,7 @@ impl DomainReclaim<'_> {
 
 /// Residency comes from the slot, not the leaf. The Accessed bit is cleared under the space lock, so a freed table is not written after reissue. `false`: a chunk did not fit.
 pub fn age_slots(r: SpaceRef, owner: usize, ages: &mut Ages) -> bool {
-    if aging::CHUNKS == 0 {
+    if aging::CEILING == 0 {
         return true;
     }
     let mut maps = [Mapping::anon(0, 0, false, 0, 0); FORK_BATCH];
@@ -390,7 +404,7 @@ pub fn age_slots(r: SpaceRef, owner: usize, ages: &mut Ages) -> bool {
 
 /// The object's holders are its reverse map. `false`: a chunk did not fit.
 pub fn age_objects(key: u32, owner: usize, ages: &mut Ages) -> bool {
-    if aging::CHUNKS == 0 {
+    if aging::CEILING == 0 {
         return true;
     }
     let harvest = |root: usize, va: usize, pages: usize| ARCH.harvest_accessed(root, va, pages);
@@ -398,7 +412,7 @@ pub fn age_objects(key: u32, owner: usize, ages: &mut Ages) -> bool {
     let mut from = 0;
     while let Some(o) = memobj::memobj_age_next(key, from, &harvest) {
         from = o.next;
-        fit &= ages.observe(owner, memobj::pool_container(o.ident) as usize, 0, bits(0, o.pages), o.resident, o.accessed);
+        fit &= ages.observe(owner, memobj::pool_container(o.ident) as usize, o.run as u32, bits(0, o.pages), o.resident, o.accessed);
     }
     fit
 }
@@ -476,6 +490,11 @@ static RESVS: SpinLock<ResvTable<RESV_SLOTS>> = SpinLock::new(ResvTable::new());
 /// A reservation bets its whole block gets used, so it is not placed while memory is tight.
 const RESV_MIN_FREE_BLOCKS: usize = 4;
 
+/// A reservation of `root`'s holds the 2 MiB block at `block`.
+pub(super) fn block_reserved(root: usize, block: usize) -> bool {
+    resv::ENABLED && RESVS.lock_irqsave().find(root, block).is_some()
+}
+
 /// Give the frames of a broken reservation that no thread holds back to the allocator.
 fn release_unused(r: resv::Resv) {
     for pa in r.unused() {
@@ -497,7 +516,8 @@ pub(super) fn break_range(root: usize, s: usize, e: usize) {
     }
 }
 
-/// `false`: a block could not be split. Call [`fork_end`] either way. The wait sleeps outside this module's locks.
+/// Promoted blocks stay whole: the clone shares them (`pager_ops::clone_block`). `false`: a block could not be split. Call [`fork_end`] either way.
+/// Canary `fork-demotes-canary`: every block of the parent is split first. The wait sleeps outside this module's locks.
 pub fn fork_begin(r: SpaceRef) -> bool {
     if !reclaim_hold(r) {
         return true;
@@ -507,10 +527,10 @@ pub fn fork_begin(r: SpaceRef) -> bool {
     }
     // A promotion that passed its checks before the flag went up finished under the space's lock, which the block above took after it.
     break_root(r.root());
-    vmm::demote_all_user_megas(r.root())
+    !cfg!(feature = "fork-demotes-canary") || vmm::demote_all_user_megas(r.root())
 }
 
-/// The child's pages are copy-on-write, so nothing is promoted until they are filled again.
+/// The child's pages are copy-on-write, so no table of them is promoted until they are filled again.
 pub fn fork_end(r: SpaceRef) {
     reclaim_release(r);
 }
@@ -518,6 +538,7 @@ pub fn fork_end(r: SpaceRef) {
 /// A page taken out stays out until the child's mappings are cloned.
 pub struct ForkHold(Option<SpaceRef>);
 
+#[cfg(any(test, feature = "ktest", feature = "personality-linux", feature = "personality-foreign"))]
 impl ForkHold {
     /// A hold on `r`, whose [`fork_begin`] succeeded (none: a root without records).
     pub(crate) fn new(r: Option<SpaceRef>) -> Self {
@@ -634,19 +655,19 @@ impl Source {
 
 /// Make a reservation for the block at `block` of `root`, if the block is untouched and memory allows. `true` when the table holds one afterwards (also when another thread made it first).
 fn make_reservation(root: usize, block: usize) -> bool {
-    if pmm::free_pages() < RESV_MIN_FREE_BLOCKS * resv::BLOCK_PAGES || !vmm::user_block_untouched(root, block) {
+    if pmm::free_pages_hint() < RESV_MIN_FREE_BLOCKS * resv::BLOCK_PAGES || !vmm::user_block_untouched(root, block) {
         return false;
     }
-    // SAFETY: no frame of the run reaches a reader before `claim` hands it out and the fault path zeroes it (`resolve_fault`).
-    let Ok(run) = (unsafe { pmm::alloc_contiguous_aligned_uninit(resv::BLOCK_PAGES, resv::BLOCK_SIZE) }) else {
+    // No frame of the run reaches a reader before `claim` hands it out and the fault path zeroes it (`resolve_fault`).
+    let Ok(run) = NewFrames::run(resv::BLOCK_PAGES, resv::BLOCK_SIZE) else {
         return false;
     };
-    let kept = RESVS.lock_irqsave().insert(root, block, run.as_usize()).is_ok();
-    if !kept {
+    let kept = RESVS.lock_irqsave().insert(root, block, run.phys()).is_ok();
+    if kept {
+        let _ = run.hand_over();
+    } else {
         // Full, or another thread's was in first: ours goes back whole.
-        for i in 0..resv::BLOCK_PAGES {
-            pmm::free_page(PhysAddr::new(run.as_usize() + i * PAGE_SIZE));
-        }
+        drop(run);
         return RESVS.lock_irqsave().find(root, block).is_some();
     }
     true
@@ -707,6 +728,7 @@ pub fn reserve(r: SpaceRef, start: usize, end: usize, write: bool) -> Result<(),
     if start >= end {
         return Err(MapError::Invalid);
     }
+    unsealed(r, start, end)?;
     if !vmm::user_range_vacant(r.root(), start, end) {
         return Err(MapError::Overlap);
     }
@@ -729,21 +751,21 @@ pub fn reserve(r: SpaceRef, start: usize, end: usize, write: bool) -> Result<(),
             }
         }
     }
-    let h = anon_obj::create(lo, hi - lo).ok_or(MapError::Full)?;
+    let fresh = anon_obj::create(lo, hi - lo).ok_or(MapError::Full)?;
     let res = match r.lock() {
         Some(mut sp) => {
             sp.open();
-            let res = sp.set.insert(Mapping::anon(start, end, write, h, lo));
+            let res = sp.set.insert(Mapping::anon(start, end, write, fresh.id(), lo));
             if res.is_err() && sp.set.is_empty() {
-                sp.close();
+                sp.close_unused();
             }
             res
         }
         None => Err(MapError::Full),
     };
-    if res.is_err() {
-        // SAFETY: never mapped.
-        unsafe { anon_obj::destroy(h, r.root()) };
+    match res {
+        Ok(()) => _ = fresh.hand_over(),
+        Err(_) => fresh.destroy(r.root()),
     }
     res
 }
@@ -759,6 +781,7 @@ pub fn reserve_file(
     off: usize,
     lease: u32,
 ) -> Result<(), MapError> {
+    unsealed(r, start, end)?;
     if !vmm::user_range_vacant(r.root(), start, end) {
         return Err(MapError::Overlap);
     }
@@ -768,7 +791,7 @@ pub fn reserve_file(
         let res = sp.set.insert(Mapping::file(start, end, write, shared, obj, off).leased(lease));
         if res.is_err() {
             if sp.set.is_empty() {
-                sp.close();
+                sp.close_unused();
             }
             return res;
         }
@@ -779,13 +802,44 @@ pub fn reserve_file(
 
 /// The caller placed the range and maps its frames. Charges nothing.
 pub fn reserve_obj(r: SpaceRef, start: usize, end: usize, obj: u32) -> Result<(), MapError> {
+    unsealed(r, start, end)?;
     let mut sp = r.lock().ok_or(MapError::Full)?;
     sp.open();
     let res = sp.set.insert(Mapping::obj(start, end, obj, 0));
     if res.is_err() && sp.set.is_empty() {
-        sp.close();
+        sp.close_unused();
     }
     res
+}
+
+/// [`reserve_obj`] of a loan. Its page is taken now, so losing the object later cannot fail for want of one.
+pub fn reserve_loan(r: SpaceRef, start: usize, end: usize, obj: u32) -> Result<(), MapError> {
+    let scratch = Spare::page(r.root()).map_err(|_| MapError::Full)?;
+    let res = match r.lock() {
+        Some(mut sp) => {
+            sp.open();
+            let res = sp.set.insert(Mapping::loan(start, end, obj, scratch));
+            if res.is_err() && sp.set.is_empty() {
+                sp.close();
+            }
+            res
+        }
+        None => Err(MapError::Full),
+    };
+    if res.is_err() {
+        anon_obj::free_chunk(r.root(), scratch);
+    }
+    res
+}
+
+/// The loan recorded at `s`, still held or not: its object and its end.
+pub fn loan_at(r: SpaceRef, s: usize) -> Option<(u32, usize)> {
+    let sp = r.lock().filter(|sp| sp.recorded)?;
+    let m = *sp.set.find(s)?;
+    match m.backing {
+        Backing::Obj { obj, scratch: 1.. } if m.start == s => Some((obj, m.end)),
+        _ => None,
+    }
 }
 
 /// `inherit`: a fork gives the child the same range. A failed map releases the record. Never executable.
@@ -798,11 +852,12 @@ pub fn reserve_phys(
     mem: MemType,
     inherit: bool,
 ) -> Result<(), MapError> {
+    unsealed(r, start, end)?;
     let mut sp = r.lock().ok_or(MapError::Full)?;
     sp.open();
     let res = sp.set.insert(Mapping::phys(start, end, write, pa, mem, inherit));
     if res.is_err() && sp.set.is_empty() {
-        sp.close();
+        sp.close_unused();
     }
     res
 }
@@ -814,6 +869,8 @@ pub fn stale_pending(r: SpaceRef) -> bool {
 }
 
 /// A MOVE, a revoke, or a purge took the leaves and left the record. `dropped` is told each range. Under the group's layout lock.
+/// A loan's record stays: its holder still uses the address, and ends it itself.
+/// Canary `loan-record-reaped-canary`: it goes like the others.
 pub fn reap_stale(r: SpaceRef, mut dropped: impl FnMut(usize, usize)) {
     let epoch = memobj::memobj_stale_epoch();
     r.stale_seen().store(epoch, Ordering::Relaxed);
@@ -827,7 +884,10 @@ pub fn reap_stale(r: SpaceRef, mut dropped: impl FnMut(usize, usize)) {
         }
         let mut gone = 0;
         for m in &buf[..n] {
-            if let Backing::Obj { obj } = m.backing {
+            if let Backing::Obj { obj, scratch } = m.backing {
+                if scratch != 0 && !cfg!(feature = "loan-record-reaped-canary") {
+                    continue;
+                }
                 if !memobj::memobj_books_ref(obj, root, m.start) && release_range(r, m.start, m.end).is_ok() {
                     dropped(m.start, m.end);
                     gone += 1;

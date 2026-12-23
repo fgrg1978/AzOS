@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! A sensor is channels plus a stream, an on-demand read, or a record that is not a sample.
-//! [`Sensor::producer`] returns the one writer once. Publish masks preemption, so a same-hart reader never spins on a store the writer cannot finish.
+//! [`Sensor::producer`] returns the one writer once. Publish leaves preemption on: with two slots or more no reader waits for a store in progress.
 
 use crate::instances::{Instances, Lease, RegisterError};
 use azos_abi::sensor_sample::instance;
 pub use azos_devif::sensor::Sample;
 use azos_rings::{Log, Next, Reader, Writer};
-use azos_sync::critical_section;
 
 pub const STREAM_DEPTH: usize = azos_limits::SENSOR_STREAM_DEPTH as usize;
 
@@ -186,7 +185,6 @@ impl Sensor {
     }
 
     /// The newest sample, or `None` before the first and for a sensor with no stream.
-    /// Retries only while the producer is inside a store of a few words.
     pub fn latest(&self) -> Option<Sample> {
         let (seq, s) = self.stream()?.latest();
         (seq != 0).then_some(s)
@@ -217,7 +215,6 @@ impl Producer<'_> {
     #[cfg(not(feature = "sensor-drop-canary"))]
     pub fn publish(&mut self, s: Sample) -> u64 {
         self.published += 1;
-        let _preempt = critical_section();
         self.w.publish(s)
     }
 
@@ -228,7 +225,6 @@ impl Producer<'_> {
         if self.published % 10 == 0 {
             return self.w.head();
         }
-        let _preempt = critical_section();
         self.w.publish(s)
     }
 

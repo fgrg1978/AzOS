@@ -14,6 +14,8 @@ azos_rings = { path = "../../../crates/core/rings" }
 azos_virtio_proto = { path = "../../../crates/drivers/virtio-proto" }
 
 [features]
+# Host canary only: a guest whose arguments cannot be read starts without them.
+canary-args-unread = []
 # Host canaries (tests/host/vmmd-tests), never in a real build: each removes
 # one check and exactly its tests must fail. vq-no-bounds: a descriptor is not
 # checked against guest RAM. blk-no-capacity-check: a request past the end of
@@ -41,6 +43,8 @@ canary-flush-unmetered = []
 canary-blk-len-truncates = []
 canary-vmmd-window-without-model = []
 canary-vmmd-limited-unbounded = []
+# The aarch64 device line is a GIC interrupt id instead of an SPI number.
+canary-line-is-intid = []
 
 [profile.release]
 opt-level = "s"

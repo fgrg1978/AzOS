@@ -956,21 +956,28 @@ fn report(r: &azos_energy::thermal::Record, level_rose: bool) {
     azos_decision::record(Rule::Thermal, verdict, r.zone as u32, [r.event as u64, r.arg as u64, r.temp_mdeg as u32 as u64]);
 }
 
+/// Between two asks for the power-off of a critical trip.
+const CRITICAL_RETRY_MS: u32 = 1_000;
+
 fn thermal_task(_: usize) {
     let per_ms = (azos_time::TIMER_FREQ / 1000).max(1);
     // The governor wakes this task when a choice changes and asserts an answer, for every domain. A domain the board cannot move still answers.
     let domains = azos_sched::energy::model().domains().len().min(MAX_DOMAINS);
     azos_sched::energy::apply_install(azos_sched::current_task_tid(), (1u32 << domains) - 1);
+    let mut critical = false;
     loop {
-        let wait = match tick_once() {
-            Some((wait, false)) => wait,
-            Some((_, true)) => {
-                kprintln!("[THERMAL] critical trip: orderly shutdown");
-                crate::boot::seclog::critical();
-                azos_syscall::handlers::power_off_orderly()
-            }
-            None => return,
-        };
+        let Some((mut wait, trip)) = tick_once() else { return };
+        if trip && !critical {
+            critical = true;
+            kprintln!("[THERMAL] critical trip: orderly shutdown");
+            crate::boot::seclog::critical();
+        }
+        // Refused while a vehicle is armed for flight: it is asked to land, the zones stay governed, and the power-off is asked again until it is down.
+        if critical {
+            let azos_syscall::handlers::ArmedForFlight = azos_syscall::handlers::power_off_orderly();
+            azos_actuation::power_down::bring_down();
+            wait = Some(wait.map_or(CRITICAL_RETRY_MS, |ms| ms.min(CRITICAL_RETRY_MS)));
+        }
         // With no zone the only reason to tick is a changed choice.
         let end = wait.map_or(u64::MAX, |ms| azos_time::now() + ms as u64 * per_ms);
         while azos_time::now() < end && !azos_sched::energy::apply_take() {

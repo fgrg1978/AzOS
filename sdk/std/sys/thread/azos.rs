@@ -6,7 +6,7 @@
 use crate::ffi::CStr;
 use crate::io;
 use crate::num::NonZero;
-use crate::sys::map_native_error;
+use crate::sys::map_status;
 use crate::thread::ThreadInit;
 use crate::time::Duration;
 
@@ -27,10 +27,10 @@ impl Thread {
         let arg = Box::into_raw(init).expose_provenance();
         match azos_stdrt::thread::spawn(stack, run, arg) {
             Ok(t) => Ok(Thread(t)),
-            Err(code) => {
+            Err(status) => {
                 // SAFETY: the thread did not start; the box is still ours.
                 drop(unsafe { Box::from_raw(core::ptr::with_exposed_provenance_mut::<ThreadInit>(arg)) });
-                Err(map_native_error(code))
+                Err(map_status(status))
             }
         }
     }
@@ -41,7 +41,7 @@ impl Thread {
 }
 
 pub fn available_parallelism() -> io::Result<NonZero<usize>> {
-    Err(io::Error::UNKNOWN_THREAD_COUNT)
+    NonZero::new(azos_stdrt::thread::available_parallelism()).ok_or(io::Error::UNKNOWN_THREAD_COUNT)
 }
 
 pub fn current_os_id() -> Option<u64> {

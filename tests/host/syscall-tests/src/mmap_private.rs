@@ -78,7 +78,7 @@ fn private_map_loop_returns_leases() {
     static CAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     fn revoke_now() {
         let (who, cap) = (WHO.load(std::sync::atomic::Ordering::SeqCst), CAP.load(std::sync::atomic::Ordering::SeqCst));
-        cap_store::revoke_confirmed(who as u32, CapHandle::from_raw(cap as u32)).expect("revoke");
+        cap_store::revoke_confirmed(who as u32, table_handle(who as u32, cap as u64)).expect("revoke");
     }
     let _g = serial();
     clean();
@@ -117,7 +117,7 @@ fn revoke_mid_copy_no_leaf() {
     static CAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     fn revoke_now() {
         let (who, cap) = (WHO.load(std::sync::atomic::Ordering::SeqCst), CAP.load(std::sync::atomic::Ordering::SeqCst));
-        cap_store::revoke_confirmed(who as u32, CapHandle::from_raw(cap as u32)).expect("revoke");
+        cap_store::revoke_confirmed(who as u32, table_handle(who as u32, cap as u64)).expect("revoke");
     }
     let _g = serial();
     clean();
@@ -137,6 +137,42 @@ fn revoke_mid_copy_no_leaf() {
     clean();
 }
 
+/// **An install finds its entry again under the space's lock.** The leaf table goes between the fault's walk and the lock: the old one
+/// gets no leaf, and the next fault puts it in the table the root has.
+/// Mutant `install-trusts-first-walk`: the leaf is written into the table taken away.
+#[test]
+fn install_finds_entry_again() {
+    static AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static OLD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    fn move_now() {
+        let va = AT.load(std::sync::atomic::Ordering::SeqCst);
+        OLD.store(super::harness::move_leaf_table(azos_sched::current_user_pt(), va) as usize, std::sync::atomic::Ordering::SeqCst);
+    }
+    let _g = serial();
+    clean();
+    fill_file(0, 2 * PAGE_SIZE);
+    let a = task(7219, 51);
+    let _h = hooked(&a);
+    let fa = open_as(&a, b'A', READ_WRITE);
+    let va = mmap_ok(&a, fa, 2 * PAGE_SIZE, 0, RW, PRIVATE);
+    AT.store(va, std::sync::atomic::Ordering::SeqCst);
+    azos_mm::pager::shim_set_install_hook(Some(move_now));
+    let r = demand_page(&a, va);
+    azos_mm::pager::shim_set_install_hook(None);
+    assert_eq!(r, Ok(()), "the access retries");
+    // SAFETY: the old table stays allocated (`move_leaf_table`).
+    assert_eq!(unsafe { *(OLD.load(std::sync::atomic::Ordering::SeqCst) as *const u64) }, 0, "a leaf went into a table the root no longer has");
+    assert_eq!(demand_page(&a, va), Ok(()));
+    assert!(mapped(&a, va));
+    drop(a);
+    clean();
+}
+
+fn enter_private(task: &Task, domain: u32, file: u64) -> Result<u32, i64> {
+    let handle = table_handle(task.tid, file);
+    crate::file_lease::enter(task.tid, domain, handle.to_word(), &[], 1)
+}
+
 /// **A Domain cannot use the lease table up, however many processes it runs: past its share a group is refused `NoMemory` with nothing left behind, another Domain still gets one, and a group freed gives its place back.**
 /// By hand: counting groups per process instead of per Domain lets the second process of the Domain take a share of its own.
 #[test]
@@ -150,18 +186,18 @@ fn domain_cannot_take_every_group() {
     let (half, other) = (share / 2, share - share / 2);
     let caps: Vec<u64> = (0..half).map(|_| open_as(&a, b'A', READ_WRITE)).collect();
     let caps2: Vec<u64> = (0..=other).map(|_| open_as(&a2, b'A', READ_WRITE)).collect();
-    let ids: Vec<u32> = caps.iter().map(|&c| crate::file_lease::enter(a.tid, 1, c as u32, &[], 1).expect("within the share").0).collect();
+    let ids: Vec<u32> = caps.iter().map(|&c| enter_private(&a, 1, c).expect("within the share")).collect();
     for &c in &caps2[..other] {
-        crate::file_lease::enter(a2.tid, 1, c as u32, &[], 1).expect("the Domain's other process, within the share");
+        enter_private(&a2, 1, c).expect("the Domain's other process, within the share");
     }
     assert_eq!(crate::file_lease::__live_for_tests(), share);
-    let refused = crate::file_lease::enter(a2.tid, 1, caps2[other] as u32, &[], 1);
+    let refused = enter_private(&a2, 1, caps2[other]);
     assert_eq!(refused.err(), Some(Status::NoMemory.to_syscall_ret()), "past the Domain's share, whichever process asks");
     assert_eq!(crate::file_lease::__live_for_tests(), share, "the refused enter left no group");
     let fb = open_as(&b, b'A', READ_WRITE);
-    assert!(crate::file_lease::enter(b.tid, 2, fb as u32, &[], 1).is_ok(), "another Domain still gets one");
+    assert!(enter_private(&b, 2, fb).is_ok(), "another Domain still gets one");
     crate::file_lease::forget_private(ids[0]);
-    assert!(crate::file_lease::enter(a2.tid, 1, caps2[other] as u32, &[], 1).is_ok(), "a group came back with the last mapping");
+    assert!(enter_private(&a2, 1, caps2[other]).is_ok(), "a group came back with the last mapping");
     for t in [&a, &a2, &b] {
         crate::file_lease::release_owner(t.tid);
     }
@@ -179,15 +215,15 @@ fn dead_private_group_survives_enter() {
     let a = task(7241, 51);
     let _h = hooked(&a);
     let (f1, f2, f3) = (open_as(&a, b'A', READ_WRITE), open_as(&a, b'A', READ_WRITE), open_as(&a, b'A', READ_WRITE));
-    let (old, _) = crate::file_lease::enter(a.tid, 1, f1 as u32, &[], 1).expect("private group");
-    cap_store::revoke_confirmed(a.tid as u32, CapHandle::from_raw(f1 as u32)).expect("revoke");
+    let old = enter_private(&a, 1, f1).expect("private group");
+    cap_store::revoke_confirmed(a.tid as u32, table_handle(a.tid, f1 as u64)).expect("revoke");
     assert!(!crate::file_lease::alive(old), "the revoked group refuses");
-    let (second, _) = crate::file_lease::enter(a.tid, 1, f2 as u32, &[], 1).expect("another file");
+    let second = enter_private(&a, 1, f2).expect("another file");
     assert_eq!(crate::file_lease::__live_for_tests(), 2, "the dead group is still counted beside the new one");
     assert!(!crate::file_lease::alive(old) && crate::file_lease::alive(second));
     crate::file_lease::forget_private(old);
     assert_eq!(crate::file_lease::__live_for_tests(), 1, "its last mapping ends it");
-    let (third, _) = crate::file_lease::enter(a.tid, 1, f3 as u32, &[], 1).expect("third file");
+    let third = enter_private(&a, 1, f3).expect("third file");
     crate::file_lease::forget_private(old);
     assert_eq!(crate::file_lease::__live_for_tests(), 2, "a stale id left the groups alone");
     assert!(crate::file_lease::alive(second) && crate::file_lease::alive(third));
@@ -273,12 +309,12 @@ fn greedy_domains_leave_reserve() {
     assert_eq!(crate::file_lease::__live_for_tests(), full * share);
     let caps: Vec<u64> = (0..=small).map(|_| open_as(&a, b'A', READ_WRITE)).collect();
     for &c in &caps[..small] {
-        crate::file_lease::enter(a.tid, 1, c as u32, &[], 1).expect("a Domain gets its first groups from the reserve");
+        enter_private(&a, 1, c).expect("a Domain gets its first groups from the reserve");
     }
-    let refused = crate::file_lease::enter(a.tid, 1, caps[small] as u32, &[], 1);
+    let refused = enter_private(&a, 1, caps[small]);
     assert_eq!(refused.err(), Some(Status::NoMemory.to_syscall_ret()), "past that share the reserve is not for it");
     let fb = open_as(&b, b'A', READ_WRITE);
-    assert!(crate::file_lease::enter(b.tid, 2, fb as u32, &[], 1).is_ok(), "a Domain with no group still gets one");
+    assert!(enter_private(&b, 2, fb).is_ok(), "a Domain with no group still gets one");
     crate::file_lease::release_owner(a.tid);
     crate::file_lease::release_owner(b.tid);
     drop((a, b));
@@ -307,8 +343,8 @@ fn past_share_stops_at_reserve() {
     crate::file_lease::__fill_for_tests(1, own);
     assert_eq!(crate::file_lease::__live_for_tests(), all - reserve - 1);
     let caps: Vec<u64> = (0..2).map(|_| open_as(&a, b'A', READ_WRITE)).collect();
-    assert!(crate::file_lease::enter(a.tid, 1, caps[0] as u32, &[], 1).is_ok(), "one group more than the reserve is free: one is taken");
-    let refused = crate::file_lease::enter(a.tid, 1, caps[1] as u32, &[], 1);
+    assert!(enter_private(&a, 1, caps[0]).is_ok(), "one group more than the reserve is free: one is taken");
+    let refused = enter_private(&a, 1, caps[1]);
     assert_eq!(refused.err(), Some(Status::NoMemory.to_syscall_ret()), "the reserve itself is not for a Domain past its small share");
     crate::file_lease::release_owner(a.tid);
     drop(a);
@@ -340,8 +376,7 @@ fn reused_tid_skips_orphan_group() {
     clean();
 }
 
-/// **A map of an object a revoked mapping still lists scrubs the dead group.**
-/// By hand: no scrub at `enter` leaves the dead group in the table (two groups).
+/// A new address for the same object has its own lease. Unmapping the stale region frees only its group.
 #[test]
 fn map_after_revoke_frees_group() {
     let _g = serial();
@@ -357,7 +392,12 @@ fn map_after_revoke_frees_group() {
     assert!(!booked(&a, obj));
     assert_eq!(crate::file_lease::__live_for_tests(), 1, "the dead group stays until the stale region goes");
     let vb = mmap_ok(&a, fa2, PAGE_SIZE, 0, RW, SHARED);
-    assert_eq!(crate::file_lease::__live_for_tests(), 1, "the object left the dead group, which was freed");
+    assert_ne!(va, vb);
+    assert_eq!(touch(&a, vb), obj);
+    assert_eq!(crate::file_lease::__live_for_tests(), 2, "each address still has a region");
+    assert_eq!(munmap_as(&a, va, PAGE_SIZE), 0);
+    assert_eq!(crate::file_lease::__live_for_tests(), 1, "the stale address released its group");
+    assert!(mapped(&a, vb));
     assert!(booked(&a, obj));
     assert_eq!(munmap_as(&a, vb, PAGE_SIZE), 0);
     assert_eq!(crate::file_lease::__live_for_tests(), 0);
@@ -519,6 +559,9 @@ fn scrub_keeps_private_group() {
     assert!(!booked(&a, obj));
     let vb = mmap_ok(&a, fa2, PAGE_SIZE, 0, RW, SHARED);
     assert_eq!(crate::file_lease::__live_for_tests(), 2, "the dead group stays for its private mapping beside the new one");
+    assert_ne!(vs, vb);
+    assert_eq!(munmap_as(&a, vs, PAGE_SIZE), 0);
+    assert_eq!(crate::file_lease::__live_for_tests(), 2, "the private mapping still holds the old group");
     assert_eq!(munmap_as(&a, vp, 2 * PAGE_SIZE), 0);
     assert_eq!(crate::file_lease::__live_for_tests(), 1, "the private mapping's unmap freed the dead group");
     assert_eq!(munmap_as(&a, vb, PAGE_SIZE), 0);
@@ -574,19 +617,23 @@ fn unconfirmed_revoke_answers_pending() {
     RELEASE.store(false, SeqCst);
     azos_sched::set_current_user_pt(0);
     let (tid, pt) = (a.tid, a.pt);
-    let first = std::thread::spawn(move || cap_store::revoke_confirmed(tid, CapHandle::from_raw(fa as u32)).map(|h| h.as_raw()));
+    let first = std::thread::spawn(move || cap_store::revoke_confirmed(tid, table_handle(tid, fa as u64)).map(|h| h.user_word(tid) as usize));
     while !IN_HOOK.load(SeqCst) {
         std::thread::yield_now();
     }
     enter(&b);
-    let pending = crate::caps::sys_cap_revoke(fb);
-    assert!(pending > 0 && pending as u64 & azos_abi::syscall_nr::CAP_REVOKE_PENDING != 0, "the sweep of the other revoker is still in its hook: {pending:#x}");
+    let revoke = |h: u64| {
+        let mut out = crate::dispatch::SyscallOut::new();
+        (crate::caps::sys_cap_revoke(h, &mut out), out.regs[0])
+    };
+    let (new, owed) = revoke(fb);
+    assert!(new > 0 && owed == azos_abi::syscall_nr::CAP_REVOKE_PENDING, "the sweep of the other revoker is still in its hook: {new:#x}");
     RELEASE.store(true, SeqCst);
     assert!(first.join().unwrap().is_ok());
     assert!(azos_mm::vmm::translate_user(pt, va, false).is_none() && !booked(&a, oa));
-    assert!(crate::caps::sys_cap_revoke(fb) < 0, "the old handle is stale: the first revoke replaced it");
-    let settled = crate::caps::sys_cap_revoke(pending as u32 as u64);
-    assert!(settled > 0 && settled as u64 & azos_abi::syscall_nr::CAP_REVOKE_PENDING == 0, "the replacement revokes again and confirms: {settled:#x}");
+    assert!(revoke(fb).0 < 0, "the old handle is stale: the first revoke replaced it");
+    let (settled, owed) = revoke(new as u64);
+    assert!(settled > 0 && owed == 0, "the replacement revokes again and confirms: {settled:#x}");
     azos_ipc::memobj::set_unmap_hook(unmap);
     drop((a, b));
     clean();
@@ -611,7 +658,7 @@ fn revoke_after_exit_ends_child() {
     let (g, b, c, fg, fb, va) = delegated(7240);
     let _h = hooked(&g);
     fork_to(&b, &c);
-    let under_file = cap_store::with_table(b.tid, |t| t.warrant_of(CapHandle::from_raw(fb as u32)).map(|w| w.parent)).flatten();
+    let under_file = cap_store::with_table(b.tid, |t| t.warrant_of(table_handle(b.tid, fb as u64)).map(|w| w.parent)).flatten();
     let group = region_at(&c, va).lease;
     let under_lease = cap_store::with_table(c.tid, |t| t.lease_for(group).map(|(_, w)| w.parent)).flatten();
     assert!(under_file.is_some_and(|p| p != 0) && under_lease == under_file, "the child's lease hangs where the file capability does, not under the owner's slot");
@@ -729,4 +776,37 @@ fn child_sweep_ends_owner_mapping() {
     let _g = serial();
     owner_shared_mapping_ends_with_the_revoke(7260, [51, 52, 53]);
     owner_shared_mapping_ends_with_the_revoke(7264, [51, 53, 52]);
+}
+
+/// **A file mapping says which limit refused it.** A private one past the page budget is `Quota` and charges nothing, a
+/// shared one is not charged; with no memory object left for the window either is `TableFull`, and maps once one is free.
+/// **Canary** `map-over-budget-unnamed-canary`: the budget answers `-1`. By hand: `object_for` answers `NoMemory` for every
+/// error of the object.
+#[test]
+fn refused_file_mapping_names_limit() {
+    use azos_ipc::memobj::{memobj_create_ref, memobj_release_ref, MemPerms, MEMOBJ_KERNEL_OWNER};
+    let _g = serial();
+    clean();
+    fill_file(0, 2 * PAGE_SIZE);
+    let a = task(7245, 51);
+    let _h = hooked(&a);
+    let fa = open_as(&a, b'A', READ_WRITE);
+
+    let objects: Vec<u32> = std::iter::from_fn(|| memobj_create_ref(MEMOBJ_KERNEL_OWNER, 1, MemPerms::ReadWrite)).collect();
+    for flags in [SHARED, PRIVATE] {
+        assert_eq!(mmap_as(&a, fa, PAGE_SIZE, 0, RW, flags), Status::TableFull.to_syscall_ret(), "flags {flags:#x}: no object left");
+    }
+    for r in objects {
+        assert_eq!(memobj_release_ref(MEMOBJ_KERNEL_OWNER, r), Ok(()));
+    }
+
+    azos_sched::shim_set_page_limit(1);
+    assert_eq!(mmap_as(&a, fa, 2 * PAGE_SIZE, 0, RW, PRIVATE), Status::Quota.to_syscall_ret(), "past the page budget");
+    assert_eq!(azos_sched::shim_user_pages(), 0, "a refusal charges nothing");
+    assert_eq!(crate::file_lease::__live_for_tests(), 0, "and leaves no group");
+    let va = mmap_ok(&a, fa, 2 * PAGE_SIZE, 0, RW, SHARED);
+    assert_eq!(munmap_as(&a, va, 2 * PAGE_SIZE), 0);
+    azos_sched::shim_set_page_limit(0);
+    drop(a);
+    clean();
 }

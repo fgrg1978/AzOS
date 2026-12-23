@@ -28,6 +28,9 @@ TARGET=aarch64-unknown-none-softfloat
 TGTDIR="${HYP_MON_TARGET_DIR:-${AZOS_OUT:?AZOS_OUT}/hyp-mon}"
 GIBS=""
 if [ -n "${KCONFIG_CONFIG:-}" ] && [ -f "$KCONFIG_CONFIG" ]; then
+    if grep -Eq '^CONFIG_KHEAP_MTE_(ASYNC|SYNC)=y$' "$KCONFIG_CONFIG"; then
+        FEATS="${FEATS:+$FEATS,}host-heap-mte"
+    fi
     GIBS="$(sed -n 's/^CONFIG_HYP_MON_DEVICE_GIBS=//p' "$KCONFIG_CONFIG")"
 fi
 # A config without the symbol has no monitor selected (a compile-only build): the symbol's own default.

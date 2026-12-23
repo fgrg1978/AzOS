@@ -23,6 +23,18 @@ azos_rings = { workspace = true }
 # test` directly targets, which such a pulled-in copy never is. See
 # `tests/host/behavior-tests/shims/robot` and `tests/host/syscall-tests/shims/robot`.
 [features]
+# motor.rs: a wheel a stop holds refuses Brake.
+held-brake-refused-canary = []
+# motor.rs: a hold re-taken after the signed release lifted them stays.
+held-reheld-canary = []
+# Host-suite canaries (behavior-tests): a wheel with refused pins or channel is wired; a refused pin write is recorded as driven.
+motor-init-ignores-setup-canary = []
+motor-write-failure-ignored-canary = []
 test-util = []
 # Host-suite canary (behavior-tests): the e-stop's release is not a stop request.
 cleared-at-canary = []
+# motor_cmd.rs: a command granted at an earlier arming still reads as the command.
+stale-arming-canary = []
+
+[lints]
+workspace = true

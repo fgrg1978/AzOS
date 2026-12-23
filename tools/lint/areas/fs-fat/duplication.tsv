@@ -6,4 +6,4 @@
 # appear; when one shrinks or goes, lower it in the same commit with
 # `python3 tools/lint/duplication_lint.py --update`.
 # tokens	file	file
-1215	crates/fs/src/fat32.rs	crates/fs/src/fat32.rs
+868	crates/fs/src/fat32.rs	crates/fs/src/fat32.rs

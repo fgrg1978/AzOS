@@ -42,3 +42,45 @@ fn revoked_share_gets_no_leaf() {
     assert!(translate(p.pt_b, p.va_b).is_none(), "the revoked space holds a leaf");
     assert!(!azos_mm::vmm::user_write_would_be_permitted(p.pt_b, p.va_b), "and a store could go through it");
 }
+
+/// A server's loan of a swappable object whose stored page is lost: the page reads zeros, the rest of the object
+/// stays shared, and a plain mapping of the same page still fails.
+/// **Canary** `loan-restore-kills-canary`: the fault is the server's death.
+#[test]
+fn unrestorable_loan_reads_zeros() {
+    use azos_mm::vmm::{handle_user_fault, Access, UserFault};
+    if !azos_mm::zpool::ENABLED {
+        return;
+    }
+    let _g = serial();
+    let (a, b) = (fresh_tid(), fresh_tid());
+    let _s = Scene::new(&[a, b]);
+    let _h = hooks();
+    let (pt_a, pt_b) = (ring3(a, SLOT_A), ring3(b, SLOT_B));
+    become_task(a, pt_a);
+    let h_a = handle(sys_shm_create_typed(2, SWAPPABLE, 0));
+    let r = resource_of::<Shm>(a, h_a);
+    let va_a = sys_shm_map_typed(h_a, 0) as usize;
+    let h_b = held::<Shm>(b, CapPerms::RW.union(CapPerms::MAP), r);
+    become_task(b, pt_b);
+    let va = sys_shm_map_typed(h_b, azos_abi::syscall_nr::SHM_MAP_LOAN) as usize;
+    fill(r, 0, 0x44);
+    let kept = fill(r, 1, 0x45);
+    let mut ages = Ages::new();
+    let mut src = DomainReclaim::new(&[], mo::memobj_describe_ref(r).unwrap().charge_key, 0, &mut ages);
+    let v = Victim::Obj { ident: r, idx: 0 };
+    assert!(src.unmap(v) && src.store(v).is_ok());
+    src.free(v);
+    pg::shim_forget_pool();
+
+    let (sa, sb) = (azos_sched::shim_space(pt_a), azos_sched::shim_space(pt_b));
+    assert_eq!(handle_user_fault(sb, va, Access::Read), UserFault::Resolved, "a page that is lost is not the server's death");
+    let zero = translate(pt_b, va).expect("a page is there");
+    assert!(bytes(zero & !(PAGE_SIZE - 1)).iter().all(|&x| x == 0));
+    assert_eq!(translate(pt_b, va + PAGE_SIZE), Some(kept), "the page that is not lost is the object's");
+    assert_eq!(handle_user_fault(sa, va_a, Access::Read), UserFault::No, "a mapping that is no loan");
+    assert_eq!(mo::memobj_describe_ref(r).unwrap().out, 1, "the object's page is still out, for a later try");
+    become_task(b, pt_b);
+    assert_eq!(sys_munmap(va as u64, 2 * PAGE_SIZE as u64), 0);
+    assert!(translate(pt_b, va).is_none(), "and the loan ends by its address");
+}

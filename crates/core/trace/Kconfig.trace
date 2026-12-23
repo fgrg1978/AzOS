@@ -17,8 +17,8 @@ config DOMAIN_ENTRY_COUNTERS
       kernel-fault report prints them: what the task did with the kernel
       before it died. Off: no counter is kept and the report prints zeros.
 
-      Cost: one relaxed atomic add on a counter shared by the threads of the
-      Domain, on every syscall.
+      Cost: one load and one store on a line only the calling task writes,
+      on every syscall; a read of the counters walks the task table.
 
 # ---------------------------------------------------------------------------
 # Kernel console log level
@@ -472,17 +472,19 @@ config INSPECT_ADMIN_PAGES
     int "Introspection tree: pages of the admin region (0 = none)"
     range 0 64
     default 0 if !INSPECT
-    default 20
+    default 21
     help
       The admin region's size, in pages. It holds the task rows (the TID,
       name, state, priority and parent of each task, 64 rows or MAX_TASKS),
       the wake log with its task IDs (WAKE_RING_ENTRIES), the newest 24
       decision records and their receipts (DECISION_RECORDS_DEV or
       DECISION_REFUSALS_DURABLE: a record's subject may be a task) and the
-      decision counts by rule (`metrics/decisions`: every Domain's), built
+      decision counts by rule (`metrics/decisions`: every Domain's) and the
+      dropped records of each ring (`metrics/records_dropped`) and the totals
+      of the exit path (`metrics/exits`, 6 nodes), built
       once at boot; one task row is 6 nodes, one logged wake 1, one record 1
       (of 14 value words) and one rule's count 1, and a page of 4 KiB holds
-      32 nodes, so 20 pages hold the 64 rows, a ring of 32 wakes, the records
+      32 nodes, so 21 pages hold the 64 rows, a ring of 32 wakes, the records
       and the counts (tests/host/inspect-tests checks it); a tree
       that does not fit loses its last nodes (the boot says so). 0
       publishes no admin region at all, and then `why woke` shows no task IDs.
@@ -555,8 +557,7 @@ config WAKE_RING_SAMPLE_LOG2
 
 config KLOG
     bool "Structured kernel log: every log line as a record in a ring ring 3 reads"
-    default y if USE_ROBOT
-    default y if PRESET_ROBOT || PRESET_INDUSTRIAL
+    default y if CONTROL_DOMAIN
     default n if HWCLASS_EMBEDDED
     default y
     help
@@ -576,7 +577,7 @@ config KLOG
       A task is granted the ring by its topology row, `MemObj klog.ring`
       (READ|MAP): it can neither write the ring nor hand it on.
 
-      Always on with the robot extension (USE_ROBOT): the region is also where the
+      Always on in the control domains (CONTROL_DOMAIN): the region is also where the
       actuation telemetry (a motor command, a user fault) is recorded and `logd` the only
       sink that writes it down, so a robot image without it would record that nowhere.
       The small-board depths below apply (HWCLASS_EMBEDDED).
@@ -600,7 +601,7 @@ config KLOG_ENTRIES
     default 256
     help
       Read only with KLOG. Records the ring holds before it overwrites its
-      oldest. One memory object holds at most 64 pages (MAX_MEMOBJ_PAGES),
+      oldest. The rings are one memory object of at most 64 pages (MEMOBJ_RUN_PAGES),
       shared with the decision ring, so 512 is the largest value allowed. A
       power of two: the slot is index & (entries - 1), and the build refuses
       anything else. 80 KiB at the default of 256 (one record is 320 bytes:
@@ -753,7 +754,7 @@ config LOGD_TELEMETRY_KEYS
 config SEC_LOG
     bool "Sealed security log: security records hash-chained and sealed"
     depends on KLOG
-    default y if PRESET_ROBOT || PRESET_INDUSTRIAL
+    default y if CONTROL_DOMAIN
     default n
     help
       The security records (a microphone or camera stream opened or refused,
@@ -777,8 +778,8 @@ config SEC_LOG
       link to the previous boot, a counter that skips.
 
       On by default with the Hardened, Separation-static and Confidential
-      postures (SECURITY, `imply`) and on the robot and industrial presets
-      (which also start KLOG, embedded or not, so the dependency holds): the
+      postures (SECURITY, `imply`) and in the control domains (CONTROL_DOMAIN:
+      robot, industrial, automotive; which also start KLOG, embedded or not, so the dependency holds): the
       safety refusals are the records a post-incident reader must be able to
       trust, and the volume a robot logs to is exposed over USB mass storage,
       where an appended line is otherwise indistinguishable from a kernel one.
@@ -827,7 +828,7 @@ config SEC_LOG_PER_S
 config SEC_LOG_IMAGE
     bool "Sealed security log: the full digest of each image a boot admits"
     depends on SEC_LOG
-    default y if PRESET_ROBOT || PRESET_INDUSTRIAL
+    default y if CONTROL_DOMAIN || !SECURITY_GENERAL
     default n
     help
       An exec the kernel admits (a launch grant on the image or its
@@ -841,9 +842,10 @@ config SEC_LOG_IMAGE
       digest; the prefix only correlates within a boot. One record per
       distinct image a boot, not per exec (SEC_LOG_IMAGE_SEEN).
 
-      On with the robot and industrial presets, which seal the log
-      (SEC_LOG): a post-incident reader of those must be able to name each
-      program that ran. Off: the events keep the prefix alone.
+      On in the control domains (CONTROL_DOMAIN) and in every posture above
+      General, which seal the log (SEC_LOG): a post-incident reader of those
+      must be able to name each program that ran. Off: the events keep the
+      prefix alone.
 
 config SEC_LOG_IMAGE_SEEN
     int "Sealed security log: digests a boot remembers as recorded" if SEC_LOG_IMAGE
@@ -932,20 +934,25 @@ choice
           index's value at boot is the boot's anchor, the previous boot's last
           seal; a forensic reader compares both with the live TPM.
 
-          What it proves depends on who can send the TPM owner commands. The
-          kernel defines both indexes in the owner hierarchy, and the owner
-          password is empty on every TPM where that works: whoever can send
-          TPM commands (a compromised kernel, a task holding the TPM's bus,
-          another OS booted from removable media) can undefine the extend
-          index, define it again and replay the seals' data to any value of
-          the chain. Against that actor the counter still shows a removed
-          seal or boot, but a rewritten record is not detected. An extend
-          index the firmware or a provisioning step created in the platform
+          Both indexes have an empty auth value and a policy that allows
+          only their command (extend, increment) once the TPM root's board
+          PCRs (KEYSTORE_TPM_NV_PCRS) hold the values they were defined at,
+          so software that can only send TPM commands cannot extend the
+          anchor or move the counter. What it proves still depends on who
+          can send the TPM owner commands: the kernel defines both indexes
+          in the owner hierarchy, and the owner password is empty on every
+          TPM where that works, so whoever can undefine the extend index and
+          define it again can replay the seals' data to any value of the
+          chain. Against that actor the counter still shows a removed seal
+          or boot, but a rewritten record is not detected. An extend index
+          the firmware or a provisioning step created in the platform
           hierarchy, with TPMA_NV_POLICY_DELETE and a policy nothing
           satisfies, cannot be deleted by anyone: the kernel adopts such an
           index and its records say so (Documentation/security.md, "Sealed
-          security log"). A board where no TPM answers, or whose indexes are
-          not the kernel's, seals forward-only, and its records say why.
+          security log"). A board where no TPM answers, whose indexes are
+          not the kernel's, or whose PCR binding the build refuses (see
+          KEYSTORE_TPM_NV_VACUOUS_REFUSE) seals forward-only, and its
+          records say why.
 
     config SEC_LOG_SEAL_FORWARD
         bool "forward-only: print each seal on the console, local seal advisory"

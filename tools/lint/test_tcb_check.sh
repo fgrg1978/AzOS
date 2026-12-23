@@ -8,6 +8,7 @@
 
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+export AZOS_PYTHON="${AZOS_PYTHON:-$(sh "$ROOT/tools/build/pick_python.sh" "${AZOS_OUT:+$AZOS_OUT/venv/build/bin/python}")}"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/tcb-test.XXXXXX")"
 trap 'rm -rf "${tmp:?}"' EXIT
 fails=0
@@ -18,9 +19,9 @@ fresh() { # fresh <dir>: manifests, the off-image table and the lint itself
     cp "$ROOT/Cargo.toml" "$d/Cargo.toml"
     cp "$ROOT/tools/lint/tcb_check.sh" "$ROOT/tools/lint/tcb_off_image.tsv" "$d/tools/lint/"
     while IFS= read -r f; do
-        mkdir -p "$d/$(dirname "$f")"
+        mkdir -p "$d/${f%/*}"
         cp "$ROOT/$f" "$d/$f"
-    done < <(cd "$ROOT" && git ls-files crates arch | grep '/Cargo.toml$')
+    done < <(cd "$ROOT" && find crates arch -name Cargo.toml -type f)
 }
 
 expect() { # expect <name> <dir> <want rc> <pattern>
@@ -55,6 +56,22 @@ expect "optional core -> scaffold edge is not counted" "$tmp/scafopt" 0 "scaffol
 fresh "$tmp/prof"
 add_dep "$tmp/prof" crates/core/abi 'azos_relobj = { path = "../relobj" }'
 expect "core -> profile edge is red" "$tmp/prof" 1 "azos_abi -> azos_relobj"
+
+fresh "$tmp/target"
+printf '\n[ target."x86_64-unknown-none".build-dependencies ]\nrenamed = { package = "azos_ktest", path = "../../crates/core/ktest" }\n' >> "$tmp/target/arch/x86_64/Cargo.toml"
+expect "target build dependency alias is red" "$tmp/target" 1 "azos_arch_x86_64 -> azos_ktest"
+
+fresh "$tmp/arch"
+printf '\nazos_ktest = { path = "../../crates/core/ktest" }\n' >> "$tmp/arch/arch/x86_64/Cargo.toml"
+expect "existing x86 target dependency table is checked" "$tmp/arch" 1 "azos_arch_x86_64 -> azos_ktest"
+
+fresh "$tmp/build"
+printf '\n[build-dependencies.renamed]\npackage = "azos_ktest"\npath = "../ktest"\n' >> "$tmp/build/crates/core/abi/Cargo.toml"
+expect "expanded build dependency is red" "$tmp/build" 1 "azos_abi -> azos_ktest"
+
+fresh "$tmp/dev"
+printf '\n[dev-dependencies]\nazos_ktest = { path = "../ktest" }\n' >> "$tmp/dev/crates/core/abi/Cargo.toml"
+expect "dev dependency is red" "$tmp/dev" 1 "azos_abi -> azos_ktest"
 
 fresh "$tmp/unlisted"
 mkdir -p "$tmp/unlisted/crates/core/newcrate"

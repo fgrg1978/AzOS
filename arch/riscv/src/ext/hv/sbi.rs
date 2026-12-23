@@ -366,12 +366,8 @@ const A1: u32 = 11;
 #[cfg(target_arch = "riscv64")]
 impl Hart for Real {
     fn select_guest(&mut self, hgatp: u64) {
-        // SAFETY: a CSR write; H is usable when a guest runs, and the guest's
-        // own entry loads `hgatp` again.
-        unsafe {
-            core::arch::asm!("csrw {a}, {v}", a = const super::csr::HGATP, v = in(reg) hgatp,
-                options(nomem, nostack));
-        }
+        // SAFETY: H is usable when a guest runs, and the guest's own entry loads both again.
+        super::vscsr::select_guest(hgatp, |a, v| unsafe { super::vscsr::write_ctl(a, v) });
     }
 
     fn fence_i(&mut self) {

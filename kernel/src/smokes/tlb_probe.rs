@@ -8,6 +8,7 @@ compile_error!("tlb_probe: no arm for this ISA (port live_root, the probe load, 
 
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use azos_arch::{PagePerms, Cpu, Mmu};
+use azos_percpu::{AtomicCpuMask, CpuMask};
 use azos_records::kprintln;
 use azos_mm::{addr, pmm, vmm};
 
@@ -40,10 +41,12 @@ static SECOND3_CAUSE: AtomicU64 = AtomicU64::new(u64::MAX);
 static TOUCH_HART: AtomicUsize = AtomicUsize::new(usize::MAX);
 /// The runner's CPU, and the remote mask computed before the revokes.
 static RUNNER_HART: AtomicUsize = AtomicUsize::new(usize::MAX);
-static MASK: AtomicUsize = AtomicUsize::new(usize::MAX);
+static MASK: AtomicCpuMask = AtomicCpuMask::new();
 /// `Mmu::root_holders(P)` while the toucher spins on P, and after it left.
-static HOLDERS: AtomicUsize = AtomicUsize::new(usize::MAX);
-static HOLDERS_AFTER: AtomicUsize = AtomicUsize::new(usize::MAX);
+static HOLDERS: AtomicCpuMask = AtomicCpuMask::new();
+static HOLDERS_AFTER: AtomicCpuMask = AtomicCpuMask::new();
+/// What the masks hold until the runner writes them: every CPU, which no check accepts.
+const UNSET: CpuMask = CpuMask::first_n(azos_percpu::NR_CPUS);
 static KERNEL_ROOT: AtomicU64 = AtomicU64::new(u64::MAX);
 /// The root `ktask` found itself on (`u64::MAX`: it never ran), and the one the toucher was on when it created it.
 static KTASK_ROOT: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -179,7 +182,7 @@ fn running_on(root: usize) -> bool {
 }
 
 /// Remote harts, read the way the shootdown reads them. aarch64 needs none: `TLBI ...IS` is a hardware broadcast.
-fn remote_mask(root: usize) -> usize {
+fn remote_mask(root: usize) -> CpuMask {
     #[cfg(target_arch = "riscv64")]
     {
         azos_arch::tlb::remote_mask(
@@ -187,7 +190,7 @@ fn remote_mask(root: usize) -> usize {
             azos_arch::tlb::TLB_MAX_HARTS, azos_arch::ARCH.hart_id(), root)
     }
     #[cfg(target_arch = "aarch64")]
-    { let _ = root; 0 }
+    { let _ = root; CpuMask::EMPTY }
     #[cfg(target_arch = "x86_64")]
     {
         azos_arch::tlb::remote_mask(
@@ -358,8 +361,9 @@ pub fn runner(touch_hart: usize) {
     // A fresh run. The x86_64 ktest calls this again when a reschedule IPI voided the window.
     STAGE.store(0, Ordering::SeqCst);
     for v in [&FIRST, &SECOND, &SECOND2, &SECOND3] { v.store(0, Ordering::SeqCst); }
-    HOLDERS.store(usize::MAX, Ordering::SeqCst);
-    HOLDERS_AFTER.store(usize::MAX, Ordering::SeqCst);
+    MASK.store(&UNSET);
+    HOLDERS.store(&UNSET);
+    HOLDERS_AFTER.store(&UNSET);
     for v in [&FIRST_CAUSE, &SECOND_CAUSE, &SECOND2_CAUSE, &SECOND3_CAUSE, &KTASK_ROOT, &KTASK_CREATOR_ROOT] {
         v.store(u64::MAX, Ordering::SeqCst);
     }
@@ -412,8 +416,8 @@ pub fn runner(touch_hart: usize) {
     }
     // Who the shootdown must reach. The toucher is spinning on P, so this is what it sees.
     let mask = remote_mask(pt);
-    MASK.store(mask, Ordering::SeqCst);
-    HOLDERS.store(azos_arch::ARCH.root_holders(pt), Ordering::SeqCst);
+    MASK.store(&mask);
+    HOLDERS.store(&azos_arch::ARCH.root_holders(pt));
     RUNNER_HART.store(me, Ordering::SeqCst);
 
     // The production unmap paths. The range call frees nothing here (a kernel-permission leaf is not a task's own frame) but clears, batches and shoots down exactly as `munmap` does.
@@ -451,19 +455,19 @@ pub fn runner(touch_hart: usize) {
     let v3 = SECOND3.load(Ordering::SeqCst);
     let c3 = SECOND3_CAUSE.load(Ordering::SeqCst);
     let after = remote_mask(pt);
-    HOLDERS_AFTER.store(azos_arch::ARCH.root_holders(pt), Ordering::SeqCst);
+    HOLDERS_AFTER.store(&azos_arch::ARCH.root_holders(pt));
     if c != 0 && is_translation_fault(c) && c2 != 0 && is_translation_fault(c2)
         && c3 != 0 && is_translation_fault(c3) {
-        kprintln!("[TLB-SMOKE] PASS: hart {} faulted (cause={:#x}) on the page hart {} unmapped after the touch; remote mask={:#x} harts signalled={}; munmap path faulted too (cause={:#x}), and on the last of its {} pages (cause={:#x}); mask after switch-away={:#x}",
-            th, c, me, mask, mask.count_ones(), c2, RANGE_PAGES, c3, after);
+        kprintln!("[TLB-SMOKE] PASS: hart {} faulted (cause={:#x}) on the page hart {} unmapped after the touch; remote mask={:?} harts signalled={}; munmap path faulted too (cause={:#x}), and on the last of its {} pages (cause={:#x}); mask after switch-away={:?}",
+            th, c, me, mask.words(), mask.weight(), c2, RANGE_PAGES, c3, after.words());
     } else if c == 0 || c2 == 0 || c3 == 0 {
-        kprintln!("[TLB-SMOKE] STALE READ on hart {}: value={:#x} (unmap) value={:#x} (munmap path) value={:#x} (its last page) after hart {} unmapped them (remote mask={:#x})",
-            th, if c == 0 { v } else { 0 }, if c2 == 0 { v2 } else { 0 }, if c3 == 0 { v3 } else { 0 }, me, mask);
+        kprintln!("[TLB-SMOKE] STALE READ on hart {}: value={:#x} (unmap) value={:#x} (munmap path) value={:#x} (its last page) after hart {} unmapped them (remote mask={:?})",
+            th, if c == 0 { v } else { 0 }, if c2 == 0 { v2 } else { 0 }, if c3 == 0 { v3 } else { 0 }, me, mask.words());
     } else {
         kprintln!("[TLB-SMOKE] FAILED: second read cause={:#x}/{:#x}/{:#x} value={:#x}/{:#x}/{:#x}", c, c2, c3, v, v2, v3);
     }
     // P is no longer anyone's translation root (the toucher switched away and exited). Free it.
-    if after == 0 {
+    if after.is_empty() {
         vmm::destroy_user_pagetable(pt);
         pmm::free_page(addr::PhysAddr::new(frame));
         for &f in &range_frames { pmm::free_page(addr::PhysAddr::new(f)); }
@@ -485,15 +489,12 @@ fn expected_cause() -> u64 {
 
 /// On riscv64 exactly the toucher's CPU (an IPI per CPU that runs on the root). aarch64 broadcasts TLBI in the inner shareable domain, so no CPU is signalled.
 #[cfg(feature = "ktest")]
-fn expected_mask(touch: usize) -> usize {
-    // arch-only: riscv64 shoots down by IPI, aarch64 by broadcast TLBI.
-    #[cfg(target_arch = "riscv64")]
-    { 1usize << touch }
-    #[cfg(target_arch = "aarch64")]
-    { let _ = touch; 0 }
-    // x86_64: an IPI per CPU that runs on the root, as riscv64.
-    #[cfg(target_arch = "x86_64")]
-    { 1usize << touch }
+fn expected_mask(touch: usize) -> CpuMask {
+    let mut m = CpuMask::EMPTY;
+    if !cfg!(target_arch = "aarch64") {
+        m.set(touch);
+    }
+    m
 }
 
 // On riscv64 the remote mask is exactly CPU 2's (`harts signalled=1`), so a toucher that never shared the root cannot pass.
@@ -535,14 +536,14 @@ azos_ktest::ktest_late! {
         if TOUCH_HART.load(Ordering::SeqCst) != TOUCH || RUNNER_HART.load(Ordering::SeqCst) != 1 {
             return Err("the runner or the toucher ran on another CPU than pinned");
         }
-        if MASK.load(Ordering::SeqCst) != expected_mask(TOUCH) {
+        if MASK.load() != expected_mask(TOUCH) {
             return Err("the shootdown would signal another CPU set than the toucher's");
         }
         // The free-time check sees the CPU another CPU's table is live on, and nobody once it left. The same answer on every ISA.
-        if HOLDERS.load(Ordering::SeqCst) != 1usize << TOUCH {
+        if HOLDERS.load() != { let mut m = CpuMask::EMPTY; m.set(TOUCH); m } {
             return Err("root_holders did not name exactly the CPU running on the root");
         }
-        if HOLDERS_AFTER.load(Ordering::SeqCst) != 0 {
+        if !HOLDERS_AFTER.load().is_empty() {
             return Err("root_holders still names a CPU after it left the root");
         }
         let kroot = KTASK_ROOT.load(Ordering::SeqCst);

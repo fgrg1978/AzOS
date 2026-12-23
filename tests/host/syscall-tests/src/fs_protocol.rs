@@ -2,12 +2,13 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 // One op table. An op the kernel does not have answers `Unsupported` before any body.
 
-use super::harness::serial;
+use azos_abi::fs::{DirItem, DirItems, NodeKind, DIR_BUF_MIN, DIR_NAME_MAX};
+use super::harness::{serial, UserHandle};
 use crate::dispatch::SyscallOut;
 use crate::invoke::sys_invoke;
 use azos_abi::cap::{ty, CapHandle, CapKind};
 use azos_abi::error::Status;
-use azos_abi::invoke::{op, op_class, op_kind, CLASSES, CLASS_NET, INVOKE_REGS, NODE_MMAP, NODE_SUBDIR};
+use azos_abi::invoke::{op, op_class, op_kind, CLASSES, CLASS_NET, INVOKE_REGS, NODE_MMAP, NODE_SETTIMESAT, NODE_STAT, NODE_SUBDIR, NODE_TRUNCATE};
 use azos_arch_api::PagePerms;
 use azos_devif::fs::{DirIdl, NodeIdl};
 use azos_sched::filter::SyscallFilter;
@@ -26,7 +27,7 @@ fn kernel_file_ops() -> BTreeSet<u16> {
     let page = azos_mm::pmm::alloc_page().expect("arena exhausted").as_usize();
     azos_mm::vmm::map(pt, SCRATCH, page, PagePerms::USER_RW).expect("map");
     azos_sched::scheduler::set_current_syscall_filter(SyscallFilter::disabled());
-    let stale = CapHandle::pack(ty::FILE, 5, 7).as_raw() as u64;
+    let stale = CapHandle::pack_checked(ty::FILE, 5, 7).expect("handle fields fit").to_wire();
     let w = SCRATCH as u64;
     let mut served = BTreeSet::new();
     for class in 0..CLASSES {
@@ -36,7 +37,9 @@ fn kernel_file_ops() -> BTreeSet<u16> {
             let read = azos_abi::fs::OpenFlags::READ.bits();
             let rcs = [[w, 0, w, n], [w, w, w, n], [w, read, w, n]].map(|[a, b, c, d]| {
                 let mut out = SyscallOut::new();
-                sys_invoke(stale, INVOKE_REGS | o as u64, a, b, c, d, &mut out)
+                let mut w = [a, b, c, d];
+                w[azos_abi::invoke::op_words(o).min(4)..].fill(0);
+                sys_invoke(stale, INVOKE_REGS | o as u64, w[0], w[1], w[2], w[3], &mut out)
             });
             if rcs.iter().any(|&rc| rc != Status::Unsupported.to_syscall_ret()) {
                 served.insert(o);
@@ -56,43 +59,51 @@ fn the_kernel_serves_exactly_the_file_protocols_ops() {
     for o in &idl {
         assert_eq!(op_kind(*o), CapKind::Node as u8, "op {o:#x} is not a Node op");
     }
+    #[cfg(feature = "personality-foreign")]
+    azos_sched::foreign::shim_set_entry(0x1000);
     let kernel: BTreeSet<u16> =
-        kernel_file_ops().into_iter().filter(|&o| op_class(o) != CLASS_NET && o != NODE_MMAP && o != NODE_SUBDIR).collect();
-    assert!(!idl.contains(&NODE_MMAP) && !idl.contains(&NODE_SUBDIR));
+        kernel_file_ops().into_iter().filter(|&o| op_class(o) != CLASS_NET && o != NODE_MMAP && o != NODE_SUBDIR && !NOT_SERVERS.contains(&o)).collect();
+    assert!(!idl.contains(&NODE_MMAP) && !idl.contains(&NODE_SUBDIR) && NOT_SERVERS.iter().all(|o| !idl.contains(o)));
+    #[cfg(feature = "personality-foreign")]
+    azos_sched::foreign::shim_set_entry(0);
+    #[cfg(not(feature = "personality-foreign"))]
+    let idl = idl.into_iter().filter(|&op| op != azos_abi::invoke::NODE_SEEK).collect();
     assert_eq!(kernel, idl, "the kernel's file ops and the file protocol's differ");
 }
 
+/// A served volume is read-only and is asked by name: its protocol sets no times or size, and stats no open file.
+const NOT_SERVERS: [u16; 3] = [NODE_SETTIMESAT, NODE_STAT, NODE_TRUNCATE];
+
 struct Listing;
 
-const LONG: [u8; azos_abi::syscall_nr::READDIR_NAME_BYTES] = [b'L'; azos_abi::syscall_nr::READDIR_NAME_BYTES];
+const LONG: [u8; DIR_NAME_MAX] = [b'L'; DIR_NAME_MAX];
+const ENTRIES: [DirItem<'static>; 2] = [
+    DirItem { next: 1, size: 7777, kind: NodeKind::Dir, name: b"HELLO" },
+    DirItem { next: 2, size: 5 << 32, kind: NodeKind::File, name: &LONG },
+];
 
 impl crate::file_ops::FileOps for Listing {
     fn open_at(&self, _: &[u8], _: &[u8], _: azos_abi::fs::OpenFlags) -> i64 { unreachable!() }
     fn close(&self, _: i32) -> i64 { unreachable!() }
-    fn read(&self, _: i32, _: &mut [u8]) -> i64 { unreachable!() }
-    fn write(&self, _: i32, _: &[u8]) -> i64 { unreachable!() }
-    fn lseek(&self, _: i32, _: i64, _: i32) -> i64 { unreachable!() }
+    fn read(&self, _: i32, _: azos_abi::fs::Place, _: &mut [u8]) -> i64 { unreachable!() }
+    fn write(&self, _: i32, _: azos_abi::fs::Place, _: &[u8]) -> i64 { unreachable!() }
     fn dup(&self, _: i32) -> i64 { unreachable!() }
     fn mkdir(&self, _: &[u8], _: &[u8]) -> i64 { unreachable!() }
     fn unlink(&self, _: &[u8], _: &[u8]) -> i64 { unreachable!() }
-    fn readdir_beneath(&self, _: &[u8], path: &[u8], index: u32) -> Result<Option<([u8; azos_abi::syscall_nr::READDIR_NAME_BYTES], u32, bool)>, i64> {
-        Ok(self.readdir(path, index))
-    }
-    fn readdir(&self, path: &[u8], index: u32) -> Option<([u8; azos_abi::syscall_nr::READDIR_NAME_BYTES], u32, bool)> {
+    fn list(&self, _: &[u8], path: &[u8], cookie: u64, each: &mut dyn FnMut(&azos_abi::fs::DirItem<'_>) -> bool) -> Result<bool, i64> {
         assert_eq!(path, b"/tmp/d");
-        let mut short = [0u8; azos_abi::syscall_nr::READDIR_NAME_BYTES];
-        short[..5].copy_from_slice(b"HELLO");
-        match index {
-            0 => Some((short, 7777, true)),
-            1 => Some((LONG, 9, false)),
-            _ => None,
+        for e in &ENTRIES[usize::try_from(cookie).unwrap().min(ENTRIES.len())..] {
+            if !each(e) { return Ok(false); }
         }
+        Ok(true)
     }
     fn release_all(&self, _: u32) -> usize { unreachable!() }
     fn read_whole(&self, _: &[u8], _: &mut [u8]) -> usize { unreachable!() }
 }
 
 static LISTING: Listing = Listing;
+/// A size past 32 bits: the reply word carries it whole.
+const WIDE: u64 = 5 << 30 | 7;
 
 struct Uninstall;
 impl Drop for Uninstall {
@@ -102,10 +113,10 @@ impl Drop for Uninstall {
     }
 }
 
-/// Canary. Swap the size and the directory flag in `node_op`'s reply (`[is_dir, size, cut]`): the first entry's `a1` reads 1.
-/// Canary. Report `cut` as `false` in `sys_readdirat`: the long name's `a3` reads 0.
+/// Canary. Swap the bytes and the end in `node_op`'s reply: the first call's `a1` reads 0.
+/// Canary. Count an entry that did not fit in `sys_readdirat`: the first call says 2.
 #[test]
-fn readdir_answers_its_entry_in_the_reply_registers() {
+fn readdir_answers_whole_records() {
     use azos_abi::invoke::NODE_READDIR;
     let _g = serial();
     let _u = Uninstall;
@@ -123,30 +134,29 @@ fn readdir_answers_its_entry_in_the_reply_registers() {
     let d = azos_caps::file_cap::file_tree_grant_cap(tid, "/tmp", azos_abi::cap::CapPerms::READ)
         .expect("tree grant")
         .raw()
-        .as_raw() as u64;
+        .user_word(tid);
     let host = page as *mut u8;
     unsafe {
         core::ptr::write_bytes(host, 0xEE, 4096);
         core::ptr::copy_nonoverlapping(b"d\0".as_ptr(), host, 2);
     }
     let (name, buf) = (SCRATCH as u64, (SCRATCH + 0x100) as u64);
-    let call = |index: u64| {
+    let call = |cookie: u64, len: usize| {
         let mut out = SyscallOut::new();
-        let rc = sys_invoke(d, INVOKE_REGS | NODE_READDIR as u64, name, index, buf, azos_abi::syscall_nr::READDIR_NAME_BYTES as u64, &mut out);
-        (rc, out.regs)
+        let rc = sys_invoke(d, INVOKE_REGS | NODE_READDIR as u64, name, cookie, buf, len as u64, &mut out);
+        (rc, [out.regs[0], out.regs[1]])
     };
-    let record = || unsafe { core::slice::from_raw_parts(host.add(0x100), azos_abi::syscall_nr::READDIR_NAME_BYTES).to_vec() };
+    let filled = |n: usize| unsafe { core::slice::from_raw_parts(host.add(0x100), n).to_vec() };
+    let (small, long) = (ENTRIES[0].record_len(), ENTRIES[1].record_len());
+    assert_eq!((small, long), (32, DIR_BUF_MIN));
 
-    let (rc, regs) = call(0);
-    assert_eq!((rc, &regs[..3]), (1, &[7777, 1, 0][..]), "size, directory, not cut");
-    let r = record();
-    assert_eq!(&r[..5], b"HELLO");
-    assert!(r[5..].iter().all(|&b| b == 0), "the record is zero-padded");
-
-    let (rc, regs) = call(1);
-    assert_eq!((rc, &regs[..3]), (1, &[9, 0, 1][..]), "a name longer than the record says it was cut");
-    let r = record();
-    assert!(r[..azos_abi::syscall_nr::READDIR_NAME_BYTES - 1].iter().all(|&b| b == b'L') && r[azos_abi::syscall_nr::READDIR_NAME_BYTES - 1] == 0, "cut to one byte short and a NUL");
-
-    assert_eq!(call(2).0, 0, "past the last entry");
+    assert_eq!(call(0, DIR_BUF_MIN), (1, [small as u64, 0]), "the long name waits for the call that starts at it");
+    assert_eq!(DirItems::new(&filled(small)).collect::<Vec<_>>(), ENTRIES[..1]);
+    assert_eq!(filled(small + 1)[small], 0xEE, "wrote past the records");
+    assert_eq!(call(1, DIR_BUF_MIN), (1, [long as u64, 1]), "the longest name fits the smallest buffer");
+    assert_eq!(DirItems::new(&filled(long)).collect::<Vec<_>>(), ENTRIES[1..]);
+    assert_eq!(call(0, 0xF00), (2, [(small + long) as u64, 1]), "one call for a directory that fits");
+    assert_eq!(DirItems::new(&filled(small + long)).collect::<Vec<_>>(), ENTRIES);
+    assert_eq!(call(2, DIR_BUF_MIN), (0, [0, 1]), "past the last entry");
+    assert_eq!(call(0, DIR_BUF_MIN - 1).0, Status::Invalid.to_syscall_ret());
 }

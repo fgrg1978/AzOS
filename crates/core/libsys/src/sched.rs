@@ -16,10 +16,10 @@ use super::syscall6;
 #[derive(Clone, Copy, Debug)]
 pub enum Class<'w> {
     Fair { prio: u32, warrant: Option<CapRef<'w, Endpoint>> },
-    /// Fixed priority `prio`, above every fair task.
-    RealTime { prio: u32, warrant: CapRef<'w, Endpoint> },
-    /// A reservation of `runtime_us` every `period_us`, at level `prio`.
-    Deadline { prio: u32, runtime_us: u64, period_us: u64, warrant: CapRef<'w, Endpoint> },
+    /// Fixed priority `prio`, above every fair task, on a declared budget of `runtime_ns` every `period_ns`.
+    RealTime { prio: u32, runtime_ns: u64, period_ns: u64, warrant: CapRef<'w, Endpoint> },
+    /// A reservation of `runtime_ns` every `period_ns`, at level `prio`. The times of both are whole microseconds.
+    Deadline { prio: u32, runtime_ns: u64, period_ns: u64, warrant: CapRef<'w, Endpoint> },
 }
 
 /// What the caller wants of the scheduler, a hint that changes no class.
@@ -36,16 +36,18 @@ pub enum Qos {
 
 #[inline(always)]
 pub fn schedule(class: Class<'_>) -> Result<(), SchedError> {
-    let (c, prio, runtime_us, period_us, warrant) = match class {
+    let (c, prio, runtime_ns, period_ns, warrant) = match class {
         Class::Fair { prio, warrant } => {
             (SCHEDCTL_CLASS_FAIR, prio, 0, 0, warrant.map_or(0, |w| w.raw()))
         }
-        Class::RealTime { prio, warrant } => (SCHEDCTL_CLASS_RT, prio, 0, 0, warrant.raw()),
-        Class::Deadline { prio, runtime_us, period_us, warrant } => {
-            (SCHEDCTL_CLASS_DL, prio, runtime_us, period_us, warrant.raw())
+        Class::RealTime { prio, runtime_ns, period_ns, warrant } => {
+            (SCHEDCTL_CLASS_RT, prio, runtime_ns, period_ns, warrant.raw())
+        }
+        Class::Deadline { prio, runtime_ns, period_ns, warrant } => {
+            (SCHEDCTL_CLASS_DL, prio, runtime_ns, period_ns, warrant.raw())
         }
     };
-    done(unsafe { syscall6(SYS_SCHEDCTL, 0, c, prio as u64, runtime_us, period_us, warrant as u64) })
+    done(unsafe { syscall6(SYS_SCHEDCTL, 0, c, prio as u64, runtime_ns, period_ns, warrant as u64) })
 }
 
 #[inline(always)]

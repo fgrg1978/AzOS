@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "."))
 from ci_shell import code_words, heredoc_end
 
 GATE = os.path.dirname(os.path.abspath(__file__))

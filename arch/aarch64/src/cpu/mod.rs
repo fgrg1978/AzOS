@@ -8,7 +8,9 @@ pub mod features;
 /// Pointer authentication, BTI landing pads, and GCS.
 pub mod cfi;
 
-use core::sync::atomic::{AtomicU64, Ordering};
+mod mpidr_map;
+
+use mpidr_map::MpidrMap;
 
 /// Hart index `boot.S` stored in `TPIDR_EL1`. Affinity is a different number.
 /// A nonzero Aff1 would miss every fixed per-hart table.
@@ -50,84 +52,8 @@ pub fn timer_freq_hw() -> u64 {
     crate::sysregs::read_cntfrq_el0()
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct Midr {
-    pub raw:         u64,
-    pub implementer: u8,
-    pub variant:     u8,
-    pub architecture:u8,
-    pub part_num:    u16,
-    pub revision:    u8,
-}
-
-impl Midr {
-    /// `MIDR_EL1.Implementer` codes, assigned by Arm.
-    pub const IMPL_ARM:       u8 = 0x41; // 'A'
-    pub const IMPL_BROADCOM:  u8 = 0x42;
-    pub const IMPL_CAVIUM:    u8 = 0x43;
-    pub const IMPL_DEC:       u8 = 0x44;
-    pub const IMPL_FUJITSU:   u8 = 0x46;
-    pub const IMPL_INFINEON:  u8 = 0x49;
-    pub const IMPL_MOTOROLA:  u8 = 0x4D;
-    pub const IMPL_NVIDIA:    u8 = 0x4E;
-    pub const IMPL_APM:       u8 = 0x50;
-    pub const IMPL_QUALCOMM:  u8 = 0x51;
-    pub const IMPL_MARVELL:   u8 = 0x56;
-    pub const IMPL_INTEL:     u8 = 0x69;
-    pub const IMPL_AMPERE:    u8 = 0xC0;
-    pub const IMPL_APPLE:     u8 = 0x61;
-
-    /// Errata gates match these part numbers.
-    pub const PART_CORTEX_A53:    u16 = 0xD03;
-    pub const PART_CORTEX_A57:    u16 = 0xD07;
-    pub const PART_CORTEX_A72:    u16 = 0xD08; // QEMU virt default
-    pub const PART_CORTEX_A73:    u16 = 0xD09;
-    pub const PART_CORTEX_A55:    u16 = 0xD05;
-    pub const PART_CORTEX_A75:    u16 = 0xD0A;
-    pub const PART_CORTEX_A76:    u16 = 0xD0B;
-    pub const PART_CORTEX_A78:    u16 = 0xD41;
-    pub const PART_NEOVERSE_N1:   u16 = 0xD0C;
-    pub const PART_NEOVERSE_V1:   u16 = 0xD40;
-    pub const PART_NEOVERSE_N2:   u16 = 0xD49;
-
-    pub fn implementer_name(&self) -> &'static str {
-        match self.implementer {
-            Self::IMPL_ARM      => "ARM",
-            Self::IMPL_BROADCOM => "Broadcom",
-            Self::IMPL_CAVIUM   => "Cavium",
-            Self::IMPL_FUJITSU  => "Fujitsu",
-            Self::IMPL_NVIDIA   => "NVIDIA",
-            Self::IMPL_APM      => "Applied Micro",
-            Self::IMPL_QUALCOMM => "Qualcomm",
-            Self::IMPL_MARVELL  => "Marvell",
-            Self::IMPL_INTEL    => "Intel",
-            Self::IMPL_AMPERE   => "Ampere",
-            Self::IMPL_APPLE    => "Apple",
-            _                   => "Unknown",
-        }
-    }
-
-    /// Other implementers reuse the part field, so only `IMPL_ARM` resolves.
-    pub fn part_name(&self) -> &'static str {
-        if self.implementer != Self::IMPL_ARM {
-            return "non-ARM impl";
-        }
-        match self.part_num {
-            Self::PART_CORTEX_A53    => "Cortex-A53",
-            Self::PART_CORTEX_A55    => "Cortex-A55",
-            Self::PART_CORTEX_A57    => "Cortex-A57",
-            Self::PART_CORTEX_A72    => "Cortex-A72",
-            Self::PART_CORTEX_A73    => "Cortex-A73",
-            Self::PART_CORTEX_A75    => "Cortex-A75",
-            Self::PART_CORTEX_A76    => "Cortex-A76",
-            Self::PART_CORTEX_A78    => "Cortex-A78",
-            Self::PART_NEOVERSE_N1   => "Neoverse-N1",
-            Self::PART_NEOVERSE_V1   => "Neoverse-V1",
-            Self::PART_NEOVERSE_N2   => "Neoverse-N2",
-            _                        => "Unknown ARM core",
-        }
-    }
-}
+mod midr;
+pub use midr::Midr;
 
 #[cfg(target_arch = "aarch64")]
 pub fn read_midr() -> Midr {
@@ -147,6 +73,11 @@ pub fn read_midr() -> Midr {
         part_num:     ((raw >> 4)  & 0xFFF) as u16,
         revision:     ( raw        & 0xF)  as u8,
     }
+}
+
+/// May `TCR_EL1.HD` be set on this PE: FEAT_HAFDBS with the dirty state, and not an erratum core.
+pub fn hd_usable_here() -> bool {
+    features::read_id_regs().hafdbs_dirty() && !read_midr().dbm_update_erratum()
 }
 
 /// `REVIDR_EL1`, the last field of an erratum tuple.
@@ -254,23 +185,15 @@ pub fn read_mpidr() -> Mpidr {
 }
 
 /// `GICD_IROUTER` names a CPU by affinity; the index-to-MPIDR map is filled as each CPU comes up.
-pub(crate) const CPUS: usize = 64;
+pub(crate) const CPUS: usize = azos_limits::NR_CPUS;
 
-static CPU_MPIDR: [AtomicU64; CPUS] = [const { AtomicU64::new(0) }; CPUS];
-static CPU_KNOWN: AtomicU64 = AtomicU64::new(0);
+static CPU_MPIDR: MpidrMap<{ azos_percpu::MASK_WORDS }, CPUS> = MpidrMap::new();
 
 pub fn note_cpu_mpidr(cpu: usize, raw: u64) {
     features::note_this_cpu_bbm(cpu);
-    if cpu < CPUS {
-        CPU_MPIDR[cpu].store(raw, Ordering::Relaxed);
-        CPU_KNOWN.fetch_or(1 << cpu, Ordering::Release);
-    }
+    CPU_MPIDR.note(cpu, raw);
 }
 
 pub fn cpu_mpidr(cpu: usize) -> Option<u64> {
-    if cpu < CPUS && CPU_KNOWN.load(Ordering::Acquire) & (1 << cpu) != 0 {
-        Some(CPU_MPIDR[cpu].load(Ordering::Relaxed))
-    } else {
-        None
-    }
+    CPU_MPIDR.get(cpu)
 }

@@ -17,6 +17,8 @@ canary-alert-how-both = ["azos_linux_rt/canary-alert-how-both"]
 
 [dependencies]
 azos_libsys = { path = "../../../crates/core/libsys" }
+azos_lx_sys = { path = "../../lib/lx-sys" }
+azos_posix_compat = { path = "../../lib/posix-compat" }
 azos_abi = { path = "../../../crates/core/abi" }
 azos_linux_abi = { path = "../../../crates/core/linux-abi" }
 azos_linux_rt = { path = "../../lib/linux_rt" }

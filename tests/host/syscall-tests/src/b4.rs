@@ -40,13 +40,13 @@ fn a_reserved_label_bit_is_refused_as_malformed() {
 
 #[test]
 fn the_label_keeps_its_offset_in_the_descriptor() {
-    assert_eq!(core::mem::size_of::<MsgDesc>(), 248);
-    assert_eq!(core::mem::offset_of!(MsgDesc, label), 228);
+    assert_eq!(core::mem::size_of::<MsgDesc>(), 320);
+    assert_eq!(core::mem::offset_of!(MsgDesc, label), 36);
     let mut d = MsgDesc::default();
     d.label = LABEL_AGENT;
-    // SAFETY: `MsgDesc` is `repr(C)` plain data; bytes 228..232 are the label.
-    let bytes: [u8; 248] = unsafe { core::mem::transmute(d) };
-    assert_eq!(u32::from_ne_bytes([bytes[228], bytes[229], bytes[230], bytes[231]]), LABEL_AGENT);
+    // SAFETY: `MsgDesc` is `repr(C)` plain data; bytes 36..40 are the label.
+    let bytes: [u8; 320] = unsafe { core::mem::transmute(d) };
+    assert_eq!(u32::from_ne_bytes([bytes[36], bytes[37], bytes[38], bytes[39]]), LABEL_AGENT);
 }
 
 // Canary: return `None` for every parent and a user's session starts system tasks.

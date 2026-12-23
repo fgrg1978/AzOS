@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use core::sync::atomic::AtomicU64;
 
 use super::fault::fatal_note;
-use azos_arch_api::Frame;
+use super::Frame;
 use azos_syscall_api::services::{FaultServices, IrqServices};
 
 pub struct Resched<const N: usize> {

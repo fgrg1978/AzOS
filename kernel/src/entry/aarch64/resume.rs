@@ -14,7 +14,7 @@
 //! * `_aarch64_secondary_entry` (boot.S), once the PE has its EL, stack, MMU
 //!   and signed returns, asks `azos_cpu_resume_check(cpu)` for a slot; a slot
 //!   goes to `azos_cpu_resume_restore`, no slot to `secondary_main` as ever.
-//! * `azos_cpu_resume_restore(area)`: reinstall the saved `TTBR0_EL1` (the entry
+//! * `azos_cpu_resume_restore(area)`: publish and reinstall the saved `TTBR0_EL1` (the entry
 //!   has put the kernel table there; the idle task may run on another) with a
 //!   local TLB invalidate, the thread registers, then `sp`, `lr` and the
 //!   registers the AAPCS64 keeps, and return `RESUMED` from `azos_cpu_save_run`.
@@ -86,7 +86,15 @@ azos_cpu_save_run:                       // x0 = area, x1 = finisher, x2 = arg
 .globl azos_cpu_resume_restore
 azos_cpu_resume_restore:                 // x0 = area; MMU on, on the boot stack
     ldr     x9, [x0, #{ttbr0}]
-    msr     ttbr0_el1, x9
+    mrs     x10, tpidr_el1
+    cmp     x10, #{max_harts}
+    b.hs    2f
+    adrp    x11, AZOS_HART_TTBR0         // publish before the msr (tlb.rs)
+    add     x11, x11, :lo12:AZOS_HART_TTBR0
+    and     x12, x9, #{baddr_mask}
+    str     x12, [x11, x10, lsl #3]
+    dsb     ish
+2:  msr     ttbr0_el1, x9
     isb
     tlbi    vmalle1
     dsb     nsh
@@ -122,6 +130,8 @@ azos_cpu_resume_restore:                 // x0 = area; MMU on, on the boot stack
     tpidrro_el0 = const offset_of!(SaveArea, tpidrro_el0),
     contextidr = const offset_of!(SaveArea, contextidr),
     size = const size_of::<SaveArea>(),
+    max_harts = const crate::MAX_HARTS,
+    baddr_mask = const azos_arch::tlb::BADDR_MASK,
 );
 
 // `RESUMED` is built in the asm as `isize::MAX`.

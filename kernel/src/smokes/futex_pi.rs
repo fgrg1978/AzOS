@@ -436,3 +436,122 @@ azos_ktest::ktest_late! {
         })
     }
 }
+
+// The same calls in native names, by two tasks of one group: the waiter's TID is no owner name, or another thread's.
+// `canary=futex-requeue-pi-tid-name` (the TID is read as a name, nobody is proxied): `not ok`.
+
+const NQ_COND_KEY: Key = Key::Shared { obj: 0xF17E_0014, offset: 0 };
+const NQ_LOCK_KEY: Key = Key::Shared { obj: 0xF17E_0015, offset: 0 };
+static NQ_COND: AtomicU32 = AtomicU32::new(0);
+static NQ_LOCK: AtomicU32 = AtomicU32::new(0);
+static NQ_TIDS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+static NQ_GO: AtomicBool = AtomicBool::new(false);
+static NQ_HELD: AtomicBool = AtomicBool::new(false);
+static NQ_FINISH: AtomicBool = AtomicBool::new(false);
+static NQ_DONE: AtomicUsize = AtomicUsize::new(0);
+static NQ_PROXIED: AtomicUsize = AtomicUsize::new(usize::MAX);
+/// What the calls answered: the owner's lock, requeue and unlock, the waiter's wait and unlock.
+static NQ_RC: [AtomicI64; 5] = [const { AtomicI64::new(i64::MIN) }; 5];
+static NQ_NAMED: AtomicBool = AtomicBool::new(false);
+
+/// `false` when the test ended first.
+fn nq_until(done: impl Fn() -> bool) -> bool {
+    while !done() {
+        if NQ_FINISH.load(Ordering::Acquire) {
+            return false;
+        }
+        sleep_ms(1);
+    }
+    true
+}
+
+fn nq_call(i: usize, rc: i64) -> i64 {
+    NQ_RC[i].store(rc, Ordering::Release);
+    rc
+}
+
+fn nq_look() -> Option<(Key, u32)> {
+    Some((NQ_COND_KEY, NQ_COND.load(Ordering::Acquire)))
+}
+
+fn nq_owner(_: usize) {
+    NQ_TIDS[0].store(azos_sched::scheduler::current_task_tid(), Ordering::Release);
+    let lock = KvaWord(&NQ_LOCK);
+    if !nq_until(|| NQ_GO.load(Ordering::Acquire)) {
+        return;
+    }
+    let held = nq_call(0, pi_call_key(NQ_LOCK_KEY, &lock, Names::Native, PiCmd::Lock { deadline: None })) == 0;
+    NQ_HELD.store(true, Ordering::Release);
+    let filed = || azos_sched::futex_table::TABLE.lock_irqsave().waiters_on(NQ_COND_KEY) == 1;
+    if held {
+        if nq_until(filed) {
+            NQ_COND.store(1, Ordering::Release);
+            nq_call(1, azos_sched::futex::cmp_requeue_pi(&nq_look, &|| false, NQ_LOCK_KEY, 0, 1, &lock, Names::Native));
+            NQ_PROXIED.store(azos_sched::futex_table::TABLE.lock_irqsave().proxied(), Ordering::Release);
+        }
+        nq_call(2, pi_call_key(NQ_LOCK_KEY, &lock, Names::Native, PiCmd::Unlock));
+    }
+    NQ_DONE.fetch_add(1, Ordering::AcqRel);
+    nq_until(|| false);
+}
+
+fn nq_waiter(_: usize) {
+    NQ_TIDS[1].store(azos_sched::scheduler::current_task_tid(), Ordering::Release);
+    let lock = KvaWord(&NQ_LOCK);
+    if !nq_until(|| NQ_HELD.load(Ordering::Acquire)) {
+        return;
+    }
+    let deadline = azos_time::now() + 10 * azos_time::TIMER_FREQ;
+    let rc = azos_sched::futex::wait_requeue_pi(&nq_look, &|| false, NQ_LOCK_KEY, 0, Some(deadline), &lock, Names::Native);
+    if nq_call(3, rc) == 0 {
+        let mine = azos_sched::classes::current().and_then(|i| azos_sync::pi_names::NAMES.native_of(i as wg::TaskId));
+        NQ_NAMED.store(mine.is_some() && pf::word_owner(NQ_LOCK.load(Ordering::Acquire)) == mine, Ordering::Release);
+        nq_call(4, pi_call_key(NQ_LOCK_KEY, &lock, Names::Native, PiCmd::Unlock));
+    }
+    NQ_DONE.fetch_add(1, Ordering::AcqRel);
+    nq_until(|| false);
+}
+
+azos_ktest::ktest_late! {
+    fn futex_requeue_pi_native_names() {
+        if !pf::ENABLED {
+            return Ok(());
+        }
+        let used = pf::states_in_use();
+        let _settled = Settled(used);
+        azos_sched::task_create_affinity("nq-owner", nq_owner, 0, OWNER_PRIO, -1);
+        azos_sched::task_create_affinity("nq-waiter", nq_waiter, 0, WAITER_PRIO, -1);
+        let started = crate::ktest::wait("the native requeue-PI tasks never started", || {
+            NQ_TIDS.iter().all(|t| t.load(Ordering::Acquire) != 0)
+        });
+        let [lead, member] = [0, 1].map(|i: usize| NQ_TIDS[i].load(Ordering::Acquire));
+        let grouped = started.is_ok() && azos_sched::group::ktest_group(lead, member);
+        NQ_GO.store(grouped, Ordering::Release);
+        let done = grouped && crate::ktest::until_for(12_000, || NQ_DONE.load(Ordering::Acquire) == 2);
+        NQ_FINISH.store(true, Ordering::Release);
+        if grouped {
+            azos_sched::group::ktest_ungroup(lead, member);
+        }
+        started?;
+        if !grouped {
+            return Err("the two tasks could not form a group");
+        }
+        if !done {
+            return Err("a native requeue-PI call never returned");
+        }
+        let rc = |i: usize| NQ_RC[i].load(Ordering::Acquire);
+        if (rc(0), rc(1)) != (0, 1) {
+            return Err("the lock or the signal of one waiter was refused");
+        }
+        if NQ_PROXIED.load(Ordering::Acquire) != 1 {
+            return Err("the signalled waiter was not enqueued on the held lock");
+        }
+        if (rc(2), rc(3)) != (0, 0) || !NQ_NAMED.load(Ordering::Acquire) {
+            return Err("the unlock did not give the lock to the signalled waiter by its own name");
+        }
+        if rc(4) != 0 || NQ_LOCK.load(Ordering::Acquire) != 0 {
+            return Err("the waiter could not unlock what it was given");
+        }
+        Ok(())
+    }
+}

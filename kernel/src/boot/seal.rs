@@ -5,19 +5,73 @@
 
 use azos_records::kprintln;
 
-/// Tag the page-table pool and deny writes to it on this CPU. One CPU is up.
-#[cfg(feature = "pt-protection")]
+/// The second number of the page-table pool's record.
+#[cfg(any(feature = "pt-protection", feature = "pt-protection-asked"))]
+mod pt_why {
+    #[cfg(feature = "pt-protection")]
+    pub const KEY: u64 = 0;
+    #[cfg(feature = "pt-protection")]
+    pub const NO_KEY: u64 = 1;
+    #[cfg(not(feature = "pt-protection"))]
+    pub const HYPERVISOR: u64 = 2;
+    #[cfg(not(feature = "pt-protection"))]
+    pub const NO_ISA_KEY: u64 = 3;
+    #[cfg(feature = "pt-protection")]
+    pub const FAILED: u64 = 4;
+    #[cfg(not(feature = "pt-protection"))]
+    pub const OFF_BY_CONFIG: u64 = 5;
+    #[cfg(feature = "pt-protection")]
+    pub const SOFT_WINDOW: u64 = 6;
+    #[cfg(feature = "pt-protection")]
+    pub const POOL_LAYOUT: u64 = 7;
+}
+
+#[cfg(any(feature = "pt-protection", feature = "pt-protection-asked"))]
+
+/// Tag the page-table pool and deny writes to it on this CPU (one CPU is up), then record whether the posture's protection holds.
+#[cfg(any(feature = "pt-protection", feature = "pt-protection-asked"))]
 pub(crate) fn lock_pt_pool() {
-    use azos_mm::ptprot::Engaged;
-    match azos_mm::vmm::engage_pt_protection() {
-        Engaged::Locked { pages } => kprintln!("[MM] page tables: kernel-root tables write-protected ({} pool pages in use; user roots and DMA not covered)", pages),
-        Engaged::SoftLocked { pages, remote } => kprintln!(
-            "[MM] page tables: kernel-root tables read-only behind a software window ({} pool pages in use; {}; bug hardening, user roots and DMA not covered)",
-            pages, if remote { "every CPU flushed at close" } else { "holds on the writing CPU only on SMP" }),
-        Engaged::NoKey => kprintln!("[MM] page tables: kernel-root tables in use, not protected (no supervisor key on this CPU, software window off)"),
-        Engaged::LockFailed => azos_records::kerr!("[MM] page tables: kernel-root tables NOT protected: the CPU has the supervisor key but denying writes to it did not take"),
-        Engaged::Untaggable => azos_records::kerr!("[MM] page tables: kernel-root tables NOT protected: a pool page is not a 4 KiB leaf of the direct map"),
-    }
+    #[cfg(feature = "pt-protection")]
+    let (why, active) = {
+        use azos_mm::ptprot::Engaged;
+        match azos_mm::vmm::engage_pt_protection() {
+            Engaged::Locked { pages } => {
+                kprintln!("[MM] page tables: kernel-root tables write-protected ({} pool pages in use; user roots and DMA not covered)", pages);
+                (pt_why::KEY, true)
+            }
+            Engaged::SoftLocked { pages, remote } => {
+                kprintln!(
+                    "[MM] page tables: kernel-root tables read-only behind a software window ({} pool pages in use; {}; bug hardening, user roots and DMA not covered)",
+                    pages, if remote { "every CPU flushed at close" } else { "holds on the writing CPU only on SMP" });
+                (pt_why::SOFT_WINDOW, true)
+            }
+            Engaged::NoKey => {
+                kprintln!("[MM] page tables: kernel-root tables in use, not protected (no supervisor key on this CPU, software window off)");
+                (pt_why::NO_KEY, false)
+            }
+            Engaged::LockFailed => {
+                azos_records::kerr!("[MM] page tables: kernel-root tables NOT protected: the CPU has the supervisor key but denying writes to it did not take");
+                (pt_why::FAILED, false)
+            }
+            Engaged::Untaggable => {
+                azos_records::kerr!("[MM] page tables: kernel-root tables NOT protected: a pool page is not a 4 KiB leaf of the direct map");
+                (pt_why::POOL_LAYOUT, false)
+            }
+        }
+    };
+    #[cfg(not(feature = "pt-protection"))]
+    let (why, active) = {
+        use super::isa::{ISA_AARCH64, ISA_CODE, ISA_RISCV64};
+        let why = if ISA_CODE == ISA_RISCV64 {
+            pt_why::NO_ISA_KEY
+        } else if ISA_CODE == ISA_AARCH64 && cfg!(feature = "hv") {
+            pt_why::HYPERVISOR
+        } else {
+            pt_why::OFF_BY_CONFIG
+        };
+        (why, false)
+    };
+    super::isa::record_hardening(super::isa::Guard::PageTablePool, why, active);
 }
 
 /// Seal, remap read-only, and read the table back.

@@ -8,12 +8,11 @@ crates/core/abi/src/cap.rs	5
 crates/core/bytepipe/src/lib.rs	8
 crates/core/common/src/hook.rs	4
 crates/core/common/src/wcet.rs	2
-crates/core/config/src/lib.rs	8
 crates/core/limits/core/src/nospec.rs	4
 crates/core/rings/src/log.rs	9
 crates/core/rings/src/queue.rs	4
 crates/core/rings/src/region/bytes.rs	6
 crates/core/rings/src/region/mod.rs	5
-crates/core/rings/src/region/record.rs	37
+crates/core/rings/src/region/record.rs	36
 crates/core/rings/src/region/stream.rs	10
 crates/core/rings/src/region/trace.rs	2

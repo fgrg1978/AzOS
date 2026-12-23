@@ -3,7 +3,6 @@
 //! A same-filled word is one index entry. Over `max_pct` is `Packed::Skip` and stays resident until touched. The AES-128-CTR nonce is drawn once per blob and never reused. CTR is not authenticated. Swap authenticates the segment.
 //! The lock covers the index and the copies. Compression runs outside it. `fetch` leaves the entry, so two faults may restore, and the first install calls `remove`. No I/O under the pool lock. A segment holding a pinned Domain's page is never picked.
 
-use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::slot::{PageMarker, PageWords};
@@ -101,11 +100,11 @@ pub enum Error {
 /// it back. The kernel's is page-allocator frames; the host tests' is the
 /// heap.
 pub trait Backing {
-    /// `bytes` (a multiple of the page size) of memory aligned to at least 8,
-    /// exclusively the caller's until [`free`](Backing::free).
-    fn alloc(&self, bytes: usize) -> Option<NonNull<u8>>;
-    /// Give back what [`alloc`](Backing::alloc) returned for `bytes`.
-    fn free(&self, p: NonNull<u8>, bytes: usize);
+    /// `bytes` (a multiple of the page size) of memory, the caller's alone
+    /// until [`free`](Backing::free).
+    fn alloc(&self, bytes: usize) -> Option<&'static mut [u8]>;
+    /// Give back what [`alloc`](Backing::alloc) returned.
+    fn free(&self, seg: &'static mut [u8]);
 }
 
 /// Nonces: one per blob, from one counter for the whole system, so no two
@@ -246,14 +245,30 @@ impl Blob {
     }
 }
 
-#[derive(Clone, Copy)]
 struct Segment {
-    /// Null: the slot is free.
-    base: *mut u8,
+    /// `None`: the slot is free.
+    mem: Option<&'static mut [u8]>,
     /// Bytes used from the front: live blobs and holes.
     fill: u32,
     /// Bytes of live blobs (with headers).
     live: u32,
+}
+
+impl Segment {
+    const FREE: Segment = Segment { mem: None, fill: 0, live: 0 };
+
+    fn is_free(&self) -> bool {
+        self.mem.is_none()
+    }
+
+    /// Empty for a free slot.
+    fn bytes(&self) -> &[u8] {
+        self.mem.as_deref().unwrap_or(&[])
+    }
+
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        self.mem.as_deref_mut().unwrap_or(&mut [])
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -410,23 +425,6 @@ pub struct Pool<
     swacct: [Acct; SWOWNERS],
 }
 
-// SAFETY: the segments are memory the pool owns exclusively (the `Backing`
-// contract); nothing else holds their pointers.
-unsafe impl<
-        B: Backing + Send,
-        const E: usize,
-        const SLOTS: usize,
-        const SEGS: usize,
-        const OWNERS: usize,
-        const SEG: usize,
-        const QUOTA: u32,
-        const SW: usize,
-        const SWOWNERS: usize,
-        const SWQ: u32,
-    > Send for Pool<B, E, SLOTS, SEGS, OWNERS, SEG, QUOTA, SW, SWOWNERS, SWQ>
-{
-}
-
 impl<
         B: Backing,
         const E: usize,
@@ -460,7 +458,7 @@ impl<
             blob_free: 0,
             blob_hwm: 0,
             n_blobs: 0,
-            segs: [Segment { base: core::ptr::null_mut(), fill: 0, live: 0 }; SEGS],
+            segs: [const { Segment::FREE }; SEGS],
             n_segs: 0,
             open: 0,
             acct: [Acct { used: 0, limit: 0 }; OWNERS],
@@ -629,9 +627,7 @@ impl<
     /// A copy of the 8 bytes at `off` in segment `s`.
     fn header(&self, s: usize, off: usize) -> (u32, u32) {
         let mut h = [0u8; HDR];
-        // SAFETY: `off + HDR` is within the bytes written to the segment
-        // (`s.fill`), which lie inside its allocation.
-        unsafe { core::ptr::copy_nonoverlapping(self.segs[s].base.add(off), h.as_mut_ptr(), HDR) };
+        h.copy_from_slice(&self.segs[s].bytes()[off..off + HDR]);
         (u32::from_le_bytes([h[0], h[1], h[2], h[3]]), u32::from_le_bytes([h[4], h[5], h[6], h[7]]))
     }
 
@@ -639,8 +635,7 @@ impl<
         let mut h = [0u8; HDR];
         h[..4].copy_from_slice(&idx.to_le_bytes());
         h[4..].copy_from_slice(&len.to_le_bytes());
-        // SAFETY: the caller reserved `off..off + HDR` inside the segment.
-        unsafe { core::ptr::copy_nonoverlapping(h.as_ptr(), self.segs[s].base.add(off), HDR) };
+        self.segs[s].bytes_mut()[off..off + HDR].copy_from_slice(&h);
     }
 
     /// Is the blob record `idx` the live blob stored at `off` of segment `s`
@@ -657,7 +652,7 @@ impl<
         for k in 0..SEGS {
             let s = (self.open + k) % SEGS;
             let g = &self.segs[s];
-            if !g.base.is_null() && s + 1 != self.leaving && SEG - g.fill as usize >= foot {
+            if !g.is_free() && s + 1 != self.leaving && SEG - g.fill as usize >= foot {
                 self.open = s;
                 return Some((s, g.fill as usize));
             }
@@ -672,18 +667,17 @@ impl<
         if self.n_segs + self.inbound as usize + held as usize >= SEGS {
             return false;
         }
-        let Some(s) = (0..SEGS).find(|&s| self.segs[s].base.is_null()) else { return false };
-        let Some(p) = self.backing.alloc(SEG) else { return false };
-        self.segs[s] = Segment { base: p.as_ptr(), fill: 0, live: 0 };
+        let Some(s) = (0..SEGS).find(|&s| self.segs[s].is_free()) else { return false };
+        let Some(mem) = self.backing.alloc(SEG) else { return false };
+        self.segs[s] = Segment { mem: Some(mem), fill: 0, live: 0 };
         self.n_segs += 1;
         true
     }
 
     fn release_segment(&mut self, s: usize) {
-        if let Some(p) = NonNull::new(self.segs[s].base) {
-            self.backing.free(p, SEG);
+        if let Some(mem) = core::mem::replace(&mut self.segs[s], Segment::FREE).mem {
+            self.backing.free(mem);
         }
-        self.segs[s] = Segment { base: core::ptr::null_mut(), fill: 0, live: 0 };
         self.n_segs -= 1;
     }
 
@@ -753,8 +747,7 @@ impl<
             }
             if self.is_live_at(idx, s, rd, len) {
                 if wr != rd {
-                    // SAFETY: both ranges lie below `fill`; `copy` handles the overlap.
-                    unsafe { core::ptr::copy(self.segs[s].base.add(rd), self.segs[s].base.add(wr), foot) };
+                    self.segs[s].bytes_mut().copy_within(rd..rd + foot, wr);
                     self.blobs[idx as usize].off = wr as u32;
                 }
                 wr += foot;
@@ -777,15 +770,14 @@ impl<
             }
             if self.is_live_at(idx, v, rd, len) {
                 let Some(w) = (0..SEGS).find(|&w| {
-                    w != v && !self.segs[w].base.is_null() && w + 1 != self.leaving
+                    w != v && !self.segs[w].is_free() && w + 1 != self.leaving
                         && SEG - self.segs[w].fill as usize >= foot
                 }) else {
                     return false;
                 };
                 let at = self.segs[w].fill as usize;
-                // SAFETY: two different segments; the destination range lies
-                // below `SEG` (checked above) and the source below `fill`.
-                unsafe { core::ptr::copy_nonoverlapping(self.segs[v].base.add(rd), self.segs[w].base.add(at), foot) };
+                let Ok([from, to]) = self.segs.get_disjoint_mut([v, w]) else { return false };
+                to.bytes_mut()[at..at + foot].copy_from_slice(&from.bytes()[rd..rd + foot]);
                 self.segs[w].fill += foot as u32;
                 self.segs[w].live += foot as u32;
                 self.segs[v].live -= foot as u32;
@@ -808,19 +800,19 @@ impl<
     /// segments (to the backing) and tail space; moves ciphertext only.
     pub fn compact(&mut self) {
         for s in 0..SEGS {
-            if !self.segs[s].base.is_null() && s + 1 != self.leaving {
+            if !self.segs[s].is_free() && s + 1 != self.leaving {
                 self.slide(s);
             }
         }
         while self.n_segs > 1 {
             let Some(v) = (0..SEGS)
-                .filter(|&s| !self.segs[s].base.is_null() && s + 1 != self.leaving)
+                .filter(|&s| !self.segs[s].is_free() && s + 1 != self.leaving)
                 .min_by_key(|&s| self.segs[s].live)
             else {
                 return;
             };
             let room: usize = (0..SEGS)
-                .filter(|&w| w != v && !self.segs[w].base.is_null() && w + 1 != self.leaving)
+                .filter(|&w| w != v && !self.segs[w].is_free() && w + 1 != self.leaving)
                 .map(|w| SEG - self.segs[w].fill as usize)
                 .sum();
             if room < self.segs[v].live as usize || !self.evacuate(v) {
@@ -891,8 +883,7 @@ impl<
         };
         self.n_blobs += 1;
         self.put_header(s, off, idx, ct.len() as u32);
-        // SAFETY: `reserve` found `foot` bytes free at `off`.
-        unsafe { core::ptr::copy_nonoverlapping(ct.as_ptr(), self.segs[s].base.add(off + HDR), ct.len()) };
+        self.segs[s].bytes_mut()[off + HDR..off + foot].copy_from_slice(ct);
         let g = &mut self.segs[s];
         g.fill = (off + foot) as u32;
         g.live += foot as u32;
@@ -917,10 +908,8 @@ impl<
                 if out.len() < len || self.is_parked(b.seg) {
                     return None;
                 }
-                // SAFETY: a live blob's bytes lie inside its segment, below `fill`.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(self.segs[b.seg as usize].base.add(b.off as usize + HDR), out.as_mut_ptr(), len)
-                };
+                let at = b.off as usize + HDR;
+                out[..len].copy_from_slice(&self.segs[b.seg as usize].bytes()[at..at + len]);
                 Fetched::Blob { len, nonce: b.nonce }
             }
         };
@@ -1034,6 +1023,15 @@ impl<
         self.swap_cap != 0
     }
 
+    /// Take the swap area away. Refused (`false`, unchanged) while a segment is parked in it or one is leaving: its bytes would be lost.
+    pub fn swap_detach(&mut self) -> bool {
+        if self.n_parked != 0 || self.leaving != 0 {
+            return false;
+        }
+        self.swap_cap = 0;
+        true
+    }
+
     /// How the area's slots stand: the count, the free ones, and the
     /// distance to the highest parked one (see [`SwapSlots`]).
     pub fn swap_slots(&self) -> SwapSlots {
@@ -1122,8 +1120,8 @@ impl<
         let (mut saw_pinned, mut saw_quota) = (false, false);
         for k in 1..=SEGS {
             let s = (self.hand + k) % SEGS;
-            let g = self.segs[s];
-            if g.base.is_null() || g.live == 0 || (g.live as usize) * 100 < SEG * SWAP_FULL_PCT {
+            let g = &self.segs[s];
+            if g.is_free() || g.live == 0 || (g.live as usize) * 100 < SEG * SWAP_FULL_PCT {
                 continue;
             }
             if held[s] {
@@ -1154,12 +1152,11 @@ impl<
     /// medium, after the caller encrypts it.
     pub fn swap_stage(&self, pick: &SwapPick, dst: &mut [u8]) -> Result<(), Error> {
         let g = &self.segs[pick.seg];
-        if self.leaving != pick.seg + 1 || g.base.is_null() || dst.len() != SEG {
+        if self.leaving != pick.seg + 1 || g.is_free() || dst.len() != SEG {
             return Err(Error::Gone);
         }
         let n = g.fill as usize;
-        // SAFETY: the segment's bytes below `fill` are written, within its allocation.
-        unsafe { core::ptr::copy_nonoverlapping(g.base, dst.as_mut_ptr(), n) };
+        dst[..n].copy_from_slice(&g.bytes()[..n]);
         dst[n..].fill(0);
         Ok(())
     }
@@ -1297,7 +1294,7 @@ impl<
     /// [`swap_in_commit`](Self::swap_in_commit) or [`swap_in_abort`](Self::swap_in_abort).
     /// `Err(Gone)`: no longer `sw`. `Err(Busy)`: another is coming back.
     /// `Err(Full)`: no resident slot or no memory.
-    pub fn swap_in_begin(&mut self, sw: &Swapped) -> Result<NonNull<u8>, Error> {
+    pub fn swap_in_begin(&mut self, sw: &Swapped) -> Result<&'static mut [u8], Error> {
         match self.parked.get(sw.slot) {
             Some(p) if p.live != 0 && p.gen == sw.gen => {}
             _ => return Err(Error::Gone),
@@ -1324,18 +1321,18 @@ impl<
     /// `buf` holds `sw`'s segment (verified and decrypted): make it resident and
     /// give the slot back. Bytes return to the pool ledger unconditionally: a
     /// fault is never refused for quota. `Err(Gone)`: its pages left; `buf` is freed.
-    pub fn swap_in_commit(&mut self, sw: &Swapped, buf: NonNull<u8>) -> Result<(), Error> {
+    pub fn swap_in_commit(&mut self, sw: &Swapped, buf: &'static mut [u8]) -> Result<(), Error> {
         self.inbound = false;
         let p = self.parked.get(sw.slot).copied();
         let Some(p) = p.filter(|p| p.live != 0 && p.gen == sw.gen) else {
-            self.backing.free(buf, SEG);
+            self.backing.free(buf);
             return Err(Error::Gone);
         };
-        let Some(s) = (0..SEGS).find(|&s| self.segs[s].base.is_null()) else {
-            self.backing.free(buf, SEG);
+        let Some(s) = (0..SEGS).find(|&s| self.segs[s].is_free()) else {
+            self.backing.free(buf);
             return Err(Error::Full);
         };
-        self.segs[s] = Segment { base: buf.as_ptr(), fill: p.fill, live: p.live };
+        self.segs[s] = Segment { mem: Some(buf), fill: p.fill, live: p.live };
         self.n_segs += 1;
         let here = (SEGS + sw.slot) as u16;
         for i in 0..self.blob_hwm as usize {
@@ -1355,9 +1352,9 @@ impl<
     }
 
     /// The read or the verification failed: free the buffer and the held slot.
-    pub fn swap_in_abort(&mut self, buf: NonNull<u8>) {
+    pub fn swap_in_abort(&mut self, buf: &'static mut [u8]) {
         self.inbound = false;
-        self.backing.free(buf, SEG);
+        self.backing.free(buf);
     }
 
     /// Pages held.
@@ -1421,10 +1418,33 @@ pub fn run_storm<R: Reclaimee>(
     page_bytes: u32,
 ) -> Result<StormRecord, NoStorm> {
     b.storm_begin(locked, rt_hart)?;
+    drive(b, r, max_steps, u32::MAX, page_bytes)
+}
+
+/// A storm for system-wide pressure: it opens whatever the Domain's own charge, and stops after `quota` pages, at the Domain's
+/// `low` (a Domain with no limit has none), or like [`run_storm`] otherwise.
+pub fn run_global_storm<R: Reclaimee>(
+    b: &PageBudget,
+    r: &mut R,
+    locked: bool,
+    rt_hart: bool,
+    quota: u32,
+    max_steps: u32,
+    page_bytes: u32,
+) -> Result<StormRecord, NoStorm> {
+    b.storm_begin_global(locked, rt_hart)?;
+    if cfg!(feature = "storm-own-limit-only-canary") && !b.over_high() {
+        let _ = b.storm_end(page_bytes);
+        return Err(NoStorm::BelowHigh);
+    }
+    drive(b, r, max_steps, quota, page_bytes)
+}
+
+fn drive<R: Reclaimee>(b: &PageBudget, r: &mut R, max_steps: u32, quota: u32, page_bytes: u32) -> Result<StormRecord, NoStorm> {
     let mut steps = 0;
     let mut full = false;
     let mut refused = false;
-    while steps < max_steps && b.reclaim_target() != 0 {
+    while steps < max_steps && b.reclaim_target() != 0 && b.storm_stored() < quota {
         steps += 1;
         let Some(v) = r.next() else { break };
         if !r.unmap(v) {

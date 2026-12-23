@@ -5,7 +5,7 @@
 //! Absolute numbers mean little under QEMU TCG; the differences between lanes show where the
 //! time goes:
 //!
-//!   floor        `getpid()`                - trap in, dispatch, trap out; no capability, no copy.
+//!   floor        `null_call()`             - trap in, dispatch, trap out; no capability, no copy.
 //!   typed-hit    `sensor(IMU)` read        - + the v2 call on the `sensor` endpoint (capability
 //!                                            resolved in the task's own table, served in place)
 //!                                            + a 24-byte record copied out.
@@ -75,7 +75,7 @@ fn counter_hz() -> u64 {
 #[inline(always)]
 fn rdtime() -> u64 {
     let t: u64;
-    // aarch64 twin: `cntvct_el0`, the generic timer's virtual counter (see `read_time_csr` in libsys).
+    // aarch64 twin: `cntvct_el0`, the generic timer's virtual counter (see `counter` in libsys).
     #[cfg(target_arch = "riscv64")]
     unsafe { core::arch::asm!("rdtime {}", out(reg) t, options(nomem, nostack)) };
     #[cfg(target_arch = "aarch64")]
@@ -126,12 +126,12 @@ pub extern "C" fn _start() -> ! {
     let mut left = MotorClient::new(Regs(left_ep));
 
     // Warm up: first-touch page faults and I-cache misses are nobody's cost.
-    for _ in 0..64 { let _ = sys::domain::self_id(); }
+    for _ in 0..64 { let _ = azos_lx_sys::null_call(); }
 
     let t0 = rdtime();
-    for _ in 0..N { let _ = sys::domain::self_id(); }
+    for _ in 0..N { let _ = azos_lx_sys::null_call(); }
     let floor = rdtime() - t0;
-    report(b"floor      getpid()        ", floor);
+    report(b"floor      null_call()     ", floor);
 
     let mut imu = [0u8; 24];
     let t0 = rdtime();

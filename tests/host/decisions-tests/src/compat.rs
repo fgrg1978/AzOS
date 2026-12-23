@@ -36,7 +36,7 @@ fn slices(v: &[[u8; COMPACT_BYTES]]) -> Vec<&[u8]> {
     v.iter().map(|b| &b[..]).collect()
 }
 
-/// A later minor of both forms decodes to what this format knows. The full form's minor nibble and reserved bytes are not read, an unknown receipt part is left out, and the word form's reserved bits (a later interface level's field) are not read.
+/// A later minor of both forms decodes to what this format knows. The full form's minor nibble is not read, an origin or tier outside its closed list reads as unset in the full and the word form, and an unknown receipt part is left out.
 /// **Canary** `canary-decision-exact-version`: the later minor is refused, red.
 #[test]
 fn compat_a_later_minor_of_either_form_decodes_what_it_knows() {

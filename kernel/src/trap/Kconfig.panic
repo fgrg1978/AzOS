@@ -41,9 +41,10 @@ choice
           the ordinary exit path); the global panic flag is NOT set, the
           actuators are NOT stopped, the other harts keep running and the
           crash counter (boot-loop detection) is not raised. The record still
-          goes to the RAM pstore and /fat/CRASH.LOG, marked CONTAINED. The
-          flight controller then flies its own Land and, after
-          PANIC_CONTAIN_LAND_MS, Disarm; it never resets.
+          goes to the RAM pstore and /fat/CRASH.LOG, marked CONTAINED. A
+          drone in the air then lands and keeps its motors on until a person
+          stops them, as in every other landing; one that never left the
+          ground disarms at once. It never resets.
 
           Every panic that fails the predicate takes the reset path, as
           under Reset, and prints the reason. A fault on the control loop
@@ -51,23 +52,12 @@ choice
           and the external ESC/FC failsafe is the backstop.
 
           Cost: kernel .text over Reset, for the contain path and
-          flight-ctrl's Land/Disarm sequence. Reset itself carries the
+          flight-ctrl's landing request. Reset itself carries the
           predicate captured on every panic, the safety-task registry and the
           Mutex held count. Every Mutex acquisition and release does one more
           atomic add on a per-TID table.
 
 endchoice
-
-config PANIC_CONTAIN_LAND_MS
-    int "Contained panic: Land duration before Disarm (ms)"
-    range 100 600000
-    default 5000
-    help
-      After a contained kernel panic the flight controller (if armed) flies
-      Land for this long, then disarms. There is no touchdown detection in
-      the flight controller, so the descent is time-bounded: set it to the
-      worst-case time to descend from the vehicle's operating altitude at
-      the Land throttle. Read only when PANIC_POLICY_CONTAIN is set.
 
 config PANIC_QUIESCE
     bool "Panic: stop the other CPUs and own the console before the report"

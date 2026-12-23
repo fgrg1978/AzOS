@@ -6,8 +6,8 @@
 # path	sites
 crates/drivers/block/src/ahci.rs	12
 crates/drivers/block/src/blkdev.rs	1
-crates/drivers/block/src/dwmshc.rs	11
-crates/drivers/block/src/mmc.rs	12
+crates/drivers/block/src/dwmshc.rs	9
+crates/drivers/block/src/mmc.rs	10
 crates/drivers/block/src/nvme.rs	34
 crates/drivers/block/src/queue.rs	14
 crates/drivers/block/src/write_observer.rs	4

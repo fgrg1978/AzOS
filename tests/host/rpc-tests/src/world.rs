@@ -116,12 +116,12 @@ pub trait Probe {
 
 #[derive(Clone)]
 pub enum Obj {
-    Ep { parent: Option<u32>, rights: u16, badge: u32, expiry: u64 },
-    Mem { data: Vec<u8>, parent: Option<u32>, expiry: u64 },
+    Ep { parent: Option<azos_abi::cap::HandleWord>, rights: u16, badge: u32, expiry: u64 },
+    Mem { data: Vec<u8>, parent: Option<azos_abi::cap::HandleWord>, expiry: u64 },
 }
 
 impl Obj {
-    fn parent(&self) -> Option<u32> {
+    fn parent(&self) -> Option<azos_abi::cap::HandleWord> {
         match self {
             Obj::Ep { parent, .. } | Obj::Mem { parent, .. } => *parent,
         }
@@ -136,6 +136,7 @@ impl Obj {
 /// What a call into the real service looked like to it.
 #[derive(Clone, Debug)]
 pub struct Seen {
+    pub label: u32,
     pub badge: u32,
     pub deadline: u64,
     pub clock_id: u32,
@@ -143,20 +144,20 @@ pub struct Seen {
     pub cap_modes: Vec<u8>,
     pub cap_rights: Vec<u16>,
     pub cap_expiry: Vec<u64>,
-    pub cap_handles: Vec<u32>,
+    pub cap_handles: Vec<azos_abi::cap::HandleWord>,
 }
 
 pub struct HostState {
     pub off: u64,
     pub clock: Rc<Cell<u64>>,
-    pub objs: HashMap<u32, Obj>,
-    next: u32,
-    pub eps: HashMap<u32, u32>,
+    pub objs: HashMap<azos_abi::cap::HandleWord, Obj>,
+    next: azos_abi::cap::HandleWord,
+    pub eps: HashMap<u32, azos_abi::cap::HandleWord>,
     pub calls: Vec<Seen>,
-    pub derives: Vec<(u32, u32, u16, u32, u64)>,
+    pub derives: Vec<(azos_abi::cap::HandleWord, azos_abi::cap::HandleWord, u16, u32, u64)>,
     /// Caveats of each warrant (`kind`, `argument`): the source's, then the derive's, as the kernel keeps them. A `QUOTA` argument is the uses left.
-    pub caveats: HashMap<u32, Vec<(u8, u64)>>,
-    pub closed: Vec<u32>,
+    pub caveats: HashMap<azos_abi::cap::HandleWord, Vec<(u8, u64)>>,
+    pub closed: Vec<azos_abi::cap::HandleWord>,
     pub log: String,
     /// The service behind the endpoint is dead: the kernel completes a call with `PeerDied`.
     pub dead: bool,
@@ -167,7 +168,7 @@ pub struct HostState {
     pub mem_fail_after: Option<u32>,
     /// A freed handle number is handed out again, the lowest first. The kernel reuses table slots, and a handle closed twice may close another object.
     pub recycle: bool,
-    base: u32,
+    base: azos_abi::cap::HandleWord,
     /// This node's static key (`None`: the host holds none).
     pub sk: Option<[u8; 32]>,
     /// Ephemeral keys handed out so far (each one is different).
@@ -183,7 +184,7 @@ impl HostState {
         self.clock.get() + self.off
     }
 
-    pub fn alloc(&mut self, o: Obj) -> u32 {
+    pub fn alloc(&mut self, o: Obj) -> azos_abi::cap::HandleWord {
         let h = if self.recycle {
             (self.base + 1..).find(|h| !self.objs.contains_key(h)).unwrap()
         } else {
@@ -194,18 +195,18 @@ impl HostState {
         h
     }
 
-    pub fn new_mem(&mut self, data: Vec<u8>) -> u32 {
+    pub fn new_mem(&mut self, data: Vec<u8>) -> azos_abi::cap::HandleWord {
         self.alloc(Obj::Mem { data, parent: None, expiry: 0 })
     }
 
     /// `h` is held and has not lapsed.
-    pub fn alive(&self, h: u32) -> bool {
+    pub fn alive(&self, h: azos_abi::cap::HandleWord) -> bool {
         self.objs.get(&h).is_some_and(|o| o.expiry() == 0 || o.expiry() > self.now())
     }
 
     /// The kernel's resolve of warrant `h` for a call that names no op, so an `OP_MASK` is never discharged. `NODE` and `DECLASSIFY` have no evaluator and refuse.
     /// A spent `QUOTA` refuses. A use takes one count from each `QUOTA`, last.
-    pub fn gate(&mut self, h: u32) -> bool {
+    pub fn gate(&mut self, h: azos_abi::cap::HandleWord) -> bool {
         let Some(list) = self.caveats.get_mut(&h) else { return true };
         if list.iter().any(|&(k, a)| matches!(k, cav::OP_MASK | cav::NODE | cav::DECLASSIFY) || (k == cav::QUOTA && a == 0)) {
             return false;
@@ -214,11 +215,11 @@ impl HostState {
         true
     }
 
-    pub fn children(&self, h: u32) -> Vec<u32> {
+    pub fn children(&self, h: azos_abi::cap::HandleWord) -> Vec<azos_abi::cap::HandleWord> {
         self.objs.iter().filter(|(_, o)| o.parent() == Some(h)).map(|(k, _)| *k).collect()
     }
 
-    pub fn close_tree(&mut self, h: u32) {
+    pub fn close_tree(&mut self, h: azos_abi::cap::HandleWord) {
         for c in self.children(h) {
             self.close_tree(c);
         }
@@ -229,14 +230,14 @@ impl HostState {
     }
 
     /// The warrants (endpoint children) held.
-    pub fn warrants(&self) -> Vec<u32> {
-        let mut v: Vec<u32> = self.objs.iter().filter(|(_, o)| matches!(o, Obj::Ep { parent: Some(_), .. })).map(|(k, _)| *k).collect();
+    pub fn warrants(&self) -> Vec<azos_abi::cap::HandleWord> {
+        let mut v: Vec<azos_abi::cap::HandleWord> = self.objs.iter().filter(|(_, o)| matches!(o, Obj::Ep { parent: Some(_), .. })).map(|(k, _)| *k).collect();
         v.sort();
         v
     }
 
-    pub fn mems(&self) -> Vec<u32> {
-        let mut v: Vec<u32> = self.objs.iter().filter(|(_, o)| matches!(o, Obj::Mem { .. })).map(|(k, _)| *k).collect();
+    pub fn mems(&self) -> Vec<azos_abi::cap::HandleWord> {
+        let mut v: Vec<azos_abi::cap::HandleWord> = self.objs.iter().filter(|(_, o)| matches!(o, Obj::Mem { .. })).map(|(k, _)| *k).collect();
         v.sort();
         v
     }
@@ -300,11 +301,11 @@ impl Host for FakeHost {
     fn log(&mut self, line: &[u8]) {
         self.st.borrow_mut().log.push_str(&String::from_utf8_lossy(line));
     }
-    fn endpoint(&mut self, index: u32) -> Option<u32> {
+    fn endpoint(&mut self, index: u32) -> Option<azos_abi::cap::HandleWord> {
         let st = self.st.borrow();
         st.eps.get(&index).copied().filter(|h| st.objs.contains_key(h))
     }
-    fn derive(&mut self, ep: u32, rights: u16, badge: u32, expiry_ns: u64, caveats: &[Caveat]) -> Result<u32, i64> {
+    fn derive(&mut self, ep: azos_abi::cap::HandleWord, rights: u16, badge: u32, expiry_ns: u64, caveats: &[Caveat]) -> Result<azos_abi::cap::HandleWord, i64> {
         let mut st = self.st.borrow_mut();
         let now = st.now();
         let Some(Obj::Ep { rights: pr, badge: pb, expiry: pe, .. }) = st.objs.get(&ep).cloned() else {
@@ -321,8 +322,14 @@ impl Host for FakeHost {
             return Err(Status::Deadline.to_syscall_ret());
         }
         // `ENDPOINT_DERIVE`: at most the kernel's count, of kinds it knows.
-        if caveats.len() > CAVEATS_MAX {
+        if caveats.len() > azos_abi::invoke::ENDPOINT_DERIVE_CAVEATS_MAX {
             return Err(Status::Invalid.to_syscall_ret());
+        }
+        if caveats.iter().any(|c| azos_abi::cap::caveat::reserved_for_derive(c.kind)) {
+            return Err(Status::Invalid.to_syscall_ret());
+        }
+        if st.caveats.get(&ep).map_or(0, Vec::len) + caveats.len() > CAVEATS_MAX {
+            return Err(Status::TableFull.to_syscall_ret());
         }
         if caveats.iter().any(|c| !cav::known(c.kind)) {
             return Err(Status::CapPerms.to_syscall_ret());
@@ -338,10 +345,10 @@ impl Host for FakeHost {
         st.caveats.insert(h, list);
         Ok(h)
     }
-    fn close(&mut self, h: u32) {
+    fn close(&mut self, h: azos_abi::cap::HandleWord) {
         self.st.borrow_mut().close_tree(h);
     }
-    fn call(&mut self, ep: u32, msg: &mut MsgDesc) -> i64 {
+    fn call(&mut self, ep: azos_abi::cap::HandleWord, msg: &mut MsgDesc) -> i64 {
         let mut req = *msg;
         {
             let mut st = self.st.borrow_mut();
@@ -360,6 +367,7 @@ impl Host for FakeHost {
                 return Status::Refused.to_syscall_ret();
             }
             let mut seen = Seen {
+                label: msg.label,
                 badge,
                 deadline: msg.deadline,
                 clock_id: msg.clock_id,
@@ -374,18 +382,18 @@ impl Host for FakeHost {
                 seen.cap_modes.push(c.mode);
                 seen.cap_rights.push(c.rights);
                 seen.cap_expiry.push(c.expiry_ns);
-                seen.cap_handles.push(c.handle);
+                seen.cap_handles.push(c.handle_word().unwrap());
                 // The kernel's DUP: a child of the sender's object for the server.
                 if c.mode == CAP_MODE_DUP {
-                    let Some(Obj::Mem { data, expiry, .. }) = st.objs.get(&c.handle).cloned() else {
+                    let Some(Obj::Mem { data, expiry, .. }) = st.objs.get(&c.handle_word().unwrap()).cloned() else {
                         return Status::CapKind.to_syscall_ret();
                     };
                     let e = match (expiry, c.expiry_ns) {
                         (0, e) | (e, 0) => e,
                         (a, b) => a.min(b),
                     };
-                    let child = st.alloc(Obj::Mem { data, parent: Some(c.handle), expiry: e });
-                    req.caps[k].handle = child;
+                    let child = st.alloc(Obj::Mem { data, parent: c.handle_word(), expiry: e });
+                    req.caps[k].handle = child as u64;
                 }
             }
             st.calls.push(seen);
@@ -403,21 +411,21 @@ impl Host for FakeHost {
             let mut st = self.st.borrow_mut();
             for k in 0..rep.n_caps as usize {
                 let c = rep.caps[k];
-                if let Some(Obj::Mem { data, .. }) = st.objs.get(&c.handle).cloned() {
-                    rep.caps[k].handle = st.alloc(Obj::Mem { data, parent: Some(c.handle), expiry: c.expiry_ns });
+                if let Some(Obj::Mem { data, .. }) = st.objs.get(&c.handle_word().unwrap()).cloned() {
+                    rep.caps[k].handle = st.alloc(Obj::Mem { data, parent: c.handle_word(), expiry: c.expiry_ns }) as u64;
                 }
             }
         }
         *msg = rep;
         0
     }
-    fn mo_size(&mut self, h: u32) -> Option<usize> {
+    fn mo_size(&mut self, h: azos_abi::cap::HandleWord) -> Option<usize> {
         match self.st.borrow().objs.get(&h) {
             Some(Obj::Mem { data, .. }) => Some(data.len()),
             _ => None,
         }
     }
-    fn mo_read(&mut self, h: u32, out: &mut [u8]) -> Option<usize> {
+    fn mo_read(&mut self, h: azos_abi::cap::HandleWord, out: &mut [u8]) -> Option<usize> {
         match self.st.borrow().objs.get(&h) {
             Some(Obj::Mem { data, .. }) => {
                 let n = data.len().min(out.len());
@@ -427,7 +435,7 @@ impl Host for FakeHost {
             _ => None,
         }
     }
-    fn mo_create(&mut self, data: &[u8]) -> Result<u32, i64> {
+    fn mo_create(&mut self, data: &[u8]) -> Result<azos_abi::cap::HandleWord, i64> {
         let mut st = self.st.borrow_mut();
         if st.mem_failures {
             return Err(Status::NoMemory.to_syscall_ret());
@@ -566,7 +574,7 @@ fn side(node: NodeId, cfg: Config, off: u64, clock: &Rc<Cell<u64>>, net: &Rc<Ref
         off,
         clock: clock.clone(),
         objs: HashMap::new(),
-        next: 100 * node,
+        next: 100 * node as azos_abi::cap::HandleWord,
         eps: HashMap::new(),
         calls: vec![],
         derives: vec![],
@@ -578,7 +586,7 @@ fn side(node: NodeId, cfg: Config, off: u64, clock: &Rc<Cell<u64>>, net: &Rc<Ref
         mem_failures: false,
         mem_fail_after: None,
         recycle: false,
-        base: 100 * node,
+        base: 100 * node as azos_abi::cap::HandleWord,
         sk: Some(sk(node)),
         ents: 0,
         key_reads: 0,
@@ -717,7 +725,7 @@ impl World {
         panic!("the call never finished");
     }
 
-    pub fn a_mem(&mut self, data: Vec<u8>) -> u32 {
+    pub fn a_mem(&mut self, data: Vec<u8>) -> azos_abi::cap::HandleWord {
         self.a.st.borrow_mut().new_mem(data)
     }
 
@@ -748,8 +756,8 @@ pub fn raw_req(id: u32, op: u16, words: &[u64]) -> MsgDesc {
     m
 }
 
-pub fn dup_cap(handle: u32) -> CapDesc {
-    CapDesc { handle, mode: azos_abi::ipc_msg::CAP_MODE_MOVE, _pad: 0, rights: 0, expiry_ns: 0 }
+pub fn dup_cap(handle: azos_abi::cap::HandleWord) -> CapDesc {
+    CapDesc { handle: handle as u64, mode: azos_abi::ipc_msg::CAP_MODE_MOVE, _pad: 0, rights: 3, _pad2: 0, expiry_ns: 0 }
 }
 
 /// A test double, not an engine: a static key and a channel to B from the public handshake, so a test chooses the frames B sees.

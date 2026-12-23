@@ -10,19 +10,23 @@
 #[cfg(target_has_atomic = "64")]
 mod log;
 #[cfg(target_has_atomic = "64")]
+mod log_slot;
+#[cfg(target_has_atomic = "64")]
 mod queue;
 #[cfg(target_has_atomic = "64")]
 pub mod region;
 #[cfg(feature = "stamp")]
 mod stamp;
 pub mod version;
+#[cfg(target_has_atomic = "64")]
+mod word;
 
 #[cfg(target_has_atomic = "64")]
 pub use log::{Log, Next, Reader, Writer};
 #[cfg(target_has_atomic = "64")]
 pub use queue::{Consumer, Full, Producer, Push, Queue};
 #[cfg(feature = "stamp")]
-pub use stamp::{GenCounter, Stamp, StampBook};
+pub use stamp::{Stamp, StampBook};
 
 /// Wake hook. `head` is how many items have been published. Must not block.
 pub trait Doorbell {
@@ -40,6 +44,10 @@ impl Doorbell for fn(u64) {
         self(head)
     }
 }
+
+/// A guard during whose life the task that holds it is not preempted. The writer of a [`Log`] of one
+/// slot shows one to publish: a reader that preempted it mid-store would wait for it for ever.
+pub trait NoPreempt {}
 
 #[repr(C, align(64))]
 pub struct Pad<T>(pub T);

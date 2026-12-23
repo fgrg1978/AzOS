@@ -8,7 +8,7 @@ config DRV_PS2
     depends on ARCH_X86_64
     default n if PRESET_MICROVM
     default n if HWCLASS_EMBEDDED
-    default n if USE_ROBOT || USE_INDUSTRIAL
+    default n if USE_ROBOT || USE_INDUSTRIAL || USE_AUTOMOTIVE
     default y
     help
       Kernel feature `ps2` (crates/drivers/input/src/ps2.rs over the pure

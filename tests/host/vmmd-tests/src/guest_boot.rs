@@ -201,6 +201,23 @@ fn rv_kernel() -> (Elf, Vec<u8>, Vec<u8>) {
     (elf, text, data)
 }
 
+/// No arguments is a guest without them, arguments that cannot be read is no guest.
+/// **Canary** `canary-args-unread`: the guest starts without them.
+#[test]
+fn unread_arguments_start_no_guest() {
+    let mut buf = [0u8; 32];
+    assert_eq!(life::read_args(Ok(None::<Bytes>), &mut buf), Ok(0));
+    let mut short_reads = Bytes::new(b"root=/dev/vda ro\nnot this\n".to_vec());
+    short_reads.chunk = 5;
+    assert_eq!(life::read_args(Ok(Some(short_reads)), &mut buf), Ok(16));
+    assert_eq!(&buf[..16], b"root=/dev/vda ro");
+    assert_eq!(life::read_args(Err::<Option<Bytes>, _>(()), &mut buf), Err(PrepareError::Args), "it does not open");
+    let mut torn = Bytes::new(b"root=/dev/vda ro\n".to_vec());
+    torn.chunk = 5;
+    torn.fail_at = Some(5);
+    assert_eq!(life::read_args(Ok(Some(torn)), &mut buf), Err(PrepareError::Args), "it ends half way");
+}
+
 #[test]
 fn segments_go_to_their_physical_addresses_and_bss_is_zero() {
     let (elf, text, data) = rv_kernel();
@@ -586,10 +603,29 @@ fn every_virtio_device_of_the_row_has_a_node_at_the_window_and_line_the_model_se
             .iter()
             .map(|&i| {
                 let base = p.mmio_base + i as u64 * WINDOW;
-                (format!("virtio_mmio@{base:x}").into_bytes(), base, WINDOW, p.irq_base + i as u32)
+                (format!("virtio_mmio@{base:x}").into_bytes(), base, WINDOW, controller_id(isa, p.irq_base + i as u32))
             })
             .collect();
         assert_eq!(seen, want, "{isa:?}");
+    }
+}
+
+/// The interrupt id the guest's controller gives line `line` of `Vcpu::inject`: a GIC's SPIs start at 32
+/// (`line_intid`, arch/aarch64/src/ext/hv/inject.rs).
+fn controller_id(isa: Isa, line: u32) -> u32 {
+    if isa == Isa::Aarch64 { 32 + line } else { line }
+}
+
+/// **Canary** `canary-line-is-intid`: the monitor raises INTID 80 for a device the tree puts at 48.
+#[test]
+fn device_line_matches_tree_interrupt() {
+    let (_, t) = tree_of(&cfg(Isa::Aarch64, 1, &ALL, b""));
+    let p = dtb::platform(Isa::Aarch64);
+    for i in 0..ALL.len() {
+        let line = dtb::device_line(&p, i);
+        let node = t.node(&format!("/soc/virtio_mmio@{:x}", dtb::device_base(&p, i)));
+        assert_eq!(node.cells("interrupts")[..2], [0, line], "device {i}");
+        assert_eq!(controller_id(Isa::Aarch64, line), 48 + i as u32, "device {i}");
     }
 }
 
@@ -658,9 +694,9 @@ fn aarch64_cpus_are_brought_up_through_psci_hvc_and_see_a_gicv3() {
     // Distributor, then one redistributor frame (two 64 KiB pages) per vCPU.
     assert_eq!(reg2(gic), [(0x0800_0000, 0x1_0000), (0x080a_0000, 4 * 0x2_0000)]);
     assert_eq!(t.node("/").u32("interrupt-parent"), gic.u32("phandle"));
-    // A GIC interrupt id from 32 up is SPI id - 32, level-high.
+    // SPI 17, level-high.
     let blk = t.node(&format!("/soc/virtio_mmio@{:x}", 0x0a00_0000u64 + WINDOW));
-    assert_eq!(blk.cells("interrupts"), [0, 48 + 1 - 32, 4]);
+    assert_eq!(blk.cells("interrupts"), [0, 16 + 1, 4]);
     assert!(blk.raw("dma-coherent").is_some());
 }
 

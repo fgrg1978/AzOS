@@ -5,10 +5,14 @@
 use azos_abi::cap::CapPerms;
 use azos_abi::fs::NodeKind;
 use azos_abi::syscall_nr::{STAT_BYTES, STAT_OFF_KIND, STAT_OFF_MTIME, STAT_OFF_RIGHTS, STAT_OFF_SIZE};
-use azos_stdrt::fspure::{normalize, open_flags, parent_of, OpenError, OpenFlags as F, PathError, Stat, PATH_MAX};
+use azos_stdrt::fspure::{normalize, open_flags, OpenError, OpenFlags as F, PathError, Stat, PATH_MAX};
 
 fn norm(base: &str, path: &str) -> Result<String, PathError> {
-    normalize(base.as_bytes(), path.as_bytes()).map(|p| String::from_utf8(p.bytes().to_vec()).unwrap())
+    let mut out = vec![0xEE; base.len() + path.len() + 2];
+    let n = normalize(base.as_bytes(), path.as_bytes(), &mut out)?;
+    assert_eq!(out[n], 0, "no NUL after the path");
+    out.truncate(n);
+    Ok(String::from_utf8(out).unwrap())
 }
 
 /// **Canary:** an `normalize` that always joined the base gives `/work/etc/x`.
@@ -34,13 +38,13 @@ fn dotdot_stops_at_the_root() {
 
 #[test]
 fn the_root_is_a_single_slash_and_results_are_nul_terminated() {
-    let p = normalize(b"/x", b"/").unwrap();
-    assert_eq!(p.bytes(), b"/");
-    assert_eq!(p.with_nul(), b"/\0");
+    let mut out = [0xEE; 8];
+    assert_eq!(normalize(b"/x", b"/", &mut out), Ok(1));
+    assert_eq!(&out[..2], b"/\0");
 }
 
 /// Empty, NUL-carrying and over-long paths are refused, not cut.
-/// **Canary:** a limit of `PATH_MAX + 1` lets the 256-byte name through.
+/// **Canary:** a limit of `PATH_MAX + 1` lets the 4096-byte name through.
 #[test]
 fn bad_paths_are_refused() {
     assert_eq!(norm("/", ""), Err(PathError::Empty));
@@ -49,6 +53,20 @@ fn bad_paths_are_refused() {
     assert_eq!(norm("/", &long).unwrap().len(), PATH_MAX - 1);
     let too_long = format!("/{}", "a".repeat(PATH_MAX - 1));
     assert_eq!(norm("/", &too_long), Err(PathError::TooLong));
+    // A long spelling of a short name is that name.
+    let dots = format!("{}x", "./".repeat(PATH_MAX));
+    assert_eq!(norm("/a", &dots).unwrap(), "/a/x");
+}
+
+/// The buffer is the caller's: `base + path + 2` bytes always hold the result, and a shorter one is refused, never overrun or cut.
+/// **Canary:** test the length against `PATH_MAX` alone and the short buffer panics.
+#[test]
+fn a_short_buffer_is_refused() {
+    let mut out = [0u8; 6];
+    assert_eq!(normalize(b"/ab", b"c", &mut out), Ok(5));
+    assert_eq!(&out, b"/ab/c\0");
+    assert_eq!(normalize(b"/ab", b"c", &mut out[..5]), Err(PathError::TooLong));
+    assert_eq!(normalize(b"/", b"/", &mut out[..1]), Err(PathError::TooLong));
 }
 
 /// **Canary:** swapping `WRITE` and `READ_WRITE` fails the second and third.
@@ -96,17 +114,6 @@ fn the_stat_record_decodes() {
 fn readonly_means_no_write_right() {
     assert!(!Stat::from_bytes(&record(1, NodeKind::File, CapPerms::READ, 0)).writable());
     assert!(Stat::from_bytes(&record(1, NodeKind::File, CapPerms::RW, 0)).writable());
-}
-
-/// The parent of a created name is the directory a missing-parent refusal is told apart in.
-/// **Canary:** a `parent_of` that kept the last component answers `/a/b` for `/a/b`.
-#[test]
-fn the_parent_drops_the_last_component() {
-    let p = |s: &str| String::from_utf8(parent_of(&normalize(b"/", s.as_bytes()).unwrap()).bytes().to_vec()).unwrap();
-    assert_eq!(p("/a/b"), "/a");
-    assert_eq!(p("/a/b/c"), "/a/b");
-    assert_eq!(p("/a"), "/");
-    assert_eq!(p("/"), "/");
 }
 
 #[test]

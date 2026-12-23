@@ -190,3 +190,24 @@ fn an_overwrite_writes_its_data_before_it_takes_the_volume_claim() {
     assert_eq!((a, b), (Ok(()), Ok(())));
     assert!(!TIMED_OUT.load(SeqCst), "B waited for A's claim while A wrote its data");
 }
+
+/// The record reads COMMITTED while the operation that wrote it is about to clear it. A sync waits for it.
+///
+/// Mutant: `fat-settle-takes-no-claim`.
+#[test]
+fn sync_waits_for_last_step() {
+    let _g = serial();
+    let _wt = crate::write_through();
+    mount_volume();
+    assert_eq!(crate::root_io::write_file(&n83("OLD.TXT"), b"old"), Ok(()));
+    PARK_AT_WRITE.store(7, SeqCst); // the allocation (two FAT copies), the data, the record, the entry, COMMITTED, and the clear
+    let (a, (state, synced)) = race(
+        false,
+        || crate::root_io::write_file(&n83("OLD.TXT"), b"new contents"),
+        || (fs_test_drivers::disk_peek(fat32::JOURNAL_SECTOR as u64).map(|s| s[4]), fat32::fat32_sync()),
+    );
+    PARK_AT_WRITE.store(0, SeqCst);
+    assert_eq!((a, synced), (Ok(()), Ok(())));
+    assert_eq!(state, Some(2), "premise: A is about to clear its record");
+    assert!(TIMED_OUT.load(SeqCst), "the sync went on under A's claim");
+}

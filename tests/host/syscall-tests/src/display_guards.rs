@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 // Authority each `Display` op demands, the claim, the console handover, a surface's bands, and the mode list an EDID gives. Included inside `mod handlers`.
 
-use super::harness::serial;
+use super::harness::{serial, table_handle, UserHandle};
 use azos_abi::cap::CapPerms;
 use azos_devif::display::{
     self, ConnectorInfo, Present, Rect, CONN_CLAIMED, CONN_CONNECTED, CONN_EDID, CONN_YOURS, FORMAT_RGB565,
@@ -82,21 +82,21 @@ fn full(s: &Scene) -> Server {
 /// A read-write contiguous region of `pages` pages, with its handle.
 fn region(s: &Scene, pages: usize) -> WireCap<display::SurfaceBand> {
     let cap = memobj_create_cap(s.tid, pages, &MemSpec::contig(MemPerms::ReadWrite, false)).expect("a region");
-    WireCap::from_raw(cap.raw().0)
+    WireCap::from_raw(cap.raw().user_word(s.tid) as usize)
 }
 
 /// `f` with a region of `pages` pages, which is given back after: the table
 /// of memory objects is 16 entries for the whole suite and 8 for a task.
 fn with_region<R>(s: &Scene, pages: usize, spec: MemSpec, f: impl FnOnce(WireCap<display::SurfaceBand>) -> R) -> R {
     let cap = memobj_create_cap(s.tid, pages, &spec).expect("a region");
-    let out = f(WireCap::from_raw(cap.raw().0));
+    let out = f(WireCap::from_raw(cap.raw().user_word(s.tid) as usize));
     azos_caps::cap_store::read_table(s.tid, |t| azos_ipc::memobj::memobj_release_cap(s.tid, t, cap)).expect("a table").expect("released");
     out
 }
 
 fn raw_port(s: &Scene) -> (WireCap<display::VsyncPort>, azos_caps::cap::Cap<Port>) {
     let p = azos_ipc::port::port_create_cap(s.tid).expect("a port");
-    (WireCap::from_raw(p.raw().0), p)
+    (WireCap::from_raw(p.raw().user_word(s.tid) as usize), p)
 }
 
 const FHD_EDID: &str = concat!(
@@ -261,7 +261,7 @@ fn px_pattern(x: u32, y: u32) -> u32 {
 /// Write the pattern into the rows `[top, top + rows)` of the band region `cap`
 /// (its row 0 is the band's first).
 fn paint(s: &Scene, cap: WireCap<display::SurfaceBand>, top: u32, rows: u32) {
-    let r = azos_caps::cap_store::get(s.tid, azos_caps::cap::Cap::<Shm>::from_raw(azos_abi::cap::CapHandle::from_raw(cap.raw())), CapPerms::READ)
+    let r = azos_caps::cap_store::get(s.tid, azos_caps::cap::Cap::<Shm>::from_raw(table_handle(s.tid, cap.raw() as u64)), CapPerms::READ)
         .expect("the region");
     let phys = azos_ipc::memobj::memobj_page_phys_ref(r, 0).unwrap().unwrap();
     let base = azos_mm::addr::phys_to_virt(phys) as *mut u8;
@@ -420,7 +420,7 @@ fn a_display_server_from_claim_to_exit() {
         }
     }
     let ev = event(&a, port_cap).expect("the frame event");
-    assert_eq!((ev.key, ev.source_type, ev.source_id, ev.code), (0xFEED_0001, azos_abi::syscall_nr::PORT_EVENT_TIMER, 1, 0));
+    assert_eq!((ev.key, ev.source_type, ev.source_id, ev.code), (0xFEED_0001, azos_abi::syscall_nr::PORT_EVENT_FRAME, 1, 1));
     assert!(event(&a, port_cap).is_none(), "one event per frame");
 
     // The whole screen, and six rectangles in one call: each one flipped.
@@ -473,7 +473,7 @@ fn a_display_server_from_claim_to_exit() {
     // `memobj_clone` shares frames only for Anon objects; a Contig band is
     // copied, so cloning it (and writing the clone) leaves what the kernel
     // reads untouched and the present going.
-    let cap3 = azos_caps::cap::Cap::<Shm>::from_raw(azos_abi::cap::CapHandle::from_raw(bands[3].raw()));
+    let cap3 = azos_caps::cap::Cap::<Shm>::from_raw(table_handle(a.tid, bands[3].raw() as u64));
     let clone = memobj_clone_cap(a.tid, cap3, MemPerms::ReadWrite, 0).expect("a clone");
     let r3 = azos_caps::cap_store::get(a.tid, clone, CapPerms::READ).unwrap();
     let phys = azos_ipc::memobj::memobj_page_phys_ref(r3, 0).unwrap().unwrap();

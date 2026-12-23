@@ -4,7 +4,7 @@
 
 use azos_abi::cap::{ty, CapHandle, CapKind};
 use azos_abi::error::Status;
-use azos_abi::invoke::{join_words, split_words, uptime_words, DOMAIN_SELF, DOMAIN_UPTIME, INVOKE_REGS, LOG_CONSOLE_WRITE};
+use azos_abi::invoke::{DOMAIN_SELF, DOMAIN_UPTIME, INVOKE_REGS, LOG_CONSOLE_WRITE};
 use azos_abi::syscall_nr::*;
 use azos_micro::config::*;
 use azos_micro::kernel::*;
@@ -13,7 +13,7 @@ use azos_topology::{parse_caps, parse_sched, Topology};
 
 /// The uptime op of the task's own domain, as the six argument registers.
 const UPTIME_CALL: [usize; 6] =
-    [DOMAIN_SELF.as_raw() as usize, (INVOKE_REGS | DOMAIN_UPTIME as u64) as usize, 0, 0, 0, 0];
+    [DOMAIN_SELF.to_word() as usize, (INVOKE_REGS | DOMAIN_UPTIME as u64) as usize, 0, 0, 0, 0];
 
 const SCHED: &str = include_str!("../../../../micro/topology/SCHED.TOM");
 const CAPS: &str = include_str!("../../../../micro/topology/CAPS.in");
@@ -171,7 +171,7 @@ fn a_task_starts_with_its_region_start_block_stack_and_the_images_gp() {
     assert_eq!((anon.kind, anon.perm), (REGION_ANON, R | W));
     assert_eq!(anon.base as usize, s.reg(cap, 0));
     assert_eq!(info.regions[1].kind, REGION_PHYS);
-    assert_eq!(info.regions[1].perm, W, "the row asked for write only");
+    assert_eq!(info.regions[1].perm, R | W, "the rights the row asks for");
     assert_eq!(info.regions[1].base as usize, azos_limits::MICRO_UART_BASE);
     assert_eq!(info.regions[2].kind, REGION_CONTIG);
     assert_eq!(info.regions[2].size, 4096);
@@ -239,9 +239,43 @@ fn a_task_cannot_reach_the_kernel_or_the_grants_but_reaches_what_it_was_given() 
     let missing = |kind| (INVOKE_REGS | azos_abi::invoke::op(kind, azos_abi::invoke::CLASS_CTL, 0xEE) as u64) as usize;
     let unsupported = Some(-(Status::Unsupported as isize));
     assert_eq!(s.sys(cap, SYS_INVOKE, [console, missing(CapKind::Log), 0, 0, 0, 0]), unsupported, "a console op this kernel lacks");
-    let own = DOMAIN_SELF.as_raw() as usize;
+    let own = DOMAIN_SELF.to_word() as usize;
     assert_eq!(s.sys(cap, SYS_INVOKE, [own, missing(CapKind::Domain), 0, 0, 0, 0]), unsupported, "a domain op this kernel lacks");
     assert_eq!(s.sys(cap, SYS_INVOKE, [own, missing(CapKind::Log), 0, 0, 0, 0]), Some(-(Status::Invalid as isize)), "another kind's op");
+}
+
+#[cfg(target_pointer_width = "64")]
+/// Canary `micro-unused-args-ignored-canary`: both run.
+#[test]
+fn micro_refuses_set_unnamed_register() {
+    let mut s = Sim::shipped();
+    let echo = s.run("ECHO.ELF");
+    s.sys(echo, SYS_IPC_ACCEPT, [0; 6]);
+    let cap = s.run("CAPTEST.ELF");
+    let invalid = Some(-(Status::Invalid as isize));
+    assert_eq!(s.sys(cap, SYS_YIELD, [0, 0, 1, 0, 0, 0]), invalid, "a register");
+    let mut a = UPTIME_CALL;
+    a[2] = 1;
+    assert_eq!(s.sys(cap, SYS_INVOKE, a), invalid, "a word of an op");
+}
+
+#[test]
+fn micro_wide_word_no_handle() {
+    let mut s = Sim::shipped();
+    let echo = s.run("ECHO.ELF");
+    s.sys(echo, SYS_IPC_ACCEPT, [0; 6]);
+    let cap = s.run("CAPTEST.ELF");
+    let find = |s: &mut Sim, kind: azos_abi::cap::CapType| s.sys(cap, SYS_CAP_INFO, [0, CAP_INFO_LOOKUP as usize, kind.raw() as usize, 0, 0, 0]).unwrap() as usize;
+    let (console, ep) = (find(&mut s, ty::CONSOLE), find(&mut s, ty::ENDPOINT));
+    let wide = |w: usize| w | 1 << 32;
+    let stale = Some(-(Status::CapStale as isize));
+    let op = (INVOKE_REGS | LOG_CONSOLE_WRITE as u64) as usize;
+    assert_eq!(s.sys(cap, SYS_INVOKE, [wide(console), op, s.code.0, 4, 0, 0]), stale, "a held console, named by a word with a high bit");
+    assert_eq!(s.sys(cap, SYS_INVOKE, [wide(DOMAIN_SELF.to_word() as usize), UPTIME_CALL[1], 0, 0, 0, 0]), stale, "and the self handle");
+    assert_eq!(s.sys(cap, SYS_IPC_CALL, [wide(ep), 0, 1, 2, 3, 4]), Some(-1), "no call reaches the server");
+    assert_eq!(s.k.state(echo), State::Accepting);
+    assert_eq!(s.sys(cap, SYS_CAP_CLOSE, [wide(ep), 0, 0, 0, 0, 0]), stale);
+    assert_eq!(s.sys(cap, SYS_CAP_CLOSE, [ep, 0, 0, 0, 0, 0]), Some(0), "the handle itself was never touched");
 }
 
 // ── refusals at boot ────────────────────────────────────────────────────
@@ -296,6 +330,15 @@ fn a_domain_that_needs_more_pmp_entries_than_a_task_has_is_refused() {
 }
 
 #[test]
+fn write_only_window_refused() {
+    let one = |cap: &str| format!("{IDLE_ROW}\n[task.ECHO.ELF]\nclass = \"rt\"\npriority = 8\nmem_pages = 2\nstart = true\ncaps = [ {cap} ]\n");
+    let refused = Some(BootError::Domain(1, azos_micro::domain::DomainError::Unencodable));
+    assert_eq!(boot_caps(&one("{ kind = \"device\", target = \"mmio.1\", perm = \"w\" }")).err(), refused, "R=0 W=1 is reserved");
+    assert_eq!(boot_caps(&one("{ kind = \"device\", target = \"mmio.0\", perm = \"w\" }")).err(), refused);
+    assert_eq!(boot_caps(&one("{ kind = \"device\", target = \"mmio.0\", perm = \"rw\" }")).err(), None, "the UART window still maps");
+}
+
+#[test]
 fn a_capability_this_kernel_does_not_mint_or_a_target_it_cannot_resolve_is_refused() {
     let one = |cap: &str| format!("{IDLE_ROW}\n[task.ECHO.ELF]\nclass = \"rt\"\npriority = 8\nmem_pages = 2\nstart = true\ncaps = [ {cap} ]\n");
     assert_eq!(boot_caps(&one("{ kind = \"port\", target = \"gpio.1\", perm = \"rw\" }")).err(), Some(BootError::UnsupportedCap(1)));
@@ -340,7 +383,8 @@ impl shared::Env for HostEnv<'_> {
         self.call(SYS_IPC_REPLY, [handle, 0, w[0], w[1], w[2], w[3]])
     }
     fn uptime(&mut self) -> usize {
-        self.call(SYS_INVOKE, UPTIME_CALL) as usize
+        assert_eq!(self.call(SYS_INVOKE, UPTIME_CALL), 0);
+        self.sim.reg(self.slot, 1)
     }
     fn report(&mut self, name: &[u8], ok: bool, rc: isize) {
         self.results.push((String::from_utf8_lossy(name).into_owned(), ok, rc));
@@ -395,15 +439,20 @@ fn a_call_is_served_and_the_reply_comes_back_in_the_callers_registers() {
     let echo = s.run("ECHO.ELF");
     let handle = s.reg(echo, 0);
     assert_eq!([s.reg(echo, 2), s.reg(echo, 3), s.reg(echo, 4), s.reg(echo, 5)], [10, 20, 30, 40]);
-    assert_eq!(s.reg(echo, 1), cap + 1, "the caller's TID");
     assert_eq!(s.reg(echo, 6), 0, "no capability moved");
+    let named = s.reg(echo, 1).checked_sub(1).expect("0 names no endpoint");
+    let served = s.sys(echo, SYS_CAP_INFO, [0, CAP_INFO_LOOKUP as usize, ty::ENDPOINT.raw() as usize, named, 0, 0]);
+    assert!(served.is_some_and(|h| h > 0), "a1 names the endpoint, not the caller");
+    assert_eq!(served, Some(s.ep(echo) as isize));
     // A stranger cannot answer it, and a wrong generation is stale.
     assert_eq!(s.sys(echo, SYS_IPC_REPLY, [handle ^ 0x100, 0, 1, 1, 1, 1]), Some(-(Status::Over as isize)));
     // The reply: the server answers and waits again; the caller runs with it.
-    assert_eq!(s.sys(echo, SYS_IPC_REPLY_ACCEPT, [handle, 0, 11, 20, 30, 40]), None);
+    // Its first word is a kernel status's: the caller's own status is a0.
+    let word = -(Status::Revoked as isize) as usize;
+    assert_eq!(s.sys(echo, SYS_IPC_REPLY_ACCEPT, [handle, 0, word, 20, 30, 40]), None);
     assert_eq!(s.k.state(echo), State::Accepting);
     let cap = s.run("CAPTEST.ELF");
-    assert_eq!([s.reg(cap, 0), s.reg(cap, 1), s.reg(cap, 2), s.reg(cap, 3)], [11, 20, 30, 40]);
+    assert_eq!([s.reg(cap, 0), s.reg(cap, 1), s.reg(cap, 2), s.reg(cap, 3), s.reg(cap, 4)], [0, word, 20, 30, 40]);
 }
 
 #[test]
@@ -482,8 +531,9 @@ fn sleep_blocks_until_the_tick_after_the_deadline_and_uptime_is_the_timebase() {
     let echo = s.run("ECHO.ELF");
     s.sys(echo, SYS_IPC_ACCEPT, [0; 6]);
     let cap = s.run("CAPTEST.ELF");
-    assert_eq!(s.sys(cap, SYS_INVOKE, UPTIME_CALL), Some(s.hw.now as isize));
-    assert_eq!(s.reg(cap, 1), 0, "nothing above a 64-bit word");
+    assert_eq!(s.sys(cap, SYS_INVOKE, UPTIME_CALL), Some(0));
+    let ns = azos_abi::time::ticks_to_ns(s.hw.now, TIMEBASE_HZ as u64);
+    assert_eq!((s.reg(cap, 1), s.reg(cap, 2)), (ns as usize, 0), "the two reply words");
     assert_eq!(s.sys(cap, SYS_SLEEP_UNTIL, [5000000, SLEEP_RELATIVE as usize, 0, 0, 0, 0]), Some(0), "the sleeper's result is set in advance");
     assert_eq!(s.k.state(cap), State::Sleeping);
     assert_eq!(s.k.schedule(&mut s.hw), s.slot("IDLE.ELF"));
@@ -600,8 +650,8 @@ fn a_spawned_task_has_the_capabilities_of_its_row_and_a_dead_slot_starts_again()
     let second = s.sys(kid, SYS_CAP_INFO, [0, CAP_INFO_LOOKUP as usize, ty::ENDPOINT.raw() as usize, 0, 0, 0]).unwrap() as usize;
     assert_ne!(second, first_incarnation);
     assert_eq!(
-        CapHandle::from_raw(second as u32).generation(),
-        CapHandle::from_raw(first_incarnation as u32).generation() + 1,
+        CapHandle::from_wire(second as u64).unwrap().generation(),
+        CapHandle::from_wire(first_incarnation as u64).unwrap().generation() + 1,
     );
     assert_eq!(
         s.sys(kid, SYS_CAP_CLOSE, [first_incarnation, 0, 0, 0, 0, 0]),
@@ -738,7 +788,7 @@ fn unknown_numbers_answer_unsupported() {
     let mut s = Sim::shipped();
     let echo = s.run("ECHO.ELF");
     let unsupported = Some(-(Status::Unsupported as isize));
-    for nr in [0, 34, 401, 0x7fff, 116] {
+    for nr in [0, SYS_GETPID, 34, 401, 0x7fff, 116] {
         assert_eq!(s.sys(echo, nr, [0; 6]), unsupported, "syscall {nr}");
     }
     let query = azos_abi::syscall_nr::CAP_INFO_QUERY as usize;
@@ -747,10 +797,9 @@ fn unknown_numbers_answer_unsupported() {
 }
 
 #[test]
-fn getpid_and_yield() {
+fn yield_spends_the_slice() {
     let mut s = Sim::shipped();
     let echo = s.run("ECHO.ELF");
-    assert_eq!(s.sys(echo, SYS_GETPID, [0; 6]), Some(echo as isize + 1));
     assert_eq!(s.sys(echo, SYS_YIELD, [0; 6]), Some(0));
     // Its slice is spent: a peer would go first; there is none of level 8.
     assert_eq!(s.k.schedule(&mut s.hw), echo);
@@ -843,33 +892,20 @@ fn a_row_that_holds_both_ends_of_an_endpoint_cannot_call_itself() {
 
 // ── the clock ───────────────────────────────────────────────────────────
 
+/// Both forms of the sleep; a deadline already past does not block, and an unknown flag is refused.
 #[test]
-fn the_uptime_is_a_pair_of_words_because_one_32_bit_word_wraps_in_minutes() {
-    let hz = 10_000_000u64;
-    // 215 s at 10 MHz: one word alone already reads negative (the result
-    // register is signed), 430 s and it has wrapped. The pair carries all of it.
-    let (lo, hi) = split_words(215 * hz, 32);
-    assert!((lo as u32 as i32) < 0 && hi == 0, "a0 alone is not a clock: it reads as an error code");
-    for secs in [1u64, 214, 215, 430, 3600, 30 * 86_400, 400 * 86_400] {
-        let now = secs * hz;
-        let (lo, hi) = split_words(now, 32);
-        assert!(lo <= u32::MAX as u64);
-        assert_eq!(join_words(lo, hi, 32), now, "{secs} s");
-    }
-    // Across the wrap the low word runs backwards and the pair does not; the
-    // difference of the low words is still right.
-    let (before, after) = (0xFFFF_FF00u64, 0x1_0000_0100u64);
-    let (l0, h0) = split_words(before, 32);
-    let (l1, h1) = split_words(after, 32);
-    assert!(l1 < l0);
-    assert!(join_words(l1, h1, 32) > join_words(l0, h0, 32));
-    assert_eq!((l1 as u32).wrapping_sub(l0 as u32), 0x200);
-    // A 64-bit word has room for all of it in a0.
-    assert_eq!(split_words(u64::MAX - 7, 64), (u64::MAX - 7, 0));
-    assert_eq!(join_words(u64::MAX - 7, 0, 64), u64::MAX - 7);
-    // The kernel's own split is the one for this host's word.
-    let (lo, hi) = uptime_words(0x1_2345_6789);
-    assert_eq!(join_words(lo as u64, hi as u64, usize::BITS), 0x1_2345_6789);
+fn micro_sleep_takes_a_deadline() {
+    let mut s = Sim::shipped();
+    let echo = s.run("ECHO.ELF");
+    s.sys(echo, SYS_IPC_ACCEPT, [0; 6]);
+    let cap = s.run("CAPTEST.ELF");
+    let ns = azos_abi::time::ticks_to_ns(s.hw.now, TIMEBASE_HZ as u64) as usize;
+    assert_eq!(s.sys(cap, SYS_SLEEP_UNTIL, [ns / 2, 0, 0, 0, 0, 0]), Some(1), "past");
+    assert_eq!(s.sys(cap, SYS_SLEEP_UNTIL, [0, SLEEP_RELATIVE as usize, 0, 0, 0, 0]), Some(1), "no time at all");
+    assert_eq!(s.sys(cap, SYS_SLEEP_UNTIL, [ns, 2, 0, 0, 0, 0]), Some(-(Status::Invalid as isize)));
+    assert_eq!(s.k.state(cap), State::Ready);
+    s.sys(cap, SYS_SLEEP_UNTIL, [ns + 5_000_000_000, 0, 0, 0, 0, 0]);
+    assert_eq!(s.k.state(cap), State::Sleeping, "a deadline to come");
 }
 
 // ── the code window ─────────────────────────────────────────────────────

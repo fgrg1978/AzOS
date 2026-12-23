@@ -8,7 +8,7 @@ use azos_abi::error::Status;
 use azos_abi::families::*;
 use azos_sched::domain::{self, Create, Limits};
 use azos_devif::families::{BEHAVIOR_LAYERS, KEY_MAX, KEY_WORDS, VALUE_MAX, VALUE_WORDS};
-use azos_devif::{outcome, Out};
+use azos_devif::{outcome, Out, StopTaken};
 use azos_sync::SpinLock;
 
 use crate::khost::Caller;
@@ -17,7 +17,7 @@ use crate::khost::Caller;
 /// Each answers as the syscall does: 0 or a value, or a negative `Status` code. The
 /// capability has been checked before any of these runs.
 pub trait FamilyOps: Sync {
-    /// `FLIGHT_OP_ARM` / `FLIGHT_OP_DISARM`. `Unsupported` without the Robot domain.
+    /// `FLIGHT_OP_ARM` / `FLIGHT_OP_DISARM`, whose answer is a `StopTaken`. `Unsupported` without the Robot domain, and to arm a robot that does not fly.
     fn flight(&self, op: u64) -> i64;
     /// `BEHAVIOR_OP_*` on a validated `layer` (0 for the status read).
     fn behavior(&self, op: u64, layer: u64) -> i64;
@@ -97,9 +97,82 @@ pub fn creation_gate(what: Create) -> Result<(), i64> {
 /// topology, or no row naming `row`, binds nothing (and drops what the Domain's
 /// previous image bound).
 pub fn install_policy(key: domain::Key, row: &str) {
+    bind_rows(key, &[row]);
+    take_share(key, row);
+}
+
+/// The CPU share of the row named `row`, for a Domain that starts with it.
+fn take_share(key: domain::Key, row: &str) {
+    share_cpu(row, |weight, max_us, period_us| {
+        // A ceiling alone takes a share of the default weight.
+        let weight = if weight == 0 && max_us != 0 { domain::cpu_share::DEFAULT_WEIGHT } else { weight };
+        domain::set_cpu_weight(key, weight) && domain::set_cpu_max(key, max_us, period_us)
+    });
+}
+
+/// The CPU share the Domain has, lowered to what the row named `row` declares.
+fn keep_share(key: domain::Key, row: &str) {
+    share_cpu(row, |weight, max_us, period_us| domain::narrow_share(key, weight, max_us, period_us));
+}
+
+/// `set` with the weight, ceiling and period of the row named `row`, 0 for what it does not declare.
+fn share_cpu(row: &str, set: impl FnOnce(u32, u32, u32) -> bool) {
+    let (weight, max_us, period_us) = task_row(row).map_or((0, 0, 0), |r| (u32::from(r.cpu_weight), r.cpu_max_us, r.cpu_period_us));
+    if azos_limits::SCHED_DOMAIN_SHARE && !set(weight, max_us, period_us) {
+        azos_records::kwarn!("[SCHED] {}: no CPU share left (Kconfig SCHED_DOMAIN_SHARE_MAX): no weight, no ceiling", row);
+    }
+}
+
+fn task_row(row: &str) -> Option<&'static azos_topology::TaskSpec<'static>> {
+    azos_topology::get()?.tasks().iter().find(|r| r.name.as_bytes() == row.as_bytes())
+}
+
+/// Task `tid`, which a spawn just made, is about to run the image that hashes to `digest`, of the row named `row`: its Domain
+/// takes the image's measurement and what the row says of a Domain. Called before the image's first instruction, as
+/// [`install_autorun`] and [`install_exec`] are.
+pub fn install_image(tid: u32, row: &str, digest: &[u8; 32]) {
+    install_policy(new_image(tid, digest), row);
+}
+
+/// [`install_image`] for the autorun loader. The image has the capabilities of the `autorun` row and the budget of `row`: what
+/// either row says of a Domain binds it, and its CPU share is `row`'s, no more than `autorun`'s.
+pub fn install_autorun(tid: u32, row: &str, digest: &[u8; 32]) {
+    let key = new_image(tid, digest);
+    bind_rows(key, &[row, "autorun"]);
+    take_share(key, row);
+    keep_share(key, "autorun");
+}
+
+/// [`install_image`] for a Linux `execve`, whose Domain lives on: it gets no more CPU than it had (`domain::narrow_share`).
+pub fn install_exec(tid: u32, row: &str, digest: &[u8; 32]) {
+    let key = new_image(tid, digest);
+    bind_rows(key, &[row]);
+    keep_share(key, row);
+}
+
+/// The Domain of `tid` with the measurement of its new image, and no login of the one before.
+fn new_image(tid: u32, digest: &[u8; 32]) -> domain::Key {
+    crate::keys::drop_in(tid, true);
+    crate::link_key::record_image_measurement(tid, *digest);
+    azos_sched::tid_domain(tid).unwrap_or(domain::NONE)
+}
+
+/// May the Domain `key` exec into the row named `row`? The predictor barrier runs between Domains and an exec keeps its
+/// own, so under `PREDICTOR_BARRIER_TRUST` only a spawn starts a row of another trust class.
+pub fn exec_keeps_trust(key: domain::Key, row: &str) -> bool {
+    !azos_limits::PREDICTOR_BARRIER_TRUST || same_trust(key, row)
+}
+
+pub(crate) fn same_trust(key: domain::Key, row: &str) -> bool {
+    task_row(row).is_none_or(|r| r.trust_class == domain::trust_of(key))
+}
+
+/// What the rows named `rows` say of a Domain, but its CPU share: the stricter answer where they differ, and the trust class of
+/// the first.
+fn bind_rows(key: domain::Key, rows: &[&str]) {
     let (mut own, mut down) = (Limits::NONE, Limits::NONE);
     if let Some(topo) = azos_topology::get() {
-        for p in topo.policies().iter().filter(|p| p.domain.as_bytes() == row.as_bytes()) {
+        for p in topo.policies().iter().filter(|p| rows.iter().any(|r| p.domain.as_bytes() == r.as_bytes())) {
             let l = Limits {
                 create_endpoints: p.create_endpoints,
                 create_ports: p.create_ports,
@@ -112,11 +185,18 @@ pub fn install_policy(key: domain::Key, row: &str) {
         }
     }
     domain::set_policy(key, own, down);
-    let r = azos_topology::get().and_then(|t| t.tasks().iter().find(|r| r.name.as_bytes() == row.as_bytes()).copied());
-    domain::set_security_boundary(key, r.is_some_and(|r| r.security_boundary));
-    domain::set_export_decisions(key, r.is_some_and(|r| r.export_decisions));
-    if azos_limits::TIME_PROTECTION {
-        domain::set_time_protection(key, r.is_some_and(|r| r.time_protection));
+    let any = |says: fn(&azos_topology::TaskSpec<'static>) -> bool| rows.iter().any(|r| task_row(r).is_some_and(says));
+    // No row unmarks it.
+    if any(|r| r.nodump) {
+        domain::mark_no_dump(key);
+    }
+    domain::set_security_boundary(key, any(|r| r.security_boundary));
+    domain::set_export_decisions(key, rows.iter().all(|r| task_row(r).is_some_and(|r| r.export_decisions)));
+    if let Some(r) = rows.iter().find_map(|r| task_row(r)) {
+        domain::set_trust(key, r.trust_class);
+    }
+    if azos_limits::TIME_PROTECTION || azos_limits::PREDICTOR_BARRIER_OPT_IN {
+        domain::set_time_protection(key, any(|r| r.time_protection));
     }
 }
 
@@ -133,26 +213,21 @@ fn unpack<'a>(words: &[u64], buf: &'a mut [u8]) -> &'a [u8] {
 pub struct FlightServer(pub Caller);
 
 impl FlightServer {
-    fn run(&self, op: u64, cmd: &'static str) -> Out<()> {
-        if let Err(o) = gate(&self.0, CapPerms::WRITE, cmd) {
-            return o;
-        }
-        match family_ops() {
-            Some(ops) => {
-                azos_records::kprintln!("[FLIGHT] {} by tid {} (ring 3)", cmd, self.0.tid);
-                Out::new(outcome_of(ops.flight(op)), ())
-            }
-            None => Out::err(outcome::UNSUPPORTED),
-        }
+    fn run(&self, op: u64, cmd: &'static str) -> Result<i64, u32> {
+        gate::<()>(&self.0, CapPerms::WRITE, cmd).map_err(|o| o.code)?;
+        let ops = family_ops().ok_or(outcome::UNSUPPORTED)?;
+        azos_records::kprintln!("[FLIGHT] {} by tid {} (ring 3)", cmd, self.0.tid);
+        let r = ops.flight(op);
+        if r < 0 { Err(outcome_of(r)) } else { Ok(r) }
     }
 }
 
 impl azos_devif::Flight for FlightServer {
     fn arm(&mut self) -> Out<()> {
-        self.run(FLIGHT_OP_ARM, "flight arm")
+        self.run(FLIGHT_OP_ARM, "flight arm").map_or_else(Out::err, |_| Out::ok(()))
     }
-    fn disarm(&mut self) -> Out<()> {
-        self.run(FLIGHT_OP_DISARM, "flight disarm")
+    fn disarm(&mut self) -> Out<StopTaken> {
+        self.run(FLIGHT_OP_DISARM, "flight disarm").map_or_else(Out::err, |r| Out::ok(StopTaken::of(r == StopTaken::Landing as i64)))
     }
 }
 

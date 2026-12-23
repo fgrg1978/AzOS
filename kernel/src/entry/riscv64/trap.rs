@@ -101,7 +101,7 @@ impl ArchFrame for TrapFrame {
         f(&self.regs)
     }
 
-    /// `a1` caller TID, `a2..a5` request words, `a6` the moved-capability handle. `a7` is never written back.
+    /// `a1` the endpoint's word, `a2..a5` request words, `a6` the moved-capability handle. `a7` is never written back.
     #[inline(always)]
     fn write_out(&mut self, regs: &[u64; 6]) {
         for (k, &v) in regs.iter().enumerate() {
@@ -121,7 +121,7 @@ impl ArchFrame for TrapFrame {
         self.sstatus = ctx.sstatus as _; // SPP=0, SPIE=1
         self.regs[2] = ctx.user_sp as _;
         self.regs[12] = ctx.seed_word as _;
-        ctx.satp
+        0
     }
 
     #[cfg(feature = "personality-linux")]

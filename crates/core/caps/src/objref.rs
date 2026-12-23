@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Packed `CapSlot::resource`: `gen << idx_bits | idx`. Generation 0 is vacant, so a bare in-range index never matches a live object.
-//! The index width is the smallest that holds `0..MAX`, not `MAX` itself. `Shm` and `IoRing` stay at 8 index bits because their 16-slot pools are source literals this file does not mount. Every legal `MAX_PORTS` (`range 4 65536`) leaves at least [`MIN_GEN_BITS`].
+//! The index width is the smallest that holds `0..MAX`, not `MAX` itself. `Shm` uses the shared 12-bit layout and `IoRing` uses 8 index bits. Every legal `MAX_PORTS` (`range 4 65536`) leaves at least [`MIN_GEN_BITS`].
 //! A wrap revokes one free slot's stale capabilities only (`sweep_index`). Still O(`MAX_TASKS`) cap-table locks, once per `gen_max` reuses of that slot, rather than widening `CapSlot::resource` to 64 bits. No pool lock is held across the walk.
 
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -18,12 +18,22 @@ pub const IO_RING: Layout = Layout::fixed(8);
 pub const ENDPOINT: Layout = Layout::fixed(8);
 /// `Cap<Domain>`: the domain key, one slot per task (`azos_sched::domain::LAYOUT`, which this crate cannot name under the host shims).
 pub const DOMAIN: Layout = Layout::for_slots(azos_limits::MAX_TASKS);
+/// `Cap<Socket>`: the socket number (`azos_net::socket::SOCKET_ID`), sized by `azos_limits::MAX_SOCKETS`.
+pub const SOCKET: Layout = Layout::for_slots(azos_limits::MAX_SOCKETS);
+/// `Cap<File>` naming a descriptor (`azos_fs::FILE_REF`). One naming a directory tree is past it and is not packed.
+pub const FILE: Layout = azos_common::slot_ref::file(azos_limits::MAX_FDS);
 
 const _: () = assert!(PORT.gen_bits() >= MIN_GEN_BITS, "Port: fewer than 16 generation bits");
 const _: () = assert!(SHM.gen_bits() >= MIN_GEN_BITS, "Shm: fewer than 16 generation bits");
 const _: () = assert!(IO_RING.gen_bits() >= MIN_GEN_BITS, "IoRing: fewer than 16 generation bits");
 const _: () = assert!(ENDPOINT.gen_bits() >= MIN_GEN_BITS, "Endpoint: fewer than 16 generation bits");
 const _: () = assert!(DOMAIN.gen_bits() >= MIN_GEN_BITS, "Domain: fewer than 16 generation bits");
+const _: () = assert!(SOCKET.gen_bits() >= MIN_GEN_BITS, "Socket: fewer than 16 generation bits");
+const _: () = assert!(FILE.gen_bits() >= MIN_GEN_BITS, "File: fewer than 16 generation bits");
+const _: () = assert!(
+    FILE.holds(crate::file_cap::TREE_RESOURCE_BASE - 1) && !FILE.holds(crate::file_cap::TREE_RESOURCE_BASE),
+    "File: a descriptor reference reads as a tree"
+);
 
 const _: () = assert!(
     azos_limits::MAX_PORTS as u64 <= 1u64 << PORT.idx_bits(),
@@ -34,6 +44,26 @@ const _: () = assert!(
     "Port: the index width is not the smallest"
 );
 
+/// A wired IRQ resource has 10 line bits and the generation of the line's binding above them. Bit 31 identifies MSI and is outside
+/// this layout. The generation is only meaningful to the kernel.
+pub const IRQ_LINE_BITS: u32 = 10;
+static IRQ_SWEEPING: [AtomicU32; 1 << (IRQ_LINE_BITS - 5)] = [const { AtomicU32::new(0) }; 1 << (IRQ_LINE_BITS - 5)];
+
+/// What to purge before a generation repeats: a pool kind's slot, a wired line for an IRQ capability that carries a generation. IRQ
+/// seeds and MSI slots stay live across every wired binding wrap.
+pub(crate) const fn sweep_slot(kind: CapType, resource: u32) -> Option<u32> {
+    if kind.raw() == ty::IRQ.raw() {
+        if resource >= 1 << IRQ_LINE_BITS && resource & azos_abi::cap::retired_resource::IRQ_MSI_LINE == 0 {
+            return Some(resource & ((1 << IRQ_LINE_BITS) - 1));
+        }
+        return None;
+    }
+    match layout(kind) {
+        Some(l) if l.holds(resource) => Some(l.idx(resource)),
+        _ => None,
+    }
+}
+
 /// The layout of `kind`, or `None` for a kind that stores a bare resource.
 #[inline]
 pub const fn layout(kind: CapType) -> Option<Layout> {
@@ -43,14 +73,16 @@ pub const fn layout(kind: CapType) -> Option<Layout> {
         ty::IORING => Some(IO_RING),
         ty::ENDPOINT => Some(ENDPOINT),
         ty::DOMAIN => Some(DOMAIN),
+        ty::SOCKET | ty::NET_LISTENER | ty::NET_STREAM | ty::NET_DATAGRAM => Some(SOCKET),
+        ty::FILE => Some(FILE),
         _ => None,
     }
 }
 
-/// Does a capability of `kind` store a packed resource?
+/// Does every capability of `kind` store a packed resource? Not `File`: a directory tree is a bare resource.
 #[inline]
 pub const fn is_packed_kind(kind: CapType) -> bool {
-    layout(kind).is_some()
+    layout(kind).is_some() && !matches!(kind, ty::FILE)
 }
 
 /// Pack for `kind`. A kind that is not packed stores `idx` as is.
@@ -66,8 +98,8 @@ pub const fn pack(kind: CapType, idx: u32, gen: u32) -> u32 {
 #[inline]
 pub const fn idx(kind: CapType, r: u32) -> u32 {
     match layout(kind) {
-        Some(l) => l.idx(r),
-        None => r,
+        Some(l) if l.holds(r) => l.idx(r),
+        _ => r,
     }
 }
 
@@ -75,15 +107,15 @@ pub const fn idx(kind: CapType, r: u32) -> u32 {
 #[inline]
 pub const fn gen(kind: CapType, r: u32) -> u32 {
     match layout(kind) {
-        Some(l) => l.gen(r),
-        None => 0,
+        Some(l) if l.holds(r) => l.gen(r),
+        _ => 0,
     }
 }
 
-/// Same as [`idx`]. The name `CapTable::lookup` reads.
+/// What `CapTable::lookup` compares: the index half for a packed kind, the whole resource for any other.
 #[inline]
 pub const fn resource_index(kind: CapType, r: u32) -> u32 {
-    idx(kind, r)
+    if is_packed_kind(kind) { idx(kind, r) } else { r }
 }
 
 /// `None` for a full table or a `tid` naming no live task.
@@ -126,20 +158,24 @@ static SWEEPING: [AtomicU32; SWEEP_WORDS] = [const { AtomicU32::new(0) }; SWEEP_
 
 /// The word and bit that mark `idx` of `kind` as swept; `None` for an unpacked kind.
 pub(crate) fn sweep_mark(kind: CapType, idx: u32) -> Option<(&'static AtomicU32, u32)> {
+    if kind == ty::IRQ {
+        return Some((IRQ_SWEEPING.get(idx as usize / 32)?, 1 << (idx % 32)));
+    }
     let b = SWEEP_BASE[kind.raw() as usize].checked_add(idx)? as usize;
     Some((SWEEPING.get(b / 32)?, 1 << (b % 32)))
 }
 
 /// A move or copy of this capability would outlive the sweep of its index. The caller holds the receiving table lock.
 pub(crate) fn being_swept(kind: CapType, resource: u32) -> bool {
-    sweep_mark(kind, idx(kind, resource)).is_some_and(|(w, bit)| w.load(Ordering::Relaxed) & bit != 0)
+    sweep_slot(kind, resource).and_then(|i| sweep_mark(kind, i))
+        .is_some_and(|(w, bit)| w.load(Ordering::Relaxed) & bit != 0)
 }
 
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
 
-    const KINDS: [Layout; 4] = [PORT, SHM, IO_RING, DOMAIN];
+    const KINDS: [Layout; 5] = [PORT, SHM, IO_RING, DOMAIN, SOCKET];
 
     // REQ-018
     #[kani::proof]
@@ -186,11 +222,15 @@ mod kani_proofs {
 mod tests {
     use super::*;
 
-    const PACKED: [(CapType, Layout); 4] = [
+    const PACKED: [(CapType, Layout); 8] = [
         (ty::PORT, PORT),
         (ty::SHM, SHM),
         (ty::IORING, IO_RING),
         (ty::DOMAIN, DOMAIN),
+        (ty::SOCKET, SOCKET),
+        (ty::NET_LISTENER, SOCKET),
+        (ty::NET_STREAM, SOCKET),
+        (ty::NET_DATAGRAM, SOCKET),
     ];
 
     /// `Shm` and `IoRing` are checked over their whole 8-bit index range.
@@ -198,6 +238,7 @@ mod tests {
         match kind {
             ty::PORT => azos_limits::MAX_PORTS,
             ty::DOMAIN => azos_limits::MAX_TASKS,
+            t if t.names_socket() => azos_limits::MAX_SOCKETS,
             _ => 1 << 8,
         }
     }
@@ -237,7 +278,7 @@ mod tests {
         }
         assert!(Layout::for_slots(65537).gen_bits() < MIN_GEN_BITS, "past the range the floor fails");
         assert_eq!(PORT, Layout::for_slots(azos_limits::MAX_PORTS));
-        assert_eq!((SHM.idx_bits(), IO_RING.idx_bits()), (8, 8));
+        assert_eq!((SHM.idx_bits(), IO_RING.idx_bits()), (12, 8));
     }
 
     /// **Canary.** Shift the generation by one bit less in `Layout::pack`: the round trip fails for every kind.
@@ -273,7 +314,7 @@ mod tests {
             assert!(is_packed_kind(kind), "{kind:?}");
             assert_eq!(layout(kind), Some(l));
         }
-        for k in [CapType::NULL, ty::FILE, ty::SOCKET] {
+        for k in [CapType::NULL, ty::TASK, ty::NET] {
             assert!(!is_packed_kind(k), "{k:?}");
             assert_eq!(resource_index(k, 0x1234_5678), 0x1234_5678, "{k:?}");
             assert_eq!(gen(k, 0x1234_5678), 0, "{k:?}");
@@ -281,6 +322,18 @@ mod tests {
         }
         assert_eq!(resource_index(ty::SHM, SHM.pack(7, 99)), 7);
         assert_eq!(resource_index(ty::PORT, PORT.pack(7, 99)), 7);
+    }
+
+    /// **Canary.** Drop `holds` from `idx`: the tree reads as descriptor 3, and a sweep of that index revokes it.
+    #[test]
+    fn a_tree_is_no_descriptor() {
+        let tree = crate::file_cap::TREE_RESOURCE_BASE + 3;
+        let fd = pack(ty::FILE, 3, 99);
+        assert_eq!((idx(ty::FILE, fd), gen(ty::FILE, fd)), (3, 99));
+        assert_eq!((idx(ty::FILE, tree), gen(ty::FILE, tree)), (tree, 0));
+        assert!(!crate::file_cap::is_tree_resource(FILE.pack(FILE.idx_mask(), FILE.gen_max())), "the largest reference");
+        assert!(!is_packed_kind(ty::FILE));
+        assert_eq!(resource_index(ty::FILE, fd), fd, "a lookup compares the whole reference");
     }
 
     // REQ-018

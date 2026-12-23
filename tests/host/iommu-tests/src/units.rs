@@ -676,3 +676,33 @@ fn a_vtd_unit_whose_registers_leave_the_window_is_refused() {
     assert!(Vtd::new(vtd_model(VTD_CAP, far), TestMem::leak(), 0x1000).is_err(), "IOTLB registers past the mapped page");
     assert!(Vtd::new(vtd_model(VTD_CAP, far), TestMem::leak(), span).is_ok());
 }
+
+/// Each unit is given its pages only after a barrier that covers what the CPU put in them.
+/// Canary: `io_wmb` dropped from a unit's `new`.
+#[test]
+fn tables_ordered_before_their_registers() {
+    use azos_dma::order::trace::{count, Barrier};
+    // The barriers this thread had run when the unit first wrote one of its base registers.
+    fn at_first_base(m: FakeMmio, bases: &'static [usize], new: impl FnOnce(FakeMmio)) -> u32 {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let s = seen.clone();
+        let start = count(Barrier::IoWmb);
+        new(m.on_write(move |off| {
+            if bases.contains(&off) {
+                s.lock().unwrap().get_or_insert(count(Barrier::IoWmb) - start);
+            }
+        }));
+        let n = *seen.lock().unwrap();
+        n.expect("a base register was written")
+    }
+    let rv = at_first_base(riscv_model(RV_CAP_EXT), &[riscv::REG_CQB, riscv::REG_FQB, riscv::REG_DDTP], |m| {
+        RiscvIommu::new(m, TestMem::leak()).unwrap();
+    });
+    let smmu = at_first_base(smmu_model(SMMU_IDR0, SMMU_IDR1), &[smmuv3::REG_STRTAB_BASE, smmuv3::REG_CMDQ_BASE], |m| {
+        Smmuv3::new(m, TestMem::leak(), 0xff).unwrap();
+    });
+    let amd = at_first_base(amd_model(), &[amdvi::REG_DEV_TABLE, amdvi::REG_CMD_BUF], |m| {
+        AmdVi::new(m, TestMem::leak(), 0xff).unwrap();
+    });
+    assert_eq!((rv, smmu, amd), (1, 1, 1));
+}

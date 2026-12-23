@@ -30,6 +30,8 @@
 //! | `canary-xhci-reset-keeps-devices` | the core keeps the devices a reset controller forgot | `a_command_timeout_resets_the_controller_and_the_device_comes_back` |
 //! | `canary-xhci-reset-event-ring` | a reset keeps the event ring's old cursor | `a_command_timeout_resets_the_controller_and_the_device_comes_back` |
 //! | `canary-xhci-hse-latches` | a host system error latches the controller, no reset | `a_host_system_error_resets_the_controller_and_a_second_latches_it` |
+//! | `canary-xhci-stray-completes` | a transfer event naming no queued descriptor completes the oldest one | `short::trailing_event_completes_nothing` |
+//! | `canary-xhci-window-unbounded` | capability offsets past the controller's window are used | `window::no_room_means_no_start`, `window::xecp_past_window_refused` |
 //! | `canary-dwc2-hprt-w1c` | HPRT0 written back as read (the port disabled) | `dwc2::a_full_speed_device_on_the_root_port_is_addressed_and_configured` |
 //! | `canary-dwc2-toggle` | the data toggle never read back | `dwc2::consecutive_bulk_transfers_keep_the_data_toggle` |
 //! | `canary-dwc2-no-bounce` | an IN tail received in place | `dwc2::an_in_shorter_than_a_packet_is_bounced_and_never_overruns` |
@@ -67,4 +69,8 @@ mod ring3;
 #[cfg(test)]
 mod reset;
 #[cfg(test)]
+mod short;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod window;

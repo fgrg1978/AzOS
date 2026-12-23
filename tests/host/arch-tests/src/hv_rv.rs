@@ -75,7 +75,7 @@ mod csr_numbers {
         for cause in [9u32, 10, 11, 20, 21, 22, 23] {
             assert_eq!(csr::HEDELEG_GUEST & (1 << cause), 0, "cause {cause} is delegated");
         }
-        for cause in [0u32, 3, 8, 12, 13, 15] {
+        for cause in [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 12, 13, 15] {
             assert_ne!(csr::HEDELEG_GUEST & (1 << cause), 0, "cause {cause} is not delegated");
         }
         assert_eq!(csr::HIDELEG_GUEST, (1 << 2) | (1 << 6) | (1 << 10));
@@ -1293,23 +1293,26 @@ mod aia_enter {
     }
 
     #[test]
-    fn second_trap_faults_not_loops() {
+    fn second_trap_goes_to_guest() {
         let mut h = Fake::new(16, 2, &[(VIRT_INSN, CSRR_SIREG), (VIRT_INSN, CSRR_SIREG), (ECALL_VS, 0)]);
         let mut c = ctx(0x1060_0000, 0);
-        assert_eq!(enter(&mut h, &mut c), Exit::Other(csr::EXC_VIRTUAL_INSTRUCTION));
+        assert_eq!(enter(&mut h, &mut c), Exit::HostInterrupt);
         assert_eq!(h.ran, 2, "one retry");
+        assert_eq!(st(&c).vs.vscause, csr::EXC_ILLEGAL_INSTRUCTION);
     }
 
     #[test]
-    fn non_aia_or_fileless_faults() {
+    fn fileless_access_goes_to_guest() {
         let mut h = Fake::new(17, 2, &[(VIRT_INSN, CSRR_SSTATUS)]);
         let mut c = ctx(0x1070_0000, 0);
-        assert_eq!(enter(&mut h, &mut c), Exit::Other(csr::EXC_VIRTUAL_INSTRUCTION));
+        assert_eq!(enter(&mut h, &mut c), Exit::HostInterrupt);
         assert_eq!((h.ran, st(&c).vsfile), (1, 0));
+        assert_eq!(st(&c).vs.vstval, CSRR_SSTATUS);
         let mut none = Fake::new(18, 0, &[(VIRT_INSN, CSRR_SIREG), (ECALL_VS, 0)]);
         let mut c2 = ctx(0x1080_0000, 0);
-        assert_eq!(enter(&mut none, &mut c2), Exit::Other(csr::EXC_VIRTUAL_INSTRUCTION));
+        assert_eq!(enter(&mut none, &mut c2), Exit::HostInterrupt);
         assert_eq!(none.ran, 1, "nothing to retry with");
+        assert_eq!(st(&c2).vs.vscause, csr::EXC_ILLEGAL_INSTRUCTION);
     }
 
     /// A vCPU the guest restarts (`CPU_OFF`, `CPU_ON`) is a new context for
@@ -1675,12 +1678,13 @@ mod guest_fetch {
     }
 
     #[test]
-    fn other_csr_faults_no_file() {
+    fn other_csr_reaches_guest() {
         let script = [trap(EXC_VIRTUAL_INSTRUCTION, 0, 0), trap(EXC_ECALL_VS, 0, 0)];
         let mut g = Guest::new(42, 2, &script).at(PC, CSRR_SSTATUS);
         let mut c = ctx(0x2060_0000);
-        assert_eq!(enter(&mut g, &mut c), Exit::Other(EXC_VIRTUAL_INSTRUCTION));
+        assert_eq!(enter(&mut g, &mut c), Exit::HostInterrupt);
         assert_eq!((g.ran, guest::load(&c).vsfile), (1, 0));
+        assert_eq!(guest::load(&c).vs.vstval, u64::from(CSRR_SSTATUS), "the instruction read back");
     }
 
     #[test]
@@ -1692,7 +1696,7 @@ mod guest_fetch {
             (trap(EXC_VIRTUAL_INSTRUCTION, u64::from(WFI), 0), Exit::Wait),
             (trap(EXC_INST_GUEST_PAGE_FAULT, GVA, 0), Exit::Fault { gpa: GPA, access: StageAccess::Exec }),
             (trap(EXC_ECALL_VS, 0, 0), Exit::Hypercall),
-            (trap(csr::EXC_LOAD_PAGE_FAULT, 0, 0), Exit::Other(csr::EXC_LOAD_PAGE_FAULT)),
+            (trap(csr::EXC_LOAD_PAGE_FAULT, 0, 0), Exit::HostInterrupt),
         ] {
             let mut g = Guest::new(40, 0, &[t]).at(PC, CSRR_SIREG);
             let mut c = ctx(0x2070_0000);

@@ -3,6 +3,9 @@
 
 use crate::*;
 
+mod readahead;
+pub(crate) use readahead::create_readahead_task;
+
 /// `fs-wb`'s TID once it runs (0 before). The watermark waker's target.
 static FS_WB_TID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 

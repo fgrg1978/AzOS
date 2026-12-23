@@ -60,7 +60,7 @@ fn main() {
         panic!("rotation root {} also serves as a signing key", root_path.display());
     }
     if release_build() {
-        if let Some(why) = release_key_refusal_as(&root, &keys_dir, false, "root_pub.bin") {
+        if let Some(why) = release_key_refusal_as(&root, &keys_dir, env::var_os("CARGO_FEATURE_KEY_ROTATION").is_some(), "root_pub.bin") {
             panic!("invalid release rotation root {}: {why}", root_path.display());
         }
     }

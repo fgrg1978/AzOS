@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! SpacemiT K1 GPIO (`spacemit,k1-gpio`, `gpio@d4019000`). Offsets from Linux v7.2.9 `gpio-spacemit-k1.c` and `spacemit,k1-gpio.yaml`.
+//! SpacemiT K1 GPIO (`spacemit,k1-gpio`, `gpio@d4019000`). Offsets from Linux v7.3.10 `gpio-spacemit-k1.c` and `spacemit,k1-gpio.yaml`.
 //! Banks 0..2 interleave: the three words of one register are 4 bytes apart, and the registers are 0x0c apart. Bank 3 sits at 0x100.
 //! `GPLR` is read-only. `GPDR` is read-write, 1 = output. `GPSR` and `GPCR` are write-only set/clear: bit `b` changes pin `b` only. `GEDR` is write-1-to-clear. `GAPMASK` is read-write, 1 = unmasked.
 //! An enabled edge latches in `GEDR` even while the pin is masked, so it is still there at unmask. The binding allows edges only, no level interrupts. Verify on silicon.

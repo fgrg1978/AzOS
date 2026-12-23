@@ -142,8 +142,8 @@ so a value set by hand wins. A hard incompatibility is a `depends on`.
 | IoT / HMI | iot-hmi | soft | hardened | Display, touch, battery. |
 | Wearable | wearable | soft | hardened | Hardware class embedded. |
 | Gateway | gateway | soft | hardened | Larger network tables. |
-| Desktop | desktop | soft | hardened | Hardware class desktop; demand paging; `VIRT` hosted on x86_64 and aarch64. |
-| Server | server | none | hardened | Hardware class server; `VIRT` hosted on x86_64 and aarch64. |
+| Desktop | desktop | soft | hardened | Hardware class desktop; native userland; demand paging; `VIRT` hosted on x86_64 and aarch64. |
+| Server | server | none | hardened | Hardware class server; native userland; `VIRT` hosted on x86_64 and aarch64. |
 
 `make check-presets` expands every preset on every ISA and hands the result to
 `tools/build/kconfig_to_cargo.py`; it fails when an expansion warns, the preset is not the one
@@ -231,8 +231,8 @@ else. `python3 tools/build/gen_defconfigs.py` (`make defconfigs`) rewrites them;
 `python3 tools/build/gen_defconfigs.py --check`, run by `make check0`, fails when one is not what
 its fragments assemble or does not keep the axes its name gives once Kconfig has expanded
 it. `make defconfig` asks two questions, the ISA (the host's by default) and the domain (a preset),
-and loads the QEMU development image of that pair, with the Linux personality and BusyBox
-(`+linux-dev`: the gate's `+linux` pins BusyBox off) (`make defconfig ARCH=aarch64 PRESET=robot`
+and loads the QEMU development image of that pair, with the native userland
+(`make defconfig ARCH=aarch64 PRESET=robot`
 answers them); the pairs `tools/gate/preset_boot_green.tsv` does not list as green are marked
 without a gate row (a green pair has one, `preset boot: <preset> <isa>`, that runs the three commands
 and needs the selected shell to answer on a clean console; the file says why each other pair fails). `make defconfig-<name>` loads a committed defconfig into `.config` and runs
@@ -241,8 +241,11 @@ and needs the selected shell to answer on a clean console; the file says why eac
 
 | Defconfig | Used by |
 |---|---|
-| `generic-sbc-<arch>-dev+qemu+linux+gui` | `make check` (all three ISAs), the gate's generic image |
-| `robot-sbc-<arch>-dev+qemu+linux+gui` | `make check CHECK_PRESET=robot`, the gate's robot rows, vsbench |
+| `desktop-desktop-<arch>-dev+qemu+gui`, `server-server-<arch>-dev+qemu` | Native desktop and server preset boot rows (all three ISAs) |
+| `generic-sbc-<arch>-dev+qemu+linux+gui` | `make check` (all three ISAs), the gate's Linux-personality rows |
+| `robot-sbc-<arch>-dev+qemu+linux+gui` | `make check CHECK_PRESET=robot`, the control kernel of `make native-not-unix` |
+| `generic-sbc-<arch>-dev+qemu+native+gui` | the gate's generic image and the sealed system image row, without the Linux personality |
+| `robot-sbc-<arch>-dev+qemu+native+gui` | the gate's robot rows, vsbench, the size budget (riscv64) and the KASLR images |
 | `generic-sbc-riscv64-dev` | `make defconfig-generic-sbc-riscv64-dev`, the fallback when there is no `.config` |
 | `generic-embedded-riscv64+board-generic`, `generic-server-riscv64+board-generic` | the embedded and fleet profiles (`make build-fleet`) |
 | `robot-embedded-riscv64+board-generic`, `robot-server-riscv64+board-generic` | the gate's embedded and fleet rows |
@@ -329,9 +332,26 @@ names `--features` itself, and `tools/lint/areas/*/compile_time_hooks.tsv` lists
 are still compile-time and why (the rest are runtime `canary=` names,
 `kernel/src/canary_rt.rs`).
 
+**Demo grants, test keys and scenarios.** Three symbols, each needing `BUILD_TYPE_DEV` and
+`BOARD_QEMU`, carry what only a development QEMU image holds: `QEMU_DEMO_GRANTS` (the `pwm.0` and
+`gpio.0` grants, the `endpoint.demo` and `endpoint.bench` rows), `QEMU_DEV_KEYS` (the TEST topology
+and module keys) and `QEMU_DEV_SCENARIOS` (the drivetrain, the ring-3 driver starts, the simulated
+GPS fix). A release or certifiable QEMU or VM image has none: it builds only with
+`TOPOLOGY_PUBKEY_PATH` naming the fleet's key, and admits a native module only under a fleet module
+key. `kernel/build.rs` refuses their features and every `*-canary` outside `BUILD_TYPE_DEV`;
+`tools/lint/kconfig_lint.py` fails on a kernel feature that turns on a canary, a test key or a
+simulated sensor without being refused there, and on a `qemu` board feature that carries any of
+them; `tools/build/test_kconfig_to_cargo.py` follows the features of every shipped defconfig, as
+shipped and as a release image. A gate row that boots those scenarios builds from a development
+configuration.
+
 Kconfig gives a build its defaults. A device may override a few of them at run time from
 the signed key-value file the boot reads (`CONFIG.INI`, `crates/core/config`); a symbol's
 help says when it is one of them.
+
+The IPv4 address is one of them: `net_ip`, `net_mask` and `net_gateway`, or a lease with `dhcp=1`. The
+built-in `net_ip` is 10.0.2.15, and the `CONFIG.INI` of a built image repeats it. With `dhcp=1` that value only
+stands in until the lease ([network](network.md)), so a machine whose fixed address is 10.0.2.15 needs `dhcp=0`.
 
 ## Adding an option
 
@@ -395,7 +415,7 @@ A value is changed with `make config` (menuconfig), `make nconfig`, `make oldcon
 
 Generated by `python3 tools/build/gen_config_index.py` from the Kconfig tree: one row per declared
 symbol, the topic file that declares it, and its prompt.
-The index lists every declared option: 1558.
+The index lists every declared option: 1841.
 
 | Option | File | Description |
 |--------|------|-------------|
@@ -410,6 +430,7 @@ The index lists every declared option: 1558.
 | `A64_CRC32_NEVER` | `config/arch/Kconfig.isa-aarch64` | n: never use it |
 | `A64_CRC32_PROBE` | `config/arch/Kconfig.isa-aarch64` | probe: use it when the boot finds it, fall back otherwise |
 | `A64_CRC32_REQUIRE` | `config/arch/Kconfig.isa-aarch64` | require: baseline; refuse to boot without it |
+| `A64_DIRTY_FAULT` | `config/arch/Kconfig.isa-aarch64` | Dirty state by page fault where TCR_EL1.HD is off |
 | `A64_E0PD_NEVER` | `config/arch/Kconfig.isa-aarch64` | n: never use it |
 | `A64_E0PD_PROBE` | `config/arch/Kconfig.isa-aarch64` | probe: use it when the boot finds it, fall back otherwise |
 | `A64_E0PD_REQUIRE` | `config/arch/Kconfig.isa-aarch64` | require: baseline; refuse to boot without it |
@@ -419,6 +440,7 @@ The index lists every declared option: 1558.
 | `A64_HAFDBS_NEVER` | `config/arch/Kconfig.isa-aarch64` | n: never use it |
 | `A64_HAFDBS_PROBE` | `config/arch/Kconfig.isa-aarch64` | probe: use it when the boot finds it, fall back otherwise |
 | `A64_HAFDBS_REQUIRE` | `config/arch/Kconfig.isa-aarch64` | require: baseline; refuse to boot without it |
+| `A64_HW_DIRTY` | `config/arch/Kconfig.isa-aarch64` | Hardware dirty state (TCR_EL1.HD, DBM leaves) |
 | `A64_LSE_NEVER` | `config/arch/Kconfig.isa-aarch64` | n: never use it |
 | `A64_LSE_PROBE` | `config/arch/Kconfig.isa-aarch64` | probe: use it when the boot finds it, fall back otherwise |
 | `A64_LSE_REQUIRE` | `config/arch/Kconfig.isa-aarch64` | require: baseline; refuse to boot without it |
@@ -493,6 +515,7 @@ The index lists every declared option: 1558.
 | `ACCEL_DOMAIN_KIB` | `config/subsys/Kconfig.accel` | Accelerator memory one Domain may reserve (KiB) |
 | `ACCEL_DOMAIN_SLICE_US` | `config/subsys/Kconfig.accel` | Accelerator time one Domain may reserve per period (microseconds) |
 | `ACCEL_EXAMPLE` | `config/subsys/Kconfig.accel` | Start the accelerator example at boot |
+| `ACCEL_JOB_MAX_DIM` | `config/subsys/Kconfig.accel` | Accelerator job: largest dimension |
 | `ACCEL_PERIOD_US` | `config/subsys/Kconfig.accel` | Accelerator accounting period (microseconds) |
 | `ADS1115_CONVERSION_POLL_ITERS` | `crates/drivers/sensor/Kconfig.ads1115` | ADS1115 ADC: most config-register polls of one blocking read |
 | `ADS1115_PIPELINE` | `crates/drivers/sensor/Kconfig.ads1115` | ADS1115 ADC: pipelined battery reading (no conversion polling) |
@@ -506,10 +529,12 @@ The index lists every declared option: 1558.
 | `ARP_CACHE_SIZE` | `crates/net/stack/Kconfig.net` | ARP cache entries |
 | `ARP_PENDING_SIZE` | `crates/net/stack/Kconfig.net` | Outstanding ARP requests remembered |
 | `ASID_BITS` | `crates/core/mm/Kconfig.mm` | Address-space ID width the allocator uses (bits) |
+| `ASYNC_LEND_EDGES` | `config/limits/Kconfig.limits` | Asynchronous priority lends alive at once |
 | `AUDIOD` | `userspace/services/audiod/Kconfig.audio` | Audio server (AUDIOD.ELF): mixes the clients' streams into the one device stream |
 | `AUDIOD_PUMP_LEVEL` | `userspace/services/audiod/Kconfig.audio` | Audio server: the mixer's real-time band level |
 | `AUDIOD_PUMP_PERIOD_US` | `userspace/services/audiod/Kconfig.audio` | Audio server: the mixer's reservation, period (us) |
 | `AUDIOD_PUMP_RUNTIME_US` | `userspace/services/audiod/Kconfig.audio` | Audio server: the mixer's reservation, run time per period (us) |
+| `AUDIOD_WORK_PAGES` | `crates/core/topology/Kconfig.topology` | AUDIOD.ELF mappings for stream queues and arenas (4 KiB working pages) |
 | `AUDIO_ARENA_KB_MAX` | `userspace/services/audiod/Kconfig.audio` | Audio server: largest arena of one stream (KiB) |
 | `AUDIO_CAPTURE` | `userspace/services/audiod/Kconfig.audio` | Audio server: capture streams (the microphone) |
 | `AUDIO_MAX_PERIODS` | `userspace/services/audiod/Kconfig.audio` | Audio server: most periods in one stream's arena |
@@ -523,6 +548,7 @@ The index lists every declared option: 1558.
 | `AZ_KMOD_POOL_KIB` | `config/subsys/Kconfig.drivers` | Ring-0 module pool (KiB) |
 | `AZ_MODULES` | `config/subsys/Kconfig.drivers` | Native driver modules (.az) |
 | `AZ_MODULES_KERNEL` | `config/subsys/Kconfig.drivers` | Native driver modules loaded into the kernel (ring 0) |
+| `AZ_MODULE_FLOOR_STRICT` | `config/subsys/Kconfig.drivers` | Stop a native module whose rollback floor could not be kept |
 | `AZ_MODULE_WINDOW_BASE` | `config/subsys/Kconfig.drivers` | Native module window: base address |
 | `AZ_MODULE_WINDOW_SIZE` | `config/subsys/Kconfig.drivers` | Native module window: size in bytes |
 | `B2_HOLD_MIN_MS` | `crates/core/actuation/Kconfig.effects` | Minimum hold of a device after the kernel drove it to its safe state (ms) |
@@ -546,12 +572,14 @@ The index lists every declared option: 1558.
 | `BOOT_BENCH_ITERS` | `config/axes/Kconfig.build` | Boot \[BENCH-RES\] sweep: iterations per microbenchmark |
 | `BOOT_BENCH_PRIORITY` | `config/axes/Kconfig.build` | Boot \[BENCH-RES\] sweep: task priority |
 | `BOOT_INI_MAX_KB` | `crates/core/topology/Kconfig.topology` | Largest CONFIG.INI the boot reads (KiB) |
+| `BOOT_MIN_RAM_MIB` | `crates/core/mm/Kconfig.mm` | Minimum managed RAM to admit the boot (MiB, 0 = none) |
 | `BOOT_SELFTESTS` | `config/axes/Kconfig.build` | Boot self-tests: start the demo, stress and probe work at boot |
 | `BOOT_SLOTS` | `crates/core/ota/Kconfig.ota` | A/B boot slots: slot validation, boot counter, recovery mode, boot confirmation |
 | `BUILD_TYPE_CERTIFIABLE` | `config/axes/Kconfig.build` | Certifiable: release, with secure boot and signed OTA forced on |
 | `BUILD_TYPE_DEV` | `config/axes/Kconfig.build` | Development: test machinery and the TEST key allowed |
 | `BUILD_TYPE_RELEASE` | `config/axes/Kconfig.build` | Release: test machinery forced off, TEST key refused |
-| `BUSYBOX` | `config/axes/Kconfig.personality` | BusyBox (static, run through the Linux personality) |
+| `BUILTIN_EFFECTS_FULL` | `crates/core/topology/Kconfig.topology` | Development: the built-in rows may do every gated effect, camera and microphone included |
+| `CAMERA_PIPELINE` | `crates/core/devhost/Kconfig.frame` | Camera pipeline: the frame pool and the Frame interface for a camera |
 | `CANARY_RUNTIME` | `config/axes/Kconfig.build` | Runtime gate canaries: canary=&lt;name&gt;\[,&lt;name&gt;\] on the kernel command line |
 | `CANARY_RUNTIME_MAX` | `config/limits/Kconfig.limits` | Runtime gate canaries: most names the armed set holds |
 | `CAN_LOOPBACK` | `crates/drivers/bus/Kconfig.can` | CAN: loopback controller (no wire) |
@@ -560,30 +588,43 @@ The index lists every declared option: 1558.
 | `CAN_MCP2515_POLL_US` | `crates/drivers/bus/Kconfig.can` | CAN: MCP2515 service period (us) |
 | `CAN_MCP2515_PRIORITY` | `crates/drivers/bus/Kconfig.can` | CAN: priority of the can-svc task |
 | `CAN_MCP2515_SPI_BUS` | `crates/drivers/bus/Kconfig.can` | CAN: SPI bus the MCP2515 sits on |
+| `CAPTEST_WORK_PAGES` | `crates/core/topology/Kconfig.topology` | CAPTEST.ELF capability test mappings (4 KiB working pages) |
+| `CAP_CHUNK_SLOTS` | `config/limits/Kconfig.limits` | Slots of a capability table made at a time |
 | `CAP_DENIAL_RECORDS_PER_WINDOW` | `crates/core/decision/Kconfig.decisions` | Capability denial records per task, class and one-second window |
+| `CAP_HANDLE_MASK` | `config/kernel/Kconfig.hardening` | Mask capability handles per Domain |
+| `CAP_HANDLE_MASK_SEED` | `config/kernel/Kconfig.hardening` | Fixed handle-mask boot seed (0: draw from entropy) |
 | `CAP_LOOKUP_CACHE` | `config/limits/Kconfig.limits` | Capability lookup cache: entries per task table (0 = none, a power of two) |
 | `CAP_REVOKE_CHAIN_CANARY` | `config/axes/Kconfig.build` | Canary: skip the revoked-ancestor check on a capability's use |
 | `CAP_SLOT_EXT` | `crates/core/ipc/Kconfig.ipc` | Capability slots are 128 bits: badge and rights width |
+| `CAP_SWEEP_BUDGET` | `config/limits/Kconfig.limits` | Slots a revoke looks at before it leaves the rest |
 | `CHAOS` | `config/axes/Kconfig.build` | Fault injection (chaos=&lt;point&gt;:&lt;rate&gt; on the kernel command line) |
 | `CHAOS_SEED` | `config/axes/Kconfig.build` | Fault injection: default seed |
 | `CHAOS_TIMER_DELAY_US` | `config/axes/Kconfig.build` | Fault injection: how late an injected timer-wake fault wakes (us) |
+| `CLOCK_DELAY_FLOOR_NS` | `crates/drivers/rtc/Kconfig.rtc` | Clock: shortest round trip a reference sample may report, nanoseconds |
+| `CLOCK_FIRST_STEP_MAX_S` | `crates/drivers/rtc/Kconfig.rtc` | Clock: seconds a source the topology does not trust may step the wall clock per window |
+| `CLOCK_STEP_WINDOW_S` | `crates/drivers/rtc/Kconfig.rtc` | Clock: length of the window CLOCK_FIRST_STEP_MAX_S is counted in, seconds |
 | `COMPANION_CAMERA_PERIOD_MS` | `kernel/src/tasks/Kconfig.camera` | Frame class: capture period while a reader is attached (ms) |
+| `COMPMGR_MAX_COMPONENTS` | `crates/core/topology/Kconfig.topology` | Components the component manager keeps |
+| `COMPMGR_POLL_CANARY` | `config/axes/Kconfig.build` | Canary: poll the component manager's event port every 20 ms |
+| `COMPMGR_SETTLED_LIE_CANARY` | `config/axes/Kconfig.build` | Canary: report one blocked component in a settled plan |
+| `COMPMGR_SPAWN_FRAMES` | `crates/core/topology/Kconfig.topology` | Frame budget for starting the component manager |
 | `COMPOSITOR` | `userspace/services/compositor/Kconfig.display` | Compositor (COMPSRV.ELF): the sole holder of the Display interface, the trusted path's banner |
 | `COMPOSITOR_BANNER_MS` | `userspace/services/compositor/Kconfig.display` | Compositor: milliseconds the trusted-path banner holds the focus gate after the Secure Attention Key |
 | `COMPOSITOR_FRAME_MS` | `userspace/services/compositor/Kconfig.display` | Compositor: milliseconds between two looks at the clients' damage and the trusted page |
 | `COMPOSITOR_SURFACE_PAGES` | `userspace/services/compositor/Kconfig.display` | Compositor: 4 KiB pages of the screen's surface the server's row may hold |
 | `CONSOLE_ARGS` | `tools/build/gen_userspace_kconfig.py` | (no prompt — internal/derived) |
 | `CONSOLE_DEFER_BYTES` | `crates/drivers/console/Kconfig.console` | Console deferred-line buffer (bytes) |
+| `CONSOLE_FIRST_USER` | `crates/drivers/console/Kconfig.console` | Console login with no user: only the first user can be made, with the device's code |
 | `CONSOLE_LOCKDOWN` | `config/axes/Kconfig.security` | Production console lockdown: no kernel console, unprivileged user shell |
 | `CONSOLE_LOGIN` | `crates/drivers/console/Kconfig.console` | Console login: the native shell starts only after a secure-attention login |
 | `CONSOLE_PATH` | `tools/build/gen_userspace_kconfig.py` | (no prompt — internal/derived) |
-| `CONSOLE_PROGRAM_BUSYBOX_SH` | `tools/build/gen_userspace_kconfig.py` | BusyBox sh (BUSYBOX.ELF, Linux personality, GPL-2.0-only) |
 | `CONSOLE_PROGRAM_HELLO` | `tools/build/gen_userspace_kconfig.py` | HELLO.ELF |
 | `CONSOLE_PROGRAM_NONE` | `tools/build/gen_userspace_kconfig.py` | None (the in-kernel shell has the console) |
 | `CONSOLE_PROGRAM_SH` | `tools/build/gen_userspace_kconfig.py` | Native shell (SH.ELF, served by TERMD.ELF, named by NAMESD.ELF) |
 | `CONSOLE_RT_APPEND_ONLY` | `crates/core/trace/Kconfig.trace` | Real-time callers of the kernel log only append to the console |
 | `CONSOLE_TX_IRQ_BUDGET` | `crates/drivers/console/Kconfig.console` | Console: most bytes one TX interrupt moves to the UART |
 | `CONSOLE_TX_RING_BYTES` | `crates/drivers/console/Kconfig.console` | Console UART transmit ring (bytes) |
+| `CONTROL_DOMAIN` | `config/axes/Kconfig.use` | (no prompt — internal/derived) |
 | `CONTROL_TXN_TICKS` | `crates/core/sched/Kconfig.sched` | Control plane: transactional ticks (rollback recoverable faults) |
 | `COREUTIL_INSTANCES` | `config/limits/Kconfig.limits` | Live COREUTIL.ELF processes the shell can run at once |
 | `CPU_HOTPLUG` | `config/arch/Kconfig.platform` | CPU hotplug: take a CPU offline and bring it back at run time |
@@ -627,7 +668,11 @@ The index lists every declared option: 1558.
 | `DOMAIN_DEATH_NOTICE` | `crates/core/ipc/Kconfig.ipc` | A Domain's end is a port source (PORT_SRC_DOMAIN) |
 | `DOMAIN_ENTRY_COUNTERS` | `crates/core/trace/Kconfig.trace` | Count kernel entries per Domain by foundational case |
 | `DRIVER_MAX_RESTARTS` | `kernel/src/tasks/Kconfig.tasks` | Ring-3 driver table: auto-restart attempts before giving up |
+| `DRIVER_RESTART_PER_BOOT` | `kernel/src/tasks/Kconfig.tasks` | Driver registry: limit restarts per boot |
 | `DRIVER_SWAP` | `crates/drivers/console/Kconfig.console` | Live update of a supervised server: the recovery console's swap command |
+| `DRONE_COMPANION_THROTTLE_PCT` | `crates/domains/robot/Kconfig.robot` | Drone: least throttle a companion flies with in the air (percent) |
+| `DRONE_STICK_LEAN_DEG` | `crates/domains/robot/Kconfig.robot` | Drone: roll and pitch at full stick (degrees) |
+| `DRONE_TILT_LAND_DEG` | `crates/domains/robot/Kconfig.robot` | Drone: tilt that lands it (degrees) |
 | `DRV_AHCI` | `crates/drivers/block/Kconfig.nvme-ahci` | SATA disk over PCIe (native AHCI 1.3 host) |
 | `DRV_BUZZER_CALL_BUDGET_US` | `config/subsys/Kconfig.drivers` | Piezo buzzer: call budget (microseconds, 0: none) |
 | `DRV_BUZZER_PLACEMENT_KERNEL` | `config/subsys/Kconfig.drivers` | kernel |
@@ -702,13 +747,14 @@ The index lists every declared option: 1558.
 | `ENTROPY_TPM_SOURCE_CREDIT` | `kernel/src/boot/Kconfig.entropy` | credit: mix and credit (trust the TPM) |
 | `ENTROPY_TPM_SOURCE_MIX` | `kernel/src/boot/Kconfig.entropy` | mix-only: mix, never credit |
 | `ENTROPY_TPM_SOURCE_OFF` | `kernel/src/boot/Kconfig.entropy` | off: never ask the TPM for random bytes |
-| `ENTROPY_UNSEEDED_FAIL_CLOSED` | `kernel/src/boot/Kconfig.entropy` | Require seeded entropy for networking at boot and Linux processes |
+| `ENTROPY_UNSEEDED_FAIL_CLOSED` | `kernel/src/boot/Kconfig.entropy` | Require seeded entropy for boot networking and Linux processes (default on for robot and static separation) |
 | `ENTROPY_UNSEEDED_WAIT_MS` | `kernel/src/boot/Kconfig.entropy` | Deadline for an unseeded boot (ms) |
 | `ESTOP_DEADMAN_CHALLENGE_MS` | `crates/domains/robot/Kconfig.estop` | Challenge rotation (ms) |
 | `ESTOP_DEADMAN_CONTAIN` | `crates/domains/robot/Kconfig.estop` | Arm the robot type's containment |
 | `ESTOP_DEADMAN_LATCH` | `crates/domains/robot/Kconfig.estop` | Latch the e-stop |
 | `ESTOP_DEADMAN_OFF` | `crates/domains/robot/Kconfig.estop` | Off: silence does nothing |
 | `ESTOP_DEADMAN_TIMEOUT_MS` | `crates/domains/robot/Kconfig.estop` | Dead-man timeout (ms) |
+| `ESTOP_DEV_RELEASE` | `crates/domains/robot/Kconfig.estop` | Development: release the emergency stop without a signed key, a device record or a recorder |
 | `ESTOP_HELD_DEAD_MS` | `kernel/src/tasks/Kconfig.tasks` | E-stop: a held source no longer evaluated after (ms) |
 | `ESTOP_INGRESS` | `crates/domains/robot/Kconfig.estop` | Remote e-stop ingress: authenticated AZES stop frames, not through TCP |
 | `ESTOP_INGRESS_ETH` | `crates/domains/robot/Kconfig.estop` | Transport: raw Ethernet frames (EtherType 0x88B5) |
@@ -720,15 +766,27 @@ The index lists every declared option: 1558.
 | `ESTOP_INGRESS_UART` | `crates/domains/robot/Kconfig.estop` | Transport: the UART e-stop line |
 | `ESTOP_INGRESS_UDP` | `crates/domains/robot/Kconfig.estop` | Transport: UDP datagrams to ESTOP_INGRESS_UDP_PORT |
 | `ESTOP_INGRESS_UDP_PORT` | `crates/domains/robot/Kconfig.estop` | UDP port of the e-stop ingress |
-| `ESTOP_LEGACY_UART` | `crates/domains/robot/Kconfig.estop` | UART e-stop line: the CRC8 PKT_ESTOP frame latches |
+| `ESTOP_LEGACY_UART` | `crates/domains/robot/Kconfig.estop` | UART e-stop line: the CRC8 PKT_ESTOP frame stops the robot |
+| `ESTOP_STALL_FLIGHT_CUT` | `crates/domains/robot/Kconfig.estop` | A stalled flight loop latches and cuts the ESCs |
+| `ESTOP_STALL_FLIGHT_MS` | `crates/domains/robot/Kconfig.estop` | Flight loop stall bound (ms) |
+| `ESTOP_STALL_GROUND_MS` | `crates/domains/robot/Kconfig.estop` | Wheel or enforcement loop stall bound (ms) |
+| `EXEC_BOUNCE_KB` | `config/limits/Kconfig.limits` | Exec image read buffer (KiB) |
+| `EXEC_BOUNCE_SLOTS` | `config/limits/Kconfig.limits` | Exec image read buffers (cold execs that read at once) |
+| `EXEC_DIGEST_SLOTS` | `config/limits/Kconfig.limits` | Verified exec digests to remember |
+| `EXEC_FRAME_SLOTS` | `config/limits/Kconfig.limits` | Verified exec images to retain in frames |
 | `EXEC_IMAGE_CACHE_KB` | `config/limits/Kconfig.limits` | Verified exec image cache (KiB of frames; 0 = off) |
 | `EXEC_REMOVABLE_REHASH` | `config/limits/Kconfig.limits` | Hash every image spawned from a removable volume (no digest or kept-frame cache) |
+| `EXEC_STREAM_MAX_MB` | `config/limits/Kconfig.limits` | Largest streamed exec image (MiB) |
 | `EXT_ROBOT` | `config/extensions/Kconfig` | Robot: motors, sensors, safety envelope and enforcer |
+| `FAIR_SLICE_BACKGROUND_US` | `crates/core/sched/Kconfig.sched` | Fair class: slice of a task that hinted QOS_BACKGROUND (us) |
+| `FAIR_SLICE_LATENCY_US` | `crates/core/sched/Kconfig.sched` | Fair class: slice of a task that hinted QOS_LATENCY (us) |
+| `FAIR_SLICE_THROUGHPUT_US` | `crates/core/sched/Kconfig.sched` | Fair class: slice of a task that hinted QOS_THROUGHPUT (us) |
 | `FAIR_SLICE_US` | `crates/core/sched/Kconfig.sched` | Fair class: slice (us) |
 | `FAN` | `crates/core/energy/Kconfig.energy` | Thermal framework: fans as cooling devices (pwm-fan) |
 | `FAN_STALL_MS` | `crates/core/energy/Kconfig.energy` | Fans: stall time (ms) |
 | `FAN_TACH` | `crates/core/energy/Kconfig.energy` | Fans: tachometer speed and stall detection |
 | `FAT32_SECTOR_CLAIM_SLOTS` | `config/limits/Kconfig.limits` | FAT32 FAT-sector claim slots (1-64; concurrent FAT updates) |
+| `FAT32_WRITE_RUN_KB` | `crates/fs/Kconfig.fs` | FAT32: bytes one write gathers before it makes room for them (KiB) |
 | `FAT_PI_IO_SITES` | `config/limits/Kconfig.limits` | FAT32 F1 probe: distinct (task, lock) sites recorded (diagnostics) |
 | `FB_CONSOLE` | `userspace/services/compositor/Kconfig.display` | Framebuffer text console (mirrors the UART console) |
 | `FB_CONSOLE_COLS_MAX` | `crates/drivers/console/Kconfig.console` | Framebuffer console: text columns the grid can hold |
@@ -736,11 +794,13 @@ The index lists every declared option: 1558.
 | `FB_CONSOLE_SCROLLBACK` | `config/limits/Kconfig.limits` | Framebuffer console: lines of scrollback kept for the terminal server |
 | `FB_GENERIC` | `userspace/services/compositor/Kconfig.display` | Generic framebuffer (virtio-gpu, ramfb, Limine, device-tree simple-framebuffer) |
 | `FB_PANIC_SCREEN` | `userspace/services/compositor/Kconfig.display` | Framebuffer panic screen |
+| `FD_WORK_PAGES` | `crates/core/topology/Kconfig.topology` | FD.ELF search heap and worker buffers (4 KiB working pages) |
 | `FILE_CENSUS_EVERY` | `config/axes/Kconfig.build` | Backend operations per file-census line |
 | `FIREWALL_CONNTRACK_MAX` | `crates/net/stack/Kconfig.net` | Firewall: tracked TCP/UDP flows |
 | `FIREWALL_INBOUND_DROP` | `crates/net/stack/Kconfig.net` | Firewall: drop inbound packets no rule accepts |
 | `FIREWALL_TCP_TIMEOUT_S` | `crates/net/stack/Kconfig.net` | Firewall: idle timeout of an established TCP flow (s) |
 | `FIREWALL_UDP_TIMEOUT_S` | `crates/net/stack/Kconfig.net` | Firewall: idle timeout of a tracked UDP flow (s) |
+| `FLIGHT_CONTROL_UNPROVEN` | `crates/domains/robot/Kconfig.robot` | Build a drone for a real board with a flight control that is not proven |
 | `FLIGHT_TOOL_DRIVETRAIN` | `config/axes/Kconfig.build` | Gate kernel: the drivetrain belongs to FLIGHT.ELF |
 | `FOREIGN_DRIVERS_LX` | `config/axes/Kconfig.personality` | Linux drivers: the lx environment (ring-3 servers) |
 | `FP_HARDFLOAT_D` | `config/arch/Kconfig.isa` | RISC-V D extension (32 × f64 = 256 B, default rv64) |
@@ -759,13 +819,14 @@ The index lists every declared option: 1558.
 | `FS_DEFERRED_FREE_SLOTS` | `config/limits/Kconfig.limits` | FAT32 write-back: chains held until their unlinking entry is durable |
 | `FS_DISCARD_RUNS` | `crates/drivers/block/Kconfig.storage` | Free runs gathered before FAT32 issues a discard (2-64) |
 | `FS_EXT4_RING3` | `crates/fs/Kconfig.fs` | ext4 volumes, read-only, parsed and served in ring 3 (EXT4D.ELF) |
-| `FS_EXT4_RING3_MEM_PAGES` | `crates/fs/Kconfig.fs` | Frame budget of EXT4D.ELF (pages) |
+| `FS_EXT4_RING3_MEM_PAGES` | `crates/fs/Kconfig.fs` | Working memory of EXT4D.ELF (4 KiB pages) |
 | `FS_EXT4_RING3_MOUNT` | `crates/fs/Kconfig.fs` | Mount point of the ext4 volume |
 | `FS_EXT4_RING3_PARTITION` | `crates/fs/Kconfig.fs` | Partition of the boot medium the ext4 volume is on (1-based) |
 | `FS_EXT4_RING3_REPLY_MS` | `crates/fs/Kconfig.fs` | ext4 in ring 3: longest wait for one answer of the server (ms) |
 | `FS_MAX_HOLE_KB` | `crates/drivers/block/Kconfig.storage` | Largest hole a FAT32 write zero-fills (KiB; 0 = none) |
 | `FS_PKG_DIR_RESERVED` | `crates/core/pkg/Kconfig.packages` | Only the package installer's own tree may change /fat/PKG |
 | `FS_SUBDIR_CAPS` | `crates/fs/Kconfig.fs` | A task mints a Cap&lt;Dir&gt; for a subdirectory it holds and lends it to a child |
+| `FS_SUBDIR_CAPS_PER_DOMAIN` | `crates/fs/Kconfig.fs` | Distinct minted directories one Domain can hold at once |
 | `FS_SUBDIR_CAP_SLOTS` | `crates/fs/Kconfig.fs` | Distinct directories tasks can mint a Cap&lt;Dir&gt; for, across the system |
 | `FS_WRITEBACK` | `crates/fs/Kconfig.fs` | FAT32 write-back block cache (writes queue in RAM; fsync/sync make them durable) |
 | `FS_WRITEBACK_MAX_AGE_MS` | `crates/fs/Kconfig.fs` | FAT32 write-back: oldest unsynced write before the fs-wb task writes it (ms) |
@@ -783,15 +844,20 @@ The index lists every declared option: 1558.
 | `FW_MEM_CEILING_MIB` | `crates/core/mm/Kconfig.mm` | Ceiling on the RAM the firmware may claim (MiB, 0 = none) |
 | `FW_MEM_VET` | `crates/core/mm/Kconfig.mm` | Refuse firmware RAM that overlaps device windows or lacks the kernel image |
 | `GEOFENCE` | `crates/domains/robot/Kconfig.robot` | On-board geofence armed at the home fix |
+| `GEOFENCE_BREACH_LAND` | `crates/domains/robot/Kconfig.robot` | Land |
+| `GEOFENCE_BREACH_LATCH` | `crates/domains/robot/Kconfig.robot` | Latch the e-stop |
 | `GEOFENCE_FIX_MAX_AGE_MS` | `crates/domains/robot/Kconfig.robot` | Geofence: oldest fix it acts on (ms) |
 | `GEOFENCE_MIN_SATELLITES` | `crates/domains/robot/Kconfig.robot` | Geofence: minimum satellites for a trusted fix |
 | `GEOFENCE_POSITION_SOURCES` | `crates/domains/robot/Kconfig.robot` | Geofence: position sources it may trust (bit i: source i) |
 | `GEOFENCE_RADIUS_M` | `crates/domains/robot/Kconfig.robot` | Geofence radius (m) |
 | `GPIO_CONTROLLERS` | `crates/drivers/gpio/Kconfig.gpio` | GPIO: most controllers the Gpio interface serves |
 | `GPIO_SOFT_EXPANDER` | `crates/drivers/gpio/Kconfig.gpio` | GPIO: a soft 16-line expander as a second controller (test) |
+| `GROUPS_MAX` | `config/limits/Kconfig.limits` | Most processes with more than one thread |
+| `GROUP_THREADS_MAX` | `config/limits/Kconfig.limits` | Most threads of one process |
 | `HAS_RVV` | `config/arch/Kconfig.isa-riscv64` | (no prompt — internal/derived) |
 | `HDMI_HEIGHT` | `config/arch/Kconfig.platform` | HDMI framebuffer height (pixels) |
 | `HDMI_WIDTH` | `config/arch/Kconfig.platform` | HDMI framebuffer width (pixels) |
+| `HELLOC_WORK_PAGES` | `crates/core/topology/Kconfig.topology` | HELLOC.ELF TLS block and libc heap (4 KiB working pages) |
 | `HUNG_ACTION_NONE` | `kernel/src/tasks/Kconfig.tasks` | None (warning and record only) |
 | `HUNG_ACTION_RESTART` | `kernel/src/tasks/Kconfig.tasks` | Restart the server (stop the task a hung caller waits on) |
 | `HUNG_ACTION_SAFE_STOP` | `kernel/src/tasks/Kconfig.tasks` | Safe stop (latch the e-stop: actuators to their safe state) |
@@ -806,6 +872,7 @@ The index lists every declared option: 1558.
 | `HWBUS_AUTOBIND_AUTO` | `crates/drivers/hwbus/Kconfig.hwbus` | Auto: bind every device a driver table matches |
 | `HWBUS_AUTOBIND_TOPOLOGY` | `crates/drivers/hwbus/Kconfig.hwbus` | Topology only: bind what the signed topology admits |
 | `HWBUS_MAX_DEVICES` | `config/limits/Kconfig.limits` | Hardware bus: device objects |
+| `HWBUS_PROTECTED_RANGES` | `config/limits/Kconfig.limits` | Hardware bus: ranges of memory no device window may show |
 | `HWCLASS_DESKTOP` | `config/axes/Kconfig.hwclass` | Desktop / workstation |
 | `HWCLASS_EMBEDDED` | `config/axes/Kconfig.hwclass` | Embedded (small boards, 16-64 MiB of RAM) |
 | `HWCLASS_SBC` | `config/axes/Kconfig.hwclass` | Single-board computer (VF2, K1, Raspberry Pi 5, RK3588) |
@@ -830,6 +897,7 @@ The index lists every declared option: 1558.
 | `IMU_SAMPLE_QUEUED` | `crates/drivers/bus/Kconfig.i2c` | Queued read, re-armed from the task's tick (no wait) |
 | `INFSRV_BLOB_KIB` | `config/limits/Kconfig.limits` | Inference service: blob arena (KiB) |
 | `INFSRV_CONTEXTS` | `config/limits/Kconfig.limits` | Inference service: client contexts accounted |
+| `INFSRV_CONTEXT_IDLE_MS` | `config/limits/Kconfig.limits` | Inference service: time an unused context is kept (ms) |
 | `INFSRV_ENERGY_QUOTA_UJ` | `crates/core/energy/Kconfig.energy` | Inference service: energy quota of a context per window (uJ) |
 | `INFSRV_ENERGY_WINDOW_MS` | `crates/core/energy/Kconfig.energy` | Inference service: energy quota window (ms) |
 | `INFSRV_MODELS` | `config/limits/Kconfig.limits` | Inference service: model bundles held |
@@ -854,32 +922,54 @@ The index lists every declared option: 1558.
 | `IOMMU_STORAGE_TRANSLATE` | `crates/drivers/iommu/Kconfig.dma-iommu` | Translate NVMe and AHCI DMA through the IOMMU (the controller reaches only the pages its driver mapped) |
 | `IOMMU_VTD` | `crates/drivers/iommu/Kconfig.dma-iommu` | Intel VT-d (QEMU q35 intel-iommu): confine PCI DMA |
 | `IORING_ASYNC` | `crates/drivers/block/Kconfig.storage` | io_ring data entries are queued: no file or block work in a submit |
+| `IORING_BLOCK_OWN_DEADLINE` | `crates/core/ipc/Kconfig.ipc` | io_ring: a ring's own deadline orders its block requests |
 | `IORING_MAX_PARKED` | `config/limits/Kconfig.limits` | io_ring: entries one ring holds parked (timers, waits, fsyncs) |
 | `IORING_MAX_REGBUFS` | `config/limits/Kconfig.limits` | io_ring: registered buffers one ring holds (OP_BUF_REGISTER) |
+| `IORING_MAX_SLOTS` | `config/limits/Kconfig.limits` | io_ring: handles a restricted ring's list holds |
+| `IORING_REGBUFS` | `crates/core/ipc/Kconfig.ipc` | io_ring: buffers registered once and named by index |
+| `IORING_SQPOLL` | `crates/core/ipc/Kconfig.ipc` | io_ring: a kernel task may poll the submission queue |
+| `IORING_SQ_MAX` | `config/limits/Kconfig.limits` | io_ring: most submission entries one ring may ask for |
 | `IORING_WORKER` | `crates/drivers/block/Kconfig.storage` | io_ring worker: runs a real-time submitter's file entries outside the RT band |
 | `IORING_WORKER_PRIORITY` | `kernel/src/tasks/Kconfig.tasks` | io_ring worker task priority (outside the RT band: 12..30) |
+| `IO_CALL_MAX_KIB` | `config/limits/Kconfig.limits` | File read/write: bytes one call moves at most (KiB) |
 | `IPC_CALL_BUDGET_ENFORCE` | `crates/core/ipc/Kconfig.ipc` | IPC: a server's budget per call bounds the reservation it runs on |
 | `IPC_CALL_WAKE_RETRIES` | `config/limits/Kconfig.limits` | Wake-ups a blocked fast call or accept tolerates before giving up |
 | `IPC_DEADLINE_CHAIN` | `crates/core/ipc/Kconfig.ipc` | IPC: a call made while serving a call with a deadline is held to that deadline |
 | `IPC_ENDPOINTS` | `config/limits/Kconfig.limits` | Fast-call endpoints the machine may have live at once |
-| `IPC_ENDPOINTS_PER_TASK` | `config/limits/Kconfig.limits` | Endpoints one task may own at once |
+| `IPC_ENDPOINTS_PER_TASK` | `config/limits/Kconfig.limits` | Endpoints one Domain may own at once |
 | `IPC_FASTPATH` | `crates/core/ipc/Kconfig.ipc` | IPC fast path: a call or reply to a parked peer skips the dispatch |
 | `IPC_FASTPATH_RESUME` | `crates/core/ipc/Kconfig.ipc` | IPC fast path: finish a parked peer's syscall and start it at its exit |
+| `IPC_GROUP_MAX` | `config/limits/Kconfig.limits` | Server tasks one endpoint may have at once |
 | `IPC_LABELS` | `crates/core/ipc/Kconfig.ipc` | IPC: provenance labels, and the effect gate's meet over them |
 | `IPC_MSG_INLINE_WORDS` | `config/limits/Kconfig.limits` | Inline 64-bit words of a v2 call message (message descriptor) |
 | `IPC_MSG_MAX_CAPS` | `config/limits/Kconfig.limits` | Capabilities one IPC message may carry (all or nothing) |
 | `IPC_PORT_NOTICES` | `crates/core/ipc/Kconfig.ipc` | Endpoint no-senders and source-gone notices on event ports |
 | `IPC_RESOLVE_CACHE` | `crates/core/ipc/Kconfig.ipc` | IPC: per-task cache of the last endpoint a fast call resolved |
+| `IRQ_DESC_MAX` | `crates/core/sched/Kconfig.sched` | Interrupt descriptors (hardware interrupt numbers the kernel dispatches) |
 | `IRQ_INLINE_REFUSES_RT` | `crates/core/sched/Kconfig.sched` | IRQ thread refused: refuse the boot beside real-time rows |
+| `IRQ_INTX_BUDGET` | `crates/core/sched/Kconfig.sched` | Deliveries per sharer between two replenishments |
+| `IRQ_INTX_LINES` | `crates/core/sched/Kconfig.sched` | Shared legacy lines at once |
+| `IRQ_INTX_SHARE` | `crates/core/sched/Kconfig.sched` | Shared legacy interrupt lines for ring-3 drivers (kernel-mediated) |
+| `IRQ_INTX_SHARERS` | `crates/core/sched/Kconfig.sched` | Sharers per shared line |
+| `IRQ_INTX_UNCLAIMED` | `crates/core/sched/Kconfig.sched` | Interrupts in a row that no sharer raised before the line is masked |
+| `IRQ_INTX_WINDOW_MS` | `crates/core/sched/Kconfig.sched` | Budget window of a shared line (ms) |
+| `IRQ_LINES_MAX` | `crates/core/sched/Kconfig.sched` | Wired interrupt lines the kernel tracks for ring 3 (ceiling) |
+| `IRQ_MANAGED_VECTORS` | `crates/core/sched/Kconfig.sched` | Queue vectors kept on their queue's CPU |
+| `IRQ_MODERATION` | `crates/core/sched/Kconfig.sched` | Adaptive interrupt moderation |
+| `IRQ_MODERATION_US` | `crates/core/sched/Kconfig.sched` | Longest an event waits for its interrupt (us) |
+| `IRQ_MSI_IDS_MAX` | `crates/core/sched/Kconfig.sched` | IMSIC identities the kernel tracks per hart (ceiling) |
 | `IRQ_MSI_PER_SLOT` | `crates/core/sched/Kconfig.sched` | MSI vectors one msi.&lt;k&gt; slot may hold at once |
 | `IRQ_MSI_SLOTS` | `crates/core/sched/Kconfig.sched` | msi.&lt;k&gt; slots a topology may name |
 | `IRQ_THREADED` | `crates/core/sched/Kconfig.sched` | Interrupts as scheduled objects: the handler runs on a hard reservation |
+| `IRQ_THREADS_MAX` | `crates/core/sched/Kconfig.sched` | Kernel interrupt threads |
 | `IRQ_THREAD_BUDGET_PCT` | `crates/core/sched/Kconfig.sched` | IRQ thread: budget (% of a CPU) |
 | `IRQ_THREAD_PERIOD_US` | `crates/core/sched/Kconfig.sched` | IRQ thread: period (us) |
 | `IRQ_THREAD_PRIORITY` | `crates/core/sched/Kconfig.sched` | IRQ thread: priority |
+| `IRQ_TIME_CHARGE` | `crates/core/sched/Kconfig.sched` | Interrupt time is paid by the task that serves the line |
 | `KASAN` | `crates/core/mm/Kconfig.mm` | Kernel address sanitizer: a shadow byte per 8 bytes of RAM, every load and store checked |
 | `KASLR_AVAILABLE` | `config/kernel/Kconfig.hardening` | (no prompt — internal/derived) |
 | `KASLR_NEVER` | `config/kernel/Kconfig.hardening` | n: link address = run address |
+| `KASLR_PRINT_SLIDE` | `config/kernel/Kconfig.hardening` | KASLR: print the address the image was slid to |
 | `KASLR_PROBE` | `config/kernel/Kconfig.hardening` | probe: slide when the boot finds a seed, else run at the link address |
 | `KASLR_REQUIRE` | `config/kernel/Kconfig.hardening` | require: refuse to boot without a seed |
 | `KERNEL_CMDLINE_INIT` | `crates/drivers/console/Kconfig.console` | Honour init=/fat/NAME.ELF on the kernel command line (development, secure boot off) |
@@ -909,6 +999,9 @@ The index lists every declared option: 1558.
 | `KHEAP_GUARD_Y` | `crates/core/mm/Kconfig.mm` | In every development kernel |
 | `KHEAP_LEAKS` | `crates/core/mm/Kconfig.mm` | Kernel heap leak tracking: the live blocks, and where each was allocated |
 | `KHEAP_LEAKS_FRAMES` | `config/limits/Kconfig.limits` | Heap leak tracking: return addresses kept per block |
+| `KHEAP_MTE_ASYNC` | `crates/core/mm/Kconfig.mm` | Asynchronous |
+| `KHEAP_MTE_OFF` | `crates/core/mm/Kconfig.mm` | Off |
+| `KHEAP_MTE_SYNC` | `crates/core/mm/Kconfig.mm` | Synchronous |
 | `KHEAP_SLAB_BYTES` | `config/limits/Kconfig.limits` | Smallest slab (bytes, a power of two) |
 | `KHEAP_SLAB_CLASSES` | `config/limits/Kconfig.limits` | Size classes (bytes, ascending, multiples of 8, at most 16) |
 | `KHEAP_SLAB_CPU_CACHE_KB` | `config/limits/Kconfig.limits` | Most memory one CPU caches in magazines (KiB) |
@@ -918,6 +1011,7 @@ The index lists every declared option: 1558.
 | `KHEAP_SLAB_MAG_DEPTH` | `config/limits/Kconfig.limits` | Magazine depth (objects) |
 | `KHEAP_SLAB_MAX_CLASS` | `config/limits/Kconfig.limits` | Largest request served by the cache (bytes) |
 | `KHEAP_SLAB_MIN_OBJS` | `config/limits/Kconfig.limits` | Fewest objects in a slab |
+| `KIBI_WORK_PAGES` | `crates/core/topology/Kconfig.topology` | KIBI.ELF editor rows and heap (4 KiB working pages) |
 | `KILL_SWITCH` | `kernel/src/tasks/Kconfig.tasks` | Physical kill switch: a GPIO line whose press latches the e-stop |
 | `KILL_SWITCH_PRIORITY` | `kernel/src/tasks/Kconfig.tasks` | Kill-switch task priority (real-time band: 1..11) |
 | `KILL_SWITCH_RECHECK_MS` | `kernel/src/tasks/Kconfig.tasks` | Kill-switch re-check period (ms) |
@@ -961,7 +1055,6 @@ The index lists every declared option: 1558.
 | `LINUX_FDS` | `config/axes/Kconfig.personality` | Linux personality: descriptors per Linux process |
 | `LINUX_IO_MAX` | `config/axes/Kconfig.personality` | Linux personality: bytes one read/write/readv/writev moves at most |
 | `LINUX_KEPT_PATH_MAX` | `config/axes/Kconfig.personality` | Linux personality: longest path kept for an open directory or file |
-| `LINUX_PATH_MAX` | `config/axes/Kconfig.personality` | Linux personality: longest path an open, stat or exec call resolves |
 | `LINUX_PROCS` | `config/axes/Kconfig.personality` | Linux personality: Linux processes alive at once (in-kernel table) |
 | `LINUX_ROBUST_LIST_LIMIT` | `config/axes/Kconfig.personality` | Linux personality: robust futex list entries walked at a thread's exit |
 | `LINUX_RT_CHILD_HANDLES` | `config/axes/Kconfig.personality` | Linux runtime: children one process may have unreaped at once |
@@ -1013,14 +1106,17 @@ The index lists every declared option: 1558.
 | `LOG_QUEUES` | `config/limits/Kconfig.limits` | Flight-recorder durable queues (one per CPU, up to this many) |
 | `LOG_QUEUE_ENTRIES` | `config/limits/Kconfig.limits` | Flight-recorder durable queue entries per CPU (power of two) |
 | `LOG_QUEUE_SAFETY_RESERVE` | `config/limits/Kconfig.limits` | Flight-recorder queue slots kept for safety records |
+| `LXSRV_WORK_PAGES` | `crates/core/topology/Kconfig.topology` | LXSRV.ELF module mappings and host allocator (4 KiB working pages) |
+| `LXTHR_WORK_PAGES` | `crates/core/topology/Kconfig.topology` | LXTHR.ELF thread stacks and libc heap (4 KiB working pages) |
+| `LX_ET_DYN_BASE` | `config/axes/Kconfig.personality` | Linux personality: load address of a static-PIE program |
 | `LX_MODULES_PER_SERVER` | `config/axes/Kconfig.personality` | Modules one Linux class server is handed at most |
 | `LX_MODULE_MAP_PER_ID` | `config/axes/Kconfig.personality` | A Linux class server loads only what its admitted devices need |
 | `LX_MODULE_POSTRELOC_DIGEST` | `config/axes/Kconfig.personality` | MAP_X binds the relocated module text to a build-time digest |
 | `LX_MODULE_TOKENS` | `config/axes/Kconfig.personality` | Linux driver servers verifying modules at once |
-| `LX_MODULE_WINDOW_BASE` | `config/axes/Kconfig.personality` | Module window of a Linux driver server: base address |
-| `LX_MODULE_WINDOW_SIZE` | `config/axes/Kconfig.personality` | Module window of a Linux driver server: size in bytes |
 | `LX_SERVER_PER_DEVICE` | `config/axes/Kconfig.personality` | One Linux server per device, not one per driver class |
 | `LX_SERVER_SKELETON` | `config/axes/Kconfig.personality` | Server skeleton only (development) |
+| `MANAGER_LOST_RESET` | `kernel/src/tasks/Kconfig.tasks` | Reset the machine |
+| `MANAGER_LOST_SAFE_MODE` | `kernel/src/tasks/Kconfig.tasks` | Enter safe mode and stay up |
 | `MAX_CAPS_PER_TASK` | `config/limits/Kconfig.limits` | Maximum capabilities per task |
 | `MAX_CAPS_TOTAL` | `config/limits/Kconfig.limits` | Total capability pool size |
 | `MAX_FDS` | `config/limits/Kconfig.limits` | File descriptors in the machine's table |
@@ -1029,9 +1125,10 @@ The index lists every declared option: 1558.
 | `MAX_MEMOBJ_HOLDERS` | `config/limits/Kconfig.limits` | MemObj: tasks that may hold one object at once |
 | `MAX_MMIO_REGIONS` | `config/limits/Kconfig.limits` | Device windows the kernel records for replay into task tables |
 | `MAX_PORTS` | `config/limits/Kconfig.limits` | Maximum IPC ports (rendezvous endpoints) |
-| `MAX_PORT_SOURCES` | `config/limits/Kconfig.limits` | Maximum event sources bound to one port |
+| `MAX_PORT_SOURCES` | `config/limits/Kconfig.limits` | Event sources every port carries |
 | `MAX_SOCKETS` | `config/limits/Kconfig.limits` | Maximum total sockets (TCP + UDP) |
 | `MAX_TASKS` | `config/limits/Kconfig.limits` | Maximum schedulable tasks |
+| `MCPD_WORK_PAGES` | `crates/core/topology/Kconfig.topology` | MCPD.ELF codec heap and proposals (4 KiB working pages) |
 | `MCP_BRIDGE` | `userspace/services/mcpd/Kconfig.mcp` | MCP bridge (MCPD.ELF): the endpoints a row can call as Model Context Protocol tools |
 | `MCP_CALL_RATE` | `userspace/services/mcpd/Kconfig.mcp` | Tool calls served per second, at most |
 | `MCP_ENROL_TTL_MS` | `userspace/services/mcpd/Kconfig.mcp` | Life of the operator's warrant printed at boot (ms) |
@@ -1065,13 +1162,24 @@ The index lists every declared option: 1558.
 | `MICRO_UART_BASE` | `config/kernel/Kconfig.micro` | Console UART (16550) base |
 | `MITIGATION_SPECTRE_V1_INDEX` | `config/axes/Kconfig.security` | Spectre v1: mask table indices that come from ring 3 |
 | `ML_REPLY_TIMEOUT_US` | `crates/domains/robot/Kconfig.robot` | Behaviour engine: inference service reply budget (us) |
-| `MM_AGING_CHUNKS` | `config/limits/Kconfig.limits` | Page-age table: chunks of 64 pages the reclaimer tracks |
+| `MM_AGING_CHUNKS` | `config/limits/Kconfig.limits` | Page-age table: most chunks of 64 pages the reclaimer tracks |
 | `MM_AGING_INTERVAL_MS` | `crates/core/mm/Kconfig.mm` | Page-age pass interval per Domain (ms) |
+| `MM_ALLOC_WAIT_MS` | `crates/core/mm/Kconfig.mm` | Longest a first touch waits for reclaim before it fails (ms) |
+| `MM_ANON_RUNS` | `crates/core/mm/Kconfig.mm` | 64 KiB runs on a first touch of anonymous memory (contiguous hint, Svnapot) |
+| `MM_COMPACT_BUDGET_PAGES` | `crates/core/mm/Kconfig.mm` | Pages one compaction pass of the reclaim task may copy (0 = never compact) |
+| `MM_COMPACT_INTERVAL_MS` | `crates/core/mm/Kconfig.mm` | Shortest time between two compaction passes (ms) |
 | `MM_COMPRESS_ALGO_WKDM` | `crates/core/mm/Kconfig.mm` | wkdm |
 | `MM_DEMAND_PAGING` | `crates/core/mm/Kconfig.mm` | Demand-paged anonymous mmap |
+| `MM_FILE_CACHE_DOMAIN_PCT` | `crates/core/mm/Kconfig.mm` | File cache: most of it one Domain may fill (percent) |
+| `MM_FILE_CACHE_PCT` | `crates/core/mm/Kconfig.mm` | File cache: most of RAM it may hold (percent) |
+| `MM_HW_DIRTY` | `crates/core/mm/Kconfig.mm` | Write back only the pages a store reached (hardware dirty state) |
+| `MM_IMMUTABLE_MAX` | `crates/core/mm/Kconfig.mm` | Frames that may be registered as immutable |
+| `MM_MEMOBJ_MAX_PAGES` | `config/limits/Kconfig.limits` | Pages of the largest memory object |
+| `MM_PATH_RESERVE_UNITS` | `crates/core/mm/Kconfig.mm` | Path spill units reserved per Domain |
 | `MM_PRECOMMIT_RT` | `crates/core/mm/Kconfig.mm` | Pre-commit mmap for real-time-class tasks |
 | `MM_PRELOAD_CACHES` | `crates/core/mm/Kconfig.mm` | (no prompt — internal/derived) |
-| `MM_PRESSURE_TEST_PAGES` | `crates/core/mm/Kconfig.mm` | Frame budget of the memory pressure test program (4 KiB pages) |
+| `MM_PRESSURE_TEST_PAGES` | `crates/core/mm/Kconfig.mm` | Working memory of the memory pressure test program (4 KiB pages) |
+| `MM_READAHEAD_KIB` | `crates/core/mm/Kconfig.mm` | File readahead: largest window (KiB) |
 | `MM_RECLAIM_COMPRESS` | `crates/core/mm/Kconfig.mm` | reclaim+compress: anonymous pages are compressed before anything else |
 | `MM_RECLAIM_HIGH_PCT` | `crates/core/mm/Kconfig.mm` | Domain reclaim high watermark (% of its frame limit) |
 | `MM_RECLAIM_LOW_PCT` | `crates/core/mm/Kconfig.mm` | Domain reclaim low watermark (% of its frame limit) |
@@ -1079,13 +1187,21 @@ The index lists every declared option: 1558.
 | `MM_RECLAIM_POLL_MS` | `crates/core/mm/Kconfig.mm` | Reclaim task poll interval (ms) |
 | `MM_RECLAIM_PRIORITY` | `kernel/src/tasks/Kconfig.tasks` | Reclaim task priority (outside the RT band: 12..30) |
 | `MM_REGIONS_PER_SPACE` | `config/limits/Kconfig.limits` | Mapping records per address space |
+| `MM_RETIRE_MAX` | `crates/core/mm/Kconfig.mm` | Most frames memory errors may retire |
+| `MM_SCRUB_FRAMES` | `crates/core/mm/Kconfig.mm` | Frames the scrub reads each reclaim poll |
 | `MM_SLOTS_INLINE` | `config/limits/Kconfig.limits` | Page slots held inside an anonymous object |
+| `MM_STALL_AVG_MS` | `crates/core/mm/Kconfig.mm` | Time the memory stall share is averaged over (ms) |
+| `MM_STALL_STEP_PERMILLE` | `crates/core/mm/Kconfig.mm` | Change of the memory stall share that is told (per mille) |
+| `MM_STALL_WINDOW_MS` | `crates/core/mm/Kconfig.mm` | Window the memory stall share of a Domain is measured over (ms) |
 | `MM_SWAP_BACKEND` | `crates/core/mm/Kconfig.mm` | (no prompt — internal/derived) |
-| `MM_SWAP_BACKEND_FILE` | `crates/core/mm/Kconfig.mm` | file: a swap file on FAT32 or azvol (desktop, iot-hmi) |
+| `MM_SWAP_BACKEND_EXTENTS` | `crates/core/mm/Kconfig.mm` | extents: fixed extents of an azvol volume, by capability (desktop, iot-hmi) |
+| `MM_SWAP_BACKEND_FILE` | `crates/core/mm/Kconfig.mm` | file: a swap file on FAT32 or azvol, by path (board option) |
 | `MM_SWAP_BACKEND_OFF` | `crates/core/mm/Kconfig.mm` | off: no swap |
 | `MM_SWAP_BACKEND_PARTITION` | `crates/core/mm/Kconfig.mm` | partition: a swap partition (server) |
+| `MM_SWAP_DETACH_WAIT_MS` | `crates/core/mm/Kconfig.mm` | Longest a swap off waits for steps on the medium (ms) |
 | `MM_SWAP_DOMAIN_KIB` | `config/limits/Kconfig.limits` | Default swap quota per Domain (KiB; 0 = none) |
 | `MM_SWAP_ENCRYPT` | `crates/core/mm/Kconfig.mm` | (no prompt — internal/derived) |
+| `MM_SWAP_EXTENT_RUNS` | `crates/core/mm/Kconfig.mm` | Runs a swap extents object may be scattered in (1-128) |
 | `MM_SWAP_FILE_GROW_SEGMENTS` | `config/limits/Kconfig.limits` | Swap file growth step (segments) |
 | `MM_SWAP_FILE_PATH` | `crates/core/mm/Kconfig.mm` | Swap file path (MM_SWAP_BACKEND_FILE) |
 | `MM_SWAP_FILE_RUNS` | `config/limits/Kconfig.limits` | Sector runs a swap file may be scattered in (4-128) |
@@ -1109,6 +1225,7 @@ The index lists every declared option: 1558.
 | `NAT_TCP_TRANSIENT_S` | `crates/net/stack/Kconfig.net` | NAT: timeout of an unanswered or closing TCP mapping (s) |
 | `NAT_UDP_TIMEOUT_S` | `crates/net/stack/Kconfig.net` | NAT: idle timeout of a UDP mapping (s) |
 | `NET` | `crates/net/stack/Kconfig.net` | TCP/IP stack: bring-up, the net-poll task and the network clients |
+| `NET_CAP_REQUIRED` | `config/kernel/Kconfig.hardening` | Programs reach the network only through a grant of their topology row |
 | `NET_DNS_TIMEOUT_MS` | `crates/net/stack/Kconfig.net` | How long one DNS query waits for its answer (ms) |
 | `NET_IP_FORWARD` | `crates/net/stack/Kconfig.net` | Forward IPv4 packets between interfaces |
 | `NET_IRQ_IDLE_CEILING_MS` | `crates/net/stack/Kconfig.net` | net poll task longest sleep with an RX interrupt (ms) |
@@ -1121,6 +1238,7 @@ The index lists every declared option: 1558.
 | `NET_RX_BATCH_MAX` | `crates/net/stack/Kconfig.net` | virtio-net RX frames popped per lock and handed up by reference |
 | `NET_RX_DRAIN_PER_POLL` | `crates/net/stack/Kconfig.net` | Frames drained from the NIC per net_poll pass |
 | `NET_RX_IRQ` | `crates/net/stack/Kconfig.net` | NIC RX interrupt instead of timer polling |
+| `NET_SCOPES_MAX` | `config/limits/Kconfig.limits` | Distinct network scopes the topology may declare |
 | `NET_TXRING_GE_16` | `crates/net/stack/Kconfig.net` | (no prompt — internal/derived) |
 | `NET_TXRING_GE_2` | `crates/net/stack/Kconfig.net` | (no prompt — internal/derived) |
 | `NET_TXRING_GE_32` | `crates/net/stack/Kconfig.net` | (no prompt — internal/derived) |
@@ -1130,6 +1248,7 @@ The index lists every declared option: 1558.
 | `NET_TX_BATCH_MAX` | `crates/net/stack/Kconfig.net` | NIC TX frames posted per doorbell inside a batch |
 | `NET_TX_BATCH_SELFCHECK` | `crates/net/stack/Kconfig.net` | Boot self-check of virtio-net TX doorbell batching |
 | `NET_TX_TIMEOUT_MS` | `crates/net/stack/Kconfig.net` | NIC transmit ring budget before the device is reset (ms) |
+| `NET_UDP_ZERO_CSUM_V4` | `crates/net/stack/Kconfig.net` | Accept IPv4 UDP datagrams whose checksum field is zero |
 | `NET_VIRTIO_EVENT_IDX` | `crates/net/stack/Kconfig.net` | virtio-net: negotiate VIRTIO_F_EVENT_IDX on modern transports |
 | `NET_VIRTIO_RXQ_SIZE` | `crates/net/stack/Kconfig.net` | virtio-net RX ring entries (= posted RX buffers) |
 | `NET_VIRTIO_TXQ_SIZE` | `crates/net/stack/Kconfig.net` | virtio-net TX ring entries (2 per frame in flight) |
@@ -1137,6 +1256,10 @@ The index lists every declared option: 1558.
 | `NOHZ_FULL` | `crates/core/sched/Kconfig.sched` | Tickless busy CPUs: an isolated CPU running one real-time task stops its tick |
 | `NOHZ_FULL_RESIDUAL_MS` | `crates/core/sched/Kconfig.sched` | NOHZ_FULL: longest a stopped tick sleeps (ms) |
 | `NR_CPUS` | `config/limits/Kconfig.limits` | Maximum number of CPUs (ceiling, like Linux CONFIG_NR_CPUS) |
+| `NTPD` | `userspace/services/ntpd/Kconfig.ntpd` | NTP daemon (NTPD.ELF): several servers, RFC 5905 selection, steering the wall clock |
+| `NTPD_INTERVAL_S` | `userspace/services/ntpd/Kconfig.ntpd` | Seconds between rounds once a round gave a measurement |
+| `NTPD_MIN_SOURCES` | `userspace/services/ntpd/Kconfig.ntpd` | Configured servers that must agree before a measurement is offered |
+| `NTPD_SERVERS` | `userspace/services/ntpd/Kconfig.ntpd` | Time servers: dotted-quad IPv4 addresses separated by commas (empty: the daemon does not run) |
 | `NTP_CLIENT` | `kernel/src/tasks/Kconfig.ntp` | SNTP client task: keep the wall clock steered from a time server |
 | `NTP_INTERVAL_S` | `kernel/src/tasks/Kconfig.ntp` | Seconds between time exchanges once synchronised |
 | `NTP_SERVER` | `kernel/src/tasks/Kconfig.ntp` | Time server: a name or a dotted-quad IPv4 address (empty: only a lease names one) |
@@ -1144,7 +1267,9 @@ The index lists every declared option: 1558.
 | `NVME_QUEUES` | `config/limits/Kconfig.limits` | NVMe I/O queue pairs (1-8, at most one per CPU) |
 | `NVME_QUEUE_DEPTH` | `config/limits/Kconfig.limits` | NVMe I/O queue depth (entries per submission/completion queue) |
 | `NVME_SLOT_KB` | `config/limits/Kconfig.limits` | NVMe bounce buffer per in-flight slot (KiB; one command's largest transfer) |
+| `OTA_BLANK_BOOT_RECORD` | `crates/core/ota/Kconfig.ota` | Development: a volume with no boot record is a new one |
 | `OTA_BOOT_GOOD_DELAY_S` | `crates/core/ota/Kconfig.ota` | Seconds of uptime before a new image is confirmed good |
+| `OTA_BOOT_GOOD_STEADY_S` | `crates/core/ota/Kconfig.ota` | Seconds a required component runs without a restart before the boot is confirmed |
 | `OTA_FLOOR_BOOTMETA` | `crates/core/ota/Kconfig.ota` | BOOTMETA: the FAT volume's boot record only |
 | `OTA_FLOOR_TPM_NV` | `crates/core/ota/Kconfig.ota` | TPM NV: BOOTMETA and a TPM NV index, the higher wins |
 | `OTA_LOADER_ATTESTS_SLOT` | `crates/core/ota/Kconfig.ota` | The loader always names the slot it loaded (azos.slot=) |
@@ -1152,7 +1277,6 @@ The index lists every declared option: 1558.
 | `OTA_PLATFORM` | `crates/core/ota/Kconfig.ota` | OTA: the platform ID an update for this image carries |
 | `OTA_SIG_MANDATORY` | `crates/core/ota/Kconfig.ota` | OTA images must be signed (refuse unsigned updates) |
 | `PAGE_SHIFT` | `config/arch/Kconfig.isa` | (no prompt — internal/derived) |
-| `PANIC_CONTAIN_LAND_MS` | `kernel/src/trap/Kconfig.panic` | Contained panic: Land duration before Disarm (ms) |
 | `PANIC_POLICY_CONTAIN` | `kernel/src/trap/Kconfig.panic` | Contain (park the culprit task; the control loop keeps running) |
 | `PANIC_POLICY_RESET` | `kernel/src/trap/Kconfig.panic` | Reset (every panic: safe state, then halt or reboot) |
 | `PANIC_QUIESCE` | `kernel/src/trap/Kconfig.panic` | Panic: stop the other CPUs and own the console before the report |
@@ -1167,6 +1291,7 @@ The index lists every declared option: 1558.
 | `PID_MAX_DT_MS` | `crates/domains/robot/Kconfig.robot` | Motor PID: longest gap (ms) between two ticks that still gives a velocity |
 | `PI_MAX_DEPTH` | `config/limits/Kconfig.limits` | Longest ownership chain a priority-inheritance walk follows |
 | `PI_TRACE_DEPTH` | `config/limits/Kconfig.limits` | Mutex trace: nesting levels recorded per task (diagnostics) |
+| `PKGD_WORK_PAGES` | `crates/core/topology/Kconfig.topology` | PKGD.ELF TLS handshake heap (4 KiB working pages) |
 | `PKG_BOOT_APPLY` | `crates/core/pkg/Kconfig.packages` | Apply staged packages at boot |
 | `PKG_FETCH_TFTP` | `crates/core/pkg/Kconfig.packages` | Installer may fetch a package from a TFTP server (development builds) |
 | `PKG_INDEX_FLOORS_PER_SIGNER` | `crates/core/pkg/Kconfig.packages` | Floors remembered per signer |
@@ -1184,32 +1309,50 @@ The index lists every declared option: 1558.
 | `PLACEMENT_PROMOTE_MISSES` | `kernel/src/tasks/Kconfig.tasks` | Placement: calls over the budget that ask for a move into the kernel |
 | `PLIC_MAX_SOURCES` | `config/arch/Kconfig.platform` | riscv64: PLIC interrupt sources the kernel tracks |
 | `PMM_BAD_FREE_HALT` | `crates/core/mm/Kconfig.mm` | Halt on a refused frame free (double free, pinned, reserved or unmanaged frame) |
+| `PMM_BAD_FREE_RECORD_OFFSET` | `crates/core/mm/Kconfig.mm` | Include the managed RAM offset in refused-free decision records |
+| `PMM_COUNTERS` | `crates/core/mm/Kconfig.mm` | Count PMM cache refills and buddy lock spins |
+| `PMM_MAX_NODES` | `crates/core/mm/Kconfig.mm` | Memory nodes the page allocator keeps free lists for |
 | `PMM_MAX_ORDER` | `config/limits/Kconfig.limits` | Largest physically contiguous block the page allocator forms (order) |
+| `PMM_PAGE_OWNER` | `crates/core/mm/Kconfig.mm` | Record the allocating call site and Domain of every frame |
 | `PMM_PCP_BATCH` | `config/limits/Kconfig.limits` | Frames a hart moves between its page cache and the buddy lists at once |
 | `PMM_PCP_HIGH` | `config/limits/Kconfig.limits` | Most single frames one hart keeps in its page cache |
 | `PMM_TYPE_ZONES` | `crates/core/mm/Kconfig.mm` | Type-isolated physical frames (page tables and io_ring pages) |
 | `PMM_ZONE_MAX_PAGES` | `config/limits/Kconfig.limits` | Most frames one type zone may own (0: no bound) |
 | `PMP_REGIONS_RESERVED` | `config/arch/Kconfig.isa-riscv64` | PMP regions reserved for M-mode kernel use |
 | `PMU_USER` | `config/arch/Kconfig.isa` | Let ring 3 read the cycle and instruction counters |
+| `PORT_DOMAIN_CHUNKS` | `config/limits/Kconfig.limits` | Chunks of port source entries one Domain may hold |
+| `PORT_SOURCES_MAX` | `config/limits/Kconfig.limits` | Most event sources one port holds |
+| `PORT_SOURCE_CHUNKS` | `config/limits/Kconfig.limits` | Chunks of port source entries in the machine pool |
+| `PORT_TIMER_MIN_INTERVAL_US` | `config/limits/Kconfig.limits` | Shortest interval of a periodic port timer, in microseconds |
 | `POWER_ASSERTIONS_PER_TASK` | `config/arch/Kconfig.platform` | System power assertions: live at once, per task |
 | `POWER_ASSERTION_TTL_MAX_MS` | `config/arch/Kconfig.platform` | System power assertions: longest timeout (milliseconds) |
 | `POWER_OFF_STEP_TIMEOUT_MS` | `crates/drivers/block/Kconfig.storage` | Orderly power-off: longest wait for one storage step (ms) |
+| `PREDICTOR_BARRIER_ALL` | `config/kernel/Kconfig.hardening` | all: on every switch between two Domains |
+| `PREDICTOR_BARRIER_NEVER` | `config/kernel/Kconfig.hardening` | never: no barrier on any switch |
+| `PREDICTOR_BARRIER_OPT_IN` | `config/kernel/Kconfig.hardening` | opt-in: between two Domains whose rows set time_protection |
+| `PREDICTOR_BARRIER_TRUST` | `config/kernel/Kconfig.hardening` | trust: between Domains of different trust class |
 | `PRESET_AUTOMOTIVE` | `config/axes/Kconfig.preset` | Embedded control: Automotive (ECU, ADAS, telematics) |
 | `PRESET_DESKTOP` | `config/axes/Kconfig.preset` | Computers: Desktop (workstation, laptop, mini-PC) |
 | `PRESET_FIRMWARE` | `config/axes/Kconfig.preset` | Embedded control: Firmware (BMC, storage or power controllers) |
 | `PRESET_GATEWAY` | `config/axes/Kconfig.preset` | Connected devices: Gateway (edge router, protocol bridge) |
 | `PRESET_GENERIC` | `config/axes/Kconfig.preset` | General: Generic (QEMU, development, evaluation) |
+| `PRESET_IA` | `config/axes/Kconfig.preset` | Computers: IA (intent environment) |
 | `PRESET_INDUSTRIAL` | `config/axes/Kconfig.preset` | Embedded control: Industrial (PLC, CNC, motion control) |
 | `PRESET_IOT_HMI` | `config/axes/Kconfig.preset` | Connected devices: IoT / HMI (smart panels, kiosks, appliances) |
 | `PRESET_MICROVM` | `config/axes/Kconfig.preset` | Computers: MicroVM (a guest of a hypervisor, virtio devices only) |
 | `PRESET_ROBOT` | `config/axes/Kconfig.preset` | Embedded control: Robot (mobile robots, drones, robotic arms) |
 | `PRESET_SERVER` | `config/axes/Kconfig.preset` | Computers: Server (rack server, cloud node, NAS) |
 | `PRESET_WEARABLE` | `config/axes/Kconfig.preset` | Connected devices: Wearable (smartwatch, fitness band) |
+| `PRESSD_ACT_PERMILLE` | `userspace/services/pressd/Kconfig.pressd` | Pressure service: stalled share at which a Warning level counts (per mille) |
+| `PRESSD_PROBE_MS` | `userspace/services/pressd/Kconfig.pressd` | Pressure service: how often it looks again for a victim that is not running (ms) |
+| `PRESSD_TRIM_PAGES` | `userspace/services/pressd/Kconfig.pressd` | Pressure service: pages one trim request asks a Domain to give back |
+| `PRESSURE_SERVICE_DEADLINE_MS` | `crates/core/mm/Kconfig.mm` | Kernel last resort: how long the pressure service may stay silent (ms) |
 | `PROFILER` | `crates/core/trace/Kconfig.trace` | Sampling profiler: timer-driven PC and stack samples |
 | `PROFILER_DEPTH` | `crates/core/trace/Kconfig.trace` | Profiler: frames per sample (the PC included) |
 | `PROFILER_PMU` | `config/axes/Kconfig.build` | Profiler: sample on a PMU cycle-counter overflow |
 | `PROFILER_PMU_PERIOD` | `config/axes/Kconfig.build` | Profiler: core cycles between PMU samples |
 | `PROFILER_TICK_DIV` | `crates/core/trace/Kconfig.trace` | Profiler: sample every Nth scheduler tick |
+| `PROGRAM_MEM_PAGES_MAX` | `crates/core/topology/Kconfig.topology` | Largest built-in program row (4 KiB pages, 0 uses installed RAM size) |
 | `PROXY_REPLY_TIMEOUT_MS` | `kernel/src/boot/Kconfig.proxy` | In-kernel client of a ring-3 driver: reply timeout (ms) |
 | `PS2_WAIT_SPINS` | `crates/drivers/input/Kconfig.ps2` | PS/2: status reads a controller wait gives up after |
 | `PSTORE_SIZE_KB` | `config/arch/Kconfig.platform` | Panic record region in RAM (KiB, 0 = off) |
@@ -1220,7 +1363,12 @@ The index lists every declared option: 1558.
 | `PT_POOL_MARGIN` | `config/axes/Kconfig.virt` | Pages of kernel-half page tables kept for device windows and splits |
 | `PT_POOL_PAGES` | `config/axes/Kconfig.virt` | Most pages of kernel-half page tables the pool can hold |
 | `PT_PROTECTION` | `config/kernel/Kconfig.hardening` | (no prompt — internal/derived) |
+| `PT_PROTECTION_ASKED` | `config/kernel/Kconfig.hardening` | (no prompt — internal/derived) |
 | `PT_PROTECTION_SOFT` | `config/kernel/Kconfig.hardening` | Page-table pool: software write window where the CPU has no supervisor key |
+| `QEMU_DEMO_GRANTS` | `config/axes/Kconfig.build` | QEMU: demo grants the gate's scenarios refuse or call (pwm.0, gpio.0, the demo endpoints) |
+| `QEMU_DEV_KEYS` | `config/axes/Kconfig.build` | QEMU: verify CONFIG.SIG and native modules under the TEST keys |
+| `QEMU_DEV_SCENARIOS` | `config/axes/Kconfig.build` | QEMU: the gate's drivetrain, ring-3 driver starts and simulated GPS fix |
+| `QEMU_SMP` | `config/arch/Kconfig.platform` | Virtual CPUs of 'make qemu' |
 | `QOS_BW_MAX_PCT` | `config/kernel/Kconfig.hardening` | Memory-bandwidth cap of each non-default partition, percent (0: leave it) |
 | `QOS_CONTROLLERS_MAX` | `config/kernel/Kconfig.hardening` | Memory-mapped cache controllers the boot programs |
 | `QOS_PARTITIONS_MAX` | `config/kernel/Kconfig.hardening` | Partition ids one topology may use (the cache-partition plan) |
@@ -1251,6 +1399,7 @@ The index lists every declared option: 1558.
 | `RECEIPT_PROVENANCE` | `crates/core/decision/Kconfig.decisions` | Decision receipts: who held the authority, which row signed, which writer |
 | `RECOVERY_CONSOLE` | `crates/drivers/console/Kconfig.console` | Recovery console: a kernel console task for when ring 3 cannot start |
 | `RELIBC` | `config/axes/Kconfig.libc` | relibc: libc.a and the test C programs (make relibc) |
+| `RG_WORK_PAGES` | `crates/core/topology/Kconfig.topology` | RG.ELF regex automata and search buffers (4 KiB working pages) |
 | `RING3_MEM_PAGES_DEFAULT` | `config/limits/Kconfig.limits` | Frame budget of a ring-3 topology row that declares none (pages) |
 | `RISCV64_LEVEL_RV64GC` | `config/arch/Kconfig.isa-riscv64` | rv64gc (+ F, D, Zicsr, Zifencei: JH7110 / VisionFive 2) |
 | `RISCV64_LEVEL_RV64GCV` | `config/arch/Kconfig.isa-riscv64` | rv64gcv (+ V 1.0: SpacemiT K1 / X60) |
@@ -1262,6 +1411,7 @@ The index lists every declared option: 1558.
 | `ROBOT_NONE` | `crates/domains/robot/Kconfig.robot` | None (no platform chosen at build time) |
 | `ROBOT_TYPE_ID` | `crates/domains/robot/Kconfig.robot` | (no prompt — internal/derived) |
 | `ROBOT_WHEELED` | `crates/domains/robot/Kconfig.robot` | Wheeled (2-channel differential drive) |
+| `RPCQUIC_WORK_PAGES` | `crates/core/topology/Kconfig.topology` | RPCQUIC.ELF QUIC streams and TLS handshake heap (4 KiB working pages) |
 | `RPC_COOKIE` | `userspace/services/rpcsrv/Kconfig.rpc` | Answer Hellos with a cookie under load, not a key agreement |
 | `RPC_COOKIE_LOAD` | `userspace/services/rpcsrv/Kconfig.rpc` | Key agreements per RPC_RTO_MS window after which a Hello needs a cookie |
 | `RPC_COOKIE_ROTATE_S` | `userspace/services/rpcsrv/Kconfig.rpc` | Rotation period of the RPC cookie secret (s) |
@@ -1286,6 +1436,7 @@ The index lists every declared option: 1558.
 | `RTC_PCF8563_I2C_BUS` | `crates/drivers/rtc/Kconfig.rtc` | RTC: I2C bus the PCF8563 sits on |
 | `RTC_RING3_WAIT_S` | `crates/drivers/rtc/Kconfig.rtc` | RTC in ring 3: seconds the kernel asks for the first time |
 | `RTC_UIP_POLLS` | `crates/drivers/rtc/Kconfig.rtc` | RTC: status reads a CMOS update wait gives up after |
+| `RTC_WRITEBACK_MIN_S` | `crates/drivers/rtc/Kconfig.rtc` | RTC: least seconds between two writes of the chip |
 | `RT_BAND_CAP_PCT` | `crates/core/sched/Kconfig.sched` | RT band admission: share of one hart the band's tasks may book (%) |
 | `RT_CONSOLE_WIRE_CHECK` | `crates/core/trace/Kconfig.trace` | Panic when a real-time task waits for the console wire |
 | `RT_DL_CAP_PCT` | `crates/core/sched/Kconfig.sched` | EDF+CBS admission: share of one hart its reservations may sum to (%) |
@@ -1299,6 +1450,7 @@ The index lists every declared option: 1558.
 | `RV_CBQRI_NEVER` | `config/arch/Kconfig.isa-riscv64` | n: never use it |
 | `RV_CBQRI_PROBE` | `config/arch/Kconfig.isa-riscv64` | probe: use it when the boot finds it, fall back otherwise |
 | `RV_CBQRI_REQUIRE` | `config/arch/Kconfig.isa-riscv64` | require: baseline; refuse to boot without it |
+| `RV_DIRTY_FAULT` | `config/arch/Kconfig.isa-riscv64` | Dirty state by page fault where the hart does not set D (Svade) |
 | `RV_H_NEVER` | `config/arch/Kconfig.isa-riscv64` | n: never use it |
 | `RV_H_PROBE` | `config/arch/Kconfig.isa-riscv64` | probe: use it when the boot finds it, fall back otherwise |
 | `RV_H_REQUIRE` | `config/arch/Kconfig.isa-riscv64` | require: baseline; refuse to boot without it |
@@ -1368,7 +1520,8 @@ The index lists every declared option: 1558.
 | `RV_ZKR_PROBE` | `config/arch/Kconfig.isa-riscv64` | probe: use it when the boot finds it, fall back otherwise |
 | `RV_ZKR_REQUIRE` | `config/arch/Kconfig.isa-riscv64` | require: baseline; refuse to boot without it |
 | `SAFETY_COMMS_TIMEOUT_S` | `crates/domains/robot/Kconfig.robot` | Safety comms timeout (seconds) |
-| `SAFETY_DRONE_COMMS_TIMEOUT_S` | `crates/domains/robot/Kconfig.robot` | Drone comms timeout (seconds) |
+| `SAFE_MODE_SET_NONE` | `crates/core/topology/Kconfig.topology` | None (no ring-3 program runs in safe mode) |
+| `SAFE_MODE_SET_SIGNED_MINIMAL` | `crates/core/topology/Kconfig.topology` | Signed minimal (the rows the signed topology marks 'safe') |
 | `SCHED_ASYM_CPUS` | `crates/core/sched/Kconfig.sched` | Asymmetric CPUs: capacity-aware scheduling and real-time admission |
 | `SCHED_BALANCE` | `crates/core/sched/Kconfig.sched` | Fair class: balance load between CPUs |
 | `SCHED_BALANCE_INTERVAL_MS` | `crates/core/sched/Kconfig.sched` | Load balancing: push interval (ms) |
@@ -1385,12 +1538,24 @@ The index lists every declared option: 1558.
 | `SCHED_DEFAULT_FAIR` | `crates/core/sched/Kconfig.sched` | Fair, unless the priority is the band or idle |
 | `SCHED_DEFAULT_LEGACY` | `crates/core/sched/Kconfig.sched` | By priority (band -&gt; RT, idle -&gt; idle, else fair) |
 | `SCHED_DEFAULT_RT` | `crates/core/sched/Kconfig.sched` | RT for every non-idle task (static RT appliances only) |
+| `SCHED_DOMAIN_CAP_SLICE_US` | `crates/core/sched/Kconfig.sched` | Fair class: CPU time a CPU draws from a Domain's ceiling at once (us) |
+| `SCHED_DOMAIN_SHARE` | `crates/core/sched/Kconfig.sched` | Fair class: CPU shares by Domain |
+| `SCHED_DOMAIN_SHARE_MAX` | `crates/core/sched/Kconfig.sched` | Fair class: Domains that may declare a CPU share at once |
 | `SCHED_EAS` | `crates/core/sched/Kconfig.sched` | Energy-aware wake placement on asymmetric CPUs |
+| `SCHED_FAIR_SLICE_TIMER` | `crates/core/sched/Kconfig.sched` | Fair class: a one-shot timer at the end of the slice |
+| `SCHED_FAIR_WAKE_PREEMPT` | `crates/core/sched/Kconfig.sched` | Fair class: a woken task may take the CPU from the running one |
 | `SCHED_HZ` | `crates/core/sched/Kconfig.sched` | Scheduler tick frequency (Hz) |
 | `SCHED_HZ_FLOOR` | `crates/core/sched/Kconfig.sched` | (no prompt — internal/derived) |
+| `SCHED_IDLE_MONITOR_WAIT` | `crates/core/sched/Kconfig.sched` | Idle CPUs wait on a word, so a wake is a store and not an interrupt |
+| `SCHED_IDLE_POLL_US` | `crates/core/sched/Kconfig.sched` | Idle CPUs poll for a wake this long before they sleep (us) |
 | `SCHED_IPC_AFFINITY` | `crates/core/sched/Kconfig.sched` | Fast-IPC hand-off wakes co-locate on the waker's hart |
 | `SCHED_MISFIT_TICKS` | `crates/core/sched/Kconfig.sched` | Ticks a fair task holds a small CPU before it counts as misfit |
 | `SCHED_O1_PLACEMENT` | `crates/core/sched/Kconfig.sched` | O(priorities) wake placement (a per-priority load histogram) |
+| `SCHED_PSI` | `crates/core/sched/Kconfig.sched` | CPU pressure per Domain |
+| `SCHED_PSI_CRIT_PERMILLE` | `crates/core/sched/Kconfig.sched` | CPU pressure critical mark (per mille of the Domain's busy time) |
+| `SCHED_PSI_HYST_PERMILLE` | `crates/core/sched/Kconfig.sched` | CPU pressure hysteresis (per mille) |
+| `SCHED_PSI_POLL_MS` | `crates/core/sched/Kconfig.sched` | CPU pressure window (ms) |
+| `SCHED_PSI_WARN_PERMILLE` | `crates/core/sched/Kconfig.sched` | CPU pressure warning mark (per mille of the Domain's busy time) |
 | `SCHED_REAP_EVENT` | `crates/core/sched/Kconfig.sched` | Event-driven reaper: visit only the slots a waker stamped |
 | `SCHED_REMOTE_WAKE_DEFER` | `crates/core/sched/Kconfig.sched` | Defer a contended wake onto another CPU to that CPU |
 | `SCHED_RT_UTIL_SMOKE` | `config/axes/Kconfig.build` | Gate kernel: the RT utilisation smoke (sched-rt-util rows) |
@@ -1402,6 +1567,7 @@ The index lists every declared option: 1558.
 | `SCHED_TIMER_WAKES_PER_IRQ` | `crates/core/sched/Kconfig.sched` | Timer sleepers woken per timer interrupt |
 | `SCHED_TIMER_WAKE_BATCH` | `crates/core/sched/Kconfig.sched` | Timer sleepers popped per heap lock hold |
 | `SCHED_WAKE_PREEMPT_CANARY` | `config/axes/Kconfig.build` | Canary: a wake-up does not ask the waking CPU to reschedule for a better class |
+| `SCHED_WAKE_SCAN` | `crates/core/sched/Kconfig.sched` | Fair wake placement: CPUs looked at |
 | `SDK_TEST_PROGRAMS` | `config/limits/Kconfig.limits` | Native SDK: build the SDK's own test and the TLS probe with the system |
 | `SDK_THREAD_STACK_KB` | `config/limits/Kconfig.limits` | Native SDK: default stack of a std thread, KiB |
 | `SECONDARY_STACK_SIZE_KB` | `config/limits/Kconfig.limits` | Boot stack of each secondary CPU (KiB) |
@@ -1410,6 +1576,106 @@ The index lists every declared option: 1558.
 | `SECURITY_GENERAL` | `config/axes/Kconfig.security` | General |
 | `SECURITY_HARDENED` | `config/axes/Kconfig.security` | Hardened |
 | `SECURITY_SEPARATION_STATIC` | `config/axes/Kconfig.security` | Separation, static |
+| `SECURITY_WEAKER_A64_BTI_NEVER` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_A64_E0PD_NEVER` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_A64_MIT_BHB_NEVER` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_A64_MIT_SPECTRE_V2_NEVER` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_A64_MIT_SSB_NEVER` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_A64_MTE_NEVER` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_A64_PAN_NEVER` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_A64_PAUTH_NEVER` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_A64_POE_NEVER` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_ALLOC_RANDOM` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_AUDIT` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_AZ_MODULE_FLOOR_STRICT` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_BOOT_SLOTS` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_BUILTIN_EFFECTS_FULL` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_CLOCK_FIRST_STEP_MAX_S` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_CONSOLE_FIRST_USER` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_CONSOLE_LOCKDOWN` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_CONSOLE_LOGIN` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_DECISION_REFUSALS_DURABLE` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_DEVICE_FAIL_CLOSED` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_DRIVER_RESTART_PER_BOOT` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_ENTROPY_UNSEEDED_FAIL_CLOSED` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_ESTOP_DEV_RELEASE` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_EXEC_REMOVABLE_REHASH` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_FS_PKG_DIR_RESERVED` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_FW_MEM_VET` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_HWBUS_AUTOBIND_TOPOLOGY` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_IORING_BLOCK_OWN_DEADLINE` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_IRQ_INTX_SHARE` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_KASLR_PRINT_SLIDE` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_KASLR_REQUIRE` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_KERNEL_CMDLINE_INIT` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_KEYSTORE_TPM_NV` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_KEYSTORE_TPM_NV_AUTHORIZE` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_KEYSTORE_TPM_NV_VACUOUS_REFUSE` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_KEY_ROTATION` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_KHEAP_MTE_SYNC` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_KLOG` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_LINK_PROVISIONING_ENFORCED` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_LX_SERVER_PER_DEVICE` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_MITIGATION_SPECTRE_V1_INDEX` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_NTPD_MIN_SOURCES` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_OTA_BLANK_BOOT_RECORD` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_OTA_FLOOR_TPM_NV` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_OTA_SIG_MANDATORY` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_PKG_FETCH_TFTP` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_PKG_SEC_FLOOR_ENFORCE` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_PKG_TLS13_ONLY` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_PMM_BAD_FREE_HALT` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_PMM_TYPE_ZONES` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_PMU_USER` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_QEMU_DEMO_GRANTS` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_QEMU_DEV_SCENARIOS` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_QOS_PARTITION_REFUSE` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_RECEIPT_PROVENANCE` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_RV_ZICFILP_NEVER` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_RV_ZICFISS_NEVER` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_SECURE_BOOT_ENFORCED` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_SEC_LOG` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_SEC_LOG_IMAGE` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_SSHD_REQUIRE_STRICT_KEX` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_SSHD_SEALED_REFUSALS` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_SYSCALL_VDSO_ONLY` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_SYSIMAGE_CRYPTO` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_TOPOLOGY_DEFERRED_ROWS` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_TOPOLOGY_DEVICE_ALLOW` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_TOPOLOGY_EARLY_FLOOR` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_TOPOLOGY_FIRMWARE_DTB` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_TOPOLOGY_FLOOR_REFUSE_UNREADABLE` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_TOPOLOGY_MISSING_IMAGE_SAFE_MODE` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_TOPOLOGY_SOURCE_SIGNED_REQUIRED` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_TPM` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_USB_ADMIT_WITHOUT_ROWS` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_USB_FAULT_BAN` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_USB_HID_ADMIT` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_USB_HID_REFUSE_COMPOSITE` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_USB_MSC_MEDIUM_CHANGE` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_USER_ALLOC_POISON_FREED` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_USER_ALLOC_QUARANTINE_KB` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_USER_ALLOC_RANDOMIZE` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_USER_ASLR_2MIB` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_USER_ASLR_NEVER` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_X86_CET_IBT_NEVER` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_X86_CET_SHSTK_NEVER` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_X86_INTR_REMAP_REQUIRE` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_X86_IOMMU_REQUIRED` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_X86_MIT_BHI_NEVER` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_X86_MIT_GDS_NEVER` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_X86_MIT_L1TF_NEVER` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_X86_MIT_MDS_TAA_NEVER` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_X86_MIT_MELTDOWN_NEVER` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_X86_MIT_RETBLEED_NEVER` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_X86_MIT_RFDS_NEVER` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_X86_MIT_SPECTRE_V2_NEVER` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_X86_MIT_SRSO_NEVER` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_X86_MIT_ZENBLEED_NEVER` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_X86_PKS_NEVER` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_X86_SMAP_REQUIRE` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_X86_SMEP_REQUIRE` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
+| `SECURITY_WEAKER_X86_UMIP_REQUIRE` | `config/axes/Kconfig.security` | (no prompt — internal/derived) |
 | `SEC_LOG` | `crates/core/trace/Kconfig.trace` | Sealed security log: security records hash-chained and sealed |
 | `SEC_LOG_DECLARATION_SEALS_PER_DAY` | `crates/core/trace/Kconfig.trace` | Sealed security log: seals a day that cover a declared loss |
 | `SEC_LOG_ENTRIES` | `crates/core/trace/Kconfig.trace` | Sealed security log: records the security ring holds (power of two) |
@@ -1437,7 +1703,9 @@ The index lists every declared option: 1558.
 | `SOC_K1` | `config/arch/Kconfig.platform` | SpacemiT K1 providers: CPU cluster clocks with their PLL tree |
 | `SOC_SPACEMIT` | `config/arch/Kconfig.platform` | SpacemiT SoC drivers (K1) |
 | `SOC_STARFIVE` | `config/arch/Kconfig.platform` | StarFive SoC drivers (JH7110) |
+| `SPAWN_ARGS_MAX` | `config/limits/Kconfig.limits` | Maximum combined spawn argument and personality bytes |
 | `SPAWN_LOG` | `config/axes/Kconfig.build` | Debug output: a line per spawn and per vDSO mapping |
+| `SPAWN_MOVES_MAX` | `config/limits/Kconfig.limits` | Maximum capability moves and startup roles per spawn |
 | `SPINLOCK_IMPL_MCS` | `crates/core/sync/Kconfig.sync` | mcs: queued (qspinlock), FIFO |
 | `SPINLOCK_IMPL_TTAS` | `crates/core/sync/Kconfig.sync` | ttas: test-and-test-and-set |
 | `SPINLOCK_MCS_NODES` | `crates/core/sync/Kconfig.sync` | Queued SpinLock: nesting levels per CPU |
@@ -1460,6 +1728,12 @@ The index lists every declared option: 1558.
 | `SSHD_REQUIRE_STRICT_KEX` | `userspace/services/sshd/Kconfig.sshd` | SSH server: refuse a client that does not offer strict key exchange |
 | `SSHD_SEALED_REFUSALS` | `userspace/services/sshd/Kconfig.sshd` | SSH server: key exchange and session refusals go to the kernel's sealed log |
 | `SSHD_USER_SESSION` | `userspace/services/sshd/Kconfig.sshd` | SSH server: a command runs as the user who logged in (a session of that user's Domain) |
+| `SSHD_WORK_PAGES` | `crates/core/topology/Kconfig.topology` | SSHD.ELF session heap and pipe mappings (4 KiB working pages) |
+| `STRESS_PHASES` | `crates/core/topology/Kconfig.topology` | Phases of a stress run (bit mask) |
+| `STRESS_RUN` | `crates/core/topology/Kconfig.topology` | Start the stress program at boot |
+| `STRESS_SECONDS` | `crates/core/topology/Kconfig.topology` | Length of a stress run (seconds) |
+| `STRESS_SEED` | `crates/core/topology/Kconfig.topology` | Seed of a stress run |
+| `STRESS_WORK_PAGES` | `crates/core/topology/Kconfig.topology` | STRESS.ELF working memory (4 KiB pages) |
 | `STRUCTURE_HYBRID` | `config/axes/Kconfig.structure` | Hybrid (each driver in the kernel or ring 3, as its own choice says) |
 | `STRUCTURE_RING3_DRIVERS` | `config/axes/Kconfig.structure` | Drivers as ring-3 servers |
 | `SUP_RESTART_BURST` | `kernel/src/tasks/Kconfig.tasks` | Supervised driver: restarts allowed within the interval |
@@ -1489,7 +1763,7 @@ The index lists every declared option: 1558.
 | `TASK_RT_CLUSTER_CPUS` | `kernel/src/tasks/Kconfig.tasks` | Real-time cluster: CPUs, from the boot CPU up |
 | `TASK_SENSING_PLACE` | `kernel/src/tasks/Kconfig.tasks` | Robot sensor loops (imu, sensor-ahrs): placement class |
 | `TASK_SYS_WDT_PLACE` | `kernel/src/tasks/Kconfig.tasks` | sys-wdt: placement class |
-| `TCP_ACCEPT_BACKLOG` | `crates/net/stack/Kconfig.net` | Connections a listener holds that the application has not accepted |
+| `TCP_ACCEPT_BACKLOG` | `crates/net/stack/Kconfig.net` | Connections a listener holds that the application has not accepted, by default |
 | `TCP_BUF_SIZE` | `crates/net/stack/Kconfig.net` | TCP per-connection receive and send ring (bytes) |
 | `TCP_DELACK_MS` | `crates/net/stack/Kconfig.net` | TCP delayed-ACK bound (ms); 0 = acknowledge every segment at once |
 | `TCP_DELACK_PASS_FLUSH` | `crates/net/stack/Kconfig.net` | Flush held ACKs at the end of each network poll pass |
@@ -1497,9 +1771,14 @@ The index lists every declared option: 1558.
 | `TCP_ECN` | `crates/net/stack/Kconfig.net` | TCP Explicit Congestion Notification (RFC 3168) |
 | `TCP_EPHEMERAL_PORT_MAX` | `crates/net/stack/Kconfig.net` | Highest local port a TCP connect may pick |
 | `TCP_EPHEMERAL_PORT_MIN` | `crates/net/stack/Kconfig.net` | Lowest local port a TCP connect may pick |
+| `TCP_HEAP_SHARE_PCT` | `crates/net/stack/Kconfig.net` | Share of the kernel heap the TCP table may take (percent) |
+| `TCP_LISTEN_BACKLOG_MAX` | `crates/net/stack/Kconfig.net` | Ceiling of the backlog an application may ask of a listener |
 | `TCP_MAX_CONNS` | `config/limits/Kconfig.limits` | Maximum simultaneous TCP connections |
 | `TCP_OUTBOUND_RESERVE` | `crates/net/stack/Kconfig.net` | Connection slots kept for connections this node opens |
 | `TCP_RECV_MAX_PER_CALL` | `crates/net/stack/Kconfig.net` | Most bytes one TCP recv() copies out |
+| `TCP_SIZING` | `config/limits/Kconfig.limits` | Size the TCP table from the detected RAM |
+| `TCP_SIZING_PER_ISQRT` | `config/limits/Kconfig.limits` | TCP entries per square root of RAM in MiB |
+| `TCP_SIZING_RAM_SHARE` | `config/limits/Kconfig.limits` | TCP table share of RAM, as 1/N |
 | `TCP_SYNCOOKIES` | `crates/net/stack/Kconfig.net` | TCP SYN cookies under a SYN flood (RFC 4987) |
 | `TCP_TIMESTAMPS` | `crates/net/stack/Kconfig.net` | TCP timestamps (RFC 7323): RTT measurement and PAWS |
 | `TCP_WINDOW_UPDATE_SHIFT` | `crates/net/stack/Kconfig.net` | Window update sent at once when the edge moves by ring &gt;&gt; N |
@@ -1523,13 +1802,21 @@ The index lists every declared option: 1558.
 | `TLB_SPACE_SLOTS_BITS` | `crates/core/mm/Kconfig.mm` | Per-address-space hart mask: table size (log2 slots) |
 | `TMPFS_MAX_FILES` | `config/limits/Kconfig.limits` | Maximum entries in each tmpfs mount |
 | `TMPFS_MAX_KB` | `config/limits/Kconfig.limits` | tmpfs data capacity per mount (KiB) |
+| `TMPFS_TOTAL_KB` | `config/limits/Kconfig.limits` | tmpfs data of all instances together (KiB) |
 | `TOOLBOX_INSTANCES` | `config/limits/Kconfig.limits` | Live TOOLBOX.ELF processes the shell can run at once |
 | `TOPOLOGY_CAPS_MAX_KB` | `crates/core/topology/Kconfig.topology` | Largest CAPS.TOM the boot reads (KiB) |
+| `TOPOLOGY_DEFERRED_ROWS` | `crates/core/topology/Kconfig.topology` | Accept rows whose image arrives later (install = "deferred") |
+| `TOPOLOGY_DEVICE_ALLOW` | `crates/core/topology/Kconfig.topology` | Accept rows that let a PCI function master the bus unconfined (\[device_allow.NAME\]) |
 | `TOPOLOGY_DRIVETRAIN` | `crates/core/topology/Kconfig.topology` | The built-in topology may declare the drivetrain |
+| `TOPOLOGY_EARLY_FLOOR` | `crates/core/topology/Kconfig.topology` | Honour a signed early-floor mark (floor_now) |
 | `TOPOLOGY_EXPORTS_TOTAL` | `crates/core/topology/Kconfig.topology` | Export entries across the RPC server's row |
+| `TOPOLOGY_FILLS_MAX` | `crates/core/topology/Kconfig.topology` | Deferred rows packages may fill in one boot |
+| `TOPOLOGY_FIRMWARE_DTB` | `crates/core/topology/Kconfig.topology` | Accept a topology that takes the device tree from the firmware (dtb = firmware) |
+| `TOPOLOGY_FLOOR_REFUSE_UNREADABLE` | `crates/core/topology/Kconfig.topology` | Refuse a signed topology when the device's counter floor cannot be read |
 | `TOPOLOGY_FLOOR_SECTOR` | `crates/core/topology/Kconfig.topology` | Reserved tail sector of the topology counter floor |
 | `TOPOLOGY_GUEST_DEVICES` | `crates/core/topology/Kconfig.topology` | Device backends one guest row may list |
 | `TOPOLOGY_GUEST_PASSTHROUGH` | `crates/core/topology/Kconfig.topology` | Devices one \[guest.NAME\] row may pass through |
+| `TOPOLOGY_IMAGE_PATH_MAX` | `crates/core/topology/Kconfig.topology` | Longest image path of a task row (bytes) |
 | `TOPOLOGY_IMPORTS_TOTAL` | `crates/core/topology/Kconfig.topology` | Imports declared across all rows of a topology |
 | `TOPOLOGY_INLINE_FIELDS_MAX` | `crates/core/topology/Kconfig.topology` | Fields in one grant's inline table |
 | `TOPOLOGY_INVALID_FALLBACK` | `crates/core/topology/Kconfig.topology` | Fall back to the built-in topology |
@@ -1541,6 +1828,7 @@ The index lists every declared option: 1558.
 | `TOPOLOGY_MAX_AUDIO` | `crates/core/topology/Kconfig.topology` | \[audio.NAME\] rows (audio streams) a topology may declare |
 | `TOPOLOGY_MAX_BOOT_STAGES` | `crates/core/topology/Kconfig.topology` | \[boot_chain.NAME\] rows (boot stages) a topology may declare |
 | `TOPOLOGY_MAX_CLASSES` | `crates/core/topology/Kconfig.topology` | Scheduler classes a topology may declare |
+| `TOPOLOGY_MAX_DEVICE_ALLOW` | `crates/core/topology/Kconfig.topology` | \[device_allow.NAME\] rows (PCI functions let through unconfined) a topology may declare |
 | `TOPOLOGY_MAX_DEVICE_ROWS` | `crates/core/topology/Kconfig.topology` | \[device.NAME\] rows a topology may declare |
 | `TOPOLOGY_MAX_DISPLAYS` | `crates/core/topology/Kconfig.topology` | \[display.NAME\] rows (panels) a topology may declare |
 | `TOPOLOGY_MAX_ENVELOPES` | `crates/core/topology/Kconfig.topology` | \[envelope.NAME\] rows (effect ceilings) a topology may declare |
@@ -1565,6 +1853,7 @@ The index lists every declared option: 1558.
 | `TOPOLOGY_MAX_USB_RULES` | `crates/core/topology/Kconfig.topology` | \[usb.NAME\] rows (USB authorization rules) a topology may declare |
 | `TOPOLOGY_MAX_USERS` | `crates/core/topology/Kconfig.topology` | \[user.NAME\] rows (human users) a topology may declare |
 | `TOPOLOGY_MAX_VOLUMES` | `crates/core/topology/Kconfig.topology` | \[volume.NAME\] rows (native volumes to mount) a topology may declare |
+| `TOPOLOGY_MISSING_IMAGE_SAFE_MODE` | `crates/core/topology/Kconfig.topology` | A required row without its image: enter safe mode |
 | `TOPOLOGY_NAME_MAX` | `crates/core/topology/Kconfig.topology` | Longest task, class or pipeline name in a topology (bytes) |
 | `TOPOLOGY_PEER_NODES` | `crates/core/topology/Kconfig.topology` | Nodes one peer class may list |
 | `TOPOLOGY_SCHED_MAX_KB` | `crates/core/topology/Kconfig.topology` | Largest SCHED.TOM the boot reads (KiB) |
@@ -1574,9 +1863,9 @@ The index lists every declared option: 1558.
 | `TOPOLOGY_SOURCE_SIGNED_REQUIRED` | `crates/core/topology/Kconfig.topology` | Signed required (halt without it) |
 | `TOPOLOGY_TARGET_MAX` | `crates/core/topology/Kconfig.topology` | Longest grant target in a topology (bytes) |
 | `TPM` | `kernel/src/boot/Kconfig.entropy` | TPM 2.0 (entropy, measured boot, OTA rollback floor) |
-| `TPM_CREATE_UNDELETABLE` | `kernel/src/boot/Kconfig.entropy` | Create the undeletable TPM indexes in the platform hierarchy (development) |
 | `TPM_PCR_BASE` | `kernel/src/boot/Kconfig.entropy` | First PCR of the boot measurements |
 | `TPM_SPI_BUS` | `kernel/src/boot/Kconfig.entropy` | SPI bus the device-tree TPM sits on |
+| `UACCESS_HOLD_BYTES` | `crates/core/mm/Kconfig.mm` | User memory copy: bytes copied with interrupts off at most |
 | `UART_16550_TX_FIFO_DEPTH` | `crates/drivers/console/Kconfig.uart` | Console: 16550 transmit FIFO depth (bytes per THR-empty) |
 | `UART_BRIDGE_BASE` | `crates/drivers/console/Kconfig.uart` | UART bridge: window of the UART wired to the companion's ESP32 (0: none) |
 | `UART_CONSOLE_DIVISOR` | `crates/drivers/console/Kconfig.uart` | Console: 16550 baud-rate divisor the boot programs (0: keep the firmware's) |
@@ -1620,8 +1909,7 @@ The index lists every declared option: 1558.
 | `USB_VOLUME_CACHE_KB` | `crates/drivers/usb/Kconfig.usb` | USB stick volume: sector cache (KiB, 0 or a power of two from 4) |
 | `USB_VOLUME_REPAIR` | `crates/drivers/usb/Kconfig.usb` | USB volume: repair a dirty stick at plug |
 | `USB_XHCI` | `crates/drivers/usb/Kconfig.usb` | xHCI host controller (USB 3.x/2.0/1.1, PCI class 0C0330 and device tree) |
-| `USERLAND_BOTH` | `config/axes/Kconfig.personality` | Both: native userland plus a Linux box |
-| `USERLAND_LINUX` | `config/axes/Kconfig.personality` | Linux: BusyBox through the Linux personality |
+| `USERLAND_BOTH` | `config/axes/Kconfig.personality` | Both: native userland plus the Linux personality |
 | `USERLAND_NATIVE` | `config/axes/Kconfig.personality` | Native: our shell and tools, no Linux personality |
 | `USERSPACE_ABICHILD` | `tools/build/gen_userspace_kconfig.py` | ABICHILD.ELF (userspace/tests/abichild) |
 | `USERSPACE_ABITEST` | `tools/build/gen_userspace_kconfig.py` | ABITEST.ELF (userspace/tests/abitest) |
@@ -1642,7 +1930,6 @@ The index lists every declared option: 1558.
 | `USERSPACE_FD` | `third_party/ports/Kconfig` | FD.ELF: fd 10.5.2 (third_party/ports/fd-find) |
 | `USERSPACE_FLIGHT` | `tools/build/gen_userspace_kconfig.py` | FLIGHT.ELF (userspace/services/famtools) |
 | `USERSPACE_GPIODRV` | `tools/build/gen_userspace_kconfig.py` | GPIODRV.ELF (userspace/drivers/gpio_drv) |
-| `USERSPACE_GPL` | `config/axes/Kconfig.personality` | Allow third-party GPL userspace programs (e.g. BusyBox) |
 | `USERSPACE_HELLO` | `tools/build/gen_userspace_kconfig.py` | HELLO.ELF (userspace/tests/hello) |
 | `USERSPACE_HIDDRV` | `tools/build/gen_userspace_kconfig.py` | HIDDRV.ELF (userspace/drivers/hid_drv) |
 | `USERSPACE_INADRV` | `tools/build/gen_userspace_kconfig.py` | INADRV.ELF (userspace/drivers/ina_drv) |
@@ -1655,14 +1942,18 @@ The index lists every declared option: 1558.
 | `USERSPACE_LXHELLO` | `tools/build/gen_userspace_kconfig.py` | LXHELLO.ELF (userspace/tests/lxhello) |
 | `USERSPACE_LXSRV` | `tools/build/gen_userspace_kconfig.py` | LXSRV.ELF (userspace/services/lxsrv) |
 | `USERSPACE_LXTHR` | `tools/build/gen_userspace_kconfig.py` | LXTHR.ELF (userspace/tests/lxthreads) |
+| `USERSPACE_MALLOCBE` | `tools/build/gen_userspace_kconfig.py` | MALLOCBE.ELF (userspace/bench/mallocbench) |
 | `USERSPACE_MCPD` | `tools/build/gen_userspace_kconfig.py` | MCPD.ELF (userspace/services/mcpd) |
 | `USERSPACE_MEMPRESS` | `tools/build/gen_userspace_kconfig.py` | MEMPRESS.ELF (userspace/tests/mempress) |
 | `USERSPACE_MLSRV` | `tools/build/gen_userspace_kconfig.py` | MLSRV.ELF (userspace/services/infsrv) |
 | `USERSPACE_NAMESD` | `tools/build/gen_userspace_kconfig.py` | NAMESD.ELF (userspace/services/namesd) |
+| `USERSPACE_NTEST` | `tools/build/gen_userspace_kconfig.py` | NTEST.ELF (userspace/tests/ntest) |
+| `USERSPACE_NTPD` | `tools/build/gen_userspace_kconfig.py` | NTPD.ELF (userspace/services/ntpd) |
 | `USERSPACE_OTA` | `tools/build/gen_userspace_kconfig.py` | OTA.ELF (userspace/services/famtools) |
 | `USERSPACE_PKG` | `tools/build/gen_userspace_kconfig.py` | PKG.ELF (userspace/services/pkg) |
 | `USERSPACE_PKGD` | `tools/build/gen_userspace_kconfig.py` | PKGD.ELF (userspace/services/pkgd) |
 | `USERSPACE_POWER` | `tools/build/gen_userspace_kconfig.py` | POWER.ELF (userspace/services/power) |
+| `USERSPACE_PRESSD` | `tools/build/gen_userspace_kconfig.py` | PRESSD.ELF (userspace/services/pressd) |
 | `USERSPACE_PTPD` | `tools/build/gen_userspace_kconfig.py` | PTPD.ELF (userspace/services/ptpd) |
 | `USERSPACE_REFLEX` | `tools/build/gen_userspace_kconfig.py` | REFLEX.ELF (userspace/services/reflex) |
 | `USERSPACE_RG` | `third_party/ports/Kconfig` | RG.ELF: ripgrep 15.2.0 (third_party/ports/ripgrep) |
@@ -1673,6 +1964,7 @@ The index lists every declared option: 1558.
 | `USERSPACE_SDKTEST` | `tools/build/gen_userspace_kconfig.py` | SDKTEST.ELF (userspace/tests/sdktest) |
 | `USERSPACE_SH` | `tools/build/gen_userspace_kconfig.py` | SH.ELF (userspace/services/sh) |
 | `USERSPACE_SSHD` | `tools/build/gen_userspace_kconfig.py` | SSHD.ELF (userspace/services/sshd) |
+| `USERSPACE_STRESS` | `tools/build/gen_userspace_kconfig.py` | STRESS.ELF (userspace/tests/stress) |
 | `USERSPACE_SYSTEST` | `tools/build/gen_userspace_kconfig.py` | SYSTEST.ELF (userspace/tests/syscall_test) |
 | `USERSPACE_TERMD` | `tools/build/gen_userspace_kconfig.py` | TERMD.ELF (userspace/services/termd) |
 | `USERSPACE_TOOLBOX` | `tools/build/gen_userspace_kconfig.py` | TOOLBOX.ELF (userspace/services/toolbox) |
@@ -1690,6 +1982,10 @@ The index lists every declared option: 1558.
 | `USER_ALLOC_QUARANTINE_SLOTS` | `config/kernel/Kconfig.hardening` | Ring-3 allocator: quarantine entries |
 | `USER_ALLOC_RANDOMIZE` | `config/kernel/Kconfig.hardening` | Ring-3 allocator: randomize chunk placement |
 | `USER_ALLOC_SEED_REQUIRED` | `config/kernel/Kconfig.hardening` | Ring-3 allocator: fault when no kernel entropy is available |
+| `USER_ALLOC_THREAD_CACHE_KB` | `config/kernel/Kconfig.hardening` | Ring-3 allocator: per-thread cache ceiling, KiB (0 = off) |
+| `USER_ASLR_2MIB` | `config/kernel/Kconfig.hardening` | 2mib: a random number of 2 MiB steps |
+| `USER_ASLR_NEVER` | `config/kernel/Kconfig.hardening` | n: images run at their linked address |
+| `USER_ASLR_PAGE` | `config/kernel/Kconfig.hardening` | page: a random number of pages |
 | `USER_LTO_DRIVERS_HOT_OFF` | `config/axes/Kconfig.build` | Hot drivers: off |
 | `USER_LTO_DRIVERS_HOT_THIN` | `config/axes/Kconfig.build` | Hot drivers: thin |
 | `USER_LTO_HMI_OFF` | `config/axes/Kconfig.build` | HMI: off |
@@ -1729,10 +2025,13 @@ The index lists every declared option: 1558.
 | `WCET_MAX_POINTS` | `config/limits/Kconfig.limits` | Maximum WCET measurement points (fixed + per-function) |
 | `WDT_BCM2835_PM` | `crates/drivers/wdt/Kconfig.wdt` | Raspberry Pi PM block: hardware watchdog, reboot and power-off (BCM2835/6/7) |
 | `WDT_BCM2835_PM_ARM` | `crates/drivers/wdt/Kconfig.wdt` | Raspberry Pi PM block: arm it as the hardware watchdog |
+| `WDT_I6300ESB` | `crates/drivers/wdt/Kconfig.wdt` | Intel 6300ESB watchdog (PCI), QEMU's '-device i6300esb' |
+| `WDT_ITCO` | `crates/drivers/wdt/Kconfig.wdt` | Intel ICH9 iTCO watchdog (LPC bridge), QEMU q35's |
 | `WDT_JH7110_CLK_HZ` | `crates/drivers/wdt/Kconfig.wdt-jh7110` | JH7110 watchdog: rate of its core clock (Hz) |
 | `WDT_PASS_MS` | `kernel/src/tasks/Kconfig.tasks` | System watchdog: pass period (ms) |
 | `WDT_SBSA` | `crates/drivers/wdt/Kconfig.wdt` | Arm SBSA Generic Watchdog |
 | `WDT_SP5100_TCO` | `crates/drivers/wdt/Kconfig.wdt` | AMD FCH watchdog (SP5100 TCO) on Zen chipsets |
+| `WHY_WORK_BLOCKS` | `crates/core/topology/Kconfig.topology` | Allocator blocks for WHY.ELF |
 | `X86_64_LEVEL_V1` | `config/arch/Kconfig.isa-x86_64` | x86-64 (v1: SSE2) |
 | `X86_64_LEVEL_V2` | `config/arch/Kconfig.isa-x86_64` | x86-64-v2 (SSE4.2, POPCNT, CMPXCHG16B) |
 | `X86_64_LEVEL_V3` | `config/arch/Kconfig.isa-x86_64` | x86-64-v3 (AVX, AVX2, BMI1/2, F16C, FMA, LZCNT, MOVBE, XSAVE) |
@@ -1774,6 +2073,7 @@ The index lists every declared option: 1558.
 | `X86_BMI2_NEVER` | `config/arch/Kconfig.isa-x86_64` | n: never use it |
 | `X86_BMI2_PROBE` | `config/arch/Kconfig.isa-x86_64` | probe: use it when the boot finds it, fall back otherwise |
 | `X86_BMI2_REQUIRE` | `config/arch/Kconfig.isa-x86_64` | require: baseline; refuse to boot without it |
+| `X86_BOOT_EFI` | `config/arch/Kconfig.platform` | UEFI x64 (AzOS EFI application) |
 | `X86_BOOT_LIMINE` | `config/arch/Kconfig.platform` | Limine boot protocol (a PC: UEFI or BIOS through Limine) |
 | `X86_BOOT_PVH` | `config/arch/Kconfig.platform` | PVH (QEMU microvm -kernel, Xen PVH) |
 | `X86_CET_IBT_NEVER` | `config/arch/Kconfig.isa-x86_64` | n: never use it |
@@ -1784,6 +2084,7 @@ The index lists every declared option: 1558.
 | `X86_CET_SHSTK_REQUIRE` | `config/arch/Kconfig.isa-x86_64` | require: baseline; refuse to boot without it |
 | `X86_CMDLINE_MAX` | `config/arch/Kconfig.platform` | Kernel command-line bytes kept from the PVH start_info |
 | `X86_CPPC_CAPACITY` | `config/arch/Kconfig.isa-x86_64` | Core capacity from the firmware's performance levels (AMD CPPC, Intel HWP) |
+| `X86_EFI_CORRUPT_MAP_CANARY` | `config/arch/Kconfig.platform` | Gate canary: truncate the EFI memory map |
 | `X86_FMA_NEVER` | `config/arch/Kconfig.isa-x86_64` | n: never use it |
 | `X86_FMA_PROBE` | `config/arch/Kconfig.isa-x86_64` | probe: use it when the boot finds it, fall back otherwise |
 | `X86_FMA_REQUIRE` | `config/arch/Kconfig.isa-x86_64` | require: baseline; refuse to boot without it |
@@ -1800,7 +2101,7 @@ The index lists every declared option: 1558.
 | `X86_IMAGE_MAX_MIB` | `config/arch/Kconfig.platform` | Largest kernel image the boot maps (MiB) |
 | `X86_INTR_REMAP_NEVER` | `config/arch/Kconfig.isa-x86_64` | n: never use it |
 | `X86_INTR_REMAP_PROBE` | `config/arch/Kconfig.isa-x86_64` | probe: warn when offered and not enabled |
-| `X86_INTR_REMAP_REQUIRE` | `config/arch/Kconfig.isa-x86_64` | require: refuse to boot when offered and not enabled |
+| `X86_INTR_REMAP_REQUIRE` | `config/arch/Kconfig.isa-x86_64` | require: refuse to boot when an IOMMU is present and remapping is not enabled |
 | `X86_INVARIANT_TSC_NEVER` | `config/arch/Kconfig.isa-x86_64` | n: never use it |
 | `X86_INVARIANT_TSC_PROBE` | `config/arch/Kconfig.isa-x86_64` | probe: use it when the boot finds it, fall back otherwise |
 | `X86_INVARIANT_TSC_REQUIRE` | `config/arch/Kconfig.isa-x86_64` | require: baseline; refuse to boot without it |
@@ -1811,6 +2112,7 @@ The index lists every declared option: 1558.
 | `X86_INVPCID_PROBE` | `config/arch/Kconfig.isa-x86_64` | probe: use it when the boot finds it, fall back otherwise |
 | `X86_INVPCID_REQUIRE` | `config/arch/Kconfig.isa-x86_64` | require: baseline; refuse to boot without it |
 | `X86_IOAPIC_FALLBACK_BASE` | `config/arch/Kconfig.platform` | IOAPIC MMIO base when there is no MADT |
+| `X86_IOMMU_REQUIRED` | `config/arch/Kconfig.isa-x86_64` | Refuse to boot with no IOMMU (no DMAR unit and no AMD-Vi unit) |
 | `X86_IOPORT_BITMAP_PORTS` | `config/arch/Kconfig.isa` | Ring-3 port I/O: ports the TSS I/O permission bitmap covers (0: none) |
 | `X86_IOPORT_RANGES` | `config/arch/Kconfig.isa` | Ring-3 port I/O: port ranges one thread can have open |
 | `X86_IRQ_VECTOR_BASE` | `config/arch/Kconfig.platform` | IDT vector of GSI 0 (IOAPIC device lines) |
@@ -1948,6 +2250,7 @@ The index lists every declared option: 1558.
 | `X86_XSAVE_NEVER` | `config/arch/Kconfig.isa-x86_64` | n: never use it |
 | `X86_XSAVE_PROBE` | `config/arch/Kconfig.isa-x86_64` | probe: use it when the boot finds it, fall back otherwise |
 | `X86_XSAVE_REQUIRE` | `config/arch/Kconfig.isa-x86_64` | require: baseline; refuse to boot without it |
+| `ZENOHD_WORK_PAGES` | `crates/core/topology/Kconfig.topology` | ZENOHD.ELF codec heap and link buffers (4 KiB working pages) |
 | `ZENOH_DECISIONS_KEY` | `userspace/services/zenohd/Kconfig.zenoh` | Key expression the Decisions ops are served under as queryables (empty: none) |
 | `ZENOH_DECISION_TOPIC` | `userspace/services/zenohd/Kconfig.zenoh` | Key prefix the kernel's decision records are published under (empty: none) |
 | `ZENOH_GW` | `userspace/services/zenohd/Kconfig.zenoh` | Zenoh gateway (ZENOHD.ELF): the decision records as topics, the Decisions ops as queryables |

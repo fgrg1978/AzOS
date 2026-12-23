@@ -12,14 +12,14 @@ use super::*;
 pub(super) const RPC_DECISIONS_CALL: CapSpec = CapSpec {
     kind: CapKind::Endpoint,
     perms: CapPerms::WRITE,
-    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_RPC_DECISIONS), transfer: false, ops: 0,
+    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_RPC_DECISIONS), transfer: false, actuator: false, ops: 0,
 };
 
 /// The server half of the proxy: `READ` claims it for `RPCSRV.ELF`.
 pub(super) const RPC_DECISIONS_SERVE: CapSpec = CapSpec {
     kind: CapKind::Endpoint,
     perms: CapPerms::READ,
-    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_RPC_DECISIONS), transfer: false, ops: 0,
+    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_RPC_DECISIONS), transfer: false, actuator: false, ops: 0,
 };
 
 pub(super) const RESOURCE_ENDPOINT_RPC_DECISIONS: &[u8] = b"endpoint.rpc-decisions";
@@ -31,13 +31,8 @@ pub(super) const RESOURCE_ENDPOINT_RPC_DECISIONS: &[u8] = b"endpoint.rpc-decisio
 pub(super) const DECISIONS_LEND: CapSpec = CapSpec {
     kind: CapKind::Endpoint,
     perms: CapPerms::WRITE,
-    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_DECISIONS), transfer: true, ops: 0,
+    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_DECISIONS), transfer: true, actuator: false, ops: 0,
 };
-
-/// Frame budget of `RPCSRV.ELF`: image, stack, a second thread's stack and its
-/// static buffers (the engine's three message buffers, the reassembly slots,
-/// the sessions with their dedupe windows: about 130 KiB); no heap.
-pub(super) const RPCSRV_MEM_PAGES: u32 = 128;
 
 /// `RPCSRV.ELF`'s authority: to serve the proxy of each service it carries, and
 /// to lend what its `export` key names. The classes and exports come from
@@ -56,15 +51,13 @@ pub(super) const RPCSRV_CAPS: &[CapSpec] = &[
     INSPECT_RPC_CAP,
     // This boot's number, the boot epoch the peers order Hellos by.
     INSPECT_DEVICE_CAP,
+    // The link to the peer is one UDP port.
+    NET_RPC_LINK,
 ];
 
-/// Frame budget of `RPCQUIC.ELF`: a `std` image of about 1 MiB (250 pages), the
-/// stack and a thread's, and the heap: the connection's state, its stream
-/// buffers and the TLS handshake's.
-pub(super) const RPCQUIC_MEM_PAGES: u32 = 1024;
-
-/// `RPCQUIC.ELF`'s authority: `READ` on the kernel's `entropy` endpoint.
-pub(super) const RPCQUIC_CAPS: &[CapSpec] = &[ENTROPY_READ];
+/// `RPCQUIC.ELF`'s authority: `READ` on the kernel's `entropy` endpoint, and the
+/// two UDP ports of the relay.
+pub(super) const RPCQUIC_CAPS: &[CapSpec] = &[ENTROPY_READ, NET_PORT];
 
 /// The peer's static Noise key of Kconfig `RPC_PEER_NOISE_PK` (64 hex digits)
 /// as a list of one key, or none when the option is empty. A value that is not

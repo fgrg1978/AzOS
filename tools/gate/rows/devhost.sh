@@ -9,7 +9,8 @@ gate_rows_ramfb_slid_row() {
 # fw_cfg DMA descriptor and payload it is handed must be physical addresses,
 # and a `.bss` symbol's address is not one once KASLR slid the image into the
 # upper half. The row builds the slid riscv64 image (tools/image/kaslr_image.sh)
-# with `ramfb`, boots it once with `-device ramfb` and wants: the image slid,
+# with `ramfb`, boots it once (the riscv64 launcher gives it the slide's seed) with
+# `-device ramfb` and wants: the image slid,
 # `[RAMFB] configured` (the device cleared the descriptor's control word: it
 # read the descriptor), and the configured address below the image base (a
 # physical address, not an image one), the same address on the `[FB] ramfb`
@@ -26,7 +27,7 @@ ramfb_slid_row() { # ramfb_slid_row <pass|canary>
     fi
     par_ready
     rm -f "$log"
-    "$QEMU" -machine virt -nographic -bios default -m 256M -smp 2 -kernel "$img" -device ramfb </dev/null >"$log" 2>&1 &
+    "$QEMU_RV" -machine virt -nographic -bios default -m 256M -smp 2 -kernel "$img" -device ramfb </dev/null >"$log" 2>&1 &
     pid=$!
     while [ "$i" -lt 180 ] && kill -0 "$pid" 2>/dev/null; do
         tr -d '\r' <"$log" | grep -aqE '^\[FB\] (ramfb|no framebuffer)|^\[RAMFB\] .*(failed|no DMA|not found)|KERNEL PANIC|\[FATAL\]' && break
@@ -154,7 +155,7 @@ supall_row() { # <label> <isa: rv|arm> <extra features, comma-led or empty> <exp
         pristine_disk $AZOS_OUT/build/disk-drv.img $AZOS_OUT/build/disk-drvbase.img
         cp $AZOS_OUT/build/disk-drv.img.pristine "$img"
         par_ready
-        "$QEMU" -machine virt -nographic -bios default -kernel "$KERNEL" -smp 4 \
+        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$KERNEL" -smp 4 \
             -global virtio-mmio.force-legacy=false \
             -drive file="$img",if=none,format=raw,id=hd0 \
             -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
@@ -163,7 +164,7 @@ supall_row() { # <label> <isa: rv|arm> <extra features, comma-led or empty> <exp
             bad; echo "      aarch64 kernel (qemu,supall-smoke$extra) did not build"; return
         fi
         rm -f $AZOS_OUT/build/disk-aarch64-drvbase.img $AZOS_OUT/build/disk-aarch64-drv.img
-        if ! make $AZOS_OUT/build/disk-aarch64-drv.img >/dev/null 2>&1; then
+        if ! logged make $AZOS_OUT/build/disk-aarch64-drv.img; then
             bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-drv.img"; return
         fi
         cp $AZOS_OUT/build/disk-aarch64-drv.img "$img"
@@ -218,15 +219,19 @@ supall_row() { # <label> <isa: rv|arm> <extra features, comma-led or empty> <exp
 # latch is restored from the durable record, action 15). The canary
 # (`canary=hung-action-skip`) reports and does not act: the row must fail on
 # `[HUNGACT] FAIL`. The kernel is built from a copy of the defconfig that sets
-# the action; the drv disk is a fresh copy, as `supall_row`'s.
+# the action; the drv disk is a fresh copy, as `supall_row`'s. A boot has HUNG_ROW_S seconds
+# (default 240; a slow host sets more), and the guest gets all but the last 80, which the
+# report and the action need, to bring its driver up (`hung_setup_s=`).
 hung_row() { # <label> <isa: rv|arm> <action: RESTART|SAFE_STOP> <canary: yes|no>
     local label="$1" isa="$2" action="$3" canary="$4"
     printf "  %-26s" "${label}..."
     local tag; tag="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-')"
     local log="$CI_LOG_DIR/${tag}.log" log2="$CI_LOG_DIR/${tag}-2.log" img="$CI_LOG_DIR/${tag}.img" kimg=""
     local cfg defc="" feats="qemu,hung-smoke"
-    local -a app=()
-    [ "$canary" = yes ] && app=(-append "canary=hung-action-skip")
+    local secs="${HUNG_ROW_S:-240}"
+    local append="hung_setup_s=$((secs - 80))"
+    [ "$canary" = yes ] && append="$append canary=hung-action-skip"
+    local -a app=(-append "$append")
     mkdir -p "$CI_LOG_DIR"; rm -f "$log" "$log2" "$img"
     defc="$(gate_defc "$([ "$isa" = arm ] && echo a64 || echo rv)" "$feats")"
     cfg="$(cd "$CI_LOG_DIR" && pwd)/${tag}.config"
@@ -247,17 +252,17 @@ hung_row() { # <label> <isa: rv|arm> <action: RESTART|SAFE_STOP> <canary: yes|no
             bad; echo "      aarch64 kernel ($feats, HUNG_ACTION_$action) did not build"; return
         fi
         rm -f $AZOS_OUT/build/disk-aarch64-drvbase.img $AZOS_OUT/build/disk-aarch64-drv.img
-        if ! make $AZOS_OUT/build/disk-aarch64-drv.img >/dev/null 2>&1; then
+        if ! logged make $AZOS_OUT/build/disk-aarch64-drv.img; then
             bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-drv.img"; return
         fi
         cp $AZOS_OUT/build/disk-aarch64-drv.img "$img"
         kimg="$CI_LOG_DIR/${tag}-kernel.img"
         cp "$A64_IMG" "$kimg"
     fi
-    hung_boot() { # <log> <stop pattern>: one boot of $img until the pattern, a panic, or 240 s
+    hung_boot() { # <log> <stop pattern>: one boot of $img until the pattern, a panic, or $secs s
         local out="$1" pat="$2" pid i=0
         if [ "$isa" = rv ]; then
-            "$QEMU" -machine virt -nographic -bios default -kernel "$KERNEL" -smp 4 ${app[@]+"${app[@]}"} \
+            "$QEMU_RV" -machine virt -nographic -bios default -kernel "$KERNEL" -smp 4 ${app[@]+"${app[@]}"} \
                 -global virtio-mmio.force-legacy=false \
                 -drive file="$img",if=none,format=raw,id=hd0 \
                 -device virtio-blk-device,drive=hd0 >"$out" 2>&1 &
@@ -269,7 +274,7 @@ hung_row() { # <label> <isa: rv|arm> <action: RESTART|SAFE_STOP> <canary: yes|no
                 -device virtio-blk-device,drive=hd0 >"$out" 2>&1 &
         fi
         pid=$!
-        while [ "$i" -lt 480 ]; do
+        while [ "$i" -lt $((secs * 2)) ]; do
             grep -aqE "$pat" "$out" 2>/dev/null && break
             grep -aqiE "panic|\[FATAL\]|AARCH64-TRAP\] unhandled" "$out" 2>/dev/null && break
             kill -0 "$pid" 2>/dev/null || break
@@ -289,13 +294,13 @@ hung_row() { # <label> <isa: rv|arm> <action: RESTART|SAFE_STOP> <canary: yes|no
     fi
     if [ -z "$why" ] && [ "$canary" = yes ]; then
         case "$verdict" in
-            "[HUNGACT] FAIL"*) ;;
+            "[HUNGACT] FAIL: action "*) ;;
             *) why="the canary did not fail the row: '${verdict:-no verdict}'" ;;
         esac
     elif [ -z "$why" ]; then
         case "$verdict" in
             "[HUNGACT] PASS"*) ;;
-            *) why="${verdict:-no [HUNGACT] verdict within 240 s}" ;;
+            *) why="${verdict:-no [HUNGACT] verdict within $secs s}" ;;
         esac
     fi
     if [ -z "$why" ] && [ "$canary" = no ] && [ "$action" = SAFE_STOP ]; then
@@ -369,7 +374,7 @@ aarch64_console_route_row() {
     if ! a64_kbuild "console-route-canary"; then
         bad; echo "      the console-route-canary aarch64 kernel did not build"; return
     fi
-    if [ ! -f $AZOS_OUT/build/disk-aarch64.img ] && ! make $AZOS_OUT/build/disk-aarch64.img >/dev/null 2>&1; then
+    if [ ! -f $AZOS_OUT/build/disk-aarch64.img ] && ! logged make $AZOS_OUT/build/disk-aarch64.img; then
         bad; echo "      $AZOS_OUT/build/disk-aarch64.img could not be built"; return
     fi
     local img_copy="$CI_LOG_DIR/kernel-aarch64-console-route.img"
@@ -598,6 +603,9 @@ host_job host_canary_row "igc: foreign tx completion canary" drivers-tests nic-t
 host_job host_canary_row "igc: foreign tx completion, poller canary" drivers-tests nic-tx-announced-canary igc_foreign_done_stops_poller
 host_job host_canary_row "nic: tx cursor announced edge canary" drivers-tests nic-tx-announced-canary foreign_tx_done_is_refused
 host_job host_canary_row "nic: tx cursor wrap canary" drivers-tests nic-tx-announced-canary foreign_done_across_the_wrap
+# A send that finds the transmit ring wedged answers at once and leaves the reset to the poller, for both Intel wires.
+host_job host_canary_row "e1000e: reset left to the poller canary" drivers-tests nic-tx-reset-inline-canary e1000e_reset_left_to_worker
+host_job host_canary_row "igc: reset left to the poller canary" drivers-tests nic-tx-reset-inline-canary igc_reset_left_to_worker
 } # gate rows
 
 # gate-slot: pid_max_dt_row 140
@@ -791,6 +799,9 @@ host_job host_canary_row "virtio-net: tx chain from driver record canary" driver
     next_rewrite_spares_other_chain
 host_job host_canary_row "virtio-net: foreign tx completion latches canary" drivers-tests virtio-net-desc-walk-canary \
     foreign_completion_latches_queue
+# A virtio-net send that finds the transmit ring wedged answers at once and leaves the reset to the poller.
+host_job host_canary_row "virtio-net: reset left to the poller canary" drivers-tests virtio-net-reset-inline-canary \
+    reset_left_to_poller
 # A completed virtio chain is freed from the driver's own record, never by following the
 # device-writable table, and an id naming no chain in flight frees nothing.
 host_job host_canary_row "virtio: reclaim from the driver record canary" drivers-tests virtio-chain-table-walk-canary \
@@ -833,8 +844,24 @@ host_job host_canary_row "ring-3: dt lossy compatible canary" hwbus-tests dt-los
     a_truncated_or_non_utf8_compatible_is_never_a_listed_peripheral
 host_job host_canary_row "ring-3: window overlap canary" hwbus-tests window-overlap-canary \
     a_window_over_ram_the_kernel_or_a_core_block_is_refused
+host_job host_canary_row "ring-3: BAR over a device canary" hwbus-tests window-other-canary \
+    lying_function_gets_no_window
+host_job host_canary_row "ring-3: BAR over RAM canary" hwbus-tests window-bus-canary \
+    every_bus_refuses_ram
 host_job host_canary_row "ring-3: window unchecked canary" hwbus-tests window-unchecked-canary \
     full_table_refuses_every_window
+host_job host_canary_row "ring-3: MSI-X table window canary" hwbus-tests window-messages-canary \
+    windows_end_before_the_messages
+host_job host_canary_row "ring-3: PCI host window canary" hwbus-tests window-messages-canary \
+    a_pci_host_is_refused
+host_job host_canary_row "ring-3: core block frames canary" hwbus-tests window-frames-canary \
+    every_core_frame_is_refused
+host_job host_canary_row "ring-3: a function's other BARs canary" hwbus-tests window-frames-canary \
+    later_bars_are_taken
+host_job host_canary_row "ring-3: core block canary" hwbus-tests window-blocks-canary \
+    unlisted_core_blocks_are_refused
+host_job host_canary_row "ring-3: cut core block canary" hwbus-tests window-blocks-canary \
+    cut_core_block_refuses_all
 # The `dma` option of hwbus.ids (crates/drivers/hwbus/native_ids.rs): read, held to
 # its Kconfig symbol, and the same on every line of a driver.
 host_job host_canary_row "hwbus: ids dma option read canary" hwbus-tests ids-dma-ignored-canary dma_option_is_parsed
@@ -846,6 +873,8 @@ host_job host_canary_row "virtio-blk: refused irq line reported taken canary" dr
     failed_irq_install_line_unknown
 host_job host_canary_row "block queue: a tag nobody holds canary" drivers-tests queue-foreign-tag-canary \
     a_completion_for_a_tag_nobody_holds_cuts_the_device_off
+host_job host_canary_row "block queue: a second bind replaces the disk canary" drivers-tests queue-bind-overwrite-canary \
+    second_bind_is_refused
 } # gate rows
 
 # gate-slot: noext_host_row 540
@@ -869,6 +898,7 @@ gate_rows_rangefinder_refusal_record_canary_host() {
 # kernel never refuses).
 host_job host_canary_row "rangefinder: refusal record canary (host)" drivers-tests rangefinder-record-canary \
     a_board_with_no_driver_records_the_refusal
+host_job mutant_row "block: request handle cut canary" block-request-handle-cut
 } # gate rows
 
 # gate-slot: azmod_tests 10
@@ -979,6 +1009,78 @@ gate_rows_pci_its_msix_row_aarch64() {
         fi
     }
     par "its: msix canary (no MAPTI)" pci_its_msix_canary_aarch64
+    pci_its_bus3_aarch64() {
+        local label="irq: ITS device on bus 3"
+        printf "  %-26s" "${label}..."
+        mkdir -p "$ROW_DIR"
+        a64_kbuild "qemu,pci" || { bad; return; }
+        a64_kernel_check || return
+        local its doorbell log="$ROW_DIR/pci-its-bus3.log" img_copy="$ROW_DIR/pci-its-bus3.img"
+        rm -f "$log"; cp "$A64_IMG" "$img_copy"
+        par_ready
+        "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic \
+            -kernel "$img_copy" \
+            -device pcie-root-port,id=p1,addr=1,chassis=1 \
+            -device pcie-root-port,id=p2,addr=2,chassis=2 \
+            -device pcie-root-port,id=p3,addr=3,chassis=3 \
+            -netdev user,id=net0 -device virtio-net-pci,bus=p3,addr=0,netdev=net0,disable-legacy=on \
+            >"$log" 2>&1 &
+        local qpid=$! i=0
+        while [ "$i" -lt 60 ]; do
+            grep -aqE 'PCI\] msix 03:00.0 vec0 event=0 lpis=[0-9]+ vec1 event=1 lpis=[1-9]' "$log" && break
+            grep -aq 'AARCH64-TRAP\] unhandled' "$log" && break
+            kill -0 "$qpid" 2>/dev/null || break
+            i=$((i + 1)); sleep 1
+        done
+        kill "$qpid" 2>/dev/null; wait "$qpid" 2>/dev/null
+        rm -f "$img_copy"
+        # The doorbell is GITS_TRANSLATER, 64 KiB + 0x40 above the ITS the device tree names.
+        its="$(sed -n 's/.*\[ITS\] enabled: base=\(0x[0-9a-fA-F]*\).*/\1/p' "$log" | sed -n 1p)"
+        doorbell="$(builtin printf '0x%x' $((${its:-0} + 0x10040)))"
+        if grep -aqE "PCI\] msix 03:00.0 enabled=y .* target=$doorbell tx used=1" "$log" \
+            && grep -aqE 'PCI\] msix 03:00.0 vec0 event=0 lpis=[0-9]+ vec1 event=1 lpis=[1-9]' "$log" \
+            && ! grep -aq 'AARCH64-TRAP\] unhandled' "$log"; then
+            ok; rm -f "$log"
+        else
+            bad; echo "      MSI-X on bus 3 did not deliver (log: $log)"
+        fi
+    }
+    par "irq: ITS device on bus 3" pci_its_bus3_aarch64
+    pci_its_six_aarch64() {
+        local label="irq: six MSI devices on aarch64"
+        printf "  %-26s" "${label}..."
+        mkdir -p "$ROW_DIR"
+        a64_kbuild "qemu,pci,its-six-device-probe" || { bad; return; }
+        a64_kernel_check || return
+        local log="$ROW_DIR/pci-its-six.log" img_copy="$ROW_DIR/pci-its-six.img"
+        local -a devices=()
+        local i
+        for i in 1 2 3 4 5 6; do
+            devices+=(-netdev "user,id=net$i" -device "virtio-net-pci,netdev=net$i,disable-legacy=on")
+        done
+        rm -f "$log"; cp "$A64_IMG" "$img_copy"
+        par_ready
+        "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic \
+            -kernel "$img_copy" "${devices[@]}" >"$log" 2>&1 &
+        local qpid=$! i=0
+        while [ "$i" -lt 60 ]; do
+            grep -aq 'ITS\] simultaneous PCI mappings=6 unmapped=6' "$log" && break
+            grep -aq 'AARCH64-TRAP\] unhandled' "$log" && break
+            kill -0 "$qpid" 2>/dev/null || break
+            i=$((i + 1)); sleep 1
+        done
+        kill "$qpid" 2>/dev/null; wait "$qpid" 2>/dev/null
+        rm -f "$img_copy"
+        if grep -aq 'ITS\] simultaneous PCI mappings=6 unmapped=6' "$log" \
+            && ! grep -aq 'AARCH64-TRAP\] unhandled' "$log"; then
+            ok; rm -f "$log"
+        else
+            bad; echo "      six simultaneous MSI-X mappings were not completed (log: $log)"
+        fi
+    }
+    par "irq: six MSI devices on aarch64" pci_its_six_aarch64
+
+
 } # gate rows
 
 # gate-slot: iommu_net_row_aarch64 20
@@ -1111,8 +1213,8 @@ gate_rows_x86_pcspk_row() {
         local log="$CI_LOG_DIR/x86-${tag}.log" kimg="$CI_LOG_DIR/kernel-x86-${tag}" dimg="$CI_LOG_DIR/disk-x86-${tag}.img"
         local def=config/defconfigs/robot-sbc-x86_64-dev+qemu+linux+pci.config
         rm -f "$kimg" "$kimg.features"
-        make x86_64 X86_64_DEFCONFIG="$def" X86_64_KCONFIG="$AZOS_OUT/build/x86_64-pcspk.config" \
-            X86_64_TARGET_DIR="$AZOS_OUT/target/x86_64-pcspk" X86_64_IMG="$kimg" >/dev/null 2>&1 \
+        logged make x86_64 X86_64_DEFCONFIG="$def" X86_64_KCONFIG="$AZOS_OUT/build/x86_64-pcspk.config" \
+            X86_64_TARGET_DIR="$AZOS_OUT/target/x86_64-pcspk" X86_64_IMG="$kimg" \
             && builtin printf '\n' >"$kimg.features" \
             || { bad; echo "      make x86_64 ($def) did not build"; return; }
         fresh_disk $AZOS_OUT/build/disk-x86_64.img && cp $AZOS_OUT/build/disk-x86_64.img "$dimg" \
@@ -1140,12 +1242,15 @@ gate_rows_x86_pcspk_row() {
         local log="$CI_LOG_DIR/x86-${tag}.log" log2="$CI_LOG_DIR/x86-${tag}-2.log" kimg="$CI_LOG_DIR/kernel-x86-${tag}" dimg="$CI_LOG_DIR/disk-x86-${tag}.img"
         local def="$CI_LOG_DIR/x86-${tag}.defconfig"
         local -a app=() dev=(-drive "file=$dimg,if=none,format=raw,id=sata0" -device ich9-ahci,id=ahci -device ide-hd,drive=sata0,bus=ahci.0)
-        [ "$canary" = yes ] && app=(-append "canary=hung-action-skip")
+        local secs="${HUNG_ROW_S:-240}"
+        local append="hung_setup_s=$((secs - 80))"
+        [ "$canary" = yes ] && append="$append canary=hung-action-skip"
+        app=(-append "$append")
         cp "${REPO_ROOT}/config/defconfigs/robot-sbc-x86_64-dev+qemu+linux+pci.config" "$def"
         printf 'CONFIG_HUNG_ACTION_%s=y\nCONFIG_HUNG_TASK_TIMEOUT_MS=1000\n' "$action" >>"$def"
         rm -f "$kimg" "$kimg.features"
-        make x86_64 X86_64_DEFCONFIG="$def" X86_64_SELECT=hung-smoke X86_64_KCONFIG="$AZOS_OUT/build/x86_64-${tag}.config" \
-            X86_64_TARGET_DIR="$AZOS_OUT/target/x86_64-${tag}" X86_64_IMG="$kimg" >/dev/null 2>&1 \
+        logged make x86_64 X86_64_DEFCONFIG="$def" X86_64_SELECT=hung-smoke X86_64_KCONFIG="$AZOS_OUT/build/x86_64-${tag}.config" \
+            X86_64_TARGET_DIR="$AZOS_OUT/target/x86_64-${tag}" X86_64_IMG="$kimg" \
             && builtin printf '\n' >"$kimg.features" \
             || { bad; echo "      make x86_64 (HUNG_ACTION_$action, hung-smoke) did not build"; return; }
         if ! grep -q "^CONFIG_HUNG_ACTION_${action}=y\$" "$AZOS_OUT/build/x86_64-${tag}.config" \
@@ -1155,22 +1260,22 @@ gate_rows_x86_pcspk_row() {
         fresh_disk $AZOS_OUT/build/disk-x86_64.img && cp $AZOS_OUT/build/disk-x86_64.img "$dimg" \
             || { bad; echo "      $AZOS_OUT/build/disk-x86_64.img did not build"; return; }
         par_ready
-        X86_MACHINE=q35 x86_qemu "$kimg" "$log" 240 '\[HUNGACT\] (PASS|FAIL)|KERNEL PANIC' -smp 2 ${app[@]+"${app[@]}"} "${dev[@]}" \
+        X86_MACHINE=q35 x86_qemu "$kimg" "$log" "$secs" '\[HUNGACT\] (PASS|FAIL)|KERNEL PANIC' -smp 2 ${app[@]+"${app[@]}"} "${dev[@]}" \
             || { rm -f "$kimg" "$kimg.features" "$dimg"; return; }
         local verdict
         verdict="$(grep -a "\[HUNGACT\] \(PASS\|FAIL\)" "$log" | sed -n '1p')"
         grep -aq 'KERNEL PANIC' "$log" && why="$(grep -a 'KERNEL PANIC' "$log" | sed -n 1p)"
         [ -z "$why" ] && ! grep -aq "\[HUNG\] task blocked on an owner" "$log" && why="the pass never reported the waiting task ([HUNG] line missing)"
         if [ -z "$why" ] && [ "$canary" = yes ]; then
-            case "$verdict" in "[HUNGACT] FAIL"*) ;; *) why="the canary did not fail the row: '${verdict:-no verdict}'" ;; esac
+            case "$verdict" in "[HUNGACT] FAIL: action "*) ;; *) why="the canary did not fail the row: '${verdict:-no verdict}'" ;; esac
         elif [ -z "$why" ]; then
-            case "$verdict" in "[HUNGACT] PASS"*) ;; *) why="${verdict:-no [HUNGACT] verdict within 240 s}" ;; esac
+            case "$verdict" in "[HUNGACT] PASS"*) ;; *) why="${verdict:-no [HUNGACT] verdict within $secs s}" ;; esac
         fi
         if [ -z "$why" ] && [ "$canary" = no ] && [ "$action" = SAFE_STOP ]; then
             if ! grep -aq "SAFETY\] ESTOP record durable (action 15)" "$log"; then
                 why="the latching record (action 15) was never acknowledged durable"
             else
-                X86_MACHINE=q35 x86_qemu "$kimg" "$log2" 120 'SAFETY\] ESTOP restored|booting released|KERNEL PANIC' -smp 2 "${dev[@]}" || true
+                X86_MACHINE=q35 x86_qemu "$kimg" "$log2" $((secs / 2)) 'SAFETY\] ESTOP restored|booting released|KERNEL PANIC' -smp 2 "${dev[@]}" || true
                 grep -aq "SAFETY\] ESTOP restored: the last session ended latched (action 15)" "$log2" \
                     || why="boot 2 did not restore the latch from the action-15 record: $(grep -a -m2 'SAFETY\] ESTOP' "$log2")"
             fi
@@ -1499,7 +1604,7 @@ gate_rows_pci_enum_row_riscv64() {
         local log="$CI_LOG_DIR/pci-enum-riscv64.log"
         rm -f "$log"
         par_ready
-        "$QEMU" -machine virt -nographic -bios default -kernel "$KERNEL" \
+        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$KERNEL" \
             -drive file="$CI_LOG_DIR/pci-blk.img",if=none,format=raw,id=hd0 \
             -device virtio-blk-pci,drive=hd0,disable-legacy=on \
             -drive file="$CI_LOG_DIR/pci-nvme.img",if=none,format=raw,id=hd1 \
@@ -1642,7 +1747,7 @@ gate_rows_masked_window_row() {
             [ -f $AZOS_OUT/build/disk-ipctest.img.pristine ] || make_disk $AZOS_OUT/build/disk-ipctest.img
             cp $AZOS_OUT/build/disk-ipctest.img.pristine "$disk"
             kimg="$CI_LOG_DIR/${slug}-kernel.elf"; cp "$KERNEL" "$kimg"
-            "$QEMU" -machine virt -nographic -bios default -smp 1 -icount shift=0,sleep=off \
+            "$QEMU_RV" -machine virt -nographic -bios default -smp 1 -icount shift=0,sleep=off \
                 -kernel "$kimg" -global virtio-mmio.force-legacy=false \
                 -drive file="$disk",if=none,format=raw,id=hd0 \
                 -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
@@ -1650,7 +1755,7 @@ gate_rows_masked_window_row() {
             if ! a64_kbuild "$feats"; then
                 bad; echo "      the aarch64 kernel (--features $feats) did not build"; return
             fi
-            if ! make $AZOS_OUT/build/disk-aarch64-ipctest.img >/dev/null 2>&1; then
+            if ! logged make $AZOS_OUT/build/disk-aarch64-ipctest.img; then
                 bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-ipctest.img"; return
             fi
             cp $AZOS_OUT/build/disk-aarch64-ipctest.img "$disk"
@@ -1812,7 +1917,7 @@ lx_module_row() { # <label> <isa: rv|arm> <features> <mode: load|tamper|reloc-ta
     local log="$CI_LOG_DIR/$tag.log" disk="$CI_LOG_DIR/$tag.img" kimg="$CI_LOG_DIR/$tag.kernel" diskname
     local tko=LXTEST.KO; [ "$mode" = linux-tamper ] && tko=XZ_DEC.KO
     rm -f "$log" "$disk" "$kimg"
-    if ! make lx-modules >/dev/null 2>&1; then bad; echo "      make lx-modules failed"; return; fi
+    if ! logged make lx-modules; then bad; echo "      make lx-modules failed"; return; fi
     if [ "$isa" = rv ]; then
         if ! kbuild "$feats"; then bad; echo "      riscv64 kernel (--features $feats) did not build"; return; fi
         cp "$KERNEL" "$kimg"; diskname=$AZOS_OUT/build/disk-lx.img
@@ -1822,7 +1927,7 @@ lx_module_row() { # <label> <isa: rv|arm> <features> <mode: load|tamper|reloc-ta
     fi
     rm -f "$diskname"
     local lxf=""; [ "$mode" = tasks-canary ] && lxf=tasks-clock-canary
-    if ! make LXSRV_FEATURES="$lxf" "$diskname" >/dev/null 2>&1; then bad; echo "      make $diskname failed"; return; fi
+    if ! logged make LXSRV_FEATURES="$lxf" "$diskname"; then bad; echo "      make $diskname failed"; return; fi
     cp "$diskname" "$disk"
     if [ "$mode" = linux-other ]; then
         if ! mcopy -o -i "$disk" "$AZOS_OUT/build/lx/kbuild/XZOTHER.XZ" ::XZTEST.XZ 2>/dev/null; then
@@ -1859,7 +1964,7 @@ PY
         par_ready
         # `zknh`: the same board with the SHA-2 scalar extension declared.
         local rvcpu=""; [ "$mode" = zknh ] && rvcpu="-cpu rv64,zknh=true"
-        "$QEMU" -machine virt $rvcpu -nographic -bios default -kernel "$kimg" -smp 4 \
+        "$QEMU_RV" -machine virt $rvcpu -nographic -bios default -kernel "$kimg" -smp 4 \
             -global virtio-mmio.force-legacy=false ${append:+-append "$append"} \
             -drive file="$disk",if=none,format=raw,id=hd0 \
             -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
@@ -2107,6 +2212,7 @@ gate_rows_x86_master_row() {
     # stays and judges as with no unit.
     x86_master_row() { # x86_master_row <label> <qemu IOMMU device or ""> <PASS|CANARY> [CONFIG_ line]
         local label="$1" unit="$2" expect="$3" extra="$4" armed="" reason="no driver enabled it" bdf
+        amd_vi_missing "$label" "$unit" && return
         [ "$expect" = CANARY ] && armed=iommu-fail-open
         [ -n "$unit" ] && [ -z "$extra" ] && reason="held by the IOMMU"
         printf "  %-26s" "${label}..."
@@ -2115,8 +2221,8 @@ gate_rows_x86_master_row() {
         local log="$CI_LOG_DIR/x86-${tag}.log" kimg="$CI_LOG_DIR/kernel-x86-${tag}" kcfg="$AZOS_OUT/build/x86_64-${tag}.config" def
         def="$(x86_fc_defconfig "$extra")"
         rm -f "$kimg" "$kimg.features"
-        make x86_64 X86_64_DEFCONFIG="$def" X86_64_KCONFIG="$kcfg" \
-            X86_64_TARGET_DIR="$AZOS_OUT/target/x86_64-iommu-fc${extra:+-extra}" X86_64_IMG="$kimg" X86_64_SELECT=dhcp-smoke >/dev/null 2>&1 \
+        logged make x86_64 X86_64_DEFCONFIG="$def" X86_64_KCONFIG="$kcfg" \
+            X86_64_TARGET_DIR="$AZOS_OUT/target/x86_64-iommu-fc${extra:+-extra}" X86_64_IMG="$kimg" X86_64_SELECT=dhcp-smoke \
             && builtin printf '%s\n' dhcp-smoke >"$kimg.features" \
             || { bad; echo "      make x86_64 ($def, dhcp-smoke) did not build"; return; }
         for l in CONFIG_DEVICE_FAIL_CLOSED=y $extra; do
@@ -2142,4 +2248,15 @@ gate_rows_x86_master_row() {
         amd-iommu,dma-remap=on PASS CONFIG_IOMMU_BYPASS=y
     par "x86_64 pci: bus master fail open canary (no IOMMU)" x86_master_row "x86_64 pci: bus master fail open canary (no IOMMU)" \
         "" CANARY
+} # gate rows
+
+# gate-slot: pid_max_dt_row 120
+gate_rows_inadrv_interface_by_any_endpoint_canary() {
+host_job mutant_row "inadrv: interface by any endpoint canary" ina-iface-by-any-endpoint
+} # gate rows
+
+# gate-slot: host_cfg_row 950
+gate_rows_console_unreadable_shell_canary() {
+# Who gets the console when the console program cannot be read (tests/host/drivers-tests).
+host_job host_canary_row "console: unreadable shell canary" drivers-tests console-unread-image-canary unread_shell_opens_no_recovery
 } # gate rows

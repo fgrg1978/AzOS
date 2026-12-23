@@ -19,11 +19,28 @@ version = "0.1.0"
 dependencies = [
  "azos_abi",
  "azos_bytepipe",
+ "azos_lx_sys",
  "azos_rings",
+ "azos_rt_core",
+]
+
+[[package]]
+name = "azos_lx_sys"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+ "azos_rt_core",
 ]
 
 [[package]]
 name = "azos_rings"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+]
+
+[[package]]
+name = "azos_rt_core"
 version = "0.1.0"
 dependencies = [
  "azos_abi",

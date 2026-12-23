@@ -5,6 +5,7 @@
 
 #![cfg(test)]
 
+mod floor;
 mod kconfig;
 mod placed;
 mod ring0;
@@ -104,9 +105,21 @@ struct Fake {
     bound: u32,
     entered: Vec<(u64, Vec<Grant>)>,
     tokens: u64,
-    /// Rollback floors by module name. The epoch just verified is raised into them when its text is made executable.
+    /// Rollback floors by module name. The epoch just verified is raised into them when its entry has returned success.
     floors: std::collections::HashMap<Vec<u8>, u32>,
     verified: Option<(Vec<u8>, u32)>,
+    /// The text made executable and the name and epoch whose floor waits for it.
+    waiting: Option<(u64, Vec<u8>, u32)>,
+    /// The entry returns this.
+    entry_returns: i32,
+    /// The floor store cannot keep a new epoch.
+    store_fails: bool,
+    /// The posture stops a module whose floor was not kept.
+    strict: bool,
+    /// The defences this host's own build has.
+    hardening: u8,
+    /// The highest floor held when the entry ran.
+    floor_at_entry: Option<u32>,
 }
 
 impl Fake {
@@ -142,11 +155,23 @@ impl Platform for Fake {
     fn map_x(&mut self, token: u64, at: u64, len: u64) -> bool {
         assert_eq!(token, self.tokens, "the token of the last verify");
         self.exec.push((at, len));
-        if let Some((name, epoch)) = self.verified.take() {
-            let f = self.floors.entry(name).or_insert(0);
-            *f = (*f).max(epoch);
-        }
+        self.waiting = self.verified.take().map(|(name, epoch)| (at, name, epoch));
         true
+    }
+    fn started(&mut self, text: u64) -> bool {
+        let Some((at, name, epoch)) = self.waiting.take() else { return false };
+        if at != text || self.store_fails {
+            return false;
+        }
+        let f = self.floors.entry(name).or_insert(0);
+        *f = (*f).max(epoch);
+        true
+    }
+    fn strict_floor(&self) -> bool {
+        self.strict
+    }
+    fn hardening(&self) -> u8 {
+        self.hardening
     }
     fn unmap(&mut self, at: u64, len: u64) {
         let i = self.maps.iter().position(|m| m.0 == at).expect("unmap of a mapped region");
@@ -167,7 +192,8 @@ impl Platform for Fake {
     }
     fn enter(&mut self, addr: u64, grants: &[Grant]) -> i32 {
         self.entered.push((addr, grants.to_vec()));
-        0
+        self.floor_at_entry = self.floors.values().copied().max();
+        self.entry_returns
     }
 }
 
@@ -574,4 +600,15 @@ fn rolled_back_module_is_refused() {
         assert_eq!(h.platform.floors.get(&b"INA219".to_vec()), Some(&5), "{name}: raised by the newer one");
         assert!(!azos_azmod::floor_admits(5, 4) && azos_azmod::floor_admits(0, 0));
     }
+}
+
+/// With no boot record no module is judged fit, whatever its epoch, and the refusal says why.
+#[test]
+fn no_boot_record_refuses_modules() {
+    use azos_azmod::{judge_floor, FLOOR_UNKNOWN};
+    for epoch in [0, 1, u32::MAX] {
+        assert_eq!(judge_floor(Some(FLOOR_UNKNOWN), epoch), Err(Refusal::FloorUnknown));
+    }
+    assert_eq!((judge_floor(Some(0), 0), judge_floor(None, 0), judge_floor(Some(3), 3)), (Ok(()), Ok(()), Ok(())));
+    assert_eq!((judge_floor(Some(3), 2), judge_floor(None, 1)), (Err(Refusal::Rollback(2, 3)), Err(Refusal::FloorsFull)));
 }

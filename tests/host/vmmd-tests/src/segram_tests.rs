@@ -107,3 +107,13 @@ fn a_task_holds_a_bounded_number_of_objects() {
     assert_eq!(last, Err(SegError::Full));
     assert!(!r.complete());
 }
+
+#[test]
+fn new_window_forgets_old_ranges() {
+    let (mut ram, chunks) = ram_of(1, CHUNK as u64);
+    let next = BASE + CHUNK as u64;
+    ram.set_window(next, CHUNK as u64);
+    assert_eq!((ram.attached(), ram.complete()), (0, false));
+    assert_eq!(ram.write(next, &[9]), Err(OutOfRam));
+    assert_eq!(chunks[0][0], 1, "the old range is not written through the new window");
+}

@@ -12,6 +12,7 @@ description = "The native basic utilities (cp mv rm mkdir rmdir touch head tail 
 cp-no-truncate-canary = []
 rm-dir-without-r-canary = []
 mkdir-p-parent-canary = []
+mkdir-p-existing-canary = []
 grep-invert-canary = []
 sort-numeric-canary = []
 head-count-canary = []

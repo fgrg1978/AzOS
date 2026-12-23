@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Two RPC engines on QUIC. Static Noise keys are the ones a topology would pin, so the handshake inside the connection is real and every frame is sealed twice.
 
+use azos_abi::cap::HandleWord;
 use std::cell::RefCell;
 use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
@@ -99,13 +100,13 @@ struct Kern {
     t0: Instant,
     key: [u8; 32],
     serves: bool,
-    next: u32,
+    next: HandleWord,
     /// Warrants: handle -> badge.
-    warrants: HashMap<u32, u32>,
+    warrants: HashMap<HandleWord, u32>,
     svc: Counter,
 }
 
-const ROOT: u32 = 900;
+const ROOT: HandleWord = 900;
 
 impl Host for Kern {
     type Dh = StaticSecret;
@@ -116,11 +117,11 @@ impl Host for Kern {
 
     fn log(&mut self, _line: &[u8]) {}
 
-    fn endpoint(&mut self, index: u32) -> Option<u32> {
+    fn endpoint(&mut self, index: u32) -> Option<HandleWord> {
         (self.serves && index == ECHO_INDEX).then_some(ROOT)
     }
 
-    fn derive(&mut self, ep: u32, _rights: u16, badge: u32, _expiry_ns: u64, _caveats: &[azos_rpc::wire::Caveat]) -> Result<u32, i64> {
+    fn derive(&mut self, ep: HandleWord, _rights: u16, badge: u32, _expiry_ns: u64, _caveats: &[azos_rpc::wire::Caveat]) -> Result<HandleWord, i64> {
         if ep != ROOT || badge == 0 {
             return Err(Status::Refused.to_syscall_ret());
         }
@@ -129,11 +130,11 @@ impl Host for Kern {
         Ok(self.next)
     }
 
-    fn close(&mut self, h: u32) {
+    fn close(&mut self, h: HandleWord) {
         self.warrants.remove(&h);
     }
 
-    fn call(&mut self, ep: u32, msg: &mut MsgDesc) -> i64 {
+    fn call(&mut self, ep: HandleWord, msg: &mut MsgDesc) -> i64 {
         if !self.warrants.contains_key(&ep) {
             return Status::Refused.to_syscall_ret();
         }
@@ -143,15 +144,15 @@ impl Host for Kern {
         0
     }
 
-    fn mo_size(&mut self, _h: u32) -> Option<usize> {
+    fn mo_size(&mut self, _h: HandleWord) -> Option<usize> {
         None
     }
 
-    fn mo_read(&mut self, _h: u32, _out: &mut [u8]) -> Option<usize> {
+    fn mo_read(&mut self, _h: HandleWord, _out: &mut [u8]) -> Option<usize> {
         None
     }
 
-    fn mo_create(&mut self, _data: &[u8]) -> Result<u32, i64> {
+    fn mo_create(&mut self, _data: &[u8]) -> Result<HandleWord, i64> {
         Err(Status::NoMemory.to_syscall_ret())
     }
 
@@ -225,7 +226,7 @@ struct Spec {
 
 impl Node {
     fn new(s: Spec, pump: Pump, sender: Sender, peer: NodeId) -> Node {
-        let kern = Kern { node: s.node, t0: Instant::now(), key: sk(s.key), serves: s.node == B, next: 100 * s.node, warrants: HashMap::new(), svc: Counter { n: 0, ran: 0 } };
+        let kern = Kern { node: s.node, t0: Instant::now(), key: sk(s.key), serves: s.node == B, next: 100 * s.node as HandleWord, warrants: HashMap::new(), svc: Counter { n: 0, ran: 0 } };
         let mut rpc = Box::new(Rpc::new(kern, PumpLink { sender, peer }, &CATALOG));
         rpc.configure(config(s.node, s.epoch, s.timing));
         rpc.set_policy(policy_of(&s.policy));

@@ -9,5 +9,5 @@ userspace/lib/relibc-azos/overlay/src/platform/azos/fs.rs	7
 userspace/lib/relibc-azos/overlay/src/platform/azos/mem.rs	3
 userspace/lib/relibc-azos/overlay/src/platform/azos/mod.rs	41
 userspace/lib/relibc-azos/overlay/src/platform/azos/proc.rs	14
-userspace/lib/relibc-azos/overlay/src/platform/azos/start.rs	24
+userspace/lib/relibc-azos/overlay/src/platform/azos/start.rs	20
 userspace/lib/relibc-azos/overlay/src/platform/azos/time.rs	3

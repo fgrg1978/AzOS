@@ -20,6 +20,12 @@ azos_common::ro_hook! {
 }
 static KEYS_KNOWN: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 
+/// A hardware backend holds the key set's floors; otherwise BOOTMETA alone does.
+#[must_use]
+pub fn keys_active() -> bool {
+    KEY_BACKEND.is_set()
+}
+
 /// Install the key floors' backend; `current` is what the caller just read from it. Once, at boot.
 pub fn install_keys(backend: &'static KeyBackend, current: KeyFloors) {
     for (k, v) in KEYS_KNOWN.iter().zip(current) {

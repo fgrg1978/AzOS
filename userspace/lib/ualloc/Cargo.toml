@@ -13,6 +13,12 @@ core = { version = "1.0.0", optional = true, package = "rustc-std-workspace-core
 
 [features]
 rustc-dep-of-std = ["core"]
+# Canaries only (host rows in tests/host/ualloc-tests): a waiter spins instead of sleeping; the mapping table never grows.
+lock-spin-only-canary = []
+table-fixed-canary = []
+# A thread cache that skips the state check of a free, and one that skips the header and poison check of an allocation.
+tcache-no-check-canary = []
+tcache-exit-canary = []
 
 # Not inside a `std` build (`--cfg azos_std`, tools/build/sdk_cargo.py): there
 # `azos_stdrt` drives the engine itself.

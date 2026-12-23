@@ -10,6 +10,7 @@
 #[cfg(target_os = "azos")]
 const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
+mod lane;
 mod service;
 
 use azos_abi::cap::{CapPerms, SHM_FS_SHARE};
@@ -20,6 +21,7 @@ use azos_libsys as sys;
 use azos_srv::sys::Calls;
 use azos_srv::{Handler, Server};
 use azos_abi::ipc_msg::{MsgDesc, MSG_BADGED};
+use lane::{Lane, Port};
 use service::{Host, Service};
 
 fn log(line: &[u8]) {
@@ -34,10 +36,17 @@ const SECTOR: u64 = 512;
 const BLOCK_WAIT_MS: u64 = azos_limits::FS_EXT4_RING3_REPLY_MS as u64;
 
 struct Dev {
-    ring: sys::ring::Ring,
-    badge: u32,
+    lane: Lane<RingPort>,
+    /// The most bytes one entry reads: the ring's window.
+    window: usize,
     bytes: u64,
-    tag: u64,
+}
+
+struct RingPort {
+    ring: sys::ring::Ring<'static>,
+    /// The submission queue's entries: its room when the kernel has taken them all.
+    entries: u32,
+    badge: u32,
 }
 
 /// File data is not kept. The kernel's page cache holds what a client read.
@@ -48,51 +57,41 @@ struct Disk {
     clock: u64,
 }
 
-impl Dev {
-    fn sectors(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), IoError> {
-        let sector = u32::try_from(sector).map_err(|_| IoError)?;
-        if buf.len() > self.ring.data_len() {
-            return Err(IoError);
-        }
-        self.tag += 1;
-        if !self.ring.block(false, self.badge, 0, buf.len() as u32, sector, self.tag) {
-            return Err(IoError);
-        }
-        if sys::ring::enter(&self.ring).is_err() {
-            return Err(IoError);
-        }
-        let mut waited = 0;
-        loop {
-            let word = |c: &sys::ring::Cqe| c.result().map_or_else(|e| -(e.code() as i32), |v| v as i32);
-            match self.ring.pop().map(|c| service::completion(self.tag, c.tag(), word(&c))) {
-                Some(service::Completion::Mine(r)) => {
-                    if r as isize != buf.len() as isize {
-                        return Err(IoError);
-                    }
-                    break;
-                }
-                Some(service::Completion::Stale) => continue,
-                Some(service::Completion::Stray) => return Err(IoError),
-                None if waited >= BLOCK_WAIT_MS => return Err(IoError),
-                None => {
-                    sys::sleep(1);
-                    waited += 1;
-                }
-            }
-        }
-        // SAFETY: the ring's data buffer is `data_len` bytes and `buf` is at
-        // most that (checked above); the kernel finished writing it.
-        unsafe { core::ptr::copy_nonoverlapping(self.ring.data(), buf.as_mut_ptr(), buf.len()) };
-        Ok(())
-    }
+fn word(c: &sys::ring::Cqe) -> i32 {
+    c.result().map_or_else(|e| -(e.code() as i32), |v| v as i32)
+}
 
+impl Port for RingPort {
+    fn queue(&mut self, sector: u64, len: usize, tag: u64) -> bool {
+        len <= self.ring.data_len() && self.ring.block(false, self.badge, 0, len as u32, sector, tag)
+    }
+    fn untaken(&self) -> bool {
+        self.ring.room() < self.entries
+    }
+    fn enter(&mut self, each: &mut dyn FnMut(u64, i32)) -> bool {
+        sys::ring::enter_and_drain(&self.ring, |c| each(c.tag(), word(&c))).is_ok()
+    }
+    fn pop(&mut self) -> Option<(u64, i32)> {
+        self.ring.pop().map(|c| (c.tag(), word(&c)))
+    }
+    fn copy(&mut self, out: &mut [u8]) {
+        let n = out.len().min(self.ring.data_len());
+        // SAFETY: `n` is within the ring's data buffer and `out`; no entry that names the buffer is in flight ([`Lane`]).
+        unsafe { core::ptr::copy_nonoverlapping(self.ring.data(), out.as_mut_ptr(), n) };
+    }
+    fn nap(&mut self) {
+        sys::sleep(1);
+    }
+}
+
+impl Dev {
     fn raw(&mut self, off: u64, buf: &mut [u8]) -> Result<(), IoError> {
         let end = off.checked_add(buf.len() as u64).ok_or(IoError)?;
         if end > self.bytes {
             return Err(IoError);
         }
         let mut bounce = [0u8; azos_abi::io_ring::DATA_SIZE];
-        let room = bounce.len().min(self.ring.data_len()) / SECTOR as usize * SECTOR as usize;
+        let room = bounce.len().min(self.window) / SECTOR as usize * SECTOR as usize;
         if room == 0 {
             return Err(IoError);
         }
@@ -102,7 +101,7 @@ impl Dev {
             let skip = (at % SECTOR) as usize;
             let want = ((end - at) as usize + skip).div_ceil(SECTOR as usize) * SECTOR as usize;
             let chunk = want.min(room);
-            self.sectors(first, &mut bounce[..chunk])?;
+            self.lane.read(first, &mut bounce[..chunk], BLOCK_WAIT_MS)?;
             let n = (chunk - skip).min((end - at) as usize);
             let o = (at - off) as usize;
             buf[o..o + n].copy_from_slice(&bounce[skip..skip + n]);
@@ -155,12 +154,12 @@ impl Host for Kernel {
     fn region(&mut self) -> &mut [u8] {
         self.region
     }
-    fn derive(&mut self, badge: u32) -> Option<u32> {
+    fn derive(&mut self, badge: u32) -> Option<azos_abi::cap::HandleWord> {
         // The server's copy keeps `DELEGATE`, which lending needs. The opener gets the call right alone (`NODE_RIGHTS`).
         let rights = CapPerms::WRITE.union(CapPerms::DELEGATE);
         sys::caps::derive_with(&self.source, rights, badge, 0, &[]).ok().map(sys::Cap::into_raw)
     }
-    fn revoke(&mut self, handle: u32) -> bool {
+    fn revoke(&mut self, handle: azos_abi::cap::HandleWord) -> bool {
         // The replacement (also when the answer is `Pending`: the copies are gone either way) is not wanted. Drop closes it, or the old handle when the call failed.
         let Some(mut h) = sys::Cap::<sys::targets::Endpoint>::from_raw(handle) else { return false };
         sys::caps::revoke(&mut h).is_ok()
@@ -175,28 +174,16 @@ impl Host for Kernel {
 }
 
 /// The partition this row was granted: the first `block.part.<n>` it holds.
-fn partition() -> Option<(u32, u32)> {
+fn partition() -> Option<(azos_abi::cap::HandleWord, u32)> {
     (1..=azos_devif::block::PARTS).find_map(|b| sys::dev::lookup(sys::dev::key::BLOCK, b).map(|h| (h, b)))
 }
 
 fn map_share() -> Option<&'static mut [u8]> {
-    let cap = sys::cap_lookup(sys::ty::SHM.raw(), SHM_FS_SHARE);
-    if cap < 0 {
-        return None;
-    }
-    let mut info = [0u8; sys::SHM_INFO_BYTES];
-    if sys::shm_acquire_typed(cap as u32, &mut info) < 0 {
-        return None;
-    }
-    let pages = u32::from_le_bytes([info[0], info[1], info[2], info[3]]) as usize;
-    let va = sys::shm_map_typed(cap as u32);
-    if va <= 0 {
-        return None;
-    }
-    // SAFETY: the kernel mapped `pages` pages read-write at `va` for the life
+    let (va, bytes) = sys::map_region(SHM_FS_SHARE).ok()?;
+    // SAFETY: the kernel mapped `bytes` bytes read-write at `va` for the life
     // of the task; the kernel reads what this task writes there only between
     // a call and its reply, and copies it before it checks it.
-    Some(unsafe { core::slice::from_raw_parts_mut(va as *mut u8, pages * sys::PAGE_SIZE) })
+    Some(unsafe { core::slice::from_raw_parts_mut(va.cast_mut(), bytes) })
 }
 
 /// Statics, past the stack.
@@ -221,7 +208,7 @@ fn main() -> ! {
         sys::exit(0);
     };
     let disk = Disk {
-        dev: Dev { ring, badge, bytes: sectors * SECTOR, tag: 0 },
+        dev: Dev { window: ring.data_len(), lane: Lane::new(RingPort { entries: ring.room(), ring, badge }), bytes: sectors * SECTOR },
         cache: [(0, 0); WINDOWS],
         data: WINDOWS_MEM.lock().leak(),
         clock: 0,

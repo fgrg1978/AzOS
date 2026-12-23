@@ -16,6 +16,14 @@ mod tests {
     const ROOT: usize = 0x1234_5000;
     const VA: usize = 0x7f00_0000_3000;
 
+    fn cpus(ids: &[usize]) -> azos_percpu::CpuMask {
+        let mut m = azos_percpu::CpuMask::EMPTY;
+        for &c in ids {
+            assert!(m.set(c), "CPU {c} is past NR_CPUS");
+        }
+        m
+    }
+
     struct MaskedCpu {
         cpu: usize,
         flushes: Arc<Mutex<Vec<LocalFlush>>>,
@@ -30,7 +38,7 @@ mod tests {
 
     fn acked_within(d: Duration) -> bool {
         let t = Instant::now();
-        while tlb::pending() != 0 {
+        while !tlb::pending().is_empty() {
             if t.elapsed() > d {
                 return false;
             }
@@ -58,7 +66,7 @@ mod tests {
         }
         // Past the relaxed polls, into the waits that serve.
         std::thread::sleep(Duration::from_millis(20));
-        tlb::post(1 << 1, ROOT, VA, 4096);
+        tlb::post(&cpus(&[1]), ROOT, VA, 4096);
         let acked = acked_within(Duration::from_secs(5));
         // The lock goes back either way, so a red run does not leave a
         // spinning thread behind; the verdict is taken after.
@@ -79,13 +87,13 @@ mod tests {
     fn a_waiter_acks_only_its_own_bit_once() {
         let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let mut seen = Vec::new();
-        tlb::post(1 << 1 | 1 << 2, ROOT, VA, 2 * 4096);
+        tlb::post(&cpus(&[1, 2]), ROOT, VA, 2 * 4096);
         assert_eq!(tlb::serve_with(3, |f| seen.push(f)), None, "CPU 3 was not asked");
         assert_eq!(tlb::serve_with(1, |f| seen.push(f)), Some(LocalFlush::Pages { start: VA, pages: 2 }));
-        assert_eq!(tlb::pending(), 1 << 2, "CPU 2 has not flushed yet");
+        assert_eq!(tlb::pending(), cpus(&[2]), "CPU 2 has not flushed yet");
         assert_eq!(tlb::serve_with(1, |f| seen.push(f)), None, "served once");
         assert_eq!(tlb::serve_with(2, |f| seen.push(f)), Some(LocalFlush::Pages { start: VA, pages: 2 }));
-        assert_eq!(tlb::pending(), 0);
+        assert!(tlb::pending().is_empty());
         assert_eq!(seen.len(), 2);
     }
 
@@ -93,8 +101,28 @@ mod tests {
     #[test]
     fn the_empty_request_is_an_empty_page_run() {
         let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        tlb::post(1 << 1, usize::MAX, 0, 0);
+        tlb::post(&cpus(&[1]), usize::MAX, 0, 0);
         assert_eq!(tlb::serve_with(1, |_| ()), Some(LocalFlush::Pages { start: 0, pages: 0 }));
-        assert_eq!(tlb::pending(), 0);
+        assert!(tlb::pending().is_empty());
+    }
+
+    /// CPUs past the first word of the request find and clear their own bit only.
+    #[test]
+    fn wide_cpus_ack_own_bit() {
+        type Wide = azos_percpu::CpuSet<3, 192>;
+        let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = azos_percpu::AtomicCpuSet::<3, 192>::new();
+        let mut asked = Wide::EMPTY;
+        for c in [64, 130] {
+            asked.set(c);
+        }
+        tlb::post_in(&pending, &asked, ROOT, VA, 4096);
+        for idle in [0, 2, 63, 66, 191] {
+            assert_eq!(tlb::serve_in(&pending, idle, |_| ()), None, "CPU {idle} was not asked");
+        }
+        assert_eq!(tlb::serve_in(&pending, 64, |_| ()), Some(LocalFlush::Pages { start: VA, pages: 1 }));
+        assert_eq!(pending.load().iter().collect::<Vec<_>>(), [130], "CPU 130 has not flushed yet");
+        assert!(tlb::serve_in(&pending, 130, |_| ()).is_some());
+        assert!(pending.load().is_empty());
     }
 }

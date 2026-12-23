@@ -9,12 +9,15 @@ extern crate beh_test_drivers as azos_records;
 #[path = "../../../../../../crates/domains/robot/robot/src/pid.rs"]
 pub mod pid;
 
+#[path = "../../../../../../crates/domains/robot/robot/src/encoder.rs"]
+pub mod encoder;
+
 #[path = "../../../../../../crates/domains/robot/robot/src/motor.rs"]
 pub mod motor_real;
 
 pub use motor_real::{
-    motor_init, motor_set, motor_set_reporting, motor_state, motor_stop, motor_stop_reporting,
-    motor_gate_installed, set_motor_gate, set_motor_halt, set_motor_recorder,
+    motor_init, motor_set, motor_set_reporting, motor_set_reporting_at, motor_state, motor_stop, motor_stop_reporting,
+    motor_arming, motor_gate_installed, motor_halted, set_motor_arming, set_motor_gate, set_motor_halt, set_motor_recorder,
     MotorDir, MAX_MOTORS, MOTOR_REFUSED_HALTED,
 };
 

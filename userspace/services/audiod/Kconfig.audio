@@ -14,7 +14,7 @@
 config AUDIOD
     bool "Audio server (AUDIOD.ELF): mixes the clients' streams into the one device stream"
     depends on DRV_VIRTIO_SND
-    default y if !HWCLASS_EMBEDDED && !USE_ROBOT && !USE_INDUSTRIAL
+    default y if USE_GENERIC || USE_IOT_HMI || USE_DESKTOP
     default n
     help
       The built-in topology carries a row for AUDIOD.ELF and the kernel starts
@@ -38,9 +38,10 @@ config AUDIOD
       AUDIOD_PUMP_LEVEL), so the mixing that keeps the device fed is the
       only real-time work, and it is budgeted. When admission refuses it the
       server says so on the console and refuses every playback stream
-      (UNSUPPORTED) rather than mix without a budget. A robot or industrial
-      image has no speaker to share and is n; a small board is n (native
-      drivers only: it has no virtio-sound).
+      (UNSUPPORTED) rather than mix without a budget. On by default in the
+      generic, iot-hmi and desktop presets; a machine with no speaker to share
+      (robot, industrial, automotive, gateway, server) is n, and so is a
+      small board (native drivers only: it has no virtio-sound).
 
       Cost when set: one task of AUDIOD_MEM_PAGES pages (the topology
       builder), two threads (the pump with its own stack), static state, and 3

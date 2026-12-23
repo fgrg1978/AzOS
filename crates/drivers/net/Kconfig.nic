@@ -26,7 +26,8 @@ config E1000E_LINK_WAIT_MS
       the link is set up, bring-up waits this long for STATUS.LU. A cable
       that is not plugged in costs the whole wait once at boot; the NIC is
       then up with its link down and frames are refused until the link
-      comes (a link-status interrupt, or the next poll).
+      comes (a link-status interrupt, or the next poll). The reset after a
+      wedged transmit ring does not wait.
 
 config IGC_LINK_WAIT_MS
     int "igc: milliseconds to wait for link at bring-up (0 = do not wait)"
@@ -38,4 +39,5 @@ config IGC_LINK_WAIT_MS
       negotiates 2.5 Gb/s in two to four seconds; a cable that is not
       plugged in costs the whole wait once at boot, and the NIC is then up
       with its link down: frames are refused until the link comes (a
-      link-status interrupt, or the next poll).
+      link-status interrupt, or the next poll). The reset after a wedged
+      transmit ring does not wait.

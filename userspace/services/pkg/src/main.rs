@@ -11,6 +11,7 @@
 //! pkg fetch-update   the same for a bundle the installer gets from SOURCE.CFG's source
 //! pkg list           the staged packages, by id
 //! pkg remove ID      unstage the package whose id is ID (64 hex digits)
+//! pkg remove F.PKG   delete the staged file F.PKG, which cannot be read
 //! ```
 //! Exit 0. 1 when the installer refused. 2 on a usage error, no endpoint, or no such file. 3 when the installer failed.
 
@@ -25,12 +26,22 @@ use azos_libsys as sys;
 use azos_packages::cli::{self, Fail, Opener};
 use azos_packages::{Cap, MsgDesc, PackagesClient, PkgMem, Transport};
 
-/// The transport: the v2 call on the endpoint capability.
-struct Ep(u32);
+/// The transport: the v2 call on the endpoint capability. The package object is this call's alone, so a call that fails
+/// before the installer took it closes it.
+struct Ep(azos_abi::cap::HandleWord);
 
 impl Transport for Ep {
     fn call(&self, msg: &mut MsgDesc) -> azos_idl::Result {
-        azos_idl::Transport::call(&sys::dev::Ep(self.0), msg)
+        let sent = *msg;
+        let r = azos_idl::Transport::call(&sys::dev::Ep(self.0), msg);
+        if r.is_err() {
+            // A refused admission leaves its counter-offer in `msg`, and what was sent did not move.
+            let left = if msg.n_caps != 0 { &*msg } else { &sent };
+            for c in left.caps.iter().take(left.n_caps as usize) {
+                let _ = sys::caps::close(c.handle_word().unwrap_or(0));
+            }
+        }
+        r
     }
 }
 
@@ -47,33 +58,22 @@ impl Opener for Files {
         let cpath = &p[..path.len() + 1];
         let (root, name) = sys::fs::beneath_root(cpath).ok()?;
         let len = u32::try_from(sys::fs::stat_at(root, name).ok()?.size).ok().filter(|&n| n != 0)?;
-        let file = sys::fs::open_at(root, name, sys::OpenFlags::READ).ok()?;
+        let file = sys::fs::open_to_read(root, name).ok()?;
         // Pages of 4 KiB at least: a larger base page only makes it roomier.
-        let obj = sys::shm_create_typed((len as u64).div_ceil(4096), sys::SHM_RW);
-        let va = if obj > 0 { sys::shm_map_typed(obj as u32) } else { -1 };
-        let mut ok = va > 0;
-        if ok {
-            // SAFETY: the kernel mapped `ceil(len / 4096)` pages at `va`, read-write, for this task. The slice ends before the call that hands the object on.
-            let dst = unsafe { core::slice::from_raw_parts_mut(va as *mut u8, len as usize) };
-            let mut at = 0;
-            while at < dst.len() {
-                match sys::fs::read(file.as_ref(), &mut dst[at..]) {
-                    Ok(r @ 1..) => at += r,
-                    _ => {
-                        ok = false;
-                        break;
-                    }
+        let (obj, va) = sys::mem::create_mapped((len as u64).div_ceil(4096), sys::SHM_RW).ok()?;
+        // SAFETY: the kernel mapped `ceil(len / 4096)` pages at `va`, read-write, for this task. The slice ends before the call that hands the object on.
+        let dst = unsafe { core::slice::from_raw_parts_mut(va.as_ptr(), len as usize) };
+        let mut at = 0;
+        while at < dst.len() {
+            match sys::fs::read_at(file.as_ref(), at as u64, &mut dst[at..]) {
+                Ok(r @ 1..) => at += r,
+                _ => {
+                    let _ = sys::mem::release(obj);
+                    return None;
                 }
             }
         }
-        drop(file);
-        if !ok {
-            if obj > 0 {
-                let _ = sys::shm_release_typed(obj as u32);
-            }
-            return None;
-        }
-        Some((Cap::from_raw(obj as u32), len))
+        Some((Cap::from_raw(obj.into_raw()), len))
     }
 }
 
@@ -108,10 +108,9 @@ impl core::fmt::Write for Out {
 }
 
 /// The row's `Cap<Endpoint>` (its only one; the topology says which). Ring 3 has no by-name lookup, so this scans pool indexes.
-fn find_endpoint() -> Option<u32> {
+fn find_endpoint() -> Option<azos_abi::cap::HandleWord> {
     (0..16u32).find_map(|i| {
-        let h = sys::cap_lookup(sys::ty::ENDPOINT.raw(), i);
-        (h > 0).then_some(h as u32)
+        sys::caps::find::<sys::targets::Endpoint>(i).ok().map(|h| h.raw())
     })
 }
 

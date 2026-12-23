@@ -5,10 +5,10 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-use azos_arch_api::MSI_RID_NONE;
+use azos_arch_api::{RemapMsg, MSI_RID_NONE};
 
 use super::encode::{self, RTE_ACTIVE_LOW, RTE_LEVEL, RTE_MASKED, RTE_REMAP_FORMAT};
-use super::remap::{self, Entry};
+use super::remap;
 
 /// The seam is process-wide: one test at a time.
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -16,12 +16,12 @@ static ROUTED: AtomicU32 = AtomicU32::new(0);
 static UNROUTED: AtomicU32 = AtomicU32::new(0);
 static LAST_UNROUTED: AtomicU32 = AtomicU32::new(0);
 
-fn fake_route(rid: u32, vector: u8, dest: u32) -> Option<Entry> {
+fn fake_route(rid: u32, vector: u8, dest: u32) -> Option<RemapMsg> {
     ROUTED.fetch_add(1, Ordering::SeqCst);
-    Some(Entry { address: 0xFEE0_0000 + rid as u64, data: vector as u32, index: dest as u16 })
+    Some(RemapMsg { address: 0xFEE0_0000 + rid as u64, data: vector as u32, index: dest as u16 })
 }
 
-fn refusing_route(_rid: u32, _vector: u8, _dest: u32) -> Option<Entry> {
+fn refusing_route(_rid: u32, _vector: u8, _dest: u32) -> Option<RemapMsg> {
     ROUTED.fetch_add(1, Ordering::SeqCst);
     None
 }
@@ -60,7 +60,7 @@ fn on_routes_through_the_hook() {
     remap::install(fake_route, fake_unroute);
     remap::set_on();
     assert!(remap::on());
-    assert_eq!(remap::route(0x1F0, 0x55, 7), Some(Entry { address: 0xFEE0_01F0, data: 0x55, index: 7 }));
+    assert_eq!(remap::route(0x1F0, 0x55, 7), Some(RemapMsg { address: 0xFEE0_01F0, data: 0x55, index: 7 }));
     assert_eq!(calls(), (1, 0));
 }
 

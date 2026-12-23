@@ -2,8 +2,13 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
 #[cfg(test)]
+#[path = "../../../../crates/domains/robot/nav/src/bearing.rs"]
+mod bearing;
+
+#[cfg(test)]
 mod trig_tests {
-    use azos_flight_math::trig::{cos1000, sin1000};
+    use azos_flight_math::trig::{atan2_cdeg, cos1000, isqrt, lean_capped, sin1000};
+    use super::bearing::bearing_cdeg;
 
     #[test]
     fn cardinal_sines() {
@@ -30,6 +35,60 @@ mod trig_tests {
     fn sin_45_is_about_707() {
         let s = sin1000(4_500);
         assert!((700..=715).contains(&s), "sin45 ≈ 0.707, got {}", s);
+    }
+
+    /// Against real angles, all the way round, at the size an accelerometer gives.
+    #[test]
+    fn arctangent_reads_real_angles() {
+        for tenths in -1_799..=1_800 {
+            let deg = tenths as f64 / 10.0;
+            let (y, x) = ((deg.to_radians().sin() * 16_384.0).round() as i32, (deg.to_radians().cos() * 16_384.0).round() as i32);
+            let off = atan2_cdeg(y, x) as f64 - deg * 100.0;
+            assert!(off.abs() <= 35.0, "{deg} degrees reads {}", atan2_cdeg(y, x));
+        }
+        assert_eq!([atan2_cdeg(0, 0), atan2_cdeg(0, -1), atan2_cdeg(1, 0), atan2_cdeg(-1, 0)], [0, 18_000, 9_000, -9_000]);
+        assert!((atan2_cdeg(i32::MIN, i32::MAX) + 4_500).abs() <= 35, "the largest vector");
+    }
+
+    #[test]
+    fn bearings_match_real_angles() {
+        // Every tenth of a degree includes all eight octants and their boundaries.
+        for tenths in 0..3_600 {
+            let rad = (tenths as f64 / 10.0).to_radians();
+            let east = (rad.sin() * 16_384.0).round() as i32;
+            let north = (rad.cos() * 16_384.0).round() as i32;
+            let got = bearing_cdeg(east, north);
+            assert!((0..36_000).contains(&got), "bearing {got} outside compass range");
+            let error = (got - tenths * 10 + 18_000).rem_euclid(36_000) - 18_000;
+            assert!(error.abs() <= 35, "bearing {} cdeg reads {got}", tenths * 10);
+        }
+        assert_eq!(bearing_cdeg(0, 0), 0);
+        assert_eq!(bearing_cdeg(0, 1), 0);
+        assert_eq!(bearing_cdeg(1, 0), 9_000);
+        assert_eq!(bearing_cdeg(0, -1), 18_000);
+        assert_eq!(bearing_cdeg(-1, 0), 27_000);
+    }
+
+    #[test]
+    fn square_root_rounds_down() {
+        for n in (0..2_000u64).chain([u64::MAX, u64::MAX - 1, 1 << 62]) {
+            let r = isqrt(n) as u128;
+            assert!(r * r <= n as u128 && (r + 1) * (r + 1) > n as u128, "isqrt({n}) = {r}");
+        }
+    }
+
+    /// The true lean of a capped pair stays within the cap, in the direction asked, for any pair, the companion's nonsense included.
+    #[test]
+    fn capped_lean_is_whole() {
+        const FULL: i32 = 3_000;
+        assert_eq!(lean_capped(1_000, -500, FULL), [1_000, -500], "a small lean is left alone");
+        for (roll, pitch) in [(3_000, 3_000), (-3_000, 3_000), (3_000, 100), (9_000, -18_000), (i32::MAX, i32::MIN), (i32::MIN, i32::MIN), (0, 4_000)] {
+            let [r, p] = lean_capped(roll, pitch, FULL);
+            let rad = |c: i32| (c as f64 / 100.0).to_radians();
+            let lean = (rad(r).cos() * rad(p).cos()).acos().to_degrees();
+            assert!((29.0..=30.01).contains(&lean), "({roll}, {pitch}) leans {lean:.2} degrees");
+            assert!(r.signum() == roll.signum() && p.signum() == pitch.signum());
+        }
     }
 }
 
@@ -297,10 +356,115 @@ mod scan_tests {
     }
 }
 
+/// Included by path. The flight crate needs the kernel's drivers.
+#[path = "../../../../crates/domains/robot/flight/src/mixer.rs"]
+pub mod mixer;
+#[path = "../../../../crates/domains/robot/flight/src/pid.rs"]
+pub mod pid;
+#[path = "../../../../crates/domains/robot/flight/src/steer.rs"]
+pub mod steer;
+#[cfg(test)]
+mod airframe_tests;
+
 /// Included by path. The AHRS crate needs the kernel's drivers.
 #[cfg(test)]
 #[path = "../../../../crates/lib/control/ahrs/src/baro_alt.rs"]
 mod baro_alt;
+
+#[cfg(test)]
+#[path = "../../../../crates/lib/control/ahrs/src/tilt.rs"]
+mod tilt;
+
+#[cfg(test)]
+#[path = "../../../../crates/lib/control/ahrs/src/heading.rs"]
+mod heading;
+
+#[cfg(test)]
+mod heading_tests {
+    use super::heading::step;
+
+    /// A turn to the right at 90 degrees per second for `seconds`, sampled at 100 Hz: the IMU reads it negative.
+    fn turn_right(mut heading: i32, seconds: i32, gps: bool) -> i32 {
+        for n in 1..=seconds * 100 {
+            let course = gps.then_some((n * 90) % 36_000);
+            heading = step(heading, -90_000, 10_000, course, 950);
+        }
+        heading
+    }
+
+    /// The heading grows clockwise with the gyro alone, and through north.
+    ///
+    /// Mutant `heading-turns-back`.
+    #[test]
+    fn right_turn_grows_the_heading() {
+        assert_eq!(turn_right(0, 1, false), 9_000);
+        assert_eq!(turn_right(31_500, 1, false), 4_500);
+        assert_eq!(step(100, 90_000, 100_000, None, 950), 35_200, "a turn to the left");
+    }
+
+    /// The gyro and the course agree in a turn: the filter does not trail the one by fighting the other.
+    #[test]
+    fn course_and_gyro_agree() {
+        for seconds in [1, 5] {
+            let off = (turn_right(0, seconds, true) - seconds * 9_000 + 18_000).rem_euclid(36_000) - 18_000;
+            assert!(off.abs() <= 20, "{off} centi-degrees off after {seconds} s");
+        }
+    }
+
+    /// A wrong heading goes to the course by the shorter side.
+    #[test]
+    fn course_corrects_the_short_way() {
+        assert_eq!(step(35_000, 0, 10_000, Some(1_000), 950), 35_100);
+        assert_eq!(step(1_000, 0, 10_000, Some(35_000), 950), 900);
+    }
+}
+
+#[cfg(test)]
+mod tilt_tests {
+    use super::tilt::{reads_gravity, step};
+
+    const DT_US: u32 = 1_000;
+    const GYRO_WEIGHT: u32 = 980;
+
+    fn run(mut tilt: [i32; 2], samples: &[[i32; 3]], gyro: [i32; 3], steps: usize) -> [i32; 2] {
+        for i in 0..steps {
+            tilt = step(tilt, samples[i % samples.len()], gyro, DT_US, GYRO_WEIGHT);
+        }
+        tilt
+    }
+
+    /// Near idle in the air the vertical axis reads about 0.1 g, under zero with vibration: its angle says upside down.
+    #[test]
+    fn low_throttle_keeps_the_estimate() {
+        let idle = [[30, 40, -20], [-20, 60, 80], [10, -50, 120], [0, 30, -60]];
+        assert_eq!(run([500, -300], &idle, [0; 3], 2_000), [500, -300]);
+    }
+
+    /// In free fall the accelerometer reads zero; the gyro alone turns the estimate.
+    #[test]
+    fn free_fall_follows_the_gyro() {
+        assert_eq!(run([0, 0], &[[0, 0, 0]], [20_000, -10_000, 0], 1_000), [2_000, -1_000]);
+    }
+
+    /// At 1 g a real 10 degree roll still pulls a wrong estimate to it.
+    #[test]
+    fn gravity_still_corrects_the_estimate() {
+        let [roll, pitch] = run([0, 0], &[[0, 174, 985]], [0; 3], 3_000);
+        assert!((900..=1_050).contains(&roll), "roll {roll}");
+        assert!(pitch.abs() <= 50, "pitch {pitch}");
+    }
+
+    #[test]
+    fn gravity_band_is_ten_percent() {
+        for (accel, want) in [
+            ([0, 0, 1_000], true), ([0, 0, 900], true), ([0, 0, -1_100], true), ([600, 0, 800], true),
+            ([0, 0, 899], false), ([0, 0, 1_101], false), ([0, 0, 0], false), ([0, 577, 1_000], false),
+            ([i32::MIN; 3], false), ([i32::MAX; 3], false),
+        ] {
+            assert_eq!(reads_gravity(accel), want, "{accel:?}");
+        }
+    }
+}
 
 #[cfg(test)]
 mod baro_alt_tests {

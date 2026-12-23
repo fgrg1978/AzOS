@@ -13,6 +13,17 @@ include!("../ota/release_key.rs");
 
 fn main() {
     emit_target_cfgs();
+    println!(r#"cargo:rustc-check-cfg=cfg(image_isa, values("aarch64", "riscv64", "x86_64"))"#);
+    println!("cargo:rustc-check-cfg=cfg(thirdparty_images)");
+    println!("cargo:rustc-check-cfg=cfg(program_layouts)");
+    println!("cargo:rustc-check-cfg=cfg(thirdparty_layouts)");
+    println!("cargo:rustc-check-cfg=cfg(stand_in_images)");
+    println!("cargo:rustc-check-cfg=cfg(type_check)");
+    println!("cargo:rustc-check-cfg=cfg(stand_in_unbuildable)");
+    let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("../../..");
+    if env::var_os("CARGO_FEATURE_BUILTIN_IMAGES").is_some() {
+        image_tables(&root);
+    }
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     let dest = out_dir.join("topology_pubkey.rs");
 
@@ -34,7 +45,7 @@ fn main() {
     let explicit_given = explicit.is_some();
     if dev_key && explicit.is_none() && release {
         fail("Kconfig BUILD_TYPE_RELEASE (as BUILD_TYPE_CERTIFIABLE) refuses the TEST key: the `dev-key` feature \
-              (the kernel's `qemu` feature) would embed tools/keys/test_pub.bin; set \
+              (the kernel's `qemu-dev-keys`) would embed tools/keys/test_pub.bin; set \
               TOPOLOGY_PUBKEY_PATH to the fleet's public key (`make vf2`/`k1`/`rpi5`/\
               `build-fleet`), or select BUILD_TYPE_DEV");
     }
@@ -74,7 +85,7 @@ fn main() {
         (None, false) => fail(
             "no signing key for a production build: set TOPOLOGY_PUBKEY_PATH to the \
              fleet's public key, or build with the `dev-key` feature \
-             (the kernel's `qemu` feature enables it) to embed tools/keys/test_pub.bin",
+             (the kernel's `qemu-dev-keys` enables it) to embed tools/keys/test_pub.bin",
         ),
     };
 
@@ -135,4 +146,85 @@ fn release_config() -> bool {
 fn fail(why: &str) -> ! {
     eprintln!("error: azos_topology: {}", why);
     std::process::exit(1);
+}
+
+/// A host emitter uses the target ISA and granule, just like the kernel whose rows it signs.
+fn image_tables(root: &std::path::Path) {
+    println!("cargo:rerun-if-env-changed=AZOS_OUT");
+    let build = PathBuf::from(env::var_os("AZOS_OUT").expect("builtin-images needs AZOS_OUT")).join("build");
+    let cfg = azos_config::limits::lookup(root, &["PAGE_SHIFT", "CONSOLE_PATH", "ARCH_AARCH64", "ARCH_X86_64"]).unwrap_or_default();
+    let arch = if env::var_os("CARGO_FEATURE_EMIT_TARGET_AARCH64").is_some() {
+        "aarch64".to_owned()
+    } else if env::var_os("CARGO_FEATURE_EMIT_TARGET_X86_64").is_some() {
+        "x86_64".to_owned()
+    } else if env::var_os("CARGO_FEATURE_EMIT_TARGET_RISCV64").is_some() {
+        "riscv64".to_owned()
+    } else if matches!(env::var("CARGO_CFG_TARGET_OS").as_deref(), Ok("none" | "azos")) {
+        env::var("CARGO_CFG_TARGET_ARCH").unwrap()
+    } else if cfg.get("ARCH_AARCH64").is_some_and(|v| v == "y") {
+        "aarch64".to_owned()
+    } else if cfg.get("ARCH_X86_64").is_some_and(|v| v == "y") {
+        "x86_64".to_owned()
+    } else {
+        "riscv64".to_owned()
+    };
+    println!(r#"cargo:rustc-cfg=image_isa="{arch}""#);
+    let suffix = match (arch.as_str(), cfg.get("PAGE_SHIFT").map(String::as_str)) {
+        ("aarch64", Some("14")) => "_aarch64_16k",
+        ("aarch64", Some("16")) => "_aarch64_64k",
+        ("aarch64", _) => "_aarch64",
+        ("x86_64", _) => "_x86_64",
+        _ => "",
+    };
+    let board = arch == "riscv64" && env::var_os("CARGO_FEATURE_BOARD_IMAGE").is_some();
+    let dir = if board { build.join("board") } else { build.clone() };
+    let table = dir.join(format!("image_hashes{suffix}.rs"));
+    println!("cargo:rerun-if-env-changed=AZOS_TYPECHECK");
+    println!("cargo:rerun-if-changed={}", table.display());
+    // A table from before image layouts cannot size a program, so it stands in like a type check does.
+    let has_layouts = |t: &std::path::Path| fs::read_to_string(t).is_ok_and(|s| s.contains("pub const fn image_layout"));
+    let mut type_check = env::var("AZOS_TYPECHECK").is_ok_and(|v| v == "1");
+    if has_layouts(&table) {
+        println!("cargo:rustc-cfg=program_layouts");
+    } else {
+        type_check = true;
+    }
+    let emit = env::var_os("CARGO_FEATURE_VERDICT_ONLY").is_none()
+        && ["RISCV64", "AARCH64", "X86_64"].iter().any(|isa| env::var_os(format!("CARGO_FEATURE_EMIT_TARGET_{isa}")).is_some());
+    let bare = matches!(env::var("CARGO_CFG_TARGET_OS").as_deref(), Ok("none" | "azos"));
+    // A host test build runs without the image table too: every program is absent from an empty one.
+    let table = if table.exists() || bare || emit {
+        table
+    } else {
+        let empty = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("no_images.rs");
+        fs::write(&empty, "pub const IMAGE_SHA256: &[(&str, [u8; 32])] = &[];\n").unwrap();
+        empty
+    };
+    println!("cargo:rustc-env=AZOS_PROGRAM_TABLE={}", table.display());
+    println!("cargo:rustc-env=AZOS_CONSOLE_IMAGE={}", cfg.get("CONSOLE_PATH").map_or("", String::as_str).trim_matches('"'));
+    if !suffix.ends_with("k") {
+        // Only include the optional third-party table for a topology that can launch one.
+        let third = build.join(format!("thirdparty_hashes{suffix}.rs"));
+        println!("cargo:rerun-if-changed={}", third.display());
+        if third.exists() {
+            println!("cargo:rustc-cfg=thirdparty_images");
+            println!("cargo:rustc-env=AZOS_THIRDPARTY_TABLE={}", third.display());
+            if has_layouts(&third) {
+                println!("cargo:rustc-cfg=thirdparty_layouts");
+            } else {
+                type_check = true;
+            }
+        }
+    }
+    // A host test build never becomes an image, so it may stand in for an absent program. A bare-metal build and a host
+    // emitter (which signs budgets) stand in only for a type check, and such a build cannot be built.
+    if type_check {
+        println!("cargo:rustc-cfg=type_check");
+        if bare || emit {
+            println!("cargo:rustc-cfg=stand_in_unbuildable");
+        }
+    }
+    if type_check || (!bare && !emit) {
+        println!("cargo:rustc-cfg=stand_in_images");
+    }
 }

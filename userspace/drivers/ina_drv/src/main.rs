@@ -4,7 +4,7 @@
 //! Each sample integrates over vDSO time since the previous one, not a nominal 1/`INA219_POLL_HZ`. Charge over a pause is the first sample after it (a sample covers the time since the previous published one).
 //! The main thread accepts calls (`SYS_IPC_ACCEPT` waits only for a call), so a read waits for the answer. Endpoints are stamped with the task the program started as. A thread it creates samples. Chip state is one lock, held across a few register-form I2C calls.
 //! Idle timeout is set by the power service (0 = never, the default). Then the chip goes to power-down (MODE bits [2:0] of the configuration register) and sampling stops. The next read writes the configuration again and takes a fresh sample before the reply.
-//! `DevicePower` is served on `endpoint.pm-ina` (`READ`) by the same thread. An op is answered only when the badge carries its class (`runtime::classes_of`). A call with none is refused. With no row, the monitor never autosuspends.
+//! `DevicePower` is served on `endpoint.pm-ina` (`READ`) by the same thread; a call reaches only the interface of the endpoint it came through. An op is answered only when the badge carries its class (`runtime::classes_of`). A call with none is refused. With no row, the monitor never autosuspends.
 
 #![no_std]
 #![no_main]
@@ -37,7 +37,7 @@ use sys::dev::{Bytes, Ep, I2cCall, I2cClient, MsgDesc};
 
 // Call order while the chip has a power state is `request.rs` (`tests/host/power-tests` pulls it in by path).
 mod request;
-use request::{serve_use, Unit};
+use request::{serve_use, Endpoints, Iface, Unit};
 
 type Pm = sys::dev::power::runtime::RuntimePm;
 
@@ -205,8 +205,8 @@ impl PowerMon for Served {
 struct Stack([u8; 8192]);
 static mut SAMPLER_STACK: Stack = Stack([0; 8192]);
 
-/// Serve `PowerMon` and `DevicePower` on the endpoints the row grants. A call that resumes the chip takes a fresh sample before the answer.
-fn serve() -> ! {
+/// Serve each interface on its own endpoint, and nothing on the other's. A call that resumes the chip takes a fresh sample before the answer.
+fn serve(eps: Endpoints) -> ! {
     loop {
         let mut req = MsgDesc::default();
         let Ok(Some(call)) = sys::ipc::accept_msg(&mut req) else {
@@ -214,26 +214,39 @@ fn serve() -> ! {
             sys::sleep(ACCEPT_RETRY_MS);
             continue;
         };
-        let mut rep = MsgDesc::default();
-        if PowerMonIdl::dispatch(&mut Served, &req, &mut rep) == Err(IdlError::BadInterface) {
-            with(|st| {
-                let was = st.pm.is_suspended();
-                let now = st.now_ns();
-                let mut dev = PowerOf { chip: &mut st.chip, bus: &mut st.bus };
-                let mut srv = sys::dev::power::runtime::PmServer {
-                    pm: &mut st.pm,
-                    dev: &mut dev,
-                    now_ns: now,
-                    classes: sys::dev::power::runtime::classes_of(&req),
-                };
-                let _ = sys::dev::power::DevicePowerIdl::dispatch(&mut srv, &req, &mut rep);
-                if was && !st.pm.is_suspended() {
-                    st.woke();
-                }
-            });
+        let mut rep = MsgDesc {
+            version: sys::ipc_msg_abi::MSG_VERSION,
+            n_words: 1,
+            words: [IdlError::BadInterface.status(), 0, 0, 0, 0, 0, 0, 0],
+            ..MsgDesc::default()
+        };
+        match eps.iface(req.endpoint) {
+            Some(Iface::PowerMon) => {
+                let _ = PowerMonIdl::dispatch(&mut Served, &req, &mut rep);
+            }
+            Some(Iface::DevicePower) => serve_power(&req, &mut rep),
+            None => {}
         }
-        let _ = sys::ipc::reply_msg(call, &rep);
+        let _ = sys::ipc::reply_msg(call, &mut rep);
     }
+}
+
+fn serve_power(req: &MsgDesc, rep: &mut MsgDesc) {
+    with(|st| {
+        let was = st.pm.is_suspended();
+        let now = st.now_ns();
+        let mut dev = PowerOf { chip: &mut st.chip, bus: &mut st.bus };
+        let mut srv = sys::dev::power::runtime::PmServer {
+            pm: &mut st.pm,
+            dev: &mut dev,
+            now_ns: now,
+            classes: sys::dev::power::runtime::classes_of(req),
+        };
+        let _ = sys::dev::power::DevicePowerIdl::dispatch(&mut srv, req, rep);
+        if was && !st.pm.is_suspended() {
+            st.woke();
+        }
+    });
 }
 
 /// Sample the chip, and suspend it when idle.
@@ -300,7 +313,10 @@ pub extern "C" fn _start() -> ! {
         sys::println(b"[inadrv] FAILED: no thread to sample on");
         sys::exit(1);
     }
-    serve()
+    serve(Endpoints {
+        powermon: sys::served_endpoint(b"powermon").unwrap_or(0),
+        power: sys::served_endpoint(b"pm-ina").unwrap_or(0),
+    })
 }
 
 /// Park the sampling loop for `ms`. Gate canary `serve-spin-canary` (never in a real build): yield until the time has come, while the main thread still serves every call. Only ring3_drv_smoke's idle entry bound can see it. There is no accept that does not block, so the spin is in this loop.

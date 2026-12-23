@@ -15,6 +15,8 @@ pub mod pstate;
 
 pub mod ucode;
 
+pub mod errata;
+
 use crate::trap::gdt::{Tss, GDT_ENTRIES};
 
 #[repr(C, align(64))]
@@ -236,7 +238,7 @@ pub const IA32_GS_BASE: u32 = 0xC000_0101;
 /// QEMU's debug-exit device. A real PC does not implement it at this port.
 pub const DEBUG_EXIT_PORT: u16 = 0xF4;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub fn qemu_debug_exit(v: u32) {
     if azos_limits::X86_QEMU_DEBUG_EXIT && crate::firmware::platform::cpuid(1, 0).2 & (1 << 31) != 0 {
         outl(DEBUG_EXIT_PORT, v);

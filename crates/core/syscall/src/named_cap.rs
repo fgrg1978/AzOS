@@ -18,7 +18,7 @@ pub fn held(tid: u32, name: &[u8], need: CapPerms, deny: CapPerms) -> Option<Cap
     (0..)
         .map_while(|k| azos_caps::cap_store::with_table(tid, |t| t.handles_where(ty::ENDPOINT, want).nth(k)).flatten())
         .find(|&h| {
-            azos_caps::cap_store::with_table(tid, |t| t.peek_raw(h).map(|(_, _, r)| r))
+            azos_caps::cap_store::with_table(tid, |t| if t.is_void(h) { None } else { t.peek_raw(h).map(|(_, _, r)| r) })
                 .flatten()
                 .is_some_and(|r| azos_ipc::endpoint::ref_is_named(r, name))
         })
@@ -64,7 +64,7 @@ pub(crate) fn sys_lookup(name_ptr: u64, len: u64, masks: u64) -> i64 {
     let (need, deny) = (CapPerms::from_bits_truncate(masks as u8), CapPerms::from_bits_truncate((masks >> 8) as u8));
     let me = azos_sched::current_task_tid();
     match lookup(me, crate::seed_row::row_of(me), &name[..len], need, deny) {
-        Ok(h) => h.as_raw() as i64,
+        Ok(h) => crate::caps::seal_ret(me, h),
         Err(e) => e.to_syscall_ret(),
     }
 }

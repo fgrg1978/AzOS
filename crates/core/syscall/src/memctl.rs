@@ -3,7 +3,7 @@
 //! When reclaim may drop a volatile MemObj. The `Cap<Shm>` stays in the caller's table.
 //! With `MM_RECLAIM_OFF` the object is never purged.
 
-use azos_abi::cap::{CapHandle, CapPerms};
+use azos_abi::cap::CapPerms;
 use azos_abi::invoke::CLASS_CTL;
 use azos_devif::memctl::VolatileMem;
 use azos_devif::{outcome, Cap as WireCap, Out};
@@ -22,13 +22,14 @@ impl Server {
             return e;
         }
         let tid = self.0.tid;
-        let cap: Cap<targets::Shm> = Cap::from_raw(CapHandle::from_raw(mem.raw()));
+        let Ok(handle) = crate::caps::open_handle(tid, mem.raw() as u64) else { return Out::err(outcome::BAD_ARGUMENT) };
+        let cap: Cap<targets::Shm> = Cap::from_raw(handle);
         let r = match azos_caps::cap_store::with_table(tid, |t| t.get_op(cap, CapPerms::READ, class_op(<targets::Shm as CapTarget>::TYPE, CLASS_CTL))) {
             Some(Ok(r)) => r,
             Some(Err(e)) => {
                 crate::handlers::note_typed_denial_for(tid, <targets::Shm as CapTarget>::TYPE, e);
                 return Out::err(match e {
-                    CapError::MissingPerms | CapError::Contained => outcome::DENIED,
+                    CapError::MissingPerms | CapError::Contained | CapError::Spent => outcome::DENIED,
                     _ => outcome::BAD_ARGUMENT,
                 });
             }

@@ -2,9 +2,12 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 """Paths and row I/O for the subsystem-owned lint baselines."""
 
+import os
+import sys
 from collections import defaultdict
 from pathlib import Path
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "."))
 import maintainers_lint
 
 AREAS = Path("tools/lint/areas")
@@ -12,6 +15,7 @@ TABLES = {
     "unsafe_budget.tsv": 0,
     "unsafe_core.tsv": 0,
     "unsafe_debt.tsv": 0,
+    "unsafe_rule.tsv": 0,
     "compile_time_hooks.tsv": 0,
     "test_names.tsv": 0,
     "file_size.tsv": 0,
@@ -136,6 +140,8 @@ def partition(root, name, rows, hooks=None, crates=None):
     columns = [row.rstrip("\n").split("\t") for row in rows]
     if name == "unsafe_core.tsv":
         areas = [f[1] for f in columns]
+    elif name == "unsafe_rule.tsv":
+        areas = [f[0] for f in columns]
     elif name == "compile_time_hooks.tsv":
         areas = [hooks[f[0]] for f in columns]
     else:

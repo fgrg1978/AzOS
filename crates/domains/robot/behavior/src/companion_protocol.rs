@@ -264,7 +264,14 @@ pub fn encode_sensor_packet(
     put_u16(buf, 62, sensor_flags);
 }
 
-/// Status payload, 8 bytes, into `buf`. `canary_ok` is byte 2.
+/// Mode byte of a status frame sent when a session opens.
+pub const STATUS_MODE_RUNNING: u8 = 1;
+/// Mode byte of the answer to a stop the companion asked for: the latch holds, and the actuators are stopped.
+pub const STATUS_MODE_STOPPED: u8 = 2;
+/// The same answer from a drone in the air: it lands with its motors on, and latches once it is disarmed.
+pub const STATUS_MODE_LANDING: u8 = 3;
+
+/// Status payload, 8 bytes, into `buf`. `mode` is a `STATUS_MODE_*`. `canary_ok` is byte 2.
 pub fn encode_status_packet(
     buf:        &mut [u8; STATUS_PAYLOAD_SIZE],
     mode:       u8,

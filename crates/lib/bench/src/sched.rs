@@ -18,5 +18,11 @@ pub fn bench_task_yield(iters: u64) -> BenchResult {
 pub fn run(iters: u64) -> u32 {
     let mut n = 0u32;
     report("sched.task_yield", &best_of(|| bench_task_yield(iters))); n += 1;
+    let wakes = sched::scheduler::wake_counts();
+    azos_records::kconsoleln!(
+        "[BENCH-COUNTERS] sched.wake local={} remote_direct={} remote_deferred={} remote={}",
+        wakes.local, wakes.remote_direct, wakes.remote_deferred,
+        wakes.remote_direct.wrapping_add(wakes.remote_deferred),
+    );
     n
 }

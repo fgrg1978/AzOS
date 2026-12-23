@@ -88,6 +88,28 @@ mod x86 {
     }
 
     #[test]
+    fn ibpb_then_return_stack_fill() {
+        use crate::cpu::features::{CpuIdent, Vendor};
+        use crate::ext::mitigations::Probe;
+        use azos_arch_api::qos::mech::{BRANCH, L1D};
+        const FILL: u32 = u32::MAX;
+        let ops = |run: u8, p: Probe| {
+            let log = RefCell::new(Vec::new());
+            flush_ops(run, p.ibpb_leaves_returns(), |m, _| log.borrow_mut().push(m), || log.borrow_mut().push(FILL));
+            log.into_inner()
+        };
+        let cpu = |vendor, family, model| Probe { ident: CpuIdent { vendor, family, model, stepping: 0 }, ..Probe::default() };
+        let zen2 = cpu(Vendor::Amd, 0x17, 0x31);
+        assert_eq!(flush_caps(0, 1 << 12, true, true), BRANCH, "Zen 2 enumerates IBPB");
+        assert_eq!(ops(BRANCH, zen2), [MSR_IA32_PRED_CMD, FILL]);
+        assert_eq!(ops(BRANCH, Probe { ibpb_ret: true, ..zen2 }), [MSR_IA32_PRED_CMD]);
+        assert_eq!(ops(BRANCH, cpu(Vendor::Intel, 6, 0x5E)), [MSR_IA32_PRED_CMD]);
+        assert_eq!(ops(BRANCH | L1D, zen2), [MSR_IA32_PRED_CMD, FILL, MSR_IA32_FLUSH_CMD]);
+        assert_eq!(ops(L1D, zen2), [MSR_IA32_FLUSH_CMD], "no IBPB, nothing to refill");
+        assert!(ops(0, zen2).is_empty());
+    }
+
+    #[test]
     fn flush_docs_cover_both_queries() {
         let source = include_str!("../../../../arch/x86_64/src/ext/qos.rs");
         assert!(source.contains("Pass `true` for both flags to report hardware support"));
@@ -187,20 +209,91 @@ mod a64 {
         assert_eq!(*r.writes.borrow(), [(0x100, 0), (0x1000, 1), (0x1004, 0)], "the default partition is not capped");
     }
 
+    /// `select` writes the module's statics; the tests that call it take turns.
+    static SELECT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn mpam_trapped_probe_is_absent() {
+        let _g = SELECT.lock().unwrap_or_else(|e| e.into_inner());
         let mut ran = false;
-        select(false, true, || { ran = true; Some(0x3F) }, true, 1);
+        select(false, true, || { ran = true; Some(0x3F) }, true, 1, 0, || false);
         assert!(!ran, "A64_MPAM n touches nothing");
-        select(true, true, || None, true, 1);
+        select(true, true, || None, true, 1, 0, || false);
         assert_eq!(max_partition(), 0, "a trapped probe is no MPAM");
-        select(true, true, || Some(0x3F), false, 2);
+        select(true, true, || Some(0x3F), false, 2, 0, || false);
         assert_eq!(max_partition(), 0x3F);
         assert_eq!(caps(), 0, "A64_SPECRES n");
         assert_eq!(controller().alloc_max, 0, "no MSC: a tag with nothing behind it");
         assert!(set_tag(0x3F) && !set_tag(0x40));
-        select(false, false, || None, true, 1);
+        select(false, false, || None, true, 1, 0, || false);
         assert_eq!(caps(), azos_arch_api::qos::mech::BRANCH);
+    }
+
+    #[test]
+    fn mechanism_follows_csv2_then_specres() {
+        assert_eq!([0, 1, 2, 3, 0xF].map(|v| csv2(v << 56 | 0xF << 52 | 0xF << 60)), [0, 1, 2, 3, 0xF]);
+        for (csv2, scxt, specres, want) in [
+            (2, true, true, Branch::Context),
+            (3, true, false, Branch::Context),
+            (2, false, true, Branch::Rctx),
+            (1, true, true, Branch::Rctx),
+            (1, true, false, Branch::None),
+            (0, false, false, Branch::None),
+        ] {
+            assert_eq!(branch(csv2, scxt, specres), want, "csv2 {csv2} scxt {scxt} specres {specres}");
+        }
+        assert_eq!((Branch::None.label(), Branch::Context.label(), Branch::Rctx.label()), ("none", "scxtnum", "rctx"));
+        assert_eq!((context_word(0), context_word(7), context_word(u32::MAX)), (1 << 32, 7, u32::MAX as u64));
+    }
+
+    #[test]
+    fn scxt_probe_needs_csv2_2() {
+        let _g = SELECT.lock().unwrap_or_else(|e| e.into_inner());
+        let mut asked = 0;
+        assert_eq!(select(false, false, || None, true, 1, 1, || { asked += 1; true }), Branch::Rctx);
+        assert_eq!(asked, 0, "CSV2 1 has no SCXTNUM_EL0 to touch");
+        assert_eq!(select(false, false, || None, false, 0, 2, || { asked += 1; false }), Branch::None, "a trapped probe");
+        assert_eq!(select(false, false, || None, false, 0, 2, || { asked += 1; true }), Branch::Context);
+        assert_eq!(asked, 2);
+    }
+
+    #[test]
+    fn barrier_writes_domain_context() {
+        use azos_arch_api::qos::mech::BRANCH;
+        let _g = SELECT.lock().unwrap_or_else(|e| e.into_inner());
+        select(false, false, || None, true, 1, 2, || true);
+        SCXT_WRITTEN.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(flush_into(0, 9), 0);
+        assert_eq!(SCXT_WRITTEN.load(std::sync::atomic::Ordering::Relaxed), 0, "no barrier asked, no write");
+        assert_eq!(flush_into(BRANCH, 9), BRANCH);
+        assert_eq!(SCXT_WRITTEN.load(std::sync::atomic::Ordering::Relaxed), 9);
+        assert_eq!(flush_into(BRANCH, 0), BRANCH);
+        assert_eq!(SCXT_WRITTEN.load(std::sync::atomic::Ordering::Relaxed), 1 << 32, "a task with no Domain");
+        assert_eq!(flush(BRANCH), BRANCH, "time protection keeps the RCTX flush");
+        select(false, false, || None, true, 1, 2, || false);
+        SCXT_WRITTEN.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(flush_into(BRANCH, 9), BRANCH, "RCTX where the context number is unusable");
+        assert_eq!(SCXT_WRITTEN.load(std::sync::atomic::Ordering::Relaxed), 0);
+        select(false, false, || None, false, 0, 1, || true);
+        assert_eq!(flush_into(BRANCH, 9), 0, "neither: the record says Deny");
+    }
+
+    /// With EnSCXT clear, EL1's `SCXTNUM_EL0` reads as 0 or traps to EL2. RES0 below CSV2 2, so it is gated on the field.
+    #[test]
+    fn el2_drop_grants_scxtnum() {
+        let src = include_str!("../../../../arch/aarch64/src/mmu/boot.rs");
+        let drop = &src[src.find("_azos_drop_to_el1:").unwrap()..];
+        let drop = &drop[..drop.find("msr     HCR_EL2, x10").expect("the HCR_EL2 write")];
+        let lines: Vec<&str> = drop.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("//")).collect();
+        let at = |s: &str| lines.iter().position(|l| *l == s).unwrap_or_else(|| panic!("no `{s}`"));
+        let read = at("mrs     x11, ID_AA64PFR0_EL1");
+        let field = at("ubfx    x11, x11, #56, #4");
+        let gate = at("cmp     x11, #2");
+        let skip = at("b.lo    1f");
+        let set = at("orr     x10, x10, #(1 << 53)");
+        assert!(read < field && field < gate && gate < skip && skip < set && set + 1 == at("1:"));
+        // Check the final HCR value too: a MOVK for ATA replaced bits 63:48, clearing EnSCXT.
+        assert_eq!(&lines[set + 2..], &[".if {mte}", "orr     x10, x10, #(1 << 56)", ".endif"]);
     }
 }
 

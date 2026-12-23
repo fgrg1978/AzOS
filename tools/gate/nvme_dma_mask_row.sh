@@ -36,7 +36,7 @@ trap 'rm -rf "$work"' EXIT
 
 case "$isa" in
 riscv64)
-    qemu=qemu-system-riscv64
+    qemu="$(dirname "$0")/qemu_rv.py"
     machine="virt,aia=aplic-imsic"
     qargs=(-bios default -smp 1 -m 256M)
     ;;

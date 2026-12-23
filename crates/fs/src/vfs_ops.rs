@@ -47,7 +47,76 @@ pub fn vfs_readdir(path: &[u8], cookie: u64, out: &mut DirEnt) -> Result<Option<
 
 pub fn vfs_readdir_beneath(root: &[u8], path: &[u8], cookie: u64, out: &mut DirEnt) -> Result<Option<u64>, FsErr> {
     let (backend, sub) = backend_for_path(path).ok_or(FsErr::NotFound)?;
-    backend.readdir_beneath(sub, floor_in(root, path, sub), cookie, out)
+    entry_from(backend, sub, floor_in(root, path, sub), cookie, out)
+}
+
+/// The one entry of `dir` on `b` at `cookie` and the cookie after it.
+pub fn entry_from(b: &dyn FileSystem, dir: &[u8], floor: usize, cookie: u64, out: &mut DirEnt) -> Result<Option<u64>, FsErr> {
+    let mut after = None;
+    b.readdir_each_beneath(dir, floor, cookie, &mut |e, next| {
+        if after.is_some() { return false; }
+        *out = *e;
+        after = Some(next);
+        true
+    })?;
+    Ok(after)
+}
+
+/// The entries of `path` from `cookie` on, in one pass ([`FileSystem::readdir_each`]).
+pub fn vfs_readdir_each(root: &[u8], path: &[u8], cookie: u64, each: DirEach<'_>) -> Result<bool, FsErr> {
+    let (backend, sub) = backend_for_path(path).ok_or(FsErr::NotFound)?;
+    backend.readdir_each_beneath(sub, floor_in(root, path, sub), cookie, each)
+}
+
+/// What [`vfs_read_whole`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WholeFile {
+    /// No file of that name.
+    Absent,
+    /// The name or the bytes could not be read: neither absent nor empty.
+    Failed,
+    /// It does not fit the buffer.
+    TooLarge,
+    /// This many bytes, all of the file.
+    Read(usize),
+}
+
+/// All of `path` into `dst`, in reads of at most `run` bytes, each handed to `sink`. `sink` may have seen a prefix of a file
+/// that then fails or does not fit.
+pub fn vfs_read_whole(path: &[u8], dst: &mut [u8], run: usize, sink: &mut dyn FnMut(&[u8])) -> WholeFile {
+    let mut table = ScratchFds::new();
+    let fd = vfs_open(&mut table, path, O_RDONLY);
+    if fd < 0 {
+        return match vfs_stat_beneath(ROOT_DIR, path) {
+            Err(FsErr::NotFound | FsErr::NotDir) => WholeFile::Absent,
+            _ => WholeFile::Failed,
+        };
+    }
+    let mut n = 0usize;
+    let found = loop {
+        let room = &mut dst[n..];
+        if room.is_empty() {
+            let mut probe = [0u8; 1];
+            break match vfs_read(&mut table, fd, probe.as_mut_ptr(), 1) {
+                0 => WholeFile::Read(n),
+                r if r < 0 => WholeFile::Failed,
+                _ => WholeFile::TooLarge,
+            };
+        }
+        let want = room.len().min(run.max(1));
+        match vfs_read(&mut table, fd, room.as_mut_ptr(), want) {
+            0 => break WholeFile::Read(n),
+            r if r < 0 && !cfg!(feature = "whole-read-prefix-canary") => break WholeFile::Failed,
+            r if r < 0 => break WholeFile::Read(n),
+            r => {
+                let got = (r as usize).min(want);
+                sink(&room[..got]);
+                n += got;
+            }
+        }
+    };
+    vfs_close(&mut table, fd);
+    found
 }
 
 /// `Invalid` for a mount point, `NotFound` when no mount serves `path`.
@@ -85,6 +154,7 @@ pub fn vfs_mkdir_beneath(root: &[u8], path: &[u8]) -> Result<(), FsErr> {
     // The mount point itself already exists.
     if sub.is_empty() { return Err(FsErr::Exists); }
     mutate_checks(b, floor_in(root, path, sub), true)?;
+    name_ok(b, sub, NameOp::Mkdir)?;
     b.mkdir(sub)
 }
 
@@ -98,16 +168,55 @@ pub fn vfs_unlink(path: &[u8]) -> Result<(), FsErr> {
 pub fn vfs_unlink_beneath(root: &[u8], path: &[u8]) -> Result<(), FsErr> {
     let (b, sub) = backend_or_not_found(path)?;
     mutate_checks(b, floor_in(root, path, sub), false)?;
+    name_ok(b, sub, NameOp::Unlink)?;
     let key = mutate_key(b, sub, floor_in(root, path, sub))?;
     swapfile_guard(b, &key)?;
     let st = b.stat(&key)?;
     if st.is_dir { return Err(FsErr::IsDir); }
     delete_ok(b, DeleteOp::Unlink)?;
-    // Again after the unlink: a write that raced the first drop would write the file back into existence.
+    let _turn = writers::hold_name(b, &key);
     forget_name(b, &key);
     let r = b.unlink(&key);
+    // Again: a mapping can dirty a page in between.
     forget_name(b, &key);
+    if r.is_ok() { rekey_open(b, &|k| (*k == key).then_some(GONE_KEY)); }
     r
+}
+
+/// Give the open files and cached objects of `b` the key `to` answers for the one they have. The names' turns are the caller's.
+/// Canary `gone-name-comes-back-canary`: they keep the path, and answer for whatever file has it next.
+fn rekey_open(b: &'static dyn FileSystem, to: &dyn Fn(&InodeKey) -> Option<InodeKey>) {
+    if b.keys_follow_file() || cfg!(feature = "gone-name-comes-back-canary") { return; }
+    for n in FS.lock().inodes.iter_mut() {
+        if n.backing.fs.is_some_and(|f| same_backend(f, b)) {
+            if let Some(k) = to(&n.backing.key) { n.backing.key = k; }
+        }
+    }
+    cache::rekey(b, to);
+}
+
+/// The key of `k`, a file under the directory `from`, once that is `to`. [`GONE_KEY`] when the new path is too long to be one.
+fn key_moved_under(from: &InodeKey, to: &InodeKey, k: &InodeKey) -> Option<InodeKey> {
+    let text = |k: &'_ InodeKey| k.bytes.iter().position(|&c| c == 0).unwrap_or(INODE_KEY_LEN);
+    let (f, t, n) = (text(from), text(to), text(k));
+    if f == 0 || n <= f || k.bytes[..f] != from.bytes[..f] || k.bytes[f] != b'/' { return None; }
+    let rest = &k.bytes[f..n];
+    if t + rest.len() >= PATH_KEY_LEN { return Some(GONE_KEY); }
+    let mut moved = ZEROED_KEY;
+    moved.bytes[..t].copy_from_slice(&to.bytes[..t]);
+    moved.bytes[t..t + rest.len()].copy_from_slice(rest);
+    Some(moved)
+}
+
+/// Open files after `from` became `to`: it and what was under it go along, and what `to` named is gone. Whether it was a directory is
+/// not asked: the caller only knows what it was before it waited, and a file has nothing under it.
+fn rekey_renamed(b: &'static dyn FileSystem, from: &InodeKey, to: &InodeKey) {
+    if from == to { return; }
+    rekey_open(b, &|k| match k {
+        k if k == from => Some(*to),
+        k if k == to => Some(GONE_KEY),
+        _ => key_moved_under(from, to, k),
+    });
 }
 
 pub fn vfs_rmdir(path: &[u8]) -> Result<(), FsErr> {
@@ -117,42 +226,71 @@ pub fn vfs_rmdir(path: &[u8]) -> Result<(), FsErr> {
 pub fn vfs_rmdir_beneath(root: &[u8], path: &[u8]) -> Result<(), FsErr> {
     let (b, sub) = backend_or_not_found(path)?;
     mutate_checks(b, floor_in(root, path, sub), true)?;
+    name_ok(b, sub, NameOp::Rmdir)?;
     swapfile_guard_path(b, sub, true)?;
     b.rmdir(sub)
 }
 
-/// Rename within one mount. Across mounts is `Invalid`, POSIX `EXDEV`.
+/// Rename within one mount, replacing a file. Across mounts is `CrossDevice`.
 pub fn vfs_rename(from: &[u8], to: &[u8]) -> Result<(), FsErr> {
     vfs_rename_beneath(ROOT_DIR, from, to)
 }
 
 /// [`vfs_rename`] with both names under `root`.
 pub fn vfs_rename_beneath(root: &[u8], from: &[u8], to: &[u8]) -> Result<(), FsErr> {
+    vfs_rename_as(root, from, to, RenameMode::Replace)
+}
+
+/// [`vfs_rename_beneath`] as `mode` says ([`FileSystem::rename_as`]).
+pub fn vfs_rename_as(root: &[u8], from: &[u8], to: &[u8], mode: RenameMode) -> Result<(), FsErr> {
     let (bf, sf) = backend_or_not_found(from)?;
     let (bt, st) = backend_or_not_found(to)?;
     if !core::ptr::addr_eq(bf as *const dyn FileSystem, bt as *const dyn FileSystem) {
-        return Err(FsErr::Invalid);
+        return Err(FsErr::CrossDevice);
     }
     let (floor_f, floor_t) = (floor_in(root, from, sf), floor_in(root, to, st));
     mutate_checks(bf, floor_f.max(floor_t), true)?;
+    name_ok(bf, sf, NameOp::Rename)?;
+    name_ok(bf, st, NameOp::Rename)?;
     // Flush before the name moves. Cached pages under either name are dropped after.
     swapfile_guard_path(bf, sf, true)?;
-    swapfile_guard_path(bf, st, false)?;
+    swapfile_guard_path(bf, st, mode == RenameMode::Exchange)?;
     let keys = (mutate_key(bf, sf, floor_f).ok(), mutate_key(bf, st, floor_t).ok());
     // A rename onto a name that already holds a file deletes that file.
-    if let Some(kt) = &keys.1 {
+    if let Some(kt) = keys.1.as_ref().filter(|_| mode == RenameMode::Replace) {
         if DELETE_GATE.is_set() && keys.0.as_ref() != Some(kt) && bf.stat(kt).is_ok() {
             delete_ok(bf, DeleteOp::Replace)?;
         }
     }
+    let dir = keys.0.as_ref().is_some_and(|k| bf.stat(k).is_ok_and(|st| st.is_dir));
+    let _turns = match &keys {
+        (Some(f), Some(t)) => Some(writers::hold_rename(bf, f, t, dir)),
+        _ => None,
+    };
     if let Some(k) = &keys.0 {
         page_cache_flush_file(bf, k)?;
     }
-    let r = bf.rename(sf, st);
+    // The bytes under a replaced name are dropped. Under a kept one they are the file's.
+    if let Some(k) = keys.1.as_ref().filter(|_| mode != RenameMode::Replace) {
+        page_cache_flush_file(bf, k)?;
+    }
+    let r = bf.rename_as(sf, st, mode);
     for k in [&keys.0, &keys.1].into_iter().flatten() {
         forget_name(bf, k);
     }
+    if let (Ok(()), (Some(f), Some(t))) = (&r, &keys) { rekey_renamed(bf, f, t); }
     r
+}
+
+/// Set the times of `path` beneath `root` ([`FileSystem::set_times`]). Written bytes go out first, so their write-back does not stamp over them.
+pub fn vfs_set_times_beneath(root: &[u8], path: &[u8], atime: Option<u64>, mtime: Option<u64>) -> Result<(), FsErr> {
+    let (b, sub) = backend_or_not_found(path)?;
+    let floor = floor_in(root, path, sub);
+    mutate_checks(b, floor, false)?;
+    let key = mutate_key(b, sub, floor)?;
+    swapfile_guard(b, &key)?;
+    page_cache_flush_file(b, &key)?;
+    b.set_times(&key, atime, mtime)
 }
 
 /// Scratch name beside the target: 8.3 on every backend, and reserved.
@@ -168,6 +306,7 @@ pub fn vfs_replace_file(path: &[u8], data: &[u8]) -> Result<(), FsErr> {
     let (b, sub) = backend_or_not_found(path)?;
     // The kernel's own root: floor 0 is its authority.
     mutate_checks(b, 0, false)?;
+    name_ok(b, sub, NameOp::Write)?;
     let key = b.key_for(sub).ok_or(FsErr::Invalid)?;
     if let Ok(st) = b.stat(&key) {
         if st.is_dir { return Err(FsErr::IsDir); }
@@ -214,13 +353,16 @@ pub fn vfs_replace_file(path: &[u8], data: &[u8]) -> Result<(), FsErr> {
         if !cfg!(feature = "replace-no-fsync-canary") {
             b.fsync(&tkey)?;
         }
-        b.rename(tmp, sub)
+        let _turns = writers::hold_rename(b, &tkey, &key, false);
+        b.rename(tmp, sub)?;
+        forget_name(b, &key);
+        rekey_renamed(b, &tkey, &key);
+        Ok(())
     })();
     if let Err(e) = staged {
         let _ = b.unlink(&tkey);
         return Err(e);
     }
-    forget_name(b, &key);
     b.fsync(&key)
 }
 
@@ -270,6 +412,7 @@ pub(super) fn swapfile_guard_path(b: &'static dyn FileSystem, sub: &[u8], tree: 
 /// `Unsupported` if the backend cannot map a file to sectors. `Busy` if one is already pinned.
 pub fn vfs_swapfile_open(path: &[u8]) -> Result<(), FsErr> {
     let (b, sub) = backend_or_not_found(path)?;
+    name_ok(b, sub, NameOp::Write)?;
     let key = b.key_for(sub).ok_or(FsErr::Invalid)?;
     if let Ok(st) = b.stat(&key) {
         if st.is_dir { return Err(FsErr::IsDir); }
@@ -324,17 +467,87 @@ pub fn vfs_truncate(path: &[u8], len: u64) -> Result<(), FsErr> {
 pub fn vfs_truncate_beneath(root: &[u8], path: &[u8], len: u64) -> Result<(), FsErr> {
     let (b, sub) = backend_or_not_found(path)?;
     mutate_checks(b, floor_in(root, path, sub), false)?;
+    name_ok(b, sub, NameOp::Truncate)?;
     let key = mutate_key(b, sub, floor_in(root, path, sub))?;
-    swapfile_guard(b, &key)?;
+    // A writer that read the old size must not write there after the cut.
+    let _turn = writers::hold_name(b, &key);
+    set_size_in_turn(b, &key, len)
+}
+
+/// The caller has the file's turn, and read `key` in it.
+fn set_size_in_turn(b: &'static dyn FileSystem, key: &InodeKey, len: u64) -> Result<(), FsErr> {
+    swapfile_guard(b, key)?;
     // Only a cut below the file's size takes data away.
-    if DELETE_GATE.is_set() && b.stat(&key).is_ok_and(|st| len < st.size) {
+    if DELETE_GATE.is_set() && b.stat(key).is_ok_and(|st| len < st.size) {
         delete_ok(b, DeleteOp::Truncate)?;
     }
     // FAT32 rewrites the head behind the cache and leaves cached pages past the new end.
-    page_cache_flush_file(b, &key)?;
-    let r = b.truncate(&key, len);
-    page_cache_drop(b, Some(&key), 0);
+    page_cache_flush_file(b, key)?;
+    let r = b.truncate(key, len);
+    page_cache_drop(b, Some(key), 0);
     r
+}
+
+/// What an open descriptor names, for a call that may wait on the device with no lock of the table. Not the file's name, which can
+/// change meanwhile: where to read it. `Stale` once the last descriptor of the open is closed.
+#[derive(Clone, Copy)]
+pub struct OpenFile {
+    idx: u32,
+    ino: u64,
+    /// The size of a file whose bytes are held here, not on a backend.
+    held: Option<u64>,
+    appends: bool,
+}
+
+/// The next open has at least this number.
+#[cfg(test)]
+pub fn vfs_opens_reach(n: u64) {
+    let mut fs = FS.lock();
+    fs.next_ino = fs.next_ino.max(n as _);
+}
+
+/// `None` for a descriptor that is not open.
+pub fn fd_open_file<const N: usize>(table: &FdTableN<N>, fd: i32) -> Option<OpenFile> {
+    let e = fd_get(table, fd)?;
+    if e.inode_idx == NO_IDX || e.inode_idx as usize >= MAX_FILES { return None; }
+    let fs = FS.lock();
+    let n = &fs.inodes[e.inode_idx as usize];
+    Some(OpenFile { idx: e.inode_idx, ino: n.ino, held: (!n.backing.streaming).then_some(u64::from(n.size)), appends: e.flags & O_APPEND != 0 })
+}
+
+/// One open of a file, the same for every descriptor [`fd_dup`] made of it (a forked child's too) and another for each open.
+/// The low 16 bits are its slot in the table. Canary `open-id-per-fd-canary`: each duplicate is an open of its own.
+pub fn fd_open_id<const N: usize>(table: &FdTableN<N>, fd: i32) -> Option<u64> {
+    let e = fd_get(table, fd)?;
+    let slot = if cfg!(feature = "open-id-per-fd-canary") { fd as u16 } else { e.desc };
+    table.descs.get(e.desc as usize).map(|d| u64::from(d.opens) << 16 | u64::from(slot))
+}
+
+impl OpenFile {
+    fn now(&self) -> Option<InodeBacking> {
+        let fs = FS.lock();
+        let n = &fs.inodes[self.idx as usize];
+        (n.ino == self.ino).then_some(n.backing)
+    }
+
+    pub fn only_adds(&self) -> bool {
+        self.appends
+    }
+
+    pub fn stat(&self) -> Result<FileStat, FsErr> {
+        if let Some(size) = self.held { return Ok(FileStat::file(size, 0)); }
+        writers::look_open(|| self.now(), |b| b.fs.ok_or(FsErr::Invalid)?.stat(&b.key))
+    }
+
+    /// `Invalid` for a descriptor opened to append. Its holder may only add.
+    pub fn set_size(&self, len: u64) -> Result<(), FsErr> {
+        if self.appends && !cfg!(feature = "file-append-rewrites-canary") { return Err(FsErr::Invalid); }
+        if self.held.is_some() { return Err(FsErr::Unsupported); }
+        let (file, _turn) = writers::hold_open(|| self.now())?;
+        let b = file.fs.ok_or(FsErr::Unsupported)?;
+        mutate_checks(b, 0, false)?;
+        set_size_in_turn(b, &file.key, len)
+    }
 }
 
 /// Make `fd` durable. A proxy's dirty buffer is written first, then the backend's `fsync`.

@@ -44,9 +44,10 @@ mod fat32_dev {
         fn write_quiet(&self, sector: u64, count: u32, buf: &[u8]) -> Result<(), ()> {
             blkdev::write_quiet(sector, count, buf)
         }
-        fn write_run(&self, sector: u64, count: u32, buf: &[u8], preflush: bool, fua: bool) -> Result<(), ()> {
+        fn write_run(&self, sector: u64, count: u32, buf: &[u8], preflush: bool, fua: bool) -> Result<(), azos_drv_api::block::BlockError> {
             blkdev::write_run(sector, count, buf, preflush, fua)
         }
+        fn refused(&self) -> bool { blkdev::refused() }
         fn flush(&self) -> Result<(), azos_drv_api::block::FlushError> { blkdev::flush() }
         fn fua_commit(&self) -> bool { blkdev::fua_commit() }
         fn discard_supported(&self) -> bool { blkdev::DISCARD }
@@ -170,9 +171,11 @@ mod topology_paths;
 mod infsrv_paths;
 
 // The test devices that think in azvol blocks.
-#[cfg(test)]
+#[cfg(any(test, fuzzing))]
 #[macro_use]
 mod blk_units;
+#[cfg(any(test, fuzzing))]
+mod azvol_sparse;
 #[cfg(test)]
 mod azvol_format;
 #[cfg(test)]
@@ -193,12 +196,12 @@ mod capdir;
 // The `*_beneath` defaults of `FileSystem` for a backend that has not taken the floor.
 #[cfg(test)]
 mod beneath_defaults;
-// Where a directory listing resumes: `dir_cursor.rs`.
-#[allow(dead_code, reason = "cfg(test) exercises cursor iteration through host fixtures")]
-#[path = "../../../../crates/fs/src/dir_cursor.rs"]
-mod dir_cursor_impl;
+// Rename without replacing, exchange, times: `entry_ops.rs`.
 #[cfg(test)]
-mod dir_cursor;
+mod entry_ops;
+// Listings: whole batches, and cookies that hold while the directory changes: `listing.rs`.
+#[cfg(test)]
+mod listing;
 #[cfg(test)]
 mod crash_dump;
 // FAT32 files below the root, through the VFS: `subdirs.rs`.
@@ -210,6 +213,9 @@ mod dir_claim;
 // A write's hole is bounded and cleaned up on failure: `hole_write.rs`.
 #[cfg(test)]
 mod hole_write;
+// Every device read of the volume passes the F1 probe: `pi_probe.rs`.
+#[cfg(test)]
+mod pi_probe;
 // The bytes of a short name are validated: `name_bytes.rs`.
 #[cfg(test)]
 mod name_bytes;
@@ -218,11 +224,41 @@ mod name_bytes;
 mod alloc_peak;
 #[cfg(test)]
 mod truncate_grow;
+// A read or write in steps under one hold of the description's position: `transfer_run.rs`.
+#[cfg(test)]
+mod transfer_run;
+// The same runs copied straight to and from the caller: `transfer_direct.rs`.
+#[cfg(test)]
+mod transfer_direct;
+// One writer at a time per file, in the order they came: `file_writers.rs`.
+#[cfg(test)]
+mod file_writers;
+// The page cache's write-back and a write in one sector of a file: `sector_race.rs`.
+#[cfg(test)]
+mod sector_race;
+// An open file whose name went: `gone_name.rs`.
+#[cfg(test)]
+mod gone_name;
+// The reference a `Cap<File>` stores: `file_refs.rs`.
+#[cfg(test)]
+mod file_refs;
 // Low-severity hardening of the mount check, journal replay and listings: `fat_lows.rs`.
 #[cfg(test)]
 mod fat_lows;
 #[cfg(test)]
+mod fat_losses;
+// A read that fails is an error at every layer: `fat_read_errors.rs`.
+#[cfg(test)]
+mod fat_read_errors;
+#[cfg(test)]
+mod grow_claim;
+#[cfg(test)]
+mod late_write;
+#[cfg(test)]
 mod envelope_delete;
+// Names the gate reserves, such as the flight recorder's files: `name_gate.rs`.
+#[cfg(test)]
+mod name_gate;
 // Every mounted volume made durable (orderly power-off, `Power::sync`): `sync_all.rs`.
 #[cfg(test)]
 mod sync_all;
@@ -419,6 +455,13 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// `fs` mounted at `at`, whoever held the place before.
+#[cfg(test)]
+pub(crate) fn mounted_anew(at: &[u8], fs: &'static dyn vfs::FileSystem) {
+    let _ = vfs::vfs_unmount(at, false);
+    vfs::vfs_mount_fs(at, fs).expect("the mount table has room");
+}
+
 /// `vfs::init()`, exactly once per test binary, shared by every test module that needs the RAM
 /// mounts (`/`, `/tmp`).
 ///
@@ -455,6 +498,8 @@ fn swap_medium(img: Vec<u8>) {
 #[must_use]
 pub struct WriteThrough;
 pub fn write_through() -> WriteThrough {
+    // The last test may have left a volume whose flush failed. It writes nothing back.
+    if fat32::fat32_read_only() { let _ = fat32::fat32_unmount(fat32::Volume::assume_mounted()); }
     fat32::fat32_set_writeback(false).expect("switch to write-through");
     WriteThrough
 }
@@ -690,9 +735,8 @@ mod mount_tests {
     /// `op_type`.
     ///
     /// Modelled: plant a PENDING `OVERWRITE` entry via `disk_poke` (bypassing this driver, standing
-    /// in for a writer on ANOTHER hart) whose `fat_value` names a DIFFERENT, live file's chain. If
-    /// a redundant `fat32_mount()` replays it, that cluster is freed; if the early-out fires, it is
-    /// not.
+    /// in for a writer on ANOTHER hart). If a redundant `fat32_mount()` replays it, the entry
+    /// changes and the record goes; if the early-out fires, neither does.
     #[test]
     fn a_second_mount_while_already_mounted_does_not_replay_a_concurrent_overwrite() {
         let _g = serial();
@@ -700,20 +744,12 @@ mod mount_tests {
         let mut img = build(&g);
         const LIVE: u32 = 3;
         const EOC: u32 = 0x0FFF_FFFF;
-        set_fat(&mut img, &g, LIVE, EOC);
+        for c in [2, LIVE, 4] { set_fat(&mut img, &g, c, EOC); }
+        super::vfs_backend::put_dirent(&mut img, &g, 0, b"LIVE    TXT", LIVE, 1);
         load(img);
         assert_eq!(fat32::fat32_mount(), Ok(()), "the first mount must succeed on a clean volume");
 
-        // "JRNL", state=PENDING(1), op_type=OVERWRITE(5), cluster=4 (the
-        // "new" chain — unused by this test), fat_value=LIVE (the chain
-        // recovery would free), dir_sector=root's own sector (harmless to
-        // overwrite an unused slot in), dir_offset=64 (third dirent slot,
-        // unused by this fixture), size=999 (unchecked by this test).
-        // `JournalEntry` is `#[repr(C)]`, not packed: offsets below follow
-        // from `u32`/`u16` alignment after the 6-byte magic+state+op_type+pad
-        // header, and are cross-checked by the RED run (wrong offsets would
-        // make op_type parse as something other than OVERWRITE, and the
-        // "replay" branch below would never execute even without the fix).
+        // "JRNL", PENDING, OVERWRITE: slot 0 of the root, LIVE.TXT over the chain LIVE, gets the chain 4 and 9 bytes.
         let mut j = [0u8; SECTOR];
         j[0..4].copy_from_slice(b"JRNL");
         j[4] = 0x01;
@@ -721,8 +757,8 @@ mod mount_tests {
         j[8..12].copy_from_slice(&4u32.to_le_bytes());
         j[12..16].copy_from_slice(&LIVE.to_le_bytes());
         j[16..20].copy_from_slice(&(cluster_sector(&g, 2) as u32).to_le_bytes());
-        j[20..22].copy_from_slice(&64u16.to_le_bytes());
-        j[24..28].copy_from_slice(&999u32.to_le_bytes());
+        j[22..26].copy_from_slice(&9u32.to_le_bytes());
+        j[43..54].copy_from_slice(b"LIVE    TXT");
         fs_test_drivers::disk_poke(fat32::JOURNAL_SECTOR as u64, &j);
         // Drop the cache line for `JOURNAL_SECTOR` ONLY — see the
         // note on the sibling test above for why this specific line, and
@@ -731,15 +767,9 @@ mod mount_tests {
 
         assert_eq!(fat32::fat32_mount(), Ok(()), "a second mount while mounted must still report success");
 
-        let fat_sector = fs_test_drivers::disk_peek(g.rsvd as u64)
-            .expect("the FAT sector is readable");
-        let off = (LIVE as usize) * 4;
-        let entry = u32::from_le_bytes([
-            fat_sector[off], fat_sector[off + 1], fat_sector[off + 2], fat_sector[off + 3],
-        ]) & 0x0FFF_FFFF;
-        assert_eq!(entry, EOC,
-                   "a redundant mount must not replay the planted OVERWRITE entry — the live, \
-                    unrelated file's FAT entry must still read EOC, not freed");
+        assert_eq!(fat32::fat32_sync(), Ok(()));
+        assert_eq!(fs_test_drivers::disk_peek(fat32::JOURNAL_SECTOR as u64).map(|s| s[4]), Some(0x01), "another writer's record went");
+        assert_eq!(fat32::fat32_lookup_root(b"LIVE    TXT"), Ok((LIVE, 1)), "and must not replay it");
     }
 
     /// **U09-6 — mount must not read sector 0 through the OLD cache after a
@@ -787,13 +817,13 @@ mod mount_tests {
         let mut img = build(&g);
         const LIVE: u32 = 3;
         const EOC: u32 = 0x0FFF_FFFF;
-        set_fat(&mut img, &g, LIVE, EOC);
+        for c in [2, LIVE, 4] { set_fat(&mut img, &g, c, EOC); }
         super::vfs_backend::put_dirent(&mut img, &g, 0, b"LIVE    TXT", LIVE, 1);
 
-        // "JRNL", state=PENDING(1), op_type=OVERWRITE(5), cluster=4 (unused),
-        // fat_value=LIVE, dir_offset=64 (an EMPTY slot — NOT slot 0, where
-        // LIVE's real dirent lives).
-        let j = SECTOR;
+        // "JRNL", state=PENDING(1), op_type=OVERWRITE(5), cluster=4 (a sound
+        // chain), fat_value=LIVE, dir_offset=64 (an EMPTY slot — NOT slot 0,
+        // where LIVE's real dirent lives).
+        let j = fat32::JOURNAL_SECTOR as usize * SECTOR;
         img[j..j + 4].copy_from_slice(b"JRNL");
         img[j + 4] = 0x01;
         img[j + 5] = 5;
@@ -801,7 +831,8 @@ mod mount_tests {
         img[j + 12..j + 16].copy_from_slice(&LIVE.to_le_bytes());
         img[j + 16..j + 20].copy_from_slice(&(cluster_sector(&g, 2) as u32).to_le_bytes());
         img[j + 20..j + 22].copy_from_slice(&64u16.to_le_bytes());
-        img[j + 24..j + 28].copy_from_slice(&999u32.to_le_bytes());
+        img[j + 22..j + 26].copy_from_slice(&9u32.to_le_bytes());
+        img[j + 43..j + 54].copy_from_slice(b"LIVE    TXT");
         load(img);
 
         assert!(fat32::fat32_mount().is_ok(), "the volume itself is well formed");
@@ -814,6 +845,7 @@ mod mount_tests {
         assert_eq!(entry, EOC,
                    "a mismatched OVERWRITE entry must not free the cluster it names — LIVE's \
                     FAT entry must still read EOC");
+        assert!(fs_test_drivers::disk_peek(cluster_sector(&g, 2) as u64).unwrap()[64..96].iter().all(|&b| b == 0), "the empty slot was written");
     }
 
     /// **A hostile journal must not move a single FAT byte.**
@@ -834,9 +866,10 @@ mod mount_tests {
         // end-of-chain. That is what the attacker wants zeroed.
         const LIVE: u32 = 3;
         const EOC: u32 = 0x0FFF_FFFF;
-        set_fat(&mut img, &g, LIVE, EOC);
-        // LBA 1: "JRNL", state = PENDING(1), op_type = ALLOC(1), cluster = 3.
-        let j = SECTOR;
+        for c in [2, LIVE] { set_fat(&mut img, &g, c, EOC); }
+        super::vfs_backend::put_dirent(&mut img, &g, 0, b"LIVE    TXT", LIVE, 1);
+        // "JRNL", state = PENDING(1), op_type = ALLOC(1), cluster = 3.
+        let j = fat32::JOURNAL_SECTOR as usize * SECTOR;
         img[j..j + 4].copy_from_slice(b"JRNL");
         img[j + 4] = 0x01;
         img[j + 5] = 1;
@@ -1163,7 +1196,7 @@ mod write_path {
 
         let mut names: Vec<Vec<u8>> = Vec::new();
         let mut it = fat32::fat32_opendir(vol, b"/").expect("root must open");
-        while let Some(ent) = it.next() {
+        while let Some(ent) = it.next().expect("the directory reads") {
             names.push(ent.name[..ent.name_len as usize].to_vec());
         }
         assert!(
@@ -1370,9 +1403,9 @@ mod write_path {
     /// `fat32_open(O_TRUNC)` used to free the chain first and update the
     /// dirent second, with no journal spanning the gap. Fixed to journal it
     /// the same way `write_file_at_in`'s overwrite path already does: PENDING
-    /// -> dirent update -> free -> COMMITTED -> clear. This crashes AFTER
+    /// -> dirent update -> COMMITTED -> clear -> free. This crashes AFTER
     /// the dirent update lands (durable: the file already reads as empty)
-    /// but BEFORE the old chain's FAT entry is cleared, then proves recovery
+    /// but BEFORE the record is committed, then proves recovery
     /// finishes the free on remount.
     #[test]
     fn truncate_crash_before_the_old_chain_is_freed_still_frees_it_on_recovery() {
@@ -1392,8 +1425,8 @@ mod write_path {
         assert_eq!(old_size, 8);
 
         // Crash 2 writes into the truncate: journal PENDING (1) + the dirent
-        // update (1) both land; `fat32_free_chain`'s first FAT-copy write
-        // (the 3rd) never reaches the device.
+        // update (1) both land; the COMMITTED record (the 3rd) never reaches
+        // the device.
         let (_, writes_before_trunc) = fs_test_drivers::disk_stats();
         fs_test_drivers::disk_write_fail_after(writes_before_trunc + 2);
         let vol = fat32::Volume::assume_mounted();
@@ -2238,7 +2271,7 @@ mod vfs_open_close {
         // copy's data AND a root extension.
         let mut taken = Vec::new();
         while let Ok(c) = fat32::fat32_alloc_cluster() { taken.push(c); }
-        fat32::fat32_free_chain(taken.pop().expect("fixture: the volume had free clusters"));
+        fat32::fat32_free_chain(taken.pop().expect("fixture: the volume had free clusters")).expect("fixture: the free lands");
 
         let new_entry = b"THE PANIC THAT JUST HAPPENED\n";
         let cap = old_content.len() + 1;
@@ -2284,17 +2317,25 @@ mod vfs_open_close {
     // `dyn FileSystem`, through the trait so a signature mismatch would be
     // a compile error here, not just in `vfs.rs`.
 
-    /// A `write_at` at offset 0 on a file that does not exist yet creates
-    /// it (mirrors `fat32_open`'s `CREATE` flag), and `read_at` reads back
-    /// exactly what was written — the ordinary case, stated as a baseline
+    fn created(name: &[u8]) -> vfs::InodeKey {
+        use vfs::FileSystem;
+        let key = fat32::FAT32_FS.key_for(name).unwrap();
+        assert_eq!(fat32::FAT32_FS.create(&key), Ok(()));
+        key
+    }
+
+    /// `read_at` reads back
+    /// exactly what `write_at` wrote — the ordinary case, stated as a baseline
     /// before the offset/hole cases below.
     #[test]
-    fn fat32fs_write_at_creates_then_read_at_returns_it() {
+    fn fat32fs_write_read_roundtrip() {
         let _g = serial();
         fresh_volume();
         use vfs::FileSystem;
 
         let key = fat32::FAT32_FS.key_for(b"stream.txt").unwrap();
+        assert_eq!(fat32::FAT32_FS.write_at(&key, 0, b"hello world"), Err(vfs::FsErr::Stale));
+        let key = created(b"stream.txt");
         assert_eq!(fat32::FAT32_FS.write_at(&key, 0, b"hello world"), Ok(11));
 
         let mut buf = [0u8; 32];
@@ -2312,7 +2353,7 @@ mod vfs_open_close {
         fresh_volume();
         use vfs::FileSystem;
 
-        let key = fat32::FAT32_FS.key_for(b"seek.txt").unwrap();
+        let key = created(b"seek.txt");
         assert_eq!(fat32::FAT32_FS.write_at(&key, 0, b"0123456789"), Ok(10));
 
         let mut buf = [0u8; 4];
@@ -2332,7 +2373,7 @@ mod vfs_open_close {
         fresh_volume();
         use vfs::FileSystem;
 
-        let key = fat32::FAT32_FS.key_for(b"hole.txt").unwrap();
+        let key = created(b"hole.txt");
         assert_eq!(fat32::FAT32_FS.write_at(&key, 0, b"AB"), Ok(2));
         assert_eq!(fat32::FAT32_FS.write_at(&key, 10, b"Z"), Ok(1));
 
@@ -2353,7 +2394,7 @@ mod vfs_open_close {
         fresh_volume();
         use vfs::FileSystem;
 
-        let key = fat32::FAT32_FS.key_for(b"short.txt").unwrap();
+        let key = created(b"short.txt");
         assert_eq!(fat32::FAT32_FS.write_at(&key, 0, b"hi"), Ok(2));
 
         let mut buf = [0u8; 8];
@@ -2373,7 +2414,7 @@ mod vfs_open_close {
         fresh_volume();
         use vfs::FileSystem;
 
-        let key = fat32::FAT32_FS.key_for(b"append.txt").unwrap();
+        let key = created(b"append.txt");
         let mut off = 0u64;
         for chunk in [&b"AAAA"[..], &b"BB"[..], &b"CCCCCC"[..]] {
             let n = fat32::FAT32_FS.write_at(&key, off, chunk).unwrap();
@@ -2387,7 +2428,7 @@ mod vfs_open_close {
 }
 
 /// io_ring `OP_FSYNC` asks the backend that holds the file for a flush
-/// ticket (`kernel/src/boot/seams.rs`, `fsync_request_as`): FAT32 answers
+/// ticket (`kernel/src/boot/seams.rs`, `fsync_request`): FAT32 answers
 /// one, since its fsync is the volume's flush; tmpfs has no ticketed flush,
 /// so the seam syncs its file synchronously instead of handing out a FAT32
 /// ticket that says nothing about it.
@@ -2815,8 +2856,9 @@ mod durability {
         assert_eq!(after_power_cut(PATH).as_deref(), Some(RECORD));
     }
 
+    /// The device may have lost what the failed flush was for, so one that passes later claims nothing.
     #[test]
-    fn a_failed_flush_keeps_the_handle_dirty_and_a_retry_flushes() {
+    fn failed_flush_outlives_the_retry() {
         let _g = serial();
         fresh();
         disk_writeback();
@@ -2825,8 +2867,8 @@ mod durability {
         assert_eq!(fat32::fat32_write(f, RECORD), Ok(RECORD.len()));
         assert_eq!(fat32::fat32_fsync(f), Err(fat32::FsError::Io));
         disk_flush_mode(FlushMode::Ok);
-        assert_eq!(fat32::fat32_fsync(f), Ok(()));
-        assert_eq!(after_power_cut(PATH).as_deref(), Some(RECORD));
+        assert_eq!(fat32::fat32_fsync(f), Err(fat32::FsError::Io));
+        assert_eq!(after_power_cut(PATH), None);
     }
 
     #[test]
@@ -2838,7 +2880,7 @@ mod durability {
         disk_flush_mode(FlushMode::Io);
         assert_eq!(fat32::fat32_sync_checked(), Err(fat32::FsError::Io));
         assert_eq!(fat32::fat32_sync(), Err(()));
-        disk_flush_mode(FlushMode::Ok);
+        fresh();
         let _ = disk_events();
         assert_eq!(fat32::fat32_sync_checked(), Ok(()));
         assert_eq!(disk_events().last(), Some(&DiskEvent::Flush));
@@ -3626,9 +3668,8 @@ mod power_cut {
 
     /// **A write of n clusters reads the chain once** (FW): one
     /// 8 KiB `write` to a new file (16 clusters of 512 B) looks up O(n)
-    /// sectors in the cache: 80. Walking the chain from its first cluster
-    /// for every sector (16 * 15 / 2 = 120 FAT reads), and rewriting each
-    /// new cluster's end-of-chain mark, made it 200. Canary:
+    /// sectors in the cache. Walking the chain from its first cluster
+    /// for every one (16 * 15 / 2 = 120 FAT reads) made it more. Canary:
     /// `fw-chain-walk-canary`.
     #[test]
     fn a_write_of_n_clusters_reads_the_chain_once() {
@@ -3969,6 +4010,10 @@ mod power_cut {
 
     // Power cuts in a subdirectory: `power_cut/subdirs_cut.rs`.
     mod subdirs_cut;
+    // Power cuts while a file grows by runs of clusters: `power_cut/growth_cut.rs`.
+    mod growth_cut;
+    // One failed write or flush at each step, then a cut at each step: `power_cut/repair_cut.rs`.
+    mod repair_cut;
 
     #[test]
     fn s3_a_mount_marks_the_volume_dirty_and_an_unmount_clears_it() {
@@ -5843,6 +5888,14 @@ mod vfs_p2 {
     fn dos_stamps_become_unix_seconds() {
         // 2026-09-28 12:34:56 and 2000-02-29 23:59:58, from Python's calendar.timegm.
         assert_eq!(fat32::dos_to_unix(23868, 25692), 1_790_598_896);
+        // Backwards, over every day of the years a stamp has, at an hour that moves.
+        for day in 3652u64..54055 {
+            let s = day * 86_400 + day * 7919 % 86_400 / 2 * 2;
+            let (date, time) = fat32::unix_to_dos(s);
+            let want = s.min(4_354_819_198);
+            assert_eq!(fat32::dos_to_unix(date, time), want, "{s}");
+        }
+        assert_eq!(fat32::unix_to_dos(0), (33, 0), "before the first stamp");
         assert_eq!(fat32::dos_to_unix(10333, 49021), 951_868_798);
         // 2024-03-01 00:00:00: the leap day before it must count.
         assert_eq!(fat32::dos_to_unix(22625, 0), 1_709_251_200);
@@ -5855,8 +5908,8 @@ mod vfs_p2 {
     /// **readdir with a cookie** walks each kind of directory once, in
     /// order, and ends with `None`.
     ///
-    /// **Canary.** Return `Some(cookie)` instead of `Some(cookie + 1)` from
-    /// `TmpFs::readdir`: the walk never ends (bounded here) and repeats `a`.
+    /// **Canary.** Hand on `i as u64` instead of `i as u64 + 1` in
+    /// `TmpFs::readdir_each`: the walk never ends (bounded here) and repeats `a`.
     #[test]
     fn readdir_walks_with_a_cookie() {
         let _g = serial();
@@ -5927,7 +5980,7 @@ mod vfs_p2 {
         assert_eq!(vfs::vfs_stat(b"/fat/TWO.TXT").unwrap().size, 0);
         assert_eq!(vfs::vfs_rmdir(b"/fat/SUB"), Ok(()));
         assert!(vfs::vfs_stat(b"/fat/SUB").is_none(), "rmdir left the directory listed");
-        assert_eq!(vfs::vfs_rename(b"/fat/TWO.TXT", b"/tmp/two"), Err(FsErr::Invalid),
+        assert_eq!(vfs::vfs_rename(b"/fat/TWO.TXT", b"/tmp/two"), Err(FsErr::CrossDevice),
                    "a rename across mounts");
 
         let sf = vfs::vfs_statfs(b"/fat").unwrap();
@@ -6132,7 +6185,7 @@ mod full_root_create {
         // directory extension.
         let mut taken = Vec::new();
         while let Ok(c) = fat32::fat32_alloc_cluster() { taken.push(c); }
-        fat32::fat32_free_chain(taken.pop().expect("the volume had free clusters"));
+        fat32::fat32_free_chain(taken.pop().expect("the volume had free clusters")).expect("the free lands");
         assert_eq!(free_clusters(), 1, "fixture: one free cluster");
 
         assert_eq!(crate::root_io::write_file(b"BOOTMETAB  ", b"x"), Err(()));
@@ -6267,8 +6320,8 @@ mod full_root_create {
 
     /// The ordinals of the data-region writes `fat32_write(buf)` makes on a
     /// fresh file, from a dry run on its own fixture.
-    fn data_write_ordinals(buf: &[u8]) -> Vec<usize> {
-        let g = plain_volume();
+    fn data_write_ordinals(volume: fn() -> Geom, buf: &[u8]) -> Vec<usize> {
+        let g = volume();
         let f = open_new(b"/DRY.BIN");
         let w = writes_of(|| assert_eq!(fat32::fat32_write(f, buf), Ok(buf.len())));
         let _ = fat32::fat32_close(f);
@@ -6276,9 +6329,18 @@ mod full_root_create {
         w.iter().enumerate().filter(|(_, &s)| s >= data0).map(|(i, _)| i).collect()
     }
 
-    /// **A multi-sector write that fails part-way is a short write.** Three
-    /// sectors (three clusters at one sector per cluster); the second data
-    /// sector's write fails. The call answers `Ok(512)`, the handle's size
+    /// [`plain_volume`] with cluster 4 taken: a file's first two clusters are not neighbours, so they are two runs.
+    fn split_volume() -> Geom {
+        let g = plain_volume();
+        let first = fat32::fat32_alloc_cluster().expect("room");
+        assert_eq!(fat32::fat32_alloc_cluster(), Ok(first + 1));
+        fat32::fat32_free_chain(first).expect("the free lands");
+        g
+    }
+
+    /// **A write that fails between two runs is a short write.** Three
+    /// sectors in clusters 3, 5 and 6; the second run's write
+    /// fails. The call answers `Ok(512)`, the handle's size
     /// and position advance by 512, and those bytes become the file — they
     /// used to be lost behind `Err(Io)` with the handle unmoved, though they
     /// were on the device and their clusters linked.
@@ -6290,9 +6352,9 @@ mod full_root_create {
         let _g = serial();
         let _wt = crate::write_through();
         let buf: Vec<u8> = (0..3 * SECTOR).map(|i| (i % 251) as u8).collect();
-        let data = data_write_ordinals(&buf);
-        assert_eq!(data.len(), 3, "precondition: three data sectors");
-        let _geom = plain_volume();
+        let data = data_write_ordinals(split_volume, &buf);
+        assert_eq!(data.len(), 2, "precondition: two runs");
+        let _geom = split_volume();
         let f = open_new(b"/SHORT.BIN");
         disk_write_fail_nth(data[1] as u32);
         assert_eq!(fat32::fat32_write(f, &buf), Ok(SECTOR), "the bytes that landed");
@@ -6322,7 +6384,7 @@ mod full_root_create {
         let _g = serial();
         let _wt = crate::write_through();
         let buf = [0x5Au8; SECTOR];
-        let data = data_write_ordinals(&buf);
+        let data = data_write_ordinals(plain_volume, &buf);
         assert_eq!(data.len(), 1, "precondition: one data sector");
         let _geom = plain_volume();
         let free = free_clusters();
@@ -6468,7 +6530,8 @@ mod concurrent_fat_mutators {
         set_fat(&mut img, &g, 5, EOC);
         super::swap_medium(img);
         assert_eq!(fat32::fat32_mount(), Ok(()), "the fixture must mount");
-        let (a, ()) = race(fat32::fat32_alloc_cluster, || fat32::fat32_free_chain(5));
+        let (a, freed) = race(fat32::fat32_alloc_cluster, || fat32::fat32_free_chain(5));
+        assert_eq!(freed, Ok(()), "B frees its chain");
         assert_eq!(a, Ok(3), "A allocates the first free cluster");
         for copy in 0..2 {
             assert_eq!(fat_entry_copy(&g, copy, 3), EOC, "A's mark must land (copy {copy})");
@@ -6871,7 +6934,6 @@ mod herm_wave11 {
         put(&src, b"x");
         // A rename to a new name reuses the source's own slot, so a
         // full directory no longer refuses it.
-        let _ = FsErr::NoSpace;
         assert_eq!(crate::root_io::rename(&src, &n83(b"DST", b"BIN")), Ok(()));
         assert!(fat32::fat32_lookup_root(&src).is_err(), "the old name is gone");
         assert!(fat32::fat32_lookup_root(&n83(b"DST", b"BIN")).is_ok(), "the new name holds it");
@@ -7147,6 +7209,7 @@ mod herm_wave11 {
 /// real `fat32.rs` it already pulls in, instead of a second copy of both.
 #[cfg(fuzzing)]
 pub mod fuzz_entry {
+    pub use super::azvol_sparse::azvol_image;
     use super::fat32;
     use super::vfs::FileSystem as _;
 
@@ -7299,7 +7362,7 @@ pub mod fuzz_entry {
         }
         if let Ok(mut it) = fat32::fat32_opendir(vol, b"/") {
             let mut k = 0;
-            while let Some(e) = it.next() {
+            while let Ok(Some(e)) = it.next() {
                 assert!((e.name_len as usize) <= e.name.len());
                 // Open whatever the listing names, as a path, and read it.
                 let mut path = vec![b'/'];
@@ -7307,7 +7370,7 @@ pub mod fuzz_entry {
                 if e.is_dir {
                     if let Ok(mut sub) = fat32::fat32_opendir(vol, &path) {
                         let mut j = 0;
-                        while sub.next().is_some() && j < 64 { j += 1; }
+                        while matches!(sub.next(), Ok(Some(_))) && j < 64 { j += 1; }
                     }
                 } else if let Ok(f) = fat32::fat32_open(vol, &path, fat32::open_flags::READ) {
                     let mut chunk = [0u8; 4096];
@@ -8038,8 +8101,8 @@ mod fatcache {
                    "write_quiet outside FAT32's write path and the swap area");
         assert_eq!(discard, ["kernel/src/boot/boot_disk.rs", "kernel/src/boot/swap.rs"],
                    "a discard outside FAT32's released chains and the swap area");
-        assert_eq!(azvol_discard, ["crates/fs/src/azvol/volume.rs"],
-                   "azvol's freed blocks are discarded by the volume alone, through its partition device");
+        assert_eq!(azvol_discard, ["crates/fs/src/azvol/swap.rs", "crates/fs/src/azvol/volume.rs"],
+                   "azvol's freed blocks and its swap area are discarded through the volume's partition device alone");
         assert_eq!(boot_quiet, ["crates/drivers/block/src/blkdev.rs"], "a quiet boot device outside blkdev.rs");
         // Both queued devices are driven through the request layer; nothing
         // writes virtio-blk directly any more.
@@ -8430,19 +8493,19 @@ mod ro_stream {
         let n = vfs::vfs_read(&mut t, fd, buf.as_mut_ptr(), 8192);
         assert_eq!(&buf[..n.max(0) as usize], &new[..], "the rewrite, at its size");
 
-        // The block-layer write points the entry back at cluster 3 with 700 bytes.
+        // The block-layer write points the entry back at cluster 3 with 500 bytes: the freed chain ends there.
         let g = Geom::default();
         let root = cluster_sector(&g, 2) as u64;
         let mut dir = fs_test_drivers::disk_peek(root).unwrap();
         let at = dir.chunks(32).position(|e| &e[..11] == b"FRAG    BIN").unwrap() * 32;
         dir[at + 20..at + 22].copy_from_slice(&0u16.to_le_bytes());
         dir[at + 26..at + 28].copy_from_slice(&3u16.to_le_bytes());
-        dir[at + 28..at + 32].copy_from_slice(&700u32.to_le_bytes());
+        dir[at + 28..at + 32].copy_from_slice(&500u32.to_le_bytes());
         // Cluster 3 still holds the original bytes (only FAT links changed).
         fs_test_drivers::blkdev::write(root, 1, &dir).unwrap();
         assert_eq!(vfs::vfs_lseek(&mut t, fd, 0, vfs::SEEK_SET), 0);
         let n = vfs::vfs_read(&mut t, fd, buf.as_mut_ptr(), 8192);
-        assert!(n > 0 && n <= 700, "{n} bytes after the block-layer rewrite");
+        assert_eq!(n, 500, "after the block-layer rewrite");
         assert_eq!(buf[..64], (0..64).map(pat).collect::<Vec<u8>>()[..]);
         assert_eq!(vfs::vfs_close(&mut t, fd), 0);
     }
@@ -9362,8 +9425,9 @@ mod chain_walk_guards {
         let vol = fat32::Volume::assume_mounted();
         let mut it = fat32::fat32_opendir(vol, b"/").expect("opendir");
         let mut k = 0;
-        while it.next().is_some() && k < 100_000 { k += 1; }
+        while matches!(it.next(), Ok(Some(_))) && k < 100_000 { k += 1; }
         assert_eq!(k, 16, "the directory iterator went round the cycle");
+        assert!(matches!(it.next(), Err(fat32::FsError::Io)), "a chain that does not end is not the end of the directory");
         let mut out = vec![0u8; 64 * 1024];
         assert_eq!(fat32::fat32_read_chain(2, &mut out), SECTOR,
             "the chain read went round the cycle");
@@ -9403,7 +9467,7 @@ mod chain_walk_guards {
                 }
                 if let Ok(mut it) = fat32::fat32_opendir(fat32::Volume::assume_mounted(), b"/") {
                     let mut k = 0;
-                    while it.next().is_some() && k < 64 { k += 1; }
+                    while matches!(it.next(), Ok(Some(_))) && k < 64 { k += 1; }
                 }
             }
             let _ = tx.send(mounted);

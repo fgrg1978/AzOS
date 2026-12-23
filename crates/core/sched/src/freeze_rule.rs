@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Row 0 has no topology row, so a freeze always parks it.
 
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
 /// One bit per row. Row 0 is never set.
 pub const ROW_WORDS: usize = (azos_limits::MAX_TASKS + 1).div_ceil(64);
 
@@ -104,5 +106,89 @@ pub const fn cause_of(w: u32) -> Cause {
         2 => Cause::Event,
         3 => Cause::Call { from: (w >> 8) as u16 },
         _ => Cause::None,
+    }
+}
+
+/// One thaw, for the suspend sequence's records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// Wake source rooted at `root`.
+    Partial { root: u16 },
+    /// A call added `row`.
+    Widen { row: u16 },
+}
+
+pub const EVENTS: usize = 8;
+
+/// The thaws the suspend sequence has not taken yet, oldest first. A push into a full list drops the oldest.
+pub struct Events {
+    list: [Option<Event>; EVENTS],
+    n: usize,
+}
+
+impl Events {
+    pub const fn new() -> Self {
+        Events { list: [None; EVENTS], n: 0 }
+    }
+
+    pub fn any(&self) -> bool {
+        self.n != 0
+    }
+
+    pub fn push(&mut self, e: Event) {
+        if self.n == EVENTS {
+            let _ = self.take();
+        }
+        self.list[self.n] = Some(e);
+        self.n += 1;
+    }
+
+    pub fn take(&mut self) -> Option<Event> {
+        let e = self.list[0].take()?;
+        self.list.rotate_left(1);
+        self.n -= 1;
+        Some(e)
+    }
+}
+
+/// The wake that ends a suspend whole, from the moment its caller is named: an interrupt between that and the freeze counts.
+pub struct FullWake {
+    /// The suspend's caller; 0: none.
+    waker: AtomicU32,
+    seen: AtomicBool,
+}
+
+impl FullWake {
+    pub const fn new() -> Self {
+        FullWake { waker: AtomicU32::new(0), seen: AtomicBool::new(false) }
+    }
+
+    /// Forgets the last suspend's wake first: one that comes in between is kept.
+    pub fn arm(&self, tid: u32) {
+        self.seen.store(false, Ordering::Release);
+        self.waker.store(tid, Ordering::Release);
+    }
+
+    pub fn disarm(&self) {
+        self.waker.store(0, Ordering::Release);
+    }
+
+    /// An interrupt reached `owner`'s port. Whether it is a full wake.
+    /// Gate canary `freezer-irq-ignored-canary`: never.
+    #[inline]
+    pub fn delivered(&self, owner: u32) -> bool {
+        let hit = owner != 0 && owner == self.waker.load(Ordering::Acquire) && !cfg!(feature = "freezer-irq-ignored-canary");
+        if hit {
+            self.ring();
+        }
+        hit
+    }
+
+    pub fn ring(&self) {
+        self.seen.store(true, Ordering::Release);
+    }
+
+    pub fn seen(&self) -> bool {
+        self.seen.load(Ordering::Acquire)
     }
 }

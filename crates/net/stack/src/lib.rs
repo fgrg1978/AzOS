@@ -40,6 +40,11 @@ pub fn set_random_source(f: fn(&mut [u8]) -> bool) {
     RANDOM_SOURCE.set(f);
 }
 
+/// The boot source is installed: [`net_random_fill`] may be called.
+pub fn net_random_installed() -> bool {
+    RANDOM_SOURCE.is_set()
+}
+
 /// Draw from the kernel generator and return its seeded status.
 pub fn net_random_fill(buf: &mut [u8]) -> bool {
     let fill = RANDOM_SOURCE.get().expect("network entropy source must be installed before use");
@@ -49,7 +54,7 @@ pub fn net_random_fill(buf: &mut [u8]) -> bool {
 pub use socket::{
     socket_tcp_conn,
     socket_create, socket_bind, socket_connect,
-    socket_listen, socket_listen_bound, socket_accept,
+    socket_listen, socket_listen_bound, socket_listen_bound_backlog, socket_accept,
     socket_send, socket_recv, socket_close,
     SockAddr, socket_open,
     socket_create_owned, socket_accept_owned, socket_owner, socket_move_owner, socket_give_back, OwnerMove,
@@ -62,7 +67,7 @@ pub use ip::{Iface, IfIndex, Egress, Route, RouteError, MAX_IFS, PRIMARY_IF};
 
 pub use ipv6::{
     ipv6_init, ipv6_link_local, ipv6_ready, udpv6_send,
-    eui64_link_local, pseudo_checksum,
+    opaque_addr, pseudo_checksum,
     ETH_TYPE_IPV6, IPV6_HDR_SIZE,
 };
 
@@ -135,11 +140,11 @@ pub fn net_init() {
     // Keep an address configured before the probe (CONFIG.INI). Otherwise the QEMU default.
     if ip::iface_get(PRIMARY_IF).is_none() {
         ip::iface_configure(PRIMARY_IF, DEFAULT_IP, DEFAULT_MASK, DEFAULT_GATEWAY);
+        ip::iface_assume(PRIMARY_IF);
     }
     for nic in 0..nics {
         let mac = net_queue::mac(nic);
-        let ll = ipv6::eui64_link_local(&mac);
-        if ip::iface_attach(nic as u8, mac, ip::ETH_MTU as u16, ll).is_none() {
+        if ip::iface_attach(nic as u8, mac, ip::ETH_MTU as u16, link_local_of(&mac)).is_none() {
             azos_records::kprintln!("[NET] NIC {} left unused: NET_MAX_INTERFACES ({}) reached",
                 nic, MAX_IFS);
         }
@@ -153,6 +158,11 @@ pub fn net_init() {
     }
 }
 
+/// All zero until the entropy pool is seeded: an RFC 7217 identifier needs its key.
+fn link_local_of(mac: &[u8; 6]) -> [u8; 16] {
+    ipv6::opaque_addr(&ipv6::LINK_LOCAL_PREFIX, mac, 0).map_or([0; 16], |(a, _)| a)
+}
+
 fn primary_up() {
     let Some(cfg) = ip::iface_get(PRIMARY_IF).filter(|i| i.attached()) else { return };
     tcp::init(cfg.mac, cfg.ip);
@@ -163,6 +173,10 @@ fn primary_up() {
         cfg.ip[0], cfg.ip[1], cfg.ip[2], cfg.ip[3],
         cfg.gateway[0], cfg.gateway[1], cfg.gateway[2], cfg.gateway[3],
     );
+    if !ipv6::ipv6_ready() {
+        azos_records::kprintln!("[NET] IPv6 waits for a seeded entropy pool");
+        return;
+    }
     azos_records::kprintln!(
         "[NET] IPv6 link-local: {:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}:\
          {:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}",
@@ -176,12 +190,14 @@ fn primary_up() {
 pub fn net_nic_added(nic: usize) -> Option<IfIndex> {
     let primary_was_up = ip::iface_get(PRIMARY_IF).is_some_and(|i| i.attached());
     let mac = net_queue::mac(nic);
-    let ifindex = ip::iface_attach(nic as u8, mac, ip::ETH_MTU as u16, ipv6::eui64_link_local(&mac));
+    let ifindex = ip::iface_attach(nic as u8, mac, ip::ETH_MTU as u16, link_local_of(&mac));
     match ifindex {
         None => azos_records::kprintln!("[NET] NIC {} left unused: NET_MAX_INTERFACES ({}) reached", nic, MAX_IFS),
         Some(PRIMARY_IF) if !primary_was_up => primary_up(),
         Some(_) => {}
     }
+    // The adapter may come back with another MAC, and the peers still send to the last one.
+    if let Some(n) = ifindex { arp::announce(n); }
     ifindex
 }
 
@@ -252,7 +268,7 @@ fn net_poll_pass() -> bool {
             if let Some((hdr, payload)) = ethernet::parse(frame) {
                 match hdr.ethertype() {
                     ethernet::ETH_TYPE_ARP  => arp::handle(payload, &mac, &addr),
-                    ethernet::ETH_TYPE_IP   => ip::handle_wire(payload, &mac, &addr),
+                    ethernet::ETH_TYPE_IP   => ip::handle_wire(payload, &mac, &addr, &hdr.dst),
                     // IPv6 is one global address on the primary interface. Another link has no stack to deliver to.
                     ethernet::ETH_TYPE_IPV6 if ifindex == PRIMARY_IF =>
                         ipv6::ipv6_rx(payload, payload.len()),
@@ -405,9 +421,9 @@ pub fn net_info() {
         fired, late / tpus);
 }
 
-/// Set the primary address, mask, and gateway. A mask with a hole in it is refused and nothing changes.
-pub fn net_set_ip(ip: [u8; 4], mask: [u8; 4], gw: [u8; 4]) {
-    if !ip::iface_configure(PRIMARY_IF, ip, mask, gw) { return; }
+/// Set the primary address, mask, and gateway. `false`, and nothing changes: the mask has a hole in it, or a live machine keeps the address it has ([`Iface::keeps`]).
+pub fn net_set_ip(ip: [u8; 4], mask: [u8; 4], gw: [u8; 4]) -> bool {
+    if !ip::iface_configure(PRIMARY_IF, ip, mask, gw) { return false; }
     // TCP checksums the pseudo-header from its own copy. A later change (DHCP) has to update it, or every segment is dropped.
     tcp::set_our_ip(ip);
 
@@ -418,6 +434,12 @@ pub fn net_set_ip(ip: [u8; 4], mask: [u8; 4], gw: [u8; 4]) {
             arp::send_request(&link.mac, &ip, &gw);
         }
     }
+    true
+}
+
+/// Whether the primary address may not change now ([`Iface::held`]).
+pub fn net_address_held() -> bool {
+    ip::iface_get(PRIMARY_IF).is_some_and(|i| i.held())
 }
 
 /// One static route: `dest/plen` on `dev` (an interface name such as `"eth0"`), through `via`, or on-link when `via` is `0.0.0.0`.

@@ -144,20 +144,8 @@ pub fn decode(kind: u16, payload: &[u8]) -> Record<'_> {
 #[cfg(feature = "libsys")]
 pub fn map() -> Option<Region> {
     use azos_libsys as sys;
-    let cap = sys::cap_lookup(sys::ty::SHM.raw(), azos_abi::cap::SHM_KLOG_SEC);
-    if cap < 0 {
-        return None;
-    }
-    let mut info = [0u8; sys::SHM_INFO_BYTES];
-    if sys::shm_acquire_typed(cap as u32, &mut info) < 0 {
-        return None;
-    }
-    let pages = u32::from_le_bytes([info[0], info[1], info[2], info[3]]) as usize;
-    let va = sys::shm_map_typed(cap as u32);
-    if va <= 0 {
-        return None;
-    }
-    region_at(va as usize, pages * sys::PAGE_SIZE)
+    let (va, bytes) = sys::map_region(azos_abi::cap::SHM_KLOG_SEC).ok()?;
+    region_at(va as usize, bytes)
 }
 
 #[cfg(feature = "libsys")]

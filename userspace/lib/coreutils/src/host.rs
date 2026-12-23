@@ -61,13 +61,14 @@ pub struct Stat {
     pub writable: bool,
 }
 
-/// Longest entry name `readdir` returns.
+/// A buffer for any entry's name and a NUL.
 pub const NAME_MAX: usize = 256;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Entry {
     pub kind: Kind,
-    pub size: u32,
+    /// The cookie of the entry after this one. It stays good when this one is removed.
+    pub next: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,8 +120,6 @@ pub trait Host {
 
     /// The working directory the spawner gave, absolute.
     fn cwd(&self) -> &[u8];
-    /// Environment string `i` (`NAME=VALUE`).
-    fn env(&self, i: usize) -> Option<&[u8]>;
     /// Nanoseconds since the epoch, or `None` until a time source has set the clock.
     fn wall_ns(&self) -> Option<u64>;
 
@@ -132,8 +131,8 @@ pub trait Host {
     fn err(&mut self, bytes: &[u8]);
 
     fn stat(&mut self, path: &[u8]) -> Result<Stat, Error>;
-    /// Entry `index` of the directory, its name NUL-padded into `name`, or `None` past the last.
-    fn readdir(&mut self, path: &[u8], index: u32, name: &mut [u8; NAME_MAX]) -> Result<Option<Entry>, Error>;
+    /// The entry of the directory at `cookie` (0: the first), its name NUL-padded into `name`, or `None` past the last.
+    fn readdir(&mut self, path: &[u8], cookie: u64, name: &mut [u8; NAME_MAX]) -> Result<Option<Entry>, Error>;
     fn open(&mut self, path: &[u8], mode: Open) -> Result<Self::File, Error>;
     fn read(&mut self, file: &Self::File, buf: &mut [u8]) -> Result<usize, Error>;
     fn write(&mut self, file: &Self::File, buf: &[u8]) -> Result<usize, Error>;
@@ -144,5 +143,7 @@ pub trait Host {
     /// Remove an empty directory.
     fn rmdir(&mut self, path: &[u8]) -> Result<(), Error>;
     fn rename(&mut self, from: &[u8], to: &[u8]) -> Result<(), Error>;
+    /// Set the time of the last change, in nanoseconds since the Unix epoch.
+    fn set_mtime(&mut self, path: &[u8], ns: u64) -> Result<(), Error>;
     fn fs_info(&mut self, path: &[u8]) -> Result<FsInfo, Error>;
 }

@@ -30,7 +30,7 @@
 //! (`azos_syscall::exec_grant`, basis `BelowSecFloor`).
 //!
 //! Applied programs start because [`Staged::finish`] binds the SHA-256 of each
-//! to its own row (`azos_caps::seccomp::register_package_images`): the exec
+//! to its row (`azos_caps::seccomp::register_package_images`): the exec
 //! sites start only an image whose digest is bound, and a program swapped into
 //! `APPS/` after the apply has a digest nobody bound.
 
@@ -72,6 +72,16 @@ pub(super) fn note_boot(prior_unconfirmed: u32, max_attempts: u32, good: u32) {
 static FIRST_ROW: AtomicUsize = AtomicUsize::new(usize::MAX);
 static ROWS: AtomicUsize = AtomicUsize::new(0);
 
+/// Installed components this boot runs without because the staging volume did not give them back.
+static SKIPPED: AtomicUsize = AtomicUsize::new(0);
+
+/// A boot that runs without an installed component is not confirmed.
+#[cfg(feature = "boot-slots")]
+pub(super) fn boot_hold() -> Option<azos_ota::BootHold<'static>> {
+    (SKIPPED.load(Ordering::Acquire) != 0)
+        .then_some(azos_ota::BootHold { component: "package", why: "is installed and could not be put back after a failed upgrade" })
+}
+
 /// The decision ring and the console.
 struct Kernel;
 
@@ -108,7 +118,7 @@ pub(super) struct Staged {
 
 /// The first of the tail sectors the index marks and floors span: the last two
 /// banks of `PKG_INDEX_MARK_SECTORS` sectors of the reserved tail.
-const MARK_FIRST: u32 = crate::reserved_tail::TAIL_SECTORS - 2 * azos_limits::PKG_INDEX_MARK_SECTORS as u32;
+const MARK_FIRST: u32 = crate::reserved_tail::PKG_MARK_FIRST;
 // The marks must not share a sector with the topology counter floor, or each
 // write would clobber the other and the floor would silently read 0.
 const _: () = assert!(
@@ -138,7 +148,7 @@ impl azos_pkg::index::Tail for KernelTail {
         crate::reserved_tail::read(MARK_FIRST + sector as u32, out).is_ok()
     }
     fn write(&self, sector: usize, data: &[u8; 512]) -> bool {
-        crate::reserved_tail::write(MARK_FIRST + sector as u32, data).is_ok()
+        crate::reserved_tail::write(crate::reserved_tail::Whole::PkgMark(sector as u32), data).is_ok()
     }
     fn flush(&self) -> bool {
         azos_drv_block::blkdev::flush().is_ok()
@@ -196,6 +206,7 @@ pub(super) fn apply(topo: &mut Topology<'static>) -> Option<Staged> {
         }
     };
     let applied = judge(floor, |boot| pkg_apply::apply(&mut vol, topo, boot, &mut Kernel));
+    SKIPPED.store(applied.skipped, Ordering::Release);
     Some(Staged { vol, applied, floor })
 }
 
@@ -203,7 +214,7 @@ impl Staged {
     /// The kernel's check refused the candidate: end the trial, if this apply
     /// began one. The caller tries the signed topology again, without packages.
     pub(super) fn undo(mut self) {
-        kprintln!("[PKG] the kernel's admission refused the topology with {} package row(s): trial undone", self.applied.rows);
+        kprintln!("[PKG] the kernel's admission refused the topology with {} package row(s): trial undone", self.applied.rows + self.applied.filled);
         judge(self.floor, |boot| pkg_apply::undo(&mut self.vol, &self.applied, boot, &mut Kernel));
     }
 
@@ -213,7 +224,7 @@ impl Staged {
     pub(super) fn keep(self) {
         kprintln!(
             "[PKG] the signed topology is refused without the {} package row(s) too: the packages stay applied, on trial, and are merged by a boot that accepts it",
-            self.applied.rows
+            self.applied.rows + self.applied.filled
         );
     }
 
@@ -228,8 +239,8 @@ impl Staged {
         }
         let bound = bind(&a.images);
         kprintln!(
-            "[PKG] {} package(s) applied: {} row(s) merged into the topology, {} new{}",
-            a.packages, a.rows, a.fresh.len(),
+            "[PKG] {} package(s) applied: {} row(s) merged into the topology{}, {} new{}",
+            a.packages, a.rows + a.filled, if a.filled != 0 { " (in deferred rows)" } else { "" }, a.fresh.len(),
             if a.trial.is_some() { ", on trial until the boot is confirmed" } else { "" },
         );
         if !a.images.is_empty() {
@@ -238,29 +249,37 @@ impl Staged {
     }
 }
 
-/// Bind each program the apply admitted to the profile its own row gives it.
-/// The row is looked up in the published topology by the program's name; its
-/// kernel-hosted endpoint grants are the interfaces the profile lists
+/// Bind each program the apply admitted to the profile its row gives it: its
+/// own row, or the one of the image that leads its set, so a spawn, an `execve`
+/// and the autorun loader find that one row for any program of the set. The
+/// row's kernel-hosted endpoint grants are the interfaces the profile lists, and the
+/// package's metadata may have given calls of this program up
 /// ([`azos_caps::seccomp::package_profile`]). A program whose bytes are
 /// already bound by the build's tables (a package carrying a shipped ELF) is
 /// left to them: the shipped binding wins. Returns how many were bound.
 fn bind(images: &[AppliedImage]) -> usize {
     let Some(topo) = azos_topology::get() else { return 0 };
     let mut table: Vec<PackageImage> = Vec::new();
+    let mut bound = 0;
     for im in images {
         if azos_caps::seccomp::is_shipped_digest(&im.sha256) {
             kprintln!("[PKG] {} carries a shipped program: its shipped binding stands", core::str::from_utf8(&im.name).unwrap_or("?"));
             continue;
         }
-        let Ok(name) = core::str::from_utf8(&im.name) else { continue };
+        // One program under two file names of one set: one row and the same calls, or the apply refused it (`binding_conflict`).
+        if table.iter().any(|t| t.digest == im.sha256) {
+            bound += 1;
+            continue;
+        }
+        let Ok(name) = core::str::from_utf8(&im.row) else { continue };
         // A row named after a shipped image this build has no row for would hand
         // the SHIPPED binary the package's row (the key of its capabilities is
         // the name the build copied it under): not bound.
-        if azos_caps::seccomp::profile_named(&im.name).is_some() {
-            kprintln!("[PKG] {} is named after a shipped program: not bound", name);
+        if azos_caps::seccomp::profile_named(&im.row).is_some() {
+            kprintln!("[PKG] row {} is named after a shipped program: not bound", name);
             continue;
         }
-        let Some(row) = topo.tasks().iter().find(|r| r.name.as_bytes() == im.name.as_slice()) else { continue };
+        let Some(row) = im.row_in(topo) else { continue };
         let mut ifaces: Vec<u16> = Vec::new();
         for c in topo.caps_of(row).iter().filter(|c| c.kind == azos_abi::cap::CapKind::Endpoint) {
             if let Some((iface, _)) = azos_devif::parse_target(c.target.as_str()) {
@@ -272,20 +291,26 @@ fn bind(images: &[AppliedImage]) -> usize {
         // Held for the life of the boot, as the topology's own text is.
         let image: &'static str = Box::leak(alloc::string::String::from(name).into_boxed_str());
         let ifaces: &'static [u16] = Box::leak(ifaces.into_boxed_slice());
+        let syscalls: &'static [u16] = Box::leak(azos_abi::package::syscalls(im.syscalls.as_deref()).collect());
+        let ops: &'static [u16] = Box::leak(azos_abi::package::ops(im.ops.as_deref()).collect());
+        let Some(profile) = azos_caps::seccomp::package_profile(image, ifaces, syscalls, ops) else {
+            kprintln!("[PKG] {} declares a call past the ceiling: not bound", core::str::from_utf8(&im.name).unwrap_or("?"));
+            continue;
+        };
+        bound += 1;
         table.push(PackageImage {
             digest: im.sha256,
             package: im.package,
             owner: im.owner,
             below_floor: im.below_floor,
-            profile: azos_caps::seccomp::package_profile(image, ifaces),
+            profile,
         });
     }
-    let n = table.len();
-    if n != 0 && !azos_caps::seccomp::register_package_images(Box::leak(table.into_boxed_slice())) {
+    if bound != 0 && !azos_caps::seccomp::register_package_images(Box::leak(table.into_boxed_slice())) {
         kprintln!("[PKG] the package programs were already bound: none bound again");
         return 0;
     }
-    n
+    bound
 }
 
 /// Did a package bring topology row `name`?
@@ -293,7 +318,8 @@ fn is_package_row(name: &[u8]) -> bool {
     let Some(topo) = azos_topology::get() else { return false };
     let first = FIRST_ROW.load(Ordering::Acquire);
     let rows = ROWS.load(Ordering::Acquire);
-    first != usize::MAX && topo.tasks().iter().skip(first).take(rows).any(|r| r.name.as_bytes() == name)
+    let appended = first != usize::MAX && topo.tasks().iter().skip(first).take(rows).any(|r| r.name.as_bytes() == name);
+    appended || topo.tasks().iter().any(|r| r.filled && r.name.as_bytes() == name)
 }
 
 /// The directory of the program of row `name` when it is not on `/fat`: the

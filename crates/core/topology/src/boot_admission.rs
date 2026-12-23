@@ -13,8 +13,8 @@
 
 use azos_decision::{Rule, Verdict};
 
-use crate::deadline::{profile_density, Booking, LevelOrder, Report, RT_BAND_THRESHOLD};
-use crate::{AdmissionError, DeadlineRefusal, TaskSpec, Topology};
+use crate::deadline::{profile_density, Booking, LevelOrder, Report, MAX_BOOKINGS, RT_BAND_THRESHOLD};
+use crate::{AdmissionError, DeadlineRefusal, RowKind, TaskSpec, Topology};
 
 /// One decision record the boot admission writes: the arguments of
 /// `azos_decision::record`.
@@ -87,22 +87,46 @@ impl DeadlineStep {
 /// `DeadlineRefusal::record_row`), then, when some row was placed,
 /// `RtBandCap` (subject = `ncpus`; `placed`, the cap, the row refused or 0).
 ///
-/// With [`deadline_step_booked`], `irq` is the IRQ thread's share ([`irq_booking`]), booked on its CPU
-/// before any row is placed, so no row order can leave the thread without the
+/// With [`deadline_step_booked`], `irq` is the shared interrupt thread's share ([`irq_booking`]). It and the share of every
+/// `[irq_thread.CLASS]` row are booked on their CPUs before any row is placed, so no row order can leave a thread without the
 /// room its reservation asks for at run time. When the rows are refused with
-/// it and would be admitted without it, one more record, `IrqInline` (Refuse,
-/// cause `Booking`), names the share as the reason.
+/// them and would be admitted without them, one more record, `IrqInline` (Refuse,
+/// cause `Booking`), names the share as the reason. An `[irq_thread.CLASS]` row on a CPU this machine does not have, or in a kernel
+/// whose lines are not threaded, is refused: it asks for a guarantee nobody would give.
 pub fn deadline_step(topo: &Topology<'_>, ncpus: usize, order: LevelOrder, classes: &[u8]) -> DeadlineStep {
     deadline_step_booked(topo, ncpus, order, classes, None)
 }
 
-/// [`deadline_step`] with the IRQ thread's share booked first.
+/// [`deadline_step`] with the shared interrupt thread's share booked first.
 pub fn deadline_step_booked(topo: &Topology<'_>, ncpus: usize, order: LevelOrder, classes: &[u8], irq: Option<Booking>) -> DeadlineStep {
-    let irq = irq.filter(|_| !cfg!(feature = "irq-book-skipped-canary"));
-    let mut step = step_with(topo, ncpus, order, classes, irq);
+    deadline_step_threaded(topo, ncpus, order, classes, irq, azos_limits::IRQ_THREADED)
+}
+
+/// [`deadline_step_booked`] with Kconfig `IRQ_THREADED` as an argument.
+pub fn deadline_step_threaded(
+    topo: &Topology<'_>, ncpus: usize, order: LevelOrder, classes: &[u8], irq: Option<Booking>, threaded: bool,
+) -> DeadlineStep {
+    let rows = topo.irq_threads();
+    if rows.iter().any(|r| !threaded || r.cpu as usize >= ncpus) {
+        let refused = Receipt {
+            rule: Rule::DeadlineAdmission, verdict: Verdict::Refuse, subject: ncpus as u32, numbers: [0, topo.tasks().len() as u64, 0],
+        };
+        let outcome = DeadlineOutcome::Refused(AdmissionError::BadRow(RowKind::IrqThread));
+        return DeadlineStep { outcome, receipts: [Some(refused), None, None] };
+    }
+    let mut list = [Booking { cpu: 0, runtime_us: 0, period_us: 0, level: 0, band: false }; MAX_BOOKINGS];
+    let mut n = 0;
+    if !cfg!(feature = "irq-book-skipped-canary") {
+        for (slot, b) in list.iter_mut().zip(irq.into_iter().chain(rows.iter().map(|r| r.booking()))) {
+            *slot = b;
+            n += 1;
+        }
+    }
+    let bookings = &list[..n];
+    let mut step = step_with(topo, ncpus, order, classes, bookings);
     let refused = matches!(step.outcome, DeadlineOutcome::Refused(_) | DeadlineOutcome::BandRefused(..));
-    if let (true, Some(b)) = (refused, irq) {
-        let alone = step_with(topo, ncpus, order, classes, None);
+    if let (true, Some(b)) = (refused, bookings.first()) {
+        let alone = step_with(topo, ncpus, order, classes, &[]);
         if matches!(alone.outcome, DeadlineOutcome::Admitted(_)) {
             let rc = irq_inline_receipt(b.cpu as u32, 0, InlineCause::Booking, rt_rows(topo), true);
             step.receipts[2] = Some(rc);
@@ -111,14 +135,14 @@ pub fn deadline_step_booked(topo: &Topology<'_>, ncpus: usize, order: LevelOrder
     step
 }
 
-fn step_with(topo: &Topology<'_>, ncpus: usize, order: LevelOrder, classes: &[u8], irq: Option<Booking>) -> DeadlineStep {
+fn step_with(topo: &Topology<'_>, ncpus: usize, order: LevelOrder, classes: &[u8], bookings: &[Booking]) -> DeadlineStep {
     let rows = topo.tasks().len() as u64;
     let cpus = ncpus as u32;
     if let Err(e) = core_class_check(topo, classes) {
         let refused = Receipt { rule: Rule::DeadlineAdmission, verdict: Verdict::Refuse, subject: cpus, numbers: [0, rows, e.record_row()] };
         return DeadlineStep { outcome: DeadlineOutcome::Refused(AdmissionError::Deadline(e)), receipts: [Some(refused), None, None] };
     }
-    let r = match topo.deadline_admission_booked(ncpus, order, irq) {
+    let r = match topo.deadline_admission_booked(ncpus, order, bookings) {
         Ok(r) => r,
         Err(e) => {
             let row = if let AdmissionError::Deadline(d) = &e { d.record_row() } else { 0 };
@@ -232,13 +256,16 @@ pub fn neverallow_receipt(e: &AdmissionError) -> Option<Receipt> {
 }
 
 /// The record of an install-time refusal of a row with `isolated = true` and
-/// no CPU (`Deadline(IsolatedWithoutCpu)`): the boot admission's rule,
+/// no CPU (`Deadline(IsolatedWithoutCpu)`) or of an EDF class's row without a
+/// profile (`Deadline(EdfWithoutProfile)`): the boot admission's rule,
 /// subject = `ncpus`, `[0, 0, row + 1]` (the refused topology is already gone,
 /// so no row count). The row index plus one sits in the low 32 bits and
 /// nothing above them: a reason in bits 32.. would read as a run-time
 /// reservation's refusal (`ProvenanceRecord::is_rt_refusal`).
-pub fn isolated_without_cpu_receipt(e: &AdmissionError, ncpus: usize) -> Option<Receipt> {
-    let AdmissionError::Deadline(DeadlineRefusal::IsolatedWithoutCpu { task }) = e else { return None };
+pub fn undeclared_row_receipt(e: &AdmissionError, ncpus: usize) -> Option<Receipt> {
+    let AdmissionError::Deadline(
+        DeadlineRefusal::IsolatedWithoutCpu { task } | DeadlineRefusal::EdfWithoutProfile { task },
+    ) = e else { return None };
     Some(Receipt {
         rule: Rule::DeadlineAdmission,
         verdict: Verdict::Refuse,
@@ -280,8 +307,7 @@ pub enum InlineCause {
     Bind(u32),
     /// A line registered after the thread started was refused its bind.
     LateBind(u32),
-    /// The ISA threads no kernel line (x86_64: the IOAPIC loses an edge
-    /// raised while its entry is masked).
+    /// The ISA threads no kernel line.
     NoThread,
     /// Boot admission could not book the thread's share beside the
     /// real-time rows: they were refused with it and fit without it.
@@ -312,7 +338,7 @@ impl InlineCause {
     }
 }
 
-/// The IRQ thread's share as boot admission books it on `cpu`: its Kconfig
+/// The shared interrupt thread's share as boot admission books it on `cpu`: its Kconfig
 /// budget of its period at its priority, in the band when that priority is.
 /// `None` unless the kernel threads its lines (`IRQ_THREADED`, and the ISA
 /// threads one: `threads_lines`) and a refused thread would stop the boot

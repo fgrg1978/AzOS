@@ -5,8 +5,9 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-pub const API_LEVEL: u16 = 3;
+pub const API_LEVEL: u16 = 4;
 
+pub mod irq_time;
 pub mod sc;
 pub mod rt_core;
 pub mod pi_attr;

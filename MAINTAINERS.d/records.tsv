@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # records: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
 crates/core/{records,decision,trace,inspect,ktest,chaos}/**	records
-kernel/src/boot/{inspect,inspect_metrics,inspect_views,klog_region,chaos,ext_ktests,asym_ktests}.rs	records
+kernel/src/boot/{inspect,inspect_metrics,inspect_views,klog_region,chaos,ext_ktests,asym_ktests,pt_ktests}.rs	records
 kernel/src/ktest.rs	records
+kernel/src/ktest/**	records
 kernel/src/tasks/decision_console.rs	records
 userspace/services/{decisd,why,tracectl,audref}/**	records
 userspace/lib/{decisions,inspect,audit}/**	records

@@ -11,6 +11,10 @@ azos_abi = { path = "../../../crates/core/abi" }
 # Kconfig SENSOR_IMU_HZ / SENSOR_SLOW_HZ: how old a sensor sample may be.
 azos_limits = { path = "../../../crates/core/limits" }
 
+# Host-suite canary of the shared stop (tests/host/behavior-tests), never enabled by a build.
+[features]
+stop-unconfirmed-canary = []
+
 [profile.release]
 opt-level = "s"
 lto = true

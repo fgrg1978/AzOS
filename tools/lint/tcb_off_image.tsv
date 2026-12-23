@@ -3,6 +3,7 @@
 # Crates of tools/lint/tcb_check.sh that never link into the kernel image: CRATE<TAB>reason.
 libsys	ring-3 ABI wrapper, linked into userspace ELFs
 libsys-macros	proc-macro of libsys, host-built
+rt-core	the native runtime core of libsys and stdrt, linked into userspace ELFs
 stdrt	the SDK's std port layer, linked into userspace ELFs
 idl-macros	host-built proc-macro
 azos-config	build-time Kconfig reader

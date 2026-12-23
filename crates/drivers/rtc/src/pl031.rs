@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! ARM PrimeCell PL031 (`arm,pl031`): a free-running 32-bit counter of seconds. A write to `RTCLR` loads it and the count continues. Bit 0 of `RTCCR` starts it.
-//! Match and interrupt registers are not touched. Seconds since the epoch fit until 2106-02-07. A later time is [`Error::Range`].
+//! An alarm loads `RTCMR` and unmasks the interrupt: it fires when the counter reaches the match value, once. A counter that has passed it fires after 2^32 seconds, so an alarm one second ahead is checked against the counter after it is armed. Seconds since the epoch fit until 2106-02-07. A later time is [`Error::Range`].
 
-use crate::{Error, Rtc};
+use crate::{Alarm, Error, Rtc};
 use azos_drvkit::Mmio;
 
 pub const RTCDR: usize = 0x000;
+pub const RTCMR: usize = 0x004;
 pub const RTCLR: usize = 0x008;
 pub const RTCCR: usize = 0x00c;
+pub const RTCIMSC: usize = 0x010;
+pub const RTCMIS: usize = 0x018;
+pub const RTCICR: usize = 0x01c;
 /// PrimeCell peripheral ID 0 and 1 (part number), then the four cell ID bytes.
 const PERIPH_ID0: usize = 0xfe0;
 const PERIPH_ID1: usize = 0xfe4;
@@ -48,5 +52,38 @@ impl<M: Mmio> Rtc for Pl031<M> {
             self.m.write32(RTCCR, 1);
         }
         Ok(())
+    }
+}
+
+impl<M: Mmio> Alarm for Pl031<M> {
+    fn set_alarm(&mut self, unix_secs: u64) -> Result<(), Error> {
+        let at = u32::try_from(unix_secs).map_err(|_| Error::Range)?;
+        if unix_secs <= self.read()? {
+            return Err(Error::Range);
+        }
+        self.m.write32(RTCIMSC, 0);
+        self.m.write32(RTCMR, at);
+        self.m.write32(RTCICR, 1);
+        self.m.write32(RTCIMSC, 1);
+        if self.m.read32(RTCDR) >= at && !cfg!(feature = "rtc-late-arm-canary") {
+            self.clear_alarm()?;
+            return Err(Error::Range);
+        }
+        Ok(())
+    }
+
+    fn clear_alarm(&mut self) -> Result<(), Error> {
+        self.m.write32(RTCIMSC, 0);
+        self.m.write32(RTCICR, 1);
+        Ok(())
+    }
+
+    fn alarm_irq(&mut self) -> Result<bool, Error> {
+        if self.m.read32(RTCMIS) & 1 == 0 {
+            return Ok(false);
+        }
+        self.m.write32(RTCIMSC, 0);
+        self.m.write32(RTCICR, 1);
+        Ok(true)
     }
 }

@@ -68,6 +68,9 @@ use super::world::off;
 use crate::ext::mitigations::{GUEST_EXIT_CLRBHB, GUEST_EXIT_LOOP_MASK, GUEST_EXIT_SMC_WA3, SMCCC_ARCH_WORKAROUND_3};
 use super::{Availability, Reason, ABI_VERSION, HVC_ENTER, HVC_FLUSH, HVC_INFO, HVC_PROBE, PROBE_MAGIC};
 
+/// The largest Cache Writeback Granule the architecture allows (`CTR_EL0.CWG`).
+const MMUOFF_BYTES: usize = 2048;
+
 global_asm!(r#"// The kernel is built soft-float (no FP in Rust code), but the world switch moves the
 // FP and SIMD registers of the host and the guest: the assembler is told they exist.
 .arch_extension fp
@@ -702,8 +705,10 @@ azos_hv_run_guest:
     ldp     x29, x30, [sp], #112
     ret
 
-.section .data
-.balign 16
+// Written with the MMU off and read after an invalidate: alone in a granule, so
+// no neighbour's write-back covers it and the invalidate loses nothing.
+.section .data.azos_hv_mmuoff, "aw"
+.balign {mmuoff}
 .globl azos_hv_trap
 azos_hv_trap:
     .quad   0                       // ESR_EL2 of the last trap the stub parked on
@@ -711,7 +716,7 @@ azos_hv_trap:
 .globl azos_hv_state
 azos_hv_state:
     .byte   0                       // 1 once the trampoline kept EL2 (set at MMU off)
-.balign 8
+.balign {mmuoff}
 .text
 "#,
     azhv_hi = const (HVC_PROBE >> 16) as u16,
@@ -757,6 +762,7 @@ azos_hv_state:
     esr = const off::ESR,
     far = const off::FAR,
     hpfar = const off::HPFAR,
+    mmuoff = const MMUOFF_BYTES,
     bhb = const off::BHB,
     bhb_smc = const GUEST_EXIT_SMC_WA3.trailing_zeros(),
     bhb_insn = const GUEST_EXIT_CLRBHB.trailing_zeros(),
@@ -777,8 +783,13 @@ extern "C" {
 
 /// Did the boot path keep EL2: the byte the trampoline sets.
 pub(super) fn availability() -> Availability {
-    // SAFETY: a byte in `.data`, written once with the MMU off before any Rust runs.
-    if unsafe { azos_hv_state.load(Ordering::Relaxed) } == 1 {
+    // SAFETY: nothing writes the granule through a cacheable mapping, so the clean writes nothing back.
+    // The byte is written once with the MMU off, before any Rust runs.
+    let kept = unsafe {
+        crate::cache::dcache_clean_and_invalidate(core::ptr::addr_of!(azos_hv_trap) as usize, MMUOFF_BYTES);
+        azos_hv_state.load(Ordering::Relaxed)
+    };
+    if kept == 1 {
         Availability::Resident
     } else {
         Availability::Absent(Reason::EntryEl1)
@@ -787,8 +798,9 @@ pub(super) fn availability() -> Availability {
 
 /// `ESR_EL2` and `ELR_EL2` of the last trap the stub parked a PE on, if any.
 pub(super) fn last_trap() -> Option<(u64, u64)> {
-    // SAFETY: two words in `.data`, written by the parked PE.
+    // SAFETY: as in `availability`. The two words are written by the parked PE.
     let (esr, elr) = unsafe {
+        crate::cache::dcache_clean_and_invalidate(core::ptr::addr_of!(azos_hv_trap) as usize, MMUOFF_BYTES);
         (azos_hv_trap[0].load(Ordering::Relaxed), azos_hv_trap[1].load(Ordering::Relaxed))
     };
     if esr == 0 && elr == 0 { None } else { Some((esr, elr)) }
@@ -854,13 +866,14 @@ pub(super) fn flush(vmid: u16) {
 /// Run the guest of `block` until it stops.
 ///
 /// # Safety
-/// `block` is a [`Block`](super::world::Block) in the kernel's own memory (the
-/// linear map reaches it from its physical address), which the caller cleaned
-/// to the point of coherency before and invalidates after; EL2 is resident;
-/// the caller runs with interrupts masked on the CPU it prepared the entry for
-/// (the control registers, the redistributor).
+/// `block` is a [`Block`](super::world::Block) in the kernel's image or linear
+/// map, which the caller cleaned to the point of coherency before and
+/// invalidates after; EL2 is resident; the caller runs with interrupts masked
+/// on the CPU it prepared the entry for (the control registers, the
+/// redistributor).
 pub(super) unsafe fn run_guest(block: *mut super::world::Block) {
-    let pa = (block as u64) & !crate::mmu::KERNEL_VA_OFFSET;
+    // An image static: in a slid image its address is not the linear map's.
+    let pa = crate::mmu::kaslr::kva_to_pa(block as u64);
     // SAFETY: the contract above; the wrapper preserves the callee-saved
     // registers, the stub the host's EL1 state and floating point. The block
     // escapes into the call as a pointer, so the compiler assumes it changes.

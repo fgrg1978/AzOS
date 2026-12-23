@@ -96,7 +96,7 @@ fn port_kind<C: ConfigSpace>(cfg: &C, bdf: Bdf, pcie_at: u16) -> u8 {
     (cfg.read16(bdf, pcie_at + 2) >> 4 & 0xf) as u8
 }
 
-fn is_bridge<C: ConfigSpace>(cfg: &C, f: &FunctionInfo) -> bool {
+pub(crate) fn is_bridge<C: ConfigSpace>(cfg: &C, f: &FunctionInfo) -> bool {
     cfg.read8(f.bdf, OFF_HEADER_TYPE) & HEADER_TYPE_MASK == HEADER_TYPE_BRIDGE
 }
 
@@ -160,6 +160,12 @@ pub fn isolation_groups<C: ConfigSpace>(cfg: &mut C, funcs: &[Option<FunctionInf
     for i in 0..n {
         out[i] = find(out, i) as u16;
     }
+}
+
+/// The buses behind `f`, secondary to subordinate. `None`: no bridge, or one that leads nowhere.
+pub fn bridge_buses<C: ConfigSpace>(cfg: &C, f: &FunctionInfo) -> Option<(u8, u8)> {
+    let buses = (cfg.read8(f.bdf, OFF_SECONDARY_BUS), cfg.read8(f.bdf, OFF_SUBORDINATE_BUS));
+    (is_bridge(cfg, f) && buses.0 != 0 && buses.0 <= buses.1).then_some(buses)
 }
 
 /// Requester ids that DMA from behind a PCIe-to-PCI bridge may carry and no enumerated function owns: the bridge may tag a

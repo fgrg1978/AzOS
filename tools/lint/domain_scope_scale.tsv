@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# The server (P3) scale budget: every ceiling that has to move together for a large machine.
+# Read by tools/lint/domain_scope_limits.py and printed in Documentation/domain-matrix.md.
+# symbol<TAB>area that raises it<TAB>target<TAB>status<TAB>basis<TAB>why
+# target: the range maximum a server build must be able to configure, or `open` while no number is decided.
+# status: ok (the range reaches the target) or gap (it does not yet); the lint fails when the status is wrong.
+# basis: owner (a decision of the owner) or proposed (domains, for the area guardian to confirm or change).
+NR_CPUS	sched	1024	gap	owner 07-12	ABI 1.0 is sized for up to 1024 CPUs; every per-CPU table follows this symbol
+RAM_SIZE	mm	4194304	ok	owner 07-12	multi-TiB RAM (value in MiB: 4 TiB); frame tables and zone limits follow it
+IOMMU_DOMAINS	pci-virtio	256	gap	proposed	one domain per tenant VM or SR-IOV function; the limit of 16 stops a server before its CPUs do
+NVME_QUEUES	block	64	gap	proposed	one queue pair per CPU up to a cap; follows NR_CPUS
+NVME_QUEUE_DEPTH	block	1024	gap	proposed	a deep queue keeps a fast device busy; the NVMe queue entry count allows far more
+MAX_TASKS	sched	65536	gap	proposed	tasks of a server hosting many services
+IPC_ENDPOINTS	ipc	open	gap	-	255 endpoints is a desktop number; the target follows the service count of a server image
+MAX_MEMOBJS	mm	open	gap	-	256 memory objects bound a server's shared mappings; the target follows the service count
+MM_REGIONS_PER_SPACE	mm	open	ok	-	the range reaches 256 regions per address space; a database or JVM needs more
+TCP_MAX_CONNS	net-stack	65536	ok	proposed	connections of a server; the range already reaches it
+MAX_SOCKETS	net-stack	65536	ok	proposed	sockets of a server; the range already reaches it
+PT_POOL_PAGES	mm	8192	ok	proposed	the pool the boot sizes from RAM and the stack window is refused above it, with or without a key; 4 TiB, 1024 CPUs and 65536 tasks need about 6300

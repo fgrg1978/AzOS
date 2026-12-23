@@ -64,8 +64,8 @@ pub struct Queue {
     tx: BytesProducer,
     /// Interface MAC. Source of every frame sent.
     pub mac: [u8; 6],
-    stash: Stash,
-    slot: [u8; nq::SLOT_PAYLOAD],
+    stash: &'static mut Stash,
+    slot: &'static mut [u8; nq::SLOT_PAYLOAD],
 }
 
 /// Why the row's queue stays unused.
@@ -97,12 +97,16 @@ impl Queue {
         let (Some(rx), Some(tx)) = (region(bytes), region(bytes)) else { return Err(Unused::NoMemory) };
         let rings = sys::device::nicq_attach(queue, rx, tx, bytes).map_err(Unused::Refused)?;
         let (rx, tx, mac) = (rings.rx(), BytesProducer::new(rings.tx()), rings.mac());
-        Ok(Queue { rings, rx, tx, mac, stash: Stash::new(), slot: [0; nq::SLOT_PAYLOAD] })
+        // The daemon opens one queue and owns its buffers until exit.
+        static STASHED: sys::Claim<Stash> = sys::Claim::new(Stash::new());
+        static SLOT: sys::Claim<[u8; nq::SLOT_PAYLOAD]> = sys::Claim::new([0; nq::SLOT_PAYLOAD]);
+        let (Some(stash), Some(slot)) = (STASHED.take(), SLOT.take()) else { return Err(Unused::NoMemory) };
+        Ok(Queue { rings, rx, tx, mac, stash, slot })
     }
 
     /// One receive-ring item. A frame is copied into `out`; a completion comes back as its descriptor. `None` if the ring is empty.
     fn pop(&mut self, out: &mut [u8]) -> Option<Item> {
-        let (step, info) = self.rx.try_pop(&mut self.slot);
+        let (step, info) = self.rx.try_pop(self.slot);
         if step == RingStep::Blocked {
             return None;
         }
@@ -163,7 +167,7 @@ impl Queue {
             return;
         }
         if let RingSleep::Wait { addr, expected } = self.rx.consumer_sleep() {
-            let _ = sys::futex_wait_addr(addr, expected, ms * 1_000_000);
+            let _ = sys::futex::wait(addr, expected, ms * 1_000_000);
         }
         self.rx.consumer_woke();
     }

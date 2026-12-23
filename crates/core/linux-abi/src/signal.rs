@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Signal frames, default actions, the `sigaction` flags the personality honours, and the console line discipline. No I/O.
 //!
-//! Layouts are musl's (`arch/riscv/bits/signal.h`, `arch/aarch64/bits/signal.h`, `include/signal.h`), measured with the BusyBox toolchain. `ucontext_t` is 960 bytes on riscv64 and 4560 on aarch64. `uc_sigmask` is at 40 and `uc_mcontext` at 176 on both. `siginfo_t` is 128. `tests/host/linux-abi-tests` pins those sizes.
+//! Layouts are musl's (`arch/riscv/bits/signal.h`, `arch/aarch64/bits/signal.h`, `include/signal.h`), measured with `zig cc`. `ucontext_t` is 960 bytes on riscv64 and 4560 on aarch64. `uc_sigmask` is at 40 and `uc_mcontext` at 176 on both. `siginfo_t` is 128. `tests/host/linux-abi-tests` pins those sizes.
 //! A Linux `rt_sigframe` is `siginfo_t`, then `ucontext_t`. aarch64 adds a 16-byte frame record. `sp` points at the `siginfo_t`. `a0`/`x0` is the signal, `a1`/`x1` the `siginfo_t`, `a2`/`x2` the `ucontext_t`. aarch64 returns to `sa_restorer` (`SA_RESTORER`). riscv64 has no `SA_RESTORER` and returns to the kernel sigreturn page. `rt_sigreturn` reads that `ucontext_t` back.
 
 use crate::Arch;

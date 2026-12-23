@@ -18,6 +18,8 @@ dwmac-tx-announced-canary = []
 net-queue-no-slot-reset = []
 # e1000e.rs canary (the transmit reclaim frees a completion on a descriptor never handed to the controller): the gate's host row only.
 nic-tx-announced-canary = []
+# pci_nic.rs canary (a send that finds the transmit ring wedged resets the controller in its own call): the gate's host row only.
+nic-tx-reset-inline-canary = []
 # The SoC driver sets, forwarded by the kernel's `starfive` / `spacemit` (Kconfig SOC_STARFIVE, SOC_SPACEMIT).
 starfive = []
 spacemit = []

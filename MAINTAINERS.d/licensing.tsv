@@ -8,6 +8,10 @@ REUSE.toml	licensing
 deny.toml	licensing
 CLA.md	licensing
 tools/lint/spdx_headers.py	licensing
+tools/lint/image_crates.py	licensing
 tools/lint/test_c_runtime_notice.py	licensing
 tools/gate/rows/licensing.{sh,tsv,d/**}	licensing
 tools/lint/areas/licensing/**	licensing
+tools/lint/model_licenses.py	licensing
+third_party/models/**	licensing
+Documentation/licensing.md	licensing

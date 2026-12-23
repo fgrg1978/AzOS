@@ -85,7 +85,7 @@ def tree_digest(h, paths):
 def port_digest():
     """The sources -Zbuild-std takes as fixed: the port layer and what it calls."""
     h = hashlib.sha256()
-    tree_digest(h, ["crates/core/abi", "crates/core/crypto/crng", "crates/core/stdrt", "userspace/lib/ualloc",
+    tree_digest(h, ["crates/core/abi", "crates/core/crypto/crng", "crates/core/rt-core", "crates/core/stdrt", "userspace/lib/ualloc",
                     "crates/core/libsys/src/pure.rs", "crates/core/libsys/src/rand.rs"])
     return h.hexdigest()[:12]
 
@@ -186,7 +186,7 @@ def main():
     flags += ["--cfg=azos_std"]
     flags.append("-Coverflow-checks=yes")
     if a.page_size != 4096:
-        flags += ["-C", f"link-arg=-zmax-page-size={a.page_size}"]
+        flags += ["-C", f"link-arg=-zmax-page-size={a.page_size}", "-C", f"link-arg=-zcommon-page-size={a.page_size}"]
     if a.vendored:
         # getrandom 0.4 (rand 0.10, quinn-proto) has no backend for target_os = "azos": the program provides one.
         flags += ["--cfg=getrandom_backend=\"custom\""]

@@ -15,7 +15,11 @@ use azos_abi::syscall_nr::{SCHEDCTL_CLASS_DL, SCHEDCTL_CLASS_FAIR, SCHEDCTL_CLAS
 use azos_sched::sc::Class;
 use azos_syscall::schedctl::sys_schedctl;
 
+use super::steady::Stalls;
+
 const LEVEL: u64 = 5;
+/// Nanoseconds, the unit of `SYS_SCHEDCTL`, in a microsecond.
+const NS: u64 = 1_000;
 const Q_US: u64 = 500;
 const T_US: u64 = 10_000;
 /// The probe's declared budget has to outlast the console line of its refused repeat and the admission behind it, which a TCG guest runs in more than `Q_US`.
@@ -60,13 +64,13 @@ fn probe(kind: usize) {
         return;
     };
     GRANTED.store(true, Ordering::Release);
-    let w = cap.raw().0 as u64;
+    let w = azos_syscall::caps::seal_handle(azos_sched::current_task_tid(), cap.raw());
     let class = u64::from(kind as u32);
-    R[0].store(sys_schedctl(0, class, LEVEL, 0, PROBE_T_US, w), Ordering::Relaxed);
-    R[1].store(sys_schedctl(0, class, 12, PROBE_Q_US, PROBE_T_US, w), Ordering::Relaxed);
-    R[2].store(sys_schedctl(0, class, LEVEL, PROBE_T_US + 1, PROBE_T_US, w), Ordering::Relaxed);
-    R[3].store(sys_schedctl(0, class, LEVEL, PROBE_Q_US, PROBE_T_US, w), Ordering::Relaxed);
-    R[4].store(sys_schedctl(0, class, LEVEL, PROBE_Q_US, PROBE_T_US, w), Ordering::Relaxed);
+    R[0].store(sys_schedctl(0, class, LEVEL, 0, PROBE_T_US * NS, w), Ordering::Relaxed);
+    R[1].store(sys_schedctl(0, class, 12, PROBE_Q_US * NS, PROBE_T_US * NS, w), Ordering::Relaxed);
+    R[2].store(sys_schedctl(0, class, LEVEL, (PROBE_T_US + 1) * NS, PROBE_T_US * NS, w), Ordering::Relaxed);
+    R[3].store(sys_schedctl(0, class, LEVEL, PROBE_Q_US * NS, PROBE_T_US * NS, w), Ordering::Relaxed);
+    R[4].store(sys_schedctl(0, class, LEVEL, PROBE_Q_US * NS, PROBE_T_US * NS, w), Ordering::Relaxed);
     R[5].store(sys_schedctl(0, SCHEDCTL_CLASS_FAIR, 16, 0, 0, w), Ordering::Relaxed);
     let idx = azos_sched::idx_for_tid(tid).unwrap_or(usize::MAX);
     CLASS_AFTER.store(azos_sched::classes::class_of(idx).map_or(u8::MAX, |c| c.rank()), Ordering::Relaxed);
@@ -279,9 +283,14 @@ azos_ktest::ktest_late! {
 }
 
 const SPIN_LIMIT_US: u64 = 100_000;
-static SPIN: [AtomicI64; 5] = [const { AtomicI64::new(NOT_RUN) }; 5];
+/// The spinner reads the counter every few microseconds: reads farther apart than this mean its CPU was stopped.
+const STOPPED_US: u64 = 1_000;
+/// Declarations to try, each by a new task.
+const TRIES: u32 = 5;
+static SPIN: [AtomicI64; 6] = [const { AtomicI64::new(NOT_RUN) }; 6];
 
-/// Declares itself through the syscall, as a ring-3 task does, and runs without stopping until it is a fair task again.
+/// Declares itself through the syscall, as a ring-3 task does, and runs without stopping until it is a fair task again. The time its CPU was
+/// stopped for is not counted as run.
 fn self_declarer(_: usize) {
     let tid = azos_sched::current_task_tid();
     let Some(cap) = azos_ipc::endpoint::kernel_endpoint_cap(tid, CapPerms::WRITE, azos_devif::key::TIME, 0) else {
@@ -289,12 +298,13 @@ fn self_declarer(_: usize) {
         return;
     };
     GRANTED.store(true, Ordering::Release);
-    let w = cap.raw().0 as u64;
+    let w = azos_syscall::caps::seal_handle(azos_sched::current_task_tid(), cap.raw());
     let idx = azos_sched::idx_for_tid(tid).unwrap_or(usize::MAX);
     let before = azos_sched::rt::stats().0;
-    SPIN[0].store(sys_schedctl(0, SCHEDCTL_CLASS_RT, LEVEL, Q_US, T_US, w), Ordering::Relaxed);
+    let asked = azos_time::now();
+    SPIN[0].store(sys_schedctl(0, SCHEDCTL_CLASS_RT, LEVEL, Q_US * NS, T_US * NS, w), Ordering::Relaxed);
     let t0 = azos_time::now();
-    let limit = t0 + us(SPIN_LIMIT_US);
+    let mut stalls = Stalls::new(t0, us(STOPPED_US));
     let mut x = 0x9E37_79B9u32;
     loop {
         for _ in 0..200 {
@@ -305,52 +315,74 @@ fn self_declarer(_: usize) {
         core::hint::black_box(x);
         let now = azos_time::now();
         let rt = azos_sched::classes::class_of(idx).is_some_and(|c| c.rank() == Class::Rt.rank());
-        if !rt || now > limit {
-            SPIN[1].store((now - t0) as i64, Ordering::Relaxed);
+        let ran = (now - t0).saturating_sub(stalls.look(now));
+        if !rt || ran > us(SPIN_LIMIT_US) {
+            SPIN[1].store(ran as i64, Ordering::Relaxed);
             break;
         }
     }
     SPIN[2].store(i64::from(azos_sched::rt::stats().0.wrapping_sub(before)), Ordering::Relaxed);
-    SPIN[3].store(sys_schedctl(0, SCHEDCTL_CLASS_RT, LEVEL, Q_US, T_US, w), Ordering::Relaxed);
+    SPIN[3].store(sys_schedctl(0, SCHEDCTL_CLASS_RT, LEVEL, Q_US * NS, T_US * NS, w), Ordering::Relaxed);
+    SPIN[5].store((azos_time::now() - asked) as i64, Ordering::Relaxed);
     SPIN[4].store(azos_sched::classes::class_of(idx).map_or(-1, |c| i64::from(c.rank())), Ordering::Relaxed);
     DONE.store(true, Ordering::Release);
 }
 
 // A task declares itself and never stops: it is the task running when it declares, so its budget is charged from that call. It is
 // demoted to fair within the budget and a tick, once; asking again at once is refused (the latch holds it out for a few periods).
+// A host that stops the CPU inside the declaration uses the budget up there, and one that stops it for longer than the latch lets the
+// task back in: both are tried again.
 azos_ktest::ktest_late! {
     fn a_self_declared_spinner_is_demoted_and_cannot_declare_again() {
         if !azos_limits::SCHED_CLASS_RT {
             return Ok(());
         }
-        reset();
-        for r in &SPIN {
-            r.store(NOT_RUN, Ordering::Relaxed);
+        for n in 1..=TRIES {
+            if spin_once()? {
+                return Ok(());
+            }
+            azos_records::kprintln!("# self-declared spinner: try {} of {} says nothing, its CPU was stopped", n, TRIES);
         }
-        let cpu = (azos_percpu::nr_cpu_ids() - 1) as i8;
-        azos_sched::task_create_affinity("cls-spin", self_declarer, 0, azos_sched::IDLE_PRIORITY - 1, cpu);
-        if !crate::ktest::until(|| DONE.load(Ordering::Acquire)) {
-            return Err("the spinner never finished");
-        }
-        if !GRANTED.load(Ordering::Acquire) {
-            return Err("the spinner got no time warrant");
-        }
-        if SPIN[0].load(Ordering::Relaxed) != 0 {
-            return Err("the declaration was refused");
-        }
-        let tick_us = 1_000_000 / azos_limits::SCHED_HZ as u64;
-        if SPIN[1].load(Ordering::Relaxed) as u64 > us(Q_US + 2 * tick_us + 1_000) {
-            return Err("a declared task that never stops ran past its budget and a tick as a band task");
-        }
-        if SPIN[2].load(Ordering::Relaxed) != 1 {
-            return Err("the overrun was not demoted exactly once");
-        }
-        if SPIN[4].load(Ordering::Relaxed) != Class::Fair.rank() as i64 {
-            return Err("the demoted task is not a fair task");
-        }
-        if SPIN[3].load(Ordering::Relaxed) != Status::Busy.to_syscall_ret() {
-            return Err("a demoted task could declare again at once");
-        }
-        Ok(())
+        Err("the spinner's CPU was stopped in every try")
     }
+}
+
+/// `Ok(false)`: the CPU was stopped where the try can say nothing.
+fn spin_once() -> Result<bool, &'static str> {
+    reset();
+    for r in &SPIN {
+        r.store(NOT_RUN, Ordering::Relaxed);
+    }
+    let cpu = (azos_percpu::nr_cpu_ids() - 1) as i8;
+    azos_sched::task_create_affinity("cls-spin", self_declarer, 0, azos_sched::IDLE_PRIORITY - 1, cpu);
+    if !crate::ktest::until(|| DONE.load(Ordering::Acquire)) {
+        return Err("the spinner never finished");
+    }
+    if !GRANTED.load(Ordering::Acquire) {
+        return Err("the spinner got no time warrant");
+    }
+    let [declared, ran, demoted, again, class, whole] = [0, 1, 2, 3, 4, 5].map(|i: usize| SPIN[i].load(Ordering::Relaxed));
+    let busy = Status::Busy.to_syscall_ret();
+    // Refused with one demotion: it was granted, and its budget ran out before the call returned.
+    let ran_out_inside = declared == busy && demoted == 1;
+    if declared != 0 && !ran_out_inside {
+        return Err("the declaration was refused");
+    }
+    let tick_us = 1_000_000 / azos_limits::SCHED_HZ as u64;
+    if ran as u64 > us(Q_US + 2 * tick_us + 1_000) {
+        return Err("a declared task that never stops ran past its budget and a tick as a band task");
+    }
+    if demoted != 1 {
+        return Err("the overrun was not demoted exactly once");
+    }
+    if class != Class::Fair.rank() as i64 && again != 0 {
+        return Err("the demoted task is not a fair task");
+    }
+    if again != busy {
+        if whole as u64 > us(azos_sched::rt_core::RELATCH_PERIODS * T_US) {
+            return Ok(false);
+        }
+        return Err("a demoted task could declare again at once");
+    }
+    Ok(!ran_out_inside)
 }

@@ -13,6 +13,7 @@ azos_abi = { workspace = true }
 # 64-bit words (see the header of `src/rv32.rs`).
 [target.'cfg(not(target_arch = "riscv32"))'.dependencies]
 azos_crng = { workspace = true }
+azos_rt_core = { workspace = true }
 azos_rings = { workspace = true }
 azos_bytepipe = { workspace = true }
 azos_idl = { workspace = true }
@@ -26,6 +27,8 @@ azos_drvkit = { path = "../../drivers/kit", features = ["ring3"], optional = tru
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("azos"))', 'cfg(azos_std)'] }
 
 [features]
+# Host canary: omit the counted move tail from the encoded request.
+spawn-copy-tail-canary = []
 # `device::{KitIrq, KitDma}` (azos_drvkit::ring3's IrqSys and DmaSys): for a
 # ring-3 driver written over the kit.
 drvkit = ["dep:azos_drvkit"]

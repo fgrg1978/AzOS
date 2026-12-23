@@ -5,8 +5,6 @@
 //! No lock is held across a device wait. Two steps of a kind do not overlap (`PoolError::Busy`, retry on `Locked::step_end`). A bad tag is tamper only while `Pool::swap_in_current` still holds that segment. The pool lock is never held across the device. The swap lock is not re-entrant. A storm is refused on a real-time hart: the block layer's check would stop the machine. A segment holding a pinned Domain's page is never written.
 //! An elastic area grows by `GROW_SLOTS`, device first with no lock held, then the pool's slot count. `swap_in` never grows (it may hold the filesystem's locks). `swap_trim` returns the free tail after `SHRINK_POLLS` idle passes, slots first. One `Rule::SwapOut` record per storm. A storm that wrote nothing is a `Refuse`.
 
-use core::ptr::NonNull;
-
 use azos_crypto::aes::Aes128;
 use azos_crypto::ct::{ct_eq, secure_zero};
 use azos_crypto::hkdf::hmac_sha256;
@@ -185,13 +183,15 @@ pub trait Parkable {
     fn stage(&self, pick: &SwapPick, dst: &mut [u8]) -> Result<(), PoolError>;
     fn commit(&mut self, pick: &SwapPick) -> Result<(), PoolError>;
     fn abort(&mut self, pick: &SwapPick);
-    fn in_begin(&mut self, sw: &Swapped) -> Result<NonNull<u8>, PoolError>;
-    fn in_commit(&mut self, sw: &Swapped, buf: NonNull<u8>) -> Result<(), PoolError>;
+    fn in_begin(&mut self, sw: &Swapped) -> Result<&'static mut [u8], PoolError>;
+    fn in_commit(&mut self, sw: &Swapped, buf: &'static mut [u8]) -> Result<(), PoolError>;
     fn in_current(&self, sw: &Swapped) -> bool;
-    fn in_abort(&mut self, buf: NonNull<u8>);
+    fn in_abort(&mut self, buf: &'static mut [u8]);
     fn slots(&self) -> SwapSlots;
     fn set_cap(&mut self, cap: usize) -> bool;
     fn hold_room(&mut self, held: bool);
+    fn detach(&mut self) -> bool;
+    fn attach(&mut self, slots: usize) -> bool;
 }
 
 impl<
@@ -219,16 +219,16 @@ impl<
     fn abort(&mut self, pick: &SwapPick) {
         self.swap_abort(pick)
     }
-    fn in_begin(&mut self, sw: &Swapped) -> Result<NonNull<u8>, PoolError> {
+    fn in_begin(&mut self, sw: &Swapped) -> Result<&'static mut [u8], PoolError> {
         self.swap_in_begin(sw)
     }
-    fn in_commit(&mut self, sw: &Swapped, buf: NonNull<u8>) -> Result<(), PoolError> {
+    fn in_commit(&mut self, sw: &Swapped, buf: &'static mut [u8]) -> Result<(), PoolError> {
         self.swap_in_commit(sw, buf)
     }
     fn in_current(&self, sw: &Swapped) -> bool {
         self.swap_in_current(sw)
     }
-    fn in_abort(&mut self, buf: NonNull<u8>) {
+    fn in_abort(&mut self, buf: &'static mut [u8]) {
         self.swap_in_abort(buf)
     }
     fn slots(&self) -> SwapSlots {
@@ -239,6 +239,12 @@ impl<
     }
     fn hold_room(&mut self, held: bool) {
         self.swap_hold_room(held)
+    }
+    fn detach(&mut self) -> bool {
+        self.swap_detach()
+    }
+    fn attach(&mut self, slots: usize) -> bool {
+        self.swap_attach(slots)
     }
 }
 
@@ -272,6 +278,14 @@ pub struct Swap<'d, const SW: usize, const SEG: usize> {
     trimming: [u8; SW],
     /// One resize at a time. The medium's size is not a thing two steps may change.
     resizing: bool,
+    /// Steps that may still touch the medium: begun with `enter`, ended with `leave`.
+    inflight: u32,
+    /// A detach is draining: no step that writes begins.
+    closing: bool,
+    /// Detached: no step begins until an attach brings a new key.
+    closed: bool,
+    /// Held for a suspend: no step touches the medium, a page-in waits (`Busy`).
+    held: bool,
     /// Reclaim passes since a segment last moved.
     idle: u32,
 }
@@ -314,12 +328,61 @@ impl<'d, const SW: usize, const SEG: usize> Swap<'d, SW, SEG> {
             stats: Stats::default(),
             trimming: [0; SW],
             resizing: false,
+            inflight: 0,
+            closing: false,
+            closed: false,
+            held: false,
             idle: 0,
         }
     }
 
     pub fn stats(&self) -> Stats {
         self.stats
+    }
+
+    /// One block under the cipher: a key that is gone changes it.
+    #[doc(hidden)]
+    pub fn __cipher_probe_for_tests(&self) -> [u8; 16] {
+        let mut block = [0u8; 16];
+        self.enc.encrypt_block(&mut block);
+        block
+    }
+
+    /// Start a step. A writing step is refused while a detach drains, any step once detached, and every step while the area is held (`Busy`: it asks again at the release).
+    fn enter(&mut self, writes: bool) -> Result<(), SwapError> {
+        if self.held && !cfg!(feature = "swap-hold-lets-steps-in-canary") {
+            return Err(SwapError::Busy);
+        }
+        if self.closed || (writes && self.closing) {
+            return Err(PoolError::NoSwap.into());
+        }
+        self.inflight += 1;
+        Ok(())
+    }
+
+    fn leave(&mut self) {
+        self.inflight -= 1;
+    }
+
+    /// New keys, a nonce that starts again, no record of the old area: the next attach.
+    /// The nonce restarts, so the old key must not survive it: the same key would repeat every counter block.
+    fn rekey(&mut self, dev: &'d dyn SwapDev, key: &[u8; 32]) {
+        self.dev = dev;
+        if !cfg!(feature = "swap-key-reuse-canary") {
+            let mut e = hmac_sha256(key, &[b"azos swap enc"]);
+            self.mac = hmac_sha256(key, &[b"azos swap mac"]);
+            let mut k16 = [0u8; 16];
+            k16.copy_from_slice(&e[..16]);
+            self.enc = Aes128::new(&k16);
+            secure_zero(&mut k16);
+            secure_zero(&mut e);
+        }
+        self.nonce = 0;
+        self.recs = [Rec { nonce: 0, tag: [0; TAG] }; SW];
+        self.trimming = [0; SW];
+        self.idle = 0;
+        self.closing = false;
+        self.closed = false;
     }
 
     fn trims_from(&self, first: usize) -> bool {
@@ -375,15 +438,6 @@ fn nonce12(n: u64) -> [u8; 12] {
     r
 }
 
-/// The bytes of a staging segment.
-///
-/// # Safety
-/// `p` is `SEG` bytes of `Backing` memory nobody else touches until freed.
-unsafe fn bytes<'a>(p: NonNull<u8>, n: usize) -> &'a mut [u8] {
-    // SAFETY: the caller's contract.
-    unsafe { core::slice::from_raw_parts_mut(p.as_ptr(), n) }
-}
-
 /// `Ok(None)`: its pages left, nothing parked. `Err(Busy)`: another segment is leaving.
 /// `grow`: an elastic area with no free slot grows and the pick is asked again. A restore making room does not. It may hold the filesystem's locks.
 fn swap_out_one<'d, P, L, SL, B, const SW: usize, const SEG: usize>(
@@ -398,7 +452,9 @@ where
     SL: Locked<Swap<'d, SW, SEG>>,
     B: Backing,
 {
+    swap.with(|s| s.enter(true))?;
     let r = swap_out_step::<P, L, SL, B, SW, SEG>(pool, swap, bounce, grow);
+    swap.with(|s| s.leave());
     ring_unless_busy(swap, &r);
     r
 }
@@ -433,12 +489,10 @@ where
         swap.step_end();
         return Err(SwapError::Busy);
     }
-    let Some(buf) = bounce.alloc(SEG) else {
+    let Some(img) = bounce.alloc(SEG) else {
         pool.with(|p| p.abort(&pick));
         return Err(SwapError::NoMemory);
     };
-    // SAFETY: the staging segment is ours until freed below.
-    let img = unsafe { bytes(buf, SEG) };
     let r = (|| {
         match pool.with(|p| p.stage(&pick, img)) {
             Ok(()) => {}
@@ -468,7 +522,7 @@ where
     }
     // The staged image held the segment: it does not outlive the call.
     secure_zero(img);
-    bounce.free(buf, SEG);
+    bounce.free(img);
     r
 }
 
@@ -529,6 +583,132 @@ where
     Ok(rec)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetachError {
+    /// No area is attached.
+    NotAttached,
+    /// A segment is parked in the area: taking it away would lose the pages in it.
+    InUse,
+    /// A step on the medium did not end while `idle` was willing to wait: the area is attached and its writes are on again.
+    Draining,
+}
+
+/// Take the area away. A segment parked in it is looked for first: `Err(InUse)` at once, nothing stopped, so no page-in is refused for a detach that was going to fail. Then new writing steps stop, every step still on the medium ends (`idle` runs between looks, with no lock held, and says whether to look again: `false` ends the wait with `Err(Draining)`), and only then does `release` run: a write that lands after the extents are given back lands in blocks that are another file's. A segment that parked after the first look is `Err(InUse)` after the wait, and the writing steps stopped for it are on again; a page-in that met the stop waited (`Busy`).
+pub fn swap_detach<'d, P, L, SL, const SW: usize, const SEG: usize>(
+    pool: &L,
+    swap: &SL,
+    idle: &dyn Fn() -> bool,
+    release: &dyn Fn(),
+) -> Result<(), DetachError>
+where
+    P: Parkable,
+    L: Locked<P>,
+    SL: Locked<Swap<'d, SW, SEG>>,
+{
+    if swap.with(|s| s.closed || s.closing) {
+        return Err(DetachError::NotAttached);
+    }
+    if !cfg!(feature = "swap-detach-closes-first-canary") && pool.with(|p| p.slots().top) != 0 {
+        return Err(DetachError::InUse);
+    }
+    if !swap.with(|s| {
+        let ok = !s.closed && !s.closing;
+        s.closing |= ok;
+        ok
+    }) {
+        return Err(DetachError::NotAttached);
+    }
+    if !cfg!(feature = "swap-detach-no-drain-canary") {
+        while swap.with(|s| s.inflight != 0) {
+            if !idle() && !cfg!(feature = "swap-detach-waits-forever-canary") {
+                if !cfg!(feature = "swap-detach-stays-closing-canary") {
+                    swap.with(|s| s.closing = false);
+                }
+                swap.step_end();
+                return Err(DetachError::Draining);
+            }
+        }
+    }
+    if !pool.with(|p| p.detach()) {
+        swap.with(|s| s.closing = false);
+        swap.step_end();
+        return Err(DetachError::InUse);
+    }
+    swap.with(|s| {
+        s.closed = true;
+        s.closing = false;
+        secure_zero(&mut s.mac);
+        if !cfg!(feature = "swap-detach-keeps-key-canary") {
+            s.enc = Aes128::new(&[0; 16]);
+        }
+    });
+    release();
+    swap.step_end();
+    Ok(())
+}
+
+/// Stop every step that touches the medium, for a suspend that takes the device down: new steps are refused (a page-in is told `Busy` and waits, a storm stops), the ones on the medium end first (`idle` runs between looks with no lock held, and says whether to look again). `false`: `idle` gave up, nothing is held. An area that is not attached has nothing to hold.
+pub fn swap_hold<'d, SL, const SW: usize, const SEG: usize>(swap: &SL, idle: &dyn Fn() -> bool) -> bool
+where
+    SL: Locked<Swap<'d, SW, SEG>>,
+{
+    if !swap.with(|s| {
+        let ok = !s.closed && !s.held;
+        s.held |= ok;
+        ok
+    }) {
+        return swap.with(|s| s.closed);
+    }
+    if !cfg!(feature = "swap-hold-no-drain-canary") {
+        while swap.with(|s| s.inflight != 0 || s.resizing) {
+            if !idle() {
+                swap.with(|s| s.held = false);
+                swap.step_end();
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Let the steps in again and ring the page-ins that were told `Busy`.
+pub fn swap_release<'d, SL, const SW: usize, const SEG: usize>(swap: &SL)
+where
+    SL: Locked<Swap<'d, SW, SEG>>,
+{
+    swap.with(|s| s.held = false);
+    swap.step_end();
+}
+
+/// Bring the area back with a key drawn for this attach and no other. `Err(())`: still attached, the pool has parked segments, or no slot fits.
+pub fn swap_reattach<'d, P, L, SL, const SW: usize, const SEG: usize>(
+    pool: &L,
+    swap: &SL,
+    dev: &'d dyn SwapDev,
+    area_sectors: u64,
+    draw: &dyn Fn(&mut [u8; 32]) -> bool,
+) -> Result<usize, ()>
+where
+    P: Parkable,
+    L: Locked<P>,
+    SL: Locked<Swap<'d, SW, SEG>>,
+{
+    let slots = slots_for(area_sectors, SEG, SW);
+    if slots == 0 || !swap.with(|s| s.closed) {
+        return Err(());
+    }
+    let mut key = [0u8; 32];
+    if !draw(&mut key) {
+        return Err(());
+    }
+    let ok = pool.with(|p| p.attach(slots));
+    if ok {
+        swap.with(|s| s.rekey(dev, &key));
+    }
+    secure_zero(&mut key);
+    if ok { Ok(slots) } else { Err(()) }
+}
+
 /// The device grows first, no lock held, then the pool's slot count, so no pick names a missing slot.
 /// `Err(AreaFull)`: not elastic, at `SW`, or no room for one more. `Err(Busy)`: another resize is under way.
 pub fn swap_grow<'d, P, L, SL, const SW: usize, const SEG: usize>(pool: &L, swap: &SL) -> Result<usize, SwapError>
@@ -575,7 +755,7 @@ where
     SL: Locked<Swap<'d, SW, SEG>>,
 {
     let dev = swap.with(|s| {
-        if !s.dev.resizable() || s.resizing {
+        if !s.dev.resizable() || s.resizing || s.held || s.closed || s.closing {
             return None;
         }
         s.idle = s.idle.saturating_add(1);
@@ -636,7 +816,9 @@ where
     SL: Locked<Swap<'d, SW, SEG>>,
     B: Backing,
 {
+    swap.with(|s| s.enter(false))?;
     let r = swap_in_step::<P, L, SL, B, SW, SEG>(pool, swap, bounce, sw);
+    swap.with(|s| s.leave());
     ring_unless_busy(swap, &r);
     r
 }
@@ -655,7 +837,7 @@ where
 {
     let dev = swap.with(|s| s.dev);
     let mut made_room = false;
-    let buf = loop {
+    let img = loop {
         match pool.with(|p| p.in_begin(sw)) {
             Ok(b) => break b,
             Err(PoolError::Gone) => {
@@ -672,7 +854,9 @@ where
                 pool.with(|p| p.hold_room(true));
                 if let Err(e) = swap_out_one::<P, L, SL, B, SW, SEG>(pool, swap, bounce, false) {
                     pool.with(|p| p.hold_room(false));
-                    return Err(e);
+                    // A detach is draining: it ends, the segment may stay, and this page is asked for again.
+                    let draining = e == SwapError::Pool(PoolError::NoSwap) && swap.with(|s| s.closing && !s.closed);
+                    return Err(if draining { SwapError::Busy } else { e });
                 }
             }
             Err(e) => {
@@ -682,22 +866,20 @@ where
         }
     };
     pool.with(|p| p.hold_room(false));
-    // SAFETY: the pool handed the buffer over until commit or abort.
-    let img = unsafe { bytes(buf, SEG) };
     // Taken while the pool still holds `sw`. A slot freed and sealed again is the Gone case below.
     let rec = swap.with(|s| s.rec_of(sw.slot));
     // The device wait: neither the swap lock nor the pool's is held.
     if dev.read(sector_of::<SEG>(sw.slot), img).is_err() {
         swap.with(|s| s.stats.io_errors += 1);
         secure_zero(img);
-        pool.with(|p| p.in_abort(buf));
+        pool.with(move |p| p.in_abort(img));
         return Err(SwapError::Io);
     }
     if let Err(e) = swap.with(|s| s.open(rec, sw.slot, img)) {
         secure_zero(img);
         // Tamper only if the segment is still the pool's. If its pages left and the slot was written again, there is nothing to attach.
         let still_ours = pool.with(|p| p.in_current(sw));
-        pool.with(|p| p.in_abort(buf));
+        pool.with(move |p| p.in_abort(img));
         if !still_ours {
             return Ok(());
         }
@@ -715,7 +897,7 @@ where
     if DISCARD {
         swap.with(|s| s.trim_count(sw.slot, true));
     }
-    let committed = pool.with(|p| p.in_commit(sw, buf));
+    let committed = pool.with(move |p| p.in_commit(sw, img));
     if DISCARD {
         if committed.is_ok() {
             let _ = dev.discard(sector_of::<SEG>(sw.slot), (SEG / SECTOR) as u32);

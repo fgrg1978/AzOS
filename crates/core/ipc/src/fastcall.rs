@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Kernel side of a fast call. Syscall arms and the task-exit hook call this, never `ep_queue` directly. The donation is lent before the call is published and returned exactly once. A call completed by endpoint death wakes, drops the stranded capability, and returns the donation with no queue lock held.
 
-use crate::endpoint::Dest;
+use crate::endpoint::{refund_if_refused, Dest};
 use crate::ep_queue::{self, Collected as QCollected, Reply as QReply};
 
 /// No donation on this exchange. Retire token in the call record's `donee`. `u32::MAX` is never a TID (`NEXT_TID` skips it).
@@ -36,7 +36,7 @@ pub enum FastIpcWait {
 }
 
 /// A request a server took: `(handle, caller_tid, words, moved_cap)`.
-pub type AcceptedReq = (u64, u32, [u64; WORDS], u32);
+pub type AcceptedReq = ep_queue::Accepted;
 
 /// What a caller finds when it collects.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -57,8 +57,9 @@ pub struct Abandoned {
 }
 
 
-// A call blocks on the server's `IpcCall` node, so the server runs at the most urgent caller. A cycle is refused. The ring-3 floor goes through `ClassPi::write_floor`. `donee` is who retires the edge. The caller also leaves it on collect or abandon, because the replier's unblock runs after the answer is published.
+// A call blocks on the server's `IpcCall` node, so the server runs at the most urgent caller. A cycle is refused. The ring-3 floor goes through `ClassPi::write_floor`. `donee` is who retires the edge. Whoever ends the call for its caller retires it before the end is published ([`retire_edge`]); the caller leaves what is left on collect or abandon.
 
+use azos_sched::idx_for_tid;
 use azos_sync::waitgraph::{self, EdgeKind, PiWaiters, UnblockReason, WaitError};
 
 /// One `IpcCall` node per server task slot.
@@ -87,7 +88,8 @@ impl Edge {
         }
     }
 
-    /// Slot `caller_idx` leaves its call edge, if it has one.
+    /// Slot `caller_idx` leaves its call edge, if it has one: the node is the one the edge names, wherever its server's task is by now.
+    /// Run by the caller, or for it while it cannot make another call.
     #[inline]
     fn leave(caller_idx: usize) {
         use waitgraph::SchedPi;
@@ -100,18 +102,6 @@ impl Edge {
         }
         if let Some(node) = CALL_NODES.get(off / size) {
             waitgraph::unblock_lazy(&azos_sched::classes::PI_INLINE, caller_idx as waitgraph::TaskId, node, UnblockReason::ObjectGone);
-        }
-    }
-
-    /// Someone else retires record `caller_idx` after taking token `donee`. The edge to `donee`'s node goes.
-    #[inline]
-    fn retire(caller_idx: usize, donee: u32) {
-        if donee == NO_DONEE {
-            return;
-        }
-        let Some(s) = azos_sched::idx_for_tid(donee) else { return };
-        if let Some(node) = CALL_NODES.get(s) {
-            waitgraph::unblock_lazy(&azos_sched::classes::PI_INLINE, caller_idx as waitgraph::TaskId, node, UnblockReason::Acquired);
         }
     }
 
@@ -155,6 +145,11 @@ pub fn call_server_of(idx: usize) -> Option<usize> {
     (off % size == 0 && s < CALL_NODES.len()).then_some(s)
 }
 
+/// TID of the task the call of slot `idx` waits on, by the call record and not by the wait graph: the endpoint's stamped owner while the call is queued, the accepting task once served. Lock-free but for a try-lock of the queue.
+pub fn call_owner_of(idx: usize) -> Option<u32> {
+    ep_queue::call_owner(idx)
+}
+
 /// Runtime canary `ipc-call-no-edge`: a call takes no wait-graph edge, so a low-priority server answers at its own priority (ktest `waitgraph_ipc_call_boosts_server`).
 static CANARY_NO_EDGE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
@@ -169,7 +164,7 @@ pub fn canary_ipc_call_no_edge() {
     CANARY_NO_EDGE.store(true, core::sync::atomic::Ordering::Relaxed);
 }
 
-/// Why [`call`] made no call. Nothing is owed either way.
+/// Why a call was not made. Nothing is owed either way: the `QUOTA` use `dest` carries is given back.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum NoCall {
     /// The server is the caller, gone or exiting, the endpoint changed since `dest` was looked up, or no record is free.
@@ -180,29 +175,34 @@ pub enum NoCall {
     Badged,
 }
 
-/// Register-form call: [`queue_call`] through an unbadged capability. A badged one is refused, because a server would read the call as one that came through no badge at all.
+/// Register-form call: [`queue_call`] through an unbadged capability. A badged one is refused, because a server would read the call as one that came through no badge at all. A refused call gives back the use [`crate::endpoint::charge_dest`] took.
 #[inline]
 pub fn call(
-    caller_idx: usize, caller_tid: u32, dest: Dest, words: [u64; WORDS], moved_cap: u32, donate: bool,
+    caller_idx: usize, caller_tid: u32, dest: Dest, words: [u64; WORDS], moved_cap: azos_abi::cap::HandleWord, donate: bool,
 ) -> Result<u64, NoCall> {
-    if dest.badge != 0 {
-        return Err(NoCall::Badged);
-    }
-    queue_call(caller_idx, caller_tid, dest, words, moved_cap, donate)
+    let h = if dest.badge != 0 {
+        Err(NoCall::Badged)
+    } else {
+        queue_call(caller_idx, caller_tid, dest, words, moved_cap, donate)
+    };
+    refund_if_refused(caller_tid, &dest, h)
 }
 
 /// Queue `caller_tid`'s call (slot `caller_idx`) on `dest`, lending priority when `donate`. The handle, or why it was not made.
 #[inline]
 fn queue_call(
-    caller_idx: usize, caller_tid: u32, dest: Dest, words: [u64; WORDS], moved_cap: u32, donate: bool,
+    caller_idx: usize, caller_tid: u32, dest: Dest, words: [u64; WORDS], moved_cap: azos_abi::cap::HandleWord, donate: bool,
 ) -> Result<u64, NoCall> {
     azos_trace::ipc_call(caller_tid, dest.owner, words[0] as u32);
+    if dest.grouped {
+        return queue_group_call(caller_idx, caller_tid, dest, words, moved_cap, donate);
+    }
     let server = dest.owner;
     // A self-call would block on a reply only the caller could send.
     if caller_tid == server {
         return Err(NoCall::Refused);
     }
-    let server_idx = azos_sched::idx_for_tid(server).ok_or(NoCall::Refused)?;
+    let server_idx = idx_for_tid(server).ok_or(NoCall::Refused)?;
     // The exit hook may have run with the slot not yet freed. Nobody would answer.
     if azos_sched::scheduler::slot_is_exiting(server_idx) {
         return Err(NoCall::Refused);
@@ -225,6 +225,118 @@ fn queue_call(
     Ok(h)
 }
 
+/// What [`ep_queue::pick_member`] reads of a member from the scheduler.
+#[inline]
+fn member_state((tid, idx): ep_queue::Server) -> ep_queue::MemberState {
+    if azos_sched::scheduler::slot_is_exiting(idx) {
+        ep_queue::MemberState::Gone
+    } else if azos_sched::scheduler::ipc_fast_parked(idx, tid, azos_sched::WaitReason::FastIpcServer(tid)) {
+        ep_queue::MemberState::Parked(azos_sched::task_priority(tid).unwrap_or(u32::MAX))
+    } else {
+        ep_queue::MemberState::Running
+    }
+}
+
+/// [`queue_call`] on an endpoint with a server group: the member is picked, the caller lends to it, and the call is queued for it with every member's ready bit set. The pick is re-checked under the queue lock; a member that left meanwhile refuses the call, as a changed endpoint does.
+fn queue_group_call(
+    caller_idx: usize, caller_tid: u32, dest: Dest, words: [u64; WORDS], moved_cap: azos_abi::cap::HandleWord, donate: bool,
+) -> Result<u64, NoCall> {
+    let owner_idx = azos_sched::idx_for_tid(dest.owner).ok_or(NoCall::Refused)?;
+    let mut m = [(0u32, 0usize); ep_queue::GROUP_MAX];
+    let n = ep_queue::servers(dest.index(), dest.generation(), owner_idx, &mut m);
+    let (server, server_idx) = ep_queue::pick_member(&m[..n], caller_idx, caller_tid, member_state).ok_or(NoCall::Refused)?;
+    let donee = Edge::lend(caller_idx, server_idx, server, donate).ok_or(NoCall::Deadlock)?;
+    let Some((h, link)) = ep_queue::call_group(
+        caller_idx, caller_tid, dest.index(), dest.generation(), dest.owner, owner_idx, (server, server_idx),
+        words, moved_cap, donee,
+    ) else {
+        if donee != NO_DONEE {
+            Edge::leave(caller_idx);
+        }
+        return Err(NoCall::Refused);
+    };
+    if !link.is_none() {
+        let _ = crate::port::port_signal(link, crate::port::PortSourceKind::Calls(dest.r));
+    }
+    Ok(h)
+}
+
+/// Wake what serves the call just queued under `handle`, without blocking: `server_tid` for a call on a plain endpoint. For a call on a group endpoint, one member that is parked in its accept: the one the call was queued for, else the most urgent other. A parked member is woken by at most one caller (the wake is the claim), so callers that arrive together take different members. When none could be woken, every other member is stamped: one of them may be between its last look at the queue and its sleep, or all are busy, and a busy one finds the call when it returns to its accept (every member's ready bit is set). At most `IPC_GROUP_MAX` wakes.
+pub fn wake_call(server_tid: u32, handle: u64) {
+    let Some(caller_idx) = handle_slot(handle) else { return };
+    match ep_queue::named_pending(caller_idx) {
+        None => {
+            azos_sched::wait::wake_fast_ipc_server(server_tid);
+        }
+        Some(chosen) => wake_group(chosen, caller_idx),
+    }
+}
+
+fn wake_group(chosen: u32, caller_idx: usize) {
+    if azos_sched::wait::wake_fast_ipc_server(chosen) {
+        return;
+    }
+    let mut m = [0u32; ep_queue::GROUP_MAX];
+    let n = ep_queue::group_of_call(caller_idx, &mut m);
+    wake_members(chosen, &m[..n]);
+}
+
+/// Wake one member of `tids` that is parked in its accept, the most urgent first, skipping `skip`. When none could be woken, stamp every one of them: it may be between its last look at the queue and its sleep, or busy and about to look. At most `IPC_GROUP_MAX` wakes.
+pub fn wake_members(skip: u32, tids: &[u32]) {
+    let mut tried = 0u32;
+    for _ in 0..tids.len() {
+        let mut best: Option<(usize, u32)> = None;
+        for (k, &tid) in tids.iter().enumerate() {
+            if tid == skip || tried & (1 << k) != 0 {
+                continue;
+            }
+            let Some(idx) = azos_sched::idx_for_tid(tid) else { continue };
+            if let ep_queue::MemberState::Parked(p) = member_state((tid, idx)) {
+                if !matches!(best, Some((_, b)) if p >= b) {
+                    best = Some((k, p));
+                }
+            }
+        }
+        let Some((k, _)) = best else { break };
+        tried |= 1 << k;
+        if azos_sched::wait::wake_fast_ipc_server(tids[k]) {
+            return;
+        }
+    }
+    for &tid in tids.iter().filter(|&&t| t != skip) {
+        azos_sched::wait::wake_fast_ipc_server(tid);
+    }
+}
+
+/// [`wake_call`], then the caller blocks on its answer in one step, switching straight to a server that was parked on this hart. A call on a group endpoint wakes through [`wake_call`] and blocks as any later turn of its wait does.
+pub fn call_handoff(server_tid: u32, handle: u64) {
+    if handle_slot(handle).and_then(ep_queue::named_pending).is_some() {
+        wake_call(server_tid, handle);
+        azos_sched::task_block_unless_killed(azos_sched::WaitReason::FastIpcClient(handle));
+    } else {
+        azos_sched::scheduler::fast_ipc_call_handoff(server_tid, handle);
+    }
+}
+
+/// A revoke took the task `tid` of slot `server_idx` out of a server group and no accept has told it.
+#[inline]
+pub fn serve_lost(server_idx: usize, tid: u32) -> bool {
+    ep_queue::serve_lost(server_idx, tid)
+}
+
+/// [`serve_lost`], spending the notice: the accept that answers `Revoked`.
+#[inline]
+pub fn take_serve_lost(server_idx: usize, tid: u32) -> bool {
+    ep_queue::take_serve_lost(server_idx, tid)
+}
+
+/// Wake each of `tids` out of its accept, parked or about to be.
+pub fn wake_each(tids: &[u32]) {
+    for &tid in tids {
+        azos_sched::wait::wake_fast_ipc_server(tid);
+    }
+}
+
 /// Another call is queued for slot `server_idx`. An accept reports it as `MSG_MORE`.
 #[inline]
 pub fn more_queued(server_idx: usize) -> bool {
@@ -235,6 +347,13 @@ pub fn more_queued(server_idx: usize) -> bool {
 pub fn retarget_donation(caller_idx: usize, new: u32, new_idx: usize) -> Option<u32> {
     Edge::leave(caller_idx);
     Edge::lend(caller_idx, new_idx, new, true)
+}
+
+/// Task `tid` replaced its image: what the old one had accepted is answered as a dead server's calls are.
+pub fn image_replaced(tid: u32) {
+    if let Some(slot) = idx_for_tid(tid) {
+        ep_queue::release_image(tid, slot, complete_one);
+    }
 }
 
 /// Kconfig `IPC_FASTPATH`. A fast call records only a lazy edge (no boost, no chain, no cycle). Anything the graph must act on, including a reply whose edge is no longer lazy, stays on the ordinary path.
@@ -250,13 +369,50 @@ pub fn fast_call(
     words: [u64; WORDS],
     claim: impl ep_queue::Claim,
 ) -> Option<u64> {
-    if dest.badge != 0 {
+    if dest.badge != 0 || dest.grouped {
         return None;
     }
+    fast_call_any(caller_idx, caller_tid, dest, server_idx, words, None, claim)
+}
+
+/// [`fast_call`] for a descriptor-form call `msg` through a capability badged `badge`: the message and the badge are stamped on the caller's record as [`call_v2_msg`] stamps them (`ep_queue::fast_call_v2`), so a register-form accept takes what a descriptor accept reads. Handle, or `None` with nothing done and nothing stamped.
+#[inline(always)]
+#[allow(clippy::too_many_arguments, reason = "one parameter per field of the IPC record")]
+pub fn fast_call_v2(
+    caller_idx: usize,
+    caller_tid: u32,
+    dest: Dest,
+    server_idx: usize,
+    words: [u64; WORDS],
+    badge: u32,
+    msg: &Payload,
+    claim: impl ep_queue::Claim,
+) -> Option<u64> {
+    if dest.grouped {
+        return None;
+    }
+    fast_call_any(caller_idx, caller_tid, dest, server_idx, words, Some((badge, msg)), claim)
+}
+
+#[inline(always)]
+fn fast_call_any(
+    caller_idx: usize,
+    caller_tid: u32,
+    dest: Dest,
+    server_idx: usize,
+    words: [u64; WORDS],
+    v2: Option<(u32, &Payload)>,
+    claim: impl ep_queue::Claim,
+) -> Option<u64> {
     let donee = Edge::lend_quiet(caller_idx, server_idx, dest.owner)?;
-    let Some(h) = ep_queue::fast_call(
-        caller_idx, caller_tid, dest.index(), dest.generation(), dest.owner, server_idx, words, donee, claim,
-    ) else {
+    let (ep, gen) = (dest.index(), dest.generation());
+    let made = match v2 {
+        None => ep_queue::fast_call(caller_idx, caller_tid, ep, gen, dest.owner, server_idx, words, donee, claim),
+        Some((badge, msg)) => {
+            ep_queue::fast_call_v2(caller_idx, caller_tid, ep, gen, dest.owner, server_idx, words, donee, badge, msg, claim)
+        }
+    };
+    let Some(h) = made else {
         if donee != NO_DONEE {
             Edge::retire_at(caller_idx, server_idx);
         }
@@ -283,7 +439,7 @@ pub fn fast_reply(
         if donee == replier {
             Edge::retire_at(rec, replier_idx);
         } else {
-            Edge::retire(rec, donee);
+            Edge::leave(rec);
         }
     }
     if azos_trace::ipc_on() {
@@ -292,7 +448,7 @@ pub fn fast_reply(
     Some((rec, caller))
 }
 
-/// Call accepted for `server_tid` (slot `server_idx`) while parked: `(record, handle)`, read with [`deposit_word`] and [`deposit_caller`]. `None` without the fast path.
+/// Call accepted for `server_tid` (slot `server_idx`) while parked: `(record, handle)`, read with [`deposit_word`], [`deposit_caller`] and [`deposit_endpoint`]. `None` without the fast path.
 #[inline(always)]
 pub fn take_deposit(server_idx: usize, server_tid: u32) -> Option<(usize, u64)> {
     if !FAST_PATH {
@@ -301,7 +457,7 @@ pub fn take_deposit(server_idx: usize, server_tid: u32) -> Option<(usize, u64)> 
     ep_queue::take_deposit(server_idx, server_tid)
 }
 
-pub use crate::ep_queue::{deposit_caller, deposit_word, Claim};
+pub use crate::ep_queue::{deposit_caller, deposit_endpoint, deposit_word, Claim};
 
 /// Caller slot of `handle` (the record index), or `None`. A hint, read before any lock.
 #[inline(always)]
@@ -315,7 +471,7 @@ pub fn accept(server_idx: usize, server_tid: u32) -> Option<AcceptedReq> {
     ep_queue::accept::<true>(server_idx, server_tid, complete_one)
 }
 
-/// [`accept`] for the v2 accept (`SYS_IPC_ACCEPT`): every call is taken.
+/// [`accept`] for the v2 accept (`SYS_IPC_ACCEPT`): every call is taken that moves no more capabilities than [`declare_takes`] said.
 #[inline]
 pub fn accept_v2(server_idx: usize, server_tid: u32) -> Option<AcceptedReq> {
     ep_queue::accept::<false>(server_idx, server_tid, complete_one)
@@ -324,10 +480,7 @@ pub fn accept_v2(server_idx: usize, server_tid: u32) -> Option<AcceptedReq> {
 #[inline(always)]
 fn map_reply(r: QReply, replier: u32) -> FastIpcReply {
     let out = match r {
-        QReply::Woke { caller, rec, donee } => {
-            Edge::retire(rec, donee);
-            FastIpcReply::Woke { caller_tid: caller, slot_idx: rec }
-        }
+        QReply::Woke { caller, rec, .. } => FastIpcReply::Woke { caller_tid: caller, slot_idx: rec },
         QReply::Stale => FastIpcReply::Stale,
         QReply::Refused => FastIpcReply::Refused,
     };
@@ -370,7 +523,7 @@ pub fn collect(handle: u64, caller_tid: u32) -> Collected {
         QCollected::Done(code, _) => Collected::Done(i64::from(code)),
         QCollected::Nothing => return Collected::Nothing,
     };
-    if let Some(idx) = azos_sched::idx_for_tid(caller_tid) {
+    if let Some(idx) = idx_for_tid(caller_tid) {
         Edge::leave(idx);
     }
     out
@@ -395,7 +548,7 @@ pub fn canary_no_cancel_notice() {
 
 fn post_canceled(ep: usize, h: u64) {
     if !CANARY_NO_CANCEL_NOTICE.load(core::sync::atomic::Ordering::Relaxed) {
-        crate::endpoint::post_call_notice(ep, h, CODE_CANCELED);
+        crate::endpoint::post_call_notice(ep, h, CODE_CANCELED, crate::lend::Hand::Now(crate::lend::publisher()));
     }
 }
 
@@ -407,7 +560,7 @@ pub fn abandon(handle: u64, caller_tid: u32) -> Abandoned {
     if let Some((ep, h)) = served {
         post_canceled(ep, h);
     }
-    if let Some(idx) = azos_sched::idx_for_tid(caller_tid) {
+    if let Some(idx) = idx_for_tid(caller_tid) {
         Edge::leave(idx);
     }
     Abandoned { was_queued: a.was_queued }
@@ -418,7 +571,7 @@ pub fn wait_for_reply(
     handle: u64, caller: u32, park: impl FnMut(u32), expired: impl FnMut() -> bool,
 ) -> Result<ep_queue::Collected, (ep_queue::Abandoned, bool)> {
     let result = ep_queue::wait_for_reply(handle, caller, azos_limits::IPC_CALL_WAKE_RETRIES as u32, park, expired, post_canceled);
-    if let Some(idx) = azos_sched::idx_for_tid(caller) {
+    if let Some(idx) = idx_for_tid(caller) {
         Edge::leave(idx);
     }
     result
@@ -432,7 +585,7 @@ pub fn abandon_unanswered(handle: u64, caller_tid: u32) -> Settled {
     if let Some((ep, h)) = served {
         post_canceled(ep, h);
     }
-    if let Some(idx) = azos_sched::idx_for_tid(caller_tid) {
+    if let Some(idx) = idx_for_tid(caller_tid) {
         Edge::leave(idx);
     }
     Settled::Abandoned(Abandoned { was_queued: a.was_queued })
@@ -445,12 +598,22 @@ pub enum Settled {
     Abandoned(Abandoned),
 }
 
+pub use crate::ep_queue::declare_takes;
+
+/// The most capabilities the server `tid` takes with a message ([`declare_takes`]).
+pub fn server_takes(tid: u32) -> u8 {
+    idx_for_tid(tid).map_or(ep_queue::TAKES_ANY, ep_queue::takes)
+}
+
 /// Task-exit, caller half: withdraw `tid`'s own call. The endpoint completes calls `tid` served with `PeerDied`.
 pub fn release_all(tid: u32) {
     // Warrants `tid` held would leave callers waiting on an answer nobody can give.
     ep_queue::release_holder(tid, complete_one);
-    let Some(idx) = azos_sched::idx_for_tid(tid) else { return };
+    ep_queue::leave_all(tid);
+    let Some(idx) = idx_for_tid(tid) else { return };
     ep_queue::clear_hold(idx);
+    ep_queue::retained::closed(idx, tid);
+    ep_queue::declare_takes(idx, ep_queue::TAKES_ANY);
     let served = ep_queue::in_service_call(idx);
     let Some(c) = ep_queue::release_caller(idx, tid) else { return };
     // A call its server holds is cancelled for it (see [`abandon`]).
@@ -461,7 +624,7 @@ pub fn release_all(tid: u32) {
     Edge::leave(idx);
     // Never delivered (queued, or refused by a v1 accept and not collected): capabilities moved with it are revoked, not returned. The sender is the one dying.
     for h in c.stranded() {
-        crate::cap_store::delete_moved(c.server, azos_abi::cap::CapHandle(h));
+        crate::cap_store::delete_moved(c.server, azos_abi::cap::CapHandle::from_word(h).unwrap_or(azos_abi::cap::CAP_NULL));
     }
 }
 
@@ -472,9 +635,11 @@ const CODE_TIMED_OUT: u16 = azos_abi::error::Status::TimedOut as u16;
 /// The reservation slot `holder` lent ran out while its server worked the call. The server gets a timeout notice. From the pick or the tick, interrupts off, no run-queue lock held.
 pub fn proxy_timed_out(holder: usize) {
     if let Some((ep, h)) = ep_queue::in_service_call(holder) {
-        crate::endpoint::post_call_notice(ep, h, CODE_TIMED_OUT);
+        crate::endpoint::post_call_notice(ep, h, CODE_TIMED_OUT, crate::lend::Hand::Later(crate::lend::urge_of(holder)));
     }
 }
+
+pub use crate::ep_queue::{declare_reply_caps, reply_takes};
 
 /// Handle of the deadline warrant slot `slot` is working, or `u64::MAX`. The scheduler meters a proxy's per-call budget by it. Lock-free.
 pub fn call_key_of(slot: usize) -> u64 {
@@ -498,13 +663,19 @@ pub fn drain_endpoint(i: usize, code: i32, server: u32) {
     ep_queue::drain(i, code, server, |c| {
         // Every capability a queued call moved, including a v2 call's whole list.
         for h in c.stranded() {
-            crate::cap_store::delete_moved(c.server, azos_abi::cap::CapHandle(h));
-        }
-        // A dying server's own boost is not returned. The slot zeroes the count when reused.
-        if c.donee != NO_DONEE && !(code == ep_queue::PEER_DIED && c.donee == server) {
-            retire_completed(&c);
+            crate::cap_store::delete_moved(c.server, azos_abi::cap::CapHandle::from_word(h).unwrap_or(azos_abi::cap::CAP_NULL));
         }
         // By TID, so a caller not yet blocked still matches. The drain can land between the call and the block.
+        azos_sched::wait::wake_fast_ipc_client_tid(c.caller, c.handle);
+    });
+}
+
+/// Complete the calls `server` had in service on endpoint `i` with `code` and wake each caller; the queued calls stay. Called with `ENDPOINTS` released.
+pub fn drain_served_endpoint(i: usize, code: i32, server: u32) {
+    ep_queue::drain_served(i, code, server, |c| {
+        for h in c.stranded() {
+            crate::cap_store::delete_moved(c.server, azos_abi::cap::CapHandle::from_word(h).unwrap_or(azos_abi::cap::CAP_NULL));
+        }
         azos_sched::wait::wake_fast_ipc_client_tid(c.caller, c.handle);
     });
 }
@@ -514,20 +685,15 @@ pub fn complete_refused_endpoint(i: usize, server: u32) {
     ep_queue::complete_refused(i, server, complete_one);
 }
 
-/// One stranded call (`PeerDied`) or one a v1 accept refused (`MsgForm`). The caller is woken and the donation, lent to a live server, goes back. Nothing is revoked: an accepted request's capabilities are delivered, and a refused v2 call's go back to its caller, or [`release_all`] revokes them if the caller exits first.
+/// One stranded call (`PeerDied`) or one a v1 accept refused (`MsgForm`). The caller is woken. Nothing is revoked: an accepted request's capabilities are delivered, and a refused v2 call's go back to its caller, or [`release_all`] revokes them if the caller exits first.
 fn complete_one(c: ep_queue::Completed) {
-    if c.donee != NO_DONEE {
-        retire_completed(&c);
-    }
     azos_sched::wait::wake_fast_ipc_client_tid(c.caller, c.handle);
 }
 
-/// A completed call whose `donee` was taken leaves its server's node. A dead server's edge waits for the caller's collect.
+/// `ep_queue`'s step before it publishes the end of record `rec`'s call: its edge goes. Queue lock held, then the graph's.
 #[inline(always)]
-fn retire_completed(c: &ep_queue::Completed) {
-    if let Some(rec) = ep_queue::handle_rec(c.handle) {
-        Edge::retire(rec, c.donee);
-    }
+pub(crate) fn retire_edge(rec: usize, _donee: u32) {
+    Edge::leave(rec);
 }
 
 // A v2 call stamps the badge on the caller's record first. A v2 accept takes every call. A v1 accept refuses a v2 call. The reply warrant is the record's holder, which v1 already checks.
@@ -538,7 +704,7 @@ pub use crate::ep_queue::Delegated;
 #[inline]
 #[allow(clippy::too_many_arguments, reason = "one parameter per field of the IPC record")]
 pub fn call_v2(
-    caller_idx: usize, caller_tid: u32, dest: Dest, words: [u64; WORDS], moved_cap: u32, donate: bool, badge: u32,
+    caller_idx: usize, caller_tid: u32, dest: Dest, words: [u64; WORDS], moved_cap: azos_abi::cap::HandleWord, donate: bool, badge: u32,
 ) -> Result<u64, NoCall> {
     ep_queue::stamp_badge(caller_idx, badge);
     let h = queue_call(caller_idx, caller_tid, dest, words, moved_cap, donate);
@@ -567,11 +733,11 @@ pub fn reply_warrant(handle: u64, holder: u32, words: [u64; WORDS]) -> FastIpcRe
 
 pub use crate::ep_queue::{Payload, V2_CAPS, V2_WORDS};
 
-/// [`call_v2`] with the whole v2 message. The first four words and first capability also fill the v1 record, which exit, drain, and a register-form accept read. `fits_regs` false refuses the call.
+/// [`call_v2`] with the whole v2 message. The first four words and first capability also fill the v1 record, which exit, drain, and a register-form accept read. `fits_regs` false refuses the call. A refused call gives back the use [`crate::endpoint::charge_dest`] took.
 #[inline]
 #[allow(clippy::too_many_arguments, reason = "one parameter per field of the IPC record")]
 pub fn call_v2_msg(
-    caller_idx: usize, caller_tid: u32, dest: Dest, words: [u64; WORDS], moved_cap: u32, donate: bool, badge: u32,
+    caller_idx: usize, caller_tid: u32, dest: Dest, words: [u64; WORDS], moved_cap: azos_abi::cap::HandleWord, donate: bool, badge: u32,
     msg: &Payload, fits_regs: bool,
 ) -> Result<u64, NoCall> {
     ep_queue::stamp_msg(caller_idx, msg, fits_regs);
@@ -579,7 +745,7 @@ pub fn call_v2_msg(
     if held_to {
         ep_queue::stamp_ceiling(caller_idx, msg.deadline);
     }
-    let h = call_v2(caller_idx, caller_tid, dest, words, moved_cap, donate, badge);
+    let h = refund_if_refused(caller_tid, &dest, call_v2(caller_idx, caller_tid, dest, words, moved_cap, donate, badge));
     if h.is_err() {
         ep_queue::unstamp_msg(caller_idx);
         if held_to {
@@ -590,6 +756,19 @@ pub fn call_v2_msg(
 }
 
 pub use crate::ep_queue::{ceiling_of, Held};
+
+/// The ceiling `tid` in `slot` keeps for a call whose caller left, 0 for none.
+#[inline(always)]
+pub fn retained_ceiling(slot: usize, tid: u32) -> u64 {
+    ep_queue::retained::ceiling(slot, tid)
+}
+
+/// `tid` tried to answer `handle` and it was no longer a call it held: the ceiling kept for that call ends.
+pub fn retained_answered(tid: u32, handle: u64) {
+    if let Some(idx) = azos_sched::idx_for_tid(tid) {
+        ep_queue::retained::answered(idx, tid, handle);
+    }
+}
 
 /// Deadline warrant slot `slot` (TID `holder`) works under. A call it makes is held to that.
 #[inline(always)]
@@ -604,13 +783,13 @@ pub fn hold(slot: usize, holder: u32, handle: u64) {
 }
 
 /// `holder` (slot `slot`) answered a deadline call with the descriptor form.
-pub fn unhold(slot: usize) {
-    ep_queue::unhold(slot)
+pub fn unhold(slot: usize, holder: u32) {
+    ep_queue::unhold(slot, holder)
 }
 
-/// The warrant `handle` moved from slot `from` to slot `to` (TID `to_tid`).
-pub fn move_hold(from: usize, to: usize, to_tid: u32, handle: u64) {
-    ep_queue::move_hold(from, to, to_tid, handle)
+/// The warrant `handle` moved from slot `from` (TID `from_tid`) to slot `to` (TID `to_tid`).
+pub fn move_hold(from: usize, from_tid: u32, to: usize, to_tid: u32, handle: u64) {
+    ep_queue::move_hold(from, from_tid, to, to_tid, handle)
 }
 
 /// The v2 request of `handle`, just accepted by `holder`; `None` for v1.

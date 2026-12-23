@@ -168,7 +168,7 @@ fn refusals_are_journalled_and_stage_nothing() {
         ("short", short, "update length"),
     ];
     for (i, (what, b, name)) in cases.iter().enumerate() {
-        let (cap, len) = r.put(10 + i as u32, b);
+        let (cap, len) = r.put(10 + i, b);
         let reply = r.service().update(cap, len);
         assert_eq!(step_name(reply[0]), *name, "{what}");
         assert!(!has_marker(&r, 'B'), "{what} left a staged set");
@@ -314,6 +314,7 @@ fn every_update_refusal_prints_the_name_of_its_step() {
         (Refusal::KernelSig, "update kernel signature"),
         (Refusal::Envelope, "update held by envelope"),
         (Refusal::Expired, "update expired"),
+        (Refusal::LoaderSlot, "update boot slot not reported"),
     ];
     assert_eq!(cases.len() as u64, STEPS);
     for (r, name) in cases {
@@ -500,7 +501,7 @@ impl Transport for Loop<'_, '_> {
 struct Files<'a> {
     vol: &'a RefCell<MemVol>,
     named: Vec<(&'static [u8], Vec<u8>)>,
-    next: u32,
+    next: azos_abi::cap::HandleWord,
 }
 
 impl Opener for Files<'_> {

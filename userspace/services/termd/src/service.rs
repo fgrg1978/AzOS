@@ -7,7 +7,7 @@ use crate::disc::{Discipline, Event as DEvent};
 use crate::input::Input;
 use crate::mouse::Sink;
 use crate::secure::{wipe, wipe_words, Echo, Prompt, Step};
-use azos_login::{pack_credential, pack_name, state, status, CREDENTIAL_WORDS, NAME_WORDS};
+use azos_login::{pack_credential, pack_name, parse_code, state, status, CREDENTIAL_WORDS, FIRST_PASSPHRASE_MIN, NAME_WORDS};
 use azos_rings::region::SpscRing;
 use azos_term::{
     pack_chunk, pack_event, pack_size, unpack_bytes, Event, EventWords, JobTerminal, Kind, Lent, MsgDesc, Terminal,
@@ -25,16 +25,18 @@ pub trait Console {
     /// Ask the renderer to draw the overlay. The byte that triggers the draw is not shown.
     fn refresh(&mut self);
     /// A call capability on the terminal endpoint, badged `job`, minted from our own. The handle, or `None`.
-    fn mint_job(&mut self, job: u32) -> Option<u32>;
+    fn mint_job(&mut self, job: u32) -> Option<azos_abi::cap::HandleWord>;
     /// Revoke what [`Console::mint_job`] made, and anything derived or lent from it, wherever it now sits.
-    fn revoke_job(&mut self, handle: u32);
+    fn revoke_job(&mut self, handle: azos_abi::cap::HandleWord);
 }
 
 pub trait Gate {
-    /// [`state::OPEN`] (nobody enrolled), [`state::LOCKED`], or [`state::SESSION`]. A service that cannot be reached counts as `LOCKED`.
+    /// [`state::OPEN`] (nobody enrolled), [`state::LOCKED`], [`state::SESSION`], or [`state::FIRST_USER`]. A service that cannot be reached counts as `LOCKED`.
     /// Asked only on a gated console. The call right is minted for no other case (`azos_topology::builder::login_call_withheld`).
     fn state(&mut self) -> u32;
     fn login(&mut self, user: [u64; NAME_WORDS], credential: [u64; CREDENTIAL_WORDS]) -> u32;
+    /// Make the device's first user and start its session.
+    fn first(&mut self, user: [u64; NAME_WORDS], credential: [u64; CREDENTIAL_WORDS], code: u64) -> u32;
     /// Stop the shell and everything under it. `true` only when the service says nothing is left (`ended::OK`).
     /// A shell that survived, or a service that cannot be asked, returns `false`. The prompt is not drawn while anything of the last user may still be running.
     fn end(&mut self) -> bool;
@@ -44,7 +46,7 @@ pub trait Gate {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoginRight {
     /// We hold it. The console is gated, so ask the service.
-    Held(u32),
+    Held(azos_abi::cap::HandleWord),
     /// The row grants none (withheld when nobody is enrolled). There is no gate.
     NotGranted,
     /// Granted, but not held. The console is gated, the service cannot be asked, and nobody is let in.
@@ -55,7 +57,7 @@ impl LoginRight {
     /// A positive handle is held. `NotFound` means none was granted. Anything else was granted and is missing here, or the lookup failed.
     pub fn of(rc: isize) -> Self {
         if rc > 0 {
-            LoginRight::Held(rc as u32)
+            LoginRight::Held(rc as azos_abi::cap::HandleWord)
         } else if rc == azos_abi::error::Status::NotFound.to_syscall_ret() as isize {
             LoginRight::NotGranted
         } else {
@@ -64,7 +66,7 @@ impl LoginRight {
     }
 }
 
-pub fn gate_state(right: LoginRight, ask: impl FnOnce(u32) -> Option<u32>) -> u32 {
+pub fn gate_state(right: LoginRight, ask: impl FnOnce(azos_abi::cap::HandleWord) -> Option<u32>) -> u32 {
     match right {
         LoginRight::NotGranted => state::OPEN,
         LoginRight::Missing => state::LOCKED,
@@ -80,6 +82,9 @@ impl Gate for NoGate {
         state::OPEN
     }
     fn login(&mut self, _: [u64; NAME_WORDS], _: [u64; CREDENTIAL_WORDS]) -> u32 {
+        status::NOT_NOW
+    }
+    fn first(&mut self, _: [u64; NAME_WORDS], _: [u64; CREDENTIAL_WORDS], _: u64) -> u32 {
         status::NOT_NOW
     }
     fn end(&mut self) -> bool {
@@ -149,7 +154,7 @@ pub struct JobLend {
     /// Job id, which is also the capability's badge.
     pub job: u32,
     /// Our badged copy, the root of what was lent.
-    handle: u32,
+    handle: azos_abi::cap::HandleWord,
     /// Client mode and echo at the moment the terminal was lent.
     raw: bool,
     echo: bool,
@@ -447,7 +452,13 @@ impl<C: Console, G: Gate> Service<C, G> {
         'prompt: loop {
             self.prompt.reset();
             self.attention = false;
-            self.say(b"\nAzOS login\nlogin: ");
+            let first = self.gate.state() == state::FIRST_USER;
+            if first {
+                self.prompt.ask_first();
+                self.say(b"\nAzOS has no user yet. The code is on the device's label.\ndevice code: ");
+            } else {
+                self.say(b"\nAzOS login\nlogin: ");
+            }
             loop {
                 let mut buf = [0u8; 64];
                 let n = match self.secure_read(&mut buf) {
@@ -474,7 +485,14 @@ impl<C: Console, G: Gate> Service<C, G> {
                     }
                     match step {
                         Step::More => {}
+                        Step::User => self.say(b"new user: "),
                         Step::Passphrase => self.say(b"passphrase: "),
+                        Step::Again => self.say(b"passphrase again: "),
+                        Step::Differ => {
+                            wipe(&mut buf);
+                            self.say(b"\nThe passphrases differ\n");
+                            continue 'prompt;
+                        }
                         Step::Cancel => {
                             wipe(&mut buf);
                             self.prompt.reset();
@@ -483,7 +501,7 @@ impl<C: Console, G: Gate> Service<C, G> {
                         }
                         Step::Submit => {
                             wipe(&mut buf);
-                            if self.submit() {
+                            if self.submit(first) {
                                 return;
                             }
                             continue 'prompt;
@@ -495,17 +513,24 @@ impl<C: Console, G: Gate> Service<C, G> {
         }
     }
 
-    /// Build the credential, wipe the passphrase, then ask the login service. `true` when the user's shell started.
-    fn submit(&mut self) -> bool {
+    /// Build the credential, wipe the passphrase, then ask the login service, `first` to make the device's first user. `true` when the user's shell started.
+    fn submit(&mut self, first: bool) -> bool {
         let Some(name) = pack_name(self.prompt.user()) else {
             self.prompt.reset();
+            return false;
+        };
+        let code = if first { parse_code(self.prompt.code()) } else { Some(0) };
+        let short = first && self.prompt.passphrase().len() < FIRST_PASSPHRASE_MIN;
+        let Some(code) = code.filter(|_| !short) else {
+            self.prompt.reset();
+            self.say(if short { b"\nThe passphrase needs 8 characters or more\n" } else { b"\nThe code has 12 letters and digits\n" });
             return false;
         };
         let mut cred = azos_login::credential(self.prompt.user(), self.prompt.passphrase());
         self.prompt.reset();
         let mut words = pack_credential(&cred);
         wipe(&mut cred);
-        let rc = self.gate.login(name, words);
+        let rc = if first { self.gate.first(name, words, code) } else { self.gate.login(name, words) };
         wipe_words(&mut words);
         match rc {
             status::STARTED => {
@@ -520,7 +545,7 @@ impl<C: Console, G: Gate> Service<C, G> {
                 false
             }
             status::NOT_READY => {
-                self.say(b"\nlogin: this board cannot verify a login\n");
+                self.say(if first { b"\nThis device has no code or could not keep the user\n" } else { b"\nlogin: this board cannot verify a login\n" });
                 false
             }
             status::NO_SESSION => {
@@ -528,7 +553,7 @@ impl<C: Console, G: Gate> Service<C, G> {
                 false
             }
             _ => {
-                self.say(b"\nLogin incorrect\n");
+                self.say(if first { b"\nWrong device code\n" } else { b"\nLogin incorrect\n" });
                 false
             }
         }

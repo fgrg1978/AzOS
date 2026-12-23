@@ -11,6 +11,17 @@ pub struct SpinLock<T> {
     inner: Mutex<T>,
 }
 
+#[cfg(not(kani))]
+std::thread_local! {
+    static NEXT_SPINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Model a known wait on the next observed acquisition by this host thread.
+#[cfg(not(kani))]
+pub fn set_next_lock_spins(spins: usize) {
+    NEXT_SPINS.with(|next| next.set(spins));
+}
+
 /// Kani explores one thread, so the lock is a plain cell: the proofs assume
 /// every access is linearized, which is what a real lock provides.
 #[cfg(kani)]
@@ -49,6 +60,9 @@ impl<T> SpinLock<T> {
         Guard { inner: unsafe { &mut *self.inner.get() } }
     }
     pub fn lock_irqsave(&self) -> Guard<'_, T> {
+        self.lock()
+    }
+    pub fn lock_irqsave_observed(&self, _spin: impl FnMut()) -> Guard<'_, T> {
         self.lock()
     }
     pub fn try_lock(&self) -> Option<Guard<'_, T>> {
@@ -103,6 +117,11 @@ impl<T> SpinLock<T> {
         self.lock()
     }
 
+    pub fn lock_irqsave_observed(&self, mut spin: impl FnMut()) -> Guard<'_, T> {
+        for _ in 0..NEXT_SPINS.with(|next| next.replace(0)) { spin(); }
+        self.lock_irqsave()
+    }
+
     pub fn try_lock(&self) -> Option<Guard<'_, T>> {
         match self.inner.try_lock() {
             Ok(g) => Some(Guard { inner: g, _cs: critical_section() }),
@@ -144,6 +163,11 @@ pub mod kmutex {
 
 pub mod spinlock {
     pub use super::{Guard, IrqSaveGuard, SpinLock, SpinLockGuard};
+
+    /// No interrupts on the host.
+    pub fn irqs_masked<R>(f: impl FnOnce() -> R) -> R {
+        f()
+    }
 }
 
 /// The real `lockdep`'s calls the driver crates make
@@ -155,6 +179,38 @@ pub mod lockdep {
     pub const DRAIN_IN_LOG: bool = false;
     pub fn might_sleep(_what: &'static str) {}
     pub fn might_wait_device(_what: &'static str) {}
+
+    std::thread_local! {
+        static HEARD: std::cell::RefCell<Option<Vec<(&'static str, &'static str)>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Run `f` and answer what its thread told lockdep: `(class, call)`, in order.
+    pub fn heard(f: impl FnOnce()) -> Vec<(&'static str, &'static str)> {
+        HEARD.with(|h| *h.borrow_mut() = Some(Vec::new()));
+        f();
+        HEARD.with(|h| h.borrow_mut().take()).unwrap_or_default()
+    }
+
+    /// The real one's surface (`lockdep_order.rs`), with no graph behind it.
+    pub struct OrderClass(&'static str);
+
+    pub static SHOOT: OrderClass = OrderClass("shoot");
+    pub static SECTION: OrderClass = OrderClass("section");
+    pub static PARK: OrderClass = OrderClass("park");
+
+    impl OrderClass {
+        pub const fn raw() -> Self { OrderClass("raw") }
+        fn say(&self, call: &'static str) {
+            HEARD.with(|h| if let Some(v) = h.borrow_mut().as_mut() { v.push((self.0, call)); });
+        }
+        pub fn acquire<T>(&self, _word: &T) { self.say("acquire"); }
+        pub fn acquired<T>(&self, _word: &T) { self.say("acquired"); }
+        pub fn release<T>(&self, _word: &T) { self.say("release"); }
+        pub fn enter(&self) { self.say("enter"); }
+        pub fn hold(&self) { self.say("hold"); }
+        pub fn leave(&self) { self.say("leave"); }
+        pub fn wait(&self) { self.say("wait"); }
+    }
 }
 
 /// The real `Claim`'s surface (`crates/core/sync/src/claim.rs`): one owner
@@ -189,6 +245,12 @@ pub mod claim {
             }
             *b = true;
             ClaimGuard { claim: self }
+        }
+        pub fn try_acquire(&self) -> Option<ClaimGuard<'_, T>> {
+            let mut b = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+            if *b { return None; }
+            *b = true;
+            Some(ClaimGuard { claim: self })
         }
     }
 
@@ -259,7 +321,7 @@ pub mod waitqueue {
     pub fn set_caller_tid(tid: u32) { TID.with(|t| t.set(tid)) }
 }
 
-/// The PI futex entry the native futex calls reach (`vdso_notify::futex_pi`):
+/// The PI futex entry the native futex calls reach (`vdso_notify`):
 /// no PI futexes on the host, so every call answers `Unsupported` as the kernel
 /// does with nothing registered.
 pub mod pi_futex {
@@ -267,6 +329,15 @@ pub mod pi_futex {
 
     pub const ENABLED: bool = true;
     pub const FUTEX_TID_MASK: u32 = 0x3FFF_FFFF;
+    /// Mirrors the kernel's owner name: 0 and past the owner field are none.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub struct PiName(u32);
+    impl PiName {
+        pub const fn new(raw: u32) -> Option<PiName> {
+            if raw == 0 || raw > FUTEX_TID_MASK { None } else { Some(PiName(raw)) }
+        }
+        pub const fn raw(self) -> u32 { self.0 }
+    }
     /// What a PI call asks.
     pub enum PiCmd {
         Lock { deadline: Option<u64> },
@@ -302,8 +373,8 @@ pub mod pi_names {
     pub static NAMES: ThreadNames = ThreadNames;
     static NAMED: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
     impl ThreadNames {
-        pub fn set_foreign(&self, t: u32, name: u32) {
-            NAMED.lock().unwrap_or_else(|e| e.into_inner()).push((t, name));
+        pub fn set_foreign(&self, t: u32, name: Option<crate::pi_futex::PiName>) {
+            NAMED.lock().unwrap_or_else(|e| e.into_inner()).push((t, name.map_or(0, |n| n.raw())));
         }
     }
     /// Test-only: the `(task, name)` of every name set since the last take.
@@ -361,6 +432,11 @@ pub mod pi_owner {
 /// the lock-free code under test face more interleavings, never fewer).
 pub mod preempt {
     std::thread_local! {
+        pub static RESCHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    pub fn need_resched() -> bool { RESCHED.get() }
+
+    std::thread_local! {
         static DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     }
     pub struct PreemptGuard;
@@ -377,8 +453,34 @@ pub mod preempt {
     pub fn may_block() -> bool {
         DEPTH.with(|d| d.get()) == 0
     }
+    /// A spin guard is live on this thread.
+    pub fn disabled() -> bool {
+        DEPTH.with(|d| d.get()) != 0
+    }
+    /// No interrupts to mask on the host.
+    pub fn irqs_enabled() -> bool { true }
+}
+
+/// The `held` surface the `fat-pi-io-probe` count reads. The host has no
+/// `Mutex` table: a test says how many this thread holds ([`set_held`]).
+pub mod held {
+    std::thread_local! {
+        static HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    /// Host tests only: how many `Mutex`es this thread answers as holding.
+    pub fn set_held(n: usize) { HELD.with(|h| h.set(n)) }
+    pub fn held_by(_tid: u32) -> u32 { HELD.with(|h| h.get()) as u32 }
+    /// Distinct non-zero stand-in addresses, outermost first.
+    pub fn held_addrs(_tid: u32, out: &mut [usize]) -> usize {
+        let n = HELD.with(|h| h.get()).min(out.len());
+        for (i, o) in out[..n].iter_mut().enumerate() { *o = 0x1000 + i; }
+        n
+    }
 }
 pub use preempt::{critical_section, PreemptGuard};
+
+impl azos_rings::NoPreempt for PreemptGuard {}
+impl<T> azos_rings::NoPreempt for Guard<'_, T> {}
 
 /// The real `scope::IrqOff` surface. The host has no interrupts to mask; the
 /// token counts as a section that may not block, as the kernel's does.

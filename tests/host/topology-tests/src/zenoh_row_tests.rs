@@ -25,8 +25,8 @@ fn the_gateway_row_calls_decisions_and_reads_entropy() {
     assert_eq!(row.is_some(), azos_topology::builder::ZENOH_GW_ROW, "a row exactly when Kconfig ZENOH_GW");
     let Some(row) = row else { return };
     let caps = t.caps_of(row);
-    assert_eq!(caps.len(), 3);
-    assert!(caps.iter().all(|c| c.kind == CapKind::Endpoint), "no directory: the gateway opens no file (its configuration is Kconfig)");
+    assert_eq!(caps.len(), 4);
+    assert!(caps[..3].iter().all(|c| c.kind == CapKind::Endpoint), "no directory: the gateway opens no file (its configuration is Kconfig)");
     assert!(t.row_lends(row, b"decisions"), "the lend right on decisions");
     assert_eq!((caps[2].kind, caps[2].perms, caps[2].transfer), (CapKind::Endpoint, CapPerms::READ, false));
     assert_eq!(caps[2].target.as_bytes(), b"entropy");
@@ -35,8 +35,7 @@ fn the_gateway_row_calls_decisions_and_reads_entropy() {
 }
 
 /// The relay of the QUIC link (`userspace/lib/quic`, Kconfig `RPC_QUIC`): its
-/// row is its whole authority, `READ` on `entropy` and nothing else (the
-/// network is its seccomp profile's). No lend right, no export, no endpoint
+/// row is its whole authority, `READ` on `entropy` and its UDP ports. No lend right, no export, no endpoint
 /// it serves: the QUIC stack and its TLS hold nothing the RPC server's
 /// lend rights are. It starts with the row and is restarted on failure.
 /// The row exists exactly with `RPC_QUIC`.
@@ -51,7 +50,7 @@ fn the_relay_row_reads_entropy_and_holds_nothing_else() {
     assert_eq!(row.is_some(), azos_topology::builder::RPCQUIC_ROW, "a row exactly when Kconfig RPC_QUIC");
     let Some(row) = row else { return };
     let caps = t.caps_of(row);
-    assert_eq!(caps.len(), 1);
+    assert_eq!(caps.len(), 2, "entropy and the network");
     assert_eq!((caps[0].kind, caps[0].perms, caps[0].transfer), (CapKind::Endpoint, CapPerms::READ, false));
     assert_eq!(caps[0].target.as_bytes(), b"entropy");
     assert!(row.start, "the kernel starts it with the row");

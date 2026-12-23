@@ -76,6 +76,22 @@ pub fn write_satp(val: usize) {
     crate::tlb::publish(hart, val);
     // Outside `prepare_switch` the hart's TLB generation is unknown, so the next user switch flushes under `TLB_RETAIN`.
     azos_arch_api::tlb_gen::mark_stale(hart);
+    load_satp(val);
+}
+
+/// [`write_satp`] for a root whose tables end (`tlb_gen::leave_root`).
+#[inline(always)]
+pub fn leave_satp(val: usize) {
+    // percpu-hint: the arch contract: called on the exit path with interrupts off
+    let hart = hart_id();
+    azos_arch_api::tlb_gen::leave_root(|| load_satp(val), || {
+        azos_arch_api::tlb_gen::mark_stale(hart);
+        crate::tlb::publish(hart, val);
+    });
+}
+
+#[inline(always)]
+fn load_satp(val: usize) {
     unsafe {
         core::arch::asm!(
             "csrw satp, {}",

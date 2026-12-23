@@ -21,12 +21,18 @@ pub(crate) use loader::*;
 mod decision_console;
 #[cfg(feature = "decisions-console")]
 pub(crate) use decision_console::*;
+mod capsweep;
+pub(crate) use capsweep::*;
 mod contain;
 pub(crate) use contain::*;
+#[cfg(feature = "mm-reclaim")]
+mod pressure_observer;
 #[cfg(feature = "mm-reclaim")]
 mod reclaim;
 #[cfg(feature = "mm-reclaim")]
 pub(crate) use reclaim::*;
+#[cfg(feature = "mm-reclaim")]
+pub(crate) use pressure_observer::install as install_pressure_victim_minter;
 #[cfg(feature = "board-io")]
 #[cfg(all(feature = "board-io", not(feature = "ina219-kmodule")))]
 mod ina219_host;
@@ -40,7 +46,11 @@ mod ina219_kmod;
 pub(crate) use ina219_kmod::*;
 #[cfg(feature = "board-io")]
 pub(crate) use buzzer_host::*;
-// One capture task, and the frame pool it fills.
+// The frame pool, and on a robot the CSI capture task that fills it.
+#[cfg(feature = "camera")]
+mod cam_pool;
+#[cfg(feature = "camera")]
+pub(crate) use cam_pool::*;
 #[cfg(feature = "use-robot")]
 mod cam_capture;
 #[cfg(feature = "use-robot")]

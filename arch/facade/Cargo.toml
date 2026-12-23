@@ -65,3 +65,6 @@ azos_arch_x86_64 = { path = "../x86_64" }
 
 [dependencies]
 azos_arch_x86_64 = { path = "../x86_64", optional = true }
+
+[lints]
+workspace = true

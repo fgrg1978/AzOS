@@ -73,6 +73,18 @@ pub trait ArchPlatform: Send + Sync + crate::lazy_fp::UserFp {
 
     fn pt_window_close(&self, _saved: u64) {}
 
+    /// aarch64 FEAT_MTE2 with the kernel heap's tags on (Kconfig `KHEAP_MTE_*`): the linear map is Tagged Normal and this CPU checks tags. False on every other ISA, and on a CPU or a boot without them.
+    fn mem_tags_on(&self) -> bool { false }
+
+    /// The allocation tag of the 16-byte granule at `p`, granule-aligned in the linear map, with [`Self::mem_tags_on`]. Reads tag memory only.
+    fn mem_tag_load(&self, _p: *const u8) -> u8 { 0 }
+
+    /// Give `[p, p + len)` one random allocation tag that is none of those set in `avoid` (bit n: tag n), and return `p` carrying it in bits 59:56. Tags 0 and 15 are never picked. With [`Self::mem_tags_on`], and `p` and `len` granule multiples in the linear map. Writes tag memory only.
+    fn mem_tag_set(&self, p: *mut u8, _len: usize, _avoid: u16) -> *mut u8 { p }
+
+    /// An asynchronous tag-check fault was noted on this CPU since the last call; the call clears it.
+    fn mem_tag_async_fault(&self) -> bool { false }
+
     const KERNEL_PHYS_TO_VIRT_OFFSET: usize;
 
     /// x86_64: the top 2 GiB (`-mcmodel=kernel`), not the direct map.
@@ -94,9 +106,10 @@ pub trait ArchPlatform: Send + Sync + crate::lazy_fp::UserFp {
 
     fn tlb_join(&self, cpu: usize);
 
-    /// A stopped CPU never answers an IPI.
+    /// A stopped CPU never answers an IPI: when this returns, no invalidation waits for `cpu` or will. Called on `cpu`, interrupts masked until it stops.
     fn tlb_leave(&self, cpu: usize) -> usize;
 
+    /// Undo [`Self::tlb_leave`] on a CPU that did not stop, and drop every translation it holds: invalidations skipped it meanwhile. Same caller.
     fn tlb_return(&self, cpu: usize, word: usize);
 
     fn cpu_stop_available(&self, cpu: usize) -> bool;
@@ -129,9 +142,18 @@ pub trait ArchPlatform: Send + Sync + crate::lazy_fp::UserFp {
     /// `None` while unpublished, and the exit then leaves both tables to the reuse fallback.
     fn exit_root_published(&self) -> Option<usize> { Some(0) }
 
-    fn leave_user_root_local(&self, word: usize, _published: usize) { self.install_user_root_local(word) }
+    /// To the kernel root by [`crate::tlb_gen::leave_root`], interrupts off. `published`: [`Self::exit_root_published`].
+    fn leave_user_root_local(&self, word: usize, published: usize);
 
     fn kernel_root_live(&self) -> usize { 0 }
+
+    /// The running task leaves every frame of its kernel stack and goes on in `f` at `top`, as a new task enters its
+    /// first function. On each ISA the stack pointer at a task's entry to user mode is the base every later trap builds
+    /// its frame on, so what lies above an entry made from deep in the stack is lost for the task's life.
+    /// # Safety
+    /// `top` is the 16-aligned top of the stack the caller runs on. No frame on it owns a lock, a guard or memory, and
+    /// nothing keeps a pointer into it.
+    unsafe fn restart_stack(&self, top: usize, f: extern "C" fn() -> !) -> !;
 
     /// riscv64 masks `sstatus.SIE` and publishes `word` so the entry asm's install has nothing between.
     fn user_entry_prepare(&self, _word: usize) {}
@@ -197,7 +219,7 @@ pub struct MsiHooks {
     pub supported: fn() -> bool,
     pub alloc: fn() -> Option<u32>,
     pub free: fn(u32),
-    /// riscv64: an IMSIC file is enabled by its own hart only.
+    /// riscv64: an IMSIC file is enabled by its own hart; another hart is asked by mailbox and IPI, so the identity is on a moment later.
     pub enable: fn(u32, u32) -> bool,
     /// Address and data a function writes to raise `vector` on `cpu`. `rid` is its requester id; riscv64 and aarch64 ignore it,
     /// x86_64 binds a remapping-table entry to it and refuses [`MSI_RID_NONE`] once interrupt remapping is on.
@@ -220,7 +242,7 @@ pub trait ArchEntry {
     /// False on x86_64 COM1 (port 0x3F8). Mapping that "window" would map physical page 0.
     const CONSOLE_MMIO: bool = true;
 
-    /// True where the interrupt chip latches an edge that arrives while its line is masked (riscv64 PLIC/APLIC, aarch64 GIC), so the kernel's own lines can be served by the irq thread. False where such an edge is lost (x86_64 IOAPIC): the lines stay in the interrupt handler.
+    /// The entry hands the kernel's own lines to the irq thread. A chip that loses an edge arriving on a masked line says so per line (`IrqChip::loses_masked_edge`). False: the lines stay in the interrupt handler.
     const THREADS_KERNEL_LINES: bool = false;
 
     /// The irq thread's body for one kernel line. Only called when `THREADS_KERNEL_LINES`.
@@ -320,6 +342,6 @@ pub trait ArchEntry {
     /// `(ticks, monotonic ms)`, or `None` while the timebase is unknown.
     fn vdso_clock(&self) -> Option<(u64, u64)>;
 
-    /// `(counter at base, ticks at base, 32.32 multiplier)`. `Some` also marks the counter native.
+    /// `(counter at base, ticks at base, 32.32 multiplier)`, 2^32 where the counter is the clock. `None`: ring 3 asks the kernel.
     fn vdso_counter_scale(&self) -> Option<(u64, u64, u64)>;
 }

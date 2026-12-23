@@ -233,6 +233,7 @@ endchoice
 
 choice
     prompt "POE (stage-1 permission overlays, FEAT_S1POE)"
+    default A64_POE_PROBE if SECURITY_HARDENED || (SECURITY_SEPARATION_STATIC && !PRESET_INDUSTRIAL && !PRESET_AUTOMOTIVE)
     default A64_POE_NEVER
     help
       ID_AA64MMFR3_EL1.S1POE (and FEAT_TCR2): a 3-bit index in the leaf (bits
@@ -250,7 +251,13 @@ choice
       whose stage 2 protects the pool, and not selectable with the
       hypervisor (HV): its world switch does not save TCR2_EL1 and POR_EL1, so
       a guest could rewrite the host's overlay and the host's would apply to the
-      guest. Default n.
+      guest. The Hardened and the separation-static postures start at probe where
+      HV is off, but for the industrial and automotive presets, which start at n
+      for the time of a page-table write; the boot records it. General, a
+      hypervisor build and Confidential, whose monitor protects the tables, start
+      at n. FEAT_S1POE is Armv8.9: a Cortex-A76
+      (Raspberry Pi 5) has none, so probe builds the pool and protects nothing
+      there, and the sealed security records say so.
       n: nothing built. probe: use it where the CPU has it, else the tables stay
       writable (PT_PROTECTION_SOFT is the fallback window). require: the boot
       refuses a CPU without it.
@@ -306,7 +313,10 @@ choice
     default A64_MTE_PROBE
     help
       4-bit tags per 16-byte granule, checked on every access. Optional at
-      every level. No tagging allocator yet. Exported to ring 3 as
+      every level. The kernel heap uses them when KHEAP_MTE_SYNC or
+      KHEAP_MTE_ASYNC is set and the CPU has FEAT_MTE2 (ID_AA64PFR1_EL1.MTE
+      >= 2); n keeps them off whatever that choice says. No allocator of
+      ring 3 uses them yet. Exported to ring 3 as
       HWCAP_A64_MTE (and HWCAP_A64_MTE_SYNC with tag checking) in
       the vDSO hwcap word (azos_libsys::vdso_hwcap), set only once the kernel grants EL0 tag access
       (SCTLR_EL1.ATA0 and a Normal-Tagged MAIR attribute; it does not grant it,
@@ -509,7 +519,9 @@ choice
     prompt "FEAT_SPECRES prediction restriction (CFP/DVP/CPP RCTX) for time protection"
     default A64_SPECRES_PROBE
     help
-      On a switch between two time-protected Domains (TIME_PROTECTION):
+      On the predictor barrier between user Domains (PREDICTOR_BARRIER_*)
+      when the CPU has no per-Domain SCXTNUM_EL0 (FEAT_CSV2_2), and on a
+      switch between two time-protected Domains (TIME_PROTECTION):
       CFP, DVP and CPP RCTX (and COSP with FEAT_SPECRES2) for every ASID at
       EL0 and at EL1, then DSB and ISB, so control-flow, data-value and cache
       prefetch predictions trained before the switch do not steer execution
@@ -537,8 +549,8 @@ choice
       touched again costs one fault that sets AF in software
       (`Mmu::resolve_accessed_fault`). Correctness does not depend on it.
       ID_AA64MMFR1_EL1.HAFDBS [3:0] >= 1 (Armv8.1; Cortex-A53 and A72 lack
-      it, A76 has it). Hardware dirty state (TCR_EL1.HD) is not enabled: it
-      acts on descriptors with DBM set, which none is. n: AF is software.
+      it, A76 has it). Hardware dirty state (TCR_EL1.HD) is A64_HW_DIRTY.
+      n: AF is software.
       require: a CPU without it is refused.
 
     config A64_HAFDBS_NEVER
@@ -548,6 +560,42 @@ choice
     config A64_HAFDBS_REQUIRE
         bool "require: baseline; refuse to boot without it"
 endchoice
+
+config A64_HW_DIRTY
+    bool "Hardware dirty state (TCR_EL1.HD, DBM leaves)"
+    default n
+    depends on !A64_HAFDBS_NEVER && A64_S1PIE_NEVER
+    help
+      Writable leaves carry DBM (bit 51) and, with TCR_EL1.HD, the PE clears
+      AP[2] of such a leaf on the first store through it instead of leaving
+      it for software: AP[2] clear is dirty, set is clean. The write-back of
+      a Paged object (`Mmu::harvest_dirty`, MM_HW_DIRTY) reads and clears it.
+      ID_AA64MMFR1_EL1.HAFDBS [3:0] >= 2 (Cortex-A76 has it). A Cortex-A55
+      of any revision, and Kryo 4xx Silver, is refused (erratum 1024718: a
+      DBM or AP update without break-before-make may be applied wrongly): HD
+      stays off there and every writable page is written back as before.
+      Not with S1PIE, where DBM is an index bit of the permission table.
+      n: DBM is not set (unless S1PIE needs it) and HD stays clear. Off by
+      default until the Arm ARM statements this relies on are read again
+      (HD with S1PIE, the erratum's core list).
+
+config A64_DIRTY_FAULT
+    bool "Dirty state by page fault where TCR_EL1.HD is off"
+    default n
+    depends on MM_HW_DIRTY && A64_S1PIE_NEVER
+    help
+      Writable leaves carry DBM (bit 51) and a leaf cleaned by a write-back
+      has AP[2] set, so the next store through it faults and
+      `Mmu::resolve_dirty_fault` clears AP[2] again, as `A64_HW_DIRTY` does
+      in hardware. It is what gives a core without HAFDBS level 2 (every
+      Cortex-A55, Cortex-A53, A72) the write-back of only the pages a
+      store reached, at one fault for each page stored to after a
+      write-back. It takes effect only where HD is off, so a CPU with HD
+      and `A64_HW_DIRTY` keeps the hardware path. Not with S1PIE, where DBM
+      is an index bit of the permission table.
+      n: a writable mapping's pages are all written back. Off by default
+      until the Arm ARM statements this relies on are read again (DBM
+      ignored with HD clear; the erratum 1024718 notice for the A55 list).
 
 choice
     prompt "Performance Monitors (PMUv3: cycle counter, instructions, one event)"

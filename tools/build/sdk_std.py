@@ -87,6 +87,14 @@ EDITS = [
     # std::net: the sockets over the native Node ops (sdk/std/sys/net/connection/azos.rs).
     ("src/sys/net/connection/mod.rs", "    target_os = \"motor\" => {\n        mod motor;\n        pub use motor::*;\n    }\n",
      AZOS_ARM + "    target_os = \"motor\" => {\n        mod motor;\n        pub use motor::*;\n    }\n"),
+    # std::io::pipe and std::process: a byte pipe and a child's Domain (sdk/std/sys/pipe/azos.rs, sdk/std/sys/process/azos.rs).
+    ("src/sys/pipe/mod.rs", "    target_os = \"motor\" => {\n        mod motor;\n        pub use motor::{Pipe, pipe};\n    }\n",
+     "    target_os = \"azos\" => {\n        mod azos;\n        pub(crate) use azos::{Pipe, pipe};\n    }\n    target_os = \"motor\" => {\n        mod motor;\n        pub use motor::{Pipe, pipe};\n    }\n"),
+    ("src/sys/process/mod.rs", "    target_os = \"motor\" => {\n        mod motor;\n        use motor as imp;\n    }\n",
+     "    target_os = \"azos\" => {\n        mod azos;\n        use azos as imp;\n    }\n    target_os = \"motor\" => {\n        mod motor;\n        use motor as imp;\n    }\n"),
+    # The shared `output` over `spawn` and `read_output`, not a platform's own.
+    ("src/sys/process/mod.rs", "    target_os = \"motor\"\n))]\npub fn output(", "    target_os = \"motor\",\n    target_os = \"azos\"\n))]\npub fn output("),
+    ("src/sys/process/mod.rs", "    target_os = \"motor\"\n)))]\npub use imp::output;", "    target_os = \"motor\",\n    target_os = \"azos\"\n)))]\npub use imp::output;"),
     # Thread-local keys, like motor's (racy lazy key over a platform key).
     ("src/sys/thread_local/mod.rs", "        target_os = \"motor\" => {\n            mod racy;\n",
      "        target_os = \"azos\" => {\n            mod racy;\n            mod azos;\n            pub(super) use racy::LazyKey;\n            pub(super) use azos::{Key, get, set};\n            use azos::{create, destroy};\n        }\n        target_os = \"motor\" => {\n            mod racy;\n"),
@@ -177,4 +185,5 @@ def main():
     print(DEST)
 
 
-main()
+if __name__ == "__main__":
+    main()

@@ -221,14 +221,14 @@ pub struct BlobHost {
 #[derive(Clone)]
 pub struct Host {
     pub blobs: Rc<RefCell<BlobHost>>,
-    pub mem: Rc<RefCell<HashMap<u32, Region>>>,
+    pub mem: Rc<RefCell<HashMap<azos_abi::cap::HandleWord, Region>>>,
     pub now: Rc<Cell<u64>>,
     /// How long the next run takes, nanoseconds.
     pub run_ns: Rc<Cell<u64>>,
     /// Capabilities released, in order.
-    pub released: Rc<RefCell<Vec<u32>>>,
+    pub released: Rc<RefCell<Vec<azos_abi::cap::HandleWord>>>,
     /// First capability of the context logs. Context `n` is `base + n`, `PAGE` bytes. `None`: the service made no logs.
-    pub log: Rc<Cell<Option<u32>>>,
+    pub log: Rc<Cell<Option<azos_abi::cap::HandleWord>>>,
     /// No `log`: regions from `lazy_regions`, made on first ask and handed over then. Context `n`'s capability is `LAZY_CAP + n`.
     pub lazy: Rc<RefCell<Vec<(*mut u8, usize)>>>,
     /// The contexts whose object was made, in the order they asked.
@@ -236,7 +236,7 @@ pub struct Host {
 }
 
 /// The first capability of the objects made on demand (`Host::lazy`).
-pub const LAZY_CAP: u32 = 70;
+pub const LAZY_CAP: azos_abi::cap::HandleWord = 70;
 
 impl Host {
     pub fn new() -> Host {
@@ -253,7 +253,7 @@ impl Host {
     }
 
     /// A tensor pair as a client would move it: capability numbers, input filled.
-    pub fn tensors(&self, base: u32, x: &[f32]) -> (u32, u32) {
+    pub fn tensors(&self, base: azos_abi::cap::HandleWord, x: &[f32]) -> (azos_abi::cap::HandleWord, azos_abi::cap::HandleWord) {
         let (i, o) = (base, base + 1);
         let mut input = tensor(x);
         input.resize(PAGE, 0);
@@ -263,7 +263,7 @@ impl Host {
         (i, o)
     }
 
-    pub fn output(&self, cap: u32, n: usize) -> Vec<f32> {
+    pub fn output(&self, cap: azos_abi::cap::HandleWord, n: usize) -> Vec<f32> {
         floats(&self.mem.borrow()[&cap].bytes, n)
     }
 }
@@ -275,8 +275,8 @@ impl Platform for Host {
 
     fn with_tensors(
         &mut self,
-        input: u32,
-        output: u32,
+        input: azos_abi::cap::HandleWord,
+        output: azos_abi::cap::HandleWord,
         f: &mut dyn FnMut(&[u8], &mut [u8], &dyn Fn() -> u64),
     ) -> Result<(), TensorError> {
         let r = {
@@ -306,23 +306,31 @@ impl Platform for Host {
         r
     }
 
-    fn drop_cap(&mut self, cap: u32) {
+    fn drop_cap(&mut self, cap: azos_abi::cap::HandleWord) {
         self.released.borrow_mut().push(cap);
     }
 
     fn log_region(&mut self, slot: usize) -> Option<LogObject> {
         // The test's regions (`shared_regions`) are already with the publisher, so nothing fresh is handed over.
         if let Some(base) = self.log.get() {
-            return Some(LogObject { cap: base + slot as u32, bytes: PAGE as u32, fresh: None });
+            return Some(LogObject { cap: base + slot, bytes: PAGE as u32, fresh: None });
         }
         let (base, len) = *self.lazy.borrow().get(slot)?;
-        let cap = LAZY_CAP + slot as u32;
+        let cap = LAZY_CAP + slot;
         let mut made = self.made.borrow_mut();
         if made.contains(&slot) {
             return Some(LogObject { cap, bytes: len as u32, fresh: None });
         }
         made.push(slot);
         Some(LogObject { cap, bytes: len as u32, fresh: Some(base) })
+    }
+
+    /// The slot's next object is another region, as a new memory object is.
+    fn drop_log(&mut self, slot: usize) {
+        self.made.borrow_mut().retain(|&s| s != slot);
+        if let Some(r) = self.lazy.borrow_mut().get_mut(slot) {
+            *r = lazy_region();
+        }
     }
 
     fn blobs_resume(&mut self) -> Blobs {
@@ -383,7 +391,7 @@ pub fn service<'a>(
 }
 
 pub fn limits() -> Limits {
-    Limits { work_bytes: 16 * 1024, quota_uj: 0, window_ns: 1_000_000_000 }
+    Limits { work_bytes: 16 * 1024, quota_uj: 0, window_ns: 1_000_000_000, idle_ns: 10_000_000_000 }
 }
 
 /// A client's calls, delivered in this process with the badge the kernel would stamp.
@@ -428,16 +436,16 @@ pub fn shared_regions() -> (Publisher, Vec<(*mut u8, usize)>) {
 
 /// One zeroed region per context, aligned like a verdict log and given to no publisher. What `Host::lazy` hands over when a context first asks.
 pub fn lazy_regions() -> Vec<(*mut u8, usize)> {
+    (0..infsrv::config::CONTEXTS).map(|_| lazy_region()).collect()
+}
+
+fn lazy_region() -> (*mut u8, usize) {
     let len = infsrv::verdict::region_bytes();
     let layout = std::alloc::Layout::from_size_align(len, infsrv::verdict::region_align()).unwrap();
-    (0..infsrv::config::CONTEXTS)
-        .map(|_| {
-            // Leaked on purpose, like `shared_regions`.
-            let base = unsafe { std::alloc::alloc_zeroed(layout) };
-            assert!(!base.is_null());
-            (base, len)
-        })
-        .collect()
+    // Leaked on purpose, like `shared_regions`.
+    let base = unsafe { std::alloc::alloc_zeroed(layout) };
+    assert!(!base.is_null());
+    (base, len)
 }
 
 /// A request header for interface `id`, op `op` (the dispatcher's wire form), delivered with `badge`.

@@ -14,7 +14,7 @@ compile_error!("uart: no console UART for this ISA");
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 // Console masking goes through `azos_arch::ARCH`, so the ISAs share one path.
-use azos_arch::Interrupts;
+use azos_arch::{Interrupts, SpinWait as _};
 use azos_sync::kmutex::Mutex;
 
 // arch-only: the MMIO back ends' base; x86_64's COM1 is port I/O.
@@ -94,6 +94,7 @@ impl Drop for UartGuard {
         #[cfg(feature = "console-splice-smoke")]
         lock_probe::end_hold(self.t0);
         if SMP_ACTIVE.load(Ordering::Relaxed) {
+            azos_arch::ARCH.order_device_writes(true);
             UART_LOCK.store(false, Ordering::Release);
         }
         azos_arch::ARCH.restore(self.prev_sstatus);
@@ -684,12 +685,14 @@ static PANIC_OWNER: AtomicUsize = AtomicUsize::new(0);
 /// One relaxed load when nobody owns it.
 #[inline(always)]
 fn panic_foreign() -> bool {
+    // percpu-hint: a task that moves in between finishes one write at most, as one already past the check does
     let o = PANIC_OWNER.load(Ordering::Relaxed);
     o != 0 && o != azos_arch::Cpu::hart_id(&azos_arch::ARCH) + 1
 }
 
 #[inline(always)]
 fn panic_owner_is_me() -> bool {
+    // percpu-hint: true on the panic path alone, where interrupts are off; no other hart is the owner
     PANIC_OWNER.load(Ordering::Relaxed) == azos_arch::Cpu::hart_id(&azos_arch::ARCH) + 1
 }
 
@@ -719,6 +722,7 @@ fn hw_write(bytes: &[u8]) {
 /// when another CPU already owns the console and is reporting its own panic.
 /// The caller parks and does not print.
 pub fn console_claim_for_panic() -> bool {
+    // percpu-hint: the panic path: interrupts are off
     let me = azos_arch::Cpu::hart_id(&azos_arch::ARCH) + 1;
     match PANIC_OWNER.compare_exchange(0, me, Ordering::AcqRel, Ordering::Acquire) {
         Ok(_) => true,
@@ -734,6 +738,7 @@ pub fn console_claim_for_panic() -> bool {
 /// `rt-panic-canary-safety`'s observer, prints after the report's core,
 /// never inside it. No-op if this CPU does not own the console.
 pub fn console_release_panic_owner() {
+    // percpu-hint: the panic path: interrupts are off
     let me = azos_arch::Cpu::hart_id(&azos_arch::ARCH) + 1;
     let _ = PANIC_OWNER.compare_exchange(me, 0, Ordering::AcqRel, Ordering::Relaxed);
 }
@@ -1013,6 +1018,9 @@ static RX_WAITER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32:
 /// nobody will deliver would leave the console deaf.
 static RX_WAKE_WIRED: AtomicBool = AtomicBool::new(false);
 
+/// RX owner inside an indefinite console-input syscall, including between its hardware polls.
+pub static INPUT_READER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
 /// The RX interrupt can wake a parked reader. See [`rx_waiter_arm`].
 #[inline]
 pub fn rx_wake_wired() -> bool {
@@ -1096,7 +1104,7 @@ static INTR_SEQ: AtomicU32 = AtomicU32::new(0);
 /// consumed here. Atomics only, so the RX interrupt can call this.
 #[inline]
 fn rx_intercept(c: u8) -> bool {
-    if c == 0x03 && CONSOLE_RX.lendee() != 0 && !cfg!(feature = "console-isig-canary") {
+    if c == 0x03 && CONSOLE_RX.lendee() != 0 {
         INTR_SEQ.fetch_add(1, Ordering::AcqRel);
         INTR_PENDING.fetch_add(1, Ordering::AcqRel);
         return true;

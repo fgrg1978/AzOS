@@ -13,20 +13,20 @@ use azos_devif::fs::{
     READ_ONLY,
 };
 use azos_devif::outcome;
-use azos_ext4_tests::{big, image, Mem, Spec, EXT4};
+use azos_ext4_tests::{big, image, Mem, Spec, EXT4, JAIL_HELLO, SPECS};
 use azos_idl::{MsgDesc, Result as IdlResult, Transport};
 use service::{Host, Service, NODES};
 use std::cell::RefCell;
 use std::path::Path;
 
-const BASE: u32 = 1000;
+const BASE: azos_abi::cap::HandleWord = 1000;
 const NAME: u64 = 0;
 const OUT: u64 = 1024;
 const DATA: u64 = 4096;
 
 struct TestHost {
     region: Vec<u8>,
-    revoked: Vec<u32>,
+    revoked: Vec<azos_abi::cap::HandleWord>,
     /// Handle `BASE + i` carries `lent[i]`.
     lent: Vec<u32>,
     revoke_ok: bool,
@@ -43,11 +43,11 @@ impl Host for TestHost {
     fn region(&mut self) -> &mut [u8] {
         &mut self.region
     }
-    fn derive(&mut self, badge: u32) -> Option<u32> {
+    fn derive(&mut self, badge: u32) -> Option<azos_abi::cap::HandleWord> {
         self.lent.push(badge);
-        Some(BASE + self.lent.len() as u32 - 1)
+        Some(BASE + self.lent.len() - 1)
     }
-    fn revoke(&mut self, handle: u32) -> bool {
+    fn revoke(&mut self, handle: azos_abi::cap::HandleWord) -> bool {
         self.revoked.push(handle);
         self.revoke_ok
     }
@@ -59,7 +59,7 @@ impl Host for TestHost {
     }
 }
 
-fn badge(s: &RefCell<Svc>, h: u32) -> u32 {
+fn badge(s: &RefCell<Svc>, h: azos_abi::cap::HandleWord) -> u32 {
     s.borrow().host.lent[(h - BASE) as usize]
 }
 
@@ -81,12 +81,15 @@ impl Transport for Loop<'_> {
     }
 }
 
-fn service_as(incarnation: u32) -> RefCell<Svc> {
+fn service_on(spec: &Spec, incarnation: u32) -> RefCell<Svc> {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("protocol");
     std::fs::create_dir_all(&dir).unwrap();
-    let spec = Spec { name: "proto-1k", block: 1024, inode: 256, features: EXT4, extended: "", mib: 8, htree: true };
-    let vol = azos_ext4::Volume::mount(Mem(image(&dir, &spec))).unwrap();
+    let vol = azos_ext4::Volume::mount(Mem(image(&dir, spec))).unwrap();
     RefCell::new(Service::new(vol, TestHost::new(incarnation)))
+}
+
+fn service_as(incarnation: u32) -> RefCell<Svc> {
+    service_on(&Spec { name: "proto-1k", block: 1024, inode: 256, features: EXT4, extended: "", mib: 8, htree: true }, incarnation)
 }
 
 fn service() -> RefCell<Svc> {
@@ -100,7 +103,7 @@ fn name(s: &RefCell<Svc>, n: &str) -> Extent {
     Extent { off: NAME, len: n.len() as u32 + 1 }
 }
 
-fn open(s: &RefCell<Svc>, path: &str) -> Result<u32, u32> {
+fn open(s: &RefCell<Svc>, path: &str) -> Result<azos_abi::cap::HandleWord, u32> {
     let n = name(s, path);
     let lent = outcome::served(DirClient::new(Loop(s, DIR_BADGE)).openat(n, READ, 0))?;
     Ok(lent.get().expect("a served open lends a node").raw())
@@ -170,7 +173,7 @@ fn stat_list_and_statfs_answer_the_records() {
         names.push((String::from_utf8(r[..len].to_vec()).unwrap(), e.is_dir, e.size));
     }
     names.sort();
-    let want = ["abs", "big.bin", "deep", "dirlink", "empty.txt", "esc", "fast", "grant", "hello.txt", "jail", "loop1", "loop2", "lost+found", "many", "private", "slow", "sparse.bin"];
+    let want = ["abs", "big.bin", "deep", "dirlink", "empty.txt", "esc", "fast", "grant", "hello.txt", "jail", "loop1", "loop2", "lost+found", "many", "owners", "private", "slow", "sparse.bin"];
     assert_eq!(names.iter().map(|n| n.0.as_str()).collect::<Vec<_>>(), want);
     let get = |n: &str| names.iter().find(|e| e.0 == n).unwrap().clone();
     assert!(get("deep").1 && get("dirlink").1, "a link to a directory lists as one");
@@ -307,28 +310,6 @@ fn a_dir_call_without_the_kernels_badge_is_denied() {
     assert_eq!(outcome::served(DirClient::new(Loop(&s, DIR_BADGE)).statat(n, 0, out)), Ok(()));
 }
 
-/// Taken as the next entry's, a late completion would answer every later read with the one before it.
-/// **Canary.** `stale-completion-canary`.
-#[test]
-fn a_late_completion_is_dropped() {
-    use service::{completion, Completion};
-    // Entry 7 timed out. Its completion, then entry 8's, are in the ring.
-    let ring = [(7u64, 512i32), (8, 1024)];
-    let mut got = None;
-    for &(tag, r) in &ring {
-        match completion(8, tag, r) {
-            Completion::Mine(r) => {
-                got = Some(r);
-                break;
-            }
-            Completion::Stale => continue,
-            Completion::Stray => break,
-        }
-    }
-    assert_eq!(got, Some(1024));
-    assert_eq!(completion(8, 9, 0), Completion::Stray, "a tag not yet given");
-}
-
 fn open_beneath(s: &RefCell<Svc>, path: &str, floor: u32) -> Result<Vec<u8>, u32> {
     let n = name(s, path);
     let lent = outcome::served(DirClient::new(Loop(s, DIR_BADGE)).openat(n, READ, floor))?;
@@ -338,37 +319,45 @@ fn open_beneath(s: &RefCell<Svc>, path: &str, floor: u32) -> Result<Vec<u8>, u32
     Ok(s.borrow().host.region[DATA as usize..DATA as usize + got as usize].to_vec())
 }
 
-/// `floor` leading components root the caller. A link that stays inside works. A `..` past the floor, or an absolute target, is refused. The same names from the root are the files they name, and a deeper floor shrinks what is inside.
-/// **Canary.** `escape-canary`: the resolution may leave the directory, and the refusals below turn into reads of `hello.txt`.
+/// `floor` leading components root the caller: a link resolves with them as its root, so `..` at the floor stays there and an absolute target starts again there.
+/// The file of the same name at the volume's root is never read. A request name that climbs above the floor is malformed.
+/// **Canary.** `escape-canary`: a restart or a `..` at the floor reaches the volume's root, and the reads below turn into `hello.txt`'s.
 #[test]
-fn a_link_out_of_the_callers_directory_is_refused() {
-    let s = service();
-    assert_eq!(open_beneath(&s, "jail/in", 1).unwrap(), b"jail data\n");
-    assert_eq!(open_beneath(&s, "jail/sub/up_in", 1).unwrap(), b"jail data\n");
-    assert_eq!(open_beneath(&s, "jail/data.txt", 1).unwrap(), b"jail data\n");
-    for out in ["jail/out", "jail/sub/out2", "jail/abs", "jail/../hello.txt"] {
-        assert_eq!(open_beneath(&s, out, 1), Err(outcome::DENIED), "{out}");
-        assert_eq!(open_beneath(&s, out, 0).unwrap(), b"hello ext4\n", "{out} from the root");
+fn link_escape_resolves_at_floor() {
+    for spec in SPECS {
+        let s = service_on(spec, 1);
+        let n = spec.name;
+        assert_eq!(open_beneath(&s, "jail/in", 1).unwrap(), b"jail data\n", "{n}");
+        assert_eq!(open_beneath(&s, "jail/sub/up_in", 1).unwrap(), b"jail data\n", "{n}");
+        for p in ["jail/out", "jail/sub/out2", "jail/abs"] {
+            assert_eq!(open_beneath(&s, p, 1).unwrap(), JAIL_HELLO, "{n}: {p}");
+            assert_eq!(open_beneath(&s, p, 0).unwrap(), b"hello ext4\n", "{n}: {p} from the root");
+        }
+        assert_eq!(open_beneath(&s, "jail/sub/up_in", 2), Err(NOT_FOUND), "{n}: rooted at jail/sub, ../data.txt is jail/sub/data.txt");
+        assert_eq!(open_beneath(&s, "jail/../hello.txt", 1), Err(outcome::BAD_ARGUMENT), "{n}");
+        let out = Extent { off: OUT, len: STAT_BYTES as u32 };
+        let size = |floor| {
+            let n = name(&s, "jail/abs");
+            outcome::served(DirClient::new(Loop(&s, DIR_BADGE)).statat(n, floor, out)).unwrap();
+            let r: [u8; STAT_BYTES] = s.borrow().host.region[OUT as usize..OUT as usize + STAT_BYTES].try_into().unwrap();
+            azos_abi::fs::Stat::from_bytes(&r).size
+        };
+        assert_eq!((size(1), size(0)), (JAIL_HELLO.len() as u64, 11), "{n}");
     }
-    assert_eq!(open_beneath(&s, "jail/sub/up_in", 2), Err(outcome::DENIED), "rooted at jail/sub, ../data.txt is outside");
-    let n = name(&s, "jail/out");
-    let out = Extent { off: OUT, len: STAT_BYTES as u32 };
-    assert_eq!(outcome::served(DirClient::new(Loop(&s, DIR_BADGE)).statat(n, 1, out)), Err(outcome::DENIED));
-    assert_eq!(outcome::served(DirClient::new(Loop(&s, DIR_BADGE)).statat(n, 0, out)), Ok(()));
 }
 
-/// A link out of the caller's directory is refused. Listed there, it shows as the link, not as the outside target.
-/// **Canary.** `escape-canary`: the same names are resolved out of the directory.
+/// Listed at a floor, a link shows as what it names there, or as the link when it names nothing there; a directory link that names nothing there cannot be listed.
+/// **Canary.** `escape-canary`: the same names are resolved at the volume's root.
 #[test]
-fn stat_listing_and_statfs_refuse_a_link_out_of_the_callers_directory() {
+fn stat_statfs_resolve_at_floor() {
     let s = service();
     let dir = || DirClient::new(Loop(&s, DIR_BADGE));
     let out = Extent { off: OUT, len: READDIR_NAME_BYTES as u32 };
     let st = Extent { off: OUT, len: STATFS_BYTES as u32 };
     let n = name(&s, "jail/outdir");
-    assert_eq!(outcome::served(dir().readdir(n, 1, 0, out)).map(|_| ()), Err(outcome::DENIED));
-    assert_eq!(outcome::served(dir().statfs(n, 1, st)), Err(outcome::DENIED));
-    assert_eq!(outcome::served(dir().statat(n, 1, Extent { off: OUT, len: STAT_BYTES as u32 })), Err(outcome::DENIED));
+    assert_eq!(outcome::served(dir().readdir(n, 1, 0, out)).map(|_| ()), Err(NOT_FOUND));
+    assert_eq!(outcome::served(dir().statfs(n, 1, st)), Err(NOT_FOUND));
+    assert_eq!(outcome::served(dir().statat(n, 1, Extent { off: OUT, len: STAT_BYTES as u32 })), Err(NOT_FOUND));
     assert!(outcome::served(dir().readdir(n, 0, 0, out)).unwrap().present, "from the root it is deep/a");
     assert_eq!(outcome::served(dir().statfs(n, 0, st)), Ok(()));
     let n = name(&s, "jail/indir");
@@ -389,16 +378,18 @@ fn stat_listing_and_statfs_refuse_a_link_out_of_the_callers_directory() {
         }
         seen
     };
-    let get = |l: &[(String, bool, u32)], n: &str| l.iter().find(|e| e.0 == n).unwrap().clone();
+    let get = |l: &[(String, bool, u64)], n: &str| l.iter().find(|e| e.0 == n).unwrap().clone();
     let rooted = list(1);
-    assert!(!get(&rooted, "outdir").1 && get(&rooted, "out").2 == 12, "a link out of the directory lists as the link: {rooted:?}");
+    let jail_hello = JAIL_HELLO.len() as u64;
+    assert!(!get(&rooted, "outdir").1 && get(&rooted, "outdir").2 == 9, "a link that names nothing at the floor lists as the link: {rooted:?}");
+    assert!(get(&rooted, "out").2 == jail_hello && get(&rooted, "abs").2 == jail_hello, "links out list as the floor's file: {rooted:?}");
     assert!(get(&rooted, "indir").1 && get(&rooted, "in").2 == 10, "a link inside lists as its target");
     let whole = list(0);
-    assert!(get(&whole, "outdir").1 && get(&whole, "out").2 == 11, "from the root the same links list as their targets");
+    assert!(get(&whole, "outdir").1 && get(&whole, "out").2 == 11, "from the root the same links list as the root's");
 }
 
 /// Rooted at `grant`, a link to `private`, open, stat, listing and statfs are refused. From the root the link is the directory it names.
-/// **Canary.** `escape-canary`: the grant's components are followed through links, and the refusals below become answers.
+/// **Canary.** `escape-canary`: a link among the grant's components is not refused as Escape (it ends as NotDir), so the `DENIED` answers below become `NOT_DIR`.
 #[test]
 fn a_link_in_the_granted_directorys_path_is_refused() {
     let s = service();
@@ -460,4 +451,29 @@ fn one_directory_request_spends_one_step_allowance() {
     s.borrow_mut().call_steps = spent - 1;
     let n = name(&s, "");
     assert_eq!(outcome::served(dir.readdir(n, 0, index, out)).map(|_| ()), Err(outcome::BUSY));
+}
+
+/// Owner, group and mode bits are foreign metadata: a set-id file of uid 1234 answers as a plain file of root's, with the same stat record, listing entry and bytes.
+/// **Discriminates.** A mode, owner or group bit that reaches the kind, the rights or the size makes the two answers differ.
+#[test]
+fn owner_mode_change_no_answer() {
+    for spec in SPECS {
+        let s = service_on(spec, 1);
+        let mut dir = DirClient::new(Loop(&s, DIR_BADGE));
+        let mut stat = |p: &str| {
+            let n = name(&s, p);
+            outcome::served(dir.statat(n, 0, Extent { off: OUT, len: STAT_BYTES as u32 })).unwrap();
+            s.borrow().host.region[OUT as usize..OUT as usize + STAT_BYTES].to_vec()
+        };
+        assert_eq!(stat("owners/setid.bin"), stat("owners/plain.bin"), "{}", spec.name);
+        let mut listed = Vec::new();
+        for i in 0..2 {
+            let n = name(&s, "owners");
+            let e = outcome::served(DirClient::new(Loop(&s, DIR_BADGE)).readdir(n, 0, i, Extent { off: OUT, len: READDIR_NAME_BYTES as u32 })).unwrap();
+            listed.push((e.present, e.is_dir, e.size, e.cut));
+        }
+        assert_eq!(listed[0], listed[1], "{}", spec.name);
+        assert_eq!(read_file(&s, "owners/setid.bin").unwrap(), b"same bytes\n", "{}", spec.name);
+        assert_eq!(read_file(&s, "owners/plain.bin").unwrap(), b"same bytes\n", "{}", spec.name);
+    }
 }

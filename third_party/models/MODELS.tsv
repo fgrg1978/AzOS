@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# One row per model; no weights are stored in the repository. Checked by tools/lint/model_licenses.py.
+# id	file	sha256	spdx	source	revision	notice	modified	sealed

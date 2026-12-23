@@ -9,6 +9,9 @@ use azos_decision::rederive as rd;
 use azos_decision::slack::unit;
 use azos_decision::{ProvError, ProvenanceRecord, Rule, Slack, Verdict, PRESENT_SLACK, PROVENANCE_SIZE, RULES};
 
+#[path = "../../../../crates/core/sched-core/src/irq_time.rs"]
+pub mod irq_time;
+
 // The kernel's scheduler arithmetic, so replay calls the same functions.
 #[allow(dead_code, reason = "Replay uses a subset of the shared scheduler routines")]
 #[path = "../../../../crates/core/sched-core/src/rt_core.rs"]

@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod amdvi;
+pub mod cover;
 pub mod domain;
 pub mod group;
 pub mod pgtable;
@@ -120,6 +121,8 @@ pub enum Why {
     NotBound = 8,
     /// The unit refused the attach: the function stays as the unit had it.
     AttachRefused = 9,
+    /// The scopes of the ACPI tables put it past the driven unit.
+    Uncovered = 10,
 }
 
 impl Why {
@@ -139,6 +142,7 @@ impl Why {
             Why::NotEnabled => "its driver does not translate",
             Why::NotBound => "its driver did not bind",
             Why::AttachRefused => "the unit refused it",
+            Why::Uncovered => "not behind the driven IOMMU",
         }
     }
 }

@@ -80,6 +80,24 @@ class Registry(unittest.TestCase):
         self.assertEqual(kr.diff_against_log(["a_one", "b_two"], log), "not run: b_two; run but not in the source: extra")
         self.assertEqual(kr.diff_against_log(["a_one", "extra"], log), "")
 
+    def test_a_selection_is_routed_to_the_robot_then_the_linux_cell(self):
+        env = {"CI_ROBOT_FEATS": ",use-robot,", "CI_ROBOT_KCONFIG": "g.config=r.config;gl.config=rl.config",
+               "CI_LX_FEATS": ",personality-linux,", "CI_LX_KCONFIG": "g.config=gl.config;r.config=rl.config"}
+        saved = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        try:
+            self.assertEqual(kr.route_cell("g.config", ["ktest"]), "g.config")
+            self.assertEqual(kr.route_cell("g.config", ["use-robot"]), "r.config")
+            self.assertEqual(kr.route_cell("g.config", ["personality-linux"]), "gl.config")
+            self.assertEqual(kr.route_cell("g.config", ["use-robot", "personality-linux"]), "rl.config")
+            self.assertEqual(kr.route_cell("other.config", ["personality-linux"]), "other.config")
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
     def test_the_real_tree_walks_on_every_isa(self):
         for isa in ("rv", "arm", "x86"):
             self.assertGreater(len(kr.registry(isa, ["ktest"])), 100, isa)

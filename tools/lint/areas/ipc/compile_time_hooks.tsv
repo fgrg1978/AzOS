@@ -26,3 +26,4 @@ kcall-atomic-canary	hot	crates/core/syscall/src/kcall.rs: every kernel-endpoint 
 portwait-timer-canary	pending	
 thread-objects-canary	pending	
 wait-by-tid-canary	host-shared	tests/host/syscall-tests builds crates/core/syscall with the same feature (DOMAIN_WAIT by task id)
+ipc-desc-no-lend-canary	hot	crates/core/syscall/src/ipc_v2.rs: descriptor call priority lend; runtime check on each descriptor call

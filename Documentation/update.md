@@ -11,7 +11,8 @@ Four mechanisms change a running system, from the largest unit to the smallest:
 
 A fifth piece, the rollback floor, makes the first three monotonic. Signed
 application packages, which add programs and topology rows without replacing
-the slot, are summarised under "Application packages" below. Signature
+the slot, are described under "Application packages" below; installing one is not
+available in this release. Signature
 formats and keys are in [security.md](security.md); the decision records and
 console lines each step writes are in [observability.md](observability.md).
 
@@ -41,21 +42,68 @@ The boot volume holds two kernel slots and one recovery slot:
 `sec_epoch_b`, `min_sec_epoch`, `min_issued` (once a set has been switched to), and a `bad_slots` mask. Each write goes to the
 older of the two files with an incremented sequence number and a CRC; a read
 selects the newer valid record using wrapping 32-bit sequence numbers. A power loss during a write
-leaves the other file intact, so a record is replaced atomically.
+leaves the other file intact, so a record is replaced atomically. A write that raises a floor goes
+into both files, so losing either one lowers nothing.
+
+**A lost record.** A file that cannot be read is not a missing file, and a damaged one is not an
+old one. While one file holds a valid record it is used. With none, the record is lost
+(`MetaLoss`: another format, unreadable, or gone): every floor reads as its maximum, nothing is
+written, no boot is confirmed, no update, key record or module below a floor is accepted, and
+the boot records `hardening-fallback` subject 15. An A/B slot then clears no floor. In every
+build whose loader named slot A or B, the kernel checks the recovery slot's signature, names
+that slot in the plain file and resets; `ota bootmeta repair` there writes a new record at the
+floors it can still read. It does so once: when the plain file already named the recovery slot
+and the loader ran another, or that slot does not verify, the boot stays in safe mode (an
+enforced build refuses it). Only a volume no boot has written is new: its recipe's plain
+`BOOTMETA` says `factory=1`, which the first record write replaces with a projection that never
+says it. Damage and deletion therefore do not look like a new volume. The mark is not a secret:
+whoever can write the volume can write it, as they can write an older record with a valid CRC,
+and only a TPM floor stands against that. A development build also takes a volume with no
+`BOOTMETA` at all.
 
 **Trial and confirmation.** A newly selected slot boots on trial:
 
 - Each boot increments `boot_count`. A boot is confirmed good
-  (`ota_mark_boot_good`) after `OTA_BOOT_GOOD_DELAY_S` seconds of uptime, from the
-  watchdog task. Confirmation resets `boot_count`, moves `last_good` to the active
-  slot and raises the anti-rollback floors to the confirmed slot's values.
+  (`ota_mark_boot_good`) once `OTA_BOOT_GOOD_DELAY_S` seconds of uptime have passed
+  and every required component is up. The watchdog asks again once a second until
+  the answer is final, so a component that starts late still confirms the boot.
+  Required are the component manager, where the build ships its image, and the rows
+  that say `required = true` in the topology ([static topology](design/static-topology.md)).
+  No other row is asked about: a program that ends, dies or never starts cannot hold
+  the confirmation back, so it can neither freeze updates nor force a rollback. The
+  manager, a row that serves an endpoint and a row with `restart = "always"` must be
+  running; any other required row may also have ended with success (exit 0), as a
+  one-shot program does. A running one counts once it has run `OTA_BOOT_GOOD_STEADY_S`
+  seconds since its last start, so a crash loop never confirms. A required row that cannot
+  be started, that died or that was just restarted leaves the trial
+  outstanding: the console names it once per change (`[OTA] Boot not confirmed yet:
+  required <row> <reason>`), `boot_count` keeps climbing, and the rollback below does
+  its work. Nothing requests a reset. Confirmation resets `boot_count`, moves
+  `last_good` to the active slot and raises the anti-rollback floors to the confirmed
+  slot's values. The counter floors of the signed topology and of `CONFIG.SIG` rise at the
+  same moment, to the counters the boot admitted, and never on a refused mark.
+- A confirmed boot can still fail. When the component manager dies more often than the
+  kernel restarts it (`SUP_RESTART_BURST` within `SUP_RESTART_INTERVAL_S`), every
+  service is gone with it. The same holds when its first start is refused, or its
+  image is not on the volume (a development build goes on without an image). The
+  kernel latches the e-stop, makes the boot count as a failed one again
+  (`ota_fail_boot`: the `boot_count` this boot had written comes back, `last_good` and
+  the floors stay) and then resets (`MANAGER_LOST_RESET`) or enters safe mode and
+  stays up (`MANAGER_LOST_SAFE_MODE`, the default for robots, industrial controllers
+  and vehicles; also taken when no boot record counts the failure, since nothing would
+  bound the resets). Boots that keep losing the manager therefore reach `max_attempts`
+  although each was confirmed. In safe mode the loss of the manager changes nothing.
 - When `boot_count` exceeds `max_attempts`, `ota_boot_validate_pure` rolls the
-  active slot back to `last_good`. With nothing to roll back to, the kernel enters
+  active slot back to `last_good`. Where a loader boots slot files (it names the slot,
+  or `OTA_LOADER_ATTESTS_SLOT`), that slot's file must exist, else the boot stays
+  put in safe mode: rolling back would boot nothing. With nothing to roll back to, the kernel enters
   safe mode. If `last_good` is recorded in `bad_slots` the rollback is refused and
   the boot enters safe mode as well. A slot is recorded there only by a
   `SECURE_BOOT_ENFORCED` build, which verifies the slots it is not running at
   boot, and only when its signature is present and fails (`Failed`); a slot with
   no sidecar, or any slot on a build without the feature, is never recorded.
+  In that safe mode an install is accepted even though the active slot is not
+  `last_good`: with no image to return to, the trial protects nothing.
 - An orderly reboot or power-off before confirmation does not count toward the
   limit (`ota_void_boot_pure`), and does not confirm the boot either.
 - The console's `ota rollback`, and `OTA.ELF rollback` through the `ota`
@@ -96,7 +144,8 @@ floor check against the signed version runs only for a verified image. A
 kernel-only install zeroes the slot's epoch and withdraws any signed set of that
 slot, so the slot boots the volume's root files.
 
-**Key rotation.** With Kconfig `KEY_ROTATION` the update key is a key set
+**Key rotation.** With Kconfig `KEY_ROTATION` the update key (the firmware key of
+[security.md](security.md), which signs images and updates) is a key set
 (`azos_crypto::keyset`, design in [design/key-rotation.md](design/key-rotation.md)):
 the embedded key plus keys added by signed records (`tools/sign/keyset_record.py`),
 kept in the mirrors `/KEYSET.A` and `/KEYSET.B` and replayed at boot, with a key epoch floor (also held,
@@ -104,10 +153,30 @@ raise-only, in BOOTMETA as `min_key_epoch`, and in the TPM with `OTA_FLOOR_TPM_N
 names its key id; a key verifies while it is not revoked and at or above the floor.
 `ota keys` on the recovery console shows the set and `ota keys apply <path>` applies a
 record file; every record accepted or refused is a `key-rotation` decision record.
+A record is written to one mirror and, once that one is durable and reads back whole, to the
+other, so losing either loses no record; a power cut between the two leaves one behind, and the
+next boot writes it again from the other. When one mirror cannot be written, a record that takes trust
+away (revoke, raise) is appended to the healthy one and applied; one that adds a key is refused. The device then
+says `DEGRADED` on the console and in `ota keys`, and the `key-rotation` record carries 0x200 in `op`. It does not when the chain counts as cut, when the
+mirror could not be read (it may hold a later record) or when BOOTMETA is lost.
+A mirror that cannot be read is not an empty one, and what was read before the error is not used:
+the other mirror stands if it reaches the floors, else the chain counts as cut, an enforced build
+trusts no key of the set and no record is applied.
 It covers kernel images, update manifests and livepatches (microcode is
 applied before the volume is mounted, so it keeps the embedded key). The recovery slot
 is signed by the key it was flashed with: re-sign it before raising the floor above
-that key's epoch. Off (the default), the embedded key is the only trust.
+that key's epoch. The ring-3 package stager (`pkgd`, `pkg update`) verifies bundles against its own embedded
+key, outside the set, so a rotation neither revokes a retired key there nor accepts the new one;
+microcode likewise keeps the embedded key, so a retired key still signs microcode.
+Off, the embedded key is the only trust. A release build with A/B slots starts it on in every
+preset (a development build and a build without slots leave it off); such a build needs the
+rotation root: `ROOT_PUBKEY_PATH` or a `root_pub.bin` in the keys directory, a non-zero key that is
+neither the update key, the module key nor a test key, or the build is refused. The floors of the set are as durable as their backend: a release build with `KEY_ROTATION`
+and a TPM starts on `OTA_FLOOR_TPM_NV`; where only BOOTMETA holds them (no TPM in the
+configuration or none found at boot) whoever can write the volume can write an older BOOTMETA
+back and bring a revoked key back, and the boot says so (`key floor: bootmeta-only`, a
+`hardening-fallback` record). No replay-protected eMMC partition (RPMB) backend exists yet, so
+revocation on those units is not irreversible.
 
 **Boot-time verification.** The signature of the active slot's file on the
 volume is checked before SMP bring-up and printed on every build; only
@@ -120,19 +189,106 @@ signed `fw_version` against `min_fw_version`, and, when it holds a signed set,
 the set's epoch against `min_sec_epoch` as the backend lifts it. Below either, it
 is refused as a bad signature is (`BelowFloor`); the recovery slot is exempt.
 
-**The slot that ran.** `boot.cmd` appends `azos.slot=a|b|r` to the kernel command
-line for the slot it loads. The boot compares it with the record's
-`active_slot`: a disagreement is judged as the slot the loader ran, and that
-boot confirms nothing. A boot with no `azos.slot=` (a direct kernel boot) says so
-and takes the record. The boot-good mark is a compare-and-confirm
-against the mark this boot wrote: if an install moved the record in between,
-nothing is confirmed. A BOOTMETA write counts only once the record and its plain
-projection read back as written; a failed write confirms nothing, and the writer
-reports the failure to its caller.
+**The slot that ran.** `boot.cmd` appends `azos.slot=a|b|r` to the kernel command line
+for the slot it loads. The boot compares it with the record's `active_slot`: a
+disagreement is judged as the slot the loader ran, and that boot confirms nothing. A
+boot with no `azos.slot=` (a direct kernel boot) says so and takes the record in a
+`BUILD_TYPE_DEV` build; in any other build its slot is unknown. An x86_64 entry that
+carries its own kernel (`X86_BOOT_EFI`, the AzOS EFI application) or always starts the
+same file (`X86_BOOT_LIMINE`) reads no slot. The EFI application hands the kernel the
+SHA-256 of the image it carries, and the slot whose file has that digest is the slot
+that ran (`make build` puts the image on the system volume as `KERN_A.BIN`, and fails
+when it does not fit). If no slot has it, and always under Limine, the slot is unknown.
+A boot whose slot is unknown is never confirmed and `last_good` and the floors stay, the
+crash count is cleared once the boot is up, no update is accepted, a slot that records a
+signed set is refused, and a `SECURE_BOOT_ENFORCED` build refuses the boot. Neither
+entry boots an installed slot, so both the whole-system switch (`LoaderSlot`) and the
+kernel-only receive (`OwnKernel`) refuse there: replace the file the entry starts
+instead. A firmware that always loads the same file (Raspberry Pi) can say `azos.slot=a`
+in its own command line when that file is the image installed as slot A; an update
+switched to there is then seen as a disagreement and never confirmed. The boot-good mark
+is a compare-and-confirm against the mark this boot wrote: if an install moved the
+record in between, nothing is confirmed. A BOOTMETA write counts only once the record
+and its plain projection read back as written; a failed write confirms nothing, and the
+writer reports the failure to its caller.
 
-The kernel-only receive keeps the switch's guards: it refuses while the active
-slot is on trial, and while this boot is unconfirmed unless its attempts are
-exhausted (safe mode, where the install is the way out).
+The kernel-only receive keeps the switch's guards (`ota_recv_allowed_pure`): it
+refuses while the record does not name the slot that is running, while the
+active slot is on trial (it is not `last_good`), and while this boot is
+unconfirmed unless its attempts are exhausted. In the safe mode of an exhausted
+slot that is its own `last_good`, the install is the way out; a safe mode
+entered because `last_good` is in `bad_slots` leaves the active slot on trial,
+and the receive refuses there.
+
+## Safe mode
+
+Safe mode is entered when the boot attempts are exhausted with nothing to roll
+back to, or when the boot set was refused. In every domain the actuators stay
+held (the e-stop path does not read the set below), the boot is not confirmed, and the
+kernel's OTA receiver stays alive.
+
+What else runs is Kconfig `SAFE_MODE_SET` (`crates/core/topology/src/signed.rs`
+`safe_set_admits`, `kernel/src/boot/safe_set.rs`), one predicate for the boot
+launcher, the driver supervisor, the console choice and the launch rights a row is
+seeded with. The loader starts no autorun program in safe mode:
+
+| Choice | Default in | In safe mode |
+|---|---|---|
+| `SAFE_MODE_SET_NONE` | robot, industrial, automotive, firmware, wearable, generic, microvm | no ring-3 program runs |
+| `SAFE_MODE_SET_SIGNED_MINIMAL` | server, gateway, desktop, iot-hmi | the component manager holds launch rights for and starts only the rows of the signature-verified topology marked `safe` (`NAMESD.ELF`, `LOGD.ELF`); the supervisor restarts only those; no driver, no shell, no listener |
+
+When the boot took the built-in topology (also after a missing or refused signed
+set), no row is marked `safe` for the boot and safe mode runs nothing, as under
+`SAFE_MODE_SET_NONE`. A `safe` row other than `NAMESD.ELF` and `LOGD.ELF`, or one
+that holds a grant beyond the ones its row needs, is refused at admission
+(neverallow rule `safe-row-minimal-authority`); the break-glass row below is the
+one addition, with the grants its verbs need and no other.
+
+The set is fixed when the kernel installs the topology (`signed::set_launch_set`),
+after recovery decided safe mode. Seeding a row then withholds every launch right
+(`Node` with `EXEC`, `signed::launch_grant_withheld`) whose target the set does not
+admit: a row outside it, a package, an image no row names. The manager's plan is
+filtered by the same predicate, but its authority is the rights it holds: it cannot
+start a row outside the set whatever it asks.
+
+A robot, an industrial controller and a vehicle keep their safe state free of
+services: the way out is the kernel's recovery console on the serial line and its
+OTA receiver. Firmware and wearable images assume no repair network; there the
+serial line is the path.
+
+### Remote repair (break-glass)
+
+With Kconfig `SAFE_MODE_BREAKGLASS` on and a break-glass public key embedded in
+the image, safe mode runs one more service: a row of the signed topology marked
+`safe`, started and restarted by the same predicate as the others, so the
+`safe` set stays the only place it is named. It is the only service that listens in safe
+mode. It answers only a peer that presents a valid break-glass certificate over
+the authenticated channel; the certificate, the channel and what a session
+leaves in the sealed log are in "Break-glass repair" in
+[security.md](security.md). After that it offers a closed list of verbs:
+
+| Verb | Effect |
+|---|---|
+| log tail | reads the tail of the sealed security log |
+| boot record | reads BOOTMETA |
+| install | receives a kernel image through the kernel-only install above, with its guards: the image is verified against the firmware key, which signs updates (the key set under `KEY_ROTATION`), and must clear the floors, as from `ota recv`. In a safe mode entered because `last_good` is in `bad_slots`, where `ota recv` refuses, this verb is the one that installs, and only a signed image |
+| rollback | `OTA_OP_ROLLBACK`, with its answers: 1 when the active slot already is `last_good`, `Denied` when that slot is in `bad_slots` or below a floor |
+| reboot | an orderly reboot: the boot's mark is voided, so it spends no attempt, and the next boot enters safe mode again unless an install or a rollback moved the record |
+
+The certificate authorises talking to the service, never an image: an install
+still needs the image's own signature. `SAFE_MODE_BREAKGLASS` depends on
+`OTA_SIG_MANDATORY`, so a build that would install an unsigned image with a
+warning does not offer the service. No verb changes the rollback floor.
+
+It does not cover microcode images or pkgd packages: the install verb takes a
+kernel image only, and those keep their own keys outside the update key set
+(see `KEY_ROTATION`). There is no shell, no file write and no verb beyond the
+list. The service does not run under `SAFE_MODE_SET_NONE`, nor when the boot
+took the built-in topology, since then no row is `safe`.
+
+Defaults: on in server, gateway and iot-hmi; off in desktop. Robot, industrial,
+automotive, firmware, wearable, generic and microvm default to
+`SAFE_MODE_SET_NONE`, where the option is not available.
 
 ## Whole-system update
 
@@ -226,6 +382,8 @@ or booted is not unseated by the clock, and the delta base is read without it. `
 takes `--issued` (default now) and `--valid-days` (default 30). The package index carries the same
 `issued`/`expires` pair (`crates/core/pkg/src/index.rs`), judged when the installer refreshes it against
 the clock and the `issued` of the index it stored last (`IndexWhy::Expired`).
+At boot the kernel also raises the floor of the wall clock to `min_issued` (`azos_syscall::clock::raise_floor`): no
+reference may step the clock to a time before the newest set switched to was issued (`Documentation/time.md`).
 
 `update.rs` is dependency-free apart from `azos_crypto` and `pure.rs`, so the
 ring-3 installer and the host test suite include it by path.
@@ -380,7 +538,12 @@ the image was built without it. The sequence:
    for the successor (`endpoint_handover_represent_all`).
 4. **Flip.** The successor's own seeded capability table is wiped, it joins the
    old server's domain (`task_adopt_domain`), so the same table and handles
-   apply, and `endpoint_rebind_all(old, new)` makes the successor the server of
+   apply. The successor must be the sole member of its original Domain. Its
+   resident pages are charged once at adoption. MemObj metadata is separately
+   reserved and checked under the object-table lock, with at most two attempts
+   to extend the reserve before adoption. A refused reserve or adoption returns
+   the reserved bytes and leaves object rows where they were. Then
+   `endpoint_rebind_all(old, new)` makes the successor the server of
    every endpoint, refusing while any call is in service. The kernel-memory
    charge of the endpoints moves to the successor's domain first; the identity
    word changes, so resolve-cache entries miss on their own and a task that
@@ -403,6 +566,11 @@ between servers is not transferred: the successor starts from its image.
 Source: `crates/core/pkg/src`, `userspace/services/pkgd`, `userspace/services/pkg`,
 `crates/core/ota/src/pkg_apply.rs`, `crates/core/pkg/Kconfig.packages`.
 
+**Installing, fetching or upgrading a package on a device is not available in this release.** It
+needs a package volume, which the images do not carry and this release has no supported way to add;
+the installer refuses. The package format, its signing, its admission and the installer service
+exist, and the rest of this section describes how they work together.
+
 A package (`.azpkg`, built by `tools/image/azpkg.py`) is images plus the topology rows
 they ask for, signed by a signer the signed topology names. `pkg install FILE`
 (or `pkg fetch`) has `PKGD.ELF` verify and admit it and stage it as
@@ -414,7 +582,18 @@ volume. That boot is a trial judged by the same attempt count as an A/B slot:
 confirmed, or rolled back to the snapshot with the packages removed and a
 `package-install` refusal on record. The trial is confirmed only by a boot that
 BOOTMETA's confirmed-boot counter `good` records as good; an orderly reboot before
-the boot-good mark leaves it pending. The limits are Kconfig `PKG_MAX_KB`,
+the boot-good mark leaves it pending. A package with an image named like a deferred
+topology row (`install = "deferred"`) is refused (`deferred filler`, step 28) when its
+signer or that image's SHA-256 is not what the row's `filled_by` names. An image that runs
+under the row of such an image (`row`, below) is asked the same: a pin on a SHA-256 admits those
+bytes alone, a pin on a signer the signer's whole set. A package that
+passes brings a row of that name, which takes the deferred row's place (same index, so the
+manager's table and its launch grant stay), provided the row restates what the deferred
+row declares and asks for no more grants, imports, names or frames than it; a refusal or
+a rollback puts the deferred row back, and a boot without the package finds it deferred
+again. The signer's ceiling and the topology's whole admission apply to the filled row as
+to any other. A package that only fills adds no row: the apply and its console line count the
+rows it filled with the rows it appended. The limits are Kconfig `PKG_MAX_KB`,
 `PKG_META_MAX_KB`, `PKG_MAX_IMAGES`, `PKG_MAX_STAGED`, `PKG_MAX_API` and
 `PKG_SNAPSHOTS_KEPT`; `PKG_INDEX_MAX_ENTRIES` and `PKG_SEC_FLOOR_ENFORCE` (what is out of
 date and what may no longer launch: `pkg outdated`, `pkg upgrade`, `Documentation/services.md`);
@@ -422,6 +601,50 @@ date and what may no longer launch: `pkg outdated`, `pkg upgrade`, `Documentatio
 use a TFTP source. The signature and admission rules are "Packages" in
 [security.md](security.md); the commands are under `pkgd` in
 [services.md](services.md).
+
+One row may cover several images of the package. From metadata minor 1 an
+`[image.NAME]` section may carry `row = "LEADER.ELF"`: the image runs under the row of
+that other image, which has no `row` itself. The package then carries one row per
+leading image, and every image has a row in the same package: a name that no leading
+image of the package carries is refused (`metadata` or `rows and images`, steps 5 and 12). The
+signer's ceilings, the neverallow rules and the other row checks judge that one row, so a set
+never holds more than its row. One SHA-256 may not stand under two rows, nor twice under one
+with other `syscalls` or `ops`. A program with no row of its own still has a file in `APPS/`:
+the boot refuses a package that would write one over another package's (`binding`), also while that
+package waits for its upgrade. A manifest
+whose version is below the security floor the device remembers for its name under the
+signer is refused (`upgrade`, `BelowFloor`, step 23); a version with no order cannot show
+it meets one. The key `revokes` is reserved in the metadata and refused until it has a
+meaning.
+
+At each boot the kernel binds the SHA-256 of every program of a set to the set's row, and an exec
+finds the row by the bytes it loaded, never by the path it was given or a manifest read again.
+The three ways into a row agree: `SYS_SPAWN_EX`, the Linux `execve` and the autorun loader give any
+program of the set the row's frame budget, scheduling, CPU share and `nodump`, the
+calls its own metadata left it, and its own SHA-256 as the measurement of its Domain. Its
+capabilities are the row's too, but for autorun, which seeds the `autorun` row's (of those, only the
+interfaces the set's row lists). A launch
+grant on the row or on the package starts any program of the set; one on the file name of a
+program with no row of its own starts nothing. A process that replaces itself with another
+program of its own row needs no grant and keeps only the calls both have
+(`seccomp::narrow_to_image`). Bytes no applied package carries have no row to start under. The
+autorun loader starts neither a program of a package below its security floor nor one whose row
+serves an endpoint, whatever the file is called.
+
+## Device firmware update
+
+Reserved: no code implements this contract, and no driver passes a firmware command to its device today. NVMe firmware download and commit and UEFI capsules are its two first users, so both go through the same rules.
+
+| Rule | Held by |
+|---|---|
+| The blob is an `RSIG` of its own kind, with its own domain tag and a key role of its own. `fw_version` is the device firmware's rollback epoch. `RsigKind` has no such kind, and the package object kind `firmware` is refused as reserved. | reserved; `pkg-tests` `object_section_needs_known_kind` holds the refusal |
+| Authority is a capability for the target device with a firmware right. The signature authenticates the blob and grants nothing; a package row or a driver match grants nothing either. | reserved |
+| An update has two steps. The stage writes the image to the device or to the platform's capsule store and activates nothing. The commit is a separate request that names the staged image and ends in an activation at the next controller reset or boot. | reserved |
+| Rollback state is a floor per device, raised only after the device reports the new revision following its activation. A blob below the floor is refused whatever its signature. | reserved; the floor store is BOOTMETA's, as for module floors below |
+| Every stage, commit, refusal and floor change leaves a decision record. | reserved |
+| Default closed: the NVMe driver builds no Firmware Image Download (`0x11`) or Firmware Commit (`0x10`) command, its admin queue is private to bring-up, and no interface gives a caller a raw admin command. | `nvme-tests` `admin_set_has_no_firmware`, `bring_up_uses_listed_admin` |
+
+A UEFI capsule additionally carries the platform's own signature, which the platform firmware checks; the contract does not replace it. The NVMe controller likewise applies its own image checks. The kernel's check runs first and a refusal there never reaches the device.
 
 ## Rollback floor and its backends
 
@@ -468,21 +691,82 @@ The policy is in `floor.rs`, all of it pure:
   holds; a failed raise is counted (`raise_failures`) and retried at the next
   confirmation, and BOOTMETA's floor holds meanwhile.
 - **Only upward**, twice: `commit` never asks for a value at or below the known
-  one, and the TPM driver reads before it writes (`Tpm::floor_raise`).
+  one, and the TPM driver reads before it writes and reads the floor back
+  after (`Sealed::floor_raise`).
 - **The value is the one the boot verified.** `commit` is given the epoch the
   running slot passed the boot signature and floor check with
   (`ota_retain_verified_epoch`), not BOOTMETA read again at confirmation and not
   its `min_sec_epoch`. A boot whose check did not pass hands the hardware no raise.
-- With no TPM found, or one that fails to provision or read, the backend is not
-  installed and BOOTMETA's floor holds alone; the boot says so.
+- With no TPM found, no loader measurement in the bound PCRs, or a TPM that
+  fails to provision or read, the backend is not installed and BOOTMETA's floor
+  holds alone; the boot says so.
 
-The NV index is a `TPM_NT_BITS` one, defined once per TPM: floor `n` is bit
-`n - 1`, set with `NV_SetBits`, so the TPM refuses to lower the index's value and
-a raise is one command whatever the jump. The floor is held by the TPM when the index is the undeletable variant, which platform provisioning creates before the OS runs (the board integration material has the procedure; the property is in "Sealed security log" in [security.md](security.md)). A development build with Kconfig `TPM_CREATE_UNDELETABLE` (development builds only) creates that index itself so the test rows exercise the whole path; a release kernel only adopts one. With an owner index the boot warns and writes a security record
-(`hardening-fallback`), so the export says which kind of index held the floor. The floor tops out at 64 (`FLOOR_MAX`; a higher
-epoch is refused, not wrapped), and `sign_ota.py bundle` refuses to sign an `--epoch` above it when
-the `.config` has `OTA_FLOOR_TPM_NV` (`--kconfig`, default `$KCONFIG_CONFIG`, then `.config`). An index left by an earlier build (ordinary, 4
-bytes) is not adopted: the boot records it and BOOTMETA holds alone.
+The NV index (`0x01500001`) is a `TPM_NT_BITS` one, defined once per TPM: floor
+`n` is bit `n - 1`, set with `NV_SetBits`, so the TPM refuses to lower the
+index's value and a raise is one command whatever the jump. The index is in the
+owner hierarchy with an empty auth value and the attributes `POLICYWRITE`,
+`AUTHREAD` and `NO_DA`. Its only write path is a policy: `PolicyCommandCode`
+(`NV_SetBits`), then `PolicyPCR` over the board PCRs of the TPM root (Kconfig
+`KEYSTORE_TPM_NV_PCRS`). The kernel defines it only when PCR 4 is among those
+PCRs, the loader extended it and the image declares a measured boot chain
+(Kconfig `KEYSTORE_TPM_CHAIN`, as for the TPM root); otherwise no index exists,
+the boot records `hardening-fallback` subject 11, and BOOTMETA's floor holds
+alone. An index with
+any other definition, such as a password index of an earlier build or one bound
+to other PCR values, is not ours: the boot reports it, never uses or undefines
+it, and BOOTMETA's floor holds alone. An index that platform provisioning
+defined before the OS runs, with exactly this definition, is adopted and
+reported "(undeletable)" (the board integration material has the procedure; the
+property is in "Sealed security log" in [security.md](security.md)). The floor
+tops out at 64 (`FLOOR_MAX`; a higher epoch is refused, not wrapped), and
+`sign_ota.py bundle` refuses to sign an `--epoch` above it when the `.config`
+has `OTA_FLOOR_TPM_NV` (`--kconfig`, default `$KCONFIG_CONFIG`, then `.config`).
+
+What the TPM floor does not cover:
+
+- Who can still write while the bound PCRs hold their values: the running
+  kernel, a device on the TPM's bus (it sends its own `PolicyCommandCode` and
+  `PolicyPCR` and can set the floor to `FLOOR_MAX`, which refuses every image
+  below it), and, with the default mask `0x80` (firmware PCR only), any OS
+  signed under the same Secure Boot authority. That denies updates but is
+  recoverable (see the reprovisioning steps below) and it cannot lower the
+  floor.
+- The kernel reads the bound PCRs with an unauthenticated `PCR_Read` when it
+  defines the indexes, so a device on the bus at that moment chooses the values
+  the policy binds to.
+- The index is in the owner hierarchy and the owner auth is empty: whoever sends
+  owner commands can undefine it and define it again at zero. The TPM floor is
+  a second home beside BOOTMETA's, never the only one: the boot says "ADVISORY"
+  and records `hardening-fallback` subject 4 unless it adopted a
+  platform-provisioned index.
+- Any change to a bound PCR leaves the index with a policy for the old values:
+  the kernel reports it not ours, BOOTMETA's floor holds, and the index needs
+  provisioning again. With `KEYSTORE_TPM_CHAIN` a kernel OTA changes PCR 4 on
+  every board whose loader measures the kernel image, so after each update the
+  floor indexes and the security log's seal are unused until reprovisioned, and
+  the security log records `binding-changed` at every boot. To reprovision,
+  undefine the owner-hierarchy indexes (`0x01500001`, and with `KEY_ROTATION`
+  `0x01500005` to `0x01500007`; the security log's `0x01500003` and `0x01500004`
+  likewise) with the owner auth (`tpm2_nvundefine -C o <index>`) and reboot: the boot defines them
+  again under the current PCR values, with the floor restarting at zero beside
+  BOOTMETA's. An index that platform provisioning made undeletable and bound to
+  PCR values that later changed can never be undefined: it stays unusable for the
+  life of the TPM, so integration material must not provision these indexes
+  undeletable on a board whose loader or kernel PCRs move. Binding the floor to
+  the release signing key (`PolicyAuthorize`) instead of PCR values removes the
+  stranding, and a rebind that carries the old floor forward is the other
+  remedy; neither is implemented.
+- With no loader measurement in the bound PCRs, or no declared measured chain
+  (QEMU, boards whose firmware does not measure the loader) no TPM floor exists.
+- The TPM's answer to `NV_SetBits` under a policy session is not authenticated,
+  so the kernel reads the floor back and counts a raise that did not end
+  exactly at the requested epoch as failed. The read goes under the salted
+  session; while the entropy pool is unseeded (`hardening-fallback` subject 8)
+  commands use password authorization and the read-back is not authenticated
+  either. A second session that only authenticates needs the audit attribute;
+  swtpm accepts it, and the kernel does not rely on it.
+- A later option binds the floor to the release signing key (`PolicyAuthorize`)
+  instead of the loader's PCRs, so a loader update no longer strands it.
 
 With `KEY_ROTATION` the backend also holds the key set's floors (`min_key_epoch`,
 `min_mod_key_epoch`, `min_key_seq`), each in its own bit field index (`0x01500005` to
@@ -493,3 +777,9 @@ the chain proves (the replay before BOOTMETA's values are applied, or the record
 applied), never to a value BOOTMETA alone claims. A record that would leave a floor above 64
 is refused (`Epoch`), and `keyset_record.py` refuses such an `--epoch` or `--seq` when the
 `.config` has `OTA_FLOOR_TPM_NV`.
+
+### Module floors
+
+A native `.az` module has a floor per signed name in BOOTMETA (`azfloor.<NAME>=<epoch>`, `ota_mod_floor`, `ota_raise_mod_floor`), kept only with `BOOT_SLOTS`. The module's `RSIG` `fw_version` is its epoch. Verify refuses an epoch below the floor (`Refusal::Rollback`) and a new name when the store is full (`Refusal::FloorsFull`). With no boot record to read (no boot volume mounted, or a lost BOOTMETA) it refuses every module (`Refusal::FloorUnknown`): a module needs a floor to be judged; `azmod-tests` `rolled_back_module_is_refused` and `ota-tests` `a_module_floor_only_rises`, `a_full_floor_store_refuses` hold this.
+
+The floor is admitted only after the module's entry has returned success: ring 3 confirms the start with `DOMAIN_MODULE_STARTED`, ring 0 from the host. A failed entry leaves the floor as it was, and so does a host that exits before it confirms. An admitted floor is held until the boot-good mark and rises in one BOOTMETA write with the topology and `CONFIG.SIG` floors (`ota_admit_mod_floor`, `ota_commit_mod_floors`, written from `kernel/src/boot/floors.rs`); a boot that never confirms leaves it where it was, and a module admitted after the confirmed boot raises it at once. `ota-tests` `module_floor_waits_boot_good`, `refused_mark_holds_module_floors`, `late_module_raises_at_once` and `held_floors_are_bounded` hold this. A store that could not keep the floor stops the module under `AZ_MODULE_FLOOR_STRICT` (`Refusal::Floor`); otherwise the module runs with a record and a sticky mark. `azmod-tests` `floor_rises_after_the_entry`, `failed_entry_keeps_floor`, `strict_posture_stops_unkept` hold this. The module floors have no TPM backend; the TPM bit field holds the update epoch and the key set's floors only.

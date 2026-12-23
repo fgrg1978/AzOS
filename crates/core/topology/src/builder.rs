@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The built-in topology the kernel installs, and the shapes tests build without parsing TOML.
 
+#![cfg_attr(not(feature = "builtin-images"), allow(dead_code, unused_imports, reason = "the rows of the built-in images are the users"))]
+
 use azos_abi::cap::{CapKind, CapPerms};
 
 use crate::placement::{Host, PlaceSpec};
@@ -11,7 +13,17 @@ use crate::types::{
     UsbAuthorize, UsbSpec, VolumeSpec,
 };
 
+#[cfg(feature = "builtin-images")]
 mod bench;
+#[cfg(feature = "builtin-images")]
+mod image_budgets;
+#[cfg(feature = "builtin-images")]
+pub use image_budgets::{
+    built_layout, image_or_stand_in, BuiltImage, PKGD_MEM_PAGES, PKG_MEM_PAGES, STAND_IN_IMAGES, TYPE_CHECK,
+    VMMD_MEM_PAGES,
+};
+#[cfg(feature = "builtin-images")]
+use image_budgets::*;
 mod hmi;
 mod net_services;
 mod pkg_ports;
@@ -19,9 +31,13 @@ mod records;
 mod rpc;
 mod shell;
 mod term_login;
+#[cfg(feature = "builtin-images")]
+pub mod test_rows;
 mod tools;
 mod view_caps;
 mod vmm;
+
+pub use net_services::AUTORUN_NET;
 
 use self::{
     hmi::*, net_services::*, pkg_ports::*, records::*, rpc::*, shell::*, term_login::*, tools::*, view_caps::*, vmm::*,
@@ -84,6 +100,9 @@ const TASK_ABICHILD_IMAGE: &[u8] = b"ABICHILD.ELF";
 /// benchmark lanes.
 #[cfg(feature = "ipc-endpoint-canary")]
 const TASK_UHELLO_IMAGE: &[u8] = b"UHELLO.ELF";
+/// The native system test: the autorun image, and the copies of itself it starts as the other side of a check.
+#[cfg(feature = "ipc-endpoint-canary")]
+const TASK_NTEST_IMAGE: &[u8] = b"NTEST.ELF";
 
 //
 // `Makefile`'s disk-image ELF list used to be hand-maintained and drifted
@@ -224,6 +243,12 @@ pub const RTCDRV_ROW: bool = cfg!(feature = "rtc-ring3") && azos_limits::USERSPA
 /// The endpoint `RTCDRV.ELF` serves the `RtcChip` interface on, and the
 /// kernel's RTC host calls it through (`azos_devif::rtc::ENDPOINT`).
 const RESOURCE_ENDPOINT_RTC: &[u8] = b"endpoint.rtc";
+
+pub(crate) fn serves_kernel_proxy(cap: &CapSpec<'_>) -> bool {
+    cap.kind == CapKind::Endpoint && cap.perms.contains(CapPerms::READ)
+        && matches!(cap.target.as_bytes(), RESOURCE_ENDPOINT_POWERMON | RESOURCE_ENDPOINT_RTC)
+}
+
 /// The chip `RTCDRV.ELF` drives, by what the bus says it is: the PL031 on
 /// aarch64 `virt`, the goldfish RTC elsewhere (riscv64 `virt`).
 #[cfg(topo_arch_aarch64)]
@@ -245,10 +270,6 @@ pub const INADRV_RT: crate::deadline::SchedProfile = crate::deadline::SchedProfi
     core_class: None,
 };
 const INADRV_PERIOD_US: u32 = 100_000;
-const _: () = assert!(
-    INADRV_RT.runtime_us <= INADRV_RT.deadline_us,
-    "PROXY_REPLY_TIMEOUT_MS is too short for INADRV.ELF's budget: it needs a wait of at least 2 x runtime (10 ms)"
-);
 
 /// Deadline of a reservation an in-kernel caller waits `reply_ms` for: half the wait (IPC rule 4
 /// admits only d <= time left; the caller's dispatch lag eats the rest), at most the period.
@@ -256,31 +277,12 @@ pub const fn proxy_server_deadline_us(period_us: u32, reply_ms: u64) -> u32 {
     let half_wait_us = reply_ms.saturating_mul(500);
     if half_wait_us < period_us as u64 { half_wait_us as u32 } else { period_us }
 }
-/// Frame budget of one `ABICHILD.ELF` process, in topology pages (4 KiB,
-/// `memory::TOPOLOGY_PAGE`): 128, i.e. its image, a stack, the pages a mode
-/// touches (at most eight of break) and the tables, at 4 KiB frames. Under a
-/// larger base page that is too few frames (128 units are eight 64 KiB frames,
-/// and a child's image text, rodata and data, stack and tables take all eight,
-/// so its first `mmap` was refused): the row is then given
-/// [`ABICHILD_MIN_FRAMES`] whole frames, the same floor rule as
-/// [`RING3_SMALL_ROW_PAGES`]. Nothing changes at 4 KiB or 16 KiB.
-#[cfg(feature = "ipc-endpoint-canary")]
-const ABICHILD_MEM_PAGES: u32 = at_least_frames(128, ABICHILD_MIN_FRAMES);
-/// Frames a child needs whatever the base page: eight for its image, stack and
-/// tables, eight for what a mode touches.
-#[cfg(feature = "ipc-endpoint-canary")]
-const ABICHILD_MIN_FRAMES: u64 = 16;
-/// Live `ABICHILD.ELF` processes at once: a process tree (`tree`,
-/// `subreaper`) holds three, a spawn that follows a child's exit can overlap
-/// its teardown.
-#[cfg(feature = "ipc-endpoint-canary")]
-const ABICHILD_INSTANCES: u16 = 8;
 /// Room for the autorun row's grants: its fixed list, which depends on the
 /// features. A build whose grants do not fit fails its const assertion
 /// (`fill_default_minimal`), so the index never runs past the end at boot.
-const AUTORUN_CAPS_MAX: usize = 48;
+const AUTORUN_CAPS_MAX: usize = 51;
 /// The buzzer's PWM channel: free of both motors (channels 0 and 1) and of
-/// `autorun`'s `pwm.4`.
+/// `autorun`'s `pwm.6`.
 const RESOURCE_PWM_BUZZER: &[u8] = b"pwm.5";
 /// The PC speaker's ports, the buzzer's channel on a PC (`azos_pcspk`):
 /// PIT channel 2 and the mode register (0x42, 0x43), and port 0x61, its gate.
@@ -293,28 +295,6 @@ const SPEAKER_PORTS_GRANTED: bool = azos_limits::X86_IOPORT_BITMAP_PORTS > 0x61;
 /// to its calibration and config registers. No safety decision reads it
 /// (the battery check reads the ADS1115), which is what puts it in ring 3.
 const RESOURCE_I2C_INA219: &[u8] = b"i2c.1.0x40";
-/// Budget of a small ring-3 row (image, stack and page tables, no heap), in
-/// topology pages (4 KiB, `memory::TOPOLOGY_PAGE`): 64, i.e. 256 KiB — unless
-/// the base page is so large that the row's fixed minimum (a text page, a data
-/// page, a stack page and three page-table pages, plus slack: 8 frames) is
-/// more. Only an aarch64 64 KiB granule gets there (8 × 64 KiB = 512 KiB);
-/// 4 and 16 KiB keep 64.
-const RING3_SMALL_ROW_PAGES: u32 = at_least_frames(64, 8);
-/// `pages` topology pages, or `min_frames` whole frames when this build's base page makes that more.
-const fn at_least_frames(pages: u32, min_frames: u64) -> u32 {
-    let floor = crate::memory::units_for(min_frames, 1u64 << azos_limits::PAGE_SHIFT);
-    if floor > pages as u64 { floor as u32 } else { pages }
-}
-/// Frame budget of each driver row: image, stack and page tables, no heap.
-const RING3_DRIVER_MEM_PAGES: u32 = RING3_SMALL_ROW_PAGES;
-/// Budget of the `MLSRV.ELF` row, in topology pages: a small row's, plus what
-/// its stack holds beyond the 16 KiB a small row counts: the 64 KiB main stack
-/// the image asks for (`PT_GNU_STACK`, userspace/services/infsrv/build.rs: 12
-/// pages more), which serves the endpoint now that the second, 44 KiB thread
-/// (11 pages of `.bss`) is gone, and 4 pages kept until the row is measured on
-/// a booted machine. The 64 pages of a small row were full already: image, the
-/// 16 KiB stack, tables and the 64 KiB blob arena.
-const MLSRV_MEM_PAGES: u32 = RING3_SMALL_ROW_PAGES + 16;
 
 /// The demo endpoint: `epsrv` serves it, the autorun program calls it.
 ///
@@ -336,6 +316,11 @@ const RESOURCE_ENDPOINT_DEMO: &[u8] = b"endpoint.demo";
 /// fails a topology test instead of making `abitest` call the wrong service.
 #[cfg(feature = "ipc-endpoint-canary")]
 const RESOURCE_ENDPOINT_BENCH: &[u8] = b"endpoint.bench";
+
+/// The native system test's meeting point: the `autorun` row serves it and mints each child it starts a badged call
+/// right, lent at the start to `NTEST.ELF`'s row, which `receives` it and holds no grant of its own on it.
+#[cfg(feature = "ipc-endpoint-canary")]
+const RESOURCE_ENDPOINT_NTEST: &[u8] = b"endpoint.ntest";
 
 /// The terminal endpoint: `TERMD.ELF` serves the `Terminal` object on it
 /// (`READ`), `NAMESD.ELF` holds the call right to lend (`WRITE`, `transfer`). Unlike the demo and bench endpoints
@@ -398,35 +383,35 @@ const DRIVETRAIN_CAPS: [CapSpec<'static>; 2] = [
     CapSpec {
         kind: CapKind::Endpoint,
         perms: CapPerms::RW,
-        target: MaybeStr::from_bytes(RESOURCE_MOTOR_0), transfer: false, ops: 0,
+        target: MaybeStr::from_bytes(RESOURCE_MOTOR_0), transfer: false, actuator: false, ops: 0,
     },
     CapSpec {
         kind: CapKind::Endpoint,
         perms: CapPerms::RW,
-        target: MaybeStr::from_bytes(RESOURCE_MOTOR_1), transfer: false, ops: 0,
+        target: MaybeStr::from_bytes(RESOURCE_MOTOR_1), transfer: false, actuator: false, ops: 0,
     },
 ];
 /// The behaviour layers' switches, read by the engine that obeys them.
 const BEHAVIOR_SWITCHES_CAP: CapSpec<'static> = CapSpec {
     kind: CapKind::Endpoint,
     perms: CapPerms::READ,
-    target: MaybeStr::from_bytes(b"behavior"), transfer: false, ops: 0,
+    target: MaybeStr::from_bytes(b"behavior"), transfer: false, actuator: false, ops: 0,
 };
 /// The `Authority` interface's calling grant: the behaviour engine submits
 /// the companion frames that ask for the kernel's authority there.
 const AUTHORITY_CAP: CapSpec<'static> = CapSpec {
     kind: CapKind::Endpoint,
     perms: CapPerms::WRITE,
-    target: MaybeStr::from_bytes(b"authority"), transfer: false, ops: 0,
+    target: MaybeStr::from_bytes(b"authority"), transfer: false, actuator: false, ops: 0,
 };
-/// The calling grant of the inference service's endpoint
-/// (`azos_devif::infer::grant_badge`): the behaviour engine asks the model for
+/// The calling grant of the inference service's endpoint, badged with the
+/// row (`azos_ipc::cap_seed::seed_row_cap_ops`): the behaviour engine asks the model for
 /// L1's verdict there. Granted only where the service starts, and only to the
 /// image whose profile lists `azos_devif::key::INFER`.
 const INFER_CALL_CAP: CapSpec<'static> = CapSpec {
     kind: CapKind::Endpoint,
     perms: CapPerms::WRITE,
-    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_INFER), transfer: false, ops: 0,
+    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_INFER), transfer: false, actuator: false, ops: 0,
 };
 //
 // No ring-3 task used to be granted a gpio, i2c or pwm endpoint at
@@ -435,11 +420,13 @@ const INFER_CALL_CAP: CapSpec<'static> = CapSpec {
 // resources, never a family in bulk: a grant is authority over one pin, one
 // channel, one slave.
 //
-// `pwm.4` and `gpio.20` are free: motor 0 drives PWM channel 0 with direction
-// pins 0 and 1, motor 1 channel 1 with pins 2 and 3 (`robot::robot_init`), and
-// pins 13-15 carry the sensor-bus flags.
-const RESOURCE_PWM_FREE:   &[u8] = b"pwm.4";
-const RESOURCE_GPIO_FREE:  &[u8] = b"gpio.20";
+// `pwm.6` and `gpio.22` are free: motor 0 drives PWM channel 0 with direction
+// pins 0 and 1, motor 1 channel 1 with pins 2 and 3 (`robot::robot_init`),
+// pins 13-15 carry the sensor-bus flags, and the payload's pump and shutter
+// pins (20, 21) and gripper channel (4) are claimed, as are the ESC channels:
+// a generic endpoint never reaches an output that acts on the world.
+const RESOURCE_PWM_FREE:   &[u8] = b"pwm.6";
+const RESOURCE_GPIO_FREE:  &[u8] = b"gpio.22";
 // The simulated MPU-6050 (`i2c.rs` registers it at bus 0, address 0x68).
 // Granted READ only — see the CapSpec below for why write access to this one
 // address is a safety matter and not a convenience.
@@ -472,7 +459,7 @@ const PEER_IDENTITY: CapSpec = CapSpec { ops: LINK_KEY_NODE_DH_OPS | 1 << 7, ..L
 const LINK_KEY_IDENTITY: CapSpec = CapSpec {
     kind: CapKind::Endpoint,
     perms: CapPerms::READ,
-    target: MaybeStr::from_bytes(RESOURCE_LINK_KEY), transfer: false, ops: LINK_KEY_NODE_DH_OPS,
+    target: MaybeStr::from_bytes(RESOURCE_LINK_KEY), transfer: false, actuator: false, ops: LINK_KEY_NODE_DH_OPS,
 };
 // The kernel-hosted `keys` interface (`azos_devif::keys`): the bare interface
 // name, no resource (the keystore is per owner, and the owner is the caller's).
@@ -491,7 +478,7 @@ pub const KEYS_SSH_OPS: u64 = azos_abi::keys_ops::SSH_OPS;
 const KEYS_SIGNER: CapSpec = CapSpec {
     kind: CapKind::Endpoint,
     perms: CapPerms::RW,
-    target: MaybeStr::from_bytes(RESOURCE_KEYS), transfer: false, ops: KEYS_SSH_OPS,
+    target: MaybeStr::from_bytes(RESOURCE_KEYS), transfer: false, actuator: false, ops: KEYS_SSH_OPS,
 };
 /// The login service's ops on `keys` (`azos_abi::keys_ops`).
 pub const KEYS_LOGIN_OPS: u64 = azos_abi::keys_ops::LOGIN_OPS;
@@ -502,7 +489,7 @@ pub const KEYS_LOGIN_OPS: u64 = azos_abi::keys_ops::LOGIN_OPS;
 const KEYS_LOGIN: CapSpec = CapSpec {
     kind: CapKind::Endpoint,
     perms: CapPerms::EXEC,
-    target: MaybeStr::from_bytes(RESOURCE_KEYS), transfer: false, ops: KEYS_LOGIN_OPS,
+    target: MaybeStr::from_bytes(RESOURCE_KEYS), transfer: false, actuator: false, ops: KEYS_LOGIN_OPS,
 };
 // Read access to the kernel entropy pool, the kernel-hosted
 // `entropy` interface (`azos_devif`): the bare interface name, no resource.
@@ -510,7 +497,7 @@ const RESOURCE_ENTROPY:    &[u8] = b"entropy";
 const ENTROPY_READ: CapSpec = CapSpec {
     kind: CapKind::Endpoint,
     perms: CapPerms::READ,
-    target: MaybeStr::from_bytes(RESOURCE_ENTROPY), transfer: false, ops: 0,
+    target: MaybeStr::from_bytes(RESOURCE_ENTROPY), transfer: false, actuator: false, ops: 0,
 };
 
 // AND THE TWO THAT MUST BE REFUSED AT USE — `cap-refusal-canary` ONLY.
@@ -692,6 +679,7 @@ idle = [ { name = "wfi", exit_latency_us = 1, target_residency_us = 1 },
 ///
 /// All borrowed strings are `'static` literals declared above; the
 /// returned `Topology<'static>` can be parked in a static slot.
+#[cfg(feature = "builtin-images")]
 pub fn default_minimal() -> Topology<'static> {
     let mut topo = Topology::empty();
     fill_default_minimal(&mut topo);
@@ -703,6 +691,7 @@ pub fn default_minimal() -> Topology<'static> {
 /// The kernel installs it with `state::init_with(fill_default_minimal)`,
 /// straight into the static slot: a `Topology` is sized by the limits and is
 /// megabytes on the fleet profile, more than the boot stack holds.
+#[cfg(feature = "builtin-images")]
 pub fn fill_default_minimal(topo: &mut Topology<'static>) {
     // Five budget classes with default budgets summing to exactly 100 %, and
     // the `session` class (no reserved share).
@@ -807,12 +796,12 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
             .expect("default_minimal_topology: too many classes");
     }
 
-    // Development builds only (Kconfig BUILD_TYPE_DEV): the classes the built-in
+    // Kconfig BUILTIN_EFFECTS_FULL, development builds only: the classes the built-in
     // tasks run in may do every gated effect (`full`). A release built-in
     // topology carries none of these rows, so its `cam` and `mic` stay
     // default-deny and the other kinds are `full` by `effect_ceiling`'s default.
     // `cam` is the autorun class's, `mic` the best-effort class's.
-    if azos_limits::BUILD_TYPE_DEV {
+    if azos_limits::BUILTIN_EFFECTS_FULL {
         use crate::types::{EffectKind, Envelope, EnvelopeSpec};
         let held = [EffectKind::Delete, EffectKind::Egress, EffectKind::Config, EffectKind::Ota, EffectKind::RtTime];
         let rows = [
@@ -829,18 +818,18 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
         }
     }
 
-    // Tasks. Two seed tasks: a safety supervisor + the companion-link.
+    // Two rows no created task takes. `best_effort`: a reservation for either
+    // would book a CPU for nobody. Their number is one the class has, so no
+    // row of this topology relies on the clamp. Only the robot extension has
+    // the companion link.
     topo.push_task(
         MaybeStr::from_bytes(TASK_SUPERVISOR),
-        MaybeStr::from_bytes(NAME_SAFETY),
-        0,
+        MaybeStr::from_bytes(NAME_BEST_EFFORT),
+        SERVICE_PRIORITY,
         &[],
     )
     .expect("default_minimal_topology: supervisor push failed");
 
-    // A kernel task's row (read for admission, never applied); its number is
-    // still one its class has, so no row of this topology relies on the clamp.
-    // Only the robot extension has the companion link.
     if COMPANION_LINK_ROW {
         topo.push_task(
             MaybeStr::from_bytes(TASK_COMPANION_LINK),
@@ -859,16 +848,16 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
     // (`seed_one_cap`); a kind without one would document a capability the
     // bridge can never mint — see that file's gap list.
     //
-    // **`soft_rt` at 16, not `hard_rt` at 0.** This row's class was
+    // **`soft_rt` at [`AUTORUN_PRIORITY`], not `hard_rt` at 0.** This row's class was
     // never applied before, so `hard_rt`/0 described nothing that ran.
     // Applied literally it clamps to 8: inside the band the tick never
     // preempts (`RT_PRIORITY_THRESHOLD` = 12) and above `net-poll` (12) and
     // `sys-wdt` (11). That is the configuration `kernel/src/main.rs` records
-    // (above `AUTORUN_PRIORITY`) as having starved `net-poll` off hart 3 and
+    // (above `TASK_AUTORUN_PRIORITY`) as having starved `net-poll` off hart 3 and
     // killed the companion link — the `userspace: the companion lies` row fails if it
     // comes back. Every image without a row of its own (ABITEST,
     // CAPTEST, UHELLO…) runs under this one, so it states what they
-    // have always run at: 16, the scheduler's default.
+    // run at: one below the servers they call.
     const AUTORUN_BASE: &[CapSpec<'static>] = &[
             // The three hardware families — see the resource constants above
             // for why each target was chosen, and why the two motor-bound ones
@@ -876,55 +865,55 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
             CapSpec {
                 kind: CapKind::Endpoint,
                 perms: CapPerms::RW,
-                target: MaybeStr::from_bytes(RESOURCE_PWM_FREE), transfer: false, ops: 0,
+                target: MaybeStr::from_bytes(RESOURCE_PWM_FREE), transfer: false, actuator: false, ops: 0,
         },
             #[cfg(feature = "cap-refusal-canary")]
             CapSpec {
                 kind: CapKind::Endpoint,
                 perms: CapPerms::RW,
-                target: MaybeStr::from_bytes(RESOURCE_PWM_MOTOR), transfer: false, ops: 0,
+                target: MaybeStr::from_bytes(RESOURCE_PWM_MOTOR), transfer: false, actuator: false, ops: 0,
         },
             CapSpec {
                 kind: CapKind::Endpoint,
                 perms: CapPerms::RW,
-                target: MaybeStr::from_bytes(RESOURCE_GPIO_FREE), transfer: false, ops: 0,
+                target: MaybeStr::from_bytes(RESOURCE_GPIO_FREE), transfer: false, actuator: false, ops: 0,
         },
             #[cfg(feature = "cap-refusal-canary")]
             CapSpec {
                 kind: CapKind::Endpoint,
                 perms: CapPerms::RW,
-                target: MaybeStr::from_bytes(RESOURCE_GPIO_MOTOR), transfer: false, ops: 0,
+                target: MaybeStr::from_bytes(RESOURCE_GPIO_MOTOR), transfer: false, actuator: false, ops: 0,
         },
             // x86_64 grants no device of the hardware bus.
             #[cfg(all(feature = "cap-refusal-canary", any(not(topo_bare), topo_arch_riscv64, topo_arch_aarch64)))]
             CapSpec {
                 kind: CapKind::Device,
                 perms: CapPerms::READ,
-                target: MaybeStr::from_bytes(RESOURCE_MMIO_RO), transfer: false, ops: 0,
+                target: MaybeStr::from_bytes(RESOURCE_MMIO_RO), transfer: false, actuator: false, ops: 0,
         },
             #[cfg(all(feature = "cap-refusal-canary", any(topo_arch_riscv64, topo_arch_aarch64)))]
             CapSpec {
                 kind: CapKind::Device,
                 perms: CapPerms::RW,
-                target: MaybeStr::from_bytes(RESOURCE_MMIO_RTC_CHIP), transfer: false, ops: 0,
+                target: MaybeStr::from_bytes(RESOURCE_MMIO_RTC_CHIP), transfer: false, actuator: false, ops: 0,
         },
             #[cfg(feature = "disk-part-row")]
             CapSpec {
                 kind: CapKind::Endpoint,
                 perms: CapPerms::RW,
-                target: MaybeStr::from_bytes(RESOURCE_DISK_PART1), transfer: false, ops: 0,
+                target: MaybeStr::from_bytes(RESOURCE_DISK_PART1), transfer: false, actuator: false, ops: 0,
         },
             #[cfg(feature = "disk-part-row")]
             CapSpec {
                 kind: CapKind::Endpoint,
                 perms: CapPerms::READ,
-                target: MaybeStr::from_bytes(RESOURCE_DISK_PART0), transfer: false, ops: 0,
+                target: MaybeStr::from_bytes(RESOURCE_DISK_PART0), transfer: false, actuator: false, ops: 0,
         },
             #[cfg(feature = "cap-refusal-canary")]
             CapSpec {
                 kind: CapKind::Node,
                 perms: CapPerms::RW,
-                target: MaybeStr::from_bytes(RESOURCE_TREE_FAT), transfer: false, ops: 0,
+                target: MaybeStr::from_bytes(RESOURCE_TREE_FAT), transfer: false, actuator: false, ops: 0,
         },
             // Private, the kernel's loader makes the directory before the image runs.
             #[cfg(feature = "cap-refusal-canary")]
@@ -933,7 +922,7 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
             CapSpec {
                 kind: CapKind::Device,
                 perms: CapPerms::READ,
-                target: MaybeStr::from_bytes(RESOURCE_IRQ_RTC), transfer: false, ops: 0,
+                target: MaybeStr::from_bytes(RESOURCE_IRQ_RTC), transfer: false, actuator: false, ops: 0,
         },
             // READ, not RW. The same argument the sensor grants
             // below already make, applied to the one device where getting it
@@ -957,7 +946,7 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
             CapSpec {
                 kind: CapKind::Endpoint,
                 perms: CapPerms::READ,
-                target: MaybeStr::from_bytes(RESOURCE_I2C_IMU), transfer: false, ops: 0,
+                target: MaybeStr::from_bytes(RESOURCE_I2C_IMU), transfer: false, actuator: false, ops: 0,
         },
             // READ only: the legacy seed grants these `HandlePerms::RO` and a
             // sensor read is a read. Granting WRITE would make the typed path
@@ -965,57 +954,57 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
             CapSpec {
                 kind: CapKind::Endpoint,
                 perms: CapPerms::READ,
-                target: MaybeStr::from_bytes(RESOURCE_SENSORS[0]), transfer: false, ops: 0,
+                target: MaybeStr::from_bytes(RESOURCE_SENSORS[0]), transfer: false, actuator: false, ops: 0,
         },
             CapSpec {
                 kind: CapKind::Endpoint,
                 perms: CapPerms::READ,
-                target: MaybeStr::from_bytes(RESOURCE_SENSORS[1]), transfer: false, ops: 0,
+                target: MaybeStr::from_bytes(RESOURCE_SENSORS[1]), transfer: false, actuator: false, ops: 0,
         },
             CapSpec {
                 kind: CapKind::Endpoint,
                 perms: CapPerms::READ,
-                target: MaybeStr::from_bytes(RESOURCE_SENSORS[2]), transfer: false, ops: 0,
+                target: MaybeStr::from_bytes(RESOURCE_SENSORS[2]), transfer: false, actuator: false, ops: 0,
         },
             CapSpec {
                 kind: CapKind::Endpoint,
                 perms: CapPerms::READ,
-                target: MaybeStr::from_bytes(RESOURCE_SENSORS[3]), transfer: false, ops: 0,
+                target: MaybeStr::from_bytes(RESOURCE_SENSORS[3]), transfer: false, actuator: false, ops: 0,
         },
             CapSpec {
                 kind: CapKind::Endpoint,
                 perms: CapPerms::READ,
-                target: MaybeStr::from_bytes(RESOURCE_SENSORS[4]), transfer: false, ops: 0,
+                target: MaybeStr::from_bytes(RESOURCE_SENSORS[4]), transfer: false, actuator: false, ops: 0,
         },
             CapSpec {
                 kind: CapKind::Endpoint,
                 perms: CapPerms::READ,
-                target: MaybeStr::from_bytes(RESOURCE_SENSORS[5]), transfer: false, ops: 0,
+                target: MaybeStr::from_bytes(RESOURCE_SENSORS[5]), transfer: false, actuator: false, ops: 0,
         },
             CapSpec {
                 kind: CapKind::Endpoint,
                 perms: CapPerms::READ,
-                target: MaybeStr::from_bytes(RESOURCE_SENSORS[6]), transfer: false, ops: 0,
+                target: MaybeStr::from_bytes(RESOURCE_SENSORS[6]), transfer: false, actuator: false, ops: 0,
         },
             CapSpec {
                 kind: CapKind::Endpoint,
                 perms: CapPerms::READ,
-                target: MaybeStr::from_bytes(RESOURCE_SENSORS[7]), transfer: false, ops: 0,
+                target: MaybeStr::from_bytes(RESOURCE_SENSORS[7]), transfer: false, actuator: false, ops: 0,
         },
             CapSpec {
                 kind: CapKind::Endpoint,
                 perms: CapPerms::READ,
-                target: MaybeStr::from_bytes(RESOURCE_SENSORS[8]), transfer: false, ops: 0,
+                target: MaybeStr::from_bytes(RESOURCE_SENSORS[8]), transfer: false, actuator: false, ops: 0,
         },
             CapSpec {
                 kind: CapKind::Endpoint,
                 perms: CapPerms::READ,
-                target: MaybeStr::from_bytes(RESOURCE_SENSORS[9]), transfer: false, ops: 0,
+                target: MaybeStr::from_bytes(RESOURCE_SENSORS[9]), transfer: false, actuator: false, ops: 0,
         },
             CapSpec {
                 kind: CapKind::Endpoint,
                 perms: CapPerms::READ,
-                target: MaybeStr::from_bytes(RESOURCE_FRAME), transfer: false, ops: 0,
+                target: MaybeStr::from_bytes(RESOURCE_FRAME), transfer: false, actuator: false, ops: 0,
         },
             // the ring-3 door onto the reserved-sector
             // link keys (the kernel-hosted `linkkey` endpoint). `companion_client` is
@@ -1028,7 +1017,7 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
             CapSpec {
                 kind: CapKind::Endpoint,
                 perms: CapPerms::READ,
-                target: MaybeStr::from_bytes(RESOURCE_LINK_KEY), transfer: false, ops: LINK_KEY_LINK_OPS,
+                target: MaybeStr::from_bytes(RESOURCE_LINK_KEY), transfer: false, actuator: false, ops: LINK_KEY_LINK_OPS,
         },
             // An endpoint op: the kernel-hosted
             // `entropy` interface (`azos_devif::Entropy`), the source of
@@ -1042,7 +1031,7 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
             CapSpec {
                 kind: CapKind::Endpoint,
                 perms: CapPerms::WRITE,
-                target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_DEMO), transfer: false, ops: 0,
+                target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_DEMO), transfer: false, actuator: false, ops: 0,
         },
             // AFTER the demo endpoint, never before — see
             // `RESOURCE_ENDPOINT_BENCH` for what depends on that.
@@ -1050,14 +1039,22 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
             CapSpec {
                 kind: CapKind::Endpoint,
                 perms: CapPerms::WRITE,
-                target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_BENCH), transfer: false, ops: 0,
+                target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_BENCH), transfer: false, actuator: false, ops: 0,
+        },
+            // After the bench endpoint. `READ` serves it, `WRITE` and `transfer` let the server mint the badged
+            // call right it lends a child: a copy is never wider than its source.
+            #[cfg(feature = "ipc-endpoint-canary")]
+            CapSpec {
+                kind: CapKind::Endpoint,
+                perms: CapPerms::RW,
+                target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_NTEST), transfer: true, actuator: false, ops: 0,
         },
             // Last, so no earlier grant changes slot.
             #[cfg(all(feature = "cap-refusal-canary", topo_bare))]
             CapSpec {
                 kind: CapKind::Device,
                 perms: CapPerms::READ,
-                target: MaybeStr::from_bytes(RESOURCE_IRQ_ABSENT), transfer: false, ops: 0,
+                target: MaybeStr::from_bytes(RESOURCE_IRQ_ABSENT), transfer: false, actuator: false, ops: 0,
         },
             // The root directory, read-only ([`ROOT_RO`]): the programs this
             // row hosts (the conformance and benchmark images, `relibc`
@@ -1069,14 +1066,21 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
     // drivetrain, this list, the launch grants, the inspect regions and the
     // behaviour engine's two. A config that overflows does not build.
     #[cfg(feature = "ipc-endpoint-canary")]
-    const LAUNCH_IMAGES: [&[u8]; 5] = [TASK_TOOLBOX_IMAGE, TASK_ABICHILD_IMAGE, TASK_UHELLO_IMAGE, TASK_EPSRV_IMAGE, TASK_VSSRV_IMAGE];
+    const LAUNCH_IMAGES: [(&[u8], bool); 6] = [
+        (TASK_TOOLBOX_IMAGE, azos_limits::USERSPACE_TOOLBOX),
+        (TASK_ABICHILD_IMAGE, azos_limits::USERSPACE_ABICHILD),
+        (TASK_UHELLO_IMAGE, azos_limits::USERSPACE_UHELLO),
+        (TASK_EPSRV_IMAGE, azos_limits::USERSPACE_EPSRV),
+        (TASK_VSSRV_IMAGE, azos_limits::USERSPACE_VSSRV),
+        (TASK_NTEST_IMAGE, azos_limits::USERSPACE_NTEST),
+    ];
     #[cfg(feature = "ipc-endpoint-canary")]
     const LAUNCH: usize = LAUNCH_IMAGES.len();
     #[cfg(not(feature = "ipc-endpoint-canary"))]
     const LAUNCH: usize = 0;
     const INSPECT: usize = if azos_limits::INSPECT { 2 + (azos_limits::INSPECT_ADMIN_PAGES != 0) as usize } else { 0 };
     const ENGINE: usize = 2 + azos_limits::USERSPACE_MLSRV as usize;
-    const _: () = assert!(DRIVETRAIN_CAPS.len() + AUTORUN_BASE.len() + LAUNCH + INSPECT + ENGINE <= AUTORUN_CAPS_MAX,
+    const _: () = assert!(DRIVETRAIN_CAPS.len() + AUTORUN_BASE.len() + LAUNCH + INSPECT + ENGINE + AUTORUN_NET.is_some() as usize <= AUTORUN_CAPS_MAX,
         "the autorun row's grants do not fit AUTORUN_CAPS_MAX");
     let autorun_base = AUTORUN_BASE;
     let mut autorun_caps = [CapSpec::empty(); AUTORUN_CAPS_MAX];
@@ -1104,11 +1108,13 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
     // so no earlier slot moves. A child runs under its image's own row and
     // profile, which grant it nothing of this row's.
     #[cfg(feature = "ipc-endpoint-canary")]
-    for image in LAUNCH_IMAGES {
+    for (image, enabled) in LAUNCH_IMAGES {
+        if !enabled { continue; }
         autorun_caps[n] = CapSpec {
             kind: CapKind::Node,
             perms: CapPerms::EXEC,
-            target: MaybeStr::from_bytes(image), transfer: false, ops: 0,
+            // `abitest` tries what a lent copy of its child's Domain can do.
+            target: MaybeStr::from_bytes(image), transfer: image == TASK_ABICHILD_IMAGE, actuator: false, ops: 0,
         };
         n += 1;
     }
@@ -1141,10 +1147,14 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
             n += 1;
         }
     }
+    if let Some(net) = AUTORUN_NET {
+        autorun_caps[n] = net;
+        n += 1;
+    }
     topo.push_task(
         MaybeStr::from_bytes(TASK_AUTORUN),
         MaybeStr::from_bytes(NAME_SOFT_RT),
-        16,
+        AUTORUN_PRIORITY,
         &autorun_caps[..n],
     )
     .expect("default_minimal_topology: autorun push failed");
@@ -1176,23 +1186,9 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
     // goes red with the reason on the console instead of the program quietly
     // failing to allocate.
     //
-    // Under `mem-quota-canary` the budget drops to 16 pages so a ring-3 probe
-    // can reach it cheaply: 2048 would need an 8 MiB allocation to observe a
-    // refusal, on a 32 MiB arena, which is a slow way to prove one comparison.
-    //
-    // The budget now covers EVERY frame the task holds
-    // -- its ELF image, user stack and page tables included, which used to be
-    // left out -- and the value is Kconfig's `AUTORUN_MEM_PAGES` (2048 on
-    // edge, 256 on embedded, where 2048 x 2 would not be admitted in 16 MiB).
-    // The canary's 64 leaves abitest room for its image, stack, tables, shm
-    // and io_ring and still refuses a 256-page `brk` far short of it.
-    //
-    // The fallback row admits one live process. An autorun image that forks
-    // needs an image row with room for both the parent and its children.
-    #[cfg(not(feature = "mem-quota-canary"))]
-    topo.set_last_task_mem_pages(azos_limits::AUTORUN_MEM_PAGES as u32);
-    #[cfg(feature = "mem-quota-canary")]
-    topo.set_last_task_mem_pages(64);
+    // The quota probe reserves ABITEST's image and room for its small shared mappings.
+    // Its large brk request must still be refused.
+    topo.set_last_task_mem_pages(AUTORUN_PAGES);
     // The io_ring SQ poller is off unless a deployment declares it. Under
     // `sqpoll-bench` the autorun row may start one that parks after 20 ms of
     // an empty queue — what the vsbench SQPOLL lane measures, and nothing a
@@ -1207,7 +1203,6 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
         let ok = topo.set_last_task_boundary(true, 0) && topo.set_last_task_time_protection(true);
         debug_assert!(ok);
     }
-
 
     // The infeasible pair `deadline-refusal-canary` exists to declare. Pushed
     // WITHOUT `.expect`-ing admission: `push_task` only checks structure, and
@@ -1259,11 +1254,6 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
         topo.set_last_task_mem_pages(16);
         topo.set_last_task_mem_locked(true);
     }
-    // And a band row WITHOUT a profile: a ring-3 task named after it stays at
-    // the ring-3 floor (the `ring3` check).
-    #[cfg(feature = "sched-rt-smoke")]
-    topo.push_task(MaybeStr::from_bytes(b"rt-r3-noprof"), MaybeStr::from_bytes(NAME_SAFETY), 4, &[])
-        .expect("default_minimal_topology: SCHED-RT row push failed");
 
     // `CAPTEST.ELF`'s own row (feature `captest-row`): the shape of a ring-3
     // driver row that binds an interrupt line. With Kconfig `IRQ_THREADED` the
@@ -1291,8 +1281,6 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
     //   refuse a topology whose mask names none the board has (rows
     //   `topology: deadlines need real harts`), so the row exists only in the
     //   gate builds that boot captest on four CPUs.
-    // * 512 pages, the autorun row's accounting for an image that peaks at
-    //   19 pages beyond its heap use; caps still come from the `autorun` row.
     #[cfg(feature = "captest-row")]
     {
         topo.push_task_profiled(
@@ -1303,7 +1291,7 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
             crate::deadline::SchedProfile { period_us: 10_000, runtime_us: 5_000, deadline_us: 0, cpu_mask: 1 << 3, core_class: None },
         )
         .expect("default_minimal_topology: CAPTEST.ELF push failed");
-        topo.set_last_task_mem_pages(512);
+        topo.set_last_task_mem_pages(CAPTEST_MEM_PAGES);
     }
 
     topo.set_sched_config(SchedConfig {
@@ -1350,69 +1338,9 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
             .expect("default_minimal_topology: fake energy model does not parse"),
     );
 
-    // The SERVER half, and the first topology row named after
-    // an IMAGE rather than a role. `SYS_SPAWN_EX` looks its child's row up by
-    // `profile.image`, so this is the row a spawned `EPSRV.ELF` gets — and
-    // the reason a spawned process can now hold any capability at all.
-    //
-    // `READ` is what claims the endpoint, so the serving side is declared by
-    // its permission. The autorun row holds `WRITE` on the same name:
-    // one object, two roles, no third field.
-    //
-    // **It names `EPSRV.ELF` and not `UHELLO.ELF` because this row IS the
-    // role.** An image gets one row, so an image that serves only sometimes
-    // cannot be expressed — and must not be attempted: the draft that gave
-    // `uhello` a serve loop and let it decide at runtime hung as autorun,
-    // where it held `WRITE` and accepted anyway. `SYS_IPC_ACCEPT` blocks
-    // and nothing wakes a server nobody calls.
-    //
-    // At [`AUTORUN_SERVER_PRIORITY`], one above its client `autorun`: every
-    // server outranks its clients (`Topology::server_not_above_client`).
-    #[cfg(feature = "ipc-endpoint-canary")]
-    topo.push_task(
-        MaybeStr::from_bytes(TASK_EPSRV_IMAGE),
-        MaybeStr::from_bytes(NAME_HARD_RT),
-        AUTORUN_SERVER_PRIORITY,
-        &[CapSpec {
-            kind: CapKind::Endpoint,
-            perms: CapPerms::READ,
-            target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_DEMO), transfer: false, ops: 0,
-        }],
-    )
-    .expect("default_minimal_topology: EPSRV.ELF push failed");
-
-    // The benchmark's server. `vsbench`'s IPC lane
-    // used a `fork()`ed child, which can never be addressed by capability: a
-    // forked child inherits no capability table and the endpoint's owner is
-    // fixed when the capability is SEEDED, by image name. Retiring
-    // `SYS_IPC_FAST_CALL` therefore needed the peer to become an image.
-    //
-    // **At [`AUTORUN_SERVER_PRIORITY`], one above its client**
-    // (every server strictly outranks its clients). `vsbench` runs
-    // at the `autorun` row's priority (16). The server used to share its client's
-    // bucket (`soft_rt` 16), because across buckets the `ipc-roundtrip` lane
-    // measures a cross-bucket hand-off as well as the IPC path: with
-    // `-icount`, 2277 -> 2403 instructions on aarch64 and 2659 -> 2789 on
-    // riscv64 at 24 (cause not isolated; a likely one: across buckets the
-    // direct switch's paired histogram re-account no longer cancels,
-    // `ipc_direct::pair_cancels`). The owner accepts that cost; at 15 against
-    // 16 it is 2306 -> 2608 instructions per round trip on riscv64
-    // (`VSBENCH_ICOUNT=1 VSBENCH_SMP=1`, bench-minimal kernel; 9893 -> 9943
-    // ns/op on the product kernel).
-    #[cfg(feature = "ipc-endpoint-canary")]
-    topo.push_task(
-        MaybeStr::from_bytes(TASK_VSSRV_IMAGE),
-        MaybeStr::from_bytes(NAME_HARD_RT),
-        AUTORUN_SERVER_PRIORITY,
-        &[
-            CapSpec {
-                kind: CapKind::Endpoint,
-                perms: CapPerms::READ,
-                target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_BENCH), transfer: false, ops: 0,
-            },
-        ],
-    )
-    .expect("default_minimal_topology: VSSRV.ELF push failed");
+    // The first rows named after an IMAGE rather than a role: `SYS_SPAWN_EX` looks a child's row up
+    // by `profile.image`, so these are the rows a spawned server gets.
+    test_rows::push(topo, test_rows::Slot::Servers);
 
     // Board service registry rows — see the block comment above
     // `TASK_GPIODRV_IMAGE`. Pushed LAST, after the (feature-gated) IPC
@@ -1435,10 +1363,11 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
             &[CapSpec {
                 kind: CapKind::Endpoint,
                 perms: CapPerms::READ,
-                target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_PM_GPIO), transfer: false, ops: 0,
+                target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_PM_GPIO), transfer: false, actuator: false, ops: 0,
             }],
         )
             .expect("default_minimal_topology: GPIODRV.ELF push failed");
+        topo.set_last_task_mem_pages(GPIODRV_MEM_PAGES);
         // A server: the component manager starts and restarts it, on a
         // volume that carries both (the autorun loader refuses it).
         #[cfg(feature = "ring3-driver-start")]
@@ -1447,40 +1376,44 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
     if REFLEX_ROW {
         topo.push_task(MaybeStr::from_bytes(TASK_REFLEX_IMAGE), MaybeStr::from_bytes(NAME_BEST_EFFORT), SERVICE_PRIORITY, &[])
             .expect("default_minimal_topology: REFLEX.ELF push failed");
+        topo.set_last_task_mem_pages(REFLEX_MEM_PAGES);
     }
     if COMPCLI_ROW {
         topo.push_task(MaybeStr::from_bytes(TASK_COMPCLI_IMAGE), MaybeStr::from_bytes(NAME_BEST_EFFORT), SERVICE_PRIORITY, &[ROOT_RO])
             .expect("default_minimal_topology: COMPCLI.ELF push failed");
+        topo.set_last_task_mem_pages(COMPCLI_MEM_PAGES);
     }
 
     // The ML service (see `TASK_MLSRV_IMAGE`). Pushed after the board rows so
     // no index another test pins moves.
     //
-    // At [`AUTORUN_SERVER_PRIORITY`]: the autorun row (16) can be its client.
+    // `soft_rt` at [`AUTORUN_SERVER_PRIORITY`]: the autorun row can be its client.
+    // Not `hard_rt`: a call costs what the loaded model costs, the start-up
+    // reads files, and the engine takes a late verdict as a missing one, which
+    // never lets the robot drive. A deployment that needs a bounded verdict
+    // declares `hard_rt` and a profile for its model in its signed files.
     //
     // Its capabilities: serve `endpoint.infer` (the broker), mark its blob
     // arena droppable (`memctl`), and read the model files.
     //
-    // 80 pages (320 KiB) of frames: its image, its stack (64 KiB,
-    // `MLSRV_MEM_PAGES`) and page tables, the policy-file buffer in `.bss`, and
-    // the blob arena (a volatile memory object, `INFSRV_BLOB_KIB`); it never
-    // grows a heap.
+    // The linked image already includes its policy buffer and stack request.
+    // The only working allocation is the volatile blob arena.
     if azos_limits::USERSPACE_MLSRV {
         topo.push_task(
             MaybeStr::from_bytes(TASK_MLSRV_IMAGE),
-            MaybeStr::from_bytes(NAME_HARD_RT),
+            MaybeStr::from_bytes(NAME_SOFT_RT),
             AUTORUN_SERVER_PRIORITY,
             &[
                 CapSpec {
                     kind: CapKind::Endpoint,
                     perms: CapPerms::READ,
-                    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_INFER), transfer: false, ops: 0,
+                    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_INFER), transfer: false, actuator: false, ops: 0,
                 },
                 // Marks its blob arena droppable between calls.
                 CapSpec {
                     kind: CapKind::Endpoint,
                     perms: CapPerms::WRITE,
-                    target: MaybeStr::from_bytes(RESOURCE_MEMCTL), transfer: false, ops: 0,
+                    target: MaybeStr::from_bytes(RESOURCE_MEMCTL), transfer: false, actuator: false, ops: 0,
                 },
                 // Reads the policy and the bundles on the volume.
                 FAT_RO,
@@ -1503,7 +1436,7 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
     // more urgent than the driver donates its priority for the span of each
     // call (the endpoint call lends it), so a request is served at the client's
     // priority (down to the ring-3 floor, 12): that donation, not the row, is
-    // what keeps `autorun` (16) from waiting on a driver below it. What 24
+    // what keeps `autorun` from waiting on a driver below it. What 24
     // gives up is the driver's own timing outside a request: a CPU-bound task
     // above 24 on its hart delays the end of a buzzer tone (measured once on
     // aarch64 QEMU at boot: a 50 ms tone switched off after 1578 ms), and
@@ -1525,12 +1458,12 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
                 CapSpec {
                     kind: CapKind::Endpoint,
                     perms: CapPerms::READ,
-                    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_BUZZER), transfer: false, ops: 0,
+                    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_BUZZER), transfer: false, actuator: false, ops: 0,
                 },
                 CapSpec {
                     kind: CapKind::Endpoint,
                     perms: CapPerms::RW,
-                    target: MaybeStr::from_bytes(RESOURCE_PWM_BUZZER), transfer: false, ops: 0,
+                    target: MaybeStr::from_bytes(RESOURCE_PWM_BUZZER), transfer: false, actuator: false, ops: 0,
                 },
             ],
         )
@@ -1539,19 +1472,18 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
             let ports = RESOURCE_SPEAKER_PORTS.map(|t| CapSpec {
                 kind: CapKind::Device,
                 perms: CapPerms::RW,
-                target: MaybeStr::from_bytes(t), transfer: false, ops: 0,
+                target: MaybeStr::from_bytes(t), transfer: false, actuator: false, ops: 0,
             });
             assert!(
                 topo.extend_task_caps(&MaybeStr::from_bytes(TASK_BUZZDRV_IMAGE), &ports),
                 "default_minimal_topology: BUZZDRV.ELF speaker ports"
             );
         }
-        topo.set_last_task_mem_pages(RING3_DRIVER_MEM_PAGES);
+        topo.set_last_task_mem_pages(BUZZDRV_MEM_PAGES);
         topo.set_last_task_place(PlaceSpec {
             host: BUZZER_START_HOST,
             stateless: true,
             call_budget_us: azos_limits::DRV_BUZZER_CALL_BUDGET_US as u32,
-            donate_budget_us: 0,
         });
         // Started at boot by the component manager whichever host the driver
         // starts in (see [`BUZZER_START_HOST`]): the ring-3 host is the
@@ -1588,24 +1520,24 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
                 CapSpec {
                     kind: CapKind::Endpoint,
                     perms: CapPerms::RW,
-                    target: MaybeStr::from_bytes(RESOURCE_I2C_INA219), transfer: false, ops: 0,
+                    target: MaybeStr::from_bytes(RESOURCE_I2C_INA219), transfer: false, actuator: false, ops: 0,
                 },
                 CapSpec {
                     kind: CapKind::Endpoint,
                     perms: CapPerms::READ,
-                    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_POWERMON), transfer: false, ops: 0,
+                    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_POWERMON), transfer: false, actuator: false, ops: 0,
                 },
                 // It serves `DevicePower` for the power service (runtime PM).
                 CapSpec {
                     kind: CapKind::Endpoint,
                     perms: CapPerms::READ,
-                    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_PM_INA), transfer: false, ops: 0,
+                    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_PM_INA), transfer: false, actuator: false, ops: 0,
                 },
             ],
             INADRV_RT,
         )
         .expect("default_minimal_topology: INADRV.ELF push failed");
-        topo.set_last_task_mem_pages(RING3_DRIVER_MEM_PAGES);
+        topo.set_last_task_mem_pages(INADRV_MEM_PAGES);
         #[cfg(feature = "ring3-driver-start")]
         topo.set_last_task_start(true);
     }
@@ -1623,24 +1555,24 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
                 CapSpec {
                     kind: CapKind::Device,
                     perms: CapPerms::RW,
-                    target: MaybeStr::from_bytes(RESOURCE_MMIO_RNG), transfer: false, ops: 0,
+                    target: MaybeStr::from_bytes(RESOURCE_MMIO_RNG), transfer: false, actuator: false, ops: 0,
                 },
                 CapSpec {
                     kind: CapKind::Device,
                     perms: CapPerms::READ,
-                    target: MaybeStr::from_bytes(RESOURCE_IRQ_RNG), transfer: false, ops: 0,
+                    target: MaybeStr::from_bytes(RESOURCE_IRQ_RNG), transfer: false, actuator: false, ops: 0,
                 },
                 CapSpec {
                     kind: CapKind::Endpoint,
                     perms: CapPerms::WRITE,
-                    target: MaybeStr::from_bytes(RESOURCE_ENTROPY), transfer: false, ops: 0,
+                    target: MaybeStr::from_bytes(RESOURCE_ENTROPY), transfer: false, actuator: false, ops: 0,
                 },
                 INSPECT_PUBLIC_CAP,
             ],
             RNGDRV_RT,
         )
         .expect("default_minimal_topology: RNGDRV.ELF push failed");
-        topo.set_last_task_mem_pages(RING3_DRIVER_MEM_PAGES);
+        topo.set_last_task_mem_pages(RNGDRV_MEM_PAGES);
         #[cfg(feature = "ring3-driver-start")]
         topo.set_last_task_start(true);
     }
@@ -1661,18 +1593,18 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
                 CapSpec {
                     kind: CapKind::Device,
                     perms: CapPerms::RW,
-                    target: MaybeStr::from_bytes(RESOURCE_MMIO_RTC_CHIP), transfer: false, ops: 0,
+                    target: MaybeStr::from_bytes(RESOURCE_MMIO_RTC_CHIP), transfer: false, actuator: false, ops: 0,
                 },
                 CapSpec {
                     kind: CapKind::Endpoint,
                     perms: CapPerms::READ,
-                    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_RTC), transfer: false, ops: 0,
+                    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_RTC), transfer: false, actuator: false, ops: 0,
                 },
                 INSPECT_PUBLIC_CAP,
             ],
         )
         .expect("default_minimal_topology: RTCDRV.ELF push failed");
-        topo.set_last_task_mem_pages(RING3_DRIVER_MEM_PAGES);
+        topo.set_last_task_mem_pages(RTCDRV_MEM_PAGES);
         #[cfg(feature = "ring3-driver-start")]
         topo.set_last_task_start(true);
     }
@@ -1684,9 +1616,9 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
     // before it had a row, so only the memory policy changes.
     #[cfg(feature = "mem-locked-smoke")]
     {
-        topo.push_task(MaybeStr::from_bytes(b"UHELLO.ELF"), MaybeStr::from_bytes(NAME_SOFT_RT), 16, &[])
+        topo.push_task(MaybeStr::from_bytes(b"UHELLO.ELF"), MaybeStr::from_bytes(NAME_SOFT_RT), AUTORUN_PRIORITY, &[])
             .expect("default_minimal_topology: UHELLO.ELF push failed");
-        topo.set_last_task_mem_pages(64);
+        topo.set_last_task_mem_pages(UHELLO_MEM_PAGES);
         topo.set_last_task_mem_locked(true);
         // Kconfig LOCKED_HUGE_LEAVES gate row: the same locked row with a
         // 4 MiB region mapped by two 2 MiB leaves at exec.
@@ -1699,9 +1631,9 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
     // locked row.
     #[cfg(feature = "mem-locked-refusal-canary")]
     {
-        topo.push_task(MaybeStr::from_bytes(b"ABITEST.ELF"), MaybeStr::from_bytes(NAME_SOFT_RT), 16, &[])
+        topo.push_task(MaybeStr::from_bytes(b"ABITEST.ELF"), MaybeStr::from_bytes(NAME_SOFT_RT), AUTORUN_PRIORITY, &[])
             .expect("default_minimal_topology: ABITEST.ELF push failed");
-        topo.set_last_task_mem_pages(2048);
+        topo.set_last_task_mem_pages(ABITEST_MEM_PAGES);
         topo.set_last_task_mem_locked(true);
     }
 
@@ -1715,16 +1647,8 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
         topo.set_last_task_mem_pages(1 << 20);
     }
 
-    // `SYS_SPAWN_EX` refuses an image the topology has
-    // no row for. `abitest` spawns `UHELLO.ELF` (its `spawn()` conformance
-    // check), which until then ran with no row: no capabilities, the default
-    // budget, the default priority. This is that row. No capabilities, as
-    // before; `soft_rt` at 16, the class and priority of the `autorun` row its
-    // parent runs under, so a parent that polls for it does not out-rank it.
-    // Under `mem-locked-smoke` the image already has its (locked) row above.
-    #[cfg(all(feature = "ipc-endpoint-canary", not(feature = "mem-locked-smoke")))]
-    topo.push_task(MaybeStr::from_bytes(TASK_UHELLO_IMAGE), MaybeStr::from_bytes(NAME_SOFT_RT), 16, &[])
-        .expect("default_minimal_topology: UHELLO.ELF push failed");
+    // `SYS_SPAWN_EX` refuses an image the topology has no row for: `abitest` spawns `UHELLO.ELF`.
+    test_rows::push(topo, test_rows::Slot::Probe);
 
     // The user shell and its multicall tool image, pushed
     // after every other row (feature-gated ones included) so no index another
@@ -1847,18 +1771,18 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
     // pattern: each row is the whole of its tool's authority, checked by its
     // family's typed call on every call, and the shell holds only the right
     // to start them, not under `CONSOLE_LOCKDOWN`.
-    for (image, caps, shipped) in [
-        (TASK_FLIGHT_IMAGE, FLIGHT_CAPS, FLIGHT_ROW),
-        (TASK_BEHAVIOR_IMAGE, BEHAVIOR_CAPS, BEHAVIOR_ROW),
-        (TASK_CONFIG_IMAGE, CONFIG_CAPS, azos_limits::USERSPACE_CONFIG),
-        (TASK_OTA_IMAGE, OTA_CAPS, azos_limits::USERSPACE_OTA),
+    for (image, caps, pages) in [
+        (TASK_FLIGHT_IMAGE, FLIGHT_CAPS, FLIGHT_MEM_PAGES),
+        (TASK_BEHAVIOR_IMAGE, BEHAVIOR_CAPS, BEHAVIOR_MEM_PAGES),
+        (TASK_CONFIG_IMAGE, CONFIG_CAPS, CONFIG_MEM_PAGES),
+        (TASK_OTA_IMAGE, OTA_CAPS, OTA_MEM_PAGES),
     ] {
-        if !shipped {
+        if pages == 0 {
             continue;
         }
         topo.push_task(MaybeStr::from_bytes(image), MaybeStr::from_bytes(NAME_BEST_EFFORT), TOOL_PRIORITY, caps)
             .expect("default_minimal_topology: family tool push failed");
-        topo.set_last_task_mem_pages(POWER_MEM_PAGES);
+        topo.set_last_task_mem_pages(pages);
     }
     // The tracer's reader, the POWER.ELF pattern. Its row is
     // the whole of its authority: `Cap<Trace>` (READ maps the rings, WRITE
@@ -1895,6 +1819,9 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
             .expect("default_minimal_topology: NAMESD.ELF push failed");
         topo.set_last_task_mem_pages(NAMESD_MEM_PAGES);
         topo.set_last_task_restart(crate::types::RestartPolicy::OnFailure);
+        mark_safe_row(topo);
+        // Where the session starts it, every program that imports a name needs it.
+        topo.set_last_task_required(COMPMGR_ROW && console_image() == Some(TASK_TERMD_IMAGE));
     }
     // The decision server (`userspace/services/decisd`, the Decisions
     // object) and its client tool (`WHY.ELF`). The server's row is its whole
@@ -1920,15 +1847,33 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
             MaybeStr::from_bytes(TASK_MEMPRESS_IMAGE),
             MaybeStr::from_bytes(NAME_BEST_EFFORT),
             TOOL_PRIORITY,
-            &[CapSpec {
-                kind: CapKind::Endpoint,
-                perms: CapPerms::WRITE,
-                target: MaybeStr::from_bytes(RESOURCE_MEMCTL), transfer: false, ops: 0,
-            }],
+            &[
+                CapSpec {
+                    kind: CapKind::Endpoint,
+                    perms: CapPerms::WRITE,
+                    target: MaybeStr::from_bytes(RESOURCE_MEMCTL), transfer: false, actuator: false, ops: 0,
+                },
+                INSPECT_PUBLIC_CAP,
+            ][..if azos_limits::INSPECT { 2 } else { 1 }],
         )
         .expect("default_minimal_topology: MEMPRESS.ELF push failed");
-        topo.set_last_task_mem_pages(azos_limits::MM_PRESSURE_TEST_PAGES as u32);
+        topo.set_last_task_mem_pages(MEMPRESS_MEM_PAGES);
         topo.set_last_task_kmem_kib(mempress_kmem_kib(azos_limits::RAM_SIZE as u32, azos_limits::MM_PRESSURE_TEST_PAGES as u32));
+        topo.set_last_task_start(true);
+        topo.set_last_task_restart(crate::types::RestartPolicy::No);
+    }
+    // The stress program (`userspace/tests/stress`): it starts itself again for each child of a race, and
+    // counts pages and exits in the introspection regions. It maps a file of its own at the root of the volume.
+    if STRESS_ROW {
+        topo.push_task(
+            MaybeStr::from_bytes(TASK_STRESS_IMAGE),
+            MaybeStr::from_bytes(NAME_BEST_EFFORT),
+            TOOL_PRIORITY,
+            &[launch(TASK_STRESS_IMAGE), TASK_VIEW_CAP, INSPECT_PUBLIC_CAP, INSPECT_ADMIN_CAP, FAT_RW],
+        )
+        .expect("default_minimal_topology: STRESS.ELF push failed");
+        topo.set_last_task_mem_pages(STRESS_MEM_PAGES);
+        topo.set_last_task_instances(STRESS_INSTANCES);
         topo.set_last_task_start(true);
         topo.set_last_task_restart(crate::types::RestartPolicy::No);
     }
@@ -2050,124 +1995,20 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
         }
         topo.push_task(MaybeStr::from_bytes(TASK_VMMD_IMAGE), MaybeStr::from_bytes(NAME_BEST_EFFORT), SERVICE_PRIORITY, &VMMD_CAPS)
             .expect("default_minimal_topology: VMMD.ELF push failed");
-        topo.set_last_task_mem_pages(vmmd_pages(topo.guests()) as u32);
+        topo.set_last_task_mem_pages(VMMD_BUILTIN_PAGES);
         topo.set_last_task_start(true);
         topo.set_last_task_restart(crate::types::RestartPolicy::OnFailure);
     }
 
-    // Gate only (`linux-abi-test`): `LXHELLO.ELF`, a
-    // static Linux binary built from `userspace/tests/lxhello/lxhello.c`,
-    // run by the shell under the Linux personality. Its row is its whole
-    // authority, as for a native image: `/tmp` only, so its
-    // `openat(O_CREAT)` under `/fat` is refused by the tree gate and
-    // recorded. Under `linux-abi-caps-canary` the row is granted `/fat`
-    // read-write, the create succeeds, and the gate row's refusal marker is
-    // missing (the canary). Pushed last so no index another test pins moves.
-    #[cfg(feature = "linux-abi-test")]
-    if LXHELLO_ROW {
-        topo.push_task(MaybeStr::from_bytes(TASK_LXHELLO_IMAGE), MaybeStr::from_bytes(NAME_BEST_EFFORT), TOOL_PRIORITY, LXHELLO_CAPS)
-            .expect("default_minimal_topology: LXHELLO.ELF push failed");
-        topo.set_last_task_mem_pages(LXHELLO_MEM_PAGES + LINUX_RUNTIME_PAGES);
-        topo.set_last_task_instances(LINUX_FORK_INSTANCES_TEST);
-        topo.set_last_task_abi(crate::types::PersonalityId::LINUX)
-            .expect("default_minimal_topology: LXHELLO.ELF is a Linux row with no hardware capability");
-    }
-    // The third-party `BUSYBOX.ELF` (`make busybox`), a
-    // Linux row holding only `/tmp`: its `sh` forks and runs applets under
-    // the same row. Not gate-only any more. A build whose `.config`
-    // says `BUSYBOX` (USERSPACE_GPL + PERSONALITY_LINUX, default off) carries this
-    // row and the shell's grant to start it, so a deployment that ships
-    // BusyBox runs it from the shell; the gate's `linux-busybox-test` adds it
-    // to a configuration without the Kconfig option.
-    if BUSYBOX_ROW {
-        topo.push_task(MaybeStr::from_bytes(TASK_BUSYBOX_IMAGE), MaybeStr::from_bytes(NAME_BEST_EFFORT), BUSYBOX_PRIORITY, BUSYBOX_CAPS)
-            .expect("default_minimal_topology: BUSYBOX.ELF push failed");
-        topo.set_last_task_mem_pages(BUSYBOX_MEM_PAGES + LINUX_RUNTIME_PAGES);
-        topo.set_last_task_instances(BUSYBOX_INSTANCES);
-        topo.set_last_task_abi(crate::types::PersonalityId::LINUX)
-            .expect("default_minimal_topology: BUSYBOX.ELF is a Linux row with no hardware capability");
-    }
-    // Gate only (`linux-threads-test`): `LXTHR.ELF`
-    // (`make lxthreads`), a static musl program using pthreads, a Linux row
-    // holding only its scratch, and the root its POSIX paths are resolved
-    // beneath. Its frame budget covers four thread stacks
-    // (musl maps about 140 KiB each) beside its own image and heap.
-    #[cfg(feature = "linux-threads-test")]
-    if LXTHR_ROW {
-        topo.push_task(MaybeStr::from_bytes(TASK_LXTHR_IMAGE), MaybeStr::from_bytes(NAME_BEST_EFFORT), TOOL_PRIORITY, &[LXTHR_SCRATCH, ROOT_RO])
-            .expect("default_minimal_topology: LXTHR.ELF push failed");
-        topo.set_last_task_mem_pages(LXTHR_MEM_PAGES + LINUX_RUNTIME_PAGES);
-        topo.set_last_task_instances(LXTHR_INSTANCES);
-        topo.set_last_task_abi(crate::types::PersonalityId::LINUX)
-            .expect("default_minimal_topology: LXTHR.ELF is a Linux row with no hardware capability");
-    }
-    // Gate only (`relibc-hello-test`): `HELLOC.ELF`, C linked with relibc on the
-    // native ABI. It writes to the console the shell lends it and opens nothing,
-    // so its row holds no capability.
-    #[cfg(feature = "relibc-hello-test")]
-    {
-        topo.push_task(MaybeStr::from_bytes(TASK_HELLOC_IMAGE), MaybeStr::from_bytes(NAME_BEST_EFFORT), TOOL_PRIORITY, &[])
-            .expect("default_minimal_topology: HELLOC.ELF push failed");
-        topo.set_last_task_mem_pages(HELLOC_MEM_PAGES);
-    }
-    // `abitest`'s children (see `TASK_ABICHILD_IMAGE`). Class and priority of
-    // the autorun row its parent runs under, so a parent that polls for a
-    // child does not out-rank it. A small budget and a few instances: a
-    // child holds its image, a stack and the pages one mode touches, and
-    // admission pays for every instance of the row. Pushed after every other
-    // row, so no index another test pins moves.
-    #[cfg(feature = "ipc-endpoint-canary")]
-    {
-        topo.push_task(
-            MaybeStr::from_bytes(TASK_ABICHILD_IMAGE),
-            MaybeStr::from_bytes(NAME_SOFT_RT),
-            16,
-            &[
-                CapSpec {
-                    kind: CapKind::Node,
-                    perms: CapPerms::EXEC,
-                    target: MaybeStr::from_bytes(TASK_ABICHILD_IMAGE), transfer: false, ops: 0,
-                },
-                ROOT_RO,
-                ENTROPY_READ,
-                // The task list an orphan watches its adoption in.
-                TASK_VIEW_CAP,
-                INSPECT_PUBLIC_CAP,
-                INSPECT_ADMIN_CAP,
-            ][..if azos_limits::INSPECT && azos_limits::INSPECT_ADMIN_PAGES != 0 { 6 } else { 3 }],
-        )
-        .expect("default_minimal_topology: ABICHILD.ELF push failed");
-        // Ring-3 port I/O (`abitest`'s `check_ioports`): one port, the POST
-        // port 0x80 (nothing behind it on QEMU), where the build has a port
-        // space that holds it; behind the refusal canaries' feature, so a
-        // board topology grants no port to a test image.
-        if cfg!(feature = "cap-refusal-canary") && azos_limits::X86_IOPORT_BITMAP_PORTS > 0x80 {
-            assert!(
-                topo.extend_task_caps(&MaybeStr::from_bytes(TASK_ABICHILD_IMAGE), &[CapSpec {
-                    kind: CapKind::Device,
-                    perms: CapPerms::RW,
-                    target: MaybeStr::from_bytes(b"ioport.128.1"), transfer: false, ops: 0,
-                }]),
-                "default_minimal_topology: ABICHILD.ELF port 0x80"
-            );
-        }
-        #[cfg(feature = "abichild-fat-row")]
-        assert!(
-            topo.extend_task_caps(&MaybeStr::from_bytes(TASK_ABICHILD_IMAGE), &[CapSpec {
-                kind: CapKind::Node,
-                perms: CapPerms::RW,
-                target: MaybeStr::from_bytes(b"/fat"), transfer: false, ops: 0,
-            }]),
-            "default_minimal_topology: ABICHILD.ELF /fat"
-        );
-        topo.set_last_task_mem_pages(ABICHILD_MEM_PAGES);
-        topo.set_last_task_instances(ABICHILD_INSTANCES);
-    }
-    bench::push_ipctest_row(topo);
+    // The programs the shell starts under a gate feature (`LXHELLO.ELF`, `LXTHR.ELF`, `HELLOC.ELF`):
+    // pushed last so no index another test pins moves.
+    test_rows::push(topo, test_rows::Slot::Programs);
+    // `abitest`'s children (`TASK_ABICHILD_IMAGE`) and the IPC probe, after every other row so no
+    // index another test pins moves.
+    test_rows::push(topo, test_rows::Slot::Children);
     // The console program (Kconfig CONSOLE_PROGRAM, "Userspace programs"):
     // its row says `start = true`. The native shell's row is pushed above;
-    // BusyBox's with `BUSYBOX` (the choice selects it); any other image the
-    // topology has a row for keeps that row; one it has none for gets a row
+    // any other image the topology has a row for keeps that row; one it has none for gets a row
     // with no capability, `best_effort` at the shell's priority, last, so
     // no index another test pins moves. The kernel starts it after every
     // other `start = true` row (`kernel/src/tasks/loader.rs`).
@@ -2224,6 +2065,16 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
         topo.set_last_task_start(true);
         topo.set_last_task_restart(crate::types::RestartPolicy::OnFailure);
     }
+    // The NTP daemon (`userspace/services/ntpd`, Kconfig NTPD): asks the servers Kconfig names and offers the
+    // measurement of those that agree to the kernel's `Clock` interface as the NTP source. Its row is `WRITE` on
+    // `clock.ntp` and one UDP port grant.
+    if NTPD_ROW {
+        topo.push_task(MaybeStr::from_bytes(TASK_NTPD_IMAGE), MaybeStr::from_bytes(NAME_BEST_EFFORT), TOOL_PRIORITY, NTPD_CAPS)
+            .expect("default_minimal_topology: NTPD.ELF push failed");
+        topo.set_last_task_mem_pages(NTPD_MEM_PAGES);
+        topo.set_last_task_start(true);
+        topo.set_last_task_restart(crate::types::RestartPolicy::OnFailure);
+    }
     // The audio server (`userspace/services/audiod`, Kconfig AUDIOD): serves the
     // `Sound` interface on `endpoint.audio` and mixes its clients' streams into
     // the one playback stream it holds on the kernel's `sound.0`. A best-effort
@@ -2245,7 +2096,7 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
     // The relay of the QUIC link (`userspace/services/rpcquic`, Kconfig RPC_QUIC): the std
     // program that holds the QUIC stack and its TLS so `RPCSRV.ELF` does not. Its row
     // is its whole authority: `READ` on `entropy` (the handshake's keys and the
-    // allocator's seed); the network is its seccomp profile's, and it holds no
+    // allocator's seed) and the UDP ports of the link, and it holds no
     // lend right, no endpoint and no file. Started at boot with the server it
     // serves, and again when it fails (the server's probes bridge the gap).
     // Pushed after the gateway, so no index another test pins moves.
@@ -2286,7 +2137,7 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
     // start `TOOLBOX.ELF` and nothing else (a login is not the console: the
     // privileged tools are not on this list), the read-only root directory it
     // opens those beneath, and the kernel's view of the signed topology's logins.
-    // The network is its seccomp profile's. Pushed after the MCP bridge, so no
+    // Its network is one listening port. Pushed after the MCP bridge, so no
     // index another test pins moves.
     if SSHD_ROW {
         topo.push_task(MaybeStr::from_bytes(TASK_SSHD_IMAGE), MaybeStr::from_bytes(NAME_BEST_EFFORT), TOOL_PRIORITY, sshd_caps(azos_limits::SSHD_COREUTIL_EXEC))
@@ -2314,7 +2165,7 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
     }
     // The structured kernel log's sink (`userspace/services/logd`, Kconfig
     // KLOG): drains `MemObj klog.ring` (`READ|MAP`: the kernel is the only
-    // writer) into `KLOGn.TXT` in the `/fat` tree and nothing else; it serves
+    // writer) into `KLOGn.TXT` in the `/fat/LOG` tree and nothing else; it serves
     // and calls no endpoint. `start` follows KLOG: without the log there is no
     // ring to drain. Pushed before the component manager's row, as every row
     // that starts is, so its launch grant exists.
@@ -2324,14 +2175,15 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
         topo.set_last_task_mem_pages(LOGD_MEM_PAGES);
         topo.set_last_task_start(azos_limits::KLOG);
         topo.set_last_task_restart(crate::types::RestartPolicy::OnFailure);
+        mark_safe_row(topo);
     }
     // The input server (`userspace/services/inputd`, Kconfig INPUTD): delivers
     // the input drivers' stream to the task that holds the focus. Its row is
     // its whole authority: `READ` on `endpoint.input` (it serves it) with the
     // call right and `transfer` in the same grant (the source its warrants are
-    // derived from), the drivers' region `MemObj input.events`, which it
-    // shares with the terminal server (each uses its own ring of it), and the
-    // focus word `MemObj input.focus`, its alone. It reads no console byte. At
+    // derived from) and the focus page `MemObj input.focus`, its alone: the
+    // word and the stream the drivers write. It maps no region of the terminal
+    // server's. It reads no console byte. At
     // [`SERVICE_PRIORITY`]: above the session whose input it delivers and above
     // every caller (the compositor, the tools). Pushed before the component
     // manager's row, as every row that starts is.
@@ -2383,7 +2235,7 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
     if HIDDRV_ROW {
         topo.push_task(MaybeStr::from_bytes(TASK_HIDDRV_IMAGE), MaybeStr::from_bytes(NAME_BEST_EFFORT), SERVICE_PRIORITY, HIDDRV_CAPS)
             .expect("default_minimal_topology: HIDDRV.ELF push failed");
-        topo.set_last_task_mem_pages(RING3_DRIVER_MEM_PAGES);
+        topo.set_last_task_mem_pages(HIDDRV_MEM_PAGES);
         topo.set_last_task_start(true);
         topo.set_last_task_restart(crate::types::RestartPolicy::OnFailure);
     }
@@ -2420,7 +2272,7 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
         let (caps, n) = manager_caps(topo).expect("default_minimal_topology: the rows the component manager starts outgrow its table");
         topo.push_task(MaybeStr::from_bytes(TASK_COMPMGR_IMAGE), MaybeStr::from_bytes(NAME_BEST_EFFORT), SERVICE_PRIORITY, &caps[..n])
             .expect("default_minimal_topology: COMPMGR.ELF push failed");
-        topo.set_last_task_mem_pages(COMPMGR_MEM_PAGES);
+        topo.set_last_task_mem_pages(if cfg!(feature = "compmgr-budget-canary") { 1 } else { COMPMGR_MEM_PAGES });
         topo.set_last_task_start(true);
         topo.set_last_task_restart(crate::types::RestartPolicy::OnFailure);
     }
@@ -2466,7 +2318,7 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
             kind: CapKind::Endpoint,
             perms: CapPerms::RW,
             target: MaybeStr::from_bytes(b"pwm.6"),
-            transfer: false, ops: 0,
+            transfer: false, actuator: false, ops: 0,
         }],
     )
     .expect("default_minimal_topology: neverallow canary push failed");
@@ -2522,75 +2374,17 @@ pub const fn console_image() -> Option<&'static [u8]> {
     Some(name)
 }
 
-/// Frame budget of a console program the topology has no row of its own
-/// for: the native shell's.
-const CONSOLE_MEM_PAGES: u32 = SH_MEM_PAGES;
-
 /// Does the built-in topology carry the `LXTHR.ELF` row? Gate builds
 /// (`linux-threads-test`) with the Linux personality.
 pub const LXTHR_ROW: bool = cfg!(feature = "linux-threads-test") && azos_limits::PERSONALITY_LINUX;
 /// The image name of the threads test (`make lxthreads`).
-#[cfg(feature = "linux-threads-test")]
 pub const TASK_LXTHR_IMAGE: &[u8] = b"LXTHR.ELF";
-/// Frame budget of `LXTHR.ELF`: a 40 KiB static image, its heap, and up to
-/// four 35-page thread stacks at once.
-#[cfg(feature = "linux-threads-test")]
-const LXTHR_MEM_PAGES: u32 = 384;
 /// Live `LXTHR.ELF` processes: the parent and one forked child.
 #[cfg(feature = "linux-threads-test")]
 const LXTHR_INSTANCES: u16 = 2;
 
 /// relibc's C hello (`make relibc-one`), gate only.
-#[cfg(feature = "relibc-hello-test")]
 pub const TASK_HELLOC_IMAGE: &[u8] = b"HELLOC.ELF";
-/// Frame budget of `HELLOC.ELF`: a 140 KiB static image, the TLS block and
-/// heap relibc maps, its stack and page tables.
-#[cfg(feature = "relibc-hello-test")]
-const HELLOC_MEM_PAGES: u32 = 128;
-
-/// Does the built-in topology carry the `BUSYBOX.ELF` row? With the Linux
-/// personality, when the `.config` says `BUSYBOX` (a deployment that ships
-/// it) or the gate asks for it (`linux-busybox-test`).
-pub const BUSYBOX_ROW: bool =
-    (cfg!(feature = "linux-busybox-test") || azos_limits::BUSYBOX) && azos_limits::PERSONALITY_LINUX;
-
-/// The third-party BusyBox image.
-pub const TASK_BUSYBOX_IMAGE: &[u8] = b"BUSYBOX.ELF";
-/// Frame budget of `BUSYBOX.ELF`: a static image of about 150 KiB, its heap,
-/// stack and page tables, and its forked children's copy-on-write breaks.
-///
-/// 256 pages is three short of `sh -c '...; ls /fat'` (gate row `linux:
-/// busybox sh`): its libc (zig's `SmpAllocator`/`PageAllocator`) maps each
-/// 64 KiB slab as 31 pages and trims it back to 16, so the peak is a 115-page
-/// base, six slabs at start (one per size class) and the eighth slab's
-/// transient during `ls`: 259 pages, wherever the kernel places the mappings
-/// (traced on riscv64). 512 leaves room for that and one more
-/// fork level.
-const BUSYBOX_MEM_PAGES: u32 = 512;
-/// Live `BUSYBOX.ELF` processes: the shell and the processes it forks count
-/// against the row (a fork child is an instance), so a pipeline of three and
-/// the shell are 4; a fork past them is refused (`Again`). The gate row
-/// `linux: fork past the row's instances` forks one more.
-const BUSYBOX_INSTANCES: u16 = 4;
-/// `BUSYBOX.ELF`'s priority. Under `linux-exec-row-test` a notch away from
-/// `LXHELLO.ELF`'s, so the exec between the two rows changes it and the gate
-/// reads the exec'd image's priority (`apply_exec_row`).
-const BUSYBOX_PRIORITY: u8 = if cfg!(feature = "linux-exec-row-test") { TOOL_PRIORITY - 2 } else { TOOL_PRIORITY };
-/// `BUSYBOX.ELF`'s authority: its scratch read-write, and the read-only root
-/// directory ([`ROOT_RO`]: a POSIX shell resolves every absolute path its
-/// commands name; it writes only in its scratch). Gate only
-/// (`linux-exec-row-test`): also `/fat` read-write and the grant to
-/// `execve` `LXHELLO.ELF`, whose own row holds only `/tmp`: the exec'd image
-/// must lose the write on `/fat` (it runs with its target row's authority).
-#[cfg(not(feature = "linux-exec-row-test"))]
-const BUSYBOX_CAPS: &[CapSpec] = &[BUSYBOX_SCRATCH, ROOT_RO];
-#[cfg(feature = "linux-exec-row-test")]
-const BUSYBOX_CAPS: &[CapSpec] = &[
-    BUSYBOX_SCRATCH,
-    ROOT_RO,
-    CapSpec { kind: CapKind::Node, perms: CapPerms::RW, target: MaybeStr::from_bytes(b"/fat"), transfer: false, ops: 0 },
-    LXHELLO_LAUNCH,
-];
 
 /// The flight tool's image (`flight arm | disarm`).
 pub const TASK_FLIGHT_IMAGE: &[u8] = b"FLIGHT.ELF";
@@ -2624,7 +2418,7 @@ const FLIGHT_CAPS: &[CapSpec] = if cfg!(feature = "family-cap-canary") {
     &[CapSpec {
         kind: CapKind::Endpoint,
         perms: CapPerms::READ,
-        target: MaybeStr::from_bytes(b"flight"), transfer: false, ops: 0,
+        target: MaybeStr::from_bytes(b"flight"), transfer: false, actuator: false, ops: 0,
     }]
 } else if DRIVETRAIN && cfg!(feature = "flight-tool-drivetrain") {
     &[
@@ -2633,7 +2427,7 @@ const FLIGHT_CAPS: &[CapSpec] = if cfg!(feature = "family-cap-canary") {
         CapSpec {
             kind: CapKind::Endpoint,
             perms: CapPerms::RW,
-            target: MaybeStr::from_bytes(b"flight"), transfer: false, ops: 0,
+            target: MaybeStr::from_bytes(b"flight"), transfer: false, actuator: false, ops: 0,
         },
     ]
 } else {
@@ -2645,31 +2439,22 @@ const FLIGHT_CAPS: &[CapSpec] = if cfg!(feature = "family-cap-canary") {
 const BEHAVIOR_CAPS: &[CapSpec] = &[CapSpec {
     kind: CapKind::Endpoint,
     perms: FAMILY_PERMS,
-    target: MaybeStr::from_bytes(b"behavior"), transfer: false, ops: 0,
+    target: MaybeStr::from_bytes(b"behavior"), transfer: false, actuator: false, ops: 0,
 }];
 const CONFIG_CAPS: &[CapSpec] = &[CapSpec {
     kind: CapKind::Endpoint,
     perms: FAMILY_PERMS,
-    target: MaybeStr::from_bytes(b"config"), transfer: false, ops: 0,
+    target: MaybeStr::from_bytes(b"config"), transfer: false, actuator: false, ops: 0,
 }];
 const OTA_CAPS: &[CapSpec] = &[CapSpec {
     kind: CapKind::Endpoint,
     perms: FAMILY_PERMS,
-    target: MaybeStr::from_bytes(b"ota"), transfer: false, ops: 0,
+    target: MaybeStr::from_bytes(b"ota"), transfer: false, actuator: false, ops: 0,
 }];
 
 /// The Linux driver server skeleton's image.
 #[cfg(feature = "lx-server")]
 pub const TASK_LXSRV_IMAGE: &[u8] = b"LXSRV.ELF";
-/// Frame budget of `LXSRV.ELF`: image and stack, a 64 KiB module buffer in
-/// `.bss`, and the two module regions it maps (a few pages for the test
-/// module); since stage L1 also the Kbuild modules (LXBASE.KO, XZ_DEC.KO:
-/// file copies and regions, about 14 pages), the 96 KiB host-allocator arena
-/// and the xz fixture with its 48 KiB output (about 18 pages); the
-/// cooperative loop's environment in `.bss` (about 34 KiB) and its four
-/// 16 KiB task stacks (the guard page below each is unmapped, so not charged).
-#[cfg(feature = "lx-server")]
-const LXSRV_MEM_PAGES: u32 = 160;
 /// `LXSRV.ELF`'s authority: READ on the kernel-hosted `entropy` endpoint,
 /// which keys and randomizes the hardened allocator it links (`azos_ualloc`,
 /// Kconfig `USER_ALLOC_*`). Like every interface grant the kernel withholds it
@@ -2696,18 +2481,11 @@ pub const TASK_VMMD_IMAGE: &[u8] = b"VMMD.ELF";
 /// Does the built-in topology declare the example guest (Kconfig
 /// `HV_EXAMPLE_GUEST`)? Only where the monitor's row exists.
 pub const EXAMPLE_GUEST_ROW: bool = VMMD_ROW && azos_limits::HV_EXAMPLE_GUEST;
-/// Frames `VMMD.ELF` needs for itself: its image and stack, the guest's state
-/// and the control plane's thread stack (both in its image), the 36 KiB region
-/// of the guest NIC's ring pair, the page of the trap rings and the console
-/// ring a tool drains (about 40 pages, with room). The guest's RAM is on top
-/// of it ([`vmmd_pages`]): the memory objects it is made of are created by
-/// `VMMD.ELF` and charged to its Domain, the kernel only pins them until
-/// `Vm::destroy`.
-pub const VMMD_MEM_PAGES: u32 = 44;
 /// Frames the row of `VMMD.ELF` has to budget to serve `guests`: its own
 /// ([`VMMD_MEM_PAGES`]) and each guest's RAM (4 KiB pages, as every row's
 /// `mem_pages`). The boot checks the row against it before admitting a guest
 /// (`kernel/src/boot/hv.rs`).
+#[cfg(feature = "builtin-images")]
 pub fn vmmd_pages(guests: &[crate::types::GuestSpec<'_>]) -> u64 {
     VMMD_MEM_PAGES as u64 + guests.iter().map(|g| g.mem_mib as u64 * (1024 * 1024 / crate::memory::TOPOLOGY_PAGE)).sum::<u64>()
 }
@@ -2721,20 +2499,8 @@ pub const VMMD_TREE: &[u8] = b"/fat/VM";
 /// (`linux-abi-test`) of a kernel with the Linux personality (`PERSONALITY_LINUX`).
 pub const LXHELLO_ROW: bool = cfg!(feature = "linux-abi-test") && azos_limits::PERSONALITY_LINUX;
 
-/// Frames the Linux runtime takes from every Linux row's memory budget when it
-/// hosts the personality (Kconfig `PERSONALITY_LINUX_RUNTIME`): its text, read-only data
-/// and data+bss pages (`userspace/services/lxrt`, about 32 KiB), the page
-/// tables of the window it is mapped in, and the stack it grows on the
-/// program's own stack. 0 with the in-kernel personality.
-const LINUX_RUNTIME_PAGES: u32 = if azos_limits::PERSONALITY_LINUX_RUNTIME { 16 } else { 0 };
-
 /// The Linux personality's test image, gate only.
-#[cfg(feature = "linux-abi-test")]
 pub const TASK_LXHELLO_IMAGE: &[u8] = b"LXHELLO.ELF";
-/// Frame budget of `LXHELLO.ELF`: an 8 KiB image, its stack, a 16 KiB mmap
-/// and two pages of brk.
-#[cfg(feature = "linux-abi-test")]
-const LXHELLO_MEM_PAGES: u32 = 48;
 /// Live `LXHELLO.ELF` processes: its deepest chain (a child that forks a
 /// grandchild that forks another) beside the parent.
 #[cfg(feature = "linux-abi-test")]
@@ -2744,11 +2510,11 @@ const LINUX_FORK_INSTANCES_TEST: u16 = 4;
 /// under `/fat`.
 #[cfg(all(feature = "linux-abi-test", not(feature = "linux-abi-caps-canary")))]
 const LXHELLO_CAPS: &[CapSpec] = &[LXHELLO_SCRATCH, ROOT_RO, LXHELLO_LAUNCH];
-#[cfg(all(feature = "linux-abi-test", feature = "linux-abi-caps-canary"))]
+#[cfg(feature = "linux-abi-caps-canary")]
 const LXHELLO_CAPS: &[CapSpec] = &[LXHELLO_SCRATCH, ROOT_RO, LXHELLO_LAUNCH, CapSpec {
     kind: CapKind::Node,
     perms: CapPerms::RW,
-    target: MaybeStr::from_bytes(b"/fat"), transfer: false, ops: 0,
+    target: MaybeStr::from_bytes(b"/fat"), transfer: false, actuator: false, ops: 0,
 }];
 /// The tmpfs the scratch directories are in.
 pub const SCRATCH_ROOT: &[u8] = b"/tmp";
@@ -2775,7 +2541,7 @@ pub fn scratch_of<'a>(topo: &crate::types::Topology<'a>, row: &crate::types::Tas
         .map(|(_, t)| t)
 }
 const fn launch(image: &'static [u8]) -> CapSpec<'static> {
-    CapSpec { kind: CapKind::Node, perms: CapPerms::EXEC, target: MaybeStr::from_bytes(image), transfer: false, ops: 0 }
+    CapSpec { kind: CapKind::Node, perms: CapPerms::EXEC, target: MaybeStr::from_bytes(image), transfer: false, actuator: false, ops: 0 }
 }
 /// The shell's right to start the package tool, where the topology has it.
 const PKG_LAUNCH: CapSpec = launch(TASK_PKG_IMAGE);
@@ -2784,17 +2550,11 @@ const LX_LAUNCHES: &[CapSpec] = if azos_limits::PERSONALITY_LINUX {
     &[
         LXHELLO_LAUNCH,
         PKG_LAUNCH,
-        #[cfg(feature = "linux-busybox-test")]
-        CapSpec {
-            kind: CapKind::Node,
-            perms: CapPerms::EXEC,
-            target: MaybeStr::from_bytes(TASK_BUSYBOX_IMAGE), transfer: false, ops: 0,
-        },
         #[cfg(feature = "linux-threads-test")]
         CapSpec {
             kind: CapKind::Node,
             perms: CapPerms::EXEC,
-            target: MaybeStr::from_bytes(TASK_LXTHR_IMAGE), transfer: false, ops: 0,
+            target: MaybeStr::from_bytes(TASK_LXTHR_IMAGE), transfer: false, actuator: false, ops: 0,
         },
     ]
 } else {
@@ -2816,10 +2576,12 @@ pub const FAT_TREE: &[u8] = b"/fat";
 // the order is the rows' service graph, from the leaves
 // up, and no server shares a bucket with a client.
 
-/// The servers of the `autorun` row (16), `EPSRV.ELF`, `VSSRV.ELF` and
-/// `MLSRV.ELF`: `hard_rt` 15, without a reservation, so the fair class runs them one
-/// above their client.
-pub const AUTORUN_SERVER_PRIORITY: u8 = 15;
+/// The `autorun` row and the rows of images that run as it does: `soft_rt`.
+const AUTORUN_PRIORITY: u8 = 17;
+/// The servers of the `autorun` row, `EPSRV.ELF`, `VSSRV.ELF` and
+/// `MLSRV.ELF`: `soft_rt`, one above their client. They hold no reservation, so
+/// they are not `hard_rt`.
+pub const AUTORUN_SERVER_PRIORITY: u8 = AUTORUN_PRIORITY - 1;
 /// The most urgent `best_effort` number: a service that calls no service
 /// below it — the session's leaf servers (`NAMESD.ELF`, `LOGIND.ELF`,
 /// `INPUTD.ELF`), the decision and package servers, the ring-3 device drivers
@@ -2860,24 +2622,24 @@ pub const EXT4D_CAPS: &[CapSpec] = &[
     CapSpec {
         kind: CapKind::Endpoint,
         perms: CapPerms::READ,
-        target: MaybeStr::from_bytes(block_part_target(EXT4_PARTITION)), transfer: false, ops: 0,
+        target: MaybeStr::from_bytes(block_part_target(EXT4_PARTITION)), transfer: false, actuator: false, ops: 0,
     },
     // Canary: the boot volume's partition too.
     #[cfg(feature = "ext4d-grant-canary")]
     CapSpec {
         kind: CapKind::Endpoint,
         perms: CapPerms::READ,
-        target: MaybeStr::from_bytes(b"block.part.0"), transfer: false, ops: 0,
+        target: MaybeStr::from_bytes(b"block.part.0"), transfer: false, actuator: false, ops: 0,
     },
     CapSpec {
         kind: CapKind::Endpoint,
         perms: CapPerms::READ.union(CapPerms::WRITE),
-        target: MaybeStr::from_bytes(b"endpoint.ext4"), transfer: true, ops: 0,
+        target: MaybeStr::from_bytes(b"endpoint.ext4"), transfer: true, actuator: false, ops: 0,
     },
     CapSpec {
         kind: CapKind::MemObj,
         perms: CapPerms::READ.union(CapPerms::WRITE).union(CapPerms::MAP),
-        target: MaybeStr::from_bytes(b"fs.share"), transfer: false, ops: 0,
+        target: MaybeStr::from_bytes(b"fs.share"), transfer: false, actuator: false, ops: 0,
     },
 ];
 /// The ring-3 USB HID driver's image, the name of its row.
@@ -2891,7 +2653,7 @@ pub const HIDDRV_ROW: bool = cfg!(feature = "usb-hid-ring3") && azos_limits::USE
 pub const HIDDRV_CAPS: &[CapSpec] = &[CapSpec {
     kind: CapKind::MemObj,
     perms: CapPerms::READ.union(CapPerms::WRITE).union(CapPerms::MAP),
-    target: MaybeStr::from_bytes(b"usb.hid"), transfer: false, ops: 0,
+    target: MaybeStr::from_bytes(b"usb.hid"), transfer: false, actuator: false, ops: 0,
 }];
 /// The basic utilities' image (`userspace/lib/coreutils`): the file and text
 /// tools, with the write trees and nothing else.
@@ -2973,10 +2735,16 @@ pub const TASK_LOGIND_IMAGE: &[u8] = b"LOGIND.ELF";
 /// at every boot to fail. The row starts with it.
 pub const LOGIND_ROW: bool = azos_limits::CONSOLE_LOGIN && azos_limits::USERSPACE_LOGIND;
 /// Does the console wait for a login? The build has the login service and the
-/// signed topology enrols at least one user (`logins`, the `[login.NAME]` rows).
+/// signed topology enrols at least one user (`logins`, the `[login.NAME]` rows), or the
+/// build takes nobody but a first user (Kconfig `CONSOLE_FIRST_USER`): then it waits with
+/// no login service too, and nobody is let in.
 /// Then the shell is the login service's to start, not the component manager's.
 pub fn console_gated(logins: usize) -> bool {
-    LOGIND_ROW && logins != 0
+    console_gated_under(azos_limits::CONSOLE_FIRST_USER, LOGIND_ROW, logins)
+}
+/// [`console_gated`] with an explicit Kconfig `CONSOLE_FIRST_USER` and login service.
+pub const fn console_gated_under(first_user: bool, service: bool, logins: usize) -> bool {
+    first_user || (service && logins != 0)
 }
 /// Is `spec` the terminal server's call right on the login service ([`LOGIN_CALL`])
 /// on a console that is not gated? Then the spawn does not mint it: a terminal
@@ -3023,6 +2791,116 @@ pub fn moves_at_run_time(r: &crate::types::TaskSpec<'_>) -> bool {
 /// would drive the same device with nobody calling it.
 pub fn manager_starts(r: &crate::types::TaskSpec<'_>) -> bool {
     r.start && r.name.as_bytes() != TASK_COMPMGR_IMAGE && !(r.place.host == Host::Kernel && !moves_at_run_time(r))
+}
+
+/// What the kernel saw of a row since boot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowFacts {
+    /// The boot found an image to start and the means to run it.
+    pub startable: bool,
+    /// An instance was spawned at least once.
+    pub started: bool,
+    /// Seconds since an instance was last started, while one runs.
+    pub up_s: Option<u64>,
+    /// The row once ran to its end with success.
+    pub done: bool,
+}
+
+/// [`RowFacts::up_s`] of a row whose instances last had one started at `since`: `None` when none runs, 0 for one claimed and not yet
+/// running. `now` and `since` count `hz` a second.
+pub fn up_seconds(since: Option<u64>, now: u64, hz: u64) -> Option<u64> {
+    since.map(|t| if t == 0 { 0 } else { now.saturating_sub(t) / hz })
+}
+
+/// How a row a confirmed boot needs stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootRow {
+    /// Running, or a one-shot program that ended with success.
+    Up,
+    /// No instance was ever spawned.
+    NotStarted,
+    /// The boot has no image for it, or nothing to run it on.
+    Unstartable,
+    /// Started, no instance is running, and it did not end as it should.
+    Exited,
+    /// Running, but started again too recently to tell it from a crash loop.
+    Settling,
+}
+
+impl BootRow {
+    const fn is_gap(self) -> bool {
+        !matches!(self, BootRow::Up)
+    }
+
+    /// The console words for the row's state, after its name.
+    pub const fn why(self) -> &'static str {
+        match self {
+            BootRow::Up => "is up",
+            BootRow::NotStarted => "did not start",
+            BootRow::Unstartable => "cannot be started",
+            BootRow::Exited => "is not running",
+            BootRow::Settling => "started too recently",
+        }
+    }
+}
+
+/// A required boot component that is not up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BootGap<'a> {
+    /// The row's image name.
+    pub name: &'a str,
+    /// What is wrong with it.
+    pub row: BootRow,
+}
+
+/// May `row` end with success and leave nothing missing? Not the manager, not a row the supervisor always
+/// starts again, and not a server: its callers would find nobody.
+fn may_finish<'a>(topo: &Topology<'a>, row: &crate::types::TaskSpec<'a>) -> bool {
+    row.name.as_bytes() != TASK_COMPMGR_IMAGE
+        && row.restart != crate::types::RestartPolicy::Always
+        && !topo.serves_endpoint(row)
+}
+
+fn boot_row<'a>(topo: &Topology<'a>, row: &crate::types::TaskSpec<'a>, f: RowFacts, steady_s: u64) -> BootRow {
+    if !f.startable {
+        BootRow::Unstartable
+    } else if f.done && may_finish(topo, row) {
+        BootRow::Up
+    } else if let Some(up_s) = f.up_s {
+        if up_s >= steady_s || cfg!(feature = "boot-steady-canary") { BootRow::Up } else { BootRow::Settling }
+    } else if f.started {
+        BootRow::Exited
+    } else {
+        BootRow::NotStarted
+    }
+}
+
+/// The first component a confirmed boot needs that is not up: the component manager, where the build ships its
+/// image (`shipped`), then every row that says `required = true`. One that runs counts once it has run `steady_s`
+/// seconds since its last start. No other row is asked about, whatever it does.
+pub fn missing_boot_start<'a>(
+    topo: &Topology<'a>,
+    shipped: impl Fn(&str) -> bool,
+    steady_s: u64,
+    facts: impl Fn(usize) -> RowFacts,
+) -> Option<BootGap<'a>> {
+    let manager = core::str::from_utf8(TASK_COMPMGR_IMAGE).unwrap_or_default();
+    let rows = topo.tasks();
+    let gap = |i: usize| {
+        Some(BootGap { name: rows[i].name.as_str(), row: boot_row(topo, &rows[i], facts(i), steady_s) }).filter(|g| g.row.is_gap())
+    };
+    if shipped(manager) {
+        let Some(i) = rows.iter().position(|r| r.start && r.name.as_bytes() == TASK_COMPMGR_IMAGE) else {
+            return Some(BootGap { name: manager, row: BootRow::NotStarted });
+        };
+        if let Some(g) = gap(i) {
+            return Some(g);
+        }
+    }
+    let required = |r: &crate::types::TaskSpec<'_>| {
+        r.required || (cfg!(feature = "boot-required-any-row-canary") && manager_starts(r) && !r.lazy)
+    };
+    (0..rows.len()).filter(|&i| required(&rows[i])).find_map(gap)
 }
 
 /// The two endpoint columns of a row's line in the manager's view
@@ -3095,7 +2973,7 @@ pub fn manager_caps<'a>(topo: &Topology<'a>) -> Result<([CapSpec<'a>; MANAGER_CA
         if i == MANAGER_CAPS_MAX - 1 {
             return Err(AdmissionError::TooManyComponents);
         }
-        caps[n] = CapSpec { kind: CapKind::Node, perms: CapPerms::EXEC, target: r.name, transfer: false, ops: 0 };
+        caps[n] = CapSpec { kind: CapKind::Node, perms: CapPerms::EXEC, target: r.name, transfer: false, actuator: false, ops: 0 };
         n += 1;
     }
     Ok((caps, n))
@@ -3105,25 +2983,11 @@ pub fn manager_caps<'a>(topo: &Topology<'a>) -> Result<([CapSpec<'a>; MANAGER_CA
 /// grant per component. `userspace/services/compmgr` keeps at most
 /// `tree::MAX_COMPONENTS` components (`tests/host/topology-tests` fails when
 /// the two differ).
-pub const MANAGER_CAPS_MAX: usize = 1 + 24;
+pub const MANAGER_CAPS_MAX: usize = 1 + azos_limits::COMPMGR_MAX_COMPONENTS;
+const _: () = assert!(MANAGER_CAPS_MAX <= azos_limits::MAX_CAPS_PER_TASK, "COMPMGR_MAX_COMPONENTS exceeds MAX_CAPS_PER_TASK");
 /// Pages the kernel may give one introspection view region, at most (the
 /// components view is the manager's plan; it grows with the keys a row carries).
 pub const INSPECT_VIEW_PAGES_MAX: usize = 16;
-/// Topology pages `COMPMGR.ELF` takes at spawn: image, stack, page tables and
-/// the statics of its table of components and its plan; it has no heap.
-/// Measured 33 on x86_64 (`[MEM] spawn REFUSED: ... needs 33 pages`), 36 with
-/// room for a few more bytes of table.
-const COMPMGR_IMAGE_PAGES: u32 = 36;
-/// Frame budget of `COMPMGR.ELF`: its image plus the components view it maps,
-/// whose size the kernel chooses up to [`INSPECT_VIEW_PAGES_MAX`], so the
-/// budget holds the largest view and a row that grows the plan cannot starve
-/// the manager (it ended with `cannot map the plan` when the view and the image
-/// together passed the old fixed 32).
-#[cfg(not(feature = "compmgr-budget-canary"))]
-const COMPMGR_MEM_PAGES: u32 =
-    COMPMGR_IMAGE_PAGES + crate::memory::units_for(INSPECT_VIEW_PAGES_MAX as u64, 1u64 << azos_limits::PAGE_SHIFT) as u32;
-#[cfg(feature = "compmgr-budget-canary")]
-const COMPMGR_MEM_PAGES: u32 = 32;
 
 /// The Zenoh gateway's image (`userspace/services/zenohd`).
 pub const TASK_ZENOHD_IMAGE: &[u8] = b"ZENOHD.ELF";
@@ -3136,6 +3000,11 @@ pub const TASK_PTPD_IMAGE: &[u8] = b"PTPD.ELF";
 /// Does the built-in topology carry the daemon's row (Kconfig `PTPD`)? It
 /// starts at boot with the row.
 pub const PTPD_ROW: bool = azos_limits::PTPD;
+
+/// The NTP daemon's image (`userspace/services/ntpd`).
+pub const TASK_NTPD_IMAGE: &[u8] = b"NTPD.ELF";
+/// Does the built-in topology carry the NTP daemon's row (Kconfig `NTPD`)? It starts at boot with the row.
+pub const NTPD_ROW: bool = azos_limits::NTPD;
 
 /// The audio server's image (`userspace/services/audiod`).
 pub const TASK_AUDIOD_IMAGE: &[u8] = b"AUDIOD.ELF";
@@ -3161,6 +3030,13 @@ pub const fn sshd_caps(coreutil_exec: bool) -> &'static [CapSpec<'static>] {
     if coreutil_exec || cfg!(feature = "sshd-coreutil-canary") { SSHD_CAPS_COREUTIL } else { SSHD_CAPS }
 }
 
+/// The row just pushed runs in safe mode when the set is `SAFE_MODE_SET_SIGNED_MINIMAL`.
+fn mark_safe_row(topo: &mut Topology<'_>) {
+    if azos_limits::SAFE_MODE_SET_SIGNED_MINIMAL {
+        topo.set_last_task_safe().expect("default_minimal_topology: a safe row outside SAFE_MODE_ROWS");
+    }
+}
+
 /// The name server's image (`userspace/services/namesd`): the Names object.
 pub const TASK_NAMESD_IMAGE: &[u8] = b"NAMESD.ELF";
 
@@ -3182,6 +3058,12 @@ pub const fn mempress_kmem_kib(ram_mib: u32, base_pages: u32) -> u32 {
         + ram_mib * PAGES_PER_MIB * 3 / 2 * 16 / 1024
         + MEMPRESS_RUNS * 4
 }
+/// The stress program's image (`userspace/tests/stress`).
+pub const TASK_STRESS_IMAGE: &[u8] = b"STRESS.ELF";
+/// Whether the built-in topology starts the stress program.
+pub const STRESS_ROW: bool = azos_limits::USERSPACE_STRESS && azos_limits::STRESS_RUN;
+/// Its processes at once: the run, three parents of a phase with three children each, and three whose teardown is not over.
+const STRESS_INSTANCES: u16 = 16;
 /// The accelerator example (`userspace/tests/accel`).
 pub const TASK_ACCEL_IMAGE: &[u8] = b"ACCEL.ELF";
 
@@ -3218,7 +3100,7 @@ pub const TASK_COMPOSITOR_IMAGE: &[u8] = b"COMPSRV.ELF";
 pub const COMPOSITOR_SAFETY_CALL: CapSpec = CapSpec {
     kind: CapKind::Endpoint,
     perms: CapPerms::WRITE.union(CapPerms::EXEC),
-    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_COMPOSITOR), transfer: false, ops: 0,
+    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_COMPOSITOR), transfer: false, actuator: false, ops: 0,
 };
 /// The kernel log's sink (`userspace/services/logd`).
 pub const TASK_LOGD_IMAGE: &[u8] = b"LOGD.ELF";
@@ -3228,6 +3110,7 @@ pub const TASK_AUDREF_IMAGE: &[u8] = b"AUDREF.ELF";
 /// Does the built-in topology carry its row? Exactly with its image (Kconfig
 /// `USERSPACE_AUDREF`).
 pub const AUDREF_ROW: bool = azos_limits::USERSPACE_AUDREF;
+pub use records::LOGD_TREE;
 /// The tree its files are written in: the one it may change.
 pub const AUDREF_TREE: &[u8] = b"/fat/AUDIT";
 /// `AUDREF.ELF`'s authority, what a certified vendor's auditor row asks for
@@ -3237,9 +3120,9 @@ pub const AUDREF_CAPS: &[CapSpec] = &[
     CapSpec {
         kind: CapKind::MemObj,
         perms: CapPerms::READ.union(CapPerms::MAP),
-        target: MaybeStr::from_bytes(b"klog.sec"), transfer: false, ops: 0,
+        target: MaybeStr::from_bytes(b"klog.sec"), transfer: false, actuator: false, ops: 0,
     },
-    CapSpec { kind: CapKind::Node, perms: CapPerms::RW, target: MaybeStr::from_bytes(AUDREF_TREE), transfer: false, ops: 0 },
+    CapSpec { kind: CapKind::Node, perms: CapPerms::RW, target: MaybeStr::from_bytes(AUDREF_TREE), transfer: false, actuator: false, ops: 0 },
 ];
 
 /// The decision query tool's image (`userspace/services/why`).
@@ -3273,40 +3156,8 @@ pub const PKGD_ROW: bool = !azos_limits::HWCLASS_EMBEDDED && azos_limits::BOOT_S
 
 /// The package installer's image (`userspace/services/pkgd`).
 pub const TASK_PKGD_IMAGE: &[u8] = b"PKGD.ELF";
-/// Frame budget of `PKGD.ELF`: its image (a `std` program with TLS in it,
-/// about 1 MiB), its stack and the heap of a handshake (`PKGD_STD_PAGES`), the buffers it
-/// reads a package, the signed topology and the staged packages' rows into
-/// (Kconfig `PKG_MAX_KB`, `TOPOLOGY_CAPS_MAX_KB`, `TOPOLOGY_SCHED_MAX_KB`,
-/// `PKG_MAX_STAGED` x `PKG_META_MAX_KB`, and the head of a package: its
-/// header, key and signature at their ceilings, 13 KiB, and two texts) and the
-/// topology it merges them into. `tests/host/pkg-tests` holds this above what
-/// `azos_packages::Work` and a `Topology` take.
-pub const PKGD_MEM_PAGES: u32 = {
-    let kb = azos_limits::PKG_MAX_KB as u64
-        + 13
-        + 2 * azos_limits::PKG_META_MAX_KB as u64
-        + azos_limits::TOPOLOGY_CAPS_MAX_KB as u64
-        + azos_limits::TOPOLOGY_SCHED_MAX_KB as u64
-        + azos_limits::PKG_MAX_STAGED as u64 * azos_limits::PKG_META_MAX_KB as u64;
-    let topo = core::mem::size_of::<Topology<'static>>() as u64;
-    (PKGD_STD_PAGES + kb.div_ceil(4) + topo.div_ceil(4096)) as u32
-};
-
 /// The package tool's image (`userspace/services/pkg`).
 pub const TASK_PKG_IMAGE: &[u8] = b"PKG.ELF";
-/// Frame budget of `PKG.ELF`: a small image and a few stack buffers
-/// ([`PKG_IMAGE_PAGES`]) and the file it is told to install, held whole.
-///
-/// The tool reads the file into a memory object it creates and hands the
-/// installer that object (the budget covers "shared memory it created"), so the
-/// file is in its budget at once: at most Kconfig `PKG_MAX_KB`, the largest
-/// package the installer accepts, so the largest file the tool holds. A budget
-/// of the image alone refused the object ("cannot open the package file") for
-/// a file past ~30 KiB. The budget is a ceiling, not a reservation (the frames
-/// are taken as the object is filled), but the memory admission adds it up
-/// with every other row's. A bundle too large for it does not go through the
-/// tool at all: the installer fetches it itself (`pkg fetch-update`).
-pub const PKG_MEM_PAGES: u32 = (PKG_IMAGE_PAGES + (azos_limits::PKG_MAX_KB as u64).div_ceil(4)) as u32;
 
 /// The RPC server's image (`userspace/services/rpcsrv`): transparent RPC.
 pub const TASK_RPCSRV_IMAGE: &[u8] = crate::types::RPC_IMAGE;
@@ -3327,5 +3178,5 @@ pub const RPCQUIC_ROW: bool = azos_limits::RPC_QUIC;
 pub const TASK_VIEW_CAP: CapSpec = CapSpec {
     kind: CapKind::Domain,
     perms: CapPerms::READ,
-    target: MaybeStr::from_bytes(b"tasks"), transfer: false, ops: 0,
+    target: MaybeStr::from_bytes(b"tasks"), transfer: false, actuator: false, ops: 0,
 };

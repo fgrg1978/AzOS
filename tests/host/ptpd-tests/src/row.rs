@@ -19,24 +19,31 @@ fn the_daemon_row_writes_clock_and_reads_the_clock_view() {
     };
     let caps = t.caps_of(row);
     let nicq = azos_limits::PTPD_NIC_QUEUE;
-    assert_eq!(caps.len(), if nicq == 0 { 2 } else { 3 }, "a NIC queue exactly when Kconfig PTPD_NIC_QUEUE names one");
+    assert_eq!(caps.len(), 4);
     assert_eq!((caps[0].kind, caps[0].perms, caps[0].transfer), (CapKind::Endpoint, CapPerms::WRITE, false));
-    assert_eq!(caps[0].target.as_bytes(), b"clock");
-    assert_eq!((caps[1].kind, caps[1].perms), (CapKind::MemObj, CapPerms::READ.union(CapPerms::MAP)), "the [clock] view");
-    assert_eq!(caps[1].target.as_bytes(), b"inspect.clock");
-    if nicq != 0 {
-        assert_eq!((caps[2].kind, caps[2].perms, caps[2].transfer), (CapKind::Device, CapPerms::RW, false));
-        assert_eq!(caps[2].target.as_bytes(), format!("nicq.eth{nicq}.0").as_bytes(), "queue 0 of the configured interface");
+    assert_eq!(caps[0].target.as_bytes(), b"clock.ptp");
+    assert_eq!((caps[1].kind, caps[1].perms, caps[1].transfer), (CapKind::Endpoint, CapPerms::WRITE, false));
+    assert_eq!(caps[1].target.as_bytes(), b"clock.ptp.pinned", "the label of a master the [clock] row pins");
+    assert_eq!((caps[2].kind, caps[2].perms), (CapKind::MemObj, CapPerms::READ.union(CapPerms::MAP)), "the [clock] view");
+    assert_eq!(caps[2].target.as_bytes(), b"inspect.clock");
+    if nicq == 0 {
+        assert_eq!((caps[3].kind, caps[3].target.as_bytes()), (CapKind::Net, &b"dgram:319-320>224.0.1.129:319-320"[..]), "UDP, without a NIC queue");
+    } else {
+        assert_eq!((caps[3].kind, caps[3].perms, caps[3].transfer), (CapKind::Device, CapPerms::RW, false));
+        assert_eq!(caps[3].target.as_bytes(), format!("nicq.eth{nicq}.0").as_bytes(), "queue 0 of the configured interface");
     }
     assert!(row.start, "the kernel starts it with the row");
     assert_eq!(t.clock().ptp_domain, Some(azos_limits::PTPD_DOMAIN as u8), "the domain it serves is the [clock] row's");
 }
 
-/// A typo in `RESOURCE_CLOCK` would prevent the row from seeding.
+/// A typo in `RESOURCE_CLOCK_PTP` would prevent the row from seeding; the badge is the source the daemon's samples carry.
 #[test]
-fn the_clock_endpoint_the_row_names_is_a_kernel_interface() {
-    let (iface, badge) = azos_devif::parse_target("clock").expect("clock names an interface");
-    assert_eq!((iface.id, badge), (azos_devif::CLOCK_ID, 0));
+fn row_names_the_ptp_source() {
+    let (iface, badge) = azos_devif::parse_target("clock.ptp").expect("clock.ptp names an interface");
+    assert_eq!((iface.id, badge), (azos_devif::CLOCK_ID, azos_devif::clock::SOURCE_PTP));
+    let (iface, badge) = azos_devif::parse_target("clock.ptp.pinned").expect("clock.ptp.pinned names an interface");
+    assert_eq!((iface.id, badge), (azos_devif::CLOCK_ID, azos_devif::clock::SOURCE_PTP_PINNED));
+    assert!(azos_devif::parse_target("clock.ptp.other").is_none());
 }
 
 /// The kernel's [clock] view encodes the topology domain as a number.

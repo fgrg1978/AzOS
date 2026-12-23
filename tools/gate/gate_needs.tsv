@@ -17,3 +17,11 @@ generic: riscv64 boots, abitest	generic: riscv64 builds, no robot crate
 generic: aarch64 boots, abitest	generic: aarch64 builds, no robot crate
 vf2: no B extension	vf2 (+linker)
 net-tests fleet config	net-tests (fleet ring)
+image: foreign PT_INTERP refused	elf: foreign interpreter refused (host); elf: foreign interpreter canary (host); image: foreign refusal count
+# One build directory per kernel: the rows of an ISA read it one after another.
+foreign on: the family without Linux (rv)	foreign off: Linux without the family (rv)
+foreign off: canary, the default kernel is flagged (rv)	foreign on: the family without Linux (rv)
+foreign on: the family without Linux (arm)	foreign off: Linux without the family (arm)
+foreign off: canary, the default kernel is flagged (arm)	foreign on: the family without Linux (arm)
+foreign on: the family without Linux (x86)	foreign off: Linux without the family (x86)
+foreign off: canary, the default kernel is flagged (x86)	foreign on: the family without Linux (x86)

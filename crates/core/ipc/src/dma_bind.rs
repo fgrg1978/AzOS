@@ -4,6 +4,8 @@
 //! `DmaError::MaybeMapped` is parked at once and the driver is answered `Kept`. Unmap uses the domain stored on the binding. Looking it up again would find none.
 //! A process holds at most a quarter of the table.
 
+use azos_decision::numbers::DmaWhy;
+use azos_decision::Verdict;
 use azos_dma::bind::{self, Binding, BindError, Table, Taken};
 pub use azos_dma::Direction;
 use azos_dma::{DmaAddr, DmaDomain, DmaError, DomainKind};
@@ -93,32 +95,11 @@ pub enum DmaBindError {
     Kept,
 }
 
-/// What a binding came to.
-const WHY_ADMITTED: u32 = 0;
-const WHY_UNCONFINED: u32 = 1;
-const WHY_PARKED: u32 = 2;
-const WHY_KEPT: u32 = 3;
-// 4 and 5 are the window and port refusals of `mmio_cap` and `ioport_cap`.
-/// A kernel driver owns the device or may still take it, or the hooks are not installed.
-const WHY_CLAIMED: u32 = 6;
-/// The device has no domain ring 3 may map into.
-const WHY_NO_DOMAIN: u32 = 7;
-/// The object or the device is bound already, or being ended.
-const WHY_BUSY: u32 = 8;
-/// No free record, or the caller holds its share of the table.
-const WHY_FULL: u32 = 9;
-/// The object is not one a device may be given.
-const WHY_BAD_OBJECT: u32 = 10;
-/// The domain refused the mapping and nothing of it landed.
-const WHY_MAP_FAILED: u32 = 11;
-/// An unmap of a binding the caller does not hold.
-const WHY_NOT_BOUND: u32 = 12;
-
-fn record(verdict: azos_decision::Verdict, dev: u32, tid: u32, bytes: usize, why: u32) {
-    if cfg!(feature = "dma-refusal-silent-canary") && verdict == azos_decision::Verdict::Refuse && why >= WHY_CLAIMED {
+fn record(verdict: Verdict, dev: u32, tid: u32, bytes: usize, why: DmaWhy) {
+    if cfg!(feature = "dma-refusal-silent-canary") && verdict == Verdict::Refuse && why.code() >= DmaWhy::Claimed.code() {
         return;
     }
-    azos_decision::record(azos_decision::Rule::Ring3Dma, verdict, dev, [u64::from(tid), bytes as u64, u64::from(why)]);
+    azos_decision::numbers::record_ring3_dma(verdict, dev, tid, bytes as u64, why);
 }
 
 fn confined(d: &dyn DmaDomain) -> bool {
@@ -139,7 +120,7 @@ pub struct Mapped {
 /// `dir`.
 pub fn map(owner: u32, dev: u32, obj: u32, dir: Direction) -> Result<Mapped, DmaBindError> {
     let Some(hooks) = *HOOKS.lock() else {
-        record(azos_decision::Verdict::Refuse, dev, owner, 0, WHY_CLAIMED);
+        record(Verdict::Refuse, dev, owner, 0, DmaWhy::Claimed);
         return Err(DmaBindError::NoDomain);
     };
     // A device a kernel driver owns, or may still take, keeps its domain; one
@@ -148,7 +129,7 @@ pub fn map(owner: u32, dev: u32, obj: u32, dir: Direction) -> Result<Mapped, Dma
     // its DMA while the binding lives.
     let group = azos_sched::group::proc_tid(owner);
     if azos_drv_bus::hwbus::claim_dma_window(dev, group).is_none() {
-        record(azos_decision::Verdict::Refuse, dev, owner, 0, WHY_CLAIMED);
+        record(Verdict::Refuse, dev, owner, 0, DmaWhy::Claimed);
         return Err(DmaBindError::NoDomain);
     }
     let r = bind_claimed(hooks, owner, group, dev, obj, dir);
@@ -160,25 +141,24 @@ pub fn map(owner: u32, dev: u32, obj: u32, dir: Direction) -> Result<Mapped, Dma
 }
 
 fn refusal(e: BindError, dev: u32, owner: u32) -> DmaBindError {
-    use azos_decision::Verdict::Refuse;
+    use Verdict::Refuse;
     match e {
         BindError::Busy => {
-            record(Refuse, dev, owner, 0, WHY_BUSY);
+            record(Refuse, dev, owner, 0, DmaWhy::Busy);
             DmaBindError::Busy
         }
         BindError::Parked => {
-            record(Refuse, dev, owner, 0, WHY_PARKED);
+            record(Refuse, dev, owner, 0, DmaWhy::Parked);
             DmaBindError::Busy
         }
         _ => {
-            record(Refuse, dev, owner, 0, WHY_FULL);
+            record(Refuse, dev, owner, 0, DmaWhy::Full);
             DmaBindError::Full
         }
     }
 }
 
 fn bind_claimed(hooks: Hooks, owner: u32, group: u32, dev: u32, obj: u32, dir: Direction) -> Result<Mapped, DmaBindError> {
-    use azos_decision::Verdict;
     // Before the domain is asked for: a device with an end in progress or a
     // parked binding answers busy, not "no domain", whatever its domain says.
     let (admitted, live) = {
@@ -187,12 +167,12 @@ fn bind_claimed(hooks: Hooks, owner: u32, group: u32, dev: u32, obj: u32, dir: D
     };
     admitted.map_err(|e| refusal(e, dev, owner))?;
     let Some(domain) = (hooks.domain)(dev, live, group) else {
-        record(Verdict::Refuse, dev, owner, 0, WHY_NO_DOMAIN);
+        record(Verdict::Refuse, dev, owner, 0, DmaWhy::NoDomain);
         return Err(DmaBindError::NoDomain);
     };
     let unconfined = !confined(domain);
     if unconfined && !(hooks.unconfined || cfg!(feature = "dma-ring3-unconfined-canary")) {
-        record(Verdict::Refuse, dev, owner, 0, WHY_UNCONFINED);
+        record(Verdict::Refuse, dev, owner, 0, DmaWhy::NoIommu);
         return Err(DmaBindError::NoDomain);
     }
     let mut t = TABLE.lock();
@@ -202,7 +182,7 @@ fn bind_claimed(hooks: Hooks, owner: u32, group: u32, dev: u32, obj: u32, dir: D
     }
     let Ok((pa, len)) = crate::memobj::memobj_dma_pin(obj) else {
         drop(t);
-        record(Verdict::Refuse, dev, owner, 0, WHY_BAD_OBJECT);
+        record(Verdict::Refuse, dev, owner, 0, DmaWhy::BadObject);
         return Err(DmaBindError::BadObject);
     };
     let bus = match bind::map(domain, pa, len, dir) {
@@ -215,14 +195,14 @@ fn bind_claimed(hooks: Hooks, owner: u32, group: u32, dev: u32, obj: u32, dir: D
             debug_assert!(parked.is_ok());
             drop(t);
             azos_dma::note_leak(len);
-            record(Verdict::Refuse, dev, owner, len, WHY_KEPT);
+            record(Verdict::Refuse, dev, owner, len, DmaWhy::Kept);
             (hooks.report)(Ended { dev, tid: owner, bytes: len, exit: false, outcome: Outcome::MapUnconfirmed });
             return Err(DmaBindError::Kept);
         }
         Err(_) => {
             drop(t);
             crate::memobj::memobj_frames_unpin(obj);
-            record(Verdict::Refuse, dev, owner, len, WHY_MAP_FAILED);
+            record(Verdict::Refuse, dev, owner, len, DmaWhy::MapFailed);
             return Err(DmaBindError::Refused);
         }
     };
@@ -230,7 +210,7 @@ fn bind_claimed(hooks: Hooks, owner: u32, group: u32, dev: u32, obj: u32, dir: D
     let _ = t.insert(Binding { owner, group, dev, obj, pa, len, bus, domain });
     drop(t);
     if unconfined {
-        record(Verdict::Admit, dev, owner, len, WHY_ADMITTED);
+        record(Verdict::Admit, dev, owner, len, DmaWhy::Unconfined);
     }
     Ok(Mapped { bus, len, coherent: domain.coherent() })
 }
@@ -258,18 +238,19 @@ fn end(t: Taken, hooks: Hooks, exit: bool) -> Result<(), DmaBindError> {
         azos_dma::note_leak(b.len);
     }
     ended.outcome = if stopped { Outcome::UnmapFailed } else { Outcome::NotStopped };
-    record(azos_decision::Verdict::Refuse, b.dev, b.owner, b.len, WHY_KEPT);
+    record(Verdict::Refuse, b.dev, b.owner, b.len, DmaWhy::Kept);
     TABLE.lock().finish(t, true);
     (hooks.report)(ended);
     Err(DmaBindError::Kept)
 }
 
-/// The driver's unmap of `obj` from `dev`. An unconfined device is stopped
+/// The unmap of `obj` from `dev` by `owner`, any thread of the process that mapped it. An unconfined device is stopped
 /// by the kernel first, whatever the driver did.
 pub fn unmap(owner: u32, dev: u32, obj: u32) -> Result<(), DmaBindError> {
     let hooks = (*HOOKS.lock()).ok_or(DmaBindError::NotBound)?;
-    let Some(t) = TABLE.lock().take(owner, dev, obj) else {
-        record(azos_decision::Verdict::Refuse, dev, owner, 0, WHY_NOT_BOUND);
+    let group = azos_sched::group::proc_tid(owner);
+    let Some(t) = TABLE.lock().take(group, dev, obj) else {
+        record(Verdict::Refuse, dev, owner, 0, DmaWhy::NotBound);
         return Err(DmaBindError::NotBound);
     };
     end(t, hooks, false)

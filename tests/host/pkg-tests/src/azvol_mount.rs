@@ -28,7 +28,7 @@ use super::service::NoRemote;
 use super::*;
 use azos_decision::{ProvenanceRecord, Rule, Verdict, PROVENANCE_SIZE};
 use azos_idl::Cap;
-use azos_packages::update::{IoErr, NAME_BUF};
+use azos_packages::update::{FileHandle, IoErr, NAME_BUF};
 use azos_packages::{id_words, step, step_name, Packages, PkgMem, Service, VolErr, Work};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -169,12 +169,14 @@ struct World {
     /// The boot volume: files and directories.
     boot: BTreeMap<Vec<u8>, Vec<u8>>,
     boot_dirs: BTreeSet<Vec<u8>>,
-    caps: HashMap<u32, Vec<u8>>,
-    opens: HashMap<u32, Open>,
-    next: u32,
+    caps: HashMap<azos_abi::cap::HandleWord, Vec<u8>>,
+    opens: HashMap<FileHandle, Open>,
+    next: FileHandle,
     clock: u64,
     /// Paths that exist but refuse to open.
     deny_open: BTreeSet<Vec<u8>>,
+    /// Paths the volume cannot say anything about.
+    no_stat: BTreeSet<Vec<u8>>,
 }
 
 /// `/pkg/x/y` as `x/y`, or `None` when `path` is not on the native volume.
@@ -194,18 +196,23 @@ fn split(p: &[u8]) -> (&[u8], &[u8]) {
     }
 }
 
+/// The `n`th open file as the kernel names it: a capability word, with its type, check and generation above the slot.
+fn file_word(n: FileHandle) -> FileHandle {
+    7 << 57 | 0x1_5A5A << 40 | 0x101 << 24 | n
+}
+
 #[derive(Clone)]
 struct EngineFiles(Rc<RefCell<World>>);
 
 impl Files for EngineFiles {
-    fn open(&mut self, path: &[u8], flags: OpenFlags) -> Option<u32> {
+    fn open(&mut self, path: &[u8], flags: OpenFlags) -> Option<FileHandle> {
         let mut w = self.0.borrow_mut();
         let write = flags.contains(OpenFlags::WRITE);
         if w.deny_open.contains(path) {
             return None;
         }
         w.next += 1;
-        let h = w.next;
+        let h = file_word(w.next);
         if let Some(rel) = vol_path(path) {
             let v = w.vol.as_mut()?;
             let (parent, name) = split(rel);
@@ -235,7 +242,7 @@ impl Files for EngineFiles {
         Some(h)
     }
 
-    fn read(&mut self, h: u32, out: &mut [u8]) -> Result<usize, ()> {
+    fn read(&mut self, h: FileHandle, out: &mut [u8]) -> Result<usize, ()> {
         let mut w = self.0.borrow_mut();
         let World { vol, opens, .. } = &mut *w;
         match opens.get_mut(&h).ok_or(())? {
@@ -253,7 +260,7 @@ impl Files for EngineFiles {
         }
     }
 
-    fn write(&mut self, h: u32, data: &[u8]) -> Result<usize, ()> {
+    fn write(&mut self, h: FileHandle, data: &[u8]) -> Result<usize, ()> {
         let mut w = self.0.borrow_mut();
         let World { vol, opens, .. } = &mut *w;
         match opens.get_mut(&h).ok_or(())? {
@@ -278,7 +285,7 @@ impl Files for EngineFiles {
 
     /// `fsync`: the native volume commits its open transaction; the boot
     /// volume has nothing to add.
-    fn sync(&mut self, h: u32) -> Result<(), ()> {
+    fn sync(&mut self, h: FileHandle) -> Result<(), ()> {
         let mut w = self.0.borrow_mut();
         if matches!(w.opens.get(&h), Some(Open::Vol { .. })) {
             w.vol.as_mut().ok_or(())?.commit().map_err(|_| ())?;
@@ -286,7 +293,7 @@ impl Files for EngineFiles {
         Ok(())
     }
 
-    fn close(&mut self, h: u32) -> Result<(), ()> {
+    fn close(&mut self, h: FileHandle) -> Result<(), ()> {
         let mut w = self.0.borrow_mut();
         if let Some(Open::Boot { path, buf, write: true, .. }) = w.opens.remove(&h) {
             w.boot.insert(path, buf);
@@ -309,12 +316,19 @@ impl Files for EngineFiles {
         if w.boot.remove(path).is_some() { Unlinked::Done } else { Unlinked::Missing }
     }
 
-    fn exists(&mut self, path: &[u8]) -> bool {
+    fn exists(&mut self, path: &[u8]) -> Result<bool, ()> {
         let mut w = self.0.borrow_mut();
-        if let Some(rel) = vol_path(path) {
-            return w.vol.as_mut().is_some_and(|v| v.lookup_path(rel).is_ok());
+        if w.no_stat.contains(path) {
+            return Err(());
         }
-        w.boot.contains_key(path) || w.boot_dirs.contains(path)
+        if let Some(rel) = vol_path(path) {
+            return match w.vol.as_mut().map(|v| v.lookup_path(rel)) {
+                Some(Ok(_)) => Ok(true),
+                None | Some(Err(azvol::Error::NotFound | azvol::Error::NotDir)) => Ok(false),
+                Some(Err(_)) => Err(()),
+            };
+        }
+        Ok(w.boot.contains_key(path) || w.boot_dirs.contains(path))
     }
 
     fn mkdir(&mut self, path: &[u8]) -> bool {
@@ -328,24 +342,27 @@ impl Files for EngineFiles {
         true
     }
 
-    fn entry(&mut self, dir: &[u8], index: usize, name: &mut [u8; NAME_BUF]) -> Option<usize> {
+    fn entry(&mut self, dir: &[u8], index: usize, name: &mut [u8; NAME_BUF]) -> Result<Option<usize>, ()> {
         let mut w = self.0.borrow_mut();
         if let Some(rel) = vol_path(dir) {
-            let v = w.vol.as_mut()?;
-            let d = v.lookup_path(rel).ok()?;
-            let e = v.readdir(d).ok()?.into_iter().nth(index)?;
+            let v = w.vol.as_mut().ok_or(())?;
+            let d = v.lookup_path(rel).map_err(|_| ())?;
+            let Some(e) = v.readdir(d).map_err(|_| ())?.into_iter().nth(index) else { return Ok(None) };
             name[..e.name.len()].copy_from_slice(&e.name);
-            return Some(e.name.len());
+            return Ok(Some(e.name.len()));
         }
         let prefix = [dir, b"/"].concat();
         // A FAT32 subdirectory lists `.` and `..` first, as the kernel's
         // `readdir` returns them (the installer's `Paths` leaves them out).
         let dots: [&[u8]; 2] = [b".", b".."];
-        let e = dots.into_iter()
+        let Some(e) = dots.into_iter()
             .chain(w.boot.keys().filter_map(|k| k.strip_prefix(&prefix[..])).filter(|r| !r.contains(&b'/')))
-            .nth(index)?;
+            .nth(index)
+        else {
+            return Ok(None);
+        };
         name[..e.len()].copy_from_slice(e);
-        Some(e.len())
+        Ok(Some(e.len()))
     }
 }
 
@@ -439,7 +456,7 @@ impl Az {
         let (boot, mut boot_dirs) = boot_files();
         // The build provisions the staging directory with the boot volume.
         boot_dirs.insert(b"/fat/PKG".to_vec());
-        let world = World { vol, boot, boot_dirs, caps: HashMap::new(), opens: HashMap::new(), next: 0, clock: 1000, deny_open: BTreeSet::new() };
+        let world = World { vol, boot, boot_dirs, caps: HashMap::new(), opens: HashMap::new(), next: 0, clock: 1000, deny_open: BTreeSet::new(), no_stat: BTreeSet::new() };
         Az { world: Rc::new(RefCell::new(world)), dev, work: Box::new(Work::new()), topo: Box::new(Topology::empty()), caller: azos_common::envelope::ota_badge(0) as u64 }
     }
 
@@ -449,7 +466,7 @@ impl Az {
         Service::new(vol, NoRemote, &mut self.work, &mut self.topo, *owner().verifying_key().as_bytes(), device())
     }
 
-    fn put(&self, handle: u32, bytes: &[u8]) -> (Cap<PkgMem>, u32) {
+    fn put(&self, handle: azos_abi::cap::HandleWord, bytes: &[u8]) -> (Cap<PkgMem>, u32) {
         self.world.borrow_mut().caps.insert(handle, bytes.to_vec());
         (Cap::from_raw(handle), bytes.len() as u32)
     }
@@ -625,7 +642,7 @@ fn the_library_paths_are_mapped_to_the_volume_and_the_boot_sets_stay_on_the_boot
     assert!(p.dir_exists(b"/fat/PKG"));
     let mut name = [0u8; NAME_BUF];
     use azos_packages::update::Store as _;
-    let n = p.entry(b"/fat/PKG", 0, &mut name).unwrap();
+    let n = p.entry(b"/fat/PKG", 0, &mut name).unwrap().unwrap();
     assert_eq!(&name[..n], b"0A0B0C0D.PKG");
     drop(p);
     // Only the volume's root lists it.
@@ -642,6 +659,24 @@ fn the_library_paths_are_mapped_to_the_volume_and_the_boot_sets_stay_on_the_boot
     assert!(a.world.borrow().boot.contains_key(&b"/fat/PKGX"[..]));
 }
 
+/// A file that does not open and whose name cannot be read is not a missing file: the scan of the staged packages would skip it.
+/// Canary (by hand): `Paths::open` answering `Missing` for it.
+#[test]
+fn unanswered_name_is_not_missing() {
+    let a = Az::boot_only();
+    let mut p = Paths::new(EngineFiles(a.world.clone()));
+    let path = b"/fat/CAPS.TOM";
+    let mut buf = vec![0u8; 16384];
+    a.world.borrow_mut().deny_open.insert(path.to_vec());
+    assert_eq!(p.read_file(path, &mut buf), Err(VolErr::Io), "it is there");
+    a.world.borrow_mut().no_stat.insert(path.to_vec());
+    assert_eq!(p.read_file(path, &mut buf), Err(VolErr::Io), "no one can say");
+    assert_eq!(p.read_file(b"/fat/NONE.TOM", &mut buf), Err(VolErr::Missing));
+    use azos_packages::update::{IoErr, Store as _};
+    assert_eq!(p.open_read(path), Err(IoErr::Io), "the update's reader answers the same");
+    assert_eq!(p.open_read(b"/fat/NONE.TOM"), Err(IoErr::Missing));
+}
+
 /// **Canary**: `dir_exists` answering for `/fat/PKG` on the boot volume stages
 /// a package the kernel's apply never reads.
 #[test]
@@ -652,6 +687,7 @@ fn with_no_volume_an_install_is_refused_because_nothing_would_apply_it() {
     let (cap, len) = a.put(7, &bytes);
     let r = a.service().install(cap, len);
     assert_eq!(r[0], azos_packages::status(step::IO, azos_packages::io::NO_STAGE_DIR), "{r:?}");
+    assert_eq!(step_name(r[0]), "no package volume mounted at /pkg");
     let w = a.world.borrow();
     assert!(!w.boot.keys().any(|k| k.ends_with(b".PKG")), "nothing is staged on the boot volume");
     assert!(!w.boot.contains_key(&b"/fat/PKG/JOURNAL.BIN"[..]), "and no decision is written for it");
@@ -678,7 +714,7 @@ fn kernel_boot(a: &mut Az, prior: u32) -> crate::apply::pkg_apply::Applied {
 /// `n` packages, each installed, applied on a boot and confirmed on the next: `n` restore points.
 fn keep_restore_points(a: &mut Az, n: usize) {
     for i in 0..n {
-        let (cap, len) = a.put(10 + i as u32, &numbered(i));
+        let (cap, len) = a.put(10 + i, &numbered(i));
         assert_eq!(a.service().install(cap, len)[0], 0, "install {i}");
         assert!(kernel_boot(a, 0).trial.is_some(), "boot applying package {i}");
         kernel_boot(a, 0);
@@ -864,6 +900,20 @@ fn staged_twice_clears_old_set() {
         assert_eq!(w.boot.get(format!("/fat/PKG/SYS_B/{name}").as_bytes()), Some(bytes), "{name}");
     }
     assert!(w.boot.keys().all(|k| !k.ends_with(b"/.") && !k.ends_with(b"/..")), "no dot entry was ever written or removed");
+}
+
+/// **The installer keeps a file's handle whole.** Every file the machine opens here is named by a word with bits above
+/// 32 ([`file_word`]), as a capability is on a 64-bit kernel.
+///
+/// **Canary** (`pkg-handle-narrow-canary`): the word is cut to 32 bits, names no open file, and nothing is staged.
+#[test]
+fn wide_handles_stage_an_update() {
+    let mut az = Az::boot_only();
+    let (cap, len) = az.put(7, &super::update::good(5));
+    let _ = az.service().update(cap, len);
+    let w = az.world.borrow();
+    assert!(w.boot.keys().any(|k| k.starts_with(b"/fat/PKG/SYS_B/")), "staged");
+    assert!(w.next > 0 && w.opens.is_empty(), "every file opened was closed by its own handle");
 }
 
 /// **An update is staged only for a caller whose `ota` ceiling holds the

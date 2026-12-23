@@ -30,8 +30,10 @@ fn every_cap_error_prefix_maps_to_the_same_four_errnos() {
     );
     assert_eq!(
         errno_for_port_err(azos_ipc::port::PortCapError::Cap(CapError::Contained)),
-        Status::Again.to_syscall_ret()
+        Status::Contained.to_syscall_ret()
     );
+    assert_eq!(errno_for_port_err(azos_ipc::port::PortCapError::Cap(CapError::Spent)), Status::Quota.to_syscall_ret());
+    assert_eq!(errno_for_port_err(azos_ipc::port::PortCapError::Cap(CapError::OverQuota)), Status::Quota.to_syscall_ret());
 
     assert_eq!(
         errno_for_memobj_err(azos_ipc::memobj::MemObjError::Cap(CapError::Stale)),
@@ -47,8 +49,10 @@ fn every_cap_error_prefix_maps_to_the_same_four_errnos() {
     );
     assert_eq!(
         errno_for_memobj_err(azos_ipc::memobj::MemObjError::Cap(CapError::Contained)),
-        Status::Again.to_syscall_ret()
+        Status::Contained.to_syscall_ret()
     );
+    assert_eq!(errno_for_memobj_err(azos_ipc::memobj::MemObjError::Cap(CapError::Spent)), Status::Quota.to_syscall_ret());
+    assert_eq!(errno_for_memobj_err(azos_ipc::memobj::MemObjError::Cap(CapError::OverQuota)), Status::Quota.to_syscall_ret());
 
 }
 
@@ -65,12 +69,32 @@ fn port_error_kind_specific_arms_map_correctly() {
     assert_eq!(errno_for_port_err(PortCapError::Closed), Status::BadHandle.to_syscall_ret());
 }
 
-/// `MemObjError`'s kind-specific arms: `NoMem`/`BadArg`/`Closed`/`Full`.
+/// **An empty port and a contained poll are two answers**: a loop that waits on
+/// `Again` must not wait for the end of a containment.
+///
+/// Mutant: `contained-reads-as-again`.
+#[test]
+fn contained_poll_is_not_empty() {
+    let _g = serial();
+    use azos_ipc::port::PortCapError;
+    let (empty, held) = (errno_for_port_err(PortCapError::Empty), errno_for_port_err(PortCapError::Cap(CapError::Contained)));
+    assert_ne!(empty, held);
+    assert_eq!(crate::handlers::E_CONTAINED, held, "the untyped calls say the same");
+    assert_eq!(azos_ipc::io_ring::IO_ERR_CONTAINED as i64, held, "and the ring");
+    assert_eq!(crate::invoke::errno_cap(CapError::Contained), held);
+    assert_eq!(crate::khost::refusal_code(CapError::Contained, -1), held);
+    assert_eq!(crate::khost::refusal_code(CapError::Spent, -1), Status::Quota.to_syscall_ret());
+    assert_eq!(crate::khost::refusal_code(CapError::OverQuota, -1), Status::Quota.to_syscall_ret());
+    assert_eq!(crate::invoke::errno_cap(CapError::OverQuota), Status::Quota.to_syscall_ret(), "a MOVE past the receiver's quota");
+}
+
+/// `MemObjError`'s kind-specific arms: `NoMem`/`Quota`/`BadArg`/`Closed`/`Full`.
 #[test]
 fn shm_error_kind_specific_arms_map_correctly() {
     let _g = serial();
     use azos_ipc::memobj::MemObjError;
     assert_eq!(errno_for_memobj_err(MemObjError::NoMem), Status::NoMemory.to_syscall_ret());
+    assert_eq!(errno_for_memobj_err(MemObjError::Quota), Status::Quota.to_syscall_ret());
     assert_eq!(errno_for_memobj_err(MemObjError::BadArg), Status::Invalid.to_syscall_ret());
     assert_eq!(errno_for_memobj_err(MemObjError::Closed), Status::BadHandle.to_syscall_ret());
     assert_eq!(errno_for_memobj_err(MemObjError::Full), Status::TableFull.to_syscall_ret());
@@ -101,8 +125,10 @@ fn ioring_cap_error_prefix_maps_to_the_same_four_errnos() {
     );
     assert_eq!(
         errno_for_ioring_err(IoRingCapError::Cap(CapError::Contained)),
-        Status::Again.to_syscall_ret()
+        Status::Contained.to_syscall_ret()
     );
+    assert_eq!(errno_for_ioring_err(IoRingCapError::Cap(CapError::Spent)), Status::Quota.to_syscall_ret());
+    assert_eq!(errno_for_ioring_err(IoRingCapError::Cap(CapError::OverQuota)), Status::Quota.to_syscall_ret());
 }
 
 /// `IoRingCapError`'s kind-specific arms: `NoMem`/`Closed`/`Full`/
@@ -130,4 +156,6 @@ fn ioring_error_kind_specific_arms_map_correctly() {
     );
     // A submit that ran nothing because the CQ was full: retry after a drain.
     assert_eq!(errno_for_ioring_err(IoRingCapError::CqFull), Status::Busy.to_syscall_ret());
+    assert_eq!(errno_for_ioring_err(IoRingCapError::Busy), Status::Busy.to_syscall_ret());
+    assert_eq!(errno_for_ioring_err(IoRingCapError::Restricted), Status::Refused.to_syscall_ret());
 }

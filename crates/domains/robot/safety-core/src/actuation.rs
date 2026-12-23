@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Boot install of the motor gate, the halt query, actuation records, and the flight-arm check.
 
+use azos_actuation::{estop, estop_line, held, kind};
+use azos_ext_api::BootHook;
 use azos_records::kprintln;
 use core::sync::atomic::{AtomicU32, Ordering};
 use azos_sync::SpinLock;
@@ -62,21 +64,59 @@ fn admit_motor_record(id: u32, dir_code: u8, speed: u32, now: u64, window: u64) 
     (admit, catch_up)
 }
 
+/// The two wheels `robot_init` starts, a bit each.
+pub(crate) const WHEELS: u32 = 0b11;
+
 /// Stop after the latch: motors 0 and 1, then the ESC, then the payload. `robot_init` starts only those two motors. `MAX_MOTORS` is 4.
+/// The holds come first and take no lock, so a writer stalled inside a driver lock cannot keep an output on while the stop waits for it. The locking stops that follow leave the tables and the drivers' own state right.
 fn stop_robot_actuators() {
-    azos_robot::motor_stop(0);
-    azos_robot::motor_stop(1);
-    azos_robot_drivers::esc::esc_disarm();
+    stop_robot_actuators_panic();
+    let wheels = azos_robot::motor_stop_wheels(WHEELS);
+    let escs = azos_robot_drivers::esc::esc_disarm_confirmed();
     // A spray already in flight stops here. Waiting for `payload_exec` to refuse the next command is too late.
-    azos_behavior::payload::payload_emergency_stop();
+    let pump = azos_behavior::payload::payload_emergency_stop();
+    // Said after every output was asked: a line waits for the UART. The latch holds, and the loops ask the wheels and the ESCs again on each tick.
+    for id in (0..2u32).filter(|&id| wheels & (1 << id) != 0) {
+        azos_records::kerr!("[SAFETY] wheel {} refused the stop", id);
+    }
+    if !escs {
+        azos_records::kerr!("[SAFETY] an ESC refused the stop: it keeps its throttle");
+    }
+    if !pump {
+        azos_records::kerr!("[SAFETY] pump line refused the stop: the latch holds, the pump reads on");
+    }
 }
 
-/// Lock-free. Called from the panic handler, and from a timer interrupt on a hart that sees another hart panicked.
+/// Lock-free. Called from the panic handler, from a timer interrupt on a hart that sees another hart panicked, from the stall stop, and first by every ordinary stop.
+/// The outputs stay held until [`release_robot_holds`] lifts them at the operator's signed release.
 fn stop_robot_actuators_panic() {
-    azos_robot::motor_stop_panic(0);
-    azos_robot::motor_stop_panic(1);
+    estop::note_stop_holds();
+    azos_robot::motor_safe_state(0);
+    azos_robot::motor_safe_state(1);
     azos_robot_drivers::esc::esc_disarm_panic();
     azos_behavior::payload::payload_emergency_stop_panic();
+    // Again, after the holds: a release on another CPU that read "clear" before this stop latched may have cleared the flag, and would leave these holds on with no one to lift them.
+    estop::note_stop_holds();
+}
+
+/// A landing's first act, from the timer interrupt: hold the wheels and the pump and leave the ESCs, which the flight loop is bringing down. Lock-free.
+fn hold_ground_outputs() {
+    estop::note_stop_holds();
+    azos_robot::motor_safe_state(0);
+    azos_robot::motor_safe_state(1);
+    azos_behavior::payload::payload_emergency_stop_panic();
+    estop::note_stop_holds();
+}
+
+/// The signed release: lift the holds a stop took, except those a safe-state deadline took, which have their own release.
+fn release_robot_holds() {
+    for id in 0..2u32 {
+        if !held(kind::KIND_MOTOR, id) {
+            azos_robot::motor_release(id);
+        }
+    }
+    azos_robot_drivers::esc::esc_release_holds(|ch| held(kind::KIND_ESC, ch));
+    azos_behavior::payload::payload_release_holds();
 }
 
 /// `azos_safety_core::actuation::latch_and_stop` for robot callers.
@@ -87,50 +127,83 @@ fn esc_channel_is_wheel(ch: u32) -> bool {
     azos_robot::motor::pwm_channel_is_wheel(ch)
 }
 
+/// Whether an arm is refused, saying why (`landing::arm_refusal`).
+pub(crate) fn arm_refused() -> bool {
+    let why = azos_behavior::landing::arm_refusal(azos_flight::is_armed());
+    if let Some(why) = why {
+        azos_records::kwarn!("[FLIGHT] ARM refused — {}", why.why());
+    }
+    why.is_some()
+}
+
+/// Arm the ESCs, past the holds an earlier disarm left on them.
+pub(crate) fn arm_escs() -> bool {
+    use azos_robot_drivers::esc;
+    crate::esc_rule::arm_past_own_holds(
+        || estop::stop_holds_noted() || estop::estop_is_active(),
+        || esc::esc_release_holds(|ch| held(kind::KIND_ESC, ch)),
+        esc::esc_disarm_panic,
+        esc::esc_arm,
+    )
+}
+
 /// Last recorded throttle per ESC channel, in tenths of a percent.
 #[cfg(feature = "effect-gate")]
 static ESC_RECORDED: [core::sync::atomic::AtomicU16; azos_robot_drivers::esc::ESC_MAX_CH] =
     [const { core::sync::atomic::AtomicU16::new(0) }; azos_robot_drivers::esc::ESC_MAX_CH];
 
-/// Zero while halted, otherwise at most the envelope. A move off the recorded value is a `KIND_ESC` effect, `Class::Safe` when it stops.
-fn esc_throttle_gate(ch: u8, asked: u16, write: &mut dyn FnMut(u16) -> bool) -> bool {
-    use crate::esc_rule::esc_allowed_tenths;
-    let halted = azos_robot::motor::motor_halted();
-    let pct = (asked / 10) as i32;
-    let envelope = azos_behavior::safety::motor_envelope(pct, pct).0.max(0) as u32;
+/// Zero while halted, otherwise at most the envelope; a drone in the air answers to the e-stop latch alone (`landing::esc_bounds`). A move off the recorded value is a `KIND_ESC` effect, `Class::Safe` when it goes down.
+fn esc_throttle_gate(ch: u8, asked: u16, permit: azos_common::order::Permit, write: &mut dyn FnMut(u16) -> bool) -> bool {
+    use crate::esc_rule::{esc_allowed_tenths, esc_write_looked};
+    // The permit is the number the flight loop read before it read its inputs. Nothing here reads a newer one to decide with.
+    let arming_now = estop::estop_arming;
+    let airborne = azos_flight::is_airborne();
+    let bounds = || azos_behavior::landing::esc_bounds(airborne, azos_robot::motor::motor_halted(), (asked / 10) as i32);
+    let still = || !bounds().0;
+    let (halted, envelope) = bounds();
     let allowed = esc_allowed_tenths(asked, halted, envelope);
     #[cfg(not(feature = "effect-gate"))]
     {
         let _ = ch;
-        write(allowed)
+        esc_write_looked(allowed, permit, arming_now, still, write)
     }
     #[cfg(feature = "effect-gate")]
     {
-        use crate::esc_rule::esc_needs_record;
+        use crate::esc_rule::esc_write_recorded;
         use azos_actuation::effect_gate::{issue_served, Class, Effect, KIND_ESC};
+        use azos_actuation::logger::{effect_room, EffectRoom};
+        static HELD_SHORT: AtomicU32 = AtomicU32::new(0);
         let cell = &ESC_RECORDED[ch as usize];
         // A channel that reads zero is zero, whoever cleared it, disarm included.
         let last = if azos_robot_drivers::esc::esc_get_throttle(ch) == 0 { 0 } else { cell.load(Ordering::Relaxed) };
-        if !esc_needs_record(last, allowed) {
-            return write(allowed);
+        // Asked first: a refusal is a record of its own, and this loop would write one per motor and tick.
+        let room = !matches!(effect_room(), EffectRoom::Full { .. });
+        let done = esc_write_recorded(last, allowed, room, &mut |down, throttle, put| {
+            let e = Effect {
+                kind: KIND_ESC,
+                class: if down { Class::Safe } else { Class::Reversible },
+                subject: ch as u16,
+                tid: azos_sched::current_task_tid(),
+                a0: 0,
+                a1: (throttle / 10) as u32,
+            };
+            let mut stood = false;
+            issue_served(&e, &mut || {
+                stood = put(throttle);
+                stood
+            })
+            .then_some(stood)
+        }, &mut |t| esc_write_looked(t, permit, arming_now, still, write));
+        if let Some(throttle) = done.recorded {
+            cell.store(throttle, Ordering::Relaxed);
         }
-        let e = Effect {
-            kind: KIND_ESC,
-            class: if allowed == 0 { Class::Safe } else { Class::Reversible },
-            subject: ch as u16,
-            tid: azos_sched::current_task_tid(),
-            a0: 0,
-            a1: (allowed / 10) as u32,
-        };
-        let mut wrote = false;
-        let issued = issue_served(&e, &mut || {
-            wrote = write(allowed);
-            wrote
-        });
-        if issued && wrote {
-            cell.store(allowed, Ordering::Relaxed);
+        if done.held {
+            let n = HELD_SHORT.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+            if n.is_power_of_two() {
+                azos_records::kwarn!("[SAFETY] ESC {}: {} raise(s) held short, the recorder has no room", ch, n);
+            }
         }
-        issued
+        done.stood
     }
 }
 
@@ -251,8 +324,8 @@ fn wire_speculative_effects() {
         if !commit {
             return Ended { issued: 0, dropped: effect_spec::abort(domain), step: u32::MAX, expired: false, receipt: 0 };
         }
-        let r = effect_spec::commit(domain, azos_time::now(), |e, t| {
-            match host::replay(&motor_of(e, t), tid, allowed) {
+        let r = effect_spec::commit(domain, azos_time::now(), |e, t, permit| {
+            match host::replay(&motor_of(e, t), tid, allowed, permit) {
                 Replayed::Issued => Replay::Issued,
                 Replayed::Halted => Replay::Halted,
                 Replayed::Refused(receipt) => Replay::Refused(receipt),
@@ -299,35 +372,37 @@ pub static FLIGHT_CTRL: azos_ext_api::EffectLoop = azos_ext_api::EffectLoop {
 };
 
 #[cfg(feature = "effect-gate")]
-const ROBOT_HOOKS: &[azos_ext_api::BootHook] = &[
-    azos_ext_api::BootHook::Devices(azos_robot_sensors::register),
-    azos_ext_api::BootHook::Effects(wire_motor_effects),
-    azos_ext_api::BootHook::EffectLoop(&RT_MOTOR),
-    azos_ext_api::BootHook::Tasks(crate::sensor_tasks::create),
-    azos_ext_api::BootHook::Enforcer(&crate::enforce::ROBOT_ENFORCER),
+const ROBOT_HOOKS: &[BootHook] = &[
+    BootHook::Devices(azos_robot_sensors::register),
+    BootHook::Effects(wire_motor_effects),
+    BootHook::EffectLoop(&RT_MOTOR),
+    BootHook::Tasks(crate::sensor_tasks::create),
+    // The rows are in by this phase, and not yet at the effects phase.
+    BootHook::Tasks(|_| { azos_syscall::motor_host::say_unknown_safe_states(); }),
+    BootHook::Enforcer(&crate::enforce::ROBOT_ENFORCER),
     #[cfg(feature = "estop-ingress")]
-    azos_ext_api::BootHook::Enforcer(&crate::estop_in::INGRESS_ENFORCER),
+    BootHook::Tasks(crate::estop_in::create_ingress_task),
     #[cfg(feature = "estop-ingress-release")]
-    azos_ext_api::BootHook::Tasks(crate::estop_in::create_release_worker),
-    azos_ext_api::BootHook::EffectLoop(&FLIGHT_CTRL),
-    azos_ext_api::BootHook::ConfigChanged(crate::console::config_changed),
-    azos_ext_api::BootHook::SecurityReport(crate::console::security_report),
-    azos_ext_api::BootHook::RecoveryCommand(&azos_robot_bench::RECOVERY_BENCH),
+    BootHook::Tasks(crate::estop_in::create_release_worker),
+    BootHook::EffectLoop(&FLIGHT_CTRL),
+    BootHook::ConfigChanged(crate::console::config_changed),
+    BootHook::SecurityReport(crate::console::security_report),
+    BootHook::RecoveryCommand(&azos_robot_bench::RECOVERY_BENCH),
 ];
 #[cfg(not(feature = "effect-gate"))]
-const ROBOT_HOOKS: &[azos_ext_api::BootHook] = &[
-    azos_ext_api::BootHook::Devices(azos_robot_sensors::register),
-    azos_ext_api::BootHook::EffectLoop(&RT_MOTOR),
-    azos_ext_api::BootHook::Tasks(crate::sensor_tasks::create),
-    azos_ext_api::BootHook::Enforcer(&crate::enforce::ROBOT_ENFORCER),
+const ROBOT_HOOKS: &[BootHook] = &[
+    BootHook::Devices(azos_robot_sensors::register),
+    BootHook::EffectLoop(&RT_MOTOR),
+    BootHook::Tasks(crate::sensor_tasks::create),
+    BootHook::Enforcer(&crate::enforce::ROBOT_ENFORCER),
     #[cfg(feature = "estop-ingress")]
-    azos_ext_api::BootHook::Enforcer(&crate::estop_in::INGRESS_ENFORCER),
+    BootHook::Tasks(crate::estop_in::create_ingress_task),
     #[cfg(feature = "estop-ingress-release")]
-    azos_ext_api::BootHook::Tasks(crate::estop_in::create_release_worker),
-    azos_ext_api::BootHook::EffectLoop(&FLIGHT_CTRL),
-    azos_ext_api::BootHook::ConfigChanged(crate::console::config_changed),
-    azos_ext_api::BootHook::SecurityReport(crate::console::security_report),
-    azos_ext_api::BootHook::RecoveryCommand(&azos_robot_bench::RECOVERY_BENCH),
+    BootHook::Tasks(crate::estop_in::create_release_worker),
+    BootHook::EffectLoop(&FLIGHT_CTRL),
+    BootHook::ConfigChanged(crate::console::config_changed),
+    BootHook::SecurityReport(crate::console::security_report),
+    BootHook::RecoveryCommand(&azos_robot_bench::RECOVERY_BENCH),
 ];
 
 const _: () = assert!(azos_ext_api::enforcers_in(ROBOT_HOOKS) <= azos_actuation::enforce::MAX_ENFORCERS,
@@ -340,9 +415,9 @@ pub static ROBOT: azos_ext_api::Manifest = azos_ext_api::Manifest {
     providers: &[azos_ext_api::Provider {
         name: "robot actuators",
         kinds: &[
-            azos_actuation::kind::KIND_MOTOR,
-            azos_actuation::kind::KIND_PAYLOAD,
-            azos_actuation::kind::KIND_ESC,
+            kind::KIND_MOTOR,
+            kind::KIND_PAYLOAD,
+            kind::KIND_ESC,
         ],
         stop: stop_robot_actuators,
         panic_stop: stop_robot_actuators_panic,
@@ -359,12 +434,12 @@ pub fn install() {
         panic!("the robot extension's providers were refused: {:?}", e);
     }
     // Claim the kernel e-stop line before any ring-3 program can, with or without the network.
-    let line = azos_actuation::estop_line::line(
+    let line = estop_line::line(
         azos_drv_bus::uart_bridge::BRIDGE_IN_BUILD,
         azos_drv_bus::uart_bridge::bridge_claim_for_estop(),
     );
-    if !azos_actuation::estop_line::report(line) {
-        azos_actuation::estop_line::mark_dead();
+    if !estop_line::report(line) {
+        estop_line::mark_dead();
     }
     // Authority frames from the ring-3 behaviour engine.
     azos_syscall::authority_host::set_handler(crate::frames::submitted);
@@ -397,6 +472,11 @@ pub fn install() {
             || azos_caps::cap::degraded_active()
     }
     azos_robot::motor::set_motor_halt(actuation_halt);
+    fn wheel_hold_owned(id: u32) -> bool {
+        estop::stop_holds_noted() || held(kind::KIND_MOTOR, id)
+    }
+    azos_robot::motor::set_motor_hold_owned(wheel_hold_owned);
+    azos_robot::motor::set_motor_arming(estop::estop_arming);
     kprintln!("[SAFETY] actuation gate armed (estop + envelope on every motor write)");
 
     // Only on a change of (id, direction, speed). `ch0` is the `MotorDir` discriminant (0 Forward, 1 Backward, 2 Brake, 3 Coast), `ch1` the speed 0-100, `ch2` and `ch3` stay 0.
@@ -427,12 +507,20 @@ pub fn install() {
 
     // `flight_arm` needs the e-stop bit and cannot depend on `azos_behavior`: this crate already depends on `azos_flight`.
     // A wheel's ESC channel is refused. The others follow the halt rule and the envelope, and are recorded.
-    azos_robot::set_cleared_at(azos_actuation::estop::estop_cleared_at);
+    azos_robot::set_cleared_at(estop::estop_cleared_at);
     azos_robot_drivers::esc::set_wheel_channel_probe(esc_channel_is_wheel);
     azos_robot_drivers::esc::set_throttle_gate(esc_throttle_gate);
+    azos_robot_drivers::esc::set_arming(estop::estop_arming);
+    estop::set_stop_release(release_robot_holds);
+    estop::set_ground_hold(hold_ground_outputs);
+    azos_actuation::watchdog::set_stall_bounds(
+        azos_limits::ESTOP_STALL_GROUND_MS, azos_limits::ESTOP_STALL_FLIGHT_MS, azos_limits::ESTOP_STALL_FLIGHT_CUT);
 
-    azos_flight::set_arm_gate(azos_behavior::safety::estop_is_active);
+    azos_flight::set_arm_gate(arm_refused);
     kprintln!("[SAFETY] flight-arm gate armed (refuses while e-stop latch holds)");
+    if azos_limits::FLIGHT_CONTROL_UNPROVEN {
+        azos_records::kwarn!("[FLIGHT] FLIGHT_CONTROL_UNPROVEN: a landing holds a fixed throttle and reads no altitude");
+    }
 
     // Denial records and the ring-3 e-stop arm next, in `azos_actuation::gate::install`.
 }

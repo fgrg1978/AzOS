@@ -63,6 +63,10 @@ impl Boot {
     }
 
     pub(crate) fn with_nonce(backend: Backend, tpm: Hash, nonce: u64) -> Boot {
+        Boot::because(backend, tpm, nonce, if backend == Backend::TpmNv { Reason::Hardware } else { Reason::Configured })
+    }
+
+    fn because(backend: Backend, tpm: Hash, nonce: u64, reason: Reason) -> Boot {
         let hardware = backend == Backend::TpmNv;
         let counter = if hardware { counter_at(&tpm) } else { 0 };
         let mut b = Boot { recs: Vec::new(), sealer: Sealer::new(backend, tpm, nonce), hardware, failed: false, tpm, counter };
@@ -72,7 +76,7 @@ impl Boot {
         let a = Anchor {
             backend,
             flags: if hardware { FLAG_HARDWARE } else { 0 },
-            reason: if hardware { Reason::Hardware } else { Reason::Configured },
+            reason,
             nonce,
             counter,
             value: tpm,
@@ -85,7 +89,7 @@ impl Boot {
         let seq = self.recs.len() as u64;
         let mut payload = [0u8; PAYLOAD];
         payload[..p.len()].copy_from_slice(p);
-        let env = Envelope { seq, ts: 1000 + seq * 7, clock: 0, source: 4, kind, len: p.len() as u16, cpu: (seq % 4) as u8, flags: 0 };
+        let env = Envelope { seq, ts: 1000 + seq * 7, clock: 0, source: 4, kind, len: p.len() as u16, cpu: (seq % 4) as u16, flags: 0 };
         self.recs.push(Rec { env, payload });
         seq
     }
@@ -607,6 +611,42 @@ fn lines_round_trip_and_bad_lines_are_refused() {
 }
 
 #[test]
+fn reason_numbers_and_names() {
+    let names = ["hardware", "configured", "no-tpm", "index-unusable", "read-failed", "unmeasured", "binding-changed"];
+    for (v, name) in names.iter().enumerate() {
+        let r = Reason::from_u8(v as u8).unwrap();
+        assert_eq!((r as u8, r.name()), (v as u8, *name));
+        assert!(!azos_seclog::refused(kind::ANCHOR, &[Backend::Forward as u8, 0, v as u8]), "{name}");
+    }
+    assert_eq!(Reason::from_u8(names.len() as u8), None);
+    assert!(azos_seclog::refused(kind::ANCHOR, &[Backend::Forward as u8, 0, names.len() as u8]));
+}
+
+#[test]
+fn contradicted_downgrade_is_evidence() {
+    let b1 = tpm_boot([0; 32], 2);
+    for (reason, contradicts) in [
+        (Reason::Configured, false),
+        (Reason::NoTpm, false),
+        (Reason::ReadFailed, false),
+        (Reason::IndexUnusable, true),
+        (Reason::Unmeasured, true),
+        (Reason::BindingChanged, true),
+    ] {
+        let mut mid = Boot::because(Backend::Forward, [0; 32], next_nonce(), reason);
+        mid.event(Class::Login, 3);
+        mid.seal();
+        let mut lines = b1.lines();
+        lines.push(seam());
+        lines.extend(mid.lines());
+        let (found, _) = verify(&lines);
+        let downgrade = Finding::Downgrade { boot: 2, reason };
+        assert_eq!(found, vec![downgrade, Finding::Advisory { boot: 2 }], "{}", reason.name());
+        assert_eq!(evidence(&found), if contradicts { vec![downgrade] } else { vec![] }, "{}", reason.name());
+    }
+}
+
+#[test]
 fn every_class_and_backend_round_trips_its_number() {
     for v in 0..=255u8 {
         if let Some(c) = Class::from_u8(v) {
@@ -681,6 +721,16 @@ fn format_v1_is_frozen() {
     let mut c = [0u8; azos_seclog::CANON_MAX];
     let n = azos_seclog::canon(&env, &payload, &mut c);
     assert_eq!(c[..n].to_vec(), unhex("010400000000000000e80300000000000000010002013c000807060504030201443322113b010101010000000000000002000000000000000300000000000000efcdab0000000000070000005500000009000300"));
+    // A CPU past one byte: what is hashed is what the line shows.
+    let far = Envelope { cpu: 300, ..env };
+    let n = azos_seclog::canon(&far, &payload, &mut c);
+    assert_eq!(c[20], 255);
+    let mut out = [0u8; 1024];
+    let line = azos_seclog::text::render(&far, &payload, &mut out);
+    let Some(Parsed::Record { env: back, payload: p }) = azos_seclog::text::parse(&out[..line]) else { panic!("not a record") };
+    let mut again = [0u8; azos_seclog::CANON_MAX];
+    let m = azos_seclog::canon(&back, &p, &mut again);
+    assert_eq!(c[..n], again[..m]);
     let genesis = azos_seclog::chain::genesis(&[0xdd; 32], 0x99);
     assert_eq!(genesis.to_vec(), unhex("98415fc3fedeee5fd641ca597778fd2414e80c752edfd6ba27e6f7d9ed53086e"));
     let head = azos_seclog::chain::fold(&genesis, &env, &payload);
@@ -693,7 +743,7 @@ fn format_v1_is_frozen() {
     by_class[Class::Egress as usize] = 2;
     assert_eq!(azos_seclog::chain::declaration(&[0; 32], 5, 2, &by_class, false).to_vec(), unhex("83207541275befc117142529ecbb4f31a55efb7fcdd11295c0610c5694b35164"));
     let r = Rec { env, payload };
-    assert_eq!(String::from_utf8(line(&r)).unwrap(), format!("v1 4 1000 0 1 2 1 {ev} event microphone rule=59 verdict=1"));
+    assert_eq!(String::from_utf8(self::line(&r)).unwrap(), format!("v1 4 1000 0 1 2 1 {ev} event microphone rule=59 verdict=1"));
 }
 
 #[test]

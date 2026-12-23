@@ -11,14 +11,15 @@
 # one does not get an entry, it is a finding.
 .*	warn	\[TOPO\] WARNING: no signed topology on the volume	a dev image boots a volume without CAPS.TOM/SCHED.TOM signatures and says so
 .*	warn	\[SECURE-BOOT\] WARNING: slot A not verified	a dev image embeds no signing key (secure-boot-enforced is the product build)
+.*	warn	\[SECURE-BOOT\] WARNING: slot R not verified	a dev boot with no BOOTMETA to read (no disk) runs as the recovery slot (BootMeta::refused), and a dev image embeds no signing key
 .*	warn	\[SECURITY\] DEVELOPMENT ACCESS	a development image (DEV_RELAXED_ACCESS) says at every boot that its console, login and MCP warrant defaults are open
 .*	warn	\[SECCHAN\] WARNING: companion link has no key	a dev volume has no provisioned link key
-.*	*	\[OTA\] WARNING: both BOOTMETA\.A/\.B are missing or failed CRC	a fresh volume has no boot metadata yet; the kernel says it falls back to the legacy file
 (?!preset boot: ).*	not-on-volume	\[DRVLAUNCH\] \S+ is not on this volume	a gate volume carries only the programs its scenario starts
 (?!preset boot: ).*	*	console program /fat/TERMD\.ELF gave up: recovery console \(it is not on this volume\)	a gate kernel has the default console program and a bare volume: the recovery console is the console there
 sh: supervisor gives up, recovery console \((rv|arm)\)	*	console program /fat/TERMD\.ELF gave up: recovery console \(	the row ends the terminal server for good to see the recovery console take over
 sh: exit gives the console back \((rv|arm)\)	gave-up	console program /fat/TERMD\.ELF gave up: recovery console \(	the row exits the shell and asserts that the recovery console takes over
 sh: safe mode( canary)? \((rv|arm)\)	warn	\[WDT\] WARNING: 3 consecutive crashes detected	the row crashes the boots on purpose to reach safe mode
+safe mode: signed minimal set( canary)? \((rv|arm)\)	warn	\[WDT\] WARNING: 3 consecutive crashes detected	the row crashes the boots on purpose to reach safe mode
 ktest lockdep canaries \((rv|arm|x86)\)	lockdep	.	the row arms every lockdep canary: each one provokes its violation
 boot: x86_64 desktop reaches the shell, canary	lockdep	lockdep: sleep or device wait under a SpinLock	the canary holds the storm's lock across the durable record, and the row asserts the violation
 ktest inspect guard canary \((rv|arm|x86)\)	lockdep	# lockdep: (IrqSave guard released with interrupts on|violations=1 )	canary usb-refresh-tail-guard releases the lister guard after the tree guard, which lockdep reports
@@ -27,6 +28,11 @@ ktest hold bound canary, -icount \((rv|arm|x86)\)	lockdep	# lockdep: (SpinLock h
 ktest spin fallback \(arm, cortex-a53\)	warn	\[TIMER\] WARN: live CNTFRQ_EL0 disagrees with platform::hw::TIMER_FREQ	this QEMU CPU model has another counter frequency than the preset, and the kernel says it uses the live one
 ktest disk RT-inline canary \((rv|arm|x86)\)	*	Bail out! ktest: ioring_fsync_completes_after_flush panicked	canary ioring-rt-inline panics in that test on purpose
 ktest slab canary \((rv|arm)\)	*	Bail out! ktest: kheap_slab_selftest panicked	canary slab-freelist-canary panics in that test on purpose
+ktest hardened bad free halts \((rv|arm|x86)\)	*	Bail out! ktest: mm_refused_free_halts panicked	canary pmm-expect-halt makes the refused free reach the PMM_BAD_FREE_HALT stop of the Hardened posture, which panics in that test on purpose
+ktest weaker than its level( canary)? \((rv|arm|x86)\)	warn	\[SECURITY\] WEAKER THAN ITS LEVEL: (FW_MEM_VET|SECURE_BOOT_ENFORCED|LINK_PROVISIONING_ENFORCED)	the row sets that policy below its level on purpose
+ktest hardened .*	warn	\[SECURITY\] WEAKER THAN ITS LEVEL: (SECURE_BOOT_ENFORCED|LINK_PROVISIONING_ENFORCED)	a gate volume has no link key and no signed slot, so the row relaxes both by hand
+x86_64( tpm)?: .*	warn	\[SECURITY\] WEAKER THAN ITS LEVEL: (SECURE_BOOT_ENFORCED|LINK_PROVISIONING_ENFORCED)	a Hardened cell on a gate volume with no signed slot
+boot: x86_64 desktop.*	warn	\[SECURITY\] WEAKER THAN ITS LEVEL: (CONSOLE_LOGIN|SECURE_BOOT_ENFORCED)	the row types at the shell of a volume with no user and no signed slot
 ktest rcu canaries \((rv|arm|x86)\)	lockdep	# lockdep: (sleep or device wait under a SpinLock \(WaitQueue::wait_if\); holding RcuRead|violations=1 )	the row sleeps inside an RCU read section on purpose
 ktest masked exit canary \((rv|arm|x86)\)	lockdep	# lockdep: (sleep or device wait with interrupts off|violations=1 )	canary exit-irq-masked-canary leaves the trap's interrupt mask on through the exit hook, which lockdep reports
 ktest fair late unlink canary \((rv|arm|x86)\)	warn	refused a node held elsewhere	the canary provokes the refusal the judge fails every other row on

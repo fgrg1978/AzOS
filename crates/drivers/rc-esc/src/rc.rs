@@ -188,13 +188,13 @@ pub fn rc_frame_count() -> u32 {
 
 static RC_READY: AtomicBool = AtomicBool::new(false);
 static RC_MODE: AtomicU8 = AtomicU8::new(0); // 0=Sbus, 1=Ppm, 2=Simulated
-static RC_FAILSAFE: AtomicBool = AtomicBool::new(true);
 
-/// Channels and the time they were updated, published as one value so a reader never mixes two frames.
+/// Channels, the time they were updated and the receiver's failsafe bit, published as one value so a reader never mixes two frames.
 #[derive(Clone, Copy)]
 struct RcSample {
     channels: [u16; 16],
     last_update: u64,
+    failsafe: bool,
 }
 
 /// Neutral sticks, throttle low, until a frame lands.
@@ -206,17 +206,15 @@ static RC_STATE: azos_rings::Log<RcSample, 1> = azos_rings::Log::new(RcSample {
         1500, 1500, 1500, 1500,  // Aux8-11
     ],
     last_update: 0,
+    failsafe: true,
 });
 
 /// `RC_STATE`'s one writer, shared by the byte source and the simulated feed. The lock masks preemption for the store.
 static RC_TX: azos_sync::SpinLock<Option<azos_rings::Writer<'static, RcSample, 1>>> =
     azos_sync::SpinLock::new(None);
 
-fn rc_publish(channels: [u16; 16], last_update: u64) {
-    RC_TX
-        .lock()
-        .get_or_insert_with(|| RC_STATE.writer().expect("RC: second writer"))
-        .publish(RcSample { channels, last_update });
+fn rc_publish(sample: RcSample) {
+    RC_STATE.publish(&mut RC_TX.lock(), sample);
 }
 
 /// `Simulated` starts ready with failsafe cleared. SBUS and PPM start not ready and in failsafe, so [`rc_read`] returns `None`.
@@ -233,23 +231,15 @@ pub fn rc_init(mode: RcMode) {
     RC_FRAMES_BAD.store(0, Ordering::Relaxed);
     SBUS_RX.lock().len = 0;
 
-    match mode {
-        #[cfg(not(any(feature = "starfive", feature = "spacemit", feature = "rpi5")))]
-        RcMode::Simulated => {
-            RC_FAILSAFE.store(false, Ordering::Relaxed);
-            RC_READY.store(true, Ordering::Release);
-        }
-        RcMode::Sbus | RcMode::Ppm => {
-            azos_records::kwarn!(
-                "[RC] {} receiver: held in failsafe (not ready) until a frame arrives",
-                if mode_val == 0 { "SBUS" } else { "PPM" }
-            );
-            RC_FAILSAFE.store(true, Ordering::Relaxed);
-            RC_READY.store(false, Ordering::Release);
-        }
+    let held = matches!(mode, RcMode::Sbus | RcMode::Ppm);
+    rc_publish(RcSample { channels: RC_STATE.latest().1.channels, last_update: azos_time::now(), failsafe: held });
+    if held {
+        azos_records::kwarn!(
+            "[RC] {} receiver: held in failsafe (not ready) until a frame arrives",
+            if mode_val == 0 { "SBUS" } else { "PPM" }
+        );
     }
-
-    rc_publish(RC_STATE.latest().1.channels, azos_time::now());
+    RC_READY.store(!held, Ordering::Release);
 
     let mode_name = match mode {
         RcMode::Sbus => "SBUS",
@@ -264,9 +254,21 @@ pub fn rc_init(mode: RcMode) {
 pub fn rc_read() -> Option<([u16; 16], bool)> {
     if !RC_READY.load(Ordering::Acquire) { return None; }
 
-    let channels = RC_STATE.latest().1.channels;
-    let failsafe = RC_FAILSAFE.load(Ordering::Acquire);
-    Some((channels, failsafe))
+    let sample = RC_STATE.latest().1;
+    Some((sample.channels, sample.failsafe))
+}
+
+/// Age of the link in microseconds as the flight loop sees it: `None` while not ready or in failsafe; zero for the simulated receiver, which has no frames to lose; else the time since the last frame.
+pub fn rc_link_age_us() -> Option<u64> {
+    let (_, failsafe) = rc_read()?;
+    if failsafe {
+        return None;
+    }
+    if !rc_frames_seen() {
+        return Some(0);
+    }
+    let ticks = azos_time::now().saturating_sub(rc_last_update());
+    Some(ticks.saturating_mul(1_000_000) / azos_time::TIMER_FREQ.max(1))
 }
 
 pub fn rc_last_update() -> u64 {
@@ -275,23 +277,22 @@ pub fn rc_last_update() -> u64 {
 
 /// Publish these channels, stamp them now, and clear failsafe.
 pub fn rc_set_channels(channels: &[u16; 16]) {
-    rc_publish(*channels, azos_time::now());
-    RC_FAILSAFE.store(false, Ordering::Release);
+    rc_publish(RcSample { channels: *channels, last_update: azos_time::now(), failsafe: false });
 }
 
-/// Channels first, then failsafe. Only flags bit 3 is stored. Bit 2 is one dropped frame at 100 Hz, and treating it as link loss would grow `rc_age` into `FailsafeAction::RTL`.
-/// [`rc_set_channels`] clears `RC_FAILSAFE`, so a flag stored before that call is wiped.
+/// One sample: the channels and the failsafe bit reach a reader together. Only flags bit 3 is stored. Bit 2 is one dropped frame at 100 Hz, and treating it as link loss would grow `rc_age` into `FailsafeAction::RTL`.
 pub fn rc_apply_sbus_frame(frame: &SbusFrame) {
-    rc_set_channels(&sbus_frame_to_pulses(frame));
     // Deliberately NOT `frame.failsafe || frame.frame_lost`.
-    rc_set_failsafe(frame.failsafe);
+    rc_publish(RcSample { channels: sbus_frame_to_pulses(frame), last_update: azos_time::now(), failsafe: frame.failsafe });
     let _ = RC_FRAMES.fetch_update(Ordering::AcqRel, Ordering::Acquire,
                                    |n| Some(n.saturating_add(1)));
     RC_READY.store(true, Ordering::Release);
 }
 
 pub fn rc_set_failsafe(fs: bool) {
-    RC_FAILSAFE.store(fs, Ordering::Release);
+    let mut tx = RC_TX.lock();
+    let sample = RcSample { failsafe: fs, ..RC_STATE.latest().1 };
+    RC_STATE.publish(&mut tx, sample);
 }
 
 pub fn rc_is_ready() -> bool {
@@ -309,7 +310,7 @@ pub fn rc_info() {
         1 => "PPM",
         _ => "Simulated",
     };
-    let failsafe = RC_FAILSAFE.load(Ordering::Acquire);
+    let failsafe = RC_STATE.latest().1.failsafe;
     azos_records::kconsoleln!("[RC] Mode: {}  Failsafe: {}  Frames: {} (bad {})", mode_name,
         failsafe, RC_FRAMES.load(Ordering::Acquire), RC_FRAMES_BAD.load(Ordering::Relaxed));
 

@@ -327,23 +327,17 @@ fn another_domains_derive_with_our_expiry_is_not_our_receipt() {
     let w = agent(AGENT, LAMP.id, &[GET], T0 + 500_000_000);
     let a = s.call("lamp.get", "{}", Some(&w));
     let rec = s.k.journal.iter().find(|p| p.seq as i64 == receipt(&a)).unwrap();
-    assert_eq!(rec.subject, DOMAIN, "the copy's slot and generation tell ours from the other Domain's");
+    assert_eq!(rec.subject, DOMAIN, "the full warrant reference identifies our copy");
 }
 
 #[test]
-fn a_copy_only_the_domain_tells_apart_is_matched_by_the_learnt_domain() {
+fn receipt_distinguishes_identical_slots() {
     let mut s = session();
     let w = agent(AGENT, LAMP.id, &[GET], T0 + 500_000_000);
     s.k.foreign_same_expiry = Some(COPY_SLOT);
-    let first = s.call("lamp.get", "{}", Some(&w));
-    assert_eq!(receipt(&first), 0, "two Domains' copies match: no receipt rather than another's");
-    s.k.foreign_same_expiry = None;
-    let named = s.call("lamp.get", "{}", Some(&w));
-    assert_eq!(s.k.journal.iter().find(|p| p.seq as i64 == receipt(&named)).unwrap().subject, DOMAIN);
-    s.k.foreign_same_expiry = Some(COPY_SLOT);
     let a = s.call("lamp.get", "{}", Some(&w));
     let rec = s.k.journal.iter().find(|p| p.seq as i64 == receipt(&a)).unwrap();
-    assert_eq!(rec.subject, DOMAIN, "the other Domain's record comes first and carries our slot, generation and expiry");
+    assert_eq!(rec.subject, DOMAIN);
     assert!(s.k.journal.iter().any(|p| p.subject == DOMAIN + 2 && p.n[2] == rec.n[2] && p.warrant as u32 == rec.warrant as u32));
 }
 

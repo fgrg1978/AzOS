@@ -73,6 +73,7 @@ impl<R: Regs, M: Memory, C: Clock> Hc<R, M, C> {
     pub fn init_xhci<'a>(
         slot: &'a mut MaybeUninit<Self>,
         regs: R,
+        window: usize,
         mem: M,
         clock: C,
         dma_mask: u64,
@@ -85,7 +86,7 @@ impl<R: Regs, M: Memory, C: Clock> Hc<R, M, C> {
         unsafe {
             addr_of_mut!((*p).kind).write(Kind::Xhci);
             let x = &mut *addr_of_mut!((*p).store).cast::<MaybeUninit<Xhci<R, M, C>>>();
-            Xhci::init(x, regs, mem, clock, dma_mask, irq)?;
+            Xhci::init(x, regs, window, mem, clock, dma_mask, irq)?;
             Ok(&mut *p)
         }
     }

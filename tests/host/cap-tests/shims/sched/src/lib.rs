@@ -91,6 +91,10 @@ pub mod domain {
     pub const fn index(key: u32) -> usize {
         (key & 0xFFFF) as usize
     }
+    /// Members of the domain `key`: 0 once another took its index.
+    pub fn live(key: u32) -> u32 {
+        u32::from(key != NONE && super::task_domain(index(key)) == key && super::tid_at_slot(index(key)) != 0)
+    }
 }
 
 /// No task runs here, so there is no current slot.

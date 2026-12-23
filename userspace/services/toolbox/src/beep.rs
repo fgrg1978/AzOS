@@ -134,10 +134,15 @@ pub fn write_report(w: &mut dyn Write, played: u32, wanted: u32, frames: u64, ra
     writeln!(w, "beep: {} of {} periods played ({} frames, {} Hz, {} ch, {} xruns)", played, wanted, frames, rate_hz, channels, xruns)
 }
 
+/// Which object of the stream was refused, by which call, and with what status.
+pub fn write_no_memory(w: &mut dyn Write, what: &str, pages: usize, call: &str, status: isize) -> fmt::Result {
+    writeln!(w, "beep: no memory for the {what} ({pages} page(s)): {call} answered {status}")
+}
+
 /// One endpoint this task holds, in the shape `cap_info` returns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Held {
-    pub handle: u32,
+    pub handle: azos_abi::cap::HandleWord,
     pub ty: u8,
     pub rights: u8,
     pub badge: u32,
@@ -160,7 +165,7 @@ pub fn stream_badge(now_ns: u64) -> u32 {
 
 /// Unbadged, non-expiring endpoint carrying the grant rights.
 /// `None` if none matches, or if two do. An ambiguous match must not pick a server.
-pub fn audio_endpoint_of(held: impl Iterator<Item = Held>) -> Option<u32> {
+pub fn audio_endpoint_of(held: impl Iterator<Item = Held>) -> Option<azos_abi::cap::HandleWord> {
     let mut found = None;
     for h in held {
         if h.ty == ty::ENDPOINT.raw() && h.rights == AUDIO_GRANT_RIGHTS && h.badge == 0 && h.expiry_ns == 0 {

@@ -143,15 +143,15 @@ fn a_stream_reads_its_newest_sample_and_is_not_ready_before_the_first() {
     assert_eq!(rec[..4], 7i32.to_le_bytes());
 }
 
-/// **An unknown acquisition time stays 0**, the "never fresh" value, rather
-/// than being converted into a small nonzero number.
 #[test]
-fn an_unknown_stamp_is_reported_as_zero() {
+fn unticked_encoder_is_not_ready() {
     let _g = serial();
     azos_robot::shim_set_encoder_acq(0);
-    let s = encoder().read().value;
-    assert_eq!(s.acq_ns, 0);
-    assert!(!azos_abi::sensor_sample::sample_is_fresh_ns(s.acq_ns, u64::MAX / 2, u64::MAX));
+    assert_eq!(encoder().read().code, outcome::NOT_READY);
+    azos_robot::shim_set_encoder_acq(7);
+    let sample = encoder().read();
+    assert!(sample.is_ok());
+    assert_eq!(sample.value.acq_ns, azos_time::vdso_ns(7));
 }
 
 /// **Binding to the vDSO page is gated like a read**: no `READ`, `DENIED`; a

@@ -5,6 +5,7 @@
 
 use azos_records::kprintln;
 use azos_percpu::place::Place;
+use azos_sched::WaitReason;
 
 /// Hard real-time band, with the control loops. L0 needs fresh samples.
 pub const IMU_PRIORITY: u32 = azos_sched::HARD_RT_PRIORITY;
@@ -42,7 +43,7 @@ fn imu_task(_: usize) {
             tx.publish(&d, acq);
         }
         let dl = azos_time::now() + imu_interval;
-        azos_sched::task_block(azos_sched::WaitReason::Timer(dl));
+        azos_sched::task_block(WaitReason::Timer(dl));
     }
 }
 
@@ -98,14 +99,15 @@ fn odom_task(_: usize) {
     let mut odom_tx = board::ODOM_SENSOR.producer().expect("odometry stream: second producer");
     let mut enc_tx = board::ENCODER_SENSOR.producer().expect("encoder stream: second producer");
     loop {
-        let ((el, er), acq) = azos_robot::encoder_read_stamped();
-        azos_robot::odom_update_at(el, er, acq);
-        let (d, h) = azos_robot::odom_get();
-        let ns = azos_time::vdso_ns(acq);
-        odom_tx.publish(board::ODOM_SENSOR.pack(&[d, h], 0, ns));
-        enc_tx.publish(board::ENCODER_SENSOR.pack(&[el, er], 0, ns));
+        if let Some(((el, er), acq)) = azos_abi::sensor_sample::wheel_reading(azos_robot::encoder_read_stamped()) {
+            azos_robot::odom_update_at(el, er, acq);
+            let (d, h) = azos_robot::odom_get();
+            let ns = azos_time::vdso_ns(acq);
+            odom_tx.publish(board::odom_sample(d, h, ns));
+            enc_tx.publish(board::encoder_sample(el, er, ns));
+        }
         let dl = azos_time::now() + odom_interval;
-        azos_sched::task_block(azos_sched::WaitReason::Timer(dl));
+        azos_sched::task_block(WaitReason::Timer(dl));
     }
 }
 
@@ -141,7 +143,7 @@ fn sensor_slow_task(_: usize) {
         );
         flags_tx.publish(board::flags_sample(pir, sound, ir, vdso_ns(now())));
         let dl = azos_time::now() + slow_interval;
-        azos_sched::task_block(azos_sched::WaitReason::Timer(dl));
+        azos_sched::task_block(WaitReason::Timer(dl));
     }
 }
 
@@ -171,6 +173,7 @@ fn sensor_ahrs_task(_: usize) {
         kprintln!("[AHRS] Reference pressure: {} Pa", baro.pressure_pa);
     }
 
+    // When the fusion last took a sample. It stays there while the IMU is silent, so the first sample back covers the gap.
     let mut last_time = azos_time::now();
     let mut gps_counter: u32 = 0;
     let mut prox_counter: u32 = 0;
@@ -180,12 +183,12 @@ fn sensor_ahrs_task(_: usize) {
 
         let dt_ticks = now.wrapping_sub(last_time);
         let dt_us = (dt_ticks * 1_000_000 / azos_time::freq()) as u32;
-        last_time = now;
 
-        // First iteration, or the timer wrapped.
+        // First iteration, a gap too long to bridge with one sample's rate, or the timer wrapped.
         if dt_us == 0 || dt_us > 1_000_000 {
+            last_time = now;
             let dl = azos_time::now() + ahrs_interval;
-            azos_sched::task_block(azos_sched::WaitReason::Timer(dl));
+            azos_sched::task_block(WaitReason::Timer(dl));
             continue;
         }
 
@@ -200,6 +203,7 @@ fn sensor_ahrs_task(_: usize) {
             });
 
             let att = ahrs.update(&imu, baro_pa, dt_us);
+            last_time = now;
             att_tx.publish(att, imu_acq);
         }
 
@@ -247,7 +251,7 @@ fn sensor_ahrs_task(_: usize) {
         }
 
         let dl = azos_time::now() + ahrs_interval;
-        azos_sched::task_block(azos_sched::WaitReason::Timer(dl));
+        azos_sched::task_block(WaitReason::Timer(dl));
     }
 }
 

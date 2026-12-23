@@ -24,6 +24,14 @@ mod tests {
     ];
 
     #[test]
+    fn out_of_range_cpu_refused() {
+        assert!(tlb::note_hart_online(tlb::TLB_MAX_HARTS - 1));
+        assert_eq!(tlb::hart_bound(), tlb::TLB_MAX_HARTS);
+        assert!(!tlb::note_hart_online(tlb::TLB_MAX_HARTS));
+        assert_eq!(tlb::hart_bound(), tlb::TLB_MAX_HARTS);
+    }
+
+    #[test]
     fn every_perms_constant_round_trips_at_every_leaf_level() {
         for p in ALL_PERMS {
             for (level, pa) in [(0usize, 0x1234_5000usize), (1, 0x4060_0000), (2, 0x8000_0000)] {
@@ -248,17 +256,17 @@ mod tests {
 
     #[test]
     fn shootdown_targets_cpus_on_the_root_whatever_their_pcid() {
-        // The mask stops at TLB_MAX_HARTS (Kconfig NR_CPUS).
-        let real = |mask: usize| {
-            if tlb::TLB_MAX_HARTS >= usize::BITS as usize { mask } else { mask & ((1usize << tlb::TLB_MAX_HARTS) - 1) }
+        let ids = |cpus: usize, me: usize, root: usize| {
+            let published = |c: usize| [0x5000 | 7, 0x6000, 0x5000 | 9, 0, 0x5000][c];
+            let m: azos_percpu::CpuSet<1, 64> = tlb::remote_mask(published, cpus, me, root);
+            m.iter().collect::<Vec<_>>()
         };
-        let published = |c: usize| [0x5000 | 7, 0x6000, 0x5000 | 9, 0, 0x5000][c];
-        assert_eq!(tlb::remote_mask(published, 5, 0, 0x5000), real(0b10100));
-        assert_eq!(tlb::remote_mask(published, 5, 4, 0x5000), real(0b00101));
-        assert_eq!(tlb::remote_mask(published, 3, 0, 0x5000), real(0b00100), "scan bound");
-        assert_eq!(tlb::remote_mask(published, 5, 0, 0), 0, "root 0 is nobody");
+        assert_eq!(ids(5, 0, 0x5000), [2, 4]);
+        assert_eq!(ids(5, 4, 0x5000), [0, 2]);
+        assert_eq!(ids(3, 0, 0x5000), [2], "scan bound");
+        assert!(ids(5, 0, 0).is_empty(), "root 0 is nobody");
         // usize::MAX means every other CPU that has published a root.
-        assert_eq!(tlb::remote_mask(published, 5, 0, usize::MAX), real(0b10110));
+        assert_eq!(ids(5, 0, usize::MAX), [1, 2, 4]);
     }
 
     #[test]

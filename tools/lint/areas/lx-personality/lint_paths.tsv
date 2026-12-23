@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Paths of the lints of this area (tools/lint/lint_select.py): label, TAB, globs.
+linux off proof self-test	tools/lint/native_not_unix.py tools/lint/native_not_unix.tsv tests/host/gate-tools-tests/test_linux_off_rows.py tools/gate/rows/lx-personality.sh tools/gate/ci/ci_check.sh.in mk/lints.mk tools/build/kconfig_to_cargo.py config/**

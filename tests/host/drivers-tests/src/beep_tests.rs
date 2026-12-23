@@ -130,6 +130,14 @@ fn the_queue_has_the_slots_the_kernel_finds_in_its_region() {
     }
 }
 
+/// **Canary.** Print the pages without the status: the line no longer says which refusal it was.
+#[test]
+fn beep_refusal_names_object_status() {
+    let mut s = String::new();
+    write_no_memory(&mut s, "arena", 4, "create", -12).unwrap();
+    assert_eq!(s, "beep: no memory for the arena (4 page(s)): create answered -12\n");
+}
+
 /// **Canary.** Map `BUSY` to the default text: the distinct-text check goes red.
 #[test]
 fn the_outcomes_and_the_report_have_their_words() {

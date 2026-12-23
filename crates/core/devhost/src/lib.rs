@@ -4,6 +4,8 @@
 #![no_std]
 extern crate alloc;
 
+pub mod bus_actuator;
+pub mod bus_stale;
 pub mod caller;
 pub mod denial;
 pub mod hosted_deadline;
@@ -23,7 +25,7 @@ pub mod devices;
 pub mod adc_host;
 #[cfg(feature = "virtio-snd")]
 pub mod sound_host;
-#[cfg(feature = "use-robot")]
+#[cfg(feature = "camera")]
 pub mod frame_host;
 pub mod display;
 pub mod effect;
@@ -35,5 +37,6 @@ pub mod no_robot;
 
 /// Features this crate was built with. The dispatcher's `cfg` must match, or it serves a different machine.
 pub const USE_ROBOT: bool = cfg!(feature = "use-robot");
+pub const CAMERA: bool = cfg!(feature = "camera");
 pub const BOARD_IO: bool = cfg!(feature = "board-io");
 pub const VIRTIO_SND: bool = cfg!(feature = "virtio-snd");

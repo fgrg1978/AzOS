@@ -1,0 +1,14 @@
+[package]
+name = "azos_lx_sys"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+description = "The system calls of a ring-3 runtime that hosts another system-call ABI: register its trap entry, copy the process for its fork, hand a thread back to its program. Only the images that host such a runtime link it; azos_libsys, azos_stdrt and azos_rt_core never do (tools/lint/native_lx_free_lint.py)."
+
+[dependencies]
+azos_abi = { workspace = true }
+azos_rt_core = { workspace = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("azos"))'] }

@@ -4,7 +4,7 @@
 //!
 //! Monotonic time counts from boot. `REAL`, `TAI`, and `BOOT` add an offset the
 //! kernel publishes (`ClockId`, `azos_libsys::clock_now`). A POSIX id selects
-//! one with `ClockId::from_posix`. Until a time source sets the wall clock,
+//! one with `azos_linux_abi::clock::to_native`. Until a time source sets the wall clock,
 //! `CLOCK_REALTIME` and `CLOCK_TAI` also count from boot.
 
 use azos_abi::time::{ClockId, NS_PER_SEC};
@@ -35,7 +35,7 @@ fn split(ns: u64) -> timespec {
 
 /// Served native clock for a POSIX id. CPU-time clocks and unknown ids are `None`.
 fn native_clock(clk_id: clockid_t) -> Option<ClockId> {
-    u64::try_from(clk_id).ok().and_then(ClockId::from_posix)
+    u64::try_from(clk_id).ok().and_then(azos_linux_abi::clock::to_native)
 }
 
 pub(crate) fn clock_gettime(clk_id: clockid_t, mut tp: Out<timespec>) -> Result<()> {
@@ -88,7 +88,7 @@ pub(crate) unsafe fn nanosleep(rqtp: *const timespec, rmtp: *mut timespec) -> Re
     if ns > 0 {
         // Slept, or the deadline was already behind us: either way it is over.
         if let Err(e) = azos_libsys::time::sleep_until(now_ns().saturating_add(ns)) {
-            return Err(errno_of(-(e.code() as isize)));
+            return Err(errno_of(e));
         }
     }
     if let Some(rm) = unsafe { rmtp.as_mut() } {

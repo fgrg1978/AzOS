@@ -7,7 +7,7 @@
 tools/bench/linux_seccomp_launch/src/main.rs	15
 userspace/bench/latbench/src/main.rs	4
 userspace/bench/vsbench/src/abi_azos.rs	15
-userspace/bench/vsbench/src/abi_linux.rs	170
+userspace/bench/vsbench/src/abi_linux.rs	169
 userspace/bench/vsbench/src/bench_core.rs	11
 userspace/bench/vsbench/src/ipc_proto.rs	1
 userspace/bench/vsbench/src/main.rs	3

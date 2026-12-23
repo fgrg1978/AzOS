@@ -11,18 +11,22 @@ tools/gate/ci_check.sh so the two cannot drift:
            for the kernel (tools/gate/ktest_registry.py), every test
            1..N reported exactly once, no `not ok`, the summary line, no
            `Bail out!`, and QEMU's exit status (0 rv/arm, 1 x86).
+           A test that skips (`ok N - name # SKIP why`) for want of harts this
+           boot has, that MUST_RUN lists, or that blames the host with no line
+           that shows it (HOST_SKIPS), is a failure, not an `ok`.
   canary   the ktest runtime-canary rows, all armed in ONE boot: the `not
            ok` set equals the union of the armed sets' expected names
            (each canary breaks exactly its own tests), every other test
            `ok`, the summary counts them, QEMU status (1 rv/arm, 3 x86).
   system   the abitest rows (`userspace: ABI conformance`, `aarch64
-           abitest`, `x86_64 abitest`): the summary line, no FAIL line but
-           the one known aarch64 gap, no live page-table root at teardown,
+           abitest`, `x86_64 abitest`): a nonzero summary, no FAIL line,
+           ALL PASSED, no live page-table root at teardown,
            no panic or unhandled trap; plus the boot's own milestones.
 
   Every kind, when CHECK_FAST_CONFIG names the kernel's expanded config and
   its KASLR policy is not `n` (KASLR_AVAILABLE): the boot slid the image
-  (`[KASLR] image slid to 0x..`; QEMU always hands a seed). A `probe` image
+  (`[KASLR] image slid to 0x..`; every boot line gives its ISA a seed
+  source, RISC-V through tools/gate/qemu_rv.py). A `probe` image
   that runs at its link address is a build that lost the slide, and one
   that hangs after the slide fails the plan or the milestones anyway.
 
@@ -79,6 +83,15 @@ SETS = {
             ("x86-tlb-join-skip", "tlb_kernel_shootdown_names_every_online_cpu"),
             "LOCKDEP", "RCU", "IPC", "FUTEX", "KMUTEX", "SCHED", "WG"],
 }
+# A test that skips for want of what this check's QEMU line gives (four harts, a PAuth CPU)
+# proves nothing and is no `ok`: its reason names the CPUs, or it is listed with the
+# configuration line that makes it run.
+MACHINE_SKIP = re.compile(r"needs? (?:a second|two|[0-9]+) (?:CPUs?|harts?)")
+MUST_RUN = {"arm": [("a64_user_pac_keys_differ_between_processes", "CONFIG_A64_PAUTH_PROC_KEYS=y")]}
+# A skip blamed on a host that stopped a CPU (kernel/src/smokes/wheel_guard.rs) is an `ok` only
+# with the kernel's own line that a CPU took no timer interrupt.
+HOST_SKIPS = [("the host stopped a CPU: the liveness guard latched", r"\[SAFETY\] .*took no timer interrupt either"),
+              ("the host stopped a CPU: an op missed its deadline", r"\[SAFETY\] .*took no timer interrupt for [0-9]+ us")]
 CLEAN_STATUS = {"rv": "0", "arm": "0", "x86": "1"}
 FAILED_STATUS = {"rv": "1", "arm": "1", "x86": "3"}
 
@@ -165,6 +178,32 @@ def read(log):
     return open(log, encoding="utf-8", errors="replace").read().replace("\r", "")
 
 
+def config_lines():
+    cfg = os.environ.get("CHECK_FAST_CONFIG")
+    if not cfg or not os.path.exists(cfg):
+        return set()
+    with open(cfg, encoding="utf-8", errors="replace") as f:
+        return set(f.read().split("\n"))
+
+
+def skips(text):
+    return re.findall(r"^ok \d+ - ([A-Za-z0-9_]+) # SKIP ?(.*)$", text, re.M)
+
+
+def judge_skips(isa, text):
+    got = skips(text)
+    machine = ["%s (%s)" % (n, why) for n, why in got if MACHINE_SKIP.search(why)]
+    prop("no test skipped for want of a CPU this boot has", not machine, "; ".join(machine[:3]))
+    host = ["%s (%s)" % (n, why) for n, why in got for reason, line in HOST_SKIPS
+            if why.startswith(reason) and not re.search(line, text)]
+    prop("no skip blames the host without its line", not host, "; ".join(host[:3]))
+    lines = config_lines()
+    for name, cfg in MUST_RUN.get(isa, []):
+        if cfg in lines and name in registered(isa):
+            prop("  %s ran, not skipped" % name, name not in [n for n, _ in got],
+                 dict(got).get(name, ""))
+
+
 def judge_ktest(isa, log, status, want):
     text = read(log)
     names = registered(isa)
@@ -186,6 +225,7 @@ def judge_ktest(isa, log, status, want):
          (re.findall(r"^Bail out!.*$", text, re.M) or [""])[0])
     summ = "# ktest: %d tests, %d passed" % (n, n - len(want))
     prop("summary '%s'" % summ, re.search("^" + re.escape(summ), text, re.M) is not None)
+    judge_skips(isa, text)
     exp = FAILED_STATUS[isa] if want else CLEAN_STATUS[isa]
     prop("QEMU exit status %s" % exp, status == exp, "status %s" % status)
     # Per test, by name: each canary's own test turned red (the
@@ -202,18 +242,17 @@ SYSTEM_MILESTONES = ["[FS] FAT32 mounted at /fat", "/fat/CONFIG.SIG v2 verified"
 # abitest forks children that fault on purpose: user faults are logged
 # ([X86-TRAP] user fault, [PAGE FAULT] killing) and are not crashes.
 CRASH = r"^.*(?:KERNEL PANIC|\[FATAL\]|AARCH64-TRAP\] unhandled).*$"
-KNOWN_ABITEST_GAPS = {"arm": ["vdso flags bit 0: rdtime native"]}
 
 
 def judge_system(isa, log):
     text = read(log)
     for m in SYSTEM_MILESTONES:
         prop("boot: %s" % m, m in text)
-    prop("abitest summary '[ABITEST] N check(s) run'",
-         re.search(r"\[ABITEST\] [0-9]+ check\(s\) run", text) is not None)
+    prop("abitest summary '[ABITEST] N check(s) run' (N > 0)",
+         re.search(r"\[ABITEST\] [1-9][0-9]* check\(s\) run", text) is not None)
     fails = re.findall(r"^\[ABITEST\]  FAIL  (.*)$", text, re.M)
-    fails = [f for f in fails if not any(g in f for g in KNOWN_ABITEST_GAPS.get(isa, []))]
-    prop("abitest: no FAIL line (known gaps excepted)", not fails, "; ".join(fails[:4]))
+    prop("abitest: no FAIL line", not fails, "; ".join(fails[:4]))
+    prop("abitest: '[ABITEST] ALL PASSED'", "[ABITEST] ALL PASSED" in text)
     prop("abitest: no live page-table root at teardown", "[MM] page-table root" not in text)
     crash = re.findall(CRASH, text, re.M)
     prop("no panic, fatal or unhandled trap", not crash, (crash or [""])[0][:120])

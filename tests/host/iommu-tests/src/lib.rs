@@ -5,6 +5,7 @@
 
 mod ats;
 mod common;
+mod cover;
 mod domain;
 mod fail_closed;
 mod free_paths;

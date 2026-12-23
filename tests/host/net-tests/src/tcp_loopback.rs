@@ -49,7 +49,9 @@ fn own_address_byte_and_close() {
     let s = tcp::TcpHandle::accept(PORT).expect("accept");
     assert_eq!(c.send_data_with_yield(b"A", || panic!("local data waited for ARP")), 1);
     let mut buf = [0u8; 4];
-    assert_eq!(s.recv(&mut buf), 1, "the byte is there when send returns");
+    let mut remote = false;
+    assert_eq!(tcp::recv_labeled(s, &mut buf, &mut remote), 1, "the byte is there when send returns");
+    assert!(!remote, "an internal stream did not cross the wire");
     assert_eq!(buf[0], b'A');
     assert_eq!(s.send_data(b"BC"), 2);
     assert_eq!(c.recv(&mut buf), 2, "and the answer");

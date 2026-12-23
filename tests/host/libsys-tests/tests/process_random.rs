@@ -13,6 +13,15 @@ mod child;
 #[path = "../../../../crates/core/libsys/src/rand.rs"]
 mod weak;
 
+#[path = "../../../../crates/core/libsys/src/pure.rs"]
+#[allow(dead_code, reason = "the test reads part of the shared file")]
+mod pure;
+
+/// The page below has this reader's layout.
+fn vdso_layout_version() -> u32 {
+    azos_abi::vdso::VDSO_LAYOUT_VERSION
+}
+
 #[repr(C)]
 struct Page {
     prefix: [u8; 120],

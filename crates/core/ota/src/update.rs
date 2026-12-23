@@ -274,7 +274,7 @@ impl Refusal {
 /// First [`Refusal::code`] step. Lower steps belong to the package installer.
 pub const STEP_FIRST: u64 = 48;
 /// How many refusal steps there are, from [`STEP_FIRST`].
-pub const STEPS: u64 = 20;
+pub const STEPS: u64 = 21;
 
 fn u16_at(b: &[u8], o: usize) -> u16 {
     u16::from_le_bytes([b[o], b[o + 1]])
@@ -496,6 +496,10 @@ pub enum Apply {
     Switch = 2,
 }
 
+/// An open file of a [`Store`]. Wide enough for a capability handle (`azos_abi::cap::HandleWord`, which this module does not
+/// depend on): a store of the installer names its files by one, and its high bits carry the generation and the check.
+pub type FileHandle = usize;
+
 /// File-system streams, so a kernel of megabytes is never resident.
 pub trait Store {
     /// Stage checks this after admitting the manifest, switch after verifying and admitting the set.
@@ -504,21 +508,21 @@ pub trait Store {
         true
     }
     /// Open `path` for reading.
-    fn open_read(&mut self, path: &[u8]) -> Result<u32, IoErr>;
+    fn open_read(&mut self, path: &[u8]) -> Result<FileHandle, IoErr>;
     /// Read into `buf`; 0 at the end.
-    fn read(&mut self, h: u32, buf: &mut [u8]) -> Result<usize, IoErr>;
+    fn read(&mut self, h: FileHandle, buf: &mut [u8]) -> Result<usize, IoErr>;
     /// Create `path`, or empty it, and open it for writing.
-    fn open_write(&mut self, path: &[u8]) -> Result<u32, IoErr>;
+    fn open_write(&mut self, path: &[u8]) -> Result<FileHandle, IoErr>;
     /// Append `data`.
-    fn write(&mut self, h: u32, data: &[u8]) -> Result<(), IoErr>;
+    fn write(&mut self, h: FileHandle, data: &[u8]) -> Result<(), IoErr>;
     /// Close the file. On a write-back volume a successful write can still fail at close.
-    fn close(&mut self, h: u32) -> Result<(), IoErr>;
+    fn close(&mut self, h: FileHandle) -> Result<(), IoErr>;
     /// Delete the file at `path`.
     fn remove(&mut self, path: &[u8]) -> Result<(), IoErr>;
     /// The directory `path`, made if it is not there.
     fn ensure_dir(&mut self, path: &[u8]) -> Result<(), IoErr>;
-    /// The `index`-th name in `dir`, and its length. `None` past the last.
-    fn entry(&mut self, dir: &[u8], index: usize, name: &mut [u8; NAME_BUF]) -> Option<usize>;
+    /// The `index`-th name in `dir`, and its length. `None` past the last, never for a listing that failed.
+    fn entry(&mut self, dir: &[u8], index: usize, name: &mut [u8; NAME_BUF]) -> Result<Option<usize>, IoErr>;
 }
 
 /// The bundle, read in place. The stager copies each chunk before trusting it.
@@ -661,12 +665,20 @@ fn io(w: Io) -> impl Fn(IoErr) -> Refusal {
     move |_| Refusal::Io(w)
 }
 
+/// [`Store::entry`]. Canary `update-canary-listing`: a listing that fails has ended.
+fn entry<S: Store>(store: &mut S, dir: &[u8], index: usize, name: &mut [u8; NAME_BUF]) -> Result<Option<usize>, IoErr> {
+    match store.entry(dir, index, name) {
+        Err(_) if cfg!(feature = "update-canary-listing") => Ok(None),
+        r => r,
+    }
+}
+
 /// Remove every entry. Anything that will not unlink is an error: the directory holds only the set.
 fn clear_dir<S: Store>(store: &mut S, dir: &[u8]) -> Result<(), IoErr> {
     let mut name = [0u8; NAME_BUF];
     // Bounded: a store that keeps listing what it removed must not hang us.
     for _ in 0..4 * MAX_PARTS {
-        let Some(len) = store.entry(dir, 0, &mut name) else { return Ok(()) };
+        let Some(len) = entry(store, dir, 0, &mut name)? else { return Ok(()) };
         if len == 0 || len > NAME_LEN {
             return Err(IoErr::Io);
         }
@@ -879,10 +891,10 @@ pub fn verify_set<S: Store>(
         _ => return Err(Refusal::KernelSig),
     }
 
-    // The directory is the manifest and nothing else.
+    // The directory is the manifest and nothing else. One that cannot be listed to its end may hold more: refused.
     let mut name = [0u8; NAME_BUF];
     let mut i = 0;
-    while let Some(len) = store.entry(dir, i, &mut name) {
+    while let Some(len) = entry(store, dir, i, &mut name).map_err(io(Io::Read))? {
         let nm = &name[..len.min(NAME_BUF)];
         if nm != MARKER && !m.parts().any(|p| p.name() == nm) {
             return Err(Refusal::Extra);
@@ -937,6 +949,10 @@ pub fn boot_set<S: Store>(
     key: &impl TrustedKeys, w: &mut Work,
     image: impl FnOnce(&mut S, u8) -> Option<(Digest, u32)>,
 ) -> Result<Option<BootSet>, Refusal> {
+    // No slot holds the running kernel: only the volume's own files can go with it.
+    if matches!(running, crate::pure::RunningSlot::Unnamed(s) if s == meta.active_slot && meta.slot_sec_epoch(s) == 0 && !meta.refused) {
+        return Ok(None);
+    }
     let slot = running.confirmable().filter(|&s| s == meta.active_slot).ok_or(Refusal::LoaderSlot)?;
     let epoch = meta.slot_sec_epoch(slot);
     let Some(dir) = set_dir(slot).filter(|_| epoch != 0 && !cfg!(feature = "update-canary-root-files")) else {

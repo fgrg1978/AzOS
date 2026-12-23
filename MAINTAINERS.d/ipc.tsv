@@ -2,11 +2,11 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # ipc: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
 crates/core/{ipc,channel}/**	ipc
-crates/core/syscall/src/{fastpath,ipc_handlers,ipc_v2,ipc_deadline,ioring_ops,ioring_sqpoll,kcall,invoke}.rs	ipc
+crates/core/syscall/src/{fastpath,ipc_handlers,ipc_v2,ipc_deadline,ipc_fast_gate,ipc_path_count,ioring_ops,ioring_sqpoll,kcall,invoke}.rs	ipc
 kernel/src/call_task.rs	ipc
 tests/host/{ipc,ipc-fast}-tests/**	ipc
 Documentation/ipc.md	ipc
-userspace/tests/{ipctest,epsrv}/**	ipc
+userspace/tests/{ipctest,epsrv,ntest}/**	ipc
 kernel/src/boot/ipc/**	ipc
 tools/gate/rows/ipc.{sh,tsv,d/**}	ipc
 tools/gate/ci/area/ipc.sh	ipc

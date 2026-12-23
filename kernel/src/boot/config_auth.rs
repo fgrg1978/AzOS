@@ -9,6 +9,8 @@ use azos_config::{ConfigDecision, ConfigSigCheck, DeviceFloor};
 use azos_records::kprintln;
 use azos_topology::device_record::DeviceRecord;
 
+use azos_topology::floors::FloorKind;
+
 use super::topology::{read_whole, FileRead};
 
 /// `BOOT_INI_MAX_KB` bounds the whole file; a longer file is `TooLarge` before verification.
@@ -24,20 +26,21 @@ pub(crate) fn tail_writable() -> bool {
 
 /// The device record, or `None` if unavailable or invalid.
 pub(crate) fn read_device_record() -> Option<DeviceRecord> {
-    // Cache the boot’s device id; `write_floor` also updates this copy.
-    // SAFETY: boot hart only, before any other task exists.
-    unsafe {
-        if let Some(r) = DEVICE_RECORD {
-            return r;
-        }
-        let r = read_device_record_uncached();
-        DEVICE_RECORD = Some(r);
-        r
+    if let Some(r) = *DEVICE_RECORD.lock() {
+        return r;
     }
+    let r = read_device_record_uncached();
+    *DEVICE_RECORD.lock() = Some(r);
+    r
+}
+
+/// The record with its floor raised, as the device now holds it.
+pub(crate) fn note_floor_raised(rec: DeviceRecord) {
+    *DEVICE_RECORD.lock() = Some(Some(rec));
 }
 
 /// The whole device sector (the record and the boot counter beside it).
-fn read_device_sector() -> Option<[u8; 512]> {
+pub(crate) fn read_device_sector() -> Option<[u8; 512]> {
     if !tail_writable() {
         return None;
     }
@@ -61,7 +64,7 @@ pub(crate) fn boot_count() -> u64 {
         return 0;
     };
     let sector = azos_topology::device_record::bump_boot_count(&old, n);
-    let durable = crate::reserved_tail::write(crate::reserved_tail::DEVICE, &sector).is_ok()
+    let durable = crate::reserved_tail::write(crate::reserved_tail::Whole::Device, &sector).is_ok()
         && azos_drv_api::block::Durability::of(true, azos_drv_block::blkdev::flush())
             == azos_drv_api::block::Durability::Durable;
     if !durable {
@@ -71,8 +74,9 @@ pub(crate) fn boot_count() -> u64 {
     n
 }
 
-/// The device record as read this boot (`None` until the first read).
-static mut DEVICE_RECORD: Option<Option<DeviceRecord>> = None;
+/// The device record as read this boot (`None` until the first read). The boot-good path of sys-wdt
+/// raises its floor, so it is shared.
+static DEVICE_RECORD: azos_sync::SpinLock<Option<Option<DeviceRecord>>> = azos_sync::SpinLock::new(None);
 
 fn read_device_record_uncached() -> Option<DeviceRecord> {
     if !tail_writable() {
@@ -81,40 +85,6 @@ fn read_device_record_uncached() -> Option<DeviceRecord> {
     let mut sector = [0u8; 512];
     crate::reserved_tail::read(crate::reserved_tail::DEVICE, &mut sector).ok()?;
     DeviceRecord::decode(&sector)
-}
-
-/// `Rule::Durability` subject: the topology counter floor (`topology.rs`).
-pub(crate) const FLOOR_RECORD_TOPOLOGY: u32 = 1;
-/// `Rule::Durability` subject: the CONFIG.SIG counter floor (the device record).
-const FLOOR_RECORD_CONFIG: u32 = 2;
-
-/// An `Unsupported` flush is a `Rule::Durability` refusal; the boot continues with the old floor.
-pub(crate) fn floor_unconfirmed(record: u32, what: &str, from: u64, to: u64) {
-    azos_records::kwarn!("{} counter floor written ({} -> {}) but NOT claimed raised: the device has no \
-               cache control, durability unconfirmed; the floor stays {} for this boot (recorded)",
-        what, from, to, from);
-    azos_decision::record(azos_decision::Rule::Durability, azos_decision::Verdict::Refuse, record, [from, to, 1]);
-}
-
-/// Raise the floor after loading the config. A failed or unconfirmed flush leaves
-/// older signed files acceptable until the floor is durably raised.
-fn write_floor(rec: DeviceRecord, counter: u64) {
-    use azos_drv_api::block::Durability;
-    let new = DeviceRecord { floor: counter, ..rec };
-    let old = read_device_sector();
-    let wrote = azos_topology::device_record::floor_sector(old.as_ref(), &new)
-        .is_some_and(|sector| crate::reserved_tail::write(crate::reserved_tail::DEVICE, &sector).is_ok());
-    let verdict = if wrote { Durability::of(true, azos_drv_block::blkdev::flush()) } else { Durability::Failed };
-    match verdict {
-        Durability::Durable => {
-            // SAFETY: boot hart only (Phase G2).
-            unsafe { DEVICE_RECORD = Some(Some(new)); }
-            kprintln!("[CFG] config counter floor raised {} -> {}", rec.floor, counter);
-        }
-        Durability::Unconfirmed => floor_unconfirmed(FLOOR_RECORD_CONFIG, "[CFG] config", rec.floor, counter),
-        Durability::Failed => azos_records::kerr!("[CFG] WARNING: config counter floor NOT raised ({} -> {}): \
-                   the device sector could not be read or written; an older signed CONFIG.INI stays acceptable", rec.floor, counter),
-    }
 }
 
 /// Latch e-stop and record lost config authority; the flight recorder must already be armed.
@@ -176,11 +146,14 @@ pub(crate) fn load_signed_config() {
         azos_records::kwarn!("[CFG] /fat/CONFIG.INI is larger than BOOT_INI_MAX_KB = {} KiB (make config): \
                    refused unread", azos_limits::BOOT_INI_MAX_KB);
         ConfigSigCheck::TooLarge
+    } else if ini_read == FileRead::Failed {
+        ConfigSigCheck::Unreadable
     } else if n == 0 {
         ConfigSigCheck::NoIni
     } else {
         match read_whole(b"/fat/CONFIG.SIG", sig_buf) {
             FileRead::Absent => ConfigSigCheck::NoSig,
+            FileRead::Failed => ConfigSigCheck::Unreadable,
             // Longer than any sidecar: the wrong length.
             FileRead::TooLarge => ConfigSigCheck::BadFormat,
             FileRead::Read(sn) => match rec {
@@ -199,8 +172,8 @@ pub(crate) fn load_signed_config() {
                 azos_config::ConfigTrust::Verified => {
                     kprintln!("[CFG] /fat/CONFIG.SIG v2 verified (counter {}) — loaded {} entries",
                         counter, azos_config::cfg_count());
-                    if raise_floor {
-                        if let Some(r) = rec { write_floor(r, counter); }
+                    if raise_floor && rec.is_some() {
+                        super::floors::admit(FloorKind::Config, counter);
                     }
                     measured = Some(ini);
                 }

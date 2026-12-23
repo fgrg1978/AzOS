@@ -27,7 +27,7 @@ fn the_default_topology_limits_the_shells_jobs() {
 fn the_shell_row_survives_emit_and_parse() {
     let mut t = default_minimal();
     if azos_topology::builder::SSHD_ROW {
-        t.push_login(azos_topology::MaybeStr::from_bytes(b"alice"), &[[7u8; 32]]).unwrap();
+        t.push_login(azos_topology::MaybeStr::from_bytes(b"alice"), 1, &[[7u8; 32]]).unwrap();
     }
     let mut sched = String::new();
     emit_sched(&t, &mut sched).expect("SCHED.TOM");

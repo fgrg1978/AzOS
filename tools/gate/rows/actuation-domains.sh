@@ -174,7 +174,7 @@ rt_watchdog_record_row() { # <label> <isa: rv|arm> <extra features, comma-led or
     cp "$disk" "$img"
     if [ "$isa" = "rv" ]; then
         par_ready
-        "$QEMU" -machine virt -nographic -bios default -kernel "$KERNEL" -smp 2 \
+        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$KERNEL" -smp 2 \
             -global virtio-mmio.force-legacy=false \
             -drive file="$img",if=none,format=raw,id=hd0 \
             -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
@@ -295,7 +295,7 @@ rt_io_canary_row() { # <label> <isa: rv|arm>
         make_disk $AZOS_OUT/build/disk.img; cp $AZOS_OUT/build/disk.img "$img"
         kimg="$CI_LOG_DIR/${tag}-kernel.elf"; cp "$KERNEL" "$kimg"
         par_ready
-        "$QEMU" -machine virt -nographic -bios default -kernel "$kimg" -smp 2 \
+        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp 2 \
             -global virtio-mmio.force-legacy=false \
             -drive file="$img",if=none,format=raw,id=hd0 \
             -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
@@ -458,7 +458,7 @@ safe_mode_row() {
 
     safe_mode_boot() { # <log> <max-half-seconds> <stop-regex> [extra qemu args...]
         local out="$1" secs="$2" stop="$3"; shift 3
-        "$QEMU" -machine virt -nographic -bios default -kernel "$KERNEL" -no-reboot \
+        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$KERNEL" -no-reboot \
             -smp 4 -global virtio-mmio.force-legacy=false \
             -drive file="$disk",if=none,format=raw,id=hd0 \
             -device virtio-blk-device,drive=hd0 "$@" </dev/null >"$out" 2>&1 &
@@ -665,6 +665,15 @@ host_job host_canary_row "payload: write-ahead canary" behavior-tests payload-un
 host_job host_canary_row "payload: effect record canary" actuation-tests effect-issue-before-commit-canary a_served_payload_or_esc_write_runs_after_its_record
 host_job host_canary_row "esc: wheel channel canary" behavior-tests esc-wheel-channel-canary a_throttle_on_a_wheels_channel_is_refused
 host_job host_canary_row "esc: disarm print canary" behavior-tests esc-disarm-print-canary the_disarm_the_latch_runs_takes_no_console_lock
+host_job host_canary_row "esc: refused throttle kept canary" behavior-tests esc-write-failure-kept-canary refused_throttle_keeps_last
+host_job host_canary_row "esc: refused zero ignored canary" behavior-tests esc-zero-refusal-ignored-canary refused_zero_disarms_esc
+host_job host_canary_row "esc: unconfirmed disarm canary" behavior-tests esc-disarm-unconfirmed-canary refused_disarm_is_retried
+host_job host_canary_row "payload: refused write canary" behavior-tests payload-write-failure-ignored-canary refused_pump_off_keeps_on
+host_job host_canary_row "payload: unconfirmed stop canary" behavior-tests payload-stop-unconfirmed-canary pump_stop_retries_on_hold
+host_job host_canary_row "motor: refused setup canary" behavior-tests motor-init-ignores-setup-canary refused_channel_leaves_wheel_unwired
+host_job host_canary_row "motor: refused pin canary" behavior-tests motor-write-failure-ignored-canary refused_direction_preserves_pins
+host_job host_canary_row "ring-3 stop: unconfirmed canary" behavior-tests stop-unconfirmed-canary refused_zero_retries_then_latches
+host_job host_canary_row "motor: unlanded stop half canary" syscall-tests drivetrain-unlanded-stop-canary refused_half_stop_is_fault
 host_job host_canary_row "fence: breach stops providers canary" behavior-tests geofence-latch-only-canary a_breach_runs_the_providers_stops
 host_job host_canary_row "estop: release race canary" behavior-tests estop-release-race-canary a_release_does_not_clear_a_latch_taken_after_it_was_checked
 host_job host_canary_row "estop: standing command canary" behavior-tests cleared-at-canary a_standing_command_from_before_the_clear_is_not_reapplied
@@ -672,6 +681,11 @@ host_job host_canary_row "estop: stack canary once canary" behavior-tests stack-
 host_job host_canary_row "estop: unrecorded release canary" behavior-tests estop-unrecorded-canary a_release_build_with_no_recorder_refuses_and_keeps_the_latch
 host_job host_canary_row "payload: stop under latch canary" behavior-tests payload-latch-blocks-safe-canary a_payload_command_toward_safe_runs_under_the_latch
 host_job host_canary_row "esc: panic disarm enabled canary" behavior-tests esc-disarm-panic-enabled-canary panic_disarm_disables_outputs
+# The key that releases the stop: every build takes the volume's unsigned one; it is taken and no record says so.
+host_job host_canary_row "estop: unsigned key canary" behavior-tests operator-unsigned-key-canary release_build_never_asks_volume
+host_job host_canary_row "estop: unsigned key record canary" behavior-tests operator-unsigned-key-silent-canary unsigned_key_leaves_a_record
+# operator-volume-key-unbarred-canary: whoever spoils CAPS.SIG on the volume becomes the operator of a development build.
+host_job host_canary_row "estop: spoiled topology key canary" behavior-tests operator-volume-key-unbarred-canary spoiled_topology_bars_volume_key
 } # gate rows
 
 # gate-slot: host_cfg_row 140
@@ -683,6 +697,11 @@ host_job host_canary_row "estop: raced release code canary" behavior-tests relea
 host_job host_canary_row "effect gate: unserved stop canary" actuation-tests unserved-safe-canary a_safe_payload_effect_runs_even_when_no_provider_serves_its_kind
 # Effect leases (Kconfig EFFECT_LEASES, design: Documentation/design/effect-leases.md).
 # lease-never-expires-canary: a lapsed lease is never fired.
+host_job mutant_row "manager lost: give-up unheard canary" manager-lost-giveup-unheard
+host_job mutant_row "manager lost: failed start unheard canary" manager-lost-start-unheard
+host_job mutant_row "manager lost: nothing stopped canary" manager-lost-no-stop
+host_job mutant_row "manager lost: uncounted boot taken as counted canary" manager-lost-count-assumed
+host_job host_canary_row "manager lost: ignored canary" actuation-tests manager-lost-ignored-canary lost_manager_stops_actuators_first
 host_job host_canary_row "effect lease: never expires canary" actuation-tests lease-never-expires-canary a_lease_lapses_one_tick_after_its_period
 } # gate rows
 
@@ -750,8 +769,8 @@ host_job mutant_row "frame: task writes canary" cam-ring-reader-writes-task
 } # gate rows
 
 # gate-slot: host_cfg_row 880
-gate_rows_actuation_effect_tail_canary() {
-host_job host_canary_row "actuation: effect tail canary" actuation-tests canary-effect-tail-compared effect_payload_tail_is_ignored
+gate_rows_actuation_effect_permit_canary() {
+host_job host_canary_row "actuation: effect permit canary" actuation-tests effect-permit-ignored-canary a_payload_permit_is_refused
 } # gate rows
 
 # gate-slot: host_cfg_row 930
@@ -762,6 +781,7 @@ host_job host_canary_row "telemetry: flood canary" behavior-tests telemetry-ring
 
 # gate-slot: pid_max_dt_row 260
 gate_rows_sensor_robot_numbers_canary() {
+host_job mutant_row "sensor: unticked wheels published canary" wheel-zero-published
 host_job host_canary_row "sensor: robot numbers canary" behavior-tests robot-sensors-swap-canary the_robot_attaches_each_sensor_at_its_topology_number
 } # gate rows
 
@@ -847,6 +867,8 @@ host_job host_canary_row "effect gate: power cut canary" actuation-tests effect-
 # Kconfig EFFECT_IRREVERSIBLE_DURABLE: an unlink, a truncate and the OTA switch have a
 # durable record before they run. Each behaviour with the option on (the feature) and
 # off (the default build), and one canary per behaviour.
+host_job host_feature_row "image: foreign refusal count" actuation-tests "" exec_loop_coalesces_by_digest
+host_job host_feature_row "image: refusal without a recorder" actuation-tests "" inactive_recorder_owes_no_refusal
 host_job host_feature_row "irreversible: classes (option on)" actuation-tests effect-irreversible-durable every_delete_op_and_the_ota_switch_are_irreversible_and_nothing_else_is
 host_job host_feature_row "irreversible: durable on a full row (option on)" actuation-tests effect-irreversible-durable an_irreversible_record_is_durable_when_the_op_runs_on_a_full_row
 host_job host_feature_row "irreversible: power cut after the op (option on)" actuation-tests effect-irreversible-durable a_power_cut_after_the_op_keeps_an_irreversible_record
@@ -960,6 +982,49 @@ host_job host_canary_row "logger: rotation trust canary" behavior-tests durable-
 host_job host_canary_row "logger: stall cap canary" behavior-tests durable-stall-cap-canary a_stepped_over_number_holds_the_durable_mark
 host_job host_canary_row "logger: full mask canary" behavior-tests durable-full-mask-canary a_queue_seen_full_is_not_waited_for
 host_job host_canary_row "logger: own queue canary" behavior-tests durable-full-mask-canary an_effect_whose_queue_has_room_waits_for_it
+host_job host_canary_row "logger: ended file canary" actuation-tests log-gone-stays-canary an_ended_file_rotates
+host_job mutant_row "logger: ended write stays canary" log-gone-no-rotate
+host_job mutant_row "logger: ended sync stays canary" log-gone-sync-no-rotate
+host_job mutant_row "logger: rotation drops the record canary" log-gone-no-retry
+host_job mutant_row "logger: rotation unrecorded canary" log-gone-no-record
+host_job mutant_row "logger: rotation names no file canary" log-gone-wrong-serial
+host_job host_canary_row "logger: recorder names canary" actuation-tests recorder-names-open-canary a_recorder_name_is_refused
+host_job mutant_row "logger: refusal unrecorded canary" names-refusal-silent
+host_job mutant_row "logger: refusal flood canary" names-refusal-every
+host_job mutant_row "logger: name gate unset canary" names-gate-not-installed
+host_job mutant_row "logger: boot listing error canary" boot-list-error-ignored
+host_job mutant_row "logger: boot list by lowest canary" boot-list-lowest
+host_job mutant_row "logger: boot walk hole canary" boot-walk-no-hole
+host_job mutant_row "logger: wrapped hole canary" boot-wrap-hole-unchecked
+host_job mutant_row "logger: torn retry canary" log-gone-retry-tears
+host_job mutant_row "logger: rotations unbounded canary" log-rotations-unbounded
+host_job mutant_row "logger: open serial burned canary" log-open-serial-burned
+host_job mutant_row "logger: open failure unrecorded canary" log-open-fail-silent
+host_job mutant_row "logger: open no back-off canary" log-open-no-backoff
+host_job mutant_row "logger: header leaks handle canary" log-header-leaks-handle
+host_job mutant_row "logger: wrap notice repeats canary" log-wrap-notice-repeats
+host_job mutant_row "logger: state oldest copy canary" boot-state-oldest
+host_job mutant_row "logger: state ignored canary" boot-state-ignored
+host_job mutant_row "logger: state torn serial canary" boot-state-torn-serial
+host_job mutant_row "logger: state read error canary" boot-state-read-error-ok
+host_job mutant_row "logger: state no retry canary" boot-state-no-retry
+host_job mutant_row "logger: lost state released canary" boot-state-lost-released
+host_job mutant_row "logger: empty copy torn canary" boot-state-empty-torn
+host_job mutant_row "logger: walk lap jump canary" boot-walk-lap-jump
+host_job mutant_row "logger: state latch kept canary" stop-state-latch-kept
+host_job mutant_row "logger: state never written canary" stop-state-never
+host_job mutant_row "logger: state error lost canary" stop-state-error-lost
+host_job mutant_row "logger: state needs file canary" stop-state-needs-file
+host_job mutant_row "logger: state pin after canary" stop-state-pin-after
+host_job mutant_row "logger: state pin kept canary" stop-state-pin-kept
+host_job mutant_row "logger: state one copy canary" stop-state-one-copy
+host_job mutant_row "logger: state carry only canary" stop-state-carry-only
+host_job mutant_row "logger: state seq restarts canary" stop-state-seq-restarts
+host_job mutant_row "logger: state shutdown canary" stop-state-shutdown-writes
+host_job mutant_row "logger: state crc canary" stop-state-crc-unchecked
+host_job mutant_row "logger: state names ungated canary" names-state-ungated
+host_job mutant_row "stop-state: pending early canary" stop-state-pending-early
+host_job mutant_row "names-state: kernel write cuts canary" names-state-truncated
 } # gate rows
 
 # gate-slot: usb_limits_row 110
@@ -1001,6 +1066,7 @@ host_job subdir_host_canary_row "fs: seeded directory lent canary" y lend-seeded
 host_job subdir_host_canary_row "fs: subdirectory asked beneath the root canary" y beneath-root-canary subdir_mints_and_opens_beneath
 host_job subdir_host_canary_row "fs: minted tree never freed canary" y minted-tree-never-freed-canary last_close_frees_the_slot
 host_job subdir_host_canary_row "fs: minted tree kept at exit canary" y minted-exit-kept-canary exit_frees_minted_trees
+host_job subdir_host_canary_row "fs: minted trees past the share canary" y mint-share-ignored-canary one_domain_stops_at_share
 host_job subdir_host_canary_row "fs: stale covering mask canary" y stale-mask-canary stale_mask_is_rechecked
 host_job subdir_host_canary_row "fs: directory lent to any row canary" y lend-without-row-optin-canary lent_only_to_declaring_row
 } # gate rows
@@ -1078,7 +1144,7 @@ host_job zpool_host_row "aspace: late store, pool on" a_store_that_outlives_its_
 
 # gate-slot: domain_host_row 20
 gate_rows_domain_cap_child_handle_no_linux_personality() {
-# DOMAIN_CHILD_CAP is the Linux personality's: a build without it refuses the op.
+# DOMAIN_CHILD_CAP is for a caller that hosts a foreign program: a build with neither personality option refuses the op.
 host_job host_generic_row "domain cap: child handle, no Linux personality" without_the_personality_a_domain_handle_comes_only_from_a_spawn virtio-snd,board-io
 } # gate rows
 
@@ -1086,6 +1152,8 @@ host_job host_generic_row "domain cap: child handle, no Linux personality" witho
 gate_rows_domain_cap_child_handle_foreign_entry() {
 host_job host_generic_row "domain cap: child handle, foreign entry" a_foreign_runtime_thread_is_given_its_childs_handle \
     virtio-snd,personality-linux,board-io,personality-foreign
+host_job host_generic_row "domain cap: child handle, foreign entry, no Linux personality" a_foreign_runtime_thread_is_given_its_childs_handle \
+    virtio-snd,board-io,personality-foreign
 } # gate rows
 
 # gate-slot: domain_host_row 190
@@ -1424,7 +1492,7 @@ gate_rows_gate_fails_closed_scenario() {
 
         local baseline_log="$CI_LOG_DIR/gate-baseline.log"
         rm -f "$baseline_log"
-        "$QEMU" -machine virt -nographic -bios default -kernel "$k1" \
+        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$k1" \
             -smp 4 -global virtio-mmio.force-legacy=false \
             -drive file="$d1",if=none,format=raw,id=hd0 \
             -device virtio-blk-device,drive=hd0 >"$baseline_log" 2>&1 &
@@ -1462,7 +1530,7 @@ gate_rows_gate_fails_closed_scenario() {
 
         local skip_log="$CI_LOG_DIR/gate-skip.log"
         rm -f "$skip_log"
-        "$QEMU" -machine virt -nographic -bios default -kernel "$k2" \
+        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$k2" \
             -smp 4 -global virtio-mmio.force-legacy=false \
             -drive file="$d2",if=none,format=raw,id=hd0 \
             -device virtio-blk-device,drive=hd0 >"$skip_log" 2>&1 &
@@ -1826,7 +1894,7 @@ gate_rows_latch_survives_reboot_scenario() {
                 -kernel "$kern" -global virtio-mmio.force-legacy=false)
         else
             if ! kbuild "qemu,use-robot,estop-latch-smoke"; then return; fi
-            vm=("$QEMU" -machine virt -nographic -bios default -kernel "$KERNEL" -smp 2)
+            vm=("$QEMU_RV" -machine virt -nographic -bios default -kernel "$KERNEL" -smp 2)
         fi
         # A fresh image: earlier rows write to the shared disk image, and a
         # latching record they left would let boot 2 restore the latch with no
@@ -1949,6 +2017,103 @@ gate_rows_estop_ingress_eth_scenario() {
         rm -f "$kern" "$CI_LOG_DIR/${tag}"-*.log
     }
     par "aarch64: e-stop ingress over raw Ethernet" estop_ingress_eth_scenario
+
+    # The key that releases the stop is the signed topology's. The volume's CAPS.TOM gets an `[operator]` section and is
+    # signed again; /fat/OPERATOR.PUB, unsigned, holds another key. The robot is latched over the ingress and the operator's
+    # warrant is sent (tools/gate/estop_inject.py `--sequence release`: stale, forged and repeated warrants are refused too).
+    #   signed: the station signs with the topology's key: the latch is released. A boot that asks for the topology before it
+    #           is installed takes the volume's key (a development build) or none (any other): red;
+    #   loose:  the station signs with the volume's key: the right warrant leaves the robot latched. Such a boot releases it: red.
+    operator_key_row() { # operator_key_row <rv|arm|x86> <signed|loose>
+        local isa="$1" mode="$2" name label tag cfg kern img work base topo disk seen estop_why topo_pub other
+        local ESTOP_IN_ISA="$1" ESTOP_IN_IMG ESTOP_IN_PRIV
+        case "$isa" in rv) name=riscv64 ;; arm) name=aarch64 ;; *) name=x86_64 ;; esac
+        label="$name: signed operator key releases the stop"
+        [ "$mode" = loose ] && label="$name: unsigned operator key releases nothing"
+        printf "  %-26s" "${label}..."
+        tag="opkey-$isa-$mode"; work="$ROW_DIR/$tag"; cfg="$work/kernel.config"; kern="$work/kernel"; img="$work/disk.img"
+        mkdir -p "$work/keys"
+        case "$isa" in
+            rv)  base="$ROBOT_PRIMARY_CONFIG"; disk="$AZOS_OUT/build/disk-sh.img" ;;
+            arm) base="$ROBOT_AARCH64_CONFIG"; disk="$AZOS_OUT/build/disk-aarch64-sh.img" ;;
+            *)   base="$REPO_ROOT/config/defconfigs/${GATE_ROBOT_DEFC_X86}.config"; disk="$AZOS_OUT/build/disk-x86_64.img" ;;
+        esac
+        { cat "$base"; printf '%s\n' CONFIG_ESTOP_INGRESS=y CONFIG_ESTOP_INGRESS_ETH=y; } >"$cfg"
+        if ! (cd "$REPO_ROOT" && KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1) \
+            || ! grep -q '^CONFIG_ESTOP_INGRESS_ETH=y' "$cfg" || ! grep -q '^CONFIG_ESTOP_INGRESS_RELEASE=y' "$cfg" \
+            || ! grep -qE '^CONFIG_TOPOLOGY_SOURCE_SIGNED_(OR_BUILTIN|REQUIRED)=y' "$cfg"; then
+            bad; echo "      $cfg: olddefconfig lost the ingress, its release or the signed topology"; return
+        fi
+        case "$isa" in
+            rv)  KCONFIG_CONFIG="$cfg" kbuild "qemu" && cp "$KERNEL" "$kern" ;;
+            arm) AARCH64_CONFIG="$cfg" a64_kbuild "qemu" && cp "$A64_IMG" "$kern" ;;
+            *)   X86_KBUILD_OUT="$AZOS_OUT/build/kernel-x86_64-opkey.elf" \
+                 X86_KBUILD_ARGS="X86_64_DEFCONFIG=$cfg X86_64_KCONFIG=$AZOS_OUT/build/x86_64-opkey.config X86_64_TARGET_DIR=$AZOS_OUT/target/x86_64-opkey X86_64_IMG=$AZOS_OUT/build/kernel-x86_64-opkey.elf" \
+                 x86_kbuild "" "$kern" ;;
+        esac || { bad; echo "      the $name kernel with the ingress did not build"; return; }
+        if [ "$isa" = x86 ]; then
+            if volume_stale "$disk.pristine" "$AZOS_OUT/build/x86_64"; then rm -f "$disk"; make_disk "$disk"; fi
+        elif [ ! -f "$disk.pristine" ]; then
+            rm -f "${disk%-sh.img}-drvbase.img" "$disk"; make_disk "$disk"
+        fi
+        cp "$disk.pristine" "$img"
+        # The station's key pair, its public half as the volume's unsigned key; and one nobody signs with.
+        if ! operator_key_provision "$img" "$work/keys" \
+            || ! python3 - "$work/keys" <<'PYEOF'
+import sys
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+other = Ed25519PrivateKey.from_private_bytes(bytes([0x38] * 32)).public_key().public_bytes_raw()
+open(f"{sys.argv[1]}/other_pub.bin", "wb").write(other)
+PYEOF
+        then bad; echo "      could not make the operator keys"; return; fi
+        ESTOP_IN_PRIV="$work/keys/operator_priv.bin"
+        topo_pub="$work/keys/operator_pub.bin"; other="$work/keys/other_pub.bin"
+        if [ "$mode" = loose ]; then topo_pub="$work/keys/other_pub.bin"; other="$work/keys/operator_pub.bin"; fi
+        par_shared "make topo-volume" || return 1
+        if ! make topo-volume TOPO_IMAGE="$img" TOPO_ISA="$name" TOPO_KCONFIG_RISCV64="$cfg" TOPO_KCONFIG_AARCH64="$cfg" \
+                TOPO_KCONFIG_X86_64="$cfg" >"$work/topo.log" 2>&1; then
+            bad; echo "      make topo-volume failed; log kept: $work/topo.log"; return
+        fi
+        topo="$work/CAPS.TOM"
+        if ! mcopy -n -i "$img" ::CAPS.TOM "$topo" \
+           || ! printf '\n[operator]\npubkey = "%s"\n' "$(od -An -v -tx1 "$topo_pub" | tr -d ' \n')" >>"$topo" \
+           || ! python3 tools/sign/gen_config_sig.py "$topo" --priv tools/keys/test_priv.bin --out "$work/CAPS.SIG" >/dev/null \
+           || ! mcopy -o -i "$img" "$topo" ::CAPS.TOM || ! mcopy -o -i "$img" "$work/CAPS.SIG" ::CAPS.SIG \
+           || ! mcopy -o -i "$img" "$other" ::OPERATOR.PUB; then
+            bad; echo "      could not put the operator's key into the volume's signed topology"; return
+        fi
+        ESTOP_IN_IMG="$img"
+        par_ready
+        estop_ingress_eth_boot release "$kern" "$work/$tag-boot.log" "$work/$tag-station.log"
+        seen=""
+        grep -aqF "[TOPO] source: signed /fat/CAPS.TOM" "$work/$tag-boot.log" || seen="the volume's topology was not the one installed"
+        grep -aqF "[ESTOP] operator release authority provisioned from signed topology" "$work/$tag-boot.log" \
+            || [ -n "$seen" ] || seen="the topology's key was not installed"
+        grep -aqF "/fat/OPERATOR.PUB loaded" "$work/$tag-boot.log" && seen="the volume's unsigned key was installed"
+        grep -aqF "read the topology before it was installed" "$work/$tag-boot.log" && seen="a boot step read the topology before its install"
+        if [ -z "$seen" ] && [ "$mode" = signed ]; then
+            seen="$estop_why"
+        elif [ -z "$seen" ]; then
+            # The station's last word: a stop latched, and the warrant that is right in every other way did nothing.
+            grep -aqE "estop-inject: FAIL the operator's warrant for arming [0-9]+ did not release the latch" "$work/$tag-station.log" \
+                && grep -aqF "did not verify (BadOrReplayedProof)" "$work/$tag-boot.log" \
+                && ! grep -aqF "[ESTOP-IN] RELEASE verified" "$work/$tag-boot.log" \
+                || seen="the volume's key released the stop, or the boot never got that far"
+        fi
+        if [ -n "$seen" ]; then
+            bad; echo "      $seen:"
+            grep -a "estop-inject" "$work/$tag-station.log" | sed "s|^|        |"
+            grep -aE "\[TOPO\] (source|REFUSED|WARNING)|\[ESTOP\]|ESTOP-IN\]|panic" "$work/$tag-boot.log" | tr -d '\r' | sed -n '1,14p' | sed "s|^|        |"
+            echo "      logs kept: $work"; return
+        fi
+        ok; rm -rf "$work"
+    }
+    par "riscv64: signed operator key releases the stop" operator_key_row rv signed
+    par "aarch64: signed operator key releases the stop" operator_key_row arm signed
+    par "x86_64: signed operator key releases the stop" operator_key_row x86 signed
+    par "riscv64: unsigned operator key releases nothing" operator_key_row rv loose
+    par "aarch64: unsigned operator key releases nothing" operator_key_row arm loose
+    par "x86_64: unsigned operator key releases nothing" operator_key_row x86 loose
 } # gate rows
 
 # gate-slot: lx_module_row 160
@@ -1965,7 +2130,7 @@ gate_rows_rcfence_row() {
 # call: `rc_feed_byte` (SBUS frames) and `gps_feed_byte` (a GGA sentence).
 #
 #   failsafe  1 s of good frames, then frames with the receiver's failsafe
-#             bit: PASS = the kernel's `[RC] link lost (receiver failsafe) —
+#             bit, on a drone armed on the ground (no other type arms): it is disarmed first. PASS = the kernel's `[RC] link lost (receiver failsafe) —
 #             e-stop latched (SAFETY_ESTOP action 12 detail 0)` and the
 #             probe's `[RCSMOKE] PASS failsafe` (latched, record read back off
 #             the flight recorder);
@@ -1984,8 +2149,18 @@ gate_rows_rcfence_row() {
 # computed and ignored), `rc-stick-canary` (the sticks never reach the
 # arbiter), `fence-arm-canary` (the boot never arms the fence). A canary that
 # fails to build is its own FAIL line (compile-error bucket).
-rcfence_row() { # rcfence_row <label> <isa: rv|arm> <features> <property: failsafe|stick|fence> <expect: PASS|FAIL>
-    local label="$1" isa="$2" feats="$3" prop="$4" expect="$5"
+# `stall` is one flight with three losses (loop_stall_smoke_task): the receiver goes silent -> return to launch, the wheel loop
+# stands still -> a landing with the ESCs up that no clock ends, the receiver's kill switch -> disarmed, cut and latched. Its canary is the same kernel with
+# the image's stall bounds taken back (`canary=stall-bounds-unset`), as if nothing had set them.
+# `fence-land` is the fence on a drone in flight (drone_fence_flight): a silent receiver, the breach landing the drone with its motors on, past
+# a disarm asked for in the air, and no arm outside once it is disarmed.
+# ESTOP_STALL_FLIGHT_MS is the widest: a late tick of a loaded emulator is not a dead loop.
+rcfence_row() { # rcfence_row <label> <isa: rv|arm> <features> <property: failsafe|stick|fence|fence-land|stall> <expect: PASS|FAIL> [cmdline]
+    local label="$1" isa="$2" feats="$3" prop="$4" expect="$5" kernel_line=""
+    case "$prop" in
+        fence)       kernel_line='[SAFETY] geofence breach' ;;
+        fence-land)  prop=fence; kernel_line='[SAFETY] geofence breach — landing (' ;;
+    esac
     if [ "$isa" = rv ]; then kbuild "$feats" || return; fi
     printf "  %-26s" "${label}..."
     mkdir -p "$CI_LOG_DIR"
@@ -1998,7 +2173,7 @@ rcfence_row() { # rcfence_row <label> <isa: rv|arm> <features> <property: failsa
         cp $AZOS_OUT/build/disk-ipctest.img.pristine "$disk"
         kimg="$CI_LOG_DIR/${slug}-kernel.elf"; cp "$KERNEL" "$kimg"
         par_ready
-        "$QEMU" -machine virt -nographic -bios default -smp 4 -kernel "$kimg" \
+        "$QEMU_RV" -machine virt -nographic -bios default -smp 4 -kernel "$kimg" \
             -global virtio-mmio.force-legacy=false \
             -drive file="$disk",if=none,format=raw,id=hd0 \
             -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
@@ -2006,14 +2181,14 @@ rcfence_row() { # rcfence_row <label> <isa: rv|arm> <features> <property: failsa
         if ! a64_kbuild "$feats"; then
             bad; echo "      the aarch64 kernel (--features $feats) did not build"; return
         fi
-        if ! make $AZOS_OUT/build/disk-aarch64-ipctest.img >/dev/null 2>&1; then
+        if ! logged make $AZOS_OUT/build/disk-aarch64-ipctest.img; then
             bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-ipctest.img"; return
         fi
         cp $AZOS_OUT/build/disk-aarch64-ipctest.img "$disk"
         kimg="$CI_LOG_DIR/${slug}-kernel.img"; cp "$A64_IMG" "$kimg"
         par_ready
         "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 4 -nographic \
-            -kernel "$kimg" -global virtio-mmio.force-legacy=false \
+            -kernel "$kimg" ${6:+-append "$6"} -global virtio-mmio.force-legacy=false \
             -drive file="$disk",if=none,format=raw,id=hd0 \
             -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
     fi
@@ -2033,12 +2208,12 @@ rcfence_row() { # rcfence_row <label> <isa: rv|arm> <features> <property: failsa
         bad; echo "      the kernel stopped:"; grep -aiE -m3 'panic|\[FATAL\]|AARCH64-TRAP' "$clean" | sed 's/^/      /'
         echo "      log kept: $log"; return
     fi
-    local verdict kernel_line=""
+    local verdict
     verdict="$(grep -a "^\[RCSMOKE\] \(PASS\|FAIL\) \($prop\|setup\):" "$clean" | sed -n 1p)"
     case "$prop" in
         failsafe) kernel_line='[RC] link lost (receiver failsafe) — e-stop latched (SAFETY_ESTOP action 12 detail 0)' ;;
         stick)    kernel_line='[ENVELOPE] refused: asked (100,100) applied (80,80)' ;;
-        fence)    kernel_line='[SAFETY] geofence breach' ;;
+        stall)    kernel_line='[RC] kill switch — e-stop latched (SAFETY_ESTOP action 13' ;;
     esac
     if [ -z "$verdict" ]; then
         bad; echo "      no [RCSMOKE] $prop verdict within the timeout:"
@@ -2064,17 +2239,24 @@ rcfence_row() { # rcfence_row <label> <isa: rv|arm> <features> <property: failsa
         bad; echo "      the canary did not fail its check: $verdict"; echo "      log kept: $log"
     fi
 }
-par_row rcfence_row "rc: link loss latches the e-stop (rv)"     rv  "qemu,rc-failsafe-smoke"  failsafe PASS
-par_row rcfence_row "rc: link-loss canary (rv)"                 rv  "qemu,rc-failsafe-canary" failsafe FAIL
+# A drone names both bounds; no other type arms for flight.
+local drone="CONFIG_ROBOT_DRONE=y,CONFIG_ESTOP_STALL_FLIGHT_MS=1000"
+par_row rcfence_row "rc: link loss latches the e-stop (rv)"     rv  "qemu,rc-failsafe-smoke,$drone,CONFIG_RC_FAILSAFE_ESTOP=y"  failsafe PASS
+par_row rcfence_row "rc: link-loss canary (rv)"                 rv  "qemu,rc-failsafe-canary,$drone,CONFIG_RC_FAILSAFE_ESTOP=y" failsafe FAIL
 par_row rcfence_row "rc: sticks bounded by the envelope (rv)"   rv  "qemu,rc-stick-smoke"     stick    PASS
 par_row rcfence_row "rc: stick canary (rv)"                     rv  "qemu,rc-stick-canary"    stick    FAIL
 par_row rcfence_row "geofence: outside refuses motors (rv)"     rv  "qemu,fence-refuse-smoke" fence    PASS
 par_row rcfence_row "geofence: no-fence canary (rv)"                 rv  "qemu,fence-arm-canary"   fence    FAIL
-par_row rcfence_row "rc: link loss latches the e-stop (arm)"    arm "qemu,rc-failsafe-smoke"  failsafe PASS
-par_row rcfence_row "rc: link-loss canary (arm)"                arm "qemu,rc-failsafe-canary" failsafe FAIL
+par_row rcfence_row "rc: link loss latches the e-stop (arm)"    arm "qemu,rc-failsafe-smoke,$drone,CONFIG_RC_FAILSAFE_ESTOP=y"  failsafe PASS
+par_row rcfence_row "rc: link-loss canary (arm)"                arm "qemu,rc-failsafe-canary,$drone,CONFIG_RC_FAILSAFE_ESTOP=y" failsafe FAIL
+# ESTOP_STALL_FLIGHT_MS is the widest: a late tick of a loaded emulator is not a dead flight loop.
+local stall="qemu,loop-stall-smoke,$drone,CONFIG_RC_FAILSAFE_ESTOP=n"
+par_row rcfence_row "rc: silence, stalled wheels, kill switch (arm)"        arm "$stall" stall PASS
+par_row rcfence_row "rc: silence, stalled wheels, kill switch canary (arm)" arm "$stall" stall FAIL "canary=stall-bounds-unset"
 par_row rcfence_row "rc: sticks bounded by the envelope (arm)"  arm "qemu,rc-stick-smoke"     stick    PASS
 par_row rcfence_row "rc: stick canary (arm)"                    arm "qemu,rc-stick-canary"    stick    FAIL
 par_row rcfence_row "geofence: outside refuses motors (arm)"    arm "qemu,fence-refuse-smoke" fence    PASS
+par_row rcfence_row "geofence: a drone outside lands, motors on (arm)" arm "qemu,fence-refuse-smoke,$drone" fence-land PASS
 par_row rcfence_row "geofence: no-fence canary (arm)"                arm "qemu,fence-arm-canary"   fence    FAIL
 
 # Off compiles out: the robot QEMU config with RC_INPUT=n and GEOFENCE=n,
@@ -2230,3 +2412,135 @@ host_job kani_estop_canary_row "kani estop canary: release gap" estop-ingress-re
     the_judge_hands_out_a_release_only_latched_with_the_option_and_once_per_gap
 } # gate rows
 
+# gate-slot: safety_core_trace 20
+gate_rows_handles_decoder_mutants() {
+host_job mutant_row "handles: a handler cuts the word canary" handle-handler-low-half
+host_job mutant_row "handles: hosted admit cuts the word canary" handle-admit-low-half
+host_job mutant_row "handles: a forged type is served canary" handle-forged-type-served
+host_job mutant_row "handles: hosted admit ignores the kind canary" handle-admit-kind-ignored
+} # gate rows
+
+# gate-slot: host_cfg_row 362
+gate_rows_handles_mask_host_rows() {
+handle_mask_host_row() {
+    local label="$1" feature="$2" filter="${3:-returned_handle_opens_in_domain}" out cfg="$ROW_DIR/handle-mask.config"
+    ci_tier_skips "$label" && return 0
+    printf "  %-26s" "${label}..."
+    cap_mask_cfg "$LX_ROBOT_PRIMARY_CONFIG" "$cfg" || { bad; return; }
+    KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/syscall-mask-${feature:-plain}" \
+        host_cargo out "$REPO_ROOT/tests/host/syscall-tests" test --release ${feature:+--features "$feature"} -- "$filter"
+    if [ -n "$feature" ]; then
+        if echo "$out" | qgrep -qE 'test result: FAILED\. 0 passed; 1 failed'; then ok; return; fi
+    elif echo "$out" | qgrep -qE 'test result: ok\. 1 passed; 0 failed'; then ok; return
+    fi
+    bad; echo "$out" | grep -m6 -E '^error|test result|panicked at' | sed 's/^/      /'
+}
+host_job handle_mask_host_row "handles: masked syscall return" ""
+host_job handle_mask_host_row "handles: skipped seal canary" cap-seal-skipped-canary
+host_job handle_mask_host_row "handles: cross-Domain handler words" "" foreign_words_in_every_handler
+host_job handle_mask_host_row "handles: receiver word" "" received_handle_matches_receiver
+host_job handle_mask_host_row "handles: masked derive receipt" "" derive_returns_copy_identity
+host_job handle_mask_host_row "handles: masked derive reply rollback" "" derive_reply_fault_releases_copy
+host_job handle_mask_host_row "handles: masked startup roles" "" roles_are_sealed_per_child
+host_job handle_mask_host_row "handles: masked IRQ binding" "" delegated_binding_acks
+host_job handle_mask_host_row "handles: skipped IRQ seal canary" cap-seal-skipped-canary delegated_binding_acks
+} # gate rows
+
+# gate-slot: host_cfg_row 185
+gate_rows_estop_races_canaries() {
+host_job host_canary_row "payload: stop after check canary" behavior-tests payload-no-look-canary payload_stop_after_check
+host_job host_canary_row "payload: stop and release canary" behavior-tests payload-no-look-canary payload_stop_and_release
+host_job host_canary_row "estop: write look canary" behavior-tests stop-look-skipped-canary write_then_fence_then_look
+host_job host_canary_row "motor: stop after check canary" behavior-tests stop-look-skipped-canary wheel_stop_after_check
+host_job host_canary_row "motor: stop and release canary" behavior-tests stop-look-skipped-canary wheel_stop_and_release
+host_job host_canary_row "motor: stale arming canary" behavior-tests stale-arming-canary old_arming_reads_as_stop
+host_job host_canary_row "motor: loop read canary" behavior-tests stale-arming-canary loop_reads_every_stop
+host_job host_canary_row "esc: stop after check canary" behavior-tests esc-no-look-canary esc_stop_after_check
+host_job host_canary_row "esc: arm across stop canary" behavior-tests esc-arm-recheck-canary arm_across_stop_release
+host_job host_canary_row "estop: stamp spend order canary" actuation-tests estop-spend-after-hooks-canary release_inside_stop_keeps_stamp
+host_job host_canary_row "estop: stop device fence canary" actuation-tests estop-stop-unfenced-canary stop_fences_before_providers
+host_job host_canary_row "speculative: chain across stop canary" actuation-tests spec-chain-survives-stop-canary chain_held_across_stop_dropped
+host_job host_canary_row "speculative: sweep stopped chain canary" actuation-tests spec-chain-survives-stop-canary sweep_drops_stopped_chain
+host_job host_canary_row "receipt: before the op canary" actuation-tests receipt-before-op-canary receipt_follows_the_op
+host_job host_canary_row "receipt: unlanded op canary" actuation-tests receipt-before-op-canary unlanded_op_no_receipt
+host_job host_canary_row "estop: interrupt latch canary" actuation-tests isr-latch-skipped-canary isr_latch_holds
+host_job mutant_row "watchdog: stalled loop stops nothing canary" watchdog-act-lost
+host_job mutant_row "watchdog: second CPU stops nothing canary" watchdog-peer-act-lost
+host_job mutant_row "watchdog: stall bound not kept canary" watchdog-bounds-lost
+host_job mutant_row "watchdog: fed over a stall canary" watchdog-fed-while-stalled
+host_job mutant_row "watchdog: no landing asked canary" watchdog-land-lost
+host_job mutant_row "watchdog: wheels kept under a dead flight loop canary" watchdog-ground-kept
+host_job mutant_row "watchdog: robot sets no bounds canary" watchdog-robot-unwatched
+host_job mutant_row "motor: exec leaves the wheel turning canary" exec-wheel-keeps-turning
+host_job mutant_row "motor: ring drive after the exec's stop canary" exec-late-ring-drive
+host_job mutant_row "motor: lost commander not reported canary" commander-loss-unsaid
+host_job mutant_row "motor: drive past a taken capability stays canary" motor-late-drive-kept
+host_job mutant_row "motor: drive of an ended task stays canary" motor-late-drive-of-ended-kept
+host_job mutant_row "motor: commit past a taken capability stays canary" motor-late-commit-kept
+host_job mutant_row "motor: ring drive after the exit's stop canary" exit-late-ring-drive
+host_job mutant_row "fence: drone does not land canary" geofence-land-ignored
+host_job mutant_row "fence: any robot lands canary" geofence-land-any-type
+host_job mutant_row "fence: landing holds nothing canary" geofence-land-no-hold
+host_job mutant_row "fence: no landing asked canary" geofence-land-no-request
+host_job mutant_row "fence: holds stay after the landing canary" geofence-land-no-lift
+host_job mutant_row "fence: holds lift too early canary" geofence-lift-early
+host_job mutant_row "fence: landing recorded as a latch canary" geofence-land-record-latch
+host_job mutant_row "fence: landing recorded each tick canary" geofence-land-repeats-record
+host_job mutant_row "landing: a stall end lifts its holds canary" landing-hold-lifted-by-stall
+host_job mutant_row "fence: longitude not scaled canary" fence-longitude-unscaled
+host_job mutant_row "fence: long way round the antimeridian canary" fence-antimeridian-long-way
+host_job mutant_row "safety: tilt limit ten times wide canary" tilt-tenfold
+host_job mutant_row "drone: both sticks land it canary" lean-capped-per-axis
+host_job mutant_row "drone: tilt read from thrust canary" drone-tilt-by-accelerometer
+host_job mutant_row "drone: tilt read from roll alone canary" drone-tilt-roll-alone
+host_job mutant_row "drone: doubt lands a stick flight canary" drone-doubt-takes-the-pilot
+host_job mutant_row "drone: first level lands a stick flight canary" drone-first-level-lands
+host_job mutant_row "drone: spun up on the ground canary" drone-spun-up-on-ground
+host_job mutant_row "drone: overturned keeps its motors canary" drone-overturned-spins
+host_job mutant_row "drone: cut while it tumbles canary" drone-overturned-moving
+host_job mutant_row "drone: a battery sag lands it canary" drone-sag-lands
+host_job mutant_row "drone: steep lean read as a fall canary" drone-descent-reads-as-fall
+host_job mutant_row "drone: lost link spins it up canary" drone-link-loss-on-ground
+host_job mutant_row "drone: contained panic lands nothing canary" drone-panic-unlanded
+host_job mutant_row "esc: full recorder read as a dead ESC canary" esc-full-recorder-fails
+host_job mutant_row "esc: raise with no record canary" esc-full-recorder-unrecorded
+host_job mutant_row "esc: no descent on a full recorder canary" esc-full-recorder-no-descent
+host_job mutant_row "drone: degrade cuts the motors canary" drone-motors-capped
+host_job mutant_row "drone: e-stop does not cut canary" drone-estop-ignored
+host_job mutant_row "drone: rule taken by every robot canary" drone-wheels-uncut
+host_job mutant_row "drone: degrade order not landed canary" drone-degrade-unlanded
+host_job mutant_row "drone: low confidence not landed canary" drone-doubt-unlanded
+host_job mutant_row "drone: sensor verdict thrown away canary" drone-verdict-unread
+host_job mutant_row "drone: one pass lands it canary" drone-verdict-first-pass
+host_job mutant_row "drone: no landing asked canary" drone-landing-unasked
+host_job mutant_row "drone: a cause recorded each pass canary" drone-landing-each-pass-recorded
+host_job mutant_row "drone: arms outside its fence canary" drone-arms-outside
+host_job mutant_row "drone: arms into a landing canary" drone-arms-degraded
+host_job mutant_row "drone: arm refused in the air canary" drone-refusal-disarms
+host_job mutant_row "drone: arm gate asks the latch alone canary" drone-arm-gate-latch-only
+host_job mutant_row "drone: enforcer never lands it canary" drone-pass-uncalled
+host_job mutant_row "flight: armed under a stop canary" flight-stays-armed-under-stop
+host_job mutant_row "flight: a stop read as a failure canary" flight-stop-read-as-failure
+host_job mutant_row "flight: ended failure bars the release canary" flight-failure-held-on-ground
+host_job host_canary_row "estop: interrupt latch hooks canary" actuation-tests isr-hooks-lost-canary isr_latch_hooks_at_release
+host_job host_canary_row "estop: write permit canary" behavior-tests stop-look-skipped-canary permit_older_than_arming
+host_job host_canary_row "motor: permit before entry canary" behavior-tests stop-look-skipped-canary wheel_permit_before_entry
+host_job host_canary_row "estop: write preempted canary" behavior-tests write-preemptible-canary write_and_look_not_preempted
+host_job host_canary_row "payload: outputs claimed canary" behavior-tests payload-unclaimed-canary payload_outputs_claimed
+host_job host_canary_row "esc: channels claimed canary" behavior-tests esc-unclaimed-canary esc_channels_claimed
+host_job host_canary_row "speculative: stop between steps canary" actuation-tests spec-chain-survives-stop-canary stop_between_commit_steps
+host_job host_canary_row "estop: release during stall canary" actuation-tests isr-latch-keeps-number-canary release_during_stall_refused
+host_job host_canary_row "estop: stop holds lifted canary" actuation-tests stop-holds-kept-canary release_lifts_stop_holds
+host_job host_canary_row "estop: stall holds canary" actuation-tests stop-holds-kept-canary stall_keeps_holds_until_beat
+host_job host_canary_row "watchdog: flight stall canary" actuation-tests stall-cuts-flight-canary ground_stall_in_flight_lands
+host_job host_canary_row "watchdog: unarmed flight canary" actuation-tests flight-unarmed-judged-canary disarmed_flight_not_judged
+host_job host_canary_row "watchdog: ground stall unarmed canary" actuation-tests flight-unarmed-judged-canary ground_stall_unarmed_cuts
+host_job host_canary_row "estop: landing holds canary" actuation-tests ground-hold-skipped-canary landing_holds_ground_outputs
+host_job host_canary_row "estop: flusher stall record canary" actuation-tests stall-record-in-tick-canary flusher_pass_records_stall
+host_job host_canary_row "motor: held wheel released canary" syscall-tests held-reheld-canary brake_after_release_unheld
+host_job host_canary_row "motor: ground hold lifted canary" syscall-tests held-reheld-canary ground_hold_lift_unheld
+host_job host_canary_row "motor: lift in containment canary" syscall-tests held-reheld-canary lift_in_containment_unheld
+host_job host_canary_row "motor: stop after unhold canary" syscall-tests held-reheld-canary stop_after_unhold_reheld
+host_job host_canary_row "motor: held brake canary" syscall-tests held-brake-refused-canary held_wheel_takes_brake
+host_job host_canary_row "receipt: move before op canary" actuation-tests move-receipt-after-op-canary move_receipt_before_op
+} # gate rows

@@ -11,7 +11,7 @@ crates/drivers/cam-ring/**	sensors
 kernel/src/tasks/sensors.rs	sensors
 kernel/src/tasks/ina219_host.rs	sensors
 kernel/src/tasks/ina219_kmod.rs	sensors
-kernel/src/tasks/cam_capture.rs	sensors
+kernel/src/tasks/{cam_capture,cam_pool}.rs	sensors
 tests/host/cam-ring-tests/**	sensors
 tools/gate/rows/sensors.{sh,tsv,d/**}	sensors
 tools/lint/areas/sensors/**	sensors

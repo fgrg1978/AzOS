@@ -290,14 +290,14 @@ fn loopback_deliver(packet: &[u8], our_mac: &[u8; 6], our_ip: &[u8; 4]) -> bool 
         #[cfg(not(feature = "loopback-guard-canary"))]
         return LOOPBACK_HELD.lock().push(hart, packet, our_mac, our_ip);
     }
-    handle(packet, our_mac, our_ip);
+    deliver(packet, our_mac, our_ip, Ingress::Loopback);
     #[cfg(feature = "loopback-preempt-probe")]
     {
         azos_sync::preempt::set_need_resched();
         drop(azos_sync::critical_section());
     }
     #[cfg(not(feature = "loopback-guard-canary"))]
-    loopback_drain(hart, handle);
+    loopback_drain(hart, |p, mac, ip| deliver(p, mac, ip, Ingress::Loopback));
     active.store(false, Ordering::Release);
     true
 }
@@ -317,7 +317,7 @@ pub(crate) mod loopback_test {
 
     /// What that delivery does when it returns.
     pub(crate) fn close_delivery(hart: usize) {
-        loopback_drain(hart, handle);
+        loopback_drain(hart, |p, mac, ip| deliver(p, mac, ip, Ingress::Loopback));
         LOOPBACK_ACTIVE[hart].store(false, Ordering::Release);
     }
 
@@ -521,21 +521,40 @@ pub struct Iface {
     pub mask: [u8; 4],
     /// Default gateway from the address configuration. `0.0.0.0` means none.
     pub gateway: [u8; 4],
-    /// EUI-64 link-local (RFC 4291 §2.5.1), from the MAC.
+    /// RFC 7217 link-local. All zero when the interface came up before the entropy pool was seeded.
     pub ip6_link_local: [u8; 16],
     /// The driver's NIC number (`net_queue`), or [`NIC_NONE`].
     pub nic:  u8,
+    /// `ip` is the built-in one, standing in until a lease: nobody was told of it.
+    pub assumed: bool,
 }
+
+/// Address, mask and gateway.
+pub type Ipv4Setting = ([u8; 4], [u8; 4], [u8; 4]);
 
 impl Iface {
     pub const fn detached(ip: [u8; 4], mask: [u8; 4], gateway: [u8; 4]) -> Self {
         Iface {
             mac: [0; 6], mtu: ETH_MTU as u16, ip, mask, gateway,
-            ip6_link_local: [0; 16], nic: NIC_NONE,
+            ip6_link_local: [0; 16], nic: NIC_NONE, assumed: false,
         }
     }
 
     pub fn attached(&self) -> bool { self.nic != NIC_NONE }
+
+    /// It has an address, and one that was given to it.
+    pub fn addressed(&self) -> bool { self.ip != [0; 4] && !self.assumed }
+
+    /// The one hold on an address: a live machine keeps the one a signed stop comes in by. The refusal is recorded.
+    pub fn held(&self) -> bool {
+        use azos_common::envelope::{setting_held, StopSetting};
+        self.addressed() && setting_held(StopSetting::Address)
+    }
+
+    /// Whether `new` is refused in place of what it has. The same setting again changes nothing.
+    pub fn keeps(&self, new: Ipv4Setting) -> bool {
+        (self.ip, self.mask, self.gateway) != new && self.held()
+    }
 
     /// Subnet-directed broadcast, `network | ~mask` (RFC 922).
     pub fn broadcast(&self) -> [u8; 4] {
@@ -579,6 +598,7 @@ fn with_ifaces<R>(f: impl FnOnce(&[Option<Iface>; MAX_IFS]) -> R) -> R {
             gateway: super::net_get_gateway(),
             ip6_link_local: [0; 16],
             nic: 0,
+            assumed: false,
         });
         return f(&seamed);
     }
@@ -586,18 +606,32 @@ fn with_ifaces<R>(f: impl FnOnce(&[Option<Iface>; MAX_IFS]) -> R) -> R {
 }
 
 /// Address, mask and gateway (`0.0.0.0` for none). The primary interface is created, with no NIC, if it does not exist yet.
-/// `false` when the interface does not exist, or the mask has a hole in it.
+/// `false` when the interface does not exist, the mask has a hole in it, or a live machine keeps the address it has ([`Iface::keeps`]).
 pub fn iface_configure(ifindex: IfIndex, ip: [u8; 4], mask: [u8; 4], gateway: [u8; 4]) -> bool {
     if mask_prefix_len(&mask).is_none() { return false; }
     let Some(slot) = (ifindex as usize).checked_sub(1).filter(|&s| s < MAX_IFS) else { return false };
+    // Asked without the table's lock: a refusal writes a record.
+    let had = IFACES.lock()[slot];
+    if let Some(i) = had.filter(|i| i.keeps((ip, mask, gateway))) {
+        azos_records::kwarn!("[NET] interface {} keeps {}.{}.{}.{}: the machine is live, and a signed stop comes in by this address",
+            ifindex, i.ip[0], i.ip[1], i.ip[2], i.ip[3]);
+        return false;
+    }
     let mut t = IFACES.lock();
     match &mut t[slot] {
-        Some(i) => { i.ip = ip; i.mask = mask; i.gateway = gateway; true }
+        Some(i) => { *i = Iface { ip, mask, gateway, assumed: false, ..*i }; true }
         None if ifindex == PRIMARY_IF => {
             t[slot] = Some(Iface::detached(ip, mask, gateway));
             true
         }
         None => false,
+    }
+}
+
+/// The address `ifindex` was just given only stands in until a lease ([`Iface::assumed`]). The next one written is its own again.
+pub fn iface_assume(ifindex: IfIndex) {
+    if let Some(Some(i)) = IFACES.lock().get_mut((ifindex as usize).wrapping_sub(1)) {
+        i.assumed = true;
     }
 }
 
@@ -639,6 +673,22 @@ pub fn iface_owning(ip: &[u8; 4]) -> Option<IfIndex> {
         t.iter().position(|i| matches!(i, Some(i) if i.attached() && i.ip == *ip))
             .map(|s| s as IfIndex + 1)
     })
+}
+
+/// `127.0.0.0/8` never leaves the node (RFC 1122 §3.2.1.3 (g)).
+pub fn is_loopback(a: &[u8; 4]) -> bool { a[0] == 127 }
+
+/// May a port be bound to `a`: any address, loopback, a broadcast, a group, or an address of an interface, attached or not. Another host's is refused.
+pub fn may_bind(a: &[u8; 4]) -> bool {
+    *a == [0; 4] || *a == [0xff; 4] || is_loopback(a) || super::igmp::is_multicast(a)
+        || with_ifaces(|t| t.iter().flatten().any(|i| i.ip == *a || i.broadcast() == *a))
+        || cfg!(feature = "foreign-bind-canary")
+}
+
+/// A port bound to a loopback address, and a packet from the wire: the port is not there.
+#[inline]
+pub(crate) fn hidden(node_only: bool, remote: bool) -> bool {
+    node_only && remote && !cfg!(feature = "loopback-bind-open-canary")
 }
 
 pub(crate) fn loopback_endpoint(our_mac: &[u8; 6], our_ip: &[u8; 4], dst: &[u8; 4]) -> Option<([u8; 6], [u8; 4])> {
@@ -1074,6 +1124,22 @@ pub(crate) fn note_martian_drop() {
     MARTIAN_DROPS.fetch_add(1, Ordering::Relaxed);
 }
 
+static FOREIGN_L2_DROPS: AtomicU32 = AtomicU32::new(0);
+
+/// Packets for another host that arrived in a frame not unicast to our MAC and were not routed. Monotonic, never reset.
+pub fn foreign_l2_drops() -> u32 {
+    FOREIGN_L2_DROPS.load(Ordering::Relaxed)
+}
+
+/// Only a frame unicast to our MAC is a routing request. A broadcast, multicast or flooded foreign frame is dropped and counted.
+fn forward_frame(pkt: &[u8], in_mac: &[u8; 6], answer: bool, l2_ours: bool) {
+    if !l2_ours && !cfg!(feature = "forward-l2-dst-canary") {
+        FOREIGN_L2_DROPS.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    forward(pkt, in_mac, answer);
+}
+
 /// The subnet broadcast of the link `our_mac` is on. `/31` and `/32` have none (RFC 3021 §3).
 fn link_broadcast(our_mac: &[u8; 6]) -> Option<[u8; 4]> {
     let i = iface_by_mac(our_mac).and_then(iface_get)?;
@@ -1106,19 +1172,30 @@ fn non_unicast_dst(dst: &[u8; 4], our_mac: &[u8; 6]) -> bool {
         || link_broadcast(our_mac) == Some(*dst)
 }
 
-/// The entry for a frame from the wire. [`handle`] also takes the packets loopback delivers, whose source is our own address, so the source check is here and not there.
-pub fn handle_wire(payload: &[u8], our_mac: &[u8; 6], our_ip: &[u8; 4]) {
+/// The entry for a frame from the wire. Check its source, and that it is not for `127.0.0.0/8`, before the shared delivery path, since loopback uses our own address. `eth_dst` is the frame's destination MAC.
+pub fn handle_wire(payload: &[u8], our_mac: &[u8; 6], our_ip: &[u8; 4], eth_dst: &[u8; 6]) {
     if payload.first().is_some_and(|b| b >> 4 == 4)
         && !cfg!(feature = "martian-source-canary")
-        && martian_source(payload, our_mac)
+        && (martian_source(payload, our_mac) || payload.get(16) == Some(&127))
     {
         note_martian_drop();
         return;
     }
-    handle(payload, our_mac, our_ip);
+    deliver(payload, our_mac, our_ip, Ingress::Wire { l2_ours: eth_dst == our_mac });
 }
 
 pub fn handle(payload: &[u8], our_mac: &[u8; 6], our_ip: &[u8; 4]) {
+    deliver(payload, our_mac, our_ip, Ingress::Wire { l2_ours: true });
+}
+
+enum Ingress {
+    Loopback,
+    Wire { l2_ours: bool },
+}
+
+fn deliver(payload: &[u8], our_mac: &[u8; 6], our_ip: &[u8; 4], ingress: Ingress) {
+    let l2_ours = !matches!(ingress, Ingress::Wire { l2_ours: false });
+    let remote = matches!(ingress, Ingress::Wire { .. });
     if payload.len() < IpHdr::MIN_SIZE { return; }
     let hdr = unsafe { &*(payload.as_ptr() as *const IpHdr) };
     if hdr.version() != 4 { return; }
@@ -1148,7 +1225,7 @@ pub fn handle(payload: &[u8], our_mac: &[u8; 6], our_ip: &[u8; 4]) {
         if let Some(in_if) = iface_by_mac(our_mac) {
             let now = azos_time::now();
             if nat::matches_inbound(&payload[..total], ihl, in_if, now) {
-                forward(&payload[..total], our_mac, true);
+                forward_frame(&payload[..total], our_mac, true, l2_ours);
                 return;
             }
         }
@@ -1164,9 +1241,17 @@ pub fn handle(payload: &[u8], our_mac: &[u8; 6], our_ip: &[u8; 4]) {
         };
         if !admitted {
             // Not for this host. A router sends it on. A host drops it.
-            if forwarding() { forward(&payload[..total], our_mac, false); }
+            if forwarding() { forward_frame(&payload[..total], our_mac, false, l2_ours); }
             return;
         }
+    }
+
+    // Source routing, record route and timestamp options have no use in local delivery. IGMP carries Router Alert (RFC 2236 §2).
+    if ihl > IpHdr::MIN_SIZE
+        && hdr.protocol != super::igmp::IP_PROTO_IGMP
+        && !cfg!(feature = "ip-options-local-canary")
+    {
+        return;
     }
 
     if hdr.protocol == IP_PROTO_TCP
@@ -1186,9 +1271,9 @@ pub fn handle(payload: &[u8], our_mac: &[u8; 6], our_ip: &[u8; 4]) {
     match proto {
         IP_PROTO_ICMP => handle_icmp(&hdr.src, &hdr.dst, data, our_mac, our_ip),
         super::igmp::IP_PROTO_IGMP => super::igmp::handle(data),
-        IP_PROTO_UDP  => super::udp::handle_checked(&hdr.src, &hdr.dst, data),
-        IP_PROTO_TCP  => super::tcp::handle_checked_ce(&hdr.src, &hdr.dst, data,
-                                                       hdr.dscp_ecn & ECN_MASK == ECN_CE),
+        IP_PROTO_UDP  => super::udp::handle_ingress(&hdr.src, &hdr.dst, data, remote),
+        IP_PROTO_TCP  => super::tcp::handle_ingress(&hdr.src, &hdr.dst, data,
+                                                     hdr.dscp_ecn & ECN_MASK == ECN_CE, remote),
         _             => {}
     }
 }

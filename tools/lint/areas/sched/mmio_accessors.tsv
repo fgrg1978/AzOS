@@ -7,8 +7,6 @@
 1	crates/core/sched/src/cpuid_probe.rs	kernel text (the trap vector)
 1	crates/core/sched/src/ctx_probe.rs	kernel text
 2	crates/core/sched/src/energy.rs	task and CPU signal tables, in RAM
-1	crates/core/sched/src/pac.rs	a key zeroed in RAM
-2	crates/core/sched/src/scheduler/ipc_fast.rs	a task's resume word, in RAM
 1	crates/core/sched/src/scheduler/lifecycle.rs	a stack canary
 2	crates/core/sched/src/scheduler/mod.rs	a stack canary, read and rewritten in each task stack
 1	kernel/src/prof.rs	a stack frame walk

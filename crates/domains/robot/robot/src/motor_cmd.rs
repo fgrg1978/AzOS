@@ -25,3 +25,24 @@ pub fn zero_floor(zero_at: u64, cleared_at: u64) -> u64 {
         zero_at
     }
 }
+
+/// A command granted at another arming than the current one is a stop: a stop landed since, whether or not the latch is clear again.
+#[inline]
+pub fn resolve_arming<T: Copy>(cmd: T, granted: u64, now: u64, stop: T) -> T {
+    #[cfg(not(feature = "stale-arming-canary"))]
+    {
+        if granted != now { stop } else { cmd }
+    }
+    #[cfg(feature = "stale-arming-canary")]
+    {
+        let _ = (granted, now, stop);
+        cmd
+    }
+}
+
+/// The command the control loop reads: the published one, zeroed by a whole stop (`zero_at`, already floored at the last release), by a change of arming since it was granted, and per wheel by that wheel's own stop.
+pub fn read_command(cmd: (i32, i32), cmd_ts: u64, zero_at: u64, granted: u64, now: u64, wheel_zero_at: [u64; 2]) -> (i32, i32) {
+    let cmd = resolve(cmd, cmd_ts, zero_at, (0, 0));
+    let cmd = resolve_arming(cmd, granted, now, (0, 0));
+    (resolve(cmd.0, cmd_ts, wheel_zero_at[0], 0), resolve(cmd.1, cmd_ts, wheel_zero_at[1], 0))
+}

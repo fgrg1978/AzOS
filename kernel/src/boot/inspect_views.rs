@@ -30,7 +30,7 @@
 //! inspect.mcp         MCPD.ELF    endpoints/<name>/{index, server}
 //! inspect.components  COMPMGR.ELF components/<n>/{image, restart, serves, needs, dir, start, lazy, row}, scratch/<n>/{image, path}, scratch/rows, components/rows
 //! inspect.logins      SSHD.ELF, LOGIND.ELF   logins/<n>/{user, key}
-//! inspect.clock       PTPD.ELF    clock/ptp_domain
+//! inspect.clock       PTPD.ELF    clock/ptp_domain, clock/masters and clock/trusted = "<16 hex>,..." (when the row lists any)
 //! inspect.device      PKGD.ELF, RPCSRV.ELF   device/{id, topology_floor, boot_count}
 //! ```
 //!
@@ -76,7 +76,7 @@ const NO_INDEX: u64 = u64::MAX;
 /// Named endpoints a view lists, at most.
 const ENDPOINTS: usize = 64;
 /// Components the view lists, at most (`compmgr`'s `MAX_COMPONENTS`).
-const COMPONENTS: usize = 24;
+const COMPONENTS: usize = azos_limits::COMPMGR_MAX_COMPONENTS;
 /// Pages a view region may take, at most.
 const VIEW_PAGES_MAX: usize = azos_topology::builder::INSPECT_VIEW_PAGES_MAX;
 /// Decision records the admin view holds (`decisd`'s table): Kconfig
@@ -131,6 +131,17 @@ fn views() -> Option<&'static Views> {
 /// A string node sized to `s` (at least one byte).
 fn text(b: &mut Builder<'_, '_>, parent: NodeId, name: &str, s: &str) -> Result<NodeId, Error> {
     b.string(parent, name, s.len().max(1), s)
+}
+
+/// An identity as 16 lower-case hex digits.
+fn hex8(id: &[u8; 8]) -> [u8; 16] {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 16];
+    for (k, byte) in id.iter().enumerate() {
+        out[2 * k] = DIGITS[(byte >> 4) as usize];
+        out[2 * k + 1] = DIGITS[(byte & 15) as usize];
+    }
+    out
 }
 
 /// A NUL-padded name as text.
@@ -306,6 +317,19 @@ fn build_view(
             if let Some(domain) = topo.clock().ptp_domain {
                 b.u64(c, "ptp_domain", domain as u64)?;
             }
+            for (name, ids) in [("masters", topo.clock().masters()), ("trusted", topo.clock().trusted())] {
+                if ids.is_empty() {
+                    continue;
+                }
+                let mut list = Line::new();
+                for (i, id) in ids.iter().enumerate() {
+                    if i > 0 {
+                        list.put(",")?;
+                    }
+                    list.put(core::str::from_utf8(&hex8(id)).unwrap_or(""))?;
+                }
+                text(b, c, name, list.as_str())?;
+            }
             Ok(())
         }
     }
@@ -398,6 +422,7 @@ fn build_components(
             let d = b.dir(dir, &Num::name("", n as u64))?;
             text(b, d, "image", row.name.as_str())?;
             text(b, d, "restart", view_restart(row))?;
+            text(b, d, "install", row.install.as_str())?;
             let mut eps = Line::new();
             azos_topology::builder::manager_view_endpoints(topo, row, &mut eps).map_err(|_| Error::BadSize)?;
             let (serves, needs) = eps.as_str().split_once(' ').ok_or(Error::Corrupt)?;
@@ -412,6 +437,7 @@ fn build_components(
             #[cfg(not(feature = "pkg-boot-apply"))]
             let dir_s = "";
             text(b, d, "dir", dir_s)?;
+            text(b, d, "path", if dir_s.is_empty() { row.image.as_str() } else { "" })?;
             lx_modules(b, d, row)?;
             ids.starts.push((b.u64(d, "start", super::row_startable(i) as u64)?, i));
             b.u64(d, "lazy", row.lazy as u64)?;

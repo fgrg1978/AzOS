@@ -12,7 +12,7 @@ use azos_arch_api::tlb_gen::{SpaceTable, SPACE_SLOTS};
 use azos_sync::SpinLock;
 use crate::addr::{phys_to_virt, virt_to_phys, PhysAddr};
 use crate::boot_cache::BootCaches;
-use crate::{kheap, pmm};
+use crate::{kheap_pages as heap, pmm};
 
 /// Kconfig `MM_PRELOAD_CACHES`, or a `ktest` kernel. Canary `kmem-preload-canary`: never.
 pub const PRELOAD: bool =
@@ -72,10 +72,10 @@ impl<T> Cache<T> {
     fn block_of(p: usize) -> *mut Block { (p & !(Self::BLOCK - 1)) as *mut Block }
 
     fn grow(&self) -> bool {
-        if !kheap::take(Self::PAGES) { return false; }
+        if !heap::take(Self::PAGES) { return false; }
         let base = match pmm::alloc_contiguous_aligned(Self::PAGES, Self::BLOCK) {
             Ok(a) => phys_to_virt(a.as_usize()) as *mut u8,
-            Err(_) => { kheap::give(Self::PAGES); return false; }
+            Err(_) => { heap::give(Self::PAGES); return false; }
         };
         // SAFETY: the run is ours, zeroed, and BLOCK-aligned; the objects lie
         // inside its first PAGES pages.
@@ -148,8 +148,7 @@ impl<T> Cache<T> {
             }
             if release {
                 self.blocks.fetch_sub(1, Ordering::Relaxed);
-                pmm::free_run(PhysAddr::new(virt_to_phys(b as usize)), Self::PAGES);
-                kheap::give(Self::PAGES);
+                heap::release_run(PhysAddr::new(virt_to_phys(b as usize)), Self::PAGES);
             }
         }
         true
@@ -183,6 +182,16 @@ impl<T> Cache<T> {
     pub fn is_sealed(&self) -> bool { self.st.lock_irqsave().sealed }
 
     pub fn held_pages(&self) -> usize { self.blocks.load(Ordering::Relaxed) * Self::PAGES }
+}
+
+/// A permanent zeroed boot reservation, charged to the kernel heap ceiling.
+pub fn reserve_boot_bytes(bytes: usize) -> *mut u8 {
+    let pages = bytes.div_ceil(PAGE_SIZE);
+    if pages == 0 || !heap::take(pages) { return null_mut(); }
+    match pmm::alloc_contiguous(pages) {
+        Ok(a) => phys_to_virt(a.as_usize()) as *mut u8,
+        Err(_) => { heap::give(pages); null_mut() }
+    }
 }
 
 type Spaces = SpaceTable<SPACE_SLOTS>;

@@ -159,3 +159,30 @@ fn edge_store_reaches_volume() {
     drop(a);
     clean();
 }
+
+/// **A window that ends inside the containment pass is shot down and loses no store.** The pass cleared the leaf, which alone said the page
+/// was written, and its shootdown is on its way: the `munmap` finds no leaf, gives the address back, and the store is in the file.
+/// Mutants `contain-owes-nothing`, `ended-owed-write-lost`.
+#[test]
+fn unmap_inside_containment_pass() {
+    let _g = serial();
+    clean();
+    fill_file(0, PAGE_SIZE);
+    let _hooks = ContainHooks::install();
+    let a = task(7124, 62);
+    let fa = open_as(&a, b'A', READ_WRITE);
+    let va = mmap_ok(&a, fa, PAGE_SIZE, 0, RW, SHARED);
+    fault(&a, va);
+    let obj = obj_at(&a, va);
+    assert_eq!(azos_ipc::memobj::memobj_paged_writeback_ref(obj), Ok(1), "clean in the cache");
+    page_bytes(frame(&a, va))[5] = 0xC2;
+    enter(&a);
+    let shots = super::harness::shots_within(
+        move || assert_eq!(super::sys_munmap(va as u64, PAGE_SIZE as u64), 0),
+        || azos_ipc::memobj::memobj_contain_writable_shared(true),
+    );
+    assert_ne!(shots, 0, "the address went back with a translation of it alive");
+    assert_eq!(bytes_of(0)[5], 0xC2, "a store before the unmap is lost");
+    drop(a);
+    clean();
+}

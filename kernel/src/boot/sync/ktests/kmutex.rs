@@ -599,7 +599,7 @@ fn db_reader(which: usize) {
     let sector = if which == 0 { 0 } else { DB_SECTOR_B.load(Ordering::SeqCst) as u64 };
     let mut buf = [0u8; 512];
     for _ in 0..DB_ROUNDS {
-        if azos_syscall::block_host::block_io(1, false, sector, buf.as_mut_ptr(), 512).is_err() {
+        if azos_syscall::block_host::block_io(1, false, sector, buf.as_mut_slice().into()).is_err() {
             DB_BAD.fetch_add(1, Ordering::SeqCst);
             break;
         }

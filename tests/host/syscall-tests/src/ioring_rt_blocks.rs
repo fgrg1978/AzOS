@@ -62,6 +62,8 @@ fn rt_block_entries_refused() {
 
     azos_sched::shim_set_realtime(s.tid, false);
     azos_sched::shim_set_realtime(thread, true);
+    ipc_task_pool::shim_bind(thread, SLOT + 1);
+    azos_sched::group::shim_set_member(SLOT + 1, s.tid);
     azos_sched::set_current_proc_tid(s.tid);
     azos_sched::set_current_task_tid(thread);
     let before = records(thread);
@@ -71,6 +73,8 @@ fn rt_block_entries_refused() {
     azos_sched::shim_set_realtime(thread, false);
     azos_sched::set_current_proc_tid(0);
     azos_sched::set_current_task_tid(s.tid);
+    azos_sched::group::shim_set_member(SLOT + 1, 0);
+    ipc_task_pool::shim_kill(thread);
 
     assert_eq!(run(&pair), vec![], "the same entries of a fair owner complete at the worker");
     assert_eq!(raw_queued().len(), 2);

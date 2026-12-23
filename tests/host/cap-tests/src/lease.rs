@@ -32,10 +32,19 @@ fn held(tid: u32, h: CapHandle) -> bool {
     cap_store::with_table(tid, |t| t.peek_stored(h).is_some()).unwrap()
 }
 
-fn copy_to(from: &Task, to: &Task, h: CapHandle) -> CapHandle {
-    let mut out = [CapHandle(0); 1];
-    assert_eq!(cap_store::move_caps(from.tid, to.tid, &[CapXfer::new(h, true)], false, &mut out), Ok(1));
-    out[0]
+// Each domain owns its descriptor. Construct the warrant chain directly:
+// duplicating a descriptor in an IPC message would alias its close authority.
+fn child_file(from: &Task, to: &Task, h: CapHandle, fd: u32) -> CapHandle {
+    let owner = cap_store::domain_key_of(from.tid);
+    let parent = azos_decision::warrant_ref(owner, h.slot().try_into().unwrap(), h.generation().try_into().unwrap());
+    let (rights, warrant) = cap_store::with_table(from.tid, |t| {
+        let (_, rights, _) = t.peek_raw(h).unwrap();
+        let source = t.warrant_of(h).unwrap();
+        let child = crate::cap::derive_warrant(parent, rights, &source, &crate::cap::DeriveSpec::SAME).unwrap();
+        t.note_child(h);
+        child
+    }).unwrap();
+    cap_store::with_table(to.tid, |t| t.grant_warranted(crate::cap::ty::FILE, rights, fd, CapExt::NONE, warrant).unwrap()).unwrap()
 }
 
 /// Canary `file-lease-not-swept-canary`: the sweep ignores the lease kind.
@@ -60,8 +69,8 @@ fn ancestor_revoke_ends_copy_lease() {
     let (a, b, c) = (wtask(44), wtask(45), wtask(46));
     arm();
     let fa = file(a.tid, 5);
-    let fb = copy_to(&a, &b, fa);
-    let fc = copy_to(&b, &c, fb);
+    let fb = child_file(&a, &b, fa, 6);
+    let fc = child_file(&b, &c, fb, 7);
     let l = cap_store::derive_lease(c.tid, fc, 3).expect("a lease");
     cap_store::revoke_confirmed(b.tid, fb).expect("B revokes what it lent");
     assert_eq!(leased(), vec![(3, cap_store::domain_key_of(c.tid))], "revoking the middle copy ends the mapping");
@@ -81,7 +90,7 @@ fn bounded_cap_gets_no_lease() {
         cap_store::with_table(a.tid, |t| {
             let (ty, perms, resource) = t.peek_raw(f).expect("a live file");
             let w = Warrant { expiry_ns, caveats, ..Warrant::ROOT };
-            CapHandle::from_raw(t.grant_warranted(ty, perms, resource, CapExt::NONE, w).expect("a free slot").as_raw())
+            CapHandle::from_wire((t.grant_warranted(ty, perms, resource, CapExt::NONE, w).expect("a free slot").to_word()) as u64).unwrap_or(azos_abi::cap::CAP_NULL)
         })
         .unwrap()
     };
@@ -107,7 +116,7 @@ fn close_keeps_lease_under_parent() {
     let (a, b) = (wtask(44), wtask(45));
     arm();
     let fa = file(a.tid, 5);
-    let fb = copy_to(&a, &b, fa);
+    let fb = child_file(&a, &b, fa, 6);
     let l = cap_store::derive_lease(b.tid, fb, 4).expect("a lease");
     cap_store::with_table(b.tid, |t| t.delete(Cap::<File>::from_raw(fb)));
     crate::cap::sweep_owed();
@@ -142,7 +151,7 @@ fn lease_handle_is_no_capability() {
     let f = file(a.tid, 5);
     let l = cap_store::derive_lease(a.tid, f, 2).expect("a lease");
     assert_eq!(cap_store::revoke_confirmed(a.tid, l), Err(RevokeError::Cap(CapError::WrongKind)));
-    let mut out = [CapHandle(0); 1];
+    let mut out = [azos_abi::cap::CAP_NULL; 1];
     assert!(cap_store::move_caps(a.tid, b.tid, &[CapXfer::new(l, true)], false, &mut out).is_err(), "no DUP of a lease");
     assert_eq!(
         cap_store::move_caps(a.tid, b.tid, &[CapXfer::new(f, false)], false, &mut out),
@@ -199,6 +208,38 @@ fn revoke_unconfirmed_while_sweeper_runs() {
     cap_store::__clear_lease_hook_for_tests();
 }
 
+/// A clock that never moves still ends the wait: the pass bound, not the time bound, stops it.
+#[test]
+fn revoke_ends_on_frozen_clock() {
+    static HOLD: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>> = Mutex::new(None);
+    fn blocking(_group: u32, _owner: u32) {
+        let Some((entered, release)) = HOLD.lock().unwrap().take() else { return };
+        entered.send(()).unwrap();
+        release.recv().unwrap();
+    }
+    let _g = wguard();
+    let (a, b) = (wtask(44), wtask(45));
+    crate::cap::set_clock(|| 5);
+    cap_store::set_lease_hook(blocking);
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    *HOLD.lock().unwrap() = Some((entered_tx, release_rx));
+    let fa = file(a.tid, 5);
+    cap_store::derive_lease(a.tid, fa, 1).expect("a lease");
+    let fb = file(b.tid, 6);
+    cap_store::derive_lease(b.tid, fb, 2).expect("a lease");
+    let first = std::thread::spawn(move || cap_store::revoke_confirmed(a.tid, fa));
+    entered_rx.recv().unwrap();
+    let (done_tx, done_rx) = mpsc::channel();
+    std::thread::spawn(move || done_tx.send(cap_store::revoke_confirmed(b.tid, fb)).unwrap());
+    let second = done_rx.recv_timeout(std::time::Duration::from_secs(60));
+    release_tx.send(()).unwrap();
+    assert!(first.join().unwrap().is_ok());
+    cap_store::__clear_lease_hook_for_tests();
+    crate::cap::set_clock(real_clock);
+    assert!(matches!(second, Ok(Err(RevokeError::Unconfirmed(_)))), "the wait ends unconfirmed: {second:?}");
+}
+
 #[test]
 fn skipping_sweeper_does_not_confirm() {
     static HOLD: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>> = Mutex::new(None);
@@ -234,7 +275,7 @@ fn skipping_sweeper_does_not_confirm() {
     assert!(matches!(second, Err(RevokeError::Unconfirmed(_))), "the lease of the first sweeper is cleared and its unmap has not run");
 }
 
-fn real_clock() -> u64 {
+pub(super) fn real_clock() -> u64 {
     static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     T0.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64 + 1
 }
@@ -246,7 +287,7 @@ fn last_lease_closed_file_moves() {
     let f = file(a.tid, 5);
     let l1 = cap_store::derive_lease(a.tid, f, 1).expect("a lease");
     let l2 = cap_store::derive_lease(a.tid, f, 2).expect("a second lease");
-    let mut out = [CapHandle(0); 1];
+    let mut out = [azos_abi::cap::CAP_NULL; 1];
     cap_store::close_lease(a.tid, l1);
     assert_eq!(cap_store::move_cap(a.tid, b.tid, f, None), Err(CapError::MissingPerms), "one lease is still live");
     cap_store::close_lease(a.tid, l2);

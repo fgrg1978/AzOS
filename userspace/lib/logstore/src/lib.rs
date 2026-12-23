@@ -11,7 +11,7 @@ pub mod store;
 use azos_rings::region::record::Envelope;
 
 const _: () = assert!(
-    20 + 1 + 20 + 1 + 3 + 1 + 2 + 1 + wire::SECURITY_MODULE.len() + 1 + azos_seclog::text::MSG_MAX + 1 <= wire::LINE_MAX
+    20 + 1 + 20 + 1 + 5 + 1 + 2 + 1 + wire::SECURITY_MODULE.len() + 1 + azos_seclog::text::MSG_MAX + 1 <= wire::LINE_MAX
 );
 
 /// Line of security record `env`, `payload` (timebase `hz`) into `out`; its length. Longer than a kernel log record's message: rendered whole, never cut.

@@ -41,6 +41,8 @@ pub trait Device {
     fn busy(&self) -> bool {
         false
     }
+    /// The driver turned `queue` off: what was in flight from it is gone, and must not reach the queue put in its place.
+    fn disable_queue(&mut self, _queue: usize) {}
     /// Drop in-flight work. It belonged to queues the reset threw away.
     fn reset(&mut self) {}
 }
@@ -100,11 +102,17 @@ impl<D: Device> Transport<D> {
         self.int_status |= VIRTIO_MMIO_INT_CONFIG;
     }
 
-    fn served(&mut self, r: Result<bool, VqError>) {
-        match r {
-            Ok(true) => self.int_status |= VIRTIO_MMIO_INT_VRING,
-            Ok(false) => {}
-            Err(_) => self.needs_reset(),
+    fn used_indices(&self) -> [u16; MAX_QUEUES] {
+        self.vqs.each_ref().map(|q| q.used_idx)
+    }
+
+    /// `before`: the used indices ahead of the pass. A pass that ends in an error may have completed buffers first.
+    fn served(&mut self, r: Result<bool, VqError>, before: [u16; MAX_QUEUES]) {
+        if self.used_indices() != before {
+            self.int_status |= VIRTIO_MMIO_INT_VRING;
+        }
+        if r.is_err() {
+            self.needs_reset();
         }
     }
 
@@ -114,8 +122,9 @@ impl<D: Device> Transport<D> {
 
     pub fn poll(&mut self, mem: &mut dyn GuestMem) {
         if self.running() {
+            let before = self.used_indices();
             let r = self.dev.poll(&mut self.vqs, mem);
-            self.served(r);
+            self.served(r, before);
         }
     }
 
@@ -196,6 +205,7 @@ impl<D: Device> Transport<D> {
                         let (num, d, a, u) = (q.num, q.desc, q.avail, q.used);
                         q.reset();
                         (q.num, q.desc, q.avail, q.used) = (num, d, a, u);
+                        self.dev.disable_queue(self.queue_sel as usize);
                     } else if valid {
                         q.ready = true;
                     }
@@ -204,8 +214,9 @@ impl<D: Device> Transport<D> {
             VIRTIO_MMIO_QUEUE_NOTIFY => {
                 let q = v as usize;
                 if self.running() && q < self.dev.queues() && self.vqs[q].ready {
+                    let before = self.used_indices();
                     let r = self.dev.notify(q, &mut self.vqs, mem);
-                    self.served(r);
+                    self.served(r, before);
                 }
             }
             VIRTIO_MMIO_INTERRUPT_ACK => self.int_status &= !v,

@@ -12,7 +12,7 @@ pub struct PortLink {
     /// The port slot's wrap epoch at bind time.
     pub epoch: u32,
     /// The index in the port's source table.
-    pub slot: u8,
+    pub slot: u16,
 }
 
 impl PortLink {

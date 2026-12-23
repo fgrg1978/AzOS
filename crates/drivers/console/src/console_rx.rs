@@ -16,6 +16,24 @@ pub enum Claim {
     Busy(u32),
 }
 
+/// The console program's image, as the volume answers for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConsoleImage {
+    Present,
+    Absent,
+    /// The volume cannot say: a failed medium is not a machine without a shell.
+    Unreadable,
+}
+
+/// May the recovery console take input nobody holds? `waited`: the start timeout is over.
+pub const fn recovery_may_take(image: ConsoleImage, waited: bool) -> bool {
+    match image {
+        ConsoleImage::Absent => true,
+        ConsoleImage::Present => waited,
+        ConsoleImage::Unreadable => waited && cfg!(feature = "console-unread-image-canary"),
+    }
+}
+
 pub struct RxOwner(AtomicU32, AtomicU32);
 
 impl RxOwner {

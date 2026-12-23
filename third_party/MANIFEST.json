@@ -1,14 +1,6 @@
 {
   "trees": [
     {
-      "name": "busybox",
-      "upstream": "https://git.busybox.net/busybox",
-      "tag": "1_38_0",
-      "version": "1.38.0",
-      "commit": "fc71374dfccd46448c62947269a35f1420d7ee28",
-      "pinned": "2026-11-08"
-    },
-    {
       "name": "limine",
       "upstream": "https://github.com/limine-bootloader/limine.git",
       "tag": "v11.4.1-binary",
@@ -27,10 +19,10 @@
     {
       "name": "lvgl",
       "upstream": "https://github.com/lvgl/lvgl.git",
-      "tag": "v9.6.0",
-      "version": "9.6.0",
-      "commit": "80ca777e37a2b176770726a02e07a6fb79ef0b39",
-      "pinned": "2026-11-08"
+      "tag": "v9.6.1",
+      "version": "9.6.1",
+      "commit": "a57f5f6880774798fed780267f0c7f7ed28e4973",
+      "pinned": "2026-12-23"
     },
     {
       "name": "relibc",
@@ -43,10 +35,29 @@
     {
       "name": "u-boot",
       "upstream": "https://github.com/u-boot/u-boot.git",
-      "tag": "v2025.07",
-      "version": "2025.07",
-      "commit": "e37de002fac3895e8d0b60ae2015e17bb33e2b5b",
-      "pinned": "2026-10-23"
+      "tag": "v2026.10",
+      "version": "2026.10",
+      "commit": "5508406582f6f7120dce0c4b3059819a41788db2",
+      "pinned": "2026-12-23"
+    }
+  ],
+  "packages": [
+    {
+      "name": "kconfiglib",
+      "upstream": "https://pypi.org/project/kconfiglib/",
+      "version": "14.1.0",
+      "license": "ISC",
+      "archive": "kconfiglib-14.1.0.tar.gz",
+      "archive_sha256": "bed2cc2216f538eca4255a83a4588d8823563cdd50114f86cf1a2674e602c93c",
+      "pinned": "2026-12-22",
+      "files": {
+        "LICENSE.txt": "4a5f66f112ae14d59e106d55186ec0ea873f694d6b70e218ca5c8a6bc608058a",
+        "kconfiglib.py": "d81c16ca77a451e52e93c99d39ad9451d645506450766c9a6b7193d55c439103",
+        "menuconfig.py": "dd5773ad8aabb348201f60ade19059586f4d550129604552b845968214861fe9",
+        "oldconfig.py": "06e2c6d68a8bd4922935f414731a5f1068f473710a233d0765a7f8825840d62f",
+        "olddefconfig.py": "cff7251553d17d531e266f683bab30703e6858677ee108c80ab1125e45255451",
+        "savedefconfig.py": "99c3e346e7257d34da4dcfb5c06cf645642cb5c3737ef463a5207481a8c7e235"
+      }
     }
   ]
 }

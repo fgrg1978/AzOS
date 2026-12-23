@@ -7,6 +7,7 @@
 /// **Mutations.** Delete the real-time check in `spawn` (canary `sqpoll-rt-owner-banded-canary`): the refusal row goes red. Read `task_priority` instead of the base priority (same canary): the priority row goes red. Drop the record: the record row goes red.
 #[test]
 fn sqpoll_never_in_the_band() {
+    if !azos_limits::IORING_SQPOLL { return; }
     use azos_ipc::io_ring::{io_ring_permit_sqpoll, IO_ERR_SQPOLL_NO_TASK, OP_SQPOLL_START};
     struct Realtime(u32);
     impl Drop for Realtime {
@@ -47,4 +48,29 @@ fn sqpoll_never_in_the_band() {
     assert!(base >= azos_sched::RT_PRIORITY_THRESHOLD);
     assert!(crate::topo_sched::take_refusals().is_empty());
     assert_eq!(sys_ioring_destroy_typed(cap), 0);
+}
+
+/// **The poller is where its owner is now**: at the base priority the owner has at each pass, and gone,
+/// recorded, once the owner is real-time.
+///
+/// **Canary** `sqpoll-owner-unfollowed-canary`: both rows.
+#[test]
+fn poller_follows_its_owner() {
+    use crate::ioring_sqpoll::follow;
+    let _g = serial();
+    let (owner, poller) = (0x7c1e_0003u32, 0x7c1e_0004u32);
+    azos_sched::set_current_task_tid(poller);
+    let _ = crate::topo_sched::take_refusals();
+    for prio in [17, 25] {
+        azos_sched::rt::set_base_priority(owner as usize, prio);
+        assert!(follow(owner));
+        assert_eq!(azos_sched::shim_base_priority(poller), prio);
+    }
+    assert!(crate::topo_sched::take_refusals().is_empty());
+    azos_sched::shim_set_realtime(owner, true);
+    let kept = follow(owner);
+    azos_sched::shim_set_realtime(owner, false);
+    azos_sched::set_current_task_tid(0);
+    assert!(!kept, "a real-time owner kept its poller");
+    assert_eq!(crate::topo_sched::take_refusals(), vec![(crate::topo_sched::SITE_SQPOLL_RT_OWNER, owner)]);
 }

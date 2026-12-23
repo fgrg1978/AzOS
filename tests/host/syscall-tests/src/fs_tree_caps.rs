@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 // mkdirat, unlinkat, renameat and truncateat need a `Cap<File>` with WRITE over the directory tree the name joins to. Admitted: the filesystem answers -77. Refused: `Denied`, the filesystem is not called, and a `File` denial is recorded.
 
-use super::harness::serial;
+use super::harness::{serial, table_handle, UserHandle};
 use azos_abi::cap::{CapKind, CapPerms, ty};
 use azos_abi::error::Status;
 use azos_abi::fs::OpenFlags;
@@ -39,21 +39,19 @@ fn s(p: &[u8]) -> String { String::from_utf8_lossy(p).into_owned() }
 impl crate::file_ops::FileOps for Tree {
     fn open_at(&self, r: &[u8], p: &[u8], f: azos_abi::fs::OpenFlags) -> i64 { note(format!("open {} {} {:#x}", s(r), s(p), f.bits())); FS_ANSWER }
     fn close(&self, _: i32) -> i64 { unreachable!() }
-    fn read(&self, _: i32, _: &mut [u8]) -> i64 { unreachable!() }
-    fn write(&self, _: i32, _: &[u8]) -> i64 { unreachable!() }
-    fn lseek(&self, _: i32, _: i64, _: i32) -> i64 { unreachable!() }
+    fn read(&self, _: i32, _: azos_abi::fs::Place, _: &mut [u8]) -> i64 { unreachable!() }
+    fn write(&self, _: i32, _: azos_abi::fs::Place, _: &[u8]) -> i64 { unreachable!() }
     fn dup(&self, _: i32) -> i64 { unreachable!() }
     fn mkdir(&self, r: &[u8], p: &[u8]) -> i64 { note(format!("mkdir {} {}", s(r), s(p))); FS_ANSWER }
     fn unlink(&self, r: &[u8], p: &[u8]) -> i64 { note(format!("unlink {} {}", s(r), s(p))); FS_ANSWER }
-    fn readdir(&self, _: &[u8], _: u32) -> Option<([u8; azos_abi::syscall_nr::READDIR_NAME_BYTES], u32, bool)> { unreachable!() }
     fn release_all(&self, _: u32) -> usize { unreachable!() }
     fn read_whole(&self, _: &[u8], _: &mut [u8]) -> usize { unreachable!() }
     fn rmdir(&self, r: &[u8], p: &[u8]) -> i64 { note(format!("rmdir {} {}", s(r), s(p))); FS_ANSWER }
     fn rename(&self, r: &[u8], a: &[u8], b: &[u8]) -> i64 { note(format!("rename {} {} {}", s(r), s(a), s(b))); FS_ANSWER }
     fn truncate(&self, r: &[u8], p: &[u8], _: u64) -> i64 { note(format!("truncate {} {}", s(r), s(p))); FS_ANSWER }
     fn stat_beneath(&self, r: &[u8], p: &[u8]) -> Result<azos_abi::fs::Stat, i64> { note(format!("stat {} {}", s(r), s(p))); Err(FS_ANSWER) }
-    fn readdir_beneath(&self, r: &[u8], p: &[u8], i: u32) -> Result<Option<([u8; azos_abi::syscall_nr::READDIR_NAME_BYTES], u32, bool)>, i64> {
-        note(format!("readdir {} {} {i}", s(r), s(p)));
+    fn list(&self, r: &[u8], p: &[u8], cookie: u64, _: &mut dyn FnMut(&azos_abi::fs::DirItem<'_>) -> bool) -> Result<bool, i64> {
+        note(format!("readdir {} {} {cookie}", s(r), s(p)));
         Err(FS_ANSWER)
     }
     fn statfs_beneath(&self, r: &[u8], p: &[u8]) -> Result<crate::file_ops::StatFsOut, i64> { note(format!("statfs {} {}", s(r), s(p))); Err(FS_ANSWER) }
@@ -293,7 +291,7 @@ fn a_write_trees_op_mask_holds_against_the_tree_ops() {
     let root = dir(tid, "/", CapPerms::READ);
     let full = dir(tid, "/tmp", CapPerms::RW);
     op_masked(tid, full, classes(&[CLASS_FS_OPEN]));
-    let gone = azos_caps::cap_store::with_table(tid, |t| t.revoke_raw(azos_abi::cap::CapHandle::from_raw(full as u32)));
+    let gone = azos_caps::cap_store::with_table(tid, |t| t.revoke_raw(table_handle(tid, full as u64)));
     assert_eq!(gone, Some(true), "the unmasked tree was not revoked");
     let (a, b) = paths(page, b"tmp/A", b"tmp/B");
     assert_eq!(super::sys_file_openat_typed(root, a, WRITE | CREATE), FS_ANSWER, "the mask names FS_OPEN");
@@ -302,7 +300,7 @@ fn a_write_trees_op_mask_holds_against_the_tree_ops() {
     assert_eq!(unlinkat(root, a), refused);
     assert_eq!(renameat(root, a, b), refused);
     assert_eq!(truncateat(root, a), refused);
-    assert_eq!(calls(), vec!["open / tmp/A 0x6"], "a masked tree op reached the filesystem");
+    assert_eq!(calls(), vec!["open / /tmp/A 0x6"], "a masked tree op reached the filesystem");
 
     dir(tid, "/tmp", CapPerms::RW);
     assert_eq!(unlinkat(root, a), FS_ANSWER, "an unmasked tree beside the masked one");
@@ -315,7 +313,7 @@ fn a_write_trees_op_mask_holds_against_the_tree_ops() {
 /// renames or truncates, though a write tree covers the result, and the
 /// filesystem is never asked. A `..` inside the name stays legal.
 ///
-/// **Canary.** Pass `entry: false` from `mutate_at` to `name_beneath`: the
+/// **Canary.** Pass `entry: false` from `mutate_at` to `name_in_root`: the
 /// `.` unlink reaches the filesystem as `rmdir /tmp/a`.
 #[test]
 fn a_dot_or_dot_dot_entry_is_refused_for_the_tree_ops() {
@@ -346,8 +344,8 @@ fn a_dot_or_dot_dot_entry_is_refused_for_the_tree_ops() {
 /// readable bytes with no NUL in the first `PATH_MAX_BYTES`, for a name op and
 /// an open alike; nothing reaches the filesystem.
 ///
-/// **Canary.** Answer `Fault` for every failed copy in
-/// `copy_path_from_user`: the mkdirat reads -14.
+/// **Canary.** Answer `Fault` for every failed copy in `Paths::copy`: the
+/// mkdirat reads -14.
 #[test]
 fn a_name_longer_than_the_copy_is_too_long() {
     let _g = serial();
@@ -380,12 +378,12 @@ fn a_tree_holder_is_contained_while_degraded() {
     let held = mkdirat(root, a);
     let not_held = mkdirat(root, b);
     azos_caps::cap::degraded_set(false);
-    assert_eq!(held, Status::Again.to_syscall_ret());
+    assert_eq!(held, Status::Contained.to_syscall_ret());
     assert_eq!(not_held, eacces());
     assert_eq!(seen(), vec![(FILE_CODE, 0, true)], "only the non-holder is recorded");
 }
 
-/// **Kernel tasks need no write tree**, as they pass `cap_check`: the
+/// **Kernel tasks need no write tree**: the
 /// directory still names where the name is (a kernel task acts beneath a
 /// directory it holds, as any other).
 #[test]
@@ -418,10 +416,10 @@ fn a_tree_capability_is_not_a_descriptor() {
     let cap = azos_caps::file_cap::file_tree_grant_cap(tid, "/fat", CapPerms::RW)
         .expect("tree grant")
         .raw()
-        .as_raw() as u64;
+        .user_word(tid);
     let ecapkind = Status::CapKind.to_syscall_ret();
-    assert_eq!(sys_file_read_typed(cap, SCRATCH as u64, 1), ecapkind);
-    assert_eq!(sys_file_write_typed(cap, SCRATCH as u64, 1), ecapkind);
+    assert_eq!(sys_file_read_at(cap, SCRATCH as u64, 1, 0), ecapkind);
+    assert_eq!(sys_file_write_at(cap, SCRATCH as u64, 1, 0), ecapkind);
     assert_eq!(sys_fsync_typed(cap), ecapkind);
     assert_eq!(sys_close_typed(cap), ecapkind);
     assert!(azos_caps::cap_store::with_table(tid, |t| {
@@ -473,7 +471,7 @@ fn of(w: u64) -> OpenFlags {
 
 /// The raw handle of a tree capability, granted as the topology grants it.
 fn dir(tid: u32, root: &str, perms: CapPerms) -> u64 {
-    azos_caps::file_cap::file_tree_grant_cap(tid, root, perms).expect("tree grant").raw().as_raw() as u64
+    azos_caps::file_cap::file_tree_grant_cap(tid, root, perms).expect("tree grant").raw().user_word(tid)
 }
 
 fn ecapperms() -> i64 { Status::CapPerms.to_syscall_ret() }
@@ -492,7 +490,7 @@ fn a_read_directory_admits_only_a_read_only_open() {
     let d = dir(tid, "/fat", CapPerms::READ);
     let (a, _) = paths(page, b"CAPS.SIG", b"");
     assert_eq!(super::sys_file_openat_typed(d, a, READ), FS_ANSWER);
-    assert_eq!(calls(), vec!["open /fat CAPS.SIG 0x1".to_string()]);
+    assert_eq!(calls(), vec!["open /fat /fat/CAPS.SIG 0x1".to_string()]);
     for flags in [WRITE, READ_WRITE, READ | CREATE, READ | TRUNCATE, WRITE | CREATE | TRUNCATE] {
         assert_eq!(super::sys_file_openat_typed(d, a, flags), ecapperms(), "open flags {flags:#x} was not refused");
     }
@@ -529,11 +527,11 @@ fn a_read_only_root_writes_only_beneath_a_write_tree() {
         assert_eq!(open(name, READ), FS_ANSWER, "a read-only open works anywhere");
     }
     assert_eq!(calls(), vec![
-        "open / fat/X.TXT 0x6".to_string(),
-        "open / fat/X.TXT 0x1".to_string(),
-        "open / tmp/X.TXT 0x1".to_string(),
-        "open / nosuch/X 0x1".to_string(),
-        "open / fat/../nosuch/X 0x1".to_string(),
+        "open / /fat/X.TXT 0x6".to_string(),
+        "open / /fat/X.TXT 0x1".to_string(),
+        "open / /tmp/X.TXT 0x1".to_string(),
+        "open / /nosuch/X 0x1".to_string(),
+        "open / /nosuch/X 0x1".to_string(),
     ]);
 }
 
@@ -606,13 +604,12 @@ fn only_a_tree_rooted_at_the_installers_subtree_changes_it() {
 }
 
 /// **A WRITE directory admits creating, truncating and writing; the
-/// filesystem is handed the capability's root and the name as given.** The
-/// join that keeps the name beneath the root is the filesystem's
-/// (`vfs::join_beneath`, `tests/host/fs-tests/src/capdir.rs`); what this layer
-/// owns is that the root is the capability's, never the caller's.
+/// filesystem is handed the capability's root and the joined path**, the one
+/// the write authority was asked about. A name that climbs out is `Invalid`
+/// and reaches no filesystem.
 ///
-/// **Canary.** Pass the caller's name as the root too (swap the arguments of
-/// `open_at` in `open_beneath`): the recorded root is the name.
+/// **Canary.** Pass the path as the root too (swap the arguments of
+/// `open_at` in `open_beneath`): the recorded root is the path.
 #[test]
 fn a_write_directory_admits_changing_opens_with_its_own_root() {
     let _g = serial();
@@ -622,10 +619,9 @@ fn a_write_directory_admits_changing_opens_with_its_own_root() {
     let d = dir(tid, "/fat//LOGS/", CapPerms::RW);
     let (a, x) = paths(page, b"LOG.TXT", b"../ESCAPE");
     assert_eq!(super::sys_file_openat_typed(d, a, WRITE | CREATE | TRUNCATE), FS_ANSWER);
-    assert_eq!(super::sys_file_openat_typed(d, x, READ_WRITE), FS_ANSWER);
+    assert_eq!(super::sys_file_openat_typed(d, x, READ_WRITE), Status::Invalid.to_syscall_ret());
     assert_eq!(calls(), vec![
-        "open /fat/LOGS LOG.TXT 0xe".to_string(),
-        "open /fat/LOGS ../ESCAPE 0x3".to_string(),
+        "open /fat/LOGS /fat/LOGS/LOG.TXT 0xe".to_string(),
     ]);
 }
 
@@ -645,7 +641,7 @@ fn only_a_tree_capability_is_a_directory() {
     assert!(super::sys_file_openat_typed(0x1234_5678, a, READ) < 0, "forged handle");
     // A capability that names descriptor 5 (what DOMAIN_OPEN used to mint).
     let fd_cap = azos_caps::cap_store::grant::<azos_caps::cap::targets::File>(tid, CapPerms::READ, 5)
-        .expect("grant").raw().as_raw() as u64;
+        .expect("grant").raw().user_word(tid);
     assert_eq!(super::sys_file_openat_typed(fd_cap, a, READ), Status::CapKind.to_syscall_ret());
     assert_eq!(calls(), Vec::<String>::new());
 }
@@ -664,18 +660,17 @@ fn a_writing_open_is_contained_while_degraded() {
     let w = super::sys_file_openat_typed(d, a, WRITE);
     let r = super::sys_file_openat_typed(d, a, READ);
     azos_caps::cap::degraded_set(false);
-    assert_eq!(w, Status::Again.to_syscall_ret());
+    assert_eq!(w, Status::Contained.to_syscall_ret());
     assert_eq!(r, FS_ANSWER);
 }
 
 /// **The Linux personality opens beneath the held tree that covers the path.**
-/// A tree on `/fat` serves `/fat/F.TXT` as the name `F.TXT` beneath `/fat`
-/// (the doubled slashes and the root's depth do not shift the name); a path no
+/// A tree on `/fat` serves `/fat/F.TXT` with `/fat` as its root; a path no
 /// held tree covers, or a tree that cannot write for a writing open, is
 /// refused.
 ///
-/// **Canary.** Cut the name by the root's byte length instead of its
-/// components (`rel_below`): `//fat//F.TXT` opens the name `t//F.TXT`.
+/// **Canary.** Pass `/` as the root in `file_open_typed_kpath`: every recorded
+/// root is `/`.
 #[cfg(feature = "personality-linux")]
 #[test]
 fn the_personality_opens_beneath_the_covering_tree() {
@@ -686,10 +681,10 @@ fn the_personality_opens_beneath_the_covering_tree() {
     dir(tid, "/fat", CapPerms::RW);
     dir(tid, "/tmp", CapPerms::READ);
     assert_eq!(super::file_open_typed_kpath(b"/fat/F.TXT", of(READ_WRITE)), FS_ANSWER);
-    assert_eq!(super::file_open_typed_kpath(b"//fat//SUB///F.TXT", of(READ)), FS_ANSWER);
+    assert_eq!(super::file_open_typed_kpath(b"/fat/SUB/F.TXT", of(READ)), FS_ANSWER);
     assert_eq!(super::file_open_typed_kpath(b"/tmp/T.TXT", of(READ)), FS_ANSWER);
     assert_eq!(calls(), vec![
-        "open /fat F.TXT 0x3", "open /fat SUB///F.TXT 0x1", "open /tmp T.TXT 0x1",
+        "open /fat /fat/F.TXT 0x3", "open /fat /fat/SUB/F.TXT 0x1", "open /tmp /tmp/T.TXT 0x1",
     ]);
     assert_eq!(super::file_open_typed_kpath(b"/tmp/T.TXT", of(WRITE)), eacces(), "/tmp is READ");
     assert_eq!(super::file_open_typed_kpath(b"/fatx/F.TXT", of(READ)), eacces(), "/fatx is not under /fat");
@@ -725,7 +720,7 @@ fn the_root_directory_is_the_tree_on_slash() {
     assert_eq!(&buf[..n], b"/");
     let (a, _) = paths(page, b"fat/X\0", b"");
     assert_eq!(super::sys_file_openat_typed(root, a, READ), FS_ANSWER);
-    assert_eq!(calls(), vec!["open / fat/X 0x1".to_string()]);
+    assert_eq!(calls(), vec!["open / /fat/X 0x1".to_string()]);
 }
 
 /// **Stat, listing and statfs through a directory capability tell the
@@ -733,7 +728,7 @@ fn the_root_directory_is_the_tree_on_slash() {
 /// backend that follows links can keep a link inside it.
 ///
 /// **Canary.** Make `sys_statat`, `sys_readdirat` or `sys_statfsat` call the
-/// seam's rootless `stat`, `readdir` or `statfs`: nothing is noted.
+/// seam with the root `/`: another root is noted.
 #[test]
 fn stat_listing_and_statfs_name_the_directory_they_are_rooted_at() {
     let _g = serial();
@@ -745,7 +740,7 @@ fn stat_listing_and_statfs_name_the_directory_they_are_rooted_at() {
     let out = (SCRATCH + 0x1000) as u64;
     assert_eq!(sys_statat(d, a, out), FS_ANSWER);
     assert_eq!(sys_statfsat(d, a, out, azos_abi::syscall_nr::STATFS_BYTES as u64), FS_ANSWER);
-    assert_eq!(sys_readdirat(d, a, 2, out, azos_abi::syscall_nr::READDIR_NAME_BYTES as u64), Err(FS_ANSWER));
+    assert_eq!(sys_readdirat(d, a, 2, out, azos_abi::fs::DIR_BUF_MIN as u64), Err(FS_ANSWER));
     assert_eq!(
         calls(),
         vec!["stat /fat/x /fat/x/f/g".to_string(), "statfs /fat/x /fat/x/f/g".to_string(), "readdir /fat/x /fat/x/f/g 2".to_string()]
@@ -778,23 +773,18 @@ fn the_ops_that_change_the_tree_name_the_directory_they_are_rooted_at() {
     ]);
 }
 
-/// A filesystem that implements only the rootless `stat`, `readdir` and
-/// `statfs`: every `*_beneath` of it is the seam's default.
+/// A filesystem that implements only the rootless `stat` and `statfs`, and
+/// lists nothing: every `*_beneath` of it is the seam's default.
 struct Plain;
 
 impl crate::file_ops::FileOps for Plain {
     fn open_at(&self, _: &[u8], _: &[u8], _: azos_abi::fs::OpenFlags) -> i64 { unreachable!() }
     fn close(&self, _: i32) -> i64 { unreachable!() }
-    fn read(&self, _: i32, _: &mut [u8]) -> i64 { unreachable!() }
-    fn write(&self, _: i32, _: &[u8]) -> i64 { unreachable!() }
-    fn lseek(&self, _: i32, _: i64, _: i32) -> i64 { unreachable!() }
+    fn read(&self, _: i32, _: azos_abi::fs::Place, _: &mut [u8]) -> i64 { unreachable!() }
+    fn write(&self, _: i32, _: azos_abi::fs::Place, _: &[u8]) -> i64 { unreachable!() }
     fn dup(&self, _: i32) -> i64 { unreachable!() }
     fn mkdir(&self, _: &[u8], _: &[u8]) -> i64 { unreachable!() }
     fn unlink(&self, _: &[u8], _: &[u8]) -> i64 { unreachable!() }
-    fn readdir(&self, p: &[u8], i: u32) -> Option<([u8; azos_abi::syscall_nr::READDIR_NAME_BYTES], u32, bool)> {
-        note(format!("readdir {} {i}", s(p)));
-        None
-    }
     fn release_all(&self, _: u32) -> usize { unreachable!() }
     fn read_whole(&self, _: &[u8], _: &mut [u8]) -> usize { unreachable!() }
     fn stat(&self, p: &[u8]) -> Result<azos_abi::fs::Stat, i64> { note(format!("stat {}", s(p))); Err(FS_ANSWER) }
@@ -804,13 +794,13 @@ impl crate::file_ops::FileOps for Plain {
 static PLAIN: Plain = Plain;
 
 /// **A seam that has not taken the root serves only a caller rooted at `/`.**
-/// Through a directory on `/fat/x`, the stat, listing and statfs of a name
+/// Through a directory on `/fat/x`, the stat and statfs of a name
 /// beneath it are refused (`Denied`) by the seam's own defaults, and the
 /// rootless methods are never reached; through the root directory, the
-/// same three reach them with the joined path.
+/// same two reach them with the joined path.
 ///
 /// **Canary.** `beneath-default-open-canary`: the defaults drop the root,
-/// and the three calls beneath `/fat/x` reach the rootless methods.
+/// and the two calls beneath `/fat/x` reach the rootless methods.
 #[test]
 fn a_seam_without_the_root_serves_only_a_caller_rooted_at_slash() {
     let _g = serial();
@@ -824,12 +814,11 @@ fn a_seam_without_the_root_serves_only_a_caller_rooted_at_slash() {
     let out = (SCRATCH + 0x1000) as u64;
     assert_eq!(sys_statat(sub, a, out), eacces());
     assert_eq!(sys_statfsat(sub, a, out, azos_abi::syscall_nr::STATFS_BYTES as u64), eacces());
-    assert_eq!(sys_readdirat(sub, a, 0, out, azos_abi::syscall_nr::READDIR_NAME_BYTES as u64), Err(eacces()));
     assert_eq!(calls(), Vec::<String>::new(), "a refused call reached the rootless seam");
     assert_eq!(sys_statat(root, b, out), FS_ANSWER);
     assert_eq!(sys_statfsat(root, b, out, azos_abi::syscall_nr::STATFS_BYTES as u64), FS_ANSWER);
-    assert_eq!(sys_readdirat(root, b, 0, out, azos_abi::syscall_nr::READDIR_NAME_BYTES as u64), Ok(None));
-    assert_eq!(calls(), vec!["stat /fat/x/f".to_string(), "statfs /fat/x/f".to_string(), "readdir /fat/x/f 0".to_string()]);
+    assert_eq!(sys_readdirat(root, b, 0, out, azos_abi::fs::DIR_BUF_MIN as u64), Err(Status::Unsupported.to_syscall_ret()));
+    assert_eq!(calls(), vec!["stat /fat/x/f".to_string(), "statfs /fat/x/f".to_string()]);
 }
 
 /// **The Linux personality stats and lists beneath the held tree that covers
@@ -853,7 +842,7 @@ fn the_personality_stats_and_lists_beneath_the_covering_tree() {
     let root = super::KpathRoot::covering(b"/fat/F.TXT", NODE_STATAT).expect("the tree covers its entry");
     assert_eq!(root.stat(b"/fat/F.TXT"), Err(FS_ANSWER));
     let root = super::KpathRoot::covering(b"/fat", NODE_READDIR).expect("the tree covers its own root");
-    assert_eq!(root.readdir(b"/fat", 3), Err(FS_ANSWER));
+    assert_eq!(root.list(b"/fat", 3, &mut |_| true), Err(FS_ANSWER));
     assert_eq!(calls(), vec!["stat /fat /fat/F.TXT".to_string(), "readdir /fat /fat 3".to_string()]);
     assert_eq!(seen(), vec![]);
     assert_eq!(super::KpathRoot::covering(b"/etc/passwd", NODE_STATAT).err(), Some(eacces()));

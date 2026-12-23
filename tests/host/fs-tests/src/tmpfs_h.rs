@@ -46,7 +46,7 @@ pub fn clear() {
         let mut entries = Vec::new();
         let mut e = super::vfs::DirEnt::new();
         let mut cookie = 0;
-        while let Ok(Some(next)) = TMPFS_TMP.readdir(dir.as_bytes(), cookie, &mut e) {
+        while let Ok(Some(next)) = super::vfs::entry_from(&TMPFS_TMP, dir.as_bytes(), 0, cookie, &mut e) {
             entries.push((String::from_utf8_lossy(e.name()).into_owned(), e.is_dir));
             cookie = next;
         }

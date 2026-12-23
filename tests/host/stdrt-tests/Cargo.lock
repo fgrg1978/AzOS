@@ -63,6 +63,7 @@ dependencies = [
  "azos_ktest",
  "azos_libsys_macros",
  "azos_rings",
+ "azos_rt_core",
 ]
 
 [[package]]
@@ -98,11 +99,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_rt_core"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+]
+
+[[package]]
 name = "azos_stdrt"
 version = "0.1.0"
 dependencies = [
  "azos_abi",
+ "azos_bytepipe",
  "azos_crng",
+ "azos_rt_core",
  "azos_ualloc",
 ]
 
@@ -114,6 +124,7 @@ dependencies = [
  "azos_crng",
  "azos_devif",
  "azos_idl",
+ "azos_rt_core",
  "azos_stdrt",
  "azos_term",
 ]

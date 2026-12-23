@@ -23,7 +23,7 @@ pub(crate) fn create_sys_wdt_task(hart: i8) {
                [hart {}]", hart);
     // The extensions' and base providers' tasks (the GPIO kill switch), with
     // the watchdog, so every kernel that runs one runs them.
-    azos_actuation::providers::start_tasks(super::super::blk_irq::enable_line, spawn_effect_loop);
+    azos_actuation::providers::start_tasks(super::super::line_handlers::enable_gpio_line, spawn_effect_loop);
     // The extensions' enforcers, in one task on the watchdog's CPU.
     let enforcers = azos_actuation::enforce::enforcer_count();
     // Each manifest asserts its own count at build time; this is their sum.

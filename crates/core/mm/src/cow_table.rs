@@ -25,6 +25,19 @@ pub fn page_addref(phys: usize) -> KResult<()> {
     }
 }
 
+/// One more reference of a frame that two holders have already, for a reader that must find it unchanged: while it is held no holder is the last, so none writes it in place. `false`, nothing taken: at most one holder, or an unmanaged frame.
+pub fn page_addref_shared(phys: usize) -> bool {
+    let Some(d) = pmm::desc_of(phys) else { return false };
+    let mut cur = d.refcount.load(Ordering::Relaxed);
+    while cur > 1 {
+        match d.refcount.compare_exchange_weak(cur, cur.saturating_add(1), Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(now) => cur = now,
+        }
+    }
+    false
+}
+
 pub fn page_decref(phys: usize) -> bool {
     let Some(d) = pmm::desc_of(phys) else { return true };
     let mut cur = d.refcount.load(Ordering::Relaxed);

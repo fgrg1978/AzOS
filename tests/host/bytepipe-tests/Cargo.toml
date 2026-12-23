@@ -13,3 +13,8 @@ description = "Host-side tests for azos_bytepipe. Excluded from the kernel works
 azos_bytepipe = { path = "../../../crates/core/bytepipe" }
 azos_rings = { path = "../../../crates/core/rings" }
 azos_abi = { path = "../../../crates/core/abi" }
+
+# `tests/fork_identity.rs`: the id a copied process keeps, and the foreign fork that says it changed.
+[dev-dependencies]
+azos_rt_core = { path = "../../../crates/core/rt-core" }
+azos_lx_sys = { path = "../../../userspace/lib/lx-sys" }

@@ -76,6 +76,22 @@ fn program_msix_entry_addresses_do_not_overlap_between_vectors() {
 }
 
 
+/// Masking an entry leaves its message alone, and an entry past the table is not touched.
+///
+/// Mutation: write the control word of the next entry, or drop the bound.
+#[test]
+fn msix_mask_keeps_the_message() {
+    let (bar, m) = (FakeBar::new(), msix_info(2, 0x1000, 0x2000));
+    assert!(program_msix_entry(&bar, &m, 1, 0x1_2345_6000, 77, false));
+    let words = |i: usize| [0, 4, 8, 12].map(|o| bar.read32(m.table_offset as usize + i * 16 + o));
+    let open = words(1);
+    assert!(mask_msix_entry(&bar, &m, 1, true));
+    assert_eq!(words(1), [open[0], open[1], open[2], 1]);
+    assert!(mask_msix_entry(&bar, &m, 1, false));
+    assert_eq!(words(1), open);
+    assert!(!mask_msix_entry(&bar, &m, m.table_size, true));
+}
+
 #[test]
 fn msix_pba_pending_reads_the_right_bit() {
     let bar = FakeBar::new();

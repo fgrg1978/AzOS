@@ -9,17 +9,18 @@
 choice
     prompt "Hardware class (HWCLASS)"
     default HWCLASS_EMBEDDED if PRESET_FIRMWARE || PRESET_WEARABLE
-    default HWCLASS_DESKTOP if PRESET_DESKTOP
+    default HWCLASS_DESKTOP if PRESET_DESKTOP || PRESET_IA
     default HWCLASS_SERVER if PRESET_SERVER
     default HWCLASS_SBC
     help
       The class of machine the image runs on. It picks the resource-limit
       tier (config/limits/Kconfig.limits): embedded the smallest tables,
-      sbc and desktop the Edge tables, server the Fleet tables. Each limit
+      sbc the Edge tables, desktop and server the large-machine tables. Each limit
       can still be set by hand under "Resource Limits".
 
     config HWCLASS_EMBEDDED
         bool "Embedded (small boards, 16-64 MiB of RAM)"
+        depends on !PRESET_IA
         help
           Small boards running one device's workload, linked into the 14 MiB
           above the firmware (arch/riscv/boot/linker-embedded.ld). The smallest tables.
@@ -33,12 +34,14 @@ choice
     config HWCLASS_DESKTOP
         bool "Desktop / workstation"
         help
-          The Edge tables until the desktop tier has its own.
+          Its own capacity tier: thousands of descriptors and sockets, a
+          128 MiB kernel heap, 2 GiB of RAM by default. The bounds the
+          scheduler reasons over (tasks aside) stay those of the SBC.
 
     config HWCLASS_SERVER
         bool "Server / gateway machine"
         help
           Many devices aggregated: the Fleet tables (a 135 MiB static image
-          and a 256 MiB kernel heap).
+          and a 256 MiB kernel heap), at least as large as the desktop's.
 
 endchoice

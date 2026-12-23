@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-/// TCP (RFC 793, 6298, 6528, 5681). `TCP_MAX_CONNS` connections. Each unacked byte is queued once and retransmitted from SND.UNA.
+/// TCP (RFC 793, 6298, 6528, 5681). Up to `TCP_MAX_CONNS` connections. Each unacked byte is queued once and retransmitted from SND.UNA.
 
 use azos_sync::SpinLock;
 
@@ -11,6 +11,17 @@ use wcet_macro::wcet;
 
 #[path = "tcp/cookie.rs"]
 mod cookie;
+#[path = "tcp/heap_fit.rs"]
+pub mod heap_fit;
+#[path = "tcp/backlog.rs"]
+mod backlog;
+pub use backlog::{clamp_backlog, listen_backlog};
+#[path = "tcp/index.rs"]
+pub(crate) mod index;
+use index::{draw_index_key, IX_KEYED};
+
+/// Slots the demux lookups examined since boot. Public because host tests `#[path]`-include this file.
+pub fn lookup_slot_touches() -> u64 { index::LOOKUP_SLOT_TOUCHES.load(core::sync::atomic::Ordering::Relaxed) }
 use cookie::{cookie_accept, cookie_synack};
 
 /// One end of a connection. The family is fixed at open. Only the pseudo-header, the frame, the MSS, and IPv4 ARP look at it.
@@ -485,9 +496,15 @@ pub struct TcpConn {
     pub seq:          u32,
     pub ack:          u32,
     pub was_accepted: bool,   // `socket_accept` has claimed this slot
+    /// Which listener: in `Listen` its own id, in a connection the id of the listener that received it. 0 is a connection we opened: no listener may accept it.
+    listener:         u32,
+    /// A listener bound to a loopback address: no segment from the wire finds it.
+    node_only:        bool,
     pub rx_buf:       [u8; TCP_BUF_SIZE],
     pub rx_head:      usize,
     pub rx_tail:      usize,
+    // Once remote bytes enter a stream, its data may depend on them for its lifetime.
+    rx_remote:        bool,
 
     /// SND.UNA. `seq` is SND.NXT; in-flight is exactly `snd_una != seq`.
     snd_una:          u32,
@@ -595,6 +612,8 @@ pub struct TcpConn {
 
     /// Bumped each time [`TcpLayer::alloc`] hands the slot out. A [`TcpHandle`] from the previous owner no longer matches. `reset_conn_state` leaves it.
     gen:              u32,
+    /// Position + 1 of this slot's entry in the index; 0 for none. The entry may outlive the connection until the slot is opened again.
+    ix:               u32,
 }
 
 impl TcpConn {
@@ -608,10 +627,14 @@ impl TcpConn {
             seq:          0,
             ack:          0,
             was_accepted: false,
+            listener:     0,
+            node_only:    false,
             gen:          0,
+            ix:           0,
             rx_buf:       [0u8; TCP_BUF_SIZE],
             rx_head:      0,
             rx_tail:      0,
+            rx_remote:    false,
 
             snd_una:      0,
             tx_buf:       [0u8; TCP_SND_BUF_SIZE],
@@ -680,6 +703,12 @@ impl TcpConn {
         }
     }
 
+    /// Received by listener `id`, established, and not accepted yet. CloseWait too: the peer can FIN between polls, and the bytes stay in `rx_buf` until EOF.
+    fn waits_for(&self, id: u32) -> bool {
+        self.listener == id && !self.was_accepted
+            && matches!(self.state, TcpState::Established | TcpState::CloseWait)
+    }
+
     pub fn rx_available(&self) -> usize {
         if self.rx_tail >= self.rx_head {
             self.rx_tail - self.rx_head
@@ -712,6 +741,7 @@ impl TcpConn {
         self.pmtu_mss         = 0;
         self.rx_head          = 0;
         self.rx_tail          = 0;
+        self.rx_remote        = false;
         // Negotiated per connection. A stale shift would misread every window the new peer sends.
         self.wscale_ok        = false;
         self.snd_wscale       = 0;
@@ -930,17 +960,21 @@ pub fn flush_held_acks(due_only: bool) -> usize {
     if !ACK_HELD.swap(false, Ordering::AcqRel) { return 0; }
     let now = azos_time::now();
     const BATCH: usize = 4;
+    // Slots read per lock hold, so the hold does not grow with the table.
+    const SWEEP: usize = 64;
     let mut sent = 0usize;
     let mut still_held = false;
     let mut idx = 0usize;
-    while idx < TCP_MAX_CONNS {
+    let len = capacity();
+    while idx < len {
         // Up to BATCH ACKs per lock hold; none is sent with the lock held.
         let mut out: [Option<AckOut>; BATCH] = [const { None }; BATCH];
         let mut n = 0usize;
         let mac = {
             let mut t = TCP.lock();
             let mac = t.our_mac;
-            while idx < TCP_MAX_CONNS && n < BATCH {
+            let stop = (idx + SWEEP).min(len);
+            while idx < stop && n < BATCH {
                 let c = &mut t.conns[idx];
                 idx += 1;
                 if !c.ack_pending { continue; }
@@ -981,61 +1015,27 @@ struct TcpLayer {
     conns:        ConnTable,
     our_mac:      [u8; 6],
     our_ip:       [u8; 4],
-    /// Slot `find_conn` matched last. A `TcpConn` is far larger than a cache line, and bursts share a 4-tuple. `TCP_MAX_CONNS` means none yet.
-    last_matched: usize,
+    /// Key of the index hash, drawn once with no lock held. No connection opens before it is set.
+    ix_key:       Option<[u64; 2]>,
     /// Next offset into the ephemeral range. Drawn at interface initialization.
     eph_next:     u32,
-}
-
-/// Slots `find_conn` examined since boot (hint check plus the fallback scan).
-static FIND_CONN_SLOT_TOUCHES: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
-
-/// [`FIND_CONN_SLOT_TOUCHES`]. Public because host tests `#[path]`-include this file.
-pub fn find_conn_slot_touches() -> u64 {
-    FIND_CONN_SLOT_TOUCHES.load(core::sync::atomic::Ordering::Relaxed)
+    /// Per slot, for a listener: the unaccepted connections it holds ([`listen_backlog`]). Beside the table so a connection stays the size it is. Stale in any other state.
+    backlogs:     [u16; TCP_MAX_CONNS],
+    /// Last listener id handed out.
+    listeners:    u32,
 }
 
 impl TcpLayer {
     const fn new() -> Self {
         TcpLayer {
-            conns:        ConnTable { p: core::ptr::null_mut() },
+            conns:        ConnTable { p: core::ptr::null_mut(), len: 0 },
             our_mac:      [0; 6],
             our_ip:       [0; 4],
-            last_matched: TCP_MAX_CONNS, // out of range: "no hint yet"
+            ix_key:       None,
             eph_next:     0,
+            backlogs:     [0; TCP_MAX_CONNS],
+            listeners:    0,
         }
-    }
-
-    fn find_conn(&mut self, local_ip: &IpAddr, local_port: u16, remote_ip: &IpAddr, remote_port: u16) -> Option<usize> {
-        let matches = |c: &TcpConn| c.state != TcpState::Closed
-            && &c.local_ip == local_ip && c.local_port == local_port
-            && &c.remote_ip == remote_ip && c.remote_port == remote_port;
-        if self.last_matched < TCP_MAX_CONNS {
-            FIND_CONN_SLOT_TOUCHES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            if matches(&self.conns[self.last_matched]) {
-                return Some(self.last_matched);
-            }
-        }
-        for i in 0..self.conns.len() {
-            FIND_CONN_SLOT_TOUCHES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            if matches(&self.conns[i]) {
-                self.last_matched = i;
-                return Some(i);
-            }
-        }
-        None
-    }
-
-    /// Listener on `port` for this family. An IPv6 socket is IPv6-only.
-    fn find_listener(&self, port: u16, v6: bool) -> Option<usize> {
-        for i in 0..self.conns.len() {
-            let c = &self.conns[i];
-            if c.state == TcpState::Listen && c.local_port == port && c.local_ip.is_v6() == v6 {
-                return Some(i);
-            }
-        }
-        None
     }
 
     /// A free slot, generation advanced. Every earlier [`TcpHandle`] for the slot is stale. The one place a slot changes hands.
@@ -1044,6 +1044,7 @@ impl TcpLayer {
             if self.conns[i].state == TcpState::Closed {
                 #[cfg(not(feature = "tcp-handle-gen-canary"))]
                 { self.conns[i].gen = self.conns[i].gen.wrapping_add(1); }
+                self.conns[i].listener = 0;
                 return Some(i);
             }
         }
@@ -1068,18 +1069,24 @@ impl TcpLayer {
         if self.has_inbound_slot() { self.alloc() } else { None }
     }
 
-    /// The listener on `port` already holds `TCP_ACCEPT_BACKLOG` connections nobody has accepted.
-    fn accept_queue_full(&self, port: u16) -> bool {
-        if cfg!(feature = "tcp-accept-backlog-canary") {
+    /// Listener `id` already holds as many connections nobody has accepted as its backlog allows. Never for 0, a connection of ours.
+    fn accept_queue_full(&self, id: u32) -> bool {
+        if id == 0 || cfg!(feature = "tcp-accept-backlog-canary") {
             return false;
         }
-        if !self.conns.iter().any(|c| c.state == TcpState::Listen && c.local_port == port) {
-            return false;
-        }
-        self.conns.iter()
-            .filter(|c| c.local_port == port && !c.was_accepted
-                && matches!(c.state, TcpState::Established | TcpState::CloseWait))
-            .count() >= ACCEPT_BACKLOG
+        let Some(l) = self.conns.iter().position(|c| c.state == TcpState::Listen && c.listener == id) else { return false };
+        let cap = if cfg!(feature = "tcp-backlog-global-canary") { backlog::ACCEPT_BACKLOG } else { self.backlogs[l] as usize };
+        self.conns.iter().filter(|c| c.waits_for(id)).count() >= cap
+    }
+
+    /// Id of the listener on `port` for this family.
+    fn listener_id(&self, port: u16, v6: bool, remote: bool) -> Option<u32> {
+        self.listener_for(port, v6, remote).map(|i| self.conns[i].listener)
+    }
+
+    /// The listener a segment may reach, `remote` when it came from the wire.
+    fn listener_for(&self, port: u16, v6: bool, remote: bool) -> Option<usize> {
+        self.find_listener(port, v6).filter(|&i| !ip::hidden(self.conns[i].node_only, remote))
     }
 
     /// The handle of slot `idx` as it stands now.
@@ -1091,6 +1098,12 @@ impl TcpLayer {
     #[inline]
     fn live(&self, r: Ref) -> bool {
         r.idx < self.conns.len() && r.gen.map_or(true, |g| self.conns[r.idx].gen == g)
+    }
+
+    /// The connection `r` names, or `None` when its slot was reissued since `r` was taken.
+    #[inline]
+    fn conn(&mut self, r: Ref) -> Option<&mut TcpConn> {
+        if self.live(r) { Some(&mut self.conns[r.idx]) } else { None }
     }
 
     /// Slot `idx` if it still holds generation `gen` in `state`: what a timer pass read, released the lock over, and now writes back.
@@ -1151,65 +1164,115 @@ impl From<TcpHandle> for Ref {
     fn from(h: TcpHandle) -> Ref { Ref { idx: h.slot as usize, gen: Some(h.gen) } }
 }
 
-/// The connection slots as one table. A fresh slot is all zero.
-pub struct ConnArray {
-    c: [TcpConn; TCP_MAX_CONNS],
+const INDEX_LEN: usize = index::len_for(TCP_MAX_CONNS);
+
+/// Bytes of the connection slots followed by their fixed-size demux index.
+pub const fn conn_table_bytes(len: usize) -> usize {
+    len * core::mem::size_of::<TcpConn>() + core::mem::size_of::<index::Index<INDEX_LEN>>()
 }
 
-/// Where the table is. Null until the first lock of [`TCP`], so a build that never connects holds no table. Empty while null.
+const _: () = assert!(core::mem::align_of::<TcpConn>() >= core::mem::align_of::<index::Index<INDEX_LEN>>());
+
+/// Where the table is. Empty until the first lock of [`TCP`].
 struct ConnTable {
-    p: *mut ConnArray,
+    p: *mut TcpConn,
+    len: usize,
 }
 
 // SAFETY: reached only under the `TCP` lock.
 unsafe impl Send for ConnTable {}
 
+impl ConnTable {
+    fn table(&self) -> Option<(&[TcpConn], &index::Index<INDEX_LEN>)> {
+        if self.p.is_null() { return None; }
+        // SAFETY: the source supplies len zeroed slots followed by the aligned index;
+        // the run lives for the kernel's lifetime and is accessed under TCP's lock.
+        unsafe {
+            Some((core::slice::from_raw_parts(self.p, self.len), &*self.p.add(self.len).cast()))
+        }
+    }
+
+    fn table_mut(&mut self) -> Option<(&mut [TcpConn], &mut index::Index<INDEX_LEN>)> {
+        if self.p.is_null() { return None; }
+        // SAFETY: as above; the slots and index are disjoint and exclusively borrowed.
+        unsafe {
+            Some((core::slice::from_raw_parts_mut(self.p, self.len), &mut *self.p.add(self.len).cast()))
+        }
+    }
+}
+
 impl core::ops::Deref for ConnTable {
     type Target = [TcpConn];
     fn deref(&self) -> &[TcpConn] {
-        // SAFETY: non-null means a whole, owned table.
-        match unsafe { self.p.as_ref() } { Some(a) => &a.c, None => &[] }
+        self.table().map_or(&[], |(c, _)| c)
     }
 }
 
 impl core::ops::DerefMut for ConnTable {
     fn deref_mut(&mut self) -> &mut [TcpConn] {
-        // SAFETY: as above, and the caller holds the lock.
-        match unsafe { self.p.as_mut() } { Some(a) => &mut a.c, None => &mut [] }
+        self.table_mut().map_or(&mut [], |(c, _)| c)
     }
 }
 
 static CONN_SOURCE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static CONN_LEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-/// Where the connection table comes from (a typed kernel cache, set at boot).
-pub fn set_conn_source(f: fn() -> *mut ConnArray) {
+/// Set at boot. The source must supply a permanent, aligned, zeroed run of
+/// `conn_table_bytes(len)` bytes, or null on failure.
+pub fn set_conn_source(f: fn(usize) -> *mut TcpConn) {
     CONN_SOURCE.store(f as usize, core::sync::atomic::Ordering::Relaxed);
 }
 
 #[cfg(not(target_os = "none"))]
-fn fallback_conns() -> *mut ConnArray {
-    struct Host(core::cell::UnsafeCell<core::mem::MaybeUninit<ConnArray>>);
+fn fallback_conns() -> *mut TcpConn {
+    #[repr(C)]
+    struct Storage {
+        _align: [TcpConn; 0],
+        bytes: [u8; conn_table_bytes(TCP_MAX_CONNS)],
+    }
+    struct Host(core::cell::UnsafeCell<Storage>);
     // SAFETY: handed out to the one `TCP` table.
     unsafe impl Sync for Host {}
-    static HOST: Host = Host(core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()));
+    static HOST: Host = Host(core::cell::UnsafeCell::new(Storage {
+        _align: [], bytes: [0; conn_table_bytes(TCP_MAX_CONNS)],
+    }));
     HOST.0.get().cast()
 }
 #[cfg(target_os = "none")]
-fn fallback_conns() -> *mut ConnArray { core::ptr::null_mut() }
+fn fallback_conns() -> *mut TcpConn { core::ptr::null_mut() }
 
-fn conns_source() -> *mut ConnArray {
+fn conns_source(len: usize) -> *mut TcpConn {
     let f = CONN_SOURCE.load(core::sync::atomic::Ordering::Relaxed);
     if f == 0 { return fallback_conns(); }
-    // SAFETY: stored by `set_conn_source` from a `fn() -> *mut ConnArray`.
-    let f: fn() -> *mut ConnArray = unsafe { core::mem::transmute(f) };
-    f()
+    // SAFETY: stored by `set_conn_source` from a `fn(usize) -> *mut TcpConn`.
+    let f: fn(usize) -> *mut TcpConn = unsafe { core::mem::transmute(f) };
+    f(len)
 }
 
-/// The table, made with no lock held. It is megabytes, and zeroing it under `TCP` would break the spinlock hold bound. All-zero is `Closed`.
-static CONNS: azos_sync::once_obj::OnceObj<ConnArray> = azos_sync::once_obj::OnceObj::new();
+/// The zeroed run is made with no lock held. Publish its length with its pointer.
+static CONNS: azos_sync::once_obj::OnceObj<TcpConn> = azos_sync::once_obj::OnceObj::new();
 
-/// Make the table now, before the first lock of [`TCP`]. False when the memory is not there. Callers index up to `TCP_MAX_CONNS`, so the kernel stops the boot.
-pub fn provision() -> bool { !CONNS.get(conns_source).is_null() }
+fn get_conns(len: usize) -> *mut TcpConn {
+    CONNS.get(|| {
+        let p = conns_source(len);
+        if !p.is_null() {
+            CONN_LEN.store(len, core::sync::atomic::Ordering::Relaxed);
+        }
+        p
+    })
+}
+
+/// Make the table before the first lock of [`TCP`]. False when the memory is
+/// not there or the requested length does not match the provisioned table.
+pub fn provision(len: usize) -> bool {
+    len != 0 && len <= TCP_MAX_CONNS && !get_conns(len).is_null()
+        && CONN_LEN.load(core::sync::atomic::Ordering::Relaxed) == len
+}
+
+/// The provisioned capacity, zero before successful provisioning.
+pub fn capacity() -> usize {
+    if CONNS.peek().is_null() { 0 } else { CONN_LEN.load(core::sync::atomic::Ordering::Relaxed) }
+}
 
 struct TcpCell(SpinLock<TcpLayer>);
 
@@ -1217,9 +1280,15 @@ impl TcpCell {
     #[inline]
     #[track_caller]
     fn lock(&self) -> azos_sync::SpinLockGuard<'_, TcpLayer> {
-        let p = CONNS.get(conns_source);
+        let p = get_conns(TCP_MAX_CONNS);
+        let key = if IX_KEYED.load(core::sync::atomic::Ordering::Acquire) { None } else { draw_index_key() };
         let mut g = self.0.lock();
-        if g.conns.p.is_null() { g.conns.p = p; }
+        if g.conns.p.is_null() && !p.is_null() { g.conns = ConnTable { p, len: capacity() }; }
+        // Set once, under the lock and before any entry, so no entry is ever hashed under another key.
+        if let (Some(k), None) = (key, g.ix_key) {
+            g.ix_key = Some(k);
+            IX_KEYED.store(true, core::sync::atomic::Ordering::Release);
+        }
         g
     }
 }
@@ -1247,10 +1316,6 @@ fn generate_isn(src_ip: &IpAddr, dst_ip: &IpAddr, src_port: u16, dst_port: u16) 
 /// Kconfig `TCP_SYNCOOKIES`: a listener whose half-open slots are all taken
 /// answers a SYN with a cookie instead of reaping its oldest half-open slot.
 const TCP_SYNCOOKIES: bool = azos_limits::TCP_SYNCOOKIES;
-
-/// Kconfig `TCP_ACCEPT_BACKLOG`: connections per listener that are
-/// established and not yet accepted.
-const ACCEPT_BACKLOG: usize = azos_limits::TCP_ACCEPT_BACKLOG as usize;
 
 /// Inbound segments dropped because the listener's accept queue was full, and
 /// because no slot was left outside the outbound reserve.
@@ -1416,10 +1481,10 @@ fn ack_acceptable(ack: u32, snd_una: u32, snd_nxt: u32) -> bool {
 }
 
 /// An ACK of something we could have sent, after our FIN (RFC 9293 §3.10.7.4, RFC 5961 §5). `seq` does not count the FIN, so the limit is one past it.
-fn ack_credible(idx: usize, flags: u8, ack_num: u32) -> bool {
+fn ack_credible(r: Ref, flags: u8, ack_num: u32) -> bool {
     if flags & TCP_ACK == 0 { return false; }
-    let t = TCP.lock();
-    let c = &t.conns[idx];
+    let mut t = TCP.lock();
+    let Some(c) = t.conn(r) else { return false };
     ack_acceptable(ack_num, c.snd_una, c.seq.wrapping_add(1))
 }
 
@@ -1492,7 +1557,7 @@ pub(crate) fn port_in_use(port: u16) -> bool {
 /// host tests; everything else holds a [`TcpHandle`] ([`TcpHandle::listen`]).
 #[allow(dead_code, reason = "only cfg(test) drives the slot-index listener")]
 pub(crate) fn listen(port: u16) -> i32 {
-    listen_h(port, false).map_or(-1, |h| h.slot as i32)
+    listen_h(port, false, false, 0).map_or(-1, |h| h.slot as i32)
 }
 
 /// A listener of one family: it takes connections to any address of that
@@ -1500,14 +1565,10 @@ pub(crate) fn listen(port: u16) -> i32 {
 /// unspecified address `::`, which also says which family it is. `None` when
 /// another listener of the family holds `port` (a second one would never see a
 /// connection), or when no slot is free.
-fn listen_h(port: u16, v6: bool) -> Option<TcpHandle> {
+fn listen_h(port: u16, v6: bool, node_only: bool, backlog: usize) -> Option<TcpHandle> {
     let mut t = TCP.lock();
     let ip = if v6 { IpAddr::V6([0; 16]) } else { IpAddr::V4(t.our_ip) };
-    if !cfg!(feature = "listen-dup-canary")
-        && t.conns[..]
-            .iter()
-            .any(|c| c.state == TcpState::Listen && c.local_port == port && c.local_ip.is_v6() == v6)
-    {
+    if !cfg!(feature = "listen-dup-canary") && t.find_listener(port, v6).is_some() {
         return None;
     }
     // A listener is not a dial of ours: it leaves the outbound reserve alone.
@@ -1517,6 +1578,11 @@ fn listen_h(port: u16, v6: bool) -> Option<TcpHandle> {
     t.conns[idx].local_port = port;
     t.conns[idx].remote_ip  = if v6 { IpAddr::V6([0; 16]) } else { IpAddr::V4([0; 4]) };
     t.conns[idx].remote_port = 0;
+    t.backlogs[idx]         = listen_backlog(backlog);
+    t.listeners = t.listeners.wrapping_add(1).max(1);
+    t.conns[idx].listener   = t.listeners;
+    t.conns[idx].node_only  = node_only;
+    if !t.index(idx) { return None; }
     Some(t.handle(idx))
 }
 
@@ -1589,6 +1655,7 @@ fn connect_h<A: Into<IpAddr>>(dst_ip: A, dst_port: u16, src_port: u16) -> Option
     t.conns[idx].local_port  = src_port;
     t.conns[idx].remote_ip   = dst_ip;
     t.conns[idx].remote_port = dst_port;
+    if !t.index(idx) { return None; }
     t.conns[idx].ack         = 0;
     t.conns[idx].reset_conn_state();
     t.conns[idx].set_iss(seq);
@@ -1730,7 +1797,7 @@ fn send_data_inner(r: Ref, data: &[u8]) -> i32 {
             if room < smss { return 0; }
             if sack_next_seg(c, smss, false).is_some() {
                 drop(t);
-                retransmit(idx, &mac, &ip, Resend::SackLost);
+                retransmit(r, &mac, &ip, Resend::SackLost);
                 return 0;
             }
             (room as usize).min(
@@ -1891,14 +1958,18 @@ pub(crate) fn send_all_until<F: FnMut()>(
 
 /// Bytes copied, 0 if none are queued, -1 if the connection is gone.
 pub(crate) fn recv(r: impl Into<Ref>, buf: &mut [u8]) -> i32 {
+    recv_labeled(r, buf, &mut false)
+}
+
+pub(crate) fn recv_labeled(r: impl Into<Ref>, buf: &mut [u8], remote: &mut bool) -> i32 {
     let r = r.into();
-    let n = recv_inner(r, buf);
+    let n = recv_inner(r, buf, remote);
     // A held window update has a delayed-ACK deadline.
     if n > 0 { note_conn(r.idx); }
     n
 }
 
-fn recv_inner(r: Ref, buf: &mut [u8]) -> i32 {
+fn recv_inner(r: Ref, buf: &mut [u8], remote: &mut bool) -> i32 {
     let idx = r.idx;
     let (n, params, kick) = {
         let mut t = TCP.lock();
@@ -1913,6 +1984,7 @@ fn recv_inner(r: Ref, buf: &mut [u8]) -> i32 {
             return 0;
         }
         let n = avail.min(buf.len()).min(TCP_RECV_MAX_PER_CALL);
+        if n > 0 { *remote = c.rx_remote; }
         for i in 0..n {
             buf[i] = c.rx_buf[c.rx_head & TCP_BUF_MASK];
             c.rx_head = (c.rx_head + 1) & TCP_BUF_MASK;
@@ -1958,7 +2030,9 @@ pub(crate) fn abort(r: impl Into<Ref>) {
         let t = TCP.lock();
         if !t.live(r) { return; }
         let c = &t.conns[idx];
-        (t.our_mac, c.local_ip, c.state, c.local_port, c.remote_port, c.remote_ip, c.seq)
+        // Our SYN of a half-open connection took one sequence number that `seq` does not show yet.
+        let nxt = c.seq.wrapping_add((c.state == TcpState::SynRcvd) as u32);
+        (t.our_mac, c.local_ip, c.state, c.local_port, c.remote_port, c.remote_ip, nxt)
     };
     if state == TcpState::Closed || state == TcpState::Listen { return; }
 
@@ -2002,37 +2076,59 @@ fn send_fin_and_advance(r: Ref) -> bool {
 
 pub(crate) fn close(r: impl Into<Ref>) {
     let r = r.into();
-    if r.idx >= TCP_MAX_CONNS { return; }
     // The FIN's retransmission timer (or FIN-WAIT/LAST-ACK's).
     if send_fin_and_advance(r) { note_conn(r.idx); return; }
     // Any other state: drop the slot and tell the peer nothing, unless it is no longer this caller's.
     let mut t = TCP.lock();
-    if !t.live(r) { return; }
-    t.conns[r.idx].state = TcpState::Closed;
-    t.conns[r.idx].clear_send_queue();
+    let Some(c) = t.conn(r) else { return };
+    let listener = (c.state == TcpState::Listen).then_some(c.listener);
+    c.state = TcpState::Closed;
+    c.clear_send_queue();
+    drop(t);
+    if let Some(id) = listener { reset_unaccepted(id); }
 }
 
-/// Accept on `local_port`. Slot index, or -1. Marks the slot so it is not accepted twice. Host tests use the slot. Everyone else holds a [`TcpHandle`].
-#[allow(dead_code, reason = "only cfg(test) drives the slot-index acceptor")]
-pub(crate) fn accept(local_port: u16) -> i32 {
-    accept_h(local_port, false).map_or(-1, |h| h.slot as i32)
-}
-
-fn accept_h(local_port: u16, v6: bool) -> Option<TcpHandle> {
-    let mut t = TCP.lock();
-    for i in 0..t.conns.len() {
-        let c = &mut t.conns[i];
-        // CloseWait too: the peer can FIN between polls, and the bytes stay in `rx_buf` until EOF.
-        if matches!(c.state, TcpState::Established | TcpState::CloseWait)
-            && c.local_port == local_port
-            && c.local_ip.is_v6() == v6
-            && !c.was_accepted
-        {
-            c.was_accepted = true;
-            return Some(t.handle(i));
-        }
+/// Listener `id` is gone: reset what it received and nobody accepted. The next listener on the port must not get it, and nobody else would free the slots.
+fn reset_unaccepted(id: u32) {
+    if cfg!(feature = "tcp-orphan-children-canary") { return; }
+    loop {
+        let child = {
+            let t = TCP.lock();
+            t.conns.iter()
+                .position(|c| c.waits_for(id) || (c.listener == id && c.state == TcpState::SynRcvd))
+                .map(|i| t.handle(i))
+        };
+        let Some(h) = child else { return };
+        abort(h);
     }
-    None
+}
+
+/// Accept from the IPv4 listener on `local_port`. Slot index, or -1. Host tests use the slot. Everyone else holds a [`TcpHandle`].
+#[cfg(test)]
+pub(crate) fn accept(local_port: u16) -> i32 {
+    TcpHandle::accept(local_port).map_or(-1, |h| h.slot as i32)
+}
+
+#[cfg(test)]
+fn listener_on(port: u16, v6: bool) -> Option<TcpHandle> {
+    let t = TCP.lock();
+    t.find_listener(port, v6).map(|i| t.handle(i))
+}
+
+/// A connection `listener` received and nobody has taken, marked so it is not accepted twice. `None` for a handle that is not a live listener: its port says nothing about whose a connection is.
+fn accept_from(listener: TcpHandle) -> Option<TcpHandle> {
+    let mut t = TCP.lock();
+    let l = t.conn(listener.into()).filter(|c| c.state == TcpState::Listen)?;
+    let (id, port, v6) = (l.listener, l.local_port, l.local_ip.is_v6());
+    let i = t.conns.iter().position(|c| {
+        if cfg!(feature = "tcp-accept-by-port-canary") {
+            c.local_port == port && c.local_ip.is_v6() == v6 && c.waits_for(c.listener)
+        } else {
+            c.waits_for(id)
+        }
+    })?;
+    t.conns[i].was_accepted = true;
+    Some(t.handle(i))
 }
 
 /// IPv4 ingress. The checksum covers the pseudo-header and is mandatory (RFC 793 §3.1), so a mismatch is a drop.
@@ -2042,19 +2138,23 @@ pub fn handle_checked(src_ip: &[u8; 4], dst_ip: &[u8; 4], data: &[u8]) {
 
 /// [`handle_checked`] when the IPv4 header said CE (`ce`): a router marked the packet (RFC 3168 §5).
 pub fn handle_checked_ce(src_ip: &[u8; 4], dst_ip: &[u8; 4], data: &[u8], ce: bool) {
-    handle_checked_inner(&IpAddr::V4(*src_ip), &IpAddr::V4(*dst_ip), data, ce);
+    handle_ingress(src_ip, dst_ip, data, ce, true);
+}
+
+pub(crate) fn handle_ingress(src_ip: &[u8; 4], dst_ip: &[u8; 4], data: &[u8], ce: bool, remote: bool) {
+    handle_checked_inner(&IpAddr::V4(*src_ip), &IpAddr::V4(*dst_ip), data, ce, remote);
     // May have armed a deadline the sleeping poll task does not know about.
     note_all();
 }
 
 /// [`handle_checked`] for IPv6. Checksummed over the IPv6 pseudo-header (RFC 8200 §8.1). `ce` means the Traffic Class said CE.
 pub fn handle_checked_v6(src_ip: &[u8; 16], dst_ip: &[u8; 16], data: &[u8], ce: bool) {
-    handle_checked_inner(&IpAddr::V6(*src_ip), &IpAddr::V6(*dst_ip), data, ce);
+    handle_checked_inner(&IpAddr::V6(*src_ip), &IpAddr::V6(*dst_ip), data, ce, true);
     // May have armed a deadline the sleeping poll task does not know about.
     note_all();
 }
 
-fn handle_checked_inner(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
+fn handle_checked_inner(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool, remote: bool) {
     if data.len() < TCP_HDR_MIN { return; }
     // TCP has no length field. The segment is what IP already sliced.
     let tcp_len = match u16::try_from(data.len()) { Ok(n) => n, Err(_) => return };
@@ -2063,22 +2163,22 @@ fn handle_checked_inner(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool)
     let pseudo = src_ip.pseudo_sum(dst_ip, tcp_len);
     if tcp_checksum(pseudo, data) != 0 { return; }
 
-    handle(src_ip, dst_ip, data, ce);
+    handle(src_ip, dst_ip, data, ce, remote);
     // Wake TCP waiters now, not at the next 1 ms poll. No lock is held.
     crate::wait::TCP_WAITERS.notify();
 }
 
 /// Store inbound bytes, or hold them out of order, and ACK only what was stored. Empty payload does nothing. RFC 1122 §4.2.2.13: our FIN does not stop the peer.
 fn process_inbound_payload(
-    idx: usize, mac: &[u8; 6], ip: &IpAddr, seq: u32, payload: &[u8],
-    expected_ack: u32, rcv_wnd: u32, fin: bool, psh: bool, marked: bool, now: u64,
+    r: Ref, mac: &[u8; 6], ip: &IpAddr, seq: u32, payload: &[u8],
+    expected_ack: u32, rcv_wnd: u32, fin: bool, psh: bool, marked: bool, now: u64, remote: bool,
 ) {
     if payload.is_empty() { return; }
     // A start behind RCV.NXT is a partial retransmit: keep the new tail. Nothing new is a lost ACK (RFC 793 §3.9), so ACK again, unless a FIN rides along.
     let behind = expected_ack.wrapping_sub(seq);
     let (seq, payload) = if behind != 0 && behind < 1u32 << 31 {
         if behind as usize >= payload.len() {
-            if !fin { send_invalid_ack(idx, mac, ip, now); }
+            if !fin { send_invalid_ack(r, mac, ip, now); }
             return;
         }
         (expected_ack, &payload[behind as usize..])
@@ -2088,7 +2188,7 @@ fn process_inbound_payload(
     if seq == expected_ack {
         // ACK only bytes actually stored. Acking past a full ring would drop the tail while the sender advanced.
         let mut t = TCP.lock();
-        let c = &mut t.conns[idx];
+        let Some(c) = t.conn(r) else { return };
         let mut stored: u32 = 0;
         for &b in payload {
             let next = (c.rx_tail + 1) & TCP_BUF_MASK;
@@ -2100,6 +2200,7 @@ fn process_inbound_payload(
             c.rx_tail = next;
             stored += 1;
         }
+        if stored != 0 { c.rx_remote |= remote; }
         c.ack = seq.wrapping_add(stored);
         c.last_activity = now;
         c.rcv_unacked = c.rcv_unacked.saturating_add(stored);
@@ -2128,8 +2229,8 @@ fn process_inbound_payload(
     } else if seq.wrapping_sub(expected_ack) < rcv_wnd {
         // Out of order, still inside the window.
         let mut t = TCP.lock();
-        let c = &mut t.conns[idx];
-        store_ooo_segment(c, seq, payload);
+        let Some(c) = t.conn(r) else { return };
+        store_ooo_segment(c, seq, payload, remote);
         c.ooo_recent = seq;
         c.last_activity = now;
         // Duplicate ACK at once (RFC 5681 §4.2). SACK names what arrived.
@@ -2142,7 +2243,7 @@ fn process_inbound_payload(
 }
 
 /// A segment whose checksum `handle_checked` already verified. That is the only caller.
-fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
+fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool, remote: bool) {
     if data.len() < TCP_HDR_MIN { return; }
     let hdr = unsafe { &*(data.as_ptr() as *const TcpHdr) };
     let dst_port  = u16::from_be_bytes(hdr.dst_port);
@@ -2179,33 +2280,33 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
     };
     let now = azos_time::now();
 
-    let idx_opt = { TCP.lock().find_conn(&ip, dst_port, src_ip, src_port) };
+    let idx_opt = { let t = TCP.lock(); t.find_conn(&ip, dst_port, src_ip, src_port).map(|i| t.handle(i)) };
 
     // Bare SYN for a listening 4-tuple in TIME-WAIT: the peer is reconnecting. RFC 1122 §4.2.2.13 takes it only past the old RCV.NXT. The TIME-WAIT arm answers only FINs.
     let idx_opt = match idx_opt {
-        Some(i) if flags & (TCP_SYN | TCP_ACK | TCP_RST) == TCP_SYN => {
+        Some(h) if flags & (TCP_SYN | TCP_ACK | TCP_RST) == TCP_SYN => {
             let mut t = TCP.lock();
-            let listening = t.find_listener(dst_port, src_ip.is_v6()).is_some();
-            let c = &mut t.conns[i];
+            let listening = t.listener_for(dst_port, src_ip.is_v6(), remote).is_some();
+            let Some(c) = t.conn(h.into()) else { return };
             if c.state == TcpState::TimeWait && listening && seq_lt(c.ack, seq) {
                 c.state = TcpState::Closed;
                 c.clear_send_queue();
                 None
             } else {
-                Some(i)
+                Some(h)
             }
         }
         other => other,
     };
 
-    if let Some(idx) = idx_opt {
+    if let Some(h) = idx_opt {
+        let r = Ref::from(h);
         // RFC 793 §3.4: a valid RST closes a synchronised connection and frees the slot. An unvalidated one would pin it.
         if flags & TCP_RST != 0 {
             // SynSent and SynRcvd are checked too. Any sequence would close a connecting socket.
-            let (st, rcv_nxt, iss) = {
-                let t = TCP.lock();
-                (t.conns[idx].state, t.conns[idx].ack, t.conns[idx].seq)
-            };
+            let mut t = TCP.lock();
+            let Some(c) = t.conn(r) else { return };
+            let (st, rcv_nxt, iss) = (c.state, c.ack, c.seq);
             let acceptable = match st {
                 // RFC 793 §3.4: meaningful only if it ACKs our SYN. Otherwise any RST kills the connect and the ISN buys nothing.
                 TcpState::SynSent => {
@@ -2219,8 +2320,6 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
             if !acceptable {
                 return;
             }
-            let mut t = TCP.lock();
-            let c = &mut t.conns[idx];
             c.state          = TcpState::Closed;
             c.clear_send_queue();
             c.retx_count     = 0;
@@ -2229,14 +2328,14 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
         }
         // RFC 7323 §5.3 R1: PAWS, after the RST check. A reset is never refused for its timestamp.
         let seg_len = payload.len() + (flags & (TCP_SYN | TCP_FIN) != 0) as usize;
-        if !paws_admits(idx, &mac, &ip, seq, seg_len, ts_in, now) {
+        if !paws_admits(r, &mac, &ip, seq, seg_len, ts_in, now) {
             return;
         }
-        let state = { TCP.lock().conns[idx].state };
+        let Some(state) = TCP.lock().conn(r).map(|c| c.state) else { return };
         match state {
             TcpState::SynSent if flags & TCP_ACK != 0 => {
                 // RFC 793 §3.4: SEG.ACK must be ISS+1. Anything else is reset at SEG.ACK, their number, so it cannot close ours. Budgeted in `send_rst`. Not an RFC 5961 challenge ACK.
-                let iss = { TCP.lock().conns[idx].seq };
+                let Some(iss) = TCP.lock().conn(r).map(|c| c.seq) else { return };
                 if ack_num != iss.wrapping_add(1) {
                     send_rst(&mac, &ip, src_ip, dst_port, src_port, flags, seq, ack_num, 0);
                     return;
@@ -2245,7 +2344,7 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
                 let peer_opts = parse_syn_options(data, off);
                 {
                     let mut t = TCP.lock();
-                    let c = &mut t.conns[idx];
+                    let Some(c) = t.conn(r) else { return };
                     // RFC 793 §3.3: the SYN took one sequence number, so SND.NXT is ISS+1 before the first data byte.
                     c.seq   = c.seq.wrapping_add(1);
                     c.snd_una  = c.seq;
@@ -2278,7 +2377,7 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
                     c.open_window();
                 }
                 // The first segment without SYN: its window is scaled.
-                let a = { TCP.lock().conns[idx].take_ack(now) };
+                let Some(a) = TCP.lock().conn(r).map(|c| c.take_ack(now)) else { return };
                 send_ack(&mac, &a);
             }
             // Simultaneous open (RFC 793 §3.4, figure 8): answer a crossed SYN with a SYN-ACK from our ISS and wait in SynRcvd. An option is on only if their SYN carries it.
@@ -2286,7 +2385,7 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
                 let peer_opts = parse_syn_options(data, off);
                 let (iss, ack_n, offer) = {
                     let mut t = TCP.lock();
-                    let c = &mut t.conns[idx];
+                    let Some(c) = t.conn(r) else { return };
                     c.ack   = seq.wrapping_add(1);
                     c.state = TcpState::SynRcvd;
                     c.remote_mss = peer_opts.mss;
@@ -2318,13 +2417,14 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
             TcpState::SynRcvd if flags & TCP_ACK != 0 => {
                 // RFC 793 §3.4 / RFC 6528: SEG.ACK must be ISS+1, or an off-path ACK completes a spoofed handshake. A miss resets at SEG.ACK (RFC 793 §3.9) and leaves the half-open slot. Budgeted in `send_rst`.
                 let mut t = TCP.lock();
+                let Some(listener) = t.conn(r).map(|c| c.listener) else { return };
                 // A full accept queue leaves the child half-open. Its SYN-ACK is retried until one is taken.
-                if t.accept_queue_full(dst_port) {
+                if t.accept_queue_full(listener) {
                     drop(t);
                     inbound_dropped(true, &ip, src_ip, dst_port, src_port);
                     return;
                 }
-                let c = &mut t.conns[idx];
+                let Some(c) = t.conn(r) else { return };
                 if ack_num != c.seq.wrapping_add(1) {
                     drop(t);
                     send_rst(&mac, &ip, src_ip, dst_port, src_port, flags, seq, ack_num, 0);
@@ -2364,13 +2464,10 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
             TcpState::Established | TcpState::CloseWait => {
                 // A bare ACK still updates the window and the congestion state.
                 let fin = flags & TCP_FIN != 0;
-                let (expected_ack, rcv_wnd) = {
-                    let t = TCP.lock();
-                    (t.conns[idx].ack, t.conns[idx].rcv_wnd_max())
-                };
+                let Some((expected_ack, rcv_wnd)) = TCP.lock().conn(r).map(|c| (c.ack, c.rcv_wnd_max())) else { return };
                 if !segment_acceptable(seq, payload.len() + fin as usize, expected_ack, rcv_wnd) {
                     // RFC 793 §3.9: drop an unacceptable segment and ACK it, never RST. `send_invalid_ack` caps that. A lost ACK and a keep-alive are waiting for it.
-                    send_invalid_ack(idx, &mac, &ip, now);
+                    send_invalid_ack(r, &mac, &ip, now);
                     return;
                 }
 
@@ -2380,11 +2477,7 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
                     return;
                 }
                 let ack_ok = ack_present && {
-                    let (snd_una, snd_nxt) = {
-                        let t = TCP.lock();
-                        let c = &t.conns[idx];
-                        (c.snd_una, c.seq)
-                    };
+                    let Some((snd_una, snd_nxt)) = TCP.lock().conn(r).map(|c| (c.snd_una, c.seq)) else { return };
                     ack_acceptable(ack_num, snd_una, snd_nxt)
                 };
                 if ack_present && !ack_ok {
@@ -2392,22 +2485,22 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
                 }
 
                 if ack_ok {
-                    process_ack(idx, &mac, &ip, ack_num, peer_win,
+                    process_ack(r, &mac, &ip, ack_num, peer_win,
                                 payload.is_empty() && flags & (TCP_SYN | TCP_FIN) == 0,
                                 &data[TCP_HDR_MIN..off], ts_in.map(|t| t.1),
                                 flags & TCP_ECE != 0, now);
                 }
 
                 // RFC 9293 §3.10.7.4: CloseWait ignores text that starts at RCV.NXT. A repeat from before the FIN is still ACKed.
-                let marked = ecn_note(idx, flags, ce);
+                let marked = ecn_note(r, flags, ce);
                 let behind = expected_ack.wrapping_sub(seq);
                 let repeat = behind != 0 && behind < 1u32 << 31 && behind as usize >= payload.len();
                 if state != TcpState::CloseWait || repeat
                     || cfg!(feature = "tcp-closewait-data-canary")
                 {
-                    process_inbound_payload(idx, &mac, &ip,
+                    process_inbound_payload(r, &mac, &ip,
                                             seq, payload, expected_ack, rcv_wnd, fin,
-                                            flags & TCP_PSH != 0, marked, now);
+                                            flags & TCP_PSH != 0, marked, now, remote);
                 }
 
                 if flags & TCP_FIN != 0 {
@@ -2416,7 +2509,7 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
                         return;
                     }
                     let mut t = TCP.lock();
-                    let c = &mut t.conns[idx];
+                    let Some(c) = t.conn(r) else { return };
                     // Consume the FIN only once `ack` has reached seq+len. A short store or an out-of-order payload must not be ACKed as if it landed. The peer retransmits.
                     if c.ack != seq.wrapping_add(payload.len() as u32) {
                         return;
@@ -2432,22 +2525,19 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
             // RFC 1122 §4.2.2.13: we sent the FIN and the peer may still send. Trailing data is stored and ACKed.
             TcpState::FinWait1 => {
                 // Same drop as the synchronised arm: the payload is stored on `seq` alone.
-                if !ack_credible(idx, flags, ack_num) { return; }
+                if !ack_credible(r, flags, ack_num) { return; }
                 let fin = flags & TCP_FIN != 0;
-                let (expected_ack, rcv_wnd) = {
-                    let t = TCP.lock();
-                    (t.conns[idx].ack, t.conns[idx].rcv_wnd_max())
-                };
-                let marked = ecn_note(idx, flags, ce);
-                process_inbound_payload(idx, &mac, &ip,
+                let Some((expected_ack, rcv_wnd)) = TCP.lock().conn(r).map(|c| (c.ack, c.rcv_wnd_max())) else { return };
+                let marked = ecn_note(r, flags, ce);
+                process_inbound_payload(r, &mac, &ip,
                                         seq, payload, expected_ack, rcv_wnd, fin,
-                                        flags & TCP_PSH != 0, marked, now);
-                ack_data_in_fin_state(idx, &mac, &ip, seq, ack_num, flags, peer_win,
+                                        flags & TCP_PSH != 0, marked, now, remote);
+                ack_data_in_fin_state(r, &mac, &ip, seq, ack_num, flags, peer_win,
                                       payload.len(), expected_ack, rcv_wnd,
                                       &data[TCP_HDR_MIN..off], ts_in.map(|t| t.1), now);
                 {
                     let mut t = TCP.lock();
-                    let c = &mut t.conns[idx];
+                    let Some(c) = t.conn(r) else { return };
                     if ack_num == c.fin_seq.wrapping_add(1) {
                         // The FIN must be in the window, or any sequence walks us into TimeWait. Out of window falls through to FinWait2. Consume it only once `ack` reached seq+len, or a short store is ACKed as if it landed.
                         if flags & TCP_FIN != 0
@@ -2480,18 +2570,15 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
                 }
             }
             TcpState::FinWait2 => {
-                if !ack_credible(idx, flags, ack_num) { return; }
-                let (expected_ack, rcv_wnd) = {
-                    let t = TCP.lock();
-                    (t.conns[idx].ack, t.conns[idx].rcv_wnd_max())
-                };
-                let marked = ecn_note(idx, flags, ce);
-                process_inbound_payload(idx, &mac, &ip,
+                if !ack_credible(r, flags, ack_num) { return; }
+                let Some((expected_ack, rcv_wnd)) = TCP.lock().conn(r).map(|c| (c.ack, c.rcv_wnd_max())) else { return };
+                let marked = ecn_note(r, flags, ce);
+                process_inbound_payload(r, &mac, &ip,
                                         seq, payload, expected_ack, rcv_wnd,
-                                        flags & TCP_FIN != 0, flags & TCP_PSH != 0, marked, now);
+                                        flags & TCP_FIN != 0, flags & TCP_PSH != 0, marked, now, remote);
                 if flags & TCP_FIN != 0 {
                     let mut t = TCP.lock();
-                    let c = &mut t.conns[idx];
+                    let Some(c) = t.conn(r) else { return };
                     // Any sequence would close the connection and park `ack` anywhere.
                     if !seq_in_window(seq, expected_ack, rcv_wnd) { return; }
                     // Consume the FIN only once every byte ahead of it has landed.
@@ -2507,15 +2594,12 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
             TcpState::LastAck => {
                 if flags & TCP_ACK != 0 {
                     // Data sent from CloseWait may still be in flight.
-                    let (expected_ack, rcv_wnd) = {
-                        let t = TCP.lock();
-                        (t.conns[idx].ack, t.conns[idx].rcv_wnd_max())
-                    };
-                    ack_data_in_fin_state(idx, &mac, &ip, seq, ack_num, flags, peer_win,
+                    let Some((expected_ack, rcv_wnd)) = TCP.lock().conn(r).map(|c| (c.ack, c.rcv_wnd_max())) else { return };
+                    ack_data_in_fin_state(r, &mac, &ip, seq, ack_num, flags, peer_win,
                                           payload.len(), expected_ack, rcv_wnd,
                                           &data[TCP_HDR_MIN..off], ts_in.map(|t| t.1), now);
                     let mut t = TCP.lock();
-                    let c = &mut t.conns[idx];
+                    let Some(c) = t.conn(r) else { return };
                     // Only SEG.ACK == FIN+1. Any ACK would free the slot while the peer still holds it.
                     if ack_num != c.fin_seq.wrapping_add(1) { return; }
                     c.state = TcpState::Closed;
@@ -2527,7 +2611,7 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
                 if flags & TCP_FIN != 0 {
                     let a = {
                         let mut t = TCP.lock();
-                        let c = &mut t.conns[idx];
+                        let Some(c) = t.conn(r) else { return };
                         let text = if cfg!(feature = "tcp-timewait-raw-seq-canary") { 0 } else { data.len().saturating_sub(off) as u32 };
                         let fin_seq = seq.wrapping_add(text);
                         if !cfg!(feature = "tcp-timewait-any-fin-canary")
@@ -2546,7 +2630,7 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
         return;
     }
 
-    let listener_idx = { TCP.lock().find_listener(dst_port, src_ip.is_v6()) };
+    let listener_idx = { TCP.lock().listener_for(dst_port, src_ip.is_v6(), remote) };
     if listener_idx.is_none() {
         // No match and no listener: RST, or the peer waits out its timer. SYN and FIN count as one byte each. `data` includes the header, so the payload starts at `off`. A reset of the wrong sequence is discarded.
         let seg_len = data.len().saturating_sub(off) as u32
@@ -2555,134 +2639,113 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
         send_rst(&mac, &ip, src_ip, dst_port, src_port, flags, seq, ack_num, seg_len);
         return;
     }
-    if let Some(listen_idx) = listener_idx {
+    if listener_idx.is_some() {
         // RFC 793 §3.9 LISTEN, in order: ignore RST, reset anything with ACK (it names data this port never sent, a 1:1 reflection), then a SYN may open.
         if flags & TCP_RST != 0 { return; }
         if flags & TCP_ACK != 0 {
             // Cookie handshake, third leg (RFC 4987 §3.6): the slot is made now and this segment is its first.
             if flags & TCP_SYN == 0 && cookies_allowed() && cookie_budget_allows(now)
                 && cookie_accept(&ip, src_ip, dst_port, src_port, seq, ack_num, peer_win,
-                                 ts_in, now).is_some()
+                                 ts_in, now, remote).is_some()
             {
                 timer_kick();
-                return handle(src_ip, dst_ip, data, ce);
+                return handle(src_ip, dst_ip, data, ce, remote);
             }
             send_rst(&mac, &ip, src_ip, dst_port, src_port, flags, seq, ack_num, 0);
             return;
         }
         if flags & TCP_SYN != 0 {
-            // Half-open (SynRcvd) cap per listener: half the table. A further SYN reaps the oldest slot for this listener.
-            const MAX_HALF_OPEN_PER_LISTENER: usize = TCP_MAX_CONNS / 2;
-            // A full accept queue takes no new handshake, cookie or not.
-            if TCP.lock().accept_queue_full(dst_port) {
-                inbound_dropped(true, &ip, src_ip, dst_port, src_port);
-                return;
-            }
-            let half_open = {
-                let t = TCP.lock();
-                let mut n = 0usize;
-                for c in t.conns.iter() {
-                    if c.state == TcpState::SynRcvd && c.local_port == dst_port {
-                        n += 1;
-                    }
-                }
-                n
-            };
-            // Cookies when half-open slots or the table are full. The SYN-ACK is stateless. The key must come from a seeded pool. Past the budget, reap instead. No HMAC, and a real peer is still heard.
-            if (half_open >= MAX_HALF_OPEN_PER_LISTENER || !TCP.lock().has_inbound_slot())
-                && cookies_allowed()
-                && cookie_budget_allows(now)
-            {
-                let peer_opts = parse_syn_options(data, off);
-                cookie_synack(&mac, &ip, src_ip, dst_port, src_port, seq, flags, &peer_opts, now);
-                return;
-            }
-            if half_open >= MAX_HALF_OPEN_PER_LISTENER {
-                // A trickle at the reaper's cadence (~5 s) keeps this cap full. Reap the oldest half-open slot for this listener so a new SYN is not dropped behind it.
-                let oldest = {
-                    let t = TCP.lock();
-                    let mut found: Option<(usize, u64)> = None;
-                    for (i, c) in t.conns.iter().enumerate() {
-                        if c.state == TcpState::SynRcvd && c.local_port == dst_port
-                            && found.map_or(true, |(_, oldest_time)| c.retx_time < oldest_time)
-                        {
-                            found = Some((i, c.retx_time));
-                        }
-                    }
-                    found.map(|(i, _)| i)
-                };
-                match oldest {
-                    Some(victim) => {
-                        let mut t = TCP.lock();
-                        t.conns[victim].state = TcpState::Closed;
-                        t.conns[victim].reset_conn_state();
-                    }
-                    // Cap reached and nothing of ours to reap. Drop rather than take a slot nothing freed.
-                    None => return,
-                }
-            }
-            let new_idx_opt = { TCP.lock().alloc_inbound() };
-            if new_idx_opt.is_none() {
-                inbound_dropped(false, &ip, src_ip, dst_port, src_port);
-                return;
-            }
-            if let Some(mut new_idx) = new_idx_opt {
+            let peer_opts = parse_syn_options(data, off);
+            let cookies = cookies_allowed();
+            let mut opened = None;
+            let admitted = TCP.lock().admit_syn(dst_port, src_ip.is_v6(), remote, cookies, now, |c| {
                 isn_secret_ready();
                 let (our_seq, ts_off) = generate_isn(&ip, src_ip, dst_port, src_port);
-                let peer_opts = parse_syn_options(data, off);
-                // Echo only what the SYN offered (RFC 7323 §2.2). An option one side never offered is one the other cannot honour.
-                let offer = {
-                    let mut t = TCP.lock();
-                    // The lock was dropped above. Another hart's `connect` may have taken the slot.
-                    if t.conns[new_idx].state != TcpState::Closed {
-                        match t.alloc_inbound() {
-                            Some(i) => new_idx = i,
-                            None    => {
-                                drop(t);
-                                inbound_dropped(false, &ip, src_ip, dst_port, src_port);
-                                return;
-                            }
-                        }
-                    }
-                    let c = &mut t.conns[new_idx];
-                    c.state       = TcpState::SynRcvd;
-                    c.local_ip    = ip;
-                    c.local_port  = dst_port;
-                    c.remote_ip   = *src_ip;
-                    c.remote_port = src_port;
-                    c.seq         = our_seq;
-                    c.ack         = seq.wrapping_add(1);
-                    c.remote_mss  = peer_opts.mss;
-                    c.reset_conn_state();
-                    // Restore values that reset_conn_state cleared
-                    c.set_iss(our_seq);
-                    c.ack = seq.wrapping_add(1);
-                    c.remote_mss = peer_opts.mss;
-                    // Decided here. The SYN-ACK echoes what the peer offered, before any segment could carry a scaled window.
-                    if let Some(shift) = peer_opts.wscale {
-                        c.wscale_ok  = true;
-                        c.snd_wscale = shift;
-                        c.rcv_wscale = RCV_WSCALE;
-                    }
-                    c.sack_ok = peer_opts.sack_ok;
-                    c.ts_off  = ts_off;
-                    if let (true, Some(tsval)) = (TCP_TIMESTAMPS, peer_opts.ts) {
-                        c.ts_ok        = true;
-                        c.ts_recent    = tsval;
-                        c.ts_recent_at = now;
-                    }
-                    // An ECN-setup SYN carries ECE and CWR (RFC 3168 §6.1.1).
-                    c.ecn_ok = TCP_ECN && flags & (TCP_ECE | TCP_CWR) == TCP_ECE | TCP_CWR;
-                    let _ = listen_idx; // keep listener alive
-                    (c.synack_offer(now), c.synack_flags())
-                };
-                let ack_n = { TCP.lock().conns[new_idx].ack };
-                send_syn_segment(&mac, &ip, src_ip, dst_port, src_port,
-                             offer.1, our_seq, ack_n, offer.0);
-                // The child left Listen or Closed, so its SYN-ACK retry needs `tcp_tick`.
-                timer_kick();
+                c.state       = TcpState::SynRcvd;
+                c.local_ip    = ip;
+                c.local_port  = dst_port;
+                c.remote_ip   = *src_ip;
+                c.remote_port = src_port;
+                c.reset_conn_state();
+                c.set_iss(our_seq);
+                c.ack = seq.wrapping_add(1);
+                c.remote_mss = peer_opts.mss;
+                // Echo only what the SYN offered (RFC 7323 §2.2).
+                if let Some(shift) = peer_opts.wscale {
+                    c.wscale_ok  = true;
+                    c.snd_wscale = shift;
+                    c.rcv_wscale = RCV_WSCALE;
+                }
+                c.sack_ok = peer_opts.sack_ok;
+                c.ts_off  = ts_off;
+                if let (true, Some(tsval)) = (TCP_TIMESTAMPS, peer_opts.ts) {
+                    c.ts_ok        = true;
+                    c.ts_recent    = tsval;
+                    c.ts_recent_at = now;
+                }
+                // An ECN-setup SYN carries ECE and CWR (RFC 3168 §6.1.1).
+                c.ecn_ok = TCP_ECN && flags & (TCP_ECE | TCP_CWR) == TCP_ECE | TCP_CWR;
+                opened = Some((our_seq, c.ack, c.synack_offer(now), c.synack_flags()));
+            });
+            match (admitted, opened) {
+                (SynAdmit::Open, Some((our_seq, ack_n, offer, offer_flags))) => {
+                    send_syn_segment(&mac, &ip, src_ip, dst_port, src_port,
+                                     offer_flags, our_seq, ack_n, offer);
+                    // The child left Listen or Closed, so its SYN-ACK retry needs `tcp_tick`.
+                    timer_kick();
+                }
+                (SynAdmit::QueueFull, _) => inbound_dropped(true, &ip, src_ip, dst_port, src_port),
+                (SynAdmit::NoSlot, _) => inbound_dropped(false, &ip, src_ip, dst_port, src_port),
+                (SynAdmit::Cookie, _) => {
+                    cookie_synack(&mac, &ip, src_ip, dst_port, src_port, seq, flags, &peer_opts, now);
+                }
+                _ => {}
             }
         }
+    }
+}
+
+/// What one inbound SYN to a listener came to.
+enum SynAdmit {
+    QueueFull,
+    NoSlot,
+    Cookie,
+    Open,
+    Ignored,
+}
+
+impl TcpLayer {
+    /// Decides one SYN and acts on it in one lock hold: no other hart can take the slot or the victim between the check and the use. `open` fills the slot it was given.
+    fn admit_syn(&mut self, port: u16, v6: bool, remote: bool, cookies: bool, now: u64, open: impl FnOnce(&mut TcpConn)) -> SynAdmit {
+        // Looked up in this lock hold: a listener closed since then would leave a connection nobody can accept.
+        let Some(id) = self.listener_id(port, v6, remote) else { return SynAdmit::Ignored };
+        if self.accept_queue_full(id) { return SynAdmit::QueueFull; }
+        let half_open = self.conns.iter()
+            .filter(|c| c.state == TcpState::SynRcvd && c.local_port == port)
+            .count();
+        let max_half_open = self.conns.len() / 2;
+        // Cookies when half-open slots or the table are full. The SYN-ACK is stateless. Past the budget, reap instead.
+        if (half_open >= max_half_open || !self.has_inbound_slot())
+            && cookies
+            && cookie_budget_allows(now)
+        {
+            return SynAdmit::Cookie;
+        }
+        if half_open >= max_half_open {
+            // A trickle at the reaper's cadence (~5 s) keeps this cap full. Reap the oldest so a new SYN is not dropped behind it.
+            let oldest = self.conns.iter().enumerate()
+                .filter(|(_, c)| c.state == TcpState::SynRcvd && c.local_port == port)
+                .min_by_key(|(_, c)| c.retx_time)
+                .map(|(i, _)| i);
+            let Some(victim) = oldest else { return SynAdmit::Ignored };
+            self.conns[victim].state = TcpState::Closed;
+            self.conns[victim].reset_conn_state();
+        }
+        let Some(i) = self.alloc_inbound() else { return SynAdmit::NoSlot };
+        open(&mut self.conns[i]);
+        self.conns[i].listener = id;
+        if !self.index(i) { return SynAdmit::NoSlot; }
+        SynAdmit::Open
     }
 }
 
@@ -2705,12 +2768,12 @@ enum Resend {
 /// Apply an acceptable ACK. A SACK peer's duplicate is RFC 6675 (`sack_learn`). Otherwise RFC 5681: `dup_candidate` means no data, SYN, or FIN.
 /// A duplicate also needs SND.UNA, data in flight, and the same window. A window update or data with nothing new to ACK is not a loss. `tsecr` is the RTT sample (RFC 7323 §4). `ece` is ECN-Echo (RFC 3168).
 fn process_ack(
-    idx: usize, mac: &[u8; 6], ip: &IpAddr, ack_num: u32, peer_win: u16,
+    r: Ref, mac: &[u8; 6], ip: &IpAddr, ack_num: u32, peer_win: u16,
     dup_candidate: bool, opts: &[u8], tsecr: Option<u32>, ece: bool, now: u64,
 ) {
     let resend = {
         let mut t = TCP.lock();
-        let c = &mut t.conns[idx];
+        let Some(c) = t.conn(r) else { return };
         c.last_activity = now;
         c.keepalive_probes = 0;
         // A `win=0` ACK is a healthy answer. Only silence is not.
@@ -2864,7 +2927,7 @@ fn process_ack(
         }
         resend
     };
-    retransmit(idx, mac, ip, resend);
+    retransmit(r, mac, ip, resend);
 }
 
 /// Grow `cwnd` by `acked` bytes (RFC 3465). Slow start adds at most 2 SMSS per ACK. Above `ssthresh`, SMSS * acked / cwnd. Per-ACK counting (RFC 5681 §3.1) halves both against a delayed-ACK receiver. Never past the send ring.
@@ -2880,7 +2943,7 @@ fn grow_cwnd(c: &mut TcpConn, acked: u32, smss: u32) {
 }
 
 /// Resend what `process_ack` chose, one segment per lock hold, from the send ring, skipping SACKed bytes, never past the peer's window. `rtx_next` is how far this recovery has resent. A retransmission ends the RTT sample (Karn).
-fn retransmit(idx: usize, mac: &[u8; 6], ip: &IpAddr, resend: Resend) {
+fn retransmit(r: Ref, mac: &[u8; 6], ip: &IpAddr, resend: Resend) {
     let max = match resend {
         Resend::None       => return,
         Resend::One { .. } => 1,
@@ -2890,7 +2953,7 @@ fn retransmit(idx: usize, mac: &[u8; 6], ip: &IpAddr, resend: Resend) {
     for i in 0..max {
         let (seq, len, ack, rip, lp, rp, win, opts) = {
             let mut t = TCP.lock();
-            let c = &mut t.conns[idx];
+            let Some(c) = t.conn(r) else { return };
             let from = if seq_lt(c.rtx_next, c.snd_una) { c.snd_una } else { c.rtx_next };
             // `rescue`: NextSeg rule (4), which moves RescueRxt and not HighRxt.
             let (s, mut len, rescue) = match resend {
@@ -3122,28 +3185,29 @@ fn sack_prune(c: &mut TcpConn) {
 
 /// ACKs of data still in flight in FinWait1 or LastAck. The FIN goes out at SND.NXT with data unacked, so retrying only the FIN leaves a lost segment unsent. Same gates as Established. The FIN counts as sent.
 fn ack_data_in_fin_state(
-    idx: usize, mac: &[u8; 6], ip: &IpAddr, seq: u32, ack_num: u32, flags: u8,
+    r: Ref, mac: &[u8; 6], ip: &IpAddr, seq: u32, ack_num: u32, flags: u8,
     peer_win: u16, payload_len: usize, expected_ack: u32, rcv_wnd: u32,
     opts: &[u8], tsecr: Option<u32>, now: u64,
 ) {
     if flags & TCP_ACK == 0 { return; }
     let (snd_una, snd_nxt) = {
-        let t = TCP.lock();
-        (t.conns[idx].snd_una, t.conns[idx].seq)
+        let mut t = TCP.lock();
+        let Some(c) = t.conn(r) else { return };
+        (c.snd_una, c.seq)
     };
     if snd_una == snd_nxt { return; }
     let fin = flags & TCP_FIN != 0;
     if !segment_acceptable(seq, payload_len + fin as usize, expected_ack, rcv_wnd) { return; }
     if !ack_acceptable(ack_num, snd_una, snd_nxt.wrapping_add(1)) { return; }
-    process_ack(idx, mac, ip, ack_num, peer_win,
+    process_ack(r, mac, ip, ack_num, peer_win,
                 payload_len == 0 && !fin && flags & TCP_SYN == 0, opts, tsecr,
                 flags & TCP_ECE != 0, now);
 }
 
 /// RFC 3168 §6.1.3: CWR ends the echo of marks before it. A CE mark starts one. True when this segment was marked on an ECN connection, so its ACK leaves at once.
-fn ecn_note(idx: usize, flags: u8, ce: bool) -> bool {
+fn ecn_note(r: Ref, flags: u8, ce: bool) -> bool {
     let mut t = TCP.lock();
-    let c = &mut t.conns[idx];
+    let Some(c) = t.conn(r) else { return false };
     if !c.ecn_ok { return false; }
     if flags & TCP_CWR != 0 { c.ecn_echo = false; }
     if ce { c.ecn_echo = true; }
@@ -3153,13 +3217,13 @@ fn ecn_note(idx: usize, flags: u8, ce: bool) -> bool {
 /// RFC 7323 §5.3. False when PAWS refuses the segment (R1: TSval behind TS.Recent, at most 24 days old) after an ACK (R2). Otherwise TS.Recent advances when it is in the window and at or before the last ACK (§4.3).
 /// A segment with no Timestamps is taken. RFC 7323 §3.2 allows a drop. Linux takes it.
 fn paws_admits(
-    idx: usize, mac: &[u8; 6], ip: &IpAddr, seq: u32, seg_len: usize,
+    r: Ref, mac: &[u8; 6], ip: &IpAddr, seq: u32, seg_len: usize,
     ts: Option<(u32, u32)>, now: u64,
 ) -> bool {
     let Some((tsval, _)) = ts else { return true };
     {
         let mut t = TCP.lock();
-        let c = &mut t.conns[idx];
+        let Some(c) = t.conn(r) else { return false };
         if !c.ts_ok || matches!(c.state, TcpState::Closed | TcpState::Listen | TcpState::SynSent) {
             return true;
         }
@@ -3174,15 +3238,15 @@ fn paws_admits(
             return true;
         }
     }
-    send_invalid_ack(idx, mac, ip, now);
+    send_invalid_ack(r, mac, ip, now);
     false
 }
 
 /// ACK of where we are for an unacceptable segment (RFC 793 §3.9), at most once per `INVALID_ACK_INTERVAL_MS` per connection.
-fn send_invalid_ack(idx: usize, mac: &[u8; 6], ip: &IpAddr, now: u64) {
+fn send_invalid_ack(r: Ref, mac: &[u8; 6], ip: &IpAddr, now: u64) {
     let (rip, lp, rp, seq_n, ack_n, win, opts) = {
         let mut t = TCP.lock();
-        let c = &mut t.conns[idx];
+        let Some(c) = t.conn(r) else { return };
         if c.last_invalid_ack != 0
             && now.wrapping_sub(c.last_invalid_ack) < INVALID_ACK_INTERVAL_MS * TICKS_PER_MS
         {
@@ -3205,7 +3269,7 @@ fn send_invalid_ack(idx: usize, mac: &[u8; 6], ip: &IpAddr, now: u64) {
 const _: () = assert!(OOO_MAX_SEGMENTS <= SACK_MAX_BLOCKS && SACK_MAX_BLOCKS_TS <= OOO_MAX_SEGMENTS);
 
 /// Hold an out-of-order segment, or drop it when no slot is free.
-fn store_ooo_segment(c: &mut TcpConn, seg_seq: u32, data: &[u8]) {
+fn store_ooo_segment(c: &mut TcpConn, seg_seq: u32, data: &[u8], remote: bool) {
     let copy_len = data.len().min(OOO_SEGMENT_MAX_LEN);
     if copy_len == 0 { return; }
 
@@ -3215,6 +3279,7 @@ fn store_ooo_segment(c: &mut TcpConn, seg_seq: u32, data: &[u8]) {
             if copy_len > c.ooo_buf[i].len as usize {
                 c.ooo_buf[i].data[..copy_len].copy_from_slice(&data[..copy_len]);
                 c.ooo_buf[i].len = copy_len as u16;
+                c.rx_remote |= remote;
             }
             return;
         }
@@ -3227,6 +3292,7 @@ fn store_ooo_segment(c: &mut TcpConn, seg_seq: u32, data: &[u8]) {
     c.ooo_buf[s].len = copy_len as u16;
     c.ooo_buf[s].data[..copy_len].copy_from_slice(&data[..copy_len]);
     c.ooo_buf[s].valid = true;
+    c.rx_remote |= remote;
 }
 
 /// Deliver held segments RCV.NXT has reached. Skip a front a retransmission already covered. A SACK block must not name a range below the cumulative ACK.
@@ -3524,12 +3590,11 @@ pub(super) fn note_deadline(d: Option<u64>) {
 
 /// [`note_deadline`] for connection `idx`, from outside the poll task. Nothing while the poll task runs.
 fn note_conn(idx: usize) {
-    if idx >= TCP_MAX_CONNS
-        || POLL_WAKE_AT.load(core::sync::atomic::Ordering::SeqCst) == 0
+    if POLL_WAKE_AT.load(core::sync::atomic::Ordering::SeqCst) == 0
     {
         return;
     }
-    let d = { let t = TCP.lock(); conn_deadline(&t.conns[idx]) };
+    let d = { let t = TCP.lock(); t.conns.get(idx).and_then(conn_deadline) };
     note_deadline(d);
 }
 
@@ -3549,9 +3614,9 @@ pub fn tcp_tick() {
 
 fn tcp_timers() {
     let now = azos_time::now();
-    let mac = { let t = TCP.lock(); t.our_mac };
+    let (mac, len) = { let t = TCP.lock(); (t.our_mac, t.conns.len()) };
 
-    for idx in 0..TCP_MAX_CONNS {
+    for idx in 0..len {
         let (gen, state, outstanding, retx_time, rto, last_act,
              conn_seq, ack_val, lp, rp, rip, lip, our_win,
              remote_win, persist_time, persist_ticks) = {
@@ -3888,28 +3953,45 @@ impl TcpHandle {
 
     /// Listen on `port`. `None` when no slot is free.
     pub fn listen(port: u16) -> Option<TcpHandle> {
-        listen_h(port, false)
+        listen_h(port, false, false, 0)
     }
 
     /// [`TcpHandle::listen`] for IPv6. Connections to any of our IPv6 addresses on `port`, and none over IPv4.
     pub fn listen6(port: u16) -> Option<TcpHandle> {
-        listen_h(port, true)
+        listen_h(port, true, false, 0)
     }
 
-    /// An established or peer-half-closed connection on `local_port` that nobody has accepted.
+    /// [`TcpHandle::listen`] or [`TcpHandle::listen6`] holding `backlog` unaccepted connections, as [`listen_backlog`] settles it.
+    pub fn listen_with_backlog(port: u16, v6: bool, node_only: bool, backlog: usize) -> Option<TcpHandle> {
+        listen_h(port, v6, node_only, backlog)
+    }
+
+    /// The next established or peer-half-closed connection this listener received and nobody has accepted.
+    pub fn accept_next(self) -> Option<TcpHandle> { accept_from(self) }
+
+    /// [`TcpHandle::accept_next`] would hand out a connection now.
+    pub fn has_waiting(self) -> bool {
+        let mut t = TCP.lock();
+        let Some(id) = t.conn(self.into()).filter(|c| c.state == TcpState::Listen).map(|c| c.listener) else { return false };
+        t.conns.iter().any(|c| c.waits_for(id)) || cfg!(feature = "tcp-accept-by-port-canary")
+    }
+
+    /// [`TcpHandle::accept_next`] of the IPv4 listener on `local_port`.
+    #[cfg(test)]
     pub fn accept(local_port: u16) -> Option<TcpHandle> {
-        accept_h(local_port, false)
+        listener_on(local_port, false)?.accept_next()
     }
 
-    /// [`TcpHandle::accept`] for a connection that came in over IPv6.
+    /// [`TcpHandle::accept_next`] of the IPv6 listener on `local_port`.
+    #[cfg(test)]
     pub fn accept6(local_port: u16) -> Option<TcpHandle> {
-        accept_h(local_port, true)
+        listener_on(local_port, true)?.accept_next()
     }
 
     /// The first connection on `local_port` in `state`. For a connection the stack opened itself, such as a listener's SynRcvd child.
     pub fn find(local_port: u16, state: TcpState) -> Option<TcpHandle> {
         let t = TCP.lock();
-        (0..TCP_MAX_CONNS)
+        (0..t.conns.len())
             .find(|&i| t.conns[i].state == state && t.conns[i].local_port == local_port)
             .map(|i| t.handle(i))
     }
@@ -4207,7 +4289,7 @@ pub fn icmp_frag_needed(msg: &[u8], our_ip: &[u8; 4]) {
     }
     let mss = mtu - PMTU_HDR_OCTETS;
 
-    let (mac, ip_addr, idx) = {
+    let (mac, ip_addr, r) = {
         let mut t = TCP.lock();
         let (mac, ip_addr) = (t.our_mac, IpAddr::V4(*our_ip));
         let idx = match t.find_conn(&ip_addr, local_port, &IpAddr::V4(remote_ip), remote_port) {
@@ -4217,6 +4299,7 @@ pub fn icmp_frag_needed(msg: &[u8], our_ip: &[u8; 4]) {
                 return;
             }
         };
+        let r = Ref::from(t.handle(idx));
         let c = &mut t.conns[idx];
         match c.state {
             TcpState::Established | TcpState::CloseWait
@@ -4246,9 +4329,9 @@ pub fn icmp_frag_needed(msg: &[u8], our_ip: &[u8; 4]) {
         c.recover       = c.seq;
         c.rtx_next      = c.snd_una;
         c.dup_ack_count = 0;
-        (mac, ip_addr, idx)
+        (mac, ip_addr, r)
     };
-    retransmit(idx, &mac, &ip_addr, Resend::Window);
+    retransmit(r, &mac, &ip_addr, Resend::Window);
 }
 
 /// Build and send a TCP segment.  Returns 0 on success.

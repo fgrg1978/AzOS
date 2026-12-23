@@ -69,6 +69,10 @@ canary-psci-forwarded = []
 canary-ppi-listed-twice = []
 canary-cntvoff-per-vcpu = []
 canary-ppi-not-silenced = []
+canary-guest-illegal-fatal = []
+canary-guest-tlb-shared = []
+canary-stale-vsatp = []
+canary-guest-sve-fatal = []
 # Pulled in by #[path] from arch/riscv/src/tlb.rs.
 tlb-local-only = []
 # Pulled in by #[path] from arch/x86_64/src/cpu/mod.rs.
@@ -91,8 +95,12 @@ s2-overlap-overwrite-canary = []
 vmclock-epoch-canary = []
 hyp-cost-probe = []
 hyp-monitor = []
+hyp-pending-ctx-canary = []
 hyp-pin-probe = []
 hyp-pt-probe = []
+# Pulled in by #[path] from arch/x86_64/src/firmware/acpi.rs.
+x86-srat-length-canary = []
+x86-srat-x2apic-canary = []
 
 [dependencies]
 azos_common = { path = "../../../crates/core/common" }

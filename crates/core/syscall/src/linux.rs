@@ -8,13 +8,18 @@
 //! The entry is the process's, keyed by the group leader's TID, and every thread reaches it. `clone` in the fork and vfork shapes and `execve` of a Linux image are answered. `posix_spawn`'s `CLONE_VM | CLONE_VFORK` child with a stack is not. Anything outside `azos_linux_abi::TABLE` is `-ENOSYS` and is reported.
 
 use azos_abi::cap::{ty, CapHandle};
+use azos_abi::fs::Place;
+use azos_arch::PAGE_SIZE;
 use azos_linux_abi as lx;
 use azos_linux_abi::errno as le;
 use azos_linux_abi::nr;
 use azos_sched::filter::FilterVerdict;
 use azos_sync::SpinLock;
 
+use crate::exec_grant;
 use crate::file_ops::file_ops;
+use crate::name_lease::NameAndPath;
+use crate::row_seed::Kept;
 use azos_abi::syscall_nr as k;
 use azos_linux_abi::signal as sig;
 use azos_sched::scheduler::signal as sigst;
@@ -33,8 +38,6 @@ const _: () = assert!(DIR_PATH_MAX <= u8::MAX as usize, "DirEnt::len holds the l
 /// Longest working directory (Kconfig `LINUX_CWD_MAX`).
 const CWD_MAX: usize = azos_limits::LINUX_CWD_MAX;
 const _: () = assert!(CWD_MAX <= u8::MAX as usize, "Proc::cwd_len holds the length");
-/// Longest path an open/stat call resolves (Kconfig `LINUX_PATH_MAX`).
-const PATH_MAX: usize = azos_limits::LINUX_PATH_MAX;
 /// Bytes one read, write, readv or writev moves at most (at most the native clamp, 4096). Kconfig `LINUX_IO_MAX`.
 const IO_MAX: usize = azos_limits::LINUX_IO_MAX;
 /// Signals with an action slot (1..=64).
@@ -42,7 +45,9 @@ const NSIG: usize = 64;
 /// Longest image path `/proc/self/exe` resolves to (Kconfig `LINUX_EXE_MAX`).
 const EXE_MAX: usize = azos_limits::LINUX_EXE_MAX;
 const _: () = assert!(EXE_MAX <= u8::MAX as usize, "Proc::exe_len holds the length");
-const _: () = assert!(CWD_MAX <= DIR_PATH_MAX && EXE_MAX <= PATH_MAX, "resolve copies the cwd into a kept-path buffer and the image path into a path buffer");
+const _: () = assert!(CWD_MAX <= DIR_PATH_MAX, "resolve copies the cwd into a kept-path buffer");
+/// The buffer of a call's `NameAndPath` that [`resolve`] fills.
+const ABS: usize = 1;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
@@ -68,6 +73,18 @@ struct FdEnt {
     accmode: u8,
 }
 
+impl FdEnt {
+    fn cap_handle(&self) -> CapHandle {
+        CapHandle::from_word(self.handle as azos_abi::cap::HandleWord).unwrap_or(azos_abi::cap::CAP_NULL)
+    }
+
+    fn syscall_word(&self) -> u64 {
+        crate::caps::seal_handle(azos_sched::current_task_tid(), self.cap_handle())
+    }
+}
+
+/// The handle of a descriptor whose capability died before a fork. The child's number stays taken, so no later open reuses it, and every use of it is refused.
+const DEAD_HANDLE: u32 = 0;
 const FD_CLOSED: FdEnt = FdEnt { kind: Kind::Closed, handle: 0, dir: 0, cloexec: false, nonblock: false, accmode: 0 };
 const FD_CONSOLE: FdEnt = FdEnt { kind: Kind::Console, handle: 0, dir: 0, cloexec: false, nonblock: false, accmode: 2 };
 
@@ -75,8 +92,8 @@ const FD_CONSOLE: FdEnt = FdEnt { kind: Kind::Console, handle: 0, dir: 0, cloexe
 struct DirEnt {
     used: bool,
     len: u8,
-    /// The index the next `getdents64` reads.
-    next: u32,
+    /// The cookie the listing goes on from.
+    next: u64,
     path: [u8; DIR_PATH_MAX],
 }
 
@@ -93,7 +110,7 @@ struct Proc {
     /// Topology row (image name) the task runs under. A forked child is reseeded from it, and it is the only row `execve` may enter.
     row: [u8; 16],
     row_len: u8,
-    /// Image path `/proc/self/exe` names. BusyBox applets re-execute it.
+    /// Image path `/proc/self/exe` names. A static program may re-execute itself through it.
     exe: [u8; EXE_MAX],
     exe_len: u8,
     /// Unanswered calls reported so far. Bounded, so a loop on an unanswered call cannot flood the console.
@@ -191,21 +208,29 @@ pub fn proc_init(tid: u32, row: &str, exe: &[u8]) -> bool {
     true
 }
 
+pub(crate) fn valid_spawn_input(argv: &[u8], argc: u32, env: &[u8], moves: &[azos_abi::ushell::Move]) -> bool {
+    use azos_linux_abi::startup::{fd_of, string_count};
+    string_count(argv, PAGE_SIZE) == Some(argc as usize)
+        && string_count(env, PAGE_SIZE)
+            .is_some_and(|envc| crate::spawn_handoff::pointers_fit(argc as usize + envc))
+        && moves.iter().filter_map(|m| m.role().and_then(fd_of)).all(|fd| fd < FDS)
+}
+
 /// Descriptors the `SYS_SPAWN_EX` lend list gave Linux child `tid` (`azos_linux_abi::startup::fds_from_roles`), and its working directory. `false` when it has no entry.
 pub fn proc_set_startup(
     tid: u32,
-    roles: &[azos_abi::ushell::RoleEntry; azos_abi::ushell::STARTUP_ROLES],
+    roles: &[azos_abi::ushell::RoleEntry],
     flags: u32,
     cwd: &[u8],
 ) -> bool {
     use azos_linux_abi::startup::FdSource;
     let mut t = TABLE.lock();
     let Some(p) = t.iter_mut().find(|p| p.tid == tid && tid != 0) else { return false };
-    for (i, f) in azos_linux_abi::startup::fds_from_roles(roles, flags).iter().enumerate() {
+    for (i, f) in azos_linux_abi::startup::fds_from_roles(roles, flags).iter().take(FDS).enumerate() {
         p.fds[i] = match *f {
             FdSource::Console => FD_CONSOLE,
             // A pipe region (the shell's or a parent's; a native pipe is an `Anon` region, viewed page by page). `In` reads, any other role writes (`Role::reads`). A region that is no pipe, or that the child holds without both rights, answers `EBADF` on its first read or write (`pipe_open`).
-            FdSource::Handle(h) if CapHandle::from_raw(h).kind() == ty::SHM.raw() => {
+            FdSource::Handle(h) if CapHandle::from_word(h as azos_abi::cap::HandleWord).unwrap_or(azos_abi::cap::CAP_NULL).kind() == ty::SHM.raw() => {
                 FdEnt { kind: Kind::Pipe, handle: h, accmode: (i != 0) as u8, ..FD_CLOSED }
             }
             FdSource::Handle(h) => FdEnt { kind: Kind::Handle, handle: h, accmode: 2, ..FD_CLOSED },
@@ -256,7 +281,7 @@ pub(crate) const GETRANDOM_NR: u64 = match lx::Arch::native() {
 
 /// Both personality modes use checked user copies for this Linux call.
 pub(crate) fn sys_getrandom(ptr: u64, len: u64, flags: u64) -> i64 {
-    lx::random::getrandom::<{ azos_arch::PAGE_SIZE }>(
+    lx::random::getrandom::<{ PAGE_SIZE }>(
         ptr, len, flags as u32, azos_limits::ENTROPY_UNSEEDED_FAIL_CLOSED,
         crate::entropy::kernel_fill_hook(), put_user,
     )
@@ -269,18 +294,6 @@ fn get_user(ptr: u64, bytes: &mut [u8]) -> bool {
 fn get_u64(ptr: u64) -> Option<u64> {
     let mut b = [0u8; 8];
     get_user(ptr, &mut b).then(|| u64::from_le_bytes(b))
-}
-
-/// Copy a NUL-terminated user path into `buf`; its length, or a Linux errno.
-fn user_path(ptr: u64, buf: &mut [u8; PATH_MAX]) -> Result<usize, i64> {
-    if ptr == 0 {
-        return Err(neg(le::EFAULT));
-    }
-    match azos_sched::UserCStr::new(ptr).read_into(&mut buf[..]) {
-        Ok(0) => Err(neg(le::ENOENT)),
-        Ok(n) => Ok(n),
-        Err(_) => Err(neg(le::EFAULT)),
-    }
 }
 
 fn fd_get(fd: u64) -> Result<FdEnt, i64> {
@@ -304,16 +317,30 @@ fn fd_alloc(min: usize, ent: FdEnt) -> Result<usize, i64> {
     .ok_or(neg(le::EMFILE))
 }
 
-/// Resolve `path` against `dirfd` (`AT_FDCWD` or an open directory) into `out`. Returns the absolute path's length.
-fn resolve(dirfd: u64, path: &[u8], out: &mut [u8; PATH_MAX]) -> Result<usize, i64> {
+/// Copy the user path at `path_ptr` and resolve it against `dirfd` (`AT_FDCWD` or an open directory): the absolute path is buffer
+/// [`ABS`] of the answer. The ceiling and the buffers are the native ones (`crate::name_lease`).
+fn resolve(dirfd: u64, path_ptr: u64) -> Result<NameAndPath, i64> {
+    if path_ptr == 0 {
+        return Err(neg(le::EFAULT));
+    }
+    let mut paths = NameAndPath::empty();
+    paths.copy(path_ptr).map_err(|e| lx::errno_from_native(e, le::EFAULT))?;
+    let path = paths.name();
+    if path.is_empty() {
+        return Err(neg(le::ENOENT));
+    }
     // `/proc` is not mounted for a Linux task. The one name a static program relies on is its own image.
     if path == b"/proc/self/exe" {
         let (e, n) = with_me(|p| (p.exe, p.exe_len as usize)).ok_or(neg(le::EBADF))?;
         if n == 0 {
             return Err(neg(le::ENOENT));
         }
-        out[..n].copy_from_slice(&e[..n]);
-        return Ok(n);
+        paths.write_with(ABS, n, |_, out| {
+            out[..n].copy_from_slice(&e[..n]);
+            Ok(n)
+        })?;
+        paths.give_back(ABS);
+        return Ok(paths);
     }
     let mut base = [0u8; DIR_PATH_MAX];
     let base_len;
@@ -330,7 +357,14 @@ fn resolve(dirfd: u64, path: &[u8], out: &mut [u8; PATH_MAX]) -> Result<usize, i
         base[..d.len as usize].copy_from_slice(&d.path[..d.len as usize]);
         base_len = d.len as usize;
     }
-    lx::join_path(&base[..base_len], path, out).ok_or(neg(le::ENAMETOOLONG))
+    let base = &base[..base_len];
+    let room = base.len() + 1 + path.len();
+    paths
+        .write_with(ABS, room, |name, out| lx::join_path(base, name, out).ok_or(azos_abi::error::Status::NameTooLong.to_syscall_ret()))
+        .map_err(|e| lx::errno_from_native(e, le::ENOMEM))?;
+    // Every caller hands the path to a file system.
+    paths.give_back(ABS);
+    Ok(paths)
 }
 
 /// The record of `path` beneath the held tree that covers it (`KpathRoot`). Every stat of a path the personality holds is this.
@@ -341,8 +375,12 @@ fn stat_beneath_held(path: &[u8]) -> Result<azos_abi::fs::Stat, i64> {
 /// Does `path` list beneath the held tree that covers it? A mount point the VFS cannot stat is a directory when it does.
 fn lists_beneath_held(path: &[u8]) -> bool {
     crate::handlers::KpathRoot::covering(path, azos_abi::invoke::NODE_READDIR)
-        .and_then(|root| root.readdir(path, 0))
-        .is_ok_and(|entry| entry.is_some())
+        .and_then(|root| {
+            let mut any = false;
+            root.list(path, 0, &mut |_| { any = true; false })?;
+            Ok(any)
+        })
+        .unwrap_or(false)
 }
 
 /// Is `path` a directory? `stat` first. A mount point the VFS cannot stat counts as one when it lists.
@@ -406,12 +444,25 @@ impl crate::personality::Hooks for Linux {
             argv[..n].copy_from_slice(&name[..n]);
             return Some(child.write_linux_stack(&argv[..n + 1], 1, &[], 0, &random));
         };
+        let Some(envc) = azos_abi::ushell::count_cstrs(st.pers) else { return Some(false) };
+        let mut path = [0; azos_caps::file_cap::TREE_PATH_MAX];
+        let cwd: &[u8] = if let Some(dir) = azos_abi::ushell::role_entry(st.roles, azos_abi::ushell::Role::Dir) {
+            let resource = crate::caps::raw_role_handle(dir.handle).and_then(|h|
+                azos_caps::cap_store::with_table(child.tid(), |t| t.peek_raw(h)).flatten()
+            );
+            let Some((kind, _, resource)) = resource else { return Some(false) };
+            if kind != ty::FILE { return Some(false); }
+            let Some(n) = azos_caps::file_cap::tree_path(resource, &mut path) else { return Some(false) };
+            &path[..n]
+        } else if st.console { b"/fat" } else { b"/" };
+        if cwd.len() > CWD_MAX { return Some(false); }
         let startup = if child.is_hosted() {
-            crate::ushell::write_hosted_startup(child, st)
+            // The Linux stack carries envp. Its runtime also needs the resolved cwd for getcwd.
+            cfg!(feature = "hosted-startup-canary") || crate::ushell::write_startup(child, &[], 0, cwd, st.flags, st.roles)
         } else {
-            proc_set_startup(child.tid(), st.roles, st.flags, st.cwd)
+            proc_set_startup(child.tid(), st.roles, st.flags, cwd)
         };
-        Some(startup && child.write_linux_stack(st.argv, st.argc, st.env, st.envc, &random))
+        Some(startup && child.write_linux_stack(st.argv, st.argc as usize, st.pers, envc, &random))
     }
 }
 
@@ -611,6 +662,25 @@ fn unanswered(num: u64) -> i64 {
     neg(le::ENOSYS)
 }
 
+/// The record of the open file `file`, its rights empty.
+fn stat_of(file: u32) -> Result<azos_abi::fs::Stat, i64> {
+    file_ops().ok_or(azos_abi::error::Status::Unsupported.to_syscall_ret())?.stat_file(file as i32)
+}
+
+fn read_file(e: &FdEnt, read: impl FnOnce(u64) -> i64) -> i64 {
+    match crate::handlers::file_desc_of(e.cap_handle()) {
+        Ok(file) => crate::linux_place::read(file as u32, read),
+        Err(r) => r,
+    }
+}
+
+fn write_file(e: &FdEnt, write: impl FnOnce(Place) -> i64) -> i64 {
+    match crate::handlers::file_desc_of(e.cap_handle()) {
+        Ok(file) => crate::linux_place::write(file as u32, write),
+        Err(r) => r,
+    }
+}
+
 #[inline(never)]
 fn sys_write(fd: u64, buf: u64, count: u64) -> i64 {
     let e = match fd_get(fd) {
@@ -625,7 +695,7 @@ fn sys_write(fd: u64, buf: u64, count: u64) -> i64 {
         }
         Kind::Handle => {
             reach(k::SYS_INVOKE);
-            lx::errno_from_native(crate::handlers::sys_file_write_typed(e.handle as u64, buf, n), le::EPERM)
+            lx::errno_from_native(write_file(&e, |place| crate::handlers::sys_file_write_at(e.syscall_word(), buf, n, place.word())), le::EPERM)
         }
         Kind::Pipe => {
             let mut k = core::mem::MaybeUninit::<[u8; IO_MAX]>::uninit();
@@ -649,7 +719,7 @@ fn sys_read(fd: u64, buf: u64, count: u64) -> i64 {
         Kind::Console => console_read(buf, n),
         Kind::Handle => {
             reach(k::SYS_INVOKE);
-            lx::read_from_native(crate::handlers::sys_file_read_typed(e.handle as u64, buf, n), le::EPERM)
+            lx::read_from_native(read_file(&e, |at| crate::handlers::sys_file_read_at(e.syscall_word(), buf, n, at)), le::EPERM)
         }
         Kind::Pipe => {
             let n = n as usize;
@@ -700,7 +770,7 @@ fn console_read(buf: u64, n: u64) -> i64 {
 
 /// [`console_read`] into a kernel buffer, at most a line: its count, 0 for end of file, or a negative errno. `readv`'s source too.
 fn console_read_k(out: &mut [u8]) -> i64 {
-    if out.is_empty() || cfg!(feature = "linux-console-eof-canary") || !console_lent_to_me() {
+    if out.is_empty() || !console_lent_to_me() {
         return 0;
     }
     reach(k::SYS_INVOKE);
@@ -847,7 +917,7 @@ fn write_kbuf(e: &FdEnt, b: &[u8]) -> i64 {
         }
         Kind::Handle => {
             reach(k::SYS_INVOKE);
-            lx::errno_from_native(crate::handlers::file_write_typed_kbuf(e.handle as u64, b), le::EPERM)
+            lx::errno_from_native(write_file(e, |place| crate::handlers::file_write_typed_kbuf(e.syscall_word(), place, b)), le::EPERM)
         }
         Kind::Pipe => pipe_write(e, b),
         Kind::Dir => neg(le::EISDIR),
@@ -861,7 +931,7 @@ fn read_kbuf(e: &FdEnt, b: &mut [u8]) -> i64 {
         Kind::Console => console_read_k(b),
         Kind::Handle => {
             reach(k::SYS_INVOKE);
-            lx::read_from_native(crate::handlers::file_read_typed_kbuf(e.handle as u64, b), le::EPERM)
+            lx::read_from_native(read_file(e, |at| crate::handlers::file_read_typed_kbuf(e.syscall_word(), at, b)), le::EPERM)
         }
         Kind::Pipe => pipe_read(e, b),
         Kind::Dir => neg(le::EISDIR),
@@ -874,7 +944,7 @@ fn read_kbuf(e: &FdEnt, b: &mut [u8]) -> i64 {
 /// The packed region reference the pipe descriptor `e` names in this process's table, the capability held with `need`.
 fn pipe_region_with(e: &FdEnt, need: azos_abi::cap::CapPerms) -> Result<u32, i64> {
     let cap: azos_caps::cap::Cap<azos_caps::cap::targets::Shm> =
-        azos_caps::cap::Cap::from_raw(CapHandle::from_raw(e.handle));
+        azos_caps::cap::Cap::from_raw(e.cap_handle());
     azos_caps::cap_store::read_table(azos_sched::current_proc_tid(), |t| {
         let class = if need.contains(azos_abi::cap::CapPerms::WRITE) {
             azos_abi::invoke::CLASS_WRITE
@@ -953,24 +1023,18 @@ fn pipe_release(e: &FdEnt, region_gone: bool) -> i64 {
     if region_gone {
         reach(k::SYS_CAP_CLOSE);
         let cap: azos_caps::cap::Cap<azos_caps::cap::targets::Shm> =
-            azos_caps::cap::Cap::from_raw(CapHandle::from_raw(e.handle));
+            azos_caps::cap::Cap::from_raw(e.cap_handle());
         let _ = azos_caps::cap_store::with_table(tid, |t| azos_ipc::memobj::memobj_release_cap(tid, t, cap));
     }
     0
 }
 
 fn sys_openat(dirfd: u64, path_ptr: u64, flags: u64) -> i64 {
-    let mut raw = [0u8; PATH_MAX];
-    let n = match user_path(path_ptr, &mut raw) {
-        Ok(n) => n,
+    let paths = match resolve(dirfd, path_ptr) {
+        Ok(p) => p,
         Err(e) => return e,
     };
-    let mut path = [0u8; PATH_MAX];
-    let plen = match resolve(dirfd, &raw[..n], &mut path) {
-        Ok(l) => l,
-        Err(e) => return e,
-    };
-    let path = &path[..plen];
+    let path = paths.get(ABS);
     let Some(req) = lx::open_flags(flags, arch()) else { return neg(le::EINVAL) };
     let accmode = (flags & lx::oflag::O_ACCMODE) as u8;
     let cloexec = flags & lx::oflag::O_CLOEXEC != 0;
@@ -1006,7 +1070,8 @@ fn sys_openat(dirfd: u64, path_ptr: u64, flags: u64) -> i64 {
         }
         return lx::errno_from_native(h, le::ENOENT);
     }
-    let ent = FdEnt { kind: Kind::Handle, handle: h as u32, dir: 0, cloexec, nonblock: req.nonblock, accmode };
+    let Ok(raw) = crate::caps::open_handle(azos_sched::current_task_tid(), h as u64) else { return neg(le::EBADF) };
+    let ent = FdEnt { kind: Kind::Handle, handle: azos_abi::cap::handle_cell(raw.to_word()), dir: 0, cloexec, nonblock: req.nonblock, accmode };
     match fd_alloc(0, ent) {
         Ok(fd) => fd as i64,
         Err(e) => {
@@ -1063,7 +1128,7 @@ fn sys_close(fd: u64) -> i64 {
     }
     if e.kind == Kind::Handle && !named {
         reach(k::SYS_CAP_CLOSE);
-        let r = crate::handlers::sys_close_typed(e.handle as u64);
+        let r = crate::handlers::sys_close_typed(e.syscall_word());
         if r < 0 {
             return lx::errno_from_native(r, le::EIO);
         }
@@ -1086,23 +1151,14 @@ fn stat_fd(e: FdEnt) -> Result<lx::Stat, i64> {
         }
         Kind::Handle => {
             reach(k::SYS_INVOKE);
-            let fd = crate::handlers::file_desc_of(e.handle as u64).map_err(|r| lx::errno_from_native(r, le::EBADF))?;
-            let ops = file_ops().ok_or(neg(le::EIO))?;
-            // The size is where the end is; the offset is put back.
-            let cur = ops.lseek(fd as i32, 0, 1);
-            let end = ops.lseek(fd as i32, 0, 2);
-            if cur < 0 || end < 0 {
-                return Err(neg(le::EIO));
-            }
-            let _ = ops.lseek(fd as i32, cur, 0);
+            let file = crate::handlers::file_desc_of(e.cap_handle()).map_err(|r| lx::errno_from_native(r, le::EBADF))?;
+            let native = stat_of(file as u32).map_err(|r| lx::errno_from_native(r, le::EIO))?;
             // The rights of the handle itself, not of the name it was opened by.
             let me = azos_sched::current_task_tid();
-            let rights = azos_caps::cap_store::with_table(me, |t| t.peek_raw(CapHandle::from_raw(e.handle)))
+            let rights = azos_caps::cap_store::with_table(me, |t| t.peek_raw(e.cap_handle()))
                 .flatten()
                 .map_or(azos_abi::cap::CapPerms::READ, |(_, p, _)| p);
-            st.mode = lx::mode_of(azos_abi::fs::NodeKind::File, rights);
-            st.size = end;
-            st.ino = fd + 1;
+            return Ok(lx::Stat::from_native(&azos_abi::fs::Stat { rights, ..native }, 1, file + 1));
         }
         Kind::Dir => {
             let d = with_me(|p| p.dirs[e.dir as usize]).ok_or(neg(le::EBADF))?;
@@ -1146,7 +1202,6 @@ fn sys_fstat(fd: u64, buf: u64) -> i64 {
 }
 
 fn sys_newfstatat(dirfd: u64, path_ptr: u64, buf: u64, flags: u64) -> i64 {
-    let mut raw = [0u8; PATH_MAX];
     let st = if flags & lx::AT_EMPTY_PATH != 0 && path_ptr != 0 && {
         let mut first = [0u8; 1];
         get_user(path_ptr, &mut first) && first[0] == 0
@@ -1156,16 +1211,11 @@ fn sys_newfstatat(dirfd: u64, path_ptr: u64, buf: u64, flags: u64) -> i64 {
             Err(r) => return r,
         }
     } else {
-        let n = match user_path(path_ptr, &mut raw) {
-            Ok(n) => n,
+        let paths = match resolve(dirfd, path_ptr) {
+            Ok(p) => p,
             Err(e) => return e,
         };
-        let mut path = [0u8; PATH_MAX];
-        let plen = match resolve(dirfd, &raw[..n], &mut path) {
-            Ok(l) => l,
-            Err(e) => return e,
-        };
-        match stat_path(&path[..plen]) {
+        match stat_path(paths.get(ABS)) {
             Ok(s) => s,
             Err(r) => return r,
         }
@@ -1184,12 +1234,10 @@ fn sys_lseek(fd: u64, off: u64, whence: u64) -> i64 {
     match e.kind {
         Kind::Handle => {
             reach(k::SYS_INVOKE);
-            let d = match crate::handlers::file_desc_of(e.handle as u64) {
-                Ok(d) => d,
-                Err(r) => return lx::errno_from_native(r, le::EBADF),
-            };
-            let Some(ops) = file_ops() else { return neg(le::EIO) };
-            lx::errno_from_native(ops.lseek(d as i32, off as i64, whence as i32), le::EINVAL)
+            match crate::handlers::file_desc_of(e.cap_handle()) {
+                Ok(file) => lx::errno_from_native(crate::linux_place::seek(file as u32, off as i64, whence as u32), le::EINVAL),
+                Err(r) => lx::errno_from_native(r, le::EBADF),
+            }
         }
         // A directory rewinds (what `rewinddir` asks).
         Kind::Dir if off == 0 && whence == 0 => {
@@ -1220,33 +1268,31 @@ fn sys_getdents64(fd: u64, buf: u64, count: u64) -> i64 {
     };
     let mut out = [0u8; 2048];
     let cap = (count as usize).min(out.len());
-    let mut used = 0usize;
-    let mut idx = d.next;
-    loop {
-        let (name, _size, is_dir) = match root.readdir(path, idx) {
-            Ok(Some(entry)) => entry,
-            Ok(None) => break,
-            // What was encoded is answered. The refusal is the next call's.
-            Err(_) if used > 0 => break,
-            Err(r) => return lx::errno_from_native(r, le::EIO),
-        };
-        let nlen = name.iter().position(|&b| b == 0).unwrap_or(name.len());
-        let ino = (idx as u64) + 2;
-        let dt = if is_dir { lx::DT_DIR } else { lx::DT_REG };
-        match lx::encode_dirent64(&mut out[used..cap], ino, idx as i64 + 1, dt, &name[..nlen]) {
-            Some(n) => used += n,
-            None => break,
+    let (mut used, mut next, mut full) = (0usize, d.next, false);
+    let r = root.list(path, d.next, &mut |e| {
+        let dt = if e.kind == azos_abi::fs::NodeKind::Dir { lx::DT_DIR } else { lx::DT_REG };
+        match lx::encode_dirent64(&mut out[used..cap], e.next.wrapping_add(1), e.next as i64, dt, e.name) {
+            Some(n) => {
+                used += n;
+                next = e.next;
+                true
+            }
+            None => {
+                full = true;
+                false
+            }
         }
-        idx += 1;
-    }
-    if used == 0 && matches!(root.readdir(path, idx), Ok(Some(_))) {
+    });
+    if used == 0 {
+        // What was encoded is answered. The refusal is the next call's.
+        if let Err(r) = r { return lx::errno_from_native(r, le::EIO); }
         // The next entry does not fit the caller's buffer at all.
-        return neg(le::EINVAL);
+        if full { return neg(le::EINVAL); }
     }
     if !put_user(buf, &out[..used]) && used > 0 {
         return neg(le::EFAULT);
     }
-    with_me(|p| p.dirs[e.dir as usize].next = idx);
+    with_me(|p| p.dirs[e.dir as usize].next = next);
     used as i64
 }
 
@@ -1266,10 +1312,10 @@ fn sys_pipe2(fds_ptr: u64, flags: u64) -> i64 {
     let tid = azos_sched::current_proc_tid();
     let cap = match azos_ipc::kpipe::create(tid) {
         Ok(c) => c,
-        Err(azos_ipc::memobj::MemObjError::NoMem) => return neg(le::ENOMEM),
+        Err(azos_ipc::memobj::MemObjError::NoMem | azos_ipc::memobj::MemObjError::Quota) => return neg(le::ENOMEM),
         Err(_) => return neg(le::EMFILE),
     };
-    let handle = cap.raw().as_raw();
+    let handle = azos_abi::cap::handle_cell(cap.raw().to_word());
     let cloexec = flags & lx::oflag::O_CLOEXEC != 0;
     let nonblock = flags & lx::oflag::O_NONBLOCK != 0;
     let fr = fd_alloc(0, FdEnt { kind: Kind::Pipe, handle, cloexec, nonblock, accmode: 0, dir: 0 });
@@ -1401,27 +1447,22 @@ fn sys_getcwd(buf: u64, size: u64) -> i64 {
 }
 
 fn sys_chdir(path_ptr: u64) -> i64 {
-    let mut raw = [0u8; PATH_MAX];
-    let n = match user_path(path_ptr, &mut raw) {
-        Ok(n) => n,
+    let paths = match resolve(lx::AT_FDCWD, path_ptr) {
+        Ok(p) => p,
         Err(e) => return e,
     };
-    let mut path = [0u8; PATH_MAX];
-    let plen = match resolve(lx::AT_FDCWD, &raw[..n], &mut path) {
-        Ok(l) => l,
-        Err(e) => return e,
-    };
-    match is_dir(&path[..plen]) {
+    let path = paths.get(ABS);
+    match is_dir(path) {
         Ok(true) => {}
         Ok(false) => return neg(le::ENOTDIR),
         Err(e) => return e,
     }
-    if plen > CWD_MAX {
+    if path.len() > CWD_MAX {
         return neg(le::ENAMETOOLONG);
     }
     with_me(|p| {
-        p.cwd[..plen].copy_from_slice(&path[..plen]);
-        p.cwd_len = plen as u8;
+        p.cwd[..path.len()].copy_from_slice(path);
+        p.cwd_len = path.len() as u8;
     });
     0
 }
@@ -1461,9 +1502,9 @@ fn futex_answer(r: i64) -> i64 {
     lx::errno_from_native(r, le::EPERM)
 }
 
-/// An absolute futex deadline `ns`, on `CLOCK_REALTIME` if `realtime` and on the monotonic clock otherwise, in the timer ticks the waits count. The real clock is the monotonic one plus the published real offset.
+/// An absolute futex deadline `ns`, on `CLOCK_REALTIME` if `realtime` and on the monotonic clock otherwise, in the timer ticks the waits count. The real clock is the monotonic one plus the published real offset and rate: the deadline is converted at the rate in force now.
 fn abs_deadline_ticks(ns: u64, realtime: bool) -> u64 {
-    let mono = if realtime { ns.saturating_sub(azos_mm::vdso::clock_offsets().real) } else { ns };
+    let mono = if realtime { azos_mm::vdso::clock_offsets().mono_of_real(ns) } else { ns };
     azos_abi::time::ns_to_ticks_ceil(mono, azos_time::TIMER_FREQ)
 }
 
@@ -1547,16 +1588,10 @@ fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, val3: u64
                 None => futex_look(uaddr, private),
             };
             let settle = || crate::vdso_notify::futex_settle(uaddr);
-            match azos_sched::futex::requeue(&look, &settle, to, nr_wake as u32, nr_requeue as u32, cmp) {
-                // Linux answers woken + requeued for both ops. The wake half rings the source word's doorbell, as a `FUTEX_WAKE` does.
-                Ok((woken, moved)) => {
-                    if nr_wake > 0 {
-                        if let Ok((key, _)) = futex_word(uaddr, private) {
-                            crate::vdso_notify::ring_word(key);
-                        }
-                    }
-                    (woken + moved) as i64
-                }
+            // Linux answers woken + requeued for both ops; the wake half rings the source word's doorbell, as a `FUTEX_WAKE` does.
+            let ring = &crate::vdso_notify::ring_word;
+            match azos_sched::futex::requeue_user(&look, &settle, to, nr_wake as u32, nr_requeue as u32, cmp, ring) {
+                Ok((woken, moved)) => (woken + moved) as i64,
                 Err(e) => futex_answer(e),
             }
         }
@@ -1622,7 +1657,7 @@ fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, val3: u64
             // The native calls these stand for: a lock waits, an unlock wakes.
             reach(if pcmd_is_unlock { k::SYS_FUTEX_WAKE } else { k::SYS_FUTEX_WAIT });
             // Without `FUTEX_PRIVATE_FLAG` a shm word is keyed by its region, as a plain shared futex is.
-            futex_answer(crate::vdso_notify::futex_pi(uaddr, !private, pcmd, azos_sync::pi_futex::Names::LinuxTid))
+            futex_answer(crate::vdso_notify::futex_pi_linux(uaddr, shm_keyed(private), pcmd))
         }
         _ => unanswered(nr::FUTEX),
     }
@@ -1630,7 +1665,17 @@ fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, val3: u64
 
 /// Key and value of the word at `uaddr` from one look (`vdso_notify::futex_look`). Without `FUTEX_PRIVATE_FLAG`, a shm word (Kconfig `FUTEX_SHARED`) is keyed by its region, any other by the process.
 fn futex_look(uaddr: u64, private: bool) -> Option<(azos_sched::futex::Key, u32)> {
-    crate::vdso_notify::futex_look(uaddr, !private && azos_sched::futex_table::SHARED)
+    crate::vdso_notify::futex_look(uaddr, shm_keyed(private))
+}
+
+/// Without `FUTEX_PRIVATE_FLAG`, a word of a shm region (Kconfig `FUTEX_SHARED`) is keyed by the region.
+fn shm_keyed(private: bool) -> bool {
+    !private && azos_sched::futex_table::SHARED
+}
+
+/// The shm word at `uaddr` the caller maps, when its call keys shm words by region.
+fn shm_word(uaddr: u64, private: bool) -> Option<crate::vdso_notify::ShmPiWord> {
+    if shm_keyed(private) { crate::vdso_notify::shm_word(uaddr) } else { None }
 }
 
 /// Futex-table key of the word at `uaddr`, and whether it is a shm word, for calls that compare nothing there (a wake, a requeue's target). A call that compares the word keys it by [`futex_look`].
@@ -1638,24 +1683,16 @@ fn futex_word(uaddr: u64, private: bool) -> Result<(azos_sched::futex::Key, bool
     if uaddr & 3 != 0 {
         return Err(neg(le::EINVAL));
     }
-    if !private && azos_sched::futex_table::SHARED {
-        // The mapping is the process's, whichever thread asks (as notify).
-        let tid = azos_sched::current_proc_tid();
-        if let Some((region, off)) = azos_ipc::memobj::memobj_resolve_mapped(tid, uaddr as usize) {
-            return Ok((azos_sched::futex::Key::Shared { obj: region, offset: off as u32 }, true));
-        }
+    if let Some(w) = shm_word(uaddr, private) {
+        return Ok((w.futex_key(), true));
     }
     azos_sched::futex::private_key(uaddr).map(|key| (key, false)).ok_or(neg(le::EFAULT))
 }
 
 /// Key and word of the PI word at `uaddr` (requeue-PI's `uaddr2`), keyed as `FUTEX_LOCK_PI` keys it: a shm word without `FUTEX_PRIVATE_FLAG` by its region, any other by the caller's process.
 fn pi_word(uaddr: u64, private: bool) -> Result<(azos_sched::futex::Key, LxPiWord), i64> {
-    if !private && azos_sched::futex_table::SHARED {
-        let tid = azos_sched::current_proc_tid();
-        if let Some((region, off)) = azos_ipc::memobj::memobj_resolve_mapped(tid, uaddr as usize) {
-            let key = azos_sched::futex::Key::Shared { obj: region, offset: off as u32 };
-            return Ok((key, LxPiWord::Shm(crate::vdso_notify::ShmPiWord { tid, uaddr, key: (region, off) })));
-        }
+    if let Some(w) = shm_word(uaddr, private) {
+        return Ok((w.futex_key(), LxPiWord::Shm(w)));
     }
     let key = azos_sched::futex::private_key(uaddr).ok_or(neg(le::EFAULT))?;
     Ok((key, LxPiWord::User(azos_sched::futex::UserWord(uaddr))))
@@ -1763,8 +1800,7 @@ fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i6
     };
     reach(k::SYS_MO_MAP);
     // The hint and `EXACT` are the kernel's to honour (`handlers::mmap_place`). The pre-commit bits travel too.
-    let r = crate::handlers::sys_mmap(addr, len, prot.bits(), flags.bits(), u64::MAX, 0);
-    lx::errno_from_native(r, le::ENOMEM)
+    lx::map_from_native(crate::handlers::sys_mmap(addr, len, prot.bits(), flags.bits(), u64::MAX, 0))
 }
 
 /// `mmap` of an open file: the page cache's mapping (`NODE_MMAP`, `crate::file_map`). Exactly one of `MAP_SHARED` / `MAP_PRIVATE`. The address hint is not honoured, and `MAP_FIXED` / `MAP_FIXED_NOREPLACE` are refused (the kernel places the mapping). An executable mapping is refused (W^X).
@@ -1785,8 +1821,7 @@ fn sys_mmap_file(len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64 {
         _ => return neg(le::ENODEV),
     }
     reach(k::SYS_INVOKE);
-    let r = crate::file_map::sys_file_mmap(e.handle as u64, len, off, prot.bits(), flags.bits());
-    lx::errno_from_native(r, le::ENOMEM)
+    lx::map_from_native(crate::file_map::sys_file_mmap(e.handle as u64, len, off, prot.bits(), flags.bits()))
 }
 
 fn now_ns() -> u64 {
@@ -1794,9 +1829,9 @@ fn now_ns() -> u64 {
 }
 
 fn sys_clock_gettime(id: u64, ts: u64) -> i64 {
-    use azos_abi::time::{clock_now_with, ClockId};
+    use azos_abi::time::clock_now_with;
     // Every clock a Linux task can name is a native one: the timer plus the offset the vDSO publishes. `REALTIME` and `TAI` read as time since boot until a time source sets them, as Linux's `CLOCK_TAI` does.
-    let Some(clock) = ClockId::from_posix(id) else { return neg(le::EINVAL) };
+    let Some(clock) = lx::clock::to_native(id) else { return neg(le::EINVAL) };
     match clock_now_with(clock, now_ns, azos_mm::vdso::clock_offsets) {
         Ok(ns) if put_user(ts, &lx::timespec_bytes(ns)) => 0,
         Ok(_) => neg(le::EFAULT),
@@ -2112,9 +2147,13 @@ fn die_by_signal(s: u32) -> ! {
             p.tid = 0;
         }
     }
+    azos_sched::task_exit_with_code(signal_note(s))
+}
+
+/// The exit code of a process signal `s` ends, which a Linux parent's `wait4` sees as killed by it.
+fn signal_note(s: u32) -> i32 {
     sigst::mark_current_signalled(s);
-    let note = azos_abi::exit_note::ExitNote::Stopped { forced: false, reason: lx::stop::reason_of(u64::from(s)) };
-    azos_sched::task_exit_with_code(note.code())
+    azos_abi::exit_note::ExitNote::Stopped { forced: false, reason: lx::stop::reason_of(u64::from(s)) }.code()
 }
 
 /// `rt_sigreturn()`: the frame at the user stack pointer (where the handler was entered, its own frame popped) is read back and applied at this call's return to user mode ([`on_return_to_user`]), where the registers are. A frame that cannot be read ends the task as `SIGSEGV` would.
@@ -2343,9 +2382,8 @@ fn fork_child_setup(parent: u32, child: u32) -> bool {
     if !proc_init(child, row_str, &exe[..exe_len as usize]) {
         return false;
     }
-    match crate::spawn::seed_caps(child, row_str) {
-        crate::spawn::Seeded::Caps { .. } => {}
-        _ => return false,
+    if crate::spawn::seed_caps(child, row_str).whole().is_err() {
+        return false;
     }
     #[cfg(feature = "linux-abi-fork-canary")]
     {
@@ -2401,14 +2439,10 @@ fn fork_child_setup(parent: u32, child: u32) -> bool {
     true
 }
 
-/// Give `child` its own handle on what `parent`'s `handle` names: the same pipe region (the child holds the ends the parent does, counted now), or a duplicate descriptor of the same file. The duplicate shares the parent's open file description, so the two share one offset as on Linux. Each descriptor keeps its own owner (`set_owner`). `None` if it cannot.
+/// Give `child` its own handle on what `parent`'s `handle` names: the same pipe region (the child holds the ends the parent does, counted now), or a duplicate descriptor of the same file. The duplicate shares the parent's open file description, so the two share one offset as on Linux. Each descriptor keeps its own owner (`set_owner`). [`DEAD_HANDLE`] for a source that is dead in the parent too. `None` if it cannot.
 fn dup_handle_into(parent: u32, child: u32, handle: u32) -> Option<u32> {
-    // A void source (expired, or derived from a revoked capability not yet swept) is not duplicated.
-    let h = CapHandle::from_raw(handle);
-    let (kind, res) = azos_caps::cap_store::with_table(parent, |t| {
-        if t.is_void(h) { None } else { t.peek_raw(h).map(|(k, _, r)| (k, r)) }
-    })
-    .flatten()?;
+    let h = CapHandle::from_word(handle as azos_abi::cap::HandleWord).unwrap_or(azos_abi::cap::CAP_NULL);
+    let Some((kind, res)) = azos_caps::cap_store::fork_source(parent, h) else { return Some(DEAD_HANDLE) };
     // The child's capability is a copy that keeps the original's place in the warrant tree (`grant_like`). Forking sheds neither a revoke nor a deadline.
     match kind {
         ty::SHM => {
@@ -2420,7 +2454,7 @@ fn dup_handle_into(parent: u32, child: u32, handle: u32) -> Option<u32> {
                 return None;
             }
             match azos_caps::cap_store::grant_like(parent, h, child, res) {
-                Some(c) => Some(c.as_raw()),
+                Some(c) => Some(azos_abi::cap::handle_cell(c.to_word())),
                 None => {
                     memobj_pipe_drop_all_ref(child, res);
                     let _ = memobj_release_ref(child, res);
@@ -2439,93 +2473,108 @@ fn dup_handle_into(parent: u32, child: u32, handle: u32) -> Option<u32> {
                 return None;
             }
             // The child owns the descriptor now; its exit closes it.
-            azos_caps::cap_store::grant_like(parent, h, child, nfd as u32).map(|c| c.as_raw())
+            azos_caps::cap_store::grant_like(parent, h, child, nfd as u32).map(|c| azos_abi::cap::handle_cell(c.to_word()))
         }
         _ => None,
     }
 }
 
-/// Most argv and environment bytes an `execve` passes on.
-const EXEC_STRINGS_MAX: usize = 2048;
-
-/// Copy a NULL-terminated array of user string pointers into `out` as NUL-terminated strings. Returns `(bytes, count)`.
-fn user_strv(ptr: u64, out: &mut [u8]) -> Result<(usize, usize), i64> {
-    let mut used = 0usize;
-    let mut n = 0usize;
-    if ptr == 0 {
-        return Ok((0, 0));
-    }
+/// Append one user vector to the bounded exec snapshot. A chunk never crosses
+/// a page, so a terminator at the end of a mapping needs no following page.
+fn user_strv(ptr: u64, out: &mut alloc::vec::Vec<u8>) -> Result<usize, i64> {
+    if ptr == 0 { return Ok(0); }
+    let mut slot = ptr;
+    let mut count = 0usize;
     loop {
-        let Some(sp) = get_u64(ptr + 8 * n as u64) else { return Err(neg(le::EFAULT)) };
-        if sp == 0 {
-            return Ok((used, n));
+        let mut addr = get_u64(slot).ok_or(neg(le::EFAULT))?;
+        if addr == 0 { return Ok(count); }
+        let start = out.len();
+        loop {
+            let mut chunk = [0; 256];
+            let room = (PAGE_SIZE * 32 - (out.len() - start)).min(azos_limits::SPAWN_ARGS_MAX - out.len());
+            if room == 0 { return Err(neg(le::E2BIG)); }
+            let n = chunk.len().min(room).min(PAGE_SIZE - addr as usize % PAGE_SIZE);
+            if !get_user(addr, &mut chunk[..n]) { return Err(neg(le::EFAULT)); }
+            let nul = chunk[..n].iter().position(|&b| b == 0);
+            let take = nul.map_or(n, |i| i + 1);
+            out.try_reserve(take).map_err(|_| neg(le::ENOMEM))?;
+            out.extend_from_slice(&chunk[..take]);
+            if nul.is_some() { break; }
+            addr = addr.checked_add(n as u64).ok_or(neg(le::EFAULT))?;
         }
-        if n >= lx::STACK_STRINGS_MAX {
-            return Err(-7); // E2BIG
-        }
-        let mut tmp = [0u8; 256];
-        let l = match azos_sched::UserCStr::new(sp).read_into(&mut tmp) {
-            Ok(l) => l,
-            Err(_) => return Err(neg(le::EFAULT)),
-        };
-        if used + l + 1 > out.len() {
-            return Err(-7);
-        }
-        out[used..used + l].copy_from_slice(&tmp[..l]);
-        out[used + l] = 0;
-        used += l + 1;
-        n += 1;
+        count += 1;
+        slot = slot.checked_add(8).ok_or(neg(le::EFAULT))?;
     }
 }
 
 /// `execve(path, argv, envp)`: replace the image with a Linux image (its digest bound to a row's profile), keeping the descriptors that are not close-on-exec, the working directory, the mask and the ignored signals, as Linux does.
 /// The image may be another Linux row's. It then runs with that row's authority, never the caller's: the caller must hold a launch grant (`Cap<Launch>` `EXEC`) for it, as `SYS_SPAWN_EX` requires. The new capability table is the target row's seed plus only the handles its inherited descriptors stand on, and its filter is the target row's profile. Refused without the grant (recorded, `-EACCES`). Entered, it is said on the console.
 fn sys_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> i64 {
-    // Descriptors close from this frame, after the image's buffers are gone. Closing a socket sends (a TCP FIN, the NIC), the deepest chain a Linux call has, and it does not need 3 KiB of path and strings under it.
-    let closing = match exec_image(path_ptr, argv_ptr, envp_ptr) {
-        Ok(c) => c,
+    // Nothing else is alive on this stack: a thread that is not its process's leader does not come back from `exec_enter`.
+    let image = match exec_image(path_ptr, argv_ptr, envp_ptr) {
+        Ok(i) => i,
         Err(e) => return e,
     };
-    for &i in closing.iter().filter(|&&i| i != usize::MAX) {
-        let _ = sys_close(i as u64);
+    use azos_sched::scheduler::{exec_enter, ExecError};
+    match exec_enter(image) {
+        Ok(()) => 0,
+        Err(ExecError::Ending) => neg(le::EINTR),
+        Err(ExecError::NoMemory) => neg(le::ENOMEM),
     }
-    0
 }
 
-/// [`sys_execve`] up to the descriptors: the new image entered, its path, actions and mask set. Returns the close-on-exec descriptors to close (`usize::MAX` in the slots that stay), or the errno.
+/// An `execve` that every check has passed.
+struct Image {
+    prepared: azos_sched::process::PreparedExec,
+    profile: &'static azos_caps::seccomp::ImageProfile,
+    digest: [u8; 32],
+    /// The row it leaves, when `profile` is another's.
+    left: Option<([u8; 16], u8)>,
+    exe: [u8; EXE_MAX],
+    /// `None`: the path is longer than `/proc/self/exe` holds.
+    exe_len: Option<u8>,
+}
+
+impl azos_sched::scheduler::ExecImage for Image {
+    /// The new image entered, its path, actions and mask set.
+    fn enter(self, ended: u32) -> Result<(), i32> {
+        if ended != 0 {
+            azos_records::kprintln!(
+                "[EXEC] tid={} ended {} other thread(s) before replacing its image", azos_sched::current_task_tid(), ended,
+            );
+        }
+        // Closing a socket sends (a TCP FIN, the NIC), the deepest chain a Linux call has, and it does not need this
+        // image's frame under it.
+        for i in enter_image(self)?.into_iter().filter(|&i| i != usize::MAX) {
+            let _ = sys_close(i as u64);
+        }
+        Ok(())
+    }
+
+    fn abort(self) {
+        azos_sched::process::exec_abort(self.prepared);
+    }
+}
+
+/// [`sys_execve`] up to the end of the other threads: the image checked and built, or the errno. Its buffers go with this frame.
 #[inline(never)]
-fn exec_image(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Result<[usize; FDS], i64> {
-    let mut raw = [0u8; PATH_MAX];
-    let n = match user_path(path_ptr, &mut raw) {
-        Ok(n) => n,
-        Err(e) => return Err(e),
-    };
-    let mut path = [0u8; PATH_MAX];
-    let plen = match resolve(lx::AT_FDCWD, &raw[..n], &mut path) {
-        Ok(l) => l,
-        Err(e) => return Err(e),
-    };
-    let mut strs = [0u8; EXEC_STRINGS_MAX];
-    let (al, argc) = match user_strv(argv_ptr, &mut strs) {
-        Ok(v) => v,
-        Err(e) => return Err(e),
-    };
-    let (el, envc) = match user_strv(envp_ptr, &mut strs[al..]) {
-        Ok(v) => v,
-        Err(e) => return Err(e),
-    };
+fn exec_image(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Result<Image, i64> {
+    let paths = resolve(lx::AT_FDCWD, path_ptr)?;
+    let path = paths.get(ABS);
+    let mut strs = alloc::vec::Vec::new();
+    let argc = user_strv(argv_ptr, &mut strs)?;
+    let al = strs.len();
+    let envc = user_strv(envp_ptr, &mut strs)?;
+    let stack_bytes = lx::initial_stack_size(argc, envc, strs.len()).ok_or(-7i64)?;
     let Some(ops) = file_ops() else { return Err(neg(le::EIO)) };
     let Some((row, row_len)) = with_me(|p| (p.row, p.row_len)) else { return Err(neg(le::EFAULT)) };
     reach(k::SYS_INVOKE);
-    let Some(mut buf) = crate::handlers::exec_bounce() else { return Err(neg(le::ENOMEM)) };
-    let img = match crate::spawn::read_image(ops, &path[..plen], &mut buf[..]) {
-        Ok(i) => i,
-        Err(e) => return Err(lx::errno_from_native(e, le::ENOENT)),
-    };
+    let Some(mut buf) = crate::exec_bounce::exec_bounce() else { return Err(neg(le::ENOMEM)) };
+    let img = crate::spawn::read_image(ops, path, &mut buf).map_err(|e| lx::errno_from_native(e, le::ENOENT))?;
     let me = azos_sched::current_task_tid();
     let Some(profile) = azos_caps::seccomp::image_for_digest(&img.digest) else {
         let _ = crate::handlers::exec_image_is_bound_by_digest(&img.digest);
-        crate::exec_grant::record(me, crate::exec_grant::Site::Execve, crate::exec_grant::Basis::Unbound, &img.digest);
+        exec_grant::record(me, exec_grant::Site::Execve, exec_grant::Basis::Unbound, &img.digest);
         return Err(neg(le::EACCES));
     };
     let own = core::str::from_utf8(&row[..row_len as usize]).unwrap_or("?");
@@ -2536,43 +2585,30 @@ fn exec_image(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Result<[usize; FDS
         );
         let head = u32::from_be_bytes([img.digest[0], img.digest[1], img.digest[2], img.digest[3]]);
         crate::handlers::record_exec_refused(crate::ushell::SPAWN_REFUSED_ACTION_NO_LAUNCH, head);
-        crate::exec_grant::record(me, crate::exec_grant::Site::Execve, crate::exec_grant::Basis::NotLinuxRow, &img.digest);
+        exec_grant::record(me, exec_grant::Site::Execve, exec_grant::Basis::NotLinuxRow, &img.digest);
         return Err(neg(le::EACCES));
     }
-    let verdict = if cross {
-        // The Linux ABI names no grant. The personality names the one the task holds on the image, and the exec takes the native decision on it.
-        let grant = crate::exec_grant::held_grant(me, profile.image, &img.digest);
-        crate::exec_grant::decide(me, crate::exec_grant::Site::Execve, grant, profile.image, &img.digest).map(|_| ())
-    } else {
-        // An exec into the caller's own image needs no grant, and still not a program of a package below its security floor.
-        crate::exec_grant::floor_check(me, crate::exec_grant::Site::Execve, &img.digest).map(|()| {
-            crate::exec_grant::record(me, crate::exec_grant::Site::Execve, crate::exec_grant::Basis::OwnRow, &img.digest);
-        })
-    };
-    if let Err(refused) = verdict {
+    let mem = cross.then(|| crate::topo_sched::resolve_mem(profile.image, None).0);
+    let refusal = mem.and_then(|m| {
+        let (pipes, n) = pipe_regions();
+        crate::topo_sched::exec_asks(me, own, m, profile, &Kept { pipes: &pipes[..n] }).refusal()
+    });
+    let into = cross.then(|| exec_grant::OtherRow { principal: crate::topo_sched::exec_principal(profile.image), refusal });
+    if let Err(refused) = exec_grant::admit_execve(me, profile.image, &img.digest, into) {
         let head = u32::from_be_bytes([img.digest[0], img.digest[1], img.digest[2], img.digest[3]]);
         crate::handlers::record_exec_refused(refused.action(), head);
+        let row = refusal.filter(|_| refused.basis == exec_grant::Basis::RowRefused);
         azos_records::kwarn!(
             "[LINUX] tid={} execve REFUSED: row {} for {}: {}{}",
-            me, own, profile.image, refused.why(), if refused.receipt != 0 { " (exec-grant record)" } else { "" },
+            me, own, profile.image, row.map_or(refused.why(), exec_grant::RowRefusal::why),
+            if refused.receipt != 0 { " (exec-grant record)" } else { "" },
         );
-        return Err(neg(le::EACCES));
+        return Err(neg(if row == Some(exec_grant::RowRefusal::NoRoom) { le::ENOMEM } else { le::EACCES }));
     }
-    if cross && !crate::topo_sched::exec_may_enter(profile.image) {
-        azos_records::kwarn!(
-            "[LINUX] tid={} execve REFUSED: row {} declares a real-time reservation, which only a spawn admits", me, profile.image,
-        );
-        return Err(neg(le::EACCES));
-    }
-    let mem = if cross { Some(crate::topo_sched::resolve_mem(profile.image, None).0) } else { None };
-    if mem.is_some_and(|m| !crate::topo_sched::partition_admissible(m)) {
-        azos_records::kwarn!("[LINUX] tid={} execve REFUSED: row {} declares a partition this machine cannot isolate", me, profile.image);
-        return Err(neg(le::EACCES));
-    }
-    let (argv, env) = strs[..al + el].split_at(al);
+    let (argv, env) = strs.split_at(al);
     let random = random16().ok_or(neg(le::EAGAIN))?;
-    let prepared = crate::spawn::with_elf(ops, &img, &path[..plen], &mut buf[..], &mut |elf| {
-        azos_sched::process::exec_prepare_image(elf, mem, &mut |user_pt, aux| {
+    let prepared = crate::spawn::with_elf(ops, &img, path, &mut buf[..], &mut |elf| {
+        azos_sched::process::exec_prepare_image(elf, mem, stack_bytes, &mut |user_pt, aux| {
             azos_sched::spawn::write_linux_stack_into(
                 user_pt, aux, azos_sched::process::USER_STACK_TOP as u64, argv, argc, env, envc, &random,
             )
@@ -2580,27 +2616,33 @@ fn exec_image(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Result<[usize; FDS
     });
     drop(buf);
     let Some(prepared) = prepared else { return Err(neg(le::ENOMEM)) };
-    // Every check has passed and the new image is built. Only now do the other threads end (`handlers::exec_end_other_threads`): a refused execve leaves them running. A thread that was not the leader holds the process's TID after it.
-    if crate::handlers::exec_end_other_threads().is_err() {
-        azos_sched::process::exec_abort(prepared);
-        return Err(neg(le::EINTR));
+    let mut image = Image { prepared, profile, digest: img.digest, left: cross.then_some((row, row_len)), exe: [0; EXE_MAX], exe_len: None };
+    if path.len() <= EXE_MAX {
+        image.exe[..path.len()].copy_from_slice(path);
+        image.exe_len = Some(path.len() as u8);
     }
+    // Every check has passed and the new image is built. Only then do the other threads end (`exec_enter`): a refused execve leaves them running.
+    Ok(image)
+}
+
+/// The current task, its process's leader and only thread, goes on as `image`. Returns the close-on-exec descriptors to close (`usize::MAX` in the slots that stay), or the code the process ends with.
+#[inline(never)]
+fn enter_image(image: Image) -> Result<[usize; FDS], i32> {
+    let Image { prepared, profile, digest, left, exe, exe_len } = image;
     let _ = azos_sched::process::exec_commit(prepared);
     crate::handlers::exec_forget_resolves();
-    // The robust list named the old image's memory (Linux drops it at exec).
-    azos_sched::group::set_current_robust_list(0);
-    let me = azos_sched::current_task_tid();
-    if cross {
-        enter_row(me, profile, own);
+    crate::families::install_exec(azos_sched::current_task_tid(), profile.image, &digest);
+    match left {
+        Some((row, len)) => enter_row(azos_sched::current_task_tid(), profile, &digest, core::str::from_utf8(&row[..len as usize]).unwrap_or("?"))?,
+        None => azos_caps::seccomp::narrow_to_image(profile),
     }
     // The new image starts without FP state (riscv64; aarch64 resets it on the exec hand-off).
     azos_sched::fp::exec_reset();
     // The new image: close-on-exec descriptors closed, caught signals back to their default. Ignored ones stay ignored.
     let mut closing = [usize::MAX; FDS];
     with_me(|p| {
-        if plen <= EXE_MAX {
-            p.exe[..plen].copy_from_slice(&path[..plen]);
-            p.exe_len = plen as u8;
+        if let Some(n) = exe_len {
+            (p.exe, p.exe_len) = (exe, n);
         }
         for (i, f) in p.fds.iter().enumerate() {
             if f.cloexec && f.kind != Kind::Closed {
@@ -2617,29 +2659,34 @@ fn exec_image(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Result<[usize; FDS
     Ok(closing)
 }
 
-/// The current task (`me`, a Linux task that has just exec'd an image of row `profile.image`) takes that row's authority instead of its own (`own`). Every capability goes but the pipe regions and open files its inherited descriptors stand on. The row's grants are seeded, its profile becomes the task's filter, and the row is what a fork reseeds from and what `execve` is measured against from now on.
-fn enter_row(me: u32, profile: &'static azos_caps::seccomp::ImageProfile, own: &str) {
-    // The regions its pipe descriptors stand on.
-    let fds = with_me(|p| p.fds).unwrap_or([FD_CLOSED; FDS]);
-    let mut pipes = [0u32; FDS];
-    let mut npipes = 0usize;
-    for e in fds.iter().filter(|e| e.kind == Kind::Pipe) {
-        if let Ok(r) = pipe_region(e) {
-            pipes[npipes] = r;
-            npipes += 1;
-        }
+/// The regions the pipe descriptors of the current process stand on, and how many.
+#[inline(never)]
+fn pipe_regions() -> ([u32; FDS], usize) {
+    let (mut pipes, mut n) = ([0u32; FDS], 0);
+    for r in with_me(|p| p.fds).unwrap_or([FD_CLOSED; FDS]).iter().filter(|e| e.kind == Kind::Pipe).filter_map(|e| pipe_region(e).ok()) {
+        pipes[n] = r;
+        n += 1;
     }
+    (pipes, n)
+}
+
+/// The current task (`me`, a Linux task that has just exec'd an image of row `profile.image`) takes that row's authority instead of its own (`own`). Every capability goes but the pipe regions and open files its inherited descriptors stand on. The row's grants are seeded, its profile becomes the task's filter, and the row is what a fork reseeds from and what `execve` is measured against from now on. `Err`: the row's grants did not all come, and the process ends as by `SIGKILL`.
+fn enter_row(me: u32, profile: &'static azos_caps::seccomp::ImageProfile, digest: &[u8; 32], own: &str) -> Result<(), i32> {
+    let (pipes, n) = pipe_regions();
+    // A wheel it left turning would keep its duty with nobody who may stop it.
+    let _ = crate::motor_commander::exit_stop(me);
     // What the old row bound goes with its capabilities: its interrupt lines (a message-signalled vector is kept for its slot) and the memory its devices reach.
     azos_ipc::irq_bind::irq_release_for_new_row(&azos_irq::CHIP, me);
     azos_ipc::dma_bind::release_all(me);
-    let dropped = azos_caps::cap_store::with_table(me, |t| {
-        t.delete_where(|kind, res| {
-            !((kind == ty::SHM && pipes[..npipes].contains(&res))
-                || (kind == ty::FILE && !azos_caps::file_cap::is_tree_resource(res)))
-        })
-    })
-    .unwrap_or(0);
-    let seeded = crate::spawn::seed_caps(me, profile.image);
+    let (dropped, seeded) = crate::spawn::reseat_caps(me, profile.image, &Kept { pipes: &pipes[..n] }, || {
+        // Again: a ring entry the old image submitted may have driven one until its capability went.
+        let _ = crate::motor_commander::exit_stop(me);
+    });
+    let (minted, skipped) = seeded.whole().map_err(|short| {
+        exec_grant::refuse_row(me, digest);
+        azos_records::kwarn!("[LINUX] tid={} ended: execve into row {} without all its capabilities ({:?})", me, profile.image, short);
+        signal_note(lx::sig::SIGKILL as u32)
+    })?;
     azos_sched::set_current_syscall_filter(azos_caps::seccomp::image_filter(profile));
     with_me(|p| {
         let n = profile.image.len().min(p.row.len());
@@ -2650,7 +2697,8 @@ fn enter_row(me: u32, profile: &'static azos_caps::seccomp::ImageProfile, own: &
     crate::topo_sched::apply_exec_row(me, profile.image);
     let (prio, class) = azos_sched::current_sched_params();
     azos_records::kprintln!(
-        "[LINUX] tid={} execve into row {} (from row {}): {} capabilities dropped, {:?}, class={} prio={}",
-        me, profile.image, own, dropped, seeded, crate::topo_sched::class_name_of(class), prio,
+        "[LINUX] tid={} execve into row {} (from row {}): {} capabilities dropped, minted={} skipped={}, class={} prio={}",
+        me, profile.image, own, dropped, minted, skipped, crate::topo_sched::class_name_of(class), prio,
     );
+    Ok(())
 }

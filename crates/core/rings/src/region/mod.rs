@@ -268,5 +268,8 @@ pub use bytes::*;
 mod stream;
 pub use stream::*;
 
+mod merge;
 pub mod record;
+mod slot;
 pub mod trace;
+mod trace_slot;

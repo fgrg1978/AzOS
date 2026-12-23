@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! 32 bytes, two descriptors per cache line. No owner field: a revoke walks the mapping list, and colour is `pfn & (colours - 1)`.
+//! 32 bytes, two descriptors per cache line, in every build. The last two words are the frame's owner reference: `owner`, the Domain key written with `PMM_PAGE_OWNER`, and `rmap`, the reverse-map reference the object that holds the frame writes (layout in `Documentation/memory.md`). The allocating call site is not here: with `PMM_PAGE_OWNER` it is a 4-byte side table after the descriptors (`page_owner.rs`). Colour is `pfn & (colours - 1)`.
 //! Free-list fields move under the buddy lock, or on the hart that owns the cache with interrupts off. `refcount` is the one field two harts race, and only by compare-and-swap.
 
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -31,6 +31,8 @@ pub const F_PINNED: u32 = 1 << 3;
 pub const F_COMPRESSED: u32 = 1 << 4;
 /// Counted free, not in a buddy list.
 pub const F_CACHED: u32 = 1 << 6;
+/// Out of service for good (`retire::retire`). On a frame its owner still holds, together with `F_ALLOCATED`: the owner's free parks it as `F_RESERVED | F_RETIRED` instead of freeing it. `claim` refuses it, so no free path can hand it out again.
+pub const F_RETIRED: u32 = 1 << 7;
 
 pub const NIL: u32 = u32::MAX;
 /// `order` of a frame that does not head a free block.
@@ -46,6 +48,11 @@ pub struct FrameDesc {
     pub(crate) prev: AtomicU32,
     /// `zone::Zone` tag, set on the first zoned take and never cleared. A tagged frame is never given back to the buddy lists.
     pub(crate) zone: AtomicU32,
+    /// Domain key of the task that allocated the frame, `0` for none. Kept after a free as the last owner; written only with `PMM_PAGE_OWNER`.
+    pub(crate) owner: AtomicU32,
+    /// What holds the frame, for a walk from the frame to its mappings: `0` none, else `kind << 28 | index`. Kind 1 is a page of the MemObj in table slot `index`, found in its page map.
+    /// Written and cleared by the holder that installs and removes the frame, never by `pmm`; unused until a holder does.
+    pub(crate) rmap: AtomicU32,
 }
 
 const _: () = assert!(core::mem::size_of::<FrameDesc>() == 32);
@@ -60,6 +67,8 @@ impl FrameDesc {
             next: AtomicU32::new(NIL),
             prev: AtomicU32::new(NIL),
             zone: AtomicU32::new(0),
+            owner: AtomicU32::new(0),
+            rmap: AtomicU32::new(0),
         }
     }
     #[inline(always)]
@@ -128,6 +137,8 @@ impl FrameTable {
     }
 }
 
+/// The descriptors, then with `page-owner` one `u32` allocation site per frame.
 pub const fn table_bytes(frames: usize) -> usize {
-    (frames * core::mem::size_of::<FrameDesc>() + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)
+    let sites = if cfg!(feature = "page-owner") { frames * core::mem::size_of::<u32>() } else { 0 };
+    (frames * core::mem::size_of::<FrameDesc>() + sites + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)
 }

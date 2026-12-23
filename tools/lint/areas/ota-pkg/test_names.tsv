@@ -13,7 +13,7 @@ tests/host/ota-tests/src/stream_tests.rs	3
 tests/host/ota-tests/src/trust_tests.rs	16
 tests/host/ota-tests/src/update_tests.rs	39
 tests/host/ota-tests/src/vfs_store_tests.rs	4
-tests/host/ota-tests/src/wire.rs	4
+tests/host/ota-tests/src/wire.rs	3
 tests/host/ota-tests/tests/floor_without_slots.rs	1
 tests/host/pkg-tests/src/api.rs	2
 tests/host/pkg-tests/src/apply.rs	41
@@ -21,7 +21,7 @@ tests/host/pkg-tests/src/auditor.rs	2
 tests/host/pkg-tests/src/azvol_mount.rs	10
 tests/host/pkg-tests/src/cases.rs	20
 tests/host/pkg-tests/src/format.rs	2
-tests/host/pkg-tests/src/fuzz_entry.rs	2
+tests/host/pkg-tests/src/fuzz_entry.rs	1
 tests/host/pkg-tests/src/index.rs	23
 tests/host/pkg-tests/src/loader_admit.rs	10
 tests/host/pkg-tests/src/python.rs	6

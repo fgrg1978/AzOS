@@ -5,7 +5,8 @@
 //! `TOPOLOGY_SOURCE`).
 //!
 //! ```text
-//!   topo_emit <CAPS.TOM out> <SCHED.TOM out> [--device <32 hex>] [--counter <N>]
+//!   topo_emit <CAPS.TOM out> <SCHED.TOM out> [--device <32 hex>] [--counter <N>] [--floor-now true]
+//!             [--capdl <view out>] [--grant-schema <schema out>]
 //! ```
 //!
 //! The topology is `azos_topology::fill_default_minimal`, the one a kernel
@@ -28,6 +29,15 @@
 //! topology (`azos_topology::emit::first_difference`). A difference exits 1
 //! and names the field, so no file is shipped that the kernel would install as
 //! a different topology.
+//!
+//! `--capdl` also writes the capDL-shaped view of the topology read back
+//! (`emit::emit_capdl`), headed by the generation of the CAPS.TOM written, and
+//! `--grant-schema` the grant schema the view names (`emit::emit_grant_schema`).
+//! A topology that is not admitted has no view: nothing is written and the
+//! program exits 1.
+
+#[cfg(feature = "verdict-only")]
+compile_error!("a verdict-only build may stand in for a program that is not built: it signs nothing");
 
 use std::process::exit;
 
@@ -38,13 +48,16 @@ struct Args {
     sched_out: String,
     device: Option<[u8; 16]>,
     counter: Option<u64>,
+    floor_now: bool,
+    capdl_out: Option<String>,
+    schema_out: Option<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut a = std::env::args().skip(1);
     let caps_out = a.next().ok_or("missing <CAPS.TOM out>")?;
     let sched_out = a.next().ok_or("missing <SCHED.TOM out>")?;
-    let (mut device, mut counter) = (None, None);
+    let (mut device, mut counter, mut capdl_out, mut schema_out, mut floor_now) = (None, None, None, None, false);
     while let Some(flag) = a.next() {
         let v = a.next().ok_or(format!("{flag} needs a value"))?;
         match flag.as_str() {
@@ -65,10 +78,21 @@ fn parse_args() -> Result<Args, String> {
                 }
                 counter = Some(n);
             }
+            "--floor-now" => {
+                if v != "true" {
+                    return Err("--floor-now takes true".into());
+                }
+                floor_now = true;
+            }
+            "--capdl" => capdl_out = Some(v),
+            "--grant-schema" => schema_out = Some(v),
             _ => return Err(format!("unknown argument {flag}")),
         }
     }
-    Ok(Args { caps_out, sched_out, device, counter })
+    if floor_now && counter.is_none() {
+        return Err("--floor-now needs --counter".into());
+    }
+    Ok(Args { caps_out, sched_out, device, counter, floor_now, capdl_out, schema_out })
 }
 
 fn run(args: Args) -> Result<(), String> {
@@ -77,10 +101,12 @@ fn run(args: Args) -> Result<(), String> {
     let mut sched = String::new();
     emit::emit_sched(&built, &mut sched).map_err(|e| format!("SCHED.TOM: {e:?}"))?;
     let binding = Binding {
+        dtb: None,
         format: emit::EMIT_FORMAT,
         minor: azos_topology::parser::CAPS_FORMAT_MINOR,
         device: args.device,
         counter: args.counter,
+        floor_now: args.floor_now,
         sched_sha256: Some(azos_crypto::sha256::sha256(sched.as_bytes())),
     };
     let mut caps = String::new();
@@ -102,11 +128,37 @@ fn run(args: Args) -> Result<(), String> {
         }
         other => other.map_err(|e| format!("the parsed topology is not admitted: {e:?}"))?,
     }
+    if let Some(warning) = emit::release_key_warning(&parsed, azos_limits::USE_ROBOT) {
+        eprintln!("topo_emit: {warning}");
+    }
     if let Some(field) = emit::first_difference(&built, &parsed) {
         return Err(format!("the parsed topology differs from the built-in one: {field}"));
     }
+    let view = match &args.capdl_out {
+        None => None,
+        Some(_) => {
+            let generation = azos_topology::signed::Generation::of(caps.as_bytes())
+                .map_err(|e| format!("CAPS.TOM has no generation: {e:?}"))?;
+            let mut view = String::new();
+            emit::emit_capdl(&parsed, Some(&generation), &mut view).map_err(|e| format!("no capDL view: {e:?}"))?;
+            Some(view)
+        }
+    };
+    let schema = match &args.schema_out {
+        None => None,
+        Some(_) => {
+            let mut schema = String::new();
+            emit::emit_grant_schema(&mut schema).map_err(|e| format!("grant schema: {e:?}"))?;
+            Some(schema)
+        }
+    };
     std::fs::write(&args.caps_out, caps.as_bytes()).map_err(|e| format!("{}: {e}", args.caps_out))?;
     std::fs::write(&args.sched_out, sched.as_bytes()).map_err(|e| format!("{}: {e}", args.sched_out))?;
+    for (out, text) in [(&args.capdl_out, &view), (&args.schema_out, &schema)] {
+        if let (Some(out), Some(text)) = (out, text) {
+            std::fs::write(out, text.as_bytes()).map_err(|e| format!("{out}: {e}"))?;
+        }
+    }
     println!(
         "topo_emit: {} classes, {} tasks, {} grants, counter {} -> {} ({} B), {} ({} B)",
         built.classes_len(), built.tasks_len(), built.caps_pool_len(),
@@ -121,7 +173,9 @@ fn main() {
         Ok(a) => a,
         Err(why) => {
             eprintln!("topo_emit: {why}");
-            eprintln!("usage: topo_emit <CAPS.TOM out> <SCHED.TOM out> [--device <32 hex>] [--counter <N>]");
+            eprintln!(
+                "usage: topo_emit <CAPS.TOM out> <SCHED.TOM out> [--device <32 hex>] [--counter <N>] [--floor-now true] [--capdl <out>] [--grant-schema <out>]"
+            );
             exit(2);
         }
     };
@@ -151,12 +205,51 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let caps_out = dir.join("CAPS.TOM").to_string_lossy().into_owned();
         let sched_out = dir.join("SCHED.TOM").to_string_lossy().into_owned();
-        let args = Args { caps_out: caps_out.clone(), sched_out, device: Some([7; 16]), counter: Some(3) };
+        let args = Args {
+            caps_out: caps_out.clone(),
+            sched_out,
+            device: Some([7; 16]),
+            counter: Some(3),
+            floor_now: false,
+            capdl_out: None,
+            schema_out: None,
+        };
         let res = std::thread::Builder::new().stack_size(512 << 20).spawn(move || run(args)).unwrap().join().unwrap();
         let caps = std::fs::read(&caps_out);
         std::fs::remove_dir_all(&dir).unwrap();
         res.unwrap();
         let read = azos_topology::parse_binding(&caps.unwrap()).unwrap();
         assert_eq!(read.minor, azos_topology::parser::CAPS_FORMAT_MINOR);
+    }
+
+    #[test]
+    fn capdl_view_names_the_generation() {
+        let dir = std::env::temp_dir().join(format!("topo_emit_capdl_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |n: &str| dir.join(n).to_string_lossy().into_owned();
+        let args = Args {
+            caps_out: path("CAPS.TOM"),
+            sched_out: path("SCHED.TOM"),
+            device: None,
+            counter: Some(5),
+            floor_now: false,
+            capdl_out: Some(path("CAPS.DL")),
+            schema_out: Some(path("GRANT.TOM")),
+        };
+        let res = std::thread::Builder::new().stack_size(512 << 20).spawn(move || run(args)).unwrap().join().unwrap();
+        let caps = std::fs::read(path("CAPS.TOM"));
+        let view = std::fs::read_to_string(path("CAPS.DL"));
+        let schema = std::fs::read_to_string(path("GRANT.TOM"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        if azos_topology::builder::SSHD_ROW {
+            assert!(res.unwrap_err().contains("no capDL view"));
+            assert!(view.is_err(), "a refused topology wrote a view");
+            return;
+        }
+        res.unwrap();
+        let g = azos_topology::signed::Generation::of(&caps.unwrap()).unwrap();
+        assert_eq!(g.counter, 5);
+        assert!(view.unwrap().contains(&format!("-- generation {g}\n")));
+        assert!(schema.unwrap().contains("[kind.endpoint]"));
     }
 }

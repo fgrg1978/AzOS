@@ -4,7 +4,7 @@
 //! The map reuses `SYS_MO_MAP` on the tracer's kernel-owned region. It is booked to the task and torn down with it. The producer reads nothing from the region but the tail, as a number.
 
 use azos_abi::cap::ty;
-use azos_abi::cap::{CapHandle, CapPerms};
+use azos_abi::cap::CapPerms;
 use azos_abi::error::Status;
 use azos_abi::invoke::{LOG_TRACE_GET_MASK, LOG_TRACE_INFO, LOG_TRACE_MAP, LOG_TRACE_REGION_BYTES, LOG_TRACE_SET_MASK};
 use azos_caps::cap::{targets::Trace, Cap, CapError};
@@ -28,7 +28,7 @@ pub fn trace_op(cap_raw: u64, op: u16, arg: u64) -> i64 {
     };
     // The capability FIRST: a caller without it learns nothing, not even
     // whether the tracer is compiled in.
-    let cap: Cap<Trace> = Cap::from_raw(CapHandle::from_raw(cap_raw as u32));
+    let cap: Cap<Trace> = Cap::from_raw(crate::caps::handle_or_return!(cap_raw));
     let tid = azos_sched::current_task_tid();
     if let Err(e) = azos_caps::cap_store::read_table(tid, |t| t.get_op(cap, perms, op)).unwrap_or(Err(CapError::Stale)) {
         if crate::handlers::note_typed_denial_recorded(tid, ty::TRACE, e) {
@@ -55,7 +55,7 @@ pub fn trace_op(cap_raw: u64, op: u16, arg: u64) -> i64 {
             azos_ipc::trace::set_mask(arg as u32) as i64
         }
         // Booked to the process, as every shared-memory mapping is.
-        LOG_TRACE_MAP => crate::ipc_handlers::map_region_ref(azos_sched::current_proc_tid(), region, true, true),
+        LOG_TRACE_MAP => crate::ipc_handlers::map_region_ref(azos_sched::current_proc_tid(), region, true, true, None),
         _ => crate::invoke::UNKNOWN_OP,
     }
 }

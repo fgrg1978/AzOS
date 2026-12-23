@@ -264,6 +264,23 @@ pub trait DueSleepers<const N: usize> {
     fn landed(&self, _slot: usize) {}
 }
 
+/// Empty one heap into another, entry by entry, so neither lock is held under the other. `pop` takes `(instant, slot, rank)` from the
+/// first, `claim` says whether the slot still sleeps on that entry and is the second heap's now, `arm` puts it there. How many moved.
+pub fn move_sleepers(
+    mut pop: impl FnMut() -> Option<(u64, usize, u8)>,
+    mut claim: impl FnMut(usize) -> bool,
+    mut arm: impl FnMut(usize, u64, u8),
+) -> usize {
+    let mut moved = 0;
+    while let Some((fire, slot, rank)) = pop() {
+        if claim(slot) {
+            arm(slot, fire, rank);
+            moved += 1;
+        }
+    }
+    moved
+}
+
 /// The lock is never held across a wake. A slot still blocked after the wake is re-armed, or a tickless hart sleeps past it.
 /// The deadline is read under the lock, with the arm. A read before the lock can overwrite a newer arm with an older deadline.
 /// At most `limit` entries: the pass runs with interrupts masked. What it leaves stays due at the top.
@@ -863,5 +880,31 @@ mod tests {
     fn wake_due_retry_never_overwrites_a_newer_arm() {
         let runs = check_all_races::<1>() + check_all_races::<8>();
         assert!(runs > 1000, "only {runs} interleavings tried");
+    }
+
+    /// A CPU goes offline: its sleepers wake on the other's heap, at their instants and in their class order, among the ones already
+    /// there; one that woke or sleeps elsewhere by now does not come along.
+    ///
+    /// Mutants `timer-move-lost`, `timer-move-stale`.
+    #[test]
+    fn sleepers_move_with_their_instants() {
+        let (mut from, mut to) = (TimerHeap::<8>::new(), TimerHeap::<8>::new());
+        from.arm_ranked(1, 300, 2);
+        from.arm_ranked(2, 100, 1);
+        from.arm_ranked(3, 200, 1);
+        from.arm_ranked(4, 300, 0);
+        to.arm_ranked(5, 150, 1);
+        let gone = 3;
+        let moved = move_sleepers(
+            || from.pop().map(|(fire, slot)| (fire, slot, from.rank_of(slot))),
+            |slot| slot != gone,
+            |slot, fire, rank| to.arm_ranked(slot, fire, rank),
+        );
+        check_invariants(&to);
+        assert_eq!((moved, from.is_empty(), to.len()), (3, true, 4));
+        assert_eq!([1, 2, 4].map(|s| to.rank_of(s)), [2, 1, 0]);
+        let woken: Vec<(u64, usize)> = core::iter::from_fn(|| to.pop()).collect();
+        assert_eq!(woken.iter().map(|w| w.0).collect::<Vec<_>>(), [100, 150, 300, 300]);
+        assert_eq!(woken[..2], [(100, 2), (150, 5)]);
     }
 }

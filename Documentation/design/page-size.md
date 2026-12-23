@@ -6,6 +6,10 @@ three larger-translation mechanisms (boot-reserved 2 MiB leaves, 2 MiB
 reservations that are promoted, and contiguous runs of small leaves), and the
 break-before-make rule that changes between them have to follow on some CPUs.
 
+Objects whose block size is part of their contract (allocation, index and
+mapping in blocks of 64 KiB, 2 MiB or 1 GiB) are described in
+[memory-objects.md](memory-objects.md).
+
 ## Contents
 
 1. The base page

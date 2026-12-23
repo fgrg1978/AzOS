@@ -15,6 +15,7 @@ Configure
                          This one is the fallback when there is no .config; others:
                          defconfig-robot-sbc-riscv64+vf2, defconfig-industrial-embedded-aarch64+board-generic.
   defconfigs             Regenerate the committed config/defconfigs/ from config/fragments/.
+  randconfig             Seeded native gate configuration: make randconfig ARCH=aarch64 KCONFIG_SEED=42.
   savedefconfig          Write the minimal form of .config to $AZOS_OUT/build/last_saved.config.
 
 Build
@@ -26,7 +27,6 @@ Build
   ucode                  The signed x86 microcode image, $AZOS_OUT/build/UCODE.BIN, from the Intel and AMD files under $AZOS_DL (mk/firmware.mk).
   az                     Build and sign a native driver module: make az MOD=<driver> [AZ_ISA=riscv64|aarch64|x86_64],
                          crates/drivers/<driver>/az to $AZOS_OUT/az/<isa>/<NAME>.AZ (test key; the kernel is not rebuilt).
-  busybox                Build BusyBox for riscv64, aarch64 and x86_64 (needs zig, tools/build/third_party_fetch.sh busybox).
   relibc                 Build relibc and the C programs against it, for each ISA whose configuration sets CONFIG_RELIBC (needs zig, cbindgen, tools/build/third_party_fetch.sh relibc).
   check                  Type-check the kernel without linking: make check ARCH=riscv64|aarch64|x86_64.
   micro-config           Expand config/defconfigs/generic-embedded-riscv64-dev+board-generic+micro.config into $AZOS_OUT/build/micro.config (AzOS-micro, the MCU kernel).
@@ -55,7 +55,7 @@ Run in QEMU
   qemu-pci               riscv64: boot with PCI block and NVMe devices.
   qemu-aarch64-el2       aarch64: `make qemu` with the kernel entered at EL2, as boot firmware does.
   netboot-row            Boot with nothing on a disk, the firmware fetching AzOS over the network: make netboot-row NETBOOT_CASE=x86-pxe|x86-http|riscv64-tftp (cases and canaries: tools/gate/netboot/row.sh).
-  netboot-uboot          Build the riscv64 U-Boot the netboot rows boot, from the approved tarball, under $AZOS_OUT/netboot.
+  netboot-uboot          Build the riscv64 U-Boot the netboot rows boot, from the pinned third_party/u-boot, under $AZOS_OUT/netboot.
   azos-guest             AzOS inside AzOS: the hypervisor kernel, a guest kernel and the host volume that carries it: make azos-guest ARCH=riscv64|aarch64; boot with tools/dev/run_guest.sh <isa>.
 
 Boards
@@ -70,9 +70,10 @@ Boards
   rpi5                   Raspberry Pi 5: needs TOPOLOGY_PUBKEY_PATH; the build stops at a compile_error naming the console, boot and EL2 pieces the board needs.
 
 Test & gate
-  check0                 Quick check after an edit: type-check riscv64, aarch64 and x86_64, run the host tests the diff reaches.
+  check0                 Type-check ISA cells and gate smoke selections, run lints and the host tests the diff reaches.
   check-compile          Fastest front check: cargo check (validate profile) of the kernel cells and host suites the diff reaches.
                          make check0 COMPILE_ONLY=1 is check0 with validate-profile builds. These type-checks share build-std and the dependencies between checkouts in $HOME/azos-out/shared-target (AZOS_SHARED_TARGET=<dir> moves it, =0 turns it off); AZOS_SCCACHE=1 opts in to sccache.
+  check-smokes           Type-check the gate row smoke selections on their ISAs without booting (also in check0).
   check-crate            Cheapest iteration check, never queued: cargo check of what owns CHECK_FOR (paths or crate names) [CHECK_ISA=riscv64|aarch64|x86_64].
   lint                   Every lint of the tree (tools/ layout, Kconfig, docs, unsafe budget, ...); builds nothing.
   regen                  Regenerate the generated files: tools/gate/ci_check.sh, tools/gate/gate_tier.sh and the config, feature and domain documents.
@@ -93,7 +94,7 @@ Test & gate
                          fetching anything. Rolling host packages and owner-managed inputs are separate.
   fetch                  Network, broad dependency setup: every pinned third-party tree plus the Rust toolchain, host tools (Homebrew; apt/dnf line printed on Linux), cbindgen, Python packages, the RustSec snapshot and the lx-kbuild image; skips what is present, ends with a table. CONFIG=1: only the trees the .config consumes. COMPANION=1 [COMPANION_OPTIONAL=1]: also the AzOSRobotBrain venv.
   fetch-check            Read-only report: each pin, its newest upstream tag, known CVEs, whether an update exists, and the state of the whole inventory (OFFLINE=1 skips git ls-remote).
-  fetch-update NAME=<tree> [VERSION=<tag>]  Move one pin (.gitmodules tag, gitlink, MANIFEST.json), fetch it, print what to rebuild and test; does not commit. Trees: busybox limine linux lvgl relibc u-boot.
+  fetch-update NAME=<tree> [VERSION=<tag>]  Move one pin (.gitmodules tag, gitlink, MANIFEST.json), fetch it, print what to rebuild and test; does not commit. Trees: limine linux lvgl relibc u-boot.
   check0-nocompanion         check0 with the companion repo hidden, after the checks that nothing else asks for it.
   check1                 Change check: check0, then smoke boots and the QEMU scenarios the diff maps to.
   check-fast             Fronts' check: per ISA one ktest boot, one runtime-canary boot, one abitest boot.

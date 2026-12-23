@@ -5,3 +5,7 @@ tools/build/gen_userspace_kconfig.py	limits presence lint
 tools/build/gen_userspace_kconfig.py	neverallow presets
 tools/build/sdk_std.py	buildq, compile plan
 tools/build/sdk_std.py	lint selection
+tools/build/sdk_build.py	buildq, compile plan
+tools/build/sdk_cargo.py	buildq, compile plan
+tools/build/userspace_check.sh	buildq, compile plan
+tools/build/userspace_elfs.py	buildq, compile plan

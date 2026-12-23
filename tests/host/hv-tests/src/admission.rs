@@ -222,3 +222,17 @@ fn destroying_a_vm_resets_its_vcpus_and_only_its_own() {
     vms.vm_mut(0).unwrap().created(s2).unwrap();
     assert_eq!(vms.vcpu(0, 0).unwrap().pending(), 0);
 }
+
+/// The rows fit as declared and not once each may fork: no guest is offered what a task was admitted to.
+#[test]
+fn guest_capacity_keeps_memory_refusal() {
+    let t = topology(&format!(
+        "[task.APP.ELF]\nmem_pages = 100\ncaps = []\n[task.VMMD.ELF]\nmem_pages = 556\ncaps = []\n{}",
+        row("g", 1, 1, "full", "")
+    ));
+    let capacity = |free| azos_hv::admit::guest_capacity_mib(&t, free, 0, &|t| t.name.as_bytes() == b"VMMD.ELF");
+    assert!(t.memory_admission(700, 0, azos_topology::RING3_DEFAULT_PAGES, &|_| false).is_ok());
+    assert!(capacity(700).is_err());
+    // Room for the fork and 2 MiB: those and the guest's own, which the monitor's row holds.
+    assert_eq!(capacity(756 + 512).ok(), Some(3));
+}

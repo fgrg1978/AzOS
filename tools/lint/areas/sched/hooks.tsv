@@ -10,6 +10,7 @@ crates/core/sched/src/domain.rs	set_retained_hook	kernel/src/boot/sched/task.rs	
 crates/core/sched/src/domain.rs	set_receipt_page_hook	kernel/src/boot/sched/task.rs	trait-pending	SchedHooks struct of azos_sched
 crates/core/sched/src/domain.rs	set_sweep_hook	kernel/src/boot/sched/task.rs	trait-pending	SchedHooks struct of azos_sched
 crates/core/sched/src/futex.rs	SHM_WORD_OF	-	trait-pending	SchedHooks struct of azos_sched
+crates/core/sched/src/process.rs	FOREIGN_INTERP_RECORDER	-	trait-pending	SchedHooks struct of azos_sched
 crates/core/sched/src/rt.rs	CALL_BUDGET_HOOK	-	trait-pending	SchedHooks struct of azos_sched
 crates/core/sched/src/rt.rs	CALL_KEY_HOOK	-	trait-pending	SchedHooks struct of azos_sched
 crates/core/sched/src/rt.rs	CALL_SERVER_HOOK	-	trait-pending	SchedHooks struct of azos_sched
@@ -40,3 +41,8 @@ kernel/src/boot/sync/mod.rs	install_futex_hooks	kernel/src/boot/mod.rs	const	the
 kernel/src/boot/sync/mod.rs	install_lockdep_hooks	kernel/src/boot/mod.rs	const	the kernel's own installer: the one composition point, not a seam
 kernel/src/boot/sync/mod.rs	install_waitgraph_hooks	kernel/src/boot/mod.rs	const	the kernel's own installer: the one composition point, not a seam
 kernel/src/boot/sync/mod.rs	install_waitqueue_hooks	kernel/src/boot/mod.rs	const	the kernel's own installer: the one composition point, not a seam
+crates/core/sched/src/linux_hooks.rs	RUNS	-	trait-pending	LinuxHooks struct of azos_sched
+crates/core/sched/src/linux_hooks.rs	STOP_SIGNAL	-	trait-pending	LinuxHooks struct of azos_sched
+crates/core/sched/src/linux_hooks.rs	ROBUST_EXIT	-	trait-pending	LinuxHooks struct of azos_sched
+crates/core/sched/src/scheduler/lifecycle.rs	CHILD_ENDED_HOOK	-	trait-pending	SchedHooks struct of azos_sched
+crates/core/sched/src/scheduler/lifecycle.rs	set_child_ended_hook	kernel/src/boot/seams.rs	trait-pending	SchedHooks struct of azos_sched

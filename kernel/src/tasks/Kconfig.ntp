@@ -20,7 +20,8 @@ config NTP_CLIENT
 
 config NTP_SERVER
     string "Time server: a name or a dotted-quad IPv4 address (empty: only a lease names one)"
-    default "time.cloudflare.com"
+    default "time.cloudflare.com" if PRESET_DESKTOP
+    default ""
     help
       A name is resolved through the stack's resolver (the DHCP-given DNS
       server, else 8.8.8.8) before each exchange (the resolver keeps an answer
@@ -30,9 +31,8 @@ config NTP_SERVER
       sent until a lease names a server. At most 48 characters (the Net
       interface's name limit).
 
-      The default is a public anycast service, so a build that boots on a
-      network with a route out starts talking to it; set the empty string for
-      an isolated deployment, or the address of your own server.
+      Only the desktop preset names a public anycast service: every other
+      machine talks to no third party until its lease or its owner names one.
 
 config NTP_INTERVAL_S
     int "Seconds between time exchanges once synchronised"

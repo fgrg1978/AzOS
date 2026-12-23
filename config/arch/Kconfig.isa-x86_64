@@ -510,11 +510,13 @@ choice
     help
       CPUID.(7,0):EBX[0]: detected and reported only; NOT used. CR4.FSGSBASE
       is never set, so ring 3's rd/wrfsbase and rd/wrgsbase #UD and
-      HWCAP_X86_FSGSBASE reads 0. Wiring it needs the context switch to
-      save and restore every user task's FS base and its GS base (waiting
-      in IA32_KERNEL_GS_BASE) -- today only a Linux task's FS base is
-      switched, by MSR, and no GS base is -- which is more than the enable.
-      The kernel's own per-CPU base stays on rdmsr/wrmsr IA32_GS_BASE. Not
+      HWCAP_X86_FSGSBASE reads 0. The kernel keeps every task's FS base and
+      writes it on a switch, from the value it installed itself
+      (SYS_THREAD_CREATE, DOMAIN_SET_THREAD_POINTER); the user GS base is 0
+      for every task, so no switch moves it. Wiring
+      the feature needs both bases read back as a task leaves the CPU and
+      written as the next one arrives, GS in IA32_KERNEL_GS_BASE: a base
+      ring 3 wrote is one the kernel does not know. The kernel's own per-CPU base stays on rdmsr/wrmsr IA32_GS_BASE. Not
       a codegen feature (rustc has no stable +fsgsbase): require only
       refuses a CPU without it.
       n: no difference. probe: no difference (the boot line only). require:
@@ -535,6 +537,11 @@ choice
       CR4.PCIDE after CPUID.1:ECX[17]. Keeps TLB entries across address-
       space switches (the ASID of Mmu::switch_pt). Fallback: a full flush on
       every CR3 write. Cost: none; saves the TLB refill after each switch.
+      On Alder Lake, Raptor Lake and Gracemont with old microcode INVLPG may
+      leave a global entry behind while PCID is on
+      (arch/x86_64/src/cpu/errata.rs): such a CPU counts as one without
+      PCID, and the boot says so and records it (`hardening-fallback`,
+      subject 17). X86_UCODE_LOAD runs first, so a newer image lifts it.
       n: the fallback always. probe: the CPUID probe picks. require: the
       boot refuses a CPU without it.
 
@@ -661,18 +668,32 @@ choice
       every MSI of a PCI function, then refuses the compatibility format.
       AMD-Vi offers are not taken, and ring 3 gets no `msi.<k>` under
       remapping yet.
-      n: boot line only. probe: boot on with a warning when the offer is not
-      taken. require: refuse to boot then (the default of the Hardened,
-      Separation and Confidential postures; probe elsewhere). No offer
-      (no IOMMU) boots under every choice.
+      n: boot line only. probe: boot on with a warning when remapping is
+      not enabled. require: refuse to boot then (the default of the
+      Hardened, Separation and Confidential postures; probe elsewhere).
+      "Not enabled" covers an IOMMU whose tables offer no remapping as well
+      as an offer nothing takes, and an AMD-Vi unit, which require refuses
+      until its remapping is taken. With no IOMMU at all the boot goes on
+      under every choice, says so and leaves a `hardening-fallback`
+      record, unless X86_IOMMU_REQUIRED.
 
     config X86_INTR_REMAP_NEVER
         bool "n: never use it"
     config X86_INTR_REMAP_PROBE
         bool "probe: warn when offered and not enabled"
     config X86_INTR_REMAP_REQUIRE
-        bool "require: refuse to boot when offered and not enabled"
+        bool "require: refuse to boot when an IOMMU is present and remapping is not enabled"
 endchoice
+
+config X86_IOMMU_REQUIRED
+    bool "Refuse to boot with no IOMMU (no DMAR unit and no AMD-Vi unit)"
+    default y if SECURITY_CONFIDENTIAL
+    help
+      The firmware tables name no DMA-remapping unit: no device is
+      confined and no interrupt can be remapped. n: the boot goes on, says
+      so and records it (`hardening-fallback`, subject 10, why 1). y: the
+      boot refuses. Set by the Confidential posture, where a bus master
+      outside any IOMMU breaks the confinement the posture promises.
 
 choice
     prompt "PKU (protection keys for user pages)"
@@ -698,6 +719,7 @@ endchoice
 
 choice
     prompt "PKS (protection keys for supervisor pages)"
+    default X86_PKS_PROBE if SECURITY_HARDENED || (SECURITY_SEPARATION_STATIC && !PRESET_INDUSTRIAL && !PRESET_AUTOMOTIVE)
     default X86_PKS_NEVER
     help
       CPUID.(7,0):ECX[31]: the kernel half's page-table pool (PT_PROTECTION)
@@ -713,7 +735,12 @@ choice
       n: nothing built, the tables stay writable. probe: the CPUID probe
       picks. require: the boot refuses a CPU without it. Which QEMU CPU
       models offer PKS under TCG is what the gate's pt-protection row checks;
-      a CPU without it boots unprotected under probe.
+      a CPU without it boots unprotected under probe, and the sealed security
+      records say so (a hardening-fallback record). The Hardened and the
+      separation-static postures start at probe; the industrial and
+      automotive presets start at n, for the time of a page-table write,
+      and the boot records it. Confidential starts at n: the monitor's
+      stage 2 protects the tables.
     config X86_PKS_NEVER
         bool "n: never use it"
     config X86_PKS_PROBE
@@ -944,7 +971,8 @@ choice
     default X86_IBPB_PROBE
     help
       IA32_PRED_CMD (0x49) bit 0 on a switch between two time-protected
-      Domains (TIME_PROTECTION): branch predictions made before it do not
+      Domains (TIME_PROTECTION) and on the predictor barrier between user
+      Domains (PREDICTOR_BARRIER_*): branch predictions made before it do not
       steer indirect branches after it. CPUID.(7,0):EDX[26] (Intel) or
       CPUID.80000008H:EBX[12] (AMD); the MSR is written only when one says
       so (there is no MSR fault fixup). n: never written, the record says no

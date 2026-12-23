@@ -3,17 +3,20 @@
 //! A path goes to the longest matching mount prefix, and that [`FileSystem`] does the work.
 //! One inode-pool slot per open file, streamed in place or held as a whole-file proxy, under one spinlock.
 
+use azos_abi::fs::RenameMode;
 use alloc::alloc::{alloc, dealloc, Layout};
 use core::ptr;
 use core::sync::atomic::{AtomicU32, Ordering};
+use azos_common::caller_mem::{CallerMem, Move};
 use azos_sync::SpinLock;
 pub use azos_limits::MAX_FDS;
 
 pub const MAX_FILES:    usize = azos_limits::VFS_MAX_FILES;
 /// Longest name through the trait, in bytes. 255, ext4's `EXT4_NAME_LEN` and POSIX `NAME_MAX`.
 pub const NAME_MAX:     usize = 255;
-/// Longest path, NUL included, so a `NAME_MAX` name still fits under a mount point.
+/// Longest path. The same number the system-call layer refuses a name at, so no path is authorised and then cut here.
 pub const MAX_PATH:     usize = azos_common::path::MAX_PATH;
+const _: () = assert!(MAX_PATH == azos_abi::syscall_nr::PATH_MAX_BYTES);
 pub const MAX_MOUNTS:   usize = azos_limits::VFS_MAX_MOUNTS;
 
 /// Largest file the FAT32 whole-file proxy will load. The on-disk size is an allocation request. The ceiling sits above `KERNEL_HEAP_SIZE` and bounds that request. `fat32_read` is not bounded by it.
@@ -49,8 +52,6 @@ pub const FS_TYPE_FAT32_REMOVABLE: u32 = 5;
 /// ext4, read-only from ring 3. Its `statfs` says this same number.
 pub const FS_TYPE_EXT4: u32 = 6;
 
-pub const NO_IDX: u32 = u32::MAX;
-
 /// Opaque backend identity in a generic inode. The VFS never looks inside. 72 bytes holds a tmpfs key. FAT32 stores a canonical path and refuses one that does not fit.
 pub const INODE_KEY_LEN: usize = 72;
 
@@ -76,6 +77,10 @@ pub const STAMP_FS_FAT32: u32 = 1;
 pub const STAMP_FS_FAT32_REMOVABLE: u32 = 2;
 
 pub const ZEROED_KEY: InodeKey = InodeKey { bytes: [0u8; INODE_KEY_LEN] };
+
+/// The key of an open file whose name is gone, on a backend that knows files by their path. No name has it, so nothing done through it
+/// reaches a later file of that name.
+pub const GONE_KEY: InodeKey = InodeKey { bytes: [0xFF; INODE_KEY_LEN] };
 
 /// What [`FileSystem::stat`] reports. `cookie` is the backend's locator, so open does not scan twice. `mode` is POSIX type and permission bits the kernel does not check. Times are Unix seconds, or 0.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -204,7 +209,42 @@ pub enum FsErr {
     Denied,
     /// The open file is gone (unlinked, replaced, or its slot reused). Never served as end of file, nor as the bytes the name holds now.
     Stale,
+    /// No free descriptor or inode for the open.
+    TableFull,
+    NoMemory,
+    /// The two names are on different mounts (POSIX `EXDEV`).
+    CrossDevice,
 }
+
+impl FsErr {
+    /// The word a file call answers for this failure: the one table from the VFS to a caller's status.
+    pub const fn errno(self) -> i64 {
+        use azos_abi::error::Status;
+        match self {
+            FsErr::Unsupported => Status::Unsupported,
+            FsErr::NotFound => Status::NotFound,
+            FsErr::Exists => Status::Exists,
+            FsErr::NotEmpty => Status::NotEmpty,
+            FsErr::NotDir => Status::NotDir,
+            FsErr::IsDir => Status::IsDir,
+            FsErr::NoSpace => Status::NoSpace,
+            FsErr::Io => Status::Io,
+            FsErr::Invalid => Status::Invalid,
+            FsErr::NameTooLong => Status::NameTooLong,
+            FsErr::Busy => Status::Busy,
+            FsErr::ReadOnly => Status::ReadOnly,
+            FsErr::Denied => Status::Denied,
+            FsErr::Stale => Status::CapStale,
+            FsErr::TableFull => Status::TableFull,
+            FsErr::NoMemory => Status::NoMemory,
+            FsErr::CrossDevice => Status::CrossDevice,
+        }
+        .to_syscall_ret()
+    }
+}
+
+/// What takes the entries of a listing: the entry and the cookie after it. `false` when it had no room for that one.
+pub type DirEach<'a> = &'a mut dyn FnMut(&DirEnt, u64) -> bool;
 
 /// A run of consecutive 512-byte sectors ([`FileSystem::swap_runs`]).
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
@@ -237,7 +277,7 @@ pub trait FileSystem: Sync {
     /// `true` (the default) when the backend resolves links, so a name can leave the caller's root. `*_beneath` then refuses a floor unless the backend implements it. Lexical names answer `false`.
     fn follows_links(&self) -> bool { true }
 
-    /// [`key_for`](Self::key_for) for a caller rooted at the first `floor` components. A link-following backend keeps the floor and refuses a link out. The default names nothing when [`floor_dropped`].
+    /// [`key_for`](Self::key_for) for a caller rooted at the first `floor` components. A link-following backend keeps the floor and resolves every link at it. The default names nothing when [`floor_dropped`].
     fn key_for_beneath(&self, name: &[u8], floor: usize) -> Option<InodeKey> {
         if floor_dropped(self.follows_links(), floor) {
             return None;
@@ -248,17 +288,31 @@ pub trait FileSystem: Sync {
     /// `NotFound` if the file is absent. A backend that follows links says `Denied` when it leaves the key's root directory.
     fn stat(&self, key: &InodeKey) -> Result<FileStat, FsErr>;
 
-    /// Read the whole file into `dst`. Returns bytes copied. FAT32 locates by the cookie from `stat`. A name-only backend uses `key`.
+    /// Read the whole file into `dst`. Returns bytes copied, fewer than `st.size` only when `dst` is shorter. FAT32 locates by the cookie from `stat`. A name-only backend uses `key`.
     fn read_all(&self, key: &InodeKey, st: &FileStat, dst: &mut [u8]) -> Result<usize, FsErr>;
 
     fn write_all(&self, key: &InodeKey, src: &[u8]) -> Result<(), FsErr>;
 
     fn unlink(&self, key: &InodeKey) -> Result<(), FsErr>;
 
-    /// Bytes copied, 0 at or past EOF. `Err` is a read that failed part way (a file served from ring 3), never end of file.
+    /// Bytes copied: fewer than asked only at the end of the file, 0 at or past it. A read the medium or a server fails is `Err`, however much moved before.
     fn read_at(&self, key: &InodeKey, offset: u64, dst: &mut [u8]) -> Result<usize, FsErr>;
 
+    /// Never makes a file: a name that is gone is `NotFound`. [`create`](Self::create) makes one.
     fn write_at(&self, key: &InodeKey, offset: u64, src: &[u8]) -> Result<usize, FsErr>;
+
+    /// The write-back of a cached page. It never lengthens a file and never makes one: what lies past the end the file has NOW is dropped
+    /// and counts as written, so a cut that came first stands, and a file that is gone is `NotFound` or `Stale`. The size and the write are
+    /// one step against this backend's own cuts and unlinks. No default: a caller of `write_at` cannot do that from outside.
+    fn write_inside(&self, key: &InodeKey, offset: u64, src: &[u8]) -> Result<usize, FsErr>;
+
+    /// [`read_at`](Self::read_at) of `len` bytes, each run handed to `put` where it lies, so nothing goes through a kernel buffer. A short `put` ends
+    /// the read with what it took. `None`: the bytes only come out whole into a buffer, so the caller brings one.
+    fn read_with(&self, _key: &InodeKey, _offset: u64, _len: usize, _put: &mut Move<'_>) -> Option<Result<usize, FsErr>> { None }
+
+    /// [`write_at`](Self::write_at) of `len` bytes that `take` gives where they are to lie. A short `take` ends the write with what it gave, maybe less.
+    /// `None`: nothing written, and the caller brings a buffer.
+    fn write_with(&self, _key: &InodeKey, _offset: u64, _len: usize, _take: &mut Move<'_>) -> Option<Result<usize, FsErr>> { None }
 
     // A default still occupies a `dyn` vtable slot.
 
@@ -267,6 +321,9 @@ pub trait FileSystem: Sync {
 
     /// `true` (the default) when I/O waits on a device. Streaming I/O then drops the descriptor-table lock and takes the position lock. RAM (tmpfs) keeps the table lock.
     fn device_backed(&self) -> bool { true }
+
+    /// Whose turn it is to write each file ([`Turns`]). A device that others outlive (a stick, a slow server) has its own.
+    fn turns(&self) -> &'static Turns { shared_turns() }
 
     /// Read-only opens may use [`read_at_handle`](Self::read_at_handle) even when the backend is not [`streaming`](Self::streaming). Writes keep the proxy. Defaults to `streaming()`.
     fn stream_reads(&self) -> bool { self.streaming() }
@@ -296,7 +353,8 @@ pub trait FileSystem: Sync {
     /// Create an empty file if none exists. An existing file is left alone. Ask `key_for` again for the new file's key.
     fn create(&self, _key: &InodeKey) -> Result<(), FsErr> { Err(FsErr::Unsupported) }
 
-    /// Key an open descriptor keeps. Own identity follows a rename and answers [`FsErr::Stale`] once the file is gone. The default keeps the path, so FAT32 may name another file after a replace.
+    /// Key an open descriptor keeps. Own identity follows a rename and answers [`FsErr::Stale`] once the file is gone. The default keeps the path, and the VFS
+    /// gives the descriptor the new path at a rename and [`GONE_KEY`] at an unlink or a replace, which has the same two answers.
     fn handle_key(&self, key: &InodeKey) -> Result<InodeKey, FsErr> { Ok(*key) }
 
     /// `true` when a key names the file, not its path (tmpfs): unlink and rename leave its cached pages. `false` (the default) forgets them when the name changes hands.
@@ -327,6 +385,14 @@ pub trait FileSystem: Sync {
 
     fn rename(&self, _from: &[u8], _to: &[u8]) -> Result<(), FsErr> { Err(FsErr::Unsupported) }
 
+    /// [`rename`](Self::rename) as `mode` says, in one step. A backend that would need two refuses (`Unsupported`).
+    fn rename_as(&self, from: &[u8], to: &[u8], mode: RenameMode) -> Result<(), FsErr> {
+        if mode == RenameMode::Replace { self.rename(from, to) } else { Err(FsErr::Unsupported) }
+    }
+
+    /// Set the times given, in nanoseconds since the Unix epoch. One the backend does not keep is dropped.
+    fn set_times(&self, _key: &InodeKey, _atime: Option<u64>, _mtime: Option<u64>) -> Result<(), FsErr> { Err(FsErr::Unsupported) }
+
     fn statfs(&self) -> Result<StatFs, FsErr> { Err(FsErr::Unsupported) }
 
     /// [`statfs`](Self::statfs) for a caller rooted `floor` components down `name`. A link out is `Denied`. The default is `Denied` when [`floor_dropped`]. Others answer for the whole volume.
@@ -344,16 +410,17 @@ pub trait FileSystem: Sync {
     /// Count only. Nothing is repaired or written. `scrub` reads data blocks against their checksum. `Busy` while work is waiting that the check would have to commit.
     fn check(&self, _scrub: bool) -> Result<FsCheck, FsErr> { Err(FsErr::Unsupported) }
 
-    /// First entry of `dir` (`""` is the mount root) at or after `cookie`. `Ok(Some(next))` continues, `Ok(None)` ends. A cookie is not an index (ext4 htree). 0 means from the start.
-    fn readdir(&self, _dir: &[u8], _cookie: u64, _out: &mut DirEnt) -> Result<Option<u64>, FsErr> {
+    /// Entries of `dir` (`""` is the mount root) from `cookie` on, each handed to `each` with the cookie after it, until it answers `false`, which leaves that entry for a later call.
+    /// `true` when the directory ended. 0 is the start. A cookie is opaque and any caller's word may arrive as one. An entry there throughout is listed once, whatever is made or removed meanwhile.
+    fn readdir_each(&self, _dir: &[u8], _cookie: u64, _each: DirEach<'_>) -> Result<bool, FsErr> {
         Err(FsErr::Unsupported)
     }
 
-    fn readdir_beneath(&self, dir: &[u8], floor: usize, cookie: u64, out: &mut DirEnt) -> Result<Option<u64>, FsErr> {
+    fn readdir_each_beneath(&self, dir: &[u8], floor: usize, cookie: u64, each: DirEach<'_>) -> Result<bool, FsErr> {
         if floor_dropped(self.follows_links(), floor) {
             return Err(FsErr::Denied);
         }
-        self.readdir(dir, cookie, out)
+        self.readdir_each(dir, cookie, each)
     }
 
     /// Make the swap file `len` bytes, fully allocated, the new tail zeros, and durable. Bytes below `len` are not touched. Only [`vfs_swapfile_resize`] calls it, and the file is pinned.
@@ -391,7 +458,8 @@ pub const NO_BACKING: InodeBacking = InodeBacking {
 /// An open file: streamed (no bytes held) or a whole-file proxy (`data` holds the bytes). Raw pointers so it can live in a `static` and be `Copy`.
 #[derive(Copy, Clone)]
 pub struct Inode {
-    pub ino:         u32,
+    /// One more at each open, never one that was before: what tells an open file from a later one in its slot. 0 is a free slot.
+    pub ino:         u64,
     pub size:        u32,
     // Proxy data (heap-allocated)
     pub data:        *mut u8,
@@ -409,72 +477,7 @@ const ZEROED_INODE: Inode = Inode {
 // Safety: all Inode access is serialised by the FS spinlock.
 unsafe impl Send for Inode {}
 
-#[derive(Copy, Clone)]
-pub struct FileDesc {
-    pub inode_idx: u32,   // NO_IDX = no inode
-    /// Index into [`FdTableN::descs`]. `dup`, and a forked child's inherited descriptors, share one offset.
-    pub desc:      u16,
-    pub flags:     u32,
-    pub in_use:    bool,
-    /// TID this descriptor was opened for, or [`FD_NO_OWNER`]. The slot is reclaimed when that task dies.
-    pub owner_task: u32,
-}
-
-/// No task owns it (stdio from `fd_table_init`, kernel opens). [`fd_release_owned`] does not reclaim it. 0 is not a usable TID.
-pub const FD_NO_OWNER: u32 = 0;
-
-const ZEROED_FD: FileDesc = FileDesc {
-    inode_idx: NO_IDX, desc: 0, flags: 0, in_use: false, owner_task: FD_NO_OWNER,
-};
-
-/// Shared offset of one `open` (a parent and its forked child may share it). Lock order is `KERNEL_FD_TABLE`, then `FS` (`fd_free`, `vfs_read`, `vfs_write`, `vfs_lseek`), then the backend's lock. Drop the capability table first.
-#[derive(Copy, Clone)]
-pub struct OpenDesc {
-    pub offset: u64,
-    pub refs:   u16,
-}
-
-const ZEROED_DESC: OpenDesc = OpenDesc { offset: 0, refs: 0 };
-
-#[derive(Copy, Clone)]
-pub struct FdTableN<const N: usize> {
-    pub fds: [FileDesc; N],
-    pub descs: [OpenDesc; N],
-}
-
 impl<const N: usize> FdTableN<N> {
-    pub const fn new() -> Self {
-        FdTableN { fds: [ZEROED_FD; N], descs: [ZEROED_DESC; N] }
-    }
-
-    #[inline]
-    pub fn off(&self, fd: i32) -> u64 {
-        let d = self.fds[fd as usize].desc as usize;
-        if d < N { self.descs[d].offset } else { 0 }
-    }
-
-    #[inline]
-    fn set_off(&mut self, fd: i32, v: u64) {
-        let d = self.fds[fd as usize].desc as usize;
-        if d < N {
-            self.descs[d].offset = v;
-        }
-    }
-
-    fn desc_alloc(&mut self, offset: u64) -> Option<u16> {
-        let i = self.descs.iter().position(|d| d.refs == 0)?;
-        self.descs[i] = OpenDesc { offset, refs: 1 };
-        Some(i as u16)
-    }
-
-    pub fn desc_refs(&self, fd: i32) -> u16 {
-        if fd < 0 || fd as usize >= N || !self.fds[fd as usize].in_use {
-            return 0;
-        }
-        let d = self.fds[fd as usize].desc as usize;
-        if d < N { self.descs[d].refs } else { 0 }
-    }
-
     /// The description a new descriptor for `entry` names: `entry`'s own,
     /// shared (round 48), or under the gate canary `fd-private-offset-canary`
     /// a private copy of its offset (what `dup` did before).
@@ -491,8 +494,6 @@ impl<const N: usize> FdTableN<N> {
         Some(entry.desc)
     }
 }
-
-pub type FdTable = FdTableN<MAX_FDS>;
 
 pub const SCRATCH_FDS: usize = 8;
 
@@ -527,6 +528,53 @@ pub fn delete_admitted(op: DeleteOp, volume: u64) -> bool {
         Some(f) => f(op, volume),
         None => true,
     }
+}
+
+/// A change to a name on a device-backed volume, as [`NameGate`] is asked about it.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum NameOp {
+    /// Open for write or create.
+    Write = 1,
+    Truncate = 2,
+    /// Asked for each of the two names.
+    Rename = 3,
+    Unlink = 4,
+    Rmdir = 5,
+    Mkdir = 6,
+}
+
+/// Asked before a change to `path` (below its mount) on a device-backed volume. `false`: the name is reserved, nothing changes, and the gate has recorded the refusal. Reading is never asked.
+pub type NameGate = fn(path: &[u8], op: NameOp) -> bool;
+
+azos_common::ro_hook! {
+    static NAME_GATE: NameGate;
+}
+
+/// Install the name gate (boot, once). Unset, every name is open to change.
+pub fn set_name_gate(f: NameGate) {
+    NAME_GATE.set(f);
+}
+
+#[cfg(not(target_os = "none"))]
+pub fn clear_name_gate_for_test() {
+    NAME_GATE.clear_for_tests();
+}
+
+/// `Denied` when the gate reserves `sub` on the boot volume against `op`. The gate is asked with the name the backend resolves (FAT reads `LOG.` as `LOG`), not the typed text. RAM (tmpfs) and other volumes are not gated. Checked before any side effect, so a refusal changes nothing.
+pub(crate) fn name_ok(b: &'static dyn FileSystem, sub: &[u8], op: NameOp) -> Result<(), FsErr> {
+    if !b.device_backed() || cfg!(feature = "name-gate-canary") {
+        return Ok(());
+    }
+    let Some(admit) = NAME_GATE.get() else { return Ok(()) };
+    let boot: &'static dyn FileSystem = vfs_backend(b"/fat");
+    if !core::ptr::addr_eq(b as *const dyn FileSystem, boot as *const dyn FileSystem) {
+        return Ok(());
+    }
+    // A name the backend cannot resolve is not asked about: it fails here, whatever the gate would say of its text.
+    let key = b.key_for(sub).ok_or(FsErr::Invalid)?;
+    let named = &key.bytes[..key.bytes[..PATH_KEY_LEN].iter().position(|&c| c == 0).unwrap_or(PATH_KEY_LEN)];
+    if admit(named, op) { Ok(()) } else { Err(FsErr::Denied) }
 }
 
 fn mount_index(b: &'static dyn FileSystem) -> u64 {
@@ -575,7 +623,7 @@ fn backend_for_type(fs_type: u32) -> Option<&'static dyn FileSystem> {
 
 struct FsGlobal {
     inodes:      [Inode; MAX_FILES],
-    next_ino:    u32,
+    next_ino:    u64,
     mounts:      [MountPoint; MAX_MOUNTS],
     mount_count: usize,
 }
@@ -592,9 +640,13 @@ unsafe impl Send for FsGlobal {}
 
 static FS: SpinLock<FsGlobal> = SpinLock::new(ZEROED_FS);
 
-/// Whether `FS` is free, for a caller that must not block. A holder that hit `panic = abort` never releases it. Racy: `vfs_open`, `vfs_write`, and `vfs_close` each take `FS` more than once.
-pub fn vfs_fs_lock_available() -> bool {
-    FS.try_lock().is_some()
+/// Whether `FS` is free and nobody writes `files`, for a caller that must not block. A holder that hit `panic = abort` never releases either.
+/// Racy: `vfs_open`, `vfs_write`, and `vfs_close` each take `FS` more than once.
+pub fn vfs_fs_lock_available(files: &[&[u8]]) -> bool {
+    let free = FS.try_lock().is_some();
+    free && files.iter().all(|path| {
+        backend_for_path(path).is_none_or(|(b, sub)| b.key_for(sub).is_none_or(|k| writers::free_now(b, &k)))
+    })
 }
 
 /// Run `f` with `FS` held. `pstore-smoke` panics inside `f` so the panic handler meets a held lock.
@@ -628,6 +680,8 @@ unsafe fn dealloc_raw(ptr: *mut u8, size: usize) {
     }
 }
 
+#[path = "fd_table.rs"]
+mod table;
 #[path = "vfs_mount.rs"]
 mod mount;
 #[path = "vfs_fdio.rs"]
@@ -636,7 +690,11 @@ mod fdio;
 mod ops;
 #[path = "vfs_cache.rs"]
 mod cache;
+#[path = "vfs_writers.rs"]
+mod writers;
+pub use table::*;
 pub use mount::*;
 pub use fdio::*;
 pub use ops::*;
 pub use cache::*;
+pub use writers::*;

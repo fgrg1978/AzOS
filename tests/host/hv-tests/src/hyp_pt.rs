@@ -404,7 +404,7 @@ fn a_dynamiq_core_is_told_apart_by_its_whole_affinity() {
     assert_eq!(t.record(a, 0xA).unwrap().0, 0);
     assert_eq!(t.record(b, 0xB).unwrap().0, 1);
     assert_eq!(t.record(c, 0xC).unwrap().0, 2);
-    assert_eq!((t.ctx_of(0), t.ctx_of(1), t.ctx_of(2)), (0xA, 0xB, 0xC), "no core gets another's context");
+    assert_eq!((t.take_ctx(0), t.take_ctx(1), t.take_ctx(2)), (0xA, 0xB, 0xC), "no core gets another's context");
     // Aff3 counts too, and the bits above the affinity (MT, U, the RES1 bit) do not.
     assert_ne!(PeSlots::<8>::key(0x1_0000_0000 | a), PeSlots::<8>::key(a));
     assert_eq!(PeSlots::<8>::key(0x8000_0000 | 1 << 24 | 1 << 30), PeSlots::<8>::key(0x8000_0000));
@@ -417,11 +417,11 @@ fn the_boot_core_resumes_with_the_context_it_suspended_with() {
     assert_eq!(t.claim(PRIMARY), Some((0, true)));
     let slot = t.record(PRIMARY, 0x77).expect("a slot for the suspending core").0;
     assert_eq!(slot, 0);
-    assert_eq!(t.ctx_of(slot), 0x77);
-    // A second suspend replaces the context; a slot past the table has none.
+    assert_eq!(t.take_ctx(slot), 0x77);
+    // The next suspend stores another; a slot past the table has none.
     t.record(PRIMARY, 0x78);
-    assert_eq!(t.ctx_of(0), 0x78);
-    assert_eq!(t.ctx_of(99), 0);
+    assert_eq!(t.take_ctx(0), 0x78);
+    assert_eq!(t.take_ctx(99), 0);
 }
 
 #[test]
@@ -432,15 +432,34 @@ fn a_cpu_on_that_failed_gives_its_slot_back_without_aliasing_a_live_core() {
     for i in 0..8 {
         let (slot, fresh) = t.record(0x1_0000_0000 | i << 8, 0).unwrap();
         assert!(fresh);
-        t.release(slot, 0x1_0000_0000 | i << 8);
+        t.cancel(slot, 0x1_0000_0000 | i << 8, fresh);
     }
     let (live, fresh) = t.record(0x8000_0001, 0x11).unwrap();
     assert!(fresh);
     // A hole before a live core's slot: the live core is found, not given a second slot.
     let (hole, _) = t.record(0x8000_0002, 0).unwrap();
     let (late, _) = t.record(0x8000_0003, 0).unwrap();
-    t.release(hole, 0x8000_0002);
+    t.cancel(hole, 0x8000_0002, true);
     assert_eq!(t.claim(0x8000_0003), Some((late, false)));
     assert_eq!(t.claim(0x8000_0001), Some((live, false)));
-    assert_eq!(t.ctx_of(live), 0x11);
+    assert_eq!(t.take_ctx(live), 0x11);
+}
+
+/// **Canary** `hyp-pending-ctx-canary`: the second start replaces the context the core comes back with.
+#[test]
+fn pending_start_keeps_its_context() {
+    let t: PeSlots<4> = PeSlots::new();
+    let (slot, fresh) = t.record(PRIMARY, 7).unwrap();
+    assert!(t.record(PRIMARY, 11).is_none(), "still on its way");
+    assert_eq!((t.take_ctx(slot), t.take_ctx(slot)), (7, 0), "taken once");
+    // Running, then started again and refused by firmware: its slot stays, the context goes.
+    let (again, kept) = t.record(PRIMARY, 13).unwrap();
+    assert_eq!((again, fresh, kept), (slot, true, false));
+    t.cancel(again, PRIMARY, kept);
+    assert_eq!(t.claim(PRIMARY), Some((slot, false)));
+    assert_eq!(t.take_ctx(slot), 0);
+    // Another core's slot is not cancelled.
+    let (other, _) = t.record(0x8000_0001, 5).unwrap();
+    t.cancel(other, PRIMARY, true);
+    assert_eq!(t.take_ctx(other), 5);
 }

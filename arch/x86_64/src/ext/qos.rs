@@ -3,7 +3,7 @@
 //! L3 masks live in each cache domain, so each CPU writes them before its first tag after the plan changes (SDM Vol. 3B ch. 18.19).
 //! An MSR is written only when CPUID says it exists. There is no fault fixup. RMID stays 0.
 
-use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU8, Ordering};
 
 use azos_arch_api::qos;
 
@@ -97,6 +97,8 @@ static COS_MAX: AtomicU16 = AtomicU16::new(0);
 static MBA_MAX_DELAY: AtomicU8 = AtomicU8::new(0);
 static MBA_COS_MAX: AtomicU16 = AtomicU16::new(0);
 static CAPS: AtomicU8 = AtomicU8::new(0);
+/// True until the boot probe finds IBPB_RET or an Intel core.
+static IBPB_RSB_FILL: AtomicBool = AtomicBool::new(true);
 /// The plan generation each CPU last wrote its cache domain's masks for.
 static PROGRAMMED: [AtomicU32; azos_limits::NR_CPUS] = [const { AtomicU32::new(0) }; azos_limits::NR_CPUS];
 
@@ -128,6 +130,10 @@ pub fn controller() -> qos::Controller {
 
 pub fn caps() -> u8 {
     CAPS.load(Ordering::Relaxed)
+}
+
+pub fn set_ibpb_rsb_fill(on: bool) {
+    IBPB_RSB_FILL.store(on, Ordering::Relaxed);
 }
 
 /// An id past `cos_max` has no MSR. A write would fault, so it is left out.
@@ -168,19 +174,28 @@ pub fn set_tag(cpu: usize, clos: u16) -> bool {
     true
 }
 
+/// IBPB, then `fill` when IBPB keeps return predictions, then the L1D flush.
+#[inline]
+pub fn flush_ops(run: u8, rsb_fill: bool, mut wr: impl FnMut(u32, u64), fill: impl FnOnce()) {
+    if run & qos::mech::BRANCH != 0 {
+        wr(MSR_IA32_PRED_CMD, PRED_CMD_IBPB);
+        if rsb_fill {
+            fill();
+        }
+    }
+    if run & qos::mech::L1D != 0 {
+        wr(MSR_IA32_FLUSH_CMD, FLUSH_CMD_L1D);
+    }
+}
+
 #[inline]
 pub fn flush(mask: u8) -> u8 {
     let run = mask & caps();
-    if run & qos::mech::BRANCH != 0 {
-        wrmsr(MSR_IA32_PRED_CMD, PRED_CMD_IBPB);
-    }
-    if run & qos::mech::L1D != 0 {
-        wrmsr(MSR_IA32_FLUSH_CMD, FLUSH_CMD_L1D);
-    }
+    flush_ops(run, IBPB_RSB_FILL.load(Ordering::Relaxed), wrmsr, fill_return_stack);
     run
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub fn read_leaves() -> RdtLeaves {
     use crate::firmware::platform::{cpuid, cpuid_max};
     let max = cpuid_max();
@@ -198,7 +213,7 @@ pub fn read_leaves() -> RdtLeaves {
     l
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub fn read_flush_words() -> (u32, u32) {
     use crate::firmware::platform::{cpuid, cpuid_max};
     let l7_edx = if cpuid_max() >= 7 { cpuid(7, 0).3 } else { 0 };
@@ -213,3 +228,9 @@ fn wrmsr(msr: u32, v: u64) {
 
 #[cfg(not(target_arch = "x86_64"))]
 fn wrmsr(_msr: u32, _v: u64) {}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+use super::mitigations::fill_return_stack;
+
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+fn fill_return_stack() {}

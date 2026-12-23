@@ -46,6 +46,10 @@ name = "azos_common"
 version = "0.1.0"
 
 [[package]]
+name = "azos_config"
+version = "0.1.0"
+
+[[package]]
 name = "azos_crng"
 version = "0.1.0"
 
@@ -182,6 +186,7 @@ name = "beh_test_drivers"
 version = "0.1.0"
 dependencies = [
  "azos_abi",
+ "azos_config",
  "azos_devif",
  "azos_limits",
  "azos_rings",
@@ -207,6 +212,7 @@ version = "0.1.0"
 dependencies = [
  "azos_common",
  "azos_limits",
+ "azos_rings",
 ]
 
 [[package]]

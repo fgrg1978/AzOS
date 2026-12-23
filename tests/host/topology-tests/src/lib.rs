@@ -32,6 +32,9 @@ extern crate topology_seed_test_drivers as azos_drv_base;
 extern crate topology_seed_test_drivers as azos_drv_bus;
 extern crate topology_seed_test_drivers as azos_drv_block;
 extern crate topology_seed_test_drivers as azos_drv_irqchip;
+// `row_seed.rs` names the crates whose files are mounted here.
+extern crate self as azos_caps;
+extern crate self as azos_ipc;
 
 /// Does the `autorun` row of the built-in topology hold the drivetrain: the
 /// build declares one (`azos_topology::builder::DRIVETRAIN`) and the gate's
@@ -49,9 +52,14 @@ const AUTORUN_COMMANDER: &[&str] = match (AUTORUN_DRIVETRAIN, azos_limits::USERS
     (false, _) => &[],
 };
 
-// Two peer endpoints and launch grants for TOOLBOX, ABICHILD, UHELLO, EPSRV and VSSRV.
+// Two peer endpoints, the native test's meeting point, and launch grants for TOOLBOX, ABICHILD, UHELLO, EPSRV, VSSRV
+// and NTEST.
 #[cfg(test)]
-const AUTORUN_IPC_GRANTS: usize = if cfg!(feature = "ipc-endpoint-canary") { 2 + 5 } else { 0 };
+const AUTORUN_IPC_GRANTS: usize = if cfg!(feature = "ipc-endpoint-canary") {
+    3 + azos_limits::USERSPACE_TOOLBOX as usize + azos_limits::USERSPACE_ABICHILD as usize
+        + azos_limits::USERSPACE_UHELLO as usize + azos_limits::USERSPACE_EPSRV as usize + azos_limits::USERSPACE_VSSRV as usize
+        + azos_limits::USERSPACE_NTEST as usize
+} else { 0 };
 
 /// The rows the built-in topology declares, in its order, each present when
 /// the fact the builder reads for it holds (a Kconfig image or option, or a
@@ -65,8 +73,8 @@ fn default_rows() -> Vec<&'static [u8]> {
         (b"supervisor", true),
         (b"companion_link", b::COMPANION_LINK_ROW),
         (b"autorun", true),
-        (b"EPSRV.ELF", ipc),
-        (b"VSSRV.ELF", ipc),
+        (b"EPSRV.ELF", ipc && k::USERSPACE_EPSRV),
+        (b"VSSRV.ELF", ipc && k::USERSPACE_VSSRV),
         (b"GPIODRV.ELF", k::USERSPACE_GPIODRV),
         (b"REFLEX.ELF", b::REFLEX_ROW),
         (b"COMPCLI.ELF", b::COMPCLI_ROW),
@@ -75,7 +83,7 @@ fn default_rows() -> Vec<&'static [u8]> {
         (b::TASK_INADRV_IMAGE, b::INADRV_ROW),
         (b::TASK_RNGDRV_IMAGE, b::RNGDRV_ROW),
         (b::TASK_RTCDRV_IMAGE, b::RTCDRV_ROW),
-        (b"UHELLO.ELF", ipc),
+        (b"UHELLO.ELF", ipc && k::USERSPACE_UHELLO),
         (b::TASK_SH_IMAGE, k::USERSPACE_SH),
         (b::TASK_TOOLBOX_IMAGE, k::USERSPACE_TOOLBOX),
         (b::TASK_COREUTIL_IMAGE, k::USERSPACE_COREUTIL),
@@ -89,6 +97,7 @@ fn default_rows() -> Vec<&'static [u8]> {
         (b::TASK_NAMESD_IMAGE, k::USERSPACE_NAMESD),
         (b::TASK_DECISD_IMAGE, k::USERSPACE_DECISD),
         (b::TASK_MEMPRESS_IMAGE, k::USERSPACE_MEMPRESS && k::MM_RECLAIM_COMPRESS),
+        (b::TASK_STRESS_IMAGE, b::STRESS_ROW),
         (b::TASK_ACCEL_IMAGE, k::USERSPACE_ACCEL),
         (b::TASK_WHY_IMAGE, k::USERSPACE_WHY),
         (b::TASK_RG_IMAGE, k::USERSPACE_RG),
@@ -100,14 +109,15 @@ fn default_rows() -> Vec<&'static [u8]> {
         (b"LXSRV.ELF", cfg!(feature = "lx-server")),
         (b::TASK_VMMD_IMAGE, b::VMMD_ROW),
         (b"LXHELLO.ELF", b::LXHELLO_ROW),
-        (b::TASK_BUSYBOX_IMAGE, b::BUSYBOX_ROW),
         (b"LXTHR.ELF", b::LXTHR_ROW),
         (b"HELLOC.ELF", cfg!(feature = "relibc-hello-test")),
-        (b"ABICHILD.ELF", ipc),
+        (b"ABICHILD.ELF", ipc && k::USERSPACE_ABICHILD),
         (b"IPCTEST.ELF", ipc && k::USERSPACE_IPCTEST),
+        (b"NTEST.ELF", ipc && k::USERSPACE_NTEST),
         (b"HELLO.ELF", b::console_image() == Some(b"HELLO.ELF")),
         (b::TASK_ZENOHD_IMAGE, b::ZENOH_GW_ROW),
         (b::TASK_PTPD_IMAGE, b::PTPD_ROW),
+        (b::TASK_NTPD_IMAGE, b::NTPD_ROW),
         (b::TASK_AUDIOD_IMAGE, b::AUDIOD_ROW),
         (b::TASK_RPCQUIC_IMAGE, b::RPCQUIC_ROW),
         (b::TASK_MCPD_IMAGE, b::MCP_BRIDGE_ROW),
@@ -230,8 +240,18 @@ mod port {
 
     /// A call notice (ipc-deadline-budget's cancel and timeout notices):
     /// nothing is bound in this harness.
-    pub fn port_post_notice(_link: crate::port_link::PortLink, _kind: PortSourceKind, _ty: u8, _code: u16, _id: u32) -> bool {
+    pub fn port_post_notice(
+        _link: crate::port_link::PortLink, _kind: PortSourceKind, _ty: u8, _code: u16, _id: u64, _hand: crate::lend::Hand,
+    ) -> bool {
         false
+    }
+}
+
+/// Host stand-in for `crates/core/ipc/src/irq_shared.rs` (its binding table and port belong to the ipc suite): no sharer slot exists
+/// here, so an `irqs.<selector>` grant is refused, which is all the declaration tests look at.
+mod irq_shared {
+    pub(crate) fn slot_for(_line: u32, _function: u32) -> Option<u32> {
+        None
     }
 }
 
@@ -250,10 +270,18 @@ pub mod ioport_cap;
 #[path = "../../../../crates/core/caps/src/file_cap.rs"]
 pub mod file_cap;
 
+// `cap_seed`'s `swap.NAME` arm mints a swap grant through this.
+#[path = "../../../../crates/core/caps/src/swap_cap.rs"]
+pub mod swap_cap;
+
 // `cap_seed`'s `Launch` arm mints a launch grant through
 // this.
 #[path = "../../../../crates/core/ipc/src/launch_cap.rs"]
 pub mod launch_cap;
+
+// A call notice names the urgency it hands over (`endpoint::post_call_notice`).
+#[path = "../../../../crates/core/ipc/src/lend.rs"]
+pub mod lend;
 
 // `seed_one_cap` mints an endpoint, so the module it mints
 // through has to be under this harness too — the seed arm is what makes
@@ -297,7 +325,7 @@ mod irq_bind {
         perms: crate::cap::CapPerms,
     ) -> Option<crate::cap::Cap<crate::cap::targets::Irq>> {
         if irq == 0 || irq >= azos_drv_irqchip::plic::MAX_IRQS {
-            line_refused(tid, irq, 5);
+            line_refused(tid, irq, azos_decision::numbers::LineWhy::PastController);
             return None;
         }
         crate::cap_store::grant::<crate::cap::targets::Irq>(tid, perms, irq)
@@ -311,19 +339,23 @@ mod irq_bind {
         k: u32,
         _perms: crate::cap::CapPerms,
     ) -> Option<crate::cap::Cap<crate::cap::targets::Irq>> {
-        line_refused(tid, k, 6);
+        line_refused(tid, k, azos_decision::numbers::LineWhy::NoMsi);
         None
     }
 
     /// The real `line_refused`'s record.
-    pub(crate) fn line_refused(tid: u32, line: u32, why: u64) {
+    pub(crate) fn line_refused(tid: u32, line: u32, why: azos_decision::numbers::LineWhy) {
         if !cfg!(feature = "line-grant-silent-canary") {
-            azos_decision::record(azos_decision::Rule::LineGrant, azos_decision::Verdict::Refuse, tid, [u64::from(line), 0, why]);
+            azos_decision::record(azos_decision::Rule::LineGrant, azos_decision::Verdict::Refuse, tid, [u64::from(line), 0, why.code()]);
         }
     }
 }
 #[path = "../../../../crates/core/ipc/src/cap_seed.rs"]
 pub mod cap_seed;
+#[path = "../../../../crates/core/syscall/src/row_seed.rs"]
+pub mod row_seed;
+#[cfg(test)]
+mod row_seed_tests;
 
 #[cfg(test)]
 mod sched_tests;
@@ -362,6 +394,9 @@ mod compmgr_view;
 mod manager_authority;
 
 #[cfg(test)]
+mod stand_in;
+
+#[cfg(test)]
 mod start_flag_tests;
 
 #[cfg(test)]
@@ -383,7 +418,7 @@ mod state_tests;
 // P1 cap-seed bridge — migration to boot-seeded typed capabilities
 // ──────────────────────────────────────────────────────────────────────────
 //
-// `crates/core/ipc/src/cap_seed.rs` decodes a `CapSpec { kind, perms, target, transfer: false, ops: 0 }` (the
+// `crates/core/ipc/src/cap_seed.rs` decodes a `CapSpec { kind, perms, target, transfer: false, actuator: false, ops: 0 }` (the
 // exact triple `azos_topology::CapSpec` carries) and mints the
 // corresponding typed cap. These tests build declarations the same way
 // `default_minimal()` does (`Topology::push_task`), run them through the
@@ -392,6 +427,8 @@ mod state_tests;
 // dereference it through `cap_store::get`.
 #[cfg(test)]
 mod cap_seed_bridge_tests;
+#[cfg(test)]
+mod shipped_rows_seed_tests;
 
 // ── The `sensor` endpoints: the largest untyped family, now an interface ──
 
@@ -516,6 +553,13 @@ pub(crate) mod host_machine {
                 b.add(hwbus::Device::dt("dma@6001000", b"snps,axi-dma-1.01a\0", 0x600_1000, 0x1000, 0), &mut q).unwrap();
                 b.add(hwbus::Device::dt("misc@6002000", b"vendor,unlisted\0", 0x600_2000, 0x1000, 0), &mut q).unwrap();
                 b.add(hwbus::Device::dt("sharer@5000000", b"vendor,sharer\0", 0x500_0000, 0x1000, 10), &mut q).unwrap();
+                b.add(
+                    hwbus::Device::pci(hwbus::PciId { bus: 0, device: 6, function: 0, vendor: 0x1b36, device_id: 0x0010, class: 0x01_0802 })
+                        .with_messages([(0x700_0000, 0x100)].into_iter())
+                        .with_window(0x700_0000, 0x4000),
+                    &mut q,
+                )
+                .unwrap();
                 // What the kernel drives is bound to its driver.
                 const NATIVE: &[hwbus::NativeEntry] = &[
                     hwbus::NativeEntry { pattern: hwbus::Pattern::Dt("ns16550a"), driver: "uart", boot: true },
@@ -612,6 +656,8 @@ mod file_tree_cap_tests;
 //       print(d.record(bytes.fromhex('00112233445566778899aabbccddeeff'), 7).hex())"
 #[cfg(test)]
 mod config_sig_tests;
+#[cfg(test)]
+mod floors_tests;
 
 // `kind = "launch"`, target an image name, perm `x` —
 // the right to start that image with `SYS_SPAWN_EX`
@@ -637,8 +683,14 @@ mod launch_cap_tests;
 //   --features azos_topology/topo-sched-hash-canary   a_swapped_sched_tom_is_refused
 //   --features azos_topology/topo-device-canary       another_devices_file_is_refused
 //   --features azos_topology/topo-replay-canary       an_older_counter_is_a_replay
+//   --features azos_topology/topo-floor-early-canary  floor_holds_until_boot_good
 #[cfg(test)]
 mod signed_topology_tests;
+
+// The account record. Canaries: `account-id-reuse-canary` (known_id_needs_same_name), `account-erase-skip-canary`
+// (erased_account_leaves_no_secret), `account-floor-wipe-canary` (floor_raise_keeps_the_accounts).
+#[cfg(test)]
+mod accounts_tests;
 
 #[cfg(test)]
 mod imports_tests;
@@ -655,6 +707,9 @@ mod receives_tests;
 #[cfg(test)]
 mod names_tests;
 
+#[cfg(test)]
+mod infer_badge_tests;
+
 /// The `neverallow` rules (`azos_topology::neverallow`): what each forbids,
 /// that the exceptions stay as narrow as the table says, that the built-in
 /// topology of every feature set the host rows build passes, and that
@@ -668,6 +723,17 @@ mod names_tests;
 /// `a_desktop_image_grants_no_motor` go red, and nothing else does.
 #[cfg(test)]
 mod neverallow_tests;
+
+#[cfg(test)]
+mod bus_actuator_tests;
+
+#[cfg(test)]
+mod device_allow_tests;
+#[cfg(test)]
+mod early_floor_tests;
+
+#[cfg(test)]
+mod net_grant_tests;
 
 #[cfg(test)]
 mod device_rows_tests;
@@ -709,6 +775,20 @@ mod topo_rows;
 #[cfg(test)]
 mod topo_rows_c;
 
+// The interrupt threads of the kernel's own lines.
+#[cfg(test)]
+mod irq_thread_tests;
+
+// The pressure service: its topology row and the policy of userspace/services/pressd.
+#[cfg(test)]
+mod pressure_service;
+#[cfg(test)]
+mod pressd_svc;
+#[cfg(test)]
+mod pressure_policy;
+#[cfg(test)]
+mod pressure_loop;
+
 // The CAPS.TOML version: major refused by name, minor read tolerantly.
 #[cfg(test)]
 mod format_version;
@@ -730,18 +810,26 @@ mod principal_session;
 // The built-in rows' priorities: stated, unclamped, in service-graph order.
 #[cfg(test)]
 mod ring3_priority_order;
+#[cfg(test)]
+mod edge_deadline;
 // Who may write the USB stick's volume (`/usb`, Kconfig `USB_STORAGE_VOLUME`).
 #[cfg(test)]
 mod usb_volume_grant;
 // A `node` row that names an image or a package: the spellings the parser admits.
 #[cfg(test)]
 mod launch_grants;
+// A `node` row `swap.NAME`: the spelling, the rights and the row it needs.
+#[cfg(test)]
+mod swap_grants;
 // The gate's `HELLOC.ELF` row (relibc on the native ABI) and the shell's grant.
 #[cfg(test)]
 mod relibc_hello_row;
 // The images the gate starts from the shell (tools/lint/test_images.tsv): row and grant per feature.
 #[cfg(test)]
 mod test_images;
+// The table of the rows only test and bench kernels carry (builder/test_rows.rs): well formed, and what a build's topology holds.
+#[cfg(test)]
+mod test_row_table;
 
 /// A grant's `ops` becomes the op mask of the capability the task holds.
 #[cfg(test)]
@@ -755,12 +843,46 @@ mod rpc_row_tests;
 #[cfg(test)]
 mod logd_row_tests;
 
+/// The row key `safe` (rows that may start in safe mode).
+#[cfg(test)]
+mod safe_row_tests;
+
+/// The row key `image` (where a row's image file is read).
+#[cfg(test)]
+mod image_path_tests;
+
+/// The reserved section name `[[issuer]]`.
+#[cfg(test)]
+mod issuer_section_tests;
+
+/// The row keys `install` and `filled_by`.
+#[cfg(test)]
+mod install_row_tests;
+
+/// A package row takes the place of a deferred row.
+#[cfg(test)]
+mod fill_tests;
+/// The capDL-shaped view of the admitted topology, its generation and the grant schema.
+#[cfg(test)]
+mod capdl_view;
+
+/// The row key `required` and what a boot confirmation waits for.
+#[cfg(test)]
+mod required_row_tests;
+
+/// The registry of format minors.
+#[cfg(test)]
+mod minors_tests;
+
 /// The Zenoh gateway's row in the built-in topology.
 #[cfg(test)]
 mod zenoh_row_tests;
 
 #[cfg(test)]
 mod mcp_row_tests;
+
+#[cfg(test)]
+mod contract_doc_tests;
 
 /// The decision server's grant for the seal mark (Kconfig `DECISD_SEAL_MARK`).
 #[cfg(test)]
@@ -773,6 +895,11 @@ mod decisd_seal_mark_tests;
 #[cfg(test)]
 mod export_decisions_tests;
 
+/// **`nodump` is a row's opt-in, from minor 18.** It reads back through the
+/// emitter, and an installed fill cannot drop it from its slot.
+#[cfg(test)]
+mod nodump_tests;
+
 /// The auditor role (Kconfig `AUDIT`) and the reference auditor's row
 /// (Kconfig `USERSPACE_AUDREF`). Run with the option on and off (gate row
 /// `auditor(role)`).
@@ -780,9 +907,9 @@ mod export_decisions_tests;
 mod auditor_tests;
 
 // The contract levels this suite was reviewed against (tools/lint/api_surface.py).
-const _: () = assert!(azos_arch_api::API_LEVEL == 5);
+const _: () = assert!(azos_arch_api::API_LEVEL == 9);
 const _: () = assert!(azos_drv_api::API_LEVEL == 2);
-const _: () = assert!(azos_devif::API_LEVEL == 12);
-const _: () = assert!(azos_hwbus::API_LEVEL == 3);
-const _: () = assert!(azos_idl::API_LEVEL == 1);
-const _: () = assert!(azos_topology::API_LEVEL == 16);
+const _: () = assert!(azos_devif::API_LEVEL == 20);
+const _: () = assert!(azos_hwbus::API_LEVEL == 7);
+const _: () = assert!(azos_idl::API_LEVEL == 3);
+const _: () = assert!(azos_topology::API_LEVEL == 37);

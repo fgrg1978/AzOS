@@ -28,10 +28,11 @@ pub const I2C_DW_RX_FIFO_DEPTH: usize = azos_limits::I2C_DW_RX_FIFO_DEPTH as usi
 pub static I2C_QUEUES: [azos_sync::SpinLock<crate::i2c_txn::I2cBus<I2C_TXN_QUEUE_DEPTH>>; I2C_BUS_COUNT] =
     [const { azos_sync::SpinLock::new(crate::i2c_txn::I2cBus::new(I2C_DW_RX_FIFO_DEPTH)) }; I2C_BUS_COUNT];
 
-/// Bytes, success, and the finishing step's clock. `None` if unfinished or overwritten. Never waits.
+/// Bytes, success, and the finishing step's clock; `None` while unfinished. Never waits. Frees the
+/// ticket's slot, so a second call is `None`; an uncollected ticket keeps its slot and the queue refuses sooner.
 pub fn i2c_take(bus: u8, ticket: u32) -> Option<crate::i2c_txn::Completion> {
     let slot = i2c_bus_lock_slot(bus)?;
-    I2C_QUEUES.get(slot)?.lock().take(ticket)
+    I2C_QUEUES.get(slot)?.lock().claim(ticket)
 }
 
 #[derive(Clone, Copy)]
@@ -235,7 +236,7 @@ mod sim {
         }
         let slot = i2c_bus_lock_slot(bus)?;
         let q = I2C_QUEUES.get(slot)?;
-        let ticket = q.lock().alloc_ticket();
+        let ticket = q.lock().alloc_ticket()?;
         let mut buf = [0u8; crate::i2c_txn::TXN_RD_MAX];
         let ok = i2c_read(bus, addr, reg, &mut buf[..len]) == len as i32;
         q.lock().complete_now(ticket, ok, &buf[..len], now);
@@ -260,7 +261,7 @@ pub const fn transfer_may_sleep() -> bool {
 #[cfg(any(feature = "i2c-dw", feature = "spacemit"))]
 mod board {
     use azos_drv_base::window::Windows;
-    use super::{ctl, i2c_bus_lock_slot, I2C_BUS_COUNT, I2C_BUS_LOCKS, I2C_QUEUES};
+    use super::{ctl, i2c_bus_lock_slot, I2C_BUS_COUNT, I2C_BUS_LOCKS, I2C_QUEUES, I2C_TXN_QUEUE_DEPTH};
 
     /// Windows in attach order. The first is bus 0. An unbound bus fails every call.
     static BUSES: Windows<I2C_BUS_COUNT> = Windows::new();
@@ -309,28 +310,38 @@ mod board {
     }
 
     /// Queue on the caller's buffers and wait. Preemption is off only inside a step, never across wire time.
-    /// A context that cannot sleep spins between steps. `I2C_XFER_TIMEOUT_US` fails it.
+    /// A context that cannot sleep spins between steps. Each phase (a free slot, the completion) is bounded
+    /// by `I2cBus::wait_bound`; past it a queued transfer is withdrawn, one on the wire ends by its own timeout.
     fn transfer(bus: u8, addr: u8, wr: &[u8], rd: &mut [u8]) -> Option<crate::i2c_txn::Completion> {
+        use crate::i2c_txn::SubmitError;
         let base = bus_base(bus)?;
         let slot = i2c_bus_lock_slot(bus)?;
         let q = I2C_QUEUES.get(slot)?;
+        let bound_ns = crate::i2c_txn::I2cBus::<I2C_TXN_QUEUE_DEPTH>::wait_bound(
+            azos_limits::I2C_XFER_TIMEOUT_US as u64,
+            azos_limits::I2C_SERVICE_POLL_US as u64,
+        )
+        .saturating_mul(1_000);
+        let deadline = azos_time::deadline_after_ns(bound_ns);
         let ticket = loop {
-            // SAFETY: `wr` and `rd` outlive the wait, which returns only with this ticket's completion (a timeout finishes it).
+            // SAFETY: `wr` and `rd` outlive the wait, which returns only once this ticket is claimed or withdrawn.
             let r = unsafe { q.lock().submit_ext(addr, wr.as_ptr(), wr.len(), rd.as_mut_ptr(), rd.len()) };
             match r {
                 Ok(t) => break t,
-                Err(crate::i2c_txn::SubmitError::Full) => {
+                Err(SubmitError::Full | SubmitError::Unclaimed) => {
+                    if azos_time::now() >= deadline { return None; }
                     // This caller steps the queue while it waits for a slot.
                     let _ = step(base, slot);
                     if !sleep_between_steps() { core::hint::spin_loop(); }
                 }
-                Err(_) => return None,
+                Err(SubmitError::BadLength) => return None,
             }
         };
+        let deadline = azos_time::deadline_after_ns(bound_ns);
         Some(crate::i2c_txn::wait_completion(
             || {
                 let _ = step(base, slot);
-                q.lock().take(ticket)
+                q.lock().wait_round(ticket, azos_time::now(), deadline)
             },
             sleep_between_steps,
         ))
@@ -479,7 +490,7 @@ mod ctl {
     /// Bring-up refuses nothing. A gated controller fails by transfer timeout.
     pub type Refused = core::convert::Infallible;
 
-    /// Unit-reset hold: mainline's 5 us (`i2c-k1.c:159`), in ticks, rounded up.
+    /// Unit-reset hold: mainline's 5 us (`i2c-k1.c`), in ticks, rounded up.
     const UR_HOLD: u64 = azos_time::TIMER_FREQ * 5 / 1_000_000 + 1;
 
     /// One engine per bus. Locked after the bus lock and the queue, as `init_bus` does.

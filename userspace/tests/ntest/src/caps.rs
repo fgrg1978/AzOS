@@ -1,0 +1,274 @@
+// SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+// SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+//! Area `caps`: what `SYS_CAP_DERIVE` mints and refuses, what `CAP_INFO_QUERY` reads back of a copy, a revoke while a
+//! second thread uses a copy two derives deep, and a pledge that narrows one way.
+//!
+//! A child's Domain handle lent with `DUP` is the source of the Domain copies. A child of another row is lent only when
+//! its launch grant may be passed on, and `NTEST.ELF`'s may not (its row holds more than this one): that child is
+//! `ABICHILD.ELF`. A child that pledges is a process of its own, since a pledge binds the whole Domain: this image again,
+//! argument `caps-<mode>`.
+
+use crate::{report_steps, run_child, st, steps_code, until, Tap};
+use azos_abi::ushell::SPAWN_REQ_SIZE;
+use azos_libsys as sys;
+use core::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use sys::caps::Revoked;
+use sys::targets::Domain;
+use sys::{Cap, CapPerms, CapRef, Status};
+
+const PATIENCE_MS: u64 = 5_000;
+/// The lent child: it sleeps a minute, far past the checks, and is stopped when they end.
+const LENT_IMAGE: &[u8] = b"/fat/ABICHILD.ELF\0";
+const LENT_ARGV: &[u8] = b"abichild\0nap\060000\0";
+const ROUNDS: u32 = 8;
+/// Uses the worker makes before the revoke, so the revoke meets it running.
+const USES_BEFORE: u32 = 64;
+/// Uses the worker tries once it has seen the revoke answered.
+const TRIES_AFTER: u32 = 64;
+
+pub fn run(t: &mut Tap) {
+    endpoint_copies(t);
+    match lent_child() {
+        Ok(mut dom) => {
+            domain_copies(t, &dom);
+            revoke_race(t, &mut dom);
+            crate::end(dom);
+        }
+        Err(rc) => t.check(b"a child to lend its Domain", false, rc),
+    }
+    pledge(t);
+}
+
+pub fn child(mode: &[u8]) {
+    match mode {
+        b"pledge" => pledge_child(),
+        _ => {}
+    }
+}
+
+fn lent_child() -> Result<Cap<Domain>, isize> {
+    let mut storage = [0u8; SPAWN_REQ_SIZE + LENT_ARGV.len()];
+    let flags = sys::SPAWN_F_DOMAIN_CAP | sys::SPAWN_F_DOMAIN_LEND | sys::SPAWN_F_DIE_WITH_PARENT;
+    let req = sys::spawn::encode(&mut storage, flags, &[], LENT_ARGV, &[]).ok_or(sys::E_INVAL)?;
+    let launch = sys::domain::launch_for(LENT_IMAGE).map_err(|e| e.word())?;
+    let child = sys::domain::spawn(launch, LENT_IMAGE, Some(req)).map_err(|e| e.word())?;
+    child.task.ok_or(sys::E_INVAL)
+}
+
+// ── Endpoint copies ─────────────────────────────────────────────────────────
+
+fn endpoint_copies(t: &mut Tap) {
+    let Ok(mut ep) = sys::ipc::create_endpoint() else {
+        t.check(b"an endpoint to derive from", false, -1);
+        return;
+    };
+    let src = sys::caps::info(ep.as_ref());
+    t.check(b"a new endpoint is unbadged and may be copied", src.is_ok_and(|i| i.badge == 0 && i.rights & CapPerms::DUP.bits() != 0), src.map_or_else(|e| e.word(), |i| i.rights as isize));
+
+    let narrow = sys::caps::derive(&ep, CapPerms::WRITE, 0x5A, 0);
+    let seen = narrow.as_ref().map_err(|e| e.word()).and_then(|c| sys::caps::info(c.as_ref()).map_err(|e| e.word()));
+    t.check(
+        b"a derived copy has only the rights asked, its badge, no expiry",
+        seen.is_ok_and(|i| i.ty == sys::ty::ENDPOINT.raw() && i.rights == CapPerms::WRITE.bits() && i.badge == 0x5A && i.expiry_ns == 0),
+        seen.map_or_else(|e| e, |i| i.rights as isize),
+    );
+
+    let expiry = sys::vdso_now_ns() + 60_000_000_000;
+    let timed = sys::caps::derive(&ep, CapPerms::WRITE, 0x5B, expiry);
+    let seen = timed.as_ref().map_err(|e| e.word()).and_then(|c| sys::caps::info(c.as_ref()).map_err(|e| e.word()));
+    t.check(b"CAP_INFO reads back the expiry a derive set", seen.is_ok_and(|i| i.expiry_ns == expiry && i.badge == 0x5B), seen.map_or_else(|e| e, |i| (i.expiry_ns != expiry) as isize));
+
+    let past = sys::vdso_now_ns().saturating_sub(1_000_000).max(1);
+    let rc = sys::caps::derive(&ep, CapPerms::WRITE, 0x5C, past).map_or_else(|e| e.word(), |c| c.into_raw() as isize);
+    t.check(b"a copy born expired is refused [Deadline]", rc == st(Status::Deadline), rc);
+
+    let rc = sys::caps::derive(&ep, CapPerms::WRITE, 0, 0).map_or_else(|e| e.word(), |c| c.into_raw() as isize);
+    t.check(b"an endpoint copy without a badge is refused", rc == st(Status::CapPerms), rc);
+
+    if let Ok(c) = narrow.as_ref() {
+        let rc = sys::caps::derive(c.raw(), CapPerms::WRITE, 0x77, 0).map_or_else(|e| e.word(), |c| c.into_raw() as isize);
+        t.check(b"a badged copy cannot mint another badge", rc == st(Status::CapPerms), rc);
+    }
+
+    let said = revoke_done(&mut ep);
+    let gone = [narrow.as_ref(), timed.as_ref()].into_iter().all(|c| c.map_or(true, |c| stale(sys::caps::info(c.as_ref()))));
+    let kept = sys::caps::info(ep.as_ref()).is_ok_and(|i| i.badge == 0 && i.rights & CapPerms::DUP.bits() != 0);
+    t.check(b"an endpoint revoke ends its copies and keeps the source", said && gone && kept, (said as isize) | (gone as isize) << 1 | (kept as isize) << 2);
+}
+
+fn stale<T>(r: Result<T, sys::call_error::TableError>) -> bool {
+    r.map_or_else(|e| e.word() == st(Status::CapStale), |_| false)
+}
+
+/// Revoke `cap` until the answer is [`Revoked::Done`], within [`PATIENCE_MS`].
+fn revoke_done<T: sys::CapTarget>(cap: &mut Cap<T>) -> bool {
+    let mut said = sys::caps::revoke(cap);
+    until(PATIENCE_MS, || {
+        if said == Ok(Revoked::Pending) {
+            said = sys::caps::revoke(cap);
+        }
+        said != Ok(Revoked::Pending)
+    }) && said == Ok(Revoked::Done)
+}
+
+// ── Domain copies: DUP and widening ─────────────────────────────────────────
+
+fn domain_copies(t: &mut Tap, dom: &Cap<Domain>) {
+    let lent = sys::caps::info(dom.as_ref());
+    t.check(b"a lent child Domain handle may be copied", lent.is_ok_and(|i| i.rights & CapPerms::DUP.bits() != 0), lent.map_or_else(|e| e.word(), |i| i.rights as isize));
+    let Ok(dup) = sys::caps::narrow(dom.as_ref(), CapPerms::READ.union(CapPerms::DUP), 0, 0) else {
+        t.check(b"a Domain copy that keeps DUP", false, -1);
+        return;
+    };
+    let rc = sys::caps::narrow(dup.as_ref(), CapPerms::READ.union(CapPerms::WRITE), 0, 0).map_or_else(|e| e.word(), |c| c.into_raw() as isize);
+    t.check(b"a copy cannot be wider than its source", rc == st(Status::CapPerms), rc);
+    let leaf = sys::caps::narrow(dup.as_ref(), CapPerms::READ, 0, 0);
+    let seen = leaf.as_ref().map_err(|e| e.word()).and_then(|c| sys::caps::info(c.as_ref()).map_err(|e| e.word()));
+    t.check(b"a copy of a copy keeps only the rights asked", seen.is_ok_and(|i| i.rights == CapPerms::READ.bits()), seen.map_or_else(|e| e, |i| i.rights as isize));
+    if let Ok(leaf) = leaf {
+        let rc = sys::caps::narrow(leaf.as_ref(), CapPerms::READ, 0, 0).map_or_else(|e| e.word(), |c| c.into_raw() as isize);
+        t.check(b"a copy without DUP cannot be copied", rc == st(Status::CapPerms), rc);
+    }
+}
+
+// ── Revoke while another thread uses a copy ─────────────────────────────────
+
+#[repr(C, align(16))]
+struct Stack([u8; 16 * 1024]);
+static mut STACK: Stack = Stack([0; 16 * 1024]);
+/// The kernel clears it as the worker ends.
+static ALIVE: AtomicU32 = AtomicU32::new(0);
+static TARGET: AtomicUsize = AtomicUsize::new(0);
+/// Set once the revoke answered done.
+static DONE: AtomicU32 = AtomicU32::new(0);
+static USES: AtomicU32 = AtomicU32::new(0);
+/// Uses served that began after `DONE` was seen.
+static LATE: AtomicU32 = AtomicU32::new(0);
+static LAST_ERR: AtomicIsize = AtomicIsize::new(0);
+static GIVE_UP_NS: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn worker(_: u64, _: u64, _: u64) -> ! {
+    let word = TARGET.load(Ordering::Acquire);
+    let mut after = 0;
+    while after < TRIES_AFTER && crate::now_ns() < GIVE_UP_NS.load(Ordering::Relaxed) {
+        let revoked = DONE.load(Ordering::Acquire) != 0;
+        let used = CapRef::<Domain>::from_raw(word).map_or(Err(st(Status::CapStale)), |r| sys::domain::label(r).map_err(|e| e.word()));
+        match used {
+            Ok(_) if revoked => {
+                LATE.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(_) => {
+                USES.fetch_add(1, Ordering::Release);
+            }
+            Err(e) => LAST_ERR.store(e, Ordering::Relaxed),
+        }
+        after += u32::from(revoked);
+    }
+    sys::thread_exit(0)
+}
+
+/// What a round saw: the revoke done, no late use, every copy stale, the replacement still names the child.
+#[derive(Default)]
+struct Rounds {
+    done: u32,
+    ran: u32,
+    late: u32,
+    stale: u32,
+    kept: u32,
+}
+
+fn revoke_race(t: &mut Tap, dom: &mut Cap<Domain>) {
+    let label = sys::domain::label(dom.as_ref()).map_err(|e| e.word());
+    let rights = sys::caps::info(dom.as_ref()).map(|i| i.rights).map_err(|e| e.word());
+    let mut r = Rounds::default();
+    for _ in 0..ROUNDS {
+        if !round(dom, &mut r, label, rights) {
+            break;
+        }
+    }
+    let late = r.late as isize;
+    t.check(b"revoke of a used copy answers done", r.done == ROUNDS, r.done as isize);
+    t.check(b"the worker used the copy before each revoke", r.ran == ROUNDS, r.ran as isize);
+    t.check(b"no use of a revoked copy after done, on another thread", r.ran == ROUNDS && late == 0, late);
+    t.check(b"both copies of the subtree are stale after done", r.stale == ROUNDS, r.stale as isize);
+    t.check(b"the revoker's replacement keeps its rights and child", r.kept == ROUNDS, r.kept as isize);
+}
+
+/// One round: false when the worker could not be started or did not end, so the stack is not reused.
+fn round(dom: &mut Cap<Domain>, r: &mut Rounds, label: Result<u64, isize>, rights: Result<u8, isize>) -> bool {
+    let Ok(mid) = sys::caps::narrow(dom.as_ref(), CapPerms::READ.union(CapPerms::DUP), 0, 0) else { return false };
+    let Ok(leaf) = sys::caps::narrow(mid.as_ref(), CapPerms::READ, 0, 0) else { return false };
+    TARGET.store(leaf.raw(), Ordering::Release);
+    DONE.store(0, Ordering::Release);
+    USES.store(0, Ordering::Release);
+    LAST_ERR.store(0, Ordering::Relaxed);
+    GIVE_UP_NS.store(crate::now_ns().saturating_add(2 * PATIENCE_MS * 1_000_000), Ordering::Relaxed);
+    ALIVE.store(1, Ordering::Release);
+    let top = (&raw mut STACK) as usize + core::mem::size_of::<Stack>();
+    if sys::thread::create(worker, top, 0, ALIVE.as_ptr()).is_err() {
+        ALIVE.store(0, Ordering::Release);
+        return false;
+    }
+    r.ran += u32::from(until(PATIENCE_MS, || USES.load(Ordering::Acquire) >= USES_BEFORE));
+    let done = revoke_done(dom);
+    if done {
+        DONE.store(1, Ordering::Release);
+    }
+    r.done += u32::from(done);
+    let ended = until(2 * PATIENCE_MS, || ALIVE.load(Ordering::Acquire) == 0);
+    r.late += LATE.swap(0, Ordering::Relaxed);
+    let worker_saw = LAST_ERR.load(Ordering::Relaxed) == st(Status::CapStale);
+    let copies = stale(sys::caps::info(mid.as_ref())) && stale(sys::caps::info(leaf.as_ref()));
+    r.stale += u32::from(done && worker_saw && copies);
+    let same_label = sys::domain::label(dom.as_ref()).map_err(|e| e.word()) == label;
+    let same_rights = sys::caps::info(dom.as_ref()).map(|i| i.rights).map_err(|e| e.word()) == rights;
+    r.kept += u32::from(label.is_ok() && same_label && same_rights);
+    let _ = (mid.into_raw(), leaf.into_raw());
+    ended
+}
+
+// ── Pledge ──────────────────────────────────────────────────────────────────
+
+const PLEDGE_STEPS: [&[u8]; 7] = [
+    b"a read-class op works before the pledge",
+    b"a pledge answers the mask it keeps",
+    b"a dropped class is refused [Denied]",
+    b"a kept call still works (a page mapped, stored, read back)",
+    b"a pledge cannot widen [Denied]",
+    b"the dropped class stays refused after the widen",
+    b"a pledge bit that names nothing is refused [Invalid]",
+];
+
+fn pledge(t: &mut Tap) {
+    let code = run_child(b"caps", b"pledge", PATIENCE_MS);
+    report_steps(t, b"the pledge child reported", code, &PLEDGE_STEPS);
+}
+
+fn pledge_child() -> ! {
+    use sys::invoke_abi::{CLASS_READ, DOMAIN_SELF, DOMAIN_UPTIME, PLEDGE_ALL, PLEDGE_ALWAYS};
+    let uptime = || sys::invoke(DOMAIN_SELF.to_word(), DOMAIN_UPTIME, [0; 4]).0;
+    let keep = PLEDGE_ALL & !sys::invoke_abi::pledge_class(CLASS_READ);
+    let denied = st(Status::Denied);
+    let steps = [
+        uptime() == 0,
+        sys::domain::pledge(keep).map_err(|e| e.word()) == Ok(keep | PLEDGE_ALWAYS),
+        uptime() == denied,
+        page_round_trip(),
+        sys::domain::pledge(PLEDGE_ALL).map_err(|e| e.word()) == Err(denied),
+        uptime() == denied,
+        sys::domain::pledge(keep | 1 << 31).map_err(|e| e.word()) == Err(st(Status::Invalid)),
+    ];
+    sys::exit(steps_code(&steps))
+}
+
+fn page_round_trip() -> bool {
+    let Ok(at) = sys::mem::map_anon(sys::PAGE_SIZE, sys::Prot::READ_WRITE) else { return false };
+    let p = at.as_ptr();
+    // SAFETY: a fresh private page of PAGE_SIZE bytes, this thread's alone until the unmap below.
+    let back = unsafe {
+        p.write_volatile(0xA5);
+        p.add(sys::PAGE_SIZE - 1).write_volatile(0x5A);
+        (p.read_volatile(), p.add(sys::PAGE_SIZE - 1).read_volatile())
+    };
+    sys::mem::unmap_anon(at, sys::PAGE_SIZE).is_ok() && back == (0xA5, 0x5A)
+}

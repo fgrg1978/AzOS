@@ -58,8 +58,7 @@ static POSE_TX: SpinLock<Option<Writer<'static, PoseState, 1>>> = SpinLock::new(
 
 fn pose_update(f: impl FnOnce(PoseState) -> PoseState) {
     let mut tx = POSE_TX.lock();
-    let w = tx.get_or_insert_with(|| POSE.writer().expect("SLAM: second pose writer"));
-    w.publish(f(POSE.latest().1));
+    POSE.publish(&mut tx, f(POSE.latest().1));
 }
 static SLAM_UPDATES: AtomicI32 = AtomicI32::new(0);
 

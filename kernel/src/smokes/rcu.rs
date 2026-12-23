@@ -223,21 +223,21 @@ azos_ktest::ktest_late! {
 
 azos_ktest::ktest_late! {
     fn cap_lookup_lock_free_never_stale() {
-        use azos_caps::cap::{targets::Socket, ty, CapPerms};
+        use azos_caps::cap::{targets::File, ty, CapPerms};
         use azos_caps::cap_store;
         let tid = azos_sched::current_task_tid();
         const PIN: u32 = 0x7a5;
-        let look = || cap_store::read_table(tid, |t| t.lookup(ty::SOCKET, PIN)).flatten();
+        let look = || cap_store::read_table(tid, |t| t.lookup(ty::FILE, PIN)).flatten();
         if look().is_some() {
             return Err("the table already names the probe resource");
         }
-        let Some(cap) = cap_store::grant::<Socket>(tid, CapPerms::READ, PIN) else {
+        let Some(cap) = cap_store::grant::<File>(tid, CapPerms::READ, PIN) else {
             return Err("grant into the ktest task's table failed");
         };
         // Twice: a scan that fills the cache, then a cache hit.
         for _ in 0..2 {
             match look() {
-                Some(h) if h.as_raw() == cap.raw().as_raw() => {}
+                Some(h) if h.to_word() == cap.raw().to_word() => {}
                 _ => return Err("the lock-free lookup missed a held capability"),
             }
         }

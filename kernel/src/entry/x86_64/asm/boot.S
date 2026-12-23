@@ -6,6 +6,7 @@
 
 .equ X86_LEVEL, {x86_level}
 .equ X86_LIMINE, {x86_limine}
+.equ X86_EFI, {x86_efi}
 .equ COM1, {com1}
 .equ DEBUG_EXIT, 0xF4
 .equ KVA, {kva}
@@ -492,4 +493,59 @@ _limine_start:
 limine_stack:
     .skip 65536
 limine_stack_end:
+.endif
+
+// UEFI x64 has already exited boot services. Enter the existing PVH CPU
+// setup with its own GDT, a low stack and no inherited paging policy.
+.if X86_EFI
+.section .text.boot, "ax"
+.code64
+.globl _efi_start
+_efi_start:
+    endbr64
+    cli
+    cld
+    movl %edi, %ebx                 // PVH-shaped handoff, below 1 GiB
+    movl $_stack_end_pa, %esp
+    movq %cr3, %rcx
+    andq $-4096, %rcx
+    movq %rcx, %cr3
+    movq %cr4, %rax
+    andq $~((1 << 17) | (1 << 23) | (1 << 7)), %rax // PCIDE, CET, PGE
+    movq %rax, %cr4
+    leaq efi_gdt(%rip), %rax
+    subq $16, %rsp
+    movw $(efi_gdt_end - efi_gdt - 1), (%rsp)
+    movq %rax, 2(%rsp)
+    lgdt (%rsp)
+    addq $16, %rsp
+    pushq $0x08
+    leaq efi_compat(%rip), %rax
+    pushq %rax
+    lretq
+.code32
+efi_compat:
+    movw $0x10, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %ss
+    movw %ax, %fs
+    movw %ax, %gs
+    movl %cr0, %eax
+    andl $0x7fffffff, %eax           // leave IA-32e paging before changing LA57
+    movl %eax, %cr0
+    movl $0xc0000080, %ecx
+    rdmsr
+    andl $~(1 << 8), %eax            // LME
+    wrmsr
+    xorl %eax, %eax
+    movl %eax, %cr4
+    jmp _start
+.balign 8
+efi_gdt:
+    .quad 0
+    .quad 0x00cf9b000000ffff        // flat 32-bit code
+    .quad 0x00cf93000000ffff        // flat 32-bit data
+efi_gdt_end:
+.code64                        // the following global_asm is 64-bit
 .endif

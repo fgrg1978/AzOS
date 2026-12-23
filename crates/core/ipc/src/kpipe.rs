@@ -31,7 +31,7 @@ pub fn create(tid: u32) -> Result<Cap<Shm>, MemObjError> {
     let mut frames = [0usize; SCATTER_MAX];
     let n = memobj_frames_pin(r, &mut frames).map_err(undo)?;
     let started = BytePipe::cap_for(n * azos_arch::PAGE_SIZE)
-        // SAFETY: the header page of a region created a moment ago, which no other task holds yet. `init` writes the header only, and `memobj_frames_pin` keeps the frames.
+        // SAFETY: the header page of a region created a moment ago. `init` writes the header only, and `memobj_frames_pin` keeps the frames, also if a sibling thread has found the handle and closed it.
         .and_then(|ring| unsafe { BytePipe::init(frames[0], ring) });
     memobj_frames_unpin(r);
     if started.is_none() {
@@ -67,7 +67,7 @@ impl Sys for Bell {
     }
 
     fn me(&self) -> u32 {
-        azos_sched::current_proc_tid()
+        azos_bytepipe::owner_of(azos_sched::tid_domain(azos_sched::current_task_tid()).map_or(0, u64::from))
     }
 
     fn stopping(&self) -> bool {

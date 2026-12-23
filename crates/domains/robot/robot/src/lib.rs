@@ -11,8 +11,8 @@ pub mod motor_cmd;
 
 pub use pid::{Pid, Fixed, FIXED_ONE, fixed_mul, fixed_to_i32};
 pub use motor::{
-    motor_init, motor_set, motor_stop, motor_stop_panic, motor_safe_state, motor_release, motor_brake,
-    motor_set_reporting, motor_stop_reporting, motor_state, motor_halted,
+    motor_init, motor_set, motor_stop, motor_stop_wheels, motor_rest_wheels, motor_stop_panic, motor_safe_state, motor_safe_brake, motor_release, motor_brake,
+    motor_set_reporting, motor_set_reporting_at, motor_stop_reporting, motor_state, motor_halted, motor_arming,
     Motor, MotorDir, MAX_MOTORS, MOTOR_REFUSED_HALTED,
 };
 pub use encoder::{
@@ -42,25 +42,51 @@ impl MotorCmd {
     }
 }
 
+/// A command and the arming number it was granted at, one value of the channel, so a reader never pairs a command with another command's number.
+#[derive(Clone, Copy)]
+struct Granted {
+    cmd: MotorCmd,
+    arming: u64,
+}
+
 /// One publisher handle. A store masks preemption, not interrupts, so two writers can bump the stamp odd -> even and a reader can take a torn command.
-static CH_MOTOR_CMD: azos_channel::Channel<MotorCmd> =
-    azos_channel::Channel::new(MotorCmd::new());
+static CH_MOTOR_CMD: azos_channel::Channel<Granted> =
+    azos_channel::Channel::new(Granted { cmd: MotorCmd::new(), arming: 0 });
 
 /// Serialises task-context publishers and holds the one publisher handle. Trap and interrupt paths use the stop latch.
-static MOTOR_CMD_WRITER: azos_sync::SpinLock<Option<azos_channel::Publisher<'static, MotorCmd>>> =
+static MOTOR_CMD_WRITER: azos_sync::SpinLock<Option<azos_channel::Publisher<'static, Granted>>> =
     azos_sync::SpinLock::new(None);
 
 /// Timebase tick of the latest stop request, 0 = none. A stop overrides every command published at or before it. A tie goes to the stop.
 static MOTOR_ZERO_AT: AtomicU64 = AtomicU64::new(0);
 
+/// Timebase tick of the latest stop of wheel 0 or 1 alone, 0 = none. It overrides the wheel's half of any command published at or before it.
+static WHEEL_ZERO_AT: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
 /// Task context only. A trap, fault, interrupt, or shutdown path calls [`motor_cmd_zero`].
+/// The arming number is read here, after the caller's own checks: a caller that stalled before this call and across a stop uses [`motor_cmd_publish_at`] with the number it read first.
 pub fn motor_cmd_publish(speed_l: i32, speed_r: i32) {
-    let cmd = MotorCmd {
-        speed_l: speed_l.clamp(-100, 100),
-        speed_r: speed_r.clamp(-100, 100),
-    };
+    motor_cmd_publish_at(speed_l, speed_r, motor::motor_arming());
+}
+
+/// [`motor_cmd_publish`] for a command granted at `arming`, the number read before the caller's halt check.
+/// Stamped with the time it is published, not the time it was granted, so only the number tells a command that waited across a stop and its release.
+pub fn motor_cmd_publish_at(speed_l: i32, speed_r: i32, arming: u64) {
+    motor_cmd_publish_half_at(Some(speed_l), Some(speed_r), arming);
+}
+
+/// [`motor_cmd_publish_at`] for a half: `None` keeps that wheel's current command. The current one is read under the writer lock, so a per-wheel stop or a whole stop that lands between a caller's own read and its publish is not undone by the old half.
+pub fn motor_cmd_publish_half_at(speed_l: Option<i32>, speed_r: Option<i32>, arming: u64) {
     let mut w = MOTOR_CMD_WRITER.lock();
     let tx = w.get_or_insert_with(|| CH_MOTOR_CMD.publisher().expect("CH_MOTOR_CMD: second publisher"));
+    let kept = if speed_l.is_none() || speed_r.is_none() { motor_cmd_read() } else { MotorCmd::new() };
+    let cmd = Granted {
+        cmd: MotorCmd {
+            speed_l: speed_l.unwrap_or(kept.speed_l).clamp(-100, 100),
+            speed_r: speed_r.unwrap_or(kept.speed_r).clamp(-100, 100),
+        },
+        arming,
+    };
     // Read under the writer lock, so timestamps are monotonic across publishers and compare correctly against a stop request.
     let ts = azos_time::now();
     tx.publish(cmd, ts);
@@ -73,6 +99,13 @@ pub fn motor_cmd_zero() {
     MOTOR_ZERO_AT.fetch_max(now, Ordering::AcqRel);
 }
 
+/// Stop wheel `wheel` of the published command and leave the other half. A per-wheel stop that left the command standing would be rewritten by the control loop on its next tick.
+pub fn motor_cmd_zero_wheel(wheel: u32) {
+    if let Some(z) = WHEEL_ZERO_AT.get(wheel as usize) {
+        z.fetch_max(azos_time::now().max(1), Ordering::AcqRel);
+    }
+}
+
 azos_common::ro_hook! {
     /// E-stop release time in timer ticks, 0 if never. This crate cannot see the latch. A command published before the release reads as a stop.
     static CLEARED_AT: fn() -> u64;
@@ -83,12 +116,15 @@ pub fn set_cleared_at(f: fn() -> u64) {
     CLEARED_AT.set(f);
 }
 
-/// A command published before the last e-stop release reads as a stop.
+/// A command published before the last e-stop release reads as a stop, and so does one granted at another arming than the current one.
 pub fn motor_cmd_read() -> MotorCmd {
     let snap = CH_MOTOR_CMD.read();
     let cleared_at = match CLEARED_AT.get() { Some(f) => f(), None => 0 };
     let zero_at = motor_cmd::zero_floor(MOTOR_ZERO_AT.load(Ordering::Acquire), cleared_at);
-    motor_cmd::resolve(snap.val, snap.timestamp, zero_at, MotorCmd::new())
+    let wheel_zero_at = [WHEEL_ZERO_AT[0].load(Ordering::Acquire), WHEEL_ZERO_AT[1].load(Ordering::Acquire)];
+    let (speed_l, speed_r) = motor_cmd::read_command(
+        (snap.val.cmd.speed_l, snap.val.cmd.speed_r), snap.timestamp, zero_at, snap.val.arming, motor::motor_arming(), wheel_zero_at);
+    MotorCmd { speed_l, speed_r }
 }
 
 /// True once any command or stop request has been issued.
@@ -107,7 +143,10 @@ pub fn motor_watchdog_fired() -> bool {
 }
 
 pub fn robot_init() {
-    motor::motor_init(0, 0, 0, 1);
-    motor::motor_init(1, 1, 2, 3);
+    let wired = [motor::motor_init(0, 0, 0, 1), motor::motor_init(1, 1, 2, 3)];
+    if wired != [0, 0] {
+        azos_records::kerr!("[ROBOT] wheel setup refused (motor 0: {}, motor 1: {}): those wheels stay unwired", wired[0], wired[1]);
+        return;
+    }
     azos_records::kprintln!("[ROBOT] Framework initialized (2 motors, simulated)");
 }

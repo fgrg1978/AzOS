@@ -33,6 +33,16 @@ azos_decision = { path = "../../../../../crates/core/decision" }
 azos_common = { path = "../../../../../crates/core/common" }
 
 [features]
+# Pulled in by #[path] from crates/core/caps/src/seccomp.rs: on, as the syscall tests drive the fork.
+default = ["personality-foreign"]
+personality-foreign = []
+# Mirror azos_caps's (seccomp.rs): no syscall test runs a Linux image.
+personality-linux = []
+lx-server = []
+# Canary: the forking test images list the foreign calls in a native build too.
+native-profile-foreign-canary = []
+# Keep old grants for the entire boot. The spaced-crash test must fail.
+driver-restart-per-boot-canary = []
 # Mirrors azos_sched's (domain.rs is pulled in).
 pledge-per-tid-canary = []
 # Pulled-in supervisor.rs declares it (Kconfig DRIVER_SWAP): the table's swap requests.
@@ -51,6 +61,11 @@ death-notice-on-thread-exit-canary = []
 domain-last-member-snapshot-canary = []
 # Gate canary (sched-wake-tests `domain_death`): the exit code is read only while the Domain has a member (`exit_code`), so a binder after the last leave hears nothing.
 domain-exit-code-through-get-canary = []
+# Gate canary (trap-tests `entry_fold`): an exiting task does not fold its entries into its Domain.
+entry-fold-lost-canary = []
+calls-kept-canary = []
+# Gate canary (trap-tests `entry_fold`): a read does not check that no fold overlapped it.
+entry-fold-no-seq-canary = []
 # Gate canary (sched-wake-tests `domain_narrow`): a Domain created beneath a narrowed one starts without its page limit (`create_child`).
 narrow-cap-not-inherited-canary = []
 fresh-reset-walks-hook-canary = []
@@ -67,4 +82,5 @@ receipt-global-id-canary = []
 domain-wrap-no-sweep-canary = []
 domain-nest-past-walk-canary = []
 domain-orphan-root-canary = []
+domain-claim-unlocked-canary = []
 ktest = []

@@ -33,9 +33,11 @@ pub const READ_ONLY: u32 = 22;
 pub const NAME_TOO_LONG: u32 = 23;
 /// Client-only error for a read longer than requested or short without an end marker.
 pub const SHORT_READ: u32 = 24;
+/// Containment is armed and the op writes.
+pub const CONTAINED: u32 = 25;
 
 /// Protocol refusals map one-to-one to the kernel's `Status` values.
-pub const ERRNO_CODES: [(u32, Status); 15] = [
+pub const ERRNO_CODES: [(u32, Status); 16] = [
     (outcome::DENIED, Status::Denied),
     (outcome::BAD_ARGUMENT, Status::Invalid),
     (outcome::NOT_READY, Status::Again),
@@ -51,6 +53,7 @@ pub const ERRNO_CODES: [(u32, Status); 15] = [
     (NO_SPACE, Status::NoSpace),
     (READ_ONLY, Status::ReadOnly),
     (NAME_TOO_LONG, Status::NameTooLong),
+    (CONTAINED, Status::Contained),
 ];
 
 /// Map an unknown errno to [`outcome::FAULT`].
@@ -118,7 +121,7 @@ pub fn read_checked<C: NodeCall>(node: &mut C, buf: Extent) -> Result<u32, u32> 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Entry {
     pub present: bool,
-    pub size: u32,
+    pub size: u64,
     pub is_dir: bool,
     pub cut: bool,
 }
@@ -134,7 +137,7 @@ impl Wire for Entry {
     }
     fn get(r: &mut Reader<'_>) -> Self {
         let present = bool::get(r);
-        let size = u32::get(r);
+        let size = u64::get(r);
         let is_dir = bool::get(r);
         Entry { present, size, is_dir, cut: bool::get(r) }
     }
@@ -169,7 +172,8 @@ pub trait Node {
 #[azos_interface(id = 0x4449_5220, level = 1)]
 pub trait Dir {
     /// Use `OpenFlags` rights. Need directory `READ` and write authority for tree changes.
-    /// The first `floor` path components root that authority. An escaping symlink returns `DENIED`.
+    /// The first `floor` path components root that authority and every symlink resolves there: an absolute
+    /// target restarts at the floor and `..` stops at it. A name that climbs above the floor is `BAD_ARGUMENT`.
     #[op = NODE_OPENAT]
     #[at_most_once]
     fn openat(&mut self, name: Extent, flags: u32, floor: u32) -> Out<Lent<OpenNode>>;
@@ -178,7 +182,7 @@ pub trait Dir {
     #[idempotent]
     fn statat(&mut self, name: Extent, floor: u32, out: Extent) -> Out<()>;
     /// Write the zero-padded `READDIR_NAME_BYTES` name; `floor` is as for [`Dir::openat`].
-    /// A link escaping the floor is listed with its own size and type.
+    /// A link that names nothing at the floor is listed with its own size and type.
     #[op = NODE_READDIR]
     #[idempotent]
     fn readdir(&mut self, name: Extent, floor: u32, index: u32, out: Extent) -> Out<Entry>;

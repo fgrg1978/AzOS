@@ -26,14 +26,14 @@ pub fn serve_loop(bound: u64) -> ! {
         let w = req.words[0];
         // Ring lanes. The page capability arrived moved, in `a5`. Map it, answer, serve until the client stops, then take fast calls again.
         if w == ring::RING_SETUP {
-            let va = sys::shm_map_typed(req.moved_cap);
+            let va = sys::call_error::word_of(sys::mem::map(req.moved_cap));
             let first = if va > 0 { w.wrapping_add(1) } else { va as u64 };
             let _ = sys::ipc::reply(req.handle, [first, 0, 0, 0]);
             if va > 0 { ring_serve(va as usize); }
             continue;
         }
         if w == frame::FRAME_SETUP {
-            let va = sys::shm_map_typed(req.moved_cap);
+            let va = sys::call_error::word_of(sys::mem::map(req.moved_cap));
             let mut p = None;
             if va > 0 {
                 let r = sys::SpscBytes { base: va as usize, cap: frame::FRAME_RING_SLOTS, slot_bytes: frame::FRAME_SLOT_BYTES };
@@ -83,7 +83,7 @@ fn v2_serve() {
         let w = m.words[0];
         let mut r = MsgDesc { version: MSG_VERSION, n_words: 1, ..MsgDesc::default() };
         r.words[0] = w.wrapping_add(1);
-        let _ = sys::ipc::reply_msg(h, &r);
+        let _ = sys::ipc::reply_msg(h, &mut r);
         if w == v2::V2_END {
             return;
         }
@@ -159,7 +159,7 @@ fn frame_produce(mut p: sys::BytesProducer, n: u64) {
         if p.is_full() {
             if let sys::RingSleep::Wait { addr, expected } = p.producer_sleep() {
                 st.waits += 1;
-                let _ = sys::futex_wait_addr(addr, expected, sys::RING_WAIT_NS);
+                let _ = sys::futex::wait(addr, expected, sys::RING_WAIT_NS);
                 p.producer_woke();
             }
             continue;
@@ -174,7 +174,7 @@ fn frame_produce(mut p: sys::BytesProducer, n: u64) {
         };
         if r == sys::Publish::Wake {
             st.wakes += 1;
-            let _ = sys::futex_wake_addr(p.ring().base, 1);
+            let _ = sys::futex::wake(p.ring().base, 1);
         }
         i += 1;
     }

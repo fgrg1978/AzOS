@@ -52,7 +52,7 @@ pub trait Kernel {
     /// the IPC fast path hands a call straight to a server parked there.
     fn accept_blocking(&mut self, req: &mut MsgDesc) -> Result<Option<u64>, IpcError>;
     /// Answer call `handle` with `rep`.
-    fn reply(&mut self, handle: u64, rep: &MsgDesc) -> Result<(), IpcError>;
+    fn reply(&mut self, handle: u64, rep: &mut MsgDesc) -> Result<(), IpcError>;
     /// A wait failed: back off before the next one rather than spin.
     fn pause(&mut self) {}
     /// The first reply this server made was refused (`err`): say so where
@@ -62,6 +62,9 @@ pub trait Kernel {
 
 /// A server's entry points, one per kind of source.
 pub trait Handler<K: Kernel> {
+    /// The most capabilities one request of the interface carries (`<Name>Idl::REQ_CAPS_MAX`). The kernel refuses a call that moves more.
+    const TAKES: u8 = 0;
+
     /// Serve call `handle`: `req` as accepted, the answer into `rep`, which the runtime replies with.
     fn call(&mut self, k: &mut K, handle: u64, req: &MsgDesc, rep: &mut MsgDesc);
     /// An interrupt on the line bound with `key`, routed to `cpu`.
@@ -189,7 +192,7 @@ impl<K: Kernel> Server<K> {
     /// [`CALL_BATCH`]; the first in the blocking accept when `sleep`.
     fn serve<H: Handler<K>>(&mut self, h: &mut H, sleep: bool) -> usize {
         for n in 0..TAKE {
-            let mut req = MsgDesc::default();
+            let mut req = MsgDesc { n_caps: H::TAKES, ..MsgDesc::default() };
             let taken = if sleep && n == 0 { self.kernel.accept_blocking(&mut req) } else { self.kernel.accept(&mut req) };
             let handle = match taken {
                 Ok(Some(handle)) => handle,
@@ -226,7 +229,7 @@ impl<K: Kernel> Server<K> {
             // A refused reply leaves its caller blocked on a call the server
             // thinks it answered: counted, said once, and a bug in a debug
             // build. Canary `reply-error-ignored-canary` (host): ignored.
-            let rc = self.kernel.reply(handle, &rep);
+            let rc = self.kernel.reply(handle, &mut rep);
             if let (Err(e), false) = (rc, cfg!(feature = "reply-error-ignored-canary")) {
                 self.reply_errors = self.reply_errors.saturating_add(1);
                 if self.reply_errors == 1 {

@@ -61,7 +61,7 @@ impl Rig {
 
     pub fn try_with(cfg: Config) -> Result<Rig, azos_usb::xhci::Error> {
         let hw = Hw::new(cfg);
-        let hc = Xhci::new(hw.regs(), hw.mem(), hw.clock(), u64::MAX, false)?;
+        let hc = Xhci::new(hw.regs(), hw.window(), hw.mem(), hw.clock(), u64::MAX, false)?;
         let rings: &'static [PipeRings; MAX_PIPES] = Box::leak(Box::new(std::array::from_fn(|_| PipeRings::new())));
         let queue: &'static Queue<UsbEvent, EVENT_DEPTH> = Box::leak(Box::new(Queue::new(Full::Backpressure)));
         let usb = Usb::new(hc, rings, queue.producer().unwrap()).expect("usb core");

@@ -20,6 +20,8 @@ pub struct St {
     pub domain: u32,
     /// The running task: the subject of a pledge receipt.
     pub tid: u32,
+    /// The slot of the running task, whose line counts its entries.
+    pub slot: usize,
     pub kind: EntryKind,
     pub shortcut: Option<i64>,
     pub dispatch_ret: i64,
@@ -33,12 +35,16 @@ pub struct St {
     pub vdso_only: bool,
     /// A system suspend is freezing: the freeze point logs.
     pub freezing: bool,
+    pub word: crate::work_word::WorkWord,
+    /// Returns that took the slow hooks.
+    pub slow: u32,
     // faults
     pub user_pt: usize,
     pub cow: Vec<Cow>,
     pub demand_ok: bool,
     pub demand_quota: bool,
     pub accessed_ok: bool,
+    pub dirty_ok: bool,
     pub report: bool,
     pub arch_pf: bool,
     pub arch_exc: Disposition,
@@ -57,6 +63,7 @@ impl St {
             log: Vec::new(),
             domain: 0,
             tid: 0,
+            slot: 0,
             kind: EntryKind::Native,
             shortcut: None,
             dispatch_ret: 1000,
@@ -68,11 +75,14 @@ impl St {
             probe: None,
             vdso_only: false,
             freezing: false,
+            word: crate::work_word::WorkWord::new(),
+            slow: 0,
             user_pt: 0x8000,
             cow: Vec::new(),
             demand_ok: false,
             demand_quota: false,
             accessed_ok: false,
+            dirty_ok: false,
             report: true,
             arch_pf: false,
             arch_exc: Disposition::Default,
@@ -154,6 +164,29 @@ pub fn ends(f: impl FnOnce()) -> Ended {
 
 pub struct Fake;
 
+/// The sources, each counted as the kernel's is where it changes its own state.
+pub fn freezing(on: bool) {
+    with(|s| {
+        s.freezing = on;
+        s.word.freeze(on);
+    });
+}
+
+pub fn publish_exec(ctx: u64) {
+    with(|s| {
+        s.exec = Some(ctx);
+        s.word.up(crate::work_word::EXEC);
+    });
+}
+
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
+pub fn add_work() {
+    with(|s| {
+        s.work = true;
+        s.word.up(crate::work_word::RETURN_WORK);
+    });
+}
+
 /// Each ISA's trap PC past its vDSO entry (`VdsoSyscallEntry::trap_pc`):
 /// `sepc` at the `ecall`, `ELR_EL1` past `svc #0`, `RCX` past `syscall`.
 pub fn trap_pc<F: Frame>() -> u64 {
@@ -201,10 +234,11 @@ impl<F: Frame> SyscallServices<F> for Fake {
     }
 
     /// The kernel's predicate (`azos_syscall::handlers::native_call_site_ok`)
-    /// with the option and the ISA's trap PC taken from the test.
+    /// with the option and the ISA's trap PC taken from the test, for a process at the fixed vDSO base.
     fn call_site_ok(num: u64, pc: u64) -> bool {
         let trap_pc = trap_pc::<F>();
-        !with(|s| s.vdso_only) || azos_abi::vdso::is_syscall_entry_trap(pc, num, trap_pc)
+        !with(|s| s.vdso_only)
+            || azos_abi::vdso::is_syscall_entry_trap(azos_abi::vdso::VDSO_USER_BASE as u64, pc, num, trap_pc)
     }
     fn call_site_refused(num: u64, pc: u64) -> i64 {
         log(format!("call_site_refused {num} {pc:#x}"));
@@ -219,7 +253,7 @@ impl<F: Frame> SyscallServices<F> for Fake {
         *entry
     }
     fn domain_entry(num: u64, case: u8, bit: u8) -> bool {
-        crate::domain::enter(with(|s| s.domain), with(|s| s.tid), num, case, bit)
+        crate::domain::enter(with(|s| s.slot), with(|s| s.domain), with(|s| s.tid), num, case, bit)
     }
     fn fast_or_dispatch(_frame: &mut F, num: u64, _entry: EntryKind) -> i64 {
         log(format!("fast_or_dispatch {num}"));
@@ -235,13 +269,19 @@ impl<F: Frame> SyscallServices<F> for Fake {
             s.dispatch_ret
         })
     }
+    fn work_word() -> u32 {
+        with(|s| s.word.load())
+    }
     fn freeze_point() {
         if with(|s| s.freezing) {
             log("freeze_point");
         }
     }
     fn take_exec() -> Option<u64> {
-        with(|s| s.exec.take())
+        with(|s| {
+            s.slow += 1;
+            s.exec.take().inspect(|_| s.word.down(crate::work_word::EXEC))
+        })
     }
     fn exec_enter(_frame: &mut F, ctx: u64) -> u64 {
         log(format!("exec_enter {ctx:#x}"));
@@ -254,6 +294,10 @@ impl<F: Frame> SyscallServices<F> for Fake {
     #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
     fn return_work(_frame: &mut F) {
         log("return_work");
+        with(|s| {
+            s.work = false;
+            s.word.down(crate::work_word::RETURN_WORK);
+        });
     }
 }
 
@@ -276,6 +320,10 @@ impl<F: Frame> FaultServices<F> for Fake {
     fn accessed(pt: usize, va: u64) -> bool {
         log(format!("accessed {pt:#x} {va:#x}"));
         with(|s| s.accessed_ok)
+    }
+    fn dirty(pt: usize, va: u64) -> bool {
+        log(format!("dirty {pt:#x} {va:#x}"));
+        with(|s| s.dirty_ok)
     }
     fn cow_oom(va: u64) {
         log(format!("cow_oom {va:#x}"));
@@ -454,10 +502,10 @@ impl Frame for RvFrame {
     }
     fn user_kill_status(&self) -> Option<i32> {
         Some(match self.scause {
-            0 | 4 | 6 => es::FAULT_ALIGN,
-            1 | 5 | 7 => es::FAULT_SEGV,
-            3 => es::FAULT_TRAP,
-            _ => es::FAULT_ILL,
+            0 | 4 | 6 => es::FAULT_ALIGNMENT,
+            1 | 5 | 7 => es::FAULT_ACCESS,
+            3 => es::FAULT_DEBUG,
+            _ => es::FAULT_INSTRUCTION,
         })
     }
 }
@@ -532,9 +580,9 @@ impl Frame for ArmFrame {
     }
     fn user_kill_status(&self) -> Option<i32> {
         self.lower_el_sync.then(|| match (self.esr >> 26) & 0x3F {
-            0x22 | 0x26 => es::FAULT_ALIGN,
-            0x3C => es::FAULT_TRAP,
-            _ => es::FAULT_ILL,
+            0x22 | 0x26 => es::FAULT_ALIGNMENT,
+            0x3C => es::FAULT_DEBUG,
+            _ => es::FAULT_INSTRUCTION,
         })
     }
 }
@@ -619,10 +667,10 @@ impl Frame for X86Frame {
     fn user_kill_status(&self) -> Option<i32> {
         match self.vector {
             Self::DF | 18 => None,
-            3 | 1 => Some(es::FAULT_TRAP),
-            17 => Some(es::FAULT_ALIGN),
-            Self::GP | 12 | 11 => Some(es::FAULT_SEGV),
-            _ => Some(es::FAULT_ILL),
+            3 | 1 => Some(es::FAULT_DEBUG),
+            17 => Some(es::FAULT_ALIGNMENT),
+            Self::GP | 12 | 11 => Some(es::FAULT_ACCESS),
+            _ => Some(es::FAULT_INSTRUCTION),
         }
     }
 }

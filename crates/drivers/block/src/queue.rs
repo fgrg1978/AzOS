@@ -164,6 +164,8 @@ pub enum Outcome {
     Unsupported,
     /// The request's deadline passed before it was started.
     Deadline,
+    /// The flush ahead of the write failed, and the write was never started.
+    PreFlush,
 }
 
 impl Outcome {
@@ -171,7 +173,7 @@ impl Outcome {
     pub const fn code(self) -> u32 {
         match self {
             Outcome::Ok => outcome::OK,
-            Outcome::Io | Outcome::Reset => outcome::FAULT,
+            Outcome::Io | Outcome::Reset | Outcome::PreFlush => outcome::FAULT,
             Outcome::Unsupported => outcome::UNSUPPORTED,
             Outcome::Deadline => outcome::BUSY,
         }
@@ -268,6 +270,13 @@ fn outcome_of(status: HwStatus) -> Outcome {
         HwStatus::Unsupported => Outcome::Unsupported,
         HwStatus::Io | HwStatus::Timeout => Outcome::Io,
         HwStatus::Reset => Outcome::Reset,
+    }
+}
+
+/// One request's end into its transfer's. A failed pre-flush is told over any other: more than this transfer may be lost with it.
+fn note(result: &mut Result<(), Failure>, o: Outcome) {
+    if o != Outcome::Ok && (result.is_ok() || o == Outcome::PreFlush) {
+        *result = Err(Failure::Ended(o));
     }
 }
 
@@ -687,11 +696,7 @@ impl ReqQueue {
     fn preflush_over(&self, before: u32, status: HwStatus) {
         self.preflush_busy.store(false, Ordering::SeqCst);
         // A device with nothing to flush (`Unsupported`) has nothing to order either.
-        self.cover(before, match status {
-            HwStatus::Io | HwStatus::Timeout => Outcome::Io,
-            HwStatus::Reset => Outcome::Reset,
-            HwStatus::Ok | HwStatus::Unsupported => Outcome::Ok,
-        });
+        self.cover(before, matches!(status, HwStatus::Ok | HwStatus::Unsupported));
     }
 
     /// Sector count and buffer of a live member.
@@ -719,7 +724,7 @@ impl ReqQueue {
     }
 
     /// The pre-flush that started at sequence `before` is over: earlier `PREFLUSH` requests proceed, or fail with it.
-    fn cover(&self, before: u32, out: Outcome) {
+    fn cover(&self, before: u32, flushed: bool) {
         for h in 0..HARTS {
             if self.used[h].load(Ordering::Acquire) == 0 {
                 continue;
@@ -727,11 +732,11 @@ impl ReqQueue {
             let mut q = self.harts[h].lock();
             for e in q.iter_mut() {
                 if e.st == St::Queued && e.needs_preflush() && older(e.seq, before) {
-                    if out == Outcome::Ok {
+                    if flushed {
                         e.preflushed = true;
                     } else {
                         e.st = St::Done;
-                        e.out = out;
+                        e.out = Outcome::PreFlush;
                     }
                 }
             }
@@ -810,7 +815,7 @@ impl ReqQueue {
     fn fail(&self, g: &Group, out: Outcome) {
         if let Kind::PreFlush { before } = g.kind {
             self.preflush_busy.store(false, Ordering::SeqCst);
-            self.cover(before, out);
+            self.cover(before, false);
         } else {
             self.finish(g, out);
         }
@@ -1050,10 +1055,7 @@ impl ReqQueue {
             }
             if waited < next {
                 if let Some(t) = ring[waited % DEPTH].take() {
-                    let o = self.wait(hw, t);
-                    if o != Outcome::Ok && result.is_ok() {
-                        result = Err(Failure::Ended(o));
-                    }
+                    note(&mut result, self.wait(hw, t));
                 }
                 waited += 1;
             }
@@ -1061,7 +1063,7 @@ impl ReqQueue {
         // After a failure, still wait: the device may be writing those buffers.
         while waited < next {
             if let Some(t) = ring[waited % DEPTH].take() {
-                self.wait(hw, t);
+                note(&mut result, self.wait(hw, t));
             }
             waited += 1;
         }
@@ -1198,9 +1200,24 @@ impl Bound {
 
 static BOUND: SpinLock<Option<Bound>> = SpinLock::new(None);
 
+/// Another device is already the block device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AlreadyBound;
+
+/// Put `dev` in `slot` unless it holds a device: the one decision `bind` makes, on any slot.
+pub fn bind_in(slot: &SpinLock<Option<Bound>>, dev: Bound) -> Result<(), AlreadyBound> {
+    let mut held = slot.lock();
+    if held.is_some() && !cfg!(feature = "queue-bind-overwrite-canary") {
+        return Err(AlreadyBound);
+    }
+    *held = Some(dev);
+    Ok(())
+}
+
 /// Drive `dev` from now on. Once, at bring-up: reads, writes, and flushes become its requests.
-pub fn bind(dev: Bound) {
-    *BOUND.lock() = Some(dev);
+/// A second device is refused and the first stays bound.
+pub fn bind(dev: Bound) -> Result<(), AlreadyBound> {
+    bind_in(&BOUND, dev)
 }
 
 /// `dev` was bound again after an unbind: its next death is reported again.
@@ -1235,8 +1252,8 @@ pub fn write<H: HwQueue + ?Sized>(hw: &H, owner: u32, sector: u64, count: u32, f
 /// # Safety
 ///
 /// As [`ReqQueue::submit`].
-pub unsafe fn enqueue<H: HwQueue + ?Sized>(hw: &H, owner: u32, write: bool, sector: u64, count: u32, buf: *mut u8) -> Result<Ticket, Failure> {
-    GLOBAL.enqueue_only(hw, &BlockRequest::rw(write, sector, count, owner), buf)
+pub unsafe fn enqueue<H: HwQueue + ?Sized>(hw: &H, owner: u32, write: bool, sector: u64, count: u32, within_ns: u64, buf: *mut u8) -> Result<Ticket, Failure> {
+    GLOBAL.enqueue_only(hw, &BlockRequest { deadline_ns: within_ns, ..BlockRequest::rw(write, sector, count, owner) }, buf)
 }
 
 /// [`ReqQueue::wait`] on the bound device's queue.

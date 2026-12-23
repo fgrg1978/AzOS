@@ -6,10 +6,13 @@
 #[cfg(not(feature = "use-robot"))]
 use crate::no_robot::{robot as azos_robot};
 use azos_abi::cap::CapPerms;
-use azos_devif::motor::{DIR_BACKWARD, DIR_BRAKE, DIR_COAST, DIR_FORWARD, WHEELS};
+use azos_devif::motor::{MotorIdl, DIR_BACKWARD, DIR_BRAKE, DIR_COAST, DIR_FORWARD, WHEELS};
 use azos_devif::{key, outcome, Out};
-use azos_robot::{motor_halted, motor_release, motor_safe_state, motor_set_reporting, motor_stop_reporting, MotorDir, MOTOR_REFUSED_HALTED};
+pub use azos_devif::StopTaken;
+use azos_robot::{motor_arming, motor_cmd_publish_at, motor_cmd_publish_half_at, motor_cmd_zero_wheel, motor_halted, motor_release, motor_safe_brake, motor_safe_state, motor_set_reporting_at, motor_state, MotorDir, MOTOR_REFUSED_HALTED};
 
+
+use azos_common::order::Permit;
 
 use crate::caller::Caller;
 
@@ -52,7 +55,7 @@ pub struct MotorEffect {
     pub toward_safe: bool,
     pub timing: MotorTiming,
     /// Capability the op came through. A reversible effect takes one `QUOTA` count, a stop none (0: the kernel's own command).
-    pub ep: u32,
+    pub ep: azos_abi::cap::HandleWord,
 }
 
 /// Commit the record, then run `op`. `false`: refused, `op` did not run.
@@ -182,16 +185,39 @@ pub enum Replayed {
     Denied,
 }
 
-fn apply(e: &MotorEffect, commander: u32) -> bool {
-    let Some(d) = direction_of(e.dir) else { return false };
-    let (rc, applied) = motor_set_reporting(e.wheel, d, e.pct);
-    crate::motor_commander::note(e.wheel, commander, applied);
-    took(rc)
+/// A drive through capability `ep` left a wheel turning, and `tid` may have lost the capability while the drive was on its way (its ring's
+/// poller runs on another CPU). Whoever takes a capability away stops the wheels after that; the table's lock orders the two, so either
+/// this look finds it gone or that stop finds the wheel noted.
+///
+/// A live update leaves the old server's table to its successor, so a task that is ending may still show the capability: its end alone
+/// stops the wheel. The fence orders the note before that look, as `exit_stop`'s orders the mark of the end before its own.
+fn stop_if_taken(tid: u32, ep: azos_abi::cap::HandleWord, turning: bool) {
+    if ep == 0 || !turning || !azos_limits::MOTOR_COMMANDER_EXIT_STOP {
+        return;
+    }
+    let h = azos_abi::cap::CapHandle::from_wire(ep as u64).unwrap_or(azos_abi::cap::CAP_NULL);
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    let ending = azos_sched::tid_is_exiting(tid);
+    // No table: the task is gone.
+    if ending || azos_caps::cap_store::with_table(tid, |t| t.ext_of(h).is_some()) != Some(true) {
+        let _ = crate::motor_commander::exit_stop(tid);
+    }
 }
 
-/// Issue a held drive as `drive` would now, noted against `committer`.
+fn turning(applied: Option<u32>) -> bool {
+    applied.is_some_and(|duty| duty != 0)
+}
+
+fn apply(e: &MotorEffect, commander: u32, permit: Permit) -> bool {
+    let Some(d) = direction_of(e.dir) else { return false };
+    let ((_, applied), landed) = wheel_write(permit, e.wheel, d, e.pct);
+    crate::motor_commander::note(e.wheel, commander, applied);
+    landed
+}
+
+/// Issue a held drive as `drive` would now, noted against `committer`. `permit` is the chain's arming number, read before the first effect was judged: a stop and its signed release since then leave the write retracted.
 /// `Denied` unless the holder is still in the committer's Domain and `allowed` says `WRITE` now.
-pub fn replay(e: &MotorEffect, committer: u32, allowed: &dyn Fn(u32) -> bool) -> Replayed {
+pub fn replay(e: &MotorEffect, committer: u32, allowed: &dyn Fn(u32) -> bool, permit: Permit) -> Replayed {
     fn root(tid: u32) -> Option<u32> {
         azos_sched::idx_for_tid(tid).map(|i| azos_sched::domain::root_of(azos_sched::task_domain(i)))
     }
@@ -202,20 +228,19 @@ pub fn replay(e: &MotorEffect, committer: u32, allowed: &dyn Fn(u32) -> bool) ->
     if !holder_here || !allowed(e.wheel) {
         return Replayed::Denied;
     }
-    match PROVIDER_CHECK.get() {
-        Some(served) if served(e) => {}
-        _ => return Replayed::NoDevice,
+    if !has_wheel(e) {
+        return Replayed::NoDevice;
     }
     if !e.toward_safe && motor_halted() && !cfg!(feature = "spec-replay-halted-canary") {
         return Replayed::Halted;
     }
     match RECEIPT_GATE.get() {
-        Some(gate) => match gate(e, &mut || apply(e, committer)) {
+        Some(gate) => match gate(e, &mut || apply(e, committer, permit)) {
             Ok(()) => Replayed::Issued,
             Err(receipt) => Replayed::Refused(receipt),
         },
         None => {
-            apply(e, committer);
+            apply(e, committer, permit);
             Replayed::Issued
         }
     }
@@ -232,8 +257,10 @@ pub fn clear_provider_check_for_tests() {
 pub enum Unissued {
     /// The effect gate refused it, with its receipt.
     Refused,
-    /// No provider owns the motor kind: no wheel, refused with a receipt.
+    /// No provider owns the motor kind (refused with a receipt), or the wheel is not wired: nothing to drive and nothing to stop.
     NoDevice,
+    /// Admitted, but the wheel did not take the stop: no receipt, and the caller asks again or for the latch.
+    Unlanded,
 }
 
 impl Unissued {
@@ -241,30 +268,41 @@ impl Unissued {
         match self {
             Unissued::Refused => outcome::REFUSED,
             Unissued::NoDevice => outcome::UNSUPPORTED,
+            Unissued::Unlanded => outcome::FAULT,
         }
     }
 }
 
-/// Safe-state ops [`drive_safe`] implements. Anything else, brake included (no lock-free brake), is [`OP_UNSUPPORTED`] and recorded as unreachable.
+/// Safe-state ops [`drive_safe`] implements. Any other name is [`OP_UNSUPPORTED`]: refused, and the first miss stops the machine.
 pub const OP_COAST: u8 = 1;
 pub const OP_STOP: u8 = 2;
+pub const OP_BRAKE: u8 = 3;
 pub const OP_UNSUPPORTED: u8 = 255;
 
-fn op_code(name: &[u8]) -> u8 {
+pub(crate) fn op_code(name: &[u8]) -> u8 {
     match name {
         b"" => 0,
         b"coast" => OP_COAST,
         b"stop" => OP_STOP,
+        b"brake" => OP_BRAKE,
         _ => OP_UNSUPPORTED,
     }
 }
 
 /// Drive `wheel` to its safe state with `op`, lock-free, so a stalled path's lock is not required. `false` if unimplemented or the wheel is not initialised.
 pub fn drive_safe(wheel: u16, op: u8) -> bool {
-    if (wheel as u32) >= WHEELS || !matches!(op, OP_COAST | OP_STOP) {
-        return false;
+    let wheel = wheel as u32;
+    match op {
+        _ if wheel >= WHEELS => false,
+        OP_COAST | OP_STOP => motor_safe_state(wheel),
+        OP_BRAKE => motor_safe_brake(wheel),
+        _ => false,
     }
-    motor_safe_state(wheel as u32)
+}
+
+/// The direction, at duty 0, in which a wheel held by safe-state op `op` rests.
+pub fn rest_of(op: u8) -> MotorDir {
+    if op == OP_BRAKE { MotorDir::Brake } else { MotorDir::Coast }
 }
 
 /// Lift the hold [`drive_safe`] put on `wheel`, after the operator's signed release. `false` for a wheel that is not initialised.
@@ -284,6 +322,25 @@ fn timing_of(toward_safe: bool, wheel: u32, op: u16) -> MotorTiming {
     timing_of_op(wheel, op).under_chain(left)
 }
 
+fn wheel_row<'a, 't>(topo: &'a azos_topology::Topology<'t>, wheel: u32) -> Option<&'a azos_topology::DeviceSpec<'t>> {
+    let name = [b'm', b'o', b't', b'o', b'r', b'.', b'0' + wheel as u8];
+    topo.devices().iter().find(|d| d.name.as_bytes() == &name[..])
+}
+
+/// Boot, once the topology is in: name each wheel whose row asks for a safe state this driver does not know. Its first missed deadline stops the machine.
+pub fn say_unknown_safe_states() -> u32 {
+    let Some(topo) = azos_topology::state::get() else { return 0 };
+    let mut unknown = 0;
+    for wheel in 0..WHEELS {
+        let Some(row) = wheel_row(topo, wheel) else { continue };
+        if op_code(row.safe_state.as_bytes()) == OP_UNSUPPORTED {
+            azos_records::kerr!("[SAFETY] motor.{}: safe_state \"{}\" is not coast, stop or brake: a missed deadline stops the machine", wheel, row.safe_state.as_str());
+            unknown |= 1 << wheel;
+        }
+    }
+    unknown
+}
+
 fn timing_of_op(wheel: u32, op: u16) -> MotorTiming {
     let info = &azos_devif::motor::MotorIdl::OPS[(op - 1) as usize];
     let mut t = MotorTiming {
@@ -294,8 +351,7 @@ fn timing_of_op(wheel: u32, op: u16) -> MotorTiming {
         compensate_op: 0,
     };
     let Some(topo) = azos_topology::state::get() else { return t };
-    let name = [b'm', b'o', b't', b'o', b'r', b'.', b'0' + wheel as u8];
-    let Some(row) = topo.devices().iter().find(|d| d.name.as_bytes() == &name[..]) else { return t };
+    let Some(row) = wheel_row(topo, wheel) else { return t };
     t.commit_ns = row.commit_ns;
     if !row.safe_state.is_empty() {
         t.safe_op = op_code(row.safe_state.as_bytes());
@@ -312,26 +368,32 @@ fn timing_of_op(wheel: u32, op: u16) -> MotorTiming {
     t
 }
 
+/// Whether there is a wheel to act on: a provider owns the kind (it writes the receipt of a refusal), and the wheel is wired.
+fn has_wheel(e: &MotorEffect) -> bool {
+    matches!(PROVIDER_CHECK.get(), Some(served) if served(e)) && motor_state(e.wheel).is_some()
+}
+
 /// Run `op` through the effect gate. `Err` when no provider owns the kind or the gate refused it, and `op` did not run.
-fn through_gate<R>(e: &MotorEffect, op: impl FnOnce() -> (R, bool)) -> Result<R, Unissued> {
-    match PROVIDER_CHECK.get() {
-        Some(served) if served(e) => {}
-        _ => return Err(Unissued::NoDevice),
+/// The arming number is read here, once, before the first check, and the op carries it to its write: nothing below reads a newer one to decide with.
+fn through_gate<R>(e: &MotorEffect, op: impl FnOnce(Permit) -> (R, bool)) -> Result<R, Unissued> {
+    let permit = Permit::at(motor_arming());
+    if !has_wheel(e) {
+        return Err(Unissued::NoDevice);
     }
     // Halt before any record: a record would let a halted task fill the ring (`RingFull` for others). The op still runs for the layer's answer.
     // A latch in this window is a few instructions, accepted.
     if !e.toward_safe && motor_halted() {
-        return Ok(op().0);
+        return Ok(op(permit).0);
     }
     // A reversible effect takes one quota count. A stop takes none and is never refused (a spent quota is recorded as an overrun).
     if e.ep != 0 {
         effect_authority(e)?;
     }
     let Some(gate) = EFFECT_GATE.get() else {
-        return Ok(op().0);
+        return Ok(op(permit).0);
     };
     let (mut op, mut out) = (Some(op), None);
-    let issued = gate(e, &mut || match op.take().map(|f| f()) {
+    let issued = gate(e, &mut || match op.take().map(|f| f(permit)) {
         Some((r, landed)) => { out = Some(r); landed }
         None => false,
     });
@@ -344,16 +406,18 @@ fn through_gate<R>(e: &MotorEffect, op: impl FnOnce() -> (R, bool)) -> Result<R,
 /// The capability an effect came through. A wheel wired again since carries out a stop only. Not inlined: one table read, shared by every op.
 #[inline(never)]
 fn effect_authority(e: &MotorEffect) -> Result<(), Unissued> {
-    let h = azos_abi::cap::CapHandle(e.ep);
-    let checked = azos_caps::cap_store::read_table(e.tid, |t| {
-        if !e.toward_safe
-            && !cfg!(feature = "device-gen-unchecked-canary")
-            && t.ext_of(h).is_some_and(|x| crate::caller::device_moved(azos_devif::key::MOTOR, &x))
-        {
-            return Err(azos_caps::cap::CapError::Stale);
-        }
-        t.charge_effect(h, e.toward_safe)
-    });
+    let h = azos_abi::cap::CapHandle::from_wire((e.ep) as u64).unwrap_or(azos_abi::cap::CAP_NULL);
+    let moved = !e.toward_safe
+        && !cfg!(feature = "device-gen-unchecked-canary")
+        && azos_caps::cap_store::read_table(e.tid, |t| {
+            t.ext_of(h).is_some_and(|x| crate::caller::device_moved(azos_devif::key::MOTOR, &x))
+        })
+        .unwrap_or(false);
+    let checked = if moved {
+        Some(Err(azos_caps::cap::CapError::Stale))
+    } else {
+        azos_caps::cap_store::with_table(e.tid, |t| t.charge_effect(h, e.toward_safe))
+    };
     match checked {
         Some(Err(azos_caps::cap::CapError::Stale)) => {
             crate::denial::note(e.tid, azos_abi::cap::ty::ENDPOINT, azos_caps::cap::CapError::Stale);
@@ -364,9 +428,39 @@ fn effect_authority(e: &MotorEffect) -> Result<(), Unissued> {
     }
 }
 
-/// Did the layer take the command? A halt-rule refusal moved nothing and is not a fault.
+/// Did the command reach the wheel? A halt-rule refusal moved nothing, so it is not a landing and leaves no receipt.
 fn took(rc: i32) -> bool {
-    rc >= 0 || rc == MOTOR_REFUSED_HALTED
+    #[cfg(feature = "halted-drive-landed-canary")]
+    {
+        rc >= 0 || rc == MOTOR_REFUSED_HALTED
+    }
+    #[cfg(not(feature = "halted-drive-landed-canary"))]
+    {
+        rc >= 0
+    }
+}
+
+/// Does wheel `id` read stopped?
+fn stopped(id: u32) -> bool {
+    matches!(motor_state(id), Some((MotorDir::Brake | MotorDir::Coast, _) | (_, 0)) | None)
+}
+
+/// One wheel write for a caller, and whether it landed. A write toward rest first invalidates that wheel's half of the published command, which the control loop rewrites within a tick while it is valid.
+/// Then it is written, ordered and looked at: the wheel must read stopped, or the stop is written once more. A receipt follows a landing, never the commit before it.
+fn wheel_write(permit: Permit, id: u32, d: MotorDir, pct: u32) -> ((i32, Option<u32>), bool) {
+    let rest = pct == 0 || matches!(d, MotorDir::Brake | MotorDir::Coast);
+    if !rest {
+        let r = motor_set_reporting_at(permit, id, d, pct);
+        return (r, took(r.0));
+    }
+    #[cfg(not(feature = "wheel-stop-keeps-command-canary"))]
+    motor_cmd_zero_wheel(id);
+    // Resting is never retracted by a stop that came after the decision: the look is whether the wheel reads stopped, taken at the number now. A stop command that races a new stop is not reported refused for a wheel that coasted.
+    let _ = permit;
+    let at_rest = Permit::at(motor_arming());
+    let (r, stands) = azos_common::order::write_fenced(
+        at_rest, motor_arming, || stopped(id), |_| motor_set_reporting_at(at_rest, id, d, pct));
+    (r, took(r.0) && stands)
 }
 
 fn toward_safe(dir: u32, pct: u32) -> bool {
@@ -385,24 +479,20 @@ pub fn wheel_speed(id: u32, tid: u32, pct: u32) -> Result<(i32, Option<u32>), Un
 }
 
 /// [`wheel_speed`] through capability `ep`, whose `QUOTA` it charges.
-pub fn wheel_speed_via(id: u32, tid: u32, ep: u32, pct: u32) -> Result<(i32, Option<u32>), Unissued> {
+pub fn wheel_speed_via(id: u32, tid: u32, ep: azos_abi::cap::HandleWord, pct: u32) -> Result<(i32, Option<u32>), Unissued> {
     let dir = if pct == 0 { DIR_COAST } else { DIR_FORWARD };
     let effect = MotorEffect { wheel: id, tid, dir, pct, toward_safe: toward_safe(dir, pct),
                                timing: timing_of(toward_safe(dir, pct), id, azos_devif::motor::MotorIdl::OP_SPEED), ep };
-    let (rc, applied) = through_gate(&effect, || {
-        let r = if pct == 0 {
-            motor_stop_reporting(id)
-        } else {
-            motor_set_reporting(id, MotorDir::Forward, pct)
-        };
-        (r, took(r.0))
+    let (rc, applied) = through_gate(&effect, |permit| {
+        wheel_write(permit, id, if pct == 0 { MotorDir::Coast } else { MotorDir::Forward }, pct)
     })?;
     crate::motor_commander::note(id, tid, applied);
+    stop_if_taken(tid, ep, turning(applied));
     Ok((rc, applied))
 }
 
 /// Wheel `wheel`'s half `v` of a drivetrain command. The one mapping for this channel and the RC override.
-pub fn command_effect(wheel: u32, v: i32, tid: u32, ep: u32) -> MotorEffect {
+pub fn command_effect(wheel: u32, v: i32, tid: u32, ep: azos_abi::cap::HandleWord) -> MotorEffect {
     let (dir, pct) = if v < 0 { (DIR_BACKWARD, v.unsigned_abs()) } else { (DIR_FORWARD, v as u32) };
     let safe = toward_safe(dir, pct);
     MotorEffect { wheel, tid, dir, pct, toward_safe: safe,
@@ -416,28 +506,40 @@ pub fn drivetrain_command(left: i32, right: i32, tid: u32) -> Result<(), Unissue
 }
 
 /// [`drivetrain_command`] through `ep`. Its `QUOTA` is charged once, at the first wheel that is not toward rest. Both at rest is a stop and takes none.
-pub fn drivetrain_command_via(left: i32, right: i32, tid: u32, ep: u32) -> Result<(), Unissued> {
-    let effect = |wheel: u32, v: i32, ep: u32| command_effect(wheel, v, tid, ep);
+pub fn drivetrain_command_via(left: i32, right: i32, tid: u32, ep: azos_abi::cap::HandleWord) -> Result<(), Unissued> {
+    // Before any check: the command is granted at this arming, and one that waits across a stop and its signed release is published at a number the loop no longer honours.
+    let arming = motor_arming();
+    let effect = |wheel: u32, v: i32, ep: azos_abi::cap::HandleWord| command_effect(wheel, v, tid, ep);
     let right_pays = left == 0 && right != 0;
     let (l, r) = (effect(0, left, if right_pays { 0 } else { ep }), effect(1, right, if right_pays { ep } else { 0 }));
-    let l_res = through_gate(&l, || ((), true));
-    let r_res = match &l_res {
-        Ok(()) => through_gate(&r, || {
-            azos_robot::motor_cmd_publish(left, right);
-            ((), true)
-        }),
+    // A stop's receipt is written after its op, so the op is the stop: `wheel_write` zeroes the wheel's half of the command, so the loop does not write the old one back, then brings the wheel to rest. A move's op is the publish, and the loop writes it.
+    // A stop half whose wheel did not take it has landed nothing: no receipt, and `Unlanded` to the caller.
+    let rest = |permit: Permit, e: &MotorEffect| {
+        let landed = !e.toward_safe || wheel_write(permit, e.wheel, MotorDir::Coast, 0).1;
+        #[cfg(feature = "drivetrain-unlanded-stop-canary")]
+        let landed = { let _ = landed; true };
+        (landed, landed)
+    };
+    let landed = |res: Result<bool, Unissued>| res.and_then(|ok| if ok { Ok(()) } else { Err(Unissued::Unlanded) });
+    let l_res = landed(through_gate(&l, |p| rest(p, &l)));
+    let r_res = match l_res {
+        Ok(()) => landed(through_gate(&r, |p| {
+            motor_cmd_publish_at(left, right, arming);
+            rest(p, &r)
+        })),
         Err(e) if r.toward_safe => {
-            let _ = through_gate(&r, || {
-                azos_robot::motor_cmd_publish(azos_robot::motor_cmd_read().speed_l, right);
-                ((), true)
-            });
-            Err(*e)
+            // The left half's error is the caller's answer either way; the right stop still runs.
+            landed(through_gate(&r, |p| {
+                motor_cmd_publish_half_at(None, Some(right), arming);
+                rest(p, &r)
+            }))
+            .and(Err(e))
         }
-        Err(e) => Err(*e),
+        Err(e) => Err(e),
     };
     if l_res.is_ok() && r_res.is_err() && l.toward_safe {
         #[cfg(not(feature = "drivetrain-half-canary"))]
-        azos_robot::motor_cmd_publish(left, azos_robot::motor_cmd_read().speed_r);
+        motor_cmd_publish_half_at(Some(left), None, arming);
     }
     if l_res.is_ok() && (r_res.is_ok() || l.toward_safe) {
         crate::motor_commander::note(0, tid, Some(l.pct));
@@ -445,7 +547,12 @@ pub fn drivetrain_command_via(left: i32, right: i32, tid: u32, ep: u32) -> Resul
     if r_res.is_ok() || (l_res.is_err() && r.toward_safe) {
         crate::motor_commander::note(1, tid, Some(r.pct));
     }
-    l_res.and(r_res)
+    stop_if_taken(tid, ep, left != 0 || right != 0);
+    match (l_res, r_res) {
+        // A wheel that is there and did not stop is the answer, not the one that is missing.
+        (Err(Unissued::NoDevice), Err(e)) => Err(e),
+        _ => l_res.and(r_res),
+    }
 }
 
 /// An io_ring `Motor` pass when the PWM backend does not sleep. Direction pins are register writes, and the board's GPIO controller does not sleep.
@@ -469,7 +576,7 @@ fn outcome_of(rc: i32) -> u32 {
 /// The `[ACTSMOKE]` return code: a halt-rule refusal as the contained-write errno.
 #[cfg(feature = "actuation-smoke")]
 fn marker_rc(rc: i32) -> i64 {
-    if rc == MOTOR_REFUSED_HALTED { azos_abi::error::Status::Again.to_syscall_ret() } else { rc as i64 }
+    if rc == MOTOR_REFUSED_HALTED { azos_abi::error::Status::Contained.to_syscall_ret() } else { rc as i64 }
 }
 
 fn direction_of(dir: u32) -> Option<MotorDir> {
@@ -501,13 +608,13 @@ impl MotorServer {
     }
 
     /// Pair gate: `WRITE` (containment refuses it) on this wheel and the other.
-    fn pair<T: Default>(&self) -> Result<(), Out<T>> {
+    fn pair<T: Default>(&self, op: u16) -> Result<(), Out<T>> {
         self.0.gate::<T>(CapPerms::WRITE)?;
         let other = match self.wheel() {
             Ok(w) => 1 - w,
             Err(c) => return Err(Out::err(c)),
         };
-        if !self.0.also_holds(key::MOTOR, other, CapPerms::WRITE, false) {
+        if !self.0.also_holds(key::MOTOR, other, CapPerms::WRITE, op, false) {
             self.0.deny_missing();
             return Err(Out::err(outcome::DENIED));
         }
@@ -522,7 +629,7 @@ impl azos_devif::Motor for MotorServer {
             return o;
         }
         let other = 1 - self.0.badge;
-        if !self.0.also_carries(key::MOTOR, other, CapPerms::WRITE, (left, right) == (0, 0)) {
+        if !self.0.also_carries(key::MOTOR, other, CapPerms::WRITE, MotorIdl::OP_COMMAND, (left, right) == (0, 0)) {
             self.0.deny_missing();
             return Out::err(outcome::DENIED);
         }
@@ -586,10 +693,11 @@ impl azos_devif::Motor for MotorServer {
         // The committer's authority now, for every wheel in the chain.
         let allowed = |wheel: u32| {
             cfg!(feature = "spec-end-any-wheel-canary")
-                || wheel < WHEELS && (wheel == me.badge || me.also_carries(key::MOTOR, wheel, CapPerms::WRITE, false))
+                || wheel < WHEELS && (wheel == me.badge || me.also_carries(key::MOTOR, wheel, CapPerms::WRITE, MotorIdl::OP_SPEC_END, false))
         };
         let Some(end) = END_GATE.get() else { return Out::err(outcome::UNSUPPORTED) };
         let e = end(self.0.tid, commit, &allowed);
+        stop_if_taken(self.0.tid, self.0.ep, e.issued != 0);
         let n = |v: u32| v.min(0xFFFF) as u64;
         Out::ok([n(e.issued) << 48 | n(e.dropped) << 32 | n(e.step) << 16 | e.expired as u64, crate::denial::receipt(self.0.tid, e.receipt)])
     }
@@ -632,14 +740,14 @@ impl azos_devif::Motor for MotorServer {
         }
         let effect = MotorEffect { wheel: id, tid: self.0.tid, dir, pct, toward_safe: toward_safe(dir, pct),
                                    timing: timing_of(toward_safe(dir, pct), id, azos_devif::motor::MotorIdl::OP_DRIVE), ep: self.0.ep };
-        let (rc, applied) = match through_gate(&effect, || {
-            let r = motor_set_reporting(id, d, pct);
-            (r, took(r.0))
+        let (rc, applied) = match through_gate(&effect, |permit| {
+            wheel_write(permit, id, d, pct)
         }) {
             Ok(r) => r,
             Err(u) => return Out::err(u.outcome()),
         };
         crate::motor_commander::note(id, self.0.tid, applied);
+        stop_if_taken(self.0.tid, self.0.ep, turning(applied));
         #[cfg(feature = "actuation-smoke")]
         {
             let duty = applied.map(|v| v as i64).unwrap_or(-1);
@@ -661,14 +769,14 @@ impl azos_devif::Motor for MotorServer {
         let Some(d) = direction_of(dir) else { return Out::err(outcome::BAD_ARGUMENT) };
         let effect = MotorEffect { wheel: id, tid: self.0.tid, dir, pct: 50, toward_safe: toward_safe(dir, 50),
                                    timing: timing_of(toward_safe(dir, 50), id, azos_devif::motor::MotorIdl::OP_DIRECTION), ep: self.0.ep };
-        let (rc, applied) = match through_gate(&effect, || {
-            let r = motor_set_reporting(id, d, 50);
-            (r, took(r.0))
+        let (rc, applied) = match through_gate(&effect, |permit| {
+            wheel_write(permit, id, d, 50)
         }) {
             Ok(r) => r,
             Err(u) => return Out::err(u.outcome()),
         };
         crate::motor_commander::note(id, self.0.tid, applied);
+        stop_if_taken(self.0.tid, self.0.ep, turning(applied));
         // Same readback as `speed`. Reflex reverses by direction, so the speed marker would see only its stops. Duty is what the write left.
         #[cfg(feature = "actuation-smoke")]
         {
@@ -694,7 +802,7 @@ impl azos_devif::Motor for MotorServer {
     }
 
     fn pid_target(&mut self, left: i32, right: i32) -> Out<()> {
-        if let Err(o) = self.pair::<()>() {
+        if let Err(o) = self.pair::<()>(MotorIdl::OP_PID_TARGET) {
             return o;
         }
         // Refused rather than truncated or clamped. A target is a percentage, and anything past it is a different speed than the one asked for.
@@ -717,7 +825,7 @@ impl azos_devif::Motor for MotorServer {
     }
 
     fn pid_tick(&mut self, ticks_left: i64, ticks_right: i64, now: u64) -> Out<[i32; 2]> {
-        if let Err(o) = self.pair::<[i32; 2]>() {
+        if let Err(o) = self.pair::<[i32; 2]>(MotorIdl::OP_PID_TICK) {
             return o;
         }
         #[cfg(feature = "board-io")]
@@ -733,7 +841,7 @@ impl azos_devif::Motor for MotorServer {
     }
 
     fn pid_enable(&mut self, on: bool) -> Out<()> {
-        if let Err(o) = self.pair::<()>() {
+        if let Err(o) = self.pair::<()>(MotorIdl::OP_PID_ENABLE) {
             return o;
         }
         #[cfg(feature = "board-io")]
@@ -763,7 +871,7 @@ impl azos_devif::Motor for MotorServer {
     }
 
     fn pid_gains(&mut self, kp: i32, ki: i32, kd: i32) -> Out<()> {
-        if let Err(o) = self.pair::<()>() {
+        if let Err(o) = self.pair::<()>(MotorIdl::OP_PID_GAINS) {
             return o;
         }
         #[cfg(feature = "board-io")]
@@ -779,7 +887,7 @@ impl azos_devif::Motor for MotorServer {
     }
 
     fn pid_reset(&mut self) -> Out<()> {
-        if let Err(o) = self.pair::<()>() {
+        if let Err(o) = self.pair::<()>(MotorIdl::OP_PID_RESET) {
             return o;
         }
         #[cfg(feature = "board-io")]
@@ -793,27 +901,26 @@ impl azos_devif::Motor for MotorServer {
         }
     }
 
-    fn estop(&mut self) -> Out<()> {
+    fn estop(&mut self) -> Out<StopTaken> {
         // `WRITE`, and no containment: an e-stop is issued while contained, and refusing it sticks the wheels.
         if !self.0.holds(CapPerms::WRITE) {
             self.0.deny(CapPerms::WRITE);
             return Out::err(outcome::DENIED);
         }
         // A missing handler fails CLOSED. Success for an emergency nothing carried out is not an answer.
-        if run_estop_handler() {
-            Out::ok(())
-        } else {
-            Out::err(outcome::FAULT)
+        match ESTOP_HANDLER.get() {
+            Some(stop) => Out::ok(stop()),
+            None => Out::err(outcome::FAULT),
         }
     }
 }
 
 azos_common::ro_hook! {
     /// Where a ring-3 e-stop runs. The latch and the record live above this crate. Unset fails closed: [`MotorServer::estop`] answers `FAULT`.
-    static ESTOP_HANDLER: fn();
+    static ESTOP_HANDLER: fn() -> StopTaken;
 }
 /// Install the emergency-stop handler. Called once at boot.
-pub fn set_estop_handler(f: fn()) {
+pub fn set_estop_handler(f: fn() -> StopTaken) {
     ESTOP_HANDLER.set(f);
 }
 
@@ -821,18 +928,6 @@ pub fn set_estop_handler(f: fn()) {
 #[cfg(test)]
 pub fn __estop_handler_clear_for_tests() {
     ESTOP_HANDLER.clear_for_tests();
-}
-
-/// Run the installed e-stop handler. `false` when none is installed: the stop did not run.
-fn run_estop_handler() -> bool {
-    let h = ESTOP_HANDLER.get();
-    match h {
-        Some(f) => {
-            f();
-            true
-        }
-        None => false,
-    }
 }
 
 pub const ROW: crate::row::Hosted =

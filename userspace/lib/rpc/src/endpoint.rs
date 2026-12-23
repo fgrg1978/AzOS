@@ -3,24 +3,17 @@
 //! Endpoint handles of a daemon's row: looked up once, called through a per-query derived copy.
 
 use alloc::vec::Vec;
-use azos_abi::cap::CapHandle;
+use azos_abi::cap::HandleWord;
 use azos_abi::ipc_msg::MsgDesc;
 
 mod receipt;
 pub use receipt::{total, Receipts};
 
-/// The copy one call went through: its absolute expiry, and its slot and generation (the low half of its warrant reference).
+/// The copy one call went through: its absolute expiry and warrant reference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Minted {
     pub expiry_ns: u64,
-    pub copy: u32,
-}
-
-impl Minted {
-    pub fn of(handle: u32, expiry_ns: u64) -> Self {
-        let h = CapHandle(handle);
-        Self { expiry_ns, copy: azos_decision::warrant_ref(0, h.slot(), h.generation()) as u32 }
-    }
+    pub copy: u64,
 }
 
 /// The authority of one call through a derived copy.
@@ -58,14 +51,14 @@ pub trait Calls {
     fn lookup(&mut self, index: u32) -> isize;
     fn now_ns(&mut self) -> u64;
     /// 0, or the failed call's negative errno.
-    fn call(&mut self, handle: u32, msg: &mut MsgDesc) -> isize;
-    fn close(&mut self, handle: u32);
+    fn call(&mut self, handle: HandleWord, msg: &mut MsgDesc) -> isize;
+    fn close(&mut self, handle: HandleWord);
 }
 
 pub struct Endpoints<C> {
     calls: C,
     /// Pool index -> handle.
-    handles: Vec<(u32, u32)>,
+    handles: Vec<(u32, HandleWord)>,
 }
 
 impl<C: Calls + Default> Default for Endpoints<C> {
@@ -79,7 +72,7 @@ impl<C: Calls> Endpoints<C> {
         Self { calls, handles: Vec::new() }
     }
 
-    pub fn handle(&mut self, index: u32) -> Option<u32> {
+    pub fn handle(&mut self, index: u32) -> Option<HandleWord> {
         if let Some(&(_, h)) = self.handles.iter().find(|(i, _)| *i == index) {
             return Some(h);
         }
@@ -87,25 +80,25 @@ impl<C: Calls> Endpoints<C> {
         if h <= 0 {
             return None;
         }
-        self.handles.push((index, h as u32));
-        Some(h as u32)
+        self.handles.push((index, h as HandleWord));
+        Some(h as HandleWord)
     }
 
     /// Calls `req` on a copy of pool endpoint `index` that `derive` makes from its handle, and closes the copy after the call.
     /// Bounds the call's deadline by the copy's absolute expiry when the copy has one (`expiry_ns != 0`).
     /// A refusal before any call (no handle: -1; the derive's negative result) has no copy.
-    pub fn call_derived(&mut self, index: u32, req: &mut MsgDesc, w: &Warrant, derive: impl FnOnce(u32) -> isize) -> Invoked {
+    pub fn call_derived(&mut self, index: u32, req: &mut MsgDesc, w: &Warrant, derive: impl FnOnce(HandleWord) -> (isize, u64)) -> Invoked {
         let Some(ep) = self.handle(index) else { return Invoked { result: Err(-1), minted: None } };
-        let h = derive(ep);
+        let (h, copy) = derive(ep);
         if h <= 0 {
             let rc = if h == 0 { azos_abi::error::Status::Refused.to_syscall_ret() } else { h as i64 };
             return Invoked { result: Err(rc), minted: None };
         }
         let deadline = self.calls.now_ns().saturating_add(w.deadline_ns);
         req.deadline = if w.expiry_ns == 0 { deadline } else { deadline.min(w.expiry_ns) };
-        let rc = self.calls.call(h as u32, req);
-        self.calls.close(h as u32);
-        Invoked { result: if rc == 0 { Ok(()) } else { Err(rc as i64) }, minted: Some(Minted::of(h as u32, w.expiry_ns)) }
+        let rc = self.calls.call(h as HandleWord, req);
+        self.calls.close(h as HandleWord);
+        Invoked { result: if rc == 0 { Ok(()) } else { Err(rc as i64) }, minted: Some(Minted { expiry_ns: w.expiry_ns, copy }) }
     }
 }
 
@@ -114,12 +107,12 @@ pub use native::{call, Sys};
 
 #[cfg(feature = "peer-socket")]
 mod native {
-    use super::Calls;
+    use super::{Calls, HandleWord};
     use azos_abi::ipc_msg::MsgDesc;
     use azos_libsys as sys;
 
     /// [`sys::ipc::call_word`] as a result: the failed call's negative errno in `Err`.
-    pub fn call(ep: u32, msg: &mut MsgDesc) -> Result<(), i64> {
+    pub fn call(ep: HandleWord, msg: &mut MsgDesc) -> Result<(), i64> {
         sys::ipc::call_word(ep, msg).map_err(|e| e.word() as i64)
     }
 
@@ -129,19 +122,19 @@ mod native {
 
     impl Calls for Sys {
         fn lookup(&mut self, index: u32) -> isize {
-            sys::cap_lookup(sys::ty::ENDPOINT.raw(), index)
+            sys::call_error::word_of(sys::caps::find::<sys::targets::Endpoint>(index))
         }
 
         fn now_ns(&mut self) -> u64 {
             sys::vdso_now_ns()
         }
 
-        fn call(&mut self, handle: u32, msg: &mut MsgDesc) -> isize {
+        fn call(&mut self, handle: HandleWord, msg: &mut MsgDesc) -> isize {
             sys::ipc::call_word(handle, msg).map_or_else(|e| e.word(), |()| 0)
         }
 
-        fn close(&mut self, handle: u32) {
-            let _ = sys::close_typed(handle);
+        fn close(&mut self, handle: HandleWord) {
+            let _ = sys::caps::close(handle);
         }
     }
 }

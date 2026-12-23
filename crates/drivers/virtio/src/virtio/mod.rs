@@ -20,6 +20,7 @@ pub mod snd_proto;
 
 use core::sync::atomic::{fence, Ordering};
 
+use azos_arch::PAGE_SIZE;
 use azos_dma::{Direction, DmaDomain, DmaError};
 use azos_drvkit::Mmio;
 
@@ -223,6 +224,20 @@ pub unsafe fn mmio_write(base: *mut u32, offset: u32, val: u32) {
     azos_drvkit::Window::new(base as usize).write32(offset as usize, val);
 }
 
+/// Read the interrupt cause and acknowledge it, ordered before any later look at a used ring. Returns the cause.
+///
+/// # Safety
+/// `base` is the mapped virtio-mmio window of an initialised device.
+#[inline(always)]
+pub unsafe fn mmio_ack_irq(base: *mut u32) -> u32 {
+    let status = mmio_read(base, VIRTIO_MMIO_INTERRUPT_STATUS);
+    if status != 0 {
+        mmio_write(base, VIRTIO_MMIO_INTERRUPT_ACK, status);
+        azos_dma::order::ack_mb();
+    }
+    status
+}
+
 /// The device's DMA domain. A buffer is mapped once to a bus address. A translating domain refuses every page that was not mapped.
 /// Mappings here are `static` storage or a ring page, so they live as long as the kernel. A non-coherent domain needs a sync around each transfer.
 #[derive(Clone, Copy)]
@@ -351,7 +366,7 @@ pub unsafe fn init_with(dev: &mut VirtioDev, want_low: u32) -> Result<u32, ()> {
     mmio_write(dev.base, VIRTIO_MMIO_STATUS, 0);
 
     if dev.version == 1 {
-        mmio_write(dev.base, VIRTIO_MMIO_GUEST_PAGE_SIZE, azos_arch::PAGE_SIZE as u32);
+        mmio_write(dev.base, VIRTIO_MMIO_GUEST_PAGE_SIZE, PAGE_SIZE as u32);
     }
 
     let s = mmio_read(dev.base, VIRTIO_MMIO_STATUS);
@@ -417,7 +432,7 @@ pub unsafe fn virtq_init_sized(
 
     if dev.version == 1 {
         let (desc_size, used_offset, total_size) = legacy_layout(queue_size);
-        let page_sz = azos_arch::PAGE_SIZE;
+        let page_sz = PAGE_SIZE;
         let pages_needed = (total_size + page_sz - 1) / page_sz;
 
         // The device gets one PFN and finds the used ring at `used_offset`. Separate pages are not contiguous.
@@ -437,7 +452,7 @@ pub unsafe fn virtq_init_sized(
         vq.avail = dma_page_ptr(avail_page) as *mut VirtqAvail;
         vq.used  = dma_page_ptr(used_page)  as *mut VirtqUsed;
 
-        let page = azos_arch::PAGE_SIZE;
+        let page = PAGE_SIZE;
         vq.bus = [
             dma.map_phys(desc_page  as u64, page, Direction::Bidirectional).map_err(|_| ())?,
             dma.map_phys(avail_page as u64, page, Direction::Bidirectional).map_err(|_| ())?,
@@ -451,7 +466,7 @@ pub unsafe fn virtq_init_sized(
 fn legacy_layout(num: u16) -> (usize, usize, usize) {
     let desc_size  = 16 * num as usize;
     let avail_size = 6 + 2 * num as usize;
-    let page_sz    = azos_arch::PAGE_SIZE;
+    let page_sz    = PAGE_SIZE;
     let used_offset = ((desc_size + avail_size + page_sz - 1) / page_sz) * page_sz;
     let used_size  = 6 + 8 * num as usize;
     (desc_size, used_offset, used_offset + used_size)
@@ -459,7 +474,7 @@ fn legacy_layout(num: u16) -> (usize, usize, usize) {
 
 /// Empty the rings in place: zeroed, every descriptor free, cursors at 0. Call after status reads back 0, before the queue is offered again.
 pub unsafe fn virtq_reset_rings(vq: &mut Virtq, legacy: bool) {
-    let page = azos_arch::PAGE_SIZE;
+    let page = PAGE_SIZE;
     let (_, used_offset, total) = legacy_layout(vq.num);
     if legacy {
         core::ptr::write_bytes(vq.desc as *mut u8, 0, total);
@@ -493,7 +508,7 @@ pub unsafe fn virtq_reprogram(dev: &VirtioDev, queue_idx: u32, vq: &mut Virtq) -
     virtq_reset_rings(vq, dev.version == 1);
     mmio_write(dev.base, VIRTIO_MMIO_QUEUE_NUM, vq.num as u32);
     if dev.version == 1 {
-        let page_sz = azos_arch::PAGE_SIZE;
+        let page_sz = PAGE_SIZE;
         mmio_write(dev.base, VIRTIO_MMIO_QUEUE_ALIGN,  page_sz as u32);
         mmio_write(dev.base, VIRTIO_MMIO_QUEUE_PFN,   (vq.bus[0] / page_sz as u64) as u32);
     } else {
@@ -512,7 +527,7 @@ pub unsafe fn virtq_reprogram(dev: &VirtioDev, queue_idx: u32, vq: &mut Virtq) -
 
 /// Bytes of `vq`'s rings as mapped: one block when legacy, one page each otherwise.
 fn ring_spans(vq: &Virtq, legacy: bool) -> [(*const u8, usize); 3] {
-    let page = azos_arch::PAGE_SIZE;
+    let page = PAGE_SIZE;
     if legacy {
         let (_, _, total) = legacy_layout(vq.num);
         [(vq.desc as *const u8, total.div_ceil(page) * page), (core::ptr::null(), 0), (core::ptr::null(), 0)]
@@ -705,16 +720,16 @@ pub unsafe fn virtq_alloc_rings(vq: &mut Virtq, queue_size: u16, dma: &Dma) -> R
     let desc_va  = dma_page_ptr(desc_page);
     let avail_va = dma_page_ptr(avail_page);
     let used_va  = dma_page_ptr(used_page);
-    core::ptr::write_bytes(desc_va  as *mut u8, 0, azos_arch::PAGE_SIZE);
-    core::ptr::write_bytes(avail_va as *mut u8, 0, azos_arch::PAGE_SIZE);
-    core::ptr::write_bytes(used_va  as *mut u8, 0, azos_arch::PAGE_SIZE);
+    core::ptr::write_bytes(desc_va  as *mut u8, 0, PAGE_SIZE);
+    core::ptr::write_bytes(avail_va as *mut u8, 0, PAGE_SIZE);
+    core::ptr::write_bytes(used_va  as *mut u8, 0, PAGE_SIZE);
     vq.desc  = desc_va  as *mut VirtqDesc;
     vq.avail = avail_va as *mut VirtqAvail;
     vq.used  = used_va  as *mut VirtqUsed;
     vq.num   = queue_size;
     vq.nc    = dma.non_coherent();
     init_free_list(vq, queue_size);
-    let page = azos_arch::PAGE_SIZE;
+    let page = PAGE_SIZE;
     vq.clean(vq.desc, page);
     vq.clean(vq.avail, page);
     vq.refresh(vq.used, page);
@@ -733,7 +748,7 @@ pub unsafe fn virtq_resize(vq: &mut Virtq, queue_size: u16) {
     }
     vq.num = queue_size;
     init_free_list(vq, queue_size);
-    vq.clean(vq.desc, azos_arch::PAGE_SIZE);
+    vq.clean(vq.desc, PAGE_SIZE);
 }
 
 /// Write `avail.flags`. Only [`VIRTQ_AVAIL_F_NO_INTERRUPT`] is defined.
@@ -798,6 +813,20 @@ pub unsafe fn virtq_set_interrupts(vq: &mut Virtq, on: bool) {
     } else {
         virtq_set_avail_flags(vq, if on { 0 } else { VIRTQ_AVAIL_F_NO_INTERRUPT });
     }
+}
+
+/// Arm the next interrupt `events` completions from here, at most half the ring. `false`, the next one armed, where the device counts no
+/// events (EVENT_IDX was not negotiated). The caller re-checks the ring after arming, and polls: fewer completions raise nothing.
+#[inline]
+pub unsafe fn virtq_interrupt_after(vq: &mut Virtq, events: u16) -> bool {
+    if vq.avail.is_null() || !vq.event_idx || vq.num == 0 {
+        virtq_set_interrupts(vq, true);
+        return false;
+    }
+    let ahead = events.clamp(1, (vq.num / 2).max(1)) - 1;
+    core::ptr::write_volatile(used_event_ptr(vq), vq.last_used_idx.wrapping_add(ahead));
+    vq.clean(used_event_ptr(vq), 2);
+    true
 }
 
 /// Virtio-mmio doorbell for `queue_idx`. `io_wmb` orders the ring writes before the register write. [`virtq_publish`]'s fence does not.

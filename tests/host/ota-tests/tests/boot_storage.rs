@@ -6,7 +6,7 @@
 use azos_fs_tests::tmpfs::TmpFs;
 use azos_ota_tests::{floor, pure, update};
 use pure::*;
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::SeqCst};
 use std::sync::{Mutex, MutexGuard, Once};
 
 extern crate self as azos_fs;
@@ -31,15 +31,23 @@ impl<T> SpinLock<T> {
     pub fn lock(&self) -> MutexGuard<'_, T> {
         self.0.lock().unwrap()
     }
+    pub fn acquire(&self) -> MutexGuard<'_, T> {
+        self.lock()
+    }
     pub fn try_acquire(&self) -> Option<MutexGuard<'_, T>> {
         self.0.try_lock().ok()
     }
 }
 pub mod claim {
     pub use super::SpinLock as Claim;
+    pub use std::sync::MutexGuard as ClaimGuard;
 }
 
 fn crash_counter_reset() {}
+static DEV_BUILD: AtomicBool = AtomicBool::new(true);
+fn silent_loader_trusted() -> bool {
+    DEV_BUILD.load(SeqCst)
+}
 fn ota_current_platform() -> u8 {
     OTA_PLATFORM_QEMU
 }
@@ -48,10 +56,10 @@ fn trusted_keys() -> [u8; 32] {
 }
 mod secure_boot {
     pub fn secure_boot_recovery_fw_version() -> Option<u32> {
-        None
+        Some(3)
     }
-    pub fn hash_slot_image(_: u8) -> Option<([u8; 32], u32)> {
-        None
+    pub fn hash_slot_image(slot: u8) -> Option<([u8; 32], u32)> {
+        super::read(super::slots::ota_slot_path(slot), |b| (azos_crypto::sha256::sha256(b), b.len() as u32))
     }
 }
 #[cfg(feature = "key-rotation")]
@@ -82,20 +90,29 @@ fn read<T>(path: &[u8], parse: impl FnOnce(&[u8]) -> T) -> Option<T> {
     Some(parse(buf.get(..usize::try_from(n).ok()?)?))
 }
 
+/// The files a read of fails, by their place in [`META_FILES`].
+static UNREADABLE: AtomicU8 = AtomicU8::new(0);
+const META_FILES: [&[u8]; 3] = [OTA_META_PATH_A, OTA_META_PATH_B, OTA_META_PATH];
+
+fn read_meta<T>(i: usize, parse: impl FnOnce(FileRead, &[u8]) -> T) -> T {
+    if UNREADABLE.load(SeqCst) & 1 << i != 0 {
+        return parse(FileRead::Unreadable, &[]);
+    }
+    match read(META_FILES[i], <[u8]>::to_vec) {
+        Some(b) => parse(FileRead::Read(b.len()), &b),
+        None => parse(FileRead::Absent, &[]),
+    }
+}
 fn ota_read_boot_meta_records() -> (MetaFile, MetaFile) {
-    let record = |path: &[u8]| read(path, read_boot_meta_file).unwrap_or(MetaFile::Unusable);
-    (record(OTA_META_PATH_A), record(OTA_META_PATH_B))
+    (read_meta(0, boot_meta_file), read_meta(1, boot_meta_file))
 }
 fn read_plain_boot_meta() -> Option<BootMeta> {
     read(OTA_META_PATH, parse_boot_meta)
 }
 fn read_boot_meta_stored() -> BootMeta {
     let (a, b) = ota_read_boot_meta_records();
-    match ota_boot_meta_state(a, b) {
-        MetaState::Record(r) => r.meta,
-        MetaState::Refused => BootMeta::refused(),
-        MetaState::Nothing => read_plain_boot_meta().unwrap_or_else(BootMeta::default),
-    }
+    let new_volume = || read_meta(2, |r, b| ota_new_volume_pure(r, b, silent_loader_trusted()));
+    ota_stored_meta_pure(a, b, new_volume).unwrap_or_else(|_| BootMeta::refused())
 }
 
 #[repr(u8)]
@@ -166,6 +183,9 @@ impl FileSystem for Volume {
     fn write_at(&self, _: &InodeKey, _: u64, _: &[u8]) -> Result<usize, FsErr> {
         Err(FsErr::Io)
     }
+    fn write_inside(&self, _: &InodeKey, _: u64, _: &[u8]) -> Result<usize, FsErr> {
+        Err(FsErr::Io)
+    }
     fn write_all(&self, k: &InodeKey, bytes: &[u8]) -> Result<(), FsErr> {
         let plain = FILES
             .key_for(b"BOOTMETA")
@@ -190,12 +210,15 @@ fn reset() -> MutexGuard<'static, ()> {
         floor::install(&BACKEND, HELD.load(SeqCst));
     });
     FAULT.store(Fault::None as u8, SeqCst);
-    for path in [OTA_META_PATH_A, OTA_META_PATH_B, OTA_META_PATH] {
+    UNREADABLE.store(0, SeqCst);
+    for path in META_FILES {
         let _ = vfs_unlink(path);
     }
+    DEV_BUILD.store(true, SeqCst);
+    slots::ota_set_boot_entry(slots::BootEntry::Loader);
     slots::ota_set_loader_slot(Some(SLOT_A));
     assert!(slots::ota_boot_validate().recorded);
-    assert!(slots::ota_mark_boot_good());
+    assert!(slots::ota_mark_boot_good(None).confirmed());
     guard
 }
 
@@ -247,7 +270,7 @@ fn failed_writes_keep_mark_slot() {
             let count = slots::CFG_OTA_BOOT_COUNT.load(SeqCst);
             FAULT.store(fault as u8, SeqCst);
             if confirm {
-                assert!(!slots::ota_mark_boot_good());
+                assert_eq!(slots::ota_mark_boot_good(None), slots::BootMark::Refused);
             } else {
                 assert_eq!(
                     slots::ota_void_unconfirmed_boot(),
@@ -292,10 +315,485 @@ fn only_recorded_boot_good_advances() {
     ));
     assert_eq!(slots::ota_read_boot_meta().good, baseline);
     assert!(slots::ota_boot_validate().recorded);
-    assert!(slots::ota_mark_boot_good());
+    assert!(slots::ota_mark_boot_good(None).confirmed());
     assert_eq!(slots::ota_read_boot_meta().good, baseline + 1);
-    assert!(slots::ota_mark_boot_good());
+    assert!(slots::ota_mark_boot_good(None).confirmed());
     assert_eq!(slots::ota_read_boot_meta().good, baseline + 1);
+}
+
+const NOT_UP: BootHold<'static> = BootHold { component: "COMPMGR.ELF", why: "did not start" };
+const GONE: BootHold<'static> = BootHold { component: "COMPMGR.ELF", why: "is not running" };
+
+fn trial_on_b() -> slots::BootValidation {
+    let mut meta = slots::ota_read_boot_meta();
+    meta.active_slot = SLOT_B;
+    slots::ota_write_boot_meta(&meta).unwrap();
+    slots::ota_set_loader_slot(Some(SLOT_B));
+    let trial = slots::ota_boot_validate();
+    assert!(trial.recorded);
+    trial
+}
+
+/// Only a confirmed boot does what cannot be undone, and only a held one is asked again.
+///
+/// Mutant `boot-mark-refused-settles-all`.
+#[test]
+fn only_a_confirmed_boot_settles() {
+    use slots::BootMark::{Confirmed, Held, Refused};
+    for (mark, ran, last) in [(Confirmed, true, true), (Held, false, false), (Refused, false, true)] {
+        let mut did = false;
+        assert_eq!(mark.settles(|| did = true), last, "{mark:?}");
+        assert_eq!(did, ran, "{mark:?}");
+    }
+}
+
+#[test]
+fn refused_manager_rolls_back() {
+    let _guard = reset();
+    slots::fs_replace_file(OTA_SLOT_A_PATH, b"factory image").unwrap();
+    let trial = trial_on_b();
+    assert_eq!(slots::ota_mark_boot_good(Some(NOT_UP)), slots::BootMark::Held);
+    assert_eq!(slots::ota_read_boot_meta(), trial.meta);
+    assert!(slots::ota_boot_unconfirmed());
+    for _ in 1..trial.max_attempts {
+        assert_eq!(slots::ota_boot_validate().outcome, BootValidateOutcome::Normal);
+    }
+    assert_eq!(slots::ota_boot_validate().meta.active_slot, SLOT_A);
+}
+
+#[test]
+fn late_component_still_confirms() {
+    let _guard = reset();
+    slots::fs_replace_file(OTA_SLOT_A_PATH, b"factory image").unwrap();
+    let trial = trial_on_b();
+    for hold in [NOT_UP, NOT_UP, GONE, NOT_UP] {
+        assert_eq!(slots::ota_mark_boot_good(Some(hold)), slots::BootMark::Held);
+        assert_eq!(slots::ota_read_boot_meta(), trial.meta, "a held boot writes nothing");
+    }
+    assert!(slots::ota_mark_boot_good(None).confirmed());
+    let meta = slots::ota_read_boot_meta();
+    assert_eq!((meta.last_good, meta.active_slot, meta.boot_count), (SLOT_B, SLOT_B, 0));
+    assert!(!slots::ota_boot_unconfirmed());
+}
+
+#[test]
+fn first_boot_unconfirmed_updates() {
+    let _guard = reset();
+    for path in [OTA_META_PATH_A, OTA_META_PATH_B, OTA_META_PATH] {
+        let _ = vfs_unlink(path);
+    }
+    let first = slots::ota_boot_validate();
+    assert!(first.fresh && first.recorded);
+    assert_eq!(slots::ota_mark_boot_good(Some(NOT_UP)), slots::BootMark::Held);
+    assert_eq!(slots::ota_read_boot_meta(), first.meta);
+    for _ in 1..first.max_attempts {
+        assert_eq!(slots::ota_boot_validate().outcome, BootValidateOutcome::Normal);
+    }
+    let exhausted = slots::ota_boot_validate();
+    assert_eq!(exhausted.outcome, BootValidateOutcome::Exhausted);
+    assert_eq!(exhausted.meta.active_slot, SLOT_A);
+    assert_eq!(exhausted.meta.good, 0);
+    assert_eq!(slots::ota_boot_validate().outcome, BootValidateOutcome::Exhausted, "no loop: the count stays spent");
+    assert_eq!(slots::ota_recv_guard(), Ok(()), "safe mode is the way out: an install is accepted");
+}
+
+#[test]
+fn trial_without_fallback_replaceable() {
+    let _guard = reset();
+    let _ = vfs_unlink(OTA_SLOT_A_PATH);
+    let trial = trial_on_b();
+    assert_eq!(slots::ota_mark_boot_good(Some(NOT_UP)), slots::BootMark::Held);
+    for _ in 1..trial.max_attempts {
+        slots::ota_boot_validate();
+    }
+    let spent = slots::ota_boot_validate();
+    assert_eq!(spent.outcome, BootValidateOutcome::FallbackMissing);
+    assert_eq!((spent.meta.active_slot, spent.meta.last_good), (SLOT_B, SLOT_A));
+    assert_eq!(slots::ota_recv_guard(), Ok(()), "the trial protects no image");
+    slots::fs_replace_file(OTA_SLOT_A_PATH, b"factory image").unwrap();
+    assert_eq!(slots::ota_recv_guard(), Err(RecvRefusal::TrialPending), "with an image to return to the trial stays protected");
+}
+
+#[test]
+fn rollback_without_loader_ignores_file() {
+    let _guard = reset();
+    let _ = vfs_unlink(OTA_SLOT_A_PATH);
+    let mut meta = slots::ota_read_boot_meta();
+    meta.active_slot = SLOT_B;
+    meta.boot_count = slots::ota_boot_validate().max_attempts;
+    slots::ota_write_boot_meta(&meta).unwrap();
+    slots::ota_set_loader_slot(None);
+    let boot = slots::ota_boot_validate();
+    assert_eq!(boot.outcome, BootValidateOutcome::RolledBack);
+    assert_eq!(boot.meta.active_slot, SLOT_A);
+}
+
+#[test]
+fn missing_fallback_stays_unselected() {
+    let _guard = reset();
+    let _ = vfs_unlink(OTA_SLOT_B_PATH);
+    let mut meta = slots::ota_read_boot_meta();
+    meta.last_good = SLOT_B;
+    meta.boot_count = slots::ota_boot_validate().max_attempts;
+    slots::ota_write_boot_meta(&meta).unwrap();
+    let boot = slots::ota_boot_validate();
+    assert_eq!(boot.outcome, BootValidateOutcome::FallbackMissing);
+    assert_eq!(boot.meta.active_slot, SLOT_A);
+    assert!(ota_boot_exhausted(&boot.meta, boot.max_attempts));
+    assert_eq!(read_plain_boot_meta().unwrap().active_slot, SLOT_A);
+}
+
+#[test]
+fn late_failure_reaches_safe_mode() {
+    let _guard = reset();
+    let good = slots::ota_read_boot_meta();
+    for lost in 1..=OTA_DEFAULT_MAX_BOOT_ATTEMPTS {
+        assert_eq!(slots::ota_boot_validate().outcome, BootValidateOutcome::Normal);
+        assert!(slots::ota_mark_boot_good(None).confirmed());
+        assert!(slots::ota_fail_boot());
+        let meta = slots::ota_read_boot_meta();
+        assert_eq!((meta.boot_count, meta.last_good), (lost, SLOT_A));
+        assert_eq!(meta.min_fw_version, good.min_fw_version);
+        assert_eq!(slots::ota_void_unconfirmed_boot(), slots::VoidOutcome::NothingRecorded, "an orderly reboot keeps the count");
+    }
+    assert_eq!(slots::ota_boot_validate().outcome, BootValidateOutcome::Exhausted);
+}
+
+#[test]
+fn boot_without_loss_clears_count() {
+    let _guard = reset();
+    slots::ota_boot_validate();
+    assert!(slots::ota_mark_boot_good(None).confirmed());
+    assert!(slots::ota_fail_boot());
+    assert_eq!(slots::ota_boot_validate().prior_unconfirmed, 1);
+    assert!(slots::ota_mark_boot_good(None).confirmed());
+    assert_eq!(slots::ota_boot_validate().prior_unconfirmed, 0);
+}
+
+#[test]
+fn failed_boot_is_never_confirmed() {
+    let _guard = reset();
+    let trial = trial_on_b();
+    assert!(slots::ota_fail_boot());
+    for hold in [Some(NOT_UP), None] {
+        assert_eq!(slots::ota_mark_boot_good(hold), slots::BootMark::Refused);
+    }
+    assert_eq!(slots::ota_void_unconfirmed_boot(), slots::VoidOutcome::NothingRecorded);
+    assert_eq!(slots::ota_read_boot_meta(), trial.meta, "the trial's own mark stands");
+}
+
+#[test]
+fn unrecorded_failure_says_so() {
+    let _guard = reset();
+    FAULT.store(Fault::Write as u8, SeqCst);
+    assert!(!slots::ota_boot_validate().recorded);
+    assert!(!slots::ota_fail_boot(), "no counter would bound a reset");
+    let _guard = { drop(_guard); reset() };
+    slots::ota_boot_validate();
+    assert!(slots::ota_mark_boot_good(None).confirmed());
+    FAULT.store(Fault::Write as u8, SeqCst);
+    assert!(!slots::ota_fail_boot());
+}
+
+#[test]
+fn silent_loader_confirms_nothing() {
+    let _guard = reset();
+    slots::ota_set_loader_slot(None);
+    DEV_BUILD.store(false, SeqCst);
+    let before = switched_to(SLOT_A);
+    let (held, raised) = (HELD.load(SeqCst), raises());
+    assert_eq!(slots::ota_boot_validate().attested, RunningSlot::Unnamed(SLOT_A));
+    assert_eq!(slots::ota_mark_boot_good(None), slots::BootMark::Refused);
+    let after = slots::ota_read_boot_meta();
+    assert_eq!((floors(&after), after.boot_count), (floors(&before), 0));
+    assert_eq!((HELD.load(SeqCst), raises()), (held, raised));
+    let refused = update::SwitchError::Refused(update::Refusal::LoaderSlot);
+    assert_eq!(slots::ota_update_switch(0).err(), Some(slots::UpdateError::Switch(refused)));
+    assert_eq!(slots::ota_recv_guard(), Err(RecvRefusal::RecordNotRunning));
+    slots::ota_set_loader_slot(Some(SLOT_A));
+    assert_eq!(slots::ota_boot_validate().attested, RunningSlot::Attested(SLOT_A));
+    assert!(slots::ota_mark_boot_good(None).confirmed(), "a loader that names the slot is believed in any build");
+}
+
+#[test]
+fn silent_loader_trusted_in_development() {
+    let _guard = reset();
+    slots::ota_set_loader_slot(None);
+    assert_eq!(slots::ota_boot_validate().attested, RunningSlot::Unattested(SLOT_A));
+    assert!(slots::ota_mark_boot_good(None).confirmed());
+}
+
+#[test]
+fn failure_spares_a_later_install() {
+    let _guard = reset();
+    slots::ota_boot_validate();
+    assert!(slots::ota_mark_boot_good(None).confirmed());
+    slots::ota_commit_kernel_install(SLOT_B, 2, Some(2), 10, 20).unwrap();
+    let installed = slots::ota_read_boot_meta();
+    assert!(slots::ota_fail_boot());
+    assert_eq!(slots::ota_read_boot_meta(), installed, "the image just installed has not failed");
+}
+
+/// A confirmed boot of slot A with raised floors.
+fn confirmed_with_floors() -> BootMeta {
+    switched_to(SLOT_A);
+    assert!(slots::ota_boot_validate().recorded);
+    assert!(slots::ota_mark_boot_good(None).confirmed());
+    slots::ota_read_boot_meta()
+}
+
+#[test]
+fn raised_floor_survives_lost_copy() {
+    for lost in [0, 1] {
+        let _guard = reset();
+        let before = confirmed_with_floors();
+        assert_ne!(before.min_fw_version, 0);
+        UNREADABLE.store(1 << lost, SeqCst);
+        assert_eq!(slots::ota_read_boot_meta(), before, "file {lost} cannot be read: the other holds as much");
+        UNREADABLE.store(0, SeqCst);
+        slots::fs_replace_file(META_FILES[lost], b"damaged").unwrap();
+        assert_eq!(slots::ota_read_boot_meta(), before, "file {lost} is damaged");
+        assert!(slots::ota_boot_validate().recorded, "and the next write replaces it");
+    }
+}
+
+/// The switch raises `min_issued` through [`slots::ota_commit_slot_choice`], which writes once unless a floor rose.
+/// **Canary:** `update-canary-floor-one-copy`.
+#[test]
+fn issued_floor_survives_lost_copy() {
+    for lost in [0, 1] {
+        let _guard = reset();
+        let mut meta = slots::ota_read_boot_meta();
+        meta.active_slot = SLOT_B;
+        meta.min_issued += 5;
+        slots::ota_commit_slot_choice(&meta).unwrap();
+        UNREADABLE.store(1 << lost, SeqCst);
+        assert_eq!(slots::ota_read_boot_meta(), meta, "file {lost} is lost: the other holds the floor and the slot");
+    }
+}
+
+/// A record that raises nothing is written once, and leaves the one before it.
+#[test]
+fn unraised_record_is_written_once() {
+    let _guard = reset();
+    let seqs = || {
+        let (a, b) = ota_read_boot_meta_records();
+        [a, b].map(|f| f.record().map_or(0, |r| r.seq))
+    };
+    let mut meta = slots::ota_read_boot_meta();
+    // The read may lift the epoch floor to the hardware's: that raise is stored first.
+    slots::ota_write_boot_meta(&meta).unwrap();
+    let before = seqs();
+    meta.boot_count += 1;
+    slots::ota_write_boot_meta(&meta).unwrap();
+    let after = seqs();
+    assert_eq!((0..2).filter(|&i| before[i] != after[i]).count(), 1);
+    meta.min_key_seq += 1;
+    slots::ota_write_boot_meta(&meta).unwrap();
+    assert_eq!((0..2).filter(|&i| seqs()[i] != after[i]).count(), 2);
+}
+
+/// Every way both records can be lost, the plain file left as the last write made it.
+fn lose_records(how: usize) {
+    match how {
+        0 => UNREADABLE.store(0b011, SeqCst),
+        1 => META_FILES[..2].iter().for_each(|f| slots::fs_replace_file(f, b"damaged").unwrap()),
+        2 => META_FILES[..2].iter().for_each(|f| assert!(vfs_unlink(f).is_ok())),
+        _ => {
+            UNREADABLE.store(0b001, SeqCst);
+            slots::fs_replace_file(META_FILES[1], b"damaged").unwrap();
+        }
+    }
+}
+
+#[test]
+fn lost_records_fail_closed() {
+    for how in 0..4 {
+        let _guard = reset();
+        slots::ota_set_loader_slot(None);
+        let before = confirmed_with_floors();
+        let (held, raised) = (HELD.load(SeqCst), raises());
+        lose_records(how);
+        let lost = slots::ota_read_boot_meta();
+        assert!(lost.refused, "{how}");
+        assert!(lost.min_fw_version > before.min_fw_version && lost.min_sec_epoch > before.min_sec_epoch, "{how}");
+        let boot = slots::ota_boot_validate();
+        assert!(!boot.recorded && !boot.fresh, "{how}");
+        assert_eq!(slots::ota_mark_boot_good(None), slots::BootMark::Refused, "{how}");
+        assert_eq!(slots::ota_recv_guard(), Err(RecvRefusal::NoRecord), "{how}");
+        assert_eq!(slots::ota_update_switch(0).err(), Some(slots::UpdateError::Record), "{how}");
+        assert_eq!((HELD.load(SeqCst), raises()), (held, raised), "{how}");
+        assert!(slots::ota_read_boot_meta().refused, "{how}: nothing wrote a new record over the loss");
+    }
+}
+
+#[test]
+fn deleted_records_not_new_volume() {
+    const FACTORY: &[u8] = b"format=1\nfactory=1\nactive_slot=a\nboot_count=0\nlast_good=a\n";
+    let _guard = reset();
+    DEV_BUILD.store(false, SeqCst);
+    let clear = || META_FILES.iter().for_each(|f| { let _ = vfs_unlink(f); });
+    clear();
+    assert!(slots::ota_read_boot_meta().refused, "an empty volume proves nothing outside a development build");
+    slots::fs_replace_file(OTA_META_PATH, FACTORY).unwrap();
+    let first = slots::ota_boot_validate();
+    assert!(first.fresh && first.recorded);
+    assert!(slots::ota_mark_boot_good(None).confirmed());
+    for dev in [false, true] {
+        DEV_BUILD.store(dev, SeqCst);
+        lose_records(2);
+        assert!(slots::ota_read_boot_meta().refused, "the projection a boot wrote is no factory file");
+        slots::fs_replace_file(OTA_META_PATH, FACTORY).unwrap();
+        assert!(slots::ota_boot_validate().recorded);
+        assert!(slots::ota_mark_boot_good(None).confirmed());
+    }
+}
+
+#[test]
+fn lost_record_steers_once() {
+    for loader in [SLOT_A, SLOT_B] {
+        let _guard = reset();
+        slots::ota_set_loader_slot(Some(loader));
+        assert!(!slots::ota_lost_record_steers(&slots::ota_boot_validate()), "the record is there, whatever it names");
+        lose_records(0);
+        assert!(slots::ota_lost_record_steers(&slots::ota_boot_validate()));
+        assert!(slots::persist_recovery_steer());
+        assert!(!slots::ota_lost_record_steers(&slots::ota_boot_validate()), "the loader could not start recovery: no loop");
+        slots::ota_set_loader_slot(Some(SLOT_R));
+        assert!(!slots::ota_lost_record_steers(&slots::ota_boot_validate()), "recovery is running");
+    }
+}
+
+#[test]
+fn lost_record_needs_a_loader() {
+    let _guard = reset();
+    lose_records(0);
+    slots::ota_set_loader_slot(None);
+    for dev in [false, true] {
+        DEV_BUILD.store(dev, SeqCst);
+        assert!(!slots::ota_lost_record_steers(&slots::ota_boot_validate()), "nobody reads the file: a reset changes nothing");
+    }
+}
+
+#[cfg(not(feature = "key-rotation"))]
+#[test]
+fn recovery_repairs_lost_records() {
+    let _guard = reset();
+    slots::ota_boot_validate();
+    assert_eq!(slots::ota_repair_boot_meta(), Err(RepairRefusal::NotRefused));
+    lose_records(1);
+    slots::ota_boot_validate();
+    assert_eq!(slots::ota_repair_boot_meta(), Err(RepairRefusal::NotRecovery), "slot A does not repair");
+    slots::ota_set_loader_slot(Some(SLOT_R));
+    slots::ota_boot_validate();
+    let repaired = slots::ota_repair_boot_meta().unwrap();
+    assert_eq!((repaired.min_fw_version, repaired.active_slot), (3, SLOT_R));
+    assert!(!slots::ota_read_boot_meta().refused);
+}
+
+const EMBEDDED: &[u8] = b"the kernel BOOTX64.EFI carries";
+
+/// The boot entry carries `EMBEDDED`; the volume's slots hold these files.
+fn own_kernel(slot_a: &[u8], slot_b: &[u8]) {
+    slots::fs_replace_file(OTA_SLOT_A_PATH, slot_a).unwrap();
+    slots::fs_replace_file(OTA_SLOT_B_PATH, slot_b).unwrap();
+    slots::ota_set_loader_slot(None);
+    slots::ota_set_boot_entry(slots::BootEntry::OwnKernel(Some(azos_crypto::sha256::sha256(EMBEDDED))));
+}
+
+/// The record a switch to `slot` leaves: active, on trial, with signed numbers above both floors.
+fn switched_to(slot: u8) -> BootMeta {
+    let mut meta = slots::ota_read_boot_meta();
+    meta.active_slot = slot;
+    meta.boot_count = 0;
+    (meta.authenticated_fw_version_a, meta.authenticated_fw_version_b) = (meta.min_fw_version + 5, meta.min_fw_version + 5);
+    (meta.sec_epoch_a, meta.sec_epoch_b) = (meta.min_sec_epoch + 5, meta.min_sec_epoch + 5);
+    slots::ota_write_boot_meta(&meta).unwrap();
+    meta
+}
+
+fn floors(meta: &BootMeta) -> (u8, u32, u32, u32) {
+    (meta.last_good, meta.good, meta.min_fw_version, meta.min_sec_epoch)
+}
+
+#[test]
+fn own_kernel_in_slot_confirms() {
+    let _guard = reset();
+    own_kernel(EMBEDDED, b"another kernel");
+    let before = switched_to(SLOT_A);
+    let boot = slots::ota_boot_validate();
+    assert_eq!(boot.attested, RunningSlot::Attested(SLOT_A));
+    assert!(slots::ota_mark_boot_good(None).confirmed());
+    let after = slots::ota_read_boot_meta();
+    assert_eq!((after.last_good, after.boot_count), (SLOT_A, 0));
+    assert_eq!(after.min_fw_version, before.authenticated_fw_version_a);
+}
+
+#[test]
+fn update_never_booted_unconfirmed() {
+    let _guard = reset();
+    own_kernel(EMBEDDED, b"the update");
+    let before = switched_to(SLOT_B);
+    let (held, raised) = (HELD.load(SeqCst), raises());
+    let boot = slots::ota_boot_validate();
+    assert_eq!(boot.attested, RunningSlot::Mismatch { loader: SLOT_A, record: SLOT_B });
+    assert_eq!(boot.running_slot, SLOT_A);
+    assert_eq!(slots::ota_mark_boot_good(None), slots::BootMark::Refused);
+    assert_eq!(floors(&slots::ota_read_boot_meta()), floors(&before));
+    assert_eq!((HELD.load(SeqCst), raises()), (held, raised));
+    for _ in 1..boot.max_attempts {
+        slots::ota_boot_validate();
+    }
+    assert_eq!(slots::ota_boot_validate().outcome, BootValidateOutcome::RolledBack);
+    assert_eq!(slots::ota_boot_validate().attested, RunningSlot::Attested(SLOT_A), "the record is back on what runs");
+}
+
+#[test]
+fn unnamed_kernel_never_confirms() {
+    for digest in [Some(azos_crypto::sha256::sha256(EMBEDDED)), None] {
+        let _guard = reset();
+        own_kernel(b"an older kernel", b"the update");
+        slots::ota_set_boot_entry(slots::BootEntry::OwnKernel(digest));
+        for record in [SLOT_A, SLOT_B] {
+            let before = switched_to(record);
+            let (held, raised) = (HELD.load(SeqCst), raises());
+            assert_eq!(slots::ota_boot_validate().attested, RunningSlot::Unnamed(record));
+            assert_eq!(slots::running_slot(), None);
+            assert_eq!(slots::ota_mark_boot_good(None), slots::BootMark::Refused);
+            let after = slots::ota_read_boot_meta();
+            assert_eq!((floors(&after), after.active_slot), (floors(&before), record));
+            assert_eq!(after.boot_count, 0, "a boot that came up is no crash");
+            assert_eq!((HELD.load(SeqCst), raises()), (held, raised));
+        }
+    }
+}
+
+#[test]
+fn unnamed_crash_loop_ends_safe() {
+    let _guard = reset();
+    own_kernel(b"an older kernel", b"the update");
+    let first = slots::ota_boot_validate();
+    assert_eq!(slots::ota_mark_boot_good(Some(NOT_UP)), slots::BootMark::Held);
+    for _ in 1..first.max_attempts {
+        assert_eq!(slots::ota_boot_validate().outcome, BootValidateOutcome::Normal);
+    }
+    assert_eq!(slots::ota_boot_validate().outcome, BootValidateOutcome::Exhausted);
+}
+
+#[test]
+fn own_kernel_refuses_installs() {
+    let _guard = reset();
+    own_kernel(EMBEDDED, b"another kernel");
+    assert!(slots::ota_boot_validate().recorded);
+    assert!(slots::ota_mark_boot_good(None).confirmed());
+    let before = slots::ota_read_boot_meta();
+    assert_eq!(slots::ota_recv_guard(), Err(RecvRefusal::OwnKernel));
+    assert_eq!(slots::ota_commit_kernel_install(SLOT_B, 2, Some(2), 10, 20), Err(RecvRefusal::OwnKernel));
+    let refused = update::SwitchError::Refused(update::Refusal::LoaderSlot);
+    assert_eq!(slots::ota_update_switch(0).err(), Some(slots::UpdateError::Switch(refused)));
+    assert_eq!(slots::ota_read_boot_meta(), before);
+    slots::ota_set_boot_entry(slots::BootEntry::Loader);
+    assert_eq!(slots::ota_recv_guard(), Ok(()), "a loader that reads the slots boots what is installed");
 }
 
 fn raises() -> u32 {
@@ -314,7 +812,7 @@ fn confirm_commits_the_verified_epoch() {
     meta.sec_epoch_a = planted;
     slots::ota_write_boot_meta(&meta).unwrap();
     let before = raises();
-    assert!(slots::ota_mark_boot_good());
+    assert!(slots::ota_mark_boot_good(None).confirmed());
     assert_eq!(HELD.load(SeqCst), verified, "the hardware took the epoch the boot verified");
     assert_eq!(raises(), before + 1);
 }
@@ -330,11 +828,11 @@ fn forged_floor_never_reaches_backend() {
     meta.min_sec_epoch = held + 40;
     slots::ota_write_boot_meta(&meta).unwrap();
     let before = raises();
-    assert!(slots::ota_mark_boot_good());
+    assert!(slots::ota_mark_boot_good(None).confirmed());
     assert_eq!((HELD.load(SeqCst), raises()), (held, before), "a boot that verified nothing raises nothing");
     assert!(slots::ota_boot_validate().recorded);
     slots::ota_retain_verified_epoch(SLOT_B, held + 5);
-    assert!(slots::ota_mark_boot_good());
+    assert!(slots::ota_mark_boot_good(None).confirmed());
     assert_eq!((HELD.load(SeqCst), raises()), (held, before), "the epoch kept for another slot is not this slot's");
 }
 

@@ -9,8 +9,14 @@ use azos_idl::IdlError;
 use azos_devhost::hosted;
 use azos_devhost::row::Hosted;
 pub use azos_devhost::caller::{caller, device_moved, Caller};
-#[cfg(all(test, feature = "use-robot"))]
+#[cfg(all(test, feature = "camera"))]
 pub use azos_devhost::caller::COPY_WITH_TABLE_FREE;
+
+/// [`admit`] for the register word of the call: a word that is no handle is `Stale`.
+pub fn admit_word(key: u16, tid: u32, w: u64, header: u64) -> Result<Caller, azos_caps::cap::CapError> {
+    let h = crate::caps::open_handle(tid, w).map_err(|_| azos_caps::cap::CapError::Stale)?;
+    admit(key, tid, h.to_word(), header)
+}
 
 /// [`caller`], for the call whose request begins with the header word `header`
 /// (`azos_idl::header`): `None` too when the capability's `OP_MASK` does not
@@ -24,8 +30,8 @@ pub use azos_devhost::caller::COPY_WITH_TABLE_FREE;
 /// file protocol's `NODE_*`, all above 63) cannot be attenuated by one, and a
 /// masked capability to it is refused whole. A mask by the op's class is the
 /// follow-up when such an interface is hosted.
-pub fn admit(key: u16, tid: u32, ep_raw: u32, header: u64) -> Result<Caller, azos_caps::cap::CapError> {
-    let h = CapHandle(ep_raw);
+pub fn admit(key: u16, tid: u32, ep_raw: azos_abi::cap::HandleWord, header: u64) -> Result<Caller, azos_caps::cap::CapError> {
+    let h = CapHandle::from_word(ep_raw).unwrap_or(azos_abi::cap::CAP_NULL);
     let op = azos_idl::header_op(header);
     // One read of the table for the mask, the charge and the caller.
     let who = azos_caps::cap_store::read_table(tid, |t| {
@@ -33,7 +39,10 @@ pub fn admit(key: u16, tid: u32, ep_raw: u32, header: u64) -> Result<Caller, azo
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
         };
-        if v.ops != u64::MAX && (op == 0 || op >= 64 || v.ops >> op & 1 == 0) {
+        if !v.endpoint {
+            return Some(Err(azos_caps::cap::CapError::WrongKind));
+        }
+        if !v.admits(op) {
             return Some(Err(azos_caps::cap::CapError::MissingPerms));
         }
         let ext = v.ext;
@@ -49,20 +58,22 @@ pub fn admit(key: u16, tid: u32, ep_raw: u32, header: u64) -> Result<Caller, azo
             }
             note_stale_stop(tid);
         }
-        // The quota is spent here, where the op is known: an op the IDL
-        // declares idempotent takes nothing, and an interface whose effects
-        // are charged one by one (`per_effect`) takes nothing for the call.
-        // Everything else takes one use. Asked only of a capability whose
-        // warrant has a gate, and the table row is looked up only then.
-        if v.gated {
-            let idempotent = || row(key).is_some_and(|r| (r.idempotent)(op));
-            if let Err(e) = t.charge_hosted_gated(h, idempotent, || per_effect(key, op)) {
-                return Some(Err(e));
-            }
-        }
-        Some(Ok(Caller { tid, badge: ext.badge, rights: v.rights, ep: ep_raw }))
+        Some(Ok((Caller { tid, badge: ext.badge, rights: v.rights, ep: ep_raw }, v.gated)))
     });
-    let who = who.flatten().unwrap_or(Err(azos_caps::cap::CapError::Stale));
+    // The quota is spent here, where the op is known: an op the IDL declares
+    // idempotent takes nothing, and an interface whose effects are charged one
+    // by one (`per_effect`) takes nothing for the call. Under the table's lock:
+    // a free that reused the caveat block would charge another capability.
+    let who = match who.flatten() {
+        Some(Ok((caller, true))) => {
+            let idempotent = || row(key).is_some_and(|r| (r.idempotent)(op));
+            let charged = azos_caps::cap_store::with_table(tid, |t| t.charge_hosted_gated(h, idempotent, || per_effect(key, op)));
+            charged.unwrap_or(Err(azos_caps::cap::CapError::Stale)).map(|()| caller)
+        }
+        Some(Ok((caller, false))) => Ok(caller),
+        Some(Err(e)) => Err(e),
+        None => Err(azos_caps::cap::CapError::Stale),
+    };
     if let Err(e) = who {
         crate::handlers::note_typed_denial_for(tid, azos_abi::cap::ty::ENDPOINT, e);
     }
@@ -79,27 +90,27 @@ fn stop_capable(key: u16, op: u16) -> bool {
 }
 
 /// A call through a capability of a device as it was went ahead because it can
-/// be a stop: recorded (`cap-denial`, verdict `Admit`: the numbers are the
-/// endpoint kind and the stale code, and a 1 for "let through").
+/// be a stop: recorded (`cap-denial`, verdict `Admit`).
 fn note_stale_stop(tid: u32) {
     azos_decision::record(
         azos_decision::Rule::CapDenial,
         azos_decision::Verdict::Admit,
         tid,
-        [azos_abi::cap::ty::ENDPOINT.denial_code() as u64, azos_caps::cap::CapError::Stale.code() as u64, 1],
+        [azos_abi::cap::ty::ENDPOINT.denial_code() as u64, azos_decision::numbers::DenialWhy::StaleStop.code(), 0],
     );
 }
 
 /// What a call answers when [`admit`] refused it: `-ECAPSTALE` for a
 /// capability that is stale, revoked, spent (a count) or names a device that
-/// was initialised again, `-EAGAIN` for a window quota that is spent for now,
+/// was initialised again, `Quota` for a window quota that is spent for now,
+/// `Contained` for a use containment holds back,
 /// `otherwise` for every other refusal (the answer
 /// each call site gave before).
 pub fn refusal_code(e: azos_caps::cap::CapError, otherwise: i64) -> i64 {
     match e {
         azos_caps::cap::CapError::Stale | azos_caps::cap::CapError::Revoked => azos_abi::error::Status::CapStale.to_syscall_ret(),
-        // A window's budget that is spent: try again in the next window.
-        azos_caps::cap::CapError::Contained => azos_abi::error::Status::Again.to_syscall_ret(),
+        azos_caps::cap::CapError::Spent | azos_caps::cap::CapError::OverQuota => azos_abi::error::Status::Quota.to_syscall_ret(),
+        azos_caps::cap::CapError::Contained => azos_abi::error::Status::Contained.to_syscall_ret(),
         _ => otherwise,
     }
 }
@@ -162,7 +173,7 @@ const HOSTED: &[Hosted] = {
         hosted!(k::MEMCTL, MemCtlIdl, crate::memctl::Server),
         hosted!(k::KEYS, KeysIdl, crate::keys::Server),
         azos_devhost::authority_host::ROW,
-        #[cfg(feature = "use-robot")]
+        #[cfg(feature = "camera")]
         azos_devhost::frame_host::ROW,
         azos_devhost::volume_host::ROW,
         #[cfg(feature = "virtio-snd")]

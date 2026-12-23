@@ -5,6 +5,8 @@
 mod host;
 #[path = "../../../../userspace/services/toolbox/src/ntp.rs"]
 mod ntp_view;
+#[path = "../../../../userspace/services/toolbox/src/clock_cmd.rs"]
+mod clock_cmd;
 
 use azos_devif::clock::{SOURCE_NTP, STATE_SYNCED, STATE_UNSET};
 use azos_devif::{Address, ClockStatus, NtpStatus};
@@ -80,4 +82,17 @@ fn the_report_after_a_sync_names_the_server_the_exchange_and_the_discipline() {
     let mut s = String::new();
     ntp_view::write_report(&mut s, &ntp, Some(&unset)).unwrap();
     assert!(s.ends_with("clock unset: source none, frequency +0 ppb, phase +0 ns, 0 steps, 0 samples refused\n"), "{s}");
+}
+
+/// `clock step` takes decimal unix seconds and nothing else: a sign, a unit, a space, an empty argument or a number past `u64` is a usage error, never a guess.
+/// **Canary.** Let `parse_secs` saturate on overflow: `18446744073709551616` reads as `u64::MAX`.
+#[test]
+fn clock_step_takes_unix_seconds() {
+    assert_eq!(clock_cmd::parse_secs(b"1789257600"), Some(1_789_257_600));
+    assert_eq!(clock_cmd::parse_secs(b"0"), Some(0));
+    assert_eq!(clock_cmd::parse_secs(b"18446744073709551615"), Some(u64::MAX));
+    for bad in [&b""[..], b"-1", b"+1", b"1e9", b"1 ", b" 1", b"0x10", b"18446744073709551616", b"99999999999999999999999"] {
+        assert_eq!(clock_cmd::parse_secs(bad), None, "{:?}", String::from_utf8_lossy(bad));
+    }
+    assert_eq!(clock_cmd::why(azos_devif::outcome::BAD_ARGUMENT), b"the clock cannot hold that time");
 }

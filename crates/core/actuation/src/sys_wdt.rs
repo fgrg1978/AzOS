@@ -4,17 +4,41 @@
 
 use core::sync::atomic::Ordering;
 use azos_records::kprintln;
+use azos_time::TIMER_FREQ;
 
 use crate::watchdog::TICK_COUNT;
 
 azos_common::ro_hook! {
-    /// OTA boot-good mark, delay in [`BOOT_GOOD_DELAY_S`]. Uninstalled, the task never marks. Installed, it marks once on the first pass after `delay_s` seconds of uptime. Until then BOOTMETA `boot_count` is never reset.
-    static BOOT_GOOD_HOOK: fn();
+    /// OTA boot-good mark, delay in [`BOOT_GOOD_DELAY_S`]. Uninstalled, the task never marks. Installed, it asks on the first pass after `delay_s` seconds of uptime and again once a second until it answers `true` (settled: confirmed, or refused for good). Until then BOOTMETA `boot_count` is never reset.
+    static BOOT_GOOD_HOOK: fn() -> bool;
 }
 azos_common::ro_hook! {
     /// Closed capability-denial summaries, written before each pass's flush. A flood that stopped has no further denial to close its window.
     static DENIAL_FLUSH_HOOK: fn();
 }
+azos_common::ro_hook! {
+    /// Has a periodic row's output gone stale (`now` in timer ticks)? Atomics only: runs in every pass.
+    static STALE_OUTPUT_DUE: fn(u64) -> bool;
+}
+azos_common::ro_hook! {
+    /// Drive the stale rows to their safe state: bus I/O, so it runs on the flusher ([`logger::logger_defer_io`]), never in the pass.
+    static STALE_OUTPUT_APPLY: fn();
+}
+static STALE_OUTPUT_QUEUED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Install the stale-output watch of periodic rows: `due` is asked each pass, `apply` runs on the flusher when it says so.
+pub fn set_stale_output_hooks(due: fn(u64) -> bool, apply: fn()) {
+    STALE_OUTPUT_DUE.set(due);
+    STALE_OUTPUT_APPLY.set(apply);
+}
+
+fn stale_output_job() {
+    if let Some(apply) = STALE_OUTPUT_APPLY.get() {
+        apply();
+    }
+    STALE_OUTPUT_QUEUED.store(false, core::sync::atomic::Ordering::Release);
+}
+
 /// What a hung-task or stuck-CPU report does besides the warning and the record (Kconfig `HUNG_ACTION`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum HungAction {
@@ -46,10 +70,13 @@ static HUNG: azos_sched::hung::Hung = azos_sched::hung::Hung::new();
 
 /// One detector pass at timebase `now`. Timeouts are milliseconds. Returns how many findings there were.
 pub fn hung_pass(h: &azos_sched::hung::Hung, now: u64, task_ms: u64, cpu_ms: u64, action: HungAction) -> u32 {
-    let per_ms = (azos_time::TIMER_FREQ / 1000).max(1);
+    let per_ms = (TIMER_FREQ / 1000).max(1);
     let mut found = 0;
     SCANS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    h.scan(now, task_ms.saturating_mul(per_ms), cpu_ms.saturating_mul(per_ms), |f| {
+    let reader = azos_console::uart::INPUT_READER.load(Ordering::Acquire);
+    let input_wait = |slot, tid| reader != 0 && azos_console::uart::CONSOLE_RX.owner() == reader
+        && azos_ipc::ep_queue::waiting_for_input(slot, tid, reader);
+    h.scan(now, task_ms.saturating_mul(per_ms), cpu_ms.saturating_mul(per_ms), input_wait, |f| {
         hung_report(&f, action, per_ms);
         found += 1;
     });
@@ -63,9 +90,35 @@ pub fn canary_skip_action() {
     SKIP_ACTION.store(true, core::sync::atomic::Ordering::Relaxed);
 }
 
+/// `, owner tid T` on a call finding; nothing on the others.
+struct OwnerTid(Option<u32>);
+
+impl core::fmt::Display for OwnerTid {
+    fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.0 {
+            Some(tid) => write!(out, ", owner tid {}", tid),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The stop of a fault this task found. Its latch outlives a reset.
+fn fault_stop(source: u8, detail: u32) -> crate::fault_stop::Outcome {
+    crate::fault_stop::stop(crate::fault_stop::Fault { source, detail, durable: true })
+}
+
+fn said(outcome: crate::fault_stop::Outcome) -> &'static str {
+    match outcome {
+        crate::fault_stop::Outcome::Landing { .. } => "in the air: landing, latched once down",
+        _ => "motors stopped, envelope latched",
+    }
+}
+
 fn hung_report(f: &azos_sched::hung::Finding, action: HungAction, per_ms: u64) {
     use azos_sched::hung::Kind;
     let waited_ms = f.waited / per_ms;
+    // Printed only: the owner a call names may be an idle shell, so it never drives the action.
+    let owner = (f.kind == Kind::Call).then(|| azos_ipc::fastcall::call_owner_of(f.slot)).flatten();
     let culprit = f.culprit.or_else(|| {
         let server = azos_ipc::fastcall::call_server_of(f.slot).filter(|_| f.kind == Kind::Call)?;
         azos_sched::tid_for_idx(server)
@@ -76,8 +129,9 @@ fn hung_report(f: &azos_sched::hung::Finding, action: HungAction, per_ms: u64) {
         Kind::Cpu => ("cpu in the kernel with no progress", 1 << 31),
     };
     azos_records::kwarn!(
-        "[HUNG] {} {}: {} ms, culprit tid {}, detail {:#x}, action {:?}",
-        what, f.subject, waited_ms, culprit.unwrap_or(0), f.detail, action
+        "[HUNG] {} {}: {} ms, culprit tid {}{}, detail {:#x}, action {:?}",
+        what, f.subject, waited_ms, culprit.unwrap_or(0),
+        OwnerTid((f.kind == Kind::Call).then(|| owner.unwrap_or(0))), f.detail, action
     );
     let acted = match action {
         _ if SKIP_ACTION.load(core::sync::atomic::Ordering::Relaxed) => HungAction::None,
@@ -90,12 +144,9 @@ fn hung_report(f: &azos_sched::hung::Finding, action: HungAction, per_ms: u64) {
             _ => HungAction::None,
         },
         HungAction::SafeStop => {
-            // The detector reports a hang once. A new hang on a held latch re-arms it (`estop_stop`). A persisting one does nothing.
+            // The detector reports a hang once. A new hang on a held latch re-arms it. A persisting one does nothing.
             let detail = f.subject | mark;
-            if crate::estop::estop_stop(crate::estop::ESTOP_ACTION_HANG, detail) {
-                let _ = crate::logger::log_safety_violation_durable(
-                    crate::logger::SAFETY_ESTOP, crate::estop::ESTOP_ACTION_HANG, detail);
-            }
+            let _ = fault_stop(crate::estop::ESTOP_ACTION_HANG, detail);
             HungAction::SafeStop
         }
     };
@@ -113,6 +164,12 @@ fn hung_report(f: &azos_sched::hung::Finding, action: HungAction, per_ms: u64) {
 
 /// Seconds after boot the mark waits for ([`set_boot_good_hook`]).
 static BOOT_GOOD_DELAY_S: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static BOOT_GOOD_ASK: crate::boot_good_ask::BootGoodAsk = crate::boot_good_ask::BootGoodAsk::new();
+
+/// The flusher's end of the boot-good ask: block I/O the watchdog must not do.
+fn boot_good_job() {
+    BOOT_GOOD_ASK.done(BOOT_GOOD_HOOK.get().is_some_and(|ask| ask()));
+}
 
 /// Install the denial windows' pass ([`DENIAL_FLUSH_HOOK`]).
 pub(crate) fn set_denial_flush_hook(flush: fn()) {
@@ -120,7 +177,7 @@ pub(crate) fn set_denial_flush_hook(flush: fn()) {
 }
 
 /// Install the OTA boot-good mark. Called once, before `system_wdt_task` is spawned.
-pub fn set_boot_good_hook(delay_s: u32, mark: fn()) {
+pub fn set_boot_good_hook(delay_s: u32, mark: fn() -> bool) {
     BOOT_GOOD_DELAY_S.store(delay_s, core::sync::atomic::Ordering::Relaxed);
     BOOT_GOOD_HOOK.set(mark);
 }
@@ -133,14 +190,13 @@ pub fn system_wdt_task(_: usize) {
     kprintln!("[WDT] Phase 16 system watchdog running");
     let mut last_tick    = TICK_COUNT.load(Ordering::Relaxed);
     let mut frozen_count = 0u32;
-    let mut boot_good_marked = false;
     let mut tick_source_reported = false;
     // Delay is `azos_time::now()` / `TIMER_FREQ` (`mtime` on RISC-V, `CNTVCT_EL0` on aarch64). `TICK_COUNT` is one global every hart increments, so ticks per hz is not wall seconds.
     let boot_start_count = azos_time::now();
 
     loop {
         // One pass per `WDT_PASS_MS` on a scheduler timer. A yield spin would starve the hart at RT priority.
-        let check_interval = azos_time::TIMER_FREQ * azos_limits::WDT_PASS_MS as u64 / 1000;
+        let check_interval = TIMER_FREQ * azos_limits::WDT_PASS_MS as u64 / 1000;
         let check_start = azos_time::now();
         azos_sched::task_block(azos_sched::WaitReason::Timer(
             check_start + check_interval));
@@ -152,18 +208,16 @@ pub fn system_wdt_task(_: usize) {
         crate::safe_state::sweep(azos_time::now());
         #[cfg(feature = "effect-spec")]
         crate::effect_spec::sweep(azos_time::now());
+        crate::estop::say_stall();
 
         // Stack canary check.
         let (ok, total) = azos_sched::stack_canary_check();
         if crate::estop::stack_overflow_needs_latch(ok, total, crate::estop::estop_is_active()) {
             // Latch, not a bare motor stop: `motor_envelope` refuses commands only while the e-stop holds, and the next `rt_motor_task` tick would rewrite the wheels.
-            azos_records::kerr!("[WDT] STACK OVERFLOW: {}/{} canaries intact — motors stopped, envelope latched",
-                ok, total);
-            crate::gate::latch_and_stop();
-            let _ = crate::logger::log_safety_violation_durable(
-                crate::logger::SAFETY_ESTOP,
-                crate::estop::ESTOP_ACTION_STACK_OVERFLOW,
-                (total - ok) as u32);
+            let outcome = fault_stop(crate::estop::ESTOP_ACTION_STACK_OVERFLOW, (total - ok) as u32);
+            if outcome.is_new() {
+                azos_records::kerr!("[WDT] STACK OVERFLOW: {}/{} canaries intact — {}", ok, total, said(outcome));
+            }
         }
 
         // Three stalls on hardware. QEMU TCG can wall-stall several yields with no timer fault, so that threshold is 200.
@@ -195,13 +249,12 @@ pub fn system_wdt_task(_: usize) {
                 }
                 if frozen_count == WDT_FROZEN_THRESHOLD {
                     // stack-canary branch: latch, not a bare `motor_stop` the next control tick undoes.
-                    azos_records::kerr!("[WDT] Timer FROZEN after {} stalls — SAFE STOP, envelope latched",
-                              frozen_count);
-                    crate::gate::latch_and_stop();
-                    let _ = crate::logger::log_safety_violation_durable(
-                        crate::logger::SAFETY_ESTOP,
-                        crate::estop::ESTOP_ACTION_TIMER_FROZEN,
-                        frozen_count);
+                    let outcome = fault_stop(crate::estop::ESTOP_ACTION_TIMER_FROZEN, frozen_count);
+                    azos_records::kerr!("[WDT] Timer FROZEN after {} stalls — {}", frozen_count, said(outcome));
+                }
+                if frozen_count >= WDT_FROZEN_THRESHOLD && crate::watchdog::dead_flight_is_cut(azos_time::now()) && crate::fault_stop::waiting() {
+                    crate::fault_stop::landed();
+                    azos_records::kerr!("[WDT] the flight loop is dead too: nobody flies the landing, envelope latched");
                 }
             } else {
                 if frozen_count > 0 {
@@ -219,9 +272,7 @@ pub fn system_wdt_task(_: usize) {
         // RT priority 11. This only wakes `log-flush`. It never does block I/O.
         crate::logger::logger_request_flush();
 
-        // `last_heartbeat` is milliseconds. Pass `now()` / (`TIMER_FREQ` / 1000), not raw ticks.
-        let now_ms = azos_time::now()
-            / (azos_time::TIMER_FREQ / 1000);
+        let now_ms = azos_time::now_ms();
         azos_sched::driver_check_health(now_ms);
 
         if azos_sched::hung::ON {
@@ -234,20 +285,21 @@ pub fn system_wdt_task(_: usize) {
             );
         }
 
-        if !boot_good_marked {
-            let elapsed_s = azos_time::now()
-                .wrapping_sub(boot_start_count)
-                / azos_time::TIMER_FREQ;
-            if let Some(mark_boot_good) = BOOT_GOOD_HOOK.get() {
-                let boot_good_delay_s = BOOT_GOOD_DELAY_S.load(core::sync::atomic::Ordering::Relaxed);
-                // BOOTMETA is block I/O, deferred to `log-flush`. A full job table retries next pass.
-                if elapsed_s >= boot_good_delay_s as u64
-                    && crate::logger::logger_defer_io(mark_boot_good)
-                {
-                    boot_good_marked = true;
-                }
-            }
+        // A stale output is driven on the flusher: the safe state of a bus device is bus I/O.
+        if STALE_OUTPUT_DUE.get().is_some_and(|due| due(azos_time::now()))
+            && !STALE_OUTPUT_QUEUED.swap(true, Ordering::AcqRel)
+            && !crate::logger::logger_defer_io(stale_output_job)
+        {
+            STALE_OUTPUT_QUEUED.store(false, Ordering::Release);
         }
 
+        // BOOTMETA is block I/O, deferred to `log-flush`.
+        let elapsed_s = azos_time::now().wrapping_sub(boot_start_count) / TIMER_FREQ;
+        BOOT_GOOD_ASK.pass(
+            elapsed_s,
+            BOOT_GOOD_DELAY_S.load(Ordering::Relaxed) as u64,
+            BOOT_GOOD_HOOK.get().is_some(),
+            || crate::logger::logger_defer_io(boot_good_job),
+        );
     }
 }

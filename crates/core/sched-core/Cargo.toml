@@ -18,6 +18,8 @@ rt-mask32-canary = []
 # Gate canary, never in a build: a throttled reservation is exhausted again by
 # each accounting point (`cbs_overrun_is_counted_once`).
 cbs-recount-canary = []
+# Host canary (tests/host/sched-policy-tests): the interrupted task pays for the interrupt.
+irq-charge-interrupted-canary = []
 # Gate canary, never in a build: admission ignores `RT_DL_CAP_PCT`
 # (`admission_stops_at_the_dl_cap`).
 rt-dl-cap-canary = []
@@ -41,3 +43,6 @@ ipc-budget-canary = []
 [dependencies]
 azos_abi = { workspace = true }
 azos_limits = { package = "azos_limits_core", path = "../limits/core" }
+
+[lints]
+workspace = true

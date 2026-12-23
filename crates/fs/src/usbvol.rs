@@ -6,7 +6,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use azos_drv_api::block::FlushError;
+use azos_drv_api::block::{BlockError, FlushError};
 use azos_drv_api::partition::{self as table, PartError, Table};
 use azos_sync::SpinLock;
 
@@ -74,11 +74,13 @@ impl VolDev for UsbDev {
         disk().ok_or(())?.write(sector, count, buf, false)
     }
     /// No native FUA ([`VolDev::fua_commit`] is false), so `fua` is never asked.
-    fn write_run(&self, sector: u64, count: u32, buf: &[u8], preflush: bool, fua: bool) -> Result<(), ()> {
+    fn write_run(&self, sector: u64, count: u32, buf: &[u8], preflush: bool, fua: bool) -> Result<(), BlockError> {
         if fua {
-            return Err(());
+            return Err(BlockError::Unsupported);
         }
-        disk().ok_or(())?.write(sector, count, buf, preflush)
+        // The disk does not say which half failed.
+        let failed = if preflush { BlockError::PreFlush } else { BlockError::Io };
+        disk().ok_or(failed)?.write(sector, count, buf, preflush).map_err(|()| failed)
     }
     fn flush(&self) -> Result<(), FlushError> {
         disk().ok_or(FlushError::Io)?.flush()
@@ -188,20 +190,32 @@ pub fn unplugged() {
     let _ = retire(false);
 }
 
-/// Write the volume back, flush the stick's cache, retire the mount. `None` if nothing is mounted.
-pub fn eject() -> Option<Result<(), ()>> {
-    let r = retire(true)?;
-    // Flush again for the clean flag the unmount just wrote. `Unsupported` has not confirmed the eject.
-    Some(if r && UsbDev.flush().is_ok() { Ok(()) } else { Err(()) })
+/// How an eject left a stick that holds everything written to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ejected {
+    Clean,
+    /// Clusters nothing names, or a journal record, wait for the next mount's check.
+    Dirty,
 }
 
-/// `writeback` sends dirty pages first. `None` if nothing is mounted, else whether the pages and the volume both reached the stick.
-fn retire(writeback: bool) -> Option<bool> {
+/// Write the volume back, flush the stick's cache, retire the mount. `None` if nothing is mounted. `Err`: a write may not be on the stick.
+pub fn eject() -> Option<Result<Ejected, ()>> {
+    let left = retire(true)?;
+    // Flush again for the flag the unmount just wrote. `Unsupported` has not confirmed the eject.
+    Some(left.and_then(|e| UsbDev.flush().map(|()| e).map_err(|_| ())))
+}
+
+/// `writeback` sends dirty pages first. `None` if nothing is mounted. `Err`: the pages or the volume did not reach the stick.
+fn retire(writeback: bool) -> Option<Result<Ejected, ()>> {
     STATE.compare_exchange(MOUNTED, RETIRING, Ordering::AcqRel, Ordering::Acquire).ok()?;
     let at = AT.lock().take()?;
     let paged = crate::vfs::vfs_unmount(at.get(), writeback).is_ok();
-    let unmounted = fat32::fat32_unmount_on(&USB, fat32::Volume::assume_mounted()).is_ok();
+    let left = match fat32::fat32_unmount_on(&USB, fat32::Volume::assume_mounted()) {
+        Ok(()) => Ok(Ejected::Clean),
+        Err(fat32::FsError::LeftDirty) => Ok(Ejected::Dirty),
+        Err(_) => Err(()),
+    };
     *TABLE.lock() = None;
     STATE.store(IDLE, Ordering::Release);
-    Some(paged && unmounted)
+    Some(if paged { left } else { Err(()) })
 }

@@ -13,11 +13,11 @@ pub trait Env {
     fn close_typed(&mut self, handle: usize) -> isize;
     /// `SYS_CAP_INFO(kind, resource)`.
     fn cap_lookup(&mut self, kind: usize, resource: usize) -> isize;
-    /// `SYS_IPC_CALL(endpoint, words)`: reply word 0, or the error.
+    /// `SYS_IPC_CALL(endpoint, words)`: 0 when answered, or the error.
     fn fast_call(&mut self, endpoint: usize, words: [usize; 4]) -> isize;
     /// `SYS_IPC_REPLY(handle, words)`.
     fn fast_reply(&mut self, handle: usize, words: [usize; 4]) -> isize;
-    /// `DOMAIN_UPTIME`: the timebase counter, in a word.
+    /// The monotonic clock, in a word.
     fn uptime(&mut self) -> usize;
     /// Record one result: `ok` is whether the answer matched.
     fn report(&mut self, name: &[u8], ok: bool, rc: isize);
@@ -30,7 +30,7 @@ fn errno(e: Status) -> isize {
 /// A handle no table granted. Kind and slot look real; generation 2000
 /// does not. Generations start at 1, and a boot grant never gets near 2000.
 fn forged() -> usize {
-    CapHandle::pack(ty::ENDPOINT, 2000, 5).as_raw() as usize
+    CapHandle::pack_checked(ty::ENDPOINT, 2000, 5).expect("a slot that fits").to_wire() as usize
 }
 
 /// Run every case; each is reported through `env`.

@@ -12,6 +12,7 @@ use crate::numbers::*;
 use crate::handlers::*;
 use crate::ipc_handlers::*;
 use crate::syscall_table::{syscall_table, SysCtx, SyscallFn};
+use azos_ipc::fastcall::AcceptedReq;
 
 /// Error code for denied syscall (capability violation — the seccomp filter
 /// itself no longer returns this: see [`crate::handlers::seccomp_deny_kill`],
@@ -139,9 +140,7 @@ macro_rules! ipc_trace {
 /// `IPC_RESOLVE_CACHE`).
 #[inline(always)]
 pub(crate) fn resolve_endpoint_dest(caller_idx: usize, caller_tid: u32, cap_raw: u64) -> Option<azos_ipc::endpoint::Dest> {
-    // A handle is 32 bits. A wider `a0` is refused rather than truncated onto
-    // a capability the caller does hold.
-    let raw = u32::try_from(cap_raw).ok()?;
+    let raw = crate::caps::open_handle(caller_tid, cap_raw).ok()?.to_word();
     crate::handlers::endpoint_dest_at(caller_idx, caller_tid, raw)
 }
 
@@ -151,7 +150,7 @@ pub(crate) fn resolve_endpoint_dest(caller_idx: usize, caller_tid: u32, cap_raw:
 pub(crate) fn resolve_endpoint_dest_slot(
     caller_idx: usize, caller_tid: u32, cap_raw: u64,
 ) -> Option<(azos_ipc::endpoint::Dest, usize)> {
-    let raw = u32::try_from(cap_raw).ok()?;
+    let raw = crate::caps::open_handle(caller_tid, cap_raw).ok()?.to_word();
     crate::handlers::endpoint_dest_slot_at(caller_idx, caller_tid, raw)
 }
 
@@ -195,20 +194,16 @@ fn fast_ipc_call_arm(a0: u64, words: [u64; 4], out: &mut SyscallOut) -> i64 {
 }
 
 /// The register form of a call to an endpoint the kernel hosts
-/// (`crate::khost::serve_regs`). The reply's four words come
-/// back in `a0..a3`; word 0 is the interface's status, small and
-/// non-negative, so it cannot be mistaken for the call's own failure.
+/// (`crate::khost::serve_regs`).
 #[inline(always)]
 fn fast_ipc_call_kernel_hosted(
     key: u16, caller_tid: u32, ep_raw: u64, words: [u64; 4], out: &mut SyscallOut,
 ) -> i64 {
-    let who = match u32::try_from(ep_raw).map_err(|_| azos_caps::cap::CapError::Stale).and_then(|h| crate::khost::admit(key, caller_tid, h, words[0])) {
+    let who = match crate::khost::admit_word(key, caller_tid, ep_raw, words[0]) {
         Ok(who) => who,
         Err(e) => return crate::khost::refusal_code(e, E_PERM),
     };
-    let r = crate::khost::serve_regs(key, &who, words);
-    out.set_no_cap([r[1], r[2], r[3], 0, 0]);
-    r[0] as i64
+    out.answer(crate::khost::serve_regs(key, &who, words))
 }
 
 /// [`fast_ipc_call_arm`] from the resolved destination on: the call of the
@@ -252,16 +247,9 @@ pub(crate) fn fast_ipc_call_to(
                     ipc_trace!("[IPC] CALL  tid={} handle={:#x} claimed", caller_tid, handle);
                     fast_ipc_call_wait(handle, caller_tid, server_tid, out, false)
                 }
-                Err(azos_ipc::fastcall::NoCall::Deadlock) => {
-                    azos_ipc::endpoint::refund_dest(caller_tid, &dest);
-                    azos_abi::error::Status::Deadlock.to_syscall_ret()
-                }
-                Err(azos_ipc::fastcall::NoCall::Badged) => {
-                    azos_ipc::endpoint::refund_dest(caller_tid, &dest);
-                    azos_abi::error::Status::MsgForm.to_syscall_ret()
-                }
+                Err(azos_ipc::fastcall::NoCall::Deadlock) => azos_abi::error::Status::Deadlock.to_syscall_ret(),
+                Err(azos_ipc::fastcall::NoCall::Badged) => azos_abi::error::Status::MsgForm.to_syscall_ret(),
                 Err(azos_ipc::fastcall::NoCall::Refused) => {
-                    azos_ipc::endpoint::refund_dest(caller_tid, &dest);
                     ipc_trace!("[IPC] CALL  tid={} -> srv={} NO SLOT (or bad tid)",
                         caller_tid, server_tid);
                     fc_stat!(NO_SLOT);
@@ -352,7 +340,7 @@ pub(crate) fn fast_ipc_call_wait(
         if _turn == 0 {
             // The fast path (`crate::fastpath`) made this hand-off already.
             if !blocked {
-                azos_sched::scheduler::fast_ipc_call_handoff(server_tid, handle);
+                azos_ipc::fastcall::call_handoff(server_tid, handle);
             }
         } else {
             // Killable (plan item 7): a forced kill spends
@@ -364,23 +352,15 @@ pub(crate) fn fast_ipc_call_wait(
         ipc_trace!("[IPC] CALL  tid={} handle={:#x} woke (turn {})",
             caller_tid, handle, _turn);
         match azos_ipc::fastcall::collect(handle, caller_tid) {
-            // Full reply delivery: a0 = reply[0] (the return
-            // value, as always), a1..a3 = reply[1..3] via
-            // `SyscallOut` — same register-delivery contract
-            // as FAST_ACCEPT, and the same rule: `out` is
-            // written on SUCCESS ONLY. The -1 exhaustion path
-            // must leave a1..a5 untouched or ring 3 inherits
-            // a previous exchange's payload. libsys's wrapper
-            // declares a1..a5 `lateout` — the shared syscallN
-            // helpers (in("aN")) must never carry this call.
+            // `out` is written on success only: a refusal must
+            // leave a1..a5 untouched, or ring 3 reads a previous
+            // exchange's payload.
             azos_ipc::fastcall::Collected::Reply(reply) => {
                 // A reply that handed off to us left the
                 // donation for us to return (the server is
                 // asleep by now): see
                 // `fast_ipc_reply_then_accept`.
-                out.set([reply[1], reply[2], reply[3], 0, 0,
-                         NO_CAP_MOVED]);
-                result = reply[0] as i64;
+                result = out.answer(reply);
                 break;
             }
             // Completed without an answer: the
@@ -690,6 +670,9 @@ pub(crate) fn dispatch_native_checked(
     sepc: u64, user_sp: u64, regs: &azos_sched::UserRegs,
     out: &mut SyscallOut,
 ) -> i64 {
+    if !unused_args_zero(num, &[a0, a1, a2, a3, a4, a5], 64) {
+        return azos_abi::error::Status::Invalid.to_syscall_ret();
+    }
     match num {
         SYS_GETPID => return sys_getpid(),
         SYS_YIELD  => return sys_yield(),
@@ -705,9 +688,6 @@ fn fast_ipc_accept_into(out: &mut SyscallOut) -> i64 {
     let (server_idx, server_tid) = azos_sched::current_task_slot().unwrap_or((usize::MAX, 0));
     fast_ipc_accept_into_waking(out, server_idx, server_tid, None, None)
 }
-
-/// A request `fast_ipc_accept` hands back: `(handle, caller_tid, words, moved_cap)`.
-type AcceptedReq = (u64, u32, [u64; 4], u32);
 
 /// [`fast_ipc_accept_into`] with a client wake still owed: `Some((caller_tid,
 /// handle))` when `SYS_IPC_REPLY_ACCEPT` delivered a reply and deferred
@@ -728,13 +708,19 @@ pub(crate) fn fast_ipc_accept_into_waking(
     polled: Option<Option<AcceptedReq>>,
     wake: Option<(u32, u64)>,
 ) -> i64 {
-    fast_ipc_accept_into_waking_as::<true>(out, server_idx, server_tid, polled, wake)
+    let Some((handle, _, words, moved, endpoint)) = accept_waking::<true>(server_idx, server_tid, polled, wake) else {
+        return -1;
+    };
+    // `a1` names the endpoint, never the caller: a server tells its clients apart by what they hold, not by a task id.
+    let moved = azos_abi::cap::CapHandle::from_word(moved).unwrap_or(azos_abi::cap::CAP_NULL);
+    out.set([endpoint, words[0], words[1], words[2], words[3], crate::caps::seal_handle(server_tid, moved)]);
+    handle as i64
 }
 
-/// One accept attempt: the v1 accept (`V1`, which refuses a v2 call)
+/// One accept attempt that never blocks: the v1 accept (`V1`, which refuses a v2 call)
 /// or the v2 one (`SYS_IPC_ACCEPT`, which takes every call).
 #[inline(always)]
-fn accept_as<const V1: bool>(server_idx: usize, server_tid: u32) -> Option<AcceptedReq> {
+pub(crate) fn accept_as<const V1: bool>(server_idx: usize, server_tid: u32) -> Option<AcceptedReq> {
     if V1 {
         azos_ipc::fastcall::accept(server_idx, server_tid)
     } else {
@@ -742,15 +728,16 @@ fn accept_as<const V1: bool>(server_idx: usize, server_tid: u32) -> Option<Accep
     }
 }
 
-/// [`fast_ipc_accept_into_waking`] for the v1 accept (`V1`) or the v2 one
-/// (`SYS_IPC_ACCEPT`, `polled` and `wake` always `None`).
-pub(crate) fn fast_ipc_accept_into_waking_as<const V1: bool>(
-    out: &mut SyscallOut,
+/// The blocking accept of [`fast_ipc_accept_into_waking`] (`V1`) or of the
+/// descriptor form (`polled` and `wake` always `None`): the call taken, or
+/// `None` when the bounded wait ended with nothing. The handle is the
+/// generation-tagged one of the reply warrant and goes to ring 3 whole.
+pub(crate) fn accept_waking<const V1: bool>(
     server_idx: usize,
     server_tid: u32,
     polled: Option<Option<AcceptedReq>>,
     mut wake: Option<(u32, u64)>,
-) -> i64 {
+) -> Option<AcceptedReq> {
     ipc_trace!("[IPC] ACCEPT srv={} polling", server_tid);
     // Check if a call is already waiting.
     let first = match polled {
@@ -758,28 +745,19 @@ pub(crate) fn fast_ipc_accept_into_waking_as<const V1: bool>(
         None => accept_as::<V1>(server_idx, server_tid),
     };
     match first {
-        // `handle` is the 63-bit generation-tagged handle (57 gen +
-        // 6 idx), NOT a bare slot index — it goes back to ring 3
-        // verbatim for the subsequent FAST_REPLY. Masking or
-        // "cleaning" it here would strip the generation and reopen
-        // the slot-ABA this handle exists to close.
-        Some((handle, caller_tid, words, moved_cap)) => {
+        Some(req) => {
+            let (_handle, caller_tid, _words, ..) = req;
             ipc_trace!("[IPC] ACCEPT srv={} handle={:#x} from tid={} w0={:#x} (no block)",
-                server_tid, handle, caller_tid, words[0]);
-            // `moved_cap` is a RECORD: the move happened in the caller's trap,
-            // before this slot was `Pending`. Reporting it here cannot fail,
-            // which is why an accept never fails for a capability.
-            out.set([caller_tid as u64, words[0], words[1], words[2], words[3],
-                     moved_cap as u64]);
+                server_tid, _handle, caller_tid, _words[0]);
             if V1 {
                 // The v2 accept enters the scope of its payload's label itself.
                 azos_ipc::endpoint::label::accepted(server_tid, caller_tid);
             }
+            // The reply's donation, returned after the wake.
             if let Some((client, h)) = wake {
                 azos_sched::wait::wake_fast_ipc_client_tid(client, h);
             }
-            // The reply's donation, returned after the wake.
-            handle as i64
+            Some(req)
         }
         None => {
             // Same spurious-wake problem as FAST_CALL, and for the same
@@ -799,8 +777,11 @@ pub(crate) fn fast_ipc_accept_into_waking_as<const V1: bool>(
             // available, and running out of turns yields -1 exactly as
             // an empty queue would.
             const MAX_SPURIOUS_WAKES: u32 = azos_limits::IPC_CALL_WAKE_RETRIES as u32;
-            let mut result = -1i64;
             for _turn in 0..MAX_SPURIOUS_WAKES {
+                // A member a revoke took out of its group is told by the accept that returns (`sys_ipc_accept_v2`): it must not sleep on a right it lost.
+                if !V1 && azos_ipc::fastcall::serve_lost(server_idx, server_tid) {
+                    return None;
+                }
                 fc_stat!(TURNS);
                 ipc_trace!("[IPC] ACCEPT srv={} blocking (turn {})", server_tid, _turn);
                 match wake.take() {
@@ -816,68 +797,38 @@ pub(crate) fn fast_ipc_accept_into_waking_as<const V1: bool>(
                 // A call the fast path accepted for us while we were parked
                 // (`crate::fastpath`): deposited, not queued, so it is taken
                 // here before the queues are looked at.
-                if let Some(handle) = fast_ipc_take_deposit(out, server_idx, server_tid) {
-                    result = handle as i64;
-                    break;
+                if let Some(req) = fast_ipc_take_deposit(server_idx, server_tid) {
+                    return Some(req);
                 }
-                if let Some((handle, caller_tid, words, moved_cap)) =
-                    accept_as::<V1>(server_idx, server_tid)
-                {
+                if let Some(req) = accept_as::<V1>(server_idx, server_tid) {
+                    let (_handle, caller_tid, _words, ..) = req;
                     ipc_trace!("[IPC] ACCEPT srv={} handle={:#x} from tid={} w0={:#x} (after block)",
-                        server_tid, handle, caller_tid, words[0]);
-                    // Same delivery as the no-block path above (and
-                    // the same generation-tagged handle — see there).
-                    // Both success paths must fill `out`, and the -1
-                    // exhaustion path below must not: leaving stale
-                    // values in a1..a5 on a failed accept would hand
-                    // ring 3 the previous exchange's payload.
-                    out.set([caller_tid as u64,
-                             words[0], words[1], words[2], words[3],
-                             moved_cap as u64]);
+                        server_tid, _handle, caller_tid, _words[0]);
                     if V1 {
                         azos_ipc::endpoint::label::accepted(server_tid, caller_tid);
                     }
-                    result = handle as i64;
-                    break;
+                    return Some(req);
                 }
             }
-            if result < 0 {
-                ipc_trace!("[IPC] ACCEPT srv={} EXHAUSTED {} turns -> -1",
-                    server_tid, MAX_SPURIOUS_WAKES);
-            }
-            result
+            ipc_trace!("[IPC] ACCEPT srv={} EXHAUSTED {} turns -> -1",
+                server_tid, MAX_SPURIOUS_WAKES);
+            None
         }
-    }
-}
-
-/// The v2 accept that never blocks (`IPC_ACCEPT_F_POLL`): the call
-/// delivered in `out` as [`fast_ipc_accept_into_waking_as`] delivers it, or
-/// `Again` when none is queued. A server that polls is never parked, so no
-/// fast-path deposit can be waiting for it.
-pub(crate) fn fast_ipc_accept_poll_v2(out: &mut SyscallOut, server_idx: usize, server_tid: u32) -> i64 {
-    match accept_as::<false>(server_idx, server_tid) {
-        Some((handle, caller_tid, words, moved_cap)) => {
-            out.set([caller_tid as u64, words[0], words[1], words[2], words[3], moved_cap as u64]);
-            handle as i64
-        }
-        None => azos_abi::error::Status::Again.to_syscall_ret(),
     }
 }
 
 /// Take the call the fast path deposited for the server in slot
-/// `server_idx` (`azos_ipc::fastcall::take_deposit`), delivering it in
-/// `out` exactly as an accept delivers a queued call. Its handle, or `None`
-/// (always, without Kconfig IPC_FASTPATH).
+/// `server_idx` (`azos_ipc::fastcall::take_deposit`), as an accept takes a
+/// queued call, or `None` (always, without Kconfig IPC_FASTPATH).
 #[inline(always)]
-fn fast_ipc_take_deposit(out: &mut SyscallOut, server_idx: usize, server_tid: u32) -> Option<u64> {
-    use azos_ipc::fastcall::{deposit_caller, deposit_word};
+fn fast_ipc_take_deposit(server_idx: usize, server_tid: u32) -> Option<AcceptedReq> {
+    use azos_ipc::fastcall::{deposit_caller, deposit_endpoint, deposit_word};
     let (rec, handle) = azos_ipc::fastcall::take_deposit(server_idx, server_tid)?;
     // The caller's label was put in this server's scope when the call
     // claimed it (`fastpath::Parked::claim`), before the server could run.
     // A deposited call moved no capability (the fast path takes none).
-    out.set([deposit_caller(rec) as u64, deposit_word(rec, 0), deposit_word(rec, 1),
-             deposit_word(rec, 2), deposit_word(rec, 3), NO_CAP_MOVED]);
-    Some(handle)
+    let words = [deposit_word(rec, 0), deposit_word(rec, 1), deposit_word(rec, 2), deposit_word(rec, 3)];
+    Some((handle, deposit_caller(rec), words, 0, deposit_endpoint(server_idx)))
 }
 
 /// The label of the reply `replier` is about to make to the exchange
@@ -1019,8 +970,8 @@ static SYSCALL_TABLE: [Handler; SYSCALL_TABLE_LEN] = syscall_table!(
         // Threads (`crate::threads`).
         SYS_THREAD_CREATE => crate::threads::sys_thread_create(a0, a1, a2, a3, a4, regs),
         SYS_THREAD_EXIT   => crate::threads::sys_thread_exit(a0),
-        SYS_FUTEX_WAIT    => crate::vdso_notify::sys_futex_wait(a0, a1, a2),
-        SYS_FUTEX_WAKE    => crate::vdso_notify::sys_futex_wake(a0, a1),
+        SYS_FUTEX_WAIT    => crate::vdso_notify::sys_futex_wait(a0, a1, a2, a3),
+        SYS_FUTEX_WAKE    => crate::vdso_notify::sys_futex_wake(a0, a1, a2, a3, a4),
         // Spawn with a request block, and the stop of a Domain by its handle.
         SYS_SPAWN_EX     => crate::ushell::sys_spawn_ex(a0, a1, a2),
         SYS_STOP         => crate::domain_cap::sys_stop(a0, a1, a2, a3, a4),
@@ -1029,8 +980,8 @@ static SYSCALL_TABLE: [Handler; SYSCALL_TABLE_LEN] = syscall_table!(
         SYS_IPC_REPLY_DELEGATE => crate::thread_cap::sys_ipc_reply_delegate(a0, a1),
         SYS_CAP_INFO => crate::caps::sys_cap_info(a0, a1, a2, a3, out),
         SYS_CAP_CLOSE => crate::caps::sys_cap_close(a0),
-        SYS_CAP_DERIVE => crate::caps::sys_cap_derive(a0, a1, a2, a3),
-        SYS_CAP_REVOKE => crate::caps::sys_cap_revoke(a0),
+        SYS_CAP_DERIVE => crate::caps::sys_cap_derive(a0, a1, a2, a3, a4),
+        SYS_CAP_REVOKE => crate::caps::sys_cap_revoke(a0, out),
         // a task's dispatch class; RT and DL need a time warrant.
         SYS_SCHEDCTL => crate::schedctl::sys_schedctl(a0, a1, a2, a3, a4, a5),
         // The foreign-ABI family (`crate::foreign`, Kconfig PERSONALITY_FOREIGN).
@@ -1046,8 +997,7 @@ static SYSCALL_TABLE: [Handler; SYSCALL_TABLE_LEN] = syscall_table!(
 
         // File I/O. A file is opened with `NODE_OPENAT` beneath a `Cap<Dir>`
         // and read through `Cap<File>`; the old numbered open, read and seek
-        // calls are retired, and
-        // seek has no typed form yet. The handlers `sys_read`/`sys_lseek`
+        // calls are retired. The handlers `sys_read`/`sys_write`
         // stay — the typed arms and the host suites reach the descriptor seam
         // through them — they are simply not reachable from ring 3 by a number
         // any more. There is no `sys_open`: an open names a directory.
@@ -1070,7 +1020,7 @@ static SYSCALL_TABLE: [Handler; SYSCALL_TABLE_LEN] = syscall_table!(
         // Blocks until a client calls an endpoint this task serves.
         //
         // ABI: a0 = the handle for the subsequent reply, or
-        // -1 if nothing pending. On success ONLY, a1 = caller TID and
+        // -1 if nothing pending. On success ONLY, a1 = the endpoint's word and
         // a2..a5 = the four request words, delivered through `SyscallOut`.
         //
         // **WHY the delivery is here and not in a user buffer (CARRIL 4).**
@@ -1122,9 +1072,7 @@ static SYSCALL_TABLE: [Handler; SYSCALL_TABLE_LEN] = syscall_table!(
         },
 
         // SYS_IPC_REPLY_ACCEPT: the reply above and the
-        // accept above it, in one trap. a0 = handle, a2..a5 = reply words. a1
-        // is not read: libsys preloads the accept's not-written sentinel there,
-        // so `FastRequest::delivered` keeps its meaning on this path.
+        // accept above it, in one trap. a0 = handle, a1 = 0, a2..a5 = reply words.
         //
         // **Fail-fast.** The accept already fills
         // all of a1..a5 (`SYSCALL_OUT_REGS`), so no register is left to report
@@ -1139,7 +1087,7 @@ static SYSCALL_TABLE: [Handler; SYSCALL_TABLE_LEN] = syscall_table!(
 
         // ── F06: Driver server syscalls ─────────────────────────────────────
         // 302 (SYS_DRV_MMAP) is retired: ring 3 maps MMIO only
-        // through DOMAIN_MMIO_MAP.
+        // through DEVICE_MMIO_MAP.
 
 
         // AZOS Phase 1 W5 — Cap<Port> typed port API.
@@ -1150,7 +1098,7 @@ static SYSCALL_TABLE: [Handler; SYSCALL_TABLE_LEN] = syscall_table!(
         SYS_PORT_WAIT          => sys_port_wait(a0, a1, a2),
 
         // AZOS Phase 1 W5 batch 2 — Cap<Shm> typed shared-memory API.
-        SYS_MO_CREATE   => sys_shm_create_typed(a0, a1),
+        SYS_MO_CREATE   => sys_shm_create_typed(a0, a1, a2),
         SYS_MO_UNMAP => crate::memory::sys_mo_unmap(a0, a1, a2),
 
         // AZOS Phase 1 W5 batch 3 — Cap<IoRing> typed io_ring API.

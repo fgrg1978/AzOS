@@ -224,6 +224,7 @@ impl<R: Mmio, M: Mmio> Rng<R, M> {
         let s = self.regs.read32(VIRTIO_MMIO_INTERRUPT_STATUS as usize);
         if s != 0 {
             self.regs.write32(VIRTIO_MMIO_INTERRUPT_ACK as usize, s);
+            azos_dma::order::ack_mb();
         }
         s
     }

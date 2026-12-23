@@ -37,10 +37,9 @@ use super::{
     VIRTIO_MMIO_DEVICE_FEATURES, VIRTIO_MMIO_DEVICE_FEATURES_SEL,
     VIRTIO_MMIO_DRIVER_FEATURES, VIRTIO_MMIO_DRIVER_FEATURES_SEL,
     VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE,
-    VIRTIO_MMIO_INTERRUPT_STATUS, VIRTIO_MMIO_INTERRUPT_ACK,
     VIRTIO_QUEUE_SIZE,
 };
-use super::{mmio_read, mmio_write, probe, reset_confirmed, unmap_all, virtq_init, virtq_remap, virtq_reprogram, virtq_unmap,
+use super::{mmio_ack_irq, mmio_read, mmio_write, probe, reset_confirmed, unmap_all, virtq_init, virtq_remap, virtq_reprogram, virtq_unmap,
             Release, RESET_WAIT_US,
             virtq_alloc_desc, virtq_free_desc, virtq_submit, virtq_poll_with_len,
             read_config32, read_config64};
@@ -324,9 +323,7 @@ pub fn set_irq_mode(line: u32, block_until: fn(u64) -> bool, wake: fn(u32)) -> b
     // enables it, and an edge line must be able to rise again.
     // SAFETY: as in `irq`.
     unsafe {
-        let b = base as *mut u32;
-        let status = mmio_read(b, VIRTIO_MMIO_INTERRUPT_STATUS);
-        mmio_write(b, VIRTIO_MMIO_INTERRUPT_ACK, status);
+        mmio_ack_irq(base as *mut u32);
     }
     true
 }
@@ -357,8 +354,7 @@ pub fn irq(line: u32) -> Option<bool> {
     // took it from the initialised device); the two registers are the
     // virtio-mmio interrupt status and acknowledge.
     unsafe {
-        let status = mmio_read(base, VIRTIO_MMIO_INTERRUPT_STATUS);
-        mmio_write(base, VIRTIO_MMIO_INTERRUPT_ACK, status);
+        mmio_ack_irq(base);
     }
     IRQ_TAKEN.fetch_add(1, Ordering::Relaxed);
     let Some(wake) = WAKE_FN.get() else {

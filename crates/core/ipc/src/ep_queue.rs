@@ -32,23 +32,38 @@
 //! with a handle whose generation is gone finds nothing to touch.
 //!
 //! Lock order: `ENDPOINTS` (control plane, `endpoint.rs`) → one endpoint
-//! queue lock. Two queue locks are never held together, and nothing wakes,
-//! blocks, donates or touches a capability table under a queue lock: those
-//! are returned to the caller (`Completed`) and done after the lock is
-//! released.
+//! queue lock → the wait graph's lock. Two queue locks are never held
+//! together, and nothing wakes, blocks or touches a capability table under a
+//! queue lock: those are returned to the caller (`Completed`) and done after
+//! the lock is released. The caller's wait edge is the exception: whoever ends
+//! a call for its caller drops the edge first (`end_call`).
 //!
-//! This file names no kernel crate but `azos_sync` and `azos_limits`, both
+//! This file names no kernel crate but `azos_sync`, `azos_sched` and `azos_limits`, and
+//! `fastcall::retire_edge`, all
 //! behind the `target_os = "none"` switch, so `tests/host/ipc-fast-tests`
 //! runs its tests on the host with the substitutes at the bottom.
 
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
+
+use azos_abi::ipc_msg::endpoint_word;
 
 use crate::port_link::{LinkSet, PortLink};
+
+#[path = "ep_queue/retained.rs"]
+pub mod retained;
+#[path = "ep_queue/group.rs"]
+mod group;
+pub use group::*;
 
 #[cfg(target_os = "none")]
 use azos_sync::SpinLock;
 #[cfg(not(target_os = "none"))]
 use self::host::SpinLock;
+
+#[cfg(target_os = "none")]
+use crate::fastcall::retire_edge;
+#[cfg(not(target_os = "none"))]
+use self::host::retire_edge;
 
 /// Endpoints (Kconfig `IPC_ENDPOINTS`); the endpoint pool in `endpoint.rs`
 /// has the same size.
@@ -56,6 +71,16 @@ use self::host::SpinLock;
 pub const EPS: usize = azos_limits::IPC_ENDPOINTS;
 #[cfg(not(target_os = "none"))]
 pub const EPS: usize = 32;
+
+/// Tasks that serve one endpoint at most (Kconfig `IPC_GROUP_MAX`): its owner
+/// and the tasks that joined it. At 1 an endpoint has its one server and
+/// carries no member table.
+#[cfg(target_os = "none")]
+pub const GROUP_MAX: usize = azos_limits::IPC_GROUP_MAX;
+#[cfg(not(target_os = "none"))]
+pub const GROUP_MAX: usize = 4;
+
+const _: () = assert!(GROUP_MAX >= 1);
 
 /// Call records: one per task slot (Kconfig `MAX_TASKS`). The host build has
 /// more than 64, the old table's size, so its tests can queue past it.
@@ -224,6 +249,23 @@ struct Queue {
     /// answered yet (an upper bound: a call withdrawn first leaves it high
     /// until the queue empties). Zero is the accept's whole check.
     refused: u32,
+    /// Tasks of the owner's Domain that joined its server group, oldest
+    /// first, `n_joined` of them. The owner is not in the table: the hot
+    /// paths compare `owner` and read this only when that compare fails.
+    joined: [Member; GROUP_MAX - 1],
+    n_joined: u8,
+}
+
+/// A task that joined an endpoint's server group, and its task slot (a hint
+/// for the ready mask: the accept names the slot it runs in).
+#[derive(Clone, Copy)]
+struct Member {
+    tid: u32,
+    idx: u32,
+}
+
+impl Member {
+    const NONE: Member = Member { tid: 0, idx: 0 };
 }
 
 impl Queue {
@@ -231,7 +273,26 @@ impl Queue {
         Queue {
             gen: 0, owner: UNCLAIMED, old: UNCLAIMED, new: UNCLAIMED, send_head: NIL, send_tail: NIL,
             link: PortLink::NONE, next_link: PortLink::NONE, refused: 0,
+            joined: [Member::NONE; GROUP_MAX - 1], n_joined: 0,
         }
+    }
+
+    /// The group ends with the owner it grew around.
+    fn clear_group(&mut self) {
+        JOINED_TOTAL.fetch_sub(u32::from(self.n_joined), Ordering::Relaxed);
+        self.n_joined = 0;
+    }
+
+    /// `tid` joined the group (the owner is not asked).
+    #[inline(always)]
+    fn joined(&self, tid: u32) -> bool {
+        self.joined[..self.n_joined as usize].iter().any(|m| m.tid == tid)
+    }
+
+    /// `tid` is one of the tasks the endpoint's calls are for.
+    #[inline(always)]
+    fn serves(&self, tid: u32) -> bool {
+        self.serving() == tid || self.joined(tid)
     }
 
     /// The task whose table the endpoint's queued calls moved their
@@ -302,6 +363,10 @@ const NO_BADGE_GEN: u64 = u64::MAX;
 /// not subtracted, and every later exit then pays one pass over the
 /// records (RECS loads). Wrapping below 0 also only means a pass.
 static DELEGATED: AtomicU32 = AtomicU32::new(0);
+
+/// Tasks that joined a server group, over all endpoints. An exit with none
+/// skips the passes that look for a member ([`leave_all`], [`release_holder`]).
+static JOINED_TOTAL: AtomicU32 = AtomicU32::new(0);
 
 #[inline(always)]
 fn rec(i: usize) -> &'static Rec {
@@ -400,6 +465,23 @@ fn take_donee(r: &Rec) -> u32 {
     }
 }
 
+/// Publish the end of record `i`'s call, `tag`, with its wait edge to `donee` already gone. The caller collects without
+/// the lock and may call again at once: an edge dropped later would be its next call's.
+/// Adds to the queue lock's hold: nothing but a swap and a store for a lazy edge; for a queued one the wait for the wait
+/// graph's lock and one hold of it, at most Kconfig `PI_MAX_DEPTH` walk steps of O(log `MAX_TASKS`) (`LOCK_MAX_HOLD_US`).
+/// Canary `ipc-late-retire-canary`: the edge is dropped after.
+#[inline(always)]
+fn end_call(i: usize, donee: u32, tag: u64) {
+    let late = cfg!(feature = "ipc-late-retire-canary");
+    if donee != NO_DONEE && !late {
+        retire_edge(i, donee);
+    }
+    rec(i).tag.store(tag, Ordering::Release);
+    if donee != NO_DONEE && late {
+        retire_edge(i, donee);
+    }
+}
+
 /// End record `i`'s call: back to free, one generation on, so every handle
 /// issued for it stops matching. Under the lock of the endpoint its tag
 /// names (or by its caller while it is not on a list).
@@ -435,6 +517,7 @@ pub fn set_owner(ep: usize, gen: u32, owner: u32) {
         // always drops it.
         if q.owner != owner || cfg!(feature = "call-link-drop-canary") {
             q.link = PortLink::NONE;
+            q.clear_group();
         }
         q.owner = owner;
         OWNERS[ep].store(owner, Ordering::Relaxed);
@@ -450,6 +533,7 @@ pub fn close(ep: usize) {
     q.owner = UNCLAIMED;
     q.link = PortLink::NONE;
     q.next_link = PortLink::NONE;
+    q.clear_group();
     OWNERS[ep].store(UNCLAIMED, Ordering::Relaxed);
 }
 
@@ -527,7 +611,8 @@ pub enum HandoverError {
     NotOwner,
     /// The endpoint is not in a handover, or it is one to another successor.
     NotInHandover,
-    /// A handover is under way already.
+    /// A handover is under way already, or the endpoint has a server group
+    /// (a group is not handed over).
     Busy,
     /// `n` calls of the old server are still in service; [`represent`] them
     /// or wait for their replies.
@@ -537,13 +622,17 @@ pub enum HandoverError {
 /// Test-only canaries (host build): each breaks one check of the handover on
 /// purpose, so a test can show the property it guards turns red.
 #[cfg(test)]
-static BREAK: [AtomicBool; 6] = [const { AtomicBool::new(false) }; 6];
+static BREAK: [AtomicBool; 9] = [const { AtomicBool::new(false) }; 9];
 const BREAK_GEN: usize = 0;
 const BREAK_IN_SERVICE: usize = 1;
 const BREAK_QUIESCE: usize = 2;
 const BREAK_REPRESENT: usize = 3;
 const BREAK_RETARGET: usize = 4;
 const BREAK_REFUSAL: usize = 5;
+const BREAK_REFUSED_HEAD: usize = 6;
+const BREAK_TAKER_EDGE: usize = 7;
+#[cfg(test)]
+const BREAK_TAKER_CYCLE: usize = 8;
 
 #[inline(always)]
 fn broken(_k: usize) -> bool {
@@ -590,7 +679,7 @@ pub fn begin_handover(ep: usize, gen: u32, old: u32, new: u32) -> Result<(), Han
     if q.gen != gen || gen == 0 {
         return Err(HandoverError::Stale);
     }
-    if q.owner == HANDOVER {
+    if q.owner == HANDOVER || q.n_joined != 0 {
         return Err(HandoverError::Busy);
     }
     if q.owner != old || old == UNCLAIMED || old == HANDOVER {
@@ -752,7 +841,7 @@ pub fn complete_refused(ep: usize, server: u32, mut done: impl FnMut(Completed))
             unlink_send(&mut q, p as usize);
             q.refused -= 1;
             rec(p as usize).server.store(server, Ordering::Relaxed);
-            complete_locked(p as usize, ep, DEADLOCK, server, false)
+            complete_locked(p as usize, ep, DEADLOCK, server, false, NO_DONEE)
         };
         n += 1;
         done(c);
@@ -820,29 +909,29 @@ pub fn handing_over_to(ep: usize, new: u32) -> bool {
 }
 
 /// One call completed with a code by [`drain`], for the caller of `drain`
-/// to act on with no lock held: wake `caller` on `handle`; return the
-/// donation to `donee` unless it is [`NO_DONEE`]; and revoke `moved_cap` in
+/// to act on with no lock held: wake `caller` on `handle`, and revoke `moved_cap` in
 /// `server`'s table unless it is 0 (the request was never delivered, so the
-/// capability moved with it belongs to nothing).
+/// capability moved with it belongs to nothing). `donee` is the server the
+/// call lent to, or [`NO_DONEE`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Completed {
     pub caller: u32,
     pub handle: u64,
     pub donee: u32,
     pub server: u32,
-    pub moved_cap: u32,
+    pub moved_cap: azos_abi::cap::HandleWord,
     /// A v2 call's capabilities (`v2_caps[..n_v2_caps]`, the handles they
     /// took in `server`'s table; `v2_caps[0]` is `moved_cap`), for the same
     /// revocation: a v2 call moves up to `V2_CAPS`, not one. 0 for a v1 call
     /// and wherever `moved_cap` is 0.
     pub n_v2_caps: u8,
-    pub v2_caps: [u32; V2_CAPS],
+    pub v2_caps: [azos_abi::cap::HandleWord; V2_CAPS],
 }
 
 impl Completed {
     /// Every capability stranded in `server`'s table that the sweep must
     /// revoke: the v2 call's list, or the v1 call's one `moved_cap`.
-    pub fn stranded(&self) -> impl Iterator<Item = u32> + '_ {
+    pub fn stranded(&self) -> impl Iterator<Item = azos_abi::cap::HandleWord> + '_ {
         let v1 = (self.n_v2_caps == 0 && self.moved_cap != 0).then_some(self.moved_cap);
         self.v2_caps.iter().take(self.n_v2_caps as usize).copied().filter(|&h| h != 0).chain(v1)
     }
@@ -852,8 +941,8 @@ impl Completed {
 /// once (the request slot is retired, so no second sweep revokes them
 /// again): `(count, handles in the server's table)`; `(0, _)` for a v1 call.
 /// Under the record's endpoint lock, before the record is freed.
-fn take_v2_caps(i: usize, gen: u64) -> (u8, [u32; V2_CAPS]) {
-    let mut caps = [0u32; V2_CAPS];
+fn take_v2_caps(i: usize, gen: u64) -> (u8, [azos_abi::cap::HandleWord; V2_CAPS]) {
+    let mut caps = [0; V2_CAPS];
     let Some(m) = V2MSGS.get(i) else { return (0, caps) };
     if m.gen.load(Ordering::Relaxed) != gen {
         return (0, caps);
@@ -878,6 +967,7 @@ fn take_v2_caps(i: usize, gen: u64) -> (u8, [u32; V2_CAPS]) {
 /// keeps the accept and the reply free of list work.
 pub fn drain(ep: usize, code: i32, server: u32, mut done: impl FnMut(Completed)) -> usize {
     let Some(l) = QUEUES.get(ep) else { return 0 };
+    let dying = if code == PEER_DIED { server } else { NO_DONEE };
     let mut n = 0usize;
     // The queued calls.
     loop {
@@ -887,7 +977,7 @@ pub fn drain(ep: usize, code: i32, server: u32, mut done: impl FnMut(Completed))
                 break;
             }
             let i = pop_send(&mut q);
-            complete_locked(i, ep, code, server, true)
+            complete_locked(i, ep, code, server, true, dying)
         };
         n += 1;
         done(c);
@@ -907,7 +997,7 @@ pub fn drain(ep: usize, code: i32, server: u32, mut done: impl FnMut(Completed))
             if tag_ep(t) != ep || tag_state(t) != S_ACCEPTED {
                 continue;
             }
-            complete_locked(i, ep, code, server, false)
+            complete_locked(i, ep, code, server, false, dying)
         };
         n += 1;
         done(c);
@@ -915,9 +1005,9 @@ pub fn drain(ep: usize, code: i32, server: u32, mut done: impl FnMut(Completed))
     n
 }
 
-/// End record `i`'s call with `code` (state DONE), under `ep`'s lock.
+/// End record `i`'s call with `code` (state DONE), under `ep`'s lock. An edge to `dying` stays for the caller's collect.
 #[inline]
-fn complete_locked(i: usize, ep: usize, code: i32, server: u32, pending: bool) -> Completed {
+fn complete_locked(i: usize, ep: usize, code: i32, server: u32, pending: bool, dying: u32) -> Completed {
     let r = rec(i);
     let t = r.tag.load(Ordering::Relaxed);
     r.status.store(code, Ordering::Relaxed);
@@ -925,13 +1015,13 @@ fn complete_locked(i: usize, ep: usize, code: i32, server: u32, pending: bool) -
     let moved = if pending { r.moved_cap.swap(0, Ordering::Relaxed) } else { 0 };
     // A queued v2 call's every capability, not only the first (`moved`).
     let (n_v2_caps, v2_caps) = if pending { take_v2_caps(i, tag_gen(t)) } else { (0, [0; V2_CAPS]) };
-    r.tag.store(tag(tag_gen(t), ep as u64, S_DONE), Ordering::Release);
+    end_call(i, if donee == dying { NO_DONEE } else { donee }, tag(tag_gen(t), ep as u64, S_DONE));
     Completed {
         caller: r.caller.load(Ordering::Relaxed),
         handle: make_handle(i, tag_gen(t)),
         donee,
         server,
-        moved_cap: moved,
+        moved_cap: moved as azos_abi::cap::HandleWord,
         n_v2_caps,
         v2_caps,
     }
@@ -967,7 +1057,7 @@ pub fn call(
     owner: u32,
     owner_idx: usize,
     words: [u64; WORDS],
-    moved_cap: u32,
+    moved_cap: azos_abi::cap::HandleWord,
     donee: u32,
 ) -> Option<u64> {
     call_linked(caller_idx, caller, ep, gen, owner, owner_idx, words, moved_cap, donee).map(|(h, _)| h)
@@ -988,7 +1078,42 @@ pub fn call_linked(
     owner: u32,
     owner_idx: usize,
     words: [u64; WORDS],
-    moved_cap: u32,
+    moved_cap: azos_abi::cap::HandleWord,
+    donee: u32,
+) -> Option<(u64, PortLink)> {
+    call_in::<false>(caller_idx, caller, ep, gen, owner, owner_idx, (owner, owner_idx), words, moved_cap, donee)
+}
+
+/// [`call_linked`] on an endpoint that has a server group, for the member `chosen` (TID and slot): it must still be the owner or in the group, or the call is not queued. The call is stamped with the member it is for (the one its caller lent to and wakes), and every member's ready bit is set, so a member that runs before the chosen one takes it too.
+#[allow(clippy::too_many_arguments, reason = "one parameter per field of the IPC record")]
+#[inline]
+pub fn call_group(
+    caller_idx: usize,
+    caller: u32,
+    ep: usize,
+    gen: u32,
+    owner: u32,
+    owner_idx: usize,
+    chosen: Server,
+    words: [u64; WORDS],
+    moved_cap: azos_abi::cap::HandleWord,
+    donee: u32,
+) -> Option<(u64, PortLink)> {
+    call_in::<true>(caller_idx, caller, ep, gen, owner, owner_idx, chosen, words, moved_cap, donee)
+}
+
+#[allow(clippy::too_many_arguments, reason = "one parameter per field of the IPC record")]
+#[inline(always)]
+fn call_in<const GROUP: bool>(
+    caller_idx: usize,
+    caller: u32,
+    ep: usize,
+    gen: u32,
+    owner: u32,
+    owner_idx: usize,
+    chosen: Server,
+    words: [u64; WORDS],
+    moved_cap: azos_abi::cap::HandleWord,
     donee: u32,
 ) -> Option<(u64, PortLink)> {
     let r = RECORDS.get(caller_idx)?;
@@ -1006,12 +1131,15 @@ pub fn call_linked(
     if q.gen != gen || gen == 0 || (q.owner != owner && !(q.owner == HANDOVER && (q.old == owner || q.new == owner))) {
         return None;
     }
+    if GROUP && chosen.0 != owner && !q.joined(chosen.0) {
+        return None;
+    }
     r.caller.store(caller, Ordering::Relaxed);
-    r.server.store(0, Ordering::Relaxed);
+    r.server.store(if GROUP { chosen.0 } else { 0 }, Ordering::Relaxed);
     for (d, s) in r.words.iter().zip(words) {
         d.store(s, Ordering::Relaxed);
     }
-    r.moved_cap.store(moved_cap, Ordering::Relaxed);
+    r.moved_cap.store(azos_abi::cap::handle_cell(moved_cap), Ordering::Relaxed);
     r.donee.store(donee, Ordering::Relaxed);
     r.tag.store(tag(g, ep as u64, S_PENDING), Ordering::Relaxed);
     let was_empty = q.send_head == NIL;
@@ -1025,15 +1153,28 @@ pub fn call_linked(
     } else {
         PortLink::NONE
     };
-    if was_empty {
+    if GROUP {
+        ready_set(owner_idx, ep);
+        ready_set(chosen.1, ep);
+        for m in &q.joined[..q.n_joined as usize] {
+            ready_set(m.idx as usize, ep);
+        }
+    } else if was_empty {
         ready_set(owner_idx, ep);
     }
     drop(q);
     Some((make_handle(caller_idx, g), link))
 }
 
-/// A request a server took: `(handle, caller, words, moved_cap)`.
-pub type Accepted = (u64, u32, [u64; WORDS], u32);
+/// A request a server took: `(handle, caller, words, moved_cap, endpoint)`, the
+/// last as [`endpoint_word`] names it.
+pub type Accepted = (u64, u32, [u64; WORDS], azos_abi::cap::HandleWord, u64);
+
+/// The word of endpoint slot `ep` at generation `gen`.
+#[inline(always)]
+const fn word_of(ep: usize, gen: u32) -> u64 {
+    endpoint_word(ep as u32, gen)
+}
 
 /// Record `i` (tag `t`, under its endpoint's lock) holds a descriptor-form
 /// call that a register-form accept must refuse: [`stamp_badge`] wrote its
@@ -1053,6 +1194,34 @@ fn v1_refuses(i: usize, t: u64) -> bool {
         && !CANARY_V1_TAKES_V2.load(Ordering::Relaxed)
 }
 
+/// What a server that declared nothing takes: every message.
+pub const TAKES_ANY: u8 = u8::MAX;
+
+/// The most capabilities the server thread of each slot takes with one message, from its last descriptor
+/// accept. The slot's own thread writes it before it looks at a queue.
+static TAKES: [AtomicU8; RECS] = [const { AtomicU8::new(TAKES_ANY) }; RECS];
+
+pub fn declare_takes(server_idx: usize, caps: u8) {
+    if let Some(t) = TAKES.get(server_idx) {
+        t.store(caps, Ordering::Release);
+    }
+}
+
+#[inline]
+pub fn takes(server_idx: usize) -> u8 {
+    TAKES.get(server_idx).map_or(TAKES_ANY, |t| t.load(Ordering::Acquire))
+}
+
+/// The capabilities the queued call `i` (tag `t`) moved.
+#[inline(always)]
+fn carries(i: usize, t: u64) -> u8 {
+    let one = (rec(i).moved_cap.load(Ordering::Relaxed) != 0) as u8;
+    match V2MSGS.get(i) {
+        Some(m) if m.gen.load(Ordering::Relaxed) == tag_gen(t) => one.max((m.counts.load(Ordering::Relaxed) >> 8) as u8),
+        _ => one,
+    }
+}
+
 /// Under `q` (endpoint slot `ep`): take the oldest queued call for server
 /// `server` (task slot `server_idx`), or clear `ep`'s ready bit when there is
 /// none for it.
@@ -1065,7 +1234,7 @@ fn v1_refuses(i: usize, t: u64) -> bool {
 fn take_locked<const V1: bool>(
     q: &mut Queue, ep: usize, server_idx: usize, server: u32, refused: &mut Option<Completed>,
 ) -> Option<Accepted> {
-    if q.gen == 0 || q.owner != server || q.send_head == NIL {
+    if q.gen == 0 || (q.owner != server && !q.joined(server)) || q.send_head == NIL {
         ready_clear(server_idx, ep);
         return None;
     }
@@ -1081,29 +1250,67 @@ fn take_locked<const V1: bool>(
             // As the v1 accept's refusal: the server never saw the call, and
             // what it moved stays for the caller to take back.
             r.server.store(server, Ordering::Relaxed);
-            *refused = Some(complete_locked(i, ep, DEADLOCK, server, false));
+            *refused = Some(complete_locked(i, ep, DEADLOCK, server, false, NO_DONEE));
             return None;
         }
         if q.send_head == NIL {
             q.refused = 0;
         }
     }
-    if V1 && v1_refuses(i, t) {
+    if V1 && v1_refuses(i, t) || !V1 && carries(i, t) > takes(server_idx) {
         // `pending = false`: the moved capabilities stay where they are (the
         // server's table) for the caller to take back, not to be revoked.
         // The record names that table, for a caller that exits before it
         // collects ([`release_caller`] revokes them then).
         r.server.store(server, Ordering::Relaxed);
-        *refused = Some(complete_locked(i, ep, V1_ACCEPT, server, false));
+        *refused = Some(complete_locked(i, ep, V1_ACCEPT, server, false, NO_DONEE));
+        return None;
+    }
+    if q.n_joined != 0 && !retarget_to_taker(r, i, server) {
+        r.donee.store(DONEE_REFUSED, Ordering::Relaxed);
+        r.server.store(server, Ordering::Relaxed);
+        *refused = Some(complete_locked(i, ep, DEADLOCK, server, false, NO_DONEE));
         return None;
     }
     r.server.store(server, Ordering::Relaxed);
     r.tag.store(tag(tag_gen(t), ep as u64, S_ACCEPTED), Ordering::Relaxed);
+    retained::end(server_idx);
     let mut w = [0u64; WORDS];
     for (d, s) in w.iter_mut().zip(r.words.iter()) {
         *d = s.load(Ordering::Relaxed);
     }
-    Some((make_handle(i, tag_gen(t)), r.caller.load(Ordering::Relaxed), w, r.moved_cap.load(Ordering::Relaxed)))
+    let moved = r.moved_cap.load(Ordering::Relaxed) as azos_abi::cap::HandleWord;
+    Some((make_handle(i, tag_gen(t)), r.caller.load(Ordering::Relaxed), w, moved, word_of(ep, q.gen)))
+}
+
+/// Move the priority donation of the queued or accepted call of slot `i` to `server`: its new donee, `None` when the edge would close a cycle. Under the queue lock, as [`rebind`]'s retarget.
+#[cfg(not(test))]
+#[inline(always)]
+fn move_edge(i: usize, server: u32) -> Option<u32> {
+    crate::fastcall::retarget_donation(i, server, azos_sched::idx_for_tid(server)?)
+}
+
+/// A test has no wait graph: the edge moves to `server`, or closes a cycle under [`BREAK_TAKER_CYCLE`].
+#[cfg(test)]
+fn move_edge(_i: usize, server: u32) -> Option<u32> {
+    (!broken(BREAK_TAKER_CYCLE)).then_some(server)
+}
+
+/// A call queued for one member of a group and taken by another: its caller's priority goes to the one that serves it. Under the queue lock, as [`rebind`]'s retarget. `false` when the new edge would close a cycle; the call is then answered [`DEADLOCK`]. A call with no donation, or taken by the member it names, is left alone.
+#[inline(always)]
+fn retarget_to_taker(r: &Rec, i: usize, server: u32) -> bool {
+    let named = r.server.load(Ordering::Relaxed);
+    let d = r.donee.load(Ordering::Relaxed);
+    if named == 0 || named == server || d == NO_DONEE || d == DONEE_REFUSED || broken(BREAK_TAKER_EDGE) {
+        return true;
+    }
+    match move_edge(i, server) {
+        Some(n) => {
+            r.donee.store(n, Ordering::Relaxed);
+            true
+        }
+        None => false,
+    }
 }
 
 /// Server `server` (task slot `server_idx`) takes its oldest queued call on
@@ -1183,8 +1390,7 @@ fn lock_rec(i: usize) -> Option<(usize, u64, impl core::ops::DerefMut<Target = Q
 /// The checks and the deposit of a reply, under the lock of the endpoint
 /// record `i`'s tag `t` names. With `keep_donee`, the donation stays in the
 /// record for the client to return when it collects (and `Woke` reports
-/// none): written before the state is published, because a collect reads
-/// the record without the lock.
+/// none). Without it the client's edge is dropped before the answer shows.
 #[inline(always)]
 #[allow(clippy::too_many_arguments, reason = "one parameter per field of the IPC record")]
 fn reply_locked(_q: &mut Queue, i: usize, t: u64, g: u64, replier: u32, privileged: bool, words: [u64; WORDS], keep_donee: bool) -> Reply {
@@ -1204,7 +1410,7 @@ fn reply_locked(_q: &mut Queue, i: usize, t: u64, g: u64, replier: u32, privileg
         d.store(s, Ordering::Relaxed);
     }
     let donee = if keep_donee { NO_DONEE } else { r.donee.swap(NO_DONEE, Ordering::Relaxed) };
-    r.tag.store(tag(g, tag_ep(t) as u64, S_REPLIED), Ordering::Release);
+    end_call(i, donee, tag(g, tag_ep(t) as u64, S_REPLIED));
     Reply::Woke { caller: r.caller.load(Ordering::Relaxed), rec: i, donee }
 }
 
@@ -1212,6 +1418,23 @@ fn reply_locked(_q: &mut Queue, i: usize, t: u64, g: u64, replier: u32, privileg
 /// the call; `privileged` (a kernel task) skips the ownership check, never
 /// the generation check.
 pub fn reply(handle: u64, replier: u32, privileged: bool, words: [u64; WORDS]) -> Reply {
+    refused_ends_kept(handle, replier, reply_in(handle, replier, privileged, words))
+}
+
+/// What a reply that did not deliver leaves behind: if its server kept a ceiling for that call, the call is over for it.
+/// Canary `ipc-refused-reply-keeps-canary`: the ceiling stays.
+#[inline(always)]
+fn refused_ends_kept(handle: u64, replier: u32, r: Reply) -> Reply {
+    if !matches!(r, Reply::Woke { .. }) && !cfg!(feature = "ipc-refused-reply-keeps-canary") {
+        if let Some(slot) = slot_of(replier) {
+            retained::answered(slot, replier, handle);
+        }
+    }
+    r
+}
+
+#[inline(always)]
+fn reply_in(handle: u64, replier: u32, privileged: bool, words: [u64; WORDS]) -> Reply {
     let Some(i) = handle_rec(handle) else { return Reply::Refused };
     let Some((_, t, mut q)) = lock_rec(i) else { return Reply::Refused };
     reply_locked(&mut q, i, t, handle_gen(handle), replier, privileged, words, false)
@@ -1232,6 +1455,18 @@ pub fn reply_then_accept(
     server_idx: usize,
     refused: impl FnMut(Completed),
 ) -> (Reply, Option<Accepted>) {
+    let (r, next) = reply_then_accept_in(handle, replier, privileged, words, server_idx, refused);
+    (refused_ends_kept(handle, replier, r), next)
+}
+
+fn reply_then_accept_in(
+    handle: u64,
+    replier: u32,
+    privileged: bool,
+    words: [u64; WORDS],
+    server_idx: usize,
+    mut refused: impl FnMut(Completed),
+) -> (Reply, Option<Accepted>) {
     let Some(i) = handle_rec(handle) else { return (Reply::Refused, None) };
     let Some((ep, t, mut q)) = lock_rec(i) else { return (Reply::Refused, None) };
     // A next call queued here for this server: its bit is in the server's
@@ -1239,13 +1474,14 @@ pub fn reply_then_accept(
     // mask answers "none anywhere" with one load.
     let any = ready_any(server_idx);
     let here = any && q.gen != 0 && q.owner == replier && q.send_head != NIL;
-    // This is the v1 accept: a v2 call at the head is refused, which cannot
-    // happen in this hold (its caller is woken with no lock held), so the
-    // answer keeps the donation as when the next call is elsewhere, and
-    // `accept` below refuses it and goes on.
+    // This is the v1 accept: a v2 call at the head, or one a live swap marked
+    // refused, cannot be answered in this hold (its caller is woken with no
+    // lock held), so the answer keeps the donation as when the next call is
+    // elsewhere, and `accept` below refuses it and goes on.
     let here = here && {
         let h = q.send_head as usize;
-        !v1_refuses(h, rec(h).tag.load(Ordering::Relaxed))
+        let marked = q.refused != 0 && rec(h).donee.load(Ordering::Relaxed) == DONEE_REFUSED && !broken(BREAK_REFUSED_HEAD);
+        !marked && !v1_refuses(h, rec(h).tag.load(Ordering::Relaxed))
     };
     let r = reply_locked(&mut q, i, t, handle_gen(handle), replier, privileged, words, !here);
     if !matches!(r, Reply::Woke { .. }) {
@@ -1253,7 +1489,14 @@ pub fn reply_then_accept(
     }
     if here {
         // The head was checked in this hold: take it as the v2 accept would.
-        return (r, take_locked::<false>(&mut q, ep, server_idx, replier, &mut None));
+        let mut completed = None;
+        let next = take_locked::<true>(&mut q, ep, server_idx, replier, &mut completed);
+        drop(q);
+        if let Some(c) = completed {
+            refused(c);
+            return (r, accept::<true>(server_idx, replier, refused));
+        }
+        return (r, next);
     }
     drop(q);
     (r, if any { accept::<true>(server_idx, replier, refused) } else { None })
@@ -1280,15 +1523,15 @@ pub trait Claim {
     /// Claim the task in slot `slot`; `false` leaves it untouched.
     fn claim(&mut self, slot: usize) -> bool;
     /// Asked by [`fast_call`] once [`Claim::claim`] succeeded, still under
-    /// the lock, with the call made (its record ACCEPTED, `handle`, from
-    /// `caller`, `words`): hand it to the claimed server directly, as its
+    /// the lock, with the call made (its record ACCEPTED, `handle`, through
+    /// `endpoint`, `words`): hand it to the claimed server directly, as its
     /// accept's own take of the deposit would (Chain E commit 9, the server's
     /// resume point). `true`: handed, and no deposit is left; the record stays
     /// ACCEPTED, in that server's service, as after a take. The default hands
     /// nothing.
     #[inline(always)]
-    fn hand_call(&mut self, handle: u64, caller: u32, words: &[u64; WORDS]) -> bool {
-        let _ = (handle, caller, words);
+    fn hand_call(&mut self, handle: u64, endpoint: u64, words: &[u64; WORDS]) -> bool {
+        let _ = (handle, endpoint, words);
         false
     }
     /// Asked by [`fast_reply`] once [`Claim::claim`] succeeded, still under
@@ -1306,12 +1549,19 @@ pub trait Claim {
 /// No deposit (a handle is a non-negative `i64`, so this is never one).
 const NO_DEPOSIT: u64 = u64::MAX;
 
-/// Per server task slot: the handle of a call the fast path accepted on the
+/// A call the fast path accepted for a parked server.
+struct Deposit {
+    handle: AtomicU64,
+    /// The endpoint it came through ([`endpoint_word`]), written before `handle`.
+    endpoint: AtomicU64,
+}
+
+/// Per server task slot: the call the fast path accepted on the
 /// server's behalf while it was parked in its accept, for that accept to take
 /// when it resumes ([`take_deposit`]). At most one at a time: the server is
 /// claimed (no longer `Blocked`) from the deposit until it takes it, and only
 /// a parked server is deposited to.
-static DEPOSIT: [AtomicU64; RECS] = [const { AtomicU64::new(NO_DEPOSIT) }; RECS];
+static DEPOSIT: [Deposit; RECS] = [const { Deposit { handle: AtomicU64::new(NO_DEPOSIT), endpoint: AtomicU64::new(0) } }; RECS];
 
 /// The fast path's call: queue nothing, but write `caller`'s record (task
 /// slot `caller_idx`) as already ACCEPTED by `owner` (task slot `owner_idx`)
@@ -1360,14 +1610,43 @@ pub fn fast_call(
     }
     r.moved_cap.store(0, Ordering::Relaxed);
     r.donee.store(donee, Ordering::Relaxed);
+    retained::end(owner_idx);
     // Release: the drain's lock-free scan reads the tag with Acquire.
     r.tag.store(tag(g, ep as u64, S_ACCEPTED), Ordering::Release);
     let h = make_handle(caller_idx, g);
-    if !claim.hand_call(h, caller, &words) {
-        d.store(h, Ordering::Relaxed);
+    let endpoint = word_of(ep, gen);
+    if !claim.hand_call(h, endpoint, &words) {
+        d.endpoint.store(endpoint, Ordering::Relaxed);
+        d.handle.store(h, Ordering::Release);
     }
     drop(q);
     Some(h)
+}
+
+/// [`fast_call`] for a descriptor-form call: `msg` and `badge` are stamped on the caller's record first, as the ordinary path stamps them (`fits_regs` set: only a call a register-form accept can hold is handed over). A refused call is unstamped.
+#[inline(always)]
+#[allow(clippy::too_many_arguments, reason = "one parameter per field of the IPC record")]
+pub fn fast_call_v2(
+    caller_idx: usize,
+    caller: u32,
+    ep: usize,
+    gen: u32,
+    owner: u32,
+    owner_idx: usize,
+    words: [u64; WORDS],
+    donee: u32,
+    badge: u32,
+    msg: &Payload,
+    claim: impl Claim,
+) -> Option<u64> {
+    stamp_msg(caller_idx, msg, true);
+    stamp_badge(caller_idx, badge);
+    let h = fast_call(caller_idx, caller, ep, gen, owner, owner_idx, words, donee, claim);
+    if h.is_none() {
+        unstamp_badge(caller_idx);
+        unstamp_msg(caller_idx);
+    }
+    h
 }
 
 /// The fast path's reply: `replier` (task slot `replier_idx`) answers the
@@ -1431,10 +1710,10 @@ pub fn fast_reply(
 #[inline(always)]
 pub fn take_deposit(server_idx: usize, server: u32) -> Option<(usize, u64)> {
     let d = DEPOSIT.get(server_idx)?;
-    if d.load(Ordering::Relaxed) == NO_DEPOSIT {
+    if d.handle.load(Ordering::Relaxed) == NO_DEPOSIT {
         return None;
     }
-    let h = d.swap(NO_DEPOSIT, Ordering::Acquire);
+    let h = d.handle.swap(NO_DEPOSIT, Ordering::Acquire);
     let i = handle_rec(h)?;
     let r = rec(i);
     let t = r.tag.load(Ordering::Acquire);
@@ -1455,6 +1734,12 @@ pub fn deposit_word(i: usize, k: usize) -> u64 {
 #[inline(always)]
 pub fn deposit_caller(i: usize) -> u32 {
     rec(i).caller.load(Ordering::Relaxed)
+}
+
+/// The endpoint of the call the server in task slot `server_idx` just took with [`take_deposit`].
+#[inline(always)]
+pub fn deposit_endpoint(server_idx: usize) -> u64 {
+    DEPOSIT.get(server_idx).map_or(0, |d| d.endpoint.load(Ordering::Relaxed))
 }
 
 /// What a caller finds when it collects (see [`collect`]).
@@ -1606,10 +1891,45 @@ fn withdraw(handle: u64, caller: u32, keep_answered: bool) -> (bool, Abandoned) 
         S_ACCEPTED | S_REPLIED | S_DONE => {}
         _ => return (false, none),
     }
+    if st == S_ACCEPTED {
+        keep_ceiling(i, t);
+    }
     let donee = take_donee(r);
     free(i, tag_gen(t));
+    drop(q);
+    #[cfg(test)]
+    LEFT.run(true);
     (false, Abandoned { donee, was_queued: st == S_PENDING })
 }
+
+/// The accepted call `i` (tag `t`) is leaving under its server's hands: its server's slot keeps the call's ceiling, under the record's lock, before the record is free.
+fn keep_ceiling(i: usize, t: u64) {
+    let Some(c) = CEILINGS.get(i).filter(|c| CHAIN && c.gen.load(Ordering::Relaxed) == tag_gen(t)) else { return };
+    let ceiling = c.deadline.load(Ordering::Relaxed);
+    let server = rec(i).server.load(Ordering::Relaxed);
+    if ceiling == 0 || cfg!(feature = "ipc-withdraw-drops-ceiling-canary") {
+        return;
+    }
+    if let Some(slot) = slot_of(server) {
+        retained::keep(slot, retained::Retained { server, call: make_handle(i, tag_gen(t)), ceiling });
+    }
+}
+
+#[cfg(target_os = "none")]
+fn slot_of(tid: u32) -> Option<usize> {
+    azos_sched::idx_for_tid(tid)
+}
+
+#[cfg(not(target_os = "none"))]
+static HOST_SLOTS: std::sync::Mutex<Vec<(u32, usize)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(not(target_os = "none"))]
+fn slot_of(tid: u32) -> Option<usize> {
+    HOST_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|s| s.0 == tid).map(|s| s.1)
+}
+
+#[cfg(test)]
+static LEFT: crate::port_link::TestHook = crate::port_link::TestHook::new();
 
 /// The endpoint slot and handle of the call the task in slot `caller_idx`
 /// has in service (accepted, not yet answered), if it has one: what a notice
@@ -1619,6 +1939,31 @@ fn withdraw(handle: u64, caller: u32, keep_answered: bool) -> (bool, Abandoned) 
 pub fn in_service_call(caller_idx: usize) -> Option<(usize, u64)> {
     let t = RECORDS.get(caller_idx)?.tag.load(Ordering::Acquire);
     (tag_state(t) == S_ACCEPTED).then(|| (tag_ep(t), make_handle(caller_idx, tag_gen(t))))
+}
+
+/// The serving task the call of the task in slot `caller_idx` waits on: the owner stamped on
+/// the endpoint while the call is queued, the task that accepted it once it is in service.
+/// `None` for a task with no call outstanding, an endpoint with no one to serve it, and when
+/// the queue is busy: a diagnostic read, which never waits for the lock.
+pub fn call_owner(caller_idx: usize) -> Option<u32> {
+    let r = RECORDS.get(caller_idx)?;
+    let t = r.tag.load(Ordering::Acquire);
+    let owner = match tag_state(t) {
+        S_ACCEPTED => r.server.load(Ordering::Relaxed),
+        S_PENDING => QUEUES.get(tag_ep(t))?.try_lock_irqsave()?.owner,
+        _ => return None,
+    };
+    let unchanged = r.tag.load(Ordering::Acquire) == t;
+    (unchanged && owner != 0 && owner != UNCLAIMED && owner != HANDOVER).then_some(owner)
+}
+
+/// The RX owner has accepted this caller's indefinite terminal read and still holds its reply.
+pub fn waiting_for_input(slot: usize, caller: u32, reader: u32) -> bool {
+    if reader == 0 { return false; }
+    let Some((_, handle)) = in_service_call(slot) else { return false };
+    let Some(msg) = accept_msg(handle, reader) else { return false };
+    msg.n_words == 2 && msg.words[0] == azos_abi::ushell::TERMINAL_READ_EVENT
+        && msg.words[1] == u32::MAX as u64 && deposit_caller(slot) == caller
 }
 
 /// The task in slot `idx` (TID `tid`) is exiting: withdraw its own call if
@@ -1650,6 +1995,9 @@ pub fn release_caller(idx: usize, tid: u32) -> Option<Completed> {
         && matches!(r.status.load(Ordering::Relaxed), V1_ACCEPT | DEADLOCK);
     let strands = pending || refused;
     let (n_v2_caps, v2_caps) = if strands { take_v2_caps(idx, tag_gen(t)) } else { (0, [0; V2_CAPS]) };
+    if tag_state(t) == S_ACCEPTED {
+        keep_ceiling(idx, t);
+    }
     let c = Completed {
         caller: tid,
         handle: make_handle(idx, tag_gen(t)),
@@ -1661,7 +2009,7 @@ pub fn release_caller(idx: usize, tid: u32) -> Option<Completed> {
         } else {
             0
         },
-        moved_cap: if strands { r.moved_cap.load(Ordering::Relaxed) } else { 0 },
+        moved_cap: if strands { r.moved_cap.load(Ordering::Relaxed) as azos_abi::cap::HandleWord } else { 0 },
         n_v2_caps,
         v2_caps,
     };
@@ -1754,19 +2102,19 @@ pub fn delegate(
     if tag_gen(t) != handle_gen(handle) {
         return Delegated::Stale;
     }
-    let owner = q.serving();
+    let holder_serves = q.serves(holder);
     if !to_alive(to) && !cfg!(feature = "ipc-delegate-dead-canary") {
-        if holder != owner {
+        if !holder_serves {
             DELEGATED.fetch_sub(1, Ordering::Relaxed);
         }
-        let c = complete_locked(i, ep, PEER_DIED, holder, false);
+        let c = complete_locked(i, ep, PEER_DIED, holder, false, NO_DONEE);
         drop(q);
         done(c);
         return Delegated::Gone;
     }
     r.server.store(to, Ordering::Relaxed);
     // Counted while some record's holder is not its endpoint's server.
-    match (holder == owner, to == owner) {
+    match (holder_serves, q.serves(to)) {
         (true, false) => {
             DELEGATED.fetch_add(1, Ordering::Relaxed);
         }
@@ -1784,6 +2132,10 @@ pub fn delegate(
 /// count kept. Canary `ipc-reply-twice`: an answered call takes a second
 /// reply.
 pub fn reply_warrant(handle: u64, holder: u32, words: [u64; WORDS]) -> Reply {
+    refused_ends_kept(handle, holder, reply_warrant_in(handle, holder, words))
+}
+
+fn reply_warrant_in(handle: u64, holder: u32, words: [u64; WORDS]) -> Reply {
     let Some(i) = handle_rec(handle) else { return Reply::Refused };
     let Some((_, t, mut q)) = lock_rec(i) else { return Reply::Refused };
     let r = rec(i);
@@ -1793,7 +2145,7 @@ pub fn reply_warrant(handle: u64, holder: u32, words: [u64; WORDS]) -> Reply {
         }
         return Reply::Woke { caller: r.caller.load(Ordering::Relaxed), rec: i, donee: NO_DONEE };
     }
-    let delegated = tag_state(t) == S_ACCEPTED && r.server.load(Ordering::Relaxed) != q.serving();
+    let delegated = tag_state(t) == S_ACCEPTED && !q.serves(r.server.load(Ordering::Relaxed));
     let out = reply_locked(&mut q, i, t, handle_gen(handle), holder, false, words, false);
     if delegated && matches!(out, Reply::Woke { .. }) {
         DELEGATED.fetch_sub(1, Ordering::Relaxed);
@@ -1859,10 +2211,14 @@ const CHAIN: bool = true;
 const NO_HOLD: u64 = 0;
 
 /// Per task slot, one word so every update is one atomic step: the record of the
-/// deadline warrant the task last took (high half, plus one), [`OWED`], [`HOLD_GEN`]
-/// and how many it holds ([`HOLD_COUNT`]). The count is exact through the descriptor form; a call that ends
-/// another way (a withdrawn caller) leaves it high, and a count above one is checked
-/// against the records ([`live_warrants`]). Too high costs a rescan; too low loses a hold.
+/// deadline warrant with the earliest ceiling the task holds (high half, plus one),
+/// [`OWED`], [`HOLD_GEN`] and how many it holds ([`HOLD_COUNT`]). A take ([`hold`]) keeps
+/// the earlier of the stored ceiling and the new one; a release ([`unhold`]) that finds
+/// the stored warrant answered names the next earliest from the records, so [`held`]
+/// reads one word and checks one record. The count is exact through the descriptor form; a
+/// call that ends another way (a withdrawn caller) leaves it high and its record answered:
+/// a reader that finds the named record gone checks all of them ([`live_warrants`]). Too
+/// high costs a rescan; too low loses a hold.
 static HOLDING: [AtomicU64; RECS] = [const { AtomicU64::new(NO_HOLD) }; RECS];
 
 /// Set when a rescan lowered the count: the slot's own `unhold` of a warrant the rescan
@@ -1896,9 +2252,19 @@ const fn hold_parts(w: u64) -> (Option<usize>, u32) {
     (((w >> 32) as usize).checked_sub(1), (w & HOLD_COUNT) as u32)
 }
 
+/// `w` naming record `rec` as the earliest warrant, or none; the count and generation stay.
+#[inline(always)]
+const fn name_rec(w: u64, rec: Option<usize>) -> u64 {
+    let low = w & 0xFFFF_FFFF;
+    match rec {
+        Some(i) => low | ((i as u64 + 1) << 32),
+        None => low,
+    }
+}
+
 /// What [`held`] found. Canaries: `ipc-ceiling-stale-canary` ([`ceiling_of`]
 /// does not look at the record's current generation) and
-/// `ipc-hold-count-canary` ([`held`] trusts the last accepted warrant).
+/// `ipc-hold-count-canary` (the hold word names the last accepted warrant, [`held`] trusts it).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Held {
     /// The task works under no live deadline warrant.
@@ -1923,6 +2289,8 @@ fn held_in(i: usize, holder: u32) -> Option<u64> {
 /// the records; asked only off the single-warrant path.
 #[cold]
 fn live_warrants(holder: u32) -> (u8, u64, u64) {
+    #[cfg(test)]
+    SCANS.with(|n| n.set(n.get() + 1));
     let (mut n, mut handle, mut ceiling) = (0u8, NO_HOLD, u64::MAX);
     for (i, r) in RECORDS.iter().enumerate() {
         let t = r.tag.load(Ordering::Acquire);
@@ -1941,6 +2309,60 @@ fn live_warrants(holder: u32) -> (u8, u64, u64) {
     (n, handle, ceiling)
 }
 
+/// The warrant record `i` names and its ceiling, when `holder` works under it now.
+#[inline(always)]
+fn live_hold(i: usize, holder: u32) -> Option<(u64, u64)> {
+    let handle = held_in(i, holder)?;
+    Some((handle, ceiling_of(handle)?))
+}
+
+/// Record passes [`live_warrants`] made on this thread: what the host tests count.
+#[cfg(test)]
+std::thread_local! {
+    static SCANS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// The record the word `w` names once the call `handle` (record `i`) is held: the earlier
+/// ceiling of it and the one stored, which is the earliest of the others while it is live. A
+/// stored record that is answered, or is `i` itself taken again (its call may be a reuse of
+/// the stored one's record), says nothing about the others: the records decide.
+fn earliest_on_take(w: u64, holder: u32, handle: u64, i: usize) -> usize {
+    let Some(stored) = hold_parts(w).0 else { return i };
+    if cfg!(feature = "ipc-hold-count-canary") {
+        return i;
+    }
+    let Some(ceiling) = ceiling_of(handle) else { return stored };
+    match live_hold(stored, holder) {
+        Some((_, c)) if stored != i => {
+            if c <= ceiling {
+                stored
+            } else {
+                i
+            }
+        }
+        _ => {
+            let (n, h, c) = live_warrants(holder);
+            match handle_rec(h) {
+                Some(r) if n > 0 && c <= ceiling => r,
+                _ => i,
+            }
+        }
+    }
+}
+
+/// `w`, after a warrant of `holder` was released: when the record it names was the one
+/// answered, the next earliest from the records, or none.
+fn earliest_on_release(w: u64, holder: u32) -> u64 {
+    let Some(stored) = hold_parts(w).0 else { return w };
+    if cfg!(feature = "ipc-hold-count-canary") || live_hold(stored, holder).is_some() {
+        return w;
+    }
+    let (n, h, _) = live_warrants(holder);
+    #[cfg(test)]
+    GAP.run(true);
+    name_rec(w, handle_rec(h).filter(|_| n > 0))
+}
+
 /// The task in slot `slot` (TID `holder`) accepted the call `handle` with the
 /// descriptor form, and it carries a deadline: it works under that warrant
 /// from now on. `ipc-hold-recount-canary` recounts from the records instead, which a
@@ -1952,18 +2374,19 @@ pub fn hold(slot: usize, holder: u32, handle: u64) {
     let (Some(h), Some(i)) = (HOLDING.get(slot), handle_rec(handle)) else { return };
     let _ = h.fetch_update(Ordering::AcqRel, Ordering::Acquire, |w| {
         let n = if cfg!(feature = "ipc-hold-recount-canary") { live_warrants(holder).0 as u32 } else { hold_parts(w).1.saturating_add(1) };
-        Some(hold_word(i, n.max(1)) | (w & OWED) | next_gen(w))
+        Some(hold_word(earliest_on_take(w, holder, handle, i), n.max(1)) | (w & OWED) | next_gen(w))
     });
 }
 
-/// The task in slot `slot` answered a deadline call through the descriptor
-/// form: one warrant fewer; none left, nothing held.
-pub fn unhold(slot: usize) {
+/// The task in slot `slot` (TID `holder`) answered a deadline call through the descriptor
+/// form: one warrant fewer; none left, nothing held. The call is answered before this runs, so
+/// a word that still names it names the next earliest warrant afterwards.
+pub fn unhold(slot: usize, holder: u32) {
     if let Some(h) = HOLDING.get(slot) {
         let _ = h.fetch_update(Ordering::AcqRel, Ordering::Acquire, |w| match hold_parts(w) {
-            _ if w & OWED != 0 => Some(w & !OWED),
+            _ if w & OWED != 0 => Some(earliest_on_release(w & !OWED, holder)),
             (Some(_), n) if n as u64 == HOLD_COUNT => None,
-            (Some(i), n) if n > 1 => Some(hold_word(i, n - 1) | (w & HOLD_GEN)),
+            (Some(i), n) if n > 1 => Some(earliest_on_release(hold_word(i, n - 1) | (w & HOLD_GEN), holder)),
             _ => Some(w & HOLD_GEN),
         });
     }
@@ -1976,13 +2399,13 @@ pub fn clear_hold(slot: usize) {
     }
 }
 
-/// The warrant `handle` moved from the task in slot `from` to the one in
+/// The warrant `handle` moved from the task in slot `from` (TID `from_tid`) to the one in
 /// slot `to` (TID `to_tid`): `to` works under it now.
-pub fn move_hold(from: usize, to: usize, to_tid: u32, handle: u64) {
+pub fn move_hold(from: usize, from_tid: u32, to: usize, to_tid: u32, handle: u64) {
     if ceiling_of(handle).is_none() {
         return;
     }
-    unhold(from);
+    unhold(from, from_tid);
     hold(to, to_tid, handle);
 }
 
@@ -2011,19 +2434,19 @@ pub fn held(slot: usize, holder: u32) -> Held {
 fn held_slow(slot: usize, holder: u32) -> Held {
     let w = HOLDING[slot].load(Ordering::Acquire);
     let (Some(i), n) = hold_parts(w) else { return Held::None };
-    // The last warrant taken is the only one held, and live: the common case
-    // (the canary trusts the last one whatever the count).
-    if cfg!(feature = "ipc-hold-count-canary") || n == 1 {
-        if let Some((handle, ceiling)) = held_in(i, holder).and_then(|h| Some((h, ceiling_of(h)?))) {
+    // The word names the earliest warrant: while that record is live there is nothing to
+    // scan. A saturated count says calls ended unreleased, so the records are counted anew
+    // (the canary trusts the named record whatever the count and does not look further).
+    match live_hold(i, holder) {
+        Some((handle, ceiling)) if n as u64 != HOLD_COUNT || cfg!(feature = "ipc-hold-count-canary") => {
             return Held::Live { handle, ceiling };
         }
-        if cfg!(feature = "ipc-hold-count-canary") {
-            return Held::None;
-        }
+        None if cfg!(feature = "ipc-hold-count-canary") => return Held::None,
+        _ => {}
     }
-    // Several warrants, or the last one was answered (out of order) while an earlier
-    // one is still held: the records say which are live, and the earliest ceiling
-    // among them binds.
+    // The named warrant was answered another way than through `unhold` (a withdrawn
+    // caller, the register-form reply): the records say which are live, and the earliest
+    // ceiling among them binds.
     settle(slot, w, live_warrants(holder))
 }
 
@@ -2079,7 +2502,7 @@ pub struct Payload {
     /// Inline data.
     pub words: [u64; V2_WORDS],
     /// The receiver's handles.
-    pub caps: [u32; V2_CAPS],
+    pub caps: [azos_abi::cap::HandleWord; V2_CAPS],
     /// The caller's deadline (`MsgDesc::deadline`): absolute ns on
     /// `clock_id`, 0 = none. Carried so the server reads it (deadline
     /// inheritance); an answer carries none.
@@ -2101,6 +2524,20 @@ impl Payload {
     pub const EMPTY: Self = Payload {
         n_words: 0, n_caps: 0, words: [0; V2_WORDS], caps: [0; V2_CAPS], deadline: 0, clock_id: 0, label: 0, flags: 0,
     };
+
+    /// What a sent descriptor carries: the words its count names, never one past them, and `got`, the receiver's
+    /// handles of the capabilities that moved. `label` has the sender's principal added.
+    #[inline(always)]
+    pub fn of(d: &azos_abi::ipc_msg::MsgDesc, got: &[azos_abi::cap::CapHandle], label: u32) -> Self {
+        let mut p = Payload { n_words: d.n_words, n_caps: got.len() as u8, label, ..Self::EMPTY };
+        for (w, s) in p.words.iter_mut().zip(d.words.iter()).take(d.n_words as usize) {
+            *w = *s;
+        }
+        for (c, h) in p.caps.iter_mut().zip(got.iter()) {
+            *c = h.to_word();
+        }
+        p
+    }
 }
 
 /// Per record, beside it like [`BADGES`]: the v2 request (valid while `gen`
@@ -2111,7 +2548,7 @@ struct V2Msg {
     gen: AtomicU64,
     counts: AtomicU32,
     words: [AtomicU64; V2_WORDS],
-    caps: [AtomicU32; V2_CAPS],
+    caps: [core::sync::atomic::AtomicUsize; V2_CAPS],
     deadline: AtomicU64,
     clock_id: AtomicU32,
     label: AtomicU32,
@@ -2122,7 +2559,7 @@ static V2MSGS: [V2Msg; RECS] = [const {
         gen: AtomicU64::new(NO_BADGE_GEN),
         counts: AtomicU32::new(0),
         words: [const { AtomicU64::new(0) }; V2_WORDS],
-        caps: [const { AtomicU32::new(0) }; V2_CAPS],
+        caps: [const { core::sync::atomic::AtomicUsize::new(0) }; V2_CAPS],
         deadline: AtomicU64::new(0),
         clock_id: AtomicU32::new(0),
         label: AtomicU32::new(0),
@@ -2199,6 +2636,21 @@ pub fn unstamp_msg(caller_idx: usize) {
     }
 }
 
+/// The most capabilities the caller of each record takes with its reply, from its descriptor. The caller's own
+/// thread writes it before it queues the call.
+static REPLY_TAKES: [AtomicU8; RECS] = [const { AtomicU8::new(0) }; RECS];
+
+pub fn declare_reply_caps(caller_idx: usize, caps: u8) {
+    if let Some(t) = REPLY_TAKES.get(caller_idx) {
+        t.store(caps, Ordering::Release);
+    }
+}
+
+/// What the caller of `handle` declared; 0 for a handle that names no record.
+pub fn reply_takes(handle: u64) -> u8 {
+    handle_rec(handle).and_then(|i| REPLY_TAKES.get(i)).map_or(0, |t| t.load(Ordering::Acquire))
+}
+
 /// The v2 request of the call `handle` names, for the holder of its reply
 /// warrant right after it accepted it; `None` for a v1 call, an answered
 /// one, or a task that does not hold the warrant.
@@ -2264,10 +2716,31 @@ pub fn take_reply(caller_idx: usize, handle: u64) -> Option<Payload> {
 /// whose reply warrant `tid` (exiting) holds on an endpoint it does not
 /// serve (the calls on its own endpoints are its endpoints' drain). One
 /// load when no warrant was ever delegated; else one pass over the records.
-pub fn release_holder(tid: u32, mut done: impl FnMut(Completed)) -> usize {
-    if DELEGATED.load(Ordering::Relaxed) == 0 {
+pub fn release_holder(tid: u32, done: impl FnMut(Completed)) -> usize {
+    if DELEGATED.load(Ordering::Relaxed) == 0 && JOINED_TOTAL.load(Ordering::Relaxed) == 0 {
         return 0;
     }
+    complete_held(tid, false, done)
+}
+
+/// Task `tid`, in slot `slot`, replaced its image: complete with `PeerDied`
+/// every call the old one had accepted, whoever serves the endpoint. The new
+/// image knows none of their handles. One [`fast_call`] deposited and nobody
+/// took is among them. The queued calls
+/// stay queued: its accept takes them. Returns how many.
+pub fn release_image(tid: u32, slot: usize, done: impl FnMut(Completed)) -> usize {
+    clear_hold(slot);
+    declare_takes(slot, TAKES_ANY);
+    let n = if cfg!(feature = "exec-accepted-kept-canary") { 0 } else { complete_held(tid, true, done) };
+    // Last: a caller that leaves meanwhile keeps its call's ceiling here.
+    retained::end(slot);
+    n
+}
+
+/// Complete with `PeerDied` the calls `tid` holds the reply warrant of; with
+/// `served`, those on the endpoints it serves too. One record per hold of a
+/// queue lock, `done` with none held.
+fn complete_held(tid: u32, served: bool, mut done: impl FnMut(Completed)) -> usize {
     let mut n = 0;
     for (i, r) in RECORDS.iter().enumerate() {
         let t = r.tag.load(Ordering::Acquire);
@@ -2275,17 +2748,21 @@ pub fn release_holder(tid: u32, mut done: impl FnMut(Completed)) -> usize {
             continue;
         }
         let Some((ep, t, q)) = lock_rec(i) else { continue };
-        if tag_state(t) != S_ACCEPTED || r.server.load(Ordering::Relaxed) != tid || q.serving() == tid {
+        let own = q.serving() == tid;
+        if tag_state(t) != S_ACCEPTED || r.server.load(Ordering::Relaxed) != tid || (own && !served) {
             continue;
         }
-        DELEGATED.fetch_sub(1, Ordering::Relaxed);
-        let c = complete_locked(i, ep, PEER_DIED, tid, false);
+        if !own && !q.joined(tid) {
+            DELEGATED.fetch_sub(1, Ordering::Relaxed);
+        }
+        let c = complete_locked(i, ep, PEER_DIED, tid, false, NO_DONEE);
         drop(q);
         n += 1;
         done(c);
     }
     n
 }
+
 
 /// `(queued, accepted, replied, done)` over every record (diagnostic).
 pub fn census() -> (u32, u32, u32, u32) {
@@ -2322,8 +2799,24 @@ pub fn ids(out: &mut [(u8, u8, u32, u32)]) -> usize {
 // Host substitutes — off-board only, never in the kernel binary.
 // ===========================================================================
 
+/// The step [`end_call`] runs for a donated call; `None` (the default) does nothing.
+#[cfg(not(target_os = "none"))]
+pub fn on_retire(step: Option<fn(usize, u32)>) {
+    *host::RETIRE.lock().unwrap_or_else(|e| e.into_inner()) = step;
+}
+
 #[cfg(not(target_os = "none"))]
 mod host {
+    pub(super) static RETIRE: std::sync::Mutex<Option<fn(usize, u32)>> = std::sync::Mutex::new(None);
+
+    /// Stands in for `fastcall::retire_edge`.
+    pub fn retire_edge(rec: usize, donee: u32) {
+        let step = *RETIRE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(f) = step {
+            f(rec, donee)
+        }
+    }
+
     use core::cell::UnsafeCell;
     use core::ops::{Deref, DerefMut};
     use core::sync::atomic::{AtomicBool, Ordering};
@@ -2344,8 +2837,16 @@ mod host {
             }
             Guard { lock: self }
         }
+        pub fn try_lock_irqsave(&self) -> Option<Guard<'_, T>> {
+            self.locked.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).ok()?;
+            Some(Guard { lock: self })
+        }
         pub fn lock_irqs_off(&self) -> Guard<'_, T> {
             self.lock_irqsave()
+        }
+        #[cfg(test)]
+        pub fn is_locked(&self) -> bool {
+            self.locked.load(Ordering::Relaxed)
         }
     }
 
@@ -2400,12 +2901,18 @@ mod tests {
             }
         }
         for d in DEPOSIT.iter() {
-            d.store(NO_DEPOSIT, Ordering::Relaxed);
+            d.handle.store(NO_DEPOSIT, Ordering::Relaxed);
+            d.endpoint.store(0, Ordering::Relaxed);
         }
         for h in HOLDING.iter() {
             h.store(NO_HOLD, Ordering::Relaxed);
         }
+        retained::reset();
+        LEFT.set(None);
+        *HOST_SLOTS.lock().unwrap_or_else(|e| e.into_inner()) = vec![(SERVER, SERVER_IDX), (WORKER, WORKER_IDX)];
         GAP.set(None);
+        LOST.iter().for_each(|l| l.store(0, Ordering::Relaxed));
+        TAKES.iter().for_each(|t| t.store(TAKES_ANY, Ordering::Relaxed));
         for c in CEILINGS.iter() {
             c.gen.store(NO_BADGE_GEN, Ordering::Relaxed);
         }
@@ -2413,9 +2920,12 @@ mod tests {
         CANARY_REPLY_TWICE.store(false, Ordering::Relaxed);
         CANARY_V1_TAKES_V2.store(false, Ordering::Relaxed);
         DELEGATED.store(0, Ordering::Relaxed);
+        JOINED_TOTAL.store(0, Ordering::Relaxed);
         for b in BREAK.iter() {
             b.store(false, Ordering::Relaxed);
         }
+        WOKEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        EMPTIED.lock().unwrap_or_else(|e| e.into_inner()).clear();
         open(EP, GEN, SERVER);
         g
     }
@@ -2539,8 +3049,8 @@ mod tests {
         let (idx, tid) = (10, 77);
         let h = call(idx, tid, EP, GEN, SERVER, SERVER_IDX, REQ, 0, NO_DONEE).unwrap();
         assert_eq!(wait_state(h, tid), 1);
-        let (sh, caller, w, cap) = accept(SERVER_IDX, SERVER).unwrap();
-        assert_eq!((sh, caller, w, cap), (h, tid, REQ, 0));
+        let (sh, caller, w, cap, ep) = accept(SERVER_IDX, SERVER).unwrap();
+        assert_eq!((sh, caller, w, cap, ep), (h, tid, REQ, 0, endpoint_word(EP as u32, GEN)));
         assert_eq!(accept(SERVER_IDX, SERVER), None, "one call, taken once");
         assert_eq!(reply(h, SERVER, false, RSP), Reply::Woke { caller: tid, rec: idx, donee: NO_DONEE });
         assert_eq!(wait_state(h, tid), 2);
@@ -2569,6 +3079,32 @@ mod tests {
     }
 
     #[test]
+    fn only_held_console_read_waits() {
+        let _e = env();
+        let (slot, caller) = (11, 78);
+        for (op, timeout, external) in [
+            (azos_abi::ushell::TERMINAL_READ_EVENT, u32::MAX as u64, true),
+            (azos_abi::ushell::TERMINAL_READ_EVENT, 50, false),
+            (0, u32::MAX as u64, false),
+        ] {
+            let mut msg = Payload::EMPTY;
+            msg.n_words = 2;
+            msg.words[..2].copy_from_slice(&[op, timeout]);
+            stamp_msg(slot, &msg, false);
+            let h = call(slot, caller, EP, GEN, SERVER, SERVER_IDX, REQ, 0, NO_DONEE).unwrap();
+            assert!(!waiting_for_input(slot, caller, SERVER));
+            accept_v2(SERVER_IDX, SERVER).unwrap();
+            assert_eq!(waiting_for_input(slot, caller, SERVER), external);
+            assert!(!waiting_for_input(slot, caller + 1, SERVER));
+            assert!(!waiting_for_input(slot, caller, SERVER + 1));
+            assert!(!waiting_for_input(slot, caller, 0));
+            reply(h, SERVER, false, RSP);
+            assert!(!waiting_for_input(slot, caller, SERVER));
+            collect(h, caller);
+        }
+    }
+
+    #[test]
     fn more_than_64_concurrent_calls_all_succeed() {
         let _e = env();
         const N: usize = 150;
@@ -2576,7 +3112,7 @@ mod tests {
         let hs: Vec<u64> = (0..N).map(|i| call_from(i).expect("queued")).collect();
         assert_eq!(census().0, N as u32);
         for (i, &h) in hs.iter().enumerate() {
-            let (sh, caller, w, _) = accept(SERVER_IDX, SERVER).expect("served");
+            let (sh, caller, w, ..) = accept(SERVER_IDX, SERVER).expect("served");
             assert_eq!((sh, caller, w[0]), (h, client(i).1, i as u64), "FIFO");
         }
         assert_eq!(accept(SERVER_IDX, SERVER), None);
@@ -2940,7 +3476,7 @@ mod tests {
         assert_eq!(ceiling_of(h3), None);
     }
 
-    /// **A server works under the last deadline warrant it accepted, while it
+    /// **A server works under the deadline warrant it accepted, while it
     /// is unanswered**; after its answer the warrant is not held, though
     /// nothing cleared the slot.
     ///
@@ -2963,8 +3499,8 @@ mod tests {
     /// A's ceiling, not freed; answer A as well and nothing is held. A server is never
     /// admitted past a ceiling it holds.
     ///
-    /// **Canary** `ipc-hold-count-canary`: the last accepted warrant is trusted whatever
-    /// the count, so the minimum and the last-in-first-out assertions go red.
+    /// **Canary** `ipc-hold-count-canary`: the word names the last accepted warrant and a
+    /// release does not name the next earliest, so the answered-first assertion goes red.
     #[test]
     fn two_live_deadline_warrants_bind_the_server_to_the_earliest_ceiling() {
         let _e = env();
@@ -2972,10 +3508,10 @@ mod tests {
         let b = deadline_call(1, D1);
         assert_eq!(held(SERVER_IDX, SERVER), Held::Live { handle: b, ceiling: D1 }, "the soonest of the two");
         assert!(matches!(reply_warrant(b, SERVER, RSP), Reply::Woke { .. }));
-        unhold(SERVER_IDX);
+        unhold(SERVER_IDX, SERVER);
         assert_eq!(held(SERVER_IDX, SERVER), Held::Live { handle: a, ceiling: D2 }, "B answered first: A still binds");
         assert!(matches!(reply_warrant(a, SERVER, RSP), Reply::Woke { .. }));
-        unhold(SERVER_IDX);
+        unhold(SERVER_IDX, SERVER);
         assert_eq!(held(SERVER_IDX, SERVER), Held::None);
         assert_eq!(hold_parts(HOLDING[SERVER_IDX].load(Ordering::Relaxed)), (None, 0), "the slot is cleared at zero");
     }
@@ -2989,7 +3525,7 @@ mod tests {
         let b = deadline_call(1, D1);
         let (idx, tid) = client(1);
         assert!(matches!(reply_warrant(b, SERVER, RSP), Reply::Woke { .. }));
-        unhold(SERVER_IDX);
+        unhold(SERVER_IDX, SERVER);
         assert_eq!(collect(b, tid), Collected::Reply(RSP, NO_DONEE));
         let c = call(idx, tid, EP, GEN, SERVER, SERVER_IDX, REQ, 0, SERVER).unwrap();
         assert_eq!(accept_v2(SERVER_IDX, SERVER).unwrap().0, c);
@@ -3005,7 +3541,7 @@ mod tests {
         let a = deadline_call(0, D2);
         let b = deadline_call(1, D1);
         assert_eq!(delegate(b, SERVER, WORKER, |_| true, |_| {}), Delegated::Moved);
-        move_hold(SERVER_IDX, WORKER_IDX, WORKER, b);
+        move_hold(SERVER_IDX, SERVER, WORKER_IDX, WORKER, b);
         assert_eq!(held(SERVER_IDX, SERVER), Held::Live { handle: a, ceiling: D2 });
         assert_eq!(held(WORKER_IDX, WORKER), Held::Live { handle: b, ceiling: D1 });
     }
@@ -3045,12 +3581,12 @@ mod tests {
         let b = RACED.load(Ordering::Relaxed);
         assert!(hold_parts(HOLDING[SERVER_IDX].load(Ordering::Relaxed)).1 >= 2, "the rescan lowered the count under a live warrant");
         assert!(matches!(reply_warrant(b, SERVER, RSP), Reply::Woke { .. }));
-        unhold(SERVER_IDX);
+        unhold(SERVER_IDX, SERVER);
         assert_eq!(held(SERVER_IDX, SERVER), Held::Live { handle: a, ceiling: D2 }, "the slot was cleared while a was live");
     }
 
     fn reuse_first() {
-        unhold(SERVER_IDX);
+        unhold(SERVER_IDX, SERVER);
         assert_eq!(collect(RACED.load(Ordering::Relaxed), client(0).1), Collected::Reply(RSP, NO_DONEE));
         RACED.store(deadline_call(0, D2), Ordering::Relaxed);
     }
@@ -3078,7 +3614,7 @@ mod tests {
         for _ in 0..HOLD_COUNT {
             hold(SERVER_IDX, SERVER, a);
         }
-        unhold(SERVER_IDX);
+        unhold(SERVER_IDX, SERVER);
         assert_eq!(hold_parts(HOLDING[SERVER_IDX].load(Ordering::Relaxed)).1 as u64, HOLD_COUNT, "an unhold lowered a saturated count");
         assert_eq!(held(SERVER_IDX, SERVER), Held::Live { handle: a, ceiling: D1 });
         assert_eq!(hold_parts(HOLDING[SERVER_IDX].load(Ordering::Relaxed)).1, 1, "the rescan writes the live count");
@@ -3092,12 +3628,12 @@ mod tests {
         let _e = env();
         let first = deadline_call(0, D2);
         assert_eq!(delegate(first, SERVER, WORKER, |_| true, |_| {}), Delegated::Moved);
-        move_hold(SERVER_IDX, WORKER_IDX, WORKER, first);
+        move_hold(SERVER_IDX, SERVER, WORKER_IDX, WORKER, first);
         let second = deadline_call(1, D1);
         assert!(matches!(reply_warrant(first, WORKER, RSP), Reply::Woke { .. }));
         assert_eq!(delegate(second, SERVER, WORKER, |_| true, |_| {}), Delegated::Moved);
-        move_hold(SERVER_IDX, WORKER_IDX, WORKER, second);
-        unhold(WORKER_IDX);
+        move_hold(SERVER_IDX, SERVER, WORKER_IDX, WORKER, second);
+        unhold(WORKER_IDX, WORKER);
         assert_eq!(held(WORKER_IDX, WORKER), Held::Live { handle: second, ceiling: D1 }, "the moved warrant was dropped");
         assert_eq!(held(SERVER_IDX, SERVER), Held::None);
     }
@@ -3112,20 +3648,21 @@ mod tests {
         let b = deadline_call(1, D1);
         assert!(matches!(reply_warrant(b, SERVER, RSP), Reply::Woke { .. }));
         assert_eq!(held(SERVER_IDX, SERVER), Held::Live { handle: a, ceiling: D2 });
-        unhold(SERVER_IDX);
+        unhold(SERVER_IDX, SERVER);
         assert_eq!(held(SERVER_IDX, SERVER), Held::Live { handle: a, ceiling: D2 }, "the late unhold cleared a live hold");
     }
 
-    /// A count left high (a register-form reply, no `unhold`) is brought down by the first
-    /// rescan, so the next call takes the single-warrant shortcut instead of rescanning again.
+    /// A count left high (a register-form reply, no `unhold`) costs the reader nothing: the
+    /// word names the live warrant taken after it, and no record is scanned.
     #[test]
-    fn rescan_lowers_leaked_count() {
+    fn leaked_count_needs_no_scan() {
         let _e = env();
         let a = deadline_call(0, D1);
         assert!(matches!(reply_warrant(a, SERVER, RSP), Reply::Woke { .. }));
         let b = deadline_call(1, D2);
+        let before = scans();
         assert_eq!(held(SERVER_IDX, SERVER), Held::Live { handle: b, ceiling: D2 });
-        assert_eq!(hold_parts(HOLDING[SERVER_IDX].load(Ordering::Relaxed)).1, 1, "the leaked count stays high: every call rescans");
+        assert_eq!(scans(), before, "the leaked count made the read scan");
     }
 
     /// **The count is a hint, not the truth**: a call that ended without a
@@ -3142,6 +3679,112 @@ mod tests {
         assert_eq!(held(SERVER_IDX, SERVER), Held::Live { handle: b, ceiling: D2 });
     }
 
+    /// **A blocked caller is named after the endpoint's stamped owner**, queued or in service,
+    /// and after nothing once its call is answered or the owner is not a task.
+    #[test]
+    fn blocked_call_names_its_owner() {
+        let _e = env();
+        let (idx, tid) = client(0);
+        assert_eq!(call_owner(idx), None, "no call outstanding");
+        let h = call(idx, tid, EP, GEN, SERVER, SERVER_IDX, REQ, 0, NO_DONEE).unwrap();
+        assert_eq!(call_owner(idx), Some(SERVER), "queued: the stamped owner never accepted");
+        assert_eq!(accept(SERVER_IDX, SERVER).unwrap().0, h);
+        assert_eq!(call_owner(idx), Some(SERVER), "in service: the task that accepted");
+        assert!(matches!(reply_warrant(h, SERVER, RSP), Reply::Woke { .. }));
+        assert_eq!(call_owner(idx), None, "answered: the caller waits on no one");
+        assert_eq!(collect(h, tid), Collected::Reply(RSP, NO_DONEE));
+        assert_eq!(call_owner(idx), None);
+    }
+
+    fn scans() -> usize {
+        SCANS.with(|n| n.get())
+    }
+
+    /// **Several live warrants cost the reader one word and one record**: the takes keep the
+    /// earliest ceiling in the word, so no read (the server's own call, or the tick's
+    /// `call_key_of`) passes over the records.
+    ///
+    /// **Canary** `ipc-hold-count-canary`: the last accepted warrant is named, not the earliest.
+    #[test]
+    fn three_warrants_need_no_scan() {
+        let _e = env();
+        let start = scans();
+        let _a = deadline_call(0, D2);
+        let b = deadline_call(1, D1);
+        let _c = deadline_call(2, D2 + D1);
+        for _ in 0..3 {
+            assert_eq!(held(SERVER_IDX, SERVER), Held::Live { handle: b, ceiling: D1 });
+        }
+        assert_eq!(scans(), start, "a take or a read scanned the records");
+    }
+
+    /// **Answering the earliest warrant names the next earliest at once**, so the next read
+    /// is again one word and one record, whichever order the others are answered in.
+    #[test]
+    fn release_names_the_next_earliest() {
+        let _e = env();
+        let a = deadline_call(0, D2);
+        let b = deadline_call(1, D1);
+        let c = deadline_call(2, D2 + D1);
+        assert!(matches!(reply_warrant(b, SERVER, RSP), Reply::Woke { .. }));
+        unhold(SERVER_IDX, SERVER);
+        let after = scans();
+        assert_eq!(held(SERVER_IDX, SERVER), Held::Live { handle: a, ceiling: D2 });
+        assert_eq!(scans(), after, "the release left the read to find the next earliest");
+        assert!(matches!(reply_warrant(a, SERVER, RSP), Reply::Woke { .. }));
+        unhold(SERVER_IDX, SERVER);
+        let after = scans();
+        assert_eq!(held(SERVER_IDX, SERVER), Held::Live { handle: c, ceiling: D2 + D1 });
+        assert_eq!(scans(), after, "the release left the read to find the next earliest");
+        assert!(matches!(reply_warrant(c, SERVER, RSP), Reply::Woke { .. }));
+        unhold(SERVER_IDX, SERVER);
+        assert_eq!(held(SERVER_IDX, SERVER), Held::None);
+    }
+
+    fn take_earliest() {
+        RACED.store(deadline_call(2, D1 / 2), Ordering::Relaxed);
+    }
+
+    fn raced_take_once() {
+        let _e = env();
+        let p = deadline_call(0, D2 + D1);
+        let q = deadline_call(1, D2);
+        assert!(matches!(reply_warrant(q, SERVER, RSP), Reply::Woke { .. }));
+        GAP.set(Some(take_earliest));
+        assert_eq!(held(SERVER_IDX, SERVER), Held::Live { handle: p, ceiling: D2 + D1 }, "the reader answers what it scanned");
+        let r = RACED.load(Ordering::Relaxed);
+        assert_eq!(held(SERVER_IDX, SERVER), Held::Live { handle: r, ceiling: D1 / 2 }, "the late rescan lost an earlier take");
+    }
+
+    /// A take that lands between a reader's scan and its write (the tick reads the word with
+    /// the interrupts off, the server takes on another CPU) keeps the earliest ceiling.
+    /// `ipc-held-store-canary` goes red.
+    #[test]
+    fn raced_take_keeps_the_earliest() {
+        for _ in 0..40 {
+            raced_take_once();
+        }
+    }
+
+    fn take_during_release() {
+        RACED.store(deadline_call(3, D1 / 2), Ordering::Relaxed);
+    }
+
+    /// A take that lands while a release looks for the next earliest is not written over: the
+    /// release runs again on the word the take wrote.
+    #[test]
+    fn release_keeps_a_raced_take() {
+        let _e = env();
+        let _a = deadline_call(0, D2);
+        let b = deadline_call(1, D1);
+        let _c = deadline_call(2, D2 + D1);
+        assert!(matches!(reply_warrant(b, SERVER, RSP), Reply::Woke { .. }));
+        GAP.set(Some(take_during_release));
+        unhold(SERVER_IDX, SERVER);
+        let r = RACED.load(Ordering::Relaxed);
+        assert_eq!(held(SERVER_IDX, SERVER), Held::Live { handle: r, ceiling: D1 / 2 }, "the release wrote over the take");
+    }
+
     /// **A warrant delegated to a worker is held by the worker**, not by the
     /// server that gave it away.
     ///
@@ -3152,7 +3795,7 @@ mod tests {
         let _e = env();
         let h = deadline_call(0, D1);
         assert_eq!(delegate(h, SERVER, WORKER, |_| true, |_| {}), Delegated::Moved);
-        move_hold(SERVER_IDX, WORKER_IDX, WORKER, h);
+        move_hold(SERVER_IDX, SERVER, WORKER_IDX, WORKER, h);
         assert_eq!(held(WORKER_IDX, WORKER), Held::Live { handle: h, ceiling: D1 });
         assert_eq!(held(SERVER_IDX, SERVER), Held::None, "the server no longer holds the warrant");
         assert!(matches!(reply_warrant(h, WORKER, RSP), Reply::Woke { .. }));
@@ -3167,7 +3810,7 @@ mod tests {
         let (_, tid) = client(0);
         let h = deadline_call(0, D1);
         assert_eq!(delegate(h, SERVER, WORKER, |_| true, |_| {}), Delegated::Moved);
-        move_hold(SERVER_IDX, WORKER_IDX, WORKER, h);
+        move_hold(SERVER_IDX, SERVER, WORKER_IDX, WORKER, h);
         assert_eq!(release_holder(WORKER, |_| {}), 1);
         assert_eq!(held(WORKER_IDX, WORKER), Held::None);
         assert_eq!(collect(h, tid), Collected::Done(PEER_DIED, NO_DONEE));
@@ -3288,13 +3931,30 @@ mod tests {
             *w = seed + k as u64;
         }
         for (k, c) in p.caps.iter_mut().enumerate() {
-            *c = seed as u32 + 0x100 + k as u32;
+            *c = seed as azos_abi::cap::HandleWord + 0x100 + k;
         }
         // The caller's deadline and clock travel with the message (the
         // queue carries any `clock_id`; the syscall layer refuses non-MONO).
         p.deadline = 0x1000_0000_0000 + seed;
         p.clock_id = 0x0300_0000 + seed as u32;
         p
+    }
+
+    /// **The words past `n_words` and the entries past `n_caps` of a sent descriptor do not travel**: the receiver has
+    /// zeros there, whatever the sender left. Mutant `ipc-surplus-words-travel`.
+    #[test]
+    fn sent_descriptor_surplus_stays_behind() {
+        use azos_abi::ipc_msg::{CapDesc, MsgDesc, MSG_CAPS_MAX, MSG_VERSION, MSG_WORDS_MAX};
+        let entry = CapDesc { handle: u64::MAX, mode: 0xFF, _pad: 0xFF, rights: u16::MAX, _pad2: u32::MAX, expiry_ns: u64::MAX };
+        for n in 0..=V2_WORDS {
+            let mut d = MsgDesc { version: MSG_VERSION, n_words: n as u8, ..MsgDesc::default() };
+            d.words = [u64::MAX; MSG_WORDS_MAX];
+            d.caps = [entry; MSG_CAPS_MAX];
+            let p = Payload::of(&d, &[], 0b10);
+            assert_eq!((p.n_words as usize, p.n_caps, p.label), (n, 0, 0b10));
+            assert!(p.words.iter().enumerate().all(|(k, &w)| w == if k < n { u64::MAX } else { 0 }), "{n} words");
+            assert_eq!(p.caps, [0; V2_CAPS]);
+        }
     }
 
     /// Innovation B4, the fast path: the provenance label rides in the
@@ -3420,7 +4080,7 @@ mod tests {
     // ── The v1 accept refuses a v2 call ───────────────────────
 
     /// A v2 call (badge and message stamped) from client `i`.
-    fn call_v2_from(i: usize, cap: u32) -> u64 {
+    fn call_v2_from(i: usize, cap: azos_abi::cap::HandleWord) -> u64 {
         let (idx, tid) = client(i);
         stamp_badge(idx, 0);
         stamp_msg(idx, &payload(0x40), false);
@@ -3447,6 +4107,19 @@ mod tests {
         assert_eq!(V1_ACCEPT, azos_abi::error::Status::MsgForm.to_syscall_ret() as i32);
     }
 
+    /// Each call keeps its own caller's declaration, and a handle of no record takes nothing.
+    #[test]
+    fn reply_caps_follow_the_call() {
+        let _e = env();
+        declare_reply_caps(client(0).0, 3);
+        declare_reply_caps(client(1).0, 0);
+        let (h0, h1) = (call_from(0).unwrap(), call_from(1).unwrap());
+        assert_eq!((reply_takes(h0), reply_takes(h1), reply_takes(u64::MAX)), (3, 0, 0));
+        declare_reply_caps(client(0).0, 1);
+        assert_eq!(reply_takes(h0), 1);
+        declare_reply_caps(usize::MAX, 9);
+    }
+
     #[test]
     fn the_v2_accept_takes_the_v2_call_the_v1_accept_refuses() {
         let _e = env();
@@ -3454,6 +4127,34 @@ mod tests {
         let a = accept_v2(SERVER_IDX, SERVER).unwrap();
         assert_eq!((a.0, a.3), (h, 0x21));
         assert_eq!(accept_badge(h, SERVER), Some(0));
+    }
+
+    /// A descriptor accept that declared no capability refuses the calls that carry one, and takes the next.
+    #[test]
+    fn undeclared_caps_are_refused() {
+        let _e = env();
+        declare_takes(SERVER_IDX, 0);
+        let one = call_v2_from(0, 0x21);
+        let (idx, tid) = client(1);
+        stamp_badge(idx, 0);
+        let mut p = payload(0x40);
+        p.n_caps = 2;
+        stamp_msg(idx, &p, false);
+        let two = call(idx, tid, EP, GEN, SERVER, SERVER_IDX, REQ, 0x22, NO_DONEE).unwrap();
+        let (idx, tid) = client(2);
+        stamp_badge(idx, 0);
+        stamp_msg(idx, &Payload { n_caps: 0, ..payload(0x40) }, false);
+        let bare = call(idx, tid, EP, GEN, SERVER, SERVER_IDX, REQ, 0, NO_DONEE).unwrap();
+        let mut seen = Vec::new();
+        let a = super::accept::<false>(SERVER_IDX, SERVER, |c| seen.push(c.handle));
+        assert_eq!((a.map(|a| a.0), seen), (Some(bare), vec![one, two]));
+        assert_eq!(collect(one, client(0).1), Collected::Done(V1_ACCEPT, NO_DONEE), "its caller takes the capability back");
+        reply(bare, SERVER, false, RSP);
+
+        declare_takes(SERVER_IDX, V2_CAPS.max(1) as u8);
+        assert_eq!(collect(two, client(1).1), Collected::Done(V1_ACCEPT, NO_DONEE));
+        let one = call_v2_from(0, 0x21);
+        assert_eq!(accept_v2(SERVER_IDX, SERVER).map(|a| (a.0, a.3)), Some((one, 0x21)), "what it declared, it takes");
     }
 
     /// A descriptor-form call that fits the registers (`stamp_msg`'s
@@ -3508,7 +4209,7 @@ mod tests {
         let c = release_caller(idx, tid).unwrap();
         assert_eq!(c.handle, h);
         assert_eq!(c.server, SERVER, "the table the capabilities sit in");
-        let got: Vec<u32> = c.stranded().collect();
+        let got: Vec<azos_abi::cap::HandleWord> = c.stranded().collect();
         assert_eq!(got, req.caps[..V2_CAPS].to_vec(), "a capability stays with a server that never took the call");
         assert_eq!(release_caller(idx, tid), None, "once");
     }
@@ -3600,6 +4301,7 @@ mod tests {
         assert_eq!(take_deposit(SERVER_IDX, SERVER), Some((idx, h)));
         assert_eq!(take_deposit(SERVER_IDX, SERVER), None, "taken once");
         assert_eq!((deposit_caller(idx), [0, 1, 2, 3].map(|k| deposit_word(idx, k))), (tid, REQ));
+        assert_eq!(deposit_endpoint(SERVER_IDX), endpoint_word(EP as u32, GEN));
         let got = fast_reply(h, SERVER, SERVER_IDX, RSP, Yes(true, Some(idx)));
         assert_eq!(got, Some((idx, tid, NO_DONEE)));
         assert_eq!(wait_state(h, tid), 2);
@@ -3655,6 +4357,77 @@ mod tests {
         assert_eq!(fast_call(idx, tid, EP, GEN, SERVER, SERVER_IDX, REQ, NO_DONEE, Never), None, "one call per task");
     }
 
+    /// A descriptor-form call of `n` words that fits the registers: no capability, no deadline, a label of its own.
+    fn fitting(n: u8, label: u32) -> Payload {
+        let mut p = Payload::EMPTY;
+        p.n_words = n;
+        p.label = label;
+        for (k, w) in p.words.iter_mut().enumerate().take(n as usize) {
+            *w = 0x70 + k as u64;
+        }
+        p
+    }
+
+    fn v1_words(p: &Payload) -> [u64; WORDS] {
+        let mut w = [0u64; WORDS];
+        for (d, s) in w.iter_mut().zip(p.words.iter()).take(p.n_words as usize) {
+            *d = *s;
+        }
+        w
+    }
+
+    /// What the holder of the warrant finds of the call `h`: its message, badge and form.
+    fn read_by_server(h: u64) -> (Option<Payload>, Option<u32>, bool) {
+        (accept_msg(h, SERVER), accept_badge(h, SERVER), warrant_peer(h, SERVER).is_some_and(|(_, v2)| v2))
+    }
+
+    /// The same descriptor-form call, queued and accepted or handed to the parked server: what the server reads
+    /// of it, and what a register-form accept would, is equal. Both are stamped as `fastcall` stamps them.
+    #[test]
+    fn fast_and_queued_calls_agree() {
+        for badge in [0u32, 0x55] {
+            for n in 0..=WORDS as u8 {
+                for label in [0u32, 0x4] {
+                    let _e = env();
+                    let p = fitting(n, label);
+                    let (qi, qt) = client(0);
+                    stamp_msg(qi, &p, true);
+                    stamp_badge(qi, badge);
+                    let hq = call(qi, qt, EP, GEN, SERVER, SERVER_IDX, v1_words(&p), 0, NO_DONEE).unwrap();
+                    let queued = accept_v2(SERVER_IDX, SERVER).unwrap();
+                    let slow = read_by_server(hq);
+                    assert!(matches!(reply(hq, SERVER, false, RSP), Reply::Woke { .. }));
+                    assert_eq!(collect(hq, qt), Collected::Reply(RSP, NO_DONEE));
+
+                    let (fi, ft) = client(1);
+                    let hf = fast_call_v2(fi, ft, EP, GEN, SERVER, SERVER_IDX, v1_words(&p), NO_DONEE, badge, &p, Yes(true, Some(SERVER_IDX)))
+                        .expect("a parked server takes the call");
+                    assert_eq!(take_deposit(SERVER_IDX, SERVER), Some((fi, hf)));
+                    let fast = read_by_server(hf);
+                    assert_eq!(fast, slow, "words {n} badge {badge} label {label}");
+                    assert_eq!(fast.0, Some(p), "the message as sent");
+                    assert_eq!(fast.1, Some(badge));
+                    assert_eq!([0, 1, 2, 3].map(|k| deposit_word(fi, k)), queued.2, "the registers of a v1 accept");
+                    assert!(matches!(reply(hf, SERVER, false, RSP), Reply::Woke { .. }));
+                    assert_eq!(collect(hf, ft), Collected::Reply(RSP, NO_DONEE));
+                    assert_eq!(census(), (0, 0, 0, 0));
+                }
+            }
+        }
+    }
+
+    /// A descriptor-form call whose claim is refused leaves no stamp: the register-form call that takes the record next is not read as a descriptor call.
+    #[test]
+    fn refused_fast_leaves_no_stamp() {
+        let _e = env();
+        let (idx, tid) = client(0);
+        let p = fitting(2, 0);
+        assert_eq!(fast_call_v2(idx, tid, EP, GEN, SERVER, SERVER_IDX, v1_words(&p), NO_DONEE, 9, &p, Yes(false, None)), None);
+        let h = call_from(0).unwrap();
+        let _ = accept_v2(SERVER_IDX, SERVER).unwrap();
+        assert_eq!(read_by_server(h), (None, None, false), "a register-form call is not a descriptor call");
+    }
+
     #[test]
     fn the_fast_reply_never_jumps_a_queued_call_nor_answers_for_another() {
         let _e = env();
@@ -3675,7 +4448,7 @@ mod tests {
     /// peer's resume point) and keeps what it was handed.
     struct Hand {
         slot: usize,
-        call: Option<(u64, u32, [u64; WORDS])>,
+        call: Option<(u64, u64, [u64; WORDS])>,
         reply: Option<[u64; WORDS]>,
     }
 
@@ -3690,8 +4463,8 @@ mod tests {
             assert_eq!(slot, self.slot, "the claim is asked for the peer's slot");
             true
         }
-        fn hand_call(&mut self, handle: u64, caller: u32, words: &[u64; WORDS]) -> bool {
-            self.call = Some((handle, caller, *words));
+        fn hand_call(&mut self, handle: u64, endpoint: u64, words: &[u64; WORDS]) -> bool {
+            self.call = Some((handle, endpoint, *words));
             true
         }
         fn hand_reply(&mut self, words: &[u64; WORDS]) -> bool {
@@ -3711,7 +4484,7 @@ mod tests {
         let g = tag_gen(RECORDS[idx].tag.load(Ordering::Relaxed));
         let mut hand = Hand::new(SERVER_IDX);
         let h = fast_call(idx, tid, EP, GEN, SERVER, SERVER_IDX, REQ, NO_DONEE, &mut hand).expect("a parked server");
-        assert_eq!(hand.call, Some((h, tid, REQ)), "the server is handed this call");
+        assert_eq!(hand.call, Some((h, endpoint_word(EP as u32, GEN), REQ)), "the server is handed this call");
         assert_eq!(take_deposit(SERVER_IDX, SERVER), None, "handed, not deposited");
         assert_eq!(census(), (0, 1, 0, 0), "ACCEPTED, in the server's service");
         assert_eq!(wait_state(h, tid), 1);
@@ -3842,6 +4615,73 @@ mod tests {
         assert_eq!(reply(h, NEW, false, RSP), Reply::Woke { caller: client(0).1, rec: client(0).0, donee: NEW });
     }
 
+    /// An exec answers what the old image had accepted, on its own endpoint and
+    /// through a delegated warrant, and leaves the queue to the new image.
+    /// Canary `exec-accepted-kept-canary`.
+    #[test]
+    fn exec_answers_accepted_calls() {
+        let _e = env();
+        const OTHER: usize = EP + 1;
+        open(OTHER, GEN, SERVER + 1);
+        let h0 = donating_call_from(0, SERVER);
+        assert_eq!(accept(SERVER_IDX, SERVER).map(|a| a.0), Some(h0));
+        let h1 = call_from(1).unwrap();
+        // Another server's call, answered by that server.
+        let (idx, tid) = client(2);
+        let h2 = call(idx, tid, OTHER, GEN, SERVER + 1, SERVER_IDX + 1, REQ, 0, NO_DONEE).unwrap();
+        assert_eq!(accept(SERVER_IDX + 1, SERVER + 1).map(|a| a.0), Some(h2));
+
+        let mut told = Vec::new();
+        assert_eq!(release_image(SERVER, SERVER_IDX, |c| told.push((c.handle, c.caller, c.donee))), 1);
+        assert_eq!(told, [(h0, client(0).1, SERVER)], "its caller is woken and its donation goes back");
+        assert_eq!(collect(h0, client(0).1), Collected::Done(PEER_DIED, NO_DONEE), "the answer of a dead server");
+        assert_eq!(reply(h0, SERVER, false, RSP), Reply::Refused);
+        assert_eq!(accept(SERVER_IDX, SERVER).map(|a| a.0), Some(h1), "the new image serves what was queued");
+        assert!(matches!(reply(h2, SERVER + 1, false, RSP), Reply::Woke { .. }), "another server's call");
+        assert_eq!(release_image(SERVER + 5, SERVER_IDX, |_| panic!("nothing accepted")), 0);
+    }
+
+    /// The deadline calls the old image held or had left end with it: the new one
+    /// works under none, and its own hold is not touched by a late `unhold`.
+    #[test]
+    fn exec_leaves_no_hold() {
+        let _e = env();
+        let old = deadline_call(0, D1);
+        let _ = withdraw_deadline(1, D2);
+        assert_eq!(retained::ceiling(SERVER_IDX, SERVER), D2);
+        assert_eq!(release_image(SERVER, SERVER_IDX, |_| {}), 1);
+        assert_eq!(retained::ceiling(SERVER_IDX, SERVER), 0, "the new image is held to a call it never saw");
+        assert_eq!(collect(old, client(0).1), Collected::Done(PEER_DIED, NO_DONEE));
+        assert_eq!(held(SERVER_IDX, SERVER), Held::None);
+        let (idx, tid) = client(1);
+        stamp_ceiling(idx, D2);
+        let h = call(idx, tid, EP, GEN, SERVER, SERVER_IDX, REQ, 0, NO_DONEE).unwrap();
+        assert_eq!(accept_v2(SERVER_IDX, SERVER).map(|a| a.0), Some(h));
+        hold(SERVER_IDX, SERVER, h);
+        assert_eq!(reply_warrant(old, SERVER, RSP), Reply::Refused, "no `unhold` follows a refused reply");
+        assert_eq!(held(SERVER_IDX, SERVER), Held::Live { handle: h, ceiling: D2 });
+    }
+
+    /// The new image is held to no call a caller left, before the exec or during it.
+    /// Mutant `exec-retained-ceiling-kept`.
+    #[test]
+    fn exec_ends_kept_ceilings() {
+        let _e = env();
+        let (h0, h1) = (deadline_call(0, D1), deadline_call(1, D2));
+        let mut left = false;
+        release_image(SERVER, SERVER_IDX, |c| {
+            // The other caller's deadline runs out between the two ends.
+            if !left {
+                left = true;
+                let (h, i) = if c.handle == h0 { (h1, 1) } else { (h0, 0) };
+                withdraw_kept(h, i);
+                assert_ne!(retained::ceiling(SERVER_IDX, SERVER), 0);
+            }
+        });
+        assert!(left);
+        assert_eq!(retained::ceiling(SERVER_IDX, SERVER), 0, "the new image works under a deadline of the old one");
+    }
+
     /// A queued call whose donation the successor's wait refuses (a cycle, or
     /// a chain past `PI_MAX_DEPTH`) is answered `Deadlock` once the rebind is
     /// done, as the call that closed the cycle would have been, with no accept
@@ -3900,6 +4740,80 @@ mod tests {
         assert_eq!(complete_refused(EP, NEW, |_| panic!("answered twice")), 0);
     }
 
+    /// The reply that takes the next call in its own hold leaves a call the
+    /// swap marked refused to the accept that answers it, which wakes its caller.
+    #[test]
+    fn reply_accept_answers_refused_head() {
+        let _e = env();
+        handover();
+        let h_ok = donating_call_from(2, SERVER);
+        let h0 = donating_call_from(0, SERVER);
+        let h1 = donating_call_from(1, SERVER);
+        let refuse_first = |caller_idx: usize, _d: u32| (caller_idx != client(0).0).then_some(NEW);
+        assert_eq!(super::rebind(EP, GEN, NEW, SERVER_IDX, NEW_IDX, refuse_first), Ok(PortLink::NONE));
+        let (h, ..) = accept(NEW_IDX, NEW).unwrap();
+        assert_eq!(h, h_ok);
+        let mut seen = Vec::new();
+        let (r, next) = super::reply_then_accept(h_ok, NEW, false, RSP, NEW_IDX, |c| seen.push(c.handle));
+        assert!(matches!(r, Reply::Woke { donee, .. } if donee == NO_DONEE), "the answer keeps the donation: {r:?}");
+        assert_eq!(seen, vec![h0], "the refused call is answered, and its caller woken by the closure");
+        assert_eq!(next.map(|a| a.0), Some(h1));
+        assert_eq!(collect(h0, client(0).1), Collected::Done(DEADLOCK, NO_DONEE));
+    }
+
+    /// Without the pre-check the refused head is still woken by the locked take, but the answer hands the donation back.
+    #[test]
+    fn canary_refused_head_precheck_dropped() {
+        let _e = env();
+        handover();
+        let h_ok = donating_call_from(2, SERVER);
+        let h0 = donating_call_from(0, SERVER);
+        let refuse_first = |caller_idx: usize, _d: u32| (caller_idx != client(0).0).then_some(NEW);
+        assert_eq!(super::rebind(EP, GEN, NEW, SERVER_IDX, NEW_IDX, refuse_first), Ok(PortLink::NONE));
+        let _ = accept(NEW_IDX, NEW).unwrap();
+        BREAK[BREAK_REFUSED_HEAD].store(true, Ordering::Relaxed);
+        let mut seen = Vec::new();
+        let (r, _) = super::reply_then_accept(h_ok, NEW, false, RSP, NEW_IDX, |c| seen.push(c.handle));
+        assert!(matches!(r, Reply::Woke { donee, .. } if donee != NO_DONEE), "the donation left with the answer: {r:?}");
+        assert_eq!(seen, [h0], "the locked take reports the refused caller");
+        assert_eq!(collect(h0, client(0).1), Collected::Done(DEADLOCK, NO_DONEE));
+    }
+
+    fn reply_over_refused_head(following: bool) {
+        let _e = env();
+        handover();
+        let answered = donating_call_from(0, SERVER);
+        let rejected = donating_call_from(1, SERVER);
+        let next = following.then(|| donating_call_from(2, SERVER));
+        assert_eq!(super::rebind(EP, GEN, NEW, SERVER_IDX, NEW_IDX, |idx, _| {
+            (idx != client(1).0).then_some(NEW)
+        }), Ok(PortLink::NONE));
+        assert_eq!(accept(NEW_IDX, NEW).unwrap().0, answered);
+
+        let mut seen = Vec::new();
+        let (r, a) = super::reply_then_accept(answered, NEW, false, RSP, NEW_IDX, |c| {
+            assert!(!QUEUES[EP].is_locked(), "wake under endpoint lock");
+            seen.push(c);
+        });
+        assert!(matches!(r, Reply::Woke { caller, .. } if caller == client(0).1));
+        assert_eq!(seen.len(), 1);
+        assert_eq!((seen[0].caller, seen[0].handle, seen[0].server, seen[0].donee),
+                   (client(1).1, rejected, NEW, NO_DONEE));
+        assert_eq!(collect(rejected, client(1).1), Collected::Done(DEADLOCK, NO_DONEE));
+        assert_eq!(a.map(|a| a.0), next);
+        assert_eq!(complete_refused(EP, NEW, |_| panic!("answered twice")), 0);
+    }
+
+    #[test]
+    fn reply_accept_wakes_refused() {
+        reply_over_refused_head(false);
+    }
+
+    #[test]
+    fn reply_accept_skips_refused() {
+        reply_over_refused_head(true);
+    }
+
     /// A refused call its caller withdraws before any accept leaves nothing behind.
     #[test]
     fn refused_call_can_be_withdrawn() {
@@ -3956,9 +4870,9 @@ mod tests {
         assert_eq!(rebind(EP, GEN, NEW, SERVER_IDX, NEW_IDX), Ok(()));
         // The new owner serves them, in arrival order, the old one none.
         assert_eq!(accept(SERVER_IDX, SERVER), None);
-        let (a, who, w, _) = accept(NEW_IDX, NEW).expect("the new server finds the queue");
+        let (a, who, w, ..) = accept(NEW_IDX, NEW).expect("the new server finds the queue");
         assert_eq!((a, who, w[0]), (h1, client(1).1, 1));
-        let (b, who, w, _) = accept(NEW_IDX, NEW).unwrap();
+        let (b, who, w, ..) = accept(NEW_IDX, NEW).unwrap();
         assert_eq!((b, who, w[0]), (h2, client(2).1, 2));
         assert_eq!(reply(h1, SERVER, false, RSP), Reply::Refused, "the old server answers for nothing now");
         assert!(matches!(reply(h1, NEW, false, RSP), Reply::Woke { .. }));
@@ -3991,7 +4905,7 @@ mod tests {
         }
         assert_eq!(rebind(EP, GEN, NEW, SERVER_IDX, NEW_IDX), Ok(()));
         let mut served = 0;
-        while let Some((h, _, _, _)) = accept(NEW_IDX, NEW) {
+        while let Some((h, ..)) = accept(NEW_IDX, NEW) {
             assert!(matches!(reply(h, NEW, false, RSP), Reply::Woke { .. }));
             served += 1;
         }
@@ -4130,7 +5044,7 @@ mod tests {
         struct Yes;
         impl Claim for Yes {
             fn claim(&mut self, _idx: usize) -> bool { true }
-            fn hand_call(&mut self, _h: u64, _c: u32, _w: &[u64; WORDS]) -> bool { false }
+            fn hand_call(&mut self, _h: u64, _e: u64, _w: &[u64; WORDS]) -> bool { false }
             fn hand_reply(&mut self, _w: &[u64; WORDS]) -> bool { false }
         }
         let _e = env();
@@ -4226,4 +5140,7 @@ mod tests {
         assert_eq!(collect(h0, client(0).1), Collected::Done(PEER_DIED, NO_DONEE));
     }
 
+    include!("ep_queue/retained_tests.rs");
+
+    include!("ep_queue/group_tests.rs");
 }

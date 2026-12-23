@@ -3,8 +3,14 @@
 //! Host tests for `azos_dtb`, the big-endian FDT parser the kernel calls at boot (Devicetree Specification v0.4 §5.2).
 
 #[cfg(test)]
+mod placement;
+
+#[cfg(test)]
+mod numa;
+
+#[cfg(test)]
 mod tests {
-    use azos_dtb::{dtb_compatible_str, dtb_cpu_regs, dtb_parse, DtbInfo};
+    use azos_dtb::{dtb_compatible_str, dtb_cpu_regs, dtb_drop_harts, dtb_parse, DtbInfo};
 
     const FDT_MAGIC: u32 = 0xd00d_feed;
 
@@ -337,6 +343,82 @@ mod tests {
         assert!(!of(&cpu0_with("riscv,isa", &cstr("rv64imac_sscofpmfx"))), "an exact token");
     }
 
+    /// Harts 4 (boot), 5 and 6 with these `riscv,isa` strings, and a disabled hart 7.
+    fn mixed(isas: [&str; 3]) -> Vec<u8> {
+        let mut f = Fdt::new();
+        f.begin("").begin("cpus")
+            .prop("#address-cells", &1u32.to_be_bytes()).prop("#size-cells", &0u32.to_be_bytes());
+        for (i, isa) in isas.iter().enumerate() {
+            let hart = 4 + i as u32;
+            f.begin(&format!("cpu@{hart}")).prop("reg", &hart.to_be_bytes()).prop("riscv,isa", &cstr(isa)).end();
+        }
+        f.begin("cpu@7").prop("reg", &7u32.to_be_bytes()).prop("riscv,isa", &cstr("rv64imac"))
+            .prop("status", &cstr("disabled")).end().end().end().blob()
+    }
+
+    fn drop_harts(blob: &[u8], usable: impl Fn(&DtbInfo) -> bool) -> (DtbInfo, Vec<u64>) {
+        let mut info = unsafe { dtb_parse(blob.as_ptr()) }.expect("well-formed blob");
+        let dropped = unsafe { dtb_drop_harts(blob.as_ptr(), &mut info, 4, usable) };
+        (info, dropped.regs().to_vec())
+    }
+
+    /// A secondary without a required extension leaves the boot, and stops holding the extension back from the others.
+    #[test]
+    fn hart_without_extension_is_dropped() {
+        let blob = mixed(["rv64imac_zbb_zicboz", "rv64imac_zicboz", "rv64imac_zbb"]);
+        let (info, dropped) = drop_harts(&blob, |h| h.isa_zbb);
+        assert_eq!(dropped, [5]);
+        assert_eq!(info.num_cpus, 2);
+        assert!(info.isa_zbb, "every kept hart has it");
+        assert!(!info.isa_zicboz, "hart 6 is kept and has none");
+        // The control: with nothing required every hart stays, and the extension is off for all.
+        let (info, dropped) = drop_harts(&blob, |_| true);
+        assert!(dropped.is_empty());
+        assert_eq!(info.num_cpus, 3);
+        assert!(!info.isa_zbb);
+    }
+
+    /// A dropped hart runs no cache-block instruction: neither its lack of a block size nor its smaller one holds for the others.
+    #[test]
+    fn dropped_hart_leaves_block_sizes() {
+        let blob = |isa: &str, size: Option<u32>| {
+            let mut f = Fdt::new();
+            f.begin("").begin("cpus")
+                .prop("#address-cells", &1u32.to_be_bytes()).prop("#size-cells", &0u32.to_be_bytes());
+            for (hart, isa, size) in [(4u32, "rv64imac_zicboz", Some(128)), (5, isa, size), (6, "rv64imac_zicboz", Some(64))] {
+                f.begin(&format!("cpu@{hart}")).prop("reg", &hart.to_be_bytes()).prop("riscv,isa", &cstr(isa));
+                if let Some(n) = size {
+                    f.prop("riscv,cboz-block-size", &n.to_be_bytes()).prop("riscv,cbom-block-size", &(n * 2).to_be_bytes());
+                }
+                f.end();
+            }
+            f.end().end().blob()
+        };
+        let sizes = |b: &[u8]| {
+            let (info, dropped) = drop_harts(b, |h| h.isa_zicboz);
+            (dropped, info.cboz_block_size, info.cbom_block_size)
+        };
+        assert_eq!(sizes(&blob("rv64imac", None)), (vec![5], 64, 128));
+        assert_eq!(sizes(&blob("rv64imac", Some(16))), (vec![5], 64, 128));
+        // Kept, it counts.
+        assert_eq!(sizes(&blob("rv64imac_zicboz", None)), (vec![], 0, 0));
+        assert_eq!(sizes(&blob("rv64imac_zicboz", Some(16))), (vec![], 16, 32));
+    }
+
+    /// The boot hart is never dropped: `info` keeps the lack, and the boot's own check refuses it.
+    #[test]
+    fn boot_hart_lack_stays_visible() {
+        let blob = mixed(["rv64imac", "rv64imac_zbb", "rv64imac_zbb"]);
+        let (info, dropped) = drop_harts(&blob, |h| h.isa_zbb);
+        assert!(dropped.is_empty());
+        assert_eq!(info.num_cpus, 3);
+        assert!(!info.isa_zbb);
+        let (info, dropped) = drop_harts(&mixed(["rv64imac"; 3]), |h| h.isa_zbb);
+        assert_eq!(dropped, [5, 6]);
+        assert_eq!(info.num_cpus, 1);
+        assert!(!info.isa_zbb);
+    }
+
     /// Zicfiss and Zicfilp (RV_ZICFISS, RV_ZICFILP) each reach their own field
     /// from both property forms and neither turns on the other. Canary: swap
     /// the two token literals in the parser and both asserts on the pair fail.
@@ -471,13 +553,32 @@ mod tests {
         assert_eq!(cboz_block_size_of(&blob), 0);
     }
 
+    /// A step larger than one hart's block skips lines on that hart: the smallest block wins, whatever the order, and one hart that states
+    /// none leaves the size unknown. A disabled hart runs nothing and does not count.
     #[test]
-    fn cboz_block_size_only_from_cpu0() {
-        let blob = Fdt::new().begin("").begin("cpus")
-            .begin("cpu@0").prop("riscv,isa", &cstr("rv64imac")).end()
-            .begin("cpu@1").prop("riscv,cboz-block-size", &64u32.to_be_bytes()).end()
-            .end().end().blob();
-        assert_eq!(cboz_block_size_of(&blob), 0, "cpu@1 is not cpu@0");
+    fn block_size_smallest_of_running() {
+        let sizes = |harts: &[(Option<u32>, bool)]| {
+            let mut f = Fdt::new();
+            f.begin("").begin("cpus");
+            for (i, &(size, enabled)) in harts.iter().enumerate() {
+                f.begin(&format!("cpu@{i}"));
+                if let Some(n) = size {
+                    f.prop("riscv,cboz-block-size", &n.to_be_bytes()).prop("riscv,cbom-block-size", &n.to_be_bytes());
+                }
+                if !enabled {
+                    f.prop("status", &cstr("disabled"));
+                }
+                f.end();
+            }
+            let blob = f.end().end().blob();
+            assert_eq!(cboz_block_size_of(&blob), cbom_block_size_of(&blob));
+            cbom_block_size_of(&blob)
+        };
+        assert_eq!(sizes(&[(Some(128), true), (Some(64), true)]), 64);
+        assert_eq!(sizes(&[(Some(64), true), (Some(128), true)]), 64);
+        assert_eq!(sizes(&[(None, true), (Some(64), true)]), 0);
+        assert_eq!(sizes(&[(Some(64), true), (None, true)]), 0);
+        assert_eq!(sizes(&[(Some(32), false), (Some(64), true)]), 64, "the JH7110's hart 0 is disabled");
     }
 
     // ── Zicbom: the same two inputs, for cache maintenance before DMA ──
@@ -507,7 +608,7 @@ mod tests {
     }
 
     #[test]
-    fn cbom_block_size_reads_the_u32_cell_of_cpu0_only() {
+    fn cbom_size_reads_u32_cell() {
         assert_eq!(cbom_block_size_of(&cpu0_with("riscv,cbom-block-size", &64u32.to_be_bytes())), 64);
         assert_eq!(cbom_block_size_of(&cpu0_with("riscv,cbom-block-size", &128u32.to_be_bytes())), 128);
         // Absent, or a wrong cell count: left at zero, never guessed.
@@ -515,11 +616,6 @@ mod tests {
         assert_eq!(cbom_block_size_of(&cpu0_with("riscv,cbom-block-size", &[0, 0, 64])), 0);
         // The Zicboz property is a different property.
         assert_eq!(cbom_block_size_of(&cpu0_with("riscv,cboz-block-size", &64u32.to_be_bytes())), 0);
-        let blob = Fdt::new().begin("").begin("cpus")
-            .begin("cpu@0").prop("riscv,isa", &cstr("rv64imac")).end()
-            .begin("cpu@1").prop("riscv,cbom-block-size", &64u32.to_be_bytes()).end()
-            .end().end().blob();
-        assert_eq!(cbom_block_size_of(&blob), 0, "cpu@1 is not cpu@0");
     }
 
     // ── dtb_cpu_regs — hart→MPIDR/hart-id table (aarch64 SMP bring-up) ─

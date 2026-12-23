@@ -171,10 +171,7 @@ unsafe fn process_packet() {
         let count = ACC_COUNT.load(Ordering::Relaxed) as usize;
         let acq = ACC_ACQ.load(Ordering::Relaxed);
         let acc = &*core::ptr::addr_of!(ACC);
-        SCAN_TX
-            .lock()
-            .get_or_insert_with(|| SCAN.writer().expect("LiDAR: second scan writer"))
-            .publish(Scan { count: count as u16, acq, pts: *acc });
+        SCAN.publish(&mut SCAN_TX.lock(), Scan { count: count as u16, acq, pts: *acc });
         ACC_COUNT.store(0, Ordering::Relaxed);
         SCAN_READY.store(true, Ordering::Release);
     }

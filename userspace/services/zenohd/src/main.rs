@@ -18,7 +18,7 @@ mod route;
 use alloc::format;
 use alloc::vec::Vec;
 use azos_abi::cap::CapPerms;
-use azos_abi::invoke::{pledge_case, pledge_class, CLASS_NET, CLASS_READ, CLASS_WRITE};
+use azos_abi::invoke::{pledge_case, pledge_class, CLASS_CONNECT, CLASS_CTL, CLASS_NET, CLASS_READ, CLASS_WRITE};
 use azos_abi::syscall_nr::{CASE_AUTHORITY, CASE_BLOCK_WAKE};
 use azos_decisions::{DecisionsIdl, DECISIONS_ID};
 use azos_libsys as sys;
@@ -37,14 +37,16 @@ static DECISIONS: Iface = Iface { id: DECISIONS_ID, level: DecisionsIdl::LEVEL, 
 static ALLOC: UserAlloc = UserAlloc::new();
 
 /// The call right a warrant carries: `WRITE` only.
-const CALL: u16 = CapPerms::WRITE.bits() as u16;
-/// Irreversible once identity exists: authority, block/wake, read, write, net.
+const CALL: CapPerms = CapPerms::WRITE;
+/// Irreversible once identity exists: authority, block/wake, read, write, net, the dial, ctl.
 /// Derive, call, close, heap map and unmap, the first lookup, and the data-path invoke ops. No file, endpoint or port of its own, driver, child-wait or Linux number.
 const STEADY: u32 = pledge_case(CASE_AUTHORITY)
     | pledge_case(CASE_BLOCK_WAKE)
     | pledge_class(CLASS_READ)
     | pledge_class(CLASS_WRITE)
-    | pledge_class(CLASS_NET);
+    | pledge_class(CLASS_NET)
+    | pledge_class(CLASS_CONNECT)
+    | pledge_class(CLASS_CTL);
 
 fn put(line: &str) {
     let _ = sys::console_write(sys::STDOUT, line.as_bytes());
@@ -52,7 +54,7 @@ fn put(line: &str) {
 
 struct Kernel {
     endpoints: Endpoints<Sys>,
-    decisions: u32,
+    decisions: azos_abi::cap::HandleWord,
 }
 
 impl Host for Kernel {
@@ -67,7 +69,10 @@ impl Host for Kernel {
     fn invoke(&mut self, endpoint: u32, req: &mut MsgDesc, w: &Warrant) -> Invoked {
         // Call right only, badged with the gateway's id of the query, lapsing with the query.
         // The kernel decides whether the row may derive it. The call decides whether the server is reached. Both leave their decision records.
-        let derive = |ep| sys::cap_derive(ep, CALL, w.badge, w.expiry_ns);
+        let derive = |ep: sys::HandleWord| match sys::caps::derive_with_ref(ep, CALL, w.badge, w.expiry_ns, &[]) {
+            Ok((copy, warrant)) => (copy.into_raw() as isize, warrant),
+            Err(e) => (e.word(), 0),
+        };
         self.endpoints.call_derived(endpoint, req, w, derive)
     }
 
@@ -81,11 +86,7 @@ impl Host for Kernel {
 fn lendable_endpoint() -> Result<u32, usize> {
     let lend = CapPerms::WRITE.union(CapPerms::DUP).bits() as u16;
     let held = (0..azos_limits::IPC_ENDPOINTS as u32).filter_map(|i| {
-        let h = sys::cap_lookup(sys::ty::ENDPOINT.raw(), i);
-        if h <= 0 {
-            return None;
-        }
-        sys::cap_info(h as u32).ok().map(|c| (i, CapPerms::from_bits_truncate(c.rights).bits() as u16))
+        sys::caps::info(sys::caps::find::<sys::targets::Endpoint>(i).ok()?).ok().map(|c| (i, CapPerms::from_bits_truncate(c.rights).bits() as u16))
     });
     route::sole_lendable(held, lend)
 }
@@ -108,11 +109,10 @@ fn main() -> ! {
             sys::exit(2);
         }
     };
-    let decisions = sys::cap_lookup(sys::ty::ENDPOINT.raw(), dec_index);
-    if decisions <= 0 {
+    let Ok(decisions) = sys::caps::find::<sys::targets::Endpoint>(dec_index).map(|h| h.raw()) else {
         put("[zenohd] cannot resolve the decisions endpoint\n");
         sys::exit(2);
-    }
+    };
     let mut exports = Vec::new();
     let key = azos_limits::ZENOH_DECISIONS_KEY;
     if !key.is_empty() {
@@ -143,13 +143,13 @@ fn main() -> ! {
         query_rate: azos_limits::ZENOH_QUERY_RATE as u32,
         topic: azos_limits::ZENOH_DECISION_TOPIC,
         // Decisions are written under the process id (one thread).
-        me: sys::domain::self_id().map_or(0, |t| t.raw()),
+        me: sys::domain::task_id().map_or(0, |t| t.raw()),
     };
     // Setup is over. A failure leaves the call set as wide as it was.
     if sys::domain::pledge(STEADY).is_err() {
         put("[zenohd] cannot narrow to the steady state: running with the full call set\n");
     }
-    let mut kernel = Kernel { endpoints: Endpoints::default(), decisions: decisions as u32 };
+    let mut kernel = Kernel { endpoints: Endpoints::default(), decisions: decisions as azos_abi::cap::HandleWord };
     let mut gw = Gw::new(cfg, exports);
     remote.serve(router, port, stream::ZENOH, |link| {
         gw.reset();

@@ -9,9 +9,11 @@ use azos_ipc_tests::cap::{objref, CapPerms};
 use azos_ipc_tests::cap_store;
 use azos_ipc_tests::memobj::{
     memobj_acquire_ref, memobj_create_cap, memobj_move, memobj_page_phys_ref, memobj_pipe_drop,
-    memobj_pipe_drop_all_ref, memobj_pipe_hold, memobj_pipe_inherit, memobj_release_all, memobj_frames_pin,
+    memobj_pipe_drop_all_ref, memobj_pipe_hold, memobj_release_all, memobj_frames_pin,
     memobj_frames_unpin, MemObjError, MemPerms, MemSpec, PIPE_END_READ, PIPE_END_WRITE,
 };
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
+use azos_ipc_tests::memobj::memobj_pipe_inherit;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
@@ -29,6 +31,11 @@ const RD_EVENT: u32 = 20;
 const WR_EVENT: u32 = 24;
 const WLOCK: usize = 32;
 const RLOCK: usize = 36;
+
+/// A lock word held by `tid`'s Domain, as `azos_bytepipe` writes it.
+fn held_by(tid: u32) -> u32 {
+    azos_bytepipe::owner_of(azos_sched::tid_domain(tid).map(u64::from).expect("a Domain")) << 2 | 1
+}
 
 fn serial() -> MutexGuard<'static, ()> {
     let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -155,6 +162,7 @@ fn a_hold_counts_only_the_ends_the_task_did_not_hold() {
     assert_eq!(p.counts(), (1, 1), "and the death gives each back once");
 }
 
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 #[test]
 fn a_fork_child_holds_what_its_parent_holds() {
     let _g = serial();
@@ -176,6 +184,7 @@ fn a_hold_or_inherit_without_a_reference_is_refused_and_counts_nothing() {
     let _g = serial();
     let p = Pipe::new();
     assert_eq!(memobj_pipe_hold(B, p.r, PIPE_END_READ), Err(MemObjError::Closed));
+    #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
     assert_eq!(memobj_pipe_inherit(A, B, p.r), Err(MemObjError::Closed));
     assert_eq!(p.counts(), (1, 1));
 }
@@ -216,12 +225,12 @@ fn a_death_opens_the_lock_it_owned() {
     memobj_pipe_hold(B, p.r, PIPE_END_WRITE).unwrap();
     memobj_pipe_hold(C, p.r, PIPE_END_READ).unwrap();
     // B died inside the writer lock, C holds the reader lock and lives.
-    p.word(WLOCK).store((B << 2) | 1, Ordering::SeqCst);
-    p.word(RLOCK).store((C << 2) | 1, Ordering::SeqCst);
+    p.word(WLOCK).store(held_by(B), Ordering::SeqCst);
+    p.word(RLOCK).store(held_by(C), Ordering::SeqCst);
     wakes();
     memobj_release_all(B);
     assert_eq!(p.word(WLOCK).load(Ordering::SeqCst), 0, "the dead owner's lock is open");
-    assert_eq!(p.word(RLOCK).load(Ordering::SeqCst), (C << 2) | 1, "a live owner's lock is not touched");
+    assert_eq!(p.word(RLOCK).load(Ordering::SeqCst), held_by(C), "a live owner's lock is not touched");
     assert!(wakes().contains(&(p.r, WLOCK as u32)), "and its sleepers are woken");
 }
 
@@ -233,7 +242,7 @@ fn a_lock_is_opened_even_when_the_task_had_already_given_its_ends_up() {
     memobj_pipe_hold(B, p.r, PIPE_END_WRITE).unwrap();
     // B closed its write end while a thread of it was still inside a write.
     memobj_pipe_drop(B, p.r, PIPE_END_WRITE).unwrap();
-    p.word(WLOCK).store((B << 2) | 1, Ordering::SeqCst);
+    p.word(WLOCK).store(held_by(B), Ordering::SeqCst);
     wakes();
     memobj_release_all(B);
     assert_eq!(p.word(WLOCK).load(Ordering::SeqCst), 0);

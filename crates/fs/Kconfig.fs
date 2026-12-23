@@ -55,6 +55,22 @@ config FS_WRITEBACK_WATERMARK_PCT
       Cost: lower bounds the RAM held by unsynced data and the work a later
       fsync does; higher coalesces more.
 
+config FAT32_WRITE_RUN_KB
+    int "FAT32: bytes one write gathers before it makes room for them (KiB)"
+    range 0 64
+    default 1 if HWCLASS_EMBEDDED
+    default 4
+    help
+      crates/fs/src/fat32_growth.rs, WRITE_RUN. A write takes this many bytes from
+      the program, hangs all the clusters they need on the file with one
+      write of each FAT copy for each run of neighbouring clusters, and
+      writes each run of sectors at once. A write that finds the buffer
+      taken by another goes a sector at a time, and so does every write
+      with 0. Past 4 a program's own writes gain nothing: they come in
+      steps of 4 KiB.
+
+      Cost: a buffer of this size from the heap for each mounted volume.
+
 config FS_DEFERRED_FREE
     bool "FAT32 write-back: free a truncated or replaced chain once its unlinking entry is durable"
     depends on FS_WRITEBACK
@@ -135,17 +151,16 @@ config FS_EXT4_RING3_REPLY_MS
       stat or one directory entry, and may read several metadata blocks.
 
 config FS_EXT4_RING3_MEM_PAGES
-    int "Frame budget of EXT4D.ELF (pages)"
+    int "Working memory of EXT4D.ELF (4 KiB pages)"
     range 48 4096
     default 64
     help
-      The row's frame budget: the image (about 11 pages), its 32 KiB stack
-      (8), page tables, the 64 KiB metadata cache (16) and the io_ring and
-      shared-region mappings.
+      Allowance for the metadata cache, io_ring and shared-region mappings.
+      The topology budgets the linked image and initial stack separately.
 
 config FS_SUBDIR_CAPS
     bool "A task mints a Cap<Dir> for a subdirectory it holds and lends it to a child"
-    default y if USERSPACE_SH
+    default y if USERSPACE_SH || PERSONALITY_LINUX
     help
       crates/core/caps/src/file_cap.rs, `NODE_SUBDIR` and `Role::Dir`: a task
       that holds a directory (`Cap<Dir>`) can mint a handle for a STRICT
@@ -171,7 +186,8 @@ config FS_SUBDIR_CAPS
       On whenever the shell is built (USERSPACE_SH): its `jail [-w] DIR
       command` runs a command with only that subdirectory as its root, and
       without this the command is `Unsupported`. SH.ELF's image profile lists
-      NODE_SUBDIR.
+      NODE_SUBDIR. The hosted Linux personality needs it too: an execve from a
+      working directory other than / mints that directory for the new image.
 
       Cost: kernel RAM per FS_SUBDIR_CAP_SLOTS slot for the table of minted
       trees and their counts; one stat and one derive per mint; a type and
@@ -192,6 +208,21 @@ config FS_SUBDIR_CAP_SLOTS
       answers TableFull.
 
       Cost: RAM per slot.
+
+config FS_SUBDIR_CAPS_PER_DOMAIN
+    int "Distinct minted directories one Domain can hold at once"
+    depends on FS_SUBDIR_CAPS
+    range 1 48
+    default 8
+    help
+      The share of FS_SUBDIR_CAP_SLOTS one Domain's capability table may
+      name, so one program cannot take every slot from the others. Counted
+      in the table that mints, so closing a handle or exiting gives the
+      share back; a directory lent to a child counts for the child. A mint
+      past it answers TableFull. At FS_SUBDIR_CAP_SLOTS or above there is
+      no share.
+
+      Cost: one pass over the caller's table per mint; no RAM.
 
 config SHARED_TMP
     bool "The rows that need scratch share /tmp instead of each holding a private directory" if USERSPACE_COMPMGR

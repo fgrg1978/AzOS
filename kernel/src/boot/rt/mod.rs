@@ -105,9 +105,10 @@ pub(super) fn install_decision_hooks() {
         azos_decision::set_durable_sink(azos_actuation::logger::decision_refusal_sink);
     }
     if azos_decision::DURABLE || azos_decision::ON {
-        // TAI is the timebase plus the offset the vDSO publishes.
-        azos_decision::set_tai_offset(|| azos_mm::vdso::clock_offsets().tai);
+        // TAI is the timebase plus the offset the vDSO publishes at that instant.
+        azos_decision::set_tai_offset(|ns| azos_mm::vdso::clock_offsets().tai_offset(ns));
     }
 
     crate::boot::isa::record_fallbacks();
+    crate::boot::security::record_weaker_than_level();
 }

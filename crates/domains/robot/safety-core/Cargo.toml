@@ -40,6 +40,8 @@ effect-gate = []
 # clamp ignores the halt rule; an ESC move past the record step is not recorded.
 esc-halt-canary = []
 esc-record-canary = []
+# esc_rule.rs: the throttle is not looked at again after it is written.
+esc-no-look-canary = []
 # esc_rule.rs: the ESCs arm under a held latch and whatever the controller answered.
 esc-arm-unconditional-canary = []
 # esc_rule.rs: the latch is not read again after the arm.
@@ -63,6 +65,8 @@ geofence = ["azos_behavior/geofence"]
 rc-failsafe-canary = []
 rc-stick-canary = []
 fence-arm-canary = []
+# The kernel's smoke of the same name: `rt_motor_task` stands still while the smoke says so.
+loop-stall-smoke = []
 # Kconfig ESTOP_INGRESS: the e-stop ingress's enforcer (estop_in.rs); its
 # transports ESTOP_INGRESS_ETH, _UDP and _UART.
 estop-ingress = ["azos_actuation/estop-ingress"]
@@ -97,6 +101,7 @@ azos_config   = { workspace = true }
 azos_limits   = { package = "azos_limits_robot", path = "../../../core/limits/robot" }
 azos_crypto   = { workspace = true }
 azos_flight   = { workspace = true }
+azos_flight_math = { workspace = true }
 azos_ahrs     = { workspace = true }
 azos_imu      = { workspace = true }
 azos_baro     = { workspace = true }
@@ -108,3 +113,6 @@ azos_drv_bus  = { workspace = true }
 azos_drv_base = { workspace = true }
 azos_abi      = { workspace = true }
 azos_percpu   = { workspace = true }
+
+[lints]
+workspace = true

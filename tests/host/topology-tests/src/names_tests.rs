@@ -54,7 +54,7 @@ fn a_lent_endpoint_is_a_child_with_the_call_right_only() {
     assert!(cap_store::with_table(client, |t| t.lookup(crate::cap::ty::ENDPOINT, term_idx)).flatten().is_none());
 
     // The lookup reply: a DUP copy with the call right only.
-    let mut out = [CapHandle(0); 1];
+    let mut out = [azos_abi::cap::CAP_NULL; 1];
     let x = CapXfer { rights: Some(CapPerms::WRITE), ..CapXfer::new(held, true) };
     assert_eq!(cap_store::move_caps(namesd, client, &[x], true, &mut out), Ok(1));
     let lent = out[0];
@@ -63,7 +63,7 @@ fn a_lent_endpoint_is_a_child_with_the_call_right_only() {
     assert_eq!(kind, crate::cap::ty::ENDPOINT);
     assert_eq!(perms, CapPerms::WRITE, "the call right and nothing else");
     // It reaches the service the server holds, by capability.
-    assert_eq!(endpoint::endpoint_dest_for(client, lent.as_raw()), Ok(term));
+    assert_eq!(endpoint::endpoint_dest_for(client, lent.to_word()), Ok(term));
     // One link below the server's in the warrant tree.
     let w = cap_store::with_table(client, |t| t.warrant_of(lent)).flatten().unwrap();
     assert_eq!(w.depth, 1);
@@ -79,5 +79,5 @@ fn a_lent_endpoint_is_a_child_with_the_call_right_only() {
 
     // Revoking the server's capability takes the borrowed one with it.
     cap_store::revoke(namesd, Cap::<targets::Endpoint>::from_raw(held));
-    assert!(endpoint::endpoint_dest_for(client, lent.as_raw()).is_err(), "the child outlived its parent");
+    assert!(endpoint::endpoint_dest_for(client, lent.to_word()).is_err(), "the child outlived its parent");
 }

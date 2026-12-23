@@ -39,9 +39,7 @@ impl Drop for Session {
 
 fn begin() -> Session {
     let g = NET_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    for fd in 0..socket::MAX_SOCKETS {
-        socket::socket_close(fd as i32);
-    }
+    socket::close_all_for_test();
     for i in 0..udp::UDP_MAX_SOCKETS {
         udp::unbind(i);
     }
@@ -75,12 +73,16 @@ fn free_udp_slots() -> usize {
 fn made_again_as(kind: SocketKind) {
     let fd = FD.load(Relaxed);
     socket::socket_close(fd);
-    assert_eq!(socket::socket_create_owned(kind, OTHER), fd, "the new socket has the same index");
+    socket::reuse_index_for_test(fd);
+    let new = socket::socket_create_owned(kind, OTHER);
+    assert!(crate::same_index(new, fd), "the new socket has the same index");
+    FD.store(new, Relaxed);
 }
 
-fn nothing_handed_over(fd: i32, how: &str) {
+fn nothing_handed_over(how: &str) {
+    let fd = FD.load(Relaxed);
     assert_eq!(free_udp_slots(), udp::UDP_MAX_SOCKETS, "{how}: the new socket was given a datagram slot, or the connect left one bound");
-    assert_eq!(socket::socket_sendto(fd, b"x", &SockAddr::v4(PUBLIC, 53)), -1, "{how}: the new socket has a port it never asked for");
+    assert_eq!(socket::socket_send(fd, b"x"), -1, "{how}: the new socket has a peer it never asked for");
     socket::socket_close(fd);
 }
 
@@ -92,19 +94,19 @@ fn remade_socket_gate_no_peer() {
     FD.store(fd, Relaxed);
     *HOOK.lock().unwrap() = Some(|| made_again_as(SocketKind::UDP4));
     assert_eq!(connect4(fd), -1, "the connect lost its socket");
-    nothing_handed_over(fd, "IPv4 datagram, made again as a datagram socket");
+    nothing_handed_over("IPv4 datagram, made again as a datagram socket");
 
     let fd = make(SocketKind::UDP4, TASK);
     FD.store(fd, Relaxed);
     *HOOK.lock().unwrap() = Some(|| made_again_as(SocketKind::TCP4));
     assert_eq!(connect4(fd), -1);
-    nothing_handed_over(fd, "IPv4 datagram, made again as a stream socket");
+    nothing_handed_over("IPv4 datagram, made again as a stream socket");
 
     let fd = make(SocketKind::UDP6, TASK);
     FD.store(fd, Relaxed);
     *HOOK.lock().unwrap() = Some(|| made_again_as(SocketKind::UDP6));
     assert_eq!(connect6(fd), -1);
-    nothing_handed_over(fd, "IPv6 datagram");
+    nothing_handed_over("IPv6 datagram");
 }
 
 #[test]
@@ -119,6 +121,45 @@ fn kept_socket_takes_one_port() {
         socket::socket_close(fd);
         assert_eq!(free_udp_slots(), udp::UDP_MAX_SOCKETS);
     }
+}
+
+#[test]
+fn unbound_send_keeps_one_port() {
+    let _s = begin();
+    let fd = make(SocketKind::UDP4, TASK);
+    *REFUSE.lock().unwrap() = true;
+    assert_eq!(socket::socket_sendto(fd, b"x", &SockAddr::v4(PUBLIC, 53)), EGRESS_REFUSED);
+    assert_eq!(free_udp_slots(), udp::UDP_MAX_SOCKETS, "a refused send takes no port");
+    for _ in 0..2 {
+        assert_ne!(socket::socket_sendto(fd, b"x", &SockAddr::v4(PUBLIC, 53)), EGRESS_REFUSED);
+        assert_eq!(free_udp_slots(), udp::UDP_MAX_SOCKETS - 1, "one port, kept by the next send");
+    }
+    assert_eq!(connect4(fd), 0, "a peer is fixed on the port the send took");
+    assert_eq!(free_udp_slots(), udp::UDP_MAX_SOCKETS - 1);
+    socket::socket_close(fd);
+    assert_eq!(free_udp_slots(), udp::UDP_MAX_SOCKETS);
+}
+
+/// The group's member on this node hears a sender that never had a port, from the same port each time.
+#[test]
+fn unbound_group_send_is_heard() {
+    let _s = begin();
+    const GROUP: [u8; 4] = [239, 28, 0, 2];
+    const PORT: u16 = 7723;
+    let (rx, tx) = (make(SocketKind::UDP4, TASK), make(SocketKind::UDP4, TASK));
+    assert_eq!(socket::socket_bind(rx, &SockAddr::v4([0; 4], PORT)), 0);
+    assert!(socket::socket_mcast_join(rx, &GROUP).is_ok());
+    let mut from = [0u16; 2];
+    for port in &mut from {
+        let (mut buf, mut src) = ([0u8; 16], SockAddr::new());
+        let _ = socket::socket_sendto(tx, b"loop", &SockAddr::v4(GROUP, PORT));
+        let n = socket::socket_recvfrom(rx, &mut buf, &mut src);
+        assert_eq!(&buf[..n.max(0) as usize], b"loop", "a local member missed an unbound sender's datagram");
+        *port = src.port;
+    }
+    assert!(from[0] != 0 && from[0] == from[1], "the sender kept one port: {from:?}");
+    socket::socket_close(tx);
+    socket::socket_close(rx);
 }
 
 #[test]

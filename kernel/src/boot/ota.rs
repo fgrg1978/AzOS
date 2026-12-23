@@ -111,13 +111,29 @@ fn boot_count_loaded(v: &azos_ota::BootValidation) {
 /// Validate A/B, CRC the running slot, then the signature. Enforced refusal does not return.
 /// `/fat` is mounted and CONFIG.INI applied; no secondary hart or task runs yet (`IMG_BUF` has no lock).
 pub(crate) fn boot_validate_and_verify_slots() {
-    // `Boot` in scope so `reboot` resolves; gated with the only caller.
-    #[cfg(feature = "secure-boot-enforced")]
+    // `Boot` in scope so `reboot` resolves.
     use azos_arch::Boot;
 
     let validation = azos_ota::ota_boot_validate();
     let boot_meta = validation.meta;
+    if let Some(loss) = azos_ota::ota_meta_loss().filter(|_| azos_fs::fat32_mount_volume().is_ok()) {
+        azos_decision::record_fallback(azos_decision::Guard::BootRecordLost, azos_decision::Verdict::Refuse,
+            [super::isa::ISA_CODE, loss as u64, 0]);
+    }
+    // Only the recovery slot can write a new record, and this boot runs nothing meanwhile. A reset is safe here, as below.
+    if azos_ota::ota_lost_record_steers(&validation) {
+        match azos_ota::secure_boot_steer_to_recovery(validation.running_slot) {
+            azos_ota::RecoverySteer::Steered => {
+                azos_records::kerr!("[OTA] no boot record: the next boot is the recovery slot's, resetting");
+                azos_console::uart::console_flush_for_reboot();
+                azos_arch::ARCH.reboot();
+            }
+            why => azos_records::kerr!("[OTA] no boot record, and the recovery slot cannot take over: {:?}", why),
+        }
+    }
     boot_count_loaded(&validation);
+    // No reference may step the wall clock before the issue date of the newest set switched to.
+    azos_syscall::clock::raise_floor(u64::from(boot_meta.min_issued));
 
     // The slot in RAM. After a rollback `active_slot` is the next boot, and checking it would skip these gates.
     let active_slot = validation.running_slot;
@@ -182,9 +198,9 @@ pub(crate) fn boot_validate_and_verify_slots() {
     let slot_char = azos_ota::ota_slot_char(active_slot);
     let (mut boot_trust, mut boot_trust_reason, floor_refusal) =
         azos_ota::secure_boot_verify_slot_floored(active_slot, &boot_meta);
-    // A missing loader slot leaves it open which image runs, so a verified signature is not a verified boot.
+    // Without the running slot it is open which image runs, so a verified signature is not a verified boot.
     // A named disagreement is already judged on the loader's slot, which is the one checked here.
-    if matches!(validation.attested, azos_ota::RunningSlot::Missing(_))
+    if matches!(validation.attested, azos_ota::RunningSlot::Missing(_) | azos_ota::RunningSlot::Unnamed(_))
         && boot_trust == azos_ota::BootTrust::Verified
     {
         boot_trust = azos_ota::BootTrust::Failed;
@@ -277,6 +293,46 @@ pub(crate) fn boot_validate_and_verify_slots() {
     }
 }
 
+fn boot_hold() -> Option<azos_ota::BootHold<'static>> {
+    use azos_sched::scheduler::{row_done, row_since, row_started};
+    let Some(topo) = azos_topology::get() else {
+        return Some(azos_ota::BootHold { component: "topology", why: "is not installed" });
+    };
+    let missing = azos_topology::builder::missing_boot_start(
+        topo,
+        |name| azos_caps::seccomp::IMAGE_SHA256.iter().any(|(shipped, _)| *shipped == name),
+        azos_ota::OTA_BOOT_GOOD_STEADY_S,
+        |i| {
+            let row = i as u16 + 1;
+            azos_topology::builder::RowFacts {
+                startable: super::row_startable(i),
+                started: row_started(row),
+                up_s: azos_topology::builder::up_seconds(row_since(row), azos_time::now(), azos_time::TIMER_FREQ),
+                done: row_done(row),
+            }
+        },
+    )
+    .map(|g| azos_ota::BootHold { component: g.name, why: g.row.why() })
+    .or_else(crate::console_mode::boot_hold);
+    #[cfg(feature = "pkg-boot-apply")]
+    let missing = missing.or_else(super::pkg_boot::boot_hold);
+    missing
+}
+
+/// One ask of the boot-good mark. `true` once nothing more can change the answer.
+fn ask_boot_good() -> bool {
+    // Entered after the hook was installed: as below, safe mode never confirms.
+    if azos_actuation::estop::safe_mode_active() {
+        return true;
+    }
+    let mark = azos_ota::ota_mark_boot_good(boot_hold());
+    super::floors::on_boot_mark(mark.confirmed());
+    if mark.confirmed() {
+        super::accounts::erase_retired();
+    }
+    mark != azos_ota::BootMark::Held
+}
+
 /// The watchdog cannot call `ota_mark_boot_good`; install the hook before the sys-wdt task.
 /// Without it `boot_count` climbs forever: rollback lands on a slot that also cannot mark itself good.
 pub(crate) fn install_ota_boot_good_hook() {
@@ -286,6 +342,5 @@ pub(crate) fn install_ota_boot_good_hook() {
                    (BOOTMETA boot_count stays raised until an OTA install)");
         return;
     }
-    azos_actuation::sys_wdt::set_boot_good_hook(
-        azos_ota::OTA_BOOT_GOOD_DELAY_S, || { azos_ota::ota_mark_boot_good(); });
+    azos_actuation::sys_wdt::set_boot_good_hook(azos_ota::OTA_BOOT_GOOD_DELAY_S, ask_boot_good);
 }

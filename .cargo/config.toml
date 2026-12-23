@@ -13,6 +13,11 @@ rustflags = [
     "-C", "target-feature=+zaamo,+zalrsc",
 ]
 
+# The host tests and build scripts that run `python3 -m olddefconfig` or import kconfiglib
+# read the vendored copy; a PYTHONPATH already set (make, the gate) names it itself.
+[env]
+PYTHONPATH = { value = "third_party/kconfiglib", relative = true }
+
 [unstable]
 build-std = ["core", "alloc"]
 build-std-features = ["compiler-builtins-mem"]

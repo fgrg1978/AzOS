@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The stack this image asks for: 20 KiB. Its deepest static chain is 14.7 KiB, 18 KiB with the margin.
-//! lld writes that as `p_memsz` of `PT_GNU_STACK` (no file bytes, no PT_LOAD). Without the header the loader uses `USER_STACK_SIZE_KB`.
+//! Device state is built in place. The main thread fits in 16 KiB and machine_thread has its own LOOP_STACK.
 
 fn main() {
-    println!("cargo:rustc-link-arg-bins=-zstack-size={}", 20 * 1024);
+    println!("cargo:rustc-link-arg-bins=-zstack-size={}", 16 * 1024);
 }

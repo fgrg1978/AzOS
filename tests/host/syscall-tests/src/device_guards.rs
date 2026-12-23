@@ -444,13 +444,27 @@ fn the_kill_switch_line_is_refused_to_a_holder_of_its_endpoint() {
     assert_eq!(calls(), vec![("x.write", 4, 1)]);
 }
 
+/// The configuration names another pin by now, and the kill switch still reads the one the drone armed with: that line is kept too.
+///
+/// Mutant `read-stop-line-driven`.
+#[test]
+fn line_read_now_is_kept() {
+    let _g = serial();
+    let s = scene(1);
+    azos_drv_gpio::gpio::shim_edge_pin(Some(4));
+    let mut g = GpioServer(caller(&s, gpio::badge(0, 4), CapPerms::RW));
+    assert_eq!(g.set_dir(gpio::DIR_OUTPUT), Out::err(outcome::REFUSED));
+    assert_eq!(g.write(1), Out::err(outcome::REFUSED), "a program holds the button released");
+    assert_eq!(calls(), vec![]);
+}
+
 // Canary: run the op inside `cap_store::read_table`'s closure in `khost::caller`: the observation reads `Held`.
 #[test]
 fn the_driver_is_not_called_while_the_cap_table_lock_is_held() {
     let _g = serial();
     let s = scene(0);
     let cap = azos_ipc::endpoint::kernel_endpoint_cap(s.tid, CapPerms::RW, key::GPIO, 12).expect("grant");
-    let who = crate::khost::caller(s.tid, cap.raw().0).expect("the capability resolves");
+    let who = crate::khost::caller(s.tid, cap.raw().to_word()).expect("the capability resolves");
     assert_eq!((who.badge, who.rights), (12, CapPerms::RW));
 
     OBS_TID.store(s.tid, SeqCst);
@@ -623,6 +637,26 @@ fn a_claimed_fan_channel_and_pins_are_refused_to_a_holder() {
     assert_eq!(PwmServer(caller(&s, 4, CapPerms::WRITE)).set_duty_pct(10), Out::ok(()));
 }
 
+// Canary (`fan-claim-canary`): the claim is not checked. An output a payload or an ESC acts through is claimed, and a holder of its endpoint writes nothing to it: the gated path, with the latch and the stop's hold, is the only one.
+#[test]
+fn claimed_output_refused() {
+    let _g = serial();
+    let s = scene(0);
+    assert!(azos_drv_actuator::pwm_claim::claim(7));
+    assert!(azos_drv_gpio::claim::claim(42) && azos_drv_gpio::claim::claim(43));
+    let mut p = PwmServer(caller(&s, 7, CapPerms::WRITE));
+    for (name, out) in every_pwm_op(&mut p) {
+        assert_eq!(out, Out::err(outcome::REFUSED), "{name}");
+    }
+    for pin in [42, 43] {
+        let mut g = GpioServer(caller(&s, pin, CapPerms::RW));
+        assert_eq!(g.write(1), Out::err(outcome::REFUSED), "pin {pin}");
+        assert_eq!(g.write(0), Out::err(outcome::REFUSED), "the safe level too, pin {pin}");
+        assert_eq!(g.set_dir(gpio::DIR_INPUT), Out::err(outcome::REFUSED), "pin {pin}");
+    }
+    assert_eq!(calls(), vec![], "no write reached a claimed output");
+}
+
 /// Containment refuses a PWM write, unrecorded.
 #[test]
 fn containment_refuses_pwm_writes_unrecorded() {
@@ -671,4 +705,102 @@ fn the_buzzer_channel_is_written_only_by_its_holder() {
     // Another channel is not the buzzer's.
     let mut other = PwmServer(caller(&s, ch - 1, CapPerms::WRITE));
     assert_eq!(other.set_duty_pct(10), Out::ok(()));
+}
+
+fn neverallow_records(tid: u32) -> Vec<[u64; 3]> {
+    let mut v = Vec::new();
+    azos_decision::for_each(|r| {
+        if r.rule == azos_decision::Rule::Neverallow as u8 && r.subject == tid {
+            v.push(r.n);
+        }
+    });
+    v
+}
+
+// Canary `i2c-actuator-gate-off-canary` (the gate admits every write): the first write reaches the bus and the first assertion goes red.
+// Drop the row test in `bus_actuator::write_admitted`: the actuation row's write is refused and the second part goes red.
+#[test]
+fn actuator_write_needs_actuation_row() {
+    let _g = serial();
+    super::subtree_policy::topology();
+    let topo = azos_topology::get().expect("the test topology");
+    let row = |name: &[u8]| topo.tasks().iter().position(|r| r.name.as_bytes() == name).expect("a row");
+    assert_eq!(row(b"JOBS.ELF"), 0, "a task is seeded from row 0 unless a test says otherwise");
+    let s = scene(0);
+    let device = i2c::badge(1, 0x50);
+    let mut d = I2cServer(caller(&s, device, CapPerms::RW));
+
+    assert_eq!(d.write(Bytes::from_slice(&[1, 2])), Out::err(outcome::REFUSED));
+    assert_eq!(calls(), vec![], "the bus saw a write of a row that is no actuation row");
+    let write = azos_devif::I2cIdl::OP_WRITE as u64;
+    assert_eq!(neverallow_records(s.tid), vec![[0, (key::I2C as u64) << 32 | device as u64, write]]);
+
+    assert!(d.read(1, 1).is_ok(), "reading an actuator device is observation");
+    let mut other = I2cServer(caller(&s, i2c::badge(1, 0x51), CapPerms::RW));
+    assert!(other.write(Bytes::from_slice(&[1])).is_ok(), "a device nobody marks is open to the capability alone");
+
+    azos_sched::seed_row::shim_bind_row(s.tid, row(b"FLIGHT.ELF"));
+    assert!(d.write(Bytes::from_slice(&[1, 2])).is_ok(), "an actuation row writes it");
+    assert_eq!(calls().iter().filter(|c| c.0 == "i2c.write" && c.1 == device).count(), 1);
+    assert_eq!(neverallow_records(s.tid).len(), 1, "an admitted write leaves no refusal");
+}
+
+static SAFE_CALLS: Mutex<Vec<(u16, u32)>> = Mutex::new(Vec::new());
+
+fn drive_safe(iface: u16, badge: u32) -> bool {
+    SAFE_CALLS.lock().unwrap_or_else(|e| e.into_inner()).push((iface, badge));
+    badge != i2c::badge(2, 0x52)
+}
+
+static SAFE: crate::bus_stale::SafeOp = crate::bus_stale::SafeOp { name: "Safe", apply: drive_safe };
+static CLOCK: crate::bus_stale::Clock = crate::bus_stale::Clock { now: || 0, ticks_per_second: 1_000_000 };
+
+fn safe_records(row: u32) -> Vec<(u8, u64)> {
+    let mut v = Vec::new();
+    azos_decision::for_each(|r| {
+        if r.rule == azos_decision::Rule::SafeState as u8 && r.subject == row {
+            v.push((r.verdict, r.n[2]));
+        }
+    });
+    v
+}
+
+// Canary `bus-stale-never-canary` (an output is never found stale): the first `due` goes red.
+// Drop the claim in `apply_at` (`APPLIED.swap`): the second pass drives the devices again and the call count goes red.
+// Drop the stamp in `write_admitted`: the write leaves no stamp and the row is never stale.
+#[test]
+fn stale_row_is_driven_safe() {
+    let _g = serial();
+    super::subtree_policy::topology();
+    let topo = azos_topology::get().expect("the test topology");
+    let flight = topo.tasks().iter().position(|r| r.name.as_bytes() == b"FLIGHT.ELF").expect("a row");
+    crate::bus_stale::set_clock(&CLOCK);
+    crate::bus_stale::register_safe_op(&SAFE).expect("a free slot");
+    SAFE_CALLS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let (first, second) = (i2c::badge(1, 0x50), i2c::badge(2, 0x52));
+
+    assert!(!crate::bus_stale::due(1_000_000), "a row that never wrote has no output to go stale");
+    crate::bus_stale::note_write_at(flight, 1_000);
+    assert!(!crate::bus_stale::due(51_000), "at the bound the output still holds");
+    assert!(crate::bus_stale::due(51_001), "one tick later it is stale");
+    crate::bus_stale::apply_at(topo, 51_001);
+    let key_i2c = key::I2C;
+    assert_eq!(*SAFE_CALLS.lock().unwrap(), vec![(key_i2c, first), (key_i2c, second)], "both devices of the row");
+    assert!(!crate::bus_stale::due(900_000), "once per stale output");
+    crate::bus_stale::apply_at(topo, 900_000);
+    assert_eq!(SAFE_CALLS.lock().unwrap().len(), 2);
+    let cause = crate::bus_stale::CAUSE_STALE;
+    let records = safe_records(flight as u32);
+    assert_eq!(records.iter().map(|r| r.0).collect::<Vec<_>>(), vec![azos_decision::Verdict::Admit as u8, azos_decision::Verdict::Refuse as u8]);
+    assert!(records.iter().all(|r| r.1 & 0xff == cause), "the cause byte says stale");
+
+    crate::bus_stale::note_write_at(flight, 1_000_000);
+    assert!(!crate::bus_stale::due(1_000_001), "a write renews the output");
+    assert!(crate::bus_stale::due(1_050_001));
+
+    let s = scene(0);
+    azos_sched::seed_row::shim_bind_row(s.tid, flight);
+    let mut d = I2cServer(caller(&s, first, CapPerms::RW));
+    assert!(d.write(Bytes::from_slice(&[1])).is_ok());
+    assert!(crate::bus_stale::due(50_002), "an admitted write stamps the row at the clock's tick");
 }

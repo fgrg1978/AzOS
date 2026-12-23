@@ -13,8 +13,8 @@ ordered group pair. `--update-baseline` only removes exceptions or lowers counts
 
 An edge is a (unit, crate) pair: unit = a crate (Cargo dependency or source use of its `azos_*` name) or a file of
 the kernel crate (source use). A reference is one `azos_*` identifier in code with comments, strings and
-`#[cfg(test)]` modules removed. Approximation: names are matched, so a re-export counts for the crate that names it
-and cfg-gated code counts for every feature.
+`#[cfg(test)]` modules removed (files they name with `mod x;` or `#[path]` are not read). A crate renamed by `as` counts at every use of the new name.
+Approximation: names are matched, so a re-export counts for the crate that names it and cfg-gated code counts for every feature.
 
   service_map_lint.py [--report | --update-baseline | --self-test]
 """
@@ -42,10 +42,15 @@ SPECIAL = ("base", "outside", "test")
 ROOT_GROUP = "root"
 SKIP_PATH = re.compile(r"(^|/)(tests?|smokes|fuzz|benches)/|ktests?|canary_rt|_smoke\.rs$")
 IDENT = re.compile(r"\b(?:azos_[a-z0-9_]+|wcet_macro)\b")
+ALIAS = re.compile(r"\b(azos_[a-z0-9_]+)(?:\s*::\s*(?:\{\s*)?self)?\s+as\s+(\w+)")
 NOISE = re.compile(r"//[^\n]*|/\*.*?\*/|'(?:\\.|[^\\'\n])'|\"(?:\\.|[^\"\\])*\"", re.S)
 CFG_TEST = re.compile(r"#\[cfg\(test\)\]\s*(?:pub\s+)?mod\s+\w+\s*\{")
+TEST_MOD = re.compile(
+    r'(?:#\[path\s*=\s*"([^"]+)"\]\s*)?#\[cfg\(test\)\]\s*(?:#\[path\s*=\s*"([^"]+)"\]\s*)?(?:pub\s+)?mod\s+(\w+)\s*;'
+)
 CONTRACT_CODE = re.compile(
-    r"\bimpl\b|\bfn\b[^;{}]*\{|=\s*\{|\b(?:const|static)\s+(?:mut\s+)?\w+\s*:|\b\w+\s*!(?!=)"
+    r"\bimpl\b|\bfn\b[^;{}]*\{|=\s*\{|\bstatic\s+(?:mut\s+)?\w+\s*:"
+    r"|\bconst\s+\w+\s*:(?!\s*[\w:&'<>\s]+;)|\b\w+\s*!(?!=)"
 )
 
 
@@ -117,14 +122,43 @@ def strip(text):
         text = text[:m.start()] + text[i:]
 
 
+def references(code):
+    """Every crate name in the code, a use through a crate alias (`use azos_x as y;`, `y::f`) included."""
+    names = IDENT.findall(code)
+    for crate, alias in set(ALIAS.findall(code)):
+        names += [crate] * len(re.findall(rf"(?<![\w:.])(?:::)?{alias}\s*::", code))
+    return names
+
+
+def test_module_files(root, files):
+    """The files that `#[cfg(test)] [#[path = ".."]] mod x;` declarations of `files` pull in."""
+    out = set()
+    for rel in files:
+        with open(os.path.join(root, rel), encoding="utf-8", errors="replace") as h:
+            text = h.read()
+        here = os.path.dirname(rel)
+        stem = os.path.basename(rel)[:-3]
+        sub = here if stem in ("mod", "lib", "main") else os.path.join(here, stem)
+        for m in TEST_MOD.finditer(text):
+            path = m.group(1) or m.group(2)
+            if path:
+                out.add(os.path.normpath(os.path.join(here, path)))
+            else:
+                out.update((os.path.join(sub, m.group(3) + ".rs"), os.path.join(sub, m.group(3), "mod.rs")))
+    return out
+
+
 def rs_files(root, dir_):
     base = os.path.join(root, dir_, "src")
+    found = []
     for dp, dns, fns in os.walk(base):
         dns.sort()
         for fn in sorted(fns):
             rel = os.path.relpath(os.path.join(dp, fn), root)
             if fn.endswith(".rs") and not SKIP_PATH.search(rel):
-                yield rel
+                found.append(rel)
+    tests = test_module_files(root, found)
+    return [f for f in found if f not in tests]
 
 
 def kernel_groups(mp, files):
@@ -190,8 +224,8 @@ def measure(root, mp, pkgs, edges):
     for name, ga, f in units(root, mp, pkgs, clo):
         with open(os.path.join(root, f), encoding="utf-8", errors="replace") as h:
             code = strip(h.read())
-        for m in IDENT.finditer(code):
-            b = idents.get(m.group())
+        for ident in references(code):
+            b = idents.get(ident)
             if b and b in mp["crates"] and counted(ga, *mp["crates"][b]) and name != b:
                 pairs[(ga, mp["crates"][b][0])][0].add((name, b))
                 pairs[(ga, mp["crates"][b][0])][1] += 1
@@ -291,10 +325,28 @@ def self_test():
         mp = {"crates": {"azos_a": ("memory", "member"), "azos_b": ("io", "member"),
                          "azos_c": ("base", "member"), "azos_d": ("io", "member")},
               "paths": [("crates/azos_kernel/", ROOT_GROUP)]}
+        lib = os.path.join(td, "crates", "azos_a", "src", "lib.rs")
+        with open(lib, "a") as h:
+            h.write('#[cfg(test)]\n#[path = "t.rs"]\nmod tests;\n')
+        with open(os.path.join(os.path.dirname(lib), "t.rs"), "w") as h:
+            h.write("use azos_d::q;\n")
         pkgs, edges = graph(td)
         counts, private = measure(td, mp, pkgs, edges)
-        check("one edge and two references; comment, string, cfg(test) and base do not count",
+        check("one edge and two references; comment, string, cfg(test), an out-of-line test module and base do not count",
               counts == {("memory", "io"): (1, 2)} and private == {("azos_a", "azos_b")})
+        with open(lib, encoding="utf-8") as h:
+            code = h.read()
+        with open(lib, "w", encoding="utf-8") as h:
+            h.write(code.replace("#[cfg(test)]\n#[path", "#[path"))
+        check("the same out-of-line module without cfg(test) counts",
+              measure(td, mp, pkgs, edges)[0] == {("memory", "io"): (2, 3)})
+        for rename, use in (("use azos_b as q;", "q::y();"), ("use azos_b::{self as q};", "q::y();"),
+                            ("extern crate azos_b as q;", "::q::y();")):
+            with open(lib, "w", encoding="utf-8") as h:
+                h.write(f'{rename}\nfn f() {{ {use} q::z(); x::q::w(); }}\n#[cfg(test)]\n#[path = "t.rs"]\nmod tests;\n')
+            check(f"`{rename}` hides no reference", measure(td, mp, pkgs, edges)[0] == {("memory", "io"): (1, 3)})
+        with open(lib, "w", encoding="utf-8") as h:
+            h.write(code)
         service_map = Path(td) / MAP
         service_map.parent.mkdir(parents=True)
         service_map.write_text(
@@ -329,6 +381,10 @@ def self_test():
             ("/// No dyn or fn body here.\npub trait Service { fn run(&self); }", ""),
             ("pub trait Service { fn run(&self, other: &dyn Service); }", "cannot use dyn"),
             ("pub trait Service { fn run(&self) {} }", "declarations only"),
+            ("pub trait Service { const LANES: usize; const NAME: &'static str; }", ""),
+            ("pub trait Service { const LANES: usize = 0; }", "declarations only"),
+            ("pub trait Service { const IDS: [u8; 2] = [0, 1]; }", "declarations only"),
+            ("pub static LANES: usize = 0;", "declarations only"),
         ):
             path.write_text(code, encoding="utf-8")
             with redirect_stdout(StringIO()) as output:

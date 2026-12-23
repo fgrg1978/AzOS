@@ -146,18 +146,25 @@ pub fn fits(blob: &[u8], in_bytes: u32, out_bytes: u32) -> bool {
     gguf_mlp_infer(&gguf, &x[..n_in], &mut y[..n_out])
 }
 
-// arch-only: the probe of the RISC-V vector kernel; other ISAs have no `Kernel::Rvv` to check
-/// Probe of 37 small integers. Every addition order is exact, and the length
-/// is not a multiple of the vector register. The vector dot product has to
-/// match the sequential one.
-#[cfg(target_arch = "riscv64")]
-fn agrees(dot: impl Fn(&[f32], &[f32]) -> f32) -> bool {
-    let (mut a, mut b) = ([0.0f32; 37], [0.0f32; 37]);
-    for i in 0..37 {
-        a[i] = (i % 7) as f32;
-        b[i] = ((i * 3) % 5) as f32 - 2.0;
+/// Probe of 37 non-integer products of mixed sign, so a lost term or a dropped
+/// carry changes the sum. The length is not a multiple of the vector register.
+/// A different order of addition may round differently from the sequential
+/// one, within the bound every order of `f32` additions keeps.
+pub fn agrees(dot: impl Fn(&[f32], &[f32]) -> f32) -> bool {
+    const N: usize = 37;
+    let (mut a, mut b) = ([0.0f32; N], [0.0f32; N]);
+    let mut seed = 0x9E37_79B9u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 8) as f32 / (1u32 << 24) as f32 + 0.5
+    };
+    let mut magnitude = 0.0f32;
+    for i in 0..N {
+        a[i] = next();
+        b[i] = if i % 2 == 0 { next() } else { -next() };
+        magnitude += (a[i] * b[i]).abs();
     }
-    dot(&a, &b) == dot_seq(&a, &b)
+    (dot(&a, &b) - dot_seq(&a, &b)).abs() <= N as f32 * f32::EPSILON * magnitude
 }
 
 // arch-only: the RISC-V vector unit has no counterpart in this program on other ISAs (they run the sequential kernel)

@@ -26,10 +26,7 @@ mod imp {
         let keys = cfi::fresh_user_keys(seeded.then_some(&buf), cfi::kernel_key(), cfi::counter(), slot as u64);
         TABLE.draw(slot, &keys);
         // The random bytes are the keys: do not leave them on the stack.
-        for b in buf.iter_mut() {
-            // SAFETY: `b` is a valid, aligned, exclusive reference.
-            unsafe { core::ptr::write_volatile(b, 0) };
-        }
+        azos_crypto::ct::secure_zero(&mut buf);
     }
 
     /// `child` runs the current task's address space (a fork's copy or a thread): its keys.

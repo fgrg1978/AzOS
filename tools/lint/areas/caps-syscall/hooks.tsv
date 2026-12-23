@@ -3,6 +3,7 @@
 # Runtime hooks defined in files of this area (tools/lint/hooks_lint.py).
 crates/core/caps/src/cap.rs	CLOCK	-	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/caps/src/cap.rs	RECEIPTS	-	trait-pending	CapsHooks struct of azos_caps / azos_ipc
+crates/core/caps/src/cap.rs	WINDOWS	-	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/caps/src/cap_store.rs	CAP_EVENT_HOOK	-	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/caps/src/cap_store.rs	KMEM_CHARGE_ATOMIC_HOOK	-	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/caps/src/cap_store.rs	KMEM_CHARGE_HOOK	-	trait-pending	CapsHooks struct of azos_caps / azos_ipc
@@ -16,13 +17,15 @@ crates/core/caps/src/cap_store.rs	set_cap_event_hook	crates/core/ipc/src/port/te
 crates/core/caps/src/cap_store.rs	set_kmem_atomic_hook	kernel/src/boot/caps/mod.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/caps/src/cap_store.rs	set_kmem_hooks	kernel/src/boot/caps/mod.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/caps/src/cap_store.rs	set_lease_hook	kernel/src/boot/ipc/mod.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
-crates/core/caps/src/cap_store.rs	set_move_hook	crates/core/mm/src/memobj.rs,kernel/src/boot/ipc/mod.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
+crates/core/caps/src/cap_store.rs	set_move_hook	crates/core/mm/src/memobj/tests.rs,kernel/src/boot/ipc/mod.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/caps/src/cap_store.rs	set_move_claim_hook	kernel/src/boot/ipc/mod.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/caps/src/degrade.rs	set_degrade_edge_hook	crates/core/caps/src/cap.rs,kernel/src/tasks/contain.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
-crates/core/caps/src/cap_store.rs	set_swept_hook	crates/core/mm/src/memobj.rs,kernel/src/boot/ipc/mod.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
+crates/core/caps/src/cap_sweep.rs	SWEEPER_HOOK	-	trait-pending	CapsHooks struct of azos_caps / azos_ipc
+crates/core/caps/src/cap_sweep.rs	set_sweeper_hook	kernel/src/tasks/capsweep.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
+crates/core/caps/src/cap_store.rs	set_swept_hook	crates/core/mm/src/memobj/tests.rs,kernel/src/boot/ipc/mod.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/caps/src/senders.rs	DELTA	-	trait-pending	CapsHooks struct of azos_caps / azos_ipc
-crates/core/caps/src/senders.rs	FLUSH	-	trait-pending	CapsHooks struct of azos_caps / azos_ipc
-crates/core/caps/src/senders.rs	set_hooks	crates/core/ipc/src/endpoint/tests.rs,kernel/src/boot/sched/canaries.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
+crates/core/caps/src/senders.rs	FLUSH	crates/core/caps/src/serving.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
+crates/core/caps/src/senders.rs	set_hooks	crates/core/caps/src/serving.rs,crates/core/ipc/src/dma_bind.rs,crates/core/ipc/src/endpoint/tests.rs,crates/core/ipc/src/lend.rs,kernel/src/boot/sched/canaries.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/syscall/src/handlers.rs	CAP_DENY_RECORDER	-	trait-pending	azos_records sink
 crates/core/syscall/src/handlers.rs	CAP_DENY_TYPED_RECORDER	-	trait-pending	azos_records sink
 crates/core/syscall/src/handlers.rs	EXEC_REFUSED_RECORDER	-	trait-pending	azos_records sink
@@ -31,6 +34,8 @@ crates/core/syscall/src/handlers.rs	ORDERLY_POWER_HOOK	-	trait-pending	syscall s
 crates/core/syscall/src/handlers.rs	SECCOMP_AUDIT_RECORDER	-	trait-pending	azos_records sink
 crates/core/syscall/src/handlers.rs	set_orderly_devices_hook	kernel/src/boot/seams.rs	trait-pending	syscall seam, trait not chosen yet
 crates/core/syscall/src/handlers.rs	set_orderly_power_hook	kernel/src/boot/seams.rs	trait-pending	syscall seam, trait not chosen yet
+crates/core/syscall/src/swap_ctl.rs	SWAP_HOOK	-	trait-pending	syscall seam, trait not chosen yet
+crates/core/syscall/src/swap_ctl.rs	set_swap_hook	kernel/src/boot/swap.rs	trait-pending	syscall seam, trait not chosen yet
 crates/core/syscall/src/topo_sched.rs	REFUSAL_RECORDER	-	trait-pending	azos_records sink
 crates/core/syscall/src/ushell.rs	SPAWN_EX_HOOK	-	trait-pending	syscall seam, trait not chosen yet
 crates/core/syscall/src/ushell.rs	SUP_GIVE_UP_HOOK	-	trait-pending	syscall seam, trait not chosen yet
@@ -39,3 +44,8 @@ crates/core/syscall/src/ushell.rs	set_spawn_ex_hook	kernel/src/boot/sched/task.r
 crates/core/syscall/src/ushell.rs	set_sup_give_up_hook	kernel/src/boot/sched/task.rs	trait-pending	syscall seam, trait not chosen yet
 kernel/src/boot/caps/mod.rs	install_cap_hooks	kernel/src/boot/mod.rs	const	the kernel's own installer: the one composition point, not a seam
 crates/core/syscall/src/module_ops.rs	AZ_TRUST	-	const	the .az trust (verdict, rollback floors): a table the boot fills once from the key set and BOOTMETA, read on the module load path only
+crates/core/caps/src/serving.rs	GONE	-	trait-pending	CapsHooks struct of azos_caps / azos_ipc
+crates/core/caps/src/serving.rs	FLUSH	crates/core/caps/src/senders.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
+crates/core/caps/src/serving.rs	set_hooks	crates/core/caps/src/senders.rs,crates/core/ipc/src/dma_bind.rs,crates/core/ipc/src/lend.rs,kernel/src/boot/sched/canaries.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
+crates/core/syscall/src/victim_cap.rs	MINTER	-	trait-pending	finds the live Domain of a row; set once by the kernel before any task is seeded
+crates/core/syscall/src/first_user.rs	STORE	-	trait-pending	account persistence backend (installed by first_user::install in kernel/src/boot/accounts.rs)

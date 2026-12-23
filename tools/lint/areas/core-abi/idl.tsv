@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # idl: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
-# api_level 1
+# api_level 3
 __private::fn error_reply	fn error_reply(reply: &mut super::MsgDesc, e: super::IdlError)
 __private::fn fresh_reply	fn fresh_reply(reply: &mut super::MsgDesc)
 __private::use core::result::Result::{Err, Ok}	
-crate::const API_LEVEL	const API_LEVEL: u16 = 1
+crate::const API_LEVEL	const API_LEVEL: u16 = 3
 crate::const CAPS_MAX	const CAPS_MAX: usize = MSG_CAPS_MAX
 crate::const EFFECT_IRREVERSIBLE	const EFFECT_IRREVERSIBLE: u8 = 3
 crate::const EFFECT_REVERSIBLE	const EFFECT_REVERSIBLE: u8 = 2
@@ -53,12 +53,12 @@ crate::field OpInfo.rep_words	u8
 crate::field OpInfo.req_caps	u8
 crate::field OpInfo.req_words	u8
 crate::field OpInfo.unstable	bool
-crate::fn Cap::from_raw	const fn from_raw(handle: u32) -> Cap<T>
-crate::fn Cap::raw	const fn raw(self) -> u32
+crate::fn Cap::from_raw	const fn from_raw(handle: HandleWord) -> Cap<T>
+crate::fn Cap::raw	const fn raw(self) -> HandleWord
 crate::fn IdlError::from_status	const fn from_status(s: u64) -> Option<IdlError>
 crate::fn IdlError::status	const fn status(self) -> u64
-crate::fn Lent::dup	const fn dup(handle: u32, rights: u16) -> Lent<T>
-crate::fn Lent::dup_until	const fn dup_until(handle: u32, rights: u16, expiry_ns: u64) -> Lent<T>
+crate::fn Lent::dup	const fn dup(handle: HandleWord, rights: u16) -> Lent<T>
+crate::fn Lent::dup_until	const fn dup_until(handle: HandleWord, rights: u16, expiry_ns: u64) -> Lent<T>
 crate::fn Lent::expiry_ns	const fn expiry_ns(&self) -> u64
 crate::fn Lent::get	const fn get(&self) -> Option<Cap<T>>
 crate::fn Lent::none	const fn none() -> Lent<T>
@@ -72,7 +72,7 @@ crate::fn OpInfo::once_only	const fn once_only(&self) -> bool
 crate::fn OpInfo::physical	const fn physical(&self) -> bool
 crate::fn OpInfo::retry_safe	const fn retry_safe(&self) -> bool
 crate::fn OpInfo::served	const fn served(&self) -> bool
-crate::fn Reader::cap	fn cap(&mut self) -> u32
+crate::fn Reader::cap	fn cap(&mut self) -> HandleWord
 crate::fn Reader::expect	fn expect(&self, words: usize, caps: usize) -> Result
 crate::fn Reader::expect_reply	fn expect_reply(&self, words: usize, caps: usize) -> Result
 crate::fn Reader::fail	fn fail(&mut self)
@@ -81,8 +81,8 @@ crate::fn Reader::header	fn header(&mut self) -> Result<u64>
 crate::fn Reader::new	fn new(d: &'a MsgDesc) -> Self
 crate::fn Reader::status	fn status(&mut self) -> Result
 crate::fn Reader::word	fn word(&mut self) -> u64
-crate::fn Writer::cap	fn cap(&mut self, handle: u32)
-crate::fn Writer::cap_dup	fn cap_dup(&mut self, handle: u32, rights: u16, expiry_ns: u64)
+crate::fn Writer::cap	fn cap(&mut self, handle: HandleWord)
+crate::fn Writer::cap_dup	fn cap_dup(&mut self, handle: HandleWord, rights: u16, expiry_ns: u64)
 crate::fn Writer::finish	fn finish(self)
 crate::fn Writer::new	fn new(d: &'a mut MsgDesc) -> Self
 crate::fn Writer::word	fn word(&mut self, v: u64)
@@ -125,6 +125,6 @@ crate::trait Wire/const WORDS	const WORDS: usize @req
 crate::trait Wire/fn get	fn get(r: &mut Reader<'_>) -> Self @req
 crate::trait Wire/fn put	fn put(&self, w: &mut Writer<'_>) @req
 crate::type Result	type Result<T = ()> = core::result::Result<T, IdlError>
-crate::use azos_abi::ipc_msg::{CapDesc, MsgDesc, CAP_MODE_DUP, CAP_MODE_MOVE, MSG_CAPS_MAX, MSG_VERSION, MSG_WORDS_MAX}	
+crate::use azos_abi::ipc_msg::{CapDesc, MsgDesc, CAP_MODE_DUP, CAP_MODE_MOVE, CAP_MODE_SAME_RIGHTS, MSG_CAPS_MAX, MSG_VERSION, MSG_WORDS_MAX}	
 crate::use azos_idl_macros::azos_interface	
 crate::use azos_idl_macros::unstable_layout	

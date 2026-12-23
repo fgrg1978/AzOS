@@ -27,6 +27,7 @@ make() {
     : >"$AZOS_OUT/build/compmgr.elf"; : >"$AZOS_OUT/build/image_hashes.rs"
 }
 kbuild() { note "kbuild ${KCONFIG_CONFIG##*/} $1"; }
+logged() { "$@"; }
 mcopy() { note "mcopy $*"; }
 pristine_disk() { note "pristine_disk"; }
 par_row() { [ "$1" = -s ] && shift; "$@"; }

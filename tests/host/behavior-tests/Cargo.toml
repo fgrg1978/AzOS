@@ -18,6 +18,9 @@ estop-restop-no-bump-canary = []
 # estop.rs: a stop source whose condition holds stops again on every pass
 # (`Held::fires`).
 estop-held-per-tick-canary = []
+# liveness.rs's gate canaries: known values, never enabled here (the canary rows are in actuation-tests).
+flight-unarmed-judged-canary = []
+stall-cuts-flight-canary = []
 # logger.rs's RT-flush gate canary: a known value, never enabled.
 rt-flush-canary = []
 # logger.rs's decision-sink gate canary: a known value, never enabled here (the canary row is in actuation-tests).
@@ -41,16 +44,41 @@ devices-phase-canary = []
 # (`the_robot_attaches_each_sensor_at_its_topology_number` goes red).
 robot-sensors-swap-canary = ["azos_robot_sensors/robot-sensors-swap-canary"]
 wrap-tail-canary = []
+# operator_key.rs: every build takes the unsigned key of the volume; the unsigned key leaves no record.
+operator-unsigned-key-canary = []
+operator-unsigned-key-silent-canary = []
+# operator_key.rs: a pinned signed key, or a refused signed topology, does not bar the volume's unsigned key.
+operator-volume-key-unbarred-canary = []
 # payload.rs: the panic-path payload stop takes the GPIO lock like the normal one.
 payload-panic-lock-canary = []
+# payload.rs: a refused pump stop reads as done; a refused pump write still moves the state.
+payload-stop-unconfirmed-canary = []
+payload-write-failure-ignored-canary = []
+# stopask.rs: a refused zero and a refused latch read as a stop.
+stop-unconfirmed-canary = []
+# motor.rs: a wheel with refused pins or channel is wired; a refused pin write is recorded as driven.
+motor-init-ignores-setup-canary = ["azos_robot/motor-init-ignores-setup-canary"]
+motor-write-failure-ignored-canary = ["azos_robot/motor-write-failure-ignored-canary"]
 # payload.rs: a payload write runs before its effect record is committed.
 payload-ungated-canary = []
 payload-latch-blocks-safe-canary = []
 geofence-latch-only-canary = []
 # esc.rs: a throttle is written to a channel a wheel owns.
 esc-wheel-channel-canary = []
+# esc.rs: a refused zero of an armed ESC is left standing; a refused disarm write reads as done; a refused throttle is kept as written.
+esc-zero-refusal-ignored-canary = []
+esc-disarm-unconfirmed-canary = []
+esc-write-failure-kept-canary = []
 # esc_rule.rs: the ESC clamp ignores the halt rule.
 esc-halt-canary = []
+# esc_rule.rs: the throttle is not looked at again after it is written.
+esc-no-look-canary = []
+# payload.rs: the write is not looked at again after the device fence.
+payload-no-look-canary = []
+# payload.rs: the pump, shutter and gripper outputs are not claimed from the generic ports.
+payload-unclaimed-canary = []
+# esc.rs: the ESC channels are not claimed from the generic ports.
+esc-unclaimed-canary = []
 # esc_rule.rs: the ESCs arm under a held latch and whatever the controller answered.
 esc-arm-unconditional-canary = []
 # esc_rule.rs: the latch is not read again after the arm.
@@ -63,11 +91,28 @@ esc-disarm-panic-enabled-canary = []
 esc-refusal-silent-canary = []
 # estop.rs: the release stamps after the latch bit drops; a raced release has the refused-clear code.
 estop-stamp-after-canary = []
+# estop.rs: a stop spends the clear stamp after its latch hooks ran, with a store: a release inside the hooks loses its stamp.
+estop-spend-after-hooks-canary = []
+# estop.rs: no device-order barrier between the latch and the stop's writes.
+estop-stop-unfenced-canary = []
+# estop.rs: the interrupt latch is never taken.
+isr-latch-skipped-canary = []
+isr-latch-keeps-number-canary = []
+stop-holds-kept-canary = []
+ground-hold-skipped-canary = []
+stall-record-in-tick-canary = []
+# estop.rs: the hooks an interrupt latch left pending never run.
+isr-hooks-lost-canary = []
 release-race-code-canary = []
 fatal-stop-order-canary = []
 # estop.rs: a stack-canary pass latches again while the latch holds.
 stack-latch-once-canary = []
 cleared-at-canary = []
+# motor_cmd.rs: a command granted at an earlier arming still reads as the command.
+stale-arming-canary = []
+# azos_common order.rs: the write is never looked at again after the device fence.
+stop-look-skipped-canary = ["azos_common/stop-look-skipped-canary"]
+write-preemptible-canary = ["azos_common/write-preemptible-canary"]
 # estop.rs: a release clears whichever arming is current.
 estop-release-race-canary = []
 # estop.rs: the release checks the arming, then drops the bit with a plain store.
@@ -93,6 +138,8 @@ durable-nowake-canary = []
 durable-rotate-sync-canary = []
 durable-gap-skip-canary = []
 durable-resnap-canary = []
+log-gone-stays-canary = []
+recorder-names-open-canary = []
 durable-rotate-trust-canary = []
 durable-stall-cap-canary = []
 durable-full-mask-canary = []
@@ -126,6 +173,7 @@ reconnect-any-beat-canary = []
 rx-silence-canary = []
 handoff-poshold-canary = []
 handoff-disarm-canary = []
+rc-restamp-canary = []
 # `safety.rs`'s E03 section is the `geofence` feature and `rc_link.rs`
 # exists only under `rc-input` in the real crate; on here so the suite tests
 # both (the files are pulled in by `#[path]`).
@@ -144,6 +192,8 @@ geofence-any-fix-canary = []
 estop-dead-source-any-canary = []
 # Pulled in by #[path] from crates/core/actuation/src/providers.rs.
 ext-console-hooks-canary = []
+# Pulled in by #[path] from crates/core/actuation/src/logger.rs.
+receipt-before-op-canary = []
 
 [dependencies]
 azos_common = { path = "../../../crates/core/common" }
@@ -175,6 +225,8 @@ beh_test_drivers = { path = "shims/drivers" }
 azos_robot = { path = "shims/robot", package = "beh_test_robot" }
 azos_robot_sensors = { path = "shims/robot_sensors", package = "beh_test_robot_sensors" }
 azos_limits = { path = "shims/limits", package = "beh_test_limits" }
+# Real crate, no dependencies: the sine and cosine of the tilt limits and the fence.
+azos_flight_math = { path = "../../../crates/lib/control/flight-math" }
 # The flight recorder's `LogStorage` seam is a trait `logger.rs` defines
 # itself now (crates/domains/robot/behavior no longer depends on azos_fs at all -- see
 # tools/lint/tcb_check.sh), so the fault-injecting stand-in that used to impersonate

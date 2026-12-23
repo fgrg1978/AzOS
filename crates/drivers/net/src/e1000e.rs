@@ -430,6 +430,10 @@ mod device {
         NIC.msi_irq(token)
     }
 
+    pub fn msi_token() -> Option<u32> {
+        NIC.msi_token()
+    }
+
     pub fn irq_driven() -> bool {
         NIC.irq_driven()
     }

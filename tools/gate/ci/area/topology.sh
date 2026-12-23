@@ -31,7 +31,7 @@ otae2e_send() {
 # dormant after load, starts on the first call, is dormant again after a clean end) do not
 # depend on the option: the kernel plan never says lazy without it.
 lazy_host_cfg() { # lazy_host_cfg <file> <y|n>
-    cp "${REPO_ROOT}/config/defconfigs/${GATE_ROBOT_DEFC_RV}.config" "$1"
+    cp "${REPO_ROOT}/config/defconfigs/${GATE_LX_ROBOT_DEFC_RV}.config" "$1"
     if [ "$2" = y ]; then echo 'CONFIG_LAZY_START=y' >>"$1"; else echo '# CONFIG_LAZY_START is not set' >>"$1"; fi
     (cd "$REPO_ROOT" && KCONFIG_CONFIG="$1" python3 -m olddefconfig >/dev/null 2>&1) \
         && if [ "$2" = y ]; then grep -qxF 'CONFIG_LAZY_START=y' "$1"; else grep -qxF '# CONFIG_LAZY_START is not set' "$1"; fi

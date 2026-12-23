@@ -18,8 +18,9 @@ struct Replay {
 }
 
 impl LogReplaySource for Replay {
-    fn size(&mut self, serial: u32) -> Result<Option<u32>, LogStorageError> {
-        Ok((serial == 0).then(|| fsmock::file_bytes(0).len() as u32))
+    fn list(&mut self, f: &mut dyn FnMut(u32)) -> Result<(), LogStorageError> {
+        f(0);
+        Ok(())
     }
     fn open(&mut self, serial: u32) -> Result<(), LogStorageError> {
         if serial == 0 {
@@ -221,8 +222,9 @@ struct ReplayFiles {
 }
 
 impl LogReplaySource for ReplayFiles {
-    fn size(&mut self, serial: u32) -> Result<Option<u32>, LogStorageError> {
-        Ok(self.files.get(serial as usize).map(|f| f.len() as u32))
+    fn list(&mut self, f: &mut dyn FnMut(u32)) -> Result<(), LogStorageError> {
+        (0..self.files.len() as u32).for_each(f);
+        Ok(())
     }
     fn open(&mut self, serial: u32) -> Result<(), LogStorageError> {
         if (serial as usize) < self.files.len() {

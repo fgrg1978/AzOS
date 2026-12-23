@@ -21,13 +21,30 @@ fn wait_any(w: [u64; 4]) -> (i64, u64) {
     (r, n)
 }
 
+/// A thread that hosts a foreign program is told its process id; a native one is told the call is not served, and cannot
+/// name a word its end clears. Canary `native-getpid-served-canary`.
 #[test]
-fn getpid_answers_the_current_tid() {
+fn native_has_no_process_id() {
     let _g = serial();
+    let unsupported = azos_abi::error::Status::Unsupported.to_syscall_ret();
+    let clear = |addr: u64| {
+        let mut out = crate::dispatch::SyscallOut::new();
+        let op = azos_abi::invoke::INVOKE_REGS | u64::from(azos_abi::invoke::DOMAIN_SET_CLEAR_TID);
+        crate::invoke::sys_invoke(azos_abi::invoke::DOMAIN_SELF.to_wire(), op, addr, 0, 0, 0, &mut out)
+    };
     azos_sched::set_current_task_tid(4242);
-    assert_eq!(super::sys_getpid(), 4242);
-    azos_sched::set_current_task_tid(7);
-    assert_eq!(super::sys_getpid(), 7);
+    azos_sched::scheduler::set_current_syscall_filter(azos_sched::filter::SyscallFilter::disabled());
+    assert_eq!(super::sys_getpid(), unsupported);
+    assert_eq!(clear(0x1000), unsupported);
+    #[cfg(feature = "personality-foreign")]
+    {
+        azos_sched::foreign::shim_set_entry(0x4000);
+        assert_eq!(super::sys_getpid(), 4242);
+        assert_eq!(clear(0x1000), 0);
+        assert_eq!(clear(0), 0);
+        azos_sched::foreign::shim_set_entry(0);
+        assert_eq!(super::sys_getpid(), unsupported);
+    }
 }
 
 #[test]

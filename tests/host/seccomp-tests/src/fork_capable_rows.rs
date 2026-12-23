@@ -10,10 +10,13 @@ use crate::seccomp::{profile_can_fork, profile_named, IMAGE_PROFILES};
 
 #[test]
 fn the_shipped_forkers_and_non_forkers() {
-    for img in ["ABITEST.ELF", "CAPTEST.ELF", "IPCTEST.ELF", "VSBENCH.ELF"] {
+    for img in ["ABITEST.ELF", "CAPTEST.ELF"] {
         assert!(profile_can_fork(row(img)), "{img} forks (or is audit mode)");
     }
-    for img in ["GPIODRV.ELF", "REFLEX.ELF", "COMPCLI.ELF", "EPSRV.ELF", "VSSRV.ELF", "UHELLO.ELF"] {
+    for img in ["IPCTEST.ELF", "VSBENCH.ELF"] {
+        assert_eq!(profile_can_fork(row(img)), cfg!(feature = "personality-foreign"), "{img}: it forks only with the personality");
+    }
+    for img in ["GPIODRV.ELF", "REFLEX.ELF", "COMPCLI.ELF", "EPSRV.ELF", "VSSRV.ELF", "UHELLO.ELF", "NTEST.ELF"] {
         assert!(!profile_can_fork(row(img)), "{img} cannot fork");
     }
     assert!(profile_named(b"NOSUCH.ELF").is_none());
@@ -24,5 +27,27 @@ fn fork_capability_is_audit_or_the_foreign_fork_call() {
     for p in IMAGE_PROFILES {
         let forks = p.syscalls.contains(&(azos_abi::syscall_nr::SYS_FOREIGN_FORK as u16));
         assert_eq!(profile_can_fork(p), p.audit || forks, "{}", p.image);
+    }
+}
+
+/// Canary `native-profile-foreign-canary`, under `--no-default-features` as this test.
+#[cfg(not(feature = "personality-foreign"))]
+#[test]
+fn native_profiles_exclude_foreign_calls() {
+    use azos_abi::syscall_nr::{SYS_FOREIGN_ENTRY, SYS_FOREIGN_FORK};
+    for img in ["IPCTEST.ELF", "VSBENCH.ELF"] {
+        let p = row(img);
+        for n in [SYS_FOREIGN_ENTRY, SYS_FOREIGN_FORK] {
+            assert!(!p.syscalls.contains(&(n as u16)), "{img} lists call {n} without the personality");
+        }
+    }
+}
+
+/// A Linux image's row is compiled only with the option that runs the image. Run under `--no-default-features`.
+#[cfg(not(any(feature = "personality-linux", feature = "lx-server")))]
+#[test]
+fn native_table_names_no_linux() {
+    for img in ["LXHELLO.ELF", "LXTHR.ELF", "LXSRV.ELF"] {
+        assert!(profile_named(img.as_bytes()).is_none(), "{img} has a row in a native build");
     }
 }

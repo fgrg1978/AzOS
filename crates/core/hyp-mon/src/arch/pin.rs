@@ -5,6 +5,7 @@
 //! Each PE is armed when it calls in, not at the lock. Coming up, a PE still writes these registers. A secondary does that after the lock.
 //! Canary `hyp-pin-off-canary`: the call succeeds and arms nothing.
 
+use super::ops;
 use super::ptcheck::{affinity, extensions, has_hcrx, write_allowed, Extensions, Locked, PinTable, Vm};
 use super::sysreg::*;
 use crate::state::HYP;
@@ -13,117 +14,56 @@ use azos_hyp_api::{Kind, DENIED, INV_PINNED, OK, PIN_FGT, PIN_TVM};
 /// Pinned PEs, by full affinity. A core that is off, or powered down, drops out.
 static PINNED: PinTable<{ super::MAX_PES }> = PinTable::new();
 
-fn mmfr0() -> u64 {
-    let v: u64;
-    unsafe { core::arch::asm!("mrs {}, ID_AA64MMFR0_EL1", out(reg) v) };
-    v
-}
-
-fn mpidr() -> u64 {
-    let v: u64;
-    unsafe { core::arch::asm!("mrs {}, MPIDR_EL1", out(reg) v) };
-    v
-}
-
 fn pe() -> u32 {
-    (mpidr() & 0xff) as u32
-}
-
-/// # Safety
-/// Reads ID registers.
-pub unsafe fn id_mmfr1_mmfr3() -> (u64, u64) {
-    let (a, b): (u64, u64);
-    unsafe { core::arch::asm!("mrs {}, ID_AA64MMFR1_EL1", "mrs {}, S3_0_C0_C7_3", out(reg) a, out(reg) b) };
-    (a, b)
+    (ops::mpidr() & 0xff) as u32
 }
 
 /// On this PE, before EL1, install [`fgt_open`]. That mask leaves the kernel's registers untrapped.
 pub fn init_pe() {
     hold_translation_extensions();
-    if !has_fgt(mmfr0()) {
+    if !has_fgt(ops::mmfr0()) {
         return;
     }
-    let (dfr0, pfr1, mmfr3): (u64, u64, u64);
-    // SAFETY: ID registers.
-    unsafe {
-        core::arch::asm!(
-            "mrs {a}, ID_AA64DFR0_EL1",
-            "mrs {b}, ID_AA64PFR1_EL1",
-            "mrs {c}, S3_0_C0_C7_3", // ID_AA64MMFR3_EL1
-            a = out(reg) dfr0, b = out(reg) pfr1, c = out(reg) mmfr3,
-        );
-    }
-    let f = fgt_open(&IdRegs { dfr0, pfr1, mmfr3 });
-    // SAFETY: FEAT_FGT is implemented (checked above).
-    unsafe {
-        core::arch::asm!(
-            "msr S3_4_C1_C1_4, {r}",
-            "msr S3_4_C1_C1_5, {w}",
-            "msr S3_4_C1_C1_6, {i}",
-            "msr S3_4_C3_C1_4, {dr}",
-            "msr S3_4_C3_C1_5, {dw}",
-            r = in(reg) f.hfgrtr, w = in(reg) f.hfgwtr, i = in(reg) f.hfgitr, dr = in(reg) f.hdfgrtr, dw = in(reg) f.hdfgwtr,
-        );
-    }
+    ops::write_fgt(&fgt_open(&IdRegs { dfr0: ops::dfr0(), pfr1: ops::pfr1(), mmfr3: ops::mmfr3() }));
 }
 
 /// `HCRX_EL2` comes out of reset UNKNOWN, so a core that has it is written 0. Descriptor bits are checked directly, so `TCR2_EL1` is zeroed and `HCRX_EL2` keeps trapping EL1 accesses to `TCR2_EL1` and `PIR_EL1`.
 fn hold_translation_extensions() {
-    // SAFETY: ID registers.
-    let (mmfr1, mmfr3) = unsafe { id_mmfr1_mmfr3() };
+    let (mmfr1, mmfr3) = (ops::mmfr1(), ops::mmfr3());
     if has_hcrx(mmfr1) {
-        // SAFETY: FEAT_HCX is implemented (checked above); this PE's register.
-        unsafe { core::arch::asm!("msr S3_4_C1_C2_2, xzr", "isb") };
+        ops::clear_hcrx();
     }
     if extensions(mmfr1, mmfr3) == Extensions::Trap {
-        // SAFETY: FEAT_TCRX or FEAT_S1PIE is implemented (checked above); this PE's register.
-        unsafe { core::arch::asm!("msr S3_0_C2_C0_3, xzr", "isb") };
+        ops::clear_tcr2();
     }
 }
 
 pub fn this_pe_pinned() -> bool {
-    PINNED.contains(affinity(mpidr()))
+    PINNED.contains(affinity(ops::mpidr()))
 }
 
 /// This PE is going off or down. It comes back through the monitor and pins again.
 pub fn unpin_this_pe() {
-    PINNED.remove(affinity(mpidr()));
+    PINNED.remove(affinity(ops::mpidr()));
 }
 
 pub fn walk_regs() -> Locked {
-    let (ttbr1, tcr, sctlr): (u64, u64, u64);
-    // SAFETY: reads of this PE's EL1 registers.
-    unsafe { core::arch::asm!("mrs {}, TTBR1_EL1", "mrs {}, TCR_EL1", "mrs {}, SCTLR_EL1", out(reg) ttbr1, out(reg) tcr, out(reg) sctlr) };
+    let (ttbr1, tcr, sctlr) = ops::el1_walk();
     Locked { ttbr1, tcr, sctlr }
 }
 
 /// FEAT_FGT sets `fgt_bits` in `HFGWTR_EL2`. The fallback is `HCR_EL2.TVM`, which traps every virtual-memory register.
 fn arm(fgt: bool, fgt_bits: u64) {
-    // SAFETY: EL2 registers of this PE only.
-    unsafe {
-        if fgt {
-            core::arch::asm!(
-                "mrs {t}, S3_4_C1_C1_5",
-                "orr {t}, {t}, {bits}",
-                "msr S3_4_C1_C1_5, {t}",
-                "isb",
-                t = out(reg) _, bits = in(reg) fgt_bits,
-            );
-        } else {
-            core::arch::asm!(
-                "mrs {t}, HCR_EL2",
-                "orr {t}, {t}, {bits}",
-                "msr HCR_EL2, {t}",
-                "isb",
-                t = out(reg) _, bits = in(reg) HCR_TVM,
-            );
-        }
+    if fgt {
+        ops::trap_fgt(fgt_bits);
+    } else {
+        ops::trap_tvm();
     }
 }
 
 /// After the pool lock, trap `TTBR1_EL1` and `TCR_EL1` before the first EL1 instruction. `SCTLR_EL1` stays writable until [`pin`].
 pub fn arm_entry() {
-    arm(has_fgt(mmfr0()), HFGWTR_TCR_EL1 | HFGWTR_TTBR1_EL1);
+    arm(has_fgt(ops::mmfr0()), HFGWTR_TCR_EL1 | HFGWTR_TTBR1_EL1);
 }
 
 /// `(status, mode, PEs pinned)`. A PE whose `TTBR1_EL1` or `TCR_EL1` is not the locked value is recorded and parked, and `kernel-tables` stops being reported.
@@ -135,25 +75,15 @@ pub fn pin() -> (i64, u64, u64) {
         let live = walk_regs();
         crate::record(Kind::CallRefused, pe(), azos_hyp_api::CALL_PIN, live.ttbr1, live.tcr);
         HYP.clear_invariant(azos_hyp_api::INV_KERNEL_TABLES);
-        loop {
-            // SAFETY: parks this PE.
-            unsafe { core::arch::asm!("wfe", options(nomem, nostack)) };
-        }
+        ops::park();
     }
-    let fgt = has_fgt(mmfr0());
+    let fgt = has_fgt(ops::mmfr0());
     if !cfg!(feature = "hyp-pin-off-canary") {
         arm(fgt, HFGWTR_PIN);
-        PINNED.insert(affinity(mpidr()));
+        PINNED.insert(affinity(ops::mpidr()));
         HYP.set_invariant(INV_PINNED);
     }
     (OK, if fgt { PIN_FGT } else { PIN_TVM }, PINNED.count())
-}
-
-macro_rules! write_reg {
-    ($name:literal, $v:expr) => {
-        // SAFETY: an EL1 register, written at EL2 with the value the kernel meant.
-        unsafe { core::arch::asm!(concat!("msr ", $name, ", {v}"), v = in(reg) $v) }
-    };
 }
 
 /// Trapped `MSR` from EL1. A refused register is recorded and dropped. Any other write (`TVM` only) is performed. The instruction is skipped either way.
@@ -175,28 +105,12 @@ pub fn trap(regs: *mut u64, esr: u64) {
             if !carry {
                 crate::record(Kind::SysregRefused, pe(), esr, encoding(t), v);
             } else {
-                match r {
-                    Reg::Ttbr0 => write_reg!("TTBR0_EL1", v),
-                    Reg::Afsr0 => write_reg!("AFSR0_EL1", v),
-                    Reg::Afsr1 => write_reg!("AFSR1_EL1", v),
-                    Reg::Esr => write_reg!("ESR_EL1", v),
-                    Reg::Far => write_reg!("FAR_EL1", v),
-                    Reg::Mair => write_reg!("MAIR_EL1", v),
-                    Reg::Amair => write_reg!("AMAIR_EL1", v),
-                    Reg::ContextId => write_reg!("CONTEXTIDR_EL1", v),
-                    Reg::Sctlr => write_reg!("SCTLR_EL1", v),
-                    Reg::Tcr => write_reg!("TCR_EL1", v),
-                    Reg::Ttbr1 => write_reg!("TTBR1_EL1", v),
-                }
+                ops::write_el1(r, v);
             }
         }
         _ => {
-            let elr: u64;
-            // SAFETY: reads this PE's ELR_EL2.
-            unsafe { core::arch::asm!("mrs {}, ELR_EL2", out(reg) elr) };
-            crate::record(Kind::UnexpectedTrap, pe(), esr, elr, 0);
+            crate::record(Kind::UnexpectedTrap, pe(), esr, ops::elr(), 0);
         }
     }
-    // SAFETY: steps this PE's return address past the trapped instruction.
-    unsafe { core::arch::asm!("mrs {t}, ELR_EL2", "add {t}, {t}, #4", "msr ELR_EL2, {t}", t = out(reg) _) };
+    ops::skip_insn();
 }

@@ -36,6 +36,7 @@ pub fn enforce_task(_: usize) {
             i += 1;
         });
         next = next.min(t + freq() * BEAT_MS / 1000);
+        crate::watchdog::ran_here(crate::liveness::Loop::Enforcement);
         crate::watchdog::ENFORCE_HEARTBEAT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         azos_sched::task_block(azos_sched::WaitReason::Timer(next));
     }

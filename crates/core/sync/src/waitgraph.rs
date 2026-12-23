@@ -3,10 +3,13 @@
 //! One priority-inheritance core for every object a task can block on while another owns it. Always built in. AzOS-micro keeps its own ceiling.
 //! A task blocks on at most one object (`blocked_on`). Effective attribute is the most urgent of the base and the top waiter of every owned object. Heaps, because a step runs with interrupts masked and costs O(log MAX_TASKS). A lower RT number is more urgent. [`PiAttr`]'s `Ord` hides that: `a > b` means `a` is more urgent. A DL donor hands the owner [`PiAttr::Dl`].
 //! A walk recomputes the owner and continues while that owner is blocked, stopping when nothing changes or after [`PI_MAX_DEPTH`]. A cycle is [`WaitError::Deadlock`] (`EDEADLK`). The block is undone before the `wait-cycle` record, and the graph lock is dropped first.
-//! Past the bound, a PI futex or an IPC call is refused (`wait-depth`). A kernel mutex or a claim waits on, and boosting stops. A chain that grows after admission is only counted.
+//! A second wait of a queued task is [`WaitError::Queued`], checked before any link, whatever the caller did.
+//! Past the bound, a PI futex or an IPC call is refused (`wait-depth`). A kernel mutex, claim or CallTask waits on, and boosting stops. A chain that grows after admission is only counted.
 //! Order is wait lock, then the owner's PI lock, then the run-queue lock. Each drops before the next wait lock. Slots stay valid across the drops because the walk is a QSBR read section. One graph lock covers the whole operation, so there is no restart. Task context only, interrupts on.
 //! A walk holds at most one client SpinLock, the object's own. `block_prepare` under it, `block_commit` after.
+//! An asynchronous lend is an edge with no blocked waiter: a source names a server and an urgency. It counts in the server's effective attribute, combined by maximum with what its owned objects give, and it takes part in no cycle check, because it cannot block. It ends when its source says so or when its bound passes.
 
+use azos_decision::{record, Rule, Verdict};
 use core::ptr::NonNull;
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -31,22 +34,24 @@ pub enum EdgeKind {
     // 4 and 5 are not reused: the code is recorded in the `wait-cycle` decision (`kind`), so a recorded value keeps its meaning.
     /// A FAT32 claim held while its owner does the claim's device I/O.
     Claim = 6,
+    /// A kernel client waiting for a CallTask worker.
+    CallTask = 7,
 }
 
 impl EdgeKind {
     /// Recorded lazily. Clients never ask the graph for waiters. Any other kind takes [`block_on`].
     #[inline(always)]
     pub const fn lazy_capable(self) -> bool {
-        matches!(self, EdgeKind::IpcCall)
+        matches!(self, EdgeKind::IpcCall | EdgeKind::CallTask)
     }
 
     /// Owner is a word read with no graph lock. The read can predate the owner's exit, so the edge would never end.
     #[inline(always)]
     const fn refuses_exited_owner(self) -> bool {
-        matches!(self, EdgeKind::FutexPi)
+        matches!(self, EdgeKind::FutexPi | EdgeKind::CallTask)
     }
 
-    /// A user's call is refused past [`PI_MAX_DEPTH`]. A kernel mutex or a claim waits on, inheritance cut at the bound.
+    /// A user's call is refused past [`PI_MAX_DEPTH`]. A kernel mutex, claim or CallTask waits on, inheritance cut at the bound.
     #[inline(always)]
     pub const fn refuses_deep_chain(self) -> bool {
         !cfg!(feature = "pi-depth-admit-canary") && matches!(self, EdgeKind::FutexPi | EdgeKind::IpcCall)
@@ -54,6 +59,13 @@ impl EdgeKind {
 }
 
 pub use crate::pi_attr::{quiet_le, PiAttr, QUIET_DL};
+
+#[path = "waitgraph/lends.rs"]
+mod lends;
+use lends::AsyncEdge;
+pub use lends::{
+    async_expire, async_lend_to, async_unlend, canary_async_unbounded, AsyncError, ASYNC_EDGES,
+};
 
 /// No task in a slot field.
 const NONE: u32 = u32::MAX;
@@ -64,7 +76,7 @@ const MATERIALIZE_SLOTS: usize = 256;
 const MATERIALIZE_JOINS: usize = 8;
 
 /// Waiter side, embedded in the object. `const`, at most 32 bytes, no allocation. Not freed while it has waiters or any `blocked_on` names it (`call_rcu`).
-/// Written only under the graph lock. `owner` and `has_waiters` read without it.
+/// Written under the graph lock, except the initial owner of an unlinked CallTask node. `owner` and `has_waiters` read without it.
 pub struct PiWaiters {
     kind: EdgeKind,
     /// [`NONE`] = none.
@@ -154,6 +166,8 @@ pub enum WaitError {
     NoOwner,
     /// `waiter` is the owner. `EDEADLK` for a PI futex. Panic in debug for a kernel mutex.
     SelfOwned,
+    /// `waiter` is queued on an object already. Nothing changed.
+    Queued,
 }
 
 impl WaitError {
@@ -162,6 +176,7 @@ impl WaitError {
         match self {
             WaitError::Deadlock | WaitError::SelfOwned => azos_abi::error::Status::Deadlock,
             WaitError::NoOwner => azos_abi::error::Status::Again,
+            WaitError::Queued => azos_abi::error::Status::Invalid,
         }
     }
 }
@@ -184,8 +199,8 @@ pub trait OwnerDiedHook: Sync {
     fn owner_died(&self, obj: &PiWaiters, dead: TaskId);
 }
 
-/// Indexed by `EdgeKind as usize`. Claim is 6.
-const KINDS: usize = 7;
+/// Indexed by `EdgeKind as usize`.
+const KINDS: usize = EdgeKind::CallTask as usize + 1;
 
 /// Registered once at boot. Called with the per-task PI lock held. May take that CPU's run-queue lock. Must not sleep, block, or call back into the graph.
 pub trait SchedPi: Sync {
@@ -242,17 +257,25 @@ struct State<const N: usize> {
     joined: [u64; N],
     clock: u64,
     died_hooks: [Option<&'static dyn OwnerDiedHook>; KINDS],
-    /// Exit has passed through and the slot is not reused. [`EdgeKind::refuses_exited_owner`] will not take it.
-    exited: [bool; N],
+    /// Asynchronous lends, free entries have `server == NONE`.
+    lends: [AsyncEdge; ASYNC_EDGES],
+    /// Entries of `lends` naming each task, so a task with none costs no scan.
+    lent_to: [u8; N],
 }
 
 /// One lock, interrupts saved off: waiter lists, effective attributes, owned sets, and the walk. Then the donation lock, then the run-queue lock. A linked slot is not reused (`task_exit`).
 pub struct Graph<const N: usize> {
     st: SpinLock<State<N>>,
+    /// One stable node per client, re-armed only after that client leaves.
+    call_nodes: [PiWaiters; N],
     /// Named by `blocked_on` only. First CAS claim wins: lock-free unblock, or a locked path that materializes it.
     lazy: [AtomicBool; N],
     /// Left above its base. Lock-free read: a raised caller takes the locked path.
     raised: [AtomicBool; N],
+    /// Published before exit scans lazy edges. A quiet CallTask checks it without the graph lock.
+    exited: [AtomicBool; N],
+    /// Entries of `lends` in use. The tick reads it without the lock.
+    lends_live: AtomicU32,
     walks: AtomicU64,
     steps: AtomicU64,
     depth_capped: AtomicU64,
@@ -301,10 +324,14 @@ impl<const N: usize> Graph<N> {
                 joined: [0; N],
                 clock: 0,
                 died_hooks: [None; KINDS],
-                exited: [false; N],
+                lends: [AsyncEdge::FREE; ASYNC_EDGES],
+                lent_to: [0; N],
             }),
+            call_nodes: [const { PiWaiters::new(EdgeKind::CallTask) }; N],
             lazy: [const { AtomicBool::new(false) }; N],
             raised: [const { AtomicBool::new(false) }; N],
+            exited: [const { AtomicBool::new(false) }; N],
+            lends_live: AtomicU32::new(0),
             walks: AtomicU64::new(0),
             steps: AtomicU64::new(0),
             depth_capped: AtomicU64::new(0),
@@ -320,13 +347,28 @@ impl<const N: usize> Graph<N> {
     #[cold]
     fn refused(&self, waiter: TaskId, obj: &PiWaiters, c: Cycle) -> WaitError {
         self.deadlocks.fetch_add(1, Ordering::Relaxed);
-        azos_decision::record(
-            azos_decision::Rule::WaitCycle,
-            azos_decision::Verdict::Refuse,
+        if cfg!(feature = "lend-edge-no-cycle-canary") && obj.kind == EdgeKind::CallTask {
+            return WaitError::Deadlock;
+        }
+        record(
+            Rule::WaitCycle,
+            Verdict::Refuse,
             waiter,
             [obj.kind() as u64, c.closer as u64, c.links as u64],
         );
         WaitError::Deadlock
+    }
+
+    /// `waiter` is queued already. Recorded as a cycle of no links closed by the waiter. Graph lock already dropped.
+    #[cold]
+    fn queued(&self, waiter: TaskId, obj: &PiWaiters) -> WaitError {
+        record(
+            Rule::WaitCycle,
+            Verdict::Refuse,
+            waiter,
+            [obj.kind() as u64, waiter as u64, 0],
+        );
+        WaitError::Queued
     }
 
     /// `past` is the first owner beyond [`PI_MAX_DEPTH`]. Refused when [`EdgeKind::refuses_deep_chain`], else admitted. Lock already dropped. Recorded either way.
@@ -338,9 +380,9 @@ impl<const N: usize> Graph<N> {
         } else if cfg!(feature = "pi-depth-no-record-canary") {
             return Ok(());
         }
-        let verdict = if refuse { azos_decision::Verdict::Refuse } else { azos_decision::Verdict::Admit };
-        azos_decision::record(
-            azos_decision::Rule::WaitDepth,
+        let verdict = if refuse { Verdict::Refuse } else { Verdict::Admit };
+        record(
+            Rule::WaitDepth,
             verdict,
             waiter,
             [obj.kind() as u64, past as u64, PI_MAX_DEPTH as u64],
@@ -364,11 +406,59 @@ impl<const N: usize> Graph<N> {
         st.hooks = Some(hooks);
     }
 
+    #[inline]
+    fn refuses(&self, obj: &PiWaiters, owner: TaskId) -> bool {
+        !cfg!(feature = "pi-exited-owner-canary")
+            && obj.kind.refuses_exited_owner()
+            && self.exited[owner as usize].load(Ordering::Acquire)
+    }
+
     /// Host builds only. The kernel pays no atomic for a quiet IPC call.
     #[inline(always)]
     fn count_lazy(&self) {
         if cfg!(not(target_os = "none")) {
             self.lazy_edges.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The current client lends to a CallTask worker until it explicitly leaves.
+    /// The node is private to the client while unlinked, so setting its initial
+    /// owner needs no graph lock. Its address stays valid even across slot reuse.
+    /// A client queued on any object already is refused ([`WaitError::Queued`]), a lazy edge is given up.
+    #[inline]
+    pub fn lend_edge<H: SchedPi>(&'static self, h: &H, task: TaskId, client: TaskId) -> Result<(), WaitError> {
+        let obj = self.call_nodes.get(client as usize).ok_or(WaitError::NoOwner)?;
+        if task as usize >= N || self.refuses(obj, task) {
+            return Err(WaitError::NoOwner);
+        }
+        // The node's owner is about to change, so the client may not be in its heap (`calltask-double-edge-canary`: not asked).
+        if h.blocked_on(client).is_some() && !cfg!(feature = "calltask-double-edge-canary") {
+            if self.lazy[client as usize].compare_exchange(true, false, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+                return Err(self.queued(client, obj));
+            }
+            h.set_blocked_on(client, None);
+        }
+        obj.owner.store(task, Ordering::Relaxed);
+        self.block_on_lazy(h, client, obj)?;
+        // Exit publishes before scanning lazy edges. It must see our edge, or
+        // we must see the exit and take it back.
+        if self.refuses(obj, task) || obj.owner() != Some(task) {
+            self.unblock_lazy(h, client, obj, UnblockReason::ObjectGone);
+            return Err(WaitError::NoOwner);
+        }
+        Ok(())
+    }
+
+    /// The current client leaves its CallTask edge, even if the worker has exited.
+    #[inline]
+    pub fn unlend_edge<H: SchedPi>(&'static self, h: &H, client: TaskId) {
+        if cfg!(feature = "lend-edge-sticky-canary") {
+            return;
+        }
+        if let Some(obj) = self.call_nodes.get(client as usize) {
+            if h.blocked_on(client) == Some(WaitObj::of(obj)) {
+                self.unblock_lazy(h, client, obj, UnblockReason::Acquired);
+            }
         }
     }
 
@@ -383,6 +473,10 @@ impl<const N: usize> Graph<N> {
             return self.block_on(waiter, obj);
         }
         if owner == NONE || owner as usize >= N || owner == waiter {
+            return self.block_on(waiter, obj);
+        }
+        // An edge already there: a lazy one is given up, a queued waiter is refused (overwritten, it would leave its heap by the wrong object).
+        if h.blocked_on(waiter).is_some() && lazy.compare_exchange(true, false, Ordering::AcqRel, Ordering::Relaxed).is_err() {
             return self.block_on(waiter, obj);
         }
         // Edge first, then the predicate. Locked paths write `raised`, a base, or `blocked_on`, fence, then read `lazy`.
@@ -406,6 +500,9 @@ impl<const N: usize> Graph<N> {
         let owner = obj.owner.load(Ordering::Relaxed);
         let Some(lazy) = self.lazy.get(waiter as usize) else { return false };
         if !obj.kind.lazy_capable() || owner == NONE || owner as usize >= N || owner == waiter {
+            return false;
+        }
+        if h.blocked_on(waiter).is_some() {
             return false;
         }
         // Same publish-then-predicate order as `block_on_lazy`.
@@ -482,8 +579,9 @@ impl<const N: usize> Graph<N> {
         let o = h.blocked_on(t)?;
         // SAFETY: `t` is blocked on `o` (the lifetime contract).
         let obj = unsafe { o.get() };
-        st.eff[t as usize] = Some(e);
-        st.insert(h, obj, t);
+        if !st.insert(h, obj, t, e) {
+            return None;
+        }
         let owner = obj.owner.load(Ordering::Relaxed);
         self.materialized.fetch_add(1, Ordering::Relaxed);
         slot(owner).filter(|&o| (o as usize) < N)
@@ -527,40 +625,34 @@ impl<const N: usize> Graph<N> {
     }
 
     pub fn block_prepare(&self, waiter: TaskId, obj: &PiWaiters) -> Result<PendingBlock, WaitError> {
-        if waiter as usize >= N {
-            return Err(WaitError::NoOwner);
-        }
-        let mut st = self.st.lock_irqsave();
-        let h = hooks(&st);
-        let owner = obj.owner.load(Ordering::Relaxed);
-        if owner == NONE || owner as usize >= N || st.refuses(obj, owner) {
-            return Err(WaitError::NoOwner);
-        }
-        if owner == waiter {
-            return Err(WaitError::SelfOwned);
-        }
-        debug_assert!(h.blocked_on(waiter).is_none(), "waitgraph: a task blocks on two objects");
-        let e = st.compute_eff(h, waiter);
-        st.eff[waiter as usize] = Some(e);
-        st.insert(h, obj, waiter);
-        h.set_blocked_on(waiter, Some(WaitObj::of(obj)));
-        Ok(PendingBlock { waiter, obj: WaitObj::of(obj) })
+        self.prepare(waiter, obj, false)
     }
 
     pub fn block_prepare_ownerless(&self, waiter: TaskId, obj: &PiWaiters) -> Result<PendingBlock, WaitError> {
+        self.prepare(waiter, obj, true)
+    }
+
+    fn prepare(&self, waiter: TaskId, obj: &PiWaiters, ownerless: bool) -> Result<PendingBlock, WaitError> {
         if waiter as usize >= N {
             return Err(WaitError::NoOwner);
         }
         let mut st = self.st.lock_irqsave();
         let h = hooks(&st);
         let owner = obj.owner.load(Ordering::Relaxed);
+        if !ownerless && (owner == NONE || owner as usize >= N || self.refuses(obj, owner)) {
+            return Err(WaitError::NoOwner);
+        }
         if owner == waiter {
             return Err(WaitError::SelfOwned);
         }
-        debug_assert!(h.blocked_on(waiter).is_none(), "waitgraph: a task blocks on two objects");
         let e = st.compute_eff(h, waiter);
-        st.eff[waiter as usize] = Some(e);
-        st.insert(h, obj, waiter);
+        if !st.insert(h, obj, waiter, e) {
+            drop(st);
+            return Err(self.queued(waiter, obj));
+        }
+        // This wait replaces a lazy edge: a queued waiter never reads as lazy.
+        let gave_up = self.lazy[waiter as usize].compare_exchange(true, false, Ordering::AcqRel, Ordering::Relaxed).is_ok();
+        debug_assert!(gave_up || h.blocked_on(waiter).is_none(), "waitgraph: a wait neither queued nor lazy");
         h.set_blocked_on(waiter, Some(WaitObj::of(obj)));
         Ok(PendingBlock { waiter, obj: WaitObj::of(obj) })
     }
@@ -647,7 +739,7 @@ impl<const N: usize> Graph<N> {
     pub fn set_owner(&self, obj: &PiWaiters, owner: Option<TaskId>) {
         let mut st = self.st.lock_irqsave();
         let new = match owner {
-            Some(t) if (t as usize) < N && !st.refuses(obj, t) => t,
+            Some(t) if (t as usize) < N && !self.refuses(obj, t) => t,
             _ => NONE,
         };
         let old = obj.owner.load(Ordering::Relaxed);
@@ -682,9 +774,9 @@ impl<const N: usize> Graph<N> {
     }
 
     pub fn owner_exited(&self, obj: &PiWaiters) -> bool {
-        let st = self.st.lock_irqsave();
+        let _st = self.st.lock_irqsave();
         let owner = obj.owner.load(Ordering::Relaxed);
-        owner != NONE && (owner as usize) < N && st.refuses(obj, owner)
+        owner != NONE && (owner as usize) < N && self.refuses(obj, owner)
     }
 
     pub fn attr_changed(&self, t: TaskId) {
@@ -719,15 +811,56 @@ impl<const N: usize> Graph<N> {
         self.exit_inner(t, false)
     }
 
+    /// `obj` lost its owner `t`. No lock held.
+    fn owner_left(&self, obj: &PiWaiters, t: TaskId, hook: Option<&'static dyn OwnerDiedHook>) {
+        match hook {
+            Some(hk) => {
+                self.owner_died.fetch_add(1, Ordering::Relaxed);
+                hk.owner_died(obj, t);
+            }
+            None => {
+                self.orphaned.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// `t` lives on as another program: the objects of `kind` it owns go to their waiters, as at [`task_exit`](Self::task_exit).
+    /// Its other waiters stay and keep lending to it. A waiter that comes during the call waits on a live owner.
+    pub fn release_owned(&self, t: TaskId, kind: EdgeKind) {
+        if t as usize >= N {
+            return;
+        }
+        // By waiter, one lock hold each: the owned set is a heap with other kinds in it.
+        for w in 0..N as TaskId {
+            let (obj, hook) = {
+                let mut st = self.st.lock_irqsave();
+                if st.owned[t as usize] == NIL {
+                    return;
+                }
+                let Some(h) = st.hooks else { return };
+                let Some(o) = h.blocked_on(w) else { continue };
+                // SAFETY: `blocked_on` names it under the graph lock (the lifetime contract).
+                let obj = unsafe { o.get() };
+                if obj.kind != kind || obj.owner() != Some(t) {
+                    continue;
+                }
+                let hook = st.owner_leaves(obj);
+                self.walk(&mut st, h, t);
+                (obj, hook)
+            };
+            self.owner_left(obj, t, hook);
+        }
+    }
+
     fn exit_inner(&self, t: TaskId, dispatch: bool) {
         if t as usize >= N {
             return;
         }
         // Lazy waiters join first. A lazy-only node is not linked and would keep naming the dead slot, which a reused slot then inherits.
         let hooks = {
-            let mut st = self.st.lock_irqsave();
+            let st = self.st.lock_irqsave();
             // Under the lock that reads the owned set. An owner recorded after this is refused. One recorded before is in the set if it has waiters.
-            st.exited[t as usize] = dispatch;
+            self.exited[t as usize].store(dispatch, Ordering::Release);
             st.hooks
         };
         if let Some(h) = hooks {
@@ -745,24 +878,9 @@ impl<const N: usize> Graph<N> {
                 let Some(o) = hooks.and_then(|h| h.blocked_on(top)) else { break };
                 // SAFETY: a top waiter's edge names the object it tops, and an object with waiters is live.
                 let obj = unsafe { o.get() };
-                st.top_leaves(obj);
-                obj.owner.store(NONE, Ordering::Relaxed);
-                let hook = if !dispatch || CANARY_OWNER_DIED_SILENT.load(Ordering::Relaxed) {
-                    None
-                } else {
-                    st.died_hooks[obj.kind as usize]
-                };
-                (obj, hook)
+                (obj, st.owner_leaves(obj).filter(|_| dispatch))
             };
-            match hook {
-                Some(hk) => {
-                    self.owner_died.fetch_add(1, Ordering::Relaxed);
-                    hk.owner_died(obj, t);
-                }
-                None => {
-                    self.orphaned.fetch_add(1, Ordering::Relaxed);
-                }
-            }
+            self.owner_left(obj, t, hook);
         }
         let mut st = self.st.lock_irqsave();
         // Not in a list. The dequeue only clears it.
@@ -780,6 +898,9 @@ impl<const N: usize> Graph<N> {
                     }
                 }
             }
+        }
+        while st.lend_take(|e| e.server == t).is_some() {
+            self.lends_live.fetch_sub(1, Ordering::Relaxed);
         }
         st.eff[t as usize] = None;
         st.waiting[t as usize] = Node::EMPTY;
@@ -840,7 +961,7 @@ impl<const N: usize> Graph<N> {
             // SAFETY: `t` is enqueued on `o` (the lifetime contract).
             let obj = unsafe { o.get() };
             if st.remove(h, obj, t) {
-                st.insert(h, obj, t);
+                st.insert(h, obj, t, new);
             }
             match obj.owner() {
                 Some(next) if (next as usize) < N && next != start => t = next,
@@ -860,18 +981,14 @@ fn hooks<const N: usize>(st: &State<N>) -> &'static dyn SchedPi {
 
 impl<const N: usize> State<N> {
 
-    #[inline]
-    fn refuses(&self, obj: &PiWaiters, owner: TaskId) -> bool {
-        !cfg!(feature = "pi-exited-owner-canary") && obj.kind.refuses_exited_owner() && self.exited[owner as usize]
-    }
-
     fn eff_of(&self, h: &dyn SchedPi, t: TaskId) -> PiAttr {
         self.eff[t as usize].unwrap_or_else(|| h.base_attr(t))
     }
 
     /// Base, or the top waiter of what `t` owns when that is more urgent.
     fn compute_eff(&self, h: &dyn SchedPi, t: TaskId) -> PiAttr {
-        let e = h.base_attr(t);
+        let base = h.base_attr(t);
+        let e = self.lent_top(t).map_or(base, |a| base.max_urgent(a));
         match self.owned[t as usize] {
             NIL => e,
             top => e.max_urgent(self.eff_of(h, top)),
@@ -885,6 +1002,13 @@ impl<const N: usize> State<N> {
             let (a, b) = (at(x), at(y));
             a > b || (a == b && joined[x as usize] < joined[y as usize])
         }
+    }
+
+    /// Detaches `obj` from its owner. Who tells the waiters.
+    fn owner_leaves(&mut self, obj: &PiWaiters) -> Option<&'static dyn OwnerDiedHook> {
+        self.top_leaves(obj);
+        obj.owner.store(NONE, Ordering::Relaxed);
+        if CANARY_OWNER_DIED_SILENT.load(Ordering::Relaxed) { None } else { self.died_hooks[obj.kind as usize] }
     }
 
     /// Before the owner or the top changes.
@@ -906,16 +1030,23 @@ impl<const N: usize> State<N> {
         }
         let Some(h) = self.hooks else { return };
         let first = Self::order(&self.eff, &self.joined, h);
-        self.owned[owner as usize] = pi_heap::insert(&mut self.topping, self.owned[owner as usize], top, &first);
+        if let Some(root) = pi_heap::insert(&mut self.topping, self.owned[owner as usize], top, &first) {
+            self.owned[owner as usize] = root;
+        }
     }
 
-    /// After every waiter at least as urgent. The owner's heap follows the top.
-    fn insert(&mut self, h: &dyn SchedPi, obj: &PiWaiters, t: TaskId) {
+    /// At `e`, after every waiter at least as urgent. The owner's heap follows the top. `false`, with nothing changed, when `t` is queued already.
+    fn insert(&mut self, h: &dyn SchedPi, obj: &PiWaiters, t: TaskId, e: PiAttr) -> bool {
+        // Before the keys: they order the heap `t` is in.
+        if pi_heap::taken(&self.waiting, t) {
+            return false;
+        }
+        self.eff[t as usize] = Some(e);
         self.clock += 1;
         self.joined[t as usize] = self.clock;
         let old = obj.head.load(Ordering::Relaxed);
         let first = Self::order(&self.eff, &self.joined, h);
-        let new = pi_heap::insert(&mut self.waiting, old, t, &first);
+        let Some(new) = pi_heap::insert(&mut self.waiting, old, t, &first) else { return false };
         drop(first);
         if new != old {
             self.top_leaves(obj);
@@ -923,6 +1054,7 @@ impl<const N: usize> State<N> {
             self.top_joins(obj);
         }
         obj.count.fetch_add(1, Ordering::Relaxed);
+        true
     }
 
     /// `false` when `t` is not there. The owner's heap follows the top.
@@ -1026,6 +1158,18 @@ pub fn block_on(waiter: TaskId, obj: &PiWaiters) -> Result<(), WaitError> {
     block_commit(pending)
 }
 
+/// The current client lends to a CallTask worker. Keep the edge across timer wakes.
+#[inline]
+pub fn lend_edge<H: SchedPi>(h: &H, task: TaskId, client: TaskId) -> Result<(), WaitError> {
+    GRAPH.lend_edge(h, task, client)
+}
+
+/// Retire the client's CallTask edge before any other graph wait.
+#[inline]
+pub fn unlend_edge<H: SchedPi>(h: &H, client: TaskId) {
+    GRAPH.unlend_edge(h, client)
+}
+
 /// No graph lock when the waiter carries no boost, the owner is not blocked, and the waiter's base is not more urgent (`quiet_le`, neither `Dl`). Otherwise [`block_on`].
 /// Only [`EdgeKind::lazy_capable`]. [`top_waiter`] and [`release`] do not see a lazy waiter. The matching [`unblock_lazy`] is O(1).
 #[inline]
@@ -1097,6 +1241,11 @@ pub fn attr_changed(t: TaskId) {
 /// Interrupts on, no SpinLock held. Idempotent.
 pub fn task_exit(t: TaskId) {
     GRAPH.task_exit(t)
+}
+
+/// `t` execs: its objects of `kind` go to their waiters. Interrupts on, no SpinLock held.
+pub fn release_owned(t: TaskId, kind: EdgeKind) {
+    GRAPH.release_owned(t, kind)
 }
 
 /// [`task_exit`] on slot reuse. Detach only, never [`OwnerDiedHook`]: the new task is not running yet.

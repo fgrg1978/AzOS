@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Signed CONFIG.INI, the link key and the operator key, before the network and the first task.
+//! Signed CONFIG.INI, the link key and the device id of release warrants, before the network and the first task. No topology is
+//! installed yet: what depends on it is in `safety_authority.rs`.
 
 use crate::*;
 
@@ -78,85 +79,24 @@ pub(crate) fn recover_persistent_state() {
         }
         azos_syscall::link_key::set_link_key_read_hook(read_link_key_for_ring3);
 
-        {
-            const OPERATOR_KEY_BYTES: usize = 32;
-            // Unsigned /fat/OPERATOR.PUB only on a dev build whose signed topology has no key.
-            #[cfg(feature = "geofence")]
-            if let Some(g) = azos_topology::get().and_then(|t| t.geofence()) {
-                azos_behavior::safety::geofence_set_deployed_sources(g.position_sources as u32);
-                kprintln!("[GEOFENCE] position sources the topology trusts: {:#x} (the build's: {:#x})",
-                    g.position_sources, azos_limits::GEOFENCE_POSITION_SOURCES);
-            }
-            let topology_op_key = azos_topology::get()
-                .map(|t| t.operator_pubkey())
-                .filter(|k| *k != [0u8; OPERATOR_KEY_BYTES]);
-            use azos_actuation::estop::{operator_key_source, OperatorKeySource};
-            match operator_key_source(topology_op_key.is_some(), azos_limits::BUILD_TYPE_DEV) {
-                OperatorKeySource::SignedTopology => {
-                    let key = topology_op_key.unwrap_or([0u8; OPERATOR_KEY_BYTES]);
-                    use azos_actuation::estop::{operator_key_pin_install, KeyPin};
-                    match operator_key_pin_install(&key) {
-                        KeyPin::Installed => kprintln!("[ESTOP] operator release authority \
-                                   provisioned from signed topology ([operator] section)"),
-                        KeyPin::Changed => azos_records::kerr!("[ESTOP] the topology's [operator] \
-                                   key differs from the one this robot pinned — key refused and \
-                                   recorded, every release refused"),
-                        KeyPin::NotDurable => azos_records::kerr!("[ESTOP] the topology's [operator] \
-                                   key could not be pinned in the flight recorder — key refused, \
-                                   every release refused"),
-                        KeyPin::Zero => azos_records::kwarn!("[ESTOP] topology declared an \
-                                   [operator] key but it was rejected — every release refused"),
-                    }
-                }
-                OperatorKeySource::UnsignedFatDevOnly => {
-                    let mut op_key_buf = [0u8; OPERATOR_KEY_BYTES];
-                    let mut fd_table = azos_fs::ScratchFds::new();
-                    let fd = azos_fs::vfs_open(&mut fd_table, b"/fat/OPERATOR.PUB",
-                                                    azos_fs::O_RDONLY);
-                    if fd >= 0 {
-                        let n = azos_fs::vfs_read(&mut fd_table, fd,
-                                                       op_key_buf.as_mut_ptr(),
-                                                       op_key_buf.len());
-                        azos_fs::vfs_close(&mut fd_table, fd);
-                        if n == OPERATOR_KEY_BYTES as i32
-                            && azos_actuation::estop::operator_authority_init(&op_key_buf)
-                        {
-                            azos_records::kwarn!("[ESTOP] /fat/OPERATOR.PUB loaded (UNSIGNED, \
-                                       development build only) — release authority provisioned");
-                        } else {
-                            azos_records::kwarn!("[ESTOP] /fat/OPERATOR.PUB missing/wrong-size/all-zero — \
-                                       no release authority provisioned, every release refused");
-                        }
-                    } else {
-                        azos_records::kwarn!("[ESTOP] /fat/OPERATOR.PUB absent — no release authority \
-                                   provisioned, every release refused");
-                    }
-                }
-                OperatorKeySource::None => {
-                    azos_records::kwarn!("[ESTOP] no [operator] key in the signed topology; a release \
-                               build ignores /fat/OPERATOR.PUB — every release refused");
-                }
-            }
-            // A warrant names this device. Without a record a release build refuses every release.
-            match boot::read_device_record() {
-                Some(r) => azos_actuation::estop::release_device_init(&r.device_id),
-                None => azos_records::kwarn!("[ESTOP] no device record: release warrants bind no robot \
-                           ({})", if azos_limits::BUILD_TYPE_DEV { "development build: the zero id" }
-                                  else { "every release refused" }),
-            }
+        // A warrant names this device. Without a record a release build refuses every release.
+        match boot::read_device_record() {
+            Some(r) => azos_actuation::estop::release_device_init(&r.device_id),
+            None => azos_records::kwarn!("[ESTOP] no device record: release warrants bind no robot \
+                       ({})", if azos_limits::ESTOP_DEV_RELEASE { "development build: the zero id" }
+                              else { "every release refused" }),
         }
 
         // Every build records the missing key. LINK_PROVISIONING_ENFORCED also halts boot.
         #[cfg(feature = "use-robot")]
         {
             if !link_keyed {
-                const LOGIN_METHOD_COMPANION_LINK: u64 = 5;
-                const LOGIN_NO_KEY: u64 = 4;
+                use azos_decision::numbers::{LoginMethod, LoginWhy};
                 let receipt = azos_decision::record_receipt(
                     azos_decision::Rule::Login,
                     azos_decision::Verdict::Refuse,
                     0,
-                    [LOGIN_METHOD_COMPANION_LINK, 0, LOGIN_NO_KEY],
+                    [LoginMethod::CompanionLink.code(), 0, LoginWhy::NoSecretToVerify.code()],
                 );
                 if azos_crypto::secure_channel::link_provisioning_enforced() {
                     azos_records::kerr!("[SECCHAN] FATAL: companion link has no key — {} — \

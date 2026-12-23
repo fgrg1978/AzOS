@@ -334,6 +334,14 @@ fn two_effect_classes_are_refused() {
     accepts("trait T { #[effect(irreversible)] fn a(&mut self); }");
 }
 
+/// **Canary.** `param-attr-ignored-canary` lets the attribute through: red.
+#[test]
+fn a_parameter_attribute_is_refused() {
+    rejects("trait T { fn a(&mut self, #[label(secret)] x: u32); }", "reserved for the per-parameter label policy");
+    rejects("trait T { fn a(&mut self, #[deprecated] x: u32); }", "takes no attribute");
+    accepts("trait T { fn a(&mut self, x: u32); }");
+}
+
 #[test]
 fn effect_attributes_are_checked() {
     rejects("trait T { #[effect(physical)] fn a(&mut self); }", "`physical` alone declares none");
@@ -381,4 +389,75 @@ fn unstable_ops_numbered_from_base() {
     let explicit = accepts("trait T { #[unstable] #[op = 0x8002] fn a(&mut self); #[op = 1] fn b(&mut self); }");
     assert!(explicit.contains("(TIdl :: OP_A >= :: azos_idl :: UNSTABLE_OP_BASE) == true"), "{explicit}");
     assert!(explicit.contains("(TIdl :: OP_B >= :: azos_idl :: UNSTABLE_OP_BASE) == false"), "{explicit}");
+}
+
+/// Every `#[azos_interface(..)]` trait of `items`, in a module or a function too, as `(name, attribute, item)`.
+fn interfaces(items: Vec<syn::Item>, out: &mut Vec<(String, TokenStream, TokenStream)>) {
+    for item in items {
+        match item {
+            syn::Item::Mod(m) => interfaces(m.content.map(|(_, items)| items).unwrap_or_default(), out),
+            syn::Item::Fn(f) => {
+                let inner = f.block.stmts.into_iter().filter_map(|s| if let syn::Stmt::Item(i) = s { Some(i) } else { None });
+                interfaces(inner.collect(), out);
+            }
+            syn::Item::Trait(mut t) => {
+                let ours = |a: &syn::Attribute| a.path().segments.last().is_some_and(|s| s.ident == "azos_interface");
+                let Some(at) = t.attrs.iter().position(ours) else { continue };
+                let attr = t.attrs.remove(at).meta.require_list().unwrap().tokens.clone();
+                out.push((t.ident.to_string(), attr, quote::ToTokens::into_token_stream(t)));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_dir() {
+            if p.file_name().is_some_and(|n| n != "target") {
+                rust_files(&p, out);
+            }
+        } else if p.extension().is_some_and(|x| x == "rs") {
+            out.push(p);
+        }
+    }
+}
+
+/// **Every op of every interface in the tree checks the shape of its request, with its own counts, before it reads an
+/// argument.** `Reader::expect` is where a surplus word is refused, so an arm without it would serve one.
+/// Mutant `idl-arm-skips-expect`.
+#[test]
+fn every_interface_checks_its_requests() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let mut files = Vec::new();
+    for dir in ["crates", "kernel", "userspace", "tests"] {
+        rust_files(&root.join(dir), &mut files);
+    }
+    let mut seen = 0;
+    for f in files {
+        let src = std::fs::read_to_string(&f).unwrap();
+        let declared = src.lines().filter(|l| l.trim_start().starts_with("#[") && l.contains("azos_interface(")).count();
+        if declared == 0 {
+            continue;
+        }
+        let mut found = Vec::new();
+        interfaces(syn::parse_file(&src).unwrap_or_else(|e| panic!("{}: {e}", f.display())).items, &mut found);
+        assert_eq!(found.len(), declared, "{}: an interface was not read", f.display());
+        for (name, attr, item) in found {
+            let code: String = expand(attr, item).unwrap_or_else(|e| panic!("{name}: {e}")).to_string().split_whitespace().collect();
+            let handle = &code[code.find("fnhandle<").expect("a dispatcher")..];
+            let handle = &handle[..handle.find("IdlError::BadOp").expect("the arm of an unknown op")];
+            let arms: Vec<&str> = handle.split("xifx==Self::OP_").skip(1).collect();
+            assert!(!arms.is_empty(), "{name} has no op");
+            for arm in arms {
+                let op = &arm[..arm.find("=>").unwrap()];
+                let check = arm.find(&format!("r.expect(Self::REQ_WORDS_{op},Self::REQ_CAPS_{op})?;"));
+                let read = arm.find("::get(&mutr)").unwrap_or(arm.len()).min(arm.find("r.finish()?").unwrap_or(0));
+                assert!(check.is_some_and(|c| c < read), "{name}.{op} reads a request it did not check: {arm}");
+            }
+        }
+        seen += declared;
+    }
+    assert!(seen >= 50, "only {seen} interfaces read");
 }

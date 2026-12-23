@@ -219,7 +219,7 @@ pub unsafe fn ccache_flush_line(pa: u64) {
     }
 }
 
-mod probe {
+pub(crate) mod probe {
     use super::PAGE_SIZE;
 
     /// Page-aligned so a miss is absence, not a misaligned `cbo.zero`.
@@ -294,19 +294,25 @@ mod probe {
     }
 
     /// A clean or flush has nothing to read back, so a trap is the only check.
-    pub(super) fn cbo_manage_runs() -> bool {
-        // SAFETY: boot, single use; `SCRATCH` is this page, aligned at 0.
+    pub(crate) fn cbo_manage_runs() -> bool {
+        // SAFETY: `SCRATCH` is this page, aligned at 0. A clean or flush changes no data, so harts may share it.
         let ptr = unsafe { core::ptr::addr_of_mut!(SCRATCH.0) } as *mut u8;
         unsafe { azos_cbo_manage_probe(ptr as usize) != 0 }
     }
 
     /// Ran, and zeroed `block_size` bytes. A trap-only check would accept a
     /// silent no-op. `block_size` is already a validated divisor of `PAGE_SIZE`.
-    pub(super) fn cbo_zero_verified(block_size: u32) -> bool {
+    /// Harts probe at the same time: each has its own block, and one past the last block only checks for the trap.
+    pub(crate) fn cbo_zero_verified(block_size: u32) -> bool {
         let block = block_size as usize;
-        // SAFETY: boot-only. Nothing else names `SCRATCH`.
-        let ptr = unsafe { core::ptr::addr_of_mut!(SCRATCH.0) } as *mut u8;
-        // SAFETY: `block` is a validated divisor of `PAGE_SIZE`.
+        let (cpu, blocks) = (crate::cpu::hart_id(), PAGE_SIZE / block);
+        // SAFETY: inside the page; nothing else names `SCRATCH`.
+        let ptr = unsafe { (core::ptr::addr_of_mut!(SCRATCH.0) as *mut u8).add(cpu % blocks * block) };
+        if cpu >= blocks {
+            // SAFETY: an aligned block of `SCRATCH`; zeroing another hart's block cannot fail its check.
+            return unsafe { azos_cbo_zero_probe(ptr as usize) != 0 };
+        }
+        // SAFETY: this hart's own block, `block` bytes inside the page.
         let buf: &mut [u8] = unsafe { core::slice::from_raw_parts_mut(ptr, block) };
         // `.bss` starts zero: without poison a no-op would pass.
         buf.fill(0xAA);

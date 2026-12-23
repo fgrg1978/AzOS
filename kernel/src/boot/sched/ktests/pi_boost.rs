@@ -43,7 +43,7 @@ fn driver(_: usize) {
     let irq = azos_arch::ARCH.disable_all();
     let good = azos_sched::scheduler::ktest_boost_during_wake(tid, BOOST);
     azos_arch::ARCH.restore(irq);
-    azos_sched::scheduler::restore_ready_task(tid);
+    azos_sched::scheduler::ktest_graph_boost(tid, u32::MAX);
     ANSWER.store(if good { PASSED } else { STALE }, Ordering::Release);
 }
 
@@ -60,37 +60,36 @@ azos_ktest::ktest_late! {
     }
 }
 
-static LEND_Q: WaitQueue = WaitQueue::new();
-static LEND_GO: AtomicBool = AtomicBool::new(false);
-static LEND_TID: AtomicU32 = AtomicU32::new(0);
+static FLOOR_Q: WaitQueue = WaitQueue::new();
+static FLOOR_GO: AtomicBool = AtomicBool::new(false);
+static FLOOR_TID: AtomicU32 = AtomicU32::new(0);
 
-fn lend_target(_: usize) {
-    LEND_TID.store(azos_sched::current_task_tid(), Ordering::Release);
-    while !LEND_GO.load(Ordering::Acquire) {
-        LEND_Q.wait_if(|| !LEND_GO.load(Ordering::Acquire));
+fn floor_target(_: usize) {
+    FLOOR_TID.store(azos_sched::current_task_tid(), Ordering::Release);
+    while !FLOOR_GO.load(Ordering::Acquire) {
+        FLOOR_Q.wait_if(|| !FLOOR_GO.load(Ordering::Acquire));
     }
 }
 
-// Canary `pi-lent-sticky`: `not ok`.
+// The floor is the most urgent waiter the graph holds: it comes, moves and goes with it, and the base is what is left.
 azos_ktest::ktest_late! {
-    fn a_returned_lend_leaves_the_target_at_the_lenders_that_remain() {
-        azos_sched::task_create_affinity("lend-target", lend_target, 0, TARGET_PRIO, -1);
-        crate::ktest::wait("the lend target never started", || LEND_TID.load(Ordering::Acquire) != 0)?;
-        let tid = LEND_TID.load(Ordering::Acquire);
+    fn graph_floor_comes_and_goes() {
+        azos_sched::task_create_affinity("floor-target", floor_target, 0, TARGET_PRIO, -1);
+        crate::ktest::wait("the floor target never started", || FLOOR_TID.load(Ordering::Acquire) != 0)?;
+        let tid = FLOOR_TID.load(Ordering::Acquire);
         let prio = || azos_sched::task_priority(tid);
-        azos_sched::lend_ready_task(tid, 5);
-        azos_sched::lend_ready_task(tid, BOOST);
-        let both = prio();
-        azos_sched::unlend_ready_task(tid, 5);
-        let one = prio();
-        azos_sched::unlend_ready_task(tid, BOOST);
+        azos_sched::scheduler::ktest_graph_boost(tid, 5);
+        let high = prio();
+        azos_sched::scheduler::ktest_graph_boost(tid, BOOST);
+        let lower = prio();
+        azos_sched::scheduler::ktest_graph_boost(tid, u32::MAX);
         let none = prio();
-        LEND_GO.store(true, Ordering::Release);
-        LEND_Q.wake_all();
-        match (both, one, none) {
+        FLOOR_GO.store(true, Ordering::Release);
+        FLOOR_Q.wake_all();
+        match (high, lower, none) {
             (Some(5), Some(BOOST), Some(TARGET_PRIO)) => Ok(()),
-            (_, Some(5), _) => Err("the target kept a returned lender's priority"),
-            _ => Err("a lend or its return did not land on the target's priority"),
+            (_, Some(5), _) => Err("the target kept a floor the graph took away"),
+            _ => Err("a floor or its removal did not land on the target's priority"),
         }
     }
 }

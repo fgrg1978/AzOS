@@ -6,11 +6,11 @@
 use super::tool::file;
 use super::Boot;
 use azos_crypto::dice::MeasureEvent;
-use azos_crypto::measure::{digest_prefix, extended, log_digest, pcr_after, CHAIN_RECORD, LOG_SEALED};
+use azos_crypto::measure::{digest_prefix, extended, log_digest, pcr_after, DmaCounts, CHAIN_RECORD, LOG_SEALED};
 use azos_decision::{Rule, Verdict as Decision};
 use azos_seclog::{kind, Backend, Class, Event, Hash};
 use seclog_verify::measure::{check, parse_pcr, parse_reference, Replay};
-use seclog_verify::{verify, Options, Verdict};
+use seclog_verify::{hex32_into, take_seed, verify, Options, Verdict};
 
 const BASE: u8 = 8;
 const STAGES: [MeasureEvent; 3] = [
@@ -48,10 +48,11 @@ fn replay(reference: &[MeasureEvent]) -> Replay {
 }
 
 fn run(b: &Boot, r: &Replay) -> (Verdict, String) {
+    let mut r = Replay { reference: r.reference.clone(), pcrs: r.pcrs.clone(), seed: r.seed, ..*r };
     let anchored = Options { tpm_anchor: Some(b.tpm), tpm_counter: Some(b.counter), witness: vec![] };
     let rep = verify(&[file(1, &b.lines())], &anchored);
     assert_eq!(rep.verdict, Verdict::Intact, "the seclog itself must verify");
-    let o = check(rep.sealed(), r);
+    let o = check(rep.sealed(), &mut r);
     (o.verdict, o.lines.join("\n"))
 }
 
@@ -133,6 +134,29 @@ fn double_extend_is_evidence() {
 }
 
 #[test]
+fn dma_counts_replay_separately() {
+    let counts = DmaCounts { blocked: 4, passed: 1, ..DmaCounts::default() };
+    let stages = [STAGES[0], counts.measurement(true, false, false), STAGES[1], STAGES[2]];
+    for (outcome, want) in [(None, Verdict::Incomplete), (Some(Decision::Refuse), Verdict::Incomplete),
+                            (Some(Decision::Admit), Verdict::Intact)] {
+        let mut b = Boot::new(Backend::TpmNv, [0; 32]);
+        for e in &stages {
+            stage_record(&mut b, e);
+        }
+        if let Some(verdict) = outcome {
+            record(&mut b, verdict, 1, counts.record());
+        }
+        closing_record(&mut b, &stages, Decision::Admit);
+        b.seal();
+        let (verdict, report) = run(&b, &replay(&stages));
+        assert_eq!(verdict, want, "{report}");
+        if outcome.is_some() {
+            assert!(report.contains("DMA posture 1: 4 blocked, 1 pass-through, 0 without IOMMU"), "{report}");
+        }
+    }
+}
+
+#[test]
 fn no_tpm_needs_no_pcr() {
     let mut b = Boot::new(Backend::TpmNv, [0; 32]);
     closing_record(&mut b, &STAGES, Decision::Admit);
@@ -167,7 +191,7 @@ fn uncovered_records_do_not_count() {
     closing_record(&mut b, &STAGES, Decision::Admit);
     let anchored = Options { tpm_anchor: Some(b.tpm), tpm_counter: Some(b.counter), witness: vec![] };
     let rep = verify(&[file(1, &b.lines())], &anchored);
-    let o = check(rep.sealed(), &replay(&STAGES));
+    let o = check(rep.sealed(), &mut replay(&STAGES));
     assert_eq!((o.verdict, o.lines[0].as_str()), (Verdict::Incomplete, "no sealed measured-boot record"));
 }
 
@@ -217,6 +241,46 @@ fn the_report_holds_no_secret() {
     let cdi = azos_crypto::dice::chain_replay(&STAGES, &seed).unwrap();
     let hex: String = cdi.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
     assert!(!out.contains(&hex[..16]), "{out}");
+}
+
+#[test]
+fn seed_bytes_are_always_wiped() {
+    let good = "5a".repeat(32);
+    let mut raw = format!("{good}\n").into_bytes();
+    let mut seed = [0; 32];
+    assert!(take_seed(&mut raw, &mut seed));
+    assert_eq!(seed, [0x5a; 32]);
+    assert!(raw.iter().all(|b| *b == 0));
+    for bad in [format!("{}zz", &good[..62]), good[..60].to_string(), format!("{good}00")] {
+        let mut raw = bad.into_bytes();
+        let mut seed = [0xff; 32];
+        assert!(!take_seed(&mut raw, &mut seed));
+        assert!(raw.iter().all(|b| *b == 0), "unparsed seed text stayed in its buffer");
+        assert_eq!(seed, [0; 32], "a half-decoded seed stayed in its destination");
+    }
+    let mut raw = vec![0xff; 64];
+    let mut seed = [0xff; 32];
+    assert!(!take_seed(&mut raw, &mut seed));
+    assert!(raw.iter().all(|b| *b == 0));
+    assert_eq!(seed, [0; 32]);
+}
+
+#[test]
+fn failed_seed_leaves_no_prefix() {
+    let mut out = [0; 32];
+    assert!(!hex32_into(&format!("{}zz", "5a".repeat(31)), &mut out));
+    assert_eq!(out, [0; 32]);
+}
+
+#[test]
+fn check_wipes_seed_after_use() {
+    let b = tpm_boot(&STAGES);
+    let anchored = Options { tpm_anchor: Some(b.tpm), tpm_counter: Some(b.counter), witness: vec![] };
+    let rep = verify(&[file(1, &b.lines())], &anchored);
+    let mut r = Replay { seed: Some([0x5a; 32]), ..replay(&STAGES) };
+    let o = check(rep.sealed(), &mut r);
+    assert_eq!(o.verdict, Verdict::Intact, "the seed was gone before the replay used it");
+    assert_eq!(r.seed, Some([0; 32]), "the seed outlived the check");
 }
 
 #[test]

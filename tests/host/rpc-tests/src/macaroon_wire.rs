@@ -14,6 +14,15 @@ const SESSION: u32 = 41;
 const NOW: u64 = 5_000_000_000;
 const TTL: u64 = 60_000_000_000;
 
+#[test]
+fn known_kinds_match_kernel_but_windows() {
+    use azos_abi::cap::caveat;
+    for kind in u8::MIN..=u8::MAX {
+        assert_eq!(caveat::known(kind) != cav::known(kind), kind == caveat::WINDOW, "kind {kind}");
+    }
+    assert!(caveat::known(caveat::WINDOW));
+}
+
 fn sk(n: NodeId, salt: u8) -> [u8; 32] {
     [0x40 + n as u8 + salt; 32]
 }
@@ -113,14 +122,24 @@ fn a_valid_chain_is_accepted_and_re_minted_as_narrow_as_it_says() {
     assert_eq!((r.expiry_ns, uses(&r), r.caveat_list().len()), (NOW + TTL, vec![], 0));
 }
 
-    /// **Canary.** Drop `CONFIRM` from
-    /// `cav::known`: the token is refused here and the carried kind goes red.
+#[test]
+fn caveat_kinds_are_one_table() {
+    use azos_abi::cap::caveat as table;
+    assert_eq!(
+        [cav::EXPIRY, cav::QUOTA, cav::NODE, cav::OP_MASK, cav::RECEIPT, cav::DECLASSIFY,
+         cav::CONFIRM, cav::RANGE, cav::CEILING, cav::PLAN, cav::WINDOW, cav::NET, cav::METHOD_MASK],
+        [table::EXPIRY, table::QUOTA, table::NODE, table::OP_MASK, table::RECEIPT, table::DECLASSIFY,
+         table::CONFIRM, table::RANGE, table::CEILING, table::PLAN, table::WINDOW, table::NET, table::METHOD_MASK]
+    );
+    assert_eq!(CAVEATS_MAX, table::CAVEATS_MAX);
+}
+
 #[test]
 fn confirm_is_carried_unevaluated() {
     let (a, b) = pair();
     let r = at_b(&b, &wire(&token(&a, &[Caveat::new(cav::CONFIRM, 1)]))).expect("a known kind");
     assert_eq!(r.caveat_list(), &[Caveat::new(cav::CONFIRM, 1)]);
-    assert_eq!((azos_rpc::wire::VERSION, azos_rpc::wire::VERSION_MINOR), (1, 1));
+    assert_eq!((azos_rpc::wire::VERSION, azos_rpc::wire::VERSION_MINOR), (2, 2));
 }
 
     /// Canary: the unchanged bytes are accepted just above, so a
@@ -284,7 +303,7 @@ fn a_session_that_is_not_up_or_does_not_serve_the_interface_refuses() {
 }
 
 #[test]
-fn the_list_is_bounded_and_an_unknown_kind_is_refused() {
+fn bounded_list_rejects_unknown_kind() {
     let (a, b) = pair();
     let mut t = token(&a, &[]);
     for _ in 0..CAVEATS_MAX {
@@ -292,12 +311,12 @@ fn the_list_is_bounded_and_an_unknown_kind_is_refused() {
     }
     assert_eq!(t.attenuate(Caveat::new(cav::QUOTA, 8)), Err(TokenError::Full));
     assert_eq!(t.caveats().len(), CAVEATS_MAX, "a refused caveat is not half added");
-    assert!(at_b(&b, &wire(&t)).is_ok(), "and the chain is still the four");
+    assert!(at_b(&b, &wire(&t)).is_ok(), "the refused append preserved the chain");
     let mut t = token(&a, &[]);
     assert_eq!(t.attenuate(Caveat::new(0, 1)), Err(TokenError::UnknownKind));
-    assert_eq!(t.attenuate(Caveat::new(8, 1)), Err(TokenError::UnknownKind));
+    assert_eq!(t.attenuate(Caveat::new(14, 1)), Err(TokenError::UnknownKind));
     let mut one = wire(&token(&a, &[QUOTA_4]));
-    for (at, v) in [(8, 5u8), (10, 0), (10, 8), (9, 1)] {
+    for (at, v) in [(8, 9u8), (10, 0), (10, 14), (9, 1)] {
         let old = one[at];
         one[at] = v;
         assert_eq!(unwire(&one), None, "byte {at} = {v}");
@@ -313,22 +332,55 @@ fn the_list_is_bounded_and_an_unknown_kind_is_refused() {
 }
 
 #[test]
-fn the_kinds_and_the_limit_are_the_kernels() {
-    let src = include_str!("../../../../crates/core/caps/src/cap.rs");
-    let num = |name: &str, ty: &str| -> u64 {
-        let key = format!("pub const {name}: {ty} = ");
-        let rest = &src[src.find(&key).unwrap_or_else(|| panic!("{key} not in cap.rs")) + key.len()..];
-        rest[..rest.find(';').unwrap()].parse().unwrap()
-    };
-    assert_eq!(num("EXPIRY", "u8"), cav::EXPIRY as u64);
-    assert_eq!(num("QUOTA", "u8"), cav::QUOTA as u64);
-    assert_eq!(num("NODE", "u8"), cav::NODE as u64);
-    assert_eq!(num("OP_MASK", "u8"), cav::OP_MASK as u64);
-    assert_eq!(num("RECEIPT", "u8"), cav::RECEIPT as u64);
-    assert_eq!(num("DECLASSIFY", "u8"), cav::DECLASSIFY as u64);
-    assert_eq!(num("CONFIRM", "u8"), cav::CONFIRM as u64);
-    assert_eq!(num("CAVEATS_MAX", "usize"), CAVEATS_MAX as u64);
-    let known = (0..=255u8).filter(|&k| cav::known(k)).count();
-    assert_eq!(known, 7, "the kernel's `known` lists seven kinds");
-    assert!(src.contains("matches!(kind, EXPIRY | QUOTA | NODE | OP_MASK | RECEIPT | DECLASSIFY | CONFIRM)"));
+fn rpc_token_roundtrips_eight_caveats() {
+    let (a, b) = pair();
+    let list: [Caveat; 8] = core::array::from_fn(|i| Caveat::new(cav::QUOTA, i as u64 + 1));
+    let t = token(&a, &list);
+    let bytes = wire(&t);
+    assert_eq!(bytes.len(), TOKEN_MAX);
+    let parsed = unwire(&bytes).unwrap();
+    assert_eq!(parsed, t);
+    assert_eq!(parsed.caveats(), list);
+    let r = b.remint(&parsed, B, NOW, TTL).unwrap();
+    assert_eq!(uses(&r), [1, 2, 3, 4, 5, 6, 7, 8]);
+
+    let mut over = bytes;
+    over[8] = 9;
+    over.extend_from_slice(&[0; 9]);
+    assert_eq!(unwire(&over), None);
+}
+
+#[test]
+fn window_stays_local() {
+    assert!(azos_abi::cap::caveat::known(cav::WINDOW));
+    assert!(!cav::known(cav::WINDOW));
+    let (a, _) = pair();
+    let mut t = token(&a, &[QUOTA_4]);
+    let original = t;
+    assert_eq!(t.attenuate(Caveat::new(cav::WINDOW, 1)), Err(TokenError::LocalOnly));
+    assert_eq!(t, original);
+    let mut bytes = wire(&t);
+    bytes[10] = cav::WINDOW;
+    let mut at = 0;
+    assert_eq!(get_token(&bytes, &mut at), None);
+    assert_eq!(at, 0);
+}
+
+#[test]
+fn remint_refuses_reserved_kinds() {
+    let (a, b) = pair();
+    for kind in [cav::RANGE, cav::CEILING, cav::PLAN, cav::NET, cav::METHOD_MASK] {
+        let t = token(&a, &[Caveat::new(kind, 1)]);
+        assert_eq!(at_b(&b, &wire(&t)), Err(Refusal::ReservedKind));
+    }
+}
+
+#[test]
+fn remint_bounds_local_derive() {
+    let (a, b) = pair();
+    let receipt = Caveat::new(cav::RECEIPT, 77);
+    let mut t = token(&a, &[receipt; 4]);
+    assert_eq!(at_b(&b, &wire(&t)).unwrap().caveat_list(), &[receipt; 4]);
+    t.attenuate(OPS_0110).unwrap();
+    assert_eq!(at_b(&b, &wire(&t)), Err(Refusal::TooManyLocalCaveats));
 }

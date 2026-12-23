@@ -75,6 +75,7 @@
 set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+AZOS_PYTHON="${AZOS_PYTHON:-$(sh "$REPO_ROOT/tools/build/pick_python.sh" "${AZOS_OUT:+$AZOS_OUT/venv/build/bin/python}")}"
 CRATES_DIR="$REPO_ROOT/crates"
 # crate_dir <name>: the crate lives in one of the restructured groups,
 # or is a group of its own (crates/fs). A bare name is searched group by
@@ -105,7 +106,7 @@ crate_dir() {
 CORE_CRATES="
 abi arch/facade arch/api arch/riscv arch/aarch64 arch/x86_64 common sync mm limits
 api base irq console wdt gpio kill-switch bus virtio virtio-proto block net sensor actuator power
-ina219 buzzer rings records seclog pci dma iommu
+ina219 buzzer rings cam-ring records seclog pci dma iommu
 caps ipc sched syscall devhost devhost-api safety-list stack energy
 crypto
 actuation channel ext-api
@@ -222,7 +223,7 @@ relobj
 # links `fs` and `ota`, so it can never be CORE. A CORE crate that starts to
 # call one of them is a CORE -> SCAFFOLD edge this check will name.
 SCAFFOLD_CRATES="
-fs camera ota display bench cam-ring telemetry tftp
+fs camera ota display bench telemetry tftp
 ktest
 fb inspect tpm thermal firmware soc recovery
 usb usb-hid usb-msc usb-net scsi pkg
@@ -233,6 +234,7 @@ usb usb-hid usb-msc usb-net scsi pkg
 # `usb`), and `scsi` is the SCSI-over-bulk-only layer `usb` uses. `usb-msc` and
 # `usb-net` are the disk and NIC adapters over `usb`'s class drivers, linked
 # only behind `usb-storage` and `usb-net`.
+# `cam-ring` is CORE: the frame-ring policy and the JPEG size constants `sensor` re-exports; it depends on `rings` only.
 # `pkg` is the signed-package container and its admission as a topology delta;
 # only the kernel binary and the ring-3 installer link it, no CORE crate does.
 
@@ -299,8 +301,8 @@ BASELINE_VIOLATIONS=0
 # `use-robot` feature (the kernel's Robot domain), with
 # `crates/core/devhost/src/no_robot.rs` standing in without it (the device
 # hosts moved to `devhost` with the same optional edges). An optional
-# dependency is not counted here: `deps_of` skips `optional = true` lines and
-# `optional_deps_of` lists them under "domain-gated edges" below, so they stay
+# dependency is not counted here: `deps_of` identifies optional dependencies and
+# the check lists them under "domain-gated edges" below, so they stay
 # visible. A NON-optional core -> profile edge is a violation again.
 BASELINE_PROFILE_VIOLATIONS=0
 
@@ -338,56 +340,33 @@ is_in() { # is_in <needle> <words list>
     return 1
 }
 
-# Print the azos_* dependency package names listed under [dependencies]
-# in a Cargo.toml. Deliberately does not look at [dev-dependencies],
-# [build-dependencies] or [features] — a crate forwarding a feature flag to
-# another crate's name (e.g. behavior's
-# `link-provisioning-enforced = ["azos_crypto/link-provisioning-enforced"]`)
-# is not a compile-time dependency edge and must not be counted as one.
-#
-# Pure bash: no jq, no python, no `rg` (this repo's scripts run under
-# `bash -c`, where `rg` does not exist), no cargo metadata (this check must
-# work even when the workspace does not currently build).
-deps_of() { # deps_of <path/to/Cargo.toml>  (non-optional dependencies only)
-    local toml="$1" in_deps=0 line key
-    while IFS= read -r line || [ -n "$line" ]; do
-        case "$line" in
-            "[dependencies]") in_deps=1; continue ;;
-            "["*) in_deps=0 ;;
-        esac
-        [ "$in_deps" = 1 ] || continue
-        case "$line" in
-            *"optional = true"*) continue ;;
-        esac
-        case "$line" in
-            azos_*)
-                key="${line%%=*}"
-                # trim trailing spaces left by "name = value"
-                while [ "${key% }" != "$key" ]; do key="${key% }"; done
-                printf '%s\n' "$key"
-                ;;
-        esac
-    done < "$toml"
-}
+# Include all Cargo dependency kinds, across every target configuration.
+# Parse TOML so renamed, inherited and expanded dependency tables are covered.
+# A mandatory edge takes precedence over an optional declaration elsewhere.
+deps_of() {
+    "$AZOS_PYTHON" - "$REPO_ROOT/Cargo.toml" "$@" <<'PYTHON'
+import sys
+import tomllib
 
-# The optional azos_* dependencies of a Cargo.toml: linked only
-# when a feature names them, reported as domain-gated edges, not counted.
-optional_deps_of() { # optional_deps_of <path/to/Cargo.toml>
-    local toml="$1" in_deps=0 line key
-    while IFS= read -r line || [ -n "$line" ]; do
-        case "$line" in
-            "[dependencies]") in_deps=1; continue ;;
-            "["*) in_deps=0 ;;
-        esac
-        [ "$in_deps" = 1 ] || continue
-        case "$line" in
-            azos_*"optional = true"*)
-                key="${line%%=*}"
-                while [ "${key% }" != "$key" ]; do key="${key% }"; done
-                printf '%s\n' "$key"
-                ;;
-        esac
-    done < "$toml"
+with open(sys.argv[1], "rb") as f:
+    workspace = tomllib.load(f)["workspace"].get("dependencies", {})
+for path in sys.argv[2:]:
+    with open(path, "rb") as f:
+        manifest = tomllib.load(f)
+    core = manifest["package"]["name"]
+    edges = {}
+    for table in [manifest, *manifest.get("target", {}).values()]:
+        for kind in ("dependencies", "build-dependencies", "dev-dependencies"):
+            for name, spec in table.get(kind, {}).items():
+                spec = spec if isinstance(spec, dict) else {}
+                inherited = workspace[name] if spec.get("workspace") else {}
+                inherited = inherited if isinstance(inherited, dict) else {}
+                package = spec.get("package", inherited.get("package", name))
+                optional = spec.get("optional", False)
+                edges[package] = edges.get(package, True) and optional
+    for package, optional in sorted(edges.items()):
+        print(core, "optional" if optional else "required", package)
+PYTHON
 }
 
 SCAFFOLD_PKGS="$(pkgs_of "$SCAFFOLD_CRATES")"
@@ -398,6 +377,7 @@ gated_findings=""
 profile_violations=0
 profile_findings=""
 
+core_manifests=()
 for c in $CORE_CRATES; do
     toml="$(crate_dir "$c")/Cargo.toml"
     if [ ! -f "$toml" ]; then
@@ -406,25 +386,27 @@ for c in $CORE_CRATES; do
         echo "         the CORE_CRATES list before trusting anything else it reports."
         exit 1
     fi
-    core_pkg="$(pkg_name "$c")"
-    for dep in $(optional_deps_of "$toml"); do
-        is_in "$dep" "$PROFILE_PKGS" && gated_findings="${gated_findings}  ${core_pkg} -> ${dep}\n"
-    done
-    for dep in $(deps_of "$toml"); do
-        if is_in "$dep" "$SCAFFOLD_PKGS"; then
-            violations=$((violations + 1))
-            findings="${findings}  ${core_pkg} -> ${dep}\n"
-        fi
-        # core may not depend on profile, the same shape of rule as
-        # core-may-not-depend-on-scaffolding above, checked separately so a
-        # scaffolding regression and a profile regression are never confused
-        # in the count (they carry different baselines and different owners).
-        if is_in "$dep" "$PROFILE_PKGS"; then
-            profile_violations=$((profile_violations + 1))
-            profile_findings="${profile_findings}  ${core_pkg} -> ${dep}\n"
-        fi
-    done
+    core_manifests+=("$toml")
 done
+if ! edges="$(deps_of "${core_manifests[@]}")"; then
+    echo "  FAIL: could not read core dependency tables"
+    exit 1
+fi
+while read -r core_pkg kind dep; do
+    [ -n "$dep" ] || continue
+    if [ "$kind" = optional ]; then
+        is_in "$dep" "$PROFILE_PKGS" && gated_findings="${gated_findings}  ${core_pkg} -> ${dep}\n"
+        continue
+    fi
+    if is_in "$dep" "$SCAFFOLD_PKGS"; then
+        violations=$((violations + 1))
+        findings="${findings}  ${core_pkg} -> ${dep}\n"
+    fi
+    if is_in "$dep" "$PROFILE_PKGS"; then
+        profile_violations=$((profile_violations + 1))
+        profile_findings="${profile_findings}  ${core_pkg} -> ${dep}\n"
+    fi
+done <<< "$edges"
 
 # Print the "crates/<dir>" workspace members listed in the root Cargo.toml's
 # `members = [...]` array, as bare <dir> names. This is the authoritative

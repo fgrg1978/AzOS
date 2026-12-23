@@ -22,6 +22,8 @@ pub fn sys_invoke(data: &[u8]) -> Reply {
     let word = |o: usize| u64::from_le_bytes(core::array::from_fn(|i| at(o + i)));
     let _g = serial();
     let (tid, page) = ring3();
+    // The subreaper op, one of the ops drawn below, is served to the host of a foreign program.
+    azos_sched::foreign::shim_set_entry(0x40_0000);
     let console_rw = console_cap(tid, CapPerms::READ.union(CapPerms::WRITE));
     let console_w = console_cap(tid, CapPerms::WRITE);
     let fuzzed = word(3);
@@ -34,7 +36,7 @@ pub fn sys_invoke(data: &[u8]) -> Reply {
     let own = handle == SELF;
     let opw = match at(1) % 5 {
         0 => DOMAIN_SUBREAPER as u64,
-        1 => DOMAIN_MEMINFO as u64,
+        1 => azos_abi::invoke::RETIRED_OPS[1] as u64,
         2 => DOMAIN_UPTIME as u64,
         3 => LOG_CONSOLE_WRITE as u64,
         _ if !own => fuzzed.rotate_left(17),
@@ -52,6 +54,9 @@ pub fn sys_invoke(data: &[u8]) -> Reply {
         (opw | INVOKE_REGS, d.words[0], a3, a4, a5)
     } else {
         put_desc(page, &d);
+        let own = core::mem::size_of::<MsgDesc>();
+        // SAFETY: inside the scratch page. A later minor's fields, left clear.
+        unsafe { core::ptr::write_bytes(page.add(own), 0, azos_abi::ipc_msg::MSG_MAX_SIZE - own) };
         (opw & !INVOKE_REGS, SCRATCH as u64, a3 & u64::from(at(2) & 2 != 0), a4 & u64::from(at(2) & 4 != 0), a5 & u64::from(at(2) & 8 != 0))
     };
     syscall_test_drivers::shim_fwd::arm(syscall_test_drivers::shim_fwd::Fwd::default());
@@ -64,9 +69,11 @@ pub fn sys_invoke(data: &[u8]) -> Reply {
             || (d.label != 0 && !azos_ipc::endpoint::label::ENABLED)
             || d.flags != 0
             || d.badge != 0
+            || d.endpoint != 0
             || d.deadline != 0
             || d.clock_id != 0
-            || a3 | a4 | a5 != 0);
+            || a3 | a4 | a5 != 0
+            || d.words[..d.n_words as usize].iter().skip(azos_abi::invoke::op_words(opw as u16)).any(|&w| w != 0));
     if own && !regs && opw & 0xFFFF == DOMAIN_SUBREAPER as u64 {
         let einval = Status::Invalid.to_syscall_ret();
         if refused {

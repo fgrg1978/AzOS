@@ -3,6 +3,8 @@
 //! Topology install and memory admission against the DTB/fallback RAM window.
 
 use azos_arch::Cpu as _;
+use azos_decision::numbers::{FloorRecord, FloorWhy};
+use azos_topology::device_record::StoredFloor;
 use crate::*;
 
 // REQ-015
@@ -37,7 +39,7 @@ use crate::*;
 /// does not have is refused here, once the board's real hart count is
 /// known, before anything is spawned. Halts the board on either failure —
 /// callers do not return past this on an error path.
-pub(crate) fn install_topology(num_cpus: usize) {
+pub(crate) fn install_topology(num_cpus: usize) -> (azos_topology::Installed, azos_topology::signed::SourceAction) {
     use azos_topology::signed::{SourceAction, SourcePolicy};
     let t0 = azos_time::now();
     let policy = SourcePolicy::KCONFIG;
@@ -46,6 +48,7 @@ pub(crate) fn install_topology(num_cpus: usize) {
     } else {
         signed_source(policy, num_cpus)
     };
+    super::safe_set::note_source(action);
     match action {
         SourceAction::Signed => {}
         SourceAction::Builtin
@@ -78,12 +81,20 @@ pub(crate) fn install_topology(num_cpus: usize) {
     }
     // `[sched] isolcpus`: the load balancer leaves those CPUs alone.
     if let Some(t) = azos_topology::get() {
-        azos_sched::scheduler::fairq::set_isolated_cpus(t.sched_config().isolcpus as u64);
+        let absent = azos_sched::scheduler::fairq::set_isolated_cpus(t.sched_config().isolcpus as u64);
+        if absent != 0 {
+            azos_records::kwarn!("[TOPO] isolcpus names CPUs past NR_CPUS {}: {:#x} isolate nothing", azos_limits::NR_CPUS, absent);
+        }
     }
     declare_endpoints();
     // The topology's static routes, now that the interfaces they name exist.
     #[cfg(feature = "net")]
     super::net::install_static_routes();
+    if let Some(e) = azos_topology::early_read() {
+        azos_records::kerr!("[TOPO] {}:{} read the topology before it was installed: that step found none and did not apply \
+                   what the topology says", e.file(), e.line);
+    }
+    (azos_topology::installed().unwrap_or_else(|| halt_without_topology()), action)
 }
 
 /// Create every endpoint the topology grants, unclaimed, in row order,
@@ -128,7 +139,7 @@ fn install_builtin(num_cpus: usize) {
         if let azos_topology::InitError::Admission(a) = &e {
             record_neverallow(a);
             record_lease_refusal(a);
-            record_isolated_without_cpu(a, num_cpus);
+            record_undeclared_row(a, num_cpus);
         }
         azos_records::kerr!("[TOPO] Topology install FAILED: {:?} — halting", e);
         loop { azos_arch::ARCH.wait_for_interrupt(); }
@@ -159,18 +170,24 @@ fn record_lease_refusal(e: &azos_topology::AdmissionError) {
 
 /// A topology refused because a row with `isolated = true` names no CPU
 /// (`Deadline(IsolatedWithoutCpu)`: the topology never picks the CPU of an
-/// isolated row) leaves the boot admission's record
-/// (`boot_admission::isolated_without_cpu_receipt`: `Rule::DeadlineAdmission`,
+/// isolated row), or because an EDF class's row declares no profile, leaves the
+/// boot admission's record
+/// (`boot_admission::undeclared_row_receipt`: `Rule::DeadlineAdmission`,
 /// subject = the CPUs of this board, `[0, 0, row + 1]`). This is the
 /// install-time check (`admission_check`), which runs before [`admit`], so
 /// `admit`'s own record for a deadline refusal is never reached for it.
-fn record_isolated_without_cpu(e: &azos_topology::AdmissionError, num_cpus: usize) {
+fn record_undeclared_row(e: &azos_topology::AdmissionError, num_cpus: usize) {
     use azos_topology::{AdmissionError, DeadlineRefusal};
-    let AdmissionError::Deadline(DeadlineRefusal::IsolatedWithoutCpu { task }) = e else { return };
-    if let Some(rc) = azos_topology::boot_admission::isolated_without_cpu_receipt(e, num_cpus) {
+    if let Some(rc) = azos_topology::boot_admission::undeclared_row_receipt(e, num_cpus) {
         rc.record();
     }
-    azos_records::kerr!("[TOPO] row {} has isolated = true and no cpu_mask: an isolated row must name its CPU", task);
+    match e {
+        AdmissionError::Deadline(DeadlineRefusal::IsolatedWithoutCpu { task }) =>
+            azos_records::kerr!("[TOPO] row {} has isolated = true and no cpu_mask: an isolated row must name its CPU", task),
+        AdmissionError::Deadline(DeadlineRefusal::EdfWithoutProfile { task }) =>
+            azos_records::kerr!("[TOPO] row {} is of an edf class and declares no period_us and runtime_us: it would run as a fair task", task),
+        _ => {}
+    }
 }
 
 /// Halt the boot hart with no topology installed: nothing the topology admits
@@ -198,41 +215,11 @@ static mut CAPS_BUF: [u8; CAPS_MAX] = [0; CAPS_MAX];
 static mut SCHED_BUF: [u8; SCHED_MAX] = [0; SCHED_MAX];
 static mut CAPS_SIG_BUF: [u8; SIG_READ] = [0; SIG_READ];
 
-/// One file off the volume.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum FileRead {
-    /// Not on the volume (or no volume).
-    Absent,
-    /// This many bytes, all of the file.
-    Read(usize),
-    /// The file does not fit the buffer.
-    TooLarge,
-}
+pub(super) use azos_fs::WholeFile as FileRead;
 
-/// Read all of `path` into `buf`. Loops, since one read need not return the
-/// whole file, and asks for one byte past a full buffer to tell "exactly
-/// full" from "larger".
+/// Read all of `path` into `buf`.
 pub(super) fn read_whole(path: &[u8], buf: &mut [u8]) -> FileRead {
-    let mut fds = azos_fs::ScratchFds::new();
-    let fd = azos_fs::vfs_open(&mut fds, path, azos_fs::O_RDONLY);
-    if fd < 0 {
-        return FileRead::Absent;
-    }
-    let mut n = 0usize;
-    let result = loop {
-        if n == buf.len() {
-            let mut probe = [0u8; 1];
-            let r = azos_fs::vfs_read(&mut fds, fd, probe.as_mut_ptr(), 1);
-            break if r > 0 { FileRead::TooLarge } else { FileRead::Read(n) };
-        }
-        let r = azos_fs::vfs_read(&mut fds, fd, buf[n..].as_mut_ptr(), buf.len() - n);
-        if r <= 0 {
-            break FileRead::Read(n);
-        }
-        n += r as usize;
-    };
-    azos_fs::vfs_close(&mut fds, fd);
-    result
+    azos_fs::vfs_read_whole(path, buf, usize::MAX, &mut |_| {})
 }
 
 /// Read, verify, parse and admit the signed set, install it if it passes,
@@ -245,13 +232,21 @@ fn signed_source(
     use azos_topology::signed::{decide, SourceAction};
     let t0 = azos_time::now();
     let device = super::config_auth::read_device_record();
-    let floor = read_topo_floor();
+    let stored = stored_floor();
+    let floor = stored.judged_by(azos_limits::TOPOLOGY_FLOOR_REFUSE_UNREADABLE);
     let ctx = azos_topology::signed::DeviceContext::bound(device.map(|r| r.device_id), floor);
     let (candidate, caps_len, sched_len, counter) = signed_candidate(num_cpus, &ctx);
     let ticks = azos_time::now().wrapping_sub(t0);
     let ns = ticks_to_ns(ticks);
-    // A set that is judged by a floor nothing could read.
-    if !matches!(candidate, azos_topology::signed::Candidate::Absent) && !super::config_auth::tail_writable() {
+    // A set judged by a floor nothing could read, a store that reads and holds a damaged floor, set or not, or a provisioned
+    // device whose floor is gone.
+    let present = !matches!(candidate, azos_topology::signed::Candidate::Absent);
+    let lost = match stored {
+        StoredFloor::At(_) => false,
+        StoredFloor::Unreadable => present || super::config_auth::tail_writable(),
+        StoredFloor::Unset => device.is_some(),
+    };
+    if lost {
         floor_unreadable();
     }
     let action = decide(policy, candidate);
@@ -265,11 +260,10 @@ fn signed_source(
             // Measured boot: CAPS.TOM as verified (it binds SCHED.TOM's hash).
             // SAFETY: `signed_candidate` read it into this buffer on the boot
             // hart, and nothing writes it after.
-            super::measure::topology(Some(unsafe { &(&*(&raw const CAPS_BUF))[..caps_len] }));
+            let caps = unsafe { &(&*(&raw const CAPS_BUF))[..caps_len] };
+            super::measure::topology(Some(caps));
             if let Some(c) = counter {
-                if c > floor {
-                    raise_topo_floor(floor, c);
-                }
+                super::floors::admit_topology(c, azos_topology::signed::floor_mark(caps));
             }
         }
         SourceAction::Builtin => {}
@@ -331,57 +325,34 @@ fn record(action: u8, detail: u32) {
     }
 }
 
-/// The topology counter floor (Kconfig `TOPOLOGY_FLOOR_SECTOR`): 0 when the
-/// tail is not usable or holds no valid record, as CONFIG.SIG v2 reads an
-/// absent device floor.
+/// The topology counter floor a signed set is held to, as `TOPOLOGY_FLOOR_REFUSE_UNREADABLE` judges the stored one.
 pub(crate) fn read_topo_floor() -> u64 {
-    if !super::config_auth::tail_writable() {
-        return 0;
-    }
-    let mut sector = [0u8; 512];
-    if crate::reserved_tail::read(azos_limits::TOPOLOGY_FLOOR_SECTOR as u32, &mut sector).is_err() {
-        return 0;
-    }
-    azos_topology::device_record::topo_floor_decode(&sector).unwrap_or(0)
+    stored_floor().judged_by(azos_limits::TOPOLOGY_FLOOR_REFUSE_UNREADABLE)
 }
 
-/// `Rule::Durability` `flush` of a floor that could not be read at all.
-const FLOOR_UNREADABLE: u64 = 2;
+/// The record in reserved tail sector `TOPOLOGY_FLOOR_SECTOR`.
+fn stored_floor() -> StoredFloor {
+    if !super::config_auth::tail_writable() {
+        return StoredFloor::Unreadable;
+    }
+    // Only the floor: the account secrets share the sector.
+    let mut sector = [0u8; azos_topology::device_record::TOPO_FLOOR_LEN];
+    let read = crate::reserved_tail::read(azos_limits::TOPOLOGY_FLOOR_SECTOR as u32, &mut sector);
+    StoredFloor::of(read.is_ok().then_some(&sector[..]))
+}
 
-/// The reserved tail is not ours (a partition or the filesystem reaches it,
-/// or its layout is unknown): the floor is 0 for this boot, which accepts any
-/// older validly signed set.
-/// Said on the console with the tail's verdict and recorded, so the symptom
-/// is diagnosable.
+/// The reserved tail is not ours (a partition or the filesystem reaches it, or its layout is unknown), or
+/// the floor sector does not read, holds no record or was erased.
 fn floor_unreadable() {
     let why = crate::reserved_tail::verdict();
-    azos_records::kwarn!("[TOPO] WARNING: topology counter floor unreadable (reserved tail: {:?}); \
-               the floor is 0 for this boot: an older signed topology is accepted", why);
-    azos_decision::record(
-        azos_decision::Rule::Durability, azos_decision::Verdict::Refuse,
-        super::config_auth::FLOOR_RECORD_TOPOLOGY, [0, 0, FLOOR_UNREADABLE],
-    );
-}
-
-/// Raise the floor to the counter of the topology just installed, and flush.
-/// A failed write leaves the old floor: an older signed topology stays
-/// acceptable until a later boot raises it (CONFIG.SIG v2's rule). A write the
-/// device cannot confirm durable (no cache control) is not claimed raised
-/// either: the boot goes on and a
-/// `Rule::Durability` record says so.
-fn raise_topo_floor(old: u64, new: u64) {
-    use azos_drv_api::block::Durability;
-    let rec = azos_topology::device_record::topo_floor_encode(new);
-    let wrote = super::config_auth::tail_writable()
-        && crate::reserved_tail::write(azos_limits::TOPOLOGY_FLOOR_SECTOR as u32, &rec).is_ok();
-    let verdict = if wrote { Durability::of(true, azos_drv_block::blkdev::flush()) } else { Durability::Failed };
-    match verdict {
-        Durability::Durable => kprintln!("[TOPO] topology counter floor raised {} -> {}", old, new),
-        Durability::Unconfirmed => super::config_auth::floor_unconfirmed(
-            super::config_auth::FLOOR_RECORD_TOPOLOGY, "[TOPO] topology", old, new),
-        Durability::Failed => azos_records::kwarn!("[TOPO] WARNING: topology counter floor NOT raised ({} -> {}): \
-                   the reserved tail write failed; an older signed topology stays acceptable", old, new),
+    if azos_limits::TOPOLOGY_FLOOR_REFUSE_UNREADABLE {
+        azos_records::kerr!("[TOPO] topology counter floor unreadable (reserved tail: {:?}): every signed topology is \
+                   refused until tools/sign/device_provision.py --set-topo-floor writes it again", why);
+    } else {
+        azos_records::kwarn!("[TOPO] WARNING: topology counter floor unreadable (reserved tail: {:?}); \
+                   the floor is 0 for this boot: an older signed topology is accepted", why);
     }
+    azos_decision::numbers::record_floor(FloorRecord::Topology, 0, 0, FloorWhy::Unreadable);
 }
 
 /// What the volume holds, installed into the topology slot if it passes:
@@ -482,14 +453,14 @@ fn signed_candidate(
         // The signed fill runs the install-time admission itself (`fill_signed`).
         Err(TryInitError::Fill(r)) => {
             if let SignedRefusal::Admission(e) = &r {
-                record_isolated_without_cpu(e, num_cpus);
+                record_undeclared_row(e, num_cpus);
             }
             Candidate::Refused(r)
         }
         Err(TryInitError::Check(r)) => Candidate::Refused(r),
         Err(TryInitError::Admission(e)) => {
             record_neverallow(&e);
-            record_isolated_without_cpu(&e, num_cpus);
+            record_undeclared_row(&e, num_cpus);
             Candidate::Refused(SignedRefusal::Admission(e))
         }
         Err(TryInitError::AlreadyInit) => {
@@ -784,6 +755,8 @@ fn admit_partitions(topo: &azos_topology::Topology<'static>, mode: Mode) -> Resu
         if azos_sched::timeprot::ON {
             kprintln!("[TP] {} time-protected row(s); flush mechanisms on this CPU: {:#x} (1 L1D, 2 branch), pad {} ns",
                 tp_rows, azos_arch::ARCH.time_protect_caps(), azos_sched::timeprot::PAD_NS);
+        } else if azos_limits::PREDICTOR_BARRIER_OPT_IN {
+            kprintln!("[TP] {} row(s) opt in to the predictor barrier; no L1D flush or pad (built without TIME_PROTECTION)", tp_rows);
         } else {
             azos_records::kwarn!("[TP] {} row(s) ask for time protection; this kernel is built without TIME_PROTECTION: none runs", tp_rows);
         }

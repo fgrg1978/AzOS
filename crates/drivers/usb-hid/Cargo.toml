@@ -29,3 +29,6 @@ azos_decision    = { workspace = true }
 canary-ring3-no-admission = []
 # The kernel takes an event word that names no interface for an event.
 canary-ring3-event-dev = []
+
+[lints]
+workspace = true

@@ -7,6 +7,6 @@
 2	crates/drivers/virtio/src/virtio/blk.rs	request headers and status bytes, in RAM
 4	crates/drivers/virtio/src/virtio/gpu.rs	virtqueue rings, in RAM
 2	crates/drivers/virtio/src/virtio/input.rs	event buffers, in RAM
-9	crates/drivers/virtio/src/virtio/mod.rs	virtqueue rings, in RAM
+10	crates/drivers/virtio/src/virtio/mod.rs	virtqueue rings, in RAM
 10	crates/drivers/virtio/src/virtio/pci.rs	a probe frame and its virtqueue, in RAM
 4	crates/drivers/virtio/src/virtio/snd.rs	virtqueue rings and status slots, in RAM

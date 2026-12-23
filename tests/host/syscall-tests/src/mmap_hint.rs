@@ -7,7 +7,7 @@
 // What each row pins, and its canary (a feature of this crate mirroring
 // azos_syscall's):
 //
-// * zig's `PageAllocator` (BusyBox's libc) grows its heap by 64 KiB slabs,
+// * zig's `PageAllocator` grows its heap by 64 KiB slabs,
 //   each a 124 KiB `mmap` at a hint just below the last slab, trimmed by
 //   `munmap` to the aligned 64 KiB. The slabs make one contiguous run in one
 //   region record. Canary `mmap-brk-apart-canary` (placed at the break, as

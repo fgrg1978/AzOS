@@ -6,6 +6,8 @@ pub const MIN_GEN_BITS: u32 = 16;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Layout {
     idx_bits: u32,
+    /// Bits of the word a reference may use: `idx_bits` of index, the rest generation.
+    bits: u32,
 }
 
 impl Layout {
@@ -16,13 +18,25 @@ impl Layout {
         } else {
             usize::BITS - (slots - 1).leading_zeros()
         };
-        Layout { idx_bits }
+        Layout { idx_bits, bits: u32::BITS }
     }
 
     /// One bit has to remain for the generation.
     pub const fn fixed(idx_bits: u32) -> Layout {
         assert!(idx_bits < u32::BITS, "a layout needs at least one generation bit");
-        Layout { idx_bits }
+        Layout { idx_bits, bits: u32::BITS }
+    }
+
+    /// The same index in a word of `bits` bits: a value past them names something else.
+    pub const fn within(self, bits: u32) -> Layout {
+        assert!(bits <= u32::BITS && self.idx_bits < bits, "a layout needs at least one generation bit");
+        Layout { idx_bits: self.idx_bits, bits }
+    }
+
+    /// Can this layout have packed `r`?
+    #[inline]
+    pub const fn holds(self, r: u32) -> bool {
+        (r as u64) >> self.bits == 0
     }
 
     #[inline]
@@ -32,7 +46,7 @@ impl Layout {
 
     #[inline]
     pub const fn gen_bits(self) -> u32 {
-        u32::BITS - self.idx_bits
+        self.bits - self.idx_bits
     }
 
     #[inline]
@@ -64,7 +78,13 @@ impl Layout {
     }
 }
 
-pub const SHM: Layout = Layout::fixed(8);
+/// 4096 memory objects, a million generations of each.
+pub const SHM: Layout = Layout::fixed(12);
+
+/// A descriptor of the machine's file table of `slots`. The values from bit 30 up are the directory trees' (`azos_caps::file_cap`).
+pub const fn file(slots: usize) -> Layout {
+    Layout::for_slots(slots).within(30)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SlotGen {

@@ -26,6 +26,7 @@ rangefinder-record-canary = []
 
 [dependencies]
 azos_abi           = { workspace = true }
+azos_cam_ring      = { workspace = true }
 azos_decision      = { workspace = true }
 azos_devif         = { workspace = true }
 azos_drv_base      = { workspace = true }

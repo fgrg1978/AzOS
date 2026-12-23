@@ -8,7 +8,7 @@ use core::fmt;
 
 use azos_abi::exit_note::code as es;
 
-use azos_arch_api::Frame;
+use super::Frame;
 use azos_syscall_api::services::{Cow, Demand, Disposition, FaultServices, KernelFault};
 
 /// Armed, the first kernel fault in the `SPAN` bytes before `resume` steps there. Anywhere else stays fatal.
@@ -153,12 +153,16 @@ pub fn page_fault<S: FaultServices<F>, F: Frame>(frame: &mut F) {
             };
             match S::demand(space, va, access) {
                 Demand::Resolved => return,
-                // At its Domain's limit, not a bad pointer. The note is `Limit(Pages)`. Canary `mm-quota-as-segv-canary`: a `Faulted(Segv)` death.
+                // At its Domain's limit, not a bad pointer. The note is `Limit(Pages)`. Canary `mm-quota-as-segv-canary`: a `Faulted(Access)` death.
                 Demand::QuotaRefused if !cfg!(feature = "mm-quota-as-segv-canary") => {
                     S::mm_quota(va);
                     kill_user::<S, F>(frame, es::LIMIT_PAGES);
                 }
                 Demand::QuotaRefused | Demand::No => {}
+            }
+            // A write to a leaf the write-back cleaned, where the CPU keeps no dirty state: set it and retry.
+            if write && S::dirty(space, va) {
+                return;
             }
             // Svade, or an aarch64 core without HAFDBS, does not set A. The leaf is valid, so COW and demand paging declined it. Set A and retry.
             if S::accessed(space, va) {
@@ -166,7 +170,7 @@ pub fn page_fault<S: FaultServices<F>, F: Frame>(frame: &mut F) {
             }
         }
         report_user_fault::<S, F>(frame, va, write);
-        kill_user::<S, F>(frame, es::FAULT_SEGV);
+        kill_user::<S, F>(frame, es::FAULT_ACCESS);
     }
     #[cfg(feature = "ktest")]
     if expected::take(frame) {

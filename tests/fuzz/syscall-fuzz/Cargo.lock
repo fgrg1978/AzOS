@@ -86,6 +86,7 @@ dependencies = [
  "azos_arch_api",
  "azos_common",
  "azos_limits_core",
+ "azos_percpu",
 ]
 
 [[package]]
@@ -363,6 +364,7 @@ dependencies = [
  "azos_fb",
  "azos_idl",
  "azos_limits",
+ "azos_percpu",
  "azos_personality",
  "azos_rings",
  "azos_topology",
@@ -413,6 +415,7 @@ name = "beh_test_drivers"
 version = "0.1.0"
 dependencies = [
  "azos_abi",
+ "azos_config",
  "azos_devif",
  "azos_limits",
  "azos_rings",
@@ -447,6 +450,7 @@ version = "0.1.0"
 dependencies = [
  "azos_common",
  "azos_limits",
+ "azos_rings",
 ]
 
 [[package]]
@@ -795,6 +799,7 @@ version = "0.1.0"
 dependencies = [
  "azos_abi",
  "azos_buzzer",
+ "azos_common",
  "azos_devif",
  "azos_drv_api",
  "azos_hwbus",
@@ -846,8 +851,11 @@ dependencies = [
 name = "syscall_test_irq"
 version = "0.1.0"
 dependencies = [
+ "azos_common",
  "azos_decision",
  "azos_irq_time_api",
+ "azos_limits_core",
+ "azos_percpu",
  "cap_test_sync",
 ]
 
@@ -864,6 +872,7 @@ dependencies = [
  "azos_decision",
  "azos_limits",
  "azos_memory_api",
+ "azos_percpu",
  "cap_test_sync",
  "syscall_test_arch",
 ]

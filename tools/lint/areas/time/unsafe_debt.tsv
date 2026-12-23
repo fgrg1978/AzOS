@@ -4,6 +4,6 @@
 # tools/lint/unsafe_core.tsv and their sites. Rows only shrink or go:
 # python3 tools/lint/unsafe_location.py --update-debt
 # path	sites
-crates/drivers/wdt/src/lib.rs	5
+crates/drivers/wdt/src/lib.rs	4
 kernel/src/boot/rtc.rs	1
 userspace/services/ptpd/src/main.rs	1

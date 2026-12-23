@@ -28,7 +28,7 @@
 //!
 //! ## Memory cost
 //!
-//! Stack-resident scratch: one `[CapSpec; MAX_CAPS_PER_TASK]` (~8 KB).
+//! Stack-resident scratch: one `[CapSpec; MAX_CAPS_PER_TASK_BUF]` (32 bytes an entry).
 //! That buffer accumulates the caps for the *current* task and is
 //! committed to the topology pool when the task's section ends.
 
@@ -40,13 +40,20 @@ use crate::types::{
     PolicySpec, Preemption, PrincipalKind, RestartPolicy, SchedConfig, PersonalityId, Topology,
     ActivitySpec, ActivityTrigger, Axis, LeaseFallback, AudioDir, AudioSpec, BootChainSpec, DisplaySpec, EffectKind, EnvelopeSpec, FieldbusKind,
     FieldbusSpec, IslandSpec, KeyPurpose, KeySource, KeySpec, MissionSpec, ModelSpec, NicSpec, NumaSpec, RtcSpec,
-    TsnSpec, UsbAuthorize, UsbSpec, UserSpec,
+    TsnSpec, UsbAuthorize, UsbSpec, UserSpec, DeviceAllowSpec, DEVICE_ALLOW_REASON_MAX, DEVICE_ALLOW_ROUTE_MAX,
 };
+use crate::minors::Minor;
 use crate::placement::{Host, PlaceSpec};
 use crate::AdmissionError;
 
+mod irq_thread;
 mod lex;
+mod pressure;
+use irq_thread::IrqThreadStage;
+use pressure::PressureStage;
 use lex::*;
+mod grant;
+pub use grant::{grant_keys, grant_reserved_keys, grant_takes_ops, perm_letters, task_endpoint_prefix, wake_grants, wake_source};
 
 /// Errors returned by the parser.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -86,8 +93,7 @@ pub enum ParseError {
     Admission(AdmissionError),
     /// Two tasks declare WRITE on the same motor — see [`motor_write_conflict`].
     MotorWriteConflict,
-    /// `format = 0` (a file older than 1.0), a second `format` or
-    /// `format_minor` line, or a `format_minor` before `format`.
+    /// `format = 0` (a file older than 1.0) or a second `format` line.
     UnsupportedFormat,
     /// `format = N` with N above [`CAPS_FORMAT_MAX`]: a major this reader
     /// does not read, refused at its line, before any row is decoded.
@@ -104,7 +110,7 @@ pub enum ParseError {
     /// domain than `azos_energy`'s fixed pools hold.
     TooManyEnergyEntries,
     /// A key this format reserves (`telemetry`, `tripwire`, `ttl`,
-    /// `dtb_sha256`, `raise_effect`), well formed, that no kernel reads yet:
+    /// `raise_effect`), well formed, that no kernel reads yet:
     /// refused, so a file never asks for something it would not get.
     Reserved,
     /// `raise_effect` names a class below the one the IDL declares for the
@@ -114,6 +120,13 @@ pub enum ParseError {
     /// `FOREIGN_DRIVERS_LX`): no server of the row's class could ever start,
     /// so the file is refused instead.
     ForeignDriversOff,
+    /// The build does not let the firmware supply the device tree (Kconfig `TOPOLOGY_FIRMWARE_DTB`).
+    DtbPosture,
+    /// `format = 1.6` written as a number: a TOML reader reads it as a float, and 1.10 as 1.1. The
+    /// version is a string, `format = "1.6"`.
+    FormatWriteAsString,
+    /// A package's row named a deferred row and may not take its place.
+    FillRefused(crate::install::FillWhy),
 }
 
 impl ParseError {
@@ -147,12 +160,15 @@ impl ParseError {
             ParseError::Reserved => (24, 0),
             ParseError::EffectLowered => (25, 0),
             ParseError::ForeignDriversOff => (26, 0),
+            ParseError::DtbPosture => (27, 0),
+            ParseError::FormatWriteAsString => (28, 0),
+            ParseError::FillRefused(why) => (29, why as u32),
         };
         error << 16 | value
     }
 }
 
-/// The major of the CAPS.TOML this parser reads: 1. The only format is 1.0;
+/// The major of the CAPS.TOML this parser reads: 1.
 /// a file with no `format = N` line is read as 1.0, `format = 0` is refused
 /// as older ([`ParseError::UnsupportedFormat`]) and a later major by name
 /// ([`ParseError::FormatTooNew`]). The SCHED.TOML keys carry no format: that
@@ -161,18 +177,49 @@ impl ParseError {
 /// `format` is the major of the `topology` surface ([`SURFACE`]).
 pub const CAPS_FORMAT_MAX: u8 = 1;
 
-/// The minor of [`CAPS_FORMAT_MAX`] this parser reads: `format_minor = N`
-/// after the `format` line, 0 when absent. A minor adds keys only (a section
-/// needs a new major). In a file of a newer minor an unknown key is refused
-/// like any other, unless its name starts with [`OPT_PREFIX`] and its value is
-/// one plain scalar: then it is skipped. Unknown sections, enum values and cap
-/// kinds stay refused. Minor 1: the value `start = "lazy"`. Minor 2: `[peer.NAME]`
-/// no longer takes `measurement`; a file of an older minor may still carry it
-/// ([`LEGACY_PEER_MEASUREMENT_BELOW`]) and it is dropped.
-pub const CAPS_FORMAT_MINOR: u16 = 2;
+/// The minor of [`CAPS_FORMAT_MAX`] this parser reads: the one `format = "major.minor"` carries, 0 for a
+/// bare `format = N`; the newest of [`Minor`], which lists each minor and what it adds.
+/// A minor adds keys only (a section needs a new major). In a file of a newer minor an unknown key is
+/// refused like any other, except when its name starts with [`OPT_PREFIX`] and its value is one plain
+/// scalar: then it is skipped. Unknown sections, enum values and cap kinds stay refused. A key of a
+/// minor above the file's is refused, never dropped ([`SAFE_ROW_MINOR`], [`REQUIRED_ROW_MINOR`], [`IMAGE_ROW_MINOR`], [`INSTALL_ROW_MINOR`], [`PRESSURE_SECTION_MINOR`], [`ACTUATOR_ROW_MINOR`], [`DEVICE_ALLOW_MINOR`], [`EARLY_FLOOR_MINOR`], [`IRQ_THREAD_MINOR`], [`NET_GRANT_MINOR`], [`CPU_SHARE_ROW_MINOR`]).
+pub const CAPS_FORMAT_MINOR: u16 = 30;
 
 /// The minor from which `measurement` in `[peer.NAME]` is an unknown key.
-pub const LEGACY_PEER_MEASUREMENT_BELOW: u16 = 2;
+pub const LEGACY_PEER_MEASUREMENT_BELOW: u16 = Minor::PeerMeasurement.number();
+
+/// The minor that introduced the task key `safe`; a file of an older minor carrying it is refused.
+pub const SAFE_ROW_MINOR: u16 = Minor::SafeKey.number();
+
+/// The minor that introduced the task key `required`; a file of an older minor carrying it is refused.
+pub const REQUIRED_ROW_MINOR: u16 = Minor::RequiredKey.number();
+
+/// The minor that introduced the task key `image`; a file of an older minor carrying it is refused.
+pub const IMAGE_ROW_MINOR: u16 = Minor::ImageKey.number();
+
+/// The minor that introduced the task keys `install` and `filled_by`; a file of an older minor carrying either is refused.
+pub const INSTALL_ROW_MINOR: u16 = Minor::InstallKeys.number();
+
+/// The minor that introduced the `[pressure_service]` section; a file of an older minor carrying it is refused.
+pub const PRESSURE_SECTION_MINOR: u16 = Minor::PressureSection.number();
+
+/// The minor that introduced the actuator class of a bus grant (`class`) and the periodic actuator keys
+/// (`period_us`, `stale_after_us`, `safe_op`); a file of an older minor carrying any of them is refused.
+pub const ACTUATOR_ROW_MINOR: u16 = Minor::ActuatorKeys.number();
+
+/// The minor that introduced the `[device_allow.NAME]` section; a file of an older minor carrying it is refused.
+pub const DEVICE_ALLOW_MINOR: u16 = Minor::DeviceAllow.number();
+/// The minor that introduced the binding key `floor_now`; a file of an older minor carrying it is refused.
+pub const EARLY_FLOOR_MINOR: u16 = Minor::EarlyFloor.number();
+
+/// The minor that introduced the `[irq_thread.CLASS]` section; a file of an older minor carrying it is refused.
+pub const IRQ_THREAD_MINOR: u16 = Minor::IrqThreads.number();
+
+/// The minor that introduced the grant kind `net`; a file of an older minor carrying it is refused.
+pub const NET_GRANT_MINOR: u16 = Minor::NetGrant.number();
+
+/// The minor that introduced the task keys `cpu_weight`, `cpu_max_us` and `cpu_period_us`; a file of an older minor carrying any is refused.
+pub const CPU_SHARE_ROW_MINOR: u16 = Minor::CpuShareKeys.number();
 
 /// The mark of a key a writer lets an older reader of the same major drop:
 /// one that grants, limits and trusts nothing, so a row means the same
@@ -228,6 +275,7 @@ pub const VERSION_OF: Version = Version::new(CAPS_FORMAT_MAX as u16, CAPS_FORMAT
 /// format = 1
 /// device = "1b5a0a5b3f7d6a54263091faf0027124"   # 16 bytes, hex
 /// counter = 2                                     # >= 1
+/// floor_now = true                                # optional; needs counter
 /// sched_sha256 = "<64 hex>"                       # SHA-256 of SCHED.TOML
 /// ```
 ///
@@ -236,22 +284,50 @@ pub const VERSION_OF: Version = Version::new(CAPS_FORMAT_MAX as u16, CAPS_FORMAT
 /// the loader's policy (`crate::signed`), not the parser's.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Binding {
-    /// `format = N` (1 when the line is absent): the major.
+    /// Major of `format` (1 when absent).
     pub format: u8,
-    /// `format_minor = N` (0 when the line is absent).
+    /// Minor of `format` (0 when absent, including the legacy spelling).
     pub minor: u16,
     /// `device = "<32 hex>"`.
     pub device: Option<[u8; crate::device_record::DEVICE_ID_LEN]>,
     /// `counter = N`, never 0.
     pub counter: Option<u64>,
+    /// `floor_now = true`: the signed file asks for the counter floor to rise when it is admitted, not at boot-good.
+    pub floor_now: bool,
     /// `sched_sha256 = "<64 hex>"`.
     pub sched_sha256: Option<[u8; 32]>,
+    /// Explicit source of the device tree, if declared.
+    pub dtb: Option<DtbSource>,
+}
+
+/// The signed topology's device tree source.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DtbSource {
+    /// Device tree embedded in the signed image.
+    Image,
+    /// Device tree supplied by firmware.
+    Firmware,
+}
+
+impl DtbSource {
+    /// The spelling in the topology header.
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Image => "image",
+            Self::Firmware => "firmware",
+        }
+    }
 }
 
 /// Read only the top-level lines of a CAPS.TOML (those before its first
 /// section): `format` and the [`Binding`] keys. Run on verified bytes, before
 /// SCHED.TOML is parsed: the loader needs `sched_sha256` to authenticate it.
 pub fn parse_binding(input: &[u8]) -> Result<Binding, ParseError> {
+    parse_binding_for_posture(input, !azos_limits::TOPOLOGY_FIRMWARE_DTB)
+}
+
+/// [`parse_binding`] with an explicit policy: `hardened` refuses `dtb = firmware`.
+pub fn parse_binding_for_posture(input: &[u8], hardened: bool) -> Result<Binding, ParseError> {
     let mut b = Binding { format: 1, ..Binding::default() };
     let mut declared = Declared::default();
     let mut rest: &[u8] = input;
@@ -269,7 +345,7 @@ pub fn parse_binding(input: &[u8]) -> Result<Binding, ParseError> {
         if parse_section_line(effective)?.is_some() {
             break;
         }
-        top_level_line(effective, &mut b, &mut declared)?;
+        top_level_line(effective, &mut b, &mut declared, hardened)?;
     }
     Ok(b)
 }
@@ -278,39 +354,33 @@ pub fn parse_binding(input: &[u8]) -> Result<Binding, ParseError> {
 #[derive(Clone, Copy, Default)]
 struct Declared {
     format: bool,
-    minor: bool,
 }
 
-/// One line before the first section of a CAPS.TOML: `format = N` (once, the
-/// major this parser reads), `format_minor = N` (once, after it), or a
-/// [`Binding`] key (once). Any other key is an unknown key, and nothing may
+/// One line before the first section of a CAPS.TOML: `format = N` or `format = "N.M"` (once, the
+/// major this parser reads), or a [`Binding`] key (once). Any other key is an unknown key, and nothing may
 /// come before the `format` line.
-fn top_level_line(line: &[u8], b: &mut Binding, declared: &mut Declared) -> Result<(), ParseError> {
-    if let Some(n) = parse_version_line(line, b"format")? {
+fn top_level_line(line: &[u8], b: &mut Binding, declared: &mut Declared, hardened: bool) -> Result<(), ParseError> {
+    if let Some((n, minor)) = parse_format_line(line)? {
         if declared.format || n == 0 {
             return Err(ParseError::UnsupportedFormat);
         }
         if n > CAPS_FORMAT_MAX as u64 && !cfg!(feature = "topo-major-newer-canary") {
             let major = u16::try_from(n).unwrap_or(u16::MAX);
-            return Err(ParseError::FormatTooNew(FormatError { surface: SURFACE, reader: VERSION_OF, record: Version::new(major, 0) }));
+            return Err(ParseError::FormatTooNew(FormatError { surface: SURFACE, reader: VERSION_OF, record: Version::new(major, minor.unwrap_or(0)) }));
         }
         b.format = n.min(u8::MAX as u64) as u8;
         declared.format = true;
-        return Ok(());
-    }
-    if let Some(n) = parse_version_line(line, b"format_minor")? {
-        if !declared.format || declared.minor {
-            return Err(ParseError::UnsupportedFormat);
-        }
-        b.minor = u16::try_from(n).map_err(|_| ParseError::BadValue)?;
-        declared.minor = true;
+        b.minor = minor.unwrap_or(0);
         return Ok(());
     }
     let Ok((key, after)) = take_ident(line) else {
         return Err(ParseError::UnknownField);
     };
-    if key != b"device" && key != b"counter" && key != b"sched_sha256" && key != b"dtb_sha256" {
+    if key != b"device" && key != b"counter" && key != b"sched_sha256" && key != b"dtb" && key != b"tpm_anchor" && key != b"floor_now" {
         return unknown_key(line, b);
+    }
+    if key == b"floor_now" && !Minor::EarlyFloor.read_by(b.minor) {
+        return Err(ParseError::UnknownField);
     }
     let after = skip_inline_ws(after);
     if !after.starts_with(b"=") {
@@ -332,13 +402,26 @@ fn top_level_line(line: &[u8], b: &mut Binding, declared: &mut Declared) -> Resu
             }
             b.counter = Some(n);
         }
-        b"dtb_sha256" => {
-            let (v, tail) = parse_quoted_string(after, 64)?;
-            if !skip_inline_ws(tail).is_empty() {
+        b"tpm_anchor" => return Err(ParseError::Reserved),
+        b"floor_now" => {
+            let Some(tail) = strip_prefix(after, b"true") else {
+                return Err(ParseError::BadValue);
+            };
+            if b.floor_now || !skip_inline_ws(tail).is_empty() {
                 return Err(ParseError::BadValue);
             }
-            parse_hex::<32>(v)?;
-            return reserved();
+            b.floor_now = true;
+        }
+        b"dtb" => {
+            if b.dtb.is_some() {
+                return Err(ParseError::BadValue);
+            }
+            b.dtb = Some(match quoted_only(after, 8).unwrap_or(after) {
+                b"image" => DtbSource::Image,
+                b"firmware" if !hardened => DtbSource::Firmware,
+                b"firmware" => return Err(ParseError::DtbPosture),
+                _ => return Err(ParseError::UnknownEnumValue),
+            });
         }
         _ => {
             let (v, tail) = parse_quoted_string(after, 64)?;
@@ -517,6 +600,7 @@ enum Kind8 {
     User,
     Key,
     Mission,
+    PressureService,
     BootChain,
     Island,
     Activity,
@@ -527,11 +611,13 @@ enum Kind8 {
     Model,
     Usb,
     Geofence,
+    DeviceAllow,
+    IrqThread,
 }
 
 impl Kind8 {
     /// The `[kind.NAME]` sections: the word before the dot.
-    const NAMED: [(&'static [u8], Kind8); 14] = [
+    const NAMED: [(&'static [u8], Kind8); 16] = [
         (b"tsn.", Kind8::Tsn),
         (b"fieldbus.", Kind8::Fieldbus),
         (b"audio.", Kind8::Audio),
@@ -546,14 +632,29 @@ impl Kind8 {
         (b"nic.", Kind8::Nic),
         (b"model.", Kind8::Model),
         (b"usb.", Kind8::Usb),
+        (b"device_allow.", Kind8::DeviceAllow),
+        (b"irq_thread.", Kind8::IrqThread),
     ];
 }
+
+/// The section name a later federation design takes for foreign issuers.
+/// Reserved with no fields: any `[[issuer]]` is refused as [`ParseError::Reserved`].
+const ISSUER_SECTION: &[u8] = b"[[issuer]]";
 
 /// If `line` is a section header `[...]`, return the parsed Section.
 fn parse_section_line(line: &[u8]) -> Result<Option<Section<'_>>, ParseError> {
     let trimmed = skip_inline_ws(line);
     if trimmed.is_empty() || trimmed[0] != b'[' {
         return Ok(None);
+    }
+    if let Some(rest) = strip_prefix(trimmed, ISSUER_SECTION) {
+        let tail = skip_inline_ws(rest);
+        if tail.is_empty() || tail[0] == b'#' {
+            if cfg!(feature = "issuer-accept-canary") {
+                return Ok(Some(Section::Operator));
+            }
+            return Err(ParseError::Reserved);
+        }
     }
     // Find closing ']' on the same line.
     let body = &trimmed[1..];
@@ -635,8 +736,12 @@ fn parse_section_line(line: &[u8]) -> Result<Option<Section<'_>>, ParseError> {
         Ok(Some(Section::Firewall(row_name(name)?)))
     } else if let Some((kind, name)) = Kind8::NAMED.iter().find_map(|(w, k)| strip_prefix(inner, w).map(|n| (*k, n))) {
         Ok(Some(Section::V8(kind, row_name(name)?)))
+    } else if trim_trailing_ws(inner) == b"storage" || inner.starts_with(b"image.") {
+        Err(ParseError::Reserved)
     } else if trim_trailing_ws(inner) == b"mission" {
         Ok(Some(Section::V8(Kind8::Mission, &[])))
+    } else if trim_trailing_ws(inner) == b"pressure_service" {
+        Ok(Some(Section::V8(Kind8::PressureService, &[])))
     } else if trim_trailing_ws(inner) == b"rtc" {
         Ok(Some(Section::V8(Kind8::Rtc, &[])))
     } else if trim_trailing_ws(inner) == b"geofence" {
@@ -769,6 +874,8 @@ fn cap_spec_from_inline<'a>(
     // The ops of a kernel-hosted interface the grant is limited to (bit n = the
     // op numbered n); absent, every op.
     let mut ops: Option<u64> = None;
+    // `class = "actuator"`: the device behind an I2C or SPI grant moves something in the world.
+    let mut actuator = false;
     // Reserved keys, well formed: refused once the whole grant is known.
     let mut tripwire = false;
     let mut thaws: Option<&'a [u8]> = None;
@@ -828,6 +935,11 @@ fn cap_spec_from_inline<'a>(
                 };
                 transfer = Some(b);
             }
+            "class" => match v {
+                InlineValue::Str(word) if **word == *b"actuator" => actuator = true,
+                InlineValue::Str(_) => return Err(ParseError::UnknownEnumValue),
+                _ => return Err(ParseError::TypeMismatch),
+            },
             "ops" => {
                 // 0 would read as "no op" and mean "every op": refused.
                 match v {
@@ -854,12 +966,7 @@ fn cap_spec_from_inline<'a>(
     let wake = match thaws {
         None => None,
         Some(root) => {
-            let t = target.as_bytes();
-            let source = match kind {
-                CapKind::Device if t.starts_with(b"irq.") || t.starts_with(b"msi.") => crate::types::WakeKind::Irq,
-                CapKind::MemObj if t == b"input.events" => crate::types::WakeKind::Input,
-                _ => return Err(ParseError::BadValue),
-            };
+            let source = wake_source(kind, target.as_bytes()).ok_or(ParseError::BadValue)?;
             if !azos_limits::SUSPEND_FREEZER {
                 return Err(ParseError::Unsupported);
             }
@@ -875,27 +982,31 @@ fn cap_spec_from_inline<'a>(
     if kind == CapKind::Endpoint && target.as_str().strip_prefix("motor").is_some_and(|r| r.is_empty() || r.starts_with('.')) {
         return Err(ParseError::UnknownEnumValue);
     }
-    // A node that is not a directory tree is a launch grant: EXEC on one image
-    // or on one package. Anything else would be seeded to nothing at boot.
+    // A node that is not a directory tree is a launch grant (EXEC on one image or one package) or a swap grant
+    // (`swap.NAME`, WRITE alone). Anything else would be seeded to nothing at boot.
     if kind == CapKind::Node
         && !target.as_bytes().starts_with(b"/")
-        && (perms != CapPerms::EXEC || azos_abi::cap::launch_name::parse(target.as_bytes()).is_none())
+        && !azos_abi::cap::node_grant_ok(target.as_str(), perms, transfer.unwrap_or(false))
     {
         return Err(ParseError::BadValue);
     }
     let transfer = transfer.unwrap_or(false);
-    // A mask of ops names the ops of an interface the kernel hosts. A task's
-    // endpoint (`endpoint.<name>`) has no op table the kernel could hold a
-    // call to, and any other kind's `OP_MASK` is a mask of op classes: neither
-    // is spelled this way.
+    if kind == CapKind::Net && (perms != CapPerms::RW || transfer || azos_abi::net::grant::parse(target.as_bytes()).is_none()) {
+        return Err(ParseError::BadValue);
+    }
     let ops = ops.unwrap_or(0);
-    if ops != 0 && (kind != CapKind::Endpoint || target.as_str().starts_with("endpoint.")) {
+    if ops != 0 && !grant_takes_ops(kind, target.as_bytes()) {
         return Err(ParseError::BadValue);
     }
     if is_reserved {
         reserved()?;
     }
-    Ok((CapSpec { kind, perms, target, transfer, ops }, wake))
+    let spec = CapSpec { kind, perms, target, transfer, actuator, ops };
+    // The class names a device the bus proxy can tell apart: a grant of anything else has none to mark.
+    if actuator && !spec.is_bus_device() {
+        return Err(ParseError::BadValue);
+    }
+    Ok((spec, wake))
 }
 
 pub(crate) fn parse_cap_kind(s: &[u8]) -> Result<CapKind, ParseError> {
@@ -905,7 +1016,8 @@ pub(crate) fn parse_cap_kind(s: &[u8]) -> Result<CapKind, ParseError> {
     // names `irq.<N>`, `mmio.<index>`, `ioport.<first>.<count>` or `nicq.<...>`; a
     // `node` row an absolute directory tree (`/fat`) or an image name
     // (`TOOLBOX.ELF`, perm `exec`); a `memobj` row `stream.<name>`; a `domain`
-    // row `tasks`; a `log` row `trace`; an
+    // row `tasks`; a `log` row `trace`; a `net` row the objects it makes
+    // (`connect+listen+dgram`, `azos_abi::net::grant`); an
     // `endpoint` row `endpoint.<name>` (a task-hosted endpoint) or
     // `<iface>[.<resource>]` (an interface the kernel hosts, `azos_devif`).
     // A kind this parser accepts but the seeder drops lets a topology ask for a
@@ -920,6 +1032,7 @@ pub(crate) fn parse_cap_kind(s: &[u8]) -> Result<CapKind, ParseError> {
         "node" => CapKind::Node,
         "device" => CapKind::Device,
         "log" => CapKind::Log,
+        "net" => CapKind::Net,
         _ => return Err(ParseError::UnknownEnumValue),
     };
     Ok(k)
@@ -939,6 +1052,7 @@ pub fn cap_kind_word(kind: CapKind) -> Option<&'static str> {
         CapKind::Node => "node",
         CapKind::Device => "device",
         CapKind::Log => "log",
+        CapKind::Net => "net",
         _ => return None,
     })
 }
@@ -946,15 +1060,9 @@ pub fn cap_kind_word(kind: CapKind) -> Option<&'static str> {
 fn parse_cap_perms(s: &[u8]) -> Result<CapPerms, ParseError> {
     let mut p = CapPerms::NONE;
     for &b in s {
-        p = match b {
-            b'r' | b'R' => p.union(CapPerms::READ),
-            b'w' | b'W' => p.union(CapPerms::WRITE),
-            b'x' | b'X' => p.union(CapPerms::EXEC),
-            b'd' | b'D' => p.union(CapPerms::DUP),
-            b't' | b'T' => p.union(CapPerms::TRANSFER),
-            b'm' | b'M' => p.union(CapPerms::MAP),
-            _ => return Err(ParseError::UnknownEnumValue),
-        };
+        let lower = b.to_ascii_lowercase();
+        let &(_, right) = perm_letters().iter().find(|(l, _)| *l == lower).ok_or(ParseError::UnknownEnumValue)?;
+        p = p.union(right);
     }
     Ok(p)
 }
@@ -966,16 +1074,9 @@ fn parse_cap_perms(s: &[u8]) -> Result<CapPerms, ParseError> {
 /// Maximum caps in the per-task scratch buffer. The topology pool is bounded
 /// separately, to `MAX_CAPS_TOTAL`.
 ///
-/// **Imported, not restated.** This was `= 256` with a comment
-/// saying it "matches `azos_caps::cap::MAX_CAPS_PER_TASK`" — a comment
-/// holding an invariant that nothing checked, and which was already false for
-/// the embedded (32) and fleet (512) profiles, since both this and `ipc`'s
-/// copy ignored the `config/limits/Kconfig.limits` value they claimed to track. A scratch
-/// buffer smaller than the cap table it mirrors rejects valid topologies;
-/// larger, it wastes stack. `types.rs` in this same crate was already
-/// importing `MAX_TASKS`/`MAX_CAPS_TOTAL` from `azos_limits` — this now
-/// joins them.
-const MAX_CAPS_PER_TASK_BUF: usize = azos_limits::MAX_CAPS_PER_TASK;
+/// A row takes what a task's table holds, and never more than 512: the buffer
+/// is on the stack.
+const MAX_CAPS_PER_TASK_BUF: usize = if azos_limits::MAX_CAPS_PER_TASK < 512 { azos_limits::MAX_CAPS_PER_TASK } else { 512 };
 
 /// The later keys of the `[task.NAME]` row being read;
 /// applied to the row when it is committed.
@@ -988,14 +1089,27 @@ struct TaskExt<'a> {
     security_boundary: bool,
     partition_id: u16,
     time_protection: bool,
+    trust_class: Option<u8>,
+    cpu_weight: Option<u16>,
+    cpu_max_us: Option<u32>,
+    cpu_period_us: Option<u32>,
     mem_pages_max: u32,
     auditor: bool,
     /// `export_decisions`, once per row.
     export_decisions: Option<bool>,
+    nodump: Option<bool>,
     lazy: bool,
+    safe: bool,
+    image: Option<MaybeStr<'a>>,
+    install: Option<crate::types::InstallMode>,
+    filled_by: Option<crate::types::FilledBy<'a>>,
+    required: bool,
     receives: [MaybeStr<'a>; crate::types::MAX_IMPORTS],
     receives_len: usize,
     receives_dir: bool,
+    period_us: Option<u32>,
+    stale_after_us: Option<u32>,
+    safe_op: Option<MaybeStr<'a>>,
     /// The row's `thaws` grants: kind, the row named, the grant's target.
     thaws: [(crate::types::WakeKind, MaybeStr<'a>, MaybeStr<'a>); THAWS_PER_ROW],
     thaws_len: usize,
@@ -1016,13 +1130,26 @@ impl Default for TaskExt<'_> {
             security_boundary: false,
             partition_id: 0,
             time_protection: false,
+            trust_class: None,
+            cpu_weight: None,
+            cpu_max_us: None,
+            cpu_period_us: None,
             mem_pages_max: 0,
             auditor: false,
             export_decisions: None,
+            nodump: None,
             lazy: false,
+            safe: false,
+            image: None,
+            install: None,
+            filled_by: None,
+            required: false,
             receives: [MaybeStr::from_bytes(&[]); crate::types::MAX_IMPORTS],
             receives_len: 0,
             receives_dir: false,
+            period_us: None,
+            stale_after_us: None,
+            safe_op: None,
             thaws: [(crate::types::WakeKind::Irq, MaybeStr::from_bytes(&[]), MaybeStr::from_bytes(&[])); THAWS_PER_ROW],
             thaws_len: 0,
             closure: [MaybeStr::from_bytes(&[]); crate::types::WAKE_CLOSURE_MAX],
@@ -1032,10 +1159,25 @@ impl Default for TaskExt<'_> {
 }
 
 impl<'a> TaskExt<'a> {
+    fn periodic_declared(&self) -> bool {
+        self.stale_after_us.is_some() || self.safe_op.is_some()
+    }
+
     fn commit(self, topology: &mut Topology<'a>) -> Result<(), ParseError> {
         topology.set_last_task_receives(&self.receives[..self.receives_len]).map_err(ParseError::Admission)?;
         if !cfg!(feature = "receives-dir-skipped-canary") {
             topology.set_last_task_receives_dir(self.receives_dir);
+        }
+        // `stale_after_us` and `safe_op` come together and with the row's `period_us`: a safe state with no period, or a
+        // stale bound with no safe state, is no row. A period alone is the real-time profile's.
+        match (self.stale_after_us, self.safe_op) {
+            (None, None) => {}
+            (Some(stale_after_us), Some(safe_op)) => {
+                let period_us = self.period_us.ok_or(ParseError::MissingField)?;
+                let spec = crate::types::PeriodicSpec { period_us, stale_after_us, safe_op };
+                topology.set_last_task_periodic(spec).map_err(ParseError::Admission)?;
+            }
+            _ => return Err(ParseError::MissingField),
         }
         topology.set_last_task_shadow(self.shadow);
         topology.set_last_task_isolated(self.isolated);
@@ -1043,14 +1185,30 @@ impl<'a> TaskExt<'a> {
         topology.set_last_task_principal(self.principal);
         topology.set_last_task_mem_pages_max(self.mem_pages_max);
         topology.set_last_task_auditor(self.auditor);
+        topology.set_last_task_required(self.required);
         topology.set_last_task_export_decisions(self.export_decisions == Some(true));
+        topology.set_last_task_nodump(self.nodump == Some(true));
         if self.lazy {
             topology.set_last_task_lazy().map_err(ParseError::Admission)?;
+        }
+        if self.safe {
+            topology.set_last_task_safe().map_err(ParseError::Admission)?;
+        }
+        if let Some(path) = self.image {
+            topology.set_last_task_image(path).map_err(ParseError::Admission)?;
+        }
+        if self.install.is_some() || self.filled_by.is_some() {
+            topology
+                .set_last_task_install(self.install.unwrap_or(crate::types::InstallMode::Required), self.filled_by)
+                .map_err(ParseError::Admission)?;
         }
         // A partition id on a row that is no security boundary is refused
         // here, not when the key is read: the keys come in any order.
         if !topology.set_last_task_boundary(self.security_boundary, self.partition_id)
             || !topology.set_last_task_time_protection(self.time_protection)
+            || !topology.set_last_task_trust_class(self.trust_class.unwrap_or(0))
+            || !topology.set_last_task_cpu_weight(self.cpu_weight.unwrap_or(0))
+            || !topology.set_last_task_cpu_max(self.cpu_max_us.unwrap_or(0), self.cpu_period_us)
         {
             return Err(ParseError::Admission(AdmissionError::BadRow(crate::RowKind::Task)));
         }
@@ -1074,6 +1232,42 @@ impl<'a> TaskExt<'a> {
 pub fn parse_caps<'a>(
     input: &'a [u8],
     topology: &mut Topology<'a>,
+) -> Result<(), ParseError> {
+    parse_caps_with(input, topology, None)
+}
+
+/// [`parse_caps`] for a package's rows: a row named like a deferred row of `topology` takes its
+/// place when `fill` is the one its `filled_by` names and the row stays inside it
+/// ([`Topology::finish_fill`]); any other repeated name is refused as before.
+pub fn parse_caps_filling<'a>(
+    input: &'a [u8],
+    topology: &mut Topology<'a>,
+    fill: &crate::install::Fill<'_>,
+) -> Result<(), ParseError> {
+    parse_caps_with(input, topology, Some(fill))
+}
+
+/// The row of `topology` the task `name` would fill.
+fn fill_target<'a>(topology: &Topology<'a>, fill: Option<&crate::install::Fill<'_>>, name: MaybeStr<'a>) -> Option<usize> {
+    fill?;
+    topology.tasks().iter().position(|t| t.name == name && t.install == crate::types::InstallMode::Deferred && !t.filled)
+}
+
+fn finish_fill_row(
+    topology: &mut Topology<'_>,
+    fill: Option<&crate::install::Fill<'_>>,
+    slot: Option<usize>,
+    name: &[u8],
+) -> Result<(), ParseError> {
+    let (Some(fill), Some(slot)) = (fill, slot) else { return Ok(()) };
+    let digest = (fill.digest_of)(name).ok_or(ParseError::FillRefused(crate::install::FillWhy::Filler))?;
+    topology.finish_fill(slot, fill.signer, &digest).map_err(ParseError::FillRefused)
+}
+
+fn parse_caps_with<'a>(
+    input: &'a [u8],
+    topology: &mut Topology<'a>,
+    fill: Option<&crate::install::Fill<'_>>,
 ) -> Result<(), ParseError> {
     topology.parsed = true;
     let mut current_section: Option<Section<'_>> = None;
@@ -1137,15 +1331,25 @@ pub fn parse_caps<'a>(
         if let Some(section) = parse_section_line(effective)? {
             // Commit previous task before switching.
             if let Some(name) = current_task_name.take() {
-                topology
-                    .push_task_profiled(
+                let slot = fill_target(topology, fill, name);
+                let pushed = if slot.is_some() {
+                    topology.push_task_filling(
                         name,
                         current_task_class,
                         current_task_priority,
                         &current_task_caps[..current_task_caps_len],
                         current_task_profile,
                     )
-                    .map_err(ParseError::Admission)?;
+                } else {
+                    topology.push_task_profiled(
+                        name,
+                        current_task_class,
+                        current_task_priority,
+                        &current_task_caps[..current_task_caps_len],
+                        current_task_profile,
+                    )
+                };
+                pushed.map_err(ParseError::Admission)?;
                 topology.set_last_task_mem_pages(current_task_mem_pages);
                 topology.set_last_task_mem_locked(current_task_mem_locked);
                 topology.set_last_task_sqpoll_idle_ms(current_task_sqpoll_idle_ms);
@@ -1180,6 +1384,7 @@ pub fn parse_caps<'a>(
                 {
                     return Err(ParseError::BadValue);
                 }
+                finish_fill_row(topology, fill, slot, name.as_bytes())?;
                 current_task_mem_huge_mib = 0;
                 current_task_restart = RestartPolicy::OnFailure;
                 current_task_mem_pages = 0;
@@ -1221,7 +1426,16 @@ pub fn parse_caps<'a>(
                     current_task_name = None;
                     current_row = RowStage::open(section);
                 }
-                Section::V8(..) => {
+                Section::V8(kind, _) => {
+                    let too_new = match kind {
+                        Kind8::PressureService => binding.minor < PRESSURE_SECTION_MINOR,
+                        Kind8::DeviceAllow => binding.minor < DEVICE_ALLOW_MINOR,
+                        Kind8::IrqThread => binding.minor < IRQ_THREAD_MINOR,
+                        _ => false,
+                    };
+                    if too_new {
+                        return Err(ParseError::UnknownSection);
+                    }
                     current_task_name = None;
                     current_row = RowStage::open(section);
                 }
@@ -1248,9 +1462,7 @@ pub fn parse_caps<'a>(
                     current_signer = Some(SignerStage::new(MaybeStr::from_bytes(name)));
                 }
                 Section::Class(_) | Section::Sched | Section::Energy | Section::EnergyDomain => {
-                    // CAPS.TOML doesn't own these sections — silently
-                    // skip; SCHED.TOML parser will pick them up.
-                    current_task_name = None;
+                    return Err(ParseError::UnknownSection);
                 }
                 Section::Operator => {
                     // CAPS.TOML DOES own this one — it is a capability-
@@ -1265,8 +1477,8 @@ pub fn parse_caps<'a>(
         }
 
         // Otherwise it's a kv line within a section. A key the section does
-        // not know ends at `unknown_key`, which skips it only in a file of a
-        // newer minor and only when it carries no authority.
+        // not know ends at `unknown_key`, which permits only the legacy
+        // split-header extension namespace.
         let kv = match current_section {
             Some(Section::Task(_)) => handle_task_kv(
                 &mut rest,
@@ -1296,19 +1508,19 @@ pub fn parse_caps<'a>(
             Some(Section::Operator) => handle_operator_kv(effective, topology),
             Some(Section::Pipeline(_)) => match current_pipeline.as_mut() {
                 Some((_, kb)) => handle_pipeline_kv(effective, kb),
-                None => Ok(()),
+                None => Err(ParseError::UnknownSection),
             },
             Some(Section::Device(_)) => match current_device.as_mut() {
                 Some((spec, has_match)) => handle_device_kv(effective, spec, has_match),
-                None => Ok(()),
+                None => Err(ParseError::UnknownSection),
             },
             Some(Section::Signer(_)) => match current_signer.as_mut() {
                 Some(st) => st.kv(effective),
-                None => Ok(()),
+                None => Err(ParseError::UnknownSection),
             },
             Some(Section::Peer(_)) => match current_peer.as_mut() {
                 Some(st) => st.kv(effective),
-                None => Ok(()),
+                None => Err(ParseError::UnknownSection),
             },
             Some(
                 Section::Policy(_)
@@ -1324,13 +1536,12 @@ pub fn parse_caps<'a>(
                 | Section::V8(..),
             ) => match current_row.as_mut() {
                 Some(r) => r.kv(effective),
-                None => Ok(()),
+                None => Err(ParseError::UnknownSection),
             },
             // `format = N` before the first section: once, and only the
             // major this parser reads.
-            None => top_level_line(effective, &mut binding, &mut declared),
-            // KV outside a recognised section is ignored.
-            _ => Ok(()),
+            None => top_level_line(effective, &mut binding, &mut declared, !azos_limits::TOPOLOGY_FIRMWARE_DTB),
+            _ => Err(ParseError::UnknownSection),
         };
         match kv {
             Err(ParseError::UnknownField) if current_section.is_some() => {
@@ -1338,19 +1549,54 @@ pub fn parse_caps<'a>(
             }
             r => r?,
         }
+        if (current_task_ext.safe && !Minor::SafeKey.read_by(binding.minor))
+            || (current_task_ext.required && !Minor::RequiredKey.read_by(binding.minor))
+            || (current_task_ext.nodump.is_some() && !Minor::TaskNodump.read_by(binding.minor))
+        {
+            return Err(ParseError::UnknownField);
+        }
+        if (current_task_ext.cpu_weight.is_some() || current_task_ext.cpu_max_us.is_some() || current_task_ext.cpu_period_us.is_some())
+            && binding.minor < CPU_SHARE_ROW_MINOR
+        {
+            return Err(ParseError::UnknownField);
+        }
+        if current_task_ext.image.is_some() && binding.minor < IMAGE_ROW_MINOR {
+            return Err(ParseError::UnknownField);
+        }
+        if (current_task_ext.install.is_some() || current_task_ext.filled_by.is_some()) && binding.minor < INSTALL_ROW_MINOR {
+            return Err(ParseError::UnknownField);
+        }
+        if (current_task_ext.periodic_declared() || current_task_caps[..current_task_caps_len].iter().any(|c| c.actuator))
+            && binding.minor < ACTUATOR_ROW_MINOR
+        {
+            return Err(ParseError::UnknownField);
+        }
+        if binding.minor < NET_GRANT_MINOR && current_task_caps[..current_task_caps_len].iter().any(|c| c.kind == CapKind::Net) {
+            return Err(ParseError::UnknownEnumValue);
+        }
     }
 
     // Commit the last task.
     if let Some(name) = current_task_name {
-        topology
-            .push_task_profiled(
+        let slot = fill_target(topology, fill, name);
+        let pushed = if slot.is_some() {
+            topology.push_task_filling(
                 name,
                 current_task_class,
                 current_task_priority,
                 &current_task_caps[..current_task_caps_len],
                 current_task_profile,
             )
-            .map_err(ParseError::Admission)?;
+        } else {
+            topology.push_task_profiled(
+                name,
+                current_task_class,
+                current_task_priority,
+                &current_task_caps[..current_task_caps_len],
+                current_task_profile,
+            )
+        };
+        pushed.map_err(ParseError::Admission)?;
         topology.set_last_task_mem_pages(current_task_mem_pages);
         topology.set_last_task_mem_locked(current_task_mem_locked);
         topology.set_last_task_sqpoll_idle_ms(current_task_sqpoll_idle_ms);
@@ -1378,6 +1624,7 @@ pub fn parse_caps<'a>(
         {
             return Err(ParseError::BadValue);
         }
+        finish_fill_row(topology, fill, slot, name.as_bytes())?;
     }
     if let Some((name, kb)) = current_pipeline {
         topology.push_pipeline(name, kb.div_ceil(4)).map_err(ParseError::Admission)?;
@@ -1406,23 +1653,37 @@ pub fn parse_caps<'a>(
     Ok(())
 }
 
-/// `Some(N)` for a `NAME = N` line (`format`, `format_minor`), `None` for
-/// any other key. A value that is not an unsigned integer with nothing after
-/// it is refused.
-fn parse_version_line(line: &[u8], name: &[u8]) -> Result<Option<u64>, ParseError> {
+/// Read `format = "N.M"` (a string: a number would be a float, and 1.10 would read as 1.1) or the
+/// bare major `format = N`. `format = N.M` without the quotes is [`ParseError::FormatWriteAsString`].
+fn parse_format_line(line: &[u8]) -> Result<Option<(u64, Option<u16>)>, ParseError> {
     let Ok((key, after)) = take_ident(line) else { return Ok(None) };
-    if key != name {
+    if key != b"format" {
         return Ok(None);
     }
     let after = skip_inline_ws(after);
     if !after.starts_with(b"=") {
         return Err(ParseError::MissingEquals);
     }
-    let (n, tail) = parse_unsigned_int(skip_inline_ws(&after[1..]))?;
+    let value = skip_inline_ws(&after[1..]);
+    let (n, minor, tail) = if value.starts_with(b"\"") {
+        let (text, tail) = parse_quoted_string(value, 11)?;
+        let (major, rest) = parse_unsigned_int(text)?;
+        let (minor, rest) = parse_unsigned_int(rest.strip_prefix(b".").ok_or(ParseError::BadValue)?)?;
+        if !rest.is_empty() {
+            return Err(ParseError::BadValue);
+        }
+        (major, Some(u16::try_from(minor).map_err(|_| ParseError::BadValue)?), tail)
+    } else {
+        let (n, tail) = parse_unsigned_int(value)?;
+        if tail.starts_with(b".") {
+            return Err(ParseError::FormatWriteAsString);
+        }
+        (n, None, tail)
+    };
     if !skip_inline_ws(tail).is_empty() {
         return Err(ParseError::BadValue);
     }
-    Ok(Some(n))
+    Ok(Some((n, minor)))
 }
 
 /// Is `b` a newer minor of the major this parser reads?
@@ -1456,7 +1717,7 @@ fn plain_scalar(value: &[u8]) -> bool {
 
 /// A key this parser does not know, in a section or (in a file of
 /// [`CAPS_FORMAT_MAX`]) before the first one. Refused as
-/// [`ParseError::UnknownField`], unless the file is of a newer minor
+/// [`ParseError::UnknownField`], unless the header names a newer minor
 /// ([`CAPS_FORMAT_MINOR`]) and the key carries the [`OPT_PREFIX`] mark: then
 /// it is skipped when its value is one plain scalar, and refused as
 /// [`ParseError::OptNotScalar`] otherwise.
@@ -1772,14 +2033,6 @@ fn handle_task_kv<'a>(
             place.call_budget_us = u32::try_from(n).map_err(|_| ParseError::BadValue)?;
             Ok(())
         }
-        "donate_budget_us" => {
-            let (n, tail) = parse_unsigned_int(after)?;
-            if !skip_inline_ws(tail).is_empty() {
-                return Err(ParseError::BadValue);
-            }
-            place.donate_budget_us = u32::try_from(n).map_err(|_| ParseError::BadValue)?;
-            Ok(())
-        }
         // The endpoint names the name server may hand this row,
         // `imports = ["term", "log"]` on one line. A name is never authority:
         // the list says what the row may ASK for, and the name server answers
@@ -1861,10 +2114,17 @@ fn handle_task_kv<'a>(
         // 0 is no growth, said by leaving the key out). Admission checks it
         // against the base and the memory.
         // Time protection (`TaskSpec::time_protection`), only with the boundary.
-        "security_boundary" | "partition_id" | "mem_pages_max" | "time_protection" => {
+        // The trust class (`TaskSpec::trust_class`), once per row.
+        "security_boundary" | "partition_id" | "mem_pages_max" | "time_protection" | "trust_class" => {
             match key_str {
                 "security_boundary" => ext.security_boundary = bool_only(after)?,
                 "time_protection" => ext.time_protection = bool_only(after)?,
+                "trust_class" => {
+                    if ext.trust_class.is_some() {
+                        return Err(ParseError::BadValue);
+                    }
+                    ext.trust_class = Some(uint_only(after, crate::types::TRUST_CLASS_MAX as u64)? as u8);
+                }
                 // Once per row: a second one would silently win.
                 "mem_pages_max" => {
                     if ext.mem_pages_max != 0 {
@@ -1884,6 +2144,24 @@ fn handle_task_kv<'a>(
                         return Err(ParseError::BadValue);
                     }
                 }
+            }
+            Ok(())
+        }
+        // The CPU share and ceiling of the row's Domain (`TaskSpec::cpu_weight`, `TaskSpec::cpu_max_us`), each once per row, only where
+        // the kernel shares by Domain.
+        "cpu_weight" | "cpu_max_us" | "cpu_period_us" => {
+            if !azos_limits::SCHED_DOMAIN_SHARE {
+                return Err(ParseError::Unsupported);
+            }
+            let top = if key_str == "cpu_weight" { crate::types::CPU_WEIGHT_MAX as u64 } else { u32::MAX as u64 };
+            let n = uint_only(after, top)? as u32;
+            let twice = match key_str {
+                "cpu_weight" => ext.cpu_weight.replace(n as u16).is_some(),
+                "cpu_max_us" => ext.cpu_max_us.replace(n).is_some(),
+                _ => ext.cpu_period_us.replace(n).is_some(),
+            };
+            if n == 0 || twice {
+                return Err(ParseError::BadValue);
             }
             Ok(())
         }
@@ -1910,11 +2188,76 @@ fn handle_task_kv<'a>(
         // The row's Domain lets its decision records leave the machine
         // (`TaskSpec::export_decisions`). Once per row: a second one would
         // silently win, and the answer decides what a peer reads.
+        "safe" => {
+            ext.safe = bool_only(after)?;
+            Ok(())
+        }
+        // `"required"` (default) or `"deferred"`: whether the image must be on the volume at boot.
+        // Once per row.
+        "install" => {
+            if ext.install.is_some() {
+                return Err(ParseError::BadValue);
+            }
+            let (v, tail) = parse_quoted_string(after, crate::types::MAX_TASK_NAME_LEN)?;
+            if !skip_inline_ws(tail).is_empty() {
+                return Err(ParseError::BadValue);
+            }
+            ext.install = Some(crate::types::InstallMode::from_bytes(v).ok_or(ParseError::UnknownEnumValue)?);
+            Ok(())
+        }
+        // Who may fill a deferred row: `{ signer = "NAME", image_sha256 = "<64 hex>" }`, at least one
+        // field. Once per row; whether the row is deferred is checked when the row is committed.
+        "filled_by" => {
+            if ext.filled_by.is_some() {
+                return Err(ParseError::BadValue);
+            }
+            let (fields, n, tail) = parse_inline_table(after)?;
+            if !skip_inline_ws(tail).is_empty() {
+                return Err(ParseError::BadValue);
+            }
+            let mut filled = crate::types::FilledBy { signer: MaybeStr::from_bytes(&[]), image_sha256: None };
+            for (key, value) in &fields[..n] {
+                let InlineValue::Str(s) = *value else { return Err(ParseError::TypeMismatch) };
+                match key.as_bytes() {
+                    b"signer" if filled.signer.is_empty() && !s.is_empty() && s.len() <= crate::types::MAX_TASK_NAME_LEN => {
+                        filled.signer = MaybeStr::from_bytes(s);
+                    }
+                    b"image_sha256" if filled.image_sha256.is_none() => filled.image_sha256 = Some(parse_hex::<32>(s)?),
+                    _ => return Err(ParseError::UnknownField),
+                }
+            }
+            ext.filled_by = Some(filled);
+            Ok(())
+        }
+        // Where the row's image file is read, an absolute path ([`TaskSpec::image`]).
+        // Once per row; the shape is checked when the row is committed.
+        "image" => {
+            if ext.image.is_some() {
+                return Err(ParseError::BadValue);
+            }
+            let (v, tail) = parse_quoted_string(after, crate::types::MAX_IMAGE_PATH_LEN)?;
+            if !skip_inline_ws(tail).is_empty() {
+                return Err(ParseError::BadValue);
+            }
+            ext.image = Some(MaybeStr::from_bytes(v));
+            Ok(())
+        }
+        "required" => {
+            ext.required = bool_only(after)?;
+            Ok(())
+        }
         "export_decisions" => {
             if ext.export_decisions.is_some() {
                 return Err(ParseError::BadValue);
             }
             ext.export_decisions = Some(bool_only(after)?);
+            Ok(())
+        }
+        "nodump" => {
+            if ext.nodump.is_some() {
+                return Err(ParseError::BadValue);
+            }
+            ext.nodump = Some(bool_only(after)?);
             Ok(())
         }
         // The endpoint names the row may be handed a call
@@ -1954,6 +2297,26 @@ fn handle_task_kv<'a>(
             )?;
             Ok(())
         }
+        // A periodic actuator (`TaskSpec::periodic`): with `period_us` and `safe_op`, once each per row and together
+        // (checked when the row is committed).
+        "stale_after_us" => {
+            if ext.stale_after_us.is_some() {
+                return Err(ParseError::BadValue);
+            }
+            ext.stale_after_us = Some(uint_only(after, u32::MAX as u64)? as u32);
+            Ok(())
+        }
+        "safe_op" => {
+            if ext.safe_op.is_some() {
+                return Err(ParseError::BadValue);
+            }
+            let (v, tail) = parse_quoted_string(after, crate::types::MAX_TASK_NAME_LEN)?;
+            if !skip_inline_ws(tail).is_empty() {
+                return Err(ParseError::BadValue);
+            }
+            ext.safe_op = Some(MaybeStr::from_bytes(v));
+            Ok(())
+        }
         // The row may be lent a directory by its spawner
         // (`TaskSpec::receives_dir`).
         "receives_dir" => {
@@ -1972,7 +2335,16 @@ fn handle_task_kv<'a>(
             let n = u32::try_from(n).map_err(|_| ParseError::BadValue)?;
             match key_str {
                 "core_class" => profile.core_class = Some(u8::try_from(n).map_err(|_| ParseError::BadValue)?),
-                "period_us" => profile.period_us = n,
+                // One key, one meaning: the real-time period, which a periodic actuator's spec takes too.
+                "period_us" => {
+                    if ext.period_us.is_some() {
+                        return Err(ParseError::BadValue);
+                    }
+                    ext.period_us = Some(n);
+                    if !cfg!(feature = "period-actuator-only-canary") {
+                        profile.period_us = n;
+                    }
+                }
                 "runtime_us" => profile.runtime_us = n,
                 _ => profile.deadline_us = n,
             }
@@ -2188,6 +2560,7 @@ enum Stage8<'a> {
     User(UserStage<'a>),
     Key(KeyStage<'a>),
     Mission(MissionStage<'a>),
+    PressureService(PressureStage<'a>),
     BootChain(BootChainStage<'a>),
     Island(IslandStage<'a>),
     Activity(ActivityStage<'a>),
@@ -2198,6 +2571,8 @@ enum Stage8<'a> {
     Nic(NicStage<'a>),
     Model(ModelStage<'a>),
     Usb(UsbStage<'a>),
+    DeviceAllow(DeviceAllowStage<'a>),
+    IrqThread(IrqThreadStage),
 }
 
 impl<'a> Stage8<'a> {
@@ -2210,6 +2585,7 @@ impl<'a> Stage8<'a> {
             Kind8::User => Stage8::User(UserStage::new(name)),
             Kind8::Key => Stage8::Key(KeyStage::new(name)),
             Kind8::Mission => Stage8::Mission(MissionStage::new()),
+            Kind8::PressureService => Stage8::PressureService(PressureStage::new()),
             Kind8::BootChain => Stage8::BootChain(BootChainStage::new(name)),
             Kind8::Island => Stage8::Island(IslandStage::new(name)),
             Kind8::Activity => Stage8::Activity(ActivityStage::new(name)),
@@ -2220,6 +2596,8 @@ impl<'a> Stage8<'a> {
             Kind8::Nic => Stage8::Nic(NicStage::new(name)),
             Kind8::Model => Stage8::Model(ModelStage::new(name)),
             Kind8::Usb => Stage8::Usb(UsbStage::new(name)),
+            Kind8::DeviceAllow => Stage8::DeviceAllow(DeviceAllowStage::new(name)),
+            Kind8::IrqThread => Stage8::IrqThread(IrqThreadStage::new(name)),
         }
     }
 
@@ -2232,6 +2610,7 @@ impl<'a> Stage8<'a> {
             Stage8::User(st) => st.kv(line),
             Stage8::Key(st) => st.kv(line),
             Stage8::Mission(st) => st.kv(line),
+            Stage8::PressureService(st) => st.kv(line),
             Stage8::BootChain(st) => st.kv(line),
             Stage8::Island(st) => st.kv(line),
             Stage8::Activity(st) => st.kv(line),
@@ -2242,6 +2621,8 @@ impl<'a> Stage8<'a> {
             Stage8::Nic(st) => st.kv(line),
             Stage8::Model(st) => st.kv(line),
             Stage8::Usb(st) => st.kv(line),
+            Stage8::DeviceAllow(st) => st.kv(line),
+            Stage8::IrqThread(st) => st.kv(line),
         }
     }
 
@@ -2254,6 +2635,7 @@ impl<'a> Stage8<'a> {
             Stage8::User(st) => st.commit(topology),
             Stage8::Key(st) => st.commit(topology),
             Stage8::Mission(st) => st.commit(topology),
+            Stage8::PressureService(st) => st.commit(topology),
             Stage8::BootChain(st) => st.commit(topology),
             Stage8::Island(st) => st.commit(topology),
             Stage8::Activity(st) => st.commit(topology),
@@ -2264,6 +2646,8 @@ impl<'a> Stage8<'a> {
             Stage8::Nic(st) => st.commit(topology),
             Stage8::Model(st) => st.commit(topology),
             Stage8::Usb(st) => st.commit(topology),
+            Stage8::DeviceAllow(st) => st.commit(topology),
+            Stage8::IrqThread(st) => st.commit(topology),
         }
     }
 }
@@ -2964,6 +3348,83 @@ impl<'a> UsbStage<'a> {
 }
 
 
+/// A `[device_allow.NAME]` section: `match` (`"pci-id:VVVV:DDDD@DD.F/DD.F"`: the ids, then the route from the root
+/// complex, each hop a device and a function number in hex), `reason` and `mode = "passthrough"`, all required.
+struct DeviceAllowStage<'a> {
+    spec: DeviceAllowSpec<'a>,
+    seen: u16,
+}
+
+impl<'a> DeviceAllowStage<'a> {
+    fn new(name: MaybeStr<'a>) -> Self {
+        Self { spec: DeviceAllowSpec { name, ..DeviceAllowSpec::empty() }, seen: 0 }
+    }
+
+    fn kv(&mut self, line: &'a [u8]) -> Result<(), ParseError> {
+        let (key, after) = split_kv(line)?;
+        let bit = match key {
+            b"match" => 1,
+            b"reason" => 2,
+            b"mode" => 4,
+            _ => return Err(ParseError::UnknownField),
+        };
+        claim(&mut self.seen, bit)?;
+        match bit {
+            1 => device_allow_match(quoted_only(after, 64)?, &mut self.spec)?,
+            2 => self.spec.reason = MaybeStr::from_bytes(quoted_only(after, DEVICE_ALLOW_REASON_MAX)?),
+            _ => {
+                if quoted_only(after, 16)? != b"passthrough" {
+                    return Err(ParseError::UnknownEnumValue);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn commit(self, topology: &mut Topology<'a>) -> Result<(), ParseError> {
+        if self.seen & 7 != 7 {
+            return Err(ParseError::MissingField);
+        }
+        topology.push_device_allow(self.spec).map_err(ParseError::Admission)
+    }
+}
+
+/// `pci-id:VVVV:DDDD@DD.F/DD.F`: four hex digits each for the vendor and the device, then one to
+/// [`DEVICE_ALLOW_ROUTE_MAX`] hops. A form with no route (an id alone, or a bus address) is refused: it names whatever
+/// is plugged in there.
+fn device_allow_match(m: &[u8], spec: &mut DeviceAllowSpec<'_>) -> Result<(), ParseError> {
+    let rest = m.strip_prefix(b"pci-id:").ok_or(ParseError::BadValue)?;
+    let (ids, route) = match rest.iter().position(|&b| b == b'@') {
+        Some(at) => (&rest[..at], &rest[at + 1..]),
+        None => return Err(ParseError::BadValue),
+    };
+    let hex4 = |s: &[u8]| -> Result<u16, ParseError> {
+        if s.len() != 4 || !s.iter().all(u8::is_ascii_hexdigit) {
+            return Err(ParseError::BadValue);
+        }
+        Ok(s.iter().fold(0u16, |v, &d| v << 4 | (d as char).to_digit(16).unwrap_or(0) as u16))
+    };
+    let colon = ids.iter().position(|&b| b == b':').ok_or(ParseError::BadValue)?;
+    spec.vendor = hex4(&ids[..colon])?;
+    spec.device = hex4(&ids[colon + 1..])?;
+    let mut n = 0;
+    for hop in route.split(|&b| b == b'/') {
+        let (d, f) = match hop {
+            [d1, d0, b'.', f] if d1.is_ascii_hexdigit() && d0.is_ascii_hexdigit() && f.is_ascii_hexdigit() => {
+                (((*d1 as char).to_digit(16).unwrap_or(0) << 4 | (*d0 as char).to_digit(16).unwrap_or(0)) as u8, (*f as char).to_digit(16).unwrap_or(0) as u8)
+            }
+            _ => return Err(ParseError::BadValue),
+        };
+        if n == DEVICE_ALLOW_ROUTE_MAX {
+            return Err(ParseError::BadValue);
+        }
+        spec.route[n] = (d, f);
+        n += 1;
+    }
+    spec.route_len = n as u8;
+    Ok(())
+}
+
 /// A `[policy.NAME]` section: `domain = "<task row>"` (required),
 /// `scope = "self" | "subtree"`, `create_endpoints = bool`,
 /// `create_ports = bool`, `memobj_max_pages = N`, each at most once.
@@ -3108,13 +3569,33 @@ impl<'a> DegradeStage<'a> {
     }
 }
 
-/// The `[clock]` section: `ptp_domain = N` and
-/// `leaps = ["<unix>:<offset>", ...]` (one line), each at most once.
+/// The `[clock]` section: `ptp_domain = N`,
+/// `leaps = ["<unix>:<offset>", ...]`, and the PTP master lists
+/// `masters = ["<16 hex>", ...]` and `trusted = [...]` (one line each), each at most once.
 struct ClockStage {
     ptp_domain: Option<u8>,
     leaps: [LeapEntry; crate::types::LEAP_ENTRIES],
     leaps_len: usize,
     leaps_seen: bool,
+    masters: [crate::types::ClockIdentity; crate::types::CLOCK_IDENTITIES],
+    masters_len: usize,
+    masters_seen: bool,
+    trusted: [crate::types::ClockIdentity; crate::types::CLOCK_IDENTITIES],
+    trusted_len: usize,
+    trusted_seen: bool,
+}
+
+/// One quoted line of 16-hex-digit identities, at most `CLOCK_IDENTITIES`.
+fn parse_identities(
+    after: &[u8],
+    out: &mut [crate::types::ClockIdentity; crate::types::CLOCK_IDENTITIES],
+) -> Result<usize, ParseError> {
+    let mut entries = [MaybeStr::from_bytes(&[]); crate::types::CLOCK_IDENTITIES];
+    let n = parse_string_array(after, 16, &mut entries, ParseError::Admission(AdmissionError::BadRow(crate::RowKind::Clock)))?;
+    for (slot, e) in out.iter_mut().zip(&entries[..n]) {
+        *slot = parse_hex::<8>(e.as_bytes())?;
+    }
+    Ok(n)
 }
 
 impl ClockStage {
@@ -3124,12 +3605,30 @@ impl ClockStage {
             leaps: [LeapEntry { utc_secs: 0, tai_offset: 0 }; crate::types::LEAP_ENTRIES],
             leaps_len: 0,
             leaps_seen: false,
+            masters: [[0; 8]; crate::types::CLOCK_IDENTITIES],
+            masters_len: 0,
+            masters_seen: false,
+            trusted: [[0; 8]; crate::types::CLOCK_IDENTITIES],
+            trusted_len: 0,
+            trusted_seen: false,
         }
     }
 
     fn kv(&mut self, line: &[u8]) -> Result<(), ParseError> {
         let (key, after) = split_kv(line)?;
         match key {
+            b"masters" => {
+                if core::mem::replace(&mut self.masters_seen, true) {
+                    return Err(ParseError::BadValue);
+                }
+                self.masters_len = parse_identities(after, &mut self.masters)?;
+            }
+            b"trusted" => {
+                if core::mem::replace(&mut self.trusted_seen, true) {
+                    return Err(ParseError::BadValue);
+                }
+                self.trusted_len = parse_identities(after, &mut self.trusted)?;
+            }
             b"ptp_domain" => {
                 if self.ptp_domain.is_some() {
                     return Err(ParseError::BadValue);
@@ -3163,11 +3662,15 @@ impl ClockStage {
     }
 
     fn commit(self, topology: &mut Topology<'_>) -> Result<(), ParseError> {
-        topology.set_clock(self.ptp_domain, &self.leaps[..self.leaps_len]).map_err(ParseError::Admission)
+        topology.set_clock(self.ptp_domain, &self.leaps[..self.leaps_len]).map_err(ParseError::Admission)?;
+        topology
+            .set_clock_masters(&self.masters[..self.masters_len], &self.trusted[..self.trusted_len])
+            .map_err(ParseError::Admission)
     }
 }
 
-/// A `[swap.NAME]` section: `partition = N`, required, once.
+/// A `[swap.NAME]` section: exactly one of `partition = N` and
+/// `volume = "NAME"`, once.
 struct SwapStage<'a> {
     spec: SwapSpec<'a>,
     seen: bool,
@@ -3180,14 +3683,18 @@ impl<'a> SwapStage<'a> {
 
     fn kv(&mut self, line: &'a [u8]) -> Result<(), ParseError> {
         let (key, after) = split_kv(line)?;
-        if key != b"partition" {
+        if key != b"partition" && key != b"volume" {
             return Err(ParseError::UnknownField);
         }
         if self.seen {
             return Err(ParseError::BadValue);
         }
         self.seen = true;
-        self.spec.partition = uint_only(after, u8::MAX as u64)? as u8;
+        if key == b"volume" {
+            self.spec.volume = name_value(after)?;
+        } else {
+            self.spec.partition = uint_only(after, u8::MAX as u64)? as u8;
+        }
         Ok(())
     }
 
@@ -3199,28 +3706,36 @@ impl<'a> SwapStage<'a> {
     }
 }
 
-/// A `[login.NAME]` section: `ssh_key = ["<64 hex>", ...]`, required, once.
+/// A `[login.NAME]` section: `id = N` and either `ssh_key = ["<64 hex>", ...]` or `erased = true`, each once.
 struct LoginStage<'a> {
     keys: [[u8; 32]; LOGIN_KEYS],
     keys_len: usize,
     name: MaybeStr<'a>,
+    id: Option<u32>,
     seen: bool,
+    erased: bool,
 }
 
 impl<'a> LoginStage<'a> {
     fn new(name: MaybeStr<'a>) -> Self {
-        Self { keys: [[0; 32]; LOGIN_KEYS], keys_len: 0, name, seen: false }
+        Self { keys: [[0; 32]; LOGIN_KEYS], keys_len: 0, name, id: None, seen: false, erased: false }
     }
 
     fn kv(&mut self, line: &'a [u8]) -> Result<(), ParseError> {
         let (key, after) = split_kv(line)?;
-        if key != b"ssh_key" {
-            return Err(ParseError::UnknownField);
+        match key {
+            b"ssh_key" if !self.seen => self.seen = true,
+            b"id" if self.id.is_none() => {
+                self.id = Some(uint_only(after, u64::from(u32::MAX))? as u32);
+                return Ok(());
+            }
+            b"erased" if !self.erased && after == b"true" => {
+                self.erased = true;
+                return Ok(());
+            }
+            b"ssh_key" | b"id" | b"erased" => return Err(ParseError::BadValue),
+            _ => return Err(ParseError::UnknownField),
         }
-        if self.seen {
-            return Err(ParseError::BadValue);
-        }
-        self.seen = true;
         let mut hex = [MaybeStr::from_bytes(&[]); LOGIN_KEYS];
         let n = parse_string_array(after, 64, &mut hex, ParseError::Admission(AdmissionError::BadRow(crate::RowKind::Login)))?;
         for (i, k) in hex[..n].iter().enumerate() {
@@ -3231,10 +3746,13 @@ impl<'a> LoginStage<'a> {
     }
 
     fn commit(self, topology: &mut Topology<'a>) -> Result<(), ParseError> {
-        if !self.seen {
-            return Err(ParseError::MissingField);
+        let id = self.id.ok_or(ParseError::MissingField)?;
+        match (self.seen, self.erased) {
+            (true, false) => topology.push_login(self.name, id, &self.keys[..self.keys_len]).map_err(ParseError::Admission),
+            (false, true) => topology.push_erased_login(self.name, id).map_err(ParseError::Admission),
+            (true, true) => Err(ParseError::BadValue),
+            (false, false) => Err(ParseError::MissingField),
         }
-        topology.push_login(self.name, &self.keys[..self.keys_len]).map_err(ParseError::Admission)
     }
 }
 
@@ -3598,6 +4116,11 @@ fn handle_device_kv<'a>(
     spec: &mut DeviceSpec<'a>,
     has_match: &mut bool,
 ) -> Result<(), ParseError> {
+    if let Some(after) = line.strip_prefix(b"irq.vectors") {
+        let value = skip_inline_ws(after).strip_prefix(b"=").ok_or(ParseError::MissingEquals)?;
+        uint_only(skip_inline_ws(value), u32::MAX as u64)?;
+        return Err(ParseError::Reserved);
+    }
     let (key, after) = take_ident(line)?;
     let after = skip_inline_ws(after);
     if !after.starts_with(b"=") {
@@ -3771,8 +4294,8 @@ pub fn parse_sched<'a>(
                 Section::Class(name) => {
                     current_class_name = Some(MaybeStr::from_bytes(name));
                 }
-                Section::Sched
-                | Section::Task(_)
+                Section::Sched => {}
+                Section::Task(_)
                 | Section::Operator
                 | Section::Pipeline(_)
                 | Section::Device(_)
@@ -3788,15 +4311,8 @@ pub fn parse_sched<'a>(
                 | Section::Guest(_)
                 | Section::Route(_)
                 | Section::Firewall(_)
-                | Section::V8(..)
-                | Section::Energy
-                | Section::EnergyDomain => {
-                    // `[operator]` belongs to CAPS.TOML (see `parse_caps`);
-                    // SCHED.TOML ignores it exactly as it already ignores
-                    // `[task.*]`. The energy sections are SCHED.TOML's, read
-                    // by `parse_energy` in a pass of their own below.
-                    current_class_name = None;
-                }
+                | Section::V8(..) => return Err(ParseError::UnknownSection),
+                Section::Energy | Section::EnergyDomain => {}
             }
             current_section = Some(section);
             continue;
@@ -3808,7 +4324,26 @@ pub fn parse_sched<'a>(
             Some(Section::Sched) => {
                 handle_sched_kv(effective, &mut sched_cfg)?;
             }
-            _ => {}
+            Some(Section::Energy | Section::EnergyDomain) => {
+                // The model is consumed in the second pass when enabled.
+                // Otherwise validate its vocabulary before skipping it.
+                #[cfg(not(feature = "energy"))]
+                {
+                    let (key, value) = split_kv(effective)?;
+                    match (current_section, key) {
+                        (Some(Section::Energy), b"mode") => { quoted_only(value, 16)?; }
+                        (Some(Section::EnergyDomain), b"cpus" | b"wcet_ref_khz") => { uint_only(value, u64::MAX)?; }
+                        (Some(Section::EnergyDomain), b"opps") => parse_table_array(&mut rest, value, |f| {
+                            only_fields(f, &[b"freq_khz", b"capacity", b"power_mw"])
+                        })?,
+                        (Some(Section::EnergyDomain), b"idle") => parse_table_array(&mut rest, value, |f| {
+                            only_fields(f, &[b"name", b"exit_latency_us", b"target_residency_us", b"power_mw"])
+                        })?,
+                        _ => return Err(ParseError::UnknownField),
+                    }
+                }
+            }
+            _ => return Err(ParseError::UnknownField),
         }
     }
     if let Some(name) = current_class_name {
@@ -3818,8 +4353,7 @@ pub fn parse_sched<'a>(
             .map_err(ParseError::Admission)?;
     }
     topology.set_sched_config(sched_cfg);
-    // E2. Without the `energy` feature the sections were skipped
-    // above and nothing reads them: the kernel runs with no model (I4).
+    // Without energy scheduling, the model vocabulary was validated above.
     #[cfg(feature = "energy")]
     topology.set_energy(parse_energy(input)?);
     Ok(())
@@ -3959,7 +4493,6 @@ fn field_int(fields: &[(MaybeStr<'_>, InlineValue<'_>)], key: &[u8], max: u64) -
 }
 
 /// Every field of an inline table is one of `known`, and none repeats.
-#[cfg(feature = "energy")]
 fn only_fields(fields: &[(MaybeStr<'_>, InlineValue<'_>)], known: &[&[u8]]) -> Result<(), ParseError> {
     for (i, (k, _)) in fields.iter().enumerate() {
         if !known.contains(&k.as_bytes()) {
@@ -3977,7 +4510,6 @@ fn only_fields(fields: &[(MaybeStr<'_>, InlineValue<'_>)], known: &[&[u8]]) -> R
 /// lines skipped). `value` is the text after `=`; continuation lines are taken
 /// from `rest`. `each` sees every table's fields. EOF before `]` is
 /// `UnterminatedArray`, never a hang (see `handle_task_kv`'s `caps`).
-#[cfg(feature = "energy")]
 fn parse_table_array<'a, F>(rest: &mut &'a [u8], value: &'a [u8], mut each: F) -> Result<(), ParseError>
 where
     F: FnMut(&[(MaybeStr<'a>, InlineValue<'a>)]) -> Result<(), ParseError>,

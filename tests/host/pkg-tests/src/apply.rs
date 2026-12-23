@@ -41,14 +41,24 @@ enum Op {
 pub(crate) struct MemDev {
     img: Vec<u8>,
     log: Vec<Op>,
+    /// Blocks whose every read fails.
+    bad: Vec<u64>,
 }
 
 impl MemDev {
     fn new(blocks: u64) -> MemDev {
-        MemDev { img: vec![0u8; blocks as usize * BLOCK_SIZE], log: Vec::new() }
+        MemDev { img: vec![0u8; blocks as usize * BLOCK_SIZE], log: Vec::new(), bad: Vec::new() }
     }
     fn from_image(img: Vec<u8>) -> MemDev {
-        MemDev { img, log: Vec::new() }
+        MemDev { img, log: Vec::new(), bad: Vec::new() }
+    }
+    /// Every read of the blocks that hold `bytes` fails from now on.
+    fn fail_reads_of(&mut self, bytes: &[u8]) {
+        self.bad = (0..self.img.len() / BLOCK_SIZE)
+            .filter(|b| self.img[b * BLOCK_SIZE..(b + 1) * BLOCK_SIZE].windows(bytes.len()).any(|w| w == bytes))
+            .map(|b| b as u64)
+            .collect();
+        assert!(!self.bad.is_empty(), "the bytes are on the medium, inside one block");
     }
 }
 
@@ -60,6 +70,10 @@ impl BlkUnit for MemDev {
     fn unit_read(&mut self, first: u64, buf: &mut [u8]) -> Result<(), DevError> {
         let o = first as usize * BLOCK_SIZE;
         if buf.is_empty() || buf.len() % BLOCK_SIZE != 0 || o + buf.len() > self.img.len() {
+            return Err(DevError);
+        }
+        let end = first + (buf.len() / BLOCK_SIZE) as u64;
+        if self.bad.iter().any(|b| (first..end).contains(b)) {
             return Err(DevError);
         }
         buf.copy_from_slice(&self.img[o..o + buf.len()]);
@@ -459,6 +473,179 @@ fn a_removed_package_takes_its_program_with_it() {
     assert_eq!(apps(&mut v).keys().collect::<Vec<_>>(), vec!["OTHER.ELF"], "the stray program is removed");
 }
 
+/// Bytes of `a` where it first differs from `b`: on the medium only where `a`'s file is.
+fn own_bytes<'a>(a: &'a [u8], b: &[u8]) -> &'a [u8] {
+    let at = a.iter().zip(b).position(|(x, y)| x != y).expect("two packages");
+    &a[at..at + 32]
+}
+
+/// A staged package the medium does not give is not a package that is gone: its programs stay, and nothing new is judged without it.
+/// **Canary** `pkg-apply-unread-canary`: its program is removed as a stray.
+#[test]
+fn unread_package_keeps_its_programs() {
+    let d = signed_device();
+    let mut v = volume();
+    stage(&mut v, &acme());
+    stage(&mut v, &other());
+    run(&mut v, d, 0);
+    run(&mut v, d, 0);
+    let before = apps(&mut v);
+    assert_eq!(before.len(), 2);
+    let mut third = Spec::acme();
+    third.name = "acme-third".into();
+    third.images = vec![("THIRD.ELF".into(), vec![7; 200])];
+    third.rows = row("THIRD.ELF", "best_effort", 21, "{ kind = \"endpoint\", target = \"endpoint.acme\", perm = \"rw\" }");
+    stage(&mut v, &build(&third, &author()));
+
+    v.device_mut().fail_reads_of(own_bytes(&acme(), &other()));
+    let (t, a, log) = run(&mut v, d, 0);
+    assert_eq!((a.packages, a.trial), (1, None), "{:?}", log.notes);
+    assert!(t.tasks().iter().any(|r| r.name.as_bytes() == b"OTHER.ELF"), "the one that reads is applied");
+    assert_eq!(apps(&mut v), before, "no program went and none came");
+    assert!(log.records.iter().any(|r| r.n[2] == Refusal::Boot(proto::BootWhy::Volume).code()), "it is on record");
+
+    v.device_mut().bad.clear();
+    let (_, a, _) = run(&mut v, d, 0);
+    assert_eq!((a.packages, a.fresh.len()), (3, 1), "all three once the medium reads");
+}
+
+/// Without the table an open trial would pass for a restore point.
+/// Canary (by hand): `load_state` taking an unreadable table for none.
+#[test]
+fn unread_table_keeps_the_trial() {
+    let d = signed_device();
+    let mut v = volume();
+    stage(&mut v, &acme());
+    let (_, a, _) = run(&mut v, d, 1);
+    let trial = a.trial.expect("a trial");
+    let root = v.root();
+    let e = v.lookup(root, proto::TABLE).unwrap();
+    let mut bytes = vec![0u8; v.stat(e.ino).unwrap().size as usize];
+    v.read(e.ino, 0, &mut bytes).unwrap();
+    v.device_mut().fail_reads_of(&bytes);
+    let (_, a, log) = run(&mut v, d, 4);
+    assert_eq!((a.packages, a.trial), (0, None), "{:?}", log.notes);
+    v.device_mut().bad.clear();
+    assert_eq!(table(&mut v), vec![(trial, SnapState::Trial)], "still on trial");
+    run(&mut v, d, 4);
+    assert!(apps(&mut v).is_empty(), "and rolled back when its attempts are spent");
+}
+
+/// Canary (by hand): `read_supersede` taking an unreadable list for an empty one: the pair is not waited for.
+#[test]
+fn unread_upgrade_list_starts_nothing() {
+    let d = signed_device();
+    let mut v = volume();
+    let (old, new) = (acme_at("1.0.0", 7), acme_at("1.3.0", 11));
+    stage(&mut v, &old);
+    run(&mut v, d, 0);
+    run(&mut v, d, 0);
+    let before = apps(&mut v);
+    stage_upgrade(&mut v, &old, &new);
+    let pair = [Package::parse(&old).unwrap().id(), Package::parse(&new).unwrap().id()].concat();
+    v.device_mut().fail_reads_of(&pair);
+    let (_, a, log) = run(&mut v, d, 0);
+    assert_eq!((a.packages, a.trial), (1, None), "{:?}", log.notes);
+    assert_eq!(apps(&mut v), before, "the old version runs");
+    assert_eq!(staged(&mut v).len(), 2);
+    v.device_mut().bad.clear();
+    assert!(run(&mut v, d, 0).1.trial.is_some(), "the upgrade goes on once the list reads");
+}
+
+/// A new version whose head cannot be read is not one that is gone: the pair stands and the upgrade goes on later.
+/// Canary (by hand): `staged_heads` answering that every head was read.
+#[test]
+fn unread_head_keeps_the_pair() {
+    let d = signed_device();
+    let mut v = volume();
+    let (old, new) = (acme_at("1.0.0", 7), acme_at("1.3.0", 11));
+    stage(&mut v, &old);
+    run(&mut v, d, 0);
+    run(&mut v, d, 0);
+    let before = apps(&mut v);
+    stage_upgrade(&mut v, &old, &new);
+    v.device_mut().fail_reads_of(own_bytes(&new, &old));
+    let (_, a, log) = run(&mut v, d, 0);
+    assert_eq!((a.packages, a.trial), (1, None), "{:?}", log.notes);
+    assert_eq!(apps(&mut v), before, "the old version runs");
+    v.device_mut().bad.clear();
+    let root = v.root();
+    assert!(v.lookup(root, proto::SUPERSEDE).is_ok(), "the pair stands");
+    let (t, a, log) = run(&mut v, d, 0);
+    assert!(a.trial.is_some(), "{:?}", log.notes);
+    assert_eq!(rows_named(&t, b"ACME.ELF"), 1, "the new version in place of the old");
+}
+
+/// Canary (by hand): deletion requests that cannot be read taken for none and cleared.
+#[test]
+fn unread_delete_requests_stand() {
+    let d = signed_device();
+    let mut v = volume();
+    stage(&mut v, &acme());
+    let first = run(&mut v, d, 0).1.trial.unwrap();
+    run(&mut v, d, 0);
+    assert_eq!(table(&mut v), vec![(first, SnapState::Kept)]);
+    let root = v.root();
+    let req = v.create(root, proto::DELETE_REQUESTS, Kind::File, 0o644).unwrap();
+    // Ids nobody has make the bytes the file's alone.
+    let body = [proto::request(first), proto::request(0x5EED_1234_ABCD_0077), proto::request(0x0BAD_CAFE_7788_9911)].concat();
+    v.write(req, 0, &body).unwrap();
+    v.commit().unwrap();
+    v.device_mut().fail_reads_of(&body);
+    let (_, a, log) = run(&mut v, d, 0);
+    assert_eq!(a.packages, 1, "{:?}", log.notes);
+    assert!(log.notes.iter().any(|n| n.contains("deletion requests")), "{:?}", log.notes);
+    v.device_mut().bad.clear();
+    assert_eq!(table(&mut v), vec![(first, SnapState::Kept)]);
+    assert!(v.lookup(root, proto::DELETE_REQUESTS).is_ok(), "they stand");
+    run(&mut v, d, 0);
+    assert!(table(&mut v).is_empty(), "and are served once they read");
+}
+
+/// The upgrade cannot be applied and the old version's program is not what it was: the component is out this boot. That is on
+/// record, its files stay, and the apply says so to the boot, which is not confirmed.
+/// **Canary** `pkg-reinstate-silent-canary`: nothing says it.
+#[test]
+fn skipped_old_version_is_recorded() {
+    let d = signed_device();
+    let mut v = volume();
+    let (old, mut bad) = (acme_at("1.0.0", 7), acme_at("1.3.0", 11));
+    let last = bad.len() - 1;
+    bad[last] ^= 1;
+    stage(&mut v, &old);
+    run(&mut v, d, 0);
+    assert_eq!(run(&mut v, d, 0).1.skipped, 0);
+    let root = v.root();
+    let dir = v.lookup(root, proto::APPS_DIR).unwrap().ino;
+    let ino = v.lookup(dir, b"ACME.ELF").unwrap().ino;
+    v.write(ino, 10, &[0xEE; 4]).unwrap();
+    v.commit().unwrap();
+    let before = apps(&mut v);
+    stage_upgrade(&mut v, &old, &bad);
+    let (_, a, log) = run(&mut v, d, 0);
+    assert_eq!((a.packages, a.skipped), (0, 1), "{:?}", log.notes);
+    let id = azos_pkg::receipt::id_prefix(&Package::parse(&old).unwrap().id());
+    let why = Refusal::Boot(proto::BootWhy::Volume).code();
+    assert_eq!(log.records.iter().filter(|r| r.image_hash_prefix == id && r.n[2] == why).count(), 1, "on record once");
+    assert_eq!(apps(&mut v), before, "its files are not strays");
+    let (_, a, log) = run(&mut v, d, 0);
+    assert_eq!((a.packages, a.skipped), (1, 0), "the next boot writes it again: {:?}", log.notes);
+}
+
+/// Canary (by hand): an unreadable index taken for no index: the package is not held.
+#[test]
+fn unread_index_holds_its_packages() {
+    let d = signed_device();
+    let mut v = volume();
+    stage(&mut v, &acme());
+    let index = floor_index(None, &author());
+    put_index(&mut v, &index);
+    let floors = |v: &mut Volume<MemDev>| floors_of(&apply(v, &mut topo(d), &enforcing(), &mut Log::default()));
+    assert_eq!(floors(&mut v), [("ACME.ELF".to_string(), false)], "the index names no floor");
+    v.device_mut().fail_reads_of(&index[index.len() - 32..]);
+    assert_eq!(floors(&mut v), [("ACME.ELF".to_string(), true)], "no one can say");
+}
+
 #[test]
 fn a_program_changed_on_the_volume_is_written_back() {
     let d = signed_device();
@@ -732,8 +919,10 @@ fn plan(t: &Topology<'static>, first_package_row: usize) -> Vec<tree::Row<'stati
             serves: b"-",
             needs: b"-",
             dir: if i >= first_package_row { b"/pkg/APPS" } else { b"" },
+            path: b"",
             args: b"",
             lazy: r.lazy,
+            deferred: r.install == azos_topology::types::InstallMode::Deferred,
         })
         .collect()
 }
@@ -882,7 +1071,7 @@ fn a_row_whose_name_the_launch_table_cannot_intern_is_denied() {
     let mut i = 0;
     while named(&t) < pkg_apply::LAUNCH_NAMES_MAX {
         let name: &'static str = Box::leak(format!("NAME{i}.ELF").into_boxed_str());
-        let grant = azos_topology::CapSpec { kind: CapKind::Node, perms: CapPerms::EXEC, target: MaybeStr::from_bytes(name.as_bytes()), transfer: false, ops: 0 };
+        let grant = azos_topology::CapSpec { kind: CapKind::Node, perms: CapPerms::EXEC, target: MaybeStr::from_bytes(name.as_bytes()), transfer: false, actuator: false, ops: 0 };
         t.push_task(MaybeStr::from_bytes(format!("HOLD{i}.ELF").leak().as_bytes()), MaybeStr::from_bytes(b"best_effort"), 20, &[grant]).unwrap();
         i += 1;
     }
@@ -920,13 +1109,13 @@ fn package_grants_do_not_count_against_the_image_names() {
     let mut i = 0;
     while names(&t) < pkg_apply::LAUNCH_NAMES_MAX - 1 {
         let name: &'static str = Box::leak(format!("NAME{i}.ELF").into_boxed_str());
-        let grant = azos_topology::CapSpec { kind: CapKind::Node, perms: CapPerms::EXEC, target: MaybeStr::from_bytes(name.as_bytes()), transfer: false, ops: 0 };
+        let grant = azos_topology::CapSpec { kind: CapKind::Node, perms: CapPerms::EXEC, target: MaybeStr::from_bytes(name.as_bytes()), transfer: false, actuator: false, ops: 0 };
         t.push_task(MaybeStr::from_bytes(format!("HOLD{i}.ELF").leak().as_bytes()), MaybeStr::from_bytes(b"best_effort"), 20, &[grant]).unwrap();
         i += 1;
     }
     for i in 0..8 {
         let target: &'static str = Box::leak(format!("pkg.{:064x}", i + 1).into_boxed_str());
-        let grant = azos_topology::CapSpec { kind: CapKind::Node, perms: CapPerms::EXEC, target: MaybeStr::from_bytes(target.as_bytes()), transfer: false, ops: 0 };
+        let grant = azos_topology::CapSpec { kind: CapKind::Node, perms: CapPerms::EXEC, target: MaybeStr::from_bytes(target.as_bytes()), transfer: false, actuator: false, ops: 0 };
         t.push_task(MaybeStr::from_bytes(format!("PKGH{i}.ELF").leak().as_bytes()), MaybeStr::from_bytes(b"best_effort"), 20, &[grant]).unwrap();
     }
     let mut log = Log::default();
@@ -941,7 +1130,7 @@ fn package_grants_do_not_count_against_the_image_names() {
 /// changes nothing.
 #[test]
 fn extending_the_grants_of_a_row_keeps_its_grants_and_the_others() {
-    let g = |t: &'static [u8]| azos_topology::CapSpec { kind: CapKind::Node, perms: CapPerms::EXEC, target: MaybeStr::from_bytes(t), transfer: false, ops: 0 };
+    let g = |t: &'static [u8]| azos_topology::CapSpec { kind: CapKind::Node, perms: CapPerms::EXEC, target: MaybeStr::from_bytes(t), transfer: false, actuator: false, ops: 0 };
     let mut t = Box::new(Topology::empty());
     let push = |t: &mut Topology<'static>, n: &'static [u8], caps: &[azos_topology::CapSpec<'static>]| {
         t.push_task(MaybeStr::from_bytes(n), MaybeStr::from_bytes(b"best_effort"), 20, caps).unwrap();

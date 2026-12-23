@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Link-local `FE80::/64` plus EUI-64 (RFC 4291 §2.5.1), one SLAAC /64, ICMPv6, UDP and TCP.
+//! Link-local `FE80::/64` and one SLAAC /64, both with RFC 7217 stable opaque interface identifiers (RFC 8064 §3), ICMPv6, UDP and TCP.
 //! No extension headers, no neighbour cache (unicast leaves as Ethernet broadcast), no DHCPv6, no DAD of the link-local.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use azos_crypto::ct::secure_zero;
 use azos_rings::{Log, Writer};
 use azos_sync::SpinLock;
 
@@ -76,6 +77,12 @@ struct Slaac {
     router_mac:    [u8; 6],
     router_expiry: u64,
     dad:           Dad,
+    /// RFC 7217 `Net_Iface`. It only enters the hash.
+    mac:           [u8; 6],
+    /// RFC 7217 `DAD_Counter` of `global`.
+    dad_counter:   u8,
+    /// The DAD wait in ticks, from the advertisement that formed `global`.
+    dad_wait:      u64,
 }
 
 /// One probe (`DupAddrDetectTransmits` 1, RFC 4862 §5.4).
@@ -84,14 +91,15 @@ enum Dad {
     /// Tentative until this tick: not a source, not a destination, and a solicitation for it draws no answer.
     Tentative(u64),
     Assigned,
-    /// §5.4.5: another node holds it. A later advertisement does not try again. It goes when the valid lifetime ends.
+    /// §5.4.5: another node holds every identifier RFC 7217 §6 lets us try. A later advertisement does not try again. It goes when the valid lifetime ends.
     Duplicate,
 }
 
 impl Slaac {
     const fn new() -> Self {
         Slaac { global: [0; 16], global_expiry: 0, onlink: false,
-                router_mac: [0; 6], router_expiry: 0, dad: Dad::Assigned }
+                router_mac: [0; 6], router_expiry: 0, dad: Dad::Assigned,
+                mac: [0; 6], dad_counter: 0, dad_wait: 0 }
     }
 
     fn tentative(&self, addr: &[u8; 16], now: u64) -> bool {
@@ -104,6 +112,17 @@ static SLAAC: SpinLock<Slaac> = SpinLock::new(Slaac::new());
 
 /// Tick the DAD wait ends. 0 means none. Read without the SLAAC lock.
 static DAD_DUE: AtomicU64 = AtomicU64::new(0);
+
+/// Tick of the next try to bring IPv6 up while the entropy pool is unseeded, or of the next look at an address kept past its lifetime. 0 means none.
+static PENDING_DUE: AtomicU64 = AtomicU64::new(0);
+
+/// RFC 7217 `secret_key`. Drawn once from the seeded pool and held in RAM like the stack's other keys: there is no store, so each boot draws a new one.
+static IID_KEY: SpinLock<Option<[u8; 32]>> = SpinLock::new(None);
+
+/// RFC 7217 §6 `IDGEN_RETRIES`: identifiers tried after the first one, for a duplicate or a reserved identifier.
+pub const IDGEN_RETRIES: u8 = 3;
+
+pub const LINK_LOCAL_PREFIX: [u8; 8] = [0xFE, 0x80, 0, 0, 0, 0, 0, 0];
 
 /// `RetransTimer` when a Router Advertisement leaves it unspecified (RFC 4861 §10, `RETRANS_TIMER`).
 const RETRANS_TIMER_MS: u32 = 1000;
@@ -134,30 +153,65 @@ impl Ipv6Hdr {
     pub fn payload_length(&self) -> u16 { u16::from_be_bytes(self.payload_len) }
 }
 
-/// EUI-64 link-local from a MAC (RFC 4291 §2.5.6).
-pub fn eui64_link_local(mac: &[u8; 6]) -> [u8; 16] {
-    let mut addr = [0u8; 16];
-    addr[0] = 0xFE;
-    addr[1] = 0x80;
-    addr[8]  = mac[0] ^ 0x02; // flip U/L bit
-    addr[9]  = mac[1];
-    addr[10] = mac[2];
-    addr[11] = 0xFF;
-    addr[12] = 0xFE;
-    addr[13] = mac[3];
-    addr[14] = mac[4];
-    addr[15] = mac[5];
-    addr
+fn iid_key() -> Option<[u8; 32]> {
+    if let Some(k) = *IID_KEY.lock() { return Some(k); }
+    if !crate::net_random_installed() { return None; }
+    let mut b = [0u8; 32];
+    let seeded = crate::net_random_fill(&mut b);
+    let k = seeded.then(|| *IID_KEY.lock().get_or_insert(b));
+    secure_zero(&mut b);
+    k
 }
 
+/// RFC 5453 and the IANA registry: Subnet-Router anycast (all zero), the IANA Ethernet block `0200:5EFF:FExx:xxxx`, and the subnet anycast range `FDFF:FFFF:FFFF:FF80` up (RFC 2526).
+pub fn reserved_iid(iid: &[u8; 8]) -> bool {
+    *iid == [0; 8]
+        || iid[..5] == [0x02, 0x00, 0x5E, 0xFF, 0xFE]
+        || (iid[..7] == [0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF] && iid[7] >= 0x80)
+}
+
+/// RFC 7217 §5: the first 64 bits of HMAC-SHA256(`secret_key`; Prefix, Net_Iface, Network_ID, DAD_Counter). A wired link names no Network_ID: its length octet is 0.
+/// The address of the first identifier from `counter` on that is not reserved, with its counter. `None` before the pool is seeded or past [`IDGEN_RETRIES`].
+pub fn opaque_addr(prefix: &[u8; 8], mac: &[u8; 6], counter: u8) -> Option<([u8; 16], u8)> {
+    let mut key = iid_key()?;
+    let mut out = None;
+    for c in counter..=IDGEN_RETRIES {
+        let iid: [u8; 8] = if cfg!(feature = "slaac-eui64-canary") {
+            [mac[0] ^ 0x02, mac[1], mac[2], 0xFF, 0xFE, mac[3], mac[4], mac[5]]
+        } else {
+            let d = azos_crypto::hkdf::hmac_sha256(&key, &[&prefix[..], &mac[..], &[0], &[c]]);
+            [d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]
+        };
+        if !reserved_iid(&iid) {
+            let mut addr = [0u8; 16];
+            addr[..8].copy_from_slice(prefix);
+            addr[8..].copy_from_slice(&iid);
+            out = Some((addr, c));
+            break;
+        }
+    }
+    secure_zero(&mut key);
+    out
+}
+
+/// Forget the identifier key, as a reboot does.
+#[cfg(test)]
+pub(super) fn forget_iid_key() {
+    *IID_KEY.lock() = None;
+}
+
+/// With the pool unseeded no address is formed, and [`ipv6_tick`] tries again each second.
 pub fn ipv6_init(mac: &[u8; 6]) {
-    let ll = eui64_link_local(mac);
-    LINK_LOCAL_TX
-        .lock()
-        .get_or_insert_with(|| LINK_LOCAL.writer().expect("LINK_LOCAL: second writer"))
-        .publish(ll);
-    *SLAAC.lock() = Slaac::new();
+    *SLAAC.lock() = Slaac { mac: *mac, ..Slaac::new() };
     DAD_DUE.store(0, Ordering::Release);
+    let Some((ll, _)) = opaque_addr(&LINK_LOCAL_PREFIX, mac, 0) else {
+        IPV6_READY.store(false, Ordering::Release);
+        PENDING_DUE.store(azos_time::now().saturating_add(azos_time::TIMER_FREQ).max(1), Ordering::Release);
+        super::tcp::note_deadline(next_deadline());
+        return;
+    };
+    PENDING_DUE.store(0, Ordering::Release);
+    LINK_LOCAL.publish(&mut LINK_LOCAL_TX.lock(), ll);
     IPV6_READY.store(true, Ordering::Release);
     // RFC 4861 §6.3.7. Once: a lost solicitation costs one router interval, and the router repeats its advertisement.
     send_router_solicitation(mac);
@@ -174,19 +228,35 @@ pub fn ipv6_ready() -> bool { IPV6_READY.load(Ordering::Acquire) }
 
 /// `None` while tentative, duplicate, or expired (RFC 4862 §5.4). Past the probe's wait the address is ours even if [`ipv6_tick`] has not run.
 pub fn ipv6_global() -> Option<[u8; 16]> {
-    let s = SLAAC.lock();
-    if s.global == [0u8; 16] { return None; }
     let now = azos_time::now();
-    if now >= s.global_expiry { return None; }
-    match s.dad {
-        Dad::Duplicate => None,
-        Dad::Tentative(until) if now < until => None,
-        _ => Some(s.global),
+    let (global, expiry, dad) = { let s = SLAAC.lock(); (s.global, s.global_expiry, s.dad) };
+    let ours = match dad {
+        Dad::Duplicate => false,
+        Dad::Tentative(until) if now < until => false,
+        _ => global != [0u8; 16],
+    };
+    (ours && (now < expiry || keep_lapsed(&global, expiry, now))).then_some(global)
+}
+
+/// How long a live machine keeps an address past its valid lifetime before it is looked at again.
+const KEPT_LOOK_S: u32 = 60;
+
+/// The valid lifetime of `global` ended at `expiry`. A live machine keeps the address, [`KEPT_LOOK_S`] at a time, each recorded; [`ipv6_tick`] looks at the end of each and asks the routers once it is gone.
+/// The hold is asked without the SLAAC lock: a refusal writes a record.
+fn keep_lapsed(global: &[u8; 16], expiry: u64, now: u64) -> bool {
+    use azos_common::envelope::{setting_held, StopSetting};
+    if !setting_held(StopSetting::Address) { return false; }
+    let mut st = SLAAC.lock();
+    if st.global == *global && st.global_expiry == expiry {
+        st.global_expiry = secs_to_expiry(now, KEPT_LOOK_S);
+        PENDING_DUE.store(st.global_expiry, Ordering::Release);
     }
+    true
 }
 
 #[inline]
 pub fn is_our_addr(addr: &[u8; 16]) -> bool {
+    if !ipv6_ready() { return false; }
     let ll = LINK_LOCAL.latest().1;
     *addr == ll || ipv6_global() == Some(*addr)
 }
@@ -226,10 +296,12 @@ pub fn solicited_node(addr: &[u8; 16]) -> [u8; 16] {
     g
 }
 
-/// All-nodes and the link-local's solicited-node group (RFC 4291 §2.8). The SLAAC address shares that interface id.
-#[inline]
+/// All-nodes and the solicited-node groups of the link-local and the SLAAC address (RFC 4291 §2.8), tentative included (RFC 4862 §5.4.2): their identifiers differ.
 pub fn is_joined_group(addr: &[u8; 16]) -> bool {
-    is_all_nodes(addr) || *addr == solicited_node(&ipv6_link_local())
+    if !ipv6_ready() { return false; }
+    if is_all_nodes(addr) || *addr == solicited_node(&ipv6_link_local()) { return true; }
+    let g = SLAAC.lock().global;
+    g != [0u8; 16] && *addr == solicited_node(&g)
 }
 
 /// Unfolded 32-bit sum (RFC 8200 §8.1), so a TCP checksum can add the segment to it.
@@ -431,6 +503,16 @@ fn icmpv6_neighbor_advertisement(dst: &[u8; 16], dst_mac: Option<&[u8; 6]>, targ
 
 /// `frame` is the Ethernet payload. A next-header this stack does not handle, including an extension header, is dropped.
 pub fn ipv6_rx(frame: &[u8], frame_len: usize) {
+    deliver(frame, frame_len, true);
+}
+
+/// Host tests: a packet of ours to an address of ours, which no wire carried.
+#[cfg(test)]
+pub(super) fn loopback_rx(packet: &[u8]) {
+    deliver(packet, packet.len(), false);
+}
+
+fn deliver(frame: &[u8], frame_len: usize, wire: bool) {
     // `frame_len` is the caller's claim. The slices below trust it.
     if frame_len < IPV6_HDR_SIZE || frame_len > frame.len() { return; }
     if (frame[0] >> 4) != IPV6_VERSION { return; }
@@ -442,8 +524,8 @@ pub fn ipv6_rx(frame: &[u8], frame_len: usize) {
     let dst: &[u8; 16] = frame[24..40].try_into().unwrap();
     // RFC 4291 §2.7: a multicast source would be the destination of every reply this stack builds.
     if is_multicast(src) { return; }
-    // RFC 4291 §2.5.3: `::1` stays inside a host.
-    if *src == LOOPBACK && !cfg!(feature = "ipv6-loopback-src-canary") {
+    // RFC 4291 §2.5.3: `::1` stays inside a host, and a frame that says it comes from us does not.
+    if wire && (*src == LOOPBACK || (!is_unspecified(src) && is_our_addr(src))) && !cfg!(feature = "ipv6-loopback-src-canary") {
         super::ip::note_martian_drop();
         return;
     }
@@ -452,6 +534,14 @@ pub fn ipv6_rx(frame: &[u8], frame_len: usize) {
         && frame[6] != NEXTHDR_ICMPV6
         && !cfg!(feature = "ipv6-unspecified-src-canary")
     {
+        return;
+    }
+
+    // `::ffff:0:0/96` is an IPv4 address that never travels as IPv6 (RFC 4291 §2.5.5.2).
+    if src[..10] == [0; 10] && src[10..12] == [0xFF; 2]
+        && !cfg!(feature = "ipv6-mapped-src-canary")
+    {
+        super::ip::note_martian_drop();
         return;
     }
 
@@ -597,6 +687,8 @@ fn ra_process(src: &[u8; 16], ra: &[u8]) {
     }
 
     let now = azos_time::now();
+    // After `now`: a live machine keeps an address whose lifetime ends here, and another prefix does not replace it.
+    let _ = ipv6_global();
     let mut st = SLAAC.lock();
 
     if router_lifetime == 0 {
@@ -617,26 +709,28 @@ fn ra_process(src: &[u8; 16], ra: &[u8]) {
     {
         return;
     }
-    let mut addr = prefix;
-    addr[8..].copy_from_slice(&ipv6_link_local()[8..]);
+    let mut p8 = [0u8; 8];
+    p8.copy_from_slice(&prefix[..8]);
 
     let held = st.global != [0u8; 16] && now < st.global_expiry;
-    let mut probe = false;
+    let mut probe = None;
     if !held {
+        let Some((addr, counter)) = opaque_addr(&p8, &st.mac, 0) else { return };
         st.global = addr;
+        st.dad_counter = counter;
+        st.dad_wait = (retrans_ms as u64 * azos_time::TIMER_FREQ / 1000).max(1);
         st.global_expiry = secs_to_expiry(now, valid);
         // §5.4: tentative until one RetransTimer passes with no claim.
         // Canary (host suite `net-tests`): it is ours at once, with no probe.
         if cfg!(feature = "slaac-no-dad-canary") {
             st.dad = Dad::Assigned;
         } else {
-            let until = now.saturating_add(
-                retrans_ms as u64 * azos_time::TIMER_FREQ / 1000).max(now + 1);
+            let until = now.saturating_add(st.dad_wait);
             st.dad = Dad::Tentative(until);
             DAD_DUE.store(until, Ordering::Release);
-            probe = true;
+            probe = Some(addr);
         }
-    } else if st.global == addr {
+    } else if st.global[..8] == p8 {
         // §5.5.3 (e): a shorter lifetime may lower what remains only to two hours, so a forged RA cannot expire an address in use.
         // Canary (host suite `net-tests`): any valid lifetime up to what remains is lowered to two hours, a three-hour one included.
         let remaining_s = if st.global_expiry == u64::MAX { u64::MAX } else {
@@ -655,7 +749,7 @@ fn ra_process(src: &[u8; 16], ra: &[u8]) {
     }
     st.onlink = p[3] & PIO_FLAG_ONLINK != 0;
     drop(st);
-    if probe {
+    if let Some(addr) = probe {
         dad_probe(&addr);
         // An inline `net_poll` is not the poller. Wake it for the end of the wait.
         super::tcp::note_deadline(next_deadline());
@@ -682,32 +776,65 @@ fn dad_tentative(addr: &[u8; 16]) -> bool {
     SLAAC.lock().tentative(addr, azos_time::now())
 }
 
-/// RFC 4862 §5.4.5. The console line is the RFC's "log a system management error".
+/// RFC 4862 §5.4.5 and RFC 7217 §6: the next `DAD_Counter` forms another address and probes it, up to [`IDGEN_RETRIES`]. The console line is the RFCs' "log a system management error".
+/// No IDGEN_DELAY: the probe leaves at once.
 fn dad_duplicate(addr: &[u8; 16]) {
-    {
+    let now = azos_time::now();
+    let retry = {
         let mut st = SLAAC.lock();
-        if !st.tentative(addr, azos_time::now()) { return; }
-        st.dad = Dad::Duplicate;
-        DAD_DUE.store(0, Ordering::Release);
-    }
+        if !st.tentative(addr, now) { return; }
+        let mut p8 = [0u8; 8];
+        p8.copy_from_slice(&addr[..8]);
+        let next = st.dad_counter.checked_add(1).and_then(|c| opaque_addr(&p8, &st.mac, c));
+        match next {
+            Some((a, c)) => {
+                let until = now.saturating_add(st.dad_wait);
+                st.global = a;
+                st.dad_counter = c;
+                st.dad = Dad::Tentative(until);
+                DAD_DUE.store(until, Ordering::Release);
+                Some(a)
+            }
+            None => {
+                st.dad = Dad::Duplicate;
+                DAD_DUE.store(0, Ordering::Release);
+                None
+            }
+        }
+    };
     azos_records::kprintln!(
         "[NET] IPv6 SLAAC: {:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}:\
-         {:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x} is in use on the link (DAD): not assigned",
+         {:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x} is in use on the link (DAD): {}",
         addr[0], addr[1], addr[2], addr[3], addr[4], addr[5], addr[6], addr[7],
-        addr[8], addr[9], addr[10], addr[11], addr[12], addr[13], addr[14], addr[15]
+        addr[8], addr[9], addr[10], addr[11], addr[12], addr[13], addr[14], addr[15],
+        if retry.is_some() { "trying another identifier" } else { "not assigned" }
     );
+    if let Some(a) = retry {
+        dad_probe(&a);
+        super::tcp::note_deadline(next_deadline());
+    }
 }
 
-/// End of the DAD wait, folded into `tcp::next_deadline`.
+/// End of the DAD wait or of the wait for a seeded pool, folded into `tcp::next_deadline`.
 pub fn next_deadline() -> Option<u64> {
-    match DAD_DUE.load(Ordering::Acquire) {
-        0 => None,
-        d => Some(d),
-    }
+    [DAD_DUE.load(Ordering::Acquire), PENDING_DUE.load(Ordering::Acquire)]
+        .into_iter().filter(|&d| d != 0).min()
 }
 
 /// A finished DAD wait assigns the address and tells all-routers (RFC 9131 §4.1). Solicited and Override stay clear, so the advertisement creates a router entry and does not replace one.
 pub fn ipv6_tick() {
+    let pending = PENDING_DUE.load(Ordering::Acquire);
+    if pending != 0 && azos_time::now() >= pending
+        && PENDING_DUE.compare_exchange(pending, 0, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    {
+        // Kept again while the machine is live, which sets the next look.
+        let _ = ipv6_global();
+        let (mac, gone) = {
+            let st = SLAAC.lock();
+            (st.mac, st.global == [0u8; 16] || azos_time::now() >= st.global_expiry)
+        };
+        if gone { ipv6_init(&mac); }
+    }
     let due = DAD_DUE.load(Ordering::Acquire);
     if due == 0 { return; }
     let now = azos_time::now();

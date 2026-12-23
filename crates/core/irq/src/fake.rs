@@ -23,6 +23,7 @@ pub enum Op {
     Unmask(u32),
     Route(u32, u32),
     Release(u32),
+    Retrigger(u32, u32),
 }
 
 struct State {
@@ -32,6 +33,8 @@ struct State {
     masked: BTreeSet<u32>,
     kernel: BTreeSet<u32>,
     refused: BTreeSet<u32>,
+    /// Lines whose edge is lost while they are masked.
+    lossy: BTreeSet<u32>,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -41,6 +44,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     masked: BTreeSet::new(),
     kernel: BTreeSet::new(),
     refused: BTreeSet::new(),
+    lossy: BTreeSet::new(),
 });
 
 fn state() -> MutexGuard<'static, State> {
@@ -48,6 +52,8 @@ fn state() -> MutexGuard<'static, State> {
 }
 
 pub fn reset() {
+    #[cfg(feature = "irq-move-deferred-kept-on-unbind-canary")]
+    { *KEPT_MOVE.lock().unwrap() = None; }
     let mut s = state();
     s.log.clear();
     s.pending.clear();
@@ -55,6 +61,7 @@ pub fn reset() {
     s.masked.clear();
     s.kernel.clear();
     s.refused.clear();
+    s.lossy.clear();
 }
 
 /// Calls since the previous `take_log`, in call order.
@@ -62,9 +69,17 @@ pub fn take_log() -> Vec<Op> {
     core::mem::take(&mut state().log)
 }
 
-/// Leave `line` pending for a later claim.
+/// Leave `line` pending for a later claim. A masked line that loses its edge ([`lossy`]) forgets it.
 pub fn raise(line: u32) {
-    state().pending.push_back(line);
+    let mut s = state();
+    if !(s.lossy.contains(&line) && s.masked.contains(&line)) {
+        s.pending.push_back(line);
+    }
+}
+
+/// `line` signals by edge and forgets one that arrives while it is masked, as an IOAPIC pin does.
+pub fn lossy(line: u32) {
+    state().lossy.insert(line);
 }
 
 /// The kernel drives `line`. Ring 3 may not take it.
@@ -82,6 +97,13 @@ pub fn is_masked(line: u32) -> bool {
 }
 
 impl super::IrqChip for FakeChip {
+    fn line_limit(&self) -> u32 { u32::MAX }
+
+    fn open_cpu(&self, _cpu: u32, _lines: u32) -> bool { true }
+
+    const LPI_DESCS: usize = crate::desc::LPI_POOL;
+
+    fn ipi_work(&self) {}
     fn claim(&self, _cpu: u32) -> Option<u32> {
         let mut s = state();
         let line = s.pending.iter().position(|l| !s.masked.contains(l)).and_then(|i| s.pending.remove(i))?;
@@ -131,4 +153,31 @@ impl super::IrqChip for FakeChip {
             s.masked.insert(line);
         }
     }
+
+    fn move_kernel(&self, _line: u32, _from: u32, _to: u32) -> bool {
+        false
+    }
+
+    fn loses_masked_edge(&self, line: u32) -> bool {
+        state().lossy.contains(&line)
+    }
+
+    fn retrigger(&self, line: u32, cpu: u32) {
+        let mut s = state();
+        s.log.push(Op::Retrigger(line, cpu));
+        s.pending.push_back(line);
+    }
+}
+
+#[cfg(feature = "irq-move-deferred-kept-on-unbind-canary")]
+static KEPT_MOVE: Mutex<Option<(u32, u32)>> = Mutex::new(None);
+
+#[cfg(feature = "irq-move-deferred-kept-on-unbind-canary")]
+pub(crate) fn keep_move(line: u32, dest: Option<u32>) {
+    *KEPT_MOVE.lock().unwrap() = dest.map(|cpu| (line, cpu));
+}
+
+#[cfg(feature = "irq-move-deferred-kept-on-unbind-canary")]
+pub(crate) fn take_move(line: u32) -> Option<u32> {
+    KEPT_MOVE.lock().unwrap().take_if(|(irq, _)| *irq == line).map(|(_, cpu)| cpu)
 }

@@ -191,6 +191,10 @@ impl Tree {
         Self { root: NIL, len: 0, id, seq: 0, avg: Avg::new() }
     }
 
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
     pub fn root(&self) -> u32 {
         self.root
     }
@@ -201,6 +205,11 @@ impl Tree {
 
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    /// The sums of every linked entity.
+    pub fn avg(&self) -> Avg {
+        self.avg
     }
 
     /// The sums of every linked entity but `skip` (when this tree holds it):

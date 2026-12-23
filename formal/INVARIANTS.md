@@ -2,8 +2,9 @@
 
 This is the ledger of system-wide invariants. Each row names the code that
 maintains the property and the test or proof that checks it. A row is only as
-strong as its last column: the gate runs the Kani harnesses (see
-`formal/README.md`) and the host test crates, and does not run the TLA+ specs.
+strong as its last column: the gate runs the Kani harnesses and the TLA+ specs
+with their negatives (see `formal/README.md`; a spec row skips where TLC is
+missing, and the nightly row is red then) and the host test crates.
 
 Each row carries two stable names, `INV-n` and a requirement tag `REQ-nnn`.
 The code carries the tag: a `// REQ-nnn` comment line above each item a row
@@ -21,7 +22,7 @@ Source: `crates/core/caps/src/cap.rs`, `crates/core/caps/src/objref.rs`, `crates
 
 | ID | Invariant | Enforced by | Checked by |
 |---|---|---|---|
-| INV-1 (REQ-001) | Within a cycle a capability slot's generation only grows. A slot freed at `CapHandle::MAX_GENERATION` is parked and restarts only after a sweep has confirmed no warrant names it, so a reference between domains never revives; a stale handle, presentable only by the domain owning the table, is refused for 65,534 grants of its slot. | `CapTable::allocate_slot` (skips a slot whose generation is not below `CapHandle::MAX_GENERATION`), with `CapTable::bump_generation` as a second check, both called by `CapTable::grant_warranted`, and `CapTable::unpark` called by `cap_store::sweep` after a confirming pass, in `crates/core/caps/src/cap.rs`; the field width is `CapHandle::GEN_BITS` in `crates/core/abi/src/cap.rs` | `RetiredNeverReissued` in `formal/tla/cap_table.tla` for one cycle (not run by the gate); host tests `a_slot_at_the_top_is_parked_and_restarts_only_through_unpark`, `bump_generation_refuses_a_spent_slot_instead_of_wrapping` and, in `tests/host/cap-tests`, `a_warrant_does_not_revive_across_a_restart`; ktest `cap_slot_restarts_past_its_last_generation` |
+| INV-1 (REQ-001) | Within a cycle a capability slot's generation only grows. A slot freed at `CapHandle::MAX_GENERATION` is parked and restarts only after a sweep has confirmed no warrant names it, so a reference between domains never revives; a stale handle, presentable only by the domain owning the table, is refused for 65,534 grants of its slot. | `CapTable::place` (passes over a slot whose generation is not below `CapHandle::MAX_GENERATION`), called by `CapTable::allocate` for `CapTable::grant_warranted` and by `cap_store::move_caps`, and `CapTable::unpark` called by `cap_store::sweep` after a confirming pass, in `crates/core/caps/src/cap.rs`; the field width is `CapHandle::GEN_BITS` in `crates/core/abi/src/cap.rs` | `RetiredNeverReissued` in `formal/tla/cap_table.tla` for one cycle; host tests `a_slot_at_the_top_is_parked_and_restarts_only_through_unpark`, `spent_slot_is_passed_over` and, in `tests/host/cap-tests`, `a_warrant_does_not_revive_across_a_restart`; ktest `cap_slot_restarts_past_its_last_generation` |
 | INV-2 (REQ-002) | A revoked capability is never accepted. A capability derived from a revoked one is refused with `CapError::Revoked` before the revocation sweep frees it. | `CapTable::revoke` and the occupancy, generation and `chain_alive` checks in `CapTable::resolve` | Kani `cap_revoked_stale`; host tests `revoked_cap_is_stale` and, in `tests/host/cap-tests`, `revoking_a_capability_revokes_what_was_derived_from_it_and_keeps_it` |
 | INV-3 (REQ-003) | A capability resolves only against the kind it was granted for: the slot's stored kind must equal the target type's kind. | `CapTable::resolve` (`w_ty_is(w, T::TYPE)`) in `crates/core/caps/src/cap.rs` | Kani `cap_forge_impossible_empty_slot`; host test `wrong_kind_fails` |
 | INV-4 (REQ-004) | A use succeeds only if the slot's stored permissions contain every permission the use needs. | `CapTable::resolve` (`w_perms(w).contains(need)`) | Kani `cap_perms_required`; host test `missing_perms_rejected` |

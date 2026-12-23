@@ -3,6 +3,7 @@
 //! Written by hand. The std build graph cannot include the IDL proc macro,
 //! and this client has to match the generated `azos_devif` entropy dispatcher.
 
+use azos_abi::error::Status;
 use azos_abi::ipc_msg::{MsgDesc, MSG_VERSION};
 use azos_crng::user::Error;
 
@@ -17,9 +18,9 @@ pub const NOT_READY: u32 = 3;
 /// Code `fill` returns when the call never reached the interface. Same value as `azos_devif::outcome::NO_SERVER`.
 pub const NO_SERVER: u32 = 9;
 
-/// `call` overwrites the request with the reply and returns 0 on delivery.
+/// `call` overwrites the request with the reply.
 /// A failure (unseeded pool, missing `READ`, or no server) can leave a prefix of `out` filled.
-pub fn fill(call: &mut dyn FnMut(&mut MsgDesc) -> isize, out: &mut [u8]) -> Result<(), u32> {
+pub fn fill(call: &mut dyn FnMut(&mut MsgDesc) -> Result<(), Status>, out: &mut [u8]) -> Result<(), u32> {
     let mut done = 0;
     while done < out.len() {
         let want = (out.len() - done).min(DRAW_WORDS * 8);
@@ -27,7 +28,7 @@ pub fn fill(call: &mut dyn FnMut(&mut MsgDesc) -> isize, out: &mut [u8]) -> Resu
         let mut m = MsgDesc { version: MSG_VERSION, n_words: 2, ..MsgDesc::default() };
         m.words[0] = (ENTROPY_ID as u64) << 32 | LEVEL << 16 | OP_DRAW;
         m.words[1] = words as u64;
-        let result = if call(&mut m) != 0 || m.n_words < 2 || m.words[0] != 0 {
+        let result = if call(&mut m).is_err() || m.n_words < 2 || m.words[0] != 0 {
             Err(NO_SERVER)
         } else if m.words[1] != 0 {
             Err(u32::try_from(m.words[1]).unwrap_or(NO_SERVER))
@@ -105,7 +106,7 @@ pub fn hashmap_random_keys() -> Result<(u64, u64), Error> {
         || Some(crate::time::now_ns()).filter(|&ns| ns != 0),
         || {
             if !NOTED.swap(true, Ordering::Relaxed) {
-                crate::console::write(crate::start::Role::Log, b"[std] entropy not seeded: HashMap keys wait for the pool\n");
+                let _ = crate::console::write(crate::start::Role::Log, b"[std] entropy not seeded: HashMap keys wait for the pool\n");
             }
         },
     )

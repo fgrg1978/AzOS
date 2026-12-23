@@ -105,6 +105,7 @@
 7	path:crates/lib/
 8	azos_libsys
 8	azos_libsys_macros
+8	azos_rt_core
 8	azos_stdrt
 8	path:sdk/
 8	path:tests/

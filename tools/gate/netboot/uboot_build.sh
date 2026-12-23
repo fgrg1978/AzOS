@@ -72,6 +72,9 @@ jobs="${CARGO_BUILD_JOBS:-2}"
     for sym in FIT_SIGNATURE RSA RSA_VERIFY; do
         grep -q "^CONFIG_$sym=y\$" "$bld/.config" || { echo "uboot_build: CONFIG_$sym was dropped" >&2; exit 1; }
     done
+    for sym in VIDEO VIDEO_BMP_RLE8 PROT_TCP; do
+        if grep -q "^CONFIG_$sym=y\$" "$bld/.config"; then echo "uboot_build: CONFIG_$sym is still set" >&2; exit 1; fi
+    done
     grep -q '^CONFIG_BOOTCOMMAND="source ${scriptaddr}"$' "$bld/.config" || { echo "uboot_build: CONFIG_BOOTCOMMAND was dropped" >&2; exit 1; }
     "$gmake" O="$bld" -j"$jobs" LD="$lld" HOSTCFLAGS="$hostcflags" HOSTLDFLAGS="$hostldflags" >&2
 )

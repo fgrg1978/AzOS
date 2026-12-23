@@ -42,9 +42,9 @@ azos_rings = { workspace = true }
 azos_drv_sensor = { workspace = true, optional = true }
 # The virtio-sound device (Kconfig DRV_VIRTIO_SND).
 azos_drv_virtio = { workspace = true, optional = true }
-# The Robot domain: the motors whose lines no device capability reaches, and
-# the camera's frame ring.
+# The Robot domain: the motors whose lines no device capability reaches.
 azos_robot = { workspace = true, optional = true }
+# The camera's frame ring.
 azos_cam_ring = { workspace = true, optional = true }
 
 [features]
@@ -63,9 +63,11 @@ block-bounce-plain-on-rt-canary = []
 # Kernel feature `board-io` (Kconfig BOARD_IO): the buzzer's kernel host, the
 # `Adc` interface and the PWM channels' motor guard.
 board-io = ["dep:azos_drv_actuator", "dep:azos_drv_sensor"]
-# The Robot application domain: the motors' lines, the `Frame` interface and a
-# caller's buffer held across a copy (`Caller::pin_buffer`, the frame's).
-use-robot = ["dep:azos_robot", "dep:azos_cam_ring", "board-io"]
+# The `Frame` interface over the camera's frame ring, and a caller's buffer held
+# across a copy (`Caller::pin_buffer`). No robot crate is needed.
+camera = ["dep:azos_cam_ring"]
+# The Robot application domain: the motors' lines; its camera is `camera`.
+use-robot = ["dep:azos_robot", "camera", "board-io"]
 # Canary (syscall-tests `motor_guards`): the partner wheel's capability of a
 # pair rule is accepted whatever its device generation.
 device-gen-partner-unchecked-canary = []
@@ -89,6 +91,11 @@ virtio-snd = ["dep:azos_drv_virtio"]
 # are not kept from an acting Gpio op.
 gpio-unbound-falls-to-board-canary = []
 gpio-safety-guard-canary = []
+# `bus_actuator.rs` admits every write to a device the topology marks as an actuator: a row that is no actuation
+# row writes it (the syscall-tests row turns red). Never in a real build.
+i2c-actuator-gate-off-canary = []
+# `bus_stale` never finds an output stale: a periodic row that stops writing is not driven to its safe state.
+bus-stale-never-canary = []
 # Kconfig FAN (the kernel's `fan`, through `azos_syscall/fan`): the `Pwm` and
 # `Gpio` endpoints refuse the channels and pins a fan's board object claimed
 # (`devices.rs`).
@@ -139,6 +146,12 @@ vdso-bind-canary = []
 # Gate canary, never in a real build: `drivetrain_command` leaves a stop half
 # unapplied when its partner wheel is refused.
 drivetrain-half-canary = []
+# Host-suite canary (syscall-tests): a stop half whose wheel did not take it reads as landed.
+drivetrain-unlanded-stop-canary = []
+# motor_host.rs: a stop of one wheel leaves that wheel's half of the published command standing.
+wheel-stop-keeps-command-canary = []
+# motor_host.rs: a drive the halt rule refused counts as landed and leaves a receipt.
+halted-drive-landed-canary = []
 # Gate canary: a dead commander's wheels are taken off the table and
 # never stopped (ktest `motor_commander_exit_stops_its_wheels`).
 commander-exit-nostop-canary = []
@@ -157,3 +170,6 @@ commander-exit-nostop-canary = []
 # what makes the marker attribute an actuation to ring 3 and never to the
 # kernel's own path, which publishes through a channel.
 actuation-smoke = []
+
+[lints]
+workspace = true

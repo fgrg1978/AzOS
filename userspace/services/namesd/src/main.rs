@@ -88,9 +88,8 @@ impl Host for Kernel {
         Some((index, n))
     }
 
-    fn handle(&mut self, index: u32) -> Option<u32> {
-        let h = sys::cap_lookup(sys::ty::ENDPOINT.raw(), index);
-        (h > 0).then_some(h as u32)
+    fn handle(&mut self, index: u32) -> Option<azos_abi::cap::HandleWord> {
+        sys::caps::find::<sys::targets::Endpoint>(index).ok().map(|h| h.raw())
     }
 
     fn log(&mut self, line: &[u8]) {

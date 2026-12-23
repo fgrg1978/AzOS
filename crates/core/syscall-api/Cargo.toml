@@ -13,3 +13,6 @@ azos_abi = { path = "../abi" }
 # Kernel features of the same names (Kconfig PERSONALITY_LINUX, PERSONALITY_FOREIGN): the return-to-user work hooks of `SyscallServices`.
 personality-linux = []
 personality-foreign = []
+
+[lints]
+workspace = true

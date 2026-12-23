@@ -88,43 +88,13 @@ fn admission_cpus(cpus: usize) -> usize {
     if cfg!(feature = "sim-cpu-canary") { cpus + 1 } else { cpus }
 }
 
-/// Whether the kernel threads its lines there, which is whether admission books the IRQ thread.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Isa {
-    /// riscv64: threads its kernel lines.
-    Riscv64,
-    /// aarch64: threads its kernel lines.
-    Aarch64,
-    /// x86_64: threads none (the IOAPIC loses a masked edge).
-    X86_64,
-}
-
-impl Isa {
-    pub fn parse(s: &str) -> Option<Isa> {
-        match s {
-            "riscv64" => Some(Isa::Riscv64),
-            "aarch64" => Some(Isa::Aarch64),
-            "x86_64" => Some(Isa::X86_64),
-            _ => None,
-        }
-    }
-
-    pub fn threads_lines(self) -> bool {
-        self != Isa::X86_64
-    }
-}
-
-pub fn dry_boot(topo: &Topology<'_>, cpus: usize) -> DryBoot {
-    dry_boot_on(topo, cpus, Isa::Riscv64)
-}
-
 /// What `install_topology` and `admit` decide before the first frame is reserved. The IRQ thread follows `ba::irq_booking`.
-pub fn dry_boot_on(topo: &Topology<'_>, cpus: usize, isa: Isa) -> DryBoot {
+pub fn dry_boot(topo: &Topology<'_>, cpus: usize) -> DryBoot {
     let ncpus = admission_cpus(cpus);
     let mut d = DryBoot::new(cpus, Ok(()));
     if let Err(e) = topo.admission_check() {
         d.receipts.extend(ba::neverallow_receipt(&e));
-        d.receipts.extend(ba::isolated_without_cpu_receipt(&e, ncpus));
+        d.receipts.extend(ba::undeclared_row_receipt(&e, ncpus));
         d.install = Err(InstallRefusal::Admission(e));
         return d;
     }
@@ -132,7 +102,7 @@ pub fn dry_boot_on(topo: &Topology<'_>, cpus: usize, isa: Isa) -> DryBoot {
     d.rows = tasks.len();
     // The kernel's order (`classes::level_order`) is `Edf` unless the
     // `sched-dl-in-level` canary is armed, which a dry boot never is.
-    let step = ba::deadline_step_booked(topo, ncpus, LevelOrder::Edf, &[], ba::irq_booking(0, isa.threads_lines()));
+    let step = ba::deadline_step_booked(topo, ncpus, LevelOrder::Edf, &[], ba::irq_booking(0, true));
     d.receipts.extend(step.receipts().copied());
     d.deadline = Some(step.outcome);
     if let DeadlineOutcome::Admitted(r) | DeadlineOutcome::BandRefused(r, _) = step.outcome {
@@ -158,16 +128,12 @@ pub fn dry_boot_on(topo: &Topology<'_>, cpus: usize, isa: Isa) -> DryBoot {
 
 /// Parse `SCHED.TOM` then `CAPS.TOM` (the kernel's order) and dry-boot.
 pub fn dry_boot_files(caps: &[u8], sched: &[u8], cpus: usize) -> DryBoot {
-    dry_boot_files_on(caps, sched, cpus, Isa::Riscv64)
-}
-
-pub fn dry_boot_files_on(caps: &[u8], sched: &[u8], cpus: usize, isa: Isa) -> DryBoot {
     let mut t = Box::new(Topology::empty());
     let parsed = azos_topology::parse_sched(sched, &mut t)
         .map_err(|error| InstallRefusal::Parse { sched: true, error })
         .and_then(|_| azos_topology::parse_caps(caps, &mut t).map_err(|error| InstallRefusal::Parse { sched: false, error }));
     match parsed {
-        Ok(()) => dry_boot_on(&t, cpus, isa),
+        Ok(()) => dry_boot(&t, cpus),
         Err(e) => DryBoot::new(cpus, Err(e)),
     }
 }

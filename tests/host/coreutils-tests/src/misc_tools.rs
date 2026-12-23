@@ -7,7 +7,6 @@ use azos_coreutils::refuse::{REFUSALS, REFUSED};
 fn ok(name: &str, args: &[&str]) -> String {
     let mut m = Mem::new();
     m.cwd = b"/fat/work".to_vec();
-    m.env = vec![b"A=1".to_vec(), b"B=two words".to_vec()];
     m.wall = Some(1_700_000_000_123_456_789);
     assert_eq!(run(&mut m, name, args), 0, "{name} {args:?}: {}", m.err());
     m.out()
@@ -49,11 +48,10 @@ fn date_says_when_the_clock_is_not_set_and_will_not_set_it() {
 }
 
 #[test]
-fn env_and_pwd_print_what_the_spawner_gave() {
-    assert_eq!(ok("env", &[]), "A=1\nB=two words\n");
+fn pwd_prints_the_current_place() {
     assert_eq!(ok("pwd", &[]), "/fat/work\n");
     let mut m = Mem::new();
-    assert_eq!(run(&mut m, "env", &["A=1", "cmd"]), 2);
+    assert!(!azos_coreutils::is_tool(b"env"));
     assert_eq!(run(&mut m, "pwd", &["-P"]), 2);
 }
 
@@ -92,7 +90,6 @@ fn seq_stops_when_the_reader_goes_away() {
     impl Host for Closing {
         type File = usize;
         fn cwd(&self) -> &[u8] { self.0.cwd() }
-        fn env(&self, i: usize) -> Option<&[u8]> { self.0.env(i) }
         fn wall_ns(&self) -> Option<u64> { None }
         fn stdin(&mut self, b: &mut [u8]) -> Result<usize, Error> { self.0.stdin(b) }
         fn out(&mut self, b: &[u8]) -> Result<(), Error> {
@@ -102,7 +99,7 @@ fn seq_stops_when_the_reader_goes_away() {
         }
         fn err(&mut self, b: &[u8]) { Host::err(&mut self.0, b) }
         fn stat(&mut self, p: &[u8]) -> Result<Stat, Error> { self.0.stat(p) }
-        fn readdir(&mut self, p: &[u8], i: u32, n: &mut [u8; NAME_MAX]) -> Result<Option<Entry>, Error> { self.0.readdir(p, i, n) }
+        fn readdir(&mut self, p: &[u8], i: u64, n: &mut [u8; NAME_MAX]) -> Result<Option<Entry>, Error> { self.0.readdir(p, i, n) }
         fn open(&mut self, p: &[u8], m: Open) -> Result<usize, Error> { self.0.open(p, m) }
         fn read(&mut self, f: &usize, b: &mut [u8]) -> Result<usize, Error> { Host::read(&mut self.0, f, b) }
         fn write(&mut self, f: &usize, b: &[u8]) -> Result<usize, Error> { self.0.write(f, b) }
@@ -111,6 +108,7 @@ fn seq_stops_when_the_reader_goes_away() {
         fn unlink(&mut self, p: &[u8]) -> Result<(), Error> { self.0.unlink(p) }
         fn rmdir(&mut self, p: &[u8]) -> Result<(), Error> { self.0.rmdir(p) }
         fn rename(&mut self, a: &[u8], b: &[u8]) -> Result<(), Error> { self.0.rename(a, b) }
+        fn set_mtime(&mut self, p: &[u8], ns: u64) -> Result<(), Error> { self.0.set_mtime(p, ns) }
         fn fs_info(&mut self, p: &[u8]) -> Result<FsInfo, Error> { self.0.fs_info(p) }
     }
     let mut h = Closing(Mem::new(), 5);

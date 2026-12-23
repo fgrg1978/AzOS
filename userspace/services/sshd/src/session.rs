@@ -51,7 +51,7 @@ enum State {
 
 pub struct Session<R: Runner> {
     runner: R,
-    /// Login name the client authenticated as. Every command receives it.
+    /// Login name the client authenticated as, used to authorize its commands.
     user: Vec<u8>,
     /// Heap, not stack. History and type-ahead are about 10 KiB, and ring 3 only has 16 KiB of stack.
     disc: Box<Discipline>,

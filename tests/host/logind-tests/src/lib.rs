@@ -66,6 +66,23 @@ mod enrolment {
         assert_eq!(hex(v), "11e8d134d4040a60c94add237482696872b585d6a282220adb1a42d6c4b37a98");
     }
 
+    /// The code the provisioning tool prints for this seed
+    /// (`tests/host/gate-tools-tests/test_companion_pin_provision.py` pins the same) is the one the kernel asks for.
+    #[test]
+    fn label_code_is_the_kernels() {
+        let want = azos_crypto::keystore::first_user_code(&boot_root(&SEED).unwrap());
+        assert!(want.is_some());
+        assert_eq!(azos_login::parse_code(b"NKQ4-088T-KD0B"), want);
+        assert_eq!(azos_login::parse_code(b"nkq4 o88t kdob"), want, "case, blanks and O for 0");
+        for bad in [&b"NKQ4-088T-KD0"[..], b"NKQ4-088T-KD0BB", b"NKQ4-088T-KD0U", b""] {
+            assert_eq!(azos_login::parse_code(bad), None, "{bad:?}");
+        }
+        assert_eq!(azos_crypto::keystore::first_user_code(&[0u8; 32]), None, "no root, no code");
+        // And what seals the record: the provisioning tool writes this one.
+        let seal = azos_crypto::keystore::first_user_key(&boot_root(&SEED).unwrap(), azos_crypto::keystore::FIRST_USER_SEAL).unwrap();
+        assert_eq!(seal.iter().map(|x| format!("{x:02x}")).collect::<String>(), "a8c72277878cf22958b142ef3ecb2ca023901fff3d3befc3708a5fbdf550f9b4");
+    }
+
     /// The root is the keys module's label and the credential the login library's: what `login` computes.
     /// **Canary.** Use a different label for the root: the pinned root below is red.
     #[test]
@@ -77,7 +94,7 @@ mod enrolment {
         let cred = azos_login::credential(b"alice", b"pw");
         let v = verifier(&SEED, 1, &name(b"alice"), b"alice", b"pw").unwrap();
         assert_eq!(Some(v), azos_crypto::keystore::login_public(&root, 1, &name(b"alice"), &cred));
-        assert_ne!(Some(v), verifier(&SEED, 2, &name(b"alice"), b"alice", b"pw"), "another place in the table");
+        assert_ne!(Some(v), verifier(&SEED, 2, &name(b"alice"), b"alice", b"pw"), "another account id");
         assert_ne!(Some(v), verifier(&[0x43; 32], 1, &name(b"alice"), b"alice", b"pw"), "another board");
         assert_eq!(verifier(&[0; 32], 1, &name(b"alice"), b"alice", b"pw"), None, "a board without a seed derives nothing");
     }
@@ -93,6 +110,9 @@ mod service {
     struct Stand {
         enrolled: bool,
         verdict: Result<u32, u32>,
+        /// The answer to the question whether a first user can be made.
+        may_make: Result<u32, u32>,
+        made: Vec<([u64; NAME_WORDS], [u64; CREDENTIAL_WORDS], u64)>,
         spawn: Result<u32, isize>,
         verified: Vec<([u64; NAME_WORDS], [u64; CREDENTIAL_WORDS])>,
         started: Vec<Vec<u8>>,
@@ -110,6 +130,8 @@ mod service {
             Stand {
                 enrolled,
                 verdict: Ok(1),
+                may_make: Err(outcome::UNSUPPORTED),
+                made: vec![],
                 spawn: Ok(77),
                 verified: vec![],
                 started: vec![],
@@ -132,6 +154,13 @@ mod service {
             if self.locked == Some(user) {
                 return Err(1);
             }
+            self.verdict
+        }
+        fn make_first(&mut self, user: [u64; NAME_WORDS], credential: &[u64; CREDENTIAL_WORDS], code: u64) -> Result<u32, u32> {
+            if user == [0; NAME_WORDS] {
+                return self.may_make;
+            }
+            self.made.push((user, *credential, code));
             self.verdict
         }
         fn start_session(&mut self, name: &[u8]) -> Result<u32, isize> {
@@ -181,6 +210,63 @@ mod service {
         assert_eq!(c.login(alice(), cred()).unwrap(), status::NOT_NOW);
         assert!(d.borrow().k.started.is_empty());
         assert_eq!(d.borrow().k.verified.len(), 1, "a login against no gate is not even asked");
+    }
+
+    fn first(verdict: Result<u32, u32>) -> RefCell<Daemon<Stand>> {
+        let mut s = Stand::new(false);
+        (s.may_make, s.verdict) = (Ok(0), verdict);
+        RefCell::new(Daemon::new(s))
+    }
+
+    /// No session but the first user's: the system's own is not even asked for.
+    /// **Canary.** Mutant `logind-first-user-is-open`: the state is `OPEN`.
+    #[test]
+    fn no_user_takes_the_first() {
+        let d = first(Ok(1));
+        let mut c = LoginClient::new(Loop(&d));
+        assert_eq!(c.state().unwrap(), state::FIRST_USER);
+        assert!(d.borrow().k.verified.is_empty(), "no session is the system's");
+        assert_eq!(c.login(alice(), cred()).unwrap(), status::NOT_NOW);
+        assert_eq!(c.first([0; NAME_WORDS], cred(), 7).unwrap(), status::NOT_NOW, "no name");
+        assert_eq!(c.first(alice(), cred(), 7).unwrap(), status::STARTED);
+        assert_eq!(d.borrow().k.made, vec![(alice(), cred(), 7)]);
+        assert_eq!(d.borrow().k.started, vec![b"alice".to_vec()]);
+        assert_eq!(c.state().unwrap(), state::SESSION);
+        assert_eq!(c.first(alice(), cred(), 7).unwrap(), status::NOT_NOW, "one first user");
+        assert_eq!(c.end().unwrap(), ended::OK);
+        assert_eq!(c.state().unwrap(), state::LOCKED, "from here on people log in");
+        assert_eq!(c.login(alice(), cred()).unwrap(), status::STARTED);
+    }
+
+    #[test]
+    fn refused_first_user_asks_again() {
+        for (code, want, then) in [(1, status::REFUSED, state::FIRST_USER), (3, status::NOT_READY, state::FIRST_USER), (7, status::REFUSED, state::LOCKED)] {
+            let d = first(Err(code));
+            let mut c = LoginClient::new(Loop(&d));
+            assert_eq!(c.first(alice(), cred(), 7).unwrap(), want, "outcome {code}");
+            assert!(d.borrow().k.started.is_empty());
+            assert_eq!(c.state().unwrap(), then, "outcome {code}");
+        }
+        // The kernel does not say what the console is for: nobody is let in, and people may log in.
+        let mut s = Stand::new(false);
+        s.may_make = Err(outcome::NOT_READY);
+        let d = RefCell::new(Daemon::new(s));
+        assert_eq!(LoginClient::new(Loop(&d)).state().unwrap(), state::LOCKED);
+        assert!(d.borrow().k.verified.is_empty());
+        assert!(d.borrow().k.said.iter().any(|l| l.contains("stays shut")));
+    }
+
+    /// **Canary.** `logind-keep-credential-canary`: the words stay.
+    #[test]
+    fn first_users_credential_is_wiped() {
+        for d in [first(Ok(1)), first(Err(1))] {
+            let mut c = cred();
+            d.borrow_mut().first_from(alice(), &mut c, 7);
+            assert_eq!(c, [0; CREDENTIAL_WORDS]);
+        }
+        let mut c = cred();
+        assert_eq!(Daemon::new(Stand::new(true)).first_from(alice(), &mut c, 7), status::NOT_NOW);
+        assert_eq!(c, [0; CREDENTIAL_WORDS]);
     }
 
     /// **Canary.** Start the shell before asking the kernel: the refused case below starts one.

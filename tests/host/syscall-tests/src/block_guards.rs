@@ -13,7 +13,7 @@
 // own tests in `crates/core/ipc`); this file is the scope.
 
 use super::harness::serial;
-use crate::block_host::{block_io, BlockServer, BLOCK_SCOPE_REFUSALS};
+use crate::block_host::{BlockServer, BLOCK_SCOPE_REFUSALS};
 use crate::khost::Caller;
 use azos_abi::cap::{CapKind, CapPerms, ty};
 use azos_abi::error::Status;
@@ -95,9 +95,13 @@ fn refusals() -> u32 {
     BLOCK_SCOPE_REFUSALS.load(Ordering::SeqCst)
 }
 
+fn block_io(badge: u32, write: bool, sector: u64, buf: &mut [u8]) -> Result<i32, i32> {
+    crate::block_host::block_io(badge, write, sector, buf.into())
+}
+
 fn run(badge: u32, write: bool, sector: u64, sectors: usize) -> Result<i32, i32> {
     let mut buf = vec![0u8; sectors * 512];
-    block_io(badge, write, sector, buf.as_mut_ptr(), buf.len())
+    block_io(badge, write, sector, &mut buf)
 }
 
 /// **The stage-0 canary, with RELATIVE sectors.** A write-capable endpoint for
@@ -181,7 +185,7 @@ fn a_read_fills_the_window_and_a_write_hands_the_device_its_bytes() {
     let _g = serial();
     scene();
     let mut buf = vec![0u8; 1024];
-    assert_eq!(block_io(1, false, 7, buf.as_mut_ptr(), buf.len()), Ok(1024));
+    assert_eq!(block_io(1, false, 7, &mut buf), Ok(1024));
     // The probe filled each sector with `absolute sector + index` (2048 + 7).
     let first = (2055u64 as u8, 2056u64 as u8);
     assert!(buf[..512].iter().all(|&b| b == first.0), "first sector");
@@ -195,15 +199,15 @@ fn a_read_fills_the_window_and_a_write_hands_the_device_its_bytes() {
     }
     set_blk_probe(Some(write_probe));
     let mut out = vec![0xC3u8; 512];
-    assert_eq!(block_io(1, true, 0, out.as_mut_ptr(), out.len()), Ok(512));
+    assert_eq!(block_io(1, true, 0, &mut out), Ok(512));
     assert_eq!(*GOT.lock().unwrap(), vec![0xC3u8; 512]);
 
     fn failing(_w: bool, _s: u64, _c: u32, _b: &mut [u8]) -> Result<(), ()> {
         Err(())
     }
     set_blk_probe(Some(failing));
-    assert_eq!(block_io(1, false, 0, buf.as_mut_ptr(), 512), Err(Status::Io.to_syscall_ret() as i32));
-    assert_eq!(block_io(1, true, 0, out.as_mut_ptr(), 512), Err(Status::Io.to_syscall_ret() as i32));
+    assert_eq!(block_io(1, false, 0, &mut buf[..512]), Err(Status::Io.to_syscall_ret() as i32));
+    assert_eq!(block_io(1, true, 0, &mut out), Err(Status::Io.to_syscall_ret() as i32));
     done();
 }
 
@@ -217,10 +221,10 @@ fn a_ragged_run_or_a_bad_badge_is_refused_before_the_device() {
     let einval = Status::Invalid.to_syscall_ret() as i32;
     let mut b = vec![0u8; 1024];
     for len in [0usize, 1, 511, 513, 1000] {
-        assert_eq!(block_io(1, false, 0, b.as_mut_ptr(), len), Err(einval), "len {len}");
+        assert_eq!(block_io(1, false, 0, &mut b[..len]), Err(einval), "len {len}");
     }
     for badge in [0u32, 17, u32::MAX] {
-        assert_eq!(block_io(badge, false, 0, b.as_mut_ptr(), 512), Err(einval), "badge {badge}");
+        assert_eq!(block_io(badge, false, 0, &mut b[..512]), Err(einval), "badge {badge}");
     }
     assert_eq!(device(), vec![]);
     assert_eq!(seen(), vec![]);

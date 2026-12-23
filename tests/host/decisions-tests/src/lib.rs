@@ -23,6 +23,10 @@ impl azos_decisions::SecRing for Ring {
 #[cfg(test)]
 mod compact;
 #[cfg(test)]
+mod guards;
+#[cfg(test)]
+mod record_numbers;
+#[cfg(test)]
 mod owned;
 #[cfg(test)]
 mod compat;
@@ -423,26 +427,29 @@ mod tests {
         assert!(out.contains("rejected  let the task run on"), "{out}");
     }
 
-    /// Each way a PCI function is kept off the bus records its requester id, the gate, why, and what stood at the time.
+    /// Each way a PCI function is kept off the bus, or left on it unconfined, records its requester id, the gate, why, and what
+    /// stood at the time.
     /// **Canary** `dma-gate-unrecorded-canary`: the gate leaves no record.
     #[test]
     fn dma_gate_records_its_function() {
         use azos_decision::DmaGate as G;
         let _g = guard();
         let rid = |bus: u32, dev: u32, f: u32| bus << 8 | dev << 3 | f;
-        let gates = [(rid(0, 3, 0), G::MasterBefore, 0, 0b001), (rid(1, 0, 1), G::MasterAfter, 0, 0b110), (rid(2, 31, 7), G::Block, 9, 0)];
+        let gates = [(rid(0, 3, 0), G::MasterBefore, 0, 0b001), (rid(1, 0, 1), G::MasterAfter, 0, 0b110), (rid(3, 0, 0), G::Unconfined, 0, 0b100), (rid(2, 31, 7), G::Block, 9, 0), (rid(3, 4, 0), G::Allowed, 0, 0)];
+        assert_eq!(gates.len(), 5, "no case dropped from the list");
         let before = azos_decision::total();
         for (rid, gate, why, standing) in gates {
             azos_decision::record_dma_gate(rid, gate, why, standing);
         }
-        assert_eq!(azos_decision::total(), before + 3, "every gate was recorded");
+        assert_eq!(azos_decision::total(), before + gates.len() as u64, "every gate was recorded");
         for (i, (rid, gate, why, standing)) in gates.into_iter().enumerate() {
             let p = azos_decision::lookup(before + 1 + i as u64).expect("a gate is durable");
-            assert_eq!((p.rule, p.verdict, p.subject), (Rule::DmaGate as u8, Verdict::Refuse as u8, rid));
+            let verdict = if matches!(gate, G::Unconfined | G::Allowed) { Verdict::Admit } else { Verdict::Refuse };
+            assert_eq!((p.rule, p.verdict, p.subject), (Rule::DmaGate as u8, verdict as u8, rid));
             assert_eq!(p.n, [gate as u64, why as u64, standing as u64]);
         }
         let mut out = String::new();
-        azos_decision::lookup(before + 3).unwrap().write_chain(&mut out).unwrap();
+        azos_decision::lookup(before + 4).unwrap().write_chain(&mut out).unwrap();
         assert!(out.contains("rule      dma-gate\n") && out.contains("rejected  leave the function mastering the bus"), "{out}");
     }
 
@@ -463,6 +470,22 @@ mod tests {
         assert!(out.contains("rule      rt-block-io\n") && out.contains("rejected  let the task wait on the disk"), "{out}");
     }
 
+    /// A required row's missing image is a Refuse of the row index with the reaction, the posture and the row's start flag.
+    #[cfg(feature = "ring")]
+    #[test]
+    fn ring_image_missing_refuses() {
+        let _g = guard();
+        let before = azos_decision::total();
+        azos_decision::record(Rule::ImageMissing, Verdict::Refuse, 4, [2, 0, 1]);
+        let id = azos_decision::total();
+        assert_eq!(id, before + 1, "the refusal was recorded");
+        let p = azos_decision::lookup(id).expect("the ring holds it");
+        assert_eq!((p.rule, p.verdict, p.subject, p.n), (Rule::ImageMissing as u8, Verdict::Refuse as u8, 4, [2, 0, 1]));
+        let mut out = String::new();
+        p.write_chain(&mut out).unwrap();
+        assert!(out.contains("rule      image-missing\n") && out.contains("rejected  start the row from an image"), "{out}");
+    }
+
     /// A record is stamped on TAI: the timebase's
     /// nanoseconds plus the offset the vDSO publishes. Before the offset is
     /// installed the stamp is time since boot. **Canary.** Stamp with
@@ -474,7 +497,7 @@ mod tests {
         // 1 kHz timebase, "now" = 5000 ticks = 5 s since boot.
         azos_decision::set_clock(|| 5_000, 1_000);
         assert_eq!(azos_decision::ticks_to_tai_ns(2_000), 2_000_000_000, "no offset yet: since boot");
-        azos_decision::set_tai_offset(|| TAI_OFFSET_NS);
+        azos_decision::set_tai_offset(|_| TAI_OFFSET_NS);
         assert_eq!(azos_decision::ticks_to_tai_ns(2_000), 2_000_000_000 + TAI_OFFSET_NS);
         assert_eq!(azos_decision::ticks_to_tai_ns(0), 0, "0 stays \"no clock when written\"");
         azos_decision::record(Rule::DeadlineAdmission, Verdict::Refuse, 5151, [1, 2, 3]);
@@ -818,6 +841,15 @@ mod tests {
             (Rule::DmaGate, 108, "dma-gate"),
             (Rule::RtOverrun, 109, "rt-overrun"),
             (Rule::RtBlockIo, 110, "rt-block-io"),
+            (Rule::BadFree, 111, "bad-free"),
+            (Rule::ImageMissing, 112, "image-missing"),
+            (Rule::FrameRetired, 113, "frame-retired"),
+            (Rule::SealedRange, 114, "sealed-range"),
+            (Rule::TrimRequest, 115, "trim-request"),
+            (Rule::AslrSpawn, 116, "aslr-spawn"),
+            (Rule::LastResort, 117, "last-resort"),
+            (Rule::VdsoPlace, 118, "vdso-place"),
+            (Rule::AslrAreas, 119, "aslr-areas"),
         ];
         assert!(azos_decision::RULES.len() >= all.len(), "a pinned rule lost its entry");
         for &(rule, num, name) in all {
@@ -880,6 +912,38 @@ mod tests {
             next += 1;
         }
         assert_eq!(next, azos_decision::RULES.len(), "an entry of RULES without a variant");
+    }
+
+    /// A rule number names one rule and each number has one entry: the source declares as many variants, as many entries
+    /// of `RULES` and as many names as `RULES` holds, and no number is written twice. Two entries joined into one by a
+    /// merge, or two variants with one number, go red.
+    /// **Canary.** Give two variants one explicit `= N`, or drop the `RuleInfo {` of one entry.
+    #[test]
+    fn rule_numbers_unique_and_whole() {
+        let src = include_str!("../../../../crates/core/decision/src/lib.rs");
+        let enum_at = src.find("pub enum Rule {").expect("the enum");
+        let body = &src[enum_at..];
+        let body = &body[..body.find("\n}\n").expect("the enum's end")];
+        let variants: Vec<&str> = body
+            .lines()
+            .skip(1)
+            .map(|l| l.trim().trim_end_matches(','))
+            .filter(|l| !l.is_empty() && !l.starts_with("//"))
+            .collect();
+        let explicit: Vec<usize> = variants.iter().filter_map(|l| l.split_once(" = ").map(|(_, n)| n.parse().expect("a number"))).collect();
+        let mut sorted = explicit.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), explicit.len(), "two variants carry one number");
+        let table = &src[src.find("pub const RULES: &[RuleInfo] = &[").expect("the table")..];
+        let table = &table[..table.find("\n];\n").expect("the table's end")];
+        let entries = table.matches("\n    RuleInfo {").count();
+        let names = table.matches("\n        name: \"").count();
+        let n = azos_decision::RULES.len();
+        assert_eq!((variants.len(), entries, names), (n, n, n), "variants, entries and names: one each per number");
+        for num in 0..n {
+            assert_eq!(azos_decision::rule_info(num as u8).map(|r| r.name), Some(azos_decision::RULES[num].name));
+        }
     }
 
     /// The admin region's `DECISION_ROWS` and decisd's `MAX` are both `azos_decision::VIEW_ROWS` (Kconfig `DECISION_VIEW_ROWS`), from the `.config` the build read (`KCONFIG_CONFIG`, else the checkout's). The kernel constant is named in source, which this suite cannot link.
@@ -1053,6 +1117,7 @@ mod sealmark {
             Mark::NotCarried,
             Mark::Gone,
             Mark::Pending { at: 41 },
+            Mark::Forgotten { at: 41 },
             Mark::Sealed { at: 41, seal: 7, backend: Backend::TpmNv as u8, hardware: true },
             Mark::Sealed { at: 41, seal: 7, backend: Backend::Forward as u8, hardware: false },
         ] {
@@ -1143,6 +1208,10 @@ mod login_lines {
             (Rule::Neverallow, C::CapDenial),
             (Rule::ExecGrant, C::ImageLoad),
             (Rule::Livepatch, C::ImageLoad),
+            (Rule::ImageMissing, C::ImageLoad),
+            (Rule::AslrSpawn, C::ImageLoad),
+            (Rule::VdsoPlace, C::ImageLoad),
+            (Rule::AslrAreas, C::ImageLoad),
             (Rule::BootChain, C::ImageLoad),
             (Rule::MeasuredBoot, C::ImageLoad),
             (Rule::EnvelopeOta, C::Update),
@@ -1166,17 +1235,18 @@ mod login_lines {
     }
 }
 
-/// Move, lend, confirm, and forget occupy a block at the top of the byte. No rule has one, no table row names one, and the table stays below them.
+/// Move, lend, confirm, forget and handover occupy a block at the top of the byte. No rule has one, no table row names one, and the table stays below them.
 /// **Canary.** `reserved-rule-known-canary`: a reserved number names a rule.
 #[test]
 fn reserved_numbers_name_no_rule() {
     use azos_decision::reserved_rule as r;
     let all = [
         r::MOVE, r::RETURN, r::HOME_TRANSFER, r::FENCE, r::LEASE_GRANT, r::LEASE_EXPIRY, r::RELOCATE_ASK, r::RELOCATE_ANSWER,
-        r::IMPORT_ADMIT, r::IMPORT_REFUSE, r::NODE_ADMIT, r::NODE_EVICT, r::FORGOTTEN, r::CONFIRM,
+        r::IMPORT_ADMIT, r::IMPORT_REFUSE, r::NODE_ADMIT, r::NODE_EVICT, r::FORGOTTEN, r::CONFIRM, r::HANDOVER,
     ];
     assert_eq!(all, core::array::from_fn(|i| r::FIRST + i as u8));
-    assert_eq!(r::LAST, 253);
+    assert_eq!(r::LAST, 254);
+    assert_eq!([r::handover_reason::REFUSED, r::handover_reason::ROLLED_BACK], [1, 2]);
     for code in all {
         assert!(azos_decision::rule_info(code).is_none(), "rule {code}");
     }

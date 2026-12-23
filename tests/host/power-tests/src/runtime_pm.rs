@@ -16,6 +16,21 @@ use azos_devif::power::{DevicePower, PM_STAT_RECORDED};
 use devices::{idle_ms, Change, Class, DeviceLink, Spec, Tracked, DEVICES};
 use std::cell::RefCell;
 
+/// A call reaches the interface of the endpoint its caller holds, whatever header it wrote.
+///
+/// Mutant: `ina-iface-by-any-endpoint`.
+#[test]
+fn ina_iface_follows_endpoint() {
+    use request::{Endpoints, Iface};
+    let eps = Endpoints { powermon: 1 << 32 | 4, power: 1 << 32 | 7 };
+    assert_eq!(eps.iface(eps.powermon), Some(Iface::PowerMon));
+    assert_eq!(eps.iface(eps.power), Some(Iface::DevicePower));
+    for other in [0, 4, 7, 2 << 32 | 4] {
+        assert_eq!(eps.iface(other), None, "{other:#x}");
+    }
+    assert_eq!(Endpoints { power: 0, ..eps }.iface(0), None, "a row with no power endpoint");
+}
+
 const fn ms(n: u64) -> u64 {
     n * 1_000_000
 }

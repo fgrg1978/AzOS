@@ -19,6 +19,11 @@
 //! reaches a Linux program untranslated: the personality's table maps every
 //! status, and anything else is `EIO`.
 //!
+//! A read the storage fails answers `Io`, `Medium` or `DataCheck`. One that already
+//! delivered bytes answers their count, and the call that starts at the bad place
+//! the error: never 0, never data that was not read, and the position never past
+//! the bytes delivered. Only `Eof` or 0 bytes is the end of the object.
+//!
 //! The enum, [`Status::ALL`] and the [`Display`](fmt::Display) text come from
 //! one list (`statuses!` below), so a status cannot exist without its row in
 //! `ALL`, and the translation tables, sized by `ALL`, do not build without
@@ -29,7 +34,7 @@ use core::fmt;
 /// The version of the errors surface, which it versions alone (`ABI` versions
 /// the syscall surface). A status is only added, at `LAST + 1`, with the minor
 /// raised; a renumbering or a removal is not allowed.
-pub const STATUS_VERSION: crate::version::Version = crate::version::Version::new(1, 0);
+pub const STATUS_VERSION: crate::version::Version = crate::version::Version::new(1, 4);
 
 macro_rules! statuses {
     ($( $(#[$doc:meta])* $name:ident = $code:literal, $text:literal; )*) => {
@@ -69,8 +74,9 @@ statuses! {
     Unsupported = 4, "not built into this kernel";
     /// No memory for what the call needs.
     NoMemory = 5, "out of memory";
-    /// Not now: the same call may succeed later (and the answer of a
-    /// write-class op while containment is armed).
+    /// Not now: nothing is ready, and the same call may succeed later. Never the
+    /// answer of containment ([`Contained`](Self::Contained)), so a loop that
+    /// waits on it waits for something that comes.
     Again = 6, "try again";
     /// The object is held by another use.
     Busy = 7, "busy";
@@ -96,7 +102,8 @@ statuses! {
     /// caller behind more owners than the build's `PI_MAX_DEPTH`: refused,
     /// nothing waits.
     Deadlock = 12, "the wait would deadlock";
-    /// A quota of the caller's row or Domain is spent.
+    /// A quota of the caller's row or Domain is spent, or a capability's budget
+    /// for the current window.
     Quota = 13, "quota spent";
     /// The program was built for another ABI.
     AbiVersion = 14, "built for another ABI";
@@ -108,18 +115,19 @@ statuses! {
     CapKind = 16, "capability of the wrong kind";
     /// The capability lacks a right the call needs.
     CapPerms = 17, "capability lacks the right";
-    /// The capability's generation is stale (revoked or freed).
+    /// The capability's generation is stale (revoked or freed, including calls on a removed device).
     CapStale = 18, "capability stale";
     /// A fast call completed without an answer because its endpoint was
     /// destroyed while the call was queued or in service.
     Revoked = 19, "the endpoint was destroyed during the call";
-    /// The caller's handle table has no free slot.
-    TableFull = 20, "handle table full";
+    /// A table has no free slot: the caller's handles, or the kernel's table of
+    /// what the call makes (memory objects, ports, bindings).
+    TableFull = 20, "table full";
     /// The caller's row or the tree it holds does not grant this.
     Denied = 21, "denied";
     /// Not the object's owner, or not otherwise authorized for this call:
     /// the TID-authority gates that are not a capability-table lookup
-    /// (driver ownership, `socket_access_ok`), which `CapPerms` would
+    /// (driver ownership), which `CapPerms` would
     /// misdescribe, and the holder of a call's reply warrant. Distinct from
     /// `Refused` on purpose: the caller learns it is the wrong task.
     NotOwner = 22, "not the owner";
@@ -141,9 +149,9 @@ statuses! {
     NoSpace = 29, "no space left";
     /// The volume is read-only.
     ReadOnly = 30, "read-only volume";
-    /// The medium failed the transfer.
+    /// An I/O transfer failed.
     Io = 31, "I/O failed";
-    /// No such device.
+    /// No such device, also the status in a device removal notice.
     NoDevice = 32, "no such device";
 
     // ── streams and memory objects ────────────────────────────────────────
@@ -190,9 +198,10 @@ statuses! {
     /// its server took it with a register-form accept (`SYS_IPC_ACCEPT` with
     /// `a0 == 0`, or the accept half of `SYS_IPC_REPLY_ACCEPT`), which names
     /// only four words and one capability, and the call carried more (or a
-    /// deadline, or a label of its own). The server never saw the call, and
+    /// deadline, or a label of its own), or because it moves more capabilities
+    /// than the server's accept declared. The server never saw the call, and
     /// every capability it carried went back to the caller.
-    MsgForm = 41, "descriptor-form call refused by a register-form accept";
+    MsgForm = 41, "the server's accept does not take this message";
     /// A real-time task called a proxy endpoint (the local face of a service
     /// on another node): the call is refused before it is queued. A call over
     /// a link takes as long as the link does, which a reservation cannot
@@ -220,6 +229,30 @@ statuses! {
     Signature = 48, "signature does not verify";
     /// The anti-rollback counter would go back.
     Rollback = 49, "would roll back";
+
+    /// A message is longer than the call, the port or the endpoint takes. It
+    /// names the native condition, not an errno: the personality maps it.
+    MessageTooLong = 50, "message too long";
+    /// The storage medium could not complete the request.
+    Medium = 51, "medium error";
+    /// A data integrity check failed.
+    DataCheck = 52, "data check failed";
+    /// The requested ISA feature is unavailable.
+    IsaFeature = 53, "ISA feature unavailable";
+    /// Containment is armed and the use writes or acts: the capability is good
+    /// and held back until the containment ends, which no retry hastens.
+    Contained = 54, "held back while the system is contained";
+    /// The two names of a rename or a link are on different volumes: the
+    /// caller copies instead. No kernel answers it yet, nor the four below.
+    CrossDevice = 55, "names on different volumes";
+    /// The file would pass the largest size its volume or its limit takes.
+    FileTooLarge = 56, "file too large";
+    /// The path goes through more symbolic links than a lookup follows.
+    LinkLoop = 57, "too many symbolic links";
+    /// The peer reset the connection. A peer that refuses one is `Refused`.
+    PeerReset = 58, "connection reset by the peer";
+    /// There is no route to the destination.
+    Unreachable = 59, "no route to the destination";
 }
 
 impl Status {
@@ -271,6 +304,7 @@ impl Status {
 // `ALL` is in code order from 1 with no gap, which `from_code` and `index`
 // rely on, and inside the reserved range.
 const _: () = {
+    assert!(Status::MessageTooLong as u32 == 50);
     let mut i = 0;
     while i < Status::ALL.len() {
         assert!(Status::ALL[i] as usize == i + 1);

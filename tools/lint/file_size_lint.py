@@ -20,8 +20,13 @@ A file that grows past the limit is a design problem for the guardian of its are
   file_size_lint.py --update --reason "<design cause>"
                                  rewrite the baseline, keeping its header; a reason naming why a file
                                  grew (at least MIN_REASON words) is required when a line rises or a file joins
+  file_size_lint.py --update --area NAME [--area NAME2 ...] [--reason "..."]
+                                 rewrite only the rows of the named areas (MAINTAINERS.d/ names); the other
+                                 areas keep their baseline rows, the check still reports their drift
   file_size_lint.py --self-test  the tool's own canaries, on fixtures
 """
+import contextlib
+import io
 import os
 import subprocess
 import sys
@@ -101,6 +106,42 @@ def write_baseline(root, counts):
     area_tables.write(path, header, ["%s\t%d\n" % (f, n) for f, n in sorted(counts.items())])
 
 
+def area_args(argv, known):
+    """(the --area names, a usage error or None)."""
+    names = set()
+    for i, a in enumerate(argv):
+        if a == "--area":
+            if i + 1 == len(argv):
+                return names, "--area needs an area name"
+            names.add(argv[i + 1])
+    if names and "--update" not in argv:
+        return names, "--area only goes with --update"
+    unknown = sorted(names - set(known))
+    return names, "unknown area %s (MAINTAINERS.d/ names)" % ", ".join(unknown) if unknown else None
+
+
+def selected(counts, base, area, names):
+    """The new baseline: counts for the files of the named areas, the old rows of every other area."""
+    if not names:
+        return counts
+    new = {f: n for f, n in base.items() if area[f] not in names}
+    new.update((f, n) for f, n in counts.items() if area[f] in names)
+    return new
+
+
+def update(root, counts, base, area, names, reason):
+    new = selected(counts, base, area, names)
+    grew = growth(new, base)
+    if grew and not reason_ok(reason):
+        print("--update: %s rose or joined; give --reason \"<design cause: why it grew>\" (at least %d words)" % (", ".join(grew), MIN_REASON))
+        return 1
+    write_baseline(root, new)
+    print("baseline: %d files above %d code lines%s" % (len(new), LIMIT, " (areas %s)" % ", ".join(sorted(names)) if names else ""))
+    for f in grew:
+        print("commit message: %s [%s] %d (was %d): %s" % (f, area[f], new[f], base.get(f, LIMIT), reason))
+    return 0
+
+
 def report(counts, area):
     per = {}
     for f, n in counts.items():
@@ -152,6 +193,39 @@ def self_test():
         eq("baseline round trip", load_baseline(d), counts)
         with open(os.path.join(d, BASELINE)) as fh:
             eq("header kept", fh.read().startswith("# SPDX\n# rule\n"), True)
+    known = {"aa", "bb"}
+    eq("area without update", area_args(["--area", "aa"], known)[1] is not None, True)
+    eq("unknown area", area_args(["--update", "--area", "aa", "--area", "zz"], known)[1] is not None, True)
+    eq("area needs a name", area_args(["--update", "--area"], known)[1] is not None, True)
+    eq("area name is no flag", area_args(["--area", "--update"], known)[1] is not None, True)
+    eq("area ok", area_args(["--update", "--area", "aa", "--area", "bb"], known), ({"aa", "bb"}, None))
+    eq("no area", area_args(["--update"], known), (set(), None))
+    with contextlib.redirect_stdout(io.StringIO()):
+        eq("main refuses area without update", main(["--area", "build-gate"]), 2)
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        (root / "MAINTAINERS.d").mkdir()
+        for a in known:
+            (root / "MAINTAINERS.d" / (a + ".tsv")).write_text("%s/**\t%s\n" % (a, a))
+            (root / area_tables.AREAS / a).mkdir(parents=True)
+            (root / area_tables.AREAS / a / "file_size.tsv").write_text("# h\n")
+        base = {"aa/x.rs": 2100, "aa/gone.rs": 2400, "bb/y.rs": 2200}
+        write_baseline(d, base)
+        shard = {a: root / area_tables.AREAS / a / "file_size.tsv" for a in known}
+        before = shard["bb"].read_bytes()
+        counts = {"aa/x.rs": 2050, "bb/y.rs": 2300}
+        area = {"aa/x.rs": "aa", "aa/gone.rs": "aa", "bb/y.rs": "bb"}
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = update(d, counts, base, area, {"aa"}, "")
+        eq("area update ignores other growth", rc, 0)
+        eq("other area shard byte for byte", shard["bb"].read_bytes(), before)
+        eq("named area rewritten", load_baseline(d), {"aa/x.rs": 2050, "bb/y.rs": 2200})
+        eq("flat regenerated", area_tables.flat_errors(d, BASELINE), [])
+        eq("other area not reported", "bb/y.rs" in out.getvalue(), False)
+        eq("check still reports other area", [f.split(":")[0] for f in compare(counts, load_baseline(d), area)], ["bb/y.rs"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            eq("reason binds the named area", update(d, counts, base, area, {"bb"}, ""), 1)
     for b in bad:
         print("self-test FAIL: " + b)
     if not bad:
@@ -166,6 +240,11 @@ def reason_ok(reason):
 def main(argv):
     if "--self-test" in argv:
         return self_test()
+    rules = maintainers_lint.read_table(os.path.join(ROOT, maintainers_lint.TABLE))
+    names, err = area_args(argv, {sub for _, sub, _ in rules})
+    if err:
+        print("usage: " + err)
+        return 2
     counts = scan(ROOT, tracked(ROOT))
     area = owners(ROOT, sorted(counts))
     if "--report" in argv:
@@ -178,15 +257,9 @@ def main(argv):
         return 1
     if "--update" in argv:
         reason = argv[argv.index("--reason") + 1] if "--reason" in argv and argv.index("--reason") + 1 < len(argv) else ""
-        grew = growth(counts, base)
-        if grew and not reason_ok(reason):
-            print("--update: %s rose or joined; give --reason \"<design cause: why it grew>\" (at least %d words)" % (", ".join(grew), MIN_REASON))
-            return 1
-        write_baseline(ROOT, counts)
-        print("baseline: %d files above %d code lines" % (len(counts), LIMIT))
-        for f in grew:
-            print("commit message: %s [%s] %d (was %d): %s" % (f, area[f], counts[f], base.get(f, LIMIT), reason))
-        return 0
+        if names:
+            area.update(owners(ROOT, sorted(set(base) - set(area))))
+        return update(ROOT, counts, base, area, names, reason)
     fails = (compare(counts, base, area) + area_tables.misplaced(ROOT, BASELINE, lambda fields: fields[:1])
              + area_tables.flat_errors(ROOT, BASELINE))
     for f in fails:

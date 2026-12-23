@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-use super::{TaskState, WaitReason, MAX_TASKS, TASKS, TASK_VALID};
+use super::{TaskState, WaitReason, MAX_TASKS, TASK_VALID};
 use crate::timer_heap::TimerHeap;
 use azos_arch::Interrupts;
+use azos_sync::lockdep::OrderClass;
 use crate::sc::{Class, SlackMode, QOS_LEVELS};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -26,6 +27,7 @@ fn attached(h: usize) -> bool {
 }
 
 static LOCKS: [AtomicBool; NHEAPS] = [const { AtomicBool::new(false) }; NHEAPS];
+pub(super) static ORDER: OrderClass = OrderClass::raw();
 /// The heap that holds each slot's live entry: written at every arm,
 /// under that heap's lock. An entry left in another heap by an earlier
 /// sleep is stale there: that heap drops it instead of waking or
@@ -134,6 +136,7 @@ impl Guard {
 
     #[inline(always)]
     fn take(h: usize, prev: azos_arch::InterruptState) -> Self {
+        ORDER.acquire(&LOCKS[h]);
         while LOCKS[h]
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
@@ -164,6 +167,7 @@ impl Guard {
 impl Drop for Guard {
     #[inline]
     fn drop(&mut self) {
+        ORDER.release(&LOCKS[self.h]);
         LOCKS[self.h].store(false, Ordering::Release);
         azos_arch::ARCH.restore(self.prev);
     }
@@ -229,19 +233,23 @@ fn arm_on(heap: &mut TimerHeap<MAX_TASKS>, h: usize, idx: usize, deadline: u64, 
 /// The deadline `slot` still sleeps on, if it is `Blocked` on a timer.
 #[inline]
 pub(super) fn still_sleeping(slot: usize) -> Option<u64> {
-    unsafe {
-        if !TASK_VALID[slot].load(Ordering::Relaxed) {
-            return None;
-        }
-        let t = &*core::ptr::addr_of!(TASKS[slot]);
-        if t.state_acquire() != TaskState::Blocked {
-            return None;
-        }
-        match t.wait_reason.load() {
-            WaitReason::Timer(d) => Some(d),
-            _ => None,
-        }
+    if !TASK_VALID[slot].load(Ordering::Relaxed) {
+        return None;
     }
+    let t = super::task_ref(slot);
+    if t.state_acquire() != TaskState::Blocked {
+        return None;
+    }
+    match t.wait_reason.load() {
+        WaitReason::Timer(d) => Some(d),
+        _ => None,
+    }
+}
+
+static CANARY_TIMERS_STAY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub(super) fn canary_timers_stay() {
+    CANARY_TIMERS_STAY.store(true, Ordering::Relaxed);
 }
 
 /// [`still_sleeping`] as the heap holds it: the deadline plus the slot's
@@ -261,39 +269,37 @@ fn still_sleeping_fire(slot: usize) -> Option<u64> {
 /// compare-exchange from `from` to `to`, so a sleeper that woke and slept again
 /// on a third CPU in between (whose arm wrote its own `OWNER`) keeps its new
 /// entry: the one armed here is then stale, which every pop already drops. The
-/// instant armed is the popped one, slack included. With one heap
+/// instant armed is what the slot sleeps on once `to`'s lock is held, slack included. With one heap
 /// (`SCHED_TIMER_HEAP_PER_CPU=n`) there is nothing to move.
 ///
 /// The caller rings `to` afterwards: an idle CPU's comparator may be far past
 /// the earliest of these.
+///
+/// Runtime canary `hotplug-timers-stay`: nothing moves.
 pub(super) fn migrate_off(from: usize, to: usize) -> usize {
+    if azos_limits::CANARY_RUNTIME && CANARY_TIMERS_STAY.load(Ordering::Relaxed) {
+        return 0;
+    }
     if !PER_CPU || from == to || !attached(from) || !attached(to) {
         return 0;
     }
-    let mut moved = 0;
-    loop {
-        let popped = {
-            let mut g = Guard::on(from);
-            g.heap().pop().map(|(fire, slot)| (fire, slot, g.heap().rank_of(slot)))
-        };
-        let Some((fire, slot, rank)) = popped else { return moved };
-        // Not this heap's entry any more (the sleeper woke, or sleeps elsewhere): drop.
-        if OWNER[slot]
-            .compare_exchange(from as u8, to as u8, Ordering::Relaxed, Ordering::Relaxed)
-            .is_err()
-            || still_sleeping(slot).is_none()
-        {
-            continue;
-        }
+    let pop = || {
+        let mut g = Guard::on(from);
+        g.heap().pop().map(|(fire, slot)| (fire, slot, g.heap().rank_of(slot)))
+    };
+    // Refused: not this heap's entry any more (the sleeper woke, or sleeps elsewhere).
+    let claim = |slot: usize| OWNER[slot].compare_exchange(from as u8, to as u8, Ordering::Relaxed, Ordering::Relaxed).is_ok();
+    let arm = |slot: usize, _: u64, rank| {
         let prev = azos_arch::ARCH.disable_all();
-        let g = Guard::take(to, prev);
+        let _g = Guard::take(to, prev);
+        // Read here: the sleeper may have woken and slept again on `to` since the pop, for another instant.
+        let Some(fire) = live_on(to, slot) else { return };
         // SAFETY: `LOCKS[to]` is held, the exclusion every access to this heap
         // takes (its own CPU's `Guard::local` included); the scope check of
         // `with_mut_on` is the per-CPU one, which a cross-CPU arm cannot satisfy.
         unsafe { (*TIMER_HEAPS.storage().ptr(to)).arm_ranked(slot, fire, rank) };
-        drop(g);
-        moved += 1;
-    }
+    };
+    crate::timer_heap::move_sleepers(pop, claim, arm)
 }
 
 /// Drop `idx`'s entry (tick-probe cleanup).
@@ -364,14 +370,15 @@ pub fn ktest_coalescing() -> Result<(), &'static str> {
     use crate::task::sched_word;
     static mut SCRATCH: TimerHeap<MAX_TASKS> = TimerHeap::new();
 
-    let _pool = super::PoolGuard::acquire(); // masks interrupts, freezes the slot pool
+    let mut pool = super::PoolGuard::acquire(); // masks interrupts, freezes the slot pool
     let mut free = (0..MAX_TASKS).rev().filter(|&i| {
-        // SAFETY: `TASK_VALID` is a static of atomics; the pool lock is held.
-        !unsafe { TASK_VALID[i].load(Ordering::Relaxed) }
+        !TASK_VALID[i].load(Ordering::Relaxed)
     });
     let (Some(a), Some(b)) = (free.next(), free.next()) else {
         return Err("no two free task slots");
     };
+    pool.claim_slot(a);
+    pool.claim_slot(b);
     let h = here();
     // SAFETY: the one user of `SCRATCH`, a ktest run once, interrupts masked.
     let heap = unsafe { &mut *core::ptr::addr_of_mut!(SCRATCH) };
@@ -387,8 +394,7 @@ pub fn ktest_coalescing() -> Result<(), &'static str> {
             t.state_word.store(sched_word::pack(TaskState::Blocked), Ordering::Relaxed);
         }
         core::sync::atomic::fence(Ordering::Release);
-        // SAFETY: as above.
-        unsafe { TASK_VALID[slot].store(true, Ordering::Relaxed) };
+        TASK_VALID[slot].store(true, Ordering::Relaxed);
     };
     let saved: [(usize, WaitReason, u32); 2] = [a, b].map(|s| {
         // SAFETY: as above.
@@ -441,7 +447,7 @@ pub fn ktest_coalescing() -> Result<(), &'static str> {
     for (s, reason, word) in saved {
         // SAFETY: as above.
         unsafe {
-            TASK_VALID[s].store(false, Ordering::Relaxed);
+            pool.slot_free(s);
             let t = super::task_mut(s);
             t.wait_reason.store(reason);
             t.state_word.store(word, Ordering::Relaxed);
@@ -655,56 +661,54 @@ pub(super) fn check_tick(now: u64) {
     let mut closed: Option<LostNote> = None;
     let mut g = Guard::local();
     let h = g.heap();
-    unsafe {
-        for i in 0..MAX_TASKS {
-            let mut suspect = None;
-            if TASK_VALID[i].load(Ordering::Relaxed) {
-                let t = &*core::ptr::addr_of!(TASKS[i]);
-                if t.state_acquire() == TaskState::Blocked {
-                    if let WaitReason::Timer(d) = t.wait_reason.load() {
-                        // The instant the heap fires the slot at (QoS slack).
-                        let d = fire_of(i, d);
-                        if now >= d && owned_here(i) && h.armed_deadline(i) != Some(d) {
-                            suspect = Some(d);
-                        }
+    for i in 0..MAX_TASKS {
+        let mut suspect = None;
+        if TASK_VALID[i].load(Ordering::Relaxed) {
+            let t = super::task_ref(i);
+            if t.state_acquire() == TaskState::Blocked {
+                if let WaitReason::Timer(d) = t.wait_reason.load() {
+                    // The instant the heap fires the slot at (QoS slack).
+                    let d = fire_of(i, d);
+                    if now >= d && owned_here(i) && h.armed_deadline(i) != Some(d) {
+                        suspect = Some(d);
                     }
                 }
             }
-            let Some(d) = suspect else {
+        }
+        let Some(d) = suspect else {
+            SUSPECT_SINCE[i].store(0, Ordering::Relaxed);
+            let open = LOST_OPEN[i].swap(0, Ordering::Relaxed);
+            if open != 0 && closed.is_none() {
+                closed = Some(LostNote::take(i, now.saturating_sub(open), h.armed_deadline(i)));
+            }
+            continue;
+        };
+        let since = SUSPECT_SINCE[i].load(Ordering::Relaxed);
+        if since == 0 || SUSPECT_DEADLINE[i].load(Ordering::Relaxed) != d {
+            SUSPECT_SINCE[i].store(now.max(1), Ordering::Relaxed);
+            SUSPECT_DEADLINE[i].store(d, Ordering::Relaxed);
+        } else if since != u64::MAX && now.saturating_sub(since) >= CONFIRM_TICKS {
+            // Count once per suspect episode, by what the sleeper
+            // is doing when confirmed.
+            SUSPECT_SINCE[i].store(u64::MAX, Ordering::Relaxed);
+            let why = sleeper_why(i, d);
+            if why == SleeperWhy::Woken {
+                // Woken while being classified: not a sleeper
+                // the heap left behind (see `sleeper_why`).
                 SUSPECT_SINCE[i].store(0, Ordering::Relaxed);
-                let open = LOST_OPEN[i].swap(0, Ordering::Relaxed);
-                if open != 0 && closed.is_none() {
-                    closed = Some(LostNote::take(i, now.saturating_sub(open), h.armed_deadline(i)));
-                }
                 continue;
-            };
-            let since = SUSPECT_SINCE[i].load(Ordering::Relaxed);
-            if since == 0 || SUSPECT_DEADLINE[i].load(Ordering::Relaxed) != d {
-                SUSPECT_SINCE[i].store(now.max(1), Ordering::Relaxed);
-                SUSPECT_DEADLINE[i].store(d, Ordering::Relaxed);
-            } else if since != u64::MAX && now.saturating_sub(since) >= CONFIRM_TICKS {
-                // Count once per suspect episode, by what the sleeper
-                // is doing when confirmed.
-                SUSPECT_SINCE[i].store(u64::MAX, Ordering::Relaxed);
-                let why = sleeper_why(i, d);
-                if why == SleeperWhy::Woken {
-                    // Woken while being classified: not a sleeper
-                    // the heap left behind (see `sleeper_why`).
-                    SUSPECT_SINCE[i].store(0, Ordering::Relaxed);
-                    continue;
-                }
-                if why == SleeperWhy::Lost {
-                    LOST_OPEN[i].store(now.max(1), Ordering::Relaxed);
-                    LOST_POPS[i].store(POPS[i].load(Ordering::Relaxed), Ordering::Relaxed);
-                    if opened.is_none() {
-                        opened = Some(LostNote::take(i, d, h.armed_deadline(i)));
-                    }
-                }
-                if MISSED_BY[why as usize].fetch_add(1, Ordering::Relaxed) == 0 && first.is_none() {
-                    first = Some((i, d, since, why));
-                }
-                MISSED.fetch_add(1, Ordering::Relaxed);
             }
+            if why == SleeperWhy::Lost {
+                LOST_OPEN[i].store(now.max(1), Ordering::Relaxed);
+                LOST_POPS[i].store(POPS[i].load(Ordering::Relaxed), Ordering::Relaxed);
+                if opened.is_none() {
+                    opened = Some(LostNote::take(i, d, h.armed_deadline(i)));
+                }
+            }
+            if MISSED_BY[why as usize].fetch_add(1, Ordering::Relaxed) == 0 && first.is_none() {
+                first = Some((i, d, since, why));
+            }
+            MISSED.fetch_add(1, Ordering::Relaxed);
         }
     }
     drop(g);
@@ -758,7 +762,7 @@ struct LostNote {
 #[cfg(feature = "ipc-census")]
 impl LostNote {
     fn take(i: usize, val: u64, armed: Option<u64>) -> Self {
-        let t = unsafe { &*core::ptr::addr_of!(TASKS[i]) };
+        let t = super::task_ref(i);
         let mut name = [0u8; 16];
         let n = t.name.len().min(16);
         name[..n].copy_from_slice(&t.name[..n]);
@@ -830,12 +834,12 @@ fn sleeper_why(i: usize, d: u64) -> SleeperWhy {
     if INFLIGHT[i].load(Ordering::Acquire) != 0 {
         return SleeperWhy::InFlight;
     }
-    let t = unsafe { &*core::ptr::addr_of!(TASKS[i]) };
+    let t = super::task_ref(i);
     if t.context_saving.load(Ordering::Acquire) {
         return SleeperWhy::Saving;
     }
     let current = (0..super::ncpu())
-        .any(|c| unsafe { super::PER_CPU[c].current_idx.load(Ordering::Relaxed) } == i);
+        .any(|c| super::PER_CPU[c].current_idx.load(Ordering::Relaxed) == i);
     if current {
         SleeperWhy::Current
     } else if still_sleeping_fire(i) != Some(d) {

@@ -9,6 +9,7 @@ publish = false
 # Host-suite canary (tests/host/flight-tests): a known-bad value, never enabled by a build.
 handoff-disarm-canary = []
 handoff-poshold-canary = []
+rc-restamp-canary = []
 
 [dependencies]
 azos_common = { workspace = true }
@@ -20,3 +21,6 @@ azos_robot_drivers = { workspace = true }
 azos_sync    = { workspace = true }
 azos_rings   = { workspace = true }
 azos_flight_math = { workspace = true }
+
+[lints]
+workspace = true

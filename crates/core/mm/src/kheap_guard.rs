@@ -22,6 +22,7 @@ use core::alloc::Layout;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use azos_sync::SpinLock;
+use crate::kheap::{Block, Raw};
 
 /// Whether the guard is compiled in: Kconfig `KHEAP_GUARD_Y`, or
 /// `KHEAP_GUARD_KTEST` in a kernel built with the `ktest` feature.
@@ -42,13 +43,6 @@ pub const FRESH: u8 = 0xcd;
 const HDR: usize = if LEAKS { crate::kheap_leaks::HDR } else { 0 };
 const SLOTS: usize = azos_limits::KHEAP_GUARD_QUARANTINE_SLOTS as usize;
 const CAP_BYTES: usize = azos_limits::KHEAP_GUARD_QUARANTINE_KB as usize * 1024;
-
-/// The allocator underneath: what the guard wraps.
-#[derive(Clone, Copy)]
-pub struct Raw {
-    pub alloc: unsafe fn(Layout) -> *mut u8,
-    pub free: unsafe fn(*mut u8, Layout),
-}
 
 /// What a finding is about.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -145,56 +139,47 @@ fn disarm(body: usize, size: usize) {
     }
 }
 
-/// First offset in `[p, p+n)` whose byte is not `byte`.
-unsafe fn first_other(p: *const u8, byte: u8, n: usize) -> Option<usize> {
-    (0..n).find(|&i| unsafe { *p.add(i) } != byte)
-}
-
 #[cold]
 #[inline(never)]
-fn report(kind: Kind, base: *const u8, body: usize, size: usize, off: isize, byte: u8) {
+fn report(kind: Kind, block: &Block, body: usize, size: usize, off: isize, byte: u8) {
     if EXPECTING.load(Relaxed) != 0 {
         COUNTED[kind as usize].fetch_add(1, Relaxed);
         return;
     }
     if LEAKS {
         panic!("kheap guard: {} in the {}-byte block at {:#x}: offset {} holds {:#04x}{}",
-            kind.name(), size, body, off, byte, crate::kheap_leaks::Site(base));
+            kind.name(), size, body, off, byte, crate::kheap_leaks::Site(block));
     }
     panic!("kheap guard: {} in the {}-byte block at {:#x}: offset {} holds {:#04x}", kind.name(), size, body, off, byte);
 }
 
 /// Allocate `layout` through `raw`, wrapped.
-///
-/// # Safety
-/// `raw` is the global allocator, unwrapped.
 #[inline(always)]
-pub unsafe fn alloc(layout: Layout, raw: Raw) -> *mut u8 {
+pub fn alloc(layout: Layout, raw: Raw) -> *mut u8 {
     let (align, front, total) = shape(layout);
-    let outer = unsafe { Layout::from_size_align_unchecked(total, align) };
-    let mut base = unsafe { (raw.alloc)(outer) };
-    if base.is_null() {
-        // A heap full of quarantined blocks gives them back, then one retry.
-        if unsafe { drain(raw) } == 0 {
-            return null_mut();
+    let block = match raw.alloc(total, align) {
+        Some(b) => b,
+        None => {
+            // A heap full of quarantined blocks gives them back, then one retry.
+            if drain(raw) == 0 {
+                return null_mut();
+            }
+            match raw.alloc(total, align) {
+                Some(b) => b,
+                None => return null_mut(),
+            }
         }
-        base = unsafe { (raw.alloc)(outer) };
-        if base.is_null() {
-            return null_mut();
-        }
+    };
+    block.fill(HDR, ZONE, front - HDR);
+    block.fill(front, FRESH, layout.size());
+    block.fill(front + layout.size(), ZONE, RZ);
+    if LEAKS {
+        crate::kheap_leaks::register(&block, block.addr(front), layout.size());
     }
-    unsafe {
-        let body = base.add(front);
-        core::ptr::write_bytes(base.add(HDR), ZONE, front - HDR);
-        core::ptr::write_bytes(body, FRESH, layout.size());
-        core::ptr::write_bytes(body.add(layout.size()), ZONE, RZ);
-        if LEAKS {
-            crate::kheap_leaks::register(base, body as usize, layout.size());
-        }
-        #[cfg(feature = "kasan")]
-        arm(body as usize, layout.size());
-        body
-    }
+    let body = block.ptr(front);
+    #[cfg(feature = "kasan")]
+    arm(body as usize, layout.size());
+    body
 }
 
 /// Free `ptr` (a body from [`alloc`]) through `raw`: check it, poison it, hold
@@ -206,35 +191,34 @@ pub unsafe fn alloc(layout: Layout, raw: Raw) -> *mut u8 {
 pub unsafe fn dealloc(ptr: *mut u8, layout: Layout, raw: Raw) {
     let (align, front, total) = shape(layout);
     let size = layout.size();
-    unsafe {
-        let base = ptr.sub(front);
-        let zone = ptr.sub(RZ);
-        #[cfg(feature = "kasan")]
-        disarm(ptr as usize, size);
-        if first_other(zone, FREED, RZ).is_none() {
-            report(Kind::DoubleFree, base, ptr as usize, size, 0, FREED);
-            return;
-        }
-        if let Some(i) = first_other(zone, ZONE, RZ) {
-            report(Kind::Underflow, base, ptr as usize, size, i as isize - RZ as isize, *zone.add(i));
-        }
-        if let Some(i) = first_other(ptr.add(size), ZONE, RZ) {
-            report(Kind::Overflow, base, ptr as usize, size, (size + i) as isize, *ptr.add(size + i));
-        }
-        if LEAKS {
-            crate::kheap_leaks::unregister(base);
-        }
-        core::ptr::write_bytes(base.add(HDR), FREED, total - HDR);
-        #[cfg(feature = "kasan")]
-        crate::kasan::poison((base as usize + HDR + 7) & !7, (total - HDR) & !7, crate::kasan::FREED);
-        hold(Held { base: base as usize, total, align }, raw);
+    // SAFETY: `ptr` is the body of an `alloc` result of this layout: its block starts `front` bytes before it, holds `total` bytes, and the caller frees it once.
+    let block = unsafe { Block::new(ptr.sub(front), total, align) };
+    let body = ptr as usize;
+    #[cfg(feature = "kasan")]
+    disarm(body, size);
+    if block.first_other(front - RZ, FREED, RZ).is_none() {
+        report(Kind::DoubleFree, &block, body, size, 0, FREED);
+        return;
     }
+    if let Some(at) = block.first_other(front - RZ, ZONE, RZ) {
+        report(Kind::Underflow, &block, body, size, at as isize - front as isize, block.byte(at));
+    }
+    if let Some(at) = block.first_other(front + size, ZONE, RZ) {
+        report(Kind::Overflow, &block, body, size, (at - front) as isize, block.byte(at));
+    }
+    if LEAKS {
+        crate::kheap_leaks::unregister(&block);
+    }
+    block.fill(HDR, FREED, total - HDR);
+    #[cfg(feature = "kasan")]
+    crate::kasan::poison((block.addr(HDR) + 7) & !7, (total - HDR) & !7, crate::kasan::FREED);
+    hold(Held { base: block.addr(0), total, align }, raw);
 }
 
 /// Make room for `h`, release what that evicts, and hold it. The room check
 /// and the push are one critical section: two CPUs that both found the ring
 /// with a free slot would otherwise push into the same one.
-unsafe fn hold(h: Held, raw: Raw) {
+fn hold(h: Held, raw: Raw) {
     loop {
         let t = crate::kheap::irq_off();
         let mut q = Q.lock();
@@ -254,7 +238,7 @@ unsafe fn hold(h: Held, raw: Raw) {
         drop(q);
         crate::kheap::irq_restore(t);
         if let Some(old) = out {
-            unsafe { release(old, raw) };
+            release(old, raw);
         }
         if pushed {
             return;
@@ -322,27 +306,22 @@ pub fn blocks_held() -> usize {
 pub const MAX_BLOCKS: usize = SLOTS;
 
 /// A block leaving quarantine: it must still be all [`FREED`].
-unsafe fn release(h: Held, raw: Raw) {
-    unsafe {
-        let p = h.base as *mut u8;
-        #[cfg(feature = "kasan")]
-        crate::kasan::poison((h.base + HDR + 7) & !7, (h.total - HDR) & !7, 0);
-        if let Some(i) = first_other(p.add(HDR), FREED, h.total - HDR) {
-            let byte = *p.add(HDR + i);
-            report(Kind::UseAfterFree, p, h.base, h.total, (HDR + i) as isize, byte);
-        }
-        (raw.free)(p, Layout::from_size_align_unchecked(h.total, h.align));
+fn release(h: Held, raw: Raw) {
+    // SAFETY: a held block left the caller's hands in `dealloc`, is in no other place, and is freed once, here.
+    let block = unsafe { Block::new(h.base as *mut u8, h.total, h.align) };
+    #[cfg(feature = "kasan")]
+    crate::kasan::poison((h.base + HDR + 7) & !7, (h.total - HDR) & !7, 0);
+    if let Some(at) = block.first_other(HDR, FREED, h.total - HDR) {
+        report(Kind::UseAfterFree, &block, h.base, h.total, at as isize, block.byte(at));
     }
+    raw.free(block);
 }
 
 /// Release every held block, checking each: how many.
-///
-/// # Safety
-/// `raw` is the global allocator, unwrapped.
-pub unsafe fn drain(raw: Raw) -> usize {
+pub fn drain(raw: Raw) -> usize {
     let mut n = 0;
     while let Some(old) = evict(usize::MAX / 2) {
-        unsafe { release(old, raw) };
+        release(old, raw);
         n += 1;
     }
     n

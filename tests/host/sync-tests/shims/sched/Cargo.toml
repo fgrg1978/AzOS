@@ -1,0 +1,30 @@
+[package]
+name = "sync_test_sched"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+description = "Host stand-in for the scheduler under the real futex.rs and futex_table.rs, used only by tests/host/sync-tests. NOT part of the kernel."
+
+# The suite's crate is `azos_sync` here: the futex code runs on the kernel's own
+# PI futexes, owner names, wait graph and spin lock.
+[dependencies]
+azos_abi = { path = "../../../../../crates/core/abi" }
+azos_arch = { path = "../arch", package = "sync_test_arch" }
+azos_common = { path = "../../../../../crates/core/common" }
+azos_limits = { path = "../../../../../crates/core/limits" }
+azos_sync = { path = "../..", package = "azos_sync_tests" }
+
+[lib]
+test = false
+doctest = false
+
+# Named by the pulled files' `cfg`s, never on here.
+[features]
+futex-wake-noop-canary = []
+futex-look-unlocked-canary = []
+robust-pi-one-try-canary = []
+personality-linux = []
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("azos"))'] }

@@ -183,8 +183,8 @@ config COMPOSITOR
       one per 64 pages of the screen (a 640x480 XRGB8888 screen is 5, a
       1280x800 one 16, and a task may own half of the table) plus one per
       attached window of at most 64 pages. Cost when set: one task whose
-      frame ceiling is COMPOSITOR_SURFACE_PAGES plus the 192 the server
-      itself needs (crates/core/topology/src/builder.rs, COMPOSITOR_MEM_PAGES).
+      frame ceiling includes the linked image, the painter thread, and
+      COMPOSITOR_SURFACE_PAGES for the bands.
 
 config COMPOSITOR_BANNER_MS
     int "Compositor: milliseconds the trusted-path banner holds the focus gate after the Secure Attention Key"

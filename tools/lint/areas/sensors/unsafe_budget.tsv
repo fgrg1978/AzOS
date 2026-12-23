@@ -11,7 +11,7 @@
 # its reason in the commit message.
 # crate	blocks	fns	impls	attrs	forbid	share
 crates/drivers/baro	0	0	0	0	1	0
-crates/drivers/cam-ring	5	0	1	0	0	78
+crates/drivers/cam-ring	5	0	1	0	0	77
 crates/drivers/camera	0	0	0	0	1	0
 crates/drivers/gps	0	0	0	0	1	0
 crates/drivers/imu	0	0	0	0	1	0

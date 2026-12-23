@@ -6,7 +6,7 @@
 # Syscall ABI:
 #   a7 = syscall number
 #   a0..a5 = arguments
-#   jalr to the number's vDSO entry (VDSO_ENTRY_<NAME>), which traps
+#   jalr to the number's vDSO entry (the vDSO base in s11 plus VDSO_ENTRY_<NAME>), which traps
 #   a0 = return value
 #
 # The numbers are not restated here: the Makefile assembles this file with
@@ -23,13 +23,23 @@
 .global _azos_entry
 
 _azos_entry:
+    # --- the vDSO base: the startup block's (a1), the default without a block ---
+    li   s11, VDSO_BASE_DEFAULT
+    beqz a1, 9f
+    li   t1, STARTUP_VDSO_BASE
+    add  t1, t1, a1
+    ld   s11, 0(t1)
+9:
     # --- the console handle ---
     li   a7, SYS_CAP_INFO
     li   a0, 0
     li   a1, 0              # CAP_INFO_LOOKUP
     li   a2, CONSOLE_TYPE
     li   a3, 0
+    li   a4, 0              # a register the call does not name is zero
+    li   a5, 0
     li   t1, VDSO_ENTRY_SYS_CAP_INFO
+    add  t1, t1, s11
     jalr t1
 
     # --- console write(msg, msg_len); a0 is the handle ---
@@ -38,12 +48,14 @@ _azos_entry:
     la   a2, msg            # buf ptr
     li   a3, 23             # length of "Hello from user-space!\n"
     li   t1, VDSO_ENTRY_SYS_INVOKE
+    add  t1, t1, s11
     jalr t1
 
     # --- exit(0) ---
     li   a7, SYS_EXIT
     li   a0, 0
     li   t1, VDSO_ENTRY_SYS_EXIT
+    add  t1, t1, s11
     jalr t1
 
     # should never reach here

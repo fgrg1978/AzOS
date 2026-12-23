@@ -6,15 +6,16 @@
 //! start it creates every directory in `scratch/` of its view, whoever starts
 //! the row, and empties a row's directory before starting that row. A
 //! component started again must not see what the previous run left. A scratch
-//! that cannot be emptied refuses the start. A row another task starts finds
-//! its directory as the boot left it.
+//! that cannot be emptied, or was not kept, refuses the start. A row another
+//! task starts finds its directory as the boot left it.
 
 use crate::sys;
 use azos_abi::call_error::FsError;
+use azos_abi::fs::{NodeKind, DIR_BUF_MIN, DIR_NAME_MAX};
 use sys::targets::Dir;
 use sys::CapRef;
 
-use crate::tree::NAME_MAX as IMAGE_MAX;
+use crate::tree::{MAX_COMPONENTS, NAME_MAX as IMAGE_MAX};
 
 /// Manager's own directory. Every scratch sits under it.
 const OWN: &[u8] = b"/tmp";
@@ -27,7 +28,8 @@ const NAME_MAX: usize = azos_abi::syscall_nr::PATH_MAX_BYTES - OWN.len() - 1;
 /// Longest scratch path kept. Matches a tree root (`file_cap::TREE_PATH_MAX`).
 const PATH_MAX: usize = 64;
 
-/// One row's scratch: its image, and the directory's absolute path.
+/// One row's scratch: its image, and the directory's absolute path. An empty
+/// path is a row whose scratch the view did not give whole: its start is refused.
 #[derive(Clone, Copy)]
 pub struct Scratch {
     image: [u8; IMAGE_MAX],
@@ -45,6 +47,11 @@ impl Scratch {
         Some(s)
     }
 
+    /// A row whose scratch cannot be kept: `fresh` refuses it.
+    pub fn unusable(image: &[u8]) -> Option<Scratch> {
+        Scratch::new(image, b"")
+    }
+
     fn image(&self) -> &[u8] {
         &self.image[..self.image_len as usize]
     }
@@ -54,35 +61,49 @@ impl Scratch {
     }
 }
 
-/// Scratch of every row the view lists, whoever starts that row.
+/// Scratch of the rows this manager starts. The directories of every other
+/// row are made from the view as it is read ([`create`]) and never kept.
 pub struct List {
-    pub rows: [Option<Scratch>; azos_limits::MAX_TASKS],
+    pub rows: [Option<Scratch>; MAX_COMPONENTS],
+    /// A scratch did not fit: a row with none listed is not known to have none.
+    lost: bool,
 }
 
 impl List {
-    pub const EMPTY: List = List { rows: [None; azos_limits::MAX_TASKS] };
+    pub const EMPTY: List = List { rows: [None; MAX_COMPONENTS], lost: false };
 
-    /// Create every listed directory. One that is already there stays as it is.
-    /// `refused` hears of each that could not be made.
-    pub fn make_all(&self, mut refused: impl FnMut(&[u8], FsError)) {
-        for s in self.rows.iter().flatten() {
-            if let Err(e) = make(s) {
-                refused(s.image(), e);
-            }
+    /// Keep `s`. The first of an image stays; a row with no room is [`Self::lost`].
+    pub fn keep(&mut self, s: Scratch) {
+        if self.rows.iter().flatten().any(|k| k.image() == s.image()) {
+            return;
+        }
+        match self.rows.iter_mut().find(|r| r.is_none()) {
+            Some(slot) => *slot = Some(s),
+            None => self.lost = true,
         }
     }
 
     /// Create the scratch of `image`, if it has one, and empty it.
     pub fn fresh(&self, image: &[u8]) -> Result<(), FsError> {
-        let Some(s) = self.rows.iter().flatten().find(|s| s.image() == image) else { return Ok(()) };
-        let (dir, mut p, n) = make(s)?;
+        let Some(s) = self.rows.iter().flatten().find(|s| s.image() == image) else {
+            return if self.lost { Err(FsError::NoSpace) } else { Ok(()) };
+        };
+        let (dir, own, n) = make(s)?;
+        // The one name of full length on this stack: what lies under the directory may be that long, its own name is not.
+        let mut p = [0u8; NAME_MAX + 1];
+        p[..n].copy_from_slice(&own[..n]);
         empty(dir, &mut p, n)
     }
 }
 
+/// Create the directory of `s` unless it is already there.
+pub fn create(s: &Scratch) -> Result<(), FsError> {
+    make(s).map(|_| ())
+}
+
 /// Create `s` unless it is already there. Returns the manager's directory
 /// and the scratch's name under it.
-fn make(s: &Scratch) -> Result<(CapRef<'static, Dir>, [u8; NAME_MAX + 1], usize), FsError> {
+fn make(s: &Scratch) -> Result<(CapRef<'static, Dir>, [u8; PATH_MAX + 1], usize), FsError> {
     let (p, n) = name(s.path()).ok_or(FsError::Denied)?;
     let dir = sys::fs::own_dir()?;
     match sys::fs::mkdir_at(dir, &p[..n + 1]) {
@@ -92,7 +113,7 @@ fn make(s: &Scratch) -> Result<(CapRef<'static, Dir>, [u8; NAME_MAX + 1], usize)
 }
 
 /// Name of `path` under [`OWN`], NUL-terminated, and its length.
-fn name(path: &[u8]) -> Option<([u8; NAME_MAX + 1], usize)> {
+fn name(path: &[u8]) -> Option<([u8; PATH_MAX + 1], usize)> {
     let mut abs = [0u8; PATH_MAX];
     abs.get_mut(..path.len())?.copy_from_slice(path);
     let rel = sys::name_beneath(OWN, &abs[..path.len()])?;
@@ -100,7 +121,7 @@ fn name(path: &[u8]) -> Option<([u8; NAME_MAX + 1], usize)> {
     if rel[..n] == *b"." || n == 0 {
         return None;
     }
-    let mut out = [0u8; NAME_MAX + 1];
+    let mut out = [0u8; PATH_MAX + 1];
     out[..n].copy_from_slice(&rel[..n]);
     Some((out, n))
 }
@@ -108,35 +129,37 @@ fn name(path: &[u8]) -> Option<([u8; NAME_MAX + 1], usize)> {
 /// Remove everything `p[..n]` holds under `dir`, deepest first, with no
 /// recursion. An entry that cannot be named or removed is an error.
 fn empty(dir: CapRef<'static, Dir>, p: &mut [u8; NAME_MAX + 1], n: usize) -> Result<(), FsError> {
-    let (mut m, mut skip) = (n, 0u32);
+    let mut m = n;
     for _ in 0..WORK_MAX {
         p[m] = 0;
-        let mut entry = [0u8; sys::READDIR_NAME_BYTES];
-        let Some(e) = sys::fs::readdir_at(dir, &p[..m + 1], skip, &mut entry)? else {
+        let mut leaf = [0u8; DIR_NAME_MAX];
+        let mut list = sys::fs::list::<DIR_BUF_MIN>(dir, &p[..m + 1])?;
+        let found = loop {
+            match list.next()? {
+                Some(e) if e.name == b"." || e.name == b".." => {}
+                Some(e) if cfg!(feature = "compmgr-scratch-skip-canary") && m + 1 + e.name.len() > NAME_MAX => {}
+                Some(e) => {
+                    leaf[..e.name.len()].copy_from_slice(e.name);
+                    break Some((e.name.len(), e.kind == NodeKind::Dir));
+                }
+                None => break None,
+            }
+        };
+        let Some((k, is_dir)) = found else {
             if m == n {
                 return Ok(());
             }
             sys::fs::rmdir_at(dir, &p[..m + 1])?;
             m = n + p[n..m].iter().rposition(|&b| b == b'/').unwrap_or(0);
-            skip = 0;
             continue;
         };
-        let k = entry.iter().position(|&b| b == 0).unwrap_or(entry.len());
-        if entry[..k] == *b"." || entry[..k] == *b".." {
-            skip += 1;
-            continue;
-        }
-        if e.cut || m + 1 + k > NAME_MAX {
-            if cfg!(feature = "compmgr-scratch-skip-canary") {
-                skip += 1;
-                continue;
-            }
+        if m + 1 + k > NAME_MAX {
             return Err(FsError::NameTooLong);
         }
         p[m] = b'/';
-        p[m + 1..m + 1 + k].copy_from_slice(&entry[..k]);
-        if e.is_dir {
-            (m, skip) = (m + 1 + k, 0);
+        p[m + 1..m + 1 + k].copy_from_slice(&leaf[..k]);
+        if is_dir {
+            m += 1 + k;
         } else {
             p[m + 1 + k] = 0;
             sys::fs::unlink_at(dir, &p[..m + 1 + k + 1])?;

@@ -5,7 +5,6 @@
 // Canary: `promote_user_block` skipping the CAS leaves `leaf_level` at 0.
 // Canary: `user_page` without its `promoted_leaf` arm answers `Other` and `fill_promotes...` / `mprotect...` go red.
 // Canary: `release_megas` removed: the frames leak and `munmap_of_the_whole...` goes red.
-// Canary: drop `fork_begin` from `cow::fork_cow_shared_held`: the clone refuses the block and `fork_splits...` goes red.
 // Canary: drop `break_range` from `pager::protect_range`: `mprotect_of_a_part_of_a_reservation...` goes red.
 // Canaries: `promote_user_block` storing the leaf before the shootdown, or skipping the park: `the_shootdown_of_a_promotion_finds_the_slot_parked` goes red; `translate` reading the slot with `read_volatile` instead of `l1_read`, or `l1_slot_is_empty` likewise: `a_walker_that_meets_the_park_waits_for_the_leaf` goes red.
 // Canary: drop the call from `vmm::handle_demand_fault`: `a_fault_on_a_word_a_run_break_has_parked_waits_for_the_plain_leaf` goes red.
@@ -376,9 +375,30 @@ fn a_protect_takes_write_from_a_promoted_block() {
     assert!(writable(pt, BLOCK_A + PAGE_SIZE));
 }
 
+/// Fork `pt` as the kernel does: the walk, then the clone of the mappings. The child's root.
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
+fn fork_child(pt: usize) -> usize {
+    let (child, hold) =
+        azos_mm::cow::fork_cow_shared_held(azos_sched::shim_space(pt), false).expect("fork");
+    azos_sched::shim_forget_space(child);
+    azos_sched::shim_set_other_task(2, child, 0);
+    assert!(fork_regions_to_child(2), "the clone of the mapping");
+    drop(hold);
+    child
+}
+
+/// A store by the kernel for `pt`, or by the task: the page it reaches is `pt`'s alone.
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
+fn store(pt: usize, va: usize, byte: u8) -> usize {
+    let pa = azos_mm::vmm::translate_user(pt, va, true).expect("a store the mapping allows");
+    page_bytes(pa & !(PAGE_SIZE - 1))[va % PAGE_SIZE] = byte;
+    pa
+}
+
+/// **Canary** `fork-demotes-canary`: the parent's block goes back to pages.
 #[test]
 #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
-fn fork_splits_the_parents_promoted_blocks_and_the_child_gets_the_pages() {
+fn fork_keeps_the_parents_block() {
     if !on() {
         return;
     }
@@ -390,25 +410,95 @@ fn fork_splits_the_parents_promoted_blocks_and_the_child_gets_the_pages() {
     fill(pt, BLOCK_B, 10);
     let p5 = pa(pt, BLOCK_A + 5 * PAGE_SIZE);
     page_bytes(p5)[3] = 0x77;
-    let (child, hold) =
-        azos_mm::cow::fork_cow_shared_held(azos_sched::shim_space(pt), false).expect("fork");
-    assert_eq!(level(pt, BLOCK_A), Some(0), "the parent's block was split before the walk");
-    azos_sched::shim_forget_space(child);
-    azos_sched::shim_set_other_task(2, child, 0);
-    assert!(fork_regions_to_child(2), "the clone of the mapping");
-    drop(hold);
-    assert_eq!(level(child, BLOCK_A), Some(0));
-    for k in [0usize, 5, 300, 511] {
-        assert_eq!(pa(child, BLOCK_A + k * PAGE_SIZE), pa(pt, BLOCK_A + k * PAGE_SIZE),
-                   "page {k}: the child maps the parent's frame (copy-on-write)");
+    let child = fork_child(pt);
+    assert_eq!((level(pt, BLOCK_A), level(child, BLOCK_A)), (Some(1), Some(1)), "one leaf in each");
+    assert_eq!((level(pt, BLOCK_B), level(child, BLOCK_B)), (Some(0), Some(0)));
+    for k in [0usize, 5, 300, PAGES - 1] {
+        assert_eq!(pa(child, BLOCK_A + k * PAGE_SIZE), pa(pt, BLOCK_A + k * PAGE_SIZE), "page {k}: the parent's frame");
     }
     assert_eq!(page_bytes(pa(child, BLOCK_A + 5 * PAGE_SIZE))[3], 0x77);
-    // Copy-on-write, not shared writable.
-    assert!(azos_mm::vmm::translate_user(child, BLOCK_A + 5 * PAGE_SIZE, false).is_some());
     // The parent's half-filled block lost its reservation: a later fault is a
     // plain page from anywhere.
     touch(pt, BLOCK_B + 200 * PAGE_SIZE);
     assert_eq!(level(pt, BLOCK_B), Some(0));
+}
+
+/// A store splits the block of the space that stores, copies one page, and the other space keeps its bytes and its leaf.
+///
+/// **Canary** `mega-cow-no-split-canary`: the store lands in the frame both map.
+#[test]
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
+fn store_splits_only_the_writer() {
+    if !on() {
+        return;
+    }
+    let _g = serial();
+    let pt = space();
+    region(RW);
+    fill(pt, BLOCK_A, PAGES);
+    let va = BLOCK_A + 7 * PAGE_SIZE + 9;
+    let was = store(pt, va, 0x11);
+    let child = fork_child(pt);
+    let now = store(child, va, 0x22);
+    assert_ne!(now, was, "the child wrote the parent's frame");
+    assert_eq!((level(child, BLOCK_A), level(pt, BLOCK_A)), (Some(0), Some(1)));
+    assert_eq!(page_bytes(was & !(PAGE_SIZE - 1))[9], 0x11);
+    assert_eq!(pa(child, BLOCK_A + 8 * PAGE_SIZE), pa(pt, BLOCK_A + 8 * PAGE_SIZE), "the next page is still shared");
+    // The parent stores to a page the child still shares, then to the one it alone holds.
+    assert_ne!(store(pt, va + PAGE_SIZE, 0x33), pa(child, va + PAGE_SIZE));
+    assert_eq!(level(pt, BLOCK_A), Some(0));
+    assert_eq!(store(pt, va, 0x44), was, "the last holder of a page writes it in place");
+    // A page made read-only and writable again is still the child's too.
+    let p20 = BLOCK_A + 20 * PAGE_SIZE;
+    azos_mm::vmm::set_user_range_write(pt, p20, p20 + PAGE_SIZE, false);
+    azos_mm::vmm::set_user_range_write(pt, p20, p20 + PAGE_SIZE, true);
+    assert_ne!(store(pt, p20, 1), pa(child, p20));
+}
+
+/// A whole shared block that loses write and gets it back is still copy-on-write.
+#[test]
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
+fn protect_keeps_a_block_shared() {
+    if !on() {
+        return;
+    }
+    let _g = serial();
+    let pt = space();
+    region(RW);
+    fill(pt, BLOCK_A, PAGES);
+    let child = fork_child(pt);
+    azos_mm::vmm::set_user_range_write(pt, BLOCK_A, BLOCK_A + MEGA, false);
+    assert!(azos_mm::vmm::translate_user(pt, BLOCK_A, true).is_none(), "read-only: a store is refused, not copied");
+    azos_mm::vmm::set_user_range_write(pt, BLOCK_A, BLOCK_A + MEGA, true);
+    assert_eq!(level(pt, BLOCK_A), Some(1));
+    assert_ne!(store(pt, BLOCK_A, 5), pa(child, BLOCK_A), "the store reached the child");
+}
+
+/// The child ends: the parent's next store gets the whole block back, with no copy. Either side's end frees what it alone held.
+#[test]
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
+fn last_holder_gets_block_back() {
+    if !on() {
+        return;
+    }
+    let _g = serial();
+    let before_space = used();
+    let pt = space();
+    region(RW);
+    fill(pt, BLOCK_A, PAGES);
+    let (before, was) = (used(), pa(pt, BLOCK_A + 3 * PAGE_SIZE));
+    let child = fork_child(pt);
+    azos_sched::shim_end_space(child);
+    assert_eq!(used(), before, "the child's end gave back its tables and none of the block");
+    assert_eq!(store(pt, BLOCK_A + 3 * PAGE_SIZE, 6), was);
+    assert_eq!((level(pt, BLOCK_A), used()), (Some(1), before));
+
+    let child = fork_child(pt);
+    azos_sched::set_current_user_pt(0);
+    azos_sched::shim_end_space(pt);
+    assert_eq!(page_bytes(pa(child, BLOCK_A + 3 * PAGE_SIZE))[0], 6, "the parent's end freed what the child maps");
+    azos_sched::shim_end_space(child);
+    assert_eq!(used(), before_space, "every frame is back");
 }
 
 #[test]
@@ -477,6 +567,159 @@ fn under_memory_pressure_a_reservation_is_given_up_for_a_plain_page() {
     touch(pt, BLOCK_A + PAGE_SIZE);
     for p in held {
         azos_mm::pmm::free_page(p);
+    }
+}
+
+static UNDO_WATCH: AtomicUsize = AtomicUsize::new(0);
+static UNDO_FRAME: AtomicUsize = AtomicUsize::new(0);
+static UNDO_SHOTS: AtomicUsize = AtomicUsize::new(0);
+/// 0: no shootdown yet; else the frame's state when it came, plus one.
+static UNDO_STATE: AtomicUsize = AtomicUsize::new(0);
+
+fn watch_undo(root: usize, _va: usize, _len: usize) {
+    if root == UNDO_WATCH.load(Ordering::SeqCst) {
+        UNDO_SHOTS.fetch_add(1, Ordering::SeqCst);
+        let state = azos_mm::pmm::frame_state(UNDO_FRAME.load(Ordering::SeqCst)).map_or(0, |s| s as usize + 1);
+        UNDO_STATE.compare_exchange(0, state, Ordering::SeqCst, Ordering::SeqCst).ok();
+    }
+}
+
+#[test]
+fn undone_page_is_shot_first() {
+    if !on() {
+        return;
+    }
+    let _g = serial();
+    let pt = space();
+    region(RW);
+    touch(pt, BLOCK_A);
+    let frame = pa(pt, BLOCK_A);
+    UNDO_WATCH.store(pt, Ordering::SeqCst);
+    UNDO_FRAME.store(frame, Ordering::SeqCst);
+    UNDO_STATE.store(0, Ordering::SeqCst);
+    *SHOOTDOWN_HOOK.lock().unwrap() = Some(watch_undo);
+    let r = azos_sched::shim_space(pt);
+    let done = azos_mm::pager::shim_undo_after(r, BLOCK_A, &|| {
+        // A sibling thread unmaps the page after the lift: the leaf was cleared by the lift, so the unmap flushes nothing.
+        assert_eq!(sys_munmap(BLOCK_A as u64, PAGE_SIZE as u64), 0);
+        UNDO_SHOTS.store(0, Ordering::SeqCst);
+    });
+    *SHOOTDOWN_HOOK.lock().unwrap() = None;
+    assert!(done);
+    assert!(UNDO_SHOTS.load(Ordering::SeqCst) >= 1, "the frame was freed with no shootdown of the page a sibling may still map");
+    assert_eq!(UNDO_STATE.load(Ordering::SeqCst), azos_mm::frame::F_ALLOCATED as usize + 1, "the shootdown came before the frame was freed");
+}
+
+#[test]
+fn collapse_promotes_a_full_block() {
+    if !on() {
+        return;
+    }
+    let _g = serial();
+    let pt = space();
+    region(RW);
+    fill(pt, BLOCK_A, PAGES);
+    assert_eq!(level(pt, BLOCK_A), Some(1));
+    assert!(azos_mm::vmm::demote_all_user_megas(pt));
+    assert_eq!(level(pt, BLOCK_A), Some(0), "a fork's split left four-kilobyte leaves over one aligned run");
+    let p5 = pa(pt, BLOCK_A + 5 * PAGE_SIZE);
+    page_bytes(p5)[17] = 0xAB;
+    let r = azos_sched::shim_space(pt);
+    assert_eq!(azos_mm::pager::collapse_pass(&[r], &|_| false, 0), 1, "in place: no copy, no budget");
+    assert_eq!(level(pt, BLOCK_A), Some(1));
+    assert_eq!(level(pt, BLOCK_B), None, "an untouched block is left alone");
+    assert_eq!(pa(pt, BLOCK_A + 5 * PAGE_SIZE), p5, "the same frames, not copies");
+    assert_eq!(page_bytes(p5)[17], 0xAB);
+}
+
+#[test]
+fn collapse_copies_a_scattered_block() {
+    if !on() {
+        return;
+    }
+    let _g = serial();
+    let pt = space();
+    region(RW);
+    fill(pt, BLOCK_A, PAGES);
+    assert!(azos_mm::vmm::demote_all_user_megas(pt));
+    let r = azos_sched::shim_space(pt);
+    let p5 = pa(pt, BLOCK_A + 5 * PAGE_SIZE);
+    page_bytes(p5)[17] = 0xCD;
+    assert!(azos_mm::pager::shim_relocate(r, BLOCK_A + 5 * PAGE_SIZE), "one page leaves the run");
+    assert_ne!(pa(pt, BLOCK_A + 5 * PAGE_SIZE), p5);
+    assert_eq!(azos_mm::pager::collapse_pass(&[r], &|_| false, PAGES - 1), 0, "a copy that does not fit the budget is not started");
+    assert_eq!(level(pt, BLOCK_A), Some(0));
+    let before = used();
+    assert_eq!(azos_mm::pager::collapse_pass(&[r], &|_| false, PAGES), 1);
+    assert_eq!(level(pt, BLOCK_A), Some(1));
+    assert_eq!(used() + 1, before, "the old frames went back as the new run came: the level-0 table is the one that is left over");
+    assert_eq!(azos_mm::vmm::translate_user(pt, BLOCK_A + 5 * PAGE_SIZE + 17, true).map(|p| page_bytes(p & !(PAGE_SIZE - 1))[17]), Some(0xCD));
+    assert!(writable(pt, BLOCK_A + 9 * PAGE_SIZE));
+}
+
+/// A page alone in a free 2 MiB block is moved out by the compaction pass, its bytes intact, and the block is
+/// whole again; while its space is pinned it never moves. Mutants `compact-pass-ignores-pinned`, `compact-pass-no-copy`.
+#[test]
+fn compaction_moves_unpinned_pages() {
+    if !on() {
+        return;
+    }
+    let _g = serial();
+    let pt = space();
+    region(RW);
+    fill(pt, BLOCK_A, PAGES);
+    assert!(azos_mm::vmm::demote_all_user_megas(pt));
+    let r = azos_sched::shim_space(pt);
+    let va = BLOCK_A + 5 * PAGE_SIZE;
+    page_bytes(pa(pt, va))[17] = 0x5A;
+
+    let mut held = Vec::new();
+    while let Ok(p) = azos_mm::pmm::alloc_page() {
+        held.push(p.as_usize());
+    }
+    let set: std::collections::HashSet<usize> = held.iter().copied().collect();
+    let block = held
+        .iter()
+        .copied()
+        .filter(|b| b % azos_mm::resv::BLOCK_SIZE == 0)
+        .find(|b| (0..PAGES).all(|i| set.contains(&(b + i * PAGE_SIZE))))
+        .expect("the arena holds one free aligned block");
+    let inside = |f: usize| f >= block && f < block + azos_mm::resv::BLOCK_SIZE;
+    held.retain(|&f| !inside(f));
+    for i in 0..PAGES {
+        azos_mm::pmm::free_page(azos_mm::addr::PhysAddr::new(block + i * PAGE_SIZE));
+    }
+    assert!(azos_mm::pager::shim_relocate(r, va), "the page moves into the free block");
+    let lone = pa(pt, va);
+    assert!(inside(lone), "the only free frames were the block's");
+    assert_eq!(page_bytes(lone)[17], 0x5A);
+    // The old frame may become the compaction destination; distinguish its stale bytes.
+    page_bytes(lone)[17] = 0xA5;
+    for _ in 0..64 {
+        azos_mm::pmm::free_page(azos_mm::addr::PhysAddr::new(held.pop().expect("spare frames")));
+    }
+
+    let passes = azos_mm::pmm::managed_range().1 / azos_mm::resv::BLOCK_SIZE + 2;
+    for _ in 0..passes {
+        azos_mm::pager::compact_pass(&[r], &|_| true, PAGES);
+        assert_eq!(pa(pt, va), lone, "a pinned space's page moved");
+    }
+    let mut done = azos_mm::compact::Report::default();
+    for _ in 0..passes {
+        let pass = azos_mm::pager::compact_pass(&[r], &|_| false, PAGES);
+        done.moved += pass.moved;
+        done.blocks += pass.blocks;
+        if pa(pt, va) != lone {
+            break;
+        }
+    }
+    let now = pa(pt, va);
+    assert!(done.moved > 0 && now != lone && !inside(now), "the lone page stayed in its block");
+    assert_eq!(done.blocks, 1, "the block is not whole again");
+    assert_eq!(page_bytes(now)[17], 0xA5, "the page lost its bytes on the way");
+    assert!(writable(pt, va));
+    for p in held {
+        azos_mm::pmm::free_page(azos_mm::addr::PhysAddr::new(p));
     }
 }
 
@@ -644,6 +887,47 @@ fn the_shootdown_of_a_promotion_finds_the_slot_parked() {
     assert_ne!(l1_word(pt, BLOCK_A), PTE_BBM_PARK, "the park never outlives the call");
 }
 
+/// What `f` tells lockdep of the waits for other CPUs, in order (`lockdep_order.rs` makes the orders of it).
+fn waits_heard(f: impl FnOnce()) -> Vec<(&'static str, &'static str)> {
+    let mut heard = azos_sync::lockdep::heard(f);
+    heard.retain(|h| h.0 != "raw");
+    heard
+}
+
+#[test]
+fn lockdep_hears_parked_block() {
+    if !on() {
+        return;
+    }
+    let _g = serial();
+    let pt = space();
+    region(RW);
+    let _b = Bbm::arm(pt, true);
+    fill(pt, BLOCK_A, PAGES - 1);
+    let heard = waits_heard(|| touch(pt, BLOCK_A + (PAGES - 1) * PAGE_SIZE));
+    assert_eq!(SAW_PARK.load(Ordering::SeqCst), 1, "the block was parked");
+    let at = heard.iter().position(|h| *h == ("park", "hold")).expect("the park is held");
+    let want = [("park", "hold"), ("shoot", "enter"), ("section", "wait"), ("shoot", "leave"), ("park", "leave")];
+    assert_eq!(heard.get(at..at + want.len()), Some(&want[..]), "{heard:?}");
+}
+
+/// A copy holds a section throughout. A walk announces its possible park wait before entering its read section.
+#[test]
+fn lockdep_hears_section_and_walk() {
+    let _g = serial();
+    let pt = space();
+    region(RW);
+    let va = BLOCK_A + 3 * PAGE_SIZE;
+    touch(pt, va);
+    let copy = waits_heard(|| {
+        let mut buf = [0u8; 8];
+        assert!(azos_mm::uaccess::copy_in(pt, buf.as_mut_ptr(), va, buf.len()));
+    });
+    assert_eq!(copy, [("section", "hold"), ("section", "leave")]);
+    let walk = waits_heard(|| assert!(azos_mm::vmm::translate_user(pt, va, false).is_some()));
+    assert_eq!(walk, [("park", "wait"), ("section", "hold"), ("section", "leave")]);
+}
+
 #[test]
 fn a_promotion_flushes_the_whole_space_before_its_table_goes() {
     if !on() {
@@ -718,4 +1002,212 @@ fn a_walker_that_meets_the_park_waits_for_the_leaf() {
     let m = MAP_PROBER.lock().unwrap().take().expect("the mapper thread ran inside the window");
     assert!(m.join().unwrap(), "a mapper waits for the leaf and finds the page mapped; it builds no table over the run");
     assert_eq!(level(pt, BLOCK_A), Some(1), "still one leaf");
+}
+
+/// The level-1 slot of `va` under `root`.
+fn l1_slot(root: usize, va: usize) -> &'static core::sync::atomic::AtomicU64 {
+    let word = |table: usize, i: usize| unsafe { *(azos_mm::addr::phys_to_virt(table + i * 8) as *const u64) };
+    let l2 = Pte(word(root, azos_arch::mmu::vpn2(va)));
+    // SAFETY: a word of a live table page of the host arena, which the shim identity-maps.
+    unsafe { &*(azos_mm::addr::phys_to_virt(l2.phys_addr() + azos_arch::mmu::vpn1(va) * 8) as *const core::sync::atomic::AtomicU64) }
+}
+
+static BLOCK_ROOT: AtomicUsize = AtomicUsize::new(0);
+static BLOCK_TOUCHES: AtomicUsize = AtomicUsize::new(0);
+
+/// The first loss is to hardware dirty, the second to aging clearing accessed.
+fn the_mmu_touches_the_block(_pa: usize, level: usize) {
+    use azos_arch::mmu::PteFlags;
+    let left = BLOCK_TOUCHES.load(Ordering::SeqCst);
+    if level == 1 && left != 0 {
+        BLOCK_TOUCHES.store(left - 1, Ordering::SeqCst);
+        let slot = l1_slot(BLOCK_ROOT.load(Ordering::SeqCst), BLOCK_A);
+        if left == 2 {
+            slot.fetch_or(PteFlags::DIRTY.bits(), Ordering::SeqCst);
+        } else {
+            slot.fetch_and(!PteFlags::ACCESSED.bits(), Ordering::SeqCst);
+        }
+    }
+}
+
+/// **Taking write from a promoted block holds when the MMU changes the block's word between the load and the swap.** The swap goes again on the word it finds, as often as it loses.
+///
+/// **Canary.** One compare-and-swap, its failure unreported: the block keeps write and the call counts nothing.
+#[test]
+fn block_downgrade_survives_the_mmu() {
+    if !on() {
+        return;
+    }
+    let _g = serial();
+    let pt = space();
+    region(RW);
+    fill(pt, BLOCK_A, PAGES);
+    assert_eq!(level(pt, BLOCK_A), Some(1));
+    BLOCK_ROOT.store(pt, Ordering::SeqCst);
+    use azos_arch::mmu::PteFlags;
+    let slot = l1_slot(pt, BLOCK_A);
+    slot.fetch_and(!PteFlags::DIRTY.bits(), Ordering::SeqCst);
+    slot.fetch_or(PteFlags::ACCESSED.bits(), Ordering::SeqCst);
+    BLOCK_TOUCHES.store(2, Ordering::SeqCst);
+    *azos_arch::MAKE_LEAF_HOOK.lock().unwrap() = Some(the_mmu_touches_the_block);
+    let changed = azos_mm::vmm::set_user_range_write(pt, BLOCK_A, BLOCK_A + MEGA, false);
+    *azos_arch::MAKE_LEAF_HOOK.lock().unwrap() = None;
+    assert!(!writable(pt, BLOCK_A + PAGE_SIZE), "the block lost write");
+    let after = slot.load(Ordering::SeqCst);
+    assert_eq!(after & PteFlags::WRITE.bits(), 0);
+    assert_ne!(after & PteFlags::DIRTY.bits(), 0);
+    assert_eq!(after & PteFlags::ACCESSED.bits(), 0);
+    assert_eq!(changed, PAGES, "the whole block counts");
+    assert_eq!(BLOCK_TOUCHES.load(Ordering::SeqCst), 0, "the MMU's changes were staged");
+    assert_eq!(level(pt, BLOCK_A), Some(1));
+}
+
+#[test]
+fn block_grant_stays_with_frame() {
+    if !on() { return; }
+    let _g = serial();
+    let pt = space();
+    region(RO);
+    fill(pt, BLOCK_A, PAGES);
+    fill(pt, BLOCK_B, PAGES);
+    assert_eq!(level(pt, BLOCK_A), Some(1));
+    assert_eq!(level(pt, BLOCK_B), Some(1));
+    let slot = l1_slot(pt, BLOCK_A);
+    let original = slot.load(Ordering::Acquire);
+    let other = l1_slot(pt, BLOCK_B).load(Ordering::Acquire);
+    assert_ne!(Pte(original).phys_addr(), Pte(other).phys_addr());
+    BLOCK_ROOT.store(pt, Ordering::SeqCst);
+    *azos_arch::MAKE_LEAF_HOOK.lock().unwrap() = Some(|_, level| {
+        if level == 1 {
+            let pt = BLOCK_ROOT.load(Ordering::SeqCst);
+            l1_slot(pt, BLOCK_A).store(l1_slot(pt, BLOCK_B).load(Ordering::Acquire), Ordering::Release);
+        }
+    });
+    let count = azos_mm::vmm::protect_user_range(pt, BLOCK_A, BLOCK_A + MEGA, true);
+    *azos_arch::MAKE_LEAF_HOOK.lock().unwrap() = None;
+    let after = slot.swap(original, Ordering::AcqRel);
+    assert_eq!(after, other);
+    assert_eq!(count, 0);
+}
+
+// ── a copy that meets a parked word ─────────────────────────────────────
+
+/// How long a walk that must not wait is given. A walk takes microseconds.
+const NO_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// **The shootdown of a CPU that parked a word waits for the readers, and a reader that waits for the park never ends its section.**
+/// One thread (CPU 1) enters a copy section and walks to `va` in both directions; the other parks `slot`, then waits for the readers as
+/// `user_shootdown` does, and stores the leaf back only after. Both must finish: the nofault walks answer `None` at once.
+/// **Canary** `parked-walk-waits-canary`: the walks wait for the park, the readers' wait never ends, and the park is only lifted by the watchdog.
+fn a_section_does_not_wait_for_the_park(pt: usize, va: usize, slot: *mut u64) {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::Arc;
+    let leaf = unsafe { *slot };
+    assert!(Pte(leaf).is_valid());
+    assert!(azos_mm::vmm::translate_user_readable_nofault(pt, va).is_some(), "mapped before the park");
+    let addr = slot as usize;
+    let parked = Arc::new(AtomicBool::new(false));
+    let in_section = Arc::new(AtomicBool::new(false));
+    let walked = Arc::new(AtomicBool::new(false));
+    let seen = Arc::new(AtomicUsize::new(0));
+    unsafe { core::ptr::write_volatile(addr as *mut u64, PTE_BBM_PARK) };
+    parked.store(true, Ordering::SeqCst);
+    let reader = {
+        let (in_section, walked, seen) = (in_section.clone(), walked.clone(), seen.clone());
+        std::thread::spawn(move || {
+            azos_mm::uaccess::shim_set_cpu(1);
+            let _s = azos_mm::uaccess::enter();
+            in_section.store(true, Ordering::SeqCst);
+            let r = azos_mm::vmm::translate_user_readable_nofault(pt, va).is_some();
+            let w = azos_mm::vmm::translate_user_writable_nofault(pt, va).is_some();
+            seen.store(r as usize + 2 * w as usize, Ordering::SeqCst);
+            walked.store(true, Ordering::SeqCst);
+        })
+    };
+    while !in_section.load(Ordering::SeqCst) {
+        std::thread::yield_now();
+    }
+    let shooter_done = Arc::new(AtomicBool::new(false));
+    let shooter = {
+        let done = shooter_done.clone();
+        std::thread::spawn(move || {
+            azos_mm::uaccess::shim_set_cpu(0);
+            azos_mm::uaccess::wait_readers();
+            done.store(true, Ordering::SeqCst);
+        })
+    };
+    let t = std::time::Instant::now();
+    while !shooter_done.load(Ordering::SeqCst) && t.elapsed() < NO_WAIT {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let finished = shooter_done.load(Ordering::SeqCst);
+    // The leaf comes back whatever happened, so no thread outlives the test.
+    unsafe { core::ptr::write_volatile(addr as *mut u64, leaf) };
+    reader.join().unwrap();
+    shooter.join().unwrap();
+    assert!(finished, "the shootdown waited for a reader that waited for the park");
+    assert!(walked.load(Ordering::SeqCst));
+    assert_eq!(seen.load(Ordering::SeqCst), 0, "a parked word is not mapped for a walk that may not wait");
+    assert!(azos_mm::vmm::translate_user_readable_nofault(pt, va).is_some(), "mapped again once the leaf is back");
+}
+
+#[test]
+fn section_skips_parked_member() {
+    let _g = serial();
+    let pt = space();
+    region(RW);
+    let va = BLOCK_A + 3 * PAGE_SIZE;
+    touch(pt, va);
+    assert_eq!(level(pt, va), Some(0), "one touch is one 4 KiB leaf");
+    a_section_does_not_wait_for_the_park(pt, va, l0_slot(pt, va));
+}
+
+#[test]
+fn section_skips_parked_block() {
+    if !on() {
+        return;
+    }
+    let _g = serial();
+    let pt = space();
+    region(RW);
+    fill(pt, BLOCK_A, PAGES);
+    assert_eq!(level(pt, BLOCK_A), Some(1));
+    a_section_does_not_wait_for_the_park(pt, BLOCK_A + PAGE_SIZE, l1_slot(pt, BLOCK_A).as_ptr());
+}
+
+/// A copy that meets the park leaves its section and waits for the plain leaf outside it: the copy succeeds once the leaf is back,
+/// and the readers' wait of the CPU that parked it ends meanwhile.
+#[test]
+fn copy_waits_outside_section() {
+    let _g = serial();
+    let pt = space();
+    region(RW);
+    let va = BLOCK_A + 5 * PAGE_SIZE;
+    touch(pt, va);
+    assert_eq!(level(pt, va), Some(0));
+    let slot = l0_slot(pt, va);
+    let leaf = unsafe { *slot };
+    let addr = slot as usize;
+    unsafe { core::ptr::write_volatile(addr as *mut u64, PTE_BBM_PARK) };
+    let maker = std::thread::spawn(move || {
+        azos_mm::uaccess::shim_set_cpu(0);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        azos_mm::uaccess::wait_readers();
+        unsafe { core::ptr::write_volatile(addr as *mut u64, leaf) };
+    });
+    let copier = std::thread::spawn(move || {
+        azos_mm::uaccess::shim_set_cpu(1);
+        let mut buf = [0u8; 8];
+        azos_mm::uaccess::copy_in(pt, buf.as_mut_ptr(), va, buf.len())
+    });
+    let t = std::time::Instant::now();
+    while !(maker.is_finished() && copier.is_finished()) && t.elapsed() < NO_WAIT {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let both = maker.is_finished() && copier.is_finished();
+    unsafe { core::ptr::write_volatile(addr as *mut u64, leaf) };
+    let copied = copier.join().unwrap();
+    maker.join().unwrap();
+    assert!(both, "the copy and the CPU that parked the word waited for each other");
+    assert!(copied, "the copy goes on once the leaf is back");
 }

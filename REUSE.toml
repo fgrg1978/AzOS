@@ -994,7 +994,7 @@ SPDX-FileCopyrightText = ["The Rand Project Developers", "The Rust Project Devel
 SPDX-License-Identifier = "MIT OR Apache-2.0"
 
 [[annotations]]
-path = "third_party/vendor/rand-0.9.2/**"
+path = "third_party/vendor/rand-0.9.3/**"
 precedence = "closest"
 SPDX-FileCopyrightText = ["The Rand Project Developers", "The Rust Project Developers"]
 SPDX-License-Identifier = "MIT OR Apache-2.0"
@@ -1593,3 +1593,11 @@ precedence = "closest"
 SPDX-FileCopyrightText = ["David Tolnay"]
 SPDX-License-Identifier = "MIT"
 # END third-party packages
+
+# kconfiglib and its command-line tools, unmodified from the release archive
+# third_party/MANIFEST.json names.
+[[annotations]]
+path = "third_party/kconfiglib/**"
+precedence = "closest"
+SPDX-FileCopyrightText = "2011-2019 Ulf Magnusson"
+SPDX-License-Identifier = "ISC"

@@ -11,3 +11,6 @@ name = "azos_scsi"
 
 [dependencies]
 azos_drv_api = { workspace = true }
+
+[lints]
+workspace = true

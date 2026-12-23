@@ -27,7 +27,8 @@ mod tests {
         m.clear(0);
         assert!(!m.test(0));
         m.clear(NR_CPUS + 5); // no-op, no panic
-        assert_eq!(m.iter().collect::<Vec<_>>(), vec![NR_CPUS - 1]);
+        let remaining = if NR_CPUS == 1 { vec![] } else { vec![NR_CPUS - 1] };
+        assert_eq!(m.iter().collect::<Vec<_>>(), remaining);
     }
 
     #[test]
@@ -38,6 +39,96 @@ mod tests {
             assert_eq!(m.weight(), want, "first_n({n})");
             assert_eq!(m.iter().collect::<Vec<_>>(), (0..want).collect::<Vec<_>>());
         }
+    }
+
+    fn check_words<const W: usize>() {
+        let capacity = W * 64;
+        let ids: Vec<_> = [0, 63, 64, 127, 128, 191].into_iter().filter(|&h| h < capacity).collect();
+        let mut mask = CpuSet::<W>::EMPTY;
+        let atomic = AtomicCpuSet::<W>::new();
+        assert!(mask.is_empty() && atomic.is_empty());
+        assert_eq!((mask.first(), mask.last(), mask.weight()), (None, None, 0));
+        for &h in &ids {
+            assert!(mask.set(h) && atomic.set(h));
+            assert!(mask.test(h) && atomic.test(h));
+        }
+        assert!(!mask.set(capacity) && !atomic.set(capacity));
+        assert!(!mask.set(usize::MAX) && !atomic.set(usize::MAX));
+        assert!(!mask.test(capacity) && !atomic.test(capacity));
+        assert!(!mask.is_empty() && !atomic.is_empty());
+        assert_eq!(mask.first(), ids.first().copied());
+        assert_eq!(mask.last(), ids.last().copied());
+        assert_eq!(mask.weight(), ids.len());
+        assert_eq!(mask.iter().collect::<Vec<_>>(), ids);
+        assert_eq!(atomic.load(), mask);
+        assert_eq!(CpuSet::<W>::from_words(*mask.words()), mask);
+        assert_eq!(CpuSet::<W>::first_n(capacity + 1).weight(), capacity);
+
+        let mut one = CpuSet::<W>::EMPTY;
+        one.set(capacity - 1);
+        assert!(!one.is_empty());
+        atomic.store(&one);
+        assert!(!atomic.is_empty());
+        atomic.store(&mask);
+        assert!(mask.contains_all(&one));
+        assert!(!one.contains_all(&mask));
+        let without_last = mask.and_not(&one);
+        assert!(!without_last.test(capacity - 1));
+        assert!(!without_last.contains_all(&one));
+        let mut restored = without_last;
+        restored.or_assign(&one);
+        assert_eq!(restored, mask);
+        atomic.clear(capacity - 1);
+        assert_eq!(atomic.load(), without_last);
+        atomic.store_relaxed(&CpuSet::<W>::EMPTY);
+        assert!(atomic.is_empty());
+        for h in ids {
+            mask.clear(h);
+        }
+        assert!(mask.is_empty());
+    }
+
+    #[test]
+    fn set_boundaries_across_words() {
+        check_words::<1>();
+        check_words::<2>();
+        check_words::<3>();
+    }
+
+    #[test]
+    fn set_algebra_stays_in_capacity() {
+        type S = CpuSet<2, 100>;
+        let (a, b) = (S::of(63) | S::of(64) | S::of(99), S::of(64) | S::of(0));
+        assert_eq!(a & b, S::of(64));
+        assert_eq!((a | b).weight(), 4);
+        assert_eq!((!a).weight(), 97, "no id past the capacity");
+        assert!((!a & a).is_empty() && (!a | a) == S::first_n(100));
+        assert!(S::of(100).is_empty() && S::of(usize::MAX).is_empty());
+        assert_eq!(S::default(), S::EMPTY);
+        assert_eq!(CpuSet::<1, 8>::from_low(0x1ff).low_word(), 0xff, "a CPU the kernel cannot have is dropped");
+    }
+
+    #[test]
+    fn set_prints_as_one_number() {
+        assert_eq!(format!("{:?}", CpuSet::<1, 64>::from_low(0xf0)), "f0");
+        assert_eq!(format!("{:x?}", [CpuSet::<1, 64>::from_low(0xf)]), "[f]");
+        assert_eq!(format!("{:?}", CpuSet::<2, 128>::of(64) | CpuSet::of(4)), "1,0000000000000010");
+        assert_eq!(format!("{:?}", CpuSet::<2, 128>::EMPTY), "0");
+    }
+
+    // Exactly sized masks must pass the compile-time capacity assertion.
+    const EXACT: CpuSet<1, 64> = CpuSet::first_n(64);
+
+    #[test]
+    fn one_word_layout_and_padding() {
+        assert_eq!(EXACT.words(), &[u64::MAX]);
+        assert_eq!(core::mem::size_of::<CpuSet<1>>(), core::mem::size_of::<u64>());
+        assert_eq!(core::mem::size_of::<AtomicCpuSet<1>>(), core::mem::size_of::<u64>());
+        let m = CpuSet::<2, 65>::from_words([u64::MAX; 2]);
+        assert_eq!(m.words(), &[u64::MAX, 1]);
+        assert_eq!(m.last(), Some(64));
+        assert_eq!(m.weight(), 65);
+        assert!(!m.test(65));
     }
 
     /// The logical CPU a built map gives hardware id `hw` (the installed map's
@@ -164,14 +255,37 @@ mod tests {
         let _g = SERIAL.lock().unwrap();
         install_map(&CpuMap::build(4, &[1, 2, 3, 4]));
         let mut got = Vec::new();
-        for_each_hw_group(0b101, |m, b| got.push((m, b)));
+        let mut cpus = CpuMask::EMPTY;
+        cpus.set(0);
+        cpus.set(2);
+        for_each_hw_group(&cpus, |m, b| got.push((m, b)));
         if NR_CPUS >= 4 {
             assert_eq!(got, vec![(0b101, 2)], "harts 4 and 2, base 2");
             got.clear();
-            for_each_hw_group(1 << 40, |m, b| got.push((m, b)));
+            let mut absent = CpuMask::EMPTY;
+            absent.set(40);
+            for_each_hw_group(&absent, |m, b| got.push((m, b)));
             assert!(got.is_empty(), "CPU 40 is not in the map");
         }
         install_map(&CpuMap::EMPTY);
+    }
+
+    #[test]
+    fn hardware_groups_cover_every_cpu() {
+        let _g = SERIAL.lock().unwrap();
+        let ids: Vec<_> = (0..NR_CPUS).map(|cpu| cpu * 3).collect();
+        install_map(&CpuMap::build(0, &ids));
+        let mut seen = Vec::new();
+        for_each_hw_group(&CpuMask::first_n(NR_CPUS), |mask, base| {
+            for bit in 0..usize::BITS {
+                if mask & (1 << bit) != 0 {
+                    seen.push(base + bit as usize);
+                }
+            }
+        });
+        install_map(&CpuMap::EMPTY);
+        seen.sort_unstable();
+        assert_eq!(seen, ids);
     }
 
     #[test]

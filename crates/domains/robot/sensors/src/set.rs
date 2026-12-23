@@ -97,6 +97,16 @@ pub fn range_sample(front: Option<u32>, right: Option<u32>, acq_ns: u64) -> Opti
     Some(RANGE_SENSOR.pack(&[front as i64, right.unwrap_or(0) as i64], SENSOR_SAMPLE_FLAG_SYNTHETIC as u32, acq_ns))
 }
 
+/// Dead reckoning integrates the commanded speed, so it is never presented as a device measurement.
+pub fn odom_sample(dist_mm: i64, heading_cdeg: i64, acq_ns: u64) -> Sample {
+    ODOM_SENSOR.pack(&[dist_mm, heading_cdeg], SENSOR_SAMPLE_FLAG_SYNTHETIC as u32, acq_ns)
+}
+
+/// The counts are the integral of the command, not a quadrature reading: flagged until a measured source feeds them.
+pub fn encoder_sample(left: i64, right: i64, acq_ns: u64) -> Sample {
+    ENCODER_SENSOR.pack(&[left, right], SENSOR_SAMPLE_FLAG_SYNTHETIC as u32, acq_ns)
+}
+
 /// `None` when the converter gave no reading. No battery stays unknown. A made-up voltage under the thresholds would look like a flat pack.
 pub fn battery_sample(mv: Option<u32>, acq_ns: u64) -> Option<Sample> {
     Some(BATTERY_SENSOR.pack(&[mv? as i64], 0, acq_ns))

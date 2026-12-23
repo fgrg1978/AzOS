@@ -773,3 +773,14 @@ fn the_time_a_vcpu_was_held_comes_off_its_tsc_on_top_of_what_the_guest_set() {
         "ticks become TSC cycles; the offset keeps what the guest wrote; nothing held, nothing moved"
     );
 }
+
+/// **Canary** `x86-hv-publish-race-canary`: the loser goes on with the pages it gave back.
+#[test]
+fn permission_maps_have_one_winner() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let word = AtomicU64::new(0);
+    let mut freed = Vec::new();
+    assert_eq!(crate::glue::x86::vcpu::publish_once(&word, 0x1000, |pa| freed.push(pa)), 0x1000);
+    assert_eq!(crate::glue::x86::vcpu::publish_once(&word, 0x9000, |pa| freed.push(pa)), 0x1000, "the first stays");
+    assert_eq!((word.load(Ordering::Relaxed), freed), (0x1000, vec![0x9000]));
+}

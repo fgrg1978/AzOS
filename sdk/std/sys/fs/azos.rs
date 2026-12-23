@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! `std::fs` over the node ops of `azos_stdrt::fs`: paths are made absolute against the working directory and opened beneath the task's root `Cap<Dir>`, so a program reaches only what its row grants.
-//! What the native ops cannot do is `Unsupported`, never a fake success. A file handle has read, write, seek and fsync, but no stat (its size, type and times are the stat of a name, and the name it was opened by may by then be another file), no truncate, no times and no lock. There are no links, modes or owners. `create_new` cannot be honoured because the native open cannot refuse an existing file.
+//! What the native ops cannot do is `Unsupported`, never a fake success. A file handle has no times to set and no lock. There are no links, modes or owners. `create_new` cannot be honoured because the native open cannot refuse an existing file.
 
 use azos_stdrt::fspure::{self, OpenError};
-use azos_stdrt::fs as nfs;
+use azos_stdrt::{fs as nfs, Status};
 
 use crate::ffi::OsString;
 use crate::fmt;
@@ -13,25 +13,22 @@ use crate::hash::{Hash, Hasher};
 use crate::io::{self, BorrowedCursor, IoSlice, IoSliceMut, SeekFrom};
 use crate::path::{Path, PathBuf};
 pub use crate::sys::fs::common::Dir;
-use crate::sync::Arc;
+use crate::sync::{Arc, Mutex};
 use crate::sys::time::SystemTime;
-use crate::sys::{map_native_error, unsupported, unsupported_err};
+use crate::sys::{map_status, unsupported, unsupported_err};
 
 fn bytes(p: &Path) -> &[u8] {
     p.as_os_str().as_encoded_bytes()
 }
 
-fn native<T>(r: Result<T, isize>) -> io::Result<T> {
-    r.map_err(map_native_error)
-}
-
-/// A native result that is a count or an offset, or a negative code.
-fn count(rc: isize) -> io::Result<usize> {
-    if rc < 0 { Err(map_native_error(rc)) } else { Ok(rc as usize) }
+fn native<T>(r: Result<T, Status>) -> io::Result<T> {
+    r.map_err(map_status)
 }
 
 pub struct File {
-    handle: u32,
+    handle: usize,
+    append: bool,
+    cursor: Mutex<nfs::Cursor>,
 }
 
 #[derive(Clone)]
@@ -41,8 +38,8 @@ pub struct FileAttr {
 
 pub struct ReadDir {
     dir: Arc<PathBuf>,
-    /// The listing as it was when the directory was opened; an entry the kernel could not name is an error of its own.
-    entries: crate::vec::IntoIter<Result<(OsString, bool), isize>>,
+    /// The listing as it was when the directory was opened.
+    entries: crate::vec::IntoIter<(OsString, bool)>,
 }
 
 pub struct DirEntry {
@@ -149,10 +146,7 @@ impl Iterator for ReadDir {
     type Item = io::Result<DirEntry>;
 
     fn next(&mut self) -> Option<io::Result<DirEntry>> {
-        Some(match self.entries.next()? {
-            Ok((name, is_dir)) => Ok(DirEntry { dir: Arc::clone(&self.dir), name, is_dir }),
-            Err(code) => Err(map_native_error(code)),
-        })
+        self.entries.next().map(|(name, is_dir)| Ok(DirEntry { dir: Arc::clone(&self.dir), name, is_dir }))
     }
 }
 
@@ -206,16 +200,24 @@ impl File {
                 OpenError::Invalid => io::const_error!(io::ErrorKind::InvalidInput, "invalid combination of open options"),
                 OpenError::CreateNew => unsupported_err(),
             })?;
-        Ok(File { handle: native(nfs::open(bytes(path), flags))? })
+        Ok(File { handle: native(nfs::open(bytes(path), flags))?, append: opts.append, cursor: Mutex::new(nfs::Cursor::new(0, opts.append)) })
     }
 
-    /// A handle has no stat: the size, type and times are those of a name.
     pub fn file_attr(&self) -> io::Result<FileAttr> {
-        unsupported()
+        Ok(FileAttr { stat: native(nfs::stat_file(self.handle))? })
+    }
+
+    fn len(&self) -> Result<u64, Status> {
+        nfs::stat_file(self.handle).map(|st| st.size)
+    }
+
+    /// Two threads on one `File` take their bytes in turn: the lock is held across the call.
+    fn cursor(&self) -> crate::sync::MutexGuard<'_, nfs::Cursor> {
+        self.cursor.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub fn fsync(&self) -> io::Result<()> {
-        count(nfs::fsync(self.handle)).map(|_| ())
+        native(nfs::fsync(self.handle))
     }
 
     pub fn datasync(&self) -> io::Result<()> {
@@ -242,13 +244,12 @@ impl File {
         unsupported()
     }
 
-    /// The native truncate takes a name, not a handle.
-    pub fn truncate(&self, _size: u64) -> io::Result<()> {
-        unsupported()
+    pub fn truncate(&self, size: u64) -> io::Result<()> {
+        native(nfs::set_size(self.handle, size))
     }
 
     pub fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
-        count(nfs::read(self.handle, buf))
+        native(self.cursor().read(|| self.len(), |at| nfs::read_at(self.handle, at, buf)))
     }
 
     pub fn read_vectored(&self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
@@ -264,7 +265,7 @@ impl File {
     }
 
     pub fn write(&self, buf: &[u8]) -> io::Result<usize> {
-        count(nfs::write(self.handle, buf))
+        native(self.cursor().write(self.append, || self.len(), |place| nfs::write_to(self.handle, place, buf)))
     }
 
     pub fn write_vectored(&self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
@@ -285,16 +286,20 @@ impl File {
             SeekFrom::Current(n) => (n, 1),
             SeekFrom::End(n) => (n, 2),
         };
-        count(nfs::seek(self.handle, offset, whence)).map(|n| n as u64)
+        native(self.cursor().seek(offset, whence, || self.len()))
     }
 
-    /// Unknown without a stat of the name.
     pub fn size(&self) -> Option<io::Result<u64>> {
-        None
+        Some(native(self.len()))
     }
 
     pub fn tell(&self) -> io::Result<u64> {
         self.seek(SeekFrom::Current(0))
+    }
+
+    /// The handle and the place a child begins at when this file is lent to it. The kernel moves the handle: once a child has it, this `File` is to be forgotten.
+    pub(in crate::sys) fn lend(&self) -> io::Result<(usize, u64)> {
+        Ok((self.handle, self.tell()?))
     }
 
     pub fn duplicate(&self) -> io::Result<File> {
@@ -312,7 +317,7 @@ impl File {
 
 impl Drop for File {
     fn drop(&mut self) {
-        let _ = nfs::close(self.handle);
+        let _ = azos_stdrt::native::caps::close(self.handle);
     }
 }
 
@@ -334,21 +339,17 @@ impl DirBuilder {
 
 pub fn readdir(p: &Path) -> io::Result<ReadDir> {
     let mut entries = crate::vec::Vec::new();
-    let mut name = [0u8; azos_stdrt::fs::NAME_BYTES];
-    let mut index = 0u32;
-    loop {
-        match nfs::readdir(bytes(p), index, &mut name) {
-            Ok(Some(is_dir)) => {
-                let len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
-                // SAFETY: names are bytes of the volume's choosing; the encoding of an `OsString` here is bytes.
-                entries.push(Ok((unsafe { OsString::from_encoded_bytes_unchecked(name[..len].to_vec()) }, is_dir)));
-            }
-            Ok(None) => break,
-            // One name the kernel could not give whole fails that entry only.
-            Err(code) if code == nfs::NAME_TOO_LONG => entries.push(Err(code)),
-            Err(code) => return Err(map_native_error(code)),
+    let mut buf = [0u8; 2048];
+    let (mut cookie, mut end) = (0u64, false);
+    while !end {
+        let (used, last) = nfs::read_dir(bytes(p), cookie, &mut buf).map_err(map_status)?;
+        end = last || used == 0;
+        for e in nfs::DirItems::new(&buf[..used]) {
+            cookie = e.next;
+            // SAFETY: names are bytes of the volume's choosing; the encoding of an `OsString` here is bytes.
+            let name = unsafe { OsString::from_encoded_bytes_unchecked(e.name.to_vec()) };
+            entries.push((name, e.kind == nfs::NodeKind::Dir));
         }
-        index += 1;
     }
     Ok(ReadDir { dir: Arc::new(p.to_path_buf()), entries: entries.into_iter() })
 }
@@ -402,10 +403,9 @@ pub fn lstat(p: &Path) -> io::Result<FileAttr> {
 }
 
 pub fn canonicalize(p: &Path) -> io::Result<PathBuf> {
-    let abs = native(nfs::resolve(bytes(p)))?;
-    native(nfs::stat(abs.bytes()))?;
+    let abs = native(nfs::canonical(bytes(p), |abs| abs.to_vec()))?;
     // SAFETY: bytes of the volume's names are a valid `OsString` on this platform.
-    Ok(PathBuf::from(unsafe { OsString::from_encoded_bytes_unchecked(abs.bytes().to_vec()) }))
+    Ok(PathBuf::from(unsafe { OsString::from_encoded_bytes_unchecked(abs) }))
 }
 
 /// The contents; no modes to copy.

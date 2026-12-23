@@ -30,7 +30,7 @@ tests/host/behavior-tests/src/camera_tests.rs	6
 tests/host/behavior-tests/src/containment_tests.rs	11
 tests/host/behavior-tests/src/durable_queues.rs	11
 tests/host/behavior-tests/src/estop_release_authority.rs	27
-tests/host/behavior-tests/src/lib.rs	150
+tests/host/behavior-tests/src/lib.rs	149
 tests/host/behavior-tests/src/ml_tests.rs	21
 tests/host/behavior-tests/src/motor_stop_latch.rs	9
 tests/host/behavior-tests/src/operator_key_source.rs	3

@@ -11,6 +11,7 @@ use azos_crypto::sha256::Digest;
 use azos_crypto::sig::{Rsig, RsigKind, TrustedKeys, KEY_LEN};
 
 pub mod binding;
+pub mod starting;
 
 #[cfg(feature = "host")]
 mod admit;
@@ -21,7 +22,7 @@ mod host;
 #[cfg(feature = "host")]
 pub use admit::{admit, bind_slot, load, place, Admitted};
 #[cfg(feature = "host")]
-pub use host::{Host, Platform, Running, GRANTS_MAX, SLOTS};
+pub use host::{defences, Host, Platform, Running, GRANTS_MAX, SLOTS};
 #[cfg(feature = "host")]
 pub use azos_relobj::Isa;
 #[cfg(feature = "host")]
@@ -32,7 +33,7 @@ mod placement;
 pub use placement::auto;
 
 /// The level of this crate's public surface (tools/lint/api_surface.py).
-pub const API_LEVEL: u16 = 2;
+pub const API_LEVEL: u16 = 4;
 
 /// Suffix of a module file on a volume. 8.3 names, as in `INA219.AZ`.
 pub const SUFFIX: &[u8] = b".AZ";
@@ -74,6 +75,9 @@ pub enum Refusal {
     Binding,
     /// The module's epoch is below the rollback floor of its name: `(epoch, floor)`.
     Rollback(u32, u32),
+    /// There is no boot record to judge the module's epoch by: no boot volume, or a lost BOOTMETA. A module needs a floor to
+    /// be judged, so none is loaded.
+    FloorUnknown,
     /// The rollback-floor store is full, so this name cannot take a new floor. A module above epoch 0 is not loaded.
     FloorsFull,
     /// A module is already running. Load wants an idle host; replace swaps it.
@@ -84,6 +88,8 @@ pub enum Refusal {
     Map,
     /// The module has no entry, or its entry returned non-zero.
     Entry,
+    /// The module started, but the posture refuses a module whose rollback floor was not kept, and the floor store failed.
+    Floor,
 }
 
 /// `RSIG` header and payload of `file`. The frame is checked; the signature is not. `Unsigned` unless the header is a module signature whose size is the rest of the file.
@@ -150,6 +156,19 @@ pub fn verify<'a, K: TrustedKeys + ?Sized>(file: &'a [u8], trust: &Trust<'_, K>)
 /// `true` only when `epoch` is at or above `floor`. **Canary:** `floor-ignored-canary` lets any epoch run.
 pub fn floor_admits(floor: u32, epoch: u32) -> bool {
     epoch >= floor || cfg!(feature = "floor-ignored-canary")
+}
+
+/// The floor a store without a record gives for every name.
+pub const FLOOR_UNKNOWN: u32 = u32::MAX;
+
+/// Judge `epoch` by what the floor store says of the module's name; `None` is a store with no room for a new name.
+pub fn judge_floor(floor: Option<u32>, epoch: u32) -> Result<(), Refusal> {
+    match floor {
+        Some(FLOOR_UNKNOWN) => Err(Refusal::FloorUnknown),
+        Some(floor) if !floor_admits(floor, epoch) => Err(Refusal::Rollback(epoch, floor)),
+        None if epoch > 0 => Err(Refusal::FloorsFull),
+        _ => Ok(()),
+    }
 }
 
 /// Binding record, then the object bytes that follow it.

@@ -4,7 +4,7 @@
 
 use azos_records::kprintln;
 
-/// Attach `f`. `route` delivers its MSI-X (admin queue and one per I/O queue: each hart's IMSIC file, each CPU's local APIC, the ITS's boot collection).
+/// Attach `f`. `route` delivers its MSI-X (admin queue and one per I/O queue: each hart's IMSIC file, each CPU's local APIC, the ITS).
 /// `dma_mask` is the hardware bus's record of how high DMA reaches; `cpus` bounds the I/O queue pairs. A refusal is a line, and the block device stays virtio-blk.
 /// `true` only when this function is the controller now driven.
 pub fn attach_nvme<C, R>(

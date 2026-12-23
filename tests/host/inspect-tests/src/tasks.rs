@@ -193,7 +193,7 @@ fn notes_of_one_slot_from_two_threads_leave_its_last_state() {
 
 #[test]
 fn admin_tree_fits_every_profile() {
-    const ADMIN_PAGES: usize = 20;
+    const ADMIN_PAGES: usize = 21;
     const WAKE_RING_ENTRIES: usize = 32;
     let kconfig = include_str!("../../../../crates/core/decision/Kconfig.decisions");
     let block = &kconfig[kconfig.find("config DECISION_VIEW_ROWS").expect("DECISION_VIEW_ROWS is declared")..];
@@ -212,7 +212,9 @@ fn admin_tree_fits_every_profile() {
                 azos_inspect::tasks::build(b, max_tasks, &mut shape)?;
                 crate::metrics::km::build_admin_wake(b, WAKE_RING_ENTRIES)?;
                 let metrics = b.dir(azos_inspect::NodeId::ROOT, "metrics")?;
+                crate::metrics::km::ExitIds::build(b, metrics)?;
                 crate::metrics::km::DecisionIds::build(b, metrics, azos_decision::RULES.len(), |i| azos_decision::RULES[i].name)?;
+                crate::metrics::km::RecordDrops::build(b, metrics)?;
                 let dec = b.dir(azos_inspect::NodeId::ROOT, "decisions")?;
                 let dir = b.dir(dec, "records")?;
                 for k in 0..decision_rows {

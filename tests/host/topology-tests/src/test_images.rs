@@ -37,11 +37,10 @@ fn lines() -> Vec<Line> {
 }
 
 /// `None`: the row follows the configuration, not a gate feature.
-fn feature_on(feature: &str) -> Option<bool> {
+pub(crate) fn feature_on(feature: &str) -> Option<bool> {
     match feature {
         "-" => None,
         "linux-abi-test" => Some(cfg!(feature = "linux-abi-test")),
-        "linux-busybox-test" => Some(cfg!(feature = "linux-busybox-test")),
         "linux-threads-test" => Some(cfg!(feature = "linux-threads-test")),
         "relibc-hello-test" => Some(cfg!(feature = "relibc-hello-test")),
         other => panic!("test_images.tsv: {other} is not a feature of topology-tests"),
@@ -91,8 +90,8 @@ fn test_images_have_row_grant() {
 /// **Every image the shell may start is one of its own tools or a line of the
 /// table**, so a test image the shell starts cannot be left out of it.
 ///
-/// **Canary.** Drop the `BUSYBOX.ELF` line from the table: the
-/// `linux-busybox-test` build goes red.
+/// **Canary.** Drop the `LXTHR.ELF` line from the table: the
+/// `linux-threads-test` build goes red.
 #[test]
 fn shell_launch_tool_or_listed() {
     let topo = default_minimal();

@@ -77,6 +77,21 @@ class Discovery(unittest.TestCase):
         env['PYTHON'] = 'custom-python'
         self.assertEqual(subprocess.check_output(cmd, input=source, text=True, env=env).strip(), 'custom-python')
 
+    def test_pick_python_takes_the_first_accepted_and_falls_back_to_python3(self):
+        pick = ['sh', str(ROOT / 'tools/build/pick_python.sh')]
+        self.stub('python3', 'exit 1')
+        self.stub('python3.14', 'exit 1')
+        self.stub('python3.12', 'exit 0')
+        self.stub('python3.11', 'exit 0')
+        self.stub('mine', 'exit 0')
+        out = lambda *args: subprocess.check_output(pick + list(args), text=True, env=self.env).strip()  # noqa: E731
+        self.assertEqual(out(), 'python3.12')
+        self.assertEqual(out('mine'), 'mine')
+        self.assertEqual(out('absent-python'), 'python3.12')
+        for name in ('python3.12', 'python3.11'):
+            self.stub(name, 'exit 1')
+        self.assertEqual(out(), 'python3')
+
 
 if __name__ == '__main__':
     unittest.main()

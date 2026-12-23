@@ -35,6 +35,23 @@ fn request_crosses_as_its_eight_words_and_back() {
     assert!(r.finish().is_ok());
 }
 
+/// The handle word crosses whole: a handle cut to 32 bits would name another object.
+#[test]
+fn request_handle_is_whole() {
+    let handle = 0x0003_0001_0000_0009;
+    let req = BlockRequest { mem: handle, ..full() };
+    let mut m = MsgDesc { version: MSG_VERSION, ..MsgDesc::default() };
+    {
+        let mut w = Writer::new(&mut m);
+        req.put(&mut w);
+        w.finish();
+    }
+    assert_eq!(m.words[6], handle);
+    let mut r = Reader::new(&m);
+    assert_eq!(<BlockRequest as Wire>::get(&mut r).mem, handle);
+    assert!(r.finish().is_ok());
+}
+
 /// A word wider than its field is malformed, not wrapped (a count of 2^32 + 1 must not read as 1).
 #[test]
 fn request_word_wider_than_its_field_is_malformed() {

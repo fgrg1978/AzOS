@@ -34,6 +34,7 @@ tests/host/arch-tests/src/pstate_x86.rs	7
 tests/host/arch-tests/src/shootdown_wait.rs	3
 tests/host/arch-tests/src/suspend.rs	7
 tests/host/arch-tests/src/tlb_hw.rs	10
+tests/host/arch-tests/src/x86_host_gate.rs	1
 tests/host/arch-tests/src/x86_paging.rs	20
 tests/host/cfi-tests/src/entries.rs	9
 tests/host/cfi-tests/src/keys.rs	7

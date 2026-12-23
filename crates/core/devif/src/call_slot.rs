@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Each step of the call hand-off runs under the caller's lock.
 
+use azos_abi::cap::HandleWord;
 use azos_abi::ipc_msg::{MsgDesc, MSG_CAPS_MAX};
 use azos_idl::{IdlError, Result as IdlResult};
 
@@ -78,7 +79,7 @@ pub struct Posted {
 #[derive(Clone, Copy)]
 pub struct Take {
     pub seq: u32,
-    pub node: Option<u32>,
+    pub node: Option<HandleWord>,
     pub msg: MsgDesc,
     /// The tick the client that posted the call stops waiting.
     pub until: u64,
@@ -95,7 +96,7 @@ pub enum Poll {
 /// Close each once and immediately, without waiting on the server.
 #[derive(Clone, Copy)]
 pub struct Caps {
-    handles: [u32; MSG_CAPS_MAX],
+    handles: [HandleWord; MSG_CAPS_MAX],
     n: usize,
 }
 
@@ -106,12 +107,12 @@ impl Caps {
         let mut c = Caps::NONE;
         c.n = (m.n_caps as usize).min(m.caps.len());
         for (h, d) in c.handles.iter_mut().zip(&m.caps[..c.n]) {
-            *h = d.handle;
+            *h = d.handle_word().unwrap_or(0);
         }
         c
     }
 
-    pub fn as_slice(&self) -> &[u32] {
+    pub fn as_slice(&self) -> &[HandleWord] {
         &self.handles[..self.n]
     }
 }
@@ -133,7 +134,7 @@ pub const fn composes(share: bool, lends: bool) -> bool {
 #[derive(Clone, Copy)]
 struct Job {
     seq: u32,
-    node: Option<u32>,
+    node: Option<HandleWord>,
     req: MsgDesc,
     until: u64,
     taken: bool,
@@ -167,7 +168,7 @@ impl<const W: usize, const SHARE: bool, const LENDS: bool> CallSlot<W, SHARE, LE
     }
 
     /// Join an equal in-flight request only if this slot shares answers. `node = None` names the server's directory.
-    pub fn post(&mut self, tid: u32, deadline: u64, node: Option<u32>, msg: &MsgDesc) -> Result<Posted, IdlError> {
+    pub fn post(&mut self, tid: u32, deadline: u64, node: Option<HandleWord>, msg: &MsgDesc) -> Result<Posted, IdlError> {
         let Some(waiter) = self.waiters.iter().position(Option::is_none) else { return Err(BUSY) };
         let (seq, wake) = match self.job {
             Some(j) if SHARE && j.node == node && j.req == *msg => {

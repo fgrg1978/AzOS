@@ -14,3 +14,6 @@ robot-sensors-swap-canary = []
 azos_abi     = { workspace = true }
 azos_limits  = { package = "azos_limits_drivers", path = "../../../core/limits/drivers" }
 azos_drv_base = { workspace = true }
+
+[lints]
+workspace = true

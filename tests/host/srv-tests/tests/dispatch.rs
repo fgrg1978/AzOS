@@ -38,6 +38,8 @@ struct Fake {
     /// Replies to refuse (`-EINVAL`) before the next one is answered.
     refuse_replies: usize,
     reported: Vec<IpcError>,
+    /// The capabilities each accept declared.
+    declared: Vec<u8>,
 }
 
 fn ev(source_type: u8, key: u64) -> Event {
@@ -82,15 +84,17 @@ impl Kernel for Fake {
 
     fn accept(&mut self, req: &mut MsgDesc) -> Result<Option<u64>, IpcError> {
         self.accepts += 1;
+        self.declared.push(std::mem::take(&mut req.n_caps));
         if self.refuse > 0 {
             self.refuse -= 1;
             return Err(IpcError::Fault);
         }
-        let Some((h, _caller, words, _cap)) = ep_queue::accept::<false>(SERVER_IDX, SERVER, |_| {}) else {
+        let Some((h, _caller, words, _cap, endpoint)) = ep_queue::accept::<false>(SERVER_IDX, SERVER, |_| {}) else {
             return Ok(None);
         };
         req.words[..4].copy_from_slice(&words);
         req.n_words = 4;
+        req.endpoint = endpoint;
         if ep_queue::more_queued(SERVER_IDX) {
             req.flags |= MSG_MORE;
         }
@@ -110,7 +114,7 @@ impl Kernel for Fake {
         taken
     }
 
-    fn reply(&mut self, handle: u64, rep: &MsgDesc) -> Result<(), IpcError> {
+    fn reply(&mut self, handle: u64, rep: &mut MsgDesc) -> Result<(), IpcError> {
         // The kernel's `xfers` check of `SYS_IPC_REPLY`: no answer, `-EINVAL`.
         if self.refuse_replies > 0 {
             self.refuse_replies -= 1;
@@ -400,4 +404,22 @@ fn a_refused_accept_keeps_the_calls_owed() {
     s.srv.turn(&mut s.h);
     assert_eq!(s.srv.kernel.deadlines, [u64::MAX, 0], "the second wait only polls");
     assert_eq!(s.answer(0, h), Some(21));
+}
+
+/// A handler of an interface that takes capabilities.
+struct Taker;
+
+impl Handler<Fake> for Taker {
+    const TAKES: u8 = 3;
+
+    fn call(&mut self, _k: &mut Fake, _h: u64, _req: &MsgDesc, _rep: &mut MsgDesc) {}
+}
+
+/// Every accept of a loop declares what its handler takes, and nothing by default.
+#[test]
+fn accept_declares_handler_caps() {
+    let mut s = Server::calls_only(Fake { refuse: 2, ..Fake::default() });
+    s.turn(&mut Echo::default());
+    s.turn(&mut Taker);
+    assert_eq!(s.kernel.declared, vec![0, 3]);
 }

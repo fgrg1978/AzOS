@@ -6,6 +6,7 @@ kernel/src/boot/{ota,pkg_boot,livepatch,config_auth}.rs	ota-pkg
 userspace/services/{pkgd,pkg}/**	ota-pkg
 userspace/lib/packages/**	ota-pkg
 tools/lint/check_livepatch_layout.py	ota-pkg
+tools/lint/pkgd_recipe_lint.py	ota-pkg
 tools/image/{azpkg,azpkg_licences,ota_delta}.*	ota-pkg
 tests/host/{ota,pkg}-tests/**	ota-pkg
 tests/fuzz/pkg-fuzz/**	ota-pkg

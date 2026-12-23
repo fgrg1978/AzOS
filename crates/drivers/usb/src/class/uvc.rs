@@ -217,12 +217,21 @@ fn pick_interval(d: &[u8], target: u32) -> u32 {
             return default;
         }
         let t = target.clamp(min, max);
-        return if step == 0 { t } else { (min + (t - min + step / 2) / step * step).min(max) };
+        if step == 0 {
+            return t;
+        }
+        let (off, step) = (u64::from(t - min), u64::from(step));
+        return (u64::from(min) + (off + step / 2) / step * step).min(u64::from(max)) as u32;
     }
     if d.len() < 26 + 4 * kind {
         return default;
     }
     (0..kind).map(|k| le32(d, 26 + 4 * k)).filter(|iv| *iv != 0).min_by_key(|iv| iv.abs_diff(target)).unwrap_or(default)
+}
+
+/// Bytes of a YUYV frame, or `None` past 32 bits: the same limit on every ISA, whatever its `usize`.
+fn yuyv_bytes(width: u16, height: u16) -> Option<u32> {
+    (u32::from(width) * u32::from(height)).checked_mul(2)
 }
 
 /// Preference, lower first: MJPEG over raw, then the area closest to the one wanted, then not larger.
@@ -315,15 +324,15 @@ fn frame_candidate(s: &mut Survey, d: &[u8], pixels: Pixels, format_index: u8, w
     if width == 0 || height == 0 {
         return;
     }
-    let area = width as usize * height as usize;
+    let area = u32::from(width) * u32::from(height);
     match pixels {
         // A raw frame is offered only if one fits the sink's slot.
-        Pixels::Yuyv if 2 * area > want.max_frame => return,
+        Pixels::Yuyv if yuyv_bytes(width, height).is_none_or(|b| b as usize > want.max_frame) => return,
         // A JPEG's size is unknown until it is made. It fits when `dwMaxVideoFrameBufferSize` (offset 17) says so; otherwise only a frame no larger than the one wanted is trusted. A larger one is a colour JPEG the link cannot carry.
         Pixels::Mjpeg => {
             let bound = le32(d, 17) as usize;
             let proven = bound != 0 && bound <= want.max_jpeg;
-            if !proven && area > want.width as usize * want.height as usize {
+            if !proven && area > u32::from(want.width) * u32::from(want.height) {
                 return;
             }
         }
@@ -1153,7 +1162,9 @@ impl<'q, M: Memory, C: Clock, S: FrameSink> Uvc<'q, M, C, S> {
     fn whole(&self, frame: &[u8]) -> bool {
         match self.choice {
             Some(Choice { pixels: Pixels::Mjpeg, .. }) => frame.len() >= 4 && frame[..2] == [0xff, 0xd8],
-            Some(Choice { pixels: Pixels::Yuyv, width, height, .. }) => frame.len() == 2 * width as usize * height as usize,
+            Some(Choice { pixels: Pixels::Yuyv, width, height, .. }) => {
+                yuyv_bytes(width, height).is_some_and(|b| frame.len() == b as usize)
+            }
             None => false,
         }
     }

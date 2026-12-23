@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Host checks for the Linux+seccomp column. `allow.rs` and `bpf.rs` are included by path, so the list and program are the guest's.
 //! The list must equal what vsbench issues with `--features linux`. A classic-BPF interpreter and `seccomp_is_const_allow` check the kernel's rules.
+//! vsbench's `idle.rs`, the Linux column's `/proc/interrupts` reader, is tested here too: it is `core` only.
 #![forbid(unsafe_code)]
 
 #[cfg(test)]
@@ -10,6 +11,164 @@ mod allow;
 #[cfg(test)]
 #[path = "../../src/bpf.rs"]
 mod bpf;
+#[cfg(test)]
+#[path = "../../../../../userspace/bench/vsbench/src/sched_stats.rs"]
+mod sched_stats;
+
+#[cfg(test)]
+mod sched_tests {
+    use super::sched_stats::*;
+
+    #[test]
+    fn p99_is_nearest_rank() {
+        let v: Vec<u64> = (1..=100).collect();
+        assert_eq!(quantile(&v, 990), 99);
+        assert_eq!(quantile(&v, 500), 50);
+        assert_eq!(quantile(&v, 1000), 100);
+        assert_eq!(quantile(&[7], 990), 7);
+        assert_eq!(quantile(&[], 990), 0);
+    }
+
+    #[test]
+    fn rank_never_leaves_the_slice() {
+        for n in 1..64 {
+            for p in [0, 1, 500, 990, 999, 1000] {
+                assert!(rank_index(n, p) < n);
+            }
+        }
+    }
+
+    #[test]
+    fn cpus_come_from_distinct_ids() {
+        assert_eq!(cpus_from_mask(0), 1);
+        assert_eq!(cpus_from_mask(0b1), 1);
+        assert_eq!(cpus_from_mask(0b1010), 2);
+        assert_eq!(cpus_from_mask(u64::MAX), MAX_CPUS);
+    }
+
+    #[test]
+    fn load_needs_spinner_per_cpu() {
+        assert!(!load_ok(0, 1));
+        assert!(!load_ok(3, 4));
+        assert!(load_ok(4, 4));
+        assert_eq!(hogs_for(4), 4 * HOGS_PER_CPU);
+        assert_eq!(hogs_for(100), MAX_CPUS * HOGS_PER_CPU);
+    }
+
+    #[test]
+    fn pipes_are_one_per_pair() {
+        let (groups, n) = (2, 2);
+        let mut seen = std::collections::BTreeSet::new();
+        for g in 0..groups {
+            for s in 0..n {
+                for r in 0..n {
+                    assert!(seen.insert(pipe_index(n, g, s, r)));
+                }
+            }
+        }
+        assert_eq!(seen.len(), groups * n * n);
+        assert_eq!(*seen.last().unwrap(), groups * n * n - 1);
+        assert_eq!(hackbench_messages(groups, n, 500), 4000);
+    }
+
+    #[test]
+    fn a_late_wake_rebases_once() {
+        assert_eq!(next_deadline(1000, 1200, 1000), (2000, false));
+        assert_eq!(next_deadline(1000, 2500, 1000), (3500, true));
+        assert_eq!(next_deadline(1000, 2000, 1000), (3000, true));
+        assert_eq!(late_ns(900, 1000), 0);
+        assert_eq!(late_ns(1300, 1000), 300);
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../../../userspace/bench/vsbench/src/idle.rs"]
+mod idle;
+
+#[cfg(test)]
+mod idle_tests {
+    use super::idle::timer_irqs;
+
+    const X86_64: &str = "           CPU0       CPU1       \n\
+  0:         44          0   IO-APIC   2-edge      timer\n\
+  4:        512          0   IO-APIC   4-edge      ttyS0\n\
+NMI:          7          9   Non-maskable interrupts\n\
+LOC:       1234       5678   Local timer interrupts\n\
+RES:         10         20   Rescheduling interrupts\n\
+CAL:          3          4   Function call interrupts\n\
+ERR:          0\n\
+MIS:          0\n";
+
+    const AARCH64: &str = "           CPU0       CPU1       \n\
+ 10:       4321       8765     GICv3  27 Level     arch_timer\n\
+ 12:          5          0     GICv3  33 Level     uart-pl011\n\
+IPI0:        11         12       Rescheduling interrupts\n\
+IPI4:         6          6       Timer broadcast interrupts\n\
+Err:          0\n";
+
+    const RISCV64: &str = "           CPU0       CPU1       CPU2       CPU3       \n\
+  5:        100        200        300        400  RISC-V INTC   5 Edge      riscv-timer\n\
+ 10:         88          0          0          0  SiFive PLIC  10 Edge      ttyS0\n\
+IPI0:         1          2          3          4  Rescheduling interrupts\n\
+IPI5:         5          6          7          8  IRQ work interrupts\n";
+
+    #[test]
+    fn timer_row_summed_per_isa() {
+        assert_eq!(timer_irqs(X86_64.as_bytes()), Some(1234 + 5678));
+        assert_eq!(timer_irqs(AARCH64.as_bytes()), Some(4321 + 8765));
+        assert_eq!(timer_irqs(RISCV64.as_bytes()), Some(100 + 200 + 300 + 400));
+        let one_cpu = "           CPU0       \n  5:        777  RISC-V INTC   5 Edge      riscv-timer\n";
+        assert_eq!(timer_irqs(one_cpu.as_bytes()), Some(777));
+    }
+
+    #[test]
+    fn other_rows_never_count() {
+        let without = |text: &str, row: &str| -> String {
+            let kept: String = text.lines().filter(|l| !l.trim_start().starts_with(row)).map(|l| format!("{l}\n")).collect();
+            assert_eq!(kept.lines().count() + 1, text.lines().count(), "{row} names one row");
+            kept
+        };
+        assert_eq!(timer_irqs(without(X86_64, "LOC:").as_bytes()), None);
+        assert_eq!(timer_irqs(without(AARCH64, "10:").as_bytes()), None);
+        assert_eq!(timer_irqs(without(RISCV64, "5:").as_bytes()), None);
+    }
+
+    #[test]
+    fn column_count_must_match() {
+        let short = X86_64.replace("LOC:       1234       5678", "LOC:       1234");
+        assert_eq!(timer_irqs(short.as_bytes()), None);
+        let long = AARCH64.replace("4321       8765", "4321       8765    1");
+        assert_eq!(timer_irqs(long.as_bytes()), None);
+    }
+
+    #[test]
+    fn cut_read_never_counts() {
+        for sample in [X86_64, AARCH64, RISCV64] {
+            let full = timer_irqs(sample.as_bytes()).unwrap();
+            for end in 0..sample.len() {
+                let got = timer_irqs(&sample.as_bytes()[..end]);
+                assert!(got.is_none() || got == Some(full), "{got:?} from the first {end} bytes");
+            }
+        }
+        assert_eq!(timer_irqs(X86_64.trim_end_matches('\n').as_bytes()), None);
+    }
+
+    #[test]
+    fn garbage_is_refused() {
+        assert_eq!(timer_irqs(b""), None);
+        assert_eq!(timer_irqs(b"\n"), None);
+        assert_eq!(timer_irqs(b"           CPU0       \n"), None);
+        assert_eq!(timer_irqs(b"\nLOC:   Local timer interrupts\n"), None);
+        assert_eq!(timer_irqs(b"\xff\x00LOC: 1 2\n\x01\n"), None);
+        assert_eq!(timer_irqs(&X86_64.as_bytes()[X86_64.find('\n').unwrap() + 1..]), None);
+        let big = X86_64.replace("1234", "18446744073709551615");
+        assert_eq!(timer_irqs(big.as_bytes()), None);
+        let huge = X86_64.replace("1234", "99999999999999999999999");
+        assert_eq!(timer_irqs(huge.as_bytes()), None);
+        let cpux = X86_64.replacen("CPU1", "CPUx", 1);
+        assert_eq!(timer_irqs(cpux.as_bytes()), None);
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -23,13 +182,17 @@ mod tests {
     /// Scanned, not merely allowed: one constant and no syscalls is a checked fact.
     const IPC_PROTO: &str = include_str!("../../../../../userspace/bench/vsbench/src/ipc_proto.rs");
     /// The lane modules `main.rs` declares: the Linux build compiles all of them, so each is scanned.
-    const LANE_MODULES: [(&str, &str); 9] = [
+    const LANE_MODULES: [(&str, &str); 13] = [
+        ("domains.rs", include_str!("../../../../../userspace/bench/vsbench/src/domains.rs")),
+        ("idle.rs", include_str!("../../../../../userspace/bench/vsbench/src/idle.rs")),
         ("ioring.rs", include_str!("../../../../../userspace/bench/vsbench/src/ioring.rs")),
         ("ipc.rs", include_str!("../../../../../userspace/bench/vsbench/src/ipc.rs")),
         ("mem.rs", include_str!("../../../../../userspace/bench/vsbench/src/mem.rs")),
         ("net.rs", include_str!("../../../../../userspace/bench/vsbench/src/net.rs")),
         ("proc.rs", include_str!("../../../../../userspace/bench/vsbench/src/proc.rs")),
         ("scale.rs", include_str!("../../../../../userspace/bench/vsbench/src/scale.rs")),
+        ("sched.rs", include_str!("../../../../../userspace/bench/vsbench/src/sched.rs")),
+        ("sched_stats.rs", include_str!("../../../../../userspace/bench/vsbench/src/sched_stats.rs")),
         ("shell.rs", include_str!("../../../../../userspace/bench/vsbench/src/shell.rs")),
         ("threads.rs", include_str!("../../../../../userspace/bench/vsbench/src/threads.rs")),
         ("vdso.rs", include_str!("../../../../../userspace/bench/vsbench/src/vdso.rs")),

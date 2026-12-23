@@ -12,7 +12,8 @@ pub struct PortEvent {
     pub key: u64,
     /// A `PORT_EVENT_*` value.
     pub source_type: u8,
-    pub source_id: u32,
+    /// The source's own name: the handle word it was bound with, a line, a row, a call's handle. Wire bytes 16..24.
+    pub source_id: u64,
     /// A positive errno for a notice (`NoSenders`, `Revoked`,
     /// `PeerDied`), 0 for an ordinary event. Wire bytes 10..12.
     pub code: u16,

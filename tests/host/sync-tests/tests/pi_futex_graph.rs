@@ -15,10 +15,19 @@ const SLOTS: usize = azos_limits::MAX_TASKS;
 
 struct Sched {
     on: [AtomicUsize; SLOTS],
+    base: Mutex<[PiAttr; 4]>,
+}
+
+impl Sched {
+    fn base(&self, t: TaskId, a: PiAttr) {
+        self.base.lock().unwrap_or_else(|e| e.into_inner())[t as usize] = a;
+    }
 }
 
 impl SchedPi for Sched {
-    fn base_attr(&self, _t: TaskId) -> PiAttr { PiAttr::Fair { prio: 20 } }
+    fn base_attr(&self, t: TaskId) -> PiAttr {
+        self.base.lock().unwrap_or_else(|e| e.into_inner()).get(t as usize).copied().unwrap_or(FAIR)
+    }
     fn boost(&self, _t: TaskId, _to: PiAttr) {}
     fn unboost(&self, _t: TaskId, _to: PiAttr) {}
     fn set_blocked_on(&self, t: TaskId, on: Option<WaitObj>) {
@@ -30,7 +39,8 @@ impl SchedPi for Sched {
     fn on_cpu(&self, _t: TaskId) -> bool { false }
 }
 
-static S: Sched = Sched { on: [const { AtomicUsize::new(0) }; SLOTS] };
+const FAIR: PiAttr = PiAttr::Fair { prio: 20 };
+static S: Sched = Sched { on: [const { AtomicUsize::new(0) }; SLOTS], base: Mutex::new([FAIR; 4]) };
 static SERIAL: Mutex<()> = Mutex::new(());
 
 const OWNER: TaskId = 1;
@@ -39,8 +49,8 @@ const LOCKER: TaskId = 3;
 
 const fn tid(t: TaskId) -> u32 { t + 100 }
 
-fn tid_of_slot(t: TaskId) -> Option<u32> {
-    ((t as usize) < SLOTS).then_some(tid(t))
+fn name_of_slot(t: TaskId) -> Option<PiName> {
+    PiName::new(tid(t)).filter(|_| (t as usize) < SLOTS)
 }
 
 fn setup() -> (azos_sync_tests::watchdog::Armed, std::sync::MutexGuard<'static, ()>) {
@@ -50,6 +60,7 @@ fn setup() -> (azos_sync_tests::watchdog::Armed, std::sync::MutexGuard<'static, 
         register_sched(&S);
     });
     for t in [OWNER, WAITER, LOCKER] {
+        S.base(t, FAIR);
         task_reset(t);
     }
     (azos_sync_tests::watchdog::arm(), g)
@@ -91,8 +102,8 @@ impl PiBucket for Bucket {
         }
         Ok(seen)
     }
-    fn owner_task(&self, t: u32) -> Option<TaskId> {
-        let slot = t.checked_sub(100)?;
+    fn owner_task(&self, name: PiName) -> Option<TaskId> {
+        let slot = name.raw().checked_sub(100)?;
         if self.gone.get() {
             return None;
         }
@@ -103,8 +114,8 @@ impl PiBucket for Bucket {
         }
         Some(slot)
     }
-    fn owner_exiting(&self, _t: u32) -> bool { self.gone.get() }
-    fn name_of(&self, t: TaskId) -> Option<u32> { tid_of_slot(t) }
+    fn owner_exiting(&self, _name: PiName) -> bool { self.gone.get() }
+    fn name_of(&self, t: TaskId) -> Option<PiName> { name_of_slot(t) }
 }
 
 fn block(b: &mut Bucket, me: TaskId) -> PendingBlock {
@@ -194,7 +205,7 @@ fn a_refused_proxy_enqueue_gives_its_state_back() {
     parked_on(&mut other, WAITER);
     let base = states_in_use();
     let mut mine = bucket(tid(WAITER));
-    assert!(!proxy_enqueue(&mut mine, tid(LOCKER)), "a cycle: it runs its own LOCK_PI");
+    assert!(!proxy_enqueue(&mut mine, LOCKER), "a cycle: it runs its own LOCK_PI");
     assert_eq!((mine.slot, states_in_use()), (0, base), "the state of a refused enqueue stayed");
     PI_FUTEX.lock_pi_leave(&mut other, WAITER);
 }
@@ -256,6 +267,44 @@ fn a_heir_that_exited_is_not_waited_for() {
     let step = PI_FUTEX.lock_pi_prepare(&mut b, LOCKER, false);
     assert!(!matches!(step, LockPiStep::Block(_)), "the locker blocked behind a heir whose exit is over");
     assert_eq!(b.slot, 0, "the state of a dead heir stayed");
+}
+
+/// An exec: the owner lives on and its PI futexes go to their waiters, whatever else it owns and wherever in its heap. It keeps
+/// the urgency of who waits on it for something else and loses the futex's. Mutants `exec-keeps-pi-futex`, `exec-keeps-boost`,
+/// `exec-releases-all`.
+#[test]
+fn exec_hands_over_pi_futexes() {
+    let _g = setup();
+    static CALLS: PiWaiters = PiWaiters::new(EdgeKind::Mutex);
+    let mut b = bucket(tid(OWNER));
+    parked_on(&mut b, WAITER);
+    let ps = state_of_slot(b.slot);
+    CALLS.set_owner(Some(OWNER));
+    block_on(LOCKER, &CALLS).unwrap();
+    // The graph's top is the other wait: it came with more urgency.
+    S.base(LOCKER, PiAttr::Rt { prio: 3 });
+    S.base(WAITER, PiAttr::Rt { prio: 9 });
+    attr_changed(WAITER);
+    attr_changed(LOCKER);
+    assert_eq!(effective(OWNER), Some(PiAttr::Rt { prio: 3 }));
+
+    release_owned(OWNER, EdgeKind::FutexPi);
+    assert_eq!(ps.waiters().owner(), None, "the futex still names the image that is gone");
+    assert_eq!(exit_handover(&mut b, ps.waiters()), Some(WAITER));
+    assert_eq!(PI_FUTEX.lock_pi_finish(&mut b, WAITER, false), 0);
+    assert_eq!((CALLS.owner(), effective(OWNER)), (Some(OWNER), Some(PiAttr::Rt { prio: 3 })), "another wait lost its owner");
+    unblock(LOCKER, &CALLS, UnblockReason::Acquired);
+
+    // Alone, the futex's urgency goes with it.
+    let mut b = bucket(tid(OWNER));
+    parked_on(&mut b, WAITER);
+    let ps = state_of_slot(b.slot);
+    assert_eq!(effective(OWNER), Some(PiAttr::Rt { prio: 9 }));
+    release_owned(OWNER, EdgeKind::FutexPi);
+    assert_eq!(effective(OWNER), Some(PiAttr::Fair { prio: 20 }), "the new image runs at the old one's boost");
+    assert_eq!(exit_handover(&mut b, ps.waiters()), Some(WAITER));
+    assert_eq!(PI_FUTEX.lock_pi_finish(&mut b, WAITER, false), 0);
+    CALLS.set_owner(None);
 }
 
 /// The heir that does write its TID, with nobody behind it: no state remains,

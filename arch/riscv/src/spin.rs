@@ -322,6 +322,12 @@ impl SpinWait for crate::api_impl::Riscv64 {
         }
     }
 
+    #[cfg(target_os = "none")]
+    #[inline(always)]
+    fn order_device_writes(&self, pinned: bool) {
+        azos_arch_api::mmio::before_unlock(pinned);
+    }
+
     /// Release store of the low byte. No sub-word AMO (no Zabha).
     #[inline(always)]
     fn unlock_low_byte32(&self, a: &AtomicU32) {
@@ -401,7 +407,7 @@ core::arch::global_asm!(
 );
 
 /// Private `stvec`, interrupts off: a trap is a 0 result.
-mod probe {
+pub(crate) mod probe {
     // `amocas.w` then `amocas.d` (compare 5, swap 9): 1 if both ran. `wrs.nto` with no reservation: 1 if it did not trap (absent, or TW set).
     core::arch::global_asm!(
         ".pushsection .text.azos_spin_probe, \"ax\"",
@@ -468,7 +474,7 @@ mod probe {
     }
 
     /// Swapped, not merely accepted: a no-op encoding would pass a trap check.
-    pub(super) fn zacas_works() -> bool {
+    pub(crate) fn zacas_works() -> bool {
         let mut words: [u64; 2] = [5, 5];
         // SAFETY: two aligned words on this frame; stvec and SIE restored.
         let ran = unsafe { azos_zacas_probe(words.as_mut_ptr()) } == 1;
@@ -480,7 +486,7 @@ mod probe {
         ran && w == 9 && d == 9
     }
 
-    pub(super) fn zawrs_works() -> bool {
+    pub(crate) fn zawrs_works() -> bool {
         // SAFETY: no memory operand; stvec and SIE restored.
         unsafe { azos_zawrs_probe() == 1 }
     }

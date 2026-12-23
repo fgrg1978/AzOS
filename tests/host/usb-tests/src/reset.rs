@@ -161,3 +161,26 @@ fn a_host_system_error_resets_the_controller_and_a_second_latches_it() {
     assert_eq!(rig.hw.hc_resets(), 2, "a latched controller is not reset");
     assert_eq!(records(), vec![(Class::Usb, "xhci", Action::Reset, hse), (Class::Usb, "xhci", Action::Latched, hse)]);
 }
+
+/// Two devices that never take their address: one more than the controller has resets.
+#[test]
+fn mute_address_resets_nothing() {
+    listen();
+    let (mut rig, d, claim) = with_keyboard();
+    let slots = rig.hw.enabled_slots();
+    for port in 2..=3 {
+        let mute = keyboard();
+        mute.borrow_mut().nak_requests.push((0x00, 5));
+        rig.hw.attach_root(port, mute);
+    }
+    rig.settle();
+    assert_eq!(rig.usb.stats().failed, 2);
+    assert_eq!((rig.hw.hc_resets(), records()), (1, vec![]), "a device reset the controller");
+    assert_eq!(rig.hw.enabled_slots(), slots, "a slot was not given back");
+    assert!(rig.driver(d).detached.is_empty());
+    assert!(rig.usb.open_pipe(claim, 0x81).is_ok(), "the other device's commands still run");
+    rig.hw.attach_root(4, stick());
+    rig.settle();
+    assert_eq!(rig.usb.devices().count(), 2);
+    assert!(rig.hw.fault().is_none(), "{:?}", rig.hw.fault());
+}

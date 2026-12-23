@@ -14,6 +14,10 @@ azos_abi = { path = "../../../crates/core/abi" }
 # `PTPD_RING_SLOTS` (the size of its rings).
 azos_limits = { path = "../../../crates/core/limits" }
 
+[features]
+# Gate canary (tests/host/ptpd-tests): the `[clock]` row's master list is ignored.
+ptp-master-any-canary = []
+
 [profile.release]
 opt-level = "s"
 lto = true

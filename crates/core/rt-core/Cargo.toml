@@ -1,0 +1,16 @@
+[package]
+name = "azos_rt_core"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+description = "The native runtime core shared by azos_libsys and azos_stdrt: the trap per ISA, the register form of invoke, the startup block and the roles the spawner lent. no_std, depends on azos_abi alone, so the std build graph can compile it (no proc-macro crate)."
+
+[dependencies]
+azos_abi = { path = "../abi" }
+
+# What a crate inside the std build graph names core by; unused outside it.
+core = { version = "1.0.0", optional = true, package = "rustc-std-workspace-core" }
+
+[features]
+rustc-dep-of-std = ["core", "azos_abi/rustc-dep-of-std"]

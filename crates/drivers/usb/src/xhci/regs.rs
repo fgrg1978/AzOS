@@ -8,6 +8,8 @@ pub const HCSPARAMS2: usize = 0x08;
 pub const HCCPARAMS1: usize = 0x10;
 pub const DBOFF: usize = 0x14;
 pub const RTSOFF: usize = 0x18;
+/// Smallest CAPLENGTH, and so the smallest window: the capability registers up to RTSOFF.
+pub const CAP_MIN_LEN: usize = 0x20;
 
 pub const USBCMD: usize = 0x00;
 pub const USBSTS: usize = 0x04;
@@ -96,6 +98,11 @@ pub const LEGSUP_OS_OWNED: u32 = 1 << 24;
 pub const LEGCTL_SMI_ENABLES: u32 = 1 << 0 | 1 << 4 | 1 << 13 | 1 << 14 | 1 << 15;
 pub const LEGCTL_SMI_STATUS: u32 = 7 << 29;
 
+/// `len` bytes at `off` end inside a window of `window` bytes.
+pub fn within(window: usize, off: usize, len: usize) -> bool {
+    cfg!(feature = "canary-xhci-window-unbounded") || off.checked_add(len).is_some_and(|e| e <= window)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Caps {
     /// Length of the capability registers: where the operational ones start.
@@ -148,6 +155,15 @@ impl Caps {
             rtsoff: (rtsoff & !0x1f) as usize,
             xecp: (hcc1 >> 16) as usize * 4,
         }
+    }
+
+    /// Whether the operational and port registers, the doorbell and runtime arrays and the first extended capability lie inside a window of `window` bytes.
+    /// The offsets come from the device, so a controller that points past its BAR is refused.
+    pub fn fits(&self, window: usize) -> bool {
+        within(window, self.caplength, PORT_BASE + PORT_STRIDE * self.max_ports as usize)
+            && within(window, self.rtsoff, ir(self.max_intrs as usize))
+            && within(window, self.dboff, 4 * (self.max_slots as usize + 1))
+            && (self.xecp == 0 || within(window, self.xecp, 4))
     }
 
     /// Width of one context entry, 32 or 64 bytes.

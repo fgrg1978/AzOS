@@ -102,6 +102,7 @@ impl HttpsRemote {
     fn fetch(&mut self, source: &Source, buf: &mut [u8]) -> Result<usize, FetchErr> {
         let config = client::config(&source.pins, self.time.clone(), self.tls13_only).map_err(|_| FetchErr::Tls)?;
         let end = Instant::now() + self.total;
+        crate::seed::wait(self.total).map_err(|_| FetchErr::Tls)?;
         let tcp = TcpStream::connect_timeout(&source.addr, self.total).map_err(|_| FetchErr::Connect)?;
         let tls_or_io = |e: &std::io::Error| if client::tls_error(e).is_some() { FetchErr::Tls } else { FetchErr::Io };
         let mut stream = client::connect(config, &source.host, Deadline { tcp, end }).map_err(|e| tls_or_io(&e))?;

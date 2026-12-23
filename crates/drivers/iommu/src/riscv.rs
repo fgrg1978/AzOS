@@ -217,6 +217,8 @@ impl<M: Mmio> RiscvIommu<M> {
         mem.clean(fq, PAGE as usize);
         let ddt_root = mem.alloc_page().ok_or(IommuError::NoMemory)?;
 
+        // The zeroed pages before the registers that hand them to the unit.
+        azos_dma::order::io_wmb();
         // Command queue: LOG2SZ-1 in the low five bits, PPN above bit 10.
         mmio.write64(REG_CQB, ((cq >> 12) << 10) | (CQ_ENTRIES.trailing_zeros() as u64 - 1));
         mmio.write32(REG_CQCSR, QCSR_EN);

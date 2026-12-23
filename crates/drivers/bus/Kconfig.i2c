@@ -40,8 +40,11 @@ config I2C_TXN_QUEUE_DEPTH
       A caller that may not wait for the
       wire (the real-time `imu` task) queues an I2C transaction and
       collects it later (crates/drivers/bus/src/i2c_txn.rs); this many wait
-      per bus, and this many finished results stay readable. A submission
-      to a full queue is refused and counted, never waited for. Costs about
+      per bus, and a result keeps its slot until its caller collects it. A
+      submission to a full queue, or while every slot holds an uncollected
+      result, is refused and counted, never waited for. A synchronous
+      transfer waits at most (this + 1) x (I2C_XFER_TIMEOUT_US +
+      I2C_SERVICE_POLL_US) for a slot and again for its result. Costs about
       (16 + 48) bytes per entry per bus (4 buses). Raise it when several
       tasks queue on one bus.
 

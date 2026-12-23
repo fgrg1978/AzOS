@@ -88,7 +88,9 @@ impl SegRam {
     }
 
     /// The window the VM's RAM occupies (`mem_mib` and `ram_base` from `Vm::config`).
+    /// What was attached to the previous window is forgotten.
     pub fn set_window(&mut self, base: u64, bytes: u64) {
+        (self.n, self.attached) = (0, 0);
         self.window_base = base;
         self.window_bytes = bytes;
     }

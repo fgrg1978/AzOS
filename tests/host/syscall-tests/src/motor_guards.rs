@@ -5,7 +5,7 @@
 use super::harness::serial;
 use azos_abi::cap::CapPerms;
 use azos_devif::motor::{DIR_BACKWARD, DIR_BRAKE, DIR_COAST, DIR_FORWARD};
-use azos_devif::{key, outcome, Motor, Out};
+use azos_devif::{key, outcome, Motor, Out, StopTaken};
 use azos_drv_actuator::pwm::{set_pwm_probe, PwmOp};
 use azos_drv_gpio::gpio::{set_gpio_probe, GpioOp};
 use crate::khost::Caller;
@@ -24,6 +24,18 @@ fn fresh_tid() -> u32 {
 
 
 static ESTOP: AtomicBool = AtomicBool::new(false);
+
+/// Whether a stop or a safe-state deadline owns the wheels' holds, as the kernel's hook answers it.
+static OWNED: AtomicBool = AtomicBool::new(true);
+/// With this set, the hook answers "nobody" once and "a stop" after that.
+static OWNED_FLIPS: AtomicBool = AtomicBool::new(false);
+
+fn test_owned(_id: u32) -> bool {
+    if OWNED_FLIPS.load(SeqCst) {
+        return !OWNED_FLIPS.swap(false, SeqCst);
+    }
+    OWNED.load(SeqCst)
+}
 
 fn test_halt() -> bool {
     ESTOP.load(SeqCst) || azos_caps::cap::degraded_active()
@@ -174,6 +186,9 @@ fn scene() -> Scene {
     ESTOP.store(false, SeqCst);
     azos_caps::cap::degraded_set(false);
     azos_robot::motor::set_motor_halt(test_halt);
+    OWNED.store(true, SeqCst);
+    OWNED_FLIPS.store(false, SeqCst);
+    azos_robot::motor::set_motor_hold_owned(test_owned);
     azos_robot::motor::set_motor_gate(test_gate);
     azos_robot::motor::set_motor_cap(test_cap);
     set_gpio_probe(Some(gpio_probe));
@@ -198,7 +213,7 @@ fn who(s: &Scene, wheel: u32, rights: CapPerms) -> MotorServer {
 /// its table (the pair rule reads the table).
 fn holding(s: &Scene, wheel: u32, rights: CapPerms) -> MotorServer {
     let cap = azos_ipc::endpoint::kernel_endpoint_cap(s.tid, rights, key::MOTOR, wheel).expect("grant");
-    MotorServer(crate::khost::caller(s.tid, cap.raw().0).expect("the capability resolves"))
+    MotorServer(crate::khost::caller(s.tid, cap.raw().to_word()).expect("the capability resolves"))
 }
 
 fn pins(wheel: usize, a: u32, b: u32) -> Vec<(GpioOp, u32, u32)> {
@@ -523,11 +538,11 @@ fn a_pid_tick_fits_the_register_form() {
 
 static ESTOPS: AtomicU32 = AtomicU32::new(0);
 
-fn count_estop() {
-    ESTOPS.fetch_add(1, SeqCst);
+fn count_estop() -> StopTaken {
+    if ESTOPS.fetch_add(1, SeqCst) == 0 { StopTaken::Stopped } else { StopTaken::Landing }
 }
 
-// Canaries: resolve with `gate` (containment-aware): the contained stop is `DENIED`. Ask `READ`: the READ line is served. Answer `OK` without a handler: the last line reads served.
+// Mutant `estop-answer-untyped`. Canaries: resolve with `gate` (containment-aware): the contained stop is `DENIED`. Ask `READ`: the READ line is served. Answer `OK` without a handler: the last line reads served.
 #[test]
 fn an_estop_is_carried_out_while_contained() {
     let _g = serial();
@@ -543,8 +558,9 @@ fn an_estop_is_carried_out_while_contained() {
 
     azos_caps::cap::degraded_set(true);
     DENIALS.lock().unwrap().clear();
-    assert_eq!(who(&s, 1, CapPerms::WRITE).estop(), Out::ok(()), "refused while contained");
+    assert_eq!(who(&s, 1, CapPerms::WRITE).estop(), Out::ok(StopTaken::Stopped), "refused while contained");
     assert_eq!(ESTOPS.load(SeqCst), 1);
+    assert_eq!(who(&s, 1, CapPerms::WRITE).estop(), Out::ok(StopTaken::Landing), "the program is told of a stop that waits for a landing");
     assert_eq!(denials(), vec![], "an e-stop that was carried out wrote a denial");
     azos_caps::cap::degraded_set(false);
 
@@ -589,7 +605,7 @@ fn each_motion_op_asks_the_effect_gate_what_it_does() {
 // Canary: hand every op `MotorTiming::NONE`, take the deadline from the wrong op's row (`OP_DRIVE` in `speed`), or ignore the row: the equality fails.
 #[test]
 fn each_motion_op_hands_the_gate_its_contract_and_a_stop_hands_none() {
-    use crate::motor_host::{MotorTiming, OP_COAST, OP_STOP, OP_UNSUPPORTED};
+    use crate::motor_host::{MotorTiming, OP_BRAKE, OP_COAST, OP_STOP};
     use azos_devif::motor::MotorIdl;
     super::subtree_policy::topology();
     let _g = serial();
@@ -613,7 +629,7 @@ fn each_motion_op_hands_the_gate_its_contract_and_a_stop_hands_none() {
     let row = MotorTiming {
         placement_ns: 900_000, // the driver's call budget, above the server bound
         commit_ns: 400_000,
-        safe_op: OP_UNSUPPORTED,
+        safe_op: OP_BRAKE,
         compensate_op: OP_STOP,
         ..contract(MotorIdl::OP_SPEED)
     };
@@ -677,6 +693,299 @@ fn the_kernels_drive_to_a_safe_state_leaves_the_motor_table_saying_coast() {
     assert!(!azos_robot::motor_safe_state(3));
     assert!(gpio_calls().is_empty() && pwm_calls().is_empty());
     assert!(!azos_robot::motor_release(3) && !crate::motor_host::release_safe(2));
+}
+
+fn held_pins(wheel: usize) -> (Option<u32>, Option<u32>, Option<u32>) {
+    let (ch, a, b) = WHEELS[wheel];
+    (azos_drv_gpio::gpio::gpio_held(a), azos_drv_gpio::gpio::gpio_held(b), azos_drv_actuator::pwm::pwm_held(ch))
+}
+
+/// A row that names the brake gets it, and the control loop's tick puts it back after a stop that coasts every wheel.
+///
+/// Mutants `brake-row-unknown`, `safe-brake-coasts`, `held-brake-loop-coasts`, `safed-first-level-kept`.
+#[test]
+fn brake_row_stays_braked() {
+    use crate::motor_host::{drive_safe, op_code, release_safe, rest_of, say_unknown_safe_states, OP_BRAKE, OP_COAST, OP_UNSUPPORTED};
+    super::subtree_policy::topology();
+    let _g = serial();
+    let _s = scene();
+    assert_eq!([&b"brake"[..], b"coast", b"hold"].map(op_code), [OP_BRAKE, OP_COAST, OP_UNSUPPORTED]);
+    assert_eq!(say_unknown_safe_states(), 0, "a brake row was said to stop the machine");
+    assert_eq!(azos_robot::motor_set_reporting(0, MotorDir::Forward, 50).0, 0);
+    assert!(drive_safe(0, OP_BRAKE), "a healthy wheel refused its brake");
+    assert_eq!(held_pins(0), (Some(1), Some(1), Some(0)));
+    assert_eq!(azos_robot::motor_state(0), Some((MotorDir::Brake, 0)));
+
+    // The table is owned by another command: it learns the level of the last drive.
+    assert_eq!(azos_robot::motor_set_reporting(1, MotorDir::Backward, 30).0, 0);
+    azos_robot::with_motor_table_held_for_test(|| assert!(drive_safe(1, OP_BRAKE)));
+    assert_eq!(azos_robot::motor_state(1), Some((MotorDir::Brake, 0)));
+    azos_robot::with_motor_table_held_for_test(|| assert!(drive_safe(1, OP_BRAKE) && drive_safe(1, OP_COAST)));
+    assert_eq!(azos_robot::motor_state(1), Some((MotorDir::Coast, 0)));
+
+    let rest = |id: u32| rest_of(if id == 0 { OP_BRAKE } else { OP_COAST });
+    ESTOP.store(true, SeqCst);
+    assert!(azos_robot::motor_safe_state(0));
+    assert_eq!(azos_robot::motor_stop_wheels(0b11), 0);
+    assert_eq!(held_pins(0), (Some(0), Some(0), Some(0)), "the stop coasts");
+    assert_eq!(azos_robot::motor_rest_wheels(0b11, rest), 0);
+    assert_eq!((held_pins(0), held_pins(1)), ((Some(1), Some(1), Some(0)), (Some(0), Some(0), Some(0))), "the loop left a braked wheel to roll");
+    refuse(&[WHEELS[0].1], &[]);
+    assert!(!drive_safe(0, OP_BRAKE));
+    assert_eq!(azos_robot::motor_rest_wheels(0b11, rest), 0b01, "a refused brake reads as done");
+    refuse(&[], &[]);
+    assert!(release_safe(0) && release_safe(1));
+}
+
+// Canary `held-brake-refused-canary`: a wheel a stop holds refuses Brake, so a robot on a slope cannot be braked until the signed release.
+#[test]
+fn held_wheel_takes_brake() {
+    use crate::motor_host::{drive_safe, release_safe, OP_COAST};
+    let _g = serial();
+    let _s = scene();
+    assert_eq!(azos_robot::motor_set_reporting(0, MotorDir::Forward, 50).0, 0);
+    assert!(drive_safe(0, OP_COAST));
+    let (ch, a, b) = WHEELS[0];
+    assert_eq!(azos_drv_gpio::gpio::gpio_held(a), Some(0));
+    clear_probes();
+    assert_eq!(azos_robot::motor_set_reporting(0, MotorDir::Brake, 0), (0, Some(0)), "a held wheel refused the brake");
+    assert_eq!((azos_drv_gpio::gpio::gpio_held(a), azos_drv_gpio::gpio::gpio_held(b)), (Some(1), Some(1)));
+    assert_eq!(azos_drv_actuator::pwm::pwm_held(ch), Some(0));
+    assert_eq!(azos_robot::motor_state(0), Some((MotorDir::Brake, 0)));
+    // Motion is still refused, and the held level stays the brake.
+    clear_probes();
+    assert_eq!(azos_robot::motor_set_reporting(0, MotorDir::Forward, 30).0, -1);
+    assert_eq!(azos_drv_gpio::gpio::gpio_held(a), Some(1));
+    // Mutant `held-brake-reads-coast`.
+    assert_eq!(azos_robot::motor_state(0), Some((MotorDir::Brake, 0)), "the table left the level the stop holds");
+    assert!(pwm_calls().iter().all(|c| c.2 == 0), "a held wheel took a duty: {:?}", pwm_calls());
+    // The stop's release lifts the hold the brake moved.
+    assert!(release_safe(0));
+    assert_eq!(azos_drv_gpio::gpio::gpio_held(a), None);
+    assert_eq!(azos_robot::motor_set_reporting(0, MotorDir::Forward, 30).0, 0);
+}
+
+/// A stop's brake command read the wheel held; the signed release lands before its writes.
+fn gpio_probe_release_lands(op: GpioOp, pin: u32, arg: u32) -> i32 {
+    gpio_probe(op, pin, arg);
+    if op == GpioOp::Write && pin == WHEELS[0].1 && !RACED.swap(true, SeqCst) {
+        if LATCH_CLEARS.load(SeqCst) {
+            ESTOP.store(false, SeqCst);
+        }
+        OWNED.store(false, SeqCst);
+        assert!(crate::motor_host::release_safe(0));
+    }
+    0
+}
+
+/// Whether the release that lands also clears the latch: a containment that stands keeps the halt query true.
+static LATCH_CLEARS: AtomicBool = AtomicBool::new(true);
+
+// Canary `held-reheld-canary`: the hold the brake took after the release stays, one wheel dead and the other alive.
+#[test]
+fn brake_after_release_unheld() {
+    let _g = serial();
+    let _s = scene();
+    ESTOP.store(true, SeqCst);
+    LATCH_CLEARS.store(true, SeqCst);
+    assert!(crate::motor_host::drive_safe(0, crate::motor_host::OP_COAST));
+    RACED.store(false, SeqCst);
+    set_gpio_probe(Some(gpio_probe_release_lands));
+    let rc = azos_robot::motor_set_reporting(0, MotorDir::Brake, 0).0;
+    set_gpio_probe(Some(gpio_probe));
+    assert!(RACED.load(SeqCst), "the interleaving did not run");
+    let _ = rc;
+    let (ch, a, b) = WHEELS[0];
+    assert_eq!((azos_drv_gpio::gpio::gpio_held(a), azos_drv_gpio::gpio::gpio_held(b), azos_drv_actuator::pwm::pwm_held(ch)),
+               (None, None, None), "the wheel stayed held with the latch clear");
+}
+
+fn wheel_zero_held() -> (Option<u32>, Option<u32>, Option<u32>) {
+    let (ch, a, b) = WHEELS[0];
+    (azos_drv_gpio::gpio::gpio_held(a), azos_drv_gpio::gpio::gpio_held(b), azos_drv_actuator::pwm::pwm_held(ch))
+}
+
+// Canary `held-reheld-canary`: a landing's ground hold lifted while the brake runs leaves the wheel held with no latch to clear.
+#[test]
+fn ground_hold_lift_unheld() {
+    let _g = serial();
+    let _s = scene();
+    assert!(crate::motor_host::drive_safe(0, crate::motor_host::OP_COAST));
+    LATCH_CLEARS.store(false, SeqCst);
+    RACED.store(false, SeqCst);
+    set_gpio_probe(Some(gpio_probe_release_lands));
+    let _ = azos_robot::motor_set_reporting(0, MotorDir::Brake, 0);
+    set_gpio_probe(Some(gpio_probe));
+    assert!(RACED.load(SeqCst), "the interleaving did not run");
+    assert_eq!(wheel_zero_held(), (None, None, None), "the wheel stayed held with no stop to lift it");
+}
+
+// Canary `held-reheld-canary`: the lift lands while a containment still stands: the halt query stays true and the hold stays with it.
+#[test]
+fn lift_in_containment_unheld() {
+    let _g = serial();
+    let _s = scene();
+    ESTOP.store(true, SeqCst);
+    LATCH_CLEARS.store(false, SeqCst);
+    assert!(crate::motor_host::drive_safe(0, crate::motor_host::OP_COAST));
+    RACED.store(false, SeqCst);
+    set_gpio_probe(Some(gpio_probe_release_lands));
+    let _ = azos_robot::motor_set_reporting(0, MotorDir::Brake, 0);
+    set_gpio_probe(Some(gpio_probe));
+    assert!(RACED.load(SeqCst), "the interleaving did not run");
+    assert!(azos_robot::motor_halted(), "the containment did not stand");
+    assert_eq!(wheel_zero_held(), (None, None, None), "the wheel stayed held after the stop's lift");
+}
+
+// Canary `held-reheld-canary`: the hold is taken back whenever a stop owns the wheel again: this one lands between the release and the second look.
+#[test]
+fn stop_after_unhold_reheld() {
+    let _g = serial();
+    let _s = scene();
+    assert!(crate::motor_host::drive_safe(0, crate::motor_host::OP_COAST));
+    OWNED_FLIPS.store(true, SeqCst);
+    let _ = azos_robot::motor_set_reporting(0, MotorDir::Brake, 0);
+    assert!(!OWNED_FLIPS.load(SeqCst), "the hook was not asked twice");
+    let (a, b, ch) = wheel_zero_held();
+    assert!(a.is_some() && b.is_some() && ch.is_some(), "a stop that landed since found the wheel free: {:?}", (a, b, ch));
+    assert_eq!(azos_robot::motor_state(0), Some((MotorDir::Coast, 0)), "the table says brake while the stop holds a coast");
+}
+
+/// The outputs that refuse every write, holding or not: a bit per pin and a bit per channel.
+static REFUSED_PINS: AtomicU32 = AtomicU32::new(0);
+static REFUSED_CHS: AtomicU32 = AtomicU32::new(0);
+
+fn gpio_probe_refusing(op: GpioOp, pin: u32, arg: u32) -> i32 {
+    if op == GpioOp::Write && REFUSED_PINS.load(SeqCst) & (1 << pin) != 0 { return -1; }
+    gpio_probe(op, pin, arg)
+}
+
+fn pwm_probe_refusing(op: PwmOp, ch: u32, arg: u32) -> i32 {
+    if op == PwmOp::SetDutyPct && REFUSED_CHS.load(SeqCst) & (1 << ch) != 0 { return -1; }
+    pwm_probe(op, ch, arg)
+}
+
+fn refuse(pins: &[u32], chs: &[u32]) {
+    let mask = |of: &[u32]| of.iter().fold(0u32, |m, &n| m | (1u32 << n));
+    REFUSED_PINS.store(mask(pins), SeqCst);
+    REFUSED_CHS.store(mask(chs), SeqCst);
+    set_gpio_probe(Some(gpio_probe_refusing));
+    set_pwm_probe(Some(pwm_probe_refusing));
+}
+
+/// Mutants `held-rest-reads-done`, `safe-state-reads-done`, `safe-state-forgets-refusal`: a wheel that turns on reads stopped to whoever asked.
+#[test]
+fn held_wheel_refusal_is_fault() {
+    use crate::motor_host::{drive_safe, OP_COAST};
+    let _g = serial();
+    let s = scene();
+    let (ch, a, _) = WHEELS[0];
+    assert_eq!(azos_robot::motor_set_reporting(0, MotorDir::Forward, 50).0, 0);
+    refuse(&[], &[ch]);
+    assert!(!drive_safe(0, OP_COAST), "a coast the channel refused was reported done");
+    assert_eq!(azos_robot::motor_state(0), Some((MotorDir::Coast, 50)), "the duty that turns the wheel was forgotten");
+    assert_eq!(azos_robot::motor_set_reporting(0, MotorDir::Coast, 0), (-1, None));
+    assert_eq!(azos_robot::motor_state(0), Some((MotorDir::Coast, 50)));
+    let mut w = who(&s, 0, CapPerms::RW);
+    assert_eq!(w.speed(0).code, outcome::FAULT, "the caller was told that the wheel stopped");
+    refuse(&[a], &[]);
+    assert_eq!(azos_robot::motor_set_reporting(0, MotorDir::Brake, 0), (-1, Some(0)));
+    assert_eq!(azos_robot::motor_state(0), Some((MotorDir::Backward, 0)), "pin A stayed low and pin B took its brake level");
+    refuse(&[], &[]);
+    assert_eq!(w.speed(0), Out::ok(()));
+    assert_eq!(azos_robot::motor_state(0), Some((MotorDir::Coast, 0)));
+}
+
+/// The wheels that keep turning are named, asked again alone, and forgotten once they take the stop. An unwired wheel has nothing to stop.
+///
+/// Mutants `wheel-stop-forgets-refusal`, `wheel-stop-asks-all`.
+#[test]
+fn refused_stop_names_the_wheel() {
+    let _g = serial();
+    let _s = scene();
+    for wheel in [0, 1] {
+        assert_eq!(azos_robot::motor_set_reporting(wheel, MotorDir::Forward, 50).0, 0);
+    }
+    refuse(&[], &[WHEELS[1].0]);
+    assert_eq!(azos_robot::motor_stop_wheels(0b1011), 0b10);
+    assert_eq!([0, 1].map(azos_robot::motor_state), [Some((MotorDir::Coast, 0)), Some((MotorDir::Coast, 50))]);
+    assert_eq!(azos_robot::motor_set_reporting(0, MotorDir::Forward, 50).0, 0);
+    assert_eq!(azos_robot::motor_stop_wheels(0b10), 0b10);
+    assert_eq!(azos_robot::motor_state(0), Some((MotorDir::Forward, 50)), "a wheel nobody named was stopped");
+    refuse(&[], &[]);
+    assert_eq!(azos_robot::motor_stop_wheels(0b10), 0);
+    assert_eq!(azos_robot::motor_state(1), Some((MotorDir::Coast, 0)));
+}
+
+/// Mutant `safed-forgets-refusal`: the refusal is lost when the table is owned by another command.
+#[test]
+fn refused_coast_waits_for_table() {
+    use crate::motor_host::{drive_safe, OP_COAST};
+    let _g = serial();
+    let _s = scene();
+    let (ch, _, b) = WHEELS[1];
+    assert_eq!(azos_robot::motor_set_reporting(1, MotorDir::Backward, 30).0, 0);
+    refuse(&[b], &[ch]);
+    azos_robot::with_motor_table_held_for_test(|| assert!(!drive_safe(1, OP_COAST)));
+    assert_eq!(azos_robot::motor_state(1), Some((MotorDir::Backward, 30)));
+    refuse(&[], &[]);
+    azos_robot::with_motor_table_held_for_test(|| assert!(drive_safe(1, OP_COAST)));
+    assert_eq!(azos_robot::motor_state(1), Some((MotorDir::Coast, 0)));
+}
+
+/// Mutant `halted-refusal-reads-zero`: the table says 0 while the channel keeps its 50 %.
+#[test]
+fn halted_refusal_keeps_duty() {
+    let _g = serial();
+    let _s = scene();
+    assert_eq!(azos_robot::motor_set_reporting(0, MotorDir::Forward, 50).0, 0);
+    ESTOP.store(true, SeqCst);
+    refuse(&[], &[WHEELS[0].0]);
+    assert_eq!(azos_robot::motor_set_reporting(0, MotorDir::Forward, 60), (azos_robot::MOTOR_REFUSED_HALTED, None));
+    assert_eq!(azos_robot::motor_state(0), Some((MotorDir::Forward, 50)));
+    refuse(&[], &[]);
+    assert_eq!(azos_robot::motor_set_reporting(0, MotorDir::Forward, 60), (azos_robot::MOTOR_REFUSED_HALTED, Some(0)));
+    assert_eq!(azos_robot::motor_state(0), Some((MotorDir::Forward, 0)));
+}
+
+/// The e-stop latches as pin A goes high, and from then on pin A refuses.
+fn gpio_probe_sticks_high(op: GpioOp, pin: u32, arg: u32) -> i32 {
+    if op == GpioOp::Write && pin == WHEELS[0].1 && RACED.swap(true, SeqCst) { return -1; }
+    ESTOP.store(true, SeqCst);
+    gpio_probe(op, pin, arg)
+}
+
+/// Mutant `fenced-first-write-forgotten`: the level the first of the two writes left is lost, and the table says coast over a pin that is high.
+#[test]
+fn retracted_command_keeps_level() {
+    let _g = serial();
+    let _s = scene();
+    RACED.store(false, SeqCst);
+    set_gpio_probe(Some(gpio_probe_sticks_high));
+    assert_eq!(azos_robot::motor_set_reporting(0, MotorDir::Forward, 50), (-1, Some(0)));
+    assert_eq!(azos_robot::motor_state(0), Some((MotorDir::Forward, 0)));
+}
+
+/// Mutants `unwired-wheel-driven`, `missing-wheel-hides-refusal`: a wheel that does not exist sends its caller to the e-stop, or answers for the one that refused.
+#[test]
+fn unwired_wheel_has_no_stop() {
+    let _g = serial();
+    let s = scene();
+    let _right = holding(&s, 1, CapPerms::RW);
+    let mut left = holding(&s, 0, CapPerms::RW);
+    install_recording_gate(false);
+    azos_robot::with_wheel_unwired_for_test(0, || {
+        assert_eq!(left.speed(0), Out::err(outcome::UNSUPPORTED), "speed");
+        assert_eq!(left.drive(DIR_COAST, 0), Out::err(outcome::UNSUPPORTED), "coast");
+        assert_eq!(left.drive(DIR_FORWARD, 30), Out::err(outcome::UNSUPPORTED), "drive");
+        assert!(gate_seen().is_empty() && gpio_calls().is_empty() && pwm_calls().is_empty(), "an op on no wheel left a trace");
+        assert_eq!(left.command(0, 0), Out::err(outcome::UNSUPPORTED));
+        assert_eq!(gpio_calls(), pins(1, 0, 0), "the wheel that is there was not stopped");
+        refuse(&[WHEELS[1].1, WHEELS[1].2], &[]);
+        assert_eq!(left.command(0, 0).code, outcome::FAULT, "the missing wheel hid the one that refused its stop");
+        refuse(&[], &[]);
+    });
+    assert_eq!(left.command(0, 0), Out::ok(()));
 }
 
 /// The last level the log shows written to `pin`, and the last duty to `ch`.
@@ -935,6 +1244,25 @@ fn a_stop_half_is_applied_when_its_partner_is_refused() {
                "the right stop must be applied with the left's last command kept");
 }
 
+/// The left wheel's direction pins refuse every write.
+fn gpio_probe_left_refuses(op: GpioOp, pin: u32, arg: u32) -> i32 {
+    gpio_probe(op, pin, arg);
+    if op == GpioOp::Write && (pin == WHEELS[0].1 || pin == WHEELS[0].2) { -1 } else { 0 }
+}
+
+// Canary (`drivetrain-unlanded-stop-canary`): the stop answers OK while the left wheel never took it.
+#[test]
+fn refused_half_stop_is_fault() {
+    let _g = serial();
+    let s = scene();
+    let _right = holding(&s, 1, CapPerms::RW);
+    let mut left = holding(&s, 0, CapPerms::RW);
+    set_gpio_probe(Some(gpio_probe_left_refuses));
+    assert_eq!(left.command(0, 0).code, outcome::FAULT, "a stop the left wheel refused was reported done");
+    set_gpio_probe(Some(gpio_probe));
+    assert_eq!(left.command(0, 0).code, outcome::OK);
+}
+
 // `motor_cmd_read` floors the partner's last command at the e-stop's last release. The real floor, `motor_cmd::zero_floor`, has its own canary row, `cleared-at-canary`.
 #[test]
 fn a_half_publish_does_not_revive_a_command_from_before_the_release() {
@@ -977,6 +1305,36 @@ fn one_wheel_cannot_command_the_drivetrain() {
 }
 
 // Canary: drop the halt check in `command`: the motion is published.
+/// Give `s` wheel 1 through a capability whose mask lets the methods `ops` through, and no other one for it.
+fn masked_partner(s: &Scene, ops: &[u16]) {
+    let mask = ops.iter().fold(0u64, |m, op| m | 1 << op);
+    let kept = caveated(s, key::MOTOR, 1, CapPerms::RW, &[(azos_caps::cap::caveat::OP_MASK, mask)]);
+    azos_caps::cap_store::with_table(s.tid, |t| {
+        let all: Vec<_> = t.handles_where(azos_caps::cap::ty::ENDPOINT, |_, badge, _| badge == 1).collect();
+        for h in all.into_iter().filter(|h| h.to_word() != kept) {
+            t.delete_raw(h);
+        }
+    });
+}
+
+/// The other wheel's capability is asked for the method that uses it, as a call through it would be.
+#[test]
+fn masked_partner_cannot_move() {
+    use azos_devif::motor::MotorIdl;
+    let _g = serial();
+    let s = scene();
+    let mut left = holding(&s, 0, CapPerms::RW);
+    let _ = azos_robot::shim_take_motor_cmds();
+    masked_partner(&s, &[MotorIdl::OP_SPEED]);
+    assert_eq!(left.command(20, 20).code, outcome::DENIED);
+    assert_eq!(left.pid_target(10, 10).code, outcome::DENIED);
+    assert_eq!(azos_robot::shim_take_motor_cmds(), vec![]);
+    assert_eq!(left.command(0, 0), Out::ok(()), "a stop asks for possession alone");
+    masked_partner(&s, &[MotorIdl::OP_COMMAND]);
+    assert_eq!(left.command(101, 0).code, outcome::BAD_ARGUMENT, "the mask names this method: past the authority check");
+    assert_eq!(left.pid_target(10, 10).code, outcome::DENIED, "and not this one");
+}
+
 #[test]
 fn a_halted_drivetrain_takes_the_stop_and_refuses_motion() {
     let _g = serial();
@@ -1013,6 +1371,125 @@ fn a_dead_commanders_drivetrain_command_is_stopped() {
     assert_eq!(azos_robot::shim_take_motor_cmds(), want);
 }
 
+
+/// The owner of the ring loses its capabilities while its drive is on its way in the poller: an exec's or an exit's last stop runs here,
+/// between the check of the capability and the write to the wheel, and finds no wheel to stop.
+fn take_and_stop(e: &MotorEffect, op: &mut dyn FnMut() -> bool) -> bool {
+    if !e.toward_safe {
+        azos_caps::cap_store::with_table(e.tid, |t| t.delete_where(|kind, _| kind == azos_abi::cap::ty::ENDPOINT));
+        let _ = crate::motor_commander::exit_stop(e.tid);
+    }
+    op();
+    true
+}
+
+/// The old server of a live update ends while its drive is on its way: its last stop runs here, and its table stays, the successor's.
+fn end_and_stop(e: &MotorEffect, op: &mut dyn FnMut() -> bool) -> bool {
+    if !e.toward_safe {
+        azos_sched::shim_set_exiting(e.tid, true);
+        let _ = crate::motor_commander::exit_stop(e.tid);
+    }
+    op();
+    true
+}
+
+/// Mutant `motor-late-drive-of-ended-kept`: the capability is still there, so the wheel stays with a task that has ended.
+#[test]
+fn ending_task_drive_stops() {
+    if !azos_limits::MOTOR_COMMANDER_EXIT_STOP {
+        return;
+    }
+    let _g = serial();
+    crate::motor_commander::set_on_lost(note_lost);
+    let s = scene();
+    LOST.lock().unwrap().clear();
+    let mut left = holding(&s, 0, CapPerms::RW);
+    set_effect_gate(end_and_stop);
+    let _ = left.speed(40);
+    azos_sched::shim_set_exiting(s.tid, false);
+    assert_eq!(crate::motor_commander::commander(0), 0, "no task is left to stop it");
+    assert_eq!(*LOST.lock().unwrap(), vec![(s.tid, 0b1, 0b1)], "taken, and read back at duty 0");
+}
+
+fn take_and_stop_receipt(e: &MotorEffect, op: &mut dyn FnMut() -> bool) -> Result<(), u64> {
+    take_and_stop(e, op);
+    Ok(())
+}
+
+/// A drive that lands after its capability was taken stops its own wheel, whatever op brought it.
+///
+/// Mutants `motor-late-drive-kept`, `motor-late-commit-kept`.
+#[test]
+fn drive_past_taken_capability_stops() {
+    if !azos_limits::MOTOR_COMMANDER_EXIT_STOP {
+        return;
+    }
+    let _g = serial();
+    crate::motor_commander::set_on_lost(note_lost);
+    let ops: [(&str, u32, fn(&mut MotorServer)); 5] = [
+        ("speed", 0b1, |w| { let _ = w.speed(40); }),
+        ("drive", 0b1, |w| { let _ = w.drive(DIR_BACKWARD, 40); }),
+        ("direction", 0b1, |w| { let _ = w.direction(DIR_FORWARD); }),
+        ("command", 0b11, |w| { let _ = w.command(40, 40); }),
+        ("commit", 0b1, |w| {
+            assert_eq!(w.hold_drive(DIR_FORWARD, 40).code, outcome::OK);
+            let _ = w.spec_end(true);
+        }),
+    ];
+    for (name, wheels, op) in ops {
+        let s = scene();
+        let _spec = Spec::on(&s);
+        motor_host::set_spec_gates(spec_dry, spec_hold, spec_end, take_and_stop_receipt);
+        let _ = azos_robot::shim_take_motor_cmds();
+        // A wheel an earlier test left to its commander.
+        for wheel in [0, 1] {
+            let _ = crate::motor_commander::exit_stop(crate::motor_commander::commander(wheel));
+        }
+        LOST.lock().unwrap().clear();
+        let _right = holding(&s, 1, CapPerms::RW);
+        let mut left = holding(&s, 0, CapPerms::RW);
+        set_effect_gate(take_and_stop);
+        op(&mut left);
+        assert_eq!([0, 1].map(crate::motor_commander::commander), [0, 0], "{name}: a wheel nobody may stop");
+        assert_eq!(*LOST.lock().unwrap(), vec![(s.tid, wheels, wheels)], "{name}: taken, and read back at duty 0");
+        if name == "command" {
+            assert_eq!(azos_robot::shim_take_motor_cmds().last(), Some(&None), "the loop would write the old command back");
+        }
+    }
+    // A capability that stays keeps its wheel.
+    let s = scene();
+    LOST.lock().unwrap().clear();
+    let mut left = holding(&s, 0, CapPerms::RW);
+    let _ = left.speed(40);
+    assert_eq!((crate::motor_commander::commander(0), LOST.lock().unwrap().len()), (s.tid, 0));
+    let _ = crate::motor_commander::exit_stop(s.tid);
+}
+
+static LOST: std::sync::Mutex<Vec<(u32, u32, u32)>> = std::sync::Mutex::new(Vec::new());
+
+fn note_lost(tid: u32, taken: u32, stopped: u32) {
+    LOST.lock().unwrap().push((tid, taken, stopped));
+}
+
+/// A commander that goes, by its exit or by an exec into another row, leaves its wheel at duty 0 and one report; asked again there is
+/// nothing left to stop or to say.
+///
+/// Mutant `commander-loss-unsaid`.
+#[test]
+fn lost_commander_stops_and_reports() {
+    let _g = serial();
+    let s = scene();
+    crate::motor_commander::set_on_lost(note_lost);
+    LOST.lock().unwrap().clear();
+    let mut w0 = who(&s, 0, CapPerms::RW);
+    let _ = w0.speed(40);
+    let on = azos_limits::MOTOR_COMMANDER_EXIT_STOP;
+    assert_eq!(crate::motor_commander::commander(0), if on { s.tid } else { 0 });
+    let first = crate::motor_commander::exit_stop(s.tid);
+    assert_eq!(first, if on { (0b1, 0b1) } else { (0, 0) }, "taken, and read back at duty 0");
+    assert_eq!(crate::motor_commander::exit_stop(s.tid), (0, 0));
+    assert_eq!(*LOST.lock().unwrap(), if on { vec![(s.tid, 0b1, 0b1)] } else { vec![] });
+}
 
 // Canary: skip the cap in `gate_speed`: the forward drive writes 100.
 #[test]
@@ -1097,8 +1574,9 @@ fn spec_end(tid: u32, commit: bool, allowed: &dyn Fn(u32) -> bool) -> Ended {
         return end;
     }
     end.dropped = 0;
+    let permit = azos_common::order::Permit::at(azos_robot::motor_arming());
     for (i, e) in held.iter().enumerate() {
-        let r = motor_host::replay(e, tid, allowed);
+        let r = motor_host::replay(e, tid, allowed, permit);
         REPLAYED.lock().unwrap_or_else(|x| x.into_inner()).push(r);
         match r {
             Replayed::Issued => end.issued += 1,
@@ -1340,15 +1818,15 @@ fn a_dry_drive_takes_no_quota_use_and_a_hold_takes_one() {
         ..Warrant::ROOT
     };
     let raw = azos_caps::cap_store::with_table(s.tid, |t| {
-        let h = azos_abi::cap::CapHandle::from_raw(base.raw().0);
+        let h = azos_abi::cap::CapHandle::from_wire((base.raw().to_word()) as u64).unwrap_or(azos_abi::cap::CAP_NULL);
         let (ty, perms, resource) = t.peek_raw(h).expect("live");
         let ext = t.ext_of(h).unwrap_or(CapExt::NONE);
-        t.grant_warranted(ty, perms, resource, ext, w).expect("slot").as_raw()
+        t.grant_warranted(ty, perms, resource, ext, w).expect("slot").to_word()
     })
     .expect("table");
     let left = || {
         azos_caps::cap_store::read_table(s.tid, |t| {
-            t.warrant_of(azos_abi::cap::CapHandle::from_raw(raw)).unwrap().caveats.as_slice()[0].arg
+            t.warrant_of(azos_abi::cap::CapHandle::from_wire((raw) as u64).unwrap_or(azos_abi::cap::CAP_NULL)).unwrap().caveats.as_slice()[0].arg
         })
         .unwrap()
     };
@@ -1369,7 +1847,7 @@ fn a_dry_drive_takes_no_quota_use_and_a_hold_takes_one() {
 
 /// A grant of the hosted interface `key` for `badge` whose warrant carries
 /// `caveats`: the handle (raw) in `s`'s table.
-fn caveated(s: &Scene, key: u16, badge: u32, rights: CapPerms, caveats: &[(u8, u64)]) -> u32 {
+fn caveated(s: &Scene, key: u16, badge: u32, rights: CapPerms, caveats: &[(u8, u64)]) -> azos_abi::cap::HandleWord {
     use azos_caps::cap::{ty, Caveat, Caveats, Warrant};
     let cap = azos_ipc::endpoint::kernel_endpoint_cap(s.tid, rights, key, badge).expect("grant");
     let caveats = caveats.iter().fold(Caveats::NONE, |c, &(k, a)| c.with(Caveat::new(k, a)).unwrap());
@@ -1380,7 +1858,7 @@ fn caveated(s: &Scene, key: u16, badge: u32, rights: CapPerms, caveats: &[(u8, u
             .expect("a slot")
     })
     .expect("a table")
-    .0
+    .to_word()
 }
 
 fn quota_records(since: u64) -> Vec<azos_decision::Record> {
@@ -1466,7 +1944,7 @@ fn a_wheel_initialised_again_makes_its_old_capabilities_stale() {
     use azos_caps::cap::CapError;
     let _g = serial();
     let s = scene();
-    let grant = |wheel: u32| azos_ipc::endpoint::kernel_endpoint_cap(s.tid, CapPerms::RW, key::MOTOR, wheel).expect("grant").raw().0;
+    let grant = |wheel: u32| azos_ipc::endpoint::kernel_endpoint_cap(s.tid, CapPerms::RW, key::MOTOR, wheel).expect("grant").raw().to_word();
     let (old0, old1) = (grant(0), grant(1));
     assert!(crate::khost::admit(key::MOTOR, s.tid, old0, motor_hdr()).is_ok());
     let (ch, a, b) = WHEELS[0];
@@ -1508,7 +1986,7 @@ fn a_stale_wheel_capability_still_stops_the_wheel_and_does_nothing_else() {
     let s = scene();
     azos_robot::motor::set_motor_gate(open_gate);
     set_effect_gate(pass_gate);
-    let old = azos_ipc::endpoint::kernel_endpoint_cap(s.tid, CapPerms::RW, key::MOTOR, 0).expect("grant").raw().0;
+    let old = azos_ipc::endpoint::kernel_endpoint_cap(s.tid, CapPerms::RW, key::MOTOR, 0).expect("grant").raw().to_word();
     let (ch, a, b) = WHEELS[0];
     assert_eq!(azos_robot::motor_init(0, ch, a, b), 0, "the wheel is wired again");
     let hdr = |op| azos_idl::header(M::ID, M::LEVEL, op);
@@ -1531,7 +2009,7 @@ fn a_wheel_wired_again_without_slot_ext_keeps_its_capabilities() {
     if azos_caps::cap::SLOT_EXT {
         return;
     }
-    let old = azos_ipc::endpoint::kernel_endpoint_cap(s.tid, CapPerms::RW, key::MOTOR, 0).expect("grant").raw().0;
+    let old = azos_ipc::endpoint::kernel_endpoint_cap(s.tid, CapPerms::RW, key::MOTOR, 0).expect("grant").raw().to_word();
     let (ch, a, b) = WHEELS[0];
     assert_eq!(azos_robot::motor_init(0, ch, a, b), 0);
     let pid = azos_idl::header(azos_devif::MotorIdl::ID, azos_devif::MotorIdl::LEVEL, azos_devif::MotorIdl::OP_PID_TARGET);
@@ -1547,8 +2025,8 @@ fn admit_cost() {
     use azos_devif::ConfigIdl as C;
     let _g = serial();
     let s = scene();
-    let ep = azos_ipc::endpoint::kernel_endpoint_cap(s.tid, CapPerms::RW, key::CONFIG, 0).expect("grant").raw().0;
-    let motor = azos_ipc::endpoint::kernel_endpoint_cap(s.tid, CapPerms::RW, key::MOTOR, 0).expect("grant").raw().0;
+    let ep = azos_ipc::endpoint::kernel_endpoint_cap(s.tid, CapPerms::RW, key::CONFIG, 0).expect("grant").raw().to_word();
+    let motor = azos_ipc::endpoint::kernel_endpoint_cap(s.tid, CapPerms::RW, key::MOTOR, 0).expect("grant").raw().to_word();
     let mh = azos_idl::header(azos_devif::MotorIdl::ID, azos_devif::MotorIdl::LEVEL, azos_devif::MotorIdl::OP_SPEED);
     let mut best = [f64::MAX; 2];
     for _ in 0..5 {
@@ -1579,4 +2057,49 @@ fn a_stale_partner_wheel_capability_may_only_stop() {
     assert_eq!(left.pid_enable(true).code, outcome::DENIED);
     let _fresh_partner = holding(&s, 1, CapPerms::RW);
     assert_eq!(left.command(30, 30), Out::ok(()), "a partner granted after the re-initialisation");
+}
+
+// Canary (`wheel-stop-keeps-command-canary`): the stop leaves the wheel's half of the published command, and the control loop rewrites the wheel from it.
+#[test]
+fn wheel_stop_zeroes_command() {
+    let _g = serial();
+    let s = scene();
+    let _right = holding(&s, 1, CapPerms::RW);
+    let mut left = holding(&s, 0, CapPerms::RW);
+    let _ = azos_robot::shim_take_motor_cmds();
+    azos_robot::motor_cmd_publish(60, 40);
+    assert_eq!(left.speed(0), Out::ok(()));
+    let cmd = azos_robot::motor_cmd_read();
+    assert_eq!((cmd.speed_l, cmd.speed_r), (0, 40), "the loop would rewrite the stopped wheel from its standing command");
+}
+
+/// What the gate saw its ops report.
+static OP_LANDED: Mutex<Vec<bool>> = Mutex::new(Vec::new());
+
+fn reporting_gate(_e: &MotorEffect, op: &mut dyn FnMut() -> bool) -> bool {
+    let landed = op();
+    OP_LANDED.lock().unwrap_or_else(|x| x.into_inner()).push(landed);
+    true
+}
+
+/// The stop lands after the halt query and before the writes.
+fn stopping_gate(_id: u32, speed_pct: u32) -> u32 {
+    ESTOP.store(true, SeqCst);
+    speed_pct
+}
+
+// Canary (`halted-drive-landed-canary`): a drive the halt rule refused reports landed, and the gate leaves a receipt for a wheel that never moved.
+#[test]
+fn halted_drive_unlanded() {
+    let _g = serial();
+    let s = scene();
+    let _right = holding(&s, 1, CapPerms::RW);
+    let mut left = holding(&s, 0, CapPerms::RW);
+    OP_LANDED.lock().unwrap_or_else(|x| x.into_inner()).clear();
+    set_effect_gate(reporting_gate);
+    azos_robot::motor::set_motor_gate(stopping_gate);
+    let r = left.speed(60);
+    azos_robot::motor::set_motor_gate(test_gate);
+    assert_eq!(r, Out::err(outcome::REFUSED));
+    assert_eq!(*OP_LANDED.lock().unwrap(), vec![false], "a drive the stop overtook was reported landed");
 }

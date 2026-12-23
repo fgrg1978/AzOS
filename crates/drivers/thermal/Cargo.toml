@@ -32,3 +32,6 @@ rpi-opp-canary = []
 fan = ["azos_energy/fan"]
 # Kconfig FAN_TACH: the fans' tachometers, their speed and the stall record.
 fan-tach = ["fan", "azos_energy/fan-tach"]
+
+[lints]
+workspace = true

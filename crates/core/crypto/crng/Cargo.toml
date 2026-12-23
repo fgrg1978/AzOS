@@ -19,3 +19,6 @@ canary-subkey-kept = []
 canary-block-state-kept = []
 # Canary: `scrub_area` zeroes nothing, so a call's locals stay below the stack pointer.
 canary-no-stack-scrub = []
+
+[lints]
+workspace = true

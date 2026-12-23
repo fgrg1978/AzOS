@@ -20,9 +20,11 @@ azos_compositor = { path = "../../lib/compositor" }
 azos_packages = { path = "../../lib/packages" }
 azos_inspect_lib = { path = "../../lib/inspect" }
 
-# The host canaries of tests/host/compmgr-tests, declared so `cfg!` checks their
-# names here too; never enabled in this crate.
 [features]
+compmgr-settled-lie-canary = []
+compmgr-poll-canary = []
+compmgr-mask32-canary = []
+compmgr-pending-hard-canary = []
 compmgr-args-canary = []
 compmgr-lazy-nowake-canary = []
 compmgr-lazy-final-canary = []

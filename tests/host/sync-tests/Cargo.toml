@@ -32,6 +32,10 @@ azos_sched_core = { path = "../../../crates/core/sched-core" }
 azos_decision = { path = "../../../crates/core/decision", features = ["on"] }
 
 [dev-dependencies]
+# The real futex.rs and futex_table.rs over this crate (tests/futex_requeue_names.rs).
+sync_test_sched = { path = "shims/sched" }
+# The real fastcall.rs and ep_queue.rs (tests/fastcall_exec.rs, tests/next_call_edge.rs).
+sync_test_ipc = { path = "shims/ipc" }
 
 # `preempt.rs`/`spinlock.rs` (pulled via `#[path]`) carry
 # `#[cfg(feature = "lat-trace")]` hooks. Declared here only so this crate's
@@ -52,12 +56,18 @@ ktest = []
 pi-exited-owner-canary = []
 pi-state-leak-canary = []
 pi-keep-edge-canary = []
+# The robust walk gives a PI word up when its page goes out under it (tests/futex_requeue_names.rs).
+robust-pi-one-try-canary = ["sync_test_sched/robust-pi-one-try-canary"]
 # Wait-depth canaries (tests/wait_depth.rs): a PI futex or IPC call behind more
 # than PI_MAX_DEPTH owners is admitted; a chain at the bound is refused; a kernel
 # mutex past the bound writes no record.
 pi-depth-admit-canary = []
 pi-depth-short-canary = []
 pi-depth-no-record-canary = []
+# CallTask graph edge canaries.
+lend-edge-sticky-canary = []
+lend-edge-no-cycle-canary = []
+calltask-double-edge-canary = []
 # The owner names a PI word gives (pi_names.rs, tests/pi_owner_names.rs): a native
 # name looked up in every process; a slot's generation not checked; a Linux TID of
 # any process.
@@ -70,8 +80,14 @@ pi-name-first-for-all-canary = []
 pi-foreign-as-native-canary = []
 # Threads that name no hart all run as hart 0 (the shim's lease is off).
 unnamed-hart-zero-canary = ["azos_arch/unnamed-hart-zero-canary"]
-# Wait-graph heap canary (tests/waitgraph_heaps.rs): its leftist shape is lost.
+# Wait-graph heap canaries (tests/waitgraph_heaps.rs): its leftist shape is lost;
+# a slot already in a heap is linked a second time.
 pi-heap-no-swap-canary = []
+pi-heap-twice-canary = []
+# A call's wait edge is dropped after its answer is published (tests/next_call_edge.rs).
+ipc-late-retire-canary = ["sync_test_ipc/ipc-late-retire-canary"]
+# An exec leaves the calls the old image had accepted without an answer (tests/fastcall_exec.rs).
+exec-accepted-kept-canary = ["sync_test_ipc/exec-accepted-kept-canary"]
 # The lazy owner scan joins every waiter in one hold (shared wait graph source).
 owner-scan-one-hold-canary = []
 # `pi_owner::PiOwner` canaries (tests/pi_owner.rs): a waiter lends the owner no

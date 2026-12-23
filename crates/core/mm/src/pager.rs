@@ -3,7 +3,6 @@
 //! The slot word decides, never the PTE. The pool entry stays until the restored frame is installed, then drops by generation. The pool lock is a leaf: never under a space lock or `RESVS`, and above the page allocator.
 //! `mmap` and `brk` charge every reserved page up front. A restore cannot be refused. A slot-word chunk past the inline slots is the one charge a fault may be refused. The superpage lock is held across the allocator only for the promotion's page-table swap. `munmap` drops the mapping before the sweep. No path holds two spaces' locks.
 
-use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use azos_arch::ARCH;
@@ -25,8 +24,10 @@ pub use page_backing::{fill_page, valid_len, write_back_page, PageBacking, PageI
 use crate::resv::{self, Claim, Filled, ResvTable};
 use crate::zpool::{self, Fetched, Lookup, Packed, Reclaimee};
 use crate::swap;
+use crate::swap_extents;
 use crate::memobj::{ObjLook, self, MemObjError, PagedError};
-use crate::{pmm, vmm};
+use crate::pmm::{self, NewFrames};
+use crate::vmm;
 
 pub const DEMAND_PAGING: bool = azos_limits::MM_DEMAND_PAGING;
 pub const PRECOMMIT_RT: bool = azos_limits::MM_PRECOMMIT_RT;
@@ -101,17 +102,13 @@ impl Pager for AnonPager {
 struct PmmBacking;
 
 impl zpool::Backing for PmmBacking {
-    fn alloc(&self, bytes: usize) -> Option<NonNull<u8>> {
-        // SAFETY: the pool reads a segment only below the bytes it has written.
-        let pa = unsafe { pmm::alloc_contiguous_aligned_uninit(bytes / PAGE_SIZE, PAGE_SIZE) }.ok()?;
-        NonNull::new(addr::phys_to_virt(pa.as_usize()) as *mut u8)
+    /// Not zeroed: the pool reads a segment only below the bytes it has written.
+    fn alloc(&self, bytes: usize) -> Option<&'static mut [u8]> {
+        NewFrames::run(bytes / PAGE_SIZE, PAGE_SIZE).ok().map(NewFrames::leak)
     }
 
-    fn free(&self, p: NonNull<u8>, bytes: usize) {
-        let base = addr::virt_to_phys(p.as_ptr() as usize);
-        for i in 0..bytes / PAGE_SIZE {
-            pmm::free_page(PhysAddr::new(base + i * PAGE_SIZE));
-        }
+    fn free(&self, seg: &'static mut [u8]) {
+        pmm::free_bytes(seg);
     }
 }
 
@@ -291,6 +288,79 @@ pub fn swap_attach(dev: &'static dyn swap::SwapDev, area_sectors: u64, key: &[u8
     slots
 }
 
+/// Attach the extents an azvol mount handed over, the boot's one caller. The key is drawn here, once per attach: a re-attach after [`swap_detach_extents`] restarts the nonce, so a key from an earlier attach would repeat every counter block.
+pub fn swap_attach_extents<const N: usize, I: swap_extents::RunIo + 'static>(
+    grant: Option<&swap_extents::Grant>,
+    ext: &dyn swap_extents::Extents,
+    area: &'static swap_extents::RunsDev<N, I>,
+    draw: fn(&mut [u8; 32]) -> bool,
+    policy: swap::Policy,
+) -> Result<usize, swap_extents::AttachError> {
+    use swap_extents::AttachError;
+    if !zpool::SWAP {
+        return Err(AttachError::Off);
+    }
+    if swap_on() {
+        return Err(AttachError::Busy);
+    }
+    let sectors = swap_extents::load(grant, ext, area)?;
+    let first = SWAP.lock().0.is_none();
+    let r = if first {
+        let mut key = [0u8; 32];
+        if !draw(&mut key) {
+            area.clear();
+            return Err(AttachError::NoKey);
+        }
+        let slots = swap::slots_for(sectors, zpool::SEGMENT_BYTES, zpool::SWAP_SEGMENTS);
+        let r = if slots != 0 && with_pool(|p| p.swap_attach(slots)) {
+            SWAP.lock().0 = Some(swap::Swap::new(area, policy, &key));
+            Ok(slots)
+        } else {
+            Err(AttachError::Busy)
+        };
+        azos_crypto::ct::secure_zero(&mut key);
+        r
+    } else {
+        swap::swap_reattach(&PoolLock, &SwapLock, area, sectors, &|k| draw(k)).map_err(|()| AttachError::Busy)
+    };
+    match r {
+        Ok(_) => SWAP_ON.store(true, Ordering::Release),
+        Err(_) => area.clear(),
+    }
+    r
+}
+
+/// Give the extents back. Segments in flight end first (`idle` runs between looks and says whether to look again), then `release` runs. `Err(InUse)`: a segment is parked in the area; no step was stopped, or the writing steps stopped for the wait are on again.
+pub fn swap_detach_extents<const N: usize, I: swap_extents::RunIo>(
+    area: &swap_extents::RunsDev<N, I>,
+    idle: &dyn Fn() -> bool,
+    release: &dyn Fn(),
+) -> Result<(), swap::DetachError> {
+    if !zpool::SWAP || SWAP.lock().0.is_none() {
+        return Err(swap::DetachError::NotAttached);
+    }
+    swap::swap_detach(&PoolLock, &SwapLock, idle, &|| {
+        SWAP_ON.store(false, Ordering::Release);
+        area.clear();
+        release();
+    })
+}
+
+/// A suspend is taking the swap device down: no step touches it from here until [`swap_release`], and the ones on it have ended (`idle` runs between looks and says whether to look again). `false`: `idle` gave up and swap is not held.
+pub fn swap_hold(idle: &dyn Fn() -> bool) -> bool {
+    if !zpool::SWAP || SWAP.lock().0.is_none() {
+        return true;
+    }
+    swap::swap_hold(&SwapLock, idle)
+}
+
+/// The device is back: the page-ins that waited go on.
+pub fn swap_release() {
+    if zpool::SWAP && SWAP.lock().0.is_some() {
+        swap::swap_release(&SwapLock);
+    }
+}
+
 /// `Err(Busy)` leaves the pool untouched. The device wait holds no lock.
 fn swap_out(rt_hart: bool, max_segments: u32, done: &dyn Fn() -> bool) -> Result<swap::SwapRecord, swap::SwapError> {
     if rt_hart {
@@ -345,17 +415,18 @@ fn retag(key: usize, va: usize, from: PageMarker, to: PageMarker, gen: u32) -> b
 /// failure is the faulting task's: the page is not replaced by zeros. A step
 /// of the same kind in flight (`Busy`) is waited for, with no lock held, on
 /// the count of steps that have ended: it cannot be missed (the count is read
-/// before the attempt, and the sleep tests it).
+/// before the attempt, and the sleep tests it). A page-in that meets a running
+/// detach (`Busy`) waits the same way: it is never failed for it.
 fn swap_bring_in(obj: u64, pg: u64) -> KResult<()> {
     if !zpool::SWAP {
         return Ok(());
     }
-    let Some(sw) = with_pool(|p| p.swapped(obj, pg)) else { return Ok(()) };
-    if !SWAP_ON.load(Ordering::Acquire) {
-        return Err(KernelError::IoError);
-    }
     loop {
         let seen = SWAP_STEPS.load(Ordering::Acquire);
+        let Some(sw) = with_pool(|p| p.swapped(obj, pg)) else { return Ok(()) };
+        if !SWAP_ON.load(Ordering::Acquire) {
+            return Err(KernelError::IoError);
+        }
         match swap::swap_in(&PoolLock, &SwapLock, &PmmBacking, &sw) {
             Err(swap::SwapError::Busy) => SWAP_WAIT.wait_if_for(azos_sync::waitstat::Site::PagerSwap, || SWAP_STEPS.load(Ordering::Acquire) == seen),
             r => return r.map_err(|_| KernelError::IoError),
@@ -402,16 +473,6 @@ fn with_codec<R>(f: impl FnOnce(&zpool::Codec) -> R) -> Result<R, zpool::Error> 
     ZCODEC.lock().as_ref().map(f).ok_or(zpool::Error::NoKey)
 }
 
-/// The bytes of a frame the caller owns (or, for the store, that no thread can
-/// write: the reclaimer has unmapped it).
-///
-/// # Safety
-/// `f` is a page-allocator frame no one else accesses for `'a`.
-unsafe fn frame_bytes<'a>(f: PhysAddr) -> &'a mut [u8] {
-    // SAFETY: the direct map covers every frame; exclusivity is the caller's.
-    unsafe { core::slice::from_raw_parts_mut(addr::phys_to_virt(f.as_usize()) as *mut u8, PAGE_SIZE) }
-}
-
 /// Compress `frame` into the pool, charged to Domain slot `owner`. The caller
 /// keeps the page unreachable until this returns, or a fault could install a
 /// zero page. `Ok((bytes, gen))`; the caller publishes the marker. `Full` does
@@ -427,11 +488,11 @@ fn zpool_store_at(owner: usize, obj: u64, pg: u64, frame: PhysAddr) -> Result<(u
         return Err(zpool::Error::Disabled);
     }
     init_codec()?;
-    // SAFETY: the staging page is never read before `pack` writes what is read.
-    let scratch = unsafe { pmm::alloc_page_uninit() }.map_err(|_| zpool::Error::Full)?;
-    // SAFETY: the staging frame is ours; the source frame is out of the table
-    // and shot down (above).
-    let (page, buf) = unsafe { (&*frame_bytes(frame), frame_bytes(scratch)) };
+    // The staging page: `pack` writes what is read of it.
+    let mut scratch = NewFrames::one().map_err(|_| zpool::Error::Full)?;
+    let buf = scratch.bytes();
+    // SAFETY: a frame of the direct map that is out of the table and shot down (above), so no thread writes it.
+    let page = unsafe { core::slice::from_raw_parts(addr::phys_to_virt(frame.as_usize()) as *const u8, PAGE_SIZE) };
     let r = with_codec(|c| c.pack(page, buf)).and_then(|r| r).and_then(|packed| match packed {
         Packed::Skip => Err(zpool::Error::Incompressible),
         Packed::Fill(w) => with_pool(|p| p.insert_fill(owner, obj, pg, w).map(|()| (0, p.gen_of(obj, pg)))),
@@ -442,9 +503,9 @@ fn zpool_store_at(owner: usize, obj: u64, pg: u64, frame: PhysAddr) -> Result<(u
     // The staging page holds ciphertext, except after a skip: the coder wrote
     // part of the plaintext stream before giving up.
     if r == Err(zpool::Error::Incompressible) {
-        pmm::zero_frame(scratch);
+        scratch.zero();
     }
-    pmm::free_page(scratch);
+    drop(scratch);
     // The entry was just inserted under the lock, by the only thread that
     // stores this key: it is there.
     r.and_then(|(n, gen)| gen.map(|g| (n, g)).ok_or(zpool::Error::Corrupt))
@@ -496,23 +557,14 @@ fn zpool_restore_once(obj: u64, pg: u64, kind: PageMarker, gen: Option<u32>) -> 
     if kind == PageMarker::Swapped {
         swap_bring_in(obj, pg)?;
     }
-    let alloc = || match unsafe { pmm::alloc_page_uninit() } {
+    let alloc = || match NewFrames::one() {
         // The allocator ran dry: reservations hold frames no page uses yet.
-        Err(KernelError::OutOfMemory) if resv::ENABLED && reclaim_reservation() => unsafe { pmm::alloc_page_uninit() },
+        Err(KernelError::OutOfMemory) if resv::ENABLED && reclaim_reservation() => NewFrames::one(),
         r => r,
     };
-    // SAFETY (both): every byte of the frame is written below before anything
-    // reads it, and on any failure the frame is freed unseen.
-    let dst = alloc()?;
-    let scratch = match alloc() {
-        Ok(f) => f,
-        Err(e) => {
-            pmm::free_page(dst);
-            return Err(e);
-        }
-    };
-    // SAFETY: both frames are ours alone until freed or returned.
-    let (page, buf) = unsafe { (frame_bytes(dst), frame_bytes(scratch)) };
+    // Every byte of the page is written below before it is returned.
+    let (mut dst, mut scratch) = (alloc()?, alloc()?);
+    let (page, buf) = (dst.bytes(), scratch.bytes());
     let restored = match with_pool(|p| match gen {
         Some(g) => p.fetch_named(obj, pg, g, buf),
         None => p.fetch_current(obj, pg, buf),
@@ -527,7 +579,7 @@ fn zpool_restore_once(obj: u64, pg: u64, kind: PageMarker, gen: Option<u32>) -> 
                 page[0] ^= 1;
             }
             // The decrypted stream is the page in another form.
-            pmm::zero_frame(scratch);
+            scratch.zero();
             r.map(|()| Some((g, o)))
         }
         // Its segment is out in swap (a storm took it since the marker was
@@ -537,18 +589,17 @@ fn zpool_restore_once(obj: u64, pg: u64, kind: PageMarker, gen: Option<u32>) -> 
         Lookup::Parked | Lookup::Gone => Ok(None),
         Lookup::Wrong => Err(zpool::Error::Corrupt),
     };
-    pmm::free_page(scratch);
+    drop(scratch);
     match restored {
-        Ok(Some((g, o))) => Ok(Restored::Page(dst, g, o as usize)),
+        Ok(Some((g, o))) => Ok(Restored::Page(dst.hand_over(), g, o as usize)),
         Ok(None) => {
-            pmm::free_page(dst);
+            drop(dst);
             Ok(if zpool::SWAP && with_pool(|p| p.swapped(obj, pg)).is_some() { Restored::Again } else { Restored::Gone })
         }
         Err(_) => {
             // A pool entry that does not decode, or is not the one the marker
             // names: the page is lost, and the task that touched it dies as it
             // does for any unresolved fault.
-            pmm::free_page(dst);
             Err(KernelError::InvalidArg)
         }
     }
@@ -617,9 +668,15 @@ fn zpool_dup(parent: usize, child: usize) -> Result<(), zpool::Error> {
 #[path = "pager_reclaim.rs"]
 mod pager_reclaim;
 pub use pager_reclaim::*;
+#[path = "pager_compact.rs"]
+mod pager_compact;
+pub use pager_compact::*;
 #[path = "pager_fault.rs"]
 mod pager_fault;
 pub use pager_fault::*;
 #[path = "pager_ops.rs"]
 mod pager_ops;
 pub use pager_ops::*;
+#[path = "pager_seal.rs"]
+mod pager_seal;
+pub use pager_seal::*;

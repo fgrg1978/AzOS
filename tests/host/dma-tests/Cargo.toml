@@ -13,6 +13,7 @@ azos_dma = { path = "../../../crates/drivers/dma" }
 
 [features]
 map-failed-frees-canary = ["azos_dma/map-failed-frees-canary"]
+alloc-below-loop-canary = ["azos_dma/alloc-below-loop-canary"]
 ir-assumed-canary = ["azos_dma/ir-assumed-canary"]
 write-no-sync-canary = ["azos_dma/write-no-sync-canary"]
 owned-keep-mapped-canary = ["azos_dma/owned-keep-mapped-canary"]

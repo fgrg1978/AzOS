@@ -260,24 +260,26 @@ pub fn ladder() -> &'static Ladder {
     }
 }
 
-/// `line` belongs to this CPU alone, so the wait ends only on an interrupt.
+/// Until a store to `word` or an interrupt, unless the word no longer holds `expected` once it is monitored.
 /// `sti; mwait` retires `mwait` before an interrupt is delivered. ECX[0] returns at once if one is already pending.
 #[cfg(target_arch = "x86_64")]
-pub fn enter(wait: Wait, hint: u8, line: *const u8) {
-    let hint = hint as u32;
+pub fn enter_while(wait: Wait, hint: u8, word: &core::sync::atomic::AtomicU32, expected: u32) {
+    let (hint, line) = (hint as u32, word.as_ptr());
     // SAFETY: `monitor`/`mwait` (`monitorx`/`mwaitx`) at CPL0 on a CPU the
     // ladder says has them; `cli`/`sti` bracket the arming and `IF` is set
     // again on exit, as the caller had it. No memory is touched.
     unsafe {
         match wait {
             Wait::Mwait => core::arch::asm!(
-                "cli", "xor ecx, ecx", "xor edx, edx", "monitor", "mov eax, {h:e}", "mov ecx, 1", "sti", "mwait",
-                h = in(reg) hint, inout("rax") line => _, out("ecx") _, out("edx") _,
+                "cli", "xor ecx, ecx", "xor edx, edx", "monitor", "cmp dword ptr [rax], {e:e}", "mov eax, {h:e}", "mov ecx, 1",
+                "jne 2f", "sti", "mwait", "2: sti",
+                h = in(reg) hint, e = in(reg) expected, inout("rax") line => _, out("ecx") _, out("edx") _,
                 options(nostack),
             ),
             Wait::Mwaitx => core::arch::asm!(
-                "cli", "xor ecx, ecx", "xor edx, edx", "monitorx", "mov eax, {h:e}", "mov ecx, 1", "sti", "mwaitx",
-                h = in(reg) hint, inout("rax") line => _, out("ecx") _, out("edx") _,
+                "cli", "xor ecx, ecx", "xor edx, edx", "monitorx", "cmp dword ptr [rax], {e:e}", "mov eax, {h:e}", "mov ecx, 1",
+                "jne 2f", "sti", "mwaitx", "2: sti",
+                h = in(reg) hint, e = in(reg) expected, inout("rax") line => _, out("ecx") _, out("edx") _,
                 options(nostack),
             ),
         }

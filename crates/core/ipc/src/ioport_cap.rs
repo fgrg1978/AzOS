@@ -5,9 +5,6 @@
 
 use azos_decision::{Rule, Verdict};
 
-/// Third word of `Rule::Ring3Dma` for a port range over a bus-master I/O BAR or the ISA DMA controllers.
-pub const WHY_IOPORT: u64 = 5;
-
 /// Record id for the ISA DMA ports. They have no hardware-bus handle.
 pub const ISA_DMA_DEVICE: u32 = u32::MAX;
 
@@ -26,10 +23,10 @@ pub fn ioport_resolve(spec: &str, perms: CapPerms, ports: u32) -> Option<u32> {
     azos_abi::cap::ioport_range(first, count)
 }
 
-/// Record a refused open of `first..=last`: bus master `dev` is a kernel driver's (`Rule::Ring3Dma`, why 5).
+/// Record a refused open of `first..=last`: bus master `dev` is a kernel driver's (`Rule::Ring3Dma`).
 pub fn record_open_refusal(tid: u32, dev: u32, first: u16, last: u16) {
     if !cfg!(feature = "ioport-open-silent-canary") {
-        azos_decision::record(Rule::Ring3Dma, Verdict::Refuse, dev, [u64::from(tid), u64::from(first) | u64::from(last) << 16, WHY_IOPORT]);
+        azos_decision::numbers::record_ring3_dma(Verdict::Refuse, dev, tid, u64::from(first) | u64::from(last) << 16, azos_decision::numbers::DmaWhy::Ports);
     }
 }
 
@@ -55,7 +52,7 @@ pub fn ioport_grant_in(
     // Writing a bus master's I/O BAR points it at memory. Every master in the range is asked, plus the ISA DMA ports ([`ISA_DMA_DEVICE`]).
     let range_word = u64::from(first) | u64::from(last) << 16;
     if !cfg!(feature = "ioport-master-canary") {
-        let ask = |dev: u32, ring3_device: bool| crate::mmio_cap::master_window_ok(dev, ring3_device, tid, range_word, WHY_IOPORT);
+        let ask = |dev: u32, ring3_device: bool| crate::mmio_cap::master_window_ok(dev, ring3_device, tid, range_word, azos_decision::numbers::DmaWhy::Ports);
         if azos_arch_api::ioport::isa_dma_over(first, last) && !ask(ISA_DMA_DEVICE, true) {
             return None;
         }

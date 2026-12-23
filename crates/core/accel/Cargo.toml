@@ -31,3 +31,6 @@ device-mem-canary = []
 azos_abi = { path = "../abi" }
 azos_decision = { path = "../decision" }
 azos_rings = { path = "../rings" }
+
+[lints]
+workspace = true

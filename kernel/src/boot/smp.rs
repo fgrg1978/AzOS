@@ -5,6 +5,7 @@
 
 use crate::*;
 use azos_arch::{ArchEntry, Cpu, Interrupts, ARCH};
+use azos_decision::numbers::CpuFact;
 use azos_sched::topo::{self, CpuRaw, Level};
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -18,7 +19,12 @@ const _: () = assert!(azos_limits::NR_CPUS <= topo::MAX_CPUS);
 static COMMITTED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// A CPU left offline: the fact that differs + 1, and its value on that CPU.
 static REFUSED: [[AtomicU64; 2]; azos_limits::NR_CPUS as usize] = [const { [const { AtomicU64::new(0) }; 2] }; azos_limits::NR_CPUS as usize];
-const FACTS: [&str; 3] = ["ASID bits", "a value that must be equal", "a selected feature"];
+/// What a CPU is compared by, in [`COMMITTED`]'s order.
+const FACTS: [(CpuFact, &str); 3] = [
+    (CpuFact::AsidBits, "ASID bits"),
+    (CpuFact::MustBeEqual, "a value that must be equal"),
+    (CpuFact::SelectedFeature, "a selected feature"),
+];
 
 /// Boot CPU, before it starts any other.
 pub(crate) fn commit_boot_cpu_facts() {
@@ -65,8 +71,9 @@ pub(crate) fn report_refused_cpus() {
         if fact != 0 {
             let (i, value) = (fact as usize - 1, slot[1].load(Ordering::Relaxed));
             let boot = COMMITTED[i].load(Ordering::Acquire);
-            azos_records::kerr!("[SMP] CPU {} refused: {} differs from the boot CPU ({:#x}, boot {:#x}): it stays offline", cpu, FACTS[i], value, boot);
-            azos_decision::record(azos_decision::Rule::CpuRefused, azos_decision::Verdict::Refuse, cpu as u32, [i as u64, boot, value]);
+            let (fact, name) = FACTS[i];
+            azos_records::kerr!("[SMP] CPU {} refused: {} differs from the boot CPU ({:#x}, boot {:#x}): it stays offline", cpu, name, value, boot);
+            azos_decision::numbers::record_cpu_refused(azos_decision::Verdict::Refuse, cpu as u32, fact, boot, value);
             refused += 1;
         }
     }
@@ -107,6 +114,7 @@ pub(crate) fn secondary_hw_init(hart_id: usize) {
     ARCH_ENTRY.secondary_tlb_online(hart_id);
     ARCH_ENTRY.secondary_timer_init(hart_id);
     ARCH_ENTRY.secondary_publish_online(hart_id);
+    let _ = azos_irq::managed::settle_online();
 }
 
 /// `reg` is the hart id (riscv64), the MPIDR (aarch64) or the APIC id (x86). `None` when disabled or past `NR_CPUS`.
@@ -174,6 +182,7 @@ pub(crate) fn install_topology(num_cpus: usize, dtb_ptr: usize) {
     let n = num_cpus.min(topo::MAX_CPUS);
     let mut raw = [CpuRaw::UNKNOWN; topo::MAX_CPUS];
     let source = firmware_labels(n, dtb_ptr, &mut raw);
+    super::numa::place_cpus(n, |cpu, node| raw[cpu].node = node as u32);
     let built = topo::build(&raw[..n], source);
     topo::install(&built);
     if canary!("asym-capacity-flat") {
@@ -184,11 +193,11 @@ pub(crate) fn install_topology(num_cpus: usize, dtb_ptr: usize) {
     for level in Level::ALL {
         let (groups, lo, hi) = topo::summary(level);
         // The lowest CPU in a mask names that group.
-        let mut shown = [0u64; SHOWN_GROUPS];
+        let mut shown = [topo::Mask::EMPTY; SHOWN_GROUPS];
         let mut k = 0;
         for cpu in 0..topo::installed() {
             let m = topo::mask(level, cpu);
-            if m.trailing_zeros() as usize == cpu && k < SHOWN_GROUPS {
+            if m.first() == Some(cpu) && k < SHOWN_GROUPS {
                 shown[k] = m;
                 k += 1;
             }

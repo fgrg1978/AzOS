@@ -117,8 +117,8 @@ config IPC_CALL_BUDGET_ENFORCE
     help
       crates/core/sched/src/rt.rs (the dispatch tail and the proxy walk),
       crates/core/sched-core/src/rt_core.rs (CallMeter). A passive server declares
-      the time one call may spend on a borrowed reservation (donate_budget_us of its
-      topology row; call_budget_us stays the budget admission and placement read) and, while
+      the time one call may spend on a borrowed reservation (call_budget_us of its
+      topology row, the same number a call with a deadline is admitted against) and, while
       it works on a call with a deadline, runs on its caller's reservation
       (proxy execution). The scheduler meters each such call: every run of the
       server on the caller's reservation is added to the call's total, the
@@ -134,6 +134,55 @@ config IPC_CALL_BUDGET_ENFORCE
       Cost: RAM per task slot (the meter), and a few instructions in the
       dispatch tail while a proxy runs on a reservation; none for a task
       without one. No instruction on the register-form call path.
+
+config IORING_SQPOLL
+    bool "io_ring: a kernel task may poll the submission queue"
+    default n
+    help
+      crates/core/ipc/src/io_ring/sqpoll.rs, crates/core/syscall/src/ioring_sqpoll.rs.
+      y: an owner whose topology row declares `sqpoll_idle_ms` can ask for a
+      kernel task that takes its entries without a system call
+      (OP_SQPOLL_START). The task keeps a hart busy while entries arrive and
+      for the idle time after, needs a second hart, and runs entries with the
+      owner's authority at a moment the owner does not choose.
+      n: OP_SQPOLL_START completes Unsupported, a row's idle time is refused
+      with a line at boot, and the poller is not in the kernel.
+      Off until a program of the base system needs it. The vsbench lane
+      `sqpoll` needs it on.
+
+config IORING_REGBUFS
+    bool "io_ring: buffers registered once and named by index"
+    default n
+    help
+      crates/core/ipc/src/io_ring/regbuf.rs. y: OP_BUF_REGISTER pins a range of
+      a memory object under an index (IORING_MAX_REGBUFS per ring), and
+      SQE_F_FIXED makes a file or socket entry use it instead of the 2 KiB data
+      buffer of the ring page.
+      n: both opcodes complete Unsupported and the flag is refused Invalid; the
+      data buffer is the only memory an entry can name.
+      Off until a program of the base system needs it. The vsbench lane
+      `ioring-rfix` needs it on.
+
+config IORING_BLOCK_OWN_DEADLINE
+    bool "io_ring: a ring's own deadline orders its block requests"
+    depends on IORING_ASYNC && IPC_DEADLINE_CHAIN
+    default y if SECURITY_SEPARATION_STATIC
+    default n
+    help
+      crates/core/syscall/src/ioring_ops.rs (block_due). A queued OP_BLOCK_READ
+      or OP_BLOCK_WRITE takes a start-by time to the block queue, which starts
+      earlier ones first (BLK_IOSCHED) and never starts a late one. The ceiling
+      of the call the ring's owner is serving always counts: the kernel keeps
+      it, and the owner cannot write it.
+      y: the deadline the owner writes in its own ring page (DEADLINE) counts
+      too, the sooner of the two. Any task that owns a ring can then have its
+      requests started before those of every task that asks for nothing, by
+      writing a near deadline. Meant for a machine whose tasks are all signed
+      and placed by one integrator, which is the default for static separation.
+      n: the page's deadline only stops an entry that is already late when its
+      pass reaches it; it gives no place in the queue.
+
+      Cost: none.
 
 config IPC_LABELS
     bool "IPC: provenance labels, and the effect gate's meet over them"

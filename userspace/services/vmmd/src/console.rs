@@ -184,10 +184,6 @@ impl<T: Term> Console<T> {
     fn transmit(&mut self, vqs: &mut [Virtq; MAX_QUEUES], mem: &mut dyn GuestMem) -> Result<bool, VqError> {
         let mut any = false;
         let mut buf = [0u8; CHUNK];
-        // A queue the driver turned off takes its half-sent chain with it.
-        if !vqs[1].ready {
-            self.tx = None;
-        }
         self.more = false;
         let mut chains = if cfg!(feature = "canary-vmmd-pass-unbounded") { u32::MAX } else { vqs[1].num as u32 };
         let mut bytes = if cfg!(feature = "canary-vmmd-pass-unbounded") { u64::MAX } else { TX_PASS_BYTES };
@@ -281,6 +277,13 @@ impl<T: Term> Device for Console<T> {
 
     fn busy(&self) -> bool {
         self.more
+    }
+
+    /// Only output parks a chain. Input waits as bytes of the host's.
+    fn disable_queue(&mut self, queue: usize) {
+        if queue == 1 {
+            self.reset();
+        }
     }
 
     fn reset(&mut self) {

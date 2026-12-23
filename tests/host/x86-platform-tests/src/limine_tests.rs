@@ -10,6 +10,11 @@ const LINK_VIRT: u64 = 0xffff_ffff_8010_0000;
 const KB: u64 = 1024;
 const MB: u64 = 1024 * KB;
 
+fn parse<M: VirtMem>(m: &M, r: &Responses, link_virt: u64) -> Result<lm::Snapshot, Error> {
+    let mut s = lm::Snapshot::EMPTY;
+    lm::parse_into(m, r, link_virt, &mut s).map(|()| s)
+}
+
 /// Loader memory: a byte image at a virtual base.
 struct Mem {
     base: u64,
@@ -130,7 +135,7 @@ fn good() -> (Mem, Responses) {
 #[test]
 fn a_complete_set_of_responses_parses() {
     let (m, r) = good();
-    let s = lm::parse(&m, &r, LINK_VIRT).unwrap();
+    let s = parse(&m, &r, LINK_VIRT).unwrap();
     assert_eq!(s.loaded_revision, 3);
     assert_eq!(s.hhdm, HHDM);
     assert_eq!((s.kernel_phys, s.kernel_virt), (0x3f00_0000, LINK_VIRT));
@@ -145,7 +150,8 @@ fn a_complete_set_of_responses_parses() {
     assert_eq!(fb.bytes(), 4096 * 768);
     let smp = s.smp.unwrap();
     assert_eq!((smp.bsp_lapic_id, smp.x2apic, smp.count), (0, false, 3));
-    assert_eq!(&smp.lapic_ids[..3], &[0, 2, 4]);
+    assert_eq!(smp.listed(), &[0, 2, 4]);
+    assert_eq!(smp.over_limit(), 0);
     assert_eq!(s.modules(), &[(0x3f10_0000, 0x1_2345), (0x3f18_0000, 0x200)]);
 }
 
@@ -162,7 +168,7 @@ fn the_base_revision_handshake() {
 fn an_unsupported_base_revision_refuses_everything() {
     let (m, mut r) = good();
     r.base_revision = [lm::BASE_REVISION_MAGIC[0], lm::BASE_REVISION_MAGIC[1], 3];
-    assert_eq!(lm::parse(&m, &r, LINK_VIRT).unwrap_err(), Error::UnsupportedRevision);
+    assert_eq!(parse(&m, &r, LINK_VIRT).unwrap_err(), Error::UnsupportedRevision);
 }
 
 #[test]
@@ -170,20 +176,20 @@ fn the_required_responses_are_required() {
     let (m, r) = good();
     let mut x = r;
     x.memmap = 0;
-    assert_eq!(lm::parse(&m, &x, LINK_VIRT).unwrap_err(), Error::NoMemmap);
+    assert_eq!(parse(&m, &x, LINK_VIRT).unwrap_err(), Error::NoMemmap);
     let mut x = r;
     x.hhdm = 0;
-    assert_eq!(lm::parse(&m, &x, LINK_VIRT).unwrap_err(), Error::NoHhdm);
+    assert_eq!(parse(&m, &x, LINK_VIRT).unwrap_err(), Error::NoHhdm);
     let mut x = r;
     x.kernel_address = 0;
-    assert_eq!(lm::parse(&m, &x, LINK_VIRT).unwrap_err(), Error::NoKernelAddress);
+    assert_eq!(parse(&m, &x, LINK_VIRT).unwrap_err(), Error::NoKernelAddress);
 }
 
 #[test]
 fn the_optional_responses_are_optional() {
     let (m, r) = good();
     let x = Responses { framebuffer: 0, rsdp: 0, smbios: 0, smp: 0, module: 0, ..r };
-    let s = lm::parse(&m, &x, LINK_VIRT).unwrap();
+    let s = parse(&m, &x, LINK_VIRT).unwrap();
     assert!(s.fb.is_none() && s.smp.is_none());
     assert_eq!((s.rsdp, s.smbios32, s.smbios64), (0, 0, 0));
 }
@@ -192,36 +198,36 @@ fn the_optional_responses_are_optional() {
 fn a_kernel_loaded_at_another_virtual_address_is_refused() {
     let (mut m, r) = good();
     m.u64(r.kernel_address + 16, LINK_VIRT + 0x20_0000); // slid up
-    assert_eq!(lm::parse(&m, &r, LINK_VIRT).unwrap_err(), Error::KernelMoved);
+    assert_eq!(parse(&m, &r, LINK_VIRT).unwrap_err(), Error::KernelMoved);
     m.u64(r.kernel_address + 16, LINK_VIRT - 0x20_0000); // or far below
-    assert_eq!(lm::parse(&m, &r, LINK_VIRT).unwrap_err(), Error::KernelMoved);
+    assert_eq!(parse(&m, &r, LINK_VIRT).unwrap_err(), Error::KernelMoved);
 }
 
 #[test]
 fn the_image_physical_address_follows_the_loaders_base() {
     let (mut m, r) = good();
-    assert_eq!(lm::parse(&m, &r, LINK_VIRT).unwrap().image_phys, 0x3f00_0000);
+    assert_eq!(parse(&m, &r, LINK_VIRT).unwrap().image_phys, 0x3f00_0000);
     // Headers ahead of the first section: the base is one page below the
     // link address, so the link address sits one page above the base.
     m.u64(r.kernel_address + 16, LINK_VIRT - 0x1000);
-    assert_eq!(lm::parse(&m, &r, LINK_VIRT).unwrap().image_phys, 0x3f00_1000);
+    assert_eq!(parse(&m, &r, LINK_VIRT).unwrap().image_phys, 0x3f00_1000);
 }
 
 #[test]
 fn a_memory_map_pointing_nowhere_is_refused() {
     let (mut m, r) = good();
     m.u64(r.memmap + 0x100, 0);
-    assert_eq!(lm::parse(&m, &r, LINK_VIRT).unwrap_err(), Error::Bad("memmap entry pointer"));
+    assert_eq!(parse(&m, &r, LINK_VIRT).unwrap_err(), Error::Bad("memmap entry pointer"));
     let (mut m, r) = good();
     m.u64(r.memmap + 0x100, 0x1000); // below the loader memory
-    assert_eq!(lm::parse(&m, &r, LINK_VIRT).unwrap_err(), Error::Bad("memmap entry"));
+    assert_eq!(parse(&m, &r, LINK_VIRT).unwrap_err(), Error::Bad("memmap entry"));
     let (mut m, r) = good();
     m.u64(r.memmap + 8, lm::MAX_MMAP as u64 + 1);
-    assert_eq!(lm::parse(&m, &r, LINK_VIRT).unwrap_err(), Error::Bad("memmap entry count"));
+    assert_eq!(parse(&m, &r, LINK_VIRT).unwrap_err(), Error::Bad("memmap entry count"));
     let (mut m, r) = good();
     m.u64(r.memmap + 0x400, 0x1000);
     m.u64(r.memmap + 0x400 + 8, u64::MAX); // an entry that wraps the address space
-    assert_eq!(lm::parse(&m, &r, LINK_VIRT).unwrap_err(), Error::Bad("memmap entry wraps"));
+    assert_eq!(parse(&m, &r, LINK_VIRT).unwrap_err(), Error::Bad("memmap entry wraps"));
 }
 
 #[test]
@@ -231,13 +237,13 @@ fn the_rsdp_is_physical_whichever_way_the_loader_reports_it() {
     assert_eq!(lm::normalize_pa(0, HHDM), 0, "no table stays none");
     let (mut m, r) = good();
     m.u64(r.rsdp + 8, HHDM + 0xe_1000);
-    assert_eq!(lm::parse(&m, &r, LINK_VIRT).unwrap().rsdp, 0xe_1000);
+    assert_eq!(parse(&m, &r, LINK_VIRT).unwrap().rsdp, 0xe_1000);
 }
 
 #[test]
 fn the_memory_map_becomes_the_e820_the_platform_reads() {
     let (m, r) = good();
-    let s = lm::parse(&m, &r, LINK_VIRT).unwrap();
+    let s = parse(&m, &r, LINK_VIRT).unwrap();
     let mut out = [MemEntry::default(); bootinfo::MAX_MEM_ENTRIES];
     let (n, dropped) = lm::to_e820(s.memmap(), &mut out);
     assert_eq!(dropped, 0);
@@ -291,7 +297,7 @@ fn a_gap_between_same_type_ranges_is_not_merged_over() {
 fn fb_mut(f: impl FnOnce(&mut Mem, u64)) -> Result<lm::Snapshot, Error> {
     let (mut m, r) = good();
     f(&mut m, B + 0x380);
-    lm::parse(&m, &r, LINK_VIRT)
+    parse(&m, &r, LINK_VIRT)
 }
 
 #[test]
@@ -321,7 +327,7 @@ fn a_bad_framebuffer_is_dropped_and_the_boot_goes_on() {
 fn zero_framebuffers_is_not_an_error() {
     let (mut m, r) = good();
     m.u64(r.framebuffer + 8, 0);
-    let s = lm::parse(&m, &r, LINK_VIRT).unwrap();
+    let s = parse(&m, &r, LINK_VIRT).unwrap();
     assert!(s.fb.is_none() && s.fb_error.is_none() && s.fb_count == 0);
 }
 
@@ -330,15 +336,34 @@ fn the_smp_response_reports_the_cpus_and_the_x2apic_mode() {
     let (mut m, r) = good();
     m.u32(r.smp + 8, 1);
     m.u32(r.smp + 12, 4);
-    let smp = lm::parse(&m, &r, LINK_VIRT).unwrap().smp.unwrap();
+    let smp = parse(&m, &r, LINK_VIRT).unwrap().smp.unwrap();
     assert!(smp.x2apic);
     assert_eq!(smp.bsp_lapic_id, 4);
     // A broken CPU pointer drops the SMP answer, not the boot.
     let (mut m, r) = good();
     m.u64(B + 0x3e0 + 8, 0);
-    let s = lm::parse(&m, &r, LINK_VIRT).unwrap();
+    let s = parse(&m, &r, LINK_VIRT).unwrap();
     assert!(s.smp.is_none());
     assert_eq!(s.smp_error, Some("smp cpu pointer"));
+}
+
+#[test]
+fn smp_past_ceiling_counted_unread() {
+    let (mut m, r) = good();
+    let n = lm::MAX_CPUS as u64 + 1;
+    let (arr, info) = (B + 0x4000, B + 0x4000 + 8 * n);
+    m.bytes.resize((0x4000 + 16 * n + 8) as usize, 0);
+    m.u64(r.smp + 16, n);
+    m.u64(r.smp + 24, arr);
+    // The CPU past the ceiling keeps a null pointer: reading it would drop the answer.
+    for i in 0..n - 1 {
+        m.u64(arr + 8 * i, info + 8 * i);
+        m.u32(info + 8 * i + 4, 1000 + i as u32);
+    }
+    let smp = parse(&m, &r, LINK_VIRT).unwrap().smp.unwrap();
+    assert_eq!((smp.count, smp.over_limit()), (n, 1));
+    assert_eq!(smp.listed().len(), lm::MAX_CPUS);
+    assert!(smp.listed().iter().enumerate().all(|(i, &id)| id == 1000 + i as u32));
 }
 
 #[test]
@@ -354,18 +379,18 @@ fn the_module_response_lists_the_files_and_a_bad_one_drops_only_itself() {
         m.u64(file + 16, 0x1000);
     }
     m.u64(r.module + 16, B + 0x3100);
-    let s = lm::parse(&m, &r, LINK_VIRT).unwrap();
+    let s = parse(&m, &r, LINK_VIRT).unwrap();
     assert_eq!((s.n_modules, s.modules_dropped), (bootinfo::MAX_MODULES, 2));
     assert_eq!(s.modules()[1], (0x4000_1000, 0x1000));
     // An empty file drops the answer (no module is trusted), not the boot.
     let (mut m, r) = good();
     m.u64(B + 0x3040 + 0x40 + 16, 0);
-    let s = lm::parse(&m, &r, LINK_VIRT).unwrap();
+    let s = parse(&m, &r, LINK_VIRT).unwrap();
     assert_eq!((s.n_modules, s.module_error), (0, Some("module address or size")));
     // Zero modules is no error.
     let (mut m, r) = good();
     m.u64(r.module + 8, 0);
-    let s = lm::parse(&m, &r, LINK_VIRT).unwrap();
+    let s = parse(&m, &r, LINK_VIRT).unwrap();
     assert!(s.modules().is_empty() && s.module_error.is_none());
 }
 
@@ -483,9 +508,40 @@ fn with_efi_seed(m: &mut Mem, size: u32, bits: &[u8]) -> u64 {
     resp
 }
 
+/// Fails the test on any read of an HHDM address whose physical page the loader does not map, as the real
+/// loader's tables would fault.
+struct Guard<'a> {
+    m: &'a Mem,
+    map: Vec<MmapEntry>,
+}
+
+impl VirtMem for Guard<'_> {
+    fn read(&self, va: u64, len: usize) -> Option<&[u8]> {
+        let r = self.m.read(va, len)?;
+        assert!(lm::hhdm_covers(&self.map, va - HHDM, len as u64), "read of unmapped HHDM {va:#x}+{len}");
+        Some(r)
+    }
+}
+
 fn parse_efi(m: &Mem, resp: u64) -> lm::Snapshot {
     let (_, r) = good();
-    lm::parse(m, &Responses { efi_system_table: resp, ..r }, LINK_VIRT).unwrap()
+    let r = Responses { efi_system_table: resp, ..r };
+    let map = parse(m, &r, LINK_VIRT).unwrap().memmap().to_vec();
+    parse(&Guard { m, map }, &r, LINK_VIRT).unwrap()
+}
+
+/// The memory map with `[lo, hi)` carved out of the usable RAM as reserved.
+fn reserve(m: &mut Mem, lo: u64, hi: u64) {
+    memmap(m, B + 0x1000, &[
+        (0, 0x9_f000, lm::MEMMAP_USABLE),
+        (0x9_f000, 0x6_1000, lm::MEMMAP_RESERVED),
+        (0x10_0000, lo - 0x10_0000, lm::MEMMAP_USABLE),
+        (lo, hi - lo, lm::MEMMAP_RESERVED),
+        (hi, 0x3f00_0000 - hi, lm::MEMMAP_USABLE),
+        (0x3f00_0000, 0x20_0000, lm::MEMMAP_EXECUTABLE_AND_MODULES),
+        (0x3f20_0000, 0x10_0000, lm::MEMMAP_BOOTLOADER_RECLAIMABLE),
+        (0xfd00_0000, 0x100_0000, lm::MEMMAP_FRAMEBUFFER),
+    ]);
 }
 
 #[test]
@@ -521,7 +577,7 @@ fn empty_efi_table_no_seed() {
     m.u32(SEED_TABLE, 16);
     let s = parse_efi(&m, resp);
     assert!(s.efi_seed.is_none() && s.efi_seed_error.is_none(), "no table with the seed GUID");
-    let s = lm::parse(&m, &good().1, LINK_VIRT).unwrap();
+    let s = parse(&m, &good().1, LINK_VIRT).unwrap();
     assert!(s.efi_seed.is_none(), "no EFI system table request answered");
 }
 
@@ -536,21 +592,101 @@ fn bad_efi_table_dropped() {
     assert_eq!(s.rsdp, 0xe_0000, "the other responses still parse");
 }
 
+const UNMAPPED: Option<&str> = Some("efi table not mapped by the loader");
+
 #[test]
-fn unmappable_efi_table_not_read() {
+fn efi_tables_outside_map_unread() {
     let (mut m, _) = good();
     let resp = with_efi_seed(&mut m, 32, &[1; 32]);
     m.u64(CT + 24 + 16, 5 << 30);
-    assert_eq!(parse_efi(&m, resp).efi_seed_error, Some("efi random seed table address"));
+    assert_eq!(parse_efi(&m, resp).efi_seed_error, Some("efi random seed table"));
     m.u64(CT + 24 + 16, pa(SEED_TABLE));
     m.u64(ST + 112, 5 << 30);
-    assert!(parse_efi(&m, resp).efi_seed.is_none());
+    assert_eq!(parse_efi(&m, resp).efi_seed_error, Some("efi configuration table"));
     m.u64(ST + 112, (1 << 32) - 24);
-    let s = parse_efi(&m, resp);
-    assert!(s.efi_seed.is_none() && s.efi_seed_error.is_none(), "the entries would end above 4 GiB: not walked");
+    assert_eq!(parse_efi(&m, resp).efi_seed_error, Some("efi configuration table"));
     m.u64(ST + 112, pa(CT));
     m.u64(resp + 8, 5 << 30);
-    assert_eq!(parse_efi(&m, resp).efi_seed_error, Some("efi system table address"));
+    assert_eq!(parse_efi(&m, resp).efi_seed_error, UNMAPPED);
+}
+
+/// The boot that faulted on the first read: the system table lives in firmware memory the loader leaves unmapped.
+#[test]
+fn unmapped_system_table_no_seed() {
+    let (mut m, _) = good();
+    let resp = with_efi_seed(&mut m, 32, &[1; 32]);
+    reserve(&mut m, pa(ST), pa(SEED_TABLE) + 0x100);
+    let s = parse_efi(&m, resp);
+    assert!(s.efi_seed.is_none());
+    assert_eq!(s.efi_seed_error, UNMAPPED);
+    assert_eq!(s.rsdp, 0xe_0000, "the other responses still parse");
+}
+
+#[test]
+fn unmapped_table_field_drops_seed() {
+    let (mut m, _) = good();
+    let resp = with_efi_seed(&mut m, 32, &[1; 32]);
+    reserve(&mut m, pa(ST) + 0x70, pa(ST) + 0x100); // ConfigurationTable at 0x70
+    assert_eq!(parse_efi(&m, resp).efi_seed_error, UNMAPPED);
+}
+
+#[test]
+fn later_unmapped_table_drops_seed() {
+    let (mut m, _) = good();
+    let resp = with_efi_seed(&mut m, 32, &[1; 32]);
+    reserve(&mut m, pa(CT), pa(CT) + 0x10);
+    let s = parse_efi(&m, resp);
+    assert!((s.efi_seed.is_none(), s.efi_seed_error) == (true, Some("efi configuration table")));
+    reserve(&mut m, pa(SEED_TABLE) + 0x10, pa(SEED_TABLE) + 0x20);
+    let s = parse_efi(&m, resp);
+    assert!((s.efi_seed.is_none(), s.efi_seed_error) == (true, Some("efi random seed table")), "its bytes reach the hole");
+    reserve(&mut m, pa(SEED_TABLE) + 0x24, pa(SEED_TABLE) + 0x100);
+    assert!(parse_efi(&m, resp).efi_seed.is_some(), "a 32-byte table ends before the hole");
+}
+
+#[test]
+fn hhdm_has_four_region_types() {
+    for kind in [lm::MEMMAP_USABLE, lm::MEMMAP_BOOTLOADER_RECLAIMABLE, lm::MEMMAP_EXECUTABLE_AND_MODULES, lm::MEMMAP_FRAMEBUFFER] {
+        assert!(lm::hhdm_maps(kind), "{kind}");
+    }
+    for kind in [lm::MEMMAP_RESERVED, lm::MEMMAP_ACPI_RECLAIMABLE, lm::MEMMAP_ACPI_NVS, lm::MEMMAP_BAD_MEMORY, 8, 99] {
+        assert!(!lm::hhdm_maps(kind), "{kind}");
+    }
+}
+
+fn entry(base: u64, length: u64, kind: u64) -> MmapEntry {
+    MmapEntry { base, length, kind }
+}
+
+#[test]
+fn range_covered_by_mapped_regions() {
+    let map = [
+        entry(0x1000, 0x1000, lm::MEMMAP_USABLE),
+        entry(0x2000, 0x1000, lm::MEMMAP_BOOTLOADER_RECLAIMABLE),
+        entry(0x3000, 0x1000, lm::MEMMAP_RESERVED),
+        entry(0x4000, 0x1000, lm::MEMMAP_USABLE),
+    ];
+    assert!(lm::hhdm_covers(&map, 0x1000, 0x2000), "two adjacent mapped regions");
+    assert!(lm::hhdm_covers(&map, 0x1ff8, 16), "across the seam");
+    assert!(lm::hhdm_covers(&map, 0x1fff, 1) && lm::hhdm_covers(&map, 0x2fff, 1), "last byte of a region");
+    assert!(!lm::hhdm_covers(&map, 0x2ff8, 16), "runs into the reserved region");
+    assert!(!lm::hhdm_covers(&map, 0x3000, 1) && !lm::hhdm_covers(&map, 0x0fff, 2) && !lm::hhdm_covers(&map, 0x5000, 1));
+    assert!(!lm::hhdm_covers(&map, u64::MAX - 4, 8), "wraps");
+    assert!(lm::hhdm_covers(&map, 0x1800, 0), "empty range in a mapped region");
+    assert!(!lm::hhdm_covers(&map, 0x1000, 0x1_0000), "far past the map");
+}
+
+/// QEMU q35 + OVMF, 256 MiB: the table the VM faulted on sits in a reserved region just below 256 MiB.
+#[test]
+fn ovmf_table_address_not_covered() {
+    let map = [
+        entry(0, 0x9_f000, lm::MEMMAP_USABLE),
+        entry(0x10_0000, 0xf9e_c000 - 0x10_0000, lm::MEMMAP_USABLE),
+        entry(0xf9e_c000, 0x14000, lm::MEMMAP_RESERVED),
+        entry(0xfa0_0000, 0x600_000, lm::MEMMAP_USABLE),
+    ];
+    assert!(!lm::hhdm_covers(&map, 0x0f9e_c018, 120));
+    assert!(lm::hhdm_covers(&map, 0x0f9e_bf00, 0x100));
 }
 
 #[test]
@@ -569,12 +705,15 @@ fn entry_requests_efi_table() {
     let code: Vec<&str> = ENTRY.lines().map(|l| l.split("//").next().unwrap_or("").trim()).collect();
     let has = |s: &str| code.iter().any(|l| l.contains(s));
     assert!(has("Request::new(lm::ID_EFI_SYSTEM_TABLE)"));
-    assert!(has("efi_system_table: REQ_EFI_SYSTEM_TABLE.response(),"));
     let at = code.iter().position(|l| l.starts_with("fn hand_over_efi_seed(")).expect("the hand-over");
     let body = &code[at..at + 14];
     let store = body.iter().position(|l| l.contains("bootseed::store(&seed.bytes[..seed.len])")).expect("stored");
     let snap = body.iter().position(|l| l.contains("secure_zero(&mut seed.bytes)")).expect("snapshot copy zeroed");
     let wipe = body.iter().position(|l| l.contains("secure_zero(unsafe { core::slice::from_raw_parts_mut(table")).expect("table zeroed");
     assert!(store < snap && store < wipe);
-    assert!(has("hand_over_efi_seed(&mut snap);"));
+    let read = code.iter().position(|l| l.contains("efi_system_table: REQ_EFI_SYSTEM_TABLE.response(),")).expect("response read");
+    let parse = code.iter().position(|l| l.contains("lm::parse_into(&LiveMem, &responses, text_start, &mut h.snap)")).expect("parsed in place");
+    let handover = code.iter().position(|l| l.contains("hand_over_efi_seed(&mut h.snap);")).expect("seed handed over");
+    let tables = code.iter().position(|l| l.contains("build_tables(image_pd)")).expect("boot tables built");
+    assert!(read < parse && parse < handover && handover < tables);
 }

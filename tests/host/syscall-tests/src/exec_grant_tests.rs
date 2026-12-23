@@ -6,15 +6,22 @@
 // the one `exec-grant` record every answer leaves. The spawn and execve call
 // sites are not compiled here; what they ask is `decide`.
 
-use super::harness::serial;
-use crate::exec_grant::{decide, floor_check, held_grant, launch_grant, record, take_session_root, Basis, Refused, Site, SKIP_CHECK};
+use super::harness::{serial, table_handle, UserHandle};
+use crate::exec_grant::{
+    admit_execve, decide, floor_check, held_grant, launch_grant, record, take_session_root, Basis, OtherRow, Refused, RowAsks, RowRefusal, Site, SKIP_CHECK,
+};
 use azos_abi::error::Status;
 use azos_caps::cap::targets;
 use azos_abi::cap::CapPerms;
 use azos_decision::{Rule, Verdict};
-use azos_caps::seccomp::{package_profile, register_package_images, PackageImage};
+use azos_caps::seccomp::{package_profile, register_package_images, ImageProfile, PackageImage};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Once;
+
+/// The profile of a package's program that declares no call.
+fn whole_profile(image: &'static str, ifaces: &'static [u16]) -> ImageProfile {
+    package_profile(image, ifaces, azos_abi::package::SYSCALLS, azos_abi::package::OPS).expect("the ceiling is within itself")
+}
 
 static NEXT_TID: AtomicU32 = AtomicU32::new(0x7400_0001);
 
@@ -38,6 +45,8 @@ const PKG_A: [u8; 32] = [0xA1; 32];
 const PKG_B: [u8; 32] = [0xB2; 32];
 const PKG_LOW: [u8; 32] = [0xC3; 32];
 const MEMBER: [u8; 32] = [0x11; 32];
+/// A second program under the row `MEMBER` leads.
+const HELPER: [u8; 32] = [0x12; 32];
 const LOW: [u8; 32] = [0x77; 32];
 const STRANGER: [u8; 32] = [0x22; 32];
 /// Two versions of one service and a second service, for `node_dh` (`link_key_guards.rs`).
@@ -54,14 +63,15 @@ pub(super) const OWNER_B: [u8; 32] = [0x0B; 32];
 pub(super) fn applied() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        let table: &'static [PackageImage] = Box::leak(
+        let table = Box::leak(
             vec![
-                PackageImage { digest: MEMBER, package: PKG_A, owner: OWNER_A, below_floor: false, profile: package_profile("MEMBER.ELF", &[]) },
-                PackageImage { digest: LOW, package: PKG_LOW, owner: OWNER_A, below_floor: true, profile: package_profile("LOWPKG.ELF", &[]) },
-                PackageImage { digest: NODE_SVC_V1, package: PKG_A, owner: OWNER_A, below_floor: false, profile: package_profile(NODE_SVC, &[]) },
-                PackageImage { digest: NODE_SVC_V2, package: PKG_B, owner: OWNER_A, below_floor: false, profile: package_profile(NODE_SVC, &[]) },
-                PackageImage { digest: NODE_SVC_FOREIGN, package: PKG_B, owner: OWNER_B, below_floor: false, profile: package_profile(NODE_SVC, &[]) },
-                PackageImage { digest: NODE_OTHER, package: PKG_A, owner: OWNER_A, below_floor: false, profile: package_profile("OTHER.ELF", &[]) },
+                PackageImage { digest: MEMBER, package: PKG_A, owner: OWNER_A, below_floor: false, profile: whole_profile("MEMBER.ELF", &[]) },
+                PackageImage { digest: HELPER, package: PKG_A, owner: OWNER_A, below_floor: false, profile: whole_profile("MEMBER.ELF", &[]) },
+                PackageImage { digest: LOW, package: PKG_LOW, owner: OWNER_A, below_floor: true, profile: whole_profile("LOWPKG.ELF", &[]) },
+                PackageImage { digest: NODE_SVC_V1, package: PKG_A, owner: OWNER_A, below_floor: false, profile: whole_profile(NODE_SVC, &[]) },
+                PackageImage { digest: NODE_SVC_V2, package: PKG_B, owner: OWNER_A, below_floor: false, profile: whole_profile(NODE_SVC, &[]) },
+                PackageImage { digest: NODE_SVC_FOREIGN, package: PKG_B, owner: OWNER_B, below_floor: false, profile: whole_profile(NODE_SVC, &[]) },
+                PackageImage { digest: NODE_OTHER, package: PKG_A, owner: OWNER_A, below_floor: false, profile: whole_profile("OTHER.ELF", &[]) },
             ]
             .into_boxed_slice(),
         );
@@ -86,7 +96,7 @@ fn prefix(d: &[u8; 32]) -> u64 {
 
 /// A launch grant on `target` minted into `tid`, as the handle word a spawn passes.
 fn mint(tid: u32, target: &str) -> u64 {
-    azos_ipc::launch_cap::launch_grant_cap(tid, target, CapPerms::EXEC).unwrap().raw().as_raw() as u64
+    azos_ipc::launch_cap::launch_grant_cap(tid, target, CapPerms::EXEC).unwrap().raw().user_word(tid)
 }
 
 /// `SYS_SPAWN_EX`'s check: the grant `handle` names, then the decision on it.
@@ -95,9 +105,80 @@ fn spawn(tid: u32, handle: u64, image: &str, digest: &[u8; 32]) -> Result<Basis,
     decide(tid, Site::SpawnEx, Some(grant), image, digest)
 }
 
-/// The Linux `execve`'s check: the grant the task holds on the image, if any.
+/// The Linux `execve`'s check, into a row that takes the process as it is.
 fn execve(tid: u32, image: &str, digest: &[u8; 32]) -> Result<Basis, Refused> {
-    decide(tid, Site::Execve, held_grant(tid, image, digest), image, digest)
+    admit_execve(tid, image, digest, Some(OtherRow { principal: None, refusal: None }))
+}
+
+const ASKS_NOTHING: RowAsks =
+    RowAsks { reserved: false, other_trust: false, shadow: false, locked_forks: false, partition: false, no_room: false };
+
+/// Mutants `exec-locked-row-forks`, `exec-shadow-entered`, `exec-short-room-entered`.
+#[test]
+fn each_row_ask_refuses() {
+    assert_eq!(ASKS_NOTHING.refusal(), None);
+    for (asks, why) in [
+        (RowAsks { reserved: true, ..ASKS_NOTHING }, RowRefusal::Reserved),
+        (RowAsks { other_trust: true, ..ASKS_NOTHING }, RowRefusal::OtherTrust),
+        (RowAsks { shadow: true, ..ASKS_NOTHING }, RowRefusal::Shadow),
+        (RowAsks { locked_forks: true, ..ASKS_NOTHING }, RowRefusal::LockedForks),
+        (RowAsks { partition: true, ..ASKS_NOTHING }, RowRefusal::Partition),
+        (RowAsks { no_room: true, ..ASKS_NOTHING }, RowRefusal::NoRoom),
+    ] {
+        assert_eq!(asks.refusal(), Some(why));
+    }
+}
+
+/// An `execve` its target row refuses leaves one record, a refusal, and no use of the grant is spent. Mutant `exec-refused-as-admitted`.
+#[test]
+fn refused_row_is_recorded_once() {
+    use azos_caps::cap::{caveat, quota};
+    let _g = serial();
+    let tid = caller();
+    let digest = [0x6B; 32];
+    caveated_grant(tid, "XGRANT07.ELF", caveat::QUOTA, quota::count(1).unwrap());
+    let into = |refusal| admit_execve(tid, "XGRANT07.ELF", &digest, Some(OtherRow { principal: None, refusal }));
+    let since = azos_decision::total();
+    assert_eq!(into(Some(RowRefusal::Shadow)).unwrap_err().basis, Basis::RowRefused);
+    assert_eq!(records(since), vec![(Verdict::Refuse as u8, tid, [prefix(&digest), Basis::RowRefused as u64, Site::Execve as u64])]);
+    let since = azos_decision::total();
+    assert_eq!(into(None), Ok(Basis::Image), "the grant's one use is still there");
+    assert_eq!(records(since).len(), 1);
+}
+
+/// Each program of a set runs under the row of its leader, by its bytes: a grant on that row starts it, by a spawn and by an `execve`,
+/// a grant on the program's own file name starts nothing, and a program nobody bound has no row. Mutant `exec-table-unsorted`.
+#[test]
+fn a_set_shares_its_row() {
+    use azos_caps::seccomp::image_for_digest;
+    let _g = serial();
+    applied();
+    let tid = caller();
+    let grant = mint(tid, "MEMBER.ELF");
+    for digest in [MEMBER, HELPER] {
+        let image = image_for_digest(&digest).expect("bound").image;
+        assert_eq!(image, "MEMBER.ELF");
+        assert_eq!(spawn(tid, grant, image, &digest), Ok(Basis::Image));
+        assert_eq!(execve(tid, image, &digest), Ok(Basis::Image));
+        assert_eq!(admit_execve(tid, image, &digest, None), Ok(Basis::OwnRow));
+    }
+    let other = caller();
+    let grant = mint(other, "HELPER.ELF");
+    assert_eq!(spawn(other, grant, "MEMBER.ELF", &HELPER).unwrap_err().basis, Basis::NoGrant);
+    assert!(image_for_digest(&STRANGER).is_none(), "an unknown digest stays unbound");
+}
+
+/// Into its own row an `execve` needs no grant, and is still held to the security floor.
+#[test]
+fn own_row_needs_no_grant() {
+    let _g = serial();
+    applied();
+    let tid = caller();
+    let since = azos_decision::total();
+    assert_eq!(admit_execve(tid, "MEMBER.ELF", &MEMBER, None), Ok(Basis::OwnRow));
+    assert_eq!(records(since), vec![(Verdict::Admit as u8, tid, [prefix(&MEMBER), Basis::OwnRow as u64, Site::Execve as u64])]);
+    #[cfg(feature = "pkg-sec-floor")]
+    assert_eq!(admit_execve(tid, "LOWPKG.ELF", &LOW, None).unwrap_err().basis, Basis::BelowSecFloor);
 }
 
 /// **A grant on the image admits it, and any other image is refused**; each
@@ -154,9 +235,9 @@ fn a_spawn_names_its_grant() {
     let stale = Status::CapStale.to_syscall_ret();
     assert_eq!(launch_grant(tid, 0), Err(stale), "no handle");
     assert_eq!(launch_grant(tid, h | 1 << 32), Err(stale), "a word past 32 bits");
-    let other = azos_caps::cap_store::grant::<targets::Port>(tid, CapPerms::READ, 1).unwrap().raw().as_raw() as u64;
+    let other = azos_caps::cap_store::grant::<targets::Port>(tid, CapPerms::READ, 1).unwrap().raw().user_word(tid);
     assert_eq!(launch_grant(tid, other), Err(Status::CapKind.to_syscall_ret()), "another kind");
-    let unrighted = azos_caps::cap_store::grant::<targets::Launch>(tid, CapPerms::READ, 0).unwrap().raw().as_raw() as u64;
+    let unrighted = azos_caps::cap_store::grant::<targets::Launch>(tid, CapPerms::READ, 0).unwrap().raw().user_word(tid);
     assert_eq!(launch_grant(tid, unrighted), Err(Status::CapPerms.to_syscall_ret()), "no EXEC");
     azos_caps::cap_store::with_table(tid, |t| t.delete_where(|_, _| true));
     assert_eq!(launch_grant(tid, h), Err(stale), "a handle the task no longer holds");
@@ -234,7 +315,7 @@ fn a_package_grant_admits_the_packages_images_only() {
     assert!(execve(none, "MEMBER.ELF", &MEMBER).is_err(), "no grant at all");
     // A spawn naming the package's handle is admitted as the package's.
     let h = azos_ipc::launch_cap::launch_grant_cap(holder, &pkg_target(&PKG_A), CapPerms::EXEC).unwrap();
-    assert_eq!(spawn(holder, h.raw().as_raw() as u64, "MEMBER.ELF", &MEMBER), Ok(Basis::Package));
+    assert_eq!(spawn(holder, h.raw().user_word(holder), "MEMBER.ELF", &MEMBER), Ok(Basis::Package));
 }
 
 /// **An image grant and a package grant are independent**: the image's own
@@ -308,7 +389,7 @@ fn the_skip_switch_is_the_only_way_past_the_check() {
 fn caveated_grant(tid: u32, target: &str, kind: u8, arg: u64) -> u64 {
     let plain = mint(tid, target);
     let h = super::harness::caveated(tid, plain, kind, arg);
-    let gone = azos_caps::cap_store::with_table(tid, |t| t.delete_raw(azos_abi::cap::CapHandle::from_raw(plain as u32)));
+    let gone = azos_caps::cap_store::with_table(tid, |t| t.delete_raw(table_handle(tid, plain as u64)));
     assert_eq!(gone, Some(true));
     h
 }
@@ -380,8 +461,8 @@ fn a_package_below_its_security_floor_is_refused_whatever_the_grants() {
     assert_eq!(spawn(tid, h, "MEMBER.ELF", &MEMBER), Ok(Basis::Package));
 }
 
-/// **An exec into the caller's own image is judged by the floor too**: the
-/// Linux `execve` branch that needs no grant calls `floor_check`.
+/// **An exec that needs no grant is judged by the floor too**: the Linux
+/// `execve` into the caller's own row and the autorun loader call `floor_check`.
 #[cfg(feature = "pkg-sec-floor")]
 #[test]
 fn the_floor_is_checked_without_a_grant_too() {
@@ -389,9 +470,11 @@ fn the_floor_is_checked_without_a_grant_too() {
     applied();
     let tid = caller();
     let since = azos_decision::total();
-    assert_eq!(floor_check(tid, Site::Execve, &LOW).unwrap_err().basis, Basis::BelowSecFloor);
-    assert_eq!(floor_check(tid, Site::Execve, &MEMBER), Ok(()));
-    assert_eq!(records(since).len(), 1);
+    for site in [Site::Execve, Site::Autorun] {
+        assert_eq!(floor_check(tid, site, &LOW).unwrap_err().basis, Basis::BelowSecFloor);
+        assert_eq!(floor_check(tid, site, &MEMBER), Ok(()));
+    }
+    assert_eq!(records(since).iter().map(|r| r.2[2]).collect::<Vec<_>>(), [Site::Execve as u64, Site::Autorun as u64]);
 }
 
 /// **A build without PKG_SEC_FLOOR_ENFORCE does not look**: the same program
@@ -429,12 +512,52 @@ fn a_refused_module_is_a_decision_record() {
         (Basis::ModuleMemory, 0x7000_2000),
         (Basis::ModuleWx, 0x7000_3000),
         (Basis::ModulePostReloc, 0x7000_4000),
+        (Basis::ModuleFloor, 7),
     ] {
         assert_ne!(record_module_refusal(tid, basis, first), 0, "{basis:?} left no record");
     }
     let got = records(since);
-    assert_eq!(got.len(), 6, "{got:?}");
+    assert_eq!(got.len(), 7, "{got:?}");
     assert!(got.iter().all(|r| r.0 == Verdict::Refuse as u8 && r.1 == tid && r.2[2] == Site::Module as u64));
     assert_eq!(got[0].2, [0xDEAD_BEEF_0000_0001, Basis::ModuleUnlisted as u64, Site::Module as u64]);
     assert_eq!(got[5].2, [0x7000_4000, 14, Site::Module as u64], "the post-relocation refusal has a basis of its own");
+    assert_eq!(got[6].2, [7, 15, Site::Module as u64], "a floor that was not kept names its epoch");
+}
+
+#[test]
+fn unconfirmed_starts_are_recorded() {
+    let _g = serial();
+    let tid = caller();
+    let since = azos_decision::total();
+    let mut left = vec![5, 3];
+    crate::exec_grant::record_unconfirmed(tid, || left.pop());
+    let got: Vec<_> = records(since).iter().map(|r| (r.0, r.1, r.2)).collect();
+    let want = |epoch| (Verdict::Refuse as u8, tid, [epoch, Basis::ModuleUnconfirmed as u64, Site::Module as u64]);
+    assert_eq!(got, [want(3), want(5)]);
+}
+
+/// An exec never changes who a process acts as. Canary `exec-any-principal-canary`.
+#[test]
+fn exec_keeps_its_principal() {
+    use crate::exec_grant::principal_check;
+    use azos_abi::ipc_msg::principal_bit;
+    const USER: u8 = 2;
+    const AGENT: u8 = 3;
+    let _g = serial();
+    let tid = caller();
+    let agent = principal_bit(AGENT);
+    let since = azos_decision::total();
+    for named in [None, Some(AGENT)] {
+        assert_eq!(principal_check(tid, Site::Execve, agent, named, &[7; 32]), Ok(()), "{named:?}");
+    }
+    assert!(records(since).is_empty(), "an exec that goes on is the grant's to record");
+    // Another principal, one of two, and a process nobody labelled.
+    for (held, named) in [(agent, USER), (agent, 0), (agent | principal_bit(USER), USER), (0, AGENT)] {
+        let r = principal_check(tid, Site::Execve, held, Some(named), &[7; 32]).unwrap_err();
+        assert_eq!(r.basis, Basis::OtherPrincipal, "held {held:#x}, named {named}");
+        assert_ne!(r.receipt, 0);
+    }
+    let got = records(since);
+    assert_eq!(got.len(), 4, "{got:?}");
+    assert!(got.iter().all(|r| r.0 == Verdict::Refuse as u8 && r.1 == tid && r.2 == [0x0707_0707_0707_0707, Basis::OtherPrincipal as u64, Site::Execve as u64]));
 }

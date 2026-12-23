@@ -37,11 +37,13 @@ lay one out (so it has no reserved tail: the backup table is there):
 The volume's own `hidd_sec` is left as mkfs wrote it: the kernel locates the
 volume from the table it parses, never from that field.
 """
+import os
 import struct
 import sys
 import uuid
 import zlib
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "."))
 from azos_records import RECORDS_GUID, SECTOR, TAIL_SECTORS
 
 BASE = 2048

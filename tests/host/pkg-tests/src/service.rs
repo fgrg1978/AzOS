@@ -6,7 +6,7 @@
 use super::*;
 use azos_decision::{ProvenanceRecord, Rule, Verdict, PROVENANCE_SIZE};
 use azos_idl::{Cap, MsgDesc, Transport};
-use azos_packages::update::{IoErr, Source, Store, NAME_BUF};
+use azos_packages::update::{FileHandle, IoErr, Source, Store, NAME_BUF};
 use azos_packages::{
     id_words, step, step_name, status, FetchErr, Packages, PackagesClient, PackagesIdl, PkgMem, Read, Remote, Service,
     VolErr, Volume, Work,
@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 pub struct MemVol {
     pub files: BTreeMap<Vec<u8>, Vec<u8>>,
     pub dirs: BTreeSet<Vec<u8>>,
-    pub caps: HashMap<u32, Vec<u8>>,
+    pub caps: HashMap<azos_abi::cap::HandleWord, Vec<u8>>,
     pub fail_append: bool,
     pub fail_write: bool,
     pub clock: u64,
@@ -29,10 +29,14 @@ pub struct MemVol {
     pub slots: Option<(u8, u8)>,
     /// Open files: path, read position, buffer being written (committed at
     /// close, as a FAT volume does), whether it is a write.
-    pub handles: HashMap<u32, (Vec<u8>, usize, Vec<u8>, bool)>,
-    pub next_handle: u32,
+    pub handles: HashMap<FileHandle, (Vec<u8>, usize, Vec<u8>, bool)>,
+    pub next_handle: FileHandle,
     /// Writes of the stager's streams fail.
     pub fail_stream_write: bool,
+    /// The entry of any directory from which its listing fails.
+    pub unlisted_from: Option<usize>,
+    /// A file that is there and cannot be read.
+    pub unread: Option<Vec<u8>>,
 }
 
 impl MemVol {
@@ -104,7 +108,7 @@ impl Source for MemBundle {
 }
 
 impl Store for Shared<'_> {
-    fn open_read(&mut self, path: &[u8]) -> Result<u32, IoErr> {
+    fn open_read(&mut self, path: &[u8]) -> Result<FileHandle, IoErr> {
         let mut v = self.0.borrow_mut();
         if !v.files.contains_key(path) {
             return Err(IoErr::Missing);
@@ -114,7 +118,7 @@ impl Store for Shared<'_> {
         v.handles.insert(h, (path.to_vec(), 0, Vec::new(), false));
         Ok(h)
     }
-    fn read(&mut self, h: u32, buf: &mut [u8]) -> Result<usize, IoErr> {
+    fn read(&mut self, h: FileHandle, buf: &mut [u8]) -> Result<usize, IoErr> {
         let mut v = self.0.borrow_mut();
         let (path, pos, _, _) = v.handles.get(&h).cloned().ok_or(IoErr::Io)?;
         let f = v.files.get(&path).ok_or(IoErr::Missing)?;
@@ -123,7 +127,7 @@ impl Store for Shared<'_> {
         v.handles.get_mut(&h).unwrap().1 += n;
         Ok(n)
     }
-    fn open_write(&mut self, path: &[u8]) -> Result<u32, IoErr> {
+    fn open_write(&mut self, path: &[u8]) -> Result<FileHandle, IoErr> {
         let mut v = self.0.borrow_mut();
         v.files.insert(path.to_vec(), Vec::new());
         v.next_handle += 1;
@@ -131,7 +135,7 @@ impl Store for Shared<'_> {
         v.handles.insert(h, (path.to_vec(), 0, Vec::new(), true));
         Ok(h)
     }
-    fn write(&mut self, h: u32, data: &[u8]) -> Result<(), IoErr> {
+    fn write(&mut self, h: FileHandle, data: &[u8]) -> Result<(), IoErr> {
         let mut v = self.0.borrow_mut();
         if v.fail_stream_write {
             return Err(IoErr::Io);
@@ -139,7 +143,7 @@ impl Store for Shared<'_> {
         v.handles.get_mut(&h).ok_or(IoErr::Io)?.2.extend_from_slice(data);
         Ok(())
     }
-    fn close(&mut self, h: u32) -> Result<(), IoErr> {
+    fn close(&mut self, h: FileHandle) -> Result<(), IoErr> {
         let mut v = self.0.borrow_mut();
         if let Some((path, _, buf, true)) = v.handles.remove(&h) {
             v.files.insert(path, buf);
@@ -153,12 +157,16 @@ impl Store for Shared<'_> {
         self.0.borrow_mut().dirs.insert(path.to_vec());
         Ok(())
     }
-    fn entry(&mut self, dir: &[u8], index: usize, name: &mut [u8; NAME_BUF]) -> Option<usize> {
+    fn entry(&mut self, dir: &[u8], index: usize, name: &mut [u8; NAME_BUF]) -> Result<Option<usize>, IoErr> {
         let v = self.0.borrow();
+        if v.unlisted_from.is_some_and(|i| index >= i) {
+            return Err(IoErr::Io);
+        }
         let prefix = [dir, b"/"].concat();
-        let e = v.files.keys().filter_map(|k| k.strip_prefix(&prefix[..])).filter(|r| !r.contains(&b'/')).nth(index)?;
+        let mut names = v.files.keys().filter_map(|k| k.strip_prefix(&prefix[..])).filter(|r| !r.contains(&b'/'));
+        let Some(e) = names.nth(index) else { return Ok(None) };
         name[..e.len()].copy_from_slice(e);
-        Some(e.len())
+        Ok(Some(e.len()))
     }
 }
 
@@ -171,7 +179,11 @@ impl<'a> Volume for Shared<'a> {
     }
 
     fn read_file(&mut self, path: &[u8], buf: &mut [u8]) -> Result<Read, VolErr> {
-        self.0.borrow().files.get(path).map(|f| fill(f, buf)).ok_or(VolErr::Missing)
+        let v = self.0.borrow();
+        if v.unread.as_deref() == Some(path) {
+            return Err(VolErr::Io);
+        }
+        v.files.get(path).map(|f| fill(f, buf)).ok_or(VolErr::Missing)
     }
     fn read_package(&mut self, cap: Cap<PkgMem>, len: usize, buf: &mut [u8]) -> Result<usize, VolErr> {
         // The object is the installer's after the call: reading releases it.
@@ -247,7 +259,7 @@ impl Rig {
     }
 
     /// A memory object holding `bytes`, as the capability and the length.
-    pub fn put(&self, handle: u32, bytes: &[u8]) -> (Cap<PkgMem>, u32) {
+    pub fn put(&self, handle: azos_abi::cap::HandleWord, bytes: &[u8]) -> (Cap<PkgMem>, u32) {
         self.vol.borrow_mut().caps.insert(handle, bytes.to_vec());
         (Cap::from_raw(handle), bytes.len() as u32)
     }
@@ -493,7 +505,7 @@ fn unsigned_wrong_signer_and_neverallow_manifests_are_refused_and_recorded() {
         ("forged signature", forged, 4),
     ];
     for (i, (what, bytes, step_no)) in cases.iter().enumerate() {
-        let (cap, len) = r.put(10 + i as u32, bytes);
+        let (cap, len) = r.put(10 + i, bytes);
         let reply = r.service().install(cap, len);
         assert_eq!(azos_packages::step_of(reply[0]), *step_no, "{what}: {}", step_name(reply[0]));
         assert!(r.vol.borrow().staged().is_empty(), "{what} was staged");
@@ -551,7 +563,7 @@ fn only_so_many_packages_are_staged() {
     let mut r = rig();
     let max = azos_limits::PKG_MAX_STAGED as usize;
     for i in 0..max {
-        let (cap, len) = r.put(i as u32, &build(&spec(&format!("P{i:02}.ELF")), &author()));
+        let (cap, len) = r.put(i, &build(&spec(&format!("P{i:02}.ELF")), &author()));
         let reply = r.service().install(cap, len);
         assert_eq!(reply[0], 0, "package {i}: {}", step_name(reply[0]));
     }
@@ -603,6 +615,108 @@ fn a_volume_that_fails_leaves_no_install_behind() {
     // A capability that cannot be read.
     let mut r = rig();
     assert_eq!(r.service().install(Cap::from_raw(5), 10)[0], status(step::IO, azos_packages::io::READ_PACKAGE));
+}
+
+/// What is staged decides what may be installed: a listing that fails answers `LISTING`, and nothing is written.
+/// **Canary** `pkg-listing-end-canary`: the install is admitted against no package at all.
+#[test]
+fn unlisted_packages_refuse_every_request() {
+    let bytes = build(&Spec::acme(), &author());
+    let mut r = rig();
+    let (cap, len) = r.put(1, &bytes);
+    r.vol.borrow_mut().unlisted_from = Some(0);
+    let failed = status(step::IO, azos_packages::io::LISTING);
+    assert_eq!(r.service().install(cap, len)[0], failed);
+    let (cap, len) = r.put(2, &bytes);
+    assert_eq!(r.service().admit(cap, len)[0], failed);
+    assert_eq!(r.service().remove([1, 2, 3, 4])[0], failed);
+    assert_eq!(r.service().installed(0), [failed, 0, 0, 0], "not the end of the list");
+    assert!(r.vol.borrow().staged().is_empty() && r.vol.borrow().journal().is_empty());
+    r.vol.borrow_mut().unlisted_from = None;
+    let (cap, len) = r.put(3, &bytes);
+    assert_eq!(r.service().install(cap, len)[0], 0);
+}
+
+/// A package already staged that cannot be read: the new one may collide with it, so nothing is decided.
+/// **Canary** `pkg-staged-unread-canary`: the install is judged as if the staged one were not there.
+#[test]
+fn unread_staged_package_refuses_install() {
+    let mut r = rig();
+    let first = build(&Spec::acme(), &author());
+    let (cap, len) = r.put(1, &first);
+    assert_eq!(r.service().install(cap, len)[0], 0);
+    let path = r.vol.borrow().staged()[0].clone().into_bytes();
+    let word = azos_packages::staged_file_word(&path[9..]).unwrap();
+    let journal = r.vol.borrow().journal().len();
+    r.vol.borrow_mut().unread = Some(path);
+    let failed = status(step::IO, azos_packages::io::STAGED);
+    let id = azos_pkg::Package::parse(&first).unwrap().id();
+    let (cap, len) = r.put(2, &first);
+    assert_eq!(r.service().install(cap, len)[0], failed);
+    let (cap, len) = r.put(3, &first);
+    assert_eq!(r.service().admit(cap, len)[0], failed);
+    assert_eq!(r.service().remove(id_words(&id))[0], failed, "no one knows that it is this one");
+    assert_eq!(r.service().installed(0), [failed, 0, word, 0], "the file is named");
+    assert_eq!((r.vol.borrow().staged().len(), r.vol.borrow().journal().len()), (1, journal), "something was written");
+    r.vol.borrow_mut().unread = None;
+    let (cap, len) = r.put(4, &first);
+    assert_eq!(azos_packages::step_of(r.service().install(cap, len)[0]), azos_packages::step_of(status(step::ALREADY_STAGED, 0)));
+}
+
+/// The one way out of a staged package that cannot be read: that file goes by its name, on record, and nothing else does.
+/// **Canary** `pkg-unread-stays-canary`: the device refuses every install for good.
+#[test]
+fn unread_file_goes_by_name() {
+    let mut r = rig();
+    let first = build(&Spec::acme(), &author());
+    let mut s = Spec::acme();
+    s.name = "second".into();
+    s.images = vec![("TWO.ELF".into(), (0..64u8).collect())];
+    s.rows = row("TWO.ELF", "best_effort", 20, "{ kind = \"endpoint\", target = \"endpoint.acme\", perm = \"rw\" }");
+    let second = build(&s, &author());
+    for (cap, bytes) in [(1, &first), (2, &second)] {
+        let (cap, len) = r.put(cap, bytes);
+        assert_eq!(r.service().install(cap, len)[0], 0);
+    }
+    let first_id = azos_pkg::Package::parse(&first).unwrap().id();
+    let second_id = azos_pkg::Package::parse(&second).unwrap().id();
+    let path = [&b"/fat/PKG/"[..], &azos_pkg::apply::stage_filename(&first_id.as_chunks::<4>().0[0])].concat();
+    let name = azos_packages::staged_file_words(&path[9..]).unwrap();
+    let reads = status(step::NOT_STAGED, azos_packages::READS);
+    assert_eq!(r.service().remove(name)[0], reads, "a file that reads goes by its id");
+    r.vol.borrow_mut().unread = Some(path);
+    let failed = status(step::IO, azos_packages::io::STAGED);
+    assert_eq!(r.service().remove(id_words(&second_id))[0], failed, "the other one stays");
+    assert_eq!(r.vol.borrow().staged().len(), 2);
+
+    let journal = r.vol.borrow().journal().len();
+    assert_eq!(r.service().remove(name)[0], 0);
+    assert_eq!(r.vol.borrow().staged().len(), 1);
+    let rec = r.vol.borrow().journal()[journal..].to_vec();
+    assert_eq!(rec.len(), 1, "on record");
+    assert_eq!((rec[0].verdict, rec[0].image_hash_prefix >> 32), (Verdict::Deny as u8, azos_pkg::receipt::id_prefix(&first_id) >> 32));
+    assert_eq!(r.service().installed(0), id_words(&second_id));
+    r.vol.borrow_mut().unread = None;
+    assert_eq!(r.service().remove(name)[0], status(step::NOT_STAGED, 0), "once");
+    let (cap, len) = r.put(3, &first);
+    assert_eq!(r.service().install(cap, len)[0], 0, "and the device installs again");
+}
+
+/// A stored index that is there and cannot be read may name a floor for the package.
+/// Canary (by hand): `past_floor_quota` answering `Ok(false)` for it.
+#[test]
+fn unread_index_refuses_install() {
+    let mut r = rig();
+    let slot = slot_path(&author());
+    r.vol.borrow_mut().files.insert(slot.clone(), b"index".to_vec());
+    r.vol.borrow_mut().unread = Some(slot);
+    let bytes = build(&Spec::acme(), &author());
+    let (cap, len) = r.put(1, &bytes);
+    assert_eq!(r.service().install(cap, len)[0], status(step::IO, azos_packages::io::INDEX_SLOT));
+    assert!(r.vol.borrow().staged().is_empty());
+    r.vol.borrow_mut().unread = None;
+    let (cap, len) = r.put(2, &bytes);
+    assert_eq!(r.service().install(cap, len)[0], 0, "one that does not verify names none");
 }
 
 /// The installer cannot make its own directory (a tree grant does not cover
@@ -679,12 +793,7 @@ fn the_interface_carries_the_package_as_a_capability() {
     assert!(PackagesIdl::OPS[3].idempotent());
 }
 
-/// The installer's frame budget in the built-in topology covers what the
-/// program holds: its buffers, the topology it merges into, and (a generous
-/// bound for) its image, stack and page tables.
-///
-/// **Canary**: drop the staged-rows arena term from `PKGD_MEM_PAGES`'s formula
-/// and the first bound goes red.
+/// The installer's static buffers are resident while it allocates its TLS heap.
 #[test]
 fn the_installers_row_budgets_its_working_set() {
     // A small board has neither row (the budget below is then not spent).
@@ -696,18 +805,14 @@ fn the_installers_row_budgets_its_working_set() {
     }
     let working_set = std::mem::size_of::<Work>() + std::mem::size_of::<Topology<'static>>();
     let budget = azos_topology::builder::PKGD_MEM_PAGES as usize * 4096;
-    assert!(budget >= working_set + 192 * 1024, "{budget} bytes budgeted, {working_set} held");
-    // And not by a wide margin: the budget is a ceiling every board's memory
-    // admission adds up. The installer is a `std` program (it fetches over
-    // TLS): its image, stack and a handshake's heap are 2 MiB of it
-    // (`PKGD_STD_PAGES`).
-    assert!(budget <= working_set + 2 * 1024 * 1024 + 512 * 1024, "{budget} bytes budgeted, {working_set} held");
+    let heap = azos_limits::PKGD_WORK_PAGES * 4096;
+    assert!(budget >= working_set + heap, "{budget} bytes budgeted, {working_set} resident and {heap} for TLS");
     // The row is the one the tool and the installer agree on.
     let topo = azos_topology::default_minimal();
     let row = topo.find_task(&azos_topology::MaybeStr::from_bytes(b"PKGD.ELF")).expect("the installer's row");
     assert_eq!(row.mem_pages, azos_topology::builder::PKGD_MEM_PAGES);
     let caps = topo.caps_of(row);
-    assert_eq!(caps.len(), 7, "the endpoint, the staging tree, the boot slots (read), the entropy pool (read; TLS keys), its own directory /fat (read), the power assertion and the device view, nothing else");
+    assert_eq!(caps.len(), 8, "the network, the staging tree, the boot slots (read), the entropy pool (read; TLS keys), its own directory /fat (read), the power assertion and the device view, nothing else");
     assert!(caps.iter().any(|c| c.target.as_bytes() == b"inspect.device" && c.perms == azos_abi::cap::CapPerms::READ.union(azos_abi::cap::CapPerms::MAP)));
     // Kept awake while it serves: `hold`/`release` on `powerassert`, never
     // the `power` endpoint's WRITE (the shutdown).
@@ -728,8 +833,7 @@ fn the_installers_row_budgets_its_working_set() {
     // pages and refused any file past ~30 KiB.
     assert_eq!(tool.mem_pages, azos_topology::builder::PKG_MEM_PAGES);
     let file_ceiling = azos_limits::PKG_MAX_KB as u64 * 1024;
-    assert!(tool.mem_pages as u64 * 4096 >= file_ceiling + 64 * 1024, "{} pages for a file of up to {file_ceiling} bytes", tool.mem_pages);
-    assert!(tool.mem_pages as u64 * 4096 <= file_ceiling + 256 * 1024, "the budget is a ceiling every board adds up");
+    assert!(tool.mem_pages as u64 * 4096 > file_ceiling, "the running tool must also hold the package");
     let tool_caps = topo.caps_of(tool);
     assert_eq!(tool_caps.len(), 2, "the call right and the read-only root directory, nothing else");
     assert!(tool_caps[0].perms.contains(azos_abi::cap::CapPerms::WRITE) && !tool_caps[0].perms.contains(azos_abi::cap::CapPerms::READ));

@@ -134,8 +134,13 @@ pub(crate) fn wire_virtio_blk_irq() {
         kprintln!("[VIRTIO-BLK] line {} not taken: polled", line);
         return;
     }
+    if !super::line_handlers::bind(line, azos_drv_virtio::virtio::blk::irq, super::line_handlers::THREADABLE) {
+        azos_drv_virtio::virtio::blk::irq_mode_off();
+        return;
+    }
     let Some(target) = crate::boot_hooks::kernel_line_enable(line) else {
         // No interrupt will come: a wait that slept to its deadline would run the disk at timeout speed.
+        super::line_handlers::unbind(line);
         azos_drv_virtio::virtio::blk::irq_mode_off();
         kprintln!("[VIRTIO-BLK] line {} not routable: polled", line);
         return;
@@ -143,7 +148,7 @@ pub(crate) fn wire_virtio_blk_irq() {
     kprintln!("[VIRTIO-BLK] completions by interrupt on line {} (slot {}){}", line, slot,
         if azos_drv_virtio::virtio::blk::irq_mode() { "" } else { " — NOT taken (polled)" });
     if azos_drv_virtio::virtio::blk::irq_mode() {
-        crate::irq_thread::register(line);
+        crate::irq_thread::register(line, crate::irq_thread::IrqLineClass::Disk);
     }
     if let Some(h) = super::driver_records::handle_at(base) {
         super::driver_records::hold_line(h, line, target);
@@ -151,10 +156,13 @@ pub(crate) fn wire_virtio_blk_irq() {
 }
 
 /// Give back a line enabled for `target` (`kernel_line_enable`'s return). The IRQ thread drops it (a late ACK unmasks nothing), the controller masks it on the context it was enabled on, any CPU, and ring 3 may take it.
-/// The driver stops naming the line after this, so an event already latched is still recognised.
-pub(crate) fn unwire_line(line: u32, target: u32) {
+/// The driver stops naming the line after this, so an event already latched is still recognised. `false` while a call of the handler is still
+/// running: the device's memory and window stay the driver's.
+#[must_use]
+pub(crate) fn unwire_line(line: u32, target: u32) -> bool {
     crate::irq_thread::unregister(line);
     crate::boot_hooks::kernel_line_release(line, target);
+    super::line_handlers::release(line)
 }
 
 #[cfg(any(feature = "starfive", feature = "spacemit", feature = "mmc-flush-smoke"))]
@@ -183,13 +191,18 @@ fn wire_sdhci_irq() {
             kprintln!("[MMC] slot {}: line {} not taken: polled", slot as usize, line);
             continue;
         }
+        if !super::line_handlers::bind(line, mmc::irq, super::line_handlers::THREADABLE) {
+            mmc::mmc_irq_off(slot);
+            continue;
+        }
         if !enable_line(line) {
+            super::line_handlers::unbind(line);
             mmc::mmc_irq_off(slot);
             kprintln!("[MMC] slot {}: line {} not routable: polled", slot as usize, line);
             continue;
         }
         kprintln!("[MMC] slot {}: completions by interrupt on line {}", slot as usize, line);
-        crate::irq_thread::register(line);
+        crate::irq_thread::register(line, crate::irq_thread::IrqLineClass::Disk);
     }
 }
 
@@ -202,13 +215,18 @@ fn wire_mshc_irq() {
         kprintln!("[SDMMC] line {} not taken: polled", line);
         return;
     }
+    if !super::line_handlers::bind(line, dwmshc::irq, super::line_handlers::THREADABLE) {
+        dwmshc::irq_off();
+        return;
+    }
     if !enable_line(line) {
+        super::line_handlers::unbind(line);
         dwmshc::irq_off();
         kprintln!("[SDMMC] line {} not routable: polled", line);
         return;
     }
     kprintln!("[SDMMC] completions by interrupt on line {}", line);
-    crate::irq_thread::register(line);
+    crate::irq_thread::register(line, crate::irq_thread::IrqLineClass::Disk);
 }
 
 /// Same per-ISA mapping as the NIC (`virtio_mmio_line`). `None` on a board without a virtio-mmio window (K1), so the device stays polled.

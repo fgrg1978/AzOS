@@ -16,7 +16,7 @@ azos_srv = { path = "../../lib/srv", features = ["libsys"] }
 azos_limits = { path = "../../../crates/core/limits" }
 
 [features]
-# Host canary only (tests/host/ext4-tests pulls service.rs): every read answers
+# Host canary only (tests/host/ext4-tests pulls service.rs and lane.rs): every read answers
 # half of what was asked and never says the file ended, which the client's
 # check refuses as a short read.
 short-read-canary = []

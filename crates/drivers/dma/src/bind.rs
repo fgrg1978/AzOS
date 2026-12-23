@@ -172,9 +172,9 @@ impl<const N: usize> Table<N> {
         Some(Taken { slot, binding: self.slots[slot]? })
     }
 
-    /// Take a binding for ending; its slot remains reserved until [`Self::finish`].
-    pub fn take(&mut self, owner: u32, dev: u32, obj: u32) -> Option<Taken> {
-        self.take_where(|b| b.owner == owner && b.dev == dev && b.obj == obj)
+    /// Take a binding of process `group` for ending; its slot remains reserved until [`Self::finish`].
+    pub fn take(&mut self, group: u32, dev: u32, obj: u32) -> Option<Taken> {
+        self.take_where(|b| b.group == group && b.dev == dev && b.obj == obj)
     }
 
     /// Take one owner binding so it can be ended outside the table lock.

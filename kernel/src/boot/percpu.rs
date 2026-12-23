@@ -14,11 +14,11 @@ pub(crate) const BOOT_CPU: usize = 0;
 /// The logical-CPU map of a device-tree boot: the boot CPU (hardware id
 /// `boot_hw`) is CPU 0, then `/cpus` in document order (`reg` through `hw`:
 /// the hart id on riscv64, the packed MPIDR affinity on aarch64), minus the
-/// disabled nodes the parser already dropped. Without a table, the boot CPU
+/// disabled nodes the parser already dropped and the `reg`s in `dropped`. Without a table, the boot CPU
 /// alone. The riscv64 and aarch64 `firmware_table` hooks' reader.
 // arch-only: riscv64 and aarch64 read the CPU map from the DTB; x86 from ACPI.
 #[cfg(any(target_arch = "riscv64", target_arch = "aarch64"))]
-pub(crate) fn dtb_cpu_map(dtb_ptr: usize, boot_hw: usize, hw: fn(u64) -> usize) -> azos_percpu::CpuMap {
+pub(crate) fn dtb_cpu_map(dtb_ptr: usize, boot_hw: usize, dropped: &[u64], hw: fn(u64) -> usize) -> azos_percpu::CpuMap {
     let mut regs = [0u64; azos_percpu::NR_CPUS];
     let found = if dtb_ptr == 0 {
         None
@@ -30,9 +30,10 @@ pub(crate) fn dtb_cpu_map(dtb_ptr: usize, boot_hw: usize, hw: fn(u64) -> usize) 
     };
     let found = found.unwrap_or(0);
     let mut ids = [0usize; azos_percpu::NR_CPUS];
-    let listed = found.min(regs.len());
-    for (d, &r) in ids.iter_mut().zip(&regs[..listed]) {
-        *d = hw(r);
+    let mut listed = 0;
+    for &r in regs[..found.min(regs.len())].iter().filter(|r| !dropped.contains(r)) {
+        ids[listed] = hw(r);
+        listed += 1;
     }
     azos_percpu::CpuMap::build(boot_hw, &ids[..listed])
 }

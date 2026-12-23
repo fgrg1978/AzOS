@@ -25,7 +25,7 @@ fat_check_readonly_row() {
         bad; echo "      could not build the damaged image"; return
     fi
     par_ready
-    "$QEMU" -machine virt -nographic -bios default -kernel "$KERNEL" -smp 2 \
+    "$QEMU_RV" -machine virt -nographic -bios default -kernel "$KERNEL" -smp 2 \
         -drive "file=$img,if=none,format=raw,id=d0" \
         -device virtio-blk-device,drive=d0 >"$log" 2>&1 &
     pid=$!; i=0

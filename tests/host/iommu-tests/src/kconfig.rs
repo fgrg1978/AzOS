@@ -67,3 +67,25 @@ fn opt_outs_general_only() {
         }
     }
 }
+
+/// With a unit that blocks, a storage controller handed physical addresses is a disk missing at boot: the option cannot go off
+/// but under IOMMU_BYPASS, and a configuration that asks is refused by name, not mended in silence.
+///
+/// **Mutation.** Dropping `if IOMMU_BYPASS` from the prompt, or `forced` from kconfig_dropped.py.
+#[test]
+fn untranslated_storage_needs_bypass() {
+    let on = "CONFIG_IOMMU_STORAGE_TRANSLATE=y";
+    assert!(has(&resolve("GENERAL", &["IOMMU_STORAGE_TRANSLATE=n"]), on));
+    assert!(!has(&resolve("GENERAL", &["IOMMU_STORAGE_TRANSLATE=n", "IOMMU_BYPASS=y"]), on));
+
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let base = "CONFIG_ARCH_RISCV64=y\nCONFIG_DRV_PCI=y\nCONFIG_IOMMU_RISCV=y\n# CONFIG_IOMMU_STORAGE_TRANSLATE is not set\n";
+    for (name, extra, refused) in [("n", "", true), ("bypass", "CONFIG_IOMMU_BYPASS=y\n", false)] {
+        let cfg = std::env::temp_dir().join(format!("azos-iommu-dropped-{}-{name}.config", std::process::id()));
+        std::fs::write(&cfg, format!("{base}{extra}")).unwrap();
+        let out = Command::new("python3").arg("tools/build/kconfig_dropped.py").arg(&cfg).current_dir(&repo).output().expect("python3");
+        std::fs::remove_file(&cfg).unwrap();
+        let said = String::from_utf8_lossy(&out.stderr).contains("CONFIG_IOMMU_STORAGE_TRANSLATE=n is refused");
+        assert_eq!((out.status.success(), said), (!refused, refused), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+}

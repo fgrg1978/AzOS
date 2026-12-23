@@ -23,15 +23,13 @@ foreign_canary_row() { # <label> <isa: rv|arm>
         make_disk $AZOS_OUT/build/disk-abitest.img
         cp "$KERNEL" "$kcopy"; cp $AZOS_OUT/build/disk-abitest.img "$dcopy"
         par_ready
-        "$QEMU" -machine virt -nographic -bios default -kernel "$kcopy" -smp 4 \
+        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kcopy" -smp 4 \
             -global virtio-mmio.force-legacy=false \
             -drive file="$dcopy",if=none,format=raw,id=hd0 \
             -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
     else
         if ! a64_kbuild "$feats"; then bad; echo "      aarch64 kernel ($feats) did not build"; return; fi
-        if ! make $AZOS_OUT/build/disk-aarch64-abitest.img >/dev/null 2>&1; then
-            bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-abitest.img"; return
-        fi
+        make_disk $AZOS_OUT/build/disk-aarch64-abitest.img || return
         cp "$A64_IMG" "$kcopy"; cp $AZOS_OUT/build/disk-aarch64-abitest.img "$dcopy"
         par_ready
         "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic \
@@ -91,15 +89,13 @@ wait_handle_row() { # <label> <isa: rv|arm> <features> <ok|tid-canary|any-canary
         make_disk $AZOS_OUT/build/disk-abitest.img
         cp "$KERNEL" "$kcopy"; cp $AZOS_OUT/build/disk-abitest.img "$dcopy"
         par_ready
-        "$QEMU" -machine virt -nographic -bios default -kernel "$kcopy" -smp 4 \
+        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kcopy" -smp 4 \
             -global virtio-mmio.force-legacy=false \
             -drive file="$dcopy",if=none,format=raw,id=hd0 \
             -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
     else
         if ! a64_kbuild "$feats"; then bad; echo "      aarch64 kernel ($feats) did not build"; return; fi
-        if ! make $AZOS_OUT/build/disk-aarch64-abitest.img >/dev/null 2>&1; then
-            bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-abitest.img"; return
-        fi
+        make_disk $AZOS_OUT/build/disk-aarch64-abitest.img || return
         cp "$A64_IMG" "$kcopy"; cp $AZOS_OUT/build/disk-aarch64-abitest.img "$dcopy"
         par_ready
         "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic \
@@ -213,7 +209,7 @@ selftests_off_row() { # selftests_off_row <rv|arm>
     par_ready
     while [ $(qemu_count) -ge 4 ]; do sleep 2; done
     if [ "$isa" = rv ]; then
-        "$QEMU" -machine virt -nographic -bios default -kernel "$kimg" -smp 2 </dev/null >"$log" 2>&1 &
+        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp 2 </dev/null >"$log" 2>&1 &
     else
         "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic \
             -kernel "$kimg" </dev/null >"$log" 2>&1 &
@@ -250,7 +246,7 @@ board_dual_row() { # board_dual_row <label>
         printf "  %-26s" "${label}..."; bad; echo "      could not expand config/defconfigs/robot-sbc-riscv64+vf2.config"
         return
     fi
-    TOPOLOGY_PUBKEY_PATH="$GATE_RELEASE_PUB" PROD_PUBKEY_PATH="$GATE_RELEASE_PUB" \
+    TOPOLOGY_PUBKEY_PATH="$GATE_RELEASE_PUB" PROD_PUBKEY_PATH="$GATE_RELEASE_PUB" ROOT_PUBKEY_PATH="$GATE_RELEASE_ROOT_PUB" \
         KCONFIG_CONFIG="$AZOS_OUT/target/board-vf2/vf2.config" CARGO_TARGET_DIR="$AZOS_OUT/target/board-dual" \
         RUSTFLAGS="-C link-arg=-T$ld" \
         build "$label" --release --config "build.rustflags=['-C','link-arg=-T$ld']" --select spacemit
@@ -288,7 +284,7 @@ gate_rows_fleet_boot_scenario() {
         bad_re="\[PAGE FAULT\]|\[FATAL\]|panic|${QEMU_FAIL_RE}"
         rm -f "$log"
         par_ready   # $FLEET_KERNEL is built once, in [1/4], into its own target dir
-        "$QEMU" -machine virt -nographic -bios default -kernel "$FLEET_KERNEL" -smp 4 -m 1G \
+        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$FLEET_KERNEL" -smp 4 -m 1G \
             -global virtio-mmio.force-legacy=false -drive file=$AZOS_OUT/build/disk-fleet-gatekey.img,if=none,format=raw,id=hd0 \
             -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
         pid=$!
@@ -337,9 +333,10 @@ gate_rows_fleet_boots_in_1_gib() {
 # gate-slot: riscv64_sdktest_row 10
 gate_rows_riscv64_sdktest_row() {
     # The SDK's own test on riscv64 (see `sdktest_judge`).
-    riscv64_sdktest_row() { # riscv64_sdktest_row <label> <PASS|CANARY>
+    riscv64_sdktest_row() { # riscv64_sdktest_row <label> <PASS|CANARY|PROCESS>
         local label="$1" expect="$2" feats=qemu
         [ "$expect" = CANARY ] && feats="qemu,mem-quota-canary"
+        [ "$expect" = PROCESS ] && feats="qemu,ipc-endpoint-canary"
         printf "  %-26s" "${label}..."
         mkdir -p "$CI_LOG_DIR"
         local tag; tag="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-')"
@@ -352,9 +349,9 @@ gate_rows_riscv64_sdktest_row() {
         cp "$KERNEL" "$kimg"; cp $AZOS_OUT/build/disk-sdktest.img "$dimg"
         par_ready
         while [ "$(qemu_count)" -ge 4 ]; do sleep 2; done
-        # The pool needs a source: `virt` has no Zkr, and a std program draws on it
-        # (`HashMap`'s keys); without virtio-rng the first draw is refused and std panics.
-        "$QEMU" -machine virt -nographic -bios default -kernel "$kimg" -smp 2 \
+        # A std program draws on the pool (`HashMap`'s keys); virtio-rng is a source besides the
+        # hart's Zkr.
+        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp 2 \
             -global virtio-mmio.force-legacy=false -device virtio-rng-device \
             -drive file="$dimg",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
         local pid=$! i=0
@@ -372,11 +369,29 @@ gate_rows_riscv64_sdktest_row() {
     }
     par "riscv64: sdktest boots" riscv64_sdktest_row "riscv64: sdktest boots" PASS
     par "riscv64: sdktest canary (64-page budget)" riscv64_sdktest_row "riscv64: sdktest canary (64-page budget)" CANARY
+    par "riscv64: sdktest starts a child" riscv64_sdktest_row "riscv64: sdktest starts a child" PROCESS
 } # gate rows
 
 # gate-slot: ktest_row 30
 gate_rows_ktest_no_robot_extension_no_board_i_o_rv() {
     par "ktest, no robot extension, no board I/O (rv)" generic_ktest_row "ktest, no robot extension, no board I/O (rv)" rv ""
+} # gate rows
+
+# gate-slot: ktest_row 35
+gate_rows_riscv64_dtb_above_ram_ceiling() {
+    rv_dtb_high_row() {
+        mkdir -p "$CI_LOG_DIR"
+        local cfg ceiling_mib ram_mib=6144
+        cfg="$(gate_config_plus rv dtb-high CONFIG_FW_MEM_CEILING_MIB=256)" \
+            || { bad; echo "      could not set the RAM ceiling to 256 MiB"; return; }
+        local -x KCONFIG_CONFIG="$cfg"
+        ceiling_mib="$(kconf_val "$cfg" FW_MEM_CEILING_MIB)" || { bad; return; }
+        local -x KTEST_SMP=4 KTEST_QEMU_EXTRA="-m ${ram_mib}M"
+        ktest_row "$1" rv "" "" "" \
+            "\[MM\] firmware RAM .* \+ ${ram_mib} MiB cut to the ceiling of ${ceiling_mib} MiB
+^\[MM\] DTB relocated into managed RAM"
+    }
+    par "riscv64: DTB above RAM ceiling" rv_dtb_high_row "riscv64: DTB above RAM ceiling"
 } # gate rows
 
 # gate-slot: ktest_cap_generation_canary_rv 30
@@ -508,13 +523,13 @@ gate_rows_core_fault_row() {
             else
                 AARCH64_CONFIG="$cfg" a64_kbuild "qemu,abichild-fat-row" || { bad; echo "      aarch64 kernel did not build"; return; }
                 cp "$A64_IMG" "$kimg"
-                make $AZOS_OUT/build/disk-aarch64-abitest.img >/dev/null 2>&1 || { bad; echo "      disk image build failed"; return; }
+                make_disk $AZOS_OUT/build/disk-aarch64-abitest.img || return
                 cp $AZOS_OUT/build/disk-aarch64-abitest.img "$disk"
             fi
             par_ready
             while [ $(qemu_count) -ge 4 ]; do sleep 2; done
             if [ "$isa" = rv ]; then
-                "$QEMU" -machine virt -nographic -bios default -kernel "$kimg" -smp 4 -global virtio-mmio.force-legacy=false \
+                "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp 4 -global virtio-mmio.force-legacy=false \
                     -drive file="$disk",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 </dev/null >"$log" 2>&1 &
             else
                 "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic -kernel "$kimg" -global virtio-mmio.force-legacy=false \
@@ -531,7 +546,7 @@ gate_rows_core_fault_row() {
             X86_KBUILD_OUT=$AZOS_OUT/build/kernel-x86_64-core.elf \
             X86_KBUILD_ARGS="X86_64_DEFCONFIG=$cfg.def X86_64_KCONFIG=$AZOS_OUT/build/x86_64-core-$mode.config X86_64_TARGET_DIR=$AZOS_OUT/target/x86_64-core-$mode X86_64_IMG=$AZOS_OUT/build/kernel-x86_64-core.elf" \
                 x86_kbuild "abichild-fat-row" "$kimg" || { bad; echo "      make x86_64 did not build"; return; }
-            make $AZOS_OUT/build/disk-x86_64-abitest.img >/dev/null 2>&1 || { bad; echo "      disk image build failed"; return; }
+            make_disk $AZOS_OUT/build/disk-x86_64-abitest.img || return
             cp $AZOS_OUT/build/disk-x86_64-abitest.img "$disk"
             par_ready
             x86_qemu "$kimg" "$log" 300 'ABITEST\] [0-9]+ check\(s\) run|KERNEL PANIC' -smp 2 \
@@ -607,6 +622,7 @@ gate_rows_iommu_fail_open_canary() {
 gate_rows_lat_riscv64_wake_up_under_load() {
     par_row -s lat_wake_row "lat: riscv64 wake-up under load" rv "qemu,lat-smoke" PASS
     par_row -s lat_wake_row "lat: riscv64 masked-window canary" rv "qemu,lat-canary" CANARY
+    par_row -s lat_wake_row "lat: riscv64 periodic-arm canary" rv "qemu,oneshot-canary" PERIODIC
 } # gate rows
 
 # gate-slot: scale_hold_canary_row 10
@@ -751,7 +767,7 @@ par -s -h "supply chain: SBOM" sbom_row
 repro_row() {
     printf "  %-26s" "supply chain: reproducible build..."
     local out
-    if ! make -s "$AZOS_OUT/build/image_hashes.rs" >/dev/null 2>&1; then
+    if ! logged make -s "$AZOS_OUT/build/image_hashes.rs"; then
         bad; echo "      could not make $AZOS_OUT/build/image_hashes.rs"; return
     fi
     if out="$(TMPDIR="$AZOS_OUT/build" bash "${REPO_ROOT}/tools/gate/repro_check.sh" 2>&1)"; then
@@ -824,4 +840,11 @@ gate_rows_iommu_pool_row_riscv64() {
 # gate-slot: iommu_net_row_riscv64 33
 gate_rows_iommu_riscv_iommu_starts_open_canary() {
     par "iommu: riscv-iommu starts open canary" iommu_boot_row_riscv64 "iommu: riscv-iommu starts open canary" CANARY
+} # gate rows
+
+# gate-slot: preset_boot_generic_aarch64_hvf_canary 40
+gate_rows_ram_sweep_riscv64() {
+    for ram_mib in min 128 512 1024 3072 4096 6144 16384 below-min; do
+        par -s "ram sweep: riscv64 $ram_mib" preset_boot_row generic riscv64 tcg "" "$ram_mib"
+    done
 } # gate rows

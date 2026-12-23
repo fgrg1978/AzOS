@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! SpacemiT K1 I2C (`spacemit,k1-i2c`) moves one byte per step over [`I2cBus`].
-//! The register map and the step order come from Linux v7.2.9 `i2c-k1.c`.
+//! The register offsets, the bits and the transfer steps come from Linux v7.3.10 `i2c-k1.c`.
 //!
 //! `ICR.TB` starts a byte, and `ISR.ITE` or `IRF` says it finished. SCL stays
 //! low until the next `TB`, so a late step only slows the wire. There is no
-//! FIFO and no `ILCR`, so the rate is the functional clock and `ICR.MODE_FAST`.
+//! FIFO. The driver leaves the divider registers (`ILCR`, `IWCR`) at their reset
+//! values, so the rate is the functional clock and `ICR.MODE_FAST`.
 //!
 //! [`K1Master::service`] reads `ISR` once, clears write-one-to-clear events,
 //! and moves one byte. It does not wait inside the step.
@@ -23,14 +24,14 @@
 use crate::i2c_txn::{BusTxn, I2cBus, TXN_RD_MAX};
 use azos_drvkit::Mmio;
 
-// Registers (i2c-k1.c:16-20).
+// Registers (i2c-k1.c).
 pub const ICR: usize = 0x00;
 pub const ISR: usize = 0x04;
 pub const IDBR: usize = 0x0c;
 pub const IRCR: usize = 0x18;
 pub const IBMR: usize = 0x1c;
 
-// ICR bits (i2c-k1.c:22-43).
+// ICR bits (i2c-k1.c).
 pub const CR_START: u32 = 1 << 0;
 pub const CR_STOP: u32 = 1 << 1;
 pub const CR_ACKNAK: u32 = 1 << 2;
@@ -43,7 +44,7 @@ pub const CR_IUE: u32 = 1 << 14;
 pub const CR_GCD: u32 = 1 << 21;
 pub const CR_MSDE: u32 = 1 << 26;
 
-// ISR bits (i2c-k1.c:57-75). `ACKNAK`, `UB`, `IBB` are levels; the rest are
+// ISR bits (i2c-k1.c). `ACKNAK`, `UB`, `IBB` are levels; the rest are
 // write-one-to-clear (`:254-257`).
 pub const SR_ACKNAK: u32 = 1 << 14;
 pub const SR_UB: u32 = 1 << 15;
@@ -62,24 +63,24 @@ pub const SR_RXHF: u32 = 1 << 29;
 pub const SR_RXF: u32 = 1 << 30;
 pub const SR_RXOV: u32 = 1 << 31;
 
-/// ISR bits a write of ones clears (`i2c-k1.c:77-81`).
+/// ISR bits a write of ones clears (`i2c-k1.c`).
 pub const SR_EVENTS: u32 = SR_RXOV | SR_RXF | SR_RXHF | SR_TXE | SR_TXDONE | SR_MSD | SR_SSD
     | SR_SAD | SR_BED | SR_GCAD | SR_IRF | SR_ITE | SR_ALD;
 
-/// Any of these fails the transaction (`i2c-k1.c:107`).
+/// Any of these fails the transaction (`i2c-k1.c`).
 pub const SR_ERR: u32 = SR_BED | SR_RXOV | SR_ALD;
 
-// IRCR (i2c-k1.c:83-85).
+// IRCR (i2c-k1.c).
 /// Bypass the SDA glitch filter: it delays the repeated start.
 pub const RCR_SDA_GLITCH_NOFIX: u32 = 1 << 7;
 /// Bits 3:0 count the SCL cycles one bus-reset request clocks.
 pub const RCR_RST_CYC_MASK: u32 = 0xF;
 
-// IBMR (i2c-k1.c:87-89).
+// IBMR (i2c-k1.c).
 pub const BMR_SDA: u32 = 1 << 0;
 pub const BMR_SCL: u32 = 1 << 1;
 
-/// Recovery clocks before the bus is given up (`i2c-k1.c:99`).
+/// Recovery clocks before the bus is given up (`i2c-k1.c`).
 pub const RESET_CLOCKS_MAX: u8 = 9;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -214,7 +215,7 @@ impl K1Master {
                         self.put_byte(r, &mut a);
                     } else {
                         // Last write byte is out, no STOP: the read starts with a repeated
-                        // START (`i2c-k1.c:516-526`).
+                        // START (`i2c-k1.c`).
                         self.start_part(r, &mut a, true);
                     }
                 }
@@ -244,7 +245,7 @@ impl K1Master {
         None
     }
 
-    /// Program the unit while it is disabled (SDA glitch filter bypassed, stale events cleared), then enable it (`i2c-k1.c:259-312`).
+    /// Program the unit while it is disabled (SDA glitch filter bypassed, stale events cleared), then enable it (`i2c-k1.c`).
     fn begin<R: Mmio + ?Sized>(&mut self, r: &R, txn: BusTxn, now: u64) {
         r.write32(ICR, self.icr_on & !CR_IUE);
         r.write32(IRCR, r.read32(IRCR) | RCR_SDA_GLITCH_NOFIX);
@@ -279,7 +280,7 @@ impl K1Master {
         }
     }
 
-    /// Start the next read. The last one is NACK plus STOP (`i2c-k1.c:341-348`).
+    /// Start the next read. The last one is NACK plus STOP (`i2c-k1.c`).
     fn trigger_read<R: Mmio + ?Sized>(&self, r: &R, a: &Active) {
         let last = a.got + 1 == a.txn.rd_len as usize;
         r.write32(ICR, self.icr_on | CR_TB | if last { CR_STOP | CR_ACKNAK } else { 0 });

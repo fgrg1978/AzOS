@@ -98,7 +98,7 @@ pub fn map_fixed(user_pt: usize, addr: u64, len: usize, prot: u64, allowed: bool
         va += page;
     }
     if !azos_sched::mm_charge(pages as u32) {
-        return Status::NoMemory.to_syscall_ret();
+        return crate::handlers::over_budget();
     }
     // The committed form of an anonymous mapping, as `sys_mmap` makes one for a
     // task that takes no page fault.

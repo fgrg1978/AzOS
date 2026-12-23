@@ -34,6 +34,9 @@ azos_sched = { path = "shims/sched", package = "cap_test_sched" }
 [dev-dependencies]
 
 [features]
+# Mirrors azos_caps's (the pulled-in cap_store.rs).
+personality-linux = []
+personality-foreign = []
 # Declared for the pulled file_cap.rs (`trees_covering_for_write`); its canary runs in syscall-tests.
 reserved-subtree-canary = []
 reserved-domain-class-live-canary = ["azos_abi/reserved-domain-class-live-canary"]
@@ -41,12 +44,14 @@ minted-pkg-write-canary = []
 scratch-reach-canary = []
 minted-tree-never-freed-canary = []
 minted-exit-kept-canary = []
+mint-share-ignored-canary = []
 stale-mask-canary = []
 subtree-root-warrant-canary = []
 # Pulled-in source declares it (cap_store.rs `cell_source`); the cfg is kernel-only.
 cap-table-cross-type-canary = []
 # Gate canary (ipc-tests `port`): SYS_CAP_CLOSE of the last READ handle raises no capability event (`cap_store::close`), so a port binding made through it stays.
 cap-close-no-event-canary = []
+cap-close-mapping-kept-canary = []
 # Declared for the pulled `cap_store.rs`.
 msi-arrival-canary = []
 # Host canary (tests/host/ipc-tests): a domain with a live msi binding and no slot capability may take device registers.
@@ -55,12 +60,20 @@ msi-bound-canary = []
 # capability derived from a revoked one is not refused before the sweep frees
 # it. Never in a real build.
 revoke-chain-canary = []
-# `cap_store.rs` `grant_like`: the parent is not looked at again after the copy
+claim-from-live-canary = []
+claim-owner-first-canary = []
+# `cap_store.rs`: a fork child draws its own handle mask; an exec and an exit keep the old one.
+handle-mask-not-inherited-canary = []
+handle-mask-kept-canary = []
+# `cap_store.rs` `fork_copy`: the parent is not looked at again after the copy
 # is installed, so a copy made across a revoke of its ancestor stays live.
 fork-revoke-canary = []
 # `cap_store.rs` `move_caps`: a capability whose badge the kernel stamped moves by message.
 stamped-move-canary = []
 sticky-badge-dropped-canary = []
+files-right-widened-canary = []
+install-at-swept-canary = []
+fork-reserve-live-canary = []
 confirm-evaluated-canary = []
 # `cap_store.rs` `SweptSet`'s canaries (MemObj revoke, tests/host/ipc-tests): the
 # pulled sweep carries the sites, only the ipc suite enables them.
@@ -68,16 +81,20 @@ memobj-sweep-no-hook-canary = []
 revoke-parks-loses-cap-canary = []
 file-message-transfer-canary = []
 socket-dup-message-canary = []
+file-move-no-reserve-canary = []
+file-move-no-release-canary = []
+file-push-unsolicited-canary = []
+reply-count-unchecked-canary = []
 move-without-transfer-canary = []
 socket-refusal-consumes-canary = []
 forward-full-silent-canary = []
 forward-full-per-slot-canary = []
 file-lease-not-swept-canary = []
 file-lease-parent-lost-canary = []
-file-lease-bounded-cap-canary = []
 file-lease-reparent-eager-canary = []
 hooks-inflight-ignored-canary = []
 hooks-inflight-armed-late-canary = []
+file-lease-bounded-cap-canary = []
 cap-refusal-consumes-always-canary = []
 memobj-sweep-no-retain-canary = []
 # `cap.rs` `hand_on`'s canary (delete is not revoke): the pulled table
@@ -85,6 +102,11 @@ memobj-sweep-no-retain-canary = []
 delete-revokes-canary = []
 quota-stop-refused-canary = []
 quota-racy-canary = []
+caveat-read-no-recheck-canary = []
+caveat-block-reused-canary = []
+quota-move-copies-canary = []
+escape-class-open-canary = []
+quota-charge-lockfree-canary = []
 quota-fork-copies-canary = []
 quota-window-no-refill-canary = []
 quota-window-index-unmasked-canary = []
@@ -97,3 +119,7 @@ quota-idempotent-charged-canary = []
 move-lifts-depth-canary = []
 # Pulled in by #[path] from crates/core/caps/src/cap.rs.
 cap-close-no-gen-canary = []
+# Pulled in by #[path] from crates/core/caps/src/cap_store.rs.
+io-resolve-quota-lockfree-canary = []
+# Pulled in by #[path] from crates/core/caps/src/cap_store.rs.
+sweep-mapped-deferred-canary = []

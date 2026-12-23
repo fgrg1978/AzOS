@@ -240,6 +240,24 @@ fn concurrent_drop_policy_loses_nothing_it_did_not_count() {
     assert_eq!(c.drops(), drops);
 }
 
+/// One entry cannot hold the overwrite policy's mark, so no region is laid out or opened that way.
+#[test]
+fn one_entry_overwrite_ring_refused() {
+    let r = Region::new(1, 1, POLICY_DROP);
+    let (base, bytes) = (r.base(), region_bytes(1, 1));
+    assert!(TraceGeometry::from_header(base, bytes).is_some());
+    unsafe { core::ptr::write_volatile((base + HDR_POLICY) as *mut u32, POLICY_OVERWRITE) };
+    assert!(TraceGeometry::from_header(base, bytes).is_none());
+    assert!(std::panic::catch_unwind(|| Region::new(1, 1, POLICY_OVERWRITE)).is_err(), "laid out");
+}
+
+#[test]
+#[should_panic(expected = "cpu past the region")]
+fn cpu_past_the_region_refused() {
+    let r = Region::new(2, 4, POLICY_DROP);
+    TraceConsumer::new(r.base(), &geom(&r, 2, 4), 2);
+}
+
 /// What it read plus what it counted lost covers every index exactly once.
 #[test]
 fn concurrent_overwrite_never_hands_out_a_torn_record() {

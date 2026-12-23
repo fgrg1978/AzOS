@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 #![no_std]
+#![cfg(not(target_os = "uefi"))]
 
 //! Off x86_64 the platform modules are absent and the contract methods are `todo!()`.
 
@@ -49,6 +50,7 @@ macro_rules! on_x86 {
 
 pub mod api_impl;
 mod platform_impl;
+mod lines;
 
 pub use azos_arch_api::{
     ArchEntry, ArchPlatform, FirmwareMemory, Boot, Cpu, HartStartError, InterruptState, Interrupts, Mmu,
@@ -56,6 +58,7 @@ pub use azos_arch_api::{
 };
 pub use azos_arch_api::{CasOrder, SpinWait};
 pub use azos_arch_api::Pmu;
+pub use azos_arch_api::WiredLines;
 pub use azos_arch_api::ioport;
 
 pub use api_impl::{UserAccess, X86_64, X86_64_ARCH};

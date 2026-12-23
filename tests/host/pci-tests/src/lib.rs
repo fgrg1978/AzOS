@@ -15,6 +15,7 @@ mod host_dt_test;
 mod rp1_test;
 mod master_test;
 mod groups_test;
+mod messages_test;
 
 use azos_pci::*;
 

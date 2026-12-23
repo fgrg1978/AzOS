@@ -125,6 +125,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_dtb"
+version = "0.1.0"
+dependencies = [
+ "azos_limits_core",
+]
+
+[[package]]
+name = "azos_energy"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+ "azos_dtb",
+]
+
+[[package]]
 name = "azos_hwbus_match"
 version = "0.1.0"
 
@@ -172,6 +187,7 @@ dependencies = [
  "azos_ktest",
  "azos_libsys_macros",
  "azos_rings",
+ "azos_rt_core",
 ]
 
 [[package]]
@@ -256,6 +272,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_rt_core"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+]
+
+[[package]]
 name = "azos_safety_list"
 version = "0.1.0"
 
@@ -297,6 +320,8 @@ dependencies = [
  "azos_abi",
  "azos_crypto",
  "azos_decision",
+ "azos_devif",
+ "azos_energy",
  "azos_hwbus_match",
  "azos_limits_sys",
  "azos_rings",

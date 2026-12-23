@@ -102,6 +102,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_dtb"
+version = "0.1.0"
+dependencies = [
+ "azos_limits_core",
+]
+
+[[package]]
 name = "azos_idl"
 version = "0.1.0"
 dependencies = [
@@ -142,12 +149,14 @@ version = "0.1.0"
 name = "azos_mm_tests"
 version = "0.1.0"
 dependencies = [
+ "azos_abi",
  "azos_arch_api",
  "azos_chaos",
  "azos_common",
  "azos_crypto",
  "azos_decision",
  "azos_drv_api",
+ "azos_dtb",
  "azos_limits",
  "azos_memory_api",
  "cap_test_sync",
@@ -189,6 +198,7 @@ version = "0.1.0"
 dependencies = [
  "azos_common",
  "azos_limits",
+ "azos_rings",
 ]
 
 [[package]]

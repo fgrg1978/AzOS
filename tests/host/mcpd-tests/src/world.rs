@@ -5,7 +5,6 @@
 use crate::bridge::{Bridge, Config, Host, Invoked, Link, Minted, Warrant};
 use crate::catalog::{Export, Iface};
 use crate::warrant::{to_hex, Keys};
-use azos_abi::cap::{ty, CapHandle};
 use azos_abi::error::Status;
 use azos_decision::{Rule, Verdict};
 use azos_decisions::{DecisionsIdl, Filter, ProvenanceRecord, Service, Source};
@@ -151,11 +150,6 @@ pub const EP_DECISIONS: u32 = 1;
 pub const COPY_SLOT: u16 = 40;
 pub const OTHER_SLOT: u16 = 41;
 
-/// The handle of a copy in slot `slot`, generation `generation`.
-pub fn copy_handle(slot: u16, generation: u16) -> u32 {
-    CapHandle::pack(ty::ENDPOINT, generation, slot).0
-}
-
 pub struct Kernel {
     pub now: u64,
     pub journal: Vec<ProvenanceRecord>,
@@ -213,11 +207,11 @@ impl Kernel {
     }
 
     /// A derive record as the kernel writes one: the copy's reference in `domain`'s table, its expiry third.
-    pub fn derive(&mut self, domain: u32, copy: u32, expiry_ns: u64) -> u64 {
-        let h = CapHandle(copy);
-        let seq = self.record_n(Rule::CapDerive, Verdict::Admit, domain, [0, 0, expiry_ns]);
-        self.journal.last_mut().unwrap().warrant = azos_decision::warrant_ref(domain, h.slot(), h.generation());
-        seq
+    pub fn derive(&mut self, domain: u32, slot: u16, generation: u16, expiry_ns: u64) -> u64 {
+        let copy = azos_decision::warrant_ref(domain, slot, generation);
+        self.record_n(Rule::CapDerive, Verdict::Admit, domain, [0, 0, expiry_ns]);
+        self.journal.last_mut().unwrap().warrant = copy;
+        copy
     }
 }
 
@@ -240,17 +234,19 @@ impl Host for Kernel {
         }
         // Minted: the derive record is the Domain's, and its third number is the expiry asked for.
         let expiry_ns = w.expiry_ns;
-        let copy = copy_handle(COPY_SLOT, self.invokes as u16);
+        let generation = self.invokes as u16;
         if self.foreign_derive_first {
-            self.derive(DOMAIN + 2, copy_handle(OTHER_SLOT, 1), expiry_ns + 7);
+            self.derive(DOMAIN + 2, OTHER_SLOT, 1, expiry_ns + 7);
         }
         if let Some(slot) = self.foreign_same_expiry {
-            self.derive(DOMAIN + 2, copy_handle(slot, self.invokes as u16), expiry_ns);
+            self.derive(DOMAIN + 2, slot, generation, expiry_ns);
         }
-        if self.keep_admits {
-            self.derive(DOMAIN, copy, expiry_ns);
-        }
-        let minted = Some(Minted::of(copy, expiry_ns));
+        let copy = if self.keep_admits {
+            self.derive(DOMAIN, COPY_SLOT, generation, expiry_ns)
+        } else {
+            azos_decision::warrant_ref(DOMAIN, COPY_SLOT, generation)
+        };
+        let minted = Some(Minted { expiry_ns, copy });
         if self.refuse_call {
             self.record_n(Rule::CapDenial, Verdict::Deny, ME, [0, 0, 0]);
             return Invoked { result: Err(-1), minted };

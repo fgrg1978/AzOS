@@ -18,15 +18,15 @@ entseed_boot() { # entseed_boot <riscv64|aarch64> <disk|-> <log> <rng yes|no> <s
     [ "$rng" = yes ] && rngarg="-device virtio-rng-device"
     # A board with no entropy source at all: QEMU `-cpu max` has FEAT_RNG and
     # no switch to drop it, so the aarch64 boot without virtio-rng arms the
-    # runtime canary that skips the CPU source (riscv64's default `-cpu rv64`
-    # has no Zkr). Without it the pool seeds from RNDRRS and these rows test
+    # runtime canary that skips the CPU source (riscv64 boots with
+    # `--no-zkr`: the stock hart has none). Without it the pool seeds from RNDRRS and these rows test
     # nothing about the persisted seed.
     [ "$rng" = no ] && [ "$isa" = aarch64 ] && nocpu="canary=entropy-cpu-skip"
     [ "$disk" != "-" ] && diskarg="-drive file=$disk,if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0"
     while [ $(qemu_count) -ge 4 ]; do sleep 2; done
     if [ "$isa" = riscv64 ]; then
         # shellcheck disable=SC2086
-        "$QEMU" -machine virt -nographic -bios default -kernel "${ENTSEED_RV_KERNEL}" -smp 2 \
+        "$QEMU_RV" --no-zkr -machine virt -nographic -bios default -kernel "${ENTSEED_RV_KERNEL}" -smp 2 \
             -global virtio-mmio.force-legacy=false ${dtbarg[@]+"${dtbarg[@]}"} $diskarg $rngarg $netarg </dev/null >"$log" 2>&1 &
     else
         # shellcheck disable=SC2086

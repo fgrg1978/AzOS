@@ -11,6 +11,8 @@ use crate::wdt_sp5100 as t;
 
 #[path = "../../../../crates/drivers/wdt/src/jh7110_timeout.rs"]
 mod jh7110_timeout;
+#[path = "wdt_power_down_tests.rs"]
+mod power_down_tests;
 
 #[test]
 fn jh7110_advertises_the_programmed_watchdog_timeout() {

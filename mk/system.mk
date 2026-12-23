@@ -4,12 +4,12 @@
 # `make build` and `make qemu` use, one per ISA.
 # Included by the top-level Makefile; the order of the includes there is part of the contract.
 
-# The images the .config enables (USER_ON, mk/vars.mk), written only when the
-# selection changes, so the digest tables and the volumes follow Kconfig and not
-# only the ELFs' timestamps.
+# The images the .config enables (USER_ON, mk/vars.mk) and those the digest
+# tables bind (TABLE_ON), written only when one of the two selections changes,
+# so the tables and the volumes follow Kconfig and not only the ELFs' timestamps.
 $(USER_ON_STAMP): FORCE
 	@mkdir -p $(OUT_BUILD)
-	@printf '%s\n' "$(foreach e,$(IMAGE_ELFS_ON),$(firstword $(subst =, ,$(e))))" > $@.tmp \
+	@printf '%s\n' "$(foreach e,$(IMAGE_ELFS_ON),$(firstword $(subst =, ,$(e))))" "$(foreach e,$(IMAGE_ELFS_BOUND),$(firstword $(subst =, ,$(e))))" > $@.tmp \
 	  && { cmp -s $@.tmp $@ && rm -f $@.tmp || mv -f $@.tmp $@; }
 
 # Kconfig SYSIMAGE_STATIC: those programs keep the static, LTO link.
@@ -38,12 +38,17 @@ define system_volume_recipe
 	dd if=/dev/zero of=$@ bs=512 count=8 seek=65536 conv=notrunc
 	mkfs.fat -F 32 -n "ROBTOS" $@ 32768
 	$(volume_notices)
+	@$(PYTHON) tools/lint/spdx_headers.py --image-notices $@.notice.txt $@.crates.txt \
+	    $(foreach e,$(SYS_ELFS),$(firstword $(subst =, ,$(e))))
+	mcopy -o -i $@ $@.notice.txt ::NOTICE.TXT
+	mcopy -o -i $@ $@.crates.txt ::THIRDPTY.TXT
 	@printf "Hello from AzOS FAT32!\n" > $@.tmp_hello.txt
 	@printf "$(SYS_INI)autorun=\n" > $@.tmp_config.ini
-	@printf "format=1\nactive_slot=a\nboot_count=0\nlast_good=a\nfw_version_a=0\nfw_version_b=0\n" > $@.tmp_bootmeta
+	@printf "format=1\nfactory=1\nactive_slot=a\nboot_count=0\nlast_good=a\nfw_version_a=0\nfw_version_b=0\n" > $@.tmp_bootmeta
 	mcopy -i $@ $@.tmp_hello.txt ::HELLO.TXT
 	$(if $(filter PKGD PKG,$(USER_ON)),mmd -i $@ ::PKG)
 	$(if $(filter AUDREF,$(USER_ON)),mmd -i $@ ::AUDIT)
+	$(if $(filter LOGD,$(USER_ON)),mmd -i $@ ::LOG)
 	$(foreach e,$(SYS_ELFS),mcopy -i $@ $(lastword $(subst =, ,$(e))) ::$(firstword $(subst =, ,$(e)));)
 	$(if $(SYS_SYSIMG),mcopy -i $@ $(SYS_SYSIMG) ::SYSIMG.ELF)
 	mcopy -i $@ $(OUT_BUILD)/behavior.mbl ::BEHAVIOR.MBL
@@ -84,22 +89,3 @@ $(SYSTEM_VOLUME_BASE_x86_64): SYS_ELFS = $(IMAGE_ELFS_X86_64_ON)
 $(SYSTEM_VOLUME_BASE_x86_64): SYS_SYSIMG = $(if $(SYSIMG_ON),$(SYSIMG_ELF_X86_64))
 $(SYSTEM_VOLUME_BASE_x86_64): $(IMAGE_ELF_PATHS_X86_64_ON) $(SYSTEM_DATA) $(if $(SYSIMG_ON),$(SYSIMG_ELF_X86_64))
 	$(system_volume_recipe)
-
-# The same volume plus BusyBox (BUSYBOX_ON), which is third-party and has no
-# USERSPACE_ symbol of its own: BUSYBOX is its Kconfig choice.
-define system_busybox_recipe
-	$(call busybox_volume,$(SYS_BUSYBOX))
-	@echo "[DISK] FAT32 image: $@ (the system volume plus third-party BUSYBOX.ELF)"
-endef
-
-$(OUT_BUILD)/disk-system-busybox.img: SYS_BUSYBOX := $(BUSYBOX_ELF_RISCV64)
-$(OUT_BUILD)/disk-system-busybox.img: $(SYSTEM_VOLUME_BASE_riscv64) $(wildcard $(BUSYBOX_ELF_RISCV64)) $(BUSYBOX_VOLUME_DEPS)
-	$(system_busybox_recipe)
-
-$(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-system-busybox.img: SYS_BUSYBOX := $(BUSYBOX_ELF_AARCH64)
-$(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-system-busybox.img: $(SYSTEM_VOLUME_BASE_aarch64) $(wildcard $(BUSYBOX_ELF_AARCH64)) $(BUSYBOX_VOLUME_DEPS)
-	$(system_busybox_recipe)
-
-$(OUT_BUILD)/disk-x86_64-system-busybox.img: SYS_BUSYBOX := $(BUSYBOX_ELF_X86_64)
-$(OUT_BUILD)/disk-x86_64-system-busybox.img: $(SYSTEM_VOLUME_BASE_x86_64) $(wildcard $(BUSYBOX_ELF_X86_64)) $(BUSYBOX_VOLUME_DEPS)
-	$(system_busybox_recipe)

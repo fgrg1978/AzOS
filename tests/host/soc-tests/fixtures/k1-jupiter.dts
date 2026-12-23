@@ -145,7 +145,7 @@
 			#thermal-sensor-cells = <1>;
 		};
 
-		/* gpio and pwm0 as k1.dtsi (Linux v7.2.9) has them, minus the
+		/* gpio and pwm0 as k1.dtsi (Linux v7.3.10) has them, minus the
 		 * interrupt and gpio-ranges properties the bind never reads; every
 		 * clock and reset of both is the (unmodelled) APBC controller's. */
 		gpio: gpio@d4019000 {

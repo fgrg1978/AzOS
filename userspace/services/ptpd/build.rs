@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The measured riscv64 call chain with frame buffers uses 15.5 KiB, or 19.4 KiB with margin.
+//! The queue owns static frame buffers. The remaining call chain fits in 16 KiB with the lint margin.
 
 fn main() {
-    println!("cargo:rustc-link-arg-bins=-zstack-size={}", 20 * 1024);
+    println!("cargo:rustc-link-arg-bins=-zstack-size={}", 16 * 1024);
 }

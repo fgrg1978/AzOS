@@ -89,7 +89,22 @@ const SCRIPTS: [(&str, &str); 6] = [
     ("linker-x86_64-limine.ld", include_str!("../../../../arch/x86_64/boot/linker-x86_64-limine.ld")),
 ];
 
-/// The scripts on disk are all of them: a seventh kernel script added without the section fails here instead of linking an unprotected kernel.
+/// Whether `ld` lays out nothing itself and takes its whole layout from a script of [`SCRIPTS`].
+fn wraps_a_covered_script(ld: &str) -> bool {
+    !ld.contains("SECTIONS")
+        && ld.lines().filter_map(|l| l.trim().strip_prefix("INCLUDE ")).any(|inc| {
+            SCRIPTS.iter().any(|(n, _)| inc.trim().ends_with(&format!("/boot/{n}")))
+        })
+}
+
+#[test]
+fn plain_wrappers_inherit_the_layout() {
+    assert!(wraps_a_covered_script("X = 1;\nINCLUDE arch/x86_64/boot/linker-x86_64.ld\nENTRY(a)"));
+    assert!(!wraps_a_covered_script("INCLUDE arch/x86_64/boot/linker-x86_64.ld\nSECTIONS { .late : { *(.late) } }"));
+    assert!(!wraps_a_covered_script("INCLUDE arch/x86_64/boot/other.ld"));
+}
+
+/// The scripts on disk are all of them: a further kernel script added without the section fails here instead of linking an unprotected kernel.
 #[test]
 fn every_kernel_linker_script_is_covered() {
     let arch = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../arch");
@@ -97,8 +112,12 @@ fn every_kernel_linker_script_is_covered() {
         .unwrap()
         .filter_map(|isa| std::fs::read_dir(isa.unwrap().path().join("boot")).ok())
         .flatten()
-        .map(|e| e.unwrap().file_name().into_string().unwrap())
-        .filter(|n| n.starts_with("linker") && n.ends_with(".ld"))
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            let n = p.file_name().unwrap().to_str().unwrap();
+            n.starts_with("linker") && n.ends_with(".ld") && !wraps_a_covered_script(&std::fs::read_to_string(p).unwrap())
+        })
+        .map(|p| p.file_name().unwrap().to_str().unwrap().to_string())
         .collect();
     on_disk.sort();
     let mut listed: Vec<String> = SCRIPTS.iter().map(|(n, _)| n.to_string()).collect();

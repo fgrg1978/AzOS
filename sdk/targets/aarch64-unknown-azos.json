@@ -28,13 +28,15 @@
       "--fix-cortex-a53-843419",
       "--image-base=0x200000",
       "-zmax-page-size=4096",
+      "-zcommon-page-size=4096",
       "--apply-dynamic-relocs",
+      "--pack-dyn-relocs=relr",
       "-e",
       "_azos_entry"
     ]
   },
   "relocation-model": "pic",
-  "relro-level": "off",
+  "relro-level": "full",
   "stack-probes": {
     "kind": "inline"
   },

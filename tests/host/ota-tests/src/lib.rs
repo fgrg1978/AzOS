@@ -666,6 +666,52 @@ mod tests {
         assert!(!ota_check_rollback_pure(u32::MAX - 1, closed.min_fw_version));
     }
 
+    /// A file that failed to read is neither missing nor torn; the other record is used if it holds.
+    #[test]
+    fn unreadable_record_is_not_absent() {
+        let good = MetaFile::Record(record(5, SLOT_A, SLOT_A, 0));
+        for other in [MetaFile::Absent, MetaFile::Unusable, MetaFile::Unreadable] {
+            assert_eq!(ota_boot_meta_state(MetaFile::Unreadable, other), MetaState::Unreadable);
+            assert_eq!(ota_boot_meta_state(other, good), ota_boot_meta_state(good, other));
+            assert!(matches!(ota_boot_meta_state(good, other), MetaState::Record(_)));
+            let asked = ota_stored_meta_pure(MetaFile::Unreadable, other, || panic!("no new volume fails to read"));
+            assert_eq!(asked, Err(MetaLoss::Unreadable));
+        }
+        assert_eq!(ota_boot_meta_state(MetaFile::Unreadable, MetaFile::Refused), MetaState::Refused);
+        assert_eq!(ota_stored_meta_pure(MetaFile::Absent, MetaFile::Unusable, || None), Err(MetaLoss::Gone));
+        assert_eq!(ota_stored_meta_pure(MetaFile::Absent, MetaFile::Absent, || Some(BootMeta::default())), Ok(BootMeta::default()));
+    }
+
+    /// **Canary:** `update-canary-prefix-read`.
+    #[test]
+    fn read_error_is_no_prefix() {
+        let read = |steps: &[Result<usize, ()>], len: usize| {
+            let mut steps = steps.iter();
+            read_whole(&mut vec![0u8; len], |_| *steps.next().unwrap())
+        };
+        assert_eq!(read(&[Ok(4), Ok(3), Ok(0)], 10), FileRead::Read(7));
+        assert_eq!(read(&[Ok(4), Ok(6)], 10), FileRead::Read(10), "a full buffer asks no more");
+        assert_eq!(read(&[Ok(0)], 10), FileRead::Read(0), "an empty file");
+        assert_eq!(read(&[Ok(4), Err(())], 10), FileRead::Unreadable);
+        assert_eq!(read(&[Err(())], 10), FileRead::Unreadable);
+    }
+
+    /// **Canary:** `update-canary-factory-mark`.
+    #[test]
+    fn factory_mark_makes_new_volume() {
+        let new = |text: &[u8], dev| ota_new_volume_pure(FileRead::Read(text.len()), text, dev).is_some();
+        let mut plain = [0u8; META_RECORD_MAX_BYTES];
+        let n = serialize_boot_meta(&BootMeta::default(), &mut plain);
+        for dev in [false, true] {
+            assert!(new(b"format=1\nfactory=1\nactive_slot=a\n", dev));
+            for other in [&plain[..n], b"", b"format=1\nfactory=0\n", b"format=2\nfactory=1\n", b"factory=1\n", b"\0\0\0"] {
+                assert!(!new(other, dev), "{:?}", String::from_utf8_lossy(other));
+            }
+            assert!(ota_new_volume_pure(FileRead::Unreadable, b"", dev).is_none());
+            assert_eq!(ota_new_volume_pure(FileRead::Absent, b"", dev).is_some(), dev);
+        }
+    }
+
     /// With BOOTMETA refused an A/B slot clears no boot floor. **Canary:** `update-canary-refused-floors`.
     #[test]
     fn refused_normal_slot_refused() {

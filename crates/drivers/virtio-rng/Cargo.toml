@@ -15,3 +15,6 @@ azos_drvkit = { path = "../kit" }
 azos_virtio_proto = { path = "../virtio-proto" }
 # The ring writes' order before the doorbell (`order`).
 azos_dma = { path = "../dma" }
+
+[lints]
+workspace = true

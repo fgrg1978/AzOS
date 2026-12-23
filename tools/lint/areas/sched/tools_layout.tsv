@@ -2,5 +2,6 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # Tools of this area: role, TAB, entry, TAB, state, TAB, why (tools/lint/tools_layout.py).
 build	micro_topology.py	placed	-
+lint	slot_tables_lint.py	placed	-
 lint	task_place_lint.baseline	incoming	-
 lint	task_place_lint.py	incoming	-

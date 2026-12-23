@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! How often a refused connection is recorded, and when the Domain counts as short of memory.
 
-use crate::policy::{may_listen, Pressure, Refusals, Trail, Volume};
+use crate::policy::{may_listen, Pressure, Refusals, SeedStep, SeedWait, Trail, Volume};
 
 #[test]
 fn a_flood_of_refusals_is_one_record_per_window() {
@@ -169,4 +169,14 @@ fn one_refusal_per_connection_costs_one_record_a_window() {
 fn port_opens_only_with_login() {
     assert!(!may_listen(0), "a port with nobody to log in");
     assert!(may_listen(1));
+}
+
+/// **Canary.** `sshd-unseeded-canary`: it goes on at once with an unseeded pool.
+#[test]
+fn host_key_waits_for_seed() {
+    let mut w = SeedWait::new();
+    assert_eq!(w.step(0, false), SeedStep::Note, "the first wait says so");
+    assert_eq!(w.step(5_000, false), SeedStep::Wait);
+    assert_eq!(w.step(SeedWait::NOTE_MS, false), SeedStep::Note, "and again once per period");
+    assert_eq!(w.step(SeedWait::NOTE_MS + 1, true), SeedStep::Go, "seeded: the key is made");
 }

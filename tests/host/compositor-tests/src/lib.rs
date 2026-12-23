@@ -154,29 +154,31 @@ mod server {
     #[derive(Default)]
     struct World {
         /// The client's objects by the handle they arrive as.
-        objects: HashMap<u32, Vec<Page>>,
-        mapped: Vec<u32>,
-        unmapped: Vec<u32>,
-        closed: Vec<u32>,
+        objects: HashMap<azos_abi::cap::HandleWord, Vec<Page>>,
+        mapped: Vec<azos_abi::cap::HandleWord>,
+        unmapped: Vec<azos_abi::cap::HandleWord>,
+        closed: Vec<azos_abi::cap::HandleWord>,
         /// (handle, badge) of every right derived; the handles revoked.
-        rights: Vec<(u32, u32)>,
-        revoked: Vec<u32>,
+        rights: Vec<(azos_abi::cap::HandleWord, u32)>,
+        revoked: Vec<azos_abi::cap::HandleWord>,
         no_right: bool,
         /// Handles whose object maps read-only (lent without `WRITE`).
-        read_only: Vec<u32>,
+        read_only: Vec<azos_abi::cap::HandleWord>,
+        /// Handles whose client took the object back.
+        taken_back: Vec<azos_abi::cap::HandleWord>,
         console: Vec<u8>,
     }
 
     #[derive(Clone, Default)]
     struct Fake(Rc<RefCell<World>>);
 
-    const RIGHT0: u32 = 700;
+    const RIGHT0: azos_abi::cap::HandleWord = 700;
 
     impl Host for Fake {
         fn page_bytes(&self) -> usize {
             PAGE
         }
-        fn map_window(&mut self, cap: u32) -> Option<Mapped> {
+        fn map_window(&mut self, cap: azos_abi::cap::HandleWord) -> Option<Mapped> {
             let mut w = self.0.borrow_mut();
             let Some(o) = w.objects.get(&cap) else {
                 w.closed.push(cap);
@@ -189,23 +191,26 @@ mod server {
         fn unmap_window(&mut self, m: &Mapped) {
             self.0.borrow_mut().unmapped.push(m.cap);
         }
-        fn close(&mut self, cap: u32) {
+        fn close(&mut self, cap: azos_abi::cap::HandleWord) {
             self.0.borrow_mut().closed.push(cap);
+        }
+        fn lent(&self, m: &Mapped) -> bool {
+            !self.0.borrow().taken_back.contains(&m.cap)
         }
         fn pixels(&self, m: &Mapped, bytes: usize) -> &[u8] {
             // SAFETY: the object lives in the world until the test ends and the mapping is its storage. The client writes while it is read, as in the server.
             unsafe { std::slice::from_raw_parts(m.base as *const u8, bytes.min(m.pages as usize * PAGE)) }
         }
-        fn derive_right(&mut self, badge: u32) -> Option<u32> {
+        fn derive_right(&mut self, badge: u32) -> Option<azos_abi::cap::HandleWord> {
             let mut w = self.0.borrow_mut();
             if w.no_right {
                 return None;
             }
-            let h = RIGHT0 + w.rights.len() as u32;
+            let h = RIGHT0 + w.rights.len();
             w.rights.push((h, badge));
             Some(h)
         }
-        fn revoke(&mut self, right: u32) {
+        fn revoke(&mut self, right: azos_abi::cap::HandleWord) {
             self.0.borrow_mut().revoked.push(right);
         }
         fn log(&mut self, line: &[u8]) {
@@ -215,7 +220,7 @@ mod server {
 
     impl Fake {
         /// An object of `pages` pages, stored under the handle it arrives as.
-        fn object(&self, handle: u32, pages: usize) -> usize {
+        fn object(&self, handle: azos_abi::cap::HandleWord, pages: usize) -> usize {
             let mem = region(pages);
             let base = mem.as_ptr() as usize;
             self.0.borrow_mut().objects.insert(handle, mem);
@@ -260,7 +265,7 @@ mod server {
     }
 
     /// Attach a window of `s` whose object arrived as `handle`. Returns the answer and the client's pointer to its object.
-    fn attach(l: &Loop, w: &Fake, handle: u32, s: Shape) -> (azos_devif::Out<Attached>, usize) {
+    fn attach(l: &Loop, w: &Fake, handle: azos_abi::cap::HandleWord, s: Shape) -> (azos_devif::Out<Attached>, usize) {
         let pages = s.pages(PAGE) as usize;
         let base = w.object(handle, pages);
         let r = CompositorClient::new(l).attach(Lent::dup(handle, BUFFER), s).unwrap();
@@ -360,7 +365,7 @@ mod server {
         let rep = *l.last.borrow();
         assert_eq!(rep.n_caps, 1);
         let right = rep.caps[0];
-        assert_eq!((right.handle, right.mode), (RIGHT0, CAP_MODE_DUP));
+        assert_eq!((right.handle, right.mode), (RIGHT0 as u64, CAP_MODE_DUP));
         assert_eq!(right.rights, CapPerms::WRITE.bits() as u16, "the call right and nothing else");
         assert_eq!(WINDOW_RIGHTS, CapPerms::WRITE);
         assert_eq!(w.0.borrow().rights, [(RIGHT0, window_badge(id))]);
@@ -406,7 +411,7 @@ mod server {
         // The scene still has every layer: WINDOWS windows fit (the last ones are the safety display's), one more is BUSY.
         for i in 0..WINDOWS as u32 {
             *l.badge.borrow_mut() = if i as usize >= WINDOWS - WINDOWS_SAFETY_RESERVED { SAFETY_BADGE } else { 0 };
-            let (r, _) = attach(&l, &w, 100 + i, shape(i as i32, 0, 4, 4));
+            let (r, _) = attach(&l, &w, 100 + i as azos_abi::cap::HandleWord, shape(i as i32, 0, 4, 4));
             assert!(r.is_ok(), "window {i}");
         }
         let (r, _) = attach(&l, &w, 200, shape(0, 0, 4, 4));
@@ -445,6 +450,35 @@ mod server {
         assert!(c.detach().unwrap().is_ok());
         assert_eq!(l.svc.borrow().windows(), 0);
         assert_eq!(w.0.borrow().revoked, [RIGHT0 + 1, RIGHT0]);
+    }
+
+    /// A client that takes its buffer back loses its window: at the next attach, and within a second of frames without one. The others stay.
+    /// **Canary** `canary-lost-window-stays`: it keeps the slot.
+    #[test]
+    fn lost_buffer_closes_its_window() {
+        let w = Fake::default();
+        let l = lp(&w, Some((64, 48)));
+        let _ = attach(&l, &w, 40, shape(0, 0, 8, 8));
+        let _ = attach(&l, &w, 41, shape(8, 0, 8, 8));
+        w.0.borrow_mut().taken_back.push(40);
+        let _ = attach(&l, &w, 42, shape(16, 0, 8, 8));
+        assert_eq!(l.svc.borrow().windows(), 2);
+        assert_eq!(w.0.borrow().unmapped, [40]);
+        assert_eq!(w.0.borrow().revoked, [RIGHT0]);
+        w.0.borrow_mut().taken_back.push(41);
+        for _ in 0..64 {
+            l.svc.borrow_mut().drain();
+        }
+        assert_eq!(l.svc.borrow().windows(), 1);
+        assert_eq!(w.0.borrow().unmapped, [40, 41]);
+        assert!(w.console().contains("lost its buffer"));
+    }
+
+    /// The compositor's row pays one page for each window it may map.
+    #[test]
+    fn row_budget_covers_every_window() {
+        let budgets = include_str!("../../../../crates/core/topology/src/builder/image_budgets.rs");
+        assert!(budgets.contains(&format!("const COMPOSITOR_LOANS: usize = {WINDOWS};")));
     }
 
     /// The first frame paints the whole screen. After a posted rectangle, the next frame's damage is that rectangle in screen coordinates and nothing else changes.
@@ -565,7 +599,7 @@ mod server {
         let l = lp(&w, Some((64, 48)));
         let quota = WINDOWS - WINDOWS_SAFETY_RESERVED;
         for i in 0..quota as u32 {
-            let (r, _) = attach(&l, &w, 100 + i, shape(0, 0, 4, 4));
+            let (r, _) = attach(&l, &w, 100 + i as azos_abi::cap::HandleWord, shape(0, 0, 4, 4));
             assert!(r.is_ok(), "plain window {i}");
         }
         let (r, _) = attach(&l, &w, 200, shape(0, 0, 4, 4));
@@ -590,7 +624,7 @@ mod server {
         *l.badge.borrow_mut() = 0;
         let cover = shape(0, 0, 40, 40);
         for i in 0..4u32 {
-            let (r, base) = attach(&l, &w, 50 + i, cover);
+            let (r, base) = attach(&l, &w, 50 + i as azos_abi::cap::HandleWord, cover);
             assert!(r.is_ok(), "plain window {i}");
             paint(base, cover, GREEN);
         }

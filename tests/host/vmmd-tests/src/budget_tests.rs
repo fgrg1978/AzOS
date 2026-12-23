@@ -153,8 +153,8 @@ impl SeqFile for Counting {
     fn write(&mut self, _: &[u8]) -> Result<usize, IoError> {
         Err(IoError::Device)
     }
-    fn rewind(&mut self) -> Result<(), IoError> {
-        Ok(())
+    fn seek_edge(&mut self, _: crate::store::Edge) -> Result<u64, IoError> {
+        Ok(0)
     }
     fn sync(&mut self) -> Result<(), IoError> {
         self.syncs += 1;
@@ -316,4 +316,39 @@ fn a_row_backend_with_no_model_gets_no_window() {
     let w: Vec<usize> = m.windows().map(|(_, _, i)| i).collect();
     assert_eq!(w, [0, 2]);
     assert_eq!(m.windows().next().map(|(b, _, _)| b), Some(window_base(0)));
+}
+
+/// The guest is told of the devices that answer, and there is no guest when a window was refused.
+#[test]
+fn guest_is_told_registered_devices() {
+    // Console, a disk without its file, NIC.
+    let nic = Net::new(TestLink::default(), [2, 0, 0, 0, 0, 1]);
+    let m: Machine<MemStore, TestLink, TestTerm> =
+        Machine::new(kinds_of(3 | 1 << 4 | 2 << 8, 3), Some(Console::new(TestTerm::default())), None, Some(nic));
+    assert_eq!(m.register_windows(|_, _, _| true), Some(kinds_of(3 | 2 << 8, 3)));
+    assert_eq!(m.register_windows(|_, _, dev| dev != 2), None);
+}
+
+/// The driver replaces the transmit queue while a long write is half sent: the old chain is not completed into the new queue.
+#[test]
+fn replaced_queue_drops_parked_output() {
+    let mut ram = Ram::new();
+    let mut q = Queue::new(1, 16);
+    let mut t = Transport::new(Console::new(TestTerm::default()));
+    bring_up(&mut t, &mut ram, 0, &[&Queue::new(0, 16), &q]);
+    q.post(&mut ram, &[(RAM_BASE + 0x1_0000, 4 * TX_PASS_BYTES as u32, false)]);
+    kick(&mut t, &mut ram, 1);
+    assert!(t.busy(), "half sent");
+    let sent = t.dev.term.out.len();
+    w(&mut t, &mut ram, r::QUEUE_SEL, 1);
+    w(&mut t, &mut ram, r::QUEUE_READY, 0);
+    let replacement = Queue::new(2, 16);
+    set_queue(&mut t, &mut ram, 1, &replacement);
+    w(&mut t, &mut ram, r::QUEUE_READY, 1);
+    kick(&mut t, &mut ram, 1);
+    for _ in 0..8 {
+        t.poll(&mut ram);
+    }
+    assert!(!t.busy());
+    assert_eq!((t.dev.term.out.len(), replacement.used_idx(&ram)), (sent, 0));
 }

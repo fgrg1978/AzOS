@@ -7,7 +7,7 @@
 //!
 //! ```compile_fail
 //! use azos_rings::Log;
-//! let log = Log::<u32, 1>::new(0);
+//! let log = Log::<u32, 2>::new(0);
 //! let w = log.writer().unwrap();
 //! let _second = w.clone();
 //! ```
@@ -25,22 +25,36 @@
 //!
 //! ```compile_fail
 //! use azos_rings::Log;
-//! let log = Log::<u32, 1>::new(0);
+//! let log = Log::<u32, 2>::new(0);
 //! let mut w = log.writer().unwrap();
 //! let moved = w;
 //! w.publish(1);
 //! let _ = moved;
 //! ```
 //!
-//! The control for all three: the same programs, with the offending line
-//! removed, build and run.
+//! A log of one slot is not published without a `NoPreempt` guard:
 //!
-//! ```
-//! use azos_rings::{Full, Log, Queue};
+//! ```compile_fail
+//! use azos_rings::Log;
 //! let log = Log::<u32, 1>::new(0);
 //! let mut w = log.writer().unwrap();
+//! w.publish(1);
+//! ```
+//!
+//! The control for all four: the same programs, with the offending line
+//! removed or the guard shown, build and run.
+//!
+//! ```
+//! use azos_rings::{Full, Log, NoPreempt, Queue};
+//! let log = Log::<u32, 2>::new(0);
+//! let mut w = log.writer().unwrap();
+//! w.publish(1);
 //! let moved = w;
 //! drop(moved);
+//! struct Held;
+//! impl NoPreempt for Held {}
+//! let one = Log::<u32, 1>::new(0);
+//! assert_eq!(one.writer().unwrap().publish_held(1, &Held), 1);
 //! let q = Queue::<u32, 4>::new(Full::Backpressure);
 //! let mut p = q.producer().unwrap();
 //! let mut c = q.consumer().unwrap();
@@ -49,14 +63,40 @@
 //! ```
 
 #[cfg(test)]
+mod log_model;
+#[cfg(test)]
+mod model;
+#[cfg(test)]
 mod record;
 #[cfg(test)]
+mod slot_model;
+#[cfg(test)]
 mod stamp;
+#[cfg(test)]
+mod trace_model;
+#[cfg(test)]
+#[path = "../../../../crates/core/rings/src/word.rs"]
+mod word;
 
 #[cfg(test)]
 mod tests {
     use azos_rings::region::RingSleep;
-    use azos_rings::{Doorbell, Full, Log, Next, Push, Queue};
+    use azos_rings::{Doorbell, Full, Log, Next, NoPreempt, Push, Queue, Writer};
+
+    /// Stands for a guard: the host does not preempt a test's store for ever.
+    struct Held<T = ()>(T);
+    impl<T> NoPreempt for Held<T> {}
+    impl<T> std::ops::Deref for Held<T> {
+        type Target = T;
+        fn deref(&self) -> &T {
+            &self.0
+        }
+    }
+    impl<T> std::ops::DerefMut for Held<T> {
+        fn deref_mut(&mut self) -> &mut T {
+            &mut self.0
+        }
+    }
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
     #[test]
@@ -160,10 +200,20 @@ mod tests {
         let log = Log::<u32, 1>::new(5);
         assert_eq!(log.latest(), (0, 5), "before any publish: the initial value");
         let mut w = log.writer().unwrap();
-        assert_eq!(w.publish(10), 1);
-        assert_eq!(w.publish(11), 2);
+        assert_eq!(w.publish_held(10, &Held(())), 1);
+        assert_eq!(w.publish_held(11, &Held(())), 2);
         assert_eq!(log.latest(), (2, 11));
         assert_eq!(log.head(), 2);
+    }
+
+    /// The writer behind a lock: taken by the first publish, kept there for the next.
+    #[test]
+    fn locked_writer_publishes_one_slot() {
+        static LOG: Log<u32, 1> = Log::new(5);
+        let mut tx: Held<Option<Writer<'static, u32, 1>>> = Held(None);
+        assert_eq!((LOG.publish(&mut tx, 10), LOG.publish(&mut tx, 11)), (1, 2));
+        assert_eq!(LOG.latest(), (2, 11));
+        assert!(tx.is_some() && LOG.writer().is_none());
     }
 
     #[test]
@@ -351,7 +401,7 @@ mod tests {
                 s.spawn(move || {
                     let mut i = 1u64;
                     while !stop.load(Ordering::Relaxed) {
-                        w.publish(Wide([i; 8]));
+                        w.publish_held(Wide([i; 8]), &Held(()));
                         i += 1;
                     }
                 });
@@ -393,7 +443,8 @@ mod tests {
                                     reads.fetch_add(1, Ordering::Relaxed);
                                 }
                                 Next::Overrun(n) => want += n,
-                                Next::Empty => std::hint::spin_loop(),
+                                // A loaded host: give the writer the CPU, or the reads end before it publishes.
+                                Next::Empty => std::thread::yield_now(),
                             }
                         }
                     });

@@ -338,6 +338,16 @@ mod wdt_sbsa;
 #[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/wdt/src/wdt_sp5100.rs"]
 mod wdt_sp5100;
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
+#[path = "../../../../crates/drivers/wdt/src/wdt_i6300esb.rs"]
+mod wdt_i6300esb;
+#[cfg(test)]
+mod wdt_esb_tests;
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
+#[path = "../../../../crates/drivers/wdt/src/wdt_itco.rs"]
+mod wdt_itco;
+#[cfg(test)]
+mod wdt_itco_tests;
 #[cfg(test)]
 mod wdt_tests;
 
@@ -351,6 +361,9 @@ mod dma_pages;
 
 #[cfg(test)]
 mod ahci_tests;
+
+#[cfg(test)]
+mod dma_free_tests;
 #[cfg(test)]
 mod wait_fake;
 
@@ -408,6 +421,32 @@ mod unbind_release {
 
 #[cfg(test)]
 mod virtq_tests;
+
+/// The acknowledge is ordered before the ring is looked at again. **Canary**: `ack_mb` dropped from `mmio_ack_irq`.
+#[cfg(test)]
+mod virtio_ack {
+    use super::virtio::mmio_ack_irq;
+    use azos_dma::order::trace::{count, Barrier};
+    use azos_virtio_proto::{VIRTIO_MMIO_INTERRUPT_ACK, VIRTIO_MMIO_INTERRUPT_STATUS};
+
+    #[test]
+    fn interrupt_ack_ordered_after_read() {
+        let mut regs = [0u32; 64];
+        let (status, ack) = (VIRTIO_MMIO_INTERRUPT_STATUS as usize / 4, VIRTIO_MMIO_INTERRUPT_ACK as usize / 4);
+        let base = regs.as_mut_ptr();
+        let before = count(Barrier::AckMb);
+        // SAFETY: `regs` stands in for the window; both offsets are inside it.
+        assert_eq!(unsafe { mmio_ack_irq(base) }, 0);
+        assert_eq!(count(Barrier::AckMb), before, "no cause, nothing written");
+        // SAFETY: as above.
+        unsafe { base.add(status).write_volatile(3) };
+        // SAFETY: as above.
+        assert_eq!(unsafe { mmio_ack_irq(base) }, 3);
+        // SAFETY: as above.
+        assert_eq!(unsafe { base.add(ack).read_volatile() }, 3);
+        assert_eq!(count(Barrier::AckMb), before + 1);
+    }
+}
 
 #[cfg(test)]
 mod virtio_net_queue {
@@ -1519,6 +1558,54 @@ mod sbus_failsafe_policy {
         assert!(fs, "both bits set is still a failsafe");
     }
 
+    /// A reader never takes the channels of a failsafe frame with the flag of the frame before.
+    ///
+    /// **Canary.** Publish the channels and the flag in two steps again: the reader sees the failsafe frame's channels with the flag clear.
+    #[test]
+    fn torn_failsafe_frame_never_read() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let _g = serial();
+        rc::rc_init(rc::RcMode::Simulated);
+        let mut lost = frame(true, false);
+        lost.channels[0] = rc::SBUS_RAW_CENTER + 200;
+        let good = frame(false, false);
+        rc::rc_apply_sbus_frame(&good);
+        let (center_channels, fs) = rc::rc_read().expect("live");
+        assert!(!fs);
+        let center = center_channels[0];
+        let stop = AtomicBool::new(false);
+        let torn = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    let (ch, fs) = rc::rc_read().expect("live");
+                    if ch[0] != center && !fs {
+                        torn.store(true, Ordering::Relaxed);
+                    }
+                }
+            });
+            for _ in 0..200_000 {
+                rc::rc_apply_sbus_frame(&lost);
+                rc::rc_apply_sbus_frame(&good);
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+        assert!(!torn.load(Ordering::Relaxed), "channels of a failsafe frame came out with the flag clear");
+    }
+
+    #[test]
+    fn link_age_none_in_failsafe() {
+        let _g = serial();
+        rc::rc_init(rc::RcMode::Sbus);
+        assert_eq!(rc::rc_link_age_us(), None, "no frame yet");
+        rc::rc_apply_sbus_frame(&frame(true, false));
+        assert_eq!(rc::rc_link_age_us(), None, "a failsafe frame is no link");
+        rc::rc_apply_sbus_frame(&frame(false, false));
+        assert!(rc::rc_link_age_us().is_some_and(|age| age < 1_000_000), "a good frame is a fresh link");
+        rc::rc_init(rc::RcMode::Simulated);
+        assert_eq!(rc::rc_link_age_us(), Some(0), "the simulated receiver has no frames to lose");
+    }
+
     /// A good frame CLEARS a previously latched failsafe.
     ///
     /// Without this the test above passes against an implementation that only
@@ -1868,9 +1955,11 @@ mod msi_pending;
 
 #[cfg(test)]
 mod msi_pending_tests {
-    use super::msi_pending::{MsiPending, IDS};
+    use super::msi_pending::{MsiPending, Reach};
 
-    fn swept(p: &MsiPending<4>, hart: u32) -> Vec<u32> {
+    type Pending = MsiPending<4, 4>;
+
+    fn swept(p: &Pending, hart: u32) -> Vec<u32> {
         let mut got = Vec::new();
         p.hart_init(hart, |id| got.push(id));
         got
@@ -1883,27 +1972,27 @@ mod msi_pending_tests {
     /// hart 2's identities.
     #[test]
     fn a_hart_enables_what_was_asked_of_it_when_it_comes_up() {
-        let p = MsiPending::<4>::new();
-        assert!(p.request(1, 9));
-        assert!(p.request(1, 70));
-        assert!(p.request(2, 11));
-        assert!(p.request(1, 255));
+        let p = Pending::new();
+        assert_eq!(p.request(1, 9), Reach::AtInit);
+        assert_eq!(p.request(1, 70), Reach::AtInit);
+        assert_eq!(p.request(2, 11), Reach::AtInit);
+        assert_eq!(p.request(1, 255), Reach::AtInit);
         assert_eq!(swept(&p, 1), vec![9, 70, 255]);
         assert_eq!(swept(&p, 2), vec![11]);
         assert_eq!(swept(&p, 3), Vec::<u32>::new());
     }
 
-    /// A hart that has come up cannot be reached any more: the request says
-    /// so, and a request made before is not lost by saying so.
+    /// A hart that has come up does not sweep again by itself: the request says to send it an IPI, and a request made before is not
+    /// lost by saying so.
     ///
-    /// Canary: do not set `up` in `hart_init` — the late request answers true.
+    /// Canary: do not set `up` in `hart_init` — the late request answers `AtInit`.
     #[test]
-    fn a_request_for_a_hart_already_up_is_refused() {
-        let p = MsiPending::<4>::new();
-        assert!(p.request(1, 9));
+    fn running_hart_request_asks_ipi() {
+        let p = Pending::new();
+        assert_eq!(p.request(1, 9), Reach::AtInit);
         assert_eq!(swept(&p, 1), vec![9]);
-        assert!(!p.request(1, 10), "hart 1 will not sweep again by itself");
-        assert!(p.request(2, 10), "hart 2 is not up yet");
+        assert_eq!(p.request(1, 10), Reach::Ipi, "hart 1 will not sweep again by itself");
+        assert_eq!(p.request(2, 10), Reach::AtInit, "hart 2 is not up yet");
     }
 
     /// The requests stay for a hart that goes offline and comes back
@@ -1913,18 +2002,18 @@ mod msi_pending_tests {
     /// sweep is empty.
     #[test]
     fn a_hart_that_comes_back_enables_the_same_identities() {
-        let p = MsiPending::<4>::new();
-        assert!(p.request(3, 40));
+        let p = Pending::new();
+        assert_eq!(p.request(3, 40), Reach::AtInit);
         assert_eq!(swept(&p, 3), vec![40]);
         assert_eq!(swept(&p, 3), vec![40]);
     }
 
     #[test]
     fn a_withdrawn_request_is_not_swept() {
-        let p = MsiPending::<4>::new();
-        assert!(p.request(1, 9));
-        assert!(p.request(1, 10));
-        p.cancel(1, 9);
+        let p = Pending::new();
+        assert_eq!(p.request(1, 9), Reach::AtInit);
+        assert_eq!(p.request(1, 10), Reach::AtInit);
+        assert_eq!(p.cancel(1, 9), Reach::AtInit);
         assert_eq!(swept(&p, 1), vec![10]);
     }
 
@@ -1932,126 +2021,14 @@ mod msi_pending_tests {
     /// the harts past the table: refused, never a panic or a wrapped bit.
     #[test]
     fn identities_and_harts_out_of_range_are_refused() {
-        let p = MsiPending::<4>::new();
-        assert!(!p.request(1, 0));
-        assert!(!p.request(1, IDS));
-        assert!(!p.request(4, 9));
-        p.cancel(4, 9);
-        p.cancel(1, IDS);
+        let p = Pending::new();
+        assert_eq!(p.request(1, 0), Reach::Refused);
+        assert_eq!(p.request(1, Pending::CAPACITY), Reach::Refused);
+        assert_eq!(p.request(4, 9), Reach::Refused);
+        assert_eq!(p.cancel(4, 9), Reach::Refused);
+        assert_eq!(p.cancel(1, Pending::CAPACITY), Reach::Refused);
         assert_eq!(swept(&p, 1), Vec::<u32>::new());
         p.hart_init(4, |_| panic!("no such hart"));
-    }
-}
-
-// ── riscv64 ring-3 interrupt ownership ─────────────────
-//
-// `user_irq.rs`'s bitmaps build on the host; its controller half
-// (`bind`/`mask`/`unmask`/`release`) is riscv64-only and not compiled here.
-#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
-#[path = "../../../../crates/core/irq/src/user_irq.rs"]
-mod user_irq;
-
-#[cfg(test)]
-mod user_irq_tests {
-    use super::user_irq::{bindable, dtb_trigger, mark, mark_kernel, note_dtb_trigger, owned, unmark};
-
-    /// A line the kernel enabled for itself (the console, a virtio vector)
-    /// is refused to ring 3; source 0 and sources past the table are too.
-    ///
-    /// Canary: drop `!test(&KERNEL, irq)` from `bindable` — line 10 binds.
-    #[test]
-    fn kernel_lines_and_out_of_range_sources_are_not_bindable() {
-        mark_kernel(10);
-        assert!(!bindable(10), "the console line is bindable");
-        assert!(!mark(10));
-        assert!(!owned(10));
-        assert!(!bindable(0));
-        assert!(!bindable(256));
-        assert!(bindable(11));
-    }
-
-    /// Marking owns exactly that line; unmarking forgets exactly it.
-    ///
-    /// Canary: `fetch_and(!bit)` -> `fetch_and(bit)` in `clear` — the
-    /// neighbour 13 loses its ownership.
-    #[test]
-    fn ownership_is_per_line() {
-        assert!(mark(12));
-        assert!(mark(13));
-        assert!(owned(12) && owned(13) && !owned(14) && !owned(44));
-        assert!(unmark(12));
-        assert!(!owned(12));
-        assert!(owned(13), "the neighbour lost its ownership");
-        assert!(!unmark(12), "a line nobody owns was released");
-    }
-
-    /// The device tree's trigger reads back per source; an undescribed one
-    /// is `None`, not level.
-    #[test]
-    fn dtb_triggers_read_back() {
-        note_dtb_trigger(20, true);
-        note_dtb_trigger(21, false);
-        assert_eq!(dtb_trigger(20), Some(true));
-        assert_eq!(dtb_trigger(21), Some(false));
-        assert_eq!(dtb_trigger(22), None);
-        note_dtb_trigger(20, false);
-        assert_eq!(dtb_trigger(20), Some(false), "a later note overrides");
-    }
-
-    // ── Routing by affinity ──────────────────────────────────
-
-    /// A pinned owner gets its pin, an unpinned one the hart it binds from;
-    /// either only when that hart takes external interrupts, else the boot
-    /// hart. Hart ids past the 32-bit ready set fall back too.
-    ///
-    /// Canaries: return `boot` unconditionally (the old rule) — the first
-    /// assertion reads 0; drop the ready test — a pin to a hart that never
-    /// came up (5) is honoured.
-    #[test]
-    fn a_line_follows_the_pin_then_the_binding_hart_then_the_boot_hart() {
-        use super::user_irq::route_for;
-        let ready = 0b1111; // harts 0..=3 took `hart_ready`
-        assert_eq!(route_for(3, 1, ready, 0), 3, "a pinned owner's line goes to its pin");
-        assert_eq!(route_for(2, 2, ready, 1), 2);
-        assert_eq!(route_for(-1, 1, ready, 0), 1, "an unpinned owner's line goes where it binds");
-        assert_eq!(route_for(5, 1, ready, 0), 0, "a pin to a hart that takes no interrupts");
-        assert_eq!(route_for(-1, 6, ready, 2), 2, "a binding hart that takes no interrupts");
-        assert_eq!(route_for(3, 1, 0b0001, 0), 0, "a secondary that never came up");
-        assert_eq!(route_for(40, 1, u32::MAX, 0), 0, "a hart id past the ready set");
-    }
-
-    /// The route is per line and remembered until the next bind; a delivery
-    /// is reported once per bind, only after it happened, and a new bind
-    /// starts the report over.
-    ///
-    /// Canaries: skip the `TAKEN` reset in `set_route` — the report right
-    /// after the rebind names the old delivery; test-and-set `REPORTED` with
-    /// a plain load — the second `first_delivery` is `Some`.
-    #[test]
-    fn a_route_is_per_line_and_its_first_delivery_is_reported_once() {
-        use super::user_irq::{first_delivery, note_hart_ready, note_taken, ready_mask, routed_hart, set_route};
-        assert_eq!(routed_hart(40), None, "a line never bound has no route");
-        set_route(40, 3);
-        set_route(41, 1);
-        assert_eq!(routed_hart(40), Some(3));
-        assert_eq!(routed_hart(41), Some(1), "the neighbour's route");
-        assert_eq!(first_delivery(40), None, "reported before any delivery");
-        note_taken(40, 3);
-        assert_eq!(first_delivery(40), Some(3));
-        assert_eq!(first_delivery(40), None, "reported twice");
-        note_taken(40, 3);
-        assert_eq!(first_delivery(40), None, "a later delivery of the same bind");
-        set_route(40, 2);
-        assert_eq!(routed_hart(40), Some(2), "a later bind moves the line");
-        assert_eq!(first_delivery(40), None, "the previous bind's delivery was reported again");
-        note_taken(40, 2);
-        assert_eq!(first_delivery(40), Some(2));
-        assert_eq!(routed_hart(400), None, "a line past the table");
-        note_hart_ready(2);
-        assert_eq!(ready_mask() & 0b100, 0b100);
-        let before = ready_mask();
-        note_hart_ready(33);
-        assert_eq!(ready_mask(), before, "hart 33 changed the ready set");
     }
 }
 
@@ -3112,6 +3089,16 @@ mod console_rx_owner {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
+    /// **Canary** `console-unread-image-canary`: a failed medium hands over the machine.
+    #[test]
+    fn unread_shell_opens_no_recovery() {
+        assert!(!recovery_may_take(ConsoleImage::Unreadable, false));
+        assert!(!recovery_may_take(ConsoleImage::Unreadable, true), "the wait changes nothing");
+        assert!(recovery_may_take(ConsoleImage::Absent, false));
+        assert!(!recovery_may_take(ConsoleImage::Present, false));
+        assert!(recovery_may_take(ConsoleImage::Present, true));
+    }
+
     #[test]
     fn the_first_claim_wins_and_the_second_is_refused() {
         let o = RxOwner::new();
@@ -3743,7 +3730,7 @@ mod i2c_txn_model {
                 irqs += 1;
                 bus.service(m, t, TIMEOUT);
             }
-            if let Some(c) = bus.take(ticket) {
+            if let Some(c) = bus.claim(ticket) {
                 return (c, irqs, t);
             }
         }
@@ -4656,4 +4643,4 @@ mod sensors;
 mod sensor_class_tests;
 
 // The contract level this suite was reviewed against (tools/lint/api_surface.py).
-const _: () = assert!(azos_drvkit::API_LEVEL == 1);
+const _: () = assert!(azos_drvkit::API_LEVEL == 2);

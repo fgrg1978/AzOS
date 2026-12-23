@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! While a suspend freeze is on, a user task whose row is still frozen stops at its next return to user mode and waits. Kernel tasks never return there.
-//! A wake source, or a call from a thawed row, thaws a set and queues an [`Event`]. Off, every entry is one load of [`FREEZING`].
+//! A wake source, or a call from a thawed row, thaws a set and queues an [`Event`]. Off, no return reaches the freeze point: [`FREEZING`] raises the work word when it goes up.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use azos_sync::SpinLock;
 
-use crate::freeze_rule::{self, Cause, RowMask, Source, Verdict, EMPTY, ROW_WORDS};
+pub use crate::freeze_rule::Event;
+use crate::freeze_rule::{self, Cause, Events, FullWake, RowMask, Source, Verdict, EMPTY, ROW_WORDS};
 use crate::task::{TaskState, WaitReason};
 
 use super::{proc_slot, MAX_TASKS};
@@ -20,9 +21,7 @@ static THAWED: [AtomicU64; ROW_WORDS] = [const { AtomicU64::new(0) }; ROW_WORDS]
 static PARKED: [AtomicBool; MAX_TASKS] = [const { AtomicBool::new(false) }; MAX_TASKS];
 static CAUSE: [AtomicU32; MAX_TASKS] = [const { AtomicU32::new(0) }; MAX_TASKS];
 static WOKE: AtomicBool = AtomicBool::new(false);
-static FULL: AtomicBool = AtomicBool::new(false);
-/// Interrupt on one of this task's lines is a full wake: the suspend's caller.
-static WAKER: AtomicU32 = AtomicU32::new(0);
+static FULL: FullWake = FullWake::new();
 
 struct Sources {
     list: [Source; SOURCES_MAX],
@@ -37,19 +36,7 @@ static SOURCES: SpinLock<Sources> = SpinLock::new(Sources {
     n: 0,
 });
 
-/// One thaw, for the suspend sequence's records.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Event {
-    /// Wake source rooted at `root`.
-    Partial { root: u16 },
-    /// A call added `row`.
-    Widen { row: u16 },
-}
-
-const EVENTS: usize = 8;
-static EVENT_RING: [AtomicU32; EVENTS] = [const { AtomicU32::new(0) }; EVENTS];
-static EVENT_HEAD: AtomicUsize = AtomicUsize::new(0);
-static EVENT_TAIL: AtomicUsize = AtomicUsize::new(0);
+static EVENTS: SpinLock<Events> = SpinLock::new(Events::new());
 static NOTIFY: SpinLock<Option<fn()>> = SpinLock::new(None);
 
 #[inline(always)]
@@ -77,19 +64,21 @@ pub fn set_notify(f: fn()) {
     *NOTIFY.lock_irqsave() = Some(f);
 }
 
-/// Every row frozen. No event and no wake seen.
+/// Every row frozen, and no event yet. A full wake since [`set_full_waker`] stands: its line is masked and rings no more.
 pub fn freeze() {
     for w in &THAWED {
         w.store(0, Ordering::Relaxed);
     }
-    EVENT_TAIL.store(EVENT_HEAD.load(Ordering::Relaxed), Ordering::Relaxed);
+    *EVENTS.lock_irqsave() = Events::new();
     WOKE.store(false, Ordering::Relaxed);
-    FULL.store(false, Ordering::Relaxed);
     FREEZING.store(true, Ordering::SeqCst);
+    crate::syscall_work::freeze(true);
 }
 
 pub fn thaw_all() {
     FREEZING.store(false, Ordering::SeqCst);
+    crate::syscall_work::freeze(false);
+    FULL.disarm();
     wake_parked(|_| true);
 }
 
@@ -101,7 +90,7 @@ pub fn redark() {
 }
 
 pub fn wake_seen() -> bool {
-    WOKE.load(Ordering::Acquire)
+    WOKE.load(Ordering::Acquire) || FULL.seen()
 }
 
 /// `Power` op `wake_all`. `false` when no freeze is on.
@@ -109,31 +98,30 @@ pub fn request_full() -> bool {
     if !pending() {
         return false;
     }
-    FULL.store(true, Ordering::Release);
-    WOKE.store(true, Ordering::Release);
+    FULL.ring();
     notify();
     true
 }
 
-/// The suspend's caller. An interrupt on a line it binds ends the sleep.
+/// The suspend's caller: from now on, before the freeze too, an interrupt on a line it binds is a full wake. 0: nobody.
 pub fn set_full_waker(tid: u32) {
-    WAKER.store(tid, Ordering::Release);
+    FULL.arm(tid);
 }
 
 /// `owner` is the task whose port got the interrupt.
-#[cold]
+#[inline]
 pub fn irq_delivered(owner: u32) {
-    if owner != 0 && owner == WAKER.load(Ordering::Acquire) && !cfg!(feature = "freezer-irq-ignored-canary") {
-        request_full();
+    if azos_limits::SUSPEND_FREEZER && FULL.delivered(owner) && pending() {
+        notify();
     }
 }
 
 pub fn full_requested() -> bool {
-    FULL.load(Ordering::Acquire)
+    FULL.seen()
 }
 
 pub fn event_ready() -> bool {
-    EVENT_TAIL.load(Ordering::Acquire) != EVENT_HEAD.load(Ordering::Acquire)
+    EVENTS.lock_irqsave().any()
 }
 
 /// A user task (`task_satp != 0`) whose row is not thawed.
@@ -153,23 +141,11 @@ fn notify() {
 }
 
 pub fn take_event() -> Option<Event> {
-    let t = EVENT_TAIL.load(Ordering::Acquire);
-    if t == EVENT_HEAD.load(Ordering::Acquire) {
-        return None;
-    }
-    let w = EVENT_RING[t % EVENTS].load(Ordering::Relaxed);
-    EVENT_TAIL.store(t + 1, Ordering::Release);
-    let row = (w & 0xFFFF) as u16;
-    Some(if w >> 16 == 1 { Event::Partial { root: row } } else { Event::Widen { row } })
+    EVENTS.lock_irqsave().take()
 }
 
 fn push_event(e: Event) {
-    let w = match e {
-        Event::Partial { root } => 1 << 16 | root as u32,
-        Event::Widen { row } => 2 << 16 | row as u32,
-    };
-    let h = EVENT_HEAD.fetch_add(1, Ordering::AcqRel);
-    EVENT_RING[h % EVENTS].store(w, Ordering::Release);
+    EVENTS.lock_irqsave().push(e);
     WOKE.store(true, Ordering::Release);
     notify();
 }
@@ -195,7 +171,9 @@ fn row_of(idx: usize) -> u16 {
     super::TASKS[proc_slot(idx)].mem.row.load(Ordering::Relaxed)
 }
 
+/// The caller has stored the thaw.
 fn wake_parked(runs: impl Fn(u16) -> bool) {
+    fence(Ordering::SeqCst);
     for idx in 0..MAX_TASKS {
         if PARKED[idx].load(Ordering::Acquire) && runs(row_of(idx)) {
             PARKED[idx].store(false, Ordering::Release);
@@ -274,6 +252,8 @@ fn park(idx: usize, row: u16, period_ticks: u64) {
         return;
     }
     PARKED[idx].store(true, Ordering::SeqCst);
+    // Against the fence of `wake_parked`: this sees the thaw, or the thaw sees `PARKED`.
+    fence(Ordering::SeqCst);
     if pending() && !freeze_rule::has(&thawed(), row) {
         super::wq_block_current();
     }

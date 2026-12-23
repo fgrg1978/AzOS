@@ -82,6 +82,9 @@ impl<L: Link> Net<L> {
         let mut any = false;
         let mut chains = if cfg!(feature = "canary-vmmd-pass-unbounded") { u32::MAX } else { vqs[0].num as u32 };
         self.more_rx = false;
+        if !vqs[0].ready {
+            return Ok(false);
+        }
         loop {
             if chains == 0 {
                 self.more_rx = true;

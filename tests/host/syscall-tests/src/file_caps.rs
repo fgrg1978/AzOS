@@ -2,12 +2,12 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 // Open permissions follow the access mode. A refused grant closes the descriptor it opened. Close revokes before release, so a reused number stays stale.
 
-use super::harness::serial;
+use super::harness::{serial, table_handle, UserHandle};
 use azos_abi::cap::{ty, CapType};
 use azos_abi::error::Status;
 use azos_arch_api::PagePerms;
 use azos_caps::cap::targets::{File, Port};
-use azos_caps::cap::{Cap, CapError, CapHandle, CapPerms};
+use azos_caps::cap::{Cap, CapError, CapPerms};
 use std::sync::Mutex;
 
 /// Descriptors currently open.
@@ -42,21 +42,20 @@ impl crate::file_ops::FileOps for Disk {
             None => -1,
         }
     }
-    fn read(&self, fd: i32, dst: &mut [u8]) -> i64 {
+    fn read(&self, fd: i32, _: azos_abi::fs::Place, dst: &mut [u8]) -> i64 {
         if !open_fds().contains(&fd) { return -1; }
         for b in dst.iter_mut() { *b = b'R'; }
         dst.len() as i64
     }
-    fn write(&self, fd: i32, src: &[u8]) -> i64 {
+    fn write(&self, fd: i32, _: azos_abi::fs::Place, src: &[u8]) -> i64 {
         if !open_fds().contains(&fd) { return -1; }
         WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).push((fd, src.to_vec()));
         src.len() as i64
     }
-    fn lseek(&self, _fd: i32, _offset: i64, _whence: i32) -> i64 { -1 }
     fn dup(&self, _fd: i32) -> i64 { -1 }
+    fn open_mode(&self, fd: i32) -> Option<(u64, bool)> { Some((1 << 16 | fd as u64, false)) }
     fn mkdir(&self, _: &[u8], _path: &[u8]) -> i64 { -1 }
     fn unlink(&self, _: &[u8], _path: &[u8]) -> i64 { -1 }
-    fn readdir(&self, _path: &[u8], _index: u32) -> Option<([u8; azos_abi::syscall_nr::READDIR_NAME_BYTES], u32, bool)> { None }
     fn release_all(&self, _tid: u32) -> usize { 0 }
     fn read_whole(&self, _path: &[u8], _dst: &mut [u8]) -> usize { 0 }
 }
@@ -121,7 +120,7 @@ fn ring3_caller(tid: u32) -> Scene {
     // topology mints it, so the scene does.
     azos_caps::file_cap::reset_for_tests();
     let dir = azos_caps::file_cap::file_tree_grant_cap(tid, "/fat", CapPerms::RW).expect("tree grant");
-    DIR.store(dir.raw().as_raw() as u64, std::sync::atomic::Ordering::Relaxed);
+    DIR.store(dir.raw().user_word(tid), std::sync::atomic::Ordering::Relaxed);
 
     let path = b"F.TXT\0";
     unsafe { core::ptr::copy_nonoverlapping(path.as_ptr(), phys as *mut u8, path.len()); }
@@ -139,12 +138,12 @@ fn err(e: Status) -> i64 {
     e.to_syscall_ret()
 }
 
-fn file_cap(raw: i64) -> Cap<File> {
-    Cap::from_raw(CapHandle::from_raw(raw as u32))
+fn file_cap(tid: u32, raw: i64) -> Cap<File> {
+    Cap::from_raw(table_handle(tid, raw as u64))
 }
 
 fn fd_of(tid: u32, raw: i64) -> i32 {
-    azos_caps::cap_store::with_table(tid, |t| t.get(file_cap(raw), CapPerms::NONE))
+    azos_caps::cap_store::with_table(tid, |t| t.get(file_cap(tid, raw), CapPerms::NONE))
         .expect("tid does not resolve")
         .expect("not a live Cap<File>") as i32
 }
@@ -163,7 +162,7 @@ fn the_capability_an_open_mints_follows_the_access_mode() {
         let flags = flags.bits();
         let raw = open(flags);
         assert!(raw >= 0, "open with access mode {flags} returned {raw}");
-        let cap = file_cap(raw);
+        let cap = file_cap(TID, raw);
         let (r, w) = azos_caps::cap_store::with_table(TID, |t| {
             (t.get(cap, CapPerms::READ).is_ok(), t.get(cap, CapPerms::WRITE).is_ok())
         })
@@ -192,16 +191,16 @@ fn reads_and_writes_need_their_permission_and_a_refusal_is_recorded() {
 
     let ro = open(azos_abi::fs::OpenFlags::READ.bits());
     assert!(ro >= 0);
-    assert_eq!(super::sys_file_read_typed(ro as u64, BUF, 8), 8);
+    assert_eq!(super::sys_file_read_at(ro as u64, BUF, 8, 0), 8);
     let landed = unsafe { core::slice::from_raw_parts(s.mem.add(64), 8) };
     assert_eq!(landed, b"RRRRRRRR", "the read did not reach the filesystem, or did not land in the caller's buffer");
-    assert_eq!(super::sys_file_write_typed(ro as u64, BUF, 8), err(Status::CapPerms));
+    assert_eq!(super::sys_file_write_at(ro as u64, BUF, 8, 0), err(Status::CapPerms));
     assert_eq!(seen(), vec![denial(CapError::MissingPerms)]);
 
     let wo = open(azos_abi::fs::OpenFlags::WRITE.bits());
     assert!(wo >= 0);
-    assert_eq!(super::sys_file_write_typed(wo as u64, BUF, 4), 4);
-    assert_eq!(super::sys_file_read_typed(wo as u64, BUF, 4), err(Status::CapPerms));
+    assert_eq!(super::sys_file_write_at(wo as u64, BUF, 4, 0), 4);
+    assert_eq!(super::sys_file_read_at(wo as u64, BUF, 4, 0), err(Status::CapPerms));
     assert_eq!(seen(), vec![denial(CapError::MissingPerms); 2]);
 }
 
@@ -225,7 +224,7 @@ fn typed_write_lands_in_the_file_its_handle_names() {
     for (i, &c) in caps.iter().enumerate() {
         let body = [b'a' + i as u8; 3];
         unsafe { core::ptr::copy_nonoverlapping(body.as_ptr(), s.mem.add(64), body.len()); }
-        assert_eq!(super::sys_file_write_typed(c as u64, BUF, 3), 3, "the write through handle {i}");
+        assert_eq!(super::sys_file_write_at(c as u64, BUF, 3, 0), 3, "the write through handle {i}");
     }
     let written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).clone();
     assert_eq!(written, vec![(0, b"aaa".to_vec()), (1, b"bbb".to_vec()), (2, b"ccc".to_vec())]);
@@ -249,7 +248,7 @@ fn close_typed_revokes_then_releases_and_a_second_close_is_stale() {
     // reach the file that now owns it.
     let again = open(azos_abi::fs::OpenFlags::READ.bits());
     assert_eq!(fd_of(TID, again), fd, "the stand-in did not reuse the number; the test proves nothing");
-    assert_eq!(super::sys_file_read_typed(raw as u64, BUF, 4), err(Status::CapStale));
+    assert_eq!(super::sys_file_read_at(raw as u64, BUF, 4, 0), err(Status::CapStale));
     assert_eq!(super::sys_close_typed(raw as u64), err(Status::CapStale));
     assert!(open_fds().contains(&fd), "a second close of a revoked handle closed the file now using its number");
     assert_eq!(seen(), vec![denial(CapError::Stale); 2]);
@@ -282,7 +281,7 @@ fn close_typed_refuses_a_kind_it_has_no_close_for_and_leaves_it_valid() {
     let _s = ring3_caller(TID);
 
     let port = azos_caps::cap_store::grant::<Port>(TID, CapPerms::RW, 77).unwrap();
-    assert_eq!(super::sys_close_typed(port.raw().as_raw() as u64), err(Status::CapKind));
+    assert_eq!(super::sys_close_typed(port.raw().user_word(TID)), err(Status::CapKind));
     assert!(
         azos_caps::cap_store::with_table(TID, |t| t.get(port, CapPerms::READ).is_ok()).unwrap(),
         "a refused close revoked the port capability",
@@ -298,8 +297,8 @@ fn a_forged_handle_is_stale_on_every_call_and_recorded() {
     let _g = serial();
     let _s = ring3_caller(TID);
 
-    assert_eq!(super::sys_file_read_typed(0, BUF, 4), err(Status::CapStale));
-    assert_eq!(super::sys_file_write_typed(0, BUF, 4), err(Status::CapStale));
+    assert_eq!(super::sys_file_read_at(0, BUF, 4, 0), err(Status::CapStale));
+    assert_eq!(super::sys_file_write_at(0, BUF, 4, 0), err(Status::CapStale));
     assert_eq!(super::sys_close_typed(0), err(Status::CapStale));
     assert_eq!(seen(), vec![denial(CapError::Stale); 3]);
     assert!(closes().is_empty());
@@ -334,11 +333,11 @@ fn an_op_mask_gates_each_file_op_by_its_class() {
         op_masked(TID, rw as u64, classes(&[CLASS_WRITE])),
         op_masked(TID, rw as u64, classes(&[CLASS_CTL])),
     );
-    assert_eq!(super::sys_file_read_typed(rd, BUF, 8), 8);
-    assert_eq!(super::sys_file_read_typed(wr, BUF, 8), denied);
-    assert_eq!(super::sys_file_read_typed(ctl, BUF, 8), denied);
-    assert_eq!(super::sys_file_write_typed(wr, BUF, 4), 4);
-    assert_eq!(super::sys_file_write_typed(rd, BUF, 4), denied);
+    assert_eq!(super::sys_file_read_at(rd, BUF, 8, 0), 8);
+    assert_eq!(super::sys_file_read_at(wr, BUF, 8, 0), denied);
+    assert_eq!(super::sys_file_read_at(ctl, BUF, 8, 0), denied);
+    assert_eq!(super::sys_file_write_at(wr, BUF, 4, 0), 4);
+    assert_eq!(super::sys_file_write_at(rd, BUF, 4, 0), denied);
     assert_ne!(super::sys_fsync_typed(wr), denied, "the fsync is a WRITE op");
     assert_eq!(super::sys_fsync_typed(rd), denied);
     // The close: CTL.

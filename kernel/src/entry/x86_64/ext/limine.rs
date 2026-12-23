@@ -278,11 +278,13 @@ pub extern "C" fn limine_prepare() -> u64 {
     };
     let text_start = addr_of!(_text_start) as u64;
     let image_end = addr_of!(_kernel_end) as u64;
-    let mut snap = match lm::parse(&LiveMem, &responses, text_start) {
-        Ok(s) => s,
-        Err(e) => refuse(error_text(e), None),
-    };
-    hand_over_efi_seed(&mut snap);
+    // SAFETY: boot CPU, sole execution; nothing reads HANDOFF before `log_boot_info`.
+    let h = unsafe { &mut *HANDOFF.0.get() };
+    if let Err(e) = lm::parse_into(&LiveMem, &responses, text_start, &mut h.snap) {
+        refuse(error_text(e), None);
+    }
+    hand_over_efi_seed(&mut h.snap);
+    let snap = &h.snap;
 
     // 2. Where the image is: record it, then map it.
     set_image_slide(slide_for(text_start, snap.image_phys));
@@ -306,7 +308,7 @@ pub extern "C" fn limine_prepare() -> u64 {
     // The PVH-shaped record. It lives in the image; the platform code reads
     // it by physical address through the 1:1 map, and `pvh_start_info` is a
     // 32-bit word.
-    // SAFETY: as above; RECORD/HANDOFF are ours.
+    // SAFETY: as above; RECORD is ours.
     unsafe {
         let rec = &mut *RECORD.0.get();
         let record_pa = image_phys(RECORD.0.get() as u64);
@@ -329,8 +331,6 @@ pub extern "C" fn limine_prepare() -> u64 {
             memmap_entries: n as u32,
             reserved: 0,
         };
-        let h = &mut *HANDOFF.0.get();
-        h.snap = snap;
         h.e820_dropped = dropped;
         write_volatile(addr_of_mut!(pvh_start_info), record_pa as u32);
     }
@@ -345,7 +345,7 @@ fn hand_over_efi_seed(snap: &mut Snapshot) {
     azos_arch::ext::bootseed::store(&seed.bytes[..seed.len]);
     azos_crypto::ct::secure_zero(&mut seed.bytes);
     let table = (hhdm + seed.bits_phys) as *mut u8;
-    // SAFETY: `parse` read `wipe_len` bytes from here at or below the 4 GiB mark, which the loader's HHDM always maps; Limine maps it writable, and nothing else in Rust refers to it.
+    // SAFETY: `parse_into` read `wipe_len` bytes from here after `hhdm_covers` found them in regions the loader maps into its HHDM, which it maps writable, and nothing else in Rust refers to it.
     azos_crypto::ct::secure_zero(unsafe { core::slice::from_raw_parts_mut(table, seed.wipe_len as usize) });
 }
 
@@ -422,12 +422,14 @@ pub fn log_boot_info() {
     if s.smbios32 != 0 || s.smbios64 != 0 {
         kprintln!("[LIMINE] SMBIOS entry points 32-bit {:#x}, 64-bit {:#x}", s.smbios32, s.smbios64);
     }
-    match (s.smp, s.smp_error) {
+    match (&s.smp, s.smp_error) {
         (Some(m), _) => {
             kprintln!("[LIMINE] SMP: {} CPU(s), BSP APIC id {}, x2APIC {}", m.count, m.bsp_lapic_id, m.x2apic);
-            let kept = (m.count as usize).min(lm::MAX_CPUS);
-            for (i, id) in m.lapic_ids[..kept].iter().enumerate() {
+            for (i, id) in m.listed().iter().enumerate() {
                 kprintln!("[LIMINE]   cpu {} APIC id {}", i, id);
+            }
+            if m.over_limit() != 0 {
+                kwarn!("[LIMINE] {} CPU(s) past NR_CPUS={} not listed", m.over_limit(), lm::MAX_CPUS);
             }
         }
         (None, Some(why)) => kwarn!("[LIMINE] SMP response dropped: {}", why),

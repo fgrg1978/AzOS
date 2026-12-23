@@ -4,16 +4,12 @@
 
 use super::*;
 
-/// Frame budget of `TERMD.ELF`: image, stack, page tables and its static
-/// discipline (line, history, type-ahead); it has no heap.
-pub(super) const TERMD_MEM_PAGES: u32 = 48;
-
 /// The input event ring, `READ|WRITE|MAP`: the server reads the events and
 /// moves the ring's tail (`azos_ipc::kregion`).
 pub(super) const TERM_INPUT_EVENTS: CapSpec = CapSpec {
     kind: CapKind::MemObj,
     perms: CapPerms::READ.union(CapPerms::WRITE).union(CapPerms::MAP),
-    target: MaybeStr::from_bytes(b"input.events"), transfer: false, ops: 0,
+    target: MaybeStr::from_bytes(b"input.events"), transfer: false, actuator: false, ops: 0,
 };
 
 /// The console screen region, `READ|WRITE|MAP`: the server reads the text and
@@ -21,7 +17,7 @@ pub(super) const TERM_INPUT_EVENTS: CapSpec = CapSpec {
 pub(super) const TERM_CONSOLE_SCREEN: CapSpec = CapSpec {
     kind: CapKind::MemObj,
     perms: CapPerms::READ.union(CapPerms::WRITE).union(CapPerms::MAP),
-    target: MaybeStr::from_bytes(b"console.screen"), transfer: false, ops: 0,
+    target: MaybeStr::from_bytes(b"console.screen"), transfer: false, actuator: false, ops: 0,
 };
 
 /// `TERMD.ELF`'s authority: the right to serve `endpoint.term`, and the two
@@ -49,7 +45,7 @@ pub(super) const TERMD_CAPS: &[CapSpec] = match (LOGIND_ROW, TERM_INPUT_RING, TE
 pub(super) const LOGIN_SERVE: CapSpec = CapSpec {
     kind: CapKind::Endpoint,
     perms: CapPerms::READ,
-    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_LOGIN), transfer: false, ops: 0,
+    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_LOGIN), transfer: false, actuator: false, ops: 0,
 };
 
 /// The caller half: the right to ask the login service, and nothing more
@@ -57,12 +53,8 @@ pub(super) const LOGIN_SERVE: CapSpec = CapSpec {
 pub(super) const LOGIN_CALL: CapSpec = CapSpec {
     kind: CapKind::Endpoint,
     perms: CapPerms::WRITE,
-    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_LOGIN), transfer: false, ops: 0,
+    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_LOGIN), transfer: false, actuator: false, ops: 0,
 };
-
-/// Frame budget of `LOGIND.ELF`: image, stack, page tables and its static
-/// state; no heap.
-pub(super) const LOGIND_MEM_PAGES: u32 = 48;
 
 /// The right to start the shell, the session of a user: `Cap<Launch>` on
 /// `SH.ELF`, `SYS_SPAWN_EX` checks it against the image the file's digest
@@ -71,7 +63,7 @@ pub(super) const LOGIND_MEM_PAGES: u32 = 48;
 pub(super) const SH_LAUNCH: CapSpec = CapSpec {
     kind: CapKind::Node,
     perms: CapPerms::EXEC,
-    target: MaybeStr::from_bytes(TASK_SH_IMAGE), transfer: false, ops: 0,
+    target: MaybeStr::from_bytes(TASK_SH_IMAGE), transfer: false, actuator: false, ops: 0,
 };
 
 /// `LOGIND.ELF`'s authority: `READ` on `endpoint.login` (it serves it), `EXEC`

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-use crate::socket::{self, OwnerMove, MAX_MCAST_GROUPS_PER_TASK, MAX_SOCKETS, MAX_SOCKETS_PER_TASK, SOCK_OWNER_KERNEL};
+use crate::socket::{self, OwnerMove, MAX_MCAST_GROUPS_PER_TASK, MAX_SOCKETS_PER_TASK, SOCK_OWNER_KERNEL};
 use crate::{igmp, udp, wire, NET_SERIAL};
 
 const A: u32 = 71;
@@ -9,9 +9,7 @@ const C: u32 = 73;
 
 fn begin() -> std::sync::MutexGuard<'static, ()> {
     let g = NET_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    for fd in 0..MAX_SOCKETS {
-        socket::socket_close(fd as i32);
-    }
+    socket::close_all_for_test();
     for i in 0..udp::UDP_MAX_SOCKETS {
         udp::unbind(i);
     }

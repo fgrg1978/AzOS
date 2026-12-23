@@ -5,3 +5,6 @@ edition = "2021"
 license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
 description = "Interrupt line operations for the configured controller"
+
+[lints]
+workspace = true

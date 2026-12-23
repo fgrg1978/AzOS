@@ -12,12 +12,15 @@ pub use azos_arch_api::{
 pub use azos_arch_api::{ArchEntry, ArchPlatform, FirmwareMemory, ThreadPointer, PAGE_SHIFT, PAGE_SIZE};
 pub use azos_arch_api::{CasOrder, SpinWait};
 pub use azos_arch_api::Pmu;
+pub use azos_arch_api::WiredLines;
 // Empty off x86_64: the ports drivers reserve (`ioport::reserve`).
 pub use azos_arch_api::ioport;
 
 pub mod api_impl;
 #[cfg(target_arch = "aarch64")]
 mod platform_impl;
+#[cfg(target_arch = "aarch64")]
+mod lines;
 pub mod cache;
 pub mod cpu;
 pub mod ext;

@@ -2,15 +2,18 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Device tree `/cpus/cpu-map` plus `capacity-dmips-mhz`, ACPI PPTT, or CPUID leaves 0x1F/0xB, 4/0x8000001D and 0x8000001E. Labels match inside one source only.
 //! A level the whole source omits falls back: cluster on the core, LLC on the node, node on the package, one package if no socket is stated. [`NONE`] beside a stated label stays its own group. Levels that do not nest are merged until they do.
-//! Capacity is believed only when every CPU states `capacity-dmips-mhz`, then scaled so the largest is [`CAPACITY_SCALE`] (1024). PPTT and CPUID carry none. Masks are one `u64`: `NR_CPUS` ends at 64.
+//! Capacity is believed only when every CPU states `capacity-dmips-mhz`, then scaled so the largest is [`CAPACITY_SCALE`] (1024). PPTT and CPUID carry none.
 
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
-/// CPUs a [`Topology`] holds: the Kconfig `NR_CPUS` ceiling (range 1..64).
-pub const MAX_CPUS: usize = 64;
+use azos_percpu::{AtomicCpuMask, CpuMask};
+use azos_sync::lockdep::OrderClass;
 
-/// A set of CPUs: bit `n` is CPU `n`.
-pub type Mask = u64;
+/// CPUs a [`Topology`] holds.
+pub const MAX_CPUS: usize = azos_percpu::NR_CPUS;
+
+/// A set of CPUs.
+pub type Mask = CpuMask;
 
 /// A label a source does not give.
 pub const NONE: u32 = u32::MAX;
@@ -122,7 +125,7 @@ pub struct Topology {
 
 #[inline]
 fn bit(cpu: usize) -> Mask {
-    1u64 << cpu
+    CpuMask::of(cpu)
 }
 
 /// Equal and stated.
@@ -133,7 +136,7 @@ fn same(a: u32, b: u32) -> bool {
 
 /// Masks of `n` CPUs by label equality: CPU `i` joins `j` when `eq(i, j)`.
 fn group(n: usize, eq: impl Fn(usize, usize) -> bool) -> [Mask; MAX_CPUS] {
-    let mut out = [0; MAX_CPUS];
+    let mut out = [CpuMask::EMPTY; MAX_CPUS];
     for i in 0..n {
         out[i] = bit(i);
         for j in 0..n {
@@ -153,10 +156,10 @@ fn partition(m: &mut [Mask; MAX_CPUS], n: usize) {
         for i in 0..n {
             let mut new = m[i] | bit(i);
             for j in 0..n {
-                if m[i] & bit(j) != 0 {
+                if m[i].test(j) {
                     new |= m[j];
                 }
-                if m[j] & bit(i) != 0 {
+                if m[j].test(i) {
                     new |= bit(j);
                 }
             }
@@ -176,7 +179,7 @@ fn partition(m: &mut [Mask; MAX_CPUS], n: usize) {
 pub fn build(raw: &[CpuRaw], source: Source) -> Topology {
     let n = raw.len().min(MAX_CPUS);
     let r = &raw[..n];
-    let mut m = [[0; MAX_CPUS]; LEVELS];
+    let mut m = [[CpuMask::EMPTY; MAX_CPUS]; LEVELS];
 
     // A source with no socket at all describes one package.
     let no_package = r.iter().all(|c| c.package == NONE);
@@ -187,7 +190,7 @@ pub fn build(raw: &[CpuRaw], source: Source) -> Topology {
     let pkg = m[Level::Package as usize];
     m[Level::Node as usize] = {
         let g = group(n, |i, j| same(r[i].node, r[j].node));
-        let mut o = [0; MAX_CPUS];
+        let mut o = [CpuMask::EMPTY; MAX_CPUS];
         for i in 0..n {
             o[i] = if r[i].node == NONE { pkg[i] } else { g[i] };
         }
@@ -196,7 +199,7 @@ pub fn build(raw: &[CpuRaw], source: Source) -> Topology {
     let node = m[Level::Node as usize];
     m[Level::Llc as usize] = {
         let g = group(n, |i, j| same(r[i].llc, r[j].llc));
-        let mut o = [0; MAX_CPUS];
+        let mut o = [CpuMask::EMPTY; MAX_CPUS];
         for i in 0..n {
             o[i] = if r[i].llc == NONE { node[i] } else { g[i] };
         }
@@ -205,7 +208,7 @@ pub fn build(raw: &[CpuRaw], source: Source) -> Topology {
     let smt = m[Level::Smt as usize];
     m[Level::Cluster as usize] = {
         let g = group(n, |i, j| same(r[i].cluster, r[j].cluster));
-        let mut o = [0; MAX_CPUS];
+        let mut o = [CpuMask::EMPTY; MAX_CPUS];
         for i in 0..n {
             o[i] = if r[i].cluster == NONE { smt[i] } else { g[i] };
         }
@@ -221,7 +224,8 @@ pub fn build(raw: &[CpuRaw], source: Source) -> Topology {
         let before = m[l];
         if l > 0 {
             for i in 0..n {
-                m[l][i] |= m[l - 1][i];
+                let inner = m[l - 1][i];
+                m[l][i] |= inner;
             }
         }
         partition(&mut m[l], n);
@@ -251,10 +255,10 @@ pub fn build(raw: &[CpuRaw], source: Source) -> Topology {
 }
 
 impl Topology {
-    /// The CPUs that share `level` with `cpu`, `cpu` included; 0 for a CPU
+    /// The CPUs that share `level` with `cpu`, `cpu` included; none for a CPU
     /// not described.
     pub fn mask(&self, level: Level, cpu: usize) -> Mask {
-        if cpu < self.n { self.masks[level as usize][cpu] } else { 0 }
+        if cpu < self.n { self.masks[level as usize][cpu] } else { CpuMask::EMPTY }
     }
 
     /// `cpu`'s capacity, [`CAPACITY_SCALE`] for the largest.
@@ -280,8 +284,8 @@ fn summarize(n: usize, mask_of: impl Fn(usize) -> Mask) -> (usize, u32, u32) {
     for i in 0..n {
         let m = mask_of(i);
         // A group is counted once, at its lowest CPU.
-        if m.trailing_zeros() as usize == i {
-            let w = m.count_ones();
+        if m.first() == Some(i) {
+            let w = m.weight() as u32;
             groups += 1;
             lo = lo.min(w);
             hi = hi.max(w);
@@ -291,7 +295,7 @@ fn summarize(n: usize, mask_of: impl Fn(usize) -> Mask) -> (usize, u32, u32) {
 }
 
 static N: AtomicUsize = AtomicUsize::new(0);
-static MASKS: [AtomicU64; LEVELS * MAX_CPUS] = [const { AtomicU64::new(0) }; LEVELS * MAX_CPUS];
+static MASKS: [AtomicCpuMask; LEVELS * MAX_CPUS] = [const { AtomicCpuMask::new() }; LEVELS * MAX_CPUS];
 static CAPS: [AtomicU16; MAX_CPUS] = [const { AtomicU16::new(CAPACITY_SCALE) }; MAX_CPUS];
 static SOURCE: AtomicU8 = AtomicU8::new(0);
 static CLASSES: [AtomicU8; MAX_CPUS] = [const { AtomicU8::new(0) }; MAX_CPUS];
@@ -304,7 +308,7 @@ static IRREGULAR: AtomicBool = AtomicBool::new(false);
 pub fn install(t: &Topology) {
     for level in Level::ALL {
         for i in 0..t.n {
-            MASKS[level as usize * MAX_CPUS + i].store(t.mask(level, i), Ordering::Relaxed);
+            MASKS[level as usize * MAX_CPUS + i].store_relaxed(&t.mask(level, i));
         }
     }
     // Without SCHED_ASYM_CPUS only the fact that CPUs differ is kept, for the
@@ -328,10 +332,10 @@ pub fn installed() -> usize {
     N.load(Ordering::Acquire)
 }
 
-/// The installed mask of `cpu` at `level`; 0 before [`install`] or for a CPU
+/// The installed mask of `cpu` at `level`; empty before [`install`] or for a CPU
 /// it does not describe.
 pub fn mask(level: Level, cpu: usize) -> Mask {
-    if cpu < installed() { MASKS[level as usize * MAX_CPUS + cpu].load(Ordering::Relaxed) } else { 0 }
+    if cpu < installed() { MASKS[level as usize * MAX_CPUS + cpu].load() } else { CpuMask::EMPTY }
 }
 
 /// The installed capacity of `cpu`; [`CAPACITY_SCALE`] before [`install`].
@@ -567,13 +571,15 @@ pub struct CoreSched {
     /// Per core (indexed by its lowest hart): the lock.
     lock: [AtomicBool; MAX_CPUS],
     /// Per core: harts whose candidate was refused and who idle for it.
-    waiting: [AtomicU64; MAX_CPUS],
+    waiting: [AtomicCpuMask; MAX_CPUS],
     /// Per core: the claim the core is reserved for and the hart that asked
     /// (`owner << WANT_OWNER_SHIFT`), 0 for none.
     want: [AtomicU64; MAX_CPUS],
     /// Per core: until when the reservation holds.
     want_until: [AtomicU64; MAX_CPUS],
 }
+
+static CORE_ORDER: OrderClass = OrderClass::raw();
 
 /// The installed machine's claims.
 pub static CORE: CoreSched = CoreSched::new();
@@ -584,7 +590,7 @@ impl CoreSched {
             claim: [const { AtomicU64::new(0) }; MAX_CPUS],
             since: [const { AtomicU64::new(0) }; MAX_CPUS],
             lock: [const { AtomicBool::new(false) }; MAX_CPUS],
-            waiting: [const { AtomicU64::new(0) }; MAX_CPUS],
+            waiting: [const { AtomicCpuMask::new() }; MAX_CPUS],
             want: [const { AtomicU64::new(0) }; MAX_CPUS],
             want_until: [const { AtomicU64::new(0) }; MAX_CPUS],
         }
@@ -596,16 +602,18 @@ impl CoreSched {
     }
 
     fn core_of(smt: Mask) -> usize {
-        smt.trailing_zeros() as usize
+        smt.first().unwrap_or(0)
     }
 
     fn lock(&self, core: usize) {
+        CORE_ORDER.acquire(&self.lock[core]);
         while self.lock[core].compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
             core::hint::spin_loop();
         }
     }
 
     fn unlock(&self, core: usize) {
+        CORE_ORDER.release(&self.lock[core]);
         self.lock[core].store(false, Ordering::Release);
     }
 
@@ -627,11 +635,8 @@ impl CoreSched {
         let core = Self::core_of(smt | bit(cpu));
         self.lock(core);
         let want = self.live_want(core, now);
-        let (mut conflicting, mut strong_held): (Mask, bool) = (0, false);
-        let mut m = sibs;
-        while m != 0 {
-            let s = m.trailing_zeros() as usize;
-            m &= m - 1;
+        let (mut conflicting, mut strong_held) = (CpuMask::EMPTY, false);
+        for s in sibs.iter() {
             let c = self.claim(s);
             if !c.compatible(cand) {
                 conflicting |= bit(s);
@@ -643,7 +648,7 @@ impl CoreSched {
         let reserved = want.is_some_and(|(w, owner)| {
             owner != cpu && !w.compatible(cand) && !(cand.is_strong() && !w.is_strong())
         });
-        let out = if cand.is_idle() || (conflicting == 0 && !reserved) {
+        let out = if cand.is_idle() || (conflicting.is_empty() && !reserved) {
             let old = self.claim(cpu);
             self.claim[cpu].store(cand.0, Ordering::Relaxed);
             // A hart that idles because its candidate was refused stays
@@ -651,7 +656,7 @@ impl CoreSched {
             // siblings' next change of Domain.
             if !cand.is_idle() {
                 self.since[cpu].store(0, Ordering::Relaxed);
-                self.waiting[core].fetch_and(!bit(cpu), Ordering::Relaxed);
+                self.waiting[core].clear(cpu);
             }
             if let Some((w, owner)) = want {
                 // The hart that reserved the core got what it asked for.
@@ -659,10 +664,10 @@ impl CoreSched {
                     self.want[core].store(0, Ordering::Relaxed);
                 }
             }
-            let kick = if old.same_cookie(cand) { 0 } else { self.waiting[core].load(Ordering::Relaxed) & sibs };
+            let kick = if old.same_cookie(cand) { CpuMask::EMPTY } else { self.waiting[core].load() & sibs };
             Admit::Run { kick }
         } else {
-            self.waiting[core].fetch_or(bit(cpu), Ordering::Relaxed);
+            self.waiting[core].set(cpu);
             let since = self.since[cpu].load(Ordering::Relaxed);
             let since = if since == 0 {
                 self.since[cpu].store(now, Ordering::Relaxed);
@@ -680,7 +685,7 @@ impl CoreSched {
                 self.want[core].store(cand.0 | (cpu as u64) << WANT_OWNER_SHIFT, Ordering::Relaxed);
                 self.want_until[core].store(now.saturating_add(patience.max(1)), Ordering::Relaxed);
             }
-            Admit::Refuse { kick: if drain { conflicting } else { 0 }, drain }
+            Admit::Refuse { kick: if drain { conflicting } else { CpuMask::EMPTY }, drain }
         };
         self.unlock(core);
         out
@@ -696,9 +701,9 @@ impl CoreSched {
         self.claim[cpu].store(cand.0, Ordering::Relaxed);
         if !cand.is_idle() {
             self.since[cpu].store(0, Ordering::Relaxed);
-            self.waiting[core].fetch_and(!bit(cpu), Ordering::Relaxed);
+            self.waiting[core].clear(cpu);
         }
-        let kick = if old.same_cookie(cand) { 0 } else { self.waiting[core].load(Ordering::Relaxed) & smt & !bit(cpu) };
+        let kick = if old.same_cookie(cand) { CpuMask::EMPTY } else { self.waiting[core].load() & smt & !bit(cpu) };
         self.unlock(core);
         kick
     }
@@ -769,7 +774,7 @@ pub fn core_pick(
     worse: impl Fn(usize) -> bool,
     take_idle: impl FnOnce() -> Option<usize>,
 ) -> CorePicked {
-    let (mut cand, mut n, mut kick, mut drained) = (first, 0, 0, false);
+    let (mut cand, mut n, mut kick, mut drained) = (first, 0, CpuMask::EMPTY, false);
     loop {
         match core.admit(c.smt, c.cpu, claim_of(cand), c.now, c.patience) {
             Admit::Run { kick: k } => return CorePicked { run: Some(cand), stashed: n, kick: kick | k },

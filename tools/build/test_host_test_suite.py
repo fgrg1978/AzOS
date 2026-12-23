@@ -3,6 +3,9 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 """`make host-test SUITE=` takes a suite as its bare name or as tests/host/<name>, and refuses a name with no directory.
 
+AZOS_TYPECHECK, which lets a program that is not built take a stand-in budget, is set by `make check` and the host-suite
+type-checks and by nothing else; every target refuses it in the environment.
+
     python3 tools/build/test_host_test_suite.py      (exit 0 = all pass)
 """
 
@@ -22,6 +25,25 @@ def check(cond, what):
     if not cond:
         print("FAIL " + what)
         FAILS.append(what)
+
+
+SETTERS = {"mk/lints.mk", "mk/vars.mk", "tools/gate/check_compile.sh", "tools/gate/ci/gate_tier.sh.in", "tools/gate/gate_tier.sh",
+           "crates/core/topology/build.rs", "crates/core/topology/src/builder/image_budgets.rs",
+           "tests/host/topology-tests/src/manager_authority.rs", "tests/host/topology-tests/src/stand_in.rs",
+           "Documentation/building.md", "tools/build/test_host_test_suite.py"}
+
+
+def typecheck(out, env):
+    env = dict(env, AZOS_OUT=out)
+    for goal in ("build", "check", "qemu", "host-test"):
+        r = subprocess.run(["make", "-n", goal], cwd=azos_tools.ROOT, env=dict(env, AZOS_TYPECHECK="1"), capture_output=True, text=True)
+        check(r.returncode == 2 and "AZOS_TYPECHECK is set in the environment" in r.stderr, f"make {goal} refuses AZOS_TYPECHECK in the environment")
+    r = subprocess.run(["make", "-n", "ARCH=riscv64", "check"], cwd=azos_tools.ROOT, env=env, capture_output=True, text=True)
+    check(r.returncode == 0 and r.stdout.count("AZOS_TYPECHECK=1") == 1, "make check sets AZOS_TYPECHECK on its one cargo command")
+    r = subprocess.run(["make", "-n", "build"], cwd=azos_tools.ROOT, env=env, capture_output=True, text=True)
+    check(r.returncode == 0 and "AZOS_TYPECHECK" not in r.stdout, "make build never sets AZOS_TYPECHECK")
+    found = set(subprocess.run(["git", "grep", "-l", "AZOS_TYPECHECK"], cwd=azos_tools.ROOT, capture_output=True, text=True).stdout.split())
+    check(found <= SETTERS, f"AZOS_TYPECHECK appears only where the type-checks set it: {sorted(found - SETTERS)}")
 
 
 def main():
@@ -58,6 +80,7 @@ def main():
             check(r.returncode == 2 and "invalid suite" in r.stderr, f"SUITE={suite} is refused")
         r = run()
         check(r.returncode == 2 and "usage: make host-test" in r.stderr, "no SUITE prints the usage")
+        typecheck(out, env)
     return 1 if FAILS else 0
 
 

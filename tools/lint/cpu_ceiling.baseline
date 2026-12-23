@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Literal CPU ceilings that remain (tools/lint/cpu_ceiling_lint.py): path, TAB, const name, TAB, count. Rows only go away.
+crates/core/energy/src/model.rs	MAX_MODEL_CPUS	1
+crates/core/topology/src/deadline.rs	MAX_ADMISSION_CPUS	1
+crates/core/trace/src/prof.rs	TL_CPUS	1
+crates/drivers/dtb/src/lib.rs	PLIC_HARTS	1
+kernel/src/boot/inspect_metrics.rs	CPUS_MAX	1

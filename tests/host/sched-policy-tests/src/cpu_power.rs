@@ -6,12 +6,28 @@
 #[path = "../../../../crates/core/sched/src/hart_set.rs"]
 mod hart_set;
 
-use hart_set::*;
+use hart_set::{check_offline, check_online, disposition, Disposition, HotplugOp, HotplugReason};
+
+type Set = azos_percpu::CpuSet<2, 128>;
+type Machine = hart_set::Machine<2, 128>;
+
+fn set(bits: u64) -> Set {
+    Set::from_low(bits)
+}
+fn online_prefix(alive: u64, n: usize) -> usize {
+    hart_set::online_prefix(set(alive), n)
+}
+fn alive_after(alive: u64, cpu: usize, on: bool) -> u64 {
+    hart_set::alive_after(set(alive), cpu, on).low_word()
+}
+fn takeover_cpu(alive: u64, n: usize, cpu: usize) -> Option<usize> {
+    hart_set::takeover_cpu(set(alive), n, cpu)
+}
 
 const N: usize = 4;
 
 fn machine(alive: u64) -> Machine {
-    Machine { alive, num_cpus: N, boot: 0, caller: 0, rt: 0, isolated: 0, stopped: !alive & 0b1111, firmware: true, busy: false }
+    Machine { alive: set(alive), num_cpus: N, boot: 0, caller: 0, rt: Set::EMPTY, isolated: Set::EMPTY, stopped: set(!alive & 0b1111), firmware: true, busy: false }
 }
 
 #[test]
@@ -32,7 +48,7 @@ fn a_stranded_cpu_past_a_hole_may_go_offline() {
     // CPU 2 failed to start at boot; 3 came up and sits past the hole. It
     // holds no work (the prefix is 0..2), so it can leave from any place.
     let m = machine(0b1011);
-    assert_eq!(online_prefix(m.alive, N), 2);
+    assert_eq!(online_prefix(m.alive.low_word(), N), 2);
     assert_eq!(check_offline(&m, 3, 0), Ok(()));
 }
 
@@ -62,17 +78,17 @@ fn the_callers_cpu_stays() {
 #[test]
 fn rt_cpu_is_refused() {
     let mut m = machine(0b1111);
-    m.rt = 1 << 3;
+    m.rt = set(1 << 3);
     assert_eq!(check_offline(&m, 3, 0), Err(HotplugReason::RealTime));
     // The real-time state of another CPU is no obstacle.
-    m.rt = 1 << 1;
+    m.rt = set(1 << 1);
     assert_eq!(check_offline(&m, 3, 0), Ok(()));
 }
 
 #[test]
 fn isolated_cpu_is_refused_before_the_prefix_test() {
     let mut m = machine(0b1111);
-    m.isolated = 1 << 1;
+    m.isolated = set(1 << 1);
     // CPU 1 is both isolated and below the edge: the operator hears about the
     // isolation, which is the more useful answer.
     assert_eq!(check_offline(&m, 1, 0), Err(HotplugReason::Isolated));
@@ -111,7 +127,7 @@ fn online_takes_the_first_cpu_past_the_prefix() {
     assert_eq!(check_online(&m, 3), Err(HotplugReason::NotAtPrefixEdge), "would leave a hole at 2");
     // A CPU that never stopped here has no context to resume.
     let mut fresh = m;
-    fresh.stopped = 0;
+    fresh.stopped = Set::EMPTY;
     assert_eq!(check_online(&fresh, 2), Err(HotplugReason::NeverStopped));
     assert_eq!(check_online(&m, 1), Err(HotplugReason::NoChange));
 }
@@ -151,7 +167,7 @@ fn the_record_carries_the_op_as_a_number() {
 fn reason_codes_are_stable_and_distinct() {
     use HotplugReason::*;
     let all = [NotPossible, NoChange, BootCpu, LastCpu, CallerCpu, RealTime, Isolated, Pinned,
-        NotAtPrefixEdge, NoFirmware, Busy, Timeout, FirmwareRefused, NeverStopped];
+        NotAtPrefixEdge, NoFirmware, Busy, Timeout, FirmwareRefused, NeverStopped, InterruptStays];
     for (i, r) in all.iter().enumerate() {
         assert_eq!(r.code(), i as u32 + 1, "{:?}", r);
         assert!(!r.name().is_empty());
@@ -228,4 +244,91 @@ fn offline_then_online_then_offline_again() {
     assert_eq!(check_online(&machine(alive), 2), Ok(()));
     alive = alive_after(alive, 2, true);
     assert_eq!(check_online(&machine(alive), 3), Ok(()));
+}
+
+/// The same decisions with the edge of the prefix past CPU 63. Canary `cpumask-one-word`.
+#[test]
+fn hotplug_decides_past_a_word() {
+    let mut m = machine(0);
+    (m.alive, m.num_cpus) = (Set::first_n(100), 128);
+    assert_eq!(hart_set::online_prefix(m.alive, 128), 100);
+    assert_eq!(check_offline(&m, 99, 0), Ok(()));
+    assert_eq!(check_offline(&m, 64, 0), Err(HotplugReason::NotAtPrefixEdge));
+    m.isolated = Set::of(99);
+    assert_eq!(check_offline(&m, 99, 0), Err(HotplugReason::Isolated));
+    m.stopped = Set::of(100);
+    assert_eq!(check_online(&m, 100), Ok(()));
+    let after = hart_set::alive_after(m.alive, 64, false);
+    assert_eq!(hart_set::online_prefix(after, 128), 64);
+    assert_eq!(hart_set::stranded(after, 128).weight(), 35);
+    assert_eq!(hart_set::takeover_cpu(Set::of(64) | Set::of(127), 128, 64), Some(127));
+}
+
+/// A CPU that goes offline hands its timer sleepers over and rings the CPU that takes them, before it stops answering: else a call's
+/// deadline waits for the CPU to come back.
+///
+/// Mutant `offline-timers-unrung`.
+#[test]
+fn offline_cpu_hands_timers_over() {
+    let code = squeezed(include_str!("../../../../crates/core/sched/src/smp.rs"));
+    let body = &code[code.find("unsafefnoffline_here(").expect("offline_here")..];
+    let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("offline_here lost `{s}`"));
+    let (cut, moved) = (at("publish_prefix(after);"), at("crate::scheduler::migrate_timers_off_cpu(cpu,to)!=0{"));
+    let rung = moved + body[moved..].find("send_ipi(to);").expect("the takeover CPU is not rung");
+    assert!(cut < moved && rung < at("tlb_leave(cpu);"), "in another order");
+}
+
+/// The code without comments and white space.
+fn squeezed(src: &str) -> String {
+    src.lines().map(|l| l.split("//").next().unwrap()).flat_map(str::chars).filter(|c| !c.is_whitespace()).collect()
+}
+
+/// A CPU with an interrupt that would not move is not stopped: the refusal ends the change while the CPU is still in every mask, and a stop
+/// the firmware refuses brings the interrupts back. What moves and what is put back is `azos_irq::hotplug`, tested in irq-tests.
+///
+/// Mutants `offline-ignores-refusal`, `offline-undo-forgets-lines`.
+#[test]
+fn stuck_interrupt_ends_offline() {
+    let code = squeezed(include_str!("../../../../crates/core/sched/src/smp.rs"));
+    let body = &code[code.find("unsafefnoffline_here(").expect("offline_here")..code.find("pubfncpu_online(").expect("cpu_online")];
+    let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("offline_here lost `{s}`"));
+    assert!(at("interrupts_leave(cpu,to)?;") < at("tlb_leave(cpu);"));
+    assert!(at("interrupts_return(cpu,true);") > at("stop_current()"));
+    let leave = &code[code.find("fninterrupts_leave(").expect("interrupts_leave")..code.find("fninterrupts_return(").expect("interrupts_return")];
+    assert!(leave.contains("ifr.is_ok(){returnOk(());}") && leave.ends_with("Err(Why::InterruptStays)}"), "a refusal is answered as a success");
+}
+
+/// A CPU gives its cached frames back once nothing can refuse the stop but the firmware, and takes frames again on both ways back.
+///
+/// Mutants `offline-keeps-frame-cache`, `online-frame-cache-off`.
+#[test]
+fn stopped_cpu_caches_no_frame() {
+    let code = squeezed(include_str!("../../../../crates/core/sched/src/smp.rs"));
+    let body = &code[code.find("unsafefnoffline_here(").expect("offline_here")..code.find("pubfncpu_online(").expect("cpu_online")];
+    let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("offline_here lost `{s}`"));
+    assert!(at("interrupts_leave(cpu,to)?;") < at("pmm::cpu_cache_stop();") && at("pmm::cpu_cache_stop();") < at("stop_current()"));
+    let start = at("pmm::cpu_cache_start();");
+    assert!(at("stop_current()") < start && start < at("returnOk(());"), "one of the ways back leaves the cache off");
+}
+
+/// A CPU never stops with a reservation admitted since the request was checked: the stop cuts the prefix and then reads the load under the
+/// admission lock, and an admission reads the prefix under that lock before it books.
+///
+/// Mutants `offline-samples-rt-once`, `admission-books-a-gone-cpu`.
+#[test]
+fn offline_sees_late_admission() {
+    let smp = squeezed(include_str!("../../../../crates/core/sched/src/smp.rs"));
+    let body = &smp[smp.find("unsafefnoffline_here(").expect("offline_here")..];
+    let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("offline_here lost `{s}`"));
+    let looked = at("ifcrate::rt::hart_load(cpu).total_ppm!=0{returnErr(Why::RealTime);}");
+    assert!(at("publish_prefix(after);") < looked && looked < at("migrate_off_cpu(cpu)"));
+    for (name, src, booked) in [
+        ("pubfnreserve(", include_str!("../../../../crates/core/sched/src/rt.rs"), "set_of(cpu)[k].store(idx"),
+        ("fndeclare_booked(", include_str!("../../../../crates/core/sched/src/rt/declare.rs"), "rt_cpu(cpu).fp_set[k].store(idx"),
+    ] {
+        let code = squeezed(src);
+        let f = &code[code.find(name).expect(name)..];
+        let (fit, asked) = (f.find("admit_fit(").expect("no admission"), f.find("ifcpu_left(cpu){").unwrap_or_else(|| panic!("{name} books any CPU")));
+        assert!(fit < asked && asked < f.find(booked).expect("no booking"));
+    }
 }

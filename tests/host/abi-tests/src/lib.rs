@@ -4,6 +4,72 @@
 //!
 //! The kernel-side crate is `no_std` and bound to RISC-V; running the
 //! `#[cfg(test)]` suites inside it requires this excluded crate.
+//!
+//! A handle's type may state fewer rights than its slot has. What needs more does not build.
+//!
+//! ```
+//! use azos_abi::cap::{rights::{Has, Read, ReadWrite, Write}, targets::File, Cap, CapRef};
+//! # #[no_mangle] extern "Rust" fn azos_cap_close(_: azos_abi::cap::HandleWord) {}
+//! fn read(_: CapRef<'_, File, impl Has<Read>>) {}
+//! fn write(_: CapRef<'_, File, impl Has<Write>>) {}
+//! fn uses(full: Cap<File>) {
+//!     read(full.as_ref());
+//!     write(full.as_ref());
+//!     let both: Cap<File, ReadWrite> = full.limit();
+//!     write(both.as_ref());
+//!     let one: Cap<File, Read> = both.limit();
+//!     read(one.as_ref());
+//! }
+//! ```
+//!
+//! A write through a handle that states `Read`.
+//!
+//! ```compile_fail,E0277
+//! use azos_abi::cap::{rights::{Has, Read, Write}, targets::File, Cap, CapRef};
+//! fn write(_: CapRef<'_, File, impl Has<Write>>) {}
+//! fn uses(one: Cap<File, Read>) {
+//!     write(one.as_ref());
+//! }
+//! ```
+//!
+//! Rights stated away do not come back.
+//!
+//! ```compile_fail,E0277
+//! use azos_abi::cap::{rights::{Read, ReadWrite}, targets::File, Cap};
+//! fn uses(one: Cap<File, Read>) -> Cap<File, ReadWrite> {
+//!     one.limit()
+//! }
+//! ```
+//!
+//! A handle is copied by asking the kernel, never by `clone`.
+//!
+//! ```compile_fail,E0599
+//! use azos_abi::cap::{targets::File, Cap};
+//! fn uses(full: Cap<File>) -> Cap<File> {
+//!     full.clone()
+//! }
+//! ```
+
+#[cfg(test)]
+mod cap_wire;
+#[cfg(test)]
+mod cursor;
+#[cfg(test)]
+#[path = "../../../../crates/core/abi/src/fixed.rs"]
+mod fixed;
+#[cfg(test)]
+mod fixed_tests;
+#[cfg(test)]
+mod registry;
+mod l2_reservations;
+#[cfg(test)]
+mod permit;
+#[cfg(test)]
+mod rv32_pairs;
+#[cfg(test)]
+mod unused_args;
+#[cfg(test)]
+mod vdso_slots;
 
 #[cfg(test)]
 mod cap_tests {
@@ -31,7 +97,7 @@ mod cap_tests {
     /// variant without adding it here is a compile error. An inferred
     /// `[CapKind; _]` would silently keep covering only the old set, which
     /// is the failure this array exists to prevent.
-    const ALL_KINDS: [CapKind; 10] = [
+    const ALL_KINDS: [CapKind; 11] = [
         CapKind::Null,
         CapKind::Endpoint,
         CapKind::MemObj,
@@ -42,10 +108,11 @@ mod cap_tests {
         CapKind::Device,
         CapKind::Log,
         CapKind::Thread,
+        CapKind::Net,
     ];
 
     /// Every named type (kind and class) the kernel's tables hold.
-    const ALL_TYPES: [CapType; 13] = [
+    const ALL_TYPES: [CapType; 18] = [
         ty::ENDPOINT,
         ty::PORT,
         ty::SHM,
@@ -54,22 +121,26 @@ mod cap_tests {
         ty::DOMAIN,
         ty::FILE,
         ty::LAUNCH,
-        ty::SOCKET,
+        ty::SOCKET, ty::SWAP,
         ty::IRQ,
         ty::MMIO,
         ty::TRACE,
         ty::THREAD,
+        ty::NET,
+        ty::NET_LISTENER,
+        ty::NET_STREAM,
+        ty::NET_DATAGRAM,
     ];
 
     #[test]
     fn null_is_zero() {
         assert!(CAP_NULL.is_null());
-        assert_eq!(CAP_NULL.as_raw(), 0);
+        assert_eq!(CAP_NULL.to_word(), 0);
     }
 
     #[test]
     fn pack_unpack_round_trip() {
-        let h = CapHandle::pack(ty::PORT, 0x42, 0xAB);
+        let h = CapHandle::pack_checked(ty::PORT, 0x42, 0xAB).expect("handle fields fit");
         assert_eq!(h.kind(), ty::PORT.raw());
         assert_eq!(h.generation(), 0x42);
         assert_eq!(h.slot(), 0xAB);
@@ -81,9 +152,9 @@ mod cap_tests {
     fn round_trip_every_type_and_gen_extreme() {
         for &ty in &ALL_TYPES {
             {
-                for &gen in &[0u16, CapHandle::MAX_GENERATION] {
-                    for &slot in &[0u16, (ADDRESSABLE_SLOTS - 1) as u16] {
-                        let h = CapHandle::pack(ty, gen, slot);
+                for &gen in &[0u32, u32::from(CapHandle::MAX_GENERATION)] {
+                    for &slot in &[0u32, ADDRESSABLE_SLOTS - 1] {
+                        let h = CapHandle::pack_checked(ty, gen, slot).expect("handle fields fit");
                         assert_eq!(
                             h.kind(),
                             ty.raw(),
@@ -116,7 +187,7 @@ mod cap_tests {
         const KIND_SHIFT: u32 = 26;
         const MAX_KIND: u32 = 0x3F; // 6 bits: 63
 
-        let h = CapHandle::from_raw(MAX_KIND << KIND_SHIFT);
+        let h = CapHandle::from_wire((MAX_KIND << KIND_SHIFT) as u64).unwrap_or(azos_abi::cap::CAP_NULL);
         assert_eq!(h.kind(), 63, "the field must be able to hold 63");
         assert_eq!(CapType::from_raw(h.kind()), None, "63 is kind 15, class 3: no such kind");
     }
@@ -130,24 +201,17 @@ mod cap_tests {
     #[test]
     fn the_generation_field_is_the_slot_words() {
         assert_eq!(CapHandle::MAX_GENERATION, u16::MAX);
-        let h = CapHandle::pack(ty::SHM, CapHandle::MAX_GENERATION, 1);
-        assert_eq!(h.generation(), CapHandle::MAX_GENERATION);
+        let h = CapHandle::pack_checked(ty::SHM, (CapHandle::MAX_GENERATION) as u32, 1).expect("handle fields fit");
+        assert_eq!(h.generation(), u32::from(CapHandle::MAX_GENERATION));
         assert_eq!(h.slot(), 1);
         assert_eq!(h.kind(), ty::SHM.raw());
         let w = azos_abi::cap::slot_word::encode(ty::SHM, CapPerms::RW, CapHandle::MAX_GENERATION, 9);
-        assert_eq!(azos_abi::cap::slot_word::generation(w), h.generation());
+        assert_eq!(u32::from(azos_abi::cap::slot_word::generation(w)), h.generation());
     }
 
     #[test]
     fn slot_one_past_maximum_does_not_round_trip() {
-        let one_past_max = ADDRESSABLE_SLOTS as u16;
-        let h = CapHandle::pack(ty::PORT, 0, one_past_max);
-        assert_ne!(
-            h.slot(),
-            one_past_max,
-            "slot={one_past_max} is one past the {ADDRESSABLE_SLOTS}-slot field and must not survive packing"
-        );
-        assert_eq!(h.slot(), 0, "it wraps to 0 — the handle collision the field width prevents");
+        assert!(CapHandle::pack_checked(ty::PORT, 0, ADDRESSABLE_SLOTS).is_none());
     }
 
     #[test]
@@ -162,9 +226,9 @@ mod cap_tests {
 
     #[test]
     fn kind_from_raw_recognises_all() {
-        for (raw, kind) in ALL_KINDS.iter().enumerate() {
-            assert_eq!(CapKind::from_raw(raw as u8), Some(*kind), "kind {raw}");
-            assert_eq!(kind.denial_code(), raw as u8, "a denial is recorded under the discriminant");
+        for (raw, kind) in (0u8..=9).chain([11]).zip(ALL_KINDS) {
+            assert_eq!(CapKind::from_raw(raw), Some(kind), "kind {raw}");
+            assert_eq!(kind.denial_code(), raw, "a denial is recorded under the discriminant");
         }
         // The first tag past the last variant, and the byte's own maximum,
         // must both stay unpopulated. `from_raw` has no catch-all arm, so
@@ -172,7 +236,7 @@ mod cap_tests {
         // without an arm here is caught rather than aliasing.
         assert_eq!(CapKind::from_raw(10), None);
         assert_eq!(azos_abi::cap::reserved_kind::ACCEL, 12);
-        for r in [azos_abi::cap::reserved_kind::VM, azos_abi::cap::reserved_kind::VCPU, azos_abi::cap::reserved_kind::ACCEL] {
+        for r in [azos_abi::cap::reserved_kind::ACCEL, azos_abi::cap::reserved_kind::ESCAPE] {
             assert!(r > 9 && r < 16, "reserved tags sit after Thread (9)");
             assert_eq!(CapKind::from_raw(r), None, "a reserved tag is not a kind yet: fail closed");
         }
@@ -185,21 +249,24 @@ mod cap_tests {
     /// **Canary.** `accel-kind-live-canary` decodes `ACCEL` as a kind.
     #[test]
     fn reserved_kind_tags_are_distinct() {
-        use azos_abi::cap::reserved_kind::{ACCEL, VCPU, VM};
-        assert_eq!([VM, VCPU, ACCEL], [10, 11, 12]);
-        for r in [VM, VCPU, ACCEL] {
+        use azos_abi::cap::reserved_kind::{ACCEL, ESCAPE, NODE};
+        assert_eq!([ACCEL, NODE, ESCAPE], [12, 13, 15]);
+        for r in [ACCEL, NODE, ESCAPE] {
             assert_eq!(CapKind::from_raw(r), None);
         }
     }
 
     /// The decoder of a six-bit type: a named kind with any class below
-    /// `CapType::CLASSES` is a type; a kind that does not exist, or bits past
-    /// the field, are not.
+    /// `CapType::CLASSES` is a type, except Null, which has class 0 only; a
+    /// kind that does not exist, or bits past the field, are not.
     #[test]
     fn type_from_raw_recognises_exactly_the_kind_class_pairs() {
         assert_eq!(CapType::from_raw(0), Some(CapType::NULL));
+        for raw in [16u8, 32, 48] {
+            assert_eq!(CapType::from_raw(raw), None, "Null with class {} is no type", raw >> 4);
+        }
         for raw in 0u8..=255 {
-            let want = raw < 64 && CapKind::from_raw(raw & 0x0F).is_some();
+            let want = raw < 64 && CapKind::from_raw(raw & 0x0F).is_some() && (raw == 0 || raw & 0x0F != 0);
             assert_eq!(CapType::from_raw(raw).is_some(), want, "raw {raw}");
         }
         // The named types sit where the micro kernel needs them: below 32 for
@@ -222,13 +289,6 @@ mod cap_tests {
         raws.sort_unstable();
         raws.dedup();
         assert_eq!(raws.len(), ALL_TYPES.len(), "two types share a raw value");
-    }
-
-    #[test]
-    fn nonzero_view() {
-        let h = CapHandle::pack(ty::SHM, 1, 7);
-        assert!(h.as_nonzero().is_some());
-        assert!(CAP_NULL.as_nonzero().is_none());
     }
 
     #[test]
@@ -289,6 +349,7 @@ mod error_tests {
             Status::TimedOut,
             Status::Interrupted,
             Status::BrokenPipe,
+            Status::MessageTooLong,
         ];
         for e in cases {
             let ret = e.to_syscall_ret();
@@ -317,10 +378,10 @@ mod error_tests {
 
     #[test]
     fn the_numbers_are_the_native_abis() {
-        // The frozen wire numbers, every one written out (STATUS_VERSION 1.0):
+        // The wire numbers, every one written out:
         // two statuses swapped in the list stay dense and pass every other
         // check, and only this table sees it. A new status is appended here.
-        const GOLDEN: [(&str, i64); 49] = [
+        const GOLDEN: [(&str, i64); 59] = [
             ("Refused", 1),
             ("Invalid", 2),
             ("Fault", 3),
@@ -370,41 +431,42 @@ mod error_tests {
             ("Replay", 47),
             ("Signature", 48),
             ("Rollback", 49),
+            ("MessageTooLong", 50),
+            ("Medium", 51),
+            ("DataCheck", 52),
+            ("IsaFeature", 53),
+            ("Contained", 54),
+            ("CrossDevice", 55),
+            ("FileTooLarge", 56),
+            ("LinkLoop", 57),
+            ("PeerReset", 58),
+            ("Unreachable", 59),
         ];
-        assert_eq!(azos_abi::error::STATUS_VERSION, azos_abi::version::Version::new(1, 0));
+        assert_eq!(azos_abi::error::STATUS_VERSION, azos_abi::version::Version::new(1, 4));
         assert_eq!(Status::ALL.len(), GOLDEN.len(), "a status was added or removed: append it to GOLDEN");
         for (s, (name, code)) in Status::ALL.into_iter().zip(GOLDEN) {
             assert_eq!((format!("{s:?}").as_str(), s as i64), (name, code));
         }
-        assert_eq!((Status::LAST, Status::RESERVED_MAX), (49, 4095));
-    }
-}
-
-#[cfg(test)]
-mod types_tests {
-    use core::mem::size_of;
-    use azos_abi::types::{MotorOutput, RobotInfo, SafetyProfile, SensorState};
-
-    /// These sizes are part of the ABI freeze. Changing them is a
-    /// breaking change requiring a major version bump and a design review.
-    #[test]
-    fn sensor_state_size_is_stable() {
-        assert_eq!(size_of::<SensorState>(), 48);
+        assert_eq!((Status::LAST, Status::RESERVED_MAX), (59, 4095));
     }
 
     #[test]
-    fn motor_output_size_is_stable() {
-        assert_eq!(size_of::<MotorOutput>(), 12);
-    }
-
-    #[test]
-    fn robot_info_size_is_stable() {
-        assert_eq!(size_of::<RobotInfo>(), 8);
-    }
-
-    #[test]
-    fn safety_profile_size_is_stable() {
-        assert_eq!(size_of::<SafetyProfile>(), 24);
+    fn status_message_too_long_50() {
+        for (status, number) in [
+            (Status::MessageTooLong, 50),
+            (Status::Medium, 51),
+            (Status::DataCheck, 52),
+            (Status::IsaFeature, 53),
+            (Status::Contained, 54),
+            (Status::CrossDevice, 55),
+            (Status::FileTooLarge, 56),
+            (Status::LinkLoop, 57),
+            (Status::PeerReset, 58),
+            (Status::Unreachable, 59),
+        ] {
+            assert_eq!(status as u32, number);
+            assert_eq!(Status::from_code(number as u64), Some(status));
+        }
     }
 }
 
@@ -513,7 +575,7 @@ mod invoke_abi {
     #[test]
     fn the_self_handle_has_no_slot_and_no_generation() {
         assert_eq!(DOMAIN_SELF.generation(), 0);
-        assert!(is_domain_self(DOMAIN_SELF.as_raw()));
+        assert!(is_domain_self(DOMAIN_SELF.to_word()));
         assert!(!is_domain_self(0));
     }
 
@@ -522,7 +584,7 @@ mod invoke_abi {
     /// no generation, no slot.
     #[test]
     fn the_self_handle_is_the_number_the_assembler_is_given() {
-        assert_eq!(DOMAIN_SELF.as_raw(), 21u32 << 26);
+        assert_eq!(DOMAIN_SELF.to_wire(), 21u64 << 26);
     }
 }
 
@@ -768,6 +830,9 @@ mod time_tests {
 }
 
 #[cfg(test)]
+mod clock;
+
+#[cfg(test)]
 mod abi_version_tests {
     use azos_abi::version::{Version, ABI_V1};
     use azos_abi::{ABI, ABI_NOTE_TYPE, ABI_NOTE_TYPE_PRE_V1, ABI_VERSION};
@@ -779,16 +844,39 @@ mod abi_version_tests {
         assert_eq!((ABI_V1, ABI), (Version::new(1, 0), Version::new(1, 0)));
         assert_eq!(ABI_VERSION, 1);
         assert_eq!((ABI_NOTE_TYPE, ABI_NOTE_TYPE_PRE_V1), (2, 1));
-        assert_eq!(azos_abi::error::STATUS_VERSION, ABI_V1);
-        assert_eq!((azos_abi::vdso::VDSO_LAYOUT, azos_abi::vdso::VDSO_TASK), (Version::new(1, 1), ABI_V1));
+        assert_eq!(azos_abi::error::STATUS_VERSION, Version::new(1, 4));
+        assert_eq!((azos_abi::vdso::VDSO_LAYOUT, azos_abi::vdso::VDSO_TASK), (Version::new(1, 4), Version::new(1, 4)));
     }
 
     #[test]
-    fn vdso_rng_layout() {
+    fn vdso_rng_offsets_unchanged() {
         use azos_abi::vdso::*;
-        assert_eq!(VDSO_RNG_GEN_OFFSET, VDSO_CLOCK_WORDS_OFFSET + core::mem::size_of::<azos_abi::time::ClockWords>());
-        assert_eq!(VDSO_RNG_FLAGS_OFFSET, VDSO_RNG_GEN_OFFSET + core::mem::size_of::<u64>());
-        assert_eq!((VDSO_RNG_READY, VDSO_DATA_END), (1, 136));
+        let clock = core::mem::size_of::<azos_abi::time::ClockWords>();
+        let clock2 = core::mem::size_of::<azos_abi::time::ClockRateWords>();
+        assert_eq!((VDSO_RNG_GEN_OFFSET, VDSO_RNG_FLAGS_OFFSET, VDSO_RNG_READY), (120, 128, 1));
+        assert_eq!((VDSO_CLOCK_WORDS_OFFSET, clock), (88, 32), "a published word never moves");
+        assert_eq!(VDSO_RNG_GEN_OFFSET, VDSO_CLOCK_WORDS_OFFSET + clock);
+        assert_eq!((VDSO_CLOCK2_OFFSET, clock2, VDSO_CLOCK2_SIZE, VDSO_NCPU_OFFSET), (136, 48, 48, 184));
+    }
+
+    #[test]
+    fn page_word_follows_rng_flags() {
+        use azos_abi::vdso::*;
+        assert_eq!((VDSO_PAGE_SIZE_OFFSET, VDSO_CLOCK2_OFFSET), (132, 136));
+        assert_eq!(VDSO_PAGE_SIZE_OFFSET, VDSO_RNG_FLAGS_OFFSET + 4);
+        assert_eq!(VDSO_LAYOUT_VERSION, 0x0004_0001);
+    }
+
+    #[test]
+    fn page_word_range_is_checked() {
+        use azos_abi::vdso::{page_word_ok, PAGE_FLOOR};
+        assert!(PAGE_FLOOR.is_power_of_two() && (4096..=65536).contains(&PAGE_FLOOR));
+        for (w, floor, ok) in [
+            (4096, 4096, true), (16384, 4096, true), (65536, 4096, true), (16384, 16384, true),
+            (4096, 16384, false), (0, 4096, false), (3000, 4096, false), (131072, 4096, false), (24576, 4096, false),
+        ] {
+            assert_eq!(page_word_ok(w, floor), ok, "word {w} floor {floor}");
+        }
     }
 
     /// The vDSO word sits after the layout version, 4-aligned, inside the
@@ -814,14 +902,13 @@ mod abi_version_tests {
 /// runs (see that file's own note).
 #[cfg(test)]
 mod vdso_tests {
-    use azos_abi::vdso::{
-        vdso_is_below_ram, vdso_shares_a_2mib_slot_with, VDSO_USER_BASE,
-    };
+    use azos_abi::vdso::{syscall_entry, vdso_is_below_ram, vdso_shares_a_2mib_slot_with, VDSO_CODE_VA};
+    use azos_abi::vdso::{VDSO_SYSCALL_ENTRIES, VDSO_SYSCALL_STRIDE, VDSO_USER_BASE};
 
-    use azos_abi::vdso::{
-        is_syscall_entry_trap, syscall_entry, VDSO_CODE_VA, VDSO_SIGTRAMP_OFFSET, VDSO_SYSCALL_ENTRIES,
-        VDSO_SYSCALL_STRIDE,
-    };
+    /// The predicate for a process whose vDSO is at the fixed base.
+    fn is_syscall_entry_trap(pc: u64, nr: u64, t: u64) -> bool {
+        azos_abi::vdso::is_syscall_entry_trap(VDSO_USER_BASE as u64, pc, nr, t)
+    }
 
     /// Each ISA's trap PC past its entry (`sepc` at the `ecall`, `ELR_EL1`
     /// past `svc #0`, `RCX` past `syscall`).
@@ -849,7 +936,7 @@ mod vdso_tests {
             assert!(!is_syscall_entry_trap(e(3) + 1, 3, t), "{isa}: a byte past");
             assert!(!is_syscall_entry_trap(e(3) - 1, 3, t), "{isa}: a byte before");
             assert!(!is_syscall_entry_trap(e(0) + n * VDSO_SYSCALL_STRIDE as u64, n, t), "{isa}: no entry for {n}");
-            assert!(!is_syscall_entry_trap((VDSO_CODE_VA + VDSO_SIGTRAMP_OFFSET) as u64 + t, 256, t), "{isa}: the trampoline");
+            assert!(!is_syscall_entry_trap((VDSO_CODE_VA + 0x800) as u64 + t, 256, t), "{isa}: past the entries");
             assert!(!is_syscall_entry_trap(0x1000 + t, 3, t), "{isa}: program text");
             assert!(!is_syscall_entry_trap(u64::MAX, u64::MAX, t), "{isa}: wrap");
         }
@@ -884,6 +971,23 @@ mod vdso_tests {
         let device_base = (slot - 1) << 21;
         assert!(vdso_shares_a_2mib_slot_with(device_base, 0x40_0000));
         assert!(!vdso_shares_a_2mib_slot_with(device_base, 0x1000));
+    }
+
+    /// **A range the check cannot place shares:** a zero size or a range that
+    /// wraps past `usize::MAX` (a device-tree size) answers "shares" wherever
+    /// it starts, and a range that ends exactly at the top does not wrap.
+    #[test]
+    fn empty_or_wrapping_range_shares() {
+        use azos_abi::vdso::ranges_share_a_2mib_slot as shares;
+        let far = 0x8000_0000usize;
+        assert!(vdso_shares_a_2mib_slot_with(far, 0));
+        assert!(vdso_shares_a_2mib_slot_with(0, 0));
+        assert!(vdso_shares_a_2mib_slot_with(far, usize::MAX));
+        assert!(vdso_shares_a_2mib_slot_with(usize::MAX - 0xff, 0x1000));
+        assert!(shares(far, 0, far + 0x1000, 0x1000));
+        assert!(shares(far, 0x1000, far + 0x1000, 0));
+        assert!(!shares(usize::MAX - 0xfff, 0x1000, far, 0x1000));
+        assert!(!vdso_shares_a_2mib_slot_with(usize::MAX - 0xfff, 0x1000));
     }
 
     /// Pins the placement decision itself: `VDSO_USER_BASE` is below RAM on
@@ -952,7 +1056,7 @@ mod sensor_sample_tests {
     /// The per-task page keeps `acq_ns` in the slot after the payload.
     #[test]
     fn acq_ns_sits_in_the_slot() {
-        assert_eq!(VDSO_TASK_VERSION, 1);
+        assert_eq!(VDSO_TASK_VERSION, 0x0004_0001);
         assert_eq!(VTP_VERSION, 4);
         assert_eq!(VTP_SENSOR_ACQ_NS, 48);
         assert!(VTP_SENSOR_ACQ_NS >= VTP_SENSOR_DATA + VTP_SENSOR_DATA_MAX);
@@ -979,269 +1083,398 @@ mod sensor_sample_tests {
 mod ushell_blocks {
     use azos_abi::cap::CapPerms;
     use azos_abi::ushell::*;
+    use core::mem::size_of;
 
-    fn roles() -> [RoleEntry; STARTUP_ROLES] {
-        let mut r = [RoleEntry::default(); STARTUP_ROLES];
-        r[0] = RoleEntry::new(Role::Console, 0);
-        r[1] = RoleEntry { shape: SHAPE_RECORDS, ..RoleEntry::new(Role::Log, 0xABCD) };
-        r[2] = RoleEntry::new(Role::Grant(3), 0x77);
-        r
+    const MOVES_MAX: usize = 32;
+    const ARGS_MAX: usize = 256 * 1024;
+    const VDSO: u64 = azos_abi::vdso::VDSO_USER_BASE as u64;
+    const BASE: u64 = 0x7fff_f000;
+
+    fn roles() -> [RoleEntry; 3] {
+        [RoleEntry::new(Role::Console, 0),
+         RoleEntry { shape: SHAPE_RECORDS, ..RoleEntry::new(Role::Log, 0xABCD) },
+         RoleEntry::new(Role::Grant(3), 0x77)]
+    }
+
+    fn req(moves: &[Move], argv: &[u8], pers: &[u8]) -> SpawnReq {
+        SpawnReq {
+            version: azos_abi::version::Header::new(SPAWN_REQ_MAJOR, SPAWN_REQ_MINOR,
+                SPAWN_REQ_SIZE + moves.len() * size_of::<Move>() + argv.len() + pers.len()),
+            nmoves: moves.len() as u32, argc: count_cstrs(argv).unwrap() as u32,
+            argv_bytes: argv.len() as u32, pers_bytes: pers.len() as u32,
+            ..SpawnReq::default()
+        }
+    }
+
+    fn shape(r: &SpawnReq, moves: &[Move], argv: &[u8], pers: &[u8]) -> Result<(), SpawnReqError> {
+        r.check_shape(moves, argv, pers, MOVES_MAX, ARGS_MAX)
     }
 
     #[test]
     fn a_laid_out_block_decodes_to_what_was_written() {
         let mut out = [0u8; 512];
-        let base = 0x7fff_f000u64;
-        let n = layout_startup(&mut out, base, b"args\0x y\0", 2, b"FOO=bar\0", 1, b"/fat", 0, &roles())
-            .expect("fits");
+        let pers = b"\xff\x00\x01";
+        let n = layout_startup(&mut out, BASE, b"args\0x y\0", 2, pers, 0, &roles(), VDSO, MOVES_MAX).unwrap();
         let b = StartupBlock::from_bytes(&out).unwrap();
-        assert!(b.validate());
-        assert_eq!((b.argc, b.envc, b.cwd_bytes), (2, 1, 4));
-        let off = |p: u64| (p - base) as usize;
+        let off = |p: u64| (p - BASE) as usize;
+        let decoded: Vec<_> = out[off(b.roles)..off(b.argv)].chunks_exact(size_of::<RoleEntry>()).map(|r| RoleEntry::from_bytes(r).unwrap()).collect();
+        assert_eq!(decoded, roles());
+        assert!(b.validate(BASE, &decoded, MOVES_MAX));
+        assert_eq!((b.argc, b.nroles, b.pers_bytes), (2, 3, 3));
         assert_eq!(&out[off(b.argv)..off(b.argv) + b.argv_bytes as usize], b"args\0x y\0");
-        assert_eq!(&out[off(b.env)..off(b.env) + b.env_bytes as usize], b"FOO=bar\0");
-        assert_eq!(&out[off(b.cwd)..off(b.cwd) + 5], b"/fat\0");
-        assert_eq!(b.roles, roles());
-        assert!(n <= out.len() && off(b.cwd) + 5 == n);
-        assert_eq!(b.argv % 8, 0);
-        assert_eq!(b.env % 8, 0);
+        assert_eq!(&out[off(b.pers)..off(b.pers) + b.pers_bytes as usize], pers);
+        assert_eq!(n, off(b.pers) + pers.len());
+        assert_eq!(n, b.version.size as usize);
+        assert_eq!(b.roles % 8, 0);
     }
 
     #[test]
     fn layout_refuses_mismatched_counts_and_bad_strings() {
         let mut out = [0u8; 512];
-        assert!(layout_startup(&mut out, 0x1000, b"a\0b\0", 1, b"", 0, b"", 0, &roles()).is_none());
-        assert!(layout_startup(&mut out, 0x1000, b"a", 1, b"", 0, b"", 0, &roles()).is_none(),
-                "a blob must end with a NUL");
-        assert!(layout_startup(&mut out, 0x1008, b"a\0", 1, b"", 0, b"", 0, &roles()).is_none(),
-                "misaligned base");
-        assert!(layout_startup(&mut out[..64], 0x1000, b"a\0", 1, b"", 0, b"", 0, &roles()).is_none(),
-                "does not fit");
-        assert!(layout_startup(&mut out, 0x1000, b"", 0, b"", 0, b"", 0, &roles()).is_some(),
-                "no arguments at all is a valid block");
+        assert!(layout_startup(&mut out, BASE, b"a\0b\0", 1, b"", 0, &roles(), VDSO, MOVES_MAX).is_none());
+        assert!(layout_startup(&mut out, BASE, b"a", 1, b"", 0, &roles(), VDSO, MOVES_MAX).is_none());
+        assert!(layout_startup(&mut out, BASE + 8, b"a\0", 1, b"", 0, &roles(), VDSO, MOVES_MAX).is_none());
+        assert!(layout_startup(&mut out[..64], BASE, b"a\0", 1, b"", 0, &roles(), VDSO, MOVES_MAX).is_none());
+        assert!(layout_startup(&mut out, u64::MAX - 15, b"a\0", 1, b"", 0, &roles(), VDSO, MOVES_MAX).is_none());
+        assert!(startup_size(usize::MAX, 0, 0).is_none());
+        assert!(startup_size(0, usize::MAX, 1).is_none());
     }
 
     #[test]
     fn an_empty_blob_has_a_null_pointer() {
         let mut out = [0u8; 256];
-        layout_startup(&mut out, 0x2000, b"", 0, b"", 0, b"", 0, &roles()).unwrap();
+        assert_eq!(layout_startup(&mut out, BASE, b"", 0, b"", 0, &[], VDSO, MOVES_MAX), Some(STARTUP_BLOCK_SIZE));
         let b = StartupBlock::from_bytes(&out).unwrap();
-        assert_eq!((b.argv, b.env, b.cwd), (0, 0, 0));
+        assert_eq!((b.argv, b.pers, b.roles), (0, 0, 0));
+        assert!(b.validate(BASE, &[], MOVES_MAX));
     }
 
-    /// A block validates only as this ABI writes it: the magic, a known role
-    /// with a known shape in every taken slot, no padding, a handle exactly
-    /// where the role carries one, and no role twice.
+    #[test]
+    fn startup_names_vdso_base() {
+        let mut out = [0u8; 256];
+        for vdso in [VDSO, VDSO + 0x4000] {
+            layout_startup(&mut out, BASE, b"", 0, b"", 0, &[], vdso, MOVES_MAX).unwrap();
+            assert_eq!(StartupBlock::from_bytes(&out).unwrap().vdso_base, vdso);
+        }
+        assert!(layout_startup(&mut out, BASE, b"", 0, b"", 0, &[], 0, MOVES_MAX).is_none());
+    }
+
     #[test]
     fn a_block_with_a_wrong_magic_or_role_does_not_validate() {
         let mut out = [0u8; 256];
-        layout_startup(&mut out, 0x2000, b"", 0, b"", 0, b"", 0, &roles()).unwrap();
-        let fresh = || StartupBlock::from_bytes(&out).unwrap();
-        let mut b = fresh();
-        b.magic ^= 1;
-        assert!(!b.validate());
-        let bad = |f: &dyn Fn(&mut StartupBlock)| {
-            let mut b = fresh();
-            f(&mut b);
-            !b.validate()
-        };
-        assert!(bad(&|b| b.roles[3].role = 9), "an unknown role");
-        assert!(bad(&|b| b.roles[3] = RoleEntry::new(Role::Grant(ROLE_GRANTS), 5)), "a grant past the table");
-        assert!(bad(&|b| b.roles[1].shape = 2), "an unknown shape");
-        assert!(bad(&|b| b.roles[1].pad = 1), "padding");
-        assert!(bad(&|b| b.roles[0].handle = 5), "the console carries no handle");
-        assert!(bad(&|b| b.roles[1].handle = 0), "a lent role carries one");
-        assert!(bad(&|b| b.roles[3] = RoleEntry::new(Role::Log, 0x11)), "a role twice");
-        assert!(bad(&|b| b.roles[3].handle = 1), "an empty slot is all zero");
-        assert!(!bad(&|b| b.roles[3] = RoleEntry::new(Role::In, 0x11)));
-        assert_eq!(STARTUP_MAGIC.to_le_bytes(), *b"KSB2");
-        assert_eq!((STARTUP_MAJOR, STARTUP_MINOR, STARTUP_VERSION.size as usize), (1, 0, STARTUP_BLOCK_SIZE));
-        assert!(bad(&|b| b.reserved = 1), "the reserved word");
+        layout_startup(&mut out, BASE, b"", 0, b"", 0, &roles(), VDSO, MOVES_MAX).unwrap();
+        let b = StartupBlock::from_bytes(&out).unwrap();
+        assert!(!StartupBlock { magic: b.magic ^ 1, ..b }.validate(BASE, &roles(), MOVES_MAX));
+        assert!(!StartupBlock { roles: b.roles + 16, ..b }.validate(BASE, &roles(), MOVES_MAX));
+        assert!(!StartupBlock { nroles: 2, ..b }.validate(BASE, &roles(), MOVES_MAX));
+        assert!(!b.validate(BASE, &roles(), 2));
+        let good = roles()[2];
+        for bad in [RoleEntry { role: 9, ..good }, RoleEntry::new(Role::Grant(ROLE_GRANTS), 5),
+            RoleEntry { shape: 2, ..good }, RoleEntry { flags: 2, ..good }, RoleEntry { pad: [1, 0, 0, 0], ..good },
+            RoleEntry::new(Role::Console, 5), RoleEntry::new(Role::In, 0), roles()[1], RoleEntry::default(),
+            RoleEntry::new(Role::In, 1 << 32)] {
+            let mut r = roles();
+            r[2] = bad;
+            assert!(!b.validate(BASE, &r, MOVES_MAX), "{bad:?}");
+        }
+        assert_eq!(STARTUP_MAGIC.to_le_bytes(), *b"KSB3");
+        assert_eq!((STARTUP_MAJOR, STARTUP_MINOR, STARTUP_VERSION.size as usize), (3, 0, STARTUP_BLOCK_SIZE));
     }
 
-    /// **A role is found by its word, wherever the slot sits.** The kernel
-    /// lays the roles out in lend-list order and promises nothing about it;
-    /// a child that read slot `n` as role `n` would take the shell's `Out`
-    /// for its `In` whenever the list named them the other way round.
-    ///
-    /// **Canary.** `role-index-as-fd-canary`: `role_entry` reads the slot the
-    /// role's word indexes; `Out` at slot 0 is then not found as `Out`.
+    /// A block of the next minor: a longer prefix, a fourth tail and `flags`,
+    /// with the role entries of `roles` as they are.
+    fn newer(flags: u32, roles: &[RoleEntry]) -> Vec<u8> {
+        const PREFIX: usize = STARTUP_BLOCK_SIZE + 16;
+        let (argv, pers, fourth) = (b"prog\0x\0", b"pers", [0xee; 24]);
+        let argv_at = PREFIX + roles.len() * size_of::<RoleEntry>();
+        let pers_at = argv_at + argv.len();
+        let size = pers_at + pers.len() + fourth.len();
+        let words = [azos_abi::version::Header::new(STARTUP_MAJOR, STARTUP_MINOR + 1, size).to_word(),
+            u64::from(STARTUP_MAGIC) | u64::from(flags) << 32, 2 | (roles.len() as u64) << 32,
+            BASE + argv_at as u64, argv.len() as u64 | (pers.len() as u64) << 32,
+            BASE + pers_at as u64, BASE + PREFIX as u64, VDSO, BASE + (pers_at + pers.len()) as u64, 24];
+        let mut b: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        b.extend(roles.iter().flat_map(|r| r.to_bytes()));
+        b.extend_from_slice(argv);
+        b.extend_from_slice(pers);
+        b.extend_from_slice(&fourth);
+        assert_eq!(b.len(), size);
+        b
+    }
+
+    fn read(region: &[u8]) -> Option<(StartupBlock, Vec<RoleEntry>)> {
+        let mut roles = [RoleEntry::EMPTY; STARTUP_ROLES];
+        let b = StartupBlock::read(region, BASE, &mut roles)?;
+        Some((b, roles[..b.nroles as usize].to_vec()))
+    }
+
+    /// Mutant: `startup-unknown-refused`.
+    #[test]
+    fn startup_newer_block_read() {
+        let later = RoleEntry { role: 0x7000, ..roles()[2] };
+        let shape = RoleEntry { role: ROLE_IN, shape: 9, ..roles()[2] };
+        let pad = RoleEntry { role: ROLE_OUT, pad: [0, 0, 0, 1], ..roles()[2] };
+        let given = [later, roles()[0], shape, roles()[1], pad, roles()[2]];
+        let region = newer(1 << 9 | SPAWN_F_CONSOLE_IN, &given);
+        assert_eq!(StartupBlock::region_len(&region[..STARTUP_BLOCK_SIZE], BASE), Some(region.len()));
+        let (b, kept) = read(&region).unwrap();
+        assert_eq!(kept, roles());
+        assert_eq!((b.argc, b.flags & STARTUP_F_KNOWN), (2, SPAWN_F_CONSOLE_IN));
+        assert_eq!(StartupBlock::tail(&region, BASE, b.argv, b.argv_bytes as usize), Some(&b"prog\0x\0"[..]));
+        assert_eq!(StartupBlock::tail(&region, BASE, b.pers, b.pers_bytes as usize), Some(&b"pers"[..]));
+    }
+
+    /// Mutants: `startup-required-role-skipped`, `startup-required-flag-skipped`.
+    #[test]
+    fn unknown_required_part_refuses_block() {
+        let later = RoleEntry { role: 0x7000, flags: ROLE_F_REQUIRED, ..roles()[2] };
+        assert!(read(&newer(0, &[later])).is_none());
+        assert!(read(&newer(0, &[RoleEntry { role: ROLE_IN, shape: 9, ..later }])).is_none());
+        assert!(read(&newer(0, &[RoleEntry { flags: ROLE_F_REQUIRED | 2, ..roles()[2] }])).is_none());
+        assert!(read(&newer(0, &[RoleEntry { flags: ROLE_F_REQUIRED, ..roles()[2] }])).is_some());
+        for bit in 0..32 {
+            assert_eq!(read(&newer(1 << bit, &[])).is_some(), bit < 16, "flag bit {bit}");
+        }
+    }
+
+    #[test]
+    fn reader_refuses_malformed_block() {
+        let good = newer(0, &roles());
+        assert!(read(&good).is_some());
+        assert!(read(&good[..good.len() - 1]).is_none(), "shorter than declared");
+        assert!(StartupBlock::region_len(&good, BASE + 8).is_none());
+        assert!(StartupBlock::region_len(&good, 0).is_none());
+        for (at, word) in [(24, BASE), (24, BASE + good.len() as u64 - 1), (24, BASE - 16), (40, u64::MAX),
+            (48, BASE + good.len() as u64 - 40), (56, 0), (16, 3 | 3 << 32), (16, 2 | u64::from(u32::MAX) << 32)] {
+            let mut bad = good.clone();
+            bad[at..at + 8].copy_from_slice(&word.to_le_bytes());
+            assert!(read(&bad).is_none(), "word {word:#x} at {at}");
+        }
+        for entry in [roles()[1], RoleEntry::new(Role::Console, 5), RoleEntry::new(Role::In, 0), RoleEntry::new(Role::In, 1 << 32)] {
+            let mut r = roles();
+            r[2] = entry;
+            assert!(read(&newer(0, &r)).is_none(), "{entry:?}");
+        }
+    }
+
+    #[test]
+    fn every_known_role_fits_reader() {
+        let all: Vec<_> = (0..=u16::MAX).filter_map(Role::from_word)
+            .map(|r| RoleEntry::new(r, if r == Role::Console { 0 } else { 7 })).collect();
+        assert_eq!(all.len(), STARTUP_ROLES);
+        assert_eq!(read(&newer(0, &all)).unwrap().1, all);
+    }
+
+    /// Canary: `role-index-as-fd-canary` reads the slot indexed by the role word.
     #[test]
     fn a_role_is_found_by_its_word_wherever_it_sits() {
-        let mut r = [RoleEntry::default(); STARTUP_ROLES];
-        r[0] = RoleEntry::new(Role::Out, 0x20);
-        r[1] = RoleEntry::new(Role::In, 0x10);
-        r[7] = RoleEntry::new(Role::Grant(0), 0x30);
-        assert_eq!(role_entry(&r, Role::In).map(|e| e.handle), Some(0x10));
-        assert_eq!(role_entry(&r, Role::Out).map(|e| e.handle), Some(0x20));
-        assert_eq!(role_entry(&r, Role::Grant(0)).map(|e| e.handle), Some(0x30));
+        let r = [RoleEntry::new(Role::Out, 0x20), RoleEntry::new(Role::In, 0x10), RoleEntry::new(Role::Grant(0), 0x30)];
+        assert_eq!(role_entry(&r, Role::In), Some(r[1]));
+        assert_eq!(role_entry(&r, Role::Out), Some(r[0]));
+        assert_eq!(role_entry(&r, Role::Grant(0)), Some(r[2]));
         assert_eq!(role_entry(&r, Role::Log), None);
         assert_eq!(role_entry(&r, Role::Console), None);
-        let mut out = [0u8; 256];
-        layout_startup(&mut out, 0x2000, b"", 0, b"", 0, b"", 0, &r).unwrap();
-        let b = StartupBlock::from_bytes(&out).unwrap();
-        assert!(b.validate());
-        assert_eq!(b.role(Role::In), Some(r[1]));
     }
 
-    /// `role_set` replaces the slot of a role already there, else takes the
-    /// first empty one, and says when none is left.
     #[test]
     fn a_role_is_set_over_its_own_slot_or_in_an_empty_one() {
-        let mut r = [RoleEntry::default(); STARTUP_ROLES];
+        let mut r = [RoleEntry::default(); 2];
         assert!(role_set(&mut r, RoleEntry::new(Role::Out, 1)));
         assert!(role_set(&mut r, RoleEntry::new(Role::In, 2)));
-        assert!(role_set(&mut r, RoleEntry::new(Role::Out, 3)), "over its own slot");
-        assert_eq!((r[0].handle, r[1].handle, r[2].role), (3, 2, ROLE_NONE));
-        for n in 0..6 {
-            assert!(role_set(&mut r, RoleEntry::new(Role::Grant(n), 10 + n as u32)));
-        }
-        assert!(!role_set(&mut r, RoleEntry::new(Role::Log, 9)), "no slot left");
-        assert!(role_set(&mut r, RoleEntry::new(Role::In, 4)), "a held role still sets");
+        assert!(role_set(&mut r, RoleEntry::new(Role::Out, 3)));
+        assert_eq!((r[0].handle, r[1].handle), (3, 2));
+        assert!(!role_set(&mut r, RoleEntry::new(Role::Log, 9)));
     }
 
-    /// The role words, their round trip, and the Linux personality's numbering
-    /// (the one place a role is a number).
+    /// The role words and their round trip.
     #[test]
-    fn the_role_words_and_the_linux_numbering() {
-        let all = [Role::In, Role::Out, Role::Log, Role::Console, Role::Dir, Role::Grant(0), Role::Grant(7)];
+    fn the_role_words() {
+        let all = [Role::In, Role::Out, Role::Log, Role::Console, Role::Dir, Role::Grant(0), Role::Grant(31)];
         for r in all {
             assert_eq!(Role::from_word(r.word()), Some(r));
         }
-        assert_eq!((ROLE_IN, ROLE_OUT, ROLE_LOG, ROLE_CONSOLE, ROLE_DIR, ROLE_GRANT, ROLE_GRANTS), (1, 2, 3, 4, 5, 0x10, 8));
+        assert_eq!((ROLE_IN, ROLE_OUT, ROLE_LOG, ROLE_CONSOLE, ROLE_DIR, ROLE_GRANT, ROLE_GRANTS), (1, 2, 3, 4, 5, 0x10, 32));
         assert_eq!(Role::Grant(3).word(), 0x13);
-        for bad in [ROLE_NONE, 6, 0xf, 0x18, u16::MAX] {
+        for bad in [ROLE_NONE, 6, 0xf, 0x30, u16::MAX] {
             assert_eq!(Role::from_word(bad), None, "{bad:#x}");
         }
-        assert_eq!(Role::In.linux_fd(), Some(0));
-        assert_eq!(Role::Out.linux_fd(), Some(1));
-        assert_eq!(Role::Log.linux_fd(), Some(2));
-        assert_eq!(Role::Console.linux_fd(), None);
-        assert_eq!(Role::Dir.linux_fd(), None, "a directory is no descriptor");
-        assert_eq!(Role::Grant(4).linux_fd(), Some(7));
-        for fd in 0..11 {
-            assert_eq!(Role::from_linux_fd(fd).and_then(Role::linux_fd), Some(fd).filter(|&f| f < 11));
-        }
-        assert_eq!(Role::from_linux_fd(11), None);
         assert!(Role::In.reads() && !Role::Out.reads() && !Role::Log.reads() && !Role::Grant(0).reads() && !Role::Dir.reads());
         assert_eq!((Shape::Bytes.word(), Shape::Records.word()), (SHAPE_BYTES, SHAPE_RECORDS));
         assert_eq!(Shape::from_word(2), None);
         assert_eq!(Shape::default(), Shape::Bytes);
     }
 
-    /// **A directory is lent as `Role::Dir`, one, with rights of `READ | WRITE`
-    /// at most, and it reaches the child's block under that word.** A `Dir`
-    /// entry that names an endpoint, or asks for `DUP` or `TRANSFER`, is
-    /// malformed; the block a child reads carries the entry and finds it by its
-    /// word.
-    ///
-    /// **Canary.** `role-dir-unknown-canary`: the word is not one this ABI
-    /// names, so the entry is refused and the block does not validate.
+    /// Canary: `role-dir-unknown-canary` refuses the directory role word.
     #[test]
     fn dir_role_carries_one_directory() {
-        let mut r = req();
-        r.nmoves = 1;
-        r.moves[0] = Move { perms: CapPerms::RW.bits() as u32, ..Move::handle(Role::Dir, 9) };
-        assert_eq!(r.check_shape(), Ok(()));
-        for bad in [
-            Move { perms: CapPerms::TRANSFER.bits() as u32, ..Move::handle(Role::Dir, 9) },
-            Move { perms: CapPerms::DUP.bits() as u32, ..Move::handle(Role::Dir, 9) },
-            Move::endpoint(Role::Dir, 9, false),
-            Move::handle(Role::Dir, 0),
-        ] {
-            r.moves[0] = bad;
-            assert!(r.check_shape().is_err(), "{bad:?}");
+        let good = Move::handle(Role::Dir, 9).with_perms(CapPerms::RW);
+        assert!(shape(&req(&[good], b"", b""), &[good], b"", b"").is_ok());
+        for bad in [good.with_perms(CapPerms::TRANSFER), good.with_perms(CapPerms::DUP),
+            Move::endpoint(Role::Dir, 9, false), Move::handle(Role::Dir, 0)] {
+            assert!(shape(&req(&[bad], b"", b""), &[bad], b"", b"").is_err());
         }
-        r.nmoves = 2;
-        r.moves[0] = Move::handle(Role::Dir, 9);
-        r.moves[1] = Move::handle(Role::Dir, 10);
-        assert!(r.check_shape().is_err(), "a role twice");
-
-        let mut roles = [RoleEntry::default(); STARTUP_ROLES];
-        roles[2] = RoleEntry::new(Role::Dir, 0x55);
+        let r = [RoleEntry::new(Role::Dir, 0x55)];
         let mut out = [0u8; 256];
-        let n = layout_startup(&mut out, 0x1000, b"", 0, b"", 0, b"", 0, &roles).unwrap();
-        let b = StartupBlock::from_bytes(&out[..n]).unwrap();
-        assert!(b.validate());
-        assert_eq!(b.role(Role::Dir), Some(roles[2]));
-        assert_eq!(b.role(Role::Grant(0)), None);
-        assert_eq!(b.role(Role::Console), None);
-    }
-
-    fn req() -> SpawnReq {
-        SpawnReq { version: SPAWN_REQ_VERSION, ..SpawnReq::default() }
+        layout_startup(&mut out, BASE, b"", 0, b"", 0, &r, VDSO, MOVES_MAX).unwrap();
+        let b = StartupBlock::from_bytes(&out).unwrap();
+        assert!(b.validate(BASE, &r, MOVES_MAX));
+        assert_eq!(role_entry(&r, Role::Dir), Some(r[0]));
     }
 
     #[test]
     fn the_request_shape_check() {
-        assert_eq!(req().check_shape(), Ok(()));
-        let bad = |f: &dyn Fn(&mut SpawnReq)| {
-            let mut r = req();
-            f(&mut r);
-            r.check_shape().is_err()
-        };
-        assert!(bad(&|r| r.version = azos_abi::version::Header::new(4, 0, SPAWN_REQ_SIZE)), "major 4 had no header");
-        assert!(bad(&|r| r.reserved = 1), "the reserved word");
-        assert!(bad(&|r| r.domain_cap = 1), "the out word is zero on the way in");
-        assert!(bad(&|r| r.flags = 2), "the retired flag bit is refused");
-        assert!(!bad(&|r| r.flags = SPAWN_F_CONSOLE_IN), "wave 13: the console lend is a known flag");
-        assert!(!bad(&|r| r.flags = SPAWN_F_USER), "console login: the user session is a known flag");
-        assert!(!bad(&|r| r.flags = SPAWN_F_DOMAIN_CAP), "the child's Domain handle is a known flag");
-        assert!(bad(&|r| r.flags = 32));
-        assert!(bad(&|r| r.argc = 17));
-        assert!(bad(&|r| { r.argv_ptr = 8; r.argv_bytes = 1025; }));
-        assert!(bad(&|r| r.argv_bytes = 4), "bytes without a pointer");
-        assert!(bad(&|r| r.nmoves = 9));
-        assert!(bad(&|r| { r.nmoves = 1; r.moves[0] = Move::handle(Role::In, 5); r.moves[0].role = 9; }), "an unknown role");
-        assert!(bad(&|r| r.nmoves = 1), "a zero entry lends nothing: no role");
-        assert!(bad(&|r| { r.nmoves = 2; r.moves[0] = Move::handle(Role::In, 5); r.moves[1] = Move::handle(Role::In, 6); }), "In named twice");
-        assert!(bad(&|r| { r.nmoves = 1; r.moves[0] = Move::handle(Role::In, 5); r.moves[0].perms = 0x40; }), "a seventh right is not one");
-        assert!(!bad(&|r| { r.nmoves = 1; r.moves[0] = Move::handle(Role::In, 5); r.moves[0].perms = 0x3f; }), "the six rights are");
-        assert!(bad(&|r| { r.nmoves = 1; r.moves[0] = Move::handle(Role::In, 5); r.moves[0].shape = 2; }), "an unknown shape");
-        assert!(!bad(&|r| { r.nmoves = 1; r.moves[0] = Move::handle(Role::In, 5); r.moves[0].shape = SHAPE_RECORDS; }));
-        assert!(bad(&|r| { r.nmoves = 1; r.moves[0] = Move::handle(Role::In, 5); r.moves[0].pad = 1; }), "padding");
-        assert!(bad(&|r| { r.nmoves = 1; r.moves[0] = Move::handle(Role::In, 0); }), "a lent role carries a handle");
-        assert!(bad(&|r| { r.nmoves = 1; r.moves[0] = Move::handle(Role::Console, 5); }), "the console carries none");
-        assert!(bad(&|r| { r.nmoves = 1; r.moves[0] = Move::console(); r.moves[0].perms = 1; }), "nor rights");
-        assert!(!bad(&|r| { r.nmoves = 1; r.moves[0] = Move::console(); }));
-        assert!(!bad(&|r| r.flags = SPAWN_F_DIE_WITH_PARENT));
-        assert!(!bad(&|r| {
-            r.nmoves = 3;
-            r.moves[0] = Move::handle(Role::Out, 7);
-            r.moves[1] = Move::handle(Role::Log, 7);
-            r.moves[2] = Move::console();
-        }), "`2>&1`: one handle, two roles");
+        let r = req(&[], b"", b"");
+        assert!(shape(&r, &[], b"", b"").is_ok());
+        for bad in [SpawnReq { reserved: [0, 1, 0], ..r }, SpawnReq { reserved32: 1, ..r },
+            SpawnReq { domain_cap: 1, ..r }, SpawnReq { flags: 2, ..r }, SpawnReq { flags: 64, ..r },
+            SpawnReq { flags: SPAWN_F_DOMAIN_LEND, ..r }] {
+            assert!(shape(&bad, &[], b"", b"").is_err());
+        }
+        assert!(shape(&SpawnReq { flags: SPAWN_F_KNOWN, ..r }, &[], b"", b"").is_ok());
+        let good = Move::handle(Role::In, 5);
+        for bad in [Move::default(), Move { role: 9, ..good }, Move { shape: 2, ..good },
+            Move { handle: 0, ..good }, Move { handle: 1 << 32, ..good },
+            Move { handle: 5, ..Move::console() }, Move { perms: 1, ..Move::console() }] {
+            assert!(shape(&req(&[bad], b"", b""), &[bad], b"", b"").is_err(), "{bad:?}");
+        }
+        let duplicate = [good, good];
+        assert!(shape(&req(&duplicate, b"", b""), &duplicate, b"", b"").is_err());
+        let alias = [Move::handle(Role::Out, 7), Move::handle(Role::Log, 7), Move::console()];
+        assert!(shape(&req(&alias, b"", b""), &alias, b"", b"").is_ok());
     }
 
-    /// Version 4's entry kind: a handle (0), an endpoint call capability,
-    /// required or offered; nothing else, no flag on a handle entry, and an
-    /// endpoint entry that lends the console or asks for more than the call
-    /// right is malformed.
-    ///
-    /// **Canary.** Let `check_shape` accept any `kind` (drop `kind_known`):
-    /// the unknown kind and the flagged handle pass.
+    fn file() -> u64 {
+        azos_abi::cap::CapHandle::pack_checked(azos_abi::cap::ty::FILE, 3, 1).unwrap().to_wire()
+    }
+
+    /// Canary `role-offset-unchecked-canary`: a pipe, a directory and an offset past the largest one are taken.
     #[test]
-    fn the_entry_kind_of_version_4() {
-        let one = |kind: u32, role: Role, handle: u32, perms: u32| {
-            let mut r = req();
-            r.nmoves = 1;
-            r.moves[0] = Move { role: role.word(), shape: 0, pad: 0, handle, perms, kind };
-            r.check_shape().is_ok()
-        };
-        assert!(one(MOVE_KIND_HANDLE, Role::In, 5, 0));
-        assert!(one(MOVE_KIND_ENDPOINT, Role::In, 5, 0));
-        assert!(one(MOVE_KIND_ENDPOINT | MOVE_F_OFFER, Role::In, 5, 0));
-        assert!(one(MOVE_KIND_ENDPOINT, Role::In, 5, CapPerms::WRITE.bits() as u32), "the call right alone");
-        assert!(!one(MOVE_KIND_ENDPOINT, Role::In, 5, CapPerms::RW.bits() as u32), "an endpoint entry gives no READ");
-        assert!(!one(MOVE_KIND_ENDPOINT, Role::Console, 0, 0), "the console is no endpoint");
-        assert!(!one(MOVE_KIND_HANDLE | MOVE_F_OFFER, Role::In, 5, 0), "a handle is never offered");
-        assert!(!one(2, Role::In, 5, 0), "no third kind");
-        assert!(!one(MOVE_KIND_ENDPOINT | 1 << 9, Role::In, 5, 0), "no other flag");
-        let m = Move::endpoint(Role::In, 5, true);
-        assert!(m.is_endpoint() && m.offered());
-        assert_eq!(m.role(), Some(Role::In));
+    fn only_files_start_elsewhere() {
+        let shm = azos_abi::cap::CapHandle::pack_checked(azos_abi::cap::ty::SHM, 3, 1).unwrap().to_wire();
+        let lend = |m: Move| shape(&req(&[m], b"", b""), &[m], b"", b"");
+        for (role, at) in [(Role::In, 1), (Role::Out, LEND_AT_MAX), (Role::Grant(2), 4096)] {
+            let e = RoleEntry { at, ..RoleEntry::new(role, file()) };
+            assert_eq!(lend(Move::handle(role, file()).starting_at(at)), Ok(()));
+            assert_eq!(read(&newer(0, &[e])).unwrap().1, [e]);
+        }
+        let dir = Move::handle(Role::Dir, file()).with_perms(CapPerms::READ);
+        assert_eq!(lend(dir), Ok(()));
+        for bad in [Move::handle(Role::In, shm).starting_at(1), Move::handle(Role::In, file()).starting_at(LEND_AT_MAX + 1),
+            dir.starting_at(1), Move::endpoint(Role::In, 5, false).starting_at(1), Move::console().starting_at(1)] {
+            assert!(lend(bad).is_err(), "{bad:?}");
+            let e = RoleEntry { at: bad.at, ..RoleEntry::new(bad.role().unwrap(), bad.handle) };
+            assert!(read(&newer(0, &[e])).is_none(), "{e:?}");
+        }
+    }
+
+    #[test]
+    fn contiguous_request_round_trip() {
+        let moves = [Move { expiry_ns: 0x0102_0304_0506_0708, ..Move::handle(Role::In, file()) }.starting_at(0x1122_3344_5566_7788)];
+        let argv = b"one\0two\0";
+        let pers = b"\xff\x00";
+        let r = req(&moves, argv, pers);
+        let mut wire = r.to_bytes().to_vec();
+        wire.extend_from_slice(&moves[0].to_bytes());
+        wire.extend_from_slice(argv);
+        wire.extend_from_slice(pers);
+        assert_eq!(SpawnReq::read_len(r.version, MOVES_MAX, ARGS_MAX), Some(wire.len()));
+        assert_eq!(SpawnReq::read_len(r.version, 0, 0), None);
+        let decoded = SpawnReq::from_bytes(&wire).unwrap();
+        assert_eq!(decoded, r);
+        let decoded_moves = [Move::from_bytes(&wire[64..96]).unwrap()];
+        assert_eq!(decoded_moves, moves);
+        assert_eq!(shape(&decoded, &decoded_moves, &wire[96..104], &wire[104..]), Ok(()));
+        assert!(SpawnReq::from_bytes(&wire[..63]).is_none());
+        assert!(Move::from_bytes(&wire[64..95]).is_none());
+    }
+
+    #[test]
+    fn short_request_is_refused() {
+        let mut r = req(&[], b"a\0", b"abc");
+        r.version.size -= 1;
+        assert!(shape(&r, &[], b"a\0", b"abc").is_err());
+        r.version.size += 2;
+        assert!(shape(&r, &[], b"a\0", b"abc").is_err());
+        let r = req(&[], b"a\0", b"abc");
+        assert!(shape(&r, &[], b"a\0", b"ab").is_err());
+        assert!(shape(&r, &[], b"ab", b"abc").is_err());
+        assert!(shape(&SpawnReq { argc: 2, ..r }, &[], b"a\0", b"abc").is_err());
+        assert!(r.check_header(MOVES_MAX, 4).is_err());
+    }
+
+    #[test]
+    fn old_layout_is_refused() {
+        let r = req(&[], b"", b"");
+        let old = SpawnReq { version: azos_abi::version::Header::new(1, 0, 192), ..r };
+        assert!(shape(&old, &[], b"", b"").is_err());
+        // Even a version-one header whose size happens to match the new shape fails.
+        assert!(shape(&SpawnReq { version: azos_abi::version::Header::new(1, 0, 64), ..r }, &[], b"", b"").is_err());
+    }
+
+    #[test]
+    fn large_argv_and_count_overflow() {
+        let argv = b"abc\0".repeat(300);
+        let r = req(&[], &argv, b"");
+        assert!(shape(&r, &[], &argv, b"").is_ok());
+        let overflow = SpawnReq { argc: u32::MAX / 8 + 1, argv_bytes: u32::MAX / 8 + 1,
+            version: azos_abi::version::Header::new(SPAWN_REQ_MAJOR, 0, 64 + (u32::MAX / 8 + 1) as usize), ..r };
+        assert!(overflow.check_header(MOVES_MAX, usize::MAX).is_err());
+        let mut large = vec![b'x'; 100 * 1024];
+        *large.last_mut().unwrap() = 0;
+        let pers = vec![0xff; 100 * 1024];
+        assert!(shape(&req(&[], &large, &pers), &[], &large, &pers).is_ok());
+    }
+
+    #[test]
+    fn excess_moves_are_refused() {
+        let moves: Vec<_> = (0..32).map(|n| Move::handle(Role::Grant(n), n as u64 + 1)).collect();
+        let r = req(&moves, b"", b"");
+        assert!(shape(&r, &moves, b"", b"").is_ok());
+        assert!(r.check_shape(&moves, b"", b"", 8, ARGS_MAX).is_err());
+        assert!(r.check_shape(&moves, b"", b"", 31, ARGS_MAX).is_err());
+        let each = size_of::<Move>() as u32;
+        let nmoves = u32::MAX / each + 1;
+        let wrapped_size = (SPAWN_REQ_SIZE as u32).wrapping_add(nmoves.wrapping_mul(each));
+        let overflow = SpawnReq { nmoves, version: azos_abi::version::Header::new(SPAWN_REQ_MAJOR, 0, wrapped_size as usize), ..r };
+        assert!(overflow.check_header(usize::MAX, ARGS_MAX).is_err());
+        assert!(shape(&r, &moves[..31], b"", b"").is_err());
+        let r: Vec<_> = moves.iter().map(|m| RoleEntry::new(m.role().unwrap(), m.handle)).collect();
+        let mut out = [0u8; 1024];
+        assert!(layout_startup(&mut out, BASE, b"", 0, b"", 0, &r, VDSO, 32).is_some());
+        assert!(layout_startup(&mut out, BASE, b"", 0, b"", 0, &r, VDSO, 8).is_none());
+    }
+
+    #[test]
+    fn set_move_pad_is_refused() {
+        let good = Move::handle(Role::In, 1).with_perms(CapPerms::READ);
+        for bad in [Move { pad: 1, ..good }, Move { perms: 0x40, ..good }, Move { perms: 0x100, ..good }] {
+            assert!(shape(&req(&[bad], b"", b""), &[bad], b"", b"").is_err());
+        }
+    }
+
+    #[test]
+    fn zero_move_rights_are_refused() {
+        let same = Move::handle(Role::In, 1);
+        let explicit = same.with_perms(CapPerms::READ);
+        assert!(same.same_rights() && !explicit.same_rights());
+        for good in [same, explicit, Move { perms: CapPerms::READ.bits() as u16, ..same }, Move::console()] {
+            assert!(shape(&req(&[good], b"", b""), &[good], b"", b"").is_ok());
+        }
+        for bad in [Move { perms: 0, ..same }, Move { perms: 0, ..explicit }] {
+            assert!(shape(&req(&[bad], b"", b""), &[bad], b"", b"").is_err());
+        }
+    }
+
+    #[test]
+    fn the_entry_kind_and_flags() {
+        let good = Move::endpoint(Role::In, 5, true);
+        assert!(good.is_endpoint() && good.offered());
+        assert!(shape(&req(&[good], b"", b""), &[good], b"", b"").is_ok());
+        for bad in [good.with_perms(CapPerms::RW), Move::endpoint(Role::Console, 0, false),
+            Move { kind: MOVE_KIND_HANDLE, ..good }, Move { kind: 2, ..good }, Move { mflags: 4, ..good }] {
+            assert!(shape(&req(&[bad], b"", b""), &[bad], b"", b"").is_err());
+        }
         assert!(!Move::handle(Role::Grant(1), 5).is_endpoint());
-        assert_eq!(Move::console(), Move { role: ROLE_CONSOLE, shape: 0, pad: 0, handle: 0, perms: 0, kind: MOVE_KIND_HANDLE });
     }
 
     #[test]
@@ -1259,16 +1492,15 @@ mod ushell_blocks {
     #[test]
     fn the_layouts_of_the_blocks() {
         use core::mem::{offset_of, size_of};
-        assert_eq!(size_of::<Move>(), 16);
-        assert_eq!((offset_of!(Move, role), offset_of!(Move, shape), offset_of!(Move, pad)), (0, 2, 3));
-        assert_eq!((offset_of!(Move, handle), offset_of!(Move, perms), offset_of!(Move, kind)), (4, 8, 12));
+        assert_eq!((size_of::<Move>(), offset_of!(Move, at)), (32, 24));
+        assert_eq!((offset_of!(Move, handle), offset_of!(Move, role), offset_of!(Move, shape), offset_of!(Move, kind)), (0, 8, 10, 11));
+        assert_eq!((offset_of!(Move, perms), offset_of!(Move, mflags), offset_of!(Move, pad), offset_of!(Move, expiry_ns)), (12, 14, 15, 16));
         assert_eq!(size_of::<SpawnReq>(), SPAWN_REQ_SIZE);
-        assert_eq!((SPAWN_REQ_SIZE, SPAWN_REQ_DOMAIN_CAP_OFFSET, offset_of!(SpawnReq, moves)), (192, 56, 64));
-        assert_eq!(size_of::<RoleEntry>(), 8);
-        assert_eq!((offset_of!(RoleEntry, role), offset_of!(RoleEntry, shape), offset_of!(RoleEntry, pad), offset_of!(RoleEntry, handle)), (0, 2, 3, 4));
+        assert_eq!((SPAWN_REQ_SIZE, SPAWN_REQ_DOMAIN_CAP_OFFSET, offset_of!(SpawnReq, nmoves), offset_of!(SpawnReq, reserved)), (64, 16, 12, 40));
+        assert_eq!((size_of::<RoleEntry>(), offset_of!(RoleEntry, at)), (24, 16));
+        assert_eq!((offset_of!(RoleEntry, handle), offset_of!(RoleEntry, role), offset_of!(RoleEntry, shape), offset_of!(RoleEntry, flags), offset_of!(RoleEntry, pad)), (0, 8, 10, 11, 12));
         assert_eq!(size_of::<StartupBlock>(), STARTUP_BLOCK_SIZE);
-        assert_eq!((STARTUP_BLOCK_SIZE, offset_of!(StartupBlock, flags), offset_of!(StartupBlock, roles)), (128, 12, 64));
-        assert_eq!(STARTUP_ROLES, SPAWN_MAX_MOVES);
+        assert_eq!((STARTUP_BLOCK_SIZE, offset_of!(StartupBlock, flags), offset_of!(StartupBlock, roles), offset_of!(StartupBlock, vdso_base)), (64, 12, 48, 56));
     }
 
     #[test]
@@ -1288,19 +1520,16 @@ mod ushell_blocks {
     /// (a Linux program with `argc = 0`).
     #[test]
     fn the_console_argument_block() {
-        let (b, len, argc) = console_argv(b"/fat/BUSYBOX.ELF", b"sh -i");
+        let mut b = [0; 2048];
+        let (len, argc) = console_argv(b"/fat/HELLO.ELF", b"sh -i", &mut b).unwrap();
         assert_eq!((&b[..len], argc), (&b"sh\0-i\0"[..], 2));
-        let (b, len, argc) = console_argv(b"/fat/BUSYBOX.ELF", b"");
-        assert_eq!((&b[..len], argc), (&b"BUSYBOX.ELF\0"[..], 1), "no words: the image's name");
-        let (b, len, argc) = console_argv(b"/fat/SH.ELF", b"  a   b ");
-        assert_eq!((&b[..len], argc), (&b"a\0b\0"[..], 2), "runs of spaces are one separator");
-        assert_eq!(count_cstrs(&b[..len]), Some(argc));
-        // A word that does not fit is dropped whole, the ones before it kept.
-        let long = [b'x'; SPAWN_ARGV_MAX];
-        let mut args = b"ok ".to_vec();
-        args.extend_from_slice(&long);
-        let (b, len, argc) = console_argv(b"/fat/SH.ELF", &args);
-        assert_eq!((&b[..len], argc), (&b"ok\0"[..], 1));
+        let (len, argc) = console_argv(b"/fat/HELLO.ELF", b"", &mut b).unwrap();
+        assert_eq!((&b[..len], argc), (&b"HELLO.ELF\0"[..], 1));
+        let (len, argc) = console_argv(b"/fat/SH.ELF", b"  a   b ", &mut b).unwrap();
+        assert_eq!((&b[..len], argc), (&b"a\0b\0"[..], 2));
+        let long = [b'x'; 1500];
+        assert_eq!(console_argv(b"/fat/SH.ELF", &long, &mut b), Some((1501, 1)));
+        assert!(console_argv(b"/fat/SH.ELF", &long, &mut b[..1500]).is_none());
     }
 
     /// **The stop's reason word:** the native table is 1..=7, a tag rides in
@@ -1342,15 +1571,13 @@ mod ushell_blocks {
 
     #[test]
     fn flag_and_limit_values() {
-        assert_eq!((MOVE_KIND_HANDLE, MOVE_KIND_ENDPOINT, MOVE_F_OFFER), (0, 1, 0x100));
-        assert_eq!((SPAWN_REQ_MAJOR, SPAWN_REQ_MINOR, SPAWN_REQ_SIZE), (1, 0, 192));
+        assert_eq!((MOVE_KIND_HANDLE, MOVE_KIND_ENDPOINT, MOVE_F_OFFER), (0, 1, 1));
+        assert_eq!((SPAWN_REQ_MAJOR, SPAWN_REQ_MINOR, SPAWN_REQ_SIZE), (3, 0, 64));
         assert_eq!((KILL_REQUEST, KILL_FORCE, KILL_SUBTREE), (1, 2, 1));
         assert_eq!(KILL_MAX_ANCESTRY, 8);
         assert_eq!((SPAWN_F_DIE_WITH_PARENT, SPAWN_F_USER), (1, 8));
         assert_eq!(SPAWN_F_KNOWN & 2, 0, "bit 2 is retired");
-        assert_eq!(SPAWN_F_DOMAIN_CAP, 16);
-        assert_eq!((SPAWN_ARGV_MAX, SPAWN_ENV_MAX, SPAWN_ARGC_MAX, SPAWN_ENVC_MAX, SPAWN_CWD_MAX, SPAWN_MAX_MOVES),
-                   (1024, 1024, 16, 16, 64, 8));
+        assert_eq!((SPAWN_F_DOMAIN_CAP, SPAWN_F_DOMAIN_LEND), (16, 32));
     }
 }
 
@@ -1388,6 +1615,7 @@ mod trace_abi_tests {
 /// The message descriptor of ABI v2 of the call is frozen.
 #[cfg(test)]
 mod ipc_msg_tests {
+    use azos_abi::cap::CapPerms;
     use azos_abi::ipc_msg::*;
 
     /// Label bit 4 is the remote taint and bit 5 is still reserved.
@@ -1399,26 +1627,140 @@ mod ipc_msg_tests {
         assert!(d(1 << 4).well_formed());
         assert!(!d(1 << 5).well_formed());
         assert_eq!(LABEL_KNOWN, 0b1_1111);
+        assert_eq!(LABEL_KNOWN & !(LABEL_SYSTEM | LABEL_SERVICE | LABEL_USER | LABEL_AGENT), LABEL_REMOTE);
+        assert_eq!(principal_bit(4), 0);
+        assert_eq!(inherited_principal(LABEL_REMOTE), None);
+    }
+
+    #[test]
+    fn label_wide_ranges_disjoint() {
+        assert_eq!(LABEL_WIDE_INTEGRITY_MASK & LABEL_WIDE_SECRECY_MASK, 0);
+        assert_eq!(LABEL_WIDE_INTEGRITY_MASK, u32::MAX as u64);
+        assert_eq!(LABEL_WIDE_SECRECY_MASK, u64::MAX << 32);
+    }
+
+    /// No unnamed narrow bit or unserved wide bit can cross the ABI.
+    #[test]
+    fn unnamed_label_bit_is_refused() {
+        let d = MsgDesc { version: MSG_VERSION, ..MsgDesc::default() };
+        assert!(d.well_formed());
+        for bit in 5..32 {
+            assert!(!MsgDesc { label: 1 << bit, ..d }.well_formed(), "label bit {bit}");
+        }
+        for bit in 0..64 {
+            assert!(!MsgDesc { label_wide: 1 << bit, ..d }.well_formed(), "wide label bit {bit}");
+        }
+    }
+
+    /// **"Same rights" is a mode bit.** With the bit the rights field must be 0; without it 0, a bit
+    /// outside `CapPerms::ALL` (so `0xFFFF` too) and any other mode bit are refused, never read as
+    /// "same". Mutation: `wanted_rights` reads `rights == 0xFFFF`, or drops the `same` guard on a
+    /// nonzero value, or lets a zero rights field through without the bit.
+    #[test]
+    fn only_mode_bit_means_same() {
+        let with = |mode, rights| CapDesc { handle: 1, mode, _pad: 0, rights, _pad2: 0, expiry_ns: 0 };
+        let outside = 1u16 << 6;
+        assert_eq!(CapPerms::ALL.bits() as u16 & outside, 0);
+        for mode in [CAP_MODE_MOVE, CAP_MODE_DUP] {
+            let same = mode | CAP_MODE_SAME_RIGHTS;
+            let dup = mode == CAP_MODE_DUP;
+            assert_eq!(with(same, 0).decode().map(|e| (e.dup, e.rights)), Ok((dup, None)));
+            for r in [1, CapPerms::ALL.bits() as u16, outside, u16::MAX] {
+                assert_eq!(with(same, r).decode(), Err(CapDescError::Invalid), "bit and rights {r:#x}");
+            }
+            assert_eq!(with(mode, 0).decode(), Err(CapDescError::Invalid), "zero without the bit");
+            assert_eq!(with(mode, u16::MAX).decode(), Err(CapDescError::Invalid), "0xFFFF is not same");
+            assert_eq!(with(mode, outside).decode(), Err(CapDescError::Invalid));
+            assert_eq!(with(mode, CapPerms::ALL.bits() as u16 | outside).decode(), Err(CapDescError::Invalid));
+            assert_eq!(with(mode, CapPerms::READ.bits() as u16).decode().map(|e| e.rights), Ok(Some(CapPerms::READ)));
+            assert_eq!(with(mode, CapPerms::ALL.bits() as u16).decode().map(|e| e.rights), Ok(Some(CapPerms::ALL)));
+            for bit in [8u8, 16, 32, 64, 128] {
+                assert_eq!(with(mode | bit, 1).decode(), Err(CapDescError::Invalid), "mode bit {bit}");
+                assert_eq!(with(same | bit, 0).decode(), Err(CapDescError::Invalid), "mode bit {bit} with same");
+            }
+        }
+        assert_eq!(with(CAP_MODE_SAME_RIGHTS, 0).decode(), Err(CapDescError::Invalid), "the bit alone is no mode");
+        assert_eq!(CapDesc::default().wanted_rights(), None);
+    }
+
+    /// **A handle word with a bit past a handle's width names no handle**
+    /// (stale, never cut down to the low half), and an entry whose set pad or
+    /// mode is wrong is `Invalid`. Mutation: `decode` takes `handle as u32`.
+    #[test]
+    fn wide_handle_is_stale() {
+        use azos_abi::ipc_msg::CapDescError;
+        let e = |handle| CapDesc { handle, mode: CAP_MODE_MOVE | CAP_MODE_SAME_RIGHTS, _pad: 0, rights: 0, _pad2: 0, expiry_ns: 0 };
+        assert_eq!(e(5).decode().map(|c| c.handle.to_word()), Ok(5));
+        assert_eq!(e(1 << 32 | 5).decode(), Err(CapDescError::Stale));
+        assert_eq!(e(u64::MAX).decode(), Err(CapDescError::Stale));
+        assert_eq!(e(5).handle_word(), Some(5));
+        assert_eq!(e(1 << 40 | 5).handle_word(), None);
+    }
+
+    /// **A set pad is refused**, in the entry and in the descriptor's check;
+    /// an entry past `n_caps` is not looked at. Mutation: `well_formed`
+    /// without `cap_pads_zero`, or `decode` without `pads_zero`.
+    #[test]
+    fn set_cap_pad_is_refused() {
+        use azos_abi::ipc_msg::CapDescError;
+        let e = CapDesc { handle: 5, mode: CAP_MODE_MOVE | CAP_MODE_SAME_RIGHTS, _pad: 0, rights: 0, _pad2: 0, expiry_ns: 0 };
+        assert_eq!(e.decode().map(|c| c.dup), Ok(false));
+        for bad in [CapDesc { _pad: 1, ..e }, CapDesc { _pad2: 1, ..e }] {
+            assert_eq!(bad.decode(), Err(CapDescError::Invalid));
+            let mut d = MsgDesc { version: MSG_VERSION, n_caps: 1, ..MsgDesc::default() };
+            d.caps[0] = bad;
+            assert!(!d.well_formed(), "a used entry with a pad set");
+            d.n_caps = 0;
+            assert!(d.well_formed(), "an unused entry is not looked at");
+        }
+        assert_eq!(CapDesc { mode: 3, ..e }.decode(), Err(CapDescError::Invalid));
+    }
+
+    /// **The kernel reads what the header declares and judges that header.**
+    /// A descriptor declaring less is read that far; one declaring more is
+    /// read as far as the kernel's own struct; a header that changed between
+    /// the two reads is replaced by the first one. Canaries
+    /// `msg-read-whole-canary` and `msg-header-reread-canary`.
+    #[test]
+    fn header_swap_changes_nothing() {
+        use azos_abi::version::Header;
+        let own = core::mem::size_of::<MsgDesc>();
+        assert_eq!(MsgDesc::read_len(Header::new(MSG_MAJOR, MSG_MINOR, 8)), 8);
+        assert_eq!(MsgDesc::read_len(Header::new(MSG_MAJOR, MSG_MINOR, 0)), 0);
+        assert_eq!(MsgDesc::read_len(MSG_VERSION), own);
+        assert_eq!(MsgDesc::read_len(Header::new(MSG_MAJOR, MSG_MINOR + 1, own + 64)), own, "a newer minor's tail is not read");
+        let unknown = |size| MsgDesc::unknown_len(Header::new(MSG_MAJOR, MSG_MINOR + 1, size));
+        assert_eq!((unknown(8), unknown(own), unknown(own + 64)), (Some(0), Some(0), Some(64)));
+        assert_eq!((unknown(MSG_MAX_SIZE), unknown(MSG_MAX_SIZE + 1)), (Some(MSG_MAX_SIZE - own), None));
+        let swapped = MsgDesc { version: Header::new(MSG_MAJOR, MSG_MINOR + 7, 4096), ..MsgDesc::default() };
+        let first = Header::new(MSG_MAJOR, MSG_MINOR, 8);
+        assert_eq!(MsgDesc::with_header(swapped, first).version, first);
     }
 
     #[test]
     fn the_descriptor_layout_is_frozen() {
-        assert_eq!(core::mem::size_of::<MsgDesc>(), 248);
-        assert_eq!(core::mem::size_of::<CapDesc>(), 16);
-        assert_eq!(core::mem::offset_of!(CapDesc, expiry_ns), 8);
+        assert_eq!(core::mem::size_of::<MsgDesc>(), 320);
+        assert_eq!(core::mem::size_of::<CapDesc>(), 24);
+        assert_eq!(core::mem::offset_of!(CapDesc, handle), 0);
+        assert_eq!(core::mem::offset_of!(CapDesc, mode), 8);
+        assert_eq!(core::mem::offset_of!(CapDesc, rights), 10);
+        assert_eq!(core::mem::offset_of!(CapDesc, _pad2), 12);
+        assert_eq!(core::mem::offset_of!(CapDesc, expiry_ns), 16);
         assert_eq!(core::mem::offset_of!(MsgDesc, n_words), 8);
         assert_eq!(core::mem::offset_of!(MsgDesc, flags), 12);
         assert_eq!(core::mem::offset_of!(MsgDesc, badge), 16);
-        assert_eq!(core::mem::offset_of!(MsgDesc, words), 24);
-        assert_eq!(core::mem::offset_of!(MsgDesc, caps), 88);
-        assert_eq!(core::mem::offset_of!(MsgDesc, deadline), 216);
-        assert_eq!(core::mem::offset_of!(MsgDesc, clock_id), 224);
-        assert_eq!(core::mem::offset_of!(MsgDesc, label), 228);
-        assert_eq!(core::mem::offset_of!(MsgDesc, origin), 232);
-        assert_eq!(core::mem::offset_of!(MsgDesc, label_wide), 240);
-        assert_eq!((MSG_MAJOR, MSG_MINOR, MSG_VERSION.size as usize), (1, 1, 248));
+        assert_eq!(core::mem::offset_of!(MsgDesc, deadline), 24);
+        assert_eq!(core::mem::offset_of!(MsgDesc, clock_id), 32);
+        assert_eq!(core::mem::offset_of!(MsgDesc, label), 36);
+        assert_eq!(core::mem::offset_of!(MsgDesc, origin), 40);
+        assert_eq!(core::mem::offset_of!(MsgDesc, label_wide), 48);
+        assert_eq!(core::mem::offset_of!(MsgDesc, endpoint), 56);
+        assert_eq!(core::mem::offset_of!(MsgDesc, words), 64);
+        assert_eq!(core::mem::offset_of!(MsgDesc, caps), 128);
+        assert_eq!((MSG_MAJOR, MSG_MINOR, MSG_MIN_MINOR, MSG_VERSION.size as usize), (1, 3, 3, 320));
+        assert_eq!((endpoint_word(5, 9), endpoint_word(u32::MAX, 0)), (9 << 32 | 5, 0xffff_ffff));
         assert_eq!((MSG_WORDS_MAX, MSG_CAPS_MAX), (8, 8));
-        assert_eq!((CAP_MODE_MOVE, CAP_MODE_DUP, MSG_KEEP, MSG_BADGED), (1, 2, 1, 1 << 31));
+        assert_eq!((CAP_MODE_MOVE, CAP_MODE_DUP, CAP_MODE_SAME_RIGHTS, MSG_KEEP, MSG_BADGED), (1, 2, 4, 1, 1 << 31));
         assert_eq!((MSG_MORE, MSG_LATE), (1 << 30, 1 << 29));
         assert_eq!((MSG_KEEP | MSG_BADGED | MSG_MORE | MSG_LATE).count_ones(), 4, "four distinct bits");
     }
@@ -1446,8 +1788,13 @@ mod ipc_msg_tests {
         d.n_caps = 9;
         assert!(!d.well_formed(), "past the ceiling");
         d.n_caps = 0;
-        d.reserved = 1;
-        assert!(!d.well_formed(), "the reserved half-word");
+        d.reply_caps = MSG_CAPS_MAX as u8;
+        assert!(d.well_formed(), "a caller may take every entry");
+        d.reply_caps += 1;
+        assert!(!d.well_formed(), "past the ceiling in the reply");
+        d.reply_caps = 0;
+        d._pad = 1;
+        assert!(!d.well_formed(), "the pad");
         assert!(!MsgDesc::default().well_formed(), "a zero header");
     }
 
@@ -1475,21 +1822,31 @@ mod clock_id_tests {
         for (id, kind, idx) in [
             (ClockId::REAL, ClockId::KIND_REAL, 0),
             (ClockId::TSC_RAW, ClockId::KIND_TSC_RAW, 0),
-            (ClockId::ptp(3), ClockId::KIND_PTP, 3),
             (ClockId::tsn_domain(3), ClockId::KIND_TSN_DOMAIN, 3),
             (ClockId::vcpu(0xFF_FFFF), ClockId::KIND_VCPU, 0xFF_FFFF),
         ] {
             assert_eq!((id.kind(), id.index()), (kind, idx));
             assert!(!id.is_mono());
         }
-        assert_ne!(ClockId::ptp(3), ClockId::tsn_domain(3));
-        assert_ne!(ClockId::ptp(3), ClockId::ptp(4));
-        assert_eq!(ClockId::ptp(3).raw(), 3 << 24 | 3);
+        assert_ne!(ClockId::vcpu(3), ClockId::tsn_domain(3));
+        assert_ne!(ClockId::tsn_domain(3), ClockId::tsn_domain(4));
+        assert_eq!(ClockId::tsn_domain(3).raw(), 4 << 24 | 3);
         // An index past 24 bits is truncated, never spilled into the kind.
-        assert_eq!(ClockId::ptp(0x0100_0005).kind(), ClockId::KIND_PTP);
-        assert_eq!(ClockId::ptp(0x0100_0005).index(), 5);
+        assert_eq!(ClockId::tsn_domain(0x0100_0005).kind(), ClockId::KIND_TSN_DOMAIN);
+        assert_eq!(ClockId::tsn_domain(0x0100_0005).index(), 5);
         // MONO with a nonzero index is not MONO.
         assert!(!ClockId::new(ClockId::KIND_MONO, 1).is_mono());
+    }
+
+    /// The retired kind keeps its number and no live kind takes it.
+    #[test]
+    fn retired_clock_kind_stays_free() {
+        use azos_abi::time::{clock_now_with, ClockError, ClockOffsets};
+        let live = [ClockId::MONO, ClockId::REAL, ClockId::TSC_RAW, ClockId::tsn_domain(0), ClockId::vcpu(0), ClockId::TAI, ClockId::BOOT];
+        assert_eq!(ClockId::KIND_RETIRED, 3);
+        assert!(live.iter().all(|c| c.kind() != ClockId::KIND_RETIRED));
+        let id = ClockId::new(ClockId::KIND_RETIRED, 0);
+        assert_eq!(clock_now_with(id, || 1, || ClockOffsets::ZERO), Err(ClockError::Unsupported));
     }
 }
 
@@ -1550,12 +1907,12 @@ mod word_width_tests {
 
     #[test]
     fn msg_desc_is_summed_from_fixed_width_fields() {
-        // header 8 + n_words 1 + n_caps 1 + reserved 2 + flags 4 + badge 8,
-        // the words, the cap entries, deadline 8 + clock_id 4 + label 4, then
-        // the minor-1 tail: origin 8 + label_wide 8.
-        let sum = 8 + 1 + 1 + 2 + 4 + 8 + 8 * MSG_WORDS_MAX + size_of::<CapDesc>() * MSG_CAPS_MAX + 8 + 4 + 4 + 8 + 8;
+        // header 8 + n_words 1 + n_caps 1 + reserved 2 + flags 4 + badge 8 +
+        // deadline 8 + clock_id 4 + label 4 + origin 8 + label_wide 8 +
+        // endpoint 8, then the words and the cap entries.
+        let sum = 8 + 1 + 1 + 2 + 4 + 8 + 8 + 4 + 4 + 8 + 8 + 8 + 8 * MSG_WORDS_MAX + size_of::<CapDesc>() * MSG_CAPS_MAX;
         assert_eq!(size_of::<MsgDesc>(), sum);
-        assert_eq!(size_of::<MsgDesc>(), 248);
+        assert_eq!(size_of::<MsgDesc>(), 320);
         // 8 on every target that has a 64-bit integer with 8-byte alignment:
         // the u64 words sit at multiples of 8 in the message, so a 32-bit
         // reader that aligns them to 4 still finds the same offsets.
@@ -1563,15 +1920,15 @@ mod word_width_tests {
     }
 
     #[test]
-    fn cap_desc_is_sixteen_bytes() {
-        // handle 4 + mode 1 + _pad 1 + rights 2 + expiry_ns 8.
-        assert_eq!(size_of::<CapDesc>(), 4 + 1 + 1 + 2 + 8);
+    fn cap_desc_is_24_bytes() {
+        // handle 8 + mode 1 + _pad 1 + rights 2 + _pad2 4 + expiry_ns 8.
+        assert_eq!(size_of::<CapDesc>(), 8 + 1 + 1 + 2 + 4 + 8);
     }
 
     #[test]
-    fn a_handle_is_one_32_bit_word() {
-        assert_eq!(size_of::<CapHandle>(), 4);
-        assert_eq!(CapHandle::from_raw(u32::MAX).as_raw(), u32::MAX);
+    fn preserves_handle_layout() {
+        assert_eq!(size_of::<CapHandle>(), size_of::<usize>());
+        assert_eq!(CapHandle::from_wire((u32::MAX) as u64).unwrap_or(azos_abi::cap::CAP_NULL).to_wire(), u64::from(u32::MAX));
     }
 
     #[test]
@@ -1619,27 +1976,27 @@ mod word_width_tests {
 #[cfg(test)]
 mod typed_handle {
     use azos_abi::cap::targets::{Dir, File, Socket};
-    use azos_abi::cap::{ty, Cap, CapHandle, CapRef, CapTarget};
+    use azos_abi::cap::{ty, Cap, CapHandle, CapRef, CapTarget, HandleWord};
     use core::marker::PhantomData;
     use core::mem::{align_of, size_of};
     use std::cell::RefCell;
 
     thread_local! {
-        static CLOSED: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+        static CLOSED: RefCell<Vec<HandleWord>> = const { RefCell::new(Vec::new()) };
     }
 
     // What `libsys` defines on the target: here it records the word.
     #[no_mangle]
-    extern "Rust" fn azos_cap_close(raw: u32) {
+    extern "Rust" fn azos_cap_close(raw: HandleWord) {
         CLOSED.with(|c| c.borrow_mut().push(raw));
     }
 
-    fn closed() -> Vec<u32> {
+    fn closed() -> Vec<HandleWord> {
         CLOSED.with(|c| core::mem::take(&mut *c.borrow_mut()))
     }
 
-    fn word<T: CapTarget>(slot: u16) -> u32 {
-        CapHandle::pack(T::TYPE, 1, slot).as_raw()
+    fn word<T: CapTarget>(slot: u32) -> HandleWord {
+        CapHandle::pack_checked(T::TYPE, 1, (slot) as u32).expect("handle fields fit").to_word()
     }
 
     // An inherent const shadows the trait's only when its bound holds.
@@ -1654,11 +2011,11 @@ mod typed_handle {
 
     #[test]
     fn a_handle_is_one_word_and_none_is_the_null_handle() {
-        assert_eq!(size_of::<Cap<File>>(), 4);
-        assert_eq!(align_of::<Cap<File>>(), align_of::<u32>());
-        assert_eq!(size_of::<Option<Cap<File>>>(), 4);
-        assert_eq!(size_of::<CapRef<'_, File>>(), 4);
-        assert_eq!(size_of::<Option<CapRef<'_, File>>>(), 4);
+        assert_eq!(size_of::<Cap<File>>(), size_of::<HandleWord>());
+        assert_eq!(align_of::<Cap<File>>(), align_of::<HandleWord>());
+        assert_eq!(size_of::<Option<Cap<File>>>(), size_of::<HandleWord>());
+        assert_eq!(size_of::<CapRef<'_, File>>(), size_of::<HandleWord>());
+        assert_eq!(size_of::<Option<CapRef<'_, File>>>(), size_of::<HandleWord>());
         assert!(Cap::<File>::from_raw(0).is_none());
     }
 
@@ -1736,6 +2093,7 @@ mod errors {
                 (Status::CapKind, $f::Cap(CapError::WrongKind)),
                 (Status::CapPerms, $f::Cap(CapError::MissingPerms)),
                 (Status::TableFull, $f::Cap(CapError::NoSpace)),
+                (Status::Contained, $f::Cap(CapError::Contained)),
                 (Status::Invalid, $f::Invalid),
                 (Status::Fault, $f::Fault),
                 (Status::NoMemory, $f::NoMemory),
@@ -1762,41 +2120,44 @@ mod errors {
         }));
         add(family!(DomainError { Refused => Refused, NotFound => NoProfile, Denied => Denied, }));
         add(family!(ThreadError { Refused => Refused, Again => Again, }));
-        add(family!(SpawnError { Refused => Refused, Denied => NoGrant, Busy => Busy, AbiVersion => Abi, }));
-        add(family!(StopError { Refused => Refused, NoTask => NoTask, Again => Contained, Denied => Denied, }));
+        add(family!(SpawnError { Refused => Refused, Denied => NoGrant, Busy => Busy, Quota => OverBudget, AbiVersion => Abi, })); add(family!(SwapError { Refused => Refused, NotFound => NotFound, Busy => Busy, Again => Again, }));
+        add(family!(StopError { Refused => Refused, NoTask => NoTask, Denied => Denied, }));
         add(family!(WaitError { TimedOut => Pending, NotChild => NotHeld, Interrupted => Interrupted, Denied => Denied, }));
         add(family!(SleepError { Refused => Refused, Denied => Denied, }));
-        add(family!(SchedError { Refused => Refused, Busy => Busy, Denied => Denied, Again => Contained, }));
+        add(family!(SchedError { Refused => Refused, Busy => Busy, Denied => Denied, }));
         add(family!(MemError {
             Refused => Refused, Denied => Denied, Busy => Busy, Purged => Purged, Exists => Exists,
-            BadHandle => Closed, Again => Contained,
+            BadHandle => Closed, Quota => Quota,
         }));
         add(family!(FsError {
             Refused => Refused, NotFound => NotFound, Exists => Exists, NotDir => NotDir, IsDir => IsDir,
             Denied => Denied, ReadOnly => ReadOnly, NoSpace => NoSpace, NameTooLong => NameTooLong,
-            NotEmpty => NotEmpty, Busy => Busy, Io => Io,
+            NotEmpty => NotEmpty, Busy => Busy, Io => Io, Medium => Medium, DataCheck => Damaged,
+            CrossDevice => CrossDevice, FileTooLarge => FileTooLarge, LinkLoop => LinkLoop,
         }));
         add(family!(IoError {
             Refused => Refused, Eof => Eof, Interrupted => Interrupted, Again => Again, Io => Io,
             NoSpace => NoSpace, ReadOnly => ReadOnly, BrokenPipe => BrokenPipe, Canceled => Canceled, BadHandle => BadHandle,
+            Medium => Medium, DataCheck => Damaged, FileTooLarge => FileTooLarge,
         }));
         add(family!(NetError {
             Refused => Refused, Eof => Eof, Again => WouldBlock, TimedOut => Timeout, Busy => Busy,
             NotOwner => NotOwner, Denied => Denied, Auth => Auth, Replay => Replay, Quota => Quota,
+            PeerReset => Reset, Unreachable => Unreachable,
         }));
         add(family!(IpcError {
             Refused => Refused, PeerDied => PeerDied, Revoked => Revoked, NoSenders => NoSenders,
             MsgForm => Form, Deadline => Deadline, Admission => Admission, RtProxy => RtProxy,
             TimedOut => Timeout, Canceled => Canceled, Busy => Busy, Again => Again,
             AbiVersion => Abi, Purged => Purged, Over => Over, NotOwner => NotHolder, Denied => Denied,
-            Deadlock => Deadlock,
+            Deadlock => Deadlock, MessageTooLong => TooLong, Quota => Quota,
         }));
         add(family!(RingError {
-            Refused => Refused, Busy => Full, Again => Contained, Denied => Denied, Io => Io, BadHandle => Closed,
+            Refused => Refused, Busy => Full, Denied => Denied, Io => Io, BadHandle => Closed,
             AbiVersion => Abi,
         }));
         add(family!(PortError {
-            Refused => NotServer, Busy => Busy, Again => Contained, NotFound => NoSource, BadHandle => Closed,
+            Refused => NotServer, Busy => Busy, NotFound => NoSource, BadHandle => Closed,
             NoDevice => NoDevice, Denied => Denied,
         }));
         add(family!(DeviceError {
@@ -1813,10 +2174,10 @@ mod errors {
     }
 
     #[test]
-    fn every_status_is_named_by_a_family() {
+    fn unreserved_statuses_have_a_family() {
         let named = every_family();
         let missing: Vec<Status> = Status::ALL.iter().copied().filter(|&e| !named.contains(&code(e))).collect();
-        assert!(missing.is_empty(), "named by no family: {missing:?}");
+        assert_eq!(missing, [Status::IsaFeature], "a reserved status has no call family yet");
     }
 
     #[test]
@@ -1830,7 +2191,7 @@ mod errors {
 
     #[test]
     fn a_word_that_is_not_a_status_decodes_to_other() {
-        for w in [0, 1, 7, isize::MAX, -(u16::MAX as isize) - 1, isize::MIN] {
+        for w in [0, 1, 7, isize::MAX, -(Status::RESERVED_MAX as isize) - 1, isize::MIN] {
             assert_eq!(FsError::from_word(w), FsError::Other(NOT_A_STATUS), "word {w}");
         }
         assert_eq!(IpcError::from_word(-300), IpcError::Other(NonZeroU16::new(300).unwrap()));
@@ -1843,11 +2204,11 @@ mod errors {
             ($($f:ident),*) => {$(
                 assert_eq!(size_of::<$f>(), 4, stringify!($f));
                 assert_eq!(size_of::<Result<(), $f>>(), 4, stringify!($f));
-                assert!(size_of::<Result<Cap<File>, $f>>() <= 8, stringify!($f));
+                assert!(size_of::<Result<Cap<File>, $f>>() <= 2 * size_of::<usize>(), stringify!($f));
                 assert!(size_of::<Result<u32, $f>>() <= 8, stringify!($f));
             )*};
         }
-        sizes!(TableError, DomainError, ThreadError, SpawnError, StopError, WaitError, SleepError, SchedError, MemError, FsError,
+        sizes!(TableError, DomainError, ThreadError, SpawnError, SwapError, StopError, WaitError, SleepError, SchedError, MemError, FsError,
                IoError, NetError, IpcError, RingError, PortError, DeviceError, ModuleError);
     }
 }
@@ -1855,7 +2216,11 @@ mod errors {
 /// The exit note (`azos_abi::exit_note`): one 32-bit word for how a task ended.
 #[cfg(test)]
 mod exit_note {
-    use azos_abi::exit_note::{code, BreachKind, ExitNote, FaultKind, LimitKind};
+    use azos_abi::exit_note::{
+        code, fault_class, BreachKind, ExitNote, FaultClass, FaultKind, LimitKind,
+        FAULT_KIND_ARITHMETIC, FAULT_KIND_HARDWARE_ERROR, FAULT_KIND_LANDING_PAD,
+        FAULT_KIND_POINTER_AUTH, FAULT_KIND_SHADOW_STACK, FAULT_KIND_TAG_CHECK,
+    };
     use azos_abi::ushell::StopReason;
 
     /// **Every note round trips through its word, and the kinds sit where the
@@ -1869,10 +2234,10 @@ mod exit_note {
             ExitNote::Exited(0xffff),
             ExitNote::Stopped { forced: true, reason: StopReason::SUPERVISOR },
             ExitNote::Stopped { forced: false, reason: StopReason::OPERATOR.with_tag(15) },
-            ExitNote::Faulted(FaultKind::Segv),
-            ExitNote::Faulted(FaultKind::Ill),
-            ExitNote::Faulted(FaultKind::Trap),
-            ExitNote::Faulted(FaultKind::Align),
+            ExitNote::Faulted(FaultKind::Access),
+            ExitNote::Faulted(FaultKind::Instruction),
+            ExitNote::Faulted(FaultKind::Debug),
+            ExitNote::Faulted(FaultKind::Alignment),
             ExitNote::Faulted(FaultKind::Kernel),
             ExitNote::Breach { kind: BreachKind::Syscall, what: 582 },
             ExitNote::Breach { kind: BreachKind::Iface, what: 7 },
@@ -1901,14 +2266,62 @@ mod exit_note {
     #[test]
     fn a_fault_never_reads_as_an_exit() {
         for (c, k) in [
-            (code::FAULT_SEGV, FaultKind::Segv),
-            (code::FAULT_ILL, FaultKind::Ill),
-            (code::FAULT_TRAP, FaultKind::Trap),
-            (code::FAULT_ALIGN, FaultKind::Align),
+            (code::FAULT_ACCESS, FaultKind::Access),
+            (code::FAULT_INSTRUCTION, FaultKind::Instruction),
+            (code::FAULT_DEBUG, FaultKind::Debug),
+            (code::FAULT_ALIGNMENT, FaultKind::Alignment),
             (code::FAULT_KERNEL, FaultKind::Kernel),
         ] {
             assert_eq!(ExitNote::from_code(c), ExitNote::Faulted(k), "{k:?}");
             assert_eq!(c as u32 >> 28, 2, "{k:?}: kind Faulted");
+        }
+    }
+
+    #[test]
+    fn fault_kind_keeps_its_number() {
+        for (kind, detail) in [
+            (FaultKind::Access, 1),
+            (FaultKind::Instruction, 2),
+            (FaultKind::Debug, 3),
+            (FaultKind::Alignment, 4),
+            (FaultKind::Kernel, 5),
+        ] {
+            assert_eq!(kind as u8, detail);
+            assert_eq!(ExitNote::Faulted(kind).word(), 2 << 28 | (detail as u32) << 16);
+        }
+    }
+
+    #[test]
+    fn fault_class_reads_unnamed_range() {
+        assert_eq!(FAULT_KIND_ARITHMETIC, 6);
+        assert_eq!(FAULT_KIND_LANDING_PAD, 64);
+        assert_eq!(FAULT_KIND_SHADOW_STACK, 65);
+        assert_eq!(FAULT_KIND_POINTER_AUTH, 66);
+        assert_eq!(FAULT_KIND_TAG_CHECK, 67);
+        assert_eq!(FAULT_KIND_HARDWARE_ERROR, 128);
+        for (detail, class) in [
+            (0, FaultClass::Reserved),
+            (1, FaultClass::Program),
+            (6, FaultClass::Program),
+            (63, FaultClass::Program),
+            (64, FaultClass::Integrity),
+            (127, FaultClass::Integrity),
+            (128, FaultClass::Hardware),
+            (191, FaultClass::Hardware),
+            (192, FaultClass::Reserved),
+            (200, FaultClass::Reserved),
+            (255, FaultClass::Reserved),
+        ] {
+            assert_eq!(fault_class(detail), class, "detail {detail}");
+        }
+    }
+
+    #[test]
+    fn unnamed_fault_kind_decodes_other() {
+        for detail in [0u32, 6, 64, 65, 66, 67, 128, 192, 200, 255, 256] {
+            let w = 2 << 28 | detail << 16;
+            assert_eq!(ExitNote::from_word(w), ExitNote::Other(w));
+            assert_eq!(ExitNote::from_word(w).word(), w);
         }
     }
 
@@ -1928,21 +2341,49 @@ mod exit_note {
     }
 }
 
+/// A typed answer as the word it was made of, and a family's error as a `Status` (`call_error::word_of`, `From`).
+#[cfg(test)]
+mod answer_words {
+    use azos_abi::call_error::{word_of, IoError, TableError};
+    use azos_abi::error::Status;
+
+    /// **Canary.** Answer `Refused` for every error in `From`: the second assertion goes red.
+    #[test]
+    fn every_status_keeps_its_word() {
+        for s in Status::ALL {
+            let w = s.to_syscall_ret() as isize;
+            assert_eq!(Status::from(TableError::from_word(w)), s);
+            assert_eq!(Status::from(IoError::from_word(w)), s);
+            assert_eq!(word_of(Err::<(), _>(TableError::from_word(w))), w);
+            assert_eq!(word_of(Err::<usize, _>(s)), w);
+        }
+        assert_eq!(word_of(Err::<(), _>(TableError::from_word(-4000))), Status::Io.to_syscall_ret() as isize, "a number the ABI does not name is Io, never a status of another meaning");
+    }
+
+    #[test]
+    fn value_is_its_word() {
+        assert_eq!(word_of(Ok::<_, IoError>(())), 0);
+        assert_eq!(word_of(Ok::<_, IoError>(4096usize)), 4096);
+        assert_eq!(word_of(Ok::<_, IoError>(7u32)), 7);
+    }
+}
+
 /// The failure test the typed wrappers decode by (`call_error::is_error_word`).
 #[cfg(test)]
 mod error_word {
     use azos_abi::call_error::is_error_word;
+    use azos_abi::error::Status;
 
     /// **A failure is a negative errno and nothing else:** a handle or an
     /// address whose top bit is set on a 32-bit ISA (a handle of type 32 or
     /// more, an upper-half address) is the call's value, not an error.
     #[test]
     fn only_a_negative_errno_is_a_failure() {
-        for w in [-1isize, -2, -202, -65535] {
+        for w in [-1isize, -2, -202, -(Status::RESERVED_MAX as isize)] {
             assert!(is_error_word(w), "{w}");
         }
         let handle_top_bit = 0x8000_0041u32 as i32 as isize;
-        for w in [0isize, 1, 0x7fff_ffff, -65536, handle_top_bit, isize::MIN] {
+        for w in [0isize, 1, 0x7fff_ffff, -(Status::RESERVED_MAX as isize) - 1, -65535, -65536, handle_top_bit, isize::MIN] {
             assert!(!is_error_word(w), "{w:#x}");
         }
     }
@@ -2170,9 +2611,10 @@ mod version_header {
     /// after it, read back the way libsys reads it.
     fn startup(version: Header, extra: usize) -> bool {
         let mut out = vec![0u8; 512 + extra];
-        layout_startup(&mut out, 0x1000, b"", 0, b"", 0, b"", 0, &[RoleEntry::default(); STARTUP_ROLES]).unwrap();
+        layout_startup(&mut out, 0x1000, b"", 0, b"", 0, &[], azos_abi::vdso::VDSO_USER_BASE as u64, 32).unwrap();
         out[..8].copy_from_slice(&version.to_word().to_le_bytes());
-        StartupBlock::from_bytes(&out[..STARTUP_BLOCK_SIZE + extra]).is_some_and(|b| b.validate())
+        let region = &out[..STARTUP_BLOCK_SIZE + extra];
+        StartupBlock::region_len(region, 0x1000).is_some() && StartupBlock::read(region, 0x1000, &mut []).is_some()
     }
 
     #[test]
@@ -2191,7 +2633,7 @@ mod version_header {
         assert_eq!(check(Header::new(3, 0, 64), 2, 0, 64), Err(VersionError::Major));
         assert_eq!(check(Header::new(1, 0, 64), 2, 0, 64), Err(VersionError::Major));
         assert!(!desc(Header::new(MSG_MAJOR + 1, MSG_MINOR, MSG_MIN_SIZE)).well_formed());
-        assert!(req(Header::new(SPAWN_REQ_MAJOR - 1, 0, SPAWN_REQ_SIZE)).check_shape().is_err());
+        assert!(req(Header::new(SPAWN_REQ_MAJOR - 1, 0, SPAWN_REQ_SIZE)).check_header(32, 256 * 1024).is_err());
         assert!(!startup(Header::new(STARTUP_MAJOR + 1, 0, STARTUP_BLOCK_SIZE), 0));
     }
 
@@ -2204,7 +2646,7 @@ mod version_header {
         assert_eq!(check(Header::new(2, 0, 64), 2, 1, 64), Err(VersionError::Minor));
         assert_eq!(check(Header::new(2, 2, 64), 2, 3, 64), Err(VersionError::Minor));
         assert_eq!(check(Header::new(2, 3, 64), 2, 3, 64), Ok(()));
-        assert!(!desc(Header::new(MSG_MAJOR, MSG_MINOR - 1, MSG_MIN_SIZE)).well_formed(), "minor 0 is shorter than the kernel reads");
+        assert!(!desc(Header::new(MSG_MAJOR, MSG_MINOR - 1, MSG_MIN_SIZE)).well_formed(), "an earlier layout");
     }
 
     /// **A struct shorter than the reader's oldest minor is refused.**
@@ -2215,7 +2657,7 @@ mod version_header {
         assert_eq!(check(Header::new(2, 0, 63), 2, 0, 64), Err(VersionError::Short));
         assert_eq!(check(Header::new(2, 0, 0), 2, 0, 64), Err(VersionError::Short));
         assert!(!desc(Header::new(MSG_MAJOR, MSG_MINOR, MSG_MIN_SIZE - 1)).well_formed());
-        assert!(req(Header::new(SPAWN_REQ_MAJOR, 0, SPAWN_REQ_SIZE - 8)).check_shape().is_err());
+        assert!(req(Header::new(SPAWN_REQ_MAJOR, 0, SPAWN_REQ_SIZE - 8)).check_header(32, 256 * 1024).is_err());
         assert!(!startup(Header::new(STARTUP_MAJOR, 0, STARTUP_BLOCK_SIZE - 4), 0));
         assert!(StartupBlock::from_bytes(&[0u8; STARTUP_BLOCK_SIZE - 1]).is_none(), "fewer bytes than its fields");
     }
@@ -2228,9 +2670,11 @@ mod version_header {
     fn a_newer_minor_is_read() {
         assert_eq!(check(Header::new(2, 7, 96), 2, 0, 64), Ok(()));
         assert!(desc(Header::new(MSG_MAJOR, MSG_MINOR + 1, MSG_MIN_SIZE + 8)).well_formed());
-        assert!(req(Header::new(SPAWN_REQ_MAJOR, SPAWN_REQ_MINOR + 1, SPAWN_REQ_SIZE + 16)).check_shape().is_ok());
+        assert!(req(Header::new(SPAWN_REQ_MAJOR, SPAWN_REQ_MINOR + 1, SPAWN_REQ_SIZE + 16)).check_header(32, 256 * 1024).is_err());
+        assert!(req(Header::new(SPAWN_REQ_MAJOR, SPAWN_REQ_MINOR + 1, SPAWN_REQ_SIZE)).check_header(32, 256 * 1024).is_ok());
         assert!(startup(Header::new(STARTUP_MAJOR, STARTUP_MINOR + 1, STARTUP_BLOCK_SIZE + 8), 8));
-        assert!(desc(MSG_VERSION).well_formed() && req(SPAWN_REQ_VERSION).check_shape().is_ok());
+        assert!(!startup(Header::new(STARTUP_MAJOR, STARTUP_MINOR + 1, STARTUP_BLOCK_SIZE + 8), 0), "a region shorter than its size");
+        assert!(desc(MSG_VERSION).well_formed() && req(SPAWN_REQ_VERSION).check_header(32, 256 * 1024).is_ok());
         assert!(startup(STARTUP_VERSION, 0));
     }
 
@@ -2282,13 +2726,13 @@ mod reservations {
     use azos_abi::mobility;
     use core::sync::atomic::Ordering::Relaxed;
 
-    /// Kinds 13..=15 are named and decode to nothing; class 3 of `Domain` is
-    /// reserved and the classes in use are not.
+    /// Kinds 13..=15 decode to nothing (14 is free, 15 the escape); class 3 of `Domain` and class 2 of
+    /// `MemObj` are reserved and the classes in use are not.
     ///
-    /// **Canary.** `reserved-domain-class-live-canary`: class 3 is not reserved.
+    /// **Canary.** `reserved-domain-class-live-canary`: neither class is reserved.
     #[test]
     fn reserved_kinds_and_the_spare_domain_class_are_refused() {
-        assert_eq!([reserved_kind::NODE, reserved_kind::INPUT_SYNTH, reserved_kind::SEALED], [13, 14, 15]);
+        assert_eq!([reserved_kind::NODE, reserved_kind::ESCAPE], [13, 15]);
         for k in 13..=15 {
             assert_eq!(CapKind::from_raw(k), None, "kind {k}");
             for class in 0..CapType::CLASSES {
@@ -2298,9 +2742,114 @@ mod reservations {
         let spare = CapType::new(CapKind::Domain, reserved_class::DOMAIN_SPARE);
         assert!(spare.is_reserved());
         assert_eq!(CapType::from_raw(spare.raw()), Some(spare), "it decodes, and the tables refuse to hold it");
+        let sealed = CapType::new(CapKind::MemObj, reserved_class::SEALED);
+        assert_eq!((sealed.raw(), sealed.is_reserved()), (34, true));
+        assert_eq!(CapType::from_raw(sealed.raw()), Some(sealed), "it decodes, and the tables refuse to hold it");
         for raw in 0u8..64 {
-            if raw != spare.raw() {
+            if raw != spare.raw() && raw != sealed.raw() {
                 assert!(CapType::from_raw(raw).is_none_or(|t| !t.is_reserved()), "raw {raw}");
+            }
+        }
+    }
+
+    /// The slot flag is served, and the opcodes it is for are the ones whose
+    /// entry names a capability: every one that reads a handle word, and the
+    /// two that read a partition's badge.
+    #[test]
+    fn slot_flag_is_for_capabilities() {
+        use azos_abi::io_ring as r;
+        assert_eq!((r::OP_DOMAIN_WAIT, r::SQE_F_SLOT), (25, 1 << 2));
+        assert_eq!(r::SQE_F_KNOWN, r::SQE_F_LINK | r::SQE_F_FIXED | r::SQE_F_SLOT);
+        for op in r::OP_NOP..=r::OP_DOMAIN_WAIT {
+            let fields = r::sqe_fields(op, false);
+            let handle = fields & r::SQE_HANDLE == r::SQE_HANDLE && fields != r::SQE_FIELDS_ALL && op != r::OP_TIMER;
+            let badge = matches!(op, r::OP_BLOCK_READ | r::OP_BLOCK_WRITE);
+            assert_eq!(r::names_cap(op), handle || badge, "opcode {op}");
+        }
+        assert!(!r::names_cap(r::OP_BUF_PROVIDE));
+    }
+
+    /// The handover message flag takes a bit no other message flag has, the
+    /// schema id sits in the first inline word, and a task may not send the
+    /// flag.
+    ///
+    /// **Canary.** `msg-handover-known-canary`: the flag is one a task sends.
+    #[test]
+    fn handover_flag_is_not_sendable() {
+        use azos_abi::ipc_msg::{HANDOVER_SCHEMA_WORD, MSG_BADGED, MSG_HANDOVER, MSG_KEEP, MSG_LATE, MSG_MORE, MSG_SEND_FLAGS};
+        assert_eq!((MSG_HANDOVER, HANDOVER_SCHEMA_WORD), (1 << 1, 0));
+        assert_eq!(MSG_HANDOVER & (MSG_KEEP | MSG_BADGED | MSG_MORE | MSG_LATE), 0);
+        assert_eq!(MSG_SEND_FLAGS, MSG_KEEP, "a send names no handover");
+    }
+
+    /// The retain attribute takes the bit after the three served ones and
+    /// stays inside the attribute field; no creation word may carry it.
+    ///
+    /// **Canary.** `memobj-retain-known-canary`: the attribute is known.
+    #[test]
+    fn retain_attribute_is_not_known() {
+        use azos_abi::syscall_nr::{
+            SHM_ATTR_KNOWN, SHM_ATTR_NO_KERNEL_MAP, SHM_ATTR_RETAIN, SHM_ATTR_SWAPPABLE, SHM_ATTR_VOLATILE, SHM_CREATE_ATTR_SHIFT,
+        };
+        assert_eq!(SHM_ATTR_RETAIN, 1 << 4);
+        assert!(SHM_ATTR_RETAIN < 0x100, "inside the eight bits of 23:16");
+        assert_eq!(SHM_CREATE_ATTR_SHIFT, 16);
+        assert_eq!(SHM_ATTR_KNOWN, SHM_ATTR_SWAPPABLE | SHM_ATTR_NO_KERNEL_MAP | SHM_ATTR_VOLATILE);
+        assert_eq!(SHM_ATTR_KNOWN & SHM_ATTR_RETAIN, 0);
+    }
+
+    /// The handover op has its number and its three requests; each request
+    /// takes the one argument it names, any other value or word is refused.
+    ///
+    /// **Canary.** `handover-unused-word-canary`: a word past `w1` decodes.
+    #[test]
+    fn handover_words_decode_strictly() {
+        use azos_abi::invoke::{op, HandoverReq as R, CLASS_ADMIN, DOMAIN_HANDOVER, HANDOVER_COMMIT, HANDOVER_QUIESCE, HANDOVER_ROLLBACK};
+        use azos_abi::ipc_msg::MSG_WORDS_MAX;
+        assert_eq!(DOMAIN_HANDOVER, op(CapKind::Domain, CLASS_ADMIN, 55));
+        assert_eq!([HANDOVER_QUIESCE, HANDOVER_COMMIT, HANDOVER_ROLLBACK], [1, 2, 3]);
+        let words = |a: u64, b: u64| {
+            let mut w = [0u64; MSG_WORDS_MAX];
+            (w[0], w[1]) = (a, b);
+            w
+        };
+        assert_eq!(R::decode(&words(1, 7)), Some(R::Quiesce { deadline_ns: 7 }));
+        assert_eq!(R::decode(&words(2, 9)), Some(R::Commit { schema_id: 9 }));
+        assert_eq!(R::decode(&words(3, 0)), Some(R::Rollback));
+        for (a, b) in [(0, 0), (0, 1), (1, 0), (2, 0), (3, 1), (4, 1), (u64::MAX, 1)] {
+            assert_eq!(R::decode(&words(a, b)), None, "request {a} argument {b}");
+        }
+        for word in 2..MSG_WORDS_MAX {
+            let mut w = words(3, 0);
+            w[word] = 1;
+            assert_eq!(R::decode(&w), None, "word {word}");
+        }
+    }
+
+    /// The restrict op's words: a mask, one flag and, with it, the list's
+    /// address and length; any other bit or word is refused.
+    ///
+    /// **Canary.** `ring-restrict-unused-bit-canary`: an unused bit decodes.
+    #[test]
+    fn restrict_words_refuse_unused_bits() {
+        use azos_abi::invoke::{op, RingRestrict, CLASS_CTL, QUEUE_RING_RESTRICT, RING_RESTRICT_F_SLOTS};
+        use azos_abi::ipc_msg::MSG_WORDS_MAX;
+        assert_eq!(QUEUE_RING_RESTRICT, op(CapKind::Queue, CLASS_CTL, 6));
+        let mut w = [0u64; MSG_WORDS_MAX];
+        assert_eq!(RingRestrict::decode(&w), Some(RingRestrict { allowed: 0, slots: false, list: 0, count: 0 }), "zero allows nothing");
+        w[0] = u64::MAX;
+        w[1] = RING_RESTRICT_F_SLOTS;
+        (w[2], w[3]) = (0x1000, 3);
+        assert_eq!(RingRestrict::decode(&w), Some(RingRestrict { allowed: u64::MAX, slots: true, list: 0x1000, count: 3 }));
+        for flags in [0, RING_RESTRICT_F_SLOTS] {
+            for word in 1..MSG_WORDS_MAX {
+                for bit in [0, 1, 63] {
+                    let mut w = [0u64; MSG_WORDS_MAX];
+                    w[1] = flags;
+                    w[word] |= 1 << bit;
+                    let ok = word == 1 && bit == 0 || flags != 0 && matches!(word, 2 | 3);
+                    assert_eq!(RingRestrict::decode(&w).is_some(), ok, "flags {flags} word {word} bit {bit}");
+                }
             }
         }
     }
@@ -2357,7 +2906,7 @@ mod reservations {
     /// **Canary.** `ring-tail-ignored-canary`: a set tail reads as zero.
     #[test]
     fn the_ring_tail_is_reserved_and_the_old_layout_is_unchanged() {
-        assert_eq!((TAIL, RING_LAYOUT_SIZE, IO_RING_MIN_SIZE, IO_RING_MINOR), (3672, 3696, 3672, 1));
+        assert_eq!((TAIL, RING_LAYOUT_SIZE, IO_RING_MIN_SIZE, IO_RING_MINOR), (3672, 3952, 3952, 8));
         let t = RingTail {
             batch_seq: Default::default(),
             principal_tag: Default::default(),
@@ -2376,5 +2925,83 @@ mod reservations {
         t.replay.store(0, Relaxed);
         t.reserved.store(1, Relaxed);
         assert!(!t.is_zero(), "reserved");
+    }
+}
+
+#[cfg(test)]
+mod native_names {
+    use std::fs;
+    use std::path::Path;
+
+    fn sources(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                sources(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push(p);
+            }
+        }
+    }
+
+    fn code_words(line: &str) -> Vec<String> {
+        let code = line.split("//").next().unwrap_or("");
+        let mut word = String::new();
+        let mut words = Vec::new();
+        let mut in_str = false;
+        for c in code.chars().chain(" ".chars()) {
+            if c == '"' {
+                in_str = !in_str;
+            } else if !in_str && (c.is_alphanumeric() || c == '_') {
+                word.push(c);
+            } else if !word.is_empty() {
+                words.push(core::mem::take(&mut word));
+            }
+        }
+        words
+    }
+
+    /// The native ABI names no Linux or POSIX item; the personality's own crate holds them.
+    /// Only the personality id the native ABI names every personality by stays (`PersonalityId::LINUX`).
+    #[test]
+    fn abi_names_no_linux_item() {
+        let mut files = Vec::new();
+        sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../crates/core/abi/src"), &mut files);
+        assert!(files.len() > 20, "the scan found no sources");
+        let mut hits = Vec::new();
+        for f in files {
+            let text = fs::read_to_string(&f).unwrap();
+            for (n, line) in text.lines().enumerate() {
+                for w in code_words(line) {
+                    let l = w.to_ascii_lowercase();
+                    let leak = l.contains("linux") || l.contains("posix") || l.starts_with("lx_") || l.ends_with("_lx");
+                    if leak && !(f.ends_with("personality.rs") && w == "LINUX") {
+                        hits.push(format!("{}:{}: {w}", f.file_name().unwrap().to_string_lossy(), n + 1));
+                    }
+                }
+            }
+        }
+        assert!(hits.is_empty(), "Linux-shaped names in the native ABI: {hits:?}");
+    }
+}
+
+#[cfg(test)]
+mod block_sector {
+    use azos_abi::io_ring::{sqe_fields, SqEntry, OP_BLOCK_READ, OP_BLOCK_WRITE, OP_CANCEL, OP_FILE_READ, SQE_ADDR, SQE_P0, SQE_P1, SQE_P3};
+
+    /// **Canary.** A sector read from `addr` and `reg` alone cuts every read past 2 TiB.
+    #[test]
+    fn block_sector_spans_64_bits() {
+        let e = SqEntry { addr: 0x2222, reg: 0x1111, param3: 0xCAFE_0007, ..SqEntry::default() };
+        assert_eq!(e.block_sector(), 0xCAFE_0007_1111_2222);
+        assert_eq!(SqEntry::default().block_sector(), 0);
+        for op in [OP_BLOCK_READ, OP_BLOCK_WRITE] {
+            assert_ne!(sqe_fields(op, false) & SQE_P3, 0, "{op}");
+        }
+        let f = SqEntry { param0: 0x1111_2222, param3: 0x3333_4444, ..SqEntry::default() };
+        assert_eq!((f.handle(), SqEntry::handle_halves(f.handle())), (0x3333_4444_1111_2222, (f.param0, f.param3)));
+        assert_ne!(sqe_fields(OP_FILE_READ, false) & SQE_P3, 0, "a file read names its handle whole");
+        assert_ne!(sqe_fields(OP_FILE_READ, false) & SQE_ADDR, 0, "a file read names its place word");
+        assert_eq!(sqe_fields(OP_CANCEL, false), SQE_P0 | SQE_P1, "a cancel reads its 64-bit tag and nothing else");
     }
 }

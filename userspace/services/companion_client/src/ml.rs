@@ -98,7 +98,7 @@ pub fn verdict_of(outcome: MlOutcome) -> crate::behave::Ml {
 
 use azos_abi::cap::CapPerms;
 use azos_abi::error::Status;
-use azos_abi::ipc_msg::{CAP_MODE_DUP, CAP_MODE_MOVE};
+use azos_abi::ipc_msg::{CAP_MODE_DUP, CAP_MODE_MOVE, CAP_MODE_SAME_RIGHTS};
 use azos_devif::infer::{Done, Tensor, HINT_NONE};
 use azos_devif::{outcome, Cap, IdlError, IdlResult, InferCall, InferClient, MsgDesc, Out, Transport};
 
@@ -178,7 +178,7 @@ impl<T: Transport> Transport for Lending<T> {
     fn call(&self, msg: &mut MsgDesc) -> IdlResult {
         let n = (msg.n_caps as usize).min(msg.caps.len());
         for (i, c) in msg.caps[..n].iter_mut().enumerate() {
-            if c.mode == CAP_MODE_MOVE {
+            if c.mode & !CAP_MODE_SAME_RIGHTS == CAP_MODE_MOVE {
                 c.mode = CAP_MODE_DUP;
                 c.rights = if i == 0 { INPUT_RIGHTS } else { OUTPUT_RIGHTS };
             }
@@ -285,6 +285,26 @@ pub fn infer_once<T: Transport, M: TensorMem>(
     match argmax3_bits(logits) {
         Some(class) if class < CLASSES => Attempt { outcome: MlOutcome::Verdict(class), why: Why::Served, done, logits },
         _ => Attempt::missing(MlOutcome::Malformed, Why::BadLogits),
+    }
+}
+
+/// What a waiting call does with the helper's flag and the time left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Poll {
+    Take,
+    Late,
+    Wait(u64),
+}
+
+/// The deadline decides before the flag: a reply seen after it is `Late`, the stop is already chosen and the
+/// readings it answers are older than the budget.
+pub fn poll(done: u32, seq: u32, left_ns: u64) -> Poll {
+    if left_ns == 0 {
+        Poll::Late
+    } else if done == seq {
+        Poll::Take
+    } else {
+        Poll::Wait(left_ns)
     }
 }
 

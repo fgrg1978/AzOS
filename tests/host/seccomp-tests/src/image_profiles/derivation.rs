@@ -48,6 +48,16 @@ fn gateway_handshake_interfaces() {
 }
 
 #[test]
+fn zenoh_derive_uses_invoke() {
+    use azos_abi::invoke::{op_class, op_kind, ENDPOINT_DERIVE};
+    use azos_abi::syscall_nr::{SYS_CAP_DERIVE, SYS_INVOKE};
+    let filter = image_filter(row("ZENOHD.ELF"));
+    assert_eq!(filter.verdict(SYS_INVOKE as u16), FilterVerdict::Allow);
+    assert_eq!(filter.verdict(SYS_CAP_DERIVE as u16), FilterVerdict::Deny);
+    assert_eq!(filter.op_verdict(op_kind(ENDPOINT_DERIVE), op_class(ENDPOINT_DERIVE)), FilterVerdict::Allow);
+}
+
+#[test]
 fn abichild_rekey_filter() {
     use azos_abi::syscall_nr::{SYS_CAP_INFO, SYS_IPC_CALL};
     let row = row("ABICHILD.ELF");
@@ -61,12 +71,57 @@ fn abichild_rekey_filter() {
 
 #[test]
 fn process_rekey_syscalls() {
-    let (_, files) = sources_of("ABITEST.ELF");
-    let adapter = files.iter().find(|(path, _)| *path == "crates/core/libsys/src/rand.rs").unwrap();
-    let (calls, ops) = derive_files("process random", Lang::Rust, std::slice::from_ref(adapter));
-    let nrs = numbers();
-    assert_eq!(calls, BTreeSet::from([nrs["SYS_CAP_INFO"], nrs["SYS_IPC_CALL"]]));
+    let adapter = src!("crates/core/libsys/src/rand.rs");
+    let (rekey, ops) = derive_files("adapter", Lang::Rust, &[adapter]);
+    let n = numbers();
+    assert_eq!(rekey, BTreeSet::from([n["SYS_CAP_INFO"], n["SYS_IPC_CALL"]]));
     assert!(ops.is_empty());
+    for src in ["sys::rand::fill_any(out)", "azos_libsys :: rand :: fill(out)", "sys::r#rand::r#fill(out)"] {
+        assert_eq!(derive_files("draw", Lang::Rust, &[("draw.rs", src)]), (rekey.clone(), BTreeSet::new()));
+    }
+    assert!(rekey.is_subset(&derive("ABICHILD.ELF")));
+    assert!(derive_files("init", Lang::Rust, &[("init.rs", "sys::rand::init(slot)")]).0.is_empty());
+}
+
+#[test]
+#[should_panic(expected = "unknown libsys module `nuevo_modulo`")]
+fn unknown_module_panics() {
+    derive_files("T", Lang::Rust, &[("t.rs", "sys::nuevo_modulo::f()")]);
+}
+
+#[test]
+fn unknown_crate_module_panics() {
+    let panic = std::panic::catch_unwind(|| {
+        derive_files("T", Lang::Rust, &[("t.rs", "azos_libsys :: nuevo_modulo :: f()")])
+    }).expect_err("the scanner skipped nuevo_modulo");
+    assert!(panic.downcast_ref::<String>().unwrap().contains("unknown libsys module `nuevo_modulo`"));
+}
+
+#[test]
+fn libsys_modules_classified() {
+    let classified = |module: &str| {
+        assert_ne!(TYPED_MODULES.contains(&module), NON_ISSUING_MODULES.contains(&module),
+            "classify libsys module `{module}` in exactly one list");
+    };
+    let root = lex(LIBSYS[0], false);
+    for pair in idents(&root).windows(2) {
+        if pair[0].1 == "mod" {
+            classified(pair[1].1);
+        }
+    }
+    for entry in std::fs::read_dir(repo_root().join("crates/core/libsys/src")).unwrap() {
+        let path = entry.unwrap().path();
+        let module = if path.is_dir() {
+            path.file_name().unwrap().to_str().unwrap()
+        } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+            path.file_stem().unwrap().to_str().unwrap()
+        } else {
+            continue;
+        };
+        if module != "lib" {
+            classified(module);
+        }
+    }
 }
 
 /// `DEV_REACH` describes every public function of `libsys::dev`, and
@@ -147,6 +202,21 @@ fn the_scanner_reproduces_the_hand_verified_sets() {
     assert!(derive("ABITEST.ELF").contains(&999));
 }
 
+/// A socket returned as a word is consumed. Leaving the success arm by any other path can drop it.
+#[test]
+fn datagram_handle_returned_as_word() {
+    use azos_abi::syscall_nr::{SYS_CAP_CLOSE, SYS_CAP_INFO, SYS_INVOKE};
+    for (arm, closes) in [("return socket.into_raw();", false), ("if keep { return socket.into_raw(); }", true)] {
+        let src = format!("fn open() {{ if let Ok(socket) = sys::net::datagram(at) {{ {arm} }} }}");
+        let (calls, _) = derive_files("TYPED.ELF", Lang::Rust, &[("typed.rs", &src)]);
+        let mut expected = BTreeSet::from([SYS_CAP_INFO as u16, SYS_INVOKE as u16]);
+        if closes {
+            expected.insert(SYS_CAP_CLOSE as u16);
+        }
+        assert_eq!(calls, expected, "{src}");
+    }
+}
+
 /// **A typed call is followed through its module's body.** A
 /// `sys::MODULE::NAME(..)` call issues what that function names, not
 /// nothing (the scanner once matched only `sys::NAME`); a call that hands
@@ -171,6 +241,47 @@ fn a_typed_call_is_followed_through_its_module() {
     let (calls, ops) = derive_files("TYPED.ELF", Lang::Rust, &[("typed.rs", src)]);
     assert_eq!(calls, set(&[nr::SYS_CAP_INFO, nr::SYS_INVOKE, nr::SYS_CAP_CLOSE]));
     assert_eq!(ops, [azos_abi::invoke::NODE_OPENAT].into_iter().collect());
+}
+
+/// **A foreign-ABI call is followed into `azos_lx_sys`.** The calls left libsys
+/// for their own crate; a program that makes them still gets their numbers.
+///
+/// **Canary.** Drop `azos_lx_sys::` from the scanner's qualifiers: red.
+#[test]
+fn lx_sys_calls_are_followed() {
+    use azos_abi::syscall_nr as nr;
+    let set = |v: &[u64]| v.iter().map(|&n| n as u16).collect::<BTreeSet<u16>>();
+    let src = "fn f() { let _ = azos_lx_sys::foreign_fork(); let _ = azos_lx_sys::foreign_entry(0); }";
+    let (calls, _) = derive_files("FOREIGN.ELF", Lang::Rust, &[("foreign.rs", src)]);
+    assert_eq!(calls, set(&[nr::SYS_FOREIGN_FORK, nr::SYS_FOREIGN_ENTRY]));
+    let src = "fn f(fr: *const azos_lx_sys::foreign_abi::ForeignFrame) { unsafe { azos_lx_sys::foreign_resume(fr) }; }";
+    let (calls, _) = derive_files("FOREIGN.ELF", Lang::Rust, &[("foreign.rs", src)]);
+    assert_eq!(calls, set(&[nr::SYS_FOREIGN_RESUME]));
+    let src = "fn f() { let _ = azos_lx_sys::futex_pi_name(1); }";
+    let (calls, _) = derive_files("FOREIGN.ELF", Lang::Rust, &[("foreign.rs", src)]);
+    assert_eq!(calls, set(&[nr::SYS_FUTEX_WAKE]));
+    let src = "fn f() { let _ = azos_lx_sys::domain_child_cap(1); }";
+    let (calls, ops) = derive_files("FOREIGN.ELF", Lang::Rust, &[("foreign.rs", src)]);
+    assert_eq!(calls, set(&[nr::SYS_INVOKE]));
+    assert!(ops.contains(&azos_abi::invoke::DOMAIN_CHILD_CAP));
+}
+
+/// **A POSIX-layer call is followed into `azos_posix_compat`.** The handle
+/// calls left libsys: relibc and the Linux runtime name them qualified, and
+/// their ops are what the profile of those images allows.
+///
+/// **Canary.** Drop the `azos_posix_compat::` branch of the scanner: red.
+#[test]
+fn compat_calls_are_followed() {
+    use azos_abi::{invoke as op, syscall_nr as nr};
+    let src = "fn f(h: usize, b: &mut [u8]) { azos_posix_compat::file_read_typed(h, b); }";
+    let (calls, ops) = derive_files("RELIBC.ELF", Lang::Rust, &[("fs.rs", src)]);
+    assert!(calls.contains(&(nr::SYS_INVOKE as u16)));
+    assert!(ops.contains(&op::NODE_READ));
+    let src = "fn f(d: usize) { let _ = azos_posix_compat::mkdir_at(d, b\"x\"); }";
+    let (calls, ops) = derive_files("RELIBC.ELF", Lang::Rust, &[("fs.rs", src)]);
+    assert!(calls.contains(&(nr::SYS_INVOKE as u16)));
+    assert!(ops.contains(&op::NODE_MKDIRAT), "mkdir_at issues NODE_MKDIRAT through libsys fs");
 }
 
 /// **Every shape of a held handle and of a typed call is seen:** a
@@ -240,12 +351,12 @@ fn every_image_the_disk_ships_has_a_profile_and_nothing_else_does() {
     assert_eq!(scanned, shipped, "this suite's SOURCES vs the Makefile's image recipe");
 }
 
-/// A third-party image's row (BusyBox, never in the base
-/// image, its source not in this tree) lists only native numbers the
+/// A third-party image's row (never in the base image, linked
+/// with an external toolchain) lists only native numbers the
 /// Linux personality's table can reach, names no base image, and is a
 /// Linux row's: no number outside what translation reaches can be in it.
 ///
-/// **Canary.** Add `SYS_SPAWN_EX` to `BUSYBOX.ELF`'s row: red.
+/// **Canary.** Add `SYS_SPAWN_EX` to `LXTHR.ELF`'s row: red.
 #[test]
 fn a_third_party_row_lists_only_what_the_personality_reaches() {
     let mut reach: BTreeSet<u16> = azos_linux_abi::TABLE.iter().flat_map(|e| e.native.iter().copied()).collect();
@@ -272,7 +383,7 @@ fn a_third_party_row_lists_only_what_the_personality_reaches() {
 fn native_rows_within_package_bounds() {
     use azos_abi::invoke::{op_class, op_kind};
     use azos_abi::syscall_nr as nr;
-    let pkg = package_profile("PKG.ELF", NO_IFACES);
+    let pkg = crate::package_images::whole_profile("PKG.ELF", NO_IFACES);
     let pkg_filter = image_filter(&pkg);
     let mut names: BTreeSet<&str> = IMAGE_PROFILES.iter().chain(THIRDPARTY_PROFILES).map(|p| p.image).collect();
     assert!(!THIRDPARTY_NATIVE_PROFILES.is_empty());
@@ -292,6 +403,50 @@ fn native_rows_within_package_bounds() {
     }
 }
 
+/// A program that links `azos_ualloc` sleeps on a futex when its allocator lock is contended: its sources scan
+/// `native.rs`, and its row lists both futex calls, so contention never kills it.
+///
+/// **Canary.** Drop `SYS_FUTEX_WAKE` from `MCPD.ELF`'s row: red, naming it.
+#[test]
+fn ualloc_users_list_futex() {
+    use azos_abi::syscall_nr as nr;
+    fn manifests(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() && p.file_name().is_some_and(|n| n != "target") {
+                manifests(&p, out);
+            } else if p.file_name().is_some_and(|n| n == "Cargo.toml") {
+                out.push(p);
+            }
+        }
+    }
+    let root = normalize(repo_root());
+    let mut all = vec![];
+    manifests(&root.join("userspace"), &mut all);
+    let users: Vec<_> = all
+        .iter()
+        .filter(|m| std::fs::read_to_string(m).unwrap().lines().any(|line| line.split_once('=').is_some_and(|(key, _)| key.trim() == "azos_ualloc")))
+        .map(|m| m.parent().unwrap().strip_prefix(&root).unwrap().to_string_lossy().into_owned())
+        .filter(|dir| dir != "userspace/lib/ualloc")
+        .collect();
+    assert!(users.len() >= 4, "{users:?}");
+    for dir in users {
+        let main = format!("{dir}/src/main.rs");
+        let &(image, _, files) = SOURCES
+            .iter()
+            .find(|s| s.2.iter().any(|f| f.0 == main))
+            .unwrap_or_else(|| panic!("{dir} links azos_ualloc and no image row scans {main}"));
+        assert!(
+            files.iter().any(|f| f.0 == "userspace/lib/ualloc/src/native.rs"),
+            "{image}: links azos_ualloc but its sources omit native.rs"
+        );
+        let p = profile_named(image.as_bytes()).unwrap_or_else(|| panic!("{image} has no row"));
+        for n in [nr::SYS_FUTEX_WAIT, nr::SYS_FUTEX_WAKE] {
+            assert!(p.syscalls.contains(&(n as u16)), "{image}: its allocator lock sleeps on futex call {n}");
+        }
+    }
+}
+
 /// `HELLOC.ELF` (`userspace/tests/relibc/hello.c`) lists exactly what
 /// relibc's startup, heap, console stdio and exit reach, on every ISA.
 ///
@@ -302,13 +457,13 @@ fn helloc_row_is_exact() {
     let p = profile_named(b"HELLOC.ELF").expect("HELLOC.ELF row");
     let got: BTreeSet<u16> = p.syscalls.iter().copied().collect();
     let want: BTreeSet<u16> = [
-        nr::SYS_EXIT, nr::SYS_INVOKE, nr::SYS_CAP_INFO, nr::SYS_MO_MAP, nr::SYS_GETPID,
+        nr::SYS_EXIT, nr::SYS_INVOKE, nr::SYS_CAP_INFO, nr::SYS_MO_MAP,
         nr::SYS_FUTEX_WAKE,
-        nr::SYS_THREAD_CREATE, nr::SYS_FUTEX_WAIT,
     ].into_iter().map(|n| n as u16).collect();
     assert_eq!(got, want, "HELLOC.ELF's calls");
     assert_eq!(p.syscalls.len(), want.len(), "HELLOC.ELF lists a call twice");
-    assert_eq!(p.ops, &[azos_abi::invoke::LOG_CONSOLE_WRITE][..], "HELLOC.ELF's ops");
+    use azos_abi::invoke::{DOMAIN_LABEL, DOMAIN_SET_THREAD_POINTER, LOG_CONSOLE_WRITE};
+    assert_eq!(p.ops, &[LOG_CONSOLE_WRITE, DOMAIN_LABEL, DOMAIN_SET_THREAD_POINTER][..], "HELLOC.ELF's ops");
     assert!(locked_compatible(p) && !profile_can_fork(p), "HELLOC.ELF cannot fork");
 }
 
@@ -465,6 +620,17 @@ fn a_libsys_fn_handed_over_by_name_is_followed() {
     assert!(nrs.contains(&n["SYS_YIELD"]), "{nrs:?}");
 }
 
+/// **No native program lists the process id call** but the two benchmarks, which time its refusal, and the two images that
+/// check it is refused. Mutant `native-row-asks-for-its-id`.
+#[test]
+fn process_id_is_foreign_only() {
+    let id = azos_abi::syscall_nr::SYS_GETPID as u16;
+    let native: Vec<&str> = IMAGE_PROFILES.iter()
+        .filter(|p| p.syscalls.contains(&id) && !p.syscalls.contains(&(azos_abi::syscall_nr::SYS_FOREIGN_RESUME as u16)))
+        .map(|p| p.image).collect();
+    assert_eq!(native, ["SYSTEST.ELF", "LATBENCH.ELF", "ABITEST.ELF", "VSBENCH.ELF"]);
+}
+
 /// **Complete.** Each row allows every call its binary issues.
 #[test]
 fn every_image_profile_allows_every_call_its_binary_issues() {
@@ -592,6 +758,18 @@ fn each_image_profile_lists_exactly_the_op_classes_its_binary_uses() {
         }
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// **Only the toolbox swaps.** `NODE_SWAP_ON` and `NODE_SWAP_OFF` sit in the admin class of `Node`; no other image lists it, and the toolbox lists it because `swapon` and `swapoff` use it.
+///
+/// **Canary.** Add `NODE_SWAP_ON` to another image's `ops`: red, naming it.
+#[test]
+fn only_toolbox_lists_swap_ops() {
+    use azos_abi::invoke::{op_class, op_kind, NODE_SWAP_OFF, NODE_SWAP_ON};
+    assert_eq!((op_kind(NODE_SWAP_ON), op_class(NODE_SWAP_ON)), (op_kind(NODE_SWAP_OFF), op_class(NODE_SWAP_OFF)));
+    let (k, c) = (op_kind(NODE_SWAP_ON), op_class(NODE_SWAP_ON));
+    let lists: Vec<&str> = IMAGE_PROFILES.iter().filter(|p| image_filter(p).op_listed(k, c)).map(|p| p.image).collect();
+    assert_eq!(lists, ["TOOLBOX.ELF"]);
 }
 
 /// **Exact.** Each row allows nothing its binary does not issue.

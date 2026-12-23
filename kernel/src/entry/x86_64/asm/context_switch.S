@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 // `old` (rdi) is null when the outgoing task is gone. TaskContext is at offset 0 of Task.
-// A store is not reordered with older stores, so clearing `context_saving` needs no fence.
+// A store is not reordered with older stores and a CR3 write serializes, so clearing `context_saving` needs no fence.
 // Incoming FP loads on the way back to ring 3. A #NM trap could expose the previous task (LazyFP).
 // CR3 bit 63 is no-flush. A read never returns it. `task_satp` 0 keeps the live root. Publish AZOS_HART_CR3 before the write.
 // The kernel half is in every PML4. `tp` is scheduler bookkeeping (the CPU id is in GS).
@@ -54,7 +54,6 @@ context_switch:
     movq %rax, CTX_PC(%rdi)
     leaq 8(%rsp), %rax               // Saved RSP is the one after this return.
     movq %rax, CTX_SP(%rdi)
-    movb $0, TASK_CTX_SAVING_OFFSET(%rdi)
 
 restore_new_task:
     movq CTX_RBX(%rsi), %rbx
@@ -96,6 +95,11 @@ ctx_pt_switch:
 1:
     movq %rcx, %cr3
 ctx_skip_pt_switch:
+    // Release old only once this CPU is off its root: another CPU may then run it, end it and free that root.
+    testq %rdi, %rdi
+    jz 2f
+    movb $0, TASK_CTX_SAVING_OFFSET(%rdi)
+2:
 .if CET_IBT
     // `jmp *%rax` would #CP: the landing site has no ENDBR64. `ret` is not tracked.
     // The word at RSP-8 already holds this address, or is a new task's first unused stack word. No red zone.

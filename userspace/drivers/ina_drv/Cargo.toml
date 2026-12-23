@@ -42,3 +42,4 @@ panic = "abort"
 [package.metadata.azos]
 topology = true
 depends = "BOARD_IO"
+check_variants = ["az"]

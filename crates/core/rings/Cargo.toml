@@ -9,7 +9,11 @@ description = "The ring shapes: Queue (SPSC, backpressured, every item consumed 
 [dependencies]
 azos_abi = { workspace = true }
 
+# What a crate inside the std build graph (azos_stdrt) names core by; unused outside it.
+core = { version = "1.0.0", optional = true, package = "rustc-std-workspace-core" }
+
 [features]
+rustc-dep-of-std = ["core", "azos_abi/rustc-dep-of-std"]
 # Kconfig EFFECT_FRESHNESS: the kernel's stamp on a published sample (`stamp.rs`,
 # `BytesProducer::push_stamped`). Off: neither is compiled.
 stamp = []
@@ -36,8 +40,14 @@ canary-record-unordered = []
 canary-record-pending-empty = []
 # The record test hook fires for a read of any region, not the one it was set for.
 canary-hook-any-region = []
+# A record producer takes its slot whoever holds it or already took it.
+canary-record-steal = []
+# A dropped record's index is not marked, so the reader waits for it.
+canary-record-void-unmarked = []
 # The record handover numbers the copies from 0.
 canary-record-renumber = []
+# The record reader keeps the low byte of the CPU.
+canary-record-cpu-byte = []
 # A split region's segment starts where the rings before it end, not on its
 # boundary; and it has no header of its own.
 canary-record-segment-unaligned = []

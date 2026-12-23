@@ -12,8 +12,10 @@ impl ArchEntry for Entry {
     const PAGE_TABLES: &'static str = "x86-64 4-level page tables, 5 under LA57";
     /// COM1 is port I/O.
     const CONSOLE_MMIO: bool = false;
-    /// The IOAPIC loses an edge that arrives while its entry is masked, and the kernel's lines are edge.
-    const THREADS_KERNEL_LINES: bool = false;
+    /// The PCI and virtio lines are level and masked while they are served. The ISA ones (COM1, PS/2) are edge, which the IOAPIC loses
+    /// under a mask, and stay open instead (`IrqChip::loses_masked_edge`).
+    const THREADS_KERNEL_LINES: bool = true;
+    fn kernel_line_bottom_half(&self, line: u32) { crate::entry::x86_64::irq::kernel_line_bottom_half(line) }
 
     fn pre_console(&self, fw_table: usize, dt: Option<&azos_dtb::DtbInfo>) { crate::boot_hooks::pre_console(fw_table, dt) }
     fn trap_init(&self) { crate::boot_hooks::trap_init() }
@@ -91,11 +93,15 @@ impl ArchEntry for Entry {
     /// No broadcast TLB invalidate. A CPU that only runs kernel tasks never has its CR3 written by the switch, so it joins here.
     fn secondary_tlb_online(&self, cpu: usize) {
         // Runtime canary `x86-tlb-join-skip`: the scan bound only.
-        if canary!("x86-tlb-join-skip") {
-            azos_arch::tlb::note_hart_online(cpu);
-            return;
+        let joined = if canary!("x86-tlb-join-skip") {
+            azos_arch::tlb::note_hart_online(cpu)
+        } else {
+            azos_arch::tlb::join(cpu)
+        };
+        if !joined {
+            use azos_arch::{Cpu, ARCH};
+            ARCH.halt();
         }
-        azos_arch::tlb::join(cpu);
     }
 
     fn secondary_irq_init(&self, cpu: usize) {

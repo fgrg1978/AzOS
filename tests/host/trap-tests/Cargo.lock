@@ -122,6 +122,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cap_test_sync"
+version = "0.1.0"
+dependencies = [
+ "azos_common",
+ "azos_limits",
+ "azos_rings",
+]
+
+[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -189,6 +198,7 @@ version = "0.1.0"
 dependencies = [
  "azos_abi",
  "azos_decision",
+ "cap_test_sync",
 ]
 
 [[package]]

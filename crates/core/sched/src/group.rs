@@ -1,19 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Named by the leader's TID. The leader's slot outlives every other member and is the only one that posts the group's exit notice. A member posts none.
-//! `mm_lock` is outermost and waits by yielding, so it is never taken under a spinlock. Faults install entries by CAS and do not take it. `GROUPS` is a leaf: never under the pool lock, a capability table, or the futex table, and never from an interrupt.
+//! `mm_lock` is outermost and waits by yielding, so it is never taken under a spinlock. Faults install entries by CAS and do not take it. A group's entry lock (`GROUPS`) is a leaf: never under the pool lock, a capability table, or the futex table, and never from an interrupt.
+
+extern crate alloc;
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use azos_sync::pi_names::NAMES;
 use azos_sync::kmutex::{Mutex, MutexGuard};
-use azos_sync::spinlock::SpinLock;
 
+#[cfg(feature = "personality-linux")]
+use crate::exec_turn::ExecTurn;
+use crate::group_table::{Entry, GroupTable};
+#[cfg(feature = "personality-linux")]
+use crate::scheduler::Handed;
 use crate::task::MAX_TASKS;
 
 /// A create past it is refused (`Again`), never dropped.
-pub const GROUP_THREADS_MAX: u32 = azos_abi::syscall_nr::GROUP_THREADS_MAX as u32;
-pub const GROUPS_MAX: usize = azos_abi::syscall_nr::GROUPS_MAX as usize;
+pub const GROUP_THREADS_MAX: u32 = azos_limits::GROUP_THREADS_MAX as u32;
+pub const GROUPS_MAX: usize = azos_limits::GROUPS_MAX;
 
 /// 0: the task is its own process. The leader's entry holds its own TID while it has members.
 static LEAD: [AtomicU32; MAX_TASKS] = [const { AtomicU32::new(0) }; MAX_TASKS];
@@ -38,7 +44,6 @@ static CLEAR_TID: [AtomicU64; MAX_TASKS] = [const { AtomicU64::new(0) }; MAX_TAS
 /// Linux `set_robust_list` head, walked on exit. 0 is none. A clone starts without one.
 static ROBUST_HEAD: [AtomicU64; MAX_TASKS] = [const { AtomicU64::new(0) }; MAX_TASKS];
 
-#[derive(Clone, Copy)]
 struct Group {
     leader: u32,
     live: u32,
@@ -47,27 +52,85 @@ struct Group {
     code: i32,
     mm_owner: u32,
     mm_depth: u32,
-    /// 0: nobody. Other members end only themselves and none may join.
-    exec_by: u32,
-    /// The hand-over has started. The exec can no longer be abandoned.
-    handing: bool,
+    /// Under way: other members end only themselves and none may join.
+    #[cfg(feature = "personality-linux")]
+    exec: ExecTurn<NewImage>,
     /// Other members. 0 is free. Reclaim asks this list under the object table, which orders before `GROUPS`.
     members: [u32; GROUP_THREADS_MAX as usize],
 }
 
-const GROUP_FREE: Group = Group {
-    leader: 0,
-    live: 0,
-    exiting: false,
-    code: 0,
-    mm_owner: 0,
-    mm_depth: 0,
-    exec_by: 0,
-    handing: false,
-    members: [0; GROUP_THREADS_MAX as usize],
-};
+/// The new image, and how many threads its exec ends.
+#[cfg(feature = "personality-linux")]
+pub(crate) type NewImage = (alloc::boxed::Box<dyn Handed>, u32);
 
-static GROUPS: SpinLock<[Group; GROUPS_MAX]> = SpinLock::new([GROUP_FREE; GROUPS_MAX]);
+/// Without the Linux personality no thread execs: the turn is always idle.
+impl Group {
+    #[cfg(feature = "personality-linux")]
+    fn exec_idle(&self) -> bool {
+        self.exec.idle()
+    }
+
+    #[cfg(not(feature = "personality-linux"))]
+    fn exec_idle(&self) -> bool {
+        true
+    }
+
+    #[cfg(feature = "personality-linux")]
+    fn exec_waiter(&self, gone: u32) -> Option<u32> {
+        self.exec.waiter(gone)
+    }
+
+    #[cfg(not(feature = "personality-linux"))]
+    fn exec_waiter(&self, _gone: u32) -> Option<u32> {
+        None
+    }
+
+    #[cfg(feature = "personality-linux")]
+    fn exec_holds_image(&self) -> bool {
+        self.exec.holds_image()
+    }
+
+    #[cfg(not(feature = "personality-linux"))]
+    fn exec_holds_image(&self) -> bool {
+        false
+    }
+}
+
+impl Entry for Group {
+    const FREE: Group = Group {
+        leader: 0,
+        live: 0,
+        exiting: false,
+        code: 0,
+        mm_owner: 0,
+        mm_depth: 0,
+        #[cfg(feature = "personality-linux")]
+        exec: ExecTurn::NONE,
+        members: [0; GROUP_THREADS_MAX as usize],
+    };
+
+    fn leader(&self) -> u32 {
+        self.leader
+    }
+}
+
+static GROUPS: GroupTable<Group, MAX_TASKS, GROUPS_MAX, { GROUPS_MAX.div_ceil(64) }> = GroupTable::new();
+
+/// Under the lock of `leader`'s group, found through the slot that holds its TID.
+fn with_group<R>(leader: u32, f: impl FnOnce(usize, &mut Group) -> R) -> Option<R> {
+    if !any_groups() {
+        return None;
+    }
+    GROUPS.with(crate::scheduler::idx_for_tid(leader)?, leader, f)
+}
+
+/// The leader in slot `leader_idx` is a plain process again. Under the entry's lock: a create that finds no group forms the next one, and nothing here may land on it.
+fn dissolve_entry(gi: usize, e: &mut Group, leader_idx: usize) {
+    NAMES.dissolve(gi);
+    GROUPS.free(gi, e);
+    LEAD[leader_idx].store(0, Ordering::Release);
+    GROUPS_LIVE.fetch_sub(1, Ordering::Relaxed);
+}
 
 pub(crate) fn slot_reset(idx: usize) {
     if idx < MAX_TASKS {
@@ -75,6 +138,7 @@ pub(crate) fn slot_reset(idx: usize) {
         CLEAR_TID[idx].store(0, Ordering::Relaxed);
         ROBUST_HEAD[idx].store(0, Ordering::Relaxed);
         THREAD_ONLY[idx].store(false, Ordering::Relaxed);
+        GROUPS.reset(idx);
         NAMES.reset(idx as u32);
     }
 }
@@ -124,6 +188,14 @@ pub fn set_current_clear_tid(addr: u64) {
     }
 }
 
+/// The words the current task's old image named are gone with it.
+pub(crate) fn on_exec() {
+    if let Some(idx) = crate::scheduler::current_slot() {
+        CLEAR_TID[idx].store(0, Ordering::Release);
+        ROBUST_HEAD[idx].store(0, Ordering::Release);
+    }
+}
+
 pub fn set_current_robust_list(head: u64) {
     if let Some(idx) = crate::scheduler::current_slot() {
         ROBUST_HEAD[idx].store(head, Ordering::Release);
@@ -141,36 +213,42 @@ pub(crate) fn take_clear_tid(idx: usize) -> u64 {
 
 /// On `true` the caller must [`join`] or [`unadmit`].
 pub(crate) fn admit(leader: u32, leader_idx: usize) -> bool {
-    let mut g = GROUPS.lock();
-    if let Some(e) = g.iter_mut().find(|e| e.leader == leader) {
-        if e.live >= GROUP_THREADS_MAX || e.exiting || e.exec_by != 0 {
-            return false;
-        }
-        e.live += 1;
-        return true;
-    }
-    let Some(i) = g.iter().position(|e| e.leader == 0) else { return false };
-    g[i] = Group { leader, live: 2, ..GROUP_FREE };
-    NAMES.form(i, leader_idx as u32);
-    GROUPS_LIVE.fetch_add(1, Ordering::Relaxed);
-    LEAD[leader_idx].store(leader, Ordering::Release);
-    true
+    let joined = GROUPS.with(leader_idx, leader, |_, e| {
+        let room = e.live < GROUP_THREADS_MAX && !e.exiting && e.exec_idle();
+        e.live += room as u32;
+        room
+    });
+    // No group: the caller is its process's only thread, so nobody else forms one.
+    joined.unwrap_or_else(|| {
+        GROUPS.form(leader_idx, Group { leader, live: 2, ..Group::FREE }, |gi| {
+            NAMES.form(gi, leader_idx as u32);
+            GROUPS_LIVE.fetch_add(1, Ordering::Relaxed);
+            LEAD[leader_idx].store(leader, Ordering::Release);
+        })
+    })
 }
 
 pub(crate) fn unadmit(leader: u32, leader_idx: usize) {
-    let mut g = GROUPS.lock();
-    if let Some((i, e)) = g.iter_mut().enumerate().find(|(_, e)| e.leader == leader) {
+    let by = GROUPS.with(leader_idx, leader, |gi, e| {
+        let by = e.exec_waiter(0);
         e.live = e.live.saturating_sub(1);
         if e.live <= 1 {
-            *e = GROUP_FREE;
-            NAMES.dissolve(i);
-            LEAD[leader_idx].store(0, Ordering::Release);
-            GROUPS_LIVE.fetch_sub(1, Ordering::Relaxed);
+            dissolve_entry(gi, e, leader_idx);
         }
+        by
+    });
+    look_again(by.flatten());
+}
+
+/// The exec'ing thread sleeps with no deadline: whatever lowers `live` calls this, once it is lowered and the lock is dropped.
+fn look_again(by: Option<u32>) {
+    if let Some(tid) = by {
+        crate::scheduler::wq_wake_by_tid(tid);
     }
 }
 
-/// `false`: not in the member list. The caller must not let it run.
+/// `false`: the caller must stop it before it runs. It is not in the member list, or the process began to end or to exec after
+/// it was admitted, and who ends the threads has already looked for them.
 #[must_use]
 pub(crate) fn join(idx: usize, leader: u32) -> bool {
     if idx >= MAX_TASKS {
@@ -178,17 +256,14 @@ pub(crate) fn join(idx: usize, leader: u32) -> bool {
     }
     LEAD[idx].store(leader, Ordering::Release);
     let Some(tid) = crate::scheduler::tid_for_idx(idx) else { return false };
-    let mut g = GROUPS.lock();
-    let Some(gi) = g.iter().position(|e| e.leader == leader) else { return false };
-    let Some(mi) = g[gi].members.iter().position(|&m| m == 0) else { return false };
-    g[gi].members[mi] = tid;
-    let _ = NAMES.join(gi, mi, idx as u32);
-    true
-}
-
-pub(crate) fn names_swap(a: usize, b: usize) {
-    let _g = GROUPS.lock();
-    NAMES.swap(a as u32, b as u32);
+    with_group(leader, |gi, e| {
+        let Some(mi) = e.members.iter().position(|&m| m == 0) else { return false };
+        e.members[mi] = tid;
+        GROUPS.enter(idx, gi);
+        let _ = NAMES.join(gi, mi, idx as u32);
+        !e.exiting && e.exec_idle()
+    })
+    .unwrap_or(false)
 }
 
 #[cfg(feature = "ktest")]
@@ -219,128 +294,131 @@ pub fn ktest_ungroup(leader: u32, member: u32) {
 /// A task sleeps on the group's mm_lock.
 #[cfg(feature = "ktest")]
 pub fn ktest_mm_has_waiter(leader: u32) -> bool {
-    let g = GROUPS.lock();
-    g.iter().position(|e| e.leader == leader).is_some_and(|gi| MM[gi].wait_node().has_waiters())
+    with_group(leader, |gi, _| MM[gi].wait_node().has_waiters()).unwrap_or(false)
 }
 
 pub fn live_members(leader: u32) -> u32 {
-    GROUPS.lock().iter().find(|e| e.leader == leader).map_or(1, |e| e.live)
+    with_group(leader, |_, e| e.live).unwrap_or(1)
 }
 
 pub fn exiting(leader: u32) -> Option<i32> {
-    GROUPS.lock().iter().find(|e| e.leader == leader && e.exiting).map(|e| e.code)
+    with_group(leader, |_, e| e.exiting.then_some(e.code)).flatten()
 }
 
 /// A forced stop then needs no console line.
 pub fn current_group_ending() -> bool {
     crate::scheduler::current_slot().is_some_and(|i| {
-        let l = lead_of_idx(i);
-        l != 0 && GROUPS.lock().iter().any(|e| e.leader == l && (e.exiting || e.exec_by != 0))
+        GROUPS.with(i, lead_of_idx(i), |_, e| e.exiting || !e.exec_idle()).unwrap_or(false)
     })
 }
 
 /// `false` when the group is ending or another thread is already exec'ing. `true` with nothing marked when there is no group.
+#[cfg(feature = "personality-linux")]
 pub(crate) fn begin_exec(leader: u32, by: u32) -> bool {
-    let mut g = GROUPS.lock();
-    match g.iter_mut().find(|e| e.leader == leader) {
-        Some(e) if e.exiting || e.exec_by != 0 => false,
-        Some(e) => {
-            e.exec_by = by;
-            true
-        }
-        None => true,
-    }
+    with_group(leader, |_, e| !e.exiting && e.exec.begin(by)).unwrap_or(true)
 }
 
-/// The other thread, once it is the only other live member and no hand-over has begun.
-pub(crate) fn claim_handover(leader: u32) -> Option<u32> {
-    let mut g = GROUPS.lock();
-    let e = g.iter_mut().find(|e| e.leader == leader)?;
-    if e.exec_by == 0 || e.exec_by == leader || e.handing || e.live != 2 {
-        return None;
-    }
-    e.handing = true;
-    Some(e.exec_by)
+#[cfg(feature = "personality-linux")]
+pub(crate) fn offer_image(leader: u32, by: u32, image: NewImage) -> Result<(), NewImage> {
+    let mut image = Some(image);
+    let _ = with_group(leader, |_, e| image = image.take().and_then(|i| e.exec.offer(by, i).err()));
+    image.map_or(Ok(()), Err)
 }
 
-/// `false` once the leader has begun the hand-over: the caller waits for it.
-pub(crate) fn abandon_exec(leader: u32, by: u32) -> bool {
-    let mut g = GROUPS.lock();
-    match g.iter_mut().find(|e| e.leader == leader) {
-        Some(e) if e.handing => false,
-        Some(e) => {
-            if e.exec_by == by {
-                e.exec_by = 0;
-            }
-            true
-        }
-        None => true,
-    }
+/// [`ExecTurn::abandon`].
+#[cfg(feature = "personality-linux")]
+pub(crate) fn abandon_exec(leader: u32, by: u32) -> Option<Option<NewImage>> {
+    with_group(leader, |_, e| e.exec.abandon(by)).unwrap_or(Some(None))
+}
+
+/// [`ExecTurn::claim`].
+#[cfg(feature = "personality-linux")]
+pub(crate) fn claim_image(leader: u32) -> Option<u32> {
+    with_group(leader, |_, e| e.exec.claim(e.live)).flatten()
+}
+
+#[cfg(feature = "personality-linux")]
+pub(crate) fn release_thread(leader: u32) {
+    let _ = with_group(leader, |_, e| e.exec.release());
+}
+
+#[cfg(feature = "personality-linux")]
+pub(crate) fn thread_released(leader: u32, by: u32) -> bool {
+    with_group(leader, |_, e| e.exec.released(by)).unwrap_or(false)
+}
+
+#[cfg(feature = "personality-linux")]
+pub(crate) fn holds_image(leader: u32) -> bool {
+    with_group(leader, |_, e| e.exec.holds_image()).unwrap_or(false)
+}
+
+/// The leader, alone, is a plain process again: the image it enters.
+#[cfg(feature = "personality-linux")]
+pub(crate) fn take_image(leader: u32, leader_idx: usize) -> Option<NewImage> {
+    GROUPS
+        .with(leader_idx, leader, |gi, e| {
+            let image = e.exec.take();
+            dissolve_entry(gi, e, leader_idx);
+            image
+        })
+        .flatten()
 }
 
 /// Drops `mm_lock` if this member held it, so siblings are not left waiting.
 pub(crate) fn member_gone(leader: u32, tid: u32) -> u32 {
-    let mut g = GROUPS.lock();
-    let Some((gi, e)) = g.iter_mut().enumerate().find(|(_, e)| e.leader == leader) else { return 1 };
-    e.live = e.live.saturating_sub(1);
-    if let Some(mi) = e.members.iter().position(|&m| m == tid) {
-        e.members[mi] = 0;
-        NAMES.leave(gi, mi);
-    }
-    if e.mm_owner == tid {
-        e.mm_owner = 0;
-        e.mm_depth = 0;
-    }
-    let live = e.live;
-    // Alone and not ending: a plain process again. An ending group stays for the leader's exit, which reads the code. The last member has already left the shared root.
-    if live <= 1 && !e.exiting {
-        *e = GROUP_FREE;
-        NAMES.dissolve(gi);
-        drop(g);
-        if let Some(i) = crate::scheduler::idx_for_tid(leader) {
-            LEAD[i].store(0, Ordering::Release);
-        }
-        GROUPS_LIVE.fetch_sub(1, Ordering::Relaxed);
-    }
+    let Some(leader_idx) = crate::scheduler::idx_for_tid(leader) else { return 1 };
+    let (live, by) = GROUPS
+        .with(leader_idx, leader, |gi, e| {
+            let by = e.exec_waiter(tid);
+            e.live = e.live.saturating_sub(1);
+            if let Some(mi) = e.members.iter().position(|&m| m == tid) {
+                e.members[mi] = 0;
+                NAMES.leave(gi, mi);
+            }
+            if e.mm_owner == tid {
+                e.mm_owner = 0;
+                e.mm_depth = 0;
+            }
+            let live = e.live;
+            // Alone and not ending: a plain process again. An ending group stays for the leader's exit, which reads the code, and one with a new image for the leader to enter it. The last member has already left the shared root.
+            if live <= 1 && !e.exiting && !e.exec_holds_image() {
+                dissolve_entry(gi, e, leader_idx);
+            }
+            (live, by)
+        })
+        .unwrap_or((1, None));
+    look_again(by);
     live
 }
 
 /// First code wins. Never while the leader is exec'ing: that member's exit ends only itself.
 pub(crate) fn begin_exit(leader: u32, code: i32) -> bool {
-    let mut g = GROUPS.lock();
-    match g.iter_mut().find(|e| e.leader == leader) {
-        Some(e) if !e.exiting && e.exec_by == 0 => {
+    with_group(leader, |_, e| {
+        let first = !e.exiting && e.exec_idle();
+        if first {
             e.exiting = true;
             e.code = code;
-            true
         }
-        _ => false,
-    }
+        first
+    })
+    .unwrap_or(false)
 }
 
 pub(crate) fn dissolve(leader: u32, leader_idx: usize) {
-    let mut g = GROUPS.lock();
-    if let Some((i, e)) = g.iter_mut().enumerate().find(|(_, e)| e.leader == leader) {
-        *e = GROUP_FREE;
-        NAMES.dissolve(i);
-        GROUPS_LIVE.fetch_sub(1, Ordering::Relaxed);
-    }
-    drop(g);
-    if leader_idx < MAX_TASKS {
-        LEAD[leader_idx].store(0, Ordering::Release);
-    }
+    let _ = GROUPS.with(leader_idx, leader, |gi, e| dissolve_entry(gi, e, leader_idx));
 }
 
-fn group_tids(leader: u32) -> [u32; GROUP_THREADS_MAX as usize + 1] {
+/// The leader and the other members that have not ended. 0: a free entry.
+pub(crate) fn group_tids(leader: u32) -> [u32; GROUP_THREADS_MAX as usize + 1] {
     let mut tids = [0u32; GROUP_THREADS_MAX as usize + 1];
-    if let Some(e) = GROUPS.lock().iter().find(|e| e.leader == leader) {
+    let _ = with_group(leader, |_, e| {
         tids[0] = leader;
         tids[1..].copy_from_slice(&e.members);
-    }
+    });
     tids
 }
 
-/// No lock: a signal may be posted from an interrupt, where `GROUPS` cannot be taken.
+/// No lock: a signal may be posted from an interrupt, where a group's lock cannot be taken.
 pub fn members_of(leader: u32, except: u32, out: &mut [u32]) -> usize {
     let mut n = 0;
     for idx in 0..MAX_TASKS {
@@ -395,41 +473,45 @@ static MM: [Mutex<()>; GROUPS_MAX] = [const { Mutex::new(()) }; GROUPS_MAX];
 /// Re-entrant for its holder; the outermost guard holds the slot's mutex. A task in no group takes nothing.
 pub struct MmGuard {
     leader: u32,
+    /// The holder's own slot.
+    slot: usize,
     held: Option<MutexGuard<'static, ()>>,
 }
 
 pub fn mm_lock() -> MmGuard {
-    let alone = MmGuard { leader: 0, held: None };
-    let Some(idx) = crate::scheduler::current_slot() else { return alone };
-    let leader = lead_of_idx(idx);
+    let alone = MmGuard { leader: 0, slot: 0, held: None };
+    let Some(slot) = crate::scheduler::current_slot() else { return alone };
+    let leader = lead_of_idx(slot);
     if leader == 0 {
         return alone;
     }
     let me = crate::scheduler::current_task_tid();
     loop {
-        let gi = {
-            let mut g = GROUPS.lock();
-            // Dissolved meanwhile: this task is alone again.
-            let Some(gi) = g.iter().position(|e| e.leader == leader) else { return alone };
-            if g[gi].mm_owner == me {
-                g[gi].mm_depth += 1;
-                return MmGuard { leader, held: None };
-            }
-            gi
-        };
+        let entry = GROUPS.with(slot, leader, |gi, e| {
+            let mine = e.mm_owner == me;
+            e.mm_depth += mine as u32;
+            (gi, mine)
+        });
+        // Dissolved meanwhile: this task is alone again.
+        let Some((gi, mine)) = entry else { return alone };
+        if mine {
+            return MmGuard { leader, slot, held: None };
+        }
         let Some(held) = take(&MM[gi]) else {
             crate::task_yield();
             continue;
         };
-        let mut g = GROUPS.lock();
-        let e = &mut g[gi];
-        if e.leader != leader {
-            continue;
-        }
         // A holder that died left the mutex to its waiters; `member_gone` cleared or will clear its mark.
-        e.mm_owner = me;
-        e.mm_depth = 1;
-        return MmGuard { leader, held: Some(held) };
+        let marked = GROUPS.with(slot, leader, |now, e| {
+            if now == gi {
+                e.mm_owner = me;
+                e.mm_depth = 1;
+            }
+            now == gi
+        });
+        if marked == Some(true) {
+            return MmGuard { leader, slot, held: Some(held) };
+        }
     }
 }
 
@@ -440,15 +522,12 @@ fn take(m: &'static Mutex<()>) -> Option<MutexGuard<'static, ()>> {
 
 impl Drop for MmGuard {
     fn drop(&mut self) {
-        if self.leader != 0 {
-            let mut g = GROUPS.lock();
-            if let Some(e) = g.iter_mut().find(|e| e.leader == self.leader) {
-                e.mm_depth = e.mm_depth.saturating_sub(1);
-                if e.mm_depth == 0 {
-                    e.mm_owner = 0;
-                }
+        let _ = GROUPS.with(self.slot, self.leader, |_, e| {
+            e.mm_depth = e.mm_depth.saturating_sub(1);
+            if e.mm_depth == 0 {
+                e.mm_owner = 0;
             }
-        }
+        });
         let outermost = self.held.take().is_some();
         // A file's last unpin can sleep, so it runs once no mm lock is held.
         if self.leader == 0 || outermost {

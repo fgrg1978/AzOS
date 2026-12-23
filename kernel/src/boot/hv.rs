@@ -38,19 +38,11 @@ fn rt_mask(topo: &azos_topology::Topology<'static>, num_cpus: usize) -> u64 {
     }
 }
 
-/// Free MiB for guests. Ring-3 need counts every row as forking. Guest RAM is added back: `VMMD.ELF` budgets it and does not fork.
-fn free_mib(topo: &azos_topology::Topology<'static>, rows: &[azos_topology::GuestSpec<'_>]) -> u64 {
-    let page = azos_arch_api::PAGE_SIZE as u64;
-    let free = azos_topology::units_for(azos_mm::pmm::free_pages() as u64, page);
-    let reserve = azos_topology::boot_admission::kernel_reserve_pages();
-    let is_vmmd = |t: &azos_topology::TaskSpec<'_>| t.name.as_bytes() == azos_topology::builder::TASK_VMMD_IMAGE;
-    let need = match topo.memory_admission(free, reserve, azos_topology::RING3_DEFAULT_PAGES, &|t| !is_vmmd(t)) {
-        Ok(m) => m.need,
-        Err(_) => free,
-    };
-    let guests = azos_topology::builder::vmmd_pages(rows) - azos_topology::builder::VMMD_MEM_PAGES as u64;
-    // Topology pages are 4 KiB.
-    free.saturating_sub(need).saturating_add(guests) / 256
+fn guest_capacity_mib(topo: &azos_topology::Topology<'static>) -> Result<u64, azos_topology::AdmissionError> {
+    let free = azos_topology::units_for(azos_mm::pmm::free_pages() as u64, azos_arch_api::PAGE_SIZE as u64);
+    azos_hv::admit::guest_capacity_mib(topo, free, azos_topology::boot_admission::kernel_reserve_pages(), &|t| {
+        t.name.as_bytes() == azos_topology::builder::TASK_VMMD_IMAGE
+    })
 }
 
 /// Guest RAM is MemObj frames charged to `VMMD.ELF`'s Domain. Guests may use half of `MAX_MEMOBJS`, `MAX_MEMOBJ_PAGES` pages each.
@@ -98,7 +90,14 @@ fn install_monitor(num_cpus: usize) -> bool {
         return false;
     }
     let (online, rt) = (online_mask(num_cpus), rt_mask(topo, num_cpus));
-    let facts = HostFacts { role, hv: status, online, rt, free_mib: free_mib(topo, rows), max_guest_mib: max_guest_mib() };
+    let free_mib = match guest_capacity_mib(topo) {
+        Ok(mib) => mib,
+        Err(e) => {
+            kprintln!("[HV] role {}: guests NOT admitted ({} row(s)): the ring-3 rows alone do not fit: {:?}", role.name(), rows.len(), e);
+            return false;
+        }
+    };
+    let facts = HostFacts { role, hv: status, online, rt, free_mib, max_guest_mib: max_guest_mib() };
     match admit(rows, &facts) {
         Ok(plan) => match azos_syscall::vm::install(&HV, rows, &plan, online, rt) {
             Ok(()) => {

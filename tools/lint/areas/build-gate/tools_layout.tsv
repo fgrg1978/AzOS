@@ -2,6 +2,14 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # Tools of this area: role, TAB, entry, TAB, state, TAB, why (tools/lint/tools_layout.py).
 build	fetch.py	placed	-
+build	optional_programs.py	placed	-
+build	pick_python.sh	placed	-
+build	python_ok.py	placed	-
+build	requirements-build.txt	placed	-
+build	test_kconfiglib_vendored.py	placed	-
+build	test_python_ok.py	placed	-
+lib	kconfiglib.sh	placed	-
+build	test_qemu_machine.py	placed	-
 build	gen_config_index.py	placed	-
 build	gen_feature_matrix.py	placed	-
 build	gen_elf_deps.py	placed	-
@@ -63,6 +71,14 @@ lint	extension_lint.py	placed	-
 lint	kconfig_cost.py	placed	-
 lint	kconfig_cost.tsv	placed	-
 lint	kconfig_cost_known.tsv	placed	-
+lint	kconfig_fit.py	placed	-
+lint	kconfig_fit.tsv	placed	-
+lint	kconfig_tiers.py	placed	-
+lint	kconfig_tiers.tsv	placed	-
+lint	kconfig_posture.py	placed	-
+lint	kconfig_posture.tsv	placed	-
+lint	volume_contents.py	placed	-
+lint	test_volume_contents.py	placed	-
 lint	kconfig_lint.py	placed	-
 lint	host_paths_lint.py	placed	-
 lint	hwbus_id_files.py	placed	-
@@ -105,6 +121,7 @@ lint	parser_shared_state_lint.py	placed	-
 lint	forbid_unsafe.tsv	placed	-
 lint	test_names.py	placed	-
 lint	vdso_entry_lint.py	placed	-
+lint	vdso_image_trap_scan.py	placed	-
 image	sysimage_pack.py	placed	-
 image	test_sysimage_pack.py	placed	-
 image	sysimage_system.sh	placed	-
@@ -166,5 +183,6 @@ lint	spdx_headers_selftest.py	placed	-
 lint	pub_caller_lint.py	placed	-
 lint	pub_caller_allow.tsv	placed	-
 lint	kconfig_range_lint.py	placed	-
-lint	mutant_rows_lint.py	placed	-
+lint	join_scan.py	manual	whoever joins branches runs it before the compile: it needs the commit they all had
 lint	test_topology_split_deps.py	placed	-
+build	randconfig.py	placed	-

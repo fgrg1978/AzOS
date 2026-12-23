@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 const N: usize = 64;
+static SERIAL: Mutex<()> = Mutex::new(());
 
 struct Rec {
     base: Mutex<[PiAttr; N]>,
@@ -357,6 +358,7 @@ fn quiet() {
 
 #[test]
 fn wait_graph_stage1() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let _armed = azos_sync_tests::watchdog::arm();
     G.register_sched(&S);
     canary_cap_depth(0);
@@ -483,6 +485,7 @@ fn wait_graph_stage1() {
 /// release gives it back; an equal or lighter waiter lends nothing.
 #[test]
 fn fair_weight_is_inherited() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let _armed = azos_sync_tests::watchdog::arm();
     static S2: Rec = Rec::new();
     static G2: Graph<N> = Graph::new();
@@ -499,4 +502,187 @@ fn fair_weight_is_inherited() {
     assert_eq!(S2.cur(1), fair(12), "the heavier fair waiter's weight was not inherited");
     assert_eq!(G2.release(1, &O2[0]), Some(2));
     assert_eq!(S2.cur(1), fair(20), "the owner kept the weight after its release");
+}
+
+#[test]
+fn calltask_retains_other_boost() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _armed = azos_sync_tests::watchdog::arm();
+    static S: Rec = Rec::new();
+    static G: Graph<N> = Graph::new();
+    static M: PiWaiters = PiWaiters::new(EdgeKind::Mutex);
+    G.register_sched(&S);
+    S.set_base(2, RT(3));
+    S.set_base(3, RT(9));
+    G.set_owner(&M, Some(1));
+    G.block_on(3, &M).unwrap();
+    G.lend_edge(&S, 1, 2).unwrap();
+    assert_eq!(S.cur(1), RT(3));
+    G.unlend_edge(&S, 2);
+    assert_eq!(S.cur(1), RT(9));
+    assert!(S.blocked_on(2).is_none());
+    G.unblock(3, &M, UnblockReason::Acquired);
+    assert_eq!(S.cur(1), PiAttr::Fair { prio: 20 });
+}
+
+#[test]
+fn calltask_cycle_records_kind() {
+    use azos_decision::{lookup, query, Filter, Rule, Verdict};
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _armed = azos_sync_tests::watchdog::arm();
+    static S: Rec = Rec::new();
+    static G: Graph<N> = Graph::new();
+    static M: PiWaiters = PiWaiters::new(EdgeKind::Mutex);
+    G.register_sched(&S);
+    let client = 63;
+    let worker = 1;
+    // The worker needs the client's mutex; equal urgency cannot hide the cycle.
+    G.set_owner(&M, Some(client));
+    G.block_on(worker, &M).unwrap();
+    assert_eq!(G.lend_edge(&S, worker, client), Err(WaitError::Deadlock));
+    assert!(S.blocked_on(client).is_none());
+    assert_eq!(S.blocked_on(worker), Some(WaitObj::of(&M)));
+    let filter = Filter { rule: Some(Rule::WaitCycle as u8), verdict: Some(Verdict::Refuse as u8), subject: Some(client), after: 0 };
+    let mut ids = [0; 8];
+    assert_eq!(query(&filter, &mut ids), 1);
+    let record = lookup(ids[0]).expect("missing CallTask cycle record");
+    assert_eq!(record.n, [7, client as u64, 2]);
+}
+
+/// A client queued behind a call task is refused another edge, with a record, and the first one stands.
+/// **Canary.** `calltask-double-edge-canary`: the node changes owner with its client queued.
+#[test]
+fn calltask_rejects_second_edge() {
+    use azos_decision::{lookup, query, Filter, Rule, Verdict};
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _armed = azos_sync_tests::watchdog::arm();
+    static S: Rec = Rec::new();
+    static G: Graph<N> = Graph::new();
+    static M: PiWaiters = PiWaiters::new(EdgeKind::Mutex);
+    G.register_sched(&S);
+    let client = 62;
+    S.set_base(client, RT(3));
+    G.set_owner(&M, Some(3));
+    G.lend_edge(&S, 1, client).unwrap();
+    assert!(!G.edge_is_quiet(&S, client));
+
+    assert_eq!(G.lend_edge(&S, 4, client), Err(WaitError::Queued));
+    assert_eq!(S.blocked_on(client).unwrap().peek(), (EdgeKind::CallTask, Some(1)), "the first lend stands");
+    assert!(matches!(G.block_prepare(client, &M), Err(WaitError::Queued)), "a kernel mutex");
+    assert!(matches!(G.block_prepare_ownerless(client, &M), Err(WaitError::Queued)), "one with no owner");
+    assert_eq!((S.cur(1), S.cur(4), S.cur(3)), (RT(3), PiAttr::Fair { prio: 20 }, PiAttr::Fair { prio: 20 }));
+    assert!(!M.has_waiters());
+
+    let filter = Filter { rule: Some(Rule::WaitCycle as u8), verdict: Some(Verdict::Refuse as u8), subject: Some(client), after: 0 };
+    let mut ids = [0; 8];
+    let n = query(&filter, &mut ids);
+    let mut kinds: Vec<_> = ids[..n].iter().filter_map(|&i| lookup(i)).map(|r| r.n).collect();
+    kinds.sort_unstable();
+    let row = |k: EdgeKind| [k as u64, u64::from(client), 0];
+    let mut want = [EdgeKind::CallTask, EdgeKind::Mutex, EdgeKind::Mutex].map(row);
+    want.sort_unstable();
+    assert_eq!(kinds, want);
+
+    G.unlend_edge(&S, client);
+    assert_eq!(S.cur(1), PiAttr::Fair { prio: 20 });
+    G.lend_edge(&S, 4, client).expect("free to lend again");
+    assert_eq!(S.cur(4), RT(3));
+    G.unlend_edge(&S, client);
+}
+
+/// A lazy lend is not a queued wait: the next lend, or the wait for a mutex, replaces it.
+#[test]
+fn lazy_calltask_edge_is_replaced() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _armed = azos_sync_tests::watchdog::arm();
+    static S: Rec = Rec::new();
+    static G: Graph<N> = Graph::new();
+    static M: PiWaiters = PiWaiters::new(EdgeKind::Mutex);
+    G.register_sched(&S);
+    G.set_owner(&M, Some(3));
+    G.lend_edge(&S, 1, 2).unwrap();
+    G.lend_edge(&S, 4, 2).unwrap();
+    assert!(G.edge_is_quiet(&S, 2));
+    assert_eq!(S.blocked_on(2).unwrap().peek(), (EdgeKind::CallTask, Some(4)));
+
+    G.block_on(2, &M).unwrap();
+    assert_eq!(S.blocked_on(2), Some(WaitObj::of(&M)));
+    G.unlend_edge(&S, 2);
+    assert!(M.has_waiters() && S.blocked_on(2) == Some(WaitObj::of(&M)), "a late unlend took the mutex wait");
+    G.unblock(2, &M, UnblockReason::Acquired);
+    assert!(!M.has_waiters() && S.blocked_on(2).is_none());
+}
+
+#[test]
+fn calltask_quiet_materializes() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _armed = azos_sync_tests::watchdog::arm();
+    static S: Rec = Rec::new();
+    static G: Graph<N> = Graph::new();
+    static M: PiWaiters = PiWaiters::new(EdgeKind::Mutex);
+    G.register_sched(&S);
+    let before = G.stats();
+    G.lend_edge(&S, 1, 2).unwrap();
+    assert_eq!(G.stats().lazy_edges, before.lazy_edges + 1);
+    assert_eq!(G.stats().walks, before.walks);
+    assert!(G.edge_is_quiet(&S, 2));
+    assert_eq!(S.blocked_on(2).unwrap().peek(), (EdgeKind::CallTask, Some(1)));
+    G.unlend_edge(&S, 2);
+    assert!(S.blocked_on(2).is_none());
+    assert_eq!(G.stats().walks, before.walks);
+
+    // Reuse the client's node for a different worker, then raise the client.
+    G.lend_edge(&S, 4, 2).unwrap();
+    G.set_owner(&M, Some(2));
+    S.set_base(3, RT(5));
+    G.block_on(3, &M).unwrap();
+    assert!(!G.edge_is_quiet(&S, 2));
+    assert_eq!(G.stats().materialized, before.materialized + 1);
+    assert_eq!(S.cur(4), RT(5));
+    assert_eq!(S.cur(1), PiAttr::Fair { prio: 20 });
+    G.unlend_edge(&S, 2);
+    assert_eq!(S.cur(4), PiAttr::Fair { prio: 20 });
+}
+
+#[test]
+fn calltask_admits_deep_chain() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _armed = azos_sync_tests::watchdog::arm();
+    static S: Rec = Rec::new();
+    static G: Graph<N> = Graph::new();
+    static M: [PiWaiters; PI_MAX_DEPTH] = [const { PiWaiters::new(EdgeKind::Mutex) }; PI_MAX_DEPTH];
+    G.register_sched(&S);
+    for (i, obj) in M.iter().enumerate() {
+        G.set_owner(obj, Some(i as u32));
+        G.block_on(i as u32 + 1, obj).unwrap();
+    }
+    let worker = PI_MAX_DEPTH as u32;
+    let client = worker + 1;
+    S.set_base(client, RT(1));
+    assert_eq!(G.lend_edge(&S, worker, client), Ok(()));
+    assert_eq!(S.cur(worker), RT(1));
+    assert_eq!(S.cur(0), PiAttr::Fair { prio: 20 });
+    G.unlend_edge(&S, client);
+    assert_eq!(S.cur(worker), PiAttr::Fair { prio: 20 });
+}
+
+#[test]
+fn calltask_rejects_exited_owner() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _armed = azos_sync_tests::watchdog::arm();
+    static S: Rec = Rec::new();
+    static G: Graph<N> = Graph::new();
+    G.register_sched(&S);
+    G.lend_edge(&S, 1, 2).unwrap();
+    G.task_exit(1);
+    assert_eq!(S.blocked_on(2).unwrap().peek(), (EdgeKind::CallTask, None));
+    assert_eq!(G.lend_edge(&S, 1, 3), Err(WaitError::NoOwner));
+    assert!(S.blocked_on(3).is_none());
+    G.task_reset(1);
+    S.set_base(3, RT(4));
+    G.lend_edge(&S, 1, 3).unwrap();
+    G.unlend_edge(&S, 2);
+    assert_eq!(S.cur(1), RT(4));
+    G.unlend_edge(&S, 3);
+    assert_eq!(S.cur(1), PiAttr::Fair { prio: 20 });
 }

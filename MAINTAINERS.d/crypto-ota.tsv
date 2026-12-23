@@ -4,11 +4,12 @@
 crates/core/{crypto,seclog}/**	crypto-ota
 kernel/src/boot/{entropy,entropy_pool,keys,seal,seclog}.rs	crypto-ota
 kernel/src/boot/seclog/**	crypto-ota
-kernel/src/boot/measure.rs	crypto-ota
+kernel/src/boot/{measure,accounts}.rs	crypto-ota
 crates/core/syscall/src/{entropy,keys,link_key}.rs	crypto-ota
 userspace/services/{logd,logind}/**	crypto-ota
 tests/host/{crypto,aead-link,seclog,logind}-tests/**	crypto-ota
 tests/fuzz/seclog-fuzz/**	crypto-ota
+tests/fuzz/crypto-fuzz/**	crypto-ota
 kernel/src/boot/Kconfig.entropy	crypto-ota
 tools/lint/{advisories.sh,crypto_source_lint*}	crypto-ota
 tools/sign/{gen_dev_key,gen_test_key,gen_prod_key,check_prod_key,keyset_record,companion_pin_provision,seed_provision,device_provision,sigalg}.*	crypto-ota

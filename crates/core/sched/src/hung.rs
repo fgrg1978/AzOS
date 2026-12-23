@@ -115,17 +115,17 @@ impl Hung {
     }
 
     /// One scan. Each hang is handed to `found` once, then watched afresh after it moves.
-    pub fn scan(&self, now: u64, task_ticks: u64, cpu_ticks: u64, mut found: impl FnMut(Finding)) {
+    pub fn scan(&self, now: u64, task_ticks: u64, cpu_ticks: u64, external_wait: impl Fn(usize, u32) -> bool, mut found: impl FnMut(Finding)) {
         for (idx, seen) in self.tasks.iter().enumerate() {
-            self.task(idx, seen, now, task_ticks, &mut found);
+            self.task(idx, seen, now, task_ticks, &external_wait, &mut found);
         }
         self.cpus(now, cpu_ticks, &mut found);
     }
 
-    fn task(&self, idx: usize, seen: &TaskSeen, now: u64, timeout: u64, found: &mut impl FnMut(Finding)) {
+    fn task(&self, idx: usize, seen: &TaskSeen, now: u64, timeout: u64, external_wait: &impl Fn(usize, u32) -> bool, found: &mut impl FnMut(Finding)) {
         let row = if BLIND_TASKS.load(Ordering::Relaxed) { None } else { crate::scheduler::blocked_task_at(idx) };
         let watch = row.and_then(|r| watched(r.reason, r.edge.map(|e| e.0)).map(|k| (r, k)));
-        let Some((row, kind)) = watch else {
+        let Some((row, kind)) = watch.filter(|(r, k)| *k != Kind::Call || !external_wait(idx, r.tid)) else {
             seen.tid.store(0, Ordering::Relaxed);
             return;
         };

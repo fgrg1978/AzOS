@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Blocks named by the live tree, each retained snapshot ([`super::snap`]) and the two auxiliary files.
-//! Trees share blocks on purpose. A block named twice is a fault only inside one tree. The free-space map must equal the union.
+//! Trees share blocks on purpose. A block named twice is a fault only inside one tree.
+//! The free-space map must equal the union plus the runs held for swap ([`super::swap`]), which no tree may name.
 
 use alloc::collections::BTreeMap;
 use alloc::vec;
@@ -35,7 +36,9 @@ impl CheckReport {
     }
 }
 
-fn mark(map: &mut FreeMap, conflicts: &mut u64, exts: &[Extent], nodes: &[(u64, u64)]) {
+fn mark(map: &mut FreeMap, conflicts: &mut u64, remaining: &mut u64, exts: &[Extent], nodes: &[(u64, u64)]) -> Result<(), Error> {
+    let blocks = exts.iter().map(|e| e.nblocks as u64).sum::<u64>() + nodes.len() as u64;
+    *remaining = remaining.checked_sub(blocks).ok_or(Error::Corrupt("tree blocks exceed volume"))?;
     for e in exts {
         for b in e.disk_blk..e.disk_blk + e.nblocks as u64 {
             if !map.set(b) {
@@ -48,6 +51,7 @@ fn mark(map: &mut FreeMap, conflicts: &mut u64, exts: &[Extent], nodes: &[(u64, 
             *conflicts += 1;
         }
     }
+    Ok(())
 }
 
 /// Blocks the trees name, split so `check` can tell which tree.
@@ -64,9 +68,9 @@ pub(super) struct Used {
 
 impl<D: BlockDev> Volume<D> {
     /// Mark the tree's blocks into `map`. Returns how many that tree names twice.
-    fn mark_tree(&mut self, itable: &[Extent], inodes_nodes: &[(u64, u64)], slots: u64, map: &mut FreeMap) -> Result<u64, Error> {
+    fn mark_tree(&mut self, itable: &[Extent], inodes_nodes: &[(u64, u64)], slots: u64, map: &mut FreeMap, remaining: &mut u64) -> Result<u64, Error> {
         let mut conflicts = 0u64;
-        mark(map, &mut conflicts, itable, inodes_nodes);
+        mark(map, &mut conflicts, remaining, itable, inodes_nodes)?;
         let mut fb = 0;
         let mut blk = vec![0u8; BLOCK_SIZE];
         while fb * INODES_PER_BLOCK < slots {
@@ -83,7 +87,7 @@ impl<D: BlockDev> Volume<D> {
                 }
                 if d.kind != Kind::Free {
                     let (e, n) = self.core.load_tree(&d, ino)?;
-                    mark(map, &mut conflicts, &e, &n);
+                    mark(map, &mut conflicts, remaining, &e, &n)?;
                 }
             }
             fb += 1;
@@ -98,16 +102,19 @@ impl<D: BlockDev> Volume<D> {
         live.set_static(&geo);
         let itable = self.itable.extents.clone();
         let nodes = self.itable.nodes.clone();
-        let mut conflicts = self.mark_tree(&itable, &nodes, self.sb.inode_slots, &mut live)?;
+        let capacity = geo.block_count - geo.data_start;
+        let mut remaining = capacity;
+        let mut conflicts = self.mark_tree(&itable, &nodes, self.sb.inode_slots, &mut live, &mut remaining)?;
         for f in [&self.snaptab, &self.deadf] {
-            mark(&mut live, &mut conflicts, &f.extents, &f.nodes);
+            mark(&mut live, &mut conflicts, &mut remaining, &f.extents, &f.nodes)?;
         }
         let mut snap = FreeMap::new(&geo);
         let recs = self.core.snaps.clone();
         for r in recs {
             let (e, n) = self.core.load_tree(&r.itable, 0)?;
             let mut one = FreeMap::new(&geo);
-            conflicts += self.mark_tree(&e, &n, r.inode_slots, &mut one)?;
+            let mut remaining = capacity;
+            conflicts += self.mark_tree(&e, &n, r.inode_slots, &mut one, &mut remaining)?;
             snap.union_with(&one);
         }
         let mut all = FreeMap::new(&geo);
@@ -121,7 +128,16 @@ impl<D: BlockDev> Volume<D> {
     pub fn check(&mut self, scrub: bool) -> Result<CheckReport, Error> {
         self.commit()?;
         let mut rep = CheckReport::default();
-        let used = self.collect_used()?;
+        let mut used = self.collect_used()?;
+        let mut held_in_tree = false;
+        for &(first, n) in self.core.bitmap.held() {
+            for b in first..first + n as u64 {
+                held_in_tree |= !used.all.set(b);
+            }
+        }
+        if held_in_tree {
+            rep.problems.push(Problem { ino: 0, what: "held swap block named by a tree" });
+        }
         let (map, conflicts) = (&used.all, used.conflicts);
         if conflicts > 0 {
             rep.problems.push(Problem { ino: 0, what: "block named by more than one owner" });
@@ -190,7 +206,7 @@ impl<D: BlockDev> Volume<D> {
         for d in dirs {
             self.load(d)?;
             let mut raw = Vec::new();
-            self.dir_scan(d, |_, blk| {
+            self.dir_scan(d, 0, |_, blk| {
                 dir::list(blk, &mut raw)?;
                 Ok(false)
             })?;

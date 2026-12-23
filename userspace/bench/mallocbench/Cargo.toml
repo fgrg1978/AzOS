@@ -1,0 +1,22 @@
+[package]
+name = "mallocbench"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+description = "The allocator under threads, one source for both sides: a std program that runs on *-unknown-azos (std::alloc::System is azos_ualloc with its per-thread cache) and on Linux (the same call is glibc malloc). No dependency, no unsafe."
+
+[features]
+# `malloc-corrupt-canary`: one byte of a live block is changed before it is checked, so every lane must refuse ("a block changed").
+malloc-corrupt-canary = []
+
+[profile.release]
+opt-level = 3
+lto = true
+panic = "abort"
+
+# Standalone, like the other ring-3 programs (see userspace/bench/latbench/Cargo.toml).
+[workspace]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("azos"))'] }

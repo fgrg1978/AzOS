@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! JH7110 GPIO interrupt model. Offsets from U-Boot v2025.07 `pinctrl-jh7110-sys.c`. Behaviour from Linux `pinctrl-starfive-jh7110.c`: an edge latches raw status whatever the mask, `MIS` = raw AND `IE`, a 1 -> 0 -> 1 pulse of `IC` clears raw status, and the line is up while `EN` = 1 and any `MIS` bit is set.
+//! JH7110 GPIO interrupt model. Offsets from U-Boot v2026.10 `pinctrl-jh7110-sys.c`. Behaviour from Linux `pinctrl-starfive-jh7110.c`: an edge latches raw status whatever the mask, `MIS` = raw AND `IE`, a 1 -> 0 -> 1 pulse of `IC` clears raw status, and the line is up while `EN` = 1 and any `MIS` bit is set.
 //! The board must still confirm that `IC` clears on that pulse (Linux does it; the TRM text was not available) and the reset value of `IS`.
 
 use super::gpio_jh7110_irq::*;

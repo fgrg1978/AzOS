@@ -8,7 +8,7 @@
 //! without the RISC-V toolchain or any arch-specific dependencies.
 //!
 //! ## Modules
-//! - [`trig`]    — integer sin/cos table (SLAM D06)
+//! - [`trig`]    — shared integer sin/cos (SLAM D06)
 //! - [`mixer`]   — motor mixer for all frame types (D04)
 //! - [`path3d`]  — 3-D geometry primitives (RRT* D03)
 //! - [`terrain`] — terrain-following PD controller (D05)

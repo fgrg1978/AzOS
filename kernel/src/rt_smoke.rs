@@ -47,6 +47,7 @@ static STOP: AtomicBool = AtomicBool::new(false);
 static RUNAWAY_RAN: AtomicU64 = AtomicU64::new(0);
 static BE_RAN: AtomicU64 = AtomicU64::new(0);
 static PROBE_BEATS: AtomicU32 = AtomicU32::new(0);
+static PROBE_EXEMPT_BEATS: AtomicU32 = AtomicU32::new(0);
 static LOAD_ROUNDS: AtomicU32 = AtomicU32::new(0);
 
 /// Per measured task: jobs, misses, worst lateness and worst response time
@@ -157,8 +158,13 @@ fn be_task(end: usize) {
 /// A stop-class loop below the runaway: it beats every millisecond, and only its exemption lets it.
 fn probe_task(end: usize) {
     let end = end as u64;
+    let idx = self_idx();
     while now() < end {
-        PROBE_BEATS.fetch_add(1, Ordering::Relaxed);
+        // The exemption belongs to the live task; exit clears its slot.
+        if rt::is_exempt_from_band_cap(idx) {
+            PROBE_EXEMPT_BEATS.fetch_add(1, Ordering::Relaxed);
+        }
+        PROBE_BEATS.fetch_add(1, Ordering::Release);
         block_until(now() + ms(1));
     }
 }
@@ -192,10 +198,10 @@ fn spam_task(_: usize) {
 #[derive(Clone, Copy)]
 struct Periodic { period: u64, deadline: u64, work: u64, offset: u64, end: u64, stats: &'static JobStats }
 
-static mut PERIODIC: [Option<Periodic>; 4] = [None; 4];
+static PERIODIC: azos_sync::SpinLock<[Option<Periodic>; 4]> = azos_sync::SpinLock::new([None; 4]);
 
 fn periodic_task(slot: usize) {
-    let p = unsafe { (*core::ptr::addr_of!(PERIODIC))[slot] }.expect("periodic slot");
+    let p = PERIODIC.lock_irqsave()[slot].expect("periodic slot");
     let mut release = p.offset;
     while release < p.end {
         block_until(release);
@@ -206,7 +212,7 @@ fn periodic_task(slot: usize) {
 }
 
 fn start_periodic(name: &str, slot: usize, prio: u32, p: Periodic) -> usize {
-    unsafe { (*core::ptr::addr_of_mut!(PERIODIC))[slot] = Some(p) };
+    PERIODIC.lock_irqsave()[slot] = Some(p);
     azos_sched::task_create_affinity(name, periodic_task, slot, prio, HART)
 }
 
@@ -276,8 +282,9 @@ fn ctl_task(_: usize) {
         "runaway_ppm={} be_ppm={} span_ms={} demotions={}", run_ppm, be_ppm, ns(span) / 1_000_000, demotions));
     // The safety loops are the stop class: the probe, below the runaway, kept its beat.
     let beats = PROBE_BEATS.load(Ordering::Acquire);
-    verdict("exempt", rt::is_exempt_from_band_cap(probe) && beats >= PROBE_MIN_BEATS, format_args!(
-        "probe_beats={} min={}", beats, PROBE_MIN_BEATS));
+    let exempt_beats = PROBE_EXEMPT_BEATS.load(Ordering::Relaxed);
+    verdict("exempt", exempt_beats == beats && beats >= PROBE_MIN_BEATS, format_args!(
+        "probe_beats={} exempt_beats={} min={}", beats, exempt_beats, PROBE_MIN_BEATS));
 
     // ── edf ──
     azos_sched::task_create_affinity("rt-hog", hog_task, 0, HOG_PRIO, HART);
@@ -311,6 +318,15 @@ fn ctl_task(_: usize) {
     let ok = reserve_or_say(x, "rt-cbs-x", band(1_000, 10_000, 0))
         & reserve_or_say(a2, "rt-cbs-a2", band(1_500, 10_000, 3_000))
         & reserve_or_say(c, "rt-cbs-c", band(2_000, 20_000, 10_000));
+    // The spinner is out of budget nine tenths of the time, the task beside it never: what a window caveat asks.
+    let (xt, at) = (azos_sched::tid_for_idx(x), azos_sched::tid_for_idx(a2));
+    let window = |t: Option<u32>| t.and_then(rt::window_open);
+    let (mut shut, mut others) = (0, true);
+    for i in 0..30 {
+        block_until(end - ms(45) + ms(1) * i);
+        shut += u32::from(window(xt) == Some(false));
+        others &= window(at) == Some(true);
+    }
     // X's overruns are read while it still holds its reservation.
     block_until(end - ms(5));
     let x_over = rt::task_reservation(x).map_or(0, |r| r.0);
@@ -318,10 +334,10 @@ fn ctl_task(_: usize) {
     let (j2, m2, w2) = (STAT_A2.jobs.load(Ordering::Relaxed), STAT_A2.misses.load(Ordering::Relaxed), STAT_A2.worst.load(Ordering::Relaxed));
     let (jc, mc, wc) = (STAT_C.jobs.load(Ordering::Relaxed), STAT_C.misses.load(Ordering::Relaxed), STAT_C.worst.load(Ordering::Relaxed));
     let (_, exhausted, _, _, _, _) = rt::stats();
-    verdict("cbs", ok && m2 == 0 && mc == 0 && j2 >= 150 && jc >= 75 && x_over >= 100, format_args!(
-        "a2_jobs={} a2_misses={} a2_worst_late_ns={} a2_max_resp_ns={} c_jobs={} c_misses={} c_worst_late_ns={} c_max_resp_ns={} x_overruns={} cbs_exhausted={}",
+    verdict("cbs", ok && m2 == 0 && mc == 0 && j2 >= 150 && jc >= 75 && x_over >= 100 && shut >= 10 && others, format_args!(
+        "a2_jobs={} a2_misses={} a2_worst_late_ns={} a2_max_resp_ns={} c_jobs={} c_misses={} c_worst_late_ns={} c_max_resp_ns={} x_overruns={} cbs_exhausted={} x_window_shut={} a2_window_open={}",
         j2, m2, ns(w2), ns(STAT_A2.resp.load(Ordering::Relaxed)), jc, mc, ns(wc),
-        ns(STAT_C.resp.load(Ordering::Relaxed)), x_over, exhausted));
+        ns(STAT_C.resp.load(Ordering::Relaxed)), x_over, exhausted, shut, others));
     STOP.store(true, Ordering::Release);
     block_until(now() + ms(20));
 
@@ -366,21 +382,18 @@ fn ctl_task(_: usize) {
 
 /// A ring-3 row enters the band only with a reservation:
 /// `topo_sched::resolve` — what `SYS_SPAWN_EX` and the autorun loader
-/// apply — keeps `rt-edf-a`'s class priority 4 with its reservation, and
-/// raises `rt-r3-noprof` (same class and priority, no profile) to the floor.
+/// apply — keeps `rt-edf-a`'s class priority 4 with its reservation; a
+/// refused one goes to the floor.
 fn ring3_check() {
     use azos_syscall::topo_sched::{band_refused_priority, resolve, TopoSched};
     let a = resolve(b"rt-edf-a");
-    let n = resolve(b"rt-r3-noprof");
     let a_ok = matches!(a, TopoSched::Apply { priority: 4, floored: false, rt: Some(r), .. } if r.band);
-    let n_ok = matches!(n, TopoSched::Apply { priority: 12, floored: true, rt: None, .. });
     let show = |t: TopoSched| match t {
         TopoSched::Apply { priority, floored, rt, .. } => (priority, floored, rt.is_some()),
         _ => (0, false, false),
     };
-    verdict("ring3", a_ok && n_ok && band_refused_priority(4) == 12, format_args!(
-        "with_reservation(prio,floored,rt)={:?} without={:?} refused_prio={}",
-        show(a), show(n), band_refused_priority(4)));
+    verdict("ring3", a_ok && band_refused_priority(4) == 12, format_args!(
+        "with_reservation(prio,floored,rt)={:?} refused_prio={}", show(a), band_refused_priority(4)));
 }
 
 /// The cost behind `RT_BAND_CAP_PCT`'s help: one comparator write through

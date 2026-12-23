@@ -11,7 +11,7 @@ Usage: python3 tools/build/defconfig_menu.py [--arch ISA] [--preset NAME]
 The first form asks what --arch and --preset did not answer (on a terminal;
 without one it takes the default of each) and prints the defconfig name on
 stdout, for `make defconfig-<name>`; the menu goes to stderr. The name is
-<preset>-<hwclass>-<arch>-dev+qemu[+gui]+linux-dev, assembled by
+<preset>-<hwclass>-<arch>-dev+qemu[+gui], assembled by
 tools/build/gen_defconfigs.py:
 
   * the preset is the domain; its fragment name is the spelling (iot_hmi);
@@ -19,12 +19,10 @@ tools/build/gen_defconfigs.py:
     (config/axes/Kconfig.hwclass), read from Kconfig, not listed here;
   * the build is dev and the image is the QEMU one, so `make build && make
     qemu` boots it; +gui is added when the preset's USE is the desktop;
-  * the Linux personality is on only where Kconfig's USERLAND default is both
-    (config/axes/Kconfig.personality: desktop and server), as +linux-dev has
-    it: without the gate's pins (+linux), so BusyBox and, on x86_64, the
-    ring-3 runtime that hosts it take their Kconfig defaults, which are on.
-    Every other preset is an appliance: the native userland, nothing Linux,
-    no BusyBox, and nothing on the image a small board cannot hold.
+  * every preset defaults to the native userland, including desktop and
+    server. To request Linux compatibility, append +linux-dev to the name used
+    with `make defconfig-<name>` or select it in `make config`. The +linux
+    overlay retains the gate's explicit pins.
 
 --after NAME prints what was chosen and what to run next; it marks the choice
 green when tools/gate/preset_boot_green.tsv names a green boot row for the
@@ -37,7 +35,7 @@ tools/gate/rows/*.tsv.
 
 import os
 import platform
-import re
+import subprocess
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
@@ -128,12 +126,8 @@ def evidence_problems(green, rows_path=None):
     return out
 
 
-def preset_facts(preset):
-    """(hardware class, Linux userland) Kconfig defaults to under `preset`.
-
-    The class is the HWCLASS (config/axes/Kconfig.hwclass); the Linux userland is
-    whether the USERLAND choice defaults to both (config/axes/Kconfig.personality).
-    """
+def preset_hwclass(preset):
+    """The hardware class Kconfig defaults to under `preset`."""
     import kconfiglib
     old = os.getcwd()
     os.chdir(REPO)
@@ -142,16 +136,15 @@ def preset_facts(preset):
         k.syms["PRESET_" + preset.upper()].set_value(2)
         chosen = [s.name[len("HWCLASS_"):].lower() for s in k.syms.values()
                   if s.name.startswith("HWCLASS_") and s.str_value == "y"]
-        linux = k.syms["USERLAND_BOTH"].str_value == "y"
     finally:
         os.chdir(old)
     if len(chosen) != 1:
         raise Refused(f"preset {preset}: Kconfig selects {len(chosen)} hardware classes ({chosen})")
-    return chosen[0], linux
+    return chosen[0]
 
 
-def defconfig_name(preset, isa, hwclass, linux):
-    overlays = ("qemu",) + OVERLAYS_BY_PRESET.get(preset, ()) + (("linux-dev",) if linux else ())
+def defconfig_name(preset, isa, hwclass):
+    overlays = ("qemu",) + OVERLAYS_BY_PRESET.get(preset, ())
     return f"{preset}-{hwclass}-{isa}-dev+" + "+".join(overlays)
 
 
@@ -201,10 +194,13 @@ def after(name):
     parts = name.split("-")
     preset, hwclass, isa = parts[0], parts[1], parts[2]
     status, evidence = read_green()[(preset, isa)]
+    linux = any(o in ("linux", "linux-dev") for o in name.split("+")[1:])
     print(f"Chosen: {preset} on {isa} (hardware class {hwclass}, dev build, QEMU image, "
-          f"{'Linux personality with BusyBox' if '+linux-dev' in name else 'native userland'}"
+          f"{'Linux personality' if linux else 'native userland'}"
           f"{', GUI inputs' if '+gui' in name else ''}).")
-    if status == "green":
+    if linux:
+        print("Boot row: native preset evidence applies to the cell without the Linux overlay.")
+    elif status == "green":
         print(f"Boot row: green ({evidence}).")
     else:
         print("Boot row: experimental, no green preset boot row yet; it may not boot.")
@@ -264,10 +260,25 @@ def self_test():
     import kconfiglib
     os.chdir(REPO)
     k = kconfiglib.Kconfig("Kconfig", warn_to_stderr=False)
+    menu = os.path.abspath(__file__)
+    default = subprocess.run([sys.executable, menu], stdin=subprocess.DEVNULL,
+                             capture_output=True, text=True, timeout=30)
+    expected = f"generic-{preset_hwclass('generic')}-{host_isa()}-dev+qemu"
+    if default.returncode or default.stdout.strip() != expected:
+        fails.append(f"non-interactive default: got {default.stdout.strip()!r}, want {expected!r}")
+    for isa in ISAS:
+        selected = subprocess.run([sys.executable, menu, "--preset", "desktop", "--arch", isa],
+                                  stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+        expected = f"desktop-{preset_hwclass('desktop')}-{isa}-dev+qemu+gui"
+        if selected.returncode or selected.stdout.strip() != expected or selected.stderr:
+            fails.append(f"explicit desktop/{isa}: got {selected.stdout.strip()!r}, want {expected!r} without questions")
     for p in presets():
-        hw, linux = preset_facts(p)
+        hw = preset_hwclass(p)
         for isa in ISAS:
-            name = defconfig_name(p, isa, hw, linux)
+            name = defconfig_name(p, isa, hw)
+            if "+linux" in name:
+                fails.append(f"{name}: default defconfig requests Linux")
+                continue
             try:
                 text = gen_defconfigs.assemble(name)
             except gen_defconfigs.Refused as e:
@@ -284,22 +295,40 @@ def self_test():
                 fails.append(f"{name}: Kconfig drops an assignment: {w.strip()}")
             for sym, dep in kconfig_dropped.dropped(k):
                 fails.append(f"{name}: CONFIG_{sym}=y is refused (depends on {dep}), which `make defconfig` stops on")
+            for sym, cond in kconfig_dropped.forced(k):
+                fails.append(f"{name}: CONFIG_{sym}=n is refused (n needs {cond}), which `make defconfig` stops on")
             for sym in (f"PRESET_{p.upper()}", f"HWCLASS_{hw.upper()}", f"ARCH_{isa.upper()}",
-                        "BUILD_TYPE_DEV") + (("PERSONALITY_LINUX", "USERSPACE_GPL") if linux else ()):
+                        "BUILD_TYPE_DEV", "USERLAND_NATIVE"):
                 if k.syms[sym].str_value != "y":
                     fails.append(f"{name}: expands without {sym}")
-            if not linux and k.syms["PERSONALITY_LINUX"].str_value != "n":
-                fails.append(f"{name}: a preset without the Linux personality expands with PERSONALITY_LINUX")
-            for sym in ("BUSYBOX", "USERSPACE_GPL", "RELIBC") + (("PERSONALITY_LINUX_RUNTIME",) if isa == "x86_64" else ()):
-                want = "y" if linux else "n"
-                if k.syms[sym].str_value != want:
-                    fails.append(f"{name}: {sym} is {k.syms[sym].str_value}, want {want}")
+            for sym in ("PERSONALITY_LINUX", "RELIBC", "PERSONALITY_LINUX_RUNTIME"):
+                if k.syms[sym].str_value != "n":
+                    fails.append(f"{name}: {sym} is {k.syms[sym].str_value}, want n")
             if (k.syms["INPUTD"].str_value == "y") != (p in OVERLAYS_BY_PRESET):
                 fails.append(f"{name}: +gui is on exactly for the {', '.join(OVERLAYS_BY_PRESET)} preset")
+            if p == DEFAULT_PRESET:
+                path = os.path.join(gen_defconfigs.DEFDIR, name + ".config")
+                if not os.path.isfile(path) or open(path, encoding="utf-8").read() != text:
+                    fails.append(f"{name}: missing or stale defconfig for the Makefile default")
+                # Both the development overlay and the gate's pinned cell remain explicit.
+                for overlay in ("linux", "linux-dev"):
+                    explicit = name + "+" + overlay
+                    with tempfile.NamedTemporaryFile("w", suffix=".config") as t:
+                        t.write(gen_defconfigs.assemble(explicit))
+                        t.flush()
+                        k.load_config(t.name)
+                    for sym in ("USERLAND_BOTH", "PERSONALITY_LINUX", "RELIBC"):
+                        if k.syms[sym].str_value != "y":
+                            fails.append(f"{explicit}: expands without {sym}")
+                    if isa == "x86_64":
+                        want = "y" if overlay == "linux-dev" else "n"
+                        if k.syms["PERSONALITY_LINUX_RUNTIME"].str_value != want:
+                            fails.append(f"{explicit}: x86-64 Linux runtime must be {want}")
     for f in fails:
         print("defconfig_menu self-test: FAIL", f)
     if not fails:
-        print(f"defconfig_menu self-test: ok (7 data-file rules, {len(presets()) * len(ISAS)} presets x ISAs assemble)")
+        print(f"defconfig_menu self-test: ok (7 data-file rules, CLI selection, "
+              f"{len(presets()) * len(ISAS)} native cells and {2 * len(ISAS)} explicit Linux cells)")
     return 1 if fails else 0
 
 
@@ -326,7 +355,7 @@ def main(argv):
             after(after_name)
             return 0
         arch, preset = choose(arch, preset, sys.stdin.isatty())
-        print(defconfig_name(preset, arch, *preset_facts(preset)))
+        print(defconfig_name(preset, arch, preset_hwclass(preset)))
         return 0
     except Refused as e:
         print("make defconfig:", e, file=sys.stderr)

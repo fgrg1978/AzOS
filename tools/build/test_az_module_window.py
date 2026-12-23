@@ -6,15 +6,17 @@ that its defaults are the format constants every signed binding holds:
 
   1. with the Linux personality off and AZ_MODULES on, the configuration
      carries AZ_MODULE_WINDOW_* at 0x04000000 / 0x02000000;
-  2. `az_module.window_of` reads AZ_MODULE_WINDOW_* and ignores LX_*;
-  3. no native-host source (the .az host, azmod, relobj) reads an
-     LX_MODULE_WINDOW_* name;
-  4. the lx name stays, following the az one by default.
+  2. that configuration gives no Linux sizing (LX*, LINUX_*) a value, and
+     the options turned on bring them back;
+  3. `az_module.window_of` reads AZ_MODULE_WINDOW_*;
+  4. no native-host source (the .az host, azmod, relobj) reads an
+     LX_MODULE_WINDOW_* name.
 
     python3 tools/build/test_az_module_window.py      (exit 0 = all pass)
 """
 
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -73,16 +75,15 @@ if got is not None:
     check(got.get("CONFIG_AZ_MODULES") == "y" and got.get("CONFIG_FOREIGN_DRIVERS_LX") in (None, "n"), "no-lx AZ_MODULES kept")
     check((int(got["CONFIG_AZ_MODULE_WINDOW_BASE"], 0), int(got["CONFIG_AZ_MODULE_WINDOW_SIZE"], 0)) == (BASE, SIZE),
           "AZ_MODULE_WINDOW_* defaults are the format constants")
-    check((int(got["CONFIG_LX_MODULE_WINDOW_BASE"], 0), int(got["CONFIG_LX_MODULE_WINDOW_SIZE"], 0)) == (BASE, SIZE),
-          "LX_MODULE_WINDOW_* alias follows the az names")
+    sizings = [k for k in got if re.match(r"CONFIG_(LX|LINUX_)", k)]
+    check(not sizings, f"no Linux sizing with the personality off: {sizings}")
 
-moved = olddefconfig(["CONFIG_AZ_MODULES=y", "CONFIG_AZ_MODULE_WINDOW_BASE=0x6000000"])
-check(moved is not None and moved["CONFIG_LX_MODULE_WINDOW_BASE"] == "0x6000000", "the lx alias tracks a moved az base")
+lx = olddefconfig(["CONFIG_USERLAND_BOTH=y", "CONFIG_FOREIGN_DRIVERS_LX=y", "CONFIG_LX_SERVER_SKELETON=y", "CONFIG_MODULE_TOKENS=2"])
+check(lx is not None and lx.get("CONFIG_LX_MODULE_TOKENS") == "2" and lx.get("CONFIG_LINUX_FDS") == "16",
+      "the Linux sizings are back with the options on, the token share at most the table")
 
 check(window([]) == (BASE, SIZE, 4096), "no configuration: the format constants")
 check(window(["CONFIG_AZ_MODULE_WINDOW_BASE=0x6000000"])[0] == 0x6000000, "az_module reads AZ_MODULE_WINDOW_BASE")
-check(window(["CONFIG_LX_MODULE_WINDOW_BASE=0x6000000", "CONFIG_LX_MODULE_WINDOW_SIZE=0x100000"]) == (BASE, SIZE, 4096),
-      "az_module ignores LX_MODULE_WINDOW_*")
 
 native = ["tools/build/az_module.py", "userspace/drivers/ina_drv/src/az.rs"]
 native += [str(p.relative_to(ROOT)) for d in ("crates/core/relobj/src", "crates/core/azmod/src")

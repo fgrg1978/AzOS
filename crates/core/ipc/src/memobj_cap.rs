@@ -49,6 +49,9 @@ impl Host for Up {
     fn sweep_slot(&self, slot: u32) {
         objref::sweep_index(crate::cap::ty::SHM, slot);
     }
+    fn current_domain(&self) -> u32 {
+        crate::cap_store::domain_key_of(azos_sched::current_proc_tid())
+    }
     /// A live real-time task in the Domain, or a locked Domain, pins what the Domain holds.
     fn pins_memory(&self, key: u32) -> Option<u32> {
         azos_sched::domain_pinning_task(key)
@@ -92,10 +95,9 @@ pub fn memobj_resolve_map(
 }
 
 /// The object half of a capability MOVE: [`crate::cap_store::MoveHook`] for `Cap<Shm>`.
-pub fn memobj_moved(kind: CapType, resource: u32, from_tid: u32, to_tid: u32) {
-    if kind == crate::cap::ty::SHM {
-        memobj_moved_shm(resource, from_tid, to_tid);
-    }
+pub fn memobj_moved(entries: &[(CapType, u32)], from_tid: u32, to_tid: u32) -> Result<(), CapError> {
+    let objects = entries.iter().filter_map(|&(kind, r)| (kind == crate::cap::ty::SHM).then_some(r));
+    memobj_moved_shm(objects, from_tid, to_tid)
 }
 
 fn cap_perms_for(perms: MemPerms) -> crate::cap::CapPerms {
@@ -162,21 +164,14 @@ pub fn memobj_acquire_cap(
 
 /// Give back every reference `tid` holds except a pinned one, and delete the slot. A share made from it stays. Delete is not revoke. `Closed` while `tid` still has a mapping. The slot is deleted on every answer.
 /// Shm ids are first-free-slot, and `CapTable::get` checks only the cap-table slot's generation, which a teardown does not touch. A live cap after the reference is given up names the next region at that id.
+// `inline`: a kernel where nothing calls it carries no copy of it.
+#[inline]
 pub fn memobj_release_cap(
     tid: u32,
     table: &crate::cap::CapTable,
     cap: crate::cap::Cap<crate::cap::targets::Shm>,
 ) -> Result<(), MemObjError> {
-    memobj_release_cap_op(tid, table, cap, azos_abi::invoke::op(azos_abi::cap::CapKind::MemObj, azos_abi::invoke::CLASS_CTL, 0))
-}
-
-/// [`memobj_release_cap`] when the release is the caller's op. `op` discharges an `OP_MASK` caveat. `SYS_MO_UNMAP` passes the class-only `CTL` op.
-pub fn memobj_release_cap_op(
-    tid: u32,
-    table: &crate::cap::CapTable,
-    cap: crate::cap::Cap<crate::cap::targets::Shm>,
-    op: u16,
-) -> Result<(), MemObjError> {
+    let op = azos_abi::invoke::op(azos_abi::cap::CapKind::MemObj, azos_abi::invoke::CLASS_CTL, 0);
     let r = table.get_op(cap, crate::cap::CapPerms::READ, op)?;
     let released = memobj_release_holder_ref(tid, r);
     table.delete(cap);

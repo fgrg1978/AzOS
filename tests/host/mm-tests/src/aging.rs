@@ -2,17 +2,20 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The shipping age table, pool, codec and storm loop. The address space is a `Vec` of pages with an Accessed flag.
 
-use super::aging::{AgeTable, Cursor, FIRST_IDLE, OLDEST};
+use super::aging::{chunks_for, AgeTable, Chunk, Cursor, FIRST_IDLE, FLOOR, OLDEST, WINDOW};
 use super::budget::PageBudget;
 use super::zpool::{run_storm, Backing, Codec, Error, Packed, Pool, Reclaimee};
 use azos_arch_api::PAGE_SIZE;
-use std::alloc::{alloc, dealloc, Layout};
-use std::ptr::NonNull;
 
 const SP: usize = 0x8000_0000;
 const OWN: usize = 1;
 
-type T = AgeTable<8>;
+type T = AgeTable;
+
+/// A table of `n` records, for the life of the test process.
+fn table(n: usize) -> AgeTable {
+    AgeTable::from_store(Box::leak(vec![Chunk::EMPTY; n].into_boxed_slice()))
+}
 
 /// One pass over chunk `chunk` of `SP` with every page in scope.
 fn pass(t: &mut T, chunk: u32, resident: u64, accessed: u64) {
@@ -34,7 +37,7 @@ fn picks(t: &T, spaces: &[usize]) -> Vec<usize> {
 /// used starts youngest.
 #[test]
 fn a_new_page_starts_young_if_used_and_one_short_of_oldest_if_not() {
-    let mut t = T::new();
+    let mut t = table(8);
     pass(&mut t, 0, 0b11, 0b01);
     assert_eq!(t.age_of(SP, 0), Some(0));
     assert_eq!(t.age_of(SP, 1), Some(FIRST_IDLE));
@@ -45,7 +48,7 @@ fn a_new_page_starts_young_if_used_and_one_short_of_oldest_if_not() {
 /// the oldest instead of wrapping to the youngest.
 #[test]
 fn an_idle_page_stops_at_the_oldest_generation() {
-    let mut t = T::new();
+    let mut t = table(8);
     pass(&mut t, 0, 1, 0);
     assert_eq!(t.age_of(SP, 0), Some(2));
     for _ in 0..5 {
@@ -56,7 +59,7 @@ fn an_idle_page_stops_at_the_oldest_generation() {
 
 #[test]
 fn a_page_used_goes_back_to_the_youngest_generation() {
-    let mut t = T::new();
+    let mut t = table(8);
     for _ in 0..3 {
         pass(&mut t, 0, 0b111, 0);
     }
@@ -69,7 +72,7 @@ fn a_page_used_goes_back_to_the_youngest_generation() {
 
 /// Pages 0..5: 1 is used in the first pass, 3 in the second.
 fn five() -> T {
-    let mut t = T::new();
+    let mut t = table(8);
     pass(&mut t, 0, 0b11111, 0b00010);
     pass(&mut t, 0, 0b11111, 0b01000);
     t
@@ -104,10 +107,12 @@ fn the_cursor_never_hands_a_page_back() {
 /// Only the spaces the storm names: another Domain's pages are not its victims.
 #[test]
 fn only_the_named_spaces_are_offered() {
-    let mut t = T::new();
+    let mut t = table(8);
     t.begin(OWN);
     assert!(t.observe(OWN, SP, 0, u64::MAX, 0b1, 0));
     assert!(t.observe(2, SP + 0x1000_0000, 0, u64::MAX, 0b11, 0));
+    t.end(OWN);
+    t.end(2);
     assert_eq!(picks(&t, &[SP]), vec![0]);
     assert_eq!(picks(&t, &[SP + 0x1000_0000]), vec![0, 1]);
     assert_eq!(picks(&t, &[]), Vec::<usize>::new());
@@ -116,11 +121,12 @@ fn only_the_named_spaces_are_offered() {
 /// Chunks are met in address order whatever order they were first seen in.
 #[test]
 fn chunks_come_out_in_address_order() {
-    let mut t = T::new();
+    let mut t = table(8);
     t.begin(OWN);
     for chunk in [5u32, 1, 3] {
         assert!(t.observe(OWN, SP, chunk, u64::MAX, 1 << 2, 0));
     }
+    t.end(OWN);
     assert_eq!(picks(&t, &[SP]), vec![64 + 2, 3 * 64 + 2, 5 * 64 + 2]);
     assert_eq!(t.chunks(), 3);
 }
@@ -170,7 +176,7 @@ fn pages_that_leave_are_forgotten() {
 /// leaves the other part as it was.
 #[test]
 fn a_scope_keeps_to_its_own_pages() {
-    let mut t = T::new();
+    let mut t = table(8);
     pass(&mut t, 0, 0b1111, 0);
     t.begin(OWN);
     assert!(t.observe(OWN, SP, 0, 0b0011, 0b0001, 0b0001));
@@ -184,7 +190,7 @@ fn a_scope_keeps_to_its_own_pages() {
 /// and only for its own Domain.
 #[test]
 fn a_pass_sweeps_only_its_own_domains_chunks() {
-    let mut t = T::new();
+    let mut t = table(8);
     t.begin(OWN);
     assert!(t.observe(OWN, SP, 0, u64::MAX, 1, 0));
     assert!(t.observe(OWN, SP, 1, u64::MAX, 1, 0));
@@ -211,7 +217,7 @@ fn a_pass_sweeps_only_its_own_domains_chunks() {
 /// the chunk limit; the Domains still aged keep theirs.
 #[test]
 fn chunks_of_a_domain_no_longer_aged_are_released() {
-    let mut t = AgeTable::<2>::new();
+    let mut t = table(2);
     t.begin(OWN);
     assert!(t.observe(OWN, SP, 0, u64::MAX, 1, 0));
     assert_eq!(t.end(OWN).chunks, 1);
@@ -239,7 +245,7 @@ fn chunks_of_a_domain_no_longer_aged_are_released() {
 /// as they were, and a chunk with nothing resident costs no record.
 #[test]
 fn a_full_table_leaves_new_chunks_out_and_says_so() {
-    let mut t = AgeTable::<2>::new();
+    let mut t = table(2);
     t.begin(OWN);
     assert!(t.observe(OWN, SP, 0, u64::MAX, 1, 0));
     assert!(t.observe(OWN, SP, 1, u64::MAX, 1, 0));
@@ -253,22 +259,107 @@ fn a_full_table_leaves_new_chunks_out_and_says_so() {
     assert_eq!(t.end(OWN).overflow, 0);
 }
 
+/// Chunks first seen in a pass, in any order and twice, end up sorted among the old ones: every one is found afterwards.
+#[test]
+fn new_chunks_merge_in() {
+    let other = SP + 0x1000_0000;
+    let mut t = table(16);
+    t.begin(OWN);
+    for (sp, c) in [(SP, 0), (SP, 4), (SP, 8), (other, 0)] {
+        assert!(t.observe(OWN, sp, c, u64::MAX, 1, 0));
+    }
+    t.end(OWN);
+    t.begin(OWN);
+    for (sp, c) in [(SP, 6), (other, 3), (SP, 2), (SP, 10), (SP, 6), (SP, 0), (other, 1), (SP, 4), (SP, 8), (other, 0)] {
+        assert!(t.observe(OWN, sp, c, u64::MAX, 0b10, 0));
+    }
+    // The same chunk again with other pages of it: one record.
+    assert!(t.observe(OWN, SP, 6, 0b1100, 0b1100, 0));
+    assert_eq!(t.end(OWN).chunks, 9);
+    assert_eq!(t.chunks(), 9);
+    for (sp, c) in [(SP, 0), (SP, 2), (SP, 4), (SP, 6), (SP, 8), (SP, 10), (other, 0), (other, 1), (other, 3)] {
+        assert!(t.age_of(sp, (c as usize) << 6 | 1).is_some(), "chunk {c} of {sp:#x} is found");
+    }
+    assert!(t.age_of(SP, (6 << 6) | 2).is_some() && t.age_of(SP, (6 << 6) | 3).is_some(), "both observations of chunk 6 landed in one record");
+}
+
+/// A pass whose new chunks fall in a thousand different gaps leaves a sorted table.
+#[test]
+fn odd_chunks_fill_the_gaps() {
+    let mut t = table(2048);
+    t.begin(OWN);
+    for c in (0..2048).step_by(2) {
+        assert!(t.observe(OWN, SP, c, 1, 1, 0));
+    }
+    t.end(OWN);
+    t.begin(OWN);
+    for c in (0..2048).step_by(2) {
+        assert!(t.observe(OWN, SP, c, 1, 1, 0));
+    }
+    for c in (1..2048).step_by(2) {
+        assert!(t.observe(OWN, SP, c, 1, 1, 0));
+    }
+    assert_eq!(t.end(OWN).chunks, 2048);
+    for c in 0..2048usize {
+        assert!(t.age_of(SP, c << 6).is_some(), "chunk {c} is found");
+    }
+}
+
+/// A chunk of a pass counts against the capacity before the pass ends.
+#[test]
+fn pass_fills_the_table() {
+    let mut t = table(3);
+    t.begin(OWN);
+    assert!(t.observe(OWN, SP, 5, 1, 1, 0));
+    assert!(t.observe(OWN, SP, 1, 1, 1, 0));
+    assert!(t.observe(OWN, SP, 3, 1, 1, 0));
+    assert!(!t.observe(OWN, SP, 4, 1, 1, 0), "no room, though none is merged yet");
+    assert_eq!(t.end(OWN), super::aging::Tally { pages: 3, chunks: 3, overflow: 1 });
+}
+
 /// The table costs what Kconfig says: 48 bytes per chunk.
 #[test]
 fn a_chunk_costs_48_bytes() {
-    assert_eq!(core::mem::size_of::<AgeTable<256>>() - core::mem::size_of::<AgeTable<0>>(), 256 * 48);
+    assert_eq!(core::mem::size_of::<Chunk>(), 48);
+}
+
+const GIB_PAGES: usize = (1 << 30) / PAGE_SIZE;
+const CEIL: usize = 1 << 20;
+
+/// The table is sized from the RAM: every window of a dense machine gets a record, and the ceiling stays a ceiling.
+#[test]
+fn age_table_follows_the_ram() {
+    for gib in [1, 4, 64] {
+        let n = chunks_for(gib * GIB_PAGES, CEIL);
+        assert!(n >= gib * GIB_PAGES / WINDOW, "{gib} GiB: {n} records leave dense windows out");
+        assert!(n <= CEIL);
+    }
+    assert!(chunks_for(64 * GIB_PAGES, CEIL) > chunks_for(4 * GIB_PAGES, CEIL), "more RAM, more records");
+    assert_eq!(chunks_for(64 * GIB_PAGES, 4096), 4096, "the ceiling holds");
+    assert_eq!(chunks_for(0, CEIL), FLOOR, "a small machine takes the floor");
+    assert_eq!(chunks_for(GIB_PAGES, 16), 16, "a ceiling under the floor wins");
+}
+
+/// A table of the size the RAM asks for tracks every window of a dense machine, and says nothing about overflow.
+#[test]
+fn sized_table_tracks_every_window() {
+    let windows = 4 * GIB_PAGES / WINDOW;
+    let mut t = table(chunks_for(4 * GIB_PAGES, CEIL));
+    t.begin(OWN);
+    for w in 0..windows {
+        assert!(t.observe(OWN, SP, w as u32, u64::MAX, u64::MAX, 0), "window {w} fits");
+    }
+    assert_eq!(t.end(OWN), super::aging::Tally { pages: (windows * WINDOW) as u32, chunks: windows as u32, overflow: 0 });
 }
 
 struct Heap;
 
 impl Backing for Heap {
-    fn alloc(&self, bytes: usize) -> Option<NonNull<u8>> {
-        // SAFETY: a non-zero size.
-        NonNull::new(unsafe { alloc(Layout::from_size_align(bytes, 4096).unwrap()) })
+    fn alloc(&self, bytes: usize) -> Option<&'static mut [u8]> {
+        Some(super::zpool_rows::segment(bytes))
     }
-    fn free(&self, p: NonNull<u8>, bytes: usize) {
-        // SAFETY: `p` came from `alloc` above with this layout.
-        unsafe { dealloc(p.as_ptr(), Layout::from_size_align(bytes, 4096).unwrap()) }
+    fn free(&self, seg: &'static mut [u8]) {
+        super::zpool_rows::drop_segment(seg);
     }
 }
 
@@ -312,7 +403,7 @@ struct AgedSpace {
     pages: Vec<Option<Vec<u8>>>,
     /// The Accessed flags, cleared by `age`.
     used: Vec<bool>,
-    table: AgeTable<4>,
+    table: AgeTable,
     cursor: Cursor,
     /// Pages the coder was asked about, in order.
     packed: Vec<usize>,
@@ -326,7 +417,7 @@ impl AgedSpace {
             codec: Codec::new(&KEY, 75),
             pages: pages.into_iter().map(Some).collect(),
             used: vec![false; n],
-            table: AgeTable::new(),
+            table: table(4),
             cursor: Cursor::default(),
             packed: vec![],
         }
@@ -481,7 +572,7 @@ fn a_same_filled_page_is_deduped_before_the_coder_sees_it() {
 /// the oldest and the walk is address order, as it was.
 #[test]
 fn without_an_accessed_bit_the_walk_is_address_order() {
-    let mut t = T::new();
+    let mut t = table(8);
     for _ in 0..4 {
         pass(&mut t, 0, 0b1111_0000, 0);
     }
@@ -513,4 +604,41 @@ fn a_domain_is_aged_once_per_interval_and_only_above_low() {
     b.note_aged(9_000);
     b.set_limit_marked(100, 80, 60);
     assert!(b.aging_due(9_001, 100_000));
+}
+
+/// An owner's score is its pages' ages added up: the long idle Domain ranks above the one with a few idle pages, and a Domain whose
+/// pages were all touched comes last.
+#[test]
+fn coldest_domain_comes_first() {
+    let mut t = table(8);
+    let idle = |t: &mut T, owner: usize, space: usize, resident: u64, accessed: u64| {
+        for _ in 0..2 {
+            t.begin(owner);
+            assert!(t.observe(owner, space, 0, u64::MAX, resident, accessed));
+            t.end(owner);
+        }
+    };
+    idle(&mut t, 1, SP, u64::MAX, 0);
+    idle(&mut t, 2, SP + 0x1000_0000, 0xFF, 0);
+    idle(&mut t, 3, SP + 0x2000_0000, u64::MAX, u64::MAX);
+    assert_eq!(t.coldness(1), 64 * u64::from(OLDEST));
+    assert_eq!(t.coldness(2), 8 * u64::from(OLDEST));
+    assert_eq!(t.coldness(3), 0);
+    let mut keys = [(3usize, 0u64), (2, 0), (1, 0)];
+    t.coldest_first(&mut keys, |k| k);
+    assert_eq!(keys.map(|k| k.0), [1, 2, 3]);
+    assert_eq!(keys.map(|k| k.1), [64 * u64::from(OLDEST), 8 * u64::from(OLDEST), 0]);
+}
+
+/// The clock of a Domain with no limit: due once per interval, only with something charged.
+#[test]
+fn unlimited_domain_aged_when_asked() {
+    let free = PageBudget::new();
+    assert!(!free.aging_due_global(1, 1000), "nothing charged");
+    assert!(free.charge(50));
+    assert!(free.aging_due_global(1, 1000));
+    free.note_aged(500);
+    assert!(!free.aging_due_global(1499, 1000));
+    assert!(free.aging_due_global(1500, 1000));
+    assert!(!free.aging_due(1500, 1000), "its own clock still wants marks");
 }

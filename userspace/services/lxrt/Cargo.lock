@@ -70,6 +70,7 @@ dependencies = [
  "azos_ktest",
  "azos_libsys_macros",
  "azos_rings",
+ "azos_rt_core",
 ]
 
 [[package]]
@@ -106,7 +107,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_lx_sys"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+ "azos_rt_core",
+]
+
+[[package]]
+name = "azos_posix_compat"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+ "azos_libsys",
+]
+
+[[package]]
 name = "azos_rings"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+]
+
+[[package]]
+name = "azos_rt_core"
 version = "0.1.0"
 dependencies = [
  "azos_abi",
@@ -120,6 +144,8 @@ dependencies = [
  "azos_libsys",
  "azos_linux_abi",
  "azos_linux_rt",
+ "azos_lx_sys",
+ "azos_posix_compat",
 ]
 
 [[package]]

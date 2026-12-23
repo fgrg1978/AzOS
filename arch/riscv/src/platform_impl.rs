@@ -37,7 +37,7 @@ impl ArchPlatform for Riscv64 {
 
     #[inline]
     fn tlb_join(&self, cpu: usize) {
-        crate::tlb::note_hart_online(cpu)
+        assert!(crate::tlb::note_hart_online(cpu), "boot CPU outside the TLB table");
     }
 
     #[inline]
@@ -49,7 +49,8 @@ impl ArchPlatform for Riscv64 {
 
     #[inline]
     fn tlb_return(&self, cpu: usize, word: usize) {
-        crate::tlb::publish(cpu, word)
+        crate::tlb::publish(cpu, word);
+        crate::cpu::sfence_vma();
     }
 
     #[inline]
@@ -61,6 +62,18 @@ impl ArchPlatform for Riscv64 {
     unsafe fn cpu_stop_current(&self) -> isize {
         // SAFETY: the caller's contract.
         unsafe { crate::firmware::stop_current() }
+    }
+
+    /// The entry writes `sp` to `sscratch`, and the frame tag just under it: both stay for the task's life.
+    unsafe fn restart_stack(&self, top: usize, f: extern "C" fn() -> !) -> ! {
+        // SAFETY: the caller's contract. An interrupt between the two builds its frame under `top`. `s0` 0 ends a
+        // frame walk; `jr` leaves no return address.
+        unsafe {
+            core::arch::asm!(
+                "mv sp, t1", "li s0, 0", "li ra, 0", "jr t0",
+                in("t1") top, in("t0") f, options(noreturn),
+            )
+        }
     }
 
     #[inline]
@@ -195,6 +208,11 @@ impl ArchPlatform for Riscv64 {
     #[inline]
     fn install_user_root_local(&self, word: usize) {
         crate::cpu::write_satp(word);
+    }
+
+    #[inline]
+    fn leave_user_root_local(&self, word: usize, _published: usize) {
+        crate::cpu::leave_satp(word);
     }
 
     type CalleeSaved = CalleeSaved;

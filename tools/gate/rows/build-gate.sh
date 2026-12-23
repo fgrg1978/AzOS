@@ -36,7 +36,7 @@ par -s -a -h "board:vf2 pstore boot counter" host_job_run farm_board_row "board:
 # gate-slot: link_release_qemu 10
 gate_rows_link_release_qemu() {
     # shellcheck disable=SC2046
-    TOPOLOGY_PUBKEY_PATH="$GATE_RELEASE_PUB" PROD_PUBKEY_PATH="$GATE_RELEASE_PUB" KCONFIG_CONFIG="$LINKREL_CONFIG" CARGO_TARGET_DIR="$LINKREL_DIR" \
+    TOPOLOGY_PUBKEY_PATH="$GATE_RELEASE_PUB" PROD_PUBKEY_PATH="$GATE_RELEASE_PUB" ROOT_PUBKEY_PATH="$GATE_RELEASE_ROOT_PUB" MODULE_PUBKEY_PATH=none KCONFIG_CONFIG="$LINKREL_CONFIG" CARGO_TARGET_DIR="$LINKREL_DIR" \
         build "link release (qemu)" --release $(python3 "${REPO_ROOT}/tools/build/kconfig_to_cargo.py" "$LINKREL_CONFIG")
 } # gate rows
 
@@ -99,7 +99,9 @@ ci_row "topology key: release refuses test" release_testkey_row
 #       exists, which then is the key): refused, on the line that asks for one;
 #   (d) the gate's throwaway release key: builds (so (a)-(c) cannot pass on an
 #       unrelated compile error);
-#   (e) the dev (primary) config + the TEST key: builds.
+#   (e) the dev (primary) config + the TEST key: builds;
+#   (f) the fleet config (KEY_ROTATION) with no rotation root: refused (skipped where
+#       tools/keys/root_pub.bin exists).
 # Canary (by hand): `update-canary-release-key` in the host suite (rows below);
 # drop the `refuse_unfit_key_in_release` call in build.rs and (a)-(c) go red.
 release_otakey_row() {
@@ -123,9 +125,16 @@ release_otakey_row() {
         fi
     fi
     if [ -z "$why" ]; then
-        out="$(PROD_PUBKEY_PATH="$GATE_RELEASE_PUB" KCONFIG_CONFIG="$FLEET_CONFIG" CARGO_TARGET_DIR="$tdir" \
+        out="$(PROD_PUBKEY_PATH="$GATE_RELEASE_PUB" ROOT_PUBKEY_PATH="$GATE_RELEASE_ROOT_PUB" KCONFIG_CONFIG="$FLEET_CONFIG" CARGO_TARGET_DIR="$tdir" \
                "$CARGO" build --release -p azos_ota --target "$tgt" 2>&1)" \
             || why="(d) the release build with the gate's release key failed: $(printf '%s\n' "$out" | grep -m1 -E '^error|error:')"
+    fi
+    if [ -z "$why" ] && [ ! -f "$REPO_ROOT/tools/keys/root_pub.bin" ]; then
+        out="$(PROD_PUBKEY_PATH="$GATE_RELEASE_PUB" ROOT_PUBKEY_PATH="$AZOS_OUT/build/gate-keys/absent_root_pub.bin" KCONFIG_CONFIG="$FLEET_CONFIG" CARGO_TARGET_DIR="$tdir" \
+               "$CARGO" build --release -p azos_ota --target "$tgt" 2>&1)"; rc=$?
+        if [ "$rc" -eq 0 ] || ! printf '%s\n' "$out" | qgrep -q "needs the rotation root key"; then
+            why="(f) the release build with key rotation and no root did not refuse (rc=$rc)"
+        fi
     fi
     if [ -z "$why" ]; then
         out="$(PROD_PUBKEY_PATH="$REPO_ROOT/tools/keys/test_pub.bin" KCONFIG_CONFIG="$PRIMARY_CONFIG" CARGO_TARGET_DIR="$tdir" \

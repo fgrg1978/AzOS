@@ -51,6 +51,7 @@ static ORPHAN_SLOT_IN_WINDOW: Mutex<Option<(bool, bool, bool, usize)>> = Mutex::
 /// Calls that reached `idl_call`, so a refusal can be shown to have
 /// executed nothing.
 static CALLS: AtomicU32 = AtomicU32::new(0);
+static OWNER_PASS_GAP: crate::port_link::TestHook = crate::port_link::TestHook::new();
 
 /// The orphan window, from inside the pass: the owner dies (and, when
 /// asked, another ring is created) while the entry runs.
@@ -77,42 +78,53 @@ fn orphan_window() {
     }
 }
 
+/// A window over a test's own buffer.
+fn over(buf: &mut [u8]) -> SharedWindow<'_> {
+    buf.into()
+}
+
+/// Takes a window's bytes as a hook of the kernel does: one copy.
+fn taken(win: SharedWindow<'_>) -> Vec<u8> {
+    let mut v = vec![0; win.len()];
+    win.copy_out(&mut v);
+    v
+}
+
 /// `(owner, cap, len)` of every send that reached the socket.
-static NET_SEEN: Mutex<Vec<(u32, u32, usize)>> = Mutex::new(Vec::new());
-fn hook_net_send(owner: u32, cap: u32, _d: *const u8, l: usize) -> OpResult {
+static NET_SEEN: Mutex<Vec<(u32, u64, usize)>> = Mutex::new(Vec::new());
+fn hook_net_send(owner: u32, cap: u64, d: SharedWindow<'_>) -> OpResult {
     if CONTAINED.load(AOrd::SeqCst) {
-        return Err(azos_abi::error::Status::Again.to_syscall_ret() as i32);
+        return Err(IO_ERR_CONTAINED);
     }
-    if cap == BAD_CAP {
+    if cap == BAD_CAP as u64 {
         return Err(E_STALE);
     }
+    let l = taken(d).len();
     NET_SEEN.lock().unwrap_or_else(|e| e.into_inner()).push((owner, cap, l));
     Ok(l as i32)
 }
 /// `(owner, cap, len, buffer address)` of every receive that reached the
 /// socket.
-static RECV_SEEN: Mutex<Vec<(u32, u32, usize, usize)>> = Mutex::new(Vec::new());
+static RECV_SEEN: Mutex<Vec<(u32, u64, usize, usize)>> = Mutex::new(Vec::new());
 /// What a receive on the test socket delivers.
 const RECV_BYTES: &[u8; 4] = b"RECV";
-fn hook_net_recv(owner: u32, cap: u32, buf: *mut u8, len: usize) -> OpResult {
-    if cap == BAD_CAP {
+fn hook_net_recv(owner: u32, cap: u64, buf: SharedWindow<'_>) -> OpResult {
+    if cap == BAD_CAP as u64 {
         return Err(E_STALE);
     }
-    RECV_SEEN.lock().unwrap_or_else(|e| e.into_inner()).push((owner, cap, len, buf as usize));
-    let n = len.min(RECV_BYTES.len());
-    // SAFETY: `dispatch_sqe` bounded `buf..buf + len` inside the ring's data
-    // buffer or the registered buffer's arena.
-    unsafe { core::ptr::copy_nonoverlapping(RECV_BYTES.as_ptr(), buf, n) };
-    Ok(n as i32)
+    RECV_SEEN.lock().unwrap_or_else(|e| e.into_inner()).push((owner, cap, buf.len(), buf.addr()));
+    Ok(buf.copy_in(RECV_BYTES) as i32)
 }
 
 /// Connections waiting on the test listener.
 static ACCEPT_WAITING: AtomicU32 = AtomicU32::new(0);
 /// The handle the test listener's accept mints: its type bits make it
 /// negative as an `i32`, as a real `Cap<Socket>` is.
-const ACCEPTED: u32 = 0x9A00_0042;
-fn hook_net_accept(_owner: u32, cap: u32) -> Option<OpResult> {
-    if cap == BAD_CAP {
+const ACCEPTED: u64 = 0x1234_5678_9A00_0042;
+/// A socket handle that was good at the submit and is revoked now; 0 for none.
+static SOCK_REVOKED: AtomicU64 = AtomicU64::new(0);
+fn hook_net_accept(_owner: u32, cap: u64) -> Option<Result<u64, i32>> {
+    if cap == BAD_CAP as u64 || cap == SOCK_REVOKED.load(AOrd::SeqCst) {
         return Some(Err(E_STALE));
     }
     let n = ACCEPT_WAITING.load(AOrd::SeqCst);
@@ -120,25 +132,28 @@ fn hook_net_accept(_owner: u32, cap: u32) -> Option<OpResult> {
         return None;
     }
     ACCEPT_WAITING.store(n - 1, AOrd::SeqCst);
-    Some(Ok(ACCEPTED as i32))
+    Some(Ok(ACCEPTED))
 }
 /// Whether the test socket's handshake has ended (connected).
 static CONNECTED: AtomicU32 = AtomicU32::new(0);
 /// `(cap, peer port, deadline)` of every connect started.
-static CONNECT_SEEN: Mutex<Vec<(u32, u16, u64)>> = Mutex::new(Vec::new());
+static CONNECT_SEEN: Mutex<Vec<(u64, u16, u64)>> = Mutex::new(Vec::new());
 /// The attempt id the test socket's connect start answers.
 static CONNECT_ATTEMPT: AtomicU32 = AtomicU32::new(1);
 /// The attempt the last look at a parked connect asked about.
 static CONNECT_POLLED: AtomicU32 = AtomicU32::new(0);
-fn hook_net_connect(_owner: u32, cap: u32, req: &azos_abi::net::ConnectReq) -> OpResult {
-    if cap == BAD_CAP {
+fn hook_net_connect(_owner: u32, cap: u64, req: &azos_abi::net::ConnectReq) -> OpResult {
+    if cap == BAD_CAP as u64 {
         return Err(E_STALE);
     }
     CONNECT_SEEN.lock().unwrap_or_else(|e| e.into_inner()).push((cap, req.to.port(), req.deadline()));
     Ok(CONNECT_ATTEMPT.load(AOrd::SeqCst) as i32)
 }
-fn hook_net_connect_poll(_owner: u32, _cap: u32, deadline_ns: u64, attempt: u32) -> Option<OpResult> {
+fn hook_net_connect_poll(_owner: u32, cap: u64, deadline_ns: u64, attempt: u32) -> Option<OpResult> {
     CONNECT_POLLED.store(attempt, AOrd::SeqCst);
+    if cap == SOCK_REVOKED.load(AOrd::SeqCst) {
+        return Some(Err(E_STALE));
+    }
     if attempt != CONNECT_ATTEMPT.load(AOrd::SeqCst) {
         return Some(Ok(-1));
     }
@@ -174,14 +189,14 @@ fn arena_byte(i: usize) -> u8 {
 static BUF_PINS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static BUF_NEXT: AtomicU32 = AtomicU32::new(1);
 /// `(owner, cap, offset, len)` of every registration that reached the pin hook.
-static BUF_PIN_SEEN: Mutex<Vec<(u32, u32, u32, u32)>> = Mutex::new(Vec::new());
+static BUF_PIN_SEEN: Mutex<Vec<(u32, u64, u32, u32)>> = Mutex::new(Vec::new());
 /// A clone shares a frame of every pinned object: the kernel may not write.
 static BUF_SHARED: AtomicBool = AtomicBool::new(false);
 fn pins() -> Vec<u32> {
     BUF_PINS.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
-fn hook_buf_pin(owner: u32, cap: u32, offset: u32, len: u32) -> Result<PinnedBuf, i32> {
-    if cap == BAD_CAP {
+fn hook_buf_pin(owner: u32, cap: u64, offset: u32, len: u32) -> Result<PinnedBuf, i32> {
+    if cap == BAD_CAP as u64 {
         return Err(E_STALE);
     }
     BUF_PIN_SEEN.lock().unwrap_or_else(|e| e.into_inner()).push((owner, cap, offset, len));
@@ -208,7 +223,7 @@ fn hook_buf_usable(_owner: u32, _r: u32, sink: bool) -> bool {
 /// `idl_call`. The test endpoint answers status 7 (a value no refusal
 /// carries) and each request word past the header plus one; [`BAD_CAP`]
 /// is refused as a stale handle.
-static CALLS_SEEN: Mutex<Vec<(u32, u32, Vec<u64>)>> = Mutex::new(Vec::new());
+static CALLS_SEEN: Mutex<Vec<(u32, u64, Vec<u64>)>> = Mutex::new(Vec::new());
 /// The pass deadline of every call that reached `idl_call`.
 static DEADLINES_SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 /// The test clock: calls made with a deadline so far, and how many of them
@@ -219,8 +234,8 @@ static CLOCK_LIMIT: AtomicU32 = AtomicU32::new(u32::MAX);
 /// errno it refuses with.
 const RECEIPT: u64 = 0xEC1E_0001;
 const E_EXPIRED: i32 = -216;
-fn hook_idl_call(owner: u32, ep: u32, req: &[u64; CALL_WORDS], n: usize, deadline: u64, rep: &mut [u64; CALL_WORDS]) -> Result<(), i32> {
-    if ep == BAD_CAP {
+fn hook_idl_call(owner: u32, ep: u64, req: &[u64; CALL_WORDS], n: usize, deadline: u64, rep: &mut [u64; CALL_WORDS]) -> Result<(), i32> {
+    if ep == BAD_CAP as u64 {
         return Err(E_STALE);
     }
     DEADLINES_SEEN.lock().unwrap_or_else(|e| e.into_inner()).push(deadline);
@@ -233,35 +248,57 @@ fn hook_idl_call(owner: u32, ep: u32, req: &[u64; CALL_WORDS], n: usize, deadlin
     CALLS.fetch_add(1, AOrd::SeqCst);
     CALLS_SEEN.lock().unwrap_or_else(|e| e.into_inner()).push((owner, ep, req[..n].to_vec()));
     orphan_window();
+    OWNER_PASS_GAP.run(true);
     rep[0] = 7;
     for (o, w) in rep.iter_mut().zip(req.iter()).take(n).skip(1) {
         *o = w + 1;
     }
     Ok(())
 }
-fn calls_seen() -> Vec<(u32, u32, Vec<u64>)> {
+fn calls_seen() -> Vec<(u32, u64, Vec<u64>)> {
     CALLS_SEEN.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
+
+/// An admission question an entry asked, in order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Asked {
+    Gate(OpGate),
+    Pledge(u64, u8),
+}
+static ASKED: Mutex<Vec<Asked>> = Mutex::new(Vec::new());
+fn asked() -> Vec<Asked> {
+    ASKED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+fn ask(q: Asked) {
+    ASKED.lock().unwrap_or_else(|e| e.into_inner()).push(q);
+}
+/// Refuse every seccomp question / every pledge question.
+static DENY_ALL_SECCOMP: AtomicBool = AtomicBool::new(false);
+static DENY_ALL_PLEDGE: AtomicBool = AtomicBool::new(false);
 
 /// The one syscall number the test profile denies; 0 for none.
 static SECCOMP_DENIES: AtomicU64 = AtomicU64::new(0);
 fn hook_syscall_allowed(_owner: u32, nr: u64) -> bool {
-    SECCOMP_DENIES.load(AOrd::SeqCst) != nr
+    ask(Asked::Gate(OpGate::Syscall(nr)));
+    !DENY_ALL_SECCOMP.load(AOrd::SeqCst) && SECCOMP_DENIES.load(AOrd::SeqCst) != nr
 }
 /// The one interface host key the test profile denies; 0 for none.
 static IFACE_DENIES: AtomicU32 = AtomicU32::new(0);
 fn hook_iface_allowed(_owner: u32, key: u16) -> bool {
-    IFACE_DENIES.load(AOrd::SeqCst) != key as u32
+    ask(Asked::Gate(OpGate::Iface(key)));
+    !DENY_ALL_SECCOMP.load(AOrd::SeqCst) && IFACE_DENIES.load(AOrd::SeqCst) != key as u32
 }
 /// The one op the test profile denies; 0 for none.
 static OP_DENIES: AtomicU32 = AtomicU32::new(0);
 fn hook_op_allowed(_owner: u32, op: u16) -> bool {
-    OP_DENIES.load(AOrd::SeqCst) != op as u32
+    ask(Asked::Gate(OpGate::Op(op)));
+    !DENY_ALL_SECCOMP.load(AOrd::SeqCst) && OP_DENIES.load(AOrd::SeqCst) != op as u32
 }
 /// The one pledge mask bit the test Domain has given up; 255 for none.
 static PLEDGE_DROPPED: AtomicU32 = AtomicU32::new(255);
-fn hook_pledge_allowed(_owner: u32, _nr: u64, bit: u8) -> bool {
-    PLEDGE_DROPPED.load(AOrd::SeqCst) != bit as u32
+fn hook_pledge_allowed(_owner: u32, nr: u64, bit: u8) -> bool {
+    ask(Asked::Pledge(nr, bit));
+    !DENY_ALL_PLEDGE.load(AOrd::SeqCst) && PLEDGE_DROPPED.load(AOrd::SeqCst) != bit as u32
 }
 /// What `write_contained` answers.
 static CONTAINED: AtomicBool = AtomicBool::new(false);
@@ -282,26 +319,35 @@ const BAD_CAP: u32 = 0xDEAD;
 const E_STALE: i32 = azos_abi::error::Status::CapStale.to_syscall_ret() as i32;
 /// `(owner, cap, write, len)` of every call that reached a file or
 /// channel hook (`write` is `true` for a channel send).
-static IO_SEEN: Mutex<Vec<(u32, u32, bool, usize)>> = Mutex::new(Vec::new());
-fn io_seen() -> Vec<(u32, u32, bool, usize)> {
+static IO_SEEN: Mutex<Vec<(u32, u64, bool, usize)>> = Mutex::new(Vec::new());
+fn io_seen() -> Vec<(u32, u64, bool, usize)> {
     IO_SEEN.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
-fn io_hook(owner: u32, cap: u32, write: bool, len: usize) -> OpResult {
-    if cap == BAD_CAP {
+fn io_hook(owner: u32, cap: u64, write: bool, len: usize) -> OpResult {
+    if cap == BAD_CAP as u64 {
         return Err(E_STALE);
     }
     IO_SEEN.lock().unwrap_or_else(|e| e.into_inner()).push((owner, cap, write, len));
     Ok(len as i32)
 }
-fn hook_file_io(owner: u32, cap: u32, write: bool, _b: *mut u8, len: usize) -> OpResult {
-    io_hook(owner, cap, write, len)
+fn hook_file_io(owner: u32, cap: u64, place: azos_abi::fs::Place, write: bool, b: SharedWindow<'_>) -> OpResult {
+    FILE_PLACES.lock().unwrap().push(place);
+    if write {
+        taken(b);
+    }
+    io_hook(owner, cap, write, b.len())
 }
+static FILE_PLACES: Mutex<Vec<azos_abi::fs::Place>> = Mutex::new(Vec::new());
 /// `(badge, write, sector, len)` of every block entry that reached the
 /// op table.
 static BLOCK_SEEN: Mutex<Vec<(u32, bool, u64, usize)>> = Mutex::new(Vec::new());
 /// Block entries that ran on the synchronous path (`block_io`).
 static BLOCK_INLINE: AtomicU32 = AtomicU32::new(0);
-fn hook_block_io(badge: u32, write: bool, sector: u64, _b: *mut u8, len: usize) -> OpResult {
+fn hook_block_io(badge: u32, write: bool, sector: u64, b: SharedWindow<'_>) -> OpResult {
+    let len = b.len();
+    if write {
+        taken(b);
+    }
     BLOCK_SEEN.lock().unwrap_or_else(|e| e.into_inner()).push((badge, write, sector, len));
     BLOCK_INLINE.fetch_add(1, AOrd::SeqCst);
     Ok(len as i32)
@@ -327,6 +373,8 @@ const OK: u8 = 1;
 const BAD: u8 = 2;
 const GONE: u8 = 3;
 static BLOCK_REQS: Mutex<Vec<Req>> = Mutex::new(Vec::new());
+/// The deadline each queued request was given.
+static BLOCK_DUE: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 static BLOCK_ORPHANS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 fn block_reqs() -> Vec<Req> {
     BLOCK_REQS.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -338,7 +386,8 @@ fn block_orphans() -> Vec<u32> {
 fn pattern(t: u32) -> u8 {
     0xA0 | (t as u8 & 0x0F)
 }
-fn hook_block_start(_owner: u32, badge: u32, write: bool, sector: u64, buf: *const u8, len: usize) -> BlockStart {
+fn hook_block_start(_owner: u32, badge: u32, write: bool, sector: u64, buf: SharedWindow<'_>, deadline: u64) -> BlockStart {
+    let len = buf.len();
     match BLOCK_MODE.load(AOrd::SeqCst) {
         1 => return BlockStart::Unqueueable,
         2 => return BlockStart::Refused(IO_ERR_PERM),
@@ -348,13 +397,12 @@ fn hook_block_start(_owner: u32, badge: u32, write: bool, sector: u64, buf: *con
     BLOCK_SEEN.lock().unwrap_or_else(|e| e.into_inner()).push((badge, write, sector, len));
     let token = BLOCK_NEXT.fetch_add(1, AOrd::SeqCst);
     // A write's bytes are taken NOW, as the kernel's entry takes them.
-    // SAFETY: `dispatch_sqe` bounded `[buf, buf + len)` inside the ring's
-    // data buffer.
-    let data = if write { unsafe { core::slice::from_raw_parts(buf, len) }.to_vec() } else { Vec::new() };
+    let data = if write { taken(buf) } else { Vec::new() };
+    BLOCK_DUE.lock().unwrap_or_else(|e| e.into_inner()).push(deadline);
     BLOCK_REQS.lock().unwrap_or_else(|e| e.into_inner()).push(Req { token, write, len, state: Q, data });
     BlockStart::Queued(token)
 }
-fn hook_block_poll(token: u32, out: *mut u8, len: usize) -> Option<i32> {
+fn hook_block_poll(token: u32, out: SharedWindow<'_>) -> Option<i32> {
     let mut q = BLOCK_REQS.lock().unwrap_or_else(|e| e.into_inner());
     let i = q.iter().position(|r| r.token == token)?;
     match q[i].state {
@@ -362,9 +410,7 @@ fn hook_block_poll(token: u32, out: *mut u8, len: usize) -> Option<i32> {
         OK => {
             let r = q.remove(i);
             if !r.write {
-                // SAFETY: `block_poll` is handed a window `[out, out + len)` inside the
-                // ring's data buffer.
-                unsafe { core::ptr::write_bytes(out, pattern(token), len) };
+                out.copy_in(&vec![pattern(token); out.len()]);
             }
             Some(r.len as i32)
         }
@@ -405,13 +451,18 @@ static NOW_NS: AtomicU64 = AtomicU64::new(0);
 fn hook_deadline_reached(deadline: u64) -> bool {
     NOW_NS.load(AOrd::SeqCst) >= deadline
 }
+/// The clock offsets the ring timers convert with, and the step generation.
+static OFFSETS: Mutex<azos_abi::time::ClockOffsets> = Mutex::new(azos_abi::time::ClockOffsets::ZERO);
+fn hook_clock_now() -> (azos_abi::time::ClockOffsets, u64) {
+    (*OFFSETS.lock().unwrap_or_else(|e| e.into_inner()), NOW_NS.load(AOrd::SeqCst))
+}
 /// Flush tickets: the last one asked for, and the last one done (the
 /// test plays the flusher). `FLUSH_FAILS`: the done flush failed.
 static FLUSH_ASKED: AtomicU64 = AtomicU64::new(0);
 static FLUSH_DONE: AtomicU64 = AtomicU64::new(0);
 static FLUSH_FAILS: AtomicBool = AtomicBool::new(false);
-fn hook_file_fsync(owner: u32, cap: u32) -> OpResult64 {
-    if cap == BAD_CAP {
+fn hook_file_fsync(owner: u32, cap: u64) -> OpResult64 {
+    if cap == BAD_CAP as u64 {
         return Err(E_STALE);
     }
     IO_SEEN.lock().unwrap_or_else(|e| e.into_inner()).push((owner, cap, false, 0));
@@ -455,8 +506,8 @@ fn hook_kick() { KICKS.fetch_add(1, AOrd::SeqCst); }
 static WORD: AtomicU32 = AtomicU32::new(0);
 /// Every `notify_word` look refuses, as for a revoked capability.
 static REVOKED: AtomicBool = AtomicBool::new(false);
-fn hook_notify_word(_owner: u32, cap: u32, _offset: u32) -> Result<u32, i32> {
-    if cap == BAD_CAP || REVOKED.load(AOrd::SeqCst) { Err(E_STALE) } else { Ok(WORD.load(AOrd::SeqCst)) }
+fn hook_notify_word(_owner: u32, cap: u64, _offset: u32) -> Result<u32, i32> {
+    if cap == BAD_CAP as u64 || REVOKED.load(AOrd::SeqCst) { Err(E_STALE) } else { Ok(WORD.load(AOrd::SeqCst)) }
 }
 
 static TEST_OPS: IoRingOps = IoRingOps {
@@ -476,6 +527,7 @@ static TEST_OPS: IoRingOps = IoRingOps {
     block_orphan: hook_block_orphan,
     block_service: hook_block_service,
     deadline_reached: hook_deadline_reached,
+    clock_now: hook_clock_now,
     notify_word: hook_notify_word,
     file_fsync:  hook_file_fsync,
     fsync_done:  hook_fsync_done,
@@ -489,13 +541,38 @@ static TEST_OPS: IoRingOps = IoRingOps {
     net_accept:  hook_net_accept,
     net_connect: hook_net_connect,
     net_connect_poll: hook_net_connect_poll,
+    child_note:  hook_child_note,
 };
+
+/// `(handle, exit note)` of every child that ended and nobody has reaped.
+static CHILD_NOTES: Mutex<Vec<(u64, i32)>> = Mutex::new(Vec::new());
+/// A handle whose Domain holds no child of the owner.
+const NOT_A_CHILD: u32 = 0xC0;
+const E_NOT_CHILD: i32 = azos_abi::error::Status::NotChild.to_syscall_ret() as i32;
+fn hook_child_note(_owner: u32, cap: u64) -> Option<OpResult> {
+    if cap == SOCK_REVOKED.load(AOrd::SeqCst) {
+        return Some(Err(E_STALE));
+    }
+    if cap == NOT_A_CHILD as u64 {
+        return Some(Err(E_NOT_CHILD));
+    }
+    let mut notes = CHILD_NOTES.lock().unwrap_or_else(|e| e.into_inner());
+    let i = notes.iter().position(|n| n.0 == cap)?;
+    Some(Ok(notes.remove(i).1))
+}
 
 /// Put the test table's hooks back to "allow, not contained, nothing seen".
 fn reset_hooks() {
+    CLAIM_GAP.set(None);
+    VACATE_GAP.set(None);
+    HANDOFF_GAP.set(None);
+    PARKED_GAP.set(None);
+    OWNER_PASS_GAP.set(None);
     CALLS.store(0, AOrd::SeqCst);
     CONNECT_ATTEMPT.store(1, AOrd::SeqCst);
+    SOCK_REVOKED.store(0, AOrd::SeqCst);
     CONNECT_POLLED.store(0, AOrd::SeqCst);
+    CONNECT_SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
     BLOCK_SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
     BLOCK_INLINE.store(0, AOrd::SeqCst);
     BLOCK_MODE.store(0, AOrd::SeqCst);
@@ -510,6 +587,9 @@ fn reset_hooks() {
     IFACE_DENIES.store(0, AOrd::SeqCst);
     OP_DENIES.store(0, AOrd::SeqCst);
     PLEDGE_DROPPED.store(255, AOrd::SeqCst);
+    DENY_ALL_SECCOMP.store(false, AOrd::SeqCst);
+    DENY_ALL_PLEDGE.store(false, AOrd::SeqCst);
+    ASKED.lock().unwrap_or_else(|e| e.into_inner()).clear();
     CONTAINED.store(false, AOrd::SeqCst);
     DENIALS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     CALLS_SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -523,8 +603,11 @@ fn reset_hooks() {
     FLUSH_ASKED.store(0, AOrd::SeqCst);
     FLUSH_DONE.store(0, AOrd::SeqCst);
     FLUSH_FAILS.store(false, AOrd::SeqCst);
-    for f in FLUSH_PARKED.iter() { f.store(false, AOrd::SeqCst); }
+    for f in FLUSH_PARKED.iter().chain(&CHILD_ENDED) { f.store(false, AOrd::SeqCst); }
+    for i in 0..MAX_IO_RINGS { set_child_waiter(i, 0); }
+    CHILD_NOTES.lock().unwrap_or_else(|e| e.into_inner()).clear();
     for f in HANDOFF.iter() { f.store(false, AOrd::SeqCst); }
+    for t in HANDOFF_TAIL.iter() { t.store(0, AOrd::SeqCst); }
     MAY_BLOCK.store(true, AOrd::SeqCst);
     RT_OWNER.store(false, AOrd::SeqCst);
     GATE_ASKED.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -573,16 +656,23 @@ fn an_unimplemented_opcode_refuses_instead_of_reporting_success() {
         user_data: 0,
     };
     assert_eq!(IO_ERR_INVALID_OP, azos_abi::error::Status::Unsupported.to_syscall_ret() as i32, "an unknown opcode is Unsupported");
+    let step = |op: u16, buf: &mut [u8; RING_DATA_BUF_SIZE], bufs: &mut RegBufSet| -> OpResult {
+        let a = admit_entry(&TEST_OPS, 1, op)?;
+        dispatch_sqe(&sqe_for(op), over(buf), bufs, &TEST_OPS, 1, 0, &a)
+    };
     for op in [1u16, 2, 3, 4, 5, 6, 7, 15, 22, 23] {
         assert_eq!(
-            dispatch_sqe(&sqe_for(op), &mut buf, &mut bufs, &TEST_OPS, 1, 0),
+            step(op, &mut buf, &mut bufs),
             Err(IO_ERR_INVALID_OP),
             "opcode {op} is not implemented and must not answer IO_OK"
         );
     }
     // Positive control: the dispatch still works.
     assert_eq!(
-        dispatch_sqe(&sqe_for(OP_NOP), &mut buf, &mut bufs, &TEST_OPS, 1, 0),
+        match dispatch_entry(&sqe_for(OP_NOP), over(&mut buf), &mut bufs, &TEST_OPS, 1, true, true, false, true, 0, &Limits::of(0)) {
+            Step::Done(r) => r,
+            _ => Err(IO_ERR_INVALID_OP),
+        },
         Ok(IO_OK),
         "OP_NOP must still succeed — otherwise this test passes against a \
          dispatch that refuses everything"
@@ -1060,6 +1150,7 @@ fn register(id: u32, phys: usize, cap: u32, offset: u32, len: u32, slot: u16) ->
 /// `data_buf`.
 #[test]
 fn a_registered_buffer_is_reached_by_slot_and_offset() {
+    if !azos_limits::IORING_REGBUFS { return; }
     let (_g, id, phys) = setup_unpriv();
     assert_eq!(register(id, phys, 0x31, 100, 512, 1), (0, 0));
     assert_eq!(*BUF_PIN_SEEN.lock().unwrap(), vec![(OWNER, 0x31, 100, 512)]);
@@ -1092,6 +1183,7 @@ fn a_registered_buffer_is_reached_by_slot_and_offset() {
 /// bytes of the 4 KiB buffer are refused.
 #[test]
 fn a_fixed_window_is_bounded_by_its_buffer() {
+    if !azos_limits::IORING_REGBUFS { return; }
     let (_g, id, phys) = setup_unpriv();
     assert_eq!(register(id, phys, 0x31, 0, 4096, 0), (0, 0));
     let run = |e: SqEntry| {
@@ -1133,6 +1225,7 @@ fn the_fixed_flag_is_refused_where_reg_means_something_else() {
 /// refusals of the pin hook come back as the entry's.
 #[test]
 fn registering_fills_slots_once_and_unregistering_gives_the_pin_back() {
+    if !azos_limits::IORING_REGBUFS { return; }
     let (_g, id, phys) = setup_unpriv();
     let inval = (IO_ERR_INVALID_PARAM, CQE_F_REFUSED);
     for slot in 0..RING_MAX_REGBUFS as u16 {
@@ -1166,6 +1259,7 @@ fn registering_fills_slots_once_and_unregistering_gives_the_pin_back() {
 /// `vacate_resources`): every line goes red.
 #[test]
 fn a_vacated_ring_gives_every_pin_back() {
+    if !azos_limits::IORING_REGBUFS { return; }
     // Destroyed.
     let (_g, id, phys) = setup_unpriv();
     assert_eq!(register(id, phys, 0x31, 0, 64, 0), (0, 0));
@@ -1198,6 +1292,37 @@ fn a_vacated_ring_gives_every_pin_back() {
     assert_eq!(done(c), (IO_ERR_INVALID_PARAM, CQE_F_REFUSED), "a new ring inherited a buffer");
 }
 
+/// The worker's per-slot flags end with the ring: a hand-off or flush mark left
+/// for a slot must not make the worker run the ring that takes the slot next.
+///
+/// **Canary** `ioring-vacate-keeps-handoff-canary` (leave the flags in `vacate_resources`).
+#[test]
+fn vacated_ring_clears_worker_flag() {
+    let flags = |i: usize| (HANDOFF[i].load(AOrd::SeqCst), HANDOFF_TAIL[i].load(AOrd::SeqCst), FLUSH_PARKED[i].load(AOrd::SeqCst));
+    let mark = |i: usize| {
+        HANDOFF[i].store(true, AOrd::SeqCst);
+        HANDOFF_TAIL[i].store(7, AOrd::SeqCst);
+        FLUSH_PARKED[i].store(true, AOrd::SeqCst);
+    };
+    let (_g, id, _phys) = setup_unpriv();
+    mark(id as usize);
+    assert!(io_ring_destroy(id));
+    assert_eq!(flags(id as usize), (false, 0, false), "destroy left a flag");
+
+    let (id, _phys) = io_ring_create(OWNER as usize).unwrap();
+    mark(id as usize);
+    io_ring_release_all(OWNER);
+    assert_eq!(flags(id as usize), (false, 0, false), "the owner's exit left a flag");
+
+    let (id, _phys) = io_ring_create(OWNER as usize).unwrap();
+    mark(id as usize);
+    let claim = claim_ring(id).expect("a free ring");
+    io_ring_release_all(OWNER);
+    release_ring(id);
+    let _ = claim;
+    assert_eq!(flags(id as usize), (false, 0, false), "the orphaned ring's release left a flag");
+}
+
 /// A buffer the kernel may no longer write is refused to a SINK and still
 /// read from: a clone sharing a frame of the pinned object makes a receive
 /// or a file read into it a write into the clone's memory, not a send.
@@ -1206,6 +1331,7 @@ fn a_vacated_ring_gives_every_pin_back() {
 /// receive completes.
 #[test]
 fn a_shared_buffer_is_refused_as_a_sink_and_read_as_a_source() {
+    if !azos_limits::IORING_REGBUFS { return; }
     let (_g, id, phys) = setup_unpriv();
     assert_eq!(register(id, phys, 0x31, 0, 64, 0), (0, 0));
     BUF_SHARED.store(true, AOrd::SeqCst);
@@ -1228,6 +1354,7 @@ fn a_shared_buffer_is_refused_as_a_sink_and_read_as_a_source() {
 /// **Canary.** Ask `buf_usable` only for a sink: the send completes.
 #[test]
 fn a_pin_the_owner_no_longer_maps_is_refused_for_every_use() {
+    if !azos_limits::IORING_REGBUFS { return; }
     let (_g, id, phys) = setup_unpriv();
     assert_eq!(register(id, phys, 0x31, 0, 64, 0), (0, 0));
     BUF_UNMAPPED.store(true, AOrd::SeqCst);
@@ -1556,6 +1683,30 @@ fn a_moved_capability_does_not_borrow_the_creators_device_authority() {
     assert_eq!(CALLS.load(AOrd::SeqCst), 1);
 }
 
+#[test]
+fn nonowner_never_claims_ring() {
+    let (_g, id, phys) = setup_unpriv();
+    let r = io_ring_ref(id).unwrap();
+    let cap = mint(OTHER, r);
+    let resolved = cap_store::get(OTHER, cap, CapPerms::WRITE).unwrap();
+    let denied = Err(IoRingCapError::Cap(CapError::MissingPerms));
+    // SAFETY: this test is the only user of the live ring page.
+    unsafe { queue_calls(phys, 1); }
+    CLAIM_GAP.set(Some(|| panic!("a nonowner marked in_flight")));
+    assert_eq!(io_ring_submit_ref(OTHER, resolved), denied);
+    CLAIM_GAP.set(None);
+    assert!(!IO_RINGS.lock_irqsave()[id as usize].in_flight);
+
+    // Another holder submits during the owner's pass, with its claim held.
+    assert_eq!(id, 0);
+    OWNER_PASS_GAP.set(Some(|| {
+        let r = io_ring_ref(0).unwrap();
+        assert_eq!(io_ring_submit_ref(OTHER, r), Err(IoRingCapError::Cap(CapError::MissingPerms)));
+    }));
+    assert_eq!(io_ring_submit_ref(OWNER, r), Ok(1));
+    assert_eq!(CALLS.load(AOrd::SeqCst), 1);
+}
+
 // ── Completion-queue back-pressure ─────────────────────────────────────
 
 /// Queue `n` calls at the ring's `sq_tail`, each tagged with
@@ -1675,6 +1826,9 @@ fn done(c: CqEntry) -> (i32, u32) {
     (c.result, c.flags)
 }
 
+#[path = "clock_tests.rs"]
+mod clock_tests;
+
 /// **An entry with a flag bit this ABI does not name is refused unread,
 /// `Invalid` with `CQE_F_REFUSED`;** the two it names pass. Canary
 /// `ioring-sqe-flags-unchecked-canary`: the unknown bit runs the no-op.
@@ -1688,6 +1842,23 @@ fn an_entry_with_an_unknown_flag_bit_is_refused_unread() {
     for bit in 2..16 {
         assert_eq!(run(1 << bit), (IO_ERR_INVALID_PARAM, CQE_F_REFUSED), "bit {bit}");
     }
+}
+
+/// **The opcodes after `OP_DOMAIN_WAIT` complete refused, `OP_BUF_PROVIDE`
+/// included:** the reserved number is no no-op, and an entry carrying the
+/// reserved `SQE_F_MULTISHOT` is refused unread. Canary
+/// `ring-reserved-op-honoured-canary`: opcode 26 completes 0.
+#[test]
+fn a_reserved_opcode_completes_invalid() {
+    use azos_abi::io_ring::{OP_BUF_PROVIDE, SQE_F_MULTISHOT};
+    assert_eq!(OP_BUF_PROVIDE, OP_DOMAIN_WAIT + 1);
+    let (_g, id, phys) = setup_unpriv();
+    // SAFETY: `phys` is this test's live ring page, no other user (see `submit_one_cqe`).
+    let run = |e| unsafe { done(submit_one_cqe(id, phys, e)) };
+    for op in OP_BUF_PROVIDE..=31 {
+        assert_eq!(run(sqe(op, 0, 0, 0, 0, 0)), (IO_ERR_INVALID_OP, CQE_F_REFUSED), "opcode {op}");
+    }
+    assert_eq!(run(SqEntry { flags: SQE_F_MULTISHOT, ..sqe(OP_NOP, 0, 0, 0, 0, 0) }), (IO_ERR_INVALID_PARAM, CQE_F_REFUSED));
 }
 
 /// **An entry with a non-zero field its opcode does not read is refused
@@ -1707,7 +1878,7 @@ fn an_entry_with_a_field_its_opcode_does_not_read_is_refused() {
         sqe(OP_NOP, 0, 0, 0, 0, 1),
         sqe(OP_NET_ACCEPT, 5, 1, 0, 0, 0),
         sqe(OP_FSYNC, 5, 0, 8, 0, 0),
-        sqe(OP_TIMER, 0, 0, 1, 0, 0),
+        sqe(OP_TIMER, 0, 0, 0, 1, 0),
         sqe(OP_BUF_UNREGISTER, 1, 0, 0, 0, 0),
         sqe(OP_CALL, 5, 0, 1, 1, 0),
         sqe(OP_NET_SEND, 5, 0, 4, 0, 3),
@@ -1718,26 +1889,51 @@ fn an_entry_with_a_field_its_opcode_does_not_read_is_refused() {
     assert_ne!(run(sqe(OP_NET_SEND, 5, 0, 4, 0, 0)).0, IO_ERR_INVALID_PARAM, "a send reads what it was given");
 }
 
-/// **No opcode reads `param3`**: an entry of any named opcode with it set
-/// is refused `Invalid` unread, the block entries (which read every other
-/// field) included. Canary `ioring-sqe-params-unchecked-canary`: they run.
+/// **Only the block opcodes read `param3`** (the sector's high half): an entry of
+/// any other named opcode with it set is refused `Invalid` unread.
+/// Canary `ioring-sqe-params-unchecked-canary`: they run.
 #[test]
 fn param3_is_refused_unread() {
     use azos_abi::io_ring::{sqe_fields, SQE_P3};
     let (_g, id, phys) = setup_unpriv();
-    // SAFETY: as above.
+    // SAFETY: the page is this test's ring.
     let run = |e| unsafe { done(submit_one_cqe(id, phys, e)) };
-    let named = [
-        OP_NOP, OP_NET_SEND, OP_NET_RECV, OP_BUF_REGISTER, OP_BUF_UNREGISTER, OP_FILE_READ, OP_FILE_WRITE, OP_CALL,
-        OP_TIMER, OP_NOTIFY_WAIT, OP_SQPOLL_START, OP_FSYNC, OP_BLOCK_READ, OP_BLOCK_WRITE, OP_NET_CONNECT,
-        OP_NET_ACCEPT,
-    ];
-    for op in named {
+    for op in [OP_NOP, OP_BUF_UNREGISTER, OP_SQPOLL_START, OP_CANCEL] {
         assert_eq!(sqe_fields(op, false) & SQE_P3, 0, "opcode {op} reads param3");
-        assert_eq!(sqe_fields(op, true) & SQE_P3, 0, "fixed opcode {op} reads param3");
         assert_eq!(run(SqEntry { param3: 1, ..sqe(op, 0, 0, 0, 0, 0) }), (IO_ERR_INVALID_PARAM, CQE_F_REFUSED), "opcode {op}");
     }
     assert_eq!(run(sqe(OP_NOP, 0, 0, 0, 0, 0)), (IO_OK, 0));
+    for op in [OP_TIMER, OP_BLOCK_READ, OP_BLOCK_WRITE] {
+        assert_ne!(sqe_fields(op, false) & SQE_P3, 0, "opcode {op} reads param3");
+    }
+}
+
+/// Every entry that names a capability hands its whole 64-bit word to the resolver.
+#[test]
+fn entries_carry_whole_handle() {
+    use azos_abi::io_ring::{sqe_fields, SQE_HANDLE};
+    let (_g, id, phys) = setup_unpriv();
+    let wide = |e: SqEntry| SqEntry { param3: 0xFEED_0001, ..e };
+    let word = |low: u64| 0xFEED_0001u64 << 32 | low;
+    // SAFETY: the page is this test's ring.
+    let run = |e| unsafe { done(submit_one_cqe(id, phys, wide(e))) };
+    for op in [OP_FSYNC, OP_NET_CONNECT] {
+        assert_eq!(sqe_fields(op, false) & SQE_HANDLE, SQE_HANDLE, "opcode {op}");
+    }
+    ACCEPT_WAITING.store(1, AOrd::SeqCst);
+    for op in [OP_NET_SEND, OP_NET_RECV, OP_FILE_READ, OP_FILE_WRITE, OP_CALL, OP_NOTIFY_WAIT, OP_BUF_REGISTER, OP_NET_ACCEPT] {
+        if opcode_gate(op).is_none() { continue; }
+        assert_eq!(sqe_fields(op, false) & SQE_HANDLE, SQE_HANDLE, "opcode {op}");
+        // The low half alone is the stale handle: a resolver that sees only it refuses.
+        let c = run(shaped(op, BAD_CAP, 0, 8));
+        assert_ne!(c.0, E_STALE, "opcode {op} cut the handle to its low half");
+    }
+    assert_eq!(NET_SEEN.lock().unwrap().last().map(|e| e.1), Some(word(BAD_CAP as u64)));
+    assert_eq!(RECV_SEEN.lock().unwrap().last().map(|e| e.1), Some(word(BAD_CAP as u64)));
+    if azos_limits::IORING_REGBUFS {
+        assert_eq!(BUF_PIN_SEEN.lock().unwrap().last().map(|e| e.1), Some(word(BAD_CAP as u64)));
+    }
+    assert!(io_seen().iter().all(|e| e.1 == word(BAD_CAP as u64)));
 }
 
 /// **A block entry needs the partition's endpoint with the op class, whole
@@ -1795,6 +1991,46 @@ fn a_block_entry_needs_its_partition_the_class_and_whole_sectors_in_the_window()
     assert_eq!(block_seen().len(), before + 1);
 }
 
+/// **A block entry's sector is 64 bits: `param3` is its bits 32..64.** A read
+/// past 2 TiB reaches the op table whole.
+///
+/// **Canary.** Take the sector from `addr` and `reg` alone: the sector line
+/// reads `0x0001_0002`.
+/// A block entry names no method, so a partition's capability with a method mask does not serve it.
+#[test]
+fn masked_block_grant_is_refused() {
+    use crate::cap::{caveat, Caveat, Caveats, Warrant};
+    let (_g, id, phys) = setup_unpriv();
+    let run = |op| unsafe { done(submit_one_cqe(id, phys, sqe(op, 1, 0, 512, 0, 0))) };
+    let whole = crate::endpoint::kernel_endpoint_cap(OWNER, CapPerms::RW, azos_devif::key::BLOCK, 1).expect("cap table full").raw();
+    cap_store::with_table(OWNER, |t| {
+        let ((kind, perms, res), ext) = t.peek_raw(whole).zip(t.ext_of(whole)).expect("live");
+        let caveats = Caveats::NONE.with(Caveat::new(caveat::OP_MASK, 0b10)).expect("a mask");
+        t.grant_warranted(kind, perms, res, ext, Warrant { caveats, ..Warrant::ROOT }).expect("a slot");
+        assert!(t.delete_raw(whole));
+    })
+    .expect("a table");
+    let before = block_seen().len();
+    for op in [OP_BLOCK_READ, OP_BLOCK_WRITE] {
+        assert_eq!(run(op), (IO_ERR_PERM, CQE_F_REFUSED), "opcode {op}");
+    }
+    assert_eq!(block_seen().len(), before, "a refused entry reached the device");
+    grant_dev(OWNER, azos_devif::key::BLOCK, 1, CapPerms::READ);
+    assert_eq!(run(OP_BLOCK_READ), (512, 0), "an unmasked one serves it");
+}
+
+#[test]
+fn sector_high_half_in_param3() {
+    let (_g, id, phys) = setup_unpriv();
+    grant_dev(OWNER, azos_devif::key::BLOCK, 1, CapPerms::READ);
+    let before = block_seen().len();
+    let e = SqEntry { param3: 7, ..sqe(OP_BLOCK_READ, 1, 0, 512, 2, 1) };
+    // SAFETY: `phys` is this test's live ring page, no other user (see `submit_one_cqe`).
+    let c = unsafe { submit_one_cqe(id, phys, e) };
+    assert_eq!(done(c), (512, 0));
+    assert_eq!(block_seen().get(before), Some(&(1, false, 0x7_0001_0002, 512)));
+}
+
 /// Every executable opcode asks the profile for its own gate (the typed
 /// syscall it stands for, the op of a handle, or the kernel-hosted
 /// interface whose op it is), on a kernel ring where no capability can
@@ -1824,8 +2060,13 @@ fn every_executable_opcode_asks_seccomp_for_its_own_gate() {
         (OP_BUF_UNREGISTER, opg(azos_abi::invoke::MEMOBJ_ACQUIRE), 0x2301),
         (OP_NET_CONNECT, opg(azos_abi::invoke::NODE_CONNECT), 0x6805),
         (OP_NET_ACCEPT, opg(azos_abi::invoke::NODE_ACCEPT), 0x680F),
+        (OP_DOMAIN_WAIT, opg(azos_abi::invoke::DOMAIN_WAIT), azos_abi::invoke::DOMAIN_WAIT as u64),
     ];
     for (op, gate, literal) in table {
+        if !azos_limits::IORING_REGBUFS && matches!(op, OP_BUF_REGISTER | OP_BUF_UNREGISTER) {
+            assert_eq!(opcode_gate(op), None, "opcode {op} is not in this build");
+            continue;
+        }
         assert_eq!(opcode_gate(op), Some(gate), "opcode {op}");
         SECCOMP_DENIES.store(0, AOrd::SeqCst);
         IFACE_DENIES.store(0, AOrd::SeqCst);
@@ -1855,55 +2096,101 @@ fn every_executable_opcode_asks_seccomp_for_its_own_gate() {
     }
 }
 
-/// Every executable opcode asks the owner's Domain pledge mask for the bit
-/// of the call it stands for, after seccomp and before anything else of the
-/// entry: the ring is one trap of case block/wake, so a Domain that gave up
-/// the net, read or write class (or the block/wake case) would otherwise
-/// still do the same work as ring entries. The refusal is `Denied`, what
-/// the trap answers, flagged refused, and no hook runs.
+/// One admission per entry, at the top of the step. For every opcode number
+/// below 64, an entry asks the profile for its gate and the Domain's pledge
+/// mask for the gate's bit exactly once each, in that order, and a refusal at
+/// either ends the entry before any hook of the opcode runs. An opcode with no
+/// row asks nothing and is `Unsupported`; `OP_NOP` is the only opcode that
+/// completes without being asked.
 ///
-/// **Canaries.** Delete the `pledge_allowed` question from `admit`: every
-/// line goes red. Ask the bit of the wrong gate (the case of a `Op` gate):
-/// the net and file lines go red.
+/// **Canaries.** `ioring-admit-skipped-canary` skips the question from
+/// `OP_TIMER` up: the allow pass finds no question. Delete the `admit` of
+/// `admit_entry`, admit twice in an arm, or give `opcode_gate` a row for an
+/// opcode with no arm: the counts of the allow pass go red.
 #[test]
-fn every_executable_opcode_asks_the_pledge_mask_for_its_own_bit() {
-    use azos_abi::invoke::{pledge_case, pledge_class, CLASS_CTL, CLASS_NET, CLASS_READ, CLASS_WRITE};
+fn one_admission_per_opcode() {
+    use azos_abi::invoke::{pledge_case, pledge_class, CLASS_CTL, CLASS_NET, CLASS_READ, CLASS_WAIT, CLASS_WRITE};
     use azos_abi::syscall_nr::CASE_BLOCK_WAKE;
+    let _g = setup();
+    let bw = pledge_case(CASE_BLOCK_WAKE);
+    let mask_of = |op: u16| -> Option<u32> {
+        Some(match op {
+            OP_SQPOLL_START if !azos_limits::IORING_SQPOLL => return None,
+            OP_BUF_REGISTER | OP_BUF_UNREGISTER if !azos_limits::IORING_REGBUFS => return None,
+            OP_CALL | OP_BLOCK_READ | OP_BLOCK_WRITE | OP_TIMER | OP_NOTIFY_WAIT | OP_SQPOLL_START => bw,
+            OP_NET_SEND | OP_NET_CONNECT | OP_NET_ACCEPT | OP_NET_RECV => pledge_class(CLASS_NET),
+            OP_DOMAIN_WAIT => pledge_class(CLASS_WAIT),
+            OP_FILE_READ => pledge_class(CLASS_READ),
+            OP_FILE_WRITE | OP_FSYNC => pledge_class(CLASS_WRITE),
+            OP_BUF_REGISTER | OP_BUF_UNREGISTER => pledge_class(CLASS_CTL),
+            _ => return None,
+        })
+    };
+    let run = |op: u16| -> Option<OpResult> {
+        let mut buf = [0u8; RING_DATA_BUF_SIZE];
+        let mut bufs = RegBufSet::EMPTY;
+        ASKED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        match dispatch_entry(&sqe(op, 0, 0, 0, 0, 0), over(&mut buf), &mut bufs, &TEST_OPS, OWNER, true, true, false, true, 0, &Limits::of(0)) {
+            Step::Done(r) => Some(r),
+            _ => None,
+        }
+    };
+    for op in 0..64u16 {
+        if op == OP_CANCEL {
+            ASKED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            let mut buf = [0u8; RING_DATA_BUF_SIZE];
+            let mut bufs = RegBufSet::EMPTY;
+            let step = dispatch_entry(&sqe(op, 7, 0, 0, 0, 0), over(&mut buf), &mut bufs, &TEST_OPS, OWNER, true, true, false, true, 0, &Limits::of(0));
+            assert!(matches!(step, Step::Cancel(7)), "a cancel is the pass's own, not an admitted op");
+            assert!(asked().is_empty(), "a cancel asks nothing: it only withdraws the ring's own parked entries");
+            continue;
+        }
+        let Some(mask) = mask_of(op) else {
+            if op == OP_CANCEL {
+                ASKED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                let step = dispatch_entry(&sqe(op, 7, 0, 0, 0, 0), over(&mut [0u8; RING_DATA_BUF_SIZE]), &mut RegBufSet::EMPTY, &TEST_OPS, OWNER, true, true, false, true, 0, &Limits::of(0));
+                assert!(matches!(step, Step::Cancel(7)), "a cancel is answered by the pass, with no row");
+                assert!(asked().is_empty(), "a cancel needs no authority and asked {:?}", asked());
+                continue;
+            }
+            let want = if op == OP_NOP { Ok(IO_OK) } else { Err(IO_ERR_INVALID_OP) };
+            assert_eq!(run(op), Some(want), "opcode {op} has no row");
+            assert!(asked().is_empty(), "opcode {op} has no row and asked {:?}", asked());
+            continue;
+        };
+        let gate = opcode_gate(op).expect("an executable opcode has a row");
+        let (nr, bit) = gate.pledge();
+        assert_eq!(1u32 << bit, mask, "opcode {op}: the bit {gate:?} is judged by");
+        run(op);
+        assert_eq!(asked(), [Asked::Gate(gate), Asked::Pledge(nr, bit)], "opcode {op} allowed");
+    }
+    reset_hooks();
+    DENY_ALL_SECCOMP.store(true, AOrd::SeqCst);
+    for op in (0..64u16).filter(|&op| mask_of(op).is_some()) {
+        assert_eq!(run(op), Some(Err(IO_ERR_SECCOMP)), "opcode {op} ran past a profile");
+        assert_eq!(asked(), [Asked::Gate(opcode_gate(op).unwrap())], "opcode {op} asked past a seccomp refusal");
+    }
+    reset_hooks();
+    DENY_ALL_PLEDGE.store(true, AOrd::SeqCst);
+    for op in (0..64u16).filter(|&op| mask_of(op).is_some()) {
+        assert_eq!(run(op), Some(Err(IO_ERR_PLEDGE)), "opcode {op} ran past a mask");
+        assert_eq!(asked().len(), 2, "opcode {op}");
+    }
+    assert_eq!(CALLS.load(AOrd::SeqCst), 0, "a refused call reached its endpoint");
+    assert!(io_seen().is_empty() && block_seen().is_empty(), "a refused entry reached its hook");
+    assert!(CONNECT_SEEN.lock().unwrap_or_else(|e| e.into_inner()).is_empty(), "a refused connect started");
+    assert!(pins().is_empty(), "a refused registration pinned");
+}
+
+/// A mask that gives up one bit stops the entries of that bit only.
+///
+/// **Canary.** Ask the bit of a wrong gate: the device call goes red.
+#[test]
+fn net_mask_spares_device_call() {
+    use azos_abi::invoke::{pledge_class, CLASS_NET};
     let _g = setup();
     io_ring_register_ops(&TEST_OPS);
     let (id, phys) = io_ring_create(OWNER as usize).unwrap();
-    let bw = pledge_case(CASE_BLOCK_WAKE);
-    let table = [
-        (OP_CALL, bw),
-        (OP_BLOCK_READ, bw),
-        (OP_BLOCK_WRITE, bw),
-        (OP_TIMER, bw),
-        (OP_NOTIFY_WAIT, bw),
-        (OP_SQPOLL_START, bw),
-        (OP_NET_SEND, pledge_class(CLASS_NET)),
-        (OP_NET_CONNECT, pledge_class(CLASS_NET)),
-        (OP_NET_ACCEPT, pledge_class(CLASS_NET)),
-        (OP_NET_RECV, pledge_class(CLASS_NET)),
-        (OP_FILE_READ, pledge_class(CLASS_READ)),
-        (OP_FILE_WRITE, pledge_class(CLASS_WRITE)),
-        (OP_FSYNC, pledge_class(CLASS_WRITE)),
-        (OP_BUF_REGISTER, pledge_class(CLASS_CTL)),
-        (OP_BUF_UNREGISTER, pledge_class(CLASS_CTL)),
-    ];
-    for (op, mask_bit) in table {
-        let gate = opcode_gate(op).expect("an executable opcode");
-        let (_, bit) = gate.pledge();
-        assert_eq!(1u32 << bit, mask_bit, "opcode {op}: the bit {gate:?} is judged by");
-        PLEDGE_DROPPED.store(bit as u32, AOrd::SeqCst);
-        // SAFETY: `phys` is this test's live ring page, no other user (see `submit_one_cqe`).
-        let c = unsafe { submit_one_cqe(id, phys, shaped(op, 0, 0, 1)) };
-        assert_eq!(done(c), (IO_ERR_PLEDGE, CQE_F_REFUSED), "opcode {op} ran past a mask without {gate:?}'s bit");
-    }
-    assert_eq!(CALLS.load(AOrd::SeqCst), 0, "a pledged-away call reached its endpoint");
-    assert!(io_seen().is_empty() && block_seen().is_empty(), "a pledged-away entry reached its hook");
-    assert_eq!(__io_ring_parked_for_tests(id as usize), 0, "a refused timer or wait parked");
-    // The mask gives up one bit only: an entry of another bit still runs
-    // (a kernel ring holds every capability).
     PLEDGE_DROPPED.store(pledge_class(CLASS_NET).trailing_zeros(), AOrd::SeqCst);
     // SAFETY: `phys` is this test's live ring page, no other user (see `submit_one_cqe`).
     let c = unsafe { submit_one_cqe(id, phys, sqe(OP_CALL, 0, 0, 1, 0, 0)) };
@@ -1915,7 +2202,7 @@ fn every_executable_opcode_asks_the_pledge_mask_for_its_own_bit() {
 /// `(va, frees of the ring page when the unmap ran)` for each unmap call.
 static UNMAPS: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
 static UNMAP_PHYS: AtomicUsize = AtomicUsize::new(0);
-fn record_unmap(va: usize, _phys: usize) {
+fn record_unmap(va: usize, _phys: usize, _pages: usize) {
     let frees = azos_mm::shim_free_count(UNMAP_PHYS.load(AOrd::SeqCst));
     UNMAPS.lock().unwrap_or_else(|e| e.into_inner()).push((va, frees));
 }
@@ -1997,7 +2284,7 @@ fn tagged(mut e: SqEntry, user_data: u64) -> SqEntry {
 /// handle is: an out-of-range window never reaches the hook.
 ///
 /// **Canaries.** Pass `sqe.opcode == OP_FILE_READ` as `write`: the file
-/// rows swap.
+/// rows swap. Take `addr` itself for the place: the third one is `At(1024)`.
 /// Drop the window check: the 4000-byte read reaches the hook.
 #[test]
 fn file_entries_reach_the_typed_call_with_the_owner_and_window() {
@@ -2010,9 +2297,24 @@ fn file_entries_reach_the_typed_call_with_the_owner_and_window() {
         io_seen(),
         vec![(OWNER, 0x11, false, 16), (OWNER, 0x12, true, 8)]
     );
+    use azos_abi::fs::{Place, FILE_CURSOR, FILE_END, OFFSET_MAX};
+    // SAFETY: as above; the page is this test's.
+    let place = |at: usize, word: u64| unsafe { (&mut (*(phys as *mut IoRing)).data_buf)[at..at + 8].copy_from_slice(&word.to_le_bytes()) };
+    place(1024, OFFSET_MAX);
+    place(1032, FILE_END);
+    assert_eq!(r(SqEntry { addr: 1024, ..sqe(OP_FILE_READ, 0x11, 0, 4, 0, 0) }), (4, 0));
+    assert_eq!(r(SqEntry { addr: 1032, ..sqe(OP_FILE_WRITE, 0x12, 0, 4, 0, 0) }), (4, CQE_F_QUEUED));
+    let places = FILE_PLACES.lock().unwrap().split_off(0);
+    assert_eq!(places[places.len() - 4..], [Place::At(0), Place::At(0), Place::At(OFFSET_MAX), Place::End]);
+    place(1024, FILE_CURSOR);
+    place(1032, OFFSET_MAX + 1);
+    for addr in [1024, 1032, 1028, 2044, 2048, u16::MAX] {
+        let e = SqEntry { addr, ..sqe(OP_FILE_READ, 0x11, 0, 4, 0, 0) };
+        assert_eq!(r(e), (IO_ERR_INVALID_PARAM, CQE_F_REFUSED), "place word at {addr}");
+    }
     assert_eq!(r(sqe(OP_FILE_READ, 0x11, 0, 4000, 0, 0)), (IO_ERR_INVALID_PARAM, CQE_F_REFUSED));
     assert_eq!(r(sqe(OP_FILE_READ, BAD_CAP, 0, 16, 0, 0)), (E_STALE, CQE_F_REFUSED));
-    assert_eq!(io_seen().len(), 2, "a refused entry reached its hook");
+    assert_eq!(io_seen().len(), 4, "a refused entry reached its hook");
 }
 
 /// **A refused block entry is recorded, charged to the ring's owner**, the
@@ -2069,6 +2371,41 @@ fn a_timer_parks_until_its_deadline_and_completes_with_its_tag() {
     }
 }
 
+/// **`OP_CANCEL` withdraws the parked entries a 64-bit tag names**: each
+/// completes `Canceled` with its own tag, the cancel completes with how many,
+/// and a tag nothing is parked under answers 0. The tag's high word is read.
+///
+/// **Canaries.** Skip the `p.user_data == tag` filter: the other timer is
+/// withdrawn too. Read `param0` alone: the high-word tag withdraws nothing.
+/// Leave `parked.n` alone: the parked count stays 2.
+#[test]
+fn cancel_withdraws_parked_entries() {
+    let (_g, id, phys) = setup_unpriv();
+    let ring = phys as *mut IoRing;
+    NOW_NS.store(100, AOrd::SeqCst);
+    const WIDE: u64 = 0x5_0000_0001;
+    // SAFETY: `phys` and `ring` are this test's live ring page; every access is by the test thread,
+    // between passes, and each helper called here states the same contract.
+    unsafe {
+        queue(phys, tagged(sqe(OP_TIMER, 900, 0, 0, 0, 0), WIDE));
+        queue(phys, tagged(sqe(OP_TIMER, 900, 0, 0, 0, 0), 0x22));
+        assert_eq!(io_ring_submit(id), 0);
+        assert_eq!(__io_ring_parked_for_tests(id as usize), 2);
+        queue(phys, tagged(sqe(OP_CANCEL, WIDE as u32, (WIDE >> 32) as u32, 0, 0, 0), 0xCA));
+        assert_eq!(io_ring_submit(id), 2, "the withdrawn entry and the cancel complete");
+        assert_eq!(__io_ring_parked_for_tests(id as usize), 1);
+        let cq = |i: usize| ((*ring).cq_entries[i].user_data, done((*ring).cq_entries[i]));
+        assert_eq!(cq(0), (WIDE, (IO_ERR_CANCELED, CQE_F_REFUSED)));
+        assert_eq!(cq(1), (0xCA, (1, 0)));
+        queue(phys, tagged(sqe(OP_CANCEL, WIDE as u32, (WIDE >> 32) as u32, 0, 0, 0), 0xCB));
+        assert_eq!(io_ring_submit(id), 1);
+        assert_eq!(cq(2), (0xCB, (0, 0)), "nothing is parked under the tag any more");
+        NOW_NS.store(900, AOrd::SeqCst);
+        assert_eq!(io_ring_submit(id), 1, "the timer under the other tag still ran its course");
+        assert_eq!(cq(3), (0x22, (0, 0)));
+    }
+}
+
 /// **An accept's completion carries the handle it minted.** With a
 /// connection waiting it completes at once with [`CQE_F_HANDLE`] and the
 /// whole handle word, negative as an `i32`, and the entry linked after it
@@ -2089,8 +2426,8 @@ fn an_accept_completes_with_the_handle_it_minted() {
         queue(phys, a);
         queue(phys, tagged(sqe(OP_NOP, 0, 0, 0, 0, 0), 0xACC2));
         assert_eq!(io_ring_submit(id), 2);
-        let c = (*ring).cq_entries[0];
-        assert_eq!((c.user_data, c.result as u32, c.flags), (0xACC1, ACCEPTED, CQE_F_HANDLE));
+        let given = |i: usize| ((*ring).cq_entries[i].user_data, done((*ring).cq_entries[i]), (*ring).cq_handles[i].load(AOrd::SeqCst));
+        assert_eq!(given(0), (0xACC1, (0, CQE_F_HANDLE), ACCEPTED));
         assert_eq!(done((*ring).cq_entries[1]), (0, 0), "the linked entry ran: a handle is not a failure");
 
         queue(phys, tagged(sqe(OP_NET_ACCEPT, 0x79, 0, 0, 0, 0), 0xACC3));
@@ -2098,13 +2435,13 @@ fn an_accept_completes_with_the_handle_it_minted() {
         assert_eq!(__io_ring_parked_for_tests(id as usize), 1);
         ACCEPT_WAITING.store(1, AOrd::SeqCst);
         assert_eq!(io_ring_submit(id), 1, "a later look takes the connection");
-        let c = (*ring).cq_entries[2];
-        assert_eq!((c.user_data, c.result as u32, c.flags), (0xACC3, ACCEPTED, CQE_F_HANDLE));
+        assert_eq!(given(2), (0xACC3, (0, CQE_F_HANDLE), ACCEPTED));
         assert_eq!(__io_ring_parked_for_tests(id as usize), 0);
 
         queue(phys, sqe(OP_NET_ACCEPT, BAD_CAP, 0, 0, 0, 0));
         assert_eq!(io_ring_submit(id), 1);
         assert_eq!(done((*ring).cq_entries[3]), (E_STALE, CQE_F_REFUSED));
+        assert_eq!(given(3).2, 0, "a refused accept gives no handle");
     }
 }
 
@@ -2185,6 +2522,69 @@ fn a_parked_connect_looks_at_its_own_attempt() {
     CONNECT_ATTEMPT.store(1, AOrd::SeqCst);
 }
 
+/// **A parked accept or connect ends when its capability is revoked**: refused, with no handle, its slot free, the entry linked behind
+/// it canceled, and the waiting connection left for who may still take it.
+///
+/// Mutant `ring-parked-refusal-unsaid`.
+#[test]
+fn revoke_ends_parked_socket_entries() {
+    use azos_abi::net::{ConnectReq, SockAddr, CONNECT_REQ_LEN};
+    let (_g, id, phys) = setup_unpriv();
+    let ring = phys as *mut IoRing;
+    CONNECTED.store(0, AOrd::SeqCst);
+    ACCEPT_WAITING.store(0, AOrd::SeqCst);
+    // SAFETY: `phys` and `ring` are this test's live ring page; every access is by the test thread,
+    // between passes, and each helper called here states the same contract.
+    unsafe {
+        let req = ConnectReq::new(SockAddr::v4([127, 0, 0, 1], 7), u64::MAX);
+        (&mut (*ring).data_buf)[64..64 + CONNECT_REQ_LEN].copy_from_slice(&req.to_bytes());
+        queue(phys, tagged(sqe(OP_NET_CONNECT, 0x79, 64, CONNECT_REQ_LEN as u32, 0, 0), 0xE1));
+        queue(phys, SqEntry { flags: SQE_F_LINK, ..tagged(sqe(OP_NET_ACCEPT, 0x79, 0, 0, 0, 0), 0xE2) });
+        queue(phys, tagged(sqe(OP_NOP, 0, 0, 0, 0, 0), 0xE3));
+        assert_eq!(io_ring_submit(id), 0);
+        assert_eq!(__io_ring_parked_for_tests(id as usize), 2);
+
+        SOCK_REVOKED.store(0x79, AOrd::SeqCst);
+        ACCEPT_WAITING.store(1, AOrd::SeqCst);
+        CONNECTED.store(1, AOrd::SeqCst);
+        assert_eq!(io_ring_submit(id), 3);
+        let seen = |i: usize| ((*ring).cq_entries[i].user_data, done((*ring).cq_entries[i]), (*ring).cq_handles[i].load(AOrd::SeqCst));
+        assert_eq!(seen(0), (0xE1, (E_STALE, CQE_F_REFUSED), 0), "the connect answers as if it still had its socket");
+        assert_eq!(seen(1), (0xE2, (E_STALE, CQE_F_REFUSED), 0), "a connection given through a revoked handle");
+        assert_eq!((seen(2).0, seen(2).1.1), (0xE3, CQE_F_REFUSED), "the entry behind it ran");
+        assert_eq!(__io_ring_parked_for_tests(id as usize), 0);
+    }
+    assert_eq!(ACCEPT_WAITING.swap(0, AOrd::SeqCst), 1);
+    CONNECTED.store(0, AOrd::SeqCst);
+}
+
+/// **A block entry is admitted once, at its submit**: the device has the request, so a revoke does not take it back. It completes with
+/// what the device did, and the next entry is refused.
+#[test]
+fn revoke_leaves_queued_block_entry() {
+    if !azos_limits::IORING_ASYNC {
+        return;
+    }
+    let (_g, id, phys) = setup_unpriv();
+    let ring = phys as *mut IoRing;
+    grant_dev(OWNER, azos_devif::key::BLOCK, 1, CapPerms::RW);
+    BLOCK_HOLD.store(true, AOrd::SeqCst);
+    // SAFETY: as above.
+    unsafe {
+        queue(phys, tagged(sqe(OP_BLOCK_WRITE, 1, 0, 512, 7, 0), 0xB1));
+        assert_eq!(submit_settled(id), 0, "the device holds it");
+        assert_eq!(block_reqs().len(), 1);
+        cap_store::reset(OWNER);
+        BLOCK_HOLD.store(false, AOrd::SeqCst);
+        queue(phys, tagged(sqe(OP_BLOCK_WRITE, 1, 0, 512, 8, 0), 0xB2));
+        assert_eq!(submit_settled(id), 2);
+        let mut seen = [0, 1].map(|i| ((*ring).cq_entries[i].user_data, done((*ring).cq_entries[i])));
+        seen.sort_unstable();
+        assert_eq!(seen, [(0xB1, (512, CQE_F_QUEUED)), (0xB2, (IO_ERR_PERM, CQE_F_REFUSED))]);
+    }
+    assert_eq!(block_seen(), vec![(1, true, 7, 512)], "the revoked owner's entry reached the device");
+}
+
 /// **Every parked entry holds its completion slot.** With eight timers
 /// parked only 24 other entries run before the CQ reads full, a ninth
 /// timer is refused with `Busy`, and all eight still complete.
@@ -2193,6 +2593,8 @@ fn a_parked_connect_looks_at_its_own_attempt() {
 /// run, and the parked timers have no slot to complete into.
 #[test]
 fn parked_entries_reserve_their_completion_slots() {
+    // This test must have CQ room for a refused entry after filling the parked set.
+    if RING_MAX_PARKED >= RING_CQ_SIZE { return; }
     let (_g, id, phys) = setup_unpriv();
     let ring = phys as *mut IoRing;
     NOW_NS.store(0, AOrd::SeqCst);
@@ -2217,7 +2619,7 @@ fn parked_entries_reserve_their_completion_slots() {
         (*ring).cq_head.store(t, Ordering::Release);
         NOW_NS.store(1000, AOrd::SeqCst);
         let n = io_ring_submit(id);
-        assert_eq!(n, (RING_MAX_PARKED + RING_MAX_PARKED) as i32, "eight timers and the eight NOPs left");
+        assert_eq!(n, (2 * RING_MAX_PARKED).min(RING_CQ_SIZE) as i32, "the timers and the NOPs that fit");
         assert_eq!(__io_ring_parked_for_tests(id as usize), 0);
     }
 }
@@ -2293,6 +2695,58 @@ fn a_destroyed_rings_parked_entries_do_not_reach_the_next_ring() {
     assert_eq!(__io_ring_parked_for_tests(id2 as usize), 0, "the old ring's timer survived");
 }
 
+#[test]
+fn reused_ring_has_no_flush() {
+    let (_g, id, phys) = setup_unpriv();
+    // SAFETY: this test owns the live ring and is its only producer.
+    unsafe { queue(phys, sqe(OP_FSYNC, 7, 0, 0, 0, 0)); }
+    assert_eq!(io_ring_submit(id), 0);
+    assert!(FLUSH_PARKED[id as usize].load(AOrd::SeqCst));
+    assert_eq!(__io_ring_parked_for_tests(id as usize), 1);
+    assert!(io_ring_destroy(id));
+    let (new, _) = io_ring_create(OTHER as usize).unwrap();
+    assert_eq!(new, id);
+    CLAIM_GAP.set(Some(|| panic!("flusher claimed the replacement")));
+    flush_now(false);
+    CLAIM_GAP.set(None);
+    assert!(!FLUSH_PARKED[id as usize].load(AOrd::SeqCst));
+}
+
+#[test]
+fn flush_scan_respects_reuse() {
+    let (_g, id, phys) = setup_unpriv();
+    assert_eq!(id, 0);
+    // SAFETY: this test is the only user of the live ring page.
+    unsafe { queue(phys, sqe(OP_FSYNC, 7, 0, 0, 0, 0)); }
+    assert_eq!(io_ring_submit(id), 0);
+    assert!(FLUSH_PARKED[0].load(AOrd::SeqCst));
+    PARKED_GAP.set(Some(replace_before_reap));
+    flush_now(false);
+    CLAIM_GAP.set(None);
+}
+
+#[test]
+fn deferred_flush_respects_reuse() {
+    let (_g, id, phys) = setup_unpriv();
+    assert_eq!(id, 0);
+    // SAFETY: this test is the only user of the live ring page.
+    unsafe { queue(phys, sqe(OP_FSYNC, 7, 0, 0, 0, 0)); }
+    assert_eq!(io_ring_submit(id), 0);
+    assert!(claim_ring(id).is_some());
+    flush_now(false);
+    assert!(IO_RINGS.lock_irqsave()[0].reap_again);
+    PARKED_GAP.set(Some(replace_before_reap));
+    release_ring(id);
+    CLAIM_GAP.set(None);
+}
+
+fn replace_before_reap() {
+    assert!(io_ring_destroy(0));
+    let (new, _) = io_ring_create(OTHER as usize).unwrap();
+    assert_eq!(new, 0);
+    CLAIM_GAP.set(Some(|| panic!("reap claimed the replacement")));
+}
+
 // ── SQ polling ─────────────────────────────────────────────────────────
 
 const POLLER: u32 = 0x5A5A;
@@ -2339,6 +2793,7 @@ fn sq_flags(phys: usize) -> u32 {
 /// Drop `stop = res.is_ok()`: the NOP behind the START runs inline.
 #[test]
 fn a_poller_starts_only_when_the_topology_permits_it() {
+    if !azos_limits::IORING_SQPOLL { return; }
     let (_g, id, phys, r) = setup_sqpoll();
     let ring = phys as *mut IoRing;
     // SAFETY: `phys` and `ring` are this test's live ring page; every access is by the test thread,
@@ -2368,6 +2823,7 @@ fn a_poller_starts_only_when_the_topology_permits_it() {
 /// that is not the owner is refused. The poller's own pass runs the entry.
 #[test]
 fn a_submit_on_a_polled_ring_only_wakes_the_poller() {
+    if !azos_limits::IORING_SQPOLL { return; }
     let (_g, _id, phys, r) = setup_sqpoll();
     assert!(io_ring_permit_sqpoll(OWNER, 20));
     // SAFETY: `phys` and `ring` are this test's live ring page; every access is by the test thread,
@@ -2382,7 +2838,7 @@ fn a_submit_on_a_polled_ring_only_wakes_the_poller() {
             io_ring_submit_ref(OTHER, r),
             Err(IoRingCapError::Cap(crate::cap::CapError::MissingPerms))
         );
-        assert_eq!(io_ring_sqpoll_pass(r), SqpollPass::Done { ran: 1, idle_ms: 20, next_deadline_ns: u64::MAX, words: false });
+        assert_eq!(io_ring_sqpoll_pass(r), SqpollPass::Done { owner: OWNER, ran: 1, idle_ms: 20, next_deadline_ns: u64::MAX, words: false });
         assert_eq!(done((*(phys as *mut IoRing)).cq_entries[1]), (0, 0));
     }
 }
@@ -2396,6 +2852,7 @@ fn a_submit_on_a_polled_ring_only_wakes_the_poller() {
 /// the poller's.
 #[test]
 fn a_poller_pass_authorizes_on_the_owner_and_records_its_refusals() {
+    if !azos_limits::IORING_SQPOLL { return; }
     let (_g, _id, phys, r) = setup_sqpoll();
     assert!(io_ring_permit_sqpoll(OWNER, 20));
     grant_dev(OWNER, azos_devif::key::BLOCK, 1, CapPerms::READ);
@@ -2424,6 +2881,7 @@ fn a_poller_pass_authorizes_on_the_owner_and_records_its_refusals() {
 /// **Canary.** Skip the `sq_tail` re-read: the pending case parks.
 #[test]
 fn a_poller_parks_only_on_an_empty_queue_and_its_pass_clears_the_flag() {
+    if !azos_limits::IORING_SQPOLL { return; }
     let (_g, _id, phys, r) = setup_sqpoll();
     assert!(io_ring_permit_sqpoll(OWNER, 20));
     // SAFETY: `phys` and `ring` are this test's live ring page; every access is by the test thread,
@@ -2455,6 +2913,7 @@ fn a_poller_parks_only_on_an_empty_queue_and_its_pass_clears_the_flag() {
 /// wake is recorded and a parked poller would sleep forever.
 #[test]
 fn destroy_and_exit_wake_the_poller_and_the_ring_reads_gone() {
+    if !azos_limits::IORING_SQPOLL { return; }
     let (_g, id, phys, r) = setup_sqpoll();
     assert!(io_ring_permit_sqpoll(OWNER, 20));
     // SAFETY: `phys` and `ring` are this test's live ring page; every access is by the test thread,
@@ -2526,3 +2985,91 @@ fn a_pass_with_completions_signals_the_bound_port() {
 
 #[path = "tests/queued.rs"]
 mod queued;
+
+#[path = "tests/port_lend.rs"]
+mod port_lend;
+
+#[path = "tests/sq_head.rs"]
+mod sq_head_tests;
+
+#[path = "tests/window.rs"]
+mod window_tests;
+
+#[path = "tests/urgency.rs"]
+mod urgency_tests;
+
+#[path = "tests/sized.rs"]
+mod sized_tests;
+
+#[path = "tests/options.rs"]
+mod options_tests;
+
+#[path = "tests/restrict.rs"]
+mod restrict_tests;
+
+#[path = "tests/child_wait.rs"]
+mod child_wait_tests;
+
+#[path = "tests/debt.rs"]
+mod debt_tests;
+
+/// **A refused grant's rollback destroys the ring it created and no other.** The creator's
+/// reference is `(slot 0, last generation)`. Before the grant resolves, that ring goes, the slot
+/// wraps, and another task draws the same packed reference under the next epoch: the rollback
+/// must leave that ring alone.
+///
+/// **Canary** `create-rollback-epochless-canary`: the rollback compares the generation alone and
+/// destroys the other task's ring.
+#[test]
+fn grant_rollback_spares_wrapped_ring() {
+    let _g = setup_gen();
+    __io_ring_set_next_gen_for_tests(0, LAYOUT.gen_max());
+    let mut theirs = 0;
+    let made = create_granted(OWNER, &RING_GEOMETRY, |r| {
+        assert_eq!((LAYOUT.idx(r), LAYOUT.gen(r)), (0, LAYOUT.gen_max()), "precondition: the last generation of slot 0");
+        assert_eq!(io_ring_destroy_ref(r), Ok(()));
+        let (wrapped, _) = io_ring_create_ref(OTHER as usize).expect("the slot wraps and is reused");
+        assert_eq!(LAYOUT.gen(wrapped), 1);
+        assert_eq!(io_ring_destroy_ref(wrapped), Ok(()));
+        __io_ring_set_next_gen_for_tests(0, LAYOUT.gen_max());
+        theirs = io_ring_create_ref(OTHER as usize).expect("create").0;
+        assert_eq!(theirs, r, "precondition: the same packed reference again");
+        None
+    });
+    assert!(made.is_err());
+    assert_eq!(io_ring_owner(0), Some(OTHER as usize), "the other task's ring survived the rollback");
+    assert_eq!(io_ring_ref(0), Some(theirs));
+}
+
+/// The rollback of the create syscall's later steps takes the ring it created, not a reused one.
+///
+/// **Canary** `create-rollback-epochless-canary`.
+#[test]
+fn create_rollback_spares_wrapped_ring() {
+    fn unmap(_va: usize, _phys: usize, _pages: usize) {}
+    let _g = setup_gen();
+    __io_ring_set_next_gen_for_tests(0, LAYOUT.gen_max());
+    let (cap, r, _, epoch) = io_ring_create_cap_ref(OWNER, &RING_GEOMETRY).expect("create");
+    assert_eq!(destroy(OWNER, cap), Ok(()));
+    let (wrapped, _) = io_ring_create_ref(OTHER as usize).expect("the slot wraps and is reused");
+    assert_eq!(io_ring_destroy_ref(wrapped), Ok(()));
+    __io_ring_set_next_gen_for_tests(0, LAYOUT.gen_max());
+    let theirs = io_ring_create_ref(OTHER as usize).expect("create").0;
+    assert_eq!(theirs, r, "precondition: the same packed reference again");
+    assert_eq!(io_ring_destroy_mapped_created(r, epoch, OWNER, unmap), Err(STALE));
+    assert_eq!(io_ring_ref(0), Some(theirs), "the other task's ring survived");
+    assert_eq!(io_ring_destroy_mapped_created(theirs, epoch.wrapping_add(1), OTHER, unmap), Ok(()), "its own epoch destroys it");
+}
+
+/// The rollback still frees the ring when nothing intervened.
+#[test]
+fn refused_grant_destroys_its_ring() {
+    let _g = setup_gen();
+    let mut made_ref = 0;
+    let made = create_granted(OWNER, &RING_GEOMETRY, |r| {
+        made_ref = r;
+        None
+    });
+    assert!(made.is_err());
+    assert_eq!(io_ring_ref(LAYOUT.idx(made_ref)), None, "the ring went with the refused grant");
+}

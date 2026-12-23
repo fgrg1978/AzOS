@@ -128,6 +128,7 @@ set -u
 AZOS_OUT="${AZOS_OUT:-$(python3 "$(dirname "$0")/../lib/out_dir.py")}"; export AZOS_OUT
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+. "$REPO_ROOT/tools/lib/kconfiglib.sh"
 CARGO="${CARGO:-cargo}"
 QEMU_RISCV64="${QEMU_RISCV64:-qemu-system-riscv64}"
 QEMU_AARCH64="${QEMU_AARCH64:-qemu-system-aarch64}"
@@ -188,8 +189,10 @@ AZ_LEVEL="CONFIG_LOG_LEVEL_$(printf '%s' "$VSBENCH_LOG_LEVEL" | tr '[:lower:]' '
 # A selection on each ISA's configuration (tools/build/kconfig_to_cargo.py --select).
 K_FEATURES="bench-minimal${VSBENCH_AZOS_EXTRA_FEATURES:+,$VSBENCH_AZOS_EXTRA_FEATURES}"
 VSBENCH_LANES="${VSBENCH_LANES:-}"
+# The idle lane's window (vdso.rs IDLE_WINDOW_NS) on top of the boot; aarch64 is judged against Linux/aarch64.
+printf ',%s,' "$VSBENCH_LANES" | grep -q ',idle,' && WAIT_SECS=$((WAIT_SECS + 30))
 R_CONFIG="$BENCH_TARGET/riscv64.config"
-{ grep -v 'LOG_LEVEL' "${KCONFIG_CONFIG:-$REPO_ROOT/config/defconfigs/robot-sbc-riscv64-dev+qemu+linux+gui.config}" \
+{ grep -v 'LOG_LEVEL' "${KCONFIG_CONFIG:-$REPO_ROOT/config/defconfigs/robot-sbc-riscv64-dev+qemu+native+gui.config}" \
     && echo "$AZ_LEVEL"; } >"$R_CONFIG.new" \
     && ( cd "$REPO_ROOT" && KCONFIG_CONFIG="$R_CONFIG.new" python3 -m olddefconfig >/dev/null 2>&1 ) \
     && grep -q "^$AZ_LEVEL\$" "$R_CONFIG.new" \
@@ -213,10 +216,10 @@ A_IMG="$BENCH_TARGET/azos-aarch64/kernel.img"
 # kernel riscv64 constants (TIMER_FREQ 10 MHz against the aarch64 config's
 # value): every sleep/deadline lane in the aarch64 column fired early.
 A_CONFIG="$WORK/qemu-aarch64.config"
-{ grep -v 'LOG_LEVEL' "$REPO_ROOT/config/defconfigs/robot-sbc-aarch64-dev+qemu+linux+gui.config" && echo "$AZ_LEVEL"; } >"$A_CONFIG" \
+{ grep -v 'LOG_LEVEL' "$REPO_ROOT/config/defconfigs/robot-sbc-aarch64-dev+qemu+native+gui.config" && echo "$AZ_LEVEL"; } >"$A_CONFIG" \
     && ( cd "$REPO_ROOT" && KCONFIG_CONFIG="$A_CONFIG" python3 -m olddefconfig >/dev/null 2>&1 ) \
     && grep -q '^CONFIG_ARCH_AARCH64=y$' "$A_CONFIG" && grep -q "^$AZ_LEVEL\$" "$A_CONFIG" \
-    || die "could not expand config/defconfigs/robot-sbc-aarch64-dev+qemu+linux+gui.config"
+    || die "could not expand config/defconfigs/robot-sbc-aarch64-dev+qemu+native+gui.config"
 ( cd "$REPO_ROOT" && args="$(python3 tools/build/kconfig_to_cargo.py --select "$K_FEATURES" --out "$A_CONFIG.sel" "$A_CONFIG")" \
     && env -u RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS \
     KCONFIG_CONFIG="$A_CONFIG.sel" \
@@ -478,6 +481,9 @@ if [ "$L_RAN" = 1 ]; then
     if grep -q "FAIL rc=" "$L_LOG" 2>/dev/null; then
         echo "vsbench_aarch64: (not counted) Linux/aarch64 lanes that failed:" >&2
         grep "FAIL rc=" "$L_LOG" | tr -d '\r' | sed 's/^/           /' >&2
+    fi
+    if printf ',%s,' "$VSBENCH_LANES" | grep -q ',idle,'; then
+        python3 "$REPO_ROOT/tools/bench/vsbench_idle_gate.py" "$A_LOG" "$L_LOG" || rc=1
     fi
 fi
 [ -s "$WORK/riscv64.tsv" ] || { echo "vsbench_aarch64: parsed NO lanes from riscv64 ($R_LOG)" >&2; rc=1; }

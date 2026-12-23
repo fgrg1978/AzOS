@@ -2,5 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # fs-fat: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
 crates/fs/src/fat32.rs	fs-fat
+crates/fs/src/fat32_replay.rs	fs-fat
+crates/fs/src/fat32_writeback.rs	fs-fat
 tools/gate/rows/fs-fat.{sh,tsv,d/**}	fs-fat
 tools/lint/areas/fs-fat/**	fs-fat

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+#[cfg(feature = "pci")]
+pub(crate) mod apic_route;
 pub(crate) mod cpu_init;
 pub(crate) mod hybrid;
 pub(crate) mod hv;

@@ -90,6 +90,7 @@ fn expected_nodes(s: &Shape) -> usize {
         n += 1 + (1 + 5) + (1 + 4 + 1 + 4) + (1 + 2 * 4);
     }
     n += 1 + (1 + 2) + (1 + 3) + (1 + 4) + s.ifaces * 4; // net
+    n += 2; // mm/bad_frees
     n += 1 + (1 + 4); // memory/zones
     if s.zpool {
         n += 1 + 7;
@@ -156,6 +157,7 @@ fn the_subtree_has_the_pinned_layout() {
         "metrics/net/arp_txq/expired",
         "metrics/net/eth0/mtu",
         "metrics/net/eth1/configured",
+        "metrics/mm/bad_frees",
         "metrics/memory/zones/ring_total",
         "metrics/memory/zpool/segments_max",
         "metrics/decisions/lost",
@@ -221,7 +223,9 @@ fn public_tree_has_no_decisions() {
     let rd = Reader::open(Region::from_atomics(&v), Class::Public).unwrap();
     assert_eq!(rd.lookup("metrics/decisions").unwrap(), None);
     assert!(rd.lookup("metrics/sched/migrations").unwrap().is_some());
-    let a = words(4);
+    // Each page holds 32 nodes, with a partial slot used by the region header.
+    let nodes = 2 + 6 + rule_count(); // root, metrics, and the decision subtree
+    let a = words(1 + nodes / 32);
     let w = Writer::init(Region::from_atomics(&a), Class::Admin).unwrap();
     let mut d = None;
     w.rebuild(|b| {
@@ -235,6 +239,81 @@ fn public_tree_has_no_decisions() {
     assert!(Reader::open(Region::from_atomics(&a), Class::Public).is_err(), "the admin region is not a public one");
     let rd = Reader::open(Region::from_atomics(&a), Class::Admin).unwrap();
     assert_eq!((val(&rd, "metrics/decisions/recorded"), val(&rd, "metrics/decisions/deny_dropped")), (Some(41), Some(2)));
+}
+
+/// Records a ring dropped are counted by ring, in the admin region and not in the public tree.
+#[test]
+fn record_drops_admin_only() {
+    let v = words(12);
+    let w = Writer::init(Region::from_atomics(&v), Class::Public).unwrap();
+    build(&w, full(2)).0.unwrap();
+    let rd = Reader::open(Region::from_atomics(&v), Class::Public).unwrap();
+    assert_eq!(rd.lookup("metrics/records_dropped").unwrap(), None);
+    let a = words(1);
+    let w = Writer::init(Region::from_atomics(&a), Class::Admin).unwrap();
+    let mut d = None;
+    w.rebuild(|b| {
+        let m = b.dir(NodeId::ROOT, "metrics")?;
+        d = Some(RecordDrops::build(b, m)?);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(d.unwrap().publish(&w, [1, 2, 3, 4]), 0);
+    let rd = Reader::open(Region::from_atomics(&a), Class::Admin).unwrap();
+    for (ring, n) in [("klog", 1), ("decision", 2), ("telemetry", 3), ("security", 4)] {
+        assert_eq!(val(&rd, &format!("metrics/records_dropped/{ring}")), Some(n), "{ring}");
+    }
+}
+
+/// The exit path's totals are every Domain's: the public tree has no `metrics/exits`, whatever it is built with, and the
+/// admin region's holds each count under its own name. Mutant `exit-counts-swapped`.
+#[test]
+fn exit_counts_are_admin_only() {
+    let v = words(12);
+    let w = Writer::init(Region::from_atomics(&v), Class::Public).unwrap();
+    build(&w, full(2)).0.unwrap();
+    let rd = Reader::open(Region::from_atomics(&v), Class::Public).unwrap();
+    assert!(paths(&rd).iter().all(|p| !p.contains("exits")));
+    let a = words(4);
+    let w = Writer::init(Region::from_atomics(&a), Class::Admin).unwrap();
+    let mut ids = None;
+    w.rebuild(|b| {
+        let m = b.dir(NodeId::ROOT, "metrics")?;
+        ids = Some(ExitIds::build(b, m)?);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(ids.unwrap().publish(&w, &[11, 12, 13, 14, 15]), 0);
+    let rd = Reader::open(Region::from_atomics(&a), Class::Admin).unwrap();
+    for (name, n) in [("teardowns", 11), ("reuse_teardowns", 12), ("early_notices", 13), ("notice_drops", 14), ("notice_refusals", 15)] {
+        assert_eq!(val(&rd, &format!("metrics/exits/{name}")), Some(n), "{name}");
+    }
+}
+
+/// The interrupt time of each Domain is in the admin tree under the key that names it, and never in the public one.
+///
+/// Mutation: publish the groups in another order than the ids, or build it into the public tree.
+#[test]
+fn interrupt_time_is_admin_only() {
+    let v = words(12);
+    let w = Writer::init(Region::from_atomics(&v), Class::Public).unwrap();
+    build(&w, full(2)).0.unwrap();
+    let rd = Reader::open(Region::from_atomics(&v), Class::Public).unwrap();
+    assert!(paths(&rd).iter().all(|p| !p.contains("interrupts")));
+    let a = words(4);
+    let w = Writer::init(Region::from_atomics(&a), Class::Admin).unwrap();
+    let mut ids = None;
+    w.rebuild(|b| {
+        let m = b.dir(NodeId::ROOT, "metrics")?;
+        ids = Some(InterruptIds::build(b, m)?);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(ids.unwrap().publish(&w, 5, 1, &[[21, 22], [31, 32], [0, 0], [0, 0]]), 0);
+    let rd = Reader::open(Region::from_atomics(&a), Class::Admin).unwrap();
+    for (name, n) in [("kernel_us", 5), ("unshown", 1), ("d0/domain", 21), ("d0/ran_us", 22), ("d1/domain", 31), ("d1/ran_us", 32)] {
+        assert_eq!(val(&rd, &format!("metrics/interrupts/{name}")), Some(n), "{name}");
+    }
 }
 
 #[test]
@@ -342,6 +421,7 @@ fn snap(k: u64) -> Snapshot {
     s.rx_drops = [k, 0, 0];
     s.arp_txq = [k, k, 0, 0];
     s.iface[0] = [1500, 1, 1];
+    s.bad_frees = k;
     s.zones = [7, 8, 9, 10];
     s.zpool = [k, 64, k, 2, 8, k * 100, k * 4096];
     for (i, c) in s.by_rule.iter_mut().enumerate().take(rule_count()) {
@@ -382,6 +462,7 @@ fn a_refresh_publishes_every_value_where_its_name_says() {
     assert_eq!(val(&rd, "metrics/net/packet/delivered"), Some(45));
     assert_eq!(val(&rd, "metrics/net/eth0/mtu"), Some(1500));
     assert_eq!(val(&rd, "metrics/net/eth1/mtu"), Some(0));
+    assert_eq!(val(&rd, "metrics/mm/bad_frees"), Some(9));
     assert_eq!(val(&rd, "metrics/memory/zones/pagetable_total"), Some(8));
     assert_eq!(val(&rd, "metrics/memory/zpool/resident_bytes"), Some(9 * 4096));
     assert_eq!(val(&rd, "metrics/decisions/by_rule/wake-placement"), Some(9 + 3));
@@ -462,17 +543,22 @@ fn switch_counts_outlive_their_tasks_and_slots() {
     assert_eq!(t.totals(), (15, 3));
 }
 
+/// `None`: the producer has not finished.
+fn found(rule: Option<u8>) -> Found {
+    rule.map_or(Found::Writing, Found::Rule)
+}
+
 #[test]
 fn rules_are_counted_once_each_across_refreshes() {
     let ring = 8;
     let log: Vec<u8> = vec![3, 3, 0, 1, 3, 40]; // record seq = index + 1; 40 is no rule
     let mut t = RuleTally::new();
-    t.walk(4, ring, 35, |s| log.get(s as usize - 1).copied());
+    t.walk(4, ring, 35, |s| found(log.get(s as usize - 1).copied()));
     assert_eq!((t.counts[3], t.counts[0], t.counts[1]), (2, 1, 1));
     // Second sees all 6; the first four are not counted again.
-    t.walk(6, ring, 35, |s| log.get(s as usize - 1).copied());
+    t.walk(6, ring, 35, |s| found(log.get(s as usize - 1).copied()));
     assert_eq!((t.counts[3], t.counts[0], t.counts[1], t.unknown, t.lost), (3, 1, 1, 1, 0));
-    t.walk(6, ring, 35, |s| log.get(s as usize - 1).copied());
+    t.walk(6, ring, 35, |s| found(log.get(s as usize - 1).copied()));
     assert_eq!((t.counts[3], t.unknown), (3, 1));
 }
 
@@ -480,26 +566,34 @@ fn rules_are_counted_once_each_across_refreshes() {
 fn a_record_still_being_written_is_waited_for_not_lost() {
     let mut t = RuleTally::new();
     // Record 3 is claimed and unreadable; 4 is done.
-    t.walk(4, 8, 35, |s| if s == 3 { None } else { Some(1) });
+    t.walk(4, 8, 35, |s| found((s != 3).then_some(1)));
     assert_eq!((t.counts[1], t.lost), (2, 0), "stops before the claimed one");
     // It is written by the next refresh.
-    t.walk(4, 8, 35, |_| Some(1));
+    t.walk(4, 8, 35, |_| Found::Rule(1));
     assert_eq!((t.counts[1], t.lost), (4, 0));
+}
+
+/// Decision 3 was dropped and stays inside the ring: the rules after it are counted now.
+#[test]
+fn dropped_decision_not_waited_for() {
+    let mut t = RuleTally::new();
+    t.walk(5, 8, 35, |s| if s == 3 { Found::Gone } else { Found::Rule(1) });
+    assert_eq!((t.counts[1], t.lost), (4, 1));
 }
 
 #[test]
 fn records_the_ring_overwrote_are_counted_lost() {
     let mut t = RuleTally::new();
-    t.walk(2, 4, 35, |_| Some(2));
+    t.walk(2, 4, 35, |_| Found::Rule(2));
     // 20 more records, ring of 4: only the last 4 can still be read.
-    t.walk(22, 4, 35, |s| (s > 18).then_some(2));
+    t.walk(22, 4, 35, |s| found((s > 18).then_some(2)));
     assert_eq!(t.counts[2], 2 + 4);
     assert_eq!(t.lost, 22 - 2 - 4);
     // An unreadable record that fell out of the ring while the walk waited on it.
     let mut u = RuleTally::new();
-    u.walk(3, 4, 35, |s| if s == 2 { None } else { Some(0) });
+    u.walk(3, 4, 35, |s| found((s != 2).then_some(0)));
     assert_eq!((u.counts[0], u.lost), (1, 0));
-    u.walk(9, 4, 35, |s| (s > 5).then_some(0));
+    u.walk(9, 4, 35, |s| found((s > 5).then_some(0)));
     assert_eq!(u.counts[0], 1 + 4);
     assert_eq!(u.lost, 9 - 1 - 4);
 }
@@ -534,7 +628,7 @@ fn counters_in_the_tree_never_decrease_over_many_refreshes() {
         sw.task(0, 1, round * 2, round);
         sw.task(1, 100 + (round / 50) as u32, round % 50, 0);
         (s.switches_voluntary, s.switches_preempted) = sw.totals();
-        rules.walk(total, 16, 35, |q| Some((q % 35) as u8));
+        rules.walk(total, 16, 35, |q| Found::Rule((q % 35) as u8));
         s.by_rule = rules.counts;
         s.lost = rules.lost;
         s.unknown_rule = rules.unknown;

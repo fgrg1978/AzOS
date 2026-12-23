@@ -28,9 +28,9 @@ pub trait Host {
     /// The region shared with the client.
     fn region(&mut self) -> &mut [u8];
     /// A capability on this server's endpoint carrying `badge`, to lend.
-    fn derive(&mut self, badge: u32) -> Option<u32>;
+    fn derive(&mut self, badge: u32) -> Option<azos_abi::cap::HandleWord>;
     /// Withdraw a capability [`Host::derive`] made and what was lent of it. `false` when the copies could not be revoked.
-    fn revoke(&mut self, handle: u32) -> bool;
+    fn revoke(&mut self, handle: azos_abi::cap::HandleWord) -> bool;
     /// A number this run has and the previous one had not, where the open sequence starts.
     fn incarnation(&mut self) -> u32;
     /// Directory steps (blocks walked, holes skipped) before busy: one request cannot hold the single-threaded server.
@@ -42,7 +42,7 @@ pub trait Host {
 struct Open {
     ino: Inode,
     pos: u64,
-    handle: u32,
+    handle: azos_abi::cap::HandleWord,
     badge: u32,
     used: u64,
     /// Revoke failed: it keeps serving its badge, and the slot is never handed out again.
@@ -53,26 +53,6 @@ struct Open {
 enum Slot {
     Free,
     Open(Open),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Completion {
-    Mine(i32),
-    /// An earlier entry's, which came after its waiter gave up: dropped.
-    Stale,
-    /// A tag no entry of this ring was given: the ring is not this server's.
-    Stray,
-}
-
-/// Tags are handed out increasing, one entry in flight at a time.
-pub fn completion(want: u64, tag: u64, result: i32) -> Completion {
-    if tag == want {
-        Completion::Mine(result)
-    } else if tag < want && !cfg!(feature = "stale-completion-canary") {
-        Completion::Stale
-    } else {
-        Completion::Stray
-    }
 }
 
 pub struct Service<S: BlockSource, H: Host> {
@@ -109,7 +89,8 @@ fn span(region: &[u8], e: Extent) -> Option<core::ops::Range<usize>> {
     (end <= region.len()).then_some(off..end)
 }
 
-fn name_of(region: &[u8], e: Extent, out: &mut [u8; PATH_MAX]) -> Result<usize, u32> {
+/// A relative name that never climbs lexically above its first `floor` components (or the root).
+fn name_of(region: &[u8], e: Extent, floor: u32, out: &mut [u8; PATH_MAX]) -> Result<usize, u32> {
     let r = span(region, e).ok_or(outcome::BAD_ARGUMENT)?;
     let raw = &region[r];
     let n = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
@@ -120,10 +101,13 @@ fn name_of(region: &[u8], e: Extent, out: &mut [u8; PATH_MAX]) -> Result<usize, 
     if name.first() == Some(&b'/') {
         return Err(outcome::BAD_ARGUMENT);
     }
-    let mut depth = 0i32;
-    for c in name.split(|&c| c == b'/').filter(|c| !c.is_empty() && *c != b".") {
+    let mut depth = 0i64;
+    for (k, c) in name.split(|&c| c == b'/').filter(|c| !c.is_empty()).enumerate() {
+        if c == b"." {
+            continue;
+        }
         depth += if c == b".." { -1 } else { 1 };
-        if depth < 0 {
+        if depth < 0 || (k >= floor as usize && depth < floor as i64) {
             return Err(outcome::BAD_ARGUMENT);
         }
     }
@@ -166,13 +150,13 @@ impl<S: BlockSource, H: Host> Service<S, H> {
         }
     }
 
-    /// Rooted at the first `floor` components. No symlink leads out, and a symlink among them is refused (`lib` -> `usr/lib`).
+    /// Rooted at the first `floor` components: a symlink resolves with them as its root, and a symlink among them is refused (`lib` -> `usr/lib`).
     fn resolve_beneath(&mut self, e: Extent, floor: u32) -> Result<Inode, u32> {
         if self.badge != DIR_BADGE {
             return Err(outcome::DENIED);
         }
         let mut buf = [0u8; PATH_MAX];
-        let n = name_of(self.host.region(), e, &mut buf)?;
+        let n = name_of(self.host.region(), e, floor, &mut buf)?;
         self.vol.begin_call(self.call_steps);
         self.resolve_path(&buf[..n], floor, true).map_err(code)
     }
@@ -182,12 +166,9 @@ impl<S: BlockSource, H: Host> Service<S, H> {
         if cfg!(feature = "seen-budget-canary") {
             self.vol.begin_call(self.call_steps);
         }
-        if floor == 0 {
-            return self.vol.resolve(name, follow_last);
-        }
-        let end = components_end(name, floor as usize).ok_or(Error::BadName)?;
+        let end = if floor == 0 { 0 } else { components_end(name, floor as usize).ok_or(Error::BadName)? };
         let base = self.vol.resolve_plain(&name[..end])?;
-        self.vol.resolve_beneath(&base, &name[end..], follow_last)
+        self.vol.resolve_at(&base, &name[end..], follow_last)
     }
 
     fn node(&mut self) -> Result<&mut Open, u32> {
@@ -341,7 +322,7 @@ impl<S: BlockSource, H: Host> Dir for Service<S, H> {
                 return Err(outcome::DENIED);
             }
             let mut path = [0u8; PATH_MAX];
-            let pn = name_of(self.host.region(), name, &mut path)?;
+            let pn = name_of(self.host.region(), name, floor, &mut path)?;
             self.vol.begin_call(self.call_steps);
             let dir = self.resolve_path(&path[..pn], floor, true).map_err(code)?;
             if !dir.is_dir() {
@@ -359,7 +340,7 @@ impl<S: BlockSource, H: Host> Dir for Service<S, H> {
             self.put(out, &rec[..room])?;
             Ok(Entry {
                 present: true,
-                size: u32::try_from(i.size).unwrap_or(u32::MAX),
+                size: i.size,
                 is_dir: i.is_dir(),
                 cut: n < e.name().len(),
             })

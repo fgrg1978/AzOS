@@ -200,6 +200,18 @@ mod tests {
         let _ = next;
     }
 
+    /// A process names itself by its Domain's label and the kernel names it by the key, the label's low half: one owner. Two
+    /// slots never share one, whatever the generation, and a Domain is never nobody. Mutant `pipe-owner-of-label-high`.
+    #[test]
+    fn owner_is_the_domain() {
+        use azos_bytepipe::{owner_of, MAX_OWNER};
+        let key = 0xC123_0005u32;
+        assert_eq!(owner_of(7 << 32 | u64::from(key)), owner_of(u64::from(key)));
+        assert_eq!(owner_of(u64::from(key)), key & MAX_OWNER);
+        assert_ne!(owner_of(u64::from(key + 1)), owner_of(u64::from(key)));
+        assert_eq!((owner_of(0), owner_of(1 << 30)), (0, MAX_OWNER));
+    }
+
     #[test]
     fn open_validates_the_header() {
         let _w = wd();
@@ -963,7 +975,7 @@ mod tests {
 /// The end of a pipe a spawn's role names: `In` is the read end, any other
 /// role the write end (`azos_abi::ushell::Role::reads`), the one rule the
 /// kernel counts a child's ends by (`spawn_handoff::pipe_end_of_role`) and
-/// `libsys` adopts a lent region by (`pipe::adopt_startup`).
+/// `libsys` adopts a lent region by (`pipe::adopt_role`).
 #[cfg(test)]
 mod role_ends {
     use azos_abi::ushell::Role;

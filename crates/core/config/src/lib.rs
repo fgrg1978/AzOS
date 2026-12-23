@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 #![no_std]
+#![forbid(unsafe_code)]
 //! `KEY=VALUE` store for boot configuration.
 //!
 //! The sizes are [`MAX_ENTRIES`], [`MAX_KEY`], and [`MAX_VAL`]. The numbers
@@ -10,15 +11,21 @@
 //! A repeated key is fatal. [`cfg_load`] returns [`CfgError::DuplicateKey`]
 //! and leaves the previous entries alone.
 //!
-//! [`cfg_load`] runs once, before any task starts. [`cfg_get`] and [`cfg_set`]
-//! have one writer: boot, then the shell. Another task reads the atomics
-//! [`cfg_apply`] fills in.
+//! A write builds the next table beside the published one and swaps it in; a
+//! read never waits for a writer, so a writer preempted half way holds up no
+//! reader (`store.rs`). A key or a value leaves the table as a copy
+//! ([`CfgKey`], [`CfgVal`]), so a later [`cfg_set`], [`cfg_load`] or
+//! [`cfg_defaults`] cannot change what a caller holds. Another task reads the
+//! atomics [`cfg_apply`] fills in.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 // Caller checks `CONFIG.SIG` and passes the verdict in. The signature
 // work stays in `signed`. This crate never holds a key.
 mod signed;
+mod store;
+use store::{read, write};
+pub use store::{cfg_read_gave_up_count, CfgBytes, CfgKey, CfgVal};
 pub use signed::{
     cfg_load_verified, config_after_rejected, config_authority_decision, AuthorityLoss, ConfigDecision,
     ConfigSigCheck, ConfigTrust, DeviceFloor, ESTOP_GPIO_PIN_FAIL_CLOSED,
@@ -64,8 +71,11 @@ pub static CFG_TICKS_PER_M: AtomicU32 = AtomicU32::new(1000);
 /// Wheel base, in millimetres.
 pub static CFG_WHEEL_BASE_MM: AtomicU32 = AtomicU32::new(200);
 
+/// 10.0.2.15, the address before CONFIG.INI is read. The CONFIG.INI of a built image repeats it.
+pub const NET_IP_BUILT_IN: u32 = 0x0A00_020F;
+
 /// Network IP, packed `(a<<24)|(b<<16)|(c<<8)|d`.
-pub static CFG_NET_IP: AtomicU32 = AtomicU32::new(0x0A00_020F); // 10.0.2.15
+pub static CFG_NET_IP: AtomicU32 = AtomicU32::new(NET_IP_BUILT_IN);
 
 /// Network gateway, same packing as [`CFG_NET_IP`].
 pub static CFG_NET_GATEWAY: AtomicU32 = AtomicU32::new(0x0A00_0202); // 10.0.2.2
@@ -75,6 +85,11 @@ pub static CFG_NET_MASK: AtomicU32 = AtomicU32::new(0xFFFF_FF00); // 255.255.255
 
 /// DHCP. 1 discovers an address at boot. 0 keeps the static addresses.
 pub static CFG_NET_DHCP: AtomicU32 = AtomicU32::new(0);
+
+/// The configured address only stands in for a lease: DHCP is on, and nobody chose an address of this machine's own.
+pub fn cfg_net_ip_stands_in() -> bool {
+    CFG_NET_DHCP.load(Ordering::Acquire) != 0 && CFG_NET_IP.load(Ordering::Acquire) == NET_IP_BUILT_IN
+}
 
 /// Accel X calibration. Signed milli-g, stored as the `u32` bits.
 pub static CFG_IMU_OFFSET_AX: AtomicU32 = AtomicU32::new(0);
@@ -86,7 +101,34 @@ pub static CFG_IMU_OFFSET_AY: AtomicU32 = AtomicU32::new(0);
 pub static CFG_IMU_OFFSET_AZ: AtomicU32 = AtomicU32::new(0);
 
 /// Hardware watchdog timeout, in milliseconds.
-pub static CFG_WATCHDOG_MS: AtomicU32 = AtomicU32::new(500);
+pub static CFG_WATCHDOG_MS: AtomicU32 = AtomicU32::new(WATCHDOG_MS_DEFAULT);
+
+/// Watchdog timeout when `watchdog_ms` is absent or refused.
+pub const WATCHDOG_MS_DEFAULT: u32 = 500;
+/// Lowest `watchdog_ms` any source may set: under it the idle keepalive and
+/// the tick cannot hold the dog on a loaded machine.
+pub const WATCHDOG_MS_FLOOR: u32 = 100;
+const _: () = assert!(WATCHDOG_MS_DEFAULT >= WATCHDOG_MS_FLOOR);
+
+/// The `watchdog_ms` value the last [`cfg_apply`] refused for lying under
+/// [`WATCHDOG_MS_FLOOR`] (the default was applied instead); `NONE_REFUSED` when it took the value.
+static WATCHDOG_REFUSED_MS: AtomicU32 = AtomicU32::new(NONE_REFUSED);
+/// No refused value is this large: any value from the floor up is taken.
+const NONE_REFUSED: u32 = u32::MAX;
+
+/// The value the last [`cfg_apply`] refused for `watchdog_ms`. Boot reports it.
+pub fn cfg_watchdog_refused_ms() -> Option<u32> {
+    match WATCHDOG_REFUSED_MS.load(Ordering::Relaxed) {
+        NONE_REFUSED => None,
+        v => Some(v),
+    }
+}
+
+/// Whether [`cfg_set`] would take `val` for `key`: only `watchdog_ms` has a
+/// rule, a number of at least [`WATCHDOG_MS_FLOOR`].
+pub fn cfg_value_admitted(key: &[u8], val: &[u8]) -> bool {
+    key != b"watchdog_ms" || parse_u32(val).is_some_and(|v| v >= WATCHDOG_MS_FLOOR)
+}
 
 /// Motor speed cap, from 0 to 100.
 pub static CFG_MOTOR_MAX_SPEED: AtomicU32 = AtomicU32::new(100);
@@ -167,51 +209,71 @@ pub fn behavior_server_ip_bytes() -> [u8; 4] {
 ///
 /// Call it after [`cfg_load`], while boot is still one thread. A later call
 /// from the shell is all right: every store is `Release`, and the readers
-/// load with `Acquire`.
+/// load with `Acquire`. A key whose read gave up keeps the value in force: the
+/// writer that got in the way applies its own table next.
 pub fn cfg_apply() {
-    BEHAVIOR_SERVER_PORT.store(cfg_get_u32(b"behavior_server_port", 0), Ordering::Release);
+    cfg_apply_from(cfg_look_up);
+}
 
-    if let Some(ip_val) = cfg_get(b"behavior_server_ip") {
-        if let Some(packed) = parse_ip_packed(ip_val) {
-            BEHAVIOR_SERVER_IP.store(packed, Ordering::Release);
+/// [`cfg_apply`] over `look_up`.
+pub fn cfg_apply_from(look_up: impl Fn(&[u8]) -> Result<Option<CfgVal>, ReadGaveUp>) {
+    let number = |to: &AtomicU32, key: &[u8], default: u32| {
+        if let Ok(v) = look_up(key) {
+            to.store(v.and_then(|v| parse_u32(&v)).unwrap_or(default), Ordering::Release);
         }
-    }
+    };
+    let flag = |to: &AtomicBool, key: &[u8], default: bool| {
+        if let Ok(v) = look_up(key) {
+            to.store(v.and_then(|v| parse_u32(&v)).map_or(default, |n| n != 0), Ordering::Release);
+        }
+    };
+    let offset = |to: &AtomicU32, key: &[u8]| {
+        if let Ok(v) = look_up(key) {
+            to.store(v.and_then(|v| parse_i32(&v)).unwrap_or(0) as u32, Ordering::Release);
+        }
+    };
+    let address = |to: &AtomicU32, key: &[u8]| {
+        if let Some(ip) = look_up(key).ok().flatten().and_then(|v| parse_ip_packed(&v)) {
+            to.store(ip, Ordering::Release);
+        }
+    };
+    number(&BEHAVIOR_SERVER_PORT, b"behavior_server_port", 0);
 
-    BEHAVIOR_L1_ENABLED.store(cfg_get_u32(b"behavior_l1_enabled", 1) != 0, Ordering::Release);
-    BEHAVIOR_L2_ENABLED.store(cfg_get_u32(b"behavior_l2_enabled", 1) != 0, Ordering::Release);
-    BEHAVIOR_L3_ENABLED.store(cfg_get_u32(b"behavior_l3_enabled", 1) != 0, Ordering::Release);
-    CFG_BENCH_BOOT.store(cfg_get_u32(b"bench_boot", 0) != 0, Ordering::Release);
+    address(&BEHAVIOR_SERVER_IP, b"behavior_server_ip");
 
-    CFG_PID_KP.store(cfg_get_u32(b"pid_kp", 1), Ordering::Release);
-    CFG_PID_KI.store(cfg_get_u32(b"pid_ki", 0), Ordering::Release);
-    CFG_PID_KD.store(cfg_get_u32(b"pid_kd", 0), Ordering::Release);
+    flag(&BEHAVIOR_L1_ENABLED, b"behavior_l1_enabled", true);
+    flag(&BEHAVIOR_L2_ENABLED, b"behavior_l2_enabled", true);
+    flag(&BEHAVIOR_L3_ENABLED, b"behavior_l3_enabled", true);
+    flag(&CFG_BENCH_BOOT, b"bench_boot", false);
 
-    CFG_TICKS_PER_M.store(cfg_get_u32(b"ticks_per_m", 1000), Ordering::Release);
-    CFG_WHEEL_BASE_MM.store(cfg_get_u32(b"wheel_base_mm", 200), Ordering::Release);
+    number(&CFG_PID_KP, b"pid_kp", 1);
+    number(&CFG_PID_KI, b"pid_ki", 0);
+    number(&CFG_PID_KD, b"pid_kd", 0);
 
-    if let Some(v) = cfg_get(b"net_ip") {
-        if let Some(p) = parse_ip_packed(v) { CFG_NET_IP.store(p, Ordering::Release); }
-    }
-    if let Some(v) = cfg_get(b"net_gateway") {
-        if let Some(p) = parse_ip_packed(v) { CFG_NET_GATEWAY.store(p, Ordering::Release); }
-    }
-    if let Some(v) = cfg_get(b"net_mask") {
-        if let Some(p) = parse_ip_packed(v) { CFG_NET_MASK.store(p, Ordering::Release); }
-    }
-    CFG_NET_DHCP.store(cfg_get_u32(b"dhcp", 0), Ordering::Release);
+    number(&CFG_TICKS_PER_M, b"ticks_per_m", 1000);
+    number(&CFG_WHEEL_BASE_MM, b"wheel_base_mm", 200);
+
+    address(&CFG_NET_IP, b"net_ip");
+    address(&CFG_NET_GATEWAY, b"net_gateway");
+    address(&CFG_NET_MASK, b"net_mask");
+    number(&CFG_NET_DHCP, b"dhcp", 0);
 
     // Signed milli-g offsets, stored as the `u32` bit pattern.
-    CFG_IMU_OFFSET_AX.store(cfg_get_i32(b"imu_offset_ax", 0) as u32, Ordering::Release);
-    CFG_IMU_OFFSET_AY.store(cfg_get_i32(b"imu_offset_ay", 0) as u32, Ordering::Release);
-    CFG_IMU_OFFSET_AZ.store(cfg_get_i32(b"imu_offset_az", 0) as u32, Ordering::Release);
+    offset(&CFG_IMU_OFFSET_AX, b"imu_offset_ax");
+    offset(&CFG_IMU_OFFSET_AY, b"imu_offset_ay");
+    offset(&CFG_IMU_OFFSET_AZ, b"imu_offset_az");
 
-    CFG_WATCHDOG_MS.store(cfg_get_u32(b"watchdog_ms", 500), Ordering::Release);
-    CFG_MOTOR_MAX_SPEED.store(cfg_get_u32(b"motor_max_speed", 100), Ordering::Release);
+    if let Ok(v) = look_up(b"watchdog_ms") {
+        let wdt_ms = v.and_then(|v| parse_u32(&v)).unwrap_or(WATCHDOG_MS_DEFAULT);
+        WATCHDOG_REFUSED_MS.store(if wdt_ms < WATCHDOG_MS_FLOOR { wdt_ms } else { NONE_REFUSED }, Ordering::Relaxed);
+        CFG_WATCHDOG_MS.store(if wdt_ms < WATCHDOG_MS_FLOOR { WATCHDOG_MS_DEFAULT } else { wdt_ms }, Ordering::Release);
+    }
+    number(&CFG_MOTOR_MAX_SPEED, b"motor_max_speed", 100);
 
-    CFG_PANIC_REBOOT_DELAY_MS.store(cfg_get_u32(b"panic_reboot_ms", 0), Ordering::Release);
-    CFG_ESTOP_GPIO_PIN.store(cfg_get_u32(b"estop_gpio_pin", 255), Ordering::Release);
+    number(&CFG_PANIC_REBOOT_DELAY_MS, b"panic_reboot_ms", 0);
+    number(&CFG_ESTOP_GPIO_PIN, b"estop_gpio_pin", 255);
 
-    CFG_OTA_AUTO_RECV_PORT.store(cfg_get_u32(b"ota_auto_recv_port", 0), Ordering::Release);
+    number(&CFG_OTA_AUTO_RECV_PORT, b"ota_auto_recv_port", 0);
 }
 
 fn parse_ip_packed(s: &[u8]) -> Option<u32> {
@@ -257,30 +319,6 @@ pub const MAX_KEY: usize = 24;
 /// found". 48 leaves room for a longer path, and a cut is counted in
 /// [`cfg_truncated_count`] instead of passing quietly.
 pub const MAX_VAL: usize = 48;
-
-#[derive(Copy, Clone)]
-struct Entry {
-    key:     [u8; MAX_KEY],
-    val:     [u8; MAX_VAL],
-    key_len: u8,
-    val_len: u8,
-    used:    bool,
-}
-
-impl Entry {
-    const fn new() -> Self {
-        Entry {
-            key:     [0; MAX_KEY],
-            val:     [0; MAX_VAL],
-            key_len: 0,
-            val_len: 0,
-            used:    false,
-        }
-    }
-}
-
-static mut ENTRIES: [Entry; MAX_ENTRIES] = [Entry::new(); MAX_ENTRIES];
-static mut COUNT:   usize                = 0;
 
 /// Why [`cfg_load`] refused a file.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -375,38 +413,25 @@ pub fn cfg_load(data: &[u8]) -> Result<(), CfgError> {
         key[..k.len()].copy_from_slice(k);
         return Err(CfgError::DuplicateKey { key, len: k.len() as u8 });
     }
-    // Safety: called once during single-threaded boot.
-    unsafe {
-        ENTRIES = [Entry::new(); MAX_ENTRIES];
-        COUNT   = 0;
-    }
     // Both counts belong to this load. A previous parse must not leak into them.
     TRUNCATED_VALUES.store(0, Ordering::Relaxed);
     DROPPED_ENTRIES.store(0, Ordering::Relaxed);
-    scan_lines(data, |key, val, raw_vlen| {
-        // A cut value is a string the operator did not write. The failure
-        // then shows up somewhere else. Count the cut so boot can report it.
-        if raw_vlen > MAX_VAL {
-            TRUNCATED_VALUES.fetch_add(1, Ordering::Relaxed);
-        }
-        // Safety: single-threaded boot, COUNT < MAX_ENTRIES checked.
-        unsafe {
-            if COUNT < MAX_ENTRIES {
-                let e = &mut ENTRIES[COUNT];
-                e.key[..key.len()].copy_from_slice(key);
-                e.key_len = key.len() as u8;
-                e.val[..val.len()].copy_from_slice(val);
-                e.val_len = val.len() as u8;
-                e.used    = true;
-                COUNT    += 1;
-            } else {
-                // A line past `MAX_ENTRIES` used to vanish. A long preamble can
-                // push `autorun` out, and the machine then looks like it has
-                // no autorun rather than a file that did not fit. Counted so
-                // boot can say the file did not fit.
+    write(|t| {
+        t.reset();
+        scan_lines(data, |key, val, raw_vlen| {
+            // A cut value is a string the operator did not write. The failure
+            // then shows up somewhere else. Count the cut so boot can report it.
+            if raw_vlen > MAX_VAL {
+                TRUNCATED_VALUES.fetch_add(1, Ordering::Relaxed);
+            }
+            // A line past `MAX_ENTRIES` used to vanish. A long preamble can
+            // push `autorun` out, and the machine then looks like it has
+            // no autorun rather than a file that did not fit. Counted so
+            // boot can say the file did not fit.
+            if !t.put(key, val) {
                 DROPPED_ENTRIES.fetch_add(1, Ordering::Relaxed);
             }
-        }
+        });
     });
     Ok(())
 }
@@ -431,24 +456,25 @@ pub fn cfg_dropped_count() -> u32 {
     DROPPED_ENTRIES.load(Ordering::Relaxed)
 }
 
-/// Value bytes for `key`, or `None` when the key is absent.
-pub fn cfg_get(key: &[u8]) -> Option<&'static [u8]> {
-    unsafe {
-        for i in 0..COUNT {
-            let e = &ENTRIES[i];
-            if e.used && &e.key[..e.key_len as usize] == key {
-                return Some(&e.val[..e.val_len as usize]);
-            }
-        }
-    }
-    None
+/// A read met a writer on every attempt: whether the key is stored is not known.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ReadGaveUp;
+
+/// Value for `key`, `Ok(None)` when the key is absent.
+pub fn cfg_look_up(key: &[u8]) -> Result<Option<CfgVal>, ReadGaveUp> {
+    read(|v| v.find(key).map(|e| CfgVal::copy(e.value()))).ok_or(ReadGaveUp)
+}
+
+/// Value for `key`, or `None` when the key is absent or the read gave up.
+pub fn cfg_get(key: &[u8]) -> Option<CfgVal> {
+    cfg_look_up(key).ok().flatten()
 }
 
 /// `u32` for `key`, or `default` when the key is missing or not a number.
 pub fn cfg_get_u32(key: &[u8], default: u32) -> u32 {
     match cfg_get(key) {
         None    => default,
-        Some(v) => parse_u32(v).unwrap_or(default),
+        Some(v) => parse_u32(&v).unwrap_or(default),
     }
 }
 
@@ -456,103 +482,76 @@ pub fn cfg_get_u32(key: &[u8], default: u32) -> u32 {
 pub fn cfg_get_i32(key: &[u8], default: i32) -> i32 {
     match cfg_get(key) {
         None    => default,
-        Some(v) => parse_i32(v).unwrap_or(default),
+        Some(v) => parse_i32(&v).unwrap_or(default),
     }
 }
 
 /// Insert `key`, or replace it when it is already stored.
 ///
-/// `false` when `key` or `val` is longer than the table allows, or the table
-/// is full and `key` is new.
+/// `false` when `key` or `val` is longer than the table allows, the table
+/// is full and `key` is new, or [`cfg_value_admitted`] refuses the value.
 pub fn cfg_set(key: &[u8], val: &[u8]) -> bool {
-    if key.len() > MAX_KEY || val.len() > MAX_VAL { return false; }
-    let klen = key.len();
-    let vlen = val.len();
-    unsafe {
-        for i in 0..COUNT {
-            let e = &mut ENTRIES[i];
-            if e.used && &e.key[..e.key_len as usize] == key {
-                e.val = [0; MAX_VAL];
-                e.val[..vlen].copy_from_slice(&val[..vlen]);
-                e.val_len = vlen as u8;
-                return true;
-            }
-        }
-        if COUNT < MAX_ENTRIES {
-            let e = &mut ENTRIES[COUNT];
-            e.key[..klen].copy_from_slice(&key[..klen]);
-            e.key_len = klen as u8;
-            e.val[..vlen].copy_from_slice(&val[..vlen]);
-            e.val_len = vlen as u8;
-            e.used    = true;
-            COUNT    += 1;
-            return true;
-        }
-    }
-    false
+    if key.len() > MAX_KEY || val.len() > MAX_VAL || !cfg_value_admitted(key, val) { return false; }
+    write(|t| t.put(key, val))
 }
 
 /// How many entries are stored.
 pub fn cfg_count() -> usize {
-    unsafe { COUNT }
+    read(|v| v.count()).unwrap_or(0)
 }
 
 /// Entry `i` as `(key, value)`, or `None` when `i` is past the last entry.
-pub fn cfg_iter(i: usize) -> Option<(&'static [u8], &'static [u8])> {
-    unsafe {
-        if i >= COUNT { return None; }
-        let e = &ENTRIES[i];
-        if !e.used { return None; }
-        Some((&e.key[..e.key_len as usize], &e.val[..e.val_len as usize]))
-    }
+pub fn cfg_iter(i: usize) -> Option<(CfgKey, CfgVal)> {
+    read(|v| v.entry(i).map(|e| (CfgKey::copy(e.key()), CfgVal::copy(e.value())))).flatten()
 }
 
 /// Write the entries into `buf` as `KEY=VALUE\n`. Returns the byte count.
 pub fn cfg_serialize(buf: &mut [u8]) -> usize {
-    let mut pos = 0usize;
-    unsafe {
-        for i in 0..COUNT {
-            let e = &ENTRIES[i];
-            if !e.used { continue; }
-            let kl = e.key_len as usize;
-            let vl = e.val_len as usize;
-            if pos + kl + 1 + vl + 1 > buf.len() { break; }
-            buf[pos..pos + kl].copy_from_slice(&e.key[..kl]); pos += kl;
-            buf[pos] = b'=';                                    pos += 1;
-            buf[pos..pos + vl].copy_from_slice(&e.val[..vl]); pos += vl;
-            buf[pos] = b'\n';                                   pos += 1;
+    read(|t| {
+        let mut pos = 0usize;
+        for e in (0..t.count()).filter_map(|i| t.entry(i)) {
+            let (k, v) = (e.key(), e.value());
+            if pos + k.len() + 1 + v.len() + 1 > buf.len() { break; }
+            buf[pos..pos + k.len()].copy_from_slice(k); pos += k.len();
+            buf[pos] = b'=';                            pos += 1;
+            buf[pos..pos + v.len()].copy_from_slice(v); pos += v.len();
+            buf[pos] = b'\n';                           pos += 1;
         }
-    }
-    pos
+        pos
+    })
+    .unwrap_or(0)
 }
 
 /// Factory values, for a missing CONFIG.INI or for `config defaults`.
 /// Replaces whatever was stored.
 pub fn cfg_defaults() {
-    // Safety: called during single-threaded boot or from shell (single writer).
-    unsafe {
-        ENTRIES = [Entry::new(); MAX_ENTRIES];
-        COUNT   = 0;
-    }
-    cfg_set(b"sched_hz", b"100");
-    cfg_set(b"watchdog_ms", b"500");
-    cfg_set(b"motor_max_speed", b"100");
-    cfg_set(b"behavior_server_ip", b"0.0.0.0");
-    cfg_set(b"behavior_server_port", b"0");
-    cfg_set(b"behavior_l1_enabled", b"1");
-    cfg_set(b"behavior_l2_enabled", b"1");
-    cfg_set(b"behavior_l3_enabled", b"1");
-    cfg_set(b"pid_kp", b"1");
-    cfg_set(b"pid_ki", b"0");
-    cfg_set(b"pid_kd", b"0");
-    cfg_set(b"ticks_per_m", b"1000");
-    cfg_set(b"wheel_base_mm", b"200");
-    cfg_set(b"net_ip", b"10.0.2.15");
-    cfg_set(b"net_gateway", b"10.0.2.2");
-    cfg_set(b"net_mask", b"255.255.255.0");
-    cfg_set(b"imu_offset_ax", b"0");
-    cfg_set(b"imu_offset_ay", b"0");
-    cfg_set(b"imu_offset_az", b"0");
+    const DEFAULTS: [(&str, &str); 19] = [
+        ("sched_hz", "100"),
+        ("watchdog_ms", "500"),
+        ("motor_max_speed", "100"),
+        ("behavior_server_ip", "0.0.0.0"),
+        ("behavior_server_port", "0"),
+        ("behavior_l1_enabled", "1"),
+        ("behavior_l2_enabled", "1"),
+        ("behavior_l3_enabled", "1"),
+        ("pid_kp", "1"),
+        ("pid_ki", "0"),
+        ("pid_kd", "0"),
+        ("ticks_per_m", "1000"),
+        ("wheel_base_mm", "200"),
+        ("net_ip", "10.0.2.15"),
+        ("net_gateway", "10.0.2.2"),
+        ("net_mask", "255.255.255.0"),
+        ("imu_offset_ax", "0"),
+        ("imu_offset_ay", "0"),
+        ("imu_offset_az", "0"),
+    ];
+    write(|t| {
+        t.reset();
+        for (k, v) in DEFAULTS {
+            t.put(k.as_bytes(), v.as_bytes());
+        }
+    });
 }
 
 fn rtrim(data: &[u8], start: usize, end: usize) -> usize {

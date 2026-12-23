@@ -18,6 +18,7 @@ name = "azos_bytepipe"
 version = "0.1.0"
 dependencies = [
  "azos_rings",
+ "rustc-std-workspace-core",
 ]
 
 [[package]]
@@ -69,6 +70,7 @@ dependencies = [
  "azos_ktest",
  "azos_libsys_macros",
  "azos_rings",
+ "azos_rt_core",
 ]
 
 [[package]]
@@ -101,6 +103,15 @@ name = "azos_rings"
 version = "0.1.0"
 dependencies = [
  "azos_abi",
+ "rustc-std-workspace-core",
+]
+
+[[package]]
+name = "azos_rt_core"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+ "rustc-std-workspace-core",
 ]
 
 [[package]]
@@ -108,7 +119,9 @@ name = "azos_stdrt"
 version = "0.1.0"
 dependencies = [
  "azos_abi",
+ "azos_bytepipe",
  "azos_crng",
+ "azos_rt_core",
  "azos_ualloc",
  "rustc-std-workspace-core",
 ]

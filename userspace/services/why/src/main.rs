@@ -38,7 +38,7 @@ use std::process::ExitCode;
 use azos_decisions::{DecisionsClient, MsgDesc, Transport};
 use azos_libsys as sys;
 
-struct Ep(u32);
+struct Ep(sys::HandleWord);
 
 impl Transport for Ep {
     fn call(&self, msg: &mut MsgDesc) -> azos_idl::Result {
@@ -75,12 +75,12 @@ impl crash::Dumps for DirDumps {
             for slot in 0..crashdump::MAX_SLOTS {
                 let mut path = [0u8; crashdump::PATH_MAX];
                 let n = crashdump::slot_path(dir, slot, &mut path);
-                let Ok(f) = sys::fs::open_at(root, sys::below_root(&path[..n + 1]), sys::OpenFlags::READ) else {
+                let Ok(f) = sys::fs::open_to_read(root, sys::below_root(&path[..n + 1])) else {
                     continue;
                 };
                 let (mut data, mut buf) = (Vec::new(), [0u8; 1024]);
                 while data.len() <= crashdump::MAX_BYTES {
-                    let Ok(got @ 1..) = sys::fs::read(f.as_ref(), &mut buf) else { break };
+                    let Ok(got @ 1..) = sys::fs::read_at(f.as_ref(), data.len() as u64, &mut buf) else { break };
                     data.extend_from_slice(&buf[..got]);
                 }
                 all.push(data);
@@ -91,12 +91,9 @@ impl crash::Dumps for DirDumps {
 }
 
 /// Endpoint capability `n` on this row. The local server comes first, then the peer's proxy.
-fn find_endpoint(n: usize) -> Option<u32> {
+fn find_endpoint(n: usize) -> Option<sys::HandleWord> {
     (0..16u32)
-        .filter_map(|i| {
-            let h = sys::cap_lookup(sys::ty::ENDPOINT.raw(), i);
-            (h > 0).then_some(h as u32)
-        })
+        .filter_map(|i| sys::caps::find::<sys::targets::Endpoint>(i).ok().map(|h| h.raw()))
         .nth(n)
 }
 

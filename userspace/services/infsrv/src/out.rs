@@ -65,8 +65,10 @@ pub fn read_file(path: &[u8], buf: &mut [u8]) -> Option<usize> {
     let file = sys::fs::open_own(sys::name_beneath(crate::volume::OWN, path)?, sys::OpenFlags::READ).ok()?;
     let mut n = 0usize;
     while n < buf.len() {
-        let Ok(r @ 1..) = sys::fs::read(file.as_ref(), &mut buf[n..]) else { break };
-        n += r;
+        match sys::fs::read_at(file.as_ref(), n as u64, &mut buf[n..]).ok()? {
+            0 => break,
+            r => n += r,
+        }
     }
     if n == 0 { None } else { Some(n) }
 }

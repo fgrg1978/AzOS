@@ -10,8 +10,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use azos_ipc::irq_bind::{self, Route};
 
-/// A line number no controller has.
-const LINE: u32 = 0x7F0;
+const LINE: u32 = irq_bind::SPARE_LINE;
 const HANDLER_PRIO: u32 = 10;
 const DEVICE_PRIO: u32 = 2;
 /// The handler's hard reservation: 1 ms of every 10.
@@ -286,7 +285,7 @@ fn msi_scenario(tid: u32, port: u32) -> Result<(), &'static str> {
             azos_ipc::port::port_has_events(azos_caps::cap::objref::PORT.idx(port))
         })?;
         match azos_ipc::port::port_poll_ref(port) {
-            Ok(e) if e.key == 0x4D53 && e.source_id == SLOT
+            Ok(e) if e.key == 0x4D53 && e.source_id == u64::from(SLOT)
                 && e.source_type == azos_abi::syscall_nr::PORT_EVENT_IRQ => {}
             _ => return Err("the MSI event does not carry the slot and the key"),
         }

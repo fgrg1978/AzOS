@@ -344,6 +344,8 @@ pub mod status {
     pub const LATCHED: u8 = 1;
     pub const DEADMAN_ARMED: u8 = 2;
     pub const DEADMAN_FIRED: u8 = 4;
+    /// The vehicle comes down with its motors on: for a stop that latches once it is disarmed, or for any other cause.
+    pub const LANDING: u8 = 8;
 }
 
 /// HKDF info for the stop key, with the device id. No keystore handle is derived under it, so a ring-3 holder of `keys` cannot name the stop key.

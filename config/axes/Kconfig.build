@@ -21,8 +21,8 @@ choice
       and mandatory OTA signatures start off (unsigned boot); gate canaries armed from
       the command line (CANARY_RUNTIME), fault injection (CHAOS), the
       in-kernel tests (KTEST) may be enabled, and the image may embed the TEST
-      signing key (tools/keys/test_pub.bin, the `dev-key` feature every
-      QEMU kernel uses).
+      signing key (tools/keys/test_pub.bin, the `dev-key` feature of
+      QEMU_DEV_KEYS, which every development QEMU kernel has).
 
       Release (the default; the embedded, fleet, robot-embedded,
       robot-fleet, vf2, k1 and rpi5 defconfigs): those
@@ -36,9 +36,8 @@ choice
       no boot without a link key) start on here and can still be turned off
       by hand; Certifiable forces them.
 
-      Certifiable (never a default; not on the QEMU board, whose kernels
-      embed the TEST key through the `qemu` board feature's `dev-key`, the
-      one board fact left here until that policy leaves the board feature):
+      Certifiable (never a default; not on the QEMU board, whose
+      development kernels embed the TEST key through QEMU_DEV_KEYS):
       a release build that also has secure boot and
       mandatory OTA signatures on and cannot turn them off
       (SECURE_BOOT_ENFORCED, OTA_SIG_MANDATORY). The signing kept apart
@@ -410,6 +409,53 @@ config KTEST_LATE_TIMEOUT_MS
       Raise it for slow emulation (-icount, TCG on a busy host); lower it to
       fail a hung run sooner. Read only when KTEST is on; no cost otherwise.
 
+config QEMU_DEMO_GRANTS
+    # cargo-feature: qemu-demo-grants
+    bool "QEMU: demo grants the gate's scenarios refuse or call (pwm.0, gpio.0, the demo endpoints)"
+    default y if SECURITY_GENERAL
+    default n
+    depends on BUILD_TYPE_DEV && BOARD_QEMU
+    help
+      Adds to the built-in topology the motor-0 PWM and GPIO grants the
+      actuation-guard rows must see refused, and the `endpoint.demo` and
+      `endpoint.bench` rows the IPC rows call (azos_topology
+      `cap-refusal-canary`, `ipc-endpoint-canary`). A release or
+      certifiable QEMU or VM image declares neither, and kernel/build.rs
+      refuses the feature there. Off by default
+      above the General posture. No cost when off.
+
+config QEMU_DEV_KEYS
+    # cargo-feature: qemu-dev-keys
+    bool "QEMU: verify CONFIG.SIG and native modules under the TEST keys"
+    default y
+    depends on BUILD_TYPE_DEV && BOARD_QEMU
+    help
+      Embeds tools/keys/test_pub.bin as the topology key and
+      tools/keys/test_module_pub.bin as the module key when no fleet key is
+      named (azos_topology `dev-key`, azos_ota `dev-module-key`). A release
+      or certifiable QEMU or VM image has neither: it builds only with
+      TOPOLOGY_PUBKEY_PATH naming the fleet's key, and with no module key
+      (MODULE_PUBKEY_PATH=none or a fleet key) it admits no native module.
+      kernel/build.rs refuses the feature there. On in every posture: it says
+      whose signature a development image takes, not whether it asks for one,
+      and without a key no image builds. No cost when off.
+
+config QEMU_DEV_SCENARIOS
+    # cargo-feature: qemu-dev-scenarios
+    bool "QEMU: the gate's drivetrain, ring-3 driver starts and simulated GPS fix"
+    default y if SECURITY_GENERAL
+    default n
+    depends on BUILD_TYPE_DEV && BOARD_QEMU
+    help
+      Declares the drivetrain (`motor.0`, `motor.1` read/write on the autorun
+      row: azos_topology and azos_ipc `profile-actuation`), starts the ring-3
+      driver rows of the QEMU drivers disks (`ring3-driver-start`) and lets
+      the GPS driver report a simulated fix (`simulated-fix`), which the
+      gate's scenarios need. A release or certifiable QEMU or VM image holds
+      no drivetrain grant and starts no test driver; kernel/build.rs refuses
+      the feature there. Off by default
+      above the General posture. No cost when off.
+
 config CANARY_RUNTIME
     # cargo-feature: canary-runtime
     bool "Runtime gate canaries: canary=<name>[,<name>] on the kernel command line"
@@ -438,6 +484,21 @@ config CANARY_RUNTIME
       names and every site compile out (`canary!` is a constant false).
       On: one device-tree walk at boot (KERNEL_CMDLINE_MAX bytes on the
       boot stack) and ceil(CANARY_RUNTIME_MAX / 64) * 8 bytes of .bss.
+
+config COMPMGR_POLL_CANARY
+    bool "Canary: poll the component manager's event port every 20 ms"
+    depends on BUILD_TYPE_DEV && !SECURE_BOOT_ENFORCED
+    default n
+    help
+      Exercise the idle wakeup gate with a periodic deadline even when
+      the port watches every child.
+
+config COMPMGR_SETTLED_LIE_CANARY
+    bool "Canary: report one blocked component in a settled plan"
+    depends on BUILD_TYPE_DEV && !SECURE_BOOT_ENFORCED
+    default n
+    help
+      Exercise the whole-plan gate with a false blocked count.
 
 config CAP_REVOKE_CHAIN_CANARY
     # cargo-feature: revoke-chain-canary

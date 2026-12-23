@@ -93,7 +93,7 @@ pub trait Vm {
     /// such an object or a range outside the window; `BUSY` unless the VM is
     /// created, or while a vCPU runs; `FAULT` when the tables ran out of
     /// memory (nothing of this call stays mapped). Needs `EXEC`.
-    /// Multiple calls are supported because each object holds at most `MAX_MEMOBJ_PAGES` pages.
+    /// RAM may take several calls: an object holds at most `MM_MEMOBJ_MAX_PAGES` pages (Kconfig).
     fn ram(&mut self, mem: Cap<GuestRam>, gpa: u64) -> Out<()>;
     /// Attach the trap page and the event port `events` (a port with `WRITE`):
     /// a guest access to a window is posted on the page's trap ring and

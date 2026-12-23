@@ -19,5 +19,11 @@ azos_sync = { path = "../robot_sync", package = "syscall_test_robot_sync" }
 azos_common = { path = "../../../../../crates/core/common" }
 
 [features]
+# motor.rs: a wheel a stop holds refuses Brake.
+held-brake-refused-canary = []
+# motor.rs: a hold re-taken after the signed release lifted them stays.
+held-reheld-canary = []
+motor-init-ignores-setup-canary = []
+motor-write-failure-ignored-canary = []
 # motor.rs (pulled via #[path]) has #[cfg(feature = "test-util")] reset helpers.
 test-util = []

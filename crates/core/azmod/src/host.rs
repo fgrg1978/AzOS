@@ -16,6 +16,14 @@ pub const GRANTS_MAX: usize = 4;
 /// Most exports a host looks up in one module besides its entry.
 pub const EXPORTS_MAX: usize = 8;
 
+/// The [`az::hardening`] bits for a build that has landing pads (`pads`), signed returns (`ret_signed`) and retpolines (`thunk`).
+/// riscv64 has only the first, aarch64 the first two, x86_64 the first and the last.
+pub const fn defences(pads: bool, ret_signed: bool, thunk: bool) -> u8 {
+    (pads as u8) * az::hardening::LANDING_PADS
+        | (ret_signed as u8) * az::hardening::RETURN_SIGNED
+        | (thunk as u8) * az::hardening::INDIRECT_THUNK
+}
+
 /// Kernel support for one module: calls, memory, the kit, and the grants on its topology row.
 pub trait Platform {
     /// `DOMAIN_MODULE_VERIFY`: a one-shot token for these file bytes, or `None` if the kernel refused them.
@@ -41,10 +49,14 @@ pub trait Platform {
         let _ = (slot, span);
         Some(text)
     }
-    /// [`az::hardening`] bits a module needs here. Ring 3 asks for none: a flaw stays inside its process.
+    /// [`az::hardening`] bits a module needs here ([`defences`]): the defences the host's own build has.
     fn hardening(&self) -> u8 {
         0
     }
+    /// The entry of the module made executable at `text` returned success: its rollback floor is admitted now, never before, and rises at the boot-good mark. `false` when the floor could not be kept.
+    fn started(&mut self, text: u64) -> bool;
+    /// Whether a module whose floor could not be kept is stopped (`true`), or runs with a record and a sticky mark.
+    fn strict_floor(&self) -> bool;
     /// Whether kit stubs are rewritten as direct branches ([`stubs::direct`]) to [`Platform::kit`], once the text matches its record.
     /// Ring 0 does this, so the jump does not go through a pointer in a writable word.
     fn direct(&self) -> bool {
@@ -77,17 +89,23 @@ pub struct Host<P: Platform> {
     held: u32,
     window: (u64, u64, u64),
     running: Option<Running>,
+    floor_unkept: bool,
 }
 
 impl<P: Platform> Host<P> {
     /// Host on `platform` for `isa` modules at `placement` ([`az::place::RING3`] or [`az::place::KERNEL`]), holding grants `held`.
     /// Binding records are computed for the window `[base, base + size)`, in pages of `page` bytes.
     pub const fn new(platform: P, isa: Isa, placement: u8, held: u32, base: u64, size: u64, page: u64) -> Self {
-        Host { platform, isa, placement, held, window: (base, size, page), running: None }
+        Host { platform, isa, placement, held, window: (base, size, page), running: None, floor_unkept: false }
     }
 
     pub fn running(&self) -> Option<&Running> {
         self.running.as_ref()
+    }
+
+    /// Set once a module ran whose rollback floor could not be kept, and never cleared: an image that went on past a failed floor store says so until it reboots.
+    pub fn floor_unkept(&self) -> bool {
+        self.floor_unkept
     }
 
     /// Load `file` (named `name`) into an idle host and enter it.
@@ -209,10 +227,23 @@ impl<P: Platform> Host<P> {
             self.teardown(&r);
             return Err(Refusal::NotGranted(r.note.caps));
         };
+        // Canary: the floor rises before the entry runs.
+        if cfg!(feature = "floor-before-entry-canary") && r.text.1 != 0 {
+            let _ = self.platform.started(r.text.0);
+        }
         if self.platform.enter(r.entry, &grants[..n.min(GRANTS_MAX)]) != 0 {
             self.platform.revoke(r.note.caps);
             self.teardown(&r);
             return Err(Refusal::Entry);
+        }
+        // The floor rises only now, on a started module; a crash before this line leaves it as it was.
+        if r.text.1 != 0 && !self.platform.started(r.text.0) && !cfg!(feature = "unkept-floor-ignored-canary") {
+            if self.platform.strict_floor() {
+                self.platform.revoke(r.note.caps);
+                self.teardown(&r);
+                return Err(Refusal::Floor);
+            }
+            self.floor_unkept = true;
         }
         Ok(self.running.insert(r))
     }

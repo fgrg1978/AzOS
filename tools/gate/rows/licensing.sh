@@ -14,5 +14,13 @@ c_runtime_notice_row() { # <label> <canary: 0|1>
 }
 ci_row "licence: C runtime notice" c_runtime_notice_row "licence: C runtime notice" 0
 ci_row "licence: C runtime notice canary" c_runtime_notice_row "licence: C runtime notice canary" 1
+model_licenses_row() { # <label> <canary: 0|1>
+    local out rc
+    printf "  %-26s" "${1}..."
+    out="$(python3 "${REPO_ROOT}/tools/lint/model_licenses.py" $([ "$2" = 1 ] && echo --self-test) 2>&1)"; rc=$?
+    if [ "$rc" -eq 0 ]; then ok; else bad; printf '%s\n' "$out" | sed -n '1,6p' | sed 's/^/      /'; fi
+}
+ci_row "licence: model table" model_licenses_row "licence: model table" 0
+ci_row "licence: model table canary" model_licenses_row "licence: model table canary" 1
 } # gate rows
 

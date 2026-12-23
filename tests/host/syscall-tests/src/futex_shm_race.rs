@@ -118,7 +118,7 @@ fn race<T: Send + 'static>(access: fn() -> T) -> Outcome<T> {
 fn a_futex_wait_keeps_its_shm_frame_until_its_look_ends() {
     let _g = serial();
     fn wait() -> i64 {
-        crate::vdso_notify::sys_futex_wait(VA as u64, MINE as u64, 0)
+        crate::vdso_notify::sys_futex_wait(VA as u64, MINE as u64, 0, 0)
     }
     let o = race(wait);
     assert!(

@@ -14,11 +14,52 @@ pub mod failsafe;
 #[path = "../../../../crates/domains/robot/flight/src/pid.rs"]
 pub mod pid;
 
+#[path = "../../../../crates/domains/robot/flight/src/mixer.rs"]
+pub mod mixer;
+
+#[path = "../../../../crates/domains/robot/flight/src/steer.rs"]
+pub mod steer;
+
+#[path = "../../../../crates/lib/control/ahrs/src/tilt.rs"]
+pub mod tilt;
+
+#[cfg(test)]
+mod thrust_tests;
+
 #[cfg(test)]
 mod failsafe_tests {
     use super::failsafe::*;
 
     const MS: u64 = 1_000;
+
+    /// Mutants `refusal-silences-the-rest`, `last-refusal-named`.
+    /// The pilot sets the drone down and holds the sticks: it disarms after five seconds, not sooner, and a break starts the count again.
+    ///
+    /// Mutants `pilot-cannot-disarm`, `pilot-disarms-at-once`.
+    #[test]
+    fn pilot_sticks_disarm_after_hold() {
+        const FREQ: u64 = 10_000_000;
+        let at = |ms: u64| 77 + ms * FREQ / 1_000;
+        let held = sticks_ask_disarm(0, -500);
+        assert!(held && !sticks_ask_disarm(0, 0) && !sticks_ask_disarm(ARM_THROTTLE_MAX_US + 1, -500) && !sticks_ask_disarm(0, 500),
+                "a low throttle alone, a climb or a right turn asks for a disarm");
+        let mut pilot = StickDisarm::default();
+        assert!((0..5_000).all(|ms| !pilot.step(held, at(ms), FREQ)), "disarmed before the sticks were held");
+        assert!(pilot.step(held, at(5_000), FREQ), "the pilot cannot disarm a landed drone");
+        assert!(!pilot.step(false, at(5_001), FREQ));
+        assert!(!pilot.step(held, at(9_000), FREQ) && !pilot.step(held, at(13_999), FREQ), "the break was forgotten");
+        assert!(pilot.step(held, at(14_000), FREQ));
+    }
+
+    #[test]
+    fn refused_motor_leaves_others_driven() {
+        for refusing in [&[][..], &[0], &[1, 3], &[3]] {
+            let mut asked = std::vec::Vec::new();
+            let first = throttle_all(4, |m| { asked.push(m); !refusing.contains(&m) });
+            assert_eq!(asked, [0, 1, 2, 3], "a motor keeps its last throttle");
+            assert_eq!(first, refusing.first().copied());
+        }
+    }
 
     #[test]
     fn every_arm_of_the_priority_chain_is_reachable() {
@@ -102,6 +143,98 @@ mod failsafe_tests {
     fn a_failsafe_frame_is_not_fresh_rc_input() {
         // A failsafe frame must not refresh the channel, or the age never grows, RTL cannot fire, and Stabilize flies those sticks.
         assert!(!rc_frame_is_fresh_input(true), "a failsafe frame must not refresh the channel");
+    }
+
+    /// **Canary.** `rc-restamp-canary`: a held sample is stamped again each tick, the link never ages and RTL never comes.
+    #[test]
+    fn silent_receiver_ages_to_rtl() {
+        const TICK_US: u64 = 1_000;
+        const FRAME_EVERY: u64 = 10;
+        const SILENT_FROM: u64 = 2_000;
+        let (published, mut stamped_at, mut rtl_at) = (core::sync::atomic::AtomicU64::new(0), 0u64, None);
+        let mut last_update = 0u64;
+        for n in 1..6_000u64 {
+            let now = n * TICK_US;
+            if n < SILENT_FROM && n % FRAME_EVERY == 0 {
+                last_update = now;
+            }
+            if let Some(stamp) = rc_publish_step(&published, false, true, last_update, now) {
+                stamped_at = stamp;
+            }
+            if check_failsafe(0, now - stamped_at, 0) == FailsafeAction::RTL && rtl_at.is_none() {
+                rtl_at = Some(n);
+            }
+        }
+        let rtl = rtl_at.expect("a receiver silent with the sticks held must age into RTL");
+        assert!(rtl > SILENT_FROM + 990, "RTL must not come before the link was a second old");
+        assert!(rtl <= SILENT_FROM + 1_100, "RTL comes within a tick of the first second of silence");
+    }
+
+    /// A companion that asks for no throttle in the air would cut the motors. On the ground it may, and more than the floor is its own business.
+    ///
+    /// Mutants `companion-throttle-unfloored`, `companion-spins-up-on-ground`, `flight-loop-floor-unused`.
+    #[test]
+    fn companion_throttle_has_a_floor() {
+        for asked in [0, 1, LEFT_GROUND_THROTTLE, 299] {
+            assert_eq!(companion_throttle(asked, true, 300), 300, "{asked} cut the motors in the air");
+            assert_eq!(companion_throttle(asked, false, 300), asked, "{asked} spun a drone up on the ground");
+        }
+        assert_eq!(companion_throttle(700, true, 300), 700);
+        let code: String = include_str!("../../../../crates/domains/robot/safety-core/src/flight_ctrl.rs").split_whitespace().collect();
+        assert!(code.contains("FlightTarget{throttle:companion_throttle(asked.throttle,is_airborne(),COMPANION_FLOOR),..asked}"));
+        assert_eq!(code.matches("companion_throttle(").count(), 1, "the pilot's stick has no floor");
+        assert_eq!(code.matches("CH_FLIGHT_TARGET.read()").count(), 1, "a companion's target flies without the floor");
+    }
+
+    /// Mutant `missing-gate-arms`.
+    #[test]
+    fn missing_arm_gate_refuses() {
+        assert!(gate_refuses(None), "a robot arms before the safety layer is there");
+        assert!(gate_refuses(Some(|| true)) && !gate_refuses(Some(|| false)));
+        let lib: String = include_str!("../../../../crates/domains/robot/flight/src/lib.rs").split_whitespace().collect();
+        assert!(lib.contains("fnarm_refused()->bool{gate_refuses(ARM_GATE.get())}"));
+    }
+
+    #[test]
+    fn arming_needs_a_live_link() {
+        assert!(rc_link_usable(Some(0), ARM_LINK_US));
+        assert!(rc_link_usable(Some(ARM_LINK_US), ARM_LINK_US));
+        assert!(!rc_link_usable(Some(ARM_LINK_US + 1), ARM_LINK_US), "a link about to age out arms into a return to launch");
+        assert!(!rc_link_usable(Some(u64::MAX), ARM_LINK_US), "no frame ever is the channel's age");
+        assert!(!rc_link_usable(None, ARM_LINK_US), "not ready or in failsafe");
+    }
+
+    #[test]
+    fn arming_needs_the_throttle_down() {
+        assert!(arm_allowed(Some(0), 0));
+        assert!(arm_allowed(Some(ARM_LINK_US), ARM_THROTTLE_MAX_US));
+        assert!(!arm_allowed(Some(0), ARM_THROTTLE_MAX_US + 1), "a raised stick arms into a climb");
+        assert!(!arm_allowed(None, 0), "no link, sticks down");
+        assert!(!arm_allowed(Some(ARM_LINK_US + 1), 0), "an old link");
+    }
+
+    /// The step records what it published: the same frame does not go out every tick.
+    #[test]
+    fn one_frame_is_published_once() {
+        let published = core::sync::atomic::AtomicU64::new(0);
+        assert_eq!(rc_publish_step(&published, false, true, 700, 9_000), Some(700));
+        assert_eq!(rc_publish_step(&published, false, true, 700, 9_100), None, "the same frame was published again");
+        assert_eq!(rc_publish_step(&published, false, true, 800, 9_200), Some(800));
+        assert_eq!(rc_publish_step(&published, true, true, 900, 9_300), None, "a failsafe frame never refreshes");
+    }
+
+    /// The flight loop publishes the receiver through the step, on the one static it records in, and with the stamp the step gave.
+    #[test]
+    fn flight_loop_records_its_frames() {
+        let code: String = include_str!("../../../../crates/domains/robot/safety-core/src/flight_ctrl.rs")
+            .lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+        assert_eq!(code.matches("rc_publish_step(&RC_PUBLISHED, failsafe,").count(), 1);
+        assert_eq!(code.matches(".publish(rc, stamp)").count(), 1);
+    }
+
+    #[test]
+    fn no_frame_means_live_link() {
+        assert_eq!(rc_publish_stamp(false, false, 5, 5, 9_000), Some(9_000));
     }
 
     #[test]

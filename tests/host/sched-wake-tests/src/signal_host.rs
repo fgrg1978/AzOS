@@ -32,13 +32,6 @@ pub fn reset_tid(idx: usize) {
     TIDS[idx].store(0, Ordering::SeqCst);
 }
 
-/// An exec from a thread swaps the TIDs of the two slots, as the scheduler does.
-pub fn swap_tids(a: usize, b: usize) {
-    let (ta, tb) = (tid_of(a), tid_of(b));
-    TIDS[a].store(tb, Ordering::SeqCst);
-    TIDS[b].store(ta, Ordering::SeqCst);
-}
-
 /// Slots by index, as `TASKS[idx].tid()` reads them.
 pub struct Tasks;
 
@@ -75,18 +68,42 @@ pub fn wake_task_by_tid(_tid: u32, _pred: &dyn Fn(&crate::task::WaitReason) -> b
     false
 }
 
-pub struct StopReason;
-
-impl StopReason {
-    pub const OPERATOR: StopReason = StopReason;
-}
+pub use azos_abi::ushell::StopReason;
 
 pub fn task_stop(_tid: u32, _forced: bool, _reason: StopReason) -> bool {
     false
 }
 
 pub mod return_work {
-    pub static WORK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    use core::sync::atomic::{AtomicI64, Ordering};
+
+    /// The other tasks' work and this suite's.
+    static WORK: AtomicI64 = AtomicI64::new(0);
+    static LOWEST: AtomicI64 = AtomicI64::new(0);
+    /// What another CPU does while this one is about to count.
+    static RACE: std::sync::Mutex<Option<fn()>> = std::sync::Mutex::new(None);
+
+    pub fn work_added() {
+        let race = RACE.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(f) = race {
+            f();
+        }
+        WORK.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn work_done() {
+        LOWEST.fetch_min(WORK.fetch_sub(1, Ordering::AcqRel) - 1, Ordering::AcqRel);
+    }
+
+    /// `f`, with `race` in front of the next count: how far the count fell under what it was.
+    pub fn fell_by(race: fn(), f: impl FnOnce()) -> i64 {
+        let before = WORK.load(Ordering::Acquire);
+        LOWEST.store(before, Ordering::Release);
+        *RACE.lock().unwrap_or_else(|e| e.into_inner()) = Some(race);
+        f();
+        assert!(RACE.lock().unwrap_or_else(|e| e.into_inner()).is_none(), "nothing was counted");
+        before - LOWEST.load(Ordering::Acquire)
+    }
 }
 
 #[expect(dead_code, reason = "The signal host models delivery without every task lifecycle operation")]

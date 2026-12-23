@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Rows `tsn`, `fieldbus`, `audio`, `display`, `user`, `key`, `mission`, `boot_chain`, `island`, `activity`, `numa`, `envelope`, `rtc`, `nic`, `model`, `usb`. Task keys `security_boundary` and `partition_id`. Guest keys `passthrough`, `static`, `pcpus`, `mem_base`.
+//! Rows `tsn`, `fieldbus`, `audio`, `display`, `user`, `key`, `mission`, `boot_chain`, `island`, `activity`, `numa`, `envelope`, `rtc`, `nic`, `model`, `usb`. Task keys `security_boundary`, `partition_id` and `trust_class`. Guest keys `passthrough`, `static`, `pcpus`, `mem_base`.
 //! Each has a valid case, the malformed refusals, a duplicate where it has a name, and parse then emit then parse (`first_difference`). The last test signs a topology and flips one byte in each row.
 
 use azos_topology::emit::{emit_caps, emit_sched, first_difference, EMIT_FORMAT};
@@ -18,8 +18,8 @@ const H2: &str = "22222222222222222222222222222222222222222222222222222222222222
 const ZERO: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 fn parse8(body: &str) -> (Box<Topology<'static>>, Result<(), ParseError>) {
-    let caps: &'static str = leak(format!("format = 1\n{body}"));
-    parse_with(SCHED, caps)
+    let caps = if body.starts_with("format = ") { body.to_owned() } else { format!("format = 1\n{body}") };
+    parse_with(SCHED, leak(caps))
 }
 
 /// Parse a body that must be accepted and survive the round trip.
@@ -80,7 +80,7 @@ const USB: &str = "[usb.hub]\nvid = \"1d6b\"\npid = \"0002\"\nauthorize = \"allo
 /// name one.
 fn everything() -> String {
     format!(
-        "[task.RETURN.ELF]\ncaps = []\n[task.SYNC.ELF]\ncaps = []\n[task.INDEX.ELF]\nsecurity_boundary = true\npartition_id = 7\ncaps = []\n\
+        "[task.RETURN.ELF]\ncaps = []\n[task.SYNC.ELF]\ncaps = []\n[task.INDEX.ELF]\nsecurity_boundary = true\npartition_id = 7\ntrust_class = 5\ncaps = []\n\
 {TSN}{FIELDBUS}{AUDIO}{DISPLAY}{USER}{KEY}{MISSION}{GEOFENCE}{BOOT}{ISLAND}{ACTIVITY}{NUMA}{ENVELOPE}{RTC}{NIC}{MODEL}{USB}\
 [guest.ais]\ncpus = 2\nmem_mib = 64\nenvelope = \"slow\"\ndevices = [\"virtio-net\"]\npassthrough = [\"uart2\", \"nvme0\"]\n\
 static = true\npcpus = 12\nmem_base = 2147483648\n"
@@ -139,9 +139,9 @@ fn everything_together_is_admitted_and_round_trips() {
     assert_eq!((ais.pcpus, ais.mem_base), (12, 2 << 30));
     assert_eq!(ais.passthrough().iter().map(|d| d.as_bytes()).collect::<Vec<_>>(), [&b"uart2"[..], b"nvme0"]);
     let idx = t.tasks().iter().find(|t| t.name.as_bytes() == b"INDEX.ELF").unwrap();
-    assert_eq!((idx.security_boundary, idx.partition_id), (true, 7));
+    assert_eq!((idx.security_boundary, idx.partition_id, idx.trust_class), (true, 7, 5));
     let ret = t.tasks().iter().find(|t| t.name.as_bytes() == b"RETURN.ELF").unwrap();
-    assert_eq!((ret.security_boundary, ret.partition_id), (false, 0));
+    assert_eq!((ret.security_boundary, ret.partition_id, ret.trust_class), (false, 0, 0));
 }
 
 #[test]
@@ -515,6 +515,78 @@ fn time_protection_needs_a_boundary() {
     assert_eq!(refused(&row("time_protection = 1\nsecurity_boundary = true\n")), ParseError::BadValue);
 }
 
+#[test]
+fn trust_class_round_trips() {
+    let row = |keys: &str| format!("[task.A.ELF]\n{keys}caps = []\n");
+    let class = |keys: &str| ok(&row(keys)).tasks()[0].trust_class;
+    assert_eq!(class(""), 0);
+    assert_eq!(class("trust_class = 0\n"), 0);
+    assert_eq!(class("trust_class = 3\n"), 3, "no boundary needed");
+    assert_eq!(class("trust_class = 254\n"), azos_topology::types::TRUST_CLASS_MAX);
+    for keys in ["trust_class = 255\n", "trust_class = \"net\"\n", "trust_class = true\n", "trust_class = 1\ntrust_class = 2\n"] {
+        assert_eq!(refused(&row(keys)), ParseError::BadValue, "{keys}");
+    }
+    let t = ok(&format!("{}[task.B.ELF]\ncaps = []\n", row("trust_class = 7\n")));
+    assert_eq!((t.tasks()[0].trust_class, t.tasks()[1].trust_class), (7, 0), "the next row starts clean");
+    let diff = first_difference(&ok(&row("trust_class = 7\n")), &ok(&row("trust_class = 8\n")));
+    assert_eq!(diff, Some("task trust_class"));
+}
+
+#[test]
+fn cpu_weight_round_trips() {
+    use azos_topology::parser::CPU_SHARE_ROW_MINOR;
+    let row = |minor: u16, keys: &str| format!("format = \"1.{minor}\"\n[task.A.ELF]\n{keys}caps = []\n");
+    let now = |keys: &str| row(CPU_SHARE_ROW_MINOR, keys);
+    if !azos_limits::SCHED_DOMAIN_SHARE {
+        assert_eq!(refused(&now("cpu_weight = 100\n")), ParseError::Unsupported);
+        return;
+    }
+    let weight = |keys: &str| ok(&now(keys)).tasks()[0].cpu_weight;
+    assert_eq!(weight(""), 0);
+    assert_eq!(weight("cpu_weight = 1\n"), 1);
+    assert_eq!(weight("cpu_weight = 10000\n"), azos_topology::types::CPU_WEIGHT_MAX);
+    for keys in ["cpu_weight = 0\n", "cpu_weight = 10001\n", "cpu_weight = \"high\"\n", "cpu_weight = 1\ncpu_weight = 2\n"] {
+        assert_eq!(refused(&now(keys)), ParseError::BadValue, "{keys}");
+    }
+    assert_eq!(refused(&row(CPU_SHARE_ROW_MINOR - 1, "cpu_weight = 100\n")), ParseError::UnknownField, "an older file");
+    let diff = first_difference(&ok(&now("cpu_weight = 7\n")), &ok(&now("cpu_weight = 8\n")));
+    assert_eq!(diff, Some("task cpu_weight"));
+    let two = ok(&format!("{}[task.B.ELF]\ncaps = []\n", now("cpu_weight = 7\n")));
+    assert_eq!((two.tasks()[0].cpu_weight, two.tasks()[1].cpu_weight), (7, 0), "the next row starts clean");
+}
+
+#[test]
+fn cpu_max_round_trips() {
+    use azos_topology::parser::CPU_SHARE_ROW_MINOR;
+    if !azos_limits::SCHED_DOMAIN_SHARE {
+        return;
+    }
+    let row = |minor: u16, keys: &str| format!("format = \"1.{minor}\"\n[task.A.ELF]\n{keys}caps = []\n");
+    let now = |keys: &str| row(CPU_SHARE_ROW_MINOR, keys);
+    let max = |keys: &str| {
+        let t = ok(&now(keys));
+        (t.tasks()[0].cpu_max_us, t.tasks()[0].cpu_period_us)
+    };
+    assert_eq!(max(""), (0, 0));
+    assert_eq!(max("cpu_max_us = 25000\n"), (25_000, 100_000));
+    assert_eq!(max("cpu_period_us = 50000\ncpu_max_us = 25000\n"), (25_000, 50_000), "the keys come in any order");
+    for keys in ["cpu_max_us = 0\n", "cpu_max_us = 1000\ncpu_max_us = 2000\n"] {
+        assert_eq!(refused(&now(keys)), ParseError::BadValue, "{keys}");
+    }
+    for keys in [
+        "cpu_period_us = 50000\n",
+        "cpu_max_us = 499\n",
+        "cpu_max_us = 1000\ncpu_period_us = 4999\n",
+        "cpu_max_us = 1000\ncpu_period_us = 1000001\n",
+        "cpu_max_us = 4294967295\ncpu_period_us = 5000\n",
+    ] {
+        assert_eq!(refused(&now(keys)), bad(RowKind::Task), "{keys}");
+    }
+    assert_eq!(refused(&row(CPU_SHARE_ROW_MINOR - 1, "cpu_max_us = 25000\n")), ParseError::UnknownField);
+    let diff = first_difference(&ok(&now("cpu_max_us = 25000\n")), &ok(&now("cpu_max_us = 26000\n")));
+    assert_eq!(diff, Some("task cpu_max_us"));
+}
+
 /// The row's `partition_id` reaches the kernel through `row_mem` (the
 /// `MemSpec` an exec or a spawn installs, `azos_sched::scheduler::set_task_partition`),
 /// 0 on a row that declares none.
@@ -617,10 +689,12 @@ fn signed_pair(mutate: impl Fn(String) -> String) -> Result<Option<u64>, SignedR
     let mut sched_out = String::new();
     emit_sched(&t, &mut sched_out).unwrap();
     let b = Binding {
+        dtb: None,
         format: EMIT_FORMAT,
         minor: 0,
         device: Some(DEV),
         counter: Some(1),
+        floor_now: false,
         sched_sha256: Some(azos_crypto::sha256::sha256(sched_out.as_bytes())),
     };
     let mut caps_out = String::new();
@@ -665,6 +739,7 @@ fn the_format_8_rows_are_inside_the_signature() {
         ("class = 8", "class = 9"),
         ("security_boundary = true", "security_boundary = false"),
         ("partition_id = 7", "partition_id = 8"),
+        ("trust_class = 5", "trust_class = 6"),
         ("\"nvme0\"", "\"nvme1\""),
         ("pcpus = 12", "pcpus = 13"),
         ("mem_base = 2147483648", "mem_base = 2147487744"),
@@ -691,13 +766,13 @@ fn the_kinds_have_distinct_words() {
     assert_eq!(EffectKind::from_bytes(b"motor"), None);
 }
 
-/// The built-in topology of a development build (Kconfig BUILD_TYPE_DEV) lets
+/// The built-in topology of a development build (Kconfig BUILTIN_EFFECTS_FULL) lets
 /// the classes its tasks run in do the five held effects (`full`, 15 rows), the
 /// camera to the autorun class alone and the microphone to the best-effort class
 /// alone. A release built-in topology has no envelope row: `cam` and `mic` are
 /// refused to every class, the held kinds stay `full` by default.
 ///
-/// **Canary.** Drop the `BUILD_TYPE_DEV` condition in the builder: a release build
+/// **Canary.** Drop the `BUILTIN_EFFECTS_FULL` condition in the builder: a release build
 /// (KCONFIG_CONFIG of a release defconfig) fails the first assertion.
 #[test]
 fn only_a_development_topology_carries_the_dev_envelopes() {
@@ -710,7 +785,7 @@ fn only_a_development_topology_carries_the_dev_envelopes() {
         v.sort();
         v
     };
-    assert_eq!(t.envelopes().len(), if azos_limits::BUILD_TYPE_DEV { 17 } else { 0 });
+    assert_eq!(t.envelopes().len(), if azos_limits::BUILTIN_EFFECTS_FULL { 17 } else { 0 });
     assert!(t.envelopes().len() <= azos_limits::TOPOLOGY_MAX_ENVELOPES as usize);
     for class in [&b"soft_rt"[..], b"best_effort", b"session"] {
         for kind in [EffectKind::Delete, EffectKind::Egress, EffectKind::Config, EffectKind::Ota, EffectKind::RtTime] {
@@ -720,7 +795,7 @@ fn only_a_development_topology_carries_the_dev_envelopes() {
     for kind in [EffectKind::Egress, EffectKind::Config, EffectKind::Ota, EffectKind::RtTime] {
         assert_eq!(t.effect_ceiling(b"safety_critical", kind), Envelope::Full);
     }
-    if azos_limits::BUILD_TYPE_DEV {
+    if azos_limits::BUILTIN_EFFECTS_FULL {
         assert_eq!(granted(EffectKind::Delete), ["best_effort", "session", "soft_rt"]);
         assert_eq!(granted(EffectKind::Cam), ["soft_rt"], "the camera is the autorun class's alone");
         assert_eq!(granted(EffectKind::Mic), ["best_effort"], "the microphone is the best-effort class's alone");

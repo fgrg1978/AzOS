@@ -22,7 +22,7 @@ fn dumps() -> usize {
 
 #[test]
 fn a_killing_page_fault_dumps_before_the_kill() {
-    let segv = es::FAULT_SEGV;
+    let access = es::FAULT_ACCESS;
     let mut rv = RvFrame { scause: 13, stval: 0x10, sepc: 0x1234, ..Default::default() };
     let mut arm = ArmFrame { esr: 0x24 << 26, far: 0x10, elr: 0x1234, ..Default::default() };
     let mut x86 = X86Frame { vector: X86Frame::PF, cr2: 0x10, rip: 0x1234, cs: 3, ..Default::default() };
@@ -33,9 +33,9 @@ fn a_killing_page_fault_dumps_before_the_kill() {
             1 => pf(&mut arm),
             _ => pf(&mut x86),
         };
-        assert!(matches!(ended, Ended::Killed(s) if s == segv), "isa {isa}");
+        assert!(matches!(ended, Ended::Killed(s) if s == access), "isa {isa}");
         assert_eq!(dumps(), 1, "{:?}", logged());
-        assert!(at(&format!("crashdump {segv}")).unwrap() < at("kill ").unwrap(), "the dump precedes the kill: {:?}", logged());
+        assert!(at(&format!("crashdump {access}")).unwrap() < at("kill ").unwrap(), "the dump precedes the kill: {:?}", logged());
     }
 }
 
@@ -53,14 +53,14 @@ fn a_killing_exception_dumps_with_its_status() {
     reset();
     let mut f = RvFrame { scause: 2, ..Default::default() };
     assert!(matches!(ex(&mut f), Ended::Killed(_)));
-    assert!(saw(&format!("crashdump {}", es::FAULT_ILL)) && dumps() == 1, "{:?}", logged());
+    assert!(saw(&format!("crashdump {}", es::FAULT_INSTRUCTION)) && dumps() == 1, "{:?}", logged());
     assert!(at("crashdump").unwrap() < at("kill ").unwrap());
 
     reset();
-    with(|s| s.arch_exc = Disposition::Kill(es::FAULT_ALIGN));
+    with(|s| s.arch_exc = Disposition::Kill(es::FAULT_ALIGNMENT));
     let mut f = X86Frame { vector: 17, cs: 3, ..Default::default() };
-    assert!(matches!(ex(&mut f), Ended::Killed(s) if s == es::FAULT_ALIGN));
-    assert!(saw(&format!("crashdump {}", es::FAULT_ALIGN)) && dumps() == 1, "{:?}", logged());
+    assert!(matches!(ex(&mut f), Ended::Killed(s) if s == es::FAULT_ALIGNMENT));
+    assert!(saw(&format!("crashdump {}", es::FAULT_ALIGNMENT)) && dumps() == 1, "{:?}", logged());
 }
 
 #[test]
@@ -90,8 +90,8 @@ fn only_a_killed_user_task_dumps() {
 #[test]
 fn a_kill_from_the_kernels_frame_dumps_nothing() {
     reset();
-    with(|s| s.arch_exc = Disposition::Kill(es::FAULT_ALIGN));
+    with(|s| s.arch_exc = Disposition::Kill(es::FAULT_ALIGNMENT));
     let mut f = X86Frame { vector: 17, cs: 0, ..Default::default() };
-    assert!(matches!(ex(&mut f), Ended::Killed(s) if s == es::FAULT_ALIGN), "the task is still killed");
+    assert!(matches!(ex(&mut f), Ended::Killed(s) if s == es::FAULT_ALIGNMENT), "the task is still killed");
     assert_eq!(dumps(), 0, "{:?}", logged());
 }

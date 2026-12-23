@@ -230,26 +230,22 @@ pub(crate) fn wake_secondaries(num_cpus: usize) {
 azos_ktest::ktest_late! {
     fn tlb_kernel_shootdown_names_every_online_cpu() {
         use azos_arch::{tlb, Cpu as _, ARCH};
-        let n = azos_percpu::nr_cpu_ids();
-        if n < 2 {
+        if azos_percpu::nr_cpu_ids() < 2 {
             return azos_ktest::skip!("needs 2 CPUs (the shooter and a target)");
         }
         let me = ARCH.hart_id();
-        let (mut want, mut missing) = (0usize, 0usize);
-        for c in (0..n).filter(|&c| c != me && azos_percpu::cpu_online(c)) {
-            want |= 1 << c;
-            if c >= tlb::hart_bound() || tlb::AZOS_HART_CR3[c].load(Ordering::Relaxed) == 0 {
-                missing |= 1 << c;
-            }
-        }
-        if missing != 0 {
-            kprintln!("# tlb: online CPUs {:#x} published no CR3 (online mask {:#x}, CPU {} runs the test)",
-                      missing, want, me);
+        let mut want = azos_percpu::online();
+        want.clear(me);
+        let missing = tlb::unreachable_online(&want, me, tlb::hart_bound(),
+                                              |c| tlb::AZOS_HART_CR3[c].load(Ordering::Relaxed) != 0);
+        if !missing.is_empty() {
+            kprintln!("# tlb: online CPUs {:?} published no CR3 (online mask {:?}, CPU {} runs the test)",
+                      missing.words(), want.words(), me);
             return Err("an online CPU published no CR3: a kernel-wide shootdown would not name it");
         }
         let named = tlb::shootdown_kernel(0, 0);
         if named != want {
-            kprintln!("# tlb: the empty kernel request named {:#x}, online CPUs {:#x}", named, want);
+            kprintln!("# tlb: the empty kernel request named {:?}, online CPUs {:?}", named.words(), want.words());
             return Err("the kernel-wide request did not name every online CPU");
         }
         Ok(())

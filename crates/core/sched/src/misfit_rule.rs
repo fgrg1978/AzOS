@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The decisions of the misfit move that need no kernel state: the run counter of a small CPU, the order of the tick, and the CPUs a misfit may go to.
 
+use azos_percpu::CpuSet;
+
 /// High half names the tracked task (slot + 1), low half counts its ticks on the CPU.
 #[inline]
 const fn who(cur: usize) -> u64 {
@@ -37,18 +39,14 @@ pub fn tick_yields(better_class: bool, misfit: impl FnOnce() -> bool) -> bool {
     better_class || misfit
 }
 
-/// Bit `n` of a mask is CPU `n`. The CPUs a misfit on `cpu` may go to, the source among them. None when `cpu` holds reservations or is isolated.
-/// A band task ready on `cpu` (`rt` has its bit) does not veto the source.
+/// Bit `n` of a mask is CPU `n`. The CPUs a misfit on `cpu` may go to, the source among them. None when `cpu` is isolated or runs a reservation (`reserve_running`): an admitted reservation that is not running costs capacity, not the CPU, and does not veto the source.
+/// A band task ready on `cpu` (`rt` has its bit) does not veto the source either.
 #[inline]
-pub fn eligible(cpu: usize, online: usize, isolated: u64, rt: u64, reserved_here: bool) -> Option<u64> {
-    if reserved_here || isolated >> cpu & 1 != 0 {
+pub fn eligible<const W: usize, const N: usize>(
+    cpu: usize, online: usize, isolated: CpuSet<W, N>, rt: CpuSet<W, N>, reserve_running: bool,
+) -> Option<CpuSet<W, N>> {
+    if reserve_running || isolated.test(cpu) {
         return None;
     }
-    let mut mask: u64 = 1u64 << cpu;
-    for c in 0..online {
-        if (isolated | rt) >> c & 1 == 0 {
-            mask |= 1u64 << c;
-        }
-    }
-    Some(mask)
+    Some(CpuSet::of(cpu) | (CpuSet::first_n(online) & !(isolated | rt)))
 }

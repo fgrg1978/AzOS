@@ -4,12 +4,70 @@
 
 use azos_abi::cap::{ty, CapHandle, CapPerms};
 use azos_abi::error::Status;
-use azos_abi::syscall_nr::{CAP_REVOKE_PENDING, CAP_INFO_ENDPOINT, CAP_INFO_LAUNCH, CAP_INFO_LOOKUP, CAP_INFO_QUERY};
+use azos_abi::syscall_nr::{CAP_REVOKE_PENDING, CAP_INFO_ENDPOINT, CAP_INFO_LAUNCH, CAP_INFO_LOOKUP, CAP_INFO_QUERY, CAP_INFO_VICTIM, CAP_INFO_SWAP};
 
-pub(crate) use azos_caps::cap_store::{close_lease, copy_lease, derive_lease, domain_key_of, revoke_confirmed, RevokeError};
+pub(crate) use azos_caps::cap_store::{close_lease, derive_lease, domain_key_of, revoke_confirmed, RevokeError};
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
+pub(crate) use azos_caps::cap_store::copy_lease;
 
 use crate::dispatch::SyscallOut;
 use crate::invoke::errno_cap;
+
+#[inline]
+pub fn open_handle(tid: u32, w: u64) -> Result<CapHandle, i64> {
+    azos_caps::cap_store::open_handle(tid, w).ok_or(Status::CapStale.to_syscall_ret())
+}
+
+/// The visible type tag, with the register width checked before dispatch.
+pub(crate) fn wire_kind(w: u64) -> Option<u8> {
+    CapHandle::from_wire(w).map(|h| h.kind())
+}
+
+pub use azos_caps::cap_store::seal_handle;
+
+/// A kernel handle as the word a startup `RoleEntry` carries until `seal_role_word` runs for the child. Never reaches ring 3.
+#[inline]
+pub(crate) fn raw_role_word(h: CapHandle) -> u64 {
+    h.to_wire()
+}
+
+/// The kernel handle of a `RoleEntry` word not yet sealed, in the table of the child that holds it.
+#[inline]
+pub(crate) fn raw_role_handle(w: u64) -> Option<CapHandle> {
+    CapHandle::from_wire(w)
+}
+
+/// The word ring 3 of `tid` reads for a `RoleEntry` word not yet sealed.
+#[inline]
+pub(crate) fn seal_role_word(tid: u32, w: u64) -> Option<u64> {
+    raw_role_handle(w).map(|h| seal_handle(tid, h))
+}
+
+/// The capability entry delivered to the receiver of an IPC transfer.
+pub(crate) fn seal_cap_desc(receiver_tid: u32, h: CapHandle) -> azos_abi::ipc_msg::CapDesc {
+    use azos_abi::ipc_msg::{CapDesc, CAP_MODE_MOVE, CAP_MODE_SAME_RIGHTS};
+    CapDesc { handle: seal_handle(receiver_tid, h), mode: CAP_MODE_MOVE | CAP_MODE_SAME_RIGHTS, _pad: 0, rights: 0, _pad2: 0, expiry_ns: 0 }
+}
+
+/// A sealed handle returned in the syscall result register.
+#[inline]
+pub(crate) fn seal_ret(tid: u32, h: CapHandle) -> i64 {
+    if cfg!(feature = "cap-seal-skipped-canary") {
+        return h.to_ret();
+    }
+    CapHandle::ret_word(seal_handle(tid, h))
+}
+
+/// [`open_handle`] in a handler that returns the syscall word itself.
+macro_rules! handle_or_return {
+    ($w:expr) => {
+        match $crate::caps::open_handle(azos_sched::current_task_tid(), $w) {
+            Ok(h) => h,
+            Err(e) => return e,
+        }
+    };
+}
+pub(crate) use handle_or_return;
 
 /// `SYS_CAP_INFO`: see the number's doc.
 pub(crate) fn sys_cap_info(h: u64, query: u64, a2: u64, a3: u64, out: &mut SyscallOut) -> i64 {
@@ -17,20 +75,27 @@ pub(crate) fn sys_cap_info(h: u64, query: u64, a2: u64, a3: u64, out: &mut Sysca
         CAP_INFO_LOOKUP => crate::handlers::sys_cap_lookup(a2, a3),
         CAP_INFO_ENDPOINT => crate::named_cap::sys_lookup(h, a2, a3),
         CAP_INFO_LAUNCH => crate::exec_grant::sys_lookup(h, a2),
+        CAP_INFO_VICTIM => crate::victim_cap::sys_lookup(a2, a3),
+        CAP_INFO_SWAP => crate::swap_ctl::sys_lookup(h, a2),
         CAP_INFO_QUERY => {
-            let Ok(raw) = u32::try_from(h) else { return Status::CapStale.to_syscall_ret() };
-            let handle = CapHandle::from_raw(raw);
+            let handle = handle_or_return!(h);
             let tid = azos_sched::current_task_tid();
             let got = azos_caps::cap_store::read_table(tid, |t| {
-                let (ty, perms, _) = t.peek_raw(handle)?;
+                let (ty, perms, r) = t.peek_raw(handle)?;
                 let badge = t.ext_of(handle).map_or(0, |e| e.badge);
                 let expiry = t.warrant_of(handle).map_or(0, |w| w.expiry_ns);
-                Some((ty, perms, badge, expiry))
+                // Its server's word for the endpoint: who may only call learns nothing.
+                let endpoint = if ty == azos_abi::cap::ty::ENDPOINT && perms.contains(CapPerms::READ) {
+                    azos_ipc::endpoint::word_of_ref(r)
+                } else {
+                    0
+                };
+                Some((ty, perms, badge, expiry, endpoint))
             })
             .flatten();
             match got {
-                Some((ty, perms, badge, expiry)) => {
-                    out.set_no_cap([badge as u64, expiry, 0, 0, 0]);
+                Some((ty, perms, badge, expiry, endpoint)) => {
+                    out.set_no_cap([badge as u64, expiry, endpoint, 0, 0]);
                     (ty.raw() as i64) | ((perms.bits() as i64) << 8)
                 }
                 None => Status::CapStale.to_syscall_ret(),
@@ -51,23 +116,44 @@ pub(crate) const UNKNOWN_QUERY: i64 = if cfg!(feature = "cap-info-unknown-invali
 
 /// `SYS_CAP_CLOSE`: release what the handle names, by its type, and revoke it.
 pub(crate) fn sys_cap_close(h: u64) -> i64 {
-    let Ok(raw) = u32::try_from(h) else { return Status::CapStale.to_syscall_ret() };
-    match azos_abi::cap::CapType::from_raw(CapHandle::from_raw(raw).kind()) {
+    let Some(kind) = wire_kind(h) else { return Status::CapStale.to_syscall_ret() };
+    match azos_abi::cap::CapType::from_raw(kind) {
         Some(ty::IORING) => crate::ipc_handlers::sys_ioring_destroy_typed(h),
         Some(ty::PORT) => crate::ipc_handlers::sys_port_destroy_typed(h),
-        Some(ty::SHM) => crate::ipc_handlers::sys_shm_release_typed(h),
+        Some(ty::SHM) => crate::ipc_handlers::sys_shm_close_typed(h),
         _ => crate::handlers::sys_close_typed(h),
     }
 }
 
+/// Close the capability `w` of the running task, which could not be told of it. A type no call closes is revoked.
+pub(crate) fn close_unnamed(w: u64) {
+    if sys_cap_close(w) < 0 {
+        let tid = azos_sched::current_task_tid();
+        if let Ok(h) = open_handle(tid, w) {
+            azos_caps::cap_store::delete_moved(tid, h);
+        }
+    }
+}
+
 /// `SYS_CAP_DERIVE`: see the number's doc.
-pub(crate) fn sys_cap_derive(ep_raw: u64, rights: u64, badge: u64, expiry_ns: u64) -> i64 {
-    let (Ok(raw), Ok(badge)) = (u32::try_from(ep_raw), u32::try_from(badge)) else {
-        return Status::Invalid.to_syscall_ret();
-    };
-    if rights & !(CapPerms::ALL.bits() as u64) != 0 {
+pub(crate) fn sys_cap_derive(src_raw: u64, rights: u64, badge: u64, expiry_ns: u64, classes: u64) -> i64 {
+    use azos_caps::cap::{caveat, Caveat, Caveats};
+    let source = handle_or_return!(src_raw);
+    let Ok(badge) = u32::try_from(badge) else { return Status::Invalid.to_syscall_ret() };
+    if rights & !(CapPerms::ALL.bits() as u64) != 0 || classes >> azos_abi::invoke::CLASSES != 0 {
         return Status::Invalid.to_syscall_ret();
     }
+    let endpoint = source.kind() == ty::ENDPOINT.raw();
+    if !endpoint && badge != 0 {
+        return Status::Invalid.to_syscall_ret();
+    }
+    let caveats = match classes {
+        0 => Caveats::NONE,
+        mask => match Caveats::NONE.with(Caveat::new(caveat::OP_MASK, mask)) {
+            Ok(c) => c,
+            Err(e) => return errno_cap(e),
+        },
+    };
     let tid = azos_sched::current_task_tid();
     // A copy born expired is refused before anything is minted (the rule of a
     // capability entry of a message: `ipc_deadline::check_caps`).
@@ -78,26 +164,40 @@ pub(crate) fn sys_cap_derive(ep_raw: u64, rights: u64, badge: u64, expiry_ns: u6
             azos_decision::Verdict::Refuse,
             tid,
             crate::handlers::durable_bucket(tid),
-            [expiry_ns, now, ep_raw],
+            [expiry_ns, now, azos_decision::numbers::expired_handle(source.to_word() as u64)],
             crate::ipc_deadline::expired_slack(expiry_ns, now),
         );
         return Status::Deadline.to_syscall_ret();
     }
     let rights = CapPerms::from_bits_truncate(rights as u8);
-    match crate::handlers::mint_badged_recording(tid, raw, badge, rights, expiry_ns) {
-        Ok(h) => h.0 as i64,
+    let minted = if endpoint {
+        crate::handlers::mint_badged_recording(tid, source.to_word(), badge, rights, expiry_ns, &caveats)
+    } else {
+        azos_caps::cap_store::derive_copy(tid, source, rights, expiry_ns, &caveats).inspect_err(|&e| {
+            let kind = azos_abi::cap::CapType::from_raw(source.kind()).unwrap_or(azos_abi::cap::CapType::NULL);
+            crate::handlers::note_typed_denial_for(tid, kind, e);
+        })
+    };
+    match minted {
+        Ok(h) => seal_ret(tid, h),
         Err(e) => errno_cap(e),
     }
 }
 
 /// `SYS_CAP_REVOKE`: see the number's doc.
-pub(crate) fn sys_cap_revoke(h: u64) -> i64 {
-    let Ok(raw) = u32::try_from(h) else { return Status::CapStale.to_syscall_ret() };
+pub(crate) fn sys_cap_revoke(h: u64, out: &mut SyscallOut) -> i64 {
+    let handle = handle_or_return!(h);
     let tid = azos_sched::current_task_tid();
-    match revoke_confirmed(tid, CapHandle::from_raw(raw)) {
-        Ok(new) => new.0 as i64,
+    match revoke_confirmed(tid, handle) {
+        Ok(new) => {
+            out.set([0; 6]);
+            seal_ret(tid, new)
+        }
         Err(RevokeError::Cap(e)) => errno_cap(e),
         Err(RevokeError::Unconfirmed(_)) if cfg!(feature = "revoke-pending-drops-handle-canary") => Status::Busy.to_syscall_ret(),
-        Err(RevokeError::Unconfirmed(new)) => (new.0 as u64 | CAP_REVOKE_PENDING) as i64,
+        Err(RevokeError::Unconfirmed(new)) => {
+            out.set([CAP_REVOKE_PENDING, 0, 0, 0, 0, 0]);
+            seal_ret(tid, new)
+        }
     }
 }

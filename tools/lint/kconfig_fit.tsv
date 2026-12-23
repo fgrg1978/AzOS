@@ -1,0 +1,2 @@
+# terms (symbols summed with +)	bound symbol	fraction of the bound	source	why
+TMPFS_TOTAL_KB+TMPFS_MAX_KB	KERNEL_HEAP_SIZE	3/4	tmpfs file data lives in the kernel heap: every instance together plus one transient copy of a file being grown (crates/fs/src/tmpfs.rs put); a quarter stays for the caches	tmpfs cannot starve the kernel heap

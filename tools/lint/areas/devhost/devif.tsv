@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # devif: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
-# api_level 12
+# api_level 20
 adc::const ADC_ID	const ADC_ID: u32 = 0x4144_4320
 adc::const CHANNELS	const CHANNELS: u32 = 8
 adc::const RATE_MAX_HZ	const RATE_MAX_HZ: u32 = 1_000_000
@@ -43,9 +43,9 @@ authority::const PUT_BYTES	const PUT_BYTES: usize = PUT_WORDS * 8
 authority::const PUT_WORDS	const PUT_WORDS: usize = 6
 authority::fn put_bytes	fn put_bytes(words: &[u64; PUT_WORDS]) -> [u8; PUT_BYTES]
 authority::fn put_words	fn put_words(chunk: &[u8]) -> [u64; PUT_WORDS]
-authority::fn submit	fn submit<A: AuthorityCall + ?Sized>(a: &mut A, kind: u8, payload: &[u8]) -> Result<(), u32>
+authority::fn submit	fn submit<A: AuthorityCall + ?Sized>(a: &mut A, kind: u8, payload: &[u8]) -> Result<StopTaken, u32>
 authority::trait Authority	trait Authority
-authority::trait Authority/fn frame	fn frame(&mut self, kind: u32, len: u32) -> Out<()> @req
+authority::trait Authority/fn frame	fn frame(&mut self, kind: u32, len: u32) -> Out<StopTaken> @req
 authority::trait Authority/fn put	fn put(&mut self, offset: u32, words: [u64; PUT_WORDS]) -> Out<()> @req
 block::const BLOCK_ID	const BLOCK_ID: u32 = 0x424C_4B20
 block::const FLAGS_ALL	const FLAGS_ALL: u32 = FLAG_FUA | FLAG_PREFLUSH
@@ -62,7 +62,7 @@ block::const SECTOR_BYTES	const SECTOR_BYTES: usize = 512
 block::field BlockRequest.count	u32
 block::field BlockRequest.deadline_ns	u64
 block::field BlockRequest.flags	u32
-block::field BlockRequest.mem	u32
+block::field BlockRequest.mem	u64
 block::field BlockRequest.mem_off	u64
 block::field BlockRequest.op	u32
 block::field BlockRequest.owner	u32
@@ -99,7 +99,7 @@ call_slot::enum TimedWait/Sleep
 call_slot::field Posted.waiter	usize
 call_slot::field Posted.wake	bool
 call_slot::field Take.msg	MsgDesc
-call_slot::field Take.node	Option<u32>
+call_slot::field Take.node	Option<HandleWord>
 call_slot::field Take.seq	u32
 call_slot::field Take.until	u64
 call_slot::field Woken.close	Caps
@@ -109,9 +109,9 @@ call_slot::fn CallSlot::finish	fn finish(&mut self, seq: u32, msg: &MsgDesc, res
 call_slot::fn CallSlot::leave	fn leave(&mut self, waiter: usize) -> Caps
 call_slot::fn CallSlot::new	const fn new() -> Self
 call_slot::fn CallSlot::poll	fn poll(&mut self, waiter: usize, now: u64) -> (Poll, Caps)
-call_slot::fn CallSlot::post	fn post(&mut self, tid: u32, deadline: u64, node: Option<u32>, msg: &MsgDesc) -> Result<Posted, IdlError>
+call_slot::fn CallSlot::post	fn post(&mut self, tid: u32, deadline: u64, node: Option<HandleWord>, msg: &MsgDesc) -> Result<Posted, IdlError>
 call_slot::fn CallSlot::take	fn take(&mut self) -> Option<Take>
-call_slot::fn Caps::as_slice	fn as_slice(&self) -> &[u32]
+call_slot::fn Caps::as_slice	fn as_slice(&self) -> &[HandleWord]
 call_slot::fn call_wait_for	fn call_wait_for(eff_ns: u64, clock_id: u32, freq: u64) -> CallWait
 call_slot::fn carried_deadline_ns	fn carried_deadline_ns(own_ns: u64, until: u64, freq: u64) -> u64
 call_slot::fn composes	const fn composes(share: bool, lends: bool) -> bool
@@ -164,9 +164,12 @@ can::trait Can/fn set_bitrate	fn set_bitrate(&mut self, bps: u32) -> Out<()> @re
 can::trait Can/fn state	fn state(&self) -> Out<u32> @req
 clock::const CLOCK_ID	const CLOCK_ID: u32 = 0x434C_434B
 clock::const FILTERED	const FILTERED: u32 = 2
+clock::const ROLE_RTC	const ROLE_RTC: u32 = 4
+clock::const ROLE_STEP	const ROLE_STEP: u32 = 5
 clock::const SLEWED	const SLEWED: u32 = 0
 clock::const SOURCE_NTP	const SOURCE_NTP: u32 = 1
 clock::const SOURCE_PTP	const SOURCE_PTP: u32 = 2
+clock::const SOURCE_PTP_PINNED	const SOURCE_PTP_PINNED: u32 = 3
 clock::const STATE_SEEDED	const STATE_SEEDED: u32 = 2
 clock::const STATE_SYNCED	const STATE_SYNCED: u32 = 1
 clock::const STATE_UNSET	const STATE_UNSET: u32 = 0
@@ -180,6 +183,7 @@ clock::field Status.steps	u32
 clock::impl impl Wire for Status	
 clock::struct Status	struct Status
 clock::trait Clock	trait Clock
+clock::trait Clock/fn operator_step	fn operator_step(&mut self, unix_secs: u64) -> Out<u32> @req
 clock::trait Clock/fn rtc_read	fn rtc_read(&self) -> Out<u64> @req
 clock::trait Clock/fn rtc_set	fn rtc_set(&mut self, unix_secs: u64) -> Out<()> @req
 clock::trait Clock/fn sample	fn sample(&mut self, offset_ns: i64, delay_ns: u64, source: u32) -> Out<u32> @req
@@ -187,8 +191,8 @@ clock::trait Clock/fn status	fn status(&self) -> Out<Status> @req
 compositor::const ENDPOINT	const ENDPOINT: &str = "endpoint.compositor"
 compositor::const SAFETY_BADGE	const SAFETY_BADGE: u32 = 1 <<29
 compositor::fn grant_badge	const fn grant_badge(perms: u8) -> Option<u32>
-crate::const API_LEVEL	const API_LEVEL: u16 = 12
-crate::const IFACES	const IFACES: &[Iface] = &[Iface { name: "entropy", id: ENTROPY_ID, key: key::ENTROPY, resource: no_...#8878df4692
+crate::const API_LEVEL	const API_LEVEL: u16 = 20
+crate::const IFACES	const IFACES: &[Iface] = &[Iface { name: "entropy", id: ENTROPY_ID, key: key::ENTROPY, resource: no_...#e04e5948c3
 crate::field Iface.id	u32
 crate::field Iface.key	u16
 crate::field Iface.name	&'static str
@@ -230,6 +234,7 @@ crate::mod rtc
 crate::mod sensor	
 crate::mod sound	
 crate::mod spi	
+crate::mod stop	
 crate::mod time	
 crate::mod uart	
 crate::mod vm	
@@ -266,6 +271,7 @@ crate::use rtc::{RtcChip, RtcChipCall, RtcChipClient, RtcChipDirect, RtcChipIdl,
 crate::use sensor::{Sample, Sensor, SensorCall, SensorClient, SensorIdl, SensorRing, SENSOR_ID}	
 crate::use sound::{Sound, SoundCall, SoundClient, SoundIdl, SOUND_ID}	
 crate::use spi::{Spi, SpiCall, SpiClient, SpiIdl, SPI_ID}	
+crate::use stop::StopTaken	
 crate::use time::TIME_ID	
 crate::use uart::{Uart, UartCall, UartClient, UartIdl, UART_ID}	
 crate::use vm::{Vcpu, VcpuCall, VcpuClient, VcpuIdl, Vm, VmCall, VmClient, VmIdl, VCPU_ID, VM_ID}	
@@ -381,7 +387,7 @@ families::trait Config/fn get	fn get(&self, key: [u64; KEY_WORDS]) -> Out<[u64; 
 families::trait Config/fn set	fn set(&mut self, key: [u64; KEY_WORDS], value: [u64; VALUE_WORDS]) -> Out<()> @req
 families::trait Flight	trait Flight
 families::trait Flight/fn arm	fn arm(&mut self) -> Out<()> @req
-families::trait Flight/fn disarm	fn disarm(&mut self) -> Out<()> @req
+families::trait Flight/fn disarm	fn disarm(&mut self) -> Out<StopTaken> @req
 families::trait Ota	trait Ota
 families::trait Ota/fn rollback	fn rollback(&mut self) -> Out<u32> @req
 families::trait Ota/fn status	fn status(&self) -> Out<u64> @req
@@ -411,9 +417,10 @@ frame::trait Frame	trait Frame
 frame::trait Frame/fn buffer_bytes	fn buffer_bytes(&self) -> Out<u32> @req
 frame::trait Frame/fn close	fn close(&mut self) -> Out<()> @req
 frame::trait Frame/fn next	fn next(&mut self, buf: Cap<FrameBuf>) -> Out<Meta> @req
+fs::const CONTAINED	const CONTAINED: u32 = 25
 fs::const DIR_BADGE	const DIR_BADGE: u32 = 1
 fs::const DIR_ID	const DIR_ID: u32 = 0x4449_5220
-fs::const ERRNO_CODES	const ERRNO_CODES: [(u32, Status); 15] = [(outcome::DENIED, Status::Denied), (outcome::BAD_ARGUMENT,...#1b78cc1e19
+fs::const ERRNO_CODES	const ERRNO_CODES: [(u32, Status); 16] = [(outcome::DENIED, Status::Denied), (outcome::BAD_ARGUMENT,...#c22004cc65
 fs::const EXISTS	const EXISTS: u32 = 17
 fs::const IS_DIR	const IS_DIR: u32 = 19
 fs::const NAME_TOO_LONG	const NAME_TOO_LONG: u32 = 23
@@ -428,7 +435,7 @@ fs::const SHORT_READ	const SHORT_READ: u32 = 24
 fs::field Entry.cut	bool
 fs::field Entry.is_dir	bool
 fs::field Entry.present	bool
-fs::field Entry.size	u32
+fs::field Entry.size	u64
 fs::field Extent.len	u32
 fs::field Extent.off	u64
 fs::field ReadDone.count	u32
@@ -485,7 +492,6 @@ i2c::trait I2c	trait I2c
 i2c::trait I2c/fn detect	fn detect(&mut self) -> Out<u32> @req
 i2c::trait I2c/fn read	fn read(&mut self, reg: u32, len: u32) -> Out<Bytes> @req
 i2c::trait I2c/fn write	fn write(&mut self, data: Bytes) -> Out<()> @req
-infer::const CALLER_BADGE	const CALLER_BADGE: u32 = 1
 infer::const ENDPOINT	const ENDPOINT: &str = "endpoint.infer"
 infer::const HINT_LOW_ENERGY	const HINT_LOW_ENERGY: u32 = 1
 infer::const HINT_NONE	const HINT_NONE: u32 = 0
@@ -512,7 +518,6 @@ infer::fn Cmd::from_slot	fn from_slot(s: &[u64; SLOT_WORDS]) -> Option<Cmd>
 infer::fn Cmd::to_slot	fn to_slot(&self) -> [u64; SLOT_WORDS]
 infer::fn Completion::from_slot	fn from_slot(s: &[u64; SLOT_WORDS]) -> Option<Completion>
 infer::fn Completion::to_slot	fn to_slot(&self) -> [u64; SLOT_WORDS]
-infer::fn grant_badge	const fn grant_badge(perms: u8) -> Option<u32>
 infer::fn model_ref	fn model_ref(manifest_digest: &[u8; 32]) -> u64
 infer::impl impl Wire for Done	
 infer::struct Arena	struct Arena
@@ -640,6 +645,7 @@ keys::struct Policy	struct Policy
 keys::trait Keys	trait Keys
 keys::trait Keys/fn derive	fn derive(&mut self, parent: u32, label: [u64; NAME_WORDS], policy: Policy) -> Out<u32> @req
 keys::trait Keys/fn destroy	fn destroy(&mut self, key: u32) -> Out<()> @req
+keys::trait Keys/fn first_user	fn first_user(&mut self, user: [u64; NAME_WORDS], credential: [u64; BLOCK_WORDS], code: u64) -> Out<u32> @req
 keys::trait Keys/fn generate	fn generate(&mut self, name: [u64; NAME_WORDS], policy: Policy) -> Out<u32> @req
 keys::trait Keys/fn import	fn import(&mut self, policy: Policy, secret: [u64; BLOCK_WORDS]) -> Out<u32> @req
 keys::trait Keys/fn kex_cookie	fn kex_cookie(&mut self) -> Out<[u64; 2]> @req
@@ -681,7 +687,7 @@ motor::trait Motor/fn command	fn command(&mut self, left: i32, right: i32) -> Ou
 motor::trait Motor/fn direction	fn direction(&mut self, dir: u32) -> Out<()> @req
 motor::trait Motor/fn drive	fn drive(&mut self, dir: u32, pct: u32) -> Out<()> @req
 motor::trait Motor/fn dry_drive	fn dry_drive(&self, dir: u32, pct: u32) -> Out<[u64; 2]> @req
-motor::trait Motor/fn estop	fn estop(&mut self) -> Out<()> @req
+motor::trait Motor/fn estop	fn estop(&mut self) -> Out<StopTaken> @req
 motor::trait Motor/fn hold_drive	fn hold_drive(&mut self, dir: u32, pct: u32) -> Out<u64> @req
 motor::trait Motor/fn pid_enable	fn pid_enable(&mut self, on: bool) -> Out<()> @req
 motor::trait Motor/fn pid_enabled	fn pid_enabled(&self) -> Out<bool> @req
@@ -944,7 +950,6 @@ sound::const FMT_S32	const FMT_S32: u32 = 3
 sound::const FORMATS_ALL	const FORMATS_ALL: u32 = format_bit(FMT_S16) | format_bit(FMT_S24) | format_bit(FMT_S32) | format_bit(FMT_F32)
 sound::const MIC_ADMITTED	const MIC_ADMITTED: u32 = 0
 sound::const MIC_ENDED	const MIC_ENDED: u32 = 6
-sound::const MIC_HELD	const MIC_HELD: u32 = 3
 sound::const MIC_NO_GRANT	const MIC_NO_GRANT: u32 = 1
 sound::const MIC_NO_INDICATOR	const MIC_NO_INDICATOR: u32 = 2
 sound::const MIC_NO_REQUEST	const MIC_NO_REQUEST: u32 = 4
@@ -1003,7 +1008,7 @@ sound::fn Posted::held	fn held(&self) -> u32
 sound::fn Posted::new	const fn new() -> Posted
 sound::fn Posted::post	fn post(&mut self, index: u32) -> bool
 sound::fn arena_rights	const fn arena_rights(dir: u32) -> u16
-sound::fn capture_reason	const fn capture_reason(mic_effect: bool, indicator: bool, held_by_other: bool) -> u32
+sound::fn capture_reason	const fn capture_reason(mic_effect: bool, indicator: bool) -> u32
 sound::fn capture_subject	fn capture_subject(caller: u32, on_behalf: u64, served: impl FnOnce(u64) -> Option<u32>) -> Option<u32>
 sound::fn device_badge	const fn device_badge(n: u32) -> u32
 sound::fn format_bit	const fn format_bit(format: u32) -> u32
@@ -1046,6 +1051,12 @@ spi::trait Spi/fn set_mode	fn set_mode(&mut self, mode: u32) -> Out<()> @req
 spi::trait Spi/fn set_speed	fn set_speed(&mut self, hz: u32) -> Out<()> @req
 spi::trait Spi/fn transfer	fn transfer(&mut self, data: Bytes) -> Out<Bytes> @req
 spi::trait Spi/fn write	fn write(&mut self, data: Bytes) -> Out<()> @req
+stop::enum StopTaken	#[repr(u32)] enum StopTaken
+stop::enum StopTaken/Landing = 2	
+stop::enum StopTaken/NotTaken = 0	
+stop::enum StopTaken/Stopped = 1	
+stop::fn StopTaken::of	const fn of(landing: bool) -> Self
+stop::impl impl Wire for StopTaken	
 time::const TIME_ID	const TIME_ID: u32 = 0x5449_4D45
 uart::const BAUD_MAX	const BAUD_MAX: u32 = 4_000_000
 uart::const BAUD_MIN	const BAUD_MIN: u32 = 300

@@ -23,6 +23,7 @@
 //! it (only a hardware counter closes that).
 
 use azos_crypto::sha256::sha256;
+use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 
 /// Bytes of a device id.
 pub const DEVICE_ID_LEN: usize = 16;
@@ -88,13 +89,14 @@ impl DeviceRecord {
 // Same trust as the device record: the sector is out of the USB export's
 // reach; a card-reader attacker can rewrite it.
 
-/// Meaningful bytes of a topology floor record; the rest of the sector is 0.
+/// Meaningful bytes of a topology floor record.
 pub const TOPO_FLOOR_LEN: usize = 4 + 1 + 8 + 4;
 const TOPO_MAGIC: [u8; 4] = *b"KTPF";
 const TOPO_VERSION: u8 = 1;
 const TOPO_BODY: usize = TOPO_FLOOR_LEN - 4;
 
-/// Encode the topology counter floor as it goes on the medium.
+/// Encode the topology counter floor as it goes on the medium. The sector also holds the accounts
+/// ([`crate::accounts`]), so a writer goes through [`crate::accounts::floor_sector`].
 pub fn topo_floor_encode(floor: u64) -> [u8; TOPO_FLOOR_LEN] {
     let mut out = [0u8; TOPO_FLOOR_LEN];
     out[..4].copy_from_slice(&TOPO_MAGIC);
@@ -105,9 +107,45 @@ pub fn topo_floor_encode(floor: u64) -> [u8; TOPO_FLOOR_LEN] {
     out
 }
 
+/// The floor no counter meets: [`StoredFloor::judged_by`] when the stored one cannot be told and the build refuses.
+pub const FLOOR_UNKNOWN: u64 = u64::MAX;
+
+/// What the records store says about the topology counter floor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoredFloor {
+    /// The record's bytes are all zero: never written, or erased. Provisioning writes the record.
+    Unset,
+    /// The record's floor.
+    At(u64),
+    /// The store or the sector does not read, or its bytes are no record: the floor may have been anything.
+    Unreadable,
+}
+
+impl StoredFloor {
+    /// `sector`: the first bytes of the floor sector, `None` when they could not be read.
+    pub fn of(sector: Option<&[u8]>) -> Self {
+        let Some(rec) = sector.and_then(|s| s.get(..TOPO_FLOOR_LEN)) else { return StoredFloor::Unreadable };
+        match topo_floor_decode(rec) {
+            Some(floor) => StoredFloor::At(floor),
+            None if rec.iter().all(|&b| b == 0) => StoredFloor::Unset,
+            None => StoredFloor::Unreadable,
+        }
+    }
+
+    /// The floor a signed set is held to. `refuse` is Kconfig `TOPOLOGY_FLOOR_REFUSE_UNREADABLE`: without it a floor
+    /// that cannot be told is 0, and an older signed set loads. A zero sector is one: a set binds only to a provisioned
+    /// device, and provisioning writes the record.
+    pub const fn judged_by(self, refuse: bool) -> u64 {
+        match self {
+            StoredFloor::At(floor) => floor,
+            StoredFloor::Unset | StoredFloor::Unreadable if refuse && !cfg!(feature = "topo-floor-unreadable-canary") => FLOOR_UNKNOWN,
+            StoredFloor::Unset | StoredFloor::Unreadable => 0,
+        }
+    }
+}
+
 /// Decode a topology floor sector: `None` for anything that is not a valid
-/// record (an all-zero sector of a fresh image included), which the loader
-/// reads as floor 0.
+/// record, an all-zero sector of a fresh image included ([`StoredFloor`] tells them apart).
 pub fn topo_floor_decode(sector: &[u8]) -> Option<u64> {
     if sector.len() < TOPO_FLOOR_LEN || sector[..4] != TOPO_MAGIC || sector[4] != TOPO_VERSION {
         return None;
@@ -118,6 +156,79 @@ pub fn topo_floor_decode(sector: &[u8]) -> Option<u64> {
     let mut f = [0u8; 8];
     f.copy_from_slice(&sector[5..TOPO_BODY]);
     Some(u64::from_le_bytes(f))
+}
+
+/// What to do with the counter of a topology that was just admitted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FloorStep {
+    /// Not above the stored floor: nothing to raise.
+    Keep,
+    /// Raise the stored floor to this counter now.
+    Raise(u64),
+    /// Raise it to this counter only when [`PendingFloor::commit`] runs.
+    Hold(u64),
+}
+
+/// The counter of the admitted topology, held until this boot is confirmed good. A topology that never
+/// reaches boot-good leaves the stored floor where it was, so the previous topology still loads on the
+/// next boot. The counter is the one admitted, never one read again later.
+///
+/// Two 32-bit halves under a claim byte, so the same code runs where there is no 64-bit atomic
+/// (AzOS-micro, riscv32): the halves are only touched by the side that holds the claim.
+pub struct PendingFloor {
+    state: AtomicU8,
+    lo: AtomicU32,
+    hi: AtomicU32,
+}
+
+const FLOOR_EMPTY: u8 = 0;
+const FLOOR_BUSY: u8 = 1;
+const FLOOR_HELD: u8 = 2;
+
+impl PendingFloor {
+    /// Nothing held.
+    pub const fn new() -> Self {
+        Self { state: AtomicU8::new(FLOOR_EMPTY), lo: AtomicU32::new(0), hi: AtomicU32::new(0) }
+    }
+
+    fn claim(&self, from: u8) -> bool {
+        self.state.compare_exchange(from, FLOOR_BUSY, Ordering::Acquire, Ordering::Relaxed).is_ok()
+    }
+
+    /// `confirms_boot`: a boot-good path exists that will call [`commit`](Self::commit). Without one the
+    /// floor rises at admission. Canary `topo-floor-early-canary`: it rises at admission regardless.
+    pub fn admit(&self, stored: u64, counter: u64, confirms_boot: bool) -> FloorStep {
+        if counter <= stored {
+            return FloorStep::Keep;
+        }
+        if !confirms_boot || cfg!(feature = "topo-floor-early-canary") {
+            return FloorStep::Raise(counter);
+        }
+        while !self.claim(FLOOR_EMPTY) && !self.claim(FLOOR_HELD) {
+            core::hint::spin_loop();
+        }
+        self.lo.store(counter as u32, Ordering::Relaxed);
+        self.hi.store((counter >> 32) as u32, Ordering::Relaxed);
+        self.state.store(FLOOR_HELD, Ordering::Release);
+        FloorStep::Hold(counter)
+    }
+
+    /// Called only by the trusted boot-good path, once. The counter to raise the stored floor to, if it is
+    /// still above `stored`; the floor never goes down.
+    pub fn commit(&self, stored: u64) -> Option<u64> {
+        if !self.claim(FLOOR_HELD) {
+            return None;
+        }
+        let held = u64::from(self.lo.load(Ordering::Relaxed)) | u64::from(self.hi.load(Ordering::Relaxed)) << 32;
+        self.state.store(FLOOR_EMPTY, Ordering::Release);
+        (held > stored).then_some(held)
+    }
+}
+
+impl Default for PendingFloor {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 // ── The boot counter ───────────────────────────────────────────────

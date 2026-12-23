@@ -70,7 +70,7 @@ impl<S: IrqSys> Irq for PortIrq<S> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bound {
-    pub handle: u32,
+    pub handle: usize,
     pub cpu: *mut u8,
     pub bus: u64,
     pub len: usize,
@@ -83,7 +83,7 @@ pub trait DmaSys {
     /// `pages` pages, zeroed and physically contiguous. Mapped into this task and bound to the device for `dir`.
     fn bind(&self, pages: usize, dir: Direction) -> Result<Bound, DmaError>;
     /// Drop the device's access to `handle`, then release the object.
-    fn unbind(&self, handle: u32) -> Result<(), DmaError>;
+    fn unbind(&self, handle: usize) -> Result<(), DmaError>;
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -91,7 +91,7 @@ pub struct Ring3Buf {
     cpu: *mut u8,
     bus: u64,
     len: usize,
-    handle: u32,
+    handle: usize,
 }
 
 impl DmaBuf for Ring3Buf {

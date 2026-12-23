@@ -42,7 +42,7 @@ const READERS: usize = 8;
 static CALLS: CallTask<READERS, true, false> = CallTask::new("powermon-call", serve, |_, _| {});
 static TIMED_OUT: AtomicU32 = AtomicU32::new(0);
 
-fn serve(_: Option<u32>, msg: &mut MsgDesc) -> IdlResult {
+fn serve(_: Option<azos_abi::cap::HandleWord>, msg: &mut MsgDesc) -> IdlResult {
     call_host(msg)
 }
 

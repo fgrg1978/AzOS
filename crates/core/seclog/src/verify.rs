@@ -77,7 +77,11 @@ impl Finding {
             Finding::Truncated { explained, .. } | Finding::AnchorMissing { explained, .. } => !explained,
             Finding::Gap { by, .. } => by == By::Nobody,
             Finding::Unverifiable { declared, .. } => !declared,
-            Finding::Downgrade { reason, .. } => reason == Reason::IndexUnusable,
+            // A TPM answered and its indexes or measurements contradict the boot it sealed before. An owner-auth holder
+            // can replace an index with one of the kernel's shape and another policy, so BindingChanged counts as IndexUnusable.
+            Finding::Downgrade { reason, .. } => {
+                matches!(reason, Reason::IndexUnusable | Reason::BindingChanged | Reason::Unmeasured)
+            }
             Finding::Unknown { refused, .. } => refused,
             Finding::Reorder { .. }
             | Finding::Rewrite { .. }
@@ -860,7 +864,7 @@ impl Verifier {
             source: 0,
             kind: le(18, 2) as u16,
             len: le(22, 2) as u16,
-            cpu: c[20],
+            cpu: u16::from(c[20]),
             flags: c[21],
         };
         self.take(&env, &c[24..], c, out, observe);

@@ -154,11 +154,14 @@ choice
 endchoice
 
 choice
-    prompt "EFI random-seed table as a pool seed source"
-    depends on X86_BOOT_LIMINE
+    prompt "EFI firmware seed as a pool seed source"
+    depends on X86_BOOT_LIMINE || X86_BOOT_EFI
+    default ENTROPY_EFI_SEED_MIX if X86_BOOT_EFI
     default ENTROPY_EFI_SEED_CREDIT
     help
-      A UEFI loader that follows the Linux EFI stub convention (systemd-boot,
+      The native AzOS EFI stub takes up to 32 bytes from EFI_RNG_PROTOCOL
+      as additional pool input, with zero entropy credit. A UEFI loader
+      that follows the Linux EFI stub convention (systemd-boot,
       the stub) installs a random-seed configuration table with
       LINUX_EFI_RANDOM_SEED_TABLE_GUID. The boot reads up to 64 bytes of it
       through the loader's EFI system table. Credit counts each byte taken
@@ -169,6 +172,7 @@ choice
 
     config ENTROPY_EFI_SEED_CREDIT
         bool "Mix and credit the loader's seed"
+        depends on X86_BOOT_LIMINE
     config ENTROPY_EFI_SEED_MIX
         bool "Mix without credit"
     config ENTROPY_EFI_SEED_OFF
@@ -176,17 +180,30 @@ choice
 endchoice
 
 config ENTROPY_UNSEEDED_FAIL_CLOSED
-    bool "Require seeded entropy for networking at boot and Linux processes"
+    bool "Require seeded entropy for boot networking and Linux processes (default on for robot and static separation)"
+    default y if SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL
     help
-      Only the robot preset enables this by default: its control links must
-      not start with predictable network secrets. After the final boot source,
-      wait for a seed up to ENTROPY_UNSEEDED_WAIT_MS. If the deadline expires,
-      keep networking off for this boot. Off, an unseeded boot keeps
-      networking with a warning; key generation, TLS, DNS queries, NTP
-      requests, NAT mappings and the firewall flow key wait for the seed.
-      Linux image startup also requires a seeded AT_RANDOM draw when enabled.
-      Linux and native C getrandom with GRND_INSECURE may serve weak bytes only when this
-      option is off. Strict entropy requests always require a seeded pool.
+      The robot preset and the static separation posture enable this by
+      default, including the industrial and automotive presets. Their control
+      links must not start with predictable network secrets. After the final
+      boot source, wait up to ENTROPY_UNSEEDED_WAIT_MS for a seed. If the
+      deadline expires, keep networking off for this boot. Linux image
+      startup requires a seeded AT_RANDOM draw, and GRND_INSECURE reads are
+      refused until seeded.
+
+      Off (server, desktop and every other preset), an unseeded boot goes on
+      and logs a warning; only secrets wait. Key generation (the keystore,
+      the volume root), the ring-3 entropy read, the login proof cookie, the
+      TLS and SSH handshakes, DNS queries, NTP requests, NAT mappings and the
+      firewall flow key refuse until the pool is seeded (the entropy and key
+      interfaces answer NOT_READY, a TLS handshake a would-block error), and a
+      service that needs one (sshd, a TLS client) waits and then goes on. A
+      refusal is counted and the first of a boot is recorded. Identifiers
+      that are no secret, the stack canary and GRND_INSECURE reads keep
+      running on the unseeded pool, and a machine with no entropy source
+      stays in this state: its TLS and SSH services never start.
+
+      Either way a strict entropy request requires a seeded pool.
 
 config ENTROPY_UNSEEDED_WAIT_MS
     int "Deadline for an unseeded boot (ms)"
@@ -286,33 +303,17 @@ endchoice
 config TPM_PCR_BASE
     int "First PCR of the boot measurements"
     depends on TPM
-    range 0 21
+    range 0 20
     default 8
     help
-      The boot stages are extended into three consecutive PCRs in each allocated bank,
-      in the order the boot learns them: TPM_PCR_BASE the kernel image
+      The boot stages are extended into four consecutive PCRs in each allocated bank,
+      by stage number: TPM_PCR_BASE the kernel image
       (its build-id: SHA-256 of the linked text, LIVEPATCH on, else of the
       text as it stands once the TPM is found), +1 the signed
       configuration (CONFIG.INI as accepted), +2 the topology (CAPS.TOM as
-      accepted, or the built-in topology's fixed name). PCRs 0-7 belong to
+      accepted, or the built-in topology's fixed name), +3 the DMA posture. PCRs 0-7 belong to
       firmware; 8 is where the OS-defined range starts, and a verifier
-      that quotes PCRs 8-10 sees all three stages.
-
-config TPM_CREATE_UNDELETABLE
-    bool "Create the undeletable TPM indexes in the platform hierarchy (development)"
-    depends on TPM && BUILD_TYPE_DEV
-    default y
-    help
-      A development kernel that finds the TPM's platform hierarchy open (no
-      firmware closed it, as with swtpm under QEMU) defines the OTA floor's
-      and the sealed security log's NV indexes there itself, undeletable
-      (TPMA_NV_PLATFORMCREATE | TPMA_NV_POLICY_DELETE and a policy nothing
-      satisfies), so the test rows run the whole defence. On a real board
-      that means permanent indexes on that TPM, which no one can delete:
-      turn this off to keep a development kernel from making them there.
-      Off, or in any release or certifiable build, the kernel only adopts
-      indexes a provisioning step made, and defines owner-hierarchy ones
-      otherwise.
+      that quotes PCRs 8-11 sees all four stages.
 
 config TPM_SPI_BUS
     int "SPI bus the device-tree TPM sits on"

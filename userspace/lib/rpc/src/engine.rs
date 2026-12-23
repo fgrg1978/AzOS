@@ -9,7 +9,7 @@
 
 use azos_abi::cap::CapPerms;
 use azos_abi::error::Status;
-use azos_abi::ipc_msg::{CapDesc, MsgDesc, CAP_MODE_DUP, CAP_MODE_MOVE, MSG_VERSION};
+use azos_abi::ipc_msg::{CapDesc, MsgDesc, CAP_MODE_DUP, CAP_MODE_MOVE, CAP_MODE_SAME_RIGHTS, LABEL_REMOTE, MSG_VERSION};
 use azos_idl::{header_id, header_op, Delivery, IdlError};
 
 use azos_crypto::ct::{ct_eq, secure_zero};
@@ -878,7 +878,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
         self.sessions[si].clear();
     }
 
-    fn track_minted(&mut self, si: usize, handle: u32, expiry_ns: u64, iface: u32) {
+    fn track_minted(&mut self, si: usize, handle: azos_abi::cap::HandleWord, expiry_ns: u64, iface: u32) {
         let slot = match self.sessions[si].minted.iter().position(|m| !m.live) {
             Some(k) => k,
             None => {
@@ -899,7 +899,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
 
     /// Close an object [`Rpc::track_minted`] still tracks, and drop the row, so a reused handle is never closed later.
     /// An object the table already evicted is not closed a second time.
-    fn release_minted(&mut self, si: usize, handle: u32) {
+    fn release_minted(&mut self, si: usize, handle: azos_abi::cap::HandleWord) {
         if let Some(k) = self.sessions[si].minted.iter().position(|m| m.live && m.handle == handle) {
             self.sessions[si].minted[k].live = false;
             self.host.close(handle);
@@ -918,7 +918,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
     /// Warrant for `iface` under `g`'s caveats. The live one, or a child of `ep` renewed in its last quarter.
     /// It lapses at `g.expiry_ns` (0 means never).
     /// [`Session::spend`] owns the `QUOTA` counts, so eviction and renewal do not refresh one.
-    fn warrant(&mut self, si: usize, iface: u32, ep: u32, now: u64, seq: u64, g: &Remint) -> Option<u32> {
+    fn warrant(&mut self, si: usize, iface: u32, ep: azos_abi::cap::HandleWord, now: u64, seq: u64, g: &Remint) -> Option<azos_abi::cap::HandleWord> {
         let ttl = self.cfg.warrant_ttl_ns;
         if let Some(k) = self.warrant_slot(si, iface, g) {
             let w = self.sessions[si].warrants[k];
@@ -961,8 +961,18 @@ impl<H: Host, L: Link> Rpc<H, L> {
 
     fn consume(&mut self, req: &MsgDesc) {
         for c in req.caps.iter().take(req.n_caps as usize) {
-            self.host.close(c.handle);
+            self.host.close(c.handle_word().unwrap_or(0));
         }
+    }
+
+    /// [`Rpc::begin`] for a request that came through a proxy endpoint. A header that names another service than the
+    /// endpoint's is `BadInterface`. `proxies` is as in [`policy::reaches`].
+    pub fn begin_through(&mut self, req: &MsgDesc, subject: u32, proxies: &[u64]) -> Started {
+        if !policy::reaches(self.catalog(), proxies, req.endpoint, header_id(req.words[0])) {
+            self.consume(req);
+            return Started::Done(status_desc(IdlError::BadInterface));
+        }
+        self.begin(req, subject)
     }
 
     /// A local caller invoked a proxy with `req`. `subject` is that caller's badge in the provenance.
@@ -1000,7 +1010,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
         let mut wire = *req;
         let mut at = 0;
         for c in wire.caps.iter_mut().take(req.n_caps as usize) {
-            if c.mode != CAP_MODE_MOVE {
+            if c.mode & !CAP_MODE_SAME_RIGHTS != CAP_MODE_MOVE {
                 return refuse(self, IdlError::Refused);
             }
             c.expiry_ns = match c.expiry_ns {
@@ -1022,11 +1032,11 @@ impl<H: Host, L: Link> Rpc<H, L> {
             return refuse(self, IdlError::Malformed);
         }
         for c in req.caps.iter().take(req.n_caps as usize) {
-            let Some(size) = self.host.mo_size(c.handle) else { return refuse(self, IdlError::Refused) };
+            let Some(size) = self.host.mo_size(c.handle_word().unwrap_or(0)) else { return refuse(self, IdlError::Refused) };
             if at + 4 + size > MSG_CAP {
                 return refuse(self, IdlError::Refused);
             }
-            let Some(n) = self.host.mo_read(c.handle, &mut self.enc[at + 4..at + 4 + size]) else {
+            let Some(n) = self.host.mo_read(c.handle_word().unwrap_or(0), &mut self.enc[at + 4..at + 4 + size]) else {
                 return refuse(self, IdlError::Refused);
             };
             self.enc[at..at + 4].copy_from_slice(&(n as u32).to_le_bytes());
@@ -1122,16 +1132,17 @@ impl<H: Host, L: Link> Rpc<H, L> {
                 Ok(h) => h,
                 Err(e) => {
                     for c in d.caps.iter().take(k) {
-                        self.release_minted(si, c.handle);
+                        self.release_minted(si, c.handle_word().unwrap_or(0));
                     }
                     return status_desc(e);
                 }
             };
             self.track_minted(si, h, expiry, call.iface);
             let rights = if wire.rights & RW != 0 { wire.rights & RW } else { RW };
-            d.caps[k] = CapDesc { handle: h, mode: CAP_MODE_DUP, _pad: 0, rights, expiry_ns: expiry };
+            d.caps[k] = CapDesc { handle: azos_abi::cap::CapHandle::from_wire(h as u64).map_or(h as u64, azos_abi::cap::CapHandle::to_wire), mode: CAP_MODE_DUP, _pad: 0, rights, _pad2: 0, expiry_ns: expiry };
             self.journal.derive(now, call.peer, call.session, call.seq, 0, h, 0, [0, 0, expiry]);
         }
+        d.label = LABEL_REMOTE;
         d
     }
 
@@ -1285,7 +1296,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
                 failed = Some(IdlError::Malformed);
                 break;
             };
-            if wire.mode != CAP_MODE_MOVE {
+            if wire.mode & !CAP_MODE_SAME_RIGHTS != CAP_MODE_MOVE {
                 failed = Some(IdlError::Refused);
                 break;
             }
@@ -1300,13 +1311,13 @@ impl<H: Host, L: Link> Rpc<H, L> {
             }
             self.track_minted(si, m, until, id);
             let rights = if wire.rights & RW != 0 { wire.rights & RW } else { RW };
-            desc.caps[k] = CapDesc { handle: m, mode: CAP_MODE_DUP, _pad: 0, rights, expiry_ns: until };
+            desc.caps[k] = CapDesc { handle: azos_abi::cap::CapHandle::from_wire(m as u64).map_or(m as u64, azos_abi::cap::CapHandle::to_wire), mode: CAP_MODE_DUP, _pad: 0, rights, _pad2: 0, expiry_ns: until };
             self.journal.derive(now, peer, session, h.seq, session, m, 0, [id as u64, op as u64, until]);
             made = k + 1;
         }
         if let Some(e) = failed {
             for c in desc.caps.iter().take(made) {
-                self.release_minted(si, c.handle);
+                self.release_minted(si, c.handle_word().unwrap_or(0));
             }
             return self.reply_status(si, h, e, false);
         }
@@ -1325,7 +1336,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
         if !budgets.is_empty() && !paid {
             if !self.sessions[si].spend(budgets) {
                 for c in desc.caps.iter().take(made) {
-                    self.release_minted(si, c.handle);
+                    self.release_minted(si, c.handle_word().unwrap_or(0));
                 }
                 self.journal.refuse(now, peer, session, h.seq, session, refuse_n);
                 return self.reply_status(si, h, IdlError::Refused, false);
@@ -1338,8 +1349,8 @@ impl<H: Host, L: Link> Rpc<H, L> {
         desc.badge = 0;
         desc.deadline = abs_deadline;
         desc.clock_id = 0;
-        // Data from another node carries no local label. The kernel adds this server's principal.
-        desc.label = 0;
+        // Provenance is set here, independently of the peer's descriptor.
+        desc.label = LABEL_REMOTE;
         let saved = desc;
         let mut rc = match self.warrant(si, id, ep, now, h.seq, &grant) {
             Some(w) => self.host.call(w, &mut desc),
@@ -1379,23 +1390,23 @@ impl<H: Host, L: Link> Rpc<H, L> {
         let mut at = 0;
         let fits = (0..d.n_caps as usize).all(|k| {
             let c = d.caps[k];
-            c.mode == CAP_MODE_DUP || c.mode == CAP_MODE_MOVE
+            matches!(c.mode & !CAP_MODE_SAME_RIGHTS, CAP_MODE_DUP | CAP_MODE_MOVE)
         });
         let mut ok = fits;
         for c in wire.caps.iter_mut().take(d.n_caps as usize) {
             // The far side mints its own object and lends it under its own TTL.
-            c.mode = CAP_MODE_MOVE;
+            c.mode = CAP_MODE_MOVE | c.mode & CAP_MODE_SAME_RIGHTS;
             c.expiry_ns = 0;
-            ok &= self.host.mo_size(c.handle).is_some();
+            ok &= self.host.mo_size(c.handle_word().unwrap_or(0)).is_some();
         }
         if ok && put_desc(&wire, &mut self.rsp, &mut at).is_some() {
             for c in d.caps.iter().take(d.n_caps as usize) {
-                let Some(size) = self.host.mo_size(c.handle) else { ok = false; break };
+                let Some(size) = self.host.mo_size(c.handle_word().unwrap_or(0)) else { ok = false; break };
                 if at + 4 + size > MSG_CAP {
                     ok = false;
                     break;
                 }
-                let Some(n) = self.host.mo_read(c.handle, &mut self.rsp[at + 4..at + 4 + size]) else {
+                let Some(n) = self.host.mo_read(c.handle_word().unwrap_or(0), &mut self.rsp[at + 4..at + 4 + size]) else {
                     ok = false;
                     break;
                 };
@@ -1406,7 +1417,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
             ok = false;
         }
         for c in d.caps.iter().take(d.n_caps as usize) {
-            self.host.close(c.handle);
+            self.host.close(c.handle_word().unwrap_or(0));
         }
         if ok { at } else { put_status(IdlError::Refused, &mut self.rsp) }
     }

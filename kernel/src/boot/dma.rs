@@ -20,15 +20,16 @@
 //!   `Dma::enable` points the unit at the domain's page table, and from then on a DMA to a page nobody mapped is refused and
 //!   logged by the fault task. NVMe and AHCI declare it with Kconfig IOMMU_STORAGE_TRANSLATE (`dma=IOMMU_STORAGE_TRANSLATE`);
 //! - a function no domain confines (its driver hands the device physical addresses, or no domain could be made for it) is
-//!   unconfined: blocked under Kconfig DEVICE_FAIL_CLOSED, else in pass-through; said per function. A driver that maps all its DMA
+//!   unconfined: blocked, in every posture; said per function. A driver that maps all its DMA
 //!   is then not probed ([`iommu_blocks`]); one that hands physical addresses still is;
 //! - a function no kernel driver binds is blocked. A ring-3 driver of it that maps memory for it (`DEVICE_DMA_MAP`) gets a
 //!   translating domain of its own then ([`ring3_domain`]), pointed at an empty table before its first mapping: the device
 //!   reaches what ring 3 mapped and nothing else.
 //!   A function in an isolation group gets one domain for the whole group (`ring3_group`), bound to one process.
 //!
-//! Under DEVICE_FAIL_CLOSED a function with a translating domain is blocked until its driver enables it, and [`master_standing`]
-//! tells the PCI bring-up whose bus mastering to clear; without it the domain is in pass-through until then. Once every PCI
+//! A function with a translating domain is blocked until its driver enables it, and [`master_standing`] tells the PCI bring-up
+//! whose bus mastering to clear. With no unit, Kconfig DEVICE_FAIL_CLOSED decides: it clears the functions no driver bound; without
+//! it (the General posture) they pass, and each one left mastering is a `Rule::DmaGate` record. Once every PCI
 //! driver had its turn, [`iommu_settle`] blocks each function none of them took, treats a bound one whose driver never enabled
 //! its domain as unconfined, and only then says which ones translate. Each function held in Block is recorded as `Rule::DmaGate`.
 //!
@@ -38,6 +39,7 @@
 //! enables it: the IOAPIC pins and every MSI route take a table entry for their requester id, and once all are converted the unit
 //! refuses the compatibility format. [`interrupt_remapping`] says `On` from then on.
 
+use azos_crypto::measure::DmaCounts;
 use azos_dma::{AddrRange, DmaAddr, DmaDomain, DmaError, Direction, DomainKind, DomainOps, IdentityDomain, SoftState, FULL_RANGE};
 use azos_sync::SpinLock;
 
@@ -232,7 +234,7 @@ fn declare_mmio_devices() {
 
 /// Say which bus masters the firmware lists with no IOMMU before them, by kind: no unit can confine them. PCI functions are not
 /// counted: the IOMMU lines of the PCI bring-up say whether their host's unit came up.
-fn report_dma_hole() {
+fn report_dma_hole() -> u32 {
     use azos_drv_bus::hwbus::BusKind;
     let mut hole = azos_dtb::DmaHole::default();
     azos_drv_bus::hwbus::with(|bus| {
@@ -243,16 +245,17 @@ fn report_dma_hole() {
     });
     if hole.total() == 0 {
         kprintln!("[DMA] hole: none outside an IOMMU");
-        return;
+        return 0;
     }
     kprintln!("[DMA] hole: {} bus master(s) outside any IOMMU", hole.total());
     for (kind, n) in hole.present() {
         kprintln!("[DMA] hole: {} x {}", kind.name(), n);
     }
+    hole.total()
 }
 
 /// Install the default domain over RAM `[ram.0, ram.1)`. Before the first virtio device is probed (the entropy seed reads one).
-pub(crate) fn dma_init(ram: (u64, u64)) {
+pub(crate) fn dma_init(ram: (u64, u64), counts: &mut DmaCounts) {
     if !COHERENT && !install_cache_ops() {
         crate::boot::isa::refuse_text(
             "[DMA] DMA_NONCOHERENT is set but this machine has no cache maintenance (riscv64: Zicbom, \
@@ -261,7 +264,7 @@ pub(crate) fn dma_init(ram: (u64, u64)) {
         );
     }
     declare_mmio_devices();
-    report_dma_hole();
+    counts.without_iommu = report_dma_hole();
     let coherence = if COHERENT { "coherent" } else { "non-coherent, cache maintenance on" };
     let installed = if azos_limits::DMA_DOMAIN_SOFT {
         SOFT.set(SoftState::new(AddrRange::new(ram.0, ram.1), FULL_RANGE, COHERENT));
@@ -301,9 +304,17 @@ pub(crate) fn ring3_unconfined() -> bool {
     azos_limits::DMA_RING3_WITHOUT_IOMMU && !canary!("dma-ring3-refusal")
 }
 
-/// Kconfig `DEVICE_FAIL_CLOSED`: a device that cannot be confined is refused, not passed through.
+/// Kconfig `DEVICE_FAIL_CLOSED`: a device that cannot be confined is refused where there is no IOMMU too. Behind one, every
+/// posture refuses it ([`refuse_unconfined`]).
+#[cfg(feature = "pci")]
 pub(crate) fn fail_closed() -> bool {
-    azos_limits::DEVICE_FAIL_CLOSED && !canary!("iommu-fail-open")
+    azos_limits::DEVICE_FAIL_CLOSED && refuse_unconfined()
+}
+
+/// A function the unit cannot confine is blocked, whatever the posture. Its one way out is IOMMU_BYPASS, for all of them.
+#[cfg(feature = "pci")]
+pub(crate) fn refuse_unconfined() -> bool {
+    !canary!("iommu-fail-open")
 }
 
 /// `None` (the unit itself): the Bus Master Enable gates leave the function alone. A bypass build is judged as with no unit.
@@ -374,7 +385,7 @@ pub(crate) fn intr_sealed() -> bool {
 #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
 pub(crate) fn ring3_msi_allowed() -> bool {
     #[cfg(feature = "iommu-vtd")]
-    if azos_arch::irq::remap::on() {
+    if azos_arch_api::IntrRemap::intr_remap_on(&azos_arch::ARCH) {
         return false;
     }
     if RING3_UNCONFINED.load(core::sync::atomic::Ordering::Acquire) {
@@ -518,6 +529,8 @@ pub(crate) use hw::{fault_task, iommu_blocks, iommu_init, iommu_settle, iommu_up
 mod hw {
     use core::sync::atomic::{AtomicBool, Ordering};
 
+    #[cfg(any(feature = "iommu-vtd", feature = "iommu-amdvi"))]
+    use azos_iommu::cover::{Behind, Covers};
     use azos_iommu::domain::IoDomain;
     use azos_iommu::{
         AttachLog, Attached, DmaFault, DomainMode, Flavour, IntrMsi, Invalidation, IommuError, IommuUnit, Placement, PtFormat,
@@ -529,7 +542,7 @@ mod hw {
     use azos_drvkit::Window;
     use azos_sync::SpinLock;
 
-    use super::{Locked, COHERENT, ENTRIES};
+    use super::{DmaCounts, Locked, COHERENT, ENTRIES};
     use crate::kprintln;
 
     /// The unit's registers at a mapped base.
@@ -658,9 +671,9 @@ mod hw {
     #[cfg(all(feature = "iommu-smmuv3", feature = "hyp-monitor"))]
     static SMMUV3: Shared<azos_iommu::smmuv3::Smmuv3Remote<crate::entry::aarch64::ext::hyp_monitor::SmmuCalls>> = Shared::empty();
     #[cfg(feature = "iommu-vtd")]
-    static VTD: Shared<azos_iommu::vtd::Vtd<Window>> = Shared::empty();
+    static VTD: Shared<Behind<azos_iommu::vtd::Vtd<Window>>> = Shared::empty();
     #[cfg(feature = "iommu-amdvi")]
-    static AMDVI: Shared<azos_iommu::amdvi::AmdVi<Window>> = Shared::empty();
+    static AMDVI: Shared<Behind<azos_iommu::amdvi::AmdVi<Window>>> = Shared::empty();
 
     /// The translating domains, one per function whose driver maps its DMA (Kconfig `IOMMU_DOMAINS`).
     const DOMAINS: usize = azos_limits::IOMMU_DOMAINS as usize;
@@ -683,10 +696,48 @@ mod hw {
         azos_iommu::place(azos_limits::IOMMU_BYPASS, own == Some(f.bdf.requester_id()), crate::boot::hwbus::dma_of(f))
     }
 
-    /// Whether `f` is blocked although its driver maps all its DMA (no domain was made): a probe would only time out.
+    /// What is behind the driven unit, where the ACPI tables say it.
+    #[cfg(any(feature = "iommu-vtd", feature = "iommu-amdvi"))]
+    static COVERS: SpinLock<Covers> = SpinLock::new(Covers::NONE);
+
+    /// Function `rid` is behind the unit.
+    #[cfg(any(feature = "iommu-vtd", feature = "iommu-amdvi"))]
+    fn covered(rid: u32) -> bool {
+        COVERS.lock().holds(rid)
+    }
+    #[cfg(not(any(feature = "iommu-vtd", feature = "iommu-amdvi")))]
+    fn covered(_: u32) -> bool {
+        true
+    }
+
+    /// What is behind the ACPI unit at `base`, now that the bridges have their bus numbers. The functions that are not (`own`, the
+    /// unit's own one, aside) are said here: nothing confines them.
+    #[cfg(any(feature = "iommu-vtd", feature = "iommu-amdvi"))]
+    fn acpi_covers<C: azos_pci::ConfigSpace>(cfg: &C, funcs: &[Option<azos_pci::FunctionInfo>], base: usize, own: Option<u32>) -> Covers {
+        let bridges = |rid: u16| {
+            // Only a function the walk found: its bus is mapped.
+            let f = funcs.iter().flatten().find(|f| f.bdf.requester_id() == u32::from(rid))?;
+            azos_pci::bridge_buses(cfg, f)
+        };
+        // Only the IVRS gives the unit a function.
+        let covers = crate::boot_hooks::iommu_coverage(own.is_none(), base as u64, &bridges);
+        *COVERS.lock() = covers;
+        let past = funcs.iter().flatten().map(|f| f.bdf.requester_id()).filter(|&rid| own != Some(rid) && !covers.holds(rid)).count();
+        if past != 0 {
+            azos_records::kwarn!("[IOMMU] {} PCI function(s) are not behind the unit the kernel drives: not confined, no ring-3 driver", past);
+        }
+        covers
+    }
+
+    /// Whether `f` is not to be probed: its driver maps all its DMA and it is blocked (no domain was made), so a probe would only
+    /// time out, or nothing confines it in a build that fails closed, which takes its bus mastering away.
     pub(crate) fn iommu_blocks(f: &azos_pci::FunctionInfo) -> bool {
         let rid = f.bdf.requester_id();
-        placement(f, *OWN.lock()) == Placement::Translate
+        let own = *OWN.lock();
+        if iommu_up() && super::fail_closed() && !azos_limits::IOMMU_BYPASS && own != Some(rid) && !covered(rid) {
+            return true;
+        }
+        placement(f, own) == Placement::Translate
             && !POOL.iter().any(|s| s.with(|d| d.dev() == rid) == Some(true))
             && ATTACHED.lock().get(rid) == Some(Attached::Block)
     }
@@ -941,12 +992,12 @@ mod hw {
     /// VT-d, else AMD-Vi: the register base from the ACPI table.
     #[cfg(any(feature = "iommu-vtd", feature = "iommu-amdvi"))]
     fn bring_up<C: azos_pci::ConfigSpace>(
-        _cfg: &mut C,
+        cfg: &mut C,
         funcs: &[Option<azos_pci::FunctionInfo>],
         _window: &mut azos_pci::BarWindow,
     ) -> Option<Found> {
         let (dmar, ivhd) = crate::boot_hooks::iommu_unit_bases();
-        let _ = (dmar, ivhd, funcs);
+        let _ = (dmar, ivhd);
         #[cfg(feature = "iommu-vtd")]
         if let Some(base) = dmar.map(|b| b as usize) {
             // The capability registers lie in the first page and say how many the rest take.
@@ -961,7 +1012,7 @@ mod hw {
                 return None;
             }
             return match azos_iommu::vtd::Vtd::new(mmio, &MEM, span) {
-                Ok(u) => Some(found(&VTD, u, base, None)),
+                Ok(u) => Some(found(&VTD, Behind::new(u, acpi_covers(cfg, funcs, base, None)), base, None)),
                 Err(e) => {
                     kprintln!("[IOMMU] vt-d at {:#x} not used: {:?}", base, e);
                     None
@@ -969,13 +1020,13 @@ mod hw {
             };
         }
         #[cfg(feature = "iommu-amdvi")]
-        if let Some(base) = ivhd.map(|b| b as usize) {
+        if let Some((base, own)) = ivhd.map(|(b, own)| (b as usize, u32::from(own))) {
             if !crate::boot::map_mmio_region(base, 0x4000) {
                 return None;
             }
             let max_dev = funcs.iter().flatten().map(|f| f.bdf.requester_id()).max().unwrap_or(0);
             return match azos_iommu::amdvi::AmdVi::new(registers(base), &MEM, max_dev) {
-                Ok(u) => Some(found(&AMDVI, u, base, None)),
+                Ok(u) => Some(found(&AMDVI, Behind::new(u, acpi_covers(cfg, funcs, base, Some(own))), base, Some(own))),
                 Err(e) => {
                     kprintln!("[IOMMU] amd-vi at {:#x} not used: {:?}", base, e);
                     None
@@ -996,15 +1047,19 @@ mod hw {
     ) {
         let Some(f) = bring_up(cfg, funcs, window) else { return };
 
-        let fail_closed = super::fail_closed();
+        let fail_closed = super::refuse_unconfined();
+        if fail_closed {
+            allow_rows(cfg, funcs);
+        }
         let mut pool = POOL.iter();
         for info in funcs.iter().flatten() {
             let rid = info.bdf.requester_id();
-            let s = azos_iommu::start_function(f.unit, rid, placement(info, f.own), || install(&f, rid, pool.next()),
-                fail_closed, &mut |how| attached(rid, how));
+            let s = azos_iommu::start_function(f.unit, rid, placement(info, f.own),
+                || if covered(rid) { install(&f, rid, pool.next()) } else { Err(Why::Uncovered) },
+                fail_closed && !allowed(rid), &mut |how| attached(rid, how));
             if let Err(e) = s.attached {
                 azos_records::kerr!("[IOMMU] {}: {:?} refused: {:?}", info.bdf, s.mode, e);
-                record_block(rid, Why::AttachRefused);
+                record_block(rid, if covered(rid) { Why::AttachRefused } else { Why::Uncovered });
                 continue;
             }
             if let Some(why) = s.block_why() {
@@ -1051,65 +1106,106 @@ mod hw {
     /// Every PCI driver had its turn: a function none of them took goes to Block, whatever it was placed as (its hardware may be
     /// why the driver gave up, and it must not keep every page), a bound one that does not translate is unconfined, and the log
     /// says where each function really is. The unit's own function and IOMMU_BYPASS stay out.
-    pub(crate) fn iommu_settle(funcs: &[Option<azos_pci::FunctionInfo>]) {
-        let Some(unit) = *FAULTS.lock() else { return };
+    pub(crate) fn iommu_settle(funcs: &[Option<azos_pci::FunctionInfo>], counts: &mut DmaCounts) {
+        let Some(unit) = *FAULTS.lock() else {
+            counts.without_iommu += funcs.iter().flatten().count() as u32;
+            return;
+        };
         let own = *OWN.lock();
-        let (mut translated, mut passed, mut blocked) = (0, 0, 0);
         for info in funcs.iter().flatten() {
             let rid = info.bdf.requester_id();
             let driver = crate::boot::hwbus::driver_of(info);
             let place = placement(info, own);
-            match place {
-                Placement::Block => {
-                    blocked += 1;
-                    continue;
-                }
-                Placement::Bypass => {
-                    passed += 1;
-                    continue;
-                }
-                _ => {}
+            if matches!(place, Placement::Block | Placement::Bypass) {
+                continue;
             }
             let enabled = POOL.iter().any(|s| s.with(|d| d.dev() == rid && d.enabled()) == Some(true));
             // Canary: a function whose driver gave up keeps what the boot gave it.
             let bound = crate::boot::hwbus::pci_bound(info) || canary!("iommu-fail-open");
-            let settled = azos_iommu::settle(bound, enabled, super::fail_closed());
+            let settled = azos_iommu::settle(bound, enabled, super::refuse_unconfined() && !allowed(rid));
             let result = azos_iommu::settle_function(unit, rid, settled, &mut |how| attached(rid, how));
             if let Some(why) = settled.why(bound) {
                 record_block(rid, if result.is_ok() { why } else { Why::AttachRefused });
             }
             match (settled, result) {
                 (Settled::Translating, _) => {
-                    translated += 1;
                     kprintln!("[IOMMU] {} {}: translating", info.bdf, driver.unwrap_or("?"));
                 }
                 (Settled::PassThrough, _) => {
-                    passed += 1;
                     if place == Placement::Translate {
                         azos_records::kwarn!("[IOMMU] {} {}: its driver did not enable its domain: DMA NOT translated (pass-through)",
                                              info.bdf, driver.unwrap_or("?"));
                     }
                 }
                 (Settled::Blocked, Ok(())) if bound => {
-                    blocked += 1;
                     kprintln!("[IOMMU] {} {}: DMA blocked (its driver does not translate)", info.bdf, driver.unwrap_or("?"));
                 }
                 (Settled::Blocked, Ok(())) => {
-                    blocked += 1;
                     kprintln!("[IOMMU] {}: DMA blocked (its driver did not bind)", info.bdf);
                 }
                 (Settled::Blocked, Err(e)) => {
-                    passed += 1;
+                    counts.incomplete = true;
                     azos_records::kerr!("[IOMMU] {}: Block refused, DMA NOT confined: {:?}", info.bdf, e);
                 }
             }
         }
-        kprintln!("[IOMMU] {} function(s) translating, {} in pass-through, {} blocked", translated, passed, blocked);
+        let mut translated = 0;
+        {
+            let attached = ATTACHED.lock();
+            for info in funcs.iter().flatten() {
+                match attached.get(info.bdf.requester_id()) {
+                    Some(Attached::Translate) => translated += 1,
+                    Some(Attached::Block) => counts.blocked += 1,
+                    Some(Attached::Bypass) => counts.passed += 1,
+                    None => counts.incomplete = true,
+                }
+            }
+        }
+        kprintln!("[IOMMU] {} function(s) translating, {} in pass-through, {} blocked", translated, counts.passed, counts.blocked);
     }
 
     /// VT-d interrupt remapping (x86_64 only, like the feature): the unit's table behind the arch's router seam.
     #[cfg(feature = "iommu-vtd")]
     mod ir;
+
+    /// The requester ids a signed `[device_allow.NAME]` row lets through unconfined, set by [`allow_rows`] before any function is placed.
+    static ALLOWED: SpinLock<([u32; azos_topology::MAX_DEVICE_ALLOW], usize)> =
+        SpinLock::new(([0; azos_topology::MAX_DEVICE_ALLOW], 0));
+
+    fn allowed(rid: u32) -> bool {
+        let a = ALLOWED.lock();
+        a.0[..a.1].contains(&rid)
+    }
+
+    /// Match the topology's allowances against the functions found: a row covers a function only by its ids and its route,
+    /// and only if it is no bridge, has no hot-plug port on the way and shares its IOMMU group with no unnamed function. One
+    /// that is covered is said and recorded; one a row names and cannot cover is said and stays refused.
+    fn allow_rows<C: azos_pci::ConfigSpace>(cfg: &mut C, funcs: &[Option<azos_pci::FunctionInfo>]) {
+        use azos_pci::allow::{judge, Verdict};
+        let Some(topo) = azos_topology::get() else { return };
+        if topo.device_allows().is_empty() {
+            return;
+        }
+        let mut verdicts = [Verdict::Unlisted; azos_pci::MAX_GROUPED];
+        judge(cfg, funcs, false, &|f, route| topo.device_allowed(f.vendor, f.device, route).is_some(), &mut verdicts);
+        let mut set = ([0u32; azos_topology::MAX_DEVICE_ALLOW], 0usize);
+        for (info, verdict) in funcs.iter().zip(verdicts) {
+            let Some(info) = info else { continue };
+            let rid = info.bdf.requester_id();
+            match verdict {
+                Verdict::Unlisted => {}
+                Verdict::Allowed if set.1 < set.0.len() => {
+                    set.0[set.1] = rid;
+                    set.1 += 1;
+                    azos_decision::record_dma_gate(rid, azos_decision::DmaGate::Allowed, 0, 0);
+                    azos_records::kwarn!("[IOMMU] {}: signed allowance: left unconfined where it would be refused", info.bdf);
+                }
+                Verdict::Allowed => {}
+                Verdict::Refused(why) => azos_records::kerr!("[IOMMU] {}: signed allowance does not cover it: {:?}", info.bdf, why),
+            }
+        }
+        *ALLOWED.lock() = set;
+    }
 
     /// Record that function `rid` is held in Block, and why.
     fn record_block(rid: u32, why: Why) {

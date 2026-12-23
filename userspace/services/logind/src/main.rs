@@ -12,7 +12,7 @@ const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow che
 
 mod daemon;
 
-use azos_abi::ushell::{Move, SpawnReq, SPAWN_F_DIE_WITH_PARENT, SPAWN_F_DOMAIN_CAP, SPAWN_F_USER, SPAWN_REQ_VERSION};
+use azos_abi::ushell::{Move, SPAWN_F_DIE_WITH_PARENT, SPAWN_F_DOMAIN_CAP, SPAWN_F_USER};
 use azos_inspect_lib::{Inspector, Source};
 use azos_libsys as sys;
 use azos_login::{LoginIdl, MsgDesc, CREDENTIAL_WORDS, NAME_WORDS};
@@ -24,7 +24,7 @@ const REAP_WAIT_NS: u64 = 5_000_000_000;
 const REAP_STEP_MS: u64 = 2;
 
 struct Sys {
-    keys: u32,
+    keys: azos_abi::cap::HandleWord,
     /// The logins view, mapped at the first look (a region maps once per task).
     logins: Option<Inspector<'static>>,
     /// The open session's shell: its Domain handle, what a forced stop takes, closed when the shell is reaped.
@@ -68,24 +68,24 @@ impl Kernel for Sys {
         r
     }
 
+    fn make_first(&mut self, user: [u64; NAME_WORDS], credential: &[u64; CREDENTIAL_WORDS], code: u64) -> Result<u32, u32> {
+        use sys::dev::KeysCall;
+        let mut c = sys::dev::KeysClient::new(sys::dev::Ep(self.keys));
+        let mut copy = *credential;
+        let r = sys::dev::value(c.first_user(user, copy, code));
+        azos_crypto::ct::secure_zero(&mut copy);
+        r
+    }
+
     fn start_session(&mut self, name: &[u8]) -> Result<u32, isize> {
-        // The request the component manager starts a child with: console on fds 1 and 2 (stdin is the terminal server's), as the user's session, with the user's name in its environment.
-        let mut env = [0u8; 8 + azos_login::NAME_MAX];
-        env[..5].copy_from_slice(b"USER=");
-        env[5..5 + name.len()].copy_from_slice(name);
-        let env_len = 5 + name.len() + 1;
-        let mut req = SpawnReq {
-            version: SPAWN_REQ_VERSION,
-            flags: SPAWN_F_USER | SPAWN_F_DIE_WITH_PARENT | SPAWN_F_DOMAIN_CAP,
-            env_ptr: env.as_ptr() as u64,
-            env_bytes: env_len as u32,
-            envc: 1,
-            nmoves: 1,
-            ..SpawnReq::default()
-        };
-        req.moves[0] = Move::console();
+        let mut argv = [0u8; 4 + azos_login::NAME_MAX];
+        argv[..3].copy_from_slice(b"sh\0");
+        argv[3..3 + name.len()].copy_from_slice(name);
+        let mut storage = [0u8; azos_abi::ushell::SPAWN_REQ_SIZE + core::mem::size_of::<azos_abi::ushell::Move>() + 4 + azos_login::NAME_MAX];
+        let req = sys::spawn::encode(&mut storage, SPAWN_F_USER | SPAWN_F_DIE_WITH_PARENT | SPAWN_F_DOMAIN_CAP,
+            &[Move::console()], &argv[..4 + name.len()], &[]).ok_or(sys::E_INVAL)?;
         let launch = sys::domain::launch_for(SHELL).map_err(|e| -(e.code() as isize))?;
-        match sys::domain::spawn(launch, SHELL, Some(&mut req)) {
+        match sys::domain::spawn(launch, SHELL, Some(req)) {
             Ok(shell) => {
                 let id = shell.id;
                 self.session = Some(shell);
@@ -166,7 +166,7 @@ fn main() -> ! {
         };
         let mut rep = MsgDesc::default();
         let _ = LoginIdl::dispatch(svc, &req, &mut rep);
-        let _ = sys::ipc::reply_msg(call, &rep);
+        let _ = sys::ipc::reply_msg(call, &mut rep);
         // The request held the credential's words, and the dispatch's frame (below this one) the copy it passed by value.
         wipe_msg(&mut req);
         wipe_msg(&mut rep);

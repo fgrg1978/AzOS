@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The forced-stop count of the stop policy.
 
+use azos_abi::ushell::StopReason;
 use crate::stop_policy::*;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -55,11 +56,11 @@ fn concurrent_stops_and_a_seal_stay_balanced() {
         let hs: Vec<_> = (0..4).map(|k| {
             let (w, p) = (w.clone(), p.clone());
             std::thread::spawn(move || {
-                if k == 3 { forced_seal(&w, &p, 5) } else { let _ = forced_count(&w, &p, 5); }
+                if k == 3 { forced_seal(&w, &*p, 5) } else { let _ = forced_count(&w, &*p, 5); }
             })
         }).collect();
         for h in hs { h.join().unwrap(); }
-        forced_seal(&w, &p, 5);
+        forced_seal(&w, &*p, 5);
         assert_eq!(p.load(Ordering::Relaxed), 0);
     }
 }
@@ -101,7 +102,6 @@ fn the_walk_is_bounded() {
 /// word round trips, force sticks, and the first reason stays.
 #[test]
 fn the_stop_word_round_trips_and_force_sticks() {
-    use azos_abi::ushell::StopReason;
     let s = Stop { force: false, reason: StopReason::OPERATOR.with_tag(2) };
     assert_eq!(Stop::decode(s.encode()), Some(s));
     assert_eq!(Stop::decode(0), None);
@@ -120,8 +120,29 @@ fn the_stop_word_round_trips_and_force_sticks() {
 #[test]
 fn a_forced_stop_ends_with_its_reason_in_the_note() {
     use azos_abi::exit_note::ExitNote;
-    use azos_abi::ushell::StopReason;
     let reason = StopReason::SUPERVISOR.with_tag(3);
     let code = Stop { force: true, reason }.exit_code();
     assert_eq!(ExitNote::from_code(code), ExitNote::Stopped { forced: true, reason });
+}
+
+/// Canary `exec-stop-dropped-canary`.
+#[test]
+fn stop_follows_exec() {
+    let stop = |force, reason| Stop { force, reason };
+    let (leader, thread) = (AtomicU64::new(0), AtomicU64::new(0));
+    assert_eq!(asked_carry(&leader, 10, &thread, 11), None, "the exec's own stop of the leader is not one of these");
+
+    asked_add(&leader, 10, stop(true, StopReason::OPERATOR));
+    assert_eq!(asked_carry(&leader, 10, &thread, 11), Some(stop(true, StopReason::OPERATOR)), "a kill of the process was lost in its exec");
+    assert_eq!(asked_carry(&leader, 10, &thread, 11), None, "it is carried once");
+
+    asked_add(&thread, 11, stop(true, StopReason::OPERATOR));
+    assert_eq!(asked_carry(&leader, 10, &thread, 11), Some(stop(true, StopReason::OPERATOR)), "a kill of the exec'ing thread was lost");
+
+    asked_add(&leader, 10, stop(false, StopReason::SHUTDOWN));
+    asked_add(&thread, 11, stop(true, StopReason::OPERATOR));
+    assert_eq!(asked_carry(&leader, 10, &thread, 11), Some(stop(true, StopReason::SHUTDOWN)), "force sticks, the first reason stays");
+
+    asked_add(&leader, 9, stop(true, StopReason::OPERATOR));
+    assert_eq!(asked_carry(&leader, 10, &thread, 11), None, "a stop of the slot's previous task");
 }

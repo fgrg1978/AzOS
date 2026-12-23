@@ -127,13 +127,11 @@ struct SyncRecorder;
 impl crate::file_ops::FileOps for SyncRecorder {
     fn open_at(&self, _: &[u8], _: &[u8], _: azos_abi::fs::OpenFlags) -> i64 { -1 }
     fn close(&self, _: i32) -> i64 { -1 }
-    fn read(&self, _: i32, _: &mut [u8]) -> i64 { -1 }
-    fn write(&self, _: i32, _: &[u8]) -> i64 { -1 }
-    fn lseek(&self, _: i32, _: i64, _: i32) -> i64 { -1 }
+    fn read(&self, _: i32, _: azos_abi::fs::Place, _: &mut [u8]) -> i64 { -1 }
+    fn write(&self, _: i32, _: azos_abi::fs::Place, _: &[u8]) -> i64 { -1 }
     fn dup(&self, _: i32) -> i64 { -1 }
     fn mkdir(&self, _: &[u8], _: &[u8]) -> i64 { -1 }
     fn unlink(&self, _: &[u8], _: &[u8]) -> i64 { -1 }
-    fn readdir(&self, _: &[u8], _: u32) -> Option<([u8; azos_abi::syscall_nr::READDIR_NAME_BYTES], u32, bool)> { None }
     fn release_all(&self, _: u32) -> usize { 0 }
     fn read_whole(&self, _: &[u8], _: &mut [u8]) -> usize { 0 }
     fn sync_all(&self) -> crate::file_ops::SyncAllOut {
@@ -142,21 +140,27 @@ impl crate::file_ops::FileOps for SyncRecorder {
     }
 }
 static SYNC_RECORDER: SyncRecorder = SyncRecorder;
-fn records_hook() { syscall_test_drivers::shim_fwd::note("records_hook"); }
-fn devices_hook() { syscall_test_drivers::shim_fwd::note("devices_hook"); }
+static ARMED_FOR_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn records_hook() -> bool {
+    syscall_test_drivers::shim_fwd::note("records_hook");
+    !ARMED_FOR_FLIGHT.load(std::sync::atomic::Ordering::SeqCst)
+}
+fn devices_hook(power_off: bool) {
+    syscall_test_drivers::shim_fwd::note(if power_off { "devices_off" } else { "devices_kept" });
+}
 
-/// Canaries. Delete `orderly_storage_down()` from `power_off_orderly`: the shutdown log has no sync. Swap its sync and disk lines: the disk shuts down first. Delete the flush from `reboot_orderly`: no console flush.
+/// Canaries. Delete `orderly_storage_down()` from `power_off_orderly`: the shutdown log has no sync. Swap its sync and disk lines: the disk shuts down first. Delete the flush from `reboot_orderly`: no console flush. Pass the same word to the devices from both: the watchdog runs on through a power-off, or stops before a reset that may hang.
 #[test]
 fn an_orderly_reset_makes_data_durable_then_flushes_the_console() {
     let _g = serial();
     crate::file_ops::set_file_ops(&SYNC_RECORDER);
     crate::handlers::set_orderly_power_hook(records_hook);
     crate::handlers::set_orderly_devices_hook(devices_hook);
-    let calls: [(&str, fn() -> i64); 2] = [
-        ("reboot", || crate::handlers::reboot_orderly()),
-        ("shutdown", || crate::handlers::power_off_orderly()),
+    let calls: [(&str, &str, fn() -> crate::handlers::ArmedForFlight); 2] = [
+        ("reboot", "devices_kept", crate::handlers::reboot_orderly),
+        ("shutdown", "devices_off", crate::handlers::power_off_orderly),
     ];
-    for (name, call) in calls {
+    for (name, devices, call) in calls {
         syscall_test_drivers::shim_fwd::arm(Default::default());
         let r = std::panic::catch_unwind(call);
         let mut log = syscall_test_drivers::shim_fwd::disarm().expect("recorder armed").log;
@@ -165,9 +169,33 @@ fn an_orderly_reset_makes_data_durable_then_flushes_the_console() {
         assert!(r.is_err(), "{name}: the reset stand-in was not reached");
         assert_eq!(
             log,
-            ["records_hook", "sync_all", "blkdev_shutdown", "devices_hook", "console_flush_for_reboot"],
+            ["records_hook", "sync_all", "blkdev_shutdown", devices, "console_flush_for_reboot"],
             "{name}",
         );
     }
     crate::file_ops::__file_ops_clear_for_tests();
+}
+
+/// A power-off or reboot asked in the air is refused before anything goes down, and the caller is told.
+///
+/// **Mutation.** Ignore the hook's answer in `power_off_orderly` or `reboot_orderly`: the volumes are synced and the firmware is asked.
+#[test]
+fn armed_vehicle_keeps_the_power() {
+    let _g = serial();
+    crate::file_ops::set_file_ops(&SYNC_RECORDER);
+    crate::handlers::set_orderly_power_hook(records_hook);
+    crate::handlers::set_orderly_devices_hook(devices_hook);
+    ARMED_FOR_FLIGHT.store(true, std::sync::atomic::Ordering::SeqCst);
+    let calls: [fn() -> crate::handlers::ArmedForFlight; 2] = [crate::handlers::reboot_orderly, crate::handlers::power_off_orderly];
+    let answers = calls.map(|call| {
+        syscall_test_drivers::shim_fwd::arm(Default::default());
+        let returned = std::panic::catch_unwind(call).is_ok();
+        (returned, syscall_test_drivers::shim_fwd::disarm().expect("recorder armed").log)
+    });
+    ARMED_FOR_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
+    crate::file_ops::__file_ops_clear_for_tests();
+    for (returned, log) in answers {
+        assert!(returned, "the firmware was asked with the vehicle in the air");
+        assert_eq!(log, ["records_hook"]);
+    }
 }

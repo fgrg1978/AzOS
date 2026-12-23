@@ -5,7 +5,7 @@
 //! Provides `task_block(reason)` to put the current task to sleep and
 //! `wake_*()` functions to unblock tasks when their wait condition is met.
 
-use crate::task::{WaitReason, MAX_TASKS};
+use crate::task::WaitReason;
 use crate::smp::current_cpu_id;
 use crate::scheduler;
 
@@ -126,16 +126,6 @@ pub fn current_task_killed() -> bool {
     scheduler::forced_stop_pending() && scheduler::current_forced_exit().is_some()
 }
 
-/// Wake all tasks blocked on a specific ring buffer.
-pub fn wake_by_ring(ring_id: u32) {
-    wake_matching(|r| matches!(r, WaitReason::Ring(id) if *id == ring_id));
-}
-
-/// Wake all tasks blocked on a specific port.
-pub fn wake_by_port(port_id: u32) {
-    wake_matching(|r| matches!(r, WaitReason::Port(id) if *id == port_id));
-}
-
 /// Wake all tasks whose timer deadline has expired.
 ///
 /// Only the due sleepers are visited (`scheduler::timer_sleepers`).
@@ -148,6 +138,7 @@ pub fn wake_expired_timers(now_ticks: u64) {
     azos_mm::pmm::ktest_irq_alloc::from_tick();
     // Kconfig CHAOS (points `spurious-irq`, `timer-wake`): the clock this
     // sweep runs at. Off: `now_ticks`, nothing compiled.
+    scheduler::async_expire(now_ticks);
     let now_ticks = scheduler::chaos_sweep_now(now_ticks);
     #[cfg(feature = "ktest")]
     let t0 = azos_time::now();
@@ -287,13 +278,13 @@ pub const fn wake_action(is_addressee: bool, is_blocked: bool, reason_matches: b
 // ── K-C10: targeted wakes go through scheduler::wake_task_by_tid ────────────
 //
 // The TID-directed wakes below each address ONE task that is known by TID at
-// the call site. Routing them through `wake_matching` (i.e. `try_wake_task`) lost the
+// the call site. Routing them through `try_wake_task` lost the
 // wake whenever the addressee had made itself wake-able but had not yet
 // reached `task_block()` — a real SMP window, because the waker runs on
 // another hart. `scheduler::wake_task_by_tid` selects by TID, so it can stamp
 // `wake_pending` in that window and `block_current()` consumes it.
 //
-// Do NOT "unify" the broadcast wakes above into this: they have no addressee
+// Do NOT "unify" the timer sweep into this: it has no addressee
 // TID, and a not-yet-blocked task has `wait_reason == None`, so a sweep-based
 // waker cannot tell the addressee from any other task about to sleep. See the
 // `wake_task_by_tid` doc comment for the full argument.
@@ -303,13 +294,13 @@ pub const fn wake_action(is_addressee: bool, is_blocked: bool, reason_matches: b
 /// converted to the TID-directed path. `WaitReason::FastIpcServer(t)`
 /// carries the server's own TID, so TID and predicate agree by construction.
 ///
-/// Fast IPC only (`SYS_IPC_FAST_CALL`).
-pub fn wake_fast_ipc_server(server_tid: u32) {
+/// Fast IPC only (`SYS_IPC_FAST_CALL`). `true` when this call took the task from its sleep; `false` when it was not asleep in its accept (it is stamped, and its next sleep ends at once) or is gone.
+pub fn wake_fast_ipc_server(server_tid: u32) -> bool {
     // IPC hand-off: the caller blocks on the reply right after this.
     scheduler::wake_task_by_tid_ipc(
         server_tid,
         &|r| matches!(r, WaitReason::FastIpcServer(tid) if *tid == server_tid),
-    );
+    )
 }
 
 /// Wake the client task blocked waiting for a fast IPC reply, addressed by
@@ -349,8 +340,7 @@ pub fn client_waits_on(r: &WaitReason, handle: u64) -> bool {
 }
 
 /// Wake one registered waiter of an event port, addressed by its TID.
-/// `crates/core/ipc/src/port.rs` wakes through this, not through
-/// the broadcast [`wake_by_port`].
+/// `crates/core/ipc/src/port.rs` wakes through this.
 ///
 /// `SYS_PORT_WAIT` registers the task as a waiter of the port's packed
 /// `(index, generation)` reference in the same port lock hold as its empty poll
@@ -394,11 +384,4 @@ pub fn wake_port_timed_waiter(tid: u32) {
         tid,
         &|r| matches!(r, WaitReason::Timer(_)),
     );
-}
-
-/// Internal: scan all tasks and wake those matching the predicate.
-fn wake_matching(pred: impl Fn(&WaitReason) -> bool) {
-    for i in 0..MAX_TASKS {
-        scheduler::try_wake_task(i, &pred);
-    }
 }

@@ -50,7 +50,7 @@ class Signer:
             from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
             from cryptography.hazmat.primitives import serialization
         except ImportError:
-            print("error: install the 'cryptography' package: pip install cryptography", file=sys.stderr)
+            print("error: install the 'cryptography' package: pip install --require-hashes -r tools/build/requirements-build.txt", file=sys.stderr)
             sys.exit(1)
         self._key = Ed25519PrivateKey.from_private_bytes(seed)
         self.public = self._key.public_key().public_bytes(

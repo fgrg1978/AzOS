@@ -19,3 +19,11 @@ pub fn report_without_kill_switch(pin: u32) -> bool {
     logger::log_safety_violation(logger::SAFETY_ESTOP_PIN_INVALID, PIN_NO_KILL_SWITCH, pin);
     true
 }
+
+/// The pin the kill-switch task reads now. `named` is CONFIG.INI's, `kept` the last one the controller took. While the machine is live it is the one it armed with, whatever the setting says by now and by whatever way it changed.
+pub fn wanted(named: u32, kept: Option<u32>, live: bool) -> u32 {
+    match kept {
+        Some(pin) if live => pin,
+        _ => named,
+    }
+}

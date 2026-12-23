@@ -129,6 +129,122 @@ choice
 
 endchoice
 
+choice
+    prompt "Safe mode: what runs in it"
+    depends on !TOPOLOGY_SOURCE_BUILTIN
+    default SAFE_MODE_SET_SIGNED_MINIMAL if USE_SERVER || USE_GATEWAY || USE_DESKTOP || USE_IOT_HMI
+    default SAFE_MODE_SET_NONE
+    help
+      Safe mode is entered when the boot attempts are exhausted with no
+      image to roll back to. The actuators stay held in both choices
+      (the e-stop path does not read this symbol); the choice is whether
+      ring-3 service rows run so that a person can find out why and an
+      update can arrive.
+
+      Default: "signed minimal" in server, gateway, desktop and iot-hmi,
+      machines with an operator, a BMC or a remote management path. "None"
+      everywhere else: a robot, an industrial controller or a vehicle has
+      a safe state of its actuators that does not share a surface with
+      services, and a firmware or wearable image has no repair network.
+      The way out of safe mode on those is the kernel's recovery console
+      on the serial line and its OTA receiver; Documentation/update.md
+      has the section.
+
+    config SAFE_MODE_SET_NONE
+        bool "None (no ring-3 program runs in safe mode)"
+        help
+          The boot launcher, the loader and the driver supervisor refuse
+          every ring-3 image while safe mode is on. The recovery console
+          of the kernel and the OTA receiver stay alive.
+
+    config SAFE_MODE_SET_SIGNED_MINIMAL
+        bool "Signed minimal (the rows the signed topology marks `safe`)"
+        help
+          In safe mode the component manager starts only the rows the
+          signed CAPS.TOM marks `safe` (NAMESD.ELF and LOGD.ELF: names and
+          the log service, with no network and no listener), and the
+          supervisor restarts only those. The set is taken only from a
+          signature-verified topology: with the built-in topology, a
+          fallback or a refused file, nothing runs, as under "none".
+          Under this choice the built-in topology marks those two rows
+          `safe` so that `make topo-volume` emits them signed.
+
+endchoice
+
+config TOPOLOGY_FLOOR_REFUSE_UNREADABLE
+    bool "Refuse a signed topology when the device's counter floor cannot be read"
+    default y if !SECURITY_GENERAL
+    default n
+    help
+      The floor in reserved tail sector TOPOLOGY_FLOOR_SECTOR says how old a
+      signed topology may be. When that sector does not read, holds bytes
+      that are no record, or is all zero on a provisioned device (whose
+      provisioning wrote floor 0), the floor is unknown. y: every signed topology is
+      refused (SAFETY_TOPO_SOURCE detail step 15) and TOPOLOGY_SOURCE decides
+      what boots; tools/sign/device_provision.py --set-topo-floor N writes the
+      record again. n: the floor is taken as 0, so an older signed topology is
+      accepted. The boot says which on the console, and records it. On in
+      every posture above General. Cost: none.
+
+config TOPOLOGY_MISSING_IMAGE_SAFE_MODE
+    bool "A required row without its image: enter safe mode"
+    default y if !SECURITY_GENERAL
+    default n
+    help
+      What the boot does when the image of a row that holds the boot (the
+      component manager, or a row with `required = true`) is not on the
+      volume. y: safe mode, which never confirms a boot. n: a warning, and
+      the row is left out. It acts only where safe mode has a set of rows to
+      run (SAFE_MODE_SET_SIGNED_MINIMAL); without one the row is refused
+      with an alarm either way. Every case is an `image-missing` decision
+      record. On in every posture above General. Cost: none.
+
+config BUILTIN_EFFECTS_FULL
+    bool "Development: the built-in rows may do every gated effect, camera and microphone included"
+    depends on BUILD_TYPE_DEV
+    default y if SECURITY_GENERAL
+    default n
+    help
+      y: the built-in topology gives the classes its tasks run in the level
+      `full` for each effect, the camera and the microphone too. n: it gives
+      none, as in a release build: the camera and the microphone are refused
+      and the other effects keep the gate's default. A signed topology states
+      its own. Cost: rows of the built-in topology.
+
+config TOPOLOGY_DEVICE_ALLOW
+    bool "Accept rows that let a PCI function master the bus unconfined ([device_allow.NAME])" if !BUILD_TYPE_CERTIFIABLE
+    default n if BUILD_TYPE_CERTIFIABLE || SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL
+    default y
+    help
+      A `[device_allow.NAME]` row is a signed exception to DEVICE_FAIL_CLOSED
+      for one PCI function. y: such rows are admitted, and each function let
+      through is recorded. n: a topology that has one is refused
+      (`device-allow-not-on-certifiable`). Off in the separation-static and
+      confidential postures and in a certifiable build, which cannot turn it
+      on. Cost: none.
+
+config TOPOLOGY_DEFERRED_ROWS
+    bool "Accept rows whose image arrives later (install = \"deferred\")"
+    default n if SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL
+    default y
+    help
+      y: a topology may carry a row whose image a package brings after the
+      boot, from the signer or with the digest its `filled_by` names. n: such
+      a topology is refused at admission: every program is there when the
+      topology is signed. Off in the separation-static and confidential
+      postures. Cost: none.
+
+config TOPOLOGY_FIRMWARE_DTB
+    bool "Accept a topology that takes the device tree from the firmware (dtb = firmware)"
+    default y if SECURITY_GENERAL
+    default n
+    help
+      y: `dtb = firmware` in CAPS.TOM lets the boot use the device tree the
+      firmware hands over. n: such a topology is refused and only the device
+      tree inside the signed image (`dtb = image`) is admitted, so whoever
+      controls the firmware's tree does not describe the machine. Off in
+      every posture above General. Cost: none.
+
 config TOPOLOGY_FLOOR_SECTOR
     int "Reserved tail sector of the topology counter floor"
     range 3 7
@@ -136,10 +252,25 @@ config TOPOLOGY_FLOOR_SECTOR
     help
       Index in the reserved tail past the FAT32 volume
       (kernel/src/reserved_tail.rs, 8 sectors) of the "KTPF" floor record
-      (crates/core/topology/src/device_record.rs). 0 is the link key, 1 the
-      entropy seed, 2 the device record; 3..7 are free. Change it only to
-      move it off a sector another feature of your build claims, and give
+      (crates/core/topology/src/device_record.rs) and of the "KACC" account
+      record beside it (accounts.rs). 0 is the link key, 1 the entropy seed,
+      2 the device record; 3..7 are free. Change it only to move it off a
+      sector another feature of your build claims, and give
       tools/sign/device_provision.py --topo-sector the same value.
+
+config TOPOLOGY_EARLY_FLOOR
+    bool "Honour a signed early-floor mark (floor_now)"
+    help
+      A signed CAPS.TOM may carry `floor_now = true` beside its `counter`. Where this is on, admitting
+      that file raises the topology counter floor at once, through the one writer of the floors,
+      instead of at boot-good: a topology that withdraws a dangerous grant cannot be rolled back to the
+      one before it by someone with the device in hand, at the price that a file which does not boot
+      leaves the device in safe mode with no way back. Where it is off, the mark is read, ignored and
+      recorded, and the floor rises at boot-good as every floor does.
+
+      The SECURITY level sets the default: on for Hardened, Separation (static) and Confidential, off for
+      General; a value set by hand wins, and a value weaker than the level's default is printed at boot
+      and recorded once.
 
 config BOOT_INI_MAX_KB
     int "Largest CONFIG.INI the boot reads (KiB)"
@@ -377,9 +508,10 @@ config TOPOLOGY_MAX_SWAPS
     default 1
     help
       Size of the swap table (types.rs, MAX_SWAPS): each
-      `[swap.NAME]` row names the partition (1 to 16, the block layer's
-      partition table) that holds a swap area. A partition is used by one row
-      of the swap and volume tables together. More rows are refused.
+      `[swap.NAME]` row names either the partition (1 to 16, the block
+      layer's partition table) that holds a swap area, used by one row of the
+      swap and volume tables together, or a read-write azvol `[volume.NAME]`
+      row, named by one swap row at most. More rows are refused.
 
       Cost: RAM per entry, either ISA.
 
@@ -406,7 +538,8 @@ config TOPOLOGY_MAX_LOGINS
     help
       Size of the login table (types.rs, MAX_LOGINS):
       each `[login.NAME]` row is one account of the SSH server (SSHD): NAME
-      is the user name `ssh` is given, and `ssh_key` lists the ssh-ed25519
+      is the user name `ssh` is given, `id` the account it is for ever
+      (crates/core/topology/src/accounts.rs), and `ssh_key` lists the ssh-ed25519
       public keys (TOPOLOGY_LOGIN_KEYS at most) that log in as it. The rows
       are in the signed topology, so adding a key is a new signed topology
       and not a file on the volume. The kernel shows the rows to the SSH
@@ -656,6 +789,20 @@ config TOPOLOGY_MAX_MODELS
 
       Cost: RAM per entry, either ISA.
 
+config TOPOLOGY_MAX_DEVICE_ALLOW
+    int "[device_allow.NAME] rows (PCI functions let through unconfined) a topology may declare"
+    range 1 16
+    default 2 if HWCLASS_EMBEDDED
+    default 4
+    help
+      Size of the device-allow table (types.rs, MAX_DEVICE_ALLOW): each
+      `[device_allow.NAME]` row names one PCI function, by its vendor and
+      device ids and its route from the root complex, that the DMA setup
+      may leave unconfined where DEVICE_FAIL_CLOSED refuses such a
+      function. More rows are refused.
+
+      Cost: RAM per entry, either ISA.
+
 config TOPOLOGY_MAX_USB_RULES
     int "[usb.NAME] rows (USB authorization rules) a topology may declare"
     range 1 64
@@ -710,3 +857,186 @@ config TOPOLOGY_INLINE_FIELDS_MAX
       MAX_INLINE_FIELDS: how many `key = value` pairs one `{ ... }` grant
       may hold (kind, target, perm, transfer, ops are the five in use). More
       are refused. Cost: parser stack per field, either ISA.
+
+config TOPOLOGY_IMAGE_PATH_MAX
+    int "Longest image path of a task row (bytes)"
+    range 17 160
+    default 96 if USE_DESKTOP || USE_SERVER
+    default 64
+    help
+      MAX_IMAGE_PATH_LEN: the longest `image = "/path"` of a `[task.NAME]`
+      row (topology format minor 5); longer is refused when the topology is
+      read. The component manager receives the path in the introspection
+      view, whose strings stop at 160 bytes, so the range does too. No RAM
+      cost in the topology (the path borrows from the file buffer); the
+      manager keeps one path per component.
+
+config TOPOLOGY_FILLS_MAX
+    int "Deferred rows packages may fill in one boot"
+    range 1 64
+    default 8
+    help
+      FILLS_MAX: how many deferred rows (`install = "deferred"`) the
+      packages applied at one boot may fill. A fill replaces the row in
+      place and keeps the row it replaced so a refused package puts it
+      back, so each takes the size of one row in the topology's table.
+      One more is refused.
+
+config COMPMGR_MAX_COMPONENTS
+    int "Components the component manager keeps" if USERSPACE_COMPMGR
+    range 8 256
+    default 24
+    help
+      tree::MAX_COMPONENTS and builder::MANAGER_CAPS_MAX - 1: the startable
+      rows the manager starts and supervises, and the launch grants its row
+      holds. More startable rows than this are refused at admission. The
+      components view must fit its page allowance for the value chosen
+      (a view that does not fit is not published and the manager ends).
+      The dependency sets are bit vectors of this many bits. The grants
+      must fit MAX_CAPS_PER_TASK.
+
+config COMPMGR_SPAWN_FRAMES
+    int "Frame budget for starting the component manager" if USERSPACE_COMPMGR
+    range 1 65536
+    default 16 if AARCH64_PAGE_64K
+    default 32 if AARCH64_PAGE_16K
+    default 64
+    help
+      Native frames for COMPMGR.ELF's load segments, stack and page tables.
+      The kernel build checks the linked image against this ceiling. The
+      built-in row also reserves the largest components view.
+
+config PROGRAM_MEM_PAGES_MAX
+    int "Largest built-in program row (4 KiB pages, 0 uses installed RAM size)"
+    range 0 4294967295
+    default 0
+    help
+      The build refuses an enabled program whose loadable image, stack,
+      page tables and working allowance together exceed this ceiling.
+
+config WHY_WORK_BLOCKS
+    int "Allocator blocks for WHY.ELF" if USERSPACE_WHY
+    range 0 65536
+    default 12
+    help
+      Each block occupies at least one native page. The allocator block
+      size is USER_ALLOC_BLOCK_KB.
+
+config RG_WORK_PAGES
+    int "RG.ELF regex automata and search buffers (4 KiB working pages)" if USERSPACE_RG
+    range 0 1048576
+    default 1152
+
+config FD_WORK_PAGES
+    int "FD.ELF search heap and worker buffers (4 KiB working pages)" if USERSPACE_FD
+    range 0 1048576
+    default 832
+
+config KIBI_WORK_PAGES
+    int "KIBI.ELF editor rows and heap (4 KiB working pages)" if USERSPACE_KIBI
+    range 0 1048576
+    default 448
+
+config PKGD_WORK_PAGES
+    int "PKGD.ELF TLS handshake heap (4 KiB working pages)" if USERSPACE_PKGD
+    range 0 1048576
+    default 256
+
+config RPCQUIC_WORK_PAGES
+    int "RPCQUIC.ELF QUIC streams and TLS handshake heap (4 KiB working pages)" if USERSPACE_RPCQUIC
+    range 0 1048576
+    default 768
+
+config SSHD_WORK_PAGES
+    int "SSHD.ELF session heap and pipe mappings (4 KiB working pages)" if USERSPACE_SSHD
+    range 0 1048576
+    default 128
+
+config ZENOHD_WORK_PAGES
+    int "ZENOHD.ELF codec heap and link buffers (4 KiB working pages)" if USERSPACE_ZENOHD
+    range 0 1048576
+    default 96
+
+config MCPD_WORK_PAGES
+    int "MCPD.ELF codec heap and proposals (4 KiB working pages)" if USERSPACE_MCPD
+    range 0 1048576
+    default 96
+
+config AUDIOD_WORK_PAGES
+    int "AUDIOD.ELF mappings for stream queues and arenas (4 KiB working pages)" if USERSPACE_AUDIOD
+    range 0 1048576
+    default 144
+
+config LXSRV_WORK_PAGES
+    int "LXSRV.ELF module mappings and host allocator (4 KiB working pages)" if USERSPACE_LXSRV
+    depends on LX_SERVER_SKELETON
+    range 0 1048576
+    default 96
+
+config CAPTEST_WORK_PAGES
+    int "CAPTEST.ELF capability test mappings (4 KiB working pages)" if USERSPACE_CAPTEST
+    range 0 1048576
+    default 480
+
+config HELLOC_WORK_PAGES
+    int "HELLOC.ELF TLS block and libc heap (4 KiB working pages)" if PERSONALITY_LINUX
+    range 0 1048576
+    default 80
+
+config STRESS_RUN
+    bool "Start the stress program at boot"
+    depends on BUILD_TYPE_DEV && INSPECT && INSPECT_ADMIN_PAGES > 0
+    default n
+    help
+      The image starts STRESS.ELF (userspace/tests/stress): memory, a mapped
+      file (STRESS.MAP, which it makes on the volume), process life, rings,
+      calls and futexes raced on every CPU, with what must hold checked after
+      each phase. The stress overlay
+      (config/fragments/overlays/stress.frag) turns it on.
+
+      Cost: one topology row of 16 instances and its memory
+      (STRESS_WORK_PAGES each). None when off.
+
+config STRESS_PHASES
+    int "Phases of a stress run (bit mask)" if STRESS_RUN
+    range 1 31
+    default 31
+    help
+      1: map, 2: lent, 4: life, 8: ring, 16: calls. The program's first
+      argument chooses them by name instead.
+
+      Cost: none.
+
+config STRESS_SECONDS
+    int "Length of a stress run (seconds)" if STRESS_RUN
+    range 1 604800
+    default 40
+    help
+      Shared in equal parts by the phases.
+
+      Cost: none.
+
+config STRESS_SEED
+    int "Seed of a stress run" if STRESS_RUN
+    range 0 2147483647
+    default 1
+    help
+      The run prints it, and the same seed makes the same choices again.
+
+      Cost: none.
+
+config STRESS_WORK_PAGES
+    int "STRESS.ELF working memory (4 KiB pages)" if STRESS_RUN
+    range 320 1048576
+    default 640
+    help
+      What each process of a run maps beyond its image: three threads with
+      mappings of up to 24 pages of the kernel's page size.
+
+      Cost: none; memory admission counts it once for each instance.
+
+config LXTHR_WORK_PAGES
+    int "LXTHR.ELF thread stacks and libc heap (4 KiB working pages)" if USERSPACE_LXTHR
+    depends on PERSONALITY_LINUX
+    range 0 1048576
+    default 320

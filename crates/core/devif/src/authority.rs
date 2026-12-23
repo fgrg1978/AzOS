@@ -3,6 +3,7 @@
 //! The engine parses its link; the kernel extension checks and answers each frame.
 
 use crate::outcome::Out;
+use crate::stop::StopTaken;
 use azos_idl::azos_interface;
 
 pub const AUTHORITY_ID: u32 = 0x4155_5448;
@@ -31,8 +32,8 @@ pub fn put_bytes(words: &[u64; PUT_WORDS]) -> [u8; PUT_BYTES] {
     out
 }
 
-/// Stage the payload in [`PUT_BYTES`] chunks before submitting the frame. Return the first refusal.
-pub fn submit<A: AuthorityCall + ?Sized>(a: &mut A, kind: u8, payload: &[u8]) -> Result<(), u32> {
+/// Stage the payload in [`PUT_BYTES`] chunks before submitting the frame. Return what the frame did, or the first refusal.
+pub fn submit<A: AuthorityCall + ?Sized>(a: &mut A, kind: u8, payload: &[u8]) -> Result<StopTaken, u32> {
     if payload.len() > AUTHORITY_PAYLOAD_BYTES {
         return Err(crate::outcome::BAD_ARGUMENT);
     }
@@ -42,7 +43,7 @@ pub fn submit<A: AuthorityCall + ?Sized>(a: &mut A, kind: u8, payload: &[u8]) ->
     crate::outcome::served(a.frame(kind as u32, payload.len() as u32))
 }
 
-#[azos_interface(id = 0x4155_5448, level = 1)]
+#[azos_interface(id = 0x4155_5448, level = 2)]
 pub trait Authority {
     /// Stage [`PUT_BYTES`] at a byte offset below [`AUTHORITY_PAYLOAD_BYTES`] and divisible by [`PUT_BYTES`].
     /// Needs `WRITE`. Invalid offsets return `BAD_ARGUMENT`, and slots held by other tasks can cause `NO_RESOURCE`.
@@ -52,8 +53,9 @@ pub trait Authority {
     fn put(&mut self, offset: u32, words: [u64; PUT_WORDS]) -> Out<()>;
     /// Submit the protocol type byte `kind` and first `len` staged bytes, then clear the stage. Oversize is `BAD_ARGUMENT`.
     /// Needs `WRITE` without containment. `OK` includes recorded refusals, and `UNSUPPORTED` means no extension answers.
+    /// The value says what a stop frame did, and is [`StopTaken::NotTaken`] for every other kind.
     #[on_failure(escalate)]
     #[deadline_ns = 5_000_000]
     #[budget_us = 1_000]
-    fn frame(&mut self, kind: u32, len: u32) -> Out<()>;
+    fn frame(&mut self, kind: u32, len: u32) -> Out<StopTaken>;
 }

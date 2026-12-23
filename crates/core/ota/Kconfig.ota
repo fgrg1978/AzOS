@@ -52,7 +52,10 @@ config OTA_LOADER_ATTESTS_SLOT
       not confirmed, the kernel-only receive refuses, and on a build that
       enforces secure boot the boot is refused like a bad signature (steered
       to the recovery slot). Off, a boot with no such argument takes BOOTMETA's
-      slot, which is what a QEMU `-kernel` boot has. Board images start it on.
+      slot in a BUILD_TYPE_DEV build, which is what a QEMU `-kernel` boot has;
+      in any other build the slot is unknown, so the boot is never confirmed,
+      no floor rises and no update is accepted, and SECURE_BOOT_ENFORCED
+      refuses it. Board images start it on.
 
 config IMAGE_TRUST_LOADER
     bool "The loader vouches for the kernel image (no slot image check)"
@@ -90,7 +93,7 @@ config KEY_ROTATION
     # cargo-feature: key-rotation
     bool "Update key rotation and revocation (a key set with a key epoch)"
     depends on BOOT_SLOTS && OTA_SIG_MANDATORY
-    default y if !BUILD_TYPE_DEV && (PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE || PRESET_GATEWAY || PRESET_IOT_HMI || PRESET_WEARABLE)
+    default y if !BUILD_TYPE_DEV || !SECURITY_GENERAL
     default n
     help
       Off, the update key (tools/keys/prod_pub.bin, embedded at build time)
@@ -105,13 +108,14 @@ config KEY_ROTATION
       ROOT_PUBKEY_PATH or tools/keys/root_pub.bin; none embedded, no record is
       accepted), carries the next sequence number, and cannot leave the set with
       no verifying key. The chain is kept in two mirrors (/KEYSET.A, /KEYSET.B), a record
-      always written whole to the one not in use, so a power cut loses at most
-      that record. A record that would retire the key the recovery slot
+      written whole to the one not in use and, once that is durable and reads
+      back, to the other. A power cut loses at most that record, and either
+      mirror alone holds every record applied. A record that would retire the key the recovery slot
       (KERN_R.SIG) is signed with is refused: re-sign recovery first. The
       floor and the last record's number are also held in BOOTMETA (min_key_epoch, min_key_seq,
       raise-only), so a chain cut from the volume does not bring a retired key
-      back; like the BOOTMETA epoch floor it is CRC-only, and the TPM backend
-      does not carry it. Every record accepted or refused is a `key-rotation`
+      back; like the BOOTMETA epoch floor it is CRC-only unless the TPM NV
+      floor backend (below) holds it too. Every record accepted or refused is a `key-rotation`
       decision record. A compromised update key cannot change the set; it
       signs updates until the root revokes it.
       Wired for the update key only: kernel images, update manifests,
@@ -125,11 +129,17 @@ config KEY_ROTATION
       switch (it follows the set) then refuses; the topology, package and index keys are
       separate. The recovery slot is signed by the key it was flashed with:
       re-sign it before raising the floor above that key's epoch.
-      The release builds of the presets whose units sit in a fleet or out of
-      reach (robot, industrial, automotive, gateway, IoT/HMI, wearable) start
-      it on, because a reflash of every unit is what it avoids; a development
-      build and the other presets leave it off. Cost off: none. On: the key
-      set (KEY_SET_MAX entries) and its record parser.
+      A release build with A/B slots starts it on whatever the preset, because
+      a reflash of every unit is what it avoids; so does every posture above
+      General, a development build included; a General development build leaves
+      it off, and a build without slots (OTA_SIG_MANDATORY needs BOOT_SLOTS) has
+      no set to rotate. A release image with it on is refused when
+      ROOT_PUBKEY_PATH (or tools/keys/root_pub.bin) is missing, zero or a test
+      or other role's key: a rotation nobody can sign is not a rotation.
+      Revocation is as durable as the floor that holds it (see the floor
+      backend below): where only BOOTMETA holds it, whoever writes the volume
+      can put an older record back, and the boot records that.
+      Cost off: none. On: the key set (KEY_SET_MAX entries) and its record parser.
 
 config KEY_SET_MAX
     int "Keys the update key set holds (live and revoked)" if KEY_ROTATION
@@ -145,6 +155,7 @@ config KEY_SET_MAX
 
 choice
     prompt "OTA anti-rollback floor (min_sec_epoch) backend"
+    default OTA_FLOOR_TPM_NV if TPM && KEY_ROTATION && (!BUILD_TYPE_DEV || !SECURITY_GENERAL)
     default OTA_FLOOR_BOOTMETA
     help
       Where the epoch floor of the whole-system update is held. A manifest
@@ -157,16 +168,36 @@ choice
       the volume (it is exported over USB mass storage) can write an older
       record back and lower the floor, and the signature check is then the
       only gate left. TPM NV: the floor is also an 8-byte bit field NV
-      index of the TPM, defined once, that the TPM only lets rise; the
-      floor in force is the higher of the two, so replacing BOOTMETA no
-      longer lowers it. With KEY_ROTATION the key set's epoch, module
-      epoch and sequence floors are held the same way, each in its own
-      index, and a record past 64 is refused. The password is derived
-      from public inputs (crates/core/ota/src/floor.rs): it can raise a
-      floor, never lower it. With no TPM found, or one that fails,
-      BOOTMETA's floors hold alone and the boot says so. (A replay-protected eMMC partition, RPMB, is the
-      other hardware floor this choice has a place for; none is
-      implemented.)
+      index of the TPM that the TPM only lets rise; the floor in force is
+      the higher of the two, so replacing BOOTMETA no longer lowers it.
+      With KEY_ROTATION the key set's epoch, module epoch and sequence
+      floors are held the same way, each in its own index, and a record
+      past 64 is refused.
+
+      Each index is in the owner hierarchy with an empty auth value, and
+      only a policy writes it: NV_SetBits while the PCRs of
+      KEYSTORE_TPM_NV_PCRS hold the values of this boot's measured
+      loader. Software that boots the same loader can raise a floor,
+      never lower it; the kernel reads each raise back because the
+      TPM's answer to it is not authenticated. The indexes are defined
+      only when PCR 4 is among those PCRs, the loader extended it and the
+      image declares a measured boot chain (KEYSTORE_TPM_CHAIN);
+      without that (QEMU, firmware that does not measure) no TPM floor
+      exists and the boot records it. Whoever sends owner commands can undefine an index and
+      define it again at zero, so the TPM floor stands beside
+      BOOTMETA's, never alone, unless the platform provisioned it. A
+      change of a bound PCR (a loader update, or a kernel update on a
+      chained board) leaves an index the kernel no longer recognises:
+      BOOTMETA's floor holds and the index needs provisioning again
+      (Documentation/update.md). With no TPM found,
+      or one that fails, BOOTMETA's floors hold alone and the boot says
+      so. A release build with KEY_ROTATION and a TPM starts on TPM NV;
+      without a TPM in the configuration (embedded classes) the floor stays
+      in BOOTMETA, and with KEY_ROTATION the boot then records
+      `key floor: bootmeta-only` (a hardening-fallback decision, subject 16),
+      so revocation there is not irreversible against someone who writes the
+      volume. (A replay-protected eMMC partition, RPMB, is the other
+      hardware floor this choice has a place for; none is implemented.)
 
     config OTA_FLOOR_BOOTMETA
         bool "BOOTMETA: the FAT volume's boot record only"
@@ -174,6 +205,18 @@ choice
         bool "TPM NV: BOOTMETA and a TPM NV index, the higher wins"
         depends on TPM
 endchoice
+
+config OTA_BLANK_BOOT_RECORD
+    bool "Development: a volume with no boot record is a new one"
+    depends on BUILD_TYPE_DEV
+    default y if SECURITY_GENERAL
+    default n
+    help
+      A volume says it is new with `factory=1` in its BOOTMETA; without a
+      BOOTMETA the record is lost, no update is accepted and no floor rises.
+      y: a volume with no BOOTMETA at all counts as new too, for volumes made
+      by hand. n: it does not, as in a release build. Every volume `make`
+      writes carries the mark. Cost: none.
 
 config OTA_PLATFORM
     int "OTA: the platform ID an update for this image carries"
@@ -196,12 +239,33 @@ config OTA_BOOT_GOOD_DELAY_S
     help
       How long the machine runs after boot before sys-wdt confirms the slot
       (`ota_mark_boot_good`, which clears the unconfirmed-boot count). A
-      boot that panics, hangs or resets inside this time is not confirmed
+      boot missing a required startup component stays unconfirmed. A boot
+      that panics, hangs or resets inside this time is not confirmed
       and falls back after OTA_DEFAULT_MAX_BOOT_ATTEMPTS boots. A longer
       delay tests the new image under more of its own workload before it
       is trusted; the gate's OTA rows wait this long plus a margin.
 
       Cost: none (one compare in the sys-wdt pass).
+
+config OTA_BOOT_GOOD_STEADY_S
+    int "Seconds a required component runs without a restart before the boot is confirmed"
+    range 1 3600
+    default 10 if BUILD_TYPE_DEV
+    default 120 if CONTROL_DOMAIN
+    default 60
+    help
+      A boot is confirmed only when the component manager and every row the
+      topology marks `required` have run this long since their last start
+      (a required one-shot program that ended with success counts at
+      once). Each restart starts the time again, so a component in a crash
+      loop never confirms a boot, and the anti-rollback floors, which no
+      later failure takes back, stay down. Counted beside
+      OTA_BOOT_GOOD_DELAY_S, not after it: a component that started early
+      costs no extra wait. Robots, industrial controllers and vehicles
+      start on the longest time, because their way back from a bad update
+      is a person beside the machine; a development build on the shortest.
+
+      Cost: one timestamp per topology row.
 
 config OTA_MAX_IMAGE_SIZE_MB
     int "Maximum OTA image size (MiB)"

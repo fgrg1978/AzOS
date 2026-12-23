@@ -6,7 +6,7 @@
   1. a zig other than the pinned release is refused before it compiles anything;
   2. the pinned zig is called with -ffile-prefix-map for the repository, and SOURCE_DATE_EPOCH is
      exported (a value the caller set is kept);
-  3. this holds for busybox_cc.sh, relibc_cc.sh and `relibc_build.sh cc` alike.
+  3. this holds for zig_cc.sh, relibc_cc.sh and `relibc_build.sh cc` alike.
 
     python3 tools/build/test_zig_repro.py      (exit 0 = all pass)
 """
@@ -33,8 +33,8 @@ def callers(tmp):
         os.makedirs(os.path.join(out, d))
     open(os.path.join(out, "riscv64/lib/libc.a"), "w").close()
     return {
-        "busybox_cc": (["bash", os.path.join(HERE, "busybox_cc.sh"), "-c", "x.c"],
-                       {"BUSYBOX_ZIG": None, "BUSYBOX_ZIG_TARGET": "riscv64-linux-musl"}),
+        "zig_cc": (["bash", os.path.join(HERE, "zig_cc.sh"), "-c", "x.c"],
+                   {"ZIG_CC": None, "ZIG_CC_TARGET": "riscv64-linux-musl"}),
         "relibc_cc": (["bash", os.path.join(HERE, "relibc_cc.sh"), "-c", "x.c"],
                       {"RELIBC_ZIG": None, "AZOS_ISA": "riscv64"}),
         "relibc_build cc": (["bash", os.path.join(HERE, "relibc_build.sh"), "cc", "riscv64", os.path.join(tmp, "o.elf"), "x.c"],

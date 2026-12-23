@@ -5,7 +5,7 @@
 
 use crate::world::*;
 use azos_abi::cap::CapPerms;
-use azos_abi::ipc_msg::{CapDesc, MsgDesc, CAP_MODE_DUP};
+use azos_abi::ipc_msg::{CapDesc, MsgDesc, CAP_MODE_DUP, LABEL_REMOTE, LABEL_SYSTEM};
 use azos_crypto::noise::StaticSecret;
 use azos_decision::{ProvenanceRecord, Rule};
 use azos_idl::{header_id, Cap, IdlError};
@@ -53,6 +53,36 @@ fn a_call_crosses_as_the_stub_made_it_and_comes_back() {
     assert_eq!((svc.reads, svc.counter, svc.fired), (1, 7, 3), "each ran once");
     // Reached through a warrant, and the session is the badge.
     assert!(w.b.st.borrow().calls.iter().all(|c| c.badge != 0));
+}
+
+/// **Canary.** Remove either ingress setter: the request or reply loses its label.
+#[test]
+fn remote_data_carries_label_remote() {
+    let w = up();
+    let mut msg = raw_req(ProbeIdl::ID, ProbeIdl::OP_READ, &[21]);
+    w.borrow_mut().call_a(&mut msg);
+    assert_eq!(msg.words[0], 0);
+    assert_eq!(msg.label, LABEL_REMOTE);
+    assert_eq!(w.borrow().b.st.borrow().calls[0].label, LABEL_REMOTE);
+
+    // A refusal generated locally never crossed a node boundary.
+    let mut local = raw_req(ProbeIdl::ID, ProbeIdl::OP_READ, &[21]);
+    World::new().call_a(&mut local);
+    assert_eq!(local.label, 0);
+}
+
+/// **Canary.** Trust the caller's label instead of stamping the received descriptor.
+#[test]
+fn caller_cannot_clear_label_remote() {
+    let w = up();
+    for label in [0, LABEL_SYSTEM, LABEL_REMOTE] {
+        let mut msg = raw_req(ProbeIdl::ID, ProbeIdl::OP_READ, &[7]);
+        msg.label = label;
+        w.borrow_mut().call_a(&mut msg);
+        assert_eq!(msg.words[0], 0);
+        assert_eq!(msg.label, LABEL_REMOTE);
+    }
+    assert!(w.borrow().b.st.borrow().calls.iter().all(|c| c.label == LABEL_REMOTE));
 }
 
 /// **Canary.** Drop the `self.cfg.node >= peer` test of `connect`: both dial and the Hello count of B goes non-zero.
@@ -182,7 +212,7 @@ fn a_broken_session_revokes_everything_minted_over_it() {
         let w = w.borrow();
         let b = w.b.st.borrow();
         assert_eq!(b.warrants().len(), 1);
-        let derived_mems: Vec<u32> = b.mems().into_iter().filter(|m| matches!(b.objs[m], Obj::Mem { parent: Some(_), .. }) || true).collect();
+        let derived_mems: Vec<azos_abi::cap::HandleWord> = b.mems().into_iter().filter(|m| matches!(b.objs[m], Obj::Mem { parent: Some(_), .. }) || true).collect();
         assert!(derived_mems.len() >= 2, "the re-minted pages and the copy lent to the service: {derived_mems:?}");
         assert!(w.a.st.borrow().objs.contains_key(&fetched), "A holds the object re-minted from the reply");
         (b.warrants(), derived_mems)
@@ -211,8 +241,8 @@ fn a_broken_session_revokes_everything_minted_over_it() {
         assert_eq!((ra.len(), rb.len()), (1, 1));
         assert_eq!((ra[0].session_id, rb[0].session_id), (id as u64, id as u64));
         assert_eq!((ra[0].node_id, rb[0].node_id), (B, A), "each names the other");
-        assert!(rb[0].n[2] >= 2, "B revoked its warrant and the pages: {:?}", rb[0].n);
-        assert_eq!(ra[0].n[2], 1, "A revoked the object it had re-minted");
+        assert!(rb[0].n[1] >= 2, "B revoked its warrant and the pages: {:?}", rb[0].n);
+        assert_eq!(ra[0].n[1], 1, "A revoked the object it had re-minted");
     }
 
     // The link heals. A new session comes up, and the old warrant stays dead.
@@ -413,6 +443,22 @@ fn memobj_pages_move_across_and_are_reminted() {
     assert_eq!(seen.flags, 0, "no flag the kernel would refuse");
 }
 
+/// A MOVE entry written with `CAP_MODE_SAME_RIGHTS` (the IDL writer's form, rights 0) crosses like any MOVE.
+/// Mutation: the request check in `begin` compares `c.mode` with `CAP_MODE_MOVE` without masking the bit: the call is refused and the status goes red.
+#[test]
+fn same_rights_move_crosses() {
+    let w = up();
+    let mem = w.borrow_mut().a_mem(vec![7; 4096]);
+    let mut m = raw_req(ProbeIdl::ID, ProbeIdl::OP_STORE, &[]);
+    m.n_caps = 1;
+    m.caps[0] = dup_cap(mem);
+    m.caps[0].mode |= azos_abi::ipc_msg::CAP_MODE_SAME_RIGHTS;
+    m.caps[0].rights = 0;
+    w.borrow_mut().call_a(&mut m);
+    assert_eq!(m.words[0], 0);
+    assert_eq!(w.borrow().b.svc.borrow().stored, [vec![7u8; 4096]]);
+}
+
 /// Re-minted for the caller as a DUP entry that lapses, holding the bytes the far service lent.
 #[test]
 fn a_reply_object_is_reminted_for_the_caller() {
@@ -425,7 +471,7 @@ fn a_reply_object_is_reminted_for_the_caller() {
     let w = w.borrow();
     let a = w.a.st.borrow();
     assert_eq!(c.expiry_ns, a.now() + 10_000 * MS);
-    match &a.objs[&c.handle] {
+    match &a.objs[&c.handle_word().unwrap()] {
         Obj::Mem { data, .. } => {
             assert!(data[..5000].iter().all(|&b| b == 0x5A), "the bytes the far service lent");
             assert!(data[5000..].iter().all(|&b| b == 0), "the rest of the page is zero");
@@ -446,7 +492,7 @@ fn only_a_memobj_crosses() {
     let mem = w.borrow_mut().a_mem(vec![1; 4096]);
     let mut m = raw_req(ProbeIdl::ID, ProbeIdl::OP_STORE, &[]);
     m.n_caps = 1;
-    m.caps[0] = CapDesc { handle: mem, mode: CAP_MODE_DUP, _pad: 0, rights: 0, expiry_ns: 0 };
+    m.caps[0] = CapDesc { handle: mem as u64, mode: CAP_MODE_DUP, _pad: 0, rights: 3, _pad2: 0, expiry_ns: 0 };
     w.borrow_mut().call_a(&mut m);
     assert_eq!(m.words[0], IdlError::Refused.status());
     assert_eq!(w.borrow().sent(A, Kind::Req), 0);
@@ -606,6 +652,32 @@ fn a_busy_server_refuses_a_second_call() {
         azos_rpc::Started::Done(d) => assert_eq!(d.words[0], IdlError::Refused.status()),
         _ => panic!("a second call went out"),
     }
+}
+
+/// A header is the caller's own word: through the proxy of another service, or with no endpoint named, it opens nothing and
+/// the capabilities that came with it are closed.
+#[test]
+fn proxy_endpoint_binds_the_service() {
+    const PROBE: u64 = 1 << 32 | 7;
+    const OTHER: u64 = 1 << 32 | 8;
+    let mut w = World::new();
+    w.establish();
+    for (endpoint, proxies) in [(OTHER, [PROBE]), (0, [PROBE]), (0, [0])] {
+        let mem = w.a_mem(vec![1; 4096]);
+        let mut m = raw_req(ProbeIdl::ID, ProbeIdl::OP_READ, &[1]);
+        m.n_caps = 1;
+        m.caps[0] = dup_cap(mem);
+        m.endpoint = endpoint;
+        w.a.st.borrow_mut().closed.clear();
+        match w.a.rpc.begin_through(&m, 1, &proxies) {
+            azos_rpc::Started::Done(d) => assert_eq!(d.words[0], IdlError::BadInterface.status(), "{endpoint:#x}"),
+            _ => panic!("a call went out through {endpoint:#x}"),
+        }
+        assert_eq!(w.a.st.borrow().closed, [mem], "{endpoint:#x}");
+    }
+    let mut m = raw_req(ProbeIdl::ID, ProbeIdl::OP_READ, &[1]);
+    m.endpoint = PROBE;
+    assert!(matches!(w.a.rpc.begin_through(&m, 1, &[PROBE]), azos_rpc::Started::Pending(_)));
 }
 
 /// Ticks and frames until quiet, for a world whose session never comes up.
@@ -1030,7 +1102,7 @@ fn eviction_of_reminted_objects_spares_the_one_that_never_lapses() {
         w.borrow_mut().call_a(&mut m);
         assert_eq!(m.words[0], 0);
     };
-    let roots = |w: &RefCell<World>| -> Vec<u32> {
+    let roots = |w: &RefCell<World>| -> Vec<azos_abi::cap::HandleWord> {
         let wb = w.borrow();
         let b = wb.b.st.borrow();
         b.mems().into_iter().filter(|h| matches!(b.objs[h], Obj::Mem { parent: None, .. })).collect()

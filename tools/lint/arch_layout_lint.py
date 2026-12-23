@@ -53,7 +53,7 @@ DIRS = {
 REQUIRED = {
     "arch": (
         "api_impl", "cache", "cpu", "ext", "firmware", "fork_regs", "fp", "irq",
-        "lat_hook", "mmu", "platform_impl", "pmu", "seed", "smp", "spin", "timer", "tlb",
+        "lat_hook", "lines", "mmu", "platform_impl", "pmu", "seed", "smp", "spin", "timer", "tlb",
         "trap", "user_fp",
     ),
     "entry": (

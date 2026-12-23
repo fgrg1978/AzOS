@@ -32,6 +32,12 @@ cpu_budget_max_pct  = 100
 policy              = \"edf\"
 admission_control   = true
 priority_range      = [0, 11]
+
+[class.rt_fifo]
+cpu_budget_min_pct  = 5
+cpu_budget_max_pct  = 100
+policy              = \"fifo\"
+priority_range      = [0, 11]
 ";
 
 fn topo(caps: &'static str) -> Result<Topology<'static>, ParseError> {
@@ -90,6 +96,20 @@ fn a_constrained_set_under_full_utilisation_is_refused_naming_its_row() {
     let levels = DeadlineRefusal::Levels { task: 7, cpu: 0, level: 3, failing_level: 4 };
     assert_eq!(levels.record_row(), 8);
     assert!(levels.record_row() >> 32 == 0, "a boot record must not read as a run-time refusal");
+}
+
+/// Admitted means placed: three 60 % rows are 180 % of two CPUs' 200 %, but no partition holds them, so they are refused and the row that
+/// did not fit is named. Two of them are placed, one per CPU.
+///
+/// Mutation: admit on the sum of the densities over all CPUs.
+#[test]
+fn unplaceable_set_is_refused() {
+    let row = |n: &str| task(n, "rt", "period_us = 10000\nruntime_us = 6000");
+    let three = topo(leak(row("a") + &row("b") + &row("c"))).unwrap();
+    assert!(matches!(three.deadline_admission(2, LevelOrder::Edf), Err(AdmissionError::Deadline(DeadlineRefusal::NoCpuFits { task: 2 }))));
+    let two = topo(leak(row("a") + &row("b"))).unwrap();
+    let r = two.deadline_admission(2, LevelOrder::Edf).expect("one per CPU");
+    assert_eq!((r.cpu_of(0), r.cpu_of(1)), (Some(0), Some(1)));
 }
 
 #[test]
@@ -264,7 +284,7 @@ fn band_entry_needs_an_admitted_profile_and_locked_memory() {
 
 /// Topology admission refuses a profiled band row that is not locked, and
 /// names it; the same row locked, or outside the band, or without a
-/// profile, is admitted.
+/// profile in a class that promises none, is admitted.
 #[test]
 fn a_profiled_band_row_without_locked_memory_is_refused_at_admission() {
     let p = "period_us = 10000\nruntime_us = 1000\ncpu_mask = 1";
@@ -278,7 +298,7 @@ fn a_profiled_band_row_without_locked_memory_is_refused_at_admission() {
     assert_eq!(t.admission_check(), Ok(()));
     // In the band without a profile: admitted (a ring-3 task named after
     // it is floored at spawn instead).
-    let t = topo(leak(task_unlocked("plain", "rt", 4, ""))).unwrap();
+    let t = topo(leak(task_unlocked("plain", "rt_fifo", 4, ""))).unwrap();
     assert_eq!(t.admission_check(), Ok(()));
     assert_eq!(t.row_band_entry(0), azos_topology::BandEntry::NoReservation);
 }
@@ -370,4 +390,40 @@ fn the_same_set_at_one_level_is_admitted_at_boot() {
     let r = t.deadline_admission(1, LevelOrder::Edf).expect("one level, 75 % of one CPU");
     assert_eq!(r.placed, 2);
     assert_eq!(r.cpu_load_ppm[0], 750_000);
+}
+
+/// EDF orders by deadline, and only a profile gives one. The class decides, not its name. Canary `edf-noprofile-canary`.
+#[test]
+fn unprofiled_edf_row_is_refused() {
+    let load = |class: &str, policy: &str, admission: &str, profile: &str| {
+        let sched = format!("[class.{class}]\ncpu_budget_min_pct = 10\ncpu_budget_max_pct = 60\npolicy = \"{policy}\"\n{admission}priority_range = [12, 15]\n");
+        let mut t = Topology::empty();
+        parse_sched(leak(sched).as_bytes(), &mut t).unwrap();
+        parse_sched(SCHED, &mut t).unwrap();
+        let caps = task_unlocked("fair", "best_effort", 20, "") + &task_unlocked("srv", class, 15, profile);
+        parse_caps(leak(caps).as_bytes(), &mut t).unwrap();
+        t
+    };
+    let refused = Err(AdmissionError::Deadline(DeadlineRefusal::EdfWithoutProfile { task: 1 }));
+    for class in ["hard_rt", "safety_critical", "my_loop"] {
+        // With and without the key that asks for the analysis: it defaults to false.
+        for admission in ["admission_control = true\n", ""] {
+            let bare = load(class, "edf", admission, "");
+            assert_eq!(bare.admission_check(), refused, "{class} at install");
+            assert_eq!(bare.deadline_admission(4, LevelOrder::Edf).map(|_| ()), refused, "{class} at boot, on the CPUs there are");
+            assert_eq!(load(class, "edf", admission, "period_us = 5000\nruntime_us = 1500").admission_check(), Ok(()));
+        }
+        assert_eq!(load(class, "fair", "", "").admission_check(), Ok(()), "{class}: a fair class promises no deadline");
+    }
+    assert_eq!(DeadlineRefusal::EdfWithoutProfile { task: 1 }.record_row(), 2);
+}
+
+/// Of this build's rows.
+#[test]
+fn edf_builtins_have_profiles() {
+    let t = azos_topology::default_minimal();
+    for r in t.tasks() {
+        let c = t.find_class(&r.class_name).expect("a declared class");
+        assert!(c.policy != azos_topology::PolicyKind::Edf || r.profile.is_declared(), "{} is {} and holds no reservation", r.name.as_str(), c.name.as_str());
+    }
 }

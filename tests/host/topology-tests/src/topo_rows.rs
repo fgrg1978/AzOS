@@ -60,7 +60,7 @@ pub(crate) fn round_trip(t: &Topology<'_>) -> Option<&'static str> {
     emit_sched(t, &mut sched).expect("emit SCHED.TOM");
     let mut caps = String::new();
     emit_caps(t, &Binding::default(), &mut caps).expect("emit CAPS.TOM");
-    assert!(caps.contains(&format!("format = {EMIT_FORMAT}")), "{caps}");
+    assert!(caps.contains(&format!("format = \"{EMIT_FORMAT}.")), "{caps}");
     let (back, r) = parse_with(&sched, &caps);
     assert_eq!(r, Ok(()), "the emitted file parses back:\n{caps}");
     first_difference(t, &back)
@@ -545,7 +545,7 @@ fn a_peer_class_pins_noise_keys() {
     assert!(p.noise_pks().is_empty() && p.noise_pk_of(2).is_none());
     assert_eq!(round_trip(&t), None);
     // A node key pins the service, not an image: in the current minor a measurement is refused.
-    let current = leak(format!("format = 1\nformat_minor = {}\n{}", azos_topology::parser::CAPS_FORMAT_MINOR, peer(&format!("measurement = \"{PK1}\"\n"))));
+    let current = leak(format!("format = \"1.{}\"\n{}", azos_topology::parser::CAPS_FORMAT_MINOR, peer(&format!("measurement = \"{PK1}\"\n"))));
     assert_eq!(parse_with(SCHED, current).1, Err(ParseError::UnknownField));
 }
 
@@ -952,6 +952,53 @@ fn a_clock_row_declares_the_ptp_domain_and_the_tai_table() {
     assert!(!t.clock().is_declared() && t.clock().leaps().is_empty());
 }
 
+const GM_A: &str = "a1a1a1a1a1a1a1a1";
+const GM_B: &str = "b2b2b2b2b2b2b2b2";
+
+#[test]
+fn clock_row_names_ptp_masters() {
+    let body: &'static str = Box::leak(format!("[clock]\nptp_domain = 24\nmasters = [\"{GM_A}\", \"{GM_B}\"]\ntrusted = [\"{GM_A}\"]\n").into_boxed_str());
+    let t = ok(body);
+    assert_eq!(t.clock().masters(), &[[0xa1; 8], [0xb2; 8]]);
+    assert_eq!(t.clock().trusted(), &[[0xa1; 8]]);
+    assert!(t.clock().pins_masters());
+    assert_eq!(round_trip(&t), None);
+    // `trusted` alone: any master may be followed, one is trusted. `masters` alone pins nothing.
+    let only: &'static str = Box::leak(format!("[clock]\nptp_domain = 1\ntrusted = [\"{GM_A}\"]\n").into_boxed_str());
+    let t = ok(only);
+    assert!(t.clock().masters().is_empty() && t.clock().pins_masters());
+    assert_eq!(round_trip(&t), None);
+    let listed: &'static str = Box::leak(format!("[clock]\nptp_domain = 1\nmasters = [\"{GM_B}\"]\n").into_boxed_str());
+    assert!(!ok(listed).clock().pins_masters());
+    assert!(!ok(CLOCK).clock().pins_masters() && ok(CLOCK).clock().masters().is_empty(), "no list, no pin");
+    assert!(ok("[clock]\nptp_domain = 1\nmasters = []\n").clock().masters().is_empty());
+}
+
+#[test]
+fn bad_master_list_refused() {
+    let bad_row = ParseError::Admission(AdmissionError::BadRow(RowKind::Clock));
+    let nine = vec![format!("\"{GM_A}\""); azos_topology::CLOCK_IDENTITIES + 1].join(", ");
+    let distinct: Vec<String> = (1..=azos_topology::CLOCK_IDENTITIES + 1).map(|i| format!("\"{:016x}\"", i)).collect();
+    for (body, want) in [
+        (format!("[clock]\nleaps = [\"5:1\"]\nmasters = [\"{GM_A}\"]\n"), bad_row),
+        (format!("[clock]\nptp_domain = 1\nmasters = [\"0000000000000000\"]\n"), bad_row),
+        (format!("[clock]\nptp_domain = 1\ntrusted = [\"0000000000000000\"]\n"), bad_row),
+        (format!("[clock]\nptp_domain = 1\nmasters = [\"{GM_A}\", \"{GM_A}\"]\n"), bad_row),
+        (format!("[clock]\nptp_domain = 1\nmasters = [\"{GM_A}\"]\ntrusted = [\"{GM_B}\"]\n"), bad_row),
+        (format!("[clock]\nptp_domain = 1\nmasters = [{nine}]\n"), bad_row),
+        (format!("[clock]\nptp_domain = 1\ntrusted = [{}]\n", distinct.join(", ")), bad_row),
+        ("[clock]\nptp_domain = 1\nmasters = [\"a1a1a1a1a1a1a1a\"]\n".to_string(), ParseError::BadValue),
+        ("[clock]\nptp_domain = 1\nmasters = [\"a1a1a1a1a1a1a1a1a\"]\n".to_string(), ParseError::NameTooLong),
+        ("[clock]\nptp_domain = 1\nmasters = [\"g1a1a1a1a1a1a1a1\"]\n".to_string(), ParseError::BadValue),
+        (format!("[clock]\nptp_domain = 1\nmasters = {GM_A}\n"), ParseError::BadValue),
+        (format!("[clock]\nptp_domain = 1\nmasters = [\"{GM_A}\"]\nmasters = [\"{GM_A}\"]\n"), ParseError::BadValue),
+        (format!("[clock]\nptp_domain = 1\ntrusted = [\"{GM_A}\"]\ntrusted = [\"{GM_A}\"]\n"), ParseError::BadValue),
+    ] {
+        let body: &'static str = Box::leak(body.into_boxed_str());
+        assert_eq!(refused(body), want, "{body}");
+    }
+}
+
 #[test]
 fn a_malformed_clock_row_is_refused() {
     let bad_row = ParseError::Admission(AdmissionError::BadRow(RowKind::Clock));
@@ -1059,6 +1106,90 @@ fn a_malformed_swap_row_is_refused() {
     }
     let many: String = (0..azos_topology::MAX_SWAPS + 1).map(|i| format!("[swap.s{i}]\npartition = {}\n", i + 1)).collect();
     assert_eq!(refused(&many), dup_row, "one past the table");
+}
+
+const DATA: &str = "[volume.data]\npartition = 2\nmount = \"/data\"\n";
+const OTHER: &str = "[volume.other]\npartition = 3\nmount = \"/other\"\n";
+
+/// The volume form: the swap row names a volume row, before or after it in
+/// the file, and leaves that row's partition to it.
+#[test]
+fn swap_row_on_a_volume() {
+    let t = ok(&format!("[swap.main]\nvolume = \"data\"\n{DATA}"));
+    let s = &t.swaps()[0];
+    assert_eq!((s.partition, s.volume.as_str()), (0, "data"));
+    assert_eq!(t.swap_volume(s).map(|v| (v.name.as_str(), v.partition)), Some(("data", 2)));
+    assert_eq!(t.admission_check(), Ok(()));
+    assert_eq!(round_trip(&t), None);
+    let after = ok(&format!("{DATA}[swap.main]\nvolume = \"data\"\n"));
+    assert_eq!(after.admission_check(), Ok(()));
+    let mixed = format!("[swap.a]\nvolume = \"data\"\n[swap.b]\nvolume = \"other\"\n[swap.c]\npartition = 4\n{DATA}{OTHER}");
+    if azos_topology::MAX_SWAPS >= 3 {
+        let both = ok(&mixed);
+        assert_eq!(both.admission_check(), Ok(()));
+        assert_eq!(round_trip(&both), None);
+    } else {
+        assert_eq!(refused(&mixed), ParseError::Admission(AdmissionError::DuplicateRow(RowKind::Swap)));
+    }
+    let on = |v: &str| ok(&format!("[swap.main]\nvolume = \"{v}\"\n{DATA}{OTHER}"));
+    assert_eq!(first_difference(&on("data"), &on("other")), Some("swap"));
+    let p = ok(SWAP);
+    assert!(p.swaps()[0].volume.as_bytes().is_empty());
+    assert!(p.swap_volume(&p.swaps()[0]).is_none());
+}
+
+#[test]
+fn swap_needs_exactly_one_form() {
+    let bad_row = ParseError::Admission(AdmissionError::BadRow(RowKind::Swap));
+    let dup_row = ParseError::Admission(AdmissionError::DuplicateRow(RowKind::Swap));
+    for (body, want) in [
+        ("[swap.a]\n".to_string(), ParseError::MissingField),
+        ("[swap.a]\npartition = 3\nvolume = \"data\"\n".to_string(), ParseError::BadValue),
+        ("[swap.a]\nvolume = \"data\"\npartition = 3\n".to_string(), ParseError::BadValue),
+        ("[swap.a]\nvolume = \"data\"\nvolume = \"data\"\n".to_string(), ParseError::BadValue),
+        ("[swap.a]\nvolume = data\n".to_string(), ParseError::BadValue),
+        ("[swap.a]\nvolume = \"\"\n".to_string(), bad_row),
+        ("[swap.a]\nvolume = \"a.b\"\n".to_string(), bad_row),
+        (format!("[swap.a]\nvolume = \"data\"\n[swap.b]\nvolume = \"data\"\n{DATA}"), dup_row),
+    ] {
+        assert_eq!(refused(&body), want, "{body}");
+    }
+    let mut t = Box::new(Topology::empty());
+    let both = azos_topology::SwapSpec { partition: 3, ..vol_swap("a", "data") };
+    assert_eq!(t.push_swap(both), Err(AdmissionError::BadRow(RowKind::Swap)));
+    assert_eq!(t.push_swap(vol_swap("a", "data")), Ok(()));
+}
+
+fn vol_swap(name: &'static str, volume: &'static str) -> azos_topology::SwapSpec<'static> {
+    let m = azos_topology::MaybeStr::from_bytes;
+    azos_topology::SwapSpec { name: m(name.as_bytes()), volume: m(volume.as_bytes()), ..azos_topology::SwapSpec::empty() }
+}
+
+#[test]
+fn swap_on_unknown_volume_refused() {
+    let t = ok(&format!("[swap.main]\nvolume = \"nope\"\n{DATA}"));
+    assert!(t.swap_volume(&t.swaps()[0]).is_none());
+    assert_eq!(t.admission_check(), Err(AdmissionError::BadRow(RowKind::Swap)));
+}
+
+/// **Canary.** `swap-volume-kind-canary` lets a swap row name any volume
+/// row: every refusal below goes red. Raw swap blocks carry no seal and no
+/// hash tree, and a read-only volume is never written.
+#[test]
+fn swap_volume_is_plain_azvol() {
+    let root = "ab".repeat(32);
+    for extra in [
+        "read_only = true\n".to_string(),
+        "aead = true\n".to_string(),
+        "read_only = true\nformat = \"ext4\"\n".to_string(),
+        format!("read_only = true\nverity_root = \"{root}\"\n"),
+    ] {
+        let t = ok(&format!("[swap.main]\nvolume = \"data\"\n{DATA}{extra}"));
+        assert!(t.swap_volume(&t.swaps()[0]).is_none(), "{extra}");
+        assert_eq!(t.admission_check(), Err(AdmissionError::BadRow(RowKind::Swap)), "{extra}");
+    }
+    let t = ok(&format!("[swap.main]\nvolume = \"data\"\n{DATA}format = \"azvol\"\n"));
+    assert_eq!(t.admission_check(), Ok(()));
 }
 
 #[test]
@@ -1466,10 +1597,12 @@ fn signed_pair(mutate_caps: impl Fn(String) -> String, mutate_sched: impl Fn(Str
     let mut sched_out = String::new();
     emit_sched(&t, &mut sched_out).unwrap();
     let b = Binding {
+        dtb: None,
         format: EMIT_FORMAT,
         minor: 0,
         device: Some(DEV),
         counter: Some(1),
+        floor_now: false,
         sched_sha256: Some(azos_crypto::sha256::sha256(sched_out.as_bytes())),
     };
     let mut caps_out = String::new();
@@ -1527,6 +1660,19 @@ fn the_new_rows_are_inside_the_signature() {
     }
 }
 
+// ── operator: the key that releases the stop ───────────────────────────────
+
+/// **Canary.** `topology-no-release-key-canary`: the robot's set is written without a word.
+#[test]
+fn robot_without_operator_warns() {
+    use azos_topology::emit::release_key_warning;
+    let none = ok("");
+    let keyed = ok(&format!("[operator]\npubkey = \"{}\"\n", "7".repeat(64)));
+    assert!(release_key_warning(&none, true).is_some_and(|w| w.contains("[operator]")));
+    assert_eq!(release_key_warning(&none, false), None, "no actuator to stop");
+    assert_eq!(release_key_warning(&keyed, true), None);
+}
+
 // ── login: the SSH accounts and their keys ─────────────────────────────────
 
 fn hex_key(b: u8) -> String {
@@ -1539,7 +1685,7 @@ fn hex_key(b: u8) -> String {
 #[test]
 fn a_login_row_lists_the_keys_of_one_ssh_account() {
     let t = ok(&format!(
-        "[login.alice]\nssh_key = [\"{}\", \"{}\"]\n[login.bob]\nssh_key = [\"{}\"]\n",
+        "[login.alice]\nid = 1\nssh_key = [\"{}\", \"{}\"]\n[login.bob]\nid = 2\nssh_key = [\"{}\"]\n",
         hex_key(1), hex_key(2), hex_key(3)
     ));
     let l = t.logins();
@@ -1547,9 +1693,10 @@ fn a_login_row_lists_the_keys_of_one_ssh_account() {
     assert_eq!((l[0].name.as_str(), l[0].keys()), ("alice", &[[1u8; 32], [2u8; 32]][..]));
     assert_eq!((l[1].name.as_str(), l[1].keys()), ("bob", &[[3u8; 32]][..]));
     assert_eq!(round_trip(&t), None);
+    assert_eq!((l[0].id, l[1].id), (1, 2));
     // A different key is a different topology.
     let u = ok(&format!(
-        "[login.alice]\nssh_key = [\"{}\", \"{}\"]\n[login.bob]\nssh_key = [\"{}\"]\n",
+        "[login.alice]\nid = 1\nssh_key = [\"{}\", \"{}\"]\n[login.bob]\nid = 2\nssh_key = [\"{}\"]\n",
         hex_key(1), hex_key(2), hex_key(4)
     ));
     assert_eq!(first_difference(&t, &u), Some("login"));
@@ -1565,25 +1712,59 @@ fn a_malformed_login_row_is_refused() {
     let zero = "0".repeat(64);
     for (body, want) in [
         ("[login.alice]\n".to_string(), ParseError::MissingField),
-        ("[login.alice]\nssh_key = []\n".to_string(), bad_row),
-        (format!("[login.alice]\nssh_key = [\"{zero}\"]\n"), bad_row),
-        (format!("[login.alice]\nssh_key = [\"{}\"]\n", &k[..62]), ParseError::BadValue),
-        (format!("[login.alice]\nssh_key = \"{k}\"\n"), ParseError::BadValue),
-        (format!("[login.alice]\nssh_key = [\"{k}\"]\nssh_key = [\"{k}\"]\n"), ParseError::BadValue),
-        (format!("[login.alice]\nssh_key = [\"{k}\"]\npassword = \"x\"\n"), ParseError::UnknownField),
-        (format!("[login.alice.b]\nssh_key = [\"{k}\"]\n"), bad_row),
+        ("[login.alice]\nid = 1\n".to_string(), ParseError::MissingField),
+        (format!("[login.alice]\nssh_key = [\"{k}\"]\n"), ParseError::MissingField),
+        (format!("[login.alice]\nid = 0\nssh_key = [\"{k}\"]\n"), bad_row),
+        (format!("[login.alice]\nid = 2147483648\nssh_key = [\"{k}\"]\n"), bad_row),
+        (format!("[login.alice]\nid = 4294967297\nssh_key = [\"{k}\"]\n"), ParseError::BadValue),
+        (format!("[login.alice]\nid = 1\nid = 1\nssh_key = [\"{k}\"]\n"), ParseError::BadValue),
+        // Two accounts under one id would share every key.
+        (format!("[login.alice]\nid = 1\nssh_key = [\"{k}\"]\n[login.bob]\nid = 1\nssh_key = [\"{}\"]\n", hex_key(2)), dup_row),
+        // An erased account does not log in, under its name or its id.
+        (format!("[login.alice]\nid = 1\nerased = true\nssh_key = [\"{k}\"]\n"), ParseError::BadValue),
+        (format!("[login.alice]\nid = 1\nerased = false\nssh_key = [\"{k}\"]\n"), ParseError::BadValue),
+        ("[login.alice]\nerased = true\n".to_string(), ParseError::MissingField),
+        (format!("[login.alice]\nid = 1\nerased = true\n[login.bob]\nid = 1\nssh_key = [\"{k}\"]\n"), dup_row),
+        (format!("[login.alice]\nid = 1\nssh_key = [\"{k}\"]\n[login.alice]\nid = 2\nerased = true\n"), dup_row),
+        ("[login.alice]\nid = 1\nssh_key = []\n".to_string(), bad_row),
+        (format!("[login.alice]\nid = 1\nssh_key = [\"{zero}\"]\n"), bad_row),
+        (format!("[login.alice]\nid = 1\nssh_key = [\"{}\"]\n", &k[..62]), ParseError::BadValue),
+        (format!("[login.alice]\nid = 1\nssh_key = \"{k}\"\n"), ParseError::BadValue),
+        (format!("[login.alice]\nid = 1\nssh_key = [\"{k}\"]\nssh_key = [\"{k}\"]\n"), ParseError::BadValue),
+        (format!("[login.alice]\nid = 1\nssh_key = [\"{k}\"]\npassword = \"x\"\n"), ParseError::UnknownField),
+        (format!("[login.alice.b]\nid = 1\nssh_key = [\"{k}\"]\n"), bad_row),
         // A key that two accounts share would log in as either; one account
         // does not list a key twice either.
-        (format!("[login.alice]\nssh_key = [\"{k}\"]\n[login.bob]\nssh_key = [\"{k}\"]\n"), dup_row),
-        (format!("[login.alice]\nssh_key = [\"{k}\", \"{k}\"]\n"), dup_row),
-        (format!("[login.alice]\nssh_key = [\"{k}\"]\n[login.alice]\nssh_key = [\"{}\"]\n", hex_key(2)), dup_row),
+        (format!("[login.alice]\nid = 1\nssh_key = [\"{k}\"]\n[login.bob]\nid = 2\nssh_key = [\"{k}\"]\n"), dup_row),
+        (format!("[login.alice]\nid = 1\nssh_key = [\"{k}\", \"{k}\"]\n"), dup_row),
+        (format!("[login.alice]\nid = 1\nssh_key = [\"{k}\"]\n[login.alice]\nid = 3\nssh_key = [\"{}\"]\n", hex_key(2)), dup_row),
     ] {
         assert_eq!(refused(&body), want, "{body}");
     }
     let keys: String = (0..azos_topology::LOGIN_KEYS + 1).map(|i| format!("\"{}\",", hex_key(i as u8 + 1))).collect();
-    assert_eq!(refused(&format!("[login.alice]\nssh_key = [{keys}]\n")), bad_row, "one past the keys of a row");
-    let many: String = (0..azos_topology::MAX_LOGINS + 1).map(|i| format!("[login.u{i}]\nssh_key = [\"{}\"]\n", hex_key(i as u8 + 1))).collect();
+    assert_eq!(refused(&format!("[login.alice]\nid = 1\nssh_key = [{keys}]\n")), bad_row, "one past the keys of a row");
+    let many: String = (0..azos_topology::MAX_LOGINS + 1).map(|i| format!("[login.u{i}]\nid = 1{i}\nssh_key = [\"{}\"]\n", hex_key(i as u8 + 1))).collect();
     assert_eq!(refused(&many), dup_row, "one past the table");
+}
+
+/// **Canary.** Push an erased row as a login: `logins()` holds it and the console would count it as a user.
+#[test]
+fn erased_login_is_no_login() {
+    let t = ok(&format!("[login.alice]\nid = 1\nerased = true\n[login.bob]\nid = 2\nssh_key = [\"{}\"]\n", hex_key(1)));
+    assert_eq!((t.logins().len(), t.logins()[0].id), (1, 2));
+    assert_eq!((t.erased_logins().len(), t.erased_logins()[0].id), (1, 1));
+    assert_eq!(round_trip(&t), None);
+    let u = ok(&format!("[login.alice]\nid = 3\nerased = true\n[login.bob]\nid = 2\nssh_key = [\"{}\"]\n", hex_key(1)));
+    assert_eq!(first_difference(&t, &u), Some("erased login"));
+}
+
+/// An erased row that outlived the topology would erase that account again and refuse its name in the next one.
+#[test]
+fn clear_forgets_erased_logins() {
+    let mut t = ok("[login.alice]\nid = 1\nerased = true\n");
+    assert_eq!(t.erased_logins().len(), 1);
+    t.clear();
+    assert!(t.erased_logins().is_empty());
 }
 
 /// A login name is at most the width the keys interface carries (16 bytes):
@@ -1596,9 +1777,9 @@ fn a_login_name_wider_than_the_keys_interface_is_refused() {
     let k = hex_key(1);
     assert_eq!(azos_topology::types::LOGIN_NAME_MAX, azos_crypto::keystore::NAME_LEN);
     let sixteen = "a".repeat(16);
-    assert!(ok(&format!("[login.{sixteen}]\nssh_key = [\"{k}\"]\n")).logins().len() == 1);
-    assert_eq!(refused(&format!("[login.{}]\nssh_key = [\"{k}\"]\n", "a".repeat(17))), bad_row);
-    assert_eq!(refused(&format!("[login.{}]\nssh_key = [\"{k}\"]\n", "a".repeat(24))), bad_row);
+    assert!(ok(&format!("[login.{sixteen}]\nid = 1\nssh_key = [\"{k}\"]\n")).logins().len() == 1);
+    assert_eq!(refused(&format!("[login.{}]\nid = 1\nssh_key = [\"{k}\"]\n", "a".repeat(17))), bad_row);
+    assert_eq!(refused(&format!("[login.{}]\nid = 1\nssh_key = [\"{k}\"]\n", "a".repeat(24))), bad_row);
 }
 
 // ── task: principal ────────────────────────────────────────────────────────
@@ -1611,6 +1792,8 @@ fn a_task_row_declares_the_principal_it_acts_as() {
     assert_eq!(t.row_principal(b"A.ELF"), Some(PrincipalKind::User));
     assert_eq!(t.row_principal(b"B.ELF"), None, "the next row inherits nothing");
     assert_eq!(t.row_principal(b"C.ELF"), None, "a name no row has");
+    assert_eq!(t.named_principal(b"A.ELF"), Some(PrincipalKind::User));
+    assert_eq!(t.named_principal(b"C.ELF"), None);
     assert_eq!(round_trip(&t), None);
     let u = ok("[task.A.ELF]\nprincipal = \"agent\"\ncaps = []\n[task.B.ELF]\ncaps = []\n");
     assert_eq!(first_difference(&t, &u), Some("task principal"));

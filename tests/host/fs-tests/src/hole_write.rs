@@ -58,9 +58,17 @@ fn a_hole_that_runs_out_of_space_gives_its_clusters_back() {
     mount_volume();
     let f = one_byte_file();
     let free = free_clusters();
-    assert_eq!(fat32::fat32_seek(f, fat32::SeekFrom::Start(200 * 1024)), Ok(200 * 1024));
+    // The target fits the geometry. The root and file already occupy two
+    // clusters, so extending to the last index must fail after allocating.
+    let before = fs_test_drivers::disk_stats().1;
+    let target = (DATA_CLUSTERS - 1) * 512;
+    assert_eq!(fat32::fat32_seek(f, fat32::SeekFrom::Start(target)), Ok(target));
     assert_eq!(fat32::fat32_write(f, b"y"), Err(fat32::FsError::NoSpace));
     assert_eq!(free_clusters(), free, "the failed fill kept the clusters it linked");
+    assert!(fs_test_drivers::disk_stats().1 > before, "the failed extension reached the FAT");
+    assert_eq!(fat32::fat32_seek(f, fat32::SeekFrom::Start(200 * 1024)), Ok(200 * 1024));
+    assert_eq!(fat32::fat32_write(f, b"y"), Err(fat32::FsError::NoSpace));
+    assert_eq!(free_clusters(), free);
     assert_eq!(fat32::fat32_close(f), Ok(()));
     assert_eq!(fat32::fat32_lookup_root(b"H       BIN").map(|e| e.1), Ok(1), "the file is still one byte");
 }

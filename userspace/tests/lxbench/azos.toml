@@ -3,3 +3,4 @@
 # tools/build/gen_userspace_kconfig.py: this directory builds no AzOS program image.
 [azos]
 images = []
+check_skip = "the Linux baseline's init, built inside the kernel build container (tools/build/lx_kbuild/run.sh)"

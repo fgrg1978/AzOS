@@ -15,8 +15,9 @@ dirent-bound-canary = []
 csum-skip-canary = []
 #   dirent-name-canary: a live entry's name is taken as it is (empty, `/`, NUL)
 dirent-name-canary = []
-#   escape-canary: a path resolved beneath a directory may leave it (`..` past
-#     it, an absolute symlink target)
+#   escape-canary: a restart (absolute symlink target) or a `..` at the floor
+#     lands on the volume's root, and a symlink among the floor's components
+#     is not refused as Escape (it ends as NotDir)
 escape-canary = []
 #   hole-walk-canary: a hole in a directory is walked one block at a time
 hole-walk-canary = []

@@ -114,7 +114,7 @@ struct Con {
     script: VecDeque<Beat>,
     shown: Vec<u8>,
     ring: Option<SpscRing>,
-    revoked: Vec<u32>,
+    revoked: Vec<azos_abi::cap::HandleWord>,
 }
 
 impl Console for Con {
@@ -138,10 +138,10 @@ impl Console for Con {
         0
     }
     fn refresh(&mut self) {}
-    fn mint_job(&mut self, job: u32) -> Option<u32> {
-        Some(1000 + job)
+    fn mint_job(&mut self, job: u32) -> Option<azos_abi::cap::HandleWord> {
+        Some(1000 + job as azos_abi::cap::HandleWord)
     }
-    fn revoke_job(&mut self, handle: u32) {
+    fn revoke_job(&mut self, handle: azos_abi::cap::HandleWord) {
         self.revoked.push(handle);
     }
 }
@@ -151,6 +151,7 @@ struct Stand {
     state: u32,
     replies: VecDeque<u32>,
     logins: Vec<([u64; NAME_WORDS], [u64; CREDENTIAL_WORDS])>,
+    firsts: Vec<([u64; NAME_WORDS], [u64; CREDENTIAL_WORDS], u64)>,
     ended: usize,
     /// The next this many `end` calls report a shell that did not stop.
     stuck: usize,
@@ -162,6 +163,10 @@ impl Gate for Stand {
     }
     fn login(&mut self, user: [u64; NAME_WORDS], credential: [u64; CREDENTIAL_WORDS]) -> u32 {
         self.logins.push((user, credential));
+        self.replies.pop_front().unwrap_or(status::REFUSED)
+    }
+    fn first(&mut self, user: [u64; NAME_WORDS], credential: [u64; CREDENTIAL_WORDS], code: u64) -> u32 {
+        self.firsts.push((user, credential, code));
         self.replies.pop_front().unwrap_or(status::REFUSED)
     }
     fn end(&mut self) -> bool {
@@ -232,6 +237,43 @@ fn a_locked_console_drops_what_is_typed_until_the_key_and_logs_a_user_in() {
     assert!(out.contains("login: alice\r\npassphrase: \r\n"), "{out}");
     assert!(!out.contains("pw") && !out.contains("junk"), "neither the passphrase nor the junk is ever shown: {out}");
     assert_eq!(s.d.line(), b"", "the discipline saw none of it");
+}
+
+/// A device with no user: the prompt asks for its code, a name and the passphrase twice, and offers no login.
+///
+/// **Canary.** Mutant `termd-first-user-no-code`: the code asked of the service is 0.
+#[test]
+fn no_user_asks_for_code() {
+    let code = azos_login::parse_code(b"NKQ4-088T-KD0B").unwrap();
+    let mut s = gated(typed(&[&[SAK], b"nkq4-088t-kd0b\ralice\rlong enough\rlong enough\r"]), state::FIRST_USER, &[status::STARTED]);
+    assert!(s.locked());
+    s.locked_loop();
+    assert_eq!(s.mode, Mode::Session);
+    let (name, cred) = asked(b"alice", b"long enough");
+    assert_eq!(s.gate.firsts, vec![(name, cred, code)]);
+    assert!(s.gate.logins.is_empty());
+    let out = shown(&s);
+    assert!(out.contains("device code: nkq4-088t-kd0b\r\nnew user: alice\r\npassphrase: \r\npassphrase again: \r\n"), "{out}");
+    assert!(!out.contains("long enough"));
+}
+
+#[test]
+fn short_code_makes_no_user() {
+    for (line, text) in [
+        (&b"NKQ4\ralice\rlong enough\rlong enough\r"[..], "12 letters"),
+        (b"NKQ4-088T-KD0B\ralice\rshort\rshort\r", "8 characters"),
+        (b"NKQ4-088T-KD0B\ralice\rlong enough\rlong enoughh\r", "differ"),
+    ] {
+        let mut s = gated(typed(&[&[SAK], line]), state::FIRST_USER, &[]);
+        s.locked_loop();
+        assert!(s.gate.firsts.is_empty(), "{text}");
+        assert!(shown(&s).contains(text), "{}", shown(&s));
+        assert_eq!(s.mode, Mode::Locked);
+    }
+    let mut s = gated(typed(&[&[SAK], b"NKQ4-088T-KD0B\ralice\rlong enough\rlong enough\r"]), state::FIRST_USER, &[status::REFUSED]);
+    s.locked_loop();
+    assert!(shown(&s).contains("Wrong device code"));
+    assert_eq!(s.mode, Mode::Locked);
 }
 
 /// **Canary.** Treat any reply as success: the first attempt starts a session.

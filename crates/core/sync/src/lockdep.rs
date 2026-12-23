@@ -2,13 +2,22 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! A class is the `#[track_caller]` construction site. Key 0, a zero-filled lock, is classed by its address.
 //! ABBA is reported before the spin. A class seen in interrupt context and also with interrupts on in task context is reported without the interrupt arriving while it is held.
+//! A raw lock and a TLB shootdown are classes too (`lockdep_order.rs`), so a shootdown a spinning CPU cannot answer is a cycle.
 //! A hold that starts before [`set_timebase_hz`] is not stamped. [`might_sleep`] waits for the first context switch. Before that a wait is a spin.
 //! Reports are queued. The console takes locks, so nothing is printed from a lock path.
 //! An RT task on another CPU contending a sleeping lock is a note and fails nothing.
 
+use azos_arch::ARCH;
 use core::cell::UnsafeCell;
 use core::panic::Location;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+
+#[path = "lockdep_order.rs"]
+mod order;
+use order::NO_WORD;
+pub use order::{order_seen, OrderClass, Search, Step, Way, PARK, SECTION, SHOOT, WAY_MAX};
+#[cfg(test)]
+pub use order::MEANWHILE;
 
 /// `LOCKDEP_KTEST` checks only in a `ktest` kernel. Tables are sized 0 when this is false.
 pub const ON: bool = cfg!(feature = "lockdep")
@@ -56,6 +65,12 @@ pub enum Kind {
     Rcu = 2,
     /// `kmutex::Mutex` (sleeping, priority inheritance on the wait graph).
     Mutex = 3,
+    /// An atomic word spun on with interrupts off, whose waiter answers nothing.
+    Raw = 4,
+    /// Waits for other CPUs: see [`SHOOT`], [`SECTION`] and [`PARK`].
+    Shoot = 5,
+    Section = 6,
+    Park = 7,
 }
 
 impl Kind {
@@ -64,7 +79,28 @@ impl Kind {
             Kind::Spin => "SpinLock",
             Kind::Rcu => "RcuRead",
             Kind::Mutex => "Mutex",
+            Kind::Raw => "RawLock",
+            Kind::Shoot => "Shootdown",
+            Kind::Section => "UserCopySection",
+            Kind::Park => "ParkedEntry",
         }
+    }
+
+    const fn of(n: u8) -> Kind {
+        match n {
+            2 => Kind::Rcu,
+            3 => Kind::Mutex,
+            4 => Kind::Raw,
+            5 => Kind::Shoot,
+            6 => Kind::Section,
+            7 => Kind::Park,
+            _ => Kind::Spin,
+        }
+    }
+
+    /// Has its holds timed and its interrupt safety inferred.
+    const fn timed(self) -> bool {
+        matches!(self, Kind::Spin | Kind::Rcu | Kind::Mutex)
     }
 }
 
@@ -304,12 +340,26 @@ pub enum What {
     /// restored "on" (guards released out of order), so the section the
     /// later guard protects ran with interrupts on.
     IrqSaveOutOfOrder = 20,
+    /// `taken` is waited for under `held`, and the orders in `way` lead from `taken` back to `held`: each is held by a
+    /// CPU that may wait for the one after it.
+    Cycle = 21,
+    /// The search for a cycle reached more than LOCKDEP_CLASSES classes: an order was recorded unchecked.
+    SearchCut = 22,
 }
 
 impl What {
     /// Notes are counted, not failed (see the module docs).
     pub const fn is_note(self) -> bool {
         matches!(self, What::SameClass | What::MutexAcrossDeviceWait | What::HoldOverLimitNote | What::RtCrossCpu)
+    }
+
+    /// The report kept when one acquisition earns several: a wrong order, then a check that could not be made, then a note.
+    const fn weight(self) -> u8 {
+        match self {
+            What::SearchCut | What::TableFull => 1,
+            _ if self.is_note() => 0,
+            _ => 2,
+        }
     }
 
     pub const fn text(self) -> &'static str {
@@ -334,21 +384,20 @@ impl What {
             What::LevelOrder => "Object lock taken out of level order",
             What::ScopePerCpuRemote => "another CPU's PerCpu instance used as this CPU's",
             What::IrqSaveOutOfOrder => "IrqSave guard released with interrupts on (guards released out of order)",
+            What::Cycle => "lock order cycle",
+            What::SearchCut => "cycle search out of room (LOCKDEP_CLASSES)",
         }
     }
 }
 
-/// One violation: what, the held lock, the lock being taken and where the
-/// reverse order was seen (inversions).
+/// One violation: what, the held lock, the lock being taken and the orders
+/// already seen from the second to the first (inversions and cycles).
 #[derive(Clone, Copy)]
 pub struct Report {
     pub what: What,
     pub held: Held,
     pub taken: Held,
-    /// Inversion: where `held` was taken while `taken`'s class was held.
-    pub reverse_site: usize,
-    /// Where `taken`'s class was taken in that reverse order.
-    pub reverse_held_site: usize,
+    pub way: Way,
     /// might_sleep: what was about to sleep.
     pub note: &'static str,
     /// Numbers some reports carry (see [`What`]).
@@ -359,18 +408,24 @@ pub struct Report {
 impl Report {
     pub const EMPTY: Report = Report {
         what: What::Inversion, held: Held::EMPTY, taken: Held::EMPTY,
-        reverse_site: 0, reverse_held_site: 0, note: "", value: 0, value2: 0,
+        way: Way::NONE, note: "", value: 0, value2: 0,
     };
 
     fn new(what: What, held: Held, taken: Held) -> Self {
         Report { what, held, taken, ..Report::EMPTY }
     }
 
-    pub fn reverse_site_loc(&self) -> Option<&'static Location<'static>> { loc_of(self.reverse_site) }
-    pub fn reverse_held_site_loc(&self) -> Option<&'static Location<'static>> { loc_of(self.reverse_held_site) }
+    /// Inversion: where `held` was taken while `taken`'s class was held.
+    pub fn reverse_site_loc(&self) -> Option<&'static Location<'static>> { self.way.step[0].to_site }
+    /// Where `taken`'s class was taken in that reverse order.
+    pub fn reverse_held_site_loc(&self) -> Option<&'static Location<'static>> { self.way.step[0].from_site }
 
     /// The key a report is deduplicated by (top bit set: never a chain key).
-    fn dedup_key(&self) -> u64 {
+    pub(crate) fn dedup_key(&self) -> u64 {
+        // One is enough: the table is too small for every order of the kernel.
+        if self.what == What::SearchCut {
+            return mix64((self.what as u64) << 56) | (1 << 63);
+        }
         let site = if matches!(self.what, What::SleepUnderSpin | What::SleepIrqsOff | What::SleepInIrq | What::MutexAcrossDeviceWait
             | What::ScopeRemoteFromIrq | What::ScopeNoPreemptOff | What::ScopePerCpuRemote) {
             site_word(self.taken.site) as u64
@@ -402,9 +457,17 @@ pub struct Graph<const E: usize, const C: usize> {
     /// lock was taken, the first time the order was seen.
     from_site: [AtomicUsize; E],
     to_site: [AtomicUsize; E],
+    /// The "to" class, for a report that passes through it.
+    to_class: [AtomicUsize; E],
+    to_kind: [AtomicU8; E],
+    /// The edges that leave a class, chained from its bucket: slot + 1, 0 at the end.
+    head: [AtomicU32; E],
+    next: [AtomicU32; E],
     chains: [AtomicU64; C],
     n_edges: AtomicU32,
     n_chains: AtomicU32,
+    /// Searches that ran out of room.
+    n_cut: AtomicU32,
 }
 
 impl<const E: usize, const C: usize> Graph<E, C> {
@@ -413,9 +476,14 @@ impl<const E: usize, const C: usize> Graph<E, C> {
             edges: [const { AtomicU64::new(0) }; E],
             from_site: [const { AtomicUsize::new(0) }; E],
             to_site: [const { AtomicUsize::new(0) }; E],
+            to_class: [const { AtomicUsize::new(0) }; E],
+            to_kind: [const { AtomicU8::new(0) }; E],
+            head: [const { AtomicU32::new(0) }; E],
+            next: [const { AtomicU32::new(0) }; E],
             chains: [const { AtomicU64::new(0) }; C],
             n_edges: AtomicU32::new(0),
             n_chains: AtomicU32::new(0),
+            n_cut: AtomicU32::new(0),
         }
     }
 
@@ -462,18 +530,29 @@ impl<const E: usize, const C: usize> Graph<E, C> {
         }
     }
 
-    /// Record `a → b`. `Err` when the table is full.
-    pub fn add_edge(&self, a: u32, b: u32, from_site: usize, to_site: usize) -> Result<(), ()> {
-        match Self::probe(&self.edges, Self::edge_key(a, b), true) {
-            Probe::Inserted(i) => {
-                self.from_site[i].store(from_site, Ordering::Relaxed);
-                self.to_site[i].store(to_site, Ordering::Relaxed);
-                self.n_edges.fetch_add(1, Ordering::Relaxed);
-                Ok(())
+    fn bucket(from: u32) -> usize { mix64(from as u64) as usize % E }
+
+    /// Record `from → to`. `Some(n)`: it is new, and `n` were counted before it. `Err` when the table is full.
+    pub fn add_edge(&self, from: &Held, to: &Held) -> Result<Option<u32>, ()> {
+        let i = match Self::probe(&self.edges, Self::edge_key(from.key, to.key), true) {
+            Probe::Inserted(i) => i,
+            Probe::Found(_) => return Ok(None),
+            Probe::Absent | Probe::Full => return Err(()),
+        };
+        self.from_site[i].store(site_word(from.site), Ordering::Relaxed);
+        self.to_site[i].store(site_word(to.site), Ordering::Relaxed);
+        self.to_class[i].store(site_word(to.class), Ordering::Relaxed);
+        self.to_kind[i].store(to.kind as u8, Ordering::Relaxed);
+        let head = &self.head[Self::bucket(from.key)];
+        let mut first = head.load(Ordering::Relaxed);
+        loop {
+            self.next[i].store(first, Ordering::Relaxed);
+            match head.compare_exchange_weak(first, i as u32 + 1, Ordering::Release, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(now) => first = now,
             }
-            Probe::Found(_) => Ok(()),
-            Probe::Absent | Probe::Full => Err(()),
         }
+        Ok(Some(self.n_edges.fetch_add(1, Ordering::AcqRel)))
     }
 
     pub fn chain_seen(&self, h: u64) -> bool {
@@ -494,17 +573,30 @@ impl<const E: usize, const C: usize> Graph<E, C> {
         (self.n_edges.load(Ordering::Relaxed), self.n_chains.load(Ordering::Relaxed))
     }
 
+    /// Searches that ran out of room.
+    pub fn searches_cut(&self) -> u32 { self.n_cut.load(Ordering::Relaxed) }
+
     /// The checks for taking `new` while `held` is held, in order: the same
     /// lock again; then, for a chain not checked before, every held lock of
-    /// the same context against the edge table (an inversion stops the walk;
-    /// otherwise the new orders are recorded and the chain cached).
-    pub fn check(&self, held: &[Held], new: &Held) -> Option<Report> {
-        if let Some(h) = held.iter().rev().find(|h| h.addr == new.addr && h.kind == new.kind) {
+    /// the same context against the orders recorded. An order that closes a
+    /// cycle is reported and not recorded.
+    pub fn check<const N: usize>(&self, held: &[Held], new: &Held, s: &mut Search<N>) -> Option<Report> {
+        if let Some(h) = held.iter().rev()
+            .find(|h| h.addr == new.addr && h.kind == new.kind && (new.addr != NO_WORD || h.irq_ctx == new.irq_ctx))
+        {
             return Some(Report::new(What::Recursive, *h, *new));
         }
+        // A shootdown waits for sections and raw locks (implied). A task preempted in one still holds it when the switch takes a lock.
+        let ordered = |h: &&Held| h.irq_ctx == new.irq_ctx && h.kind != Kind::Rcu
+            && (h.kind != Kind::Shoot || new.kind == Kind::Section);
+        // A raw family is an array, and its members are taken in index order.
+        let in_order = |h: &Held| new.kind == Kind::Raw && h.addr < new.addr;
         let mut ch: u64 = 0x6c6f_636b_6465_7031 ^ new.irq_ctx as u64;
-        for h in held.iter().filter(|h| h.irq_ctx == new.irq_ctx && h.kind != Kind::Rcu) {
+        for h in held.iter().filter(ordered) {
             ch = mix64(ch ^ h.key as u64);
+            if h.key == new.key && in_order(h) {
+                ch = mix64(ch ^ 1);
+            }
         }
         ch = mix64(ch ^ new.key as u64) & !(1 << 63);
         if ch == 0 {
@@ -513,20 +605,21 @@ impl<const E: usize, const C: usize> Graph<E, C> {
         if self.chain_seen(ch) {
             return None;
         }
-        let mut out = None;
-        for h in held.iter().filter(|h| h.irq_ctx == new.irq_ctx && h.kind != Kind::Rcu) {
-            if h.key == new.key {
-                out.get_or_insert(Report::new(What::SameClass, *h, *new));
-                continue;
-            }
-            if let Some(i) = self.edge(new.key, h.key) {
-                let mut r = Report::new(What::Inversion, *h, *new);
-                r.reverse_held_site = self.from_site[i].load(Ordering::Relaxed);
-                r.reverse_site = self.to_site[i].load(Ordering::Relaxed);
-                return Some(r);
-            }
-            if self.add_edge(h.key, new.key, site_word(h.site), site_word(new.site)).is_err() {
-                return Some(Report::new(What::TableFull, *h, *new));
+        let mut out = match new.kind {
+            Kind::Raw => self.order(&SHOOT.implied(), new, s),
+            Kind::Park => self.order(new, &SHOOT.implied(), s),
+            _ => None,
+        };
+        for h in held.iter().filter(ordered) {
+            let r = if h.key != new.key {
+                self.order(h, new, s)
+            } else if in_order(h) {
+                None
+            } else {
+                Some(Report::new(What::SameClass, *h, *new))
+            };
+            if r.is_some_and(|r| out.is_none_or(|o| o.what.weight() < r.what.weight())) {
+                out = r;
             }
         }
         self.chain_insert(ch);
@@ -655,11 +748,7 @@ impl<const N: usize, const B: usize> Classes<N, B> {
         if key == 0 {
             return None;
         }
-        let kind = match self.kind[i].load(Ordering::Relaxed) {
-            2 => Kind::Rcu,
-            3 => Kind::Mutex,
-            _ => Kind::Spin,
-        };
+        let kind = Kind::of(self.kind[i].load(Ordering::Relaxed) as u8);
         let l = |a: &AtomicUsize| loc_of(a.load(Ordering::Relaxed));
         Some(ClassInfo {
             key: key as u32, kind, decl: l(&self.decl[i]), irq_site: l(&self.irq_site[i]),
@@ -714,9 +803,9 @@ struct Cpu {
     busy: bool,
 }
 
-struct CpuCell(UnsafeCell<Cpu>);
+struct CpuCell<T>(UnsafeCell<T>);
 // SAFETY: each cell is touched only by its own CPU, with interrupts off.
-unsafe impl Sync for CpuCell {}
+unsafe impl<T: Send> Sync for CpuCell<T> {}
 
 struct TaskCell(UnsafeCell<HeldStack<DEPTH>>);
 // SAFETY: a task's cell is written by the CPU switching it out and read by
@@ -728,7 +817,9 @@ struct ReportCell(UnsafeCell<Report>);
 // through `READY`, and read only after that by the single drainer.
 unsafe impl Sync for ReportCell {}
 
-static CPUS: [CpuCell; NCPU] = [const { CpuCell(UnsafeCell::new(Cpu { held: HeldStack::new(), live: false, busy: false })) }; NCPU];
+static CPUS: [CpuCell<Cpu>; NCPU] = [const { CpuCell(UnsafeCell::new(Cpu { held: HeldStack::new(), live: false, busy: false })) }; NCPU];
+/// Apart from [`CPUS`], whose first value is not zero: this one is, so it takes no room in the image.
+static SEARCH: [CpuCell<Search<NCLASSES>>; NCPU] = [const { CpuCell(UnsafeCell::new(Search::new())) }; NCPU];
 static TASKS: [TaskCell; NTASK] = [const { TaskCell(UnsafeCell::new(HeldStack::new())) }; NTASK];
 static GRAPH: Graph<NEDGES, NCHAINS> = Graph::new();
 static CLASSES: Classes<NCLASSES, HOLD_BUCKETS> = Classes::new();
@@ -753,6 +844,7 @@ static REPORTS: [ReportCell; NREPORTS] = [const { ReportCell(UnsafeCell::new(Rep
 static READY: [AtomicBool; NREPORTS] = [const { AtomicBool::new(false) }; NREPORTS];
 static QUEUED: AtomicUsize = AtomicUsize::new(0);
 static DRAINED: AtomicUsize = AtomicUsize::new(0);
+static UNQUEUED_NOTES: AtomicUsize = AtomicUsize::new(0);
 static VIOLATIONS: AtomicU32 = AtomicU32::new(0);
 static NOTES: AtomicU32 = AtomicU32::new(0);
 /// The notes of [`What::MutexAcrossDeviceWait`] alone (a part of [`NOTES`]):
@@ -796,7 +888,8 @@ pub fn set_cycle_rate(per_us: u64, bits: u8) {
     if ON && per_us != 0 {
         CYC_MASK.store(if bits >= 63 { CYC_FLAG - 1 } else { (1u64 << bits) - 1 }, Ordering::Relaxed);
         CYC_LIMIT.store(MAX_HOLD_US.saturating_mul(per_us).max(1), Ordering::Relaxed);
-        CYC_PER_US.store(per_us, Ordering::Relaxed);
+        // Last: a hold timed in cycles is judged by the two above.
+        CYC_PER_US.store(per_us, Ordering::Release);
     }
 }
 
@@ -831,14 +924,14 @@ fn current_is_rt() -> bool {
 #[inline(always)]
 fn now() -> u64 {
     use azos_arch::Cpu as _;
-    azos_arch::ARCH.now_ticks()
+    ARCH.now_ticks()
 }
 
 /// This CPU's cycle counter (`Pmu::cycles`), flagged as a cycle stamp.
 #[inline(always)]
 fn cycles_now() -> u64 {
     use azos_arch::Pmu as _;
-    CYC_FLAG | azos_arch::ARCH.cycles()
+    CYC_FLAG | ARCH.cycles()
 }
 
 /// A hold's start: for a CPU-bound kind (a SpinLock or an RCU read section
@@ -847,9 +940,9 @@ fn cycles_now() -> u64 {
 /// (the hold is not timed; `hold_done` skips a 0 start).
 #[inline(always)]
 fn stamp(kind: Kind) -> u64 {
-    if HZ.load(Ordering::Relaxed) == 0 {
+    if !kind.timed() || HZ.load(Ordering::Relaxed) == 0 {
         0
-    } else if matches!(kind, Kind::Spin | Kind::Rcu) && CYC_PER_US.load(Ordering::Relaxed) != 0 {
+    } else if matches!(kind, Kind::Spin | Kind::Rcu) && CYC_PER_US.load(Ordering::Acquire) != 0 {
         cycles_now()
     } else {
         now()
@@ -859,15 +952,27 @@ fn stamp(kind: Kind) -> u64 {
 /// Run `f` on this CPU's state with interrupts off. `None` off-range.
 #[inline]
 fn with_cpu<R>(f: impl FnOnce(&mut Cpu, usize) -> R) -> Option<R> {
+    with_cells(|cpu, _, n| f(cpu, n))
+}
+
+/// [`with_cpu`], with this CPU's search table too.
+#[inline]
+fn with_cells<R>(f: impl FnOnce(&mut Cpu, &mut Search<NCLASSES>, usize) -> R) -> Option<R> {
     use azos_arch::{Cpu as _, Interrupts as _};
-    let prev = azos_arch::ARCH.disable_all();
-    let cpu = azos_arch::ARCH.hart_id();
-    let r = CPUS.get(cpu).map(|c| {
-        // SAFETY: this CPU's cell, interrupts off (see `CpuCell`).
-        f(unsafe { &mut *c.0.get() }, cpu)
+    let prev = ARCH.disable_all();
+    let cpu = ARCH.hart_id();
+    let r = CPUS.get(cpu).zip(SEARCH.get(cpu)).map(|(c, s)| {
+        // SAFETY: this CPU's cells, interrupts off (see `CpuCell`).
+        let (c, s) = unsafe { (&mut *c.0.get(), &mut *s.0.get()) };
+        f(c, s, cpu)
     });
-    azos_arch::ARCH.restore(prev);
+    ARCH.restore(prev);
     r
+}
+
+/// Notes take at most half of the queue: a slow machine makes many of them, and a violation behind them must still be printed.
+pub const fn note_is_queued(notes_before: u32, reports: usize) -> bool {
+    (notes_before as usize) < reports / 2
 }
 
 fn record(r: Report) {
@@ -876,9 +981,13 @@ fn record(r: Report) {
     }
     // Notes are queued and printed too, but fail nothing.
     let counter = if r.what.is_note() { &NOTES } else { &VIOLATIONS };
-    counter.fetch_add(1, Ordering::Relaxed);
+    let before = counter.fetch_add(1, Ordering::Relaxed);
     if r.what == What::MutexAcrossDeviceWait {
         DEVICE_WAIT_NOTES.fetch_add(1, Ordering::Relaxed);
+    }
+    if r.what.is_note() && !note_is_queued(before, NREPORTS) {
+        UNQUEUED_NOTES.fetch_add(1, Ordering::Relaxed);
+        return;
     }
     let i = QUEUED.fetch_add(1, Ordering::Relaxed);
     if i < NREPORTS {
@@ -903,11 +1012,11 @@ pub fn acquire(c: &LockClass, addr: usize, kind: Kind, irqsave: bool, site: &'st
 #[inline]
 pub fn check(c: &LockClass, addr: usize, kind: Kind, site: &'static Location<'static>) {
     if ON {
-        with_cpu(|cpu, n| {
+        with_cells(|cpu, search, n| {
             if !cpu.busy {
                 cpu.busy = true;
                 let new = Held::new(c, addr, kind, false, crate::isr_depth::in_isr(n), site);
-                if let Some(r) = GRAPH.check(cpu.held.held(), &new) {
+                if let Some(r) = GRAPH.check(cpu.held.held(), &new, search) {
                     record(r);
                 }
                 cpu.busy = false;
@@ -946,13 +1055,13 @@ fn acquire_full(c: &LockClass, addr: usize, kind: Kind, irqsave: bool, site: &'s
                 check: bool, level: u8, paired: bool) {
     use azos_arch::Interrupts as _;
     // Before `with_cpu` masks them: were interrupts on at the acquisition?
-    let irqs_on = azos_arch::ARCH.interrupts_enabled();
-    with_cpu(|cpu, n| {
+    let irqs_on = ARCH.interrupts_enabled();
+    with_cells(|cpu, search, n| {
         let mut new = Held::new(c, addr, kind, irqsave, crate::isr_depth::in_isr(n), site);
         new.level = level;
         if check && !cpu.busy {
             cpu.busy = true;
-            if let Some(r) = GRAPH.check(cpu.held.held(), &new) {
+            if let Some(r) = GRAPH.check(cpu.held.held(), &new, search) {
                 record(r);
             }
             if SCOPE_CHECKS && level != 0 {
@@ -970,7 +1079,7 @@ fn acquire_full(c: &LockClass, addr: usize, kind: Kind, irqsave: bool, site: &'s
         // The class table, whether or not the chain was cached: a class
         // first taken in interrupt context after its task-context chains
         // were checked is still inferred.
-        if !cpu.busy && (IRQ_INFERENCE || HOLD_BUCKETS != 0) {
+        if !cpu.busy && kind.timed() && (IRQ_INFERENCE || HOLD_BUCKETS != 0) {
             new.cls = CLASSES.slot(&new);
             if IRQ_INFERENCE && kind == Kind::Spin {
                 if let Some((irq_site, on_site)) = CLASSES.infer(new.cls, new.irq_ctx, irqs_on && !new.irq_ctx, site_word(new.site)) {
@@ -1047,7 +1156,7 @@ fn irqsave_release_slow(addr: usize) {
     use azos_arch::Interrupts as _;
     IRQSAVE_CHECKS.fetch_add(1, Ordering::Relaxed);
     // Before `with_cpu` masks them.
-    let irqs_on = azos_arch::ARCH.interrupts_enabled();
+    let irqs_on = ARCH.interrupts_enabled();
     with_cpu(|cpu, _| {
         if let Some(r) = irqsave_out_of_order(irqs_on, cpu.held.held(), addr) {
             record(r);
@@ -1135,7 +1244,7 @@ enum Scope { Remote(usize), Local(Option<usize>) }
 #[inline(never)]
 fn scope_slow(scope: Scope, site: &'static Location<'static>) {
     use azos_arch::Interrupts as _;
-    let irqs_on = azos_arch::ARCH.interrupts_enabled();
+    let irqs_on = ARCH.interrupts_enabled();
     let preempt_on = crate::preempt::depth() == 0;
     SCOPE_CHECKS_RUN.fetch_add(1, Ordering::Relaxed);
     with_cpu(|cpu, n| {
@@ -1182,10 +1291,10 @@ fn holder_word_slow() -> u32 {
     // The hart and the task's class are one observation: with interrupts on,
     // a tick between them moves the task and the word names a CPU the holder
     // is not on (a false F7 report).
-    let prev = azos_arch::ARCH.disable_all();
-    let cpu = azos_arch::ARCH.hart_id() as u32;
+    let prev = ARCH.disable_all();
+    let cpu = ARCH.hart_id() as u32;
     let rt = current_is_rt();
-    azos_arch::ARCH.restore(prev);
+    ARCH.restore(prev);
     (cpu + 1) | if rt { 1 << 31 } else { 0 }
 }
 
@@ -1252,7 +1361,7 @@ pub fn might_wait_device(what: &'static str) {
 #[inline(never)]
 fn might_sleep_at(what: &'static str, site: &'static Location<'static>, device: bool) {
     use azos_arch::Interrupts as _;
-    let irqs_on = azos_arch::ARCH.interrupts_enabled();
+    let irqs_on = ARCH.interrupts_enabled();
     with_cpu(|cpu, n| {
         if !cpu.live || cpu.busy {
             return;
@@ -1262,7 +1371,7 @@ fn might_sleep_at(what: &'static str, site: &'static Location<'static>, device: 
         let r = if crate::isr_depth::in_isr(n) {
             Some(Report::new(What::SleepInIrq, Held::EMPTY, here))
         } else if let Some(h) = cpu.held.held().iter().rev()
-            .find(|h| matches!(h.kind, Kind::Spin | Kind::Rcu) && !h.irq_ctx)
+            .find(|h| matches!(h.kind, Kind::Spin | Kind::Rcu | Kind::Raw) && !h.irq_ctx)
         {
             Some(Report::new(What::SleepUnderSpin, *h, here))
         } else if !irqs_on {
@@ -1380,6 +1489,8 @@ pub struct Stats {
     pub device_wait_notes: u32,
     pub edges: u32,
     pub chains: u32,
+    /// Cycle searches that ran out of room ([`What::SearchCut`]).
+    pub searches_cut: u32,
     /// Releases of a lock the CPU's stack did not hold.
     pub unmatched: u32,
     /// Context switches, `might_sleep` checks and returns to user checked.
@@ -1406,7 +1517,8 @@ pub fn stats() -> Stats {
     let (classes, classes_full) = CLASSES.counts();
     let l = |a: &AtomicU32| a.load(Ordering::Relaxed);
     Stats {
-        violations: l(&VIOLATIONS), notes: l(&NOTES), device_wait_notes: l(&DEVICE_WAIT_NOTES), edges, chains, unmatched: l(&UNMATCHED),
+        violations: l(&VIOLATIONS), notes: l(&NOTES), device_wait_notes: l(&DEVICE_WAIT_NOTES), edges, chains,
+        searches_cut: GRAPH.searches_cut(), unmatched: l(&UNMATCHED),
         switches: l(&SWITCHES), sleep_checks: l(&SLEEP_CHECKS), user_returns: l(&USER_RETURNS),
         classes, classes_full, scope_checks: l(&SCOPE_CHECKS_RUN), irqsave_checks: l(&IRQSAVE_CHECKS), contended: l(&CONTENDED_CHECKS),
         rt_cross_cpu: l(&RT_CROSS_HITS),
@@ -1498,7 +1610,9 @@ pub fn drain(mut f: impl FnMut(&Report)) {
 }
 
 /// Reports that were counted but did not fit LOCKDEP_REPORTS.
-pub fn dropped() -> usize { QUEUED.load(Ordering::Relaxed).saturating_sub(NREPORTS) }
+pub fn dropped() -> usize {
+    QUEUED.load(Ordering::Relaxed).saturating_sub(NREPORTS) + UNQUEUED_NOTES.load(Ordering::Relaxed)
+}
 
 /// Format `l` as `file:line` (or `?`).
 pub struct Site(pub Option<&'static Location<'static>>);
@@ -1557,6 +1671,9 @@ impl core::fmt::Display for Report {
             write!(f, "; reverse order seen: {} taken at {} under the other, taken at {}",
                    Site(self.held.class), Site(self.reverse_site_loc()),
                    Site(self.reverse_held_site_loc()))?;
+        }
+        if self.what == What::Cycle {
+            write!(f, "{}", self.way)?;
         }
         if self.what == What::LevelOrder {
             write!(f, "; level {} held, level {} taken", self.value, self.value2)?;

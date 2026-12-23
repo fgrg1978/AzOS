@@ -3,6 +3,7 @@
 //! Shared bodies of `config get|set` and `ota`. Authority is not checked here, so both consoles do the same thing.
 
 use azos_abi::error::Status;
+use azos_common::envelope::{self, StopSetting};
 #[cfg(feature = "boot-slots")]
 use azos_abi::families::*;
 
@@ -16,20 +17,35 @@ pub fn config_get(key: &[u8], out: &mut [u8]) -> i64 {
         None => refused(Status::NotFound),
         Some(v) if v.len() > out.len() => refused(Status::Invalid),
         Some(v) => {
-            out[..v.len()].copy_from_slice(v);
+            out[..v.len()].copy_from_slice(&v);
             v.len() as i64
         }
     }
 }
 
+/// Run a write of the config table with preemption off. Its writers spin for each other (`azos_config` has no lock that
+/// parks), so one preempted half way through would hold a higher-priority writer on its hart for ever.
+pub(crate) fn write_config<R>(f: impl FnOnce() -> R) -> R {
+    let _whole = azos_sync::critical_section();
+    f()
+}
+
 /// Store `key` and `val`, then apply. `NoSpace` when the key, the value, or the table does not fit.
-/// `Denied` when the Domain's config envelope holds this key: the store is untouched.
+/// `Denied` when the Domain's config envelope holds this key, or the machine is live and a person's stop depends on it: the store is untouched.
 /// A caller with no row is never held.
 pub fn config_set(key: &[u8], val: &[u8]) -> i64 {
-    if !azos_common::envelope::config_write_admitted(key) {
+    if !envelope::config_write_admitted(key) {
         return refused(Status::Denied);
     }
-    if azos_config::cfg_set(key, val) {
+    if envelope::is_stop_key(key) && envelope::setting_held(StopSetting::Config { key: envelope::key_word(key) }) {
+        azos_records::kwarn!("[CFG] {} refused: the machine is live, and a person's stop depends on it (press the stop first)", core::str::from_utf8(key).unwrap_or("?"));
+        return refused(Status::Denied);
+    }
+    if !azos_config::cfg_value_admitted(key, val) {
+        azos_records::kwarn!("[CFG] {} refused: below its floor", core::str::from_utf8(key).unwrap_or("?"));
+        return refused(Status::Invalid);
+    }
+    if write_config(|| azos_config::cfg_set(key, val)) {
         azos_config::cfg_apply();
         crate::apply_config_to_subsystems();
         0
@@ -56,6 +72,8 @@ pub enum Rollback {
 /// Same refusal as boot-loop rollback: `last_good` is a pointer, not proof the bytes are still signed.
 #[cfg(feature = "boot-slots")]
 pub fn ota_rollback() -> Rollback {
+    // A confirmation or an install in between would be written over.
+    let _own = azos_ota::ota_own_boot_meta();
     let mut meta = azos_ota::ota_read_boot_meta();
     if meta.active_slot == meta.last_good {
         return Rollback::Already(meta.active_slot);
@@ -82,9 +100,9 @@ pub fn ota_rollback() -> Rollback {
 /// UTC seconds, or 0 until a clock source or the RTC has set the offset.
 #[cfg(feature = "boot-slots")]
 fn wall_secs() -> u32 {
-    let offset = azos_mm::vdso::clock_offsets().real;
+    let offsets = azos_mm::vdso::clock_offsets();
     let mono = azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::TIMER_FREQ);
-    if offset == 0 { 0 } else { (mono.saturating_add(offset) / 1_000_000_000).min(u64::from(u32::MAX)) as u32 }
+    if offsets.real == 0 { 0 } else { (mono.saturating_add(offsets.real_offset(mono)) / 1_000_000_000).min(u64::from(u32::MAX)) as u32 }
 }
 
 /// The staged set becomes the next boot. Returns its `sec_epoch`, or a negative `Status`.

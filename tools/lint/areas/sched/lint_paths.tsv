@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Paths of the lints of this area (tools/lint/lint_select.py): label, TAB, globs.
+slot tables lint	crates/** arch/** kernel/src/** tools/lint/slot_tables_lint.py tools/lint/task_place_lint.* @areas

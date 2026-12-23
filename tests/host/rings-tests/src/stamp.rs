@@ -4,7 +4,7 @@
 //! `canary-stamp-dropped`: the producer stamps what it dropped.
 
 use azos_rings::region::{BytesProducer, Publish, RingStep, SpscBytes};
-use azos_rings::{GenCounter, Stamp, StampBook};
+use azos_rings::{Stamp, StampBook};
 
 const CAP: u32 = 4;
 const SLOT: u32 = 64;
@@ -80,15 +80,4 @@ fn the_sequence_wraps_with_the_u32() {
     book.record(Stamp { gen: 2, seq: 0, ts_ns: 6 });
     assert_eq!(book.lookup(u32::MAX).map(|s| s.ts_ns), Some(5));
     assert_eq!(book.lookup(0).map(|s| s.ts_ns), Some(6));
-}
-
-#[test]
-fn a_generation_is_never_zero_and_moves_on_every_reinit() {
-    let g = GenCounter::new();
-    assert_eq!(g.current(), 1);
-    assert_eq!(g.bump(), 2);
-    assert_eq!(g.current(), 2);
-    let w = GenCounter::at(u32::MAX);
-    assert_eq!(w.bump(), 1, "the wrap skips 0");
-    assert_eq!(GenCounter::at(0).current(), 1);
 }

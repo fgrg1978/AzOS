@@ -75,6 +75,8 @@ Source: `crates/core/energy/src/seams.rs`, `crates/core/sched/src/energy.rs` (`i
 
 The idle task of each CPU waits through `azos_sched::energy::idle_wait` (with `ENERGY`) or the `IdleGovernor` seam (without). The state is entered with `Cpu::cpu_idle(depth)`, which idles the calling CPU in the state of index `depth` and returns how long it slept in microseconds, measured whatever the depth. Depth 0 is `wfi` (`hlt` on x86_64); depth `d >= 1` is the `d`-th idle state of the model for the CPU's domain. Like `wfi`, it returns when any interrupt is pending. If a depth cannot be entered, the CPU enters the deepest state below it that can be, else the shallow wait.
 
+`Cpu::cpu_idle_on(depth, word, expected)` is the same wait ended also by another CPU's store to `word`, where `Cpu::idle_watches(depth)` says the state allows it: depth 0 with Zawrs (`wrs.nto`) on riscv64, depth 0 on aarch64 (`WFE` on the exclusive monitor, not while the timer's event stream is on), and every depth on x86_64 when the ladder has a state (depth 0 is then `mwait` C1). The scheduler uses it so that waking an idle CPU sends no interrupt ([scheduler.md](scheduler.md#idle-class)).
+
 | ISA | Depth 0 | Depth `d >= 1` |
 |---|---|---|
 | riscv64 | `wfi` | SBI HSM `hart_suspend` with the state's `riscv,sbi-suspend-param`. A retentive type (bit 31 clear) keeps the hart's state and the call returns on wake-up. A non-retentive type is entered only with `CPU_IDLE_POWERDOWN` and a registered resume entry: the hart saves its context, resumes at the secondary entry and restores it |
@@ -132,7 +134,7 @@ Policy is `azos_energy::thermal`; sensors and clocks are `azos_thermal`. A **zon
 | `TripKind::Passive` | cool by capping the clock (cooling maps apply) |
 | `TripKind::Active` | recorded, no clock action of its own |
 | `TripKind::Hot` | capping was not enough: degrade level `LEVEL_SLOW` (2) |
-| `TripKind::Critical` | an orderly shutdown is requested |
+| `TripKind::Critical` | an orderly shutdown is requested, and asked again each second while a vehicle armed for flight refuses it |
 | `CoolingMap` | while trip `trip` is active, cap domain `domain` by a state between `min_state` and `max_state` (state `n` = at most OPP `top - n`) |
 
 **Cooling by capping.** At or above a trip's temperature, a map's state rises by one per evaluation, clamped to `min_state..=max_state`. Inside the hysteresis band the state holds. Below the band the trip is inactive and the state falls by one per evaluation. A domain's cap is the largest state over every map that names it, in every zone.
@@ -228,7 +230,7 @@ Policy lives in user space; the kernel enforces limits. The `Power` interface (`
 
 | Op | Effect |
 |---|---|
-| `shutdown`, `reboot` | orderly power-off or reboot; `once_only`, never retried |
+| `shutdown`, `reboot` | orderly power-off or reboot; `once_only`, never retried; `REFUSED` while a vehicle is armed for flight |
 | `suspend` | system suspend ([System suspend](#system-suspend)) |
 | `wake_all` | end a partial wake: every frozen row thaws and `suspend` answers; `NO_RESOURCE` with no suspend running, `UNSUPPORTED` without `SUSPEND_FREEZER` |
 | `sched_hz`, `set_sched_hz` | read or set the tick rate (`POWER_SCHED_HZ_MIN`..`POWER_SCHED_HZ_MAX`, 10..10000 Hz; `BAD_ARGUMENT` outside) |
@@ -307,9 +309,19 @@ Source: `crates/core/devif/src/power.rs` (`DevicePower`, `runtime`), `userspace/
 
 With Kconfig `CPU_HOTPLUG`, the `cpu_online(cpu, on)` op of the `power` endpoint (needs `WRITE`) stops a CPU and starts it again. It answers `OK` with the number of tasks moved off the CPU (offline) or of CPUs online (online); `REFUSED` with a `HotplugReason` code; `BAD_ARGUMENT` for `on > 1`; `UNSUPPORTED` without the option. Every change and every refusal is a `Rule::CpuHotplug` decision record and a console line.
 
-**Offline.** A `cpu-down` thread pinned to the CPU cuts the online prefix first, then drains: ready tasks move to other CPUs (`migrate_off_cpu`, each placed where `find_best_cpu` puts a new task), timer sleepers move to the takeover CPU's heap (`timer_sleepers::migrate_off`), and the CPU stops through the firmware. A task queued onto it in the window before the stop is moved by a rescue drain afterwards. **Online.** The CPU is started through its secondary entry; a CPU that went offline resumes where it stopped (the saved-context path), one that never ran starts as at boot.
+**Offline.** A `cpu-down` thread pinned to the CPU cuts the online prefix first, then drains: ready tasks move to other CPUs (`migrate_off_cpu`, each placed where `find_best_cpu` puts a new task), timer sleepers move to the takeover CPU's heap (`timer_sleepers::migrate_off`), its interrupts leave it (below), the free frames it had cached go back to the lists (`pmm::cpu_cache_stop`), and the CPU stops through the firmware. A task queued onto it in the window before the stop is moved by a rescue drain afterwards. **Online.** The CPU is started through its secondary entry; a CPU that went offline resumes where it stopped (the saved-context path), one that never ran starts as at boot.
 
 A stopping CPU leaves the percpu online mask and enters RCU's extended quiescent state, so a grace period that already waits for it ends; a CPU that comes back re-enters both before it unmasks, since it may open read sections from there. A waker can have placed a task on the CPU before the cut and enqueue it at any later time: the CPU's last drain and the requester's take the deferred wake list as well as the queue (`drain_stopped_cpu`), and a wake that lands later finds the CPU stopped in `ring_doorbell` and moves the task itself, a task pinned to that CPU included (a pin cannot be honoured there).
+
+**Interrupts.** A CPU stops only with no interrupt left on it (`azos_irq::hotplug::leave`). The lines and message slots bound to it move to the takeover CPU, and a device queue's vector to another CPU of the same device (`azos_irq::managed`), so a device with a vector per queue does not land whole on one CPU. The contract:
+
+- An interrupt that will not move keeps the CPU online: the controller or the device refused, a handler's reservation is on that CPU, or the managed table had no room for the vector. Whatever had moved goes back, the request answers `InterruptStays`, and the console names the line.
+- A shared INTx line moves once for all its handlers, including budgeted sharers. If the controller leaves it on the departing CPU, the refusal names the physical line. A first sharer that routes the line after the CPU's interrupts have left uses the takeover CPU.
+- A line in service moves at its acknowledgement, when the CPU has already stopped. If the controller refuses then, a `line-grant` record names the line and its owner (`why` 17), and the line is served again once the CPU is back.
+- A bind that chose the CPU before it left and stores after it left lands where the others went. A bind on a reservation of that CPU, or of a message (which names its CPU), answers `Busy`: bind again.
+- A reservation or a declared task is not admitted on a CPU that is leaving, and one admitted just before ends the change with `RealTime`.
+
+When the CPU is back the queues' vectors go home. The lines bound to it do too with the topology's `[sched] irq_return`; after a change that was undone they always do.
 
 | ISA | Stop | Start |
 |---|---|---|
@@ -335,8 +347,9 @@ The scheduler walks the online CPUs as a prefix `0..n`, so offline takes the hig
 | `Timeout` | the CPU did not reach the point where it can stop or start in time; it is as it was |
 | `FirmwareRefused` | the firmware refused; the CPU is as it was |
 | `NeverStopped` | online only: the CPU never stopped here, so there is no saved context to resume |
+| `InterruptStays` | offline only: an interrupt that lands on the CPU would not move; the CPU is online with all its interrupts |
 
-Source: `crates/core/sched/src/smp.rs` (`cpu_offline`, `cpu_online`), `crates/core/sched/src/hart_set.rs` (`HotplugReason`, `check_offline`, `check_online`), `crates/core/sched/src/scheduler/lifecycle.rs` (`migrate_off_cpu`), `crates/core/sched/src/timer_sleepers.rs` (`migrate_off`), `arch/riscv/src/firmware.rs`, `arch/aarch64/src/firmware.rs`, `arch/x86_64/src/smp.rs` (`stop_current`, `park_init`), `crates/core/syscall/src/power.rs` (`cpu_online`), `userspace/services/power/src/main.rs` (`cpu_cmd`), `config/arch/Kconfig.platform` (`CPU_HOTPLUG`).
+Source: `crates/core/sched/src/smp.rs` (`cpu_offline`, `cpu_online`), `crates/core/sched/src/hart_set.rs` (`HotplugReason`, `check_offline`, `check_online`), `crates/core/irq/src/hotplug.rs` (`leave`, `come_back`), `crates/core/sched/src/scheduler/lifecycle.rs` (`migrate_off_cpu`), `crates/core/sched/src/timer_sleepers.rs` (`migrate_off`), `arch/riscv/src/firmware.rs`, `arch/aarch64/src/firmware.rs`, `arch/x86_64/src/smp.rs` (`stop_current`, `park_init`), `crates/core/syscall/src/power.rs` (`cpu_online`), `userspace/services/power/src/main.rs` (`cpu_cmd`), `config/arch/Kconfig.platform` (`CPU_HOTPLUG`).
 
 ## System suspend
 
@@ -345,7 +358,8 @@ With Kconfig `SYSTEM_SUSPEND` (depends on `ENERGY`; unavailable on the robot, in
 ```text
 gates      enabled; the platform can sleep and come back; no system power
            assertion live; no row to freeze holds a live effect; one CPU
-           online; the caller holds a wake source
+           online; the caller holds a wake source, and no line of its own
+           waits for its acknowledgement
 record     Rule::Suspend, Admit, state ENTER
 freeze     user tasks stop at their next return to user mode
 quiesce    devices go down (suspend to idle: the volumes are synced only)
@@ -367,7 +381,7 @@ A step that fails undoes the steps before it, newest first, and the suspend is r
 | `NoFirmware` | 2 | the firmware does not implement the call |
 | `NoResumeEntry` | 3 | the kernel has no entry point for the firmware to resume at |
 | `NoAcpiS3` | 4 | x86_64: S3 needs the DSDT's `\_S3` object, which only an AML interpreter reads |
-| `CpusOnline` | 5 | a CPU other than the caller's is online (with `CPU_HOTPLUG`, take them off first) |
+| `CpusOnline` | 5 | a CPU other than the caller's is online (with `CPU_HOTPLUG`, take them off first), or one is changing now; from this gate until the suspend ends no CPU changes (`cpu_online` answers `Busy`) |
 | `NoWakeSource` | 6 | the caller holds no interrupt capability: nothing could end the sleep |
 | `FreezeFailed` | 7 | the user tasks could not be frozen |
 | `DeviceBusy` | 8 | a device refused to go down (a live wakelock, or a failing callback) |
@@ -377,7 +391,7 @@ A step that fails undoes the steps before it, newest first, and the suspend is r
 | `InProgress` | 12 | another suspend is running |
 | `Asserted` | 13 | a task holds a system power assertion (blockers: the live ones) |
 | `EffectLive` | 14 | a row the freeze would hold has a live effect: its Domain holds effects in the effect gate's speculation (blockers: those tasks); also refuses a redark |
-| `WakePending` | 15 | a wake source fired while the machine was going down |
+| `WakePending` | 15 | an interrupt line of the caller fired before the suspend and is not acknowledged, so it is masked and could not end the sleep (blockers: 1; the line above the low byte of the record's reason); or a wake source fired while the machine was going down |
 
 The record states are `ENTER` (1), `RESUME` (2, the milliseconds slept above the low byte), `WAKE_PARTIAL` (3, the woken root row's topology index plus one above the low byte; also written for each widen, with the widened row) and `REDARK` (4, the milliseconds the set was up above the low byte). A redark refused by a live effect is a `Refuse` record of state `REDARK`, reason 14, and the machine comes up in full.
 
@@ -411,6 +425,164 @@ In the kernel's platform (`KernelSuspend`), wake sources are the interrupt capab
 On a resume where the monotonic counter stopped, `slept_ns` (the persistent clock's advance minus the monotonic clock's) is added to the boot offset with `vdso_add_suspended`, so `CLOCK_BOOTTIME` includes the sleep ([time.md](time.md)).
 
 Source: `crates/drivers/power/src/pm/suspend.rs`, `crates/drivers/power/src/pm.rs`, `kernel/src/boot/energy.rs` (`KernelSuspend`, `install_suspend`, `install_wake_sources`, `enter_firmware`), `crates/core/sched/src/freezer.rs`, `crates/core/sched/src/freeze_rule.rs`, `crates/core/syscall/src/trap/syscall.rs` and `kernel/src/trap/kernel.rs` (the freeze points), `arch/x86_64/src/firmware/suspend.rs`, `config/arch/Kconfig.platform` (`SYSTEM_SUSPEND`, `SUSPEND_FREEZER`, `SUSPEND_TO_IDLE`, `SUSPEND_WAKE_SOURCES`, `SUSPEND_WAKE_CLOSURE`, `WAKE_REDARK_IDLE_MS`), `crates/core/devif/src/power.rs` (`Power::suspend`, `Power::wake_all`).
+
+## Low-power island contract
+
+An island is an AMP co-processor that runs a fixed set of AzOS-micro tasks while
+the application CPUs sleep. The first client is a periodic sensor sampler. It
+keeps a bounded batch of readings locally and requests a partial wake when a
+configured threshold is crossed. The contract is reserved here for the board
+implementation.
+
+### Identity and lifetime
+
+The host uses the `[island.NAME]` row in its signed
+[`CAPS.TOML`](design/static-topology.md). This fragment illustrates the current
+schema. The digest is illustrative.
+
+```toml
+[island.sensor]
+image = "SENSOR.BIN"
+sha256 = "abababababababababababababababababababababababababababababababab"
+mailbox = "sensor-inbox"
+wake = ["sample-threshold"]
+```
+
+The trusted loader resolves the image within the admitted boot image, verifies its
+signature under the firmware trust policy and matches the exact executable bytes
+to the row's SHA-256. Before releasing reset it verifies the target ISA and board,
+entry point, load ranges, and the identity of the signed micro topology bound to
+that image. Copy only into board-reserved memory. Install the memory, DMA and
+peripheral restrictions before the core can execute. A digest or signature failure
+keeps the core in reset and publishes no queue grants. A DTB can describe the
+hardware resources, but only the signed policy can authorize their use.
+
+Wait for a bounded ready handshake with the expected protocol version and a new
+session generation before giving clients access. On timeout, fault or stop, mask
+the island wake route, revoke queue grants, fail outstanding requests and quiesce
+or reset the core. Reinitialize shared buffers for each generation. Late
+completions and wake records from earlier generations have no effect.
+
+### Tasks and transport
+
+An offload is a call to a named, statically admitted micro task. Its IDL
+operations, client grants, allowed peripherals, maximum outstanding work, time
+budget and enabled wake events are bound by the host and micro signed topologies.
+The host placement `place = lp-island` is reserved for an explicit binding to
+that island and task. It uses the same IDL as a local service. Reject a missing
+binding or unsupported placement before launch. The designated host and micro
+Domains receive only their own send or receive rights. Neither side accepts raw
+capability handles, pointers, or resource grants from the wire.
+
+Use native IPC queues for requests and replies. The row names the mailbox's
+queue binding. The board supplies bounded shared memory and doorbells, with
+explicit cache maintenance on non-coherent hardware and publication before the
+doorbell. The wake signal is a separate logical route. Validate lengths, IDs and
+generation on ingress, even from signed firmware. Pass a bounded execution
+budget and use a host-side deadline for the reply so neither side needs the
+other's clock epoch. Full queues return backpressure or use a bounded wait. A
+timed-out request is not replayed automatically because it might have executed
+on the island. Syscalls acquire authority or sleep. The queue carries the data.
+
+### Wake and energy states
+
+| State | Contract |
+|---|---|
+| Off | Core in reset or powered down. Queue grants withdrawn and wake masked. |
+| Ready | Verified firmware and current session. Host is awake and queue traffic is enabled. |
+| Autonomous | Host suspended. The island retains its declared resources and runs admitted work within its budgets. Ordinary replies remain queued without waking the host. |
+
+An island may request autonomous operation only when the board guarantees that
+the chosen suspend state retains the island, shared memory and wake route, and
+the energy policy admits the work and wake budget. The host checks real-time
+slack and the existing suspend constraints. Arm wake and check for a latched
+event before sleep so an event racing suspend is handled as `WakePending`.
+If mandatory island work cannot be retained, refuse that sleep state.
+
+Only the selected event IDs from the row's `wake` list are armed, each bound to
+a signed host wake root. The firmware checks the event and budget before ringing
+the wake doorbell. The host checks the event, session and source before thawing
+the root's signed `wake_closure`. The usual power authority controls full
+resume. A board must provide a wake route distinct from ordinary notifications
+and bound spurious wake-ups. An IRQ can bring a CPU out of idle before software
+validates its payload, so software filtering alone cannot qualify a board.
+
+### Boards and confinement
+
+A board qualifies for an island only if the loader can impose the remote core's
+memory, DMA and peripheral access before it releases reset. A board that cannot
+keeps the core in reset. A signature and digest check on the image does not
+replace confinement: it authenticates the code, not what the code can reach.
+
+| Board | Role | Island core | Confinement before reset release |
+|---|---|---|---|
+| ESP32-C3 | First AzOS-micro board | None | Not applicable: no island core is released |
+| ESP32-C6 | AzOS-micro on the HP core | LP core held in reset | Not established: PMP and PMA do not govern the LP core, APM coverage of it is unverified |
+| i.MX 93 EVK | First AMP island | Cortex-M33 | AHAB container authenticated by the ELE, memory, DMA and peripherals partitioned by TRDC (unverified) |
+
+On the ESP32-C6 no LP core executes code. ESP-IDF states that PMP and PMA cannot
+govern accesses by the low-power core or other masters such as the GDMA, and
+that APM covers the gap; it also states that the LP core can reach all HP SRAM
+and peripherals while the system is active. The LP core is released only when
+the loader can confine it, and a board port that does so is a separate change.
+[ESP-TEE advanced topics](https://docs.espressif.com/projects/esp-idf/en/latest/esp32c6/security/tee/tee-advanced.html),
+[ESP-IDF LP core](https://docs.espressif.com/projects/esp-idf/en/latest/esp32c6/api-reference/system/ulp-lp-core.html)
+
+The LP core has 16 KiB of LP SRAM, so it also needs an image that fits. The
+`make micro` image holds the topology parser and the signature and digest
+verification on the device. That code alone is more than ten times 16 KiB, and
+the image with its tasks is larger still. An island core with that little memory
+needs a verifier outside the island and a topology the island does not parse. Do not
+shrink this contract to fit a board.
+
+On the i.MX 93 the M33 image is an AHAB container authenticated by the ELE. The
+loader's signature and SHA-256 check is not enough: the SoC resource controller
+(TRDC) imposes the M33's memory, DMA and peripherals, and the TRDC setup is
+checked on the board before this row is marked supported.
+[NXP AN15075](https://www.nxp.com/docs/en/application-note/AN15075.pdf)
+
+### First island board and configuration
+
+The i.MX 93 EVK is the first AMP island. Its Cortex-M33, in the real-time domain,
+can keep monitoring while the aarch64 Cortex-A55 domain is power gated. Start with suspend-to-idle on the EVK and qualify deeper states against
+retention, wake routing, isolation, exit latency and measured energy. The M33
+needs an AzOS-micro Cortex-M port with MPU-backed domains. The current
+AzOS-micro build is riscv32 with PMP. A riscv64 host can reuse the same contract
+with a suitable PMP-capable island. x86_64 has no candidate board in this design.
+[NXP i.MX 93 data sheet](https://www.nxp.com/docs/en/data-sheet/IMX93CEC.pdf)
+
+`TOPOLOGY_MAX_ISLANDS` and `TOPOLOGY_ISLAND_WAKE` already size the declaration.
+The implementation will add LOW_POWER_ISLAND, default `n`, dependent on
+`ENERGY`, `SYSTEM_SUSPEND` and an explicitly supported board backend. A build
+without that backend reports unsupported island placement. No preset enables
+the feature at this stage. Board support governs the available states. Signed
+topology governs per-island work, wake policy and grants.
+
+Linux remoteproc supplies a firmware lifecycle and can register virtio devices
+from the firmware's resource table. Linux rpmsg and OpenAMP use virtio shared
+rings for remote message transport. AzOS binds resources and services in signed
+topology and grants access through its native queue capabilities. A remote
+resource table or name announcement confers no authority.
+[Linux remoteproc](https://docs.kernel.org/staging/remoteproc.html),
+[Linux rpmsg](https://docs.kernel.org/staging/rpmsg.html),
+[OpenAMP RPMsg](https://openamp.readthedocs.io/en/latest/protocol_details/rpmsg.html)
+
+### Acceptance and mutation tests
+
+The host gate parses the example with the current topology parser. The other
+rows specify tests to add with the implementation, using a simulated backend
+for refusals and the EVK for physical wake, isolation and retention.
+
+| Mutation | Test that must fail |
+|---|---|
+| Remove the documented island example or its wake list | Host gate `energy: island topology example` |
+| Drop a board from the confinement table, leave its confinement empty or release the ESP32-C6 LP core | Host gate `energy: island topology example` |
+| Skip signature verification or digest comparison | A tampered image and a correctly signed substitute both leave reset asserted and grants absent |
+| Admit undeclared tasks or bypass queue rights | An undeclared task and a client without send rights both fail before the micro task runs |
+| Deliver an old-generation message | Restart with a queued reply and a pending wake. Neither is delivered in the new session |
+| Wake the host on an ordinary reply or undeclared event | The EVK stays suspended for both, then thaws only the declared root closure for a valid event |
+| Ignore a wake racing sleep entry | A threshold event injected between arming and entry stays latched and prevents a lost wake |
+| Admit sleep without retention or real-time slack | State selection refuses the requested sleep with mandatory island work |
 
 ## Battery
 

@@ -12,6 +12,9 @@ non-coherent masters and the bounce-buffer decision.
 no_std, no allocator, no locks, host-tested via tests/host/dma-tests.
 """
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("azos"))'] }
+
 [dependencies]
 azos_common = { path = "../../core/common" }
 
@@ -37,3 +40,5 @@ write-no-sync-canary = []
 owned-keep-mapped-canary = []
 # Host canary (tests/host/dma-tests): a pass-through domain is reported as translated.
 claim-translated-canary = []
+# Host canary (tests/host/dma-tests): a page source that can be asked for a run under the mask is tried block by block instead.
+alloc-below-loop-canary = []

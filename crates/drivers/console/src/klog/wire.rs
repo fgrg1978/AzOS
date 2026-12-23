@@ -73,7 +73,7 @@ pub struct Record {
     pub ts: u64,
     pub level: u8,
     pub flags: u8,
-    pub cpu: u8,
+    pub cpu: u16,
     module_len: u8,
     msg_len: u16,
     module: [u8; MODULE_BYTES],
@@ -82,7 +82,7 @@ pub struct Record {
 
 impl Record {
     /// A record the reader builds for a line of its own. Module and message are cut to their fields.
-    pub fn make(seq: u64, ts: u64, level: u8, flags: u8, cpu: u8, module: &str, msg: &[u8]) -> Record {
+    pub fn make(seq: u64, ts: u64, level: u8, flags: u8, cpu: u16, module: &str, msg: &[u8]) -> Record {
         let mut r = Record::empty();
         r.seq = seq;
         r.ts = ts;
@@ -99,7 +99,7 @@ impl Record {
     }
     /// The record a ring slot held. `len` is the envelope's. Fields are cut to
     /// their sizes, so a payload this reader did not write cannot read past the slot.
-    pub fn decode(seq: u64, ts: u64, level: u8, flags: u8, cpu: u8, len: u16, payload: &[u8]) -> Record {
+    pub fn decode(seq: u64, ts: u64, level: u8, flags: u8, cpu: u16, len: u16, payload: &[u8]) -> Record {
         let mut r = Record::empty();
         r.seq = seq;
         r.ts = ts;
@@ -130,7 +130,7 @@ impl Record {
 }
 
 /// Most bytes [`line`] can write: the fixed fields, plus [`MSG_BYTES`] with each byte escaped to four.
-pub const LINE_MAX: usize = 20 + 1 + 20 + 1 + 3 + 1 + 2 + 1 + MODULE_BYTES + 1 + MSG_BYTES * 4 + 1;
+pub const LINE_MAX: usize = 20 + 1 + 20 + 1 + 5 + 1 + 2 + 1 + MODULE_BYTES + 1 + MSG_BYTES * 4 + 1;
 
 /// `E`, `W`, `I`, `D`, or `?` for a level this format does not name.
 pub const fn level_letter(level: u8) -> u8 {
@@ -204,7 +204,7 @@ pub fn line(r: &Record, ts_hz: u64, out: &mut [u8]) -> usize {
 /// [`line`] from its parts. A security record's message is longer than a
 /// kernel-log record's, so `out` has to hold it.
 #[expect(clippy::too_many_arguments, reason = "The formatter takes the record header fields and borrows the payload and output buffers")]
-pub fn line_of(seq: u64, ts: u64, ts_hz: u64, cpu: u8, level: u8, partial: bool, module: &[u8], msg: &[u8], out: &mut [u8]) -> usize {
+pub fn line_of(seq: u64, ts: u64, ts_hz: u64, cpu: u16, level: u8, partial: bool, module: &[u8], msg: &[u8], out: &mut [u8]) -> usize {
     let ts_us = if ts_hz == 0 { ts } else { (ts as u128 * 1_000_000 / ts_hz as u128) as u64 };
     let mut p = Put { out, n: 0 };
     p.dec(seq);
@@ -247,7 +247,7 @@ pub fn line_of(seq: u64, ts: u64, ts_hz: u64, cpu: u8, level: u8, partial: bool,
 pub struct Line<'a> {
     pub seq: u64,
     pub ts_us: u64,
-    pub cpu: u8,
+    pub cpu: u16,
     pub level: u8,
     pub partial: bool,
     /// `-` when the record had no module.
@@ -275,7 +275,7 @@ pub fn parse(text: &[u8]) -> Option<Line<'_>> {
     let mut f = text.splitn(6, |&b| b == b' ');
     let seq = dec(f.next()?)?;
     let ts_us = dec(f.next()?)?;
-    let cpu = u8::try_from(dec(f.next()?)?).ok()?;
+    let cpu = u16::try_from(dec(f.next()?)?).ok()?;
     let lv = f.next()?;
     let (letter, partial) = match lv {
         [l] => (*l, false),

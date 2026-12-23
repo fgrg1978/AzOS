@@ -185,13 +185,11 @@ fn sync_needs_write_and_answers_what_the_volumes_did() {
     impl FileOps for Volumes {
         fn open_at(&self, _: &[u8], _: &[u8], _: azos_abi::fs::OpenFlags) -> i64 { -1 }
         fn close(&self, _: i32) -> i64 { -1 }
-        fn read(&self, _: i32, _: &mut [u8]) -> i64 { -1 }
-        fn write(&self, _: i32, _: &[u8]) -> i64 { -1 }
-        fn lseek(&self, _: i32, _: i64, _: i32) -> i64 { -1 }
+        fn read(&self, _: i32, _: azos_abi::fs::Place, _: &mut [u8]) -> i64 { -1 }
+        fn write(&self, _: i32, _: azos_abi::fs::Place, _: &[u8]) -> i64 { -1 }
         fn dup(&self, _: i32) -> i64 { -1 }
         fn mkdir(&self, _: &[u8], _: &[u8]) -> i64 { -1 }
         fn unlink(&self, _: &[u8], _: &[u8]) -> i64 { -1 }
-        fn readdir(&self, _: &[u8], _: u32) -> Option<([u8; azos_abi::syscall_nr::READDIR_NAME_BYTES], u32, bool)> { None }
         fn release_all(&self, _: u32) -> usize { 0 }
         fn read_whole(&self, _: &[u8], _: &mut [u8]) -> usize { 0 }
         fn sync_all(&self) -> SyncAllOut {
@@ -217,4 +215,21 @@ fn sync_needs_write_and_answers_what_the_volumes_did() {
     assert_eq!(rw.sync(), Out::new(outcome::FAULT, 2));
     assert_eq!(CALLS.load(Ordering::SeqCst), 2);
     crate::file_ops::__file_ops_clear_for_tests();
+}
+
+/// The tick rate is the pace a stop's reader wakes at: while the drone flies it does not change, whatever the caller's right.
+///
+/// Mutant `tick-rate-free-in-flight`.
+#[test]
+fn tick_rate_holds_in_flight() {
+    use azos_common::envelope::{clear_setting_hold_for_test, set_setting_hold, StopSetting};
+    let _g = serial();
+    let tid = setup();
+    let before = azos_time::sched_hz_get();
+    set_setting_hold(|s| matches!(s, StopSetting::TickRate { hz: 200 }));
+    let held = server(tid, CapPerms::RW).set_sched_hz(200);
+    let after = azos_time::sched_hz_get();
+    clear_setting_hold_for_test();
+    assert_eq!((held, after), (Out::err(outcome::REFUSED), before));
+    assert_eq!(server(tid, CapPerms::RW).set_sched_hz(before.max(100)), Out::ok(()));
 }

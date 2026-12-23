@@ -11,8 +11,9 @@ mod tests {
     use azos_linux_abi::errno as le;
     use azos_linux_abi::nr;
     use azos_abi::cap::{CapHandle, ty, CapType};
-    use azos_abi::ushell::{Role, RoleEntry, STARTUP_ROLES};
-    use azos_linux_rt::{ExecFd, Native, NativeIds, NativeMem, PipeReady, Runtime, SpawnImage, Startup, NAME_BYTES};
+    use azos_abi::ushell::{Role, RoleEntry};
+    const STARTUP_ROLES: usize = lx::startup::STARTUP_FDS;
+    use azos_linux_rt::{ExecFd, Native, NativeIds, NativeMem, PipeReady, Runtime, SpawnImage, Startup};
     use std::cell::RefCell;
     use std::collections::BTreeMap;
 
@@ -21,9 +22,13 @@ mod tests {
     struct Model {
         files: BTreeMap<Vec<u8>, Vec<u8>>,
         dirs: Vec<Vec<u8>>,
+        /// The entry of any directory from which the medium fails.
+        unreadable_from: Option<u32>,
         /// handle -> (path or pipe id, offset, is_pipe)
         handles: BTreeMap<u32, (Vec<u8>, usize, Option<usize>)>,
         pipes: Vec<Vec<u8>>,
+        /// What the next `pipe` answers when it is refused (0: it is made).
+        pipe_refused: i64,
         next_handle: u32,
         console: Vec<u8>,
         closed: Vec<u32>,
@@ -79,7 +84,7 @@ mod tests {
         clear_tid: u64,
         /// `spawn_image` calls (path, argv, argc, env, envc, cwd, fds), what the next answers (0: a
         /// child id) and the exit code the child will have.
-        spawned: Vec<(Vec<u8>, Vec<u8>, u32, Vec<u8>, u32, Vec<u8>, [ExecFd; 8])>,
+        spawned: Vec<(Vec<u8>, Vec<u8>, u32, Vec<u8>, u32, Vec<u8>, [ExecFd; lx::startup::STARTUP_FDS])>,
         spawn_answer: i64,
         spawn_code: i32,
         /// The spawned child ends after this many sleeps (0: it has ended at the spawn).
@@ -96,6 +101,8 @@ mod tests {
         fill_on_sleep: Option<(usize, Vec<u8>)>,
         /// Every deadline the process slept until.
         sleeps: Vec<u64>,
+        /// The length of every private buffer asked for.
+        buffers: Vec<usize>,
     }
 
     struct Mock(RefCell<Model>);
@@ -199,7 +206,7 @@ mod tests {
         fn handle_is_pipe(&self, h: u32) -> bool {
             // The model names a pipe end by the kind of its handle (a pipe is a
             // shared region; the runtime's tokens are not capabilities).
-            CapHandle::from_raw(h).kind() == ty::SHM.raw()
+            CapHandle::from_wire((h) as u64).unwrap_or(azos_abi::cap::CAP_NULL).kind() == ty::SHM.raw()
         }
         fn pipe_read(&self, h: u32, buf: &mut [u8], nonblock: bool) -> i64 {
             self.0.borrow_mut().nonblock.push((h, nonblock));
@@ -211,6 +218,9 @@ mod tests {
         }
         fn pipe(&self, ends: &mut [u32; 2]) -> i64 {
             let mut m = self.0.borrow_mut();
+            if m.pipe_refused < 0 {
+                return m.pipe_refused;
+            }
             m.pipes.push(Vec::new());
             let id = m.pipes.len() - 1;
             for e in ends.iter_mut() {
@@ -241,26 +251,28 @@ mod tests {
             }
             Err(azos_abi::error::Status::NotFound.to_syscall_ret())
         }
-        fn readdir(&self, dir: &[u8], idx: u32, name: &mut [u8; NAME_BYTES]) -> Result<Option<(u32, bool)>, i64> {
+        fn read_dir(&self, dir: &[u8], cookie: u64, buf: &mut [u8]) -> Result<usize, i64> {
             let m = self.0.borrow();
+            if m.unreadable_from.is_some_and(|i| cookie >= u64::from(i)) {
+                return Err(azos_abi::error::Status::Io.to_syscall_ret());
+            }
             let d = trim(dir);
-            let mut entries: Vec<(Vec<u8>, u32, u32)> = Vec::new();
             let prefix = if d == b"/" { b"/".to_vec() } else { [d, b"/"].concat() };
-            for (p, data) in &m.files {
-                if let Some(rest) = p.strip_prefix(prefix.as_slice()) {
-                    if !rest.contains(&b'/') {
-                        entries.push((rest.to_vec(), data.len() as u32, 0));
-                    }
+            let entries = m.files.iter().filter_map(|(p, data)| {
+                p.strip_prefix(prefix.as_slice()).filter(|rest| !rest.contains(&b'/')).map(|name| (name, data.len()))
+            });
+            let mut used = 0;
+            for (i, (name, len)) in entries.enumerate().skip(cookie as usize) {
+                if m.unreadable_from.is_some_and(|limit| i >= limit as usize) {
+                    break;
+                }
+                let e = azos_abi::fs::DirItem { next: i as u64 + 1, size: len as u64, kind: azos_abi::fs::NodeKind::File, name };
+                match e.put(&mut buf[used..]) {
+                    Some(n) => used += n,
+                    None => break,
                 }
             }
-            match entries.get(idx as usize) {
-                Some((n, s, dd)) => {
-                    *name = [0; NAME_BYTES];
-                    name[..n.len()].copy_from_slice(n);
-                    Ok(Some((*s, *dd != 0)))
-                }
-                None => Ok(None),
-            }
+            Ok(used)
         }
         fn page_size(&self) -> u64 {
             4096
@@ -402,7 +414,7 @@ mod tests {
             let slot = m.next_thread as u16;
             m.next_thread += 1;
             m.threads.push((newsp, clear_tid, tls, settid, start.gpr[REG_RESULT], start.gpr[azos_abi::foreign::REG_SP], tid));
-            i64::from(CapHandle::pack(ty::THREAD, 1, slot).as_raw())
+            CapHandle::pack_checked(ty::THREAD, 1, (slot) as u32).expect("handle fields fit").to_ret()
         }
         fn thread_exit(&self, code: i32) -> ! {
             self.0.borrow_mut().thread_exited = Some(code);
@@ -414,6 +426,10 @@ mod tests {
         }
         fn thread_pointer(&self) -> u64 {
             0x7777
+        }
+        fn with_buffer(&self, len: usize, use_buf: &mut dyn FnMut(&mut [u8]) -> i64) -> i64 {
+            self.0.borrow_mut().buffers.push(len);
+            use_buf(&mut vec![0; len])
         }
         fn spawn_image(&self, img: &SpawnImage) -> i64 {
             let mut m = self.0.borrow_mut();
@@ -462,8 +478,12 @@ mod tests {
 
     /// A native handle of kind `kind`, as the kernel packs them (the runtime
     /// reads the kind from the handle's own bits).
+    ///
+    /// The runtime's `Native` trait carries handles as `u32` (a handle is 32 bits wide
+    /// today), so the model converts with a check: a wider handle fails here, it is not cut.
     fn handle(kind: CapType, slot: u16) -> u32 {
-        CapHandle::pack(kind, 1, slot).as_raw()
+        let w = CapHandle::pack_checked(kind, 1, (slot) as u32).expect("handle fields fit").to_word();
+        u32::try_from(w).expect("a handle fits the runtime's 32-bit Native word")
     }
 
     /// A process a `SYS_SPAWN_EX` request started: the lent `roles` and `cwd`
@@ -509,9 +529,9 @@ mod tests {
         // file handle (aliased), 3.. closed.
         let (pipe_h, file_h) = (handle(ty::SHM, 5), handle(ty::FILE, 6));
         let mut roles = [RoleEntry::default(); STARTUP_ROLES];
-        roles[0] = RoleEntry::new(Role::In, pipe_h);
-        roles[1] = RoleEntry::new(Role::Out, file_h);
-        roles[2] = RoleEntry::new(Role::Log, file_h);
+        roles[0] = RoleEntry::new(Role::In, u64::from(pipe_h));
+        roles[1] = RoleEntry::new(Role::Out, u64::from(file_h));
+        roles[2] = RoleEntry::new(Role::Log, u64::from(file_h));
         let r = rt_spawned(&roles, b"/fat");
         // The handles the kernel moved into the process: open in the model.
         r.native().0.borrow_mut().pipes.push(b"from the pipe".to_vec());
@@ -547,6 +567,67 @@ mod tests {
         assert!(!r.native().0.borrow().closed.contains(&file_h));
         assert_eq!(call(&r, nr::CLOSE, [2, 0, 0, 0, 0, 0]), 0);
         assert!(r.native().0.borrow().closed.contains(&file_h));
+    }
+
+    /// `/fat/` and a fill, `n` bytes in all, NUL-terminated.
+    fn long_path(n: usize) -> Vec<u8> {
+        let mut v = b"/fat/".to_vec();
+        v.resize(n, b'a');
+        v.push(0);
+        v
+    }
+
+    /// **A path of up to 4095 bytes reaches the kernel whole, from `open`, `stat` and `execve`, and one of 4096 is `ENAMETOOLONG`.**
+    /// 256 bytes need no buffer beyond the program's stack; a longer one asks for one private buffer, never more stack.
+    ///
+    /// **Canary** `canary-path-stack-only`: a path past the stack buffer is refused.
+    #[test]
+    fn long_paths_reach_the_kernel() {
+        const MAX: usize = azos_abi::syscall_nr::PATH_MAX_BYTES;
+        let argv = [0u64];
+        let mut st = [0u8; lx::STAT_SIZE];
+        for (n, private) in [(255, 0), (256, 0), (257, 1), (MAX - 1, 1)] {
+            let r = rt();
+            let path = long_path(n);
+            r.native().0.borrow_mut().files.insert(path[..n].to_vec(), b"long".to_vec());
+            assert_eq!(call(&r, nr::OPENAT, [lx::AT_FDCWD, p(&path), 0, 0, 0, 0]), 3, "{n}");
+            assert_eq!(r.native().0.borrow().buffers.len(), private, "{n}");
+            assert_eq!(call(&r, nr::NEWFSTATAT, [lx::AT_FDCWD, p(&path), st.as_mut_ptr() as u64, 0, 0, 0]), 0, "{n}");
+            assert_eq!(i64::from_le_bytes(st[48..56].try_into().unwrap()), 4, "{n}");
+            r.native().0.borrow_mut().spawn_answer = -(azos_abi::error::Status::Denied as i64);
+            assert_eq!(call(&r, nr::EXECVE, [p(&path), argv.as_ptr() as u64, 0, 0, 0, 0]), -le::EACCES, "{n}");
+            assert_eq!(r.native().0.borrow().spawned[0].0, path, "{n}");
+        }
+        let r = rt();
+        let path = long_path(MAX);
+        assert_eq!(call(&r, nr::OPENAT, [lx::AT_FDCWD, p(&path), 0, 0, 0, 0]), -le::ENAMETOOLONG);
+        assert_eq!(call(&r, nr::EXECVE, [p(&path), argv.as_ptr() as u64, 0, 0, 0, 0]), -le::ENAMETOOLONG);
+        assert_eq!(call(&r, nr::CHDIR, [p(&path), 0, 0, 0, 0, 0]), -le::ENAMETOOLONG);
+        // The name alone fits, its place in the working directory does not.
+        let fat = c("/fat");
+        assert_eq!(call(&r, nr::CHDIR, [p(&fat), 0, 0, 0, 0, 0]), 0);
+        let rel = [vec![b'a'; MAX - 1], vec![0]].concat();
+        assert_eq!(call(&r, nr::OPENAT, [lx::AT_FDCWD, p(&rel), 0, 0, 0, 0]), -le::ENAMETOOLONG);
+        assert!(r.native().0.borrow().spawned.is_empty());
+    }
+
+    /// The path kept for `fstat` is the whole one or none: a cut one could be another file's.
+    ///
+    /// **Canary** (not a gate row): keep the first `KEEP_PATH_MAX` bytes again and the size is the other file's.
+    #[test]
+    fn long_path_not_kept_cut() {
+        let r = rt();
+        let path = long_path(azos_linux_rt::KEEP_PATH_MAX + 1);
+        let cut = path[..azos_linux_rt::KEEP_PATH_MAX].to_vec();
+        {
+            let mut m = r.native().0.borrow_mut();
+            m.files.insert(path[..path.len() - 1].to_vec(), b"long".to_vec());
+            m.files.insert(cut, vec![0; 99]);
+        }
+        let fd = call(&r, nr::OPENAT, [lx::AT_FDCWD, p(&path), 0, 0, 0, 0]);
+        let mut st = [0u8; lx::STAT_SIZE];
+        assert_eq!(call(&r, nr::FSTAT, [fd as u64, st.as_mut_ptr() as u64, 0, 0, 0, 0]), 0);
+        assert_ne!(u64::from_le_bytes(st[48..56].try_into().unwrap()), 99, "another file's size");
     }
 
     #[test]
@@ -695,6 +776,32 @@ mod tests {
         assert_eq!(call(&r, nr::GETDENTS64, [ffd as u64, buf.as_mut_ptr() as u64, 512, 0, 0, 0]), -le::ENOTDIR);
     }
 
+    /// Canary (by hand): the failed entry taken as the end: the second call answers 0.
+    #[test]
+    fn getdents64_answers_a_read_error() {
+        let r = rt();
+        let dir = c("/fat");
+        let fd = call(&r, nr::OPENAT, [lx::AT_FDCWD, p(&dir), lx::oflag::o_directory(lx::Arch::native().unwrap()), 0, 0, 0]);
+        assert!(fd >= 3);
+        r.native().0.borrow_mut().unreadable_from = Some(1);
+        let mut buf = [0u8; 512];
+        let list = |buf: &mut [u8; 512]| call(&r, nr::GETDENTS64, [fd as u64, buf.as_mut_ptr() as u64, 512, 0, 0, 0]);
+        assert!(list(&mut buf) > 0, "the entry before it");
+        assert_eq!(list(&mut buf), -le::EIO, "never the end of the directory");
+        assert_eq!(list(&mut buf), -le::EIO);
+    }
+
+    #[test]
+    fn refused_pipe_answers_as_documented() {
+        use azos_abi::error::Status as S;
+        let r = rt();
+        let mut fds = [0u32; 2];
+        for (status, want) in [(S::Quota, le::ENOMEM), (S::NoMemory, le::ENOMEM), (S::TableFull, le::EMFILE)] {
+            r.native().0.borrow_mut().pipe_refused = -(status as i64);
+            assert_eq!(call(&r, nr::PIPE2, [fds.as_mut_ptr() as u64, 0, 0, 0, 0, 0]), -want, "{status:?}");
+        }
+    }
+
     #[test]
     fn a_pipe_moves_bytes_and_dup3_aliases_one_handle() {
         let r = rt();
@@ -837,7 +944,7 @@ mod tests {
     fn clock_ids_read_their_native_clock() {
         let r = rt();
         r.native().0.borrow_mut().offsets =
-            azos_abi::time::ClockOffsets { real: 5_000_000_000, tai: 5_000_000_000 + 37_000_000_000, boot: 3_000_000_000 };
+            azos_abi::time::ClockOffsets { real: 5_000_000_000, tai: 5_000_000_000 + 37_000_000_000, boot: 3_000_000_000, ..azos_abi::time::ClockOffsets::ZERO };
         let read = |id: u64| {
             let mut ts = [0u8; 16];
             let rc = call(&r, nr::CLOCK_GETTIME, [id, ts.as_mut_ptr() as u64, 0, 0, 0, 0]);
@@ -888,7 +995,7 @@ mod tests {
         assert_eq!(call(&r, nr::MUNMAP, [ok as u64, 16384, 0, 0, 0, 0]), 0);
         // Executable and fixed mappings are refused; file mappings are not answered.
         let x = call(&r, nr::MMAP, [0, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, u64::MAX, 0]);
-        assert_eq!(x, -le::EINVAL);
+        assert_eq!(x, -le::EACCES);
         let f = call(&r, nr::MMAP, [0, 4096, PROT_READ, MAP_PRIVATE, 3, 0]);
         assert_eq!(f, -le::ENOSYS);
     }
@@ -903,7 +1010,7 @@ mod tests {
         // A misaligned word is refused before the kernel is asked.
         assert_eq!(call(&r, nr::FUTEX, [0x1002, FUTEX_LOCK_PI, 0, 0, 0, 0]), -le::EINVAL);
         let m = r.native().0.borrow();
-        assert_eq!(m.pi_locks, vec![(0x1000, 0, false), (0x1000, 0, true)]);
+        assert_eq!(m.pi_locks, vec![(0x1000, azos_abi::invoke::WAIT_FOREVER, false), (0x1000, 0, true)]);
         assert_eq!(m.pi_unlocks, vec![0x1000]);
     }
 
@@ -972,7 +1079,7 @@ mod tests {
         // A mask other than MATCH_ANY is not answered.
         assert_eq!(call(&r, nr::FUTEX, [a, FUTEX_WAKE_BITSET, 1, 0, 0, 2]), -le::ENOSYS);
         let m = r.native().0.borrow();
-        assert_eq!(m.futex_waits[0], (a, 7, 0));
+        assert_eq!(m.futex_waits[0], (a, 7, azos_abi::invoke::WAIT_FOREVER));
         assert_eq!(m.futex_waits[1], (a, 7, 2_000_000));
         assert_eq!(m.futex_wakes, vec![(a, 3)]);
     }
@@ -1258,7 +1365,7 @@ mod tests {
         caught(&r, || call_on(&r, ON_THREAD, nr::EXIT, [3, 0, 0, 0, 0, 0]));
         assert_eq!(r.native().0.borrow().thread_exited, Some(3));
         assert_eq!(r.native().0.borrow().exited, None);
-        assert_eq!(r.native().0.borrow().closed, vec![CapHandle::pack(ty::THREAD, 1, 9).as_raw()], "its handle");
+        assert_eq!(r.native().0.borrow().closed, vec![handle(ty::THREAD, 9)], "its handle");
         assert_eq!(call(&r, nr::TGKILL, [42, 43, 0, 0, 0, 0]), -le::ESRCH, "an ended thread is gone");
         // The last thread's `exit` ends the process.
         caught(&r, || call_on(&r, ON_FIRST, nr::EXIT, [4, 0, 0, 0, 0, 0]));
@@ -1294,7 +1401,7 @@ mod tests {
         assert_eq!(call_on(&r, ON_THREAD, nr::GETTID, [0; 6]), 43, "the name is the thread's gettid");
         // The PI calls are the foreign-name ones (the native side's choice).
         assert_eq!(call(&r, nr::FUTEX, [0x1000, lx::futex::FUTEX_LOCK_PI, 0, 0, 0, 0]), 0);
-        assert_eq!(r.native().0.borrow().pi_locks, vec![(0x1000, 0, false)]);
+        assert_eq!(r.native().0.borrow().pi_locks, vec![(0x1000, azos_abi::invoke::WAIT_FOREVER, false)]);
     }
 
     #[test]
@@ -1310,6 +1417,18 @@ mod tests {
         let mut ptrs: Vec<u64> = owned.iter().map(|o| o.as_ptr() as u64).collect();
         ptrs.push(0);
         (owned, ptrs)
+    }
+
+    #[test]
+    fn exec_moves_accept_the_last_role_and_refuse_one_more() {
+        use azos_abi::{error::Status, ushell::Move};
+        let mut moves = azos_linux_rt::ExecMoves::new();
+        for fd in 0..azos_linux_rt::EXEC_MOVES {
+            let role = lx::startup::role_of(fd).unwrap();
+            moves.push(Move::handle(role, 1)).unwrap();
+        }
+        assert_eq!(moves.push(Move::console()), Err(Status::TableFull));
+        assert_eq!(moves.as_slice().len(), azos_linux_rt::EXEC_MOVES);
     }
 
     #[test]
@@ -1358,10 +1477,13 @@ mod tests {
         let p = c("/fat/NOPE");
         r.native().0.borrow_mut().spawn_answer = -(azos_abi::error::Status::Denied as i64);
         assert_eq!(call(&r, nr::EXECVE, [p.as_ptr() as u64, argv.as_ptr() as u64, 0, 0, 0, 0]), -le::EACCES);
+        r.native().0.borrow_mut().spawn_answer = -(azos_abi::error::Status::Quota as i64);
+        assert_eq!(call(&r, nr::EXECVE, [p.as_ptr() as u64, argv.as_ptr() as u64, 0, 0, 0, 0]), -le::ENOMEM, "the image is there");
         r.native().0.borrow_mut().spawn_answer = -1;
         assert_eq!(call(&r, nr::EXECVE, [p.as_ptr() as u64, argv.as_ptr() as u64, 0, 0, 0, 0]), -le::ENOENT);
-        // More strings than the request carries.
-        let many: Vec<&[u8]> = vec![b"a"; 17];
+        // More string bytes than the request carries.
+        let one = vec![b'a'; 4000];
+        let many: Vec<&[u8]> = vec![&one[..]; azos_linux_rt::EXEC_STRINGS / one.len() + 1];
         let (_m, big) = strv(&many);
         assert_eq!(call(&r, nr::EXECVE, [p.as_ptr() as u64, big.as_ptr() as u64, 0, 0, 0, 0]), -7);
         assert_eq!(call(&r, nr::EXECVE, [0, 0, 0, 0, 0, 0]), -le::EFAULT);
@@ -1476,7 +1598,7 @@ mod tests {
         // the flags are r10; executable memory is refused, a file mapping is not answered.
         use lx::mman::*;
         let x = xcall(&r, xnr::MMAP, [0, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, u64::MAX, 0]);
-        assert_eq!(x, -le::EINVAL);
+        assert_eq!(x, -le::EACCES);
         let ok = xcall(&r, xnr::MMAP, [0, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, u64::MAX, 0]);
         assert!(ok > 0);
         assert_eq!(xcall(&r, xnr::MUNMAP, [ok as u64, 8192, 0, 0, 0, 0]), 0);
@@ -1949,7 +2071,7 @@ mod identity {
 
     /// The zero-initialised instance serves no process until it is reset.
     #[test]
-    fn an_empty_runtime_serves_no_process_until_reset() {
+    fn empty_runtime_requires_reset() {
         let r = Runtime::empty(MemOnly::default());
         assert_eq!(r.pid(), 0);
         r.reset(5, b"/x");

@@ -3,6 +3,7 @@
 /// One ARP cache per interface. The same address can be a different host on another link, and a flood on one must not evict another's gateway.
 /// `age` is an insertion counter that `get` never refreshes. A question goes out on the route's link. Only an unrouted destination falls back to the caller's MAC.
 
+use core::sync::atomic::{AtomicU64, Ordering};
 use azos_sync::SpinLock;
 use super::ethernet::{self, ETH_TYPE_ARP, MAC_BROADCAST};
 use crate::ip::{self, IfIndex, MAX_IFS};
@@ -344,6 +345,7 @@ fn send_request_unicast(
 /// Test-only: clear every cache and every outstanding question. A leftover entry makes the next test's `ip::send` resolve instead of queue.
 pub fn cache_reset_for_test() {
     for t in &ARP_TABLES { *t.lock() = ArpCache::new(); }
+    for d in &DEFENDED_AT { d.store(0, Ordering::Relaxed); }
     for p in &ARP_PENDING {
         let mut p = p.lock();
         for i in 0..ARP_PENDING_SIZE { p[i] = PendingArp::new(); }
@@ -370,6 +372,43 @@ pub fn forget(ip: &[u8; 4]) {
     }
 }
 
+/// RFC 5227 §2.4: an address claimed by another is defended at most this often.
+const DEFEND_TICKS: u64 = 10 * azos_time::TIMER_FREQ;
+
+/// When each interface last answered a claim on its address. 0: never.
+static DEFENDED_AT: [AtomicU64; MAX_IFS] = [const { AtomicU64::new(0) }; MAX_IFS];
+
+/// Say on link `ifindex` that its address is at its MAC, so a peer that knows another MAC, or holds the address too, hears it (RFC 5227 §2.3).
+pub fn announce(ifindex: IfIndex) {
+    if let Some(i) = ip::iface_get(ifindex).filter(|i| i.attached() && i.addressed()) {
+        broadcast_request(&i.mac, &i.ip, &i.ip);
+    }
+}
+
+/// `claimant` says it has the address of `ifindex`. A station that believes it sends its stop there.
+fn defend(ifindex: IfIndex, claimant: &[u8; 6]) {
+    let Some(i) = ip::iface_get(ifindex).filter(|i| i.addressed()) else { return };
+    // Two NICs of this node on one link hear each other.
+    if ip::iface_by_mac(claimant).is_some() { return; }
+    let Some(last) = DEFENDED_AT.get(ifindex as usize - 1) else { return };
+    let now = azos_time::now();
+    let before = last.load(Ordering::Relaxed);
+    if before != 0 && now.saturating_sub(before) < DEFEND_TICKS { return; }
+    if last.compare_exchange(before, now.max(1), Ordering::Relaxed, Ordering::Relaxed).is_err() { return; }
+    azos_records::kwarn!("[ARP] {}.{}.{}.{} is ours, and {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} claims it",
+        i.ip[0], i.ip[1], i.ip[2], i.ip[3],
+        claimant[0], claimant[1], claimant[2], claimant[3], claimant[4], claimant[5]);
+    announce(ifindex);
+}
+
+/// A host about to take the address of `ifindex` asks for it with no address of its own (RFC 5227 §2.5). It hears that the address is taken, and nothing is learned from it.
+fn answer_probe(ifindex: IfIndex, prober: &[u8; 6]) {
+    let Some(i) = ip::iface_get(ifindex).filter(|i| i.addressed()) else { return };
+    if ip::iface_by_mac(prober).is_none() {
+        send_reply(&i.mac, &i.ip, prober, &[0; 4]);
+    }
+}
+
 /// An ARP packet after the Ethernet header. Learn `spa` to `sha` only for a request for our address, or a reply to a question still in [`ARP_PENDING`].
 pub fn handle(payload: &[u8], our_mac: &[u8; 6], our_ip: &[u8; 4]) {
     // The packet arrived on the link that owns `our_mac`. A MAC no interface holds is not ours.
@@ -392,14 +431,22 @@ pub fn handle(payload: &[u8], our_mac: &[u8; 6], our_ip: &[u8; 4]) {
     let zero_ip       = [0u8; 4];
     let broadcast_ip  = [0xff; 4];
     let mcast_mac_bit = sha[0] & 0x01;
+    if *spa == zero_ip {
+        if op == ARP_OP_REQUEST && *our_ip != zero_ip && tpa == our_ip && mcast_mac_bit == 0 && *sha != [0u8; 6] {
+            answer_probe(ifindex, sha);
+        }
+        return;
+    }
     if spa[0] == 0 || *spa == broadcast_ip || mcast_mac_bit != 0 {
         return;
     }
-    // Nor our own address, a group or loopback IP, or an all-zero or our own MAC. A claim on our address would be cached as a neighbour pointing at the claimant.
-    if (*our_ip != zero_ip && spa == our_ip)
-        || spa[0] >= 224 || spa[0] == 127
-        || *sha == [0u8; 6] || sha == our_mac
-    {
+    // Nor a group or loopback IP, or an all-zero or our own MAC.
+    if spa[0] >= 224 || spa[0] == 127 || *sha == [0u8; 6] || sha == our_mac {
+        return;
+    }
+    // Nor our own address: it would be cached as a neighbour pointing at the claimant.
+    if spa == our_ip {
+        defend(ifindex, sha);
         return;
     }
 
@@ -452,7 +499,10 @@ pub fn send_request(our_mac: &[u8; 6], our_ip: &[u8; 4], target_ip: &[u8; 4]) {
 
 pub fn send_request_on(ifindex: IfIndex, our_mac: &[u8; 6], our_ip: &[u8; 4], target_ip: &[u8; 4]) {
     record_pending(ifindex, target_ip, azos_time::now());
+    broadcast_request(our_mac, our_ip, target_ip);
+}
 
+fn broadcast_request(our_mac: &[u8; 6], our_ip: &[u8; 4], target_ip: &[u8; 4]) {
     let mut arp_buf = [0u8; ARP_PKT_SIZE];
     let pkt = unsafe { &mut *(arp_buf.as_mut_ptr() as *mut ArpPkt) };
     pkt.htype = ARP_HARDWARE_ETHERNET.to_be_bytes();

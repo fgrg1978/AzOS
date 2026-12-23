@@ -9,7 +9,7 @@
 3	arch/x86_64/src/ext/hv/vmx.rs	the VM-entry/exit MSR areas, in RAM
 4	arch/x86_64/src/ext/hv/vmx_hw.rs	the VMXON and VMCS regions and a descriptor table, in RAM
 2	arch/x86_64/src/ext/retpoline.rs	kernel text
-1	arch/x86_64/src/firmware/platform.rs	a FADT power register: the ISA crate's own firmware block
+1	arch/x86_64/src/firmware/platform.rs	wipe the consumed firmware RNG seed in the loader page
 2	arch/x86_64/src/irq/apic.rs	local APIC registers: the ISA crate's own interrupt controller
 3	arch/x86_64/src/irq/ioapic.rs	IOAPIC registers: the ISA crate's own interrupt controller
 2	arch/x86_64/src/mmu.rs	page table entries
@@ -20,3 +20,4 @@
 2	kernel/src/entry/x86_64/ext/cpu_init.rs	a stack frame
 4	kernel/src/entry/x86_64/ext/hv.rs	EPT entries
 13	kernel/src/entry/x86_64/ext/limine.rs	the boot loader's request and response structures, in RAM
+1	arch/x86_64/boot/efi_main.rs	read the PE relocation sentinel in image memory

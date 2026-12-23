@@ -119,6 +119,8 @@ impl<M: Mmio> Smmuv3<M> {
         mem.clean(evtq, 4096);
         let cds = mem.alloc_page().ok_or(IommuError::NoMemory)?;
 
+        // The zeroed tables before the registers that hand them to the unit.
+        azos_dma::order::io_wmb();
         // Linear format (FMT 0), LOG2SIZE.
         mmio.write64(REG_STRTAB_BASE, strtab & 0x000f_ffff_ffff_ffc0);
         mmio.write32(REG_STRTAB_BASE_CFG, strtab_log2);

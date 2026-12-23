@@ -21,6 +21,10 @@
 
 extern crate beh_test_drivers as azos_time;
 extern crate beh_test_drivers as azos_console;
+// What `watchdog.rs` asks of the CPU, the hardware watchdog and the configuration (`shims/drivers/src/watch.rs`).
+extern crate beh_test_drivers as azos_arch;
+extern crate beh_test_drivers as azos_config;
+extern crate beh_test_drivers as azos_wdt;
 
 #[allow(dead_code, reason = "the host recorder tests omit boot replay and the sensor, skill and supervisor record encoders")]
 #[path = "../../../../crates/core/actuation/src/logger.rs"]
@@ -58,6 +62,7 @@ mod chain_deadline;
 mod decision_sink;
 #[cfg(test)]
 mod estop_refusal;
+mod foreign_interp;
 #[cfg(test)]
 mod soc_kinds;
 #[cfg(test)]
@@ -75,12 +80,22 @@ mod irreversible;
 // The RC override's record, never refused.
 #[cfg(test)]
 mod rc_override;
+#[allow(dead_code, reason = "only the recorded throttle write is driven here; behavior-tests has the rest")]
+#[path = "../../../../crates/domains/robot/safety-core/src/esc_rule.rs"]
+mod esc_rule;
+#[cfg(test)]
+mod esc_full_recorder;
 #[cfg(test)]
 mod held;
 #[cfg(test)]
 mod speculative;
 #[cfg(test)]
 mod txn;
+#[cfg(test)]
+mod recorder_rotates;
+#[cfg(test)]
+mod recorder_names;
+mod stop_state;
 
 // `logger.rs` calls `crate::estop`, whose latch work goes through `providers`.
 #[allow(dead_code, reason = "operator key pin, relax and ingress-record paths are not driven by the host harness")]
@@ -97,8 +112,33 @@ mod verdict;
 mod liveness;
 #[cfg(test)]
 mod liveness_tests;
+#[allow(dead_code, reason = "the tick count, the panic halt and the boot line belong to the timer interrupt and the boot")]
+#[path = "../../../../crates/core/actuation/src/watchdog.rs"]
+mod watchdog;
+#[cfg(test)]
+mod watchdog_tests;
+#[path = "../../../../crates/core/actuation/src/power_down.rs"]
+mod power_down;
+#[path = "../../../../crates/core/actuation/src/fault_stop.rs"]
+mod fault_stop;
+#[cfg(test)]
+mod fault_stop_tests;
+/// `gate.rs` needs the endpoint servers; this is the one call the watchdog makes in it.
+mod gate {
+    pub fn run_panic_stops() {
+        crate::providers::panic_stop_all();
+    }
+}
 #[cfg(test)]
 mod verdict_tests;
+#[path = "../../../../crates/core/actuation/src/boot_good_ask.rs"]
+mod boot_good_ask;
+#[cfg(test)]
+mod boot_good_ask_tests;
+#[path = "../../../../crates/core/actuation/src/manager_lost.rs"]
+mod manager_lost;
+#[cfg(test)]
+mod manager_lost_tests;
 #[path = "../../../../crates/core/actuation/src/estop_pin.rs"]
 mod estop_pin;
 #[path = "../../../../crates/core/actuation/src/estop_line.rs"]
@@ -121,6 +161,8 @@ mod unserved;
 
 #[cfg(test)]
 mod ext_conformance;
+#[cfg(test)]
+mod estop_races;
 
 /// Volatile write cache: `write` lands there, `fsync` makes it durable, a power cut drops it.
 /// The power can be cut at the Nth observable step of a run.
@@ -270,10 +312,10 @@ pub(crate) mod tests {
         logger_set_rt_probe(rt_no);
         azos_decision::set_durable_sink(|_| {});
         decision_lost_reset_for_test();
-        logger_set_storage(&medium::MEDIUM);
         // Close what the previous test left open on its medium, then drain
         // what it left on the ring into a throwaway one.
         logger_shutdown();
+        logger_set_storage(&medium::MEDIUM);
         medium::reset();
         let _ = logger_init();
         logger_shutdown();

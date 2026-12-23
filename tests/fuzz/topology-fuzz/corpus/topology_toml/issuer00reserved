@@ -1,0 +1,6 @@
+format = 1
+format_minor = 5
+[[issuer]]
+key = "00"
+[task.A.ELF]
+caps = []

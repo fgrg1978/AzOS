@@ -94,6 +94,10 @@ fn the_shell_row_holds_no_hardware_authority() {
             CapKind::Endpoint if c.target == MaybeStr::from_bytes(b"volume.0") => {
                 assert_eq!((c.perms, c.transfer), (CapPerms::WRITE, false), "the check, not the right to pass it on");
             }
+            // `clock step`: the operator's step of the wall clock, not passed on.
+            CapKind::Endpoint if c.target == MaybeStr::from_bytes(b"clock.step") => {
+                assert_eq!((c.perms, c.transfer), (CapPerms::WRITE, false), "the step, not the right to pass it on");
+            }
             // The resolver and the clock's state: observation only.
             CapKind::Endpoint => {
                 assert!(c.target == MaybeStr::from_bytes(b"net") || c.target == MaybeStr::from_bytes(b"clock"),
@@ -335,9 +339,9 @@ fn the_monitors_control_endpoint_has_one_server_and_the_tool_reaches_it_through_
 /// holds ONE grant of it: `READ` (it serves) with the call right and
 /// `transfer` (the source its warrants are derived from; two grants of one
 /// endpoint would be found by `SYS_CAP_INFO` as the first only); the tool
-/// image is the one caller; the drivers' region is granted to it read-write
-/// and not transferable, beside the terminal server's grant of the same
-/// object. No row at all without the switch.
+/// image is the one caller; the focus page is granted to it read-write and
+/// not transferable, and the terminal server's ring is not granted to it.
+/// No row at all without the switch.
 ///
 /// **Canaries.** Give `NAMESD.ELF` a grant on `endpoint.input`: red on the
 /// callers. Make `INPUT_SERVE` `transfer: false`: red on the server
@@ -377,12 +381,12 @@ fn the_input_servers_endpoint_has_one_server_and_the_tool_calls_it() {
         let inputd = topo.find_task(&MaybeStr::from_bytes(b"INPUTD.ELF")).unwrap();
         assert!(inputd.start, "the server starts at boot");
         let regions: Vec<_> = topo.caps_of(inputd).iter().filter(|c| c.kind == CapKind::MemObj).collect();
-        assert_eq!(regions.iter().map(|c| c.target.as_bytes()).collect::<Vec<_>>(), [&b"input.events"[..], &b"input.focus"[..]]);
+        assert_eq!(regions.iter().map(|c| c.target.as_bytes()).collect::<Vec<_>>(), [&b"input.focus"[..]]);
         for r in &regions {
             assert_eq!(r.perms, CapPerms::READ.union(CapPerms::WRITE).union(CapPerms::MAP));
             assert!(!r.transfer);
         }
-        assert_eq!(topo.caps_of(inputd).len(), 3, "its endpoint, the drivers' region and the focus word: nothing else");
+        assert_eq!(topo.caps_of(inputd).len(), 2, "its endpoint and the focus page: nothing of the terminal server's ring");
     } else {
         assert!(servers.is_empty() && callers.is_empty() && grants == 0, "no server row, no endpoint");
         assert!(topo.find_task(&MaybeStr::from_bytes(b"INPUTD.ELF")).is_none());
@@ -439,7 +443,7 @@ fn the_shell_and_ps_hold_the_full_task_view_off_the_lockdown_only() {
                 assert_eq!((c.perms, c.target), (CapPerms::READ, MaybeStr::from_bytes(b"tasks")));
                 assert!(!c.transfer);
             }
-        } else if ((named(b"DECISD.ELF") || named(b"ABICHILD.ELF")) && azos_limits::INSPECT && azos_limits::INSPECT_ADMIN_PAGES != 0)
+        } else if ((named(b"DECISD.ELF") || named(b"ABICHILD.ELF") || named(b"STRESS.ELF")) && azos_limits::INSPECT && azos_limits::INSPECT_ADMIN_PAGES != 0)
             || (named(b"autorun") && azos_limits::INSPECT)
         {
             assert_eq!(views.len(), 1, "row {i} lacks the task view");
@@ -570,6 +574,7 @@ fn the_tool_image_holds_the_introspection_regions_after_the_task_view() {
         } else if azos_limits::INSPECT && azos_limits::INSPECT_ADMIN_PAGES != 0
             && (t.name == MaybeStr::from_bytes(b"DECISD.ELF")
                 || t.name == MaybeStr::from_bytes(b"ABICHILD.ELF")
+                || t.name == MaybeStr::from_bytes(b"STRESS.ELF")
                 || t.name == MaybeStr::from_bytes(b"autorun"))
         {
             // The admin region (decision records, the task list) after the
@@ -578,7 +583,7 @@ fn the_tool_image_holds_the_introspection_regions_after_the_task_view() {
             let at = |f: &dyn Fn(&azos_topology::CapSpec) -> bool| caps.iter().position(|c| f(c)).unwrap();
             assert!(at(&|c| c.kind == CapKind::Domain) < at(&|c| c.kind == CapKind::MemObj && c.target == admin));
         } else if azos_limits::INSPECT && (t.name.as_bytes() == b"autorun"
-            || [b"RNGDRV.ELF".as_slice(), b"RTCDRV.ELF"].contains(&t.name.as_bytes())) {
+            || [b"RNGDRV.ELF".as_slice(), b"RTCDRV.ELF", b"MEMPRESS.ELF"].contains(&t.name.as_bytes())) {
             assert_eq!((held(public), held(admin)), (1, 0), "row {i} public region");
         } else {
             assert_eq!(held(public) + held(admin), 0, "row {i} holds an introspection region");
@@ -786,8 +791,7 @@ fn a_row_may_arm_flight_only_with_the_whole_drivetrain() {
 /// **A Linux row reads where it always could and writes only where its
 /// row says.** Every Linux row holds the read-only root directory (its
 /// guest opens `/fat/...` read-only: the personality, or `lxrt` through
-/// `root_dir()`, finds it) and `/tmp` read-write; the only other tree is
-/// `/fat`, read-write, in the gate's `linux-exec-row-test` row. A
+/// `root_dir()`, finds it) and `/tmp` read-write, and no other tree. A
 /// read-write `/` would let every guest write the volume.
 ///
 /// **Canary.** Grant `/` read-write (`ROOT_RO` with `CapPerms::RW`): the
@@ -806,9 +810,7 @@ fn linux_rows_hold_the_read_only_root_and_write_only_their_trees() {
         let scratch = azos_topology::builder::scratch_of(&topo, row);
         for c in trees.iter().filter(|c| c.perms.contains(CapPerms::WRITE)) {
             let t = c.target.as_bytes();
-            let exec_test_volume = cfg!(feature = "linux-exec-row-test")
-                && row.name.as_bytes() == azos_topology::builder::TASK_BUSYBOX_IMAGE && t == b"/fat";
-            assert!((azos_limits::SHARED_TMP && t == azos_topology::builder::SCRATCH_ROOT) || Some(t) == scratch || exec_test_volume,
+            assert!((azos_limits::SHARED_TMP && t == azos_topology::builder::SCRATCH_ROOT) || Some(t) == scratch,
                 "{} writes {}", row.name.as_str(), c.target.as_str());
         }
     }
@@ -839,11 +841,11 @@ fn covers(root: &[u8], path: &[u8]) -> bool {
 /// the root directory instead.
 #[test]
 fn narrowed_rows_hold_their_dir() {
-    use azos_topology::builder::{AUDREF_TREE, FAT_TREE, VMMD_TREE};
+    use azos_topology::builder::{AUDREF_TREE, FAT_TREE, LOGD_TREE, VMMD_TREE};
     let src = |p: &str| std::fs::read_to_string(format!("{}/../../../{p}", env!("CARGO_MANIFEST_DIR"))).unwrap();
     use azos_topology::builder as b;
     let rows: &[(&[u8], bool, &[u8], &str, &str)] = &[
-        (b"LOGD.ELF", azos_limits::USERSPACE_LOGD, FAT_TREE, "userspace/services/logd/src/main.rs", "sys::fs::own_dir()"),
+        (b"LOGD.ELF", azos_limits::USERSPACE_LOGD, LOGD_TREE, "userspace/services/logd/src/main.rs", "sys::fs::own_dir()"),
         (b"AUDREF.ELF", b::AUDREF_ROW, AUDREF_TREE, "userspace/services/audref/src/main.rs", "sys::fs::own_dir()"),
         (b"TRACECTL.ELF", azos_limits::USERSPACE_TRACECTL, FAT_TREE, "userspace/services/tracectl/src/main.rs", "const OWN: &[u8] = b\"/fat\";"),
         (b"VMMD.ELF", b::VMMD_ROW, VMMD_TREE, "userspace/services/vmmd/src/main.rs", "const DISK: &[u8] = b\"DISK.IMG\\0\";"),
@@ -851,6 +853,7 @@ fn narrowed_rows_hold_their_dir() {
         (b"LXSRV.ELF", cfg!(feature = "lx-server"), FAT_TREE, "userspace/services/lxsrv/src/main.rs", "sys::name_beneath(b\"/fat\", path)"),
         (b"MLSRV.ELF", azos_limits::USERSPACE_MLSRV, FAT_TREE, "userspace/services/infsrv/src/volume.rs", "pub const OWN: &[u8] = b\"/fat\";"),
         (b"PKGD.ELF", b::PKGD_ROW, FAT_TREE, "userspace/services/pkgd/src/main.rs", "const OWN: &[u8] = b\"/fat\";"),
+        (b"STRESS.ELF", b::STRESS_ROW, FAT_TREE, "userspace/tests/stress/src/filed.rs", "sys::fs::open_own(NAME,"),
         (b"WHY.ELF", azos_limits::USERSPACE_WHY, FAT_TREE, "userspace/services/why/src/main.rs", "const OWN: &str = \"fat\";"),
     ];
     let topo = default_minimal();

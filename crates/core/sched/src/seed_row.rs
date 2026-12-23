@@ -16,18 +16,6 @@ pub fn record_row(tid: u32, row: usize) {
     }
 }
 
-/// Exec of a non-leader: the leader slot's row moves only if it still names `tid`.
-#[inline]
-pub fn hand_over(from: usize, to: usize, tid: u32) {
-    if from >= MAX_TASKS || to >= MAX_TASKS {
-        return;
-    }
-    let v = ROW[from].swap(0, Ordering::AcqRel);
-    if v >> 32 == tid as u64 {
-        ROW[to].store(v, Ordering::Release);
-    }
-}
-
 #[inline]
 pub fn row_of(tid: u32) -> Option<usize> {
     let idx = crate::idx_for_tid(tid)?;

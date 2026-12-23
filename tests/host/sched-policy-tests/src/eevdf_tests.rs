@@ -18,6 +18,8 @@
 //! | `eevdf-fifo-canary` | first eligible, not earliest deadline | `choose_matches_the_definition`, `an_earlier_deadline_wins_among_the_eligible`, `a_short_slice_is_served_within_its_deadline` |
 //! | `eevdf-noclamp-canary` | lag never clamped | `lag_is_clamped_when_stored`, `lag_is_clamped_when_placed`, `a_sleeper_that_left_without_a_lag_does_not_starve_the_others` |
 //! | `eevdf-nowake-canary` | a waker keeps its old `v` | `lag_survives_a_sleep`, `lag_is_clamped_when_placed`, `a_long_sleeper_does_not_starve_the_others`, `a_sleeper_that_left_without_a_lag_does_not_starve_the_others`, `a_short_slice_is_served_within_its_deadline` |
+//! | `fair-wake-preempt-canary` | a fair wake never preempts | `fair_wake_truth_table`, `without_protection_the_pick_decides` |
+//! | (source) a timer armed per pick, or no slice end | `slice_left_is_unused_time`, `lone_task_arms_nothing`, `dispatch_arms_once` |
 
 use super::eevdf_core::*;
 use super::eevdf_tree_tests::choose;
@@ -359,6 +361,25 @@ impl Sim {
             self.sleep(i);
         }
     }
+}
+
+#[test]
+fn hint_moves_slice_not_weight() {
+    const SLICES: [u64; 4] = [3000, 1000, 6000, 12000];
+    for w in [weight_of_nice(0), weight_of_nice(5)] {
+        for (qos, slice) in SLICES.into_iter().enumerate() {
+            assert_eq!(hinted(w, qos as u32, &SLICES), (w, slice));
+        }
+        assert_eq!(hinted(w, 4, &SLICES), (w, 3000), "an unknown hint is no hint");
+        assert_eq!(hinted(w, u32::MAX, &SLICES), (w, 3000));
+    }
+    // The shorter slice is an earlier deadline, and it cancels the runner's protection.
+    let cur = Ent::new(1024, SLICES[0]);
+    let cand = Ent::new(1024, hinted(1024, 1, &SLICES).1);
+    assert!(cand.deadline < cur.deadline);
+    let avg = avg_of([cur, cand].into_iter());
+    assert!(fair_wake_preempts(&cur, &cand, &avg, cur.deadline));
+    assert!(!fair_wake_preempts(&cand, &cur, &avg, cand.deadline));
 }
 
 #[test]
@@ -792,4 +813,87 @@ fn aborted_iteration_ends_loop() {
     let saw = pace_until_peer(60, 10, || { n += 1; (n < 3).then_some(n) }, || false, || 0);
     assert!(!saw);
     assert_eq!(n, 3);
+}
+
+// ───────────────────────── wake preemption ─────────────────────────────────
+
+fn en(vruntime: i64, deadline: i64, slice: u64) -> Ent {
+    Ent { weight: NICE_0_WEIGHT, slice, vruntime, deadline }
+}
+
+fn wakes(cur: Ent, cand: Ent, prot: i64) -> bool {
+    fair_wake_preempts(&cur, &cand, &avg_of([cur, cand].into_iter()), prot)
+}
+
+#[test]
+fn fair_wake_truth_table() {
+    let cur = en(0, 1000, 1000);
+    let early = en(0, 500, 1000);
+    let late = en(0, 1500, 1000);
+    let short = en(0, 500, 400);
+    // Both eligible, nothing protected: the earlier deadline wins.
+    assert!(wakes(cur, early, i64::MIN));
+    assert!(!wakes(cur, late, i64::MIN));
+    // Protected: an equal or longer slice waits, a shorter one cancels it.
+    assert!(!wakes(cur, early, 1000));
+    assert!(wakes(cur, short, 1000));
+    // The protection ends where the runner's virtual runtime reaches it.
+    assert!(wakes(cur, early, 0));
+    // A runner past the mean is ineligible whatever its deadline or protection.
+    let ahead = en(600, 700, 1000);
+    assert!(wakes(ahead, en(0, 1500, 1000), 5000));
+    // A candidate past the mean is never taken in.
+    let far = en(900, 100, 1000);
+    assert!(!wakes(cur, far, i64::MIN));
+}
+
+#[test]
+fn without_protection_the_pick_decides() {
+    let mut worked = 0;
+    for cv in [-300i64, 0, 150, 400] {
+        for cd in [200i64, 700, 1200] {
+            for wv in [-300i64, 0, 150, 400] {
+                for wd in [100i64, 700, 1300] {
+                    let (cur, cand) = (en(cv, cd, 1000), en(wv, wd, 1000));
+                    let pick = choose(|| [(1usize, cand)].into_iter(), Some((0, cur)));
+                    let by_pick = matches!(pick, Choice::Task(_));
+                    assert_eq!(wakes(cur, cand, i64::MIN), by_pick, "cur {cur:?} cand {cand:?}");
+                    worked += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(worked, 144);
+}
+
+#[test]
+fn slice_left_is_unused_time() {
+    let mut e = Ent::new(1024, 3000);
+    assert_eq!(slice_left(&e), 3000);
+    charge(&mut e, 1000);
+    assert_eq!(slice_left(&e), 2000, "the slice did not shrink with the run");
+    let heavy = Ent::new(2048, 3000);
+    assert_eq!(slice_left(&heavy), 3000, "a heavier entity's slice is not the same real time");
+}
+
+#[test]
+fn lone_task_arms_nothing() {
+    assert_eq!(slice_end(500, 3000, false), u64::MAX, "a timer for a task with nobody to yield to");
+    assert_eq!(slice_end(500, 3000, true), 3500);
+}
+
+#[test]
+fn dispatch_arms_once() {
+    let fair = include_str!("../../../../crates/core/sched/src/fairq.rs");
+    let keeps = fair.split("fn cover_current(").nth(1).and_then(|s| s.split("\n}\n").next()).expect("cover_current");
+    assert_eq!((fair.matches("arm_if_earlier").count(), keeps.matches("azos_time::arm_if_earlier(at)").count()), (1, 1),
+        "the fair class writes the comparator only for a task that keeps the CPU, not at a dispatch");
+    let rt = include_str!("../../../../crates/core/sched/src/rt.rs");
+    let at = rt.find("unsafe fn on_switch_slow(").expect("on_switch_slow");
+    let body = &rt[at..at + rt[at..].find("\n}\n").unwrap()];
+    assert_eq!(body.matches("arm(&h, now, slice_end)").count(), 1, "the slice end is folded into one enforcement arm");
+    assert_eq!(body.matches("arm_if_earlier").count(), 0);
+    let sched = include_str!("../../../../crates/core/sched/src/scheduler/mod.rs");
+    assert_eq!(sched.matches("fairq::slice_end(").count(), 1, "one dispatch tail asks for the slice end");
+    assert!(!sched.contains("cover_current("), "a dispatch arms twice");
 }

@@ -18,15 +18,12 @@
 
 #include <WiFi.h>
 
+#if !__has_include("bridge_config.h")
+#error "Copy bridge_config.example.h to bridge_config.h and fill in your network"
+#endif
+#include "bridge_config.h"
+
 // ── Configuration ─────────────────────────────────────────────────────────────
-
-// WiFi credentials
-const char* WIFI_SSID     = "ROBOT_NET";
-const char* WIFI_PASSWORD = "robot12345";
-
-// Companion server (macOS running server.py)
-const char* COMPANION_HOST = "192.168.1.100";
-const uint16_t COMPANION_PORT = 9000;
 
 // UART to VF2
 const int UART_BAUD = 115200;

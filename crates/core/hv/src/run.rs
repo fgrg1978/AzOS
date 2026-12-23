@@ -175,16 +175,9 @@ pub fn run(hv: &dyn Hypervisor, ctx: &mut GuestCtx, view: &RunView, host: &mut d
     let mut applied = 0;
     ctx.time_skip = host.lost();
     loop {
-        if host.stop_requested() {
-            return Stop::Requested;
+        if let Err(stop) = serve_control(hv, ctx, host, applied) {
+            return stop;
         }
-        if host.pause_requested() {
-            if !hold(hv, ctx, host) {
-                return Stop::Requested;
-            }
-            ctx.time_skip = host.lost().wrapping_sub(applied);
-        }
-        serve_fences(hv, ctx, host);
         ctx.irqs = host.take_irqs();
         let exit = hv.enter(ctx);
         ctx.started = true;
@@ -206,7 +199,7 @@ pub fn run(hv: &dyn Hypervisor, ctx: &mut GuestCtx, view: &RunView, host: &mut d
                     }
                     Routed::Post(mut t) => {
                         t.seq = host.next_seq(ctx.vcpu);
-                        match wait_for(host, &t) {
+                        match wait_for(hv, ctx, host, applied, &t) {
                             Ok(cpl) => {
                                 let v = if cpl.status == cpl::OK && !a.write { cpl.data } else { 0 };
                                 complete(ctx, a, v);
@@ -270,15 +263,35 @@ fn complete(ctx: &mut GuestCtx, access: MmioAccess, value: u64) {
     ctx.completed = Some(MmioDone { access, value: value & mask });
 }
 
-fn wait_for(host: &mut dyn RunHost, t: &Trap) -> Result<Completion, Stop> {
+/// A stop, a pause and the fences other vCPUs wait for: whoever asks for one waits for this vCPU, inside the guest or not.
+fn serve_control(hv: &dyn Hypervisor, ctx: &mut GuestCtx, host: &mut dyn RunHost, applied: u64) -> Result<(), Stop> {
+    if host.stop_requested() {
+        return Err(Stop::Requested);
+    }
+    // Again after a hold: one asked while it ended is taken before the guest runs, so a vCPU that reads as held never enters.
+    while host.pause_requested() {
+        if !hold(hv, ctx, host) {
+            return Err(Stop::Requested);
+        }
+        ctx.time_skip = host.lost().wrapping_sub(applied);
+    }
+    serve_fences(hv, ctx, host);
+    Ok(())
+}
+
+fn wait_for(
+    hv: &dyn Hypervisor,
+    ctx: &mut GuestCtx,
+    host: &mut dyn RunHost,
+    applied: u64,
+    t: &Trap,
+) -> Result<Completion, Stop> {
     loop {
         match host.post(t) {
             Ok(()) => break,
             Err(PostError::Gone) => return Err(Stop::Fault(fault::MONITOR_GONE << 56)),
             Err(PostError::Full) => {
-                if host.stop_requested() {
-                    return Err(Stop::Requested);
-                }
+                serve_control(hv, ctx, host, applied)?;
                 host.yield_now();
             }
         }
@@ -287,8 +300,7 @@ fn wait_for(host: &mut dyn RunHost, t: &Trap) -> Result<Completion, Stop> {
         if let Some(c) = host.answer() {
             return Ok(c);
         }
-        if host.stop_requested() {
-            return Err(Stop::Requested);
-        }
+        #[cfg(not(feature = "canary-mmio-wait-deaf"))]
+        serve_control(hv, ctx, host, applied)?;
     }
 }

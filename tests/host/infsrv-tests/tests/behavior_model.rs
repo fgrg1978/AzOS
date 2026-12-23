@@ -64,7 +64,7 @@ fn the_behavior_loop_gets_its_classes_inside_its_deadline() {
         .enumerate()
     {
         let mut c = InferClient::new(Loopback { svc: &svc, badge: Some(BADGE), clock: 0 }).with_deadline(now + DEADLINE_NS);
-        let caps = host.tensors(10 + 2 * n as u32, &x);
+        let caps = host.tensors(10 + 2 * n as azos_abi::cap::HandleWord, &x);
         let out: Out<Done> = c
             .infer(pinned_ref(), Cap::<Tensor>::from_raw(caps.0), Cap::<Tensor>::from_raw(caps.1), 0)
             .expect("the call reached the service");

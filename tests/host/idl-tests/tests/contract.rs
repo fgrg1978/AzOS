@@ -3,7 +3,7 @@
 use azos_devif::block::BlockIdl;
 use azos_devif::motor::MotorIdl;
 use azos_devif::power::PowerIdl;
-use azos_idl::{OnFailure, OpInfo};
+use azos_idl::{azos_interface, OnFailure, OpInfo, EFFECT_IRREVERSIBLE, EFFECT_UNDECLARED};
 
 fn op<'a>(t: &'a [OpInfo], name: &str) -> &'a OpInfo {
     t.iter().find(|o| o.name == name).unwrap_or_else(|| panic!("no op {name}"))
@@ -57,4 +57,35 @@ fn power_policies() {
 fn block_policy() {
     let o = op(&BlockIdl::OPS[..], "sectors");
     assert_eq!((o.on_failure, o.deadline_ns > 0, o.budget_us > 0, o.idempotent()), (Some(OnFailure::Degrade), true, true, true));
+}
+
+#[azos_interface(id = 0x7E57_0007, level = 1)]
+pub trait Undeclared {
+    fn bare(&mut self);
+}
+
+/// **An op that declares nothing is read at its strictest.** The generator writes no delivery, no
+/// failure policy, no deadline, no budget and no effect bit for it, and the reading of an absent
+/// effect class is irreversible. Mutation: let `agent_effect_class` pass `EFFECT_UNDECLARED`
+/// through, or make the macro default an effect bit, and this is red.
+#[test]
+fn undeclared_op_reads_strictest() {
+    let [bare] = UndeclaredIdl::OPS;
+    assert_eq!(bare.flags, 0, "the generator adds no declaration of its own");
+    assert_eq!((bare.on_failure, bare.deadline_ns, bare.budget_us), (None, 0, 0));
+    assert_eq!(bare.delivery(), None);
+    assert_eq!(bare.effect_class(), EFFECT_UNDECLARED);
+    assert_eq!(bare.agent_effect_class(), EFFECT_IRREVERSIBLE);
+    assert!(!bare.physical() && !bare.retry_safe() && !bare.once_only());
+}
+
+/// The most capabilities a request carries is the largest `req_caps` of the op table.
+#[test]
+fn most_request_caps_is_named() {
+    use azos_devif::{infer::InferIdl, sound::SoundIdl};
+    assert_eq!((InferIdl::REQ_CAPS_MAX, SoundIdl::REQ_CAPS_MAX, MotorIdl::REQ_CAPS_MAX), (3, 3, 0));
+    assert!(InferIdl::TAKES_CAPS && !MotorIdl::TAKES_CAPS);
+    for t in [&InferIdl::OPS[..], &SoundIdl::OPS[..]] {
+        assert!(t.iter().all(|o| o.req_caps <= 3) && t.iter().any(|o| o.req_caps == 3));
+    }
 }

@@ -44,15 +44,12 @@ type Client = CompositorClient<Ep>;
 /// The call right that answers Compositor `status`.
 fn connect() -> Option<Client> {
     (0..256u32).find_map(|i| {
-        let h = sys::cap_lookup(sys::ty::ENDPOINT.raw(), i);
-        if h <= 0 {
-            return None;
-        }
-        let info = sys::cap_info(h as u32).ok()?;
+        let h = sys::caps::find::<sys::targets::Endpoint>(i).ok()?;
+        let info = sys::caps::info(h).ok()?;
         if info.rights & CapPerms::WRITE.bits() == 0 {
             return None;
         }
-        let c = CompositorClient::new(Ep(h as u32));
+        let c = CompositorClient::new(Ep(h.raw()));
         matches!(c.status(), Ok(o) if o.is_ok()).then_some(c)
     })
 }
@@ -133,23 +130,17 @@ fn show(c: &mut Client) -> i32 {
         fail(b"window", b"that window does not fit one memory object (about 250x250 pixels at most)");
         return 2;
     }
-    let cap = sys::shm_create_typed(pages, sys::SHM_RW);
-    if cap <= 0 {
-        fail(b"window", b"no memory object for the window");
+    let Ok((cap, va)) = sys::mem::create_mapped(pages, sys::SHM_RW) else {
+        fail(b"window", b"no memory object for the window, or it cannot be mapped");
         return 1;
-    }
-    let va = sys::shm_map_typed(cap as u32);
-    if va <= 0 {
-        fail(b"window", b"the window's memory object cannot be mapped");
-        return 1;
-    }
-    let base = va as usize;
+    };
+    let (cap, base) = (cap.into_raw(), va.as_ptr() as usize);
     let ring = WindowRing { base };
     ring.init();
     draw(base, &shape, 0);
     // Lent, so this task keeps the capability and the mapping stays.
     let rights = CapPerms::READ.union(CapPerms::WRITE).union(CapPerms::MAP).bits() as u16;
-    let attached = match c.attach(Lent::<WindowBuffer>::dup(cap as u32, rights), shape) {
+    let attached = match c.attach(Lent::<WindowBuffer>::dup(cap, rights), shape) {
         Err(_) => {
             fail(b"window", b"the compositor did not answer");
             return 1;

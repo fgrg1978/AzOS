@@ -8,7 +8,7 @@ use crate::*;
 #[cfg(feature = "estop-gpio-smoke")]
 pub(crate) fn estop_gpio_smoke_task(_arg: usize) {
     use azos_drv_gpio::gpio::{gpio_inject, gpio_set_direction, GpioDir};
-    const PIN: u32 = 30; // 0-3 are the two H-bridges, 13-15 the sensor-bus flags, 20 and 0 the ring-3 GPIO caps.
+    const PIN: u32 = 30; // 0-3 are the two H-bridges, 13-15 the sensor-bus flags, 22 and 0 the ring-3 GPIO caps.
 
     gpio_set_direction(PIN, GpioDir::Input);
     gpio_inject(PIN, true);

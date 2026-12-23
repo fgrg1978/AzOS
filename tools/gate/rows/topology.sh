@@ -68,6 +68,93 @@ par "hyp: R8 keystore salt canary (arm)" hyp_monitor_row "hyp: R8 keystore salt 
     "[HYP] keys: the monitor derives the key the kernel would"
 } # gate rows
 
+# gate-slot: boot_good_row 5
+gate_rows_boot_held_row() {
+# ── A boot that is not confirmed destroys nothing (aarch64) ─────────────────
+#
+# Five boots of the plain kernel on one volume. Set 1 is a signed topology with the logins alice and bob; set 2 has the next
+# counter, says bob is erased and makes INADRV.ELF a required row.
+#   1  set 1, confirmed: both accounts are in the record, the counter floor is set 1's
+#   2  set 2, INADRV.ELF replaced by bytes its digest refuses: the boot is held, names the row, and past the delay plus the
+#      steady time it erases no account and raises no floor
+#   3  set 1 again: still accepted, so the floor did not move, and the failed boot is counted
+#   4  set 2, INADRV.ELF as it was: confirmed, then bob is erased and the floor raised, in that order
+#   5  set 1 again: refused as a replay
+# Boots 2 and 4 differ in one file, and boots 3 and 5 in nothing but what boot 4 left: each is the other's canary.
+boot_held_row() {
+    local label="aarch64: what waits for boot-good waits" work="$ROW_DIR/held" img kimg="$ROW_DIR/kernel.img" why="" n c1 a b
+    printf "  %-26s" "${label}..."
+    mkdir -p "$work"; img="$work/disk.img"
+    a64_kbuild "qemu" || { bad; echo "      aarch64 kernel (--features qemu) did not build"; return; }
+    cp "$A64_IMG" "$kimg"
+    pristine_disk $AZOS_OUT/build/disk-aarch64-drv.img $AZOS_OUT/build/disk-aarch64-drvbase.img \
+        && cp $AZOS_OUT/build/disk-aarch64-drv.img.pristine "$img" || { bad; echo "      disk image build failed: $AZOS_OUT/build/disk-aarch64-drv.img"; return; }
+    par_shared "make topo-volume" || return 1
+    if ! make topo-volume TOPO_IMAGE="$img" TOPO_ISA=aarch64 TOPO_KCONFIG_AARCH64="$AARCH64_CONFIG" >"$work/topo.log" 2>&1; then
+        bad; echo "      make topo-volume failed; log kept: $work/topo.log"; return
+    fi
+    a="$(od -An -tx1 tools/keys/test_pub.bin | tr -d ' \n')"; b="$(od -An -tx1 tools/keys/test_module_pub.bin | tr -d ' \n')"
+    mcopy -n -i "$img" ::CAPS.TOM "$work/base.tom" && mcopy -n -i "$img" ::INADRV.ELF "$work/ina.elf" \
+        || { bad; echo "      the volume has no CAPS.TOM or no INADRV.ELF"; return; }
+    c1="$(sed -n 's/^counter = \([0-9][0-9]*\)$/\1/p' "$work/base.tom")"
+    { cat "$work/base.tom"; printf '\n[login.alice]\nid = 1\nssh_key = ["%s"]\n\n[login.bob]\nid = 2\nssh_key = ["%s"]\n' "$a" "$b"; } >"$work/1.tom"
+    { awk -v c="$((c1 + 1))" '/^counter = /{print "counter = " c; next} {print} /^\[task\.INADRV\.ELF\]$/{print "required = true"}' "$work/base.tom"
+      printf '\n[login.alice]\nid = 1\nssh_key = ["%s"]\n\n[login.bob]\nid = 2\nerased = true\n' "$a"; } >"$work/2.tom"
+    grep -qx 'required = true' "$work/2.tom" || { bad; echo "      the topology has no row INADRV.ELF to require"; return; }
+    for n in 1 2; do
+        python3 tools/sign/gen_config_sig.py "$work/$n.tom" --priv tools/keys/test_priv.bin --out "$work/$n.sig" >/dev/null \
+            || { bad; echo "      set $n could not be signed"; return; }
+    done
+    { cat "$work/ina.elf"; printf 'x'; } >"$work/ina.bad"
+
+    held_boot() { # held_boot <n> <set> <INADRV file> <ERE to wait for> <seconds> [seconds after it]
+        local log="$work/$1.log" pid i=0
+        mcopy -o -i "$img" "$work/$2.tom" ::CAPS.TOM && mcopy -o -i "$img" "$work/$2.sig" ::CAPS.SIG \
+            && mcopy -o -i "$img" "$3" ::INADRV.ELF || return 1
+        par_ready
+        while [ "$(qemu_count)" -ge 4 ]; do sleep 2; done
+        "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic -kernel "$kimg" \
+            -global virtio-mmio.force-legacy=false -drive file="$img",if=none,format=raw,id=hd0 \
+            -device virtio-blk-device,drive=hd0 -device virtio-rng-device </dev/null >"$log" 2>&1 &
+        pid=$!
+        while [ "$i" -lt "$5" ]; do
+            grep -aqE "$4|KERNEL PANIC|\[FATAL\]|AARCH64-TRAP\] unhandled" "$log" 2>/dev/null && break
+            kill -0 "$pid" 2>/dev/null || break
+            i=$((i + 1)); sleep 1
+        done
+        sleep "${6:-1}"
+        kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+        tr -d '\r' <"$log" >"$log.t" && mv "$log.t" "$log"
+        ! grep -aqE 'KERNEL PANIC|\[FATAL\]|AARCH64-TRAP\] unhandled' "$log"
+    }
+    has() { grep -aqE "$2" "$work/$1.log"; }
+    line() { grep -anE "$2" "$work/$1.log" | sed -n '1s/:.*//p'; }
+    local good='\[OTA\] Boot marked good' erased='\[ACCOUNTS\] 1 account\(s\) erased' raised="topology counter floor raised $c1 -> $((c1 + 1))"
+
+    if ! held_boot 1 1 "$work/ina.elf" "$good" 120 3; then why="boot 1: the kernel stopped, or the volume took no file"
+    elif ! has 1 "$good"; then why="boot 1 was never confirmed"
+    elif has 1 '\[ACCOUNTS\]'; then why="boot 1: $(grep -a -m1 '\[ACCOUNTS\]' "$work/1.log")"
+    elif ! held_boot 2 2 "$work/ina.bad" '\[OTA\] Boot not confirmed yet: required INADRV\.ELF' 120 25; then why="boot 2: the kernel stopped"
+    elif ! has 2 '\[OTA\] Boot not confirmed yet: required INADRV\.ELF'; then why="boot 2 was not held for its required row"
+    elif has 2 "$good"; then why="boot 2 was confirmed without its required row"
+    elif has 2 "$erased" || has 2 "$raised"; then why="boot 2 was not confirmed and still erased an account or raised the floor"
+    elif ! held_boot 3 1 "$work/ina.elf" '\[OTA\] Boot: slot=' 60; then why="boot 3: the kernel stopped"
+    elif ! has 3 "source: signed .*\(counter $c1, floor $c1\)"; then why="boot 3 did not accept the older set after a boot that was not confirmed"
+    elif ! has 3 '\[OTA\] Boot: slot=A count=2/'; then why="boot 3 does not count the boot that was not confirmed"
+    elif ! held_boot 4 2 "$work/ina.elf" "$erased" 150 3; then why="boot 4: the kernel stopped"
+    elif ! has 4 "$good" || ! has 4 "$erased" || ! has 4 "$raised"; then why="boot 4: not confirmed, or no account erased, or the floor not raised"
+    elif [ "$(line 4 "$erased")" -lt "$(line 4 "$good")" ] || [ "$(line 4 "$raised")" -lt "$(line 4 "$good")" ]; then why="boot 4 erased or raised before it was confirmed"
+    elif ! held_boot 5 1 "$work/ina.elf" '\[TOPO\] (REFUSED|source: signed)' 60; then why="boot 5: the kernel stopped"
+    elif ! has 5 '\[TOPO\] REFUSED: the signed topology on the volume: Replay'; then why="boot 5 accepted the older set after the floor was raised"
+    fi
+    rm -f "$img" "$kimg"
+    if [ -z "$why" ]; then ok; rm -rf "${work:?}"; return; fi
+    bad; echo "      $why"
+    grep -aE '\[OTA\]|\[ACCOUNTS\]|\[TOPO\] (REFUSED|source|topology counter)|INADRV' "$work"/*.log | sed "s|^$work/||; s|^|        |" | sed -n '1,24p'
+    echo "      logs kept: $work"
+}
+} # gate rows
+
 # gate-slot: boot_good_row 10
 gate_rows_boot_good_row() {
 # ── OTA: the boot is marked good, a signed update lands, a bad one rolls back ─
@@ -158,7 +245,7 @@ boot_good_row() { # boot_good_row <riscv64|aarch64>
     boot_good_boot() { # boot_good_boot <log> <marker> <max-seconds>
         par_ready
         if [ "$isa" = riscv64 ]; then
-            "$QEMU" -machine virt -nographic -bios default -kernel "$img_copy" -smp 4 \
+            "$QEMU_RV" -machine virt -nographic -bios default -kernel "$img_copy" -smp 4 \
                 -global virtio-mmio.force-legacy=false \
                 -drive file="$disk_copy",if=none,format=raw,id=hd0 \
                 -device virtio-blk-device,drive=hd0 </dev/null >"$1" 2>&1 &
@@ -272,8 +359,8 @@ gate_rows_key_set_boot_row() {
 # key set on and the test root embedded boots a volume that holds a two-record chain
 # (KEYSET.A, signed by tools/keys/test_root_priv.bin through keyset_record.py: two ADDs, of a
 # key generated for the run and of the test root's public half): the boot
-# replays both ("2 record(s) applied") and BOOTMETA holds min_key_seq=2. Then the volume's
-# chain is cut to its first record (what a volume writer, or a lost write, leaves): the
+# replays both ("2 record(s) applied"), BOOTMETA holds min_key_seq=2 and the missing mirror
+# KEYSET.B is written from KEYSET.A. Then both mirrors are cut to the first record (what a volume writer leaves): the
 # next boot says the chain is shorter than BOOTMETA remembers and applies nothing more.
 # Canary: tools/gate canaries are the host ones (trust_tests); this row is the boot of them.
 key_set_boot_row() { # key_set_boot_row <riscv64|aarch64>
@@ -323,7 +410,12 @@ key_set_boot_row() { # key_set_boot_row <riscv64|aarch64>
         bad; echo "      the two-record chain was not replayed and remembered (min_key_seq=$(otae2e_field "$disk" min_key_seq)):"
         grep -a "KEYS\]" "$log1" | tr -d '\r' | sed -n '1,8p' | sed 's/^/        /'; echo "      log kept: $log1"; return
     fi
-    if ! mcopy -o -i "$disk" "$work/r1" ::KEYSET.A 2>/dev/null; then bad; echo "      could not cut the chain"; return; fi
+    if ! mcopy -i "$disk" ::KEYSET.B "$work/KEYSET.B" 2>/dev/null || ! cmp -s "$work/KEYSET.A" "$work/KEYSET.B"; then
+        bad; echo "      the boot did not write the second mirror of the chain (log kept: $log1)"; return
+    fi
+    if ! mcopy -o -i "$disk" "$work/r1" ::KEYSET.A 2>/dev/null || ! mcopy -o -i "$disk" "$work/r1" ::KEYSET.B 2>/dev/null; then
+        bad; echo "      could not cut the chain"; return
+    fi
     if ! otae2e_qemu "$isa" "$kimg" "$disk" "$log2"; then bad; echo "      QEMU did not start"; return; fi
     otae2e_wait "$log2" '\[KEYS\] the record chain is shorter than BOOTMETA remembers' 150
     otae2e_stop
@@ -497,7 +589,7 @@ seclog_row() { # seclog_row <riscv64|aarch64> <pass|tamper>
     else
         if ! AARCH64_CONFIG="$cfg" a64_kbuild "$feats"; then bad; echo "      aarch64 kernel ($feats, SEC_LOG) did not build"; return; fi
         cp "$A64_IMG" "$kernel"
-        if ! make $AZOS_OUT/build/disk-aarch64-captest.img >/dev/null 2>&1; then
+        if ! logged make $AZOS_OUT/build/disk-aarch64-captest.img; then
             bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-captest.img"; return
         fi
         cp $AZOS_OUT/build/disk-aarch64-captest.img "$disk"
@@ -512,7 +604,7 @@ seclog_row() { # seclog_row <riscv64|aarch64> <pass|tamper>
     otae2e_stop
     if otae2e_trap "$log"; then bad; echo "      the boot trapped"; echo "      log kept: $log"; return; fi
     files="$work/export"; mkdir -p "$files"
-    for n in 0 1 2 3 4 5 6 7 8 9 A B C D E F; do mtype -i "$disk" "::KLOG$n.TXT" 2>/dev/null | tr -d '\r' >"$files/KLOG$n.TXT"; done
+    for n in 0 1 2 3 4 5 6 7 8 9 A B C D E F; do mtype -i "$disk" "::LOG/KLOG$n.TXT" 2>/dev/null | tr -d '\r' >"$files/KLOG$n.TXT"; done
     if ! grep -aqE '^[0-9]+ [0-9]+ [0-9]+ I @security v6 [0-9]+ [0-9]+ 0 1 [0-9]+ [0-9]+ [0-9a-f]+ event cap-denial ' "$files"/KLOG*.TXT; then
         bad; echo "      the files hold no @security capability denial (log kept: $log, volume: $disk)"; return
     fi
@@ -767,7 +859,7 @@ ml_data_sig_row() { # <label> <isa: rv|arm> <mode: signed|tampered|nosig>
     rm -f "$tmp"
     if [ "$isa" = "rv" ]; then
         par_ready
-        "$QEMU" -machine virt -nographic -bios default -kernel "$kimg" -smp 4 \
+        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp 4 \
             -global virtio-mmio.force-legacy=false \
             -drive file="$img",if=none,format=raw,id=hd0 \
             -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
@@ -843,6 +935,7 @@ gate_rows_aarch64_ota_boot_good() {
 # defined between the two. It rebuilds its own image and leaves $A64_IMG to the
 # reset below, so running it last among the aarch64 rows costs nothing.
 par "aarch64: OTA boot good" boot_good_row aarch64
+par -s "aarch64: what waits for boot-good waits" boot_held_row
 } # gate rows
 
 # gate-slot: aarch64_ota_boot_good 30
@@ -905,7 +998,8 @@ gate_rows_topology_key_row() {
 # `tools/keys/test_pub.bin` whenever `TOPOLOGY_PUBKEY_PATH` was unset, so a
 # board build that forgot the variable verified CONFIG.SIG (and the ML
 # service its model sidecars) against the TEST key. It now fails instead,
-# unless the build says it is a dev/test one (`dev-key`, which `qemu` enables).
+# unless the build says it is a dev/test one (`dev-key`, which the kernel's `qemu-dev-keys` enables,
+# a feature Kconfig turns on only for BUILD_TYPE_DEV on the QEMU board).
 # Every other build in this gate runs with the variable exported (top of this
 # file), so this row is the only place the refusal itself is observed:
 #   (a) topology built WITHOUT the variable and WITHOUT `dev-key` must fail,
@@ -914,7 +1008,7 @@ gate_rows_topology_key_row() {
 #       cannot pass on an unrelated compile error;
 #   (c) an explicitly named key that does not exist must fail, not fall back
 #       to an all-zero key;
-#   (d) the kernel's feature graph: `qemu` enables `dev-key`, `vf2`/`k1` do not.
+#   (d) the kernel's feature graph: `qemu-dev-keys` enables `dev-key`; `qemu`, `vf2` and `k1` do not.
 # Host-target `cargo check` in topology-tests' own workspace (its default
 # feature is `dev-key`; `--no-default-features` drops it), in a target dir of
 # its own so the suite's own build is not invalidated.
@@ -941,15 +1035,15 @@ topology_key_row() {
     fi
     if [ -z "$why" ]; then
         local f
-        for f in qemu vf2 k1; do
+        for f in qemu-dev-keys qemu vf2 k1; do
             out="$("$CARGO" tree -e features -p azos_kernel --features "$f" -i azos_topology 2>&1)"
             if ! printf '%s\n' "$out" | qgrep -q 'azos_topology feature "default"'; then
                 why="(d) cargo tree --features $f did not list azos_topology"; break
             fi
             if printf '%s\n' "$out" | qgrep -q 'azos_topology feature "dev-key"'; then
-                [ "$f" = qemu ] || { why="(d) --features $f enables dev-key"; break; }
+                [ "$f" = qemu-dev-keys ] || { why="(d) --features $f enables dev-key"; break; }
             else
-                [ "$f" != qemu ] || { why="(d) --features qemu does not enable dev-key"; break; }
+                [ "$f" != qemu-dev-keys ] || { why="(d) --features qemu-dev-keys does not enable dev-key"; break; }
             fi
         done
     fi
@@ -964,36 +1058,74 @@ gate_rows_opt_host_row() {
 # the line given (the suites' robot cell has it at its default). The row fails
 # when the line does not survive `olddefconfig` (a symbol that depends on
 # something the cell does not have), so it never passes on the default.
-opt_host_row() { # <label> <suite> <CONFIG_X=val[+CONFIG_Y=val...]> <test filter> [extra cargo test flag]
-    local label="$1" suite="$2" opt="$3" filt="$4" out name cfg one want wants=()
-    name="${opt%%=*}"
-    cfg="$AZOS_OUT/build/opt-host-${suite}-${name}.config"
-    ci_tier_skips "$label" && return 0
-    printf "  %-26s" "${label}..."
-    cp "${REPO_ROOT}/config/defconfigs/${GATE_ROBOT_DEFC_RV}.config" "$cfg"
+# opt_host_cfg <suite> <CONFIG_X=val[+CONFIG_Y=val...]>: writes the cell's configuration with the lines set (path `$AZOS_OUT/build/opt-host-<suite>-<first symbol>.config`). Fails when a line does not survive `olddefconfig`.
+opt_host_cfg() {
+    local suite="$1" opt="$2" one want wants=() OPT_CFG
+    OPT_CFG="$AZOS_OUT/build/opt-host-${suite}-${opt%%=*}.config"
+    cp "${REPO_ROOT}/config/defconfigs/${GATE_LX_ROBOT_DEFC_RV}.config" "$OPT_CFG"
     for one in ${opt//+/ }; do
         want="$one"
         case "$one" in *=n) want="# ${one%%=*} is not set" ;; esac
         wants[${#wants[@]}]="$want"
-        echo "$want" >>"$cfg"
+        echo "$want" >>"$OPT_CFG"
     done
-    (cd "$REPO_ROOT" && KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1) || { bad; echo "      $cfg did not expand"; return; }
+    (cd "$REPO_ROOT" && KCONFIG_CONFIG="$OPT_CFG" python3 -m olddefconfig >/dev/null 2>&1) || { echo "      $OPT_CFG did not expand"; return 1; }
     for want in "${wants[@]}"; do
-        grep -qxF "$want" "$cfg" || { bad; echo "      $cfg lost $want"; return; }
+        grep -qxF "$want" "$OPT_CFG" || { echo "      $OPT_CFG lost $want"; return 1; }
     done
-    KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/${suite}-${name}" \
+}
+opt_host_row() { # <label> <suite> <CONFIG_X=val[+CONFIG_Y=val...]> <test filter> [extra cargo test flag]
+    local label="$1" suite="$2" opt="$3" filt="$4" out why
+    ci_tier_skips "$label" && return 0
+    printf "  %-26s" "${label}..."
+    why="$(opt_host_cfg "$suite" "$opt")" || { bad; echo "$why"; return; }
+    OPT_CFG="$AZOS_OUT/build/opt-host-${suite}-${opt%%=*}.config"
+    KCONFIG_CONFIG="$OPT_CFG" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/${suite}-${opt%%=*}" \
         host_cargo out "${REPO_ROOT}/tests/host/${suite}" test --release ${5:+"$5"} -- "$filt"
     if echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
     else
         bad; echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
+# opt_canary_row <label> <suite> <CONFIG_X=val[+...]> <feature> <test fn>: the same cell with a gate feature that breaks the behaviour; exactly the test fails.
+opt_canary_row() {
+    local label="$1" suite="$2" opt="$3" feat="$4" test="$5" out why
+    ci_tier_skips "$label" && return 0
+    printf "  %-26s" "${label}..."
+    why="$(opt_host_cfg "$suite" "$opt")" || { bad; echo "$why"; return; }
+    OPT_CFG="$AZOS_OUT/build/opt-host-${suite}-${opt%%=*}.config"
+    KCONFIG_CONFIG="$OPT_CFG" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/${suite}-${opt%%=*}-canary" \
+        host_cargo out "${REPO_ROOT}/tests/host/${suite}" test --release --features "$feat" -- "$test"
+    if echo "$out" | qgrep -qE "(test |::)${test} \.\.\. FAILED" \
+       && echo "$out" | qgrep -qE "test result: FAILED\. 0 passed; 1 failed"; then
+        ok
+    else
+        bad; echo "      $suite ($opt) --features $feat: $test did not fail alone"
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
+    fi
+}
 } # gate rows
 
 # gate-slot: host_cfg_row 70
 gate_rows_partition_isolation_claimed_canary() {
+host_job host_feature_row "image: foreign PT_INTERP refused" topology-tests "" refused_image_is_never_kept
 host_job host_canary_row "partition: isolation claimed canary" topology-tests partition-claims-isolation-canary partition_without_hardware_not_isolated
 host_job host_canary_row "partition: refusal skipped canary" topology-tests partition-refuse-skipped-canary partition_without_hardware_not_isolated
+host_job host_canary_row "topology: floor early canary (host)" topology-tests topo-floor-early-canary floor_holds_until_boot_good
+host_job host_canary_row "topology: floors early canary (host)" topology-tests topo-floor-early-canary stored_floor_holds_while_pending
+host_job host_canary_row "topology: refused mark canary (host)" topology-tests floor-refused-commit-canary refused_boot_good_raises_nothing
+host_job mutant_row "topology: built-in row names a CPU canary" builtin-row-names-cpu-3
+host_job mutant_row "boot-good: claimed row counts canary" boot-row-claimed-counts
+host_job mutant_row "boot-good: facts of another row canary" boot-hold-row-shifted
+host_job mutant_row "boot-good: console program not asked canary" boot-hold-console-lost
+host_job mutant_row "boot-good: packages not asked canary" boot-hold-package-lost
+host_job mutant_row "accounts: erased before the confirmation canary" account-erased-at-boot
+host_job mutant_row "accounts: account no record holds canary" account-used-unwritten
+host_job mutant_row "accounts: erased at every boot canary" account-erase-every-boot
+host_job mutant_row "image budgets: ceiling ignored canary" program-ceiling-ram-only
+host_job mutant_row "image budgets: rows read no ceiling canary" program-rows-unbounded
+host_job host_canary_row "boot-good: any row holds canary" topology-tests boot-required-any-row-canary ordinary_row_never_holds
+host_job host_canary_row "boot-good: crash loop counts canary" topology-tests boot-steady-canary crash_loop_never_counts
 } # gate rows
 
 # gate-slot: host_cfg_row 110
@@ -1045,19 +1177,17 @@ host_job host_canary_row "ext4: the server's row holds one more partition canary
 # gate-slot: host_cfg_row 720
 gate_rows_topology_helloc_elf_row_holds_nothing() {
 # The relibc hello's HELLOC.ELF row and the shell's grant (the QEMU rows `relibc: hello`).
-host_job host_feature_row "topology: HELLOC.ELF row holds nothing" topology-tests relibc-hello-test helloc_row_native_holds_nothing
-host_job host_feature_row "topology: only the shell starts HELLOC.ELF" topology-tests relibc-hello-test only_shell_may_start_helloc
-host_job host_feature_row "topology: HELLOC.ELF passes neverallow" topology-tests relibc-hello-test topology_with_helloc_passes_neverallow
+host_job host_feature_row "topology: HELLOC.ELF row holds nothing" topology-tests relibc-hello-test,emit-target-aarch64 helloc_row_native_holds_nothing
+host_job host_feature_row "topology: only the shell starts HELLOC.ELF" topology-tests relibc-hello-test,emit-target-aarch64 only_shell_may_start_helloc
+host_job host_feature_row "topology: HELLOC.ELF passes neverallow" topology-tests relibc-hello-test,emit-target-aarch64 topology_with_helloc_passes_neverallow
 # The test images the gate starts from the shell (tools/lint/test_images.tsv), one build per gate feature:
 # the row and the shell's grant are there, and the shell starts nothing the table leaves out.
-host_job host_feature_row "topology: test image rows (relibc-hello-test)" topology-tests relibc-hello-test test_images_have_row_grant
-host_job host_feature_row "topology: shell launches listed (relibc-hello-test)" topology-tests relibc-hello-test shell_launch_tool_or_listed
+host_job host_feature_row "topology: test image rows (relibc-hello-test)" topology-tests relibc-hello-test,emit-target-aarch64 test_images_have_row_grant
+host_job host_feature_row "topology: shell launches listed (relibc-hello-test)" topology-tests relibc-hello-test,emit-target-aarch64 shell_launch_tool_or_listed
 host_job host_feature_row "topology: test image rows (linux-abi-test)" topology-tests linux-abi-test test_images_have_row_grant
 host_job host_feature_row "topology: shell launches listed (linux-abi-test)" topology-tests linux-abi-test shell_launch_tool_or_listed
 host_job host_feature_row "topology: test image rows (linux-threads-test)" topology-tests linux-threads-test test_images_have_row_grant
 host_job host_feature_row "topology: shell launches listed (linux-threads-test)" topology-tests linux-threads-test shell_launch_tool_or_listed
-host_job host_feature_row "topology: test image rows (linux-busybox-test)" topology-tests linux-busybox-test test_images_have_row_grant
-host_job host_feature_row "topology: shell launches listed (linux-busybox-test)" topology-tests linux-busybox-test shell_launch_tool_or_listed
 # The QEMU rows' autorun IPC probe forks its children against IPCTEST.ELF's own row (the QEMU rows `aarch64 ipctest`, `kill: dead client released`).
 host_job host_feature_row "topology: IPCTEST.ELF row declares its fork children" topology-tests ipc-endpoint-canary ipctest_row_declares_fork_children
 host_job host_feature_row "topology: QEMU topology with IPCTEST.ELF admitted" topology-tests ipc-endpoint-canary qemu_topology_with_ipctest_admitted
@@ -1076,6 +1206,7 @@ host_job host_canary_row "freshness: row round trip canary" topology-tests fresh
 # gate-slot: pid_max_dt_row 470
 gate_rows_topology_boot_admission_dl_cap_canary() {
 host_job host_canary_row "topology: boot admission DL cap canary" topology-tests rt-dl-cap-canary boot_admission_stops_at_the_dl_cap
+host_job host_canary_row "topology: edf row without a profile canary" topology-tests edf-noprofile-canary unprofiled_edf_row_is_refused
 # The kernel's lines left in the interrupt handler by a refused IRQ thread: beside
 # real-time rows with IRQ_INLINE_REFUSES_RT the boot is refused (irq-inline Refuse),
 # elsewhere the fallback is an irq-inline record (Admit), not only a console line.
@@ -1090,6 +1221,11 @@ host_job host_canary_row "irq: share not booked canary" topology-tests irq-book-
     irq_share_overfull_refused
 host_job host_canary_row "irq: share order canary" topology-tests irq-book-skipped-canary \
     irq_share_any_row_order
+# A class of kernel line with an `[irq_thread.CLASS]` row has a thread of its own, and that thread's share is booked beside the rows.
+host_job host_canary_row "irq: one thread for every line canary" topology-tests irq-thread-shared-canary \
+    class_has_its_thread
+host_job host_canary_row "irq: thread rows not booked canary" topology-tests irq-book-skipped-canary \
+    thread_share_is_booked
 # A fork child is an instance of its row: each image whose profile forks has a row
 # that declares them, in the kernels that run it (vsbench's, the Linux rows').
 host_job host_feature_row "topology: VSBENCH.ELF row declares its fork children" topology-tests vsbench-row \
@@ -1097,7 +1233,7 @@ host_job host_feature_row "topology: VSBENCH.ELF row declares its fork children"
 host_job host_feature_row "topology: VSBENCH.ELF row holds its lanes" topology-tests vsbench-row vsbench_row_holds_its_lanes
 host_job host_feature_row "topology: vsbench topology admitted at 128 MiB" topology-tests vsbench-row,ipc-endpoint-canary \
     vsbench_topology_admitted_128_mib
-host_job host_feature_row "topology: Linux rows declare their fork children" topology-tests linux-busybox-test,azos_topology/linux-threads-test \
+host_job host_feature_row "topology: Linux rows declare their fork children" topology-tests linux-threads-test \
     forking_image_row_admits_children
 } # gate rows
 
@@ -1165,21 +1301,49 @@ host_job host_canary_row "topology: lax unprovisioned canary" topology-tests top
 
 # gate-slot: usb_limits_row 40
 gate_rows_topology_usb_port_selector_canary() {
+host_job opt_host_row "topology: service edge deadlines at 10 ms" topology-tests CONFIG_PROXY_REPLY_TIMEOUT_MS=10 edge_deadline::
+host_job host_canary_row "topology: service edge deadline canary" topology-tests topo-edge-deadline-ignored-canary inadrv_full_wait
 host_job host_canary_row "topology: usb port selector canary" topology-tests usb-port-ignored-canary \
     a_usb_row_can_name_the_root_port_of_an_on_board_device
 host_job host_canary_row "topology: lx server row caps canary" topology-tests lx-row-caps-canary \
     an_lx_class_row_holds_no_effect_capability
 host_job host_canary_row "topology: reserved keys canary" topology-tests topo-reserved-canary \
     reserved_keys_are_refused
+host_job host_canary_row "topology: minor registry canary" topology-tests topo-minor-registry-canary \
+    read_by_checks_boundary
 host_job host_canary_row "topology: effect lowering canary" topology-tests topo-effect-lower-canary \
     an_effect_row_only_raises
 host_job host_canary_row "topology: lx usb region canary" topology-tests lx-usb-region-canary \
     lx_row_holds_usb_region
+host_job host_canary_row "topology: image path canary" topology-tests topo-image-dotdot-canary \
+    image_dotdot_refused
+host_job host_canary_row "topology: issuer section canary" topology-tests issuer-accept-canary \
+    issuer_section_refused
+host_job host_canary_row "topology: deferred filler canary" topology-tests deferred-any-filler-canary \
+    only_the_named_filler_fills
+host_job host_canary_row "topology: deferred static canary" topology-tests deferred-static-canary \
+    deferred_refused_on_static_postures
+host_job host_canary_row "topology: unreadable floor canary" topology-tests topo-floor-unreadable-canary \
+    unreadable_floor_refuses_every_counter
+host_job host_canary_row "topology: missing image silent canary" topology-tests missing-image-silent-canary \
+    a_missing_image_is_recorded
+host_job host_canary_row "topology: deferred required canary" topology-tests deferred-required-canary \
+    deferred_required_refused
+host_job host_canary_row "topology: optional image holds boot canary" topology-tests missing-optional-holds-boot-canary \
+    optional_image_gap_leaves_boot
+host_job host_canary_row "topology: required deferred canary" topology-tests required-deferred-admitted-canary \
+    only_system_rows_required
+host_job host_canary_row "topology: fill envelope canary" topology-tests fill-envelope-canary \
+    fill_may_not_widen_grants
+host_job host_canary_row "topology: fill undo canary" topology-tests fill-no-undo-canary \
+    rollback_restores_deferred_row
+host_job host_canary_row "topology: capdl skip row canary" topology-tests capdl-skip-row-canary \
+    capdl_view_lists_every_cap
 host_job host_canary_row "placement: foreign binding record canary" topology-tests placement-bound-norecord-canary \
     foreign_binding_is_placement
 host_job host_canary_row "topology: usb default rows canary" topology-tests usb-default-rows-canary \
     the_default_topology_admits_the_on_board_usb_ethernet_and_a_dev_build_everything
-# The CAPS.TOML version (`format` major, `format_minor` minor): one canary per
+# The CAPS.TOML version (`format = "major.minor"`): one canary per
 # rule (tests/host/topology-tests `format_version`).
 host_job host_canary_row "topology: newer major canary" topology-tests topo-major-newer-canary \
     a_newer_major_is_refused_by_name
@@ -1197,6 +1361,22 @@ host_job host_canary_row "topology: same version lax canary" topology-tests topo
 gate_rows_topology_linux_row_native_only_canary() {
 host_job host_canary_row "topology: linux row native-only canary" topology-tests linux-innovation-neverallow-canary a_linux_class_row_is_native_only
 host_job host_canary_row "topology: projection endpoint canary" topology-tests neverallow-canary a_projection_endpoint_is_held_by_no_row
+host_job host_canary_row "topology: pressure reserve canary" topology-tests pressure-reserve-skipped-canary pressure_needs_its_own_reserve
+host_job host_group_row "loader: RELRO range and refusals (host)" sched-wake-tests relro
+host_job host_canary_row "loader: RELRO writable canary (host)" sched-wake-tests relro-writable-canary relro_range_seals_native
+# The pager keeps the range the loader sealed: no mprotect, munmap or mapping reaches it, a fork's child
+# holds it too, the space's end drops it. Canaries `seal-ignored-canary` (nothing overlaps a seal) and
+# `fork-seal-dropped-canary` (the child has none).
+host_job host_group_row "loader: RELRO sealed (host)" syscall-tests relro_seal
+host_job host_group_row "loader: seal set (host)" mm-tests seal_set
+host_job host_canary_row "loader: RELRO mprotect canary (host)" syscall-tests seal-ignored-canary relro_mprotect_refused
+host_job host_canary_row "loader: RELRO mapping canary (host)" syscall-tests seal-ignored-canary relro_mapping_on_top_refused
+host_job host_canary_row "loader: RELRO fork canary (host)" syscall-tests fork-seal-dropped-canary relro_child_holds_the_seal
+host_job host_canary_row "loader: seal set canary (host)" mm-tests seal-ignored-canary a_seal_is_made_once
+host_job host_canary_row "topology: pressure grant list canary" topology-tests pressure-grant-any-domain-canary pressure_grants_only_its_list
+host_job host_canary_row "topology: victim lookup grant canary" topology-tests victim-grant-unchecked-canary pressure_victim_by_grant
+host_job host_group_row "loader: ASLR placement and relocation (host)" sched-wake-tests aslr_tests::
+host_job host_canary_row "loader: ASLR fixed seed canary (host)" sched-wake-tests aslr-fixed-seed-canary draw_stays_in_places
 # The suite's cell has MCP_BRIDGE and ZENOH_GW off: only this row shows their `linkkey` masks.
 host_job opt_host_row "linkkey: stream services hold no link_dh" topology-tests CONFIG_MCP_BRIDGE=y+CONFIG_ZENOH_GW=y \
     no_task_row_may_read_the_board_seed
@@ -1258,6 +1438,7 @@ host_job suspend_host_row "topology: wake sets, freezer on" y topology-tests wak
 host_job suspend_host_row "topology: wake sets, freezer off" n topology-tests wake_sets
 host_job suspend_host_canary_row "topology: wake closure canary" y topology-tests wake-closure-canary wake_closure_follows_the_calls
 host_job suspend_host_canary_row "topology: open wake set canary" y topology-tests wake-open-canary open_wake_set_is_refused
+host_job suspend_host_canary_row "topology: wake rollback canary" y topology-tests rollback-wakes-canary rollback_undoes_wake_sources
 } # gate rows
 
 # gate-slot: lazy_host_row 10
@@ -1294,10 +1475,14 @@ host_job lazy_host_canary_row "lazy start: once-only list canary" y lazy-once-on
 # gate-slot: lazy_host_row 50
 gate_rows_lazy_start_call_does_not_wake_canary() {
 host_job host_canary_row "lazy start: call does not wake canary" compmgr-tests compmgr-lazy-nowake-canary lazy_starts_on_first_call
+host_job host_canary_row "topology: row ignores image size" topology-tests image-budget-canary image_and_work_fit_exactly
 host_job host_canary_row "compmgr up: fixed budget canary" topology-tests compmgr-budget-canary compmgr_budget
 host_job host_canary_row "lazy start: clean end is final canary" compmgr-tests compmgr-lazy-final-canary clean_end_goes_dormant
 host_job host_canary_row "lazy start: started at load canary" compmgr-tests compmgr-lazy-eager-canary lazy_starts_on_first_call
 host_job host_canary_row "compmgr: scratch skip canary" compmgr-tests compmgr-scratch-skip-canary cut_name_refuses_scratch
+host_job host_canary_row "compmgr: watched sleep canary" compmgr-tests compmgr-poll-canary watched_children_sleep_indefinitely
+host_job host_canary_row "compmgr: dependency set canary" compmgr-tests compmgr-mask32-canary set_holds_past_32
+host_job host_canary_row "compmgr: pending row canary" compmgr-tests compmgr-pending-hard-canary pending_blocks_only_dependents
 host_job lazy_host_canary_row "lazy start: class checked late canary" y lazy-unchecked-canary lazy_class_checked_in_admission
 } # gate rows
 
@@ -1305,12 +1490,15 @@ host_job lazy_host_canary_row "lazy start: class checked late canary" y lazy-unc
 gate_rows_topology_receives_dir_skipped_canary() {
 host_job host_canary_row "topology: receives_dir skipped canary" topology-tests receives-dir-skipped-canary receives_dir_is_per_row
 host_job host_canary_row "topology: scratch shared canary" topology-tests shared-scratch-canary scratch_is_private_per_row
+host_job host_canary_row "topology: swap volume kind canary" topology-tests swap-volume-kind-canary swap_volume_is_plain_azvol
+host_job host_group_row "topology: swap grants" topology-tests swap_grants::
+host_job host_canary_row "topology: swap grant any row canary" topology-tests swap-grant-any-row-canary grant_needs_backed_row
 # The scratch rows with Kconfig SHARED_TMP on and off: private /tmp/<IMAGE> per row, or /tmp shared.
 shared_tmp_host_row() { # <label> <y|n>
     local label="$1" out cfg="$AZOS_OUT/build/shared-tmp-host-$2.config"
     ci_tier_skips "$label" && return 0
     printf "  %-26s" "${label}..."
-    cp "${REPO_ROOT}/config/defconfigs/${GATE_ROBOT_DEFC_RV}.config" "$cfg"
+    cp "${REPO_ROOT}/config/defconfigs/${GATE_LX_ROBOT_DEFC_RV}.config" "$cfg"
     if [ "$2" = y ]; then echo 'CONFIG_SHARED_TMP=y' >>"$cfg"; else echo '# CONFIG_SHARED_TMP is not set' >>"$cfg"; fi
     (cd "$REPO_ROOT" && KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1)
     if [ "$2" = y ]; then grep -qxF 'CONFIG_SHARED_TMP=y' "$cfg"; else grep -qxF '# CONFIG_SHARED_TMP is not set' "$cfg"; fi \
@@ -1329,7 +1517,7 @@ unmanaged_scratch_host_row() { # <label>
     local label="$1" out cfg="$AZOS_OUT/build/unmanaged-scratch-host.config"
     ci_tier_skips "$label" && return 0
     printf "  %-26s" "${label}..."
-    cp "${REPO_ROOT}/config/defconfigs/${GATE_ROBOT_DEFC_RV}.config" "$cfg"
+    cp "${REPO_ROOT}/config/defconfigs/${GATE_LX_ROBOT_DEFC_RV}.config" "$cfg"
     printf '%s\n' '# CONFIG_USERSPACE_COMPMGR is not set' '# CONFIG_SHARED_TMP is not set' >>"$cfg"
     (cd "$REPO_ROOT" && KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1) || { bad; echo "      $cfg did not expand"; return; }
     if grep -qxF 'CONFIG_USERSPACE_COMPMGR=y' "$cfg" || ! grep -qxF 'CONFIG_SHARED_TMP=y' "$cfg"; then
@@ -1343,6 +1531,7 @@ unmanaged_scratch_host_row() { # <label>
     fi
 }
 host_job unmanaged_scratch_host_row "topology: private scratch asked without the component manager"
+host_job mutant_row "topology: erased login kept by a clear canary" clear-keeps-erased-logins
 host_job host_canary_row "topology: narrowed rows hold the root canary" topology-tests narrowed-root-canary narrowed_rows_hold_their_dir
 } # gate rows
 
@@ -1351,6 +1540,20 @@ gate_rows_topology_login_name_width_canary() {
 # login-name-width-canary: a [login.NAME] wider than the keys interface carries is admitted.
 host_job host_canary_row "topology: login name width canary" topology-tests login-name-width-canary \
     a_login_name_wider_than_the_keys_interface_is_refused
+# The account record: a known id under another name is that account; an erased secret stays; a floor raise clears the record.
+host_job host_canary_row "accounts: id reuse canary" topology-tests account-id-reuse-canary \
+    known_id_needs_same_name
+host_job host_canary_row "accounts: erase canary" topology-tests account-erase-skip-canary \
+    erased_account_leaves_no_secret
+host_job host_canary_row "accounts: floor raise canary" topology-tests account-floor-wipe-canary \
+    floor_raise_keeps_the_accounts
+host_job host_canary_row "floors: write keeps accounts canary" topology-tests account-floor-wipe-canary floor_write_keeps_the_accounts
+# topology-early-read-canary: a boot step asks for the topology before the install and nobody is told.
+host_job host_canary_row "topology: early read canary" topology-tests topology-early-read-canary \
+    early_read_is_kept --test=install_order
+# topology-no-release-key-canary: a robot topology nobody can release a stop under is written without a warning.
+host_job host_canary_row "topology: no operator key canary" topology-tests topology-no-release-key-canary \
+    robot_without_operator_warns
 # neverallow-canary: the rules find nothing, so an unmasked keys grant passes.
 host_job host_canary_row "topology: keys grant mask canary" topology-tests neverallow-canary \
     a_keys_grant_is_masked_and_the_session_ops_are_the_ssh_servers
@@ -1379,6 +1582,15 @@ host_job host_canary_row "topology: record objects rows canary" topology-tests r
 # admitted).
 host_job host_canary_row "topology: decision readers canary" topology-tests decision-readers-any-row-canary \
     only_readers_call_the_decisions
+# The input regions go to their designated rows only: the focus page holds the
+# stream the input server takes as the drivers' own (canary
+# input-regions-any-row-canary: the terminal server's row holds input.focus).
+host_job host_canary_row "topology: input regions rows canary" topology-tests input-regions-any-row-canary \
+    stream_page_is_inputds_alone
+# A row that acts as an agent has an egress limit (canary agent-envelope-canary:
+# an agent row with no envelope row is admitted).
+host_job host_canary_row "topology: agent egress limit canary" topology-tests agent-envelope-canary \
+    agent_row_needs_envelope
 } # gate rows
 
 # gate-slot: noext_host_row 340
@@ -1419,6 +1631,18 @@ host_job host_canary_row "ring-3: neverallow always canary" topology-tests never
     an_msi_slot_cannot_be_handed_on_and_its_rules_hold_with_the_option_off
 host_job host_canary_row "ring-3: msi register scope canary" topology-tests msi-register-scope-canary \
     a_device_register_grant_is_not_transferable_while_any_row_holds_a_slot
+host_job host_canary_row "ring-3: bus actuator ignored canary" topology-tests bus-actuator-ignored-canary \
+    bus_actuator_needs_actuation_row
+host_job host_canary_row "topology: period one meaning canary" topology-tests period-actuator-only-canary \
+    period_us_has_one_meaning
+host_job host_canary_row "topology: device allow ignored canary" topology-tests device-allow-ignored-canary \
+    a_signed_allowance_is_read
+host_job host_canary_row "topology: device allow reason canary" topology-tests device-allow-no-reason-canary \
+    an_allowance_needs_a_reason
+host_job host_canary_row "topology: early floor ignored canary" topology-tests early-floor-ignored-canary \
+    honoured_mark_raises_at_admission
+host_job host_canary_row "topology: early floor always canary" topology-tests early-floor-always-canary \
+    unhonoured_mark_waits_boot_good
 # The closed safety rule on the signed topology and in the placement
 # controller (the list: `# safety-read:` in config/subsys/Kconfig.drivers).
 host_job host_canary_row "ring-3: safety-read window canary" topology-tests safety-read-neverallow-canary \
@@ -1639,7 +1863,7 @@ gate_rows_secure_boot_recovery_scenario() {
         ci_kernel_check || return
         par_ready
 
-        "$QEMU" -machine virt -nographic -bios default -kernel "$KERNEL" \
+        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$KERNEL" \
             -smp 4 -global virtio-mmio.force-legacy=false \
             -drive file="$JDISK",if=none,format=raw,id=hd0 \
             -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
@@ -1827,7 +2051,7 @@ gate_rows_aarch64_secboot_falls_to_r() {
 # gate-slot: x86_blk_idle_row 20
 gate_rows_x86_key_set_boot_row() {
     # The key set across boots on x86_64, as key_set_boot_row on the other two ISAs: a two-record
-    # chain replays and BOOTMETA remembers min_key_seq=2; the chain cut back to one record is
+    # chain replays, BOOTMETA remembers min_key_seq=2 and the second mirror is written; both cut back to one record are
     # refused at the next boot. Not enforced (no signed slot on this volume): the cut leaves the
     # replay's set, and no record applies.
     x86_key_set_boot_row() {
@@ -1854,7 +2078,10 @@ gate_rows_x86_key_set_boot_row() {
             -drive "file=$dimg,if=none,format=raw,id=d0" -device virtio-blk-device,drive=d0 || return
         grep -aqF "[KEYS] update key set: 2 record(s) applied" "$log1" || why="the two-record chain was not replayed"
         [ -z "$why" ] && [ "$(otae2e_field "$dimg" min_key_seq)" != 2 ] && why="BOOTMETA does not remember min_key_seq=2"
-        [ -z "$why" ] && { mcopy -o -i "$dimg" "$work/r1" ::KEYSET.A 2>/dev/null || why="could not cut the chain"; }
+        [ -z "$why" ] && { mcopy -i "$dimg" ::KEYSET.B "$work/KEYSET.B" 2>/dev/null && cmp -s "$work/KEYSET.A" "$work/KEYSET.B" \
+            || why="the boot did not write the second mirror of the chain"; }
+        [ -z "$why" ] && { mcopy -o -i "$dimg" "$work/r1" ::KEYSET.A 2>/dev/null && mcopy -o -i "$dimg" "$work/r1" ::KEYSET.B 2>/dev/null \
+            || why="could not cut the chain"; }
         if [ -z "$why" ]; then
             x86_qemu "$kimg" "$log2" 150 'shorter than BOOTMETA remembers|KERNEL PANIC' -smp 2 -nic none \
                 -drive "file=$dimg,if=none,format=raw,id=d0" -device virtio-blk-device,drive=d0 || return
@@ -1904,7 +2131,7 @@ gate_rows_config_authority_row() {
         img="$CI_LOG_DIR/${slug}.img"; kimg="$CI_LOG_DIR/${slug}-kernel"; dir="$CI_LOG_DIR/${slug}.d"
         if [ "$isa" = rv ]; then
             base=$AZOS_OUT/build/disk.img
-            kbuild "qemu" >/dev/null || { bad; echo "      riscv64 kernel (qemu) did not build"; return; }
+            logged kbuild "qemu" || { bad; echo "      riscv64 kernel (qemu) did not build"; return; }
             cp "$KERNEL" "$kimg"
         else
             base=$AZOS_OUT/build/disk-aarch64.img
@@ -1916,7 +2143,7 @@ gate_rows_config_authority_row() {
         # Three short boots of one volume: start its boot count at 0 (the
         # Makefile's BOOTMETA), so none of them is the fourth unconfirmed boot
         # that enters SAFE MODE whatever booted the base image before.
-        printf "format=1\nactive_slot=a\nboot_count=0\nlast_good=a\nfw_version_a=0\nfw_version_b=0\n" >"$dir/BOOTMETA"
+        printf "format=1\nfactory=1\nactive_slot=a\nboot_count=0\nlast_good=a\nfw_version_a=0\nfw_version_b=0\n" >"$dir/BOOTMETA"
         mdel -i "$img" ::BOOTMETA.A ::BOOTMETA.B >/dev/null 2>&1 || true
         if ! mcopy -o -i "$img" "$dir/BOOTMETA" ::BOOTMETA 2>/dev/null \
            || ! python3 tools/sign/device_provision.py "$img" >/dev/null \
@@ -1930,7 +2157,7 @@ gate_rows_config_authority_row() {
             log="$CI_LOG_DIR/${slug}-boot$1.log"; rm -f "$log"
             if [ "$isa" = rv ]; then
                 par_ready
-                "$QEMU" -machine virt -nographic -bios default -kernel "$kimg" -smp 4 \
+                "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp 4 \
                     -global virtio-mmio.force-legacy=false \
                     -drive file="$img",if=none,format=raw,id=hd0 \
                     -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
@@ -1992,7 +2219,7 @@ gate_rows_toposign_row() {
     # Signed set, then a tampered one. Two boots of copies of one bound image:
     #   1. as bound: "[TOPO] source: signed", installed "from the signed
     #      files", the floor raised 0 -> 1, no SAFETY_TOPO_SOURCE record;
-    #   2. CAPS.TOM with one row's `priority = 16` made 17 (still parses, still
+    #   2. CAPS.TOM with one row's `priority = 17` made 18 (still parses, still
     #      admitted, binding intact: only the signature can refuse it):
     #      REFUSED with Signature(Caps, InvalidSignature), installed "from the
     #      built-in topology", exactly one record, action 2 (fallback invalid),
@@ -2011,12 +2238,12 @@ gate_rows_toposign_row() {
         topo_kernel "$isa" "$extra" "$kimg" || { bad; echo "      $isa kernel (qemu$extra) did not build"; return; }
         if ! topo_prep "$isa" "$dir/bound.img"; then bad; echo "      make topo-volume failed"; rm -f "$kimg"; return; fi
         mcopy -n -i "$dir/bound.img" ::CAPS.TOM "$dir/CAPS.TOM" 2>/dev/null
-        sed 's/^priority = 16$/priority = 17/' "$dir/CAPS.TOM" >"$dir/CAPS.TAMPERED"
+        sed 's/^priority = 17$/priority = 18/' "$dir/CAPS.TOM" >"$dir/CAPS.TAMPERED"
         if cmp -s "$dir/CAPS.TOM" "$dir/CAPS.TAMPERED"; then
-            bad; echo "      the bound CAPS.TOM has no 'priority = 16' row to tamper with"; rm -f "$kimg"; return
+            bad; echo "      the bound CAPS.TOM has no 'priority = 17' row to tamper with"; rm -f "$kimg"; return
         fi
         cp "$dir/bound.img" "$dir/boot1.img"
-        topo_boot "$isa" "$kimg" "$dir/boot1.img" "$CI_LOG_DIR/${slug}-boot1.log"
+        topo_boot "$isa" "$kimg" "$dir/boot1.img" "$CI_LOG_DIR/${slug}-boot1.log" "[TOPO] topology counter floor raised"
         counts1="$installed"
         if [ -n "$crashed" ]; then why="boot 1: kernel crashed"
         elif ! grep -aqF "[TOPO] source: signed /fat/CAPS.TOM" "$log"; then why="boot 1: the signed set was not installed"
@@ -2070,18 +2297,20 @@ gate_rows_toposign_row() {
     #   sched:  SCHED.TOM swapped for a well-formed one with one class's
     #           time slice changed: REFUSED SchedHashMismatch, 0x72000000;
     #   device: a set bound to another device id: REFUSED WrongDevice,
-    #           0x81000000.
+    #           0x81000000;
+    #   floor:  the floor record damaged (one byte of its magic): REFUSED
+    #           FloorUnreadable, 0xf0000000, on a kernel with Kconfig
+    #           TOPOLOGY_FLOOR_REFUSE_UNREADABLE; its canary is the General
+    #           default, where the same set installs.
     # Every refusal falls back to the built-in topology with one record,
     # action 2. Canaries: `topo-replay-canary`, `topo-sched-hash-canary`,
     # `topo-device-canary` each skip the one check: the file installs, red.
-    toposign_bind_row() { # <label> <isa: rv|arm> <mode: replay|sched|device> <extra features> <expect: PASS|FAIL>
+    toposign_bind_row() { # <label> <isa: rv|arm> <mode: replay|sched|device|floor> <extra features> <expect: PASS|FAIL>
         local label="$1" isa="$2" mode="$3" extra="$4" expect="$5"
         printf "  %-26s" "${label}..."
-        mkdir -p "$CI_LOG_DIR"
-        local slug kimg dir log why="" rec floor installed crashed want lastlog
-        slug="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-' | sed 's/--*/-/g; s/^-//; s/-$//')"
-        kimg="$CI_LOG_DIR/${slug}-kernel"; dir="$CI_LOG_DIR/${slug}.d"
-        rm -rf "${dir:?}"; mkdir -p "$dir"
+        local kimg dir log why="" rec floor installed crashed want lastlog
+        kimg="$ROW_DIR/kernel"; dir="$ROW_DIR/volume"
+        mkdir -p "$dir"
         topo_kernel "$isa" "$extra" "$kimg" || { bad; echo "      $isa kernel (qemu$extra) did not build"; return; }
         case "$mode" in
         replay)
@@ -2090,11 +2319,11 @@ gate_rows_toposign_row() {
             if ! topo_prep "$isa" "$dir/old.img" TOPO_COUNTER=1; then bad; echo "      topo-volume (counter 1) failed"; return; fi
             mcopy -n -i "$dir/old.img" ::CAPS.TOM "$dir/CAPS.OLD" && mcopy -n -i "$dir/old.img" ::CAPS.SIG "$dir/SIG.OLD"
             cp "$dir/old.img" "$dir/vol.img"
-            if ! make topo-volume TOPO_IMAGE="$dir/vol.img" TOPO_ISA="$([ "$isa" = arm ] && echo aarch64 || echo riscv64)" \
-                    TOPO_KCONFIG_RISCV64="$PRIMARY_CONFIG" TOPO_KCONFIG_AARCH64="$AARCH64_CONFIG" TOPO_COUNTER=2 >/dev/null 2>&1; then
+            if ! logged make topo-volume TOPO_IMAGE="$dir/vol.img" TOPO_ISA="$([ "$isa" = arm ] && echo aarch64 || echo riscv64)" \
+                    TOPO_KCONFIG_RISCV64="$PRIMARY_CONFIG" TOPO_KCONFIG_AARCH64="$AARCH64_CONFIG" TOPO_COUNTER=2; then
                 bad; echo "      topo-volume (counter 2) failed"; return
             fi
-            topo_boot "$isa" "$kimg" "$dir/vol.img" "$CI_LOG_DIR/${slug}-boot1.log"
+            topo_boot "$isa" "$kimg" "$dir/vol.img" "$ROW_DIR/boot1.log" "[TOPO] topology counter floor raised"
             if [ -n "$crashed" ]; then why="boot 1: kernel crashed"
             elif ! grep -aqF "tasks, from the signed files in" "$log"; then why="boot 1: the counter-2 set was not installed"
             elif ! grep -aqF "[TOPO] topology counter floor raised 0 -> 2" "$log" || [ "$floor" != 2 ]; then
@@ -2102,7 +2331,7 @@ gate_rows_toposign_row() {
             fi
             if [ -z "$why" ]; then
                 mcopy -o -i "$dir/vol.img" "$dir/CAPS.OLD" ::CAPS.TOM && mcopy -o -i "$dir/vol.img" "$dir/SIG.OLD" ::CAPS.SIG
-                topo_boot "$isa" "$kimg" "$dir/vol.img" "$CI_LOG_DIR/${slug}-boot2.log"
+                topo_boot "$isa" "$kimg" "$dir/vol.img" "$ROW_DIR/boot2.log"
                 [ "$floor" = 2 ] || why="boot 2 moved the floor to '${floor:-absent}'"
             fi ;;
         sched)
@@ -2112,16 +2341,25 @@ gate_rows_toposign_row() {
             awk '!d && /^time_slice_ms = /{sub(/= /, "= 1"); d = 1} {print}' "$dir/SCHED.TOM" >"$dir/SCHED.SWAP"
             if cmp -s "$dir/SCHED.TOM" "$dir/SCHED.SWAP"; then bad; echo "      could not change SCHED.TOM"; return; fi
             mcopy -o -i "$dir/vol.img" "$dir/SCHED.SWAP" ::SCHED.TOM
-            topo_boot "$isa" "$kimg" "$dir/vol.img" "$CI_LOG_DIR/${slug}-boot2.log" ;;
+            topo_boot "$isa" "$kimg" "$dir/vol.img" "$ROW_DIR/boot2.log" ;;
         device)
             want="WrongDevice|1 2 0x81000000"
             if ! topo_prep "$isa" "$dir/vol.img" TOPO_DEVICE=0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e; then
                 bad; echo "      make topo-volume failed"; return
             fi
-            topo_boot "$isa" "$kimg" "$dir/vol.img" "$CI_LOG_DIR/${slug}-boot2.log" ;;
+            topo_boot "$isa" "$kimg" "$dir/vol.img" "$ROW_DIR/boot2.log" ;;
+        floor)
+            want="FloorUnreadable|1 2 0xf0000000"
+            if ! topo_prep "$isa" "$dir/vol.img"; then bad; echo "      make topo-volume failed"; return; fi
+            if ! python3 "$REPO_ROOT/tools/sign/device_provision.py" "$dir/vol.img" --set-topo-floor 1 >/dev/null \
+                || ! python3 -c "import sys; f = open(sys.argv[1], 'r+b'); f.seek(-5 * 512, 2); assert f.read(4) == b'KTPF'; f.seek(-5 * 512, 2); f.write(b'X')" "$dir/vol.img"; then
+                bad; echo "      could not damage the floor record"; return
+            fi
+            topo_boot "$isa" "$kimg" "$dir/vol.img" "$ROW_DIR/boot2.log" ;;
         esac
         if [ -z "$why" ]; then
             if [ -n "$crashed" ]; then why="kernel crashed"
+            elif [ "$mode" = floor ] && ! grep -aqF "[TOPO] topology counter floor unreadable" "$log"; then why="the boot did not say the floor is unreadable"
             elif ! grep -aqF "[TOPO] REFUSED: the signed topology on the volume: ${want%%|*}" "$log"; then
                 why="not refused as ${want%%|*}"
             elif ! grep -aqF "tasks, from the built-in topology in" "$log"; then why="the built-in topology was not installed"
@@ -2130,21 +2368,26 @@ gate_rows_toposign_row() {
         fi
         rm -f "$kimg"
         if [ "$expect" = FAIL ]; then
-            if [ -n "$why" ]; then ok; echo "      canary red as it must: $why"; rm -rf "${dir:?}"; rm -f "${CI_LOG_DIR:?}/${slug:?}"-boot*.log
+            if [ -n "$why" ]; then ok; echo "      canary red as it must: $why"; rm -rf "${dir:?}"; rm -f "${ROW_DIR:?}"/boot*.log
             else bad; echo "      the canary kernel refused the file: the row does not discriminate"
-                 echo "      logs kept: $CI_LOG_DIR/${slug}-boot*.log"; fi
+                 echo "      logs kept: $ROW_DIR/boot*.log"; fi
             return
         fi
         if [ -z "$why" ]; then
             ok; echo "      refused as ${want%%|*}, record ${want#*|}"
-            rm -rf "${dir:?}"; rm -f "${CI_LOG_DIR:?}/${slug:?}"-boot*.log; return
+            rm -rf "${dir:?}"; rm -f "${ROW_DIR:?}"/boot*.log; return
         fi
         bad; echo "      $why"
         grep -a "\[TOPO\]" "$log" | tr -d '\r' | sed -n '1,6p' | sed 's/^/      /'
-        echo "      logs kept: $CI_LOG_DIR/${slug}-boot*.log"
+        echo "      logs kept: $ROW_DIR/boot*.log"
     }
     par_row toposign_bind_row "topology: replay refused"                rv  replay ""                        PASS
     par_row toposign_bind_row "topology: replay, floor skipped (canary)" rv replay ",topo-replay-canary"     FAIL
+    local floor_isa
+    for floor_isa in rv arm; do
+        par_row toposign_bind_row "topology: unreadable floor refused ($floor_isa)" "$floor_isa" floor ",CONFIG_TOPOLOGY_FLOOR_REFUSE_UNREADABLE=y" PASS
+        par_row toposign_bind_row "topology: unreadable floor taken as 0 (canary, $floor_isa)" "$floor_isa" floor "" FAIL
+    done
 } # gate rows
 
 # gate-slot: toposign_row 30
@@ -2153,6 +2396,104 @@ gate_rows_topology_wrong_device_refused() {
     par_row toposign_bind_row "topology: device skipped (canary)"       rv  device ",topo-device-canary"     FAIL
     par_row toposign_bind_row "aarch64 topology: replay refused"        arm replay ""                        PASS
     par_row toposign_bind_row "aarch64 topology: replay (canary)"       arm replay ",topo-replay-canary"     FAIL
+
+    # ── topology: where a row's image is, and what a missing one does ──
+    #
+    # One signed set per boot, a row the component manager starts chosen from it
+    # (tools/gate/rows/topology.d/row_edit.py; the row fails loudly when the set has none), the file
+    # on the volume changed, the set signed again with the test key. The boot is judged from the
+    # kernel's own lines, up to the one that starts the manager; a boot that never reaches it is
+    # red, so a line that is absent is only read when the lines that must be there are.
+    #   present:  nothing changed: no row is "not on this volume" (the control of the next two);
+    #   missing:  the image is deleted: the row is "not on this volume" and the build says what it
+    #             does about a required image (kernel/src/boot/launch.rs `image_missing`);
+    #   waits:    the same, with `install = "deferred"` and a filler nobody is: the row "waits for
+    #             its image" and the build's reaction to a required image is NOT taken;
+    #   path:     the image moved to /fat/ALT/ and the row says `image = "/fat/ALT/NAME"`: it is
+    #             on the volume. Canary `launch-fat-only-canary` reads /fat/NAME again: red.
+    # Canaries of the launcher itself: `launch-missing-ignored-canary` takes a missing image for a present
+    # one (no reaction: `missing` red); `launch-deferred-required-canary` takes a deferred row for a required
+    # one (the reaction is taken, no wait: `waits` red).
+    # A volume other than the FAT one, and the symlink refusal, need a VFS mount the
+    # boot does not make before the manager starts: not judged here.
+    imgrow_row() { # <label> <isa: rv|arm> <mode: present|missing|waits|path> <extra features> <expect: PASS|FAIL>
+        local label="$1" isa="$2" mode="$3" extra="$4" expect="$5"
+        printf "  %-26s" "${label}..."
+        local kimg dir log why="" rec floor installed crashed lastlog victim ed="tools/gate/rows/topology.d/row_edit.py"
+        kimg="$ROW_DIR/kernel"; dir="$ROW_DIR/volume"
+        mkdir -p "$dir"
+        topo_kernel "$isa" "$extra" "$kimg" || { bad; echo "      $isa kernel (qemu$extra) did not build"; return; }
+        if ! topo_prep "$isa" "$dir/vol.img"; then bad; echo "      make topo-volume failed"; rm -f "$kimg"; return; fi
+        if [ "$mode" != present ]; then
+            mcopy -n -i "$dir/vol.img" ::CAPS.TOM "$dir/CAPS.TOM" || { bad; echo "      no CAPS.TOM on the bound volume"; rm -f "$kimg"; return; }
+            victim="$(python3 "$ed" pick "$dir/CAPS.TOM" --have $(mdir -b -i "$dir/vol.img" :: 2>/dev/null | sed 's|.*/||'))" ||
+                { bad; echo "      the bound set has no row whose image is on the volume and that may lose it"; rm -f "$kimg"; return; }
+            case "$mode" in
+            missing) mdel -i "$dir/vol.img" "::$victim" ;;
+            waits)   mdel -i "$dir/vol.img" "::$victim"
+                     python3 "$ed" edit "$dir/CAPS.TOM" "$victim" deferred "$dir/CAPS.NEW" ;;
+            path)    mcopy -n -i "$dir/vol.img" "::$victim" "$dir/IMAGE.ELF" && mmd -i "$dir/vol.img" ::ALT &&
+                     mcopy -i "$dir/vol.img" "$dir/IMAGE.ELF" "::ALT/$victim" && mdel -i "$dir/vol.img" "::$victim"
+                     python3 "$ed" edit "$dir/CAPS.TOM" "$victim" path "$dir/CAPS.NEW" ;;
+            esac || { bad; echo "      could not change the volume for $victim"; rm -f "$kimg"; return; }
+            if [ -f "$dir/CAPS.NEW" ]; then
+                python3 tools/sign/gen_config_sig.py "$dir/CAPS.NEW" --priv tools/keys/test_priv.bin --out "$dir/CAPS.NEWSIG" &&
+                    mcopy -o -i "$dir/vol.img" "$dir/CAPS.NEW" ::CAPS.TOM && mcopy -o -i "$dir/vol.img" "$dir/CAPS.NEWSIG" ::CAPS.SIG ||
+                    { bad; echo "      could not sign the changed set"; rm -f "$kimg"; return; }
+            fi
+        fi
+        topo_boot "$isa" "$kimg" "$dir/vol.img" "$ROW_DIR/boot.log" "[DRVLAUNCH] COMPMGR.ELF started tid="
+        rm -f "$kimg"
+        local gone="is not on this volume -- the component manager does not start it"
+        if [ -n "$crashed" ]; then why="the kernel crashed"
+        elif ! grep -aqF "[TOPO] source: signed /fat/CAPS.TOM" "$log"; then why="the signed set was not the one installed"
+        elif ! grep -aqF "[DRVLAUNCH] COMPMGR.ELF started tid=" "$log"; then why="the boot never started the component manager"
+        else
+            case "$mode" in
+            present) grep -aqF "$gone" "$log" && why="a row is not on the volume of an unchanged set" ;;
+            missing) grep -aqF "[DRVLAUNCH] $victim $gone" "$log" || why="$victim is gone and the launch did not say so"
+                     grep -aqE "required image of $victim is missing" "$log" || why="${why:+$why; }no reaction to the missing required image" ;;
+            waits)   grep -aqF "[DRVLAUNCH] $victim waits for its image (install = deferred)" "$log" || why="$victim is deferred and did not wait"
+                     ! grep -aqE "required image of $victim is missing" "$log" || why="${why:+$why; }the deferred row was taken for a required one" ;;
+            path)    grep -aqF "[DRVLAUNCH] $victim $gone" "$log" && why="$victim is under its declared path and was looked for under /fat/" ;;
+            esac
+        fi
+        if [ "$expect" = FAIL ]; then
+            if [ -n "$why" ]; then ok; echo "      canary red as it must: $why"; rm -rf "${dir:?}"; rm -f "${log:?}"
+            else bad; echo "      the canary kernel behaved as the real one: the row does not discriminate"
+                 echo "      log kept: $log"; fi
+            return
+        fi
+        if [ -z "$why" ]; then ok; rm -rf "${dir:?}"; rm -f "${log:?}"; return; fi
+        bad; echo "      $why"
+        grep -a "\[DRVLAUNCH\]" "$log" | tr -d '\r' | sed -n '1,6p' | sed 's/^/      /'
+        echo "      log kept: $log"
+    }
+    par_row imgrow_row "topology: image present"                    rv  present ""                          PASS
+    par_row imgrow_row "topology: image missing"                    rv  missing ""                          PASS
+    par_row imgrow_row "topology: deferred image waits"             rv  waits   ""                          PASS
+    par_row imgrow_row "topology: image path off /fat"              rv  path    ""                          PASS
+    par_row imgrow_row "topology: image path (canary)"              rv  path    ",launch-fat-only-canary"   FAIL
+    par_row imgrow_row "topology: missing image ignored (canary)"   rv  missing ",launch-missing-ignored-canary" FAIL
+    par_row imgrow_row "topology: deferred as required (canary)"    rv  waits   ",launch-deferred-required-canary" FAIL
+    par_row imgrow_row "aarch64 topology: image present"            arm present ""                          PASS
+    par_row imgrow_row "aarch64 topology: image missing"            arm missing ""                          PASS
+    par_row imgrow_row "aarch64 topology: deferred image waits"     arm waits   ""                          PASS
+    par_row imgrow_row "aarch64 topology: image path off /fat"      arm path    ""                          PASS
+    par_row imgrow_row "aarch64 topology: image path (canary)"      arm path    ",launch-fat-only-canary"   FAIL
+    par_row imgrow_row "aarch64 topology: missing image (canary)"   arm missing ",launch-missing-ignored-canary" FAIL
+    par_row imgrow_row "aarch64 topology: deferred (canary)"        arm waits   ",launch-deferred-required-canary" FAIL
+
+    # A deferred row of the signed set that its package fills runs, and the apply counts the row it
+    # filled (a package that only fills adds no row); with a filler no package is, the row waits
+    # and the probe never runs. Fixture: tools/gate/relibc_package_disk.sh, modes fill and bad-filler;
+    # the boot and the verdict: `entropy_process_row`, modes F and N.
+    par "riscv64: filled row runs" entropy_process_row "riscv64: filled row runs" riscv64 F
+    par "riscv64: unfilled row waits" entropy_process_row "riscv64: unfilled row waits" riscv64 N
+    par "aarch64: filled row runs" entropy_process_row "aarch64: filled row runs" aarch64 F
+    par "aarch64: unfilled row waits" entropy_process_row "aarch64: unfilled row waits" aarch64 N
+    par "x86_64: filled row runs" entropy_process_row "x86_64: filled row runs" x86_64 F
+    par "x86_64: unfilled row waits" entropy_process_row "x86_64: unfilled row waits" x86_64 N
 } # gate rows
 
 # gate-slot: toposign_row 50
@@ -2186,7 +2527,7 @@ gate_rows_aarch64_topology_wrong_device() {
         grep -q '^CONFIG_TOPOLOGY_SOURCE_SIGNED_REQUIRED=y$' "$cfg" \
             || { bad; echo "      $cfg does not carry CONFIG_TOPOLOGY_SOURCE_SIGNED_REQUIRED=y"; return; }
         if [ "$isa" = rv ]; then
-            KCONFIG_CONFIG="$cfg" kbuild "qemu" >/dev/null || { bad; echo "      riscv64 SIGNED_REQUIRED kernel did not build"; return; }
+            KCONFIG_CONFIG="$cfg" logged kbuild "qemu" || { bad; echo "      riscv64 SIGNED_REQUIRED kernel did not build"; return; }
             cp "$KERNEL" "$kimg"
         else
             AARCH64_CONFIG="$cfg" a64_kbuild "qemu" || { bad; echo "      aarch64 SIGNED_REQUIRED kernel did not build"; return; }
@@ -2199,7 +2540,7 @@ gate_rows_aarch64_topology_wrong_device() {
         cp "$base" "$img"
         if [ "$isa" = rv ]; then
             par_ready
-            "$QEMU" -machine virt -nographic -bios default -kernel "$kimg" -smp 2 \
+            "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp 2 \
                 -global virtio-mmio.force-legacy=false \
                 -drive file="$img",if=none,format=raw,id=hd0 \
                 -device virtio-blk-device,drive=hd0 </dev/null >"$log" 2>&1 &
@@ -2278,7 +2619,7 @@ PY
         par_ready
         while [ $(qemu_count) -ge 4 ]; do sleep 2; done
         if [ "$isa" = rv ]; then
-            "$QEMU" -machine virt -nographic -bios default -kernel "$kimg" -smp 4 -global virtio-mmio.force-legacy=false \
+            "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp 4 -global virtio-mmio.force-legacy=false \
                 -drive file="$img",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 -device virtio-rng-device </dev/null >"$log" 2>&1 &
         else
             "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic -kernel "$kimg" \
@@ -2321,4 +2662,21 @@ par_row lx_module_row "lx: Kbuild module tamper refused (rv)"  rv  "qemu,CONFIG_
 # gate-slot: lx_module_row 140
 gate_rows_lx_kbuild_module_tamper_refused_arm() {
 par_row lx_module_row "lx: Kbuild module tamper refused (arm)" arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server"        linux-tamper PASS
+} # gate rows
+
+# gate-slot: sup_row 20
+gate_rows_provision_floor_tools_test() {
+host_job tools_test_row "crypto-ota: a damaged topology floor is written again" test_device_provision_floor.py
+} # gate rows
+
+# gate-slot: aarch64_ota_tampered_bundle_refused 10
+gate_rows_aarch64_ota_update_to_another_kernel() {
+a64_kbuild "qemu"
+par "aarch64: OTA update to another kernel" ota_two_kernels_row aarch64
+} # gate rows
+
+# gate-slot: riscv64_ota_tampered_bundle_refused 10
+gate_rows_riscv64_ota_update_to_another_kernel() {
+kbuild "qemu"
+par "riscv64: OTA update to another kernel" ota_two_kernels_row riscv64
 } # gate rows

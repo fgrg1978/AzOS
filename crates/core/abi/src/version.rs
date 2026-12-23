@@ -17,7 +17,10 @@
 //!
 //! A newer writer is read by an older reader (a larger minor, a larger size);
 //! an older writer at a minor the reader still accepts is read with the fields
-//! it lacks at their zero value. Each surface names its `*_MAJOR`, `*_MINOR`,
+//! it lacks at their zero value. Skipping a field is safe only where it informs:
+//! a reader that acts on what it reads (the kernel on a `MsgDesc` or a
+//! `SpawnReq`) refuses a field it does not know unless it is zero, and a
+//! `StartupBlock` marks what its reader must know. Each surface names its `*_MAJOR`, `*_MINOR`,
 //! `*_MIN_MINOR` and `*_MIN_SIZE` next to its struct.
 //!
 //! A surface with no struct header (the syscall table, the vDSO page, a record

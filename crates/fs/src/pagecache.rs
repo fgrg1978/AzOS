@@ -12,7 +12,20 @@ use crate::vfs::{self, FdTableN, FileSystem, InodeKey, INODE_KEY_LEN};
 
 pub struct FsPageBacking(&'static dyn FileSystem);
 
+/// Reads of one page while the file grows under them.
+const SHORT_TRIES: usize = 3;
+
 impl FsPageBacking {
+    /// Does the file end at or before `pos`? A page that is short before its file's end would be cached as zeros and
+    /// written back over the data. A file already destroyed ends anywhere.
+    fn ends_by(&self, key: &InodeKey, pos: u64) -> bool {
+        cfg!(feature = "page-short-fill-canary")
+            || match self.0.stat(key) {
+                Ok(st) => st.size <= pos,
+                Err(e) => matches!(e, vfs::FsErr::NotFound | vfs::FsErr::Stale),
+            }
+    }
+
     pub const fn new(fs: &'static dyn FileSystem) -> Self {
         Self(fs)
     }
@@ -27,12 +40,24 @@ const _: () = assert!(INODE_KEY_LEN == PAGE_KEY_LEN);
 
 impl PageBacking for FsPageBacking {
     fn read_page(&self, key: &PageKey, off: u64, dst: &mut [u8]) -> Result<usize, PageIoError> {
-        self.0.read_at(&InodeKey { bytes: key.0 }, off, dst).map_err(|_| PageIoError::Io)
+        let key = InodeKey { bytes: key.0 };
+        if key == vfs::GONE_KEY { return Err(PageIoError::Io); }
+        for _ in 0..SHORT_TRIES {
+            let n = self.0.read_at(&key, off, dst).map_err(|_| PageIoError::Io)?;
+            if n >= dst.len() || self.ends_by(&key, off.saturating_add(n as u64)) {
+                return Ok(n);
+            }
+        }
+        Err(PageIoError::Io)
     }
 
     fn write_page(&self, key: &PageKey, off: u64, src: &[u8]) -> Result<(), PageIoError> {
-        match self.0.write_at(&InodeKey { bytes: key.0 }, off, src) {
+        let key = InodeKey { bytes: key.0 };
+        if key == vfs::GONE_KEY { return Ok(()); }
+        match self.0.write_inside(&key, off, src) {
             Ok(n) if n == src.len() => Ok(()),
+            // The file went after this page was taken: it has nowhere to go.
+            Err(vfs::FsErr::NotFound | vfs::FsErr::Stale) => Ok(()),
             _ => Err(PageIoError::Io),
         }
     }
@@ -48,8 +73,13 @@ impl PageBacking for FsPageBacking {
         }
     }
 
+    fn note_dirty(&self, key: &PageKey, pages: usize) {
+        vfs::page_cache_note_dirty(self.0, &InodeKey { bytes: key.0 }, pages);
+    }
+
     fn gone(&self, key: &PageKey) -> bool {
-        self.0.keys_follow_file() && self.0.stat(&InodeKey { bytes: key.0 }).is_err()
+        let key = InodeKey { bytes: key.0 };
+        key == vfs::GONE_KEY || (self.0.keys_follow_file() && self.0.stat(&key).is_err())
     }
 }
 
@@ -92,7 +122,7 @@ pub fn backing_of(fs: &'static dyn FileSystem) -> Option<&'static FsPageBacking>
 pub fn page_source<const N: usize>(table: &FdTableN<N>, fd: i32) -> Option<PageSource> {
     let (b, opened_for_write) = vfs::fd_file_backing(table, fd)?;
     let fs = b.fs?;
-    if !b.streaming || !fs.page_cached() {
+    if !b.streaming || !fs.page_cached() || b.key == vfs::GONE_KEY {
         return None;
     }
     Some(PageSource {

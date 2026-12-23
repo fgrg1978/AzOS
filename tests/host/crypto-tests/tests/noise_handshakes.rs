@@ -423,3 +423,23 @@ fn refusing_oracle_is_bad_dh() {
     assert_eq!(b.read_message(&buf[..n], &mut got), Err(Error::BadDh));
     assert!(!b.is_my_turn() && !b.is_finished());
 }
+
+/// The hybrid post-quantum names (the `hfs` modifier, a KEM after the DH name) are reserved and refused, never run as the classical pattern.
+/// **Canary `canary-noise-hybrid`:** a hybrid name selects the plain XX pattern.
+#[test]
+fn hybrid_protocol_name_is_refused() {
+    for p in [Pattern::Ik, Pattern::Xx] {
+        assert_eq!(Pattern::from_protocol_name(p.protocol_name()), Ok(p));
+        assert!(!Pattern::is_hybrid_name(p.protocol_name()));
+    }
+    for name in [
+        &b"Noise_XXhfs_25519+Kyber1024_ChaChaPoly_SHA256"[..],
+        b"Noise_IKhfs_25519+MLKEM768_ChaChaPoly_SHA256",
+        b"Noise_XXhfs_25519_ChaChaPoly_SHA256",
+    ] {
+        assert!(Pattern::is_hybrid_name(name), "{}", String::from_utf8_lossy(name));
+        assert_eq!(Pattern::from_protocol_name(name), Err(Error::Unsupported), "{}", String::from_utf8_lossy(name));
+    }
+    assert_eq!(Pattern::from_protocol_name(b"Noise_NN_25519_ChaChaPoly_SHA256"), Err(Error::Unsupported));
+    assert_eq!(Pattern::from_protocol_name(b""), Err(Error::Unsupported));
+}

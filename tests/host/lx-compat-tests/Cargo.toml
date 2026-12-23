@@ -1,0 +1,18 @@
+[package]
+name = "azos_lx_compat_tests"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+description = "Host-side tests for azos_lx_sys and azos_posix_compat: the two runtime-side crates of the personality layers, pulled in as shipped over a fake kernel that records each call. Excluded from workspace."
+
+[dependencies]
+azos_abi = { path = "../../../crates/core/abi" }
+# The two crates the pulled sources name, as host stand-ins over one recorder.
+azos_rt_core = { path = "shims/rt-core", package = "lx_compat_test_rt_core" }
+azos_libsys = { path = "shims/libsys", package = "lx_compat_test_libsys" }
+
+[profile.release]
+overflow-checks = true
+
+[workspace]

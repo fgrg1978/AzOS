@@ -16,8 +16,7 @@ use super::{
     virtq_publish, virtq_has_used, virtq_set_avail_flags, VIRTQ_AVAIL_F_NO_INTERRUPT,
     virtq_notify_mmio, virtq_notify_pci, virtq_kick_decision, virtq_set_interrupts,
     init_with as virtio_init_with, VIRTIO_F_EVENT_IDX,
-    mmio_read, mmio_write, VIRTIO_MMIO_STATUS, VIRTIO_STATUS_DRIVER_OK,
-    VIRTIO_MMIO_INTERRUPT_STATUS, VIRTIO_MMIO_INTERRUPT_ACK,
+    mmio_ack_irq, mmio_read, mmio_write, VIRTIO_MMIO_STATUS, VIRTIO_STATUS_DRIVER_OK,
 };
 use azos_drv_api::recovery::{Class, Recovery, StallClock, TxWatch, Verdict, STALL_GAP_US, TX_LOOK_US};
 use azos_sync::SpinLock;
@@ -84,6 +83,8 @@ struct NetState {
     rx_pending: u16,
     /// RX interrupts stay disabled while the ring is being drained.
     rx_irq_on: bool,
+    /// Frames the device collects before an RX interrupt ([`moderate_rx`]); 1 is every frame.
+    rx_after: u16,
     /// Runtime canary `net-event-idx-flags`: with EVENT_IDX negotiated,
     /// interrupts are still switched with `avail.flags`, which the device
     /// then ignores (an interrupt per used entry).
@@ -133,6 +134,7 @@ impl NetState {
             tx_pending: 0,
             rx_pending: 0,
             rx_irq_on: true,
+            rx_after: 1,
             ei_flags_canary: false,
             kick_every_frame: false,
             stats: NetQueueStats::zeroed(),
@@ -149,10 +151,41 @@ impl NetState {
 
 unsafe impl Send for NetState {}
 
+#[cfg(not(test))]
 static NET: SpinLock<NetState> = SpinLock::new(NetState::zeroed());
+#[cfg(test)]
+static NET: PerTest<SpinLock<NetState>> = PerTest(|| {
+    thread_local! { static HERE: &'static SpinLock<NetState> = Box::leak(Box::new(SpinLock::new(NetState::zeroed()))); }
+    HERE.with(|n| *n)
+});
 
 /// Both transports share a recovery budget because the driver serves one interface.
+#[cfg(not(test))]
 static RECOVERY: Recovery = Recovery::new(Class::Net, "virtio-net", azos_limits::DEVICE_TIMEOUT_RESETS as u8);
+#[cfg(test)]
+static RECOVERY: PerTest<Recovery> = PerTest(|| {
+    thread_local! {
+        static HERE: &'static Recovery = Box::leak(Box::new(Recovery::new(Class::Net, "virtio-net", azos_limits::DEVICE_TIMEOUT_RESETS as u8)));
+    }
+    HERE.with(|r| *r)
+});
+
+/// The device state and its budget, one per test thread: a test that latches the NIC or leaves it up does not show in the others.
+#[cfg(test)]
+struct PerTest<T: 'static>(fn() -> &'static T);
+
+#[cfg(test)]
+impl<T: 'static> core::ops::Deref for PerTest<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        (self.0)()
+    }
+}
+
+/// A send found the transmit budget spent and woke the poller: [`reap_tx`] runs the reset.
+static TX_RESET_DUE: AtomicBool = AtomicBool::new(false);
+/// The canary resets in the sender's call (host row only).
+const RESET_INLINE_CANARY: bool = cfg!(all(test, feature = "virtio-net-reset-inline-canary"));
 /// The time the guest did not run while frames sat in the transmit ring.
 static STALL: StallClock = StallClock::new();
 
@@ -274,12 +307,43 @@ static MSI_TOKEN: [AtomicU32; NUM_VECTORS] = [const { AtomicU32::new(0) }; NUM_V
 static MSI_COUNT: [AtomicU32; NUM_VECTORS] = [const { AtomicU32::new(0) }; NUM_VECTORS];
 /// IRQ handlers open this gate. The polling path leaves it open.
 static RX_PENDING: AtomicBool = AtomicBool::new(true);
+/// Frames may sit on the ring with no interrupt ([`moderate_rx`]): a pass looks whatever [`RX_PENDING`] says.
+static RX_MODERATED: AtomicBool = AtomicBool::new(false);
+
+/// Interrupt on RX after `frames` frames from the next arming on; 1 goes back to every frame. `false`, nothing changed, for a NIC that
+/// is polled or counts no events. The caller polls while it is above 1, as fewer frames raise nothing, and makes one more pass when it goes
+/// back to 1.
+pub fn moderate_rx(frames: u16) -> bool {
+    let mut net = NET.lock();
+    if !net.ready || !net.irq || !net.rxq.event_idx {
+        return false;
+    }
+    net.rx_after = frames.max(1);
+    RX_MODERATED.store(frames > 1, Ordering::Relaxed);
+    if frames <= 1 {
+        if net.rx_irq_on {
+            irqs(&mut net, Q_RX, true);
+        }
+        // Frames that waited for the old count raise nothing any more: the caller's next pass takes them.
+        RX_PENDING.store(true, Ordering::Release);
+    }
+    true
+}
 /// `NetState::irq`, readable without the lock.
 static IRQ_MODE: AtomicBool = AtomicBool::new(false);
 
 /// PCI normally requests TX interrupts only when the ring fills. Completions are reclaimed lazily.
 #[cfg(all(feature = "pci", target_os = "none"))]
 const TX_IRQ_ALWAYS: bool = false;
+
+/// The vectors the NIC armed, each passed to `each`: what [`msi_irq`] answers for.
+pub fn msi_tokens(mut each: impl FnMut(u32)) {
+    if MSI_ARMED.load(Ordering::Acquire) {
+        for t in &MSI_TOKEN {
+            each(t.load(Ordering::Relaxed));
+        }
+    }
+}
 
 /// Interrupt-path hook: `token` is the number the interrupt controller
 /// reported (riscv64: the IMSIC identity `irqchip::claim` returned;
@@ -488,7 +552,7 @@ pub fn post(data: &[u8]) -> Result<(), ()> {
     }
     if let Some((held, waited)) = tx_reclaim(&mut net) {
         drop(net);
-        tx_timed_out(held, waited);
+        reset_due(held, waited);
         return Err(());
     }
     if !net.ready {
@@ -590,6 +654,7 @@ static TX_WATCHED: AtomicBool = AtomicBool::new(false);
 /// `NetQueue::reap_tx`: look at the transmit ring between sends, so its
 /// budget runs out for a sender that sends seldom too (`TxWatch`).
 pub fn reap_tx() -> Option<u64> {
+    TX_RESET_DUE.store(false, Ordering::Relaxed);
     if !TX_WATCHED.load(Ordering::Relaxed) {
         return None;
     }
@@ -771,7 +836,11 @@ fn rx_pop(net: &mut NetState) -> Option<(usize, usize)> {
                 // is visible in the ring, and a later one reopens the gate through the handler.
                 if !net.rx_irq_on {
                     net.rx_irq_on = true;
-                    irqs(net, Q_RX, true);
+                    if net.rx_after > 1 && !net.ei_flags_canary {
+                        unsafe { crate::virtio::virtq_interrupt_after(&mut net.rxq, net.rx_after) };
+                    } else {
+                        irqs(net, Q_RX, true);
+                    }
                 }
                 RX_PENDING.store(false, Ordering::SeqCst);
                 fence(Ordering::SeqCst);
@@ -802,7 +871,7 @@ fn rx_repost(net: &mut NetState, slot: usize) {
 /// Lend up to `max` frames to `f` in ring order and return the count. Each borrow lasts one callback.
 /// The callback runs outside `NET` so the stack can transmit. [`ring`] handles notification after repost.
 pub fn reap_rx(max: usize, f: &mut dyn FnMut(&[u8])) -> usize {
-    if !RX_PENDING.load(Ordering::Acquire) { return 0; }
+    if !RX_PENDING.load(Ordering::Acquire) && !RX_MODERATED.load(Ordering::Relaxed) { return 0; }
     let mut got = [(0u16, 0u16); RX_BATCH];
     let want = max.min(RX_BATCH);
     let mut k = 0usize;
@@ -860,6 +929,16 @@ fn post_rx_buffers(net: &mut NetState) {
             (*net.rxq.desc.add(desc_idx)).next  = 0;
             let _ = virtq_publish(&mut net.rxq, desc_idx);
         }
+    }
+}
+
+/// A send found the budget spent. The reset stops the device and programs it again, so it is the poller's, not the sender's.
+#[cold]
+fn reset_due(held: u64, waited: u64) {
+    if RESET_INLINE_CANARY {
+        tx_timed_out(held, waited);
+    } else if !TX_RESET_DUE.swap(true, Ordering::Relaxed) {
+        azos_drv_api::net::kick_worker();
     }
 }
 
@@ -1067,10 +1146,8 @@ pub fn mmio_irq(line: u32) -> bool {
     if base.is_null() {
         return false;
     }
-    let status = unsafe { mmio_read(base, VIRTIO_MMIO_INTERRUPT_STATUS) };
-    if status != 0 {
-        unsafe { mmio_write(base, VIRTIO_MMIO_INTERRUPT_ACK, status) };
-    }
+    // SAFETY: the window of the initialised NIC.
+    let status = unsafe { mmio_ack_irq(base) };
     MMIO_IRQ_COUNT.fetch_add(1, Ordering::Relaxed);
     // Bit 0: used buffer (RX or TX — a TX completion only interrupts while
     // the TX ring is full, and opening the gate for it costs one ring look).
@@ -1109,7 +1186,7 @@ impl NetQueue for VirtioNetQueue {
         match post(frame) {
             Ok(()) => Ok(len),
             Err(()) => {
-                if is_ready() {
+                if is_ready() && !TX_RESET_DUE.load(Ordering::Relaxed) {
                     Err(NetError::QueueFull)
                 } else {
                     Err(NetError::NotReady)
@@ -1177,6 +1254,24 @@ pub fn init_pci<C, R>(
     info: &azos_pci::FunctionInfo,
     window: &mut azos_pci::BarWindow,
     route: &mut R,
+) -> Result<(), PciNetError>
+where
+    C: azos_pci::ConfigSpace,
+    R: super::pci::msix_selftest::MsiRoute,
+{
+    use super::pci::msix_selftest::{settle, Lease};
+    let mut lease = Lease::new(route, R::release_quiesced).disarmed_by(disarm);
+    let r = init_pci_on(cfg, info, window, &mut lease);
+    settle(&mut lease, cfg, info, r.is_ok());
+    r
+}
+
+#[cfg(all(feature = "pci", target_os = "none"))]
+fn init_pci_on<C, R>(
+    cfg: &mut C,
+    info: &azos_pci::FunctionInfo,
+    window: &mut azos_pci::BarWindow,
+    route: &mut super::pci::msix_selftest::Lease<'_, R>,
 ) -> Result<(), PciNetError>
 where
     C: azos_pci::ConfigSpace,
@@ -1299,6 +1394,7 @@ where
         }
         MSI_ARMED.store(true, Ordering::Release);
         IRQ_MODE.store(true, Ordering::Relaxed);
+        route.running();
     }
 
     let mac = net.mac;
@@ -1325,6 +1421,14 @@ where
 /// the virtio-mmio line, which [`irq_driven`] also reports).
 pub fn msi_armed() -> bool {
     MSI_ARMED.load(Ordering::Acquire)
+}
+
+/// The NIC no longer answers for its vectors: their identities go back to the pool, so the next holder is not matched by this one.
+pub fn disarm() {
+    MSI_ARMED.store(false, Ordering::Release);
+    for t in &MSI_TOKEN {
+        t.store(u32::MAX, Ordering::Relaxed);
+    }
 }
 
 /// One line with the per-vector MSI counts, `tag` saying when it was taken.
@@ -1429,5 +1533,67 @@ mod tests {
         assert!(!net.ready, "a repeated head is a bad completion");
         assert!(net.txq.desc_used[b] && net.txq.desc_used[b_data]);
         assert_eq!(net.txq.free_count as usize, NUM_TX_BUFS - 2, "chain A is freed once");
+    }
+
+    /// A send that finds the transmit budget spent answers at once and leaves the verdict to `reap_tx` (the poller).
+    /// The host has no register file to reset, so the budget is already spent: the verdict is the latch.
+    /// Canary `virtio-net-reset-inline-canary`: the sender's call runs the verdict.
+    #[test]
+    fn reset_left_to_poller() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _t = crate::clint::VirtualTime::start();
+        azos_drv_api::net::set_tx_kick(crate::pci_nic_tests::kick);
+        *NET.lock() = ready_net();
+        TX_RESET_DUE.store(false, Ordering::Relaxed);
+        for _ in 0..azos_limits::DEVICE_TIMEOUT_RESETS {
+            assert_eq!(RECOVERY.timed_out(0, 0), Verdict::Reset);
+            RECOVERY.reset_done(true, 0, 0);
+        }
+        {
+            let mut net = NET.lock();
+            assert_eq!(tx_push(&mut net, &[0xA5; 60]), Ok(()));
+            net.tx_pending = 0;
+            let (t, credit) = look();
+            net.watch.published(t, credit);
+        }
+        let wedged = (0..azos_limits::NET_TX_TIMEOUT_MS as u64 * 1000 / TX_LOOK_US + 2).any(|_| {
+            crate::clint::advance_us(TX_LOOK_US);
+            tx_reclaim(&mut NET.lock()).is_some()
+        });
+        assert!(wedged, "a ring that never moves was never declared wedged");
+
+        let kicked = crate::pci_nic_tests::kicks();
+        assert_eq!(post(&[0x5A; 60]), Err(()));
+        assert_eq!(crate::pci_nic_tests::kicks(), kicked + 1, "the poller was not woken");
+        assert!(NET.lock().ready && RECOVERY.live(), "the sender ran the verdict");
+        assert_eq!(post(&[0x5A; 60]), Err(()));
+        assert_eq!(crate::pci_nic_tests::kicks(), kicked + 1, "a second sender woke the poller again");
+        assert!(NET.lock().ready && RECOVERY.live(), "a second sender ran the verdict");
+        assert_eq!(VirtioNetQueue.post(&[0x5A; 60]), Err(NetError::NotReady));
+
+        assert_eq!(reap_tx(), None);
+        assert!(!NET.lock().ready && RECOVERY.dead(), "the poller did not apply the verdict");
+        assert!(!TX_RESET_DUE.load(Ordering::Relaxed));
+    }
+
+    /// A NIC that gave its vectors back answers for none of them.
+    ///
+    /// Mutation: leave a token in `disarm` (or drop the `MSI_ARMED` store): the old vector is still claimed.
+    #[test]
+    fn disarm_ends_msi_answers() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        for v in 0..NUM_VECTORS {
+            MSI_TOKEN[v].store(10 + v as u32, Ordering::Relaxed);
+        }
+        MSI_ARMED.store(true, Ordering::Release);
+        assert!(msi_irq(11), "armed");
+        disarm();
+        assert!(!msi_armed());
+        for v in 0..NUM_VECTORS {
+            assert!(!msi_irq(10 + v as u32), "vector {v} still claimed");
+        }
+        MSI_ARMED.store(true, Ordering::Release);
+        assert!(!msi_irq(11), "a token left behind matches again once armed");
+        MSI_ARMED.store(false, Ordering::Release);
     }
 }

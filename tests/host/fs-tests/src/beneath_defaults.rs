@@ -41,14 +41,16 @@ impl FileSystem for Linky {
         Ok(n)
     }
     fn write_at(&self, _: &InodeKey, _: u64, _: &[u8]) -> Result<usize, FsErr> { Err(FsErr::Io) }
-    fn readdir(&self, dir: &[u8], cookie: u64, out: &mut DirEnt) -> Result<Option<u64>, FsErr> {
+    fn write_inside(&self, _: &InodeKey, _: u64, _: &[u8]) -> Result<usize, FsErr> { Err(FsErr::Io) }
+    fn readdir_each(&self, dir: &[u8], cookie: u64, each: vfs::DirEach<'_>) -> Result<bool, FsErr> {
         if dir != b"d" { return Err(FsErr::NotFound); }
-        if cookie > 0 { return Ok(None); }
+        if cookie > 0 { return Ok(true); }
+        let mut out = DirEnt::new();
         out.name[0] = b'f';
         out.name_len = 1;
         out.is_dir = false;
         out.size = DATA.len() as u64;
-        Ok(Some(1))
+        Ok(each(&out, 1))
     }
     fn statfs(&self) -> Result<StatFs, FsErr> {
         Ok(StatFs { fs_type: 0x4C4E, block_size: 512, blocks: 8, blocks_free: 4, files: 2, files_free: 0, name_max: 64 })
@@ -57,11 +59,8 @@ impl FileSystem for Linky {
 
 fn mounted() {
     super::vfs_root_once();
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        static FS: Linky = Linky;
-        vfs::vfs_mount_fs(AT.as_bytes(), &FS).expect("the mount table has room");
-    });
+    static FS: Linky = Linky;
+    super::mounted_anew(AT.as_bytes(), &FS);
 }
 
 fn open_beneath(root: &[u8], rel: &[u8]) -> bool {

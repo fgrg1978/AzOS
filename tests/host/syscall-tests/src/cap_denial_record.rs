@@ -10,15 +10,9 @@
 // missing. It is also the one event the denied caller has every reason not to
 // report itself.
 //
-// `cap_check` now calls an installed hook on the deny path. These tests drive
-// the real `cap_check` (this crate `include!`s `handlers.rs`, so it is the
-// shipping function, not a copy) and observe the hook.
-//
-// **The negative half is the point.** A test that only asserts "a denial is
-// recorded" passes just as happily against a hook fired on every check,
-// granted or not — which would fill the recorder with routine traffic and
-// bury the events it exists for. So the grant case is asserted to produce
-// NOTHING, and both halves run against the same installed hook.
+// The recorders here are the shipping functions (this crate `include!`s
+// `handlers.rs`), observed through the hooks the kernel installs. That a
+// granted use records nothing is `mmio_map.rs`'s, on a real op.
 
 use super::harness::serial;
 use azos_abi::cap::{CapKind, CapPerms, ty, CapType};
@@ -48,9 +42,7 @@ fn fresh_tid() -> u32 {
 /// Install `tid` as an unprivileged caller with an empty capability table, and
 /// arm the recorder.
 ///
-/// `set_current_user_pt(0)` means "kernel task" to `cap_check`, which returns
-/// true before looking at any table — so a non-zero sentinel is required for
-/// these tests to reach the code under test at all. Nothing dereferences it.
+/// The user page table is a sentinel; nothing dereferences it.
 fn as_user_with_recorder(tid: u32) {
     ipc_task_pool::shim_bind(tid, SLOT);
     azos_caps::cap_store::reset(tid);
@@ -70,7 +62,7 @@ fn a_denied_capability_is_recorded_with_its_kind_and_target() {
     let tid = fresh_tid();
     as_user_with_recorder(tid);
 
-    assert!(!cap_check(ty::IRQ, 3, true), "no grant, must be denied");
+    record_cap_denial(ty::IRQ, 3, true);
 
     // An interrupt line is a Device, kind code 7 (`CapKind::denial_code`, the
     // discriminant, written into the recording); the detail word carries the line with
@@ -85,77 +77,8 @@ fn the_write_bit_separates_a_refused_command_from_a_refused_read() {
     let tid = fresh_tid();
     as_user_with_recorder(tid);
 
-    assert!(!cap_check(ty::IRQ, 7, false));
+    record_cap_denial(ty::IRQ, 7, false);
     assert_eq!(seen(), vec![(7u8, 7u32)], "read denial must NOT set the top bit");
-}
-
-#[test]
-fn a_granted_capability_records_nothing() {
-    let _g = serial();
-    let tid = fresh_tid();
-    as_user_with_recorder(tid);
-    assert!(azos_caps::cap_store::with_table(tid, |t| t.grant_raw(ty::IRQ, CapPerms::RW, 3))
-        .flatten()
-        .is_some());
-
-    assert!(cap_check(ty::IRQ, 3, true), "granted, must be allowed");
-
-    // The half that discriminates: a hook wired to every check rather than to
-    // the deny arm would put an entry here, and the test above would still
-    // pass. The recorder exists to hold security events, and a granted write
-    // is the most ordinary thing this kernel does.
-    assert_eq!(seen(), Vec::new());
-}
-
-/// **The untyped check is a use**: a one-use `QUOTA` admits one call, and an
-/// `OP_MASK` admits none (the call names no op), each refusal recorded.
-///
-/// **Canary.** Let `cap_check` ask the presence probe
-/// (`holds_kind_resource_uncontained`): the second quota call and the masked
-/// call read `true`.
-#[test]
-fn untyped_check_meets_the_caveats() {
-    use azos_caps::cap::{caveat, quota};
-    let _g = serial();
-    let tid = fresh_tid();
-    as_user_with_recorder(tid);
-    let plain = azos_caps::cap_store::with_table(tid, |t| t.grant_raw(ty::MMIO, CapPerms::RW, 3)).flatten().unwrap();
-    let plain = u64::from(plain.as_raw());
-    super::harness::caveated(tid, plain, caveat::QUOTA, quota::count(1).unwrap());
-    super::harness::op_masked(tid, plain, u64::MAX);
-    assert!(azos_caps::cap_store::with_table(tid, |t| t.delete_raw(azos_abi::cap::CapHandle::from_raw(plain as u32))).unwrap());
-    assert!(cap_check(ty::MMIO, 3, true), "the one use");
-    assert!(!cap_check(ty::MMIO, 3, true), "spent, and the masked one names no op");
-    assert_eq!(seen(), vec![(ty::MMIO.denial_code(), 3 | 0x8000_0000)]);
-}
-
-#[test]
-fn a_kernel_caller_records_nothing_because_it_is_never_denied() {
-    let _g = serial();
-    SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    set_cap_deny_recorder(recorder);
-    // `user_pt == 0` is how `cap_check` recognises an in-kernel caller.
-    azos_sched::set_current_user_pt(0);
-
-    assert!(cap_check(ty::IRQ, 3, true));
-    assert_eq!(seen(), Vec::new());
-}
-
-/// **A caller whose TID names no live task is refused and recorded**, like a
-/// caller holding nothing: `cap_store::with_table` answers `None` and the
-/// refusal still reaches the black box.
-///
-/// **Canary.** Return before `record_cap_denial` when `with_table` is `None`:
-/// `seen()` is empty.
-#[test]
-fn a_caller_with_no_capability_table_is_refused_and_recorded() {
-    let _g = serial();
-    let tid = fresh_tid();
-    as_user_with_recorder(tid);
-    ipc_task_pool::shim_kill(tid);
-
-    assert!(!cap_check(ty::IRQ, 4, false));
-    assert_eq!(seen(), vec![(7u8, 4u32)]);
 }
 
 /// The `SAFETY_CAP_DENIED` record names the resource the capability table
@@ -173,10 +96,10 @@ fn a_denial_records_the_resource_the_table_stores_for_every_kind() {
     let tid = fresh_tid();
     as_user_with_recorder(tid);
 
-    assert!(!cap_check(ty::IRQ, 9, false));
-    assert!(!cap_check(ty::MMIO, 0x0001_0003, true));
-    assert!(!cap_check(ty::MMIO, u32::MAX, false));
-    assert!(!cap_check(ty::IOPORT, 1, true));
+    record_cap_denial(ty::IRQ, 9, false);
+    record_cap_denial(ty::MMIO, 0x0001_0003, true);
+    record_cap_denial(ty::MMIO, u32::MAX, false);
+    record_cap_denial(ty::IOPORT, 1, true);
     assert_eq!(
         seen(),
         vec![(7u8, 9u32), (7, 0x0001_0003 | 0x8000_0000), (7, u32::MAX), (7, 1 | 0x8000_0000)],
@@ -186,11 +109,8 @@ fn a_denial_records_the_resource_the_table_stores_for_every_kind() {
 
 // ── The TYPED path: `SAFETY_CAP_DENIED_TYPED` ─────────────────────────────
 //
-// `cap_check` above is the ONLY caller of the untyped recorder, and no
-// `*_TYPED` handler goes through `cap_check`. So every refusal of a `Cap<T>`
-// used to be recorded nowhere — an errno and silence. As each family migrates
-// to `Cap<T>` that silence widens, one family at a time, and the gate stays
-// green the whole way. These tests are what stops that.
+// A refusal of a `Cap<T>` names a reason, not a number. These tests keep every
+// typed family's refusals reaching the recorder.
 
 /// Every typed denial the hook saw, in order: (kind code, reason code).
 static SEEN_TYPED: Mutex<Vec<(u8, u32)>> = Mutex::new(Vec::new());
@@ -257,9 +177,9 @@ fn every_cap_kind_has_its_own_recorder_code() {
     use azos_abi::cap::CapKind;
     let kinds = [
         CapKind::Null, CapKind::Endpoint, CapKind::MemObj, CapKind::Queue,
-        CapKind::Port, CapKind::Domain, CapKind::Node, CapKind::Device, CapKind::Log, CapKind::Thread,
+        CapKind::Port, CapKind::Domain, CapKind::Node, CapKind::Device, CapKind::Log, CapKind::Thread, CapKind::Net,
     ];
-    assert_eq!(kinds.len(), 10, "a CapKind variant was added without a code here");
+    assert_eq!(kinds.len(), 11, "a CapKind variant was added without a code here");
     let mut codes: Vec<u8> = kinds.iter().map(|k| k.denial_code()).collect();
     let total = codes.len();
     codes.sort_unstable();
@@ -274,9 +194,6 @@ fn every_cap_kind_has_its_own_recorder_code() {
 /// capability. It is the safety system working. Recorded as a denial, one
 /// containment episode would bury every real record under thousands of its
 /// own, at the exact moment the recording matters most.
-///
-/// This is new surface, not inherited: `cap_check`'s presence test never
-/// consults degraded mode, so the untyped path cannot produce this event at all.
 ///
 /// **Canary.** Delete the `is_denial()` guard in `note_typed_denial`: this
 /// must go red while the test above stays green.
@@ -329,7 +246,7 @@ fn a_revoked_endpoint_after_a_cached_hit_is_refused_and_recorded_once() {
 
     assert!(endpoint_named_cap(server, CapPerms::READ, b"rc.deny").is_some());
     let cap: Cap<Endpoint> = endpoint_named_cap(tid, CapPerms::WRITE, b"rc.deny").unwrap();
-    let raw = cap.raw().as_raw();
+    let raw = cap.raw().to_word();
     for _ in 0..2 {
         assert_eq!(endpoint_dest_at(SLOT, tid, raw).map(|d| d.owner), Some(server));
     }

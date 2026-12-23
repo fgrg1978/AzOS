@@ -21,6 +21,13 @@ use std::rc::Rc;
 #[derive(Default)]
 struct PHost {
     entries: u32,
+    /// The device model's answer, given once the guest was let go; `None`: no monitor.
+    reply: Option<Completion>,
+    ring_full: bool,
+    /// A pause asked while the first hold ends.
+    asked_again: bool,
+    posts: u32,
+    polls: u32,
     /// `(entry, looks)`: after `entry` entries, pause, then resume after `looks` looks of the held thread.
     holds: VecDeque<(u32, u32)>,
     stop_at_entry: Option<u32>,
@@ -66,6 +73,9 @@ impl RunHost for PHost {
     fn thaw(&mut self) {
         self.thaws += 1;
         self.holding = false;
+        if std::mem::take(&mut self.asked_again) {
+            (self.pause, self.hold_left) = (true, 1);
+        }
         self.lost += self.clock - self.since;
     }
     fn lost(&mut self) -> u64 {
@@ -93,10 +103,19 @@ impl RunHost for PHost {
         0
     }
     fn post(&mut self, _t: &Trap) -> Result<(), PostError> {
-        Err(PostError::Gone)
+        if self.reply.is_none() {
+            return Err(PostError::Gone);
+        }
+        if std::mem::take(&mut self.ring_full) {
+            return Err(PostError::Full);
+        }
+        self.posts += 1;
+        Ok(())
     }
     fn answer(&mut self) -> Option<Completion> {
-        None
+        self.polls += 1;
+        assert!(self.polls <= 2, "the wait never looked at the pause");
+        if self.thaws == 0 { None } else { self.reply.take() }
     }
     fn park(&mut self) {
         if !self.holding {
@@ -575,4 +594,35 @@ fn fractional_pauses_share_offset() {
     late.skip_time(2, scale);
     assert_eq!(running.cntvoff(), 103);
     assert_eq!(running.cntvoff(), late.cntvoff());
+}
+
+/// A pause and a fence reach a vCPU that waits for a device model.
+/// **Canary** `canary-mmio-wait-deaf`: whoever asked waits for the device.
+#[test]
+fn device_wait_serves_control() {
+    for ring_full in [false, true] {
+        let hv = ScriptHv::new(vec![(Exit::Mmio(access(0x1000_1000, false, 4)), 0), (Exit::Shutdown, 0)]);
+        let mut host = PHost::new();
+        host.reply = Some(Completion { seq: 0, status: 0, data: 17 });
+        host.ring_full = ring_full;
+        host.holds.push_back((1, 3));
+        host.fence_at_look = Some(1);
+        run::run(&hv, &mut ctx(), &view("full"), &mut host);
+        assert_eq!((host.posts, host.fence_taken_held), (1, vec![true]));
+        let seen = hv.seen.lock().unwrap();
+        assert_eq!(seen[1].time_skip, 30, "the guest's clock leaves the hold out");
+        assert_eq!(seen[1].completed.unwrap().value, 17);
+    }
+}
+
+/// The state word still reads as held then: the guest must not run behind it.
+#[test]
+fn pause_at_thaw_holds_first() {
+    let hv = ScriptHv::new(spin(1));
+    let mut host = PHost::new();
+    host.holds.push_back((1, 1));
+    host.asked_again = true;
+    run::run(&hv, &mut ctx(), &view("full"), &mut host);
+    assert_eq!((host.frozen, host.thaws), (2, 2));
+    assert_eq!(hv.seen.lock().unwrap()[1].time_skip, 20, "one entry after both holds");
 }

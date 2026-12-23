@@ -109,14 +109,18 @@ fn kill_switch_task(_: usize) {
     let mut armed: Option<Armed> = None;
     // Last pin asked for, armed or refused. A refusal is not retried until config names another.
     let mut asked: Option<u32> = None;
+    let mut kept: Option<u32> = None;
     let mut edges_seen = gpio::gpio_edge_stamp().1;
     loop {
-        let pin = azos_config::CFG_ESTOP_GPIO_PIN.load(Ordering::Relaxed);
+        let pin = azos_actuation::estop_pin::wanted(
+            azos_config::CFG_ESTOP_GPIO_PIN.load(Ordering::Relaxed), kept, azos_actuation::fault_stop::live());
         if asked != Some(pin) {
             if let Some(old) = armed.take() {
                 gpio::gpio_edge_disarm(old.pin);
             }
             armed = arm(pin);
+            azos_actuation::estop::set_stop_pin_read(armed.is_some());
+            kept = armed.as_ref().map(|a| a.pin).or(kept);
             asked = Some(pin);
         }
         let mut deadline = now().saturating_add(recheck);

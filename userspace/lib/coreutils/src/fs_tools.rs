@@ -102,7 +102,7 @@ fn remove_tree<H: Host>(h: &mut H, tool: &[u8], p: &PathBuf, kind: Kind) -> i32 
             Ev::DirPost => h.rmdir(walk.path().as_bytes()),
         };
         match r {
-            Ok(()) => walk.removed(),
+            Ok(()) => {}
             Err(e) => {
                 if !(ev == Ev::DirPost && e == Error::NotEmpty && failed_below) {
                     say_err(h, tool, walk.path().as_bytes(), e);
@@ -326,11 +326,15 @@ fn make_dir<H: Host>(h: &mut H, path: &PathBuf, parents: bool) -> Result<(), Err
     if !parents {
         return h.mkdir(path.as_bytes());
     }
-    // A prefix that is already a directory is fine.
     let b = path.as_bytes();
     let mut prefix = PathBuf::root();
     for part in b.split(|&c| c == b'/').filter(|c| !c.is_empty()) {
         prefix.push(part)?;
+        // Look before asking: making a directory that exists outside the write trees (`/fat` itself) is a refusal, not `Exists`.
+        #[cfg(not(feature = "mkdir-p-existing-canary"))]
+        if exists_as_dir(h, &prefix) {
+            continue;
+        }
         match h.mkdir(prefix.as_bytes()) {
             Ok(()) => {}
             Err(Error::Exists) if exists_as_dir(h, &prefix) => {}
@@ -354,8 +358,7 @@ pub fn rmdir<H: Host>(h: &mut H, args: &[&[u8]], _scratch: &mut [u8]) -> i32 {
     status
 }
 
-/// Creates files that are missing. An existing file has no time to set:
-/// the filesystem stamps the time when the file is written.
+/// Creates files that are missing, and stamps the others with the wall clock's time when it has one.
 pub fn touch<H: Host>(h: &mut H, args: &[&[u8]], _scratch: &mut [u8]) -> i32 {
     if args.is_empty() {
         return usage(h, b"touch", b"touch FILE...");
@@ -363,7 +366,7 @@ pub fn touch<H: Host>(h: &mut H, args: &[&[u8]], _scratch: &mut [u8]) -> i32 {
     let mut status = OK;
     for &o in args {
         let r = abs(h, o).and_then(|p| match kind_of(h, &p) {
-            Ok(_) => Ok(()),
+            Ok(_) => h.wall_ns().map_or(Ok(()), |now| h.set_mtime(p.as_bytes(), now)),
             Err(Error::NotFound) => h.open(p.as_bytes(), Open::Create).map(|f| h.close(f)),
             Err(e) => Err(e),
         });

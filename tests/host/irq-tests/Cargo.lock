@@ -33,6 +33,7 @@ name = "azos_irq_tests"
 version = "0.1.0"
 dependencies = [
  "azos_decision",
+ "azos_percpu",
  "irq_test_irq",
 ]
 
@@ -45,6 +46,13 @@ name = "azos_limits_core"
 version = "0.1.0"
 dependencies = [
  "azos-config",
+]
+
+[[package]]
+name = "azos_percpu"
+version = "0.1.0"
+dependencies = [
+ "azos_limits_core",
 ]
 
 [[package]]
@@ -74,8 +82,11 @@ dependencies = [
 name = "irq_test_irq"
 version = "0.1.0"
 dependencies = [
+ "azos_common",
  "azos_decision",
  "azos_irq_time_api",
+ "azos_limits_core",
+ "azos_percpu",
  "irq_test_sync",
 ]
 

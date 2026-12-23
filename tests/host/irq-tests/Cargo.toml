@@ -15,17 +15,78 @@ description = "Host-side tests for the interrupt controller contract and the rin
 azos_irq = { path = "shims/irq", package = "irq_test_irq" }
 # The records the budget writes, read back by the tests.
 azos_decision = { path = "../../../crates/core/decision", features = ["on"] }
+# The CPU masks the ready set and the MSI window are built on.
+azos_percpu = { path = "../../../crates/core/percpu" }
 
 [features]
 # Gate canary (crates): a hotplug move overtaken by an unbind leaves the line owned.
 irq-move-leaves-line-canary = ["azos_irq/irq-move-leaves-line-canary"]
 # Canary (`a_throttle_masks_an_idle_line_on_the_chip`): the throttle holds an idle line without masking it.
 irq-throttle-no-mask-canary = ["azos_irq/irq-throttle-no-mask-canary"]
+# Canary (`unthrottle_and_throttle_newest_wins`): a throttle overwrites what a newer unthrottle wrote.
+irq-throttle-ignores-stamp-canary = ["azos_irq/irq-throttle-ignores-stamp-canary"]
 # Canary (`a_held_line_stays_masked_at_its_ack`): an ACK unmasks a line whose owner's budget is spent.
 irq-ack-ignores-budget-canary = ["azos_irq/irq-ack-ignores-budget-canary"]
+# Canary (`idle_line_ack_unmasks_nothing`): an ACK unmasks a line nothing delivered.
+irq-ack-idle-line-canary = ["azos_irq/irq-ack-idle-line-canary"]
 # Canary (`a_line_another_task_binds_is_busy`): a bind takes a line another task holds.
 irq-store-takes-busy-canary = ["azos_irq/irq-store-takes-busy-canary"]
+irq-binding-global-cap-canary = ["azos_irq/irq-binding-global-cap-canary"]
+irq-era-wrap-unswept-canary = ["azos_irq/irq-era-wrap-unswept-canary"]
+irq-dispatch-locks-table-canary = ["azos_irq/irq-dispatch-locks-table-canary"]
 # Canary (`a_moved_line_records_the_cpu_the_chip_chose`): a move records the CPU asked for, not the one the chip routed to.
 irq-move-records-asked-canary = ["azos_irq/irq-move-records-asked-canary"]
 # Canary (`msi_drop_episodes_are_recorded`): a dropped MSI is counted since boot but not in its binding's episode, so it leaves no record.
 msi-drop-unrecorded-canary = ["azos_irq/msi-drop-unrecorded-canary"]
+# Canary (`enable_then_disable_ends_off`): a disable asked of a running hart leaves no request, so its file keeps the identity.
+msi-remote-disable-lost-canary = ["azos_irq/msi-remote-disable-lost-canary"]
+# Canary (`free_waits_for_remote_disable`): a freed identity is reissued while a remote hart still has its disable to apply.
+msi-free-reissue-pending-disable-canary = ["azos_irq/msi-free-reissue-pending-disable-canary"]
+# Canary (`settle_excludes_second_bind`): two binds share the look and the clear of a settled identity.
+msi-settle-unlocked-canary = ["azos_irq/msi-settle-unlocked-canary"]
+# Canary (`pending_lasts_until_file_write`): a request a drain took reads as applied before the file is written.
+msi-pending-ends-early-canary = ["azos_irq/msi-pending-ends-early-canary"]
+# Canary (`own_write_outlives_queued_request`): a hart writes its own file without moving the state asked for.
+msi-own-write-unrecorded-canary = ["azos_irq/msi-own-write-unrecorded-canary"]
+# Canary (`ready_set_spans_all_harts`): the ready set holds 32 harts, so a pin to hart 200 falls back to the boot hart.
+ext-ready-u32-canary = ["azos_irq/ext-ready-u32-canary"]
+# Canary (`route_holds_hart_300`): the route tables keep a hart in 8 bits.
+irq-route-u8-canary = ["azos_irq/irq-route-u8-canary"]
+# Canary (`ids_past_256_reach_files`): the MSI tables refuse an identity at 256 and above whatever the IMSIC implements.
+msi-id-ceiling-canary = ["azos_irq/msi-id-ceiling-canary"]
+
+# Fault injection for the simulated host controller.
+irq-ack-unmask-outside-hold-canary = ["azos_irq/irq-ack-unmask-outside-hold-canary"]
+irq-ack-stale-binding-canary = ["azos_irq/irq-ack-stale-binding-canary"]
+irq-ack-seed-cap-acks-canary = ["azos_irq/irq-ack-seed-cap-acks-canary"]
+irq-move-in-service-canary = ["azos_irq/irq-move-in-service-canary"]
+irq-move-refused-masked-canary = ["azos_irq/irq-move-refused-masked-canary"]
+irq-move-deferred-kept-on-unbind-canary = ["azos_irq/irq-move-deferred-kept-on-unbind-canary"]
+# Canary (`rebind_waits_for_grace`): a descriptor is reused without waiting for the grace period.
+irq-desc-stale-read-canary = ["azos_irq/irq-desc-stale-read-canary"]
+intx-mediator-deliver-all-canary = ["azos_irq/intx-mediator-deliver-all-canary"]
+intx-false-claim-keeps-line-canary = ["azos_irq/intx-false-claim-keeps-line-canary"]
+intx-ack-ignores-owner-canary = ["azos_irq/intx-ack-ignores-owner-canary"]
+intx-undeliver-acks-canary = ["azos_irq/intx-undeliver-acks-canary"]
+intx-move-skips-line-canary = ["azos_irq/intx-move-skips-line-canary"]
+irq-desc-lpi-by-intid-canary = ["azos_irq/irq-desc-lpi-by-intid-canary"]
+irq-store-skips-charge-canary = ["azos_irq/irq-store-skips-charge-canary"]
+# Canary (`mark_follows_the_binding`): a delivery marks the descriptor of a binding that has gone.
+irq-desc-stale-mark-canary = ["azos_irq/irq-desc-stale-mark-canary"]
+# Canary (`blocks_do_not_overlap`): the allocator hands the same block out twice.
+msi-domain-double-alloc-canary = ["azos_irq/msi-domain-double-alloc-canary"]
+# Canary (`free_retires_before_it_disables`): a block is reissued while its identities are still being switched off.
+msi-domain-early-reissue-canary = ["azos_irq/msi-domain-early-reissue-canary"]
+# Canary (`lease_returns_only_when_quiet`): a route is given back while its source can still send a message.
+lease-release-unquiet-canary = ["azos_irq/lease-release-unquiet-canary"]
+# Canary (`lease_disarms_before_release`): the route goes back while its driver still answers for it.
+lease-release-armed-canary = ["azos_irq/lease-release-armed-canary"]
+# Canary (`edge_in_service_is_replayed`): a delivery that finds the line in service leaves no trace for its ACK.
+irq-desc-pending-lost-canary = ["azos_irq/irq-desc-pending-lost-canary"]
+managed-irq-isolated-canary = ["azos_irq/managed-irq-isolated-canary"]
+dim-stuck-profile-canary = ["azos_irq/dim-stuck-profile-canary"]
+x86-edge-mask-canary = ["azos_irq/x86-edge-mask-canary"]
+irq-edge-repeat-lost-canary = ["azos_irq/irq-edge-repeat-lost-canary"]
+irq-edge-mask-unchecked-canary = ["azos_irq/irq-edge-mask-unchecked-canary"]
+irq-desc-handler-skip-canary = ["azos_irq/irq-desc-handler-skip-canary"]
+irq-desc-unregister-same-era-canary = ["azos_irq/irq-desc-unregister-same-era-canary"]

@@ -44,6 +44,8 @@ mmc-no-poll-pause-canary = []
 # Gate canary only: the request layer drops a completion for a tag it holds no
 # command for instead of cutting the device off.
 queue-foreign-tag-canary = []
+# Gate canary only: a second device bound to the queue replaces the first.
+queue-bind-overwrite-canary = []
 
 # Kconfig DRV_NVME: the native NVMe driver (nvme.rs) over PCI + MSI-X, which
 # reuse the virtio crate's BAR mapping and MSI route (its `pci` feature).

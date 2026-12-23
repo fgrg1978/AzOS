@@ -17,8 +17,9 @@
 //! hardware's own id (`mhartid`, MPIDR affinity, APIC ID) appears only at the
 //! firmware calls, through `azos_percpu`'s map.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 use azos_arch::{ArchPlatform, Cpu, ARCH};
+use azos_percpu::{AtomicCpuMask, CpuMask};
 
 /// Pure liveness accounting for [`wake_harts`], in its own file only so the
 /// host test runner can compile it (this module cannot leave the target: it
@@ -68,7 +69,9 @@ unsafe extern "C" {
 #[cfg(target_arch = "riscv64")]
 pub unsafe fn wake_hart(hart_id: usize) -> isize {
     // Before the hart can run: the shootdown scan must already cover it.
-    azos_arch::tlb::note_hart_online(hart_id);
+    if !azos_arch::tlb::note_hart_online(hart_id) {
+        return azos_arch::firmware::ERR_INVALID_PARAM;
+    }
     let entry = _secondary_start as *const () as usize;
     azos_arch::firmware::hart_start(hart_id, entry, hart_id)
 }
@@ -201,20 +204,26 @@ pub fn cpu_refused(cpu: usize) -> bool {
     CPU_CHECK.get(cpu).is_some_and(|c| c.load(Ordering::Acquire) == 2)
 }
 
+/// Every change of the online mask, told to ring 3 through the vDSO page.
+fn set_online(cpu: usize, on: bool) {
+    azos_percpu::set_cpu_online(cpu, on);
+    azos_mm::vdso::vdso_publish_cpus();
+}
+
 /// Wait for the started CPUs in `alive` to say how they compare with the boot
 /// CPU, and take the refused ones out. One that says nothing in time stays, as a
 /// CPU that started always has.
-fn drop_refused_cpus(mut alive: u64, boot: usize, num_cpus: usize) -> u64 {
+fn drop_refused_cpus(mut alive: CpuMask, boot: usize, num_cpus: usize) -> CpuMask {
     let hz = azos_time::TIMER_FREQ;
     let until = azos_time::now() + 5 * hz;
     let started = alive;
-    for cpu in (0..num_cpus).filter(|&c| c != boot && started >> c & 1 != 0) {
+    for cpu in (0..num_cpus).filter(|&c| c != boot && started.test(c)) {
         while CPU_CHECK[cpu].load(Ordering::Acquire) == 0 && azos_time::now() < until {
             core::hint::spin_loop();
         }
         if cpu_refused(cpu) {
-            alive &= !(1 << cpu);
-            azos_percpu::set_cpu_online(cpu, false);
+            alive.clear(cpu);
+            set_online(cpu, false);
         }
     }
     alive
@@ -224,11 +233,11 @@ pub unsafe fn wake_harts(num_cpus: usize) -> usize {
     // percpu-hint: wake_harts runs on the boot hart in kernel_main, before any task exists
     let boot = current_cpu_id();
     BOOT_CPU.store(boot, Ordering::Relaxed);
-    let mut alive = hart_set::mark_alive(0, boot); // boot hart is already running
+    let mut alive = hart_set::mark_alive(CpuMask::EMPTY, boot); // boot hart is already running
     // The online mask (`azos_percpu::online`) is the SET of running CPUs,
     // kept apart from the possible mask so a later hotplug is a bit flip;
     // `NUM_ONLINE_CPUS` below stays the prefix the scheduler walks.
-    azos_percpu::set_cpu_online(boot, true);
+    set_online(boot, true);
     // The boot hart publishes roots too; other harts' shootdowns must scan it.
     // riscv64 and x86_64 have no broadcast invalidate, so the boot CPU joins
     // the shootdown's IPI scan (aarch64 needs nothing: TLBI ...IS).
@@ -241,7 +250,7 @@ pub unsafe fn wake_harts(num_cpus: usize) -> usize {
         let ret = wake_hart(hart_id);
         if ret == 0 {
             alive = hart_set::mark_alive(alive, hart_id);
-            azos_percpu::set_cpu_online(hart_id, true);
+            set_online(hart_id, true);
         } else {
             azos_records::kwarn!(
                 "[SMP] hart {} failed to start (sbi hart_start error {})",
@@ -251,7 +260,8 @@ pub unsafe fn wake_harts(num_cpus: usize) -> usize {
     }
 
     let alive = drop_refused_cpus(alive, boot, num_cpus);
-    ALIVE.store(alive, Ordering::Release);
+    ALIVE.store(&alive);
+    let _ = azos_irq::managed::settle_online();
     let online = hart_set::online_prefix(alive, num_cpus);
 
     // A hart that came up but sits past the first dead one gets no work at
@@ -259,9 +269,9 @@ pub unsafe fn wake_harts(num_cpus: usize) -> usize {
     // conservative outcome, but silently idling a working CPU is exactly the
     // kind of thing that reads as "SMP is just slow" months later.
     let stranded = hart_set::stranded(alive, num_cpus);
-    if stranded != 0 {
+    if !stranded.is_empty() {
         azos_records::kwarn!(
-            "[SMP] harts alive past the first dead one (mask {:#x}) will stay idle: \
+            "[SMP] harts alive past the first dead one (mask 0x{:?}) will stay idle: \
              NUM_ONLINE_CPUS is a prefix bound, not a set",
             stranded
         );
@@ -317,7 +327,9 @@ pub fn current_cpu_id() -> usize {
 //      exclude `t` (nothing is placed on it from then on), then moves the
 //      ready tasks to other CPUs
 //      (`lifecycle::migrate_off_cpu`), the timer sleepers to the takeover CPU's
-//      heap (`timer_sleepers::migrate_off`), leaves the TLB shootdown's scan,
+//      heap (`timer_sleepers::migrate_off`), its interrupts
+//      (`azos_irq::hotplug::leave`) and its cached free frames
+//      (`pmm::cpu_cache_stop`), leaves the TLB shootdown's scan,
 //      marks `t` offline in the percpu mask and enters RCU's extended quiescent
 //      state (a grace period already waiting for it ends, a new one skips it),
 //      sets `STOPPED`, drains once more (`lifecycle::drain_stopped_cpu`) and
@@ -351,29 +363,41 @@ pub fn current_cpu_id() -> usize {
 // gets its prefix published. A change still running (`REQUESTED`, `STARTED`)
 // makes the new request wait its turn (`Busy`).
 
-/// Move the interrupts bound to `cpu` to `to` (`back`: return them to `cpu`,
-/// when the topology's `[sched] irq_return` asks), and record it. Linux's
-/// `irq_migrate_all_off_this_cpu` moves a descriptor at a time under its lock
-/// and falls back to any online CPU; here the bindings are a short table
-/// (`azos_irq::lines`, below this crate) the controller programs one by one,
-/// and the takeover CPU is the one the timers go to. The owners of moved MSI
-/// vectors are told by the requester (`irq_bind::post_moved`): their ports are
-/// above this crate.
-fn move_interrupts(cpu: usize, to: usize, back: bool) {
+/// Move the interrupts of `cpu` to `to` before it stops, and record it. Linux's
+/// `irq_migrate_all_off_this_cpu` moves what it can and the CPU goes; here an
+/// interrupt that will not move keeps the CPU (`azos_irq::hotplug::leave` has
+/// put the others back). The owners of moved MSI vectors are told by the
+/// requester (`irq_bind::post_moved`): their ports are above this crate.
+fn interrupts_leave(cpu: usize, to: usize) -> Result<(), Why> {
+    let r = azos_irq::hotplug::leave(&azos_irq::CHIP, cpu as u32, to as u32);
+    let m = match r { Ok(m) | Err(m) => m };
+    record_interrupts(HotplugOp::IrqMove, cpu, to, &m);
+    if r.is_ok() {
+        return Ok(());
+    }
+    match m.stuck {
+        Some(line) => azos_records::kwarn!("[HOTPLUG] cpu {} stays online: interrupt line {:#x} would not move", cpu, line),
+        None => azos_records::kwarn!("[HOTPLUG] cpu {} stays online: a device queue's vector would not move", cpu),
+    }
+    Err(Why::InterruptStays)
+}
+
+/// `cpu` takes interrupts again: a queue's vector goes home, and with `lines`
+/// the lines bound to `cpu` do too.
+fn interrupts_return(cpu: usize, lines: bool) {
+    let m = azos_irq::hotplug::come_back(&azos_irq::CHIP, cpu as u32, lines);
+    record_interrupts(HotplugOp::IrqReturn, cpu, cpu, &m);
+}
+
+fn record_interrupts(op: HotplugOp, cpu: usize, to: usize, m: &azos_irq::lines::Moved) {
     use azos_decision::{Rule, Verdict};
-    if back && !azos_topology::get().is_some_and(|t| t.sched_config().irq_return) {
+    if m.lines + m.msis + m.failed == 0 {
         return;
     }
-    let m = azos_irq::lines::irq_move_cpu(&azos_irq::CHIP, cpu as u32, to as u32, back);
-    let (lines, msis, failed) = (m.lines, m.msis, m.failed);
-    if lines + msis + failed == 0 {
-        return;
-    }
-    let op = if back { HotplugOp::IrqReturn } else { HotplugOp::IrqMove };
-    let verdict = if failed == 0 { Verdict::Admit } else { Verdict::Refuse };
-    azos_decision::record(Rule::CpuHotplug, verdict, cpu as u32, [op as u64, (lines + msis) as u64, failed as u64]);
+    let verdict = if m.failed == 0 { Verdict::Admit } else { Verdict::Refuse };
+    azos_decision::record(Rule::CpuHotplug, verdict, cpu as u32, [op as u64, (m.lines + m.msis) as u64, m.failed as u64]);
     azos_records::kprintln!("[HOTPLUG] cpu {} interrupts {} cpu {} ({} lines, {} msi, {} stayed)", cpu,
-        if back { "back to" } else { "moved to" }, if back { cpu } else { to }, lines, msis, failed);
+        if op == HotplugOp::IrqReturn { "back to" } else { "moved to" }, to, m.lines, m.msis, m.failed);
 }
 
 /// The boot CPU, set by [`wake_harts`].
@@ -381,17 +405,18 @@ static BOOT_CPU: AtomicUsize = AtomicUsize::new(0);
 
 /// The running CPUs (bit n = CPU n, `hart_set::mark_alive`): `NUM_ONLINE_CPUS`
 /// is `online_prefix` of it. Written by [`wake_harts`] and, after that, by the
-/// hotplug path alone.
-static ALIVE: AtomicU64 = AtomicU64::new(0);
+/// hotplug path alone. Several words are not one snapshot, so what decides on the whole mask reads it under `HOTPLUG_BUSY` with no
+/// change running (`reconcile`), when nobody writes it.
+static ALIVE: AtomicCpuMask = AtomicCpuMask::new();
 
 /// CPUs stopped by [`cpu_offline`] and not yet back: they hold a saved context.
-static STOPPED: AtomicU64 = AtomicU64::new(0);
+static STOPPED: AtomicCpuMask = AtomicCpuMask::new();
 
 /// Is `cpu` stopped by [`cpu_offline`], or on its way there or back? A wake that
 /// finds it so after its enqueue moves the task (`ring_doorbell`).
 #[inline(always)]
 pub(crate) fn cpu_is_stopped(cpu: usize) -> bool {
-    cpu < hart_set::HART_MASK_BITS && STOPPED.load(Ordering::Relaxed) >> cpu & 1 != 0
+    STOPPED.test(cpu)
 }
 
 /// One hotplug change at a time.
@@ -482,6 +507,23 @@ impl Drop for Busy {
     }
 }
 
+/// Keep the CPUs as they are until [`release_cpus`]: `cpu_offline` and
+/// `cpu_online` answer `Busy`. `false` while a change is running.
+pub fn hold_cpus() -> bool {
+    let Some(busy) = Busy::take() else { return false };
+    // No CPU was asked for: every one that came back late is recorded here.
+    if reconcile(usize::MAX).is_err() {
+        return false;
+    }
+    core::mem::forget(busy);
+    true
+}
+
+/// The end of a [`hold_cpus`] that answered `true`.
+pub fn release_cpus() {
+    drop(Busy);
+}
+
 /// Wait up to `ms` milliseconds for `done`, giving the CPU away meanwhile.
 fn wait_ms(ms: u64, mut done: impl FnMut() -> bool) -> bool {
     let end = azos_time::now()
@@ -497,22 +539,22 @@ fn wait_ms(ms: u64, mut done: impl FnMut() -> bool) -> bool {
 
 /// The machine as the policy sees it for a change of CPU `cpu`.
 fn machine(cpu: usize, caller: usize) -> hart_set::Machine {
-    let rt = if cpu < hart_set::HART_MASK_BITS && crate::scheduler::cpu_has_rt_state(cpu) { 1u64 << cpu } else { 0 };
+    let rt = if crate::scheduler::cpu_has_rt_state(cpu) { CpuMask::of(cpu) } else { CpuMask::EMPTY };
     hart_set::Machine {
-        alive: ALIVE.load(Ordering::Acquire),
+        alive: ALIVE.load(),
         num_cpus: crate::scheduler::ncpu(),
         boot: BOOT_CPU.load(Ordering::Relaxed),
         caller,
         rt,
         isolated: crate::scheduler::isolated_cpu_mask(),
-        stopped: STOPPED.load(Ordering::Acquire),
+        stopped: STOPPED.load(),
         firmware: stop_available(cpu),
         busy: false,
     }
 }
 
 /// Publish the prefix of `alive` as `NUM_ONLINE_CPUS`.
-fn publish_prefix(alive: u64) {
+fn publish_prefix(alive: CpuMask) {
     NUM_ONLINE_CPUS.store(hart_set::online_prefix(alive, crate::scheduler::ncpu()), Ordering::SeqCst);
 }
 
@@ -573,7 +615,7 @@ fn offline_run(cpu: usize) -> Result<usize, Why> {
     }
     match phase_of(cpu) {
         phase::FAILED => {
-            publish_prefix(ALIVE.load(Ordering::Acquire));
+            publish_prefix(ALIVE.load());
             set_phase(cpu, phase::NONE);
             return Err(reason_of(FAILED[cpu].load(Ordering::Relaxed)));
         }
@@ -585,7 +627,7 @@ fn offline_run(cpu: usize) -> Result<usize, Why> {
         return Err(Why::Timeout);
     }
     if phase_of(cpu) == phase::FAILED {
-        publish_prefix(ALIVE.load(Ordering::Acquire));
+        publish_prefix(ALIVE.load());
         set_phase(cpu, phase::NONE);
         return Err(reason_of(FAILED[cpu].load(Ordering::Relaxed)));
     }
@@ -607,7 +649,7 @@ fn offline_run(cpu: usize) -> Result<usize, Why> {
 fn reason_of(code: u8) -> Why {
     use Why::*;
     [NotPossible, NoChange, BootCpu, LastCpu, CallerCpu, RealTime, Isolated, Pinned, NotAtPrefixEdge,
-     NoFirmware, Busy, Timeout, FirmwareRefused, NeverStopped]
+     NoFirmware, Busy, Timeout, FirmwareRefused, NeverStopped, InterruptStays]
         .into_iter()
         .find(|w| w.code() == code as u32)
         .unwrap_or(FirmwareRefused)
@@ -655,17 +697,23 @@ fn offline_thread(arg: usize) {
 /// # Safety
 /// Interrupts off on `cpu`; see [`offline_thread`].
 unsafe fn offline_here(cpu: usize) -> Result<(), Why> {
-    let alive = ALIVE.load(Ordering::Acquire);
+    let alive = ALIVE.load();
     let after = hart_set::alive_after(alive, cpu, false);
 
     // Nothing is placed on this CPU from here on.
     publish_prefix(after);
 
+    // A reservation or a declared task admitted since the request was checked:
+    // admission looks at the prefix under the lock this takes.
+    if crate::rt::hart_load(cpu).total_ppm != 0 {
+        return Err(Why::RealTime);
+    }
+
     // The ready tasks. A few rounds: a wake that raced the prefix cut may still
     // queue one here.
     let mut moved = 0;
     for _ in 0..4 {
-        unsafe { crate::scheduler::remote_wake_drain_here(cpu) };
+        unsafe { crate::scheduler::remote_wake_drain_on(cpu) };
         match unsafe { migrate_off_cpu(cpu) } {
             Ok(n) => moved += n,
             Err(_) => return Err(Why::Pinned),
@@ -681,21 +729,23 @@ unsafe fn offline_here(cpu: usize) -> Result<(), Why> {
         }
     }
 
-    // The lines and MSI vectors bound here: a delivery after the stop would go
-    // to a CPU that runs nothing.
+    // The interrupts that land here: a delivery after the stop would go to a
+    // CPU that runs nothing, so one that will not move ends the change.
     if let Some(to) = hart_set::takeover_cpu(after, crate::scheduler::ncpu(), cpu) {
-        move_interrupts(cpu, to, false);
+        interrupts_leave(cpu, to)?;
     }
 
     // Leave the shootdown's scan and RCU's wait, then stop. Undone if the
     // firmware refuses.
     #[cfg(feature = "ktest")]
     ktest_hook::run(ktest_hook::Stage::Stopping, cpu);
+    // Its free frames go where a CPU that runs can take them.
+    azos_mm::pmm::cpu_cache_stop();
     let old_root = tlb_leave(cpu);
-    azos_percpu::set_cpu_online(cpu, false);
+    set_online(cpu, false);
     azos_sync::qsbr::cpu_stop_begin();
-    ALIVE.store(after, Ordering::Release);
-    STOPPED.fetch_or(1u64 << cpu, Ordering::AcqRel);
+    ALIVE.store(&after);
+    STOPPED.set(cpu);
     // SAFETY: the bit above is set; every touch goes through the locked queue ops.
     moved += unsafe { drain_stopped_cpu(cpu) };
     MOVED[cpu].store(moved, Ordering::Relaxed);
@@ -704,9 +754,11 @@ unsafe fn offline_here(cpu: usize) -> Result<(), Why> {
     // SAFETY: the caller's contract; queues drained, timers moved.
     let r = unsafe { stop_current() };
     if !(azos_limits::CANARY_RUNTIME && CANARY_BACK_UNSEEN.load(Ordering::Relaxed) && is_resumed(r)) {
-        azos_percpu::set_cpu_online(cpu, true);
+        set_online(cpu, true);
     }
     azos_sync::qsbr::cpu_stop_end();
+    // Back, or never gone: before the first allocation here either way.
+    azos_mm::pmm::cpu_cache_start();
     if is_resumed(r) {
         // Back: a `cpu_online` started this CPU at the secondary entry, which
         // restored this context. The requester finishes the accounting.
@@ -716,8 +768,9 @@ unsafe fn offline_here(cpu: usize) -> Result<(), Why> {
     }
 
     // Refused: nothing happened to the CPU. Undo.
-    STOPPED.fetch_and(!(1u64 << cpu), Ordering::AcqRel);
-    ALIVE.store(alive, Ordering::Release);
+    STOPPED.clear(cpu);
+    ALIVE.store(&alive);
+    interrupts_return(cpu, true);
     tlb_return(cpu, old_root);
     azos_records::kwarn!("[HOTPLUG] cpu {}: the firmware refused the stop (code {})", cpu, r);
     Err(Why::FirmwareRefused)
@@ -736,8 +789,8 @@ fn online_run(cpu: usize) -> Result<usize, Why> {
     let _busy = Busy::take().ok_or(Why::Busy)?;
     // An earlier request of this CPU may have timed out and the CPU come up
     // since: that is this request's answer.
-    if reconcile(cpu)? & 1u64 << cpu != 0 {
-        return Ok(ALIVE.load(Ordering::Acquire).count_ones() as usize);
+    if reconcile(cpu)?.test(cpu) {
+        return Ok(ALIVE.load().weight());
     }
     // percpu-hint: a policy input of the online check: a stale caller CPU only changes which CPU is refused as "the caller's"; the work thread is pinned to the target
     let m = machine(cpu, current_cpu_id());
@@ -770,36 +823,36 @@ fn online_run(cpu: usize) -> Result<usize, Why> {
 /// `HOTPLUG_BUSY`, once the CPU's phase is `BACK`.
 fn finish_online(cpu: usize) -> usize {
     set_phase(cpu, phase::NONE);
-    STOPPED.fetch_and(!(1u64 << cpu), Ordering::AcqRel);
-    let now = hart_set::alive_after(ALIVE.load(Ordering::Acquire), cpu, true);
-    ALIVE.store(now, Ordering::Release);
-    azos_percpu::set_cpu_online(cpu, true);
+    STOPPED.clear(cpu);
+    let now = hart_set::alive_after(ALIVE.load(), cpu, true);
+    ALIVE.store(&now);
+    set_online(cpu, true);
     publish_prefix(now);
-    move_interrupts(cpu, cpu, true);
+    interrupts_return(cpu, azos_topology::get().is_some_and(|t| t.sched_config().irq_return));
     // The thread reports BACK and then ends: until it has, it is the real-time
     // task the next request for this CPU would be refused for.
     let tid = THREAD_TID.get(cpu).map_or(0, |t| t.load(Ordering::Acquire));
     if tid != 0 {
         wait_ms(HOTPLUG_THREAD_MS, || crate::scheduler::idx_for_tid(tid).is_none());
     }
-    now.count_ones() as usize
+    now.weight()
 }
 
 /// Finish what a requester that timed out left behind, before a new request
 /// looks at the masks. Under `HOTPLUG_BUSY`. Returns the CPUs it put back
-/// online (bit n = CPU n; each but `requested`, whose caller records it, gets
+/// online (each but `requested`, whose caller records it, gets
 /// its `cpu-hotplug` record here), or `Busy` while a change is still running on some
 /// CPU (its thread is between `REQUESTED` and the commit: a second change
 /// would race its prefix cut).
-fn reconcile(requested: usize) -> Result<u64, Why> {
-    let mut came_back = 0u64;
-    for cpu in 0..crate::scheduler::ncpu().min(PHASE.len()).min(hart_set::HART_MASK_BITS) {
+fn reconcile(requested: usize) -> Result<CpuMask, Why> {
+    let mut came_back = CpuMask::EMPTY;
+    for cpu in 0..crate::scheduler::ncpu().min(PHASE.len()) {
         match phase_of(cpu) {
             phase::REQUESTED | phase::STARTED => return Err(Why::Busy),
             // `cpu_online` gave up, then the CPU resumed its thread.
-            phase::BACK if STOPPED.load(Ordering::Acquire) & 1u64 << cpu != 0 => {
+            phase::BACK if STOPPED.test(cpu) => {
                 let online = finish_online(cpu);
-                came_back |= 1u64 << cpu;
+                came_back.set(cpu);
                 // The requested CPU's change is recorded by its caller.
                 if cpu != requested {
                     record(HotplugOp::Online, cpu, Ok(online));
@@ -808,7 +861,7 @@ fn reconcile(requested: usize) -> Result<u64, Why> {
             // `cpu_offline` gave up, then the thread undid the change: it
             // restored the masks but could not publish the prefix.
             phase::FAILED => {
-                publish_prefix(ALIVE.load(Ordering::Acquire));
+                publish_prefix(ALIVE.load());
                 set_phase(cpu, phase::NONE);
             }
             _ => {}

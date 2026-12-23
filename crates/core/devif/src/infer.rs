@@ -9,20 +9,8 @@ use azos_idl::{azos_interface, Cap, Reader, Wire, Writer};
 /// The interface id (ASCII "INFR").
 pub const INFER_ID: u32 = 0x494E_4652;
 
+/// The badge of a call is the topology row it was granted to (`azos_ipc::cap_seed::row_badge`), and the service keeps one context for each.
 pub const ENDPOINT: &str = "endpoint.infer";
-
-/// Badge of the calling grant of [`ENDPOINT`]: the context the broker admits. Stamped by the kernel when the row's capability is minted.
-pub const CALLER_BADGE: u32 = 1;
-
-/// [`CALLER_BADGE`] when `perms` is a calling grant (`WRITE`, no `READ`). `None` for the serving grant (`READ`), which is plain.
-pub const fn grant_badge(perms: u8) -> Option<u32> {
-    use azos_abi::cap::CapPerms;
-    if perms & CapPerms::WRITE.bits() != 0 && perms & CapPerms::READ.bits() == 0 {
-        Some(CALLER_BADGE)
-    } else {
-        None
-    }
-}
 
 /// A tensor as the model's manifest lays it out. The input is held with `READ`, the output with `READ | WRITE`.
 pub struct Tensor;

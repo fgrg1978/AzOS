@@ -8,8 +8,9 @@ use core::fmt::Write;
 
 use azos_abi::cap::{launch_name, ty, CapHandle, CapKind, CapPerms, CapType};
 use azos_abi::error::Status;
-use azos_abi::invoke::{is_domain_self, op_kind, op_of, uptime_words, DOMAIN_UPTIME, LOG_CONSOLE_WRITE, INVOKE_FLAGS_KNOWN, INVOKE_OP_MASK, INVOKE_REGS};
+use azos_abi::invoke::{is_domain_self, op_kind, op_of, split_words, unused_words_zero, DOMAIN_UPTIME, LOG_CONSOLE_WRITE, INVOKE_FLAGS_KNOWN, INVOKE_OP_MASK, INVOKE_REGS};
 use azos_abi::syscall_nr::*;
+use azos_abi::time::{ns_to_ticks_ceil, ticks_to_ns};
 use azos_topology::types::{CapSpec, TaskSpec};
 use azos_topology::{RowSched, Topology};
 
@@ -82,7 +83,7 @@ pub const REGION_CONTIG: u8 = 2;
 pub const START_REGIONS: usize = 8;
 
 /// Block the kernel writes at the top of a task's own memory. The second argument register points at it.
-/// There is no MMU, so nothing is mapped. This stands in for `mmap` and `DOMAIN_MMIO_MAP`: the task is told where the memory it was granted lives.
+/// There is no MMU, so nothing is mapped. This stands in for `mmap` and `DEVICE_MMIO_MAP`: the task is told where the memory it was granted lives.
 /// The stack starts below the block.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(C)]
@@ -874,11 +875,11 @@ impl<'t> Kernel<'t> {
         let nr = f.x[A7] as u64;
         let a = [f.x[A0], f.x[A0 + 1], f.x[A0 + 2], f.x[A0 + 3], f.x[A0 + 4], f.x[A0 + 5]];
         let ret: Option<isize> = match nr {
+            _ if !unused_args_zero(nr, &a.map(|r| r as u64), usize::BITS) => Some(-(Status::Invalid as isize)),
             SYS_EXIT => {
                 self.end(hw, s, a[0] as isize);
                 None
             }
-            SYS_GETPID => Some(s as isize + 1),
             SYS_YIELD => {
                 self.ents[s].slice_left = 0;
                 self.seq += 1;
@@ -886,14 +887,18 @@ impl<'t> Kernel<'t> {
                 Some(0)
             }
             SYS_SLEEP_UNTIL => {
-                // Relative form only. `a0` is nanoseconds from now.
-                if a[1] as u64 != SLEEP_RELATIVE {
+                let (ns, flags) = sleep_words(&a.map(|r| r as u64), usize::BITS);
+                let ticks = ns_to_ticks_ceil(ns, TIMEBASE_HZ as u64);
+                let wake_at = if flags == SLEEP_RELATIVE { now.saturating_add(ticks) } else { ticks };
+                if flags & !SLEEP_RELATIVE != 0 {
                     Some(-(Status::Invalid as isize))
+                } else if wake_at <= now {
+                    Some(1)
                 // The floor never blocks. It is what runs when nothing else can.
-                } else if a[0] == 0 || s == self.floor {
+                } else if s == self.floor {
                     Some(0)
                 } else {
-                    self.tasks[s].wake_at = now + (a[0] as u64) * (TIMEBASE_HZ as u64) / 1_000_000_000;
+                    self.tasks[s].wake_at = wake_at;
                     self.tasks[s].state = State::Sleeping;
                     self.ents[s].runnable = false;
                     Some(0)
@@ -939,22 +944,25 @@ impl<'t> Kernel<'t> {
         if opw & !(INVOKE_OP_MASK | INVOKE_FLAGS_KNOWN) != 0 || opw & INVOKE_REGS == 0 {
             return -(Status::Invalid as isize);
         }
-        if is_domain_self(a[0] as u32) {
+        let Ok(h) = handle_of(a[0]) else { return -(Status::CapStale as isize) };
+        if !unused_words_zero(op_of(opw), &core::array::from_fn(|i| a.get(i + 2).map_or(0, |&w| w as u64))) {
+            return -(Status::Invalid as isize);
+        }
+        if is_domain_self(h.to_word()) {
             return match op_of(opw) {
-                // The 64-bit timebase. Its low word is the result. The high word goes in `a1`.
-                // A single word wraps within minutes.
                 DOMAIN_UPTIME => {
-                    let (lo, hi) = uptime_words(now);
-                    self.tasks[s].frame.x[A0 + 1] = hi;
-                    lo as isize
+                    let (lo, hi) = split_words(ticks_to_ns(now, TIMEBASE_HZ as u64), usize::BITS);
+                    self.tasks[s].frame.x[A0 + 1] = lo as usize;
+                    self.tasks[s].frame.x[A0 + 2] = hi as usize;
+                    0
                 }
                 op => unknown_op(op, CapKind::Domain),
             };
         }
-        match self.caps(s).resolve_any(CapHandle::from_raw(a[0] as u32)) {
+        match self.caps(s).resolve_any(h) {
             Ok((t, _, _)) if t == ty::CONSOLE => match op_of(opw) {
                 LOG_CONSOLE_WRITE => {
-                    if self.caps(s).resolve(CapHandle::from_raw(a[0] as u32), ty::CONSOLE, CapPerms::WRITE).is_err() {
+                    if self.caps(s).resolve(h, ty::CONSOLE, CapPerms::WRITE).is_err() {
                         return -(Status::CapPerms as isize);
                     }
                     self.console_write(hw, s, a[2], a[3])
@@ -996,13 +1004,13 @@ impl<'t> Kernel<'t> {
             return -(Status::Invalid as isize);
         };
         match self.caps(s).lookup(kind, resource as u32) {
-            Some(h) => h.as_raw() as isize,
+            Some(h) => h.to_ret() as isize,
             None => -(Status::NotFound as isize),
         }
     }
 
     fn sys_close_typed(&mut self, s: usize, raw: usize) -> isize {
-        match self.caps(s).close(CapHandle::from_raw(raw as u32)) {
+        match handle_of(raw).and_then(|h| self.caps(s).close(h)) {
             Err(e) => cap_errno(e),
             Ok((ty::ENDPOINT, perms, ep)) if perms.contains(CapPerms::READ) => {
                 // The server gave up its endpoint.
@@ -1036,10 +1044,10 @@ impl<'t> Kernel<'t> {
     }
 
     /// `SYS_IPC_CALL`, register form. `a0` is the endpoint capability (`WRITE`), `a1` is 0, `a2`..`a5` are four words.
-    /// Blocks until the reply. The result lands in `a0`..`a3`.
+    /// Blocks until the reply. `a0` is the status, 0 when answered, and `a1`..`a4` are the reply words.
     /// No capability moves with the call. That would be the descriptor form, which this kernel does not have.
     fn ipc_call(&mut self, s: usize, a: [usize; 6]) -> Option<isize> {
-        let h = CapHandle::from_raw(a[0] as u32);
+        let Ok(h) = handle_of(a[0]) else { return Some(-1) };
         let Ok(ep) = self.caps(s).resolve(h, ty::ENDPOINT, CapPerms::WRITE) else { return Some(-1) };
         let ep = ep as usize;
         let Some(srv) = self.server_alive(ep) else { return Some(-1) };
@@ -1059,7 +1067,7 @@ impl<'t> Kernel<'t> {
     }
 
     /// Hand `srv` the oldest request queued on an endpoint it serves, and fill its registers.
-    /// `a0` is the exchange handle, `a1` the caller's TID, `a2`..`a5` the four words, `a6` is 0. The register form moves no capability.
+    /// `a0` is the exchange handle, `a1` the endpoint's resource number plus one (`CAP_INFO_LOOKUP` finds its handle; 0 names none, and an endpoint is never reused here), `a2`..`a5` the four words, `a6` is 0. The register form moves no capability.
     /// Returns false when nothing was queued.
     fn deliver(&mut self, srv: usize) -> bool {
         loop {
@@ -1079,7 +1087,7 @@ impl<'t> Kernel<'t> {
             self.tasks[c].state = State::Calling { ep: e as u8, gen, accepted: true };
             let f = &mut self.tasks[srv].frame;
             f.x[A0] = ((gen as usize) << 8) | c;
-            f.x[A0 + 1] = c + 1;
+            f.x[A0 + 1] = e + 1;
             f.x[A0 + 2] = words[0];
             f.x[A0 + 3] = words[1];
             f.x[A0 + 4] = words[2];
@@ -1122,7 +1130,8 @@ impl<'t> Kernel<'t> {
             return Err(-1);
         }
         let f = &mut self.tasks[c].frame;
-        f.x[A0..A0 + 4].copy_from_slice(&words);
+        f.x[A0] = 0;
+        f.x[A0 + 1..A0 + 5].copy_from_slice(&words);
         self.tasks[c].state = State::Ready;
         self.ents[c].wake();
         self.refresh_boost(s);
@@ -1146,7 +1155,7 @@ impl<'t> Kernel<'t> {
         }
         let row = self.topo().tasks().iter().position(|t| t.name.as_bytes() == name);
         match row.and_then(|r| self.caps(s).lookup(ty::LAUNCH, r as u32)) {
-            Some(h) => h.as_raw() as isize,
+            Some(h) => h.to_ret() as isize,
             None => -(Status::NotFound as isize),
         }
     }
@@ -1158,16 +1167,16 @@ impl<'t> Kernel<'t> {
         if req != 0 || path != 0 {
             return -(Status::Invalid as isize);
         }
-        let Ok(raw) = u32::try_from(launch) else { return -(Status::CapStale as isize) };
+        let Ok(h) = handle_of(launch) else { return -(Status::CapStale as isize) };
         // Canary `spawn-launch-unchecked-canary`: the word is not the authority;
         // the first launch grant the caller holds is taken.
-        let raw = if cfg!(feature = "spawn-launch-unchecked-canary") {
+        let h = if cfg!(feature = "spawn-launch-unchecked-canary") {
             let rows = self.topo().tasks().len() as u32;
-            (0..rows).find_map(|r| self.caps(s).lookup(ty::LAUNCH, r)).map_or(raw, |h| h.as_raw())
+            (0..rows).find_map(|r| self.caps(s).lookup(ty::LAUNCH, r)).unwrap_or(h)
         } else {
-            raw
+            h
         };
-        let row = match self.caps(s).resolve(CapHandle::from_raw(raw), ty::LAUNCH, CapPerms::EXEC) {
+        let row = match self.caps(s).resolve(h, ty::LAUNCH, CapPerms::EXEC) {
             Ok(r) => r as usize,
             Err(e) => return cap_errno(e),
         };
@@ -1181,6 +1190,11 @@ impl<'t> Kernel<'t> {
         }
         slot as isize + 1
     }
+}
+
+/// The handle a register names. A word with a bit past the handle's width names none: on rv32 no such word exists, and a wider host register must not be cut down onto a handle the task holds.
+fn handle_of(w: usize) -> Result<CapHandle, CapError> {
+    CapHandle::from_wire(w as u64).ok_or(CapError::Stale)
 }
 
 /// `CapPerms` bits as PMP `R`, `W`, and `X`.
@@ -1201,7 +1215,7 @@ fn cap_errno(e: CapError) -> isize {
 
 // A handle's kind field has to stay below the sign bit, or a 32-bit result looks negative.
 const _: () = assert!(
-    (ty::ENDPOINT.raw() as u32) < 32 && (ty::MMIO.raw() as u32) < 32 && (ty::SHM.raw() as u32) < 32 && (ty::LAUNCH.raw() as u32) < 32,
+    ty::ENDPOINT.raw() < 32 && ty::MMIO.raw() < 32 && ty::SHM.raw() < 32 && ty::LAUNCH.raw() < 32,
     "a handle would read as a negative syscall result on rv32"
 );
 

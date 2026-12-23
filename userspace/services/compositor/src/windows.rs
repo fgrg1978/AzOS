@@ -58,7 +58,7 @@ pub const WINDOW_RIGHTS: azos_abi::cap::CapPerms = azos_abi::cap::CapPerms::WRIT
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Mapped {
     /// The capability the object arrived as.
-    pub cap: u32,
+    pub cap: azos_abi::cap::HandleWord,
     /// Where it is mapped.
     pub base: usize,
     /// Its size in pages.
@@ -75,18 +75,20 @@ pub trait Host {
     fn page_bytes(&self) -> usize;
     /// Map the object `cap`. `None` when it is not a memory object or cannot
     /// be mapped; the handle is given up.
-    fn map_window(&mut self, cap: u32) -> Option<Mapped>;
+    fn map_window(&mut self, cap: azos_abi::cap::HandleWord) -> Option<Mapped>;
     /// Unmap the object and give its handle up.
     fn unmap_window(&mut self, m: &Mapped);
+    /// Is the object still lent? Its owner may take it back; the mapping then reads as zeros.
+    fn lent(&self, m: &Mapped) -> bool;
     /// Give a handle up that was never mapped.
-    fn close(&mut self, cap: u32);
+    fn close(&mut self, cap: azos_abi::cap::HandleWord);
     /// The first `bytes` bytes of the mapped object (control area included).
     fn pixels(&self, m: &Mapped, bytes: usize) -> &[u8];
     /// Derive, from this server's endpoint, the call right for badge `badge`.
     /// `None` when no capability can be made.
-    fn derive_right(&mut self, badge: u32) -> Option<u32>;
+    fn derive_right(&mut self, badge: u32) -> Option<azos_abi::cap::HandleWord>;
     /// Revoke what was lent through `right` and give the handle up.
-    fn revoke(&mut self, right: u32);
+    fn revoke(&mut self, right: azos_abi::cap::HandleWord);
     /// A line for the console.
     fn log(&mut self, line: &[u8]);
 }
@@ -116,7 +118,7 @@ struct Window {
     class: Class,
     shape: Shape,
     m: Mapped,
-    right: u32,
+    right: azos_abi::cap::HandleWord,
     /// The ring's overflow count at the last look.
     overflow_seen: u32,
 }
@@ -134,6 +136,9 @@ pub struct Counters {
 /// must not hold the lock for ever.
 const DRAIN_MAX: u32 = DAMAGE_SLOTS * 2;
 
+/// Drains between two looks for windows whose buffer was taken back (about a second of frames).
+const LOST_EVERY: u32 = 64;
+
 /// The Compositor object served over a [`Host`].
 pub struct Service<H: Host> {
     pub host: H,
@@ -144,12 +149,13 @@ pub struct Service<H: Host> {
     scene: Option<Scene<LAYERS>>,
     slots: [Option<Window>; WINDOWS],
     next: u32,
+    drains: u32,
     pub counters: Counters,
 }
 
 impl<H: Host> Service<H> {
     pub const fn new(host: H) -> Self {
-        Self { host, caller: 0, scene: None, slots: [None; WINDOWS], next: 0, counters: Counters { presents: 0, rects: 0, chords: 0 } }
+        Self { host, caller: 0, scene: None, slots: [None; WINDOWS], next: 0, drains: 0, counters: Counters { presents: 0, rects: 0, chords: 0 } }
     }
 
     /// Compose for a `width` x `height` output once the screen is claimed.
@@ -191,8 +197,33 @@ impl<H: Host> Service<H> {
         }
     }
 
+    /// Take down the windows whose client took the buffer back. Until then such a window is black, not a fault.
+    /// Canary `canary-lost-window-stays`: they keep their slots.
+    fn reap_lost(&mut self) {
+        for slot in 0..WINDOWS {
+            if self.slots[slot].is_some_and(|w| !self.host.lent(&w.m)) && !cfg!(feature = "canary-lost-window-stays") {
+                self.take_down(slot, b"lost its buffer");
+            }
+        }
+    }
+
+    fn take_down(&mut self, slot: usize, why: &[u8]) {
+        let Some(w) = self.slots[slot].take() else { return };
+        if let Some(s) = &mut self.scene {
+            let _ = s.remove(w.id);
+        }
+        // Revoke first: every copy lent through the right is gone. Then unmap.
+        self.host.revoke(w.right);
+        self.host.unmap_window(&w.m);
+        self.line(why, w.id, None);
+    }
+
     /// Turn what the clients posted into scene damage.
     pub fn drain(&mut self) {
+        self.drains = self.drains.wrapping_add(1);
+        if self.drains % LOST_EVERY == 0 {
+            self.reap_lost();
+        }
         let Some(scene) = &mut self.scene else { return };
         for w in self.slots.iter_mut().flatten() {
             let ring = WindowRing { base: w.m.base };
@@ -309,6 +340,7 @@ impl<H: Host> Compositor for Service<H> {
             self.host.close(cap);
             return Out::err(outcome::NOT_READY);
         }
+        self.reap_lost();
         let class = Class::of(self.caller);
         let Some(slot) = self.free_slot(class) else {
             self.host.close(cap);
@@ -351,14 +383,7 @@ impl<H: Host> Compositor for Service<H> {
         let Some(slot) = self.slots.iter().position(|s| s.is_some_and(|w| w.id == id)) else {
             return Out::err(outcome::DENIED);
         };
-        let Some(w) = self.slots[slot].take() else { return Out::err(outcome::DENIED) };
-        if let Some(s) = &mut self.scene {
-            let _ = s.remove(w.id);
-        }
-        // Revoke first: every copy lent through the right is gone. Then unmap.
-        self.host.revoke(w.right);
-        self.host.unmap_window(&w.m);
-        self.line(b"detached", id, None);
+        self.take_down(slot, b"detached");
         Out::ok(())
     }
 

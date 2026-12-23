@@ -118,6 +118,12 @@ pub fn insert(b: &mut [u8], name: &[u8], ino: u64, kind: u8) -> Result<bool, Err
     }
 }
 
+/// Give the record's name another file.
+pub fn point(b: &mut [u8], r: &Rec, ino: u64, kind: u8) {
+    wr64(b, r.off, ino);
+    b[r.off + 11] = kind;
+}
+
 /// Mark the record deleted (its bytes stay; the slot is reusable).
 pub fn remove(b: &mut [u8], r: &Rec) {
     wr64(b, r.off, 0);
@@ -134,14 +140,22 @@ pub fn has_entries(b: &[u8]) -> Result<bool, Error> {
     Ok(false)
 }
 
-/// Every live record of the block, as `(name, ino, kind)`.
-pub fn list(b: &[u8], out: &mut Vec<(Vec<u8>, u64, u8)>) -> Result<(), Error> {
+/// Each live record of the block, until `f` answers `false`.
+pub fn each_live(b: &[u8], mut f: impl FnMut(&Rec) -> bool) -> Result<(), Error> {
     let mut off = 0;
     while let Some(r) = rec_at(b, off)? {
-        if r.ino != 0 {
-            out.push((name_of(b, &r).to_vec(), r.ino, r.kind));
+        if r.ino != 0 && !f(&r) {
+            break;
         }
         off += r.rec_len;
     }
     Ok(())
+}
+
+/// Every live record of the block, as `(name, ino, kind)`.
+pub fn list(b: &[u8], out: &mut Vec<(Vec<u8>, u64, u8)>) -> Result<(), Error> {
+    each_live(b, |r| {
+        out.push((name_of(b, r).to_vec(), r.ino, r.kind));
+        true
+    })
 }

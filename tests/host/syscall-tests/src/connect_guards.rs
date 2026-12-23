@@ -82,42 +82,6 @@ fn connect_refuses_a_null_sockaddr() {
     azos_net::socket_close(fd);
 }
 
-/// The security property `sys_connect`'s ownership gate exists for:
-/// connecting a socket the caller does not own redirects another task's
-/// stream to a peer of the attacker's choosing. An in-range, live,
-/// *someone-else's* fd is the case the gate has to catch — an out-of-range
-/// one is caught by `socket_connect_with_yield`'s own range check anyway (see
-/// `connect_denies_an_out_of_range_fd`).
-///
-/// **Divergence:** delete `if !socket_access_ok(fd) { return -1; }` from
-/// `sys_connect_syscall` and this call succeeds, returning 0 with the other
-/// task's socket now pointed at 10.0.0.2.
-#[test]
-fn connect_refuses_a_socket_owned_by_another_task() {
-    let _g = serial();
-    let pt = azos_mm::pmm::alloc_page().unwrap().as_usize();
-    let mine = udp_socket_for_current_task(pt);
-    let theirs = azos_net::socket_create_owned(azos_abi::net::SocketKind::UDP4, 2);
-    assert!(theirs >= 0);
-
-    let p = map_scratch(pt, SCRATCH, PagePerms::USER_RW);
-    write_sockaddr(p);
-
-    assert_eq!(
-        sys_connect_syscall(theirs as u64, SCRATCH as u64, 24, u64::MAX),
-        -1,
-        "tid 1 must not connect tid 2's socket"
-    );
-    assert_eq!(
-        sys_connect_syscall(mine as u64, SCRATCH as u64, 24, u64::MAX),
-        0,
-        "control: the identical call on its own socket succeeds"
-    );
-
-    azos_net::socket_close(mine);
-    azos_net::socket_close(theirs);
-}
-
 /// A pointer into the caller's own address space that simply is not mapped.
 /// The required outcome is a clean -1 — on the board this is a page fault in
 /// S-mode while servicing a syscall, which `panic = "abort"` turns into a
@@ -224,10 +188,9 @@ fn connect_refuses_a_kernel_page_named_by_a_user_task() {
 /// anything. The ephemeral source port used to be derived from it --
 /// `0xC000 + fd`, which overflowed a `u16` at `fd == 0x4000` and, under
 /// `overflow-checks` with `panic = "abort"`, aborted the board. The port now
-/// comes from the TCP layer's allocator and no longer depends on `fd`; the
-/// historical values stay below as regression inputs for the gate
-/// (`socket_access_ok`), which is now the only layer between them and the
-/// socket table.
+/// comes from the TCP layer's allocator and no longer depends on `fd`. The
+/// numbers below are the caller's own but for one field: only a gate that
+/// compares the whole number refuses them.
 #[test]
 fn connect_denies_an_out_of_range_fd() {
     let _g = serial();
@@ -237,9 +200,9 @@ fn connect_denies_an_out_of_range_fd() {
     write_sockaddr(p);
 
     for bogus in [
-        azos_net::MAX_SOCKETS as u64,
-        0x4000u64,          // 0xC000 + 0x4000 == 0x1_0000: the historical abort
-        0x1_0000u64,        // wraps to 0 when narrowed with `as u16`
+        fd as u64 + (1 << azos_net::socket::SOCKET_ID.idx_bits()), // the same index, another generation
+        fd as u64 + 0x1_0000, // the same number once cut to 16 bits
+        fd as u64 + (1 << 32), // the same number once cut to 32 bits
         u64::MAX,
     ] {
         assert_eq!(sys_connect_syscall(bogus, SCRATCH as u64, 24, u64::MAX), -1, "fd = {bogus:#x}");

@@ -19,6 +19,7 @@ pub const SUP_BURST_MAX: usize = 16;
 pub struct SupPolicy {
     /// Clamped to 1..=[`SUP_BURST_MAX`].
     pub burst: u8,
+    /// `u64::MAX` retains grants for the entire boot.
     pub interval: u64,
     pub cooldown: u64,
 }
@@ -26,6 +27,25 @@ pub struct SupPolicy {
 impl SupPolicy {
     fn burst_limit(&self) -> usize {
         (self.burst as usize).clamp(1, SUP_BURST_MAX)
+    }
+
+    /// Charge one restart, retaining only earlier grants inside the window.
+    pub(crate) fn charge_restart(
+        &self, window: &mut [u64; SUP_BURST_MAX], window_n: &mut u8, now: u64,
+    ) -> Option<u8> {
+        let n = *window_n as usize;
+        let kept = window[..n]
+            .iter()
+            .filter(|&&t| self.interval == u64::MAX || now.saturating_sub(t) < self.interval)
+            .count();
+        window.copy_within(n - kept..n, 0);
+        *window_n = kept as u8;
+        if kept >= self.burst_limit() {
+            return None;
+        }
+        window[kept] = now;
+        *window_n += 1;
+        Some(*window_n)
     }
 }
 
@@ -248,29 +268,19 @@ impl SupTable {
     }
 
     fn failed(e: &mut SupEntry, i: usize, now: u64, policy: SupPolicy) -> ExitVerdict {
-        // Restarts older than the interval no longer count.
-        let n = e.window_n as usize;
-        let kept = e.window[..n]
-            .iter()
-            .filter(|&&t| now.saturating_sub(t) < policy.interval)
-            .count();
-        e.window.copy_within(n - kept..n, 0);
-        e.window_n = kept as u8;
-        if kept >= policy.burst_limit() {
-            e.state = SupState::Down;
-            e.recorded = false;
-            ExitVerdict::GiveUp { slot: i, restarts: e.restarts }
-        } else {
+        if let Some(attempt) = policy.charge_restart(&mut e.window, &mut e.window_n, now) {
             e.restarts = e.restarts.saturating_add(1);
-            e.window[kept] = now;
-            e.window_n = kept as u8 + 1;
             e.state = SupState::Restarting;
-            e.not_before = if kept == 0 {
+            e.not_before = if attempt == 1 {
                 now
             } else {
                 now.max(e.respawned_at.saturating_add(policy.cooldown))
             };
-            ExitVerdict::Restart { slot: i, attempt: e.window_n, not_before: e.not_before }
+            ExitVerdict::Restart { slot: i, attempt, not_before: e.not_before }
+        } else {
+            e.state = SupState::Down;
+            e.recorded = false;
+            ExitVerdict::GiveUp { slot: i, restarts: e.restarts }
         }
     }
 

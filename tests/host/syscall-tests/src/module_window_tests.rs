@@ -44,7 +44,7 @@ fn place(pt: usize, addr: usize, len: usize, prot: u64) -> i64 {
 #[test]
 fn the_window_is_where_kconfig_puts_it() {
     let (lo, hi) = win();
-    assert_eq!((lo, hi - lo), (azos_limits::LX_MODULE_WINDOW_BASE, azos_limits::LX_MODULE_WINDOW_SIZE));
+    assert_eq!((lo, hi - lo), (azos_limits::AZ_MODULE_WINDOW_BASE, azos_limits::AZ_MODULE_WINDOW_SIZE));
     assert!(crate::module_window::contains(lo, hi) && !crate::module_window::contains(lo - PAGE_SIZE, hi));
     assert!(lo % PAGE_SIZE == 0 && hi > lo);
     assert!(hi - azos_mm::vmm::USER_GUARD_LIMIT <= 1 << 27);
@@ -123,14 +123,14 @@ fn without_a_module_token_the_placement_is_eperm() {
     assert_eq!(sys_mmap(lo as u64, PAGE_SIZE as u64, RW, 0, ANON, 0), 0x40_0000);
 }
 
-/// Out of frame budget: `NoMemory`, and the charge and the pages go back.
+/// Out of frame budget: `Quota`, and the charge and the pages go back.
 #[test]
-fn a_placement_over_budget_is_enomem_and_maps_nothing() {
+fn placement_over_budget_maps_nothing() {
     let _g = serial();
     let pt = fresh();
     let (lo, _) = win();
     azos_sched::shim_set_page_limit(1);
-    assert_eq!(place(pt, lo, 2 * PAGE_SIZE, RW), -(azos_abi::error::Status::NoMemory as i64));
+    assert_eq!(place(pt, lo, 2 * PAGE_SIZE, RW), -(azos_abi::error::Status::Quota as i64));
     assert!(azos_mm::vmm::translate_user(pt, lo, false).is_none());
     assert_eq!(place(pt, lo, PAGE_SIZE, RW), lo as i64, "the refused charge was given back");
     azos_sched::shim_set_page_limit(0);

@@ -148,7 +148,7 @@ pub mod socket;
 
 // The real, callable surface `handlers.rs` uses at the crate root.
 pub use socket::{
-    socket_bind, socket_listen_bound, socket_create_owned, socket_accept_owned, socket_open,
+    socket_bind, socket_listen_bound, socket_listen_bound_backlog, socket_create_owned, socket_accept_owned, socket_open,
     socket_send, socket_recv, socket_close, socket_owner, socket_move_owner, socket_give_back, OwnerMove, SockAddr, MAX_SOCKETS,
     SOCK_OWNER_KERNEL,
 };
@@ -184,7 +184,7 @@ pub fn shim_arm_net_poll(armed: bool) {
 pub fn shim_net_polls() -> Option<u64> {
     *NET_POLLS.lock().unwrap_or_else(|e| e.into_inner())
 }
-pub fn net_set_ip(_ip: [u8; 4], _mask: [u8; 4], _gw: [u8; 4]) {
+pub fn net_set_ip(_ip: [u8; 4], _mask: [u8; 4], _gw: [u8; 4]) -> bool {
     todo!("NIC stand-in: not reached by any test in this crate")
 }
 /// Default-route stand-in (ip.rs routes off-subnet traffic via the gateway).
@@ -212,7 +212,15 @@ pub fn net_get_mask() -> [u8; 4] {
     shim_fwd::hit("net_get_mask".into(), |f| f.mask)
 }
 
-pub use azos_crypto::rng::fill_any as net_random_fill;
+/// Socket syscall tests run with a seeded network source.
+pub fn net_random_fill(buf: &mut [u8]) -> bool {
+    use azos_crypto::{entropy::SEED_BYTES, rng::Rng};
+    static RNG: Rng = Rng::new();
+    static SEED: std::sync::Once = std::sync::Once::new();
+    SEED.call_once(|| RNG.mix(None, &[0x5A; SEED_BYTES], SEED_BYTES));
+    RNG.draw(None, buf, false)
+}
+pub fn net_random_installed() -> bool { true }
 
 /// An armed recorder for the NIC queries the info syscalls forward to.
 /// Unarmed, each is the NIC stand-in's `todo!()` exactly as before, so a

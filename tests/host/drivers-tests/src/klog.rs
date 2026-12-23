@@ -127,11 +127,12 @@ fn a_fragment_and_a_missing_module_have_their_marks() {
 
 #[test]
 fn parse_refuses_what_line_never_writes() {
-    for bad in [&b""[..], b"x 1 0 I m msg", b"1 2 300 I m msg", b"1 2 0 Q m msg", b"1 2 0 I", b"1 2 0 Ixx m msg", b"-1 2 0 I m a"] {
+    for bad in [&b""[..], b"x 1 0 I m msg", b"1 2 70000 I m msg", b"1 2 0 Q m msg", b"1 2 0 I", b"1 2 0 Ixx m msg", b"-1 2 0 I m a"] {
         assert!(parse(bad).is_none(), "{:?}", String::from_utf8_lossy(bad));
     }
     // A message with spaces is whole: splitn(6) keeps the rest.
     assert_eq!(parse(b"1 2 0 W m a b  c").unwrap().msg, b"a b  c");
+    assert_eq!(parse(b"1 2 300 I m msg").unwrap().cpu, 300);
 }
 
 #[test]

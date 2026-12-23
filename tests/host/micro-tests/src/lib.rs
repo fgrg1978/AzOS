@@ -50,6 +50,17 @@ mod pmp {
     }
 
     #[test]
+    fn write_without_read_refused() {
+        for size in [4, 8, 4096, 0x300] {
+            assert!(region(BASE, size, W, 2).is_none(), "R=0 W=1 is reserved: {size}");
+            assert!(region(BASE, size, W | X, 2).is_none());
+        }
+        assert!(region(BASE, 4096, R | W, 2).is_some());
+        assert!(region(BASE, 4096, X, 2).is_some(), "execute-only is legal");
+        assert!(region(BASE, 4096, 0, 2).is_some(), "a deny entry is legal");
+    }
+
+    #[test]
     fn no_entry_sets_the_lock_bit() {
         for (base, size) in [(BASE, 4096), (BASE + 4, 12), (BASE, 4)] {
             for e in region(base, size, R | W | X, 2).unwrap().entries() {
@@ -156,6 +167,260 @@ mod domains {
     }
 }
 
+/// The matching rule of the privileged spec for a U or S mode access: the lowest matching entry decides, and no match is a fault.
+#[cfg(test)]
+mod pmpsim {
+    use azos_micro::pmp_core::PmpEntry;
+
+    pub struct Table {
+        cfg: Vec<u8>,
+        addr: Vec<usize>,
+    }
+
+    impl Table {
+        pub fn new(cfg: Vec<u8>, addr: Vec<usize>) -> Self {
+            Self { cfg, addr }
+        }
+
+        pub fn from_entries(e: &[PmpEntry]) -> Self {
+            Self::new(e.iter().map(|x| x.cfg).collect(), e.iter().map(|x| x.addr).collect())
+        }
+
+        pub fn hit(&self, a: usize) -> Option<usize> {
+            (0..self.cfg.len()).find(|&i| {
+                let v = self.addr[i];
+                match (self.cfg[i] >> 3) & 3 {
+                    1 => {
+                        let lo = if i == 0 { 0 } else { self.addr[i - 1] << 2 };
+                        lo <= a && a < v << 2
+                    }
+                    2 => a >> 2 == v,
+                    3 => {
+                        let t = v.trailing_ones();
+                        let base = (v & !((1usize << t) - 1)) << 2;
+                        base <= a && a - base < 1usize << (t + 3)
+                    }
+                    _ => false,
+                }
+            })
+        }
+
+        pub fn allows(&self, a: usize, need: u8) -> bool {
+            self.hit(a).is_some_and(|i| self.cfg[i] & need == need)
+        }
+    }
+}
+
+#[cfg(test)]
+mod probing {
+    use azos_micro::domain::*;
+    use azos_micro::pmp_core::*;
+
+    const LOCKED_NAPOT_RWX: u8 = 0x80 | 0x18 | R | W | X;
+    const LOCKED_NAPOT_DENY: u8 = 0x80 | 0x18;
+    const LOCKED_TOR_DENY: u8 = 0x80 | 0x08;
+    const FREE: u8 = 0;
+
+    fn anon(base: usize, size: usize) -> Region {
+        Region { base, size, perm: R | W, kind: Kind::Anon }
+    }
+
+    #[test]
+    fn nothing_locked_leaves_all() {
+        let p = probe(&[FREE; 16]);
+        assert_eq!((p.implemented, p.first_free, p.free()), (16, 0, 16));
+        assert!(!p.locked_grant);
+    }
+
+    #[test]
+    fn table_starts_after_last_lock() {
+        let mut c = [FREE; 16];
+        c[1] = LOCKED_NAPOT_DENY;
+        c[4] = LOCKED_NAPOT_DENY;
+        let p = probe(&c);
+        assert_eq!(p.first_free, 5, "entries 0, 2, 3 stay unused, they sit below a locked one");
+        assert_eq!(p.free(), 11);
+    }
+
+    #[test]
+    fn locked_tor_freezes_below() {
+        let p = probe(&[FREE, LOCKED_TOR_DENY, FREE, FREE]);
+        assert_eq!(p.first_free, 2);
+        assert_eq!(p.free(), 2, "counting locked bytes alone would say 3");
+    }
+
+    #[test]
+    fn locked_rights_are_flagged() {
+        assert!(probe(&[LOCKED_NAPOT_RWX, FREE]).locked_grant);
+        assert!(!probe(&[LOCKED_NAPOT_DENY, FREE]).locked_grant, "a locked deny only narrows");
+        assert!(!probe(&[0x80 | R | W, FREE]).locked_grant, "a locked entry that is off matches nothing");
+        assert!(!probe(&[R | W | X | 0x18, FREE]).locked_grant, "unlocked entries do not bind M-mode");
+    }
+
+    #[test]
+    fn budget_follows_the_probe() {
+        assert_eq!(task_budget(16, 2, 8), Some(8), "capped by the Kconfig ceiling");
+        assert_eq!(task_budget(6, 2, 8), Some(4));
+        assert_eq!(task_budget(2, 2, 8), None);
+        assert_eq!(task_budget(1, 2, 8), None);
+    }
+
+    #[test]
+    fn oversize_domain_refused() {
+        let mut c = [FREE; 16];
+        for e in c.iter_mut().take(8) {
+            *e = LOCKED_NAPOT_DENY;
+        }
+        let p = probe(&c);
+        let budget = task_budget(p.free(), 2, 8).unwrap();
+        assert_eq!(budget, 6);
+        let mut d = Domain::new(budget, 2);
+        for i in 0..3 {
+            d.add(anon(0x1000 + i * 0x1000, 0x300)).unwrap();
+        }
+        assert_eq!(d.entries_used(), 6);
+        assert_eq!(d.add(anon(0x9000, 0x300)), Err(DomainError::NoEntries));
+        let mut fixed = Domain::new(8, 2);
+        for i in 0..4 {
+            fixed.add(anon(0x1000 + i * 0x1000, 0x300)).unwrap();
+        }
+        assert_eq!(fixed.entries_used(), 8, "a fixed eight would have accepted it");
+    }
+
+    #[test]
+    fn full_lock_leaves_none() {
+        let p = probe(&[LOCKED_NAPOT_DENY; 16]);
+        assert_eq!(p.free(), 0);
+        assert_eq!(task_budget(p.free(), 2, 8), None);
+    }
+}
+
+#[cfg(test)]
+mod reach {
+    use crate::pmpsim::Table;
+    use azos_micro::domain::*;
+    use azos_micro::pmp_core::{PmpEntry, R, W};
+
+    const UART: usize = 0x1000_0000;
+
+    fn table(with_uart: bool) -> Table {
+        let mut d = Domain::new(8, 2);
+        d.add(Region { base: 0x8000_1000, size: 0x300, perm: R | W, kind: Kind::Anon }).unwrap();
+        if with_uart {
+            d.add(Region { base: UART, size: 0x100, perm: R | W, kind: Kind::Phys }).unwrap();
+        }
+        let mut out = [PmpEntry::OFF; 8];
+        let n = d.encode(&mut out);
+        Table::from_entries(&out[..n])
+    }
+
+    #[test]
+    fn uart_reachable_from_its_domain() {
+        let t = table(true);
+        assert!(t.allows(UART, R | W));
+        assert!(t.allows(UART + 0xff, W));
+        assert!(!t.allows(UART + 0x100, R), "one byte past the window");
+        assert!(!t.allows(UART - 4, R));
+    }
+
+    #[test]
+    fn uart_unreachable_without_it() {
+        assert!(!table(false).allows(UART, R));
+    }
+
+    #[test]
+    fn tor_pair_exact_range() {
+        let t = table(false);
+        assert!(t.allows(0x8000_1000, R) && t.allows(0x8000_12fc, W));
+        assert!(!t.allows(0x8000_1300, R));
+        assert!(!t.allows(0x8000_0ffc, R));
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../../arch/riscv/src/ext/pmp.rs"]
+mod bigpmp;
+
+#[cfg(test)]
+mod big_table {
+    use crate::pmpsim::Table;
+    use crate::bigpmp::*;
+    use azos_micro::pmp_core::{self, R, W, X};
+
+    const FW: usize = 0x8020_0000;
+    const KE: usize = 0x8040_0000;
+    const HS: usize = 0x8100_0000;
+    const HSZ: usize = 0x0100_0000;
+    const UART: usize = 0x1000_0000;
+    const PLIC: usize = 0x0c00_0000;
+
+    /// The table `pmp_configure` programs: the rows, then a TOR deny-all to the top of the address space.
+    fn table() -> Table {
+        let rows = pmp_regions(FW, KE, HS, HSZ);
+        assert_eq!(rows.len(), N_PMP_REGIONS);
+        let mut cfg: Vec<u8> = rows.iter().map(|r| r.cfg_byte()).collect();
+        let mut addr: Vec<usize> = rows.iter().map(|r| r.tor_addr()).collect();
+        cfg.push((PmpMode::Tor as u8) << 3);
+        addr.push(usize::MAX >> 2);
+        Table::new(cfg, addr)
+    }
+
+    #[test]
+    fn rows_keep_their_rights() {
+        let t = table();
+        assert!(t.allows(FW - 4, R) && !t.allows(FW - 4, W), "firmware read-only");
+        assert!(t.allows(FW, X) && !t.allows(FW, W), "kernel text");
+        assert!(t.allows(KE, W) && !t.allows(KE, X), "kernel data");
+        assert!(t.allows(HS, R | W | X), "RT heap");
+        assert!(t.allows(HS + HSZ / 2, W) && !t.allows(HS + HSZ / 2, X), "ML heap is not executable");
+        assert!(!t.allows(HS + HSZ, R), "past the heap");
+        assert!(!t.allows(0xf000_0000, R), "stray address");
+    }
+
+    #[test]
+    fn row_zero_shadows_mmio() {
+        let t = table();
+        for dev in [UART, PLIC] {
+            assert_eq!(t.hit(dev), Some(0), "the firmware row starts at 0 and wins");
+            assert!(t.allows(dev, R));
+            assert!(!t.allows(dev, W), "a device write is denied");
+        }
+    }
+
+    #[test]
+    fn mmio_row_matches_nothing() {
+        let t = table();
+        let mmio_row = 5;
+        for a in (0..0x2000_0000usize).step_by(0x10_0000).chain([HS, HS + HSZ, usize::MAX - 3]) {
+            assert_ne!(t.hit(a), Some(mmio_row), "{a:#x}");
+        }
+    }
+
+    #[test]
+    fn no_write_only_row() {
+        for r in pmp_regions(FW, KE, HS, HSZ) {
+            assert_ne!(r.cfg_byte() & 3, 2, "{}", r.name);
+            assert_eq!(r.cfg_byte(), r.perm.cfg_with_mode(r.mode, r.locked), "{}", r.name);
+        }
+        for perm in [PmpPerm::NONE, PmpPerm::RO, PmpPerm::RW, PmpPerm::RX, PmpPerm::RWX, PmpPerm::MMIO] {
+            assert_ne!(perm.cfg_with_mode(PmpMode::Off, false) & 3, 2);
+        }
+        assert_eq!(PmpMode::Na4 as u8, 2);
+    }
+
+    #[test]
+    fn encodings_match_micro() {
+        let row = PmpRegion { name: "x", base: 0x8000_0000, size: 4096, perm: PmpPerm::RW, mode: PmpMode::Napot, locked: false };
+        let m = pmp_core::region(row.base, row.size, R | W, 2).unwrap();
+        assert_eq!(m.entries()[0].cfg, row.cfg_byte());
+        assert_eq!(m.entries()[0].addr, row.napot_addr());
+        let tor = PmpRegion { size: 0x300, mode: PmpMode::Tor, ..row };
+        let m = pmp_core::region(tor.base + 0x100, 0x300, R | W, 2).unwrap();
+        assert_eq!(m.entries()[1].addr, PmpRegion { base: tor.base + 0x100, ..tor }.tor_addr());
+        assert_eq!(m.entries()[1].cfg, tor.cfg_byte());
+    }
+}
+
 #[cfg(test)]
 mod grants {
     use azos_micro::grant::Grants;
@@ -229,10 +494,10 @@ mod captable {
         assert_eq!(t.resolve(h, ty::SHM, CapPerms::READ), Err(CapError::WrongKind));
         assert_eq!(t.resolve(h, ty::ENDPOINT, CapPerms::RW_DELEGATE), Err(CapError::MissingPerms));
         // Stale beats everything: a wrong generation says nothing about kind.
-        let forged = CapHandle::pack(ty::SHM, 99, h.slot());
+        let forged = CapHandle::pack_checked(ty::SHM, 99, h.slot()).expect("handle fields fit");
         assert_eq!(t.resolve(forged, ty::ENDPOINT, CapPerms::NONE), Err(CapError::Stale));
-        assert_eq!(t.resolve(CapHandle::from_raw(0), ty::ENDPOINT, CapPerms::NONE), Err(CapError::Stale));
-        let far = CapHandle::pack(ty::ENDPOINT, 1, 300);
+        assert_eq!(t.resolve(azos_abi::cap::CAP_NULL, ty::ENDPOINT, CapPerms::NONE), Err(CapError::Stale));
+        let far = CapHandle::pack_checked(ty::ENDPOINT, 1, 300).expect("handle fields fit");
         assert_eq!(t.resolve(far, ty::ENDPOINT, CapPerms::NONE), Err(CapError::Stale), "slot past the table");
     }
 
@@ -264,7 +529,7 @@ mod captable {
             t.close(h).unwrap();
             last = h;
         }
-        assert_eq!(last.generation(), CapHandle::MAX_GENERATION);
+        assert_eq!(last.generation(), u32::from(CapHandle::MAX_GENERATION));
         let again = t.install(ty::MMIO, CapPerms::READ, 7).unwrap();
         assert_eq!(again.generation(), 1, "generation 0 is never issued");
         assert_eq!(t.resolve(last, ty::MMIO, CapPerms::READ), Err(CapError::Stale));

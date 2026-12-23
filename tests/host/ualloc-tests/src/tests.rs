@@ -1,8 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 use crate::model::*;
-use azos_ualloc::engine::{Config, Fault, Heap, SeedStatus, HDR, SLOT};
+use azos_ualloc::engine::{Config, Fault, Heap, SeedStatus, HDR, MAX_SMALL, SLOT};
 use std::collections::BTreeMap;
+
+#[path = "checksum.rs"]
+mod checksum;
+#[path = "table.rs"]
+mod table;
+#[path = "lock.rs"]
+mod lock;
+#[path = "tcache.rs"]
+mod tcache;
+
+/// Needs a mapping of its own: more than the largest slot.
+pub const LARGE_SIZE: usize = MAX_SMALL + 8 * 1024;
 
 fn fill(p: *mut u8, n: usize, v: u8) {
     // SAFETY: the tests only touch memory they allocated.
@@ -125,7 +137,7 @@ fn double_free_of_an_aligned_chunk_without_quarantine() {
 #[test]
 fn double_free_of_a_large_allocation() {
     let mut h = heap(plain(), Some(3));
-    let p = h.alloc(10000, 8);
+    let p = h.alloc(LARGE_SIZE, 8);
     free(&mut h, p);
     // Unmapped and never mapped again: not a chunk of this heap any more.
     assert!(is(fault_of(|| free(&mut h, p)), Fault::InvalidFree));
@@ -168,9 +180,10 @@ fn an_overflow_that_reaches_only_the_checksum_field_is_caught() {
 fn underflow_into_own_header() {
     let mut h = heap(plain(), Some(5));
     let a = h.alloc(48, 8);
-    poke(a as usize - 1, 0);
+    // The low tag bit is always set; clearing it always changes the header.
+    poke(a as usize - 4, 0);
     assert!(is(fault_of(|| free(&mut h, a)), Fault::HeaderCorrupt));
-    let b = h.alloc(10000, 8);
+    let b = h.alloc(LARGE_SIZE, 8);
     poke(b as usize - 16, 0xee);
     assert!(is(fault_of(|| free(&mut h, b)), Fault::HeaderCorrupt), "large chunks too");
 }
@@ -460,7 +473,7 @@ fn seed_required_faults_without_entropy() {
 #[test]
 fn large_allocations_sit_between_guard_pages() {
     let mut h = heap(plain(), Some(1));
-    for size in [2100usize, 3000, 4080, 4081, 5000, 8176, 8192, 100_000] {
+    for size in [MAX_SMALL - HDR + 1, 36_848, 36_849, LARGE_SIZE, 65_520, 65_521, 100_000] {
         let p = h.alloc(size, 8) as usize;
         let &(base, len) = h.sys().mapped.last().unwrap();
         assert!(h.sys().guard_pages.contains(&(base - PAGE)) && h.sys().guard_pages.contains(&(base + len)));
@@ -476,10 +489,10 @@ fn large_placement_is_random_inside_the_pages() {
     let mut offs = std::collections::BTreeSet::new();
     for seed in 1..=8 {
         let mut h = heap(hardened(), Some(seed));
-        let p = h.alloc(5000, 64) as usize;
+        let p = h.alloc(LARGE_SIZE, 64) as usize;
         let &(base, len) = h.sys().mapped.last().unwrap();
         assert_eq!(p % 64, 0);
-        assert!(p - 16 >= base && p + 5000 <= base + len);
+        assert!(p - 16 >= base && p + LARGE_SIZE <= base + len);
         offs.insert(p - base);
     }
     assert!(offs.len() >= 4, "{offs:?}");
@@ -506,19 +519,10 @@ fn freeing_a_large_allocation_unmaps_exactly_what_was_mapped() {
 }
 
 #[test]
-fn full_table_and_refused_maps_fail_the_allocation() {
-    let mut h: Heap<Model, 2, 4> = Heap::new(Model::new(Some(1)), plain());
-    assert!(!h.alloc(8, 8).is_null());
-    assert!(!h.alloc(100, 8).is_null());
-    assert!(h.alloc(500, 8).is_null(), "a third class needs a third mapping");
-    assert!(h.alloc(5000, 8).is_null());
-    assert_eq!(h.sys().mapped.len(), h.sys().unmapped.len() + 2, "the refused ones were given back");
-    // Existing classes still work.
-    assert!(!h.alloc(8, 8).is_null());
-
+fn refused_maps_fail_alloc() {
     let mut h = heap(plain(), Some(1));
     h.sys().map_budget = 0;
-    assert!(h.alloc(8, 8).is_null() && h.alloc(8000, 8).is_null());
+    assert!(h.alloc(8, 8).is_null() && h.alloc(LARGE_SIZE, 8).is_null());
     h.sys().map_budget = usize::MAX;
     assert!(!h.alloc(8, 8).is_null());
 }
@@ -537,14 +541,16 @@ impl Rng {
 }
 
 fn workload(cfg: Config, seed: u64) {
-    let mut h: Big = Heap::new(Model::new(Some(seed)), cfg);
+    let mut model = Model::new(Some(seed));
+    model.release = true;
+    let mut h: Big = Heap::new(model, cfg);
     let mut rng = Rng(seed | 1);
     let mut live: Vec<(usize, usize, u8)> = vec![];
     let mut spans: BTreeMap<usize, usize> = BTreeMap::new();
     for step in 0..40_000usize {
         if live.len() < 400 && (live.is_empty() || rng.below(100) < 55) {
             let size = match rng.below(20) {
-                0 => 2000 + rng.below(20_000),
+                0 => 2000 + rng.below(60_000),
                 1..=3 => 200 + rng.below(1800),
                 _ => rng.below(200),
             };

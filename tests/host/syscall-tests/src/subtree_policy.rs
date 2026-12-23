@@ -6,7 +6,7 @@
 use super::harness::serial;
 use crate::ipc_handlers::*;
 use azos_abi::error::Status;
-use azos_abi::syscall_nr::{SHM_CREATE_CLONE, SHM_CREATE_SRC_SHIFT};
+use azos_abi::syscall_nr::SHM_CREATE_CLONE;
 use azos_decision::{Rule, Verdict};
 use azos_sched::domain::{self, Create, Key};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -44,21 +44,29 @@ const SCHED: &str = "[class.best_effort]\ncpu_budget_min_pct = 5\npolicy = \"fai
 /// `.ELF` name) on purpose: it holds `transfer` on endpoints it does not serve,
 /// which the neverallow rule `endpoint-grant-transfer-server-only` refuses a
 /// ring-3 row, and the lookup under test does not depend on the row's ring.
+/// `SECRET.ELF` is `nodump` and of trust class 7, for the exec tests below, and `autorun` is what the autorun loader joins to an
+/// image's own row.
+/// And the clock's TAI-UTC table (`clock_guards`).
 const CAPS: &str = "format = 1\n\
 [peer.gateway]\nnodes = [23]\nnoise_pk = [\"1717171717171717171717171717171717171717171717171717171717171717\"]\n\
 [task.JOBS.ELF]\ncaps = []\n\
 [task.CAPPED.ELF]\ncaps = []\n\
 [task.PLAIN.ELF]\ncaps = []\n\
+[task.FLIGHT.ELF]\nperiod_us = 10000\nstale_after_us = 50000\nsafe_op = \"Safe\"\ncaps = [\n  { kind = \"endpoint\", target = \"i2c.1.0x50\", perm = \"w\", class = \"actuator\" },\n  { kind = \"endpoint\", target = \"i2c.2.0x52\", perm = \"w\", class = \"actuator\" },\n]\n\
 [task.MOTORDRV.ELF]\ncaps = []\nplace = \"ring3\"\ncall_budget_us = 900\n\
 [task.HOSRV.ELF]\ncaps = [\n  { kind = \"endpoint\", target = \"endpoint.ho_term\", perm = \"rw\", transfer = true },\n]\n\
 [task.HOOTHER.ELF]\ncaps = [\n  { kind = \"endpoint\", target = \"endpoint.ho_other\", perm = \"r\" },\n]\n\
 [task.HOJOB.ELF]\nreceives = [\"ho_term\"]\ncaps = []\n\
 [task.HODIR.ELF]\nreceives_dir = true\ncaps = []\n\
 [task.HOGATE]\ncaps = [\n  { kind = \"endpoint\", target = \"endpoint.ho_login\", perm = \"w\", transfer = true },\n  { kind = \"endpoint\", target = \"endpoint.ho_term\", perm = \"w\", transfer = true },\n]\n\
+[task.SECRET.ELF]\nnodump = true\ntrust_class = 7\ncaps = []\n\
 [device.motor.0]\nmatch = \"dt:azos,motor0\"\ndriver = \"MOTORDRV.ELF\"\nsafe_state = \"brake\"\ncommit_ns = 400000\ncompensate = \"stop\"\n\
+[task.autorun]\nnodump = true\nsecurity_boundary = true\ntime_protection = true\ncaps = []\n\
+[policy.autorunself]\ndomain = \"autorun\"\ncreate_ports = false\n\
 [policy.jobsself]\ndomain = \"JOBS.ELF\"\ncreate_ports = false\n\
 [policy.jobstree]\ndomain = \"JOBS.ELF\"\nscope = \"subtree\"\ncreate_endpoints = false\n\
-[policy.capped]\ndomain = \"CAPPED.ELF\"\nscope = \"subtree\"\nmemobj_max_pages = 4\n";
+[policy.capped]\ndomain = \"CAPPED.ELF\"\nscope = \"subtree\"\nmemobj_max_pages = 4\n\
+[clock]\nleaps = [\"1435708800:36\", \"1483228800:37\"]\n";
 
 /// Install the topology above, once for the process (the slot is write-once).
 pub(super) fn topology() {
@@ -66,7 +74,11 @@ pub(super) fn topology() {
     ONCE.call_once(|| {
         azos_topology::init_with(|t| {
             azos_topology::parse_sched(SCHED.as_bytes(), t).expect("SCHED");
-            azos_topology::parse_caps(CAPS.as_bytes(), t).expect("CAPS");
+            let mut versioned = format!("format = \"1.{}\"\n{}", azos_topology::parser::CAPS_FORMAT_MINOR, &CAPS["format = 1\n".len()..]);
+            if azos_limits::SCHED_DOMAIN_SHARE {
+                versioned = versioned.replace("[task.autorun]\n", "[task.autorun]\ncpu_weight = 40\n");
+            }
+            azos_topology::parse_caps(versioned.leak().as_bytes(), t).expect("CAPS");
         })
         .expect("the test topology is admitted");
     });
@@ -215,7 +227,7 @@ fn install_policy_binds_the_rows_of_a_task_row_with_their_reach() {
 
 /// **A new image replaces what the previous one's rows bound, and nothing an
 /// ancestor or the floor imposes.** `install_policy` on a Domain that already
-/// has rows (a Linux `execve` into another row would be that) leaves it bound by
+/// has rows (a Linux `execve` into another row is that) leaves it bound by
 /// the new row only; its parent's `subtree` row and the limits folded into its
 /// floor stay.
 ///
@@ -250,6 +262,103 @@ fn a_second_install_replaces_its_own_rows_but_not_an_ancestors_or_the_floor() {
     assert!(refused(orphan, Create::Endpoint).is_some(), "the floor holds the ended parent's row");
     crate::families::install_policy(orphan, "PLAIN.ELF");
     assert!(refused(orphan, Create::Endpoint).is_some(), "a new image does not shed the floor");
+}
+
+/// An exec into a `nodump` row from a plain Domain: the Domain takes the mark, the measurement and the class, and keeps the mark
+/// when the next image's row does not say it.
+#[test]
+fn exec_marks_nodump_domain() {
+    let _g = serial();
+    topology();
+    let mut doms = Scene::default();
+    let d = doms.root();
+    doms.task_in(Some(d));
+    let tid = azos_sched::current_task_tid();
+
+    crate::families::install_image(tid, "PLAIN.ELF", &[1; 32]);
+    assert!(!domain::no_dump(d), "precondition: a plain Domain dumps");
+    assert!(!crate::families::same_trust(d, "SECRET.ELF"), "another class");
+    assert_eq!(crate::families::exec_keeps_trust(d, "SECRET.ELF"), !azos_limits::PREDICTOR_BARRIER_TRUST);
+
+    crate::families::install_exec(tid, "SECRET.ELF", &[2; 32]);
+    assert!(domain::no_dump(d));
+    assert_eq!(domain::measurement(d), Some([2; 32]), "a node key is the running image's");
+    assert_eq!(domain::trust_of(d), 7);
+    assert!(crate::families::exec_keeps_trust(d, "SECRET.ELF"));
+    assert!(domain::no_dump(doms.child(d)), "its children are born with it");
+
+    crate::families::install_exec(tid, "PLAIN.ELF", &[3; 32]);
+    assert!(domain::no_dump(d), "nothing clears it");
+}
+
+/// A parent with a subtree row execs into a row without one: its live child is still refused, by the handler too.
+#[test]
+fn exec_keeps_live_child_bound() {
+    let _g = serial();
+    topology();
+    let mut doms = Scene::default();
+    let jobs = doms.root();
+    doms.task_in(Some(jobs));
+    let tid = azos_sched::current_task_tid();
+    crate::families::install_image(tid, "JOBS.ELF", &[6; 32]);
+    let kid = doms.child(jobs);
+    crate::families::install_exec(tid, "PLAIN.ELF", &[7; 32]);
+    assert!(sys_endpoint_create_typed() > 0, "its new row says nothing of endpoints");
+    assert_eq!(refused(kid, Create::Endpoint), Some((0, kid)));
+    doms.task_in(Some(kid));
+    assert_eq!(sys_endpoint_create_typed(), eacces());
+}
+
+/// The autorun image runs under two rows, `autorun`'s capabilities and its own row's budget, and either one binds its Domain.
+/// Mutant `autorun-row-ignored`.
+#[test]
+fn autorun_joins_both_rows() {
+    let _g = serial();
+    topology();
+    let mut doms = Scene::default();
+    let d = doms.root();
+    doms.task_in(Some(d));
+    crate::families::install_autorun(azos_sched::current_task_tid(), "CAPPED.ELF", &[8; 32]);
+    assert!(refused(d, Create::MemObj(5)).is_some(), "its own row's");
+    assert_eq!(refused(d, Create::Port), Some((0, d)), "the `autorun` row's");
+    assert!(domain::no_dump(d));
+    assert_eq!(domain::measurement(d), Some([8; 32]));
+    let protects = azos_limits::TIME_PROTECTION || azos_limits::PREDICTOR_BARRIER_OPT_IN;
+    assert_eq!(domain::tp_group(d), if protects { d } else { domain::NONE });
+    // Mutant `autorun-share-ignored`.
+    let weight = domain::share_of(d).map(domain::cpu_share::weight_of);
+    assert_eq!(weight, azos_limits::SCHED_DOMAIN_SHARE.then_some(40), "no more CPU than the `autorun` row's");
+
+    let plain = doms.root();
+    doms.task_in(Some(plain));
+    crate::families::install_autorun(azos_sched::current_task_tid(), "SECRET.ELF", &[8; 32]);
+    assert_eq!(domain::trust_of(plain), 7, "the class is the image's own");
+}
+
+/// An exec stays in the CPU share it runs in, into its own row and into one that declares none. Mutant `exec-takes-row-share`.
+#[test]
+fn exec_keeps_share() {
+    let _g = serial();
+    topology();
+    let mut doms = Scene::default();
+    let jobs = doms.root();
+    crate::families::install_policy(jobs, "JOBS.ELF");
+    let kid = doms.child(jobs);
+    doms.task_in(Some(kid));
+    let tid = azos_sched::current_task_tid();
+    assert_eq!(refused(kid, Create::Port), None, "precondition: a `self` row does not reach a child");
+
+    let own = domain::set_cpu_weight(kid, 50).then(|| domain::share_of(kid)).flatten();
+    crate::families::install_exec(tid, "JOBS.ELF", &[4; 32]);
+    assert_eq!(refused(kid, Create::Port), Some((0, kid)), "it runs the row's image");
+    assert_eq!(domain::share_of(kid), own);
+    if azos_limits::SCHED_DOMAIN_SHARE {
+        assert!(own.is_some(), "precondition: a share of its own");
+        crate::families::install_exec(tid, "PLAIN.ELF", &[5; 32]);
+        assert_eq!(domain::share_of(kid), own, "a row that declares none is no way out of one");
+        crate::families::install_image(tid, "PLAIN.ELF", &[5; 32]);
+        assert_eq!(domain::share_of(kid), None, "a spawn's Domain starts with its row's");
+    }
 }
 
 /// **The three creation handlers answer `Denied` when the calling task's
@@ -292,16 +401,16 @@ fn the_creation_handlers_refuse_what_the_policy_forbids() {
     let under = doms.child(capped);
     for (label, dom) in [("the Domain", capped), ("a child", under)] {
         doms.task_in(Some(dom));
-        let small = sys_shm_create_typed(2, 1);
+        let small = sys_shm_create_typed(2, 1, 0);
         assert!(small > 0, "{label}: 2 pages, {small}");
-        assert!(sys_shm_create_typed(4, 1) > 0, "{label}: at the ceiling");
-        assert_eq!(sys_shm_create_typed(5, 1), eacces(), "{label}: above it");
-        let clone = |pages: u64| sys_shm_create_typed(pages, 1 | SHM_CREATE_CLONE | ((small as u64) << SHM_CREATE_SRC_SHIFT));
+        assert!(sys_shm_create_typed(4, 1, 0) > 0, "{label}: at the ceiling");
+        assert_eq!(sys_shm_create_typed(5, 1, 0), eacces(), "{label}: above it");
+        let clone = |pages: u64| sys_shm_create_typed(pages, 1 | SHM_CREATE_CLONE, small as u64);
         assert_eq!(clone(0), eacces(), "{label}: a clone that does not state its size is the largest object");
         assert!(clone(2) > 0, "{label}: a clone that states a size within the ceiling");
     }
     doms.task_in(None);
-    assert!(sys_shm_create_typed(64, 1) > 0, "a task in no Domain is not capped");
+    assert!(sys_shm_create_typed(64, 1, 0) > 0, "a task in no Domain is not capped");
 }
 
 /// **A refusal leaves a `subtree-policy` record naming the Domain whose limit

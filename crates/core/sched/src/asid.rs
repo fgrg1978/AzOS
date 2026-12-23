@@ -7,6 +7,8 @@ use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 use azos_arch::{ArchPlatform, Cpu, Interrupts, ARCH};
 use azos_arch_api::tlb_gen;
+use azos_percpu::CpuMask;
+use azos_sync::lockdep::OrderClass;
 
 use crate::task::Task;
 
@@ -25,6 +27,7 @@ static ASID_ROLLOVERS: AtomicU32 = AtomicU32::new(0);
 
 /// Interrupts stay masked. The switch path takes this with them already off, so a preempted holder would spin forever on its own hart.
 static LOCK: AtomicBool = AtomicBool::new(false);
+static ORDER: OrderClass = OrderClass::raw();
 
 const NSLOTS: usize = if RETAIN { 1usize << azos_limits::ASID_BITS } else { 1 };
 
@@ -50,10 +53,6 @@ pub fn asid_rollovers() -> u32 {
     ASID_ROLLOVERS.load(Ordering::Relaxed)
 }
 
-pub fn generation() -> u32 {
-    GEN.load(Ordering::Acquire)
-}
-
 #[inline]
 pub fn retaining() -> bool {
     RETAIN && ASID_MAX.load(Ordering::Relaxed) != 0
@@ -61,6 +60,7 @@ pub fn retaining() -> bool {
 
 fn lock() -> azos_arch_api::InterruptState {
     let irq = ARCH.disable_all();
+    ORDER.acquire(&LOCK);
     while LOCK.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
         core::hint::spin_loop();
     }
@@ -68,6 +68,7 @@ fn lock() -> azos_arch_api::InterruptState {
 }
 
 fn unlock(irq: azos_arch_api::InterruptState) {
+    ORDER.release(&LOCK);
     LOCK.store(false, Ordering::Release);
     ARCH.restore(irq);
 }
@@ -93,11 +94,16 @@ fn record_slot(a: u16, word: usize) {
 /// Runtime canary `asid-per-thread`: a re-tag takes a fresh ASID per thread.
 pub static CANARY_ASID_PER_THREAD: AtomicBool = AtomicBool::new(false);
 
+/// Runtime canary `entry-root-as-handed`: a first entry to user mode loads the root word it was handed.
+pub static CANARY_ROOT_AS_HANDED: AtomicBool = AtomicBool::new(false);
+
 /// `key` 0 means no address space. `adopt` reuses the space's ASID this generation. A full table rolls over.
-fn alloc(key: usize, adopt: bool, word_of: impl Fn(u16) -> usize) -> usize {
+/// Answers the word and the generation it owns its ASID in, both read under the lock: a hart that enters the word as of a later one
+/// keeps this space's translations under an ASID that is another's by then.
+fn alloc(key: usize, adopt: bool, word_of: impl Fn(u16) -> usize) -> (usize, u32) {
     let max = ASID_MAX.load(Ordering::Relaxed);
     if max == 0 {
-        return word_of(0);
+        return (word_of(0), GEN.load(Ordering::Acquire));
     }
     let irq = lock();
     let rec = tlb_gen::SPACE_RECORD && key != 0;
@@ -106,8 +112,9 @@ fn alloc(key: usize, adopt: bool, word_of: impl Fn(u16) -> usize) -> usize {
         if a != 0 {
             let word = word_of(a);
             record_slot(a, word);
+            let g = GEN.load(Ordering::Relaxed);
             unlock(irq);
-            return word;
+            return (word, g);
         }
     }
     let mut a = NEXT_ASID.load(Ordering::Relaxed);
@@ -124,8 +131,9 @@ fn alloc(key: usize, adopt: bool, word_of: impl Fn(u16) -> usize) -> usize {
     NEXT_ASID.store(a.wrapping_add(1), Ordering::Relaxed);
     let word = word_of(a);
     record_slot(a, word);
+    let g = GEN.load(Ordering::Relaxed);
     unlock(irq);
-    word
+    (word, g)
 }
 
 pub fn asid_max() -> u16 {
@@ -141,14 +149,15 @@ pub fn force_rollover_next() {
 }
 
 pub fn new_root_word(root_phys: usize) -> usize {
-    alloc(root_phys >> 12, false, |a| ARCH.user_root_word(root_phys, a))
+    alloc(root_phys >> 12, false, |a| ARCH.user_root_word(root_phys, a)).0
 }
 
-/// Keeps `word` while it still owns its ASID this generation. Otherwise re-tags to the space's ASID.
-pub fn switch_word(word: usize) -> usize {
+/// Keeps `word` while it still owns its ASID this generation. Otherwise re-tags to the space's ASID. Answers the generation too ([`alloc`]).
+pub fn switch_word(word: usize) -> (usize, u32) {
     let a = ARCH.user_root_asid(word);
-    if owns(a, word, GEN.load(Ordering::Acquire)) {
-        return word;
+    let g = GEN.load(Ordering::Acquire);
+    if owns(a, word, g) {
+        return (word, g);
     }
     alloc(ARCH.user_root_frame(word), true, |na| ARCH.user_root_with_asid(word, na))
 }
@@ -181,11 +190,8 @@ pub fn install_exec_root(word: usize) -> usize {
     let irq = ARCH.disable_all();
     let w = if tracked {
         let h = ARCH.hart_id();
-        let mut w = word;
-        let mut g = GEN.load(Ordering::Acquire);
-        if !owns(ARCH.user_root_asid(w), w, g) {
-            w = switch_word(w);
-            g = generation();
+        let (w, g) = switch_word(word);
+        if w != word {
             crate::scheduler::set_current_task_satp(w as u64);
         }
         // Note the hart before install. Install flushes this hart and drops it from the scheme.
@@ -201,8 +207,38 @@ pub fn install_exec_root(word: usize) -> usize {
         ARCH.install_user_root_local(word);
         word
     };
+    // An exec makes no switch, and the row it entered may just have asked for the protection a switch gives.
+    if let Some(domain) = crate::scheduler::current_domain() {
+        use crate::timeprot as tp;
+        if tp::armed() {
+            tp_protect(domain);
+        }
+        // percpu-hint: interrupts are masked
+        if let Some((prev, next)) = tp::switch_in(&tp::LAST_USER, tp::POLICY, crate::smp::current_cpu_id(), true, domain) {
+            run_barrier(prev, next);
+        }
+    }
     ARCH.restore(irq);
     w
+}
+
+/// The root of the current task's first entry to user mode, loaded on this CPU under the ASID its space owns now
+/// ([`crate::root_entry::settle`]). Interrupts stay off for the entry to finish.
+pub fn enter_user_root(word: usize) -> usize {
+    if azos_limits::CANARY_RUNTIME && CANARY_ROOT_AS_HANDED.load(Ordering::Relaxed) {
+        return word;
+    }
+    crate::root_entry::settle(word, || { let _ = ARCH.disable_all(); }, install_exec_root)
+}
+
+/// This CPU leaves the root of the current task, which ends, for the kernel's. Its slot names the kernel root already.
+/// `published`: [`ArchPlatform::exit_root_published`].
+pub fn leave_user_root(published: usize) {
+    crate::root_entry::leave(
+        || ARCH.disable_all(),
+        || ARCH.leave_user_root_local(crate::kernel_task_satp() as usize, published),
+        |irq| ARCH.restore(irq),
+    );
 }
 
 /// Values of `tlb_gen::AZOS_TLB_SWITCH_FLUSH`.
@@ -220,6 +256,7 @@ pub unsafe fn prepare_switch(next: *mut Task) {
     crate::pac::switch_in();
     // RV_SSQOSID tag. Independent of the TLB scheme, so it runs even when `TLB_RETAIN` is off.
     qos_switch_in(&*next);
+    barrier_switch_in(&*next);
     tp_switch_in(&*next);
     if !RETAIN {
         // Every writer of the flush word is under `TLB_RETAIN`, so it stays "flush when the root changes".
@@ -233,7 +270,7 @@ pub unsafe fn prepare_switch(next: *mut Task) {
     if word == t.tlb_memo_word
         && g == t.tlb_memo_gen
         && h < tlb_gen::HARTS
-        && (t.tlb_memo_harts >> h) & 1 != 0
+        && t.tlb_memo_harts.test(h)
     {
         // Publish, with its fence, before reading the hart's generation.
         ARCH.publish_user_root(word as usize);
@@ -262,6 +299,39 @@ fn qos_retag(next: &Task) {
     let want = crate::domain::partition_of(next.domain());
     // percpu-hint: the switch path: interrupts are off
     crate::qos::TAGS.retag(crate::smp::current_cpu_id(), want, |p| ARCH.set_qos_tag(p));
+}
+
+#[inline(always)]
+fn barrier_switch_in(next: &Task) {
+    use crate::timeprot as tp;
+    if tp::POLICY == tp::Policy::Never {
+        return;
+    }
+    // percpu-hint: the switch path: interrupts are off
+    let cpu = crate::smp::current_cpu_id();
+    if let Some((prev, to)) = tp::switch_in(&tp::LAST_USER, tp::POLICY, cpu, tp::runs_user_code(next.task_satp, crate::kernel_task_satp()), next.domain()) {
+        run_barrier(prev, to);
+    }
+}
+
+/// The first entry of a task to user mode does not go through `prepare_switch`: the hart's held Domain is brought up to date and the barrier owed runs, with interrupts left off for the entry to finish.
+pub fn enter_user_barrier() {
+    use crate::timeprot as tp;
+    if tp::POLICY == tp::Policy::Never {
+        return;
+    }
+    let _ = ARCH.disable_all();
+    let domain = crate::scheduler::current_domain().unwrap_or(crate::domain::NONE);
+    // percpu-hint: interrupts were just masked
+    let cpu = crate::smp::current_cpu_id();
+    if let Some((prev, next)) = tp::switch_in(&tp::LAST_USER, tp::POLICY, cpu, true, domain) {
+        run_barrier(prev, next);
+    }
+}
+
+#[inline(never)]
+fn run_barrier(prev: crate::timeprot::Ctx, next: crate::timeprot::Ctx) {
+    crate::timeprot::barrier(prev, next, |m| ARCH.time_protect_into(m, next.domain));
 }
 
 #[inline(always)]
@@ -301,6 +371,9 @@ fn enter_flush(h: usize, prev: u32) {
     tlb_gen::set_switch_flush_word(h, if flush { ALWAYS } else { KEEP });
 }
 
+// A hart the memo cannot name would take the slow path on every switch.
+const _: () = assert!(tlb_gen::HARTS <= CpuMask::CAPACITY, "the task's TLB memo has no bit for every hart");
+
 #[inline(never)]
 unsafe fn prepare_switch_slow(next: *mut Task, h: usize) {
     if !retaining() {
@@ -320,15 +393,14 @@ unsafe fn prepare_switch_slow(next: *mut Task, h: usize) {
         tlb_gen::set_switch_flush_word(h, ALWAYS);
         return;
     }
-    let mut g = GEN.load(Ordering::Acquire);
-    if !owns(a, word, g) {
-        word = switch_word(word);
+    let (tagged, g) = switch_word(word);
+    if tagged != word {
+        word = tagged;
         (*next).task_satp = word as u64;
-        g = generation();
-        // A rollover between `alloc` and here only forces a flush and a later re-tag. The memo requires the word to own its ASID in `g`.
     }
     // Note the hart before the publish fence. A shooter that misses the record still sees the published root, or this walk sees the shooter's store.
     let noted = tlb_gen::note_ran(ARCH.tlb_space_key(word), h);
+    // percpu-hint: the switch path: interrupts are off
     // Publish before reading the hart generation. A shooter that misses the publish has already marked this hart stale. aarch64 broadcasts and publishes nothing.
     ARCH.publish_user_root(word);
     let prev = tlb_gen::enter(h, g);
@@ -343,8 +415,8 @@ unsafe fn prepare_switch_slow(next: *mut Task, h: usize) {
         if t.tlb_memo_word != word as u64 || t.tlb_memo_gen != g {
             t.tlb_memo_word = word as u64;
             t.tlb_memo_gen = g;
-            t.tlb_memo_harts = 0;
+            t.tlb_memo_harts = CpuMask::EMPTY;
         }
-        t.tlb_memo_harts |= 1u64 << h;
+        t.tlb_memo_harts.set(h);
     }
 }

@@ -73,7 +73,7 @@ def klog_slot_wide(seq, ts, level, cpu, module, msg, flags=0, stamp=None):
     """A slot with the real payload layout: module length at payload 0, module at 1, message at 32."""
     s = bytearray(32 + 32 + 64)
     struct.pack_into("<QQQ", s, 0, 2 * seq + 2 if stamp is None else stamp, seq, ts)
-    struct.pack_into("<BBHHBB", s, 24, 0, core.SOURCE_KLOG, level, 32 + len(msg), cpu, flags)
+    struct.pack_into("<BBHHH", s, 24, 0, flags, level, 32 + len(msg), cpu)
     s[32] = len(module)
     s[33:33 + len(module)] = module
     s[64:64 + len(msg)] = msg
@@ -121,7 +121,7 @@ def region(stamp_of=None):
     """A REC1 region with one ring of the kernel log: 4 slots, 6 records claimed, the last a fragment pair."""
     hdr = bytearray(core.REC_HDR)
     hdr[:4] = core.REC_MAGIC
-    struct.pack_into("<II", hdr, 4, 1, 1)
+    struct.pack_into("<II", hdr, 4, core.REC_MAJOR, 1)
     struct.pack_into("<Q", hdr, 16, 1000)
     struct.pack_into("<IIIBB", hdr, core.REC_TABLE, core.REC_HDR, SLOT_BYTES, ENTRIES, core.SOURCE_KLOG, 1)
     ring = bytearray(core.REC_RING_HDR + ENTRIES * SLOT_BYTES)
@@ -216,7 +216,7 @@ class Caps(unittest.TestCase):
 class Dmesg(unittest.TestCase):
     def test_records_in_order_with_partial_joined(self):
         out = core.az_dmesg(target(machine()))
-        self.assertIn("6 records claimed, oldest kept 2, 1 torn", out[0])
+        self.assertIn("6 records claimed, oldest kept 2, 1 dropped", out[0])
         self.assertEqual(len(out), 4)
         self.assertRegex(out[1], r"\[\s*0\.500000\] cpu0\s+info\s+sched: boot$")
         self.assertRegex(out[2], r"\[\s*1\.500000\] cpu1\s+warn\s+wdt: slow$")

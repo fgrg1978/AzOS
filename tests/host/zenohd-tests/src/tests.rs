@@ -323,7 +323,7 @@ fn another_domains_derive_with_our_expiry_is_not_our_receipt() {
     k.foreign_same_expiry = true;
     g.on_bytes(&mut k, &mut wire, &request(1, "azos/lamp/get", &[], None, None));
     let p = record(&mut k, answer(&wire.take()).words[1]);
-    assert_eq!(p.subject, DOMAIN, "the copy's slot tells ours from the other Domain's");
+    assert_eq!(p.subject, DOMAIN, "the full warrant reference identifies our copy");
 }
 
 #[test]

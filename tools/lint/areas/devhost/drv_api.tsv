@@ -150,6 +150,8 @@ net::fn TxDoorbell::posted	fn posted(&self, bound: u16) -> bool
 net::fn TxDoorbell::rang	fn rang(&self)
 net::fn TxDoorbell::reset	fn reset(&self)
 net::fn TxDoorbell::set_every_frame	fn set_every_frame(&self, on: bool)
+net::fn kick_worker	fn kick_worker()
+net::fn set_tx_kick	fn set_tx_kick(f: fn())
 net::struct TxDoorbell	struct TxDoorbell @opaque
 net::trait NetQueue	trait NetQueue: Send + Sync
 net::trait NetQueue/fn is_ready	fn is_ready(&self) -> bool @req

@@ -253,3 +253,13 @@ pub(crate) fn install_i2c() {
     let chip = Chip::Pcf8563(azos_rtc::pcf8563::Pcf8563::new(azos_devif::i2c::I2cDirect(azos_drv_bus::i2c_port::I2cPort::new(bus, azos_rtc::pcf8563::ADDR))));
     bring_up(chip, "i2c");
 }
+
+#[cfg(feature = "ktest")]
+azos_ktest::ktest_late! {
+    fn tai_has_the_topology_table_after_boot() {
+        if azos_syscall::clock::tai_owed() {
+            return Err("the RTC seeded the clock before the topology, and TAI never got its leap seconds");
+        }
+        Ok(())
+    }
+}

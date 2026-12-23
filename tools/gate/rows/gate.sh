@@ -544,7 +544,15 @@ host_job tools_test_row "mm: host group row refuses a red run" test_host_group_r
 host_job tools_test_row "gate: server and desktop cells assemble and have their rows" test_skeleton_cells.py
 host_job tools_test_row "gate: qemu launchers, accelerator tag" test_qemu_x86.py
 host_job tools_test_row "gate: a ktest row is no pass on skipped CPUs or an absent feature" test_ktest_prereq.py
+host_job tools_test_row "gate: x86 watchdog and asym canary verdicts" test_x86_rows.py
+host_job tools_test_row "gate: a rows run has the image table of every kernel its rows build" test_row_kernels.py
+host_job tools_test_row "gate: an AMD-Vi row asks QEMU for DMA remapping" test_amd_vi_skip.py
+host_job tools_test_row "gate: package and durability fixtures" test_boot_fixtures.py
+host_job tools_test_row "gate: an aarch64 abitest boot forgives no failure" test_abitest_verdict.py
 host_job tools_test_row "gate: a closed layer skips its rows, an open one runs them" test_layer_skips.py
+host_job tools_test_row "gate: a failed build shows its error and its log" test_build_log.py
+host_job tools_test_row "gate: the tiers run the accepted python interpreter" test_gate_tier_python.py
+host_job tools_test_row "gate: a missing host tool stops the gate before its first build" test_preflight.py
 host_job test_image_bindings_row "gate: test image bindings"
 } # gate rows
 
@@ -630,14 +638,14 @@ ci_row "riscv64 kernel: Image header" image_header_row "riscv64 kernel: Image he
 # and uses only that copy — but a plain struct copy is ordinary loads the
 # compiler may split or re-materialise next to each use, which would read ring
 # memory again AFTER the check. The copy is now `sqe_snapshot`
-# (crates/core/ipc/src/io_ring.rs): `#[inline(never)]`, one `read_volatile`.
+# (crates/core/ipc/src/io_ring/pass.rs): `#[inline(never)]`, four relaxed atomic loads.
 # This row checks the property in the two kernels just built:
 #   * the symbol exists (so the copy is a function of its own, not inlined
 #     back into code that could re-read);
 #   * its loads add up to exactly 32 bytes, one `SqEntry` (a field read twice
 #     would add up to more);
 #   * exactly one call site in the whole image (a second read of the same
-#     entry anywhere would be a second call: the volatile read cannot be merged).
+#     entry anywhere would be a second call).
 # Canary (by hand): a second `sqe_snapshot(ring, sq_idx)` in
 # `run_pass` whose opcode is compared with the first: red, "2 call sites", both
 # ISAs. Removing `#[inline(never)]`: red, "no sqe_snapshot symbol".
@@ -648,7 +656,7 @@ ioring_sqe_once_row() { # <label> <isa: rv|arm>
     objdump="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/llvm-objdump"
     if [ "$isa" = rv ]; then elf="$KERNEL"; else elf="$A64_KERNEL"; fi
     if [ ! -x "$objdump" ] || [ ! -f "$elf" ]; then bad; echo "      missing $objdump or $elf"; return; fi
-    sym="$("$objdump" -t "$elf" | grep '7io_ring12sqe_snapshot' | sed -n 1p)"
+    sym="$("$objdump" -t "$elf" | grep '7io_ring4pass12sqe_snapshot' | sed -n 1p)"
     if [ -z "$sym" ]; then bad; echo "      no sqe_snapshot symbol in $elf (inlined?)"; return; fi
     start="$(printf '%s\n' "$sym" | awk '{print $1}')"
     size="$(printf '%s\n' "$sym" | awk '{for (i = 1; i < NF; i++) if ($i ~ /^\./ && $(i+1) ~ /^[0-9a-f]+$/) { print $(i+1); exit }}')"
@@ -711,6 +719,33 @@ ci_row "aarch64 config applied" aarch64_config_applied
 build_board "vf2 (+linker)"       vf2
 } # gate rows
 
+# gate-slot: aarch64_config_applied_2 20
+gate_rows_gate_cells() {
+# The cells the rows build from, expanded: the native cell hosts no Linux personality (its
+# foreign family and C library are on), the +linux cell has it, and the Hardened cell
+# carries the fail-closed defaults the plain cell leaves off.
+if ci_row_begin "config: gate cells"; then
+printf "  %-26s" "config: gate cells..."
+mkdir -p "$AZOS_OUT/build"
+cells_ok=1
+for cells_set in "$GATE_LX_DEFC_RV 1" "$GATE_LX_DEFC_A64 2" "$GATE_LX_DEFC_X86 3"; do
+    set -- $cells_set; cells_lx="$1"; cells_nat="${1%+linux+gui}+native+gui"; cells_f="$AZOS_OUT/build/cells-$2"
+    if ! gate_config "$cells_nat" "$cells_f-native.config" CONFIG_PERSONALITY_FOREIGN=y || grep -q '^CONFIG_PERSONALITY_LINUX=y$' "$cells_f-native.config" \
+       || ! grep -q '^CONFIG_RELIBC=y$' "$cells_f-native.config"; then
+        cells_ok=0; echo "      $cells_nat: Linux personality on, or foreign family or C library off"
+    fi
+    gate_config "$cells_lx" "$cells_f-linux.config" CONFIG_PERSONALITY_LINUX=y || { cells_ok=0; echo "      $cells_lx: no Linux personality"; }
+    gate_hardened_defconfig "$cells_nat" "$cells_f-hardened.config"
+    (cd "$REPO_ROOT" && KCONFIG_CONFIG="$cells_f-hardened.config" python3 -m olddefconfig >/dev/null 2>&1) || { cells_ok=0; echo "      the Hardened cell of $cells_nat did not expand"; }
+    for cells_key in SECURITY_HARDENED PMM_BAD_FREE_HALT OTA_SIG_MANDATORY KASLR_REQUIRE; do
+        grep -q "^CONFIG_$cells_key=y\$" "$cells_f-hardened.config" || { cells_ok=0; echo "      the Hardened cell of $cells_nat lacks CONFIG_$cells_key"; }
+        ! grep -q "^CONFIG_$cells_key=y\$" "$cells_f-native.config" || { cells_ok=0; echo "      $cells_nat holds CONFIG_$cells_key without the posture"; }
+    done
+done
+if [ "$cells_ok" = 1 ]; then ok; else bad; fi
+fi; ci_row_end
+} # gate rows
+
 # gate-slot: board_dual_row 20
 gate_rows_k1_linker() {
 # The K1 builds like the VF2: its GPIO and PWM are real drivers over the device
@@ -732,13 +767,13 @@ build_board "rpi5 (+linker)"      rpi5 "$RPI5_ISA" aarch64-unknown-none-softfloa
 
 # gate-slot: fleet_linker 10
 gate_rows_fleet_linker() {
-    TOPOLOGY_PUBKEY_PATH="$GATE_RELEASE_PUB" PROD_PUBKEY_PATH="$GATE_RELEASE_PUB" KCONFIG_CONFIG="$FLEET_CONFIG" CARGO_TARGET_DIR="$FLEET_DIR" RUSTFLAGS="$FLEET_RUSTFLAGS" \
+    TOPOLOGY_PUBKEY_PATH="$GATE_RELEASE_PUB" PROD_PUBKEY_PATH="$GATE_RELEASE_PUB" ROOT_PUBKEY_PATH="$GATE_RELEASE_ROOT_PUB" KCONFIG_CONFIG="$FLEET_CONFIG" CARGO_TARGET_DIR="$FLEET_DIR" RUSTFLAGS="$FLEET_RUSTFLAGS" \
         build "fleet (+linker)" --release
 } # gate rows
 
 # gate-slot: embedded_linker 10
 gate_rows_embedded_linker() {
-    TOPOLOGY_PUBKEY_PATH="$GATE_RELEASE_PUB" PROD_PUBKEY_PATH="$GATE_RELEASE_PUB" KCONFIG_CONFIG="$EMBEDDED_CONFIG" CARGO_TARGET_DIR="$EMBEDDED_DIR" RUSTFLAGS="$EMBEDDED_RUSTFLAGS" \
+    TOPOLOGY_PUBKEY_PATH="$GATE_RELEASE_PUB" PROD_PUBKEY_PATH="$GATE_RELEASE_PUB" ROOT_PUBKEY_PATH="$GATE_RELEASE_ROOT_PUB" KCONFIG_CONFIG="$EMBEDDED_CONFIG" CARGO_TARGET_DIR="$EMBEDDED_DIR" RUSTFLAGS="$EMBEDDED_RUSTFLAGS" \
         build "embedded (+linker)" --release
 } # gate rows
 
@@ -910,6 +945,20 @@ gate_rows_host_canary_row_2() {
         ring0_kit_calls_are_direct
     host_canary_row "az: import since ignored canary (host)" azmod-tests import-since-ignored-canary \
         minor_zero_imports_refused
+    host_canary_row "az: floor before entry canary (host)" azmod-tests floor-before-entry-canary \
+        floor_rises_after_the_entry
+    host_canary_row "az: ring-0 floor before entry canary (host)" azmod-tests floor-before-entry-canary \
+        ring0_floor_follows_the_entry
+    host_canary_row "az: unkept floor ignored canary (host)" azmod-tests unkept-floor-ignored-canary \
+        strict_posture_stops_unkept
+    host_canary_row "az: ring-0 unkept floor canary (host)" azmod-tests unkept-floor-ignored-canary \
+        ring0_unkept_floor_by_posture
+    host_canary_row "az: ring-3 hardening canary (host)" azmod-tests hardening-ignored-canary \
+        ring3_refuses_weaker_module
+    host_canary_row "az: ring-3 riscv64 pads canary (host)" azmod-tests hardening-ignored-canary \
+        riscv64_ring3_needs_the_option
+    host_canary_row "az: starting keeps canary (host)" azmod-tests starting-keeps-canary \
+        a_start_confirms_once
 } # gate rows
 
 # gate-slot: seccomp_tests_az_modules 90
@@ -920,6 +969,7 @@ gate_rows_relibc_build_row() {
 # (the QEMU defconfigs do); it needs zig, cbindgen and the checkout.
 relibc_build_row() {
     local label="relibc: builds" out
+    relibc_missing "$label" && return 0
     printf "  %-26s" "${label}..."
     if out="$(make relibc </dev/null 2>&1)"; then ok
     else bad; printf '%s\n' "$out" | grep -m6 -E "^(error|relibc)" | sed 's/^/      /'; fi
@@ -993,6 +1043,41 @@ step_timeout_row() {
     fi
 }
 ci_row "gate: hung step ends RED" step_timeout_row
+# The TLC runner (tools/gate/tlc_models.sh) rejects an accepted negative and, under --require (the
+# nightly row), a missing checker; the canary (--require ignored) must fail on the latter.
+tlc_models_row() {
+    printf "  %-26s" "gate: TLC runner verdicts..."
+    local out cout
+    if ! out="$(bash "${REPO_ROOT}/tools/gate/tlc_models_selftest.sh" 2>&1)"; then
+        bad; printf '%s\n' "$out" | sed -n 1,3p | sed 's/^/      /'; return
+    fi
+    if cout="$(TLC_MODELS_CANARY=1 bash "${REPO_ROOT}/tools/gate/tlc_models_selftest.sh" 2>&1)"; then
+        bad; echo "      canary passed: the self-test does not see --require pass a missing checker"
+    elif ! printf '%s\n' "$cout" | qgrep -q "^FAIL: --require passed a missing checker"; then
+        bad; printf '%s\n' "$cout" | sed -n 1,3p | sed 's/^/      canary: /'
+    else
+        ok
+    fi
+}
+ci_row "gate: TLC runner verdicts" tlc_models_row
+# Two gates on one AZOS_OUT build the images one at a time, a killed holder's lock is
+# taken at once, and a failed image make prints its log (tools/gate/ci/disk.sh); the
+# canary (lock off) must fail on the overlap.
+disk_lock_row() {
+    printf "  %-26s" "gate: disk image make locked..."
+    local out cout
+    if ! out="$(bash "${REPO_ROOT}/tools/gate/disk_lock_selftest.sh" 2>&1)"; then
+        bad; printf '%s\n' "$out" | sed -n 1,3p | sed 's/^/      /'; return
+    fi
+    if cout="$(CI_DISK_LOCK_CANARY=1 bash "${REPO_ROOT}/tools/gate/disk_lock_selftest.sh" 2>&1)"; then
+        bad; echo "      canary passed: the self-test does not see two contenders overlap"
+    elif ! printf '%s\n' "$cout" | qgrep -q "^FAIL: the contenders overlapped"; then
+        bad; printf '%s\n' "$cout" | sed -n 1,3p | sed 's/^/      canary: /'
+    else
+        ok
+    fi
+}
+ci_row "gate: disk image make locked" disk_lock_row
 volume_stale_row() {
     printf "  %-26s" "gate: stale volume remade..."
     local out cout
@@ -1090,23 +1175,48 @@ gate_rows_kaslr_gate_row() {
     par "kaslr: gate ktest kernel (arm)" kaslr_gate_row arm
 } # gate rows
 
-# gate-slot: ktest_row_coreoff 130
-gate_rows_ktest_lend_rows() {
-    # A priority lent to the call task is part of its attribute for the wait
-    # graph (kernel/src/call_task.rs, classes.rs `lent_*`): each canary takes
-    # one rule out.
-    #   pi-donation-base-key: the graph reads no lent priority at all.
-    #   pi-lent-keeps-class: the lent number is read in the call task's class.
-    #   pi-lent-sticky: a returned lender stays lent.
-    ktest_lend_rows() { # <canary> <expected names>
-        local isa
-        for isa in rv arm; do
-            par "ktest lent priority canary $1 ($isa)" ktest_row "ktest lent priority canary $1 ($isa)" "$isa" "" "$2" "canary=$1"
-        done
+# gate-slot: ktest_row_coreoff 160
+gate_rows_ktest_hardened_rv() {
+    # The Hardened posture (SECURITY_HARDENED) arms every `default y if !SECURITY_GENERAL` halt; the whole ktest suite runs on
+    # that cell. Of those halts only PMM_BAD_FREE_HALT has a stop a test can reach (crates/core/mm/src/pmm.rs `bad_free`): the
+    # second row arms `canary=pmm-expect-halt` on the same kernel and wants `mm_refused_free_halts` to die in a panic at pmm.rs.
+    # `ktest hardened bad free canary, posture off` (records.sh) arms it on the plain cell, where the halt is off and the test says so: the halts row is not vacuous.
+    # The test runner has no signed slot, no link key and arms canary=: relaxed by hand, as gate_hardened_defconfig does.
+    KTEST_HARDENED=$'CONFIG_SECURITY_HARDENED=y\n# CONFIG_SECURE_BOOT_ENFORCED is not set\n# CONFIG_LINK_PROVISIONING_ENFORCED is not set'
+    ktest_row_hardened() { KCFG_TAG=hardened-ktest KCFG_LINE="$KTEST_HARDENED" KCFG_GREP="CONFIG_SECURITY_HARDENED=y" ktest_row_cfgline "$@"; }
+    KTEST_HALT_RE='^not ok [0-9]+ - mm_refused_free_halts # panic at .*pmm\.rs:[0-9]+'
+    local isa
+    for isa in rv arm; do
+        par "ktest hardened ($isa)" ktest_row_hardened "ktest hardened ($isa)" "$isa" "" ""
+        par "ktest hardened bad free halts ($isa)" ktest_row_hardened "ktest hardened bad free halts ($isa)" "$isa" "" \
+            "mm_refused_free_halts" "canary=pmm-expect-halt" "$KTEST_HALT_RE"
+    done
+    # A policy set by hand below what Hardened starts with: the boot names it beside the ones the
+    # cell relaxes, and leaves one record with their number. FW_MEM_VET changes nothing else on QEMU's memory map. The other ktest rows are the
+    # other half of the test: General with nothing set by hand, no record.
+    ktest_row_weaker() {
+        KCFG_TAG=weaker KCFG_LINE="$KTEST_HARDENED"$'\n# CONFIG_FW_MEM_VET is not set' \
+            KCFG_GREP=CONFIG_SECURITY_WEAKER_FW_MEM_VET=y ktest_row_cfgline "$@"
     }
-    ktest_lend_rows pi-donation-base-key "a_power_read_of_a_hung_host_is_bounded a_lent_priority_reaches_the_host_in_its_own_class a_lent_priority_follows_the_lenders_that_remain"
-    ktest_lend_rows pi-lent-keeps-class "a_lent_priority_reaches_the_host_in_its_own_class"
-    ktest_lend_rows pi-lent-sticky "a_power_read_of_a_hung_host_is_bounded a_lent_priority_follows_the_lenders_that_remain a_returned_lend_leaves_the_target_at_the_lenders_that_remain"
+    KTEST_WEAKER_RE=$'\\[SECURITY\\] WEAKER THAN ITS LEVEL: FW_MEM_VET is set below\n\\[SECURITY\\] WEAKER THAN ITS LEVEL: SECURE_BOOT_ENFORCED is set below\n^ok [0-9]+ - security_weaker_is_recorded_once$'
+    for isa in rv arm; do
+        par "ktest weaker than its level ($isa)" ktest_row_weaker "ktest weaker than its level ($isa)" "$isa" "" "" "" "$KTEST_WEAKER_RE"
+        par "ktest weaker than its level canary ($isa)" ktest_row_weaker "ktest weaker than its level canary ($isa)" "$isa" "" \
+            "security_weaker_is_recorded_once" "canary=weaker-record-skip"
+    done
+} # gate rows
+
+# gate-slot: x86_ktest_row_guardoff 160
+gate_rows_ktest_hardened_x86() {
+    # See `ktest hardened (rv)`; x86_64 stops with exit status 3.
+    x86_ktest_row_hardened() { KCFG_TAG=hardened-ktest KCFG_LINE="$KTEST_HARDENED" x86_ktest_row_cfgline "$@"; }
+    par "ktest hardened (x86)" x86_ktest_row_hardened "ktest hardened (x86)" "" ""
+    par "ktest hardened bad free halts (x86)" x86_ktest_row_hardened "ktest hardened bad free halts (x86)" "" \
+        "mm_refused_free_halts" "canary=pmm-expect-halt" "" "$KTEST_HALT_RE"
+    x86_ktest_row_weaker() { KCFG_TAG=weaker KCFG_LINE="$KTEST_HARDENED"$'\n# CONFIG_FW_MEM_VET is not set' x86_ktest_row_cfgline "$@"; }
+    par "ktest weaker than its level (x86)" x86_ktest_row_weaker "ktest weaker than its level (x86)" "" "" "" "" "$KTEST_WEAKER_RE"
+    par "ktest weaker than its level canary (x86)" x86_ktest_row_weaker "ktest weaker than its level canary (x86)" "" \
+        "security_weaker_is_recorded_once" "canary=weaker-record-skip"
 } # gate rows
 
 # gate-slot: ktest_bench_row 10
@@ -1223,7 +1333,7 @@ gate_rows_console_kconfig_row() {
         mkdir -p "$tdir"
         for kase in "login, native shell|CONFIG_CONSOLE_LOGIN=y CONFIG_USERSPACE_LOGIND=y|build" \
                     "login, no console program|CONFIG_CONSOLE_LOGIN=y CONFIG_USERSPACE_LOGIND=y CONFIG_CONSOLE_PROGRAM_NONE=y|refuse" \
-                    "login, busybox sh|CONFIG_CONSOLE_LOGIN=y CONFIG_USERSPACE_LOGIND=y CONFIG_USERSPACE_GPL=y CONFIG_PERSONALITY_LINUX=y CONFIG_BUSYBOX=y CONFIG_CONSOLE_PROGRAM_BUSYBOX_SH=y|refuse"; do
+                    "login, another console program|CONFIG_CONSOLE_LOGIN=y CONFIG_USERSPACE_LOGIND=y CONFIG_USERSPACE_HELLO=y CONFIG_CONSOLE_PROGRAM_HELLO=y|refuse"; do
             lines="$(printf '%s' "$kase" | cut -d'|' -f2)"; want="$(printf '%s' "$kase" | cut -d'|' -f3)"
             cp "$PRIMARY_CONFIG" "$cfg"
             for l in $lines; do
@@ -1327,10 +1437,10 @@ gate_rows_compmgr_up_row() {
 #
 # tools/gate/compmgr_up_row.py does `make defconfig-generic-sbc-<isa>-dev+qemu`
 # (no overlay), `make build`, `make qemu` and holds the console to the manager
-# reading its plan and starting a component: no `cannot map the plan`, no spawn
-# refused for its budget. The canary builds the old fixed 32-page budget and must
-# turn the row red.
-compmgr_up_row() { # compmgr_up_row <riscv64|aarch64|x86_64> <pass|budget-canary> <label>
+# accounting for its whole plan: no `cannot map the plan`, no spawn refused for
+# its budget. The idle rows sample the manager's Domain for five guest seconds
+# after that point; the one-page canary must reach the OTA refusal.
+compmgr_up_row() { # compmgr_up_row <isa> <scenario> <label>
     local isa="$1" scenario="$2" label="$3" out args=("$1")
     [ "$scenario" = pass ] || args+=("$scenario")
     printf "  %-26s" "${label}..."
@@ -1355,11 +1465,14 @@ par "compmgr up: the row's judge" host_row_compmgr_up_judge
 # gate-slot: compmgr_up_cu_isa_plain_dev_qemu 10
 gate_rows_compmgr_up_cu_isa_plain_dev_qemu() {
     par -s "compmgr up: $cu_isa plain dev+qemu" compmgr_up_row "$cu_isa" pass "compmgr up: $cu_isa plain dev+qemu"
+    par -s "compmgr: idle wakeups ($cu_isa)" compmgr_up_row "$cu_isa" idle "compmgr: idle wakeups ($cu_isa)"
 } # gate rows
 
 # gate-slot: compmgr_up_riscv64_budget_canary 10
 gate_rows_compmgr_up_riscv64_budget_canary() {
 par -s "compmgr up: riscv64 budget canary" compmgr_up_row riscv64 budget-canary "compmgr up: riscv64 budget canary"
+par -s "compmgr up: riscv64 settled lie canary" compmgr_up_row riscv64 settled-lie-canary "compmgr up: riscv64 settled lie canary"
+par -s "compmgr: idle wakeups (riscv64 poll canary)" compmgr_up_row riscv64 poll-canary "compmgr: idle wakeups (riscv64 poll canary)"
 } # gate rows
 
 # gate-slot: debug_row 10
@@ -1442,4 +1555,15 @@ else
     printf '%s\n%s\n' "$sys_nr_out" "$sys_nr_cout" | sed -n 1,8p | sed 's/^/      /'
 fi
 fi; ci_row_end
+} # gate rows
+
+# gate-slot: executed_rows_ledger 20
+gate_rows_pkg_base_admission_isas() {
+pkg_base_row() { # <label> <isa>
+    printf "  %-26s" "$1..."
+    if logged make "test-pkg-base-$2"; then ok; else bad; fi
+}
+host_job pkg_base_row "pkg: base admits package (riscv64)" riscv64
+host_job pkg_base_row "pkg: base admits package (aarch64)" aarch64
+host_job pkg_base_row "pkg: base admits package (x86_64)" x86_64
 } # gate rows

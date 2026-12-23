@@ -80,8 +80,7 @@ pub fn ktest_accessor_contracts() -> Result<(), &'static str> {
     if r1 < r0 {
         return Err("current_runtime went backwards");
     }
-    // SAFETY: `idx` is the caller's own live slot.
-    let (satp, user_pt, name0, prio, stack_top) = unsafe {
+    let (satp, user_pt, name0, prio, stack_top) = {
         let t = task_ref(idx);
         (t.task_satp, t.aspace.root(), t.name[0], t.base_priority.load(Ordering::Relaxed), task_stack_top(t.stack_idx))
     };
@@ -141,8 +140,7 @@ pub fn ktest_accessor_contracts() -> Result<(), &'static str> {
     // `the_writers_act_through_a_slot_read_in_the_window` pins that it takes
     // its slot from `my_idx()` like the writer called here.
     win!("set_current_task_satp", set_current_task_satp(satp));
-    // SAFETY: the runner's own live slot.
-    if unsafe { task_ref(idx).task_satp } != satp {
+    if task_ref(idx).task_satp != satp {
         return Err("set_current_task_satp did not leave the runner's own value as it was");
     }
     Ok(())

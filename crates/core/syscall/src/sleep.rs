@@ -74,3 +74,17 @@ pub fn wait_until_ms(timeout_ms: u64, step_ms: u64, mut ready: impl FnMut() -> b
         sleep_until_tick(t.saturating_add(step).min(deadline));
     }
 }
+
+/// Should an interruptible wait end with `Interrupted` now? A stop request
+/// (`SYS_STOP`), or, for a Linux task, a signal its mask does not block
+/// (it is delivered at this call's return to user mode).
+pub(crate) fn stop_requested() -> bool {
+    if azos_sched::scheduler::current_stop_request().is_some() {
+        return true;
+    }
+    #[cfg(feature = "personality-linux")]
+    if azos_sched::scheduler::signal::current_deliverable() {
+        return true;
+    }
+    false
+}

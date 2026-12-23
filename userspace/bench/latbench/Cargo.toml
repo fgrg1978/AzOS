@@ -4,10 +4,11 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
-description = "Ring-3 syscall latency microbenchmark: isolates the syscall floor, the cap_check scan and the copy_to_user cost using rdtime."
+description = "Ring-3 syscall latency microbenchmark: isolates the syscall floor, the capability check and the copy_to_user cost using rdtime."
 
 [dependencies]
 azos_libsys = { path = "../../../crates/core/libsys" }
+azos_lx_sys = { path = "../../lib/lx-sys" }
 
 [profile.release]
 opt-level = "s"

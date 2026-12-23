@@ -11,7 +11,7 @@ use crate::Refusal;
 pub trait Kernel {
     /// Epoch from `DOMAIN_MODULE_VERIFY` on `file` named `name`. A module key, not another role's key, and an epoch at or above the rollback floor. A refusal is recorded here.
     fn verify(&mut self, file: &[u8], name: &[u8]) -> Result<u32, Refusal>;
-    /// Raise the rollback floor of `name` to `epoch`, now that this module runs.
+    /// Raise the rollback floor of `name` to `epoch`, once this module's entry has returned success. `false` when the store could not keep it: the kernel records that.
     fn raise_floor(&mut self, name: &[u8], epoch: u32) -> bool;
     /// Pool slot `slot`. Mapped read-write and not executable while nothing in it is sealed.
     fn slot(&mut self, slot: usize) -> Option<(u64, u64)>;
@@ -31,6 +31,8 @@ pub trait Kernel {
     fn enter(&mut self, addr: u64, grants: &[Grant]) -> i32;
     /// Hardening bits the kernel has. A module loaded here needs the same bits.
     fn hardening(&self) -> u8;
+    /// Whether a module whose floor could not be kept is stopped (the posture), or runs with a record and a sticky mark.
+    fn strict_floor(&self) -> bool;
 }
 
 pub struct Ring0<K: Kernel> {
@@ -39,13 +41,15 @@ pub struct Ring0<K: Kernel> {
     /// Name and epoch from verify, held until this text is sealed.
     pending: Option<([u8; NAME_MAX], usize, u32)>,
     sealed: [Option<(u64, u64)>; SLOTS],
+    /// The name and epoch of each sealed text whose entry has not returned success yet, by sealed slot.
+    awaiting: [Option<([u8; NAME_MAX], usize, u32)>; SLOTS],
     /// The host maps text, then data, so the next `map` is the text.
     next_is_text: bool,
 }
 
 impl<K: Kernel> Ring0<K> {
     pub const fn new(kernel: K) -> Self {
-        Ring0 { kernel, token: 0, pending: None, sealed: [None; SLOTS], next_is_text: false }
+        Ring0 { kernel, token: 0, pending: None, sealed: [None; SLOTS], awaiting: [None; SLOTS], next_is_text: false }
     }
 
     pub fn any_sealed(&self) -> bool {
@@ -100,15 +104,25 @@ impl<K: Kernel> Platform for Ring0<K> {
             return false;
         }
         self.sealed[free] = Some((at, len));
-        // The floor rises once this text is running, the same point where ring 3's MAP_X raises it.
-        let _ = self.kernel.raise_floor(&name[..n], epoch);
+        self.awaiting[free] = Some((name, n, epoch));
         true
     }
 
+    fn started(&mut self, text: u64) -> bool {
+        let Some(i) = self.sealed.iter().position(|s| s.is_some_and(|(at, _)| at == text)) else { return false };
+        let Some((name, n, epoch)) = self.awaiting[i].take() else { return false };
+        self.kernel.raise_floor(&name[..n], epoch)
+    }
+
+    fn strict_floor(&self) -> bool {
+        self.kernel.strict_floor()
+    }
+
     fn unmap(&mut self, at: u64, len: u64) {
-        if let Some(s) = self.sealed.iter_mut().find(|s| **s == Some((at, len))) {
+        if let Some(i) = self.sealed.iter().position(|s| *s == Some((at, len))) {
             self.kernel.unseal(at, len);
-            *s = None;
+            self.sealed[i] = None;
+            self.awaiting[i] = None;
         }
         self.kernel.clear(at, len);
     }

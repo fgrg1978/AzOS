@@ -70,7 +70,7 @@ fn sc(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
     let ret: u64;
     unsafe {
         #[cfg(target_arch = "aarch64")]
-        core::arch::asm!(
+        azos_abi::syscall_asm!(aarch64;
             "blr {entry}",
             entry = in(reg) azos_abi::vdso::syscall_entry(nr),
             in("x8") nr,
@@ -78,16 +78,16 @@ fn sc(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             in("x1") a1,
             in("x2") a2,
             in("x3") a3,
+            in("x4") 0u64, in("x5") 0u64,
             lateout("x7") _, lateout("x8") _, lateout("x9") _, lateout("x10") _,
             lateout("x11") _, lateout("x12") _, lateout("x13") _, lateout("x14") _,
             lateout("x15") _, lateout("x16") _, lateout("x17") _,
             out("x30") _,
-            options(nostack),
         );
         // x86_64: rax = number, rdi rsi rdx r10 = arguments; `syscall` writes
         // rcx and r11.
         #[cfg(target_arch = "x86_64")]
-        core::arch::asm!(
+        azos_abi::syscall_asm!(x86_64;
             "lea r12, [rip + 2f]",
             "jmp {entry}",
             "2:",
@@ -97,17 +97,22 @@ fn sc(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             in("rsi") a1,
             in("rdx") a2,
             in("r10") a3,
+            in("r8") 0u64, in("r9") 0u64,
             lateout("rcx") _,
             lateout("r11") _,
             out("r12") _,
-            options(nostack),
         );
     }
     ret
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn _start() -> ! {
+pub extern "C" fn _start(_arg: usize, startup: usize) -> ! {
+    if startup != 0 {
+        // SAFETY: the kernel mapped the startup block it names in the second register.
+        let block = unsafe { core::slice::from_raw_parts(startup as *const u8, azos_abi::ushell::STARTUP_BLOCK_SIZE) };
+        azos_abi::vdso::adopt_base(block);
+    }
     let console_h = sc(SYS_CAP_INFO, 0, CAP_INFO_LOOKUP, ty::CONSOLE.raw() as u64, 0);
     sc(SYS_INVOKE, console_h, INVOKE_REGS | LOG_CONSOLE_WRITE as u64, MSG.as_ptr() as u64, MSG.len() as u64);
     exit(0)

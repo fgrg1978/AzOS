@@ -109,3 +109,13 @@ fn the_staged_image_is_judged_by_the_signature_that_came_with_it() {
     assert_eq!((v, read), (SidecarVerdict::KeyMismatch, false), "a stranger's signature costs no hash of the image");
     assert_eq!(ota_sidecar_verdict(&good, &pk, || None), SidecarVerdict::ImageUnreadable);
 }
+
+/// A slot whose sidecar cannot be read is not an unsigned slot: its verdict is a failure, not `Unverified`.
+/// Canary `update-canary-sidecar-unread`.
+#[test]
+fn unread_sidecar_is_not_unsigned() {
+    assert_eq!(ota_sidecar_read(FileRead::Unreadable), SidecarFile::Unreadable);
+    assert_eq!(ota_sidecar_read(FileRead::Absent), SidecarFile::Absent);
+    assert_eq!(ota_sidecar_read(FileRead::Read(0)), SidecarFile::Absent);
+    assert_eq!(ota_sidecar_read(FileRead::Read(80)), SidecarFile::Bytes(80));
+}

@@ -36,6 +36,8 @@ import tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
 import azos_tools  # noqa: E402
+import domain_constraints  # noqa: E402
+import domain_scope_limits as limits  # noqa: E402
 import gen_feature_matrix as fm  # noqa: E402
 
 ROOT = azos_tools.ROOT
@@ -167,8 +169,9 @@ def analyse(root, pins=None):
         for p in presets:
             fixed, hwsel = domain_fixed(kconf, p)
             dname = domain_name(p)
-            defaults = {id(it): fm.value_of(it)
-                        for rows in groups.values() for _, it, _ in rows}
+            defaults = {id(s): s.str_value for s in kconf.unique_defined_syms}
+            defaults.update({id(it): fm.value_of(it)
+                             for rows in groups.values() for _, it, _ in rows})
             fixed_pins = dict(fixed)
             fixed_pins.update((pins or {}).get(dname, {}))
             poss, ev = solve(kconf, fixed_pins)
@@ -209,9 +212,10 @@ def cell(avail, value, prefix, is_choice):
     return ON if value in ("y", "m") else AVAIL
 
 
-def render(root):
+def render(root, tables=None):
     from kconfiglib import Choice
 
+    tables = tables or (limits.load_axes(), limits.load_scale())
     domains, rows, kconf, per = analyse(root)
     names = [d[0] for d in domains]
     # The defaults of a domain must be reachable in it; a violation is a
@@ -265,6 +269,13 @@ def render(root):
         "  dead-man, the actuation and motor control, flight) exist only in the robot",
         "  domain. `tools/lint/domain_scope_lint.py` checks the families listed in",
         "  `tools/lint/domain_scope.tsv` against this analysis.",
+        "- A default names the domains that get a feature (`default y if USE_DESKTOP`), never",
+        "  the ones that do not (`default y if !USE_ROBOT`): a domain added later would get it.",
+        "  A `default y` that no preset turns on, on any ISA, is listed as opt-in in",
+        "  `domain_scope.tsv` or the lint fails (`tools/lint/domain_scope_defaults.py`).",
+        "- A numeric limit belongs to one axis: a per-program ceiling follows `USE_*`, machine",
+        "  capacity `HWCLASS_*` and the RAM size, a timing bound `RT_*`",
+        "  (`tools/lint/domain_scope_limits.tsv`).",
         "",
         "## How to read it",
         "",
@@ -331,6 +342,12 @@ def render(root):
     if not any_on:
         o.append("- none")
     o.append("")
+    o += render_limits(kconf, domains, *tables)
+    if tables[0]:
+        o += domain_constraints.render(domain_constraints.load()[1])
+        o += domain_constraints.render_pt(*domain_constraints.load_ptprot(),
+                                          domain_constraints.pt_inputs(kconf, domains, config_values),
+                                          domain_constraints.load_ptram(tables[1]))
 
     by_group = {}
     for g, key, it, prompt, cells, prefix in rows:
@@ -351,6 +368,68 @@ def render(root):
     while o and o[-1] == "":
         o.pop()
     return "\n".join(o) + "\n"
+
+
+def config_values(kconf, lines, names):
+    """{symbol: value} of `names` in the config that sets `lines` (CONFIG_X=y) alone."""
+    with tempfile.NamedTemporaryFile("w", suffix=".config", delete=False) as f:
+        f.write("".join(f"CONFIG_{x}=y\n" for x in lines))
+        path = f.name
+    try:
+        kconf.load_config(path)
+    finally:
+        os.unlink(path)
+    return {n: kconf.syms[n].str_value for n in names}
+
+
+def render_limits(kconf, domains, axes, scale):
+    """Markdown of the limits section: server ceilings, per-domain defaults, board differences."""
+    if not axes:
+        return []
+    names = sorted(axes)
+    isas = [s.name for s in kconf.syms["ARCH_RISCV64"].choice.syms]
+    short = [i[len("ARCH_"):].lower() for i in isas]
+    values = {(d, i): config_values(kconf, [i, p], names + [s[0] for s in scale])
+              for d, p, _ in domains for i in isas}
+    o = ["## Limits", "",
+         "Every numeric limit of `config/limits/Kconfig.limits` with its axis and the value each",
+         "domain's preset yields. A cell with three values is riscv64 / aarch64 / x86_64 where the",
+         "ISA changes it. Axis: program = `USE_*`, machine = `HWCLASS_*` and the RAM size, timing = `RT_*`",
+         "(`tools/lint/domain_scope_limits.tsv`).", "",
+         "### Server ceilings", "",
+         "Ceilings that have to move together for a large machine (`tools/lint/domain_scope_scale.tsv`).",
+         "A target is the range maximum a server build must be able to configure; `gap` means the range",
+         "does not reach it yet.", "",
+         "| Symbol | Area | Server default (riscv64) | Range max | Target | Status | Basis |", "|---|---|---|---|---|---|---|"]
+    for name, area, target, status, basis, _ in scale:
+        sym = kconf.syms[name]
+        shown = values[("server", isas[0])][name] if ("server", isas[0]) in values else "-"
+        o.append(f"| `{name}` | {area} | {shown} | {limits.range_max(sym)} | "
+                 f"{'open' if target is None else target} | {status} | {basis} |")
+    names_d = [d for d, _, _ in domains]
+    o += ["", "### Defaults per domain", "",
+          "| Symbol | Axis | " + " | ".join(names_d) + " |", "|---|---|" + "---|" * len(names_d)]
+    for n in names:
+        cells = []
+        for d in names_d:
+            vs = [values[(d, i)][n] for i in isas]
+            cells.append(vs[0] if len(set(vs)) == 1 else "/".join(vs))
+        o.append(f"| `{n}` | {axes[n]} | " + " | ".join(cells) + " |")
+    o += ["", f"Columns of the ISA variants: {' / '.join(short)}.", "", "### Board differences", "",
+          "Limits whose default differs from the QEMU board of the same ISA, for the generic preset.", "",
+          "| Board | ISA | Symbol | QEMU | Board |", "|---|---|---|---|---|"]
+    boards = [b.name for b in kconf.syms["BOARD_QEMU"].choice.syms if b.name != "BOARD_QEMU"]
+    watched = names + [s[0] for s in scale]
+    for b in boards:
+        for i, isa in zip(short, isas):
+            got = config_values(kconf, [isa, "PRESET_GENERIC", b], watched + [b])
+            if got.pop(b) != "y":
+                continue
+            base = config_values(kconf, [isa, "PRESET_GENERIC"], watched)
+            for n in sorted(set(watched)):
+                if got[n] != base[n]:
+                    o.append(f"| {b} | {i} | `{n}` | {base[n]} | {got[n]} |")
+    return o + [""]
 
 
 def check(text, path, quiet=False):
@@ -416,6 +495,36 @@ config USE_X
 '''
 
 
+LIMITS_KCONFIG = '''choice
+\tprompt "ISA"
+\tdefault ARCH_RISCV64
+config ARCH_RISCV64
+\tbool "rv"
+config ARCH_AARCH64
+\tbool "a64"
+endchoice
+choice
+\tprompt "Board"
+\tdefault BOARD_QEMU
+config BOARD_QEMU
+\tbool "q"
+config BOARD_PI
+\tbool "pi"
+\tdepends on ARCH_AARCH64
+endchoice
+config CONNS
+\tint "conns"
+\trange 1 100
+\tdefault 64 if HWCLASS_SERVER
+\tdefault 16 if BOARD_PI
+\tdefault 8
+config MEM
+\tint "mem"
+\tdefault 1 if ARCH_AARCH64
+\tdefault 2
+'''
+
+
 def self_test():
     bad = []
 
@@ -434,7 +543,7 @@ def self_test():
     with tempfile.TemporaryDirectory() as d:
         with open(os.path.join(d, "Kconfig"), "w") as f:
             f.write(SELF_KCONFIG)
-        text = render(d)
+        text = render(d, ({}, []))
         t = table(text)  # columns: generic robot server
         expect(t.get("ESTOP") == [NO, ON, NO], f"ESTOP {t.get('ESTOP')}")
         expect(t.get("COMMON") == [AVAIL] * 3, f"COMMON {t.get('COMMON')}")
@@ -442,7 +551,7 @@ def self_test():
         expect(t.get("ROBOT_ON") == [AVAIL, ON, AVAIL], f"ROBOT_ON {t.get('ROBOT_ON')}")
         expect("- robot (2): `ESTOP`, `USE_X`" in text, "domain-specific list")
         expect("| server | PRESET_SERVER | HWCLASS_SERVER |" in text, "representative hwclass")
-        expect(text == render(d), "two renders differ")
+        expect(text == render(d, ({}, [])), "two renders differ")
         out = os.path.join(d, "m.md")
         expect(check(text, out, quiet=True) == 1, "a missing file passed --check")
         with open(out, "w") as f:
@@ -451,13 +560,25 @@ def self_test():
         # Canary: an option moves to another domain; the committed file is stale.
         with open(os.path.join(d, "Kconfig"), "w") as f:
             f.write(SELF_KCONFIG.replace("\tdepends on USE_ROBOT\n", "\tdepends on PRESET_SERVER\n"))
-        moved = render(d)
+        moved = render(d, ({}, []))
         expect(table(moved).get("ESTOP") == [NO, NO, ON], f"moved ESTOP {table(moved).get('ESTOP')}")
         expect(check(moved, out, quiet=True) == 1, "an option moved to another domain passed --check")
         # Canary: a default changes without a dependency change.
         with open(os.path.join(d, "Kconfig"), "w") as f:
             f.write(SELF_KCONFIG.replace("default y if PRESET_ROBOT", "default y if PRESET_SERVER"))
-        expect(check(render(d), out, quiet=True) == 1, "a changed default passed --check")
+        expect(check(render(d, ({}, [])), out, quiet=True) == 1, "a changed default passed --check")
+        with open(os.path.join(d, "Kconfig"), "w") as f:
+            f.write(SELF_KCONFIG + LIMITS_KCONFIG)
+        import kconfiglib
+        kconf = kconfiglib.Kconfig(os.path.join(d, "Kconfig"), warn_to_stderr=False)
+        doms = [("generic", "PRESET_GENERIC", "HWCLASS_SBC"), ("server", "PRESET_SERVER", "HWCLASS_SERVER")]
+        axes = {"CONNS": "machine", "MEM": "program"}
+        text = "\n".join(render_limits(kconf, doms, axes, [("CONNS", "net", 200, "gap", "owner", "t")]))
+        expect("| `CONNS` | net | 64 | 100 | 200 | gap | owner |" in text, "server ceiling row")
+        expect("| `CONNS` | machine | 8 | 64 |" in text, "per-domain defaults")
+        expect("| `MEM` | program | 2/1 | 2/1 |" in text, "an ISA that changes a default")
+        expect("| BOARD_PI | aarch64 | `CONNS` | 8 | 16 |" in text, "a board difference")
+        expect("BOARD_QEMU |" not in text.split("### Board differences")[1], "the baseline board listed")
     for b in bad:
         print("gen_domain_matrix self-test FAIL:", b)
     if not bad:

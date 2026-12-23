@@ -30,7 +30,11 @@ fn trusted(stamp: &ContentStamp) -> bool {
 }
 
 /// Digests remembered, least recently used replaced first.
-pub const DIGEST_SLOTS: usize = 16;
+pub const DIGEST_SLOTS: usize = if cfg!(feature = "exec-limits-hardcoded-canary") {
+    16
+} else {
+    azos_limits::EXEC_DIGEST_SLOTS
+};
 
 #[derive(Clone, Copy)]
 struct Slot {
@@ -155,6 +159,12 @@ pub struct Verified {
     pub stamp: Option<ContentStamp>,
 }
 
+/// A cached digest identifies the bytes just read only while their stamp still holds.
+fn held_stamp(ops: &dyn FileOps, path: &[u8], before: Option<ContentStamp>, total: usize) -> Option<ContentStamp> {
+    before.filter(|b| b.size == total as u64
+        && (cfg!(feature = "digest-recheck-canary") || ops.content_stamp(path) == Some(*b)))
+}
+
 /// Read the whole image at `path` into `buf` (it must fit, as
 /// [`FileOps::read_whole`] requires) and answer its digest: from the cache
 /// when the bytes are the ones it was taken from, else hashed in the same
@@ -169,17 +179,9 @@ pub fn read_verified(ops: &dyn FileOps, path: &[u8], buf: &mut [u8]) -> Result<V
         ops.read_whole_with(path, buf, &mut |run| h.update(run))
     };
     if total == 0 { return Err(-1); }
-    // The stamp must hold across the read: the bytes in `buf` are then the
-    // bytes `before` names. Gate canary `digest-recheck-canary`: not asked.
-    let held = match before {
-        Some(b) if b.size == total as u64 => {
-            cfg!(feature = "digest-recheck-canary") || ops.content_stamp(path) == Some(b)
-        }
-        _ => false,
-    };
-    let stamp = if held { before } else { None };
+    let stamp = held_stamp(ops, path, before, total);
     match known {
-        Some(digest) if held => Ok(Verified { total, digest, hit: true, stamp }),
+        Some(digest) if stamp.is_some() => Ok(Verified { total, digest, hit: true, stamp }),
         // The file changed while it was read: hash what was read.
         Some(_) => Ok(Verified {
             total, digest: azos_caps::seccomp::image_digest(&buf[..total]), hit: false, stamp,
@@ -192,6 +194,37 @@ pub fn read_verified(ops: &dyn FileOps, path: &[u8], buf: &mut [u8]) -> Result<V
     }
 }
 
+/// Keep the headers and identify the complete image. A header may decide a refusal before the segment fill.
+pub(crate) fn read_verified_stream(
+    ops: &dyn FileOps, path: &[u8], before: Option<ContentStamp>, total: usize,
+    header: &mut [u8], chunk: &mut [u8], mut read: impl FnMut(&mut [u8]) -> usize,
+) -> Result<Verified, i64> {
+    if total < header.len() || chunk.is_empty() { return Err(-1); }
+    let mut hash = azos_caps::seccomp::ImageHasher::new();
+    let mut off = 0;
+    if let Some(digest) = before.as_ref().and_then(digest_for) {
+        if read(header) != header.len() { return Err(-1); }
+        if let Some(stamp) = held_stamp(ops, path, before, total) {
+            return Ok(Verified { total, digest, hit: true, stamp: Some(stamp) });
+        }
+        hash.update(header);
+        off = header.len();
+    }
+    while off < total {
+        let want = (total - off).min(chunk.len());
+        let run = &mut chunk[..want];
+        if read(run) != run.len() { return Err(-1); }
+        let keep = header.len().saturating_sub(off).min(run.len());
+        if keep != 0 { header[off..off + keep].copy_from_slice(&run[..keep]); }
+        hash.update(run);
+        off += run.len();
+    }
+    let digest = hash.finalize();
+    let stamp = held_stamp(ops, path, before, total);
+    if let Some(s) = &stamp { remember(s, &digest); }
+    Ok(Verified { total, digest, hit: false, stamp })
+}
+
 // ── Kept frames ──────────────────────────────────────────────────────────────
 
 use azos_mm::image_frames::{ImagePages, KeptImage};
@@ -202,7 +235,7 @@ pub const FRAME_BUDGET: u32 =
     (azos_limits::EXEC_IMAGE_CACHE_KB as u64 * 1024 / azos_arch_api::PAGE_SIZE as u64) as u32;
 
 /// Images kept at once.
-pub const FRAME_SLOTS: usize = 8;
+pub const FRAME_SLOTS: usize = azos_limits::EXEC_FRAME_SLOTS;
 
 #[derive(Clone, Copy)]
 struct KeptSlot {
@@ -264,7 +297,8 @@ impl Drop for Pinned {
 }
 
 /// The kept image of exactly the bytes `stamp` names, pinned. Kept images
-/// of the same backend from an earlier epoch are dropped on the way.
+/// of the same backend from an earlier epoch are dropped on the way, and so
+/// is one with a frame that changed in memory: its file is read again.
 pub fn frames_for(stamp: &ContentStamp) -> Option<Pinned> {
     if FRAME_BUDGET == 0 || !trusted(stamp) { return None; }
     let mut f = FRAMES.lock();
@@ -275,6 +309,10 @@ pub fn frames_for(stamp: &ContentStamp) -> Option<Pinned> {
         let Some(k) = f.slots[i].as_mut() else { continue };
         if k.dead { continue; }
         if hit.is_none() && same_bytes(&k.stamp, stamp) {
+            if !k.pages.intact() {
+                f.kill(i);
+                continue;
+            }
             k.tick = tick;
             k.pins += 1;
             hit = Some(Pinned { slot: i, digest: k.digest, pages: k.pages, kept: k.kept });

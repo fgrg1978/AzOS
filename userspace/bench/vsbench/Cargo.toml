@@ -6,11 +6,15 @@ license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
 description = "Same ring-3 workload measured on Azos and on Linux/riscv64. One shared core, two syscall backends — the builds differ only in which kernel they call."
 
+[package.metadata.azos]
+check_variants = ["azos", "linux"]
+check_addons = ["fork-bomb", "pmm-counters"]
+
 [features]
 # Exactly one. `main.rs` refuses to build otherwise: a benchmark that silently
 # links the wrong ABI reports a number for the wrong kernel, which is worse
 # than not building.
-azos = ["azos_libsys"]
+azos = ["azos_libsys", "azos_lx_sys", "dep:azos_limits"]
 # `azos_libsys` for its PURE ring core only (`SpscRing`, `RingStep`,
 # `RingSleep`, `RingStats`): the Linux `ring-*` lanes run the same ring code
 # as AzOS and issue their own `futex` where AzOS issues notify. No libsys
@@ -26,6 +30,8 @@ linux = ["azos_libsys"]
 # / `fork+exit+wait` — the numbers `tools/bench/vsbench_aarch64.sh` compares run to
 # run — are measured by a binary that does not even link this code path.
 fork-bomb = []
+# Pair with kernel PMM_COUNTERS. The AzOS memory lane asks for two serial snapshots.
+pmm-counters = []
 # Canaries for `switch-loaded`'s instrument, never in a real run.
 # `switch-peer-canary`: the competitors exit without yielding, so the lane
 # must REFUSE (the known broken mode, now with the pipes in the path: the
@@ -43,9 +49,22 @@ lock-canary = []
 # lane must refuse ("no fault was taken") instead of reporting a number.
 fault-anon-no-touch-canary = []
 ring-stream-canary = []
+# `sched-no-load-canary`: the `sched-wake` and `cyclic-load` lanes start no
+# spinners, so each must refuse as "had no load". `hackbench-lost-canary`: the
+# receivers do not count what they read, so `hackbench` must refuse as "lost
+# messages".
+sched-no-load-canary = []
+hackbench-lost-canary = []
+# `domain-share-one-domain-canary`: both `domain-share` groups are the same
+# Domain, so the lane must refuse ("the same Domain") instead of reporting a split.
+domain-share-one-domain-canary = []
+# `periodic-no-wait-canary`: the `periodic-1khz` wait returns at once, so the lane must refuse ("wakes came ahead of their periods").
+periodic-no-wait-canary = []
 
 [dependencies]
 azos_libsys = { path = "../../../crates/core/libsys", optional = true }
+azos_lx_sys = { path = "../../lib/lx-sys", optional = true }
+azos_limits = { package = "azos_limits_core", path = "../../../crates/core/limits/core", optional = true }
 
 [profile.release]
 opt-level = "s"

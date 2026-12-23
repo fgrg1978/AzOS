@@ -28,7 +28,7 @@ fn rt_net_entries_open() {
     let records = |tid: u32| {
         let mut n = 0;
         azos_decision::for_each(|r| {
-            n += usize::from(r.rule == azos_decision::Rule::CapDenial as u8 && r.subject == tid && r.n[1] == crate::rt_socket::DENIAL_REALTIME_SOCKET_WAIT);
+            n += usize::from(r.rule == azos_decision::Rule::CapDenial as u8 && r.subject == tid && r.n[1] == azos_decision::numbers::DenialWhy::RealtimeSocketWait.code());
         });
         n
     };
@@ -77,7 +77,7 @@ fn rt_net_entries_open() {
     azos_sched::set_current_proc_tid(s.tid);
     azos_sched::set_current_task_tid(thread);
     azos_net::shim_arm_net_poll(true);
-    assert_ne!((KERNEL_IORING_OPS.net_recv)(s.tid, rw, buf.as_mut_ptr(), 4), Err(refusal), "a real-time thread of the owner's process");
+    assert_ne!((KERNEL_IORING_OPS.net_recv)(s.tid, rw.into(), buf.as_mut_slice().into()), Err(refusal), "a real-time thread of the owner's process");
     azos_net::shim_arm_net_poll(false);
     assert_eq!(records(thread), 0);
     azos_sched::set_current_proc_tid(0);

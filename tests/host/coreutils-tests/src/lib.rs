@@ -19,6 +19,7 @@ struct Handle {
 
 pub struct Mem {
     tree: BTreeMap<Vec<u8>, Node>,
+    listed: Vec<Vec<u8>>,
     handles: Vec<Option<Handle>>,
     pub stdin: Vec<u8>,
     stdin_pos: usize,
@@ -27,7 +28,6 @@ pub struct Mem {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub cwd: Vec<u8>,
-    pub env: Vec<Vec<u8>>,
     pub wall: Option<u64>,
     pub fold: bool,
     pub block: u32,
@@ -35,6 +35,8 @@ pub struct Mem {
     pub other_volume: Option<Vec<u8>>,
     /// Paths under this prefix refuse every change.
     pub read_only: Option<Vec<u8>>,
+    /// The one write tree, when set: only entries strictly beneath it change, and the refusal comes before any look at the path, as the kernel's.
+    pub write_tree: Option<Vec<u8>>,
     /// A directory below the root lists `.` and `..` first, as a FAT one does.
     pub dots: bool,
 }
@@ -42,6 +44,7 @@ pub struct Mem {
 impl Mem {
     pub fn new() -> Mem {
         Mem {
+            listed: Vec::new(),
             tree: BTreeMap::new(),
             handles: Vec::new(),
             stdin: Vec::new(),
@@ -50,12 +53,12 @@ impl Mem {
             stdout: Vec::new(),
             stderr: Vec::new(),
             cwd: b"/".to_vec(),
-            env: Vec::new(),
             wall: None,
             fold: false,
             block: 512,
             other_volume: None,
             read_only: None,
+            write_tree: None,
             dots: false,
         }
     }
@@ -131,7 +134,11 @@ impl Mem {
 
     fn writable(&self, p: &[u8]) -> Result<(), Error> {
         match &self.read_only {
-            Some(pre) if p.starts_with(pre) => Err(Error::Denied),
+            Some(pre) if p.starts_with(pre) => return Err(Error::Denied),
+            _ => {}
+        }
+        match &self.write_tree {
+            Some(root) if !p.strip_prefix(&root[..]).is_some_and(|rest| rest.len() > 1 && rest[0] == b'/') => Err(Error::Denied),
             _ => Ok(()),
         }
     }
@@ -153,9 +160,6 @@ impl Host for Mem {
         &self.cwd
     }
 
-    fn env(&self, i: usize) -> Option<&[u8]> {
-        self.env.get(i).map(|v| v.as_slice())
-    }
 
     fn wall_ns(&self) -> Option<u64> {
         self.wall
@@ -188,7 +192,8 @@ impl Host for Mem {
         }
     }
 
-    fn readdir(&mut self, p: &[u8], index: u32, name: &mut [u8; NAME_MAX]) -> Result<Option<Entry>, Error> {
+    /// The cookie numbers entries by when they were first listed, so it holds while others come and go.
+    fn readdir(&mut self, p: &[u8], cookie: u64, name: &mut [u8; NAME_MAX]) -> Result<Option<Entry>, Error> {
         if p != b"/" {
             match self.tree.get(p) {
                 Some(Node::Dir) => {}
@@ -200,13 +205,21 @@ impl Host for Mem {
         if self.dots && p != b"/" {
             kids.splice(0..0, [(b".".to_vec(), Node::Dir), (b"..".to_vec(), Node::Dir)]);
         }
-        let Some((n, node)) = kids.get(index as usize) else { return Ok(None) };
+        let mut listed = Vec::new();
+        for (n, node) in kids {
+            let full = [p, b"/", &n[..]].concat();
+            let id = self.listed.iter().position(|l| *l == full).unwrap_or_else(|| {
+                self.listed.push(full);
+                self.listed.len() - 1
+            }) as u64;
+            listed.push((id, n, node));
+        }
+        listed.sort_by_key(|e| e.0);
+        let Some((id, n, node)) = listed.into_iter().find(|e| e.0 >= cookie) else { return Ok(None) };
         name.fill(0);
-        name[..n.len()].copy_from_slice(n);
-        Ok(Some(match node {
-            Node::Dir => Entry { kind: Kind::Dir, size: 0 },
-            Node::File { data, .. } => Entry { kind: Kind::File, size: data.len() as u32 },
-        }))
+        name[..n.len()].copy_from_slice(&n);
+        let kind = if matches!(node, Node::Dir) { Kind::Dir } else { Kind::File };
+        Ok(Some(Entry { kind, next: id + 1 }))
     }
 
     fn open(&mut self, p: &[u8], mode: Open) -> Result<usize, Error> {
@@ -297,6 +310,15 @@ impl Host for Mem {
                 Ok(())
             }
         }
+    }
+
+    fn set_mtime(&mut self, p: &[u8], ns: u64) -> Result<(), Error> {
+        self.writable(p)?;
+        match self.tree.get_mut(p).ok_or(Error::NotFound)? {
+            Node::Dir => {}
+            Node::File { mtime, .. } => *mtime = ns / 1_000_000_000,
+        }
+        Ok(())
     }
 
     fn rename(&mut self, from: &[u8], to: &[u8]) -> Result<(), Error> {

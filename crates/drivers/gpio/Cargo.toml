@@ -29,3 +29,6 @@ azos_time = { workspace = true }
 azos_devif         = { workspace = true }
 # Kconfig GPIO_CONTROLLERS: the controllers `chips` keeps.
 azos_limits        = { package = "azos_limits_drivers", path = "../../core/limits/drivers" }
+
+[lints]
+workspace = true

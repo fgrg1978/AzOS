@@ -7,9 +7,10 @@
 //!
 //! Everything here is little-endian `repr(C)` with its size and offsets
 //! asserted below, and pure: the kernel builds a startup block with
-//! [`layout_startup`], `libsys` reads it back with [`StartupBlock::validate`],
+//! [`layout_startup`], `libsys` reads it back with [`StartupBlock::read`],
 //! and `tests/host/abi-tests` checks both against each other.
 
+use crate::cap::{ty, CapHandle, CapPerms, CapType};
 use crate::version::{check, Header};
 
 // ── SYS_SPAWN_EX ──────────────────────────────────────────────────────
@@ -17,14 +18,17 @@ use crate::version::{check, Header};
 /// `SpawnReq`'s major ([`crate::version`]). An entry of the lend list names
 /// the ROLE the child reads the handle by ([`Role`]), never a descriptor
 /// number, and carries the [`Shape`] of what it lends.
-pub const SPAWN_REQ_MAJOR: u16 = 1;
+pub const SPAWN_REQ_MAJOR: u16 = 3;
 /// `SpawnReq`'s minor.
 pub const SPAWN_REQ_MINOR: u16 = 0;
 /// The oldest minor the kernel takes.
 pub const SPAWN_REQ_MIN_MINOR: u16 = 0;
-/// The bytes of the fields of [`SPAWN_REQ_MIN_MINOR`].
-pub const SPAWN_REQ_MIN_SIZE: usize = SPAWN_REQ_SIZE;
-/// The header a writer of this ABI fills in [`SpawnReq::version`].
+/// The bytes of the fields of [`SPAWN_REQ_MIN_MINOR`]: a number, since [`SPAWN_REQ_SIZE`] grows with a later minor.
+pub const SPAWN_REQ_MIN_SIZE: usize = 64;
+/// The bytes of the fixed fields of each minor: one that adds a field adds its size here.
+const SPAWN_REQ_FIXED: [usize; SPAWN_REQ_MINOR as usize + 1] = [SPAWN_REQ_MIN_SIZE];
+const _: () = assert!(SPAWN_REQ_FIXED[SPAWN_REQ_MINOR as usize] == SPAWN_REQ_SIZE);
+/// Header of an empty request. A writer sets `size` to include its tails.
 pub const SPAWN_REQ_VERSION: Header = Header::new(SPAWN_REQ_MAJOR, SPAWN_REQ_MINOR, SPAWN_REQ_SIZE);
 
 /// `SpawnReq::flags`: when the caller exits, the kernel force-stops this child
@@ -48,34 +52,28 @@ pub const SPAWN_F_CONSOLE_IN: u32 = 4;
 /// spawn, and the child's Domain (and every Domain beneath it) is owned by the
 /// user's root (`owner_root`). Without a live grant the spawn is refused with
 /// `Denied` and nothing starts.
+///
+/// The owner is an opaque, stable account id (`u32`, 0 the system). It is never
+/// a row position, never reused, and carries no meaning a program may compute.
 pub const SPAWN_F_USER: u32 = 8;
 /// `SpawnReq::flags`: put a handle to the child's Domain (`ty::DOMAIN`, `READ |
-/// WRITE`) in the caller's table and write it to [`SpawnReq::domain_cap`]
+/// WRITE`, not to be lent: [`SPAWN_F_DOMAIN_LEND`]) in the caller's table and write it to [`SpawnReq::domain_cap`]
 /// before the child runs. It is a capability slot of the caller until the
 /// caller closes it, so a spawner asks for one only when it will stop, narrow
 /// or watch the child.
 pub const SPAWN_F_DOMAIN_CAP: u32 = 16;
+/// `SpawnReq::flags`, with [`SPAWN_F_DOMAIN_CAP`] (alone it is `Invalid`): the
+/// handle also carries `DUP` and `TRANSFER`, so the caller may lend it. A child
+/// of another topology row may hold more than its parent, so for one the spawn
+/// is `Denied` unless the topology row of the launch grant it names says
+/// `transfer` (the grant then carries `DUP`).
+pub const SPAWN_F_DOMAIN_LEND: u32 = 32;
 /// Every flag this kernel implements.
-pub const SPAWN_F_KNOWN: u32 = SPAWN_F_DIE_WITH_PARENT | SPAWN_F_CONSOLE_IN | SPAWN_F_USER | SPAWN_F_DOMAIN_CAP;
-
-/// Most entries in a lend list, and most roles a startup block carries.
-pub const SPAWN_MAX_MOVES: usize = 8;
-/// Roles a startup block describes.
-pub const STARTUP_ROLES: usize = 8;
-/// Most bytes of NUL-separated argv strings.
-pub const SPAWN_ARGV_MAX: usize = 1024;
-/// Most bytes of NUL-separated `KEY=VALUE` strings.
-pub const SPAWN_ENV_MAX: usize = 1024;
-/// Most argv strings.
-pub const SPAWN_ARGC_MAX: usize = 16;
-/// Most environment strings.
-pub const SPAWN_ENVC_MAX: usize = 16;
-/// Most bytes of the working directory, its NUL excluded.
-pub const SPAWN_CWD_MAX: usize = 64;
+pub const SPAWN_F_KNOWN: u32 = SPAWN_F_DIE_WITH_PARENT | SPAWN_F_CONSOLE_IN | SPAWN_F_USER | SPAWN_F_DOMAIN_CAP | SPAWN_F_DOMAIN_LEND;
 
 // ── Roles ───────────────────────────────────────────────────────────────────
 
-/// `Role` word of an empty startup slot.
+/// `Role` word of an unused slot in a construction buffer.
 pub const ROLE_NONE: u16 = 0;
 /// `Role` word of [`Role::In`].
 pub const ROLE_IN: u16 = 1;
@@ -87,14 +85,19 @@ pub const ROLE_LOG: u16 = 3;
 pub const ROLE_CONSOLE: u16 = 4;
 /// `Role` word of [`Role::Dir`].
 pub const ROLE_DIR: u16 = 5;
+/// Reserved `Role` word: the right to open a window on the compositor. No
+/// [`Role`] names it, so a spawn that lends it is refused and a program that
+/// finds it as an optional entry skips it.
+pub const ROLE_SCREEN: u16 = 6;
+/// Reserved `Role` word, like [`ROLE_SCREEN`]: the right to open a playback stream.
+pub const ROLE_SOUND: u16 = 7;
 /// `Role` word of [`Role::Grant`]`(0)`; `Grant(n)` is `ROLE_GRANT + n`.
 pub const ROLE_GRANT: u16 = 0x10;
 /// How many [`Role::Grant`] roles there are: `Grant(0)..Grant(ROLE_GRANTS)`.
-pub const ROLE_GRANTS: u8 = 8;
+pub const ROLE_GRANTS: u8 = 32;
 
 /// What a handle is lent to a child AS. The child asks for a role by name;
-/// nothing is numbered. The Linux personality alone turns roles into
-/// descriptors (`In` 0, `Out` 1, `Log` 2, `Grant(n)` 3 + n).
+/// nothing is numbered; a personality layer numbers roles itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     /// What the child reads: a file, a pipe's read end, a lent terminal.
@@ -110,10 +113,10 @@ pub enum Role {
     /// A further handle, numbered by the spawner (`Grant(n)`, `n` below
     /// [`ROLE_GRANTS`]): a tree, an endpoint, a file the child knows to ask for.
     Grant(u8),
-    /// A directory the child works beneath: a `Cap<Dir>` the spawner minted
+    /// The jail of the command: the smallest common ancestor of its operands
+    /// and working directory, a `Cap<Dir>` the spawner minted
     /// for it (`NODE_SUBDIR`), lent with the rights it holds or fewer. The
-    /// child reads it from its startup block; it is no descriptor and the
-    /// Linux personality does not number it.
+    /// child reads it from its startup block; it is no descriptor.
     Dir,
 }
 
@@ -146,31 +149,6 @@ impl Role {
         }
     }
 
-    /// The descriptor the Linux personality gives this role (`In` 0, `Out`
-    /// 1, `Log` 2, `Grant(n)` 3 + n); `None` for the console, which is not a
-    /// handle. The one place a role becomes a number.
-    pub const fn linux_fd(self) -> Option<usize> {
-        match self {
-            Role::In => Some(0),
-            Role::Out => Some(1),
-            Role::Log => Some(2),
-            Role::Console | Role::Dir => None,
-            Role::Grant(n) => Some(3 + n as usize),
-        }
-    }
-
-    /// The role the Linux personality lends descriptor `fd` as (the inverse
-    /// of [`Role::linux_fd`]); `None` past `Grant(ROLE_GRANTS - 1)`.
-    pub const fn from_linux_fd(fd: usize) -> Option<Self> {
-        match fd {
-            0 => Some(Role::In),
-            1 => Some(Role::Out),
-            2 => Some(Role::Log),
-            _ if fd < 3 + ROLE_GRANTS as usize => Some(Role::Grant((fd - 3) as u8)),
-            _ => None,
-        }
-    }
-
     /// Does the child READ what this role lends? A pipe's region lent as
     /// `In` is its read end; as any other role, its write end
     /// (`azos_bytepipe`'s rule, the one the kernel counts the child's ends
@@ -178,6 +156,18 @@ impl Role {
     #[inline(always)]
     pub const fn reads(self) -> bool {
         matches!(self, Role::In)
+    }
+
+    /// Can a handle of type `kind` be lent as this role? A pipe is lent as its region ([`ty::SHM`]). `Grant` is between the
+    /// spawner and the child, so it takes any type; `Console` takes no handle.
+    pub fn admits(self, kind: CapType) -> bool {
+        match self {
+            Role::In => kind == ty::FILE || kind == ty::SHM || kind == ty::ENDPOINT,
+            Role::Out | Role::Log => kind == ty::FILE || kind == ty::SHM,
+            Role::Dir => kind == ty::FILE,
+            Role::Console => false,
+            Role::Grant(_) => true,
+        }
     }
 }
 
@@ -217,67 +207,74 @@ impl Shape {
     }
 }
 
-/// `Move::kind`: a handle (a `Cap<File>`, moved; a pipe's `Cap<Shm>`, shared;
-/// none for [`Role::Console`]).
-pub const MOVE_KIND_HANDLE: u32 = 0;
-/// `Move::kind`: a call capability on an endpoint (`Cap<Endpoint>`, `WRITE`,
-/// badged, held with `TRANSFER` and without `READ`). It is moved, with the
-/// call right alone, and the child's topology row must name the endpoint in
-/// its `receives` list: otherwise the spawn is refused (`Denied`).
-pub const MOVE_KIND_ENDPOINT: u32 = 1;
-/// `Move::kind` flag, with [`MOVE_KIND_ENDPOINT`] only: offered, not
-/// required. A child whose row does not receive the endpoint is started
-/// without the role (the caller keeps the handle).
-pub const MOVE_F_OFFER: u32 = 1 << 8;
-/// The low byte of `Move::kind`: the kind of the entry.
-pub const MOVE_KIND_MASK: u32 = 0xFF;
+/// `Move::kind`: a handle, or the console (no handle).
+pub const MOVE_KIND_HANDLE: u8 = 0;
+/// `Move::kind`: a badged endpoint call capability, moved with `WRITE` alone.
+/// The child's topology row must name the endpoint in its `receives` list.
+pub const MOVE_KIND_ENDPOINT: u8 = 1;
+/// `Move::mflags`: an offered endpoint may be omitted if the row cannot receive it.
+pub const MOVE_F_OFFER: u8 = 1;
+/// `Move::mflags`: keep the held rights, regardless of the nonzero `perms` mask.
+pub const MOVE_F_SAME_RIGHTS: u8 = 2;
 
-/// One lend-list entry: give the caller's `handle` to the child as `role`,
-/// with rights `perms` (a subset of what the caller holds; 0 keeps them).
+/// One entry of the counted move tail of [`SpawnReq`].
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Move {
-    /// [`Role::word`]: the role the child reads the handle by.
+    /// Capability word in the spawner's table, zero for the console alone.
+    pub handle: u64,
+    /// [`Role::word`].
     pub role: u16,
-    /// [`Shape::word`]: what flows through it.
+    /// [`Shape::word`].
     pub shape: u8,
+    /// `MOVE_KIND_*`.
+    pub kind: u8,
+    /// Nonzero `CapPerms` bits from the caller, zero only for the console.
+    pub perms: u16,
+    /// `MOVE_F_*`.
+    pub mflags: u8,
     /// Zero.
     pub pad: u8,
-    /// A `Cap<File>` descriptor the caller holds, a
-    /// `Cap<Shm>` (a POSIX pipe's region: **shared** with the child, which
-    /// gets a derived copy and a reference of its own, while the caller keeps
-    /// its handle and its mapping); with [`MOVE_KIND_ENDPOINT`], a call
-    /// capability on an endpoint; 0 with [`Role::Console`], which lends none.
-    pub handle: u32,
-    /// `CapPerms` bits the child gets; 0 = the caller's. An endpoint entry
-    /// takes 0 or `WRITE`: the child gets the call right and nothing else.
-    pub perms: u32,
-    /// [`MOVE_KIND_HANDLE`] or [`MOVE_KIND_ENDPOINT`], with [`MOVE_F_OFFER`] on
-    /// an endpoint entry.
-    pub kind: u32,
+    /// Absolute expiry ceiling, zero to inherit the caller's expiry.
+    pub expiry_ns: u64,
+    /// The byte of a lent file where the child begins ([`RoleEntry::at`]).
+    /// Zero for whatever is not a file.
+    pub at: u64,
 }
 
 impl Move {
-    /// An entry that lends `handle` as `role`, bytes, the caller's rights.
-    pub const fn handle(role: Role, handle: u32) -> Self {
-        Self { role: role.word(), shape: SHAPE_BYTES, pad: 0, handle, perms: 0, kind: MOVE_KIND_HANDLE }
+    /// Lend a handle with the caller's rights and expiry. Use `with_perms`
+    /// with explicit read/write rights for `Role::Dir`.
+    pub const fn handle(role: Role, handle: u64) -> Self {
+        Self {
+            handle, role: role.word(), shape: SHAPE_BYTES, kind: MOVE_KIND_HANDLE,
+            perms: CapPerms::ALL.bits() as u16, mflags: MOVE_F_SAME_RIGHTS, pad: 0, expiry_ns: 0, at: 0,
+        }
+    }
+
+    /// Select explicit rights, a subset of those held by the caller.
+    pub const fn with_perms(mut self, perms: CapPerms) -> Self {
+        self.perms = perms.bits() as u16;
+        self.mflags &= !MOVE_F_SAME_RIGHTS;
+        self
+    }
+
+    /// The child begins at byte `at` of the lent file, where the caller stood.
+    pub const fn starting_at(mut self, at: u64) -> Self {
+        self.at = at;
+        self
     }
 
     /// The entry that lends the console ([`Role::Console`]).
     pub const fn console() -> Self {
-        Self::handle(Role::Console, 0)
+        Self { perms: 0, mflags: 0, ..Self::handle(Role::Console, 0) }
     }
 
-    /// An entry that hands the endpoint call right `handle` as `role`,
-    /// `offered` or required.
-    pub const fn endpoint(role: Role, handle: u32, offered: bool) -> Self {
+    /// Hand off the endpoint call right, offered or required.
+    pub const fn endpoint(role: Role, handle: u64, offered: bool) -> Self {
         Self {
-            role: role.word(),
-            shape: SHAPE_BYTES,
-            pad: 0,
-            handle,
-            perms: 0,
-            kind: MOVE_KIND_ENDPOINT | if offered { MOVE_F_OFFER } else { 0 },
+            kind: MOVE_KIND_ENDPOINT, perms: CapPerms::WRITE.bits() as u16,
+            mflags: if offered { MOVE_F_OFFER } else { 0 }, ..Self::handle(role, handle)
         }
     }
 
@@ -288,128 +285,220 @@ impl Move {
 
     /// Does this entry hand over an endpoint call capability?
     pub const fn is_endpoint(&self) -> bool {
-        self.kind & MOVE_KIND_MASK == MOVE_KIND_ENDPOINT
+        self.kind == MOVE_KIND_ENDPOINT
     }
 
-    /// Is this endpoint entry offered rather than required?
+    /// Is this endpoint offered?
     pub const fn offered(&self) -> bool {
-        self.kind & MOVE_F_OFFER != 0
+        self.mflags & MOVE_F_OFFER != 0
     }
 
-    /// Is `kind` one this kernel reads: a handle with no flag, or an
-    /// endpoint, offered or not.
-    const fn kind_known(&self) -> bool {
-        self.kind == MOVE_KIND_HANDLE || self.kind == MOVE_KIND_ENDPOINT || self.kind == MOVE_KIND_ENDPOINT | MOVE_F_OFFER
+    /// Are the held rights to be preserved?
+    pub const fn same_rights(&self) -> bool {
+        self.mflags & MOVE_F_SAME_RIGHTS != 0
+    }
+
+    /// Decode one move from wire bytes in the request copy.
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        Some(Self {
+            handle: u64::from_le_bytes(b.get(..8)?.try_into().ok()?),
+            role: u16::from_le_bytes(b.get(8..10)?.try_into().ok()?),
+            shape: *b.get(10)?, kind: *b.get(11)?,
+            perms: u16::from_le_bytes(b.get(12..14)?.try_into().ok()?),
+            mflags: *b.get(14)?, pad: *b.get(15)?,
+            expiry_ns: u64::from_le_bytes(b.get(16..24)?.try_into().ok()?),
+            at: u64::from_le_bytes(b.get(24..32)?.try_into().ok()?),
+        })
+    }
+
+    /// Encode one move in wire order.
+    pub fn to_bytes(self) -> [u8; 32] {
+        let mut b = [0; 32];
+        b[..8].copy_from_slice(&self.handle.to_le_bytes());
+        b[8..10].copy_from_slice(&self.role.to_le_bytes());
+        b[10] = self.shape;
+        b[11] = self.kind;
+        b[12..14].copy_from_slice(&self.perms.to_le_bytes());
+        b[14] = self.mflags;
+        b[15] = self.pad;
+        b[16..24].copy_from_slice(&self.expiry_ns.to_le_bytes());
+        b[24..].copy_from_slice(&self.at.to_le_bytes());
+        b
+    }
+
+    fn valid(&self) -> bool {
+        let Some(role) = self.role() else { return false };
+        let all = CapPerms::ALL.bits() as u16;
+        if self.pad != 0 || Shape::from_word(self.shape).is_none()
+            || CapHandle::from_wire(self.handle).is_none() || self.perms & !all != 0
+            || self.mflags & !(MOVE_F_OFFER | MOVE_F_SAME_RIGHTS) != 0
+            || (self.kind != MOVE_KIND_HANDLE && !self.is_endpoint())
+            || (self.offered() && !self.is_endpoint()) || !start_ok(role, self.handle, self.at)
+        {
+            return false;
+        }
+        if role == Role::Console {
+            return self.handle == 0 && self.perms == 0 && self.mflags == 0
+                && !self.is_endpoint() && self.expiry_ns == 0 && self.shape == SHAPE_BYTES;
+        }
+        if self.handle == 0 || self.perms == 0 {
+            return false;
+        }
+        if self.is_endpoint() && (self.same_rights() || self.perms != CapPerms::WRITE.bits() as u16) {
+            return false;
+        }
+        role != Role::Dir || (!self.is_endpoint() && !self.same_rights()
+            && self.perms & !(CapPerms::RW.bits() as u16) == 0)
     }
 }
 
-/// The `SYS_SPAWN_EX` request block.
+/// May an entry that lends `handle` as `role` begin at byte `at`? Only a file has bytes to begin at.
+const fn start_ok(role: Role, handle: u64, at: u64) -> bool {
+    if at == 0 || cfg!(feature = "role-offset-unchecked-canary") {
+        return true;
+    }
+    let file = match CapHandle::from_wire(handle) {
+        Some(h) => h.kind() == crate::cap::ty::FILE.raw(),
+        None => false,
+    };
+    file && at <= LEND_AT_MAX && !matches!(role, Role::Dir)
+}
+
+/// The largest start offset of a lent file.
+pub const LEND_AT_MAX: u64 = i64::MAX as u64;
+
+/// Fixed prefix of `SYS_SPAWN_EX`. The `version.size` bytes include this prefix,
+/// `nmoves` consecutive `Move`s, `argv_bytes` of NUL-terminated strings and
+/// `pers_bytes` of opaque personality data, in that order.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SpawnReq {
-    /// [`SPAWN_REQ_VERSION`]; the kernel checks it against
-    /// [`SPAWN_REQ_MAJOR`], [`SPAWN_REQ_MIN_MINOR`] and [`SPAWN_REQ_MIN_SIZE`].
+    /// Version and total byte size of the request.
     pub version: Header,
     /// `SPAWN_F_*`.
     pub flags: u32,
-    /// Strings at `argv_ptr`, at most [`SPAWN_ARGC_MAX`]; must match.
-    pub argc: u32,
-    /// NUL-separated argv strings (each ends with a NUL), or 0.
-    pub argv_ptr: u64,
-    /// Bytes at `argv_ptr`, at most [`SPAWN_ARGV_MAX`].
-    pub argv_bytes: u32,
-    /// Strings at `env_ptr`, at most [`SPAWN_ENVC_MAX`]; must match.
-    pub envc: u32,
-    /// NUL-separated `KEY=VALUE` strings, or 0.
-    pub env_ptr: u64,
-    /// Bytes at `env_ptr`, at most [`SPAWN_ENV_MAX`].
-    pub env_bytes: u32,
-    /// Entries used in `moves`.
+    /// Number of move entries.
     pub nmoves: u32,
-    /// NUL-terminated working directory, or 0.
-    pub cwd_ptr: u64,
-    /// Zero in. With [`SPAWN_F_DOMAIN_CAP`], out: the handle of the child's
-    /// Domain (`ty::DOMAIN`, `READ | WRITE`) when the spawn started a child,
-    /// else 0. The kernel writes it
-    /// before the child runs, so a block that asks must be writable memory: a
-    /// read-only one is `Fault` and nothing is created.
-    pub domain_cap: u32,
-    /// Zero: a block that sets it is refused.
-    pub reserved: u32,
-    /// The lend list: at most one entry per role.
-    pub moves: [Move; SPAWN_MAX_MOVES],
+    /// Zero on entry, the caller's handle to the child's Domain on success
+    /// when [`SPAWN_F_DOMAIN_CAP`] is set.
+    pub domain_cap: u64,
+    /// Number of NUL-terminated arguments.
+    pub argc: u32,
+    /// Size of the opaque compatibility tail, zero for native programs.
+    pub pers_bytes: u32,
+    /// Size of the argument tail.
+    pub argv_bytes: u32,
+    /// Zero.
+    pub reserved32: u32,
+    /// Zero.
+    pub reserved: [u64; 3],
 }
 
-/// Size of [`SpawnReq`] in bytes.
-pub const SPAWN_REQ_SIZE: usize = 192;
-const _: () = assert!(core::mem::size_of::<Move>() == 16);
+/// Size of the fixed [`SpawnReq`] prefix in bytes.
+pub const SPAWN_REQ_SIZE: usize = 64;
+/// Byte offset of [`SpawnReq::domain_cap`], the word the kernel writes back.
+pub const SPAWN_REQ_DOMAIN_CAP_OFFSET: usize = 16;
+const _: () = assert!(core::mem::size_of::<Move>() == 32);
+const _: () = assert!(core::mem::offset_of!(Move, handle) == 0);
+const _: () = assert!(core::mem::offset_of!(Move, role) == 8);
+const _: () = assert!(core::mem::offset_of!(Move, shape) == 10);
+const _: () = assert!(core::mem::offset_of!(Move, kind) == 11);
+const _: () = assert!(core::mem::offset_of!(Move, perms) == 12);
+const _: () = assert!(core::mem::offset_of!(Move, mflags) == 14);
+const _: () = assert!(core::mem::offset_of!(Move, pad) == 15);
+const _: () = assert!(core::mem::offset_of!(Move, expiry_ns) == 16);
+const _: () = assert!(core::mem::offset_of!(Move, at) == 24);
 const _: () = assert!(core::mem::size_of::<SpawnReq>() == SPAWN_REQ_SIZE);
 const _: () = assert!(core::mem::offset_of!(SpawnReq, flags) == 8);
-const _: () = assert!(core::mem::offset_of!(SpawnReq, argv_ptr) == 16);
-const _: () = assert!(core::mem::offset_of!(SpawnReq, env_ptr) == 32);
-const _: () = assert!(core::mem::offset_of!(SpawnReq, cwd_ptr) == 48);
-const _: () = assert!(core::mem::offset_of!(SpawnReq, nmoves) == 44);
-/// Byte offset of [`SpawnReq::domain_cap`], the one word the kernel writes back.
-pub const SPAWN_REQ_DOMAIN_CAP_OFFSET: usize = 56;
+const _: () = assert!(core::mem::offset_of!(SpawnReq, nmoves) == 12);
 const _: () = assert!(core::mem::offset_of!(SpawnReq, domain_cap) == SPAWN_REQ_DOMAIN_CAP_OFFSET);
-const _: () = assert!(core::mem::offset_of!(SpawnReq, moves) == 64);
+const _: () = assert!(core::mem::offset_of!(SpawnReq, argc) == 24);
+const _: () = assert!(core::mem::offset_of!(SpawnReq, pers_bytes) == 28);
+const _: () = assert!(core::mem::offset_of!(SpawnReq, argv_bytes) == 32);
+const _: () = assert!(core::mem::offset_of!(SpawnReq, reserved32) == 36);
+const _: () = assert!(core::mem::offset_of!(SpawnReq, reserved) == 40);
 
-/// Why a [`SpawnReq`] is malformed, before any handle or file is looked at.
+/// Why a request is malformed before looking at a capability table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpawnReqError {
-    /// A version header this ABI does not read, the reserved word set,
-    /// flags, a count over its limit, a role this ABI does not
-    /// have, a role named twice, a shape it does not have, padding not zero,
-    /// an entry kind this version does not have (or an endpoint entry
-    /// lending the console or asking for more than the call right), a
-    /// console entry with a handle or rights, or any other role without a
-    /// handle: `Invalid`.
+    /// Invalid version, size, count, flags, padding, strings or move.
     Invalid,
 }
 
 impl SpawnReq {
-    /// Check everything that does not need user memory or a capability table.
-    pub fn check_shape(&self) -> Result<(), SpawnReqError> {
-        let e = Err(SpawnReqError::Invalid);
+    /// Bound the complete copy using only the first eight bytes of the request.
+    pub fn read_len(header: Header, moves_max: usize, args_max: usize) -> Option<usize> {
+        check(header, SPAWN_REQ_MAJOR, SPAWN_REQ_MIN_MINOR, SPAWN_REQ_MIN_SIZE).ok()?;
+        let max = SPAWN_REQ_SIZE.checked_add(moves_max.checked_mul(core::mem::size_of::<Move>())?)?
+            .checked_add(args_max)?;
+        let size = header.size as usize;
+        (size <= max).then_some(size)
+    }
+
+    /// Check the copied prefix and validate the declared lengths before using
+    /// any of its tails. The caller also checks the copy length against it.
+    pub fn check_header(&self, moves_max: usize, args_max: usize) -> Result<(), SpawnReqError> {
+        let e = SpawnReqError::Invalid;
+        let moves_bytes = self.nmoves.checked_mul(core::mem::size_of::<Move>() as u32).ok_or(e)?;
+        let args_bytes = self.argv_bytes.checked_add(self.pers_bytes).ok_or(e)?;
+        let fixed = crate::fixed::len(&SPAWN_REQ_FIXED, self.version.minor) as u32;
+        let size = fixed.checked_add(moves_bytes).and_then(|n| n.checked_add(args_bytes)).ok_or(e)?;
         if check(self.version, SPAWN_REQ_MAJOR, SPAWN_REQ_MIN_MINOR, SPAWN_REQ_MIN_SIZE).is_err()
-            || self.domain_cap != 0
-            || self.reserved != 0
+            || self.version.size != size || self.nmoves as usize > moves_max
+            || args_bytes as usize > args_max || self.argc > self.argv_bytes
+            || self.argc.checked_mul(8).is_none()
+            || self.domain_cap != 0 || self.reserved32 != 0 || self.reserved != [0; 3]
+            || self.flags & !SPAWN_F_KNOWN != 0
+            || self.flags & (SPAWN_F_DOMAIN_CAP | SPAWN_F_DOMAIN_LEND) == SPAWN_F_DOMAIN_LEND
+        {
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Decode the fixed prefix from the request copy, as long as its minor has it.
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        let b: [u8; SPAWN_REQ_SIZE] = crate::fixed::fields(b, &SPAWN_REQ_FIXED)?;
+        let u32_at = |at: usize| u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
+        let u64_at = |at: usize| (u32_at(at) as u64) | ((u32_at(at + 4) as u64) << 32);
+        Some(Self {
+            version: Header::from_word(u64_at(0)), flags: u32_at(8), nmoves: u32_at(12),
+            domain_cap: u64_at(16), argc: u32_at(24), pers_bytes: u32_at(28),
+            argv_bytes: u32_at(32), reserved32: u32_at(36),
+            reserved: [u64_at(40), u64_at(48), u64_at(56)],
+        })
+    }
+
+    /// Encode the fixed prefix. The writer appends the three tails.
+    pub fn to_bytes(self) -> [u8; SPAWN_REQ_SIZE] {
+        let mut b = [0; SPAWN_REQ_SIZE];
+        let mut put = |at: usize, bytes: &[u8]| b[at..at + bytes.len()].copy_from_slice(bytes);
+        put(0, &self.version.to_word().to_le_bytes());
+        put(8, &self.flags.to_le_bytes());
+        put(12, &self.nmoves.to_le_bytes());
+        put(16, &self.domain_cap.to_le_bytes());
+        put(24, &self.argc.to_le_bytes());
+        put(28, &self.pers_bytes.to_le_bytes());
+        put(32, &self.argv_bytes.to_le_bytes());
+        put(36, &self.reserved32.to_le_bytes());
+        for (i, word) in self.reserved.iter().enumerate() {
+            put(40 + i * 8, &word.to_le_bytes());
+        }
+        b
+    }
+
+    /// Check the tails decoded from the same contiguous copy, using the
+    /// configured move and argument limits. Personality bytes are opaque.
+    pub fn check_shape(&self, moves: &[Move], argv: &[u8], pers: &[u8], moves_max: usize, args_max: usize) -> Result<(), SpawnReqError> {
+        self.check_header(moves_max, args_max)?;
+        let e = Err(SpawnReqError::Invalid);
+        if moves.len() != self.nmoves as usize || argv.len() != self.argv_bytes as usize
+            || pers.len() != self.pers_bytes as usize || count_cstrs(argv) != Some(self.argc as usize)
         {
             return e;
         }
-        if self.flags & !SPAWN_F_KNOWN != 0 {
-            return e;
-        }
-        if self.argv_bytes as usize > SPAWN_ARGV_MAX || self.argc as usize > SPAWN_ARGC_MAX
-            || self.env_bytes as usize > SPAWN_ENV_MAX || self.envc as usize > SPAWN_ENVC_MAX
-        {
-            return e;
-        }
-        if (self.argv_ptr == 0) != (self.argv_bytes == 0) || (self.env_ptr == 0) != (self.env_bytes == 0) {
-            return e;
-        }
-        let n = self.nmoves as usize;
-        if n > SPAWN_MAX_MOVES {
-            return e;
-        }
-        for (i, m) in self.moves[..n].iter().enumerate() {
-            let Some(role) = m.role() else { return e };
-            if m.pad != 0 || Shape::from_word(m.shape).is_none() || !m.kind_known()
-                || m.perms > crate::cap::CapPerms::ALL.bits() as u32
-            {
-                return e;
-            }
-            let console = role == Role::Console;
-            if console != (m.handle == 0) || (console && (m.perms != 0 || m.is_endpoint())) {
-                return e;
-            }
-            if m.is_endpoint() && m.perms != 0 && m.perms != crate::cap::CapPerms::WRITE.bits() as u32 {
-                return e;
-            }
-            if role == Role::Dir && (m.is_endpoint() || m.perms & !(crate::cap::CapPerms::RW.bits() as u32) != 0) {
-                return e;
-            }
-            if self.moves[..i].iter().any(|o| o.role == m.role) {
+        for (i, m) in moves.iter().enumerate() {
+            if !m.valid() || moves[..i].iter().any(|o| o.role == m.role) {
                 return e;
             }
         }
@@ -429,14 +518,10 @@ pub fn count_cstrs(blob: &[u8]) -> Option<usize> {
     Some(blob.iter().filter(|&&b| b == 0).count())
 }
 
-/// The argument block of a console program the kernel starts
-/// (`SYS_SPAWN_EX` by the component manager, `console_mode::console_start`):
-/// `args` (words separated by spaces, argv[0] first), or the image's name
-/// (the last component of `path`) alone when `args` has no word. Words that
-/// no longer fit [`SPAWN_ARGV_MAX`] are dropped, never cut. Returns the NUL-
-/// separated strings, their length and their count.
-pub fn console_argv(path: &[u8], args: &[u8]) -> ([u8; SPAWN_ARGV_MAX], usize, usize) {
-    let mut argv = [0u8; SPAWN_ARGV_MAX];
+/// Write the space-separated console arguments to `out` as NUL-terminated
+/// strings, falling back to the image name when there are no words. Returns
+/// (bytes, count), or `None` if the strings do not fit or contain a NUL.
+pub fn console_argv(path: &[u8], args: &[u8], out: &mut [u8]) -> Option<(usize, usize)> {
     let (mut al, mut argc) = (0usize, 0usize);
     let name = path.rsplit(|&b| b == b'/').next().unwrap_or(path);
     let mut words = args.split(|&b| b == b' ').filter(|w| !w.is_empty()).peekable();
@@ -444,29 +529,45 @@ pub fn console_argv(path: &[u8], args: &[u8]) -> ([u8; SPAWN_ARGV_MAX], usize, u
     let list: &mut dyn Iterator<Item = &[u8]> =
         if words.peek().is_some() { &mut words } else { &mut only_name.into_iter() };
     for w in list {
-        if al + w.len() + 1 <= argv.len() {
-            argv[al..al + w.len()].copy_from_slice(w);
-            al += w.len() + 1;
-            argc += 1;
+        let end = al.checked_add(w.len())?.checked_add(1)?;
+        if end > out.len() || w.contains(&0) {
+            return None;
         }
+        out[al..end - 1].copy_from_slice(w);
+        out[end - 1] = 0;
+        al = end;
+        argc = argc.checked_add(1)?;
     }
-    (argv, al, argc)
+    Some((al, argc))
 }
 
 // ── The startup block ───────────────────────────────────────────────────────
 
-/// `StartupBlock::magic`: `"KSB2"` read as a little-endian `u32`. It tells a
+/// `StartupBlock::magic`: `"KSB3"` read as a little-endian `u32`. It tells a
 /// block from whatever else `a1` could point at; the header versions it.
-pub const STARTUP_MAGIC: u32 = u32::from_le_bytes(*b"KSB2");
+pub const STARTUP_MAGIC: u32 = u32::from_le_bytes(*b"KSB3");
 /// `StartupBlock`'s major ([`crate::version`]).
-pub const STARTUP_MAJOR: u16 = 1;
+pub const STARTUP_MAJOR: u16 = 3;
 /// `StartupBlock`'s minor.
 pub const STARTUP_MINOR: u16 = 0;
 /// The oldest minor a reader of this ABI takes.
 pub const STARTUP_MIN_MINOR: u16 = 0;
-/// The bytes of the fields of [`STARTUP_MIN_MINOR`].
-pub const STARTUP_MIN_SIZE: usize = STARTUP_BLOCK_SIZE;
-/// The header the kernel writes in [`StartupBlock::version`].
+/// The bytes of the fields of [`STARTUP_MIN_MINOR`]: a number, since [`STARTUP_BLOCK_SIZE`] grows with a later minor.
+pub const STARTUP_MIN_SIZE: usize = 64;
+/// The bytes of the fixed fields of each minor: one that adds a field adds its size here.
+const STARTUP_FIXED: [usize; STARTUP_MINOR as usize + 1] = [STARTUP_MIN_SIZE];
+const _: () = assert!(STARTUP_FIXED[STARTUP_MINOR as usize] == STARTUP_BLOCK_SIZE);
+/// Block flag bits a reader must know: it refuses a block with one it does not.
+/// An unknown bit outside this range is skipped.
+pub const STARTUP_F_REQUIRED: u32 = 0xffff_0000;
+/// The spawn flags a child's block carries; the others are the spawner's.
+pub const STARTUP_F_KNOWN: u32 = SPAWN_F_CONSOLE_IN;
+/// [`RoleEntry::flags`]: a child that cannot read this entry must not run.
+pub const ROLE_F_REQUIRED: u8 = 1;
+/// How many different roles this ABI names: a reader with this many slots
+/// keeps every entry it knows, however many the block counts.
+pub const STARTUP_ROLES: usize = 5 + ROLE_GRANTS as usize;
+/// Header of an empty startup region. A writer sets `size` to include its tails.
 pub const STARTUP_VERSION: Header = Header::new(STARTUP_MAJOR, STARTUP_MINOR, STARTUP_BLOCK_SIZE);
 
 /// Bytes in the kernel-provided seed at native image entry.
@@ -484,63 +585,96 @@ pub struct StartSeedSlot {
 const _: () = assert!(core::mem::size_of::<StartSeedSlot>() == START_SEED_BYTES);
 const _: () = assert!(core::mem::align_of::<StartSeedSlot>() == 16);
 
-/// One role of a startup block: what the spawner lent the child as `role`.
-/// A slot's POSITION means nothing; the child finds a role by its word.
+/// One entry of the counted startup role tail, searched by its role word.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RoleEntry {
-    /// [`Role::word`], or [`ROLE_NONE`] for an empty slot.
+    /// Capability word in the child's table, zero for the console alone.
+    pub handle: u64,
+    /// [`Role::word`].
     pub role: u16,
     /// [`Shape::word`].
     pub shape: u8,
+    /// [`ROLE_F_REQUIRED`] or zero.
+    pub flags: u8,
     /// Zero.
-    pub pad: u8,
-    /// A capability handle in the child's own table; 0 for [`Role::Console`],
-    /// which lends none. Two roles naming one handle alias it (`2>&1`).
-    pub handle: u32,
+    pub pad: [u8; 4],
+    /// The byte of a lent file where the child's first read or write lands:
+    /// where the spawner stood in it. The kernel moves the open file there
+    /// before the child runs, so a child that never reads this word begins
+    /// there too; one that keeps its own place starts it here. Not authority:
+    /// the child may use any byte its handle allows. Zero leaves the file
+    /// where it stands, and is all that is not a file has.
+    pub at: u64,
 }
 
 impl RoleEntry {
-    /// The slot `role` lends `handle` as, bytes.
-    pub const fn new(role: Role, handle: u32) -> Self {
-        Self { role: role.word(), shape: SHAPE_BYTES, pad: 0, handle }
+    /// An unused slot ([`ROLE_NONE`]).
+    pub const EMPTY: Self = Self { handle: 0, role: ROLE_NONE, shape: SHAPE_BYTES, flags: 0, pad: [0; 4], at: 0 };
+
+    /// Lend `handle` as `role`, bytes.
+    pub const fn new(role: Role, handle: u64) -> Self {
+        Self { handle, role: role.word(), ..Self::EMPTY }
     }
 
-    /// The role of this slot (`None` for an empty one).
+    /// The role of this entry.
     pub const fn role(&self) -> Option<Role> {
         Role::from_word(self.role)
     }
 
-    /// Is this slot one this ABI version wrote: empty, or a known role with a
-    /// known shape, no padding, and a handle exactly when the role carries one.
-    const fn valid(&self) -> bool {
-        if self.pad != 0 {
-            return false;
+    /// Does this ABI name everything the entry says, its handle aside?
+    fn known(&self) -> bool {
+        self.role().is_some() && Shape::from_word(self.shape).is_some()
+            && self.flags & !ROLE_F_REQUIRED == 0 && self.pad == [0; 4]
+    }
+
+    fn valid(&self) -> bool {
+        self.known() && CapHandle::from_wire(self.handle).is_some() && match self.role() {
+            None => false,
+            Some(Role::Console) => self.shape == SHAPE_BYTES && self.handle == 0 && self.at == 0,
+            Some(role) => self.handle != 0 && start_ok(role, self.handle, self.at),
         }
-        match Role::from_word(self.role) {
-            None => self.role == ROLE_NONE && self.shape == 0 && self.handle == 0,
-            Some(Role::Console) => self.shape == SHAPE_BYTES && self.handle == 0,
-            Some(_) => Shape::from_word(self.shape).is_some() && self.handle != 0,
-        }
+    }
+
+    /// Decode one entry from its wire bytes.
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        Some(Self {
+            handle: u64::from_le_bytes(b.get(..8)?.try_into().ok()?),
+            role: u16::from_le_bytes(b.get(8..10)?.try_into().ok()?),
+            shape: *b.get(10)?,
+            flags: *b.get(11)?,
+            pad: b.get(12..16)?.try_into().ok()?,
+            at: u64::from_le_bytes(b.get(16..24)?.try_into().ok()?),
+        })
+    }
+
+    /// Encode one entry in wire order.
+    pub fn to_bytes(self) -> [u8; 24] {
+        let mut b = [0; 24];
+        b[..8].copy_from_slice(&self.handle.to_le_bytes());
+        b[8..10].copy_from_slice(&self.role.to_le_bytes());
+        b[10] = self.shape;
+        b[11] = self.flags;
+        b[12..16].copy_from_slice(&self.pad);
+        b[16..].copy_from_slice(&self.at.to_le_bytes());
+        b
     }
 }
 
-/// The slot of `role` in `roles`, found by its word, wherever it sits.
-pub fn role_entry(roles: &[RoleEntry; STARTUP_ROLES], role: Role) -> Option<RoleEntry> {
-    // `role-index-as-fd-canary`: the slot is read by the role's word as if
-    // the kernel laid the roles out in order, which it does not promise.
+/// The entry of `role`, found by its word, wherever it sits.
+pub fn role_entry(roles: &[RoleEntry], role: Role) -> Option<RoleEntry> {
     #[cfg(feature = "role-index-as-fd-canary")]
     {
         let i = role.word() as usize;
-        return if i < STARTUP_ROLES && roles[i].role == role.word() { Some(roles[i]) } else { None };
+        return roles.get(i).copied().filter(|r| r.role == role.word());
     }
     #[cfg(not(feature = "role-index-as-fd-canary"))]
     roles.iter().copied().find(|r| r.role == role.word())
 }
 
-/// Put `entry` in `roles`: over the slot that already holds its role, else in
-/// the first empty one. `false` when every slot is taken by another role.
-pub fn role_set(roles: &mut [RoleEntry; STARTUP_ROLES], entry: RoleEntry) -> bool {
+/// Set an entry in a caller's construction buffer, replacing its role or
+/// using the first unused slot. Publish only the populated prefix.
+pub fn role_set(roles: &mut [RoleEntry], entry: RoleEntry) -> bool {
     let at = roles.iter().position(|r| r.role == entry.role).or_else(|| roles.iter().position(|r| r.role == ROLE_NONE));
     match at {
         Some(i) => {
@@ -551,75 +685,151 @@ pub fn role_set(roles: &mut [RoleEntry; STARTUP_ROLES], entry: RoleEntry) -> boo
     }
 }
 
-/// What a child spawned by `SYS_SPAWN_EX` receives: its address is in `a1`
-/// (`x1`) at the image's entry point. The strings it points at sit beside it
-/// at the top of the child's stack.
+/// Fixed startup prefix, whose address is in `a1` (`x1`) at entry. The counted
+/// roles, argv and opaque personality bytes follow in the same region.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StartupBlock {
-    /// [`STARTUP_VERSION`]; a reader checks it against [`STARTUP_MAJOR`],
-    /// [`STARTUP_MIN_MINOR`] and [`STARTUP_MIN_SIZE`].
+    /// Version and total region size in bytes.
     pub version: Header,
     /// [`STARTUP_MAGIC`].
     pub magic: u32,
-    /// The request's `SPAWN_F_*` flags.
+    /// [`STARTUP_F_KNOWN`] flags; [`STARTUP_F_REQUIRED`] says which a reader must know.
     pub flags: u32,
-    /// argv strings.
+    /// Number of argv strings.
     pub argc: u32,
-    /// Environment strings.
-    pub envc: u32,
+    /// Number of roles.
+    pub nroles: u32,
     /// NUL-separated argv strings.
     pub argv: u64,
     /// Bytes at `argv`.
     pub argv_bytes: u32,
-    /// Bytes at `env`.
-    pub env_bytes: u32,
-    /// NUL-separated `KEY=VALUE` strings.
-    pub env: u64,
-    /// The working directory (NUL-terminated), or 0.
-    pub cwd: u64,
-    /// Bytes of the working directory, NUL excluded.
-    pub cwd_bytes: u32,
-    /// Zero.
-    pub reserved: u32,
-    /// The roles lent, in no promised order; empty slots are [`ROLE_NONE`].
-    pub roles: [RoleEntry; STARTUP_ROLES],
+    /// Bytes at `pers`.
+    pub pers_bytes: u32,
+    /// Opaque compatibility data, zero for an empty tail.
+    pub pers: u64,
+    /// Address of the consecutive role entries, zero if empty.
+    pub roles: u64,
+    /// User virtual address of the vDSO, always nonzero: the only place a program
+    /// learns it from (`vdso::adopt_base`).
+    pub vdso_base: u64,
 }
 
-/// Size of [`StartupBlock`] in bytes.
-pub const STARTUP_BLOCK_SIZE: usize = 128;
-const _: () = assert!(core::mem::size_of::<RoleEntry>() == 8);
+/// Size of the fixed [`StartupBlock`] prefix in bytes.
+pub const STARTUP_BLOCK_SIZE: usize = 64;
+const _: () = assert!(core::mem::size_of::<RoleEntry>() == 24);
+const _: () = assert!(core::mem::offset_of!(RoleEntry, handle) == 0);
+const _: () = assert!(core::mem::offset_of!(RoleEntry, role) == 8);
+const _: () = assert!(core::mem::offset_of!(RoleEntry, shape) == 10);
+const _: () = assert!(core::mem::offset_of!(RoleEntry, flags) == 11);
+const _: () = assert!(core::mem::offset_of!(RoleEntry, pad) == 12);
+const _: () = assert!(core::mem::offset_of!(RoleEntry, at) == 16);
 const _: () = assert!(core::mem::size_of::<StartupBlock>() == STARTUP_BLOCK_SIZE);
 const _: () = assert!(core::mem::offset_of!(StartupBlock, magic) == 8);
 const _: () = assert!(core::mem::offset_of!(StartupBlock, flags) == 12);
 const _: () = assert!(core::mem::offset_of!(StartupBlock, argc) == 16);
+const _: () = assert!(core::mem::offset_of!(StartupBlock, nroles) == 20);
 const _: () = assert!(core::mem::offset_of!(StartupBlock, argv) == 24);
 const _: () = assert!(core::mem::offset_of!(StartupBlock, argv_bytes) == 32);
-const _: () = assert!(core::mem::offset_of!(StartupBlock, env) == 40);
-const _: () = assert!(core::mem::offset_of!(StartupBlock, cwd) == 48);
-const _: () = assert!(core::mem::offset_of!(StartupBlock, cwd_bytes) == 56);
-const _: () = assert!(core::mem::offset_of!(StartupBlock, roles) == 64);
+const _: () = assert!(core::mem::offset_of!(StartupBlock, pers_bytes) == 36);
+const _: () = assert!(core::mem::offset_of!(StartupBlock, pers) == 40);
+const _: () = assert!(core::mem::offset_of!(StartupBlock, roles) == 48);
+const _: () = assert!(core::mem::offset_of!(StartupBlock, vdso_base) == 56);
+
+/// The startup region's byte size, before rounding to pages for allocation.
+pub fn startup_size(nroles: usize, argv_bytes: usize, pers_bytes: usize) -> Option<usize> {
+    let end = STARTUP_BLOCK_SIZE.checked_add(nroles.checked_mul(core::mem::size_of::<RoleEntry>())?)?
+        .checked_add(argv_bytes)?.checked_add(pers_bytes)?;
+    u32::try_from(end).ok()?;
+    Some(end)
+}
 
 impl StartupBlock {
-    /// Is this a block this ABI reads? Checks the header (a newer minor's tail
-    /// is not read), the magic, the roles and the limits; the pointers are the
-    /// kernel's to have made right.
-    pub fn validate(&self) -> bool {
-        check(self.version, STARTUP_MAJOR, STARTUP_MIN_MINOR, STARTUP_MIN_SIZE).is_ok()
-            && self.magic == STARTUP_MAGIC
-            && self.reserved == 0
-            && self.argc as usize <= SPAWN_ARGC_MAX
-            && self.envc as usize <= SPAWN_ENVC_MAX
-            && self.argv_bytes as usize <= SPAWN_ARGV_MAX
-            && self.env_bytes as usize <= SPAWN_ENV_MAX
-            && self.cwd_bytes as usize <= SPAWN_CWD_MAX
-            && self.roles.iter().all(|r| r.valid())
-            && self.roles.iter().enumerate().all(|(i, r)| r.role == ROLE_NONE || !self.roles[..i].iter().any(|o| o.role == r.role))
+    /// The bytes of the region at `base` that starts with `prefix`, as its
+    /// writer declared them. `None`: not a block this reader reads.
+    pub fn region_len(prefix: &[u8], base: u64) -> Option<usize> {
+        let b = Self::from_bytes(prefix)?;
+        let ok = check(b.version, STARTUP_MAJOR, STARTUP_MIN_MINOR, STARTUP_MIN_SIZE).is_ok() && b.magic == STARTUP_MAGIC
+            && base != 0 && base % 16 == 0 && base.checked_add(b.version.size as u64).is_some();
+        ok.then_some(b.version.size as usize)
     }
 
-    /// The slot of `role`, by its word ([`role_entry`]).
-    pub fn role(&self, role: Role) -> Option<RoleEntry> {
-        role_entry(&self.roles, role)
+    /// The `len` bytes at user address `ptr` of the `region` at `base`, past
+    /// the fixed prefix. An empty tail is empty wherever it points.
+    pub fn tail(region: &[u8], base: u64, ptr: u64, len: usize) -> Option<&[u8]> {
+        if len == 0 {
+            return Some(&[]);
+        }
+        let at = usize::try_from(ptr.checked_sub(base)?).ok()?;
+        if at < STARTUP_MIN_SIZE {
+            return None;
+        }
+        region.get(at..at.checked_add(len)?)
+    }
+
+    /// Read the block of this minor or a newer one from its whole `region`
+    /// ([`region_len`](Self::region_len) bytes at `base`). An optional flag or
+    /// role entry this ABI does not know is skipped, a required one refuses
+    /// the block. The known entries go to the start of `roles`, and the
+    /// returned block counts only those.
+    pub fn read(region: &[u8], base: u64, roles: &mut [RoleEntry]) -> Option<Self> {
+        let b = Self::from_bytes(region)?;
+        if Self::region_len(region, base)? != region.len() || b.vdso_base == 0
+            || b.flags & STARTUP_F_REQUIRED & !STARTUP_F_KNOWN != 0 || b.argc.checked_mul(8).is_none()
+        {
+            return None;
+        }
+        let entry = core::mem::size_of::<RoleEntry>();
+        let raw = Self::tail(region, base, b.roles, (b.nroles as usize).checked_mul(entry)?)?;
+        let argv = Self::tail(region, base, b.argv, b.argv_bytes as usize)?;
+        Self::tail(region, base, b.pers, b.pers_bytes as usize)?;
+        if count_cstrs(argv)? != b.argc as usize {
+            return None;
+        }
+        let mut kept = 0;
+        for e in raw.chunks_exact(entry) {
+            let e = RoleEntry::from_bytes(e)?;
+            if !e.known() {
+                if e.flags & ROLE_F_REQUIRED != 0 {
+                    return None;
+                }
+                continue;
+            }
+            if !e.valid() || roles[..kept].iter().any(|o| o.role == e.role) {
+                return None;
+            }
+            *roles.get_mut(kept)? = e;
+            kept += 1;
+        }
+        Some(Self { nroles: kept as u32, ..b })
+    }
+
+    /// Check the prefix a writer of this ABI lays out: the exact size, the
+    /// tails in order and no flag it does not know.
+    fn validate_header(&self, base: u64, moves_max: usize) -> bool {
+        let nroles = self.nroles as usize;
+        let Some(size) = startup_size(nroles, self.argv_bytes as usize, self.pers_bytes as usize) else { return false };
+        if check(self.version, STARTUP_MAJOR, STARTUP_MIN_MINOR, STARTUP_MIN_SIZE).is_err()
+            || self.magic != STARTUP_MAGIC || self.version.size as usize != size
+            || self.vdso_base == 0 || self.flags & !STARTUP_F_KNOWN != 0
+            || base == 0 || base % 16 != 0 || base.checked_add(size as u64).is_none()
+            || nroles > moves_max || self.argc > self.argv_bytes || self.argc.checked_mul(8).is_none()
+        {
+            return false;
+        }
+        let roles_at = base + STARTUP_BLOCK_SIZE as u64;
+        let argv_at = roles_at + (nroles * core::mem::size_of::<RoleEntry>()) as u64;
+        let pers_at = argv_at + self.argv_bytes as u64;
+        self.roles == if nroles == 0 { 0 } else { roles_at }
+            && self.argv == if self.argv_bytes == 0 { 0 } else { argv_at }
+            && self.pers == if self.pers_bytes == 0 { 0 } else { pers_at }
+    }
+
+    /// Check the prefix and role entries a writer of this ABI lays out at `base`.
+    /// A reader takes more than this: [`read`](Self::read).
+    pub fn validate(&self, base: u64, roles: &[RoleEntry], moves_max: usize) -> bool {
+        self.validate_header(base, moves_max) && self.nroles as usize == roles.len()
+            && roles.iter().enumerate().all(|(i, r)| r.valid() && !roles[..i].iter().any(|o| o.role == r.role))
     }
 
     fn to_bytes(self) -> [u8; STARTUP_BLOCK_SIZE] {
@@ -629,108 +839,59 @@ impl StartupBlock {
         put(8, &self.magic.to_le_bytes());
         put(12, &self.flags.to_le_bytes());
         put(16, &self.argc.to_le_bytes());
-        put(20, &self.envc.to_le_bytes());
+        put(20, &self.nroles.to_le_bytes());
         put(24, &self.argv.to_le_bytes());
         put(32, &self.argv_bytes.to_le_bytes());
-        put(36, &self.env_bytes.to_le_bytes());
-        put(40, &self.env.to_le_bytes());
-        put(48, &self.cwd.to_le_bytes());
-        put(56, &self.cwd_bytes.to_le_bytes());
-        put(60, &self.reserved.to_le_bytes());
-        for (i, r) in self.roles.iter().enumerate() {
-            put(64 + 8 * i, &r.role.to_le_bytes());
-            put(66 + 8 * i, &[r.shape, r.pad]);
-            put(68 + 8 * i, &r.handle.to_le_bytes());
-        }
+        put(36, &self.pers_bytes.to_le_bytes());
+        put(40, &self.pers.to_le_bytes());
+        put(48, &self.roles.to_le_bytes());
+        put(56, &self.vdso_base.to_le_bytes());
         o
     }
 
-    /// Decode a block from its bytes (the inverse of what [`layout_startup`]
-    /// writes): the fields this ABI knows, whatever a newer minor adds after
-    /// them. `None` if `b` is shorter than they are.
+    /// Decode the fixed prefix of a startup block from its bytes, as long as its minor has it.
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
-        if b.len() < STARTUP_BLOCK_SIZE {
-            return None;
-        }
+        let b: [u8; STARTUP_BLOCK_SIZE] = crate::fixed::fields(b, &STARTUP_FIXED)?;
         let u32_at = |at: usize| u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
         let u64_at = |at: usize| (u32_at(at) as u64) | ((u32_at(at + 4) as u64) << 32);
-        let mut roles = [RoleEntry::default(); STARTUP_ROLES];
-        for (i, r) in roles.iter_mut().enumerate() {
-            let at = 64 + 8 * i;
-            *r = RoleEntry { role: u16::from_le_bytes([b[at], b[at + 1]]), shape: b[at + 2], pad: b[at + 3], handle: u32_at(at + 4) };
-        }
         Some(Self {
-            version: Header::from_word(u64_at(0)),
-            magic: u32_at(8),
-            flags: u32_at(12),
-            argc: u32_at(16),
-            envc: u32_at(20),
-            argv: u64_at(24),
-            argv_bytes: u32_at(32),
-            env_bytes: u32_at(36),
-            env: u64_at(40),
-            cwd: u64_at(48),
-            cwd_bytes: u32_at(56),
-            reserved: u32_at(60),
-            roles,
+            version: Header::from_word(u64_at(0)), magic: u32_at(8), flags: u32_at(12),
+            argc: u32_at(16), nroles: u32_at(20), argv: u64_at(24), argv_bytes: u32_at(32),
+            pers_bytes: u32_at(36), pers: u64_at(40), roles: u64_at(48), vdso_base: u64_at(56),
         })
     }
 }
 
-/// Lay out a startup block and its strings in `out`, which is mapped at user
-/// address `base` (16-byte aligned). Order: the block first, then argv, env,
-/// and the cwd with its NUL, each 8-byte aligned. Returns the bytes used, or
-/// `None` if they do not fit, `base` is misaligned, or a blob is not a
-/// sequence of NUL-terminated strings matching its count.
+/// Lay out the prefix, consecutive roles, argv and opaque personality data
+/// in `out`, mapped at `base` (16-byte aligned). Returns the bytes used, or `None` if the region or its contents are invalid.
 #[allow(clippy::too_many_arguments, reason = "one parameter per startup-block field")]
 pub fn layout_startup(
-    out: &mut [u8],
-    base: u64,
-    argv: &[u8],
-    argc: u32,
-    env: &[u8],
-    envc: u32,
-    cwd: &[u8],
-    flags: u32,
-    roles: &[RoleEntry; STARTUP_ROLES],
+    out: &mut [u8], base: u64, argv: &[u8], argc: u32, pers: &[u8], flags: u32,
+    roles: &[RoleEntry], vdso_base: u64, moves_max: usize,
 ) -> Option<usize> {
-    if base % 16 != 0 || cwd.len() > SPAWN_CWD_MAX || cwd.contains(&0) {
+    let end = startup_size(roles.len(), argv.len(), pers.len())?;
+    if end > out.len() || count_cstrs(argv)? != argc as usize {
         return None;
     }
-    if count_cstrs(argv)? != argc as usize || count_cstrs(env)? != envc as usize {
-        return None;
-    }
-    let align8 = |n: usize| (n + 7) & !7;
-    let argv_at = STARTUP_BLOCK_SIZE;
-    let env_at = align8(argv_at + argv.len());
-    let cwd_at = align8(env_at + env.len());
-    let end = if cwd.is_empty() { cwd_at } else { cwd_at + cwd.len() + 1 };
-    if end > out.len() {
-        return None;
-    }
+    base.checked_add(end as u64)?;
+    let argv_at = STARTUP_BLOCK_SIZE + roles.len() * core::mem::size_of::<RoleEntry>();
+    let pers_at = argv_at + argv.len();
     let ptr = |at: usize, len: usize| if len == 0 { 0 } else { base + at as u64 };
     let block = StartupBlock {
-        version: STARTUP_VERSION,
-        magic: STARTUP_MAGIC,
-        reserved: 0,
-        argc,
-        envc,
-        argv: ptr(argv_at, argv.len()),
-        argv_bytes: argv.len() as u32,
-        env_bytes: env.len() as u32,
-        env: ptr(env_at, env.len()),
-        cwd: ptr(cwd_at, cwd.len()),
-        cwd_bytes: cwd.len() as u32,
-        flags,
-        roles: *roles,
+        version: Header::new(STARTUP_MAJOR, STARTUP_MINOR, end), magic: STARTUP_MAGIC, flags,
+        argc, nroles: roles.len() as u32, argv: ptr(argv_at, argv.len()), argv_bytes: argv.len() as u32,
+        pers: ptr(pers_at, pers.len()), pers_bytes: pers.len() as u32,
+        roles: ptr(STARTUP_BLOCK_SIZE, roles.len()), vdso_base,
     };
-    out[..end].fill(0);
-    out[..STARTUP_BLOCK_SIZE].copy_from_slice(&block.to_bytes());
-    out[argv_at..argv_at + argv.len()].copy_from_slice(argv);
-    out[env_at..env_at + env.len()].copy_from_slice(env);
-    if !cwd.is_empty() {
-        out[cwd_at..cwd_at + cwd.len()].copy_from_slice(cwd);
+    if !block.validate(base, roles, moves_max) {
+        return None;
     }
+    out[..STARTUP_BLOCK_SIZE].copy_from_slice(&block.to_bytes());
+    for (bytes, role) in out[STARTUP_BLOCK_SIZE..argv_at].chunks_exact_mut(core::mem::size_of::<RoleEntry>()).zip(roles) {
+        bytes.copy_from_slice(&role.to_bytes());
+    }
+    out[argv_at..pers_at].copy_from_slice(argv);
+    out[pers_at..end].copy_from_slice(pers);
     Some(end)
 }
 
@@ -738,6 +899,10 @@ pub fn layout_startup(
 
 /// `LOG_CONSOLE_WAIT` timeout: wait with no deadline.
 pub const CONSOLE_WAIT_FOREVER: u64 = u64::MAX;
+
+/// Terminal v2 read_event request header, used to identify an external input wait.
+pub const TERMINAL_READ_EVENT: u64 = (0x5445_524du64 << 32) | (2 << 16) | 9;
+
 
 // ── SYS_STOP ──────────────────────────────────────────────────────
 

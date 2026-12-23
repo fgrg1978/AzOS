@@ -34,9 +34,10 @@ mod wire;
 use alloc::format;
 use alloc::vec::Vec;
 use auth::AuthKey;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::Ordering;
 use azos_inspect_lib::{str_in, Inspector, Source};
 use azos_libsys as sys;
+use azos_libsys::spawn;
 use sys::call_error::FsError;
 use azos_ualloc::UserAlloc;
 use req::{Lend, ReqBuilder};
@@ -47,7 +48,7 @@ use session::{Read, Runner, Session};
 static ALLOC: UserAlloc = UserAlloc::new();
 
 /// Kernel port for this Domain's memory pressure. 0 means there is none.
-static PRESSURE_PORT: AtomicU32 = AtomicU32::new(0);
+static PRESSURE_PORT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static PRESSURE: policy::Pressure = policy::Pressure::new();
 
 /// Next queued pressure level, or `None` when the port is empty. Do not allocate: the allocator calls this with its lock held.
@@ -104,7 +105,8 @@ const BUSY_MS: u64 = 1;
 const IDLE_MS: u64 = 5;
 /// Pause between accept attempts while nobody is connected.
 const LISTEN_MS: u64 = 20;
-const CWD: &[u8] = b"/fat";
+/// Poll period of the wait for the entropy seed.
+const SEED_POLL_MS: u64 = 100;
 
 /// `REWRITE` replaces the file. `APPEND` adds to it. Both create the file when it is missing.
 const REWRITE: sys::OpenFlags = sys::OpenFlags::WRITE.union(sys::OpenFlags::CREATE).union(sys::OpenFlags::TRUNCATE);
@@ -119,41 +121,32 @@ fn open_path(path: &[u8], flags: sys::OpenFlags) -> Result<sys::Cap<sys::targets
     sys::fs::open_own(sys::name_beneath(OWN, path).ok_or(FsError::Invalid)?, flags)
 }
 
-/// Whole file, stopping at `buf.len()`. `Err` is the open failing; a short file is still `Ok`.
+/// Whole file, stopping at `buf.len()`. `Err` when it does not open or a read fails: a prefix is not the file.
 fn read_file(path: &[u8], buf: &mut [u8]) -> Result<usize, FsError> {
     let file = open_path(path, sys::OpenFlags::READ)?;
     let mut got = 0;
     while got < buf.len() {
-        match sys::fs::read(file.as_ref(), &mut buf[got..]) {
-            Ok(n @ 1..) => got += n,
-            _ => break,
+        match sys::fs::read_at(file.as_ref(), got as u64, &mut buf[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(_) => return Err(FsError::Refused),
         }
     }
     Ok(got)
 }
 
-/// Size of the file, by reading at most `cap` bytes. There is no stat.
+/// Size of the file, at most `cap`; 0 for none.
 fn file_len(path: &[u8], cap: usize) -> usize {
-    let Ok(file) = open_path(path, sys::OpenFlags::READ) else {
-        return 0;
-    };
-    let mut buf = [0u8; 512];
-    let mut len = 0usize;
-    while len < cap {
-        match sys::fs::read(file.as_ref(), &mut buf) {
-            Ok(n @ 1..) => len += n,
-            _ => break,
-        }
-    }
-    len
+    let Ok(file) = open_path(path, sys::OpenFlags::READ) else { return 0 };
+    sys::fs::stat(file.as_ref()).map_or(0, |st| usize::try_from(st.size).map_or(cap, |n| n.min(cap)))
 }
 
 /// `Err` unless every byte of `data` was written.
 fn write_file(path: &[u8], flags: sys::OpenFlags, data: &[u8]) -> Result<(), ()> {
-    let file = open_path(path, flags).map_err(|_| ())?;
+    let file = open_path(path, flags | sys::OpenFlags::APPEND).map_err(|_| ())?;
     let mut at = 0;
     while at < data.len() {
-        match sys::fs::write(file.as_ref(), &data[at..]) {
+        match sys::fs::append(file.as_ref(), &data[at..]) {
             Ok(n @ 1..) => at += n,
             _ => return Err(()),
         }
@@ -162,9 +155,9 @@ fn write_file(path: &[u8], flags: sys::OpenFlags, data: &[u8]) -> Result<(), ()>
 }
 
 struct Host {
-    entropy: u32,
+    entropy: azos_abi::cap::HandleWord,
     /// Kernel `keys` endpoint. `host_key` is this host key's handle on it.
-    keys: u32,
+    keys: azos_abi::cap::HandleWord,
     host_key: u32,
     trail: policy::Trail,
     refusals: policy::Refusals,
@@ -339,7 +332,7 @@ fn host_key_name() -> [u64; sys::dev::keys::NAME_WORDS] {
 
 /// Handle and public key. Prefer image-bound `sshd.host`: stable for this measurement, different after the image changes.
 /// If nothing can be derived (no board key sector, or the loader did not measure us), use a key that lives for this boot only, owner-wide, because an unmeasured image has no image to bind. `None`: no right on the endpoint, or the pool has no seed.
-fn open_host_key(ep: u32) -> Option<(u32, [u8; 32])> {
+fn open_host_key(ep: azos_abi::cap::HandleWord) -> Option<(u32, [u8; 32])> {
     use sys::dev::KeysCall;
     // Not a `use` of `sys::dev::keys`. The seccomp scanner reads that path as a libsys function named `keys`.
     type Policy = sys::dev::keys::Policy;
@@ -392,6 +385,7 @@ fn load_keys() -> auth::Parsed {
     let cell = unsafe { &mut *LOGINS_VIEW.0.get() };
     if cell.is_none() {
         let tree = sys::inspect_map(azos_abi::cap::SHM_INSPECT_LOGINS)
+            .map_err(|e| e.word())
             // SAFETY: the mapping lives as long as the task, read-only, and the kernel writes it only with aligned 64-bit stores.
             .and_then(|m| unsafe { Inspector::from_mapped(m, None) }.map_err(|_| -1));
         match tree {
@@ -416,29 +410,29 @@ fn load_keys() -> auth::Parsed {
 
 struct Spawner {
     /// `keys` endpoint. It arms the one-shot grant that starts a command as the user.
-    keys: u32,
+    keys: azos_abi::cap::HandleWord,
     /// Command id. 0 until the first spawn.
     tid: u32,
     /// Domain handle used to stop and to wait. Closed once the command is reaped. 0 if we have none.
-    domain: u32,
+    domain: azos_abi::cap::HandleWord,
     /// Ends this task keeps: write side of the command's stdin, read side of its stdout/stderr.
-    stdin: Option<u32>,
-    stdout: Option<u32>,
+    stdin: Option<sys::pipe::PipeEnd>,
+    stdout: Option<sys::pipe::PipeEnd>,
     /// The command's own pipe ends, held open here until it is over.
     /// Dropped at spawn, the pipe has no peer until the command runs: a write is refused and a read looks like EOF.
-    held: [Option<u32>; 2],
+    held: [Option<sys::pipe::PipeEnd>; 2],
     status: Option<i32>,
 }
 
 impl Spawner {
-    const fn new(keys: u32) -> Self {
+    const fn new(keys: azos_abi::cap::HandleWord) -> Self {
         Self { keys, tid: 0, domain: 0, stdin: None, stdout: None, held: [None; 2], status: None }
     }
 
     /// Drop the ends the command is finished with. Keep its output end: bytes it wrote before exit are still unread.
     fn release_input(&mut self) {
         if self.domain != 0 {
-            let _ = sys::close_typed(self.domain);
+            let _ = sys::caps::close(self.domain);
             self.domain = 0;
         }
         for t in self.held.iter_mut().chain([&mut self.stdin]) {
@@ -491,14 +485,6 @@ impl Runner for Spawner {
                 return Err("arguments too long");
             }
         }
-        let _ = rb.env(b"PATH=/fat");
-        let mut who = Vec::with_capacity(5 + user.len());
-        who.extend_from_slice(b"USER=");
-        who.extend_from_slice(user);
-        if !rb.env(&who) {
-            return Err("user name too long");
-        }
-        rb.cwd(CWD);
         let stdin = sys::pipe::create().map_err(|_| "no pipe available")?;
         let stdout = match sys::pipe::create() {
             Ok(p) => p,
@@ -530,11 +516,13 @@ impl Runner for Spawner {
             }
             flags |= azos_abi::ushell::SPAWN_F_USER;
         }
-        let mut r = rb.finish(flags);
-        let tid = match sys::domain::launch_for(&image[..il]) {
-            Ok(launch) => sys::spawn_ex(launch, &image[..il + 1], Some(&mut r)),
-            Err(e) => e.word(),
+        let mut storage = alloc::vec![0; req::REQUEST_CAPACITY];
+        let r = rb.finish(flags, &mut storage);
+        let started = match r {
+            Some(req) => sys::domain::launch_for(&image[..il]).and_then(|launch| sys::domain::spawn(launch, &image[..il + 1], Some(req))),
+            None => Err(sys::call_error::SpawnError::Invalid),
         };
+        let tid = started.as_ref().map_or_else(|e| e.word(), |child| child.id as isize);
         if tid <= 0 {
             if user_session {
                 // Spawn never got far enough to spend the grant.
@@ -543,12 +531,13 @@ impl Runner for Spawner {
             close_all();
             return Err(match tid {
                 r if r == -(sys::Status::Denied as isize) => "not permitted (no launch grant for this image)",
+                r if r == -(sys::Status::Quota as isize) => "image exceeds its topology memory budget",
                 _ => "could not start",
             });
         }
         self.release();
         self.tid = tid as u32;
-        self.domain = r.domain_cap;
+        self.domain = started.ok().and_then(|child| child.task).map_or(0, sys::Cap::into_raw);
         self.stdin = Some(stdin[1]);
         self.stdout = Some(stdout[0]);
         self.held = [Some(stdin[0]), Some(stdout[1])];
@@ -593,7 +582,7 @@ impl Runner for Spawner {
                 Some(Err(_)) => {}
             }
             if self.status.is_some() && self.domain != 0 {
-                let _ = sys::close_typed(self.domain);
+                let _ = sys::caps::close(self.domain);
                 self.domain = 0;
             }
         }
@@ -605,8 +594,8 @@ impl Runner for Spawner {
 
     fn stop(&mut self, force: bool) {
         if self.tid != 0 && self.status.is_none() {
-            let how = if force { sys::KILL_FORCE } else { sys::KILL_REQUEST };
-            let _ = sys::domain_stop(self.domain, how, sys::StopReason::OPERATOR, sys::KILL_SUBTREE);
+            let how = sys::domain::Stop::new(force, sys::StopReason::OPERATOR).subtree();
+            let _ = sys::domain::stop(self.domain, how);
         }
     }
 }
@@ -617,41 +606,27 @@ impl Drop for Spawner {
     }
 }
 
-fn listen(port: u16) -> Option<u32> {
-    let cap = sys::socket_typed(sys::SocketKind::TCP4, None);
-    if cap < 0 {
-        return None;
-    }
-    let cap = cap as u32;
-    if sys::bind_typed(cap, &sys::SockAddr::v4([0, 0, 0, 0], port)) < 0 || sys::listen_typed(cap) < 0 {
-        let _ = sys::close_typed(cap);
-        return None;
-    }
-    Some(cap)
+fn listen(port: u16) -> Option<azos_abi::cap::HandleWord> {
+    sys::net::listen(&sys::SockAddr::v4([0, 0, 0, 0], port), 0).ok().map(sys::Cap::into_raw)
 }
 
-fn flush(sock: u32, srv: &mut Server) -> bool {
+fn flush(sock: azos_abi::cap::HandleWord, srv: &mut Server) -> bool {
     let mut moved = false;
     loop {
         let p = srv.pending();
         if p.is_empty() {
             return moved;
         }
-        let n = sys::send_typed(sock, &p[..p.len().min(sys::SOCK_SEND_MAX)]);
-        if n <= 0 {
-            return moved;
-        }
-        srv.advance(n as usize);
+        let Ok(n @ 1..) = sys::net::send(sock, p) else { return moved };
+        srv.advance(n);
         moved = true;
     }
 }
 
-const E_EOF: isize = azos_abi::error::Status::Eof.to_syscall_ret() as isize;
-
-fn serve(host: &mut Host, listener: u32, sock: u32, cfg: &Config) {
+fn serve(host: &mut Host, listener: azos_abi::cap::HandleWord, sock: azos_abi::cap::HandleWord, cfg: &Config) {
     host.trail.begin_connection();
-    let mut srv = Server::new(cfg, host);
-    let mut sess: Option<Session<Spawner>> = None;
+    let mut srv = alloc::boxed::Box::new(Server::new(cfg, host));
+    let mut sess: Option<alloc::boxed::Box<Session<Spawner>>> = None;
     let started = sys::vdso_uptime_ms();
     let mut closing_since: Option<u64> = None;
     let mut finishing = false;
@@ -663,15 +638,18 @@ fn serve(host: &mut Host, listener: u32, sock: u32, cfg: &Config) {
         let mut moved = false;
 
         if closing_since.is_none() && srv.wants_input() {
-            let n = sys::recv_typed(sock, &mut buf);
-            if n > 0 {
-                srv.feed(host, &buf[..n as usize]);
-                moved = true;
-            } else if n == E_EOF || n < 0 {
-                if let Some(s) = &mut sess {
-                    s.on_close();
+            match sys::net::recv(sock, &mut buf) {
+                Ok(0) => {}
+                Ok(n) => {
+                    srv.feed(host, &buf[..n]);
+                    moved = true;
                 }
-                break;
+                Err(_) => {
+                    if let Some(s) = &mut sess {
+                        s.on_close();
+                    }
+                    break;
+                }
             }
         }
 
@@ -679,7 +657,7 @@ fn serve(host: &mut Host, listener: u32, sock: u32, cfg: &Config) {
             moved = true;
             match ev {
                 // The server already wrote the login decision.
-                Event::Authenticated { user, .. } => sess = Some(Session::new(Spawner::new(host.keys), user)),
+                Event::Authenticated { user, .. } => sess = Some(alloc::boxed::Box::new(Session::new(Spawner::new(host.keys), user))),
                 Event::Pty { cols, rows, .. } => {
                     if let Some(s) = &mut sess {
                         s.on_pty(cols, rows);
@@ -765,10 +743,9 @@ fn serve(host: &mut Host, listener: u32, sock: u32, cfg: &Config) {
             }
         }
 
-        let extra = sys::accept_typed(listener);
-        if extra >= 0 {
+        if let Ok(extra) = sys::net::accept(listener) {
             host.connection_refused(now);
-            let _ = sys::close_typed(extra as u32);
+            drop(extra);
             moved = true;
         }
 
@@ -818,6 +795,21 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     sys::exit(70)
 }
 
+/// A host key is made from the pool, so nothing is made before the pool has its seed. The port stays closed meanwhile.
+fn wait_for_seed() {
+    use policy::SeedStep;
+    let mut wait = policy::SeedWait::new();
+    loop {
+        let seeded = sys::rand::fill(&mut [0u8; 1]).is_ok();
+        match wait.step(sys::vdso_uptime_ms(), seeded) {
+            SeedStep::Go => return,
+            SeedStep::Note => put("[sshd] the entropy pool is not seeded: no host key until it is\n"),
+            SeedStep::Wait => {}
+        }
+        sys::sleep(SEED_POLL_MS);
+    }
+}
+
 #[sys::main]
 fn main() -> ! {
     put("[sshd] AzOS SSH server\n");
@@ -830,6 +822,7 @@ fn main() -> ! {
         put("[sshd] no keys endpoint in the row: no host key, refusing to run\n");
         sys::exit(2);
     };
+    wait_for_seed();
     let Some((host_key, host_public)) = open_host_key(keys_ep) else {
         put("[sshd] no host key from the keystore: refusing to run\n");
         sys::exit(2);
@@ -869,16 +862,14 @@ fn main() -> ! {
     };
     put(&format!("[sshd] listening on port {port}, {} authorized key(s)\n", cfg.authorized.len()));
     loop {
-        let c = sys::accept_typed(listener);
-        if c < 0 {
+        let Ok(c) = sys::net::accept(listener) else {
             host.refusals_flush(sys::vdso_uptime_ms());
             sys::sleep(LISTEN_MS);
             continue;
-        }
+        };
         // Read the keys again. A topology change applies on the next connection.
         let keys: Vec<AuthKey> = load_keys().keys;
         cfg.authorized = keys;
-        serve(&mut host, listener, c as u32, &cfg);
-        let _ = sys::close_typed(c as u32);
+        serve(&mut host, listener, c.raw(), &cfg);
     }
 }

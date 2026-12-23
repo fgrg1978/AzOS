@@ -66,10 +66,7 @@ fn a_join_past_the_path_limit_is_refused() {
 /// `/cd` is the mount other suites assert is absent until they mount it.
 fn mount_tmp() {
     super::vfs_open_close::vfs_once();
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        vfs::vfs_mount_fs(b"/cd", &tmpfs::TMPFS_TMP).expect("room for /cd");
-    });
+    super::mounted_anew(b"/cd", &tmpfs::TMPFS_TMP);
 }
 
 fn clear_tmp() {
@@ -160,7 +157,69 @@ fn the_kernel_open_is_the_open_at_the_root() {
     assert_eq!(vfs::vfs_open(&mut t, b"/", O_RDONLY), -1, "no name");
 }
 
-/// Resolved-path opens stay private, so nothing outside can skip the join.
+/// **What a join answers is beneath its root, and nothing else is.**
+///
+/// **Canary** `open-unchecked-join-canary` covers the open; here, drop the `plain` test in `is_beneath`: `/fat/../cd/x` passes.
+#[test]
+fn only_a_join_is_beneath() {
+    use azos_common::path::is_beneath;
+    for (root, rel) in [(&b"/fat"[..], &b"a/b"[..]), (b"/", b"fat/x"), (b"//fat//LOGS/", b"x"), (b"/fat", b"a/.."), (b"/", b".")] {
+        assert!(is_beneath(root, &join(root, rel).unwrap()), "{:?}", String::from_utf8_lossy(rel));
+    }
+    let long = [&b"/fat/"[..], vec![b'a'; MAX_PATH - 5].as_slice()].concat();
+    assert!(is_beneath(b"/fat", &long), "the longest join");
+    let past = [&long[..], b"a"].concat();
+    for path in [&b"/fat/../cd/x"[..], b"/fat/./x", b"/fat//x", b"/fat/x/", b"/fatx/F", b"/cd/x", b"/", b"fat/x", b"", b"/fat/a\0b", past.as_slice()] {
+        assert!(!is_beneath(b"/fat", path), "{:?}", String::from_utf8_lossy(&path[..path.len().min(20)]));
+    }
+    assert!(!is_beneath(b"", b"/x"), "no directory");
+}
+
+/// **An open of a joined path refuses one that is not beneath the root it is given.** The join is the caller's; the check that it was made is
+/// here, so a seam that forgets it opens nothing.
+///
+/// **Canary** `open-unchecked-join-canary`: the check is skipped and `/cd/live` opens through `/fat`.
+#[test]
+fn a_joined_open_is_checked() {
+    let _g = serial();
+    mount_tmp();
+    clear_tmp();
+    tmpfs_h::write(b"live", b"data").unwrap();
+    let mut t = vfs::ScratchFds::new();
+    for root in [&b"/cd"[..], b"/"] {
+        let fd = vfs::vfs_open_beneath(&mut t, root, b"/cd/live", O_RDONLY).unwrap();
+        assert!(fd >= 0, "a path beneath its root");
+        vfs::vfs_close(&mut t, fd);
+    }
+    for path in [&b"/cd/live"[..], b"/fat/../cd/live"] {
+        assert_eq!(vfs::vfs_open_beneath(&mut t, b"/fat", path, O_RDONLY), Err(vfs::FsErr::Invalid), "{:?}", String::from_utf8_lossy(path));
+    }
+}
+
+/// The kernel opens a normal path of any length, and one it has to join only when the join is short.
+#[test]
+fn long_normal_paths_open() {
+    let _g = serial();
+    mount_tmp();
+    clear_tmp();
+    let mut dir = String::from("/cd");
+    while dir.len() <= 4 * vfs::OWN_PATH_MAX {
+        dir.push_str("/d23456789012345678901234567890123456789012345678901234567");
+        assert_eq!(vfs::vfs_mkdir(dir.as_bytes()), Ok(()), "{}", dir.len());
+    }
+    let file = format!("{dir}/f");
+    let mut t = vfs::ScratchFds::new();
+    let fd = vfs::vfs_open(&mut t, file.as_bytes(), O_WRONLY | O_CREAT);
+    assert!(fd >= 0, "{} bytes", file.len());
+    vfs::vfs_close(&mut t, fd);
+    let fd = vfs::vfs_open_beneath(&mut t, b"/cd", file.as_bytes(), O_RDONLY).unwrap();
+    assert!(fd >= 0);
+    vfs::vfs_close(&mut t, fd);
+    assert_eq!(vfs::vfs_open(&mut t, format!("/{file}").as_bytes(), O_RDONLY), -1, "a long path that needs a join");
+    clear_tmp();
+}
+
+/// The only public open of a resolved path is the one that checks it is a join, so nothing outside can skip it.
 #[test]
 fn only_the_joined_opens_are_public() {
     let src = [
@@ -173,7 +232,7 @@ fn only_the_joined_opens_are_public() {
         .filter(|l| l.starts_with("pub fn vfs_open") || l.starts_with("pub fn open_"))
         .map(|l| l.split('<').next().unwrap())
         .collect();
-    assert_eq!(public, ["pub fn vfs_open_at", "pub fn vfs_open"], "{public:?}");
+    assert_eq!(public, ["pub fn vfs_open_beneath", "pub fn vfs_open_at", "pub fn vfs_open"], "{public:?}");
     assert!(src.contains("\nfn open_resolved<"), "open_resolved must stay private");
     assert!(src.contains("\nfn vfs_open_inner<"), "vfs_open_inner must stay private");
 }

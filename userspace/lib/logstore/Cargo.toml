@@ -16,6 +16,7 @@ azos_seclog = { path = "../../../crates/core/seclog", default-features = false }
 canary-logd-stall-polls-only = []
 canary-logd-resume-across-seam = []
 canary-logd-resume-one-file = []
+canary-logd-unread-slot-emptied = []
 
 # Standalone, like the userspace images (see Cargo.toml's exclude list).
 [workspace]

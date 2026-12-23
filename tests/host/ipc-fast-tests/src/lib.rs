@@ -3,6 +3,7 @@
 //! `azos_ipc` does not build on the host. These files are pulled in with `#[path]`. Under `cfg(test)` they use the substitutes they carry.
 
 // Per-endpoint call queues. Their own host substitutes.
+#[cfg(test)]
 #[path = "../../../../crates/core/ipc/src/ep_queue.rs"]
 pub mod ep_queue;
 
@@ -21,6 +22,8 @@ pub mod version;
 // The rights word `ipc_msg` names (Rights S3: `rights.rs` pins its width).
 #[path = "../../../../crates/core/abi/src/cap.rs"]
 pub mod cap;
+#[path = "../../../../crates/core/abi/src/registry.rs"]
+pub mod registry;
 #[cfg(test)]
 mod b4;
 #[cfg(test)]

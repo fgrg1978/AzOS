@@ -16,16 +16,14 @@ pub fn total<C: DecisionsCall>(c: &C) -> Option<u64> {
 }
 
 /// One task's receipts, one call at a time. A refusal is written under the task id (`me`).
-/// An admitted derive is written under the task's Domain key, which ring 3 cannot read: the first derive record
-/// that only this task's copy matches names it, and every later match must carry it.
+/// An admitted derive is identified by the warrant reference returned with the copy.
 pub struct Receipts {
     me: u32,
-    domain: Option<u32>,
 }
 
 impl Receipts {
     pub const fn new(me: u32) -> Self {
-        Self { me, domain: None }
+        Self { me }
     }
 
     /// The newest after `mark` of the task's own decisions and the derive record of `minted`.
@@ -39,45 +37,33 @@ impl Receipts {
         }
     }
 
-    fn derive_of<C: DecisionsCall>(&mut self, c: &C, mark: u64, m: Minted) -> Option<ProvenanceRecord> {
+    fn derive_of<C: DecisionsCall>(&self, c: &C, mark: u64, m: Minted) -> Option<ProvenanceRecord> {
+        if m.copy == 0 {
+            return None;
+        }
+        let subject = (m.copy >> 32) as u32;
         let mut f = Filter {
             rule: Some(Rule::CapDerive as u8),
             verdict: Some(Verdict::Admit as u8),
-            subject: self.domain,
+            subject: Some(subject),
             after: mark,
         };
-        let mut found = None;
         for _ in 0..PAGES {
             let r = c.query(f.pack()).ok()?;
             let n = unpack_count(r[0]).0.min(QUERY_IDS);
             for &id in &r[1..1 + n] {
                 let Some(p) = fetch(c, id).ok().flatten() else { continue };
-                if !is_copy(&p, m) {
-                    continue;
-                }
-                if self.domain.is_some() {
+                if p.warrant == m.copy && p.subject == subject {
                     return Some(p);
                 }
-                // Copies in two Domains match: neither is named.
-                if found.is_some() {
-                    return None;
-                }
-                found = Some(p);
             }
             if n < QUERY_IDS {
                 break;
             }
             f.after = r[n];
         }
-        if let Some(p) = found {
-            self.domain = Some(p.subject);
-        }
-        found
+        None
     }
-}
-
-fn is_copy(p: &ProvenanceRecord, m: Minted) -> bool {
-    p.n[2] == m.expiry_ns && p.warrant as u32 == m.copy && (p.warrant >> 32) as u32 == p.subject
 }
 
 fn newest_of<C: DecisionsCall>(c: &C, subject: u32, mark: u64) -> Option<ProvenanceRecord> {

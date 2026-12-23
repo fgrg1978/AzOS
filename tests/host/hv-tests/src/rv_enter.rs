@@ -54,11 +54,12 @@ struct Migrating {
     harts: u64,
     irqs_on: bool,
     ran: Vec<(u64, bool)>,
+    last: std::collections::HashMap<u64, u64>,
 }
 
 impl Migrating {
     fn placed_on(cur: u64) -> Migrating {
-        Migrating { cur, harts: 4, irqs_on: true, ran: vec![] }
+        Migrating { cur, harts: 4, irqs_on: true, ran: vec![], last: Default::default() }
     }
 }
 
@@ -75,6 +76,9 @@ impl guest::Hart for Migrating {
             self.cur = (self.cur + 1) % self.harts;
         }
         id
+    }
+    fn swap_vcpu(&mut self, hart: u64, vcpu: u64) -> u64 {
+        self.last.insert(hart, vcpu).unwrap_or(0)
     }
     unsafe fn run(&mut self, st: &mut VcpuState, _hgatp: u64, _vmid: u16, flush: bool) {
         assert!(!self.irqs_on, "the guest must not be entered with the interrupts on");
@@ -100,6 +104,23 @@ fn the_vcpu_moved_between_harts_flushes_on_each_move_and_records_where_it_ran() 
     assert_eq!(ran, placed, "nothing migrated the thread inside the entry");
     let flush: Vec<bool> = h.ran.iter().map(|r| r.1).collect();
     assert_eq!(flush, [true, false, true, true, false, true], "a flush exactly when the hart changed");
+}
+
+/// Both kernels tag their address spaces from 0 under one VMID.
+/// **Canary** `canary-guest-tlb-shared`: a vCPU reads through its sibling's translations.
+#[test]
+fn sibling_vcpus_share_no_translation() {
+    let mut h = Migrating::placed_on(0);
+    let mut vcpus = [ctx(0), ctx(1)];
+    let mut enter = |h: &mut Migrating, v: usize| {
+        (h.cur, h.irqs_on) = (0, true);
+        // SAFETY: the fake hart runs nothing.
+        unsafe { guest::enter_vcpu(h, &mut vcpus[v], 0) };
+        vcpus[v].started = true;
+        h.ran.last().unwrap().1
+    };
+    let flushed: Vec<bool> = [0, 1, 0, 0, 1, 1].iter().map(|&v| enter(&mut h, v)).collect();
+    assert_eq!(flushed, [true, true, true, false, true, false], "whenever the hart ran the other one");
 }
 
 #[test]
@@ -465,6 +486,69 @@ impl HypercallHost for PlicHost {
     fn fence(&mut self, _vcpu: usize, _fence: RemoteFence) {}
 }
 
+/// A hart whose guest raises one exception at `PC + 8`.
+struct Raises {
+    scause: u64,
+    stval: u64,
+    from_vs: bool,
+}
+
+impl guest::Hart for Raises {
+    fn irqs_off(&mut self) -> bool {
+        true
+    }
+    fn irqs_restore(&mut self, _were_on: bool) {}
+    fn hart_id(&mut self) -> u64 {
+        0
+    }
+    unsafe fn run(&mut self, st: &mut VcpuState, _hgatp: u64, _vmid: u16, _flush: bool) {
+        st.vs.vstvec = 0xFFFF_FFFF_8000_1001; // vectored
+        st.vs.vsstatus = SIE | 1 << 18;
+        let f = &mut st.frame;
+        (f.sepc, f.scause, f.stval) = (PC + 8, self.scause, self.stval);
+        f.sstatus = if self.from_vs { SPP } else { 0 };
+        f.hstatus &= !HSTATUS_SPV;
+    }
+}
+
+const SIE: u64 = 1 << 1;
+const SPIE: u64 = 1 << 5;
+const SPP: u64 = 1 << 8;
+/// `csrr a0, hstatus`: a hypervisor register, from the guest.
+const CSRR_HSTATUS: u64 = 0x6000_2573;
+
+fn raise(scause: u64, stval: u64, from_vs: bool) -> (Exit, VcpuState) {
+    let mut c = ctx(0);
+    // SAFETY: the fake hart runs nothing.
+    let e = unsafe { guest::enter_vcpu(&mut Raises { scause, stval, from_vs }, &mut c, 0) };
+    (e, state(&c))
+}
+
+/// Whatever a guest program raises is its kernel's to handle: the vCPU runs on at `vstvec`.
+/// **Canary** `canary-guest-illegal-fatal`: it ends the vCPU.
+#[test]
+fn guest_illegal_insn_reaches_guest() {
+    for (scause, stval, cause) in [(22, CSRR_HSTATUS, 2), (2, 0xFFFF_FFFF, 2), (4, 0x1001, 4), (6, 0x1003, 6)] {
+        for from_vs in [false, true] {
+            let (e, st) = raise(scause, stval, from_vs);
+            assert_eq!(e, Exit::HostInterrupt, "cause {scause}: the loop enters again");
+            assert_eq!((st.vs.vscause, st.vs.vstval, st.vs.vsepc), (cause, stval, PC + 8));
+            assert_eq!(st.frame.sepc, 0xFFFF_FFFF_8000_1000, "the base, not the vector");
+            assert_eq!(st.vs.vsstatus, 1 << 18 | SPIE | if from_vs { SPP } else { 0 }, "interrupts off, the rest kept");
+            assert_eq!(st.frame.sstatus & SPP, SPP, "enters in VS-mode");
+            assert_ne!(st.frame.hstatus & HSTATUS_SPV, 0, "and in the guest");
+        }
+    }
+}
+
+/// A hardware error is not the guest's doing.
+#[test]
+fn hardware_error_still_ends_vcpu() {
+    let (e, st) = raise(19, 0, false);
+    assert_eq!(e, Exit::Other(19));
+    assert_eq!(st.vs.vscause, 0);
+}
+
 fn view() -> RunView {
     use azos_hv::admit::{self, HostFacts, VirtRole};
     use azos_hv::VmTable;
@@ -555,4 +639,15 @@ fn a_plic_access_that_is_not_a_word_reads_zero_and_drops_the_store() {
     assert_eq!(p.serve(&word, 0).map(|r| r.0), Some(0), "the byte store never landed");
     let outside = MmioAccess { gpa: 0x1000_1000, ..word };
     assert_eq!(p.serve(&outside, 0), None);
+}
+
+/// No walk of the last guest's tables under this guest's VMID: Bare before `hgatp`, and nothing after it but the fences.
+/// **Canary** `canary-stale-vsatp`: the sibling's tables stay on.
+#[test]
+fn vsatp_is_bare_across_hgatp() {
+    use crate::glue::rv::csr::{HGATP, VSATP};
+    use crate::glue::rv::vscsr::{Caps, VmCtl};
+    let mut writes = Vec::new();
+    VmCtl::new(8 << 60 | 0x8000, 7, Caps::default()).load_with(|a, v| writes.push((a, v)));
+    assert_eq!(writes[writes.len() - 2..], [(VSATP, 0), (HGATP, 8 << 60 | 0x8000)]);
 }

@@ -270,6 +270,10 @@ pub(crate) fn install_livepatch() {
         }
         match read_blob(&path) {
             Blob::Absent => kprintln!("[LIVEPATCH] row {}: no blob at {}", i, core::str::from_utf8(&path).unwrap_or("?")),
+            Blob::Unreadable => {
+                azos_records::kwarn!("[LIVEPATCH] row {}: the blob could not be read", i);
+                record(i as u32, name, 0, Reason::Format);
+            }
             Blob::TooLarge => record(i as u32, name, 0, Reason::Format),
             Blob::Read(mut v) => {
                 apply(&mut v, floor);
@@ -280,6 +284,7 @@ pub(crate) fn install_livepatch() {
 
 enum Blob {
     Absent,
+    Unreadable,
     TooLarge,
     Read(alloc::vec::Vec<u8>),
 }
@@ -287,33 +292,18 @@ enum Blob {
 /// All of `path`, up to `LIVEPATCH_MAX_BLOB_KIB`.
 fn read_blob(path: &[u8]) -> Blob {
     let max = azos_limits::LIVEPATCH_MAX_BLOB_KIB * 1024;
-    let mut fds = azos_fs::ScratchFds::new();
-    let fd = azos_fs::vfs_open(&mut fds, path, azos_fs::O_RDONLY);
-    if fd < 0 {
-        return Blob::Absent;
-    }
     let mut buf = alloc::vec::Vec::new();
-    // One byte past the cap separates a full blob from a larger one.
-    if buf.try_reserve_exact(max + 1).is_err() {
-        azos_fs::vfs_close(&mut fds, fd);
+    if buf.try_reserve_exact(max).is_err() {
         return Blob::TooLarge;
     }
-    buf.resize(max + 1, 0);
-    let mut n = 0;
-    loop {
-        let r = azos_fs::vfs_read(&mut fds, fd, buf[n..].as_mut_ptr(), buf.len() - n);
-        if r <= 0 {
-            break;
-        }
-        n += r as usize;
-        if n == buf.len() {
-            break;
+    buf.resize(max, 0);
+    match azos_fs::vfs_read_whole(path, &mut buf, usize::MAX, &mut |_| {}) {
+        azos_fs::WholeFile::Absent => Blob::Absent,
+        azos_fs::WholeFile::Failed => Blob::Unreadable,
+        azos_fs::WholeFile::TooLarge => Blob::TooLarge,
+        azos_fs::WholeFile::Read(n) => {
+            buf.truncate(n);
+            Blob::Read(buf)
         }
     }
-    azos_fs::vfs_close(&mut fds, fd);
-    if n > max {
-        return Blob::TooLarge;
-    }
-    buf.truncate(n);
-    Blob::Read(buf)
 }

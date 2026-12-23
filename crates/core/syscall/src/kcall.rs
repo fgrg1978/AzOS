@@ -5,7 +5,7 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use azos_abi::cap::{ty, CapPerms};
+use azos_abi::cap::{ty, CapHandle, CapPerms};
 use azos_abi::error::Status;
 use azos_abi::ipc_msg::MsgDesc;
 use azos_idl::{IdlError, Result as IdlResult, Transport};
@@ -33,13 +33,22 @@ pub fn admit_blocking() -> Result<(), i64> {
 }
 
 /// `ep` is a handle in the running task's table. The answer replaces `*msg`. `Busy` when the context may not block.
-pub fn call(ep: u32, msg: &mut MsgDesc) -> Result<(), i64> {
+pub fn call(ep: azos_abi::cap::HandleWord, msg: &mut MsgDesc) -> Result<(), i64> {
     admit_blocking()?;
-    let req = *msg;
-    match crate::ipc_v2::call_v2(ep as u64, &req, msg) {
-        0 => Ok(()),
-        e => Err(e),
+    let tid = azos_sched::current_task_tid();
+    let mut req = *msg;
+    for c in req.caps.iter_mut().take(req.n_caps as usize) {
+        let raw = c.handle_word().ok_or(Status::CapStale.to_syscall_ret())?;
+        c.handle = crate::caps::seal_handle(tid, CapHandle::from_word(raw).ok_or(Status::CapStale.to_syscall_ret())?);
     }
+    let ep = crate::caps::seal_handle(tid, CapHandle::from_word(ep).ok_or(Status::CapStale.to_syscall_ret())?);
+    let mut out = MsgDesc::default();
+    let r = crate::ipc_v2::call_v2(ep, &req, &mut out);
+    if crate::ipc_v2::writes_back(r, &out) {
+        *msg = out;
+        open_reply_caps(tid, msg)?;
+    }
+    if r == 0 { Ok(()) } else { Err(r) }
 }
 
 /// How containment treats a call by name.
@@ -58,9 +67,16 @@ pub fn call_named(name: &[u8], purpose: Purpose, msg: &mut MsgDesc) -> Result<()
     let r = azos_ipc::endpoint::endpoint_ref_by_name(name).ok_or(Status::Refused.to_syscall_ret())?;
     let req = *msg;
     match crate::ipc_v2::call_v2_kernel(r, purpose == Purpose::Observe, &req, msg) {
-        0 => Ok(()),
+        0 => open_reply_caps(azos_sched::current_task_tid(), msg),
         e => Err(e),
     }
+}
+
+fn open_reply_caps(tid: u32, msg: &mut MsgDesc) -> Result<(), i64> {
+    for c in msg.caps.iter_mut().take(msg.n_caps as usize) {
+        c.handle = crate::caps::open_handle(tid, c.handle)?.to_word() as u64;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,7 +89,7 @@ impl Transport for KernelNamed {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct KernelEndpoint(pub u32);
+pub struct KernelEndpoint(pub azos_abi::cap::HandleWord);
 
 impl Transport for KernelEndpoint {
     fn call(&self, msg: &mut MsgDesc) -> IdlResult {
@@ -82,21 +98,21 @@ impl Transport for KernelEndpoint {
 }
 
 /// The running task's `WRITE` handle, or one the kernel mints. Do not call this with a cap-table lock held.
-pub fn endpoint_handle(name: &[u8]) -> Option<u32> {
+pub fn endpoint_handle(name: &[u8]) -> Option<azos_abi::cap::HandleWord> {
     endpoint_handle_badged(name, 0)
 }
 
 /// Same endpoint and badge, or a new capability. A non-zero badge is this component's identity.
 /// `None` also when `CAP_SLOT_EXT` is off.
-pub fn endpoint_handle_badged(name: &[u8], badge: u32) -> Option<u32> {
+pub fn endpoint_handle_badged(name: &[u8], badge: u32) -> Option<azos_abi::cap::HandleWord> {
     let tid = azos_sched::current_task_tid();
     if let Some(r) = azos_ipc::endpoint::endpoint_ref_by_name(name) {
         let held = azos_caps::cap_store::read_table(tid, |t| {
-            t.lookup_where(ty::ENDPOINT, |res, b, perms| res == r && b == badge && perms.contains(CapPerms::WRITE))
+            t.usable_where(ty::ENDPOINT, |res, b, perms| res == r && b == badge && perms.contains(CapPerms::WRITE))
         })
         .flatten();
         if let Some(h) = held {
-            return Some(h.0);
+            return Some(h.to_word());
         }
     }
     let cap = if badge == 0 {
@@ -104,5 +120,5 @@ pub fn endpoint_handle_badged(name: &[u8], badge: u32) -> Option<u32> {
     } else {
         azos_ipc::endpoint::endpoint_named_cap_badged(tid, CapPerms::WRITE, name, badge)
     };
-    cap.map(|c| c.raw().0)
+    cap.map(|c| c.raw().to_word())
 }

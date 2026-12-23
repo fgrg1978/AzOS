@@ -166,7 +166,7 @@ mod streams {
         let (mut srv, w) = server();
         for b in 30..34u32 {
             let n = b * 10;
-            let c = Client::new(&w, b, [n, n + 1, n + 2], &params());
+            let c = Client::new(&w, b, [n as azos_abi::cap::HandleWord, n as azos_abi::cap::HandleWord + 1, n as azos_abi::cap::HandleWord + 2], &params());
             ok(c.open(&mut srv, params()));
         }
         assert_eq!(srv.open_streams(), 4);
@@ -187,7 +187,7 @@ mod streams {
         let (mut srv, w) = server();
         for ro in [1u32, 2] {
             let c = Client::new(&w, 7, [1, 2, 3], &params());
-            w.borrow_mut().read_only = vec![ro];
+            w.borrow_mut().read_only = vec![ro as azos_abi::cap::HandleWord];
             assert_eq!(c.open(&mut srv, params()).code, outcome::BAD_ARGUMENT, "cap {ro} read-only");
             assert_eq!(std::mem::take(&mut w.borrow_mut().released), [1, 2, 3]);
         }
@@ -244,12 +244,36 @@ mod streams {
         // And a table of four.
         for b in 8..11 {
             let n = b * 10;
-            let c = Client::new(&w, b, [n, n + 1, n + 2], &params());
+            let c = Client::new(&w, b, [n as azos_abi::cap::HandleWord, n as azos_abi::cap::HandleWord + 1, n as azos_abi::cap::HandleWord + 2], &params());
             ok(c.open(&mut srv, params()));
         }
         let c = Client::new(&w, 11, [200, 201, 202], &params());
         assert_eq!(c.open(&mut srv, params()).code, outcome::BUSY, "AUDIO_MAX_STREAMS");
         assert_eq!(srv.open_streams(), 4);
+    }
+
+    /// A client lends the object of a playing stream again, under another badge: the kernel maps an object once, so the open is refused. It
+    /// closes the handles it was given and unmaps only what it mapped, and the first stream plays on.
+    ///
+    /// **Canary** `canary-audiod-refused-open-kept`: what a refused open mapped stays mapped.
+    #[test]
+    fn refused_open_spares_other_streams() {
+        let (mut srv, w) = server();
+        let a = Client::new(&w, 7, [1, 2, 3], &big());
+        ok(a.open(&mut srv, big()));
+        assert!(a.post(0, 1024, 1000));
+        let of_a = w.borrow().mapped.clone();
+        assert_eq!(of_a.len(), 3);
+        let b = Client::new(&w, 8, [11, 12, 13], &big());
+        w.borrow_mut().same_as.insert(13, 3);
+        assert_eq!(b.open(&mut srv, big()).code, outcome::BAD_ARGUMENT);
+        assert_eq!(w.borrow().mapped, of_a, "the two objects it did map are unmapped, and none of the first stream's");
+        assert_eq!(std::mem::take(&mut w.borrow_mut().released), [11, 12, 13]);
+        ok(call(&mut srv, 7, |s| s.start()));
+        pump(&mut srv, &w, 1, 5);
+        assert!(w.borrow_mut().take_played()[..2048].iter().all(|&s| s == 1000), "the first stream plays on");
+        ok(call(&mut srv, 7, |s| s.close()));
+        assert!(w.borrow().mapped.is_empty());
     }
 
     /// A stream's life: open, prime, start, the device opens and plays what was
@@ -668,10 +692,11 @@ mod capture {
         let b = Client::new(&w, 8, [21, 22, 23], &rec());
         assert_eq!(b.open(&mut srv, rec()).code, outcome::REFUSED);
         assert_eq!(w.borrow().gate.last(), Some(&(without, false, snd::MIC_NO_GRANT)));
-        // A client with the effect is held off by the open stream, and named.
+        // A client with the effect is held off by the open stream: busy, no refusal.
         let c = Client::new(&w, 9, [31, 32, 33], &rec());
-        assert_eq!(c.open(&mut srv, rec()).code, outcome::REFUSED);
-        assert_eq!(w.borrow().gate.last(), Some(&(client_tid(9), false, snd::MIC_HELD)));
+        let gate_len = w.borrow().gate.len();
+        assert_eq!(c.open(&mut srv, rec()).code, outcome::BUSY);
+        assert_eq!(w.borrow().gate.len(), gate_len, "a busy device is no refusal");
         assert!(w.borrow().gate.iter().all(|&(subject, ..)| subject != SERVER_TID), "the server is never the subject");
         assert_eq!(w.borrow().lease_open_calls, 4);
     }
@@ -725,8 +750,8 @@ mod capture {
 
     /// A lent stream is the kernel's: start, stop, drain and close are
     /// forwarded in order, its count is the kernel's, the objects are kept
-    /// until close and given back after it, and a second client is refused
-    /// without losing the first's.
+    /// until close and given back after it, and a second client is told busy,
+    /// with no gate record, without losing the first's.
     ///
     /// **Canary.** Treat a capture stream as a playback one in `start`: the
     /// forwarded list is empty.
@@ -742,7 +767,9 @@ mod capture {
         let st = call(&mut srv, 7, |s| s.status());
         assert_eq!((st.value.state, st.value.xruns, st.value.frames), (STATE_RUNNING, 2, 99));
         let other = Client::new(&w, 8, [11, 12, 13], &rec());
-        assert_eq!(other.open(&mut srv, rec()).code, outcome::REFUSED, "one capture stream: the gate says held");
+        let gate_len = w.borrow().gate.len();
+        assert_eq!(other.open(&mut srv, rec()).code, outcome::BUSY, "one capture stream: the device is busy");
+        assert_eq!(w.borrow().gate.len(), gate_len, "a busy device is no refusal");
         assert_eq!(std::mem::take(&mut w.borrow_mut().released), [11, 12, 13]);
         call(&mut srv, 7, |s| s.close());
         assert_eq!(w.borrow().lease_calls, ["open", "start", "stop", "drain", "close"]);
@@ -1033,6 +1060,6 @@ mod state_lock {
         assert!(body.contains("SHARED.lock.unlock(me)"), "`with` releases the PI lock");
         let src = include_str!("../../../../userspace/services/audiod/src/main.rs");
         assert!(src.contains("lock: PiLock"), "the state lock is a priority-inheriting lock");
-        assert!(!body.contains("futex_wait") && !body.contains("futex_wake"), "no plain futex on the state lock");
+        assert!(!body.contains("futex"), "no plain futex on the state lock");
     }
 }

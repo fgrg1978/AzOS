@@ -9,6 +9,10 @@ build	test_gen_userspace_kconfig.py	placed	-
 build	test_sdk_build.py	placed	-
 build	test_user_isa.py	placed	-
 build	user_link_args.py	placed	-
+lint	accept_thread_lint.py	placed	-
 lint	user_entry_lint.py	placed	-
 lint	user_stacks.py	placed	-
 image	test_user_images.py	placed	-
+build	userspace_check.sh	placed	-
+build	userspace_elfs.py	placed	-
+gate	stress_row.py	placed	-

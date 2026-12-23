@@ -7,3 +7,6 @@ publish = false
 description = "The contract an extension implements against the base kernel: its manifest and API level, and the effect providers it registers with the actuation core."
 
 [dependencies]
+
+[lints]
+workspace = true

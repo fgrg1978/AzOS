@@ -2,6 +2,9 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Time is in ticks. The trackers never see microseconds.
 
+#[cfg(test)]
+mod island_contract;
+
 /// Logical CPU n is the node whose `reg` is n (fixtures number CPUs from 0).
 #[cfg(test)]
 fn by_reg(reg: u64) -> Option<usize> {
@@ -549,10 +552,11 @@ idle = [ { name = "wfi", exit_latency_us = 1, target_residency_us = 1 } ]
 
 #[cfg(test)]
 mod dt {
-    use azos_dtb::dtb_energy;
+    use azos_dtb::{dtb_cpu_topology, dtb_energy};
     use azos_energy::dt::from_dt;
     use azos_energy::model::Opp;
     use azos_energy::{EnergyModel, ModelFault, ModelSource};
+    use std::{fs, path::Path, process::Command};
 
     fn fixture(name: &str) -> Vec<u8> {
         let p = format!("{}/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
@@ -566,6 +570,73 @@ mod dt {
         let blob = fixture(name);
         let dt = unsafe { dtb_energy(blob.as_ptr()) }.expect("readable blob");
         from_dt(&dt, &crate::by_reg)
+    }
+
+    fn check_asym_dtb(isa: &str, name: &str, n: usize) {
+        let host = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let out = std::env::temp_dir().join(format!("azos-asym-{isa}-{}.dtb", std::process::id()));
+        fs::copy(host.join("../dtb-tests/fixtures").join(name), &out).unwrap();
+        let run = Command::new("bash")
+            .arg(host.join("../../../tools/gate/asym_dtb.sh"))
+            .args([isa, &n.to_string()])
+            .arg(&out)
+            .arg("--patch-existing")
+            .output();
+        let blob = fs::read(&out);
+        fs::remove_file(&out).unwrap();
+        let run = run.expect("run asym_dtb.sh (requires fdtget and fdtput)");
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        let blob = blob.unwrap();
+        // SAFETY: the complete FDT returned by fdtput lives through both reads.
+        let (topo, dt) = unsafe {
+            (dtb_cpu_topology(blob.as_ptr()).unwrap(), dtb_energy(blob.as_ptr()).unwrap())
+        };
+        assert!(topo.has_cpu_map && !topo.truncated && !dt.truncated);
+        assert_eq!((topo.cpus().len(), dt.cpus().len(), dt.tables().len()), (n, n, 2));
+        let model = from_dt(&dt, &crate::by_reg).unwrap().unwrap();
+        assert_eq!(model.validate(n), Ok(()));
+        assert_eq!(model.domains().len(), 2);
+        let little = (1u64 << (n / 2)) - 1;
+        let big = ((1u64 << n) - 1) ^ little;
+        let expected = [
+            (little, 512, [
+                (400_000_000, 700_000, 100_000),
+                (800_000_000, 800_000, 200_000),
+                (1_200_000_000, 900_000, 400_000),
+            ]),
+            (big, 1024, [
+                (600_000_000, 850_000, 500_000),
+                (1_000_000_000, 950_000, 1_000_000),
+                (1_200_000_000, 1_050_000, 1_600_000),
+            ]),
+        ];
+        for (cluster, (mask, cap, opps)) in expected.into_iter().enumerate() {
+            let domain = model.domains().iter().find(|d| d.cpus == mask).unwrap();
+            assert_eq!(domain.opps().len(), 3);
+            assert_eq!(domain.max_capacity(), cap as u16);
+            for cpu in topo.cpus().iter().filter(|c| mask & (1 << c.reg) != 0) {
+                assert_eq!(cpu.cluster, cluster as u32);
+                assert_eq!(cpu.core, cpu.reg as u32);
+                assert_eq!(cpu.capacity_dmips_mhz, cap);
+                let energy = dt.cpus().iter().find(|c| c.reg == cpu.reg).unwrap();
+                let table = dt.tables().iter().find(|t| t.phandle == energy.opp_table).unwrap();
+                assert!(table.shared);
+                let mut raw: Vec<_> = table.opps[..table.n_opps as usize].iter()
+                    .map(|o| (o.hz, o.uv, o.microwatt)).collect();
+                raw.sort_unstable();
+                assert_eq!(raw, opps);
+            }
+        }
+    }
+
+    #[test]
+    fn asym_riscv_dtb() {
+        check_asym_dtb("rv", "qemu-riscv64-virt.dtb", 4);
+    }
+
+    #[test]
+    fn asym_arm_dtb() {
+        check_asym_dtb("arm", "qemu-aarch64-virt.dtb", 2);
     }
 
     #[test]

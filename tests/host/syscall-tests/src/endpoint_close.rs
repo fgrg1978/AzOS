@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 // A close deletes the slot. The last `READ` of a server ends the role. A close is not a revoke.
 
-use super::harness::serial;
+use super::harness::{serial, UserHandle};
 use azos_abi::cap::{ty, CapPerms};
 use azos_abi::error::Status;
 use azos_caps::cap::{targets::Endpoint, Cap, CapError};
@@ -62,11 +62,11 @@ fn err(e: Status) -> i64 {
 }
 
 fn raw(c: Cap<Endpoint>) -> u64 {
-    u64::from(c.raw().as_raw())
+    c.raw().to_wire()
 }
 
 fn live(tid: u32, handle: u64) -> bool {
-    azos_caps::cap_store::read_table(tid, |t| t.peek_raw(azos_abi::cap::CapHandle::from_raw(handle as u32)).is_some())
+    azos_caps::cap_store::read_table(tid, |t| t.peek_raw(azos_abi::cap::CapHandle::from_wire(handle as u64).expect("a handle")).is_some())
         .unwrap_or(false)
 }
 
@@ -86,15 +86,15 @@ fn closing_a_call_right_deletes_it_and_a_second_close_is_stale() {
     let other = endpoint_named_cap(CLIENT, CapPerms::WRITE, b"ec.call").unwrap();
     assert_eq!(senders_of(r), Some(2));
 
-    assert_eq!(sys_close_typed(raw(call)), 0);
+    assert_eq!(sys_close_typed(call.raw().user_word(CLIENT)), 0);
     assert!(!live(CLIENT, raw(call)), "the closed handle is still in the table");
     assert_eq!(senders_of(r), Some(1), "the closed call right is still counted");
-    assert_eq!(endpoint_dest_for(CLIENT, call.raw().as_raw()), Err(EndpointCapError::Cap(CapError::Stale)));
-    assert_eq!(endpoint_dest_for(CLIENT, other.raw().as_raw()), Ok(SERVER), "another holder lost its right");
+    assert_eq!(endpoint_dest_for(CLIENT, call.raw().to_word()), Err(EndpointCapError::Cap(CapError::Stale)));
+    assert_eq!(endpoint_dest_for(CLIENT, other.raw().to_word()), Ok(SERVER), "another holder lost its right");
     assert_eq!(endpoint_owner_ref(r), Ok(SERVER), "closing a call right touched the server");
     assert_eq!(seen(), vec![], "a close was recorded as a denial");
 
-    assert_eq!(sys_close_typed(raw(call)), err(Status::CapStale));
+    assert_eq!(sys_close_typed(call.raw().user_word(CLIENT)), err(Status::CapStale));
     assert_eq!(seen(), vec![stale_denial()]);
     assert_eq!(senders_of(r), Some(1), "a second close counted out again");
     teardown();
@@ -111,18 +111,18 @@ fn closing_a_derived_badged_copy_leaves_its_source_and_its_children() {
     let sibling = azos_ipc::endpoint::mint_badged(CLIENT, source.raw(), 9, CapPerms::WRITE).expect("second copy");
     assert_eq!(senders_of(r), Some(3));
 
-    assert_eq!(sys_close_typed(u64::from(copy.as_raw())), 0);
-    assert!(!live(CLIENT, u64::from(copy.as_raw())), "the copy is still in the table");
+    assert_eq!(sys_close_typed(crate::caps::seal_handle(CLIENT, copy)), 0);
+    assert!(!live(CLIENT, copy.to_wire()), "the copy is still in the table");
     assert_eq!(senders_of(r), Some(2));
-    assert_eq!(endpoint_dest_for(CLIENT, copy.as_raw()), Err(EndpointCapError::Cap(CapError::Stale)));
-    assert_eq!(endpoint_dest_for(CLIENT, source.raw().as_raw()), Ok(SERVER), "the source went with its copy");
-    assert_eq!(endpoint_dest_for(CLIENT, sibling.as_raw()), Ok(SERVER), "a sibling copy went with it");
+    assert_eq!(endpoint_dest_for(CLIENT, copy.to_word()), Err(EndpointCapError::Cap(CapError::Stale)));
+    assert_eq!(endpoint_dest_for(CLIENT, source.raw().to_word()), Ok(SERVER), "the source went with its copy");
+    assert_eq!(endpoint_dest_for(CLIENT, sibling.to_word()), Ok(SERVER), "a sibling copy went with it");
 
-    assert_eq!(sys_close_typed(raw(source)), 0);
-    assert_eq!(endpoint_dest_for(CLIENT, sibling.as_raw()), Ok(SERVER), "a close of the source revoked its copy");
-    assert_eq!(sys_close_typed(u64::from(sibling.as_raw())), 0);
+    assert_eq!(sys_close_typed(crate::caps::seal_handle(CLIENT, source.raw())), 0);
+    assert_eq!(endpoint_dest_for(CLIENT, sibling.to_word()), Ok(SERVER), "a close of the source revoked its copy");
+    assert_eq!(sys_close_typed(crate::caps::seal_handle(CLIENT, sibling)), 0);
     assert_eq!(senders_of(r), Some(0));
-    assert_eq!(sys_close_typed(u64::from(copy.as_raw())), err(Status::CapStale));
+    assert_eq!(sys_close_typed(crate::caps::seal_handle(CLIENT, copy)), err(Status::CapStale));
     teardown();
 }
 
@@ -132,8 +132,8 @@ fn a_capability_to_a_dead_servers_endpoint_closes() {
     scene();
     let (_r, call) = served(b"ec.dead");
     endpoint_release_all(SERVER);
-    assert_eq!(endpoint_dest_for(CLIENT, call.raw().as_raw()), Err(EndpointCapError::Cap(CapError::Stale)));
-    assert_eq!(sys_close_typed(raw(call)), 0);
+    assert_eq!(endpoint_dest_for(CLIENT, call.raw().to_word()), Err(EndpointCapError::Cap(CapError::Stale)));
+    assert_eq!(sys_close_typed(call.raw().user_word(CLIENT)), 0);
     assert!(!live(CLIENT, raw(call)));
     teardown();
 }
@@ -146,17 +146,17 @@ fn closing_the_last_serving_grant_of_a_named_endpoint_leaves_it_unclaimed() {
     let server: Cap<Endpoint> = endpoint_named_cap(SERVER, CapPerms::RW, b"ec.named").expect("server grant");
     let call = endpoint_named_cap(CLIENT, CapPerms::WRITE, b"ec.named").expect("client grant");
     let r = azos_ipc::endpoint::endpoint_ref_by_name(b"ec.named").unwrap();
-    assert_eq!(endpoint_dest_for(CLIENT, call.raw().as_raw()), Ok(SERVER));
+    assert_eq!(endpoint_dest_for(CLIENT, call.raw().to_word()), Ok(SERVER));
 
     act_as(SERVER);
-    assert_eq!(sys_close_typed(raw(server)), 0);
+    assert_eq!(sys_close_typed(server.raw().user_word(SERVER)), 0);
 
     assert!(!live(SERVER, raw(server)));
     assert_eq!(endpoint_owner_ref(r), Ok(UNCLAIMED), "the closed server still serves");
-    assert_eq!(endpoint_dest_for(CLIENT, call.raw().as_raw()), Err(EndpointCapError::Unserved));
+    assert_eq!(endpoint_dest_for(CLIENT, call.raw().to_word()), Err(EndpointCapError::Unserved));
     assert_eq!(seen(), vec![]);
     assert!(endpoint_named_cap(SERVER, CapPerms::READ, b"ec.named").is_some());
-    assert_eq!(endpoint_dest_for(CLIENT, call.raw().as_raw()), Ok(SERVER));
+    assert_eq!(endpoint_dest_for(CLIENT, call.raw().to_word()), Ok(SERVER));
     teardown();
 }
 
@@ -169,10 +169,10 @@ fn closing_the_last_serving_grant_of_an_anonymous_endpoint_frees_it() {
     assert_eq!(endpoint_owner_ref(r), Ok(SERVER));
 
     act_as(SERVER);
-    assert_eq!(sys_close_typed(raw(server)), 0);
+    assert_eq!(sys_close_typed(server.raw().user_word(SERVER)), 0);
 
     assert_eq!(endpoint_owner_ref(r), Err(EndpointCapError::Cap(CapError::Stale)), "the endpoint outlived its server's close");
-    assert_eq!(sys_close_typed(raw(server)), err(Status::CapStale));
+    assert_eq!(sys_close_typed(server.raw().user_word(SERVER)), err(Status::CapStale));
     teardown();
 }
 
@@ -187,11 +187,11 @@ fn a_second_serving_capability_keeps_the_role_until_it_is_the_last() {
     let second = azos_ipc::endpoint::mint_badged(SERVER, first.raw(), 5, CapPerms::READ).expect("a serving copy");
 
     act_as(SERVER);
-    assert_eq!(sys_close_typed(raw(first)), 0);
+    assert_eq!(sys_close_typed(first.raw().user_word(SERVER)), 0);
     assert_eq!(endpoint_owner_ref(r), Ok(SERVER), "the role ended with a serving copy still held");
-    assert!(live(SERVER, u64::from(second.as_raw())), "the copy went with its source");
+    assert!(live(SERVER, second.to_wire()), "the copy went with its source");
 
-    assert_eq!(sys_close_typed(u64::from(second.as_raw())), 0);
+    assert_eq!(sys_close_typed(second.user_word(SERVER)), 0);
     assert_eq!(endpoint_owner_ref(r), Ok(UNCLAIMED), "the last serving capability closed and the role stayed");
     teardown();
 }
@@ -210,7 +210,7 @@ fn a_read_capability_of_an_endpoint_the_caller_does_not_serve_only_goes() {
     assert_eq!(endpoint_owner_ref(r), Ok(SERVER), "precondition: the grant claims nothing");
 
     act_as(HEIR);
-    assert_eq!(sys_close_typed(raw(heir)), 0);
+    assert_eq!(sys_close_typed(heir.raw().user_word(HEIR)), 0);
     assert!(!live(HEIR, raw(heir)));
     assert_eq!(endpoint_owner_ref(r), Ok(SERVER), "the successor's close unclaimed the old server's endpoint");
     assert_eq!(azos_ipc::endpoint::endpoint_swap_cancel(SERVER), 1);
@@ -218,7 +218,7 @@ fn a_read_capability_of_an_endpoint_the_caller_does_not_serve_only_goes() {
     let hosted = azos_ipc::endpoint::kernel_endpoint_cap(CLIENT, CapPerms::READ, azos_devif::key::GPIO, 12).expect("grant");
     let host_r = azos_caps::cap_store::read_table(CLIENT, |t| t.peek_raw(hosted.raw()).map(|(_, _, r)| r)).flatten().unwrap();
     act_as(CLIENT);
-    assert_eq!(sys_close_typed(raw(hosted)), 0);
+    assert_eq!(sys_close_typed(hosted.raw().user_word(CLIENT)), 0);
     assert!(!live(CLIENT, raw(hosted)));
     assert!(azos_ipc::endpoint::host_key_of_ref(host_r).is_some(), "the kernel's endpoint went with a close");
     azos_caps::cap_store::reset(HEIR);

@@ -678,15 +678,48 @@ fn elf(syms: &[(&str, u8, u16, u64, u64)], with_symtab: bool) -> Vec<u8> {
 
 struct Mem(Vec<u8>);
 impl ReadAt for Mem {
-    fn read_at(&mut self, off: u64, buf: &mut [u8]) -> usize {
+    fn read_at(&mut self, off: u64, buf: &mut [u8]) -> Result<usize, ReadFailed> {
         let off = off as usize;
         if off >= self.0.len() {
-            return 0;
+            return Ok(0);
         }
         let n = buf.len().min(self.0.len() - off);
         buf[..n].copy_from_slice(&self.0[off..off + n]);
-        n
+        Ok(n)
     }
+}
+
+/// Fails every read from the `left`-th on.
+struct Failing {
+    file: Mem,
+    left: usize,
+}
+impl ReadAt for Failing {
+    fn read_at(&mut self, off: u64, buf: &mut [u8]) -> Result<usize, ReadFailed> {
+        self.left = self.left.checked_sub(1).ok_or(ReadFailed)?;
+        self.file.read_at(off, buf)
+    }
+}
+
+/// Canary (by hand): a failed name read taken as 0 bytes: the last budgets answer `Ok` with fewer names.
+#[test]
+fn failed_read_is_unreadable() {
+    let mut failures = 0;
+    for budget in 0..100 {
+        let mut r = Resolver::<4, 64>::new();
+        r.add(0x1050);
+        r.add(0x6010);
+        match r.load(&mut Failing { file: Mem(symbols()), left: budget }) {
+            Ok(named) => {
+                assert_eq!(named, 2, "budget {budget}");
+                assert!(failures > 4, "a header, sections, symbols and names are read");
+                return;
+            }
+            Err(e) => assert_eq!(e, ElfError::Unreadable, "budget {budget}"),
+        }
+        failures += 1;
+    }
+    panic!("the load never finished");
 }
 
 const FUNC: u8 = 2;
@@ -759,13 +792,13 @@ fn overflowing_elf_section_offset_is_truncated() {
     const SHOFF: u64 = u64::MAX - 10;
     struct File(Vec<u8>);
     impl ReadAt for File {
-        fn read_at(&mut self, off: u64, buf: &mut [u8]) -> usize {
+        fn read_at(&mut self, off: u64, buf: &mut [u8]) -> Result<usize, ReadFailed> {
             match off {
                 0 => buf.copy_from_slice(&self.0[..64]),
                 SHOFF => buf.fill(0),
-                _ => return 0,
+                _ => return Ok(0),
             }
-            64
+            Ok(64)
         }
     }
 
@@ -819,8 +852,6 @@ fn kernel_and_user_addresses_use_their_own_files() {
 /// Real rustc v0 symbols cover closures, shims, impls, generics and backreferences.
 const V0: &[&str] = &[
     "_RNvCseQAC5qhML4_8tracectl6stream",
-    "_RNvMs_Cs2cHg8s7VmDA_2shNtB4_3Env3get",
-    "_RNvMs_Cs2cHg8s7VmDA_2shNtB4_3Env3set",
     "_RNCNvCsa5nMVxiemhJ_5lxsrv7lx_load0B3_",
     "_RNCNvNtCs2cHg8s7VmDA_2sh4path4join0B5_",
     "_RNCNvCs6UbaMsLSE9O_5power9state_cmd0B3_",

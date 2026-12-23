@@ -15,7 +15,7 @@ config USB_POLL_MS
 
 config USB_ADMIT_WITHOUT_ROWS
     bool "USB: devices bind class drivers when the topology has no [usb.*] row"
-    default y if BUILD_TYPE_DEV
+    default y if BUILD_TYPE_DEV && SECURITY_GENERAL
     default n
     depends on USB_HOST
     help
@@ -24,15 +24,15 @@ config USB_ADMIT_WITHOUT_ROWS
       only if the signed topology's `[usb.NAME]` rows admit it: the first
       row whose vid, pid and class match decides, and a device no row
       matches is refused. y: a topology with no [usb.*] row at all admits
-      every device (development machines); a topology with rows is always
-      followed. n: no row means no device binds, so a stick that presents
+      every device (development machines of the General posture); a topology
+      with rows is always followed. n: no row means no device binds, so a stick that presents
       itself as a keyboard, a network card or a disk is never offered to a
       driver. Every decision is a record of the rule `usb-authorize`.
       Only with USB_HOST.
 
 config USB_FAULT_BAN
     bool "USB: a port whose device keeps breaking its class driver is ignored for a while"
-    default y if USE_ROBOT || USE_INDUSTRIAL
+    default y if USE_ROBOT || USE_INDUSTRIAL || USE_AUTOMOTIVE || !SECURITY_GENERAL
     default n
     depends on USB_HOST
     help
@@ -48,8 +48,9 @@ config USB_FAULT_BAN
       USB_FAULT_STRIKES of them within USB_FAULT_WINDOW_S make the core ignore
       the port for USB_FAULT_BAN_S (decision record `usb-authorize`, reason 9).
       n: no memory across plugs, a device can wear its driver out and be
-      admitted again at once. The robot and industrial presets turn it on:
-      nobody is at the port to notice a device that misbehaves on purpose.
+      admitted again at once. On for the robot, industrial and automotive uses
+      (nobody is at the port to notice a device that misbehaves on purpose)
+      and in every posture above General.
       Only with USB_HOST.
 
 config USB_FAULT_STRIKES
@@ -139,7 +140,8 @@ config USB_MSC_TIMEOUT_MS
 
 config USB_MSC_MEDIUM_CHANGE
     bool "USB mass storage: a medium change retires the mount and re-identifies the unit"
-    default y if USB_STORAGE && (PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE || PRESET_GATEWAY || PRESET_DESKTOP || PRESET_SERVER)
+    default y if !SECURITY_GENERAL
+    default y if PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE || PRESET_GATEWAY || PRESET_DESKTOP || PRESET_SERVER
     default n
     depends on USB_STORAGE
     help
@@ -153,10 +155,9 @@ config USB_MSC_MEDIUM_CHANGE
       whose bridge keeps the unit enumerated across a card swap is the case;
       without this its new card is served through the old card's geometry,
       mount and cached sectors. n: such an attention is retried once like a
-      reset (29h always is), as before. The presets that mount removable
-      volumes (a robot's log stick, an installer stick, a gateway or desktop
-      card slot) turn it on; the embedded, wearable, firmware, IoT and microvm
-      presets have no removable volume to protect.
+      reset (29h always is), as before. On in every posture above General and
+      in the presets that mount removable volumes (a robot's log stick, a
+      gateway or desktop card slot).
 
 config USB_VOLUME_REPAIR
     bool "USB volume: repair a dirty stick at plug"
@@ -252,7 +253,7 @@ config USB_HC
 config USB_HID
     # cargo-feature: usb-hid
     bool "USB HID class driver (keyboards and mice)"
-    default n if USE_ROBOT || USE_INDUSTRIAL
+    default n if USE_ROBOT || USE_INDUSTRIAL || USE_AUTOMOTIVE
     default y
     depends on USB_XHCI || USB_DWC2
     help
@@ -535,16 +536,18 @@ config USB_CDC_CONSOLE_BAUD
 config USB_UVC
     # cargo-feature: usb-uvc
     bool "USB video class (UVC webcams) as the perception camera"
-    default y if (USB_XHCI || USB_DWC2) && USE_ROBOT
+    default y if (USB_XHCI || USB_DWC2) && CAMERA_PIPELINE
     default n
-    depends on (USB_XHCI || USB_DWC2) && USE_ROBOT
+    depends on (USB_XHCI || USB_DWC2) && CAMERA_PIPELINE
     help
       Kernel feature `usb-uvc` (crates/drivers/usb/src/class/uvc.rs, the
-      frame pool of kernel/src/tasks/cam_capture.rs, kernel/src/boot/usb.rs).
+      frame pool of kernel/src/tasks/cam_pool.rs, kernel/src/boot/usb.rs).
+      Needs CAMERA_PIPELINE (the robot extension turns it on; a desktop asks
+      for it).
       The video class driver of the USB host: a UVC 1.0, 1.1 or 1.5 camera
       on a Raspberry Pi or a PC becomes the producer of the frame class's
       pool the ring-3 readers read, in place of the CSI capture task's
-      test pattern (which stops while a camera is plugged in). The driver
+      test pattern (the robot's, which stops while a camera is plugged in). The driver
       reads the camera's descriptors, picks Motion-JPEG (else YUY2) at the
       frame size and rate closest to the CSI path's (160x120, the capture
       period of COMPANION_CAMERA_PERIOD_MS; a larger Motion-JPEG frame only
@@ -569,4 +572,5 @@ config USB_UVC
       QEMU xHCI has no camera model, so the stream is exercised on a board
       or a PC only; tests/host/usb-uvc-tests covers the driver against a
       register-level xHCI mock.
-      n: a camera is only listed and the CSI capture task stays the source.
+      n: a camera is only listed; with the robot extension the CSI capture task
+      stays the source.

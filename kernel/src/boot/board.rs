@@ -141,6 +141,16 @@ pub(crate) fn install_flight_recorder() {
         }
     }
 
+    impl KernelLogStorage {
+        /// A handle the volume ended (the log was unlinked, cut or renamed away) is `Gone`: the recorder opens its next file.
+        fn ended_or_io(e: azos_fs::FsError) -> azos_actuation::logger::LogStorageError {
+            match e {
+                azos_fs::FsError::BadHandle => azos_actuation::logger::LogStorageError::Gone,
+                _ => azos_actuation::logger::LogStorageError::Io,
+            }
+        }
+    }
+
     impl azos_actuation::logger::LogStorage for KernelLogStorage {
         fn open(&self, serial: u32)
             -> Result<azos_actuation::logger::LogHandle,
@@ -174,16 +184,14 @@ pub(crate) fn install_flight_recorder() {
             -> Result<usize, azos_actuation::logger::LogStorageError>
         {
             let f = Self::file(h)?;
-            azos_fs::fat32_write(f, buf)
-                .map_err(|_| azos_actuation::logger::LogStorageError::Io)
+            azos_fs::fat32_write(f, buf).map_err(Self::ended_or_io)
         }
 
         fn fsync(&self, h: azos_actuation::logger::LogHandle)
             -> Result<(), azos_actuation::logger::LogStorageError>
         {
             let f = Self::file(h)?;
-            azos_fs::fat32_fsync(f)
-                .map_err(|_| azos_actuation::logger::LogStorageError::Io)
+            azos_fs::fat32_fsync(f).map_err(Self::ended_or_io)
         }
 
         fn close(&self, h: azos_actuation::logger::LogHandle)
@@ -194,10 +202,55 @@ pub(crate) fn install_flight_recorder() {
             azos_fs::fat32_close(f)
                 .map_err(|_| azos_actuation::logger::LogStorageError::Io)
         }
+
+        fn write_state(&self, copy: u8, bytes: &[u8])
+            -> Result<(), azos_actuation::logger::LogStorageError>
+        {
+            use azos_actuation::logger::{LogStorageError as E, STOP_STATE_PATHS};
+            let vol = azos_fs::fat32_mount_volume().map_err(|_| E::Unavailable)?;
+            let path = STOP_STATE_PATHS[(copy & 1) as usize];
+            let f = match azos_fs::fat32_open(vol, path, azos_fs::open_flags::WRITE) {
+                Ok(f) => f,
+                // Both copies are made at full size before the first is written, so a later write needs no cluster. A copy that exists is never cut.
+                Err(azos_fs::FsError::NotFound) => {
+                    for p in STOP_STATE_PATHS {
+                        match azos_fs::fat32_open(vol, p, azos_fs::open_flags::WRITE) {
+                            Ok(f) => {
+                                let _ = azos_fs::fat32_close(f);
+                            }
+                            Err(azos_fs::FsError::NotFound) => {
+                                let flags = azos_fs::open_flags::WRITE | azos_fs::open_flags::CREATE | azos_fs::open_flags::TRUNCATE;
+                                let made = azos_fs::fat32_open(vol, p, flags).map_err(|_| E::Io)?;
+                                let filled = azos_fs::fat32_write(made, &[0u8; 512]);
+                                let synced = azos_fs::fat32_fsync(made);
+                                let _ = azos_fs::fat32_close(made);
+                                if !matches!(filled, Ok(512)) || synced.is_err() {
+                                    return Err(E::Io);
+                                }
+                            }
+                            Err(_) => return Err(E::Io),
+                        }
+                    }
+                    azos_fs::fat32_open(vol, path, azos_fs::open_flags::WRITE).map_err(|_| E::Io)?
+                }
+                Err(_) => return Err(E::Io),
+            };
+            let done = azos_fs::fat32_seek(f, azos_fs::SeekFrom::Start(0))
+                .and_then(|_| azos_fs::fat32_write(f, bytes))
+                .and_then(|n| if n == bytes.len() { azos_fs::fat32_fsync(f) } else { Err(azos_fs::FsError::Io) });
+            let _ = azos_fs::fat32_close(f);
+            done.map_err(|_| E::Io)
+        }
     }
 
     static KERNEL_LOG_STORAGE: KernelLogStorage = KernelLogStorage;
     azos_actuation::logger::logger_set_storage(&KERNEL_LOG_STORAGE);
+
+    // The recorder's own files change only by its own rotation, which does not go through the file layer.
+    fn recorder_names(path: &[u8], op: azos_fs::NameOp) -> bool {
+        azos_actuation::logger::recorder_name_admitted(path, op as u8)
+    }
+    azos_fs::set_name_gate(recorder_names);
 
     // The last `SAFETY_ESTOP` decides whether this boot starts latched. Read it before `logger_init`, which opens serial 0 with TRUNCATE.
     // No `motor_stop` or `esc_disarm` here. `robot_init` has not run, and `motor_envelope` clamps every write.
@@ -207,22 +260,52 @@ pub(crate) fn install_flight_recorder() {
     }
 
     impl azos_actuation::logger::LogReplaySource for FatReplay {
-        fn size(&mut self, serial: u32)
-            -> Result<Option<u32>, azos_actuation::logger::LogStorageError>
+        fn list(&mut self, f: &mut dyn FnMut(u32))
+            -> Result<(), azos_actuation::logger::LogStorageError>
         {
             use azos_actuation::logger::LogStorageError as E;
-            let mut path = [0u8; 17];
-            azos_actuation::logger::make_log_path(serial, &mut path);
-            match azos_fs::fat32_open(self.vol, &path, azos_fs::open_flags::READ) {
-                Ok(f) => {
-                    let stat = azos_fs::fat32_file_stat(f);
-                    let _ = azos_fs::fat32_close(f);
-                    stat.map(|(_, size)| Some(size)).map_err(|_| E::Io)
+            let mut dir = match azos_fs::fat32_opendir(self.vol, azos_actuation::logger::LOG_DIR_PATH) {
+                Ok(dir) => dir,
+                // A medium that never had `/LOG` has no session files.
+                Err(azos_fs::FsError::NotFound) => return Ok(()),
+                Err(_) => return Err(E::Io),
+            };
+            loop {
+                match dir.next() {
+                    Ok(Some(e)) if !e.is_dir => {
+                        if let Some(serial) = azos_actuation::logger::log_serial_of_name(&e.name[..e.name_len as usize]) {
+                            f(serial);
+                        }
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => return Ok(()),
+                    Err(_) => return Err(E::Io),
                 }
-                // A medium that never had `/LOG` is this same `NotFound`.
-                Err(azos_fs::FsError::NotFound) => Ok(None),
-                Err(_) => Err(E::Io),
             }
+        }
+
+        fn state(&mut self, copy: u8, buf: &mut [u8; azos_actuation::logger::STOP_STATE_BYTES])
+            -> Result<Option<usize>, azos_actuation::logger::LogStorageError>
+        {
+            use azos_actuation::logger::{LogStorageError as E, STOP_STATE_PATHS};
+            let f = match azos_fs::fat32_open(self.vol, STOP_STATE_PATHS[(copy & 1) as usize], azos_fs::open_flags::READ) {
+                Ok(f) => f,
+                Err(azos_fs::FsError::NotFound) => return Ok(None),
+                Err(_) => return Err(E::Io),
+            };
+            let mut got = 0;
+            let done = loop {
+                if got == buf.len() {
+                    break Ok(Some(got));
+                }
+                match azos_fs::fat32_read(f, &mut buf[got..]) {
+                    Ok(0) => break Ok(Some(got)),
+                    Ok(n) => got += n,
+                    Err(_) => break Err(E::Io),
+                }
+            };
+            let _ = azos_fs::fat32_close(f);
+            done
         }
 
         fn open(&mut self, serial: u32)

@@ -10,7 +10,7 @@ use azos_drvkit::Mmio;
 use azos_drv_api::block::{DeviceWait, StallClock, STALL_GAP_US, STALL_SAY_EVERY_US};
 use azos_drv_api::recovery::{Class, Recovery, Verdict};
 use azos_sync::kmutex::Mutex;
-use core::sync::atomic::{fence, AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// HBA registers, AHCI 1.3.1 section 3.
 const REG_CAP: usize = 0x00;
@@ -904,7 +904,7 @@ impl<R: Mmio> Ahci<R> {
     }
 
     /// Failed bring-up: stop the port and HBA DMA, then free pages only if both stops completed.
-    fn teardown(&mut self) {
+    fn teardown(&self) {
         let p = self.port_regs();
         let stopped = p.stop(&self.b);
         self.r.write32(REG_GHC, GHC_AE | GHC_HR);
@@ -934,7 +934,7 @@ impl<R: Mmio> Ahci<R> {
                 return Err(AhciError::Identify("the port reported an error"));
             }
             if p.rd(P_CI) & 1 == 0 {
-                fence(Ordering::Acquire);
+                azos_dma::order::io_rmb();
                 self.internal_for_cpu();
                 if p.rd(P_TFD) & (TFD_ERR | TFD_DF) != 0 {
                     return Err(AhciError::Identify("the disk refused the command"));
@@ -1315,7 +1315,7 @@ impl<R: Mmio> Ahci<R> {
         if st.queued != 0 {
             let fin = st.queued & !p.rd(P_SACT);
             if fin != 0 {
-                fence(Ordering::Acquire);
+                azos_dma::order::io_rmb();
                 for k in bits(fin) {
                     self.slot_for_cpu(k, &st.cmd[k]);
                 }
@@ -1364,7 +1364,7 @@ impl<R: Mmio> Ahci<R> {
             return After::Restart { link };
         }
         if st.single != 0 && ci & st.single == 0 {
-            fence(Ordering::Acquire);
+            azos_dma::order::io_rmb();
             let k = st.single.trailing_zeros() as usize;
             let c = st.cmd[k];
             self.slot_for_cpu(k, &c);
@@ -1418,7 +1418,7 @@ impl<R: Mmio> Ahci<R> {
         let tfd = p.rd(P_TFD);
         let over = ci & 1 == 0;
         if over {
-            fence(Ordering::Acquire);
+            azos_dma::order::io_rmb();
             self.internal_for_cpu();
         }
         if ev & IS_FATAL != 0 || (over && (tfd & (TFD_ERR | TFD_DF) != 0 || get32(self.cl_va + CL_OFF + 4) as usize != SECTOR_SIZE)) {
@@ -1441,7 +1441,7 @@ impl<R: Mmio> Ahci<R> {
             }
             return After::Nothing;
         }
-        fence(Ordering::Acquire);
+        azos_dma::order::io_rmb();
         st.log = None;
         // First dword: byte 0 (NQ, tag), byte 2 (status), byte 3 (error).
         let d0 = get32(self.cl_va + IB_OFF);
@@ -1687,8 +1687,9 @@ impl<R: Mmio + Sync> HwQueue for Ahci<R> {
                 if !ok {
                     self.latch_dead("port restart failed", false);
                 }
-                self.restarting.store(false, Ordering::Release);
+                // Under the lock: its release puts the restart's register writes ahead of the next command's.
                 st = self.st.lock();
+                self.restarting.store(false, Ordering::Release);
                 if !ok {
                     st.end_all(HwStatus::Io);
                 }
@@ -1779,6 +1780,12 @@ static UP: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "ahci")]
 static TOKEN: AtomicU32 = AtomicU32::new(u32::MAX);
 
+/// The controller no longer answers for its vector: its identity goes back to the pool.
+#[cfg(feature = "ahci")]
+pub fn disarm() {
+    TOKEN.store(u32::MAX, Ordering::Release);
+}
+
 /// Bring the HBA at `abar` (mapped BAR 5) up as the boot block device, after PCI enumeration and before `blkdev::init`.
 /// `dma_mask` is the top DMA address (`u64::MAX` for none). `msi_token` is what the interrupt path passes to [`msi_irq`], or `None` to poll. `requester_id` names the DMA domain.
 ///
@@ -1802,7 +1809,13 @@ pub unsafe fn attach(abar: usize, dma_mask: u64, requester_id: Option<u32>, msi_
             // SAFETY: `CLAIMED` makes this the only write, and `UP` is published after it. Every reader checks `UP` first.
             let c: &'static Ahci<azos_drvkit::Window> = unsafe { (*(&raw mut CONTROLLER)).write(a) };
             UP.store(true, Ordering::Release);
-            crate::queue::bind(crate::queue::Bound::Ahci(c));
+            if crate::queue::bind(crate::queue::Bound::Ahci(c)).is_err() {
+                UP.store(false, Ordering::Release);
+                c.teardown();
+                TOKEN.store(u32::MAX, Ordering::Release);
+                CLAIMED.store(false, Ordering::Release);
+                return Err(AhciError::Taken);
+            }
             Ok(())
         }
         Err(e) => {
@@ -1852,6 +1865,12 @@ pub fn irq_counts() -> (u32, u32) {
 #[cfg(feature = "ahci")]
 pub fn queue_counts() -> (usize, u32, u32, u32) {
     controller().map_or((0, 0, 0, 0), |c| c.queue_counts())
+}
+
+/// The vector the controller armed: what [`msi_irq`] answers for.
+#[cfg(feature = "ahci")]
+pub fn msi_token() -> Option<u32> {
+    Some(TOKEN.load(Ordering::Acquire)).filter(|&t| t != u32::MAX)
 }
 
 /// MSI arm for `token`, interrupt context, any CPU. `None` if it is not this controller. Otherwise [`Ahci::irq`], and an MSI needs no further acknowledge.

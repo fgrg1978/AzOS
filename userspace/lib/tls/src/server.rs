@@ -24,6 +24,7 @@ pub fn config(
 
 /// Accept one connection on `stream`: the handshake is complete when this returns.
 pub fn accept<S: Read + Write>(config: Arc<ServerConfig>, mut stream: S) -> io::Result<StreamOwned<ServerConnection, S>> {
+    crate::seed::require()?;
     let mut conn = ServerConnection::new(config).map_err(io::Error::other)?;
     while conn.is_handshaking() {
         conn.complete_io(&mut stream)?;

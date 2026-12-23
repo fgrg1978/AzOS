@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Nightly-only rows, outside the n1/n2 landing manifest.
+# key	command	report
+randconfig	tools/gate/randconfig_nightly.sh --count 3	rfcs/audits/randconfig/*/randconfig-reds.tsv

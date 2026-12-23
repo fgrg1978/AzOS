@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! [`dispatch`] sends the EOI itself. Never for the spurious vector.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use azos_arch::irq::apic;
 use azos_arch::irq::encode;
@@ -11,13 +11,15 @@ use super::TrapFrame;
 use azos_arch_api::Frame;
 use crate::trap::Kernel;
 
+/// A message vector is its own descriptor number: a vector past the table would have no handler.
+const _: () = assert!(azos_limits::IRQ_DESC_MAX >= encode::SYSTEM_VECTOR_FLOOR as usize, "IRQ_DESC_MAX must cover the vectors below 0xE0");
+
 pub static TICK_COUNT: AtomicU64 = AtomicU64::new(0);
 pub static TICK_PER_HART: [AtomicU64; crate::MAX_HARTS] = [const { AtomicU64::new(0) }; crate::MAX_HARTS];
 pub static TICK_PERIOD: AtomicU64 = AtomicU64::new(0);
 pub static IPI_RECEIVED: [AtomicU64; crate::MAX_HARTS] = [const { AtomicU64::new(0) }; crate::MAX_HARTS];
 pub static CORE_ONLINE: [AtomicBool; crate::MAX_HARTS] = [const { AtomicBool::new(false) }; crate::MAX_HARTS];
 pub static STRAY: AtomicU64 = AtomicU64::new(0);
-pub static COM1_GSI: AtomicU32 = AtomicU32::new(u32::MAX);
 
 azos_common::ro_hook! {
     /// Unset: the IPI is only acknowledged.
@@ -140,78 +142,48 @@ pub fn dispatch(vector: u8) -> bool {
 fn msi(vector: u8) -> bool {
     apic::msi_note(vector);
     let token = vector as u32;
-    #[cfg(feature = "nvme")]
-    if let Some(woke) = azos_drv_block::nvme::msi_irq(token) {
-        apic::eoi();
-        return woke;
-    }
-    #[cfg(feature = "virtio-snd")]
-    if let Some(woke) = crate::boot::snd_irq::msi(token) {
-        apic::eoi();
-        return woke;
-    }
-    #[cfg(feature = "ahci")]
-    if let Some(woke) = azos_drv_block::ahci::msi_irq(token) {
-        apic::eoi();
-        return woke;
-    }
-    // No kernel driver: queued on the port, or dropped while the handler is out of budget.
-    let resched = if azos_drv_net::net_queue::pci_msi_irq(token) || azos_drv_virtio::virtio::net::msi_irq(token) {
-        crate::net_msi_wake()
-    } else {
-        azos_ipc::irq_msi_dispatch(token)
+    // A kernel driver's vector (`boot::line_handlers`), else queued on the ring-3 owner's port, or dropped while the handler is out of budget.
+    let resched = match crate::boot::line_handlers::serve(token) {
+        Some(woke) => woke,
+        None => azos_ipc::irq_msi_dispatch(token),
     };
     apic::eoi();
     resched
 }
 
+/// The handler of a kernel line as its IRQ thread runs it: the same one [`device`] runs for a line that is not threaded.
+pub(crate) fn kernel_line_bottom_half(gsi: u32) {
+    let _ = crate::boot::line_handlers::dispatch(gsi);
+}
 
 fn device(cpu: u32, gsi: u32) -> bool {
     use azos_irq::{IrqChip, CHIP};
-    if gsi == COM1_GSI.load(Ordering::Relaxed) {
-        let resched = Kernel::console_rx().1;
-        // Edge-triggered: a cause still pending gets a fresh edge.
-        azos_console::uart::irq_rearm();
-        CHIP.complete(cpu, gsi);
-        return resched;
+    // A kernel line an IRQ thread serves (Kconfig IRQ_THREADED) goes to its thread's port as a ring-3 line goes to its owner's.
+    let threaded = crate::irq_thread::deferred(gsi);
+    // A kernel line (`boot::line_handlers`): a disk, an input or sound device, the PS/2 controller, a virtio-mmio NIC. The handler runs
+    // first and the EOI follows it, as a level line is quietened at the device.
+    if !threaded {
+        if let Some(woke) = crate::boot::line_handlers::serve(gsi) {
+            CHIP.complete(cpu, gsi);
+            return woke;
+        }
     }
-
-    if let Some(woke) = azos_drv_virtio::virtio::blk::irq(gsi) {
-        CHIP.complete(cpu, gsi);
-        return woke;
-    }
-
-    #[cfg(feature = "virtio-input")]
-    if let Some(pushed) = azos_drv_virtio::virtio::input::irq(gsi) {
-        CHIP.complete(cpu, gsi);
-        return pushed && crate::console_rx_wake();
-    }
-
-    #[cfg(feature = "virtio-snd")]
-    if let Some(woke) = crate::boot::snd_irq::line(gsi) {
-        CHIP.complete(cpu, gsi);
-        return woke;
-    }
-
-    #[cfg(feature = "ps2")]
-    if let Some(pushed) = azos_drv_input::ps2::irq(gsi) {
-        CHIP.complete(cpu, gsi);
-        return pushed && crate::console_rx_wake();
-    }
-    if CHIP.owned(gsi) {
-        // Masked until the ring-3 owner acknowledges (a level line would
-        // otherwise fire again at once).
-        CHIP.mask(gsi);
+    if threaded || CHIP.owned(gsi) {
+        // A line ring-3 drivers share: the function that raised it is silenced before the EOI, and the line stays open.
+        if !threaded && azos_ipc::irq_shared::mediated(gsi) {
+            azos_ipc::irq_shared::dispatch(gsi);
+            CHIP.complete(cpu, gsi);
+            return true;
+        }
+        // A level line is masked until its owner acknowledges: it would fire again at once. An edge line stays open, since the IOAPIC
+        // forgets an edge under a mask; the dispatch masks it at a second edge, which the ACK raises again.
+        if !azos_irq::lines::stays_open(gsi) {
+            CHIP.mask(gsi);
+        }
         CHIP.complete(cpu, gsi);
         azos_ipc::irq_dispatch(gsi);
         return true;
     }
-    // Level line: acknowledge the device before EOI.
-    if azos_drv_virtio::virtio::net::mmio_irq(gsi) {
-        CHIP.complete(cpu, gsi);
-        return crate::net_msi_wake();
-    }
-
     CHIP.complete(cpu, gsi);
     false
 }

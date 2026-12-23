@@ -26,9 +26,9 @@ impl Transport for &Loop<'_> {
 struct MockVm {
     windows: Vec<(u32, u64, u64, u32)>,
     created: u32,
-    ram: Vec<(u32, u64)>,
-    traps: Vec<(u32, u32, u64)>,
-    nic: Vec<u32>,
+    ram: Vec<(usize, u64)>,
+    traps: Vec<(usize, usize, u64)>,
+    nic: Vec<usize>,
 }
 
 impl Vm for MockVm {

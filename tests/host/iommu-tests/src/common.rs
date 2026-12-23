@@ -117,6 +117,15 @@ impl FakeMmio {
         }
         FakeMmio { regs: Arc::new(Mutex::new(regs)), hook: Arc::new(Mutex::new(hook)) }
     }
+    /// `f` sees the offset of every write, before the model's own hook.
+    pub fn on_write(self, mut f: impl FnMut(usize) + Send + 'static) -> Self {
+        let mut model = std::mem::replace(&mut *self.hook.lock().unwrap(), Box::new(|_, _, _| {}));
+        *self.hook.lock().unwrap() = Box::new(move |regs, off, v| {
+            f(off);
+            model(regs, off, v)
+        });
+        self
+    }
     pub fn get(&self, off: usize) -> u64 {
         self.regs.lock().unwrap().r.get(&off).copied().unwrap_or(0)
     }

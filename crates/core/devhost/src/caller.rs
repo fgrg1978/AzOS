@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! What a kernel-hosted op knows of its caller: the badge (stamped from the signed topology) and the rights. [`Caller::allows`] applies containment (`WRITE` refused, observation live).
 
-use azos_abi::cap::{CapHandle, CapPerms};
+use azos_abi::cap::{CapHandle, CapPerms, HandleWord};
+use azos_ipc::memobj;
 
 
 #[derive(Clone, Copy, Debug)]
@@ -12,7 +13,7 @@ pub struct Caller {
     pub badge: u32,
     pub rights: CapPerms,
     /// The raw handle of that capability in the caller's table (0: none, a caller the kernel builds itself). What an effect's quota is charged to.
-    pub ep: u32,
+    pub ep: azos_abi::cap::HandleWord,
 }
 
 impl azos_devhost_api::Who for Caller {
@@ -37,16 +38,17 @@ impl Caller {
 
     /// Does the table also hold `need` on endpoint `key` / `badge`? Containment applies to `WRITE`. A moved generation counts only for `stop_only`.
     #[inline]
-    pub fn also_holds(&self, key: u16, badge: u32, need: CapPerms, stop_only: bool) -> bool {
+    pub fn also_holds(&self, key: u16, badge: u32, need: CapPerms, op: u16, stop_only: bool) -> bool {
         if need.contains(CapPerms::WRITE) && azos_caps::cap::degraded_active() {
             return false;
         }
-        self.also_carries(key, badge, need, stop_only)
+        self.also_carries(key, badge, need, op, stop_only)
     }
 
     /// [`also_holds`](Self::also_holds) without containment. The halt rule refuses motion one level down and must let a stop through.
+    /// The partner must admit method `op` too, as a call through it would; a stop asks for possession alone.
     #[inline]
-    pub fn also_carries(&self, key: u16, badge: u32, need: CapPerms, stop_only: bool) -> bool {
+    pub fn also_carries(&self, key: u16, badge: u32, need: CapPerms, op: u16, stop_only: bool) -> bool {
         azos_caps::cap_store::read_table(self.tid, |t| {
             t.handles_where(azos_abi::cap::ty::ENDPOINT, |r, b, perms| {
                 b == badge && perms.contains(need) && azos_ipc::endpoint::host_key_of_ref(r) == Some(key)
@@ -54,21 +56,10 @@ impl Caller {
             .any(|h| {
                 // Canary `device-gen-partner-unchecked-canary`: any generation.
                 stop_only
-                    || cfg!(feature = "device-gen-partner-unchecked-canary")
-                    || t.ext_of(h).is_some_and(|e| !device_moved(key, &e))
+                    || t.hosted_admits(h, need, op)
+                        && (cfg!(feature = "device-gen-partner-unchecked-canary")
+                            || t.ext_of(h).is_some_and(|e| !device_moved(key, &e)))
             })
-        })
-        .unwrap_or(false)
-    }
-
-    /// Does the table hold `need` on any endpoint of `key`, ignoring containment? The e-stop's gate.
-    #[inline]
-    pub fn holds_any(&self, key: u16, need: CapPerms) -> bool {
-        azos_caps::cap_store::read_table(self.tid, |t| {
-            t.lookup_where(azos_abi::cap::ty::ENDPOINT, |r, _, perms| {
-                perms.contains(need) && azos_ipc::endpoint::host_key_of_ref(r) == Some(key)
-            })
-            .is_some()
         })
         .unwrap_or(false)
     }
@@ -109,9 +100,9 @@ impl Caller {
     /// Run `f` on the kernel address of the first `bytes` of buffer `raw`, the region-table lock held.
     /// `BAD_ARGUMENT` when it is not a memory object or is short. `DENIED` for a missing right. `UNSUPPORTED` when it is not one piece.
     #[inline]
-    pub fn with_buffer(&self, raw: u32, least: usize, bytes: usize, f: impl FnOnce(usize)) -> Result<(), u32> {
+    pub fn with_buffer(&self, raw: azos_abi::cap::HandleWord, least: usize, bytes: usize, f: impl FnOnce(usize)) -> Result<(), u32> {
         let region = self.shm_region(raw, least)?;
-        match azos_ipc::memobj::memobj_with_span_ref(region, bytes, f) {
+        match memobj::memobj_with_span_ref(region, bytes, f) {
             Ok(Some(())) => Ok(()),
             Ok(None) => Err(azos_devif::outcome::UNSUPPORTED),
             Err(_) => Err(azos_devif::outcome::BAD_ARGUMENT),
@@ -119,12 +110,12 @@ impl Caller {
     }
 
     /// Hold on the first `bytes` of buffer `raw`, so `Frame::next` can write them outside the region table's lock. Same refusals as [`with_buffer`](Self::with_buffer).
-    #[cfg(feature = "use-robot")]
+    #[cfg(feature = "camera")]
     #[inline]
-    pub fn pin_buffer(&self, raw: u32, least: usize, bytes: usize) -> Result<Pinned, u32> {
+    pub fn pin_buffer(&self, raw: azos_abi::cap::HandleWord, least: usize, bytes: usize) -> Result<Pinned, u32> {
         let region = self.shm_region(raw, least)?;
-        let mut addrs = [0usize; azos_ipc::memobj::MAX_MEMOBJ_PAGES];
-        match azos_ipc::memobj::memobj_write_pin(region, bytes, &mut addrs) {
+        let mut addrs = [0usize; memobj::MEMOBJ_RUN_PAGES];
+        match memobj::memobj_write_pin(region, bytes, &mut addrs) {
             Ok(Some(pages)) => Ok(Pinned { region, addrs, pages }),
             Ok(None) => Err(azos_devif::outcome::UNSUPPORTED),
             Err(_) => Err(azos_devif::outcome::BAD_ARGUMENT),
@@ -133,8 +124,9 @@ impl Caller {
 
     /// The region `raw` names, held `READ` and `WRITE` and at least `least` bytes.
     #[inline]
-    fn shm_region(&self, raw: u32, least: usize) -> Result<u32, u32> {
-        let named = azos_caps::cap_store::read_table(self.tid, |t| t.peek_raw(CapHandle(raw))).flatten();
+    fn shm_region(&self, raw: HandleWord, least: usize) -> Result<u32, u32> {
+        let handle = azos_caps::cap_store::open_handle(self.tid, raw as u64).ok_or(azos_devif::outcome::BAD_ARGUMENT)?;
+        let named = azos_caps::cap_store::read_table(self.tid, |t| t.peek_raw(handle)).flatten();
         let Some((ty, rights, region)) = named else { return Err(azos_devif::outcome::BAD_ARGUMENT) };
         if ty != azos_abi::cap::ty::SHM {
             return Err(azos_devif::outcome::BAD_ARGUMENT);
@@ -143,11 +135,11 @@ impl Caller {
             super::denial::note(self.tid, ty, azos_caps::cap::CapError::MissingPerms);
             return Err(azos_devif::outcome::DENIED);
         }
-        let desc = azos_ipc::memobj::memobj_describe_ref(region).map_err(|_| azos_devif::outcome::BAD_ARGUMENT)?;
+        let desc = memobj::memobj_describe_ref(region).map_err(|_| azos_devif::outcome::BAD_ARGUMENT)?;
         if desc.page_count * azos_arch::PAGE_SIZE < least {
             return Err(azos_devif::outcome::BAD_ARGUMENT);
         }
-        if !ring_addressable(self.tid, region, desc.page_count, 3) {
+        if !ring_addressable(self.tid, region, desc.page_count, azos_decision::numbers::RingSite::CallBuffer) {
             return Err(azos_devif::outcome::UNSUPPORTED);
         }
         Ok(region)
@@ -170,20 +162,20 @@ impl Caller {
 }
 
 /// Hold on a caller's buffer: the pages stay, whatever the caller does, until this drops.
-#[cfg(feature = "use-robot")]
+#[cfg(feature = "camera")]
 pub struct Pinned {
     region: u32,
-    addrs: [usize; azos_ipc::memobj::MAX_MEMOBJ_PAGES],
+    addrs: [usize; memobj::MEMOBJ_RUN_PAGES],
     pages: usize,
 }
 
-#[cfg(feature = "use-robot")]
+#[cfg(feature = "camera")]
 impl Pinned {
     /// Write `src` over the start of the buffer, page by page, with no lock held.
     #[inline]
     pub fn write(&self, src: &[u8]) {
         #[cfg(feature = "frame-copy-under-lock-canary")]
-        return azos_ipc::memobj::__memobj_with_table_locked_for_tests(|| self.copy(src));
+        return memobj::__memobj_with_table_locked_for_tests(|| self.copy(src));
         #[cfg(not(feature = "frame-copy-under-lock-canary"))]
         self.copy(src)
     }
@@ -191,7 +183,7 @@ impl Pinned {
     #[inline]
     fn copy(&self, src: &[u8]) {
         #[cfg(test)]
-        COPY_WITH_TABLE_FREE.store(azos_ipc::memobj::__memobj_table_unlocked_for_tests(), core::sync::atomic::Ordering::SeqCst);
+        COPY_WITH_TABLE_FREE.store(memobj::__memobj_table_unlocked_for_tests(), core::sync::atomic::Ordering::SeqCst);
         let page = azos_arch::PAGE_SIZE;
         for (k, addr) in self.addrs[..self.pages].iter().enumerate() {
             let off = k * page;
@@ -203,22 +195,22 @@ impl Pinned {
     }
 }
 
-#[cfg(feature = "use-robot")]
+#[cfg(feature = "camera")]
 impl Drop for Pinned {
     #[inline]
     fn drop(&mut self) {
-        azos_ipc::memobj::memobj_frames_unpin(self.region);
+        memobj::memobj_frames_unpin(self.region);
     }
 }
 
 /// Whether the region table was free during the last copy (host suites).
-#[cfg(all(test, feature = "use-robot"))]
+#[cfg(all(test, feature = "camera"))]
 pub static COPY_WITH_TABLE_FREE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// The caller `tid` is, through the endpoint capability `ep_raw` it holds.
 #[inline]
-pub fn caller(tid: u32, ep_raw: u32) -> Option<Caller> {
-    let h = CapHandle(ep_raw);
+pub fn caller(tid: u32, ep_raw: HandleWord) -> Option<Caller> {
+    let h = CapHandle::from_wire((ep_raw) as u64).unwrap_or(azos_abi::cap::CAP_NULL);
     azos_caps::cap_store::read_table(tid, |t| {
         let (_, rights, _) = t.peek_raw(h)?;
         let badge = t.ext_of(h).map_or(0, |e| e.badge);
@@ -235,13 +227,12 @@ pub fn device_moved(key: u16, ext: &azos_caps::cap::CapExt) -> bool {
 }
 
 /// May a kernel ring end address this region? A swappable object's pages can
-/// be out; the refusal is recorded (`site`: 1 device or sound, 2 a NIC queue,
-/// 3 one call's buffer). Canary `swappable-ring-allowed-canary`: let through.
+/// be out; the refusal is recorded. Canary `swappable-ring-allowed-canary`: let through.
 #[inline]
-pub fn ring_addressable(tid: u32, region: u32, pages: usize, site: u64) -> bool {
-    let swappable = azos_ipc::memobj::memobj_describe_ref(region).is_ok_and(|d| d.attrs & azos_ipc::memobj::ATTR_SWAPPABLE != 0);
+pub fn ring_addressable(tid: u32, region: u32, pages: usize, site: azos_decision::numbers::RingSite) -> bool {
+    let swappable = memobj::memobj_describe_ref(region).is_ok_and(|d| d.attrs & memobj::ATTR_SWAPPABLE != 0);
     if swappable && !cfg!(feature = "swappable-ring-allowed-canary") {
-        azos_decision::record(azos_decision::Rule::SwappableRing, azos_decision::Verdict::Refuse, tid, [u64::from(region), pages as u64, site]);
+        azos_decision::record(azos_decision::Rule::SwappableRing, azos_decision::Verdict::Refuse, tid, [u64::from(region), pages as u64, site.code()]);
         return false;
     }
     true

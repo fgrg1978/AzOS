@@ -23,7 +23,7 @@ path = "src/main.rs"
 # A test build embeds `tools/keys/test_pub.bin` (crates/core/topology/build.rs);
 # without a key the topology crate does not build. The dry boot verifies no
 # signature: it replays admission of a topology's content.
-default = ["dev-key"]
+default = ["dev-key", "personality-foreign", "personality-linux", "lx-server"]
 dev-key = ["azos_topology/dev-key"]
 # Gate canary: the dry boot counts one CPU more than it was given, so its
 # records diverge from the boot's and the row "topology: dry boot matches the
@@ -32,11 +32,17 @@ sim-cpu-canary = []
 # Kernel features tested by the pulled-in `filter.rs` and `seccomp.rs`; never on
 # in a dry boot.
 personality-state = []
+# Pulled in by seccomp.rs: the dry boot knows the profiles a kernel with the personality and the Linux driver server has.
+personality-foreign = []
+personality-linux = []
+lx-server = []
+# Canary: the forking test images list the foreign calls in a native build too.
+native-profile-foreign-canary = []
 az-modules = []
 sysimage = []
 
 [dependencies]
-azos_topology = { path = "../../../crates/core/topology" }
+azos_topology = { path = "../../../crates/core/topology", features = ["builtin-images"] }
 azos_decision = { path = "../../../crates/core/decision" }
 azos_limits = { path = "../../../crates/core/limits" }
 # The image filter table (`crates/core/caps/src/seccomp.rs`, pulled in by

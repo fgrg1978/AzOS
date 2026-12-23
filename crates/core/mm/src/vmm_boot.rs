@@ -244,10 +244,16 @@ static MMIO_REGION_COUNT: SpinLock<usize> = SpinLock::new(0);
 /// Windows mapped after the kernel moved to the upper half have to reach this table, or the kernel loses the register when a task's table is installed.
 static DEVICE_PT: SpinLock<usize> = SpinLock::new(0);
 
+/// Both in one hold, taken in [`map_mmio_region`]'s order: a record taken back moves the last one into its place.
+fn recorded_windows() -> ([(usize, usize); MAX_MMIO_REGIONS], usize) {
+    let count = MMIO_REGION_COUNT.lock();
+    let regions = MMIO_REGIONS.lock();
+    (*regions, *count)
+}
+
 /// Replay the recorded device windows into `pt`. Returns pages mapped.
 pub fn map_recorded_mmio_into(pt: usize) -> usize {
-    let regions = *MMIO_REGIONS.lock();
-    let count = *MMIO_REGION_COUNT.lock();
+    let (regions, count) = recorded_windows();
     let mut entries = 0usize;
     for &(base, size) in regions.iter().take(count) {
         if size == 0 {
@@ -280,8 +286,7 @@ pub fn map_recorded_mmio_into(pt: usize) -> usize {
 
 /// The first recorded device-window page `user_pt` already maps, as `(vpn2, vpn1)`.
 pub(super) fn mmio_page_collision(user_pt: usize) -> Option<(usize, usize)> {
-    let regions = *MMIO_REGIONS.lock();
-    let count = *MMIO_REGION_COUNT.lock();
+    let (regions, count) = recorded_windows();
     for &(base, size) in regions.iter().take(count) {
         if size == 0 { continue; }
         let mut va = base & !(PAGE_SIZE - 1);
@@ -296,6 +301,50 @@ pub(super) fn mmio_page_collision(user_pt: usize) -> Option<(usize, usize)> {
     None
 }
 
+/// What a device window takes of a task's table: the task's own pages and the window's share no table of this span.
+const WINDOW_BLOCK: usize = 2 * 1024 * 1024;
+
+fn window_blocks(base: usize, size: usize) -> (usize, usize) {
+    (base & !(WINDOW_BLOCK - 1), base.saturating_add(size).checked_next_multiple_of(WINDOW_BLOCK).unwrap_or(usize::MAX))
+}
+
+/// The stack of the task under `root` is, or is about to be, `[lo, hi)`. Before its first page is mapped, and before [`device_window_in`] is
+/// asked: [`map_mmio_region`] looks for stacks and records its window in one hold, so either it finds this stack or the caller finds the window.
+pub fn note_stack(root: usize, lo: usize, hi: usize) {
+    let mut meta = PT_META.lock();
+    if let Some(i) = meta_find(&meta, root) {
+        meta[i].stack = [(lo / WINDOW_BLOCK) as u32, hi.div_ceil(WINDOW_BLOCK) as u32];
+    }
+}
+
+/// A fork's child has its parent's stack. One hold: a search finds the parent's, or both.
+#[cfg(any(test, feature = "ktest", feature = "personality-linux", feature = "personality-foreign"))]
+pub(crate) fn inherit_stack(parent: usize, child: usize) {
+    let mut meta = PT_META.lock();
+    if let (Some(p), Some(c)) = (meta_find(&meta, parent), meta_find(&meta, child)) {
+        meta[c].stack = meta[p].stack;
+    }
+}
+
+/// Does a recorded device window take a block `[start, end)` touches?
+pub fn device_window_in(start: usize, end: usize) -> bool {
+    let count = MMIO_REGION_COUNT.lock();
+    let regions = MMIO_REGIONS.lock();
+    regions.iter().take(*count).any(|&(base, size)| {
+        let (lo, hi) = window_blocks(base, size);
+        size != 0 && lo < end && start < hi
+    })
+}
+
+/// Is a task's stack in a block of the window? One look at each root's slot, no table walked.
+fn live_stack_in(base: usize, size: usize) -> bool {
+    let (lo, hi) = window_blocks(base, size);
+    PT_META.lock().iter().any(|m| {
+        let [first, end] = m.stack.map(|b| b as usize * WINDOW_BLOCK);
+        first < end && first < hi && lo < end
+    })
+}
+
 /// The kernel reports the first full record. This counts every one.
 static MMIO_REGIONS_REFUSED: AtomicUsize = AtomicUsize::new(0);
 
@@ -305,7 +354,11 @@ pub fn mmio_regions_refused() -> usize {
 }
 
 /// `Err` takes the record back. `CapacityFull` maps nothing. A window an earlier record covers is `Ok` with no second record.
+/// `PermissionDenied` maps nothing: a moved vDSO, or a live task's stack, is in one of the window's 2 MiB blocks, and the window would lie over it in that task.
 pub fn map_mmio_region(base: usize, size: usize) -> KResult<()> {
+    if !crate::vdso::claim_device_window(base, size) {
+        return Err(KernelError::PermissionDenied);
+    }
     {
         let mut count = MMIO_REGION_COUNT.lock();
         let mut regions = MMIO_REGIONS.lock();
@@ -318,6 +371,9 @@ pub fn map_mmio_region(base: usize, size: usize) -> KResult<()> {
         if *count >= MAX_MMIO_REGIONS {
             MMIO_REGIONS_REFUSED.fetch_add(1, Ordering::Relaxed);
             return Err(KernelError::CapacityFull);
+        }
+        if live_stack_in(base, size) {
+            return Err(KernelError::PermissionDenied);
         }
         regions[*count] = (base, size);
         *count += 1;
@@ -447,6 +503,8 @@ struct SoftWindow;
 static SOFT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 #[cfg(feature = "pt-protection-soft")]
 static SOFT_BUSY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "pt-protection-soft")]
+static SOFT_ORDER: azos_sync::lockdep::OrderClass = azos_sync::lockdep::OrderClass::raw();
 /// The tables a split of the pool's range builds come from the table zone, not the pool.
 #[cfg(feature = "pt-protection-soft")]
 pub(super) static SOFT_SPLIT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -490,6 +548,7 @@ impl crate::ptprot::Window for SoftWindow {
     fn open(&self, va: usize) -> u64 {
         use azos_arch::Interrupts;
         let irq = ARCH.disable_all();
+        SOFT_ORDER.acquire(&SOFT_BUSY);
         while SOFT_BUSY.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
             core::hint::spin_loop();
         }
@@ -500,10 +559,9 @@ impl crate::ptprot::Window for SoftWindow {
         use azos_arch::Interrupts;
         if !SOFT_LEAK.load(Ordering::Relaxed) {
             pool_leaf(va, false);
-            if ARCH.tlb_remote_flush_masked_ok() {
-                ARCH.flush_tlb_page_all(va & !(PAGE_SIZE - 1));
-            }
+            crate::shoot::kernel_page_masked(va & !(PAGE_SIZE - 1));
         }
+        SOFT_ORDER.release(&SOFT_BUSY);
         SOFT_BUSY.store(false, Ordering::Release);
         ARCH.restore(azos_arch_api::InterruptState(saved));
     }

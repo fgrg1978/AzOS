@@ -22,9 +22,14 @@ config ESTOP_INGRESS
       wrong length or a set reserved field is dropped, and a flood is bounded
       by the receive slots each transport has (ESTOP_INGRESS_PASS_FRAMES).
 
-      The ingress runs as an enforcer of the robot extension
-      (crates/domains/robot/safety-core/src/estop_in.rs), in the enforcement
-      task's real-time band, every ESTOP_INGRESS_POLL_MS. A verified STOP
+      The ingress runs in a task of its own (`estop-ingress`,
+      crates/domains/robot/safety-core/src/estop_in.rs), at the enforcement
+      task's priority, every ESTOP_INGRESS_POLL_MS, so a dead enforcement
+      task does not take the signed stop with it. The enforcement task
+      watches it in turn: a reader that stands still for
+      ESTOP_STALL_GROUND_MS stops a ground robot and lands a drone. After
+      boot it has ten times that to begin; a reader whose task could not
+      be created stops the machine at once. A verified STOP
       latches the e-stop (`SAFETY_ESTOP` action 19). A RELEASE frame carries
       the operator's signed warrant (ESTOP_INGRESS_RELEASE). A refusal is a
       `Rule::EstopIngress` record (the 1st, 10th, 100th... of each kind, and
@@ -43,12 +48,12 @@ config ESTOP_INGRESS
       evaluated, the 64-bit arming) on each one it has.
 
       Cost: code, and RAM for the receive ring and the serial line's buffer;
-      one enforcer pass every ESTOP_INGRESS_POLL_MS. Off: neither the module
-      nor the enforcer is linked.
+      a kernel task with its stack, one pass every ESTOP_INGRESS_POLL_MS. Off:
+      neither the module nor the task is linked.
 
 config ESTOP_LEGACY_UART
     # cargo-feature: estop-legacy-uart
-    bool "UART e-stop line: the CRC8 PKT_ESTOP frame latches"
+    bool "UART e-stop line: the CRC8 PKT_ESTOP frame stops the robot"
     depends on USE_ROBOT
     default y if !ESTOP_INGRESS
     default n
@@ -56,7 +61,10 @@ config ESTOP_LEGACY_UART
       The robot enforcer reads the UART bridge line (the VF2's today) for
       the companion protocol's `PKT_ESTOP` frame and latches the e-stop on
       each one. That frame carries a CRC8 and no key: anything that can
-      write to the line can stop the robot, and nothing says who did.
+      write to the line can stop the robot, and nothing says who did. So
+      it does not cut the motors of a drone in the air: the drone lands,
+      and the e-stop latches once it is disarmed. Only a person's stop
+      cuts there (the stop pin, the receiver's kill switch, an AZES STOP).
 
       On by default without ESTOP_INGRESS, as the line has always worked.
       Off by default with it: then only an AZES frame whose tag verified
@@ -144,12 +152,12 @@ config ESTOP_INGRESS_POLL_MS
     range 1 100
     default 10
     help
-      How often the enforcement task runs the ingress: the frames received
+      How often the ingress runs: the frames received
       since the last pass are judged, the challenge rotated and STATUS sent
       when due. A frame waits at most this long once the stack or the line
       delivered it: the term of the wire-to-latch bound the ingress adds.
 
-      Cost: one enforcer pass per period (a few hundred instructions with
+      Cost: one pass per period (a few hundred instructions with
       nothing received).
 
 config ESTOP_INGRESS_PASS_FRAMES
@@ -223,7 +231,7 @@ config ESTOP_INGRESS_RELEASE
       Cost: a kernel task below the real-time band (estop-release) and its
       stack; there, one Ed25519 verification and the durable write of the
       nonce floor, at most once per ESTOP_INGRESS_RELEASE_GAP_MS (not
-      measured yet). The enforcement task only hands the frame over: a
+      measured yet). The ingress task only hands the frame over: a
       real-time task never waits for the medium. Off: every RELEASE
       frame is refused and recorded (`RELEASE_OFF`), and the signed release
       over the companion link is the only way to lift the latch.
@@ -236,7 +244,7 @@ config ESTOP_INGRESS_RELEASE_GAP_MS
       A RELEASE frame that passed its tag, its arming and its nonce floor
       costs an Ed25519 verification (milliseconds in software); another
       within this gap, or in the same pass, is refused and recorded without
-      one, so a stolen stop key cannot keep the enforcement task in
+      one, so a stolen stop key cannot keep the ingress task in
       signature checks.
 
       Cost: none.
@@ -293,7 +301,9 @@ choice
         help
           Silence latches the e-stop (`SAFETY_ESTOP` action 20); the
           operator's signed release, over the same ingress once the link is
-          back, lifts it. The choice for a ground robot.
+          back, lifts it. The choice for a ground robot. A vehicle in the
+          air is not cut: it lands with its motors on, and the latch
+          follows once it is disarmed.
 
     config ESTOP_DEADMAN_CONTAIN
         bool "Arm the robot type's containment"
@@ -322,3 +332,80 @@ config ESTOP_DEADMAN_TIMEOUT_MS
       Cost: none.
 
 endif
+
+config ESTOP_DEV_RELEASE
+    bool "Development: release the emergency stop without a signed key, a device record or a recorder"
+    depends on BUILD_TYPE_DEV
+    default y if SECURITY_GENERAL
+    default n
+    help
+      y: with no `[operator]` key in the signed topology the kernel takes the
+      unsigned /fat/OPERATOR.PUB; a device with no record is the all-zero id
+      in a warrant and in the stop key; and a release is accepted with no
+      flight recorder to keep its nonce. Each is recorded. n: each of them
+      refuses the release, as in a release build. The emergency stop itself
+      never depends on this. Cost: none.
+
+config ESTOP_STALL_GROUND_MS
+    int "Wheel or enforcement loop stall bound (ms)"
+    range 50 5000
+    default 400
+    help
+      A wheel loop (`rt_motor_task`) or the enforcement task whose beat has
+      stood still this long, and for at least 40 timer ticks, is stalled:
+      a timer interrupt on hart 0 and another on hart 1 each judge it, latch
+      the e-stop and hold every output (the wheels, the ESCs, the pump pin)
+      on every tick of the stall, and the hardware watchdog stops being fed.
+      A release does not take while it lasts. Without a second hart only the
+      hardware watchdog can see a hart 0 that stopped taking interrupts.
+
+      400 ms is for wheels, which coast. A vehicle that falls when its loop
+      stalls needs ESTOP_STALL_FLIGHT_MS.
+
+      Cost: two loads and two compares per timer tick.
+
+config ESTOP_STALL_FLIGHT_MS
+    int "Flight loop stall bound (ms)"
+    range 0 1000
+    default 0 if ROBOT_DRONE
+    default 50
+    help
+      A drone has no default: the preset names it (10 to 1000), and a build
+      that leaves it at 0 stops. Another robot type takes 50.
+
+      The flight loop beats at 1 kHz. A beat that stood still this long, and
+      for at least 4 timer ticks, is a stalled flight loop: the last
+      throttle stays on the ESCs and nothing computes the attitude. The
+      image's choice is ESTOP_STALL_FLIGHT_CUT. The flight loop is judged
+      only while the ESCs are armed: it beats on every robot image, and a
+      wheeled robot's pause of it is no stall. The wheel loops stalled while
+      the ESCs are armed and the flight loop beats do not cut the ESCs, then
+      or later: the wheels and the pump are held at once and the flight loop
+      is asked to land. A person's stop ends that landing; the stop pin, the
+      receiver's kill switch and the signed stop are each read outside the
+      loop that died. Wiring: the ESC driver claims PWM channels 0 to 3 on every robot
+      image, so a fan or any other output on one of them is not driven by its
+      own driver if that one initialises second.
+
+      Cost: none beyond ESTOP_STALL_GROUND_MS.
+
+config ESTOP_STALL_FLIGHT_CUT
+    bool "A stalled flight loop latches and cuts the ESCs"
+    default y
+    help
+      Default yes: a flight loop that stopped leaves the last throttle on
+      every ESC with nothing to hold the attitude, so the vehicle climbs or
+      tumbles until the battery ends; cutting the outputs makes the fall
+      short and the failure plain. Off leaves the ESCs as they are and
+      stops feeding the hardware watchdog, whose reset sets the pins to
+      their reset state; choose it only for an airframe whose ESCs hold a
+      safe throttle on their own when the signal stops.
+
+      This is the one cut in the air that no person asked for and no
+      overturned vehicle explains: every other cause lands the drone, but
+      the loop that lands it is the one that died. It stays the exception
+      until the image carries a reserve lander, a second and separate
+      descent for a dead flight loop.
+
+      Cost: none.
+

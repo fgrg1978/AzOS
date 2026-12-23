@@ -32,15 +32,15 @@ use service::{Console, Gate, LoginRight, Service};
 
 /// Kernel console for its input owner, and this server's `endpoint.term`, where a job's badged right is minted.
 struct Uart {
-    term: u32,
+    term: azos_abi::cap::HandleWord,
 }
 
 /// Rights on the badged copy a job's terminal is lent from: the call right, plus `DUP` and `TRANSFER`.
-const JOB_SOURCE_RIGHTS: u8 = CapPerms::WRITE.union(CapPerms::DELEGATE).bits();
+const JOB_SOURCE_RIGHTS: CapPerms = CapPerms::WRITE.union(CapPerms::DELEGATE);
 
 impl Console for Uart {
     fn read(&mut self, buf: &mut [u8], timeout_ns: Option<u64>) -> isize {
-        sys::console_wait(buf, timeout_ns.unwrap_or(sys::CONSOLE_WAIT_FOREVER))
+        sys::call_error::word_of(sys::console_wait(buf, timeout_ns.unwrap_or(sys::CONSOLE_WAIT_FOREVER)))
     }
 
     fn write(&mut self, b: &[u8]) {
@@ -56,12 +56,11 @@ impl Console for Uart {
         let _ = sys::console_write(sys::STDOUT, &[0]);
     }
 
-    fn mint_job(&mut self, job: u32) -> Option<u32> {
-        let h = sys::endpoint_derive(self.term, JOB_SOURCE_RIGHTS, job, 0, &[]);
-        (h > 0).then_some(h as u32)
+    fn mint_job(&mut self, job: u32) -> Option<azos_abi::cap::HandleWord> {
+        sys::caps::derive_with(self.term, JOB_SOURCE_RIGHTS, job, 0, &[]).ok().map(sys::Cap::into_raw)
     }
 
-    fn revoke_job(&mut self, handle: u32) {
+    fn revoke_job(&mut self, handle: azos_abi::cap::HandleWord) {
         // Every derived copy goes with it, including the job's copy wherever the shell moved it. The replacement handle is unused, and dropping it closes the cap.
         if let Some(mut h) = sys::Cap::<sys::targets::Endpoint>::from_raw(handle) {
             let _ = sys::caps::revoke(&mut h);
@@ -71,17 +70,7 @@ impl Console for Uart {
 
 /// Map the memory object the row grants under `key`.
 fn map_region(key: u32) -> Option<(usize, usize)> {
-    let cap = sys::cap_lookup(sys::ty::SHM.raw(), key);
-    if cap < 0 {
-        return None;
-    }
-    let mut info = [0u8; sys::SHM_INFO_BYTES];
-    if sys::shm_acquire_typed(cap as u32, &mut info) < 0 {
-        return None;
-    }
-    let pages = u32::from_le_bytes([info[0], info[1], info[2], info[3]]) as usize;
-    let va = sys::shm_map_typed(cap as u32);
-    (va > 0).then_some((va as usize, pages * sys::PAGE_SIZE))
+    sys::map_region(key).ok().map(|(base, len)| (base as usize, len))
 }
 
 /// The input consumer, if the row grants the ring. The screen is optional.
@@ -96,13 +85,13 @@ fn open_input() -> Option<Input<SpscRing>> {
     Some(Input::new(SpscRing { base: ring, cap: RING_CAP }, screen))
 }
 
-/// Login over the call right on `endpoint.login`. The kernel mints that right only on a gated console (the signed topology enrols a user).
+/// Login over the call right on `endpoint.login`. The kernel mints that right only on a gated console (the signed topology enrols a user, or the build takes nobody but a first one).
 /// No right means no gate and no question. The shell is the component manager's, and a down login service must not take the console. No answer, or a right the row grants that this server does not hold (`LoginRight::Missing`), leaves the console locked.
 struct LoginGate {
     right: LoginRight,
 }
 
-struct Ep(u32);
+struct Ep(azos_abi::cap::HandleWord);
 
 impl azos_login::Transport for Ep {
     fn call(&self, msg: &mut azos_login::MsgDesc) -> Result<(), azos_login::IdlError> {
@@ -131,6 +120,11 @@ impl Gate for LoginGate {
         LoginClient::new(Ep(ep)).login(user, credential).unwrap_or(status::NOT_READY)
     }
 
+    fn first(&mut self, user: [u64; azos_login::NAME_WORDS], credential: [u64; azos_login::CREDENTIAL_WORDS], code: u64) -> u32 {
+        let LoginRight::Held(ep) = self.right else { return status::NOT_READY };
+        LoginClient::new(Ep(ep)).first(user, credential, code).unwrap_or(status::NOT_READY)
+    }
+
     fn end(&mut self) -> bool {
         // Only a clear "none left" finishes the session. Silence, or anything else, means one may still be running.
         let LoginRight::Held(ep) = self.right else { return self.right == LoginRight::NotGranted };
@@ -146,7 +140,6 @@ static SERVICE: ServiceCell =
     ServiceCell(core::cell::UnsafeCell::new(Service::with_gate(Uart { term: 0 }, LoginGate { right: LoginRight::NotGranted })));
 
 /// `Busy`: some other task already owns console input.
-const E_BUSY: isize = -(sys::Status::Busy as isize);
 
 #[sys::main(panic_exit = 70)]
 fn main() -> ! {
@@ -155,19 +148,20 @@ fn main() -> ! {
 
     // Claim console input now, not on the first real read. Any wait with a buffer claims it, so a zero timeout claims and returns at once. A byte already typed is kept.
     let mut one = [0u8; 1];
-    let n = sys::console_wait(&mut one, 0);
-    if n == E_BUSY {
-        let _ = sys::console_write(sys::STDOUT, b"termd: console input belongs to another task\n");
-        sys::exit(1);
-    }
-    if n > 0 {
-        svc.d.push(&one[..n as usize]);
+    match sys::console_wait(&mut one, 0) {
+        Ok(1..) => {
+            svc.d.push(&one);
+        }
+        Err(e) if sys::Status::from(e) == sys::Status::Busy => {
+            let _ = sys::console_write(sys::STDOUT, b"termd: console input belongs to another task\n");
+            sys::exit(1);
+        }
+        _ => {}
     }
     svc.inp = open_input();
     // Match each right by the endpoint it names, not by its rights or its slot.
-    svc.gate.right = LoginRight::of(sys::cap_lookup_endpoint(b"login", CapPerms::WRITE.bits(), CapPerms::READ.bits()));
-    let src = sys::cap_lookup_endpoint(b"term", CapPerms::WRITE.union(CapPerms::DUP).bits(), CapPerms::READ.bits());
-    svc.con.term = if src > 0 { src as u32 } else { 0 };
+    svc.gate.right = LoginRight::of(sys::call_error::word_of(sys::caps::lookup_endpoint(b"login", CapPerms::WRITE, CapPerms::READ)));
+    svc.con.term = sys::caps::lookup_endpoint(b"term", CapPerms::WRITE.union(CapPerms::DUP), CapPerms::READ).map_or(0, sys::Cap::into_raw);
     svc.sak_serial = azos_limits::LOGIN_SAK_SERIAL_BYTE as u8;
     svc.gate_up();
     let _ = sys::console_write(sys::STDOUT, b"[termd] AzOS terminal server (Terminal on endpoint.term)\n");
@@ -193,7 +187,7 @@ fn main() -> ! {
         };
         let mut rep = MsgDesc::default();
         service::serve(svc, &req, &mut rep);
-        let _ = sys::ipc::reply_msg(call, &rep);
+        let _ = sys::ipc::reply_msg(call, &mut rep);
         if let Some(status) = svc.hung_up {
             if svc.guarded() {
                 // With a login gate, the shell exiting ends the session. Log the user out and wait for the next one.

@@ -96,7 +96,7 @@ pub enum Error {
     BadName,
     /// Not a regular file or symlink where its data was asked for.
     NotFile,
-    /// A `..` or an absolute symlink target that leaves the directory a path is resolved beneath.
+    /// A symlink among the components of a directory named as a floor ([`Volume::resolve_plain`]).
     Escape,
     /// The work one call may do ([`Volume::begin_call`]) is spent.
     Busy,

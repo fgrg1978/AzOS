@@ -196,8 +196,7 @@ pub fn set_masked(gsi: u32, masked: bool) -> bool {
     let (base, r) = (chip.base(), encode::ioapic_rte_reg(pin));
     let _g = lock();
     let low = reg_read(base, r);
-    let new = if masked { low | RTE_MASKED as u32 } else { low & !(RTE_MASKED as u32) };
-    reg_write(base, r, new);
+    reg_write(base, r, encode::rte_masked(low, masked));
     true
 }
 
@@ -219,6 +218,12 @@ pub fn entry(gsi: u32) -> Option<u64> {
     let (base, r) = (chip.base(), encode::ioapic_rte_reg(pin));
     let _g = lock();
     Some(reg_read(base, r) as u64 | (reg_read(base, r + 1) as u64) << 32)
+}
+
+/// (level, active_low) of a routed pin, as its entry says: the bits are the same in both formats. `None` for a pin nobody routed.
+pub fn trigger(gsi: u32) -> Option<(bool, bool)> {
+    let rte = entry(gsi).filter(|e| encode::rte_routed(*e as u32))?;
+    Some((rte & RTE_LEVEL != 0, rte & encode::RTE_ACTIVE_LOW != 0))
 }
 
 /// After the LAPIC EOI of a level line under remapping: the LAPIC broadcast carries the delivered vector, but the RTE holds the pin,

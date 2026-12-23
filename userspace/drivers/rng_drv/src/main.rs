@@ -45,7 +45,7 @@ fn find_device() -> Option<(u32, u32)> {
 fn read(
     rng: &mut Rng<Window, Window>,
     port: &sys::Cap<sys::targets::Port>,
-    line: sys::CapRef<'static, sys::targets::Irq>,
+    line: sys::CapRef<'_, sys::targets::Irq>,
     out: &mut [u8; BUF_BYTES],
 ) -> Option<usize> {
     rng.request(BUF_BYTES).ok()?;
@@ -99,10 +99,11 @@ pub extern "C" fn _start() -> ! {
         Ok(r) => r,
         Err(_) => fail(b"the device did not come up"),
     };
-    let port = match sys::port::create() {
-        Ok(p) if sys::device::irq_bind(line, p.as_ref(), IRQ_KEY, None).is_ok() => p,
-        _ => fail(b"the line did not bind to a port"),
+    let Ok(port) = sys::port::create() else { fail(b"the IRQ port did not open") };
+    let Ok(binding) = sys::device::irq_bind(line, port.as_ref(), IRQ_KEY, None) else {
+        fail(b"the line did not bind to a port")
     };
+    let ack_with = binding.as_ref().map_or(line, |b| b.as_ref());
     sys::println(b"[rngdrv] virtio-rng up: queue in a DMA object, line on a port");
     let period_ns = azos_limits::DRV_VIRTIO_RNG_FEED_S as u64 * 1_000_000_000;
     let mut buf = [0u8; BUF_BYTES];
@@ -113,7 +114,7 @@ pub extern "C" fn _start() -> ! {
             sys::println(b"[rngdrv] exiting with a request in the device");
             sys::exit(3);
         }
-        let Some(n) = read(&mut rng, &port, line, &mut buf) else {
+        let Some(n) = read(&mut rng, &port, ack_with, &mut buf) else {
             rng.stop();
             fail(b"no answer from the device")
         };

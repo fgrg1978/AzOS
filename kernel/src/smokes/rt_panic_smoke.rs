@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! `rt-panic-canary`: a non-safety task panics on hart 0, where rt-motor and flight-ctrl run.
-//! Under contain, the observer checks one isolation and both loops, then Land and Disarm. Otherwise every hart halts and the rows read the handler's line.
+//! Built for a drone, the one type that arms. Under contain, the observer checks one isolation and both loops, then a landing with the motors on. Otherwise every hart halts and the rows read the handler's line.
 //! `rt-panic-canary-safety`: rt-motor panics holding no lock. The policy never contains it. With the latch kept the motor write is refused (`rc=-1 applied=none`) and the ESC stays disarmed.
 //! `rt-panic-canary-spin`: the culprit panics holding a `SpinLock` taken with `lock()`, not `lock_irqsave()`.
 //! `lock_irqsave()` would also fail the interrupts-on check, so removing the depth check would not change the outcome and the row would stop being that check's canary.
@@ -17,6 +17,8 @@ const OBSERVER_HART: i8 = 1;
 const SETTLE_MS: u64 = 2000;
 const WINDOW_MS: u64 = 500;
 const CONTAIN_WAIT_MS: u64 = 2000;
+/// How long the landing is watched: nothing may cut the motors.
+const LAND_WATCH_MS: u64 = 2000;
 /// Heartbeat still longer than this fails. rt-motor's period is 1 ms, the slack is TCG jitter, and a halted hart 0 is still for the whole window.
 const HB_STILL_MAX_US: u64 = 50_000;
 
@@ -79,13 +81,27 @@ fn window(start: u64) -> (u32, u32, u64) {
     (hb, ft, ((now() - t0) / ms(1)).max(1))
 }
 
+/// Raise the throttle stick. On the ground a contained panic disarms the drone instead of landing it.
+fn take_off() -> bool {
+    let Some((mut channels, _)) = azos_robot_drivers::rc::rc_read() else { return false };
+    channels[azos_flight::RC_CH_THROTTLE] = 1500;
+    azos_robot_drivers::rc::rc_set_channels(&channels);
+    let end = now() + ms(1000);
+    while !azos_flight::is_airborne() && now() < end {
+        sleep_until(now() + ms(5));
+    }
+    azos_flight::is_airborne()
+}
+
 fn observer_task(_: usize) {
     sleep_until(now() + ms(SETTLE_MS));
+    // No receiver here (the image may not carry the RC input): the simulated one is this smoke's own way to a link that arms.
+    #[cfg(not(any(feature = "starfive", feature = "spacemit", feature = "rpi5")))]
+    azos_robot_drivers::rc::rc_init(azos_robot_drivers::rc::RcMode::Simulated);
     // ESCs before the controller: its next tick treats an unarmed ESC's refusal as the Disarm failsafe.
-    let armed = match super::wheels_off_the_esc_channels() {
+    let armed = match super::wire_the_stop_pin().and_then(|()| super::wheels_off_the_esc_channels()) {
         Ok(()) => {
-            azos_robot_drivers::esc::esc_arm();
-            azos_robot_drivers::esc::esc_is_armed() && azos_flight::flight_arm()
+            azos_robot_drivers::esc::esc_arm() && azos_flight::flight_arm() && take_off()
         }
         Err(why) => {
             kprintln!("[RT7-SMOKE] setup: {}", why);
@@ -166,16 +182,14 @@ fn observer_task(_: usize) {
     kprintln!("[RT7-SMOKE] after: heartbeat +{} flight ticks +{} in {} ms",
         hb_after, ft_after, el_after);
 
-    let land_end = now() + ms(azos_limits::PANIC_CONTAIN_LAND_MS as u64 + 2000);
+    let land_end = now() + ms(LAND_WATCH_MS);
     let mut landing_seen = false;
-    while now() < land_end && azos_flight::is_armed() {
-        if azos_flight::flight_mode() == azos_flight::FlightMode::Land {
-            landing_seen = true;
-        }
+    while now() < land_end {
+        landing_seen |= azos_flight::flight_mode() == azos_flight::FlightMode::Land;
         sleep_until(now() + ms(10));
     }
-    let disarmed = !azos_flight::is_armed();
-    kprintln!("[RT7-SMOKE] flight: Land seen={} disarmed={}", landing_seen, disarmed);
+    let motors_on = azos_flight::is_armed() && azos_robot_drivers::esc::esc_is_armed();
+    kprintln!("[RT7-SMOKE] flight: Land seen={} motors on={}", landing_seen, motors_on);
 
     // Half the pre-panic rate, over measured elapsed time: the loops keep their period, not merely that they advance.
     let slower = |a: u32, ea: u64, b: u32, eb: u64| (a as u64) * eb * 2 < (b as u64) * ea;
@@ -191,8 +205,8 @@ fn observer_task(_: usize) {
         "rt-motor lost its period"
     } else if slower(ft_after, el_after, ft_before, el_before) || ft_after == 0 {
         "flight-ctrl lost its period"
-    } else if !armed || !landing_seen || !disarmed {
-        "no Land then Disarm"
+    } else if !armed || !landing_seen || !motors_on {
+        "no landing with the motors on"
     } else {
         ""
     };

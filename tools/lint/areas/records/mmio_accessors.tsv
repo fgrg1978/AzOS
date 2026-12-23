@@ -4,4 +4,5 @@
 # <count><TAB><file><TAB><what they touch>. Edited by hand: memory, or a device
 # register the ISA crate or the EL2 monitor reaches itself; a driver's register
 # goes through azos_drvkit::Mmio instead.
-19	kernel/src/ktest.rs	statics, heap blocks, a kernel stack word, the locked-region mark, their aliases, and a pool page the expected-fault test stores to, and the direct-map alias of a GCS page a plain store must not reach
+17	kernel/src/ktest.rs	statics, heap blocks, a kernel stack word, the locked-region mark, their aliases, and a pool page the expected-fault test stores to, and the direct-map alias of a GCS page a plain store must not reach
+2	kernel/src/ktest/mm_late.rs	the locked-region mark and a kernel stack word the late memory tests store to

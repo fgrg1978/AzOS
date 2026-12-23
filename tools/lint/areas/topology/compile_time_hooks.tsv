@@ -20,6 +20,8 @@
 # `hot` line here.
 #
 # feature<TAB>class<TAB>why
+aslr-fixed-seed-canary	host-shared	crates/core/image/src/elf_bounds.rs: sched-wake-tests builds the same source with the same feature
+aslr-no-seed-smoke	pending	
 captest-row	pending	adds rows to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)
 compmgr-budget-canary	const	crates/core/topology/src/builder.rs: the const COMPMGR_MEM_PAGES the manager's built-in row takes, also built by tests/host/topology-tests with this feature
 deadline-hart-canary	pending	adds rows to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)
@@ -30,8 +32,6 @@ family-cap-canary	pending	adds rows to the built-in topology (crates/core/topolo
 huge-leaves-smoke	pending	adds rows to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)
 linux-abi-caps-canary	pending	adds rows to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)
 linux-abi-test	pending	adds rows to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)
-linux-busybox-test	pending	adds rows to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)
-linux-exec-row-test	pending	adds rows to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)
 linux-threads-test	pending	adds rows to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)
 mem-admission-canary	pending	adds rows to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)
 mem-locked-refusal-canary	pending	adds rows to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)
@@ -41,17 +41,24 @@ neverallow-row-canary	pending	adds rows to the built-in topology (crates/core/to
 placement-norecord-canary	pending	
 power-cap-canary	pending	adds rows to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)
 relibc-hello-test	pending	adds rows to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)
-safe-mode-launch-canary	pending	
+relro-writable-canary	pending	
+launch-fat-only-canary	pending	
+launch-missing-ignored-canary	pending	
+launch-deferred-required-canary	pending	
+safe-mode-launch-canary	pending
+safe-set-canary	pending
 sqpoll-bench	pending	adds rows to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)
 tp-bench	pending	adds a row key to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)
 vsbench-row	pending	adds rows to the built-in topology (crates/core/topology/src/builder/bench.rs): a runtime name needs the row gated at run time too (open)
 coreutil-write-canary	pending	adds rows to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)
 topo-device-canary	pending	
+topo-floor-early-canary	pending	
 topo-replay-canary	pending	
 topo-sched-hash-canary	pending	
 topo-verify-skip-canary	pending	
 trace-cap-canary	pending	adds rows to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)
-abichild-fat-row	pending	adds /fat read-write to the ABICHILD.ELF row of the built-in topology (crates/core/topology/src/builder.rs), as linux-abi-caps-canary does for LXHELLO: a runtime name needs the row gated at run time too (open)
+abichild-fat-row	pending	adds /fat read-write to the ABICHILD.ELF row of the built-in topology (crates/core/topology/src/builder/test_rows.rs), as linux-abi-caps-canary does for LXHELLO: a runtime name needs the row gated at run time too (open)
 usb-deny-test	pending
 usb-listed-test	pending
 partition-claims-isolation-canary	host-shared	crates/core/topology/src/boot_admission.rs partition_receipt, also built by tests/host/topology-tests with this feature
+vdso-fixed-canary	host-shared	crates/core/abi/src/vdso.rs: abi-tests builds the same source with the same feature

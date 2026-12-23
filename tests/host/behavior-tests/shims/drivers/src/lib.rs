@@ -35,6 +35,12 @@ pub mod clint {
 thread_local! {
     /// How many `kprintln!` this thread ran. On target the console takes the UART lock.
     pub static KPRINTLN_CALLS: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+    /// Ticks each console line of this thread takes on the pinned clock.
+    pub static LINE_COST: core::cell::Cell<Option<u64>> = const { core::cell::Cell::new(None) };
+    /// Run as each line of this thread is written.
+    pub static ON_LINE: core::cell::Cell<Option<fn(&str)>> = const { core::cell::Cell::new(None) };
+    /// What this thread's console said, while a test keeps it.
+    pub static SAID: core::cell::RefCell<Option<String>> = const { core::cell::RefCell::new(None) };
 }
 
 #[macro_export]
@@ -75,7 +81,7 @@ macro_rules! kconsole {
 }
 
 pub mod klog {
-    pub fn cpu_tag() -> u8 {
+    pub fn cpu_tag() -> u16 {
         0
     }
 
@@ -90,6 +96,13 @@ pub fn console_log(_level: usize, _module: &'static str, args: core::fmt::Argume
 #[export_name = "azos_console_print"]
 pub fn console_print(args: core::fmt::Arguments<'_>, newline: bool) {
     KPRINTLN_CALLS.with(|c| c.set(c.get() + 1));
+    if let Some(cost) = LINE_COST.with(|c| c.get()) {
+        clint::set_test_time(clint::get_time() + cost);
+    }
+    if let Some(f) = ON_LINE.with(|c| c.get()) {
+        f(&format!("{args}"));
+    }
+    SAID.with(|s| if let Some(all) = s.borrow_mut().as_mut() { all.push_str(&format!("{args}\n")) });
     if newline { println!("{args}") } else { print!("{args}") }
 }
 
@@ -165,9 +178,15 @@ pub mod gpio {
     pub fn gpio_held(_pin: u32) -> Option<u32> { None }
 }
 
+/// The real claim sets: what a kernel service keeps from the generic ports.
+#[path = "../../../../../../crates/drivers/gpio/src/claim.rs"]
+pub mod claim;
+#[path = "../../../../../../crates/drivers/actuator/src/pwm_claim.rs"]
+pub mod pwm_claim;
+
 /// In-memory `azos_drv_actuator::pwm`.
 pub mod pwm {
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     static PERIOD: AtomicU32 = AtomicU32::new(0);
     static DUTY: AtomicU32 = AtomicU32::new(0);
 
@@ -197,10 +216,28 @@ pub mod pwm {
 
     /// The applied percent comes back from the write, so the caller cannot race another writer.
     pub fn pwm_set_duty_pct_reporting(ch: u32, pct: u32) -> Option<u32> {
+        if ch as usize >= CHANNELS || REFUSED_CH.load(Ordering::SeqCst) == ch { return None; }
+        if pct != 0 && kept(ch) { return None; }
+        store_pct(ch, pct)
+    }
+
+    fn store_pct(ch: u32, pct: u32) -> Option<u32> {
         if ch as usize >= CHANNELS { return None; }
         let p = pct.min(100);
         DUTY_PCT[ch as usize].store(p, Ordering::Relaxed);
         Some(p)
+    }
+
+    /// Channel whose locked writes the controller refuses (`u32::MAX`: none). The lock-free holding write still lands, as the real one bypasses the lock.
+    static REFUSED_CH: AtomicU32 = AtomicU32::new(u32::MAX);
+
+    pub fn refuse_channel_for_test(ch: u32) -> ChanRefusal {
+        REFUSED_CH.store(ch, Ordering::SeqCst);
+        ChanRefusal
+    }
+    pub struct ChanRefusal;
+    impl Drop for ChanRefusal {
+        fn drop(&mut self) { REFUSED_CH.store(u32::MAX, Ordering::SeqCst); }
     }
 
     pub fn pwm_duty_pct(ch: u32) -> Option<u32> {
@@ -208,14 +245,77 @@ pub mod pwm {
         Some(DUTY_PCT[ch as usize].load(Ordering::Relaxed))
     }
 
-    /// Lock-free duty write for `motor_stop_panic`. Same store as `pwm_set_duty_pct_reporting`.
-    pub fn pwm_set_duty_pct_panic(ch: u32, pct: u32) -> i32 {
-        pwm_set_duty_pct(ch, pct)
+    /// Channel that refuses the holding write too (`u32::MAX`: none): it keeps its duty whoever asks.
+    static DEAD_CH: AtomicU32 = AtomicU32::new(u32::MAX);
+
+    pub fn refuse_every_write_for_test(ch: u32) -> DeadChannel {
+        DEAD_CH.store(ch, Ordering::SeqCst);
+        DeadChannel { _locked: refuse_channel_for_test(ch) }
+    }
+    pub struct DeadChannel { _locked: ChanRefusal }
+    impl Drop for DeadChannel {
+        fn drop(&mut self) { DEAD_CH.store(u32::MAX, Ordering::SeqCst); }
     }
 
-    /// No hold here either.
-    pub fn pwm_release(_ch: u32) -> i32 { 0 }
-    pub fn pwm_held(_ch: u32) -> Option<u32> { None }
+    /// Lock-free duty write for `motor_stop_panic`. Same store as `pwm_set_duty_pct_reporting`.
+    pub fn pwm_set_duty_pct_panic(ch: u32, pct: u32) -> i32 {
+        if DEAD_CH.load(Ordering::SeqCst) == ch { return -1; }
+        if store_pct(ch, pct).is_none() { return -1; }
+        if KEEP_HOLDS.load(Ordering::SeqCst) { KEPT.fetch_or(1 << ch, Ordering::SeqCst); }
+        0
+    }
+
+    /// Channel of a controller the board does not have (`u32::MAX`: none): it refuses every write and reads as nothing.
+    static ABSENT_CH: AtomicU32 = AtomicU32::new(u32::MAX);
+
+    pub fn absent_channel_for_test(ch: u32) -> AbsentChannel {
+        ABSENT_CH.store(ch, Ordering::SeqCst);
+        AbsentChannel { _dead: refuse_every_write_for_test(ch) }
+    }
+    pub struct AbsentChannel { _dead: DeadChannel }
+    impl Drop for AbsentChannel {
+        fn drop(&mut self) { ABSENT_CH.store(u32::MAX, Ordering::SeqCst); }
+    }
+
+    /// The duty, where the real one answers the whole channel. `None`: no such channel.
+    pub fn pwm_get(ch: u32) -> Option<u32> {
+        if ABSENT_CH.load(Ordering::SeqCst) == ch { None } else { pwm_duty_pct(ch) }
+    }
+
+    /// While the guard lives, the holding write holds its channel at 0 until [`pwm_release`], as the real one does.
+    pub fn keep_holds_for_test() -> HoldsKept {
+        KEPT.store(0, Ordering::SeqCst);
+        KEEP_HOLDS.store(true, Ordering::SeqCst);
+        HoldsKept
+    }
+    pub struct HoldsKept;
+    impl Drop for HoldsKept {
+        fn drop(&mut self) {
+            KEEP_HOLDS.store(false, Ordering::SeqCst);
+            KEPT.store(0, Ordering::SeqCst);
+        }
+    }
+    static KEEP_HOLDS: AtomicBool = AtomicBool::new(false);
+    static KEPT: AtomicU32 = AtomicU32::new(0);
+
+    fn kept(ch: u32) -> bool {
+        KEPT.load(Ordering::SeqCst) & (1 << (ch & 31)) != 0
+    }
+
+    /// Outside [`keep_holds_for_test`] the writes here take no hold. A test names the channel a stop holds at 0 (`u32::MAX`: none).
+    static HELD_CH: AtomicU32 = AtomicU32::new(u32::MAX);
+
+    pub fn hold_channel_for_test(ch: u32) -> ChanHeld {
+        HELD_CH.store(ch, Ordering::SeqCst);
+        ChanHeld
+    }
+    pub struct ChanHeld;
+    impl Drop for ChanHeld {
+        fn drop(&mut self) { HELD_CH.store(u32::MAX, Ordering::SeqCst); }
+    }
+
+    pub fn pwm_release(ch: u32) -> i32 { KEPT.fetch_and(!(1 << (ch & 31)), Ordering::SeqCst); 0 }
+    pub fn pwm_held(ch: u32) -> Option<u32> { (HELD_CH.load(Ordering::SeqCst) == ch || kept(ch)).then_some(0) }
 }
 
 /// Host `azos_time`. Routes through `clint::get_time` so there is one settable clock.
@@ -240,6 +340,13 @@ pub mod timebase {
 }
 
 pub use timebase::{now, vdso_ns, TIMER_FREQ};
+
+#[path = "../../../../../../crates/core/time/src/timer_arm.rs"]
+pub mod timer_arm;
+pub fn sched_hz_get() -> u64 { 100 }
+pub use azos_config::{cfg_watchdog_refused_ms, WATCHDOG_MS_DEFAULT, WATCHDOG_MS_FLOOR};
+pub mod watch;
+pub use watch::{idle_keepalive_us, timer_overdue, wdt_counter, wdt_has_hardware, wdt_init, wdt_kick, Cpu, ARCH, CFG_WATCHDOG_MS};
 
 pub use wcet::read_cycles;
 

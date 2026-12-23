@@ -8,7 +8,7 @@ blk_stall_qemu() {
     local isa="$1" kimg="$2" disk="$3" log="$4"
     while [ $(qemu_count) -ge 4 ]; do sleep 2; done
     if [ "$isa" = riscv64 ]; then
-        "$QEMU" -machine virt -nographic -bios default -kernel "$kimg" -smp 2 \
+        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp 2 \
             -global virtio-mmio.force-legacy=false \
             -drive file="$disk",if=none,format=raw,id=hd0,throttling.iops-total=$BLK_STALL_IOPS -device virtio-blk-device,drive=hd0 \
             -device virtio-rng-device </dev/null >"$log" 2>&1 &

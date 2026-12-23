@@ -24,7 +24,7 @@ config SSHD
 
       The built-in topology carries a row for SSHD.ELF: a node can be reached with `ssh`. It
       listens on SSHD_PORT on the native TCP stack (the ring-3 listening
-      socket: NODE_LISTEN and NODE_ACCEPT on a Cap<Socket>) and speaks SSH-2
+      socket: one listening port of the row's network grant) and speaks SSH-2
       with nothing downloaded: key exchange curve25519-sha256, host key
       ssh-ed25519, cipher chacha20-poly1305@openssh.com, all from the in-tree
       crypto crate. Strict key exchange is offered, and enforced for a client
@@ -62,7 +62,7 @@ config SSHD
 config SSHD_REQUIRE_STRICT_KEX
     bool "SSH server: refuse a client that does not offer strict key exchange" if SSHD
     depends on SSHD
-    default y if PRESET_GENERIC || PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE || PRESET_IOT_HMI || PRESET_GATEWAY || PRESET_DESKTOP || PRESET_SERVER || PRESET_MICROVM
+    default y
     help
       The one cipher the server speaks, chacha20-poly1305@openssh.com, is the
       suite whose packet sequence numbers a man in the middle can shift in the
@@ -76,17 +76,16 @@ config SSHD_REQUIRE_STRICT_KEX
       console); without it such a client is served. n lets an old client in
       (OpenSSH before 9.6, most embedded clients).
 
-      On in every preset that builds the server (the presets that are on an
-      embedded hardware class do not): the clients of an operator who builds
-      a node are the operator's to update. A development image may turn it
-      off to talk to a client that cannot be updated.
+      On wherever the server is built, whatever the posture: the clients of
+      an operator who builds a node are the operator's to update. A
+      development image may turn it off to talk to a client that cannot be
+      updated.
 
 config SSHD_PROBE_WINDOW_MS
     int "SSH server: window over which unsigned key queries are counted into one record (ms, 0: one record each)" if SSHD
     depends on SSHD
     range 0 3600000
-    default 10000 if PRESET_GENERIC || PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE || PRESET_IOT_HMI || PRESET_GATEWAY || PRESET_DESKTOP || PRESET_SERVER || PRESET_MICROVM
-    default 0
+    default 10000
     help
       A client may ask whether a key would be accepted before it signs with
       it (a `publickey` request with no signature). For a key that is not
@@ -99,12 +98,12 @@ config SSHD_PROBE_WINDOW_MS
       connection ends, as it does the connections it refuses while it
       serves one. 0 writes one line each.
 
-      On in the presets that build the server.
+      On wherever the server is built.
 
 config SSHD_LOG_RETRY
     bool "SSH server: try the decision log again at the next connection after a failed write" if SSHD
     depends on SSHD
-    default y if PRESET_GENERIC || PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE || PRESET_IOT_HMI || PRESET_GATEWAY || PRESET_DESKTOP || PRESET_SERVER || PRESET_MICROVM
+    default y
     help
       A failed append or rotation of /fat/SSHAUTH.LOG stops the log writing
       (a record is never written over a log that a failed rotation did not
@@ -114,12 +113,12 @@ config SSHD_LOG_RETRY
       moment costs the records of that moment and not the rest of the
       server's life.
 
-      On in the presets that build the server.
+      On wherever the server is built.
 
 config SSHD_SEALED_REFUSALS
     bool "SSH server: key exchange and session refusals go to the kernel's sealed log" if SSHD
     depends on SSHD
-    default y if PRESET_GENERIC || PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE || PRESET_IOT_HMI || PRESET_GATEWAY || PRESET_DESKTOP || PRESET_SERVER || PRESET_MICROVM
+    default y
     help
       The logins the server decides are the kernel's own `login` records
       (the keys interface's login_report) and so are in the sealed security
@@ -131,12 +130,12 @@ config SSHD_SEALED_REFUSALS
       method is not allowed on this transport) and name the login row of the
       user who asked, if any.
 
-      On in the presets that build the server.
+      On wherever the server is built.
 
 config SSHD_USER_SESSION
     bool "SSH server: a command runs as the user who logged in (a session of that user's Domain)" if SSHD
     depends on SSHD
-    default y if PRESET_GENERIC || PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE || PRESET_IOT_HMI || PRESET_GATEWAY || PRESET_DESKTOP || PRESET_SERVER || PRESET_MICROVM
+    default y
     help
       Every key the signed topology lists logs in under a user name, but the
       server's row is one principal: without this option a command started
@@ -148,10 +147,9 @@ config SSHD_USER_SESSION
       shell: the command's Domain belongs to that user's root before it runs
       one instruction. The kernel arms the grant only for the user of the
       login this very task reported admitted and still has open, and the
-      grant lapses with LOGIN_GRANT_TTL_S. The command also has USER=name in
-      its environment, with or without this option.
+      grant lapses with LOGIN_GRANT_TTL_S.
 
-      On in the presets that build the server.
+      On wherever the server is built.
 
 config SSHD_COREUTIL_EXEC
     bool "SSH server: a login may run COREUTIL.ELF (cp mv rm mkdir ...)" if SSHD

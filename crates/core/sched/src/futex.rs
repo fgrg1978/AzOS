@@ -6,7 +6,7 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 
 pub use crate::futex_table::{Key, Look};
-use crate::futex_table::{self as ft, FutexEnv, WaitResult};
+use crate::futex_table::{self as ft, FutexEnv, Tid, WaitResult};
 use crate::scheduler::attrib::Src;
 use crate::task::WaitReason;
 
@@ -29,8 +29,8 @@ impl FutexEnv for KernelEnv {
     fn block(&self, deadline: u64) -> bool {
         crate::wait::task_block_outcome(WaitReason::Timer(deadline)) == crate::wait::BlockOutcome::Refused
     }
-    fn wake(&self, tid: u32, _deadline: u64) {
-        crate::scheduler::wake_task_by_tid_as(tid, &|r| matches!(r, WaitReason::Timer(_)), Src::Futex);
+    fn wake(&self, tid: Tid, _deadline: u64) {
+        crate::scheduler::wake_task_by_tid_as(tid.raw(), &|r| matches!(r, WaitReason::Timer(_)), Src::Futex);
     }
     fn stopped(&self) -> bool {
         // A forced stop, or a Linux signal to deliver, ends the wait as Interrupted.
@@ -55,8 +55,8 @@ impl FutexEnv for NotifyEnv {
     fn block(&self, deadline: u64) -> bool {
         KernelEnv.block(deadline)
     }
-    fn wake(&self, tid: u32, _deadline: u64) {
-        crate::scheduler::wake_task_by_tid_as(tid, &|r| matches!(r, WaitReason::Timer(_)), Src::Notify);
+    fn wake(&self, tid: Tid, _deadline: u64) {
+        crate::scheduler::wake_task_by_tid_as(tid.raw(), &|r| matches!(r, WaitReason::Timer(_)), Src::Notify);
     }
     fn stopped(&self) -> bool {
         KernelEnv.stopped()
@@ -98,7 +98,7 @@ pub type Settle<'a> = &'a dyn Fn() -> bool;
 pub fn wait(look: Look, settle: Settle, expected: u32, deadline: Option<u64>) -> i64 {
     let tid = crate::scheduler::current_task_tid();
     loop {
-        match ft::wait_key(&KernelEnv, tid, look, expected, deadline.unwrap_or(u64::MAX)) {
+        match ft::wait_key(&KernelEnv, Tid::new(tid), look, expected, deadline.unwrap_or(u64::MAX)) {
             WaitResult::Fault if settle() => {}
             r => return status(r),
         }
@@ -163,7 +163,26 @@ pub fn requeue(
     }
 }
 
-use azos_sync::pi_futex::{Names, PiBucket, UserFault};
+/// [`requeue`], then `ring` with the key `look` gave the source when it woke
+/// anyone: the doorbell a plain wake of that word rings.
+pub fn requeue_user(
+    look: Look, settle: Settle, to: Key, nr_wake: u32, nr_requeue: u32, cmp: Option<u32>, ring: &dyn Fn(Key),
+) -> Result<(u32, u32), i64> {
+    let source = core::cell::Cell::new(None);
+    let keyed = || {
+        let l = look();
+        source.set(l.map(|(k, _)| k));
+        l
+    };
+    let moved = requeue(&keyed, settle, to, nr_wake, nr_requeue, cmp)?;
+    if let (true, Some(k)) = (nr_wake > 0, source.get()) {
+        ring(k);
+    }
+    Ok(moved)
+}
+
+use azos_sync::pi_futex::{Names, PiBucket, PiName, UserFault};
+use azos_sync::pi_names::NAMES;
 use azos_sync::waitgraph::TaskId;
 
 pub trait PiWord {
@@ -195,10 +214,7 @@ pub struct PiKeyGuard<'a> {
     entry: usize,
     key: Key,
     word: &'a dyn PiWord,
-    names: Names,
-    me: TaskId,
-    /// Read for `Names::LinuxTid` only.
-    my_proc: u32,
+    c: PiCaller,
 }
 
 /// Taken once per call. Linux TID names also carry the caller's process id.
@@ -206,6 +222,7 @@ pub struct PiKeyGuard<'a> {
 pub struct PiCaller {
     names: Names,
     me: TaskId,
+    /// Read for `Names::LinuxTid` only.
     proc_id: u32,
 }
 
@@ -218,21 +235,32 @@ impl PiCaller {
     pub fn current(names: Names) -> Self {
         Self::of(names, crate::scheduler::current_slot().map_or(TaskId::MAX, |i| i as TaskId))
     }
+
+    /// In Linux TID words only a task of the caller's process.
+    fn task_of(&self, tid: Tid) -> Option<TaskId> {
+        let i = crate::scheduler::idx_for_tid(tid.raw())?;
+        if self.names == Names::LinuxTid {
+            return azos_sync::pi_names::of_process(i as TaskId, crate::group::proc_of(i, tid.raw()), self.proc_id);
+        }
+        Some(i as TaskId)
+    }
+
+    /// The task of a row the table hands to the PI code: the one place a waiter's TID turns into what that code names.
+    fn waiter(&self, b: &dyn PiBucket, tid: Tid) -> Option<TaskId> {
+        if CANARY_REQUEUE_PI_TID_NAME.load(Ordering::Relaxed) {
+            return b.owner_task(PiName::new(tid.raw())?);
+        }
+        self.task_of(tid).filter(|&t| !crate::scheduler::slot_is_exiting(t as usize))
+    }
 }
 
 impl PiKeyGuard<'_> {
-    /// A Linux TID also checks that the task belongs to the caller's process.
     #[inline(always)]
-    fn owner(&self, name: u32) -> Option<TaskId> {
-        use azos_sync::pi_names::NAMES;
-        match self.names {
-            Names::Native => NAMES.resolve_native(self.me, name),
-            Names::Foreign => NAMES.resolve_foreign(self.me, name),
-            Names::LinuxTid => {
-                let i = crate::scheduler::idx_for_tid(name)?;
-                azos_sync::pi_names::of_process(i as TaskId, crate::group::proc_of(i, name), self.my_proc)
-            }
-            Names::KernelTid => crate::scheduler::idx_for_tid(name).map(|i| i as TaskId),
+    fn owner(&self, name: PiName) -> Option<TaskId> {
+        match self.c.names {
+            Names::Native => NAMES.resolve_native(self.c.me, name),
+            Names::Foreign => NAMES.resolve_foreign(self.c.me, name),
+            Names::LinuxTid | Names::KernelTid => self.c.task_of(Tid::new(name.raw())),
         }
     }
 }
@@ -249,22 +277,27 @@ impl PiBucket for PiKeyGuard<'_> {
     }
     // A slot mid-exit (`TASK_EXITING`) never becomes
     // a PI word's owner; the locker retries (`LockPiStep::Retry`).
-    fn owner_task(&self, name: u32) -> Option<TaskId> {
+    fn owner_task(&self, name: PiName) -> Option<TaskId> {
         self.owner(name).filter(|&t| !crate::scheduler::slot_is_exiting(t as usize))
     }
-    fn owner_exiting(&self, name: u32) -> bool {
+    fn owner_exiting(&self, name: PiName) -> bool {
         self.owner(name).is_some_and(|t| crate::scheduler::slot_is_exiting(t as usize))
     }
-    fn name_of(&self, t: TaskId) -> Option<u32> {
-        use azos_sync::pi_names::NAMES;
-        match self.names {
+    fn name_of(&self, t: TaskId) -> Option<PiName> {
+        match self.c.names {
             Names::Native => NAMES.native_of(t),
             Names::Foreign => NAMES.foreign_of(t),
-            Names::LinuxTid | Names::KernelTid => crate::scheduler::tid_for_idx(t as usize),
+            Names::LinuxTid | Names::KernelTid => crate::scheduler::tid_for_idx(t as usize).and_then(PiName::new),
         }
     }
+    fn robust(&self) -> bool {
+        self.c.names == Names::Native
+    }
+    fn owner_ended(&self, name: PiName) -> bool {
+        self.robust() && NAMES.ended(self.c.me, name)
+    }
     fn no_owner(&self) -> i32 {
-        self.names.no_owner()
+        self.c.names.no_owner()
     }
     fn key_rec(&self) -> [u64; 2] {
         self.key.to_rec()
@@ -273,12 +306,15 @@ impl PiBucket for PiKeyGuard<'_> {
 
 /// `None` when no entry is free, or `FUTEX_PI` is off: the caller answers `NoMemory` or `Unsupported`.
 pub fn with_pi_key<R>(key: Key, word: &dyn PiWord, c: PiCaller, f: impl FnOnce(&mut dyn PiBucket) -> R) -> Option<R> {
-    let mut t = ft::TABLE.lock_irqsave();
+    on_pi_key(&mut ft::TABLE.lock_irqsave(), key, word, c, f)
+}
+
+/// [`with_pi_key`] with the table already locked.
+fn on_pi_key<R>(
+    t: &mut ft::FutexTable, key: Key, word: &dyn PiWord, c: PiCaller, f: impl FnOnce(&mut dyn PiBucket) -> R,
+) -> Option<R> {
     let entry = t.pi_entry(key)?;
-    let r = {
-        let mut g = PiKeyGuard { table: &mut t, entry, key, word, names: c.names, me: c.me, my_proc: c.proc_id };
-        f(&mut g)
-    };
+    let r = f(&mut PiKeyGuard { table: &mut *t, entry, key, word, c });
     t.pi_put(key, entry);
     Some(r)
 }
@@ -305,7 +341,7 @@ impl PiWord for UserWord {
 
 fn pi_wake(t: TaskId) {
     if let Some(tid) = crate::scheduler::tid_for_idx(t as usize) {
-        KernelEnv.wake(tid, 0);
+        KernelEnv.wake(Tid::new(tid), 0);
     }
 }
 
@@ -315,7 +351,8 @@ const EXIT_RETRY_TICKS: u64 = {
     if t == 0 { 1 } else { t }
 };
 
-/// A word that cannot be read is faulted in with the lock dropped. One that never can be takes the task off the graph.
+/// A word that cannot be read is faulted in with the lock dropped and the task off the graph: the fault-in may sleep on
+/// a kernel mutex, and a task waits on one object at a time. What a handover gave stays in the word and the state.
 fn pi_finish(ops: &dyn azos_sync::pi_futex::PiFutexOps, key: Key, word: &dyn PiWord, c: PiCaller, timed_out: bool) -> Option<i32> {
     use azos_sync::pi_futex as pf;
     let me = c.me;
@@ -324,8 +361,8 @@ fn pi_finish(ops: &dyn azos_sync::pi_futex::PiFutexOps, key: Key, word: &dyn PiW
         if r != -pf::FAULT {
             return Some(r);
         }
+        with_pi_key(key, word, c, |b| ops.lock_pi_leave(b, me));
         if !word.fault_in() {
-            let _ = with_pi_key(key, word, c, |b| ops.lock_pi_leave(b, me));
             return Some(r);
         }
     }
@@ -410,6 +447,14 @@ pub fn canary_requeue_pi_no_proxy() {
     CANARY_REQUEUE_PI_NO_PROXY.store(true, Ordering::Relaxed);
 }
 
+/// Runtime canary `canary=futex-requeue-pi-tid-name`: a requeued waiter's TID is read as an owner name, which in native words is another thread's or nobody's.
+static CANARY_REQUEUE_PI_TID_NAME: AtomicBool = AtomicBool::new(false);
+
+/// Arm (`false` disarms) the `futex-requeue-pi-tid-name` canary.
+pub fn canary_requeue_pi_tid_name(on: bool) {
+    CANARY_REQUEUE_PI_TID_NAME.store(on, Ordering::Relaxed);
+}
+
 /// 0 means it owns `to`. `Again` if the word differs or a wake was not a requeue-PI. `Invalid` when `from == to`.
 /// A proxy enqueue finishes the lock on handover. Woken requeued, it runs its own `LOCK_PI` on the same deadline.
 pub fn wait_requeue_pi(
@@ -423,7 +468,7 @@ pub fn wait_requeue_pi(
     let tid = crate::scheduler::current_task_tid();
     let until = deadline.unwrap_or(u64::MAX);
     let r = loop {
-        match ft::wait_requeue_pi_key(&KernelEnv, tid, look, to, expected, until) {
+        match ft::wait_requeue_pi_key(&KernelEnv, Tid::new(tid), look, to, expected, until) {
             WaitResult::Fault if settle() => {}
             r => break r,
         }
@@ -462,27 +507,17 @@ pub fn cmp_requeue_pi(
     let plain = CANARY_REQUEUE_PI_PLAIN.load(Ordering::Relaxed);
     let c = PiCaller::current(names);
     let n = nr_requeue.saturating_add(1);
-    let mut proxy = |t: &mut ft::FutexTable, top: u32, more: bool| -> Result<bool, i32> {
-        let Some(entry) = t.pi_entry(to) else { return Err(-(pf::NO_MEMORY)) };
-        let r = {
-            let mut g = PiKeyGuard { table: &mut *t, entry, key: to, word: to_word, names, me: c.me, my_proc: c.proc_id };
-            pf::proxy_lock(&mut g, top, more)
-        };
-        t.pi_put(to, entry);
-        r
+    let mut proxy = |t: &mut ft::FutexTable, top: Tid, more: bool| -> Result<bool, i32> {
+        on_pi_key(t, to, to_word, c, |b| match c.waiter(b, top) {
+            Some(top) => pf::proxy_lock(b, top, more),
+            None => Ok(false),
+        })
+        .unwrap_or(Err(-pf::NO_MEMORY))
     };
     let no_proxy = CANARY_REQUEUE_PI_NO_PROXY.load(Ordering::Relaxed);
-    let mut enqueue = |t: &mut ft::FutexTable, tid: u32| -> bool {
-        if no_proxy {
-            return false;
-        }
-        let Some(entry) = t.pi_entry(to) else { return false };
-        let r = {
-            let mut g = PiKeyGuard { table: &mut *t, entry, key: to, word: to_word, names, me: c.me, my_proc: c.proc_id };
-            pf::proxy_enqueue(&mut g, tid)
-        };
-        t.pi_put(to, entry);
-        r
+    let mut enqueue = |t: &mut ft::FutexTable, tid: Tid| -> bool {
+        !no_proxy
+            && on_pi_key(t, to, to_word, c, |b| c.waiter(b, tid).is_some_and(|w| pf::proxy_enqueue(b, w))) == Some(true)
     };
     loop {
         return match ft::requeue_pi_key(&KernelEnv, look, to, n, cmpval, plain, &mut proxy, &mut enqueue) {
@@ -496,6 +531,18 @@ pub fn cmp_requeue_pi(
             Err(E::Pi(e)) => e as i64,
         };
     }
+}
+
+/// [`wait_requeue_pi`] on the caller's own PI word `pi` with native names; `Fault` when the caller has no process.
+pub fn wait_requeue_pi_native(look: Look, settle: Settle, pi: u64, expected: u32, deadline: Option<u64>) -> i64 {
+    let Some(to) = private_key(pi) else { return -FAULT };
+    wait_requeue_pi(look, settle, to, expected, deadline, &UserWord(pi), Names::Native)
+}
+
+/// [`cmp_requeue_pi`] on the caller's own PI word `pi` with native names; `Fault` when the caller has no process.
+pub fn cmp_requeue_pi_native(look: Look, settle: Settle, pi: u64, nr_requeue: u32, cmpval: u32) -> i64 {
+    let Some(to) = private_key(pi) else { return -FAULT };
+    cmp_requeue_pi(look, settle, to, nr_requeue, cmpval, &UserWord(pi), Names::Native)
 }
 
 /// Private PI calls are keyed by the caller's process. A shm word without `FUTEX_PRIVATE_FLAG` is keyed by its region.
@@ -520,18 +567,31 @@ impl azos_sync::pi_futex::PiTable for FutexPiTable {
         let ops = azos_sync::pi_futex::ops()?;
         let word = UserWord(uaddr);
         // Resolved here, before the table lock: TABLE is never held over MEMOBJS.
-        // Faulted in here, in the dying task's space, so accesses under the lock fault nothing.
         let key = robust_key(proc_id, uaddr);
-        word.fault_in();
-        // `Ok(None)` is either nobody waiting (`OWNER_DIED`) or not this task's word. The word tells them apart.
-        let r = with_pi_key(key, &word, PiCaller::current(Names::LinuxTid), |b| {
-            let before = b.read_word().ok()?;
-            match ops.owner_died(b, dead) {
-                Ok(Some(t)) => Some(Some(t)),
-                Ok(None) if b.read_word().ok()? != before => Some(None),
-                _ => None,
+        let c = PiCaller::current(Names::LinuxTid);
+        // Faulted in with no lock held, in the dying task's space. The page can go out again before the table lock: then it is
+        // faulted in again. A word left to the walk wakes no PI waiter, and a leader that exits before its threads waits for the
+        // one asleep on it.
+        let r = loop {
+            if !word.fault_in() {
+                return None;
             }
-        })??;
+            let step = with_pi_key(key, &word, c, |b| -> Result<Option<Option<TaskId>>, UserFault> {
+                let before = b.read_word()?;
+                match ops.owner_died(b, dead) {
+                    Ok(Some(t)) => Ok(Some(Some(t))),
+                    // Nobody waits (`OWNER_DIED` is written), or it is not this task's word. The word tells them apart.
+                    Ok(None) => Ok((b.read_word()? != before).then_some(None)),
+                    Err(e) if e == -azos_sync::pi_futex::FAULT => Err(UserFault),
+                    Err(_) => Ok(None),
+                }
+            })?;
+            match step {
+                Err(UserFault) if !cfg!(feature = "robust-pi-one-try-canary") => continue,
+                Err(UserFault) => return None,
+                Ok(r) => break r?,
+            }
+        };
         if let Some(t) = r {
             pi_wake(t);
         }

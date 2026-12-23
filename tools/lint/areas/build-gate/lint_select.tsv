@@ -8,6 +8,7 @@ tools/build/gen_feature_matrix.py	domain matrix
 tools/build/kconfig_dropped.py	neverallow presets
 tools/build/kconfig_to_cargo.py	buildq, compile plan
 tools/build/kconfig_to_cargo.py	limits presence lint
+tools/build/optional_programs.py	buildq, compile plan
 tools/build/limits_split.py	buildq, compile plan
 tools/build/limits_split.py	neverallow presets
 tools/dev/rename_tests.py	buildq, compile plan
@@ -35,3 +36,4 @@ tools/test/mutants.tsv	lint selection
 tools/test/mutants.tsv	test names
 tools/test/mutate.py	buildq, compile plan
 tools/test/mutate.py	lint selection
+tools/lint/area_tables.py	unsafe rule

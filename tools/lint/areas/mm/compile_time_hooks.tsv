@@ -35,16 +35,21 @@ mem-window-skip-canary	host-shared	crates/core/mm/src/pmm.rs: mm-tests builds th
 memobj-hold-canary	pending	
 memobj-inherit-unmarked-canary	host-shared	crates/core/mm/src/memobj.rs: ipc-tests and syscall-tests build the same source
 memobj-map-unrecorded-canary	host-shared	crates/core/mm/src/memobj.rs: ipc-tests and syscall-tests build the same source
+memobj-cow-no-break-canary	host-shared	crates/core/mm/src/memobj/share.rs: ipc-tests and syscall-tests build the same source (ntest's clone checks on the arm row)
 mm-pte-truth-canary	hot	crates/core/mm/src/slot.rs: resolve, on every anonymous page fault (syscall-tests and mm-tests build the same source with the same feature)
 mprotect-shared-canary	hot	crates/core/mm/src/vmm.rs: the page-table walk
 kstack-reuse-no-shootdown-canary	hot	crates/core/mm/src/kstack.rs: flush_pending, on the task create path
-kheap-ceiling-canary	hot	crates/core/mm/src/kheap.rs: take, on every slab page and large heap request
+kheap-ceiling-canary	hot	crates/core/mm/src/kheap_pages.rs: take, on every slab page and large heap request
 kmem-cache-cross-type-canary	hot	crates/core/mm/src/cache.rs: try_free, on every typed object free
 kmem-preload-canary	const	crates/core/mm/src/cache.rs: PRELOAD, a boot-time constant
 buddy-rotate-hot-canary	hot	crates/core/mm/src/buddy.rs: Buddy::observe, on every frame allocation and release that meets a new seed
 pmm-inflight-canary	host-shared	crates/core/mm/src/pmm.rs: mm-tests and syscall-tests build the same source
 pmm-claim-reserved-canary	host-shared	crates/core/mm/src/pmm.rs (claim): mm-tests builds the same source with this feature
 pmm-bad-free-uncounted-canary	host-shared	crates/core/mm/src/pmm.rs (the refused-free report): mm-tests builds the same source with this feature
+bad-free-unrecorded-canary	host-shared	crates/core/mm/src/pmm.rs (the refused-free record): the same source is built by mm-tests and syscall-tests with this feature
+page-owner-unrecorded-canary	host-shared	crates/core/mm/src/page_owner.rs (stamp): mm-tests builds the same source with this feature
+page-owner-live-canary	host-shared	crates/core/mm/src/page_owner.rs (clear): mm-tests builds the same source with this feature
+kheap-refused-give-canary	host-shared	crates/core/mm/src/kheap_pages.rs (release_block, release_run): mm-tests builds the same source with this feature
 restore-flip-canary	hot	crates/core/mm/src/pager.rs: the restore half of the page fault, in a crate `canary!` does not reach
 slab-freelist-canary	hot	crates/core/mm/src/slab.rs: the slab allocator
 storm-ignore-locked-canary	host-shared	crates/core/mm/src/budget.rs: mm-tests builds the same source
@@ -56,3 +61,23 @@ vdso-code-unmap-canary	hot	crates/core/mm/src/vmm_user.rs: the page-table leaf c
 vdso-write-canary	hot	crates/core/mm/src/vmm.rs: the page-table walk
 vdso-write-window	pending	
 zone-share-canary	hot	crates/core/mm/src/pmm.rs: the frame allocator
+hw-dirty-ignored-canary	host-shared	crates/core/mm/src/memobj/dirty.rs (scan_locked): ipc-tests builds the same source with this feature
+clean-no-shootdown-canary	host-shared	crates/core/mm/src/memobj/dirty.rs (settle): ipc-tests builds the same source with this feature
+scan-unmarked-canary	host-shared	crates/core/mm/src/memobj/dirty.rs (begin): ipc-tests builds the same source with this feature
+scan-early-clear-canary	host-shared	crates/core/mm/src/memobj/dirty.rs (end): ipc-tests builds the same source with this feature
+kernel-word-unmarked-canary	host-shared	crates/core/mm/src/memobj/dirty.rs (kernel_store): ipc-tests builds the same source with this feature
+kernel-word-uncharged-canary	host-shared	crates/core/mm/src/memobj/dirty.rs (kernel_store): ipc-tests builds the same source with this feature
+unmap-dirty-ignored-canary	host-shared	crates/core/mm/src/memobj/holder.rs (mark_window_locked): ipc-tests builds the same source with this feature
+unmap-all-dirty-canary	host-shared	crates/core/mm/src/memobj/holder.rs (mark_window_locked): ipc-tests builds the same source with this feature
+span-file-page-canary	host-shared	crates/core/mm/src/memobj.rs (memobj_with_span_ref): ipc-tests builds the same source with this feature
+kernel-store-unmarked-canary	pending	crates/core/mm/src/vmm_walk.rs: mark_written, at a kernel store into a user page (ktest kernel_store_marks_the_leaf_where_the_cpu_keeps_state)
+retire-ignored-canary	host-shared	crates/core/mm/src/pmm.rs (claim, try_free): mm-tests and syscall-tests build the same source with this feature
+retire-no-cap-canary	host-shared	crates/core/mm/src/retire.rs (retire): mm-tests builds the same source with this feature
+scrub-skip-canary	host-shared	crates/core/mm/src/scrub.rs (check_immutable): mm-tests builds the same source with this feature
+page-map-out-bit-lost-canary	host-shared	crates/core/mm/src/memobj/page_map.rs (put): ipc-tests builds the same source with this feature
+page-map-inline-only-canary	host-shared	crates/core/mm/src/memobj/page_map.rs (Spare::take): ipc-tests and syscall-tests build the same source with this feature
+memobj-table-fixed-canary	host-shared	crates/core/mm/src/memobj/table.rs (grow): ipc-tests builds the same source with this feature
+cache-share-ignored-canary	host-shared	crates/core/mm/src/memobj/cache_share.rs (over): syscall-tests builds the same source with this feature
+readahead-off-canary	host-shared	crates/core/mm/src/memobj/ahead.rs (window): ipc-tests builds the same source with this feature
+readahead-waste-ignored-canary	host-shared	crates/core/mm/src/memobj/ahead.rs (evicted): ipc-tests builds the same source with this feature
+fill-after-cut-canary	host-shared	crates/core/mm/src/memobj/paged.rs (fill): ipc-tests builds the same source with this feature

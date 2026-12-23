@@ -37,7 +37,9 @@ config TCP_BUF_SIZE
     int "TCP per-connection receive and send ring (bytes)"
     range 8192 1048576
     default 16384  if HWCLASS_SERVER
+    default 65536  if HWCLASS_DESKTOP
     default 16384  if USE_GATEWAY && (HWCLASS_SBC || HWCLASS_DESKTOP)
+    default 16384  if HWCLASS_EMBEDDED
     default 131072
     help
       Size of each of the two static rings of one TCP connection, the
@@ -53,20 +55,17 @@ config TCP_BUF_SIZE
       (the smallest that covers TCP_BUF_SIZE - 1: 1 at 131072, 0 at 65536
       or less), the initial ssthresh and the cwnd cap.
 
-      Per profile: 131072 (128 KiB) for edge and embedded, 16384 (16 KiB)
-      for fleet.  One connection is size_of::<TcpConn>() =
-      2 × TCP_BUF_SIZE + 6,168 B, and the table of TCP_MAX_CONNS of them
-      is made at boot from a kernel cache of page frames, not from .data or
-      .bss: 8 × 268,312 B for edge, 4 × 268,312 B for embedded,
-      1024 × 38,936 B = 38.0 MiB for fleet (262 MiB at 131072).
-      Larger rings improve throughput
-      on high-latency links (BDP = RTT × bandwidth).
-
-      Embedded's memory is not budgeted: there is no embedded linker
-      script and no gate build row, and the measured image is 5.6 MiB
-      against the < 1 MiB SRAM HWCLASS_EMBEDDED states.  131072 stays on
-      embedded until that budget (target board and RAM, linker script,
-      gate build row), which is queued, exists.
+      Per profile: 131072 (128 KiB) for edge, 16384 for embedded, 65536 for
+      desktop (512 connections, 70 MiB), 16384 (16 KiB) for fleet.  One
+      connection is size_of::<TcpConn>() = 2 × TCP_BUF_SIZE + 6,176 B, and the
+      table of TCP_MAX_CONNS of them is made at boot from a kernel cache of
+      page frames, not from .data or .bss: 8 × 268,320 B for edge,
+      4 × 38,944 B for embedded, 1024 × 38,944 B = 38.0 MiB for fleet
+      (262 MiB at 131072).  The table counts against KERNEL_HEAP_SIZE
+      (embedded: 512 KiB, which 4 rings of 128 KiB would pass twice over):
+      TCP_HEAP_SHARE_PCT makes the build refuse a table that does not fit.
+      Larger rings improve throughput on high-latency links
+      (BDP = RTT × bandwidth).
 
       At fleet's 16384 the shift this end offers is 0, so a two-node run
       of a fleet build prints wscale=<peer>/0.
@@ -77,6 +76,23 @@ config TCP_BUF_SIZE
       byte at edge's 8 connections, so 2 MiB of the 2.05 MiB table is rings.
       See TCP_MAX_CONNS for the per-connection figures.  Ceiling: a power of
       two in 8192..1,048,576 (build.rs refuses anything else).
+
+config TCP_HEAP_SHARE_PCT
+    int "Share of the kernel heap the TCP table may take (percent)"
+    range 1 100
+    default 60
+    help
+      The connection table is made at boot from the kernel heap's pages
+      (KERNEL_HEAP_SIZE is the ceiling on them), and the boot stops when the
+      ceiling refuses it.  The build refuses a table of more than this
+      percent of KERNEL_HEAP_SIZE (crates/net/stack/src/tcp.rs), so a
+      small-heap class cannot be left with a table its heap cannot hold, and
+      the rest of the percent is for the other boot caches and the tmpfs.
+      Lower TCP_MAX_CONNS or TCP_BUF_SIZE, or raise KERNEL_HEAP_SIZE, when
+      the build names this check.
+
+      Cost: none at run time; a build-time check.  The same on riscv64,
+      aarch64 and x86_64.
 
 # ---------------------------------------------------------------------------
 # TCP acknowledgements (RFC 1122 4.2.3.2, RFC 5681 4.2) and receive-path waits
@@ -261,7 +277,7 @@ config TCP_SYNCOOKIES
       and x86_64.
 
 config TCP_ACCEPT_BACKLOG
-    int "Connections a listener holds that the application has not accepted"
+    int "Connections a listener holds that the application has not accepted, by default"
     range 1 65536
     default 2 if HWCLASS_EMBEDDED
     default 8 if HWCLASS_SERVER
@@ -274,9 +290,29 @@ config TCP_ACCEPT_BACKLOG
       cannot fill the connection table with connections nobody serves.
       The peer retries; a slot frees when the application accepts.
 
+      This is the backlog of a listener whose application names none
+      (`NODE_LISTEN` with a backlog of 0). An application that names one gets
+      it, up to TCP_LISTEN_BACKLOG_MAX.
+
       Cost: none in RAM or code. Each SYN to a listening port counts the
       table once (TCP_MAX_CONNS entries). The same on riscv64, aarch64 and
       x86_64.
+
+config TCP_LISTEN_BACKLOG_MAX
+    int "Ceiling of the backlog an application may ask of a listener"
+    range 1 65536
+    default 4   if HWCLASS_EMBEDDED
+    default 16  if HWCLASS_SBC
+    default 128 if HWCLASS_DESKTOP
+    default 256 if HWCLASS_SERVER
+    help
+      crates/net/stack/src/tcp.rs, listen_h: a backlog the application asks
+      for is held to this, and to TCP_MAX_CONNS less the connections the
+      node keeps for its own dials. A request above it is lowered, not
+      refused, as Linux lowers a backlog to net.core.somaxconn. The build
+      refuses a ceiling below TCP_ACCEPT_BACKLOG, the default it caps.
+
+      Cost: none in RAM or code. The same on riscv64, aarch64 and x86_64.
 
 config TCP_OUTBOUND_RESERVE
     int "Connection slots kept for connections this node opens"
@@ -493,13 +529,19 @@ config DNS_CACHE_MAX_TTL
 config UDP_MAX_SOCKETS
     int "UDP sockets (bound ports) the stack holds"
     range 4 64
+    default 16 if HWCLASS_DESKTOP
+    default 32 if HWCLASS_SERVER
     default 8
     help
       crates/net/stack/src/udp.rs: the table of bound UDP ports, each with
       UDP_RX_SLOTS datagram slots. The kernel's own clients (DHCP, DNS, NTP,
-      TFTP, PTP) bind from it too. Dispatch scans the socket identities
-      for each arriving datagram. Each socket also has IPv6 peer storage
-      and a receive ring sized by UDP_RX_SLOTS.
+      TFTP, PTP) bind from it too, five of the eight on a small board. A
+      desktop starts at 16 and a server at 32, where many applications bind
+      at once. Dispatch scans the socket identities for each arriving
+      datagram (16 bytes each, so 32 sockets are eight cache lines). Each
+      socket also has IPv6 peer storage and a receive ring sized by
+      UDP_RX_SLOTS: raising this raises the RAM of the UDP table in
+      proportion, see UDP_RX_SLOTS.
 
 config UDP_RX_SLOTS
     int "Datagrams queued per UDP socket"
@@ -517,6 +559,22 @@ config UDP_RX_SLOTS
 
       The figure covers one datagram slot in each of UDP_MAX_SOCKETS sockets
       (the UDP table, .bss); it does not depend on MAX_SOCKETS.
+
+config NET_UDP_ZERO_CSUM_V4
+    bool "Accept IPv4 UDP datagrams whose checksum field is zero"
+    default y if USE_GENERIC || USE_DESKTOP || USE_SERVER || USE_ROBOT || USE_INDUSTRIAL || USE_AUTOMOTIVE || USE_IOT_HMI || USE_WEARABLE || PRESET_FIRMWARE || PRESET_IA || PRESET_MICROVM
+    help
+      crates/net/stack/src/udp.rs, handle_ingress_with. Over IPv4 a zero
+      checksum field means the sender computed none (RFC 768), and a receiver
+      may discard such datagrams (RFC 1122 section 4.1.3.4). Set: they are
+      delivered unchecked, as DHCP and TFTP servers that offload the sum may
+      send them. Off: they are dropped, so every datagram this node takes
+      from the wire has been summed. A gateway starts Off, since it carries
+      traffic from segments it does not control. Over IPv6 the checksum is
+      mandatory (RFC 8200 section 8.1) and a zero field is always dropped,
+      whatever this says.
+
+      Cost: none in RAM or code. The same on riscv64, aarch64 and x86_64.
 
 # ---------------------------------------------------------------------------
 # Firewall (crates/net/stack/src/filter.rs, installed by kernel/src/boot/net.rs)

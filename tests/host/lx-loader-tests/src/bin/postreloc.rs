@@ -10,7 +10,7 @@
 //! order the server loads them, dependencies first. With `--slots` each
 //! module takes the slot the planner gave it among the whole set (Kconfig
 //! `LX_MODULE_MAP_PER_ID`), else the next free place. The window is Kconfig
-//! `LX_MODULE_WINDOW_*`.
+//! `AZ_MODULE_WINDOW_*`.
 
 // The kernel's own digest function and the planner; the tests of the library
 // use the rest of what these files hold.

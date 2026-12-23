@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The invariant mask and the entry count `probe` reports, the violation ring, and the one PSCI entry a resume may use. All of it is `.bss`, carved at link time.
 
-use azos_hyp_api::{Ring, Violation};
+use azos_hyp_api::{Ring, Violation, DENIED, DMA_STALE, INV_RO_DATA, OK};
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -60,11 +60,26 @@ impl Hyp {
         self.legal_entry.load(Ordering::Acquire)
     }
 
-    pub fn legal_entry_or_set(&self, entry: u64) -> u64 {
-        match self.legal_entry.compare_exchange(0, entry, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => entry,
-            Err(cur) => cur,
+    /// The entry the lock named, and nothing before the lock.
+    pub fn accepts_entry(&self, entry: u64) -> bool {
+        entry != 0 && entry == self.legal_entry()
+    }
+
+    /// Report `ro-data` once `protect` made the pages read-only and `invalidate` dropped every translation that still writes them, the devices' too.
+    /// A refusal can be asked again.
+    pub fn seal_ro_data(&self, protect: impl FnOnce() -> i64, invalidate: impl FnOnce() -> bool) -> i64 {
+        if self.invariants() & INV_RO_DATA != 0 {
+            return DENIED;
         }
+        let status = protect();
+        if status != OK {
+            return status;
+        }
+        if !invalidate() && !cfg!(feature = "hyp-seal-stale-dma-canary") {
+            return DMA_STALE;
+        }
+        self.set_invariant(INV_RO_DATA);
+        OK
     }
 
     pub fn ring_push(&self, v: Violation) {

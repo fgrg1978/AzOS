@@ -40,6 +40,7 @@ impl JobError {
     }
 }
 
+/// Unstable: not an ABI layout, no caller across Domains yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Job {
     pub tag: u64,
@@ -64,6 +65,7 @@ pub struct Extent {
     pub out_bytes: u64,
 }
 
+/// Unstable, with [`Job`]. `charged_us` is the time the Domain's slice paid, overrun included.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Completion {
     pub tag: u64,
@@ -106,23 +108,27 @@ impl Job {
 
     pub fn footprint(&self) -> Result<Extent, JobError> {
         let (m, n, k) = (self.m as u64, self.n as u64, self.k as u64);
-        if m == 0 || n == 0 || k == 0 || self.flags != 0 {
+        if m == 0 || n == 0 || k == 0 || self.flags != 0 || self.wcet_us == 0 {
             return Err(JobError::BadArgument);
         }
+        let mul = |a: u64, b: u64| a.checked_mul(b).ok_or(JobError::BadArgument);
         match self.op {
-            op::MATMUL_I8 => Ok(Extent { in_bytes: m * k + k * n, out_bytes: m * n * 4 }),
+            op::MATMUL_I8 => Ok(Extent { in_bytes: mul(k, m + n)?, out_bytes: mul(mul(m, n)?, 4)? }),
             op::CONV1D_I8 if n == 1 && k <= m => Ok(Extent { in_bytes: m + k, out_bytes: (m - k + 1) * 4 }),
             op::CONV1D_I8 => Err(JobError::BadArgument),
             _ => Err(JobError::Unsupported),
         }
     }
 
-    /// The extent of the job if both tensors lie inside an arena of `arena_bytes`,
-    /// aligned, and do not overlap.
-    pub fn check(&self, arena_bytes: u64) -> Result<Extent, JobError> {
+    /// The extent of the job if no dimension is above `max_dim` and both tensors lie
+    /// inside an arena of `arena_bytes`, aligned, and do not overlap.
+    pub fn check(&self, arena_bytes: u64, max_dim: u32) -> Result<Extent, JobError> {
         let e = self.footprint()?;
         if cfg!(feature = "check-canary") {
             return Ok(e);
+        }
+        if self.m.max(self.n).max(self.k) > max_dim {
+            return Err(JobError::BadArgument);
         }
         if self.in_off % ALIGN != 0 || self.out_off % ALIGN != 0 {
             return Err(JobError::BadArgument);

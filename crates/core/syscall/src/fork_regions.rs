@@ -35,7 +35,7 @@ pub(crate) fn fork_regions_to_child(child: u32) -> bool {
     // `fork-chunks-within-base-canary`: the tables and chunks must fit the base.
     let within_base = crate::handlers::chunks_within_base_canary();
     if within_base && !azos_sched::mm_charge_request_tid(child, built, false) {
-        azos_mm::pager::forget(child_space);
+        crate::file_map::forget_fork(child_space);
         return false;
     }
     let request = if within_base { owed } else { owed.saturating_add(built) };
@@ -43,7 +43,7 @@ pub(crate) fn fork_regions_to_child(child: u32) -> bool {
         if within_base {
             azos_sched::mm_discharge_tid(child, built);
         }
-        azos_mm::pager::forget(child_space);
+        crate::file_map::forget_fork(child_space);
         return false;
     }
     true

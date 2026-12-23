@@ -29,7 +29,7 @@ impl<T> Lock<T> {
 
     pub fn lock(&self) -> LockGuard<'_, T> {
         while self.held.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-            crate::yield_now();
+            super::yield_now();
         }
         LockGuard { lock: self, _t: PhantomData }
     }
@@ -63,5 +63,20 @@ impl<T> DerefMut for LockGuard<'_, T> {
 impl<T> Drop for LockGuard<'_, T> {
     fn drop(&mut self) {
         self.lock.held.store(false, Ordering::Release);
+    }
+}
+
+/// A static value one caller takes for good. It never waits, so a program that only claims needs no yield in its call profile.
+pub struct Claim<T>(Lock<T>);
+
+impl<T> Claim<T> {
+    pub const fn new(v: T) -> Self {
+        Self(Lock::new(v))
+    }
+
+    /// `None` once it was taken.
+    pub fn take(&'static self) -> Option<&'static mut T> {
+        self.0.held.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).ok()?;
+        Some(LockGuard { lock: &self.0, _t: PhantomData }.leak())
     }
 }

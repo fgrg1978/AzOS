@@ -10,4 +10,4 @@
 # the same commit (python3 tools/lint/unsafe_budget.py --update); a growth needs
 # its reason in the commit message.
 # crate	blocks	fns	impls	attrs	forbid	share
-userspace/lib/relibc-azos/overlay	46	51	0	1	0	-
+userspace/lib/relibc-azos/overlay	43	50	0	1	0	-

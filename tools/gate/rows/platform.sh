@@ -37,8 +37,8 @@ gate_rows_raspi3b_row() {
 # empty log); `bcm2836::iar` returning 1023 for a mailbox (no SGI); the spin
 # table release skipped (harts 1..3 never online); `MmioView::bus_of` without
 # the offset (the DWC2 DMA lands in the wrong place: no `attached`).
-fw_ram_markers() { # fw_ram_markers <resolved .config> <RAM base> <RAM MiB in the device tree>
-    local cap mib="$3"
+fw_ram_markers() { # fw_ram_markers <resolved .config> <RAM base> <firmware span MiB> [source]
+    local cap mib="$3" source="${4:-DTB}"
     cap="$(kconf_val "$1" FW_MEM_CEILING_MIB)" || return 1
     [[ "$cap" =~ ^[0-9]+$ ]] || return 1
     cap=$((10#$cap))
@@ -46,7 +46,7 @@ fw_ram_markers() { # fw_ram_markers <resolved .config> <RAM base> <RAM MiB in th
         printf '[MM] firmware RAM 0x%x + %d MiB cut to the ceiling of %d MiB (FW_MEM_CEILING_MIB)\n' "$2" "$mib" "$cap"
         mib="$cap"
     fi
-    printf '[MM] RAM detected via DTB: 0x%x - 0x%x (%d MiB)\n' "$2" $(( $2 + (mib << 20) )) "$mib"
+    printf '[MM] RAM detected via %s: 0x%x - 0x%x (%d MiB)\n' "$source" "$2" $(( $2 + (mib << 20) )) "$mib"
 }
 raspi3b_row() { # raspi3b_row <label> <shell|usb|reboot>
     local label="$1" mode="$2"
@@ -184,11 +184,19 @@ ci_row "rt7: drone → contain" rt7_drone_default_row
 # gate-slot: host_cfg_row 670
 gate_rows_dtb_rng_seed_wipe_canary() {
 host_job mutant_row "dtb: rng-seed wipe canary" dt-seed-no-wipe
+host_job mutant_row "dtb: dropped hart keeps the block size canary" dtb-dropped-hart-block
+host_job mutant_row "dtb: tree past the map kept canary" dtb-keep-unmapped
 } # gate rows
 
 # gate-slot: host_cfg_row 690
 gate_rows_dtb_memory_windows() {
 host_job host_group_row "dtb: memory windows" dtb-tests fw_mem_
+host_job host_group_row "dtb: numa nodes" dtb-tests numa::
+# dtb-numa-partial-canary: a tree where only some memory nodes name their NUMA node is taken as NUMA.
+host_job host_canary_row "dtb: numa partial canary" dtb-tests dtb-numa-partial-canary memory_node_without_id
+# dtb-numa-cpu-width-canary: a CPU's reg is read with the root's address cells, not /cpus's.
+host_job host_canary_row "dtb: numa cpu width canary" dtb-tests dtb-numa-cpu-width-canary cpus_follow_their_reg_width
+host_job host_group_row "energy: island topology example" energy-tests island_contract::
 } # gate rows
 
 # gate-slot: pid_max_dt_row 270
@@ -246,6 +254,11 @@ host_job host_canary_row "power: PM halt partition canary" power-tests pm-partit
 gate_rows_power_suspend_effect_gate_canary() {
 host_job host_canary_row "power: suspend effect gate canary" power-tests suspend-effect-gate-canary live_effect_refuses_suspend
 host_job host_canary_row "power: redark effect gate canary" power-tests suspend-effect-gate-canary live_effect_refuses_redark
+host_job mutant_row "power: masked wake line ignored canary" suspend-masked-line-ignored
+host_job mutant_row "power: masked line of another task canary" unacked-any-owner
+host_job mutant_row "power: armed line named as masked canary" unacked-idle-line
+host_job mutant_row "platform: suspend counts cpus unheld canary" suspend-counts-cpus-unheld
+host_job mutant_row "platform: suspend keeps the cpus canary" suspend-keeps-the-cpus
 } # gate rows
 
 # gate-slot: hv_host_row 60
@@ -272,7 +285,7 @@ if ci_row_begin "config: KLOG off with logd built"; then
 printf "  %-26s" "config: KLOG off with logd built..."
 mkdir -p "$AZOS_OUT/build"
 kl_cfg="$AZOS_OUT/build/klog-off.config"
-cp "${REPO_ROOT}/config/defconfigs/generic-sbc-aarch64-dev+qemu+linux+gui.config" "$kl_cfg"
+cp "${REPO_ROOT}/config/defconfigs/generic-sbc-aarch64-dev+qemu+native+gui.config" "$kl_cfg"
 echo "# CONFIG_KLOG is not set" >>"$kl_cfg"
 if KCONFIG_CONFIG="$kl_cfg" python3 -m olddefconfig >/dev/null 2>&1 \
    && grep -q '^CONFIG_USERSPACE_LOGD=y' "$kl_cfg" && ! grep -q '^CONFIG_KLOG=y' "$kl_cfg" \
@@ -488,7 +501,7 @@ gate_rows_user_stacks_row() {
             arm) cfg="$AARCH64_CONFIG" ;;
             # The generic cell's x86_64 configuration, as `x86_kbuild` expands it.
             x86) cfg="$AZOS_OUT/build/x86_64-$GATE_DEFC_X86.config"
-                 make -s X86_64_DEFCONFIG="config/defconfigs/$GATE_DEFC_X86.config" X86_64_KCONFIG="$cfg" "$cfg" >/dev/null 2>&1 \
+                 logged make -s X86_64_DEFCONFIG="config/defconfigs/$GATE_DEFC_X86.config" X86_64_KCONFIG="$cfg" "$cfg" \
                      || { bad; echo "      no x86_64 configuration ($cfg)"; return; } ;;
         esac
         if ! imgs="$(user_stack_images "$2")"; then bad; echo "      the ring-3 images did not build (make $2 images)"; return; fi
@@ -515,6 +528,7 @@ gate_rows_asym_row() {
         mkdir -p "$CI_LOG_DIR"
         dtb="$CI_LOG_DIR/asym-$tag.dtb"
         [ "$yn" = y ] && extra=",CONFIG_SCHED_ASYM_CPUS=y"
+        extra="$extra${ASYM_EXTRA:-}"
         [ "$isa" = arm ] && case ",$can," in *,asym-weak-other-bit,*) ;; *) weak="asym-weak-last-cpu," ;; esac
         if ! bash tools/gate/asym_dtb.sh "$isa" 6 "$dtb"; then
             printf "  %-26s" "${label}..."; bad; echo "      no asymmetric DTB (qemu dumpdtb, fdtput)"; return
@@ -630,7 +644,7 @@ gate_rows_energy_row() {
         if [ "$isa" = rv ]; then
             kimg="$CI_LOG_DIR/${slug}-kernel.elf"; cp "$KERNEL" "$kimg"
             par_ready
-            "$QEMU" -machine virt -nographic -bios default -smp 2 -icount shift=0,sleep=off \
+            "$QEMU_RV" -machine virt -nographic -bios default -smp 2 -icount shift=0,sleep=off \
                 -kernel "$kimg" ${app:+-append "$app"} >"$log" 2>&1 &
         else
             if ! a64_kbuild "$feats"; then

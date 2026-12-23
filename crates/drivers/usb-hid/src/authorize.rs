@@ -3,7 +3,8 @@
 //! A device names its own class, so a flash stick posing as a keyboard types with the user's rights (`usb-authorize`).
 //! Class, then the hubs above it, then its other interfaces. `[device.*]` rows cannot name USB yet, so `HWBUS_AUTOBIND_TOPOLOGY` defaults `USB_HID_ADMIT` to n.
 
-use azos_decision::{Rule, Verdict};
+use azos_decision::numbers::UsbWhy;
+use azos_decision::Verdict;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Policy {
@@ -25,10 +26,21 @@ impl Policy {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Reason {
-    Authorized = 0,
-    NoRow = 1,
-    HubNotTrusted = 2,
-    CompositeDiffers = 3,
+    Authorized = UsbWhy::Authorized as u8,
+    NoRow = UsbWhy::HidNoRow as u8,
+    HubNotTrusted = UsbWhy::HubNotTrusted as u8,
+    CompositeDiffers = UsbWhy::CompositeDiffers as u8,
+}
+
+impl Reason {
+    const fn why(self) -> UsbWhy {
+        match self {
+            Reason::Authorized => UsbWhy::Authorized,
+            Reason::NoRow => UsbWhy::HidNoRow,
+            Reason::HubNotTrusted => UsbWhy::HubNotTrusted,
+            Reason::CompositeDiffers => UsbWhy::CompositeDiffers,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,5 +72,5 @@ pub fn decide(p: &Policy, f: &Facts) -> Reason {
 
 pub fn record(f: &Facts, reason: Reason) {
     let verdict = if reason == Reason::Authorized { Verdict::Admit } else { Verdict::Refuse };
-    azos_decision::record(Rule::UsbAuthorize, verdict, f.root_port as u32, [f.vid_pid as u64, f.triple as u64, reason as u64]);
+    azos_decision::numbers::record_usb(verdict, f.root_port as u32, f.vid_pid, f.triple, reason.why());
 }

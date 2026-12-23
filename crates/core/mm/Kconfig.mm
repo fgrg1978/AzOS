@@ -334,6 +334,59 @@ config KHEAP_LEAKS
       global lock (interrupts masked) on each allocation and free, and a stack
       scan on each allocation. Nothing when off, or with the guard off.
 
+choice
+    prompt "Kernel heap memory tags (aarch64 MTE)"
+    depends on ARCH_AARCH64
+    default KHEAP_MTE_OFF if RT_HARD || RT_MIXED || A64_MTE_NEVER
+    default KHEAP_MTE_SYNC if !SECURITY_GENERAL
+    default KHEAP_MTE_ASYNC
+    help
+      Every block of the global allocator carries a 4-bit tag in bits 59:56
+      of its pointer and in the allocation tag of its 16-byte granules
+      (crates/core/mm/src/kheap_tags.rs). A new block takes a random tag
+      that differs from its neighbours' and from the one the granules held;
+      a freed block is given another one before the allocator may reuse it.
+      A load or store through a stale pointer, or past the end into the next
+      block, then fails the CPU's tag check. A free whose pointer tag is not
+      the memory's tag is a double or invalid free and panics at once.
+
+      The tag is no boundary: speculative gadgets can read it (TikTag, IEEE
+      S&P 2025) and a guess hits one time in fourteen. It finds the bug that
+      the heap guard (a write at free time) and the checksums of the
+      allocator miss, on loads too, and nothing it finds is a substitute for
+      a check that exists.
+
+      The request is rounded up to 16 bytes in a build with either mode,
+      tags or not (an image on a CPU without FEAT_MTE2 pays the rounding
+      only). Tags are used when `A64_MTE` allows them and the CPU has FEAT_MTE2
+      (ID_AA64PFR1_EL1.MTE >= 2, QEMU `-M virt,mte=on`); else the allocator
+      is as it was. Tag 0 (untouched memory) and 15 (the kernel's own
+      pointers, which TCR_EL1.TCMA1 leaves unchecked) are never handed out.
+      A block from before the tags came on keeps its untagged pointer and is
+      freed unchecked.
+
+      off: nothing tagged, the request is not rounded. sync: SCTLR_EL1.TCF
+      = synchronous, the access that fails traps on the instruction (the
+      default of every posture but General). async: TCF = asynchronous, the
+      fault is noted in TFSR_EL1 and the next heap free on that CPU or
+      its next timer tick finds it (the General default). Real-time images
+      default to off: a tag check costs a cycle or two on every access and a
+      tagged store a few more.
+
+      Cost: STG over the block on allocation and again on free; tag storage
+      of 1/32 of RAM (the CPU's, not the kernel's); the rounding.
+
+    config KHEAP_MTE_OFF
+        bool "Off"
+    config KHEAP_MTE_ASYNC
+        bool "Asynchronous"
+        depends on ARCH_AARCH64 && !A64_MTE_NEVER
+    config KHEAP_MTE_SYNC
+        bool "Synchronous"
+        depends on ARCH_AARCH64 && !A64_MTE_NEVER
+
+endchoice
+
 config MM_THP_RESV
     bool "Superpage reservations: a 2 MiB run per aligned anonymous region, promoted when full"
     depends on MM_DEMAND_PAGING
@@ -384,6 +437,47 @@ config MM_THP_RESV
       off: none. On the fault path one lookup under a short IRQ-safe lock per
       fault inside a reserved block, and the first fault of a block allocates
       its run (no zeroing).
+
+config MM_ANON_RUNS
+    bool "64 KiB runs on a first touch of anonymous memory (contiguous hint, Svnapot)"
+    depends on MM_DEMAND_PAGING
+    depends on !AARCH64_PAGE_16K && !AARCH64_PAGE_64K
+    depends on (ARCH_AARCH64 && A64_CONTIG_HINT) || (ARCH_RISCV64 && !RV_SVNAPOT_NEVER)
+    default y if USE_DESKTOP || USE_SERVER
+    default n
+    help
+      A first touch of an anonymous page whose 64 KiB-aligned run of sixteen
+      pages lies wholly inside one region, with none of the sixteen touched
+      yet, takes sixteen contiguous frames, zeroes them, and maps the run as
+      one translation: the aarch64 contiguous hint, or a riscv64 Svnapot
+      leaf (the CPU and the build must offer it; `Mmu::contig_run_pages`).
+      The TLB then holds one entry for 64 KiB, which is the reach a block
+      of 2 MiB (MM_THP_RESV) gives only where the allocator still has a
+      2 MiB run. A fault that finds a superpage reservation takes its page
+      from it as before; the run is for what a reservation does not cover:
+      a region that is not a whole block, and a block the allocator could
+      not supply.
+
+      Any change to a single page of a run (munmap or mprotect of a part,
+      the share a fork makes, a copy-on-write break) first splits the run
+      back into sixteen 4 KiB leaves with the break-before-make the CPU
+      needs, and the pages stay as they are. The reclaimer splits the run of
+      a page it takes (the members of a run age together, so a cold page is
+      a cold run) and then takes its members one by one: a run gives up its
+      single translation when memory is short, not before.
+
+      Not affected: a mem = "locked" task and a real-time-class task
+      (MM_PRECOMMIT_RT) commit at map time and never fault, so they never
+      take a run. x86_64 has no translation between 4 KiB and 2 MiB, so the
+      option is not offered there (MM_THP_RESV is its only larger reach). A
+      16 KiB or 64 KiB granule has runs of 2 MiB, too coarse to zero in one
+      fault.
+
+      Cost: the first touch of a run zeroes the whole run, sixteen pages'
+      work once in place of sixteen faults, and a task that touches one
+      page of a run holds all sixteen.
+      Off by default outside the desktop and server presets: a control loop
+      does not want a fault that takes longer for the same page.
 
 choice
     prompt "Memory reclaim (what the kernel does with anonymous pages under pressure)"
@@ -451,12 +545,12 @@ choice
 endchoice
 
 config MM_PRESSURE_TEST_PAGES
-    int "Frame budget of the memory pressure test program (4 KiB pages)"
+    int "Working memory of the memory pressure test program (4 KiB pages)"
     range 64 1048576
     default 4096
     help
       Read only when the image carries MEMPRESS.ELF (USERSPACE_MEMPRESS) and
-      has reclaim on: its topology row's mem_pages. The reclaim overlay
+      has reclaim on. The row adds the linked image and initial stack. The reclaim overlay
       (config/fragments/overlays/reclaim.frag) sets it against its RAM_SIZE:
       above what takes the system past MM_RECLAIM_HIGH_PCT with the program's
       pages resident (stage 0 and 1 of a pass need that), below what memory
@@ -516,11 +610,179 @@ config MM_RECLAIM_POLL_MS
     default 100
     help
       Read only with MM_RECLAIM_COMPRESS. The reclaim task looks at the free
-      frame count at this interval: the page allocator cannot wake a task (it
-      runs under its callers' locks), and nothing is added to its hot path.
-      The longest memory can sit below the low watermark before a pass starts.
+      frame count at this interval. The page allocator cannot wake a task (it
+      runs under its callers' locks): its slow path only raises a flag when
+      the buddy lists fall to the system high watermark, and the next timer
+      tick wakes the reclaim task for an early pass. The poll is the bound
+      when no allocation is slow: the longest memory can sit below the low
+      watermark before a pass starts.
 
-      Cost: one wake per interval while the system is otherwise idle.
+      Cost: one wake per interval while the system is otherwise idle; one
+      relaxed load per refill of a CPU's frame cache.
+
+config PRESSURE_SERVICE_DEADLINE_MS
+    int "Kernel last resort: how long the pressure service may stay silent (ms)"
+    range 500 600000
+    default 2000
+    help
+      Read only with MM_RECLAIM_COMPRESS and a [pressure_service] row in the
+      topology. While a Domain of the service's list is at its frame limit
+      (critical), the service must ask a Domain to shrink or end one within
+      this time. When it has done neither for this long (it is dead or
+      stuck), the reclaim task force-stops the listed Domain with the largest
+      stalled share, the most expendable on a tie, records `last-resort`,
+      and waits this long again before it ends another. A Domain off the list
+      is never ended. The time used is never shorter than the row's
+      trim_wait_ms plus one MM_RECLAIM_POLL_MS: a live service is silent for
+      its whole wait between asking and ending.
+
+      Cost: one look per reclaim poll over at most PRESSURE_TERMINATES_MAX
+      rows; one atomic store per trim or stop the service makes.
+
+config MM_ALLOC_WAIT_MS
+    int "Longest a first touch waits for reclaim before it fails (ms)"
+    range 0 1000
+    default 50
+    help
+      Read only with MM_RECLAIM_COMPRESS. A fault that finds no frame gives
+      back clean page-cache frames, raises the reclaim kick and sleeps until
+      the reclaim task ends a pass, for at most this long in all, then fails
+      as before. A real-time task and a task asked to stop never wait. 0:
+      never wait. The wait is bounded sleeps of WAIT_SLICE_US: a lost wake
+      costs a slice.
+
+      Cost: one word and a wait queue; nothing on a path that finds a frame.
+
+config PMM_MAX_NODES
+    int "Memory nodes the page allocator keeps free lists for"
+    range 1 64
+    default 8
+    help
+      The buddy allocator keeps one set of free lists per node, and an
+      allocation that names a node takes from that node first, then from the
+      nearest one that has frames (the distances the firmware gives). A
+      node number the firmware names that is not below this is node 0, so
+      a malformed table cannot reach a list that is not there. A machine
+      with one node, or a build with this at 1, has the one set of lists
+      and no lookup: every frame is node 0.
+
+      Cost: per node and order a list head, a tail and a block count, and
+      a table of ranges per node. With more than one node each release that
+      merges looks a frame up in the ranges.
+
+config MM_STALL_WINDOW_MS
+    int "Window the memory stall share of a Domain is measured over (ms)"
+    range 500 60000
+    default 1000
+    help
+      Read only with MM_RECLAIM_COMPRESS. The reclaim task closes a window
+      of at least this long once per poll and works out, for each Domain,
+      the share of it that tasks waited for memory ("some": at least one
+      task) and that every task did ("full"), in per mille. The share is
+      the code of the Domain's PORT_EVENT_PRESSURE and
+      PORT_EVENT_PRESSURE_FULL events. Not below 500: a shorter window
+      only makes noise, and an event rate a task could provoke.
+
+      Cost: two clock reads per Domain per window; a lock per wait edge.
+
+config MM_STALL_AVG_MS
+    int "Time the memory stall share is averaged over (ms)"
+    range 1000 600000
+    default 10000
+    help
+      Read only with MM_RECLAIM_COMPRESS. Each window moves the average by
+      the part MM_STALL_WINDOW_MS is of this time, so a burst does not read
+      as a stall that lasts.
+
+config MM_STALL_STEP_PERMILLE
+    int "Change of the memory stall share that is told (per mille)"
+    range 1 1000
+    default 50
+    help
+      Read only with MM_RECLAIM_COMPRESS. A Domain's stall event is queued
+      when its averaged share moved by this much since the last one, or
+      between zero and not zero. A port that cannot keep up misses the
+      small moves and none of the large ones.
+
+config MM_COMPACT_BUDGET_PAGES
+    int "Pages one compaction pass of the reclaim task may copy (0 = never compact)"
+    range 0 65536
+    default 0
+    help
+      Read only with MM_RECLAIM_COMPRESS and MM_THP_RESV. When the allocator
+      has the frames for 2 MiB blocks but too scattered to give one whole,
+      the reclaim task (never a fault, never a real-time CPU, never a Domain
+      whose memory is locked or that has a real-time task) picks the 2 MiB
+      block with the fewest used frames, all of them anonymous pages that
+      nothing shares, and moves those pages elsewhere: the page is taken out
+      of its leaf and its slot marked in transit, every CPU is shot down,
+      the contents are copied, and only then does the page's leaf name the
+      new frame and the old frame go free. A block holding a frame that is
+      pinned, reserved, a page table, device-visible or in a reservation is
+      never touched. The same pass gathers a fully resident 2 MiB block of
+      an anonymous region into one leaf: in place when its frames already
+      are one aligned run, else copied into a new run. A pass copies at most
+      this many pages in all; the one block it takes is not started when it
+      would not fit.
+
+      Off by default: a moved page is mapped by a task while its frame is
+      handed back, so the order of the shootdown against the free, and the
+      frames a block may give back as held, each need a test of their own on
+      the three ISAs before a build turns this on.
+
+      Cost: a scan of descriptors and a walk of the slots of unlocked
+      Domains per pass, in the reclaim task, at most once per
+      MM_COMPACT_INTERVAL_MS; nothing on any other path.
+
+config MM_COMPACT_INTERVAL_MS
+    int "Shortest time between two compaction passes (ms)"
+    range 100 600000
+    default 2000
+    help
+      Read only with MM_COMPACT_BUDGET_PAGES. The reclaim task looks at the
+      free blocks every poll but starts a pass only when the last one began
+      this long ago and the allocator has fewer than two whole 2 MiB blocks
+      free while it holds the frames for three.
+
+      Cost: one clock read per poll.
+
+config MM_FILE_CACHE_PCT
+    int "File cache: most of RAM it may hold (percent)"
+    range 1 90
+    default 50
+    help
+      crates/core/mm/src/memobj/cache_share.rs. The pages of files the
+      kernel keeps in memory, of every Domain together. At this size a page
+      comes in only after clean ones go. Memory pressure takes cache pages
+      before that, whatever this says (MM_RECLAIM_LOW_PCT).
+
+config MM_READAHEAD_KIB
+    int "File readahead: largest window (KiB)"
+    range 0 1024
+    default 0   if HWCLASS_EMBEDDED
+    default 128
+    help
+      crates/core/mm/src/memobj/ahead.rs. A read of a file that continues
+      cached pages takes more than the page it needs, in one call to the
+      file system: twice the pages behind it, up to this. While a reader
+      uses a window the kernel task fs-ra reads the next one. Pages evicted
+      unused halve the windows of their file. At most 64 pages, whatever
+      this says. A real-time Domain, or one with locked memory, never waits
+      for pages it did not ask for. 0: every miss reads one page and the
+      task does not exist.
+
+config MM_FILE_CACHE_DOMAIN_PCT
+    int "File cache: most of it one Domain may fill (percent)"
+    range 1 100
+    default 50
+    help
+      crates/core/mm/src/memobj/cache_share.rs. A page counts in the share
+      of the Domain whose access read it from the file, whoever uses it
+      later. A Domain at its share gives back clean pages of its own before
+      it brings another, so one that reads a large file from end to end does
+      not push out what the others brought. Its pages that are mapped for
+      writing or pinned cannot go and may pass the share. 100: no Domain has
+      a share of its own, only the whole cache has a size.
 
 config MM_AGING_INTERVAL_MS
     int "Page-age pass interval per Domain (ms)"
@@ -547,7 +809,7 @@ choice
     prompt "Swap: where full compressed segments are written"
     depends on MM_RECLAIM_COMPRESS
     default MM_SWAP_BACKEND_PARTITION if USE_SERVER
-    default MM_SWAP_BACKEND_FILE if USE_DESKTOP || USE_IOT_HMI
+    default MM_SWAP_BACKEND_EXTENTS if USE_DESKTOP || USE_IOT_HMI
     default MM_SWAP_BACKEND_OFF
     help
       The last stage of the reclaim order: when the compressed
@@ -578,10 +840,30 @@ choice
           capability names it. Its size is fixed; a smaller partition than
           MM_SWAP_SEGMENTS segments holds fewer. Cost: see MM_SWAP_SEGMENTS.
 
-    config MM_SWAP_BACKEND_FILE
-        bool "file: a swap file on FAT32 or azvol (desktop, iot-hmi)"
+    config MM_SWAP_BACKEND_EXTENTS
+        bool "extents: fixed extents of an azvol volume, by capability (desktop, iot-hmi)"
         help
-          A file at MM_SWAP_FILE_PATH, on a FAT32 volume (below 4 GiB, never
+          The extents an azvol mount hands over as an object, for a machine
+          that has no partition to spare: blocks that are not copy-on-write,
+          carry no checksum, and stay out of snapshots, scrub, defrag and free
+          while they are swap. No path names them. The topology grants them: a
+          [swap.NAME] row with `volume = "NAME"` of an azvol volume; without
+          such a row swap stays off. Every extent is checked against the
+          device and the volume's partition. The area is MM_SWAP_SEGMENTS
+          segments long at most, in at most MM_SWAP_EXTENT_RUNS runs, fixed for
+          the attach: it does not grow or shrink. Every attach draws its own
+          key; the contents are ciphertext under a key that lives in RAM, so
+          swap does not survive a reboot.
+
+          Cost: .bss per run (MM_SWAP_EXTENT_RUNS) and the volume's space for
+          the whole area, taken at boot.
+
+    config MM_SWAP_BACKEND_FILE
+        bool "file: a swap file on FAT32 or azvol, by path (board option)"
+        depends on SECURITY_GENERAL
+        help
+          Ambient authority: whoever has the path's mount has the swap file,
+          so only the General posture offers it. A file at MM_SWAP_FILE_PATH, on a FAT32 volume (below 4 GiB, never
           sparse) or an azvol one, for a machine that has no partition to
           spare. The file starts empty at every boot and grows by
           MM_SWAP_FILE_GROW_SEGMENTS whole segments when a storm finds no free
@@ -638,6 +920,32 @@ config MM_SWAP_FILE_PATH
 
       Cost: none.
 
+config MM_SWAP_DETACH_WAIT_MS
+    int "Longest a swap off waits for steps on the medium (ms)"
+    range 10 600000
+    default 5000
+    help
+      Read only with MM_SWAP_BACKEND_EXTENTS. Taking the area away stops the
+      steps that write and waits, one millisecond at a time, for the ones
+      already on the medium to end, since the volume's blocks may not be given
+      back under a write. A wait past this, or one whose caller is being ended,
+      answers Again: swap stays attached and its writes are on again. This
+      bounds how long the one control call holds its claim.
+
+      Cost: none.
+
+config MM_SWAP_EXTENT_RUNS
+    int "Runs a swap extents object may be scattered in (1-128)"
+    range 1 128
+    default 16
+    help
+      Read only with MM_SWAP_BACKEND_EXTENTS. The azvol mount reports the
+      object's blocks as runs of sectors, once per attach; the swap layer
+      keeps them and cuts every request along them. An object in more runs than
+      this is refused and swap stays off.
+
+      Cost: a run record each, in .bss.
+
 config MM_SWAP_FILE_SHRINK_POLLS
     int "Idle reclaim passes before the swap file shrinks"
     range 1 100000
@@ -662,6 +970,59 @@ config MM_PRELOAD_CACHES
       objects, and their RAM is committed up front. Derived from the real-time
       and industrial/automotive choices; without it the caches take their memory
       on first use.
+
+config MM_PATH_RESERVE_UNITS
+    int "Path spill units reserved per Domain"
+    range 3 64
+    default 3 if HWCLASS_EMBEDDED
+    default 8
+    help
+      A path that does not fit the 256-byte object the system-call layer keeps
+      on its stack is copied into 4 KiB spill units (crates/core/mm/src/path_reserve.rs).
+      Each Domain has a reserve of this many units, made on its first spill
+      (a Domain that never spills holds none) and charged to its kernel
+      memory when made. A task that needs k units takes all k at once or
+      sleeps in line for them (interruptibly), so a spill never fails for
+      memory after the units exist. The floor of 3 is a rename of two long
+      paths: one unit for the name being copied and one for each joined path.
+      No unit is held while a file system works.
+      A call that needs more than this many units is refused.
+
+      Cost: one spill unit of the Domain's kernel memory for each unit made;
+      a Domain makes as many as it has spills in flight at once, never more
+      than this.
+
+config UACCESS_HOLD_BYTES
+    int "User memory copy: bytes copied with interrupts off at most"
+    range 64 65536
+    default 1024 if RT_HARD
+    default 4096 if AARCH64_PAGE_16K
+    default 16384 if AARCH64_PAGE_64K
+    default 1024
+    help
+      crates/core/mm/src/uaccess.rs, HOLD. A copy between the kernel and a
+      program keeps interrupts off from the page-table walk to the last byte
+      it copies in that page, so that no other CPU frees the page under it.
+      It lets them in again after this many bytes and walks the table again
+      for the next ones. The value is rounded down to a power of two and
+      never passes one page. The default is a quarter of a page, 1024 bytes
+      whatever the page size under RT_HARD.
+
+      Cost: one page-table walk for each step; a smaller value shortens the
+      longest delay of an interrupt and slows a long copy.
+
+config BOOT_MIN_RAM_MIB
+    int "Minimum managed RAM to admit the boot (MiB, 0 = none)"
+    range 0 RAM_SIZE
+    default 128 if BOARD_QEMU && PRESET_GENERIC && HWCLASS_SBC && RAM_SIZE >= 128
+    default 0
+    help
+      Refuse a boot whose vetted firmware memory span is smaller than this
+      floor, before the page allocator writes frame descriptors. QEMU's
+      generic SBC preset requires at least 128 MiB. Other presets retain
+      their existing admission policy until their minimum is established.
+
+      Cost: one comparison at boot.
 
 config FW_MEM_CEILING_MIB
     int "Ceiling on the RAM the firmware may claim (MiB, 0 = none)"
@@ -708,6 +1069,18 @@ config FW_MEM_VET
       Cost: one walk of the device nodes at boot (the hwbus walks them
       again later), a fixed array of window slots on the boot stack.
 
+config PMM_COUNTERS
+    # cargo-feature: pmm-counters
+    bool "Count PMM cache refills and buddy lock spins"
+    depends on BUILD_TYPE_DEV
+    default n
+    help
+      Count each empty per-CPU page cache refill attempt and each busy-wait
+      iteration acquiring the buddy lock. Measuring uses a cache line per CPU.
+
+      Every memory-info call of any task then prints the machine's totals on
+      the console, so only a development build has the option.
+
 config PMM_TYPE_ZONES
     bool "Type-isolated physical frames (page tables and io_ring pages)"
     default y if !SECURITY_GENERAL
@@ -726,7 +1099,10 @@ config PMM_TYPE_ZONES
       objects the plan names (task, capability table, endpoint, MemObj
       header) are fixed static tables, type-isolated by construction, so
       there is no kernel-heap zone: no object of those types is ever in
-      the heap. Only order-0 frames are zoned; contiguous runs are not.
+      the heap. A zoned run of contiguous frames (an io_ring over more than
+      one page, `pmm::alloc_run_zone`) goes back to its zone, joins the
+      free runs next to it, and only a run or a page of the same zone takes
+      it back. A zone grows only when no pooled run holds the request.
 
       On by default for every SECURITY posture but general. A kernel built
       with the `ktest` cargo feature runs the zones whatever this says (as
@@ -745,6 +1121,104 @@ config PMM_TYPE_ZONES
       hart's cache) but a general allocation cannot take them; read how many
       with `pmm::zone_pages()`.
 
+config PMM_BAD_FREE_RECORD_OFFSET
+    bool "Include the managed RAM offset in refused-free decision records"
+    depends on SECURITY_GENERAL && BUILD_TYPE_DEV && KASLR_NEVER
+    default n
+    help
+      Include the byte offset of the refused address from the first managed
+      frame. An unmanaged address or a withheld offset is encoded as u64::MAX.
+      The crash entry names the offset of the last refused free only with
+      this option. The public inspect counter carries only the total.
+
+config PMM_PAGE_OWNER
+    # cargo-feature: page-owner
+    bool "Record the allocating call site and Domain of every frame"
+    depends on !RT_HARD
+    default y if KTEST || (SECURITY_HARDENED && BUILD_TYPE_DEV)
+    default n
+    help
+      Every frame keeps the hash of the call site that allocated it
+      (`#[track_caller]` on the page allocator's entry points, so the site is
+      the code that asked for the page) and the key of the Domain the calling
+      task belonged to. A refused free (`PMM_BAD_FREE_HALT`)
+      then names both: the panic message gives the file and line, and the
+      decision record `bad-free` carries the Domain as its subject and the
+      site hash in the high half of its second number, so a record never
+      holds an address. A free leaves the fields: a double free names the
+      frame's last owner, marked as such (bit 31 of the record's low half).
+
+      Cost: a few stores per frame allocated, one more argument on each
+      allocator entry point, and a site word per frame after the
+      descriptor array. The descriptor does not grow in any build. Off:
+      nothing, and `pmm::frame_owner` is `None`. Off by default on a hard
+      real-time image.
+
+config MM_HW_DIRTY
+    bool "Write back only the pages a store reached (hardware dirty state)"
+    default y
+    help
+      A write-back of a Paged object (msync, the reclaim worker, close) used
+      to write every page under a writable mapping, because a store left no
+      record the cache could read. With this on, and a CPU that keeps one
+      (`Mmu::dirty_in_hardware`: x86-64 always, riscv64 with Svadu, aarch64
+      with TCR_EL1.HD and A64_HW_DIRTY; riscv64 without Svadu and aarch64
+      without HD keep it by fault with RV_DIRTY_FAULT and A64_DIRTY_FAULT,
+      `Mmu::dirty_by_fault`), the write-back reads the dirty state
+      of the leaves (`Mmu::harvest_dirty`), clears it with an atomic update,
+      shoots the range down and only then copies the page, so a store before
+      the shootdown is in the copy and a store after it sets the state again.
+      A pinned map, a leaf with no state (no DBM on aarch64) and a CPU
+      without hardware state keep the old rule: every page under a writable
+      mapping is written. n: that rule always.
+
+      Cost: one table walk and one shootdown of the mapped window per
+      write-back with a writable mapping, in place of a write of every page
+      of it.
+
+config MM_RETIRE_MAX
+    int "Most frames memory errors may retire"
+    range 0 1048576
+    default 256
+    help
+      A frame taken out of service (`retire::retire`: a memory error reported
+      for it, or an immutable frame that no longer matches its hash) never
+      returns to the allocator. A storm of reports (a Rowhammer-style
+      pattern, a failing DIMM) must not empty the RAM: past this many
+      retirements the next is refused, the first refusal is recorded as an
+      alarm (`frame-retired`, Deny) and the rest are counted.
+
+      Cost: none until a frame is retired.
+
+config MM_IMMUTABLE_MAX
+    int "Frames that may be registered as immutable"
+    range 0 65536
+    default 256
+    help
+      The pages of a kept program image (EXEC_IMAGE_CACHE_KB) never change
+      after the load that verified them. They are registered with a hash
+      when the image is kept; the reclaim task hashes a few again each poll.
+      A page that differs is retired and its image is dropped, so the next
+      start of the program reads and verifies the file again. Pages past
+      this many are kept without the check. Needs no ECC. 0: none.
+
+      Cost: a table of this many rows, each a frame, its image and a hash,
+      and one more hash of an image's pages when it is first kept.
+
+config MM_SCRUB_FRAMES
+    int "Frames the scrub reads each reclaim poll"
+    range 0 4096
+    default 16
+    help
+      The immutable check hashes, and the patrol reads, up to this many frames
+      per poll of the reclaim task, which never runs on a real-time CPU. The
+      patrol reads every managed frame once per period so an ECC controller
+      reports what it finds, and only runs once an architecture's error
+      source exists (`scrub::set_error_source`); the immutable check always
+      runs. 0: neither.
+
+      Cost: the frames read per poll, bounded by this value.
+
 config PMM_BAD_FREE_HALT
     bool "Halt on a refused frame free (double free, pinned, reserved or unmanaged frame)"
     default y if !SECURITY_GENERAL
@@ -758,6 +1232,10 @@ config PMM_BAD_FREE_HALT
       corrupt, and the next allocation could hand the frame to two owners.
 
       On by default for every SECURITY posture but general (fail closed).
-      Off, the frame is leaked and the boot goes on.
+      Off, the frame is leaked and the boot goes on; the next crash entry
+      carries `taint=pmm-bad-free:<count>@<last address>` and the inspect
+      tree counts them in `memory/bad_frees` and `metrics/mm/bad_frees`.
+      With decision recording enabled the first refusal and at most one per
+      second thereafter carry the total and the intervening omitted count.
 
       Cost: none on a free that succeeds.

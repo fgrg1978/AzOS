@@ -1,6 +1,6 @@
 # Hardware abstraction layer
 
-The kernel runs on riscv64, aarch64 and x86_64 from one source tree. Shared code asks for CPU, interrupt, MMU, boot and hypervisor services through a contract crate; each ISA has one crate that implements it; a thin facade picks the implementation at compile time. This page describes that structure, the model for optional CPU extensions, the generic trap layer, and the three lints that keep the layout from drifting.
+The kernel runs on riscv64, aarch64 and x86_64 from one source tree. Shared code asks for CPU, interrupt, MMU, boot and hypervisor services through a contract crate; each ISA has one crate that implements it; a thin facade picks the implementation at compile time. This page describes that structure, the model for optional CPU extensions, the generic trap layer, and the lints that keep the layout from drifting.
 
 Related pages: [drivers.md](drivers.md) covers the device side (buses, DMA, interrupt routing); [linux.md](linux.md) covers the Linux integration paths, including the hypervisor guest path that sits on the `Hypervisor` trait described below.
 
@@ -14,6 +14,12 @@ Related pages: [drivers.md](drivers.md) covers the device side (buses, DMA, inte
 | Kernel entry | `kernel/src/entry/<isa>/` | Boot assembly, the trap stub, the register-frame decode and the `ArchEntry` hooks for that ISA. |
 | Generic trap policy | `crates/core/syscall/src/trap/` | Syscall, fault and interrupt policy, written once. |
 
+RISC-V and x86_64 refuse to bring a hart or CPU online when its index is at
+or above `TLB_MAX_HARTS`, because it cannot join the per-CPU root tracking
+table used to target shootdowns. AArch64 uses inner-shareable broadcast TLBI,
+so it has no such root table and its TLB-online hook accepts any CPU index
+admitted by the normal SMP bring-up bounds.
+
 Source: `arch/api/src/lib.rs`, `arch/facade/src/lib.rs`.
 
 ## The `azos_arch_api` contract
@@ -22,14 +28,16 @@ Source: `arch/api/src/lib.rs`, `arch/facade/src/lib.rs`.
 
 | Trait | Captures | Representative methods |
 |---|---|---|
-| `Cpu` | Identity, idle, clock, per-CPU base register, memory-request partition tag | `hart_id`, `wait_for_interrupt`, `cpu_idle(depth)`, `halt`, `now_ticks`, `percpu_base`, `set_percpu_base`, `qos_max_partition`, `set_qos_tag` |
+| `Cpu` | Identity, idle, clock, per-CPU base register, memory-request partition tag | `hart_id`, `wait_for_interrupt`, `cpu_idle(depth)`, `idle_watches(depth)`, `cpu_idle_on(depth, word, expected)`, `halt`, `now_ticks`, `percpu_base`, `set_percpu_base`, `qos_max_partition`, `set_qos_tag` |
 | `Interrupts` | Local interrupt enable, timer deadline, IPI | `disable_all` / `restore` (with the `InterruptState` token), `enable_all`, `interrupts_enabled`, `set_timer_deadline`, `send_ipi` |
-| `Mmu` | Page-table entry encoding for a level-aware radix tree; TLB maintenance | `levels`, `vpn`, `pte_make_table`, `pte_make_leaf`, `pte_perms`, `pte_share_cow`, `pte_break_cow`, `switch_pt`, `flush_tlb_*`, `tlb_shootdown`, `block_change_needs_bbm`, and the Accessed-bit seam `pte_accessed_bit`, `accessed_in_hardware`, `harvest_accessed`, `resolve_accessed_fault` |
+| `Mmu` | Page-table entry encoding for a level-aware radix tree; TLB maintenance | `levels`, `vpn`, `pte_make_table`, `pte_make_leaf`, `pte_perms`, `pte_share_cow`, `pte_break_cow`, `switch_pt`, `flush_tlb_*`, `tlb_shootdown` (returns the count of harts interrupted), `root_holders` (a `CpuMask`, `NR_CPUS` wide), `block_change_needs_bbm`, and the Accessed-bit seam `pte_accessed_bit`, `accessed_in_hardware`, `harvest_accessed`, `resolve_accessed_fault` |
 | `Boot` | Machine lifecycle and secondary-hart start | `shutdown`, `reboot`, `hart_start` (returns `HartStartError`) |
 | `Vector` | Optional SIMD kernels with a scalar fallback | `dot_f32` |
 | `SpinWait` | Spin-wait hints and compare-and-swap | `cpu_relax`, `cas32`, `cas64`, `swap32`, `swap64`, `tas_acquire32`, `qlock_acquire32`, `wait_hint32`, `wait_hint64`, `wait_while32`, `wait_while64` |
 | `Pmu` | The CPU's performance counters, one model on every ISA | `caps`, `cycles`, `instructions`, `event(sel)` |
 | `Hypervisor` | Hardware virtualization: stage-2 tables, exit decode, guest entry | `kind`, `status`, `stage2_create`, `stage2_map`, `stage2_unmap`, `decode_exit`, `can_enter`, `enter`, `hypercall`; the caller supplies table memory through `StageTableMem` and vCPU control through `HypercallHost` |
+| `IntrRemap` | The IOMMU interrupt-remapping seam of the interrupt controller; an ISA without it refuses (`SUPPORTED` false, install and `set_on` return false, `on` stays false; `impl_intr_remap_unsupported!`) | `intr_remap_install`, `intr_remap_set_on`, `intr_remap_on`, `intr_remap_wide_ids`, `intr_remap_sources_closed`; the router is a `RemapRoute` / `RemapUnroute` pair the IOMMU driver registers |
+| `WiredLines` | What the interrupt controller is told about a wired line (PLIC source, GIC SPI, IOAPIC pin); who owns the line is `azos_irq`'s | `line_limit`, `line_complete`, `line_set_masked`, `line_route`, `line_release`, `line_move`, `line_loses_masked_edge`, `line_raise` |
 | `ArchPlatform` | ISA primitives shared crates need | `dcache_clean`, `icache_sync_all`, `flush_tlb_page_all`, `zero_memory`, `cpu_seed`, `user_root_word`, `install_user_root_local`, `user_access` |
 | `ArchEntry` | The kernel's boot sequence, per ISA | See [Boot hooks](#boot-hooks) |
 
@@ -45,7 +53,7 @@ Design points that the module documentation states and the code follows:
 - **`qos::Mapped` carries its window.** An access past the window the boot mapped for a controller panics; the window size comes from the device tree node and is recorded with each controller.
 - **An image mapped apart has one writable address in the kernel page table.** Where `ArchPlatform::image_is_separate` holds (x86_64 always, riscv64 and aarch64 once KASLR slid the image), `early_main` leaves the RAM map's alias of the text and read-only data read-only and not executable, and unmaps the alias of the writable sections (`_rodata_end` to `_kernel_end`), then reads both back from the page table. `phys_to_virt` of a frame of the image's data is not mapped: a static is reached only through its image address, and a device is handed `virt_to_phys` of it. Where the image is not separate, its address is the RAM map's and it has no alias. On slid aarch64 a CPU that starts, resumes or is hot-plugged runs Rust on the boot identity tables (RAM, image included: the first `BOOT_WINDOW`, extended over all RAM when the boot tables fit; writable and executable at EL1 by physical address) until `aarch64_secondary_mmu_init` switches it to the kernel tables. On riscv64 a secondary loads the published kernel `satp` in `_secondary_start`, before its stack or any Rust.
 - **Hart count is not an ISA fact.** It comes from firmware discovery (device tree, ACPI), so it is deliberately not in `Cpu`.
-- **Controller programming is not in the contract.** PLIC, GIC and IOAPIC register programming live in the ISA crate's `irq` module; the contract exposes only the kernel's notion of interrupt enable, deadline and IPI. Which controller a boot drives is `irqchip_probe`'s decision from the device tree: PLIC or AIA on riscv64, GICv3 or GICv2 (`arm,gic-400`, `arm,cortex-a15-gic`) on aarch64; the callers of `azos_arch::irq::gic` do not know which.
+- **Registers are not in the contract, lines are.** PLIC, GIC and IOAPIC register programming live in the ISA crate's `irq` module; the contract exposes interrupt enable, deadline, IPI and, through `WiredLines` (`arch/<isa>/src/lines.rs`), the operations on one wired line. Set-up, message interrupts and the AIA's sources stay with the controller's own module. Which controller a boot drives is `irqchip_probe`'s decision from the device tree: PLIC or AIA on riscv64, GICv3 or GICv2 (`arm,gic-400`, `arm,cortex-a15-gic`) on aarch64; the callers of `azos_arch::irq::gic` do not know which.
 
 Most `ArchPlatform` and `ArchEntry` methods are required, so a new ISA learns what it must provide from the compiler. A few have defaults:
 
@@ -55,7 +63,7 @@ Most `ArchPlatform` and `ArchEntry` methods are required, so a new ISA learns wh
 | `ArchPlatform::publish_user_root`, `flush_tlb_all_contexts_local` | No-op |
 | `ArchPlatform::tlb_space_key`, `user_root_frame` | 0, and `tlb_space_key`, respectively |
 | `ArchEntry::CONSOLE_MMIO` | `true` (the console UART is a memory-mapped window) |
-| `ArchEntry::THREADS_KERNEL_LINES`, `kernel_line_bottom_half` | `false` and no-op: the kernel's own lines stay in the interrupt handler (a chip that loses an edge arriving on a masked line cannot hand them to the irq thread) |
+| `ArchEntry::THREADS_KERNEL_LINES`, `kernel_line_bottom_half` | `false` and no-op: the kernel's own lines stay in the interrupt handler. All three ISAs set it: a controller that loses an edge arriving on a masked line says so with `IrqChip::loses_masked_edge`, and such a line stays open while its thread serves it |
 | `ArchEntry::pmm_floor` | The end of the kernel image |
 | `ArchEntry::reserve_firmware_table` | No-op (`early_main` reserves a device tree itself) |
 | `Cpu::qos_max_partition`, `set_qos_tag` | 0 and `false`: no partition tagging |
@@ -69,7 +77,7 @@ Most `ArchPlatform` and `ArchEntry` methods are required, so a new ISA learns wh
 |---|---|
 | `isa` | The extension policy model; see [Extension model](#extension-model). |
 | `spin` | `SpinWait`, `CasOrder`, the boot-patch site keys, and the out-of-line slow paths `lock_slow32` and `tas_slow32`. |
-| `tlb_gen` | Per-hart TLB generation, so an address-space switch can skip a flush when no shootdown was missed (Kconfig `TLB_RETAIN`); the per-generation ASID table; the optional per-address-space hart mask (`TLB_SPACE_MASK`). |
+| `tlb_gen` | Per-hart TLB generation, so an address-space switch can skip a flush when no shootdown was missed (Kconfig `TLB_RETAIN`); the per-generation ASID table; the optional per-address-space `CpuSet` (`TLB_SPACE_MASK`), stored at the `NR_CPUS` ceiling and scanned up to the detected CPU bound. An unrepresentable hart invalidates the record until rollover. |
 | `contig` | ISA-neutral arithmetic for runs of contiguous level-0 leaves (aarch64 contiguous hint, riscv64 Svnapot). x86_64 reports run length 0. |
 | `entropy` | The CPU entropy instruction as a seed source: `CpuSeed`, `CpuCredit`. |
 | `aging` | The one Accessed-bit walk behind `Mmu::harvest_accessed` and `resolve_accessed_fault` (page aging): user leaves only, atomic read-modify-write, a contiguous run or a block is one unit. |
@@ -94,7 +102,7 @@ Source: `arch/api/src/lib.rs`, `contract.rs`, `isa.rs`, `spin.rs`, `tlb_gen.rs`,
 | SMP | `smp_probe`, `wake_secondaries`, `enter_scheduler`, and the secondary-CPU hooks `secondary_tlb_online`, `secondary_irq_init`, `secondary_timer_init`, `secondary_publish_online` |
 | vDSO clock | `timebase_hz`, `vdso_clock`, `vdso_counter_scale` |
 
-A secondary CPU loads the boot CPU's translation root and controls and never writes a table another CPU walks; one whose committed facts differ from the boot CPU's is parked before it schedules (`refuse_if_it_differs`, `kernel/src/boot/smp.rs`). On x86_64 the facts include each of SMEP, SMAP and UMIP whose Kconfig policy is `require` (the Hardened, Separation and Confidential postures default SMAP and UMIP to it), so a CPU that lacks one stays offline. On aarch64 it walks the boot CPU's identity tables, writes `TCR_BOOT_VALUE` as it attaches the upper half, and halts if it lacks a translation control the boot CPU set (`kernel/src/entry/aarch64/mod.rs`). On riscv64 it installs the kernel root the boot CPU published at paging-on (`AZOS_RV64_KERNEL_SATP`) before its stack or any Rust, and parks if none was published; a slid image uses the boot root only for the jump to its slid address (`kernel/src/entry/riscv64/asm/boot.S`).
+A secondary CPU loads the boot CPU's translation root and controls and never writes a table another CPU walks; one whose committed facts differ from the boot CPU's is parked before it schedules (`refuse_if_it_differs`, `kernel/src/boot/smp.rs`). On x86_64 the facts include each of SMEP, SMAP and UMIP whose Kconfig policy is `require` (the Hardened, Separation and Confidential postures default SMAP and UMIP to it), so a CPU that lacks one stays offline. On riscv64 each hart runs the probes of the extensions the boot selected (`arch/riscv/src/ext/commit.rs`), and a hart whose device-tree ISA lacks the baseline level or a `require`d extension never becomes a CPU of the boot (`azos_dtb::dtb_drop_harts`); the boot hart in that case stops the boot with the `[ISA]` refusal. On aarch64 it walks the boot CPU's identity tables, writes `TCR_BOOT_VALUE` as it attaches the upper half, and halts if it lacks a translation control the boot CPU set (`kernel/src/entry/aarch64/mod.rs`). On riscv64 it installs the kernel root the boot CPU published at paging-on (`AZOS_RV64_KERNEL_SATP`) before its stack or any Rust, and parks if none was published; a slid image uses the boot root only for the jump to its slid address (`kernel/src/entry/riscv64/asm/boot.S`).
 
 `MsiHooks` is the table of MSI vector ops (`supported`, `alloc`, `free`, `enable`, `message`) the kernel installs once into the ring-3 line table; `message` takes the requester id of the function that will write the message (`MSI_RID_NONE` when the caller cannot name it): riscv64 and aarch64 ignore it, x86_64 binds a remapping-table entry to it once interrupt remapping is on; the wired lines go through the `IrqChip` contract (`azos_irq`) instead, with one zero-sized implementer per ISA, chosen at build time (`azos_irq::CHIP`). `FirmwareMemory` is the RAM and CPU summary `firmware_memory` returns.
 
@@ -159,6 +167,8 @@ A `Probe` extension that replaces a hot-path instruction (compare-and-swap, a wa
 | x86_64 | `lock cmpxchg` | WAITPKG `umonitor` / `umwait` | `pause` |
 
 The provided `SpinWait` bodies are the fallback every ISA has without the extension (`core::sync::atomic`, a relax loop); an ISA overrides what it has a better instruction for. Under `Never` only the fallback is compiled. Under `Require` the extension is inlined with no branch. Under `Probe` (riscv64, aarch64) each use is a site in the `.azos_keys` section, linked as the safe form and rewritten once on the boot CPU, before secondaries start, if the probe found the extension (`ArchEntry::boot_patch`, `kernel/src/boot/spin_patch.rs`, site keys `SITE_KEY_CAS`, `SITE_KEY_WAIT`, `SITE_KEY_RELAX`). After boot a probe site costs what a `Require` site costs. x86_64's WAITPKG (the contended wait only) tests a boot-set flag instead. The exchange (`swap32`, `swap64`) is `amoswap` on riscv64, `xchg` on x86_64, and an `ldaxr`/`stxr` loop on aarch64 (LSE `swp` under `A64_LSE`). Callers never name an ISA. Orderings are explicit (`CasOrder`: relaxed, acquire, release, acquire-release) and never sequentially consistent.
+
+`SpinWait::order_device_writes` runs before the store that frees any kernel lock (`SpinLock`, `Mutex`, the PLIC and UART locks): register writes made under the lock reach the device before the next holder's. riscv64 needs it, because its fences and release stores leave device I/O out: the write accessors in `arch/api/src/mmio.rs` mark the CPU, and the release issues `fence o,w` only if the mark is set. The context switch publishes the outgoing task with `fence iorw,w`, so a mutex holder that changes CPU takes its device writes along. On aarch64 (`stlr`) and x86_64 the release store already orders them and the method is empty. Ring 3 has no such step: a driver there orders its own registers (`azos_dma::order`).
 
 Source: `arch/api/src/isa.rs`, `arch/api/src/spin.rs`, `config/arch/Kconfig.isa`, `kernel/src/boot/spin_patch.rs`.
 
@@ -237,13 +247,14 @@ Source: `arch/api/src/frame.rs`, `crates/core/syscall/src/trap/{mod,syscall,faul
 
 ## Lints
 
-Three scripts under `tools/` keep the structure above from eroding. Each has a `--self-test` mode that builds synthetic violations and fails unless every rule turns the lint red. Each exits non-zero on a finding.
+Four scripts under `tools/` keep the structure above from eroding. Each has a `--self-test` mode that builds synthetic violations and fails unless every rule turns the lint red. Each exits non-zero on a finding.
 
 | Script | What it checks |
 |---|---|
 | `tools/lint/arch_cfg_lint.py` | Shared code must neither vanish on a new ISA nor reach past the facade. Two ratchets. |
 | `tools/lint/arch_layout_lint.py` | The three ISAs expose the same module set (table above). |
 | `tools/lint/trap_lint.py` | Dispatch logic stays in `crates/core/syscall/src/trap/`, out of `kernel/src/entry/<isa>/`. |
+| `tools/lint/cpu_ceiling_lint.py` | The CPU ceiling lives in one symbol, `azos_limits::NR_CPUS` (the Kconfig `NR_CPUS`). |
 
 ### `arch_cfg_lint.py`
 
@@ -292,4 +303,10 @@ Fails when:
 
 Comments and string literals are not scanned. A line meant to break a rule anyway carries `trap-lint: ok` in a trailing comment.
 
-Source: `tools/lint/arch_cfg_lint.py`, `tools/lint/arch_cfg_lint.baseline`, `tools/lint/arch_layout_lint.py`, `tools/lint/trap_lint.py`, `tools/gate/ci_check.sh`.
+### `cpu_ceiling_lint.py`
+
+Every per-CPU table of an ISA crate (the aarch64 index-to-MPIDR map, its break-before-make survey and the hypervisor's redistributor cache, the x86_64 Limine CPU list) is sized by `azos_limits::NR_CPUS`, and a set of CPUs is an `azos_percpu::CpuMask` (`CpuSet<W, N>`; `AtomicCpuMask` for a set filled while CPUs come up), never a bare `u64`. A copy of the ceiling kept as a literal is a number someone raises in one place and not in the other. A CPU id at or past the ceiling is refused or ignored by the table, and a survey that waits for it stays in its safe state. The pure parts take their widths as const generics so host tests run them wider than the build.
+
+Fails when code under `arch/`, `crates/` or `kernel/` declares `const <NAME>: usize = <numbers only>;` with a name ending in `CPUS`, `HARTS` or `NCPU` (or `CPUS_MAX`) and a value of 16 or more. Smaller values are board or test counts; a `#[cfg(test)]` module and `tests/` directories are not scanned. `tools/lint/cpu_ceiling.baseline` lists the copies that remain (path, name, count); a copy not listed, a count above the listed one and a listed copy that is gone all fail, so the list only shrinks.
+
+Source: `tools/lint/arch_cfg_lint.py`, `tools/lint/arch_cfg_lint.baseline`, `tools/lint/arch_layout_lint.py`, `tools/lint/trap_lint.py`, `tools/lint/cpu_ceiling_lint.py`, `tools/lint/cpu_ceiling.baseline`, `tools/gate/ci_check.sh`.

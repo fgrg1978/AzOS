@@ -23,6 +23,8 @@ azos_virtio_proto = { path = "../../../crates/drivers/virtio-proto" }
 msix-enable-canary = ["azos_pci/msix-enable-canary"]
 function-is-dev0-canary = ["azos_pci/function-is-dev0-canary"]
 master-left-on-canary = ["azos_pci/master-left-on-canary"]
+unit-fails-open-canary = ["azos_pci/unit-fails-open-canary"]
+command-rmw-direct-canary = ["azos_pci/command-rmw-direct-canary"]
 # virtio/pci.rs is pulled in by #[path]: the feature is this crate's too.
 virtio-cap-bounds-canary = []
 virtio-64-whole-canary = []

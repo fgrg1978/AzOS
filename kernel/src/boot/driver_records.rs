@@ -259,7 +259,8 @@ fn disk_in_use() -> bool {
 /// out of service (what it was given finished, its reset confirmed), its line
 /// given back, and its memory taken out of its DMA domain (`blk::release`): a
 /// later `claim` finds it gone. A release the domain refuses leaves the DMA
-/// booked, so the bus reads the unbind as leaked and binds the driver again.
+/// booked, and a handler call still running leaves everything booked, so the
+/// bus reads the unbind as leaked and binds the driver again.
 fn virtio_blk_unbind(_: &mut KernelEnv<'_>, h: Handle, dev: &Device) -> R {
     use azos_drv_virtio::virtio::blk;
     if disk_in_use() {
@@ -279,7 +280,10 @@ fn virtio_blk_unbind(_: &mut KernelEnv<'_>, h: Handle, dev: &Device) -> R {
     }
     if let Some(line) = booked(h).irq {
         let target = LINE_TARGET.lock().get(h.index()).copied().unwrap_or(0);
-        super::unwire_line(line, target);
+        if !super::unwire_line(line, target) {
+            blk::irq_mode_off();
+            return Ok(());
+        }
         hold(h, |held| held.irq = None);
     }
     blk::irq_mode_off();
@@ -500,20 +504,20 @@ fn pwm_probe(_: &mut KernelEnv<'_>, _: Handle, dev: &Device) -> R {
 #[cfg(all(any(feature = "starfive", feature = "spacemit"), any(feature = "board-io", feature = "fan")))]
 const PWM: Ops<Kernel> = bring_up(pwm_probe);
 
-/// A device-tree node here; the AMD FCH's SMBus function through the PCI
-/// bring-up (it reads the revision).
-#[cfg(any(feature = "starfive", feature = "wdt-sbsa", feature = "wdt-sp5100"))]
+/// A device-tree node here; the AMD FCH's SMBus function, the 6300ESB and the
+/// ICH9 LPC bridge through the PCI bring-up.
+#[cfg(any(feature = "starfive", feature = "wdt-sbsa", feature = "wdt-sp5100", feature = "wdt-i6300esb", feature = "wdt-itco"))]
 fn wdt_probe(env: &mut KernelEnv<'_>, _: Handle, dev: &Device) -> R {
     match dev.kind {
-        #[cfg(feature = "wdt-sp5100")]
-        hwbus::BusKind::Pci => super::pci::probe_sp5100(env.pci_fn(dev)?, dev),
+        #[cfg(any(feature = "wdt-sp5100", feature = "wdt-i6300esb", feature = "wdt-itco"))]
+        hwbus::BusKind::Pci => super::pci::probe_wdt(env.pci_fn(dev)?, dev),
         _ => {
             let _ = env;
             super::hwbus::attach_wdt(dev)
         }
     }
 }
-#[cfg(any(feature = "starfive", feature = "wdt-sbsa", feature = "wdt-sp5100"))]
+#[cfg(any(feature = "starfive", feature = "wdt-sbsa", feature = "wdt-sp5100", feature = "wdt-i6300esb", feature = "wdt-itco"))]
 const WDT: Ops<Kernel> = bring_up(wdt_probe);
 
 // arch-only: the BCM2835 PM block is the Raspberry Pis', and the Pis are aarch64.

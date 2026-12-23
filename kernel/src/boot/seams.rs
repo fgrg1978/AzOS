@@ -6,25 +6,32 @@
 use crate::*;
 
 /// Embedded so the kernel image's signature covers it.
-#[cfg(all(feature = "personality-linux-runtime", target_arch = "riscv64"))]
-static LINUX_RUNTIME_ELF: &[u8] = include_bytes!(concat!(env!("AZOS_OUT"), "/build/linux_rt.elf"));
-#[cfg(all(feature = "personality-linux-runtime", target_arch = "aarch64"))]
-static LINUX_RUNTIME_ELF: &[u8] = include_bytes!(concat!(env!("AZOS_OUT"), "/build/aarch64/linux_rt.elf"));
-#[cfg(all(feature = "personality-linux-runtime", target_arch = "x86_64"))]
-static LINUX_RUNTIME_ELF: &[u8] = include_bytes!(concat!(env!("AZOS_OUT"), "/build/x86_64/linux_rt.elf"));
-#[cfg(all(feature = "personality-linux-runtime", not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64"))))]
-compile_error!("Kconfig PERSONALITY_LINUX_RUNTIME hosts the Linux personality on riscv64, aarch64 and x86_64 only");
+#[cfg(feature = "personality-linux-runtime")]
+static LINUX_RUNTIME_ELF: &[u8] = include_bytes!(env!("AZOS_LINUX_RUNTIME_ELF"));
 
 /// The Linux vDSO object of this ISA (`userspace/services/lxvdso`), embedded so the kernel image's signature covers it.
-#[cfg(all(feature = "personality-linux", target_arch = "riscv64"))]
-static LINUX_VDSO_SO: &[u8] = include_bytes!(concat!(env!("AZOS_OUT"), "/build/linux-vdso-riscv64.so"));
-#[cfg(all(feature = "personality-linux", target_arch = "aarch64"))]
-static LINUX_VDSO_SO: &[u8] = include_bytes!(concat!(env!("AZOS_OUT"), "/build/aarch64/linux-vdso-aarch64.so"));
-#[cfg(all(feature = "personality-linux", target_arch = "x86_64"))]
-static LINUX_VDSO_SO: &[u8] = include_bytes!(concat!(env!("AZOS_OUT"), "/build/x86_64/linux-vdso-x86_64.so"));
+#[cfg(feature = "personality-linux")]
+static LINUX_VDSO_SO: &[u8] = include_bytes!(env!("AZOS_LINUX_VDSO_SO"));
+
+/// `e_machine` of an ELF image (bytes 18..20, little endian).
+#[cfg(any(feature = "personality-linux", feature = "personality-linux-runtime"))]
+const fn elf_machine(image: &[u8]) -> u16 {
+    u16::from_le_bytes([image[18], image[19]])
+}
+
+#[cfg(feature = "personality-linux-runtime")]
+const _: () = assert!(
+    elf_machine(LINUX_RUNTIME_ELF) == <azos_arch::ArchImpl as azos_arch::ArchPlatform>::ELF_MACHINE,
+    "the embedded Linux runtime is not an object of this ISA"
+);
+#[cfg(feature = "personality-linux")]
+const _: () = assert!(
+    elf_machine(LINUX_VDSO_SO) == <azos_arch::ArchImpl as azos_arch::ArchPlatform>::ELF_MACHINE,
+    "the embedded Linux vDSO is not an object of this ISA"
+);
 
 /// Ring 3 maps this read-only at `VDSO_USER_BASE`. `timebase_hz` is Kconfig `TIMER_FREQ`.
-/// `VDSO_FLAG_RDTIME_NATIVE`: riscv64 after the boot hart's `time` probe. x86_64 and aarch64 publish `counter_scale` for `rdtsc` or `cntvct_el0`.
+/// `counter_scale` is `None` where ring 3 must not read the counter (riscv64: the boot hart's `time` read trapped; x86_64: the TSC is not the clock).
 pub(crate) fn install_vdso(timebase_hz: u64, counter_scale: Option<(u64, u64, u64)>) {
     {
         // Exercise a publication before the page exists, without crediting input.
@@ -42,29 +49,22 @@ pub(crate) fn install_vdso(timebase_hz: u64, counter_scale: Option<(u64, u64, u6
         azos_mm::vdso::code_page_init(&azos_linux_abi::signal::RV_SIGRETURN_CODE);
         // `spawn` and `execve` map this into every Linux process and name it in `AT_SYSINFO_EHDR`.
         #[cfg(feature = "personality-linux")]
-        azos_sched::linux_vdso::set_image(LINUX_VDSO_SO);
+        super::sched::seal_vdso(LINUX_VDSO_SO);
         #[cfg(not(feature = "personality-linux"))]
         azos_mm::vdso::code_page_init(&[]);
         if azos_limits::SYSCALL_VDSO_ONLY {
             azos_mm::vdso::vdso_set_flags(azos_abi::vdso::VDSO_FLAG_SYSCALL_VDSO_ONLY);
         }
         azos_mm::vdso::vdso_set_timebase(timebase_hz);
-        // Ring 3 reads `time` itself when the boot hart's read did not trap. `vdso-force-syscall` keeps the trap.
         #[cfg(all(not(feature = "vdso-force-syscall"), target_arch = "riscv64"))]
-        {
-            let readable = azos_arch::cpu::time_readable();
-            if readable {
-                azos_mm::vdso::vdso_set_flags(azos_mm::vdso::VDSO_FLAG_RDTIME_NATIVE);
-            }
-            kprintln!("[VDSO] rdtime from U-mode: {} (trap-probe)", if readable { "yes" } else { "no, DOMAIN_UPTIME" });
-        }
-        // x86 TSC and aarch64 cntvct run at another rate. Ring 3 applies this conversion.
+        kprintln!("[VDSO] rdtime from U-mode: {} (trap-probe)", if counter_scale.is_some() { "yes" } else { "no, DOMAIN_UPTIME" });
         if let Some((counter_base, ticks_base, mult)) = counter_scale {
             azos_mm::vdso::vdso_set_counter_scale(counter_base, ticks_base, mult);
-            azos_mm::vdso::vdso_set_flags(azos_mm::vdso::VDSO_FLAG_RDTIME_NATIVE);
+            azos_mm::vdso::vdso_set_flags(azos_abi::vdso::VDSO_FLAG_RDTIME_NATIVE);
         }
         let hwcap = detect_hwcap();
         azos_mm::vdso::vdso_set_hwcap(hwcap);
+        azos_mm::vdso::vdso_publish_cpus();
         kprintln!("[VDSO] Shared timing page ready at user VA {:#x}", azos_mm::vdso::VDSO_USER_BASE);
         print_hwcap(hwcap);
         select_sha256(hwcap);
@@ -167,7 +167,14 @@ pub(crate) fn sha256_follows(bit: u64) -> bool {
     }
 }
 
-/// From the ID registers, CPUID or the device tree, never from build flags. An extension ring 3 must have switched on is published only then. riscv64 V needs `rvv`.
+/// What the CPU has and the kernel never switches on for ring 3, so a set bit would promise an instruction that faults. riscv64 V needs U-mode `sstatus.VS`, x86 CET needs `IA32_U_CET`. Each leaves this mask in the change that makes ring 3 able to use it.
+const RING3_OFF: u64 = match super::isa::ISA_CODE {
+    super::isa::ISA_RISCV64 => azos_abi::vdso::HWCAP_RV_V,
+    super::isa::ISA_X86_64 => azos_abi::vdso::HWCAP_X86_CET_IBT | azos_abi::vdso::HWCAP_X86_CET_SHSTK,
+    _ => 0,
+};
+
+/// From the ID registers, CPUID or the device tree, never from build flags. An extension ring 3 must have switched on is published only then ([`RING3_OFF`] holds the ones nothing switches on).
 /// Under `hwcap-clear-canary` the bits lxbase.ko keys its CRC path on are cleared.
 pub(crate) fn detect_hwcap() -> u64 {
     // Each ISA numbers its bits from 0 and imports only its own table.
@@ -222,11 +229,10 @@ pub(crate) fn detect_hwcap() -> u64 {
     };
     #[cfg(target_arch = "riscv64")]
     let h = {
-        use azos_abi::vdso::{HWCAP_RV_V, HWCAP_RV_ZBB};
+        use azos_abi::vdso::HWCAP_RV_ZBB;
         let h = DTB_HWCAP.load(core::sync::atomic::Ordering::Acquire);
         // As if the device tree's cpu@0 spoke for every CPU.
-        let h = if canary!("asym-hwcap-boot-only") { h | HWCAP_RV_ZBB } else { h };
-        if cfg!(feature = "rvv") { h } else { h & !HWCAP_RV_V }
+        if canary!("asym-hwcap-boot-only") { h | HWCAP_RV_ZBB } else { h }
     };
     #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "x86_64")))]
     let h = 0u64;
@@ -236,7 +242,7 @@ pub(crate) fn detect_hwcap() -> u64 {
     #[cfg(all(feature = "hwcap-clear-canary", target_arch = "riscv64"))]
     let h = h & !azos_abi::vdso::HWCAP_RV_ZBC;
     // Ring 3's PMU counters, when the probe found them and the kernel opened them.
-    h | pmu_hwcap()
+    (h & !RING3_OFF) | pmu_hwcap()
 }
 
 /// What the probe found, then a self-test of mispredicted branches. A counter that reads 0 on hardware means the event selector or the firmware grant is wrong. QEMU TCG is expected to read 0.
@@ -394,9 +400,15 @@ pub(crate) static FD_TABLE_ADDR: core::sync::atomic::AtomicUsize =
 pub(crate) fn install_ring3_seams() {
     // Without a registered place no microphone or camera opens: the console is the indicator.
     azos_devhost::effect::set_indicator(azos_devhost::effect::console_indicator);
+    azos_devhost::motor_commander::set_on_lost(super::sched::commander_lost);
     // A hosted op's refusal is recorded by the dispatcher's recorder. The device hosts below it cannot name that.
     azos_devhost::denial::set_sink(azos_syscall::handlers::note_typed_denial_recorded);
     azos_devhost::denial::set_untyped_sink(azos_syscall::handlers::record_cap_denial);
+    // A periodic actuator row that stops writing is driven to its safe state by the system watchdog's pass.
+    static STALE_CLOCK: azos_devhost::bus_stale::Clock =
+        azos_devhost::bus_stale::Clock { now: azos_time::now, ticks_per_second: azos_time::TIMER_FREQ };
+    azos_devhost::bus_stale::set_clock(&STALE_CLOCK);
+    azos_actuation::sys_wdt::set_stale_output_hooks(azos_devhost::bus_stale::due, azos_devhost::bus_stale::apply);
     azos_fs::init();
     kprintln!("[FS] tmpfs mounted at / and /tmp");
 
@@ -408,15 +420,29 @@ pub(crate) fn install_ring3_seams() {
         static KERNEL_FD_TABLE: azos_sync::kmutex::Mutex<azos_fs::FdTable> =
             azos_sync::kmutex::Mutex::new(azos_fs::FdTable::new());
 
-        /// The owner is the process (`current_proc_tid`). Kernel callers pass (`current_user_pt() == 0`). `FD_NO_OWNER` matches no ring-3 tid.
+        /// A use of a file that closed: the table, or this.
+        const STALE: i64 = azos_abi::error::Status::CapStale.to_syscall_ret();
+
+        /// The table locked, and the descriptor `file` names in it. `None` once it closed: whoever holds a live reference may use it.
         #[inline]
-        fn fd_caller_may_use(t: &azos_fs::FdTable, fd: i32) -> bool {
-            azos_syscall::file_ops::fd_access_allowed(
-                azos_fs::fd_owner(t, fd),
-                azos_sched::current_proc_tid(),
-                azos_sched::current_user_pt() == 0,
-                azos_fs::FD_NO_OWNER,
-            )
+        fn fd_open(file: i32) -> Option<(azos_sync::kmutex::MutexGuard<'static, azos_fs::FdTable>, i32)> {
+            let t = KERNEL_FD_TABLE.lock();
+            let fd = azos_fs::fd_live(&*t, file)?;
+            Some((t, fd))
+        }
+
+        const FULL: i64 = azos_fs::FsErr::TableFull.errno();
+
+        /// The reference to the descriptor `take` allocates for the caller, its quota counted under the same lock, or `TableFull`.
+        fn fd_claim(take: &mut dyn FnMut(&mut azos_fs::FdTable) -> i32) -> i64 {
+            let (mut t, got) = super::fd_claim::fd_claim_in(&|| KERNEL_FD_TABLE.lock(), &fd_quota_available, take);
+            let Some(fd) = got else { return FULL };
+            // The filesystem does not know who is running. A kernel opener keeps `FD_NO_OWNER`.
+            let tid = azos_sched::current_proc_tid();
+            if tid != azos_fs::FD_NO_OWNER && tid != u32::MAX {
+                azos_fs::fd_set_owner(&mut *t, fd, tid);
+            }
+            i64::from(azos_fs::fd_ref(&*t, fd))
         }
 
         /// Kernel descriptors carry `FD_NO_OWNER` and are not reclaimed, so a quota on them would bound the kernel against itself.
@@ -453,56 +479,40 @@ pub(crate) fn install_ring3_seams() {
             }
         }
 
-        /// A streaming file transfers with the table released, under its position lock. A copy stays under the lock.
+        /// A streaming file transfers with the table released, under its position lock. A copy stays under the lock, and waits for a run in progress on its description.
         fn fd_transfer(
-            mut t: azos_sync::kmutex::MutexGuard<'_, azos_fs::FdTable>,
-            fd: i32, write: bool, buf: *mut u8, len: usize,
+            t: azos_sync::kmutex::MutexGuard<'_, azos_fs::FdTable>,
+            fd: i32, place: azos_abi::fs::Place, write: bool, buf: *mut u8, len: usize,
         ) -> i64 {
-            if !azos_fs::fd_streams(&t, fd) {
-                return if write {
-                    azos_fs::vfs_write(&mut *t, fd, buf as *const u8, len)
-                } else {
-                    azos_fs::vfs_read(&mut *t, fd, buf, len)
-                } as i64;
+            azos_fs::fd_transfer(
+                t, &|f: &mut dyn FnMut(&mut azos_fs::FdTable)| f(&mut *KERNEL_FD_TABLE.lock()),
+                fd_canary_hold, fd, place, write, buf, len)
+        }
+
+        const HASH_RUN: usize = 16 * 1024;
+
+        /// All of the file, or 0. A prefix would be exec'd as a truncated ELF. A file of exactly `dst.len()` is refused too.
+        fn whole_or_nothing(path: &[u8], dst: &mut [u8], run: usize, sink: &mut dyn FnMut(&[u8])) -> usize {
+            match azos_fs::vfs_read_whole(path, dst, run, sink) {
+                azos_fs::WholeFile::Read(n) if n < dst.len() => n,
+                _ => 0,
             }
-            drop(t);
-            azos_fs::fd_stream_transfer(
-                &|f: &mut dyn FnMut(&mut azos_fs::FdTable)| f(&mut *KERNEL_FD_TABLE.lock()),
-                fd_canary_hold, fd, write, buf, len)
         }
 
         impl azos_syscall::file_ops::FileOps for KernelFileOps {
-            fn open_at(&self, root: &[u8], rel: &[u8], flags: azos_abi::fs::OpenFlags) -> i64 {
+            fn open_at(&self, root: &[u8], path: &[u8], flags: azos_abi::fs::OpenFlags) -> i64 {
                 // Again under the lock that allocates the slot.
-                if !fd_quota_available(&KERNEL_FD_TABLE.lock()) { return -1; }
+                if !fd_quota_available(&KERNEL_FD_TABLE.lock()) { return FULL; }
                 // Device access runs on a scratch table with `KERNEL_FD_TABLE` released. The descriptor moves in under the lock.
                 let mut scratch = azos_fs::ScratchFds::new();
-                let sfd = {
+                let opened = {
                     let _c = fd_canary_hold();
-                    azos_fs::vfs::vfs_open_at(&mut scratch, root, rel, azos_fs::vfs::native_open_word(flags))
+                    azos_fs::vfs_open_beneath(&mut scratch, root, path, azos_fs::vfs::native_open_word(flags))
                 };
-                if sfd < 0 { return -1; }
-                let mut t = KERNEL_FD_TABLE.lock();
-                // Under the allocating lock. Counting first would let two threads of one task both pass.
-                if !fd_quota_available(&t) {
-                    drop(t);
-                    azos_fs::fd_free(&mut scratch, sfd);
-                    return -1;
-                }
-                let fd = azos_fs::fd_adopt(&mut *t, &mut scratch, sfd);
-                if fd < 0 {
-                    drop(t);
-                    azos_fs::fd_free(&mut scratch, sfd);
-                    return -1;
-                }
-                // Under the lock that allocated the slot. The filesystem does not know who is running. A kernel opener keeps `FD_NO_OWNER`.
-                if fd >= 0 {
-                    let tid = azos_sched::current_proc_tid();
-                    if tid != azos_fs::FD_NO_OWNER && tid != u32::MAX {
-                        azos_fs::fd_set_owner(&mut *t, fd, tid);
-                    }
-                }
-                fd as i64
+                let sfd = match opened { Ok(sfd) => sfd, Err(e) => return e.errno() };
+                let file = fd_claim(&mut |t| azos_fs::fd_adopt(t, &mut scratch, sfd));
+                if file < 0 { azos_fs::fd_free(&mut scratch, sfd); }
+                file
             }
             fn release_all(&self, tid: u32) -> usize {
                 // Closed, not freed raw: the bytes sit in the inode until `vfs_close` flushes them.
@@ -522,169 +532,73 @@ pub(crate) fn install_ring3_seams() {
                 }
                 closed + azos_fs::fd_release_owned(&mut *KERNEL_FD_TABLE.lock(), tid)
             }
-            fn set_owner(&self, fd: i32, from: u32, to: u32) -> i64 {
-                let mut t = KERNEL_FD_TABLE.lock();
-                if from == azos_fs::FD_NO_OWNER || to == azos_fs::FD_NO_OWNER
-                    || azos_fs::fd_owner(&t, fd) != Some(from)
-                    || azos_fs::fd_count_owned(&t, to) >= azos_fs::FDS_PER_TASK
-                {
-                    return -1;
+            fn set_owner(&self, file: i32, from: u32, to: u32) -> i64 {
+                match self.restamp(file, from, to) {
+                    Ok(()) => 0,
+                    Err(azos_caps::cap::CapError::Stale) => STALE,
+                    Err(_) => -1,
                 }
-                azos_fs::fd_set_owner(&mut *t, fd, to);
-                0
             }
-            fn close(&self, fd: i32) -> i64 {
-                let t = KERNEL_FD_TABLE.lock();
-                if !fd_caller_may_use(&t, fd) { return -1; }
+            fn restamp(&self, file: i32, from: u32, to: u32) -> Result<(), azos_caps::cap::CapError> {
+                use azos_caps::cap::CapError;
+                match azos_fs::fd_restamp(&mut *KERNEL_FD_TABLE.lock(), file, from, to) {
+                    azos_fs::Restamp::Moved => Ok(()),
+                    azos_fs::Restamp::Closed => Err(CapError::Stale),
+                    azos_fs::Restamp::NotOwned => Err(CapError::MissingPerms),
+                    azos_fs::Restamp::OverQuota => Err(CapError::NoSpace),
+                }
+            }
+            fn close(&self, file: i32) -> i64 {
+                let Some((t, fd)) = fd_open(file) else { return STALE };
                 fd_close_unlocked(t, fd) as i64
             }
-            fn read(&self, fd: i32, dst: &mut [u8]) -> i64 {
-                let t = KERNEL_FD_TABLE.lock();
-                if !fd_caller_may_use(&t, fd) { return -1; }
-                fd_transfer(t, fd, false, dst.as_mut_ptr(), dst.len())
+            fn read(&self, file: i32, place: azos_abi::fs::Place, dst: &mut [u8]) -> i64 {
+                let Some((t, fd)) = fd_open(file) else { return STALE };
+                fd_transfer(t, fd, place, false, dst.as_mut_ptr(), dst.len())
             }
-            fn write(&self, fd: i32, src: &[u8]) -> i64 {
-                let t = KERNEL_FD_TABLE.lock();
-                if !fd_caller_may_use(&t, fd) { return -1; }
-                fd_transfer(t, fd, true, src.as_ptr() as *mut u8, src.len())
+            fn write(&self, file: i32, place: azos_abi::fs::Place, src: &[u8]) -> i64 {
+                let Some((t, fd)) = fd_open(file) else { return STALE };
+                fd_transfer(t, fd, place, true, src.as_ptr() as *mut u8, src.len())
             }
-            // On behalf of `tid` (the io_ring owner, from the SQ poller): the
-            // owner stamp, under the same lock as the transfer.
-            fn read_as(&self, tid: u32, fd: i32, dst: &mut [u8]) -> i64 {
-                let t = KERNEL_FD_TABLE.lock();
-                if !azos_syscall::file_ops::fd_owned_by(
-                    azos_fs::fd_owner(&t, fd), tid, azos_fs::FD_NO_OWNER) {
-                    return -1;
-                }
-                fd_transfer(t, fd, false, dst.as_mut_ptr(), dst.len())
+            fn transfer_run(
+                &self, file: i32, place: azos_abi::fs::Place, write: bool, total: usize,
+                direct: Option<&mut dyn azos_common::caller_mem::CallerMem>, bounce: &mut [u8],
+                proceed: &mut dyn FnMut() -> bool, step: &mut dyn FnMut(&mut [u8]) -> usize,
+            ) -> i64 {
+                let Some((table, fd)) = fd_open(file) else { return STALE };
+                azos_fs::fd_transfer_run(table,
+                    &|f: &mut dyn FnMut(&mut azos_fs::FdTable)| f(&mut *KERNEL_FD_TABLE.lock()),
+                    fd_canary_hold, fd, place, write, total, direct, bounce, proceed, step)
             }
-            fn write_as(&self, tid: u32, fd: i32, src: &[u8]) -> i64 {
-                let t = KERNEL_FD_TABLE.lock();
-                if !azos_syscall::file_ops::fd_owned_by(
-                    azos_fs::fd_owner(&t, fd), tid, azos_fs::FD_NO_OWNER) {
-                    return -1;
-                }
-                fd_transfer(t, fd, true, src.as_ptr() as *mut u8, src.len())
-            }
-            fn lseek(&self, fd: i32, offset: i64, whence: i32) -> i64 {
-                let mut t = KERNEL_FD_TABLE.lock();
-                if !fd_caller_may_use(&t, fd) { return -1; }
-                azos_fs::vfs_lseek(&mut *t, fd, offset, whence)
-            }
-            fn dup(&self, fd: i32) -> i64 {
-                let mut t = KERNEL_FD_TABLE.lock();
-                if !fd_caller_may_use(&t, fd) { return -1; }
+            fn dup(&self, file: i32) -> i64 {
+                if fd_open(file).is_none() { return STALE; }
                 // A dup allocates a slot. Charging only `open` would put the table one `dup` loop away.
-                if !fd_quota_available(&t) { return -1; }
-                let new_fd = azos_fs::fd_dup(&mut *t, fd);
-                // A duplicate inherits the owner. If the copy ever narrows, an ownerless duplicate would be reachable by everyone.
-                if new_fd >= 0 {
-                    let tid = azos_sched::current_proc_tid();
-                    if tid != azos_fs::FD_NO_OWNER && tid != u32::MAX {
-                        azos_fs::fd_set_owner(&mut *t, new_fd, tid);
-                    }
-                }
-                new_fd as i64
+                fd_claim(&mut |t| azos_fs::fd_live(t, file).map_or(-1, |fd| azos_fs::fd_dup(t, fd)))
             }
             fn mkdir(&self, root: &[u8], path: &[u8]) -> i64 {
-                match azos_fs::vfs::vfs_mkdir_beneath(root, path) { Ok(()) => 0, Err(e) => fs_errno(e) }
+                match azos_fs::vfs::vfs_mkdir_beneath(root, path) { Ok(()) => 0, Err(e) => e.errno() }
             }
             fn unlink(&self, root: &[u8], path: &[u8]) -> i64 {
-                match azos_fs::vfs::vfs_unlink_beneath(root, path) { Ok(()) => 0, Err(e) => fs_errno(e) }
+                match azos_fs::vfs::vfs_unlink_beneath(root, path) { Ok(()) => 0, Err(e) => e.errno() }
             }
-            fn readdir(&self, path: &[u8], index: u32) -> Option<([u8; azos_abi::syscall_nr::READDIR_NAME_BYTES], u32, bool)> {
-                self.readdir_beneath(azos_fs::vfs::ROOT_DIR, path, index).ok()?
-            }
-            fn readdir_beneath(&self, root: &[u8], path: &[u8], index: u32) -> Result<Option<([u8; azos_abi::syscall_nr::READDIR_NAME_BYTES], u32, bool)>, i64> {
-                // The cookie is opaque, so the `index`-th entry is reached by
-                // walking from the last stop of this directory, else the start.
-                static CURSOR: azos_sync::SpinLock<azos_fs::dir_cursor::DirCursor> =
-                    azos_sync::SpinLock::new(azos_fs::dir_cursor::DirCursor::new());
-                let key = azos_fs::dir_cursor::DirCursor::key(root, path);
-                let (mut at, mut cookie) = CURSOR.lock().resume(key, index);
-                let mut ent = azos_fs::DirEnt::new();
-                let step = |cookie: u64, ent: &mut azos_fs::DirEnt| {
-                    azos_fs::vfs::vfs_readdir_beneath(root, path, cookie, ent).map_err(fs_errno)
-                };
-                while at < index {
-                    match step(cookie, &mut ent) {
-                        Ok(Some(next)) => cookie = next,
-                        other => {
-                            CURSOR.lock().clear();
-                            return other.map(|_| None);
-                        }
-                    }
-                    at += 1;
-                }
-                match step(cookie, &mut ent) {
-                    Ok(Some(next)) => CURSOR.lock().note(key, index + 1, next),
-                    other => {
-                        CURSOR.lock().clear();
-                        return other.map(|_| None);
-                    }
-                }
-                // A name that does not fit fills the whole buffer with no NUL: the
-                // caller can tell it was cut.
-                let mut name = [0u8; azos_abi::syscall_nr::READDIR_NAME_BYTES];
-                let n = ent.name().len().min(name.len());
-                name[..n].copy_from_slice(&ent.name()[..n]);
-                Ok(Some((name, ent.size.min(u32::MAX as u64) as u32, ent.is_dir)))
+            fn list(
+                &self, root: &[u8], path: &[u8], cookie: u64,
+                each: &mut dyn FnMut(&azos_abi::fs::DirItem<'_>) -> bool,
+            ) -> Result<bool, i64> {
+                use azos_abi::fs::{DirItem, NodeKind};
+                azos_fs::vfs::vfs_readdir_each(root, path, cookie, &mut |e, next| {
+                    let kind = if e.is_dir { NodeKind::Dir } else { NodeKind::File };
+                    each(&DirItem { next, size: e.size, kind, name: e.name() })
+                })
+                .map_err(azos_fs::FsErr::errno)
             }
             fn read_whole(&self, path: &[u8], dst: &mut [u8]) -> usize {
-                // Never handed out, so it must not take a real slot. A copy of the table was 8 KiB and overran the frame budget.
-                let mut table = azos_fs::ScratchFds::new();
-                let fd = azos_fs::vfs_open(&mut table, path, azos_fs::O_RDONLY);
-                if fd < 0 { return 0; }
-                let mut total = 0usize;
-                loop {
-                    // The remaining-space clamp is what makes the cap real.
-                    let want = dst.len().saturating_sub(total);
-                    if want == 0 {
-                        // No prefix: the caller would exec it as a truncated ELF. A file of exactly `dst.len()` is refused too.
-                        azos_fs::vfs_close(&mut table, fd);
-                        return 0;
-                    }
-                    let n = azos_fs::vfs_read(
-                        &mut table, fd,
-                        unsafe { dst.as_mut_ptr().add(total) },
-                        want,
-                    );
-                    if n <= 0 { break; }
-                    // A driver returning more than `want` must not walk `total` past the buffer.
-                    total = total.saturating_add((n as usize).min(want)).min(dst.len());
-                }
-                azos_fs::vfs_close(&mut table, fd);
-                total
+                whole_or_nothing(path, dst, usize::MAX, &mut |_| {})
             }
 
             /// Runs of at most [`HASH_RUN`] bytes, each handed to `sink` as soon as it is in `dst`.
             fn read_whole_with(&self, path: &[u8], dst: &mut [u8], sink: &mut dyn FnMut(&[u8])) -> usize {
-                const HASH_RUN: usize = 16 * 1024;
-                let mut table = azos_fs::ScratchFds::new();
-                let fd = azos_fs::vfs_open(&mut table, path, azos_fs::O_RDONLY);
-                if fd < 0 { return 0; }
-                let mut total = 0usize;
-                loop {
-                    let room = dst.len().saturating_sub(total);
-                    if room == 0 {
-                        // Same refusal as `read_whole`: no prefix of a file
-                        // that does not fit.
-                        azos_fs::vfs_close(&mut table, fd);
-                        return 0;
-                    }
-                    let want = room.min(HASH_RUN);
-                    let n = azos_fs::vfs_read(
-                        &mut table, fd,
-                        unsafe { dst.as_mut_ptr().add(total) },
-                        want,
-                    );
-                    if n <= 0 { break; }
-                    let n = (n as usize).min(want);
-                    sink(&dst[total..total + n]);
-                    total += n;
-                }
-                azos_fs::vfs_close(&mut table, fd);
-                total
+                whole_or_nothing(path, dst, HASH_RUN, sink)
             }
 
             fn content_stamp(&self, path: &[u8]) -> Option<azos_syscall::file_ops::ContentStamp> {
@@ -699,25 +613,23 @@ pub(crate) fn install_ring3_seams() {
                 self.stat_beneath(azos_fs::vfs::ROOT_DIR, path)
             }
             fn stat_beneath(&self, root: &[u8], path: &[u8]) -> Result<azos_abi::fs::Stat, i64> {
-                azos_fs::vfs::vfs_stat_beneath(root, path).map(|st| st.native()).map_err(fs_errno)
+                azos_fs::vfs::vfs_stat_beneath(root, path).map(|st| st.native()).map_err(azos_fs::FsErr::errno)
             }
-
-            // `fs_errno` is the one `FsErr` to errno table.
 
             fn rmdir(&self, root: &[u8], path: &[u8]) -> i64 {
-                match azos_fs::vfs::vfs_rmdir_beneath(root, path) { Ok(()) => 0, Err(e) => fs_errno(e) }
+                match azos_fs::vfs::vfs_rmdir_beneath(root, path) { Ok(()) => 0, Err(e) => e.errno() }
             }
-            fn rename(&self, root: &[u8], from: &[u8], to: &[u8]) -> i64 {
-                match azos_fs::vfs::vfs_rename_beneath(root, from, to) { Ok(()) => 0, Err(e) => fs_errno(e) }
+            fn rename_as(&self, root: &[u8], from: &[u8], to: &[u8], mode: azos_abi::fs::RenameMode) -> i64 {
+                match azos_fs::vfs::vfs_rename_as(root, from, to, mode) { Ok(()) => 0, Err(e) => e.errno() }
+            }
+            fn set_times(&self, root: &[u8], path: &[u8], atime: Option<u64>, mtime: Option<u64>) -> i64 {
+                match azos_fs::vfs::vfs_set_times_beneath(root, path, atime, mtime) { Ok(()) => 0, Err(e) => e.errno() }
             }
             fn truncate(&self, root: &[u8], path: &[u8], len: u64) -> i64 {
-                match azos_fs::vfs::vfs_truncate_beneath(root, path, len) { Ok(()) => 0, Err(e) => fs_errno(e) }
+                match azos_fs::vfs::vfs_truncate_beneath(root, path, len) { Ok(()) => 0, Err(e) => e.errno() }
             }
-            fn fsync(&self, fd: i32) -> i64 {
-                let t = KERNEL_FD_TABLE.lock();
-                if !fd_caller_may_use(&t, fd) {
-                    return azos_abi::error::Status::BadHandle.to_syscall_ret();
-                }
+            fn fsync(&self, file: i32) -> i64 {
+                let Some((t, fd)) = fd_open(file) else { return STALE };
                 // The write and the sync stay outside the table lock, on a copy of a dirty proxy.
                 let work = azos_fs::fd_fsync_begin(&t, fd);
                 drop(t);
@@ -725,35 +637,40 @@ pub(crate) fn install_ring3_seams() {
                     let _c = fd_canary_hold();
                     azos_fs::fd_fsync_finish(w)
                 });
-                match r { Ok(()) => 0, Err(e) => fs_errno(e) }
+                match r { Ok(()) => 0, Err(e) => e.errno() }
             }
-            fn map_source(&self, fd: i32) -> Option<azos_syscall::file_ops::FileMapSource> {
-                let t = KERNEL_FD_TABLE.lock();
-                if !fd_caller_may_use(&t, fd) {
-                    return None;
-                }
+            fn stat_file(&self, file: i32) -> Result<azos_abi::fs::Stat, i64> {
+                let open = fd_open(file).and_then(|(t, fd)| azos_fs::fd_open_file(&t, fd)).ok_or(STALE)?;
+                open.stat().map(|st| st.native()).map_err(azos_fs::FsErr::errno)
+            }
+            fn open_mode(&self, file: i32) -> Option<(u64, bool)> {
+                let (t, fd) = fd_open(file)?;
+                Some((azos_fs::fd_open_id(&t, fd)?, azos_fs::fd_open_file(&t, fd)?.only_adds()))
+            }
+            fn truncate_file(&self, file: i32, len: u64) -> i64 {
+                let Some(open) = fd_open(file).and_then(|(t, fd)| azos_fs::fd_open_file(&t, fd)) else { return STALE };
+                match open.set_size(len) { Ok(()) => 0, Err(e) => e.errno() }
+            }
+            fn map_source(&self, file: i32) -> Option<azos_syscall::file_ops::FileMapSource> {
+                let (t, fd) = fd_open(file)?;
                 let s = azos_fs::page_source(&*t, fd)?;
                 Some(azos_syscall::file_ops::FileMapSource {
                     backing: s.backing, key: s.key, size: s.size, writable: s.writable,
                 })
             }
-            fn fsync_request_as(&self, tid: u32, fd: i32) -> Result<u64, i64> {
+            fn fsync_request(&self, file: i32) -> Result<u64, i64> {
                 let backend = {
-                    let t = KERNEL_FD_TABLE.lock();
-                    if !azos_syscall::file_ops::fd_owned_by(
-                        azos_fs::fd_owner(&t, fd), tid, azos_fs::FD_NO_OWNER) {
-                        return Err(azos_abi::error::Status::BadHandle.to_syscall_ret());
-                    }
+                    let (t, fd) = fd_open(file).ok_or(STALE)?;
                     azos_fs::fd_file_backing(&t, fd).and_then(|(b, _)| b.fs)
                 };
                 // The submitter waits for the device (ktest `ioring_fsync_completes_after_flush`).
                 if canary!("ioring-fsync-inline") {
-                    return match self.fsync(fd) { 0 => Ok(0), e => Err(e) };
+                    return match self.fsync(file) { 0 => Ok(0), e => Err(e) };
                 }
                 // Asked outside the table lock. A backend with no ticketed flush is made durable here. `fsync_done` reads only FAT32 tickets.
                 match backend.and_then(|b| b.flush_request()) {
                     Some(ticket) => Ok(ticket),
-                    None => match self.fsync(fd) { 0 => Ok(0), e => Err(e) },
+                    None => match self.fsync(file) { 0 => Ok(0), e => Err(e) },
                 }
             }
             fn fsync_done(&self, ticket: u64) -> Option<i64> {
@@ -795,7 +712,7 @@ pub(crate) fn install_ring3_seams() {
                 self.statfs_beneath(azos_fs::vfs::ROOT_DIR, path)
             }
             fn statfs_beneath(&self, root: &[u8], path: &[u8]) -> Result<azos_syscall::file_ops::StatFsOut, i64> {
-                let st = azos_fs::vfs::vfs_statfs_beneath(root, path).map_err(fs_errno)?;
+                let st = azos_fs::vfs::vfs_statfs_beneath(root, path).map_err(azos_fs::FsErr::errno)?;
                 Ok(azos_syscall::file_ops::StatFsOut {
                     fs_type: st.fs_type, block_size: st.block_size, blocks: st.blocks,
                     blocks_free: st.blocks_free, files: st.files, files_free: st.files_free,
@@ -804,47 +721,42 @@ pub(crate) fn install_ring3_seams() {
             }
         }
 
-        /// The errno a VFS failure returns to ring 3.
-        fn fs_errno(e: azos_fs::FsErr) -> i64 {
-            use azos_abi::error::Status;
-            use azos_fs::FsErr as F;
-            match e {
-                F::Unsupported => Status::Unsupported,
-                F::NotFound => Status::NotFound,
-                F::Exists => Status::Exists,
-                F::NotEmpty => Status::NotEmpty,
-                F::NotDir => Status::NotDir,
-                F::IsDir => Status::IsDir,
-                F::NoSpace => Status::NoSpace,
-                F::Io => Status::Io,
-                F::Invalid => Status::Invalid,
-                F::NameTooLong => Status::NameTooLong,
-                F::Busy => Status::Busy,
-                F::ReadOnly => Status::ReadOnly,
-                F::Denied => Status::Denied,
-                F::Stale => Status::CapStale,
-            }
-            .to_syscall_ret()
-        }
-
         static KERNEL_FILE_OPS: KernelFileOps = KernelFileOps;
         azos_syscall::file_ops::set_file_ops(&KERNEL_FILE_OPS);
 
-        // After the filesystems and the boot disk. A USB disk first, the TPM last.
-        fn orderly_devices_down() {
+        // After the filesystems and the boot disk. A USB disk first, then the TPM. The watchdog guards all of it. From its last line nothing kicks
+        // it, so it ends a reset that hangs. A power-off stops it: a machine that was asked to stay off is not started again.
+        fn orderly_devices_down(power_off: bool) {
             #[cfg(feature = "usb-storage")]
             crate::boot::usb::storage_shutdown();
             #[cfg(feature = "tpm")]
             crate::boot::tpm::shutdown();
+            // What waits for the wire goes while the watchdog is still kicked.
+            azos_console::uart::console_flush_for_reboot();
+            let stopped_ms = azos_wdt::wdt_going_down(power_off && !canary!("power-off-wdt-armed"));
+            if stopped_ms != 0 {
+                kprintln!("[WDT] stopped before the power-off (it was armed for {} ms)", stopped_ms);
+            }
         }
         azos_syscall::handlers::set_orderly_devices_hook(orderly_devices_down);
+        fn power_off_refused() {
+            azos_records::kerr!("[ORDERLY] the firmware did not cut the power: actuators held, the watchdog ends this machine");
+            azos_wdt::wdt_power_off_refused();
+            azos_console::uart::console_flush_for_reboot();
+        }
+        azos_arch_api::power_refused::set_power_off_refused(power_off_refused);
         // An orderly reboot before the boot is confirmed voids the mark instead of counting as a crash, and leaves a fresh entropy seed.
-        fn orderly_power_off() {
+        fn orderly_power_off() -> bool {
+            if !azos_actuation::power_down::begin() {
+                azos_records::kwarn!("[ORDERLY] REFUSED: the vehicle is armed for flight, and falls if the kernel stops");
+                return false;
+            }
             // The security log's last seal, while logd can still write it.
             crate::boot::seclog::seal_at_power_off();
             #[cfg(feature = "boot-slots")]
             let _ = azos_ota::ota_void_unconfirmed_boot();
             crate::boot::entropy_seed_refresh_at_power_off();
+            true
         }
         azos_syscall::handlers::set_orderly_power_hook(orderly_power_off);
         // Signed by a module key. The topology and the update key never sign one.
@@ -862,7 +774,7 @@ pub(crate) fn install_ring3_seams() {
             }
             #[cfg(feature = "boot-slots")]
             fn az_raise_floor(name: &[u8], epoch: u32) -> bool {
-                azos_ota::ota_raise_mod_floor(name, epoch)
+                azos_ota::ota_admit_mod_floor(name, epoch)
             }
             #[cfg(not(feature = "boot-slots"))]
             fn az_floor(_: &[u8]) -> Option<u32> {
@@ -936,6 +848,10 @@ pub(crate) fn install_ring3_seams() {
     fn link_send_exempt(fd: i32) -> bool {
         azos_syscall::handlers::contained_send_exempt(fd as u64)
     }
+    fn arm_ring3_estop() {
+        use azos_syscall::handlers::{set_estop_handler, StopTaken};
+        set_estop_handler(|| StopTaken::of(azos_actuation::gate::ring3_estop().is_landing()));
+    }
     static ACTUATION_SEAMS: azos_actuation::gate::Seams = azos_actuation::gate::Seams {
         cap_deny: azos_syscall::handlers::set_cap_deny_recorder,
         cap_deny_typed: azos_syscall::handlers::set_cap_deny_typed_recorder,
@@ -945,7 +861,7 @@ pub(crate) fn install_ring3_seams() {
         exec_refused: azos_syscall::handlers::set_exec_refused_recorder,
         topo_class_refused: azos_syscall::topo_sched::set_refusal_recorder,
         donation_floored,
-        estop: azos_syscall::handlers::set_estop_handler,
+        arm_ring3_estop,
         link_send_exempt,
     };
     azos_actuation::gate::install(&ACTUATION_SEAMS);
@@ -954,8 +870,13 @@ pub(crate) fn install_ring3_seams() {
     azos_fs::set_delete_gate(azos_actuation::delete_gate);
     // An io_ring motor or PWM entry goes through the same halt rule.
     azos_ipc::io_ring::io_ring_register_ops(&azos_syscall::ioring_ops::KERNEL_IORING_OPS);
+    if !canary!("ring-child-end-silent") {
+        azos_sched::scheduler::set_child_ended_hook(azos_ipc::io_ring::io_ring_child_ended);
+    }
     // Registering starts nothing. A poller exists only for a row that declares `sqpoll_idle_ms` and asked for one.
-    azos_syscall::ioring_sqpoll::install();
+    if azos_limits::IORING_SQPOLL {
+        azos_syscall::ioring_sqpoll::install();
+    }
 }
 
 // Installed before the hooks are sealed, so no later installer can set them.
@@ -967,6 +888,16 @@ azos_ktest::ktest! {
         }
         if !azos_devhost::denial::installed() {
             return Err("a device-host denial sink is not installed");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "ktest")]
+azos_ktest::ktest! {
+    fn hwcap_hides_what_ring3_cannot_use() {
+        if azos_mm::vdso::vdso_hwcap() & RING3_OFF != 0 {
+            return Err("the published hwcap carries an extension nothing enables for ring 3");
         }
         Ok(())
     }

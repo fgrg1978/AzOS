@@ -27,7 +27,7 @@
 //! named in `clocks` (`starfive,jh7110-pll`, [`super::pll`]).
 //!
 //! Past the bus chain, parents, kinds, and divider widths are what U-Boot
-//! registers (`drivers/clk/starfive/clk-jh7110.c`, v2025.07). `apb_bus`
+//! registers (`drivers/clk/starfive/clk-jh7110.c`, v2026.10). `apb_bus`
 //! divides `stg_axiahb`. `i2c2_apb`, `i2c5_apb`, `wdt_apb`, and the UART APB
 //! clocks gate `apb0`. `wdt_core` and the UART cores gate the oscillator.
 //! `sdio*_ahb` gates `ahb0`. `sdio*_sdcard` gates and divides `axi_cfg0`

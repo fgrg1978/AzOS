@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Boot disk for `/fat`. The filesystem names only the class crate, so this hands it the block layer and the partition table.
 
-use azos_drv_api::block::{DiscardError, FlushError};
+use azos_drv_api::block::{BlockError, DiscardError, FlushError};
 use azos_drv_block::{blkdev, partition};
 use azos_fs::fat32::VolDev;
 
@@ -20,11 +20,13 @@ impl VolDev for BootDisk {
         blkdev::write_quiet(sector, count, buf)
     }
     #[inline]
-    fn write_run(&self, sector: u64, count: u32, buf: &[u8], preflush: bool, fua: bool) -> Result<(), ()> {
+    fn write_run(&self, sector: u64, count: u32, buf: &[u8], preflush: bool, fua: bool) -> Result<(), BlockError> {
         blkdev::write_run(sector, count, buf, preflush, fua)
     }
     #[inline]
     fn flush(&self) -> Result<(), FlushError> { blkdev::flush() }
+    #[inline]
+    fn refused(&self) -> bool { blkdev::rt_io_check(blkdev::RT_OP_FLUSH, 0).is_err() }
     #[inline]
     fn fua_commit(&self) -> bool { blkdev::fua_commit() }
     #[inline]

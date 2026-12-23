@@ -21,6 +21,5 @@
 #
 # feature<TAB>class<TAB>why
 console-format-in-lock	pending	
-console-isig-canary	pending	
 console-tx-sync	pending	
 ramfb-va-canary	pending	

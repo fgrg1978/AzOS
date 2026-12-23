@@ -11,6 +11,7 @@ host_job host_canary_row "tls: ecdsa server canary" tls-tests canary-nist ecdsa_
 host_job host_canary_row "tls: nist server canary" tls-tests canary-nist nist_only_server_is_refused
 host_job host_canary_row "tls: nist 1.3 client canary" tls-tests canary-nist nist_tls13_client_is_refused
 host_job host_canary_row "tls: nist 1.2 client canary" tls-tests canary-nist nist_tls12_client_is_refused
+host_job host_canary_row "tls: hybrid group canary" tls-tests canary-pq-groups hybrid_group_refused_both_ways
 } # gate rows
 
 # gate-slot: opt_s_canary_row 250
@@ -20,6 +21,7 @@ host_job host_canary_row "quic: ecdsa key canary" quic-tests canary-nist ecdsa_k
 host_job host_canary_row "quic: ecdsa raw key canary" quic-tests canary-nist ecdsa_raw_key_is_refused
 host_job host_canary_row "quic: nist client canary" quic-tests canary-nist nist_only_client_is_refused
 host_job host_canary_row "quic: nist server canary" quic-tests canary-nist nist_only_server_is_refused
+host_job host_canary_row "quic: hybrid group canary" quic-tests canary-pq-groups hybrid_group_refused_both_ways
 host_job host_canary_row "quic: flat crypto space canary" quic-tests canary-flat-space each_read_names_its_space
 host_job host_canary_row "quic: flat crypto space adaptor canary" quic-tests canary-flat-space message_may_not_span_spaces
 } # gate rows
@@ -58,6 +60,10 @@ host_job host_canary_row "sshd: unrecorded login canary" sshd-tests sshd-admit-c
 # sshd-flush-canary: refusals held back are recorded at the end of every connection.
 host_job host_canary_row "sshd: refusal per connection canary" sshd-tests sshd-flush-canary \
     one_refusal_per_connection_costs_one_record_a_window
+# sshd-unseeded-canary: the host key is made without waiting for the entropy seed.
+host_job host_canary_row "sshd: unseeded host key canary" sshd-tests sshd-unseeded-canary host_key_waits_for_seed
+# canary-tls-unseeded: a handshake starts on an unseeded pool.
+host_job host_canary_row "tls: unseeded handshake canary" tls-tests canary-tls-unseeded a_handshake_waits_for_seed
 } # gate rows
 
 # gate-slot: lazy_host_row 130

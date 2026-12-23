@@ -9,5 +9,9 @@ publish = false
 azos_channel = { workspace = true }
 azos_gps     = { workspace = true }
 azos_flight  = { workspace = true }
+azos_flight_math = { workspace = true }
 azos_records = { workspace = true }
 azos_sync    = { workspace = true }
+
+[lints]
+workspace = true

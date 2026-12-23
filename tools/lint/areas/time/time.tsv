@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # time: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
-# api_level 1
+# api_level 3
 clockdisc::const ACQUIRE_SAMPLES	const ACQUIRE_SAMPLES: u32 = 8
 clockdisc::const DELAYS	const DELAYS: usize = 8
 clockdisc::const DELAY_SLACK_NS	const DELAY_SLACK_NS: u64 = 1_000_000
@@ -9,7 +9,14 @@ clockdisc::const FREQ_SHIFT_ACQUIRE	const FREQ_SHIFT_ACQUIRE: u32 = 2
 clockdisc::const FREQ_SHIFT_TRACK	const FREQ_SHIFT_TRACK: u32 = 3
 clockdisc::const MIN_FREQ_INTERVAL_NS	const MIN_FREQ_INTERVAL_NS: u64 = 4_000_000_000
 clockdisc::const PLL_GAIN	const PLL_GAIN: u64 = 4
-clockdisc::const Params::DEFAULT	const DEFAULT: Params = Params { step_ns: 128_000_000, panic_ns: 1_000_000_000_000, max_freq_ppb: 50...#4a4b860fc3
+clockdisc::const Params::DEFAULT	const DEFAULT: Params = Params { step_ns: 128_000_000, panic_ns: 1_000_000_000_000, max_freq_ppb: 50...#efc4bc4afa
+clockdisc::const Params::DEVELOPMENT	const DEVELOPMENT: Params = Params { step_budget_ns: u64::MAX, floor_ns: 0, delay_floor_ns: 0, ..Params::DEFAULT }
+clockdisc::enum Cause	#[repr(u8)] enum Cause
+clockdisc::enum Cause/Floor = 3	
+clockdisc::enum Cause/Operator = 4	
+clockdisc::enum Cause/Panic = 1	
+clockdisc::enum Cause/Source = 0	
+clockdisc::enum Cause/Window = 2	
 clockdisc::enum State	#[repr(u8)] enum State
 clockdisc::enum State/Seeded = 2	
 clockdisc::enum State/Synced = 1	
@@ -20,11 +27,15 @@ clockdisc::enum Verdict/Refused { delta_ns: i64, limit_ns: i64 }
 clockdisc::enum Verdict/Slewed	
 clockdisc::enum Verdict/Stepped { delta_ns: i64, limit_ns: i64 }	
 clockdisc::field Params.confirm	u8
+clockdisc::field Params.delay_floor_ns	u64
+clockdisc::field Params.floor_ns	u64
 clockdisc::field Params.max_delay_ns	u64
 clockdisc::field Params.max_freq_ppb	i64
 clockdisc::field Params.max_slew_ppb	i64
 clockdisc::field Params.panic_ns	i64
+clockdisc::field Params.step_budget_ns	u64
 clockdisc::field Params.step_ns	i64
+clockdisc::field Params.step_window_ns	u64
 clockdisc::field Params.tc_ns	u64
 clockdisc::field Snapshot.freq_ppb	i64
 clockdisc::field Snapshot.phase_ns	i64
@@ -33,22 +44,32 @@ clockdisc::field Snapshot.source	u32
 clockdisc::field Snapshot.state	State
 clockdisc::field Snapshot.steps	u32
 clockdisc::fn Discipline::active	fn active(&self) -> bool
+clockdisc::fn Discipline::cause	fn cause(&self) -> Cause
+clockdisc::fn Discipline::floor_ns	fn floor_ns(&self) -> u64
 clockdisc::fn Discipline::freq_ppb	fn freq_ppb(&self) -> i64
+clockdisc::fn Discipline::is_trusted	fn is_trusted(&self, source: u32) -> bool
 clockdisc::fn Discipline::new	const fn new(p: Params) -> Discipline
+clockdisc::fn Discipline::operator_step	fn operator_step(&mut self, now_ns: u64, delta_ns: i64) -> Verdict
 clockdisc::fn Discipline::params	fn params(&self) -> &Params
-clockdisc::fn Discipline::sample	fn sample(&mut self, now_ns: u64, offset_ns: i64, delay_ns: u64, source: u32) -> Verdict
+clockdisc::fn Discipline::raise_floor	fn raise_floor(&mut self, unix_ns: u64)
+clockdisc::fn Discipline::ramp_end_ns	fn ramp_end_ns(&self) -> u64
+clockdisc::fn Discipline::rate_ppb	fn rate_ppb(&self) -> i64
+clockdisc::fn Discipline::sample	fn sample(&mut self, now_ns: u64, wall_ns: u64, offset_ns: i64, delay_ns: u64, source: u32) -> Verdict
 clockdisc::fn Discipline::seed	fn seed(&mut self) -> bool
 clockdisc::fn Discipline::snapshot	fn snapshot(&self) -> Snapshot
 clockdisc::fn Discipline::state	fn state(&self) -> State
-clockdisc::fn Discipline::tick	fn tick(&mut self, now_ns: u64) -> i64
+clockdisc::fn Discipline::tick	fn tick(&mut self, now_ns: u64) -> bool
+clockdisc::fn Discipline::trust	fn trust(&mut self, source: u32) -> bool
+clockdisc::fn year_start_secs	const fn year_start_secs(year: u32) -> u64
 clockdisc::mod source	
-clockdisc::source::const MAX	const MAX: u32 = PTP
+clockdisc::source::const MAX	const MAX: u32 = PTP_PINNED
 clockdisc::source::const NTP	const NTP: u32 = 1
 clockdisc::source::const PTP	const PTP: u32 = 2
+clockdisc::source::const PTP_PINNED	const PTP_PINNED: u32 = 3
 clockdisc::struct Discipline	struct Discipline @opaque
 clockdisc::struct Params	struct Params
 clockdisc::struct Snapshot	struct Snapshot
-crate::const API_LEVEL	const API_LEVEL: u16 = 1
+crate::const API_LEVEL	const API_LEVEL: u16 = 3
 crate::const IDLE_POLL_US	const IDLE_POLL_US: u64 = 100_000
 crate::const SOURCE	const SOURCE: ArchTime = ArchTime
 crate::const TIMER_FREQ	const TIMER_FREQ: u64 = azos_limits::TIMER_FREQ as u64
@@ -76,6 +97,7 @@ crate::fn set_tick_stop_hook	fn set_tick_stop_hook(f: fn() -> bool)
 crate::fn set_watchdog_armed_ms	fn set_watchdog_armed_ms(ms: u32)
 crate::fn tick_restart	fn tick_restart()
 crate::fn tick_stopped	fn tick_stopped() -> bool
+crate::fn timer_overdue	fn timer_overdue(cpu: usize, now: u64) -> u64
 crate::fn vdso_ns	const fn vdso_ns(ticks: u64) -> u64
 crate::fn watchdog_armed_ms	fn watchdog_armed_ms() -> u32
 crate::impl impl TimeSource for ArchTime	
@@ -122,3 +144,5 @@ timer_arm::enum Cap/IdleKeepalive
 timer_arm::fn earlier_than_programmed	fn earlier_than_programmed(programmed: u64, deadline: u64) -> bool
 timer_arm::fn keepalive_us	const fn keepalive_us(timeout_ms: u32) -> Option<u64>
 timer_arm::fn next_event	fn next_event(now: u64, nearest: Option<u64>, cap: Cap, period: u64, keepalive: u64, ceiling: u64) -> u64
+timer_arm::fn overdue	fn overdue(programmed: u64, now: u64) -> u64
+timer_arm::fn watchdog_floor_ms	const fn watchdog_floor_ms(sched_hz: u64, hard_floor_ms: u32) -> u32

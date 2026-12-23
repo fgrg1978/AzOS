@@ -12,7 +12,7 @@ mod admit;
 #[path = "rt/declare.rs"]
 mod declare;
 
-use admit::{admit_changed, admit_fit, analysis, raced, Cand};
+use admit::{admit_changed, admit_fit, analysis, cpu_left, raced, Cand};
 pub use declare::{declare, declare_and_enter};
 use declare::{drain_notes, LATCH, LATCH_NOTE};
 
@@ -71,6 +71,9 @@ pub(crate) struct RtCpu {
     /// Not in `Task`: the TCB is layout-frozen (`TASK_SATP_OFFSET`) and sized
     /// per `MAX_TASKS` slot, while reservations are a handful per hart.
     res: core::cell::UnsafeCell<[Cbs; SET_CAP]>,
+    /// Which reservations have used their budget up, one bit per set slot, for any hart to read ([`window_open`]). Written by the
+    /// owner hart where `throttled` changes, and cleared by admission before the slot is published.
+    spent: [AtomicBool; SET_CAP],
     /// Owner-hart state (see [`Owner`]).
     owner: core::cell::UnsafeCell<Owner>,
     /// Declared tasks (`usize::MAX` = empty slot), published like [`RtCpu::set`].
@@ -116,6 +119,7 @@ unsafe fn rt_cpu_init(p: *mut RtCpu) {
         p.write(RtCpu {
             set: [const { AtomicUsize::new(usize::MAX) }; SET_CAP],
             res: core::cell::UnsafeCell::new([Cbs::NONE; SET_CAP]),
+            spent: [const { AtomicBool::new(false) }; SET_CAP],
             owner: core::cell::UnsafeCell::new(Owner {
                 fp_cur: usize::MAX, fp_slot: 0, due: rt_core::DueSet::EMPTY,
                 cur: usize::MAX, cur_slot: 0, cur_since: 0, timeout_due: usize::MAX,
@@ -153,6 +157,24 @@ fn owner_of(cpu: usize) -> *mut Owner {
     rt_cpu(cpu).owner.get()
 }
 
+/// The owner state of one hart for one step of its dispatch: [`Owner`] and the reservations, held by the owner hart with interrupts off,
+/// so nothing else touches either. The steps of a dispatch take it one after the other, never two at once for one hart.
+pub(super) struct Held<'a> {
+    cpu: usize,
+    o: &'a mut Owner,
+    res: &'a mut [Cbs; SET_CAP],
+}
+
+impl Held<'_> {
+    /// SAFETY: the caller is the owner hart of `cpu` (`cpu < ncpu()`) with interrupts off, and no other `Held` of `cpu` is live.
+    #[inline(always)]
+    unsafe fn take(cpu: usize) -> Held<'static> {
+        let c = rt_cpu(cpu);
+        // SAFETY: the contract above; the area is attached for the life of the kernel.
+        unsafe { Held { cpu, o: &mut *c.owner.get(), res: &mut *c.res.get() } }
+    }
+}
+
 /// The declared task in slot `k` of `cpu`, through `f`. The owner hart may use all of it. Admission writes it whole under [`ADMIT`]
 /// before it publishes the slot. Another hart reads only what [`Fp::terms`] holds: once the owner charges the task, `b` changes
 /// under it, so a remote read of `b.used`, `b.since` or `b.next` would be a race.
@@ -172,14 +194,13 @@ fn res_interf(cpu: usize, k: usize) -> Interf {
 
 /// Task `idx`'s priority.
 fn prio_of(idx: usize) -> u32 {
-    // SAFETY: an atomic read of a slot below `MAX_TASKS`; the callers hold the index of a live task.
-    unsafe { task_ref(idx) }.priority.load(Ordering::Relaxed)
+    task_ref(idx).priority.load(Ordering::Relaxed)
 }
 
 /// Task `idx`'s tid, or 0 for no task.
 fn tid_of(idx: usize) -> u32 {
     if idx < MAX_TASKS {
-        unsafe { task_ref(idx) }.tid()
+        task_ref(idx).tid()
     } else {
         0
     }
@@ -232,8 +253,7 @@ static ADMIT: azos_sync::SpinLock<[HartLoad; MAX_CPUS]> =
 
 /// A lock-free copy of each hart's admitted density
 /// (`ADMIT[cpu].total_ppm`), written under [`ADMIT`] after every change, read
-/// by the energy governor from the tick (where `ADMIT` must not be taken).
-#[cfg(feature = "energy")]
+/// by the energy governor and the fair balancer from the tick (where `ADMIT` must not be taken).
 pub static ADMITTED_PPM: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
 
 /// Invariant I3: the slack, in counter ticks from `now`, to the
@@ -305,7 +325,7 @@ pub fn exempt_from_band_cap(idx: usize) {
     if idx < MAX_TASKS {
         EXEMPT[idx].store(true, Ordering::Relaxed);
         // An exempt loop's SC is the stop class.
-        let base = unsafe { task_ref(idx) }.base_priority.load(Ordering::Relaxed);
+        let base = task_ref(idx).base_priority.load(Ordering::Relaxed);
         super::classes::on_base_priority(idx, base);
     }
 }
@@ -331,6 +351,21 @@ fn now() -> u64 {
 #[inline(always)]
 pub(super) fn active(cpu: usize) -> bool {
     FLAGS[cpu].load(Ordering::Relaxed) != 0
+}
+
+/// Whether `cpu` has band work in hand: a declared task running, a reservation being charged, or a stop not yet delivered.
+/// An admission alone is not: it costs capacity ([`ADMITTED_PPM`]), not the hart.
+#[inline(always)]
+pub(super) fn busy(cpu: usize) -> bool {
+    let own = if CANARY_RESV_OUT_OF_BALANCE.load(Ordering::Relaxed) { !0 } else { OWNER_BITS };
+    FLAGS[cpu].load(Ordering::Relaxed) & own != 0
+}
+
+static CANARY_RESV_OUT_OF_BALANCE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Arm the `resv-out-of-balance` runtime canary (boot only): any admission keeps its hart out of fair balancing and EAS.
+pub fn canary_resv_out_of_balance() {
+    CANARY_RESV_OUT_OF_BALANCE.store(true, Ordering::Relaxed);
 }
 
 /// Must the direct IPC switch on `cpu` from `cur` to `next` be refused? It skips
@@ -427,7 +462,7 @@ fn proxy_of(holder: usize) -> Option<usize> {
     rt_core::proxy_chain(
         holder,
         PROXY_DEPTH,
-        |t| unsafe { task_ref(t) }.state() == TaskState::Blocked,
+        |t| task_ref(t).state() == TaskState::Blocked,
         |t| hook(t).filter(|&s| s < MAX_TASKS && !call_is_over(s)),
         |t| super::classes::class_of(t) == Some(crate::sc::Class::Dl),
     )
@@ -436,15 +471,15 @@ fn proxy_of(holder: usize) -> Option<usize> {
 /// The task that runs reservation `k` of `cpu` (holder `holder`) when one of
 /// the two is queued and ready here: the holder itself, else its proxy.
 #[inline]
-unsafe fn runner(cpu: usize, holder: usize) -> Option<usize> {
+fn runner(cpu: usize, holder: usize) -> Option<usize> {
     let ready_here = |i: usize| {
-        let t = unsafe { task_ref(i) };
+        let t = task_ref(i);
         t.queued.load(Ordering::Relaxed) && t.state() == TaskState::Ready
     };
     if ready_here(holder) {
         return Some(holder);
     }
-    proxy_of(holder).filter(|&s| ready_here(s) && unsafe { task_ref(s) }.context.tp as usize == cpu)
+    proxy_of(holder).filter(|&s| ready_here(s) && task_ref(s).context.tp as usize == cpu)
 }
 
 /// The slot of `cpu` whose reservation `idx` runs on: its own, else the one
@@ -524,27 +559,11 @@ fn budget_on() -> bool {
     BUDGET_ON && !CANARY_BUDGET_OFF.load(Ordering::Relaxed)
 }
 
-/// What each slot's topology row declares as the time one call may spend on a
-/// borrowed reservation (`donate_budget_us`), microseconds; 0 = none. Separate from
-/// the SC's `call_budget_us`, which admission and placement read.
-static DONATE_BUDGET_US: [AtomicU32; MAX_TASKS] = [const { AtomicU32::new(0) }; MAX_TASKS];
-
-/// Record the donation budget of the task in slot `idx` (0 clears it: a slot's
-/// reuse must not inherit the last task's).
-pub fn set_donate_budget(idx: usize, us: u32) {
-    if let Some(d) = DONATE_BUDGET_US.get(idx) {
-        d.store(us, Ordering::Relaxed);
-    }
-}
-
-/// The budget per call the scheduler holds the server in slot `idx` to on a
-/// borrowed reservation, counter ticks; 0 = none declared.
+/// The turn budget the scheduler holds the server in slot `idx` to on a borrowed reservation, counter ticks: the `call_budget_us` its call
+/// was admitted against (`azos_syscall::ipc_deadline`), so what admission promises is what is enforced. 0 = none declared.
 #[inline]
 fn call_limit(idx: usize) -> u64 {
-    match DONATE_BUDGET_US.get(idx).map(|d| d.load(Ordering::Relaxed)) {
-        Some(us) if us != 0 => rt_core::us_to_ticks(us as u64, azos_time::TIMER_FREQ),
-        _ => 0,
-    }
+    rt_core::turn_limit(super::classes::sc_of(idx).map_or(0, |sc| sc.call_budget_us()), azos_time::TIMER_FREQ)
 }
 
 /// The key of the call slot `idx` serves, if it serves one.
@@ -609,6 +628,7 @@ fn flush_budget(o: &mut Owner) {
 /// outranks its own priority (`wake::ipc_wake_target_cpu`)? Yes when the
 /// waker holds a reservation on `cpu` and the server none: the server runs
 /// on the waker's reservation there ([`proxy_of`]).
+#[cfg(any(test, feature = "sched-ipc-affinity"))]
 #[inline]
 pub(super) fn proxy_target(cpu: usize, waker: usize, idx: usize) -> bool {
     waker < MAX_TASKS
@@ -650,27 +670,29 @@ fn wake(r: &mut Cbs, now: u64) {
 /// Apply the clock to the hart's reservations at `now`: replenish the
 /// throttled ones whose deadline has come, release the ones that woke.
 #[inline]
-unsafe fn refresh_set(cpu: usize, now: u64) {
-    for (k, idx) in set_iter(cpu) {
-        let r = unsafe { res(cpu, k) };
+fn refresh_set(h: &mut Held, now: u64) {
+    for (k, idx) in set_iter(h.cpu) {
+        let r = &mut h.res[k];
         if r.throttled && r.replenish_if_due(now) {
+            rt_cpu(h.cpu).spent[k].store(false, Ordering::Release);
             irq_sc_changed(idx, false);
         }
-        if r.release_due && unsafe { task_ref(idx) }.state() == TaskState::Ready {
+        if r.release_due && task_ref(idx).state() == TaskState::Ready {
             wake(r, now);
         }
     }
 }
 
 /// Arm the earliest enforcement instant of `cpu` (see the module doc).
-unsafe fn arm(cpu: usize, now: u64) {
-    let o = unsafe { &*owner_of(cpu) };
-    let mut at = u64::MAX;
+/// `slice_end` is one more instant folded in (`u64::MAX`: none): the end of a fair slice, so the dispatch writes the comparator once.
+fn arm(h: &Held, now: u64, slice_end: u64) {
+    let (cpu, o) = (h.cpu, &*h.o);
+    let mut at = slice_end;
     if o.fp_cur < MAX_TASKS {
         at = at.min(with_fp(cpu, o.fp_slot, |f| f.b.run_left(now)).saturating_add(now));
     }
     if CBS_ON && o.cur < MAX_TASKS {
-        let r = unsafe { res(cpu, o.cur_slot) };
+        let r = &h.res[o.cur_slot];
         if !r.throttled {
             let mut run = r.budget;
             // A proxy is also bounded by what is left of its call's budget.
@@ -687,7 +709,7 @@ unsafe fn arm(cpu: usize, now: u64) {
         }
     }
     for (k, _) in set_iter(cpu) {
-        let r = unsafe { res(cpu, k) };
+        let r = &h.res[k];
         if r.throttled {
             at = at.min(r.deadline.max(now.saturating_add(1)));
         }
@@ -714,9 +736,10 @@ pub fn call_began(idx: usize) {
     let s = azos_arch::ARCH.disable_all();
     let cpu = crate::smp::current_cpu_id();
     if cpu < ncpu() && active(cpu) {
-        let o = unsafe { &*owner_of(cpu) };
-        if o.cur == idx && is_proxy_run(cpu, o) {
-            unsafe { arm(cpu, now()) };
+        // SAFETY: this hart with interrupts off, and no step of its dispatch is running.
+        let h = unsafe { Held::take(cpu) };
+        if h.o.cur == idx && is_proxy_run(cpu, h.o) {
+            arm(&h, now(), u64::MAX);
         }
     }
     azos_arch::ARCH.restore(s);
@@ -728,7 +751,9 @@ pub fn call_began(idx: usize) {
 #[inline(always)]
 pub(super) unsafe fn rearm(cpu: usize) {
     if active(cpu) {
-        unsafe { arm(cpu, now()) };
+        // SAFETY: the caller is the owner hart of `cpu` with interrupts off.
+        let h = unsafe { Held::take(cpu) };
+        arm(&h, now(), u64::MAX);
     }
 }
 
@@ -763,13 +788,16 @@ fn charge_call(o: &mut Owner, elapsed: u64) {
 /// budget that ran out is an overrun (exhaust: throttle or postpone).
 /// Returns whether it ran out.
 #[inline]
-unsafe fn charge_cur(cpu: usize, o: &mut Owner, now: u64, running: bool) -> bool {
-    let r = unsafe { res(cpu, o.cur_slot) };
-    let ran = now.saturating_sub(o.cur_since);
+fn charge_cur(h: &mut Held, now: u64, running: bool) -> bool {
+    let (cpu, o) = (h.cpu, &mut *h.o);
+    let r = &mut h.res[o.cur_slot];
+    // The interrupt this may run in is not the task's time.
+    let up_to = super::irq_time::task_now(cpu, now);
+    let ran = up_to.saturating_sub(o.cur_since);
     if budget_on() && is_proxy_run(cpu, o) {
         charge_call(o, ran);
     }
-    o.cur_since = now;
+    o.cur_since = up_to;
     let (out, exhausted) = match (CBS_ON, running) {
         (false, _) => (false, false),
         (true, true) => r.charge_running(ran, now),
@@ -778,6 +806,7 @@ unsafe fn charge_cur(cpu: usize, o: &mut Owner, now: u64, running: bool) -> bool
     if exhausted {
         CBS_EXHAUSTED.fetch_add(1, Ordering::Relaxed);
         if r.throttled {
+            rt_cpu(cpu).spent[o.cur_slot].store(true, Ordering::Release);
             irq_sc_changed(o.cur, true);
         }
         // A proxy ran it out: the holder's call has used the budget it lent.
@@ -787,6 +816,43 @@ unsafe fn charge_cur(cpu: usize, o: &mut Owner, now: u64, running: bool) -> bool
         }
     }
     out
+}
+
+/// An interrupt came on `cpu`, the calling one, interrupts still off: what runs there is not charged for it.
+pub(super) fn interrupted(cpu: usize, left: &azos_sched_core::irq_time::Left) {
+    if cpu >= ncpu() || !active(cpu) {
+        return;
+    }
+    // SAFETY: this CPU's own state, interrupts off, as the tick takes it.
+    let h = unsafe { Held::take(cpu) };
+    if h.o.cur < MAX_TASKS {
+        h.o.cur_since = left.past(h.o.cur_since);
+    }
+    if h.o.fp_cur < MAX_TASKS {
+        with_fp(cpu, h.o.fp_slot, |f| f.b.interrupted(left));
+    }
+}
+
+/// Charge `ticks` of interrupt work to the reservation of `idx`, whose line it served, if that reservation is `cpu`'s: the budget rule then
+/// holds its lines as for an overrun of its own. Called as [`interrupted`] is.
+pub(super) fn charge_interrupt(cpu: usize, idx: usize, ticks: u64) {
+    if !CBS_ON || cpu >= ncpu() || !active(cpu) {
+        return;
+    }
+    let Some(k) = slot_of(cpu, idx) else { return };
+    let now = now();
+    // SAFETY: as in `interrupted`; `k` is a published slot of this CPU, whose budget only this CPU writes.
+    let h = unsafe { Held::take(cpu) };
+    let r = &mut h.res[k];
+    let (_, exhausted) = r.charge_running(ticks, now);
+    if exhausted {
+        CBS_EXHAUSTED.fetch_add(1, Ordering::Relaxed);
+        if r.throttled {
+            rt_cpu(cpu).spent[k].store(true, Ordering::Release);
+            irq_sc_changed(idx, true);
+        }
+    }
+    arm(&h, now, u64::MAX);
 }
 
 /// Charge the declared task running on `cpu` up to `now`; `stop` when it leaves the hart. Whether it overran: it is held for the
@@ -801,7 +867,7 @@ fn charge_fp(cpu: usize, o: &mut Owner, now: u64, stop: bool) -> bool {
         o.fp_cur = usize::MAX;
         return false;
     }
-    let over = with_fp(cpu, o.fp_slot, |f| if stop { f.b.stop(now) } else { f.b.charge(now) });
+    let over = with_fp(cpu, o.fp_slot, |f| if stop { f.b.stop(now) } else { f.b.charge(super::irq_time::task_now(cpu, now)) });
     if over {
         o.due.mark(o.fp_cur);
     }
@@ -845,75 +911,80 @@ fn flush_demote(cpu: usize, o: &mut Owner) {
 /// comparator write of the switch.
 #[inline(always)]
 pub(super) unsafe fn on_switch(cpu: usize, next_idx: usize) {
-    unsafe { on_switch_prio(cpu, next_idx) };
+    unsafe { on_switch_prio(cpu, next_idx, u64::MAX) };
 }
 
-/// The switch to `next_idx` on a hart with RT state.
+/// The switch to `next_idx`. `slice_end` is when the fair slice it starts is due (`u64::MAX`: none): armed here with the enforcement
+/// instant, so a dispatch is one comparator write whichever of the two is earlier.
 #[inline(always)]
-pub(super) unsafe fn on_switch_prio(cpu: usize, next_idx: usize) {
+pub(super) unsafe fn on_switch_prio(cpu: usize, next_idx: usize, slice_end: u64) {
     if FLAGS[cpu].load(Ordering::Relaxed) == 0 {
+        if slice_end != u64::MAX {
+            azos_time::arm_if_earlier(slice_end);
+        }
         return;
     }
-    unsafe { on_switch_slow(cpu, next_idx) };
+    unsafe { on_switch_slow(cpu, next_idx, slice_end) };
 }
 
 #[inline(never)]
-unsafe fn on_switch_slow(cpu: usize, next_idx: usize) {
+unsafe fn on_switch_slow(cpu: usize, next_idx: usize, slice_end: u64) {
     let now = now();
-    let o = unsafe { &mut *owner_of(cpu) };
-    charge_fp(cpu, o, now, true);
-    if o.cur < MAX_TASKS {
-        let st = unsafe { task_ref(o.cur) }.state();
+    // SAFETY: the caller is the owner hart of `cpu` with interrupts off.
+    let mut h = unsafe { Held::take(cpu) };
+    charge_fp(cpu, h.o, now, true);
+    if h.o.cur < MAX_TASKS {
+        let st = task_ref(h.o.cur).state();
         // Blocked: the CBS release rule runs when it is picked again.
         // Preempted (Ready) with nothing left: the overrun the tick or the
         // one-shot caught a little late.
         let running = st != TaskState::Blocked && st != TaskState::Zombie;
-        unsafe { charge_cur(cpu, o, now, running) };
+        charge_cur(&mut h, now, running);
+        let k = h.o.cur_slot;
         if st == TaskState::Blocked {
-            unsafe { res(cpu, o.cur_slot) }.release_due = true;
+            h.res[k].release_due = true;
         }
-        o.cur = usize::MAX;
+        h.o.cur = usize::MAX;
     }
     let slot = if FLAGS[cpu].load(Ordering::Relaxed) & F_RESV != 0 { charged_slot(cpu, next_idx) } else { None };
-    let resv = slot.map(|k| (k, unsafe { res(cpu, k) }));
     if let Some(k) = fp_slot_of(cpu, next_idx).filter(|&k| with_fp(cpu, k, |f| f.armed)) {
         with_fp(cpu, k, |f| f.b.start(now));
-        o.fp_cur = next_idx;
-        o.fp_slot = k;
+        h.o.fp_cur = next_idx;
+        h.o.fp_slot = k;
     }
-    if let Some((k, r)) = resv {
-        if r.release_due {
-            wake(r, now);
+    if let Some(k) = slot {
+        if h.res[k].release_due {
+            wake(&mut h.res[k], now);
         }
-        o.cur = next_idx;
-        o.cur_slot = k;
-        o.cur_since = now;
+        h.o.cur = next_idx;
+        h.o.cur_slot = k;
+        h.o.cur_since = now;
     }
-    sync_flags(cpu, o);
-    unsafe { arm(cpu, now) };
+    sync_flags(cpu, h.o);
+    arm(&h, now, slice_end);
 }
 
 /// Is `idx` a throttled reservation of `cpu`?
 #[inline]
-unsafe fn throttled(cpu: usize, idx: usize) -> bool {
-    match slot_of(cpu, idx) {
-        Some(k) => unsafe { res(cpu, k) }.throttled,
+fn throttled(h: &Held, idx: usize) -> bool {
+    match slot_of(h.cpu, idx) {
+        Some(k) => h.res[k].throttled,
         None => false,
     }
 }
 
 /// Ready queue `level` of `cpu`: the first entry that is not a throttled
 /// reservation. Caller holds `CPU_LOCKS[cpu]`.
-unsafe fn ring_first_eligible(cpu: usize, level: usize, resv: bool) -> Option<usize> {
-    let q = &super::cpu_queues(cpu)[level];
-    q.iter(&super::RQ_LINKS).find(|&idx| idx < MAX_TASKS && !(resv && unsafe { throttled(cpu, idx) }))
+fn ring_first_eligible(h: &Held, level: usize, resv: bool) -> Option<usize> {
+    let q = &super::cpu_queues(h.cpu)[level];
+    q.iter(&super::RQ_LINKS).find(|&idx| idx < MAX_TASKS && !(resv && throttled(h, idx)))
 }
 
 /// Ring `level` of `cpu`: the first exempt entry that is not a throttled
 /// reservation. Caller holds `CPU_LOCKS[cpu]`.
-unsafe fn ring_first_exempt(cpu: usize, level: usize, resv: bool) -> Option<usize> {
-    let q = &super::cpu_queues(cpu)[level];
-    q.iter(&super::RQ_LINKS).find(|&idx| exempt(idx) && !(resv && unsafe { throttled(cpu, idx) }))
+fn ring_first_exempt(h: &Held, level: usize, resv: bool) -> Option<usize> {
+    let q = &super::cpu_queues(h.cpu)[level];
+    q.iter(&super::RQ_LINKS).find(|&idx| exempt(idx) && !(resv && throttled(h, idx)))
 }
 
 /// Ready-bitmap levels of the band, outside it (idle excluded), and idle.
@@ -929,11 +1000,11 @@ pub(super) unsafe fn dl_deadline(cpu: usize, idx: usize) -> Option<u64> {
 /// The most urgent queued exempt band loop of `cpu` (its level, its task),
 /// throttled reservations skipped. Caller holds `CPU_LOCKS[cpu]`; `bm` is
 /// the ready bitmap read under it.
-unsafe fn first_exempt(cpu: usize, bm: u32, resv: bool) -> Option<(u32, usize)> {
+fn first_exempt(h: &Held, bm: u32, resv: bool) -> Option<(u32, usize)> {
     let mut bl = bm & BAND_LEVELS;
     while bl != 0 {
         let l = bl.trailing_zeros() as usize;
-        if let Some(idx) = unsafe { ring_first_exempt(cpu, l, resv) } {
+        if let Some(idx) = ring_first_exempt(h, l, resv) {
             return Some((l as u32, idx));
         }
         bl &= bl - 1;
@@ -947,19 +1018,21 @@ unsafe fn first_exempt(cpu: usize, bm: u32, resv: bool) -> Option<(u32, usize)> 
 /// `prev` is the task current on `cpu`, still `Running` if it was preempted.
 pub(super) unsafe fn pick_begin(cpu: usize, prev: usize) {
     let now = now();
-    let o = unsafe { &mut *owner_of(cpu) };
-    let prev_running = (o.fp_cur == prev || (o.cur < MAX_TASKS && o.cur == prev)) && unsafe { task_ref(prev) }.state() == TaskState::Running;
-    if prev_running && o.fp_cur == prev {
-        charge_fp(cpu, o, now, false);
+    // SAFETY: the caller is the owner hart of `cpu` with interrupts off.
+    let mut h = unsafe { Held::take(cpu) };
+    let o = &h.o;
+    let prev_running = (o.fp_cur == prev || (o.cur < MAX_TASKS && o.cur == prev)) && task_ref(prev).state() == TaskState::Running;
+    if prev_running && h.o.fp_cur == prev {
+        charge_fp(cpu, h.o, now, false);
     }
-    if prev_running && o.cur < MAX_TASKS && o.cur == prev {
-        unsafe { charge_cur(cpu, o, now, true) };
+    if prev_running && h.o.cur < MAX_TASKS && h.o.cur == prev {
+        charge_cur(&mut h, now, true);
     }
-    unsafe { refresh_set(cpu, now) };
-    flush_demote(cpu, o);
-    sync_flags(cpu, o);
-    flush_timeout(o);
-    flush_budget(o);
+    refresh_set(&mut h, now);
+    flush_demote(cpu, h.o);
+    sync_flags(cpu, h.o);
+    flush_timeout(h.o);
+    flush_budget(h.o);
 }
 
 /// The RT state of one pick, read under `CPU_LOCKS[cpu]`: whether the running
@@ -968,16 +1041,18 @@ pub(super) unsafe fn pick_begin(cpu: usize, prev: usize) {
 /// comes first.
 pub(super) unsafe fn pick_state(ctx: &mut PickCtx) {
     let cpu = ctx.cpu;
-    let o = unsafe { &*owner_of(cpu) };
+    // SAFETY: the caller is the owner hart of `cpu` with interrupts off.
+    let h = unsafe { Held::take(cpu) };
+    let o = &*h.o;
     ctx.resv = FLAGS[cpu].load(Ordering::Relaxed) & F_RESV != 0;
     // Every reservation ranks above the band (`rt_core::dl_rank`).
     ctx.classes = super::classes::dl_above_band();
     let prev = ctx.prev;
     if prev < MAX_TASKS {
-        let t = unsafe { task_ref(prev) };
+        let t = task_ref(prev);
         if t.state() == TaskState::Running {
             let p = prio_bucket(t.priority.load(Ordering::Relaxed)) as u32;
-            let r = if o.cur == prev { Some(unsafe { res(cpu, o.cur_slot) }) } else { None };
+            let r = if o.cur == prev { Some(&h.res[o.cur_slot]) } else { None };
             let boost = super::classes::dl_boost(prev);
             if let Some(r) = r {
                 if r.throttled {
@@ -1012,7 +1087,9 @@ pub(super) unsafe fn step_stop(ctx: &mut PickCtx) -> Step {
     } else {
         None
     };
-    let queued = unsafe { first_exempt(ctx.cpu, ctx.bm, ctx.resv) };
+    // SAFETY: the caller is the owner hart of `ctx.cpu` with interrupts off.
+    let h = unsafe { Held::take(ctx.cpu) };
+    let queued = first_exempt(&h, ctx.bm, ctx.resv);
     match rt_core::stop_pick(running, queued.map(|(l, _)| l)) {
         rt_core::StopPick::Keep => Step::Keep,
         rt_core::StopPick::Take => match queued {
@@ -1033,16 +1110,18 @@ pub(super) unsafe fn step_dl(ctx: &mut PickCtx) -> Step {
     }
     let cpu = ctx.cpu;
     let classes = ctx.classes;
+    // SAFETY: the caller is the owner hart of `cpu` with interrupts off.
+    let h = unsafe { Held::take(cpu) };
     let mut best = usize::MAX;
     let (mut bp, mut bd) = (u32::MAX, u64::MAX);
     let mut best_level = 0u32;
     for (k, holder) in set_iter(cpu) {
-        let r = unsafe { res(cpu, k) };
+        let r = &h.res[k];
         if r.throttled {
             continue;
         }
-        let Some(idx) = (unsafe { runner(cpu, holder) }) else { continue };
-        let t = unsafe { task_ref(idx) };
+        let Some(idx) = runner(cpu, holder) else { continue };
+        let t = task_ref(idx);
         let p = prio_bucket(t.priority.load(Ordering::Relaxed)) as u32;
         let level = p;
         let p = rt_core::dl_rank(classes, p);
@@ -1100,7 +1179,7 @@ pub(super) unsafe fn step_dl(ctx: &mut PickCtx) -> Step {
     } else {
         // Canary: FIFO among the eligible entries of the best's level (its
         // rank is 0 under the default order, not its level).
-        unsafe { ring_first_eligible(cpu, best_level as usize, ctx.resv) }.unwrap_or(best)
+        ring_first_eligible(&h, best_level as usize, ctx.resv).unwrap_or(best)
     };
     if unsafe { cpu_remove(cpu, idx) } {
         // The reservation may sit at a worse level than the running band
@@ -1116,6 +1195,8 @@ pub(super) unsafe fn step_dl(ctx: &mut PickCtx) -> Step {
 /// level, FIFO inside a level, whatever else is ready. A running band task keeps the hart against a
 /// worse level and gives it up to its own (round robin). Canary `rt-band-throttle-canary`: the band yields to a ready fair task.
 pub(super) unsafe fn step_band(ctx: &mut PickCtx) -> Step {
+    // SAFETY: the caller is the owner hart of `ctx.cpu` with interrupts off.
+    let h = unsafe { Held::take(ctx.cpu) };
     let prev_band = ctx.prev_class.is_some()
         && ctx.keep.is_none()
         && !matches!(ctx.prev_class, Some(Class::Stop))
@@ -1127,7 +1208,7 @@ pub(super) unsafe fn step_band(ctx: &mut PickCtx) -> Step {
         let mut levels = ctx.bm & BAND_LEVELS;
         while levels != 0 {
             let l = levels.trailing_zeros() as usize;
-            if let Some(idx) = unsafe { ring_first_eligible(ctx.cpu, l, ctx.resv) } {
+            if let Some(idx) = ring_first_eligible(&h, l, ctx.resv) {
                 if prev_band
                     && prio_of(idx)
                         > prio_of(ctx.prev)
@@ -1150,7 +1231,9 @@ pub(super) unsafe fn step_idle(ctx: &mut PickCtx) -> Step {
     if ctx.bm & LEVELS_IDLE == 0 {
         return Step::Pass;
     }
-    match unsafe { ring_first_eligible(ctx.cpu, IDLE_PRIORITY as usize, ctx.resv) } {
+    // SAFETY: the caller is the owner hart of `ctx.cpu` with interrupts off.
+    let h = unsafe { Held::take(ctx.cpu) };
+    match ring_first_eligible(&h, IDLE_PRIORITY as usize, ctx.resv) {
         Some(idx) if unsafe { cpu_remove_at(ctx.cpu, idx, IDLE_PRIORITY as usize) } => Step::Run { idx, force: ctx.force },
         _ => Step::Pass,
     }
@@ -1161,17 +1244,18 @@ pub(super) unsafe fn step_idle(ctx: &mut PickCtx) -> Step {
 /// arms; returns whether the current task must be preempted.
 pub(super) unsafe fn tick(cpu: usize, cur_idx: usize) -> bool {
     let now = now();
-    let o = unsafe { &mut *owner_of(cpu) };
+    // SAFETY: the caller is the owner hart of `cpu` with interrupts off.
+    let mut h = unsafe { Held::take(cpu) };
     let mut preempt = false;
-    if o.fp_cur == cur_idx && charge_fp(cpu, o, now, false) {
+    if h.o.fp_cur == cur_idx && charge_fp(cpu, h.o, now, false) {
         preempt = true;
     }
     let mut cur_res: Option<(u32, u64)> = None;
-    if o.cur < MAX_TASKS && o.cur == cur_idx {
-        if unsafe { charge_cur(cpu, o, now, true) } || o.budget_due != usize::MAX {
+    if h.o.cur < MAX_TASKS && h.o.cur == cur_idx {
+        if charge_cur(&mut h, now, true) || h.o.budget_due != usize::MAX {
             preempt = true;
         }
-        let r = unsafe { res(cpu, o.cur_slot) };
+        let r = &h.res[h.o.cur_slot];
         let p = prio_bucket(prio_of(cur_idx)) as u32;
         let d = super::classes::dl_boost(cur_idx).map_or(r.deadline, |b| b.min(r.deadline));
         cur_res = Some((p, d));
@@ -1181,7 +1265,7 @@ pub(super) unsafe fn tick(cpu: usize, cur_idx: usize) -> bool {
         let p = prio_bucket(prio_of(cur_idx)) as u32;
         cur_res = Some((p, b));
     }
-    unsafe { refresh_set(cpu, now) };
+    refresh_set(&mut h, now);
     if !preempt {
         // A ready reservation that must run before the current task. Every
         // reservation ranks above the band.
@@ -1197,7 +1281,7 @@ pub(super) unsafe fn tick(cpu: usize, cur_idx: usize) -> bool {
             let queued = {
                 let _g = CpuLockGuard::acquire(cpu);
                 let bm = PER_CPU[cpu].ready_bitmap.load(Ordering::Relaxed);
-                unsafe { first_exempt(cpu, bm, resv) }.is_some()
+                first_exempt(&h, bm, resv).is_some()
             };
             if rt_core::stop_preempts(cur_exempt, queued) {
                 preempt = true;
@@ -1209,15 +1293,15 @@ pub(super) unsafe fn tick(cpu: usize, cur_idx: usize) -> bool {
             u32::MAX
         };
         for (k, holder) in set_iter(cpu) {
-            let r = unsafe { res(cpu, k) };
+            let r = &h.res[k];
             if preempt || cur_exempt || r.throttled {
                 continue;
             }
-            let Some(idx) = (unsafe { runner(cpu, holder) }) else { continue };
+            let Some(idx) = runner(cpu, holder) else { continue };
             if idx == cur_idx {
                 continue;
             }
-            let t = unsafe { task_ref(idx) };
+            let t = task_ref(idx);
             let p = prio_bucket(t.priority.load(Ordering::Relaxed)) as u32;
             let p = rt_core::dl_rank(classes, p);
             let before = match cur_res {
@@ -1231,10 +1315,10 @@ pub(super) unsafe fn tick(cpu: usize, cur_idx: usize) -> bool {
             }
         }
     }
-    sync_flags(cpu, o);
-    unsafe { arm(cpu, now) };
-    flush_timeout(o);
-    flush_budget(o);
+    sync_flags(cpu, h.o);
+    arm(&h, now, u64::MAX);
+    flush_timeout(h.o);
+    flush_budget(h.o);
     preempt
 }
 
@@ -1363,6 +1447,7 @@ pub fn canary_running_elsewhere() {
 const BUSY_BOOKED: &str = "already-booked";
 const BUSY_RUNNING_ELSEWHERE: &str = "running-elsewhere";
 const BUSY_SET_FULL: &str = "set-full";
+const BUSY_CPU_LEFT: &str = "cpu-offline";
 
 /// Where a request for task `idx` may go: `mask` the harts it may be placed on, `span` the ones it names before the caller's own hart
 /// narrows it, `explicit` whether the request or the task's pin named them, `here` whether the task is the one running on `me`. A
@@ -1378,7 +1463,7 @@ struct Place {
 /// The caller holds the task on its hart (a preempt-off section), so `me` is where the task runs if it is the caller.
 fn place(idx: usize, me: usize, online: usize, cpu_mask: u64) -> Place {
     let t = unsafe { task_mut(idx) };
-    let here = unsafe { PER_CPU[me].current_idx.load(Ordering::Relaxed) } == idx;
+    let here = PER_CPU[me].current_idx.load(Ordering::Relaxed) == idx;
     let online_mask = if online >= 64 { u64::MAX } else { (1u64 << online) - 1 };
     let mut mask = if cpu_mask == 0 { online_mask } else { cpu_mask & online_mask };
     let mut explicit = cpu_mask != 0 || t.pinned().is_some();
@@ -1399,16 +1484,18 @@ fn place(idx: usize, me: usize, online: usize, cpu_mask: u64) -> Place {
 /// The caller declared itself, booked in slot `k` of `cpu` (this hart): it is the task running here, and no switch will charge it
 /// unless it is booked as running.
 fn start_running(cpu: usize, k: usize, idx: usize) {
+    use azos_arch::Interrupts as _;
+    let irqs = azos_arch::ARCH.disable_all();
+    // An interrupt between the start and the booking below would be charged to the task.
     let at = now();
     with_fp(cpu, k, |f| f.b.start(at));
-    // SAFETY: `cpu` is this hart and the caller holds the task on it (a preempt-off section): the owner hart.
-    unsafe {
-        let o = &mut *owner_of(cpu);
-        o.fp_cur = idx;
-        o.fp_slot = k;
-        sync_flags(cpu, o);
-        arm(cpu, at);
-    }
+    // SAFETY: `cpu` is this hart, which holds the task (a preempt-off section), with interrupts off: the owner hart between two steps of its dispatch.
+    let h = unsafe { Held::take(cpu) };
+    h.o.fp_cur = idx;
+    h.o.fp_slot = k;
+    sync_flags(cpu, h.o);
+    arm(&h, at, u64::MAX);
+    azos_arch::ARCH.restore(irqs);
 }
 
 /// The priority of declared task `idx` is set: it is charged from here, as the running task if it is the caller (`here`) on this hart.
@@ -1433,7 +1520,7 @@ fn running_elsewhere(idx: usize, cpu: usize) -> Option<usize> {
 
 /// What the canary blinds admission to, so a ktest can still observe where the task runs.
 fn running_other_than(idx: usize, cpu: usize) -> Option<usize> {
-    (0..ncpu()).filter(|&c| c != cpu).find(|&c| unsafe { PER_CPU[c].current_idx.load(Ordering::Relaxed) } == idx)
+    (0..ncpu()).filter(|&c| c != cpu).find(|&c| PER_CPU[c].current_idx.load(Ordering::Relaxed) == idx)
 }
 
 /// Task `idx` was just admitted on `cpu`, pinned there. A task already
@@ -1443,14 +1530,15 @@ fn running_other_than(idx: usize, cpu: usize) -> Option<usize> {
 /// move found it and runs it, its budget would be charged to nothing there:
 /// the admission is taken back and the request is `Busy`.
 fn move_ready_task(idx: usize, cpu: usize, prev_affinity: i8) -> Result<(), Refusal> {
-    if unsafe { task_ref(idx) }.state() == TaskState::Ready {
+    if task_ref(idx).state() == TaskState::Ready {
         if unsafe { super::cpu_remove_anywhere(idx) }.is_some() {
-            unsafe { super::cpu_enqueue_locked(cpu, idx) };
+            unsafe { super::cpu_enqueue_locked::<false>(cpu, idx) };
         }
     }
     if running_elsewhere(idx, cpu).is_some() {
         unbook(idx, false);
-        unsafe { task_ref(idx) }.set_affinity(prev_affinity);
+        task_ref(idx).set_affinity(prev_affinity);
+        crate::scheduler::band_reaccount(idx);
         return Err(Refusal::Busy);
     }
     Ok(())
@@ -1511,6 +1599,10 @@ pub fn reserve(idx: usize, r: Reservation) -> Result<usize, Refusal> {
         } else {
             return Err(Refusal::NoRoom);
         };
+        if cpu_left(cpu) {
+            cause = BUSY_CPU_LEFT;
+            return Err(Refusal::Busy);
+        }
         if (0..ncpu()).any(|c| slot_of(c, idx).is_some() || fp_slot_of(c, idx).is_some()) {
             cause = BUSY_BOOKED;
             return Err(Refusal::Busy);
@@ -1537,13 +1629,14 @@ pub fn reserve(idx: usize, r: Reservation) -> Result<usize, Refusal> {
             res(cpu, k).band = r.band;
             res(cpu, k).level = cand.level;
         }
+        rt_cpu(cpu).spent[k].store(false, Ordering::Relaxed);
         let prev_affinity = t.affinity();
         t.set_affinity(cpu as i8);
+        crate::scheduler::band_reaccount(idx);
         load[cpu].total_ppm = load[cpu].total_ppm.saturating_add(density);
         if r.band {
             load[cpu].band_ppm = load[cpu].band_ppm.saturating_add(density);
         }
-        #[cfg(feature = "energy")]
         ADMITTED_PPM[cpu].store(load[cpu].total_ppm, Ordering::Relaxed);
         set_of(cpu)[k].store(idx, Ordering::Release);
         FLAGS[cpu].fetch_or(F_RESV, Ordering::Release);
@@ -1631,7 +1724,6 @@ fn unbook_fp(cpu: usize, k: usize, idx: usize) -> Option<Terms> {
     }
     rt_cpu(cpu).fp_set[k].store(usize::MAX, Ordering::Release);
     admit_changed();
-    #[cfg(feature = "energy")]
     ADMITTED_PPM[cpu].store(load[cpu].total_ppm, Ordering::Relaxed);
     if rt_cpu(cpu).fp_set.iter().all(|s| s.load(Ordering::Relaxed) == usize::MAX) {
         FLAGS[cpu].fetch_and(!F_FP, Ordering::Release);
@@ -1713,7 +1805,6 @@ fn unbook(idx: usize, reset_class: bool) {
         if r.band {
             load[cpu].band_ppm = load[cpu].band_ppm.saturating_sub(r.density_ppm);
         }
-        #[cfg(feature = "energy")]
         ADMITTED_PPM[cpu].store(load[cpu].total_ppm, Ordering::Relaxed);
         clear_resv_if_empty(cpu);
         if cpu == crate::smp::current_cpu_id() {
@@ -1737,12 +1828,19 @@ fn irq_sc_changed(idx: usize, throttled: bool) {
     if super::classes::sc_of(idx).is_none_or(|sc| sc.irq_lines() == 0) {
         return;
     }
-    irq_sc_edge(unsafe { task_ref(idx) }.tid(), throttled);
+    irq_sc_edge(task_ref(idx).tid(), throttled);
 }
 
 #[inline(never)]
 fn irq_sc_edge(tid: u32, throttled: bool) {
     azos_irq::lines::irq_sc_throttle(&azos_irq::CHIP, tid, throttled);
+}
+
+/// Has the reservation of task `tid` budget left? `None` for a task with none, or that is gone. From any hart, no lock: the answer
+/// is the owner hart's last charge or replenishment.
+pub fn window_open(tid: u32) -> Option<bool> {
+    let idx = super::idx_for_tid(tid)?;
+    (0..ncpu()).find_map(|cpu| slot_of(cpu, idx).map(|k| !rt_cpu(cpu).spent[k].load(Ordering::Acquire)))
 }
 
 /// Why a task cannot serve an interrupt line.
@@ -1830,9 +1928,11 @@ pub fn running_reservation(idx: usize) -> Option<(u64, u64)> {
     let cpu = crate::smp::current_cpu_id();
     let mut out = None;
     if idx < MAX_TASKS && cpu < ncpu() && FLAGS[cpu].load(Ordering::Relaxed) & F_RESV != 0 {
-        let o = unsafe { &*owner_of(cpu) };
+        // SAFETY: this hart with interrupts off, and no step of its dispatch is running.
+        let h = unsafe { Held::take(cpu) };
+        let o = &*h.o;
         if o.cur == idx {
-            let r = unsafe { res(cpu, o.cur_slot) };
+            let r = &h.res[o.cur_slot];
             let left = if r.throttled { 0 } else { r.budget.saturating_sub(now().saturating_sub(o.cur_since)) };
             out = Some((left, r.deadline));
         }
@@ -1869,8 +1969,7 @@ pub fn withdraw(idx: usize, base: u32) {
 }
 
 /// Give task `idx` the base priority `prio`, re-bucketing it if it is queued,
-/// under its donation lock (a donation in progress keeps its boost; the base
-/// lands when the last one returns). For a task that is not running: a
+/// under its slot lock (a boost the wait graph holds stays on top of it). For a task that is not running: a
 /// spawned child that is still parked enters the band this way once its
 /// reservation is admitted.
 pub fn set_base_priority(idx: usize, prio: u32) {
@@ -1881,10 +1980,8 @@ pub fn set_base_priority(idx: usize, prio: u32) {
     super::classes::on_base_priority(idx, prio);
     let c = super::TaskDonation::new(idx, 0);
     c.lock();
-    unsafe { task_ref(idx) }.base_priority.store(prio, Ordering::Relaxed);
-    if c.count() == 0 && c.prio() != prio {
-        c.apply_prio(prio);
-    }
+    task_ref(idx).base_priority.store(prio, Ordering::Relaxed);
+    crate::donation::settle(&c);
     c.unlock();
     // N7: a boost the wait graph holds comes back on top of the new base.
     super::classes::pi_attr_changed(idx);

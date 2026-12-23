@@ -46,6 +46,8 @@ pub(crate) const NAMES: &[&str] = &[
     "x86-tsc-skew",
     // The last CPU reports no SMAP, so a `require`d SMAP is refused on it (gate row `x86_64: Hardened refuses a CPU without SMAP`, x86_64 only).
     "x86-ap-smap-absent",
+    // Not breakage: the boot CPU passes for a Gracemont on old microcode (gate row `x86_64: PCID off for the INVLPG erratum`).
+    "x86-pcid-erratum",
     // `pmm_floor`: the boot alias keeps to its first gigabyte of RAM, so `vmm::init` writes a page-table page above it and the boot faults (gate row `ktest above 4 GiB canary (arm)`, aarch64 only).
     "a64-boot-alias-narrow",
     "pan-patch-skip",
@@ -72,6 +74,7 @@ pub(crate) const NAMES: &[&str] = &[
     "asym-weak-other-bit",
     "asym-cpu-mismatch-last",
     "asym-cpu-refusal-off",
+    "rv-last-hart-lacks-ext",
     "asym-capacity-flat",
     "asym-misfit-rt",
     "asym-misfit-pinned",
@@ -85,7 +88,7 @@ pub(crate) const NAMES: &[&str] = &[
     "asym-n-silent",
     "cap-gen-retire",
     "cap-full-silent",
-    // `decide`: every image counts as granted (ktest `exec_without_a_grant_is_refused_with_a_record`; gate rows `linux: execve launch canary`).
+    // `decide`: every image counts as granted (ktest `exec_without_a_grant_is_refused_with_a_record`).
     "exec-grant-skip",
     "timer-record-16",
     "tlb-request-preemptible",
@@ -93,6 +96,12 @@ pub(crate) const NAMES: &[&str] = &[
     "tlb-request-wait-masked",
     "tlb-shootdown-in-irq",
     "pi-boost-stale-bucket",
+    // A band task that leaves its CPU stays counted there (ktest `bound_band_follows_pin_and_priority`).
+    "bound-band-drift",
+    // A task that restarts its stack keeps its frames (ktest `restarted_stack_starts_at_top`).
+    "stack-restart-deep",
+    // `slot_free` does not look at the remote-wake bit (ktest `slot_free_sees_wake_list`).
+    "slot-free-on-wake-list",
     // The virtio-net driver rings a doorbell per frame and per RX re-post. Batches and NO_NOTIFY are ignored (QEMU trace `virtio_queue_notify` count == frames; gate rows `network: TX batch canary`).
     "net-kick-per-frame",
     // The end of a TX batch rings no doorbell, so frames wait for the bound or the next pass (gate row `net queue: lane gate canary`: the vsbench TCP bulk lanes move).
@@ -102,10 +111,16 @@ pub(crate) const NAMES: &[&str] = &[
     "net-rx-two-consumers",
     "net-rx-copy",
     "net-event-idx-flags",
+    // The boot sends no DISCOVER (gate rows `net: first lease at boot canary (riscv64|aarch64|x86_64)`).
+    "dhcp-boot-unasked",
     "ioring-fsync-inline",
     // `sync_all`: no volume is synced, by `Power::sync` or by the orderly power-off (gate rows `sh: power-off keeps a written file` and its canary).
     "power-off-sync-skip",
     "power-off-unmount-skip",
+    // Not breakage: the machine powers off as soon as its hardware watchdog is armed (gate rows `wdt: ... stopped by a power-off`).
+    "power-off-once-armed",
+    // An orderly power-off leaves the hardware watchdog running (their canary).
+    "power-off-wdt-armed",
     "behave-smoke",
     // The kernel's L1 switch is off, so the engine must not turn (the canary row of `robot: ring-3 engine chooses`).
     "behave-switch",
@@ -114,7 +129,11 @@ pub(crate) const NAMES: &[&str] = &[
     "frame-blank",
     // The lease hook of a revoked file capability returns at once, so a shared file mapping outlives it (gate rows `file mapping: revoke ends it` and their canaries).
     "file-lease-revoke-skip",
+    // The unmap of a revoked share of memory does nothing, so another process goes on reading it (gate rows `... lent memory revoke canary`).
+    "shm-revoke-skip",
     "ioring-rt-inline",
+    // The end of a child tells no io_ring, so a parked wait for it stays (gate rows `stress: ... ring canary`).
+    "ring-child-end-silent",
     "lockdep-abba",
     "lockdep-spin-blk",
     "ipc-handover-abort-no-wake",
@@ -162,6 +181,11 @@ pub(crate) const NAMES: &[&str] = &[
     "rcu-back-unseen",
     "hotplug-wake-list-skip",
     "hotplug-stale-wake-stays",
+    "hotplug-timers-stay",
+    // The stall bounds of the image are taken back (row `rc: silence, stalled wheels, landing bound canary (arm)`).
+    "stall-bounds-unset",
+    // Not a canary: the `sup-smoke` task spends the component manager's restarts instead of its driver's.
+    "sup-manager-spent",
     "irq-move-skip",
     "panic-stop-skip",
     "panic-quiesce-skip",
@@ -173,14 +197,33 @@ pub(crate) const NAMES: &[&str] = &[
     "panic-nested-report",
     "ipc-no-peer-died",
     "ipc-force-slow",
+    "ipc-typed-fast-skip-canary",
     "ipc-resume-off",
     "ipc-resume-stale",
     "ipc-direct-resv",
+    "resv-out-of-balance",
+    "fair-wake-preempt",
+    "runnable-lost-leave",
+    "psi-lost-unready",
+    "slice-timer-off",
+    "doorbell-every-wake",
+    "idle-word-ignored",
+    "wake-place-by-residents",
+    "qos-hint-weighs",
+    "domain-share-flat",
+    "domain-cap-off",
+    "domain-cap-holds-owner",
+    "eas-place-ignores-model",
+    "async-lend-unbounded",
+    "async-lend-above-ceiling",
+    "async-lend-into-rt-band",
     "sched-class-invert",
     "futex-requeue-wake-all",
     "asid-rollover-noflush",
     "tlb-space-mask-drop",
     "asid-per-thread",
+    // An address space's first entry keeps the ASID of a generation gone by (gate row `stress: aarch64 handed-root-canary`).
+    "entry-root-as-handed",
     "as-stale-root",
     "arena-zero-early",
     "ipc-no-senders-wipe",
@@ -215,6 +258,7 @@ pub(crate) const NAMES: &[&str] = &[
     "futex-pi-exit-silent",
     "futex-requeue-pi-plain",
     "futex-requeue-pi-no-proxy",
+    "futex-requeue-pi-tid-name",
     "console-drop",
     "rt-probe-skip",
     "sched-dl-in-level",
@@ -224,9 +268,6 @@ pub(crate) const NAMES: &[&str] = &[
     "sig-stale-slot",
     "sigsuspend-shared",
     "pi-ring3-unclamped",
-    "pi-donation-base-key",
-    "pi-lent-keeps-class",
-    "pi-lent-sticky",
     "wake-no-ipi",
     "wake-ipi-virtual-time",
     "kbench-same-cpu",
@@ -235,6 +276,7 @@ pub(crate) const NAMES: &[&str] = &[
     "kernel-l1-copy",
     "ipc-call-no-edge",
     "lockdep-early-abba",
+    "lockdep-raw-shoot",
     "log-latch-defer",
     "log-queue-full-drops",
     "claim-no-donate",
@@ -251,6 +293,8 @@ pub(crate) const NAMES: &[&str] = &[
     "s1pie-gcs-rw",
     "pan-read-kernel-page",
     "pt-soft-leak",
+    // The boot leaves no record of a trust policy weaker than its level (gate rows `ktest weaker than its level canary`).
+    "weaker-record-skip",
     "zicboz-skip",
     "copyout-raw-kernel-ctx",
     "commander-exit-late",
@@ -271,6 +315,10 @@ pub(crate) const NAMES: &[&str] = &[
     "sysimage-unrecorded",
     // `create_contain_task`: the degrade edge hook is not registered, the worker is never woken (gate rows `ktest contain canary (rv|arm)`).
     "contain-hook-unset",
+    // `mm_refused_free_halts`: a refused frame free must halt the kernel (gate rows `ktest hardened bad free halts` and `ktest hardened bad free canary, posture off`).
+    "pmm-expect-halt",
+    "tcp-table-alloc-fail",
+    "compmgr-wake-sample",
 ];
 const _: () = assert!(NAMES.len() <= azos_limits::CANARY_RUNTIME_MAX as usize);
 
@@ -337,7 +385,7 @@ macro_rules! canary {
 
 /// `aspace::destroy` with runtime canary `as-stale-root` on for this one call only, when the command line arms it.
 #[cfg(feature = "ktest")]
-pub(crate) fn destroy_stale_root(space: azos_mm::aspace::SpaceRef) -> usize {
+pub(crate) fn destroy_stale_root(space: azos_mm::aspace::SpaceRef) -> azos_percpu::CpuMask {
     let stale = &azos_mm::aspace::CANARY_STALE_ROOT;
     stale.store(canary!("as-stale-root"), Ordering::Relaxed);
     let live = azos_mm::aspace::destroy(space);

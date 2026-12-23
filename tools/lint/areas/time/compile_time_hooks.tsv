@@ -21,3 +21,4 @@
 #
 # feature<TAB>class<TAB>why
 wdt-sim	pending	
+wdt-kick-skip-canary	hot	the watchdog kick of the timer interrupt on hart 0

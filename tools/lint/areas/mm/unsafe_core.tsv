@@ -5,8 +5,9 @@
 # matched file with unsafe must be owned by AREA.
 # glob	area	reason
 crates/core/mm/src/{pt,vmm_walk,vmm_boot}.rs	mm	page-table entries, walks and boot mappings
-crates/core/mm/src/{frame,pmm}.rs	mm	physical frames and the physical window
+crates/core/mm/src/{frame,page_owner,pmm}.rs	mm	physical frames, their side table and the physical window
 crates/core/mm/src/{kheap,slab}.rs	mm	kernel allocators behind GlobalAlloc
 crates/core/mm/src/uaccess.rs	mm	fault-guarded copies across the user boundary
 crates/core/mm/src/text_poke.rs	mm	kernel text patching
 crates/core/mm/src/kasan.rs	mm	shadow memory and the compiler sanitizer hooks
+userspace/lib/ualloc/src/{chunk,table}.rs	mm	the words of the heap's own chunks and its mapping table, inline or in mapped pages

@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Unsafe rule debt (tools/lint/unsafe_rule.py): unsafe blocks and impls without SAFETY,
+# and unsafe fns of unchecked crates with no unsafe block. Rows only go down:
+# python3 tools/lint/unsafe_rule.py --update
+# area	undoc	bare
+topology	2	0

@@ -5,7 +5,9 @@
 // `target_os = "none"`: a host aarch64 is EL0, where `ID_AA64*_EL1` is illegal.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 use core::arch::asm;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use azos_percpu::{AtomicCpuSet, MASK_WORDS, NR_CPUS};
 
 /// One snapshot of what the running CPU implements.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -110,6 +112,16 @@ impl IdRegs {
         field(self.mmfr3, 8) >= 1
     }
 
+    /// FEAT_RAS: ID_AA64PFR0_EL1.RAS [31:28] >= 1.
+    pub const fn ras(&self) -> bool {
+        field(self.pfr0, 28) >= 1
+    }
+
+    /// FEAT_IESB: ID_AA64MMFR2_EL1.IESB [15:12] >= 1.
+    pub const fn iesb(&self) -> bool {
+        field(self.mmfr2, 12) >= 1
+    }
+
     /// FEAT_GCS: ID_AA64PFR1_EL1.GCS [47:44] >= 1.
     pub const fn gcs(&self) -> bool {
         field(self.pfr1, 44) >= 1
@@ -150,6 +162,11 @@ impl IdRegs {
     /// FEAT_HAFDBS: ID_AA64MMFR1_EL1.HAFDBS [3:0] >= 1 (1 access flag, 2 also dirty).
     pub const fn hafdbs(&self) -> bool {
         field(self.mmfr1, 0) >= 1
+    }
+
+    /// FEAT_HAFDBS with the dirty state: ID_AA64MMFR1_EL1.HAFDBS [3:0] >= 2.
+    pub const fn hafdbs_dirty(&self) -> bool {
+        field(self.mmfr1, 0) >= 2
     }
 
     /// PMUv3: ID_AA64DFR0_EL1.PMUVer [11:8] in 1..=14. 0b1111 is IMPLEMENTATION DEFINED, not PMUv3.
@@ -210,25 +227,24 @@ pub const fn level_missing(r: &IdRegs, minor: u8) -> Option<&'static str> {
     None
 }
 
-/// Weakest FEAT_BBM among CPUs that have come up. Break-before-make stays on until `expect` is met.
-pub struct BbmSurvey {
-    noted: AtomicU64,
+/// Weakest FEAT_BBM among CPUs that have come up. Break-before-make stays on until `expect` is met;
+/// a CPU at or past `N` is never counted, so it keeps it on.
+pub struct BbmSurveyOf<const W: usize, const N: usize> {
+    noted: AtomicCpuSet<W, N>,
     expected: AtomicUsize,
     lacking: AtomicBool,
 }
 
-impl BbmSurvey {
+impl<const W: usize, const N: usize> BbmSurveyOf<W, N> {
     pub const fn new() -> Self {
-        BbmSurvey { noted: AtomicU64::new(0), expected: AtomicUsize::new(0), lacking: AtomicBool::new(false) }
+        Self { noted: AtomicCpuSet::new(), expected: AtomicUsize::new(0), lacking: AtomicBool::new(false) }
     }
 
     pub fn note(&self, cpu: usize, level2: bool) {
         if !level2 {
             self.lacking.store(true, Ordering::Relaxed);
         }
-        if cpu < u64::BITS as usize {
-            self.noted.fetch_or(1 << cpu, Ordering::Release);
-        }
+        self.noted.set(cpu);
     }
 
     pub fn expect(&self, cpus: usize) {
@@ -241,15 +257,17 @@ impl BbmSurvey {
             return true;
         }
         let expected = self.expected.load(Ordering::Acquire);
-        expected == 0 || (self.noted.load(Ordering::Acquire).count_ones() as usize) < expected
+        expected == 0 || self.noted.load().weight() < expected
     }
 }
 
-impl Default for BbmSurvey {
+impl<const W: usize, const N: usize> Default for BbmSurveyOf<W, N> {
     fn default() -> Self {
         Self::new()
     }
 }
+
+pub type BbmSurvey = BbmSurveyOf<MASK_WORDS, NR_CPUS>;
 
 static BBM: BbmSurvey = BbmSurvey::new();
 
@@ -289,6 +307,15 @@ pub fn read_id_regs() -> IdRegs {
     #[cfg(not(all(target_arch = "aarch64", target_os = "none")))]
     {
         IdRegs::default()
+    }
+}
+
+/// Per PE, before ring 3 and before `PSTATE.A` is cleared. Sets `SCTLR_EL1.IESB` where FEAT_RAS and FEAT_IESB exist, so an SError taken at EL0 is attributable to that task (`sysregs::serror_verdict`). Not set: an SError from EL0 stays fatal.
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub fn init_ras() {
+    let id = read_id_regs();
+    if id.ras() && id.iesb() {
+        crate::sysregs::write_sctlr_el1(crate::sysregs::read_sctlr_el1() | crate::sysregs::SCTLR_EL1_IESB);
     }
 }
 
@@ -424,6 +451,17 @@ mod tests {
     }
 
     #[test]
+    fn ras_iesb_own_nibbles() {
+        let z = IdRegs::default();
+        assert!(IdRegs { pfr0: 1 << 28, ..z }.ras());
+        assert!(!IdRegs { pfr0: !(0xF << 28), ..z }.ras(), "another PFR0 field leaked into RAS");
+        assert!(!IdRegs { mmfr2: !0, ..z }.ras(), "MMFR2 leaked into RAS");
+        assert!(IdRegs { mmfr2: 1 << 12, ..z }.iesb());
+        assert!(!IdRegs { mmfr2: !(0xF << 12), ..z }.iesb(), "another MMFR2 field leaked into IESB");
+        assert!(!IdRegs { pfr0: !0, ..z }.iesb(), "PFR0 leaked into IESB");
+    }
+
+    #[test]
     fn the_e0pd_bit_comes_from_mmfr2_top_nibble() {
         let r = |mmfr2| IdRegs { mmfr2, ..IdRegs::default() };
         assert!(r(1 << 60).e0pd());
@@ -505,5 +543,32 @@ mod tests {
     #[test]
     fn a_build_that_is_not_bare_metal_aarch64_detects_nothing_without_trapping() {
         assert_eq!(detect(), Features::NONE);
+    }
+
+    #[test]
+    fn bbm_counts_cpus_past_64() {
+        let all = BbmSurveyOf::<3, 192>::new();
+        all.expect(131);
+        for cpu in 0..=130 {
+            all.note(cpu, true);
+        }
+        assert!(!all.needs_bbm());
+
+        let short = BbmSurveyOf::<3, 192>::new();
+        short.expect(131);
+        for cpu in 0..130 {
+            short.note(cpu, true);
+        }
+        assert!(short.needs_bbm());
+    }
+
+    #[test]
+    fn bbm_skips_cpu_at_n() {
+        let s = BbmSurveyOf::<3, 192>::new();
+        s.expect(1);
+        s.note(192, true);
+        assert!(s.needs_bbm());
+        s.note(191, true);
+        assert!(!s.needs_bbm());
     }
 }

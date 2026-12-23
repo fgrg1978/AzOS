@@ -8,3 +8,26 @@ pub mod ep_queue;
 
 #[path = "../../../../crates/core/ipc/src/port_link.rs"]
 pub mod port_link;
+
+// The dispatch integration fixture queues undonated calls to one server.
+#[cfg(not(test))]
+extern crate self as azos_sched;
+#[cfg(not(test))]
+pub fn idx_for_tid(_: u32) -> Option<usize> {
+    unreachable!("dispatch has no donated call to retarget")
+}
+#[cfg(not(test))]
+mod fastcall {
+    pub fn retarget_donation(_: usize, _: u32, _: usize) -> Option<u32> {
+        unreachable!("dispatch has no donated call to retarget")
+    }
+    pub fn wake_members(_: u32, _: &[u32]) {
+        unreachable!("dispatch has no group")
+    }
+}
+#[cfg(not(test))]
+mod endpoint {
+    pub fn group_emptied(_: usize, _: u32) {
+        unreachable!("dispatch has no group")
+    }
+}

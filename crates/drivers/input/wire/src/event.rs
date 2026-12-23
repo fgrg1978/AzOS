@@ -61,22 +61,19 @@ pub const DROPS_OFFSET: usize = 256 + RING_CAP as usize * 8;
 
 pub const REGION_BYTES: usize = DROPS_OFFSET + 64;
 
-/// Stream-ring slots, a power of two. Every event, console-byte keys included, for the input server. Written only with `INPUTD`. The terminal server drains only the first ring, which the focus word gates along with the console.
+/// Stream-ring slots, a power of two. Every event, console-byte keys included, for the input server. Written only with `INPUTD`. The ring lives on the focus page, which only the drivers and the input server map. The terminal server drains only the first ring, which the focus word gates along with the console.
 pub const STREAM_CAP: u32 = 128;
 
-/// Offset of the stream ring, 64-byte aligned after the first ring's counter line.
-pub const STREAM_OFFSET: usize = REGION_BYTES;
+/// Focus word on the first line of its own page: 0 is the console, also before the input server runs and after it exits, otherwise the holder's generation. Only the input server can write it, because the terminal server maps only the event region. A Secure Attention chord sets it back to 0.
+pub const FOCUS_OFFSET: usize = 0;
+
+pub const STREAM_OFFSET: usize = FOCUS_OFFSET + 64;
 
 /// Offset of the stream's drop count after the stream ring. The input server resynchronizes the key and button state it holds when this moves.
 pub const STREAM_DROPS_OFFSET: usize = STREAM_OFFSET + 256 + STREAM_CAP as usize * 8;
 
-/// Both rings and both counter lines. Less than one page.
-pub const REGION_TOTAL: usize = STREAM_DROPS_OFFSET + 64;
-
-/// Focus word on its own page: 0 is the console, also before the input server runs and after it exits, otherwise the holder's generation. Only the input server can write it, because the terminal server maps the event region read-write. A Secure Attention chord sets it back to 0.
-pub const FOCUS_OFFSET: usize = 0;
-
-pub const FOCUS_BYTES: usize = FOCUS_OFFSET + 64;
+/// Used bytes of the focus page: the focus word, the stream ring and its counter line.
+pub const FOCUS_BYTES: usize = STREAM_DROPS_OFFSET + 64;
 
 /// Bit 15 of a stream word's type (evdev types stop at 0x1f): the console was given the event, so the input server tracks it and delivers it to no holder. The first ring never carries the bit.
 pub const STREAM_CONSOLE: u64 = 1 << 15;

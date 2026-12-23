@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A disk on a `Cap<File>` with a position and no seek. Forward skips by reading. Backward reopens at the start.
+//! A disk on one open `Cap<File>`. Forward skips by reading. Backward goes on from the start of the same file: the name may be another file by then.
 //! One call spends at most [`WORK_BYTES`] (renewed by `refill`). Past that, `IoError::Again` and the position stays where the work got. The next call continues. A flush spends a whole budget.
 
 use crate::blk::{BlockStore, IoError};
@@ -10,12 +10,18 @@ const SKIP: usize = 4096;
 /// Bytes of file work (skipped or transferred) one renewal allows: 16 calls.
 pub const WORK_BYTES: usize = 16 * SKIP;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edge {
+    Start,
+    End,
+}
+
 pub trait SeqFile {
     /// Read at the position; 0 at the end of the file.
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError>;
     fn write(&mut self, data: &[u8]) -> Result<usize, IoError>;
-    /// Reopen the file with the position at its start.
-    fn rewind(&mut self) -> Result<(), IoError>;
+    /// Move the position of the open file, and answer it.
+    fn seek_edge(&mut self, edge: Edge) -> Result<u64, IoError>;
     fn sync(&mut self) -> Result<(), IoError>;
 }
 
@@ -27,11 +33,18 @@ pub struct SeqStore<F: SeqFile> {
     ro: bool,
     /// Work left before the next [`BlockStore::refill`].
     left: usize,
-    /// Times the file was reopened to go backward.
+    /// Times the position went back to the start.
     pub rewinds: u32,
 }
 
 impl<F: SeqFile> SeqStore<F> {
+    /// The disk is as large as the file that is open, whatever its name says now.
+    pub fn open(mut file: F, ro: bool) -> Result<Self, IoError> {
+        let bytes = file.seek_edge(Edge::End)?;
+        file.seek_edge(Edge::Start)?;
+        Ok(Self::new(file, bytes, ro))
+    }
+
     /// `bytes` rounded down to whole sectors. `file` is open at its start.
     pub fn new(file: F, bytes: u64, ro: bool) -> Self {
         SeqStore { file, pos: Some(0), sectors: bytes / SECTOR_SIZE as u64, ro, left: WORK_BYTES, rewinds: 0 }
@@ -47,9 +60,8 @@ impl<F: SeqFile> SeqStore<F> {
         let mut pos = match self.pos {
             Some(p) if p <= off => p,
             _ => {
-                // The file is closed and reopened: unknown until it is open.
                 self.pos = None;
-                self.file.rewind()?;
+                self.file.seek_edge(Edge::Start)?;
                 self.rewinds += 1;
                 0
             }

@@ -33,15 +33,15 @@ fn key(name: &[u8]) -> Vec<u8> {
 }
 
 impl Vol for &mut Mem {
-    fn read_file(&mut self, name: &[u8], f: &mut dyn FnMut(&[u8])) -> bool {
+    fn read_file(&mut self, name: &[u8], f: &mut dyn FnMut(&[u8])) -> Result<bool, ()> {
         match self.files.get(&key(name)) {
             Some(b) => {
                 for c in b.chunks(100) {
                     f(c);
                 }
-                true
+                Ok(true)
             }
-            None => false,
+            None => Ok(false),
         }
     }
 
@@ -162,8 +162,8 @@ impl Host for Kernel<'_> {
     fn tally(&self) -> ([u32; CLASSES], [u32; CLASSES], [(u32, u32); Held::SUBJECTS]) {
         (self.2, [0; CLASSES], [(0, 0); Held::SUBJECTS])
     }
-    fn publish(&mut self, k: u16, p: &[u8]) -> u64 {
-        publish(self.0, self.1, k, p)
+    fn publish(&mut self, k: u16, p: &[u8]) -> Option<u64> {
+        Some(publish(self.0, self.1, k, p))
     }
     fn sealed(&mut self, _: &Seal, _: bool) {}
     fn note(&mut self, _: Note) {}

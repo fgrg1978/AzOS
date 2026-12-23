@@ -67,6 +67,10 @@ pub enum SegReject {
     /// An executable file range covers a byte of the ELF header or the
     /// program header table ([`check_exec_headers`]).
     ExecMapsHeaders,
+    /// A position-independent foreign image whose whole span, at the fixed
+    /// load base, does not fit between the null guard and the lowest address
+    /// something else owns ([`DynPlacement`]), or whose headers cannot be summed.
+    Span,
 }
 
 /// `PF_X` and `PF_W` in a program header's `p_flags`.
@@ -611,6 +615,39 @@ pub struct ImageParams {
     /// it maps none and refuses every image that names one.
     pub sysimage_note_type: u32,
     pub sysimage: Option<SysImage>,
+    /// Placement of a foreign `ET_DYN` image. `None`: the Linux personality is
+    /// off, and such an image stays refused at the null guard.
+    pub foreign_dyn: Option<DynPlacement>,
+    /// How far a native `ET_DYN` image is moved from its link address: a multiple of the page size and of
+    /// every segment alignment, from [`aslr_steps`]. 0 keeps it where it was linked.
+    pub aslr_delta: usize,
+}
+
+/// Where a foreign `ET_DYN` image is loaded. It carries no link address of its
+/// own (every segment at `p_vaddr` from 0), so the kernel gives it a fixed base:
+/// Kconfig `LX_ET_DYN_BASE`, taken from the Linux personality. A native
+/// `ET_DYN` is not placed by the walk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DynPlacement {
+    /// Load bias: a multiple of the page size. A segment at `p_vaddr` lands at
+    /// `base + p_vaddr`, the entry at `base + e_entry`.
+    pub base: usize,
+    /// Lowest address the image's span may not reach: [`span_ceiling`].
+    pub ceiling: usize,
+}
+
+/// The lowest of the addresses a loaded span must stay under: the Linux mmap
+/// area (`azos_sched::user_mmap_area`), the bottom of the stack region, and
+/// the vDSO. Canary `elf-span-mmap-canary` leaves the mmap area out.
+pub const fn span_ceiling(mmap_floor: usize, stack_floor: usize, vdso_base: usize) -> usize {
+    let mut c = if cfg!(feature = "elf-span-mmap-canary") { usize::MAX } else { mmap_floor };
+    if stack_floor < c {
+        c = stack_floor;
+    }
+    if vdso_base < c {
+        c = vdso_base;
+    }
+    c
 }
 
 /// ELF header fields the loader reads.
@@ -661,6 +698,109 @@ pub fn parse_header(elf: &[u8], machine: u16) -> Option<ElfHeader> {
     Some(hdr)
 }
 
+/// What [`image_span`] reads from the program headers of an `ET_DYN` image.
+struct Span {
+    lo: usize,
+    hi: usize,
+    /// Largest `p_align` of a `PT_LOAD`.
+    align: usize,
+    native: bool,
+    /// Names a system image, whose window is fixed.
+    sysimage: bool,
+}
+
+/// The lowest and highest address of the `PT_LOAD` segments of `elf`, as linked. `Ok(None)` when a program header is
+/// outside the blob; `Err` when a segment's end wraps.
+fn image_span(elf: &[u8], hdr: ElfHeader, p: &ImageParams) -> Result<Option<Span>, SegReject> {
+    let mut s = Span { lo: usize::MAX, hi: 0, align: 0, native: false, sysimage: false };
+    for i in 0..hdr.phnum {
+        let Some(ph) = ph_at(elf, hdr, i) else { return Ok(None) };
+        match rd32(elf, ph) {
+            PT_NOTE => {
+                s.native |= abi_note(elf, ph, p.abi_note_type, p.abi_note_type_pre_v1).is_some();
+                azos_notes(elf, ph, &mut |ty, _| {
+                    s.sysimage |= ty == p.sysimage_note_type;
+                    Ok(())
+                });
+            }
+            PT_LOAD if rd64(elf, ph + 40) != 0 => {
+                let vaddr = rd64(elf, ph + 16) as usize;
+                let Some(end) = vaddr.checked_add(rd64(elf, ph + 40) as usize) else { return Err(SegReject::Span) };
+                s.lo = s.lo.min(vaddr);
+                s.hi = s.hi.max(end);
+                s.align = s.align.max(rd64(elf, ph + 48) as usize);
+            }
+            _ => {}
+        }
+    }
+    Ok(Some(s))
+}
+
+/// Load bias of the image `elf`. A native `ET_DYN` image takes `p.aslr_delta` (checked against the null guard and
+/// the end of the low area, and 0 when the image names a system image). A foreign `ET_DYN` image whose lowest
+/// segment lies under the null guard takes `p.foreign_dyn`'s base. Every other image: 0.
+/// The whole span `[base + lowest p_vaddr, base + highest p_vaddr + p_memsz)` is
+/// checked here, before the first segment is mapped, against the null guard
+/// and [`DynPlacement::ceiling`]: a segment accepted one at a time could still
+/// leave a later one over the stack or the mmap area.
+/// Canary `lx-dyn-bias-canary`: no foreign bias, the image is refused at the guard.
+pub fn load_bias(elf: &[u8], hdr: ElfHeader, p: &ImageParams) -> Result<usize, SegReject> {
+    if hdr.e_type != ET_DYN || (p.foreign_dyn.is_none() && p.aslr_delta == 0) {
+        return Ok(0);
+    }
+    let Some(span) = image_span(elf, hdr, p)? else { return Ok(0) };
+    if span.native {
+        return native_bias(&span, p);
+    }
+    let Some(place) = p.foreign_dyn else { return Ok(0) };
+    if cfg!(feature = "lx-dyn-bias-canary") || span.hi == 0 || span.lo >= p.limits.guard_limit {
+        return Ok(0);
+    }
+    let fits = place.base % p.limits.page_size == 0
+        && place.base.checked_add(span.lo).is_some_and(|start| start >= p.limits.guard_limit)
+        && place.base.checked_add(page_up(span.hi, p.limits.page_size)).is_some_and(|end| end <= place.ceiling);
+    if fits { Ok(place.base) } else { Err(SegReject::Span) }
+}
+
+fn native_bias(span: &Span, p: &ImageParams) -> Result<usize, SegReject> {
+    let d = p.aslr_delta;
+    if d == 0 || span.hi == 0 || span.sysimage {
+        return Ok(0);
+    }
+    let aligned = d % p.limits.page_size == 0 && (span.align <= 1 || d % span.align == 0);
+    let fits = span.lo.checked_add(d).is_some_and(|start| start >= p.limits.guard_limit)
+        && page_up(span.hi, p.limits.page_size).checked_add(d).is_some_and(|end| end <= p.limits.low_max);
+    if aligned && fits { Ok(d) } else { Err(SegReject::Span) }
+}
+
+/// The displacements a native `ET_DYN` image can take: `Some((step, count))` where `delta = k * step` for `k` in
+/// `0..count`. `step` is `want` raised to the page size and to the segments' alignment; `count` is how many steps
+/// leave the image's end under the end of the low area (`SegLimits::low_max`). `None` for a foreign or
+/// fixed-address image, one that names a system image, or one with no room for a second place.
+pub fn aslr_steps(elf: &[u8], hdr: ElfHeader, p: &ImageParams, want: usize) -> Option<(usize, usize)> {
+    if hdr.e_type != ET_DYN {
+        return None;
+    }
+    let span = image_span(elf, hdr, p).ok()??;
+    if !span.native || span.sysimage || span.hi == 0 || span.lo < p.limits.guard_limit {
+        return None;
+    }
+    let step = want.max(p.limits.page_size).max(span.align).checked_next_power_of_two()?;
+    let room = p.limits.low_max.checked_sub(page_up(span.hi, p.limits.page_size))?;
+    let count = room / step + 1;
+    (count > 1).then_some((step, count))
+}
+
+/// The displacement for `word`, 64 uniform bits: `step * k`, `k` in `0..count`. 0 when `count` is 1 or less.
+pub fn pick_delta(word: u64, step: usize, count: usize) -> usize {
+    if count <= 1 {
+        return 0;
+    }
+    let word = if cfg!(feature = "aslr-fixed-seed-canary") { 0x5555_5555_5555_5555 } else { word };
+    let k = ((u128::from(word) * count as u128) >> 64) as usize;
+    k * step
+}
+
 /// One accepted `PT_LOAD`: its header fields and the pages it maps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Segment {
@@ -705,6 +845,11 @@ pub struct WalkEnd {
     /// The system image the note names, as this kernel maps it. The loader
     /// maps that window.
     pub sysimage: Option<SysImage>,
+    /// Load bias of the segments and the entry ([`load_bias`]); 0 for every
+    /// image the walk does not place.
+    pub bias: usize,
+    /// `e_entry` plus the bias: the user PC.
+    pub entry: u64,
 }
 
 /// Accepted `PT_LOAD` segments, in the order the loader maps them. The first
@@ -728,10 +873,16 @@ pub struct SegWalk<'a> {
     stack_req: usize,
     native: bool,
     sysimage: Option<SysImage>,
+    bias: usize,
+    unplaced: Option<SegReject>,
 }
 
 impl<'a> SegWalk<'a> {
     pub fn new(elf: &'a [u8], file_len: usize, hdr: ElfHeader, p: ImageParams) -> Self {
+        let (bias, unplaced) = match load_bias(elf, hdr, &p) {
+            Ok(b) => (b, None),
+            Err(r) => (0, Some(r)),
+        };
         SegWalk {
             elf,
             file_len,
@@ -754,6 +905,8 @@ impl<'a> SegWalk<'a> {
             stack_req: 0,
             native: false,
             sysimage: None,
+            bias,
+            unplaced,
         }
     }
 
@@ -764,6 +917,8 @@ impl<'a> SegWalk<'a> {
             stack_req: self.stack_req,
             native: self.native,
             sysimage: self.sysimage,
+            bias: self.bias,
+            entry: self.hdr.entry.saturating_add(self.bias as u64),
         }
     }
 
@@ -794,6 +949,9 @@ impl<'a> SegWalk<'a> {
 
     fn advance(&mut self) -> Result<Option<Segment>, WalkReject> {
         let elf = self.elf;
+        if let Some(r) = self.unplaced.take() {
+            return Err(WalkReject::Segment(r));
+        }
         while self.next < self.hdr.phnum {
             let i = self.next;
             self.next += 1;
@@ -829,7 +987,7 @@ impl<'a> SegWalk<'a> {
             }
             let flags = rd32(elf, ph + 4);
             let offset = rd64(elf, ph + 8) as usize;
-            let vaddr = rd64(elf, ph + 16) as usize;
+            let vaddr = (rd64(elf, ph + 16) as usize).saturating_add(self.bias);
             let filesz = rd64(elf, ph + 32) as usize;
             let memsz = rd64(elf, ph + 40) as usize;
             let range = match check_pt_load(offset, vaddr, filesz, memsz, self.file_len, self.prev_seg_end, self.p.limits) {
@@ -857,7 +1015,7 @@ impl<'a> SegWalk<'a> {
             // execute, so an `RWX` header advertises X and faults on fetch.
             // Match the mapper, not the header bits.
             if flags & PF_X != 0 && flags & PF_W == 0 {
-                let e = self.hdr.entry as usize;
+                let e = (self.hdr.entry as usize).saturating_add(self.bias);
                 if e >= vaddr && e < vaddr.saturating_add(filesz) {
                     self.entry_ok = true;
                 }
@@ -986,12 +1144,13 @@ pub fn fill_runs(
 // A native image (it carries the ABI note) is `ET_DYN` or `ET_EXEC`.
 // `ET_DYN` is a static PIE whose only dynamic relocations are the machine's
 // `R_*_RELATIVE`, each on a word of a writable segment, so it can run at
-// any base. The loader may move it; startup adds the displacement.
+// any base. With `USER_ASLR` the loader moves it by a distance
+// ([`aslr_steps`]) and relocates it ([`apply_relocs`]) before it runs; at the
+// linked address nothing is applied: lld did, for that address
+// (`--apply-dynamic-relocs` in sdk/targets).
 // `ET_EXEC` is fixed, loaded where it was linked (already inside the user
 // range, like every image the walk accepts), never relocated, and it cannot
-// use a system image. Neither asks for a dynamic linker. Load does not
-// apply relocations: lld does, for the link address (`--apply-dynamic-relocs`
-// in sdk/targets), and the loader maps the image there.
+// use a system image. Neither asks for a dynamic linker.
 // `tools/lint/elf_relocs.py` holds built images to the same rules.
 
 /// `e_type` of a fixed-address image, and of a position-independent one.
@@ -1001,6 +1160,9 @@ pub const ET_DYN: u16 = 3;
 pub const PT_DYNAMIC: u32 = 2;
 pub const PT_INTERP: u32 = 3;
 
+/// `p_type` of `PT_GNU_RELRO`: the range of a writable segment that is read-only once relocated.
+pub const PT_GNU_RELRO: u32 = 0x6474_e552;
+
 /// `*word = base + addend`. The only dynamic relocation a native image has.
 pub const R_RISCV_RELATIVE: u32 = 3;
 pub const R_AARCH64_RELATIVE: u32 = 1027;
@@ -1009,6 +1171,8 @@ pub const R_X86_64_RELATIVE: u32 = 8;
 /// Bytes in one `Elf64_Rela`, and in one `Elf64_Dyn`.
 const RELA_ENT: usize = 24;
 const DYN_ENT: usize = 16;
+/// Bytes in one `DT_RELR` entry.
+const RELR_ENT: usize = 8;
 
 const DT_NULL: u64 = 0;
 const DT_NEEDED: u64 = 1;
@@ -1023,6 +1187,7 @@ const DT_JMPREL: u64 = 23;
 const DT_FLAGS: u64 = 30;
 const DT_RELRSZ: u64 = 35;
 const DT_RELR: u64 = 36;
+const DT_RELRENT: u64 = 37;
 const DF_TEXTREL: u64 = 4;
 
 /// `R_*_RELATIVE` for `machine`. Any other machine matches nothing.
@@ -1042,8 +1207,9 @@ pub enum RelocReject {
     ElfType(u16),
     /// Asks for a dynamic linker (`PT_INTERP`). There isn't one.
     Interp,
-    /// The dynamic table names some other relocation, or a library
-    /// (`DT_NEEDED`, PLT, `DT_REL`, `DT_RELR`, text relocations). The tag.
+    /// A foreign image asks for a dynamic linker; only static foreign images run.
+    ForeignInterp,
+    /// The tag of another relocation or a library (`DT_NEEDED`, PLT, `DT_REL`, text relocations).
     Form(u64),
     /// Not this machine's `R_*_RELATIVE`.
     Type(u32),
@@ -1051,6 +1217,8 @@ pub enum RelocReject {
     Target(u64),
     /// The dynamic table or the relocation table cannot be read whole.
     Table,
+    /// `PT_GNU_RELRO` is repeated, or does not sit inside one writable `PT_LOAD`.
+    Relro,
 }
 
 impl core::fmt::Display for RelocReject {
@@ -1058,10 +1226,12 @@ impl core::fmt::Display for RelocReject {
         match self {
             RelocReject::ElfType(t) => write!(f, "e_type {t} is not an executable"),
             RelocReject::Interp => write!(f, "it asks for a dynamic linker"),
+            RelocReject::ForeignInterp => write!(f, "a foreign image asks for a dynamic linker; only static foreign images run"),
             RelocReject::Form(tag) => write!(f, "dynamic tag {tag} is not a relative relocation"),
             RelocReject::Type(t) => write!(f, "relocation type {t} is not the relative one"),
             RelocReject::Target(at) => write!(f, "relocation at {at:#x} is outside a writable segment"),
             RelocReject::Table => write!(f, "its relocation table does not read"),
+            RelocReject::Relro => write!(f, "its PT_GNU_RELRO is repeated or outside a writable segment"),
         }
     }
 }
@@ -1072,22 +1242,96 @@ fn ph_at(elf: &[u8], hdr: ElfHeader, i: usize) -> Option<usize> {
     (ph.checked_add(56)? <= elf.len()).then_some(ph)
 }
 
-/// Native images ([`WalkEnd::native`]) are `ET_DYN` or `ET_EXEC`, with no `PT_INTERP`. A foreign image is
-/// not held to it. Canary `elf-etype-canary`: any `e_type` passes.
+/// No image has a `PT_INTERP`, and a native one is `ET_DYN` or `ET_EXEC`. Canaries: `elf-etype-canary` (any
+/// `e_type`), `foreign-interp-canary` (a foreign image may ask for a linker).
 pub fn check_native_layout(elf: &[u8], hdr: ElfHeader, native: bool) -> Result<(), RelocReject> {
-    if !native {
-        return Ok(());
-    }
-    if !matches!(hdr.e_type, ET_DYN | ET_EXEC) && !cfg!(feature = "elf-etype-canary") {
+    if native && !matches!(hdr.e_type, ET_DYN | ET_EXEC) && !cfg!(feature = "elf-etype-canary") {
         return Err(RelocReject::ElfType(hdr.e_type));
+    }
+    if !native && cfg!(feature = "foreign-interp-canary") {
+        return Ok(());
     }
     for i in 0..hdr.phnum {
         let ph = ph_at(elf, hdr, i).ok_or(RelocReject::Table)?;
         if rd32(elf, ph) == PT_INTERP {
-            return Err(RelocReject::Interp);
+            return Err(if native { RelocReject::Interp } else { RelocReject::ForeignInterp });
         }
     }
+    if native {
+        relro_header(elf, hdr)?;
+    }
     Ok(())
+}
+
+/// The `[va, va + memsz)` of the one `PT_GNU_RELRO` header, if there is one. Two headers, a range
+/// that wraps, or one that is not inside a writable `PT_LOAD` refuse the image.
+fn relro_header(elf: &[u8], hdr: ElfHeader) -> Result<Option<(usize, usize)>, RelocReject> {
+    let mut found = None;
+    for i in 0..hdr.phnum {
+        let ph = ph_at(elf, hdr, i).ok_or(RelocReject::Table)?;
+        if rd32(elf, ph) != PT_GNU_RELRO {
+            continue;
+        }
+        let (va, memsz) = (rd64(elf, ph + 16), rd64(elf, ph + 40));
+        let end = va.checked_add(memsz).ok_or(RelocReject::Relro)?;
+        if found.is_some() || (memsz != 0 && !in_writable(elf, hdr, va, memsz)) || end > usize::MAX as u64 {
+            return Err(RelocReject::Relro);
+        }
+        found = Some((va as usize, memsz as usize));
+    }
+    Ok(found.filter(|&(_, memsz)| memsz != 0))
+}
+
+/// The part of a native image the loader makes read-only once it is relocated, in whole granules.
+/// `left_writable` counts the bytes of the `PT_GNU_RELRO` range that fall in a partial granule at
+/// either end and remain outside the seal. Native admission requires this count to be zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RelroRange {
+    /// First page sealed, including a leading partial page when its prefix is padding.
+    pub start: usize,
+    /// One past the last byte sealed: the range's end, rounded down to the granule.
+    pub end: usize,
+    /// Bytes of the range outside `[start, end)`.
+    pub left_writable: usize,
+}
+
+/// The range the loader seals for the image `elf`, `granule` being the kernel's translation granule
+/// (a power of two). `None` for an image without `PT_GNU_RELRO`, for a foreign one (a foreign
+/// program relocates itself inside its RELRO and is left to seal it), or when `PT_GNU_RELRO` is
+/// empty. The range comes from the program headers of the image the loader validated, never from
+/// a later datum. Canary `relro-writable-canary`: the headers are ignored.
+pub fn relro_range(elf: &[u8], hdr: ElfHeader, granule: usize, native: bool) -> Result<Option<RelroRange>, RelocReject> {
+    if !native || cfg!(feature = "relro-writable-canary") {
+        return Ok(None);
+    }
+    if !granule.is_power_of_two() {
+        return Err(RelocReject::Relro);
+    }
+    let Some((va, memsz)) = relro_header(elf, hdr)? else { return Ok(None) };
+    let end = va + memsz;
+    let mask = granule - 1;
+    let first = va & !mask;
+    // LLD can start both RELRO and its LOAD midway through a page. Padding before the
+    // first loaded byte may be sealed. Never extend the seal over another segment.
+    let prefix_used = (0..hdr.phnum).filter_map(|i| ph_at(elf, hdr, i)).any(|ph| {
+        let base = rd64(elf, ph + 16);
+        let size = rd64(elf, ph + 40);
+        rd32(elf, ph) == PT_LOAD && size != 0 && base < va as u64 && base.saturating_add(size) > first as u64
+    });
+    let start = if first != va && prefix_used { first.checked_add(granule).ok_or(RelocReject::Relro)? } else { first };
+    let end_down = (end & !mask).max(start);
+    let sealed_bytes = end_down.saturating_sub(start.max(va));
+    Ok(Some(RelroRange { start, end: end_down, left_writable: memsz - sealed_bytes }))
+}
+
+impl RelroRange {
+    /// A native image may run only if its entire RELRO can be sealed at the actual load address.
+    pub fn placed(self, delta: usize) -> Result<(usize, usize), RelocReject> {
+        if self.left_writable != 0 {
+            return Err(RelocReject::Relro);
+        }
+        Ok((self.start.checked_add(delta).ok_or(RelocReject::Relro)?, self.end.checked_add(delta).ok_or(RelocReject::Relro)?))
+    }
 }
 
 /// `[at, at + len)` sits in a writable `PT_LOAD` of `elf`.
@@ -1113,33 +1357,31 @@ fn in_file_backed(elf: &[u8], hdr: ElfHeader, va: usize, len: usize) -> bool {
     })
 }
 
-/// Native `ET_DYN` only. Every dynamic relocation is `machine`'s
-/// `R_*_RELATIVE` on a writable word, and the dynamic table names no other
-/// kind. `read(va, buf)` copies the loaded bytes at `va` into `buf`, and
-/// returns false when they are not all there ([`read_loaded`] for a whole
-/// file). A foreign or fixed-address image is not relocated, so it is not
-/// read. Returns the count on
-/// success. Canary `elf-reloc-type-canary`: any type passes.
-pub fn check_relocs(
-    elf: &[u8],
-    hdr: ElfHeader,
-    machine: u16,
-    native: bool,
-    read: &mut dyn FnMut(usize, &mut [u8]) -> bool,
-) -> Result<usize, RelocReject> {
-    if !native || hdr.e_type != ET_DYN {
-        return Ok(0);
-    }
+/// `read(va, buf)` of [`check_relocs`]: the loaded bytes at `va` into `buf`; false when they are not all there.
+pub type RelocRead<'a> = dyn FnMut(usize, &mut [u8]) -> bool + 'a;
+
+/// What the dynamic table names: the `Elf64_Rela` table and the `DT_RELR` table, as link addresses and byte sizes.
+struct RelocTables {
+    rela: usize,
+    relasz: usize,
+    relr: usize,
+    relrsz: usize,
+}
+
+/// The relocation tables of a native `ET_DYN` image, read through `read`; `None` without a dynamic table or without
+/// relocations. Another kind of relocation, a library or a text relocation is [`RelocReject::Form`].
+fn reloc_tables(elf: &[u8], hdr: ElfHeader, read: &mut RelocRead<'_>) -> Result<Option<RelocTables>, RelocReject> {
     let dynamic = (0..hdr.phnum)
         .filter_map(|i| ph_at(elf, hdr, i))
         .find(|&ph| rd32(elf, ph) == PT_DYNAMIC)
         .map(|ph| (rd64(elf, ph + 16) as usize, rd64(elf, ph + 40) as usize));
-    let Some((dyn_va, dyn_len)) = dynamic else { return Ok(0) };
+    let Some((dyn_va, dyn_len)) = dynamic else { return Ok(None) };
     let dyn_len = dyn_len - dyn_len % DYN_ENT;
     if !in_file_backed(elf, hdr, dyn_va, dyn_len) {
         return Err(RelocReject::Table);
     }
     let (mut rela, mut relasz, mut relaent) = (None, 0usize, RELA_ENT);
+    let (mut relr, mut relrsz, mut relrent) = (None, 0usize, RELR_ENT);
     let mut e = [0u8; DYN_ENT];
     for k in 0..dyn_len / DYN_ENT {
         let at = dyn_va.checked_add(k * DYN_ENT).ok_or(RelocReject::Table)?;
@@ -1152,41 +1394,151 @@ pub fn check_relocs(
             DT_RELA => rela = Some(val as usize),
             DT_RELASZ => relasz = val as usize,
             DT_RELAENT => relaent = val as usize,
+            DT_RELR => relr = Some(val as usize),
+            DT_RELRSZ => relrsz = val as usize,
+            DT_RELRENT => relrent = val as usize,
             DT_FLAGS if val & DF_TEXTREL == 0 => {}
-            DT_NEEDED | DT_PLTRELSZ | DT_REL | DT_RELSZ | DT_TEXTREL | DT_JMPREL | DT_FLAGS | DT_RELRSZ | DT_RELR => {
+            DT_NEEDED | DT_PLTRELSZ | DT_REL | DT_RELSZ | DT_TEXTREL | DT_JMPREL | DT_FLAGS => {
                 return Err(RelocReject::Form(tag));
             }
             _ => {}
         }
     }
-    if relasz == 0 {
+    if relasz == 0 && relrsz == 0 {
+        return Ok(None);
+    }
+    let rela_ok = relasz == 0
+        || rela.is_some_and(|t| relaent == RELA_ENT && relasz % RELA_ENT == 0 && in_file_backed(elf, hdr, t, relasz));
+    let relr_ok = relrsz == 0
+        || relr.is_some_and(|t| relrent == RELR_ENT && relrsz % RELR_ENT == 0 && in_file_backed(elf, hdr, t, relrsz));
+    if !rela_ok || !relr_ok {
+        return Err(RelocReject::Table);
+    }
+    Ok(Some(RelocTables { rela: rela.unwrap_or(0), relasz, relr: relr.unwrap_or(0), relrsz }))
+}
+
+/// Every dynamic relocation of a native `ET_DYN` image, in table order: `f(va, addend, read)` with the link address
+/// of the relocated word and, for an `Elf64_Rela`, its addend (`None` for an entry of the `DT_RELR` table, whose
+/// addend is the word's own contents). Each `Elf64_Rela` is `machine`'s `R_*_RELATIVE`. Returns how many there were.
+/// A foreign or fixed-address image has none. Canary `elf-reloc-type-canary`: any type passes.
+fn each_reloc(
+    elf: &[u8],
+    hdr: ElfHeader,
+    machine: u16,
+    native: bool,
+    read: &mut RelocRead<'_>,
+    f: &mut dyn FnMut(usize, Option<u64>, &mut RelocRead<'_>) -> Result<(), RelocReject>,
+) -> Result<usize, RelocReject> {
+    if !native || hdr.e_type != ET_DYN {
         return Ok(0);
     }
-    let Some(table) = rela.filter(|&t| relaent == RELA_ENT && relasz % RELA_ENT == 0 && in_file_backed(elf, hdr, t, relasz))
-    else {
-        return Err(RelocReject::Table);
-    };
+    let Some(t) = reloc_tables(elf, hdr, read)? else { return Ok(0) };
     let relative = relative_type(machine);
+    let mut count = 0usize;
     let mut buf = [0u8; 16 * RELA_ENT];
     let mut done = 0usize;
-    while done < relasz {
-        let n = buf.len().min(relasz - done);
-        let at = table.checked_add(done).ok_or(RelocReject::Table)?;
+    while done < t.relasz {
+        let n = buf.len().min(t.relasz - done);
+        let at = t.rela.checked_add(done).ok_or(RelocReject::Table)?;
         if !read(at, &mut buf[..n]) {
             return Err(RelocReject::Table);
         }
         for r in buf[..n].chunks_exact(RELA_ENT) {
-            let (offset, ty) = (rd64(r, 0), rd64(r, 8) as u32);
+            let (offset, ty, addend) = (rd64(r, 0), rd64(r, 8) as u32, rd64(r, 16));
             if ty != relative && !cfg!(feature = "elf-reloc-type-canary") {
                 return Err(RelocReject::Type(ty));
             }
-            if !in_writable(elf, hdr, offset, 8) {
-                return Err(RelocReject::Target(offset));
+            f(usize::try_from(offset).map_err(|_| RelocReject::Target(offset))?, Some(addend), read)?;
+            count += 1;
+        }
+        done += n;
+    }
+    let mut words = [0u8; 16 * RELR_ENT];
+    let (mut done, mut next) = (0usize, 0usize);
+    while done < t.relrsz {
+        let n = words.len().min(t.relrsz - done);
+        let at = t.relr.checked_add(done).ok_or(RelocReject::Table)?;
+        if !read(at, &mut words[..n]) {
+            return Err(RelocReject::Table);
+        }
+        for w in words[..n].chunks_exact(RELR_ENT) {
+            let entry = rd64(w, 0);
+            if entry & 1 == 0 {
+                let va = usize::try_from(entry).map_err(|_| RelocReject::Target(entry))?;
+                f(va, None, read)?;
+                count += 1;
+                next = va.checked_add(RELR_ENT).ok_or(RelocReject::Target(entry))?;
+            } else {
+                for bit in 1..64usize {
+                    if entry >> bit & 1 != 0 {
+                        let va = (bit - 1)
+                            .checked_mul(RELR_ENT)
+                            .and_then(|o| next.checked_add(o))
+                            .ok_or(RelocReject::Target(entry))?;
+                        f(va, None, read)?;
+                        count += 1;
+                    }
+                }
+                next = next.checked_add(63 * RELR_ENT).ok_or(RelocReject::Target(entry))?;
             }
         }
         done += n;
     }
-    Ok(relasz / RELA_ENT)
+    Ok(count)
+}
+
+/// Native `ET_DYN` only. Every dynamic relocation, `Elf64_Rela` or `DT_RELR`, is `machine`'s
+/// `R_*_RELATIVE` on a word of a writable segment, and the dynamic table names no other
+/// kind. `read(va, buf)` copies the loaded bytes at `va` into `buf`, and
+/// returns false when they are not all there ([`read_loaded`] for a whole
+/// file). A foreign or fixed-address image is not relocated, so it is not
+/// read. Returns the count on
+/// success. Canary `elf-reloc-type-canary`: any type passes.
+pub fn check_relocs(
+    elf: &[u8],
+    hdr: ElfHeader,
+    machine: u16,
+    native: bool,
+    read: &mut RelocRead<'_>,
+) -> Result<usize, RelocReject> {
+    each_reloc(elf, hdr, machine, native, read, &mut |va, _, _| {
+        if in_writable(elf, hdr, va as u64, 8) { Ok(()) } else { Err(RelocReject::Target(va as u64)) }
+    })
+}
+
+/// Move a checked native `ET_DYN` image by `delta`: each relocated word becomes its target's address plus `delta`
+/// (`addend + delta` for an `Elf64_Rela`, the word's contents plus `delta` for a `DT_RELR` entry, read through
+/// `read` at the link address). `write(va + delta, word)` stores it, and returns false when it cannot. The image
+/// is relocated before it is sealed read-only, and only words of writable segments are written: text is the same
+/// bytes at every displacement. Returns how many words were written; 0 for a `delta` of 0.
+pub fn apply_relocs(
+    elf: &[u8],
+    hdr: ElfHeader,
+    machine: u16,
+    delta: usize,
+    read: &mut RelocRead<'_>,
+    write: &mut dyn FnMut(usize, u64) -> bool,
+) -> Result<usize, RelocReject> {
+    if delta == 0 {
+        return Ok(0);
+    }
+    each_reloc(elf, hdr, machine, true, read, &mut |va, addend, read| {
+        if !in_writable(elf, hdr, va as u64, 8) {
+            return Err(RelocReject::Target(va as u64));
+        }
+        let word = match addend {
+            Some(a) => a,
+            None => {
+                let mut old = [0u8; 8];
+                if !read(va, &mut old) {
+                    return Err(RelocReject::Table);
+                }
+                u64::from_le_bytes(old)
+            }
+        };
+        let at = va.checked_add(delta).ok_or(RelocReject::Target(va as u64))?;
+        if write(at, word.wrapping_add(delta as u64)) { Ok(()) } else { Err(RelocReject::Target(va as u64)) }
+    })
 }
 
 /// [`check_relocs`] `read` for a whole image in `elf`. Copies the bytes at

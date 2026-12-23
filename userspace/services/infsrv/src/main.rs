@@ -33,13 +33,13 @@ static mut SERVICE: Option<Svc> = None;
 fn serve_endpoint(svc: &mut Svc) -> ! {
     loop {
         let mut req = MsgDesc::default();
-        let Ok(Some(call)) = sys::ipc::accept_msg(&mut req) else {
+        let Ok(Some(call)) = sys::ipc::accept_msg_taking(&mut req, azos_devif::InferIdl::REQ_CAPS_MAX) else {
             sys::yield_now();
             continue;
         };
         let mut rep = MsgDesc::default();
         svc.handle(&req, &mut rep);
-        let _ = sys::ipc::reply_msg(call, &rep);
+        let _ = sys::ipc::reply_msg(call, &mut rep);
     }
 }
 

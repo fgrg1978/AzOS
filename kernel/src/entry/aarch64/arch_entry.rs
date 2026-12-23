@@ -101,8 +101,10 @@ impl ArchEntry for Entry {
     }
     fn cpu_commitments(&self) -> (u64, u64) {
         use azos_arch_api::isa::{aarch64::PAN, ExtPolicy};
+        use azos_arch::ext::qos;
         let regs = azos_arch::cpu::features::read_id_regs();
-        (0, regs.shared_instruction_mask(PAN != ExtPolicy::Never))
+        let scxt = qos::scxt_selected() && qos::csv2(regs.pfr0) >= 2;
+        (0, regs.shared_instruction_mask(PAN != ExtPolicy::Never) | ((scxt as u64) << 5))
     }
 
     fn wake_secondaries(&self, num_cpus: usize) {
@@ -125,14 +127,16 @@ impl ArchEntry for Entry {
 
     /// The redistributor is this PE's MPIDR affinity, not the hart index, and the walk stops at `MAX_HARTS` (past that is unmapped Device space). GICv2 has none: `secondary_init` returns 0. `CNTKCTL_EL1` and `TPIDRRO_EL0` are per PE.
     #[inline(always)]
-    fn secondary_irq_init(&self, _cpu: usize) {
+    fn secondary_irq_init(&self, cpu: usize) {
         let rd_base = azos_arch::smp::secondary_init(crate::MAX_HARTS);
+        crate::boot_hooks::its_attach_cpu(cpu, rd_base);
         gic::enable_ppi_at(rd_base, 0);
         gic::enable_ppi_at(rd_base, crate::entry::aarch64::TIMER_PPI_ENABLED);
         if azos_arch::pmu::irq() != 0 {
             gic::enable_ppi_at(rd_base, azos_arch::pmu::irq());
         }
         azos_arch::sysregs::init_el0_state();
+        azos_arch::cpu::features::init_ras();
         // PMUv3 is per PE.
         azos_arch::pmu::start_this_cpu();
     }

@@ -177,7 +177,7 @@ entseed_orderly_row() { # entseed_orderly_row <riscv64|aarch64>
     while [ $(qemu_count) -ge 4 ]; do sleep 2; done
     if [ "$isa" = riscv64 ]; then
         par_ready
-        "$QEMU" -machine virt -nographic -bios default -kernel "${ENTSEED_ORD_RV_KERNEL}" -no-reboot -smp 2 \
+        "$QEMU_RV" --no-zkr -machine virt -nographic -bios default -kernel "${ENTSEED_ORD_RV_KERNEL}" -no-reboot -smp 2 \
             -global virtio-mmio.force-legacy=false \
             -drive file="$disk",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 \
             -device virtio-rng-device </dev/null >"$log" 2>&1 &
@@ -570,7 +570,7 @@ blk_discard_row() { # blk_discard_row <label> <rv|arm> <pass|canary>
         make_disk $AZOS_OUT/build/disk.img; cp $AZOS_OUT/build/disk.img "$img"
         kimg="$CI_LOG_DIR/${tag}-kernel.elf"; cp "$KERNEL" "$kimg"
         par_ready
-        "$QEMU" -machine virt -nographic -bios default -kernel "$kimg" -smp 2 \
+        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp 2 \
             -global virtio-mmio.force-legacy=false \
             -drive file="$img",if=none,format=raw,id=hd0 \
             -device virtio-blk-device,drive=hd0 </dev/null >"$log" 2>&1 &
@@ -768,7 +768,7 @@ boot_count_row() {
     bootcount_bg_boot() { # <log> <max-half-seconds> <stop-regex>
         local out="$1" secs="$2" stop="$3"
         par_ready
-        "$QEMU" -machine virt -nographic -bios default -kernel "$KERNEL" \
+        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$KERNEL" \
             -smp 2 -global virtio-mmio.force-legacy=false \
             -drive file="$disk_copy",if=none,format=raw,id=hd0 \
             -device virtio-blk-device,drive=hd0 </dev/null >"$out" 2>&1 &
@@ -850,7 +850,7 @@ orderly_reboot_row() { # orderly_reboot_row [canary]
     make_disk $AZOS_OUT/build/disk.img
     cp $AZOS_OUT/build/disk.img "$disk"
     par_ready
-    "$QEMU" -machine virt -nographic -bios default -kernel "$KERNEL" -no-reboot \
+    "$QEMU_RV" -machine virt -nographic -bios default -kernel "$KERNEL" -no-reboot \
         -smp 2 -global virtio-mmio.force-legacy=false ${app:+-append "$app"} \
         -drive file="$disk",if=none,format=raw,id=hd0 \
         -device virtio-blk-device,drive=hd0 </dev/null >"$log1" 2>&1 &
@@ -875,7 +875,7 @@ orderly_reboot_row() { # orderly_reboot_row [canary]
         echo "      log kept: $log1 (disk: $disk)"; return
     fi
     par_ready
-    "$QEMU" -machine virt -nographic -bios default -kernel "$KERNEL" -no-reboot \
+    "$QEMU_RV" -machine virt -nographic -bios default -kernel "$KERNEL" -no-reboot \
         -smp 2 -global virtio-mmio.force-legacy=false \
         -drive file="$disk",if=none,format=raw,id=hd0 \
         -device virtio-blk-device,drive=hd0 </dev/null >"$log2" 2>&1 &
@@ -958,13 +958,13 @@ pstore_row() { # pstore_row <isa: rv|arm> <mode: valid|corrupt>
         cp "$A64_IMG" "$kimg"
     fi
     rm -f "$src_disk"
-    if ! make "$src_disk" >/dev/null 2>&1; then bad; echo "      make $src_disk failed"; return; fi
+    if ! logged make "$src_disk"; then bad; echo "      make $src_disk failed"; return; fi
     cp "$src_disk" "$disk"
     par_ready   # the wait below happens in the job, not in the gate
     while [ $(qemu_count) -ge 4 ]; do sleep 2; done
     if [ "$isa" = rv ]; then
         par_ready
-        "$QEMU" -machine virt -nographic -bios default -kernel "$kimg" -smp 2 \
+        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp 2 \
             -global virtio-mmio.force-legacy=false \
             -drive file="$disk",if=none,format=raw,id=hd0 \
             -device virtio-blk-device,drive=hd0 </dev/null >"$log" 2>&1 &
@@ -1081,8 +1081,8 @@ host_job host_canary_row "ext4: a key forgets its opener's directory canary" fs-
 
 # gate-slot: host_cfg_row 280
 gate_rows_ext4_a_key_s_floor_in_stat_listing_and_statfs_canary() {
-host_job host_canary_row "ext4: a key's floor in stat, listing and statfs canary" fs-tests endpoint-floor-canary stat_listing_and_statfs_refuse_a_link_out_of_the_callers_directory
-host_job host_canary_row "ext4: a key's floor in an open of a link canary" fs-tests endpoint-floor-canary a_link_out_of_the_callers_directory_is_not_opened
+host_job host_canary_row "ext4: a key's floor in stat, listing and statfs canary" fs-tests endpoint-floor-canary stat_list_statfs_at_floor
+host_job host_canary_row "ext4: a key's floor in an open of a link canary" fs-tests endpoint-floor-canary link_resolves_at_the_floor
 } # gate rows
 
 # gate-slot: host_cfg_row 310
@@ -1095,6 +1095,13 @@ host_job host_canary_row "fs: azvol commits its superblock without the FUA canar
 host_job host_canary_row "fs: a backend without the floor serves beneath it canary" fs-tests beneath-default-open-canary a_backend_without_the_floor_serves_only_a_caller_rooted_at_or_above_the_mount
 } # gate rows
 
+# gate-slot: host_cfg_row 320
+gate_rows_fs_every_fat_device_read_passes_the_f1_probe() {
+host_job host_feature_row "fs: every FAT device read passes the F1 probe" fs-tests fat-pi-io-probe every_device_read_is_counted
+host_job host_feature_row "fs: a read with no Mutex held counts nothing" fs-tests fat-pi-io-probe no_mutex_means_no_count
+host_job host_canary_row "fs: a FAT run read skips the F1 probe canary" fs-tests fat-pi-io-probe,fat-pi-run-unprobed-canary every_device_read_is_counted
+} # gate rows
+
 # gate-slot: host_cfg_row 330
 gate_rows_fs_a_change_beneath_a_directory_asks_the_server_first_canary() {
 host_job host_canary_row "fs: a change beneath a directory asks the server first canary" fs-tests mutate-floor-canary a_change_beneath_a_directory_is_refused_before_the_server_is_asked
@@ -1104,6 +1111,63 @@ host_job host_canary_row "fs: a change by name drops the floor canary" fs-tests 
 # gate-slot: host_cfg_row 350
 gate_rows_fs_the_descriptor_table_skips_0_2_canary() {
 host_job host_canary_row "fs: the descriptor table skips 0-2 canary" fs-tests fd-skip-stdio-canary three_files_open_on_descriptors_0_1_and_2
+host_job host_canary_row "io: shared writes need the position claim" fs-tests fd-pos-lock-canary shared_runs_never_interleave
+host_job host_canary_row "file: a reference without its generation canary" fs-tests file-no-gen-canary closed_file_reference_stays_stale
+host_job host_canary_row "file: the owner TID as authority canary" fs-tests file-tid-authority-canary moved_file_keeps_its_reference
+host_job host_canary_row "file: restamp into a full task canary" fs-tests file-restamp-quota-canary restamp_checks_both_ends
+host_job host_canary_row "file: a read at an offset moves the cursor canary" fs-tests file-place-moves-cursor-canary placed_runs_leave_the_cursor
+host_job host_canary_row "file: an append handle rewrites canary" fs-tests file-append-rewrites-canary append_handles_only_add
+host_job host_canary_row "file: an append handle cuts its file canary" fs-tests file-append-rewrites-canary open_file_sets_its_size
+host_job host_canary_row "fs: a rename that must not replace canary" fs-tests rename-noreplace-canary rename_modes_hold
+host_job host_canary_row "io: the end of a file is the one its open learned canary" fs-tests seek-end-cached-canary seek_finds_the_current_end
+host_job host_canary_row "file: a duplicate is an open of its own canary" fs-tests open-id-per-fd-canary duplicates_are_one_open
+host_job host_canary_row "file: every step through the kernel's buffer canary" fs-tests file-io-bounce-always-canary cached_runs_never_bounce
+host_job mutant_row "file: a stolen page resolved for ever canary" file-direct-rounds-unbounded
+host_job mutant_row "tmpfs: a read needs the kernel's buffer canary" tmpfs-keeps-the-bounce
+host_job mutant_row "fat: growth needs the kernel's buffer canary" fat-growth-keeps-the-bounce
+host_job mutant_row "fat: a sector given short is written canary" fat-writes-the-short-sector
+host_job mutant_row "fat: clusters linked before the bytes are there canary" fat-links-before-the-bytes
+host_job mutant_row "file: writers of a file go in any order canary" file-writers-no-turn
+host_job mutant_row "file: one writer for every file canary" file-writers-one-for-all
+host_job mutant_row "file: a cut lands inside a write canary" file-cut-in-a-turn
+host_job mutant_row "file: an unlink lands inside a write canary" file-unlink-in-a-turn
+host_job mutant_row "file: an open cuts inside a write canary" file-open-cut-by-the-path
+host_job mutant_row "file: a slow server holds the writers up canary" file-readers-take-turns
+host_job mutant_row "fat: a stuck device holds the volume up canary" fat-shares-the-turns
+host_job mutant_row "file: a moved directory leaves its open files behind canary" rename-dir-forgets-children
+host_job mutant_row "file: only a name seen as a directory takes its files along canary" rename-asks-for-a-directory
+host_job mutant_row "fat: a page write-back lengthens a cut file canary" fat-page-write-lengthens
+host_job mutant_row "fat: an unlink frees clusters under a write canary" fat-unlink-under-a-write
+host_job mutant_row "tmpfs: a page write-back lengthens a cut file canary" tmpfs-page-write-lengthens
+host_job mutant_row "azvol: a page write-back lengthens a cut file canary" azvol-page-write-lengthens
+host_job mutant_row "fat: the recorder waits for its own task's turn canary" fat-handle-write-takes-a-turn
+host_job mutant_row "fat: a handle puts a cut size back canary" fat-cut-leaves-the-handle
+host_job mutant_row "fat: the recorder writes under a page write canary" fat-handle-write-in-no-turn
+host_job mutant_row "fat: a failed write drops another file's pages canary" fat-failed-write-forgets
+host_job mutant_row "fat: old pages are chosen out of the turn canary" fat-write-expires-out-of-turn
+host_job mutant_row "fat: an unlink takes a directory canary" fat-unlinks-a-directory
+host_job mutant_row "file: a cut through a descriptor cuts a new file canary" file-late-key
+host_job mutant_row "file: a cut holds the turn of a file that left canary" file-late-name
+host_job mutant_row "file: a stat answers for a new file canary" file-stat-late-key
+host_job mutant_row "file: pages marked old are written back canary" cache-expire-marks-nothing
+host_job mutant_row "mmap: a renamed file's old name is mapped canary" mmap-late-key
+host_job mutant_row "fat: a renamed file's handle goes on canary" fat-rename-leaves-the-handle
+host_job mutant_row "fat: a handle beneath a renamed directory goes on canary" fat-rename-leaves-the-children
+host_job mutant_row "fat: a page write undoes an append canary" fat-append-out-of-turn
+host_job mutant_row "fat: an append undoes a page write canary" fat-page-write-out-of-turn
+host_job mutant_row "file: cached pages keep the old name canary" cache-rekey-forgets-object
+host_job mutant_row "fat: a new run of clusters has no end canary" fat-run-without-an-end
+host_job mutant_row "fat: a file grows a cluster per FAT write canary" fat-hangs-one-by-one
+host_job mutant_row "fat: a run goes out a sector per command canary" fat-writes-one-by-one
+host_job mutant_row "fat: a run written over a gap canary" fat-run-over-a-gap
+host_job mutant_row "tmpfs: a write with no bytes evicts a file canary" tmpfs-evicts-for-no-bytes
+host_job mutant_row "file: an append cut at a missing page canary" append-copies-direct
+host_job mutant_row "tmpfs: a short write keeps the size it asked for canary" tmpfs-short-write-keeps-size
+host_job mutant_row "file: a locked copy writes a read-only page canary" resident-copy-faults
+host_job mutant_row "file: a page copied onto itself canary" resident-copy-onto-itself
+host_job mutant_row "file: a page copied onto itself in pieces canary" resident-copy-compares-the-piece
+host_job mutant_row "uaccess: a copy keeps interrupts off for a page canary" uaccess-holds-a-page
+host_job mutant_row "file: a short caller misses the cache canary" cache-short-read-is-a-miss
 } # gate rows
 
 # gate-slot: host_cfg_row 900
@@ -1111,6 +1175,7 @@ gate_rows_fs_a_directory_opens_as_a_file_canary() {
 # The typed files (libsys fs): a `Cap<Dir>` is never opened as a file. The
 # refusal is the VFS's; the canary skips its directory check.
 host_job host_canary_row "fs: a directory opens as a file canary" fs-tests dir-opens-as-file-canary a_directory_beneath_a_cap_dir_never_opens_as_a_file
+host_job host_canary_row "fs: a joined path is opened unchecked canary" fs-tests open-unchecked-join-canary a_joined_open_is_checked
 } # gate rows
 
 # gate-slot: host_cfg_row 960
@@ -1125,6 +1190,37 @@ host_job host_canary_row "envelope: unlink canary" fs-tests envelope-delete-cana
 host_job host_canary_row "envelope: rename-over canary" fs-tests envelope-delete-canary a_rename_is_a_delete_only_over_a_file
 host_job host_canary_row "envelope: truncate canary" fs-tests envelope-delete-canary only_a_cut_below_the_size_is_a_delete
 host_job host_canary_row "envelope: snapshot drop canary" fs-tests envelope-delete-canary a_refused_snapshot_drop_leaves_the_snapshot
+host_job host_canary_row "name gate: write canary" fs-tests name-gate-canary a_reserved_write_is_refused
+host_job host_canary_row "name gate: cut canary" fs-tests name-gate-canary a_reserved_cut_is_refused
+host_job host_canary_row "name gate: rename canary" fs-tests name-gate-canary a_reserved_rename_is_refused
+host_job host_canary_row "name gate: unlink canary" fs-tests name-gate-canary a_reserved_unlink_is_refused
+host_job host_canary_row "name gate: replace canary" fs-tests name-gate-canary a_reserved_replace_is_refused
+host_job host_canary_row "name gate: rmdir canary" fs-tests name-gate-canary a_reserved_rmdir_is_refused
+host_job mutant_row "name gate: write unasked canary" fs-name-write
+host_job mutant_row "name gate: cut unasked canary" fs-name-cut
+host_job mutant_row "name gate: rename from unasked canary" fs-name-rename-from
+host_job mutant_row "name gate: rename onto unasked canary" fs-name-rename-onto
+host_job mutant_row "name gate: unlink unasked canary" fs-name-unlink
+host_job mutant_row "name gate: replace unasked canary" fs-name-replace
+host_job mutant_row "name gate: rmdir unasked canary" fs-name-rmdir
+host_job mutant_row "name gate: typed name canary" fs-name-typed
+host_job mutant_row "name gate: mkdir unasked canary" fs-name-mkdir
+# Mutants: writes a task holds, the spent descriptor claim, a deleted, renamed or replaced name.
+host_job mutant_row "fs: writes held by a task file-writes-held-by-zero canary" file-writes-held-by-zero
+host_job mutant_row "fs: writes held by a task file-writes-held-by-any canary" file-writes-held-by-any
+host_job mutant_row "fs: writes held by a task file-writes-held-by-zero-tid canary" file-writes-held-by-zero-tid
+host_job mutant_row "fs: spent descriptor claim fd-claim-sweep-skipped canary" fd-claim-sweep-skipped
+host_job mutant_row "fs: spent descriptor claim fd-claim-restart-before-sweep canary" fd-claim-restart-before-sweep
+host_job mutant_row "fs: spent descriptor claim fd-claim-never-restarts canary" fd-claim-never-restarts
+host_job mutant_row "fs: spent descriptor claim fd-claim-kernel-sweeps-nothing canary" fd-claim-kernel-sweeps-nothing
+host_job host_canary_row "fs: a write makes a deleted name again canary" fs-tests gone-name-comes-back-canary write_makes_no_file
+host_job mutant_row "fs: a page of a deleted file fails the volume canary" page-of-a-gone-file-fails
+host_job mutant_row "fs: a deleted file is written through its descriptor canary" unlink-tells-nobody
+host_job mutant_row "fs: a renamed log is written under its old name canary" rename-tells-nobody
+host_job mutant_row "fs: a replaced file is written through its descriptor canary" replace-tells-nobody
+host_job mutant_row "fs: an append that waited keeps the old name canary" append-keeps-the-old-name
+host_job mutant_row "fs: a file is written under its moved directory's old name canary" rename-dir-tells-no-child
+host_job mutant_row "fs: a new file is taken for the deleted one canary" unlink-tells-the-next-file
 } # gate rows
 
 # gate-slot: opt_s_canary_row 200
@@ -1161,6 +1257,9 @@ host_job host_canary_row "azvol handle: read error as EOF canary" fs-tests azvol
     azvol_mount::read_after_unlink_is_stale
 host_job host_canary_row "azvol handle: aborted generation reissued canary" fs-tests azvol-abort-igen-canary \
     azvol_mount::aborted_create_never_reissued
+# Blocks held for swap are written raw, so no snapshot may be taken over them.
+host_job host_canary_row "azvol swap: snapshot while held canary" fs-tests azvol-swap-snapshot-canary \
+    azvol_mount::snapshot_refused_while_swap
 } # gate rows
 
 # gate-slot: opt_s_canary_row 220
@@ -1240,6 +1339,10 @@ gate_rows_tmpfs_full_table_canary() {
 # `ram_fs_bound_refuses` under `ktest canaries (rv|arm)`).
 host_job host_canary_row "tmpfs: full table canary" fs-tests tmpfs-bound-canary \
     a_full_entry_table_refuses_and_the_other_mount_is_unaffected
+host_job mutant_row "tmpfs: total ceiling ignored canary" tmpfs-total-ignored
+host_job mutant_row "tmpfs: shrunk file keeps its total canary" tmpfs-total-kept
+host_job mutant_row "tmpfs: full /tmp blocks / canary" tmpfs-scratch-takes-all
+host_job mutant_row "tmpfs: write inside a scratch file refused canary" tmpfs-inside-write-counted
 } # gate rows
 
 # gate-slot: lazy_host_row 60
@@ -1250,7 +1353,7 @@ host_job subdir_host_canary_row "fs: root reaches another scratch canary" y scra
 # gate-slot: noext_host_row 530
 gate_rows_fs_a_directory_listing_never_resumes_canary() {
 host_job host_canary_row "fs: a directory listing never resumes canary" fs-tests dir-cursor-canary \
-    a_listing_resumes_where_the_last_call_stopped
+    listing_survives_deletions
 host_job host_canary_row "fs: two creators lose a name canary" fs-tests fat-dir-unserialised-canary \
     two_creators_in_one_directory_keep_both_names
 host_job host_canary_row "fs: two creators of one name canary" fs-tests fat-dir-unserialised-canary \
@@ -1279,8 +1382,43 @@ host_job host_canary_row "fs: a name with a slash listed canary" fs-tests fat-lo
     a_name_with_a_slash_or_a_nul_is_not_listed
 host_job host_canary_row "fs: a limited check serves read-write canary" fs-tests fat-low-hardening-canary \
     the_check_verdict_follows_the_policy
-host_job host_canary_row "fs: a failed mount stays mounted canary" fs-tests fat-mount-leak-canary \
-    a_mount_that_fails_in_recovery_leaves_nothing_for_the_next_medium
+host_job host_canary_row "fs: a FAT32 read error is a short file canary" fs-tests fat-short-read-ok-canary \
+    bad_sector_is_an_error
+host_job host_canary_row "fs: an unreadable directory gets a second entry canary" fs-tests fat-dir-error-empty-canary \
+    unreadable_dir_takes_no_name
+host_job host_canary_row "fs: a rename over an unreadable directory canary" fs-tests fat-dir-error-empty-canary \
+    rename_needs_whole_dir
+host_job host_canary_row "fs: an unreadable directory is removed as empty canary" fs-tests fat-dir-error-empty-canary \
+    unreadable_dir_is_not_empty
+host_job host_canary_row "fs: a listing cut by a read error is complete canary" fs-tests fat-dir-error-empty-canary \
+    cut_listing_is_an_error
+host_job host_canary_row "fs: a read error is end of file canary" fs-tests vfs-read-error-eof-canary \
+    bad_sector_fails_vfs_read
+host_job mutant_row "fs: bytes before a read error are lost canary" fs-run-error-loses-bytes
+host_job mutant_row "fs: a read error in a long read is the end canary" fs-run-error-is-end
+host_job host_canary_row "fs: a short page is cached as zeros canary" fs-tests page-short-fill-canary \
+    short_page_is_refused
+host_job host_canary_row "fs: a whole-file read takes a prefix canary" fs-tests whole-read-prefix-canary \
+    whole_read_all_or_failed
+host_job host_canary_row "fs: a create over a name that cannot be read canary" fs-tests create-on-stat-error-canary \
+    only_absent_name_is_created
+host_job host_canary_row "fs: two appends at one offset canary" fs-tests append-unclaimed-canary \
+    two_opens_append_apart
+host_job host_canary_row "fs: two writes make a file longer at once canary" fs-tests append-unclaimed-canary growing_writes_take_turns
+host_job host_canary_row "fs: a truncate makes a file longer under a write canary" fs-tests append-unclaimed-canary \
+    growing_truncate_waits_its_turn
+host_job host_canary_row "fs: a write brings an unlinked name back canary" fs-tests gone-name-comes-back-canary \
+    unlinked_file_is_stale
+host_job host_canary_row "fs: an open file keeps its old name canary" fs-tests gone-name-comes-back-canary \
+    open_file_follows_its_name
+host_job host_canary_row "fs: a write-back puts the old size back canary" fs-tests fat-inside-write-entry-canary \
+    inside_write_keeps_new_size
+host_job mutant_row "fs: a page dirtied during a flush is forgotten canary" dirty-page-joins-the-flush
+host_job mutant_row "fs: a page dirtied after a drop is forgotten canary" dirty-rows-cleared-after-the-drop
+host_job mutant_row "fs: a volume reports its twin's failure canary" write-back-failure-by-type
+host_job mutant_row "fs: the number of an open wraps canary" open-number-32-bits
+host_job mutant_row "fs: a flush answers for a page whose write failed canary" settle-trusts-the-other
+host_job host_canary_row "fs: old bytes before the end come back canary" fs-tests cache-old-end-canary write_across_the_end_stays
 host_job host_canary_row "fs: an unlink keeps the chain canary" fs-tests fat-unlink-no-free-canary \
     crash_log_and_staged_ota_files_leave_by_their_fat_path
 host_job host_canary_row "fs: a failed write cuts by a stale size canary" fs-tests fat-stale-size-cut-canary \
@@ -1311,7 +1449,7 @@ gate_rows_entropy_scenario() {
         for i in 1 2; do
             log="$CI_LOG_DIR/entropy-$i.log"; rm -f "$log"
             if [ "$i" = 1 ]; then legacy=true; else legacy=false; fi
-            "$QEMU" -machine virt -nographic -bios default -kernel "$KERNEL" -smp 4 \
+            "$QEMU_RV" -machine virt -nographic -bios default -kernel "$KERNEL" -smp 4 \
                 -global virtio-mmio.force-legacy=$legacy \
                 -device virtio-rng-device >"$log" 2>&1 &
             pid=$!
@@ -1491,7 +1629,7 @@ gate_rows_disk_part_row_scenario() {
         local parted="$JDISK"
         par_ready
 
-        "$QEMU" -machine virt -nographic -bios default -kernel "$KERNEL" \
+        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$KERNEL" \
             -smp 4 -global virtio-mmio.force-legacy=false \
             -drive file="$parted",if=none,format=raw,id=hd0 \
             -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
@@ -1642,7 +1780,7 @@ gate_rows_mem_quota_lets_real_work_through() {
 # gate-slot: mm_canary_exit_frees_a_live_root_refused 10
 gate_rows_mm_canary_exit_frees_a_live_root_refused() {
     QEMU_FAIL_RE='\[FATAL\]' \
-        par_row qemu_run "mm: canary (exit frees a live root) refused" "MM] page-table root 0x[0-9a-f]* still live on hart mask 0x[0-9a-f]*: teardown refused" 90 \
+        par_row qemu_run "mm: canary (exit frees a live root) refused" "MM] page-table root 0x[0-9a-f]* still live on harts \[[0-9, ]*\] ([0-9]* in all): teardown refused" 90 \
         -smp 4 -global virtio-mmio.force-legacy=false \
         -drive file=$AZOS_OUT/build/disk-abitest.img,if=none,format=raw,id=hd0 \
         -device virtio-blk-device,drive=hd0
@@ -1695,9 +1833,9 @@ gate_rows_x86_blk_idle_row() {
                 dev=(-drive "file=$dimg,if=none,format=raw,id=d0" -device virtio-blk-device,drive=d0)
                 found='\[VIRTIO-BLK\] Found block device' ;;
             nvme|ahci)
-                make x86_64 X86_64_DEFCONFIG=config/defconfigs/robot-sbc-x86_64-dev+qemu+linux+pci.config \
+                logged make x86_64 X86_64_DEFCONFIG=config/defconfigs/robot-sbc-x86_64-dev+qemu+linux+pci.config \
                     X86_64_KCONFIG="$AZOS_OUT/build/x86_64-idle-${tag}.config" \
-                    X86_64_TARGET_DIR="$AZOS_OUT/target/x86_64-idle-${tag}" X86_64_IMG="$kimg" >/dev/null 2>&1 \
+                    X86_64_TARGET_DIR="$AZOS_OUT/target/x86_64-idle-${tag}" X86_64_IMG="$kimg" \
                     && builtin printf '\n' >"$kimg.features" \
                     || { bad; echo "      make x86_64 (the PCI configuration) did not build"; return; }
                 if [ "$drv" = nvme ]; then
@@ -1830,8 +1968,8 @@ gate_rows_fat_barrier_scenario() {
     # find the file absent, old or new, its chain sound (no link into a free
     # cluster, EOC at the length its size needs) and the journal idle.
     # Class granularity only; `tests/host/fs-tests` `power_cut::*` enumerates
-    # every per-sector subset. Canary, run by hand: delete barrier 1 of the
-    # overwrite arm in `write_file_journaled` (after the PENDING record) and
+    # every per-sector subset. Canary, run by hand: delete the first barrier
+    # of `journaled` (after the PENDING record) and
     # a cut that keeps only the FAT writes of that epoch prints
     # `FATBARRIER] FAIL ... FREE`.
     fat_barrier_scenario() {
@@ -1855,7 +1993,7 @@ gate_rows_fat_barrier_scenario() {
         fi
         local pid i
         par_ready
-        "$QEMU" -machine virt -nographic -bios default -kernel "$KERNEL" -smp 1 \
+        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$KERNEL" -smp 1 \
             -blockdev "driver=blklogwrites,node-name=d0,file.driver=file,file.filename=$img,log.driver=file,log.filename=$wlog,log-sector-size=512,log-super-update-interval=1" \
             -device virtio-blk-device,drive=d0,write-cache=on >"$log1" 2>&1 &
         pid=$!; i=0
@@ -1884,7 +2022,7 @@ gate_rows_fat_barrier_scenario() {
                 bad; echo "      could not build cut $k $cls"; return; }
             rm -f "$log2"
             par_ready
-            "$QEMU" -machine virt -nographic -bios default -kernel "$KERNEL" -smp 1 \
+            "$QEMU_RV" -machine virt -nographic -bios default -kernel "$KERNEL" -smp 1 \
                 -drive "file=$crash,if=none,format=raw,id=d0" \
                 -device virtio-blk-device,drive=d0 </dev/null >"$log2" 2>&1 &
             pid=$!; i=0
@@ -1932,11 +2070,11 @@ gate_rows_mmc_flush_canary_row() {
         printf "  %-26s" "${label}..."
         local log="$CI_LOG_DIR/mmc-flush-canary.log" sd="$CI_LOG_DIR/mmc-sd-canary.img"
         rm -f "$log" "$sd"; dd if=/dev/zero of="$sd" bs=1M count=64 2>/dev/null
-        if ! kbuild "qemu,mmc-flush-canary" >/dev/null; then
+        if ! logged kbuild "qemu,mmc-flush-canary"; then
             bad; echo "      qemu,mmc-flush-canary kernel did NOT build (row not run)"; return
         fi
         par_ready
-        "$QEMU" -machine virt -nographic -bios default -kernel "$KERNEL" -smp 1 \
+        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$KERNEL" -smp 1 \
             -device sdhci-pci -drive file="$sd",if=none,format=raw,id=sd0 \
             -device sd-card,drive=sd0 >"$log" 2>&1 &
         local pid=$! i=0
@@ -1958,11 +2096,11 @@ gate_rows_mmc_flush_canary_row() {
         printf "  %-26s" "${label}..."
         local log="$CI_LOG_DIR/mmc-poll-canary.log" sd="$CI_LOG_DIR/mmc-sd-poll-canary.img"
         rm -f "$log" "$sd"; dd if=/dev/zero of="$sd" bs=1M count=64 2>/dev/null
-        if ! kbuild "qemu,mmc-poll-canary" >/dev/null; then
+        if ! logged kbuild "qemu,mmc-poll-canary"; then
             bad; echo "      qemu,mmc-poll-canary kernel did NOT build (row not run)"; return
         fi
         par_ready
-        "$QEMU" -machine virt -nographic -bios default -kernel "$KERNEL" -smp 1 \
+        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$KERNEL" -smp 1 \
             -device sdhci-pci -drive file="$sd",if=none,format=raw,id=sd0 \
             -device sd-card,drive=sd0 >"$log" 2>&1 &
         local pid=$! i=0
@@ -2120,7 +2258,7 @@ gate_rows_lat_wake_row() {
             # The riscv64 PERIODIC canary measures on hart 1 (kernel/src/lat_smoke.rs
             # HART), away from the boot's 1 kHz sleepers on hart 0.
             local smp=1; [ "$expect" = PERIODIC ] && smp=2
-            "$QEMU" -machine virt -nographic -bios default -smp "$smp" -icount shift=0,sleep=off \
+            "$QEMU_RV" -machine virt -nographic -bios default -smp "$smp" -icount shift=0,sleep=off \
                 -kernel "$kimg" -global virtio-mmio.force-legacy=false \
                 -drive file="$disk",if=none,format=raw,id=hd0 \
                 -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
@@ -2128,7 +2266,7 @@ gate_rows_lat_wake_row() {
             if ! a64_kbuild "$feats"; then
                 bad; echo "      the aarch64 kernel (--features $feats) did not build"; return
             fi
-            if ! make $AZOS_OUT/build/disk-aarch64-ipctest.img >/dev/null 2>&1; then
+            if ! logged make $AZOS_OUT/build/disk-aarch64-ipctest.img; then
                 bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-ipctest.img"; return
             fi
             cp $AZOS_OUT/build/disk-aarch64-ipctest.img "$disk"
@@ -2346,7 +2484,7 @@ gate_rows_fat_lat_canary_row() {
             [ -f $AZOS_OUT/build/disk-ipctest.img.pristine ] || make_disk $AZOS_OUT/build/disk-ipctest.img
             cp $AZOS_OUT/build/disk-ipctest.img.pristine "$disk"
             kimg="$CI_LOG_DIR/${slug}-kernel.elf"; cp "$KERNEL" "$kimg"
-            "$QEMU" -machine virt -nographic -bios default -smp 1 -icount shift=0,sleep=off \
+            "$QEMU_RV" -machine virt -nographic -bios default -smp 1 -icount shift=0,sleep=off \
                 -kernel "$kimg" -global virtio-mmio.force-legacy=false \
                 -drive file="$disk",if=none,format=raw,id=hd0 \
                 -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
@@ -2354,7 +2492,7 @@ gate_rows_fat_lat_canary_row() {
             if ! a64_kbuild "$feats"; then
                 bad; echo "      the aarch64 kernel (--features $feats) did not build"; return
             fi
-            if ! make $AZOS_OUT/build/disk-aarch64-ipctest.img >/dev/null 2>&1; then
+            if ! logged make $AZOS_OUT/build/disk-aarch64-ipctest.img; then
                 bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-ipctest.img"; return
             fi
             cp $AZOS_OUT/build/disk-aarch64-ipctest.img "$disk"
@@ -2536,7 +2674,7 @@ gate_rows_usb_unplug_row() {
             ushell_row "$1" "$2" "$3" PASS \
             "#wait \[USB\] volume (mounted|not mounted)
 cat /usb/HELLO.TXT
-#mon device_del stickdev
+#mon device_del id=stickdev
 #wait \[USB\] volume at /usb retired
 cat /usb/HELLO.TXT
 echo after-unplug-ok" 200 \
@@ -2597,13 +2735,6 @@ echo after-lx" 120 \
             "openat refused by the capability check" "lx: create outside caps refused ok" "lx: done failures=0"
 } # gate rows
 
-# gate-slot: linux_busybox_fork_canary_ush_isa 10
-gate_rows_linux_busybox_fork_canary_ush_isa() {
-                USH_DISK=busybox USH_FORBID="$RECOVERY_PROMPT_RE" par_row ushell_row "linux: busybox fork canary ($ush_isa)" "$ush_isa" "$ush_feat,linux-busybox-fork-canary" FAIL \
-                    "busybox sh -c '(echo x > /fat/BBDENY.TXT); echo sub-rc=\$?'" 150 \
-                    "Permission denied" "sub-rc=1"
-} # gate rows
-
 # gate-slot: con_row 10
 gate_rows_con_row() {
     con_row() { # con_row <label> <rv|arm|x86> <kernel> <disk> <append> <PASS|FAIL> <script> <limit-s> <marker>...
@@ -2627,7 +2758,7 @@ gate_rows_con_row() {
                 -drive file="$img",if=none,format=raw,id=hd0 \
                 -device virtio-blk-device,drive=hd0 <"$fifo" >"$log" 2>&1 &
         elif [ "$isa" = rv ]; then
-            "$QEMU" -machine virt -nographic -bios default -kernel "$kimg" -smp 4 ${qa[@]+"${qa[@]}"} \
+            "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp 4 ${qa[@]+"${qa[@]}"} \
                 -global virtio-mmio.force-legacy=false \
                 -drive file="$img",if=none,format=raw,id=hd0 \
                 -device virtio-blk-device,drive=hd0 <"$fifo" >"$log" 2>&1 &
@@ -2687,48 +2818,12 @@ gate_rows_con_row() {
     }
 } # gate rows
 
-# gate-slot: console_busybox_sh_con_isa 10
-gate_rows_console_busybox_sh_con_isa() {
-        CON_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|SECCOMP|\[compmgr\] start SH.ELF" \
-            par_row con_row "console: busybox sh ($con_isa)" "$con_isa" "$con_k" "$con_disk" "" PASS "$con_bb_script" 150 \
-            "[compmgr] start BUSYBOX.ELF" "[CONSOLE] user shell tid=" "bbcon-ok"
-} # gate rows
-
-# gate-slot: console_busybox_sh_canary_plain_spawn_con_isa 10
-gate_rows_console_busybox_sh_canary_plain_spawn_con_isa() {
-            CON_FORBID="$RECOVERY_PROMPT_RE" \
-                par_row con_row "console: busybox sh canary, plain spawn ($con_isa)" rv "$con_k" "$con_disk" "" FAIL "$con_bb_script" 90 \
-                "[compmgr] start BUSYBOX.ELF" "bbcon-ok"
-} # gate rows
-
-# gate-slot: userland_native_ul_isa 10
-gate_rows_userland_native_ul_isa() {
-            CON_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|SECCOMP|bb-nat-ok|\[compmgr\] start BUSYBOX.ELF" \
-                par_row con_row "userland: native ($ul_isa)" "$ul_isa" "$ul_kn" "$ul_disk" "" PASS "$ul_native_script" 120 \
-                "[compmgr] start SH.ELF tid=" "after-nat"
-            CON_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|SECCOMP|bb-nat-ok|\[compmgr\] start BUSYBOX.ELF" \
-                par_row con_row "userland: native canary, busybox runs ($ul_isa)" "$ul_isa" "$ul_kb" "$ul_disk" "" FAIL "$ul_native_script" 120 \
-                "[compmgr] start SH.ELF tid=" "after-nat"
-            CON_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|SECCOMP" \
-                par_row con_row "userland: both ($ul_isa)" "$ul_isa" "$ul_kb" "$ul_disk" "" PASS "$ul_box_script" 120 \
-                "[compmgr] start SH.ELF tid=" "bb-box-ok"
-} # gate rows
-
-# gate-slot: userland_linux_ul_isa 10
-gate_rows_userland_linux_ul_isa() {
-                CON_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|SECCOMP" \
-                    par_row con_row "userland: linux ($ul_isa)" "$ul_isa" "$ul_kl" "$ul_disk" "" PASS "$ul_box_script" 120 \
-                    "[compmgr] start SH.ELF tid=" "bb-box-ok"
-} # gate rows
-
-# gate-slot: userland_linux_ul_isa_2 10
-gate_rows_userland_linux_ul_isa_2() {
-                CON_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|SECCOMP|\[compmgr\] start SH.ELF" \
-                    par_row con_row "userland: linux ($ul_isa)" "$ul_isa" "$ul_kl" "$ul_disk" "" PASS "$con_bb_script" 150 \
-                    "[compmgr] start BUSYBOX.ELF" "[CONSOLE] user shell tid=" "bbcon-ok"
-                CON_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|SECCOMP|\[compmgr\] start SH.ELF" \
-                    par_row con_row "userland: linux canary, native console starts ($ul_isa)" "$ul_isa" "$ul_kb" "$ul_disk" "" FAIL "$con_bb_script" 150 \
-                    "[compmgr] start BUSYBOX.ELF" "[CONSOLE] user shell tid=" "bbcon-ok"
+# gate-slot: console_shell_canary_plain_spawn_rv 10
+gate_rows_console_shell_canary_plain_spawn_rv() {
+    CON_FORBID="$RECOVERY_PROMPT_RE" \
+        par_row con_row "console: shell canary, plain spawn (rv)" rv "$con_k" $AZOS_OUT/build/disk-sh.img "" FAIL \
+        "#wait has the console" 90 \
+        "[compmgr] start TERMD.ELF tid=" "[CONSOLE] user shell tid="
 } # gate rows
 
 # gate-slot: console_init_ignored_under_secure_boot_rv 10
@@ -2746,4 +2841,3 @@ gate_rows_console_init_canary_check_compiled_out_rv() {
         "#wait recovery console|has the console|TOOLBOX.ELF started" 120 \
         "[CONSOLE] init=/fat/TOOLBOX.ELF ignored: secure boot is on"
 } # gate rows
-

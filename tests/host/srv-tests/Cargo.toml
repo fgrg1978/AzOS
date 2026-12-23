@@ -23,6 +23,8 @@ azos_srv = { path = "../../../userspace/lib/srv" }
 port-calls-canary = []
 ipc-delegate-dead-canary = []
 call-link-drop-canary = []
+# `ep_queue.rs` `release_image`: an exec leaves the calls the old image accepted; `exec_answers_accepted_calls` (ipc-fast-tests) must go red.
+exec-accepted-kept-canary = []
 # The runtime's canary: a turn serves every queued call, so
 # `neither_calls_nor_interrupts_starve_the_other` goes red.
 batch-canary = ["azos_srv/batch-canary"]
@@ -39,6 +41,12 @@ ipc-flag-drop-canary = []
 call-abandon-answered-canary = []
 # `ep_queue.rs` `abandon_unanswered`: a call a server holds is left in place, so its late reply is delivered to the caller that left (`a_late_reply_is_dropped` goes red).
 call-abandon-keeps-served-canary = []
+ipc-withdraw-drops-ceiling-canary = []
+# `ep_queue.rs`: the caller's wait edge is dropped after its answer is published (sync-tests `next_call_edge`).
+ipc-late-retire-canary = []
+ipc-refused-reply-keeps-canary = []
+ipc-retain-single-canary = []
+ipc-retain-after-exit-canary = []
 ipc-hold-count-canary = []
 ipc-held-store-canary = []
 ipc-hold-recount-canary = []

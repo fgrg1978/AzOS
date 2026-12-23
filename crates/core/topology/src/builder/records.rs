@@ -4,15 +4,11 @@
 
 use super::*;
 
-/// Frame budget of `NAMESD.ELF`: image, stack, page tables and its static
-/// state; it has no heap.
-pub(super) const NAMESD_MEM_PAGES: u32 = 32;
-
 /// The server half of `endpoint.names`: `READ` claims it for `NAMESD.ELF`.
 pub(super) const NAMES_SERVE: CapSpec = CapSpec {
     kind: CapKind::Endpoint,
     perms: CapPerms::READ,
-    target: MaybeStr::from_bytes(b"endpoint.names"), transfer: false, ops: 0,
+    target: MaybeStr::from_bytes(b"endpoint.names"), transfer: false, actuator: false, ops: 0,
 };
 
 /// What `NAMESD.ELF` may lend: the call right on `endpoint.term`, with `DUP`
@@ -21,7 +17,7 @@ pub(super) const NAMES_SERVE: CapSpec = CapSpec {
 pub(super) const TERM_LEND: CapSpec = CapSpec {
     kind: CapKind::Endpoint,
     perms: CapPerms::WRITE,
-    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_TERM), transfer: true, ops: 0,
+    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_TERM), transfer: true, actuator: false, ops: 0,
 };
 
 /// What `NAMESD.ELF` may lend of the monitor: the call right on
@@ -30,7 +26,7 @@ pub(super) const TERM_LEND: CapSpec = CapSpec {
 const VMCTL_LEND: CapSpec = CapSpec {
     kind: CapKind::Endpoint,
     perms: CapPerms::WRITE,
-    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_VMCTL), transfer: true, ops: 0,
+    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_VMCTL), transfer: true, actuator: false, ops: 0,
 };
 
 /// `NAMESD.ELF`'s authority: to serve `endpoint.names`, and to lend the
@@ -53,27 +49,15 @@ pub(super) const NAMESD_CAPS: &[CapSpec] = if VMMD_ROW {
 pub(super) const DECISIONS_CALL: CapSpec = CapSpec {
     kind: CapKind::Endpoint,
     perms: CapPerms::WRITE,
-    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_DECISIONS), transfer: false, ops: 0,
+    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_DECISIONS), transfer: false, actuator: false, ops: 0,
 };
 
 /// The server half: `READ` claims the endpoint for `DECISD.ELF`.
 pub(super) const DECISIONS_SERVE: CapSpec = CapSpec {
     kind: CapKind::Endpoint,
     perms: CapPerms::READ,
-    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_DECISIONS), transfer: false, ops: 0,
+    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_DECISIONS), transfer: false, actuator: false, ops: 0,
 };
-
-/// Budget of the `ACCEL.ELF` row: a small row's, plus its rings, arena and the
-/// driver thread's stack.
-pub(super) const ACCEL_MEM_PAGES: u32 = RING3_SMALL_ROW_PAGES + 16;
-
-/// Frame budget of `DECISD.ELF`: image, stack and page tables (46 pages), and
-/// its static table of decoded records and the copy it reads them into
-/// (each Kconfig `DECISION_VIEW_ROWS` records), and the same of the receipts
-/// handed to ring 3; no heap.
-pub(super) const DECISD_MEM_PAGES: u32 = 46
-    + 2 * (azos_decision::VIEW_ROWS * azos_decision::PROVENANCE_SIZE).div_ceil(crate::memory::TOPOLOGY_PAGE as usize) as u32
-    + 2 * (azos_decision::OWNED_ROWS * azos_decision::OWNED_SIZE).div_ceil(crate::memory::TOPOLOGY_PAGE as usize) as u32;
 
 /// The compositor can query decisions when the built-in topology starts the server.
 pub(super) const DECISD_RUNS: bool = azos_limits::USERSPACE_DECISD
@@ -97,21 +81,15 @@ pub(super) const DECISD_KLOG_SEC: CapSpec = CapSpec {
     perms: CapPerms::READ.union(CapPerms::MAP),
     target: MaybeStr::from_bytes(if cfg!(feature = "decisd-whole-record-region-canary") { b"klog.ring" } else { b"klog.sec" }),
     transfer: false,
-    ops: 0,
+    actuator: false, ops: 0,
 };
-
-/// Frame budget of `LOGD.ELF`: image, stack, page tables, its 4 KiB batch and
-/// line buffers; no heap. The ring's mapping is booked to the region, not
-/// here. 64 pages: the aarch64 image (hard-float userspace, a page-aligned
-/// segment per permission) needs more than the 48 of the smaller services.
-pub(super) const LOGD_MEM_PAGES: u32 = 64;
 
 /// The kernel log's ring, `READ|MAP`: the sink maps it and reads; the kernel
 /// is the only writer (`azos_ipc::kregion`).
 pub(super) const LOGD_KLOG_RING: CapSpec = CapSpec {
     kind: CapKind::MemObj,
     perms: CapPerms::READ.union(CapPerms::MAP),
-    target: MaybeStr::from_bytes(b"klog.ring"), transfer: false, ops: 0,
+    target: MaybeStr::from_bytes(b"klog.ring"), transfer: false, actuator: false, ops: 0,
 };
 
 /// The sink's page, `READ|WRITE|MAP` (Kconfig `SEC_LOG`): where the sink says
@@ -120,26 +98,27 @@ pub(super) const LOGD_KLOG_RING: CapSpec = CapSpec {
 pub(super) const LOGD_KLOG_ACK: CapSpec = CapSpec {
     kind: CapKind::MemObj,
     perms: CapPerms::READ.union(CapPerms::WRITE).union(CapPerms::MAP),
-    target: MaybeStr::from_bytes(b"klog.ack"), transfer: false, ops: 0,
+    target: MaybeStr::from_bytes(b"klog.ack"), transfer: false, actuator: false, ops: 0,
+};
+
+/// The log sink's tree on the volume: its files sit here, apart from the
+/// configuration at the `/fat` root.
+/// The log sink's own tree on the volume: the only directory its safe row holds.
+pub const LOGD_TREE: &[u8] = b"/fat/LOG";
+
+pub(super) const LOGD_TREE_RW: CapSpec = CapSpec {
+    kind: CapKind::Node,
+    perms: CapPerms::RW,
+    target: MaybeStr::from_bytes(LOGD_TREE), transfer: false, actuator: false, ops: 0,
 };
 
 /// `LOGD.ELF`'s authority: the ring, its page with the security log, and the
-/// `/fat` tree its files are written in, its own directory.
+/// [`LOGD_TREE`] its files are written in, its own directory.
 pub(super) const LOGD_CAPS: &[CapSpec] = if azos_limits::SEC_LOG {
-    &[LOGD_KLOG_RING, LOGD_KLOG_ACK, FAT_RW]
+    &[LOGD_KLOG_RING, LOGD_KLOG_ACK, LOGD_TREE_RW]
 } else {
-    &[LOGD_KLOG_RING, FAT_RW]
+    &[LOGD_KLOG_RING, LOGD_TREE_RW]
 };
-
-/// Frame budget of `AUDREF.ELF`: image, stack, page tables, its batch and
-/// line buffers, as `LOGD.ELF`'s; the ring's mapping is booked to the region.
-pub(super) const AUDREF_MEM_PAGES: u32 = 64;
-
-/// Frame budget of `WHY.ELF`: a `std` image (about 14 pages), the stack, and
-/// the hardened allocator's blocks, which the kernel charges whole when they
-/// are mapped (`USER_ALLOC_BLOCK_KB` per size class a run touches, the guard
-/// pages holding no frame).
-pub(super) const WHY_MEM_PAGES: u32 = 64;
 
 /// `WHY.ELF`'s authority: the right to ask `endpoint.decisions`, (`why
 /// --remote`) the decision server of the peer node through its proxy, and READ

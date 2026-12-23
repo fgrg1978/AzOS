@@ -1,159 +1,85 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A `SYS_SPAWN_EX` request block.
-//!
-//! [`ReqBuilder::finish`] points the `SpawnReq` at this builder's buffers, so
-//! the builder has to outlive the call. The kernel's size limits are applied
-//! here too, and the shell can name what overflowed instead of reporting
-//! `Invalid`. `tests/host/sh-tests` compares the block with `SpawnReq::check_shape`.
+//! A shell spawn request, kept in caller-owned contiguous storage.
 
-use azos_abi::ushell::{
-    Move, Role, SpawnReq, SPAWN_ARGC_MAX, SPAWN_ARGV_MAX, SPAWN_CWD_MAX, SPAWN_ENVC_MAX, SPAWN_ENV_MAX, SPAWN_MAX_MOVES,
-    SPAWN_REQ_VERSION,
-};
+use azos_abi::{cap::{CapPerms, HandleWord}, ushell::{Move, Role, SPAWN_REQ_SIZE}};
+use crate::spawn;
 
-/// A capability lent to the child under a role.
+const MAX_MOVES: usize = 32;
+// The shell parser has a 1024-byte arena and at most sixteen words.
+const ARGV_CAPACITY: usize = 1024 + 16;
+pub const REQUEST_CAPACITY: usize = SPAWN_REQ_SIZE + MAX_MOVES * core::mem::size_of::<Move>() + ARGV_CAPACITY;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lend {
-    /// Caller's handle, moved to the child. A pipe region is shared, not moved.
-    Handle(u32),
-    /// Caller's terminal call right, offered to the child. Moved only when the
-    /// child's row receives `term`. Otherwise the child starts without the role.
-    Terminal(u32),
+    Handle(HandleWord),
+    Terminal(HandleWord),
+    Directory(HandleWord, CapPerms),
 }
 
-/// Spawn request filled in before `finish`.
 pub struct ReqBuilder {
-    argv: [u8; SPAWN_ARGV_MAX],
+    argv: [u8; ARGV_CAPACITY],
     argv_len: usize,
-    argc: usize,
-    env: [u8; SPAWN_ENV_MAX],
-    env_len: usize,
-    envc: usize,
-    cwd: [u8; SPAWN_CWD_MAX + 1],
-    cwd_len: usize,
-    lends: [(Role, Lend); SPAWN_MAX_MOVES],
-    nlends: usize,
-    console: bool,
-}
-
-fn push(buf: &mut [u8], len: &mut usize, s: &[u8]) -> bool {
-    if s.contains(&0) || *len + s.len() + 1 > buf.len() {
-        return false;
-    }
-    buf[*len..*len + s.len()].copy_from_slice(s);
-    buf[*len + s.len()] = 0;
-    *len += s.len() + 1;
-    true
+    moves: [Move; MAX_MOVES],
+    nmoves: usize,
 }
 
 impl ReqBuilder {
-    /// Empty: no arguments, no environment, nothing lent.
-    pub const fn new() -> Self {
-        Self {
-            argv: [0; SPAWN_ARGV_MAX],
-            argv_len: 0,
-            argc: 0,
-            env: [0; SPAWN_ENV_MAX],
-            env_len: 0,
-            envc: 0,
-            cwd: [0; SPAWN_CWD_MAX + 1],
-            cwd_len: 0,
-            lends: [(Role::Console, Lend::Handle(0)); SPAWN_MAX_MOVES],
-            nlends: 0,
-            console: false,
-        }
+    pub fn new() -> Self {
+        Self { argv: [0; ARGV_CAPACITY], argv_len: 0, moves: [Move::default(); MAX_MOVES], nmoves: 0 }
     }
 
-    /// Append one argument. `false` when it does not fit or contains a NUL.
     pub fn arg(&mut self, a: &[u8]) -> bool {
-        self.argc < SPAWN_ARGC_MAX && push(&mut self.argv, &mut self.argv_len, a) && {
-            self.argc += 1;
-            true
-        }
+        let Some(end) = self.argv_len.checked_add(a.len()).and_then(|n| n.checked_add(1)) else { return false };
+        if a.contains(&0) || end > self.argv.len() { return false; }
+        self.argv[self.argv_len..end - 1].copy_from_slice(a);
+        self.argv[end - 1] = 0;
+        self.argv_len = end;
+        true
     }
 
-    /// Append one `KEY=VALUE` string. `false` when it does not fit.
-    pub fn env(&mut self, kv: &[u8]) -> bool {
-        self.envc < SPAWN_ENVC_MAX && push(&mut self.env, &mut self.env_len, kv) && {
-            self.envc += 1;
-            true
-        }
-    }
-
-    /// Working directory, cut to the limit. The shell's own is already shorter.
-    pub fn cwd(&mut self, c: &[u8]) {
-        let n = c.len().min(SPAWN_CWD_MAX);
-        self.cwd[..n].copy_from_slice(&c[..n]);
-        self.cwd[n] = 0;
-        self.cwd_len = n;
-    }
-
-    /// Lend `what` as `role`, replacing an earlier lend of that role.
-    /// `false` when the list is full.
-    pub fn role(&mut self, role: Role, what: Lend) -> bool {
-        if let Some(e) = self.lends[..self.nlends].iter_mut().find(|(r, _)| *r == role) {
-            e.1 = what;
+    fn insert(&mut self, m: Move) -> bool {
+        if let Some(old) = self.moves[..self.nmoves].iter_mut().find(|old| old.role == m.role) {
+            *old = m;
             return true;
         }
-        if self.nlends + usize::from(self.console) >= SPAWN_MAX_MOVES {
-            return false;
-        }
-        self.lends[self.nlends] = (role, what);
-        self.nlends += 1;
+        if self.nmoves == self.moves.len() { return false; }
+        self.moves[self.nmoves] = m;
+        self.nmoves += 1;
         true
     }
 
-    /// Lend the console as `Out` and `Log` wherever no handle was given.
-    /// `false` when the list is full.
-    pub fn console(&mut self) -> bool {
-        if !self.console && self.nlends >= SPAWN_MAX_MOVES {
-            return false;
-        }
-        self.console = true;
-        true
+    pub fn role(&mut self, role: Role, what: Lend) -> bool {
+        self.insert(match what {
+            Lend::Handle(h) => Move::handle(role, h as u64),
+            Lend::Terminal(h) => Move::endpoint(role, h as u64, true),
+            Lend::Directory(h, rights) => Move::handle(role, h as u64).with_perms(rights),
+        })
     }
 
-    /// Argument bytes as packed, NULs included.
-    pub fn argv_blob(&self) -> &[u8] {
-        &self.argv[..self.argv_len]
-    }
+    pub fn console(&mut self) -> bool { self.insert(Move::console()) }
 
-    /// The finished block. Its pointers name this builder's buffers.
-    pub fn finish(&self, flags: u32) -> SpawnReq {
-        let mut moves = [Move::default(); SPAWN_MAX_MOVES];
-        let mut n = 0;
-        for &(role, what) in &self.lends[..self.nlends] {
-            moves[n] = match what {
-                Lend::Handle(h) => Move::handle(role, h),
-                Lend::Terminal(h) => Move::endpoint(role, h, true),
-            };
-            n += 1;
-        }
-        if self.console {
-            moves[n] = Move::console();
-            n += 1;
-        }
-        SpawnReq {
-            version: SPAWN_REQ_VERSION,
-            flags,
-            argv_ptr: if self.argv_len == 0 { 0 } else { self.argv.as_ptr() as u64 },
-            argv_bytes: self.argv_len as u32,
-            argc: self.argc as u32,
-            env_ptr: if self.env_len == 0 { 0 } else { self.env.as_ptr() as u64 },
-            env_bytes: self.env_len as u32,
-            envc: self.envc as u32,
-            cwd_ptr: if self.cwd_len == 0 { 0 } else { self.cwd.as_ptr() as u64 },
-            nmoves: n as u32,
-            domain_cap: 0,
-            reserved: 0,
-            moves,
-        }
+    pub fn argv_blob(&self) -> &[u8] { &self.argv[..self.argv_len] }
+
+    pub fn finish<'a>(&self, flags: u32, out: &'a mut [u8]) -> Option<&'a mut [u8]> {
+        spawn::encode(out, flags, &self.moves[..self.nmoves], self.argv_blob(), &[])
     }
 }
 
 impl Default for ReqBuilder {
-    fn default() -> Self {
-        Self::new()
+    fn default() -> Self { Self::new() }
+}
+
+pub fn failure_reason(rc: isize) -> &'static [u8] {
+    match rc {
+        r if r == -(azos_abi::error::Status::Denied as isize) => b"not permitted (no profile, no topology row, or no launch grant for this image)",
+        r if r == -(azos_abi::error::Status::CapKind as isize) => b"a redirection named the wrong kind of handle",
+        r if r == -(azos_abi::error::Status::CapPerms as isize) => b"a redirection asked for rights the shell does not hold",
+        r if r == -(azos_abi::error::Status::CapStale as isize) => b"a redirection's handle is stale",
+        r if r == -(azos_abi::error::Status::TableFull as isize) => b"too many handles for the child",
+        r if r == -(azos_abi::error::Status::Invalid as isize) => b"bad request",
+        r if r == -(azos_abi::error::Status::Quota as isize) => b"image exceeds its topology memory budget",
+        r if r == -(azos_abi::error::Status::NoMemory as isize) => b"no room for the arguments",
+        _ => b"could not start",
     }
 }

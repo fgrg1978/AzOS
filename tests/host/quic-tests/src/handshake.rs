@@ -362,3 +362,14 @@ fn ecdsa_key_is_refused() {
         p.key_provider.load_private_key(PrivatePkcs8KeyDer::from(ECDSA_KEY.to_vec()).into()).map(|_| ()).expect_err("an ECDSA P-256 key must be refused");
     }
 }
+
+/// QUIC takes its key-exchange groups from the TLS provider: X25519 alone, none of the reserved hybrid ones.
+/// **Canary `canary-pq-groups`:** the provider keeps every upstream group.
+#[test]
+fn hybrid_group_refused_both_ways() {
+    let offered = azos_quic::pq::group_ids(&azos_quic::suite::provider());
+    assert_eq!(offered, vec![u16::from(rustls::NamedGroup::X25519)], "X25519 alone");
+    for id in azos_quic::pq::RESERVED_HYBRID_GROUPS {
+        assert!(!offered.contains(&id), "group {id:#06x} is reserved, not implemented");
+    }
+}

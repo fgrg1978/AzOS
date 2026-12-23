@@ -82,6 +82,7 @@ version = "0.1.0"
 dependencies = [
  "azos_baro",
  "azos_channel",
+ "azos_flight_math",
  "azos_gps",
  "azos_imu",
  "azos_records",
@@ -136,6 +137,7 @@ dependencies = [
  "azos_arch_api",
  "azos_common",
  "azos_limits_core",
+ "azos_percpu",
 ]
 
 [[package]]
@@ -170,6 +172,7 @@ dependencies = [
  "azos_drv_actuator",
  "azos_drv_base",
  "azos_drv_gpio",
+ "azos_flight_math",
  "azos_limits_robot",
  "azos_records",
  "azos_rings",
@@ -218,6 +221,7 @@ name = "azos_bytepipe"
 version = "0.1.0"
 dependencies = [
  "azos_rings",
+ "rustc-std-workspace-core",
 ]
 
 [[package]]
@@ -423,6 +427,7 @@ version = "0.1.0"
 dependencies = [
  "azos_abi",
  "azos_buzzer",
+ "azos_common",
  "azos_devif",
  "azos_drv_api",
  "azos_drv_base",
@@ -558,6 +563,7 @@ name = "azos_drv_sensor"
 version = "0.1.0"
 dependencies = [
  "azos_abi",
+ "azos_cam_ring",
  "azos_decision",
  "azos_devif",
  "azos_drv_api",
@@ -821,9 +827,11 @@ name = "azos_irq"
 version = "0.1.0"
 dependencies = [
  "azos_arch",
+ "azos_common",
  "azos_decision",
  "azos_irq_time_api",
  "azos_limits_core",
+ "azos_percpu",
  "azos_sync",
 ]
 
@@ -961,6 +969,7 @@ dependencies = [
  "azos_ktest",
  "azos_libsys_macros",
  "azos_rings",
+ "azos_rt_core",
 ]
 
 [[package]]
@@ -1088,6 +1097,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_lx_sys"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+ "azos_rt_core",
+]
+
+[[package]]
 name = "azos_memory_api"
 version = "0.1.0"
 
@@ -1115,6 +1132,7 @@ version = "0.1.0"
 dependencies = [
  "azos_channel",
  "azos_flight",
+ "azos_flight_math",
  "azos_gps",
  "azos_records",
  "azos_sync",
@@ -1206,6 +1224,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_posix_compat"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+ "azos_libsys",
+]
+
+[[package]]
 name = "azos_records"
 version = "0.1.0"
 dependencies = [
@@ -1234,6 +1260,7 @@ dependencies = [
  "azos_ota",
  "azos_records",
  "azos_sched",
+ "azos_sync",
  "azos_time",
  "azos_wcet",
  "azos_wdt",
@@ -1248,6 +1275,7 @@ name = "azos_rings"
 version = "0.1.0"
 dependencies = [
  "azos_abi",
+ "rustc-std-workspace-core",
 ]
 
 [[package]]
@@ -1297,6 +1325,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_rt_core"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+ "rustc-std-workspace-core",
+]
+
+[[package]]
 name = "azos_rtc"
 version = "0.1.0"
 dependencies = [
@@ -1326,6 +1362,7 @@ dependencies = [
  "azos_drv_sensor",
  "azos_ext_api",
  "azos_flight",
+ "azos_flight_math",
  "azos_gps",
  "azos_imu",
  "azos_limits_robot",
@@ -1363,7 +1400,6 @@ dependencies = [
  "azos_image",
  "azos_irq",
  "azos_limits_core",
- "azos_linux_abi",
  "azos_mm",
  "azos_percpu",
  "azos_records",
@@ -1417,6 +1453,7 @@ dependencies = [
  "azos_decision",
  "azos_limits_core",
  "azos_percpu",
+ "azos_rings",
  "azos_sched_core",
  "azos_time",
 ]
@@ -1639,6 +1676,7 @@ dependencies = [
  "azos_drv_power",
  "azos_drvkit",
  "azos_limits_drivers",
+ "azos_sync",
  "azos_time",
 ]
 

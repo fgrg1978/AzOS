@@ -115,6 +115,12 @@ impl Service {
     }
 }
 
+/// Is `id` the service whose proxy is the endpoint `through`? `proxies[i]` is the endpoint of `catalog[i]`'s proxy, 0 for
+/// one this node does not serve. `id` is the caller's own claim; the endpoint it holds is its authority.
+pub fn reaches(catalog: &[Service], proxies: &[u64], through: u64, id: u32) -> bool {
+    through != 0 && catalog.iter().zip(proxies).any(|(s, &p)| p == through && s.id == id)
+}
+
 pub fn find(catalog: &'static [Service], id: u32) -> Option<&'static Service> {
     catalog.iter().find(|s| s.id == id)
 }

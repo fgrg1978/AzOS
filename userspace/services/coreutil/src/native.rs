@@ -9,12 +9,13 @@ use azos_coreutils::host::{Entry, Error, FsInfo, FsKind, Host, Kind, Open, Stat,
 use azos_coreutils::path::PATH_MAX;
 use azos_libsys as sys;
 use sys::call_error::{FsError, IoError};
+use sys::fs::{DirItem, DirItems, DirRead};
 use sys::targets::{Dir, File};
 use azos_abi::cap::CapError;
 use sys::roles::Role;
 use sys::{Cap, CapRef};
 
-// The tools' name buffer is the record the kernel writes.
+// The tools' name buffer holds any name the kernel lists.
 const _: () = assert!(NAME_MAX == sys::READDIR_NAME_BYTES);
 
 
@@ -27,11 +28,44 @@ pub struct Native {
     here: Option<sys::fs::Here>,
     out: [u8; 512],
     n: usize,
+    batch: Batch,
+}
+
+/// The records read last, so a walk that goes on where it was reads nothing.
+struct Batch {
+    dir: [u8; PATH_MAX + 2],
+    dir_len: usize,
+    /// The cookie of the record at `at`.
+    cookie: u64,
+    at: usize,
+    got: DirRead,
+    recs: [u8; 1024],
+}
+
+impl Batch {
+    const EMPTY: Batch = Batch {
+        dir: [0; PATH_MAX + 2], dir_len: 0, cookie: 0, at: 0, got: DirRead { used: 0, end: false }, recs: [0; 1024],
+    };
+
+    fn entry(&mut self, root: CapRef<'_, Dir>, dir: &[u8], cookie: u64) -> Result<Option<DirItem<'_>>, FsError> {
+        let here = self.dir[..self.dir_len] == *dir && self.cookie == cookie;
+        if !here || (self.at == self.got.used && !self.got.end) {
+            self.dir_len = 0;
+            self.got = sys::fs::read_dir(root, dir, cookie, &mut self.recs)?;
+            self.dir[..dir.len()].copy_from_slice(dir);
+            (self.dir_len, self.cookie, self.at) = (dir.len(), cookie, 0);
+        }
+        let Some(e) = DirItems::new(&self.recs[self.at..self.got.used]).next() else { return Ok(None) };
+        self.at += e.record_len();
+        self.cookie = e.next;
+        Ok(Some(e))
+    }
 }
 
 fn fs_err(e: FsError) -> Error {
     match e {
         FsError::NotFound => Error::NotFound,
+        FsError::CrossDevice => Error::OtherVolume,
         FsError::Exists => Error::Exists,
         FsError::NotDir => Error::NotDir,
         FsError::IsDir => Error::IsDir,
@@ -69,7 +103,7 @@ fn below<'a>(path: &[u8], buf: &'a mut [u8; PATH_MAX + 2]) -> &'a [u8] {
 
 impl Native {
     pub fn new() -> Native {
-        Native { here: sys::fs::here().ok(), out: [0; 512], n: 0 }
+        Native { here: sys::fs::here().ok(), out: [0; 512], n: 0, batch: Batch::EMPTY }
     }
 
     fn root(&self) -> Result<CapRef<'static, Dir>, Error> {
@@ -83,25 +117,29 @@ impl Native {
     }
 }
 
+/// An open file and the place the next call on it takes.
+pub struct Opened {
+    file: Cap<File>,
+    at: core::cell::Cell<u64>,
+    adds: bool,
+}
+
 impl Host for Native {
-    type File = Cap<File>;
+    type File = Opened;
 
     fn cwd(&self) -> &[u8] {
         self.here.map_or(b"/", |h| h.at)
     }
 
-    fn env(&self, i: usize) -> Option<&[u8]> {
-        sys::env_at(i)
-    }
-
     fn wall_ns(&self) -> Option<u64> {
-        // The wall clock is the monotonic one plus the offset a time source
-        // published; zero until one has.
-        let real = sys::vdso_clock_offsets().real;
-        if real == 0 {
+        // The wall clock is the monotonic one plus the offset and rate a time
+        // source published; unset until one has.
+        let o = sys::vdso_clock_offsets();
+        if o.real == 0 {
             return None;
         }
-        Some(sys::vdso_now_ns().saturating_add(real))
+        let now = sys::vdso_now_ns().max(o.mono_base);
+        Some(now.saturating_add(o.real_offset(now)))
     }
 
     fn stdin(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
@@ -141,16 +179,17 @@ impl Host for Native {
         })
     }
 
-    fn readdir(&mut self, path: &[u8], index: u32, name: &mut [u8; NAME_MAX]) -> Result<Option<Entry>, Error> {
+    fn readdir(&mut self, path: &[u8], cookie: u64, name: &mut [u8; NAME_MAX]) -> Result<Option<Entry>, Error> {
         let mut nb = [0u8; PATH_MAX + 2];
-        match sys::fs::readdir_at(self.root()?, below(path, &mut nb), index, name).map_err(fs_err)? {
-            None => Ok(None),
-            Some(e) if e.cut => Err(Error::TooLong),
-            Some(e) => Ok(Some(Entry { kind: if e.is_dir { Kind::Dir } else { Kind::File }, size: e.size })),
-        }
+        let dir = below(path, &mut nb);
+        let root = self.root()?;
+        let Some(e) = self.batch.entry(root, dir, cookie).map_err(fs_err)? else { return Ok(None) };
+        name.fill(0);
+        name[..e.name.len()].copy_from_slice(e.name);
+        Ok(Some(Entry { kind: if e.kind == sys::NodeKind::Dir { Kind::Dir } else { Kind::File }, next: e.next }))
     }
 
-    fn open(&mut self, path: &[u8], mode: Open) -> Result<Cap<File>, Error> {
+    fn open(&mut self, path: &[u8], mode: Open) -> Result<Opened, Error> {
         let flags = match mode {
             Open::Read => sys::OpenFlags::READ,
             Open::Truncate => sys::OpenFlags::WRITE | sys::OpenFlags::CREATE | sys::OpenFlags::TRUNCATE,
@@ -159,23 +198,30 @@ impl Host for Native {
         };
         let mut nb = [0u8; PATH_MAX + 2];
         match sys::fs::open_at(self.root()?, below(path, &mut nb), flags) {
-            Ok(f) => Ok(f),
+            Ok(file) => Ok(Opened { file, at: core::cell::Cell::new(0), adds: matches!(mode, Open::Append) }),
             // The kernel's plain "the open failed".
             Err(FsError::Refused) => Err(Error::NotFound),
             Err(e) => Err(fs_err(e)),
         }
     }
 
-    fn read(&mut self, file: &Cap<File>, buf: &mut [u8]) -> Result<usize, Error> {
-        sys::fs::read(file.as_ref(), buf).map_err(file_err)
+    fn read(&mut self, open: &Opened, buf: &mut [u8]) -> Result<usize, Error> {
+        let n = sys::fs::read_at(open.file.as_ref(), open.at.get(), buf).map_err(file_err)?;
+        open.at.set(open.at.get() + n as u64);
+        Ok(n)
     }
 
-    fn write(&mut self, file: &Cap<File>, buf: &[u8]) -> Result<usize, Error> {
-        sys::fs::write(file.as_ref(), buf).map_err(file_err)
+    fn write(&mut self, open: &Opened, buf: &[u8]) -> Result<usize, Error> {
+        if open.adds {
+            return sys::fs::append(open.file.as_ref(), buf).map_err(file_err);
+        }
+        let n = sys::fs::write_at(open.file.as_ref(), open.at.get(), buf).map_err(file_err)?;
+        open.at.set(open.at.get() + n as u64);
+        Ok(n)
     }
 
-    fn close(&mut self, file: Cap<File>) {
-        drop(file);
+    fn close(&mut self, open: Opened) {
+        drop(open);
     }
 
     fn mkdir(&mut self, path: &[u8]) -> Result<(), Error> {
@@ -196,8 +242,12 @@ impl Host for Native {
     fn rename(&mut self, from: &[u8], to: &[u8]) -> Result<(), Error> {
         let (mut a, mut b) = ([0u8; PATH_MAX + 2], [0u8; PATH_MAX + 2]);
         let (fa, fb) = (below(from, &mut a), below(to, &mut b));
-        // Across two volumes the kernel answers `Invalid`.
-        sys::fs::rename_at(self.root()?, fa, fb).map_err(|e| if e == FsError::Invalid { Error::OtherVolume } else { fs_err(e) })
+        sys::fs::rename_at(self.root()?, fa, fb).map_err(fs_err)
+    }
+
+    fn set_mtime(&mut self, path: &[u8], ns: u64) -> Result<(), Error> {
+        let mut nb = [0u8; PATH_MAX + 2];
+        sys::fs::set_times_at(self.root()?, below(path, &mut nb), None, Some(ns)).map_err(fs_err)
     }
 
     fn fs_info(&mut self, path: &[u8]) -> Result<FsInfo, Error> {

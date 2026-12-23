@@ -16,3 +16,6 @@ name = "azos_ina219"
 azos_devif = { path = "../../core/devif" }
 # The I2C device trait the chip is written over (`azos_drvkit::I2cDev`).
 azos_drvkit = { path = "../kit" }
+
+[lints]
+workspace = true

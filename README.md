@@ -38,8 +38,7 @@ tree also builds desktop and server configurations.
   admitted reservation is not yet a proof of its deadline
   (`Documentation/scheduler.md`). An interrupt line can
   be bound to a handler that runs on its own reservation (Kconfig
-  `IRQ_THREADED`; riscv64 and aarch64, since x86_64's IOAPIC loses an edge
-  that arrives while the line is masked). Source: `crates/core/sched-core/src/sc.rs`,
+  `IRQ_THREADED`). Source: `crates/core/sched-core/src/sc.rs`,
   `crates/core/sched/Kconfig.sched`.
 - **A small native ABI.** 30 system calls, one of which is
   `SYS_INVOKE(handle, op, words)` for operations on an object a task holds a
@@ -59,7 +58,9 @@ tree also builds desktop and server configurations.
   capability topology (`CAPS.TOM`) and application packages are verified with
   Ed25519. The first two are bound to the device id and checked against a
   counter floor; a package is signed by its author and admitted only against
-  signers the topology names. Every ring-3 program runs under a system-call
+  signers the topology names. Installing a package on a device is not available
+  in this release: it needs a package volume, which the images do not carry.
+  Every ring-3 program runs under a system-call
   filter chosen by the SHA-256 of its ELF. Source: `crates/core/topology`,
   `crates/core/pkg`, `crates/core/caps/src/seccomp.rs`,
   `userspace/image_hashes.py`.
@@ -135,7 +136,7 @@ Kconfig is the single source of configuration. Source: `Kconfig`,
 ## Build and run
 
 Host: macOS or Linux, the nightly Rust toolchain pinned by
-`rust-toolchain.toml`, Python 3 with `kconfiglib`, and QEMU.
+`rust-toolchain.toml`, Python 3.11 or later, and QEMU.
 
 ```bash
 make defconfig     # two questions, the ISA and the domain (or make config to pick every option)
@@ -217,7 +218,7 @@ time as a first-class guarantee, and components that can move between kernel and
 rewritten. Building it alone would have taken far more time than one person has.
 
 AI changes that equation. It lets me revisit the original idea, question it, and turn it into working, tested
-code, with every change reviewed and measured against Linux.
+code, with changes reviewed by area experts and key paths compared with Linux.
 
 This project is that idea, finally getting its chance. Not another Unix, but a different answer to what an
 operating system should be.

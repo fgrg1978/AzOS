@@ -35,7 +35,19 @@
 //! [`sp5100_attach`] takes it. The kick sets `CONTROL.trigger`
 //! (`wdt_sp5100`).
 //!
-//! SBSA, the FCH, and the Pi PM block are [`Found`] backends. The bus keeps
+//! The Intel 6300ESB (`WDT_I6300ESB`, PCI `8086:25ab`) is what QEMU's
+//! `-device i6300esb` models on the q35, arm virt and riscv virt machines.
+//! [`i6300esb_attach`] takes its configuration-space page and BAR 0. Arming
+//! writes the enable bit in configuration space; a kick is an unlocked write
+//! of the reload register (`wdt_i6300esb`).
+//!
+//! The Intel ICH9 iTCO watchdog (`WDT_ITCO`) is the TCO block of the LPC bridge
+//! `8086:2918`, which the x86_64 q35 always has. [`itco_attach`] takes the TCO
+//! I/O ports and the root-complex GCS dword the kernel decoded from the
+//! bridge's configuration space; a kick is one 16-bit port write of the reload
+//! register (`wdt_itco`).
+//!
+//! SBSA, the FCH, the 6300ESB, the iTCO and the Pi PM block are [`Found`] backends. The bus keeps
 //! at most one. Init, kick, and disable drive that backend, plus the VF2
 //! path when the VF2 window is bound. No board defconfig picks a backend.
 //! The device tree or the PCI bus does.
@@ -62,11 +74,16 @@
 #![no_std]
 #![cfg_attr(not(feature = "starfive"), expect(dead_code, reason = "the WDT-L register map is used only by the StarFive backend"))]
 
+mod power_down;
 // Register sequences live in the backend modules. Mapped windows stay here.
 #[cfg(feature = "wdt-sbsa")]
 pub mod wdt_sbsa;
 #[cfg(feature = "wdt-sp5100")]
 pub mod wdt_sp5100;
+#[cfg(feature = "wdt-i6300esb")]
+pub mod wdt_i6300esb;
+#[cfg(feature = "wdt-itco")]
+pub mod wdt_itco;
 
 const WDT_LOAD:    usize = 0x000;
 const WDT_VALUE:   usize = 0x004;
@@ -152,6 +169,10 @@ static BACKENDS: &[&Found] = &[
     &sbsa::FOUND,
     #[cfg(feature = "wdt-sp5100")]
     &sp5100::FOUND,
+    #[cfg(feature = "wdt-i6300esb")]
+    &i6300esb::FOUND,
+    #[cfg(feature = "wdt-itco")]
+    &itco::FOUND,
     #[cfg(feature = "wdt-bcm2835-pm")]
     &pm::FOUND,
 ];
@@ -168,11 +189,21 @@ pub fn found() -> Option<&'static Found> {
 }
 
 /// Refused when a watchdog is already installed: the bus found a second.
-#[cfg(any(feature = "wdt-sbsa", feature = "wdt-sp5100", feature = "wdt-bcm2835-pm"))]
+#[cfg(any(
+    feature = "wdt-sbsa", feature = "wdt-sp5100", feature = "wdt-i6300esb", feature = "wdt-bcm2835-pm", feature = "wdt-itco"
+))]
 fn install(w: &'static Found) -> Result<(), azos_drv_base::window::Taken> {
     let i = BACKENDS.iter().position(|b| core::ptr::eq(*b, w)).ok_or(azos_drv_base::window::Taken)? + 1;
     FOUND.compare_exchange(0, i as u8, Ordering::AcqRel, Ordering::Acquire)
         .map(|_| ()).map_err(|_| azos_drv_base::window::Taken)
+}
+
+/// A window over a register block an `*_attach` caller mapped: the PM and watchdog windows of the FCH, the
+/// 6300ESB's configuration page and BAR 0, the iTCO's GCS dword. A driver touches only the offsets it names.
+#[cfg(any(feature = "wdt-sp5100", feature = "wdt-i6300esb", feature = "wdt-itco"))]
+fn window(base: usize) -> azos_drvkit::Window {
+    // SAFETY: the base came from an `*_attach` whose caller mapped the block, and every register the driver touches lies inside it.
+    unsafe { azos_drvkit::Window::new(base) }
 }
 
 #[cfg(feature = "wdt-sbsa")]
@@ -250,36 +281,22 @@ mod sp5100 {
 
     pub(super) static WINDOW: Window = Window::new();
 
-    /// Watchdog window from `sp5100_attach`, `WDT_BYTES` long. Both registers
-    /// `wdt_sp5100` touches live here.
-    pub(super) fn wdt(base: usize) -> azos_drvkit::Window {
-        // SAFETY: as the doc says.
-        unsafe { azos_drvkit::Window::new(base) }
-    }
-
-    /// FCH PM window the kernel mapped, `PM_BYTES` long. The byte registers
-    /// `wdt_sp5100` touches live here.
-    pub(super) fn pm(base: usize) -> azos_drvkit::Window {
-        // SAFETY: as the doc says.
-        unsafe { azos_drvkit::Window::new(base) }
-    }
-
     fn arm(ms: u32) -> u32 {
         let Some(b) = WINDOW.base() else { return 0 };
         let (s, armed) = t::seconds_for_ms(ms);
-        t::arm(&wdt(b), s);
+        t::arm(&crate::window(b), s);
         armed
     }
 
     fn kick() {
         if let Some(b) = WINDOW.base() {
-            t::kick(&wdt(b));
+            t::kick(&crate::window(b));
         }
     }
 
     fn disarm() {
         if let Some(b) = WINDOW.base() {
-            t::disarm(&wdt(b));
+            t::disarm(&crate::window(b));
         }
     }
 
@@ -291,7 +308,7 @@ mod sp5100 {
 /// `wdt_sp5100::WDT_PHYS` and call [`sp5100_attach`].
 #[cfg(feature = "wdt-sp5100")]
 pub fn sp5100_decode(pm: usize) -> Result<(), crate::wdt_sp5100::Refused> {
-    crate::wdt_sp5100::enable_decode(&sp5100::pm(pm))
+    crate::wdt_sp5100::enable_decode(&window(pm))
 }
 
 /// Set a 1 s count and a reset, leave the watchdog stopped, and keep it.
@@ -303,9 +320,119 @@ pub fn sp5100_attach(pm: usize, wdt: usize) -> Result<bool, crate::wdt_sp5100::R
     if wdt == 0 || found().is_some() {
         return Err(Refused::Busy);
     }
-    let fired = crate::wdt_sp5100::setup(&sp5100::pm(pm), &sp5100::wdt(wdt))?;
+    let fired = crate::wdt_sp5100::setup(&window(pm), &window(wdt))?;
     sp5100::WINDOW.attach(wdt).map_err(|_| Refused::Busy)?;
     install(&sp5100::FOUND).map_err(|_| Refused::Busy)?;
+    Ok(fired)
+}
+
+#[cfg(feature = "wdt-i6300esb")]
+mod i6300esb {
+    use crate::wdt_i6300esb as e;
+    use crate::window;
+    use azos_drv_base::window::Window;
+    use azos_sync::SpinLock;
+
+    pub(super) static CFG: Window = Window::new();
+    pub(super) static BAR0: Window = Window::new();
+
+    /// Held, interrupts off, across every unlock-and-write sequence: the device
+    /// forgets the unlock after one write. A holder that could be preempted would
+    /// lose every kick until it ran again.
+    static SEQUENCE: SpinLock<()> = SpinLock::new(());
+
+    fn windows() -> Option<(azos_drvkit::Window, azos_drvkit::Window)> {
+        Some((window(CFG.base()?), window(BAR0.base()?)))
+    }
+
+    fn arm(ms: u32) -> u32 {
+        let Some((c, w)) = windows() else { return 0 };
+        let (preload, armed) = e::preload_for_ms(ms);
+        let _seq = SEQUENCE.lock_irqsave();
+        e::arm(&c, &w, preload);
+        armed
+    }
+
+    /// Timer interrupt: a sequence running on another hart ends with a restart
+    /// itself, so a kick that finds it held is skipped.
+    fn kick() {
+        let Some(base) = BAR0.base() else { return };
+        if let Some(_seq) = SEQUENCE.try_lock_irqsave() {
+            e::kick(&window(base));
+        }
+    }
+
+    fn disarm() {
+        let Some((c, w)) = windows() else { return };
+        let _seq = SEQUENCE.lock_irqsave();
+        e::disarm(&c, &w);
+    }
+
+    pub(super) static FOUND: super::Found = super::Found { name: "i6300esb", arm, kick, disarm };
+}
+
+/// Take over the 6300ESB whose configuration-space page is mapped at `cfg`
+/// and BAR 0 at `bar0`: reset action, no interrupt, stopped. [`wdt_init`]
+/// starts the count. `Ok(fired)` means it caused the last reset.
+#[cfg(feature = "wdt-i6300esb")]
+pub fn i6300esb_attach(cfg: usize, bar0: usize) -> Result<bool, crate::wdt_i6300esb::Refused> {
+    use crate::wdt_i6300esb::Refused;
+    if cfg == 0 || bar0 == 0 || found().is_some() {
+        return Err(Refused::Busy);
+    }
+    let fired = crate::wdt_i6300esb::setup(&window(cfg), &window(bar0))?;
+    i6300esb::CFG.attach(cfg).map_err(|_| Refused::Busy)?;
+    i6300esb::BAR0.attach(bar0).map_err(|_| Refused::Busy)?;
+    install(&i6300esb::FOUND).map_err(|_| Refused::Busy)?;
+    Ok(fired)
+}
+
+#[cfg(feature = "wdt-itco")]
+mod itco {
+    use crate::wdt_itco as t;
+    use azos_drvkit::Mmio;
+    use azos_sync::once_obj::SetOnce;
+
+    /// The TCO registers over I/O ports, from the kernel.
+    pub(super) static PORTS: SetOnce<dyn Mmio + Sync> = SetOnce::new();
+
+    fn ports() -> Option<&'static (dyn Mmio + Sync)> {
+        PORTS.get()
+    }
+
+    fn arm(ms: u32) -> u32 {
+        let Some(p) = ports() else { return 0 };
+        let (ticks, armed) = t::ticks_for_ms(ms);
+        if t::arm(&p, ticks) { armed } else { 0 }
+    }
+
+    fn kick() {
+        if let Some(p) = ports() {
+            t::kick(&p);
+        }
+    }
+
+    fn disarm() {
+        if let Some(p) = ports() {
+            t::disarm(&p);
+        }
+    }
+
+    pub(super) static FOUND: super::Found = super::Found { name: "itco", arm, kick, disarm };
+}
+
+/// Take over the iTCO whose I/O ports are the registers of `tco` and whose GCS dword is mapped at `gcs`: stopped, the
+/// reset allowed, the status cleared. [`wdt_init`] starts the count. `Ok(fired)` means it caused the last reset.
+#[cfg(feature = "wdt-itco")]
+pub fn itco_attach(tco: &'static (dyn azos_drvkit::Mmio + Sync), gcs: usize) -> Result<bool, crate::wdt_itco::Refused> {
+    use crate::wdt_itco::Refused;
+    use azos_drvkit::Mmio;
+    if tco.base() == 0 || gcs == 0 || found().is_some() {
+        return Err(Refused::Busy);
+    }
+    let fired = crate::wdt_itco::setup(&tco, &window(gcs))?;
+    itco::PORTS.put(tco);
+    install(&itco::FOUND).map_err(|_| Refused::Busy)?;
     Ok(fired)
 }
 
@@ -421,15 +548,36 @@ pub fn armed_timeout_ms() -> u32 {
 /// `timeout_ms / 2` or shorter.
 #[inline(always)]
 pub fn wdt_kick() {
-    #[cfg(feature = "starfive")]
-    hw_wdt_kick();
-    if let Some(w) = found() {
-        (w.kick)();
+    if cfg!(feature = "wdt-kick-skip-canary") {
+        return;
     }
+    GOING_DOWN.kick(|| {
+        #[cfg(feature = "starfive")]
+        hw_wdt_kick();
+        if let Some(w) = found() {
+            (w.kick)();
+        }
+    });
 }
 
-/// Stop the watchdog. Only on a graceful shutdown.
-pub fn wdt_disable() {
+static GOING_DOWN: power_down::PowerDown = power_down::PowerDown::new();
+
+/// The last step before the firmware is asked for a reset or, with `power_off`, to cut the power: no more kicks, and the
+/// count is stopped for a power-off. The timeout it was armed for, 0 when it was not stopped.
+pub fn wdt_going_down(power_off: bool) -> u32 {
+    GOING_DOWN.close(core::hint::spin_loop);
+    let armed_ms = if power_off { armed_timeout_ms() } else { 0 };
+    GOING_DOWN.stop(armed_ms, wdt_disable);
+    armed_ms
+}
+
+/// The firmware returned from the power-off: the machine is on, so its watchdog is too.
+pub fn wdt_power_off_refused() {
+    GOING_DOWN.refused(wdt_init);
+}
+
+/// Stop the watchdog. Only through [`wdt_going_down`]: a reboot leaves it armed.
+fn wdt_disable() {
     #[cfg(feature = "starfive")]
     hw_wdt_disable();
     if let Some(w) = found() {

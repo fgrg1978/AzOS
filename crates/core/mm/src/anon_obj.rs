@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Slots past `SLOTS_INLINE` live in chunk pages charged with `TableCharge::Take`, not the reservation. A touch past the Domain limit is refused.
+//! Slots past `SLOTS_INLINE` live in chunk pages charged against the Domain's kernel-memory limit.
 //! The space lock is the object's lock. `munmap` of slots no mapping names, and a fork of the child's object, write without it. The object never frees a frame.
 
+use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use azos_arch::PAGE_SIZE;
@@ -64,63 +65,84 @@ pub unsafe fn get<'a>(h: usize) -> &'a AnonObj {
     unsafe { &*(h as *const AnonObj) }
 }
 
+/// An object no mapping names: its holder's alone, to map ([`Self::hand_over`]) or to free ([`Self::destroy`]).
+#[must_use = "an object dropped here is never freed"]
+pub struct Owned(NonNull<AnonObj>);
+
+impl Owned {
+    fn new(ibase: usize, cbase: usize) -> Option<Self> {
+        let p = NonNull::new(OBJS.alloc_zeroed())?;
+        // SAFETY: a whole zeroed object of the cache, ours.
+        unsafe {
+            (*p.as_ptr()).ibase = ibase;
+            (*p.as_ptr()).cbase = cbase;
+        }
+        Some(Self(p))
+    }
+
+    /// The object of a handle whose last mapping is gone.
+    ///
+    /// # Safety
+    /// `h` came from [`Self::hand_over`], no mapping names it, and nobody else adopts it.
+    pub(crate) unsafe fn adopt(h: usize) -> Option<Self> {
+        NonNull::new(h as *mut AnonObj).map(Self)
+    }
+
+    /// The handle a mapping names the object by.
+    pub fn id(&self) -> usize {
+        self.0.as_ptr() as usize
+    }
+
+    /// A mapping names the object now.
+    pub fn hand_over(self) -> usize {
+        self.id()
+    }
+
+    /// Free the object and its slot pages, returning their charge to `root`. What its slots name is not touched (module doc: the leaf sweep frees frames,
+    /// the pool's entries go with the space's key).
+    pub fn destroy(self, root: usize) {
+        for c in self.near.iter().map(|c| c.load(Ordering::Acquire)).filter(|&c| c != 0) {
+            free_page(root, c);
+        }
+        if let Some(d) = self.dir() {
+            for c in d.iter().map(|c| c.load(Ordering::Acquire) as usize).filter(|&c| c != 0) {
+                free_page(root, c);
+            }
+            free_page(root, self.dir.load(Ordering::Acquire));
+        }
+        self.free();
+    }
+
+    fn free(self) {
+        // SAFETY: from this cache, and nobody else has it (the type).
+        unsafe { OBJS.free(self.0.as_ptr()) };
+    }
+}
+
+impl core::ops::Deref for Owned {
+    type Target = AnonObj;
+
+    fn deref(&self) -> &AnonObj {
+        // SAFETY: a live object of the cache until `destroy` takes `self`.
+        unsafe { self.0.as_ref() }
+    }
+}
+
 /// A new object whose pages `first..first + pages` (page numbers: module doc)
-/// a first mapping maps, every slot `Empty`; its handle. `None` when the cache
-/// has no memory.
-pub fn create(first: usize, pages: usize) -> Option<usize> {
-    let p = OBJS.alloc_zeroed();
-    if p.is_null() {
+/// a first mapping maps, every slot `Empty`. `None` when the cache has no memory.
+pub fn create(first: usize, pages: usize) -> Option<Owned> {
+    let o = Owned::new(first, first / PER_CHUNK)?;
+    if !o.holds(first, first + pages) {
+        o.free();
         return None;
     }
-    // SAFETY: a whole zeroed object of the cache, ours.
-    unsafe {
-        (*p).ibase = first;
-        (*p).cbase = first / PER_CHUNK;
-    }
-    // SAFETY: just made.
-    if !unsafe { get(p as usize) }.holds(first, first + pages) {
-        // SAFETY: never handed out.
-        unsafe { OBJS.free(p) };
-        return None;
-    }
-    Some(p as usize)
+    Some(o)
 }
 
 /// An empty object whose slots are placed as `o`'s: a fork's child's copy,
 /// which holds every page `o` holds.
-pub fn create_twin(o: &AnonObj) -> Option<usize> {
-    let p = OBJS.alloc_zeroed();
-    if p.is_null() {
-        return None;
-    }
-    // SAFETY: a whole zeroed object of the cache, ours.
-    unsafe {
-        (*p).ibase = o.ibase;
-        (*p).cbase = o.cbase;
-    }
-    Some(p as usize)
-}
-
-/// Free the object `h` and its slot pages, returning their charge to `root`.
-/// What its slots name is not touched (module doc: the leaf sweep frees frames,
-/// the pool's entries go with the space's key).
-///
-/// # Safety
-/// No mapping names `h` any more and no thread holds a reference to it.
-pub unsafe fn destroy(h: usize, root: usize) {
-    // SAFETY: the caller's.
-    let o = unsafe { get(h) };
-    for c in o.near.iter().map(|c| c.load(Ordering::Acquire)).filter(|&c| c != 0) {
-        free_page(root, c);
-    }
-    if let Some(d) = o.dir() {
-        for c in d.iter().map(|c| c.load(Ordering::Acquire)).filter(|&c| c != 0) {
-            free_page(root, c);
-        }
-        free_page(root, o.dir.load(Ordering::Acquire));
-    }
-    // SAFETY: from this cache, unused (the contract).
-    unsafe { OBJS.free(h as *mut AnonObj) };
+pub fn create_twin(o: &AnonObj) -> Option<Owned> {
+    Owned::new(o.ibase, o.cbase)
 }
 
 /// Free a chunk [`AnonObj::take_chunk`] unhooked, its charge back to `root`.
@@ -160,7 +182,7 @@ impl Spare {
         while s.n < n.min(2) {
             // Canary `slot-chunk-promised-canary`: charged whatever the
             // Domain's limit says, as a table a first touch needs is.
-            let take = if cfg!(feature = "slot-chunk-promised-canary") { TableCharge::Promised } else { TableCharge::Take };
+            let take = if cfg!(feature = "slot-chunk-promised-canary") { TableCharge::Promised } else { TableCharge::Slot };
             if !vmm::table_charge(s.root, take) {
                 return Err(KernelError::QuotaRefused);
             }
@@ -176,6 +198,11 @@ impl Spare {
             }
         }
         Ok(self)
+    }
+
+    /// One zeroed page charged to `root`, the caller's to give to [`free_chunk`].
+    pub fn page(root: usize) -> KResult<usize> {
+        Self::take(root, 1)?.pop().ok_or(KernelError::OutOfMemory)
     }
 
     fn pop(&mut self) -> Option<usize> {
@@ -205,25 +232,16 @@ impl Spare {
     }
 }
 
-/// Words `k..k + n` of the chunk page at `chunk` (none while there is none).
+/// The words of the chunk or directory page at `page`: an object installed it and frees it only with itself, or unhooks it first ([`AnonObj::take_chunk`]). `None`: none there.
 #[inline(always)]
-fn chunk_run<'a>(chunk: usize, k: usize, n: usize) -> Option<&'a [AtomicU64]> {
-    if chunk == 0 {
-        return None;
-    }
-    // SAFETY: a chunk page of a live object, `PER_CHUNK` words.
-    let words: &[AtomicU64; PER_CHUNK] = unsafe { &*(chunk as *const [AtomicU64; PER_CHUNK]) };
-    words.get(k..k.checked_add(n)?)
+fn words<'a>(page: usize) -> Option<&'a [AtomicU64; PER_CHUNK]> {
+    // SAFETY: a zeroed page of the allocator, `PER_CHUNK` words, live as said above.
+    (page != 0).then(|| unsafe { &*(page as *const [AtomicU64; PER_CHUNK]) })
 }
 
-/// The word `k` of the chunk page at `chunk`.
-///
-/// # Safety
-/// `chunk` is a chunk page of a live object.
 #[inline(always)]
-unsafe fn word_in<'a>(chunk: usize, k: usize) -> &'a AtomicU64 {
-    // SAFETY: a chunk is `PER_CHUNK` words and `k < PER_CHUNK`.
-    unsafe { &(*(chunk as *const [AtomicU64; PER_CHUNK]))[k] }
+fn chunk_run<'a>(chunk: usize, k: usize, n: usize) -> Option<&'a [AtomicU64]> {
+    words(chunk)?.get(k..k.checked_add(n)?)
 }
 
 impl AnonObj {
@@ -249,22 +267,19 @@ impl AnonObj {
     }
 
     #[inline(always)]
-    fn dir(&self) -> Option<&[AtomicUsize; PER_CHUNK]> {
-        let d = self.dir.load(Ordering::Acquire);
-        // SAFETY: a directory page the object installed, freed only with it.
-        (d != 0).then(|| unsafe { &*(d as *const [AtomicUsize; PER_CHUNK]) })
+    fn dir(&self) -> Option<&[AtomicU64; PER_CHUNK]> {
+        words(self.dir.load(Ordering::Acquire))
     }
 
     /// The slot of page `i`, if it has storage yet (none: `Empty`).
     #[inline(always)]
     pub fn slot(&self, i: usize) -> Option<&AtomicU64> {
-        let chunk = match self.place(i)? {
+        let (chunk, k) = match self.place(i)? {
             Place::Inline(j) => return Some(&self.inline[j]),
             Place::Near(r, k) => (self.near[r].load(Ordering::Acquire), k),
-            Place::Dir(d, k) => (self.dir()?[d].load(Ordering::Acquire), k),
+            Place::Dir(d, k) => (self.dir()?[d].load(Ordering::Acquire) as usize, k),
         };
-        // SAFETY: a chunk page of this object.
-        (chunk.0 != 0).then(|| unsafe { word_in(chunk.0, chunk.1) })
+        Some(&words(chunk)?[k])
     }
 
     /// The slots of pages `i..i + n` as one run, when all of them have storage
@@ -280,7 +295,7 @@ impl AnonObj {
         match (self.place(i)?, self.place(last)?) {
             (Place::Inline(a), Place::Inline(_)) => self.inline.get(a..a + n),
             (Place::Near(r, k), Place::Near(q, _)) if r == q => chunk_run(self.near[r].load(Ordering::Acquire), k, n),
-            (Place::Dir(d, k), Place::Dir(e, _)) if d == e => chunk_run(self.dir()?[d].load(Ordering::Acquire), k, n),
+            (Place::Dir(d, k), Place::Dir(e, _)) if d == e => chunk_run(self.dir()?[d].load(Ordering::Acquire) as usize, k, n),
             _ => None,
         }
     }
@@ -294,15 +309,11 @@ impl AnonObj {
             Some(Place::Near(r, k)) => (self.near[r].load(Ordering::Acquire), k),
             Some(Place::Dir(d, k)) => match self.dir() {
                 None => return (slot::EMPTY, 2),
-                Some(dir) => (dir[d].load(Ordering::Acquire), k),
+                Some(dir) => (dir[d].load(Ordering::Acquire) as usize, k),
             },
             None => return (slot::EMPTY, 0),
         };
-        if chunk == 0 {
-            return (slot::EMPTY, 1);
-        }
-        // SAFETY: a chunk page of this object.
-        (unsafe { word_in(chunk, k) }.load(Ordering::Relaxed), 0)
+        words(chunk).map_or((slot::EMPTY, 1), |w| (w[k].load(Ordering::Relaxed), 0))
     }
 
     /// Pages a [`Spare`] needs for [`Self::slot_fill`] of page `i`.
@@ -329,7 +340,7 @@ impl AnonObj {
                 }
                 let dir = self.dir()?;
                 if dir[d].load(Ordering::Acquire) == 0 {
-                    dir[d].store(spare.pop()?, Ordering::Release);
+                    dir[d].store(spare.pop()? as u64, Ordering::Release);
                 }
             }
         }
@@ -357,7 +368,7 @@ impl AnonObj {
             if d >= PER_CHUNK {
                 return None;
             }
-            self.dir()?[d].swap(0, Ordering::AcqRel)
+            self.dir()?[d].swap(0, Ordering::AcqRel) as usize
         };
         (p != 0).then_some(p)
     }

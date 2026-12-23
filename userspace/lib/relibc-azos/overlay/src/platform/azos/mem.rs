@@ -5,7 +5,7 @@
 //! Only anonymous memory is created here. A file is read, not mapped.
 //! `MAP_FIXED` is refused. The allocator, TLS, and stacks all come through `mmap`.
 
-use super::{errno_code, nosys};
+use super::{errno_of, nosys};
 use azos_libsys::call_error::MemError;
 use crate::{
     error::{Errno, Result},
@@ -48,15 +48,15 @@ pub(crate) unsafe fn mmap(
     };
     match r {
         Ok(p) => Ok(p.as_ptr().cast()),
-        // `Refused` has no finer code. The map was not made.
-        Err(MemError::Refused) => Err(Errno(ENOMEM)),
-        Err(e) => Err(errno_code(e.code())),
+        // `Refused` has no finer code, and `mmap` has no EDQUOT for a spent budget.
+        Err(MemError::Refused | MemError::Quota) => Err(Errno(ENOMEM)),
+        Err(e) => Err(errno_of(e)),
     }
 }
 
 pub(crate) unsafe fn munmap(addr: *mut c_void, len: usize) -> Result<()> {
     let at = core::ptr::NonNull::new(addr.cast::<u8>()).ok_or(Errno(EINVAL))?;
-    azos_libsys::mem::unmap_anon(at, len).map_err(|e| errno_code(e.code()))
+    azos_libsys::mem::unmap_anon(at, len).map_err(errno_of)
 }
 
 pub(crate) unsafe fn mprotect(_addr: *mut c_void, _len: usize, _prot: c_int) -> Result<()> {

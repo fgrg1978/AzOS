@@ -171,7 +171,8 @@ choice FS_CHECK_FAILED
       (crates/fs/src/azvol/mount.rs) when the mount had to rebuild its
       free-space map or found one superblock copy damaged. "Damage" is a
       chain or tree that leaves the volume, two owners of one block, or a
-      scan that could not read what it walks; leaked space (clusters or
+      scan that could not read what it walks, and so is a FAT32 journal
+      record the mount could not finish; leaked space (clusters or
       blocks nothing names) and FAT copies that differ are not damage (the
       FAT32 mount gives the first back and makes the copies agree). Either
       way the outcome is a decision record (device-admission, bus 4, why 5

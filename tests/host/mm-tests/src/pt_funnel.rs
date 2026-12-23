@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! A pool word stored directly after the lock faults at stage 2. A word outside the pool sent to the monitor is refused.
 
-use super::pt::{pt_cas, pt_set, pt_store, pt_update};
+use super::pt::{pt_cas, pt_replace, pt_set, pt_store, pt_update};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 #[test]
@@ -230,4 +230,24 @@ mod window {
         assert_eq!(*inner.log.borrow(), vec![("open", 0), ("close", 20)]);
         assert_eq!(*outer.log.borrow(), vec![("open", 0), ("close", 10)]);
     }
+}
+
+/// The replacement is computed again from the word another writer left: what it changed is judged, never overwritten.
+/// Mutation: computing the word once keeps the first load's bits and drops the MMU's.
+#[test]
+fn replace_retries_on_found_word() {
+    let w = AtomicU64::new(HINT | 5);
+    let seen = std::cell::RefCell::new(Vec::new());
+    let replaced = pt_replace(&w, |x| {
+        seen.borrow_mut().push(x);
+        if seen.borrow().len() == 1 {
+            w.fetch_or(A_BIT, Ordering::AcqRel);
+        }
+        Some(x & !HINT)
+    });
+    assert_eq!(*seen.borrow(), [HINT | 5, HINT | 5 | A_BIT], "the second try starts from the word found");
+    assert_eq!(replaced, Some(HINT | 5 | A_BIT));
+    assert_eq!(w.load(Ordering::Acquire), 5 | A_BIT);
+    assert_eq!(pt_replace(&w, |_| None), None, "a refusal stores nothing");
+    assert_eq!(w.load(Ordering::Acquire), 5 | A_BIT);
 }

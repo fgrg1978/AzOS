@@ -13,6 +13,11 @@ cpu_budget_min_pct  = 10
 cpu_budget_max_pct  = 100
 policy              = \"edf\"
 admission_control   = true
+
+[class.best_effort]
+cpu_budget_min_pct  = 5
+cpu_budget_max_pct  = 100
+policy              = \"fair\"
 ";
 
 /// Two locked band rows of 60 % each, either CPU of two, and one image row.
@@ -21,7 +26,7 @@ fn caps(image: &str) -> String {
         "[task.{n}]\nclass = \"rt\"\npriority = 5\nmem = \"locked\"\nmem_pages = 1\n\
          period_us = 10000\nruntime_us = 6000\ncpu_mask = 3\ncaps = []\n\n"
     );
-    row("a") + &row("b") + &format!("[task.{image}]\nclass = \"rt\"\npriority = 20\ncaps = []\n\n")
+    row("a") + &row("b") + &format!("[task.{image}]\nclass = \"best_effort\"\npriority = 20\ncaps = []\n\n")
 }
 
 fn rc(rule: Rule, verdict: Verdict, subject: u32, numbers: [u64; 3]) -> Receipt {
@@ -31,7 +36,7 @@ fn rc(rule: Rule, verdict: Verdict, subject: u32, numbers: [u64; 3]) -> Receipt 
 /// A console as the kernel prints it for `rows` rows on `cpus` CPUs.
 fn console(rows: usize, tail: &str) -> String {
     format!(
-        "[MM] W^X ok\n[TOPO] Topology installed: 1 classes, {rows} tasks, from the built-in topology in 9 ticks (9 ns)\n{tail}"
+        "[MM] W^X ok\n[TOPO] Topology installed: 2 classes, {rows} tasks, from the built-in topology in 9 ticks (9 ns)\n{tail}"
     )
 }
 
@@ -99,7 +104,7 @@ fn a_dry_boot_that_differs_from_the_boot_is_caught() {
     assert!(read_boot_log("[MM] W^X ok\n", 2).is_err(), "a console with no install line is not a boot to compare with");
 }
 
-/// Books the IRQ share only when `irq_booking` does: a full row is refused on riscv64 and aarch64, admitted on x86_64.
+/// Books the IRQ share when `irq_booking` does: a full row is refused beside it.
 #[test]
 fn dry_boot_books_like_boot() {
     use azos_topology::boot_admission::{deadline_step_booked, irq_booking};
@@ -108,15 +113,12 @@ fn dry_boot_books_like_boot() {
          period_us = 10000\nruntime_us = {}\ncpu_mask = 1\ncaps = []\n\n",
         azos_topology::deadline::DL_CAP_PPM / 100
     );
-    let books = azos_limits::IRQ_THREADED && azos_limits::IRQ_INLINE_REFUSES_RT;
-    for isa in [Isa::Riscv64, Isa::Aarch64, Isa::X86_64] {
-        let d = dry_boot_files_on(full.as_bytes(), SCHED, 1, isa);
-        let mut t = Box::new(Topology::empty());
-        azos_topology::parse_sched(SCHED, &mut t).unwrap();
-        azos_topology::parse_caps(full.as_bytes(), &mut t).unwrap();
-        let real = deadline_step_booked(&t, 1, LevelOrder::Edf, &[], irq_booking(0, isa != Isa::X86_64));
-        assert_eq!(d.receipts, real.receipts().copied().collect::<Vec<_>>(), "{isa:?}");
-        let refused = matches!(d.deadline, Some(DeadlineOutcome::Refused(_)));
-        assert_eq!(refused, books && isa.threads_lines(), "{isa:?}");
-    }
+    let d = dry_boot_files(full.as_bytes(), SCHED, 1);
+    let mut t = Box::new(Topology::empty());
+    azos_topology::parse_sched(SCHED, &mut t).unwrap();
+    azos_topology::parse_caps(full.as_bytes(), &mut t).unwrap();
+    let real = deadline_step_booked(&t, 1, LevelOrder::Edf, &[], irq_booking(0, true));
+    assert_eq!(d.receipts, real.receipts().copied().collect::<Vec<_>>());
+    let refused = matches!(d.deadline, Some(DeadlineOutcome::Refused(_)));
+    assert_eq!(refused, azos_limits::IRQ_THREADED && azos_limits::IRQ_INLINE_REFUSES_RT);
 }

@@ -1,0 +1,77 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# What each domain (preset) says about the nine constraints that decide its defaults, read by
+# tools/lint/domain_constraints.py and printed in Documentation/domain-matrix.md.
+# vocab<TAB>column<TAB>value<TAB>requires<TAB>meaning
+#   requires: SYMBOL=value pairs, comma separated, that the domain's preset must yield (`-` for none)
+# domain<TAB>domain<TAB>profiles<TAB>update<TAB>energy<TAB>assurance<TAB>trust<TAB>fault<TAB>connectivity<TAB>override<TAB>recovery<TAB>floor
+#   profiles: P1..P11 of rfcs/innovation/rnd/2026-11-22-domains.md the preset serves
+# A preset default that stops meeting the requires of its row fails the lint: either the default or the row changes, on purpose.
+vocab	update	ab-slots	BOOT_SLOTS=y,OTA_SIG_MANDATORY=y,KEY_ROTATION=y	signed images in two slots with a boot confirmation and a key set the offline root can rotate
+vocab	update	host-replaced	BOOT_SLOTS=n	the host replaces the image; the guest keeps no slots
+vocab	energy	mains	-	mains or a vehicle supply: no energy budget decides the scheduler
+vocab	energy	mixed	-	mains and battery both occur (a laptop, a robot of any type)
+vocab	energy	battery-first	ENERGY=y	a battery: utilisation tracking and the energy model run
+vocab	assurance	none	-	no external regime
+vocab	assurance	functional-safety	RT_HARD=y	a functional-safety regime (IEC 61508 family, ISO 13849) needs bounded timing
+vocab	assurance	safety-separation	RT_HARD=y,SECURITY_SEPARATION_STATIC=y,VIRT_STATIC=y	functional safety with freedom from interference between pinned guests (ISO 26262-6, IEC 61508-3)
+vocab	assurance	security-baseline	SECURITY_HARDENED=y	a product security baseline (IEC 62443-4-2, ETSI EN 303 645, CRA) needs the hardened posture
+vocab	trust	vendor-signed	SECURE_BOOT_ENFORCED=y	the vendor's signature gates what boots
+vocab	trust	host-vouched	SECURE_BOOT_ENFORCED=n	the host loads and vouches for the image
+vocab	fault	safe-stop	HUNG_ACTION_SAFE_STOP=y	a hung task latches the e-stop
+vocab	fault	restart-server	HUNG_ACTION_RESTART=y	a hung server is stopped and respawned (degrade)
+vocab	fault	report-only	HUNG_ACTION_NONE=y	a hung task is reported and recorded only
+vocab	connectivity	lan-wan	NET=y	a network the device may rely on
+vocab	connectivity	intermittent	NET=y,BOOT_SLOTS=y	the link drops: an update confirms locally and can be undone
+vocab	connectivity	host-virtual	NET=y	virtio networking from the host
+vocab	override	physical-estop	KILL_SWITCH=y	a physical e-stop line is on by default
+vocab	override	physical-estop-by-board	-	the board decides whether an e-stop line exists
+vocab	override	console-lockdown	CONSOLE_LOCKDOWN=y	production console lockdown; the operator acts through signed rows
+vocab	override	local-console	CONSOLE_LOCKDOWN=n	the local console stays for the person at the device
+vocab	recovery	none	SAFE_MODE_SET_NONE=y	safe mode runs no ring-3 program: the way out is physical (serial, removable medium, BMC)
+vocab	recovery	signed-minimal	SAFE_MODE_SET_SIGNED_MINIMAL=y	safe mode runs the signed topology's `safe` rows (names, log) so an operator can see why
+vocab	floor	tpm-nv	OTA_FLOOR_TPM_NV=y	the anti-rollback and key-set floors also live in a TPM NV index that only rises
+vocab	floor	bootmeta-only	OTA_FLOOR_BOOTMETA=y	the floors live in BOOTMETA on the volume, which whoever can write it can roll back; the boot records that
+domain	generic	P2	ab-slots	mixed	none	vendor-signed	report-only	lan-wan	console-lockdown	none	tpm-nv
+domain	robot	P7	ab-slots	mixed	functional-safety	vendor-signed	safe-stop	intermittent	physical-estop	none	tpm-nv
+domain	industrial	P8	ab-slots	mains	safety-separation	vendor-signed	safe-stop	lan-wan	physical-estop-by-board	none	tpm-nv
+domain	automotive	P7	ab-slots	mains	safety-separation	vendor-signed	restart-server	intermittent	console-lockdown	none	tpm-nv
+domain	firmware	P1	ab-slots	mains	security-baseline	vendor-signed	report-only	lan-wan	local-console	none	bootmeta-only
+domain	iot-hmi	P1,P2	ab-slots	battery-first	security-baseline	vendor-signed	report-only	intermittent	console-lockdown	signed-minimal	tpm-nv
+domain	wearable	P1	ab-slots	battery-first	security-baseline	vendor-signed	report-only	intermittent	local-console	none	bootmeta-only
+domain	gateway	P6	ab-slots	mains	security-baseline	vendor-signed	restart-server	lan-wan	console-lockdown	signed-minimal	tpm-nv
+domain	desktop	P2	ab-slots	mixed	security-baseline	vendor-signed	report-only	lan-wan	console-lockdown	signed-minimal	tpm-nv
+domain	ia	P2	ab-slots	mixed	security-baseline	vendor-signed	report-only	lan-wan	console-lockdown	none	tpm-nv
+domain	server	P3	ab-slots	mains	security-baseline	vendor-signed	restart-server	lan-wan	console-lockdown	signed-minimal	tpm-nv
+domain	microvm	P3	host-replaced	mains	security-baseline	host-vouched	report-only	host-virtual	console-lockdown	none	bootmeta-only
+# ptprot<TAB>domain<TAB>riscv64<TAB>aarch64<TAB>x86_64
+#   key: the preset builds PT_PROTECTION and the CPU protects the tables where it has the key; none-isa: the ISA has no supervisor key;
+#   none-hv: the hypervisor excludes the key; off: not asked. A Hardened domain is never `off`; a cell that disagrees with the defaults fails.
+# ptboard<TAB>board symbol<TAB>isa<TAB>coverage<TAB>why     (coverage: none-isa, none-cpu, by-cpu)
+ptprot	generic	off	off	off
+ptprot	robot	off	off	off
+ptprot	industrial	off	off	off
+ptprot	automotive	off	off	off
+ptprot	firmware	none-isa	key	key
+ptprot	iot-hmi	none-isa	key	key
+ptprot	wearable	none-isa	key	key
+ptprot	gateway	none-isa	key	key
+ptprot	desktop	none-isa	none-hv	key
+ptprot	ia	none-isa	none-hv	key
+ptprot	server	none-isa	none-hv	key
+ptprot	microvm	none-isa	key	key
+# ptram<TAB>domain<TAB>MiB<TAB>why     (the most RAM a machine of the domain is built for: the default pool of every cell that builds it must map it; the server's is the scale table's)
+ptram	firmware	65536	embedded class; an x86 or arm firmware box of up to 64 GiB
+ptram	wearable	65536	embedded class; no wearable carries more than a few GiB
+ptram	iot-hmi	262144	SBC class; boards stop at tens of GiB, an edge box at a few hundred
+ptram	gateway	262144	SBC class; an edge or telecom box of up to 256 GiB
+ptram	microvm	262144	SBC class; a guest is never larger than a host of that size
+ptram	desktop	4194304	desktop class; Xeon 600 and Xeon W-3500 take 4 TiB, Threadripper PRO 9000 and Xeon W-2500 2 TiB (vendor spec pages)
+ptram	ia	4194304	desktop class; Xeon 600 and Xeon W-3500 take 4 TiB, Threadripper PRO 9000 and Xeon W-2500 2 TiB (vendor spec pages)
+ptboard	BOARD_VF2	riscv64	none-isa	JH7110 is riscv64: no supervisor key hardware
+ptboard	BOARD_K1	riscv64	none-isa	SpacemiT K1 is riscv64: no supervisor key hardware
+ptboard	BOARD_RPI5	aarch64	none-cpu	Cortex-A76 is Armv8.2; FEAT_S1POE is Armv8.9
+ptboard	BOARD_QEMU	aarch64	by-cpu	the emulated CPU model decides
+ptboard	BOARD_QEMU	x86_64	by-cpu	the emulated CPU model decides; PKS is a model feature
+ptboard	BOARD_GENERIC	x86_64	by-cpu	PKS is on Sapphire Rapids and later Xeon only
+ptboard	BOARD_GENERIC	aarch64	by-cpu	FEAT_S1POE is Armv8.9

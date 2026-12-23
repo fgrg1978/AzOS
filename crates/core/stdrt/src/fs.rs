@@ -3,131 +3,183 @@
 //! Node ops on the task's root `Cap<Dir>` and on an open file.
 //!
 //! The kernel keeps no working directory and accepts no absolute path. This module
-//! holds the spawner's directory until the program changes it, and makes every path
+//! uses the designated root and starts its local path resolution at `/`, and makes every path
 //! absolute and lexically normal ([`crate::fspure`]) before naming it under the root
 //! `Cap<Dir>`. A path only reaches what that capability and the row's write trees
 //! allow. A row with no root directory opens nothing.
 //!
-//! A handle can read, write, seek, and fsync. Size, type, and times are the stat of
-//! a name. A call that needs the name is not answered for the name the file was
-//! opened by (that name may now belong to another file). `std` gets `Unsupported`.
+//! A handle can read and write at an offset, say its record, set its size and fsync.
+//! The place a `File` reads and writes next is `std`'s own ([`Cursor`]). A call that
+//! needs the name is not answered for the name the file was opened by (that name may
+//! now belong to another file). `std` gets `Unsupported`.
 //!
-//! Results are native codes (negative). The std overlay maps them to `io::ErrorKind`.
+//! A failure is a [`Status`]. The std overlay maps it to an `io::ErrorKind`.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
-use crate::fspure::{normalize, parent_of, AbsPath, PathError, Stat, PATH_MAX};
-use crate::start::{cap_lookup, cwd as startup_cwd};
-use crate::sys::{invoke, syscall6};
-use azos_abi::cap::ty;
+use crate::alloc;
+use crate::fspure::{normalize, PathError, Stat, PATH_MAX};
+use crate::native::caps;
+use crate::start::{cap, role, Role};
+use crate::sys::{answer, invoke};
+use azos_abi::call_error::TableError;
+use azos_abi::cap::{targets::Dir, ty};
 use azos_abi::invoke as inv;
 use azos_abi::error::Status;
-use azos_abi::syscall_nr::{READDIR_NAME_BYTES, STAT_BYTES, SYS_CAP_CLOSE};
+use azos_abi::syscall_nr::STAT_BYTES;
+
+pub use azos_abi::fs::{Cursor, DirItems, NodeKind, Place};
 
 pub use crate::console::IO_MAX;
 
-/// Name buffer [`readdir`] fills.
-pub const NAME_BYTES: usize = READDIR_NAME_BYTES;
+static ROOT: AtomicUsize = AtomicUsize::new(0);
 
-const NOT_FOUND: isize = Status::NotFound.to_syscall_ret() as isize;
-const DENIED: isize = Status::Denied.to_syscall_ret() as isize;
-const INVALID: isize = Status::Invalid.to_syscall_ret() as isize;
-pub const NAME_TOO_LONG: isize = Status::NameTooLong.to_syscall_ret() as isize;
-const NOT_DIR: isize = Status::NotDir.to_syscall_ret() as isize;
-const IO: isize = Status::Io.to_syscall_ret() as isize;
-
-static ROOT: AtomicU32 = AtomicU32::new(0);
-
-fn root() -> Result<u32, isize> {
+fn root() -> Result<azos_abi::cap::HandleWord, Status> {
     let h = ROOT.load(Ordering::Relaxed);
     if h != 0 {
         return Ok(h);
     }
-    let r = cap_lookup(ty::FILE.raw(), inv::ROOT_DIR_RESOURCE);
-    if r > 0 {
-        ROOT.store(r as u32, Ordering::Relaxed);
-        Ok(r as u32)
-    } else {
-        // No root directory is a refusal, not a missing file.
-        Err(if r < 0 { r } else { DENIED })
-    }
+    let h = match cap::<Dir>(Role::Dir) {
+        Ok(dir) => dir.raw(),
+        // Lent, and no directory: never this row's own root in its place.
+        Err(_) if role(Role::Dir).is_some() => return Err(Status::Denied),
+        Err(_) => caps::lookup_kind(ty::FILE.raw(), inv::ROOT_DIR_RESOURCE).map_err(|e| match e {
+            // No root directory is a refusal, not a missing file.
+            TableError::NotFound => Status::Denied,
+            e => e.into(),
+        })?,
+    };
+    ROOT.store(h, Ordering::Relaxed);
+    Ok(h)
 }
 
+/// The working directory: the first `CWD_LEN` bytes, `/` when that is 0. Read and written under `CWD_LOCK`.
+static CWD: [AtomicU8; PATH_MAX] = [const { AtomicU8::new(0) }; PATH_MAX];
+static CWD_LEN: AtomicUsize = AtomicUsize::new(0);
 static CWD_LOCK: AtomicBool = AtomicBool::new(false);
 
-#[derive(Clone, Copy)]
-enum Cwd {
-    Unset,
-    Set(AbsPath),
-    /// Spawner's directory does not fit. Relative names fail rather than meaning `/`.
-    TooLong,
-}
-
-static mut CWD: Cwd = Cwd::Unset;
-
-fn with_cwd<T>(f: impl FnOnce(&mut Cwd) -> T) -> T {
+fn with_cwd<T>(f: impl FnOnce() -> T) -> T {
     while CWD_LOCK.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
         core::hint::spin_loop();
     }
-    // SAFETY: the flag above is the lock.
-    let r = f(unsafe { &mut *core::ptr::addr_of_mut!(CWD) });
+    let r = f();
     CWD_LOCK.store(false, Ordering::Release);
     r
 }
 
-/// Working directory: the spawner's, or the one the program set later.
-/// `NameTooLong` when the spawner's path does not fit.
-pub fn getcwd() -> Result<AbsPath, isize> {
-    with_cwd(|c| {
-        if let Cwd::Unset = *c {
-            *c = normalize(b"/", startup_cwd()).map_or(Cwd::TooLong, Cwd::Set);
+/// The process's local directory, which starts at its designated root, into `out`: its length, `None` when `out` is shorter.
+pub fn getcwd(out: &mut [u8]) -> Option<usize> {
+    with_cwd(|| match CWD_LEN.load(Ordering::Relaxed) {
+        0 => {
+            *out.first_mut()? = b'/';
+            Some(1)
         }
-        match *c {
-            Cwd::Set(p) => Ok(p),
-            _ => Err(NAME_TOO_LONG),
+        n => {
+            for (o, b) in out.get_mut(..n)?.iter_mut().zip(&CWD) {
+                *o = b.load(Ordering::Relaxed);
+            }
+            Some(n)
         }
     })
 }
 
-fn path_err(e: PathError) -> isize {
+fn path_err(e: PathError) -> Status {
     match e {
-        PathError::Empty => NOT_FOUND,
-        PathError::Nul => INVALID,
-        PathError::TooLong => NAME_TOO_LONG,
+        PathError::Empty => Status::NotFound,
+        PathError::Nul => Status::Invalid,
+        PathError::TooLong => Status::NameTooLong,
     }
 }
 
-/// `path` made absolute against the working directory.
-pub fn resolve(path: &[u8]) -> Result<AbsPath, isize> {
-    // An absolute name skips the working directory, so a poisoned one still opens it.
-    if path.first() == Some(&b'/') {
-        return normalize(b"/", path).map_err(path_err);
+/// Path bytes a call keeps on its caller's stack; more come from the allocator.
+const PATH_LOCAL: usize = 512;
+
+fn with_bytes<T>(len: usize, f: impl FnOnce(&mut [u8]) -> Result<T, Status>) -> Result<T, Status> {
+    let mut local = [0u8; PATH_LOCAL];
+    if let Some(buf) = local.get_mut(..len) {
+        return f(buf);
     }
-    let base = getcwd()?;
-    normalize(base.bytes(), path).map_err(path_err)
+    let p = alloc::malloc(len, 1);
+    if p.is_null() {
+        return Err(Status::NoMemory);
+    }
+    // SAFETY: a fresh block of `len` bytes, zeroed here and named by nothing else until it is freed below.
+    let r = f(unsafe {
+        p.write_bytes(0, len);
+        core::slice::from_raw_parts_mut(p, len)
+    });
+    alloc::free(p, len);
+    r
+}
+
+/// `f` of `path` made absolute against the working directory, normal and NUL-terminated.
+pub(crate) fn with_abs<T>(path: &[u8], f: impl FnOnce(&mut [u8]) -> Result<T, Status>) -> Result<T, Status> {
+    let mut f = Some(f);
+    loop {
+        let room = if path.first() == Some(&b'/') { 0 } else { with_cwd(|| CWD_LEN.load(Ordering::Relaxed)).max(1) };
+        let done = with_bytes(room + (room + path.len() + 2).min(PATH_MAX), |buf| {
+            let (base, out) = buf.split_at_mut(room);
+            let base_len = match room {
+                0 => 0,
+                // Another thread's `chdir` may have made it longer since `room` was read: ask again.
+                _ => match getcwd(base) {
+                    Some(n) => n,
+                    None => return Ok(None),
+                },
+            };
+            let n = normalize(&base[..base_len], path, out).map_err(path_err)?;
+            match f.take() {
+                Some(f) => f(&mut out[..n + 1]).map(Some),
+                None => Ok(None),
+            }
+        })?;
+        if let Some(r) = done {
+            return Ok(r);
+        }
+    }
+}
+
+/// `f` of the absolute, normal name of `path`, which exists.
+pub fn canonical<T>(path: &[u8], f: impl FnOnce(&[u8]) -> T) -> Result<T, Status> {
+    with_abs(path, |abs| {
+        stat_abs(abs)?;
+        Ok(f(&abs[..abs.len() - 1]))
+    })
+}
+
+/// `f` of the absolute, normal name of `path`, NUL-terminated, whether or not it exists.
+pub fn absolute<T>(path: &[u8], f: impl FnOnce(&[u8]) -> T) -> Result<T, Status> {
+    with_abs(path, |abs| Ok(f(abs)))
 }
 
 /// Make `path` the working directory. It has to be a directory.
-pub fn chdir(path: &[u8]) -> Result<(), isize> {
-    let abs = resolve(path)?;
-    if !stat_abs(&abs)?.is_dir() {
-        return Err(NOT_DIR);
-    }
-    with_cwd(|c| *c = Cwd::Set(abs));
-    Ok(())
+pub fn chdir(path: &[u8]) -> Result<(), Status> {
+    with_abs(path, |abs| {
+        if !stat_abs(abs)?.is_dir() {
+            return Err(Status::NotDir);
+        }
+        let dir = &abs[..abs.len() - 1];
+        with_cwd(|| {
+            for (b, &v) in CWD.iter().zip(dir) {
+                b.store(v, Ordering::Relaxed);
+            }
+            CWD_LEN.store(dir.len(), Ordering::Relaxed);
+        });
+        Ok(())
+    })
 }
 
 /// Root handle, and `abs` as a name under it (`.` for `/`), NUL-terminated.
-fn beneath(abs: &AbsPath) -> Result<(u32, &[u8]), isize> {
-    let name = crate::pure::below_root(abs.with_nul());
+pub(crate) fn beneath(abs: &[u8]) -> Result<(azos_abi::cap::HandleWord, &[u8]), Status> {
+    let name = crate::pure::below_root(abs);
     Ok((root()?, if name.first() == Some(&0) { b".\0" } else { name }))
 }
 
-fn done(rc: isize) -> Result<(), isize> {
-    if rc >= 0 { Ok(()) } else { Err(rc) }
+fn done(rc: isize) -> Result<(), Status> {
+    answer(rc).map(|_| ())
 }
 
-fn stat_abs(abs: &AbsPath) -> Result<Stat, isize> {
+fn stat_abs(abs: &[u8]) -> Result<Stat, Status> {
     let (dir, name) = beneath(abs)?;
     let mut b = [0u8; STAT_BYTES];
     done(invoke(dir, inv::NODE_STATAT, [name.as_ptr() as u64, b.as_mut_ptr() as u64, 0, 0]).0)?;
@@ -135,104 +187,92 @@ fn stat_abs(abs: &AbsPath) -> Result<Stat, isize> {
 }
 
 /// Stat record of `path`.
-pub fn stat(path: &[u8]) -> Result<Stat, isize> {
-    stat_abs(&resolve(path)?)
+pub fn stat(path: &[u8]) -> Result<Stat, Status> {
+    with_abs(path, |abs| stat_abs(abs))
 }
 
 /// Open `path` with the flags from [`crate::fspure::open_flags`]. Returns the file handle.
-pub fn open(path: &[u8], flags: crate::fspure::OpenFlags) -> Result<u32, isize> {
-    let abs = resolve(path)?;
-    let (dir, name) = beneath(&abs)?;
-    let h = invoke(dir, inv::NODE_OPENAT, [name.as_ptr() as u64, flags.bits(), 0, 0]).0;
-    // Open returns a bare -1, so a stat names the reason. A missing name is
-    // `NotFound` (on create, the missing parent: make it, then retry).
-    // Anything else was refused.
-    if h == -1 {
-        let creating = flags.contains(crate::fspure::OpenFlags::CREATE);
-        let probe = if creating { parent_of(&abs) } else { abs };
-        return Err(match stat_abs(&probe) {
-            Err(NOT_FOUND) => NOT_FOUND,
-            Err(e) => e,
-            Ok(_) => DENIED,
-        });
-    }
-    if h < 0 { Err(h) } else { Ok(h as u32) }
+pub fn open(path: &[u8], flags: crate::fspure::OpenFlags) -> Result<azos_abi::cap::HandleWord, Status> {
+    with_abs(path, |abs| {
+        let (dir, name) = beneath(abs)?;
+        answer(invoke(dir, inv::NODE_OPENAT, [name.as_ptr() as u64, flags.bits(), 0, 0]).0)
+    })
 }
 
-/// Entry `index` of `path`: the name in `name` (NUL-padded) and whether it is a
-/// directory. `None` past the last entry. A name that did not fit is
-/// `Err(NameTooLong)`, because the prefix could name a different file.
-pub fn readdir(path: &[u8], index: u32, name: &mut [u8; READDIR_NAME_BYTES]) -> Result<Option<bool>, isize> {
-    let abs = resolve(path)?;
-    let (dir, rel) = beneath(&abs)?;
-    let (rc, rep) = invoke(
-        dir,
-        inv::NODE_READDIR,
-        [rel.as_ptr() as u64, index as u64, name.as_mut_ptr() as u64, READDIR_NAME_BYTES as u64],
-    );
-    match rc {
-        0 => Ok(None),
-        1 if rep[2] != 0 => Err(NAME_TOO_LONG),
-        1 => Ok(Some(rep[1] != 0)),
-        e => Err(e),
-    }
+/// Entries of `path` from `cookie` on (0: the first) into `buf`: the bytes [`DirItems`] reads, and whether the directory ended with them.
+pub fn read_dir(path: &[u8], cookie: u64, buf: &mut [u8]) -> Result<(usize, bool), Status> {
+    with_abs(path, |abs| {
+        let (dir, rel) = beneath(abs)?;
+        let (rc, rep) = invoke(dir, inv::NODE_READDIR, [rel.as_ptr() as u64, cookie, buf.as_mut_ptr() as u64, buf.len() as u64]);
+        done(rc)?;
+        Ok(((rep[0] as usize).min(buf.len()), rep[1] != 0))
+    })
 }
 
-pub fn mkdir(path: &[u8]) -> Result<(), isize> {
-    let abs = resolve(path)?;
-    let (dir, name) = beneath(&abs)?;
-    done(invoke(dir, inv::NODE_MKDIRAT, [name.as_ptr() as u64, 0, 0, 0]).0)
+pub fn mkdir(path: &[u8]) -> Result<(), Status> {
+    with_abs(path, |abs| {
+        let (dir, name) = beneath(abs)?;
+        done(invoke(dir, inv::NODE_MKDIRAT, [name.as_ptr() as u64, 0, 0, 0]).0)
+    })
 }
 
 /// Remove the file `path`. A directory is `IsDir`, as `unlink` does.
-pub fn unlink(path: &[u8]) -> Result<(), isize> {
-    let abs = resolve(path)?;
-    if stat_abs(&abs)?.is_dir() {
-        return Err(Status::IsDir.to_syscall_ret() as isize);
-    }
-    let (dir, name) = beneath(&abs)?;
-    done(invoke(dir, inv::NODE_UNLINKAT, [name.as_ptr() as u64, 0, 0, 0]).0)
+pub fn unlink(path: &[u8]) -> Result<(), Status> {
+    with_abs(path, |abs| {
+        if stat_abs(abs)?.is_dir() {
+            return Err(Status::IsDir);
+        }
+        let (dir, name) = beneath(abs)?;
+        done(invoke(dir, inv::NODE_UNLINKAT, [name.as_ptr() as u64, 0, 0, 0]).0)
+    })
 }
 
-pub fn rmdir(path: &[u8]) -> Result<(), isize> {
-    let abs = resolve(path)?;
-    if !stat_abs(&abs)?.is_dir() {
-        return Err(NOT_DIR);
-    }
-    let (dir, name) = beneath(&abs)?;
-    done(invoke(dir, inv::NODE_UNLINKAT, [name.as_ptr() as u64, inv::UNLINK_DIR, 0, 0]).0)
+pub fn rmdir(path: &[u8]) -> Result<(), Status> {
+    with_abs(path, |abs| {
+        if !stat_abs(abs)?.is_dir() {
+            return Err(Status::NotDir);
+        }
+        let (dir, name) = beneath(abs)?;
+        done(invoke(dir, inv::NODE_UNLINKAT, [name.as_ptr() as u64, inv::UNLINK_DIR, 0, 0]).0)
+    })
 }
 
-pub fn rename(from: &[u8], to: &[u8]) -> Result<(), isize> {
-    let (from, to) = (resolve(from)?, resolve(to)?);
-    let (dir, from) = beneath(&from)?;
-    let (_, to) = beneath(&to)?;
-    done(invoke(dir, inv::NODE_RENAMEAT, [from.as_ptr() as u64, to.as_ptr() as u64, 0, 0]).0)
+pub fn rename(from: &[u8], to: &[u8]) -> Result<(), Status> {
+    with_abs(from, |from| {
+        with_abs(to, |to| {
+            let (dir, from) = beneath(from)?;
+            let (_, to) = beneath(to)?;
+            done(invoke(dir, inv::NODE_RENAMEAT, [from.as_ptr() as u64, to.as_ptr() as u64, 0, 0]).0)
+        })
+    })
 }
 
-pub fn read(h: u32, buf: &mut [u8]) -> isize {
+/// Read from byte `at`.
+pub fn read_at(h: azos_abi::cap::HandleWord, at: u64, buf: &mut [u8]) -> Result<usize, Status> {
     let len = buf.len().min(IO_MAX) as u64;
-    invoke(h, inv::NODE_READ, [buf.as_mut_ptr() as u64, len, 0, 0]).0
+    answer(invoke(h, inv::NODE_READ, [buf.as_mut_ptr() as u64, len, Place::At(at).word(), 0]).0)
 }
 
-pub fn write(h: u32, buf: &[u8]) -> isize {
+/// Write at `place`: an offset, or the end.
+pub fn write_to(h: azos_abi::cap::HandleWord, place: Place, buf: &[u8]) -> Result<usize, Status> {
     let len = buf.len().min(IO_MAX) as u64;
-    invoke(h, inv::NODE_WRITE, [buf.as_ptr() as u64, len, 0, 0]).0
+    answer(invoke(h, inv::NODE_WRITE, [buf.as_ptr() as u64, len, place.word(), 0]).0)
 }
 
-pub fn fsync(h: u32) -> isize {
-    invoke(h, inv::NODE_FSYNC, [0; 4]).0
+/// Stat record of the open file, whatever name it has now.
+pub fn stat_file(h: azos_abi::cap::HandleWord) -> Result<Stat, Status> {
+    let mut b = [0u8; STAT_BYTES];
+    done(invoke(h, inv::NODE_STAT, [b.as_mut_ptr() as u64, 0, 0, 0]).0)?;
+    Ok(Stat::from_bytes(&b))
 }
 
-/// New offset. `whence` is 0 from the start, 1 from here, 2 from the end.
-pub fn seek(h: u32, offset: i64, whence: u64) -> isize {
-    invoke(h, inv::NODE_SEEK, [offset as u64, whence, 0, 0]).0
+pub fn set_size(h: azos_abi::cap::HandleWord, len: u64) -> Result<(), Status> {
+    done(invoke(h, inv::NODE_TRUNCATE, [len, 0, 0, 0]).0)
 }
 
-pub fn close(h: u32) -> isize {
-    // SAFETY: a plain call.
-    unsafe { syscall6(SYS_CAP_CLOSE, h as u64, 0, 0, 0, 0, 0) }
+pub fn fsync(h: azos_abi::cap::HandleWord) -> Result<(), Status> {
+    done(invoke(h, inv::NODE_FSYNC, [0; 4]).0)
 }
 
-/// Longest path [`resolve`] accepts, NUL included.
+/// Longest path a call takes or answers, NUL included.
 pub const MAX_PATH: usize = PATH_MAX;

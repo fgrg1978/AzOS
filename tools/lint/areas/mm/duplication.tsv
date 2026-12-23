@@ -6,4 +6,3 @@
 # appear; when one shrinks or goes, lower it in the same commit with
 # `python3 tools/lint/duplication_lint.py --update`.
 # tokens	file	file
-278	crates/core/mm/src/vmm.rs	crates/core/mm/src/vmm.rs

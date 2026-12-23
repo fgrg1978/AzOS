@@ -36,7 +36,7 @@ pub const DEVICES: [Spec; 2] = [
 
 /// First pool slot whose device key matches and whose badge carries the read class.
 /// Handles follow [`DEVICES`] order. `None` where no grant matched.
-pub fn resolve<F: FnMut(u32) -> Option<(u32, u32)>>(mut held: F) -> [Option<u32>; MAX_DEVICES] {
+pub fn resolve<F: FnMut(u32) -> Option<(usize, u32)>>(mut held: F) -> [Option<usize>; MAX_DEVICES] {
     let mut out = [None; MAX_DEVICES];
     for i in 0..azos_limits::IPC_ENDPOINTS as u32 {
         let Some((handle, badge)) = held(i) else { continue };

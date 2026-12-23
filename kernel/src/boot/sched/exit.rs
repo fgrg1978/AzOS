@@ -9,18 +9,29 @@ use crate::*;
 /// `azos_syscall::motor_commander`).
 fn commander_exit_stop(tid: u32) {
     azos_syscall::authority_host::release(tid);
-    let (taken, stopped) = azos_syscall::motor_commander::exit_stop(tid);
-    if taken != 0 {
-        #[cfg(all(feature = "ktest", feature = "use-robot"))]
-        crate::smokes::commander_exit::note_stopped(tid);
-        use azos_actuation::{estop, logger};
-        let detail = estop::commander_lost_detail(tid, taken);
-        let _ = logger::log_safety_violation_durable(
-            logger::SAFETY_ESTOP, estop::ESTOP_ACTION_COMMANDER_LOST, detail);
-        azos_records::kwarn!(
-            "[MOTOR] commander tid {} exited: wheels {:#x} SAFE STOP (duty 0 on {:#x}; SAFETY_ESTOP action {} detail {:#x}, not latched)",
-            tid, taken, stopped, estop::ESTOP_ACTION_COMMANDER_LOST, detail);
+    let _ = azos_syscall::motor_commander::exit_stop(tid);
+}
+
+/// A lost commander, by its exit or by an exec into another row (`motor_commander::set_on_lost`): its record, and the stop of the machine when a wheel refused its coast.
+pub(crate) fn commander_lost(tid: u32, taken: u32, stopped: u32) {
+    #[cfg(all(feature = "ktest", feature = "use-robot"))]
+    crate::smokes::commander_exit::note_stopped(tid);
+    use azos_actuation::{estop, fault_stop, kind, logger};
+    // Before the record: that wheel keeps turning, and nobody is left to command it.
+    let turning = taken & !stopped;
+    if turning != 0 && !cfg!(feature = "commander-exit-nostop-canary") {
+        let _ = fault_stop::stop(fault_stop::Fault {
+            source: estop::ESTOP_ACTION_SAFE_STATE_REFUSED,
+            detail: (kind::KIND_MOTOR as u32) << 16 | turning.trailing_zeros(),
+            durable: true,
+        });
     }
+    let detail = estop::commander_lost_detail(tid, taken);
+    let _ = logger::log_safety_violation_durable(
+        logger::SAFETY_ESTOP, estop::ESTOP_ACTION_COMMANDER_LOST, detail);
+    azos_records::kwarn!(
+        "[MOTOR] commander tid {} lost: wheels {:#x} SAFE STOP (duty 0 on {:#x}; SAFETY_ESTOP action {} detail {:#x}, not latched)",
+        tid, taken, stopped, estop::ESTOP_ACTION_COMMANDER_LOST, detail);
 }
 
 /// IPC before sockets: a FIN goes out while the task still holds its caps. `cap_store::reset` only works while `TASK_VALID` is still true, before the Zombie mark.
@@ -118,6 +129,8 @@ pub(super) fn task_release_all_resources(tid: u32) {
     } else {
         azos_ipc::task_release_all(&azos_irq::CHIP, tid);
     }
+    // Again, now that its capabilities are gone: its ring's poller may have had a drive on its way since the first stop.
+    let _ = azos_syscall::motor_commander::exit_stop(tid);
     if manager_hold {
         // The receipt: written by the supervisor task, not on this path.
         drv_supervisor::manager_child_died(tid);

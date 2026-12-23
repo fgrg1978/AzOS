@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! One call at a time, from the component's own table. A client waits at most the budget it names. A more urgent client lends its priority for the wait and takes it back however it leaves.
+//! One call at a time, from the component's own table. A client waits at most the budget it names. A more urgent client lends its priority through the wait graph for the wait and takes it back however it leaves.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use azos_abi::cap::HandleWord;
 use azos_abi::ipc_msg::MsgDesc;
 use azos_devif::call_slot::{carried_deadline_ns, deadline_in, park_reason, CallSlot, Caps, Poll};
 use azos_devif::{IdlError, IdlResult};
@@ -18,10 +19,10 @@ pub(crate) struct CallTask<const W: usize, const SHARE: bool, const LENDS: bool>
     /// Makes one call (to the node it names, or the server's directory) in the
     /// task's own table, and closes any capability the answer carries beyond
     /// what the caller keeps.
-    run: fn(Option<u32>, &mut MsgDesc) -> IdlResult,
+    run: fn(Option<HandleWord>, &mut MsgDesc) -> IdlResult,
     /// Gives back capability `handle` of task `tid`'s table (the call task's):
     /// callable from any task, never waiting for the call task.
-    close: fn(u32, u32),
+    close: fn(u32, HandleWord),
     slot: SpinLock<CallSlot<W, SHARE, LENDS>>,
     started: AtomicBool,
     tid: AtomicU32,
@@ -45,8 +46,8 @@ fn wake(tid: u32, deadline: u64) {
 impl<const W: usize, const SHARE: bool, const LENDS: bool> CallTask<W, SHARE, LENDS> {
     pub(crate) const fn new(
         name: &'static str,
-        run: fn(Option<u32>, &mut MsgDesc) -> IdlResult,
-        close: fn(u32, u32),
+        run: fn(Option<HandleWord>, &mut MsgDesc) -> IdlResult,
+        close: fn(u32, HandleWord),
     ) -> Self {
         Self {
             name,
@@ -63,6 +64,19 @@ impl<const W: usize, const SHARE: bool, const LENDS: bool> CallTask<W, SHARE, LE
         if !self.started.swap(true, Ordering::AcqRel) {
             azos_sched::task_create_affinity(self.name, Self::task, self as *const Self as usize, azos_sched::DEFAULT_PRIORITY, -1);
         }
+    }
+
+    /// Names a task that is not live, so the lend edge is refused.
+    #[cfg(feature = "ktest")]
+    pub(crate) fn forge_tid(&self, tid: u32) {
+        self.started.store(true, Ordering::Release);
+        self.tid.store(tid, Ordering::Release);
+    }
+
+    /// A request is waiting in the slot.
+    #[cfg(feature = "ktest")]
+    pub(crate) fn has_posted(&self) -> bool {
+        self.slot.lock().take().is_some()
     }
 
     /// The task's TID, 0 before it ran.
@@ -102,7 +116,7 @@ impl<const W: usize, const SHARE: bool, const LENDS: bool> CallTask<W, SHARE, LE
     /// through the task, answered within `reply_ms` or not at all
     /// (`IdlError::DeadlineExpired`). Blocks the caller: never from an
     /// interrupt handler or with a lock held.
-    pub(crate) fn call(&self, node: Option<u32>, msg: &mut MsgDesc, reply_ms: u64) -> IdlResult {
+    pub(crate) fn call(&self, node: Option<HandleWord>, msg: &mut MsgDesc, reply_ms: u64) -> IdlResult {
         const BUSY: IdlError = azos_devif::call_slot::BUSY;
         // Refused where the caller may not block, before anything is posted,
         // as `kcall::call` refuses (counted, `Busy`).
@@ -112,8 +126,8 @@ impl<const W: usize, const SHARE: bool, const LENDS: bool> CallTask<W, SHARE, LE
         }
         let me = azos_sched::current_task_tid();
         let deadline = deadline_in(azos_time::now(), azos_time::freq(), reply_ms);
+        let _lent = Lent::to(self.tid(), me).map_err(|()| BUSY)?;
         let posted = self.slot.lock().post(me, deadline, node, msg)?;
-        let _lent = Lent::to(self.tid(), me);
         if posted.wake {
             self.kick();
         }
@@ -147,7 +161,7 @@ impl<const W: usize, const SHARE: bool, const LENDS: bool> CallTask<W, SHARE, LE
     /// once whatever the task is doing; `false`: the task never ran, so it
     /// holds none.
     #[cfg(feature = "fs-ext4-ring3")]
-    pub(crate) fn close(&self, handle: u32) -> bool {
+    pub(crate) fn close(&self, handle: HandleWord) -> bool {
         let task = self.tid();
         if task != 0 {
             (self.close)(task, handle);
@@ -156,25 +170,27 @@ impl<const W: usize, const SHARE: bool, const LENDS: bool> CallTask<W, SHARE, LE
     }
 }
 
-/// A client's priority lent to the task (`azos_sched::boost_ready_task`,
-/// counted: the task's base priority comes back when the last lender leaves).
-/// Only a client more urgent than the task's own lends. Runtime canary
-/// `call-no-lend`: nobody lends.
-struct Lent(u32, u32);
+/// The client's wait-graph edge to the task: its effective priority reaches
+/// the task through the graph for as long as the call waits, and the edge is
+/// retired however the call leaves. Only a client more urgent than the task's
+/// own lends. Runtime canary `call-no-lend`: nobody lends.
+struct Lent(u32);
 
 impl Lent {
-    fn to(task: u32, client: u32) -> Option<Lent> {
-        let prio = azos_sched::task_priority(client)?;
+    /// `Err`: the graph refused the edge (task gone, cycle, depth); the caller
+    /// answers `Busy` before anything is posted.
+    fn to(task: u32, client: u32) -> Result<Option<Lent>, ()> {
+        let Some(prio) = azos_sched::task_priority(client) else { return Ok(None) };
         if task == 0 || prio >= azos_sched::DEFAULT_PRIORITY || canary!("call-no-lend") {
-            return None;
+            return Ok(None);
         }
-        azos_sched::lend_ready_task(task, prio);
-        Some(Lent(task, prio))
+        azos_sched::lend_edge(task, client).map_err(|_| ())?;
+        Ok(Some(Lent(client)))
     }
 }
 
 impl Drop for Lent {
     fn drop(&mut self) {
-        azos_sched::unlend_ready_task(self.0, self.1);
+        azos_sched::unlend_edge(self.0);
     }
 }

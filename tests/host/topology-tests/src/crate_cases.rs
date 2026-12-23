@@ -131,7 +131,7 @@ mod types_cases {
                 perms: CapPerms::RW,
                 target: MaybeStr::from_bytes(b"motor.0"),
                 transfer: false,
-                ops: 0,
+                actuator: false, ops: 0,
             }],
         )
         .unwrap();
@@ -154,14 +154,14 @@ mod types_cases {
                     perms: CapPerms::READ,
                     target: MaybeStr::from_bytes(b"/x"),
                     transfer: false,
-                    ops: 0,
+                    actuator: false, ops: 0,
                 },
                 CapSpec {
                     kind: CapKind::Port,
                     perms: CapPerms::WRITE,
                     target: MaybeStr::from_bytes(b"/y"),
                     transfer: false,
-                    ops: 0,
+                    actuator: false, ops: 0,
                 },
             ],
         )
@@ -185,7 +185,7 @@ mod types_cases {
                 perms: CapPerms::READ,
                 target: MaybeStr::from_bytes(b"/x"),
                 transfer: false,
-                ops: 0,
+                actuator: false, ops: 0,
             }],
         );
         assert_eq!(r, Err(AdmissionError::UnknownCapKind));
@@ -332,7 +332,7 @@ mod parser_cases {
     }
 
     #[test]
-    fn sched_toml_ignores_operator_section() {
+    fn sched_toml_refuses_operator_section() {
         let mut topo = Topology::empty();
         const TOML: &[u8] = concat!(
             "[operator]\npubkey = \"",
@@ -340,9 +340,8 @@ mod parser_cases {
             "\"\n[sched]\npartition_window_us = 5000\n"
         )
         .as_bytes();
-        assert!(parse_sched(TOML, &mut topo).is_ok());
+        assert_eq!(parse_sched(TOML, &mut topo), Err(ParseError::UnknownSection));
         assert_eq!(topo.operator_pubkey(), [0u8; 32]);
-        assert_eq!(topo.sched_config().partition_window_us, 5000);
     }
 }
 

@@ -29,8 +29,8 @@
 #   RELIBC_RUSTFLAGS_TOML  the Kconfig codegen flags for <isa> as a TOML array body
 #                 (kconfig_to_cargo.py --user-rustflags --toml), set by the Makefile
 #   AZOS_PAGE_SIZE   aarch64 granule (4096, 16384, 65536); AZOS_USER_STACK_BYTES the
-#                 kernel's user stack (Kconfig USER_STACK_SIZE_KB): x86_64's second thread, and the
-#                 stack size a linked program asks for
+#                 kernel's user stack (Kconfig USER_STACK_SIZE_KB): the stack size a linked
+#                 program asks for (a program reads it as AZOS_USER_STACK_BYTES)
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 AZOS_OUT="${AZOS_OUT:-$(python3 "$root/tools/lib/out_dir.py")}"
@@ -170,13 +170,13 @@ cc_link() {
     zig_repro_setup "$zig"
     # The loader refuses a stack request above the build's maximum; the linker's default is 16 MiB.
     local stack=()
-    [ -z "${AZOS_USER_STACK_BYTES:-}" ] || stack=(-Wl,-z,stack-size="$AZOS_USER_STACK_BYTES")
+    [ -z "${AZOS_USER_STACK_BYTES:-}" ] || stack=(-Wl,-z,stack-size="$AZOS_USER_STACK_BYTES" -DAZOS_USER_STACK_BYTES="$AZOS_USER_STACK_BYTES")
     # shellcheck disable=SC2046
     python3 "$root/tools/build/user_link_args.py" --driver "$isa" -- "$zig" cc \
         -target $(zig_target "$isa") "${ZIG_REPRO_FLAGS[@]}" -std=c11 -O2 -Wall -Wextra -Werror \
         -D__azos__=1 -nostdinc -isystem "$out/include" -ffreestanding -fno-stack-protector -fno-pic -fno-pie -fno-builtin \
         -nostdlib -static \
-        -Wl,-z,max-page-size="$page" ${stack[@]+"${stack[@]}"} -Wl,-s \
+        -Wl,-z,max-page-size="$page" -Wl,-z,common-page-size="$page" ${stack[@]+"${stack[@]}"} -Wl,-s \
         -o "$elf" "$@" "$out/$isa/lib/libc.a"
 }
 

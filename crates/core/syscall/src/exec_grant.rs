@@ -5,85 +5,21 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use azos_abi::cap::{ty, CapHandle, CapPerms};
+use azos_abi::cap::{ty, CapPerms};
 use azos_abi::invoke::CLASS_CTL;
 use azos_decision::{Rule, Verdict};
 use azos_caps::cap::{targets, Cap, CapError};
 
 use crate::invoke::{class_op, errno_cap};
 
-/// Where the exec was asked.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[repr(u8)]
-pub enum Site {
-    /// `SYS_SPAWN_EX`.
-    SpawnEx = 0,
-    /// The Linux `execve`.
-    Execve = 1,
-    /// `DOMAIN_MODULE_VERIFY` / `DOMAIN_MODULE_MAP_X`: a relocatable Linux
-    /// module asked a place in the server's executable space
-    /// ([`record_module_refusal`]).
-    Module = 2,
-}
-
-/// What decided; the second number of the record.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[repr(u8)]
-pub enum Basis {
-    /// Admitted: the caller holds a launch grant on the image.
-    Image = 1,
-    /// Admitted: the caller holds a launch grant on the package that carries it.
-    Package = 2,
-    /// Admitted: an `execve` into the image of the caller's own row.
-    OwnRow = 3,
-    /// Refused: the grant the exec names (or, for an `execve`, any the task
-    /// holds) is on neither the image nor its package, or a `SPAWN_F_USER`
-    /// spawn holds no login grant (digest prefix 0).
-    NoGrant = 4,
-    /// Refused: the bytes are bound to no image.
-    Unbound = 5,
-    /// Refused: an `execve` into a native row.
-    NotLinuxRow = 6,
-    /// Refused: the image has no topology row.
-    NoRow = 7,
-    /// Refused: the image belongs to a package installed below the security
-    /// floor the signed repository index names for it, whatever grant the
-    /// caller holds. `pkg upgrade` is the way out.
-    BelowSecFloor = 8,
-    /// Refused (site `Module`): the module's name or digest is in no row of the
-    /// kernel's module table; the first number is the digest's first 8 bytes.
-    ModuleUnlisted = 9,
-    /// Refused (site `Module`): more pages than the verification allowed; the
-    /// first number is the address asked.
-    ModulePages = 10,
-    /// Refused (site `Module`): outside the module window or beyond the user
-    /// space; the first number is the address asked.
-    ModuleWindow = 11,
-    /// Refused (site `Module`): the range is not the caller's own private
-    /// read-write memory; the first number is the address asked.
-    ModuleMemory = 12,
-    /// Refused (site `Module`): a page was still writable after the flip and
-    /// the range was unmapped; the first number is the address asked.
-    ModuleWx = 13,
-    /// Refused (site `Module`, Kconfig `LX_MODULE_POSTRELOC_DIGEST`): the range
-    /// is not the text placement the build computed for the module, or the
-    /// text about to run is not the relocated text it computed; the first
-    /// number is the address asked.
-    ModulePostReloc = 14,
-}
-
-impl Basis {
-    /// Did the exec go ahead?
-    pub const fn admitted(self) -> bool {
-        (self as u8) < Basis::NoGrant as u8
-    }
-}
+pub use azos_decision::numbers::{ExecBasis as Basis, ExecSite as Site};
 
 /// Runtime canary `exec-grant-skip` (set by the kernel at boot): the check
 /// finds a grant on every image. Read only in a `canary-runtime` build.
 pub static SKIP_CHECK: AtomicBool = AtomicBool::new(false);
 
 /// A use of a held grant, discharged as [`launch_grant`] discharges a named one.
+#[cfg(any(test, feature = "personality-linux", feature = "ktest"))]
 fn holds(tid: u32, resource: u32) -> bool {
     azos_caps::cap_store::with_table(tid, |t| {
         t.use_kind_resource_uncontained(ty::LAUNCH, resource, CapPerms::EXEC, Some(class_op(ty::LAUNCH, CLASS_CTL)))
@@ -100,13 +36,13 @@ pub fn launch_grant(tid: u32, raw: u64) -> Result<u32, i64> {
     if cfg!(feature = "spawn-launch-unchecked-canary") {
         return Ok(u32::MAX);
     }
-    let r = match u32::try_from(raw) {
-        Ok(w) => {
-            let cap: Cap<targets::Launch> = Cap::from_raw(CapHandle::from_raw(w));
+    let r = match crate::caps::open_handle(tid, raw).ok() {
+        Some(h) => {
+            let cap: Cap<targets::Launch> = Cap::from_raw(h);
             azos_caps::cap_store::read_table(tid, |t| t.get_op(cap, CapPerms::EXEC, class_op(ty::LAUNCH, CLASS_CTL)))
                 .unwrap_or(Err(CapError::Stale))
         }
-        Err(_) => Err(CapError::Stale),
+        None => Err(CapError::Stale),
     };
     r.map_err(|e| {
         crate::handlers::note_typed_denial_for(tid, ty::LAUNCH, e);
@@ -114,9 +50,17 @@ pub fn launch_grant(tid: u32, raw: u64) -> Result<u32, i64> {
     })
 }
 
+/// May the child the launch grant `raw` names starts have its Domain lent (`DUP`)? Asks no use of the grant: [`launch_grant`] does.
+pub fn launch_lends(tid: u32, raw: u64) -> bool {
+    let Ok(h) = crate::caps::open_handle(tid, raw) else { return false };
+    azos_caps::cap_store::read_table(tid, |t| t.peek_raw(h)).flatten()
+        .is_some_and(|(kind, perms, _)| kind == ty::LAUNCH && perms.contains(CapPerms::DUP))
+}
+
 /// The grant task `tid` holds that covers `image`, whose bytes hash to
 /// `digest`: on the image, else on its package. What the Linux `execve`
 /// names, having no handle to name one by.
+#[cfg(any(test, feature = "personality-linux", feature = "ktest"))]
 pub fn held_grant(tid: u32, image: &str, digest: &[u8; 32]) -> Option<u32> {
     let on_image = azos_ipc::launch_cap::launch_resource_of(image.as_bytes()).filter(|&r| holds(tid, r));
     on_image.or_else(|| {
@@ -181,7 +125,7 @@ fn image_row(digest: &[u8; 32]) -> u32 {
 pub fn record(tid: u32, site: Site, basis: Basis, digest: &[u8; 32]) -> u64 {
     let verdict = if basis.admitted() { Verdict::Admit } else { Verdict::Refuse };
     if basis.admitted() {
-        azos_decision::image_admitted(digest, basis as u8, || {
+        azos_decision::image_admitted(digest, basis.code() as u8, || {
             (azos_caps::seccomp::package_of_digest(digest).unwrap_or([0; 32]), image_row(digest))
         });
     }
@@ -191,7 +135,7 @@ pub fn record(tid: u32, site: Site, basis: Basis, digest: &[u8; 32]) -> u64 {
         verdict,
         tid,
         crate::handlers::durable_bucket(tid),
-        [prefix, basis as u64, site as u64],
+        [prefix, basis.code(), site.code()],
     )
 }
 
@@ -208,8 +152,15 @@ pub fn record_module_refusal(tid: u32, basis: Basis, first: u64) -> u64 {
         Verdict::Refuse,
         tid,
         crate::handlers::durable_bucket(tid),
-        [first, basis as u64, Site::Module as u64],
+        [first, basis.code(), Site::Module.code()],
     )
+}
+
+/// Task `tid` exited: one record for each start it never confirmed. `next` hands them out, by epoch.
+pub fn record_unconfirmed(tid: u32, mut next: impl FnMut() -> Option<u32>) {
+    while let Some(epoch) = next() {
+        record_module_refusal(tid, Basis::ModuleUnconfirmed, u64::from(epoch));
+    }
 }
 
 /// `SAFETY_EXEC_REFUSED` action code of a `SYS_SPAWN_EX` or `execve` without the
@@ -241,9 +192,106 @@ impl Refused {
     pub const fn why(&self) -> &'static str {
         match self.basis {
             Basis::BelowSecFloor => "its package is below its security floor (pkg upgrade)",
+            Basis::OtherPrincipal => "its row acts as another principal, which only a spawn starts",
+            Basis::RowRefused => "its row does not take this process",
             _ => "no launch grant",
         }
     }
+}
+
+/// An exec never changes who a process acts as: `Err` (and its record) when the
+/// row it enters names the principal kind `named` and the process, whose label
+/// bits are `held`, does not act as exactly that. A row that names none takes
+/// the process as it is.
+#[cfg(any(test, feature = "personality-linux"))]
+pub fn principal_check(tid: u32, site: Site, held: u32, named: Option<u8>, digest: &[u8; 32]) -> Result<(), Refused> {
+    match named {
+        Some(kind) if held != azos_abi::ipc_msg::principal_bit(kind) && !cfg!(feature = "exec-any-principal-canary") => {
+            Err(Refused { receipt: record(tid, site, Basis::OtherPrincipal, digest), basis: Basis::OtherPrincipal })
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Why the row of an image cannot replace the one a process runs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RowRefusal {
+    Reserved,
+    OtherTrust,
+    Shadow,
+    LockedForks,
+    Partition,
+    NoRoom,
+}
+
+impl RowRefusal {
+    /// What the caller prints after "row NAME".
+    pub const fn why(self) -> &'static str {
+        match self {
+            Self::Reserved => "declares a real-time reservation, which only a spawn admits",
+            Self::OtherTrust => "is of another trust class, which only a spawn starts",
+            Self::Shadow => "or the one it leaves is a shadow row, whose table only a spawn marks",
+            Self::LockedForks => "is locked, but its profile can duplicate the process or demand-page",
+            Self::Partition => "declares a partition this machine cannot isolate",
+            Self::NoRoom => "gives more capabilities than the process has room for",
+        }
+    }
+}
+
+/// What a row asks of a process that would exec into it: each `true` refuses.
+pub struct RowAsks {
+    pub reserved: bool,
+    pub other_trust: bool,
+    pub shadow: bool,
+    pub locked_forks: bool,
+    pub partition: bool,
+    pub no_room: bool,
+}
+
+impl RowAsks {
+    pub const fn refusal(&self) -> Option<RowRefusal> {
+        Some(match self {
+            Self { reserved: true, .. } => RowRefusal::Reserved,
+            Self { other_trust: true, .. } => RowRefusal::OtherTrust,
+            Self { shadow: true, .. } => RowRefusal::Shadow,
+            Self { locked_forks: true, .. } => RowRefusal::LockedForks,
+            Self { partition: true, .. } => RowRefusal::Partition,
+            Self { no_room: true, .. } => RowRefusal::NoRoom,
+            _ => return None,
+        })
+    }
+}
+
+/// The record of an `execve` the row it enters refuses. Of one already admitted too, whose process ends because the row's capabilities
+/// found no room once the old image was gone.
+#[cfg(any(test, feature = "personality-linux"))]
+pub fn refuse_row(tid: u32, digest: &[u8; 32]) -> Refused {
+    Refused { receipt: record(tid, Site::Execve, Basis::RowRefused, digest), basis: Basis::RowRefused }
+}
+
+/// The row an `execve` enters, when it is not the caller's own.
+pub struct OtherRow {
+    /// The principal kind it names.
+    pub principal: Option<u8>,
+    pub refusal: Option<RowRefusal>,
+}
+
+/// May `tid` go on as `image`, whose bytes hash to `digest`, by a Linux `execve`? One record says so, after every check made here: an exec into
+/// `into` needs a row that takes the process as it is, then a launch grant, whose use a refusal of the row does not spend. The Linux
+/// ABI names no grant, so it is the one the task holds. Into an image of its own row it needs none (`seccomp::narrow_to_image`), and
+/// still not a program of a package below its security floor.
+#[cfg(any(test, feature = "personality-linux"))]
+pub fn admit_execve(tid: u32, image: &str, digest: &[u8; 32], into: Option<OtherRow>) -> Result<Basis, Refused> {
+    let Some(row) = into else {
+        floor_check(tid, Site::Execve, digest)?;
+        record(tid, Site::Execve, Basis::OwnRow, digest);
+        return Ok(Basis::OwnRow);
+    };
+    principal_check(tid, Site::Execve, azos_ipc::endpoint::label::principal_of(tid), row.principal, digest)?;
+    if row.refusal.is_some() {
+        return Err(refuse_row(tid, digest));
+    }
+    decide(tid, Site::Execve, held_grant(tid, image, digest), image, digest)
 }
 
 /// The floor check alone: `Err` (and its record) for a program of a package

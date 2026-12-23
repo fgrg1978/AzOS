@@ -12,16 +12,36 @@ pub mod addr;
 // (pulled by the sched shim, for the subtree policy) holds one of each.
 #[path = "../../../../../../crates/core/mm/src/budget.rs"]
 pub mod budget;
+#[path = "../../../../../../crates/core/mm/src/stall.rs"]
+pub mod stall;
+#[path = "../../../../../../crates/core/mm/src/last_resort.rs"]
+pub mod last_resort;
+
+// The per-Domain reserve a path name too long for the stack is copied into (`name_lease.rs`).
+#[path = "../../../../../../crates/core/mm/src/slab.rs"]
+pub mod slab;
+#[path = "../../../../../../crates/core/mm/src/path_reserve.rs"]
+pub mod path_reserve;
+// The fault path waits for reclaim before it fails (`pager_fault.rs`).
+#[path = "../../../../../../crates/core/mm/src/assist.rs"]
+pub mod assist;
+// Frame moves for compaction and the gathering of a block (`pager_compact.rs`).
+#[path = "../../../../../../crates/core/mm/src/compact.rs"]
+pub mod compact;
 
 // The frame descriptors and buddy lists `pmm.rs` is built on.
 #[path = "../../../../../../crates/core/mm/src/frame.rs"]
 pub mod frame;
+#[path = "../../../../../../crates/core/mm/src/numa.rs"]
+pub mod numa;
 #[path = "../../../../../../crates/core/mm/src/buddy.rs"]
 pub mod buddy;
 // The type zones of physical frames (`vmm.rs` and `pmm.rs` use them).
 #[path = "../../../../../../crates/core/mm/src/zone.rs"]
 pub mod zone;
 
+#[path = "../../../../../../crates/core/mm/src/page_owner.rs"]
+pub mod page_owner;
 #[path = "../../../../../../crates/core/mm/src/pmm.rs"]
 pub mod pmm;
 
@@ -49,6 +69,8 @@ pub mod vmm;
 #[expect(dead_code, reason = "The COW shim shares the kernel's reference table without all of its callers")]
 #[path = "../../../../../../crates/core/mm/src/cow_table.rs"]
 mod cow_table;
+#[path = "../../../../../../crates/core/mm/src/held_frame.rs"]
+mod held_frame;
 
 #[path = "../../../../../../crates/core/mm/src/cow.rs"]
 pub mod cow;
@@ -81,6 +103,8 @@ pub mod aging;
 // Kconfig `MM_SWAP_BACKEND`: `pager.rs` faults swapped segments back in through it.
 #[path = "../../../../../../crates/core/mm/src/swap.rs"]
 pub mod swap;
+#[path = "../../../../../../crates/core/mm/src/swap_extents.rs"]
+pub mod swap_extents;
 
 #[path = "../../../../../../crates/core/mm/src/pager.rs"]
 pub mod pager;
@@ -102,11 +126,18 @@ pub mod contain;
 // and every user shootdown waits for (`uaccess_race.rs`).
 #[path = "../../../../../../crates/core/mm/src/uaccess.rs"]
 pub mod uaccess;
+#[path = "../../../../../../crates/core/mm/src/shoot.rs"]
+pub mod shoot;
 
 // A verified image's kept frames, the real file
 // (`image_cache.rs`, pulled into this suite, keeps and maps them).
 #[path = "../../../../../../crates/core/mm/src/image_frames.rs"]
 pub mod image_frames;
+// The kept frames are watched by the scrub, which retires one that changed.
+#[path = "../../../../../../crates/core/mm/src/retire.rs"]
+pub mod retire;
+#[path = "../../../../../../crates/core/mm/src/scrub.rs"]
+pub mod scrub;
 
 // The sealed runs the kept frames and `vmm::kernel_shared_user_frame` ask
 // about (the system image's window is never kept, never made writable).

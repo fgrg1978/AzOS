@@ -1,4 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # path<TAB>code lines above the limit (tools/lint/file_size_lint.py --update rewrites the shards of the areas that own the files)
-tools/gate/ci_check.sh	5848
+tools/gate/ci_check.sh	5968

@@ -7,6 +7,23 @@ mod subject;
 
 use subject::*;
 
+/// Two words, wider than any `NR_CPUS`: a CPU past 63 is a CPU.
+type Mask = azos_percpu::CpuSet<2, 128>;
+type Ring = subject::Ring<2, 128>;
+
+fn set(cpus: &[usize]) -> Mask {
+    let mut m = Mask::EMPTY;
+    for &c in cpus {
+        assert!(m.set(c));
+    }
+    m
+}
+
+/// Bit `n` of `bits` is CPU `n`.
+fn bits(bits: u64) -> Mask {
+    Mask::from_low(bits)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct T {
     id: u32,
@@ -23,11 +40,11 @@ struct Model {
     looked: u32,
 }
 
-const ANY: Mask = !0;
+const ANY: Mask = Mask::first_n(128);
 
 impl Model {
     fn new(n: usize) -> Model {
-        Model { run: vec![0; n], q: vec![vec![]; n], cap: vec![1024; n], locked: 0, log: vec![], looked: 0 }
+        Model { run: vec![0; n], q: vec![vec![]; n], cap: vec![1024; n], locked: Mask::EMPTY, log: vec![], looked: 0 }
     }
 
     fn n(&self) -> usize {
@@ -70,7 +87,7 @@ impl Rq for Model {
     }
 
     fn take(&mut self, src: usize, dst: usize, scan: &mut u32, want: &mut dyn FnMut(u32) -> bool) -> Take<(T, usize)> {
-        if self.locked >> src & 1 != 0 {
+        if self.locked.test(src) {
             return Take::Busy;
         }
         for i in 0..self.q[src].len() {
@@ -80,7 +97,7 @@ impl Rq for Model {
             *scan -= 1;
             self.looked += 1;
             let t = self.q[src][i];
-            if t.allowed >> dst & 1 == 0 || !want(t.w) {
+            if !t.allowed.test(dst) || !want(t.w) {
                 continue;
             }
             self.q[src].remove(i);
@@ -100,8 +117,8 @@ const P: Params = Params { moves: 2, scan: 16 };
 fn two_llcs(n: usize) -> impl Fn(usize) -> Vec<Ring> {
     move |cpu| {
         let half = n / 2;
-        let llc: Mask = if cpu < half { (1u64 << half) - 1 } else { ((1u64 << n) - 1) & !((1u64 << half) - 1) };
-        let all: Mask = (1u64 << n) - 1;
+        let all = Mask::first_n(n);
+        let llc = if cpu < half { Mask::first_n(half) } else { all & !Mask::first_n(half) };
         let mut out = [Ring::default(); 3];
         let k = distinct_levels(&[llc, all, all], all, &mut out);
         out[..k].to_vec()
@@ -109,7 +126,7 @@ fn two_llcs(n: usize) -> impl Fn(usize) -> Vec<Ring> {
 }
 
 fn all(n: usize) -> Mask {
-    if n >= 64 { !0 } else { (1u64 << n) - 1 }
+    Mask::first_n(n)
 }
 
 fn round(m: &mut Model, lv: &impl Fn(usize) -> Vec<Ring>, eligible: Mask, p: &Params) -> u32 {
@@ -166,9 +183,9 @@ fn a_misfit_goes_to_the_biggest_idle_cpu_only() {
     m.add(3, 1, 100, ANY);
     assert_eq!(misfit_target(&mut m, 0, all(4)), Some(2), "a busy CPU is not a target");
     assert_eq!(misfit_target(&mut m, 2, all(4)), None, "nothing idle is bigger");
-    assert_eq!(misfit_target(&mut m, 0, all(4) & !(1 << 2)), None, "an ineligible CPU is not a target");
-    assert_eq!(misfit_target(&mut m, 0, all(4) & !1), None, "a CPU out of the set sends nothing");
-    assert_eq!(misfit_target(&mut m, 1, 1 << 1), None, "an equal CPU never qualifies");
+    assert_eq!(misfit_target(&mut m, 0, all(4) & !set(&[2])), None, "an ineligible CPU is not a target");
+    assert_eq!(misfit_target(&mut m, 0, all(4) & !Mask::of(0)), None, "a CPU out of the set sends nothing");
+    assert_eq!(misfit_target(&mut m, 1, set(&[1])), None, "an equal CPU never qualifies");
     let mut same = Model::new(2);
     assert_eq!(misfit_target(&mut same, 0, all(2)), None, "equal capacities: no misfit");
 }
@@ -238,8 +255,8 @@ fn random_imbalances_converge_with_every_task_kept() {
         }
         let tasks = rng.below(40) as u32;
         for id in 0..tasks {
-            let allowed = if rng.below(4) == 0 { 1u64 << rng.below(n as u64) } else { ANY };
-            let at = if allowed == ANY { rng.below(n as u64) as usize } else { allowed.trailing_zeros() as usize };
+            let allowed = if rng.below(4) == 0 { set(&[rng.below(n as u64) as usize]) } else { ANY };
+            let at = if allowed == ANY { rng.below(n as u64) as usize } else { allowed.first().unwrap() };
             m.add(at, id, 1 + rng.below(12) as u32 * 64, allowed);
         }
         let p = Params { moves: 1 + rng.below(4) as u32, scan: 1 + rng.below(40) as u32 };
@@ -247,7 +264,7 @@ fn random_imbalances_converge_with_every_task_kept() {
         assert_eq!(m.total(), tasks as usize, "case {case}: tasks lost");
         for c in 0..n {
             for t in &m.q[c] {
-                assert!(t.allowed >> c & 1 != 0, "case {case}: task {} on CPU {c} outside {:#x}", t.id, t.allowed);
+                assert!(t.allowed.test(c), "case {case}: task {} on CPU {c} outside {:?}", t.id, t.allowed);
             }
         }
     }
@@ -303,10 +320,10 @@ fn a_pinned_or_masked_task_never_moves_off_its_cpus() {
     let lv = two_llcs(n);
     let mut m = Model::new(n);
     for i in 0..8 {
-        m.add(0, i, 1024, 1);
+        m.add(0, i, 1024, Mask::of(0));
     }
     for i in 8..16 {
-        m.add(0, i, 1024, 1 | 1 << 5);
+        m.add(0, i, 1024, set(&[0, 5]));
     }
     for i in 16..24 {
         m.add(0, i, 1024, ANY);
@@ -326,7 +343,7 @@ fn a_pinned_or_masked_task_never_moves_off_its_cpus() {
 fn isolated_cpus_are_neither_sender_nor_receiver() {
     let n = 8;
     let lv = two_llcs(n);
-    let iso: Mask = 1 << 6 | 1 << 7;
+    let iso = set(&[6, 7]);
     let eligible = all(n) & !iso;
     let mut m = Model::new(n);
     for i in 0..10 {
@@ -339,7 +356,7 @@ fn isolated_cpus_are_neither_sender_nor_receiver() {
     settle(&mut m, &lv, eligible, &P, 200);
     assert_eq!(m.ids(6), before6, "work left or joined an isolated CPU");
     assert_eq!(m.ids(7), before7);
-    assert!(m.log.iter().all(|&(_, from, to)| iso >> from & 1 == 0 && iso >> to & 1 == 0));
+    assert!(m.log.iter().all(|&(_, from, to)| !iso.test(from) && !iso.test(to)));
     for cpu in [6usize, 7] {
         let l = lv(cpu);
         assert_eq!(pull(&mut m, cpu, &l, eligible, &P), Moved::default());
@@ -389,7 +406,7 @@ fn a_queue_longer_than_the_scan_budget_is_not_searched_to_its_end() {
     let n = 2;
     let mut m = Model::new(n);
     for i in 0..40 {
-        m.add(0, i, 1024, 1);
+        m.add(0, i, 1024, Mask::of(0));
     }
     m.add(0, 99, 1024, ANY);
     let lv = |_c: usize| vec![Ring { mask: all(n), level: 0 }];
@@ -465,7 +482,7 @@ fn a_busy_sender_is_skipped_and_counted() {
     for i in 10..14 {
         m.add(1, i, 1024, ANY);
     }
-    m.locked = 1; // CPU 0's lock is held, and it is the busiest by id
+    m.locked = set(&[0]); // CPU 0's lock is held, and it is the busiest by id
     let r = pull(&mut m, 3, &lv(3), all(n), &P);
     assert!(r.busy >= 1);
     assert!(r.moved >= 1, "the next sender is tried");
@@ -475,19 +492,19 @@ fn a_busy_sender_is_skipped_and_counted() {
 #[test]
 fn distinct_levels_drops_a_repeat_and_clips_to_the_online_cpus() {
     let mut out = [Ring::default(); 3];
-    let r = |mask, level| Ring { mask, level };
-    let k = distinct_levels(&[0b1111, 0xFF, 0xFF], 0xFF, &mut out);
+    let r = |mask, level| Ring { mask: bits(mask), level };
+    let k = distinct_levels(&[bits(0b1111), bits(0xFF), bits(0xFF)], bits(0xFF), &mut out);
     assert_eq!((k, out[0], out[1]), (2, r(0b1111, 0), r(0xFF, 1)));
-    let k = distinct_levels(&[0b1111, 0xFF, 0xFF], 0b11_1111, &mut out);
+    let k = distinct_levels(&[bits(0b1111), bits(0xFF), bits(0xFF)], bits(0b11_1111), &mut out);
     assert_eq!((k, out[0], out[1]), (2, r(0b1111, 0), r(0b11_1111, 1)));
-    let k = distinct_levels(&[0xFF, 0xFF, 0xFF], 0xFF, &mut out);
+    let k = distinct_levels(&[bits(0xFF), bits(0xFF), bits(0xFF)], bits(0xFF), &mut out);
     assert_eq!((k, out[0]), (1, r(0xFF, 0)));
-    let k = distinct_levels(&[0b1, 0xFF, 0xFF], 0xFF, &mut out);
+    let k = distinct_levels(&[bits(0b1), bits(0xFF), bits(0xFF)], bits(0xFF), &mut out);
     assert_eq!(k, 2);
     // The package keeps level 2.
-    let k = distinct_levels(&[0b1111, 0b1111, 0xFF], 0xFF, &mut out);
+    let k = distinct_levels(&[bits(0b1111), bits(0b1111), bits(0xFF)], bits(0xFF), &mut out);
     assert_eq!((k, out[0], out[1]), (2, r(0b1111, 0), r(0xFF, 2)));
-    let k = distinct_levels(&[0b1, 0b1111, 0b1111], 0xFF, &mut out);
+    let k = distinct_levels(&[bits(0b1), bits(0b1111), bits(0b1111)], bits(0xFF), &mut out);
     assert_eq!((k, out[1]), (2, r(0b1111, 1)));
 }
 
@@ -495,7 +512,7 @@ fn distinct_levels_drops_a_repeat_and_clips_to_the_online_cpus() {
 fn a_move_reports_the_true_topology_level_and_charges_it() {
     let n = 8;
     let mut lv = [Ring::default(); 3];
-    let k = distinct_levels(&[0xF0, 0xF0, 0xFF], all(n), &mut lv);
+    let k = distinct_levels(&[bits(0xF0), bits(0xF0), bits(0xFF)], all(n), &mut lv);
     let mut m = Model::new(n);
     m.run[0] = 1024;
     for id in 0..4 {
@@ -503,4 +520,78 @@ fn a_move_reports_the_true_topology_level_and_charges_it() {
     }
     let r = pull(&mut m, 4, &lv[..k], all(n), &Params { moves: 1, scan: 16 });
     assert_eq!((r.moved, r.hop), (1, 2), "package level, not the renumbered 1");
+}
+
+#[test]
+fn fair_capacity_cuts_the_density() {
+    assert_eq!(fair_capacity(1024, 0), 1024);
+    assert_eq!(fair_capacity(1024, 50_000), 972);
+    assert_eq!(fair_capacity(1024, 500_000), 512);
+    assert_eq!(fair_capacity(512, 250_000), 384);
+    assert_eq!(fair_capacity(1024, 1_000_000), 1, "never zero");
+    assert_eq!(fair_capacity(1024, u32::MAX), 1, "an overbooked hart does not wrap");
+}
+
+#[test]
+fn five_percent_reservation_receives() {
+    let mut m = Model::new(2);
+    m.cap = vec![1024, fair_capacity(1024, 50_000)];
+    for id in 0..4 {
+        m.add(0, id, 1024, ANY);
+    }
+    let lv = |_: usize| vec![Ring { mask: all(2), level: 0 }];
+    settle(&mut m, &lv, all(2), &P, 16);
+    assert!(m.weight(1) > 0, "a hart with 5% admitted got nothing");
+    assert_eq!(m.weight(0) + m.weight(1), 4 * 1024);
+}
+
+#[test]
+fn a_dense_reservation_receives_less() {
+    let split = |ppm: u32| {
+        let mut m = Model::new(2);
+        m.cap = vec![1024, fair_capacity(1024, ppm)];
+        for id in 0..6 {
+            m.add(0, id, 1024, ANY);
+        }
+        let lv = |_: usize| vec![Ring { mask: all(2), level: 0 }];
+        settle(&mut m, &lv, all(2), &P, 16);
+        m.weight(1)
+    };
+    assert!(split(0) > split(500_000), "half the hart admitted took as much fair load as a free one");
+    assert!(split(500_000) > split(900_000));
+}
+
+#[test]
+fn eligibility_keeps_a_reservation_hart() {
+    let mut m = Model::new(2);
+    m.cap = vec![1024, fair_capacity(1024, 100_000)];
+    for id in 0..3 {
+        m.add(0, id, 1024, ANY);
+    }
+    let lv = |_: usize| vec![Ring { mask: all(2), level: 0 }];
+    assert!(pull(&mut m, 1, &lv(1), all(2), &P).moved > 0, "the reservation hart's own pull moved nothing");
+    let mut out = Model::new(2);
+    for id in 0..3 {
+        out.add(0, id, 1024, ANY);
+    }
+    assert_eq!(pull(&mut out, 1, &lv(1), all(2) & !set(&[1]), &P).moved, 0, "a hart out of the eligible set pulls");
+}
+
+/// CPUs 63, 64 and 127: the word a CPU's bit is in changes nothing. Canary `cpumask-one-word`: a set drops every CPU past 63.
+#[test]
+fn work_crosses_the_word_boundary() {
+    let ring = |cpus: &[usize]| [Ring { mask: set(cpus), level: 0 }];
+    for (busy, idle) in [(63, 64), (64, 63), (127, 0), (0, 127), (64, 127)] {
+        let mut m = Model::new(128);
+        for id in 0..3 {
+            m.add(busy, id, 1024, set(&[busy, idle]));
+        }
+        let lv = ring(&[busy, idle]);
+        assert_eq!(pull(&mut m, idle, &lv, set(&[busy, idle]), &Params { moves: 1, scan: 16 }).moved, 1, "{busy} to {idle}");
+        assert_eq!(push(&mut m, busy, &lv, set(&[busy]), &P).moved, 0, "{idle} is not eligible");
+        let mut idle_big = Model::new(128);
+        idle_big.cap[busy] = 512;
+        idle_big.run[busy] = 1024;
+        assert_eq!(misfit_target(&mut idle_big, busy, set(&[busy, idle])), Some(idle));
+    }
 }

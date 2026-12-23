@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+use azos_coreutils::host::Host;
 use crate::{run, run_with, Mem};
 
 fn base() -> Mem {
@@ -206,6 +207,18 @@ fn mkdir_p_makes_the_parents() {
 }
 
 #[test]
+fn mkdir_p_passes_write_root() {
+    let mut m = Mem::new();
+    m.dir("/fat").dir("/etc").write_tree = Some(b"/fat".to_vec());
+    assert_eq!(run(&mut m, "mkdir", &["-p", "/fat/Q1/A/B"]), 0, "{}", m.err());
+    assert!(m.is_dir("/fat/Q1/A/B"));
+    assert_eq!(run(&mut m, "mkdir", &["-p", "/fat"]), 0, "nothing to make");
+    assert_ne!(run(&mut m, "mkdir", &["-p", "/etc/x"]), 0);
+    assert!(!m.exists("/etc/x"), "outside the tree nothing is made");
+    assert!(m.err().contains("denied"));
+}
+
+#[test]
 fn rmdir_removes_only_empty_directories() {
     let mut m = base();
     m.dir("/w/e").file("/w/d/f", "1");
@@ -225,6 +238,19 @@ fn touch_creates_and_leaves_an_existing_file_alone() {
     assert_eq!(m.read("/w/a").unwrap(), "keep");
     assert_eq!(m.read("/w/b").unwrap(), "");
     assert_eq!(run(&mut m, "touch", &["x/y"]), 1);
+}
+
+/// **Canary.** Return `Ok(())` for a file that is there in `touch`: the time stays the old one.
+#[test]
+fn touch_stamps_the_wall_time() {
+    let mut m = base();
+    m.file_mtime("/w/a", "keep", 7);
+    assert_eq!(run(&mut m, "touch", &["a"]), 0);
+    assert_eq!(m.stat(b"/w/a").unwrap().mtime, 7, "no clock, no stamp");
+    m.wall = Some(1_700_000_000_500_000_000);
+    assert_eq!(run(&mut m, "touch", &["a"]), 0);
+    assert_eq!(m.stat(b"/w/a").unwrap().mtime, 1_700_000_000);
+    assert_eq!(m.read("/w/a").unwrap(), "keep");
 }
 
 #[test]

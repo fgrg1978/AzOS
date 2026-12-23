@@ -25,6 +25,20 @@
 mod libsys;
 
 
+// The choices of the stress program: its arguments and its seed.
+#[cfg(test)]
+#[path = "../../../../userspace/tests/stress/src/plan.rs"]
+mod stress_plan;
+#[cfg(test)]
+mod stress_plan_tests;
+
+// The ABI probe's wait for a child it holds no handle on.
+#[cfg(test)]
+#[path = "../../../../userspace/tests/abichild/src/notes.rs"]
+mod child_notes;
+#[cfg(test)]
+mod child_notes_tests;
+
 // The record sinks' file ring (`userspace/lib/logstore`, `logd`'s and the
 // reference auditor's): the wire both ends share, and the pure store policy,
 // as shipped; `logd`'s own policy of what it keeps.
@@ -51,8 +65,20 @@ mod log_view;
 #[allow(dead_code, reason = "cfg(test) exercises the shared lock through a scheduler stub")]
 #[path = "../../../../crates/core/libsys/src/lock.rs"]
 mod lock;
+std::thread_local! {
+    static YIELDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static ON_YIELD: std::cell::RefCell<Option<Box<dyn FnMut(u32)>>> = const { std::cell::RefCell::new(None) };
+}
 fn yield_now() {
-    std::thread::yield_now();
+    let n = YIELDS.with(|y| { y.set(y.get() + 1); y.get() });
+    let hook = ON_YIELD.with(|h| h.borrow_mut().take());
+    match hook {
+        Some(mut f) => {
+            f(n);
+            ON_YIELD.with(|h| *h.borrow_mut() = Some(f));
+        }
+        None => std::thread::yield_now(),
+    }
 }
 
 
@@ -62,64 +88,28 @@ fn yield_now() {
 #[path = "../../../../crates/core/libsys/src/pi.rs"]
 mod pi;
 
-/// The native PI calls `pi.rs` makes, answered as a kernel that names the
-/// calling thread [`pi_kernel::NAME`] would: a free word is taken for it, a
-/// held one would put it to sleep (answered `Again` here), and its own word is
-/// let go. Each call is counted.
-mod pi_kernel {
-    use core::sync::atomic::{AtomicU32, Ordering};
-    use std::cell::Cell;
-
-    pub const NAME: u32 = 0x41;
-    const OWNER: u32 = 0x3FFF_FFFF;
-    thread_local! { pub static TRAPS: Cell<u32> = const { Cell::new(0) }; }
-
-    fn word(addr: usize) -> &'static AtomicU32 {
-        TRAPS.with(|t| t.set(t.get() + 1));
-        // SAFETY: the tests pass the address of a live `AtomicU32`.
-        unsafe { &*(addr as *const AtomicU32) }
-    }
-    fn status(s: azos_abi::error::Status) -> isize {
-        s.to_syscall_ret() as isize
-    }
-    pub fn trylock(addr: usize) -> isize {
-        match word(addr).compare_exchange(0, NAME, Ordering::Acquire, Ordering::Relaxed) {
-            Ok(_) => 0,
-            Err(_) => status(azos_abi::error::Status::Again),
-        }
-    }
-    /// A held word: the kernel marks it waited on before the caller sleeps
-    /// (here the call answers `Again` instead of sleeping).
-    pub fn lock(addr: usize) -> isize {
-        let w = word(addr);
-        if w.load(Ordering::Relaxed) == 0 {
-            w.store(NAME, Ordering::Release);
-            return 0;
-        }
-        w.fetch_or(0x8000_0000, Ordering::AcqRel);
-        status(azos_abi::error::Status::Again)
-    }
-    pub fn unlock(addr: usize) -> isize {
-        let w = word(addr);
-        if w.load(Ordering::Relaxed) & OWNER == NAME {
-            w.store(0, Ordering::Release);
-            0
-        } else {
-            status(azos_abi::error::Status::NotOwner)
-        }
-    }
-}
+mod pi_kernel;
 fn status_of(r: isize) -> Result<(), azos_abi::error::Status> {
     if r >= 0 { Ok(()) } else { Err(azos_abi::error::Status::from_syscall_ret(r as i64).unwrap_or(azos_abi::error::Status::Invalid)) }
 }
-fn futex_trylock_pi_addr(addr: usize) -> isize {
-    pi_kernel::trylock(addr)
+fn futex_trylock_pi_addr(addr: usize) -> Result<(), azos_abi::error::Status> {
+    status_of(pi_kernel::trylock(addr))
 }
-fn futex_lock_pi_addr(addr: usize, _timeout_ns: u64) -> isize {
-    pi_kernel::lock(addr)
+fn futex_lock_pi_addr(addr: usize, _timeout_ns: u64) -> Result<(), azos_abi::error::Status> {
+    status_of(pi_kernel::lock(addr))
 }
-fn futex_unlock_pi_addr(addr: usize) -> isize {
-    pi_kernel::unlock(addr)
+fn futex_unlock_pi_addr(addr: usize) -> Result<(), azos_abi::error::Status> {
+    status_of(pi_kernel::unlock(addr))
+}
+fn futex_wait_requeue_pi_addr(cond: usize, expected: u32, timeout_ns: u64, pi: usize) -> Result<bool, azos_abi::error::Status> {
+    let r = pi_kernel::wait_requeue_pi(cond, expected, timeout_ns, pi);
+    status_of(r)?;
+    Ok(r == 0)
+}
+fn futex_cmp_requeue_pi_addr(cond: usize, nr_requeue: u32, pi: usize, expected: u32) -> Result<u32, azos_abi::error::Status> {
+    let r = pi_kernel::cmp_requeue_pi(cond, nr_requeue, pi, expected);
+    status_of(r)?;
+    Ok(r as u32)
 }
 
 /// The native PI lock writes the name the kernel gave its thread with a
@@ -154,6 +144,203 @@ mod pi_lock_tests {
         assert_eq!((l.word(), traps()), (NAME | 0x8000_0000, 1), "a held word traps");
         assert_eq!(l.unlock(me), Ok(()));
         assert_eq!((l.word(), traps()), (0, 1), "a waited-on word is let go by the kernel");
+    }
+}
+
+/// The PI condition variable over the model kernel with sleeping calls:
+/// a signal moves its waiter onto the lock it holds, the waiter returns owning
+/// it, none is lost under contention, and a signal nobody waits for enters no
+/// kernel call.
+///
+/// **Mutations.** `wait` skipping its relock after a failed wait, `wait` not
+/// unlocking after a relock that follows a refused wait, `requeue` returning
+/// before the wake, or `wait` not counting itself: each turns one of these
+/// red (a hang ends in the 10 s timeout, never a stalled run).
+#[cfg(test)]
+mod pi_condvar_tests {
+    use super::pi::{PiCondvar, PiLock, PiSelf};
+    use super::pi_kernel::{self, TRAPS};
+    use azos_abi::error::Status;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+    use std::sync::Arc;
+
+    const LONG_NS: u64 = 10_000_000_000;
+    const OWNER: u32 = 0x3FFF_FFFF;
+
+    fn named(n: u32) -> PiSelf {
+        pi_kernel::blocking(n);
+        PiSelf::learn().expect("the model kernel names the thread")
+    }
+
+    #[derive(Default)]
+    struct Shared {
+        lock: PiLock,
+        cv: PiCondvar,
+        ready: AtomicBool,
+        flag: AtomicBool,
+        items: AtomicU32,
+        taken: AtomicU32,
+    }
+
+    #[test]
+    fn lone_signal_makes_no_trap() {
+        let me = named(0x50);
+        let s = Shared::default();
+        assert_eq!(s.lock.lock(me), Ok(()));
+        TRAPS.with(|t| t.set(0));
+        assert_eq!(s.cv.signal(&s.lock), Ok(()));
+        assert_eq!(s.cv.broadcast(&s.lock), Ok(()));
+        assert_eq!(TRAPS.with(|t| t.get()), 0, "a signal with no waiter trapped");
+        assert_eq!(s.lock.unlock(me), Ok(()));
+    }
+
+    #[test]
+    fn failed_wait_is_not_counted() {
+        let me = named(0x51);
+        let s = Shared::default();
+        assert_eq!(s.cv.wait(&s.lock, me, 1_000_000), Err(Status::NotOwner), "a wait without the lock");
+        assert_eq!(s.lock.lock(me), Ok(()));
+        TRAPS.with(|t| t.set(0));
+        assert_eq!(s.cv.signal(&s.lock), Ok(()));
+        assert_eq!(TRAPS.with(|t| t.get()), 0, "the failed wait left itself counted as a waiter");
+        assert_eq!(s.lock.unlock(me), Ok(()));
+    }
+
+    #[test]
+    fn a_timeout_keeps_the_lock() {
+        let me = named(0x52);
+        let s = Shared::default();
+        assert_eq!(s.lock.lock(me), Ok(()));
+        assert_eq!(s.cv.wait(&s.lock, me, 20_000_000), Err(Status::TimedOut));
+        assert_eq!(s.lock.word() & OWNER, me.name(), "the timed-out waiter does not own the lock");
+        assert_eq!(s.lock.unlock(me), Ok(()), "and cannot let it go");
+    }
+
+    /// A wait the kernel refuses (`Deadlock`) after the lock was let go returns with the lock free, not held.
+    #[test]
+    fn a_refused_wait_frees_lock() {
+        let me = named(0x53);
+        let s = Shared::default();
+        assert_eq!(s.lock.lock(me), Ok(()));
+        pi_kernel::fail_next_wait(Status::Deadlock);
+        assert_eq!(s.cv.wait(&s.lock, me, azos_abi::invoke::WAIT_FOREVER), Err(Status::Deadlock));
+        assert_eq!(s.lock.word(), 0, "the refused wait left the lock held");
+        TRAPS.with(|t| t.set(0));
+        assert_eq!(s.cv.signal(&s.lock), Ok(()));
+        assert_eq!(TRAPS.with(|t| t.get()), 0, "the refused wait left itself counted as a waiter");
+    }
+
+    #[test]
+    fn signal_hands_over_the_lock() {
+        let s = Arc::new(Shared::default());
+        let w = {
+            let s = s.clone();
+            std::thread::spawn(move || {
+                let me = named(0x61);
+                s.lock.lock(me).unwrap();
+                s.ready.store(true, Relaxed);
+                while !s.flag.load(Relaxed) {
+                    s.cv.wait(&s.lock, me, LONG_NS).expect("the signal came");
+                    assert_eq!(s.lock.word() & OWNER, me.name(), "a woken waiter does not own the lock");
+                }
+                s.lock.unlock(me).unwrap();
+            })
+        };
+        let me = named(0x60);
+        while !s.ready.load(Relaxed) {
+            std::thread::yield_now();
+        }
+        s.lock.lock(me).unwrap();
+        s.flag.store(true, Relaxed);
+        s.cv.signal(&s.lock).unwrap();
+        s.lock.unlock(me).unwrap();
+        w.join().unwrap();
+        assert_eq!(s.lock.word(), 0, "the lock was left held");
+    }
+
+    #[test]
+    fn a_broadcast_requeues_all_waiters() {
+        const WAITERS: u32 = 3;
+        let s = Arc::new(Shared::default());
+        let ts: Vec<_> = (0..WAITERS)
+            .map(|i| {
+                let s = s.clone();
+                std::thread::spawn(move || {
+                    let me = named(0x70 + i);
+                    s.lock.lock(me).unwrap();
+                    s.taken.fetch_add(1, Relaxed);
+                    while !s.flag.load(Relaxed) {
+                        s.cv.wait(&s.lock, me, LONG_NS).expect("the broadcast came");
+                    }
+                    s.items.fetch_add(1, Relaxed);
+                    s.lock.unlock(me).unwrap();
+                })
+            })
+            .collect();
+        let me = named(0x6F);
+        loop {
+            s.lock.lock(me).unwrap();
+            if s.taken.load(Relaxed) == WAITERS {
+                break;
+            }
+            s.lock.unlock(me).unwrap();
+            std::thread::yield_now();
+        }
+        s.flag.store(true, Relaxed);
+        s.cv.broadcast(&s.lock).unwrap();
+        s.lock.unlock(me).unwrap();
+        for t in ts {
+            t.join().unwrap();
+        }
+        assert_eq!(s.items.load(Relaxed), WAITERS, "a waiter was not woken");
+    }
+
+    /// Producers and consumers over one lock and one condition: every item is taken once, no wake is lost.
+    #[test]
+    fn no_wake_lost_under_load() {
+        const PRODUCERS: u32 = 3;
+        const CONSUMERS: u32 = 3;
+        const PER: u32 = 300;
+        let s = Arc::new(Shared::default());
+        let mut ts = Vec::new();
+        for i in 0..CONSUMERS {
+            let s = s.clone();
+            ts.push(std::thread::spawn(move || {
+                let me = named(0x80 + i);
+                loop {
+                    s.lock.lock(me).unwrap();
+                    while s.items.load(Relaxed) == 0 && s.taken.load(Relaxed) < PRODUCERS * PER {
+                        s.cv.wait(&s.lock, me, LONG_NS).expect("an item or the end came in time");
+                    }
+                    if s.items.load(Relaxed) == 0 {
+                        s.lock.unlock(me).unwrap();
+                        return;
+                    }
+                    s.items.fetch_sub(1, Relaxed);
+                    s.taken.fetch_add(1, Relaxed);
+                    if s.taken.load(Relaxed) == PRODUCERS * PER {
+                        s.cv.broadcast(&s.lock).unwrap();
+                    }
+                    s.lock.unlock(me).unwrap();
+                }
+            }));
+        }
+        for i in 0..PRODUCERS {
+            let s = s.clone();
+            ts.push(std::thread::spawn(move || {
+                let me = named(0x90 + i);
+                for _ in 0..PER {
+                    s.lock.lock(me).unwrap();
+                    s.items.fetch_add(1, Relaxed);
+                    s.cv.signal(&s.lock).unwrap();
+                    s.lock.unlock(me).unwrap();
+                }
+            }));
+        }
+        for t in ts {
+            t.join().unwrap();
+        }
+        assert_eq!((s.items.load(Relaxed), s.taken.load(Relaxed)), (0, PRODUCERS * PER));
     }
 }
 
@@ -208,6 +395,58 @@ mod lock_tests {
 }
 
 #[cfg(test)]
+mod lock_progress_tests {
+    use super::lock::Lock;
+    use super::{ON_YIELD, YIELDS};
+
+    fn yields() -> u32 {
+        YIELDS.with(|y| y.replace(0))
+    }
+
+    /// An uncontended `lock` never yields. Mutation: yield before the first compare-exchange.
+    #[test]
+    fn uncontended_lock_never_yields() {
+        static L: Lock<u32> = Lock::new(0);
+        yields();
+        for _ in 0..100 {
+            *L.lock() += 1;
+        }
+        assert_eq!(yields(), 0);
+        assert_eq!(*L.lock(), 100);
+    }
+
+    /// The holder runs when a yield gives it the CPU (equal priority): the waiter gets in after one yield.
+    #[test]
+    fn yield_lets_the_holder_finish() {
+        static L: Lock<u32> = Lock::new(0);
+        yields();
+        let mut held = Some(L.lock());
+        ON_YIELD.with(|h| *h.borrow_mut() = Some(Box::new(move |_| drop(held.take()))));
+        drop(L.lock());
+        ON_YIELD.with(|h| *h.borrow_mut() = None);
+        assert_eq!(yields(), 1);
+    }
+
+    /// Strict priority: a yield from a more urgent waiter never lets a lower-priority holder on the same hart run,
+    /// so `lock` loops for as long as the scheduler keeps that order. The limit names the livelock.
+    /// Invert this test when `Lock` sleeps on a futex.
+    #[test]
+    fn strict_prio_lock_livelocks() {
+        static L: Lock<u32> = Lock::new(0);
+        const LIMIT: u32 = 10_000;
+        yields();
+        let _holder = L.lock();
+        ON_YIELD.with(|h| {
+            *h.borrow_mut() = Some(Box::new(|n| assert!(n < LIMIT, "livelock: the holder never ran")));
+        });
+        let r = std::panic::catch_unwind(|| drop(L.lock()));
+        ON_YIELD.with(|h| *h.borrow_mut() = None);
+        assert!(r.is_err(), "the waiter got the lock with its holder starved");
+        assert_eq!(yields(), LIMIT);
+    }
+}
+
+#[cfg(test)]
 mod logd_store;
 #[cfg(test)]
 mod logd_keep;
@@ -218,6 +457,13 @@ mod log_tool;
 
 #[cfg(test)]
 mod capdir;
+
+// The per-thread vDSO page.
+#[cfg(test)]
+#[path = "../../../../crates/core/libsys/src/task_page.rs"]
+mod task_page;
+#[cfg(test)]
+mod task_page_tests;
 
 // The typed calls, as shipped, over a fake kernel.
 mod typed;
@@ -671,7 +917,7 @@ mod spsc_bytes {
 #[cfg(test)]
 mod streams {
     use super::libsys::{stream_of, Stream, STDERR, STDOUT};
-    use azos_abi::ushell::{Role, RoleEntry, STARTUP_ROLES};
+    use azos_abi::ushell::{Role, RoleEntry};
 
     #[test]
     fn without_a_startup_block_out_and_log_are_the_console() {
@@ -685,7 +931,7 @@ mod streams {
     /// is: the console, another role's handle and no block at all lead to none.
     #[test]
     fn lent_dir_is_role_only() {
-        let mut roles = [RoleEntry::default(); STARTUP_ROLES];
+        let mut roles = [RoleEntry::default(); 32];
         roles[0] = RoleEntry::new(Role::Console, 0);
         roles[1] = RoleEntry::new(Role::Grant(0), 0x66);
         assert_eq!(stream_of(Some(&roles), Role::Dir), Stream::Unlent, "the console and a grant are no directory");
@@ -700,13 +946,13 @@ mod streams {
     /// under two roles (`2>&1`) is the same for both.
     #[test]
     fn a_lent_handle_takes_its_role_and_the_console_takes_the_rest() {
-        let mut roles = [RoleEntry::default(); STARTUP_ROLES];
+        let mut roles = [RoleEntry::default(); 32];
         roles[0] = RoleEntry::new(Role::In, 0x55);
         roles[1] = RoleEntry::new(Role::Out, 0x77);
         roles[2] = RoleEntry::new(Role::Log, 0x77);
         roles[3] = RoleEntry::new(Role::Grant(2), 0x99);
         roles[4] = RoleEntry::new(Role::Console, 0);
-        let r = Some(&roles);
+        let r = Some(roles.as_slice());
         assert_eq!(stream_of(r, Role::In), Stream::Handle(0x55));
         assert_eq!(stream_of(r, Role::Out), Stream::Handle(0x77), "a lent Out is not the console");
         assert_eq!(stream_of(r, Role::Log), Stream::Handle(0x77));
@@ -714,15 +960,15 @@ mod streams {
         assert_eq!(stream_of(r, Role::Grant(0)), Stream::Unlent);
         // The console lent, nothing else: `Out` and `Log`; never `In` (the
         // console has no read).
-        let mut roles = [RoleEntry::default(); STARTUP_ROLES];
+        let mut roles = [RoleEntry::default(); 32];
         roles[0] = RoleEntry::new(Role::Console, 0);
-        let r = Some(&roles);
+        let r = Some(roles.as_slice());
         assert_eq!(
             (stream_of(r, Role::In), stream_of(r, Role::Out), stream_of(r, Role::Log)),
             (Stream::Unlent, Stream::Console(STDOUT), Stream::Console(STDERR))
         );
         // Nothing lent: the spawner withheld the console too.
-        let none = [RoleEntry::default(); STARTUP_ROLES];
+        let none = [RoleEntry::default(); 32];
         for role in [Role::In, Role::Out, Role::Log, Role::Console] {
             assert_eq!(stream_of(Some(&none), role), Stream::Unlent);
         }
@@ -737,21 +983,77 @@ mod streams {
     /// role's word indexes, and `Out` comes up unlent.
     #[test]
     fn the_streams_follow_the_roles_not_the_slots() {
-        let mut roles = [RoleEntry::default(); STARTUP_ROLES];
+        let mut roles = [RoleEntry::default(); 32];
         roles[0] = RoleEntry::new(Role::Out, 0x20);
         roles[1] = RoleEntry::new(Role::In, 0x10);
         roles[7] = RoleEntry::new(Role::Log, 0x30);
-        let r = Some(&roles);
+        let r = Some(roles.as_slice());
         assert_eq!(stream_of(r, Role::In), Stream::Handle(0x10));
         assert_eq!(stream_of(r, Role::Out), Stream::Handle(0x20));
         assert_eq!(stream_of(r, Role::Log), Stream::Handle(0x30));
     }
 }
 
+#[cfg(test)]
+#[path = "../../../../userspace/lib/relibc-azos/overlay/src/platform/azos/startup_layout.rs"]
+mod relibc_startup_layout;
+
 /// The startup block's string helpers.
 #[cfg(test)]
 mod startup_strings {
-    use super::libsys::{cstr_at, env_lookup};
+    use super::libsys::cstr_at;
+
+    #[test]
+    fn relibc_startup_stack_layout_scales() {
+        use super::relibc_startup_layout::startup_stack_size;
+        let mut argv = vec![b'x'; 100 * 1024];
+        for i in 0..299 { argv[2 * i + 1] = 0; }
+        *argv.last_mut().unwrap() = 0;
+        let pers = b"A=one\0B=two\0";
+        let (words, bytes) = startup_stack_size(300, &argv, pers).unwrap();
+        assert_eq!(words, 300 + 2 + 13);
+        assert_eq!(bytes, words * core::mem::size_of::<usize>() + argv.len() + pers.len());
+        assert!(startup_stack_size(300, &argv, b"A=unterminated").is_none());
+        assert!(startup_stack_size(301, &argv, pers).is_none());
+        assert_eq!(startup_stack_size(0, b"", b""), Some((14, 14 * core::mem::size_of::<usize>() + 1)));
+    }
+
+    #[test]
+    fn startup_decodes_all_counted_roles() {
+        use azos_abi::ushell::{layout_startup, Role, RoleEntry, STARTUP_BLOCK_SIZE, STARTUP_ROLES};
+        use super::libsys::startup_at;
+        let base = 0x10000;
+        let roles = core::array::from_fn::<_, 32, _>(|i| RoleEntry::new(Role::Grant(i as u8), i as u64 + 1));
+        let argv = b"program\0argument\0";
+        let mut region = vec![0; STARTUP_BLOCK_SIZE + size_of_val(&roles) + argv.len()];
+        let end = layout_startup(&mut region, base, argv, 2, &[], 0, &roles, 0x20000, 32).unwrap();
+        assert_eq!(end, region.len());
+        let mut decoded = [RoleEntry::EMPTY; STARTUP_ROLES];
+        let block = startup_at(base as usize, &mut decoded, |at, len| &region[(at - base) as usize..][..len]).unwrap().unwrap();
+        assert_eq!((block.argc, &decoded[..block.nroles as usize]), (2, &roles[..]));
+    }
+
+    /// Mutant: `startup-refusal-silent`.
+    #[test]
+    fn unreadable_startup_block_ends_program() {
+        use azos_abi::exit_note::{ExitNote, EXIT_STARTUP_REFUSED};
+        use azos_abi::ushell::{layout_startup, STARTUP_BLOCK_SIZE};
+        use azos_rt_core::startup::startup_at;
+        let base = 0x10000u64;
+        let mut region = [0; STARTUP_BLOCK_SIZE];
+        layout_startup(&mut region, base, b"", 0, &[], 0, &[], 0x20000, 32).unwrap();
+        let at = |a1: usize, region: &[u8]| startup_at(a1, &mut [], |_, len| &region[..len]);
+        assert_eq!(at(0, &region), Ok(None));
+        assert!(at(base as usize, &region).unwrap().is_some());
+        assert_eq!(at(base as usize + 8, &region), Err(EXIT_STARTUP_REFUSED));
+        for byte in [0, 8, 15] {
+            let mut bad = region;
+            bad[byte] ^= 0x40;
+            assert_eq!(at(base as usize, &bad), Err(EXIT_STARTUP_REFUSED), "byte {byte}");
+        }
+        assert_eq!(ExitNote::exited(u64::from(EXIT_STARTUP_REFUSED)), ExitNote::Exited(EXIT_STARTUP_REFUSED));
+        assert!(EXIT_STARTUP_REFUSED > 0xff);
+    }
 
     #[test]
     fn strings_in_a_blob() {
@@ -760,11 +1062,6 @@ mod startup_strings {
         assert_eq!(cstr_at(blob, 1), Some(&b"two words"[..]));
         assert_eq!(cstr_at(blob, 2), Some(&b""[..]));
         assert_eq!(cstr_at(blob, 3), None);
-        let env = b"FOO=bar\0PATH=/fat\0FOOX=1\0";
-        assert_eq!(env_lookup(env, b"FOO"), Some(&b"bar"[..]));
-        assert_eq!(env_lookup(env, b"PATH"), Some(&b"/fat"[..]));
-        assert_eq!(env_lookup(env, b"FO"), None, "a prefix is not a key");
-        assert_eq!(env_lookup(b"A=1", b"A"), None, "an unterminated blob is not read");
     }
 }
 
@@ -780,16 +1077,16 @@ mod jump_sites;
 mod port_event {
     use super::libsys::{port_event_decode, PortEventInfo};
 
-    /// **The 16-byte port event decodes key, type, code and source id from
+    /// **The port event decodes key, type, code and source id from
     /// their wire offsets** (the code is bytes 10..12, where the
     /// padding was). Canary: read the code from byte 9: `code` reads 0x1500.
     #[test]
     fn a_no_senders_event_decodes_its_code_from_bytes_10_and_11() {
-        let mut b = [0u8; 16];
+        let mut b = [0u8; 24];
         b[..8].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
         b[8] = azos_abi::syscall_nr::PORT_EVENT_NO_SENDERS;
         b[10..12].copy_from_slice(&(azos_abi::error::Status::NoSenders as u16).to_le_bytes());
-        b[12..16].copy_from_slice(&0xABCDu32.to_le_bytes());
+        b[16..].copy_from_slice(&0x1_0000_ABCDu64.to_le_bytes());
         assert_eq!(
             port_event_decode(&b),
             PortEventInfo {
@@ -797,7 +1094,7 @@ mod port_event {
                 source_type: 5,
                 code: azos_abi::error::Status::NoSenders as u16,
                 cpu: 0,
-                source_id: 0xABCD,
+                source_id: 0x1_0000_ABCD,
             }
         );
     }
@@ -807,11 +1104,11 @@ mod port_event {
     /// `cpu` reads 0 and `code` keeps the CPU's bytes.
     #[test]
     fn an_irq_event_decodes_its_cpu_from_byte_9() {
-        let mut b = [0u8; 16];
+        let mut b = [0u8; 24];
         b[..8].copy_from_slice(&0x55u64.to_le_bytes());
         b[8] = azos_abi::syscall_nr::PORT_EVENT_IRQ;
         b[azos_abi::syscall_nr::PORT_EVENT_CPU_OFFSET] = 3;
-        b[12..16].copy_from_slice(&33u32.to_le_bytes());
+        b[16..].copy_from_slice(&33u64.to_le_bytes());
         assert_eq!(
             port_event_decode(&b),
             PortEventInfo { key: 0x55, source_type: azos_abi::syscall_nr::PORT_EVENT_IRQ, code: 0, cpu: 3, source_id: 33 }
@@ -826,7 +1123,7 @@ mod clock_now {
     use super::libsys::{clock_now_with, ClockError, ClockId, ClockOffsets};
     use core::cell::Cell;
 
-    const OFFSETS: ClockOffsets = ClockOffsets { real: 1_000, tai: 1_037, boot: 7 };
+    const OFFSETS: ClockOffsets = ClockOffsets { real: 1_000, tai: 1_037, boot: 7, ..ClockOffsets::ZERO };
 
     /// Reads on `id` with a monotonic reading of 42; the counts of reads of
     /// each reader.
@@ -869,11 +1166,14 @@ mod clock_now {
 
     #[test]
     fn a_reserved_clock_is_unsupported_and_reads_nothing() {
-        for id in [ClockId::TSC_RAW, ClockId::ptp(0), ClockId::tsn_domain(1), ClockId::vcpu(2), ClockId(0x00FF_FFFF), ClockId(0xFF00_0000), ClockId::new(ClockId::KIND_TAI, 1)] {
+        for id in [ClockId::TSC_RAW, ClockId::new(ClockId::KIND_RETIRED, 0), ClockId::tsn_domain(1), ClockId::vcpu(2), ClockId(0x00FF_FFFF), ClockId(0xFF00_0000), ClockId::new(ClockId::KIND_TAI, 1)] {
             assert_eq!(read(id, OFFSETS), (Err(ClockError::Unsupported), 0, 0), "{id:?}");
         }
     }
 }
+
+#[cfg(test)]
+mod clock_layout;
 
 /// The clock offsets the vDSO publishes: the seqlock that carries them, the
 /// leap table that turns REAL into TAI, and the BOOT word a sync leaves alone.
@@ -930,7 +1230,7 @@ mod clock_offsets {
     /// **Canary:** `with_wall` clearing `boot` fails the second row.
     #[test]
     fn a_wall_sync_keeps_the_boot_offset() {
-        let slept = ClockOffsets { real: 0, tai: 0, boot: 100 * NS_PER_SEC };
+        let slept = ClockOffsets { boot: 100 * NS_PER_SEC, ..ClockOffsets::ZERO };
         let o = slept.with_wall(30 * NS_PER_SEC, 1_700_000_100 * NS_PER_SEC, LEAPS);
         assert_eq!((o.boot, o.real), (100 * NS_PER_SEC, 1_700_000_100 * NS_PER_SEC - 30 * NS_PER_SEC));
         let at = |id, mono: u64| clock_now_with(id, || mono, || o).unwrap();
@@ -960,7 +1260,7 @@ mod clock_offsets {
                 let mut n = 0u64;
                 while !stop.load(Ordering::Relaxed) {
                     n += 1;
-                    words.update(|_| ClockOffsets { real: n, tai: n + 1, boot: n + 2 });
+                    words.update(|_| ClockOffsets { real: n, tai: n + 1, boot: n + 2, ..ClockOffsets::ZERO });
                     // Rare in life; here a short pause between writes, so the
                     // reader is not starved by a writer that never leaves the
                     // window yet the windows are still hit.
@@ -974,7 +1274,7 @@ mod clock_offsets {
                 let mut n = 1u64 << 40;
                 while !stop.load(Ordering::Relaxed) {
                     n += 1;
-                    words.update(|_| ClockOffsets { real: n, tai: n + 1, boot: n + 2 });
+                    words.update(|_| ClockOffsets { real: n, tai: n + 1, boot: n + 2, ..ClockOffsets::ZERO });
                     for _ in 0..8 {
                         core::hint::spin_loop();
                     }
@@ -1016,30 +1316,6 @@ mod clock_offsets {
         assert_eq!(core::mem::size_of::<ClockWords>(), 32);
         assert_eq!(core::mem::align_of::<ClockWords>(), 8);
         assert_eq!(azos_abi::vdso::VDSO_CLOCK_WORDS_OFFSET % 8, 0);
-    }
-
-    /// The `clockid_t` table the Linux personality, the Linux runtime and the
-    /// C library all read.
-    #[test]
-    fn posix_clock_ids_map_to_native_clocks() {
-        for (id, want) in [
-            (0, Some(ClockId::REAL)),
-            (1, Some(ClockId::MONO)),
-            (4, Some(ClockId::MONO)),
-            (5, Some(ClockId::REAL)),
-            (6, Some(ClockId::MONO)),
-            (7, Some(ClockId::BOOT)),
-            (11, Some(ClockId::TAI)),
-            (2, None),  // CLOCK_PROCESS_CPUTIME_ID
-            (3, None),  // CLOCK_THREAD_CPUTIME_ID
-            (8, None),
-            (9, None),
-            (10, None),
-            (12, None),
-            (u64::MAX, None),
-        ] {
-            assert_eq!(ClockId::from_posix(id), want, "clockid {id}");
-        }
     }
 }
 
@@ -1149,7 +1425,10 @@ mod tap_runner {
 /// operations sit above it, and the kernel's decode returns both halves.
 #[cfg(test)]
 mod futex_op_word {
-    use azos_abi::syscall_nr::{futex_op, FUTEX_OP_PI_LOCK, FUTEX_OP_PI_TRYLOCK, FUTEX_OP_PI_UNLOCK, FUTEX_OP_SHIFT};
+    use azos_abi::syscall_nr::{
+        futex_a1, futex_op, FUTEX_OP_PI_LOCK, FUTEX_OP_PI_REQUEUE, FUTEX_OP_PI_TRYLOCK, FUTEX_OP_PI_UNLOCK, FUTEX_OP_PI_WAIT_REQUEUE,
+        FUTEX_OP_REQUEUE, FUTEX_OP_SHIFT,
+    };
 
     #[test]
     fn a_plain_value_is_operation_zero() {
@@ -1163,6 +1442,20 @@ mod futex_op_word {
         assert_eq!(futex_op(FUTEX_OP_PI_TRYLOCK << FUTEX_OP_SHIFT | 5), (FUTEX_OP_PI_TRYLOCK, 5));
         assert_eq!(futex_op(FUTEX_OP_PI_UNLOCK << FUTEX_OP_SHIFT), (FUTEX_OP_PI_UNLOCK, 0));
         assert_ne!(FUTEX_OP_PI_LOCK, FUTEX_OP_PI_TRYLOCK);
+    }
+
+    #[test]
+    fn requeue_operations_round_trip() {
+        // Wait and wake are two calls, so only an operation within one of them must differ.
+        assert_ne!(FUTEX_OP_PI_LOCK, FUTEX_OP_PI_TRYLOCK);
+        assert_ne!(FUTEX_OP_PI_WAIT_REQUEUE, FUTEX_OP_PI_LOCK);
+        assert_ne!(FUTEX_OP_PI_WAIT_REQUEUE, FUTEX_OP_PI_TRYLOCK);
+        assert_ne!(FUTEX_OP_REQUEUE, FUTEX_OP_PI_UNLOCK);
+        assert_ne!(FUTEX_OP_PI_REQUEUE, FUTEX_OP_PI_UNLOCK);
+        assert_ne!(FUTEX_OP_REQUEUE, FUTEX_OP_PI_REQUEUE);
+        for op in [FUTEX_OP_PI_WAIT_REQUEUE, FUTEX_OP_REQUEUE, FUTEX_OP_PI_REQUEUE] {
+            assert_eq!(futex_op(futex_a1(op, 0xDEAD_BEEF)), (op, 0xDEAD_BEEF));
+        }
     }
 }
 
@@ -1188,5 +1481,85 @@ mod abi_match {
         }
         let program_newer = Version::new(abi.major, abi.minor + 1);
         assert!(abi.serves(program_newer).is_err(), "a kernel does not serve a newer program");
+    }
+}
+
+/// A sleep names its word by reference or by address, the same word either way.
+/// **Canary.** Answer 0 from `<&AtomicU32 as Word>::at`: red.
+#[cfg(test)]
+#[test]
+fn futex_word_is_its_address() {
+    use azos_rt_core::futex::Word;
+    let w = core::sync::atomic::AtomicU32::new(0);
+    let at = &w as *const _ as usize;
+    assert_eq!(((&w).at(), at.at()), (at, at));
+}
+
+/// The word of a pipe end is no handle, and no handle reads as a pipe end.
+#[cfg(test)]
+mod pipe_ends {
+    use azos_abi::cap::{CapHandle, CapType};
+    use azos_rt_core::pipe_end::{PipeEnd, MAX_PIPES};
+
+    #[test]
+    fn pipe_end_is_no_handle() {
+        for raw in 1..64u8 {
+            let Some(ty) = CapType::from_raw(raw) else { continue };
+            for generation in [0, 1, 0x10, 0xFFFF] {
+                for slot in [0, 1, 0xF, 0x1FF, 0x3FF] {
+                    let h = CapHandle::pack_checked(ty, generation, slot).unwrap().to_word();
+                    assert_eq!(PipeEnd::from_word(h), None, "type {raw} gen {generation} slot {slot} reads as a pipe end");
+                }
+            }
+        }
+        for entry in 0..MAX_PIPES {
+            for write in [false, true] {
+                let end = PipeEnd::new(entry, write).unwrap();
+                assert_eq!((end.entry(), end.writes()), (entry, write));
+                assert_eq!(PipeEnd::from_word(end.to_word()), Some(end));
+                assert_eq!(CapHandle::from_wire(end.to_word() as u64).unwrap_or(azos_abi::cap::CAP_NULL).kind(), 0, "the word has the null kind");
+            }
+        }
+        assert_eq!((PipeEnd::from_word(0), PipeEnd::new(MAX_PIPES, false)), (None, None));
+    }
+}
+
+/// The page word the kernel publishes at layout 1.2: a program runs only on a page of its floor or larger.
+#[cfg(test)]
+mod page_word {
+    use azos_abi::version::Version;
+
+    const L12: u32 = 0x0002_0001;
+
+    fn valid(layout: u32, word: u32, floor: usize) -> bool {
+        super::libsys::page_word_valid(layout, word, floor)
+    }
+
+    #[test]
+    fn every_granule_word_is_accepted() {
+        for w in [4096, 16384, 65536] {
+            assert!(valid(L12, w, 4096), "{w}");
+        }
+        assert!(valid(L12, 65536, 16384) && valid(L12, 16384, 16384));
+    }
+
+    #[test]
+    fn non_page_word_is_refused() {
+        for w in [0, 1, 3000, 4095, 24576, 131072, u32::MAX] {
+            assert!(!valid(L12, w, 4096), "{w}");
+        }
+    }
+
+    #[test]
+    fn word_below_floor_is_refused() {
+        assert!(!valid(L12, 4096, 16384) && !valid(L12, 16384, 65536));
+    }
+
+    #[test]
+    fn kernel_without_word_is_refused() {
+        assert!(!valid(Version::new(1, 1).to_word(), 4096, 4096), "layout 1.1");
+        assert!(!valid(0, 4096, 4096), "no page");
+        assert!(!valid(Version::new(2, 2).to_word(), 4096, 4096), "another major");
+        assert!(valid(Version::new(1, 3).to_word(), 4096, 4096), "a newer minor");
     }
 }

@@ -10,7 +10,7 @@ fixes both in the code: riscv64 pinned net-poll to CPU 3 on every board, so
 under `-smp 2` the scheduler re-pinned it with a warning, and on the K1's
 eight harts CPUs 4..7 got no kernel work.
 
-Rule. In kernel/src, the CPU argument (the last one) of `task_create_affinity`,
+Rule. In kernel/src, the CPU argument (the last one) of `task_create_affinity`, `task_create_if_room`,
 `try_task_create_affinity` and `create_sys_wdt_task` is a violation when it is
   * an integer literal other than -1 (no pin), with or without `as i8`;
   * a name bound in the same file to one (`const X: i8 = 3;`, `let x: i8 = 3;`);
@@ -35,7 +35,7 @@ import tempfile
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../.."))
 SRC = "kernel/src"
 BASELINE = "tools/lint/task_place_lint.baseline"
-FNS = ("task_create_affinity", "try_task_create_affinity", "create_sys_wdt_task")
+FNS = ("task_create_affinity", "task_create_if_room", "try_task_create_affinity", "create_sys_wdt_task")
 
 CALL_RE = re.compile(r"\b(" + "|".join(FNS) + r")\s*\(")
 FN_DEF_RE = re.compile(r"\bfn\s+(" + "|".join(FNS) + r")\b")
@@ -245,6 +245,7 @@ def self_test():
         ("a const behind a cfg if", tree("const H: i8 = if cfg!(x) { 1 } else { 0 };\n" + c.format("H")), False),
         ("a literal behind a cfg if", tree("create_sys_wdt_task(if cfg!(x) { 2 } else { n });"), False),
         ("the fallible form", tree('try_task_create_affinity("w", f, i, P, 0);'), False),
+        ("the form for after the boot", tree('task_create_if_room("w", f, i, P, 0);'), False),
         ("no pin (-1)", tree(c.format("-1")), True),
         ("a const of -1", tree("const ANY: i8 = -1;\n" + c.format("ANY")), True),
         ("a placement class", tree(c.format("place::pin(place::NET_POLL)")), True),

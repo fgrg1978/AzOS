@@ -4,8 +4,8 @@
 
 use super::harness::serial;
 use crate::ipc_deadline::{
-    admit, admit_rule, budget_record, chain, check, for_hosted, for_kernel, hosted_left, hosted_scope, check_caps, check_proxy, effective, is_late, late, refused_desc, Alt, Chain, Lent,
-    Refused, ServerSc, ALT_BUDGET, ALT_CEILING, ALT_DEADLINE, ALT_LATE, DENIAL_REALTIME_ON_PROXY, REFUSED_WORDS,
+    admit, admit_rule, budget_record, chain, check, for_hosted, held_chain, held_chain_soft, for_kernel, hosted_left, hosted_scope, check_caps, check_proxy, effective, is_late, late, refused_desc, Alt, Chain, Lent,
+    Refused, ServerSc, ALT_BUDGET, ALT_CEILING, ALT_DEADLINE, ALT_LATE, REFUSED_WORDS,
 };
 use azos_abi::error::Status;
 use azos_abi::ipc_msg::{CapDesc, MsgDesc, CAP_MODE_DUP, MSG_VERSION};
@@ -73,7 +73,7 @@ fn a_clock_other_than_mono_is_refused_as_unsupported_whatever_the_deadline() {
     let _g = serial();
     let tid = 0xD1_0004;
     let einval = Err(Status::Invalid.to_syscall_ret());
-    for c in [ClockId::REAL, ClockId::TSC_RAW, ClockId::ptp(0), ClockId::tsn_domain(2), ClockId::vcpu(1)] {
+    for c in [ClockId::REAL, ClockId::TSC_RAW, ClockId::new(ClockId::KIND_RETIRED, 0), ClockId::tsn_domain(2), ClockId::vcpu(1)] {
         assert_eq!(check(&desc(NOW + 1, c), NOW, tid), einval, "{c:?}, future deadline");
         assert_eq!(check(&desc(0, c), NOW, tid), einval, "{c:?}, no deadline");
         assert_eq!(check(&desc(NOW - 1, c), NOW, tid), einval, "{c:?}, past deadline: the clock is refused first");
@@ -93,7 +93,7 @@ fn a_reserved_label_bit_is_refused() {
 fn with_caps(exp: &[u64]) -> MsgDesc {
     let mut d = MsgDesc { version: MSG_VERSION, n_caps: exp.len() as u8, ..MsgDesc::default() };
     for (i, e) in exp.iter().enumerate() {
-        d.caps[i] = CapDesc { handle: 0x40 + i as u32, mode: CAP_MODE_DUP, _pad: 0, rights: 2, expiry_ns: *e };
+        d.caps[i] = CapDesc { handle: u64::from(0x40 + i as u32), mode: CAP_MODE_DUP, _pad: 0, rights: 2, _pad2: 0, expiry_ns: *e };
     }
     d
 }
@@ -113,7 +113,7 @@ fn a_capability_entry_born_expired_is_refused_and_recorded() {
     let rs = records_for(tid);
     assert_eq!(rs.len(), 1);
     assert_eq!(rs[0].verdict, Verdict::Refuse as u8);
-    assert_eq!(rs[0].n, [NOW - 1, NOW, 0x41], "the entry that was late, not the first");
+    assert_eq!(rs[0].n, [NOW - 1, NOW, azos_decision::numbers::expired_handle(0x41)], "the entry that was late, not the first");
     assert_eq!(check_caps(&with_caps(&[NOW]), NOW, tid), Err(Status::Deadline.to_syscall_ret()), "equal to now has passed");
 }
 
@@ -125,7 +125,7 @@ fn a_later_or_absent_entry_deadline_proceeds_and_writes_nothing() {
     assert_eq!(check_caps(&with_caps(&[]), NOW, tid), Ok(()));
     // An entry past the counted ones is not read.
     let mut d = with_caps(&[0]);
-    d.caps[1] = CapDesc { handle: 9, mode: CAP_MODE_DUP, _pad: 0, rights: 2, expiry_ns: 1 };
+    d.caps[1] = CapDesc { handle: 9, mode: CAP_MODE_DUP, _pad: 0, rights: 2, _pad2: 0, expiry_ns: 1 };
     assert_eq!(check_caps(&d, NOW, tid), Ok(()));
     assert!(records_for(tid).is_empty());
 }
@@ -159,7 +159,7 @@ fn a_realtime_caller_is_refused_on_a_proxy_endpoint() {
         let d = denials_for(tid);
         assert_eq!(d.len(), i + 1, "one record per refusal");
         let r = d.last().unwrap();
-        assert_eq!((r.verdict, r.n[0], r.n[1]), (Verdict::Deny as u8, azos_abi::cap::CapKind::Endpoint.denial_code() as u64, DENIAL_REALTIME_ON_PROXY));
+        assert_eq!((r.verdict, r.n[0], r.n[1]), (Verdict::Deny as u8, azos_abi::cap::CapKind::Endpoint.denial_code() as u64, azos_decision::numbers::DenialWhy::RealtimeOnProxy.code()));
     }
     // Best effort (3) and idle (4) may call a proxy.
     assert_eq!(check_proxy(true, || 3, tid), Ok(()));
@@ -543,4 +543,26 @@ fn a_stop_under_a_spent_chain_has_no_deadline_and_a_drive_one_ns() {
     assert_eq!(drive.under_chain(Some(0)).deadline_ns, 1);
     assert_eq!(drive.under_chain(None).deadline_ns, 2 * MS);
     assert_eq!(drive.under_chain(Some(600_000)).deadline_ns, 600_000);
+}
+
+/// A call its caller withdrew leaves the server its ceiling: a nested call under an expired one is `Deadline` with a record of the ceiling and the instant, a hosted call carries it to the gate, and the sooner of it and a live warrant binds. Canary: leave `retained_ceiling` out of `held_ceiling` and the refusals go red.
+#[test]
+fn withdrawn_ceiling_binds_server() {
+    let _g = serial();
+    let (slot, tid, next, now) = (21usize, 0xD9_0001u32, 0xD9_0002u32, 100 * MS);
+    let past = 99 * MS;
+    azos_ipc::fastcall::shim_unhold_all();
+    assert_eq!(held_chain(now, 0, slot, tid, next), Ok(0), "nothing held, nothing kept: the call is the first of its chain");
+    azos_ipc::fastcall::shim_retain(slot, tid, past);
+    assert_eq!(held_chain(now, 0, slot, tid, next), Err(Chain::Expired), "the kept ceiling has passed");
+    assert_eq!(held_chain(now, 98 * MS, slot, tid, next), Err(Chain::Expired), "asking less does not help");
+    let rs = records_for(tid);
+    assert_eq!(rs.last().map(|r| r.n), Some([past, now, 0]), "the refusal names the ceiling and the instant");
+    assert_eq!(held_chain_soft(now, 0, slot, tid, next, true), Ok(past), "a hosted call carries it to the gate");
+    assert_eq!(held_chain(now, 0, slot, tid + 100, next), Ok(0), "another task of the slot keeps nothing");
+    assert_eq!(held_chain(now, 0, slot + 1, tid, next), Ok(0), "another slot keeps nothing");
+    azos_ipc::fastcall::shim_hold(slot, tid, 90 * MS);
+    assert_eq!(held_chain_soft(now, 0, slot, tid, next, true), Ok(90 * MS), "the sooner of the kept and the live ceiling binds");
+    azos_ipc::fastcall::shim_unhold_all();
+    assert_eq!(held_chain(now, 0, slot, tid, next), Ok(0), "the kept ceiling ended");
 }

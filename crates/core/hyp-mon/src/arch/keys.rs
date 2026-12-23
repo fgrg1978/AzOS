@@ -3,6 +3,7 @@
 //! Roots live in pages the kernel donated with `guard_pages`. After that, EL1 and EL0 cannot read the bytes. Derive returns the HKDF output and leaves the root.
 
 use azos_crypto::ct::secure_zero;
+use super::ops;
 use crate::state::HYP;
 use azos_hyp_api::{
     derive_req_addr_error, key_root_error, DeriveReq, DENIED, INVALID, INV_KEY_ROOTS, KEY_LEN, KEY_ROOTS, OK,
@@ -35,10 +36,10 @@ pub fn derive(slot: u64, req_pa: u64) -> Result<[u8; KEY_LEN], i64> {
         if derive_req_addr_error(req_pa, ram, hole, hole_end, g).is_some() {
             return Err(INVALID);
         }
-        // SAFETY: EL2 identity map covers RAM. The request is the kernel's
+        // SAFETY: both are plain bytes. The request is the kernel's
         // (8-aligned, in RAM, clear of the monitor and of guarded pages, checked above); the root is in guarded memory (checked when it was set).
         let (req, mut root): (DeriveReq, [u8; KEY_LEN]) = unsafe {
-            (core::ptr::read_volatile(req_pa as *const DeriveReq), core::ptr::read_volatile(root_pa as *const [u8; KEY_LEN]))
+            (ops::read_ram(req_pa), ops::read_ram(root_pa))
         };
         let out = super::kdf::derive(&root, &req);
         secure_zero(&mut root);

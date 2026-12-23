@@ -10,10 +10,10 @@
 
 // ── Flight ───────────────────────────────────────────────────────────────────
 
-/// Arm the flight controller and the ESCs (`flight arm`). Needs `WRITE` on
-/// the `flight` endpoint.
+/// Arm the flight controller and the ESCs (`flight arm`). `Unsupported` for a
+/// robot that is not a drone, `NotFound` with no stop pin read. Needs `WRITE` on the `flight` endpoint.
 pub const FLIGHT_OP_ARM: u64 = 1;
-/// Disarm (`flight disarm`). The same right as arming.
+/// Disarm (`flight disarm`); a drone in the air lands instead. The same right as arming.
 pub const FLIGHT_OP_DISARM: u64 = 2;
 
 // ── Behavior ─────────────────────────────────────────────────────────────────

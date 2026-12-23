@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Wheel 0 is the commander-exit ktest's, whose canary (`commander-exit-nostop-canary`) leaves it held.
 //! Only wheel 1 is read: a canary turns only its own test red. A free wheel also had duty 0 with 40 % published, so the wheels cannot tell held from free.
-//! **Canary**, by hand: make `control_command` return its arguments: `not ok`.
+//! **Canaries**, by hand, `not ok`: make `control_command` return its arguments; drop the `braked()` line of `rt_motor_task`.
 
 use azos_actuation::effect_gate::{Class, Effect, KIND_MOTOR};
 use azos_actuation::safe_state;
@@ -30,6 +30,19 @@ azos_ktest::ktest_late! {
 
         if azos_safety_core::rt_motor::control_command(HELD, MotorDir::Forward, 40) != (MotorDir::Coast, 0) {
             return Err("the control loop's write for a held wheel is not a coast at duty 0");
+        }
+
+        // A row that names the brake: the wheel is held there, the machine is not stopped, and the loop brakes again after a coast.
+        let stopped = azos_actuation::estop::estop_is_active();
+        if safe_state::arm(&e, 0, azos_syscall::motor_host::OP_BRAKE).is_none() {
+            return Err("the safe-state watch table is full");
+        }
+        safe_state::sweep(azos_time::now().saturating_add(1));
+        crate::ktest::wait("the held wheel never took its brake", || azos_robot::motor_state(HELD) == Some((MotorDir::Brake, 0)))?;
+        let _ = azos_robot::motor_set(HELD, MotorDir::Coast, 0);
+        crate::ktest::wait("the control loop left a braked wheel to roll", || azos_robot::motor_state(HELD) == Some((MotorDir::Brake, 0)))?;
+        if !stopped && azos_actuation::estop::estop_is_active() {
+            return Err("a brake row stopped the machine at its first miss");
         }
 
         Ok(())

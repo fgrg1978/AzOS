@@ -54,6 +54,8 @@ const WAKE_GROUP: [&str; 3] = ["domain", "wakes", "per_s"];
 const GOV: [&str; 5] = ["evals", "changes", "schedutil", "deadline_floor", "safety_floor"];
 const IDLE: [&str; 4] = ["by_slack", "by_history", "intercepts", "i3_violations"];
 const IDLE_PICK: [&str; IDLE_STATES] = ["s0", "s1", "s2", "s3"];
+/// Totals of the exit path since boot (`azos_sched::ExitCounts`).
+pub(crate) const EXITS: [&str; 5] = ["teardowns", "reuse_teardowns", "early_notices", "notice_drops", "notice_refusals"];
 const PACKET: [&str; 2] = ["delivered", "dropped"];
 const RX_DROPS: [&str; 3] = ["oversize", "ring_full", "truncated"];
 const ARP_TXQ: [&str; 4] = ["queued", "sent", "dropped_full", "expired"];
@@ -114,6 +116,7 @@ pub(crate) struct Snapshot {
     pub arp_txq: [u64; ARP_TXQ.len()],
     /// Per interface: `[mtu, attached, configured]`.
     pub iface: [[u64; 3]; IFACES_MAX],
+    pub bad_frees: u64,
     pub zones: [u64; ZONES.len()],
     pub zpool: [u64; ZPOOL.len()],
     pub by_rule: [u64; RULES_MAX],
@@ -157,6 +160,7 @@ impl Snapshot {
         rx_drops: [0; RX_DROPS.len()],
         arp_txq: [0; ARP_TXQ.len()],
         iface: [[0; 3]; IFACES_MAX],
+        bad_frees: 0,
         zones: [0; ZONES.len()],
         zpool: [0; ZPOOL.len()],
         by_rule: [0; RULES_MAX],
@@ -300,6 +304,7 @@ pub(crate) struct Metrics {
     rx_drops: [NodeId; RX_DROPS.len()],
     arp_txq: [NodeId; ARP_TXQ.len()],
     iface: [[NodeId; 3]; IFACES_MAX],
+    bad_frees: NodeId,
     zones: [NodeId; ZONES.len()],
     zpool: [NodeId; ZPOOL.len()],
     dec: DecisionIds,
@@ -372,6 +377,77 @@ impl DecisionIds {
     }
 }
 
+/// The record rings, in the order [`RecordDrops::publish`] takes their counts.
+pub(crate) const RECORD_RINGS: [&str; 4] = ["klog", "decision", "telemetry", "security"];
+
+/// `records_dropped/<ring>`: records whose producer found its slot held or taken. Admin region
+/// only: whoever floods a ring must not read there that a record of it was dropped.
+#[derive(Clone, Copy)]
+pub(crate) struct RecordDrops([NodeId; RECORD_RINGS.len()]);
+
+impl RecordDrops {
+    pub(crate) fn build(b: &mut Builder<'_, '_>, metrics: NodeId) -> Result<Self, Error> {
+        let mut ids = [NONE; RECORD_RINGS.len()];
+        let dir = b.dir(metrics, "records_dropped")?;
+        leaves(b, dir, &RECORD_RINGS, &mut ids)?;
+        Ok(RecordDrops(ids))
+    }
+
+    /// Write the counts; the writes that failed.
+    pub(crate) fn publish(&self, w: &Writer<'_>, dropped: [u64; RECORD_RINGS.len()]) -> u32 {
+        self.0.iter().zip(dropped).filter(|(id, v)| w.set_u64(**id, *v).is_err()).count() as u32
+    }
+}
+
+/// `exits/`: the exit path's totals ([`EXITS`]), every Domain's, so admin-only like [`DecisionIds`].
+pub(crate) struct ExitIds([NodeId; EXITS.len()]);
+
+impl ExitIds {
+    pub(crate) fn build(b: &mut Builder<'_, '_>, metrics: NodeId) -> Result<Self, Error> {
+        let dir = b.dir(metrics, "exits")?;
+        let mut ids = [NONE; EXITS.len()];
+        leaves(b, dir, &EXITS, &mut ids)?;
+        Ok(Self(ids))
+    }
+
+    /// Write `counts`, in [`EXITS`] order; the writes that failed.
+    pub(crate) fn publish(&self, w: &Writer<'_>, counts: &[u64; EXITS.len()]) -> u32 {
+        self.0.iter().zip(counts).filter(|(id, v)| w.set_u64(**id, **v).is_err()).count() as u32
+    }
+}
+
+const INTERRUPT_NAMES: [&str; 1] = ["ran_us"];
+const INTERRUPT_COLS: usize = 1 + INTERRUPT_NAMES.len();
+
+/// `interrupts/`: the time of the interrupts served for each Domain's lines, in the shape of `storage/dN`, and the kernel's own (`IRQ_TIME_CHARGE`).
+/// Admin-only: how often another Domain's input device interrupts is what its user types.
+pub(crate) struct InterruptIds {
+    kernel_us: NodeId,
+    unshown: NodeId,
+    groups: [[NodeId; INTERRUPT_COLS]; DOMAIN_GROUPS],
+}
+
+impl InterruptIds {
+    pub(crate) fn build(b: &mut Builder<'_, '_>, metrics: NodeId) -> Result<Self, Error> {
+        let dir = b.dir(metrics, "interrupts")?;
+        let mut ids = Self {
+            kernel_us: b.u64(dir, "kernel_us", 0)?, unshown: b.u64(dir, "unshown", 0)?, groups: [[NONE; INTERRUPT_COLS]; DOMAIN_GROUPS],
+        };
+        for (g, row) in ids.groups.iter_mut().enumerate() {
+            let d = b.dir(dir, &Num::name("d", g as u64))?;
+            row[0] = b.u64(d, "domain", 0)?;
+            leaves(b, d, &INTERRUPT_NAMES, &mut row[1..])?;
+        }
+        Ok(ids)
+    }
+
+    /// Write one refresh; the writes that failed.
+    pub(crate) fn publish(&self, w: &Writer<'_>, kernel_us: u64, unshown: u64, groups: &[[u64; INTERRUPT_COLS]; DOMAIN_GROUPS]) -> u32 {
+        let rows = self.groups.iter().flatten().zip(groups.iter().flatten());
+        [(&self.kernel_us, &kernel_us), (&self.unshown, &unshown)].into_iter().chain(rows).filter(|(id, v)| w.set_u64(**id, **v).is_err()).count() as u32
+    }
+}
+
 fn leaves(b: &mut Builder<'_, '_>, dir: NodeId, names: &[&str], out: &mut [NodeId]) -> Result<(), Error> {
     for (slot, name) in out.iter_mut().zip(names) {
         *slot = b.u64(dir, name, 0)?;
@@ -403,6 +479,7 @@ impl Metrics {
             rx_drops: [NONE; RX_DROPS.len()],
             arp_txq: [NONE; ARP_TXQ.len()],
             iface: [[NONE; 3]; IFACES_MAX],
+            bad_frees: NONE,
             zones: [NONE; ZONES.len()],
             zpool: [NONE; ZPOOL.len()],
             dec: DecisionIds::NONE,
@@ -460,6 +537,8 @@ impl Metrics {
             *slot = [b.u64(d, "mtu", 0)?, b.u64(d, "attached", 0)?, b.u64(d, "configured", 0)?];
         }
 
+        let mm = b.dir(root, "mm")?;
+        m.bad_frees = b.u64(mm, "bad_frees", 0)?;
         let mem = b.dir(root, "memory")?;
         let z = b.dir(mem, "zones")?;
         leaves(b, z, &ZONES, &mut m.zones)?;
@@ -563,6 +642,7 @@ impl Metrics {
                 put(*id, v);
             }
         }
+        put(self.bad_frees, s.bad_frees);
         for (id, v) in self.zones.iter().zip(s.zones) {
             put(*id, v);
         }
@@ -699,6 +779,15 @@ impl<const T: usize> SwitchTally<T> {
     }
 }
 
+/// What a walk finds at one record id.
+pub(crate) enum Found {
+    Rule(u8),
+    /// Its producer has not finished.
+    Writing,
+    /// Overwritten or dropped: it can never be read.
+    Gone,
+}
+
 /// Per-rule counts from records written since the previous walk.
 pub(crate) struct RuleTally {
     cursor: u64,
@@ -712,10 +801,10 @@ impl RuleTally {
         RuleTally { cursor: 0, counts: [0; RULES_MAX], unknown: 0, lost: 0 }
     }
 
-    /// Count `cursor+1..=total`. `None` still inside the ring: a writer holds it, so stop.
+    /// Count `cursor+1..=total`. Stop at one still being written inside the ring.
     /// The next refresh resumes, so a record is not counted twice and not skipped while it can appear.
-    /// `None` behind the ring is lost. At most `ring` records per call.
-    pub(crate) fn walk(&mut self, total: u64, ring: u64, rules: usize, mut get: impl FnMut(u64) -> Option<u8>) {
+    /// Behind the ring it is lost, as is one that is gone. At most `ring` records per call.
+    pub(crate) fn walk(&mut self, total: u64, ring: u64, rules: usize, mut get: impl FnMut(u64) -> Found) {
         // Anything older than the ring is already lost.
         let oldest = total.saturating_sub(ring.saturating_sub(1)).max(1);
         if self.cursor + 1 < oldest {
@@ -725,12 +814,12 @@ impl RuleTally {
         while self.cursor < total {
             let seq = self.cursor + 1;
             match get(seq) {
-                Some(rule) => match self.counts.get_mut(rule as usize) {
+                Found::Rule(rule) => match self.counts.get_mut(rule as usize) {
                     Some(c) if (rule as usize) < rules => *c += 1,
                     _ => self.unknown += 1,
                 },
-                None if seq >= oldest => return,
-                None => self.lost += 1,
+                Found::Writing if seq >= oldest => return,
+                Found::Writing | Found::Gone => self.lost += 1,
             }
             self.cursor = seq;
         }
@@ -841,6 +930,32 @@ mod kernel {
         wake_rate: WakeRate,
         /// `metrics/decisions` in the admin region ([`build_admin`]).
         admin_dec: Option<(DecisionIds, usize)>,
+        admin_drops: Option<RecordDrops>,
+        /// `metrics/exits` in the admin region.
+        exits: Option<ExitIds>,
+        /// `metrics/interrupts` in the admin region, and the Domains it shows.
+        interrupts: Option<InterruptIds>,
+        interrupted: DomainGroups,
+    }
+
+    /// The rings of [`RECORD_RINGS`].
+    const RECORD_SOURCES: [u8; RECORD_RINGS.len()] = [
+        azos_records::SOURCE_KLOG,
+        azos_records::SOURCE_DECISION,
+        azos_records::SOURCE_TELEMETRY,
+        azos_records::SOURCE_SECURITY,
+    ];
+
+    /// The rule of decision `seq` (ids start at 1). The payload is not copied.
+    fn decision_at(seq: u64) -> Found {
+        use azos_records::record::{Envelope, Read};
+        let Some(ring) = azos_records::reader(azos_records::SOURCE_DECISION) else { return Found::Writing };
+        let (mut c, mut env) = (seq - 1, Envelope::default());
+        match ring.read(&mut c, &mut env, &mut []) {
+            Read::Record => Found::Rule(env.kind as u8),
+            Read::Lost(_) | Read::Stale => Found::Gone,
+            Read::Pending | Read::Empty => Found::Writing,
+        }
     }
 
     const _: () = assert!(azos_limits::NR_CPUS as usize <= CPUS_MAX);
@@ -857,7 +972,8 @@ mod kernel {
     const W_PICKS: usize = W_IDLE + IDLE.len();
     const W_RX: usize = W_PICKS + IDLE_STATES;
     const W_ARP: usize = W_RX + RX_DROPS.len();
-    const WIDE: usize = W_ARP + ARP_TXQ.len();
+    const W_EXITS: usize = W_ARP + ARP_TXQ.len();
+    const WIDE: usize = W_EXITS + EXITS.len();
 
     /// A sleeping mutex: `gather` walks every task slot and both rings with interrupts enabled.
     /// Interrupt context does not take it.
@@ -898,13 +1014,17 @@ mod kernel {
     pub(crate) fn build_admin(b: &mut Builder<'_, '_>) -> Result<AdminWake, Error> {
         use azos_sched::wake_log;
         let wake = build_admin_wake(b, if wake_log::ENABLED { wake_log::ENTRIES } else { 0 })?;
-        if !PUBLIC_DECISIONS {
-            let metrics = b.dir(NodeId::ROOT, "metrics")?;
-            let rules = if azos_decision::ON { azos_decision::RULES.len() } else { 0 };
-            let dec = DecisionIds::build(b, metrics, rules, rule_name)?;
-            if let Some(st) = STATE.lock().as_mut() {
-                st.admin_dec = Some((dec, rules));
-            }
+        let metrics = b.dir(NodeId::ROOT, "metrics")?;
+        let drops = RecordDrops::build(b, metrics)?;
+        let exits = ExitIds::build(b, metrics)?;
+        let interrupts = if azos_limits::IRQ_TIME_CHARGE { Some(InterruptIds::build(b, metrics)?) } else { None };
+        let rules = if azos_decision::ON { azos_decision::RULES.len() } else { 0 };
+        let dec = if PUBLIC_DECISIONS { None } else { Some((DecisionIds::build(b, metrics, rules, rule_name)?, rules)) };
+        if let Some(st) = STATE.lock().as_mut() {
+            st.admin_drops = Some(drops);
+            st.admin_dec = dec;
+            st.exits = Some(exits);
+            st.interrupts = interrupts;
         }
         Ok(wake)
     }
@@ -913,9 +1033,23 @@ mod kernel {
     pub(crate) fn refresh_admin(w: &Writer<'_>, a: &AdminWake) -> u32 {
         use azos_sched::wake_log;
         let mut bad = 0;
-        if let Some(st) = STATE.lock().as_ref() {
-            if let Some((d, rules)) = &st.admin_dec {
-                bad += d.publish(w, &st.snap, *rules);
+        if let Some(State { admin_dec, admin_drops, exits, interrupts, interrupted, snap, wide, .. }) = STATE.lock().as_mut() {
+            if let Some((d, rules)) = admin_dec {
+                bad += d.publish(w, snap, *rules);
+            }
+            if let Some(ids) = exits {
+                let c = azos_sched::exit_counts();
+                let raw = [c.teardowns, c.reuse_teardowns, c.early_notices, c.notice_drops, c.notice_refusals];
+                bad += ids.publish(w, &core::array::from_fn(|i| wide.feed(W_EXITS + i, raw[i])));
+            }
+            if let Some(ids) = interrupts {
+                let (mut groups, mut unshown) = ([[0; INTERRUPT_COLS]; DOMAIN_GROUPS], 0);
+                let ran = |slot| azos_sched::domain::slot_irq_ticks(slot).map(|(key, [ticks])| (key, [ticks_to_us(ticks)]));
+                interrupted.pass(azos_sched::MAX_TASKS, ran, &mut groups, &mut unshown);
+                bad += ids.publish(w, ticks_to_us(azos_sched::scheduler::irq_time::kernel_ticks()), unshown, &groups);
+            }
+            if let Some(d) = admin_drops {
+                bad += d.publish(w, RECORD_SOURCES.map(|s| azos_records::reader(s).map_or(0, |r| r.lapped())));
             }
         }
         if !wake_log::ENABLED {
@@ -970,6 +1104,10 @@ mod kernel {
             woken: DomainGroups::new(),
             wake_rate: WakeRate::new(),
             admin_dec: None,
+            admin_drops: None,
+            exits: None,
+            interrupts: None,
+            interrupted: DomainGroups::new(),
         });
         Ok(())
     }
@@ -1002,9 +1140,7 @@ mod kernel {
         (snap.switches_voluntary, snap.switches_preempted) = switches.totals();
 
         if azos_decision::ON {
-            rules.walk(azos_decision::total(), azos_decision::ENTRIES as u64, sh.rules, |seq| {
-                azos_decision::get(seq).map(|r| r.rule)
-            });
+            rules.walk(azos_decision::total(), azos_decision::ENTRIES as u64, sh.rules, decision_at);
             snap.by_rule = rules.counts;
             snap.unknown_rule = rules.unknown;
             snap.lost = rules.lost;
@@ -1105,6 +1241,7 @@ mod kernel {
             };
         }
 
+        snap.bad_frees = azos_mm::pmm::bad_frees().0 as u64;
         for (i, z) in [azos_mm::zone::Zone::PageTable, azos_mm::zone::Zone::Ring].into_iter().enumerate() {
             let (free, total) = azos_mm::pmm::zone_pages(z);
             snap.zones[2 * i] = free as u64;

@@ -27,8 +27,6 @@ fn scheduled(root: &Path, scratch: &Path, newer: Option<&Path>) -> BTreeSet<Stri
         .arg(format!("AZOS_OUT={}", scratch.display()))
         .args([
             "tp_tag=",
-            "BUSYBOX_COMMIT=",
-            "BUSYBOX_URL=",
             "TOPOLOGY_PRIVKEY_PATH=",
             "TOPOLOGY_PUBKEY_PATH=",
         ]);
@@ -36,6 +34,7 @@ fn scheduled(root: &Path, scratch: &Path, newer: Option<&Path>) -> BTreeSet<Stri
         "KCONFIG_CONFIG",
         "RV_USER_KCONFIG",
         "AARCH64_USER_KCONFIG",
+            "AARCH64_KCONFIG",
         "X86_64_KCONFIG",
     ] {
         make.arg(format!("{config}={}/config", scratch.display()));

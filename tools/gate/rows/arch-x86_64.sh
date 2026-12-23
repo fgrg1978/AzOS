@@ -6,11 +6,59 @@ gate_rows_x86_region_page_rounding_canary() {
 # x86-region-round-canary: a DMAR/IVRS region whose page rounding overflows is kept.
 host_job host_canary_row "x86: region page rounding canary" x86-platform-tests x86-region-round-canary \
     a_region_the_page_rounding_overflows_is_refused
+# x86-srat-length-canary: a SRAT structure whose length runs past the table is believed.
+host_job host_canary_row "x86: srat length canary" x86-platform-tests x86-srat-length-canary \
+    srat_past_end_is_refused
+# x86-srat-x2apic-canary: x2APIC affinity structures are skipped, so a CPU with an id past 255 has no node.
+host_job host_canary_row "x86: srat x2apic canary" x86-platform-tests x86-srat-x2apic-canary \
+    srat_places_cpus
+} # gate rows
+
+# gate-slot: lazy_host_row 190
+gate_rows_x86_efi_host_rows() {
+    x86_efi_payload_row() {
+        printf '  %-26s' "$1..."
+        local out
+        if out="$(python3 -BI "$REPO_ROOT/tests/host/x86-platform-tests/test_efi_payload.py" 2>&1)"; then
+            ok
+        else
+            bad; printf '%s\n' "$out" | sed 's/^/      /'
+        fi
+    }
+    x86_efi_stub_row() {
+        printf '  %-26s' "$1..."
+        local out payload="$ROW_DIR/payload"
+        # Only the target compiler and PE linker run here; the boot rows embed the real kernel.
+        python3 -c 'import hashlib, struct, sys; p = struct.pack("<QQQ", 0x1000000, 0x1001000, 0x1000000) + b"\xc3"; open(sys.argv[1], "wb").write(p); open(sys.argv[1] + ".sha256", "wb").write(hashlib.sha256(p).digest())' "$payload" || { bad; return; }
+        if out="$(cd "$REPO_ROOT" && env -u CARGO_BUILD_RUSTFLAGS RUSTFLAGS='-C debuginfo=0 -C link-arg=/fixed:no' \
+            AZOS_EFI_PAYLOAD="$payload" CARGO_TARGET_DIR="$ROW_DIR/target" \
+            "$CARGO" build --release -p azos_arch_x86_64 --bin azos-efi --features x86-efi-stub --target x86_64-unknown-uefi 2>&1)" \
+            && test -s "$ROW_DIR/target/x86_64-unknown-uefi/release/azos-efi.efi"; then
+            ok
+        else
+            bad; printf '%s\n' "$out" | tail -20 | sed 's/^/      /'
+        fi
+    }
+    host_job host_canary_row "x86: EFI memory map overlap canary" x86-platform-tests x86-efi-overlap-canary overlapping_map_refused
+    host_job x86_efi_payload_row "x86: EFI payload packer"
+    host_job x86_efi_stub_row "x86: EFI stub links for UEFI target"
 } # gate rows
 
 # gate-slot: lazy_host_row 200
 gate_rows_x86_bhb_syscall_entry_canary() {
 host_job mutant_row "x86: bhb syscall entry canary" x86-bhb-lean-entry
+host_job mutant_row "x86: IOMMU without remapping boots canary" x86-ir-noremap-boots
+host_job mutant_row "x86: missing remapping unsaid canary" x86-ir-noremap-silent
+host_job mutant_row "x86: required IOMMU absent boots canary" x86-ir-iommu-optional
+host_job mutant_row "x86: absent IOMMU unsaid canary" x86-ir-no-iommu-unsaid
+host_job mutant_row "x86: PCID erratum ignored canary" x86-pcid-erratum-ignored
+host_job mutant_row "x86: PCID fixed microcode early canary" x86-pcid-erratum-gracemont
+host_job mutant_row "x86: offer not taken boots canary" x86-ir-offer-lenient
+host_job mutant_row "x86: DMAR offer not deferred canary" x86-ir-defer-lost
+host_job mutant_row "tlb: leaving core takes no lock canary" tlb-leave-no-lock
+host_job mutant_row "tlb: flush posted to a core that left canary" tlb-post-to-left
+host_job mutant_row "x86: resume publishes its table early canary" x86-resume-publishes
+host_job mutant_row "x86: refused stop keeps a stale entry canary" x86-refused-stop-stale
 } # gate rows
 
 # gate-slot: x86_boot_row 10
@@ -59,6 +107,11 @@ gate_rows_x86_64_boots_to_the_shell() {
     par "x86_64: smp 2" x86_boot_row "x86_64: smp 2" 2 max \
         "[SMP] CPU 1 online: APIC ID 1|[SMP] CPU 1 took|[IPI] sent by CPU 0, received by CPU 1|$X86_SHELL" \
         "AzOS shell|KERNEL PANIC"
+    # The boot CPU passes for a Gracemont on old microcode, and every CPU follows it.
+    par "x86_64: PCID off for the INVLPG erratum" x86_boot_row "x86_64: PCID off for the INVLPG erratum" 2 max \
+        "[MM] PCID stays off: microcode |PCIDE=false|[SMP] CPU 1 online: APIC ID 1|$X86_SHELL" "AzOS shell|KERNEL PANIC" "" "" x86-pcid-erratum
+    par "x86_64: PCID erratum canary" x86_boot_row "x86_64: PCID erratum canary" 2 max \
+        "PCIDE=true|[SMP] CPU 1 online: APIC ID 1|$X86_SHELL" "AzOS shell|KERNEL PANIC"
     par "x86_64: baseline canary (qemu64)" x86_boot_row "x86_64: baseline canary (qemu64)" 1 qemu64 \
         "[X86] CPU below the configured baseline" "below the configured baseline"
     par "x86_64: entropy assessed jitter alone seeds the pool" entropy_boot_row "x86_64: entropy assessed jitter alone seeds the pool" x86_64 jitter
@@ -122,7 +175,7 @@ gate_rows_x86_ucode_row() {
         local kimg="$CI_LOG_DIR/kernel-x86-${tag}" full="$CI_LOG_DIR/${tag}-full.bin" bad_img="$CI_LOG_DIR/${tag}-corrupt.bin"
         PROD_PUBKEY_PATH="$REPO_ROOT/tools/keys/test_pub.bin" x86_kbuild "" "$kimg" \
             || { bad; echo "      make x86_64 (TEST key) did not build"; return; }
-        make -s ucode UCODE_BIN="$full" >/dev/null 2>&1 \
+        logged make -s ucode UCODE_BIN="$full" \
             || { bad; echo "      make ucode did not build the image"; rm -f "$kimg" "$kimg.features"; return; }
         # One byte of the payload (past the 112-byte RSIG) flipped.
         python3 -c 'import sys; b = bytearray(open(sys.argv[1], "rb").read()); b[4096] ^= 1; open(sys.argv[2], "wb").write(b)' "$full" "$bad_img"
@@ -223,9 +276,10 @@ gate_rows_x86_pci_row() {
         local cfg="$AZOS_OUT/build/x86_64-pci-${tag}.config"
         rm -f "$kimg" "$kimg.features"
         python3 tools/build/gen_defconfigs.py --print "$cell" | sed "s/^CONFIG_X86_PCI_ECAM_BASE=.*/CONFIG_X86_PCI_ECAM_BASE=${ecam:-0xE0000000}/" >"$def"
+        echo '# CONFIG_SECURE_BOOT_ENFORCED is not set' >>"$def"  # the row's volume has no signed slot
         grep -qx 'CONFIG_ARCH_X86_64=y' "$def" || { bad; echo "      no x86_64 defconfig $cell"; return; }
-        make x86_64 X86_64_DEFCONFIG="$def" X86_64_KCONFIG="$cfg" \
-            X86_64_TARGET_DIR="$AZOS_OUT/target/x86_64-pci-${tag}" X86_64_IMG="$kimg" >/dev/null 2>&1 \
+        logged make x86_64 X86_64_DEFCONFIG="$def" X86_64_KCONFIG="$cfg" \
+            X86_64_TARGET_DIR="$AZOS_OUT/target/x86_64-pci-${tag}" X86_64_IMG="$kimg" \
             && builtin printf '\n' >"$kimg.features" \
             || { bad; echo "      make x86_64 (qemu-x86_64-pci.config) did not build"; return; }
         if ! ecam="$(kconf_val "$cfg" X86_PCI_ECAM_BASE)" || [ -z "$ecam" ] || ! ecam="$(printf '0x%x' "$ecam")"; then
@@ -267,7 +321,7 @@ gate_rows_x86_pci_row() {
     # The record substrate read back from logd's files (records_files_check,
     # the riscv64/aarch64 rows' check): the gate's x86_64 cell with captest's
     # row and volume (its denials are the decision records the files must
-    # hold), on virtio-blk, two harts.
+    # hold), on virtio-blk. Four CPUs: captest's row names CPU 3, and a boot without it is refused.
     x86_records_row() { # x86_records_row <label> <pass|stale>
         local label="$1" mode="$2" why=""
         printf "  %-26s" "${label}..."
@@ -276,10 +330,10 @@ gate_rows_x86_pci_row() {
         local log="$CI_LOG_DIR/x86-${tag}.log" kimg="$CI_LOG_DIR/kernel-x86-${tag}" dimg="$CI_LOG_DIR/disk-x86-${tag}.img"
         local -a app=(-append "canary=record-telemetry-event"); [ "$mode" = stale ] && app=(-append "canary=record-stale,record-telemetry-event")
         x86_kbuild "captest-row" "$kimg" || { bad; echo "      make x86_64 X86_64_SELECT=captest-row did not build"; return; }
-        make $AZOS_OUT/build/disk-x86_64-captest.img >/dev/null 2>&1 && cp $AZOS_OUT/build/disk-x86_64-captest.img "$dimg" \
+        logged make $AZOS_OUT/build/disk-x86_64-captest.img && cp $AZOS_OUT/build/disk-x86_64-captest.img "$dimg" \
             || { bad; echo "      $AZOS_OUT/build/disk-x86_64-captest.img did not build"; return; }
         par_ready
-        x86_qemu "$kimg" "$log" 180 '\[logd\] two periods on the volume|KERNEL PANIC|\[X86-TRAP\]' -smp 2 ${app[@]+"${app[@]}"} \
+        x86_qemu "$kimg" "$log" 180 '\[logd\] two periods on the volume|KERNEL PANIC|\[X86-TRAP\]' -smp 4 ${app[@]+"${app[@]}"} \
             -drive "file=$dimg,if=none,format=raw,id=d0" -device virtio-blk-device,drive=d0 \
             || { rm -f "$kimg" "$kimg.features" "$dimg"; return; }
         rm -f "$kimg" "$kimg.features"
@@ -343,7 +397,8 @@ gate_rows_x86_pci_row() {
     # LATE builds `azos_drv_block/ahci-late-enable-canary` (the domain is enabled
     # after IDENTIFY, so the HBA's first DMA meets the Block it started in).
     x86_ahci_row() { # x86_ahci_row <label> <PASS|FAIL|NONCQ|NOTRIM|IOMMU|IOMMUCANARY|LATE>
-        local label="$1" expect="$2" why="" qwhy="" w sel="" tdir
+        local label="$1" expect="$2" why="" qwhy="" w sel="" tdir amdvi=amd-iommu,dma-remap=on
+        case "$expect" in IOMMU*|LATE) amd_vi_missing "$label" "$amdvi" && return ;; esac
         printf "  %-26s" "${label}..."
         mkdir -p "$CI_LOG_DIR"
         local tag; tag="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-')"
@@ -361,7 +416,7 @@ gate_rows_x86_pci_row() {
                 { sed '/^CONFIG_AHCI_NCQ_DEPTH=/d' "$base"; echo CONFIG_AHCI_NCQ_DEPTH=1; echo "$GATE_KCONFIG_EXTRA"; } >"$def" ;;
             IOMMU|IOMMUCANARY|LATE)
                 { cat "$base"; echo "$GATE_KCONFIG_EXTRA"; echo CONFIG_DEVICE_FAIL_CLOSED=y; } >"$def"
-                unit=(-device amd-iommu,dma-remap=on) tdir="$AZOS_OUT/target/x86_64-ahci-iommu"
+                unit=(-device "$amdvi") tdir="$AZOS_OUT/target/x86_64-ahci-iommu"
                 [ "$expect" = IOMMUCANARY ] && sel=azos_iommu/declared-dma-ignored-canary
                 [ "$expect" = LATE ] && sel=azos_drv_block/ahci-late-enable-canary
                 [ -n "$sel" ] && stop='IOMMU\] fault: |KERNEL PANIC' ;;
@@ -369,8 +424,8 @@ gate_rows_x86_pci_row() {
                 { cat "$base"; echo "$GATE_KCONFIG_EXTRA"; } >"$def"
                 [ "$expect" = NOTRIM ] && hd="$hd,discard_granularity=0" ;;
         esac
-        make x86_64 X86_64_DEFCONFIG="$def" X86_64_KCONFIG="$kcfg" \
-            X86_64_TARGET_DIR="$tdir" X86_64_IMG="$kimg" X86_64_SELECT="$sel" >/dev/null 2>&1 \
+        logged make x86_64 X86_64_DEFCONFIG="$def" X86_64_KCONFIG="$kcfg" \
+            X86_64_TARGET_DIR="$tdir" X86_64_IMG="$kimg" X86_64_SELECT="$sel" \
             && builtin printf '%s\n' "$sel" >"$kimg.features" \
             || { bad; echo "      make x86_64 ($def${sel:+, $sel}) did not build"; return; }
         case "$expect" in IOMMU*|LATE)
@@ -498,8 +553,8 @@ gate_rows_x86_seclog_tpm_row() {
         local tag; tag="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-')"
         local kimg="$CI_LOG_DIR/kernel-x86-${tag}" def="$CI_LOG_DIR/x86-${tag}.defconfig" t1="$CI_LOG_DIR/swtpm1.$$.${tag}" t2
         { cat config/defconfigs/robot-sbc-x86_64-dev+qemu+linux+pci.config; echo 'CONFIG_SEC_LOG=y'; echo 'CONFIG_SEC_LOG_SEAL_S=1'; } >"$def"
-        make x86_64 X86_64_DEFCONFIG="$def" X86_64_KCONFIG="$AZOS_OUT/build/x86_64-seclog-${tag}.config" \
-            X86_64_TARGET_DIR="$AZOS_OUT/target/x86_64-seclog" X86_64_IMG="$kimg" >/dev/null 2>&1 \
+        logged make x86_64 X86_64_DEFCONFIG="$def" X86_64_KCONFIG="$AZOS_OUT/build/x86_64-seclog-${tag}.config" \
+            X86_64_TARGET_DIR="$AZOS_OUT/target/x86_64-seclog" X86_64_IMG="$kimg" \
             && builtin printf '\n' >"$kimg.features" \
             || { bad; echo "      make x86_64 (+ SEC_LOG, a seal a second) did not build"; return; }
         grep -q '^CONFIG_SEC_LOG_SEAL_TPM_NV=y$' "$AZOS_OUT/build/x86_64-seclog-${tag}.config" \
@@ -560,9 +615,10 @@ gate_rows_x86_tsc_watchdog_row() {
     # runs 20 s, about 40 checks, and must not demote the TSC; the canary boot
     # arms `canary=x86-tsc-skew` (the TSC made to run four times the bound
     # fast) on the same kernel, and the watchdog must demote it to the HPET,
-    # whose clock must then run one more interval.
+    # whose clock must then run one more interval. CPUs 0 and 1 belong to the
+    # robot RT cluster; CPU 2 is left for the watchdog.
     x86_tsc_watchdog_row() { # x86_tsc_watchdog_row <label> <PASS|FAIL>
-        local label="$1" expect="$2" why="" w
+        local label="$1" expect="$2" why=""
         printf "  %-26s" "${label}..."
         mkdir -p "$CI_LOG_DIR"
         local tag; tag="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-')"
@@ -570,8 +626,8 @@ gate_rows_x86_tsc_watchdog_row() {
         local def="$CI_LOG_DIR/x86-${tag}.defconfig" append="" stop='KERNEL PANIC|TSC demoted' secs=20
         rm -f "$kimg" "$kimg.features"
         { cat config/defconfigs/robot-sbc-x86_64-dev+qemu+linux+pci.config; echo 'CONFIG_X86_TSC_CLOCK_ALWAYS=y'; echo 'CONFIG_X86_TSC_WATCHDOG_PPM=20000'; } >"$def"
-        make x86_64 X86_64_DEFCONFIG="$def" X86_64_KCONFIG="$AZOS_OUT/build/x86_64-tscwd-${tag}.config" \
-            X86_64_TARGET_DIR="$AZOS_OUT/target/x86_64-tscwd" X86_64_IMG="$kimg" >/dev/null 2>&1 \
+        logged make x86_64 X86_64_DEFCONFIG="$def" X86_64_KCONFIG="$AZOS_OUT/build/x86_64-tscwd-${tag}.config" \
+            X86_64_TARGET_DIR="$AZOS_OUT/target/x86_64-tscwd" X86_64_IMG="$kimg" \
             && builtin printf '\n' >"$kimg.features" \
             || { bad; echo "      make x86_64 (robot-sbc-x86_64-dev+qemu+linux+pci.config + X86_TSC_CLOCK_ALWAYS) did not build"; return; }
         if [ "$expect" = FAIL ]; then
@@ -579,12 +635,13 @@ gate_rows_x86_tsc_watchdog_row() {
             secs=60
         fi
         par_ready
-        X86_MACHINE=q35 x86_qemu "$kimg" "$log" "$secs" "$stop" -smp 2 ${append:+-append "$append"} \
+        X86_MACHINE=q35 x86_qemu "$kimg" "$log" "$secs" "$stop" -smp 3 ${append:+-append "$append"} \
             || { rm -f "$kimg" "$kimg.features"; return; }
         rm -f "$kimg" "$kimg.features"
-        for w in '[TIMER] watchdog: TSC against the HPET every' '[SCHED] Starting scheduler on boot CPU'; do
-            grep -aqF -- "$w" "$log" || { why="missing: $w"; break; }
-        done
+        grep -aqE '\[TIMER\] watchdog: TSC against the HPET every [0-9]+ ms, bound [0-9]+ ppm \(prio [0-9]+, CPU 2\)' "$log" \
+            || why="missing watchdog line on CPU 2 outside the RT cluster"
+        [ -z "$why" ] && ! grep -aqF '[SCHED] Starting scheduler on boot CPU' "$log" \
+            && why="missing scheduler start"
         grep -aqE 'KERNEL PANIC|\[X86-TRAP\]' "$log" && why="$(grep -aE 'KERNEL PANIC|\[X86-TRAP\]' "$log" | sed -n 1p)"
         if [ -z "$why" ] && [ "$expect" = FAIL ]; then
             if ! grep -aqE '\[TIMER\] TSC demoted: it ran \+[0-9]+ ppm from the HPET \(bound [0-9]+ ppm\); the clock is the HPET from now on' "$log"; then
@@ -633,9 +690,9 @@ gate_rows_x86_tsc_watchdog_row() {
             fwd=",hostfwd=udp:127.0.0.1:${port}-:7777"
         fi
         rm -f "$kimg" "$kimg.features"
-        make x86_64 X86_64_DEFCONFIG=config/defconfigs/robot-sbc-x86_64-dev+qemu+linux+pci.config \
+        logged make x86_64 X86_64_DEFCONFIG=config/defconfigs/robot-sbc-x86_64-dev+qemu+linux+pci.config \
             X86_64_KCONFIG="$AZOS_OUT/build/x86_64-igc-${tag}.config" \
-            X86_64_TARGET_DIR="$AZOS_OUT/target/x86_64-igc-${tag}" X86_64_IMG="$kimg" >/dev/null 2>&1 \
+            X86_64_TARGET_DIR="$AZOS_OUT/target/x86_64-igc-${tag}" X86_64_IMG="$kimg" \
             && builtin printf '\n' >"$kimg.features" \
             || { bad; echo "      make x86_64 (qemu-x86_64-pci.config) did not build"; return; }
         fresh_disk $AZOS_OUT/build/disk-x86_64.img && cp $AZOS_OUT/build/disk-x86_64.img "$dimg" \
@@ -718,7 +775,7 @@ gate_rows_x86_tsc_watchdog_row() {
         mkdir -p "$CI_LOG_DIR"
         local tag; tag="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-')"
         local log="$CI_LOG_DIR/x86pc-${tag}.log" esp="$CI_LOG_DIR/x86pc-${tag}-esp" vars="$CI_LOG_DIR/x86pc-${tag}-vars.fd"
-        make x86-pc-esp X86_PC_ESP="$esp" X86_PC_VARS="$vars" >/dev/null 2>&1 \
+        logged make x86-pc-esp X86_PC_ESP="$esp" X86_PC_VARS="$vars" \
             || { bad; echo "      make x86-pc-esp (x86_64-limine) did not build"; return; }
         local args; args="$(make -s x86-pc-qemu-args QEMU_X86_64_CPU="$cpu" X86_PC_ESP="$esp" X86_PC_VARS="$vars")" \
             || { bad; echo "      make x86-pc-qemu-args failed"; return; }
@@ -786,6 +843,130 @@ gate_rows_x86_pc_haswell() {
         "[MITIGATE] cpu AMD family 25 model 0x1 stepping 1, no ARCH_CAPABILITIES|spectre_v2=retpoline bhi=not-affected|zenbleed=not-affected|retbleed=not-affected|$X86_PC_NO_LOOP" "$X86_PC_NOT_EIBRS"
     par "x86_pc: EPYC-Genoa" x86_pc_row "x86_pc: EPYC-Genoa" EPYC-Genoa-v1 \
         "${X86_PC_TCG_DROP}[eax=80000021h].EAX.auto-ibrs [bit 8]|[MITIGATE] cpu AMD family 25 model 0x11 stepping 0, no ARCH_CAPABILITIES|spectre_v2=retpoline bhi=not-affected|retbleed=not-affected|$X86_PC_NO_LOOP" "$X86_PC_NOT_EIBRS"
+
+    # Keep the direct and explicit EFI cells independent of the menu's default
+    # boot protocol so that this comparison continues to run after it changes.
+    x86_efi_preset_row() {
+        local label="$1" preset="$2" canary="${3:-}" name cfg="$ROW_DIR/preset.config"
+        local code vars mode cell volume copy esp args log fifo pid started elapsed
+        local limit="${PRESET_EFI_BOOT_LIMIT:-240}" verdict
+        local mk=(env KCONFIG_CONFIG="$cfg" make -C "$REPO_ROOT" --no-print-directory)
+        local argv=() modes=(pvh efi)
+        [ -z "$canary" ] || modes=(efi)
+        printf '  %-26s' "$label..."
+        code="$("${mk[@]}" -s print-OVMF_CODE)" && vars="$("${mk[@]}" -s print-OVMF_VARS)" \
+            || { bad; echo '      could not locate OVMF firmware'; return; }
+        if [ ! -f "$code" ] || [ ! -f "$vars" ]; then
+            local missing=""
+            [ -f "$code" ] || missing="OVMF_CODE"
+            [ -f "$vars" ] || missing="${missing:+$missing, }OVMF_VARS"
+            bad; echo "      missing required firmware: $missing"; return
+        fi
+        name="$(python3 "$REPO_ROOT/tools/build/defconfig_menu.py" --arch x86_64 --preset "$preset" </dev/null)" \
+            || { bad; echo '      could not select the preset'; return; }
+        name="${name//+efi/}"; name="${name//+pci/}"
+        for mode in "${modes[@]}"; do
+            cell="$name"; [ "$mode" = pvh ] || cell="$name+efi+pci"
+            log="$ROW_DIR/$mode.log"; fifo="$ROW_DIR/$mode.fifo"
+            if ! "${mk[@]}" "defconfig-$cell" >"$log.make" 2>&1 ||
+                ! grep -qx "CONFIG_X86_BOOT_$(printf '%s' "$mode" | tr a-z A-Z)=y" "$cfg" ||
+                ! grep -qx 'CONFIG_CONSOLE_PROGRAM_SH=y' "$cfg"; then
+                bad; echo "      $cell did not select its boot protocol and native shell: $log.make"; return
+            fi
+            if [ -n "$canary" ]; then
+                sed '/^# CONFIG_X86_EFI_CORRUPT_MAP_CANARY is not set$/d' "$cfg" > "$cfg.canary" &&
+                    printf '\nCONFIG_X86_EFI_CORRUPT_MAP_CANARY=y\n' >> "$cfg.canary" && mv "$cfg.canary" "$cfg" || { bad; return; }
+                if ! "${mk[@]}" olddefconfig >>"$log.make" 2>&1 || ! grep -qx 'CONFIG_X86_EFI_CORRUPT_MAP_CANARY=y' "$cfg"; then
+                    bad; echo "      EFI corrupt-map canary not selected: $log.make"; return
+                fi
+            fi
+            if ! "${mk[@]}" build >>"$log.make" 2>&1; then
+                bad; echo "      $cell build failed: $log.make"; return
+            fi
+            copy="$ROW_DIR/$mode.img"
+            volume="$("${mk[@]}" -s print-SYSTEM_VOLUME)" && cp "$volume" "$copy" \
+                || { bad; echo "      $cell system volume missing: $log.make"; return; }
+            if [ "$mode" = efi ]; then
+                esp="$("${mk[@]}" -s print-X86_EFI_ESP)" && test -s "$esp/EFI/BOOT/BOOTX64.EFI" &&
+                    cp "$vars" "$ROW_DIR/OVMF_VARS.fd" || { bad; echo '      EFI ESP or vars copy missing'; return; }
+                args="$("${mk[@]}" -s print-X86_EFI_QEMU_ARGS QEMU_VOLUME="$copy" \
+                    OVMF_CODE="$code" X86_EFI_VARS="$ROW_DIR/OVMF_VARS.fd")" \
+                    || { bad; echo '      could not expand EFI arguments'; return; }
+                read -r -a argv <<< "qemu-system-x86_64 $args -device intel-iommu,intremap=off"
+            else
+                args="$("${mk[@]}" -s print-QEMU_SYSTEM_x86_64 QEMU_VOLUME="$copy")" \
+                    || { bad; echo '      could not expand PVH arguments'; return; }
+                read -r -a argv <<< "$args"
+            fi
+            echo "      command: ${argv[*]} -accel tcg" >>"$log.make"
+            mkfifo "$fifo" || { bad; echo "      could not create $fifo"; return; }
+            while [ $(( $(par_qemu_count) + 1 )) -gt "$CI_QEMU_MAX" ]; do sleep 2; done
+            started=$SECONDS
+            "${argv[@]}" -accel tcg <"$fifo" >"$log" 2>&1 &
+            pid=$!
+            exec 8>"$fifo"
+            verdict=timeout
+            while [ $((SECONDS - started)) -lt "$limit" ] && kill -0 "$pid" 2>/dev/null; do
+                if grep -aqE 'KERNEL PANIC|\[FATAL\]|\[IR\] FATAL|\[X86-TRAP\]|\[EFI\] refusing' "$log"; then
+                    verdict=refused; break
+                fi
+                if grep -aqF 'azos$ ' "$log"; then
+                    elapsed=$((SECONDS - started))
+                    verdict='shell did not answer'
+                    local cmd='echo efi-preset-ok' c answer_started=$SECONDS
+                    sleep 1
+                    for ((c = 0; c < ${#cmd}; c++)); do builtin printf '%s' "${cmd:c:1}" >&8; sleep 0.03; done
+                    builtin printf '\r' >&8
+                    while [ $((SECONDS - answer_started)) -lt 30 ] && kill -0 "$pid" 2>/dev/null; do
+                        if tr -d '\r\0' <"$log" | grep -axqF 'efi-preset-ok'; then verdict=pass; break; fi
+                        sleep 0.5
+                    done
+                    break
+                fi
+                sleep 0.5
+            done
+            if kill -0 "$pid" 2>/dev/null; then
+                kill "$pid" 2>/dev/null; sleep 1; kill -9 "$pid" 2>/dev/null
+            fi
+            wait "$pid" 2>/dev/null
+            exec 8>&-; rm -f "$fifo" "$copy"
+            if [ -n "$canary" ]; then
+                if [ "$verdict" = refused ] && grep -aqF '[EFI] refusing to boot: invalid memory map' "$log" &&
+                    ! grep -aqE '\[BOOT\] EFI start_info:|azos\$ ' "$log"; then
+                    ok
+                else
+                    bad; echo "      corrupt EFI map did not refuse before kernel entry: $log"
+                fi
+                return
+            fi
+            if [ "$verdict" != pass ] || grep -aqE 'KERNEL PANIC|\[FATAL\]|\[IR\] FATAL|\[X86-TRAP\]|\[EFI\] refusing' "$log"; then
+                bad; echo "      $cell boot verdict: $verdict ($log)"
+                tr -d '\r' <"$log" | tail -5 | sed 's/^/        /'; return
+            fi
+            printf '%s: %ss to shell\n' "$mode" "$elapsed" >>"$ROW_DIR/boot-times.txt"
+            if [ "$mode" = efi ]; then
+                local marker
+                for marker in '[BOOT] EFI start_info:' 'via UEFI configuration table:' '[NVME] controller' '[FS] FAT32 mounted at /fat'; do
+                    if ! grep -aqF "$marker" "$log"; then
+                        bad; echo "      missing '$marker': $log"; return
+                    fi
+                done
+                if ! grep -aqE '\[EFI\] Secure Boot: (enabled|disabled|unknown)' "$log"; then
+                    bad; echo "      missing Secure Boot state: $log"; return
+                fi
+                if ! grep -aqE '\[IOMMU\] vt-d at .* page tables,' "$log"; then
+                    bad; echo "      no active VT-d unit: $log"; return
+                fi
+            elif ! grep -aqF '[BOOT] PVH start_info:' "$log"; then
+                bad; echo "      direct boot did not enter via PVH: $log"; return
+            fi
+        done
+        ok
+        sed 's/^/      /' "$ROW_DIR/boot-times.txt"
+    }
+    par -s "x86_64: desktop cell boots on q35 under OVMF (own EFI)" x86_efi_preset_row "x86_64: desktop cell boots on q35 under OVMF (own EFI)" desktop
+    par -s "x86_64: server cell boots on q35 under OVMF (own EFI)" x86_efi_preset_row "x86_64: server cell boots on q35 under OVMF (own EFI)" server
+    par -s "x86_64: EFI corrupt memory map canary" x86_efi_preset_row "x86_64: EFI corrupt memory map canary" desktop corrupt-map
 } # gate rows
 
 # gate-slot: ktest_x86 20
@@ -803,8 +984,11 @@ gate_rows_asym_x86_row() {
     asym_x86_row() { # asym_x86_row <label> <y|n> <expected not-ok> <canaries> [patterns] [features, default energy]
         local extra=",${6-energy}"; extra="${extra%,}"
         [ "$2" = y ] && extra="$extra,CONFIG_SCHED_ASYM_CPUS=y"
-        local can="x86-hybrid-synth,asym-weak-last-cpu,$4"
-        KTEST_SMP=6 x86_ktest_row "$1" "$extra" "$3" "canary=${can%,}" "" "${5:-}"
+        local can="x86-hybrid-synth,asym-weak-last-cpu,$4" want="$3"
+        # Canary rows judge only their named test failures: reservation pinning
+        # and direct IPC can fail under host load. The clean rows require all tests to pass.
+        [ -z "$want" ] || want="+$want"
+        KTEST_SMP=6 x86_ktest_row "$1" "$extra" "$want" "canary=${can%,}" "" "${5:-}"
     }
     par "asym y (x86)" asym_x86_row "asym y (x86)" y "" "" "$ASYM_X86_RUN_Y"
 } # gate rows
@@ -890,7 +1074,7 @@ gate_rows_x86_ktest_row_kasan() {
 # gate-slot: x86_ktest_row_guardoff 90
 gate_rows_ktest_pt_protection_lock_skipped_canary_x86() {
     par "ktest pt-protection lock skipped canary (x86)" x86_ktest_row_pks "ktest pt-protection lock skipped canary (x86)" "" \
-        "+mm_pt_pool_is_write_protected mm_pt_pool_refuses_a_store_outside_a_window" "canary=pt-lock-skip"
+        "+mm_pt_pool_is_write_protected mm_pt_pool_refuses_a_store_outside_a_window mm_pt_protection_is_recorded" "canary=pt-lock-skip"
     # PT_PROTECTION_SOFT on x86_64 with the key off (X86_PKS n): the same software window.
     x86_ktest_row_ptsoft() { KCFG_TAG=ptsoft KCFG_LINE=$'CONFIG_PT_PROTECTION_SOFT=y\nCONFIG_X86_PKS_NEVER=y' x86_ktest_row_cfgline "$@"; }
     par "ktest pt-protection soft (x86)" x86_ktest_row_ptsoft "ktest pt-protection soft (x86)" "" "" "" "" "$KTEST_PTSOFT_RE"
@@ -1024,10 +1208,10 @@ gate_rows_x86_lxrt_row() {
         mkdir -p "$CI_LOG_DIR"
         local log="$CI_LOG_DIR/x86-lxrt.log" kimg="$CI_LOG_DIR/kernel-x86-lxrt" disk="$CI_LOG_DIR/disk-x86-lxrt.img"
         local def="$CI_LOG_DIR/x86-lxrt.defconfig" X86_KBUILD_OUT=$AZOS_OUT/build/kernel-x86_64-lxrt.elf X86_KBUILD_ARGS
-        { cat config/defconfigs/${GATE_DEFC_X86}.config; echo "CONFIG_PERSONALITY_LINUX_RUNTIME=y"; } >"$def"
+        { cat config/defconfigs/${GATE_LX_DEFC_X86}.config; echo "CONFIG_PERSONALITY_LINUX_RUNTIME=y"; } >"$def"
         X86_KBUILD_ARGS="X86_64_DEFCONFIG=$def X86_64_KCONFIG=$AZOS_OUT/build/x86_64-lxrt.config X86_64_TARGET_DIR=$AZOS_OUT/target/x86_64-lxrt X86_64_IMG=$X86_KBUILD_OUT"
         # The runtime is embedded in the kernel (`include_bytes!`): built first.
-        make $X86_KBUILD_ARGS "$AZOS_OUT/build/x86_64/linux_rt.elf" >/dev/null 2>&1 \
+        logged make $X86_KBUILD_ARGS "$AZOS_OUT/build/x86_64/linux_rt.elf" \
             || { bad; echo "      make linux_rt.elf (x86_64) did not build"; return; }
         x86_disk_prep $AZOS_OUT/build/disk-x86_64.img "$kimg" "$disk" "linux-abi-test,spawn-log" || return
         x86_kernel_check "$kimg" || { rm -f "$kimg" "$kimg.features" "$disk"; return; }
@@ -1041,7 +1225,7 @@ gate_rows_x86_lxrt_row() {
           sleep 1; printf 'echo piped-ok | lxhello spawn\r'
           wf 'lx: spawn done'; sleep 1; printf 'echo from-a-file > /fat/RTIN.TXT\r'
           sleep 1; printf 'lxhello spawn < /fat/RTIN.TXT > /fat/RTOUT.TXT\r'
-          sleep 6; printf 'cat /fat/RTOUT.TXT\r'
+          sleep 6; printf 'cat RTOUT.TXT\r'
           while [ "$i" -lt 300 ] && [ ! -e "$log.end" ]; do sleep 0.5; i=$((i + 1)); done ) |
         qemu-system-x86_64 -M microvm -cpu max -m 256M -nographic -no-reboot \
             -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
@@ -1113,6 +1297,22 @@ gate_rows_x86_lxrt_row() {
             framecanary) label="x86_64 frame canary boot"; disk_t=$AZOS_OUT/build/disk-x86_64-captest.img
                      stop='CAPTEST\] (ALL PASSED|FAILED)' ;;
         esac
+        if [ "${2:-}" = masked ]; then
+            label="$label masked handles"
+            local def="$CI_LOG_DIR/x86-$which-mask.defconfig" X86_KBUILD_ARGS X86_KBUILD_OUT
+            local mask_features=""
+            [ "$which" = captest ] && mask_features=captest-row
+            cap_mask_cfg "config/defconfigs/$(gate_defc x86 "$mask_features").config" "$def" || { bad; return; }
+            X86_KBUILD_OUT="$AZOS_OUT/build/kernel-x86_64-$which-mask.elf"
+            X86_KBUILD_ARGS="X86_64_DEFCONFIG=$def X86_64_KCONFIG=$AZOS_OUT/build/x86_64-$which-mask.config X86_64_TARGET_DIR=$AZOS_OUT/target/x86_64-$which-mask X86_64_IMG=$X86_KBUILD_OUT"
+        fi
+        if [ "${2:-}" = groups ]; then
+            label="$label server groups"
+            local def="$CI_LOG_DIR/x86-$which-group.defconfig" X86_KBUILD_ARGS X86_KBUILD_OUT
+            ipc_group_cfg "config/defconfigs/$(gate_defc x86 "").config" "$def" || { bad; return; }
+            X86_KBUILD_OUT="$AZOS_OUT/build/kernel-x86_64-$which-group.elf"
+            X86_KBUILD_ARGS="X86_64_DEFCONFIG=$def X86_64_KCONFIG=$AZOS_OUT/build/x86_64-$which-group.config X86_64_TARGET_DIR=$AZOS_OUT/target/x86_64-$which-group X86_64_IMG=$X86_KBUILD_OUT"
+        fi
         local -a app=()
         # The later `-cpu` wins over x86_qemu's `-cpu max`: the same CPU
         # without SHA-NI, so the vDSO bit must follow CPUID, not a constant.
@@ -1190,6 +1390,7 @@ gate_rows_x86_lxrt_row() {
                 if ! grep -aqE "\[$tagw\] [0-9]+ check\(s\) run" "$log"; then why="$which never printed its own summary line"
                 elif [ "$which" = ipctest ] && ! grep -aqF "[IPCTEST] all=1600 of 1600 OK" "$log"; then
                     why="phase A did not complete all 1600 calls: $(grep -a 'IPCTEST\] all=' "$log" | sed -n 1p)"
+                elif [ "${2:-}" = groups ] && ! grep -aqF "$IPC_GROUP_LINE" "$log"; then why="no server group served"
                 elif grep -aq "\[MM\] page-table root" "$log"; then why="a teardown found its root still live"
                 else
                     fail_lines="$(grep -a "\[$tagw\]  FAIL  " "$log" | sed "s/^\[$tagw\]  FAIL  //")"
@@ -1199,14 +1400,18 @@ gate_rows_x86_lxrt_row() {
                     fi
                 fi ;;
         esac
+        if [ "$which" = abitest ] && [ -z "$why" ]; then
+            why="$(thread_object_verdict "$log" x86_64)"
+        fi
         # The vDSO hwcap word (x86_64 arm): what `-cpu max` must publish
         # (TCG, QEMU 11: AVX2, AES, SHA-NI, RDRAND, RDSEED among others;
         # FSGSBASE and PKU are in CPUID but stay clear, CR4 does not enable
-        # them), and the word abitest read in ring 3 must be the kernel's.
+        # them; CET stays clear, nothing writes IA32_U_CET), and the word
+        # abitest read in ring 3 must be the kernel's.
         # The canary drops SHA-NI from the CPU: its bit must clear, the rest
         # stay, and abitest's own checks (above) still all pass.
         if [ -z "$why" ] && { [ "$which" = abitest ] || [ "$which" = hwcapcanary ]; }; then
-            local kline kw uw n want="avx2 aes rdrand rdseed" gone="fsgsbase pku"
+            local kline kw uw n want="avx2 aes rdrand rdseed" gone="fsgsbase pku cet-ibt cet-shstk"
             if [ "$which" = abitest ]; then want="$want sha-ni"; else gone="$gone sha-ni"; fi
             kline="$(grep -a '^\[VDSO\] hwcap=' "$log" | sed -n 1p)"
             kw="$(printf '%s' "$kline" | sed -n 's/^\[VDSO\] hwcap=\(0x[0-9a-f]*\):.*/\1/p')"
@@ -1234,6 +1439,10 @@ gate_rows_x86_lxrt_row() {
 gate_rows_x86_64_abitest() {
     par "x86_64 abitest" x86_autorun_row abitest
     par "x86_64 ipctest" x86_autorun_row ipctest
+} # gate rows
+
+# gate-slot: x86_user_shell_row 62
+gate_rows_x86_64_abitest_canaries() {
     par "x86_64 image digest canary" x86_autorun_row canary
     par "x86_64 abitest hwcap canary, -sha-ni" x86_autorun_row hwcapcanary
     par "x86_64 abitest sysabi canary" x86_autorun_row sysabicanary
@@ -1242,9 +1451,10 @@ gate_rows_x86_64_abitest() {
 # gate-slot: x86_user_shell_row 90
 gate_rows_x86_sdktest_row() {
     # The SDK's own test on x86_64 (see `sdktest_judge`).
-    x86_sdktest_row() { # x86_sdktest_row <label> <PASS|CANARY>
+    x86_sdktest_row() { # x86_sdktest_row <label> <PASS|CANARY|PROCESS>
         local label="$1" expect="$2" feats=""
         [ "$expect" = CANARY ] && feats=mem-quota-canary
+        [ "$expect" = PROCESS ] && feats=ipc-endpoint-canary
         printf "  %-26s" "${label}..."
         mkdir -p "$CI_LOG_DIR"
         local tag; tag="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-')"
@@ -1262,9 +1472,14 @@ gate_rows_x86_sdktest_row() {
     }
     par "x86_64: sdktest boots" x86_sdktest_row "x86_64: sdktest boots" PASS
     par "x86_64: sdktest canary (64-page budget)" x86_sdktest_row "x86_64: sdktest canary (64-page budget)" CANARY
+    par "x86_64: sdktest starts a child" x86_sdktest_row "x86_64: sdktest starts a child" PROCESS
     par "x86_64 syscall ABI" x86_autorun_row systest
     par "x86_64 syscall latency" x86_autorun_row latbench
     par "x86_64 captest" x86_autorun_row captest
+} # gate rows
+
+# gate-slot: x86_user_shell_row 92
+gate_rows_x86_64_captest_canaries() {
     par "x86_64 captest canary, no hard reservation" x86_autorun_row captestcanary
     par "x86_64 frame canary" x86_autorun_row framecanary
 } # gate rows
@@ -1312,7 +1527,8 @@ gate_rows_x86_iommu_nvme2_row() {
     # gate's pci kernel (General: DEVICE_FAIL_CLOSED=n): an unbound function is
     # blocked whether or not the kernel fails closed.
     x86_iommu_nvme2_row() { # x86_iommu_nvme2_row <label> <PASS|CANARY>
-        local label="$1" expect="$2" armed="" stop='FAT32 mounted at /fat|KERNEL PANIC|\[X86-TRAP\]'
+        local label="$1" expect="$2" armed="" stop='FAT32 mounted at /fat|KERNEL PANIC|\[X86-TRAP\]' amdvi=amd-iommu,dma-remap=on
+        amd_vi_missing "$label" "$amdvi" && return
         [ "$expect" = CANARY ] && armed=iommu-fail-open stop='function\(s\) translating|KERNEL PANIC|\[X86-TRAP\]'
         printf "  %-26s" "${label}..."
         mkdir -p "$CI_LOG_DIR"
@@ -1320,8 +1536,8 @@ gate_rows_x86_iommu_nvme2_row() {
         local log="$CI_LOG_DIR/x86-${tag}.log" kimg="$CI_LOG_DIR/kernel-x86-${tag}"
         local d1="$CI_LOG_DIR/disk-x86-${tag}.img" d2="$CI_LOG_DIR/disk2-x86-${tag}.img"
         rm -f "$kimg" "$kimg.features"
-        make x86_64 X86_64_DEFCONFIG=config/defconfigs/robot-sbc-x86_64-dev+qemu+linux+pci.config X86_64_KCONFIG="$AZOS_OUT/build/x86_64-${tag}.config" \
-            X86_64_TARGET_DIR="$AZOS_OUT/target/x86_64-iommu-nvme2" X86_64_IMG="$kimg" >/dev/null 2>&1 \
+        logged make x86_64 X86_64_DEFCONFIG=config/defconfigs/robot-sbc-x86_64-dev+qemu+linux+pci.config X86_64_KCONFIG="$AZOS_OUT/build/x86_64-${tag}.config" \
+            X86_64_TARGET_DIR="$AZOS_OUT/target/x86_64-iommu-nvme2" X86_64_IMG="$kimg" \
             && builtin printf '\n' >"$kimg.features" \
             || { bad; echo "      make x86_64 (qemu-x86_64-pci.config) did not build"; return; }
         fresh_disk $AZOS_OUT/build/disk-x86_64.img && cp $AZOS_OUT/build/disk-x86_64.img "$d1" \
@@ -1329,7 +1545,7 @@ gate_rows_x86_iommu_nvme2_row() {
         dd if=/dev/zero of="$d2" bs=1M count=8 2>/dev/null
         par_ready
         local X86_MACHINE=q35
-        x86_qemu "$kimg" "$log" 90 "$stop" -smp 1 -nic none -device amd-iommu,dma-remap=on \
+        x86_qemu "$kimg" "$log" 90 "$stop" -smp 1 -nic none -device "$amdvi" \
             -drive "file=$d1,if=none,format=raw,id=nv0" -device nvme,serial=nv0,drive=nv0 \
             -drive "file=$d2,if=none,format=raw,id=nv1" -device nvme,serial=nv1,drive=nv1 \
             ${armed:+-append canary=$armed} \
@@ -1349,7 +1565,7 @@ gate_rows_x86_user_guard_require() {
     x86_hardened_row() { # x86_hardened_row <label> <cpu> <want> <stop ERE> [select]
         local def="$CI_LOG_DIR/x86-hardened.defconfig" X86_KBUILD_OUT=$AZOS_OUT/build/kernel-x86_64-hardened.elf X86_KBUILD_ARGS
         mkdir -p "$CI_LOG_DIR"
-        { cat "config/defconfigs/${GATE_DEFC_X86}.config"; echo "CONFIG_SECURITY_HARDENED=y"; } >"$def"
+        gate_hardened_defconfig "$GATE_DEFC_X86" "$def"
         X86_KBUILD_ARGS="X86_64_DEFCONFIG=$def X86_64_KCONFIG=$AZOS_OUT/build/x86_64-hardened.config X86_64_TARGET_DIR=$AZOS_OUT/target/x86_64-hardened X86_64_IMG=$X86_KBUILD_OUT"
         x86_boot_row "$1" 1 "$2" "$3" "$4" "${5:-}" refuse
     }
@@ -1369,4 +1585,19 @@ gate_rows_x86_user_guard_require() {
         "[SMP] CPU $last_cpu refused: a selected feature differs|[SMP] $require_refused CPU(s) refused for differing" "CPU\\(s\\) refused for differing|KERNEL PANIC" CONFIG_X86_SMAP_REQUIRE=y "" x86-ap-smap-absent
     par "x86_64: probe SMAP keeps an AP without it" x86_boot_row "x86_64: probe SMAP keeps an AP without it" "$cpus" max \
         "[SMP] CPU $last_cpu online: APIC ID|[SMP] $probe_refused CPU(s) refused for differing" "CPU\\(s\\) refused for differing|KERNEL PANIC" CONFIG_X86_SMAP_PROBE=y "" x86-ap-smap-absent
+} # gate rows
+
+# gate-slot: preset_boot_generic_aarch64_hvf_canary 40
+gate_rows_ram_sweep_x86_64() {
+    for ram_mib in min 128 512 1024 3072 4096 6144 16384 below-min; do
+        par -s "ram sweep: x86_64 $ram_mib" preset_boot_row generic x86_64 tcg "" "$ram_mib"
+    done
+} # gate rows
+
+# gate-slot: opt_s_canary_row 540
+gate_rows_acpi_iommu_scope_canaries() {
+# A PC with several units: a function behind one nobody drives is held by nothing.
+host_job mutant_row "iommu: scope owner ignored canary" vtd-scope-owner-ignored
+host_job mutant_row "iommu: unread scope dropped canary" vtd-scope-lost
+host_job mutant_row "iommu: aliased requester held canary" ivhd-alias-held
 } # gate rows

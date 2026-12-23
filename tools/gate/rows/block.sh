@@ -196,6 +196,7 @@ gate_rows_aarch64_blk_guest_stop_canary() {
 gate_rows_nvme_doorbell_stride_canary() {
 # NVMe (azos_nvme): each mutant puts one queue or command encoding bug back.
 host_job mutant_row "nvme: doorbell stride canary" nvme-doorbell-stride
+host_job mutant_row "block: refused DMA run offered twice canary" dma-free-offered-twice
 host_job mutant_row "nvme: full as empty canary" nvme-full-empty
 host_job mutant_row "nvme: phase flip canary" nvme-no-phase-flip
 host_job mutant_row "nvme: NLB count canary" nvme-nlb-count

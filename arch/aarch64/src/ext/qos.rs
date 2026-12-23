@@ -3,7 +3,7 @@
 //! An EL2 trap of the MPAM registers reads as absent. A trap to EL3 does not return.
 //! Set/way cache maintenance is not an L1D flush the architecture promises, so none is claimed.
 
-use core::sync::atomic::{AtomicU16, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, Ordering};
 
 use azos_arch_api::qos::{self, Regs};
 
@@ -27,6 +27,49 @@ pub const fn mpam_present(pfr0: u64, pfr1: u64) -> bool {
 /// `ID_AA64ISAR1_EL1.SPECRES`: 0 none, 1 CFP/DVP/CPP, 2 also COSP.
 pub const fn specres(isar1: u64) -> u8 {
     ((isar1 >> 40) & 0xF) as u8
+}
+
+/// `ID_AA64PFR0_EL1.CSV2` [59:56]: 1 branch targets keyed by EL, ASID and VMID; 2 also by `SCXTNUM_ELx`;
+/// 3 branch history too. 0: not disclosed.
+pub const fn csv2(pfr0: u64) -> u8 {
+    ((pfr0 >> 56) & 0xF) as u8
+}
+
+/// What the predictor barrier between two user Domains runs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Branch {
+    /// Nothing; the record says Deny and the boot line gives CSV2.
+    None,
+    /// The incoming Domain's own `SCXTNUM_EL0`: one register write, no flush.
+    Context,
+    /// The RCTX sequence of [`flush`].
+    Rctx,
+}
+
+impl Branch {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Branch::None => "none",
+            Branch::Context => "scxtnum",
+            Branch::Rctx => "rctx",
+        }
+    }
+}
+
+/// `scxt`: the trap-safe probe kept a written `SCXTNUM_EL0`. RCTX only where the context number is unusable.
+pub const fn branch(csv2: u8, scxt: bool, specres_on: bool) -> Branch {
+    if csv2 >= 2 && scxt {
+        Branch::Context
+    } else if specres_on {
+        Branch::Rctx
+    } else {
+        Branch::None
+    }
+}
+
+/// The `SCXTNUM_EL0` of a Domain key: never 0, and the key's generation keeps a reused slot apart.
+pub const fn context_word(domain: u32) -> u64 {
+    if domain == 0 { 1 << 32 } else { domain as u64 }
 }
 
 /// PARTID_MAX of `MPAMIDR_EL1`.
@@ -131,16 +174,29 @@ pub static CONTROLLERS: qos::MmioControllers = qos::MmioControllers::new();
 static PARTID_MAX: AtomicU16 = AtomicU16::new(0);
 static CAPS: AtomicU8 = AtomicU8::new(0);
 static SPECRES2: AtomicU8 = AtomicU8::new(0);
+static SCXT: AtomicBool = AtomicBool::new(false);
 
 /// `None` from `probe` means the access trapped. `CONFIG_A64_MPAM_NEVER` skips the probe.
 /// Prediction restriction needs `specres_level` >= 1. `CONFIG_A64_SPECRES_NEVER` leaves it off.
-pub fn select(mpam_allowed: bool, mpam_id: bool, probe: impl FnOnce() -> Option<u64>, specres_allowed: bool, specres_level: u8) {
+/// `scxt_probe` runs only when `csv2` >= 2.
+pub fn select(
+    mpam_allowed: bool,
+    mpam_id: bool,
+    probe: impl FnOnce() -> Option<u64>,
+    specres_allowed: bool,
+    specres_level: u8,
+    csv2: u8,
+    scxt_probe: impl FnOnce() -> bool,
+) -> Branch {
     let trapped = if cfg!(feature = "mpam-probe-trap-ignored-canary") { u16::MAX } else { 0 };
     let max = if mpam_allowed && mpam_id { probe().map_or(trapped, partid_max) } else { 0 };
     PARTID_MAX.store(max, Ordering::Relaxed);
     let on = specres_allowed && specres_level >= 1;
     CAPS.store(if on { qos::mech::BRANCH } else { 0 }, Ordering::Relaxed);
     SPECRES2.store((on && specres_level >= 2) as u8, Ordering::Relaxed);
+    let b = branch(csv2, csv2 >= 2 && scxt_probe(), on);
+    SCXT.store(b == Branch::Context, Ordering::Relaxed);
+    b
 }
 
 #[inline(always)]
@@ -184,6 +240,22 @@ pub fn flush(mask: u8) -> u8 {
     run
 }
 
+/// The boot CPU selected SCXTNUM for Domain changes on every schedulable CPU.
+pub fn scxt_selected() -> bool {
+    SCXT.load(Ordering::Relaxed)
+}
+
+/// The predictor barrier into `domain`: its own `SCXTNUM_EL0` where `select` chose that, else [`flush`].
+/// The `eret` to EL0 synchronises the write.
+#[inline]
+pub fn flush_into(mask: u8, domain: u32) -> u8 {
+    if mask & qos::mech::BRANCH == 0 || !scxt_selected() {
+        return flush(mask);
+    }
+    write_scxtnum(context_word(domain));
+    qos::mech::BRANCH | flush(mask & !qos::mech::BRANCH)
+}
+
 /// The RCTX operand: GASID (16), EL (25:24), NS (26).
 pub const fn rctx_operand(el: u64) -> u64 {
     1 << 16 | (el & 3) << 24 | 1 << 26
@@ -208,6 +280,22 @@ fn write_tag(w: u64) {
 fn write_tag(w: u64) {
     let _ = w | MPAM1_MPAMEN;
 }
+
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+fn write_scxtnum(w: u64) {
+    // SAFETY: `select` chose `Context` only after `scxt_probe` wrote and read back the register without a trap.
+    unsafe { core::arch::asm!("msr S3_3_C13_C0_7, {w}", w = in(reg) w, options(nostack, preserves_flags)) };
+}
+
+#[cfg(not(all(target_arch = "aarch64", target_os = "none")))]
+fn write_scxtnum(w: u64) {
+    #[cfg(test)]
+    SCXT_WRITTEN.store(w, Ordering::Relaxed);
+    let _ = w;
+}
+
+#[cfg(all(test, not(target_os = "none")))]
+pub static SCXT_WRITTEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 fn restrict_predictions(cosp: bool) {
@@ -248,6 +336,25 @@ pub fn probe() -> Option<u64> {
     }
 }
 
+/// Trap-safe write and read-back of `SCXTNUM_EL0`, which keeps [`context_word`]`(0)`. Under the split monitor
+/// nothing is touched: its `HCR_EL2` leaves EnSCXT clear, so the access would trap to EL2.
+pub fn scxt_probe() -> bool {
+    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+    {
+        if cfg!(feature = "hyp-monitor") {
+            return false;
+        }
+        let w = context_word(0);
+        // SAFETY: as in `probe`; EL0 cannot reach the register (SCTLR_EL1.TSCXT).
+        let r = unsafe { azos_scxt_probe(w) };
+        r.ok != 0 && r.value == w
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_os = "none")))]
+    {
+        false
+    }
+}
+
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 #[repr(C)]
 struct ProbeRead {
@@ -255,50 +362,65 @@ struct ProbeRead {
     value: u64,
 }
 
-// x0 is 1 after a completed read, 0 if it trapped. x1 is `MPAMIDR_EL1`.
-// Sync vectors at 0x000 (SP_EL0) and 0x200 (SP_ELx) zero x0 and resume at `azos_mpam_probe_done`.
+// x0 is 1 after the accesses completed, 0 if one trapped; x1 is the value read. x15 is where a trap resumes.
+// Sync vectors at 0x000 (SP_EL0) and 0x200 (SP_ELx) zero x0 and resume at x15.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 core::arch::global_asm!(
-    ".pushsection .text.azos_mpam_probe, \"ax\"",
-    ".globl azos_mpam_probe",
-    ".p2align 2",
-    "azos_mpam_probe:",
+    ".pushsection .text.azos_sysreg_probe, \"ax\"",
+    ".macro azos_probe_enter done",
     "    mrs  x9, daif",
     "    msr  daifset, #0xf",
     "    mrs  x10, vbar_el1",
-    "    adrp x11, azos_mpam_probe_vectors",
-    "    add  x11, x11, :lo12:azos_mpam_probe_vectors",
+    "    adrp x11, azos_sysreg_probe_vectors",
+    "    add  x11, x11, :lo12:azos_sysreg_probe_vectors",
     "    msr  vbar_el1, x11",
+    "    adr  x15, \\done",
     "    isb",
     "    mov  x0, #1",
+    ".endm",
+    ".macro azos_probe_leave",
+    "    msr  vbar_el1, x10",
+    "    isb",
+    "    msr  daif, x9",
+    "    ret",
+    ".endm",
+    ".globl azos_mpam_probe",
+    ".p2align 2",
+    "azos_mpam_probe:",
+    "    azos_probe_enter azos_mpam_probe_done",
     "    mov  x1, #0",
     "    mrs  x1, S3_0_C10_C4_4",
     "    mrs  x12, S3_0_C10_C5_0",
     "    msr  S3_0_C10_C5_0, x12",
     "    mrs  x13, S3_0_C10_C5_1",
     "    msr  S3_0_C10_C5_1, x13",
-    ".globl azos_mpam_probe_done",
     "azos_mpam_probe_done:",
-    "    msr  vbar_el1, x10",
+    "    azos_probe_leave",
+    ".globl azos_scxt_probe",
+    ".p2align 2",
+    "azos_scxt_probe:",
+    "    mov  x12, x0",
+    "    azos_probe_enter azos_scxt_probe_done",
+    "    mov  x1, #0",
+    "    msr  S3_3_C13_C0_7, x12",
     "    isb",
-    "    msr  daif, x9",
-    "    ret",
-    ".macro azos_mpam_probe_trapped",
+    "    mrs  x1, S3_3_C13_C0_7",
+    "azos_scxt_probe_done:",
+    "    azos_probe_leave",
+    ".macro azos_probe_trapped",
     "    mov  x0, #0",
-    "    adrp x12, azos_mpam_probe_done",
-    "    add  x12, x12, :lo12:azos_mpam_probe_done",
-    "    msr  elr_el1, x12",
+    "    msr  elr_el1, x15",
     "    eret",
     "    .p2align 7",
     ".endm",
     ".p2align 11",
-    "azos_mpam_probe_vectors:",
-    "    azos_mpam_probe_trapped",
+    "azos_sysreg_probe_vectors:",
+    "    azos_probe_trapped",
     "    .rept 3",
     "    b .",
     "    .p2align 7",
     "    .endr",
-    "    azos_mpam_probe_trapped",
+    "    azos_probe_trapped",
     "    .rept 11",
     "    b .",
     "    .p2align 7",
@@ -309,4 +431,5 @@ core::arch::global_asm!(
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 unsafe extern "C" {
     fn azos_mpam_probe() -> ProbeRead;
+    fn azos_scxt_probe(w: u64) -> ProbeRead;
 }

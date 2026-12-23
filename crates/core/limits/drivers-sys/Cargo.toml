@@ -14,3 +14,6 @@ name = "azos_limits_drivers_sys"
 [dependencies]
 azos_limits_drivers = { path = "../drivers" }
 azos_limits_sys = { path = "../sys" }
+
+[lints]
+workspace = true

@@ -92,10 +92,10 @@ mod rv_frame {
     #[test]
     fn user_fault_note_has_cause() {
         for (cause, note) in [
-            (0, es::FAULT_ALIGN), (4, es::FAULT_ALIGN), (6, es::FAULT_ALIGN),
-            (1, es::FAULT_SEGV), (5, es::FAULT_SEGV), (7, es::FAULT_SEGV),
-            (3, es::FAULT_TRAP),
-            (2, es::FAULT_ILL), (10, es::FAULT_ILL),
+            (0, es::FAULT_ALIGNMENT), (4, es::FAULT_ALIGNMENT), (6, es::FAULT_ALIGNMENT),
+            (1, es::FAULT_ACCESS), (5, es::FAULT_ACCESS), (7, es::FAULT_ACCESS),
+            (3, es::FAULT_DEBUG),
+            (2, es::FAULT_INSTRUCTION), (10, es::FAULT_INSTRUCTION),
         ] {
             assert_eq!(frame(cause, 0).user_kill_status(), Some(note), "scause {cause}");
         }
@@ -124,6 +124,8 @@ mod a64_poe;
 #[cfg(test)]
 mod a64_pie;
 #[cfg(test)]
+mod mmio_release;
+#[cfg(test)]
 mod mmio_width;
 #[cfg(test)]
 mod clock_scale;
@@ -131,6 +133,9 @@ mod clock_scale;
 // rollback (`sysregs::el1_alignment_fault`).
 #[cfg(test)]
 mod esr_align;
+// aarch64: EL0 abort and SError triage (`sysregs::el0_abort`, `serror_verdict`).
+#[cfg(test)]
+mod esr_el0;
 
 #[cfg(test)]
 #[path = "../../../../arch/aarch64/src/ext/boot_checks.rs"]
@@ -223,24 +228,27 @@ mod tlb;
 #[cfg(test)]
 mod tlb_bound {
     use super::tlb::{hart_bound, note_hart_online, remote_mask, TLB_MAX_HARTS};
+    use azos_percpu::CpuMask;
 
     #[test]
     fn the_bound_covers_every_noted_hart_and_the_mask_needs_it() {
         // The highest hart the table has, whatever its length (Kconfig `NR_CPUS`).
         let top = TLB_MAX_HARTS - 1;
-        note_hart_online(top);
+        assert!(note_hart_online(top));
         assert!(hart_bound() > top, "hart {top} noted, bound {}", hart_bound());
-        note_hart_online(0);
+        assert!(note_hart_online(0));
         assert!(hart_bound() > top, "a lower id lowered the bound to {}", hart_bound());
-        note_hart_online(TLB_MAX_HARTS);
+        assert!(!note_hart_online(TLB_MAX_HARTS), "a hart outside the table must be refused");
         assert!(hart_bound() <= TLB_MAX_HARTS, "an out-of-range id raised the bound past the table");
         // The top hart running root R is found under the bound, and missed
         // under a bound that leaves it out -- the failure the bound must never
         // cause. Nobody is excluded as self (`usize::MAX`).
         let root = 0x8123_4000usize;
         let published = |h: usize| if h == top { (8usize << 60) | (root >> 12) } else { 0 };
-        assert_eq!(remote_mask(published, hart_bound(), usize::MAX, root), 1 << top);
-        assert_eq!(remote_mask(published, top, usize::MAX, root), 0);
+        let found: CpuMask = remote_mask(published, hart_bound(), usize::MAX, root);
+        assert_eq!(found.iter().collect::<Vec<_>>(), [top]);
+        let cut: CpuMask = remote_mask(published, top, usize::MAX, root);
+        assert!(cut.is_empty());
     }
 }
 
@@ -260,6 +268,10 @@ mod tlb_mask {
     fn table(spec: &[usize]) -> impl Fn(usize) -> usize + '_ {
         move |h| if h < TLB_MAX_HARTS { spec.get(h).copied().unwrap_or(0) } else { panic!("hart {h} read past the table") }
     }
+    /// The low harts of a scan, as bits, so a scenario reads as a binary literal.
+    fn bits(m: azos_percpu::CpuMask) -> usize {
+        m.iter().fold(0, |a, h| a | 1 << h)
+    }
     /// The bits of `mask` that name a hart the table has.
     fn real(mask: usize) -> usize {
         if TLB_MAX_HARTS == usize::BITS as usize { mask } else { mask & ((1usize << TLB_MAX_HARTS) - 1) }
@@ -273,9 +285,9 @@ mod tlb_mask {
         let other = 0x8765_4000;
         let pubd = [satp(root, 0), satp(other, 0), satp(root, 0), 0, satp(root, 0)];
         // From hart 0: harts 2 and 4 hold it; hart 0 is self, hart 1 runs another root.
-        assert_eq!(remote_mask(table(&pubd), 8, 0, root), real(0b1_0100));
+        assert_eq!(bits(remote_mask(table(&pubd), 8, 0, root)), real(0b1_0100));
         // From hart 1 (not running it): harts 0, 2 and 4.
-        assert_eq!(remote_mask(table(&pubd), 8, 1, root), real(0b1_0101));
+        assert_eq!(bits(remote_mask(table(&pubd), 8, 1, root)), real(0b1_0101));
     }
 
     /// ASID-scoped shootdown (Kconfig `TLB_ASID_SCOPED`): only a hart whose
@@ -290,11 +302,15 @@ mod tlb_mask {
         // Hart 1 and 3 run the space under its ASID 5; hart 2 still runs it
         // under 9 (the previous generation); hart 4 runs another space.
         let pubd = [satp(root, 5), satp(root, 5), satp(root, 9), satp(root, 5), satp(0x8765_4000, 5)];
-        assert_eq!(scoped_split(table(&pubd), 8, 0, root, 5), (real(0b1010), real(0b0100)));
+        let split = |asid| {
+            let (scoped, full) = scoped_split(table(&pubd), 8, 0, root, asid);
+            (bits(scoped), bits(full))
+        };
+        assert_eq!(split(5), (real(0b1010), real(0b0100)));
         // No record (0): everything all-ASID, same harts.
-        assert_eq!(scoped_split(table(&pubd), 8, 0, root, 0), (0, real(0b1110)));
+        assert_eq!(split(0), (0, real(0b1110)));
         // A record no hart runs under: all-ASID.
-        assert_eq!(scoped_split(table(&pubd), 8, 0, root, 7), (0, real(0b1110)));
+        assert_eq!(split(7), (0, real(0b1110)));
     }
 
     /// A refused remote fence is retried once as the broad form and a second
@@ -315,21 +331,21 @@ mod tlb_mask {
         // Today's shape: the caller runs the address space, nobody else does.
         let root = 0x8020_0000;
         let pubd = [satp(root, 0), satp(0x8030_0000, 0)];
-        assert_eq!(remote_mask(table(&pubd), 8, 0, root), 0);
+        assert_eq!(bits(remote_mask(table(&pubd), 8, 0, root)), 0);
     }
 
     #[test]
     fn mode_and_asid_bits_do_not_hide_a_hart() {
         let root = 0x9000_0000;
         let pubd = [0, satp(root, 7), satp(root, 0xffff)];
-        assert_eq!(remote_mask(table(&pubd), 8, 0, root), real(0b110));
+        assert_eq!(bits(remote_mask(table(&pubd), 8, 0, root)), real(0b110));
     }
 
     #[test]
     fn unpublished_slots_and_a_zero_root_select_nothing() {
-        assert_eq!(remote_mask(table(&[]), 8, 0, 0x8000_0000), 0);
+        assert_eq!(bits(remote_mask(table(&[]), 8, 0, 0x8000_0000)), 0);
         // Root 0 must never match the zero ("never published") slots.
-        assert_eq!(remote_mask(table(&[]), 8, 3, 0), 0);
+        assert_eq!(bits(remote_mask(table(&[]), 8, 3, 0)), 0);
     }
 
     #[test]
@@ -338,8 +354,9 @@ mod tlb_mask {
         // past it must stop at its end, never index past it.
         let root = 0x8123_4000;
         let pubd = [satp(root, 0); TLB_MAX_HARTS];
-        let all = if TLB_MAX_HARTS == usize::BITS as usize { usize::MAX } else { (1usize << TLB_MAX_HARTS) - 1 };
-        assert_eq!(remote_mask(|h| pubd[h], TLB_MAX_HARTS + 8, 0, root), all & !1);
+        let m: azos_percpu::CpuMask = remote_mask(|h| pubd[h], TLB_MAX_HARTS + 8, 0, root);
+        assert_eq!(m.weight(), TLB_MAX_HARTS - 1);
+        assert!(!m.test(0), "self is never selected");
     }
 
     /// The page-table free check (`holders`) is the shootdown's selection
@@ -354,17 +371,17 @@ mod tlb_mask {
         let root = 0x8abc_d000;
         // The last hart of the table, whatever its length.
         let last = TLB_MAX_HARTS - 1;
-        note_hart_online(last);
+        assert!(note_hart_online(last));
         publish(last, satp(root, 3));
-        assert_eq!(holders(root) & (1 << last), 1 << last, "a hart publishing the root is a holder");
+        assert!(holders(root).test(last), "a hart publishing the root is a holder");
         publish(last, satp(0x8abc_e000, 0));
-        assert_eq!(holders(root) & (1 << last), 0, "a hart that moved off it is not");
+        assert!(!holders(root).test(last), "a hart that moved off it is not");
         publish(last, 0);
         // The same rule through the pure selection: excluding nobody includes
         // the would-be self.
         let pubd = [satp(root, 0)];
-        assert_eq!(remote_mask(table(&pubd), 8, usize::MAX, root), 1);
-        assert_eq!(remote_mask(table(&pubd), 8, 0, root), 0);
+        assert_eq!(bits(remote_mask(table(&pubd), 8, usize::MAX, root)), 1);
+        assert_eq!(bits(remote_mask(table(&pubd), 8, 0, root)), 0);
     }
 
     #[test]
@@ -478,6 +495,8 @@ mod tlb_hw;
 // The x86_64 IPI shootdown against a lock waiter with interrupts masked: the
 // lock's wait loop answers it (`SpinWait::wait_service`).
 mod shootdown_wait;
+
+mod tlb_wide;
 
 // VMSAv8-64 PTE attribute encode/decode is the aarch64-side twin
 // of `mmu` above — pure bit arithmetic, no `cfg(target_arch)` gate anywhere
@@ -745,9 +764,34 @@ mod svadu {
     }
 }
 
+// x86_64 sources that name kernel-only modules compile only for `target_os = "none"`.
+#[cfg(test)]
+mod x86_host_gate;
+
+#[cfg(test)]
+mod gic_lpi;
+
 // The per-ISA partition and time-protection paths (`arch/*/src/ext/qos.rs`).
 #[cfg(test)]
 mod qos_tests;
+
+#[cfg(test)]
+#[path = "../../../../arch/riscv/src/ext/commit.rs"]
+mod commit;
+
+#[cfg(test)]
+mod commit_tests {
+    use super::commit::word;
+
+    /// The two bits the boot refuses a hart on: what it selected and this hart does not run.
+    #[test]
+    fn hart_without_extension_loses_bit() {
+        let boot = word(&[(true, || true), (false, || panic!("not selected, not probed")), (true, || true)]);
+        assert_eq!(boot, 0b101);
+        let hart = word(&[(true, || true), (false, || panic!("not selected, not probed")), (true, || false)]);
+        assert_eq!(boot & !hart, 0b100, "the third extension is missing here");
+    }
+}
 
 // Ssqosid (Kconfig `RV_SSQOSID`): the real `srmcfg` module, pulled in by path
 // (its asm is riscv64-only and compiles out here).

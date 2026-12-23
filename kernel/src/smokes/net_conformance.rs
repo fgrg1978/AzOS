@@ -6,7 +6,9 @@
 use crate::*;
 
 /// `nic_present`: the ARP learn and the broadcast and multicast sends run. Otherwise they are skipped.
+/// The TCP cases need a listener, and the stack opens none before the entropy pool is seeded: its index has no key yet.
 pub(crate) fn run(nic_present: bool) {
+    let tcp_opens = azos_net::net_random_fill(&mut []);
     {
         use azos_net::ip;
         let src = [10u8, 0, 2, 15];
@@ -76,16 +78,20 @@ pub(crate) fn run(nic_present: bool) {
                 let mut src_ip = [0u8; 4];
                 let mut src_port = 0u16;
                 let n = udp::recvfrom(sock, &mut buf, &mut src_ip, &mut src_port);
-                if n != payload.len() as i32 { bad |= 1024; }
-                else if &buf[..n as usize] != payload { bad |= 2048; }
-                if src_port != P_SRC { bad |= 4096; }
-                if src_ip != [10, 0, 2, 200] { bad |= 8192; }
+                if !azos_limits::NET_UDP_ZERO_CSUM_V4 {
+                    if n != udp::RECV_EMPTY { bad |= 1024; }
+                } else {
+                    if n != payload.len() as i32 { bad |= 1024; }
+                    else if &buf[..n as usize] != payload { bad |= 2048; }
+                    if src_port != P_SRC { bad |= 4096; }
+                    if src_ip != [10, 0, 2, 200] { bad |= 8192; }
+                }
                 udp::close(sock);
             }
         }
 
         // RFC 793: `data_off` is the high 4 bits of byte 12 and counts 32-bit words. The checksum covers the pseudo-header plus the segment.
-        {
+        if tcp_opens {
             use azos_net::{ip, tcp};
             const P_LISTEN: u16 = 7601;
             const P_REMOTO: u16 = 7602;
@@ -127,7 +133,7 @@ pub(crate) fn run(nic_present: bool) {
         }
 
         // RFC 793 §3.1. Unknown options are skipped by their length byte. Missing that falls through to the RFC 879 default of 536.
-        {
+        if tcp_opens {
             use azos_net::{ip, tcp};
             let me = azos_net::net_get_ip();
             let foreign = [10u8, 0, 2, 203];
@@ -460,13 +466,18 @@ pub(crate) fn run(nic_present: bool) {
         {
             use azos_net::ipv6;
 
-            // RFC 4291 §2.5.6 / App. A: FF:FE goes in the middle of the MAC, and the U/L bit flips. 52:54:00:12:34:56 has bit 1 clear, so the first octet is 0x50.
-            let ll = ipv6::eui64_link_local(&[0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+            // RFC 8064 §3: the link-local is an RFC 7217 opaque identifier in fe80::/64, never the MAC's EUI-64.
+            let mac = azos_net::net_get_mac();
+            let ll = ipv6::ipv6_link_local();
+            if ipv6::ipv6_ready()
+                && (ll[..8] != ipv6::LINK_LOCAL_PREFIX || (ll[11..13] == [0xFF, 0xFE] && ll[13..] == mac[3..]))
+            {
+                bad2 |= 1 << 14;
+            }
             let want_ll: [u8; 16] = [
                 0xFE, 0x80, 0, 0, 0, 0, 0, 0,
                 0x50, 0x54, 0x00, 0xFF, 0xFE, 0x12, 0x34, 0x56,
             ];
-            if ll != want_ll { bad2 |= 1 << 14; }
 
             // RFC 4291 §2.7.1: FF02::1:FFXX:XXXX over the low 24 bits. Neighbour Solicitations go here, not to all-nodes.
             let sn = ipv6::solicited_node(&want_ll);
@@ -544,7 +555,10 @@ pub(crate) fn run(nic_present: bool) {
             }
         }
 
-        if bad == 0 && bad2 == 0 && !nic_present {
+        if bad == 0 && bad2 == 0 && !tcp_opens {
+            kprintln!("[NET]  RFC probe: TCP cases SKIPPED (entropy pool unseeded){} - the rest conformant",
+                if nic_present { "" } else { ", broadcast/multicast wire sends and the ARP learn SKIPPED (no NIC)" });
+        } else if bad == 0 && bad2 == 0 && !nic_present {
             kprintln!("[NET]  RFC probe: broadcast/multicast wire sends and the ARP learn SKIPPED (no NIC) - the rest conformant");
         } else if bad == 0 && bad2 == 0 {
             kprintln!("[NET]  RFC 791/894/768/792/793/826/879/919/922/1035/1112/2236/4291/5905 conformant - incl. rejection paths, TCP options, broadcast, multicast, DNS and NTP");

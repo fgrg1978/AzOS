@@ -76,27 +76,6 @@ save_old_task:
     # Save PC: when old is rescheduled, execution resumes after this call.
     sd ra,  CTX_PC(a0)
 
-    # Mark old task's context as safely saved now that every callee-saved
-    # register + PC has been written to old->context. Closes the SMP race
-    # where a waker on another hart could see old's new state (Blocked, or
-    # Ready after preemption) and try to dispatch it before this save
-    # finished.
-    #
-    # this store is a RELEASE publish of "old's stack is up for
-    # grabs", and it must be the LAST touch of anything old owns — the
-    # moment it lands, another hart may dispatch old and start pushing
-    # frames onto that stack. It used to be `call mark_context_saved`, a
-    # Rust helper whose Release store had exactly that meaning while its
-    # own return sequence still ran on old's stack: correct only while
-    # rustc kept it a frameless leaf, and one kprintln/wcet-probe/dev-build
-    # prologue away from an S-mode stack race. Inline asm has no frame by
-    # construction. `fence rw, w` + plain store = Release on RV64; `sb`
-    # because AtomicBool is one byte. a0 still holds the old Task pointer —
-    # nothing above clobbers it — and a1 (new) no longer needs the s0
-    # shuffle the call required.
-    fence rw, w
-    sb   zero, TASK_CTX_SAVING_OFFSET(a0)
-
 restore_new_task:
     # A UserAccess window never outlives its task: the next one starts with user memory closed.
 .if SUM_SWITCH_CANARY == 0
@@ -191,6 +170,12 @@ ctx_do_pt_switch:
     sfence.vma zero, zero
 
 ctx_skip_pt_switch:
+    # Release old only once this hart is off its root: another hart may then run it, end it and free that root.
+    beqz a0, 3f
+    # `io` too: old may resume elsewhere and free a mutex it wrote a device register under.
+    fence iorw, w
+    sb   zero, TASK_CTX_SAVING_OFFSET(a0)
+3:
     jr t0              # Jump to new task's PC
 
 .size context_switch, . - context_switch

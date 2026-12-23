@@ -4,4 +4,4 @@
 # per file. A file may not have more; tools/dev/rename_tests.py shortens them
 # and `test_names.py --write` records the drop in the same commit.
 # file	over
-tests/host/irq-tests/src/lib.rs	8
+tests/host/irq-tests/src/lib.rs	7

@@ -11,7 +11,8 @@ const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
 
 /// The reads of the hart id this lint knows. Wrappers around them
 /// (`kheap::me`, `kheap_census::hart`, ...) carry the tag themselves.
-const READS: &[&str] = &["current_cpu_id()", "hart_id()", "percpu_id()", "this_cpu()"];
+/// `this_slot()` answers a hart's own slot, so what its caller loads through it is another hart's once the task has moved.
+const READS: &[&str] = &["current_cpu_id()", "hart_id()", "hart_id(&", "percpu_id()", "this_cpu()", "this_slot()"];
 
 /// A mask: the hart id read after one of these (and before its restore) is
 /// the hart that runs the rest of the window.
@@ -25,6 +26,10 @@ const MASKS: &[&str] = &[
     "cli()",
     "irq_save(",
 ];
+
+/// What the ISA contract writes of the CPU it is called on (the root it publishes, its root register). The callee trusts its
+/// caller to have masked, so the call is held to the same rule as a read of the hart id.
+const WRITERS: &[&str] = &["leave_user_root_local(", "install_user_root_local(", "publish_user_root("];
 
 /// What closes a mask.
 const RESTORES: &[&str] = &["restore(", "sti()", "drop(irq", "drop(prev"];
@@ -58,7 +63,7 @@ const FILES: &[&str] = &[
 ];
 
 /// A function that IS the accessor (its callers are the sites).
-const ACCESSORS: &[&str] = &["hart_id", "current_cpu_id", "percpu_id", "this_cpu", "hw_cpu_id", "percpu_base"];
+const ACCESSORS: &[&str] = &["hart_id", "this_slot", "current_cpu_id", "percpu_id", "this_cpu", "hw_cpu_id", "percpu_base"];
 
 fn read(rel: &str) -> String {
     fs::read_to_string(Path::new(ROOT).join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"))
@@ -111,6 +116,12 @@ fn fn_name(line: &str) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
+/// The first call in `code` of a function that writes this CPU's state ([`WRITERS`]), as its byte offset. Not its declaration.
+fn write_at(code: &str) -> Option<usize> {
+    let declared = fn_name(code).is_some_and(|n| WRITERS.contains(&format!("{n}(").as_str()));
+    if declared { None } else { WRITERS.iter().filter_map(|w| code.find(w)).min() }
+}
+
 /// The last read of the hart id in `code` (a whole word: `svm_enabled_this_cpu()`
 /// is not `this_cpu()`), as its byte offset.
 fn read_at(code: &str) -> Option<usize> {
@@ -126,11 +137,16 @@ type Finding = (usize, String);
 
 /// The reads in `src` that are neither masked nor tagged.
 fn unguarded_reads(src: &str) -> Vec<Finding> {
+    unguarded(src, read_at)
+}
+
+/// The places `at` finds in `src` that are neither masked nor tagged.
+fn unguarded(src: &str, at: fn(&str) -> Option<usize>) -> Vec<Finding> {
     let lines: Vec<&str> = src.lines().collect();
     let mut out = Vec::new();
     for (i, l) in lines.iter().enumerate() {
         let code = code_of(l);
-        if is_comment(l) || read_at(code).is_none() {
+        if is_comment(l) || at(code).is_none() {
             continue;
         }
         // The signature of the accessor itself is not a read.
@@ -161,7 +177,7 @@ fn unguarded_reads(src: &str) -> Vec<Finding> {
             .map(|(n, k)| if n == i - j { code } else { code_of(k) })
             .collect::<Vec<_>>()
             .join("\n");
-        let before = &body[..body.len() - code.len() + read_at(code).unwrap()];
+        let before = &body[..body.len() - code.len() + at(code).unwrap()];
         let last_mask = MASKS.iter().filter_map(|m| before.rfind(m)).max();
         let masked = last_mask.is_some_and(|m| !RESTORES.iter().any(|r| before[m..].contains(r)));
         if !masked {
@@ -184,6 +200,50 @@ fn no_scanned_file_reads_the_hart_id_with_interrupts_on() {
         "these read the hart id with nothing masked in their function; mask before the read \
          (`disable_all`, `irq_off`, `critical_section`), or tag the function with `// {TAG} <why a stale id is harmless>`:\n{}",
         bad.join("\n")
+    );
+}
+
+/// Every `*.rs` below `dir`, by its path from the root.
+fn rs_below(dir: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for e in fs::read_dir(Path::new(ROOT).join(dir)).unwrap_or_else(|e| panic!("{dir}: {e}")).filter_map(|e| e.ok()) {
+        let rel = format!("{dir}/{}", e.file_name().to_string_lossy());
+        if e.path().is_dir() {
+            out.extend(rs_below(&rel));
+        } else if rel.ends_with(".rs") {
+            out.push(rel);
+        }
+    }
+    out.sort();
+    out
+}
+
+/// A task switched out between the CPU's published root and its register leaves a CPU that no shootdown finds.
+/// Mutants `exit-root-around-the-mask`, `member-exit-root-around-the-mask`.
+#[test]
+fn root_writes_are_masked() {
+    let (mut bad, mut calls) = (Vec::new(), 0);
+    for f in rs_below("crates/core/sched/src").into_iter().chain(rs_below("crates/core/mm/src")).chain(rs_below("kernel/src")) {
+        let src = read(&f);
+        calls += src.lines().filter(|l| write_at(code_of(l)).is_some()).count();
+        bad.extend(unguarded(&src, write_at).into_iter().map(|(n, l)| format!("{f}:{n}: {}", l.trim())));
+    }
+    assert!(calls >= 6, "{calls} calls found: the contract's names moved");
+    assert!(bad.is_empty(), "these write this CPU's root with interrupts on:\n{}", bad.join("\n"));
+
+    let open = "fn f() {\n    ARCH.leave_user_root_local(word, root);\n}\n";
+    let closed = "fn f() {\n    let irq = ARCH.disable_all();\n    ARCH.leave_user_root_local(word, root);\n    ARCH.restore(irq);\n}\n";
+    let late = "fn f() {\n    let irq = ARCH.disable_all();\n    ARCH.restore(irq);\n    ARCH.leave_user_root_local(word, root);\n}\n";
+    assert_eq!([open, closed, late].map(|s| unguarded(s, write_at).len()), [1, 0, 1]);
+}
+
+/// The exit's look at the preemption depth and the repair of it are one CPU's. Mutant `exit-depth-unmasked`.
+#[test]
+fn exit_reads_its_own_depth() {
+    let s = read("crates/core/sched/src/scheduler/lifecycle.rs");
+    in_order(
+        &body(&s, "pub fn task_exit_with_code("),
+        &["ARCH.disable_all()", "preempt::disabled()", "force_zero_depth()", "ARCH.restore(irq)", "proc_exit("],
     );
 }
 
@@ -220,6 +280,23 @@ fn the_lint_accepts_a_read_inside_the_mask() {
 fn the_lint_flags_a_read_after_the_mask_was_closed() {
     let src = "fn f() {\n    let irq = ARCH.disable_all();\n    step();\n    ARCH.restore(irq);\n    let cpu = ARCH.hart_id();\n}\n";
     assert_eq!(unguarded_reads(src).len(), 1);
+}
+
+/// The shape `preempt::depth` had: the hart named through the contract, and a load through the slot of the hart it was on.
+/// Mutants `lint-contract-read-unseen`, `lint-slot-read-unseen`.
+#[test]
+fn lint_flags_a_slot_read() {
+    let contract = "fn f() -> u32 {\n    let hart = azos_arch::Cpu::hart_id(&azos_arch::ARCH);\n    TABLE[hart].load(Relaxed)\n}\n";
+    let slot = "fn depth() -> u32 {\n    match this_slot() {\n        Some(s) => s.depth.load(Relaxed),\n        None => 0,\n    }\n}\n";
+    let masked = "fn depth() -> u32 {\n    let irq = ARCH.disable_all();\n    let d = load(this_slot());\n    ARCH.restore(irq);\n    d\n}\n";
+    assert_eq!([contract, slot, masked].map(|s| unguarded_reads(s).len()), [1, 1, 0]);
+}
+
+/// Mutant `depth-second-look-unmasked`.
+#[test]
+fn depth_looks_again_masked() {
+    let s = read("crates/core/sync/src/preempt.rs");
+    in_order(&body(&s, "fn depth_masked("), &["disable_all()", "this_slot()", "restore("]);
 }
 
 #[test]
@@ -322,8 +399,11 @@ fn qsbr_decides_and_acts_on_the_return_to_user_on_one_cpu() {
 #[test]
 fn irq_enable_tests_the_hart_and_writes_its_file_under_a_mask() {
     let s = read("crates/core/irq/src/irqchip.rs");
-    in_order(&body(&s, "pub fn enable_irq("), &["disable_all()", "hart_id()", "imsic::enable(", "restore("]);
-    in_order(&body(&s, "pub fn disable_irq("), &["disable_all()", "hart_id()", "imsic::disable(", "restore("]);
+    in_order(&body(&s, "pub fn enable_irq("), &["is_aia()", "imsic_set(hart, irq, true)"]);
+    in_order(&body(&s, "pub fn disable_irq("), &["is_aia()", "imsic_set(hart, irq, false)"]);
+    in_order(&body(&s, "fn imsic_set("), &["disable_all()", "hart_id()", "MSI_PENDING.set_own(hart, irq, on, imsic_write)", "restore("]);
+    in_order(&body(&s, "pub fn msi_ipi_work("), &["disable_all()", "drain(azos_arch::ARCH.hart_id()", "restore("]);
+    in_order(&body(&s, "fn imsic_write("), &["imsic::enable(id)", "imsic::disable(id)"]);
 }
 
 #[test]
@@ -339,6 +419,30 @@ fn the_riscv_shootdown_flushes_and_reads_its_hart_in_one_window() {
     }
 }
 
+/// A CPU is named to the shootdown only once its LAPIC takes the IPI: a request sent before is lost, and its sender waits with the lock.
+/// **Mutation.** Publish the root in the resume assembly, or join before the interrupt controller: red.
+#[test]
+fn returning_cpu_joins_when_reachable() {
+    let resume = read("kernel/src/entry/x86_64/resume.rs");
+    assert!(!resume.contains("AZOS_HART_CR3"), "the resume assembly publishes the root");
+    in_order(&resume, &["azos_cpu_resume_restore:", "movq %rax, %cr3", "fn resume_hook(", "secondary_hw_init(cpu)"]);
+    in_order(&body(&read("kernel/src/boot/smp.rs"), "fn secondary_hw_init("), &["secondary_irq_init(", "secondary_tlb_online("]);
+    let entry = read("kernel/src/entry/x86_64/arch_entry.rs");
+    in_order(&body(&entry, "fn secondary_tlb_online("), &["tlb::join(cpu)"]);
+    in_order(&body(&entry, "fn secondary_irq_init("), &["apic::init_local(cpu)"]);
+    in_order(&body(&read("arch/x86_64/src/tlb.rs"), "pub fn join("), &["publish(cpu, ", "flush_all()"]);
+}
+
+/// A refused stop: shootdowns skipped the CPU while it read as gone.
+/// **Mutation.** Publish without the flush: red.
+#[test]
+fn refused_stop_flushes_after_publishing() {
+    let x86 = read("arch/x86_64/src/platform_impl.rs");
+    in_order(&body(&x86, "fn tlb_return("), &["tlb::stay(cpu, word)"]);
+    in_order(&body(&read("arch/x86_64/src/tlb.rs"), "pub fn stay("), &["publish(cpu, cr3)", "flush_all()"]);
+    in_order(&body(&read("arch/riscv/src/platform_impl.rs"), "fn tlb_return("), &["publish(cpu, word)", "sfence_vma()"]);
+}
+
 #[test]
 fn the_x86_shootdown_flushes_and_reads_its_cpu_in_one_window() {
     let s = read("arch/x86_64/src/tlb.rs");
@@ -349,7 +453,7 @@ fn the_x86_shootdown_flushes_and_reads_its_cpu_in_one_window() {
     in_order(&body(&s, "pub fn shootdown_kernel("), &["disable_all()", "percpu_id()", "do_local(", "restore(", "remote("]);
     // The request lock's wait serves the CPU it runs on (`serve_waiting`, the
     // lock waiters' hook too), read per call under a mask (`serve_here`).
-    in_order(&body(&s, "fn remote("), &["no_preempt(", "serve_waiting()"]);
+    in_order(&body(&s, "fn remote("), &["request_in(", "run_request(there", "no_preempt(", "serve_waiting()"]);
     in_order(&body(&s, "fn run_request("), &["disable_all()", "post(", "send(mask)", "restore(", "serve_waiting()"]);
     in_order(&body(&s, "fn serve_here("), &["disable_all()", "percpu_id()", "serve_with(here", "restore("]);
     let l = read("arch/x86_64/src/api_impl.rs");

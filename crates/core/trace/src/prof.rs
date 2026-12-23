@@ -551,9 +551,13 @@ pub fn write_perfetto<const S: usize, const D: usize, const N: usize>(
     o.put(b"\n]}\n");
 }
 
-/// Random access to a file. `read_at` reports how many bytes landed in `buf`: a short read only at EOF, and 0 on error.
+/// The medium or the file system failed a read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadFailed;
+
+/// Random access to a file. `read_at` reports how many bytes landed in `buf`: fewer than asked only at the end of the file.
 pub trait ReadAt {
-    fn read_at(&mut self, off: u64, buf: &mut [u8]) -> usize;
+    fn read_at(&mut self, off: u64, buf: &mut [u8]) -> Result<usize, ReadFailed>;
 }
 
 /// Why a symbol table failed to load.
@@ -565,6 +569,14 @@ pub enum ElfError {
     Truncated,
     /// No symbol table. The file was stripped.
     NoSymtab,
+    /// A read failed: nothing is known about the rest of the file.
+    Unreadable,
+}
+
+impl From<ReadFailed> for ElfError {
+    fn from(_: ReadFailed) -> Self {
+        ElfError::Unreadable
+    }
 }
 
 fn le16(b: &[u8], o: usize) -> u64 {
@@ -644,7 +656,7 @@ impl<const N: usize, const P: usize> Resolver<N, P> {
     /// Read the symbol table in `f` and name each added address it covers. Returns how many received a name.
     pub fn load(&mut self, f: &mut dyn ReadAt) -> Result<usize, ElfError> {
         let mut h = [0u8; 64];
-        if f.read_at(0, &mut h) < 64 {
+        if f.read_at(0, &mut h)? < 64 {
             return Err(ElfError::Truncated);
         }
         // Magic, 64-bit class, little-endian.
@@ -658,7 +670,7 @@ impl<const N: usize, const P: usize> Resolver<N, P> {
         let sh = |f: &mut dyn ReadAt, i: u64| -> Result<[u8; 64], ElfError> {
             let mut s = [0u8; 64];
             let off = i.checked_mul(shentsize).and_then(|n| shoff.checked_add(n)).ok_or(ElfError::Truncated)?;
-            if f.read_at(off, &mut s) < 64 {
+            if f.read_at(off, &mut s)? < 64 {
                 return Err(ElfError::Truncated);
             }
             Ok(s)
@@ -687,7 +699,7 @@ impl<const N: usize, const P: usize> Resolver<N, P> {
         while i < total {
             let want = (total - i).min(PIECE as u64) as usize;
             let off = i.checked_mul(24).and_then(|n| sym_off.checked_add(n)).ok_or(ElfError::Truncated)?;
-            let got = f.read_at(off, &mut buf[..want * 24]);
+            let got = f.read_at(off, &mut buf[..want * 24])?;
             if got < 24 {
                 return Err(ElfError::Truncated);
             }
@@ -709,7 +721,7 @@ impl<const N: usize, const P: usize> Resolver<N, P> {
             }
             let mut raw = [0u8; 256];
             let off = str_off.checked_add(self.sym_name[k] as u64).ok_or(ElfError::Truncated)?;
-            let got = f.read_at(off, &mut raw);
+            let got = f.read_at(off, &mut raw)?;
             let end = raw[..got].iter().position(|&c| c == 0).unwrap_or(got);
             if end == 0 {
                 continue;

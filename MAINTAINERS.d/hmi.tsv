@@ -16,3 +16,5 @@ tests/host/compose-tests/**	hmi
 tests/host/compositor-tests/**	hmi
 tools/gate/rows/hmi.{sh,tsv,d/**}	hmi
 tools/lint/areas/hmi/**	hmi
+tools/lint/lent_map_lint.py	hmi
+Documentation/hmi.md	hmi

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Second home for the anti-rollback floor (Kconfig `OTA_FLOOR_TPM_NV`). `BootMeta::min_sec_epoch` sits on the FAT volume, so anyone who can rewrite the card can roll it back. A TPM NV index holds the same number where the volume cannot reach. The floor in force is the higher of the two ([`lift`]).
-//! The backend is read once, at [`install`], and raised only from boot confirmation ([`commit`]), and only when the new value is higher. A failed raise is counted and tried again next time. BOOTMETA holds the floor until then. The backend reads before it writes (`azos_tpm::tpm::Tpm::floor_raise`).
-//! No backend (no TPM, or provisioning failed) leaves BOOTMETA as the only floor. [`commit`] is given the epoch the running slot was verified with at boot, never the volume's `min_sec_epoch`, so a forged floor cannot be ratcheted into a TPM index that only goes up.
+//! The backend is read once, at [`install`], and raised only from boot confirmation ([`commit`]), and only when the new value is higher. A failed raise is counted and tried again next time. BOOTMETA holds the floor until then. The backend reads before it writes and reads the floor back after (`azos_tpm::salted::Sealed::floor_raise`).
+//! No backend (no TPM, no loader measurement in the bound PCRs, or provisioning failed) leaves BOOTMETA as the only floor. [`commit`] is given the epoch the running slot was verified with at boot, never the volume's `min_sec_epoch`, so a forged floor cannot be ratcheted into a TPM index that only goes up.
 //! No I/O of its own. `tests/host/ota-tests` includes this file.
 
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -20,17 +20,6 @@ azos_common::ro_hook! {
 static KNOWN: AtomicU32 = AtomicU32::new(0);
 /// Raises the backend refused or could not do.
 static RAISE_FAILURES: AtomicU32 = AtomicU32::new(0);
-
-/// Password of the floor's NV index (`index` is its number). The index is a bit field the TPM only lets grow, so this value can raise the floor and cannot lower it.
-/// Derived from public inputs. It keeps out software that does not know the scheme. It does not stop someone who has read this file. The driver's policy is empty, so it is not bound to PCRs.
-#[must_use]
-pub fn nv_auth(index: u32) -> [u8; 32] {
-    const TAG: &[u8; 17] = b"azos/ota-floor/v1";
-    let mut m = [0u8; 21];
-    m[..17].copy_from_slice(TAG);
-    m[17..].copy_from_slice(&index.to_be_bytes());
-    azos_crypto::sha256::sha256(&m)
-}
 
 /// Install `backend`. `current` is what the caller just read, so a backend that cannot be read is never installed. Once, at boot.
 pub fn install(backend: &'static Backend, current: u32) {

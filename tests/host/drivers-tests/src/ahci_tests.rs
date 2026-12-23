@@ -1654,6 +1654,26 @@ fn maybe_mapped_run_stays_out() {
     assert!(dom.mapped(bus.0, PAGE));
 }
 
+/// Each completion register read is ordered before the data the HBA wrote is read: bring-up, one command, and a queued one.
+/// Canary: `io_rmb` dropped after the `PxCI` or the `PxSACT` read.
+#[test]
+fn completions_ordered_before_data() {
+    use azos_dma::order::trace::{count, Barrier};
+    let start = count(Barrier::IoRmb);
+    let hw = new_ahci(&Mock::new(1, 0, 256), false);
+    let up = count(Barrier::IoRmb);
+    assert!(up > start, "the identify data");
+    assert_eq!(read(&hw, 40, 1).0, HwStatus::Ok);
+    assert_eq!(count(Barrier::IoRmb), up + 1, "PxCI");
+    if MAX_SLOTS < 2 {
+        return;
+    }
+    let hw = new_ahci(&Mock::ncq(1, 0, 256, 32), false);
+    let up = count(Barrier::IoRmb);
+    assert_eq!(read(&hw, 40, 1).0, HwStatus::Ok);
+    assert_eq!(count(Barrier::IoRmb), up + 1, "PxSACT");
+}
+
 /// A read returns the disk's sectors across the bounce pages (13 sectors: a 4096 + 2560 PRDT), as READ DMA EXT.
 /// Canary: `ATA_READ_DMA_EXT` -> `0x24`, or `copy_out` ignoring `off`.
 #[test]

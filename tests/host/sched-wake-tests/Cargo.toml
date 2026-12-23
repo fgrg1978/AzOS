@@ -17,6 +17,7 @@ azos_chaos = { path = "../../../crates/core/chaos" }
 # task.rs re-exports MAX_TASKS from this leaf; it has no runtime dependencies
 # of its own, so it compiles for the host unchanged.
 azos_limits = { path = "../../../crates/core/limits" }
+azos_percpu = { path = "../../../crates/core/percpu" }
 # `qos.rs` and `timeprot.rs` (pulled in) read the partition contract.
 azos_arch_api = { path = "../../../arch/api" }
 azos_sched_core = { path = "../../../crates/core/sched-core" }
@@ -55,8 +56,6 @@ azos_devif = { path = "../../../crates/core/devif" }
 ready-site-narrow-canary = []
 # Gate canaries of `signal_state.rs` (pulled by path), never in a build.
 linux-sig-thread-canary = []
-# Declared for `signal_state.rs`, which names it; never on here (its SIGKILL path is the stub).
-personality-linux = []
 exec-sig-handover-canary = []
 # Gate canary (sched-wake-tests `signal_tests`): one sender cell for every signal of a slot (`later_post_keeps_other_senders` goes red).
 signal-sender-per-slot-canary = []
@@ -72,6 +71,11 @@ tp-group-not-inherited-canary = []
 tp-no-flush-canary = []
 tp-no-record-canary = []
 tp-armed-without-kconfig-canary = []
+# Predictor barrier (`barrier_decision_table`, `kernel_task_keeps_last_user`, `opt_out_keeps_held`): looks at the incoming Domain only; treats no Domain as free; a kernel task updates the held Domain; a Domain that did not opt in replaces the held one.
+barrier-next-only-canary = []
+barrier-none-free-canary = []
+barrier-kthread-updates-canary = []
+barrier-opt-out-holds-canary = []
 # `wait.rs` `client_waits_on`: a reply does not wake a caller that bounds its wait by a timer (host: sched-wake-tests `a_reply_wakes_timed_caller`).
 call-timed-wake-canary = []
 # Mirrors azos_sched's (domain.rs is pulled in): the pledge refusal bucket is the task's.
@@ -80,11 +84,17 @@ pledge-per-tid-canary = []
 # personality (Kconfig PERSONALITY_LINUX) has it; off by default, as a kernel
 # without one has none.
 personality-state = []
+# Mirror azos_sched's (the pulled-in exit_note.rs): who asks for an ended child's Domain.
+personality-linux = []
+personality-foreign = []
+domain-child-cap-canary = []
 # Gate canary (`personality_state_tests`): `Task::personality` reads the
 # state word as the id.
 personality-state-read-by-sched = []
-# Gate canary of `Task::exchange_tid`: both TIDs stay; `exec_exchanges_the_two_tids` must go red.
-tid-exchange-canary = []
+# Canary of `stop_policy::asked_carry`: `stop_follows_exec` must go red.
+exec-stop-dropped-canary = []
+# Canary of `group_table.rs`: `stale_slot_finds_no_group` must go red.
+group-entry-unchecked-canary = []
 # Gate canary (`personality_state_tests`): a hosted task's program is refused
 # in the native word.
 hosted-refusal-native-word-canary = []
@@ -105,6 +115,10 @@ exit-note-any-domain-canary = []
 domain-last-member-snapshot-canary = []
 # Gate canary (sched-wake-tests `domain_death`): the exit code is read only while the Domain has a member (`exit_code`), so a binder after the last leave hears nothing.
 domain-exit-code-through-get-canary = []
+# Gate canary (trap-tests `entry_fold`): an exiting task does not fold its entries into its Domain.
+entry-fold-lost-canary = []
+# Gate canary (trap-tests `entry_fold`): a read does not check that no fold overlapped it.
+entry-fold-no-seq-canary = []
 # Gate canary (sched-wake-tests `domain_narrow`): a Domain created beneath a narrowed one starts without its page limit (`create_child`).
 narrow-cap-not-inherited-canary = []
 # Gate canaries (sched-wake-tests `domain_tests`): a slot's generation wraps without revoking its handles;
@@ -112,6 +126,9 @@ narrow-cap-not-inherited-canary = []
 domain-wrap-no-sweep-canary = []
 domain-nest-past-walk-canary = []
 domain-orphan-root-canary = []
+# Gate canary (sched-wake-tests `domain_tests`): a handle's claim or give-back is not checked again under the lock (`claim_handle_in`), so a
+# Domain that ended in between marks or clears the one that took its slot.
+domain-claim-unlocked-canary = []
 # `timer_heap.rs` (pulled by path): every slot gets one rank.
 timer-rank-canary = []
 # `domain::leave` gives a dead Domain's growth back to the pool (`PageBudget::release_growth`); the canary keeps it.
@@ -125,6 +142,10 @@ kill-reblock-canary = []
 rt-proxy-canary = ["azos_sched_core/rt-proxy-canary"]
 # The shared rt_core.rs names the CPU-mask canary in a `cfg!`; declared, never enabled.
 rt-mask32-canary = ["azos_sched_core/rt-mask32-canary"]
+# Canary of `bound_band.rs`: a slot that leaves its CPU is not debited; `leaving_the_band_uncounts` must go red.
+bound-band-drift-canary = []
+# Canary of `hart_set.rs`: the mask holds 32 harts; `cpu_past_31_stays_parked` must go red.
+park-mask32-canary = []
 # Gate canary of `rt_core.rs`, never in a build: a throttled reservation is
 # exhausted again by each accounting point (`cbs_overrun_is_counted_once`).
 cbs-recount-canary = ["azos_sched_core/cbs-recount-canary"]
@@ -142,6 +163,11 @@ elf-page-copy-canary = ["azos_image/elf-page-copy-canary"]
 elf-fill-canary = ["azos_image/elf-fill-canary"]
 elf-etype-canary = ["azos_image/elf-etype-canary"]
 elf-reloc-type-canary = ["azos_image/elf-reloc-type-canary"]
+foreign-interp-canary = ["azos_image/foreign-interp-canary"]
+relro-writable-canary = ["azos_image/relro-writable-canary"]
+aslr-fixed-seed-canary = ["azos_image/aslr-fixed-seed-canary"]
+lx-dyn-bias-canary = ["azos_image/lx-dyn-bias-canary"]
+elf-span-mmap-canary = ["azos_image/elf-span-mmap-canary"]
 abi-pre-v1-loaded-canary = ["azos_image/abi-pre-v1-loaded-canary"]
 sysimage-note-ignored-canary = ["azos_image/sysimage-note-ignored-canary"]
 sysimage-boot-unverified-canary = ["azos_image/sysimage-boot-unverified-canary"]
@@ -159,6 +185,14 @@ tid-reuse-gen-canary = []
 # `scheduler/wake/preempt.rs`: the canary build never asks the waking CPU to
 # reschedule, and `a_preempting_wake_on_the_same_cpu_sets_need_resched` must fail.
 wake-preempt-canary = []
+# `eevdf_core.rs`, compiled here for `fair_wake_preempts`: the canary build never preempts for a fair wake, and
+# `earlier_fair_wake_owes_resched` must fail. The other features are declared so the file compiles without `unexpected_cfgs`.
+fair-wake-preempt-canary = []
+eevdf-weight-canary = []
+eevdf-eligible-canary = []
+eevdf-noclamp-canary = []
+eevdf-norebase-canary = []
+eevdf-nowake-canary = []
 # `scheduler/wake/attrib.rs`: the canary build never recognises a bound line's
 # delivery nor an interrupt handler's wake, and `an_irq_wake_names_its_line` must fail.
 wake-attrib-canary = []
@@ -174,3 +208,5 @@ call-slot-park-canary = ["azos_devif/call-slot-park-canary"]
 ipc-budget-canary = ["azos_sched_core/ipc-budget-canary"]
 # Pulled in by #[path] from crates/core/sched/src/domain.rs.
 receipt-global-id-canary = []
+# Pulled in by #[path] from crates/core/sched/src/domain.rs.
+calls-kept-canary = []

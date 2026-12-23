@@ -8,7 +8,8 @@ build = "build.rs"
 description = """
 Real-time clock drivers: the `Rtc` trait and four chips behind it, the QEMU
 goldfish RTC (riscv64), the PL031 (aarch64 `virt`), the MC146818 CMOS clock
-(x86_64) and the PCF8563 over I2C (boards). Pure (no_std, no allocation, no
+(x86_64) and the PCF8563 over I2C (boards), and the clock of UEFI runtime
+services; the `Alarm` trait (one-shot wake) on all but the PCF8563. Pure (no_std, no allocation, no
 unsafe, no statics): the host supplies the register window and the I/O ports
 (`azos_drvkit`) or the I2C device call; tests/host/drivers-tests drives each chip against a register file
 that behaves like it.
@@ -18,3 +19,20 @@ that behaves like it.
 # Paths, not `workspace = true`: userspace/drivers/rtc_drv builds standalone.
 azos_drvkit = { path = "../kit" }
 azos_devif = { path = "../../core/devif" }
+
+[features]
+# Host canaries (tests/host/drivers-tests/src/rtc_alarm.rs): each turns the test named beside it red.
+# The PL031 alarm is not checked against the counter after arming.
+rtc-late-arm-canary = []
+# The CMOS alarm accepts a time a day or more ahead, which it would fire at today.
+rtc-alarm-wraps-canary = []
+# The CMOS alarm flag left from an earlier alarm is not cleared before the new one is enabled.
+rtc-cmos-stale-flag-canary = []
+# The goldfish alarm writes the commit word (low) before the high word.
+rtc-goldfish-low-first-canary = []
+# UEFI: a timeout does not stop later calls; the zone is applied with the wrong sign.
+rtc-efi-no-latch-canary = []
+rtc-efi-zone-sign-canary = []
+
+[lints]
+workspace = true

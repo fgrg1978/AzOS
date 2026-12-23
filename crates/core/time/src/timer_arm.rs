@@ -48,6 +48,13 @@ pub fn earlier_than_programmed(programmed: u64, deadline: u64) -> bool {
     programmed != NOT_ARMED && deadline < programmed
 }
 
+/// Counter ticks since the programmed event fell due, 0 while it is ahead or none was armed.
+/// A CPU that runs programs its next event within the interrupt, so a large value is a CPU that stood still or runs masked.
+#[inline]
+pub fn overdue(programmed: u64, now: u64) -> u64 {
+    if programmed == NOT_ARMED { 0 } else { now.saturating_sub(programmed) }
+}
+
 /// Hart-0 keepalives in one watchdog timeout. Only hart 0's timer interrupt
 /// feeds the dog, and three in a row can be lost or late (masked interrupts,
 /// a long section, re-arm lag) before it fires. Linux pings at timeout/2.
@@ -62,5 +69,20 @@ pub const fn keepalive_us(timeout_ms: u32) -> Option<u64> {
         None
     } else {
         Some((timeout_ms as u64).saturating_mul(1_000) / KEEPALIVES_PER_TIMEOUT)
+    }
+}
+
+/// Lowest watchdog timeout, ms: `hard_floor_ms` (the configuration's floor),
+/// or four kicks at the busy tick `1 / sched_hz`, whichever is longer. Hart 0
+/// kicks once per tick while busy, and [`KEEPALIVES_PER_TIMEOUT`] of them must
+/// fit in a timeout, as the idle keepalive already assumes.
+#[inline]
+pub const fn watchdog_floor_ms(sched_hz: u64, hard_floor_ms: u32) -> u32 {
+    let tick_ms = if sched_hz == 0 { 0 } else { 1_000_u64.div_ceil(sched_hz) };
+    let kicks = KEEPALIVES_PER_TIMEOUT * tick_ms;
+    if kicks > hard_floor_ms as u64 {
+        if kicks > u32::MAX as u64 { u32::MAX } else { kicks as u32 }
+    } else {
+        hard_floor_ms
     }
 }

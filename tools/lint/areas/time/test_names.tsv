@@ -5,6 +5,6 @@
 # and `test_names.py --write` records the drop in the same commit.
 # file	over
 tests/host/ptpd-tests/src/l2_tests.rs	4
-tests/host/ptpd-tests/src/row.rs	3
+tests/host/ptpd-tests/src/row.rs	2
 tests/host/ptpd-tests/src/tests.rs	31
 tests/host/time-tests/src/lib.rs	5

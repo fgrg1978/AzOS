@@ -281,7 +281,7 @@ fn an_active_open_offers_both_options_in_a_syn_whose_window_is_not_scaled() {
 /// `STATE` is exact: resizing a `TcpConn` field fails here. Update the figures in `config/limits/Kconfig.limits` (also `crates/net/stack/Kconfig.net`) with it.
 #[test]
 fn a_connection_is_two_rings_of_the_configured_size_plus_fixed_state() {
-    const STATE: usize = 6_168;
+    const STATE: usize = 6_176;
     let one = core::mem::size_of::<tcp::TcpConn>();
     println!(
         "[tcp-size] TCP_BUF_SIZE {TCP_BUF_SIZE} B: size_of::<TcpConn>() = {one} B, \

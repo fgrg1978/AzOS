@@ -16,3 +16,6 @@ azos_config  = { workspace = true }
 # The stale-sample canary: every reading carries the first reading's
 # acquisition stamp (kernel feature `sensor-ts-freeze`). Never in a board build.
 freeze-acq-stamp = []
+
+[lints]
+workspace = true

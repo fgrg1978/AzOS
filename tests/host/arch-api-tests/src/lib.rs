@@ -155,6 +155,8 @@ mod pmu;
 
 // Ring-3 port I/O: a thread's open ports and their keys (`ioport.rs`).
 #[cfg(test)]
+mod intr_remap;
+#[cfg(test)]
 mod ioport;
 #[cfg(test)]
 mod qos;
@@ -525,7 +527,7 @@ mod tests {
         fn flush_tlb_all(&self) {}
         fn flush_tlb_page(&self, _va: usize) { AGING_FLUSHES.with(|c| c.set(c.get() + 1)); }
         fn tlb_shootdown(&self, _root_phys: usize, _va: usize, _len: usize) -> usize { 0 }
-        fn root_holders(&self, _root_phys: usize) -> usize { 0 }
+        fn root_holders(&self, _root_phys: usize) -> azos_arch_api::CpuMask { azos_arch_api::CpuMask::EMPTY }
 
         // The aging seam (`azos_arch_api::aging`): the stub's A bit is bit 4,
         // D is bit 5 and "member of a contiguous run" bit 6, all free in its
@@ -534,18 +536,32 @@ mod tests {
         fn pte_accessed_bit(&self) -> u64 { AGING_BIT.with(|c| c.get()) }
         fn contig_run_pages(&self) -> usize { AGING_RUN.with(|c| c.get()) }
         fn pte_is_contig(&self, word: u64) -> bool { word & STUB_CONTIG != 0 }
+
+        // The dirty seam: D (`STUB_D`) is the state, a word with `STUB_UNTRACKED` carries none.
+        fn dirty_in_hardware(&self) -> bool { DIRTY_ON.with(|c| c.get()) }
+        fn dirty_by_fault(&self) -> bool { DIRTY_FAULT.with(|c| c.get()) }
+        fn pte_hw_dirty(&self, word: u64) -> Option<bool> {
+            (word & STUB_UNTRACKED == 0).then_some(word & STUB_D != 0)
+        }
+        fn pte_clear_dirty(&self, word: u64) -> u64 { word & !STUB_D }
+        fn pte_set_dirty(&self, word: u64) -> u64 { word | STUB_D }
     }
 
     /// The stub's A bit when a row asks for one (`AGING_BIT`), D, and the run mark.
     pub(crate) const STUB_A: u64 = 1 << 4;
     pub(crate) const STUB_D: u64 = 1 << 5;
     pub(crate) const STUB_CONTIG: u64 = 1 << 6;
+    pub(crate) const STUB_UNTRACKED: u64 = 1 << 7;
 
     thread_local! {
         /// What `pte_accessed_bit` answers: 0 (no model) until a row sets it.
         pub(crate) static AGING_BIT: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
         /// What `contig_run_pages` answers.
         pub(crate) static AGING_RUN: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+        /// What `dirty_in_hardware` answers.
+        pub(crate) static DIRTY_ON: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+        /// What `dirty_by_fault` answers.
+        pub(crate) static DIRTY_FAULT: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
         /// `flush_tlb_page` calls.
         pub(crate) static AGING_FLUSHES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
     }
@@ -1801,7 +1817,7 @@ mod aarch64_gic_user_spi_tests {
     }
 }
 
-/// Item 3: the device tree's SPI trigger, as `user_spi_bind`
+/// Item 3: the device tree's SPI trigger, as `Gic::route_user`
 /// reads it. Pure bitmaps.
 #[cfg(test)]
 mod aarch64_gic_dtb_trigger_tests {
@@ -2133,6 +2149,11 @@ fn splitmix64_matches_the_reference_stream() {
 #[cfg(test)]
 mod tlb_space_mask_tests {
     use azos_arch_api::tlb_gen::{space_targets, SpaceTable, STALE};
+    use azos_percpu::CpuSet;
+
+    fn mask(bits: u64) -> CpuSet<1> {
+        CpuSet::from_words([bits])
+    }
 
     /// The record of who ran a space is read after the caller's PTE store, or
     /// a hart can run the space and leave unseen between the two (store-load
@@ -2149,7 +2170,7 @@ mod tlb_space_mask_tests {
             .collect::<Vec<_>>()
             .join("\n");
         let fence = body.find("fence(Ordering::SeqCst)").expect("a fence in the code of the function");
-        let lookup = body.find("SPACES.lookup(").expect("the lookup");
+        let lookup = body.find("SPACES.lookup_in(tg,").expect("the lookup, against the generation read before it");
         assert!(fence < lookup, "the fence comes first");
     }
 
@@ -2158,7 +2179,7 @@ mod tlb_space_mask_tests {
     /// first three asserts fail.
     #[test]
     fn the_record_gives_every_thread_of_a_space_one_asid() {
-        let t: SpaceTable<16> = SpaceTable::new();
+        let t: SpaceTable<16, 1> = SpaceTable::new();
         assert_eq!(t.asid_of(0x8_0123), 0, "no record before the first assign");
         assert!(t.assign(0x8_0123, 5));
         // Two threads of the space looking it up meet on one ASID.
@@ -2167,7 +2188,7 @@ mod tlb_space_mask_tests {
         // A hart recording the space (the mask) shares the record's slot.
         assert!(t.note(0x8_0123, 2, 8));
         assert_eq!(t.asid_of(0x8_0123), 5);
-        assert_eq!(t.lookup(0x8_0123, 8), Some(0b100));
+        assert_eq!(t.lookup(0x8_0123, 8), Some(mask(0b100)));
         // A reused root frame is a new space: its ASID replaces the old.
         assert!(t.assign(0x8_0123, 9));
         assert_eq!(t.asid_of(0x8_0123), 9);
@@ -2178,7 +2199,7 @@ mod tlb_space_mask_tests {
 
     #[test]
     fn a_rollover_reset_empties_the_record() {
-        let t: SpaceTable<16> = SpaceTable::new();
+        let t: SpaceTable<16, 1> = SpaceTable::new();
         assert!(t.assign(0x42, 7));
         t.reset(3);
         assert_eq!(t.asid_of(0x42), 0, "a new generation re-tags every space");
@@ -2188,7 +2209,7 @@ mod tlb_space_mask_tests {
 
     #[test]
     fn assign_probes_the_whole_table_and_fails_only_when_full() {
-        let t: SpaceTable<4> = SpaceTable::new();
+        let t: SpaceTable<4, 1> = SpaceTable::new();
         // Keys that all hash near each other still fit every slot: `assign`
         // is not bounded by the mask's probe limit.
         for k in 1..=4usize {
@@ -2203,15 +2224,15 @@ mod tlb_space_mask_tests {
 
     #[test]
     fn note_sets_and_lookup_reads_the_harts_that_ran() {
-        let t: SpaceTable<16> = SpaceTable::new();
-        assert_eq!(t.lookup(0x8_0123, 8), Some(0), "a space nobody ran has no harts");
+        let t: SpaceTable<16, 1> = SpaceTable::new();
+        assert_eq!(t.lookup(0x8_0123, 8), Some(mask(0)), "a space nobody ran has no harts");
         assert!(t.note(0x8_0123, 1, 8));
         assert!(t.note(0x8_0123, 3, 8));
         assert!(t.note(0x8_0123, 3, 8));
         assert!(t.note(0x8_0456, 2, 8));
-        assert_eq!(t.lookup(0x8_0123, 8), Some(0b1010));
-        assert_eq!(t.lookup(0x8_0456, 8), Some(0b0100));
-        assert_eq!(t.lookup(0x8_0789, 8), Some(0));
+        assert_eq!(t.lookup(0x8_0123, 8), Some(mask(0b1010)));
+        assert_eq!(t.lookup(0x8_0456, 8), Some(mask(0b0100)));
+        assert_eq!(t.lookup(0x8_0789, 8), Some(mask(0)));
     }
 
     /// The fact `azos_sched::asid::prepare_switch`'s memo restates (
@@ -2222,7 +2243,7 @@ mod tlb_space_mask_tests {
     /// and the asserts below fail.
     #[test]
     fn a_recorded_hart_stays_recorded_until_the_reset() {
-        let t: SpaceTable<4> = SpaceTable::new();
+        let t: SpaceTable<4, 1> = SpaceTable::new();
         assert!(t.note(0x8_0123, 3, 4));
         for k in 1..=3usize {
             assert!(t.note(k, 0, 4));
@@ -2230,9 +2251,9 @@ mod tlb_space_mask_tests {
         assert!(!t.note(99, 1, 4), "the table is full: an overflow");
         assert!(t.assign(0x8_0123, 9), "a reused frame takes a new ASID");
         assert!(t.note(0x8_0123, 1, 4));
-        assert_eq!(t.lookup(0x8_0123, 4), Some(0b1010), "hart 3 is still recorded");
+        assert_eq!(t.lookup(0x8_0123, 4), Some(mask(0b1010)), "hart 3 is still recorded");
         t.reset(2);
-        assert_eq!(t.lookup(0x8_0123, 4), Some(0), "only the reset forgets it");
+        assert_eq!(t.lookup(0x8_0123, 4), Some(mask(0)), "only the reset forgets it");
     }
 
     /// `note_ran` answers whether the table holds the record: the switch
@@ -2240,58 +2261,102 @@ mod tlb_space_mask_tests {
     /// `tlb-space-mask-drop` canary records nothing and must answer false.
     #[test]
     fn note_ran_answers_whether_the_hart_is_recorded() {
-        use azos_arch_api::tlb_gen::{note_ran, CANARY_SPACE_MASK_DROP, SPACES, SPACE_MASK, SPACE_PROBE};
+        use azos_arch_api::tlb_gen::{note_ran, CANARY_SPACE_MASK_DROP, HARTS, SPACES, SPACE_MASK, SPACE_PROBE};
         use core::sync::atomic::Ordering;
-        assert!(note_ran(0, 1), "key 0 keeps no record and needs none");
-        assert!(note_ran(0x7_7701, 1));
+        assert!(SPACES.note(0x42, HARTS - 1, 1));
+        assert!(!SPACES.note(0x42, HARTS, 1));
+        assert_eq!(SPACES.lookup(0x42, 1), None);
+        SPACES.reset(1);
+        let h = (HARTS - 1).min(1);
+        assert!(note_ran(0, h), "key 0 keeps no record and needs none");
+        assert!(note_ran(0x7_7701, h));
         if !SPACE_MASK {
             eprintln!("SKIP note_ran_answers_whether_the_hart_is_recorded (mask half): the space mask is off in this build");
             return;
         }
-        assert_eq!(SPACES.lookup(0x7_7701, SPACE_PROBE).map(|m| m & 0b10), Some(0b10));
+        assert_eq!(SPACES.lookup(0x7_7701, SPACE_PROBE).map(|m| m.test(h)), Some(true));
         CANARY_SPACE_MASK_DROP.store(true, Ordering::Relaxed);
-        let dropped = note_ran(0x7_7702, 2);
+        let dropped = note_ran(0x7_7702, h);
         CANARY_SPACE_MASK_DROP.store(false, Ordering::Relaxed);
         assert!(!dropped, "a dropped note must not be memoised");
     }
 
     #[test]
     fn reset_clears_every_hart_and_records_the_generation() {
-        let t: SpaceTable<16> = SpaceTable::new();
+        let t: SpaceTable<16, 1> = SpaceTable::new();
         t.note(0x42, 5, 8);
         t.reset(7);
         assert_eq!(t.generation(), 7);
-        assert_eq!(t.lookup(0x42, 8), Some(0));
+        assert_eq!(t.lookup(0x42, 8), Some(mask(0)));
         t.note(0x42, 0, 8);
-        assert_eq!(t.lookup(0x42, 8), Some(1));
+        assert_eq!(t.lookup(0x42, 8), Some(mask(1)));
+    }
+
+    /// Hart 2 ran the space on generation 1 and switched away with its entries. A shootdown that reads the generation at step `from` of
+    /// the rollover's reset and the record at step `to` must mark it, wherever the two fall: the hart may switch back in, still on
+    /// generation 1, and keep its TLB.
+    fn marked_across_a_reset(from: usize, to: usize) -> bool {
+        const H: usize = 2;
+        const KEY: usize = 0x42;
+        let t: SpaceTable<4, 1> = SpaceTable::new();
+        // First, so that it has the slot its hash names: a lookup then finds the key while its harts are already gone.
+        assert!(t.note(KEY, H, 4));
+        for k in 1..=2 {
+            assert!(t.note(k, 0, 4));
+        }
+        let (mut seen, mut marked) = (None, None);
+        t.reset_with(2, |step| {
+            if step == from {
+                seen = Some(t.generation());
+            }
+            if step == to {
+                let g = seen.expect("the generation is read first");
+                marked = Some(space_targets(t.lookup_in(g, KEY, 4), |_| 1, g, 4, 0).test(H));
+            }
+        });
+        marked.expect("the reset has that many steps")
+    }
+
+    /// Canaries `tlb-reset-open-canary` (a lookup during the clearing), `tlb-reset-unseen-canary` (one after it, by a shootdown that began
+    /// before). Mutations: raise `overflow` alone, or lower a flag before the generation is stored.
+    #[test]
+    fn rollover_hides_no_hart() {
+        let mut steps = 0;
+        SpaceTable::<4, 1>::new().reset_with(2, |_| steps += 1);
+        assert_eq!(steps, 2 * 4 + 4, "each store a shootdown can see apart");
+        for from in 0..steps {
+            for to in from..steps {
+                assert!(marked_across_a_reset(from, to), "generation read at step {from}, record at step {to} of {steps}");
+            }
+        }
     }
 
     #[test]
     fn a_full_probe_window_overflows_and_a_miss_becomes_unknown() {
-        let t: SpaceTable<4> = SpaceTable::new();
+        let t: SpaceTable<4, 1> = SpaceTable::new();
         for k in 1..=4usize {
             assert!(t.note(k, 0, 4));
         }
         assert!(!t.note(99, 1, 4), "a fifth key cannot fit four slots");
         assert_eq!(t.lookup(99, 4), None, "an overflowed miss must mean every hart");
-        assert_eq!(t.lookup(2, 4), Some(1), "a recorded key still answers exactly");
+        assert_eq!(t.lookup(2, 4), Some(mask(1)), "a recorded key still answers exactly");
         t.reset(2);
-        assert_eq!(t.lookup(99, 4), Some(0), "the reset clears the overflow");
+        assert_eq!(t.lookup(99, 4), Some(mask(0)), "the reset clears the overflow");
     }
 
     #[test]
     fn shootdown_targets_only_the_harts_that_ran_in_this_generation() {
         // Harts 0..4, all on generation 9; the space ran on 1 and 3; 0 shoots.
         let g = |_h: usize| 9;
-        assert_eq!(space_targets(Some(0b1010), g, 9, 4, 0), 0b1010);
+        assert_eq!(space_targets(Some(mask(0b1010)), g, 9, 4, 0), mask(0b1010));
         // The shooter is left out even when it ran the space...
-        assert_eq!(space_targets(Some(0b1011), g, 9, 4, 0), 0b1010);
+        assert_eq!(space_targets(Some(mask(0b1011)), g, 9, 4, 0), mask(0b1010));
         // ...unless it asks to be included (x86_64).
-        assert_eq!(space_targets(Some(0b1011), g, 9, 4, usize::MAX), 0b1011);
+        assert_eq!(space_targets(Some(mask(0b1011)), g, 9, 4, usize::MAX), mask(0b1011));
         // Nobody ran it: nobody is marked.
-        assert_eq!(space_targets(Some(0), g, 9, 4, 0), 0);
+        assert_eq!(space_targets(Some(mask(0)), g, 9, 4, 0), mask(0));
         // Harts past the bound are never named.
-        assert_eq!(space_targets(Some(0b1_0000), g, 9, 4, 0), 0);
+        assert_eq!(space_targets(Some(mask(0b1_0000)), g, 9, 4, 0), mask(0));
     }
 
     #[test]
@@ -2299,12 +2364,54 @@ mod tlb_space_mask_tests {
         // Hart 2 is still on generation 8 (it may hold this space's entries
         // from before the reset); hart 3 is already STALE.
         let gens = [9u32, 9, 8, STALE];
-        assert_eq!(space_targets(Some(0b0010), |h| gens[h], 9, 4, 0), 0b1110);
+        assert_eq!(space_targets(Some(mask(0b0010)), |h| gens[h], 9, 4, 0), mask(0b1110));
     }
 
     #[test]
     fn an_unknown_space_marks_every_hart_but_the_shooter() {
-        assert_eq!(space_targets(None, |_| 9, 9, 4, 2), 0b1011);
+        assert_eq!(space_targets(None, |_| 9, 9, 4, 2), mask(0b1011));
+    }
+
+    #[test]
+    fn wide_record_survives_until_rollover() {
+        let t = SpaceTable::<16, 3>::new();
+        let ids = [0, 63, 64, 127, 128, 191];
+        for h in ids {
+            assert!(t.note(0x42, h, 8));
+        }
+        let ran = t.lookup(0x42, 8).unwrap();
+        assert_eq!(ran.words(), &[0x8000_0000_0000_0001; 3]);
+        assert_eq!(ran.iter().collect::<Vec<_>>(), ids);
+        assert!(t.assign(0x42, 3));
+        assert_eq!(t.lookup(0x42, 8), Some(ran));
+        t.reset(2);
+        assert_eq!(t.lookup(0x42, 8), Some(CpuSet::EMPTY));
+    }
+
+    #[test]
+    fn unrepresentable_hart_invalidates_record() {
+        let t = SpaceTable::<16, 3>::new();
+        assert!(t.note(0x42, 64, 8));
+        assert!(!t.note(0x42, 192, 8));
+        assert_eq!(t.lookup(0x42, 8), None, "even a recorded key is unknown");
+        assert_eq!(t.lookup(0x43, 8), None);
+        assert!(t.note(0x43, 128, 8));
+        assert_eq!(t.lookup(0x43, 8), None);
+        t.reset(2);
+        assert_eq!(t.lookup(0x42, 8), Some(CpuSet::EMPTY));
+    }
+
+    #[test]
+    fn wide_targets_respect_detected_bound() {
+        let ran = CpuSet::<3>::from_words([1 << 63, 1, (1 << 63) | 1]);
+        let gens = |h| if h == 127 { STALE } else { 9 };
+        let targets = space_targets(Some(ran), gens, 9, 129, 63);
+        assert_eq!(targets.iter().collect::<Vec<_>>(), [64, 127, 128]);
+        let all = space_targets(Some(ran), |_| 9, 9, 192, usize::MAX);
+        assert_eq!(all, ran);
+        let unknown = space_targets::<3, { usize::MAX }>(None, |_| 9, 9, 129, 64);
+        assert_eq!(unknown.weight(), 128);
+        assert!(unknown.test(128) && !unknown.test(64) && !unknown.test(129));
     }
 
     /// N12d (aarch64 `TLBI ASIDE1IS`): a broadcast scoped to the record's
@@ -2603,5 +2710,34 @@ mod aarch64_gicv2_tests {
         select(0x10_7fff_9000, 0x1000, 0x10_7fff_a000, 0x2000);
         assert!(active());
         assert_eq!(windows(), [(0x10_7fff_9000, 0x1000), (0x10_7fff_a000, 0x2000)]);
+    }
+}
+
+#[cfg(test)]
+mod mte_controls {
+    use crate::aarch64_mmu as m;
+
+    const PFR1_MTE2: u64 = 2 << 8;
+    const PFR1_MTE2_SYNC_ONLY: u64 = PFR1_MTE2 | 0xF << 40;
+
+    #[test]
+    fn no_tag_checks_cannot_follow() {
+        assert!(m::mte::missing(m::mte::TCR_TCMA1, 1 << 8), "FEAT_MTE only has the instructions");
+        assert!(!m::mte::missing(m::mte::TCR_TCMA1, PFR1_MTE2));
+        assert!(!m::mte::missing(0, 0), "the boot CPU did not turn tags on");
+    }
+
+    #[test]
+    fn sync_only_cpu_stays_sync() {
+        assert_eq!(m::mte::tcf(PFR1_MTE2_SYNC_ONLY), 0b01);
+    }
+
+    #[test]
+    fn the_tagged_attribute_replaces_normal() {
+        let v = m::mte::mair_value(PFR1_MTE2, true);
+        let b = (v >> (8 * m::MAIR_IDX_NORMAL)) & 0xFF;
+        assert!(b == 0xFF || b == m::mte::MAIR_ATTR_NORMAL_TAGGED, "Normal WB, or its Tagged form when the image asks for tags");
+        assert_eq!(m::mte::mair_value(0, true), m::MAIR_VALUE, "a CPU without tag checks keeps Normal");
+        assert_eq!(m::mte::mair_value(PFR1_MTE2, false), m::MAIR_VALUE, "A64_MTE n keeps Normal");
     }
 }

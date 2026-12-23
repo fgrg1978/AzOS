@@ -8,6 +8,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use azos_abi::cap::CapPerms;
+use azos_crypto::seed_policy::{verdict, Posture, Use, Verdict};
 use azos_devif::entropy::{DRAW_WORDS, FEED_WORDS};
 use azos_devif::{outcome, Out};
 use azos_sync::SpinLock;
@@ -41,9 +42,22 @@ pub(crate) fn kernel_fill_hook() -> Option<fn(&mut [u8]) -> bool> {
     *ENTROPY_FILL_HOOK.lock()
 }
 
-/// Strict kernel and endpoint callers must pass both the readiness probe and the draw.
-pub(crate) fn fill_kernel(buf: &mut [u8]) -> bool {
-    kernel_fill_hook().is_some_and(|fill| fill(&mut []) && fill(buf))
+/// A secret use draws only when the profile's policy allows it with the pool as it is. A refusal is counted and the first of a boot is recorded.
+/// `tid` is the asking task, 0 for the kernel itself.
+pub(crate) fn fill_for(what: Use, tid: u32, buf: &mut [u8]) -> bool {
+    fill_with(Posture::from_fail_closed(azos_limits::ENTROPY_UNSEEDED_FAIL_CLOSED), what, tid, buf)
+}
+
+pub(crate) fn fill_with(posture: Posture, what: Use, tid: u32, buf: &mut [u8]) -> bool {
+    let Some(fill) = kernel_fill_hook() else {
+        note_unseeded_refusal(tid);
+        return false;
+    };
+    if verdict(posture, fill(&mut []), what) != Verdict::Allowed {
+        note_unseeded_refusal(tid);
+        return false;
+    }
+    fill(buf)
 }
 
 /// Unseeded refusals this boot (the recorded first one included).
@@ -94,9 +108,8 @@ impl azos_devif::Entropy for Server {
         }
         let len = words as usize * 8;
         let mut buf = [0u8; DRAW_BYTES];
-        if !fill_kernel(&mut buf[..len]) {
+        if !fill_for(Use::Transport, self.0.tid, &mut buf[..len]) {
             wipe(&mut buf);
-            note_unseeded_refusal(self.0.tid);
             return Out::err(outcome::NOT_READY);
         }
         let mut out = [0u64; DRAW_WORDS];

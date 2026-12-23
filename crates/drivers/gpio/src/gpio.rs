@@ -99,6 +99,11 @@ fn edge_pin() -> Option<u32> {
     }
 }
 
+/// The input whose edges wake a task: the stop pin the kill switch reads now, which may not be the one the configuration names by now.
+pub fn gpio_edge_pin() -> Option<u32> {
+    edge_pin()
+}
+
 /// How many inputs can have their edges counted at once.
 pub const COUNTED_PINS: usize = 4;
 static COUNT_PIN: [AtomicU32; COUNTED_PINS] = [const { AtomicU32::new(NO_PIN) }; COUNTED_PINS];

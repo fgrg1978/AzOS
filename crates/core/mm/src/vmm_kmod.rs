@@ -59,20 +59,19 @@ pub fn kmod_set_exec(start: usize, end: usize, exec: bool) -> bool {
         perms.write = !exec;
         perms.exec = exec;
         let Ok(new) = ARCH.pte_make_leaf(ARCH.pte_phys(old), perms, 0) else { return false };
-        // SAFETY: the same leaf, its frame and memory type kept; a change of
-        // permissions alone needs no break-before-make.
-        unsafe { crate::pt::pt_set(p, new | keep_global(old)) };
+        // The same frame and memory type: a change of permissions alone needs no break-before-make.
+        pt_put(p, new | keep_global(old));
         let Some(back) = leaf0(kpt, va).map(|w| ARCH.pte_perms(w)) else { return false };
         if back.exec != exec || back.write == exec {
             return false;
         }
-        ARCH.flush_tlb_page_all(va);
+        crate::shoot::kernel_page(va);
         va += PAGE_SIZE;
     }
     if exec {
         // SAFETY: the range is mapped and readable; cleaning writes nothing.
         unsafe { ARCH.dcache_clean(start, end - start) };
-        ARCH.icache_sync_all();
+        crate::shoot::code();
     }
     true
 }

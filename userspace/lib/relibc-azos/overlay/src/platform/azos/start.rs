@@ -3,7 +3,7 @@
 //! Process entry and the main thread's TLS.
 //!
 //! The kernel does not build a stack of strings. `SYS_SPAWN_EX` leaves a
-//! startup block (arguments, environment, cwd, descriptors) and puts its
+//! startup block (arguments, roles, opaque personality bytes) and puts its
 //! address in the second argument register (`a1` / `x1` / `rsi`).
 //! `relibc_start_v1` wants a System V stack: `argc`, `argv`, `envp`, and an
 //! auxiliary vector. `relibc_azos_start` builds that from the block. The aux
@@ -11,13 +11,9 @@
 //! lld maps those headers at the start of the read-only segment and defines
 //! `__ehdr_start` as the ELF header.
 //!
-//! On x86_64, ring 3 cannot write FS base. `CR4.FSGSBASE` is off, and relibc
-//! addresses TLS through FS. The kernel installs a thread pointer only in
-//! `SYS_THREAD_CREATE`. The first thread builds the TCB, starts a second thread
-//! with that pointer, and parks. The second thread enters relibc again, finds
-//! the TCB, and runs `main`. The process is then a multi-thread group. RISC-V
-//! and AArch64 write `tp` / `TPIDR_EL0` from ring 3. If the kernel later
-//! enables `HWCAP_X86_FSGSBASE`, this becomes one `wrfsbase`.
+//! relibc addresses TLS through the thread pointer. RISC-V and AArch64 write
+//! `tp` / `TPIDR_EL0` from ring 3. On x86_64 it is the FS base, which ring 3
+//! cannot write, so the main thread asks the kernel (`DOMAIN_SET_THREAD_POINTER`).
 
 // Entry, thread pointer, and TLS layout differ by ISA. Any other target fails the build.
 #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64")))]
@@ -85,13 +81,6 @@ struct Phdr {
 
 const PT_TLS: u32 = 7;
 
-/// Bound from the spawn request (`azos_abi::ushell`). A boot-started image has an empty list.
-/// `STACK_WORDS` also fits both pointer lists, their NULs, and five aux pairs.
-const MAX_ARGS: usize = azos_abi::ushell::SPAWN_ARGC_MAX;
-const MAX_ENVS: usize = azos_abi::ushell::SPAWN_ENVC_MAX;
-const STACK_WORDS: usize = 1 + MAX_ARGS + 1 + MAX_ENVS + 1 + 2 * 5;
-
-static mut STACK: [usize; STACK_WORDS] = [0; STACK_WORDS];
 static mut TLS_PHDR: Phdr =
     Phdr { p_type: PT_TLS, p_flags: 4, p_offset: 0, p_vaddr: 0, p_paddr: 0, p_filesz: 0, p_memsz: 0, p_align: 0 };
 
@@ -127,28 +116,39 @@ fn image_tls() -> Option<Phdr> {
 /// # Safety
 /// Once, on the first thread, before anything else runs.
 unsafe fn build_stack() -> &'static crate::start::Stack<'static> {
-    let argc = azos_libsys::argc().min(MAX_ARGS);
-    let stack = unsafe { &mut *ptr::addr_of_mut!(STACK) };
+    let argc = azos_libsys::argc();
+    let argv = azos_libsys::argv_blob();
+    let env = azos_libsys::personality_blob();
+    let (words, bytes) = super::startup_layout::startup_stack_size(argc, argv, env).unwrap_or_else(|| azos_libsys::exit(127));
+    let table_bytes = words * core::mem::size_of::<usize>();
+    let ptr = azos_libsys::mem::map_anon(bytes, azos_libsys::mem::Prot::READ.union(azos_libsys::mem::Prot::WRITE))
+        .unwrap_or_else(|_| azos_libsys::exit(127));
+    // SAFETY: the new mapping lasts for the process. Its aligned pointer table and string area are disjoint.
+    let (stack, strings) = unsafe {
+        let table = core::slice::from_raw_parts_mut(ptr.as_ptr().cast::<usize>(), words);
+        let strings = core::slice::from_raw_parts_mut(ptr.as_ptr().add(table_bytes), bytes - table_bytes);
+        (table, strings)
+    };
+    let (args, envs) = strings.split_at_mut(argv.len().max(1));
+    args[..argv.len()].copy_from_slice(argv);
+    envs.copy_from_slice(env);
+    let stack_ptr = stack.as_ptr();
     let mut w = 0;
     let mut put = |v: usize| {
         stack[w] = v;
         w += 1;
     };
     // No startup block, so the image has no argv0.
-    static EMPTY: [u8; 1] = [0];
     put(argc.max(1));
     if argc == 0 {
-        put(EMPTY.as_ptr() as usize);
+        put(args.as_ptr() as usize);
     }
-    for i in 0..argc {
-        put(azos_libsys::arg(i).map_or(EMPTY.as_ptr() as usize, |a| a.as_ptr() as usize));
+    for a in args.split_inclusive(|&b| b == 0).take(argc) {
+        put(a.as_ptr() as usize);
     }
     put(0);
-    for i in 0..MAX_ENVS {
-        match azos_libsys::env_at(i) {
-            Some(e) => put(e.as_ptr() as usize),
-            None => break,
-        }
+    for e in envs.split_inclusive(|&b| b == 0) {
+        put(e.as_ptr() as usize);
     }
     put(0);
     // One aux phdr: the image's `PT_TLS`, or an empty template when it has none.
@@ -167,7 +167,7 @@ unsafe fn build_stack() -> &'static crate::start::Stack<'static> {
         put(v);
     }
     // SAFETY: `Stack` is a view of the words just written, `argc` first.
-    unsafe { &*ptr::addr_of!(STACK).cast::<crate::start::Stack<'static>>() }
+    unsafe { &*stack_ptr.cast::<crate::start::Stack<'static>>() }
 }
 
 /// Entry from `_azos_entry`.
@@ -176,16 +176,13 @@ unsafe fn build_stack() -> &'static crate::start::Stack<'static> {
 /// Called once, by `_azos_entry`, with the kernel's startup block and tagged seed slot (or zero).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn relibc_azos_start(_arg: usize, startup_block: usize, seed: usize) -> ! {
+    azos_libsys::adopt_vdso(startup_block);
     azos_libsys::startup_init(startup_block);
     // SAFETY: first entry owns the tagged seed slot and the relibc startup stack exclusively.
     let sp = unsafe {
         azos_libsys::rand::init(seed);
         build_stack()
     };
-    // arch-only: x86_64 cannot set its own FS base; the other ISAs set the thread pointer from
-    // ring 3.
-    #[cfg(target_arch = "x86_64")]
-    first_thread::START_SP.store(ptr::from_ref(sp) as usize, core::sync::atomic::Ordering::Release);
     unsafe { relibc_start_v1(sp, main) }
 }
 
@@ -208,7 +205,7 @@ pub fn thread_pointer() -> usize {
     // FS base cannot be read until it is valid. This flag stands in for it.
     #[cfg(target_arch = "x86_64")]
     {
-        tp = usize::from(first_thread::TLS_THREAD.load(core::sync::atomic::Ordering::Acquire));
+        tp = usize::from(TLS_READY.load(core::sync::atomic::Ordering::Acquire));
     }
     tp
 }
@@ -240,74 +237,17 @@ pub(crate) unsafe fn activate_tls(tls_end: usize, tls_len: usize) {
     #[cfg(target_arch = "x86_64")]
     {
         let _ = tls_len;
-        // `rlct_clone` threads already have an FS base. The first thread moves onto one that does.
-        if !first_thread::TLS_THREAD.load(core::sync::atomic::Ordering::Acquire) {
-            unsafe { first_thread::move_to_tls_thread(tls_end) }
+        // `rlct_clone` threads start with an FS base. Only the main thread has none here.
+        if !TLS_READY.load(core::sync::atomic::Ordering::Acquire) {
+            if azos_libsys::set_thread_pointer(tls_end as u64).is_err() {
+                azos_libsys::exit(127)
+            }
+            TLS_READY.store(true, core::sync::atomic::Ordering::Release);
         }
     }
 }
 
-// arch-only: x86_64 cannot set its own FS base; the other ISAs set the thread
-// pointer from ring 3.
+/// The main thread has its FS base.
+// arch-only: the other ISAs read their thread pointer register.
 #[cfg(target_arch = "x86_64")]
-mod first_thread {
-    use core::{
-        ptr,
-        sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
-    };
-
-    use super::{main, relibc_start_v1};
-    use crate::platform::{sys::Sys, Pal};
-    use crate::header::sys_mman::{MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE};
-
-    /// Set when a thread that already has an FS base enters `relibc_start_v1`.
-    pub(super) static TLS_THREAD: AtomicBool = AtomicBool::new(false);
-
-    /// Startup stack words, kept for the second pass.
-    pub(super) static START_SP: AtomicUsize = AtomicUsize::new(0);
-
-    /// Futex word the first thread waits on.
-    static PARKED: AtomicU32 = AtomicU32::new(0);
-
-    /// Stack for the second thread. Same size the kernel gave the first
-    /// (`USER_STACK_SIZE_KB`, passed in by the Makefile).
-    const MAIN_STACK_BYTES: usize = match option_env!("AZOS_USER_STACK_BYTES") {
-        Some(s) => parse(s.as_bytes()),
-        None => 16 * 1024,
-    };
-
-    const fn parse(s: &[u8]) -> usize {
-        let (mut v, mut i) = (0, 0);
-        while i < s.len() {
-            v = v * 10 + (s[i] - b'0') as usize;
-            i += 1;
-        }
-        v
-    }
-
-    extern "C" fn second_pass(_zero: u64, _sp: u64, _arg: u64) -> ! {
-        TLS_THREAD.store(true, Ordering::Release);
-        // SAFETY: the same stack and entry as the first pass; a TCB is current now.
-        unsafe {
-            let sp = &*(START_SP.load(Ordering::Acquire) as *const crate::start::Stack<'static>);
-            relibc_start_v1(sp, main)
-        }
-    }
-
-    /// # Safety
-    /// Called from `Tcb::activate` on the first thread, with its TCB complete.
-    pub(super) unsafe fn move_to_tls_thread(tls_end: usize) -> ! {
-        let stack = unsafe {
-            Sys::mmap(ptr::null_mut(), MAIN_STACK_BYTES, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0)
-        };
-        let Ok(base) = stack else { azos_libsys::exit(127) };
-        let top = (base as usize + MAIN_STACK_BYTES) & !15;
-        if azos_libsys::thread::create_with_tls(second_pass, top, 0, ptr::null_mut(), tls_end as u64).is_err() {
-            azos_libsys::exit(127);
-        }
-        // The first thread only waits. The process ends with the second thread.
-        loop {
-            azos_libsys::futex_wait(&PARKED, 0, 0);
-        }
-    }
-}
+static TLS_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);

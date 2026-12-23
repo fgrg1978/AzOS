@@ -1,0 +1,5 @@
+# Gate rows: key, tier, deps (tools/gate/gate_rows.py --write keeps listed rows, and
+# adds the sources a row demonstrably reads: gate_rows.py required_deps).
+# tier n1: `make check1` may run the row when the diff touches one of its deps.
+# tier n2: only the full gate (`make ci`) runs it. deps: space-separated globs.
+userspace: every program compiles	n1	userspace/** sdk/** crates/core/libsys/** crates/core/abi/** crates/core/stdrt/** Makefile mk/*.mk tools/build/userspace_check.sh tools/build/userspace_elfs.py tests/host/gate-tools-tests/test_userspace_elfs.py tools/build/optional_programs.py tools/build/gen_userspace_kconfig.py tests/host/gate-tools-tests/test_optional_programs.py

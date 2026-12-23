@@ -10,6 +10,9 @@ mod crashdump;
 mod panicmsg;
 #[cfg(test)]
 mod ro_hooks;
+#[cfg(test)]
+#[path = "../../../../crates/core/recovery/src/taint.rs"]
+mod taint;
 
 #[cfg(test)]
 mod tests {

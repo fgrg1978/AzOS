@@ -23,7 +23,7 @@ fn name_signer(p: &mut ProvenanceRecord, signer: u64, site: u8) {
     }
 }
 
-/// Install admit. The first added row is stored plus one.
+/// Install admit. The first added row is stored plus one, or the first filled one for a package that adds none.
 pub fn admitted(v: &Verified<'_, '_>, a: &Admitted, clock_ns: u64) -> ProvenanceRecord {
     let mut p = ProvenanceRecord::new(
         Rule::PackageInstall as u8,
@@ -32,7 +32,8 @@ pub fn admitted(v: &Verified<'_, '_>, a: &Admitted, clock_ns: u64) -> Provenance
         [v.meta.images().len() as u64, v.signer_index as u64 + 1, 0],
     );
     p.set_image(id_prefix(&v.id));
-    p.set_row(a.first_row as u32 + 1, 0);
+    let row = if a.rows == 0 && a.filled != 0 { a.first_filled } else { a.first_row };
+    p.set_row(row as u32 + 1, 0);
     p.set_clock(clock_ns);
     name_signer(&mut p, v.signer_index as u64 + 1, SITE_INSTALL);
     p

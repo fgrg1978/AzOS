@@ -56,7 +56,7 @@ pub fn render(env: &Envelope, payload: &[u8], out: &mut [u8]) -> usize {
     let len = (env.len as usize).min(PAYLOAD).min(payload.len());
     let mut p = Put { out, n: 0 };
     p.bytes(&[b'v', b'0' + VERSION]);
-    for v in [env.seq, env.ts, env.clock as u64, env.kind as u64, env.cpu as u64, env.flags as u64] {
+    for v in [env.seq, env.ts, env.clock as u64, env.kind as u64, u64::from(crate::cpu_byte(env)), env.flags as u64] {
         p.bytes(b" ");
         p.dec(v);
     }
@@ -186,7 +186,7 @@ pub fn parse(msg: &[u8]) -> Option<Parsed> {
         source: 0,
         kind: f[3] as u16,
         len: (hex.len() / 2) as u16,
-        cpu: f[4] as u8,
+        cpu: f[4] as u16,
         flags: f[5] as u8,
     };
     Some(Parsed::Record { env, payload })

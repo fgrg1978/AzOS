@@ -8,7 +8,7 @@
 # be the directory, rights never widen, the handle follows its parent's revocation, no
 # tree minted under /fat/PKG is writable, and a child sees exactly the directory lent.
 subdir_host_cfg() { # subdir_host_cfg <file> <y|n>
-    cp "${REPO_ROOT}/config/defconfigs/${GATE_ROBOT_DEFC_RV}.config" "$1"
+    cp "${REPO_ROOT}/config/defconfigs/${GATE_LX_ROBOT_DEFC_RV}.config" "$1"
     if [ "$2" = y ]; then echo 'CONFIG_FS_SUBDIR_CAPS=y' >>"$1"; else echo '# CONFIG_FS_SUBDIR_CAPS is not set' >>"$1"; fi
     (cd "$REPO_ROOT" && KCONFIG_CONFIG="$1" python3 -m olddefconfig >/dev/null 2>&1) \
         && if [ "$2" = y ]; then grep -qxF 'CONFIG_FS_SUBDIR_CAPS=y' "$1"; else grep -qxF '# CONFIG_FS_SUBDIR_CAPS is not set' "$1"; fi

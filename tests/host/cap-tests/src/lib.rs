@@ -26,8 +26,11 @@ mod cap_store_tests {
     /// A new TID at a reused slot is a new domain, the wipe-on-claim path.
     const WARRANT_SLOT0: usize = 44;
 
-    /// Slots are never recycled, so one test cannot see another's `OWNER` row.
+    /// TIDs are never reused, so a slot a later test takes again is a new domain and cannot show the owner row of an earlier test.
     static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+
+    /// The next free slot of the running test. [`guard`] gives every slot back when a test starts.
+    static NEXT_SLOT: AtomicU32 = AtomicU32::new(1);
 
     struct Task {
         tid: u32,
@@ -35,23 +38,55 @@ mod cap_store_tests {
     }
 
     fn fresh_task() -> Task {
-        let n = NEXT_ID.fetch_add(1, Ordering::SeqCst);
-        let slot = n as usize;
+        let tid = NEXT_ID.fetch_add(1, Ordering::SeqCst);
+        let slot = NEXT_SLOT.fetch_add(1, Ordering::SeqCst) as usize;
         assert!(
             slot < WARRANT_SLOT0,
-            "this module has outgrown the task pool ({} slots): give tests \
-             back their slots or raise MAX_TASKS",
-            azos_sched::task::MAX_TASKS
+            "one test took more tasks than the pool's {WARRANT_SLOT0} slots below the warrant tests'"
         );
         // TID 0 is the "no current task" sentinel; the allocator starts at 1.
-        let tid = n;
         shim_bind(tid, slot);
         Task { tid, slot }
     }
 
     /// Recovers from poisoning so one failure does not fail the rest.
     fn guard() -> MutexGuard<'static, ()> {
-        TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+        let g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        NEXT_SLOT.store(1, Ordering::SeqCst);
+        g
+    }
+
+    #[test]
+    fn foreign_handle_opens_nothing() {
+        let _g = guard();
+        let a = crate::cap::CapTable::empty();
+        let b = crate::cap::CapTable::empty();
+        let a_key = 0x10001;
+        let b_key = 0x10002;
+        a.set_owner(a_key);
+        b.set_owner(b_key);
+        let ha = a.grant::<Port>(CapPerms::READ, 1).unwrap().raw();
+        let hb = b.grant::<Port>(CapPerms::READ, 2).unwrap().raw();
+        assert_eq!(ha, hb);
+        let ma = cap_store::mask_of(1, a_key);
+        let mb = cap_store::mask_of(1, b_key);
+        assert_ne!(ma.bits(), cap_store::mask_of(1, a_key + (1 << 16)).bits());
+        assert_ne!(ma.bits(), cap_store::mask_of(2, a_key).bits());
+        assert_ne!(ha.seal(ma), hb.seal(mb));
+        let foreign = azos_abi::cap::CapHandle::open(ha.seal(ma), mb).unwrap();
+        assert_eq!(b.get(Cap::<Port>::from_raw(foreign), CapPerms::READ), Err(CapError::Stale));
+    }
+
+    #[test]
+    fn mask_is_nonzero_and_bounded() {
+        use azos_abi::cap::HandleMask;
+        for key in 0..1_000_000 {
+            for mask in [cap_store::mask_of(1, key), cap_store::mask_of(u64::from(key), 1)] {
+                let bits = mask.bits();
+                assert_ne!(bits, 0);
+                assert_eq!(bits & !HandleMask::SEAL_REGION, 0);
+            }
+        }
     }
 
     mod generation {
@@ -89,8 +124,55 @@ mod cap_store_tests {
     }
 
 
+    mod holds_handle {
+        include!("holds_handle.rs");
+    }
+
+
     mod lease {
         include!("lease.rs");
+    }
+
+    mod shm_revoke {
+        include!("shm_revoke.rs");
+    }
+
+    mod serve {
+        include!("serve.rs");
+    }
+
+    mod sweep_kept {
+        include!("sweep_kept.rs");
+    }
+
+
+    mod handle_mask {
+        include!("handle_mask.rs");
+    }
+
+    mod net_scope {
+        include!("net_scope.rs");
+    }
+
+    mod chunks {
+        include!("chunks.rs");
+    }
+
+    mod window {
+        include!("window.rs");
+    }
+
+    mod sweeps {
+        include!("sweeps.rs");
+    }
+
+    mod layout_doc {
+        include!("layout_doc.rs");
+    }
+
+
+    mod file_label {
+        include!("file_label.rs");
     }
 
 
@@ -133,6 +215,25 @@ mod cap_store_tests {
         assert_eq!(cap_store::get(a.tid, other, CapPerms::READ), Ok(beside), "another slot");
         assert_eq!(cap_store::get(a.tid, port, CapPerms::READ), Ok(5), "another kind");
         assert_eq!(objref::sweep_index(ty::DOMAIN, 5), 0, "a second pass");
+    }
+
+    /// Canary: drop `holds` from `objref::idx`; the directory at tree 5 goes with descriptor 5.
+    #[test]
+    fn file_sweep_spares_directories() {
+        use crate::cap::objref::{self, FILE};
+        use crate::cap::{targets::File, ty};
+        let _g = wguard();
+        let (a, b) = (wtask(WARRANT_SLOT0), wtask(WARRANT_SLOT0 + 1));
+        let tree = crate::file_cap::TREE_RESOURCE_BASE + 5;
+        let old: Cap<File> = cap_store::grant(a.tid, CapPerms::RW, FILE.pack(5, 1)).unwrap();
+        let last: Cap<File> = cap_store::grant(b.tid, CapPerms::READ, FILE.pack(5, FILE.gen_max())).unwrap();
+        let beside: Cap<File> = cap_store::grant(a.tid, CapPerms::RW, FILE.pack(6, 1)).unwrap();
+        let dir: Cap<File> = cap_store::grant(a.tid, CapPerms::READ, tree).unwrap();
+        assert_eq!(objref::sweep_index(ty::FILE, 5), 2, "every reference to the descriptor, whatever its incarnation");
+        assert_eq!(cap_store::get(a.tid, old, CapPerms::READ), Err(CapError::Stale));
+        assert_eq!(cap_store::get(b.tid, last, CapPerms::READ), Err(CapError::Stale));
+        assert_eq!(cap_store::get(a.tid, beside, CapPerms::READ), Ok(FILE.pack(6, 1)));
+        assert_eq!(cap_store::get(a.tid, dir, CapPerms::READ), Ok(tree), "a directory is no descriptor");
     }
 
     #[test]
@@ -324,7 +425,7 @@ mod cap_store_tests {
         assert!(cap_store::move_cap(a.tid, b.tid, src2.raw(), None).is_ok(), "TRANSFER held: the move succeeds");
     }
 
-    /// Canary: the old sweep (no `SWEEPING` mark), or no source re-check in `grant_like_between`; a copy survives the wrap.
+    /// Canary: the old sweep (no `SWEEPING` mark), or no source re-check in `fork_copy`; a copy survives the wrap.
     #[test]
     fn a_capability_moved_behind_a_wrap_sweep_does_not_survive_it() {
         use crate::cap::{objref::PORT, ty};
@@ -342,7 +443,7 @@ mod cap_store_tests {
         let mut during = None;
         cap_store::revoke_index_between(ty::PORT, 3, |i| {
             if i == swept_first {
-                let mut out = [CapHandle(0); 1];
+                let mut out = [azos_abi::cap::CAP_NULL; 1];
                 during = Some((
                     cap_store::move_cap(b.tid, a.tid, moved.raw(), None),
                     cap_store::move_caps(b.tid, a.tid, &[CapXfer::new(sent.raw(), false)], true, &mut out),
@@ -362,11 +463,43 @@ mod cap_store_tests {
         assert_eq!(cap_store::get(a.tid, other, CapPerms::READ), Ok(beside));
 
         let forked: Cap<Port> = cap_store::grant(b.tid, CapPerms::RW_DELEGATE, wrapped).unwrap();
-        let copy = cap_store::grant_like_between(b.tid, forked.raw(), a.tid, wrapped, || {
+        let copy = cap_store::fork_copy(b.tid, forked.raw(), a.tid, wrapped, cap_store::ForkAt::FreeSlot, || {
             cap_store::revoke_index_in_every_table(ty::PORT, 3);
         });
         assert_eq!(at_wrapped(a.tid), None, "a fork copy read before a whole sweep landed after it");
-        assert_eq!(copy, None);
+        assert_eq!(copy, Err(CapError::Stale));
+    }
+
+    /// A fork placeholder is not installed at an index a wrap sweep is walking: a table the sweep already
+    /// passed would keep a capability to the object that takes the index next. Another index installs.
+    /// Canary `install-at-swept-canary`: the placeholder lands behind the sweep.
+    #[test]
+    fn fork_placeholder_survives_wrap_sweep() {
+        use crate::cap::{objref::PORT, ty, Warrant};
+        use azos_abi::cap::CapHandle;
+        let _g = guard();
+        let (a, b) = (fresh_task(), fresh_task());
+        let wrapped = PORT.pack(3, PORT.gen_max());
+        let beside = PORT.pack(4, 1);
+        let _made: Cap<Port> = cap_store::grant(a.tid, CapPerms::RW, beside).unwrap();
+        let swept_first = cap_store::table_slot(a.tid).unwrap();
+        let at = CapHandle::pack_checked(ty::PORT, 1, 7).expect("handle fields fit");
+        let next_to = CapHandle::pack_checked(ty::PORT, 1, 8).expect("handle fields fit");
+        let mut during = None;
+        cap_store::revoke_index_between(ty::PORT, 3, |i| {
+            if i == swept_first {
+                during = Some((
+                    cap_store::with_table(b.tid, |t| t.install_at(at, CapPerms::RW, wrapped, &Warrant::ROOT)),
+                    cap_store::with_table(b.tid, |t| t.install_at(next_to, CapPerms::RW, beside, &Warrant::ROOT)),
+                ));
+            }
+        });
+        let (swept, other) = during.expect("the sweep visited the first table");
+        assert_eq!(swept, Some(false), "a placeholder for a swept index");
+        assert_eq!(other, Some(true), "a placeholder for another index");
+        let at_wrapped = cap_store::read_table(b.tid, |t| t.lookup(ty::PORT, 3)).flatten();
+        assert_eq!(at_wrapped, None, "nothing landed behind the sweep");
+        assert_eq!(cap_store::with_table(b.tid, |t| t.install_at(at, CapPerms::RW, wrapped, &Warrant::ROOT)), Some(true), "after the sweep it installs");
     }
 
 
@@ -459,7 +592,7 @@ mod cap_store_tests {
         let w = cap_store::with_table(srv.tid, |t| t.warrant_of(b)).flatten().unwrap();
         assert_eq!(
             w.parent,
-            azos_decision::warrant_ref(azos_sched::task_domain(srv.slot), ep.raw().slot(), ep.raw().generation()),
+            azos_decision::warrant_ref(azos_sched::task_domain(srv.slot), u16::try_from(ep.raw().slot()).expect("receipt slot fits"), u16::try_from(ep.raw().generation()).expect("receipt generation fits")),
             "the copy links to its parent slot"
         );
         assert_eq!(w.depth, 1);
@@ -514,7 +647,7 @@ mod cap_store_tests {
         let c1: Cap<Port> = cap_store::grant(a.tid, CapPerms::RW_DELEGATE, 11).unwrap();
         let c2: Cap<Port> = cap_store::grant(a.tid, CapPerms::RW_DELEGATE, 12).unwrap();
         let mv = |h: CapHandle| CapXfer::new(h, false);
-        let mut out = [CapHandle(0); 4];
+        let mut out = [azos_abi::cap::CAP_NULL; 4];
 
         let nodup: Cap<Port> = cap_store::grant(a.tid, CapPerms::RW, 13).unwrap();
         let xs = [mv(c0.raw()), mv(c1.raw()), mv(nodup.raw())];
@@ -553,13 +686,13 @@ mod cap_store_tests {
             let _: Cap<Port> = cap_store::grant(b.tid, CapPerms::RW, 1000 + i as u32).unwrap();
         }
         let xs = [CapXfer::new(c0.raw(), false), CapXfer::new(c1.raw(), false)];
-        let mut out = [CapHandle(0); 2];
+        let mut out = [azos_abi::cap::CAP_NULL; 2];
         assert_eq!(cap_store::move_caps(a.tid, b.tid, &xs, true, &mut out), Err(CapError::NoSpace));
         assert_eq!(cap_store::get(a.tid, c0, CapPerms::READ), Ok(20), "N-1 free: nothing moved");
         assert_eq!(cap_store::get(a.tid, c1, CapPerms::READ), Ok(21));
     }
 
-    /// `file-message-transfer-canary`: the check passes everything. A message does not re-stamp the descriptor's owner.
+    /// `file-message-transfer-canary`: the check passes everything. A descriptor goes only to a receiver that took files, and never as a copy.
     #[test]
     fn a_message_may_not_carry_a_file_descriptor_capability() {
         use crate::cap::targets::File;
@@ -568,13 +701,14 @@ mod cap_store_tests {
         let file: Cap<File> = cap_store::grant(a.tid, CapPerms::RW_DELEGATE, 3).unwrap();
         let port: Cap<Port> = cap_store::grant(a.tid, CapPerms::RW_DELEGATE, 80).unwrap();
         let mv = |h: CapHandle| CapXfer::new(h, false);
-        assert_eq!(cap_store::check_message_caps(a.tid, &[mv(port.raw())]), Ok(()));
-        assert_eq!(cap_store::check_message_caps(a.tid, &[mv(port.raw()), mv(file.raw())]), Err(CapError::MissingPerms));
-        assert_eq!(cap_store::check_message_caps(a.tid, &[CapXfer::new(file.raw(), true)]), Err(CapError::MissingPerms));
+        assert_eq!(cap_store::check_message_caps(a.tid, &[mv(port.raw())], false), Ok(()));
+        assert_eq!(cap_store::check_message_caps(a.tid, &[mv(port.raw()), mv(file.raw())], false), Err(CapError::MissingPerms));
+        assert_eq!(cap_store::check_message_caps(a.tid, &[mv(port.raw()), mv(file.raw())], true), Ok(()), "a receiver that took files");
+        assert_eq!(cap_store::check_message_caps(a.tid, &[CapXfer::new(file.raw(), true)], true), Err(CapError::MissingPerms));
         let sock: Cap<crate::cap::targets::Socket> = cap_store::grant(a.tid, CapPerms::RW_DELEGATE, 4).unwrap();
-        assert_eq!(cap_store::check_message_caps(a.tid, &[mv(sock.raw())]), Ok(()), "a socket's move re-stamps its owner");
+        assert_eq!(cap_store::check_message_caps(a.tid, &[mv(sock.raw())], false), Ok(()), "a socket's move re-stamps its owner");
         let tree: Cap<File> = cap_store::grant(a.tid, CapPerms::RW_DELEGATE, crate::file_cap::TREE_RESOURCE_BASE).unwrap();
-        assert_eq!(cap_store::check_message_caps(a.tid, &[mv(tree.raw())]), Ok(()), "a directory tree names no descriptor");
+        assert_eq!(cap_store::check_message_caps(a.tid, &[mv(tree.raw())], false), Ok(()), "a directory tree names no descriptor");
         assert_eq!(cap_store::get(a.tid, file, CapPerms::READ), Ok(3), "nothing was consumed");
     }
 
@@ -586,9 +720,9 @@ mod cap_store_tests {
         let sock: Cap<crate::cap::targets::Socket> = cap_store::grant(a.tid, CapPerms::RW_DELEGATE, 4).unwrap();
         let port: Cap<Port> = cap_store::grant(a.tid, CapPerms::RW_DELEGATE, 80).unwrap();
         let copy = CapXfer::new(sock.raw(), true);
-        assert_eq!(cap_store::check_message_caps(a.tid, &[CapXfer::new(sock.raw(), false)]), Ok(()));
-        assert_eq!(cap_store::check_message_caps(a.tid, &[copy]), Err(CapError::MissingPerms), "a socket was copied");
-        assert_eq!(cap_store::check_message_caps(a.tid, &[CapXfer::new(port.raw(), true), copy]), Err(CapError::MissingPerms));
+        assert_eq!(cap_store::check_message_caps(a.tid, &[CapXfer::new(sock.raw(), false)], false), Ok(()));
+        assert_eq!(cap_store::check_message_caps(a.tid, &[copy], false), Err(CapError::MissingPerms), "a socket was copied");
+        assert_eq!(cap_store::check_message_caps(a.tid, &[CapXfer::new(port.raw(), true), copy], false), Err(CapError::MissingPerms));
         assert_eq!(cap_store::get(a.tid, sock, CapPerms::READ), Ok(4), "nothing was consumed");
     }
 
@@ -598,7 +732,7 @@ mod cap_store_tests {
         let _g = wguard();
         let (a, b) = (wtask(44), wtask(45));
         let copy: Cap<crate::cap::targets::Socket> = cap_store::grant(a.tid, CapPerms::RW.union(CapPerms::DUP), 5).unwrap();
-        let mut out = [CapHandle(0); 1];
+        let mut out = [azos_abi::cap::CAP_NULL; 1];
         let x = [CapXfer::new(copy.raw(), false)];
         assert_eq!(cap_store::move_caps(a.tid, b.tid, &x, true, &mut out), Err(CapError::MissingPerms), "moved without TRANSFER");
         assert_eq!(cap_store::occupied(b.tid), 0, "the receiver got one");
@@ -613,7 +747,7 @@ mod cap_store_tests {
         let sock: Cap<crate::cap::targets::Socket> = cap_store::grant(a.tid, CapPerms::RW, 6).unwrap();
         let port: Cap<Port> = cap_store::grant(a.tid, CapPerms::RW_DELEGATE, 81).unwrap();
         let xs = [CapXfer::new(port.raw(), false), CapXfer::new(sock.raw(), false)];
-        let mut out = [CapHandle(0); 2];
+        let mut out = [azos_abi::cap::CAP_NULL; 2];
         assert_eq!(cap_store::move_caps(a.tid, b.tid, &xs, false, &mut out), Err(CapError::MissingPerms));
         assert_eq!(cap_store::get(a.tid, sock, CapPerms::READ), Ok(6), "the refusal consumed the socket's handle");
         assert!(cap_store::get(a.tid, port, CapPerms::READ).is_err(), "the port was not consumed");
@@ -645,7 +779,7 @@ mod cap_store_tests {
         let one: Cap<Port> = cap_store::grant(a.tid, CapPerms::RW_DELEGATE, 1).unwrap();
         let two: Cap<Port> = cap_store::grant(a.tid, CapPerms::RW_DELEGATE, 2).unwrap();
         let xs = [CapXfer::new(one.raw(), false), CapXfer::new(two.raw(), false)];
-        let mut out = [CapHandle(0); 2];
+        let mut out = [azos_abi::cap::CAP_NULL; 2];
         let r = cap_store::move_caps(a.tid, b.tid, &xs, false, &mut out);
         cap_store::__clear_move_claim_hook_for_tests();
         assert_eq!(r, Err(CapError::NoSpace));
@@ -657,7 +791,7 @@ mod cap_store_tests {
     }
 
     static SWEPT: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
-    fn record_swept(resource: u32, owner: u32) {
+    fn record_swept(resource: u32, owner: u32, _kept: CapPerms) {
         SWEPT.lock().unwrap_or_else(|e| e.into_inner()).push((resource, owner));
     }
 
@@ -677,7 +811,7 @@ mod cap_store_tests {
             let _: Cap<Port> = cap_store::grant(b.tid, CapPerms::RW, 2000 + i as u32).unwrap();
         }
         let xs = [CapXfer::new(port.raw(), false), CapXfer::new(shm.raw(), false)];
-        let mut out = [CapHandle(0); 2];
+        let mut out = [azos_abi::cap::CAP_NULL; 2];
         assert_eq!(cap_store::move_caps(a.tid, b.tid, &xs, false, &mut out), Err(CapError::NoSpace));
         assert_eq!(cap_store::get(a.tid, port, CapPerms::READ), Ok(70), "the receiver's full table costs the sender nothing");
         assert_eq!(cap_store::get(a.tid, shm, CapPerms::READ), Ok(71));
@@ -704,10 +838,14 @@ mod cap_store_tests {
             CapXfer::new(d.raw(), true),
             CapXfer { rights: Some(CapPerms::READ), ..CapXfer::new(m.raw(), false) },
         ];
-        let mut got = [CapHandle(0); 2];
+        let mut got = [azos_abi::cap::CAP_NULL; 2];
         assert_eq!(cap_store::move_caps(a.tid, b.tid, &xs, false, &mut got), Ok(2));
         assert_eq!((cap_store::occupied(a.tid), cap_store::occupied(b.tid)), (1, 2));
-        assert_eq!(cap_store::undo_move_caps(a.tid, b.tid, &xs, &got), 0, "every MOVE entry went back");
+        let mut back = [azos_abi::cap::CAP_NULL; 2];
+        assert_eq!(cap_store::undo_move_caps(a.tid, b.tid, &xs, &got, &mut back), 0, "every MOVE entry went back");
+        assert!(back[0].is_null(), "a DUP entry has no new handle");
+        assert_eq!(cap_store::get(a.tid, Cap::<Port>::from_raw(back[1]), CapPerms::READ), Ok(31), "the sender is not told where it is");
+        assert_eq!(cap_store::get(a.tid, m, CapPerms::READ), Err(CapError::Stale), "the handle it left under names it again");
         assert_eq!(cap_store::occupied(b.tid), 0, "the holder keeps a capability of a message it never took");
         assert_eq!(cap_store::get(a.tid, d, CapPerms::RW), Ok(30), "the DUP sender lost its own handle");
 
@@ -721,10 +859,12 @@ mod cap_store_tests {
         let b = fresh_task();
         let m: Cap<Port> = cap_store::grant(a.tid, CapPerms::RW_DELEGATE, 40).unwrap();
         let xs = [CapXfer::new(m.raw(), false)];
-        let mut got = [CapHandle(0); 1];
+        let mut got = [azos_abi::cap::CAP_NULL; 1];
         assert_eq!(cap_store::move_caps(a.tid, b.tid, &xs, false, &mut got), Ok(1));
         shim_kill(a.tid);
-        assert_eq!(cap_store::undo_move_caps(a.tid, b.tid, &xs, &got), 1, "the MOVE entry had nowhere to go");
+        let mut back = [azos_abi::cap::CAP_NULL; 1];
+        assert_eq!(cap_store::undo_move_caps(a.tid, b.tid, &xs, &got, &mut back), 1, "the MOVE entry had nowhere to go");
+        assert!(back[0].is_null(), "a handle for a capability that is gone");
         assert_eq!(cap_store::occupied(b.tid), 0, "a capability that cannot go back stays with the holder");
     }
 
@@ -777,6 +917,88 @@ mod cap_store_tests {
         cap_store::reset(lead.tid);
         assert_eq!(cap_store::occupied(lead.tid), 0, "the last member's exit wipes it");
         shim_kill(lead.tid);
+    }
+
+    /// A kernel task that acts for a process reads its domain, and the process ends: another takes its place in the pool and is
+    /// granted a capability before the late caller claims the table, while it waits for the lock to claim it, or before it locks
+    /// what it claimed. The late caller gets nothing and the new process keeps what it has. **Canary.** `claim-from-live-canary`:
+    /// the claim wipes the live table, or the caller uses it.
+    #[test]
+    fn late_caller_spares_the_heir() {
+        use cap_store::TableStep;
+        let _g = guard();
+        for step in [TableStep::Named, TableStep::Charged, TableStep::Claimed] {
+            let a = fresh_task();
+            let _: Cap<Port> = cap_store::grant(a.tid, CapPerms::RW, 1).unwrap();
+            let mut heir = None;
+            let late = cap_store::with_table_at(
+                a.tid,
+                |now| {
+                    if now == TableStep::Named && step != TableStep::Claimed {
+                        // Its table is nobody's, as its last exit leaves it.
+                        cap_store::reset(a.tid);
+                    }
+                    if now == step {
+                        shim_kill(a.tid);
+                        let tid = NEXT_ID.fetch_add(1, Ordering::SeqCst);
+                        shim_bind(tid, a.slot);
+                        let cap: Cap<Port> = cap_store::grant(tid, CapPerms::RW, 9).unwrap();
+                        heir = Some((tid, cap));
+                    }
+                },
+                |t| t.occupied(),
+            );
+            assert_eq!(late, None, "{step:?}");
+            let (tid, cap) = heir.expect("the window ran");
+            assert_eq!(cap_store::get(tid, cap, CapPerms::READ), Ok(9), "{step:?}");
+        }
+    }
+
+    /// A task of a process that ends is stopped between its look at the owner and its read: the next process of that table is granted
+    /// a capability at the same slot and generation, and the late reader, whose old handle names it, gets nothing. Mutant
+    /// `late-read-of-the-heir`: the owner is not read again after the read.
+    #[test]
+    fn late_reader_sees_no_heir() {
+        let _g = guard();
+        let a = fresh_task();
+        let old: Cap<Port> = cap_store::grant(a.tid, CapPerms::RW, 1).unwrap();
+        let heir = NEXT_ID.fetch_add(1, Ordering::SeqCst);
+        let late = cap_store::read_table(a.tid, |t| {
+            cap_store::reset(a.tid);
+            shim_kill(a.tid);
+            shim_bind(heir, a.slot);
+            let cap: Cap<Port> = cap_store::grant(heir, CapPerms::RW, 9).unwrap();
+            assert_eq!(cap.raw(), old.raw(), "the heir's first handle is the old one");
+            t.get(old, CapPerms::READ)
+        });
+        assert_eq!(late, None);
+        assert_eq!(cap_store::read_table(heir, |t| t.occupied()), Some(1), "the heir keeps what it has");
+    }
+
+    /// A new domain is no owner to a reader until what the last one left is gone. **Canary.** `claim-owner-first-canary`: the owner is
+    /// written before the wipe, and a second caller of the new domain opens the old one's table.
+    #[test]
+    fn owner_shows_after_the_wipe() {
+        use cap_store::TableStep;
+        let _g = guard();
+        let a = fresh_task();
+        let _: Cap<Port> = cap_store::grant(a.tid, CapPerms::RW, 1).unwrap();
+        shim_kill(a.tid);
+        let heir = NEXT_ID.fetch_add(1, Ordering::SeqCst);
+        shim_bind(heir, a.slot);
+        let mut seen = None;
+        let left = cap_store::with_table_at(
+            heir,
+            |now| {
+                if now == TableStep::Wiping {
+                    seen = Some(cap_store::table_of(heir));
+                }
+            },
+            |t| t.occupied(),
+        );
+        assert_eq!(seen, Some(None), "not the owner while the table is dirty");
+        assert_eq!(left, Some(0));
+        assert_eq!(cap_store::table_of(heir), Some(a.slot), "the owner after it");
     }
 
     // No `reset` before the kill. The `OWNER` wipe-on-claim is the backstop the fork grant leans on.
@@ -856,7 +1078,7 @@ mod cap_store_tests {
     }
 
     fn dup_x(from: &Task, to: &Task, x: CapXfer) -> Result<CapHandle, CapError> {
-        let mut out = [CapHandle(0); 1];
+        let mut out = [azos_abi::cap::CAP_NULL; 1];
         cap_store::move_caps(from.tid, to.tid, &[x], true, &mut out).map(|_| out[0])
     }
 
@@ -877,7 +1099,7 @@ mod cap_store_tests {
     }
 
     fn rref(t: &Task, h: CapHandle) -> u64 {
-        azos_decision::warrant_ref(key(t), h.slot(), h.generation())
+        azos_decision::warrant_ref(key(t), u16::try_from(h.slot()).expect("receipt slot fits"), u16::try_from(h.generation()).expect("receipt generation fits"))
     }
 
 
@@ -1006,23 +1228,51 @@ mod cap_store_tests {
         assert!(!live(&c, c1), "an explicit revoke of the ancestor reaches the copy");
     }
 
-    /// `forward-full-silent-canary`: the record is not written. `REVOKE_FORWARD_FULL` tells a cascade from a revoke the holder asked for.
+    /// Committed rows of domain `key` until neither its table's own nor the shared ones have room.
+    fn fill_rows(key: u32) {
+        let slot = 0xfff0u64 << 16;
+        (1..).map(|i| u64::from(key) << 32 | slot | i).take_while(|&f| crate::cap::forward_push(f, 0)).for_each(crate::cap::forward_commit);
+    }
+
+    /// A Domain that took every shared row leaves each table its own: another Domain's close keeps the copies made from it, as many
+    /// times as it has rows. Mutant `forward-no-own-rows`.
+    #[test]
+    fn close_keeps_its_own_rows() {
+        let _g = wguard();
+        let (a, b, hog) = (wtask(44), wtask(45), wtask(46));
+        root(&hog, CapPerms::RW, 1);
+        let lent: Vec<_> = (0..crate::cap::rows::OWN_ROWS as u32)
+            .map(|i| {
+                let r = root(&a, CapPerms::RW_DELEGATE, 5 + i);
+                (r, dup(&a, &b, r).unwrap())
+            })
+            .collect();
+        fill_rows(key(&hog));
+        cap_store::with_table(a.tid, |t| lent.iter().for_each(|(r, _)| assert!(t.delete_raw(*r))));
+        assert!(!crate::cap::revocation_in_flight(), "a close was turned into a revoke");
+        sweep_now();
+        for (i, (_, c)) in lent.iter().enumerate() {
+            assert!(live(&b, *c), "copy {i} went with its parent's close");
+            assert_eq!(warrant(&b, *c).parent, 0);
+        }
+        sweep_now();
+        assert!(!crate::cap::forwards_standing());
+    }
+
+    /// `forward-full-silent-canary`: the record is not written. `Revoked::ForwardFull` tells a cascade from a revoke the holder asked for.
     #[test]
     fn a_delete_with_no_spare_row_revokes_the_copies_and_records_why() {
         let _g = wguard();
         let (a, b) = (wtask(44), wtask(45));
         let r = root(&a, CapPerms::RW_DELEGATE, 5);
         let b1 = dup(&a, &b, r).unwrap();
-        let filler: Vec<u64> = (1..).map(|i| (7u64 << 32) | i).take_while(|&f| crate::cap::forward_push(f, 0)).collect();
-        for &f in &filler {
-            crate::cap::forward_commit(f);
-        }
+        fill_rows(key(&a));
         let before = azos_decision::total();
         close(&a, r);
         let from = rref(&a, r);
         let recs: Vec<_> = (before + 1..=azos_decision::total())
             .filter_map(azos_decision::get)
-            .filter(|x| x.rule == azos_decision::Rule::CapRevoke as u8 && x.n[2] == crate::cap::REVOKE_FORWARD_FULL)
+            .filter(|x| x.rule == azos_decision::Rule::CapRevoke as u8 && x.n[2] == azos_decision::numbers::Revoked::ForwardFull.code())
             .collect();
         sweep_now();
         assert!(!live(&b, b1), "fails closed: the copy went with its parent's delete");
@@ -1042,15 +1292,12 @@ mod cap_store_tests {
         let (a, b) = (wtask(44), wtask(45));
         let roots: Vec<_> = (0..3).map(|i| root(&a, CapPerms::RW_DELEGATE, 5 + i)).collect();
         let copies: Vec<_> = roots.iter().map(|r| dup(&a, &b, *r).unwrap()).collect();
-        let filler: Vec<u64> = (1..).map(|i| (7u64 << 32) | i).take_while(|&f| crate::cap::forward_push(f, 0)).collect();
-        for &f in &filler {
-            crate::cap::forward_commit(f);
-        }
+        fill_rows(key(&a));
         let before = azos_decision::total();
         cap_store::reset(a.tid);
         let recs: Vec<_> = (before + 1..=azos_decision::total())
             .filter_map(azos_decision::get)
-            .filter(|x| x.rule == azos_decision::Rule::CapRevoke as u8 && x.n[2] == crate::cap::REVOKE_FORWARD_FULL)
+            .filter(|x| x.rule == azos_decision::Rule::CapRevoke as u8 && x.n[2] == azos_decision::numbers::Revoked::ForwardFull.code())
             .collect();
         sweep_now();
         assert!(copies.iter().all(|c| !live(&b, *c)), "fails closed");
@@ -1401,6 +1648,11 @@ mod cap_store_tests {
         let (a, b) = (wtask(44), wtask(45));
         let r = root(&a, CapPerms::RW_DELEGATE, 5);
         let b1 = dup(&a, &b, r).unwrap();
+        cap_store::with_table(a.tid, |t| {
+            for _ in 0..t.free_slots() {
+                t.grant::<Port>(CapPerms::READ, 0).unwrap();
+            }
+        }).unwrap();
         // The sweep's duty is taken, so nothing has been swept.
         let again = cap_store::with_table(a.tid, |t| {
             assert!(t.revoke_raw(r));
@@ -1415,6 +1667,7 @@ mod cap_store_tests {
         assert!(live(&a, again), "and the new occupant is untouched");
 
         let c = wtask(46);
+        cap_store::close(a.tid, again, ty::PORT).unwrap();
         let r2 = root(&a, CapPerms::RW_DELEGATE, 7);
         let c1 = dup(&a, &c, r2).unwrap();
         let a2 = wtask(44); // a new domain at A's table slot
@@ -1423,7 +1676,7 @@ mod cap_store_tests {
         assert_eq!(warrant(&c, c1).parent, 0, "hung under the wiped slot's own parent, a root");
         // Same index and generation. The domain key tells them apart.
         let new_root = cap_store::grant::<Port>(a2.tid, CapPerms::RW_DELEGATE, 8).unwrap().raw();
-        let stale_ref = azos_decision::warrant_ref(key(&a) ^ 0x10000, new_root.slot(), new_root.generation());
+        let stale_ref = azos_decision::warrant_ref(key(&a) ^ 0x10000, u16::try_from(new_root.slot()).expect("receipt slot fits"), u16::try_from(new_root.generation()).expect("receipt generation fits"));
         assert_ne!(stale_ref, rref(&a2, new_root));
         let orphan = root_with(&c, CapPerms::RW_DELEGATE, 8, Warrant { parent: stale_ref, depth: 1, ..Warrant::ROOT });
         crate::cap::sweep_owed();
@@ -1462,10 +1715,9 @@ mod cap_store_tests {
         let (a, b, child) = (wtask(44), wtask(45), wtask(46));
         let r = root_with(&a, CapPerms::RW_DELEGATE, 5, Warrant { expiry_ns: 1000, ..Warrant::ROOT });
         let b1 = dup(&a, &b, r).unwrap();
-        // `foreign_fork::inherit_one` copies the warrant onto the same handle.
-        let w = warrant(&b, b1);
-        assert!(cap_store::with_table(child.tid, |t| t.install_at(b1, CapPerms::RW_DELEGATE, 5, &w)).unwrap());
-        assert_eq!(warrant(&child, b1), w, "the copy is a sibling: same parent, same depth, same deadline");
+        let same = cap_store::fork_copy(b.tid, b1, child.tid, 5, cap_store::ForkAt::SameHandle, || {});
+        assert_eq!(same, Ok(b1), "ring 3 keeps the parent's handle");
+        assert_eq!(warrant(&child, b1), warrant(&b, b1), "the copy is a sibling: same parent, same depth, same deadline");
         NOW.store(1000, Ordering::SeqCst);
         assert_eq!(cap_store::get(child.tid, ch(b1), CapPerms::READ), Err(CapError::Revoked), "forking sheds no deadline");
         NOW.store(0, Ordering::SeqCst);
@@ -1493,20 +1745,126 @@ mod cap_store_tests {
         assert!(cap_store::grant_like(b.tid, b1, child.tid, 78).is_none(), "a revoked source is not copied");
     }
 
-    /// The read and the install take different table locks, so a revoke can finish between them. `grant_like` looks again after the install.
+    /// The read and the install take different table locks, so a revoke can finish between them. Both forks look again after the install.
     #[test]
     fn a_fork_copy_made_across_a_revoke_is_not_kept() {
         let _g = wguard();
-        let (a, b, child) = (wtask(44), wtask(45), wtask(46));
-        let r = root_with(&a, CapPerms::RW_DELEGATE, 5, Warrant::ROOT);
-        let b1 = dup(&a, &b, r).unwrap();
-        let copy = cap_store::grant_like_between(b.tid, b1, child.tid, 77, || cap_store::revoke(a.tid, ch(r)));
-        assert!(copy.is_none(), "a copy installed after its ancestor's revoke finished was kept");
+        for at in [cap_store::ForkAt::FreeSlot, cap_store::ForkAt::SameHandle] {
+            let (a, b, child) = (wtask(44), wtask(45), wtask(46));
+            let r = root_with(&a, CapPerms::RW_DELEGATE, 5, Warrant::ROOT);
+            let b1 = dup(&a, &b, r).unwrap();
+            let copy = cap_store::fork_copy(b.tid, b1, child.tid, 77, at, || cap_store::revoke(a.tid, ch(r)));
+            assert_eq!(copy, Err(CapError::Stale), "{at:?}: a copy installed after its ancestor's revoke finished was kept");
+            assert_eq!(
+                cap_store::with_table(child.tid, |t| t.free_slots()),
+                cap_store::with_table(wtask(47).tid, |t| t.free_slots()),
+                "{at:?}: the refused copy left a slot behind"
+            );
+        }
+    }
+
+    const RESERVED_EP: u32 = 0x5eed_0f0f;
+    static RESERVED_SENDS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+    fn count_reserved_sends(resource: u32, d: i32) -> bool {
+        if resource == RESERVED_EP {
+            RESERVED_SENDS.fetch_add(d, Ordering::SeqCst);
+        }
+        false
+    }
+
+    /// Send capabilities to `RESERVED_EP` counted in so far.
+    fn reserved_sends() -> i32 {
+        crate::cap::senders::set_hooks(count_reserved_sends, || {});
+        RESERVED_SENDS.load(Ordering::SeqCst)
+    }
+
+    fn reserve(t: &Task, h: CapHandle, perms: CapPerms, res: u32) -> Option<bool> {
+        cap_store::with_table(t.tid, |tb| tb.reserve_at(h, perms, res))
+    }
+
+    /// A fork reserves the parent's slot numbers in the child: a reserved slot resolves nothing, counts as no sender, is
+    /// never granted, and a restart of parked slots passes it by. Canary `fork-reserve-live-canary`: a live copy stands in.
+    #[test]
+    fn reserved_slot_is_no_sender() {
+        let _g = wguard();
+        let child = wtask(46);
+        let free = cap_store::with_table(child.tid, |t| t.free_slots()).unwrap();
+        let sends = reserved_sends();
+        let held = CapHandle::pack_checked(ty::ENDPOINT, 5, 9).expect("handle fields fit");
+        assert_eq!(reserve(&child, held, CapPerms::WRITE, RESERVED_EP), Some(true));
+        assert_eq!(cap_store::get(child.tid, Cap::<Endpoint>::from_raw(held), CapPerms::WRITE), Err(CapError::Stale), "a reserved slot resolved");
+        assert_eq!(cap_store::read_table(child.tid, |t| t.lookup(ty::ENDPOINT, RESERVED_EP)).flatten(), None);
+        assert_eq!(reserved_sends(), sends, "a reserved slot counted as a sender");
+        assert_eq!(cap_store::with_table(child.tid, |t| t.free_slots()), Some(free - 1), "a reserved slot counted as free");
+        let top = CapHandle::pack_checked(ty::PORT, u32::from(CapHandle::MAX_GENERATION), 10).expect("handle fields fit");
+        assert_eq!(cap_store::with_table(child.tid, |t| t.install_at(top, CapPerms::READ, 7, &Warrant::ROOT)), Some(true));
+        cap_store::with_table(child.tid, |t| t.clear_slot(10));
+        cap_store::with_table(child.tid, |t| t.unpark());
         assert_eq!(
-            cap_store::with_table(child.tid, |t| t.free_slots()),
-            cap_store::with_table(wtask(47).tid, |t| t.free_slots()),
-            "the refused copy left a slot behind"
+            cap_store::with_table(child.tid, |t| (t.parked(), t.free_slots())),
+            Some((0, free - 1)),
+            "the restart of parked slots took the reservation"
         );
+        let mut granted = 0;
+        while let Some(c) = cap_store::grant::<Port>(child.tid, CapPerms::READ, 8) {
+            assert_ne!(c.raw().slot(), held.slot(), "a grant landed on a reserved slot");
+            granted += 1;
+        }
+        assert_eq!(granted, free - 1);
+        assert_eq!(
+            cap_store::with_table(child.tid, |t| t.fill_reserved(held, CapPerms::WRITE, RESERVED_EP, &Warrant::ROOT)),
+            Some(true),
+            "the reservation was lost"
+        );
+        cap_store::with_table(child.tid, |t| t.clear_slot(held.slot() as usize));
+    }
+
+    /// The slot of a row capability the child keeps is filled with it at the parent's handle, and the end of seeding leaves it.
+    #[test]
+    fn reserved_slot_gets_its_cap() {
+        let _g = wguard();
+        let child = wtask(46);
+        let held = CapHandle::pack_checked(ty::ENDPOINT, 5, 9).expect("handle fields fit");
+        let later = CapHandle::pack_checked(ty::ENDPOINT, 6, 9).expect("handle fields fit");
+        assert_eq!(reserve(&child, held, CapPerms::WRITE, RESERVED_EP), Some(true));
+        let sends = reserved_sends();
+        let fill = |h: CapHandle| cap_store::with_table(child.tid, |t| t.fill_reserved(h, CapPerms::WRITE, RESERVED_EP, &Warrant::ROOT));
+        assert_eq!(fill(later), Some(false), "another generation filled the reservation");
+        assert_eq!(fill(held), Some(true));
+        assert_eq!(cap_store::get(child.tid, Cap::<Endpoint>::from_raw(held), CapPerms::WRITE), Ok(RESERVED_EP));
+        assert_eq!(reserved_sends(), sends + 1, "the filled slot is not counted as a sender");
+        cap_store::with_table(child.tid, |t| t.release_reserved_all());
+        assert_eq!(cap_store::get(child.tid, Cap::<Endpoint>::from_raw(held), CapPerms::WRITE), Ok(RESERVED_EP), "the end of seeding freed a filled slot");
+        cap_store::with_table(child.tid, |t| t.clear_slot(held.slot() as usize));
+        assert_eq!(reserved_sends(), sends);
+    }
+
+    /// A reservation the row did not fill is freed with the parent's generation: the handle stays stale and the next grant
+    /// there takes the generation after it. One at the top generation is parked.
+    #[test]
+    fn leftover_reservation_freed_by_generation() {
+        let _g = wguard();
+        let child = wtask(46);
+        let held = CapHandle::pack_checked(ty::ENDPOINT, 5, 9).expect("handle fields fit");
+        let top = CapHandle::pack_checked(ty::PORT, u32::from(CapHandle::MAX_GENERATION), 10).expect("handle fields fit");
+        assert_eq!(reserve(&child, held, CapPerms::WRITE, RESERVED_EP), Some(true));
+        assert_eq!(reserve(&child, top, CapPerms::READ, 7), Some(true));
+        let parked = cap_store::with_table(child.tid, |t| {
+            t.clear_slot(10);
+            let one = t.parked();
+            t.release_reserved_all();
+            (one, t.parked())
+        });
+        assert_eq!(parked, Some((1, 1)), "a reservation at the top generation was not parked");
+        assert_eq!(cap_store::get(child.tid, Cap::<Endpoint>::from_raw(held), CapPerms::WRITE), Err(CapError::Stale));
+        let mut at_held = None;
+        while let Some(c) = cap_store::grant::<Port>(child.tid, CapPerms::READ, 8) {
+            if c.raw().slot() == held.slot() {
+                at_held = Some(c.raw().generation());
+            }
+        }
+        assert_eq!(at_held, Some(6), "the freed slot did not keep the parent's generation");
     }
 
     /// A badge, an op mask, a deadline or a derive each fail `is_plain_root`.
@@ -1525,7 +1883,7 @@ mod cap_store_tests {
         assert!(!is_plain(&a, masked.raw()), "an op mask is not plain");
         assert!(!is_plain(&a, timed), "a deadline is not plain");
         assert!(!is_plain(&b, derived), "a derived copy is not plain");
-        let gone = CapHandle::pack(ty::PORT, 9, 60);
+        let gone = CapHandle::pack_checked(ty::PORT, 9, 60).expect("handle fields fit");
         assert!(!is_plain(&a, gone), "a handle that names nothing is not plain");
     }
 
@@ -1748,7 +2106,7 @@ mod cap_store_tests {
         assert_eq!(dup(&a, &b, held), Err(CapError::MissingPerms), "a weak slot has no TRANSFER");
 
         let kmove = |from: &Task, to: &Task, x: CapXfer| {
-            let mut out = [CapHandle(0); 1];
+            let mut out = [azos_abi::cap::CAP_NULL; 1];
             cap_store::move_kernel(from.tid, to.tid, &[x], &mut out).map(|_| out[0])
         };
         let regain = CapXfer { rights: Some(CapPerms::RW), ..CapXfer::new(held, true) };
@@ -1912,8 +2270,7 @@ mod nospec_tests {
         let t = CapTable::empty();
         let h = t.grant_raw(ty::SOCKET, CapPerms::READ, 7).unwrap();
         // The 9-bit field reaches 511. The table holds `MAX_CAPS_PER_TASK`.
-        let past = CapHandle::pack(ty::SOCKET, h.generation(),
-                                   (MAX_CAPS_PER_TASK as u16).min(511));
+        let past = CapHandle::pack_checked(ty::SOCKET, h.generation(), ((MAX_CAPS_PER_TASK as u16).min(511)) as u32).expect("handle fields fit");
         if (past.slot() as usize) < MAX_CAPS_PER_TASK { return; } // a 512-slot table
         let cap: Cap<Socket> = Cap::from_raw(past);
         assert_eq!(t.get(cap, CapPerms::READ), Err(CapError::Stale));

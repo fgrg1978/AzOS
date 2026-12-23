@@ -106,6 +106,7 @@ config DECISION_SLACK
 config RECEIPT_PROVENANCE
     bool "Decision receipts: who held the authority, which row signed, which writer"
     depends on DECISION_REFUSALS_DURABLE
+    default y if !SECURITY_GENERAL
     default y if PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE
     default n
     help
@@ -118,10 +119,11 @@ config RECEIPT_PROVENANCE
       are 0 and the `present` bits clear; the layout (152 bytes, version 2)
       does not change, so there is one decoder.
 
-      On in the robot, industrial and automotive presets: a refusal there
-      gates a physical effect, and the person asked why needs to know whose
+      On in every posture above General and in the robot, industrial and
+      automotive presets (a refusal there gates a physical effect): the person
+      asked why needs to know whose
       authority was refused and under which signed row, not only which rule
-      said no. Off everywhere else: the stores are loads of values the refusal
+      said no. Off in General: the stores are loads of values the refusal
       path already holds, but only a deployment that reads them should pay for
       them.
 
@@ -139,7 +141,8 @@ config DECISION_DENY_DURABLE_PER_SEC
       A record a task can raise once per syscall (the rules of
       `Rule::caller_paced`: `cap-denial`, `deadline-expired`, `call-admission`,
       `wait-cycle`, `exec-grant`, `effect-unserved`, `budget-grow`,
-      `safety-line`, `ring3-dma`, `line-grant`, `msi-vector`, `cam-capture`, `pledge`)
+      `safety-line`, `ring3-dma`, `line-grant`, `msi-vector`, `cam-capture`, `pledge`,
+      `sealed-range`, `trim-request`)
       also writes a
       flight-recorder record, through a token bucket per Domain and rule: this
       many records per second refill the bucket, DECISION_DENY_DURABLE_BURST

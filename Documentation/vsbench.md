@@ -117,7 +117,7 @@ column's `ioring-*` figures pay the filter once per `io_uring_enter`, not once p
 
 ## Lanes
 
-`VSBENCH_LANES` is a comma list of section keys; unset runs every section but `scale`. The floors and the
+`VSBENCH_LANES` is a comma list of section keys; unset runs every section but `scale`, `tp`, `cyclic`, `idle` and `domain`. The floors and the
 unloaded yield run in every case. AzOS reads the list from `/fat/VSBLANES.TXT`, Linux from `/init`'s
 environment.
 
@@ -126,19 +126,76 @@ environment.
 | (always) | `syscall-floor`, `sched-yield`, `syscall-floor2`, the `yield` tail |
 | `ipc` | `ipc-roundtrip`, `ipc-roundtrip-port`, the `ipc-rt` tail, `notify-wake-empty`, `notify-wait-eagain`, `ring-pingpong`, `ring-stream`, `frame-stream` |
 | `mem` | `mmap+munmap`, `map+touch/pg`, `fault-anon` |
-| `uaccess` | `uaccess-get-u32`: the kernel's accesses to user memory |
+| `uaccess` | `uaccess-get-u32`, `uaccess-cstr-7`, `uaccess-cstr-256`, `uaccess-read-8`, `uaccess-read-4k`, `uaccess-read-64k`: the kernel's accesses to user memory; `file-read-1m`: 1 MiB from an open RAM file, `NODE_READ` against `pread64` |
 | `proc` | `fork+exit`, `fork+exit+wait`, `brk-grow/pg` |
 | `thread` | `thread create+join`, `futex wake+wait rt`, `lock-contended` |
 | `vdso` | `clock [rdtm]`, `clock [vdso]`, `clock [call]`, `getcpu [vdso]`, `getcpu [call]`, `taskinfo [call]`, `taskinfo [vdso]`, `sensor-read-call`, `sensor-read-vdso` |
-| `ioring` | `ioring-nop xN`, `ioring-recv xN`, `ioring-tmr xN`, `ioring-rfix xN`, `ioring-idl xN`, `recv-call`, `sleep-until0` |
+| `ioring` | `ioring-nop xN`, `ioring-deep xN` (the same on a ring of 1024 entries), `ioring-recv xN`, `ioring-tmr xN`, `ioring-rfix xN`, `ioring-idl xN`, `recv-call`, `sleep-until0` |
 | `shell` | `spawn+wait`, `pipe-rw 64B`, `pipe+close`, `file-dup`, `file-ord 64B`, `tmp-ord 64B`, `cap-lookup` |
 | `disk` | `file-write`, `file-wr+fsync` |
-| `timer` | `timer-periodic 1ms`: wake-ups of a periodic timer and how late each came |
+| `timer` | `timer-periodic 1ms`: wake-ups of a program-armed periodic sleep and how late each came; `periodic-1khz`: the same for a timer the kernel re-arms |
 | `net` | `nic-egress`, `udp-roundtrip` |
 | `tcp` | `tcp-bulk-tx`, `tcp-bulk-rx`, against a peer on the host (`tools/bench/vsbench_tcp_peer.py`), in a boot of their own (`VSBENCH_TCP`) |
 | `switch` | `switch-loaded`, `ctxsw-loaded` |
 | `chain` | `pipe-chain-3` |
 | `scale` | system calls on several harts at once; only when named, and meaningful only at `-smp 4` |
+| `sched` | `sched-wake p99`, `hackbench -T -p`: see [Scheduler lanes](#scheduler-lanes) |
+| `cyclic` | `cyclic-load p99`, `cyclic-load max`; only when named |
+| `domain` | `domain-share`, `domain-cap`; only when named (see below) |
+| `idle` | `idle-wakeups/s`: timer interrupts per second of an idle system (below); only when named |
+
+### Scheduler lanes
+
+Each lane has the same code on both sides and prints a `[VSBENCH] … ns/op` line that `vsbench_compare.sh` pairs by label, a detail line (CPUs, spinners that ran, samples) and a `tail` line with p50, p99 and max.
+
+- `sched-wake`: one messenger thread stamps the clock and wakes a sleeping worker through a futex; the worker records how late after the stamp it ran. Two fair spinners per CPU keep every CPU busy. The number is the p99 over 500 wakes, as in schbench, which reports the p99 wake latency rather than a mean.
+- `hackbench -T -p`: 2 groups of 2 senders and 2 receivers, threads of one process, one pipe per sender and receiver pair, 64-byte messages, 500 from every sender to every receiver. The threads wait on a gate, so the window is the traffic. The number is ns per message. The group is smaller than hackbench's default 10 + 10 because AzOS holds at most 8 pipes per process and a pipe has one writer and one reader; both sides run the same shape.
+- `cyclic-load`: one real-time thread per CPU (at most 4) sleeps to absolute deadlines 1 ms apart while two fair spinners per CPU run; the number is how late each wake is (p99 and max over all threads). AzOS declares the class with `SYS_SCHEDCTL` on the row's `time` endpoint, Linux with `SCHED_FIFO`; a side that is refused the class prints a `FAIL rc=` line and no number.
+
+The CPU count is not read: a probe runs 8 threads that read the CPU they are on and counts the distinct ids. A lane refuses its number when fewer spinners ran than there are CPUs. Features `sched-no-load-canary` (no spinners) and `hackbench-lost-canary` (receivers do not count) must each make their lane refuse.
+
+The Linux side prints `[VSBENCH] linux twin <key>=<value>` before these lanes: kernel release, command line, preemption model, cpuidle driver and governor, haltpoll, meltdown and spectre_v2 mitigation state. A value the initramfs cannot read prints `unavailable`; the tick rate is not read. A parity claim quotes those lines with its numbers. Run under TCG, the numbers have the right shape and no absolute value: a threshold is set from a run on HVF or KVM only.
+
+### Periodic timer
+
+`timer-periodic` sleeps to one absolute deadline after another, the program re-arming each. `periodic-1khz` arms one timer that repeats every millisecond and blocks for each wake: on AzOS a port timer (`PORT_BIND` with an interval on the monotonic clock, one `PORT_WAIT` per wake, the event's code the periods it stands for), on Linux a `timerfd` on `CLOCK_MONOTONIC` with an interval and one `read` per wake (the count it returns is the same). Both take the first expiry 1 ms after one read of the clock. The line is `[VSBENCH] <side> periodic-1khz: wakes=N late_ns mean=.. p50=.. p99=.. max=.. coalesced=..`: how late each wake came after the newest period it stands for, and how many periods shared a wake with a later one.
+
+A lane refuses, with no number, when the timer cannot be made (the AzOS side needs a Domain that may create a port), when a wait fails, and when the wakes span less than nine tenths of the periods they stand for. Feature `periodic-no-wait-canary` makes the wait return at once, and the lane must refuse. The two Linux calls are in the launcher's allow list.
+
+### Allocator under threads
+
+`userspace/bench/mallocbench` is one `std` program for both sides: `std::alloc::System` is `azos_ualloc` with its per-thread cache on `*-unknown-azos` and glibc `malloc` on Linux. Build it for Linux with `cargo build --release` on a Linux host, and for AzOS with the SDK. Each thread keeps 32 live blocks and replaces one at a time, chosen by a PRNG, so a block lives for a few dozen allocations.
+
+| Lane | Work |
+|---|---|
+| `malloc-st` | one thread, blocks of 16 B to 1 KiB |
+| `malloc-mt` | up to 4 threads, the same sizes, each on its own blocks |
+| `malloc-xfree` | one thread allocates, another frees: every chunk is freed by a thread that did not take it |
+| `malloc-big` | up to 4 threads, blocks of 2 KiB to 64 KiB, which no per-thread cache serves |
+
+The line is `[MALLOCBENCH] <side> <lane> = <ns> ns/op (threads=N ops=M)`, the wall time of the window over the pairs one thread made, so `malloc-mt` reads the same as `malloc-st` when the allocator scales and higher when threads wait for each other. Every block is checked when it is replaced; a changed block refuses the lane (`malloc-corrupt-canary` changes one on purpose and every lane must refuse). A machine with one CPU refuses the multi-thread lanes. The numbers compare across kernels only from a run on HVF or KVM, as above.
+
+### Per-Domain share and ceiling
+
+`domain-share` forks one hog into group A and three into group B, equal weight, and prints the share of group A
+in permille (500 is equal per group, 250 equal per task) and the window divided by the context switches in it.
+`domain-cap` puts four hogs and one 1 ms periodic task into a group capped at 25 percent of one CPU, and prints
+the hogs' use against one hog's solo speed and the periodic task's wake lateness (`p50`, `p99`, `max`). The
+groups are Domains on AzOS and cgroup v2 groups with `cpu.weight` and `cpu.max` on Linux; the harts are the
+boot's (`-smp`). The Linux side prints `domain-config`: kernel version string (preemption model), `HZ`,
+the cgroup v2 controllers and `cpu.max.burst` (`absent` before Linux 5.14).
+
+A lane refuses, with no number, when a hog is missing, did not reach its group or started after the window
+opened, and when the kernel reports the same group for both sides (`domain-share-one-domain-canary` builds the
+lane that way, and `tools/bench/vsbench_domain_gate.py LOG --canary` requires the refusal). A kernel with no
+per-Domain share or ceiling prints that and no number: the AzOS side does until the kernel has the control.
+
+With `PMM_COUNTERS=y`, the AzOS `map+touch/pg` batch has `PMM begin` and `PMM end` lines in the serial log.
+Subtract the two `[PMM-COUNTERS]` snapshots with the marker's TID between those lines. The deltas count system-wide
+PCP refill attempts and buddy-lock spin iterations. The window includes concurrent work. The benchmark brackets it with queries for its own task ID
+that set `TASKINFO_PMM_SNAPSHOT`; a `DOMAIN_TASKINFO` without that bit prints nothing.
+Both queries run outside the timed interval. The Linux comparison uses
+per-CPU refill batches and `perf lock contention`.
 
 A filtered run is for iterating on one change; it is not a comparison of the suite, and the seccomp column
 refuses it. A path one kernel offers by neither route (`getcpu` on AzOS) is printed as such, not left out.
@@ -149,12 +206,35 @@ refuses it. A path one kernel offers by neither route (`getcpu` on AzOS) is prin
 |---|---|
 | `switch-loaded` | At `-smp 4` Linux's `sched_yield` re-elects the caller when nothing else is runnable on its CPU and AzOS switches every time; at `-smp 1` one operation holds four competitor yields on AzOS and about one on Linux. `ctxsw-loaded`, the same window divided by the context switches in it, is the lane that compares. |
 | `sleep-until0`, `ioring-tmr xN` | A deadline already past: AzOS completes it inside the call, Linux arms an expired timer and completes it from the timer interrupt, so its side is interrupt-to-wake latency. |
-| `ioring-rfix xN` | A registered-buffer receive, which Linux has for no socket receive; `recv-call` and `ioring-recv xN` are the pair. |
+| `ioring-rfix xN` | A registered-buffer receive (Kconfig `IORING_REGBUFS`, off by default; the lane says so and is not run without it), which Linux has for no socket receive; `recv-call` and `ioring-recv xN` are the pair. |
 
 **AzOS lanes with no Linux object** (`justified_azos_only`): `sensor-read-call` (Linux has no sensor system
 call), `sensor-read-vdso` and `taskinfo [vdso]` (Linux's vDSO publishes neither sensor data nor per-task
 counters; `taskinfo [call]` against `getrusage` is the pair), and `ioring-idl xN` (no io_uring operation calls a
 typed sensor).
+
+### Idle wake-ups
+
+`idle-wakeups/s` is the energy lane: how often the timer interrupt wakes an idle system. vsbench reads a
+count of timer interrupts on every CPU, sleeps through one 30 s window with nothing else of its own running,
+reads it again and prints `[VSBENCH] <side> idle-wakeups/s: irqs=N window_ms=M per_s_x100=R` (no ns/op
+figure), or `unavailable` when the kernel exposes no count. AzOS counts its timer-interrupt entries on every
+hart, read from the vDSO page without a trap. Linux sums the per-CPU columns of the timer row of
+`/proc/interrupts` (`LOC:` on x86_64, `arch_timer` on aarch64, `riscv-timer` on riscv64), with `/proc` mounted
+by vsbench when the initramfs has none; neither read causes a timer interrupt. Every timer interrupt counts,
+whoever armed it: a console poller, a watchdog keepalive on hart 0 or a service's periodic timer is part of
+what that kernel pays idle. The gate column parks every task but the idle task and vsbench, so it measures the
+kernel itself; the product column adds what its services arm.
+
+The window is long against the periods it measures: a periodic source lands one interrupt more or fewer
+depending on its phase at the window's edges, 1/30 per second each. The sleeper's own wake-up is one
+interrupt on both sides, so a count of 0 means the counter did not move.
+
+`tools/bench/vsbench_idle_gate.py` judges it: AzOS fails above the Linux rate plus the larger of 1.0 wake-up
+per second and 10 % of the Linux rate, and either side missing, `unavailable`, with a window under 30 s or a
+count of 0 fails too. `vsbench_compare.sh` runs it for both AzOS columns, `vsbench_aarch64.sh` for aarch64
+and `vsbench_x86_64.sh` for x86_64, whenever `idle` is named; each adds the window to its boot wait. Run it
+alone (`VSBENCH_LANES=idle`) so no other section leaves anything behind.
 
 ## Running it
 

@@ -144,6 +144,14 @@ pub const INVALID: i64 = -3;
 pub const EMPTY: i64 = -4;
 /// `pt_set`: the word was not the one expected; the one found comes back.
 pub const RACED: i64 = -5;
+/// The change holds for every CPU, and a device may still use what was there before: the SMMU did not finish. The invariant is not
+/// reported. A page given to `guard_pages` is the monitor's, and its contents are gone.
+pub const DMA_STALE: i64 = -6;
+
+/// Does the change hold for every CPU? The kernel then acts on it, whatever the devices do.
+pub const fn applied(status: i64) -> bool {
+    status == OK || (status == DMA_STALE && !cfg!(feature = "canary-dma-stale-refused"))
+}
 
 /// Invariants in force, as `probe` reports them. A bit is set only by the code that enforces it, never by configuration.
 pub const INV_EL2_MMU: u64 = 1 << 0;
@@ -229,6 +237,7 @@ pub mod cause {
     pub const BOOT_VTCR: u64 = 1;
     pub const BOOT_ROOT: u64 = 2;
     pub const BOOT_REGISTERS: u64 = 3;
+    pub const BOOT_MAP: u64 = 4;
     pub const LOCK_DESC: u64 = 10;
     pub const LOCK_SITE: u64 = 11;
     pub const LOCK_VTCR: u64 = 12;
@@ -439,8 +448,8 @@ pub fn guard_error(
     None
 }
 
-/// What a confidential split image needs in force once the boot has locked: the image, the read-only data, the kernel tables and the pin.
-pub const INV_BOOT_LOCKED: u64 = INV_IMAGE_RO | INV_EL1_EXEC_TEXT_ONLY | INV_RO_DATA | INV_KERNEL_TABLES | INV_PINNED;
+/// What a confidential split image needs in force once the boot has locked: the host's stage-2, on since EL1 first ran, the image, the read-only data, the kernel tables and the pin.
+pub const INV_BOOT_LOCKED: u64 = INV_HOST_S2 | INV_IMAGE_RO | INV_EL1_EXEC_TEXT_ONLY | INV_RO_DATA | INV_KERNEL_TABLES | INV_PINNED;
 
 pub fn missing_invariants(reported: u64) -> u64 {
     if cfg!(feature = "canary-missing-inv") { return 0; }

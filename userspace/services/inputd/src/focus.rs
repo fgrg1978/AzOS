@@ -130,7 +130,7 @@ const NO_RECORD: Record = Record { at_ns: 0, from: 0, to: 0, reason: 0 };
 /// A holder's ring: the region's capability and where it is mapped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ring {
-    pub handle: u32,
+    pub handle: azos_abi::cap::HandleWord,
     pub base: usize,
 }
 
@@ -156,11 +156,11 @@ pub trait Host {
     fn revoke_ring(&mut self, ring: &Ring);
     /// Derive the warrant of `generation` from the server's own endpoint: the
     /// handle, or `None` when the capability cannot be made.
-    fn derive_warrant(&mut self, generation: u32) -> Option<u32>;
+    fn derive_warrant(&mut self, generation: u32) -> Option<azos_abi::cap::HandleWord>;
     /// Revoke what was lent through `warrant` and give the handle up.
-    fn revoke(&mut self, warrant: u32);
+    fn revoke(&mut self, warrant: azos_abi::cap::HandleWord);
     /// The capability of the trusted-path page.
-    fn trusted_page(&mut self) -> Option<u32>;
+    fn trusted_page(&mut self) -> Option<azos_abi::cap::HandleWord>;
     /// Write the drivers' focus word. 0 means the console has the keyboard
     /// and the pointer. Any other value is the generation that holds focus.
     fn set_focus(&mut self, generation: u32);
@@ -175,7 +175,7 @@ struct Holder {
     /// When the grant was made, nanoseconds on the server's clock.
     since_ns: u64,
     generation: u32,
-    warrant: u32,
+    warrant: azos_abi::cap::HandleWord,
     ring: Ring,
 }
 

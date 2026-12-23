@@ -52,7 +52,9 @@
 //! and nothing else.
 
 use azos_abi::version::Version;
-use core::sync::atomic::{fence, AtomicU32, Ordering};
+use super::trace_slot::{self, Put, Ring, Take};
+use crate::word::Word;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 /// `"KTR1"`, as a little-endian word.
 pub const TRACE_MAGIC: u32 = u32::from_le_bytes(*b"KTR1");
@@ -138,6 +140,12 @@ pub struct TraceRecord {
     pub args: [u32; 4],
 }
 
+/// Whether a ring may have this shape. Overwrite marks a slot in progress by flipping the low bit of
+/// its index, which in a ring of one entry is another index of the same slot.
+pub const fn entries_fit(entries: u32, policy: u32) -> bool {
+    entries.is_power_of_two() && (policy != POLICY_OVERWRITE || entries >= 2)
+}
+
 #[inline(always)]
 fn word(addr: usize) -> &'static AtomicU32 {
     // Callers pass an address inside a region laid out as above, 4-byte
@@ -149,7 +157,8 @@ fn word(addr: usize) -> &'static AtomicU32 {
 /// aligned). Each slot's `seq` starts on its previous lap. Once, from the
 /// kernel, before any producer runs and before the region can be mapped.
 pub fn region_init(base: usize, ncpu: u32, entries: u32, policy: u32, ts_hz: u64, ts_source: u32, classes: u32) {
-    debug_assert!(entries.is_power_of_two() && base % 64 == 0);
+    debug_assert!(base % 64 == 0);
+    assert!(entries_fit(entries, policy), "trace ring entries");
     let w = |off: usize, v: u32| word(base + off).store(v, Ordering::Relaxed);
     w(HDR_VERSION, TRACE_VERSION);
     w(HDR_REC_BYTES, TRACE_REC_BYTES as u32);
@@ -178,10 +187,9 @@ pub fn region_init(base: usize, ncpu: u32, entries: u32, policy: u32, ts_hz: u64
     word(base + HDR_MAGIC).store(TRACE_MAGIC, Ordering::Release);
 }
 
-/// Producer for one ring, kept in kernel memory. Head, cached tail, and the
-/// drop count never live in the region.
-#[derive(Debug)]
-pub struct TraceProducer {
+/// Where one ring sits.
+#[derive(Clone, Copy, Debug)]
+struct Place {
     /// Address of record 0 of this ring.
     slots: usize,
     /// Address of the ring header.
@@ -190,12 +198,51 @@ pub struct TraceProducer {
     mask: u32,
     /// `(entries - 1) * TRACE_REC_BYTES`, so a slot offset can be masked in bytes.
     mask_bytes: usize,
-    /// Next index to write. A refused record does not move it.
-    head: u32,
-    /// Reader tail from the last time it was loaded.
-    ctail: u32,
-    /// Records refused, or unread records overwritten.
-    drops: u32,
+}
+
+impl Place {
+    fn of(base: usize, cpu: u32, entries: u32) -> Place {
+        let ring = base + HDR_BYTES + cpu as usize * ring_stride(entries);
+        Place { slots: ring + RING_HDR_BYTES, ring, mask: entries - 1, mask_bytes: (entries as usize - 1) << REC_SHIFT }
+    }
+
+    /// Address of record `i`. `(i << 5) & (mask << 5)` is the slot's byte offset
+    /// in two instructions. The zero-extension of `i` is masked off.
+    ///
+    /// Addresses wrap instead of being checked. Each one is an owned base plus
+    /// a masked offset, inside the region by construction. A checked add would
+    /// be a compare and a branch on every store, and this runs on every event.
+    #[inline(always)]
+    fn slot(&self, i: u32) -> usize {
+        self.slots.wrapping_add(((i as usize) << REC_SHIFT) & self.mask_bytes)
+    }
+}
+
+impl Ring for Place {
+    #[inline(always)]
+    fn mask(&self) -> u32 {
+        self.mask
+    }
+    #[inline(always)]
+    fn seq(&self, i: u32) -> impl Word<V = u32> {
+        word(self.slot(i).wrapping_add(8))
+    }
+    #[inline(always)]
+    fn tail(&self) -> impl Word<V = u32> {
+        word(self.ring.wrapping_add(RING_TAIL_OFF))
+    }
+    #[inline(always)]
+    fn drops(&self) -> impl Word<V = u32> {
+        word(self.ring.wrapping_add(RING_DROPS_OFF))
+    }
+}
+
+/// Producer for one ring, kept in kernel memory. Head, cached tail, and the
+/// drop count never live in the region.
+#[derive(Debug)]
+pub struct TraceProducer {
+    at: Place,
+    put: Put,
     /// This ring's CPU, already shifted into the record's event word (`cpu << 16`).
     cpu_meta: u32,
 }
@@ -203,101 +250,63 @@ pub struct TraceProducer {
 impl TraceProducer {
     /// Not attached. [`TraceProducer::is_live`] is false.
     pub const fn empty() -> Self {
-        TraceProducer { slots: 0, ring: 0, mask: 0, mask_bytes: 0, head: 0, ctail: 0, drops: 0, cpu_meta: 0 }
+        TraceProducer { at: Place { slots: 0, ring: 0, mask: 0, mask_bytes: 0 }, put: Put::new(0), cpu_meta: 0 }
     }
 
     /// Ring `cpu` of the region at `base`. [`region_init`] has already run.
     pub fn attach(base: usize, cpu: u32, entries: u32) -> Self {
-        let ring = base + HDR_BYTES + cpu as usize * ring_stride(entries);
-        TraceProducer {
-            slots: ring + RING_HDR_BYTES,
-            ring,
-            mask: entries - 1,
-            mask_bytes: (entries as usize - 1) << REC_SHIFT,
-            head: 0,
-            ctail: 0,
-            drops: 0,
-            cpu_meta: (cpu & 0xff) << 16,
-        }
+        assert!(entries.is_power_of_two(), "trace ring entries");
+        TraceProducer { at: Place::of(base, cpu, entries), put: Put::new(0), cpu_meta: (cpu & 0xff) << 16 }
     }
 
     #[inline(always)]
     pub fn is_live(&self) -> bool {
-        self.slots != 0
+        self.at.slots != 0
     }
 
     /// Records published. A dropped record does not advance this.
     pub fn head(&self) -> u32 {
-        self.head
+        self.put.head
     }
 
     /// Records refused, or overwritten before they were read.
     pub fn drops(&self) -> u32 {
-        self.drops
+        self.put.drops
     }
 
     /// `OVERWRITE` is the policy, a constant at each call site, so the other
     /// branch is compiled out. Returns whether the record was stored. Under
     /// overwrite, it always was.
-    ///
-    /// Addresses wrap instead of being checked. Each one is a producer-owned
-    /// base plus a masked offset, inside the region by construction. A checked
-    /// add would be a compare and a branch on every store, and this runs on
-    /// every event.
     #[inline(always)]
     pub fn push<const OVERWRITE: bool>(&mut self, ts: u64, event: u16, args: [u32; 4]) -> bool {
-        let h = self.head;
-        if h.wrapping_sub(self.ctail) > self.mask {
-            // Cached tail says full, so load the real one. It is untrusted:
-            // garbage looks full (`h - garbage` is large), not like free space.
-            self.ctail = word(self.ring.wrapping_add(RING_TAIL_OFF)).load(Ordering::Acquire);
-            if h.wrapping_sub(self.ctail) > self.mask {
-                self.drops = self.drops.wrapping_add(1);
-                word(self.ring.wrapping_add(RING_DROPS_OFF)).store(self.drops, Ordering::Relaxed);
-                if !OVERWRITE {
-                    return false;
-                }
+        let (at, cpu_meta) = (&self.at, self.cpu_meta);
+        trace_slot::push::<OVERWRITE>(at, &mut self.put, |h| {
+            let s = at.slot(h);
+            let p = s as *mut u32;
+            // SAFETY: the slot is inside the ring by construction (masked index,
+            // producer-owned base) and is not the reader's until `seq` says so.
+            // Word stores: the arguments arrive as four registers, and packing
+            // them into two doublewords costs more than the two extra stores.
+            unsafe {
+                core::ptr::write_volatile(s as *mut u64, ts);
+                core::ptr::write_volatile(p.add(3), event as u32 | cpu_meta);
+                core::ptr::write_volatile(p.add(4), args[0]);
+                core::ptr::write_volatile(p.add(5), args[1]);
+                core::ptr::write_volatile(p.add(6), args[2]);
+                core::ptr::write_volatile(p.add(7), args[3]);
             }
-        }
-        // `(h << 5) & (mask << 5)` is the slot's byte offset in two
-        // instructions. The zero-extension of `h` is masked off.
-        let s = self.slots.wrapping_add(((h as usize) << REC_SHIFT) & self.mask_bytes);
-        let seq = word(s.wrapping_add(8));
-        if OVERWRITE {
-            // In progress. `h ^ 1` differs from `h` modulo every power of two
-            // at least 2, so no reader is waiting for that value at this slot.
-            seq.store(h ^ 1, Ordering::Relaxed);
-            fence(Ordering::Release);
-        }
-        let p = s as *mut u32;
-        // SAFETY: the slot is inside the ring by construction (masked index,
-        // producer-owned base) and is not the reader's until `seq` says so.
-        // Word stores: the arguments arrive as four registers, and packing
-        // them into two doublewords costs more than the two extra stores.
-        unsafe {
-            core::ptr::write_volatile(s as *mut u64, ts);
-            core::ptr::write_volatile(p.add(3), event as u32 | self.cpu_meta);
-            core::ptr::write_volatile(p.add(4), args[0]);
-            core::ptr::write_volatile(p.add(5), args[1]);
-            core::ptr::write_volatile(p.add(6), args[2]);
-            core::ptr::write_volatile(p.add(7), args[3]);
-        }
-        seq.store(h, Ordering::Release);
-        // The canary breaks the producer index: every record lands on one slot.
-        self.head = if cfg!(feature = "trace-producer-canary") { h } else { h.wrapping_add(1) };
-        true
+        })
     }
 
     /// Record `i` as this producer wrote it, if it is still in the ring
     /// (`head - entries <= i < head`) and not mid-overwrite. The post-mortem
     /// dump reads this view, not the reader's tail.
     pub fn peek(&self, i: u32) -> Option<TraceRecord> {
-        let back = self.head.wrapping_sub(i);
-        if back == 0 || back > self.mask + 1 {
+        let back = self.put.head.wrapping_sub(i);
+        if back == 0 || back > self.at.mask + 1 {
             return None;
         }
-        let s = self.slots + ((i & self.mask) as usize) * TRACE_REC_BYTES;
-        let r = read_record(s);
+        let r = read_record(self.at.slot(i));
         (r.seq == i).then_some(r)
     }
 }
@@ -334,9 +343,7 @@ pub enum Pop {
 /// Ring-3 reader of one ring.
 #[derive(Clone, Copy, Debug)]
 pub struct TraceConsumer {
-    slots: usize,
-    ring: usize,
-    mask: u32,
+    at: Place,
     tail: u32,
     overwrite: bool,
 }
@@ -386,7 +393,7 @@ impl TraceGeometry {
         };
         let ok = version_readable(r(HDR_VERSION))
             && r(HDR_REC_BYTES) == TRACE_REC_BYTES as u32
-            && g.entries.is_power_of_two()
+            && entries_fit(g.entries, g.policy)
             && g.ncpu >= 1
             && g.ncpu <= TRACE_MAX_CPUS
             && r(HDR_RING_OFF) == HDR_BYTES as u32
@@ -418,19 +425,15 @@ impl TraceConsumer {
     /// Reader of ring `cpu` in the region at `base` described by `g`. Starts at
     /// the tail stored in the ring, where the previous reader stopped.
     pub fn new(base: usize, g: &TraceGeometry, cpu: u32) -> Self {
-        let ring = base + HDR_BYTES + cpu as usize * ring_stride(g.entries);
-        TraceConsumer {
-            slots: ring + RING_HDR_BYTES,
-            ring,
-            mask: g.entries - 1,
-            tail: word(ring + RING_TAIL_OFF).load(Ordering::Relaxed),
-            overwrite: g.policy == POLICY_OVERWRITE,
-        }
+        assert!(cpu < g.ncpu, "trace consumer cpu past the region");
+        let at = Place::of(base, cpu, g.entries);
+        let tail = at.tail().load(Ordering::Relaxed);
+        TraceConsumer { at, tail, overwrite: g.policy == POLICY_OVERWRITE }
     }
 
     /// Producer's drop count, or unread records it overwrote.
     pub fn drops(&self) -> u32 {
-        word(self.ring + RING_DROPS_OFF).load(Ordering::Relaxed)
+        self.at.drops().load(Ordering::Relaxed)
     }
 
     pub fn tail(&self) -> u32 {
@@ -440,40 +443,16 @@ impl TraceConsumer {
     /// Next published record. The slot stays taken until
     /// [`TraceConsumer::release`], once per batch.
     pub fn pop(&mut self) -> Pop {
-        let t = self.tail;
-        let s = self.slots + ((t & self.mask) as usize) * TRACE_REC_BYTES;
-        let mut q = word(s + 8).load(Ordering::Acquire);
-        if q != t {
-            if (q ^ t) & self.mask != 0 {
-                // An in-progress marker (`index ^ 1`). That index is being written.
-                q ^= 1;
-            }
-            let ahead = q.wrapping_sub(t) as i32;
-            if ahead <= 0 {
-                return Pop::Empty;
-            }
-            // Lapped. Index `q` replaced `t`. The oldest record that can still
-            // be there is `q - entries + 1`.
-            let next = q.wrapping_sub(self.mask);
-            let lost = next.wrapping_sub(t);
-            self.tail = next;
-            return Pop::Lost(lost);
+        let at = &self.at;
+        match trace_slot::pop(at, &mut self.tail, self.overwrite, |t| TraceRecord { seq: t, ..read_record(at.slot(t)) }) {
+            Take::Rec(r) => Pop::Rec(r),
+            Take::Empty => Pop::Empty,
+            Take::Lost(n) => Pop::Lost(n),
         }
-        let r = read_record(s);
-        if self.overwrite {
-            // Seqlock re-check. The copy above happened before this load.
-            fence(Ordering::Acquire);
-            if word(s + 8).load(Ordering::Relaxed) != t {
-                self.tail = t.wrapping_add(1);
-                return Pop::Lost(1);
-            }
-        }
-        self.tail = t.wrapping_add(1);
-        Pop::Rec(TraceRecord { seq: t, ..r })
     }
 
     /// Hand the slots read so far back to the producer. One store for the batch.
     pub fn release(&self) {
-        word(self.ring + RING_TAIL_OFF).store(self.tail, Ordering::Release);
+        trace_slot::release(&self.at, self.tail);
     }
 }

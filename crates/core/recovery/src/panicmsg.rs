@@ -57,6 +57,17 @@ impl Write for BoundedWriter<'_> {
     }
 }
 
+/// Writes `[t=..] hart=.. task=.. [CONTAINED][ taint=..]` at the start of `buf`, leaving room for the entry's final newline. Returns the bytes written.
+pub fn head(buf: &mut [u8], ts: u64, hart: usize, task: &str, contained: bool, bad_frees: (usize, Option<u64>)) -> usize {
+    let Some(end) = buf.len().checked_sub(1) else {
+        return 0;
+    };
+    let mut w = BoundedWriter { buf: &mut buf[..end], len: 0, cut: false };
+    let _ = write!(w, "[t={ts}] hart={hart} task={task}{}", if contained { " CONTAINED" } else { "" });
+    let n = w.len;
+    n + crate::taint::pmm_bad_free(&mut buf[n..end], bad_frees)
+}
+
 /// Writes ` at file:line message\n` at `buf[pos..]`, cut at a char boundary so the newline always fits. Returns the bytes
 /// written, 0 when `pos` is past the end. Without `formatted` only a literal message is written, so no Display code runs.
 pub fn tail(buf: &mut [u8], pos: usize, loc: Option<&Location<'_>>, msg: &impl Message, formatted: bool) -> usize {

@@ -7,3 +7,4 @@ Documentation/domain-matrix.md	domains
 tools/lint/domain_scope.tsv	domains
 tools/build/gen_domain_matrix.py	domains
 tools/lint/areas/domains/**	domains
+tools/lint/domain_constraints*	domains

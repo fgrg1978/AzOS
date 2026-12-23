@@ -3,7 +3,7 @@
 //! Lazy start (`LAZY_START`). The first call to an unserved endpoint posts one `PORT_EVENT_LAZY` until [`claimed`]. A request made before [`bind`] is posted then.
 
 use crate::endpoint::MAX_ENDPOINTS;
-use crate::port::{PortEvent, PORT_EVENT_LAZY};
+use crate::port::{PortPost, PortSourceKind};
 use azos_sync::SpinLock;
 
 const NONE: u32 = u32::MAX;
@@ -16,6 +16,8 @@ struct Bind {
     port: u32,
     epoch: u32,
     key: u64,
+    /// The task that bound: the owner of the port entry reserved for it.
+    binder: u32,
 }
 
 struct State {
@@ -25,6 +27,8 @@ struct State {
     want: [u32; MAX_ENDPOINTS],
     /// ID of the reserved or posted event for each endpoint, zero when unsent.
     posted: [u64; MAX_ENDPOINTS],
+    /// Per endpoint: the request is posted to the port and no event for it was taken yet.
+    queued: [bool; MAX_ENDPOINTS],
     /// `(endpoint, tid)` of each waiting call; tid 0 is a free seat.
     waiters: [(u32, u32); WAITERS],
 }
@@ -34,6 +38,7 @@ static STATE: SpinLock<State> = SpinLock::new(State {
     bind: None,
     want: [NONE; MAX_ENDPOINTS],
     posted: [0; MAX_ENDPOINTS],
+    queued: [false; MAX_ENDPOINTS],
     waiters: [(0, 0); WAITERS],
 });
 
@@ -50,65 +55,89 @@ impl State {
         }
         let id = self.next_id();
         self.posted[ep] = id;
-        Some(Post { binding, ep, row: self.want[ep], id })
+        Some(Post { binding, ep, id })
     }
 }
 
 struct Post {
     binding: Bind,
     ep: usize,
-    row: u32,
     id: u64,
 }
 
 impl Post {
     fn deliver(self) -> bool {
         let b = self.binding;
-        let ev = PortEvent { key: b.key, source_type: PORT_EVENT_LAZY, source_id: self.row, ..PortEvent::default() };
-        if crate::port::port_queue_event_bound(b.port, b.epoch, ev) {
+        {
+            let mut s = STATE.lock_irqsave();
+            if s.bind.is_none_or(|current| current.generation != b.generation) || s.posted[self.ep] != self.id {
+                return false;
+            }
+            s.queued[self.ep] = true;
+        }
+        if crate::port::port_post_bound_lending(b.port, b.epoch, PortSourceKind::Lazy, b.binder, 0, 0) != PortPost::Gone {
             return true;
         }
         let mut s = STATE.lock_irqsave();
         if s.bind.is_some_and(|current| current.generation == b.generation) && s.posted[self.ep] == self.id {
             s.bind = None;
             s.posted[self.ep] = 0;
+            s.queued.fill(false);
         }
         false
     }
 }
 
-/// Bind the supervisor port and replay outstanding requests to it.
-pub fn bind(port: u32, epoch: u32, key: u64) {
-    let generation = {
+/// Bind the supervisor port, reserving `binder`'s entry in it (`Full`: the bind fails, no request is lost later), and replay outstanding requests to it.
+pub fn bind(port: u32, epoch: u32, key: u64, binder: u32) -> Result<(), crate::port::PortCapError> {
+    crate::port::port_reserve(port, epoch, PortSourceKind::Lazy, key, binder)?;
+    let (generation, replaced) = {
         let mut s = STATE.lock_irqsave();
         let generation = s.next_id();
-        s.bind = Some(Bind { port, epoch, key, generation });
+        let replaced = s.bind.replace(Bind { port, epoch, key, binder, generation });
         s.posted.fill(0);
-        generation
+        s.queued.fill(false);
+        (generation, replaced)
     };
+    if let Some(old) = replaced.filter(|o| (o.port, o.epoch, o.binder) != (port, epoch, binder)) {
+        crate::port::port_release_bound(old.port, old.epoch, PortSourceKind::Lazy, old.binder);
+    }
     let mut endpoints = 0..MAX_ENDPOINTS;
     loop {
         let post = {
             let mut s = STATE.lock_irqsave();
             if s.bind.map(|b| b.generation) != Some(generation) {
-                return;
+                return Ok(());
             }
             endpoints.find_map(|ep| s.reserve(ep))
         };
-        let Some(post) = post else { return };
+        let Some(post) = post else { return Ok(()) };
         post.deliver();
     }
 }
 
 /// Remove the binding `port`, `key` made. `false` when there was none.
 pub fn unbind(port: u32, key: u64) -> bool {
+    let removed = {
+        let mut s = STATE.lock_irqsave();
+        if s.bind.is_some_and(|b| b.port == port && b.key == key) {
+            s.queued.fill(false);
+            s.bind.take()
+        } else {
+            None
+        }
+    };
+    let Some(b) = removed else { return false };
+    crate::port::port_release_bound(b.port, b.epoch, PortSourceKind::Lazy, b.binder);
+    true
+}
+
+/// The row of the lowest endpoint with a request posted and not yet taken, and whether others remain. The port takes it under its own lock, one event per row.
+pub(crate) fn take_queued() -> Option<(u32, bool)> {
     let mut s = STATE.lock_irqsave();
-    if s.bind.is_some_and(|b| b.port == port && b.key == key) {
-        s.bind = None;
-        true
-    } else {
-        false
-    }
+    let ep = s.queued.iter().position(|&q| q)?;
+    s.queued[ep] = false;
+    Some((s.want[ep], s.queued.iter().any(|&q| q)))
 }
 
 /// Endpoint `ep` of dormant row `row` was reached. Posts once per dormant period. `true` when this call posted.
@@ -138,6 +167,7 @@ pub fn claimed(ep: usize) -> usize {
         if !cfg!(feature = "lazy-claim-keeps-posted-canary") {
             s.want[ep] = NONE;
             s.posted[ep] = 0;
+            s.queued[ep] = false;
         }
         for &(e, t) in s.waiters.iter() {
             if e as usize == ep && t != 0 {
@@ -200,13 +230,13 @@ pub const fn step(served: bool, now: u64, deadline: u64, stop: bool) -> Step {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::port::{port_create_ref, port_destroy_ref, port_live_epoch, port_poll_ref, PortCapError};
+    use crate::port::{port_create_ref, port_destroy_ref, port_live_epoch, port_poll_ref, PortCapError, PortEvent, PORT_EVENT_LAZY};
 
     fn setup() -> (std::sync::MutexGuard<'static, ()>, u32, u32) {
         let g = crate::harness::serial();
         crate::port::__port_reset_for_tests();
         azos_sched::shim_reset_port_wakes();
-        *STATE.lock_irqsave() = State { serial: 0, bind: None, want: [NONE; MAX_ENDPOINTS], posted: [0; MAX_ENDPOINTS], waiters: [(0, 0); WAITERS] };
+        *STATE.lock_irqsave() = State { serial: 0, bind: None, want: [NONE; MAX_ENDPOINTS], posted: [0; MAX_ENDPOINTS], queued: [false; MAX_ENDPOINTS], waiters: [(0, 0); WAITERS] };
         let r = port_create_ref(1).expect("port");
         let epoch = port_live_epoch(r).expect("epoch");
         (g, r, epoch)
@@ -219,7 +249,7 @@ mod tests {
             return;
         }
         let (_g, r, epoch) = setup();
-        bind(r, epoch, 0x1A);
+        bind(r, epoch, 0x1A, 1).unwrap();
         assert!(request(3, 7));
         assert!(!request(3, 7) && !request(3, 7), "a second call posts nothing");
         let e = port_poll_ref(r).unwrap();
@@ -236,7 +266,7 @@ mod tests {
     fn rebind_replays_outstanding_rows() {
         if !azos_limits::LAZY_START { return; }
         let (_g, a, epoch) = setup();
-        bind(a, epoch, 1);
+        bind(a, epoch, 1, 1).unwrap();
         assert!(request(3, 7));
         let in_flight = {
             let mut s = STATE.lock_irqsave();
@@ -245,7 +275,7 @@ mod tests {
         };
         port_destroy_ref(a).unwrap();
         let b = port_create_ref(1).unwrap();
-        bind(b, port_live_epoch(b).unwrap(), 2);
+        bind(b, port_live_epoch(b).unwrap(), 2, 1).unwrap();
         assert!(!in_flight.deliver());
         for row in [7, 9] {
             assert_eq!(port_poll_ref(b).map(|e| (e.key, e.source_id)), Ok((2, row)));
@@ -264,7 +294,7 @@ mod tests {
         let (_g, r, epoch) = setup();
         assert!(!request(5, 2), "nobody to tell");
         assert_eq!(port_poll_ref(r), Err(PortCapError::Empty));
-        bind(r, epoch, 1);
+        bind(r, epoch, 1, 1).unwrap();
         assert_eq!(port_poll_ref(r).map(|e| e.source_id), Ok(2));
         assert_eq!(port_poll_ref(r), Err(PortCapError::Empty));
         let _ = port_destroy_ref(r);
@@ -282,6 +312,85 @@ mod tests {
         unregister(100);
         assert_eq!(claimed(6), 1);
         let _ = port_destroy_ref(r);
+    }
+
+    /// The requests of a dormant period are entries of the binding, not queue
+    /// events: a queue full of other notices loses none and each row arrives.
+    ///
+    /// **Canary** `port-bound-post-fifo-canary`: the posts take the full queue.
+    #[test]
+    fn lazy_rows_survive_full_queue() {
+        if !azos_limits::LAZY_START {
+            return;
+        }
+        let (_g, r, epoch) = setup();
+        bind(r, epoch, 0x1A, 1).unwrap();
+        for k in 0..crate::port::PORT_MAX_SOURCES as u64 {
+            crate::port::port_queue_event_ref(r, PortEvent { key: 100 + k, ..PortEvent::default() }).unwrap();
+        }
+        let drops = crate::port::port_queue_drops();
+        assert!(request(3, 7) && request(4, 9) && request(5, 11));
+        assert_eq!(crate::port::port_queue_drops(), drops, "nothing was refused");
+        let mut rows = Vec::new();
+        while let Ok(e) = port_poll_ref(r) {
+            if e.source_type == PORT_EVENT_LAZY {
+                rows.push(e.source_id);
+            }
+        }
+        assert_eq!(rows, vec![7, 9, 11]);
+        let _ = port_destroy_ref(r);
+    }
+
+    /// A lazy-start request posted by a real-time task lends the supervisor that takes it
+    /// that task's urgency; a fair requester lends nothing.
+    ///
+    /// **Canary.** Post the request with `port_post_bound` (no urgency): nothing is lent.
+    #[test]
+    fn lazy_request_lends_urgency() {
+        if !azos_limits::LAZY_START {
+            return;
+        }
+        let (_g, r, epoch) = setup();
+        crate::lend::fake::install();
+        bind(r, epoch, 0x1A, 1).unwrap();
+        crate::lend::fake::publish_as(0);
+        assert!(request(3, 7));
+        let _ = port_poll_ref(r).unwrap();
+        assert_eq!(crate::lend::fake::live(), 0, "a fair requester lends nothing");
+        crate::lend::fake::publish_as(51);
+        assert!(request(4, 9));
+        match crate::port::port_wait_begin(r, 40).unwrap() {
+            crate::port::PortWaitStart::Event(e) => assert_eq!(e.source_id, 9),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(crate::lend::fake::held_for(crate::cap::objref::PORT.idx(r) as usize), vec![(40, 51, crate::lend::BOUND_NS)]);
+        let _ = port_destroy_ref(r);
+    }
+
+    /// A claimed endpoint's request is withdrawn with the claim, and a bind
+    /// that finds no room fails to its binder, with nothing bound.
+    ///
+    /// **Canary.** Keep `queued` in `claimed`: the claimed row still arrives.
+    #[test]
+    fn claim_withdraws_row() {
+        if !azos_limits::LAZY_START {
+            return;
+        }
+        let (_g, r, epoch) = setup();
+        bind(r, epoch, 1, 1).unwrap();
+        assert!(request(3, 7));
+        claimed(3);
+        assert_eq!(port_poll_ref(r), Err(PortCapError::Empty), "the claimed row is not started");
+        let full = port_create_ref(1).unwrap();
+        let full_epoch = port_live_epoch(full).unwrap();
+        for i in 0..crate::port::__table_room_for_tests() as u32 {
+            assert!(crate::port::port_bind(crate::cap::objref::PORT.idx(full), crate::port::PortSourceKind::Irq(i), 0));
+        }
+        assert_eq!(bind(full, full_epoch, 2, 1), Err(PortCapError::Full));
+        assert!(request(4, 9), "the earlier binding stays");
+        assert_eq!(port_poll_ref(r).map(|e| e.source_id), Ok(9));
+        let _ = port_destroy_ref(r);
+        let _ = port_destroy_ref(full);
     }
 
     #[test]

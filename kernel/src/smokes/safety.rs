@@ -95,7 +95,7 @@ pub(crate) fn find_safety_record_on_disk(code: u8, action: u8) -> (bool, u32) {
 
 /// [`find_safety_record_on_disk`], and with `detail` set only a record whose detail word equals it counts.
 #[cfg(any(feature = "envelope-smoke", feature = "companion-lies-smoke", feature = "cap-deny-smoke",
-          feature = "disk-part-row", feature = "rc-failsafe-smoke",
+          feature = "disk-part-row", feature = "rc-failsafe-smoke", feature = "loop-stall-smoke",
           feature = "fence-refuse-smoke"))]
 pub(crate) fn find_safety_record_detail_on_disk(code: u8, action: u8, detail: Option<u32>) -> (bool, u32) {
     let mut found = false;
@@ -340,6 +340,7 @@ azos_ktest::ktest_late! {
         if cfg!(feature = "sensor-ts-freeze") {
             return Err("canary sensor-ts-freeze: a stale IMU outranks the fence in L0, the probe is not run");
         }
+        crate::smokes::wheel_guard::machine_is_free()?;
         crate::ktest::probe("geofence-smoke", geofence_smoke_task, 0, azos_sched::DEFAULT_PRIORITY, -1)?;
         if GEOFENCE_FAILS.load(core::sync::atomic::Ordering::SeqCst) != 0 {
             Err("the scenario printed [GEOFENCE] FAILED")

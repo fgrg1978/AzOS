@@ -1,0 +1,690 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# The coded numbers of the decision records. They are part of the record format: a line is added, never changed.
+# `= Enum Variant number`: an enum of azos_decision::numbers, written from more than one file.
+# `@ family file first-line marker`: a family one file owns, then `name number` for each of its lines there: those of the
+# block that opens with first-line (`*`: the whole file) that hold marker. The numbers are compared, not the text. `-` is a
+# line that gives none. Two `@` of one family share its numbers.
+=	DenialWhy	RealtimeOnProxy	32
+=	DenialWhy	RealtimeSocketWait	33
+=	DenialWhy	QuotaCopied	34
+=	DenialWhy	StaleStop	35
+=	DenialWhy	LaunchTableFull	36
+=	Revoked	Asked	0
+=	Revoked	Descendant	1
+=	Revoked	ForwardFull	2
+=	Revoked	Session	3
+=	DeviceBus	Pci	0
+=	DeviceBus	DeviceTree	1
+=	DeviceBus	VirtioMmio	2
+=	DeviceBus	Platform	3
+=	DeviceBus	Volume	4
+=	VolumeWhy	NoKey	3
+=	VolumeWhy	WrongKey	4
+=	VolumeWhy	DamagedReadOnly	5
+=	VolumeWhy	DamagedNotMounted	6
+=	BootStage	Loader	1
+=	BootStage	Kernel	2
+=	BootStage	Config	3
+=	BootStage	Topology	4
+=	BootStage	ServiceImage	5
+=	BootStage	Microcode	6
+=	BootStage	SystemImage	7
+=	BootStage	ProgramImage	8
+=	BootStage	PageTables	1296891905
+=	CpuFact	AsidBits	0
+=	CpuFact	MustBeEqual	1
+=	CpuFact	SelectedFeature	2
+=	CpuFact	NeverStarted	3
+=	CpuFact	ProtectionRegister	4
+=	CpuFact	PageTableLock	5
+=	LineWhy	KernelLine	0
+=	LineWhy	DeviceNotOffered	1
+=	LineWhy	SharedLine	2
+=	LineWhy	NoSuchDevice	3
+=	LineWhy	NoLineKnown	4
+=	LineWhy	PastController	5
+=	LineWhy	NoMsi	6
+=	LineWhy	NoReservation	7
+=	LineWhy	OtherCpu	8
+=	LineWhy	LineTaken	9
+=	LineWhy	TableFull	10
+=	LineWhy	SlotWrapped	11
+=	LineWhy	NoDescriptor	12
+=	LineWhy	Sweeping	13
+=	LineWhy	SharingRefused	14
+=	LineWhy	FalseClaim	15
+=	LineWhy	SharerSlotsFull	16
+=	LineWhy	CpuGone	17
+=	MsiWhy	Kept	0
+=	MsiWhy	SlotFull	1
+=	MsiWhy	TableFull	2
+=	MsiWhy	BesideSlot	3
+=	MsiWhy	NoHousekeeping	5
+=	DmaWhy	Unconfined	0
+=	DmaWhy	NoIommu	1
+=	DmaWhy	Parked	2
+=	DmaWhy	Kept	3
+=	DmaWhy	Window	4
+=	DmaWhy	Ports	5
+=	DmaWhy	Claimed	6
+=	DmaWhy	NoDomain	7
+=	DmaWhy	Busy	8
+=	DmaWhy	Full	9
+=	DmaWhy	BadObject	10
+=	DmaWhy	MapFailed	11
+=	DmaWhy	NotBound	12
+=	DmaWhy	WindowShows	13
+=	PinSite	Map	1
+=	PinSite	ClassChange	3
+=	PinSite	DomainLock	4
+=	PinSite	Restore	5
+=	RingSite	DeviceOrSound	1
+=	RingSite	NicQueue	2
+=	RingSite	CallBuffer	3
+=	FloorRecord	Topology	1
+=	FloorRecord	Config	2
+=	FloorWhy	FlushUnsupported	1
+=	FloorWhy	Unreadable	2
+=	FloorWhy	EarlyMark	3
+=	FloorWhy	MarkIgnored	4
+=	FloorWhy	PolicyWeaker	5
+=	Purged	PageCache	1
+=	Purged	AnonPages	2
+=	Purged	KeyMaterial	3
+=	Purged	LogBuffers	4
+=	Purged	RemovableImages	5
+=	PurgeWhy	Done	0
+=	PurgeWhy	WritingBack	1
+=	PurgeWhy	NoAuthority	2
+=	PurgeWhy	MediumChanged	3
+=	UsbWhy	Authorized	0
+=	UsbWhy	HidNoRow	1
+=	UsbWhy	HubNotTrusted	2
+=	UsbWhy	CompositeDiffers	3
+=	UsbWhy	Row	4
+=	UsbWhy	RowRefuses	5
+=	UsbWhy	NoRowMatches	6
+=	UsbWhy	NoRows	7
+=	UsbWhy	OpenWithoutRows	8
+=	UsbWhy	PortIgnored	9
+=	LoginMethod	Password	1
+=	LoginMethod	Key	2
+=	LoginMethod	Token	3
+=	LoginMethod	Console	4
+=	LoginMethod	CompanionLink	5
+=	LoginMethod	SshKex	6
+=	LoginMethod	SshRequest	7
+=	LoginWhy	Admitted	0
+=	LoginWhy	WrongSecret	1
+=	LoginWhy	LockedOut	2
+=	LoginWhy	NotAllowed	3
+=	LoginWhy	NoSecretToVerify	4
+=	LoginWhy	NoTopology	5
+=	AccelWhy	Admitted	0
+=	AccelWhy	NoBackend	1
+=	AccelWhy	DeviceMemory	2
+=	AccelWhy	Deadline	3
+=	AccelWhy	Energy	4
+=	AccelWhy	NoContext	5
+=	AccelWhy	DeviceTime	6
+=	AccelWhy	DomainMemory	7
+=	AccelWhy	DomainTime	8
+=	AccelWhy	Arena	9
+=	ExecBasis	Image	1
+=	ExecBasis	Package	2
+=	ExecBasis	OwnRow	3
+=	ExecBasis	NoGrant	4
+=	ExecBasis	Unbound	5
+=	ExecBasis	NotLinuxRow	6
+=	ExecBasis	NoRow	7
+=	ExecBasis	BelowSecFloor	8
+=	ExecBasis	ModuleUnlisted	9
+=	ExecBasis	ModulePages	10
+=	ExecBasis	ModuleWindow	11
+=	ExecBasis	ModuleMemory	12
+=	ExecBasis	ModuleWx	13
+=	ExecBasis	ModulePostReloc	14
+=	ExecBasis	ModuleFloor	15
+=	ExecBasis	OtherPrincipal	16
+=	ExecBasis	ModuleUnconfirmed	17
+=	ExecBasis	RowRefused	18
+=	ExecSite	SpawnEx	0
+=	ExecSite	Execve	1
+=	ExecSite	Module	2
+=	ExecSite	Autorun	3
+=	CoreWhy	Budget	1
+=	CoreWhy	NoHeap	2
+=	CoreWhy	RingFull	3
+=	CoreWhy	TooMany	4
+@	device-admission why, bus 0 to 3	crates/drivers/hwbus/src/policy.rs	pub const fn code(self) -> u64 {	=>
+	NoRow	1
+	Row	2
+	ForeignBusMaster	3
+	ClassServed	4
+	ModuleList	5
+@	cap-denial reason, below 32	crates/core/abi/src/cap.rs	pub const fn code(self) -> u32 {	=>
+	Stale	1
+	WrongKind	2
+	MissingPerms	3
+	Contained	4
+	NoSpace	5
+	Revoked	6
+	Spent	7
+	OverQuota	8
+@	measured-boot how, refused	kernel/src/boot/tpm.rs	fn error_code(e: Error) -> u64 {	=>
+	Tpm	-
+	Bus	4294967296
+	NoDevice	8589934592
+	NotTpm2	12884901888
+	Timeout	17179869184
+	BadLocality.BadCommand.BadArgument	21474836480
+	ExpectMismatch.BadResponseSize.Truncated.TrailingData.Malformed	25769803776
+	NvMismatch	30064771072
+	Fatal	34359738368
+	NoEntropy	38654705664
+	Integrity	42949672960
+	BadApproval	47244640256
+@	measured-boot how, refused	crates/core/crypto/src/measure.rs	*	pub const LOG_
+	LOG_FULL	51539607552
+	LOG_SEALED	55834574848
+@	package-install reason, refused	crates/core/pkg/src/step.rs	pub enum Step {	 =
+	Container	1
+	Algorithm	2
+	UnknownSigner	3
+	Signature	4
+	Meta	5
+	Images	6
+	Hardware	7
+	Abi	8
+	Api	9
+	ForeignSection	10
+	Rows	11
+	RowsImages	12
+	OutsideWarrants	13
+	RealTime	14
+	Frames	15
+	Admission	16
+	OutsideImports	17
+	Epoch	18
+	BootAdmission	19
+	Unconfirmed	20
+	Volume	21
+	Index	22
+	Upgrade	23
+	FloorQuota	24
+	OutsideReceives	25
+	Auditor	26
+	Required	27
+	DeferredFiller	28
+	Profile	29
+@	package-install step 21 detail	crates/core/pkg/src/lib.rs	pub const fn code(&self) -> u64 {	Step::Volume.number()
+	Boot.Volume	0
+	Boot.StageLimit	1
+	Boot.StageName	2
+	Boot.Duplicate	3
+	Boot.Binding	4
+@	package-index event	crates/core/pkg/src/index.rs	pub enum MarkEvent {	 =
+	Judged	0
+	NotRemembered	1
+	Lost	2
+	OverQuota	3
+	Unreadable	4
+	BankIgnored	5
+	Rebuilt	6
+	Recovered	7
+@	cpu-hotplug op	crates/core/sched/src/hart_set.rs	pub enum HotplugOp {	 =
+	Offline	0
+	Online	1
+	IrqMove	2
+	IrqReturn	3
+@	cpu-hotplug reason	crates/core/sched/src/hart_set.rs	pub enum HotplugReason {	 =
+	NotPossible	1
+	NoChange	2
+	BootCpu	3
+	LastCpu	4
+	CallerCpu	5
+	RealTime	6
+	Isolated	7
+	Pinned	8
+	NotAtPrefixEdge	9
+	NoFirmware	10
+	Busy	11
+	Timeout	12
+	FirmwareRefused	13
+	NeverStopped	14
+	InterruptStays	15
+@	estop-release cause	crates/core/actuation/src/estop.rs	*	pub const RELEASE_CAUSE_
+	RELEASE_CAUSE_PAST_DEAD_SOURCE	7
+	RELEASE_CAUSE_UNSIGNED_RELAX	5
+	RELEASE_CAUSE_REFUSED_CLEAR	6
+	RELEASE_CAUSE_NO_RECORDER	1
+	RELEASE_CAUSE_NOT_DURABLE	2
+	RELEASE_CAUSE_KEY_CHANGED	3
+	RELEASE_CAUSE_KEY_NOT_DURABLE	4
+@	estop-ingress why	crates/core/actuation/src/estop_ingress.rs	pub const fn why_code(w: Why) -> u8 {	=>
+	Magic	1
+	Version	2
+	Kind	3
+	Length	4
+	Reserved	5
+	Device	6
+	Boot	7
+	Replay	8
+	Budget	9
+	BadTag	10
+	StaleChallenge	11
+	StaleArming	12
+	NonceAtFloor	13
+@	estop-ingress why	crates/core/actuation/src/estop_ingress.rs	pub mod refusal {	: u8 =
+	RELEASE_GAP	14
+	RELEASE_NOT_LATCHED	15
+	RELEASE_DENIED	16
+	RELEASE_RACED	17
+	RING_FULL	18
+	NO_KEY	19
+	RELEASE_OFF	20
+	NO_ENTROPY	21
+	RELEASED	22
+	RELEASE_RELATCHED	23
+	RELEASE_UNKNOWN_SOURCE	24
+@	safe-state from and to	crates/core/actuation/src/safe_state.rs	*	pub const STATE_
+	STATE_COMMANDED	1
+	STATE_SAFE	2
+@	safe-state cause	crates/core/actuation/src/safe_state.rs	*	pub const CAUSE_
+	CAUSE_DEADLINE	1
+	CAUSE_HELD	2
+	CAUSE_RELEASED	3
+	CAUSE_RELEASE_TOO_EARLY	4
+	CAUSE_RELEASE_NO_WARRANT	5
+@	compensation status	crates/core/actuation/src/safe_state.rs	*	pub const COMP_
+	COMP_RAN	0
+	COMP_NO_INVERSE	1
+	COMP_REFUSED	2
+@	speculative phase	crates/core/actuation/src/effect_spec.rs	*	pub const PHASE_
+	PHASE_HOLD	1
+	PHASE_COMMIT	2
+	PHASE_ABORT	3
+	PHASE_DEADLINE	4
+	PHASE_LIMIT	5
+	PHASE_HALTED	6
+	PHASE_DENIED	7
+@	audio-capture reason	crates/core/devif/src/sound.rs	*	pub const MIC_
+	MIC_ADMITTED	0
+	MIC_NO_GRANT	1
+	MIC_NO_INDICATOR	2
+	MIC_NO_REQUEST	4
+	MIC_OPEN_FAILED	5
+	MIC_ENDED	6
+@	cam-capture reason	crates/core/devif/src/frame.rs	pub mod reason {	: u32 =
+	GRANTED	0
+	NO_EFFECT	1
+	NO_SLOT	2
+	FIRST_FRAME	3
+	POOL	4
+	NO_INDICATOR	5
+@	cap-quota cause	crates/core/caps/src/cap.rs	*	pub const QUOTA_
+	QUOTA_SPENT	1
+	QUOTA_WINDOW	2
+	QUOTA_OVERRUN	3
+@	call-admission kind	crates/core/syscall/src/ipc_deadline.rs	*	pub const ALT_
+	ALT_DEADLINE	1
+	ALT_BUDGET	2
+	ALT_CEILING	3
+	ALT_LATE	4
+@	rt-block-io op	crates/drivers/block/src/blkdev.rs	*	pub const RT_OP_
+	RT_OP_READ	0
+	RT_OP_WRITE	1
+	RT_OP_FLUSH	2
+	RT_OP_DISCARD	3
+	RT_OP_WAIT	4
+@	mem-kill reason	crates/core/decision/src/lib.rs	pub enum MemKillReason {	 =
+	CowOom	1
+	Quota	2
+@	clocksource reason	kernel/src/entry/x86_64/ext/tsc_watchdog.rs	*	: u64 =
+	NOT_INVARIANT	1
+	RAN_FAST	2
+	RAN_SLOW	3
+	KEPT_ALONE	4
+@	thermal event	crates/core/energy/src/thermal.rs	pub enum Event {	 =
+	TripUp	1
+	TripDown	2
+	Uncooled	3
+	Cooled	4
+	Level	5
+	Shutdown	6
+	SensorLost	7
+	SensorBack	8
+	FanOff	9
+	FanOn	10
+	FanRefused	11
+	FanAccepted	12
+	FanStall	13
+	FanSpin	14
+	FanStallCleared	15
+@	subtree-policy action	crates/core/sched/src/domain.rs	pub const fn action(self) -> u64 {	=>
+	Endpoint	1
+	Port	2
+	MemObj	3
+@	pledge where	crates/core/sched/src/domain.rs	pub enum Door {	 =
+	Trap	0
+	Ring	1
+@	livepatch reason	crates/core/mm/src/livepatch_fmt.rs	pub enum Reason {	 =
+	Applied	0
+	Profile	1
+	Format	2
+	Isa	3
+	NotAdmitted	4
+	Signature	5
+	BuildId	6
+	Epoch	7
+	NotNosleep	8
+	NotAllowed	9
+	NoSite	10
+	Entry	11
+	Range	12
+	PoolFull	13
+	Poke	14
+	TableFull	15
+	NoAlias	16
+	GraceMissed	17
+	NoFloor	18
+@	suspend state	crates/drivers/power/src/pm/suspend.rs	*	pub const STATE_
+	STATE_ENTER	1
+	STATE_RESUME	2
+	STATE_WAKE_PARTIAL	3
+	STATE_REDARK	4
+@	suspend reason	crates/drivers/power/src/pm/suspend.rs	pub enum Reason {	 =
+	Disabled	1
+	NoFirmware	2
+	NoResumeEntry	3
+	NoAcpiS3	4
+	CpusOnline	5
+	NoWakeSource	6
+	FreezeFailed	7
+	DeviceBusy	8
+	SaveFailed	9
+	EnterFailed	10
+	NoFreezer	11
+	InProgress	12
+	Asserted	13
+	EffectLive	14
+	WakePending	15
+@	nic-queue why	crates/net/stack/src/nic_queue.rs	pub const fn code(self) -> u64 {	=>
+	Primary	1
+	LinkPath	2
+	NoNic.NoQueue.Taken	0
+@	irq-inline cause	crates/core/topology/src/boot_admission.rs	pub const fn code(self) -> u64 {	=>
+	Reservation	4294967296
+	NoPort	8589934592
+	Bind	12884901888
+	LateBind	17179869184
+	NoThread	21474836480
+	Booking	25769803776
+	NoSpawn	30064771072
+@	key-use op	crates/core/crypto/src/keystore.rs	pub enum Op {	 =
+	Sign	1
+	Crypt	2
+	Derive	3
+	Wrap	4
+	Export	5
+@	key-use reason	crates/core/crypto/src/keystore.rs	pub enum Reason {	 =
+	Allowed	0
+	NotAllowed	1
+	NotOwner	2
+	Exhausted	3
+	Expired	4
+@	key-rotation refusal	crates/core/crypto/src/keyset.rs	pub enum Refusal {	 =
+	Disabled	1
+	Format	2
+	Truncated	3
+	Algorithm	4
+	Sequence	5
+	Signer	6
+	Signature	7
+	Epoch	8
+	Duplicate	9
+	Full	10
+	Unknown	11
+	LastKey	12
+	Busy	13
+	Storage	14
+	Cut	15
+	RecoverySlot	16
+	Prev	17
+@	opp-apply outcome	crates/core/energy/src/opp.rs	pub const fn code(self) -> u32 {	=>
+	Applied	0
+	Capped	1
+	Raised	2
+	NoActuator	3
+	Unapplied.Refused.Unsupported	4
+	Unapplied.Fault	5
+@	dma-gate why	crates/drivers/iommu/src/lib.rs	pub enum Why {	 =
+	NoDriver	1
+	PhysicalAddresses	2
+	PoolExhausted	3
+	NoPageTableMemory	4
+	RegistryFull	5
+	UntilEnabled	6
+	NotEnabled	7
+	NotBound	8
+	AttachRefused	9
+	Uncovered	10
+@	deadline-admission reason	crates/core/sched-core/src/rt_core.rs	pub const fn code(self) -> u8 {	=>
+	Malformed	1
+	NoRoom	2
+	BandCap	3
+	Busy	4
+	Levels	5
+	ClassOff	6
+	Envelope	7
+	CoreClass	8
+	Unschedulable	9
+@	block-timeout and other device recoveries, action	crates/drivers/api/src/recovery.rs	pub enum Action {	 =
+	Reset	2
+	Latched	5
+	ResetFailed	6
+@	block-timeout and other device recoveries, action	crates/drivers/block/src/queue.rs	pub enum TimeoutAction {	 =
+	Failed	3
+	Offline	4
+@	wait-cycle kind	crates/core/sync/src/waitgraph.rs	pub enum EdgeKind {	 =
+	Mutex	1
+	FutexPi	2
+	IpcCall	3
+	Claim	6
+	CallTask	7
+@	hang action	crates/core/actuation/src/sys_wdt.rs	pub enum HungAction {	 =
+	None	0
+	Restart	1
+	SafeStop	2
+@	boot-meta-repair subject	crates/core/ota/src/pure.rs	pub enum RepairRefusal {	 =
+	NotRefused	1
+	NotRecovery	2
+	FloorLowered	3
+	Storage	4
+@	clocksource subject	arch/x86_64/src/irq/encode.rs	pub enum Clocksource {	 =
+	Tsc	0
+	Hpet	1
+	PmTimer	2
+@	package-install reason, launch grant	crates/core/ota/src/pkg_apply.rs	pub enum GrantDenied {	 =
+	NoManager	1
+	PastTable	2
+	NamesFull	3
+	PoolFull	4
+@	hang kind	crates/core/sched/src/hung.rs	pub enum Kind {	 =
+	Call	0
+	Owner	1
+	Cpu	2
+@	estop-restop subject	crates/core/actuation/src/estop.rs	*	pub const ESTOP_ACTION_
+	ESTOP_ACTION_LOOP_STALL	22
+	ESTOP_ACTION_REFUSED_MIRROR	4
+	ESTOP_ACTION_COMPANION	0
+	ESTOP_ACTION_KILL_SWITCH	2
+	ESTOP_ACTION_RELEASED	3
+	ESTOP_ACTION_RING3	6
+	ESTOP_ACTION_GEOFENCE	8
+	ESTOP_ACTION_STACK_OVERFLOW	9
+	ESTOP_ACTION_TIMER_FROZEN	10
+	ESTOP_ACTION_CONFIG_AUTHORITY	11
+	ESTOP_ACTION_RC_LINK_LOSS	12
+	ESTOP_ACTION_RC_KILL	13
+	ESTOP_ACTION_COMMANDER_LOST	14
+	ESTOP_ACTION_HANG	15
+	ESTOP_ACTION_LINE_DEAD	16
+	ESTOP_ACTION_FLIGHT_FAILSAFE	17
+	ESTOP_ACTION_RELEASE_RACED	-
+	ESTOP_ACTION_REMOTE_FRAME	19
+	ESTOP_ACTION_DEADMAN	20
+	ESTOP_ACTION_MANAGER_LOST	21
+	ESTOP_ACTION_POWER_DOWN	23
+	ESTOP_ACTION_SAFE_STATE_REFUSED	24
+@	estop-restop subject	crates/core/actuation/src/estop.rs	pub const ESTOP_ACTION_RELEASE_RACED: u8 = {	18
+		18
+@	estop-restop subject	crates/core/actuation/src/logger_replay.rs	*	pub const ESTOP_ACTION_
+	ESTOP_ACTION_RESTORED	5
+@	estop-restop reason, above a u32	crates/core/actuation/src/estop.rs	*	pub const RESTOP_REASON_
+	RESTOP_REASON_RELEASE	4294967296
+@	guest-egress kind	crates/core/hv/src/backend.rs	pub enum Backend {	 =
+	Blk	1
+	Net	2
+	Console	3
+	Rng	4
+	Input	5
+	Gpio	6
+@	guest-egress reason	crates/core/topology/src/types.rs	pub enum Envelope {	 =
+	Full	0
+	Cautious	1
+	Slow	2
+	Contained	3
+@	usb-host-fault cause	crates/drivers/usb/src/xhci/controller.rs	pub enum Fault {	 =
+	Timeout	1
+	HostSystemError	2
+	HostControllerError	3
+	Refused	4
+@	accel-admission device	crates/core/accel/src/class.rs	pub mod backend_id {	: u32 =
+	SOFT	1
+	VENDOR_BASE	256
+@	accel-admission bundle backend	userspace/lib/ml/src/bundle.rs	*	pub const BACKEND_
+	BACKEND_GGUF	1
+	BACKEND_SPIRV	2
+	BACKEND_VENDOR	3
+@	package-install reason, refused	userspace/lib/packages/src/lib.rs	pub mod step {	: u64 =
+	NO_TOPOLOGY	32
+	ALREADY_STAGED	33
+	NO_ROOM	34
+	IO	35
+	NOT_STAGED	36
+	NO_BOOT_RECORD	37
+	DELTA	38
+	FETCH	39
+	NO_REPORT	40
+	BAD_ARG	41
+	ROW	42
+@	package-install reason, refused	crates/core/ota/src/update.rs	pub const fn code(&self) -> u64 {	=> (
+	Truncated	48
+	Format	49
+	Signature	50
+	Reserved	51
+	Part	52
+	Shape	53
+	Platform	54
+	TrialPending	55
+	EpochFloor	56
+	FwFloor	57
+	NotInactive	58
+	Length	59
+	TooLarge	60
+	Io	61
+	PartHash	62
+	NotStaged	63
+	Extra	64
+	KernelSig	65
+	Envelope	66
+	Expired	67
+	LoaderSlot	68
+@	package-install step 11 detail	crates/core/topology/src/parser.rs	pub const fn code(&self) -> u32 {	=> (
+	UnterminatedSection	1
+	UnknownSection	2
+	MissingEquals	3
+	BadValue	4
+	TypeMismatch	5
+	UnknownField	6
+	UnterminatedString	7
+	UnterminatedInlineTable	8
+	UnterminatedArray	9
+	MissingField	10
+	TooManyInlineFields	11
+	TooManyCapsPerTask	12
+	UnknownEnumValue	13
+	NameTooLong	14
+	Unsupported	15
+	Admission	16
+	MotorWriteConflict	17
+	UnsupportedFormat	18
+	LeaseKeysOff	20
+	TooManyEnergyEntries	21
+	FormatTooNew	22
+	OptNotScalar	23
+	Reserved	24
+	EffectLowered	25
+	ForeignDriversOff	26
+	DtbPosture	27
+	FormatWriteAsString	28
+	FillRefused	29
+@	package-install step 22 detail	crates/core/pkg/src/index.rs	pub enum IndexWhy {	,
+	Short	1
+	Magic	2
+	Format	3
+	Length	4
+	Algorithm	5
+	UnknownSigner	6
+	Signature	7
+	Text	8
+	Syntax	9
+	Unknown	10
+	Repeated	11
+	Value	12
+	Missing	13
+	TooMany	14
+	BodyFormat	15
+	Stale	16
+	Diverged	17
+	SlotTaken	18
+	Expired	19
+@	package-install step 23 detail	crates/core/pkg/src/index.rs	pub enum UpgradeWhy {	,
+	NotInstalled	1
+	NotListed	2
+	OtherSigner	3
+	Unordered	4
+	NotNewer	5
+	NameMismatch	6
+	IdMismatch	7
+	VersionMismatch	8
+	SignerChanged	9
+	Downgrade	10
+	BelowFloor	11
+	Pending	12
+@	package-install step 38 detail	crates/core/ota/src/pure.rs	pub const fn code(self) -> u64 {	=>
+	Truncated	1
+	Format	2
+	TooLarge	3
+	BaseLength	4
+	BaseHash	5
+	Op	6
+	ResultHash	7
+	Io	8
+@	package-install step 53 detail	crates/core/ota/src/update.rs	pub enum Shape {	,
+	Kernel	0
+	Topology	1
+	Config	2
+	Image	3
+@	package-install step 61 detail	crates/core/ota/src/update.rs	pub enum Io {	,
+	Bundle	0
+	Dir	1
+	Write	2
+	Read	3
+@	partition why	arch/api/src/qos.rs	pub enum Refusal {	 =
+	NoController	1
+	TagOnly	2
+	AboveMax	3
+	PlanFull	4

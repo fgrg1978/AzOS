@@ -10,7 +10,7 @@ use azos_abi::syscall_nr as k;
 /// Why a Linux call is in the table, or refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Class {
-    /// Answered in full for the measured binaries (musl, BusyBox).
+    /// Answered in full for the measured binaries (musl and a static shell).
     Needed,
     /// A reduced shape. The rest waits on the tally of unanswered calls.
     Deferred,
@@ -116,7 +116,7 @@ syscalls! {
     BRK = 214, "brk", Needed, [SYS_INVOKE], ["arm:BRK"], "Personality-only: no native entry point moves the break; the native handler is reached through `SYS_INVOKE`.";
     MUNMAP = 215, "munmap", Needed, [SYS_MO_UNMAP], ["arm:MUNMAP"], "";
     CLONE = 220, "clone", Deferred, [SYS_FOREIGN_FORK, SYS_CAP_CLOSE, SYS_THREAD_CREATE], ["sys_clone", "clone_thread"], "Fork shape: a copy-on-write child reseeded from its row, counted against the row's `instances`; or a thread sharing the process's space, capabilities and descriptors.";
-    EXECVE = 221, "execve", Deferred, [SYS_INVOKE, SYS_CAP_CLOSE, SYS_SPAWN_EX, SYS_CAP_INFO], ["exec_image"], "Into the caller's own row, or another Linux row the caller holds a launch grant for; the target row's scheduling applies.";
+    EXECVE = 221, "execve", Deferred, [SYS_INVOKE, SYS_CAP_CLOSE, SYS_SPAWN_EX, SYS_CAP_INFO, SYS_MO_MAP, SYS_MO_UNMAP], ["exec_image"], "Into the caller's own row (another program of a package's set keeps only the calls both have), or another Linux row the caller holds a launch grant for; the target row's scheduling, creation limits, `nodump`, time protection and image measurement apply, and its CPU weight and ceiling where they are lower than what the process has. Refused (`EACCES`): a row that names a principal the process does not act as, one with a real-time reservation, one of another trust class under `PREDICTOR_BARRIER_TRUST`, a locked row whose profile can fork or demand-page, and a `shadow` row, entered or left. `ENOMEM` when the process has no room for the row's capabilities; a grant that finds no room once the old image is gone ends the process as `SIGKILL` does.";
     MMAP = 222, "mmap", Deferred, [SYS_MO_MAP, SYS_INVOKE], ["sys_mmap", "sys_mmap_file"], "Anonymous private maps through the memory-object calls; a file map through `SYS_INVOKE`. Never executable, never `MAP_FIXED`.";
     MPROTECT = 226, "mprotect", Needed, [SYS_INVOKE], ["arm:MPROTECT"], "The pages' read and write permissions, exactly, through `SYS_INVOKE`/`DOMAIN_MPROTECT`; never execute.";
     WAIT4 = 260, "wait4", Needed, [SYS_INVOKE], ["sys_wait4"], "Reaps a child of the process.";

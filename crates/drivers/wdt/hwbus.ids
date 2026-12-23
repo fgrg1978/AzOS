@@ -28,6 +28,12 @@ wdt              dt:starfive,jh7110-wdt   boot   if=SOC_STARFIVE
 wdt              dt:arm,sbsa-gwdt   boot   if=WDT_SBSA
 wdt              pci:1022:790b   boot   if=WDT_SP5100_TCO
 wdt              pci:1d94:790b   boot   if=WDT_SP5100_TCO
+# Intel 6300ESB (QEMU `-device i6300esb`): the PCI stage binds it, its windows
+# are the function's configuration page and BAR 0.
+wdt              pci:8086:25ab   boot   if=WDT_I6300ESB
+# Intel ICH9 iTCO: the TCO block of the LPC bridge (QEMU q35's `8086:2918`).
+# Its ports and GCS come from the bridge's configuration space, not a BAR.
+wdt              pci:8086:2918   boot   if=WDT_ITCO
 # The Raspberry Pi's PM block (`watchdog@7e100000`; BCM2835/6/7, and the
 # Pi 5's BCM2712, `brcm,bcm2712-pm`, the same block Linux drives with the same
 # bcm2835_wdt; the Pi 5 keeps PSCI for reboot): the

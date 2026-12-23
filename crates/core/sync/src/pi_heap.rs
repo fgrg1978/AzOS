@@ -92,12 +92,23 @@ fn merge(nodes: &mut [Node], mut a: u32, mut b: u32, first: &dyn Fn(u32, u32) ->
     }
 }
 
-/// Add `t`, not in any set, to the heap at `root`; the new root is returned.
-pub fn insert(nodes: &mut [Node], root: u32, t: u32, first: &dyn Fn(u32, u32) -> bool) -> u32 {
+/// Is `t` in a heap already? Linked twice, a slot becomes its own ancestor and the next repair climbs for ever.
+/// `pi-heap-twice-canary`: never.
+#[inline]
+pub fn taken(nodes: &[Node], t: u32) -> bool {
+    !cfg!(feature = "pi-heap-twice-canary") && nodes[t as usize].in_heap()
+}
+
+/// Add `t` to the heap at `root` and answer the new root. `None`, with nothing changed, when `t` is [`taken`].
+#[must_use]
+pub fn insert(nodes: &mut [Node], root: u32, t: u32, first: &dyn Fn(u32, u32) -> bool) -> Option<u32> {
+    if taken(nodes, t) {
+        return None;
+    }
     nodes[t as usize] = Node { left: NIL, right: NIL, parent: NIL, rank: 1 };
     let r = merge(nodes, root, t, first);
     nodes[r as usize].parent = NIL;
-    r
+    Some(r)
 }
 
 /// Take `t` out of the heap at `root`; the new root is returned. `t`'s own key

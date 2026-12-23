@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Autorun and the ELF loader: `autorun_task` and `load_and_exec_image`.
 
+use azos_ipc::cap_seed::SeedOutcome;
+use azos_syscall::row_seed::Grant;
 use azos_topology::loader_admit::{admit, staging_frames, Refusal};
 use crate::*;
 
@@ -71,8 +73,9 @@ impl Drop for Staging {
 const PAGE_SHIFT: usize = azos_limits::PAGE_SHIFT as usize;
 
 /// Frame budget for staging `path`, before the digest picks a row. The row
-/// is the one named after the file, or `autorun`. A renamed file is bounded
-/// by the name it has now. Exec checks the row the digest names.
+/// is the one named after the file, or `autorun`. A renamed file, or a program
+/// a package runs under another's row, is bounded by the name it has. Exec
+/// checks the row the digest names.
 fn staging_limit(path: &[u8]) -> u32 {
     let name = path.rsplit(|&c| c == b'/').next().unwrap_or(path);
     let row = azos_topology::get()
@@ -103,12 +106,52 @@ fn refuse_image_room(path: &str, size: u64, why: Refusal) {
         azos_actuation::logger::SAFETY_EXEC_REFUSED, REFUSED_ACTION_IMAGE_ROOM, why.frames());
 }
 
-/// First task-hosted endpoint the row named after this image serves
+/// What the seed of `image`'s task made of one grant of the `autorun` row.
+fn report_grant(tid: u32, image: &str, grant: Grant<'_>, outcome: Option<SeedOutcome>) {
+    let cap = match grant {
+        Grant::Row(cap) => cap,
+        _ if matches!(outcome, Some(SeedOutcome::Minted(_))) => return,
+        Grant::Names => {
+            azos_records::kwarn!("[AUTORUN][CAP-SEED] REFUSED the name service for tid {}", tid);
+            return;
+        }
+        Grant::Console => {
+            azos_records::kwarn!("[AUTORUN][CAP-SEED] REFUSED the console for tid {}", tid);
+            return;
+        }
+    };
+    let target = cap.target.as_str();
+    match outcome {
+        None => azos_records::kwarn!(
+            "[AUTORUN][CAP-SEED] WITHHELD kind={:?} target={} tid={} — {}'s seccomp row does not list its interface",
+            cap.kind, target, tid, image,
+        ),
+        Some(SeedOutcome::Minted(handle)) => kprintln!(
+            "[AUTORUN][CAP-SEED] minted kind={:?} target={} perms={:?} tid={} handle={:#010x}",
+            cap.kind, target, cap.perms, tid, handle.to_word(),
+        ),
+        // The program runs without a capability the signed topology gives it. Written down: a console line is gone by the time
+        // someone asks why an actuation was denied.
+        Some(SeedOutcome::Refused) => {
+            // The first number names the site: 0 is autorun.
+            let _ = azos_actuation::logger::log_safety_violation_durable(
+                azos_actuation::logger::SAFETY_CAP_SEED_REFUSED, 0, cap.kind as u32);
+            azos_records::kwarn!(
+                "[AUTORUN][CAP-SEED] REFUSED kind={:?} target={} perms={:?} tid={} — runs without a capability its topology declares",
+                cap.kind, target, cap.perms, tid,
+            );
+        }
+        Some(SeedOutcome::NoMinter) => kprintln!(
+            "[AUTORUN][CAP-SEED] skipped kind={:?} target={} (no typed minter yet)", cap.kind, target,
+        ),
+    }
+}
+
+/// First task-hosted endpoint the row named `row` serves
 /// (`READ` on `endpoint.<name>`), if it serves one.
-fn served_endpoint(path: &[u8]) -> Option<&'static [u8]> {
-    let name = path.rsplit(|&b| b == b'/').next().unwrap_or(path);
+fn served_endpoint(row: &str) -> Option<&'static [u8]> {
     let t = azos_topology::get()?;
-    let row = t.tasks().iter().find(|r| r.name.as_bytes() == name)?;
+    let row = t.tasks().iter().find(|r| r.name.as_bytes() == row.as_bytes())?;
     t.caps_of(row)
         .iter()
         .filter(|c| c.kind == azos_abi::cap::CapKind::Endpoint && c.perms.contains(azos_abi::cap::CapPerms::READ))
@@ -129,20 +172,10 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
             azos_actuation::logger::SAFETY_ACTUATION_GATE_ABSENT, 0, 0);
         return;
     }
-    // Safe mode: no ring-3 program runs.
+    // An autorun program holds the `autorun` row's rights, never a safe row's.
     if azos_actuation::estop::safe_mode_active() {
         azos_records::kwarn!("[AUTORUN] REFUSED: safe mode -- {} not started",
             core::str::from_utf8(path_slice).unwrap_or("?"));
-        return;
-    }
-
-    // A server is a `start = true` row. The component manager restarts it
-    // while the kernel still holds its endpoints. Nothing restarts an autorun
-    // image, so those endpoints would die with it.
-    if let Some(ep) = served_endpoint(path_slice) {
-        azos_records::kwarn!("[AUTORUN] REFUSED: {} serves endpoint.{}: a server is a start = true row \
-                   of the component manager", core::str::from_utf8(path_slice).unwrap_or("?"),
-            core::str::from_utf8(ep).unwrap_or("?"));
         return;
     }
 
@@ -185,8 +218,13 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
     // One byte past the planned size. A file that grew is not the image that
     // was sized, and a prefix of it must not be hashed.
     let mut probe = 0u8;
-    let grew = azos_fs::vfs_read(&mut fd_table, fd, &mut probe, 1) > 0;
+    let after = azos_fs::vfs_read(&mut fd_table, fd, &mut probe, 1);
     azos_fs::vfs_close(&mut fd_table, fd);
+    if after < 0 {
+        azos_records::kwarn!("[AUTORUN] REFUSED: {} could not be read ({} of {} bytes)", shown, n, want);
+        return;
+    }
+    let grew = after > 0;
     if n != want || grew {
         azos_records::kwarn!("[AUTORUN] REFUSED: {} changed while it was read ({} of {} bytes planned{})",
             shown, n, want, if grew { ", and more follows" } else { "" });
@@ -214,6 +252,24 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
     };
     kprintln!("[AUTORUN] {} ({} bytes) is {} by its SHA-256",
         core::str::from_utf8(path_slice).unwrap_or("?"), n, profile.image);
+    if let Err(refused) = azos_syscall::exec_grant::floor_check(
+        azos_sched::current_task_tid(), azos_syscall::exec_grant::Site::Autorun, &digest,
+    ) {
+        azos_records::kwarn!("[AUTORUN] REFUSED: {}: {}", shown, refused.why());
+        let head = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
+        let _ = azos_actuation::logger::log_safety_violation_durable(
+            azos_actuation::logger::SAFETY_EXEC_REFUSED, refused.action(), head);
+        return;
+    }
+    // A server is a `start = true` row. The component manager restarts it
+    // while the kernel still holds its endpoints. Nothing restarts an autorun
+    // image, so those endpoints would die with it. Asked of the row the bytes
+    // run under, whatever the file is called.
+    if let Some(ep) = served_endpoint(profile.image) {
+        azos_records::kwarn!("[AUTORUN] REFUSED: {} serves endpoint.{}: a server is a start = true row \
+                   of the component manager", shown, core::str::from_utf8(ep).unwrap_or("?"));
+        return;
+    }
     // Install the profile before any grant. The image must not run under some
     // other filter that is already in force. Install keeps that filter. A
     // refusal further down leaves it on a task that is about to exit.
@@ -226,18 +282,14 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
         FILTER_REFUSALS.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
         return;
     }
-    // DICE: the digest that just matched is this Domain's image measurement.
-    // `linkkey` derives the node identity from it.
-    if let Some(idx) = azos_sched::idx_for_tid(azos_sched::current_task_tid()) {
-        azos_sched::domain::set_measurement(azos_sched::task_domain(idx), digest);
-    }
+
+    let (mem, mem_row) = azos_syscall::topo_sched::resolve_mem(profile.image, Some("autorun"));
 
     // Grant before the process runs. The topology's `autorun` row
     // (`azos_topology::default_minimal`) is minted into this task's table.
     //
-    // Hardware syscalls check that table. Typed calls resolve a handle.
-    // Untyped calls ask `cap_check`. An empty table makes every `sensor_read`
-    // and `motor_speed` from ring 3 return E_PERM. Reflex treats a failed
+    // Every call resolves a handle in that table. An empty one refuses every
+    // `sensor_read` and `motor_speed` from ring 3. Reflex treats a failed
     // range read as "no obstacle" (`range_front > 0`), so a blind daemon and
     // a daemon on a clear road look the same.
     //
@@ -249,111 +301,57 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
     // was claimed. We are already that task.
     {
         let tid = azos_sched::current_task_tid();
-        let mut minted = 0u32;
-        let mut skipped = 0u32;
+        let topo = azos_topology::get();
+        // The table is a shadow row's if either row the image runs under is one.
+        let weak = topo.is_some_and(|t| azos_syscall::row_seed::any_shadow(t, &["autorun", mem_row]));
         // A fork child of this task is seeded from the same row.
         azos_syscall::seed_row::record_row_named(tid, b"autorun");
-        match azos_topology::get() {
-            Some(topo) => match topo.find_task(&azos_topology::MaybeStr::from_bytes(b"autorun")) {
-                Some(task) => {
-                    // The row's private scratch exists before its program runs: the
-                    // volume may carry no component manager to make it.
-                    if let Some(dir) = azos_topology::builder::scratch_of(topo, task) {
-                        let root = azos_topology::builder::SCRATCH_ROOT;
-                        match azos_fs::vfs::vfs_mkdir_beneath(root, dir) {
-                            Ok(()) => {}
-                            Err(azos_fs::FsErr::Exists) if azos_fs::vfs::vfs_stat_beneath(root, dir).is_ok_and(|s| s.is_dir) => {}
-                            Err(e) => {
-                                azos_records::kwarn!("[AUTORUN] REFUSED: scratch {:?} unavailable: {:?}", core::str::from_utf8(dir), e);
-                                return;
-                            }
-                        }
-                    }
-                    // The frame budget is applied later, from the image's row, along
-                    // with class and priority (`azos_sched::exec_user_mem`).
-                    // Here the row only decides the io_ring SQ poller. Off,
-                    // unless the row names an idle time.
-                    if task.sqpoll_idle_ms != 0 {
-                        let ok = azos_ipc::io_ring::io_ring_permit_sqpoll(tid, task.sqpoll_idle_ms);
-                        kprintln!("[AUTORUN][SQPOLL] tid={} may start io_ring SQ pollers, idle {} ms{}",
-                            tid, task.sqpoll_idle_ms, if ok { "" } else { " (REFUSED: permit table full)" });
-                    }
-                    for cap in topo.caps_of(task) {
-                        let target = cap.target.as_str();
-                        // A kernel endpoint (link keys, entropy pool) goes
-                        // only to an image whose seccomp row lists that interface.
-                        // The topology names the `autorun` row, not an image, so
-                        // the key would otherwise follow whatever CONFIG.INI
-                        // names. Audit rows (CAPTEST.ELF, ABITEST.ELF) let an
-                        // unlisted call through. For those, holding the
-                        // capability would be enough.
-                        if azos_syscall::spawn::withheld_by_profile(cap, profile) {
-                            skipped += 1;
-                            azos_records::kwarn!(
-                                "[AUTORUN][CAP-SEED] WITHHELD kind={:?} target={} tid={} \
-                                 — {}'s seccomp row does not list its interface",
-                                cap.kind, target, tid, profile.image,
-                            );
-                            continue;
-                        }
-                        use azos_ipc::cap_seed::SeedOutcome;
-                        match azos_ipc::cap_seed::seed_one_cap_ops(
-                            tid, cap.kind,
-    // Topology grants set `transfer`, so the holder can pass them on.
-    cap.grant_perms(),
-    target,
-    cap.ops,
-                        ) {
-                            SeedOutcome::Minted(handle) => {
-                                minted += 1;
-                                kprintln!(
-                                    "[AUTORUN][CAP-SEED] minted kind={:?} target={} perms={:?} \
-                                     tid={} handle={:#010x}",
-                                    cap.kind, target, cap.perms, tid, handle.as_raw(),
-                                );
-                            }
-                            // The kind has a minter, and the minter refused. The program
-                            // will run without a capability the signed topology
-                            // gives it. Written down: a console line is gone by
-                            // the time someone asks why an actuation was denied.
-                            SeedOutcome::Refused => {
-                                skipped += 1;
-                                let _ = azos_actuation::logger::log_safety_violation_durable(
-                                    azos_actuation::logger::SAFETY_CAP_SEED_REFUSED,
-                                    // action_code names the SITE, as
-                                    // `SAFETY_EXEC_REFUSED` does: 0 = autorun.
-                                    0,
-                                    cap.kind as u32,
-                                );
-                                azos_records::kwarn!(
-                                    "[AUTORUN][CAP-SEED] REFUSED kind={:?} target={} perms={:?} \
-                                     tid={} — runs without a capability its topology declares",
-                                    cap.kind, target, cap.perms, tid,
-                                );
-                            }
-                            SeedOutcome::NoMinter => {
-                                skipped += 1;
-                                kprintln!(
-                                    "[AUTORUN][CAP-SEED] skipped kind={:?} target={} \
-                                     (no typed minter yet)",
-                                    cap.kind, target,
-                                );
-                            }
+        let (minted, skipped) = match topo.zip(azos_syscall::seed_row::row_index(b"autorun")).and_then(|(t, row)| Some((t, row, t.tasks().get(row)?))) {
+            Some((topo, row, task)) => {
+                // The row's private scratch exists before its program runs: the
+                // volume may carry no component manager to make it.
+                if let Some(dir) = azos_topology::builder::scratch_of(topo, task) {
+                    let root = azos_topology::builder::SCRATCH_ROOT;
+                    match azos_fs::vfs::vfs_mkdir_beneath(root, dir) {
+                        Ok(()) => {}
+                        Err(azos_fs::FsErr::Exists) if azos_fs::vfs::vfs_stat_beneath(root, dir).is_ok_and(|s| s.is_dir) => {}
+                        Err(e) => {
+                            azos_records::kwarn!("[AUTORUN] REFUSED: scratch {:?} unavailable: {:?}", core::str::from_utf8(dir), e);
+                            return;
                         }
                     }
                 }
-                None => kprintln!("[AUTORUN][CAP-SEED] no 'autorun' task in topology — nothing minted"),
-            },
-            None => kprintln!("[AUTORUN][CAP-SEED] topology not installed — nothing minted"),
-        }
-        // The console is granted to every task, outside the row.
-        match azos_ipc::cap_seed::seed_console(tid) {
-            Some(_) => minted += 1,
-            None => {
-                skipped += 1;
-                azos_records::kwarn!("[AUTORUN][CAP-SEED] REFUSED the console for tid {}", tid);
+                // The frame budget is applied later, from the image's row, along
+                // with class and priority (`azos_sched::exec_user_mem`).
+                // Here the row only decides the io_ring SQ poller. Off,
+                // unless the row names an idle time.
+                if task.sqpoll_idle_ms != 0 {
+                    let ok = azos_ipc::io_ring::io_ring_permit_sqpoll(tid, task.sqpoll_idle_ms);
+                    kprintln!("[AUTORUN][SQPOLL] tid={} may start io_ring SQ pollers, idle {} ms{}",
+                        tid, task.sqpoll_idle_ms, if ok { "" } else { " (REFUSED: no poller in this kernel, or the permit table is full)" });
+                }
+                let seeded = azos_syscall::row_seed::seed(topo, tid, row, weak, Some(profile.ifaces), |grant, outcome| {
+                    report_grant(tid, profile.image, grant, outcome)
+                });
+                match seeded.whole() {
+                    Ok(counts) => counts,
+                    Err(short) => {
+                        azos_records::kwarn!("[AUTORUN] REFUSED: {} -- no room for the capabilities of its row ({:?}) -- not exec'd",
+                            profile.image, short);
+                        let _ = azos_actuation::logger::log_safety_violation_durable(
+                            azos_actuation::logger::SAFETY_EXEC_REFUSED, 0, 0);
+                        return;
+                    }
+                }
             }
-        }
+            None => {
+                kprintln!("[AUTORUN][CAP-SEED] no 'autorun' task in an installed topology — the console alone is minted");
+                if weak && !azos_caps::cap_store::mark_weak(tid) {
+                    return;
+                }
+                if azos_ipc::cap_seed::seed_console(tid).is_some() { (1, 0) } else { (0, 1) }
+            }
+        };
         kprintln!(
             "[AUTORUN] Typed caps minted via topology bridge: {} (skipped {}) for tid {}",
             minted, skipped, tid,
@@ -381,13 +379,12 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
         }
     }
 
-    // Frame budget from the row named after the image, else `autorun`. Same
+    // `mem`: the frame budget from the row named after the image, else `autorun`. Same
     // lookup order as class and priority. It covers the image, the stack, and
     // the page tables `exec_user_mem` charges below, plus later heap,
     // anonymous, demand, shm, and io_ring pages. `mem = "locked"` is a
     // reservation and removes fork and demand paging. A profile that can do
     // either of those is refused.
-    let (mem, mem_row) = azos_syscall::topo_sched::resolve_mem(profile.image, Some("autorun"));
     if !azos_syscall::topo_sched::mem_row_admissible(mem, profile) {
         azos_records::kwarn!("[AUTORUN][MEM] REFUSED: {} runs under the locked row {} but its seccomp \
                    profile can fork or demand-page -- not exec'd",
@@ -399,6 +396,12 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
     if !azos_syscall::topo_sched::partition_admissible(mem) {
         azos_records::kwarn!("[AUTORUN][QOS] REFUSED: {} runs under row {}, whose partition {} cannot be isolated \
                    here (QOS_PARTITION_REFUSE) -- not exec'd", profile.image, mem_row, mem.partition);
+        return;
+    }
+    if !azos_syscall::personality::row_is_native(mem_row) {
+        azos_records::kwarn!("[AUTORUN] REFUSED: {} is a row of another personality, which only a spawn starts", mem_row);
+        let _ = azos_actuation::logger::log_safety_violation_durable(
+            azos_actuation::logger::SAFETY_EXEC_REFUSED, 0, 0);
         return;
     }
     kprintln!("[AUTORUN][MEM] tid={} {} row={} budget={} pages ({} KiB){}",
@@ -413,6 +416,8 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
     // The image has been copied into its own address space. Free the staging
     // frames before the switch, so the program does not run beside a second copy.
     drop(staging);
+    let tid = azos_sched::current_task_tid();
+    azos_syscall::families::install_autorun(tid, mem_row, &digest);
     azos_sched::process::exec_commit(prepared);
     // This image becomes init, the last reaper for orphaned user children.
     // Both ISAs pass through here. aarch64 takes the exec hand-off in its

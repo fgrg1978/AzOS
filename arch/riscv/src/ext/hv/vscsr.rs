@@ -150,29 +150,46 @@ impl VmCtl {
     }
 }
 
-#[cfg(target_arch = "riscv64")]
-impl VmCtl {
-    /// Does not fence. The caller issues `hfence.gvma` when this VMID's tables changed.
-    ///
-    /// # Safety
-    /// H must be [`super::probe::available`]; `hgatp` must name a live
-    /// G-stage root, which must stay alive while the VM runs here.
-    pub unsafe fn load(&self) {
-        macro_rules! w {
-            ($a:expr, $v:expr) => {
-                // SAFETY: a CSR write; the caller guarantees H.
-                unsafe { core::arch::asm!("csrw {a}, {v}", v = in(reg) $v, a = const $a,
-                    options(nomem, nostack)) }
-            };
-        }
-        w!(csr::HEDELEG, self.hedeleg);
-        w!(csr::HIDELEG, self.hideleg);
-        w!(csr::HTIMEDELTA, self.htimedelta);
-        w!(csr::HCOUNTEREN, self.hcounteren);
-        w!(csr::HENVCFG, self.henvcfg);
-        if let Some(v) = self.hstateen0 {
-            w!(csr::HSTATEEN0, v);
-        }
-        w!(csr::HGATP, self.hgatp);
+/// Put `hgatp` on the hart. `vsatp` goes to Bare first: HS-mode may walk it at any time, and the last guest's tables under this
+/// VMID would leave translations that are not this guest's (Privileged spec, Hypervisor Fence and world-switch notes). The entry
+/// loads the guest's `vsatp` after the fences.
+pub fn select_guest(hgatp: u64, mut write: impl FnMut(u16, u64)) {
+    if !cfg!(feature = "canary-stale-vsatp") {
+        write(csr::VSATP, 0);
     }
+    write(csr::HGATP, hgatp);
+}
+
+impl VmCtl {
+    /// The CSR writes that make the hart this VM's, in order. Does not fence: the caller issues `hfence.gvma` when this VMID's tables changed.
+    pub fn load_with(&self, mut write: impl FnMut(u16, u64)) {
+        write(csr::HEDELEG, self.hedeleg);
+        write(csr::HIDELEG, self.hideleg);
+        write(csr::HTIMEDELTA, self.htimedelta);
+        write(csr::HCOUNTEREN, self.hcounteren);
+        write(csr::HENVCFG, self.henvcfg);
+        if let Some(v) = self.hstateen0 {
+            write(csr::HSTATEEN0, v);
+        }
+        select_guest(self.hgatp, write);
+    }
+}
+
+/// Write one of the CSRs [`VmCtl::load_with`] names. A CSR number is part of the instruction.
+///
+/// # Safety
+/// H must be [`super::probe::available`]. An `hgatp` must name a live
+/// G-stage root, which must stay alive while the VM runs here.
+#[cfg(target_arch = "riscv64")]
+pub unsafe fn write_ctl(a: u16, v: u64) {
+    macro_rules! w {
+        ($($c:ident),+) => {
+            match a {
+                // SAFETY: a CSR write; the caller guarantees H.
+                $(csr::$c => unsafe { core::arch::asm!("csrw {a}, {v}", v = in(reg) v, a = const csr::$c, options(nomem, nostack)) },)+
+                _ => unreachable!("no VM control CSR"),
+            }
+        };
+    }
+    w!(HEDELEG, HIDELEG, HTIMEDELTA, HCOUNTEREN, HENVCFG, HSTATEEN0, VSATP, HGATP)
 }

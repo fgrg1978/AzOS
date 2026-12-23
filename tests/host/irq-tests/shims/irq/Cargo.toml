@@ -14,16 +14,63 @@ path = "../../../../../crates/core/irq/src/lib.rs"
 [dependencies]
 azos_irq_time_api = { path = "../../../../../crates/core/irq-time-api" }
 azos_sync = { path = "../sync", package = "irq_test_sync" }
+azos_common = { path = "../../../../../crates/core/common" }
 azos_decision = { path = "../../../../../crates/core/decision", features = ["on"] }
+azos_percpu = { path = "../../../../../crates/core/percpu" }
+azos_limits = { package = "azos_limits_core", path = "../../../../../crates/core/limits/core" }
 
 [features]
 # `lines.rs`'s test line and storm canary, which this suite drives.
 default = ["ktest"]
 ktest = []
 irq-throttle-no-mask-canary = []
+irq-throttle-ignores-stamp-canary = []
 irq-ack-ignores-budget-canary = []
+irq-ack-idle-line-canary = []
+irq-ack-on-wait-skip-canary = []
+irq-ack-on-wait-stale-binding-canary = []
 irq-store-takes-busy-canary = []
+irq-binding-global-cap-canary = []
+irq-era-wrap-unswept-canary = []
+irq-dispatch-locks-table-canary = []
 irq-move-records-asked-canary = []
 msi-drop-unrecorded-canary = []
+msi-remote-disable-lost-canary = []
+msi-free-reissue-pending-disable-canary = []
+msi-settle-unlocked-canary = []
+msi-pending-ends-early-canary = []
+msi-own-write-unrecorded-canary = []
 # Pulled in by #[path] from crates/core/irq/src/lines.rs.
 irq-move-leaves-line-canary = []
+ext-ready-u32-canary = []
+irq-route-u8-canary = []
+msi-id-ceiling-canary = []
+
+# Fault injection for the simulated host controller.
+irq-ack-unmask-outside-hold-canary = []
+irq-ack-stale-binding-canary = []
+irq-ack-seed-cap-acks-canary = []
+irq-move-in-service-canary = []
+irq-move-refused-masked-canary = []
+irq-move-deferred-kept-on-unbind-canary = []
+irq-desc-stale-read-canary = []
+intx-mediator-deliver-all-canary = []
+intx-false-claim-keeps-line-canary = []
+intx-ack-ignores-owner-canary = []
+intx-undeliver-acks-canary = []
+intx-move-skips-line-canary = []
+irq-desc-lpi-by-intid-canary = []
+irq-store-skips-charge-canary = []
+irq-desc-stale-mark-canary = []
+msi-domain-double-alloc-canary = []
+msi-domain-early-reissue-canary = []
+lease-release-unquiet-canary = []
+lease-release-armed-canary = []
+irq-desc-pending-lost-canary = []
+managed-irq-isolated-canary = []
+dim-stuck-profile-canary = []
+x86-edge-mask-canary = []
+irq-edge-repeat-lost-canary = []
+irq-edge-mask-unchecked-canary = []
+irq-desc-handler-skip-canary = []
+irq-desc-unregister-same-era-canary = []

@@ -7,28 +7,27 @@
 #[cfg(feature = "personality-linux")]
 mod on {
     use azos_arch::PAGE_SIZE;
-    use azos_linux_abi::vdso::{object_pages, LINUX_VDSO_BASE, MAX_PAGES};
     use azos_mm::{sealed, vmm};
     use core::sync::atomic::{AtomicUsize, Ordering};
 
-    const _: () = assert!(LINUX_VDSO_BASE >= azos_abi::foreign::RUNTIME_LIMIT);
-    const _: () = assert!(LINUX_VDSO_BASE + MAX_PAGES * PAGE_SIZE <= crate::process::LOCKED_ARENA_VA);
-    const _: () = assert!(LINUX_VDSO_BASE % PAGE_SIZE == 0);
-
     static PA: AtomicUsize = AtomicUsize::new(0);
     static PAGES: AtomicUsize = AtomicUsize::new(0);
+    static BASE: AtomicUsize = AtomicUsize::new(0);
 
-    /// Seal `image` once, at boot. A shape the C library would not map is refused and no process gets the tag.
-    pub fn set_image(image: &'static [u8]) {
-        let Some(pages) = object_pages(image, crate::process::EXPECTED_MACHINE, PAGE_SIZE) else {
-            azos_records::kwarn!("[LINUX] the vDSO object is missing or malformed: processes call the syscall");
+    /// Seal `image` (`pages` pages, already checked to be the shape the C library maps) once, at boot, to be mapped at `base`.
+    /// A base the user layout does not leave free, or a seal that fails, leaves every process without the tag.
+    pub fn set_image(image: &'static [u8], base: usize, pages: usize) {
+        let (floor, ceiling) = (azos_abi::foreign::RUNTIME_LIMIT, crate::process::LOCKED_ARENA_VA);
+        if !crate::vdso_window::fits(base, pages, image.len(), PAGE_SIZE, floor, ceiling) {
+            azos_records::kwarn!("[LINUX] the vDSO object does not fit its window: processes call the syscall");
             return;
-        };
+        }
         let Some(run) = sealed::seal_with(pages, true, |dst| dst[..image.len()].copy_from_slice(image)) else {
             azos_records::kwarn!("[LINUX] the vDSO object could not be sealed: processes call the syscall");
             return;
         };
         PAGES.store(run.pages, Ordering::Relaxed);
+        BASE.store(base, Ordering::Relaxed);
         PA.store(run.pa, Ordering::Release);
     }
 
@@ -41,10 +40,11 @@ mod on {
             return (*aux, 0);
         }
         let _ = crate::scheduler::take_current_pt_build();
-        let mapped = sealed::map(sealed::Run { pa, pages, exec: true }, user_pt, LINUX_VDSO_BASE);
+        let base = BASE.load(Ordering::Relaxed);
+        let mapped = sealed::map(sealed::Run { pa, pages, exec: true }, user_pt, base);
         let built = crate::scheduler::take_current_pt_build();
         match mapped {
-            Some(()) => (azos_image::ImageAux { sysinfo_ehdr: LINUX_VDSO_BASE as u64, ..*aux }, built),
+            Some(()) => (azos_image::ImageAux { sysinfo_ehdr: base as u64, ..*aux }, built),
             None => {
                 azos_records::kwarn!("[LINUX] the vDSO object could not be mapped: this process calls the syscall");
                 (*aux, built)

@@ -125,6 +125,7 @@ fn monitor_call_n(id: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> [u64; 5] {
             inout("x2") x2,
             inout("x3") x3,
             inout("x4") x4,
+            lateout("x5") _, // `violation_read` answers in it
         );
     }
     [x0, x1, x2, x3, x4]
@@ -386,10 +387,15 @@ fn vault_store(slot: usize, root: &[u8; KEY_LEN]) -> bool {
     let page = (core::ptr::addr_of_mut!(ROOT_PAGES) as *mut u8).wrapping_add(slot * 4096);
     // SAFETY: the page is this slot's alone, written once before it is donated.
     unsafe { core::ptr::copy_nonoverlapping(root.as_ptr(), page, KEY_LEN) };
-    if monitor_call2(CALL_GUARD_PAGES, pa, 1)[0] as i64 != OK {
-        // SAFETY: still the kernel's page.
-        unsafe { core::ptr::write_bytes(page, 0, KEY_LEN) };
-        return false;
+    match monitor_call2(CALL_GUARD_PAGES, pa, 1)[0] as i64 {
+        OK => {}
+        // The page is gone from the kernel, and the monitor wiped it.
+        r if azos_hyp_api::applied(r) => return false,
+        _ => {
+            // SAFETY: still the kernel's page.
+            unsafe { core::ptr::write_bytes(page, 0, KEY_LEN) };
+            return false;
+        }
     }
     monitor_call2(CALL_KEY_ROOT_SET, slot as u64, pa)[0] as i64 == OK
 }
@@ -502,12 +508,17 @@ pub(crate) fn lock_image() {
         d.nsites = n as u64;
         monitor_call(CALL_LOCK_KERNEL_IMAGE, pa_of(core::ptr::addr_of!(LOCK_DESC) as usize))
     };
-    if r[0] as i64 == OK {
+    // A stale SMMU leaves the text read-only all the same: only the monitor can patch it.
+    if azos_hyp_api::applied(r[0] as i64) {
         azos_mm::text_poke::set_word_hook(text_patch);
         azos_mm::ptpool::set_writer_hook(pt_set);
         // SAFETY: written once above, before the call.
         let n = unsafe { (*core::ptr::addr_of!(LOCK_DESC)).nsites };
-        kprintln!("[BOOT] EL2:        kernel image locked (text, rodata; {} key sites)", n);
+        if r[0] as i64 == OK {
+            kprintln!("[BOOT] EL2:        kernel image locked (text, rodata; {} key sites)", n);
+        } else {
+            kprintln!("[BOOT] EL2:        kernel image locked for the CPUs, not for the devices: the SMMU did not finish");
+        }
         #[cfg(feature = "hyp-pin-probe")]
         UNPINNED_TICKS.store(ttbr0_ticks(), core::sync::atomic::Ordering::Relaxed);
         match pin_this_pe() {
@@ -565,8 +576,11 @@ fn lock_pt_pool() {
     let (pool, used, pages) = azos_mm::ptpool::extent();
     let root = azos_mm::vmm::kernel_pagetable();
     let r = monitor_call_n(CALL_PT_LOCK_POOL, pool as u64, pages as u64 | (azos_arch::PAGE_SHIFT as u64) << 32, root as u64, 0);
-    if r[0] as i64 == OK {
+    // As in `lock_image`: the tables are read-only for this kernel.
+    if azos_hyp_api::applied(r[0] as i64) {
         azos_mm::ptpool::arm();
+    }
+    if r[0] as i64 == OK {
         kprintln!("[BOOT] EL2:        kernel-half tables locked ({} of {} pool pages used)", used, pages);
     } else {
         let why = if r[0] as i64 == azos_hyp_api::NOT_SUPPORTED { ": the CPU has TCR2/PIR (FEAT_TCRX, S1PIE or S1POE) and no HCRX_EL2 to trap them" } else { "" };

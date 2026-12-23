@@ -10,8 +10,11 @@
 #[cfg(target_os = "azos")]
 const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use azos_abi::syscall_nr::{SHM_ATTR_SWAPPABLE, SHM_ATTR_VOLATILE, SHM_CREATE_ATTR_SHIFT};
 use azos_idl::Cap;
+use azos_inspect_lib::Inspector;
 use azos_libsys as sys;
 use sys::dev::{MemCtlCall, MemCtlClient};
 
@@ -22,7 +25,7 @@ const RW: sys::Prot = sys::Prot::READ_WRITE;
 /// How long a step waits on the kernel before it says the kernel did not act.
 const PATIENCE_MS: u64 = 60_000;
 const TICK_MS: u64 = 20;
-/// The largest memory object the kernel makes (`MAX_MEMOBJ_PAGES`).
+/// A memory object every kernel makes, whatever its `MM_MEMOBJ_MAX_PAGES`.
 const OBJECT_PAGES: usize = 64;
 
 fn say(s: &[u8], nums: &[(&[u8], u64)]) {
@@ -86,24 +89,22 @@ fn incompressible(page: u64, i: usize) -> u64 {
     mix(page << 16 | i as u64) ^ mix(i as u64 + 1)
 }
 
-/// # Safety
-/// `base` is a writable mapping of one page.
-unsafe fn write_page(base: usize, page: u64, f: fn(u64, usize) -> u64) {
-    let p = base as *mut u64;
-    for i in 0..WORDS {
-        // SAFETY: the caller's mapping; volatile, as the store is the fault.
-        unsafe { p.add(i).write_volatile(f(page, i)) };
+/// The words of the page at `base`, which is in a mapping this program made and still has.
+fn page_at(base: usize) -> &'static [AtomicU64; WORDS] {
+    // SAFETY: a mapped page (above), aligned, reached only through these atomic words.
+    unsafe { &*(base as *const [AtomicU64; WORDS]) }
+}
+
+/// The store is the fault.
+fn write_page(base: usize, page: u64, f: fn(u64, usize) -> u64) {
+    for (i, w) in page_at(base).iter().enumerate() {
+        w.store(f(page, i), Ordering::Relaxed);
     }
 }
 
 /// The first word of the page that is not what [`write_page`] wrote.
-///
-/// # Safety
-/// `base` is a readable mapping of one page.
-unsafe fn check_page(base: usize, page: u64, f: fn(u64, usize) -> u64) -> Option<usize> {
-    let p = base as *const u64;
-    // SAFETY: the caller's mapping.
-    (0..WORDS).find(|&i| unsafe { p.add(i).read_volatile() } != f(page, i))
+fn check_page(base: usize, page: u64, f: fn(u64, usize) -> u64) -> Option<usize> {
+    page_at(base).iter().enumerate().position(|(i, w)| w.load(Ordering::Relaxed) != f(page, i))
 }
 
 /// The Domain's pressure, as its Port tells it.
@@ -202,8 +203,7 @@ fn fill(p: &mut Pressure, target: usize, chunk: usize) -> (usize, usize) {
         };
         waited = 0;
         for i in 0..chunk {
-            // SAFETY: the page is in the mapping just made.
-            unsafe { write_page(base + i * PAGE, (pages + i) as u64, compressible) };
+            write_page(base + i * PAGE, (pages + i) as u64, compressible);
         }
         runs()[n] = Run { base, first: pages as u64 };
         n += 1;
@@ -222,8 +222,7 @@ fn verify(n: usize, chunk: usize, rev: bool) {
         }
         let r = runs()[if rev { n - 1 - k } else { k }];
         for i in 0..chunk {
-            // SAFETY: the run's mapping is alive until `release`.
-            if let Some(w) = unsafe { check_page(r.base + i * PAGE, r.first + i as u64, compressible) } {
+            if let Some(w) = check_page(r.base + i * PAGE, r.first + i as u64, compressible) {
                 fail(b"contents FAIL", &[(b"page", r.first + i as u64), (b"word", w as u64)]);
             }
         }
@@ -236,20 +235,19 @@ fn release(n: usize, chunk: usize) {
     }
 }
 
-fn volatile_object(pages: usize) -> (u32, usize) {
-    let cap = sys::shm_create_typed(pages as u64, sys::SHM_RW | (SHM_ATTR_VOLATILE << SHM_CREATE_ATTR_SHIFT));
+fn volatile_object(pages: usize) -> (azos_abi::cap::HandleWord, usize) {
+    let cap = sys::call_error::word_of(sys::mem::create(pages as u64, sys::SHM_RW | (SHM_ATTR_VOLATILE << SHM_CREATE_ATTR_SHIFT)));
     if cap < 0 {
         fail(b"purge FAIL create", &[(b"pages", pages as u64)]);
     }
-    let va = sys::shm_map_typed(cap as u32);
+    let va = sys::call_error::word_of(sys::mem::map(cap as azos_abi::cap::HandleWord));
     if va <= 0 {
         fail(b"purge FAIL map", &[]);
     }
     for i in 0..pages {
-        // SAFETY: the page is in the object's mapping.
-        unsafe { write_page(va as usize + i * PAGE, i as u64, compressible) };
+        write_page(va as usize + i * PAGE, i as u64, compressible);
     }
-    (cap as u32, va as usize)
+    (cap as azos_abi::cap::HandleWord, va as usize)
 }
 
 /// The first page number of the shared object's pages, apart from the runs'.
@@ -259,17 +257,16 @@ const SHARED_FIRST: u64 = 1 << 32;
 /// its pages are the coldest the Domain has when the pressure comes. Its
 /// mapping.
 fn swappable_object(pages: usize) -> usize {
-    let cap = sys::shm_create_typed(pages as u64, sys::SHM_RW | (SHM_ATTR_SWAPPABLE << SHM_CREATE_ATTR_SHIFT));
+    let cap = sys::call_error::word_of(sys::mem::create(pages as u64, sys::SHM_RW | (SHM_ATTR_SWAPPABLE << SHM_CREATE_ATTR_SHIFT)));
     if cap < 0 {
         fail(b"shared FAIL create", &[(b"pages", pages as u64)]);
     }
-    let va = sys::shm_map_typed(cap as u32);
+    let va = sys::call_error::word_of(sys::mem::map(cap as azos_abi::cap::HandleWord));
     if va <= 0 {
         fail(b"shared FAIL map", &[]);
     }
     for i in 0..pages {
-        // SAFETY: the page is in the object's mapping.
-        unsafe { write_page(va as usize + i * PAGE, SHARED_FIRST + i as u64, compressible) };
+        write_page(va as usize + i * PAGE, SHARED_FIRST + i as u64, compressible);
     }
     va as usize
 }
@@ -278,8 +275,7 @@ fn swappable_object(pages: usize) -> usize {
 /// went to the pool and came back through the object.
 fn verify_object(va: usize, pages: usize) {
     for i in 0..pages {
-        // SAFETY: the object's mapping is alive for the whole run.
-        if let Some(w) = unsafe { check_page(va + i * PAGE, SHARED_FIRST + i as u64, compressible) } {
+        if let Some(w) = check_page(va + i * PAGE, SHARED_FIRST + i as u64, compressible) {
             fail(b"contents FAIL shared", &[(b"page", i as u64), (b"word", w as u64)]);
         }
     }
@@ -287,12 +283,12 @@ fn verify_object(va: usize, pages: usize) {
 }
 
 struct MemCtl {
-    ep: u32,
+    ep: azos_abi::cap::HandleWord,
 }
 
 impl MemCtl {
     /// `true`: the object has been purged.
-    fn say(&self, cap: u32, volatile: bool) -> bool {
+    fn say(&self, cap: azos_abi::cap::HandleWord, volatile: bool) -> bool {
         let mem = Cap::<sys::dev::memctl::VolatileMem>::from_raw(cap);
         let mut c = MemCtlClient::new(sys::dev::Ep(self.ep));
         match sys::dev::value(if volatile { c.set_volatile(mem) } else { c.set_nonvolatile(mem) }) {
@@ -311,12 +307,11 @@ fn purge_control(ctl: &MemCtl) {
         fail(b"purge FAIL purged with no pressure", &[]);
     }
     for i in 0..8 {
-        // SAFETY: the object is held and mapped.
-        if unsafe { check_page(va + i * PAGE, i as u64, compressible) }.is_some() {
+        if check_page(va + i * PAGE, i as u64, compressible).is_some() {
             fail(b"purge FAIL contents of a held object", &[(b"page", i as u64)]);
         }
     }
-    sys::shm_release_typed(cap);
+    let _ = sys::mem::release(cap);
     say(b"purge control PASS", &[]);
 }
 
@@ -332,8 +327,7 @@ fn hold_incompressible(p: &mut Pressure, chunk: usize) -> usize {
             continue;
         };
         for i in 0..chunk {
-            // SAFETY: the page is in the mapping just made.
-            unsafe { write_page(base + i * PAGE, held + i as u64, incompressible) };
+            write_page(base + i * PAGE, held + i as u64, incompressible);
         }
         runs()[n] = Run { base, first: held };
         n += 1;
@@ -344,7 +338,7 @@ fn hold_incompressible(p: &mut Pressure, chunk: usize) -> usize {
     n
 }
 
-fn purge_round_trip(ctl: &MemCtl, p: &mut Pressure, cap: u32, chunk: usize) {
+fn purge_round_trip(ctl: &MemCtl, p: &mut Pressure, cap: azos_abi::cap::HandleWord, chunk: usize) {
     let held = hold_incompressible(p, chunk);
     let mut waited = 0;
     while !ctl.say(cap, true) {
@@ -357,21 +351,20 @@ fn purge_round_trip(ctl: &MemCtl, p: &mut Pressure, cap: u32, chunk: usize) {
     if !ctl.say(cap, false) {
         fail(b"purge FAIL set_nonvolatile says kept", &[]);
     }
-    let again = sys::shm_map_typed(cap);
+    let again = sys::call_error::word_of(sys::mem::map(cap));
     if again >= 0 {
         fail(b"purge FAIL a purged object mapped", &[]);
     }
-    sys::shm_release_typed(cap);
+    let _ = sys::mem::release(cap);
     // The budget is all held: a rebuild is what a program gives room for.
     release(held, chunk);
     let (fresh, va) = volatile_object(8);
     for i in 0..8 {
-        // SAFETY: the new object is held and mapped.
-        if unsafe { check_page(va + i * PAGE, i as u64, compressible) }.is_some() {
+        if check_page(va + i * PAGE, i as u64, compressible).is_some() {
             fail(b"purge FAIL rebuilt object", &[(b"page", i as u64)]);
         }
     }
-    sys::shm_release_typed(fresh);
+    let _ = sys::mem::release(fresh);
     say(b"purge PASS", &[(b"rc", again.unsigned_abs() as u64), (b"waited_ms", waited)]);
 }
 
@@ -395,26 +388,47 @@ fn run_into_the_limit(p: &mut Pressure, chunk: usize) {
     while map(1).is_none() && refused < 4 {
         refused += 1;
     }
+    // Its own limit is what refused it, not the machine: the charge is a mapping short of the limit at most.
+    let own = sys::domain::own().ok();
+    let (used, limit) = own.map_or((0, 0), |o| (o.pages_used as usize, o.page_limit.unwrap_or(0) as usize));
+    if limit == 0 || used > limit || used + chunk < limit {
+        fail(b"limit FAIL refused away from its own limit", &[(b"used", used as u64), (b"limit", limit as u64)]);
+    }
     if !p.wait_level(2) {
         fail(b"pressure FAIL never told critical", &[(b"level", p.level as u64)]);
     }
     say(b"pressure told at the limit", &[(b"told", p.told)]);
     for i in 0..chunk {
-        // SAFETY: the page is in the range mapped above.
-        unsafe { write_page(far + i * PAGE, i as u64, compressible) };
+        write_page(far + i * PAGE, i as u64, compressible);
     }
     for i in 0..chunk {
-        // SAFETY: as above.
-        if unsafe { check_page(far + i * PAGE, i as u64, compressible) }.is_some() {
+        if check_page(far + i * PAGE, i as u64, compressible).is_some() {
             fail(b"limit FAIL contents", &[(b"page", i as u64)]);
         }
     }
-    say(b"limit PASS", &[(b"refused", refused)]);
+    say(b"limit PASS", &[(b"refused", refused), (b"used", used as u64), (b"limit", limit as u64)]);
+}
+
+/// The public introspection region: the machine's free pages are nowhere else.
+fn tree() -> Inspector<'static> {
+    let Ok(map) = sys::inspect_map(azos_abi::cap::SHM_INSPECT_PUBLIC) else {
+        fail(b"FAIL no introspection region", &[]);
+    };
+    // SAFETY: the mapping lives as long as the task, read-only, and the kernel writes it only with aligned 64-bit stores.
+    match unsafe { Inspector::from_mapped(map, None) } {
+        Ok(tree) => tree,
+        Err(_) => fail(b"FAIL the introspection region does not open", &[]),
+    }
+}
+
+fn free_pages(tree: &mut Inspector<'_>) -> u64 {
+    tree.read_u64("memory/pages_free").ok().flatten().unwrap_or(0)
 }
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
-    let free = sys::meminfo().unwrap_or(0) as usize;
+    let mut tree = tree();
+    let free = free_pages(&mut tree) as usize;
     let target = free + free / 2;
     let chunk = (free / 64).max(16);
     say(b"start", &[(b"free", free as u64), (b"target", target as u64), (b"chunk", chunk as u64), (b"page", PAGE as u64)]);
@@ -442,7 +456,7 @@ pub extern "C" fn _start() -> ! {
     verify(n, chunk, false);
     verify(n, chunk, true);
     verify_object(shared, OBJECT_PAGES);
-    say(b"contents PASS", &[(b"pages", pages as u64), (b"free_now", sys::meminfo().unwrap_or(0))]);
+    say(b"contents PASS", &[(b"pages", pages as u64), (b"free_now", free_pages(&mut tree))]);
     release(n, chunk);
 
     purge_round_trip(&ctl, &mut p, victim, chunk);

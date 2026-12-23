@@ -54,6 +54,8 @@ pub enum ConfigSigCheck {
     BadSignature,
     /// Larger than `BOOT_INI_MAX_KB`, so it was not verified at all: not tampering.
     TooLarge,
+    /// The medium failed a read of either file: nothing is known about them.
+    Unreadable,
     /// The counter the sidecar signs.
     Valid(u64),
 }
@@ -78,6 +80,7 @@ pub enum AuthorityLoss {
     Replay,
     Ambiguous,
     TooLarge,
+    Unreadable,
 }
 
 impl AuthorityLoss {
@@ -93,6 +96,7 @@ impl AuthorityLoss {
             AuthorityLoss::Replay => 8,
             AuthorityLoss::Ambiguous => 9,
             AuthorityLoss::TooLarge => 10,
+            AuthorityLoss::Unreadable => 11,
         }
     }
 
@@ -108,6 +112,7 @@ impl AuthorityLoss {
             AuthorityLoss::Replay => "CONFIG.SIG counter below the floor (replay)",
             AuthorityLoss::Ambiguous => "CONFIG.INI repeats a key",
             AuthorityLoss::TooLarge => "CONFIG.INI larger than BOOT_INI_MAX_KB, not verified",
+            AuthorityLoss::Unreadable => "CONFIG.INI or CONFIG.SIG could not be read",
         }
     }
 }
@@ -136,6 +141,7 @@ const fn loss_of(check: ConfigSigCheck) -> AuthorityLoss {
         ConfigSigCheck::WrongDevice => AuthorityLoss::WrongDevice,
         ConfigSigCheck::BadSignature => AuthorityLoss::BadSignature,
         ConfigSigCheck::TooLarge => AuthorityLoss::TooLarge,
+        ConfigSigCheck::Unreadable => AuthorityLoss::Unreadable,
         ConfigSigCheck::Valid(_) => AuthorityLoss::Replay,
     }
 }
@@ -147,6 +153,7 @@ pub const fn config_authority_decision(floor: DeviceFloor, check: ConfigSigCheck
         DeviceFloor::Unprovisioned => ConfigDecision::Defaults(match check {
             ConfigSigCheck::NoIni => AuthorityLoss::NoIni,
             ConfigSigCheck::NoSig => AuthorityLoss::NoSig,
+            ConfigSigCheck::Unreadable => AuthorityLoss::Unreadable,
             _ => AuthorityLoss::Unprovisioned,
         }),
         DeviceFloor::Provisioned(f) => match check {

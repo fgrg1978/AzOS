@@ -11,3 +11,6 @@ azos_limits = { package = "azos_limits_core", path = "../limits/core" }
 [features]
 # Kernel feature `chaos` (Kconfig CHAOS). Off: `fire` is a constant false.
 on = []
+
+[lints]
+workspace = true

@@ -17,8 +17,11 @@ the log says so (no `[FS] FAT32 mounted` line).
 
 from __future__ import annotations
 
+import os
+import sys
 from typing import List, Optional
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "."))
 from farm_tap import Verdict
 
 REGION = "[PSTORE] region reserved: "

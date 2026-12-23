@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 // `time_warrant_recording` resolves the handle against the caller's own table. The warrant is `WRITE` on the `time` endpoint. A fair caller is not asked. A stale handle, another interface, a missing `WRITE`, and containment are four different refusals.
 
-use super::harness::serial;
+use super::harness::{serial, table_handle, UserHandle};
 use azos_abi::cap::CapPerms;
 use azos_devif::key;
 use azos_caps::cap::CapError;
@@ -22,11 +22,10 @@ fn scene() -> u32 {
     tid
 }
 
-fn grant(tid: u32, key: u16, perms: CapPerms) -> u32 {
+fn grant(tid: u32, key: u16, perms: CapPerms) -> azos_abi::cap::CapHandle {
     azos_ipc::endpoint::kernel_endpoint_cap(tid, perms, key, 0)
         .expect("cap table full")
         .raw()
-        .as_raw()
 }
 
 /// **The warrant is a `time` endpoint with `WRITE`.**
@@ -40,9 +39,9 @@ fn the_warrant_is_a_time_endpoint_with_write() {
     let warrant = grant(tid, key::TIME, CapPerms::WRITE);
     let other = grant(tid, key::SENSOR, CapPerms::RW);
 
-    assert_eq!(crate::handlers::time_warrant_recording(tid, warrant), Ok(()));
+    assert_eq!(crate::handlers::time_warrant_recording(tid, warrant.to_word()), Ok(()));
     assert_eq!(
-        crate::handlers::time_warrant_recording(tid, other),
+        crate::handlers::time_warrant_recording(tid, other.to_word()),
         Err(CapError::WrongKind),
         "an endpoint of another interface is no warrant"
     );
@@ -66,13 +65,13 @@ fn a_warrant_without_write_or_while_contained_is_refused() {
     let tid = scene();
     let read_only = grant(tid, key::TIME, CapPerms::READ);
     assert_eq!(
-        crate::handlers::time_warrant_recording(tid, read_only),
+        crate::handlers::time_warrant_recording(tid, read_only.to_word()),
         Err(CapError::MissingPerms)
     );
 
     let warrant = grant(tid, key::TIME, CapPerms::RW);
     azos_caps::cap::degraded_set(true);
-    let r = crate::handlers::time_warrant_recording(tid, warrant);
+    let r = crate::handlers::time_warrant_recording(tid, warrant.to_word());
     azos_caps::cap::degraded_set(false);
     assert_eq!(r, Err(CapError::Contained));
 }
@@ -83,7 +82,6 @@ fn a_warrant_without_write_or_while_contained_is_refused() {
 /// **Canary.** Resolve it with `peek_raw` alone: the descendant line reads `Ok`.
 #[test]
 fn a_warrant_derived_from_a_revoked_one_is_refused_before_the_sweep() {
-    use azos_abi::cap::CapHandle;
     use azos_caps::cap_store::{self, CapXfer};
     let _g = serial();
     let parent = scene();
@@ -92,16 +90,16 @@ fn a_warrant_derived_from_a_revoked_one_is_refused_before_the_sweep() {
     cap_store::reset(child);
 
     let root = grant(parent, key::TIME, CapPerms::RW_DELEGATE);
-    let mut out = [CapHandle(0); 1];
-    let x = CapXfer { rights: Some(CapPerms::WRITE), ..CapXfer::new(CapHandle::from_raw(root), true) };
+    let mut out = [azos_abi::cap::CAP_NULL; 1];
+    let x = CapXfer { rights: Some(CapPerms::WRITE), ..CapXfer::new(root, true) };
     cap_store::move_caps(parent, child, &[x], true, &mut out).expect("the copy is made");
-    let derived = out[0].as_raw();
+    let derived = out[0].to_word();
     assert_eq!(crate::handlers::time_warrant_recording(child, derived), Ok(()), "live before the revoke");
 
     // Revoke the root and keep the sweep from running: the copy still holds
     // its slot.
     cap_store::with_table(parent, |t| {
-        assert!(t.revoke_raw(CapHandle::from_raw(root)));
+        assert!(t.revoke_raw(root));
         assert!(azos_caps::cap::sweep_take());
     })
     .unwrap();
@@ -128,12 +126,32 @@ fn each_grant_uses_the_warrant() {
     let _g = serial();
     let tid = scene();
     let plain = grant(tid, key::TIME, CapPerms::WRITE);
-    let once = super::harness::caveated(tid, plain as u64, caveat::QUOTA, quota::count(1).unwrap()) as u32;
-    assert_eq!(crate::handlers::time_warrant_recording(tid, once), Ok(()));
-    assert_eq!(crate::handlers::time_warrant_recording(tid, once), Err(CapError::Revoked), "the one use is spent");
-    let masked = super::harness::op_masked(tid, plain as u64, u64::MAX) as u32;
-    assert_eq!(crate::handlers::time_warrant_recording(tid, masked), Err(CapError::MissingPerms));
-    assert_eq!(crate::handlers::time_warrant_recording(tid, plain), Ok(()), "positive control");
+    let once = super::harness::caveated(tid, plain.user_word(tid), caveat::QUOTA, quota::count(1).unwrap());
+    assert_eq!(crate::handlers::time_warrant_recording(tid, table_handle(tid, once).to_word()), Ok(()));
+    assert_eq!(crate::handlers::time_warrant_recording(tid, table_handle(tid, once).to_word()), Err(CapError::Revoked), "the one use is spent");
+    let masked = super::harness::op_masked(tid, plain.user_word(tid), u64::MAX);
+    assert_eq!(crate::handlers::time_warrant_recording(tid, table_handle(tid, masked).to_word()), Err(CapError::MissingPerms));
+    assert_eq!(crate::handlers::time_warrant_recording(tid, plain.to_word()), Ok(()), "positive control");
+}
+
+/// A real-time budget is nanoseconds, and one finer than the scheduler's microsecond is refused, not rounded.
+/// Canary `schedctl-time-us-canary`: it is read as microseconds and taken.
+#[test]
+fn class_times_are_nanoseconds() {
+    use azos_abi::error::Status;
+    use azos_abi::syscall_nr::{SCHEDCTL_CLASS_DL, SCHEDCTL_CLASS_RT};
+    let _g = serial();
+    let tid = scene();
+    azos_sched::shim_bind_domain(tid, 1);
+    let w = grant(tid, key::TIME, CapPerms::WRITE).user_word(tid);
+    for class in [SCHEDCTL_CLASS_RT, SCHEDCTL_CLASS_DL] {
+        for (runtime, period) in [(1_500, 10_000_000), (1_000_000, 10_000_001)] {
+            let r = crate::schedctl::sys_schedctl(0, class, 5, runtime, period, w);
+            assert_eq!(r, Status::Invalid.to_syscall_ret(), "class {class}: {runtime} every {period}");
+        }
+    }
+    azos_sched::shim_unbind_domains();
+    azos_sched::shim_pin_task_memory(tid, false);
 }
 
 /// **A fair priority more favoured than the caller's needs the warrant**; a
@@ -154,7 +172,7 @@ fn fair_raise_needs_the_warrant() {
     assert_eq!(sc(SCHEDCTL_CLASS_FAIR, 12, 0), Status::CapStale.to_syscall_ret(), "no warrant, no raise");
     assert_eq!(azos_sched::shim_base_priority(tid), 20);
     assert_eq!(sc(SCHEDCTL_CLASS_FAIR, 25, 0), 0, "a less favoured priority is free");
-    let w = u64::from(grant(tid, key::TIME, CapPerms::WRITE));
+    let w = grant(tid, key::TIME, CapPerms::WRITE).user_word(tid);
     assert_eq!(sc(SCHEDCTL_CLASS_FAIR, 12, 1 << 32 | w), Status::Invalid.to_syscall_ret(), "a word past 32 bits");
     assert_eq!(sc(SCHEDCTL_CLASS_RT, 5, 1 << 32 | w), Status::Invalid.to_syscall_ret());
     assert_eq!(azos_sched::shim_base_priority(tid), 25);

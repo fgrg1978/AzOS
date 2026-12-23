@@ -5,7 +5,7 @@
 #[path = "../../../../crates/domains/robot/robot/src/motor_cmd.rs"]
 mod motor_cmd;
 
-use motor_cmd::{age, resolve, zero_floor};
+use motor_cmd::{age, read_command, resolve, resolve_arming, zero_floor};
 
 const STOP: (i32, i32) = (0, 0);
 const GO: (i32, i32) = (60, -60);
@@ -64,4 +64,33 @@ fn a_standing_command_from_before_the_clear_is_not_reapplied() {
     assert_eq!(resolve(60, 100, zero_floor(0, 150), 0), 0);
     assert_eq!(resolve(60, 200, zero_floor(0, 150), 0), 60);
     assert_eq!(resolve(60, 100, zero_floor(120, 0), 0), 0, "a plain stop request still wins");
+}
+
+/// Canary `stale-arming-canary`: a command granted at an earlier arming is applied.
+#[test]
+fn old_arming_reads_as_stop() {
+    assert_eq!(resolve_arming(GO, 6, 7, STOP), STOP, "granted before a stop that has since been released");
+    assert_eq!(resolve_arming(GO, 7, 7, STOP), GO, "granted at the current arming");
+}
+
+/// A per-wheel stop zeroes that wheel's half and leaves the other, under the same tie rule as the whole command.
+#[test]
+fn wheel_stop_keeps_other_half() {
+    let (l, r) = GO;
+    assert_eq!((resolve(l, 100, 101, 0), resolve(r, 100, 0, 0)), (0, r));
+    assert_eq!((resolve(l, 100, 100, 0), resolve(r, 100, 0, 0)), (0, r), "a tie is the stop's");
+    assert_eq!(resolve(l, 102, 101, 0), l, "a command after the stop stands");
+}
+
+/// What the control loop reads, over every stop it honours. Canary `stale-arming-canary` (arming) and `cleared-at-canary` (release floor) redden it.
+#[test]
+fn loop_reads_every_stop() {
+    let go = |zero, granted, now, wheels| read_command(GO, 100, zero, granted, now, wheels);
+    assert_eq!(go(0, 7, 7, [0, 0]), GO, "nothing stopped");
+    assert_eq!(go(100, 7, 7, [0, 0]), STOP, "a whole stop at the command's tick");
+    assert_eq!(go(zero_floor(0, 150), 7, 7, [0, 0]), STOP, "a release after the command");
+    assert_eq!(go(0, 6, 7, [0, 0]), STOP, "granted before a stop and its release");
+    assert_eq!(go(0, 7, 7, [101, 0]), (0, GO.1), "left wheel stopped");
+    assert_eq!(go(0, 7, 7, [0, 100]), (GO.0, 0), "right wheel stopped");
+    assert_eq!(read_command(GO, 102, 0, 7, 7, [101, 101]), GO, "a command after every stop stands");
 }

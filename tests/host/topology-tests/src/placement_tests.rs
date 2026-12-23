@@ -32,7 +32,7 @@ fn records() -> Vec<ProvenanceRecord> {
 const POLICY: Policy = Policy { misses: 4, holdoff_ns: 300 * SEC };
 
 fn spec(host: Host, stateless: bool, budget_us: u32) -> PlaceSpec {
-    PlaceSpec { host, stateless, call_budget_us: budget_us, donate_budget_us: 0 }
+    PlaceSpec { host, stateless, call_budget_us: budget_us }
 }
 
 fn elastic(host: Host) -> Elastic {
@@ -242,20 +242,20 @@ fn a_promotion_that_failed_is_not_asked_for_again_at_once() {
     assert!(matches!(feed(&mut e, 4, 900_000, SEC + POLICY.holdoff_ns + SEC), Decision::Move(_)));
 }
 
-/// **`donate_budget_us` is its own key**: it parses, is written back, and the
-/// placement decision still reads `call_budget_us` alone. A row with only a donation
-/// budget is not promoted for it.
+/// A row states one budget per call. The second key a row once took for the same limit is refused, never dropped: a row that still says it
+/// would otherwise be held to a number it does not state.
+///
+/// Mutation: read `donate_budget_us` again, or skip it as an optional key.
 #[test]
-fn the_donation_budget_is_a_key_of_its_own_and_placement_ignores_it() {
-    use azos_topology::{parse_caps, Topology};
-    let mut topo = Topology::empty();
-    parse_caps(b"format = 1\n[task.A.ELF]\nstateless = true\ncall_budget_us = 250\ndonate_budget_us = 90\ncaps = []\n[task.B.ELF]\ndonate_budget_us = 40\ncaps = []\n", &mut topo).unwrap();
-    assert_eq!(topo.row_place(b"A.ELF").map(|p| (p.call_budget_us, p.donate_budget_us)), Some((250, 90)));
-    assert_eq!(topo.row_place(b"B.ELF").map(|p| (p.call_budget_us, p.donate_budget_us)), Some((0, 40)));
-    let mut text = String::new();
-    azos_topology::emit::emit_caps(&topo, &azos_topology::Binding::default(), &mut text).unwrap();
-    assert_eq!(text.matches("donate_budget_us = ").count(), 2, "{text}");
-    assert!(topo.row_place(b"B.ELF").is_some_and(|p| p.call_budget_us == 0 && !p.is_default()));
+fn second_call_budget_is_refused() {
+    use azos_topology::{parse_caps, ParseError, Topology};
+    let parse = |keys: &str| {
+        let text: &'static str = Box::leak(format!("format = 1\n[task.A.ELF]\nstateless = true\n{keys}caps = []\n").into_boxed_str());
+        let mut topo = Topology::empty();
+        parse_caps(text.as_bytes(), &mut topo).map(|_| topo.row_place(b"A.ELF").map(|p| p.call_budget_us))
+    };
+    assert_eq!(parse("call_budget_us = 250\n"), Ok(Some(250)));
+    assert_eq!(parse("call_budget_us = 250\ndonate_budget_us = 90\n"), Err(ParseError::UnknownField));
 }
 
 /// **A driver a safety decision reads never changes host**: its stateless row
@@ -293,4 +293,18 @@ fn a_safety_read_driver_is_never_moved_by_the_controller() {
     let mut buzz = elastic(Host::Ring3);
     buzz.set_kernel_cost(1);
     assert!(matches!(feed(&mut buzz, 4, 900_000, SEC), Decision::Move(_)), "and for cost");
+}
+
+/// **Discriminates.** A driver row's `place` is `kernel` or `ring3`; `lx`, `lxvm` and any other name are refused, never defaulted.
+#[test]
+fn place_names_are_closed() {
+    for place in ["kernel", "ring3"] {
+        let row = format!("format = 1\n[task.D.ELF]\nplace = \"{place}\"\ncaps = []\n");
+        assert!(azos_topology::parse_caps(row.as_bytes(), &mut azos_topology::Topology::empty()).is_ok(), "{place}");
+    }
+    for place in ["lx", "lxvm", "lxvm-drv", "Kernel"] {
+        let row = format!("format = 1\n[task.D.ELF]\nplace = \"{place}\"\ncaps = []\n");
+        let r = azos_topology::parse_caps(row.as_bytes(), &mut azos_topology::Topology::empty());
+        assert_eq!(r, Err(azos_topology::ParseError::UnknownEnumValue), "{place}");
+    }
 }

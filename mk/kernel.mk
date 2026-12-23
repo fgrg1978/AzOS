@@ -15,15 +15,25 @@ EMBED_IMAGE_ID = $(PYTHON) tools/sign/image_id.py --embed
 .PHONY: kernel-riscv64 kernel-aarch64 kernel-x86_64
 build: $(KCONFIG_CONFIG) $(QEMU_DEV_KCONFIG) $(TEST_PRIV_KEY) $(TEST_PUB_KEY) $(TEST_MODULE_PUB_KEY)
 	@$(MAKE) --no-print-directory $(SYSTEM_KCONFIG)
-	@$(if $(BUSYBOX_ON),$(MAKE) --no-print-directory system-busybox,:)
 	@$(MAKE) --no-print-directory sdk
 	@$(MAKE) --no-print-directory $(SYSTEM_KERNEL) $(SYSTEM_VOLUME) $(SDK_TEST_ELFS)
+	@$(if $(and $(filter y,$(call QEMU_CONFIG,X86_BOOT_EFI)),$(filter y,$(call QEMU_CONFIG,BOOT_SLOTS))),$(MAKE) --no-print-directory efi-slot-a,:)
 	@$(MAKE) --no-print-directory prune
 	@echo "[BUILD] $(KCONFIG_ISA), from $(KCONFIG_CONFIG) ($(SYSTEM_KCONFIG)):"
-	@echo "  kernel  $(KERNEL_IMAGE)"
+	@echo "  kernel  $(if $(filter y,$(call QEMU_CONFIG,X86_BOOT_EFI)),$(X86_EFI_IMG),$(KERNEL_IMAGE))"
 	@echo "  volume  $(SYSTEM_VOLUME)"
 	@echo "  SDK     $(SDK_DIR_$(KCONFIG_ISA)); a std program: $(SDK_BUILD) --manifest-path <crate>/Cargo.toml"
 	@echo "  boot    make qemu"
+
+# The kernel BOOTX64.EFI carries, as slot A of the system volume (signed where the build signs one): the kernel knows
+# its slot by this file, and a boot no slot file names is never confirmed. Without BOOT_SLOTS nothing looks for it.
+.PHONY: efi-slot-a
+efi-slot-a:
+	mcopy -o -i $(SYSTEM_VOLUME) $(X86_EFI_PAYLOAD) ::KERN_A.BIN || \
+	    { mdel -i $(SYSTEM_VOLUME) ::KERN_A.BIN 2>/dev/null; \
+	      echo "[EFI] KERN_A.BIN ($(X86_EFI_PAYLOAD)) does not fit on $(SYSTEM_VOLUME): no boot of this system could be confirmed or updated. Turn images off, or BOOT_SLOTS." >&2; exit 1; }
+	$(if $(SECBOOT_SUFFIX),python3 tools/sign/sign_ota.py $(X86_EFI_PAYLOAD) --fw-version 1 --priv $(TEST_PRIV_KEY) --out $(X86_EFI_PAYLOAD).sig)
+	$(if $(SECBOOT_SUFFIX),mcopy -o -i $(SYSTEM_VOLUME) $(X86_EFI_PAYLOAD).sig ::KERN_A.SIG)
 
 # The riscv64 kernel of $(QEMU_DEV_KCONFIG): `make build` with a riscv64
 # configuration.
@@ -60,6 +70,7 @@ build-fleet: $(IMAGE_HASHES_BOARD) $(OUT_BUILD)/disk-board-fleet.img
 	$(call require_board_key,FLEET)
 	$(call require_prod_key,FLEET)
 	$(call check_board_priv_if_given,FLEET)
+	$(call require_board_kconfig,FLEET,$(OUT_BUILD)/fleet.config)
 	@$(MAKE) defconfig-generic-server-riscv64+board-generic
 	$(call kernel_select,.config,board-image,$(OUT_BUILD)/fleet-image.config); \
 	TOPOLOGY_PUBKEY_PATH="$(BOARD_TOPOLOGY_KEY)" KCONFIG_CONFIG="$(OUT_BUILD)/fleet-image.config" \
@@ -131,6 +142,7 @@ vf2: $(IMAGE_HASHES_BOARD) $(VF2_KCONFIG) $(VF2_DISK)
 	$(call require_board_key,VF2)
 	$(call require_prod_key,VF2)
 	$(call check_board_priv_if_given,VF2)
+	$(call require_board_kconfig,VF2,$(VF2_KCONFIG))
 	$(call kernel_select,$(VF2_KCONFIG),$(VF2_SELECT),$(VF2_KCONFIG:.config=-image.config)); \
 	TOPOLOGY_PUBKEY_PATH="$(BOARD_TOPOLOGY_KEY)" \
 	KCONFIG_CONFIG="$(VF2_KCONFIG:.config=-image.config)" \
@@ -208,6 +220,7 @@ k1: $(IMAGE_HASHES_BOARD) $(K1_KCONFIG) $(OUT_BUILD)/disk-board-k1.img
 	$(call require_board_key,K1)
 	$(call require_prod_key,K1)
 	$(call check_board_priv_if_given,K1)
+	$(call require_board_kconfig,K1,$(K1_KCONFIG))
 	$(call kernel_select,$(K1_KCONFIG),board-image,$(K1_KCONFIG:.config=-image.config)); \
 	TOPOLOGY_PUBKEY_PATH="$(BOARD_TOPOLOGY_KEY)" \
 	KCONFIG_CONFIG="$(K1_KCONFIG:.config=-image.config)" \
@@ -244,14 +257,12 @@ k1-console:
 	minicom -b $(K1_BAUD) -D $(K1_SERIAL)
 
 # ── Kconfig targets ─────────────────────────────────────────────────
-# Install kconfiglib first:
-#   $(PYTHON) -m pip install --user --break-system-packages kconfiglib
+# kconfiglib and its tools are third_party/kconfiglib (PYTHONPATH, Makefile).
 
 KCONFIG_DEFCONFIG_DIR := config/defconfigs
 # The newest interpreter on PATH that can run the tools, whatever installed it.
 ifeq ($(origin PYTHON),undefined)
-PYTHON := $(or $(shell for p in '$(AZOS_OUT)/venv/build/bin/python' python3.14 python3.13 python3.12 python3.11 python3; do \
-    $$p -c 'import kconfiglib, tomllib' >/dev/null 2>&1 && { echo $$p; break; }; done),python3)
+PYTHON := $(shell sh tools/build/pick_python.sh '$(AZOS_OUT)/venv/build/bin/python')
 endif
 
 # Colour scheme of `make config` / `menuconfig` / `nconfig`: white text on a
@@ -287,6 +298,11 @@ oldconfig:
 olddefconfig:
 	@[ ! -f $(KCONFIG_CONFIG) ] || $(PYTHON) tools/build/kconfig_dropped.py $(KCONFIG_CONFIG)
 	$(PYTHON) -m olddefconfig
+
+# A seeded combination of the selected ISA's native gate cell.
+.PHONY: randconfig
+randconfig:
+	$(PYTHON) tools/build/randconfig.py --arch "$(ARCH)" --seed "$(KCONFIG_SEED)" --out "$(KCONFIG_CONFIG)"
 
 # `make defconfig`: two questions, the ISA (the host's by default) and the domain
 # (a preset), and a defconfig that builds and boots in QEMU; ARCH= and PRESET=
@@ -373,13 +389,25 @@ x86_64: kernel-x86_64
 
 kernel-x86_64: $(X86_64_KCONFIG) $(IMAGE_HASHES_X86_64)
 	$(call kernel_select,$(X86_64_KCONFIG),$(X86_64_SELECT),$(X86_64_KCONFIG:.config=-sel.config)); \
+	linker='$(X86_64_LINKER)'; \
+	if grep -qsx 'CONFIG_X86_BOOT_EFI=y' $(X86_64_KCONFIG:.config=-sel.config); then linker=arch/x86_64/boot/linker-x86_64-efi.ld; fi; \
 	env -u CARGO_BUILD_RUSTFLAGS KCONFIG_CONFIG="$(X86_64_KCONFIG:.config=-sel.config)" CARGO_TARGET_DIR="$(X86_64_TARGET_DIR)" $(call secboot_key_env,$(X86_64_KCONFIG)) \
-	    RUSTFLAGS="-C link-arg=-T$(X86_64_LINKER) -C relocation-model=static $(X86_64_DALEK) $$(python3 tools/build/kconfig_to_cargo.py --rustflags $(X86_64_KCONFIG))" \
+	    RUSTFLAGS="-C link-arg=-T$$linker -C relocation-model=static $(X86_64_DALEK) $$(python3 tools/build/kconfig_to_cargo.py --rustflags $(X86_64_KCONFIG))" \
 	    $(BUILDQ_BIN) $(CARGO) build --release -p azos_kernel $$args
 	@mkdir -p $(OUT_BUILD)
 	$(EMBED_IMAGE_ID) $(X86_64_ELF)
 	cp $(X86_64_ELF) $(X86_64_IMG)
 	@echo "[X86_64] Built $(X86_64_IMG)"
+	@if grep -qsx 'CONFIG_X86_BOOT_EFI=y' $(X86_64_KCONFIG:.config=-sel.config); then \
+	    feats=x86-efi-stub; if grep -qsx 'CONFIG_X86_EFI_CORRUPT_MAP_CANARY=y' $(X86_64_KCONFIG:.config=-sel.config); then feats=$$feats,x86-efi-corrupt-map-canary; fi; \
+	    python3 arch/x86_64/boot/efi_payload.py $(X86_64_IMG) $(X86_EFI_PAYLOAD) && \
+	    env -u CARGO_BUILD_RUSTFLAGS RUSTFLAGS='-C debuginfo=0 -C link-arg=/fixed:no' AZOS_EFI_PAYLOAD='$(abspath $(X86_EFI_PAYLOAD))' \
+	        CARGO_TARGET_DIR='$(X86_EFI_TARGET_DIR)' $(BUILDQ_BIN) $(CARGO) build --release \
+	        -p azos_arch_x86_64 --bin azos-efi --features "$$feats" --target x86_64-unknown-uefi && \
+	    cp $(X86_EFI_TARGET_DIR)/x86_64-unknown-uefi/release/azos-efi.efi $(X86_EFI_IMG) && \
+	    mkdir -p $(X86_EFI_ESP)/EFI/BOOT && \
+	    cp $(X86_EFI_IMG) $(X86_EFI_ESP)/EFI/BOOT/BOOTX64.EFI; \
+	fi
 
 # Ignore numbered iCloud copies, which Make splits at spaces. This is
 # inlined so a board Kconfig rule
@@ -424,6 +452,8 @@ kernel-aarch64: $(AARCH64_KCONFIG) $(IMAGE_HASHES_AARCH64)
 # same profile into build/rpi5.config, builds the aarch64 kernel from it and
 # writes the flat Image the Pi firmware loads, build/rpi5/kernel8.img: copy it
 # to the SD card's FAT boot partition next to config.txt and the BCM2712 DTB.
+# The firmware always loads that one file: put the same image there as KERN_A.BIN and `azos.slot=a` in cmdline.txt,
+# or a build that is not a development one does not know its slot (Documentation/update.md, "The slot that ran").
 # Every board fact comes from that DTB at boot, so the image holds none. Like
 # every board target it needs the fleet's public key (TOPOLOGY_PUBKEY_PATH)
 # and refuses the test key; the check runs first, before any user image is
@@ -438,7 +468,7 @@ RPI5_SUFFIX  := $(if $(BOARD_DEV),-dev)
 RPI5_EXTRA   := $(if $(BOARD_DEV),CONFIG_BUILD_TYPE_DEV=y CONFIG_TOPOLOGY_SOURCE_BUILTIN=y CONFIG_LOG_LEVEL_INFO=y)
 RPI5_KCONFIG := $(OUT_BUILD)/rpi5$(RPI5_SUFFIX).config
 RPI5_IMG     := $(OUT_BUILD)/rpi5$(RPI5_SUFFIX)/kernel8.img
-.PHONY: rpi5 rpi5-key
+.PHONY: rpi5 rpi5-key rpi5-image
 # The variant's lines as a stamp, as for the vf2 variants: a config expanded
 # before they changed is rebuilt.
 .PRECIOUS: $(OUT_BUILD)/rpi5$(RPI5_SUFFIX).extra
@@ -458,11 +488,19 @@ rpi5-key:
 	$(call require_board_key,RPI5)
 	$(call require_prod_key,RPI5)
 
-rpi5: rpi5-key $(KCONFIG_CONFIG) $(RPI5_KCONFIG) $(IMAGE_HASHES_AARCH64)
-	TOPOLOGY_PUBKEY_PATH="$(BOARD_TOPOLOGY_KEY)" env -u CARGO_BUILD_RUSTFLAGS KCONFIG_CONFIG="$(RPI5_KCONFIG)" $(AARCH64_KTARGET_ENV) \
-	    RUSTFLAGS="-C link-arg=-T$(AARCH64_LINKER) $$(python3 tools/build/kconfig_to_cargo.py --rustflags $(RPI5_KCONFIG))" \
+# The board's programs, their image table and the kernel that binds it are built from the board's configuration in an
+# out dir of their own: the shared one holds the programs of the .config, or QEMU's.
+RPI5_OUT := $(AZOS_OUT)/rpi5$(RPI5_SUFFIX)
+rpi5: rpi5-key $(RPI5_KCONFIG)
+	@$(MAKE) --no-print-directory rpi5-image AZOS_OUT="$(RPI5_OUT)" KCONFIG_CONFIG="$(RPI5_KCONFIG)" \
+	    AARCH64_USER_KCONFIG="$(RPI5_KCONFIG)" IMAGE_NAMED_KEY=1 TOPOLOGY_PUBKEY_PATH="$(BOARD_TOPOLOGY_KEY)" RPI5_IMG="$(RPI5_IMG)"
+
+rpi5-image: $(IMAGE_HASHES_AARCH64)
+	@grep -qx 'CONFIG_BOARD_RPI5=y' "$(KCONFIG_CONFIG)" || { echo "[RPI5] $(KCONFIG_CONFIG) is not the board's: run make rpi5"; exit 1; }
+	TOPOLOGY_PUBKEY_PATH="$(BOARD_TOPOLOGY_KEY)" env -u CARGO_BUILD_RUSTFLAGS KCONFIG_CONFIG="$(KCONFIG_CONFIG)" $(AARCH64_KTARGET_ENV) \
+	    RUSTFLAGS="-C link-arg=-T$(AARCH64_LINKER) $$(python3 tools/build/kconfig_to_cargo.py --rustflags $(KCONFIG_CONFIG))" \
 	    $(BUILDQ_BIN) $(CARGO) build --release -p azos_kernel \
-	    $$(python3 tools/build/kconfig_to_cargo.py $(RPI5_KCONFIG) | tr -s ' ')
+	    $$(python3 tools/build/kconfig_to_cargo.py $(KCONFIG_CONFIG) | tr -s ' ')
 	@mkdir -p $(dir $(RPI5_IMG))
 	$(EMBED_IMAGE_ID) $(AARCH64_ELF)
 	"$(AARCH64_OBJCOPY)" -O binary $(AARCH64_ELF) $(RPI5_IMG)
@@ -484,14 +522,14 @@ rpi5: rpi5-key $(KCONFIG_CONFIG) $(RPI5_KCONFIG) $(IMAGE_HASHES_AARCH64)
 #   make micro-qemu       run the image on QEMU virt rv32 (PMP on)
 #
 # The image verifies its topology against the TEST key (cargo feature
-# dev-key, BUILD_TYPE_DEV in the defconfig); a fleet key is
-# TOPOLOGY_PUBKEY_PATH with MICRO_FEATURES empty and TOPO_PRIV the matching
+# dev-key) in a BUILD_TYPE_DEV configuration only, which the defconfig is; a
+# fleet key is TOPOLOGY_PUBKEY_PATH with MICRO_PRIV the matching
 # private key. The rv32 target is built from source (`-Zbuild-std`, cargo
 # config in micro/.cargo), so no rustup target is needed.
 MICRO_CONFIG   := $(OUT_BUILD)/micro.config
 MICRO_TOPO_DIR := $(OUT_BUILD)/micro/topology
 MICRO_ELF      := $(OUT_BUILD)/micro/azos-micro.elf
-MICRO_FEATURES ?= dev-key
+MICRO_FEATURES ?= $(if $(call image_test_key,$(MICRO_CONFIG)),dev-key)
 MICRO_PRIV     ?= $(TEST_PRIV_KEY)
 MICRO_ENV       = KCONFIG_CONFIG="$(abspath $(MICRO_CONFIG))" MICRO_TOPOLOGY_DIR="$(abspath $(MICRO_TOPO_DIR))"
 

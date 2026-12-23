@@ -9,7 +9,7 @@ Writes:
   tools/keys/dev_pub.rs     (Rust byte array to embed in kernel)
 
 Requires the `cryptography` Python package. Install with:
-    pip install cryptography
+    pip install --require-hashes -r tools/build/requirements-build.txt
 """
 
 import os
@@ -23,7 +23,7 @@ try:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from cryptography.hazmat.primitives import serialization
 except ImportError:
-    print("error: install the 'cryptography' package: pip install cryptography", file=sys.stderr)
+    print("error: install the 'cryptography' package: pip install --require-hashes -r tools/build/requirements-build.txt", file=sys.stderr)
     sys.exit(1)
 
 KEY_DIR = Path(azos_tools.ROOT) / "tools/keys"

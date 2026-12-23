@@ -96,6 +96,10 @@ pub fn fill_any(out: &mut [u8]) -> Result<bool, Error> {
 }
 
 fn status() -> (bool, u64) {
+    crate::pure::on_page(crate::vdso_layout_version(), page_status, || (false, 0))
+}
+
+fn page_status() -> (bool, u64) {
     let base = vdso_user_base();
     // SAFETY: the native vDSO maps both aligned atomic words for the process lifetime.
     let (flags, generation) = unsafe {

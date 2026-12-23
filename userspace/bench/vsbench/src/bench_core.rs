@@ -273,6 +273,8 @@ pub trait Abi {
     /// call, and is read outside every timed span. `None`: unknown, so no
     /// batch reports cycles.
     fn placement(&self) -> fn() -> Option<u64> { || None }
+    /// Timer interrupts taken so far on every CPU, read without the reader causing one; `None`: not exposed.
+    fn timer_irqs(&self) -> Option<u64> { None }
 }
 
 /// The lane filter (`VSBENCH_LANES`): a comma list of section keys
@@ -289,7 +291,9 @@ pub trait Abi {
 /// (the kernel's user-memory accesses, [`Uaccess`]), `scale` (futex calls
 /// on several harts at once, [`Scale`]; run only when named, never by an
 /// empty filter), `tp` (tp-pingpong, [`Proc::time_protect_self`]; only when
-/// named).
+/// named), `sched` (`sched-wake`, `hackbench`, `cyclic-load`, [`Sched`]), `domain`
+/// (domain-share and domain-cap, [`Domains`]; only when named, after every other lane), `idle`
+/// (idle-wakeups/s, [`Abi::timer_irqs`]; only when named).
 /// AzOS reads it from `/fat/VSBLANES.TXT`, Linux from its environment;
 /// `tools/bench/vsbench_compare.sh` puts it in both.
 pub struct Lanes {
@@ -664,6 +668,20 @@ pub trait Threads {
     fn thread_yield();
 }
 
+/// What the `sched` lanes need beyond [`Threads`]: a clock and an absolute sleep a thread body can call, and the real-time declaration. Associated functions, as thread bodies have no ABI value.
+pub trait Sched {
+    /// The clock the sleep below is defined on (AzOS vDSO ns clock, Linux `CLOCK_MONOTONIC`).
+    fn now_ns() -> u64;
+    /// Sleep to the absolute `deadline_ns` of [`Sched::now_ns`].
+    fn sleep_until_ns(deadline_ns: u64);
+    /// Put the calling thread in the kernel's real-time class at `prio` (AzOS `SYS_SCHEDCTL` on the row's `time` warrant, Linux `SCHED_FIFO`). `Err` is the kernel's word.
+    fn declare_rt(prio: u32) -> Result<(), i64>;
+    /// [`Shell::fd_read`], [`Shell::fd_write`] and [`Shell::fd_close`] callable from a thread body.
+    fn fd_read(fd: u64, buf: &mut [u8]) -> isize;
+    fn fd_write(fd: u64, buf: &[u8]) -> isize;
+    fn fd_close(fd: u64);
+}
+
 /// What the `scale` lanes need beyond [`Threads`], as associated functions because their thread
 /// bodies have no ABI value.
 pub trait Scale {
@@ -706,6 +724,20 @@ pub trait Handles {
     fn handle_release(&self, h: u64);
 }
 
+/// Groups of processes the kernel shares the CPU between as units: AzOS Domains, Linux cgroup v2 groups (`cpu.weight`, `cpu.max`). The `domain-share` and `domain-cap` lanes.
+pub trait Domains {
+    /// Make the control usable (Linux mounts cgroup v2 and enables the `cpu` controller). `Err`: this kernel has no such control, and the lanes print that and no number.
+    fn domain_prepare(&self) -> Result<(), i64>;
+    /// Create group `g` (idempotent) with CPU `weight` and a ceiling of `cap_pct` percent of one CPU (0 = none).
+    fn domain_group(&self, g: u8, weight: u32, cap_pct: u32) -> Result<(), i64>;
+    /// Move the calling process into group `g`; its later forks inherit it.
+    fn domain_enter(&self, g: u8) -> Result<(), i64>;
+    /// An id the kernel gives the caller's group: equal for two processes only if they share it.
+    fn domain_id(&self) -> Option<u64>;
+    /// Print the kernel configuration the comparison depends on.
+    fn domain_config(&self);
+}
+
 /// Iterations of the thread lanes.
 pub const N_THR: u64 = 200;
 
@@ -723,6 +755,8 @@ pub trait Shell {
     /// Start the side's exit-at-once program and reap it. `Err` carries the
     /// errno, or a `-200x` code from the reap loop.
     fn spawn_wait(&self) -> Result<(), i64>;
+    #[cfg(feature = "azos")]
+    fn spawn_variants(&self);
     /// A new pipe: `(read end, write end)`.
     fn pipe_open(&self) -> Result<(u64, u64), i64>;
     /// Write `buf` into `w`, then read the same number of bytes from `r`.
@@ -786,15 +820,24 @@ pub trait Uaccess {
     fn ua_cstr(&self, path: &[u8]) -> i64;
     /// Create the RAM file `ua_read` reads, [`UA_FILE_BYTES`] long. Untimed.
     fn ua_file_setup(&self) -> Result<(), i64>;
-    /// Open the file, read `buf.len()` bytes from its start, close. AzOS
-    /// reads at most 4 KiB per call (its ABI's clamp): it loops.
+    /// Open the file, read `buf.len()` bytes from its start, close.
     fn ua_read(&self, buf: &mut [u8]) -> Result<(), i64>;
+    /// `file-read-1m`: a RAM file that holds `data`, left open. Untimed.
+    fn ua_big_open(&self, data: &[u8]) -> Result<u64, i64>;
+    /// Fill `buf` from the file's start, in one call where the kernel takes the whole count.
+    fn ua_big_read(&self, h: u64, buf: &mut [u8]) -> Result<(), i64>;
+    /// Close it and empty the file.
+    fn ua_big_close(&self, h: u64);
 }
 
 /// `uaccess`: iterations per lane.
 pub const N_UA: u64 = 400;
 /// `uaccess-read-*`: the RAM file's size (the largest read).
 pub const UA_FILE_BYTES: usize = 64 * 1024;
+/// `file-read-1m`: bytes per read.
+pub const UA_BIG_BYTES: usize = 1024 * 1024;
+/// `file-read-1m`: reads per batch.
+pub const N_UA_BIG: u64 = 40;
 
 /// `file-write`: iterations of create/truncate + write 4 KiB + close.
 pub const N_DISK: u64 = 40;

@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The 24 KiB stack covers the 16.6 KiB `main > ps` chain plus the stack lint's 25% margin.
-//! The loader reads `PT_GNU_STACK.p_memsz` as the stack size, defaulting to `USER_STACK_SIZE_KB` if absent.
+//! The process table lives in static storage. The applets fit in 16 KiB with the lint margin.
 
 fn main() {
-    println!("cargo:rustc-link-arg-bins=-zstack-size={}", 24 * 1024);
+    println!("cargo:rustc-link-arg-bins=-zstack-size={}", 16 * 1024);
 }

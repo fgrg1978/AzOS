@@ -420,7 +420,7 @@ pub struct BusWindow {
 pub const ALIAS_UNCACHED: u32 = 0xC000_0000;
 
 /// SoCs whose bus map is known. An unmeasured SoC is not given the firmware's DMA.
-/// BCM2712 (Pi 5) is the identity map: `bcm2712.dtsi` (Linux v7.2) has no `dma-ranges` on `soc` or `/firmware`, and the mailbox word stops at 4 GiB. A tree declaration, not a boot on the board.
+/// BCM2712 (Pi 5) is the identity map: `bcm2712.dtsi` (Linux v7.3.10) has no `dma-ranges` on `soc` or `/firmware`, and the mailbox word stops at 4 GiB. A tree declaration, not a boot on the board.
 const KNOWN_SOCS: [(&[u8], BusWindow); 5] = [
     (b"brcm,bcm2835", BusWindow::UNCACHED),
     (b"brcm,bcm2836", BusWindow::UNCACHED),

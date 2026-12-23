@@ -1,11 +1,30 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # sched_core: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
-# api_level 3
-crate::const API_LEVEL	const API_LEVEL: u16 = 3
+# api_level 4
+crate::const API_LEVEL	const API_LEVEL: u16 = 4
+crate::mod irq_time	
 crate::mod pi_attr	
 crate::mod rt_core	
 crate::mod sc	
+irq_time::const Meter::IDLE	const IDLE: Self = Meter { start: 0, mark: 0, owner: 0 }
+irq_time::field Left.rest	Share
+irq_time::field Left.start	u64
+irq_time::field Left.ticks	u64
+irq_time::field Meter.mark	u64
+irq_time::field Meter.owner	u32
+irq_time::field Meter.start	u64
+irq_time::field Share.owner	u32
+irq_time::field Share.ticks	u64
+irq_time::fn Left::past	const fn past(&self, since: u64) -> u64
+irq_time::fn Meter::enter	fn enter(&mut self, now: u64)
+irq_time::fn Meter::leave	fn leave(&mut self, now: u64) -> Option<Left>
+irq_time::fn Meter::note	fn note(&mut self, owner: u32, now: impl FnOnce() -> u64) -> Option<Share>
+irq_time::fn Meter::task_now	const fn task_now(&self, now: u64) -> u64
+irq_time::fn move_stamp	#[cfg(target_has_atomic = "64")] fn move_stamp(since: &AtomicU64, to: impl FnOnce(u64) -> u64) -> Option<u64>
+irq_time::struct Left	struct Left
+irq_time::struct Meter	struct Meter
+irq_time::struct Share	struct Share
 pi_attr::const QUIET_DL	const QUIET_DL: u32 = u32::MAX
 pi_attr::enum PiAttr	enum PiAttr
 pi_attr::enum PiAttr/Dl { deadline_ns: u64 }	
@@ -15,6 +34,12 @@ pi_attr::enum PiAttr/Rt { prio: u8 }
 pi_attr::enum PiAttr/Stop	
 pi_attr::fn PiAttr::max_urgent	fn max_urgent(self, o: PiAttr) -> PiAttr
 pi_attr::fn PiAttr::quiet_key	const fn quiet_key(self) -> u32
+pi_attr::fn async_level	fn async_level(publisher: PiAttr, port_ceiling: u32, server_base: u32, server_in_band: bool, rt_floor: u32) -> Option<u32>
+pi_attr::fn canary_async_above_ceiling	fn canary_async_above_ceiling()
+pi_attr::fn canary_async_into_rt_band	fn canary_async_into_rt_band()
+pi_attr::fn lend_bound_ns	const fn lend_bound_ns(bound_ns: u64, slice_ns: u64) -> u64
+pi_attr::fn port_attr	const fn port_attr(urge: u16) -> Option<PiAttr>
+pi_attr::fn port_urge	const fn port_urge(class: crate::sc::Class, prio: u32) -> u16
 pi_attr::fn quiet_le	const fn quiet_le(waiter: u32, owner: u32) -> bool
 pi_attr::impl impl Ord for PiAttr	
 pi_attr::impl impl PartialOrd for PiAttr	
@@ -68,6 +93,7 @@ rt_core::field HartLoad.total_ppm	u32
 rt_core::field Interf.q	u64
 rt_core::field Interf.t	u64
 rt_core::fn Budget::charge	fn charge(&mut self, now: u64) -> bool
+rt_core::fn Budget::interrupted	fn interrupted(&mut self, left: &crate::irq_time::Left)
 rt_core::fn Budget::new	const fn new(c: u64, t: u64, now: u64) -> Self
 rt_core::fn Budget::run_left	fn run_left(&self, now: u64) -> u64
 rt_core::fn Budget::start	fn start(&mut self, now: u64)
@@ -116,6 +142,7 @@ rt_core::fn sole_hart_pin	const fn sole_hart_pin(cpu_mask: u64) -> i8
 rt_core::fn stop_pick	const fn stop_pick(running: Option<u32>, queued: Option<u32>) -> StopPick
 rt_core::fn stop_preempts	const fn stop_preempts(cur_exempt: bool, queued_exempt: bool) -> bool
 rt_core::fn tick_interferer	fn tick_interferer(cost_us: u64, freq: u64, hz: u64) -> Interf
+rt_core::fn turn_limit	fn turn_limit(call_budget_us: u64, freq: u64) -> u64
 rt_core::fn unbook_once	fn unbook_once(slot_now: usize, idx: usize, load: &mut HartLoad, ppm: u32) -> bool
 rt_core::fn us_to_ticks	fn us_to_ticks(us: u64, freq: u64) -> u64
 rt_core::struct Ask	struct Ask

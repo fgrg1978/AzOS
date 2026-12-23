@@ -124,6 +124,22 @@ impl super::bench_core::Threads for LinuxAbi {
     fn thread_yield() { unsafe { core::hint::black_box(syscall0(SYS_SCHED_YIELD)); } }
 }
 
+impl super::bench_core::Sched for LinuxAbi {
+    fn now_ns() -> u64 {
+        let a = LinuxAbi;
+        if super::bench_core::Vdso::vdso_ready(&a) {
+            super::bench_core::Vdso::clock_vdso(&a)
+        } else {
+            super::bench_core::Vdso::clock_syscall(&a)
+        }
+    }
+    fn sleep_until_ns(deadline_ns: u64) { sleep_until_abs_ns(deadline_ns) }
+    fn declare_rt(prio: u32) -> Result<(), i64> { set_fifo(prio) }
+    fn fd_read(fd: u64, buf: &mut [u8]) -> isize { super::bench_core::Shell::fd_read(&LinuxAbi, fd, buf) }
+    fn fd_write(fd: u64, buf: &[u8]) -> isize { super::bench_core::Shell::fd_write(&LinuxAbi, fd, buf) }
+    fn fd_close(fd: u64) { super::bench_core::Shell::fd_close(&LinuxAbi, fd) }
+}
+
 /// `FUTEX_WAIT` / `FUTEX_WAKE` without `FUTEX_PRIVATE_FLAG`: shared key, the scale lanes' words on a `MAP_SHARED` page.
 const FUTEX_WAIT_SHARED: usize = 0;
 const FUTEX_WAKE_SHARED: usize = 1;
@@ -165,7 +181,7 @@ const F_GETFD: usize = 1;
 impl super::bench_core::Handles for LinuxAbi {
     /// A held read-only descriptor on `/init` (`Shell::file_hold`'s file).
     fn handle_setup(&self) -> Result<u64, i64> {
-        let fd = unsafe { syscall4(SYS_OPENAT, AT_FDCWD as usize, b"/init\0".as_ptr() as usize, 0, 0) };
+        let fd = open_ro(b"/init\0");
         if fd < 0 { Err(fd as i64) } else { Ok(fd as u64) }
     }
     #[inline(always)]
@@ -212,6 +228,8 @@ impl Abi for LinuxAbi {
         // fd 2 (stderr) is unbuffered on both sides, so a flush cannot swallow the report at exit.
         unsafe { syscall3(SYS_WRITE, 2, bytes.as_ptr() as usize, bytes.len()); }
     }
+
+    fn timer_irqs(&self) -> Option<u64> { proc_timer_irqs() }
 
     /// `VSBENCH_LANES=` from the environment: a kernel command-line word handed to init.
     fn lanes(&self) -> super::bench_core::Lanes {
@@ -580,7 +598,7 @@ impl Shell for LinuxAbi {
     }
 
     fn file_hold(&self) -> Result<u64, i64> {
-        let fd = unsafe { syscall4(SYS_OPENAT, AT_FDCWD as usize, b"/init\0".as_ptr() as usize, 0, 0) };
+        let fd = open_ro(b"/init\0");
         if fd < 0 { Err(fd as i64) } else { Ok(fd as u64) }
     }
 
@@ -605,22 +623,15 @@ impl Shell for LinuxAbi {
     }
 
     fn disk_setup(&self) -> Result<(), i64> {
-        unsafe {
-            // /dev from devtmpfs (the initramfs has none), then the disk.
-            syscall3(SYS_MKDIRAT, AT_FDCWD as usize, b"/dev\0".as_ptr() as usize, 0o755);
-            let r = syscall5(SYS_MOUNT, b"devtmpfs\0".as_ptr() as usize, b"/dev\0".as_ptr() as usize,
-                             b"devtmpfs\0".as_ptr() as usize, 0, 0);
-            if r < 0 && r != -16 { return Err(r as i64); } // EBUSY: already there
-            syscall3(SYS_MKDIRAT, AT_FDCWD as usize, b"/mnt\0".as_ptr() as usize, 0o755);
-            // The reference kernel has no iso8859-1 NLS (vfat's default iocharset): ask for utf8, else `msdos` (same FAT driver and write path; this file is 8.3).
-            let mut r = syscall5(SYS_MOUNT, b"/dev/vda\0".as_ptr() as usize, b"/mnt\0".as_ptr() as usize,
-                                 b"vfat\0".as_ptr() as usize, 0, b"iocharset=utf8\0".as_ptr() as usize);
-            if r < 0 {
-                r = syscall5(SYS_MOUNT, b"/dev/vda\0".as_ptr() as usize, b"/mnt\0".as_ptr() as usize,
-                             b"msdos\0".as_ptr() as usize, 0, 0);
-            }
-            if r < 0 { return Err(r as i64); }
+        // /dev from devtmpfs (the initramfs has none), then the disk.
+        let r = mount_at(b"devtmpfs\0", b"/dev\0", b"devtmpfs\0", b"");
+        if r < 0 && r != -16 { return Err(r as i64); } // EBUSY: already there
+        // The reference kernel has no iso8859-1 NLS (vfat's default iocharset): ask for utf8, else `msdos` (same FAT driver and write path; this file is 8.3).
+        let mut r = mount_at(b"/dev/vda\0", b"/mnt\0", b"vfat\0", b"iocharset=utf8\0");
+        if r < 0 {
+            r = mount_at(b"/dev/vda\0", b"/mnt\0", b"msdos\0", b"");
         }
+        if r < 0 { return Err(r as i64); }
         Ok(())
     }
 
@@ -659,6 +670,50 @@ pub const SYS_OPENAT: usize = nr(56, 257);
 const SYS_MKDIRAT: usize = nr(34, 258);
 const SYS_MOUNT: usize = nr(40, 165);
 const SYS_FSYNC: usize = nr(82, 74);
+
+/// `openat(AT_FDCWD, path, O_RDONLY)`; `path` ends in NUL.
+#[inline(always)]
+fn open_ro(path: &[u8]) -> isize {
+    debug_assert_eq!(path.last(), Some(&0));
+    // SAFETY: a NUL-terminated path the kernel only reads.
+    unsafe { syscall4(SYS_OPENAT, AT_FDCWD as usize, path.as_ptr() as usize, 0, 0) }
+}
+
+/// `mkdirat(dir)`, then `mount(src, dir, fstype, 0, data)`, returning `mount`'s result. Every argument ends in NUL; an empty `data` is none.
+fn mount_at(src: &[u8], dir: &[u8], fstype: &[u8], data: &[u8]) -> isize {
+    let data = if data.is_empty() { 0 } else { data.as_ptr() as usize };
+    // SAFETY: NUL-terminated strings the kernel only reads.
+    unsafe {
+        syscall3(SYS_MKDIRAT, AT_FDCWD as usize, dir.as_ptr() as usize, 0o755);
+        syscall5(SYS_MOUNT, src.as_ptr() as usize, dir.as_ptr() as usize, fstype.as_ptr() as usize, 0, data)
+    }
+}
+
+/// Longest `/proc/interrupts` read whole: a few dozen rows of a few CPUs each fill a few KiB.
+const PROC_INTERRUPTS_MAX: usize = 16 * 1024;
+
+/// [`Abi::timer_irqs`]: [`super::idle::timer_irqs`] of one whole read of `/proc/interrupts`, `/proc` mounted first when the initramfs has none.
+fn proc_timer_irqs() -> Option<u64> {
+    let mut fd = open_ro(b"/proc/interrupts\0");
+    if fd < 0 {
+        mount_at(b"proc\0", b"/proc\0", b"proc\0", b"");
+        fd = open_ro(b"/proc/interrupts\0");
+    }
+    if fd < 0 { return None; }
+    let mut buf = [0u8; PROC_INTERRUPTS_MAX];
+    let mut n = 0;
+    let whole = loop {
+        if n == buf.len() { break false; }
+        match fill_buf(Some(fd as usize), &mut buf[n..]) {
+            0 => break true,
+            r if r > 0 => n += r as usize,
+            _ => break false,
+        }
+    };
+    Shell::fd_close(&LinuxAbi, fd as u64);
+    if whole { super::idle::timer_irqs(&buf[..n]) } else { None }
+}
+
 /// `file-write`: a file on the vfat disk `disk_setup` mounts.
 const DISK_PATH: &[u8] = b"/mnt/vsbw.dat\0";
 pub const SYS_DUP: usize = nr(23, 32);
@@ -668,6 +723,11 @@ const AT_FDCWD: isize = -100;
 const TMP_PATH: &[u8] = b"/vsb.tmp\0";
 /// `uaccess-read-*`'s file, beside it.
 const UA_PATH: &[u8] = b"/vsbua.tmp\0";
+/// `file-read-1m`'s file, beside it.
+const UA_BIG_PATH: &[u8] = b"/vsb1m.tmp\0";
+/// `O_RDWR | O_CREAT | O_TRUNC`.
+const O_REWRITE: usize = 0o1102;
+pub const SYS_PREAD64: usize = nr(67, 17);
 const SYS_NEWFSTATAT: usize = nr(79, 262);
 
 impl super::bench_core::Uaccess for LinuxAbi {
@@ -714,6 +774,45 @@ impl super::bench_core::Uaccess for LinuxAbi {
             return Err(n as i64);
         }
         Ok(())
+    }
+
+    fn ua_big_open(&self, data: &[u8]) -> Result<u64, i64> {
+        let fd = unsafe { syscall4(SYS_OPENAT, AT_FDCWD as usize, UA_BIG_PATH.as_ptr() as usize, O_REWRITE, 0o644) };
+        if fd < 0 {
+            return Err(fd as i64);
+        }
+        let mut done = 0;
+        while done < data.len() {
+            let left = &data[done..];
+            let n = unsafe { syscall3(SYS_WRITE, fd as usize, left.as_ptr() as usize, left.len()) };
+            if n <= 0 {
+                unsafe { syscall1(SYS_CLOSE, fd as usize) };
+                return Err(if n < 0 { n as i64 } else { -5 });
+            }
+            done += n as usize;
+        }
+        Ok(fd as u64)
+    }
+
+    fn ua_big_read(&self, h: u64, buf: &mut [u8]) -> Result<(), i64> {
+        let mut done = 0;
+        while done < buf.len() {
+            let left = &mut buf[done..];
+            let n = unsafe { syscall4(SYS_PREAD64, h as usize, left.as_mut_ptr() as usize, left.len(), done) };
+            if n <= 0 {
+                return Err(if n < 0 { n as i64 } else { -5 });
+            }
+            done += n as usize;
+        }
+        Ok(())
+    }
+
+    fn ua_big_close(&self, h: u64) {
+        unsafe { syscall1(SYS_CLOSE, h as usize) };
+        let fd = unsafe { syscall4(SYS_OPENAT, AT_FDCWD as usize, UA_BIG_PATH.as_ptr() as usize, O_REWRITE, 0o644) };
+        if fd >= 0 {
+            unsafe { syscall1(SYS_CLOSE, fd as usize) };
+        }
     }
 }
 
@@ -1291,7 +1390,7 @@ fn futex_wake(addr: usize, n: u32) -> isize {
     unsafe { syscall3(SYS_FUTEX, addr, FUTEX_WAKE, n as usize) }
 }
 
-/// `timeout` null = no limit, as AzOS's `SYS_FUTEX_WAIT` with timeout 0.
+/// `timeout` null = no limit, as AzOS's `SYS_FUTEX_WAIT` with `WAIT_FOREVER`.
 #[inline(always)]
 fn futex_wait(addr: usize, expected: u32, timeout: *const Timespec) -> isize {
     unsafe { syscall4(SYS_FUTEX, addr, FUTEX_WAIT, expected as usize, timeout as usize) }
@@ -1602,8 +1701,12 @@ struct Uring {
 
 impl Uring {
     fn setup() -> Result<Uring, isize> {
+        Self::setup_sized(URING_ENTRIES)
+    }
+
+    fn setup_sized(entries: u32) -> Result<Uring, isize> {
         let mut p = [0u32; 30];
-        let fd = unsafe { syscall2(SYS_IO_URING_SETUP, URING_ENTRIES as usize, p.as_mut_ptr() as usize) };
+        let fd = unsafe { syscall2(SYS_IO_URING_SETUP, entries as usize, p.as_mut_ptr() as usize) };
         if fd < 0 { return Err(fd); }
         let fd = fd as usize;
         let sq_len = p[P_SQ_ARRAY] as usize + p[P_SQ_ENTRIES] as usize * 4;
@@ -1815,6 +1918,51 @@ pub fn ioring_lanes(abi: &impl Abi, floor_ns: u64) {
     ring.destroy();
 }
 
+/// Twin of `ioring_deep_lanes`: `ioring-deep xN`, NOP batches on one io_uring of 1024 submission entries (and its default 2048 completions).
+pub fn ioring_deep_lanes(abi: &impl Abi, floor_ns: u64) {
+    use super::bench_core::batch;
+    use super::ioring::{label_n, DEEP_BATCHES, N_DEEP_OPS};
+    use super::{put_i, put_u, report};
+
+    let ring = match Uring::setup_sized(1024) {
+        Ok(r) => r,
+        Err(rc) => {
+            abi.write(b"[VSBENCH] ioring-deep: FAIL rc=");
+            put_i(abi, rc as i64);
+            abi.write(b" (create)\n");
+            return;
+        }
+    };
+    for &n in DEEP_BATCHES.iter() {
+        let (mut bad, mut last) = (0u32, 0i64);
+        let iters = N_DEEP_OPS / n as u64;
+        let t = batch(iters, || {
+            for i in 0..n {
+                if !ring.push(IORING_OP_NOP, -1, 0, 0, 0, 0, i as u64) { bad += 1; }
+            }
+            let rc = ring.submit_and_wait(n);
+            if rc != n as isize { bad += 1; last = rc as i64; }
+            let mut got = 0;
+            while let Some((_, result)) = ring.pop() {
+                if result != 0 { bad += 1; last = result as i64; }
+                got += 1;
+            }
+            if got != n { bad += 1; }
+        });
+        if bad != 0 {
+            abi.write(b"[VSBENCH] ioring-deep: FAIL rc=");
+            put_i(abi, last);
+            abi.write(b" in ");
+            put_u(abi, bad as u64);
+            abi.write(b" batches\n");
+            continue;
+        }
+        let (label, len) = label_n(b"ioring-deep x", n);
+        report(abi, &label[..len], t, N_DEEP_OPS, floor_ns);
+    }
+    ring.destroy();
+}
+
 /// `ioring-recv` (`ioring_recv_lanes` in `main.rs`): `companion_client`'s receive poll, on a quiet bound datagram socket, as `recv-call` and as N `IORING_OP_RECV` in one `io_uring_enter` (`ioring-recv xN`).
 /// Both use `MSG_DONTWAIT`, so the receive returns `-EAGAIN` at once (AzOS answers `0`: nothing queued) instead of arming a poll. Linux has no registered-buffer socket receive, so AzOS's `ioring-rfix` has no counterpart.
 pub fn ioring_recv_lanes(abi: &impl Abi, floor_ns: u64) {
@@ -1911,6 +2059,48 @@ pub fn sleep_until_abs_ns(deadline_ns: u64) {
     }
 }
 
+pub const SYS_TIMERFD_CREATE: usize = nr(85, 283);
+pub const SYS_TIMERFD_SETTIME: usize = nr(86, 286);
+
+#[repr(C)]
+struct Itimerspec { it_interval: Timespec, it_value: Timespec }
+
+/// `periodic-1khz`'s source: a `CLOCK_MONOTONIC` timerfd whose first expiry is the absolute `first_ns` and which repeats every `period_ns`. The descriptor, or a negative errno.
+pub fn timerfd_periodic(first_ns: u64, period_ns: u64) -> i64 {
+    let fd = unsafe { syscall2(SYS_TIMERFD_CREATE, CLOCK_MONOTONIC as usize, 0) };
+    if fd < 0 {
+        return fd as i64;
+    }
+    let spec = Itimerspec {
+        it_interval: Timespec { tv_sec: (period_ns / 1_000_000_000) as i64, tv_nsec: (period_ns % 1_000_000_000) as i64 },
+        it_value: Timespec { tv_sec: (first_ns / 1_000_000_000) as i64, tv_nsec: (first_ns % 1_000_000_000) as i64 },
+    };
+    let rc = unsafe { syscall4(SYS_TIMERFD_SETTIME, fd as usize, TIMER_ABSTIME, &spec as *const Itimerspec as usize, 0) };
+    if rc < 0 {
+        unsafe { syscall1(SYS_CLOSE, fd as usize) };
+        return rc as i64;
+    }
+    fd as i64
+}
+
+/// Block until the timerfd has expired since the last read; the number of expiries it stands for, `None` on an error other than `EINTR`.
+pub fn timerfd_wait(fd: i64) -> Option<u64> {
+    let mut count = 0u64;
+    loop {
+        let rc = unsafe { syscall3(SYS_READ, fd as usize, &mut count as *mut u64 as usize, 8) };
+        if rc == 8 {
+            return Some(count);
+        }
+        if rc != -4 {
+            return None;
+        }
+    }
+}
+
+pub fn timerfd_close(fd: i64) {
+    unsafe { syscall1(SYS_CLOSE, fd as usize) };
+}
+
 /// `sched_setattr`: the only way into `SCHED_DEADLINE` (glibc has no wrapper). Needs `CAP_SYS_NICE`. Admission can refuse with `EBUSY`.
 pub const SYS_SCHED_SETATTR: usize = nr(274, 314);
 
@@ -1936,9 +2126,223 @@ pub fn dl_lanes(abi: &(impl Abi + Proc + Shell), floor_ns: u64) {
     set_other();
 }
 
+/// `SCHED_FIFO`, `linux/sched.h`.
+const SCHED_FIFO: u64 = 1;
+
+/// Put the calling thread under `SCHED_FIFO` at `prio` (1..99), through `sched_setattr`: `sched_nice` and `sched_priority` share the third word. Needs `CAP_SYS_NICE`; `Err` is the kernel's negative errno.
+pub fn set_fifo(prio: u32) -> Result<(), i64> {
+    let attr: [u64; 6] = [48 | SCHED_FIFO << 32, 0, (prio as u64) << 32, 0, 0, 0];
+    // SAFETY: `attr` is the 48-byte `sched_attr` the call reads; pid 0 is the calling thread, flags 0.
+    match unsafe { syscall3(SYS_SCHED_SETATTR, 0, attr.as_ptr() as usize, 0) } {
+        0 => Ok(()),
+        e => Err(e as i64),
+    }
+}
+
+/// What a parity claim states about the Linux it is made against: the files that say, read when the initramfs has them mounted, `unavailable` when it has not. The tick rate (`CONFIG_HZ`) is in no file that is always there and is not read.
+const TWIN_ITEMS: [(&[u8], &[u8]); 8] = [
+    (b"kernel", b"/proc/sys/kernel/osrelease\0"),
+    (b"cmdline", b"/proc/cmdline\0"),
+    (b"preempt", b"/sys/kernel/debug/sched/preempt\0"),
+    (b"cpuidle-driver", b"/sys/devices/system/cpu/cpuidle/current_driver\0"),
+    (b"cpuidle-governor", b"/sys/devices/system/cpu/cpuidle/current_governor\0"),
+    (b"haltpoll", b"/sys/module/haltpoll/parameters/guest_halt_poll_ns\0"),
+    (b"meltdown", b"/sys/devices/system/cpu/vulnerabilities/meltdown\0"),
+    (b"spectre_v2", b"/sys/devices/system/cpu/vulnerabilities/spectre_v2\0"),
+];
+
+/// `[VSBENCH] linux twin <key>=<value>` for each of [`TWIN_ITEMS`], before the scheduler lanes.
+pub fn twin_config(abi: &impl Abi) {
+    let mut buf = [0u8; 96];
+    for (key, path) in TWIN_ITEMS {
+        let mut n = 0usize;
+        // SAFETY: `path` is NUL-terminated and `buf` is the buffer the read is given with its length.
+        unsafe {
+            let fd = syscall4(SYS_OPENAT, AT_FDCWD as usize, path.as_ptr() as usize, 0, 0);
+            if fd >= 0 {
+                let r = syscall3(SYS_READ, fd as usize, buf.as_mut_ptr() as usize, buf.len());
+                syscall1(SYS_CLOSE, fd as usize);
+                if r > 0 {
+                    n = r as usize;
+                }
+            }
+        }
+        abi.write(b"[VSBENCH] linux twin ");
+        abi.write(key);
+        abi.write(b"=");
+        if n == 0 {
+            abi.write(b"unavailable");
+        } else {
+            for b in buf[..n].iter_mut() {
+                if *b == b'\n' || *b == b'\r' {
+                    *b = b' ';
+                }
+            }
+            abi.write(buf[..n].trim_ascii_end());
+        }
+        abi.write(b"\n");
+    }
+    abi.write(b"[VSBENCH] linux twin hz=not read\n");
+}
+
 /// Back to `SCHED_OTHER`, nice 0: `sched_attr` with policy 0.
 pub fn set_other() {
     let other: [u64; 6] = [48, 0, 0, 0, 0, 0];
     // SAFETY: `other` is the 48-byte `sched_attr` the call reads.
     let _ = unsafe { syscall3(SYS_SCHED_SETATTR, 0, other.as_ptr() as usize, 0) };
+}
+
+const CGROUP_DIR: &[u8] = b"/sys/fs/cgroup";
+/// `cpu.max` period, microseconds: `cap_pct` percent of one CPU is `cap_pct * 1000` of it.
+const CPU_MAX_PERIOD_US: u32 = 100_000;
+const O_WRONLY: usize = 1;
+const EEXIST: isize = -17;
+const EBUSY: isize = -16;
+const AT_CLKTCK: u64 = 17;
+
+fn append(buf: &mut [u8], at: &mut usize, s: &[u8]) {
+    buf[*at..*at + s.len()].copy_from_slice(s);
+    *at += s.len();
+}
+
+fn append_dec(buf: &mut [u8], at: &mut usize, mut v: u64) {
+    let mut d = [0u8; 20];
+    let mut i = d.len();
+    loop {
+        i -= 1;
+        d[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 { break; }
+    }
+    append(buf, at, &d[i..]);
+}
+
+/// `/sys/fs/cgroup[/vsb<g>][/<file>]`, NUL-terminated.
+fn cg_path(buf: &mut [u8; 96], g: Option<u8>, file: &[u8]) {
+    let mut n = 0;
+    append(buf, &mut n, CGROUP_DIR);
+    if let Some(g) = g {
+        append(buf, &mut n, b"/vsb");
+        append_dec(buf, &mut n, g as u64);
+    }
+    if !file.is_empty() {
+        append(buf, &mut n, b"/");
+        append(buf, &mut n, file);
+    }
+    buf[n] = 0;
+}
+
+fn file_write(path: &[u8], data: &[u8]) -> Result<(), i64> {
+    let fd = unsafe { syscall4(SYS_OPENAT, AT_FDCWD as usize, path.as_ptr() as usize, O_WRONLY, 0) };
+    if fd < 0 { return Err(fd as i64); }
+    let n = unsafe { syscall3(SYS_WRITE, fd as usize, data.as_ptr() as usize, data.len()) };
+    unsafe { syscall1(SYS_CLOSE, fd as usize) };
+    if n != data.len() as isize { return Err(n as i64); }
+    Ok(())
+}
+
+fn file_read(path: &[u8], buf: &mut [u8]) -> Result<usize, i64> {
+    let fd = unsafe { syscall4(SYS_OPENAT, AT_FDCWD as usize, path.as_ptr() as usize, 0, 0) };
+    if fd < 0 { return Err(fd as i64); }
+    let n = unsafe { syscall3(SYS_READ, fd as usize, buf.as_mut_ptr() as usize, buf.len()) };
+    unsafe { syscall1(SYS_CLOSE, fd as usize) };
+    if n < 0 { return Err(n as i64); }
+    Ok(n as usize)
+}
+
+/// The text of a group file or `/proc` file up to its first newline.
+fn first_line(buf: &[u8], n: usize) -> &[u8] {
+    let s = &buf[..n];
+    &s[..s.iter().position(|&b| b == b'\n').unwrap_or(s.len())]
+}
+
+fn mkdir_ok(path: &[u8]) -> Result<(), i64> {
+    let r = unsafe { syscall3(SYS_MKDIRAT, AT_FDCWD as usize, path.as_ptr() as usize, 0o755) };
+    if r < 0 && r != EEXIST { return Err(r as i64); }
+    Ok(())
+}
+
+fn mount_ok(src: &[u8], dir: &[u8], fstype: &[u8]) -> Result<(), i64> {
+    let r = unsafe { syscall5(SYS_MOUNT, src.as_ptr() as usize, dir.as_ptr() as usize, fstype.as_ptr() as usize, 0, 0) };
+    if r < 0 && r != EBUSY { return Err(r as i64); }
+    Ok(())
+}
+
+/// The cgroup v2 `cpu` controller: `cpu.weight` and `cpu.max` of the groups the bench makes.
+impl super::bench_core::Domains for LinuxAbi {
+    fn domain_prepare(&self) -> Result<(), i64> {
+        mkdir_ok(b"/sys\0")?;
+        mkdir_ok(b"/sys/fs\0")?;
+        mkdir_ok(b"/sys/fs/cgroup\0")?;
+        mkdir_ok(b"/proc\0")?;
+        mount_ok(b"cgroup2\0", b"/sys/fs/cgroup\0", b"cgroup2\0")?;
+        mount_ok(b"proc\0", b"/proc\0", b"proc\0")?;
+        let mut p = [0u8; 96];
+        cg_path(&mut p, None, b"cgroup.subtree_control");
+        file_write(&p, b"+cpu")
+    }
+
+    fn domain_group(&self, g: u8, weight: u32, cap_pct: u32) -> Result<(), i64> {
+        let mut p = [0u8; 96];
+        cg_path(&mut p, Some(g), b"");
+        mkdir_ok(&p)?;
+        let mut v = [0u8; 32];
+        let mut n = 0;
+        append_dec(&mut v, &mut n, weight as u64);
+        cg_path(&mut p, Some(g), b"cpu.weight");
+        file_write(&p, &v[..n])?;
+        n = 0;
+        if cap_pct == 0 { append(&mut v, &mut n, b"max"); } else { append_dec(&mut v, &mut n, cap_pct as u64 * 1000); }
+        append(&mut v, &mut n, b" ");
+        append_dec(&mut v, &mut n, CPU_MAX_PERIOD_US as u64);
+        cg_path(&mut p, Some(g), b"cpu.max");
+        file_write(&p, &v[..n])
+    }
+
+    fn domain_enter(&self, g: u8) -> Result<(), i64> {
+        let mut p = [0u8; 96];
+        cg_path(&mut p, Some(g), b"cgroup.procs");
+        file_write(&p, b"0")
+    }
+
+    fn domain_id(&self) -> Option<u64> {
+        let mut b = [0u8; 128];
+        let n = file_read(b"/proc/self/cgroup\0", &mut b).ok()?;
+        let line = first_line(&b, n);
+        if line.is_empty() { return None; }
+        Some(line.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &c| (h ^ c as u64).wrapping_mul(0x0000_0100_0000_01b3)))
+    }
+
+    fn domain_config(&self) {
+        self.write(b"[VSBENCH] linux domain-config: kernel=");
+        let mut b = [0u8; 256];
+        match file_read(b"/proc/version\0", &mut b) {
+            Ok(n) => self.write(first_line(&b, n)),
+            Err(_) => self.write(b"unknown"),
+        }
+        self.write(b" HZ=");
+        let mut a = [0u8; 512];
+        let hz = file_read(b"/proc/self/auxv\0", &mut a).ok().and_then(|n| {
+            a[..n].chunks_exact(16).find_map(|c| {
+                let k = u64::from_ne_bytes(c[..8].try_into().unwrap());
+                (k == AT_CLKTCK).then(|| u64::from_ne_bytes(c[8..].try_into().unwrap()))
+            })
+        });
+        match hz { Some(h) => crate::put_u(self, h), None => self.write(b"unknown") }
+        self.write(b" cgroup2.controllers=");
+        let mut r = [0u8; 64];
+        let mut p = [0u8; 96];
+        cg_path(&mut p, None, b"cgroup.controllers");
+        match file_read(&p, &mut r) {
+            Ok(n) => self.write(first_line(&r, n)),
+            Err(_) => self.write(b"absent"),
+        }
+        self.write(b" cpu.max.burst=");
+        cg_path(&mut p, Some(0), b"cpu.max.burst");
+        match file_read(&p, &mut r) {
+            Ok(n) => self.write(first_line(&r, n)),
+            Err(_) => self.write(b"absent"),
+        }
+        self.write(b"\n");
+    }
 }

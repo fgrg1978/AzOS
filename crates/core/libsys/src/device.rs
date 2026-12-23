@@ -10,19 +10,18 @@ use azos_abi::call_error::DeviceError;
 use azos_abi::cap::targets::{self, Irq, Mmio, NicQueue, Port, Shm};
 use azos_abi::cap::{ioport_range, Cap, CapPerms, CapRef, CapTarget};
 use azos_abi::invoke::{
-    DEVICE_DMA_MAP, DEVICE_DMA_UNMAP, DEVICE_IOPORT_ENABLE, DEVICE_IRQ_ACK, DEVICE_IRQ_CPU_ANY, DOMAIN_MMIO_MAP,
-    DOMAIN_SELF, PORT_BIND, QUEUE_NICQ_ATTACH, QUEUE_NICQ_DETACH, QUEUE_NICQ_KICK,
+    DEVICE_DMA_MAP, DEVICE_DMA_UNMAP, DEVICE_IOPORT_ENABLE, DEVICE_IRQ_ACK, DEVICE_IRQ_CPU_ANY, DEVICE_MMIO_MAP,
+    PORT_BIND, QUEUE_NICQ_ATTACH, QUEUE_NICQ_DETACH, QUEUE_NICQ_KICK,
 };
 use azos_abi::syscall_nr::{CAP_INFO_LOOKUP, PORT_BIND_F_REMOVE, PORT_SRC_IRQ, SYS_CAP_INFO, SYS_MO_MAP};
 use azos_rings::region::SpscBytes;
 
 use super::{invoke, syscall2, syscall4};
 
-/// A hardware-bus device this task holds. `handle` is its `devices/` directory name, which `DOMAIN_MMIO_MAP` takes.
+/// A hardware-bus device this task holds.
 #[derive(Debug)]
 pub struct Device {
     cap: CapRef<'static, Mmio>,
-    handle: u32,
 }
 
 impl Device {
@@ -30,12 +29,6 @@ impl Device {
     #[inline(always)]
     pub fn cap(&self) -> CapRef<'static, Mmio> {
         self.cap
-    }
-
-    /// The bus's handle.
-    #[inline(always)]
-    pub fn bus_handle(&self) -> u32 {
-        self.handle
     }
 }
 
@@ -214,7 +207,7 @@ impl Drop for NicRings {
 /// The hardware-bus device `handle` names, if this task's row grants it. `NotFound` otherwise.
 #[inline(always)]
 pub fn open(handle: u32) -> Result<Device, DeviceError> {
-    Ok(Device { cap: view_of::<Mmio>(handle)?, handle })
+    Ok(Device { cap: view_of::<Mmio>(handle)? })
 }
 
 /// The interrupt line `line`, if this task's row grants it. `NotFound` otherwise.
@@ -230,29 +223,30 @@ pub fn nicq(resource: u32) -> Result<CapRef<'static, NicQueue>, DeviceError> {
 }
 
 /// Map `dev`'s register window, writable when `access` has `WRITE`, and return its base.
-/// `Refused` without that access; `Invalid` if the device has no window or a kernel driver owns it.
+/// `Cap(Denied)` when the grant does not carry that access; `NoDevice` when a kernel driver or another process has the device.
 #[inline(always)]
 pub fn mmio_map(dev: &Device, access: CapPerms) -> Result<NonNull<u8>, DeviceError> {
-    let r = invoke(DOMAIN_SELF.as_raw(), DOMAIN_MMIO_MAP, [dev.handle as u64, access.bits() as u64, 0, 0]).0;
-    match NonNull::new(r as usize as *mut u8) {
-        Some(p) if r > 0 => Ok(p),
-        _ => Err(device_error(r)),
+    match invoke(dev.cap.raw(), DEVICE_MMIO_MAP, [access.bits() as u64, 0, 0, 0]) {
+        (0, r) => NonNull::new(r[0] as usize as *mut u8).ok_or(DeviceError::NoDevice),
+        (e, _) => Err(device_error(e)),
     }
 }
 
-/// Bind `line` to `port` with key `key` on CPU `cpu` (`None`: the kernel chooses) and return that CPU.
+/// Bind `line` to `port` with key `key` on CPU `cpu` (`None`: the kernel chooses; the event says which).
 /// Each interrupt masks the line and queues one `PORT_EVENT_IRQ`; [`irq_ack`] unmasks it.
+/// Returns the handle to acknowledge with, kept while the line is served; `None`: acknowledge with `line`.
 /// With `IRQ_THREADED` the caller is the handler and must hold a hard reservation (`Refused` otherwise).
 /// `Taken` if another task binds the line, `NoDevice` if the controller cannot deliver it.
 /// `Cap(NoSpace)` if the binding table is full.
 #[inline(always)]
-pub fn irq_bind(line: CapRef<'_, Irq>, port: CapRef<'_, Port>, key: u64, cpu: Option<u32>) -> Result<u32, DeviceError> {
+pub fn irq_bind(line: CapRef<'_, Irq>, port: CapRef<'_, Port>, key: u64, cpu: Option<u32>) -> Result<Option<Cap<Irq>>, DeviceError> {
     let cpu = match cpu {
         Some(c) => c as u64,
         None => DEVICE_IRQ_CPU_ANY,
     };
     match invoke(port.raw(), PORT_BIND, [PORT_SRC_IRQ, line.raw() as u64, key, cpu]).0 {
-        r if r >= 0 => Ok(r as u32),
+        0 => Ok(None),
+        r if r > 0 => Cap::from_raw(r as azos_abi::cap::HandleWord).map(Some).ok_or(DeviceError::Invalid),
         r => Err(device_error(r)),
     }
 }
@@ -263,7 +257,7 @@ pub fn irq_unbind(line: CapRef<'_, Irq>, port: CapRef<'_, Port>) -> Result<(), D
     done(invoke(port.raw(), PORT_BIND, [PORT_SRC_IRQ | PORT_BIND_F_REMOVE, line.raw() as u64, 0, 0]).0)
 }
 
-/// Acknowledge `line` once its device was quietened. `NotFound` when nobody binds the line.
+/// Acknowledge through `line`: the handle [`irq_bind`] answered, or the line's own when it answered none. Call it once the device was quietened.
 #[inline(always)]
 pub fn irq_ack(line: CapRef<'_, Irq>) -> Result<Ack, DeviceError> {
     match invoke(line.raw(), DEVICE_IRQ_ACK, [0; 4]).0 {
@@ -366,7 +360,8 @@ pub fn nicq_attach(queue: CapRef<'static, NicQueue>, rx: Cap<Shm>, tx: Cap<Shm>,
         rx: rx_ring,
         tx: tx_ring,
         mac: azos_abi::nic_queue::mac_of_word(r[0]),
-        frame_max: r[1] as usize,
+        // The high half is the slot stride.
+        frame_max: r[1] as u32 as usize,
         stamp: r[2] as u8,
     })
 }
@@ -391,9 +386,9 @@ fn map(region: &Cap<Shm>) -> Result<usize, DeviceError> {
 
 /// The word of the `T` grant on `resource` in this task's table.
 #[inline(always)]
-fn lookup_word<T: CapTarget>(resource: u32) -> Result<u32, DeviceError> {
+fn lookup_word<T: CapTarget>(resource: u32) -> Result<azos_abi::cap::HandleWord, DeviceError> {
     match unsafe { syscall4(SYS_CAP_INFO, 0, CAP_INFO_LOOKUP, T::TYPE.raw() as u64, resource as u64) } {
-        r if r > 0 => Ok(r as u32),
+        r if r > 0 => Ok(r as azos_abi::cap::HandleWord),
         r => Err(device_error(r)),
     }
 }
@@ -423,7 +418,7 @@ fn device_error(w: isize) -> DeviceError {
 /// The line or slot `line`, bound to `port` with key `key`, as `azos_drvkit::ring3::PortIrq` calls it.
 #[cfg(feature = "drvkit")]
 pub struct KitIrq<'p> {
-    pub line: CapRef<'static, Irq>,
+    pub line: CapRef<'p, Irq>,
     pub port: CapRef<'p, Port>,
     pub key: u64,
 }
@@ -478,7 +473,7 @@ impl azos_drvkit::ring3::DmaSys for KitDma<'_> {
         let obj = core::mem::ManuallyDrop::new(obj);
         let handle = obj.raw();
         let Ok(m) = dma_map(self.dev, &obj, dir) else {
-            let _ = super::shm_release_typed(handle);
+            let _ = super::mem::release(handle);
             return Err(DmaError::Refused);
         };
         let b = azos_drvkit::ring3::Bound { handle, cpu: cpu.as_ptr(), bus: m.bus(), len: m.len() as usize, coherent: m.coherent() };
@@ -487,10 +482,10 @@ impl azos_drvkit::ring3::DmaSys for KitDma<'_> {
         Ok(b)
     }
 
-    fn unbind(&self, handle: u32) -> Result<(), azos_drvkit::DmaError> {
+    fn unbind(&self, handle: azos_abi::cap::HandleWord) -> Result<(), azos_drvkit::DmaError> {
         let region = CapRef::<Shm>::from_raw(handle).ok_or(azos_drvkit::DmaError::Refused)?;
         let r = dma_unbind(self.dev, region).map_err(|_| azos_drvkit::DmaError::Refused);
-        let _ = super::shm_release_typed(handle);
+        let _ = super::mem::release(handle);
         r
     }
 }

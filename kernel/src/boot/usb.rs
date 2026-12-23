@@ -75,6 +75,9 @@ mod host {
         fn alloc(&self, len: usize) -> Option<u64> {
             azos_mm::pmm::alloc_contiguous(frames(len)).ok().map(|p| p.0 as u64)
         }
+        fn alloc_within(&self, len: usize, top: u64) -> Option<Option<u64>> {
+            Some(azos_mm::pmm::alloc_contiguous_below(frames(len), top).ok().map(|p| p.0 as u64))
+        }
         fn free(&self, pa: u64, len: usize) {
             for i in 0..frames(len) {
                 let _ = azos_mm::pmm::free_page(azos_mm::addr::PhysAddr::new(pa as usize + i * azos_arch_api::PAGE_SIZE));
@@ -293,11 +296,11 @@ mod host {
         }
     }
 
-    /// Which controller a window holds.
+    /// Which controller a window holds. An xHCI carries the window's length in bytes: its capability offsets are checked against it.
     #[derive(Clone, Copy)]
     enum Kind {
         #[cfg(feature = "usb-xhci")]
-        Xhci,
+        Xhci(usize),
         #[cfg(feature = "usb-dwc2")]
         Dwc2,
     }
@@ -319,7 +322,7 @@ mod host {
         let (regs, mem) = (kregs(base), KMem { domain });
         let started = match kind {
             #[cfg(feature = "usb-xhci")]
-            Kind::Xhci => Usb::init_controller(&mut slot, regs, mem, KClock, dma_mask, false, &RINGS, producer),
+            Kind::Xhci(window) => Usb::init_controller(&mut slot, regs, window, mem, KClock, dma_mask, false, &RINGS, producer),
             #[cfg(feature = "usb-dwc2")]
             Kind::Dwc2 => Usb::init_dwc2(&mut slot, regs, mem, KClock, dma_mask, &RINGS, producer),
         };
@@ -388,7 +391,8 @@ mod host {
         }
         let rid = (f.bdf.bus as u32) << 8 | (f.bdf.device as u32) << 3 | f.bdf.function as u32;
         let domain = azos_dma::registry::domain_for(Some(rid));
-        bring_up(bars[0], domain, dma_mask, f.bdf, Kind::Xhci)
+        let window = f.bars.iter().flatten().find(|b| b.index == 0).map_or(0, |b| usize::try_from(b.size).unwrap_or(usize::MAX));
+        bring_up(bars[0], domain, dma_mask, f.bdf, Kind::Xhci(window))
     }
 
     /// Device tree physical address, or 0. The probes read one property from it.
@@ -443,7 +447,7 @@ mod host {
             azos_usb::dwc3::set_host_mode(&kregs(dev.base as usize));
         }
         let domain = azos_dma::registry::domain_for_mmio(dev.base);
-        bring_up(dev.base as usize, domain, bus_reach(dev), dev.name.as_str(), Kind::Xhci).map_err(|_| ProbeError::Failed)
+        bring_up(dev.base as usize, domain, bus_reach(dev), dev.name.as_str(), Kind::Xhci(dev.size as usize)).map_err(|_| ProbeError::Failed)
     }
 
     /// A DesignWare USB 2.0 core (`brcm,bcm2835-usb`, `brcm,bcm2708-usb`, `snps,dwc2`) as a host, unless `dr_mode` makes it a gadget (`azos_usb::dwc2::may_host`).
@@ -571,10 +575,10 @@ mod host {
         }
         #[cfg(feature = "usb-uvc")]
         {
-            // The stream the CSI path would have made: its size, its rate, and one ring slot.
+            // The camera path's capture size and rate, and one ring slot.
             let want = Want {
-                width: azos_drv_sensor::csi::JPEG_CAP_W as u16,
-                height: azos_drv_sensor::csi::JPEG_CAP_H as u16,
+                width: azos_cam_ring::JPEG_CAP_W as u16,
+                height: azos_cam_ring::JPEG_CAP_H as u16,
                 fps: (1000 / azos_limits::COMPANION_CAMERA_PERIOD_MS.max(1)).max(1) as u16,
                 max_frame: Pool::slot_size(),
                 max_jpeg: Pool::slot_size(),
@@ -647,8 +651,12 @@ mod host {
     pub(crate) fn storage_shutdown() {
         #[cfg(feature = "usb-storage-volume")]
         match azos_fs::usbvol::eject() {
-            Some(Ok(())) => {
+            Some(Ok(azos_fs::usbvol::Ejected::Clean)) => {
                 crate::kprintln!("[ORDERLY] usb volume: written back, marked clean, synchronize cache ok");
+                return;
+            }
+            Some(Ok(azos_fs::usbvol::Ejected::Dirty)) => {
+                crate::kprintln!("[ORDERLY] usb volume: written back, left dirty (lost clusters), synchronize cache ok");
                 return;
             }
             Some(Err(())) => {
@@ -749,18 +757,11 @@ mod host {
             }
         }
 
-        /// `Rule::Purge` `what`: the verified-image cache of the removable volume.
-        const PURGE_REMOVABLE_IMAGES: u64 = 5;
-        /// `Rule::Purge` `reason`: the medium behind the volume changed.
-        const PURGE_MEDIUM_CHANGED: u64 = 3;
-
         /// The medium is gone or changed. A digest or image from it does not stand for a later volume at the same path.
         fn forget_trust() {
             let gone = azos_syscall::image_cache::forget_fs(azos_syscall::file_ops::STAMP_FS_REMOVABLE);
-            azos_decision::record(
-                azos_decision::Rule::Purge, azos_decision::Verdict::Admit, 0,
-                [PURGE_REMOVABLE_IMAGES, gone as u64, PURGE_MEDIUM_CHANGED],
-            );
+            use azos_decision::numbers::{record_purge, PurgeWhy, Purged};
+            record_purge(0, Purged::RemovableImages, gone as u64, PurgeWhy::MediumChanged);
         }
 
         fn mount(vol: &'static Volume) {
@@ -853,6 +854,9 @@ mod host {
         }
     }
 
+    #[cfg(all(feature = "usb-net", feature = "net"))]
+    static NO_POLLER_SAID: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
     /// Tell the device table and the stack when the function comes or goes, and the poller when frames wait. `who` is its [`NIC_HOLDER`] value.
     #[cfg(feature = "usb-net")]
     fn nic_turn<F: NetFunction + Send>(nic: &'static UsbNic<F>, turn: NicEvent, who: u8) {
@@ -876,13 +880,9 @@ mod host {
                 kprintln!(
                     "[USB-NET] network function up: NIC {}, MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
                     n, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-                // Kconfig NET: the first NIC of the boot gets its poller here.
-                #[cfg(feature = "net")]
-                crate::start_net_poll();
-                if azos_net::net_nic_added(n) == Some(azos_net::PRIMARY_IF)
-                    && azos_config::CFG_NET_DHCP.load(core::sync::atomic::Ordering::Relaxed) != 0
-                {
-                    azos_sched::task_create("usb-dhcp", dhcp_task, 0, azos_sched::DEFAULT_PRIORITY);
+                if azos_net::net_nic_added(n) == Some(azos_net::PRIMARY_IF) {
+                    #[cfg(feature = "net")]
+                    crate::lease_for_new_nic();
                 }
             }
             NicEvent::Down => {
@@ -892,6 +892,11 @@ mod host {
                 }
             }
             NicEvent::None => {}
+        }
+        // Kconfig NET: the first NIC of the boot gets its poller here, and one there was no room for is tried again each turn.
+        #[cfg(feature = "net")]
+        if nic.is_ready() && !crate::start_net_poll() && !NO_POLLER_SAID.swap(true, Ordering::Relaxed) {
+            azos_records::kerr!("[USB-NET] no room for the net-poll task: the interface hears nothing until a task ends");
         }
         if nic.is_ready() && nic.rx_pending() {
             crate::net_rx_kick();
@@ -919,16 +924,6 @@ mod host {
         // Locally administered, unicast.
         m[0] = (m[0] & !1) | 2;
         m
-    }
-
-    /// DHCP for a primary interface that appeared with the adapter. The boot's exchange had no NIC to answer it.
-    /// Its own task: the exchange waits, and the `usb` task must keep moving the frames.
-    #[cfg(feature = "usb-net")]
-    fn dhcp_task(_arg: usize) {
-        kprintln!("[USB-NET] running DHCP on the new interface");
-        if !azos_net::dhcp::dhcp_start(azos_sched::task_yield) {
-            azos_records::kwarn!("[USB-NET] DHCP failed: the interface keeps its static configuration");
-        }
     }
 
     /// The camera's steps and stream, with its claim's session, after the core's turn.
@@ -993,7 +988,7 @@ mod host {
     }
 
     /// A USB camera is the frame source, so the CSI capture task stands down.
-    #[cfg(feature = "usb-uvc")]
+    #[cfg(all(feature = "usb-uvc", feature = "use-robot"))]
     pub(crate) fn uvc_is_source() -> bool {
         CAMERA_SOURCE.load(core::sync::atomic::Ordering::Relaxed)
     }
@@ -1098,7 +1093,9 @@ mod host {
         match disk.map_or(Event::None, |d| d.drive(&mut st.usb)) {
             #[cfg(not(feature = "usb-storage-volume"))]
             Event::Ready | Event::Swapped => {
-                azos_sched::task_create("usb-msc", sector0_task, 0, azos_sched::DEFAULT_PRIORITY);
+                if azos_sched::task_create_if_room("usb-msc", sector0_task, 0, azos_sched::DEFAULT_PRIORITY, -1).is_none() {
+                    azos_records::kwarn!("[USB] no room for the task that reads the new disk's first sector");
+                }
             }
             #[cfg(feature = "usb-storage-volume")]
             Event::Ready => stick::note(stick::READY),

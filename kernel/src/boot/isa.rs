@@ -4,6 +4,7 @@
 //! before the first lock, where an LSE op on an Armv8.0 core would fault.
 
 use azos_arch_api::isa::{self, Ext};
+pub(crate) use azos_decision::Guard;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -48,8 +49,8 @@ pub(crate) fn report(level: &str, exts: &[Ext]) {
     report_patch();
 }
 
-/// `(extension, decision-record subject)`. RISC-V has none: `sstatus.SUM` is always on.
-const USER_ACCESS_GUARDS: [(&str, u32); 3] = [("smep", 1), ("smap", 2), ("pan", 3)];
+/// `(extension, its record)`. RISC-V has none: `sstatus.SUM` is always on.
+const USER_ACCESS_GUARDS: [(&str, Guard); 3] = [("smep", Guard::Smep), ("smap", Guard::Smap), ("pan", Guard::Pan)];
 
 /// Bits for `probe` guards this CPU lacks. One store: no read-modify-write this early.
 static FALLBACK: AtomicU64 = AtomicU64::new(0);
@@ -58,9 +59,9 @@ static FALLBACK: AtomicU64 = AtomicU64::new(0);
 fn warn_user_access_fallbacks(exts: &[Ext]) {
     let mut absent = 0u64;
     for e in exts {
-        let Some(&(_, subject)) = USER_ACCESS_GUARDS.iter().find(|(n, _)| *n == e.name) else { continue };
+        let Some(&(_, guard)) = USER_ACCESS_GUARDS.iter().find(|(n, _)| *n == e.name) else { continue };
         if e.state() == isa::ExtState::Absent {
-            absent |= 1 << subject;
+            absent |= 1 << guard as u32;
             let _ = write!(
                 Raw,
                 "[SEC] warning: {} not present on this CPU ({}=probe): kernel accesses to user memory are not blocked by hardware; {}=require refuses such a CPU\n",
@@ -71,24 +72,27 @@ fn warn_user_access_fallbacks(exts: &[Ext]) {
     FALLBACK.store(absent, Ordering::Release);
 }
 
+pub(crate) const ISA_RISCV64: u64 = 0;
+pub(crate) const ISA_AARCH64: u64 = 1;
+pub(crate) const ISA_X86_64: u64 = 2;
 pub(crate) const ISA_CODE: u64 = match <azos_arch::ArchImpl as azos_arch::ArchPlatform>::ELF_MACHINE {
-    azos_recovery::coredump::EM_RISCV => 0,
-    azos_recovery::coredump::EM_AARCH64 => 1,
-    azos_recovery::coredump::EM_X86_64 => 2,
+    azos_recovery::coredump::EM_RISCV => ISA_RISCV64,
+    azos_recovery::coredump::EM_AARCH64 => ISA_AARCH64,
+    azos_recovery::coredump::EM_X86_64 => ISA_X86_64,
     _ => panic!("the hardening-fallback record names the ISA by code: add one for this ISA"),
 };
 
 /// Record each fallback once the decision sink exists. The `[ISA]` line runs first.
+pub(crate) fn record_hardening(guard: Guard, why: u64, active: bool) {
+    let verdict = if active { azos_decision::Verdict::Admit } else { azos_decision::Verdict::Refuse };
+    azos_decision::record_fallback(guard, verdict, [ISA_CODE, why, 0]);
+}
+
 pub(crate) fn record_fallbacks() {
     let absent = FALLBACK.load(Ordering::Acquire);
-    for &(_, subject) in &USER_ACCESS_GUARDS {
-        if absent & (1 << subject) != 0 {
-            azos_decision::record(
-                azos_decision::Rule::HardeningFallback,
-                azos_decision::Verdict::Refuse,
-                subject,
-                [ISA_CODE, 0, 0],
-            );
+    for &(_, guard) in &USER_ACCESS_GUARDS {
+        if absent & (1 << guard as u32) != 0 {
+            record_hardening(guard, 0, false);
         }
     }
 }

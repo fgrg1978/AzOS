@@ -3,20 +3,28 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 """Version manifest of the third-party code in the tree.
 
-third_party/MANIFEST.json names each source tree (busybox, limine, linux, relibc,
+third_party/MANIFEST.json names each source tree (limine, linux, lvgl, relibc,
 u-boot): upstream, tag, version, pinned commit and the date the pin was taken.
+Its `packages` name each package copied into third_party/<name> from a release archive:
+version, licence, the archive's sha256 and the sha256 of every file kept.
 third_party/VENDOR_PIN names each vendored registry crate. This script
 
   * checks the manifest against .gitmodules (same trees, same upstream and tag),
     the index (the gitlink is the commit), the tag (the version is its number) and,
     when a tree is checked out, its HEAD;
+  * checks that third_party/<package> holds exactly the files listed, byte for byte;
   * checks VENDOR_PIN is well formed;
   * prints every pin;
-  * reports each pin below the `fixed_in` version of a row of third_party/known_cves.tsv
-    (a list kept by hand; nothing here reads the network). A reported CVE fails the check.
+  * refuses a pin with no `check` row in third_party/known_cves.tsv for its exact version,
+    or whose check is older than MAX_CHECK_AGE_DAYS, so "none known" differs from "never looked";
+  * reports each pin a CVE row of third_party/known_cves.tsv says is affected (a list kept by
+    hand; nothing here reads the network). A reported CVE fails the check unless deny.toml
+    already accepts that advisory id in its [advisories] ignore list.
 
 Usage: python3 tools/lint/third_party_versions.py [--quiet] [--cves FILE] | --self-test
 """
+import hashlib
+import datetime
 import json
 import os
 import re
@@ -27,6 +35,7 @@ ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
 SHA = re.compile(r"^[0-9a-f]{64}$")
 DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 COMMIT = re.compile(r"^[0-9a-f]{40}$")
+MAX_CHECK_AGE_DAYS = 90
 
 
 def git(root, *args):
@@ -50,9 +59,33 @@ def gitlinks(root):
 
 
 def vkey(v):
-    """Numeric tuple of a version ('1_36_1', 'v7.2.9', '2025.07', '10.8.5-binary')."""
+    """Numeric tuple of a version ('1_36_1', 'v7.3.10', '2026.10', '10.8.5-binary')."""
     m = re.match(r"^v?(\d+(?:[._]\d+)*)", v)
     return tuple(int(x) for x in re.split(r"[._]", m.group(1))) if m else None
+
+
+def fixed_keys(fixed):
+    keys = [vkey(x) for x in fixed.split(",")]
+    return None if not keys or None in keys else keys
+
+
+def series(k):
+    """Semver-compatible line of a version: 1.x.y, 0.9.y or 0.0.3."""
+    k = tuple(k) + (0,) * (3 - len(k))
+    return k[:1] if k[0] else k[:2] if k[1] else k[:3]
+
+
+def affected(ver, fixed):
+    """`fixed` lists the first fixed version of each line: a pin below the highest one is
+    affected unless a fixed version of its own line is at or below it."""
+    v, keys = vkey(ver), fixed_keys(fixed)
+    if v < max(keys):
+        return not any(k <= v and series(k) == series(v) for k in keys)
+    return False
+
+
+def comp_version(t):
+    return t["version"] or t["commit"][:12]
 
 
 def parse_vendor_pin(path):
@@ -71,19 +104,46 @@ def parse_vendor_pin(path):
     return pins, errs
 
 
+def _lines(path):
+    if not os.path.exists(path):
+        return
+    for n, line in enumerate(open(path), 1):
+        if line.strip() and not line.startswith("#"):
+            yield n, line.rstrip("\n").split("\t")
+
+
 def parse_cves(path):
     rows, errs = [], []
-    if not os.path.exists(path):
-        return rows, errs
-    for n, line in enumerate(open(path), 1):
-        if not line.strip() or line.startswith("#"):
+    for n, f in _lines(path):
+        if f[0] == "check":
             continue
-        f = line.rstrip("\n").split("\t")
-        if len(f) != 4 or not f[1] or vkey(f[2]) is None:
-            errs.append(f"{os.path.basename(path)}:{n}: need component<TAB>id<TAB>fixed_in<TAB>summary")
+        if len(f) != 4 or not f[1] or fixed_keys(f[2]) is None:
+            errs.append(f"{os.path.basename(path)}:{n}: need component<TAB>id<TAB>fixed_in[,fixed_in]<TAB>summary")
             continue
         rows.append(tuple(f))
     return rows, errs
+
+
+def parse_checks(path):
+    checks, errs = {}, []
+    for n, f in _lines(path):
+        if f[0] != "check":
+            continue
+        if len(f) != 5 or not f[1] or not f[2] or not DATE.match(f[3]) or not f[4].strip():
+            errs.append(f"{os.path.basename(path)}:{n}: need check<TAB>component<TAB>version<TAB>YYYY-MM-DD<TAB>source")
+            continue
+        if (f[1], f[2]) in checks:
+            errs.append(f"{os.path.basename(path)}:{n}: {f[1]} {f[2]} checked twice")
+        checks[(f[1], f[2])] = (f[3], f[4])
+    return checks, errs
+
+
+def deny_ignores(root):
+    path = os.path.join(root, "deny.toml")
+    if not os.path.exists(path):
+        return set()
+    m = re.search(r"^ignore\s*=\s*\[(.*?)^\]", open(path).read(), re.S | re.M)
+    return set(re.findall(r'id\s*=\s*"([A-Z]+-\d{4}-\d+)"', m.group(1))) if m else set()
 
 
 def check_manifest(root, manifest, *, check_checkout=True):
@@ -123,52 +183,143 @@ def check_manifest(root, manifest, *, check_checkout=True):
     return errs
 
 
+def check_packages(root, manifest):
+    errs = []
+    for p in manifest.get("packages", []):
+        n, files = p.get("name"), p.get("files") or {}
+        for key, form in (("version", re.compile(r"^\d+(\.\d+)+$")), ("archive_sha256", SHA), ("pinned", DATE)):
+            if not form.match(p.get(key) or ""):
+                errs.append(f"{n}: {key} {p.get(key)!r} is malformed")
+        base = os.path.join(root, "third_party", n)
+        have = {os.path.relpath(os.path.join(d, f), base) for d, subs, fs in os.walk(base)
+                if not d.endswith("__pycache__") for f in fs}
+        errs += [f"{n}: {f} is not in the manifest" for f in sorted(have - set(files))]
+        if not files:
+            errs.append(f"{n}: no file is pinned")
+        for f, sha in sorted(files.items()):
+            if f not in have:
+                errs.append(f"{n}: {f} is missing")
+                continue
+            with open(os.path.join(base, f), "rb") as fh:
+                got = hashlib.sha256(fh.read()).hexdigest()
+            if got != sha:
+                errs.append(f"{n}: {f} has sha256 {got}, the manifest {sha}")
+    return errs
+
+
+def components(manifest, vendor):
+    return ([(t["name"], comp_version(t)) for t in manifest.get("trees", [])]
+            + [(p["name"], p["version"]) for p in manifest.get("packages", [])] + [(f"crate:{n}", v) for n, v in vendor])
+
+
+def check_ages(comps, checks, today):
+    errs = []
+    for comp, ver in comps:
+        c = checks.get((comp, ver))
+        if c is None:
+            errs.append(f"{comp} {ver}: no CVE check recorded (add a `check` row to known_cves.tsv)")
+            continue
+        age = (today - datetime.date.fromisoformat(c[0])).days
+        if age < 0 or age > MAX_CHECK_AGE_DAYS:
+            errs.append(f"{comp} {ver}: CVE check of {c[0]} is {age} days old (limit {MAX_CHECK_AGE_DAYS})")
+    errs += [f"{comp} {ver}: CVE check of a version that is not pinned" for comp, ver in sorted(set(checks) - set(comps))]
+    return errs
+
+
 def report(root, manifest, vendor, cves, quiet=False):
     """Print every pin; return the CVE findings."""
     out = print if not quiet else (lambda *a: None)
-    found = []
-    comps = []
     for t in manifest.get("trees", []):
         sub = os.path.join(root, "third_party", t["name"])
         date = git(sub, "log", "-1", "--format=%cs") if os.path.exists(os.path.join(sub, ".git")) else None
         out(f"{t['name']:<10} {t['version'] or 'commit':<10} {t['commit'][:12]}  pinned {t['pinned']}"
             + (f"  upstream commit {date}" if date else "") + f"  {t['upstream']}")
-        comps.append((t["name"], t["version"]))
-    for n, v in vendor:
-        comps.append((f"crate:{n}", v))
+    for p in manifest.get("packages", []):
+        out(f"{p['name']:<10} {p['version']:<10} {len(p['files'])} files  pinned {p['pinned']}  {p['upstream']}")
     out(f"vendored crates: {len(vendor)} (third_party/VENDOR_PIN)")
-    for comp, ver in comps:
+    found = []
+    for comp, ver in components(manifest, vendor):
         for c, cid, fixed, summary in cves:
-            if c == comp and ver is not None and vkey(ver) < vkey(fixed):
+            if c == comp and affected(ver, fixed):
                 found.append(f"{comp} {ver}: {cid} fixed in {fixed}: {summary}")
     return found
 
 
-def run(root, cves_path, quiet=False):
+def run(root, cves_path, quiet=False, today=None):
     manifest = json.load(open(os.path.join(root, "third_party", "MANIFEST.json")))
     vendor, errs = parse_vendor_pin(os.path.join(root, "third_party", "VENDOR_PIN"))
     cves, e2 = parse_cves(cves_path)
-    errs += e2 + check_manifest(root, manifest)
-    errs += [f"CVE {x}" for x in report(root, manifest, vendor, cves, quiet)]
+    checks, e3 = parse_checks(cves_path)
+    errs += e2 + e3 + check_manifest(root, manifest) + check_packages(root, manifest)
+    errs += check_ages(components(manifest, vendor), checks, today or datetime.date.today())
+    accepted = deny_ignores(root)
+    for x in report(root, manifest, vendor, cves, quiet):
+        if x.split(": ", 2)[1].split()[0] in accepted:
+            if not quiet:
+                print(f"accepted in deny.toml: {x}")
+        else:
+            errs.append(f"CVE {x}")
     return errs
 
 
 def self_test():
     import tempfile
-    assert vkey("1_36_1") == (1, 36, 1) and vkey("v10.8.5-binary") == (10, 8, 5) and vkey("2025.07") == (2025, 7)
+    assert vkey("1_36_1") == (1, 36, 1) and vkey("v10.8.5-binary") == (10, 8, 5) and vkey("2026.10") == (2026, 10)
     assert vkey("1.9") < vkey("1.10") and vkey("x") is None
+    assert affected("0.9.2", "0.8.6,0.9.3,0.10.1") and not affected("0.8.8", "0.8.6,0.9.3,0.10.1")
+    assert not affected("0.10.3", "0.8.6,0.9.3,0.10.1") and affected("0.7.9", "0.8.6,0.9.3,0.10.1")
+    assert not affected("0.9.3", "0.6.2") and affected("0.6.1", "0.6.2") and affected("0.5.9", "0.6.2")
+    assert affected("4.1.3", "5.1.0") and not affected("1.13.1", "1.5.5") and not affected("1.37.0", "1.37.0")
     with tempfile.TemporaryDirectory() as d:
         p = os.path.join(d, "pin")
         open(p, "w").write("a 1.0.0 " + "0" * 64 + "\nb 2.0 " + "1" * 64 + " pruned\nb 2.0 " + "1" * 64 + "\nc 1 zz\n")
         pins, errs = parse_vendor_pin(p)
         assert pins == [("a", "1.0.0"), ("b", "2.0"), ("b", "2.0")] and len(errs) == 2, (pins, errs)
         c = os.path.join(d, "cves")
-        open(c, "w").write("busybox\tCVE-X\t1.37.0\tsample\ncrate:a\tCVE-Y\t1.0.0\tfixed here\nbad line\n")
+        open(c, "w").write("limine\tCVE-X\t11.5.0\tsample\ncrate:a\tCVE-Y\t1.0.0\tfixed here\nbad line\n")
         rows, errs = parse_cves(c)
         assert len(rows) == 2 and len(errs) == 1
-        man = {"trees": [{"name": "busybox", "version": "1.36.1", "commit": "0" * 40, "pinned": "2026-01-01", "upstream": "u"}]}
+        man = {"trees": [{"name": "limine", "version": "11.4.1", "commit": "0" * 40, "pinned": "2026-01-01", "upstream": "u"}]}
         found = report(d, man, [("a", "1.0.0")], rows, quiet=True)
-        assert found == ["busybox 1.36.1: CVE-X fixed in 1.37.0: sample"], found
+        assert found == ["limine 11.4.1: CVE-X fixed in 11.5.0: sample"], found
+        pkg = {"name": "p", "version": "1.2.0", "archive_sha256": "0" * 64, "pinned": "2026-01-01", "upstream": "u",
+               "files": {"a.py": hashlib.sha256(b"a").hexdigest()}}
+        os.makedirs(os.path.join(d, "third_party/p/__pycache__"))
+        for name in ("a.py", "__pycache__/a.pyc"):
+            open(os.path.join(d, "third_party/p", name), "w").write("a")
+        assert check_packages(d, {"packages": [pkg]}) == []
+        assert report(d, {"packages": [pkg]}, [], [("p", "CVE-Z", "1.3", "s")], quiet=True) == ["p 1.2.0: CVE-Z fixed in 1.3: s"]
+        open(os.path.join(d, "third_party/p/a.py"), "a").write("x")
+        open(os.path.join(d, "third_party/p/b.py"), "w").write("b")
+        errs = check_packages(d, {"packages": [dict(pkg, version="x", files={**pkg["files"], "c.py": "0" * 64})]})
+        assert len(errs) == 4 and [w for w in ("version", "b.py", "a.py has", "c.py is missing") if not any(w in e for e in errs)] == [], errs
+        open(c, "w").write("busybox\tCVE-X\t1.37.0\tsample\ncrate:a\tCVE-Y\t1.0.0\tfixed here\nbad line\n"
+                           "crate:a\tRUSTSEC-2026-0001\t0.9.0,1.0.1\taccepted\n"
+                           "check\tbusybox\t1.36.1\t2026-01-01\tNVD\ncheck\tcrate:a\t1.0.0\t2025-09-01\tRustSec\n"
+                           "check\tcrate:z\t1.0.0\t2026-01-01\tRustSec\ncheck\tx\t1\t26-1-1\tbad\ncheck\ty\t1\t2026-01-01\t \n")
+        rows, errs = parse_cves(c)
+        assert len(rows) == 3 and len(errs) == 1, (rows, errs)
+        checks, errs = parse_checks(c)
+        assert len(checks) == 3 and len(errs) == 2, (checks, errs)
+        man = {"trees": [{"name": "busybox", "version": "1.36.1", "commit": "0" * 40, "pinned": "2026-01-01", "upstream": "u"},
+                         {"name": "relibc", "version": None, "commit": "ab" * 20, "pinned": "2026-01-01", "upstream": "u"}]}
+        comps = components(man, [("a", "1.0.0")])
+        assert comps == [("busybox", "1.36.1"), ("relibc", "abababababab"), ("crate:a", "1.0.0")], comps
+        found = report(d, man, [("a", "1.0.0")], rows, quiet=True)
+        assert found == ["busybox 1.36.1: CVE-X fixed in 1.37.0: sample",
+                         "crate:a 1.0.0: RUSTSEC-2026-0001 fixed in 0.9.0,1.0.1: accepted"], found
+        ages = check_ages(comps, checks, datetime.date(2026, 3, 1))
+        assert ages == ["relibc abababababab: no CVE check recorded (add a `check` row to known_cves.tsv)",
+                        "crate:a 1.0.0: CVE check of 2025-09-01 is 181 days old (limit 90)",
+                        "crate:z 1.0.0: CVE check of a version that is not pinned"], ages
+        bb = [("busybox", "1.36.1")]
+        one = {bb[0]: checks[bb[0]]}
+        assert check_ages(bb, one, datetime.date(2026, 4, 1)) == [], "day 90 refused"
+        assert check_ages(bb, one, datetime.date(2026, 4, 2)), "canary: day 91 accepted"
+        assert check_ages(bb, one, datetime.date(2025, 12, 31)), "canary: future check accepted"
+        assert check_ages([("busybox", "1.37.0")], one, datetime.date(2026, 1, 2)), "canary: a bump keeps the old check"
+        open(os.path.join(d, "deny.toml"), "w").write('[advisories]\nignore = [\n  { id = "RUSTSEC-2026-0001", reason = "r" },\n]\n')
+        assert deny_ignores(d) == {"RUSTSEC-2026-0001"}
     print("third_party_versions self-test ok")
 
 

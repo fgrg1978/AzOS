@@ -35,7 +35,26 @@ pub(crate) fn note_entry_satp(cpu: usize) {
     let _ = cpu;
 }
 
+/// Hart ids the boot left out, `+ 1`; 0 ends the list.
+static DROPPED: [AtomicUsize; crate::MAX_HARTS] = [const { AtomicUsize::new(0) }; crate::MAX_HARTS];
+
+/// Boot hart, while the console is up and the decision log is not.
+pub(crate) fn note_dropped_harts(harts: &[u64]) {
+    for (slot, &hart) in DROPPED.iter().zip(harts) {
+        azos_records::kerr!("[SMP] hart {} refused: its device-tree ISA lacks an extension this kernel requires: it stays offline", hart);
+        slot.store(hart as usize + 1, Ordering::Relaxed);
+    }
+}
+
+/// Refused from the device tree, never started. Such a hart has no CPU number, so its id is the value.
+fn record_dropped_harts() {
+    for hart in DROPPED.iter().map(|s| s.load(Ordering::Relaxed)).take_while(|&h| h != 0) {
+        azos_decision::numbers::record_cpu_refused(azos_decision::Verdict::Refuse, u32::MAX, azos_decision::numbers::CpuFact::NeverStarted, 0, hart as u64 - 1);
+    }
+}
+
 pub(crate) fn wake_secondaries(num_cpus: usize) {
+    record_dropped_harts();
 
     azos_console::uart::enable_smp_lock();
     kprintln!("[SMP] UART lock enabled");

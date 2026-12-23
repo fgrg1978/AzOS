@@ -29,6 +29,7 @@ set -euo pipefail
 isa="${1:-}"
 case "$isa" in riscv64|x86_64) ;; *) echo "usage: $0 <riscv64|x86_64> [outdir]" >&2; exit 2 ;; esac
 here="$(cd "$(dirname "$0")/../../.." && pwd)"
+. "$here/tools/lib/kconfiglib.sh"
 cd "$here"
 export AZOS_OUT="${AZOS_OUT:-$(python3 tools/lib/out_dir.py)}"
 out="${2:-$AZOS_OUT/build/netboot-$isa}"

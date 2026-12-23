@@ -19,7 +19,31 @@ nothing leaves its mtime alone and cargo does not recompile the kernel.
 import hashlib
 import os
 import re
+import struct
 import sys
+
+
+def image_layout(name, image):
+    """Resident address span (including BSS) and the main thread's stack request."""
+    if image[:6] != b"\x7fELF\x02\x01" or len(image) < 64:
+        raise ValueError(f"{name}: expected little-endian ELF64")
+    off, = struct.unpack_from("<Q", image, 32)
+    stride, count = struct.unpack_from("<HH", image, 54)
+    if stride < 56 or off + stride * count > len(image):
+        raise ValueError(f"{name}: incomplete program header table")
+    loads = []
+    stack = 0
+    for i in range(count):
+        kind, _, _, va, _, _, size, _ = struct.unpack_from("<IIQQQQQQ", image, off + i * stride)
+        if kind == 1 and size:
+            if va + size >= 1 << 64:
+                raise ValueError(f"{name}: overflowing PT_LOAD")
+            loads.append((va, va + size))
+        elif kind == 0x6474e551:
+            stack = max(stack, size)
+    if not loads:
+        raise ValueError(f"{name}: no resident segments")
+    return min(lo for lo, _ in loads), max(hi for _, hi in loads), stack
 
 
 def check(table_path, pairs):
@@ -56,11 +80,10 @@ def main(argv):
         check(argv[2], argv[3:])
     # `--const NAME` names the table (default IMAGE_SHA256) and
     # `--skip-missing` leaves out a NAME=path whose file was not built: the
-    # third-party table (`$AZOS_OUT/build/thirdparty_hashes.rs`) lists BusyBox only when
-    # `make busybox` has built it, and is an empty table otherwise.
+    # third-party table (`$AZOS_OUT/build/thirdparty_hashes.rs`) lists a program only when
+    # its own make target has built it, and is an empty table otherwise.
     const = "IMAGE_SHA256"
     skip_missing = False
-    sysimage = None
     while len(argv) > 1 and argv[1].startswith("--"):
         if argv[1] == "--const" and len(argv) > 2:
             const = argv[2]
@@ -73,14 +96,19 @@ def main(argv):
     if len(argv) < 2:
         sys.exit("usage: image_hashes.py [--const NAME] [--skip-missing] <out.rs> [NAME=path.elf ...]")
     out = argv[1]
-    # `--sysimage=PATH` (Kconfig SHARED_SYSIMAGE) follows the pairs.
-    for a in argv[2:]:
-        if a.startswith("--sysimage="):
-            sysimage = a.split("=", 1)[1]
-    argv = [a for a in argv if not a.startswith("--sysimage=")]
+    paths = {}
+    pairs = []
+    for arg in argv[2:]:
+        key, sep, value = arg.partition("=")
+        if key in ("--sysimage", "--runtime") and sep:
+            paths[key] = value
+        else:
+            pairs.append(arg)
+    sysimage = paths.get("--sysimage")
+    layouts = {}
     rows = []
     seen = set()
-    for pair in argv[2:]:
+    for pair in pairs:
         name, sep, path = pair.partition("=")
         if not sep or not name or not path:
             sys.exit(f"image_hashes.py: expected NAME=path, got {pair!r}")
@@ -89,8 +117,13 @@ def main(argv):
         seen.add(name)
         if skip_missing and not os.path.isfile(path):
             continue
-        with open(path, "rb") as f:
-            digest = hashlib.sha256(f.read()).digest()
+        try:
+            with open(path, "rb") as f:
+                image = f.read()
+        except FileNotFoundError:
+            sys.exit(f"image_hashes.py: missing {name} ({path})")
+        digest = hashlib.sha256(image).digest()
+        layouts[name] = (image_layout(name, image), len(image))
         rows.append((name, path, digest))
 
     lines = [
@@ -109,7 +142,23 @@ def main(argv):
     # The sealed system image (Kconfig SHARED_SYSIMAGE, `--sysimage=`): its
     # digest is never a program's, so it is a constant of its own, which the
     # kernel compares SYSIMG.ELF with at boot. Every image table carries it.
+    lines.append("#[allow(dead_code)]")
+    lines.append("pub const fn image_layout(name: &[u8]) -> Option<((u64, u64, u64), u64)> {")
+    lines.append("    match name {")
+    for name, layout in layouts.items():
+        lines.append(f'        b"{name}" => Some({layout}),')
+    lines.extend(["        _ => None,", "    }", "}"])
     if const == "IMAGE_SHA256":
+        for key, symbol in [("--runtime", "RUNTIME_LAYOUT"), ("--sysimage", "SHARED_LAYOUT")]:
+            value = "None"
+            if key in paths:
+                with open(paths[key], "rb") as f:
+                    value = f"Some({image_layout(paths[key], f.read())})"
+            lines.append("#[allow(dead_code)]")
+            lines.append(f"pub const {symbol}: Option<(u64, u64, u64)> = {value};")
+        layout = layouts["COMPMGR.ELF"][0] if "COMPMGR.ELF" in layouts else None
+        value = f"Some({layout})" if layout is not None else "None"
+        lines.append(f"pub const COMPMGR_LAYOUT: Option<(u64, u64, u64)> = {value};")
         lines.append("/// SHA-256 of SYSIMG.ELF, the sealed system image; `None` without one.")
         lines.append("#[allow(dead_code)] // read only by a `sysimage` kernel")
         if sysimage:

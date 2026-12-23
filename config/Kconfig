@@ -108,6 +108,7 @@ menu "Network services"
 source "kernel/src/tasks/Kconfig.ntp"
 source "userspace/services/zenohd/Kconfig.zenoh"
 source "userspace/services/ptpd/Kconfig.ptpd"
+source "userspace/services/ntpd/Kconfig.ntpd"
 source "userspace/services/mcpd/Kconfig.mcp"
 source "userspace/services/sshd/Kconfig.sshd"
 endmenu # Network services
@@ -208,6 +209,10 @@ endmenu # Logging, tracing and inspection
 menu "Security auditors"
 source "userspace/services/audref/Kconfig.audit"
 endmenu # Security auditors
+
+menu "Pressure service"
+source "userspace/services/pressd/Kconfig.pressd"
+endmenu # Pressure service
 
 menu "Lock dependency checker"
 source "crates/core/sync/Kconfig.lockdep"

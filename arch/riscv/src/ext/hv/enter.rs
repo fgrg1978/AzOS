@@ -40,7 +40,10 @@ const _: () = assert!(offset_of!(GuestFrame, gpr) == 0);
 const _: () = assert!(OFF_SEPC == 32 * 8 && size_of::<GuestFrame>() == 40 * 8);
 
 /// `sstatus.SPP`: privilege `sret` returns to. With `hstatus.SPV`, 1 is VS and 0 is VU.
-const SSTATUS_SPP: u64 = 1 << 8;
+pub const SSTATUS_SPP: u64 = 1 << 8;
+/// The same bits in `vsstatus`: interrupts on, and what they were before a trap.
+pub const SSTATUS_SIE: u64 = 1 << 1;
+pub const SSTATUS_SPIE: u64 = 1 << 5;
 
 /// VS when `vs` is set, otherwise VU. `SPIE` and `SIE` are clear.
 pub const fn entry_sstatus(vs: bool) -> u64 {

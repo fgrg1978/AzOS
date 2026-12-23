@@ -22,6 +22,7 @@
 set -u
 defc="${1:?defconfig name}"; image="${2:?lazy image}"; mode="${3:?on|off}"; secs="${4:-90}"
 root="$(cd "$(dirname "$0")/../.." && pwd)"
+. "$root/tools/lib/kconfiglib.sh"
 out="${LAZY_START_OUT:-${AZOS_OUT:?AZOS_OUT}/lazy-start-$mode}"
 log="$out/boot.log"; cfg="$out/row.config"
 mkdir -p "$out"; unset CARGO_TARGET_DIR; cd "$root" || exit 1

@@ -7,17 +7,19 @@ use crate::job::{code, Completion, Job, JobError};
 use crate::ledger::Slice;
 
 /// Serve one popped slot. A past deadline or a worst case the slice cannot hold is refused before the device is touched.
-/// A job that ran longer than it declared is a timeout: the device is reset and its outcome is not trusted. `now_ns` is monotonic.
+/// A job that ran longer than it declared is a timeout: the device is reset, its outcome is not trusted, and the
+/// Domain's slice is charged the time it really took. A job declaring no worst case is refused. `now_ns` is monotonic.
 pub fn serve_one<B: Backend>(
     backend: &mut B,
     slice: &mut Slice,
+    max_dim: u32,
     arena: &mut [u8],
     slot: &[u64; crate::SLOT_WORDS],
     mut now_ns: impl FnMut() -> u64,
 ) -> Completion {
     let fail = |tag, e: JobError| Completion { tag, code: e.code(), latency_us: 0, charged_us: 0 };
     let Some(job) = Job::from_slot(slot) else { return fail(slot[0], JobError::BadArgument) };
-    let ext = match job.check(arena.len() as u64) {
+    let ext = match job.check(arena.len() as u64, max_dim) {
         Ok(e) if backend.supports(job.op) => e,
         Ok(_) => return fail(job.tag, JobError::Unsupported),
         Err(e) => return fail(job.tag, e),
@@ -41,7 +43,9 @@ pub fn serve_one<B: Backend>(
             e.code()
         }
     };
-    let charged_us = if over { charged } else { used_us.min(charged) };
-    slice.refund(charged - charged_us);
-    Completion { tag: job.tag, code: outcome, latency_us: used_us, charged_us }
+    match used_us.checked_sub(charged) {
+        Some(extra) => slice.overcharge(extra),
+        None => slice.refund(charged - used_us),
+    }
+    Completion { tag: job.tag, code: outcome, latency_us: used_us, charged_us: used_us }
 }

@@ -35,6 +35,9 @@ pub use azos_abi::ipc_msg::MsgDesc;
 pub use engine::{Call, Rpc, Started};
 pub use policy::{Policy, Service};
 pub use session::State;
+pub use wire::CAVEATS_MAX;
+
+const _: () = assert!(CAVEATS_MAX == azos_abi::cap::caveat::CAVEATS_MAX);
 
 /// Non-zero node id, as the topology's `[peer.NAME]` lists it.
 pub type NodeId = u32;
@@ -129,22 +132,22 @@ pub trait Host {
     /// One console line.
     fn log(&mut self, line: &[u8]);
     /// Handle this task holds for the endpoint at pool `index` (an `export` line). `None` if it holds none.
-    fn endpoint(&mut self, index: u32) -> Option<u32>;
+    fn endpoint(&mut self, index: u32) -> Option<azos_abi::cap::HandleWord>;
     /// `ENDPOINT_DERIVE` from unbadged `ep`. `expiry_ns` is absolute on this clock, 0 for none.
-    /// At most [`wire::CAVEATS_MAX`] caveats past the source's, and never looser than `ep`.
-    fn derive(&mut self, ep: u32, rights: u16, badge: u32, expiry_ns: u64, caveats: &[wire::Caveat]) -> Result<u32, i64>;
+    /// At most [`azos_abi::cap::caveat::CAVEATS_PER_DERIVE_MAX`] caveats past the source's, and never looser than `ep`.
+    fn derive(&mut self, ep: azos_abi::cap::HandleWord, rights: u16, badge: u32, expiry_ns: u64, caveats: &[wire::Caveat]) -> Result<azos_abi::cap::HandleWord, i64>;
     /// Close `h` and everything derived from it (`SYS_CAP_CLOSE`).
-    fn close(&mut self, h: u32);
+    fn close(&mut self, h: azos_abi::cap::HandleWord);
     /// Call local endpoint `ep` with `msg`. The reply overwrites `msg`.
     /// 0 if it answered, otherwise the kernel's negative code.
-    fn call(&mut self, ep: u32, msg: &mut MsgDesc) -> i64;
+    fn call(&mut self, ep: azos_abi::cap::HandleWord, msg: &mut MsgDesc) -> i64;
     /// Size of memory object `h`, in bytes. `None` when `h` is not a memory object.
-    fn mo_size(&mut self, h: u32) -> Option<usize>;
+    fn mo_size(&mut self, h: azos_abi::cap::HandleWord) -> Option<usize>;
     /// Copy memory object `h` into `out`, at most `out.len()` bytes. How many were copied.
-    fn mo_read(&mut self, h: u32, out: &mut [u8]) -> Option<usize>;
+    fn mo_read(&mut self, h: azos_abi::cap::HandleWord, out: &mut [u8]) -> Option<usize>;
     /// Memory object holding `data`, zero-filled out to whole pages, with read, write, and `DUP`.
     /// The handle belongs to the server.
-    fn mo_create(&mut self, data: &[u8]) -> Result<u32, i64>;
+    fn mo_create(&mut self, data: &[u8]) -> Result<azos_abi::cap::HandleWord, i64>;
     /// This image's static key ([`keys::NodeDh`]) as a handle. `None` means the node neither dials nor answers.
     fn static_dh(&mut self) -> Option<Self::Dh>;
     /// Fill `out` from the kernel's entropy. `false` means no handshake starts.

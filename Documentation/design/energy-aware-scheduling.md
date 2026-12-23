@@ -196,7 +196,7 @@ asks `eas_place` first and falls back to `find_best_cpu` when it answers
 `None`.
 
 The pass applies only to fair-class tasks that are not pinned. Real-time and
-deadline tasks, pinned tasks, isolated CPUs and CPUs holding real-time state
+deadline tasks, pinned tasks, isolated CPUs and CPUs in the band
 are never chosen or judged; they keep the load-based placement and its
 liveness rule.
 

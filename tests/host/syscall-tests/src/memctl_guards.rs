@@ -7,7 +7,7 @@
 //
 // Included inside `mod handlers { .. }` like `net_guards.rs`.
 
-use super::harness::serial;
+use super::harness::{serial, UserHandle};
 use azos_abi::cap::CapPerms;
 use azos_devif::memctl::VolatileMem;
 use azos_devif::{outcome, Cap as WireCap, MemCtl, Out};
@@ -56,8 +56,8 @@ fn object(volatile: bool) -> (Cap<Shm>, u32) {
     (cap, r)
 }
 
-fn wire(cap: Cap<Shm>) -> WireCap<VolatileMem> {
-    WireCap::from_raw(cap.raw().0)
+fn wire(tid: u32, cap: Cap<Shm>) -> WireCap<VolatileMem> {
+    WireCap::from_raw(cap.raw().user_word(tid) as usize)
 }
 
 fn nobody_is_locked(_key: u32) -> bool {
@@ -73,8 +73,8 @@ fn both_ops_need_write_on_the_endpoint() {
     let _t = setup();
     let (cap, r) = object(true);
     for rights in [CapPerms::NONE, CapPerms::READ, CapPerms::EXEC] {
-        assert_eq!(server(OWNER, rights).set_volatile(wire(cap)), Out::err(outcome::DENIED), "set_volatile {rights:?}");
-        assert_eq!(server(OWNER, rights).set_nonvolatile(wire(cap)), Out::err(outcome::DENIED), "set_nonvolatile {rights:?}");
+        assert_eq!(server(OWNER, rights).set_volatile(wire(OWNER, cap)), Out::err(outcome::DENIED), "set_volatile {rights:?}");
+        assert_eq!(server(OWNER, rights).set_nonvolatile(wire(OWNER, cap)), Out::err(outcome::DENIED), "set_nonvolatile {rights:?}");
     }
     assert_eq!(memobj_describe_ref(r).unwrap().purge, PurgeState::Held);
 }
@@ -88,15 +88,15 @@ fn the_owner_toggles_and_is_told_when_the_object_was_purged() {
     let _t = setup();
     let (cap, r) = object(true);
     let s = &mut server(OWNER, CapPerms::WRITE);
-    assert_eq!(s.set_volatile(wire(cap)), Out::ok(false));
+    assert_eq!(s.set_volatile(wire(OWNER, cap)), Out::ok(false));
     assert_eq!(memobj_describe_ref(r).unwrap().purge, PurgeState::Volatile);
-    assert_eq!(s.set_nonvolatile(wire(cap)), Out::ok(false));
+    assert_eq!(s.set_nonvolatile(wire(OWNER, cap)), Out::ok(false));
     assert_eq!(memobj_describe_ref(r).unwrap().purge, PurgeState::Held);
 
-    assert_eq!(s.set_volatile(wire(cap)), Out::ok(false));
+    assert_eq!(s.set_volatile(wire(OWNER, cap)), Out::ok(false));
     assert_eq!(memobj_purge_volatile(8, nobody_is_locked), 1);
-    assert_eq!(s.set_nonvolatile(wire(cap)), Out::ok(true), "purged while volatile");
-    assert_eq!(s.set_volatile(wire(cap)), Out::ok(true));
+    assert_eq!(s.set_nonvolatile(wire(OWNER, cap)), Out::ok(true), "purged while volatile");
+    assert_eq!(s.set_volatile(wire(OWNER, cap)), Out::ok(true));
     assert_eq!(memobj_describe_ref(r).unwrap().purge, PurgeState::Purged);
 }
 
@@ -113,16 +113,16 @@ fn only_the_owner_of_a_volatile_object_may_toggle_it() {
     let (plain, _) = object(false);
     let (cap, r) = object(true);
     let owner = &mut server(OWNER, CapPerms::WRITE);
-    assert_eq!(owner.set_volatile(wire(plain)), Out::err(outcome::BAD_ARGUMENT), "created without the attribute");
+    assert_eq!(owner.set_volatile(wire(OWNER, plain)), Out::err(outcome::BAD_ARGUMENT), "created without the attribute");
     assert_eq!(owner.set_volatile(WireCap::from_raw(0x7777)), Out::err(outcome::BAD_ARGUMENT), "no such handle");
 
     // The sharer holds a reference and a capability of its own.
     let theirs = azos_caps::cap::objref::grant_packed::<Shm>(SHARER, CapPerms::RW, r).expect("mint");
     memobj_acquire_ref(SHARER, r).expect("share");
     let sharer = &mut server(SHARER, CapPerms::WRITE);
-    assert_eq!(sharer.set_volatile(wire(theirs)), Out::err(outcome::DENIED));
+    assert_eq!(sharer.set_volatile(wire(SHARER, theirs)), Out::err(outcome::DENIED));
     assert_eq!(memobj_describe_ref(r).unwrap().purge, PurgeState::Held, "droppable under its owner");
-    assert_eq!(owner.set_volatile(wire(cap)), Out::ok(false));
+    assert_eq!(owner.set_volatile(wire(OWNER, cap)), Out::ok(false));
 }
 
 /// **The map of a purged object says so.** `SYS_MO_MAP` on the capability of an
@@ -137,7 +137,7 @@ fn the_map_of_a_purged_object_answers_epurged() {
     let _t = setup();
     let (cap, _) = object(true);
     let s = &mut server(OWNER, CapPerms::WRITE);
-    assert_eq!(s.set_volatile(wire(cap)), Out::ok(false));
+    assert_eq!(s.set_volatile(wire(OWNER, cap)), Out::ok(false));
     assert_eq!(memobj_purge_volatile(8, nobody_is_locked), 1);
-    assert_eq!(crate::ipc_handlers::sys_shm_map_typed(u64::from(cap.raw().0), 0), Status::Purged.to_syscall_ret());
+    assert_eq!(crate::ipc_handlers::sys_shm_map_typed(cap.raw().user_word(OWNER), 0), Status::Purged.to_syscall_ret());
 }

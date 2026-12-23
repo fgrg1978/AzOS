@@ -109,7 +109,7 @@ config SCHED_TIMER_WAKES_PER_IRQ
 # ---------------------------------------------------------------------------
 config QOS_TIMER_TOLERANCE
     bool "QoS timer tolerance: a task's QoS tier lets its timers fire late and share wake-ups"
-    default y if PRESET_DESKTOP || PRESET_IOT_HMI || PRESET_WEARABLE || \
+    default y if PRESET_DESKTOP || PRESET_SERVER || PRESET_IOT_HMI || PRESET_WEARABLE || \
                  PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE
     default n
     help
@@ -139,7 +139,7 @@ config QOS_TIMER_TOLERANCE
       against the window first), and RAM per task slot (the slack the slot's
       entry carries). Off: every timer fires at its deadline.
 
-      Default on for the desktop, IoT/HMI and wearable presets (every
+      Default on for the desktop, server, IoT/HMI and wearable presets (every
       eligible task) and, with the option below, for the robot, industrial
       and automotive presets (only the rows that opt in).
 
@@ -161,6 +161,7 @@ config QOS_TIMER_TOLERANCE_ROWS_ONLY
 config QOS_SLACK_DEFAULT_US
     int "Timer slack of QOS_DEFAULT, the hint every task starts with (us)"
     range 0 1000000
+    default 50 if PRESET_DESKTOP || PRESET_SERVER
     default 0
     help
       How late a timer of a task that never set a QoS hint may fire (see
@@ -169,6 +170,12 @@ config QOS_SLACK_DEFAULT_US
       everything that has not asked for latency; a value near the scheduler
       tick (1 / SCHED_HZ) is where coalescing starts to pay. Ignored
       without QOS_TIMER_TOLERANCE.
+
+      50 us on the desktop and server presets: a fair task that said
+      nothing wakes up to 50 us after its deadline (the default Linux gives
+      every normal task); the cost is that much latency on a timer of a
+      task with no hint. A stop, deadline or real-time task keeps exact
+      timers whatever this is. The other presets keep 0.
       Surfaces as `azos_limits::QOS_SLACK_DEFAULT_US`.
 
 config QOS_SLACK_LATENCY_US
@@ -218,6 +225,25 @@ config SCHED_O1_PLACEMENT
       field the score depends on, instead of scanning MAX_TASKS. Off: the
       scan, and no histogram to maintain. The maintenance is paid on every
       block and wake, the saving on machines with more than one hart online.
+
+config SCHED_WAKE_SCAN
+    int "Fair wake placement: CPUs looked at"
+    range 0 64
+    default 8
+    help
+      A fair task that wakes goes back to the CPU it last ran on when that
+      CPU is idle, else to the first idle CPU of the same last-level cache,
+      else to the least loaded of the CPUs looked at
+      (crates/core/sched/src/wake_place.rs). This is how many are looked at,
+      the previous one included: each look reads lines another CPU keeps
+      writing, so the cost of a wake does not grow with the machine. The load
+      is what runs or waits there now; tasks asleep do not count. Balancing
+      (SCHED_BALANCE) covers what a short look misses.
+
+      0: every fair wake asks for the CPU where the fewest resident tasks
+      outrank it, over all CPUs (`find_best_cpu`), as real-time wakes, new
+      tasks and machines whose CPUs differ in capacity always do.
+      Surfaces as `azos_limits::SCHED_WAKE_SCAN`.
 
 config SCHED_IPC_AFFINITY
     # cargo-feature: sched-ipc-affinity
@@ -329,6 +355,139 @@ config IRQ_MSI_SLOTS
       (msi-vector, why 2). Each slot keeps at most IRQ_MSI_PER_SLOT vectors,
       8 bytes each, beside its count.
 
+config IRQ_LINES_MAX
+    int "Wired interrupt lines the kernel tracks for ring 3 (ceiling)"
+    range 64 1024
+    default 256
+    help
+      The size of the ring-3 line tables of crates/core/irq/src/user_irq.rs:
+      ownership, trigger, route and first delivery, 4 bytes per line plus a
+      few bits. The controller's own count, found at boot (the PLIC and APLIC
+      source count, the IOAPIC pins from the MADT), bounds what ring 3 may
+      bind below this. A line at or past this ceiling is refused to ring 3,
+      whatever the controller implements. Raise it with PLIC_MAX_SOURCES.
+
+config IRQ_MSI_IDS_MAX
+    int "IMSIC identities the kernel tracks per hart (ceiling)"
+    range 64 2048
+    default 256
+    help
+      The size of the per-hart tables of the identities asked of another
+      hart's IMSIC file (crates/core/irq/src/msi_pending.rs), and of the
+      delivery counters: 16 bytes per hart for every 64 identities. The
+      IMSIC's own count (riscv,num-ids, 2047 at most) bounds what is used
+      below this. An identity at or past this ceiling is never handed to a
+      ring-3 handler or enabled in another hart's file, so a controller with
+      more wired sources than this has no ring-3 MSI window until it is
+      raised. Read only on riscv64 with the AIA.
+
+config IRQ_DESC_MAX
+    int "Interrupt descriptors (hardware interrupt numbers the kernel dispatches)"
+    range 32 4096
+    default 256  if ARCH_X86_64 && (HWCLASS_EMBEDDED || HWCLASS_SBC)
+    default 64   if HWCLASS_EMBEDDED
+    default 128  if HWCLASS_SBC
+    default 256  if HWCLASS_DESKTOP
+    default 1024 if HWCLASS_SERVER
+    default 256
+    help
+      The size of the interrupt descriptor table of crates/core/irq/src/desc.rs,
+      indexed by hardware interrupt number: the owner, port, route, budget state
+      and counters of each line or message-signalled identity, 56 bytes each. The
+      interrupt path reads it without a lock. A number at or past this size has
+      no descriptor, and an interrupt on it is counted as spurious. Size it above
+      the highest line or identity a device on the board raises. On x86_64 a
+      message vector is its own number, so the table covers every vector below
+      0xE0 (the build refuses a smaller one). On aarch64 the
+      LPIs have IRQ_MSI_IDS_MAX more descriptors past these, indexed by their
+      distance from INTID 8192.
+
+config IRQ_MODERATION
+    bool "Adaptive interrupt moderation"
+    default n if RT_HARD || RT_MIXED
+    default y
+    help
+      A busy device waits for several events before it interrupts, and a
+      quiet one for none: one controller (crates/core/irq/src/moderation.rs)
+      measures the rate and gives the driver a count that arrives within
+      IRQ_MODERATION_US. First user: the virtio NIC's receive queue where the
+      device takes VIRTIO_F_EVENT_IDX (NET_VIRTIO_EVENT_IDX). Never applied
+      in a boot whose signed topology has real-time rows. Off, every event
+      that finds interrupts armed raises one.
+
+config IRQ_MODERATION_US
+    int "Longest an event waits for its interrupt (us)"
+    range 10 2000
+    default 100
+    help
+      The latency bound of IRQ_MODERATION: the count a device waits for
+      adapts, this time does not. Only read with IRQ_MODERATION.
+
+config IRQ_MANAGED_VECTORS
+    int "Queue vectors kept on their queue's CPU"
+    range 1 64
+    default 16
+    help
+      A device with one queue per CPU (NVMe, NVME_QUEUES) has one message
+      vector per queue. The kernel keeps each on its queue's CPU, takes it
+      off a CPU that goes offline and off the topology's [sched] isolcpus,
+      and brings it home when the CPU returns. A vector past this many stays
+      where it was prepared, isolated CPU or not, with a line at boot.
+
+config IRQ_INTX_SHARE
+    bool "Shared legacy interrupt lines for ring-3 drivers (kernel-mediated)"
+    default y if SECURITY_GENERAL
+    help
+      Let ring-3 drivers whose rows hold an irqs.<selector> grant for a PCI
+      function take one legacy (INTx) line together. The kernel reads each function's PCI 2.3 Interrupt
+      Status on every interrupt and delivers only to the owner of the function
+      that raised it, silences that function with Interrupt Disable until the
+      owner answers, and takes the line from a driver that answers without a
+      delivery. A function that cannot be read or silenced is refused. Off,
+      a line has one owner: the default for Hardened and above, where one
+      storming function would cost the other latency even mediated.
+
+config IRQ_INTX_LINES
+    int "Shared legacy lines at once"
+    range 1 32
+    default 4
+    help
+      Lines the mediator holds sharers for at the same time.
+
+config IRQ_INTX_SHARERS
+    int "Sharers per shared line"
+    range 2 8
+    default 4
+    help
+      Ring-3 drivers on one line.
+
+config IRQ_INTX_BUDGET
+    int "Deliveries per sharer between two replenishments"
+    range 1 65536
+    default 64
+    help
+      A sharer past its budget is silenced at its own function until the
+      next replenishment (the budget timer); the other sharers keep their
+      deliveries and the line stays unmasked.
+
+config IRQ_INTX_WINDOW_MS
+    int "Budget window of a shared line (ms)"
+    range 1 1000
+    default 10
+    help
+      Each sharer of a legacy line gets IRQ_INTX_BUDGET deliveries per window.
+      A sharer past it is silenced at its own function until the next window.
+
+config IRQ_INTX_UNCLAIMED
+    int "Interrupts in a row that no sharer raised before the line is masked"
+    range 1 4096
+    default 64
+    help
+      A shared line that interrupts with no function's Interrupt Status set
+      is a device nobody mediates (or a broken one): after this many in a
+      row the kernel masks the line. The next budget window opens it once
+      more, so a stuck line costs one interrupt per window.
+
 config IRQ_THREADED
     bool "Interrupts as scheduled objects: the handler runs on a hard reservation"
     depends on SCHED_CLASS_DL
@@ -348,10 +507,13 @@ config IRQ_THREADED
       The kernel's own lines (the console UART, the virtio devices) keep a
       minimal top half (mask, complete, notify) and run their bottom halves
       in one kernel thread on the boot CPU, on a reservation of its own
-      (IRQ_THREAD_PRIORITY, IRQ_THREAD_BUDGET_PCT, IRQ_THREAD_PERIOD_US). The
-      timer keeps its top half. The thread's lines are riscv64's and aarch64's: x86_64's IOAPIC
-      loses an edge that arrives while an entry is masked, so its kernel
-      lines stay in the interrupt handler.
+      (IRQ_THREAD_PRIORITY, IRQ_THREAD_BUDGET_PCT, IRQ_THREAD_PERIOD_US), or,
+      for a class of device an [irq_thread.CLASS] row of the topology names,
+      in a thread of its own on that row's CPU, priority and share
+      (IRQ_THREADS_MAX). The timer keeps its top half. An edge line of
+      x86_64's IOAPIC, which loses an edge that arrives while its entry is
+      masked, stays open while its thread serves it and is masked only at a
+      second edge, which the thread's acknowledgement raises again.
 
       A message-signalled interrupt (an `msi.<k>` slot of a topology row) is
       delivered to ring 3 where the platform has it (x86_64, riscv64 with
@@ -361,6 +523,31 @@ config IRQ_THREADED
       Off: the bind takes any task, nothing is budgeted, the kernel's lines
       run whole in the interrupt handler, and none of this code runs.
       Default on for the hard and mixed real-time classes.
+
+config IRQ_TIME_CHARGE
+    bool "Interrupt time is paid by the task that serves the line"
+    default y if IRQ_THREADED
+    help
+      The clock is read when an interrupt begins and when it ends. The task
+      it interrupted is not charged for that time, neither its reservation,
+      nor its declared budget, nor its fair share; the task that bound the
+      line is, out of its own reservation on that CPU, so a storm throttles
+      its handler and has its lines masked. The time is also counted per
+      Domain (metrics/interrupts in the admin inspection region). Off, the
+      interrupted task pays and nothing is counted. Costs two clock reads
+      per interrupt; on where the handlers run on reservations.
+
+config IRQ_THREADS_MAX
+    int "Kernel interrupt threads"
+    range 1 8
+    default 4
+    help
+      The kernel threads that may serve the kernel's own lines, with
+      IRQ_THREADED: the shared one and one for each [irq_thread.CLASS] row of
+      the signed topology (console, disk, net, input, sound), so a disk's
+      line does not wait behind the network's. A topology with more rows than
+      this leaves is refused. 1 keeps every line on the shared thread. Each
+      thread costs a task slot and a stack only when a row asks for it.
 
 config IRQ_THREAD_PRIORITY
     int "IRQ thread: priority"
@@ -444,10 +631,39 @@ config FAIR_SLICE_US
       The run a fair task asks for before its virtual deadline (Linux's
       base_slice is 0.75 ms x (1 + log2 ncpus)). Longer: fewer switches among
       CPU-bound tasks; shorter: a woken task is served sooner. The timer tick
-      (1 / SCHED_HZ) is the preemption point, so a slice below it only moves
-      deadlines. Per task it will come from the QoS class (the `qos_id` hook
-      in `fairq::params`, not wired).
+      (1 / SCHED_HZ) is the preemption point unless SCHED_FAIR_SLICE_TIMER is
+      on: without it a slice below the tick only moves deadlines. This is the
+      slice of a task with no QoS hint.
       Surfaces as `azos_limits::FAIR_SLICE_US`.
+
+config FAIR_SLICE_LATENCY_US
+    int "Fair class: slice of a task that hinted QOS_LATENCY (us)"
+    range 100 100000
+    default 1000
+    help
+      The hint (`SCHEDCTL_HINT_QOS`) needs no warrant because it changes the
+      slice alone: a shorter one is an earlier virtual deadline, and it lets
+      the task take the CPU from one with a longer slice when it wakes. Its
+      share of the CPU is still its priority's weight. The floor of the range
+      bounds the switches a task can cause this way.
+      Surfaces as `azos_limits::FAIR_SLICE_LATENCY_US`.
+
+config FAIR_SLICE_THROUGHPUT_US
+    int "Fair class: slice of a task that hinted QOS_THROUGHPUT (us)"
+    range 100 100000
+    default 6000
+    help
+      Longer runs and fewer switches for a batch job, served later.
+      Surfaces as `azos_limits::FAIR_SLICE_THROUGHPUT_US`.
+
+config FAIR_SLICE_BACKGROUND_US
+    int "Fair class: slice of a task that hinted QOS_BACKGROUND (us)"
+    range 100 100000
+    default 12000
+    help
+      Housekeeping nobody waits for: anything with a shorter slice takes the
+      CPU from it when it wakes and is owed it.
+      Surfaces as `azos_limits::FAIR_SLICE_BACKGROUND_US`.
 
 config WAIT_SLICE_US
     int "Bounded sleeps: longest sleep without a wake (us)"
@@ -487,9 +703,10 @@ config SCHED_BALANCE
 
       Never moved: a pinned task (cpu_affinity >= 0), a reservation, a band
       task, the running task. Never a participant, as sender or receiver: a
-      CPU of the topology's `[sched] isolcpus`, and a CPU with real-time state
-      (a band task running or queued, an exhausted band window, an admitted
-      reservation). That is the whole of the robot
+      CPU of the topology's `[sched] isolcpus`, and a CPU with band work in hand
+      (a band task running or queued, an exhausted band window, a reservation
+      being charged). A CPU that only holds an admitted reservation stays in,
+      with its capacity cut by the density admitted on it. That is the whole of the robot
       preset's behaviour: it balances the general CPUs and leaves the real-time
       ones alone. The industrial and automotive presets turn it off: a task
       stays on the CPU its row put it on. Off, wake placement
@@ -532,6 +749,183 @@ config SCHED_BALANCE_SCAN
       visits. A queue longer than this is not searched to its end: the pass
       moves one of the first entries or none. Bounds the pass whatever
       MAX_TASKS is. Ignored without SCHED_BALANCE.
+
+config SCHED_DOMAIN_SHARE
+    bool "Fair class: CPU shares by Domain"
+    default n if HWCLASS_EMBEDDED
+    default y
+    help
+      A topology row's `cpu_weight` gives its Domain, and every Domain
+      beneath it that declares none, one share of each CPU: 100 weighs as one
+      task of the default priority, however many tasks the Domain runs. On
+      each CPU the Domain is one entity of the fair queue with a queue of its
+      own (crates/core/sched/src/eevdf_groups.rs), so its tasks waking or
+      sleeping touch one entity. The share is per CPU: a Domain that runs on
+      eight CPUs weighs on each of them. Real-time and deadline tasks are not
+      grouped, nor is a task somebody waits for (priority inheritance).
+
+      While no Domain declares a share the cost is one load per queue
+      operation. Off, a topology that says `cpu_weight` is refused and the
+      fair queue has one level.
+      Surfaces as `azos_limits::SCHED_DOMAIN_SHARE`.
+
+config SCHED_DOMAIN_SHARE_MAX
+    int "Fair class: Domains that may declare a CPU share at once"
+    range 1 64
+    default 16
+    help
+      The slots of declared shares, about 200 bytes each on every CPU. A
+      Domain that starts with a `cpu_weight` and finds none free runs its
+      tasks one by one and says so in the log. Ignored without
+      SCHED_DOMAIN_SHARE.
+      Surfaces as `azos_limits::SCHED_DOMAIN_SHARE_MAX`.
+
+config SCHED_DOMAIN_CAP_SLICE_US
+    int "Fair class: CPU time a CPU draws from a Domain's ceiling at once (us)"
+    range 500 100000
+    default 5000
+    help
+      A row's `cpu_max_us` in `cpu_period_us` bounds the CPU its Domain's
+      fair tasks get over all CPUs (a hard constant-bandwidth server,
+      crates/core/sched/src/domain_cbs.rs). Each CPU takes this much of the
+      budget at a time and gives back what it does not use, so the shared
+      budget is touched once per slice. Longer: fewer touches, and a CPU that
+      holds the last slice keeps the others waiting. A slice left at the end
+      of the period is worth nothing in the next. Ignored without
+      SCHED_DOMAIN_SHARE.
+      Surfaces as `azos_limits::SCHED_DOMAIN_CAP_SLICE_US`.
+
+config SCHED_PSI
+    bool "CPU pressure per Domain"
+    default y if HWCLASS_DESKTOP || HWCLASS_SERVER
+    default n
+    help
+      Each Domain counts how long some task of it was ready and not running
+      ("some": one or more waited, not the sum of the waits), how long a task
+      of it ran, and how long it was ready or running (what the "some" share
+      is taken of). The cell changes under the queue lock the enqueue, the
+      pick and the removal already hold, with interrupts off, for a few
+      instructions: CPUs contend for it only when they change the same Domain
+      at once. A kernel task reads the counters every SCHED_PSI_POLL_MS and tells
+      the Port a Domain bound with PORT_BIND (PORT_SRC_PRESSURE) when its
+      level changes, with a PORT_EVENT_PRESSURE_CPU event: the level (0
+      normal, 1 warning, 2 critical) in the source id and the per mille of
+      the window in the code. The 10, 60 and 300 second averages are the
+      pressure service's work, not the kernel's. There is no CPU "full":
+      a CPU always runs something.
+
+      Off: no cell, no clock read at the enqueue, the pick or the switch, and
+      PORT_SRC_PRESSURE needs MM_RECLAIM_COMPRESS as before.
+      Cost: RAM per task slot (MAX_TASKS), one clock read at an
+      enqueue, a removal and a switch.
+
+config SCHED_PSI_POLL_MS
+    int "CPU pressure window (ms)"
+    range 50 5000
+    default 500
+    help
+      How often the poll task looks at the counters. The window is the time
+      between two looks, and a level changes at most once per window.
+
+config SCHED_PSI_WARN_PERMILLE
+    int "CPU pressure warning mark (per mille of the Domain's busy time)"
+    range 1 1000
+    default 100
+    help
+      The share of the time a Domain was ready or running during which some
+      of its tasks waited for a CPU, from which the level is warning.
+
+config SCHED_PSI_CRIT_PERMILLE
+    int "CPU pressure critical mark (per mille of the Domain's busy time)"
+    range 1 1000
+    default 400
+    help
+      The same share, from which the level is critical. Not below the
+      warning mark.
+
+config SCHED_PSI_HYST_PERMILLE
+    int "CPU pressure hysteresis (per mille)"
+    range 0 500
+    default 30
+    help
+      A level is left only after the share is this far below the mark that
+      raised it.
+
+config SCHED_FAIR_WAKE_PREEMPT
+    bool "Fair class: a woken task may take the CPU from the running one"
+    default y
+    help
+      A fair task that wakes beside a running fair task asks, on the waking
+      CPU and under its queue lock, the rule the tick uses
+      (eevdf_core.rs fair_wake_preempts): it takes the CPU now when it is
+      eligible and the running task is not, or when its virtual deadline is
+      earlier. A task picked for a slice keeps the CPU until its virtual
+      runtime passes the deadline it was picked with, unless the waker has a
+      shorter slice. The tick and the doorbell of a wake from another CPU ask
+      the same function, so the protection holds on every path. Off, a fair
+      wake waits for the next tick as before, and the tick takes the earliest
+      deadline with no protection.
+
+      The default is on until a measurement says otherwise: it cuts the wake
+      latency of an interactive task beside a hog from up to one tick to the
+      wake itself, and costs a context switch for every wake that wins.
+      Surfaces as `azos_limits::SCHED_FAIR_WAKE_PREEMPT`.
+
+config SCHED_FAIR_SLICE_TIMER
+    bool "Fair class: a one-shot timer at the end of the slice"
+    default y if !HWCLASS_EMBEDDED
+    default n
+    help
+      When a fair task is dispatched with another fair task queued, the
+      timer is programmed for the end of its slice (the point its virtual
+      runtime reaches its deadline), so the two alternate by the slice
+      (FAIR_SLICE_US) and not by the tick (1 / SCHED_HZ). The same write
+      carries the real-time enforcement instant: a dispatch programs the
+      timer once, for the earlier of the two, and only when that is before
+      what is programmed. A task alone, or with only other classes beside
+      it, arms nothing, so an idle hart takes no extra wake-up. The
+      interrupt runs the tick's decision: the running task keeps the CPU
+      when the rule says so. SCHED_HZ is not raised.
+
+      Cost: one comparator write per dispatch with a fair competitor (a
+      TSC-deadline write on x86, a CSR on riscv64 with Sstc and an SBI call
+      without, CNTV_CVAL on aarch64). Off, fair tasks alternate at the
+      tick. Surfaces as `azos_limits::SCHED_FAIR_SLICE_TIMER`.
+
+config SCHED_IDLE_MONITOR_WAIT
+    bool "Idle CPUs wait on a word, so a wake is a store and not an interrupt"
+    default y
+    help
+      An idle CPU announces in a per-CPU word that it watches it, and waits
+      with the instruction that ends when another CPU stores there: `wrs.nto`
+      with Zawrs on riscv64, `WFE` on the exclusive monitor on aarch64,
+      `mwait` on x86_64. A wake then stores to the word and sends no
+      doorbell (crates/core/sched/src/idle_word.rs). Only in a state such a
+      store can end: every `mwait` state, and the shallow state on riscv64
+      and aarch64 (a firmware suspend is entered with the word at rest).
+
+      The instruction is used where the CPU reports it. On aarch64 not while
+      the timer's event stream is on. A CPU whose waits keep ending at once
+      with nobody asking (an emulator or a hypervisor that does not sleep in
+      the instruction) goes back to `wfi`/`hlt` and the doorbell for good, so
+      it never spins in idle. Off, idle is always `wfi`/`hlt` and every wake
+      of an idle CPU is an interrupt.
+
+      Power: the wait instruction may rest in a lighter state than `wfi` on
+      some cores; measure the board before leaving it on where energy matters
+      most. Surfaces as `azos_limits::SCHED_IDLE_MONITOR_WAIT`.
+
+config SCHED_IDLE_POLL_US
+    int "Idle CPUs poll for a wake this long before they sleep (us)"
+    range 0 1000
+    default 0
+    help
+      Before each idle wait the CPU polls its word for this many
+      microseconds, fully awake. A wake in that time costs neither an
+      interrupt nor the exit latency of an idle state, on every ISA and in a
+      guest. 0 does not poll. It burns power and heat on every idle entry, so
+      no preset turns it on; set it only from a measurement. Surfaces as
+      `azos_limits::SCHED_IDLE_POLL_US`.
 
 config SCHED_CORE
     bool "Core scheduling: SMT siblings run one Domain at a time"
@@ -693,8 +1087,8 @@ config SCHED_EAS
       Used only while no CPU is full (utilisation below 80% of the capacity
       of its domain's fastest OPP); otherwise, and for a task that fits no
       CPU, the load-based placement decides, as it does for every real-time
-      and deadline task, a pinned task, and a CPU that is isolated or holds
-      real-time state (none of them is chosen or judged). A machine with CPUs
+      and deadline task, a pinned task, and a CPU that is isolated or in the
+      band (none of them is chosen or judged). A machine with CPUs
       of one capacity, a model-less machine and mode `performance` run today's
       placement (invariant I4).
 

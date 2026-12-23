@@ -23,6 +23,23 @@ fn an_obstacle_outranks_the_companion() {
     assert_eq!(arbitrate(Layers::ALL, &i), Some(((80, 80), Winner::Remote)));
 }
 
+#[test]
+fn l1_limits_without_motion_authority() {
+    let mut i = Inputs { front_mm: Some(300), ml: Ml::Turn, ..at(1000) };
+    let decision = decide(Layers::ALL, &i);
+    assert_eq!(decision.limit, Some(TURN));
+    assert_eq!(decision.command, None);
+    i.ml = Ml::Missing;
+    let decision = decide(Layers::ALL, &i);
+    assert_eq!(decision.limit, Some((0, 0)));
+    assert_eq!(decision.command, None);
+    i.front_mm = Some(100);
+    i.ml = Ml::Stop;
+    assert_eq!(decide(Layers::ALL, &i).limit, Some((0, 0)));
+    let disabled = Layers { avoid: false, ..Layers::ALL };
+    assert_eq!(decide(disabled, &i).limit, None);
+}
+
 /// **Canary.** Compare the age with `<` against `at_ms` alone: the stale
 /// command still drives.
 #[test]
@@ -190,4 +207,23 @@ fn a_prediction_never_turns_a_spin_into_forward_motion() {
     let spin = Some(Remote { left: 100, right: -100, at_ms: 1_000 });
     let i = Inputs { front_mm: Some(500), remote: spin, session_up: true, predict: predicted(0, 0, 255, 1_000), ..at(1_000) };
     assert_eq!(arbitrate(Layers::ALL, &i), Some(((0, 0), Winner::Avoid)));
+}
+
+/// The companion is told whether its stop stopped the machine or brings a drone down.
+///
+/// Mutant `companion-told-stopped-in-air`.
+#[test]
+fn status_answers_the_companions_stop() {
+    use crate::companion_protocol as kernel;
+    use crate::wire::{status_frame, Mode, PAYLOAD_AT, STATUS_FRAME_SIZE};
+    use azos_devif::StopTaken;
+    assert_eq!(Mode::of_stop(StopTaken::NotTaken), None, "a stop nobody took is reported as done");
+    for (did, mode) in [(StopTaken::Stopped, kernel::STATUS_MODE_STOPPED), (StopTaken::Landing, kernel::STATUS_MODE_LANDING)] {
+        let mut f = [0u8; STATUS_FRAME_SIZE];
+        assert_eq!(status_frame(&mut f, Mode::of_stop(did).unwrap(), 7_000), kernel::STATUS_FRAME_SIZE);
+        let mut st = [0u8; kernel::STATUS_PAYLOAD_SIZE];
+        kernel::encode_status_packet(&mut st, mode, 0, 0, 7, 0xFF);
+        assert_eq!((f[2], &f[PAYLOAD_AT..PAYLOAD_AT + st.len()]), (kernel::PKT_STATUS, &st[..]), "{did:?}");
+    }
+    assert_eq!(Mode::Running as u8, kernel::STATUS_MODE_RUNNING);
 }

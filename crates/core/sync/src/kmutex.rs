@@ -11,6 +11,8 @@ use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use azos_arch::{SpinWait as _, ARCH};
+
 use crate::spinlock::SpinLock;
 use crate::waitgraph::{self, EdgeKind, PiAttr, PiWaiters, UnblockReason, WaitError};
 use crate::waitqueue::WaitQueue;
@@ -563,8 +565,9 @@ impl Core {
     /// Enter the wait graph behind `owner`, the word still being `w`. Only
     /// with the probes registered. Returns the waiter's
     /// graph id when it is enqueued (the caller unblocks after it wakes);
-    /// `None` when skipped or the owner left (the caller still sleeps on
-    /// the word: exclusion never depends on the graph). `Err`: the graph
+    /// `None` when skipped, the owner left or the task is queued elsewhere
+    /// (the caller still sleeps on the word: exclusion never depends on the
+    /// graph). `Err`: the graph
     /// refused the wait ([`WaitError::Deadlock`], [`WaitError::SelfOwned`]);
     /// it is already undone, the task is not queued.
     /// `queued`: the waiter is already in the graph from an earlier pass;
@@ -594,7 +597,7 @@ impl Core {
             }
             match waitgraph::block_prepare(id, &self.waiters) {
                 Ok(pb) => pb,
-                Err(WaitError::NoOwner) => return Ok(None),
+                Err(WaitError::NoOwner | WaitError::Queued) => return Ok(None),
                 Err(e) => return Err(e),
             }
         };
@@ -614,6 +617,8 @@ impl Core {
             self.ld_holder.store(0, Ordering::Relaxed);
             crate::lockdep::release(self.addr(), crate::lockdep::Kind::Mutex);
         }
+        // A preempted holder may have changed CPU: the context switch orders what it wrote on the old one.
+        ARCH.order_device_writes(false);
         if !word::fast_unlockable(w)
             || self.owner.compare_exchange(w, word::FREE, Ordering::Release, Ordering::Relaxed).is_err()
         {
@@ -691,7 +696,7 @@ impl<T: ?Sized> Mutex<T> {
     /// with a `wait-cycle` decision record), [`WaitError::SelfOwned`] for a
     /// recursive acquire. The refused wait is undone and holds nothing; the
     /// caller releases what it holds and retries or fails its operation.
-    /// Never returns `NoOwner` (the acquire retries). Same contexts and cost
+    /// Never returns `NoOwner` or `Queued` (the acquire goes on). Same contexts and cost
     /// as `lock`.
     #[track_caller]
     pub fn lock_checked(&self) -> Result<MutexGuard<'_, T>, WaitError> {

@@ -360,7 +360,7 @@ pub trait Display {
     #[budget_us = 10_000]
     fn present(&mut self, request: Present) -> Out<u64>;
     /// Attach a port held with `WRITE` that gets a frame event carrying `key` for each frame put on the screen. Replaces a port attached before. `BAD_ARGUMENT` when the handle is not such a port. Needs `WRITE`.
-    /// The event is `PORT_EVENT_TIMER`, `source_id` the frame number's low 32 bits, posted when `present` has handed the frame to the scanout, not at a hardware vertical blank.
+    /// The event is `PORT_EVENT_FRAME`, `source_id` the frame number, posted when `present` has handed the frame to the scanout, not at a hardware vertical blank.
     #[idempotent]
     #[on_failure(degrade)]
     fn vsync(&mut self, events: Cap<VsyncPort>, key: u64) -> Out<()>;

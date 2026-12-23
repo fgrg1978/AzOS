@@ -34,7 +34,9 @@ implements the ops it has and answers `UNSUPPORTED` for the rest.
 `Job::check` is the single place offsets become ranges. A job whose tensors do
 not lie inside the arena, are not aligned, overlap, or wrap is refused before
 any backend sees it; a backend runs only checked jobs and touches only the
-arena of the context that submitted.
+arena of the context that submitted. A dimension above `ACCEL_JOB_MAX_DIM`,
+or dimensions whose byte count does not fit 64 bits, are refused there too:
+the job completes `BAD_ARGUMENT` and the driver serves the next one.
 
 ## Admission
 
@@ -43,10 +45,10 @@ device's time per accounting period. It is admitted when it fits the Domain's
 own cap and what the device has left. The Domain's cap is checked first, so a
 Domain at its limit is told that, not that the device is full because of it.
 
-A refusal is an `accel-admission` decision record naming the backend, the
-need, and the room left with the reason, in the packing the inference broker
-already uses, so one rule has one encoding. The arena must be exactly what the
-context reserved: a client cannot reserve little and map much.
+A refused reservation is an `accel-admission` decision record naming the
+backend, the reason, the need and the room left, in the packing the inference
+broker already uses, so one rule has one encoding. The arena must be exactly
+what the context reserved: a client cannot reserve little and map much.
 
 Time is metered per job against the reserved share: the declared worst case is
 charged before the job runs and what it did not use is given back. A job whose
@@ -66,14 +68,26 @@ exactly as for any ring-3 DMA driver without an IOMMU, and the build says so
 (the same Kconfig dependency the other DMA drivers carry). The software
 backend has no device and runs inside its checked ranges.
 
-## Timeout, preemption and reset
+## Timeout and reset
 
-Every job declares a worst case. A job that runs past it is a timeout: the
-completion says so, the device is reset through the backend, and the output is
-not trusted. A backend with hardware preemption lets the driver stop a context
-at the end of its slice; one without it is bounded by the declared worst case
-and the reset. Detach completes every queued job `REFUSED` and returns the
-reservation, so a client that exits leaves nothing reserved.
+Every job declares a worst case, and a job declaring none (zero) is refused as
+a bad argument. The time a job takes is measured on the monotonic clock around
+the backend's run. A job that took longer than it declared completes `TIMEOUT`
+whatever the backend returned, its output is not trusted, the backend's `reset`
+returns the device to a state with no job in it, and the Domain's slice is
+charged the time the job really took, so the next jobs of that window are
+refused. A job the backend failed also resets the device and completes with the
+backend's error. A job that finished in time is charged what it used.
+
+The timeout is judged when the run returns: nothing interrupts a job while it
+runs, so how long one run can hold the device is bounded by the backend alone,
+and the charge is what keeps one Domain from taking the device. A backend with
+hardware preemption lets the driver stop a context at the end of its slice. The
+software backend keeps no device state, so its reset does nothing.
+
+Detach takes the context's queued jobs off its command ring, posts a
+`REFUSED` completion for each one the completion ring has room for, and
+returns the reservation to the device.
 
 ## Fairness
 

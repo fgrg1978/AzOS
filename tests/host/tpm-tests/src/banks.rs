@@ -31,7 +31,7 @@ fn pcrs_reply(banks: &[(u16, &[u8])], tail: &str) -> String {
 }
 
 /// Boot checks whether the SHA-256 bank holds its configured PCR range.
-/// The fixture uses the default PCRs 8 through 10, which a bank limited to PCRs 0 through 7 cannot measure.
+/// The fixture uses the default PCRs 8 through 11. The second bank lacks the DMA posture PCR.
 #[test]
 fn pcr_banks_lists_allocated() {
     for k in ALL {
@@ -40,15 +40,15 @@ fn pcr_banks_lists_allocated() {
         r.dev.borrow_mut().expect(GET_CAP_PCRS, &pcrs_reply(&[(ALG_SHA1, all), (ALG_SHA256, all)], ""));
         let b = t.pcr_banks().unwrap();
         assert_eq!(b.banks(), [PcrBank { alg: ALG_SHA1, pcrs: 0xFF_FFFF }, PcrBank { alg: ALG_SHA256, pcrs: 0xFF_FFFF }]);
-        assert!(b.holds(ALG_SHA256, 8..11));
-        assert!(!b.holds(ALG_SHA384, 8..11), "no SHA-384 bank");
+        assert!(b.holds(ALG_SHA256, 8..12));
+        assert!(!b.holds(ALG_SHA384, 8..12), "no SHA-384 bank");
         r.assert_clean();
     }
     let (mut t, r) = rig(Kind::Direct, 0);
-    r.dev.borrow_mut().expect(GET_CAP_PCRS, &pcrs_reply(&[(ALG_SHA256, &[0xFF, 0, 0]), (ALG_SHA1, &[0xFF, 0xFF, 0xFF])], ""));
+    r.dev.borrow_mut().expect(GET_CAP_PCRS, &pcrs_reply(&[(ALG_SHA256, &[0xFF, 0x07, 0]), (ALG_SHA1, &[0xFF, 0xFF, 0xFF])], ""));
     let b = t.pcr_banks().unwrap();
-    assert!(!b.holds(ALG_SHA256, 8..11), "SHA-256 with the firmware's PCRs only");
-    assert!(b.holds(ALG_SHA256, 0..8));
+    assert!(!b.holds(ALG_SHA256, 8..12), "SHA-256 bank lacks the DMA posture PCR");
+    assert!(b.holds(ALG_SHA256, 0..11));
     r.assert_clean();
 }
 

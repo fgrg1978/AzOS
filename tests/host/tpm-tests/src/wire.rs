@@ -58,9 +58,14 @@ fn stage_digests() -> [[u8; 32]; 3] {
     ]
 }
 
-/// Password session on the floor index (the kernel's 32-byte password); `body` follows the authorization area.
+/// The password of the earlier floor definition, for the driver's password commands under test.
+fn floor_auth() -> [u8; 32] {
+    azos_crypto::sha256::sha256(b"scripted floor password")
+}
+
+/// Password session on a floor index (a 32-byte password); `body` follows the authorization area.
 fn nv_cmd(cc: &str, tail_len: usize, body: &str) -> String {
-    let auth = floor::nv_auth(FLOOR_INDEX);
+    let auth = floor_auth();
     // Header 10, two handles 8, area size 4 + the area (handle 4, nonce 2, attributes 1, hmac 2 + 32), then the parameters.
     let size = 10 + 8 + 4 + (4 + 2 + 1 + 2 + 32) + tail_len;
     format!(
@@ -85,7 +90,7 @@ fn nv_read_rsp(n: u32) -> String {
 }
 
 fn nv_define_floor() -> String {
-    let auth = floor::nv_auth(FLOOR_INDEX);
+    let auth = floor_auth();
     format!(
         "80 02 00 00 00 4D 00 00 01 2A 40 00 00 01 {AUTH_AREA_EMPTY} 00 20 {} 00 0E 01 50 00 01 00 0B 02 04 00 24 00 00 00 08",
         hexs(&auth)
@@ -97,11 +102,11 @@ fn nv_builders_agree_with_driver() {
     // The only hand-made bytes in the transcript, pinned to the driver's encoding so a typo cannot pass a floor test.
     let (mut t, r) = rig(Kind::Direct, 0);
     r.dev.borrow_mut().expect(&nv_read4(), &nv_read_rsp(0x2A));
-    assert_eq!(t.floor_read(FLOOR_INDEX, &floor::nv_auth(FLOOR_INDEX)), Ok(0x2A));
+    assert_eq!(t.floor_read(FLOOR_INDEX, &floor_auth()), Ok(0x2A));
     r.dev.borrow_mut().expect(&nv_set_bits(0x2B), &ok_rsp());
-    t.nv_set_bits(FLOOR_INDEX, &floor::nv_auth(FLOOR_INDEX), 1 << 0x2A).unwrap();
+    t.nv_set_bits(FLOOR_INDEX, &floor_auth(), 1 << 0x2A).unwrap();
     r.dev.borrow_mut().expect(&nv_define_floor(), &ok_rsp());
-    t.nv_define(&[], FLOOR_INDEX, azos_tpm::tpm::FLOOR_ATTRS, 8, &floor::nv_auth(FLOOR_INDEX)).unwrap();
+    t.nv_define(&[], FLOOR_INDEX, azos_tpm::tpm::FLOOR_ATTRS, 8, &floor_auth()).unwrap();
     r.assert_clean();
 }
 
@@ -120,9 +125,6 @@ fn boot_session_steps_in_order() {
             for (i, dg) in digests.iter().enumerate() {
                 d.expect(&event_cmd(PCR_BASE + i as u8, dg), &event_rsp(dg));
             }
-            d.expect("80 01 00 00 00 0E 00 00 01 69 01 50 00 01", "80 01 00 00 00 0A 00 00 01 8B");
-            d.expect(&nv_define_floor(), &ok_rsp());
-            d.expect(&nv_read4(), &nv_read_rsp(0x2A));
         }
         t.startup(StartupType::Clear).unwrap();
         t.limits().unwrap();
@@ -132,9 +134,6 @@ fn boot_session_steps_in_order() {
         for (i, dg) in digests.iter().enumerate() {
             t.pcr_event(PCR_BASE + i as u8, dg).unwrap();
         }
-        let auth = floor::nv_auth(FLOOR_INDEX);
-        t.floor_provision(&[], FLOOR_INDEX, &auth).unwrap();
-        assert_eq!(t.floor_read(FLOOR_INDEX, &auth), Ok(0x2A));
         // Every command ran, in the scripted order, and the locality is free.
         r.assert_clean();
     }
@@ -208,6 +207,31 @@ fn nv_installs_follow_entropy_mix() {
 }
 
 #[test]
+fn floors_need_loader_binding() {
+    let tpm = include_str!("../../../../kernel/src/boot/tpm.rs");
+    let floor = &tpm[tpm.find("fn install_floor(").unwrap()..tpm.find("fn chain_increment(").unwrap()];
+    let gated = floor.find("if g != gate::Gate::Admit {").expect("a floor index is defined with no loader measurement bound");
+    assert!(floor.find("gate::floor_gate(&binding, azos_limits::KEYSTORE_TPM_CHAIN)").unwrap() < gated);
+    assert!(gated < floor.find("install_key_floors(&binding)").unwrap() && gated < floor.find("binding.provision(t, FLOOR_INDEX").unwrap());
+    for password in ["nv_auth", "chain_auth", "index_auth", "Auth::Password", "Auth::Session("] {
+        assert!(!tpm.contains(password), "the kernel still drives an index by a password: {password}");
+    }
+}
+
+#[test]
+fn seclog_indexes_say_why_unused() {
+    let tpm = include_str!("../../../../kernel/src/boot/tpm.rs");
+    let seclog = &tpm[tpm.find("fn install_seclog(").unwrap()..];
+    for why in ["Why::Unmeasured => Reason::Unmeasured", "Why::BindingChanged => Reason::BindingChanged",
+        "Why::IndexUnusable => Reason::IndexUnusable", "Why::ReadFailed => Reason::ReadFailed"] {
+        assert!(seclog.contains(why), "{why} is not carried over");
+    }
+    assert!(seclog.contains("gate::root_gate(") && seclog.find("root_gate(").unwrap() < seclog.find("binding.provision(").unwrap());
+    assert!(seclog.contains("gate::seclog_why(&e, rebound)"), "the reason is not the tested mapping");
+    assert!(seclog.contains("{ Guard::SeclogAdvisory } else { Guard::SeclogRefused }"));
+}
+
+#[test]
 fn measured_stages_run_in_session() {
     let tpm = include_str!("../../../../kernel/src/boot/tpm.rs");
     let extend = &tpm[tpm.find("fn extend(").unwrap()..tpm.find("fn be64(").unwrap()];
@@ -248,12 +272,12 @@ fn configured_ek_is_pinned() {
     assert!(pinned < init.find("*TPM.lock() = Some(tpm)").unwrap(), "the TPM is published before it is pinned");
 }
 
-/// What `kernel/src/boot/tpm.rs`'s `floor_raise` does, against this thread's scripted TPM.
+/// The password `floor_raise` of the driver against this thread's scripted TPM: what `ota::floor` asks of a backend.
 fn raise_on_tpm(to: u32) -> Option<u32> {
     RIG.with(|c| {
         let mut g = c.borrow_mut();
         let (t, _) = g.as_mut()?;
-        t.floor_raise(FLOOR_INDEX, &floor::nv_auth(FLOOR_INDEX), to).ok()
+        t.floor_raise(FLOOR_INDEX, &floor_auth(), to).ok()
     })
 }
 

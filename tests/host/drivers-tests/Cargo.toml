@@ -59,12 +59,14 @@ azos_virtio_rng = { path = "../../../crates/drivers/virtio-rng" }
 # unexpected_cfgs -- declared rather than silenced, so the condition stays
 # visible in the source.
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("starfive", "spacemit", "rpi5", "i2c-dw", "spi-pl022", "spi-dw", "deadline-floor-canary"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("starfive", "spacemit", "rpi5", "i2c-dw", "spi-pl022", "spi-dw", "deadline-floor-canary", "msi-remote-disable-lost-canary", "msi-id-ceiling-canary", "msi-pending-ends-early-canary", "msi-own-write-unrecorded-canary"))'] }
 
 [profile.release]
 overflow-checks = true
 
 [features]
+# console_rx.rs: a console program that cannot be read opens the recovery console.
+console-unread-image-canary = []
 # kit_irq.rs and virtio/kit_dma.rs (pulled via #[path]) and the kit's ring-3
 # host (kit_tests.rs): a masked vector is claimed; a notify wakes nobody; a
 # buffer handed out again keeps its old bytes; ring 3 reports a masked
@@ -74,6 +76,13 @@ kit-irq-notify-no-wake-canary = []
 kit-dma-no-zero-canary = []
 ring3-masked-reported-canary = ["azos_drvkit/ring3-masked-reported-canary"]
 ring3-noncoherent-canary = ["azos_drvkit/ring3-noncoherent-canary"]
+# rtc_alarm.rs: the canaries of the RTC wake alarm (crates/drivers/rtc/Cargo.toml).
+rtc-late-arm-canary = ["azos_rtc/rtc-late-arm-canary"]
+rtc-alarm-wraps-canary = ["azos_rtc/rtc-alarm-wraps-canary"]
+rtc-cmos-stale-flag-canary = ["azos_rtc/rtc-cmos-stale-flag-canary"]
+rtc-goldfish-low-first-canary = ["azos_rtc/rtc-goldfish-low-first-canary"]
+rtc-efi-no-latch-canary = ["azos_rtc/rtc-efi-no-latch-canary"]
+rtc-efi-zone-sign-canary = ["azos_rtc/rtc-efi-zone-sign-canary"]
 # beep.rs (pulled via #[path]): a stream's badge repeats from run to run
 # (`two_streams_never_share_a_badge` goes red).
 badge-from-pid-canary = []
@@ -158,6 +167,7 @@ blk-stall-canary = []
 blk-discard-unmap-canary = []
 blk-short-len-canary = []
 queue-foreign-tag-canary = []
+queue-bind-overwrite-canary = []
 # virtio/blk.rs's F1 probe and its canary: known values, never enabled.
 blk-wait-probe = []
 blk-lock-wait-canary = []
@@ -180,6 +190,8 @@ snd-no-reset-canary = []
 virtio-map-fault-canary = []
 # virtio/net.rs canary (TX reclaim walks the device-writable descriptors again): the gate's host row only.
 virtio-net-desc-walk-canary = []
+# virtio/net.rs canary (a send that finds the transmit ring wedged runs the reset in its own call): the gate's host row only.
+virtio-net-reset-inline-canary = []
 # virtio/mod.rs canary (a completed chain is freed by walking the device-writable table again): the gate's host row only.
 virtio-chain-table-walk-canary = []
 # virtio/net.rs canary (the NIC's TX buffers left out of its DMA domain): never enabled on the host.
@@ -195,6 +207,8 @@ dwmac-tx-announced-canary = []
 net-queue-no-slot-reset = []
 # e1000e.rs canary (the transmit reclaim frees a completion on a descriptor never handed to the controller): the gate's host row only.
 nic-tx-announced-canary = []
+# pci_nic.rs canary (a send that finds the transmit ring wedged resets the controller in its own call): the gate's host row only.
+nic-tx-reset-inline-canary = []
 # mmc.rs's gate canaries (never enabled on the host; known values).
 mmc-flush-canary = []
 mmc-poll-canary = []
@@ -238,6 +252,12 @@ rangefinder-record-canary = []
 # motor_pid.rs (pulled via #[path]): a gap past MAX_DT_MS is not re-baselined
 # (`a_gap_past_the_maximum_...` go red); MAX_DT_MS ignores Kconfig (`max_dt_is_...`).
 pid-no-rebaseline-canary = []
+# clockdisc.rs (pulled via #[path]): see crates/core/time/Cargo.toml.
+clock-first-step-unbounded-canary = []
+clock-step-window-reset-canary = []
+clock-floor-skip-canary = []
+clock-delay-floor-skip-canary = []
+clock-pending-reset-canary = []
 pid-max-dt-fixed-canary = []
 # Pulled in by #[path] from crates/drivers/gpio/src/gpio.rs.
 gpio-count-canary = []

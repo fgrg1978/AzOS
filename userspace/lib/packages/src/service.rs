@@ -17,7 +17,7 @@ use azos_topology::{Topology, CAPS_SIG_PATH, CAPS_TOML_PATH, SCHED_TOML_PATH};
 
 use crate::pure::{BootMeta, DeltaSource, SetBase, DELTA_MAGIC};
 use crate::update::{self, Source, Store};
-use crate::{id_words, io, standing, status, step, words_id, words_name, Packages, PkgMem};
+use crate::{id_words, io, staged_file_word, standing, status, step, words_id, words_name, words_staged_file, Packages, PkgMem};
 
 /// Where packages are staged.
 pub const STAGE_DIR: &[u8] = b"/fat/PKG";
@@ -412,6 +412,31 @@ impl<'w, V: Volume, R: Remote> Service<'w, V, R> {
     }
 }
 
+impl<V: Volume, R: Remote> Service<'_, V, R> {
+    /// Delete the staged file `name`, which cannot be read: until it is gone every other request is refused, and no id names it. A file that
+    /// reads is removed by its id, with the checks that takes.
+    fn discard(&mut self, name: &[u8; 12], now: u64) -> [u64; 4] {
+        let path = StagePath::of_name(name);
+        let word = staged_file_word(name).unwrap_or(0);
+        match self.vol.read_file(&path.bytes(), &mut self.work.head[..]) {
+            Err(VolErr::Missing) => return [status(step::NOT_STAGED, 0), 0, word, 0],
+            Ok(_) => return [status(step::NOT_STAGED, crate::READS), 0, word, 0],
+            Err(_) => {}
+        }
+        if self.vol.remove(&path.bytes()).is_err() {
+            return [status(step::IO, io::REMOVE), 0, word, 0];
+        }
+        let mut rec = ProvenanceRecord::new(Rule::PackageInstall as u8, Verdict::Deny as u8, 0, [0; 3]);
+        // The name is four bytes of the id, as a rule its first.
+        rec.image_hash_prefix = word << 32;
+        rec.clock_ns = now;
+        if self.vol.append(JOURNAL, &rec.to_bytes()).is_err() {
+            return [status(step::IO, io::JOURNAL), 0, word, 0];
+        }
+        [0, 0, word, 0]
+    }
+}
+
 impl<V: Volume, R: Remote> Packages for Service<'_, V, R> {
     fn admit(&mut self, pkg: Cap<PkgMem>, len: u32) -> [u64; 4] {
         self.request(pkg, len, Mode::Admit)
@@ -423,6 +448,9 @@ impl<V: Volume, R: Remote> Packages for Service<'_, V, R> {
 
     fn remove(&mut self, id: [u64; 4]) -> [u64; 4] {
         let now = self.vol.now_ns();
+        if let Some(name) = words_staged_file(&id).filter(|_| !cfg!(feature = "pkg-unread-stays-canary")) {
+            return self.discard(&name, now);
+        }
         let want = words_id(&id);
         let head = &mut self.work.head[..];
         // Keep the old version available if the trial rolls back.
@@ -430,12 +458,20 @@ impl<V: Volume, R: Remote> Packages for Service<'_, V, R> {
             Ok(n) => n,
             Err(()) => return [status(step::IO, io::SUPERSEDE), 0, 0, 0],
         };
-        let (staged, staged_n) = staged_ids(&mut self.vol, head, None);
+        let (staged, staged_n) = match staged_ids(&mut self.vol, head, None) {
+            Ok(ids) => ids,
+            Err(e) => return e.reply(receipt::id_prefix(&want)),
+        };
         if supersede_iter(&self.work.supersede[..sup_len]).any(|(o, n)| o == want && staged[..staged_n].contains(&n)) {
             return [Refusal::Upgrade(UpgradeWhy::Pending).code(), receipt::id_prefix(&want), 0, 0];
         }
         let mut i = 0;
-        while let Some((path, pk)) = staged_at(&mut self.vol, head, &mut i) {
+        loop {
+            let (path, pk) = match staged_at(&mut self.vol, head, &mut i) {
+                Ok(Some(found)) => found,
+                Ok(None) => break,
+                Err(e) => return e.reply(receipt::id_prefix(&want)),
+            };
             if pk.id() != want {
                 continue;
             }
@@ -601,13 +637,14 @@ impl<V: Volume, R: Remote> Packages for Service<'_, V, R> {
     fn installed(&mut self, index: u32) -> [u64; 4] {
         let head = &mut self.work.head[..];
         let (mut i, mut n) = (0, 0u32);
-        while let Some((_, pk)) = staged_at(&mut self.vol, head, &mut i) {
-            if n == index {
-                return id_words(&pk.id());
+        loop {
+            match staged_at(&mut self.vol, head, &mut i) {
+                Ok(Some((_, pk))) if n == index => return id_words(&pk.id()),
+                Ok(Some(_)) => n += 1,
+                Ok(None) => return [0; 4],
+                Err(e) => return e.reply(0),
             }
-            n += 1;
         }
-        [0; 4]
     }
 }
 
@@ -661,26 +698,48 @@ fn staged_name(n: &[u8]) -> bool {
     n.len() == 12 && n[8..] == *b".PKG" && n[..8].iter().all(|c| c.is_ascii_digit() || (b'A'..=b'F').contains(c))
 }
 
+/// Why what is staged is not known: a status, and the words of the file's name when it is one file that cannot be read.
+struct Unknown {
+    status: u64,
+    name: u64,
+}
+
+impl Unknown {
+    /// The reply to a request on package `id`.
+    fn reply(&self, id: u64) -> [u64; 4] {
+        [self.status, id, self.name, 0]
+    }
+}
+
 /// Read the next staged package head without verifying it; advance `*i` past its entry.
-fn staged_at<'h, V: Volume>(vol: &mut V, head: &'h mut [u8], i: &mut usize) -> Option<(StagePath, Package<'h>)> {
+fn staged_at<'h, V: Volume>(vol: &mut V, head: &'h mut [u8], i: &mut usize) -> Result<Option<(StagePath, Package<'h>)>, Unknown> {
     let mut name = [0u8; update::NAME_BUF];
     let (path, n) = loop {
         if *i >= SCAN_MAX {
-            return None;
+            return Ok(None);
         }
-        let len = vol.entry(STAGE_DIR, *i, &mut name)?;
+        let len = match vol.entry(STAGE_DIR, *i, &mut name) {
+            Ok(Some(len)) => len,
+            Ok(None) => return Ok(None),
+            Err(_) if cfg!(feature = "pkg-listing-end-canary") => return Ok(None),
+            Err(_) => return Err(Unknown { status: status(step::IO, io::LISTING), name: 0 }),
+        };
         *i += 1;
         if !staged_name(&name[..len]) {
             continue;
         }
         let path = StagePath::of_name(&name[..len]);
-        let Ok(r) = vol.read_file(&path.bytes(), head) else { continue };
+        let r = match vol.read_file(&path.bytes(), head) {
+            Ok(r) => r,
+            Err(VolErr::Missing) => continue,
+            Err(_) if cfg!(feature = "pkg-staged-unread-canary") => continue,
+            Err(_) => return Err(Unknown { status: status(step::IO, io::STAGED), name: staged_file_word(&name[..len]).unwrap_or(0) }),
+        };
         if Package::parse_head(&head[..r.n]).is_ok() {
             break (path, r.n);
         }
     };
-    let pk = Package::parse_head(&head[..n]).ok()?;
-    Some((path, pk))
+    Ok(Package::parse_head(&head[..n]).ok().map(|pk| (path, pk)))
 }
 
 /// The status flag of a journal append that failed.
@@ -770,11 +829,18 @@ fn refresh_index<V: Volume>(vol: &mut V, p: Parts<'_>, key: &[u8; KEY_LEN], n: u
         Ok(n) => n,
         Err(()) => return [status(step::IO, io::SUPERSEDE), 0, 0, 0],
     };
-    let (ok_ids, ok_n) = staged_ids(vol, head, Some(topo));
+    let (ok_ids, ok_n) = match staged_ids(vol, head, Some(topo)) {
+        Ok(ids) => ids,
+        Err(e) => return e.reply(0),
+    };
     report.n = 0;
     let mut i = 0;
     while report.n < MAX_STAGED {
-        let Some((_, pk)) = staged_at(vol, head, &mut i) else { break };
+        let pk = match staged_at(vol, head, &mut i) {
+            Ok(Some((_, pk))) => pk,
+            Ok(None) => break,
+            Err(e) => return e.reply(0),
+        };
         if is_parked(supersede_iter(&supersede[..sup_len]), &pk.id(), |n| ok_ids[..ok_n].contains(n)) {
             continue;
         }
@@ -825,17 +891,17 @@ fn refresh_index<V: Volume>(vol: &mut V, p: Parts<'_>, key: &[u8; KEY_LEN], n: u
 }
 
 /// Staged package ids, separated by whether their signed heads verify against `topo`, up to `MAX_STAGED`.
-fn staged_ids<V: Volume>(vol: &mut V, head: &mut [u8], topo: Option<&Topology<'_>>) -> ([[u8; 32]; MAX_STAGED], usize) {
+fn staged_ids<V: Volume>(vol: &mut V, head: &mut [u8], topo: Option<&Topology<'_>>) -> Result<([[u8; 32]; MAX_STAGED], usize), Unknown> {
     let mut ids = [[0u8; 32]; MAX_STAGED];
     let (mut n, mut i) = (0, 0);
     while n < MAX_STAGED {
-        let Some((_, pk)) = staged_at(vol, head, &mut i) else { break };
+        let Some((_, pk)) = staged_at(vol, head, &mut i)? else { break };
         if topo.is_none_or(|t| verify_head(pk, t).is_ok()) {
             ids[n] = pk.id();
             n += 1;
         }
     }
-    (ids, n)
+    Ok((ids, n))
 }
 
 /// The supersede file into `buf`: how many bytes (0 when there is none).
@@ -889,7 +955,10 @@ fn install_or_admit<'r, V: Volume>(
         Ok(n) => n,
         Err(()) => return [status(step::IO, io::SUPERSEDE), 0, 0, 0],
     };
-    let (ok_ids, ok_n) = staged_ids(vol, head, Some(topo));
+    let (ok_ids, ok_n) = match staged_ids(vol, head, Some(topo)) {
+        Ok(ids) => ids,
+        Err(e) => return e.reply(0),
+    };
     let mut ids = [[0u8; 32]; MAX_STAGED];
     let mut staged = 0usize;
     // The floor quota counts the signer and name hash of each verified staged package.
@@ -898,10 +967,12 @@ fn install_or_admit<'r, V: Volume>(
     let mut arena: &'r mut [u8] = arena;
     let mut i = 0;
     let mut old_path: Option<StagePath> = None;
-    while let Some((path, pk)) = staged_at(vol, head, &mut i) {
-        if staged == MAX_STAGED {
-            break;
-        }
+    while staged < MAX_STAGED {
+        let (path, pk) = match staged_at(vol, head, &mut i) {
+            Ok(Some(found)) => found,
+            Ok(None) => break,
+            Err(e) => return e.reply(receipt::id_prefix(&id)),
+        };
         // Exclude the replaced package so its rows cannot collide with its successor’s.
         if replace.is_some_and(|r| r.id == pk.id()) {
             old_path = Some(path);
@@ -952,8 +1023,10 @@ fn install_or_admit<'r, V: Volume>(
         }
     }
     let replacing = replace.map(|r| r.installed.name);
-    if past_floor_quota(vol, ix_buf, topo, &v, &names[..named], replacing) {
-        return refuse(vol, mode, &id, signer, Refusal::FloorQuota(FLOOR_QUOTA as u16), now);
+    match past_floor_quota(vol, ix_buf, topo, &v, &names[..named], replacing) {
+        Ok(false) => {}
+        Ok(true) => return refuse(vol, mode, &id, signer, Refusal::FloorQuota(FLOOR_QUOTA as u16), now),
+        Err(()) => return [status(step::IO, io::INDEX_SLOT), receipt::id_prefix(&id), 0, 0],
     }
     let a = match admit(&v, v.pkg.rows, topo, dev) {
         Ok(a) => a,
@@ -1004,7 +1077,7 @@ fn install_or_admit<'r, V: Volume>(
 /// Floors the device remembers per signer (Kconfig `PKG_INDEX_FLOORS_PER_SIGNER`).
 const FLOOR_QUOTA: usize = azos_limits::PKG_INDEX_FLOORS_PER_SIGNER as usize;
 
-/// Charge a floored name only if newly staged and its signer's stored index still verifies.
+/// Charge a floored name only if newly staged and its signer's stored index still verifies. `Err`: that index is there and cannot be read.
 /// Boot also counts retained floors for packages no longer staged.
 fn past_floor_quota<V: Volume>(
     vol: &mut V,
@@ -1013,30 +1086,31 @@ fn past_floor_quota<V: Volume>(
     v: &azos_pkg::Verified<'_, '_>,
     staged: &[(usize, u64)],
     replacing: Option<&str>,
-) -> bool {
+) -> Result<bool, ()> {
     if replacing == Some(v.meta.name) {
-        return false;
+        return Ok(false);
     }
     let key = mark_key(&v.signer.key_id);
     let n = match vol.read_file(&slot_path(&v.signer.key_id), buf) {
         Ok(Read { n, more: false }) => n,
-        _ => return false,
+        Err(VolErr::Missing) => return Ok(false),
+        _ => return Err(()),
     };
-    let Ok(ix) = azos_pkg::index::verify(&buf[..n], topo) else { return false };
+    let Ok(ix) = azos_pkg::index::verify(&buf[..n], topo) else { return Ok(false) };
     if ix.signer_index != v.signer_index {
-        return false;
+        return Ok(false);
     }
     let floored = |h: u64| ix.floors(&key).any(|(x, _)| x == h);
     let mine = (v.signer_index, name_hash(&key, v.meta.name));
     if !floored(mine.1) || staged.contains(&mine) {
-        return false;
+        return Ok(false);
     }
     let others = staged
         .iter()
         .enumerate()
         .filter(|&(i, e)| e.0 == v.signer_index && floored(e.1) && !staged[..i].contains(e))
         .count();
-    others + 1 > FLOOR_QUOTA
+    Ok(others + 1 > FLOOR_QUOTA)
 }
 
 

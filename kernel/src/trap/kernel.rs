@@ -32,6 +32,8 @@ pub(crate) trait ArchFrame: Frame + ForeignRegs + Sized {
     /// `a1..a6` (`x1..x6`, `rdx rsi rdi r8 r9 r10`). Only arms that fill them are copied back. Userspace may assume the others survive.
     fn write_out(&mut self, regs: &[u64; 6]);
     /// Entry point and user stack. Every other register is zero, so the old image does not reach a new image bound to another filter and row.
+    /// Answers 0, no root for the return to load: `take_exec` loaded the new one and each switch since loads the task's own word.
+    /// The hand-off's word may be older than the last ASID rollover by now.
     fn exec_enter(&mut self, ctx: &azos_sched::ExecHandoff) -> u64;
     /// Out of line and not cold: a cold callee reshapes the hot caller.
     #[cfg(feature = "personality-linux")]
@@ -145,7 +147,7 @@ impl<F: ArchFrame> SyscallServices<F> for Kernel {
     #[inline(always)]
     fn domain_entry(num: u64, case: u8, bit: u8) -> bool {
         match azos_sched::current_task_slot() {
-            Some((idx, tid)) => azos_sched::domain::enter(azos_sched::task_domain(idx), tid, num, case, bit),
+            Some((idx, tid)) => azos_sched::domain::enter(idx, azos_sched::task_domain(idx), tid, num, case, bit),
             None => true,
         }
     }
@@ -176,6 +178,11 @@ impl<F: ArchFrame> SyscallServices<F> for Kernel {
     #[inline(never)]
     fn exec_enter(frame: &mut F, ctx: azos_sched::ExecHandoff) -> u64 {
         frame.exec_enter(&ctx)
+    }
+
+    #[inline(always)]
+    fn work_word() -> u32 {
+        azos_sched::syscall_work::word()
     }
 
     #[inline(always)]
@@ -251,7 +258,7 @@ impl super::foreign::ForeignServices for Kernel {
     }
 
     fn kill_fault() -> ! {
-        kill(azos_abi::exit_note::code::FAULT_SEGV)
+        kill(azos_abi::exit_note::code::FAULT_ACCESS)
     }
 }
 
@@ -334,6 +341,10 @@ impl<F: ArchFrame> FaultServices<F> for Kernel {
 
     fn accessed(space: Self::Space, va: u64) -> bool {
         azos_mm::vmm::handle_accessed_fault(space.root(), va as usize)
+    }
+
+    fn dirty(space: Self::Space, va: u64) -> bool {
+        azos_mm::vmm::handle_dirty_fault(space.root(), va as usize)
     }
 
     fn cow_oom(va: u64) {
@@ -501,10 +512,12 @@ impl<F: ArchFrame> IrqServices<F> for Kernel {
     #[inline(always)]
     fn isr_enter(cpu: usize) {
         azos_sync::isr_depth::enter(cpu);
+        azos_sched::scheduler::irq_time::enter(cpu);
     }
 
     #[inline(always)]
     fn isr_exit(cpu: usize) {
+        azos_sched::scheduler::irq_time::leave(cpu);
         azos_sync::isr_depth::exit(cpu);
     }
 
@@ -533,10 +546,13 @@ impl<F: ArchFrame> IrqServices<F> for Kernel {
 
     fn wake_expired(now: u64) {
         azos_sched::wake_expired_timers(now);
+        #[cfg(feature = "mm-reclaim")]
+        crate::tasks::kick_reclaim();
     }
 
     fn reap_stamped() {
         azos_sched::reap_stamped_sleepers();
+        azos_ipc::irq_shared::tick(azos_time::now_ms);
     }
 
     #[cfg_attr(not(feature = "personality-linux"), allow(unused_variables))]
@@ -571,11 +587,14 @@ impl Kernel {
     /// its try of our queue lock failed). One load each when there are none.
     /// Then the running thread's I/O ports, which a revocation on another CPU
     /// may have closed (`azos_sched::ioport::revoke`): nothing off x86_64.
+    /// Then the interrupt controller's work another CPU asked of this one
+    /// (`azos_irq::ipi_work`): nothing off riscv64.
     #[inline]
     pub fn ipi_work() {
         azos_actuation::watchdog::halt_if_panicked();
         azos_sched::scheduler::drain_remote_wakes();
         azos_sched::ioport::refresh();
+        azos_irq::ipi_work();
     }
 
     /// The console UART's interrupt: empty the FIFO into the ring the readers

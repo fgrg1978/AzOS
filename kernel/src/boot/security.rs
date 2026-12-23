@@ -5,6 +5,64 @@
 
 use crate::*;
 
+/// The trust policies this build sets weaker than its SECURITY posture's default.
+fn weaker_than_level() -> impl Iterator<Item = &'static str> {
+    super::weaker::POLICIES.iter().filter(|(weaker, _)| *weaker).map(|&(_, name)| name)
+}
+
+const LEVEL: u64 = if azos_limits::SECURITY_HARDENED {
+    1
+} else if azos_limits::SECURITY_SEPARATION_STATIC {
+    2
+} else if azos_limits::SECURITY_CONFIDENTIAL {
+    3
+} else {
+    0
+};
+
+pub(crate) fn warn_weaker_than_level() {
+    let count = weaker_than_level().count();
+    for (i, name) in weaker_than_level().enumerate() {
+        azos_records::kwarn!("[SECURITY] WEAKER THAN ITS LEVEL: {} is set below the default of the SECURITY posture ({} of {})",
+                   name, i + 1, count);
+    }
+    if azos_limits::QEMU_DEV_KEYS && !azos_limits::SECURITY_GENERAL {
+        kprintln!("[SECURITY] this image takes what the TEST keys sign, and their private halves are public: for development only");
+    }
+}
+
+/// One record a boot, when the decision sink exists: the posture and how many policies are below it. Runtime canary
+/// `canary=weaker-record-skip`: no record.
+pub(crate) fn record_weaker_than_level() {
+    let count = weaker_than_level().count() as u64;
+    if azos_limits::SECURITY_WEAKER_TOPOLOGY_EARLY_FLOOR {
+        use azos_decision::numbers::{record_floor, FloorRecord, FloorWhy};
+        record_floor(FloorRecord::Topology, 0, 0, FloorWhy::PolicyWeaker);
+    }
+    if count != 0 && !canary!("weaker-record-skip") {
+        azos_decision::record_fallback(azos_decision::Guard::BelowLevel, azos_decision::Verdict::Refuse, [super::isa::ISA_CODE, LEVEL, count]);
+    }
+}
+
+#[cfg(feature = "ktest")]
+azos_ktest::ktest! {
+    fn security_weaker_is_recorded_once() {
+        if !azos_decision::ON {
+            return Ok(());
+        }
+        let count = weaker_than_level().count() as u64;
+        let mut records = (1..=azos_decision::total()).filter_map(azos_decision::get)
+            .filter(|r| r.rule == azos_decision::Rule::HardeningFallback as u8 && r.subject == azos_decision::Guard::BelowLevel as u32)
+            .map(|r| (r.n[1], r.n[2]));
+        match (count, records.next(), records.next()) {
+            (0, None, _) => Ok(()),
+            (0, ..) => Err("the boot recorded a weaker policy in a build that has none"),
+            (n, Some(first), None) if first == (LEVEL, n) => Ok(()),
+            _ => Err("policies are weaker than their level and the boot did not leave one record with the level and their number"),
+        }
+    }
+}
+
 /// Inlined, as every boot phase (see `boot`'s module doc).
 #[inline(always)]
 pub(crate) fn report_security() {

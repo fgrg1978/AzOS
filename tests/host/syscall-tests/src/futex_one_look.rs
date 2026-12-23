@@ -113,7 +113,7 @@ fn a_wait_is_filed_under_the_key_of_the_word_it_checked() {
     let _g = serial();
     setup();
     shim_set_before_section(Some(remap));
-    let rc = crate::vdso_notify::sys_futex_wait(VA as u64, WORD as u64, 0);
+    let rc = crate::vdso_notify::sys_futex_wait(VA as u64, WORD as u64, azos_abi::invoke::WAIT_FOREVER, 0);
     shim_set_before_section(None);
     let next = REGION_NEXT.load(SeqCst);
     let calls = shim_take_calls();

@@ -17,3 +17,6 @@ azos_devif   = { workspace = true }
 azos_drv_api = { workspace = true }
 azos_sync    = { workspace = true }
 azos_usb     = { workspace = true }
+
+[lints]
+workspace = true

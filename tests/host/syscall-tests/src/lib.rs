@@ -26,8 +26,8 @@
 //!
 //! **The whole file is pulled in with `include!`, real code, not a copy —
 //! and `include!` rather than `#[path]` specifically so the tests can sit
-//! *inside* `mod handlers` and see its private items.** Three of the targets
-//! under test (`errno_for_*_err`, `cap_kind_for_driver`, `socket_access_ok`)
+//! *inside* `mod handlers` and see its private items.** Two of the targets
+//! under test (`errno_for_*_err`, `cap_kind_for_driver`)
 //! are private `fn`s, as is `USER_VA_TOP`, which the mmap/munmap tests read
 //! rather than copy. `handlers.rs` is a single 2,947-line module with a
 //! dependency footprint spanning essentially every kernel subsystem (159
@@ -94,12 +94,36 @@ extern crate alloc;
 #[path = "../../../../crates/core/syscall/src/file_ops.rs"]
 pub mod file_ops;
 
+// The kernel's claim of a descriptor over the real table (`fd_restart_pair`). The claim names the table's crate as the kernel does.
+#[cfg(test)]
+extern crate self as azos_fs;
+#[cfg(test)]
+#[expect(dead_code, reason = "the module is the real source file; the claim's test drives part of it")]
+#[path = "../../../../crates/fs/src/fd_table.rs"]
+mod fd_table;
+#[cfg(test)]
+pub use fd_table::{fd_claim_with, FdTable};
+#[cfg(test)]
+#[path = "../../../../kernel/src/boot/fd_claim.rs"]
+mod fd_claim;
+// abitest's check of a lent child handle, run here over the handlers (`domain_cap`).
+#[cfg(test)]
+#[path = "../../../../userspace/tests/abitest/src/lent_wait.rs"]
+mod lent_wait;
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
+#[path = "../../../../crates/core/syscall/src/linux_place.rs"]
+mod linux_place;
+#[cfg(test)]
+mod linux_place_tests;
+
 // Front mmap-file: the file mapping `NODE_MMAP` (and the `munmap` / `fsync`
 // hooks of `handlers.rs`) call.
 #[path = "../../../../crates/core/syscall/src/file_map.rs"]
 pub mod file_map;
 #[path = "../../../../crates/core/syscall/src/file_lease.rs"]
 pub mod file_lease;
+#[path = "../../../../crates/core/syscall/src/name_lease.rs"]
+pub mod name_lease;
 #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 #[path = "../../../../crates/core/syscall/src/fork_regions.rs"]
 mod fork_regions;
@@ -146,6 +170,9 @@ pub mod topo_sched {
 #[path = "../../../../crates/core/syscall/src/denial_record.rs"]
 pub mod denial_record;
 
+#[path = "../../../../crates/core/syscall/src/sealed_range.rs"]
+mod sealed_range;
+
 // The motor-commander table the `Motor` interface notes into,
 // the real file. At the crate root, where the kernel's `lib.rs` declares it.
 #[path = "../../../../crates/core/devhost/src/motor_commander.rs"]
@@ -159,6 +186,10 @@ pub mod link_key;
 
 #[path = "../../../../crates/core/syscall/src/ipc_deadline.rs"]
 pub mod ipc_deadline;
+#[path = "../../../../crates/core/syscall/src/ipc_fast_gate.rs"]
+pub mod ipc_fast_gate;
+#[path = "../../../../crates/core/syscall/src/ipc_path_count.rs"]
+pub mod ipc_path_count;
 // The interfaces the kernel hosts (D6 part A): the dispatcher and the
 // `Entropy` server. At the crate root, same reason as
 // `link_key`: they name `crate::handlers::{E_CONTAINED, note_typed_denial_for}`.
@@ -225,6 +256,8 @@ pub mod memctl;
 #[path = "../../../../crates/core/syscall/src/keys.rs"]
 pub mod keys;
 // The kernel's check of an SSH key login's signature, which `keys` asks for.
+#[path = "../../../../crates/core/syscall/src/first_user.rs"]
+pub mod first_user;
 #[path = "../../../../crates/core/syscall/src/login_proof.rs"]
 mod login_proof;
 // `SYS_SCHEDCTL`, the real file, over the scheduler shim's priorities.
@@ -233,11 +266,17 @@ pub mod schedctl;
 // The envelope rule of the `mic` and `cam` effects.
 #[path = "../../../../crates/core/devhost/src/effect.rs"]
 pub mod effect;
+// The write gate of an I2C or SPI device the topology marks as an actuator.
+#[path = "../../../../crates/core/devhost/src/bus_actuator.rs"]
+pub mod bus_actuator;
+// The safe state of a periodic row whose bus output went stale.
+#[path = "../../../../crates/core/devhost/src/bus_stale.rs"]
+pub mod bus_stale;
 // The `Volume` interface (the check of a mounted volume, by hand).
 #[path = "../../../../crates/core/devhost/src/volume_host.rs"]
 pub mod volume_host;
 // The `Frame` interface and the frame class's pool.
-#[cfg(feature = "use-robot")]
+#[cfg(feature = "camera")]
 #[path = "../../../../crates/core/devhost/src/frame_host.rs"]
 pub mod frame_host;
 #[path = "../../../../crates/core/syscall/src/power.rs"]
@@ -521,13 +560,12 @@ pub mod vdso_notify;
 #[path = "../../../../crates/core/syscall/src/exec_grant.rs"]
 pub mod exec_grant;
 
-// `DOMAIN_MMIO_MAP` (509). At the crate root, same reason as
-// `motor_cmd`: it names `crate::handlers::*` (`cap_check`). `#[path]`, not
-// `include!`, for the same reason as `file_ops`.
+// The ops of a device. At the crate root, same reason as `motor_cmd`: it names
+// `crate::handlers`. `#[path]`, not `include!`, for the same reason as `file_ops`.
 #[path = "../../../../crates/core/syscall/src/mmio.rs"]
 pub mod mmio;
 
-// The physical ranges `DOMAIN_MMIO_MAP`, `SYS_RING_SETUP` and the vDSO page
+// The physical ranges `DEVICE_MMIO_MAP`, `SYS_RING_SETUP` and the vDSO page
 // lend to the caller; names `crate::handlers::mmap_place_shared`.
 #[path = "../../../../crates/core/syscall/src/phys_map.rs"]
 pub mod phys_map;
@@ -549,6 +587,11 @@ pub mod spawn_handoff;
 // (`named_cap_tests`).
 #[path = "../../../../crates/core/syscall/src/named_cap.rs"]
 pub mod named_cap;
+#[path = "../../../../crates/core/syscall/src/net_cap.rs"]
+pub mod net_cap;
+// The pressure service's victim lookup (`CAP_INFO_VICTIM`), called by `caps.rs`.
+#[path = "../../../../crates/core/syscall/src/victim_cap.rs"]
+pub mod victim_cap;
 
 #[path = "../../../../crates/core/syscall/src/sleep.rs"]
 pub mod sleep;
@@ -593,9 +636,12 @@ pub mod domain_cap;
 #[path = "../../../../crates/core/syscall/src/thread_cap.rs"]
 #[expect(dead_code, reason = "The harness mounts thread-capability minting without the kernel thread creator")]
 pub mod thread_cap;
+// `NODE_SWAP_ON` and `NODE_SWAP_OFF`: `invoke` dispatches a `ty::SWAP` handle to it and `caps` queries it.
+#[path = "../../../../crates/core/syscall/src/swap_ctl.rs"]
+pub mod swap_ctl;
 // The handle family: `SYS_CAP_INFO` is driven directly (the dispatch is a stand-in).
 #[path = "../../../../crates/core/syscall/src/caps.rs"]
-#[expect(dead_code, reason = "The harness drives capability queries without the full dispatch table")]
+#[cfg_attr(not(test), expect(dead_code, reason = "The harness drives capability queries without the full dispatch table"))]
 pub mod caps;
 
 // `handlers.rs`'s `sys_fork` names `crate::foreign_fork`. The real file
@@ -614,6 +660,9 @@ pub mod seed_row {
 
 #[cfg(any(test, fuzzing))]
 pub use handlers::fuzz_invoke;
+
+#[path = "../../../../crates/core/syscall/src/exec_bounce.rs"]
+mod exec_bounce;
 
 mod handlers {
     #![expect(dead_code, unused_imports, reason = "The hosted dispatcher retains kernel helpers outside the exercised syscall paths")]
@@ -736,6 +785,12 @@ mod handlers {
     }
 
     #[cfg(test)]
+    mod age_table {
+        use super::*;
+        include!("age_table.rs");
+    }
+
+    #[cfg(test)]
     mod mprotect_reclaim {
         use super::*;
         include!("mprotect_reclaim.rs");
@@ -754,15 +809,33 @@ mod handlers {
     }
 
     #[cfg(test)]
+    mod relro_seal {
+        use super::*;
+        include!("relro_seal.rs");
+    }
+
+    #[cfg(test)]
     mod phys_ranges {
         use super::*;
         include!("phys_ranges.rs");
     }
 
     #[cfg(test)]
+    mod leaf_table_walkers {
+        use super::*;
+        include!("leaf_table_walkers.rs");
+    }
+
+    #[cfg(test)]
     mod thp_vmm {
         use super::*;
         include!("thp_vmm.rs");
+    }
+
+    #[cfg(test)]
+    mod anon_runs {
+        use super::*;
+        include!("anon_runs.rs");
     }
 
     #[cfg(test)]
@@ -796,10 +869,10 @@ mod handlers {
         pub(super) use super::harness::serial;
         pub(super) use azos_abi::cap::CapPerms;
         pub(super) use azos_abi::error::Status;
-        pub(super) use azos_abi::invoke::{DOMAIN_MEMINFO, DOMAIN_SELF, DOMAIN_SUBREAPER, DOMAIN_UPTIME, INVOKE_REGS, LOG_CONSOLE_WRITE};
+        pub(super) use azos_abi::invoke::{DOMAIN_SELF, DOMAIN_SUBREAPER, DOMAIN_UPTIME, INVOKE_REGS, LOG_CONSOLE_WRITE};
         pub(super) use azos_abi::ipc_msg::MsgDesc;
         pub(super) use azos_abi::syscall_nr::SUBREAPER_GET;
-        pub(super) const SELF: u64 = DOMAIN_SELF.as_raw() as u64;
+        pub(super) const SELF: u64 = DOMAIN_SELF.to_wire();
     }
     #[cfg(any(test, fuzzing))]
     pub mod fuzz_invoke {
@@ -923,6 +996,75 @@ mod handlers {
     }
 
     #[cfg(test)]
+    mod handle_mask {
+        use super::harness::serial;
+        use azos_abi::cap::{ty, CapPerms};
+        use azos_abi::syscall_nr::{CAP_INFO_LOOKUP, CAP_INFO_QUERY};
+        use azos_caps::cap::targets::Port;
+        use azos_caps::cap_store;
+        use crate::caps;
+        use crate::dispatch::SyscallOut;
+
+        #[test]
+        fn returned_handle_opens_in_domain() {
+            let _g = serial();
+            let a = 12501;
+            let b = 12502;
+            for (tid, slot) in [(a, 51), (b, 52)] {
+                ipc_task_pool::shim_bind(tid, slot);
+                cap_store::reset(tid);
+            }
+            azos_sched::set_current_task_tid(a);
+            let ha = cap_store::grant::<Port>(a, CapPerms::READ, 1).unwrap().raw();
+            let hb = cap_store::grant::<Port>(b, CapPerms::READ, 1).unwrap().raw();
+            assert_eq!(ha, hb);
+            let mut out = SyscallOut::new();
+            let returned = caps::sys_cap_info(0, CAP_INFO_LOOKUP, u64::from(ty::PORT.raw()), 1, &mut out);
+            assert!(returned > 0);
+            let word = returned as u64;
+            assert_eq!(caps::open_handle(a, word), Ok(ha));
+            if azos_limits::CAP_HANDLE_MASK {
+                assert_ne!(word, ha.to_wire());
+                azos_sched::set_current_task_tid(b);
+                assert_eq!(
+                    caps::sys_cap_info(word, CAP_INFO_QUERY, 0, 0, &mut out),
+                    azos_abi::error::Status::CapStale.to_syscall_ret()
+                );
+            }
+        }
+
+        #[test]
+        fn received_handle_matches_receiver() {
+            let _g = serial();
+            let a = 12503;
+            let b = 12504;
+            for (tid, slot) in [(a, 51), (b, 52)] {
+                ipc_task_pool::shim_bind(tid, slot);
+                cap_store::reset(tid);
+            }
+            let h = cap_store::grant::<Port>(a, CapPerms::RW_DELEGATE, 1).unwrap().raw();
+            let moved = cap_store::move_cap(a, b, h, Some(CapPerms::READ)).unwrap();
+            let word = caps::seal_cap_desc(b, moved).handle;
+            assert_eq!(caps::open_handle(b, word), Ok(moved));
+            if azos_limits::CAP_HANDLE_MASK {
+                assert_ne!(caps::open_handle(a, word), Ok(moved));
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod io_run {
+        use super::*;
+        include!("io_run.rs");
+    }
+
+    #[cfg(test)]
+    mod send_run {
+        use super::*;
+        include!("send_run.rs");
+    }
+
+    #[cfg(test)]
     mod endpoint_close {
         use super::*;
         include!("endpoint_close.rs");
@@ -935,9 +1077,27 @@ mod handlers {
     }
 
     #[cfg(test)]
+    mod net_caps {
+        use super::*;
+        include!("net_caps.rs");
+    }
+
+    #[cfg(test)]
     mod socket_move {
         use super::*;
         include!("socket_move.rs");
+    }
+
+    #[cfg(test)]
+    mod socket_window {
+        use super::*;
+        include!("socket_window.rs");
+    }
+
+    #[cfg(test)]
+    mod file_move {
+        use super::*;
+        include!("file_move.rs");
     }
 
     #[cfg(test)]
@@ -959,6 +1119,12 @@ mod handlers {
     }
 
     #[cfg(test)]
+    mod exec_bounce_pool {
+        use super::*;
+        include!("exec_bounce_pool.rs");
+    }
+
+    #[cfg(test)]
     mod image_frames_tests {
         use super::*;
         include!("image_frames_tests.rs");
@@ -977,8 +1143,24 @@ mod handlers {
     }
 
     #[cfg(test)]
+    mod swap_ctl_tests {
+        use super::*;
+        include!("swap_ctl_tests.rs");
+    }
+
+    #[cfg(test)]
     mod personality_authority {
         include!("personality_authority.rs");
+    }
+
+    #[cfg(test)]
+    mod fd_restart_pair {
+        include!("fd_restart_pair.rs");
+    }
+
+    #[cfg(test)]
+    mod relro_kept_path {
+        include!("relro_kept_path.rs");
     }
 
     #[cfg(test)]
@@ -1044,14 +1226,38 @@ mod handlers {
         use super::*;
         include!("ioring_ops_guards.rs");
 
+        mod ring_setup {
+            include!("ring_setup.rs");
+        }
+
         mod rt_socket {
             use super::*;
             include!("ioring_rt_socket.rs");
         }
 
+        mod window {
+            use super::*;
+            include!("ioring_window.rs");
+        }
+
+        mod buf_rights {
+            use super::*;
+            include!("ioring_buf_rights.rs");
+        }
+
+        mod socket_window {
+            use super::*;
+            include!("ioring_socket_window.rs");
+        }
+
         mod rt_blocks {
             use super::*;
             include!("ioring_rt_blocks.rs");
+        }
+
+        mod block_due {
+            use super::*;
+            include!("ioring_block_due.rs");
         }
 
         mod rt_sqpoll {
@@ -1120,7 +1326,7 @@ mod handlers {
         include!("volume_guards.rs");
     }
 
-    #[cfg(all(test, feature = "use-robot"))]
+    #[cfg(all(test, feature = "camera"))]
     mod frame_guards {
         use super::*;
         include!("frame_guards.rs");
@@ -1186,6 +1392,12 @@ mod handlers {
         include!("vdso_tick.rs");
     }
 
+    #[cfg(test)]
+    mod vdso_cpus {
+        use super::*;
+        include!("vdso_cpus.rs");
+    }
+
     // The native futex calls' edge (`vdso_notify.rs`).
     #[cfg(test)]
     mod futex_calls {
@@ -1207,6 +1419,12 @@ mod handlers {
     }
 
     // The tree capability mkdir/unlink/rmdir/rename/truncate need.
+    #[cfg(test)]
+    mod name_lease_tests {
+        use super::*;
+        include!("name_lease.rs");
+    }
+
     #[cfg(test)]
     mod fs_tree_caps {
         use super::*;

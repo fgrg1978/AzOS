@@ -22,11 +22,12 @@ impl azos_dma::PageSource for Pmm {
         };
         run.ok().map(|p| p.0 as u64)
     }
+    fn alloc_within(&self, len: usize, top: u64) -> Option<Option<u64>> {
+        Some(azos_mm::pmm::alloc_contiguous_below(frames(len), top).ok().map(|p| p.0 as u64))
+    }
     fn free(&self, pa: u64, len: usize) {
-        let n = frames(len);
-        if azos_mm::pmm::try_free_run(azos_mm::addr::PhysAddr(pa as usize), n).is_err() {
-            azos_records::kerr!("[DMA] the allocator refused back {} frames at {:#x}", n, pa);
-        }
+        // Asked once: between a refusal and a second try another hart can own the frames.
+        azos_mm::pmm::free_run(azos_mm::addr::PhysAddr(pa as usize), frames(len));
     }
 }
 

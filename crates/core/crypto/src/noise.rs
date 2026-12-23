@@ -35,6 +35,8 @@ pub enum Error {
     WrongState,
     /// The 2^64 - 1 message limit of a CipherState was reached.
     NonceExhausted,
+    /// A protocol name this build does not run: a hybrid post-quantum one (the `hfs` modifier of the Noise extension, a KEM after the DH name) or any other.
+    Unsupported,
 }
 
 pub type Result<T> = core::result::Result<T, Error>;
@@ -77,7 +79,28 @@ pub enum Pattern {
     Xx,
 }
 
+/// The pattern modifier of the Noise hybrid-forward-secrecy extension (revision 1, unofficial). Reserved: a name that carries it is refused until a KEM is implemented.
+pub const HYBRID_MODIFIER: &[u8] = b"hfs";
+
 impl Pattern {
+    /// The pattern a protocol name selects. A hybrid name (`Noise_XXhfs_25519+<KEM>_...`) is [`Error::Unsupported`], as is every name but the two this build runs.
+    pub fn from_protocol_name(name: &[u8]) -> Result<Pattern> {
+        if cfg!(feature = "canary-noise-hybrid") && Self::is_hybrid_name(name) {
+            return Ok(Pattern::Xx);
+        }
+        [Pattern::Ik, Pattern::Xx]
+            .into_iter()
+            .find(|p| p.protocol_name() == name)
+            .ok_or(Error::Unsupported)
+    }
+
+    /// The name's second field, the pattern with its modifiers, carries [`HYBRID_MODIFIER`].
+    pub fn is_hybrid_name(name: &[u8]) -> bool {
+        let mut fields = name.split(|&b| b == b'_');
+        let pattern = fields.nth(1).unwrap_or(&[]);
+        pattern.windows(HYBRID_MODIFIER.len()).any(|w| w == HYBRID_MODIFIER)
+    }
+
     pub const fn protocol_name(self) -> &'static [u8] {
         match self {
             Pattern::Ik => b"Noise_IK_25519_ChaChaPoly_SHA256",

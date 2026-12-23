@@ -15,16 +15,33 @@ use core::ptr;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::tls::Registry;
+use crate::tp::Tp;
 use crate::{alloc, config, futex, mem, sys};
+use azos_abi::error::Status;
 use azos_abi::syscall_nr::{SYS_CAP_CLOSE, SYS_THREAD_CREATE, SYS_THREAD_EXIT};
 
 pub use crate::tls::{Dtor, KEYS_MAX, MAX_THREADS};
 
+/// What `std::thread::available_parallelism` answers, from the online mask of the vDSO page: no system call.
+pub fn available_parallelism() -> usize {
+    use azos_abi::vdso::{online_mask, VDSO_ONLINE_MASK_MAX};
+    let mut online = [0u64; VDSO_ONLINE_MASK_MAX / 8];
+    online_mask(crate::time::page_u32, &mut online);
+    crate::tls::parallelism(&online)
+}
+
 /// Default thread stack, in bytes.
 pub const DEFAULT_STACK: usize = config::SDK_THREAD_STACK_KB * 1024;
 
-static REG: Registry = Registry::new(alloc::malloc, alloc::free);
+static REG: Registry = Registry::new(alloc::malloc_shared, alloc::free_shared);
 
+/// An address on the calling thread's stack.
+#[inline(always)]
+pub(crate) fn stack_pointer() -> usize {
+    sp()
+}
+
+#[inline(always)]
 fn sp() -> usize {
     let x = 0u8;
     ptr::addr_of!(x) as usize
@@ -40,21 +57,70 @@ pub fn key_destroy(k: usize) {
     REG.key_destroy(k)
 }
 
-/// This thread's value under `k`, or null if it was never set.
-pub fn key_get(k: usize) -> *mut u8 {
-    REG.key_get(sp(), k)
+/// The calling thread as the registry knows it: by its thread pointer, or, where that cannot be read or is not
+/// one of the registry's cells, by its stack pointer.
+#[derive(Clone, Copy)]
+pub enum Me {
+    Tp(usize),
+    Sp(usize),
 }
 
-/// Set this thread's value under `k`. `false` when the block could not be allocated.
+/// The calling thread, or `None` for one this layer did not start (a raw `SYS_THREAD_CREATE`, a foreign stack): it has no values and no allocator cache.
+#[inline]
+pub fn me() -> Option<Me> {
+    if let Some(t) = Tp::read() {
+        if REG.owns_tp(t) {
+            return Some(Me::Tp(t));
+        }
+    }
+    let s = sp();
+    REG.knows(s).then_some(Me::Sp(s))
+}
+
+impl Me {
+    /// This thread's value under `k`, or null if it was never set.
+    #[inline]
+    pub fn key_get(self, k: usize) -> *mut u8 {
+        match self {
+            Me::Tp(t) => REG.key_get_tp(t, k),
+            Me::Sp(s) => REG.key_get(s, k),
+        }
+    }
+
+    /// Set this thread's value under `k`. `false` when the block could not be allocated.
+    #[inline]
+    pub fn key_set(self, k: usize, v: *mut u8) -> bool {
+        match self {
+            Me::Tp(t) => REG.key_set_tp(t, k, v),
+            Me::Sp(s) => REG.key_set(s, k, v),
+        }
+    }
+}
+
+/// This thread's value under `k`, or null if it was never set, or the thread is not one this layer started.
+pub fn key_get(k: usize) -> *mut u8 {
+    me().map_or(ptr::null_mut(), |m| m.key_get(k))
+}
+
+/// Set this thread's value under `k`. `false` when the block could not be allocated, or the thread is not one this layer started.
 pub fn key_set(k: usize, v: *mut u8) -> bool {
-    REG.key_set(sp(), k, v)
+    me().is_some_and(|m| m.key_set(k, v))
+}
+
+/// Make the calling thread the main thread, from the stack pointer `sp0` it entered with: its stack is the range
+/// below it up to `USER_STACK_MAX_KB`, and where the ISA allows its thread pointer names its cell. Before this no
+/// thread is the main thread.
+pub fn adopt_main(sp0: usize) {
+    let hi = mem::page_up(sp0);
+    REG.set_main(hi.saturating_sub(config::USER_STACK_MAX_KB * 1024), hi);
+    Tp::write(REG.tp_of(None));
 }
 
 /// A started thread: its stack, exit word, function, and the `Cap<Thread>` from create.
 /// Drop closes that handle.
 pub struct Thread {
     ctl: *mut Ctl,
-    handle: u32,
+    handle: azos_abi::cap::HandleWord,
 }
 
 // SAFETY: the control block is only touched by the creator (before the
@@ -87,23 +153,19 @@ extern "C" fn trampoline(_zero: u64, _sp: u64, arg: u64) -> ! {
     sys::trap()
 }
 
-const NO_MEMORY: isize = azos_abi::error::Status::NoMemory.to_syscall_ret() as isize;
-const AGAIN: isize = azos_abi::error::Status::Again.to_syscall_ret() as isize;
-
 /// Start `f(arg)` on a new stack of `stack` bytes, rounded up to pages. 0 uses the default.
-/// `Err` is the native code.
-pub fn spawn(stack: usize, f: extern "C" fn(usize), arg: usize) -> Result<Thread, isize> {
+pub fn spawn(stack: usize, f: extern "C" fn(usize), arg: usize) -> Result<Thread, Status> {
     let len = mem::page_up(if stack == 0 { DEFAULT_STACK } else { stack });
-    let Some(base) = mem::map(len) else { return Err(NO_MEMORY) };
-    let ctl = alloc::malloc(core::mem::size_of::<Ctl>(), core::mem::align_of::<Ctl>()) as *mut Ctl;
+    let Some(base) = mem::map(len) else { return Err(Status::NoMemory) };
+    let ctl = alloc::malloc_shared(core::mem::size_of::<Ctl>(), core::mem::align_of::<Ctl>()) as *mut Ctl;
     if ctl.is_null() {
         mem::unmap(base, len);
-        return Err(NO_MEMORY);
+        return Err(Status::NoMemory);
     }
     let Some(slot) = REG.claim(base, len) else {
-        alloc::free(ctl as *mut u8, core::mem::size_of::<Ctl>());
+        alloc::free_shared(ctl as *mut u8, core::mem::size_of::<Ctl>());
         mem::unmap(base, len);
-        return Err(AGAIN);
+        return Err(Status::Again);
     };
     // SAFETY: fresh memory of the right size and alignment.
     unsafe {
@@ -119,17 +181,19 @@ pub fn spawn(stack: usize, f: extern "C" fn(usize), arg: usize) -> Result<Thread
             ctl as u64,
             // `ctl` is live, and this field's address stays put.
             ptr::addr_of!((*ctl).ctid) as u64,
-            0,
+            REG.tp_of(Some(slot)) as u64,
             0,
         )
     };
-    if r <= 0 {
-        REG.release(slot);
-        alloc::free(ctl as *mut u8, core::mem::size_of::<Ctl>());
-        mem::unmap(base, len);
-        return Err(if r == 0 { -1 } else { r });
+    match sys::answer(r).and_then(|h| if h == 0 { Err(Status::Refused) } else { Ok(h) }) {
+        Ok(handle) => Ok(Thread { ctl, handle }),
+        Err(e) => {
+            REG.release(slot);
+            alloc::free_shared(ctl as *mut u8, core::mem::size_of::<Ctl>());
+            mem::unmap(base, len);
+            Err(e)
+        }
     }
-    Ok(Thread { ctl, handle: r as u32 })
 }
 
 impl Thread {
@@ -153,7 +217,7 @@ impl Drop for Thread {
     /// stands on that stack. That is what a detach costs.
     fn drop(&mut self) {
         // SAFETY: a plain call; closing the handle does not stop the thread.
-        unsafe { sys::syscall6(SYS_CAP_CLOSE, u64::from(self.handle), 0, 0, 0, 0, 0) };
+        unsafe { sys::syscall6(SYS_CAP_CLOSE, self.handle as u64, 0, 0, 0, 0, 0) };
         // SAFETY: `ctl` is valid until freed here.
         if unsafe { (*self.ctl).ctid.load(Ordering::Acquire) } != 0 {
             return;
@@ -161,6 +225,6 @@ impl Drop for Thread {
         // SAFETY: the thread is gone; nothing else points at the block.
         let (stack, len) = unsafe { ((*self.ctl).stack, (*self.ctl).stack_len) };
         mem::unmap(stack, len);
-        alloc::free(self.ctl as *mut u8, core::mem::size_of::<Ctl>());
+        alloc::free_shared(self.ctl as *mut u8, core::mem::size_of::<Ctl>());
     }
 }

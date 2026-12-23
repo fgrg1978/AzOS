@@ -14,6 +14,7 @@
 
 use core::fmt;
 
+pub mod allow;
 pub mod bridge;
 pub mod groups;
 pub mod host;
@@ -21,9 +22,9 @@ pub mod master;
 pub mod rp1;
 pub mod window;
 
-pub use groups::{dma_aliases, isolation_groups, GroupTable, MAX_GROUPED};
-pub use master::{close_all, close_master, master_off, stop_master, MasterGate, Standing};
-pub use bridge::{place_behind_bridges, BridgePlan, BridgeWindows, MAX_BRIDGES};
+pub use groups::{bridge_buses, dma_aliases, isolation_groups, GroupTable, MAX_GROUPED};
+pub use master::{close_all, close_master, master_off, stop_master, unconfined_masters, MasterGate, Standing};
+pub use bridge::{place_behind_bridges, placed_now, BridgePlan, BridgeWindows, MAX_BRIDGES};
 pub use window::{
     resolve_bar_window, BarWindow, FirmwareWindows, HostWindow, Pool, ResolvedWindow, WindowReport,
     WindowSource, MAX_RESERVED,
@@ -101,6 +102,13 @@ pub trait ConfigSpace {
     fn read32(&self, bdf: Bdf, offset: u16) -> u32;
     fn write32(&mut self, bdf: Bdf, offset: u16, val: u32);
 
+    /// Set the Command bits `set` and clear `clear`, as one read-modify-write. A space that a thread and an interrupt handler both
+    /// reach overrides it to exclude the other writers, so a clear of Bus Master Enable is never undone by a stale write-back;
+    /// [`rmw_command`] is the plain body.
+    fn update_command(&mut self, bdf: Bdf, set: u16, clear: u16) {
+        rmw_command(self, bdf, set, clear)
+    }
+
     fn read16(&self, bdf: Bdf, offset: u16) -> u16 {
         let shift = (offset & 2) * 8;
         ((self.read32(bdf, offset & !3) >> shift) & 0xffff) as u16
@@ -166,6 +174,8 @@ pub const MAX_CAPS_PER_FUNCTION: usize = 16;
 pub struct CapabilityList {
     caps: [Option<Capability>; MAX_CAPS_PER_FUNCTION],
     len: usize,
+    /// The walk stopped before the end of the list: what follows is not known.
+    pub cut: bool,
 }
 
 impl CapabilityList {
@@ -208,6 +218,7 @@ pub fn walk_capabilities<C: ConfigSpace>(cfg: &C, bdf: Bdf) -> CapabilityList {
         ptr = next;
     }
 
+    out.cut = ptr != 0;
     out
 }
 
@@ -383,6 +394,16 @@ pub struct MsixInfo {
     pub pba_offset: u32,
 }
 
+impl MsixInfo {
+    fn table_bytes(&self) -> u64 {
+        self.table_size as u64 * MSIX_TABLE_ENTRY_SIZE as u64
+    }
+
+    fn pba_bytes(&self) -> u64 {
+        (self.table_size as u64).div_ceil(32) * 4
+    }
+}
+
 /// Parse the MSI-X capability at `cap.offset`. The table/PBA offset fields carry a BAR index in the low 3 bits: mask them off
 /// before using the rest as a byte offset.
 pub fn parse_msix<C: ConfigSpace>(cfg: &C, bdf: Bdf, cap: Capability) -> MsixInfo {
@@ -408,9 +429,7 @@ pub fn msix_fits(msix: &MsixInfo, bars: &[Option<Bar>]) -> bool {
             b.index == bir && b.kind != BarKind::Io && off as u64 + len <= b.size
         })
     };
-    let n = msix.table_size as u64;
-    fits(msix.table_bar, msix.table_offset, n * MSIX_TABLE_ENTRY_SIZE as u64)
-        && fits(msix.pba_bar, msix.pba_offset, n.div_ceil(32) * 4)
+    fits(msix.table_bar, msix.table_offset, msix.table_bytes()) && fits(msix.pba_bar, msix.pba_offset, msix.pba_bytes())
 }
 
 
@@ -427,7 +446,36 @@ pub struct FunctionInfo {
     /// `None` too when the capability is there but its table or PBA does not fit its BAR ([`msix_fits`]): the function is driven
     /// without it.
     pub msix: Option<MsixInfo>,
+    /// The function has, or may have, MSI-X structures that `msix` does not place: a table outside its BAR, two capabilities, or a
+    /// capability list that could not be read to its end.
+    pub msix_unplaced: bool,
     pub vendor_cap: Option<Capability>,
+}
+
+impl FunctionInfo {
+    /// Its assigned memory BARs.
+    pub fn memory_bars(&self) -> impl Iterator<Item = &Bar> + Clone {
+        self.bars.iter().flatten().filter(|b| b.kind != BarKind::Io && b.address != 0)
+    }
+
+    /// Bus address and length of each part of its memory that holds interrupt messages: the MSI-X table, whose words are the
+    /// address and data the function writes to interrupt a CPU, and the pending bits. Every memory BAR when their place is not
+    /// known. Plain MSI has none: its message is in configuration space.
+    pub fn message_ranges(&self) -> [Option<(u64, u64)>; BAR_COUNT] {
+        let mut out = [None; BAR_COUNT];
+        if self.msix_unplaced {
+            for (o, b) in out.iter_mut().zip(self.memory_bars()) {
+                *o = Some((b.address, b.size));
+            }
+        } else if let Some(m) = &self.msix {
+            let at = |bir: u8, off: u32, len: u64| {
+                self.memory_bars().find(|b| b.index == bir).map(|b| (b.address + off as u64, len))
+            };
+            out[0] = at(m.table_bar, m.table_offset, m.table_bytes());
+            out[1] = at(m.pba_bar, m.pba_offset, m.pba_bytes());
+        }
+        out
+    }
 }
 
 pub fn probe_function<C: ConfigSpace>(cfg: &mut C, bdf: Bdf) -> Option<FunctionInfo> {
@@ -442,9 +490,11 @@ pub fn probe_function<C: ConfigSpace>(cfg: &mut C, bdf: Bdf) -> Option<FunctionI
 
     let msi = caps.find(CAP_ID_MSI).map(|c| parse_msi(cfg, bdf, c));
     let msix = caps.find(CAP_ID_MSIX).map(|c| parse_msix(cfg, bdf, c)).filter(|m| msix_fits(m, &bars));
+    let msix_caps = caps.iter().filter(|c| c.id == CAP_ID_MSIX).count();
+    let msix_unplaced = caps.cut || msix_caps != usize::from(msix.is_some());
     let vendor_cap = caps.find(CAP_ID_VENDOR);
 
-    Some(FunctionInfo { bdf, vendor, device, class, bars, bar_count, msi, msix, vendor_cap })
+    Some(FunctionInfo { bdf, vendor, device, class, bars, bar_count, msi, msix, msix_unplaced, vendor_cap })
 }
 
 /// Buses [`enumerate_tree`] walks at most; a bridge pointing back is cut by the visited set, a long chain by this bound.
@@ -663,7 +713,17 @@ pub const CMD_INTX_DISABLE: u16 = 1 << 10;
 /// Command and Status share one dword; Status's upper bits are RW1C error flags, so writing back what Status reads could clear a
 /// real pending error. Writing 0 for the Status half is always safe.
 pub fn set_command_bits<C: ConfigSpace>(cfg: &mut C, bdf: Bdf, bits: u16) {
-    set_command_bits_on(&mut Function::new(cfg, bdf), bits)
+    if cfg!(feature = "command-rmw-direct-canary") {
+        set_command_bits_on(&mut Function::new(cfg, bdf), bits)
+    } else {
+        cfg.update_command(bdf, bits, 0)
+    }
+}
+
+/// The read-modify-write of [`ConfigSpace::update_command`]; Status's RW1C half is written 0.
+pub fn rmw_command<C: ConfigSpace + ?Sized>(cfg: &mut C, bdf: Bdf, set: u16, clear: u16) {
+    let cur = cfg.read16(bdf, OFF_COMMAND);
+    cfg.write32(bdf, OFF_COMMAND, u32::from((cur | set) & !clear));
 }
 
 #[inline(always)]
@@ -676,8 +736,12 @@ pub fn set_command_bits_on<P: PciConfig>(f: &mut P, bits: u16) {
 /// Clear `bits` in the Command register, writing 0 to Status (RW1C, see [`set_command_bits`]). Used before re-assigning the BARs
 /// of a function whose Memory Space decode an earlier user left on: [`assign_bar`] requires decode off.
 pub fn clear_command_bits<C: ConfigSpace>(cfg: &mut C, bdf: Bdf, bits: u16) {
-    let cur = cfg.read16(bdf, OFF_COMMAND);
-    cfg.write32(bdf, OFF_COMMAND, (cur & !bits) as u32);
+    if cfg!(feature = "command-rmw-direct-canary") {
+        let cur = cfg.read16(bdf, OFF_COMMAND);
+        cfg.write32(bdf, OFF_COMMAND, (cur & !bits) as u32);
+    } else {
+        cfg.update_command(bdf, 0, bits)
+    }
 }
 
 
@@ -771,6 +835,12 @@ pub fn program_msi_on<P: PciConfig>(f: &mut P, msi: &MsiInfo, addr: u64, data: u
     true
 }
 
+/// Clear MSI Enable (Message Control bit 0): the function sends no message until [`program_msi`] turns it on again.
+pub fn msi_disable<C: ConfigSpace>(cfg: &mut C, bdf: Bdf, msi: &MsiInfo) {
+    let dword = cfg.read32(bdf, msi.cap_offset);
+    cfg.write32(bdf, msi.cap_offset, dword & !((MSGCTRL_MSI_ENABLE as u32) << 16));
+}
+
 pub fn msi_is_enabled<C: ConfigSpace>(cfg: &mut C, bdf: Bdf, msi: &MsiInfo) -> bool {
     msi_is_enabled_on(&Function::new(cfg, bdf), msi)
 }
@@ -798,6 +868,18 @@ pub fn program_msix_entry<M: azos_drvkit::Mmio>(
     mem.write32(base + 4, (addr >> 32) as u32);
     mem.write32(base + 8, data);
     mem.write32(base + 12, if masked { MSIX_VECTOR_CTRL_MASK } else { 0 });
+    true
+}
+
+/// Hold vector `index` masked in `msix`'s table, or open it: a message the function raises meanwhile waits in the PBA and goes out when
+/// it is opened. The read back pushes the write to the device. `false` past the table.
+pub fn mask_msix_entry<M: azos_drvkit::Mmio>(mem: &M, msix: &MsixInfo, index: u16, masked: bool) -> bool {
+    if index >= msix.table_size {
+        return false;
+    }
+    let ctrl = msix.table_offset as usize + msix_table_entry_offset(index) as usize + 12;
+    mem.write32(ctrl, if masked { MSIX_VECTOR_CTRL_MASK } else { 0 });
+    let _ = mem.read32(ctrl);
     true
 }
 

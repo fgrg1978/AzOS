@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Exact integer mirror of `flight/src/lib.rs` `mixer_compute`. Throttle range is 0-1000.
+//! Integer mirror of `mix` in `flight/src/mixer.rs`, with a floor of 0. Throttle range is 0-1000.
 
 pub const MAX_MOTORS: usize = 8;
 /// Full throttle (100.0 %).
@@ -100,20 +100,20 @@ pub fn mixer_compute(
             let t = throttle / 2;
             out.motors[0] = clamp_throttle(t + pitch - yaw);
             out.motors[1] = clamp_throttle(t + pitch + yaw);
-            out.motors[2] = clamp_throttle(t - roll * S120 / 1000 + pitch * C120 / 1000 - yaw);
-            out.motors[3] = clamp_throttle(t - roll * S120 / 1000 + pitch * C120 / 1000 + yaw);
-            out.motors[4] = clamp_throttle(t + roll * S120 / 1000 + pitch * C120 / 1000 - yaw);
-            out.motors[5] = clamp_throttle(t + roll * S120 / 1000 + pitch * C120 / 1000 + yaw);
+            out.motors[2] = clamp_throttle(t + roll * S120 / 1000 + pitch * C120 / 1000 - yaw);
+            out.motors[3] = clamp_throttle(t + roll * S120 / 1000 + pitch * C120 / 1000 + yaw);
+            out.motors[4] = clamp_throttle(t - roll * S120 / 1000 + pitch * C120 / 1000 - yaw);
+            out.motors[5] = clamp_throttle(t - roll * S120 / 1000 + pitch * C120 / 1000 + yaw);
         }
         FrameType::HexX => {
             out.count = 6;
             const ARMS: [(i32, i32, i32); 6] = [
-                ( 500,  866, -1),
-                ( 1000, 0,    1),
-                ( 500, -866, -1),
-                (-500, -866,  1),
-                (-1000, 0,   -1),
-                (-500,  866,  1),
+                (-500,  866, -1),
+                (-1000, 0,    1),
+                (-500, -866, -1),
+                ( 500, -866,  1),
+                ( 1000, 0,   -1),
+                ( 500,  866,  1),
             ];
             for (i, &(sr, cp, cy)) in ARMS.iter().enumerate() {
                 out.motors[i] = clamp_throttle(throttle + roll * sr / 1000
@@ -230,8 +230,8 @@ mod tests {
     #[test]
     fn hexx_roll_direction() {
         let out = mixer_compute(FrameType::HexX, 500, 200, 0, 0);
-        assert!(out.motors[1] > 500, "HexX roll: M1 should be > 500");
-        assert!(out.motors[4] < 500, "HexX roll: M4 should be < 500");
+        assert!(out.motors[1] < 500, "HexX roll to the right: the right motor gives way");
+        assert!(out.motors[4] > 500, "HexX roll to the right: the left motor lifts");
     }
 
     #[test]

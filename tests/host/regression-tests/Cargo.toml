@@ -18,6 +18,11 @@ description = "Host-side regression tests for kernel bugs found and fixed. Exclu
 driver-swap = []
 boot-slots = []
 unbuilt-swap-flipped-canary = []
+# `release_follows_root_install` must go red: the switch releases the old task first.
+switch-early-release-canary = []
+# Pulled in by #[path] from crates/drivers/dtb/src/dt_numa.rs.
+dtb-numa-cpu-width-canary = []
+dtb-numa-partial-canary = []
 
 [dependencies]
 azos_common = { path = "../../../crates/core/common" }

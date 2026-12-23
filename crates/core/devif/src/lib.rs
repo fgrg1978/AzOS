@@ -5,7 +5,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-pub const API_LEVEL: u16 = 12;
+pub const API_LEVEL: u16 = 20;
 
 pub use azos_idl::{Cap, IdlError, Lent, MsgDesc, Reader, Result as IdlResult, Transport, Wire, Writer};
 
@@ -13,6 +13,9 @@ pub mod call_slot;
 
 pub mod outcome;
 pub use outcome::Out;
+
+pub mod stop;
+pub use stop::StopTaken;
 
 pub mod entropy;
 pub use entropy::{Entropy, EntropyCall, EntropyClient, EntropyIdl, ENTROPY_ID};
@@ -176,6 +179,19 @@ fn sensor_type(rest: &str) -> Option<u32> {
     index_below(rest, sensor::TYPES)
 }
 
+/// `clock` only reads (badge 0); `clock.ntp`, `clock.ptp` and `clock.ptp.pinned` carry the source a sampler may report; `clock.rtc` writes the chip and `clock.step` steps the wall clock as the operator.
+fn clock_source(rest: &str) -> Option<u32> {
+    match rest {
+        "" => Some(0),
+        "ntp" => Some(clock::SOURCE_NTP),
+        "ptp" => Some(clock::SOURCE_PTP),
+        "ptp.pinned" => Some(clock::SOURCE_PTP_PINNED),
+        "rtc" => Some(clock::ROLE_RTC),
+        "step" => Some(clock::ROLE_STEP),
+        _ => None,
+    }
+}
+
 fn frame_camera(rest: &str) -> Option<u32> {
     index_below(rest, frame::CAMERAS)
 }
@@ -290,7 +306,7 @@ pub const IFACES: &[Iface] = &[
     Iface { name: "sensor", id: SENSOR_ID, key: key::SENSOR, resource: sensor_type },
     Iface { name: "time", id: TIME_ID, key: key::TIME, resource: no_resource },
     Iface { name: "block", id: BLOCK_ID, key: key::BLOCK, resource: block_partition },
-    Iface { name: "clock", id: CLOCK_ID, key: key::CLOCK, resource: no_resource },
+    Iface { name: "clock", id: CLOCK_ID, key: key::CLOCK, resource: clock_source },
     Iface { name: "spi", id: SPI_ID, key: key::SPI, resource: spi_device },
     Iface { name: "can", id: CAN_ID, key: key::CAN, resource: can_controller },
     Iface { name: "uart", id: UART_ID, key: key::UART, resource: uart_port },

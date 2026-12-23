@@ -10,7 +10,7 @@ use azos_ipc::memobj::{
     shim_set_word_hook, MapAccess, MemPerms,
 };
 use azos_arch_api::PagePerms;
-use azos_sched::futex_table::{self as ft, FutexEnv, Key, WaitResult};
+use azos_sched::futex_table::{self as ft, FutexEnv, Key, Tid, WaitResult};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
@@ -29,7 +29,7 @@ impl FutexEnv for Env {
     fn block(&self, _deadline: u64) -> bool {
         false
     }
-    fn wake(&self, _tid: u32, _deadline: u64) {}
+    fn wake(&self, _tid: Tid, _deadline: u64) {}
 }
 
 fn committed(pt: usize, va: usize) -> bool {

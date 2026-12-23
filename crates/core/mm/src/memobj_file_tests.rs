@@ -64,6 +64,25 @@ fn flush_store_survives_last_exit() {
     the_store_after_the_copy_survives(|_| memobj_release_all(A));
 }
 
+/// **Canary (by hand)**: `fill_page` taking an error as 0 bytes: the page is resident, zeros, and the write dirties it.
+#[test]
+fn failed_fill_is_never_dirty() {
+    let _g = setup();
+    let _h = Hooks::install();
+    let (f, r, _) = window();
+    let before = f.data.lock().unwrap().clone();
+    f.fail_reads.store(true, Ordering::SeqCst);
+    for write in [false, true] {
+        assert_eq!(memobj_paged_frame_ref(r, 1, write), Err(PagedError::Io(PageIoError::Io)), "write {write}");
+    }
+    assert_eq!(memobj_paged_write_ref(r, PAGE + 3, b"new").err(), Some(PagedError::Io(PageIoError::Io)));
+    let info = memobj_paged_info_ref(r).unwrap();
+    assert_eq!((info.resident, info.dirty), (0, 0), "a page that did not load is not in the cache");
+    f.fail_reads.store(false, Ordering::SeqCst);
+    assert_eq!(memobj_paged_writeback_ref(r), Ok(0));
+    assert!(f.writes.lock().unwrap().is_empty() && *f.data.lock().unwrap() == before, "the file was written");
+}
+
 /// A read-only mapping stores nothing: ending it marks nothing dirty.
 #[test]
 fn ending_ro_mapping_dirties_none() {
@@ -94,19 +113,19 @@ fn leaf_published_under_table_lock() {
     let _h = Hooks::install();
     let (_f, r, _) = mapped_writable();
     let p1 = memobj_page_phys_ref(r, 1).unwrap().expect("resident");
-    assert_eq!(memobj_publish_leaf_ref(r, ROOT_A, 1, p1, true, true, publish), Some(true));
+    assert_eq!(memobj_publish_leaf_ref(r, ROOT_A, 1, VA + PAGE, p1, true, true, publish), Some(true));
     assert!(!UNLOCKED.load(Ordering::SeqCst), "the leaf was published outside the table's lock");
     assert_eq!(RAN.load(Ordering::SeqCst), 1);
 
-    assert_eq!(memobj_publish_leaf_ref(r, ROOT_A, 1, p1 + PAGE, true, true, publish), Some(false), "another frame");
-    assert_eq!(memobj_publish_leaf_ref(r, ROOT_A + 0x1000, 1, p1, true, true, publish), None, "another space");
-    assert_eq!(memobj_publish_leaf_ref(r, ROOT_A, 3, p1, true, true, publish), None, "past the window");
+    assert_eq!(memobj_publish_leaf_ref(r, ROOT_A, 1, VA + PAGE, p1 + PAGE, true, true, publish), Some(false), "another frame");
+    assert_eq!(memobj_publish_leaf_ref(r, ROOT_A + 0x1000, 1, VA + PAGE, p1, true, true, publish), None, "another space");
+    assert_eq!(memobj_publish_leaf_ref(r, ROOT_A, 3, VA + 3 * PAGE, p1, true, true, publish), None, "past the window");
     assert_eq!(RAN.load(Ordering::SeqCst), 1, "a refused leaf ran its publish");
 
     assert_eq!(memobj_take_mapping_ref(A, r).unwrap(), Some((VA, 3)));
-    assert_eq!(memobj_publish_leaf_ref(r, ROOT_A, 1, p1, true, false, publish), None, "no record, no leaf, though the frame is resident");
+    assert_eq!(memobj_publish_leaf_ref(r, ROOT_A, 1, VA + PAGE, p1, true, false, publish), None, "no record, no leaf, though the frame is resident");
     assert_eq!(RAN.load(Ordering::SeqCst), 1);
-    assert_eq!(memobj_paged_frame_mapped_ref(r, ROOT_A, 1, false), Err(PagedError::Obj(MemObjError::Closed)));
+    assert_eq!(memobj_paged_frame_mapped_ref(r, ROOT_A, 1, VA + PAGE, false), Err(PagedError::Obj(MemObjError::Closed)));
 }
 
 /// A write leaf needs a record that writes: a read-only record gets a read leaf.
@@ -118,11 +137,11 @@ fn write_leaf_needs_writable_record() {
     memobj_acquire_ref(A, r).expect("acquire");
     assert_eq!(memobj_note_mapping_ref(A, r, sp(ROOT_A), VA, 3, MapAccess::RO), Ok(true));
     let p = memobj_paged_frame_ref(r, 1, false).expect("fill");
-    assert_eq!(memobj_publish_leaf_ref(r, ROOT_A, 1, p, true, true, || true), Some(false));
-    assert_eq!(memobj_publish_leaf_ref(r, ROOT_A, 1, p, true, false, || true), Some(true));
-    assert_eq!(memobj_paged_frame_mapped_ref(r, ROOT_A, 1, true), Ok((p, false)), "a write fault of a read-only record gets a read leaf");
+    assert_eq!(memobj_publish_leaf_ref(r, ROOT_A, 1, VA + PAGE, p, true, true, || true), Some(false));
+    assert_eq!(memobj_publish_leaf_ref(r, ROOT_A, 1, VA + PAGE, p, true, false, || true), Some(true));
+    assert_eq!(memobj_paged_frame_mapped_ref(r, ROOT_A, 1, VA + PAGE, true), Ok((p, false)), "a write fault of a read-only record gets a read leaf");
     memobj_install_done_ref(r, 1);
-    assert_eq!(memobj_paged_frame_mapped_ref(r, ROOT_A, 1, false), Ok((p, false)));
+    assert_eq!(memobj_paged_frame_mapped_ref(r, ROOT_A, 1, VA + PAGE, false), Ok((p, false)));
     memobj_install_done_ref(r, 1);
 }
 
@@ -132,9 +151,13 @@ static SHOT: StdMutex<Vec<(usize, usize, usize, bool)>> = StdMutex::new(Vec::new
 static IN_SHOOT: StdMutex<Option<fn()>> = StdMutex::new(None);
 static OBJ: AtomicU32 = AtomicU32::new(0);
 
+/// Bit `k`: the leaf of the window's page `k` reads as written when the take clears it. Every page, unless a test says.
+static LEAF_WRITTEN: AtomicU64 = AtomicU64::new(u64::MAX);
+
 fn take_clear(root: usize, va: usize) -> LeafClear {
     TAKEN.lock().unwrap().push((root, va));
-    LeafClear::Cleared { va, pages: 1 }
+    let k = ((va - VA) / PAGE) as u32;
+    LeafClear::Cleared { va, pages: 1, written: (LEAF_WRITTEN.load(Ordering::SeqCst) >> k) & 1 }
 }
 
 fn take_shoot(root: usize, va: usize, pages: usize) {
@@ -175,7 +198,7 @@ fn contain_dirty_after_shootdown() {
     OBJ.store(r, Ordering::SeqCst);
     *IN_SHOOT.lock().unwrap() = Some(flush_then_store);
     memobj_contain_writable_shared(true);
-    assert_eq!(SHOT.lock().unwrap().as_slice(), [(ROOT_A, VA, 3, true)], "one shootdown for the window, with the table free");
+    assert_eq!(SHOT.lock().unwrap().as_slice(), [(ROOT_A, VA + PAGE, 1, true)], "one shootdown for the resident leaf, with the table free");
     assert_eq!(memobj_paged_info_ref(r).unwrap().dirty, 0b10, "the store the flusher missed is marked");
     assert_eq!(memobj_paged_drop_clean(8), 0);
     assert_eq!(memobj_paged_writeback_ref(r), Ok(1));
@@ -192,11 +215,11 @@ fn no_write_leaf_during_shootdown() {
     fn fault_in_the_gap() {
         let r = OBJ.load(Ordering::SeqCst);
         let p = memobj_page_phys_ref(r, 1).unwrap().expect("resident");
-        let asked = memobj_paged_frame_mapped_ref(r, ROOT_A, 1, true);
+        let asked = memobj_paged_frame_mapped_ref(r, ROOT_A, 1, VA + PAGE, true);
         if asked.is_ok() {
             memobj_install_done_ref(r, 1);
         }
-        *GRANT.lock().unwrap() = Some((asked, memobj_publish_leaf_ref(r, ROOT_A, 1, p, true, true, || true)));
+        *GRANT.lock().unwrap() = Some((asked, memobj_publish_leaf_ref(r, ROOT_A, 1, VA + PAGE, p, true, true, || true)));
     }
     let _g = setup();
     let _h = Hooks::install();
@@ -223,11 +246,11 @@ fn contain_refuses_writes_leave_restores() {
     let p1 = memobj_page_phys_ref(r, 1).unwrap().expect("resident");
     assert!(word_write());
     memobj_contain_writable_shared(true);
-    let window = vec![(ROOT_A, VA), (ROOT_A, VA + PAGE), (ROOT_A, VA + 2 * PAGE)];
-    assert_eq!(*TAKEN.lock().unwrap(), window, "every leaf of the window went");
-    assert_eq!(memobj_publish_leaf_ref(r, ROOT_A, 1, p1, true, true, || true), Some(false), "no write leaf");
-    assert_eq!(memobj_publish_leaf_ref(r, ROOT_A, 1, p1, true, false, || true), Some(true), "a read leaf");
-    assert_eq!(memobj_paged_frame_mapped_ref(r, ROOT_A, 1, true), Ok((p1, false)));
+    let window = vec![(ROOT_A, VA + PAGE)];
+    assert_eq!(*TAKEN.lock().unwrap(), window, "every leaf of the window went: a page has one only while it is resident");
+    assert_eq!(memobj_publish_leaf_ref(r, ROOT_A, 1, VA + PAGE, p1, true, true, || true), Some(false), "no write leaf");
+    assert_eq!(memobj_publish_leaf_ref(r, ROOT_A, 1, VA + PAGE, p1, true, false, || true), Some(true), "a read leaf");
+    assert_eq!(memobj_paged_frame_mapped_ref(r, ROOT_A, 1, VA + PAGE, true), Ok((p1, false)));
     memobj_install_done_ref(r, 1);
     assert!(!word_write(), "a futex word write through the holder is refused");
     assert!(memobj_with_mapped_word(A, VA + PAGE, false, |_, _, w| w.load(Ordering::SeqCst)).unwrap().is_some());
@@ -237,7 +260,7 @@ fn contain_refuses_writes_leave_restores() {
 
     memobj_contain_writable_shared(false);
     assert_eq!(*TAKEN.lock().unwrap(), window, "the read leaves go so the next fault installs write leaves");
-    assert_eq!(memobj_paged_frame_mapped_ref(r, ROOT_A, 1, true), Ok((p1, true)));
+    assert_eq!(memobj_paged_frame_mapped_ref(r, ROOT_A, 1, VA + PAGE, true), Ok((p1, true)));
     memobj_install_done_ref(r, 1);
     assert!(word_write());
 }
@@ -255,11 +278,11 @@ fn booking_while_contained_is_capped() {
     memobj_contain_writable_shared(true);
     assert_eq!(memobj_note_mapping_ref(A, r, sp(ROOT_A), VA, 3, MapAccess::RW), Ok(true));
     let p1 = memobj_paged_frame_ref(r, 1, false).expect("fill");
-    assert_eq!(memobj_paged_frame_mapped_ref(r, ROOT_A, 1, true), Ok((p1, false)));
+    assert_eq!(memobj_paged_frame_mapped_ref(r, ROOT_A, 1, VA + PAGE, true), Ok((p1, false)));
     memobj_install_done_ref(r, 1);
     assert!(!word_write(), "the record itself was booked read-only");
     memobj_contain_writable_shared(false);
-    assert_eq!(memobj_paged_frame_mapped_ref(r, ROOT_A, 1, true), Ok((p1, true)));
+    assert_eq!(memobj_paged_frame_mapped_ref(r, ROOT_A, 1, VA + PAGE, true), Ok((p1, true)));
     memobj_install_done_ref(r, 1);
     assert!(word_write());
 
@@ -269,7 +292,7 @@ fn booking_while_contained_is_capped() {
     memobj_contain_writable_shared(true);
     memobj_contain_writable_shared(false);
     assert!(TAKEN.lock().unwrap().is_empty(), "a read-only mapping is not touched");
-    assert_eq!(memobj_paged_frame_mapped_ref(r, ROOT_A, 1, true), Ok((p1, false)));
+    assert_eq!(memobj_paged_frame_mapped_ref(r, ROOT_A, 1, VA + PAGE, true), Ok((p1, false)));
     memobj_install_done_ref(r, 1);
 }
 
@@ -285,11 +308,11 @@ fn read_leaf_retried_after_contain() {
     let (_f, r, _) = mapped_writable();
     let p1 = memobj_page_phys_ref(r, 1).unwrap().expect("resident");
     memobj_contain_writable_shared(true);
-    assert_eq!(memobj_paged_frame_mapped_ref(r, ROOT_A, 1, true), Ok((p1, false)));
+    assert_eq!(memobj_paged_frame_mapped_ref(r, ROOT_A, 1, VA + PAGE, true), Ok((p1, false)));
     memobj_contain_writable_shared(false);
-    assert_eq!(memobj_publish_leaf_ref(r, ROOT_A, 1, p1, true, false, || true), Some(false), "the fault looks again");
-    assert_eq!(memobj_publish_leaf_ref(r, ROOT_A, 1, p1, false, false, || true), Some(true), "a fault that only reads keeps its read leaf");
-    assert_eq!(memobj_paged_frame_mapped_ref(r, ROOT_A, 1, true), Ok((p1, true)));
+    assert_eq!(memobj_publish_leaf_ref(r, ROOT_A, 1, VA + PAGE, p1, true, false, || true), Some(false), "the fault looks again");
+    assert_eq!(memobj_publish_leaf_ref(r, ROOT_A, 1, VA + PAGE, p1, false, false, || true), Some(true), "a fault that only reads keeps its read leaf");
+    assert_eq!(memobj_paged_frame_mapped_ref(r, ROOT_A, 1, VA + PAGE, true), Ok((p1, true)));
     memobj_install_done_ref(r, 1);
     memobj_install_done_ref(r, 1);
 }
@@ -305,7 +328,7 @@ fn protect_not_reaching_file_map() {
     assert_eq!(memobj_protect_ref(A, r, false), Err(MemObjError::BadArg));
     assert!(PROTECTS.lock().unwrap().is_empty());
     let p = memobj_page_phys_ref(r, 1).unwrap().expect("resident");
-    assert_eq!(memobj_publish_leaf_ref(r, ROOT_A, 1, p, true, true, || true), Some(true), "the record still writes");
+    assert_eq!(memobj_publish_leaf_ref(r, ROOT_A, 1, VA + PAGE, p, true, true, || true), Some(true), "the record still writes");
 }
 
 /// An exit that ends the space clears the record through `forget_space`, with the dirty marks.

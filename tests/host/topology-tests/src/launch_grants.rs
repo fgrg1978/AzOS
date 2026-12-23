@@ -73,6 +73,28 @@ fn any_other_launch_grant_is_refused() {
     }
 }
 
+/// **`transfer = true` on a launch grant is minted as `DUP` beside `EXEC`**: its holder may lend the Domain of the
+/// child it starts, and cannot send the grant. A right a launch grant never has is still refused.
+///
+/// Mutants: `launch-transfer-unminted`, `launch-grant-sendable`.
+#[test]
+fn lending_launch_grant_is_minted() {
+    use crate::cap_seed::{seed_one_cap_outcome, SeedOutcome};
+    let tid = crate::cap_seed_bridge_tests::fresh_tid();
+    let text = row("TOOLBOX.ELF", "x").replace("perm = \"x\"", "perm = \"x\", transfer = true");
+    let mut topo = Topology::empty();
+    parse_caps(text.as_bytes(), &mut topo).expect("the row parses");
+    let perms = topo.caps_of(&topo.tasks()[0])[0].grant_perms();
+    assert_eq!(perms, CapPerms::EXEC.union(CapPerms::DELEGATE));
+    let SeedOutcome::Minted(h) = seed_one_cap_outcome(tid, CapKind::Node, perms, "TOOLBOX.ELF") else {
+        panic!("the grant was not minted");
+    };
+    let held = crate::cap_store::with_table(tid, |t| t.peek_raw(h)).flatten().map(|(_, p, _)| p);
+    assert_eq!(held, Some(CapPerms::EXEC.union(CapPerms::DUP)));
+    let more = perms.union(CapPerms::WRITE);
+    assert!(matches!(seed_one_cap_outcome(tid, CapKind::Node, more, "TOOLBOX.ELF"), SeedOutcome::Refused));
+}
+
 /// **The id is the 32 bytes the hex spells**, in order.
 #[test]
 fn a_package_id_is_read_in_order() {
@@ -106,7 +128,8 @@ fn the_built_in_launch_grants_parse() {
 /// **A package grant mints EXEC on the package's own resource.** The
 /// resource carries `PACKAGE_RESOURCE`, so no image name collides with it; the
 /// same id is the same resource however many rows name it; the table holds
-/// `MAX_LAUNCH_PACKAGES` and refuses the next, whose grant is not minted.
+/// `MAX_LAUNCH_PACKAGES` and refuses the next, whose grant is not minted and
+/// whose refusal is recorded.
 ///
 /// **Canary.** Make `launch_grant_cap` intern a package id as an image name's
 /// slot (drop `PACKAGE_RESOURCE`): the bit assertion goes red.
@@ -144,6 +167,58 @@ fn a_package_grant_mints_on_the_packages_own_resource() {
     for n in 1..MAX_LAUNCH_PACKAGES as u8 {
         assert!(mint(n).is_some(), "package {n} fits the table");
     }
+    let table_full = || {
+        let want = [CapKind::Node.denial_code() as u64, azos_decision::numbers::DenialWhy::LaunchTableFull.code(), 0];
+        let mut n = 0;
+        azos_decision::for_each(|r| {
+            n += u32::from(r.rule == azos_decision::Rule::CapDenial as u8 && r.verdict == azos_decision::Verdict::Refuse as u8 && r.subject == tid && r.n == want);
+        });
+        n
+    };
+    crate::assert_recorded(table_full(), 0, "a grant that fits leaves no refusal");
     assert!(mint(MAX_LAUNCH_PACKAGES as u8).is_none(), "past the table the grant is not minted");
+    crate::assert_recorded(table_full(), 1, "and the refusal is recorded against the task");
     assert_eq!(package_resource_of(&id_of(MAX_LAUNCH_PACKAGES as u8)), None);
+}
+
+/// **The conformance row lends one child, `abitest`'s:** `ABICHILD.ELF`'s grant says `transfer`, which its check of a lent Domain
+/// handle needs, and no other program the row starts may be lent.
+///
+/// Mutant: `autorun-lends-no-child`.
+#[test]
+fn only_abichild_is_lent() {
+    let topo = default_minimal();
+    let row = topo.tasks().iter().find(|t| t.name.as_str() == "autorun").expect("the autorun row");
+    let lent: Vec<&str> = topo.caps_of(row).iter().filter(|c| c.perms == CapPerms::EXEC && c.transfer).map(|c| c.target.as_str()).collect();
+    let started = cfg!(feature = "ipc-endpoint-canary") && azos_limits::USERSPACE_ABICHILD;
+    assert_eq!(lent, if started { vec!["ABICHILD.ELF"] } else { vec![] });
+}
+
+/// **The native test's children hold only the `time` warrant of their own:** `NTEST.ELF`'s row grants `WRITE` on `time`
+/// (the scheduling checks' `SYS_SCHEDCTL`) and receives only the badged call right on `endpoint.ntest` its parent mints,
+/// below the `autorun` row that serves it; that row holds the serving and minting right, starts the image, and holds no
+/// `time` warrant.
+///
+/// Mutant: give the `NTEST.ELF` row `READ` on `endpoint.ntest` or `transfer` on `time`, drop `transfer` from the autorun
+/// grant, or give the autorun row the `time` warrant.
+#[test]
+fn ntest_children_receive_only_the_parents_call_right() {
+    let topo = default_minimal();
+    let Some(child) = topo.tasks().iter().find(|t| t.name.as_str() == "NTEST.ELF") else {
+        assert!(!(cfg!(feature = "ipc-endpoint-canary") && azos_limits::USERSPACE_NTEST), "the NTEST.ELF row is missing");
+        return;
+    };
+    let autorun = topo.tasks().iter().find(|t| t.name.as_str() == "autorun").expect("the autorun row");
+    let own: Vec<(CapKind, CapPerms, &str, bool)> =
+        topo.caps_of(child).iter().map(|c| (c.kind, c.perms, c.target.as_str(), c.transfer)).collect();
+    assert_eq!(own, [(CapKind::Endpoint, CapPerms::WRITE, "time", false)], "NTEST.ELF's row grants the time warrant alone");
+    assert!(!topo.caps_of(autorun).iter().any(|c| c.target.as_str() == "time"), "the autorun row holds no time warrant");
+    let receives: Vec<&str> = topo.receives_of(child).iter().map(|n| n.as_str()).collect();
+    assert_eq!(receives, ["ntest"]);
+    assert!(child.priority > autorun.priority, "the server sits above its client");
+    let meet: Vec<(CapPerms, bool)> = topo.caps_of(autorun).iter()
+        .filter(|c| c.kind == CapKind::Endpoint && c.target.as_str() == "endpoint.ntest")
+        .map(|c| (c.perms, c.transfer)).collect();
+    assert_eq!(meet, [(CapPerms::RW, true)]);
+    assert!(topo.caps_of(autorun).iter().any(|c| c.perms == CapPerms::EXEC && c.target.as_str() == "NTEST.ELF" && !c.transfer));
 }

@@ -20,7 +20,8 @@ which the USB mass-storage export cannot address:
 takes). `--topo-floor` with `--show` prints the signed topology's counter
 floor instead (the "KTPF" record the kernel keeps in tail sector
 `--topo-sector`, Kconfig TOPOLOGY_FLOOR_SECTOR, default 3): `topo-floor <n>`,
-or `absent` (which the kernel reads as 0).
+or `absent` (which a kernel above the General posture refuses every signed
+topology for).
 
 Record format (one sector; see `crates/core/topology/src/device_record.rs`):
     0   4   magic "KDEV"
@@ -36,6 +37,8 @@ PKG_INDEX_MARK_SECTORS tail sectors, `crates/core/pkg/src/index.rs`
 `MarkTable::encode_bank`, generation 1, the other bank zero): a provisioned
 device whose marks then read all zero has had them erased, and the kernel says
 so instead of starting afresh. `--clear-index-marks` writes the same empty bank.
+It also writes the topology counter floor 0 where the device has none, for the same
+reason: a provisioned device with no floor had it erased. A floor it has stays.
 
 The kernel raises the floor each time it accepts
 a CONFIG.INI whose signed counter is above it. Re-provisioning a device
@@ -57,6 +60,9 @@ import azos_tools  # noqa: E402,F401  (every tools/ module directory on sys.path
 from azos_records import SECTOR, records_start  # noqa: E402
 
 DEVICE_SECTOR = 2
+# `crates/core/topology/src/first_user.rs`: sealed with the board seed, so it is kept, not written, here.
+FIRST_USER_AT = 128
+FIRST_USER_BYTES = 92
 MAGIC = b"KDEV"
 VERSION = 1
 ID_BYTES = 16
@@ -126,6 +132,9 @@ def write_empty_marks(f, start: int, first: int, index_sectors: int) -> None:
 
 TOPO_MAGIC = b"KTPF"
 TOPO_RECORD_BYTES = 4 + 1 + 8 + 4
+# `crates/core/topology/src/accounts.rs`: RECORD_AT and RECORD_END - RECORD_AT, in the floor's sector.
+ACCOUNTS_AT = 64
+ACCOUNTS_BYTES = 432
 
 
 def read_topo_floor(image: str, sector: int = 3):
@@ -142,6 +151,12 @@ def read_topo_floor(image: str, sector: int = 3):
     return struct.unpack_from("<Q", body, 5)[0]
 
 
+def topo_floor_record(floor: int) -> bytes:
+    """`device_record.rs` `topo_floor_encode`."""
+    body = TOPO_MAGIC + bytes([1]) + struct.pack("<Q", floor)
+    return body + hashlib.sha256(body).digest()[:4]
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("image")
@@ -149,11 +164,17 @@ def main() -> int:
     ap.add_argument("--id-only", action="store_true", help="with --show: print only the id")
     ap.add_argument("--device-id", help="32 hex digits (default: random)")
     ap.add_argument("--topo-floor", action="store_true", help="with --show: the topology counter floor")
+    ap.add_argument("--set-topo-floor", type=int, metavar="N",
+                    help="write the topology counter floor N (the way back when its sector is damaged and the kernel "
+                         "refuses every signed topology): at least the counter of the last topology the device ran")
     ap.add_argument("--topo-sector", type=int, default=3, help="its tail sector (Kconfig TOPOLOGY_FLOOR_SECTOR)")
     ap.add_argument("--clear-index-marks", action="store_true",
                     help="forget the repository index marks and floors the kernel keeps (an empty valid bank "
                          "over the last 2 x PKG_INDEX_MARK_SECTORS tail sectors): the way back from an index "
                          "the source can no longer serve")
+    ap.add_argument("--clear-accounts", action="store_true",
+                    help="destroy the account record beside the topology counter floor: every user's persistent "
+                         "keys are gone, and the accounts of the signed topology start again at the next boot")
     ap.add_argument("--index-sectors", type=int, default=2, help="Kconfig PKG_INDEX_MARK_SECTORS (sectors per bank, 1 or 2)")
     a = ap.parse_args()
 
@@ -168,6 +189,25 @@ def main() -> int:
         with open(a.image, "r+b") as f:
             write_empty_marks(f, start, first, a.index_sectors)
         print(f"{a.image}: repository index marks cleared (tail sectors {first}..{TAIL_SECTORS - 1})")
+        return 0
+    if a.clear_accounts:
+        start = records_start(a.image, check_fat=True)
+        with open(a.image, "r+b") as f:
+            f.seek((start + a.topo_sector) * SECTOR + ACCOUNTS_AT)
+            f.write(b"\0" * ACCOUNTS_BYTES)
+        print(f"{a.image}: account record cleared (tail sector {a.topo_sector})")
+        return 0
+    if a.set_topo_floor is not None:
+        old = read_topo_floor(a.image, a.topo_sector)
+        if not 0 <= a.set_topo_floor < 2 ** 64 - 1 or old is not None and a.set_topo_floor < old:
+            print(f"--set-topo-floor {a.set_topo_floor}: the floor never goes down (it is {old}) and is below 2^64 - 1",
+                  file=sys.stderr)
+            return 2
+        start = records_start(a.image, check_fat=True)
+        with open(a.image, "r+b") as f:
+            f.seek((start + a.topo_sector) * SECTOR)
+            f.write(topo_floor_record(a.set_topo_floor))
+        print(f"{a.image}: topology counter floor {a.set_topo_floor} (tail sector {a.topo_sector})")
         return 0
     if a.show and a.topo_floor:
         f = read_topo_floor(a.image, a.topo_sector)
@@ -196,9 +236,14 @@ def main() -> int:
     start = records_start(a.image, check_fat=True)
     lba = start + DEVICE_SECTOR
     with open(a.image, "r+b") as f:
+        f.seek(lba * SECTOR + FIRST_USER_AT)
+        first_user = f.read(FIRST_USER_BYTES)
         f.seek(lba * SECTOR)
-        f.write(record(dev, 0).ljust(SECTOR, b"\0"))
+        f.write(record(dev, 0).ljust(FIRST_USER_AT, b"\0") + first_user.ljust(SECTOR - FIRST_USER_AT, b"\0"))
         write_empty_marks(f, start, first, a.index_sectors)
+        if read_topo_floor(a.image, a.topo_sector) is None:
+            f.seek((start + a.topo_sector) * SECTOR)
+            f.write(topo_floor_record(0))
     print(f"{a.image}: device {dev.hex()} provisioned at sector {lba} (floor 0, empty index marks)")
     return 0
 

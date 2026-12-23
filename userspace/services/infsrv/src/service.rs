@@ -28,16 +28,20 @@ pub trait Platform {
 
     fn with_tensors(
         &mut self,
-        input: u32,
-        output: u32,
+        input: azos_abi::cap::HandleWord,
+        output: azos_abi::cap::HandleWord,
         f: &mut dyn FnMut(&[u8], &mut [u8], &dyn Fn() -> u64),
     ) -> Result<(), TensorError>;
 
-    fn drop_cap(&mut self, cap: u32);
+    fn drop_cap(&mut self, cap: azos_abi::cap::HandleWord);
 
     /// Created on the first ask. A context that never asks takes no object: the
     /// system-wide table is small, and eight made at startup filled it.
     fn log_region(&mut self, slot: usize) -> Option<LogObject>;
+
+    /// Let go of the slot's object and its mapping; a client that maps it keeps its own. The
+    /// slot's next `log_region` makes a new one.
+    fn drop_log(&mut self, slot: usize);
 
     fn blobs_resume(&mut self) -> Blobs;
 
@@ -85,10 +89,10 @@ pub trait InferLog {
 
 #[derive(Clone, Copy)]
 pub struct LogObject {
-    pub cap: u32,
+    pub cap: azos_abi::cap::HandleWord,
     pub bytes: u32,
     /// Mapping of an object this ask just made. `bytes` long, aligned to
-    /// `verdict::region_align`, writable, mapped for the life of the program,
+    /// `verdict::region_align`, writable, mapped until `Platform::drop_log`,
     /// and nothing else refers to it yet. `None` on later asks.
     pub fresh: Option<*mut u8>,
 }
@@ -130,7 +134,7 @@ impl<'a, P: Platform> Service<'a, P> {
         // Dispatch refused before any method ran, so caps the request moved are still ours to give back.
         if served.is_err() && !cfg!(feature = "refused-caps-kept-canary") {
             for c in req.caps.iter().take(req.n_caps as usize) {
-                self.plat.drop_cap(c.handle);
+                self.plat.drop_cap(c.handle_word().unwrap_or(0));
             }
         }
     }
@@ -141,7 +145,22 @@ impl<'a, P: Platform> Service<'a, P> {
         }
     }
 
-    fn refused(&mut self, caps: [u32; 2], ctx: Option<usize>, v: Verdict) -> Out<Done> {
+    fn end_log(&mut self, slot: usize) {
+        let now = self.plat.now_ns();
+        if let Some(p) = self.publisher.as_mut() {
+            p.end(slot, now);
+        }
+        self.plat.drop_log(slot);
+    }
+
+    /// After every admission or lookup that may give a slot to a new badge, before anything is published or lent.
+    fn end_reused(&mut self) {
+        if let Some(slot) = self.broker.take_reused() {
+            self.end_log(slot);
+        }
+    }
+
+    fn refused(&mut self, caps: [azos_abi::cap::HandleWord; 2], ctx: Option<usize>, v: Verdict) -> Out<Done> {
         for c in caps {
             self.plat.drop_cap(c);
         }
@@ -184,7 +203,9 @@ impl<P: Platform> Service<'_, P> {
             d => Some((d.saturating_sub(now) / 1000).min(u32::MAX as u64) as u32),
         };
         let req = Request { badge, model_ref, low_energy: energy_hint == HINT_LOW_ENERGY, budget_us, now_ns: now };
-        let adm = match self.broker.admit(&req) {
+        let admitted = self.broker.admit(&req);
+        self.end_reused();
+        let adm = match admitted {
             Ok(a) => a,
             Err(None) => {
                 v.code = outcome::NO_RESOURCE;
@@ -192,7 +213,7 @@ impl<P: Platform> Service<'_, P> {
             }
             Err(Some(r)) => {
                 v.code = r.code;
-                v.reason = r.reason;
+                v.reason = r.reason as u32;
                 v.receipt = r.receipt;
                 (v.backend, v.variant_id) = r.candidate.unwrap_or_default();
                 return self.refused(caps, r.ctx, v);
@@ -275,6 +296,9 @@ impl<P: Platform> Infer for Service<'_, P> {
     }
 
     fn detach(&mut self) -> Out<()> {
+        if let Some(slot) = self.caller.badge.and_then(|b| self.broker.release(b)) {
+            self.end_log(slot);
+        }
         Out::ok(())
     }
 }
@@ -282,12 +306,14 @@ impl<P: Platform> Infer for Service<'_, P> {
 impl<P: Platform> InferLog for Service<'_, P> {
     fn log(&mut self) -> Out<LogLease> {
         let Some(badge) = self.caller.badge else { return Out::err(outcome::NO_RESOURCE) };
-        let Some(slot) = self.broker.context(badge) else { return Out::err(outcome::BUSY) };
+        let slot = self.broker.context(badge, self.plat.now_ns());
+        self.end_reused();
+        let Some(slot) = slot else { return Out::err(outcome::BUSY) };
         let Some(r) = self.plat.log_region(slot) else { return Out::err(outcome::NOT_READY) };
         if let (Some(base), Some(p)) = (r.fresh, self.publisher.as_mut()) {
             // SAFETY: `LogObject::fresh`'s contract is `Publisher::add`'s: a
-            // writable mapping of `bytes`, aligned, for the life of the program,
-            // that nothing else refers to.
+            // writable mapping of `bytes`, aligned, that nothing else refers to and
+            // that `end_log` unmaps only after `Publisher::end`.
             let _ = unsafe { p.add(slot, base, r.bytes as usize) };
         }
         let rights = CapPerms::READ.union(CapPerms::MAP).bits() as u16;

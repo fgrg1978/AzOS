@@ -18,6 +18,9 @@ pub const MAX_TREES: usize = 16;
 /// Minted trees under the ones a task holds. None without `FS_SUBDIR_CAPS`.
 pub const MINT_SLOTS: usize = if azos_limits::FS_SUBDIR_CAPS { azos_limits::FS_SUBDIR_CAP_SLOTS as usize } else { 0 };
 
+/// Distinct minted trees one Domain's table may name.
+pub const MINT_SHARE: u32 = if azos_limits::FS_SUBDIR_CAPS { azos_limits::FS_SUBDIR_CAPS_PER_DOMAIN as u32 } else { 0 };
+
 /// The first index of the minted trees: the topology's come before it.
 pub const MINTED_BASE: usize = MAX_TREES;
 
@@ -25,6 +28,7 @@ const TABLE: usize = MAX_TREES + MINT_SLOTS;
 
 /// Longest tree root, in bytes (after normalisation).
 pub const TREE_PATH_MAX: usize = 64;
+const _: () = assert!(TREE_PATH_MAX <= u8::MAX as usize, "a tree path length is stored in a byte");
 
 // A descriptor number can never be read as a tree.
 const _: () = assert!((azos_limits::MAX_FDS as u64) < TREE_RESOURCE_BASE as u64);
@@ -124,6 +128,7 @@ pub fn tree_path(resource: u32, out: &mut [u8; TREE_PATH_MAX]) -> Option<usize> 
 pub fn tree_resource(target: &[u8]) -> Option<u32> {
     let mut norm = [0u8; TREE_PATH_MAX];
     let n = normalise(target, &mut norm)?;
+    let len = u8::try_from(n).ok()?;
     let mut t = TREES.lock();
     for i in 0..t.count {
         if t.lens[i] as usize == n && t.paths[i][..n] == norm[..n] {
@@ -133,7 +138,7 @@ pub fn tree_resource(target: &[u8]) -> Option<u32> {
     if t.count >= MAX_TREES { return None; }
     let i = t.count;
     t.paths[i] = norm;
-    t.lens[i] = n as u8;
+    t.lens[i] = len;
     t.count += 1;
     Some(TREE_RESOURCE_BASE + i as u32)
 }
@@ -143,6 +148,7 @@ pub fn tree_resource(target: &[u8]) -> Option<u32> {
 pub fn mint_tree(path: &[u8]) -> Option<u32> {
     let mut norm = [0u8; TREE_PATH_MAX];
     let n = normalise(path, &mut norm)?;
+    let len = u8::try_from(n).ok()?;
     let mut t = TREES.lock();
     let found = t.live().filter(|&i| i >= MINTED_BASE).find(|&i| t.lens[i] as usize == n && t.paths[i][..n] == norm[..n]);
     let i = match found {
@@ -151,7 +157,7 @@ pub fn mint_tree(path: &[u8]) -> Option<u32> {
             let k = (0..MINT_SLOTS).find(|k| t.minted >> k & 1 == 0)?;
             let i = MINTED_BASE + k;
             t.paths[i] = norm;
-            t.lens[i] = n as u8;
+            t.lens[i] = len;
             t.minted |= 1 << k;
             i
         }
@@ -182,6 +188,11 @@ pub fn tree_delta(resource: u32, d: i32) {
 /// Give back the reference [`mint_tree`] took.
 pub fn tree_put(resource: u32) {
     tree_delta(resource, -1);
+}
+
+/// The bit of a minted tree in a set of them; 0 for any other resource.
+pub(crate) const fn minted_bit(resource: u32) -> u64 {
+    if is_minted_resource(resource) { 1 << (resource - TREE_RESOURCE_BASE - MINTED_BASE as u32) } else { 0 }
 }
 
 /// Does `resource` name a tree a task minted, not one the topology granted?

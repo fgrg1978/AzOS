@@ -8,3 +8,5 @@ pub(crate) mod hv;
 pub(crate) mod sum_entry;
 #[cfg(feature = "ktest")]
 mod sum_switch;
+#[cfg(all(feature = "ktest", feature = "rvv"))]
+mod rvv_matmul_ktest;

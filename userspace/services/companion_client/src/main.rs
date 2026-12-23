@@ -11,33 +11,30 @@
 const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
 use azos_libsys as sys;
-use sys::dev::{BehaviorCall, MotorCall, MotorClient, MotorRing, Regs, Sample, SensorRing};
+use sys::dev::{outcome, BehaviorCall, MotorCall, MotorClient, MotorRing, Regs, Sample, SensorRing, StopTaken};
 
 // The kernel's Noise session. Every frame is one message, so there is no second MAC.
 mod link;
 mod wire;
-use wire::{build_frame, crc8, put_u16_le, FRAME_OVERHEAD, MAGIC};
+use wire::{build_frame, crc8, put_u16_le, status_frame, Mode, FRAME_OVERHEAD, MAGIC, STATUS_FRAME_SIZE};
 mod camera;
 // What a lost session arms, per robot profile. The kernel compiles this same file.
 #[expect(dead_code, reason = "The companion reuses the kernel containment policy without its full control interface")]
 #[path = "../../../../crates/domains/robot/behavior/src/containment.rs"]
 mod containment;
 mod behave;
+mod stopask;
 // The policy, and the helper thread. The inference call has no timeout of its own.
 mod ml;
 mod mlcall;
 
 const PKT_SENSOR: u8 = 0x01;
 const PKT_ACTUATOR: u8 = 0x80;
-const PKT_STATUS: u8 = 0x03;
 const PKT_ESTOP: u8 = 0x88;
 const PKT_PREDICT: u8 = 0x89;
 const PKT_LINK_STATE: u8 = 0x8C;
-const STATUS_PAYLOAD_SIZE: usize = 8;
 /// How often the engine reads the kernel's layer switches (ms).
 const LAYERS_POLL_MS: u64 = 1_000;
-/// Status-frame robot-type byte. This engine does not know the kernel's configured type, and says so.
-const ROBOT_TYPE_UNREPORTED: u8 = 0xFF;
 
 const SENSOR_PAYLOAD_SIZE: usize = 64;
 const SENSOR_FRAME_SIZE: usize = SENSOR_PAYLOAD_SIZE + FRAME_OVERHEAD;
@@ -58,8 +55,8 @@ const MOTOR_LEFT: u64 = 0;
 const MOTOR_RIGHT: u64 = 1;
 
 /// Both motor handles, looked up once. `cap_lookup` would be a syscall on the 20 Hz path. A handle does not go stale while its holder lives, and nothing revokes these.
-static mut CAP_LEFT: u32 = 0;
-static mut CAP_RIGHT: u32 = 0;
+static mut CAP_LEFT: azos_abi::cap::HandleWord = 0;
+static mut CAP_RIGHT: azos_abi::cap::HandleWord = 0;
 
 /// `false` if either motor capability is missing. No fallback: a client that cannot carry out a command, including the e-stop, must not look as if it can.
 fn motor_caps_init() -> bool {
@@ -78,12 +75,27 @@ fn motor_caps_init() -> bool {
     true
 }
 
-/// `(0, 0)`, which the kernel always carries out.
-fn motor_stop() {
+/// `(0, 0)`, asked again when the kernel did not carry it out, then the e-stop latch.
+fn motor_stop() -> stopask::Stop<StopTaken> {
     // SAFETY: written once by `motor_caps_init`, read by value so no
     // reference to a `static mut` is ever formed.
     let l = unsafe { CAP_LEFT };
-    let _ = MotorClient::new(Regs(l)).command(0, 0);
+    let did = stopask::stop_or_latch(
+        || stopask::at_rest(sys::dev::value(MotorClient::new(Regs(l)).command(0, 0))),
+        || Some(motor_estop()).filter(|did| *did != StopTaken::NotTaken),
+    );
+    if !did.taken() {
+        sys::print(b"[companion_client] STOP UNCONFIRMED: the zero and the e-stop were both refused\n");
+    }
+    did
+}
+
+/// The kernel refused the companion's e-stop: the zero, which asks for the latch again when it is refused too. What that latch did is the companion's answer.
+fn stop_after_refusal() -> Option<Mode> {
+    match motor_stop() {
+        stopask::Stop::Latched(did) => Mode::of_stop(did),
+        _ => None,
+    }
 }
 
 /// Publish `(left, right)` into the kernel's drivetrain effect loop.
@@ -94,7 +106,7 @@ fn motor_command(left: i32, right: i32) {
 }
 
 /// Companion frames that need the kernel's authority: e-stop, degraded mode, the operator's release, payload, configuration. 0 means the topology granted none.
-static mut CAP_AUTHORITY: u32 = 0;
+static mut CAP_AUTHORITY: azos_abi::cap::HandleWord = 0;
 
 fn authority_init() {
     if let Some(c) = sys::dev::lookup(sys::dev::key::BEHAVIOR, 0) {
@@ -113,17 +125,17 @@ fn report_link(state: u8) {
     let _ = authority_submit(PKT_LINK_STATE, &[state]);
 }
 
-/// `false` when frame `kind` did not reach the kernel.
 static mut AUTHORITY_REFUSED_SAID: bool = false;
 
-fn authority_submit(kind: u8, payload: &[u8]) -> bool {
+/// What the kernel did with frame `kind`. `None` when it did not reach the kernel.
+fn authority_submit(kind: u8, payload: &[u8]) -> Option<StopTaken> {
     // SAFETY: as in `motor_stop`.
     let cap = unsafe { CAP_AUTHORITY };
     if cap == 0 {
-        return false;
+        return None;
     }
     match sys::dev::authority::submit(&mut sys::dev::AuthorityClient::new(sys::dev::Ep(cap)), kind, payload) {
-        Ok(()) => true,
+        Ok(did) => Some(did),
         Err(code) => {
             // SAFETY: single-threaded; the flag only rate-limits the line.
             if !unsafe { AUTHORITY_REFUSED_SAID } {
@@ -134,9 +146,16 @@ fn authority_submit(kind: u8, payload: &[u8]) -> bool {
                 line.push(b"\n");
                 sys::print(line.bytes());
             }
-            false
+            None
         }
     }
+}
+
+/// `Motor::estop`. `NotTaken` when the kernel refused the call.
+fn motor_estop() -> StopTaken {
+    // SAFETY: written once by `motor_caps_init`; read by value.
+    let cap = unsafe { CAP_LEFT };
+    sys::dev::value(MotorClient::new(Regs(cap)).estop()).unwrap_or_default()
 }
 
 /// Handles for the `read_all` sensors, looked up once, like the motors. -1 was not granted, and is left unread instead of refused every tick.
@@ -182,7 +201,7 @@ impl Readings {
         let mut out = [None; SENSORS];
         for (o, &c) in out.iter_mut().zip(caps.iter()) {
             if c >= 0 {
-                *o = sys::dev::sensor_read(c as u32, &mut []).ok();
+                *o = sys::dev::sensor_read(c as azos_abi::cap::HandleWord, &mut []).ok();
             }
         }
         Readings(out)
@@ -190,7 +209,7 @@ impl Readings {
 
     fn through_ring(ring: &sys::ring::Ring, caps: &[isize; SENSORS]) -> Option<Readings> {
         let stub = |i: usize| {
-            sys::CapRef::from_raw(caps[i].max(0) as u32).map(|ep| SensorRing::new(sys::ring::CallSlot::new(ring, ep, sensor_window(i))))
+            sys::CapRef::from_raw(caps[i].max(0) as azos_abi::cap::HandleWord).map(|ep| SensorRing::new(sys::ring::CallSlot::new(ring, ep, sensor_window(i))))
         };
         let mut asked = 0;
         for i in 0..SENSORS {
@@ -228,7 +247,7 @@ impl Readings {
         // A sensor the submission queue could not hold, or one on a bus that sleeps, is read by its typed call.
         for (i, &c) in caps.iter().enumerate() {
             if c >= 0 && !answered[i] {
-                out[i] = sys::dev::sensor_read(c as u32, &mut []).ok();
+                out[i] = sys::dev::sensor_read(c as azos_abi::cap::HandleWord, &mut []).ok();
             }
         }
         Some(Readings(out))
@@ -263,9 +282,9 @@ fn sensor_window(i: usize) -> u32 {
     ((2 + i) * sys::ring::CALL_WINDOW) as u32
 }
 
-static mut RING: Option<sys::ring::Ring> = None;
+static mut RING: Option<sys::ring::Ring<'static>> = None;
 
-fn ring() -> Option<&'static sys::ring::Ring> {
+fn ring() -> Option<&'static sys::ring::Ring<'static>> {
     // SAFETY: written once by `motor_ring_init` before `run()` reaches its
     // connect loop, and only read after.
     unsafe { (*core::ptr::addr_of!(RING)).as_ref() }
@@ -313,17 +332,14 @@ fn ring_submit(ring: &sys::ring::Ring, tag: u64) -> Option<sys::ring::Cqe> {
 }
 
 /// `false` when the kernel refused the submit.
-fn ring_drain(ring: &sys::ring::Ring, mut each: impl FnMut(sys::ring::Cqe)) -> bool {
-    if let Err(e) = sys::ring::enter(ring) {
+fn ring_drain(ring: &sys::ring::Ring, each: impl FnMut(sys::ring::Cqe)) -> bool {
+    if let Err(e) = sys::ring::enter_and_drain(ring, each) {
         let mut line = Line::new();
         line.push(b"[companion_client] ioring submit rc=");
         line.push_i64(-(e.code() as i64));
         line.push(b"\n");
         sys::print(line.bytes());
         return false;
-    }
-    while let Some(cqe) = ring.pop() {
-        each(cqe);
     }
     true
 }
@@ -376,23 +392,16 @@ static mut RECV_VA: usize = 0;
 fn recv_buf_init() {
     let Some(ring) = ring() else { return };
     let mut line = Line::new();
-    let shm = sys::shm_create_typed(1, sys::SHM_RW);
-    if shm <= 0 {
-        line.push(b"[companion_client] FAILED: receive buffer create -> rc=");
-        line.push_i64(shm as i64);
-        line.push(b"\n");
-        sys::print(line.bytes());
-        return;
-    }
-    let va = sys::shm_map_typed(shm as u32);
-    if va <= 0 {
-        line.push(b"[companion_client] FAILED: receive buffer map -> rc=");
-        line.push_i64(va as i64);
-        line.push(b"\n");
-        sys::print(line.bytes());
-        return;
-    }
-    let Some(region) = sys::CapRef::from_raw(shm as u32) else { return };
+    let (region, va) = match sys::mem::create_mapped(1, sys::SHM_RW) {
+        Ok((shm, va)) => (shm.leak(), va.as_ptr() as usize),
+        Err(e) => {
+            line.push(b"[companion_client] FAILED: receive buffer -> rc=");
+            line.push_i64(e.word() as i64);
+            line.push(b"\n");
+            sys::print(line.bytes());
+            return;
+        }
+    };
     if !ring.register(region, 0, RECV_RAW_SIZE as u32, RECV_SLOT, TAG_REGISTER) {
         return;
     }
@@ -419,14 +428,14 @@ fn recv_buf_init() {
     }
 }
 
-/// Non-blocking `OP_NET_RECV` into the registered buffer. `Some(n)` matches `sys::recv_typed`, `n <= 0` included, and the bytes are in [`recv_bytes`]. `None` means there is no registered buffer.
-fn recv_ring(sock: u32) -> Option<isize> {
+/// Non-blocking `OP_NET_RECV` into the registered buffer. `Some(n)` matches `sys::net::recv`, `n <= 0` included, and the bytes are in [`recv_bytes`]. `None` means there is no registered buffer.
+fn recv_ring(sock: azos_abi::cap::HandleWord) -> Option<isize> {
     // SAFETY: written once by `recv_buf_init`; read by value.
     if unsafe { RECV_VA } == 0 {
         return None;
     }
     let ring = ring()?;
-    let Some(socket) = sys::CapRef::from_raw(sock) else { return Some(-1) };
+    let Some(socket) = sys::CapRef::<sys::targets::NetStream>::from_raw(sock) else { return Some(-1) };
     if !ring.recv(socket, sys::ring::Buf::Fixed { slot: RECV_SLOT, off: 0, len: RECV_RAW_SIZE as u32 }, TAG_RECV) {
         return Some(-1);
     }
@@ -606,7 +615,7 @@ impl SensorData {
 }
 
 fn build_sensor_payload(buf: &mut [u8; SENSOR_PAYLOAD_SIZE], sensors: &SensorData) {
-    let ts_ms = sys::uptime() as u64;
+    let ts_ms = sys::vdso_now_ns() / 1_000_000;
 
     put_u64_le(buf, 0, ts_ms);
     put_i32_le(buf, 8, sensors.accel_mg[0]);
@@ -648,7 +657,8 @@ fn parse_frame(buf: &[u8], len: usize) -> Option<(u8, usize, usize)> {
     Some((pkt_type, 5, payload_len))
 }
 
-fn apply_actuator_cmd(payload: &[u8], now_ms: u64) -> Option<behave::Remote> {
+/// `stopped` takes what an emergency did.
+fn apply_actuator_cmd(payload: &[u8], now_ms: u64, stopped: &mut Option<Mode>) -> Option<behave::Remote> {
     if payload.len() < ACT_HDR_SIZE {
         return None;
     }
@@ -658,12 +668,8 @@ fn apply_actuator_cmd(payload: &[u8], now_ms: u64) -> Option<behave::Remote> {
     let _ = authority_submit(PKT_ACTUATOR, payload);
 
     if flags & FLAG_EMERGENCY != 0 {
-        // `estop` latches, stops the drivetrain, disarms, and records. An ordinary zero does none of that.
-        // SAFETY: written once by `motor_caps_init`; read by value.
-        let cap_l = unsafe { CAP_LEFT };
-        let _ = MotorClient::new(Regs(cap_l)).estop();
-        // Fallback if the kernel refused the call. A no-op once the latch is on.
-        motor_stop();
+        // `estop` latches, stops the drivetrain, disarms, and records, or lands a drone in the air. An ordinary zero does none of that.
+        *stopped = Mode::of_stop(motor_estop()).or_else(stop_after_refusal);
         return Some(behave::Remote::stop(now_ms));
     }
     let ch_data = &payload[ACT_HDR_SIZE..];
@@ -674,32 +680,40 @@ fn apply_actuator_cmd(payload: &[u8], now_ms: u64) -> Option<behave::Remote> {
     None
 }
 
-/// Raw `Cap<Socket>` handle, or -1.
+/// The stream's handle, or negative.
 /// A handle, not a socket index. Closing it twice is refused as stale instead of closing whatever socket took the number next.
 fn connect_to_companion(ip: [u8; 4], port: u16) -> isize {
-    let cap = sys::socket_typed(sys::SocketKind::TCP4, None);
-    if cap < 0 {
-        return -1;
-    }
-
-    let ret = sys::connect_typed(cap as u32, &sys::SockAddr::v4(ip, port), sys::NO_DEADLINE);
-    if ret < 0 {
-        sys::close_typed(cap as u32);
-        return -1;
-    }
-    cap
+    sys::call_error::word_of(sys::net::connect(&sys::SockAddr::v4(ip, port), sys::NO_DEADLINE))
 }
 
-/// Sensor frame out, then the frames that came in. `false` when the session ended.
-fn exchange(sock: u32, sensors: &SensorData, remote: &mut Option<behave::Remote>,
-            predict: &mut Option<behave::Predict>, now_ms: u64, last_rx: &mut u64,
-            recv_raw: &mut [u8; RECV_RAW_SIZE]) -> bool {
+/// Queue `frame` and send what the socket takes. `Ok(false)`: another message is still owed, and this one was dropped. `Err` ends the session.
+fn send_out(sock: azos_abi::cap::HandleWord, frame: &[u8], now_ms: u64) -> Result<bool, ()> {
+    let queued = link::queue_frame(frame, now_ms)?;
+    if link::pump(sock, now_ms) == link::Pump::Failed { Err(()) } else { Ok(queued) }
+}
+
+/// The answer to the companion's last stop, kept in `stopped` until the link takes it, then this cycle's sensor frame.
+fn report_out(sock: azos_abi::cap::HandleWord, sensors: &SensorData, stopped: &mut Option<Mode>, now_ms: u64) -> Result<(), ()> {
+    if let Some(mode) = *stopped {
+        let mut frame = [0u8; STATUS_FRAME_SIZE];
+        let n = status_frame(&mut frame, mode, now_ms);
+        if send_out(sock, &frame[..n], now_ms)? {
+            *stopped = None;
+        }
+    }
     let mut payload = [0u8; SENSOR_PAYLOAD_SIZE];
     let mut frame = [0u8; SENSOR_FRAME_SIZE];
     build_sensor_payload(&mut payload, sensors);
-    let frame_len = build_frame(&mut frame, PKT_SENSOR, &payload);
-    // A camera frame still owed goes first. This cycle's sensor frame is dropped and counted, not queued behind it. The receive is not held for the send.
-    if link::queue_frame(&frame[..frame_len], now_ms).is_err() || link::pump(sock, now_ms) == link::Pump::Failed {
+    let n = build_frame(&mut frame, PKT_SENSOR, &payload);
+    // A camera frame still owed goes first. This cycle's sensor frame is dropped and counted, not queued behind it.
+    send_out(sock, &frame[..n], now_ms).map(|_| ())
+}
+
+/// Frames out, then the frames that came in. `false` when the session ended. The receive is not held for the send.
+fn exchange(sock: azos_abi::cap::HandleWord, sensors: &SensorData, remote: &mut Option<behave::Remote>,
+            predict: &mut Option<behave::Predict>, stopped: &mut Option<Mode>, now_ms: u64, last_rx: &mut u64,
+            recv_raw: &mut [u8; RECV_RAW_SIZE]) -> bool {
+    if report_out(sock, sensors, stopped, now_ms).is_err() {
         sys::print(b"[companion_client] Send failed or stalled, disconnecting\n");
         return false;
     }
@@ -707,7 +721,7 @@ fn exchange(sock: u32, sensors: &SensorData, remote: &mut Option<behave::Remote>
     let (n, wire): (isize, &[u8]) = match recv_ring(sock) {
         Some(n) => (n, recv_bytes(n)),
         None => {
-            let n = sys::recv_typed(sock, recv_raw);
+            let n = sys::call_error::word_of(sys::net::recv(sock, recv_raw));
             (n, &recv_raw[..n.max(0) as usize])
         }
     };
@@ -724,7 +738,7 @@ fn exchange(sock: u32, sensors: &SensorData, remote: &mut Option<behave::Remote>
         let body = &inner[pay_start..pay_start + pay_len];
         match pkt_type {
             PKT_ACTUATOR => {
-                if let Some(r) = apply_actuator_cmd(body, now_ms) {
+                if let Some(r) = apply_actuator_cmd(body, now_ms, stopped) {
                     *remote = Some(r);
                 }
             }
@@ -733,11 +747,12 @@ fn exchange(sock: u32, sensors: &SensorData, remote: &mut Option<behave::Remote>
                 // The companion's standing command and prediction do not survive its e-stop.
                 *remote = Some(behave::Remote::stop(now_ms));
                 *predict = None;
-                // An e-stop the kernel did not take is still carried out here.
-                if !authority_submit(PKT_ESTOP, body) {
-                    // SAFETY: written once by `motor_caps_init`; read by value.
-                    let _ = MotorClient::new(Regs(unsafe { CAP_LEFT })).estop();
-                }
+                // A stop the kernel did not take from the frame is asked for here.
+                let did = match authority_submit(PKT_ESTOP, body) {
+                    None | Some(StopTaken::NotTaken) => motor_estop(),
+                    Some(did) => did,
+                };
+                *stopped = Mode::of_stop(did).or_else(stop_after_refusal);
             }
             // The engine's own report. A companion cannot send this.
             PKT_LINK_STATE => {}
@@ -757,7 +772,7 @@ fn exchange(sock: u32, sensors: &SensorData, remote: &mut Option<behave::Remote>
     true
 }
 
-fn dial(ip: [u8; 4], port: u16, rekey_secs: u64, now_ms: u64) -> Option<u32> {
+fn dial(ip: [u8; 4], port: u16, rekey_secs: u64, now_ms: u64) -> Option<azos_abi::cap::HandleWord> {
     sys::print(b"[companion_client] Connecting to companion server...\n");
     let sock = connect_to_companion(ip, port);
     if sock < 0 {
@@ -770,46 +785,42 @@ fn dial(ip: [u8; 4], port: u16, rekey_secs: u64, now_ms: u64) -> Option<u32> {
     let Some(ep) = ep else { sys::exit(1) };
     let Some(dh) = link::LinkDh::acquire(ep) else { sys::exit(1) };
     let Some(pinned) = pinned else { sys::exit(1) };
-    if !link::handshake(sock as u32, unsafe { ENTROPY_CAP }, dh, &pinned,
+    if !link::handshake(sock as azos_abi::cap::HandleWord, unsafe { ENTROPY_CAP }, dh, &pinned,
                         rekey_secs.saturating_mul(1_000_000_000)) {
         link::end();
-        sys::close_typed(sock as u32);
+        let _ = sys::caps::close(sock as azos_abi::cap::HandleWord);
         return None;
     }
-    let mut st = [0u8; STATUS_PAYLOAD_SIZE];
-    st[0] = 1; // running
-    st[3..7].copy_from_slice(&((now_ms / 1000) as u32).to_le_bytes());
-    st[7] = ROBOT_TYPE_UNREPORTED;
-    let mut frame = [0u8; STATUS_PAYLOAD_SIZE + FRAME_OVERHEAD];
-    let n = build_frame(&mut frame, PKT_STATUS, &st);
-    let _ = link::seal_frame(sock as u32, &frame[..n]);
-    Some(sock as u32)
+    let mut frame = [0u8; STATUS_FRAME_SIZE];
+    let n = status_frame(&mut frame, Mode::Running, now_ms);
+    let _ = link::seal_frame(sock as azos_abi::cap::HandleWord, &frame[..n]);
+    Some(sock as azos_abi::cap::HandleWord)
 }
 
-/// Bit `n` is the kernel's switch for layer `n`. A refused read keeps `last`. With no grant, only the obstacle layer: an engine that cannot read its switches never drives on its own.
-fn layers_now(last: behave::Layers) -> behave::Layers {
+/// Bit `n` is the kernel's switch for layer `n`. A refused read has no new state.
+fn layers_now() -> Option<behave::Layers> {
     // SAFETY: single-threaded; written once before the engine loop.
     let cap = unsafe { CAP_BEHAVIOR };
     if cap == 0 {
-        return behave::Layers::AVOID_ONLY;
+        return None;
     }
     match sys::dev::BehaviorClient::new(Regs(cap)).status() {
         Ok(o) if o.is_ok() => {
             let m = o.value;
-            behave::Layers { avoid: m & 1 << 1 != 0, remote: m & 1 << 2 != 0, explore: m & 1 << 3 != 0 }
+            Some(behave::Layers { avoid: m & 1 << 1 != 0, remote: m & 1 << 2 != 0, explore: m & 1 << 3 != 0 })
         }
-        _ => last,
+        _ => None,
     }
 }
 
 /// The `behavior` endpoint, 0 for none.
-static mut CAP_BEHAVIOR: u32 = 0;
+static mut CAP_BEHAVIOR: azos_abi::cap::HandleWord = 0;
 
 /// The camera message being sealed into the link's transmit buffer. In `.bss`, not on the 16 KiB user stack.
 static mut CAMERA_MSG: [u8; camera::MSG_MAX] = [0; camera::MSG_MAX];
 
 struct Camera {
-    ep: u32,
+    ep: azos_abi::cap::HandleWord,
     buf: sys::dev::FrameBuffer,
     pacer: camera::Pacer,
     first_said: bool,
@@ -840,7 +851,7 @@ impl Camera {
     }
 
     /// Send what the socket already owes. If a frame is due and nothing is owed, queue the newest. `false` ends the session.
-    fn step(&mut self, sock: u32, now_ms: u64) -> bool {
+    fn step(&mut self, sock: azos_abi::cap::HandleWord, now_ms: u64) -> bool {
         if link::pump(sock, now_ms) == link::Pump::Failed {
             sys::println(b"[companion_client] camera: the socket took nothing, ending the session");
             return false;
@@ -934,9 +945,10 @@ fn lose_link(profile: containment::Profile, state: u8) {
 fn engine(companion: Option<([u8; 4], u16)>, rekey_secs: u64) -> ! {
     let mut sensors = SensorData::new();
     let mut recv_raw = [0u8; RECV_RAW_SIZE];
-    let mut sock: Option<u32> = None;
+    let mut sock: Option<azos_abi::cap::HandleWord> = None;
     let mut remote: Option<behave::Remote> = None;
     let mut predict: Option<behave::Predict> = None;
+    let mut stopped: Option<Mode> = None;
     let ml_link = mlcall::start();
     match ml_link {
         mlcall::Link::Off => sys::println(b"[companion_client] ML: no inference endpoint granted, L1 runs on the rangefinders"),
@@ -951,12 +963,24 @@ fn engine(companion: Option<([u8; 4], u16)>, rekey_secs: u64) -> ! {
     let mut verdict = behave::VerdictWatch::new();
     let profile = containment::Profile::from_id(azos_limits::ROBOT_TYPE_ID as u8).unwrap_or(containment::Profile::Wheeled);
     let mut last: Option<behave::Winner> = None;
-    let mut layers = layers_now(behave::Layers::AVOID_ONLY);
+    let mut last_limit = None;
+    let mut layers = behave::Layers::AVOID_ONLY;
+    let mut reported_layers = None;
     let mut next_layers = 0u64;
     loop {
         let now = sys::vdso_now_ns() / 1_000_000;
         if now >= next_layers {
-            layers = layers_now(layers);
+            if let Some(current) = layers_now() {
+                layers = current;
+                if reported_layers != Some(current) {
+                    if current.avoid {
+                        sys::println(b"[behave] L1 switch read: enabled");
+                    } else {
+                        sys::println(b"[behave] L1 switch read: disabled");
+                    }
+                    reported_layers = Some(current);
+                }
+            }
             next_layers = now + LAYERS_POLL_MS;
         }
         sensors.read_all();
@@ -966,7 +990,7 @@ fn engine(companion: Option<([u8; 4], u16)>, rekey_secs: u64) -> ! {
             last_rx = sys::vdso_now_ns() / 1_000_000;
         }
         if let Some(s) = sock {
-            let mut up = exchange(s, &sensors, &mut remote, &mut predict, now, &mut last_rx, &mut recv_raw)
+            let mut up = exchange(s, &sensors, &mut remote, &mut predict, &mut stopped, now, &mut last_rx, &mut recv_raw)
                 && !behave::rx_silent(sys::vdso_now_ns() / 1_000_000, last_rx);
             if let (true, Some(c)) = (up, camera.as_mut()) {
                 up = c.step(s, now);
@@ -980,13 +1004,14 @@ fn engine(companion: Option<([u8; 4], u16)>, rekey_secs: u64) -> ! {
                     sys::print(line.bytes());
                 }
                 link::end();
-                sys::close_typed(s);
+                let _ = sys::caps::close(s);
                 if let Some(c) = camera.as_mut() {
                     c.end_session();
                 }
                 sock = None;
                 remote = None;
                 predict = None;
+                stopped = None;
                 next_beat = 0;
                 lose_link(profile, containment::LINK_LOST);
                 next_dial = now + CONNECT_RETRY_MS;
@@ -1002,10 +1027,6 @@ fn engine(companion: Option<([u8; 4], u16)>, rekey_secs: u64) -> ! {
             behave::range_reading(sensors.range_right, sensors.range_fresh),
         );
         let (ml, ml_outcome) = ml::verdict_for(layers.avoid, front_mm, right_mm, |f, r| mlcall::ask(ml_link, f, r));
-        if ml_outcome.is_some() && last_ml != Some(ml_outcome) {
-            report_ml(ml_outcome);
-            last_ml = Some(ml_outcome);
-        }
         if verdict.step(ml, now) {
             lose_link(profile, containment::LINK_VERDICT_LOST);
         }
@@ -1018,11 +1039,42 @@ fn engine(companion: Option<([u8; 4], u16)>, rekey_secs: u64) -> ! {
             ml,
             predict,
         };
-        let chosen = behave::arbitrate(layers, &inputs);
+        let decision = behave::decide(layers, &inputs);
+        let chosen = decision.command;
         if let Some(((l, r), w)) = chosen {
             if !(w == behave::Winner::Remote && command_ring_submit(l, r)) {
                 motor_command(l, r);
             }
+        }
+        if ml_outcome.is_some() && last_ml != Some(ml_outcome) {
+            report_ml(ml_outcome);
+            last_ml = Some(ml_outcome);
+        }
+        // A stop may already have been chosen on an inference timeout before
+        // the next range enters the stop zone. Record that new basis too.
+        let stop_zone = front_mm.map(|mm| mm < behave::OBSTACLE_STOP_MM);
+        let limit_state = (decision.limit, stop_zone);
+        if Some(limit_state) != last_limit {
+            if let Some((l, r)) = decision.limit {
+                let mut line = Line::new();
+                line.push(b"[behave] L1 chose limit (");
+                line.push_i64(l as i64);
+                line.push(b",");
+                line.push_i64(r as i64);
+                line.push(b") at front mm=");
+                line.push_i64(front_mm.unwrap_or(0) as i64);
+                line.push(b" ml=");
+                line.push(match ml {
+                    behave::Ml::Off => b"off",
+                    behave::Ml::Go => b"go",
+                    behave::Ml::Turn => b"turn",
+                    behave::Ml::Stop => b"stop",
+                    behave::Ml::Missing => b"missing",
+                });
+                line.push(b"\n");
+                sys::print(line.bytes());
+            }
+            last_limit = Some(limit_state);
         }
         let winner = chosen.map(|(_, w)| w);
         if winner != last {
@@ -1075,7 +1127,7 @@ fn fmt_addr_line(out: &mut [u8; 96], ip: [u8; 4], port: u16, from_cfg: bool) -> 
 }
 
 /// Looked up once by [`entropy_init`], before the first dial.
-static mut ENTROPY_CAP: u32 = 0;
+static mut ENTROPY_CAP: azos_abi::cap::HandleWord = 0;
 
 /// Prove the entropy pool answers before the first dial.
 /// A missing capability is `NO_RESOURCE`, an unseeded pool is `NOT_READY`, otherwise the interface's own code. Every handshake draws its ephemeral key from this pool.
@@ -1096,7 +1148,7 @@ fn entropy_init() -> Result<(), u32> {
 }
 
 /// The `linkkey` endpoint that holds the robot's static key. The board key and the static private key never reach this task. `None` until [`link_key_init`], or if there is no endpoint or no key.
-static mut LINK_EP: Option<u32> = None;
+static mut LINK_EP: Option<azos_abi::cap::HandleWord> = None;
 
 /// The companion's static Noise key, pinned by the signed topology. `None` until [`link_key_init`] finds one; without it the link does not start.
 static mut COMPANION_PK: Option<[u8; 32]> = None;
@@ -1152,7 +1204,7 @@ fn rekey_interval_from_config() -> u64 {
 /// Bytes read from `/fat/CONFIG.INI`, or 0 when it does not open.
 fn read_config(buf: &mut [u8]) -> usize {
     let Ok(file) = sys::fs::open_root(sys::cstr!(b"/fat/CONFIG.INI"), sys::OpenFlags::READ) else { return 0 };
-    sys::fs::read(file.as_ref(), buf).unwrap_or(0)
+    sys::fs::read_at(file.as_ref(), 0, buf).unwrap_or(0)
 }
 
 /// Text after `key=` on its own line, whitespace-trimmed.

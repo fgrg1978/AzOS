@@ -3,7 +3,7 @@
 // `NODE_MMAP` against the real page cache. The file is a byte vector behind `PageBacking`.
 // Canary `fork-file-count-late-canary`: the parent's file counts are taken late.
 
-use super::harness::serial;
+use super::harness::{serial, UserHandle};
 use crate::file_ops::FileMapSource;
 use azos_abi::error::Status;
 use azos_arch::mmu::PAGE_SIZE;
@@ -19,7 +19,7 @@ const RO: u64 = 1;
 const READ: u64 = azos_abi::fs::OpenFlags::READ.bits();
 const READ_WRITE: u64 = azos_abi::fs::OpenFlags::READ_WRITE.bits();
 
-/// Pages of a cache window (`MAX_MEMOBJ_PAGES`).
+/// Pages of a cache window (`MEMOBJ_RUN_PAGES`).
 const WINDOW: usize = 64;
 
 // ── The files ─────────────────────────────────────────────────────────────
@@ -71,6 +71,10 @@ impl PageBacking for Backing {
     }
 
     fn write_page(&self, key: &PageKey, off: u64, src: &[u8]) -> Result<(), PageIoError> {
+        let sibling = AT_WRITE.lock().unwrap().take();
+        if let Some(f) = sibling {
+            f();
+        }
         let f = &FILES[key.0[0] as usize];
         f.writes.lock().unwrap().push((off, src.len()));
         let mut d = f.data.lock().unwrap();
@@ -91,6 +95,9 @@ impl PageBacking for Backing {
 
 static BACKING: Backing = Backing;
 
+/// What a sibling thread does while the next write waits for the device.
+static AT_WRITE: Mutex<Option<fn()>> = Mutex::new(None);
+
 /// Per file: pins less unpins the backing has seen (`PageBacking::pin`).
 static PINNED: [std::sync::atomic::AtomicI32; 4] = [const { std::sync::atomic::AtomicI32::new(0) }; 4];
 
@@ -110,11 +117,14 @@ fn key_of(idx: usize) -> PageKey {
 /// the cache cannot serve.
 static OPEN: Mutex<Vec<(i32, usize, bool)>> = Mutex::new(Vec::new());
 
+/// Right after the next [`FileOps::map_source`](crate::file_ops::FileOps::map_source), the open file is this one: a rename.
+static MOVES_TO: Mutex<Option<usize>> = Mutex::new(None);
+
 struct Disk;
 
 impl crate::file_ops::FileOps for Disk {
-    fn open_at(&self, _root: &[u8], rel: &[u8], flags: azos_abi::fs::OpenFlags) -> i64 {
-        let idx = match rel.first() {
+    fn open_at(&self, _root: &[u8], path: &[u8], flags: azos_abi::fs::OpenFlags) -> i64 {
+        let idx = match path.rsplit(|&b| b == b'/').next().and_then(|n| n.first()) {
             Some(b'A') => 0,
             Some(b'B') => 1,
             Some(b'C') => 2,
@@ -130,18 +140,25 @@ impl crate::file_ops::FileOps for Disk {
         OPEN.lock().unwrap().retain(|o| o.0 != fd);
         0
     }
-    fn read(&self, _fd: i32, _dst: &mut [u8]) -> i64 { -1 }
-    fn write(&self, _fd: i32, _src: &[u8]) -> i64 { -1 }
-    fn lseek(&self, _fd: i32, _offset: i64, _whence: i32) -> i64 { -1 }
-    fn dup(&self, _fd: i32) -> i64 { -1 }
+    fn read(&self, _fd: i32, _: azos_abi::fs::Place, _dst: &mut [u8]) -> i64 { -1 }
+    fn write(&self, _fd: i32, _: azos_abi::fs::Place, _src: &[u8]) -> i64 { -1 }
+    fn dup(&self, fd: i32) -> i64 {
+        let mut open = OPEN.lock().unwrap();
+        let Some(&(_, idx, writable)) = open.iter().find(|o| o.0 == fd) else { return -1 };
+        let next = (3..).find(|fd| !open.iter().any(|o| o.0 == *fd)).unwrap();
+        open.push((next, idx, writable));
+        next as i64
+    }
     fn mkdir(&self, _: &[u8], _path: &[u8]) -> i64 { -1 }
     fn unlink(&self, _: &[u8], _path: &[u8]) -> i64 { -1 }
-    fn readdir(&self, _path: &[u8], _index: u32) -> Option<([u8; azos_abi::syscall_nr::READDIR_NAME_BYTES], u32, bool)> { None }
     fn release_all(&self, _tid: u32) -> usize { 0 }
     fn read_whole(&self, _path: &[u8], _dst: &mut [u8]) -> usize { 0 }
     fn fsync(&self, _fd: i32) -> i64 { 0 }
     fn map_source(&self, fd: i32) -> Option<FileMapSource> {
-        let (_, idx, w) = *OPEN.lock().unwrap().iter().find(|o| o.0 == fd)?;
+        let mut open = OPEN.lock().unwrap();
+        let entry = open.iter_mut().find(|o| o.0 == fd)?;
+        let (_, idx, w) = *entry;
+        if let Some(to) = MOVES_TO.lock().unwrap().take() { entry.1 = to; }
         if idx == 9 {
             return None;
         }
@@ -190,7 +207,7 @@ fn task(tid: u32, slot: usize) -> Task {
     crate::file_ops::set_file_ops(&DISK);
     azos_caps::file_cap::reset_for_tests();
     let dir = azos_caps::file_cap::file_tree_grant_cap(tid, "/fat", CapPerms::RW).expect("tree grant");
-    Task { tid, pt, path_page, dir: dir.raw().as_raw() as u64 }
+    Task { tid, pt, path_page, dir: dir.raw().user_word(tid) }
 }
 
 /// Make `t` the running task.
@@ -262,6 +279,28 @@ fn clean() {
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────
+
+/// The file changes its name between the key a mapping is given and the objects found by it: the call maps nothing, and the next one
+/// maps the file under its new name.
+///
+/// Mutant: `mmap-late-key`.
+#[test]
+fn renamed_file_is_mapped_again() {
+    let _g = serial();
+    clean();
+    fill_file(0, PAGE_SIZE);
+    fill_file(1, 2 * PAGE_SIZE);
+    let a = task(7103, 53);
+    let fa = open_as(&a, b'A', READ_WRITE);
+    *MOVES_TO.lock().unwrap() = Some(1);
+    let first = mmap_as(&a, fa, PAGE_SIZE, 0, RW, SHARED);
+    assert_eq!(first, azos_abi::error::Status::Again.to_syscall_ret());
+    let va = mmap_ok(&a, fa, 2 * PAGE_SIZE, 0, RW, SHARED);
+    fault(&a, va + PAGE_SIZE);
+    assert_eq!((FILES[0].reads.lock().unwrap().len(), FILES[1].reads.lock().unwrap().len()), (0, 1));
+    drop(a);
+    clean();
+}
 
 #[test]
 fn shared_mappers_get_one_frame() {
@@ -338,7 +377,7 @@ fn a_shared_store_reaches_the_file_at_fsync_and_at_unmap() {
     assert!(writes_of(0).iter().all(|&(off, len)| off + len as u64 <= file.len() as u64));
 
     // A store after the sync is still written back at the unmap.
-    page_bytes(frame(&a, va))[2] = 0xB2;
+    azos_sched::UserSlice::new((va + 2) as u64, 1).write_from(&[0xB2u8]).expect("shared store");
     assert_eq!(munmap_as(&a, va, 3 * PAGE_SIZE), 0);
     assert_eq!(bytes_of(0)[2], 0xB2, "the unmap writes the page back");
 
@@ -431,7 +470,7 @@ fn a_mapping_across_windows_is_one_range_of_two_objects() {
 fn a_shared_file_mapping_ends_with_its_space() {
     let _g = serial();
     clean();
-    let pages = azos_ipc::memobj::MAX_MEMOBJ_PAGES;
+    let pages = azos_ipc::memobj::MEMOBJ_RUN_PAGES;
     fill_file(0, (pages + 4) * PAGE_SIZE);
     let (a, b) = (task(7109, 59), task(7110, 60));
     let (fa, fb) = (open_as(&a, b'A', READ_WRITE), open_as(&b, b'A', READ_WRITE));
@@ -502,18 +541,20 @@ fn mprotect_leaves_a_file_mapping_alone() {
 }
 
 #[test]
-fn a_window_is_mapped_once_per_task() {
+fn task_maps_a_window_twice() {
     let _g = serial();
     clean();
     fill_file(0, 4 * PAGE_SIZE);
     let a = task(7108, 58);
     let fa = open_as(&a, b'A', READ_WRITE);
     let first = mmap_ok(&a, fa, 2 * PAGE_SIZE, 0, RW, SHARED);
-    assert_eq!(mmap_as(&a, fa, PAGE_SIZE, 2 * PAGE_SIZE, RW, SHARED), Status::Busy.to_syscall_ret());
+    let second = mmap_ok(&a, fa, PAGE_SIZE, 2 * PAGE_SIZE, RW, SHARED);
+    assert_eq!(obj_at(&a, first), obj_at(&a, second), "two ranges of one window");
     // A private mapping of the same window books nothing.
     let p = mmap_ok(&a, fa, 2 * PAGE_SIZE, 0, RW, PRIVATE);
     assert_eq!(munmap_as(&a, p, 2 * PAGE_SIZE), 0);
     assert_eq!(munmap_as(&a, first, 2 * PAGE_SIZE), 0);
+    assert_eq!(munmap_as(&a, second, PAGE_SIZE), 0);
     drop(a);
     clean();
 }
@@ -747,3 +788,6 @@ fn a_refused_fork_leaves_the_parents_file_counts() {
 
 include!("mmap_lease.rs");
 include!("mmap_private.rs");
+include!("mmap_quota.rs");
+include!("mmap_whole.rs");
+include!("unmap_order.rs");

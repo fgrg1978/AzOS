@@ -3,9 +3,9 @@
 //! Sleeping on the clock `vdso_now_ns` reads, typed.
 
 use azos_abi::call_error::SleepError;
-use azos_abi::syscall_nr::{SLEEP_RELATIVE, SYS_SLEEP_UNTIL};
+use azos_abi::syscall_nr::{sleep_args, SLEEP_RELATIVE, SYS_SLEEP_UNTIL};
 
-use super::syscall2;
+use super::syscall3;
 
 /// What a sleep did.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -19,13 +19,19 @@ pub enum Sleep {
 /// Block until absolute `deadline_ns`. Add the period to a kept deadline so an overrun does not accumulate drift.
 #[inline(always)]
 pub fn sleep_until(deadline_ns: u64) -> Result<Sleep, SleepError> {
-    slept(unsafe { syscall2(SYS_SLEEP_UNTIL, deadline_ns, 0) })
+    slept(sleep(deadline_ns, 0))
 }
 
 /// Block for `ns` nanoseconds from now.
 #[inline(always)]
 pub fn sleep_for(ns: u64) -> Result<Sleep, SleepError> {
-    slept(unsafe { syscall2(SYS_SLEEP_UNTIL, ns, SLEEP_RELATIVE) })
+    slept(sleep(ns, SLEEP_RELATIVE))
+}
+
+#[inline(always)]
+fn sleep(ns: u64, flags: u64) -> isize {
+    let [a, b, c] = sleep_args(ns, flags, usize::BITS);
+    unsafe { syscall3(SYS_SLEEP_UNTIL, a, b, c) }
 }
 
 #[inline(always)]

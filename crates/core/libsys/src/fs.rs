@@ -5,24 +5,26 @@
 //! A name is NUL-terminated and relative, and `.` names the directory.
 //! A missing NUL is `Invalid` before the call. An absolute name or a `..` that climbs out is `Invalid`.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use azos_abi::call_error::{FsError, IoError, TableError};
 use azos_abi::cap::{
+    rights::{Has, Read, Rights, Write},
     targets::{Dir, File},
     Cap, CapPerms, CapRef,
 };
 use azos_abi::invoke::{
-    NODE_FSYNC, NODE_MKDIRAT, NODE_OPENAT, NODE_READ, NODE_READDIR, NODE_RENAMEAT, NODE_STATAT, NODE_STATFS,
-    NODE_SUBDIR, NODE_TRUNCATEAT, NODE_UNLINKAT, NODE_WRITE, ROOT_DIR_RESOURCE, UNLINK_DIR,
+    NODE_FSYNC, NODE_MKDIRAT, NODE_OPENAT, NODE_READ, NODE_READDIR, NODE_RENAMEAT, NODE_SETTIMESAT, NODE_STAT, NODE_STATAT, NODE_STATFS,
+    NODE_SUBDIR, NODE_TRUNCATE, NODE_TRUNCATEAT, NODE_UNLINKAT, NODE_WRITE, ROOT_DIR_RESOURCE, TIME_KEEP, UNLINK_DIR,
 };
-use azos_abi::syscall_nr::{READDIR_NAME_BYTES, STAT_BYTES};
+use azos_abi::syscall_nr::STAT_BYTES;
 
 use super::{below_root, caps, has_nul, invoke};
 
-use azos_abi::fs::{OpenFlags, Stat};
+use azos_abi::fs::{OpenFlags, Place, Stat};
+pub use azos_abi::fs::{DirItem, DirItems, RenameMode, DIR_BUF_MIN};
 
-static ROOT: AtomicU32 = AtomicU32::new(0);
+static ROOT: AtomicUsize = AtomicUsize::new(0);
 
 /// This task's root: the spawner's `Role::Dir` if one was lent, otherwise the row's `Cap<Dir>` on `/`.
 /// Looked up once and held for the task's life. `NotFound` if the row grants none; this is the widest directory.
@@ -41,7 +43,7 @@ pub fn root() -> Result<CapRef<'static, Dir>, FsError> {
     Ok(root)
 }
 
-static OWN: AtomicU32 = AtomicU32::new(0);
+static OWN: AtomicUsize = AtomicUsize::new(0);
 
 /// Trees a topology can seed, `/` first. This bounds [`own_dir`]'s search (`azos_caps::file_cap::MAX_TREES`).
 pub const SEEDED_TREES: u32 = 16;
@@ -110,11 +112,11 @@ pub struct Here {
     pub at: &'static [u8],
 }
 
-/// Where the spawner started this program: [`root`] and the spawn path beneath it, or `/` when none was named.
+/// The program starts at its designated [`root`].
 /// `NotFound` when the row grants no root.
 #[inline]
 pub fn here() -> Result<Here, FsError> {
-    Ok(Here { dir: root()?, at: super::start_place() })
+    Ok(Here { dir: root()?, at: b"/" })
 }
 
 impl Here {
@@ -140,7 +142,7 @@ pub fn beneath_root(path: &[u8]) -> Result<(CapRef<'static, Dir>, &[u8]), FsErro
 
 /// Open `name` under `dir` (`NODE_OPENAT`). `READ` and `WRITE` set rights; neither is `Invalid`.
 /// Write, create, or truncate needs a row tree with `WRITE` (`Cap(MissingPerms)`).
-/// Any failure is `Refused` (missing name, directory, or escape); [`stat_at`] tells them apart.
+/// `NotFound` for a missing name, `IsDir` for a directory, `Invalid` for an escape, `Cap`'s table full when no file can be open any more.
 #[inline(always)]
 pub fn open_at(dir: CapRef<'_, Dir>, name: &[u8], flags: OpenFlags) -> Result<Cap<File>, FsError> {
     if !has_nul(name) {
@@ -149,7 +151,7 @@ pub fn open_at(dir: CapRef<'_, Dir>, name: &[u8], flags: OpenFlags) -> Result<Ca
     let r = invoke(dir.raw(), NODE_OPENAT, [name.as_ptr() as u64, flags.bits(), 0, 0]).0;
     if r > 0 {
         // SAFETY: `NODE_OPENAT` answers the word of the `Cap<File>` it minted.
-        Ok(unsafe { Cap::from_raw_unchecked(r as u32) })
+        Ok(unsafe { Cap::from_raw_unchecked(r as azos_abi::cap::HandleWord) })
     } else {
         Err(fs_error(r))
     }
@@ -165,7 +167,7 @@ pub fn subdir(dir: CapRef<'_, Dir>, name: &[u8], rights: CapPerms) -> Result<Cap
     }
     let r = invoke(dir.raw(), NODE_SUBDIR, [name.as_ptr() as u64, u64::from(rights.bits()), 0, 0]).0;
     if r > 0 {
-        Cap::from_raw(r as u32).ok_or(FsError::Invalid)
+        Cap::from_raw(r as azos_abi::cap::HandleWord).ok_or(FsError::Invalid)
     } else {
         Err(fs_error(r))
     }
@@ -174,10 +176,13 @@ pub fn subdir(dir: CapRef<'_, Dir>, name: &[u8], rights: CapPerms) -> Result<Cap
 /// The directory the spawner lent as `Role::Dir`, or `None` if it lent none.
 #[inline]
 pub fn startup_dir() -> Option<CapRef<'static, Dir>> {
-    match super::stream_of(super::startup_roles(), azos_abi::ushell::Role::Dir) {
-        super::Stream::Handle(h) => CapRef::from_raw(h),
-        _ => None,
-    }
+    azos_rt_core::startup::cap(azos_abi::ushell::Role::Dir).ok()
+}
+
+/// [`open_at`] to read, and the type says so: a write through the handle does not build.
+#[inline(always)]
+pub fn open_to_read(dir: CapRef<'_, Dir>, name: &[u8]) -> Result<Cap<File, Read>, FsError> {
+    open_at(dir, name, OpenFlags::READ).map(Cap::limit)
 }
 
 /// [`open_at`] beneath the root directory, for the absolute path `path`.
@@ -192,22 +197,76 @@ pub fn open_own(name: &[u8], flags: OpenFlags) -> Result<Cap<File>, FsError> {
     open_at(own_dir()?, name, flags)
 }
 
-/// Read into `buf` (`NODE_READ`, needs `READ`): bytes read, or 0 at end. At most `IO_MAX_BYTES` per call.
 #[inline(always)]
-pub fn read(file: CapRef<'_, File>, buf: &mut [u8]) -> Result<usize, IoError> {
-    count(invoke(file.raw(), NODE_READ, [buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0]).0)
+fn read_from(file: CapRef<'_, File, impl Has<Read>>, place: Place, buf: &mut [u8]) -> Result<usize, IoError> {
+    count(invoke(file.raw(), NODE_READ, [buf.as_mut_ptr() as u64, buf.len() as u64, place.word(), 0]).0)
 }
 
-/// Write `buf` (`NODE_WRITE`, needs `WRITE`): bytes taken, at most `IO_MAX_BYTES`.
-/// `Again` while degraded mode contains writes.
 #[inline(always)]
-pub fn write(file: CapRef<'_, File>, buf: &[u8]) -> Result<usize, IoError> {
-    count(invoke(file.raw(), NODE_WRITE, [buf.as_ptr() as u64, buf.len() as u64, 0, 0]).0)
+fn write_to(file: CapRef<'_, File, impl Has<Write>>, place: Place, buf: &[u8]) -> Result<usize, IoError> {
+    count(invoke(file.raw(), NODE_WRITE, [buf.as_ptr() as u64, buf.len() as u64, place.word(), 0]).0)
+}
+
+/// Read into `buf` from byte `offset` of the file (`NODE_READ`, needs `READ`): bytes read, which can be fewer than asked, or 0 at the end.
+/// Threads sharing a file read side by side.
+#[inline(always)]
+pub fn read_at(file: CapRef<'_, File, impl Has<Read>>, offset: u64, buf: &mut [u8]) -> Result<usize, IoError> {
+    read_from(file, Place::At(offset), buf)
+}
+
+/// Write `buf` at byte `offset` of the file (`NODE_WRITE`, needs `WRITE`): bytes taken, which can be fewer than given.
+/// `Invalid` through a handle opened `APPEND`. `Contained` while degraded mode contains writes.
+#[inline(always)]
+pub fn write_at(file: CapRef<'_, File, impl Has<Write>>, offset: u64, buf: &[u8]) -> Result<usize, IoError> {
+    write_to(file, Place::At(offset), buf)
+}
+
+/// Write `buf` at the end of the file, wherever that is when the bytes land.
+#[inline(always)]
+pub fn append(file: CapRef<'_, File, impl Has<Write>>, buf: &[u8]) -> Result<usize, IoError> {
+    write_to(file, Place::End, buf)
+}
+
+/// [`read_at`] at `*at`, which moves past the bytes read. A sequential reader starts with 0.
+#[inline(always)]
+pub fn read_next(file: CapRef<'_, File, impl Has<Read>>, at: &mut u64, buf: &mut [u8]) -> Result<usize, IoError> {
+    let n = read_at(file, *at, buf)?;
+    *at += n as u64;
+    Ok(n)
+}
+
+/// [`write_at`] at `*at`, which moves past the bytes taken.
+#[inline(always)]
+pub fn write_next(file: CapRef<'_, File, impl Has<Write>>, at: &mut u64, buf: &[u8]) -> Result<usize, IoError> {
+    let n = write_at(file, *at, buf)?;
+    *at += n as u64;
+    Ok(n)
+}
+
+/// The record of the open file, whatever name it has now (`NODE_STAT`, any permission).
+#[inline(always)]
+pub fn stat(file: CapRef<'_, File, impl Rights>) -> Result<Stat, IoError> {
+    let mut out = [0u8; STAT_BYTES];
+    count(invoke(file.raw(), NODE_STAT, [out.as_mut_ptr() as u64, 0, 0, 0]).0)?;
+    Ok(Stat::from_bytes(&out))
+}
+
+/// Was the handle opened `APPEND`, so that it only adds? For a file somebody else opened: whoever opened it knows.
+#[inline(always)]
+pub fn only_adds(file: CapRef<'_, File, impl Rights>) -> Result<bool, IoError> {
+    let mut out = [0u8; STAT_BYTES];
+    count(invoke(file.raw(), NODE_STAT, [out.as_mut_ptr() as u64, 0, 0, 0]).0).map(|n| n as u64 == azos_abi::fs::FILE_ADDS)
+}
+
+/// Set the size of the open file (`NODE_TRUNCATE`, needs `WRITE`). `Invalid` through a handle opened `APPEND`.
+#[inline(always)]
+pub fn set_size(file: CapRef<'_, File, impl Has<Write>>, len: u64) -> Result<(), IoError> {
+    count(invoke(file.raw(), NODE_TRUNCATE, [len, 0, 0, 0]).0).map(|_| ())
 }
 
 /// Make what was written through `file` durable (`NODE_FSYNC`).
 #[inline(always)]
-pub fn fsync(file: CapRef<'_, File>) -> Result<(), IoError> {
+pub fn fsync(file: CapRef<'_, File, impl Rights>) -> Result<(), IoError> {
     let r = invoke(file.raw(), NODE_FSYNC, [0; 4]).0;
     if r >= 0 {
         Ok(())
@@ -228,37 +287,63 @@ pub fn stat_at(dir: CapRef<'_, Dir>, name: &[u8]) -> Result<Stat, FsError> {
     Ok(Stat::from_bytes(&out))
 }
 
-/// One directory entry from [`readdir_at`]. The name sits in the caller's buffer.
+/// What one [`read_dir`] left in the buffer: whole records in the first `used` bytes ([`DirItems`]), and whether the directory ended with them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DirEntry {
-    /// The file's size in bytes (0 for a directory).
-    pub size: u32,
-    pub is_dir: bool,
-    /// The name did not fit: the buffer holds a prefix, which may name another file or none.
-    pub cut: bool,
+pub struct DirRead {
+    pub used: usize,
+    pub end: bool,
 }
 
-/// Entry `index` of directory `name` beneath `dir` (`NODE_READDIR`). The name is written into `name_out`, NUL-padded.
-/// The kernel writes the whole buffer. `None` past the last entry.
+/// Entries of directory `name` beneath `dir` from `cookie` on (0: the first) into `buf` (`NODE_READDIR`), as many as fit.
+/// Go on from the last record's `next`. `Invalid` for a buffer under [`DIR_BUF_MIN`].
 #[inline(always)]
-pub fn readdir_at(
-    dir: CapRef<'_, Dir>,
-    name: &[u8],
-    index: u32,
-    name_out: &mut [u8; READDIR_NAME_BYTES],
-) -> Result<Option<DirEntry>, FsError> {
+pub fn read_dir(dir: CapRef<'_, Dir>, name: &[u8], cookie: u64, buf: &mut [u8]) -> Result<DirRead, FsError> {
     if !has_nul(name) {
         return Err(FsError::Invalid);
     }
-    let (r, rep) = invoke(
-        dir.raw(),
-        NODE_READDIR,
-        [name.as_ptr() as u64, index as u64, name_out.as_mut_ptr() as u64, READDIR_NAME_BYTES as u64],
-    );
-    match r {
-        0 => Ok(None),
-        1 => Ok(Some(DirEntry { size: rep[0] as u32, is_dir: rep[1] != 0, cut: rep[2] != 0 })),
-        r => Err(fs_error(r)),
+    let (r, rep) = invoke(dir.raw(), NODE_READDIR, [name.as_ptr() as u64, cookie, buf.as_mut_ptr() as u64, buf.len() as u64]);
+    done(r)?;
+    Ok(DirRead { used: (rep[0] as usize).min(buf.len()), end: rep[1] != 0 })
+}
+
+/// List directory `name` beneath `dir` from its first entry, `N` bytes of records at a time.
+#[inline(always)]
+pub fn list<'d, const N: usize>(dir: CapRef<'d, Dir>, name: &'d [u8]) -> Result<Listing<'d, N>, FsError> {
+    const { assert!(N >= DIR_BUF_MIN, "a listing buffer holds any one entry") };
+    let mut buf = [0; N];
+    let got = read_dir(dir, name, 0, &mut buf)?;
+    Ok(Listing { dir, name, cookie: 0, at: 0, got, buf })
+}
+
+/// The entries of one directory ([`list`]).
+pub struct Listing<'d, const N: usize> {
+    dir: CapRef<'d, Dir>,
+    name: &'d [u8],
+    cookie: u64,
+    at: usize,
+    got: DirRead,
+    buf: [u8; N],
+}
+
+impl<const N: usize> Listing<'_, N> {
+    /// The next entry, `None` past the last. An entry made or removed meanwhile may or may not be listed; the others are, once.
+    pub fn next(&mut self) -> Result<Option<DirItem<'_>>, FsError> {
+        if self.at == self.got.used {
+            if self.got.end {
+                return Ok(None);
+            }
+            self.at = 0;
+            self.got = DirRead { used: 0, end: false };
+            self.got = read_dir(self.dir, self.name, self.cookie, &mut self.buf)?;
+            if self.got.used == 0 {
+                self.got.end = true;
+                return Ok(None);
+            }
+        }
+        let item = DirItems::new(&self.buf[self.at..self.got.used]).next().ok_or(FsError::Io)?;
+        self.at += item.record_len();
+        self.cookie = item.next;
+        Ok(Some(item))
     }
 }
 
@@ -290,13 +375,30 @@ pub fn rmdir_at(dir: CapRef<'_, Dir>, name: &[u8]) -> Result<(), FsError> {
     done(invoke(dir.raw(), NODE_UNLINKAT, [name.as_ptr() as u64, UNLINK_DIR, 0, 0]).0)
 }
 
-/// Rename `from` to `to`, both beneath `dir` (`NODE_RENAMEAT`), within one filesystem. Across two, `Invalid`.
+/// Rename `from` to `to`, both beneath `dir`, replacing a file ([`rename_as`]).
 #[inline(always)]
 pub fn rename_at(dir: CapRef<'_, Dir>, from: &[u8], to: &[u8]) -> Result<(), FsError> {
+    rename_as(dir, from, to, RenameMode::Replace)
+}
+
+/// Rename `from` to `to`, both beneath `dir` (`NODE_RENAMEAT`), as `mode` says, in one step.
+/// `CrossDevice` across two filesystems, `Exists` for a name taken under `NoReplace`, `Unsupported` where it takes two steps.
+#[inline(always)]
+pub fn rename_as(dir: CapRef<'_, Dir>, from: &[u8], to: &[u8], mode: RenameMode) -> Result<(), FsError> {
     if !has_nul(from) || !has_nul(to) {
         return Err(FsError::Invalid);
     }
-    done(invoke(dir.raw(), NODE_RENAMEAT, [from.as_ptr() as u64, to.as_ptr() as u64, 0, 0]).0)
+    done(invoke(dir.raw(), NODE_RENAMEAT, [from.as_ptr() as u64, to.as_ptr() as u64, mode as u64, 0]).0)
+}
+
+/// Set the last use and the last change of file `name` beneath `dir` (`NODE_SETTIMESAT`), in nanoseconds since the Unix epoch.
+/// `None` leaves one as it is. A filesystem keeps them as finely as it can.
+#[inline(always)]
+pub fn set_times_at(dir: CapRef<'_, Dir>, name: &[u8], atime: Option<u64>, mtime: Option<u64>) -> Result<(), FsError> {
+    if !has_nul(name) {
+        return Err(FsError::Invalid);
+    }
+    done(invoke(dir.raw(), NODE_SETTIMESAT, [name.as_ptr() as u64, atime.unwrap_or(TIME_KEEP), mtime.unwrap_or(TIME_KEEP), 0]).0)
 }
 
 /// Set the size of file `name` beneath `dir` to `len` bytes (`NODE_TRUNCATEAT`).

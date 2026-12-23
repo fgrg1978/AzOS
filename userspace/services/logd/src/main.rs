@@ -21,11 +21,13 @@ use core::ptr::{addr_of, addr_of_mut};
 
 mod batch;
 mod keep;
+mod vol;
 
 use azos_logstore::stall::Stall;
-use azos_logstore::store::{Files, Store, Vol, START_FRESH};
+use azos_logstore::store::{Files, Store, START_FRESH};
 use azos_logstore::wire;
 use keep::{Keep, Sample, SAMPLE_BYTES};
+use vol::SysVol;
 // Type aliases, not `use sys::`: the seccomp scanner reads those lists as function imports.
 type Envelope = sys::record::Envelope;
 type Merge<const P: usize> = sys::record::Merge<P>;
@@ -45,49 +47,6 @@ const PAYLOAD: usize = wire::PAYLOAD_BYTES;
 
 /// Bytes of one batch: the lines a period's write carries at most.
 const BATCH: usize = 4096;
-
-/// Opens stay under the row's directory, the `/fat` tree it may write.
-struct SysVol {
-    root: CapRef<'static, Dir>,
-}
-
-impl SysVol {
-    fn path(name: &[u8]) -> ([u8; 32], usize) {
-        let mut p = [0u8; 32];
-        p[..name.len()].copy_from_slice(name);
-        (p, name.len())
-    }
-}
-
-impl Vol for SysVol {
-    fn read_file(&mut self, name: &[u8], f: &mut dyn FnMut(&[u8])) -> bool {
-        let (p, n) = Self::path(name);
-        let Ok(file) = sys::fs::open_at(self.root, &p[..n], sys::OpenFlags::READ) else {
-            return false;
-        };
-        let mut buf = [0u8; 512];
-        while let Ok(r @ 1..) = sys::fs::read(file.as_ref(), &mut buf) {
-            f(&buf[..r]);
-        }
-        true
-    }
-
-    fn append(&mut self, name: &[u8], truncate: bool, data: &[u8]) -> bool {
-        let (p, n) = Self::path(name);
-        let flags = sys::OpenFlags::WRITE | sys::OpenFlags::CREATE | if truncate { sys::OpenFlags::TRUNCATE } else { sys::OpenFlags::APPEND };
-        let Ok(file) = sys::fs::open_at(self.root, &p[..n], flags) else {
-            return false;
-        };
-        let mut done = 0;
-        while done < data.len() {
-            match sys::fs::write(file.as_ref(), &data[done..]) {
-                Ok(r @ 1..) => done += r,
-                _ => return false,
-            }
-        }
-        sys::fs::fsync(file.as_ref()).is_ok()
-    }
-}
 
 /// The sink's page, when the row grants it (Kconfig `SEC_LOG`).
 fn map_ack() -> Option<&'static azos_seclog::ack::Page> {
@@ -109,17 +68,7 @@ fn map_ring() -> Option<(usize, usize)> {
 
 /// Map the kernel-owned region of key `key` the row grants: `(base, bytes)`.
 fn map_region(key: u32) -> Option<(usize, usize)> {
-    let cap = sys::cap_lookup(sys::ty::SHM.raw(), key);
-    if cap < 0 {
-        return None;
-    }
-    let mut info = [0u8; sys::SHM_INFO_BYTES];
-    if sys::shm_acquire_typed(cap as u32, &mut info) < 0 {
-        return None;
-    }
-    let pages = u32::from_le_bytes([info[0], info[1], info[2], info[3]]) as usize;
-    let va = sys::shm_map_typed(cap as u32);
-    (va > 0).then_some((va as usize, pages * sys::PAGE_SIZE))
+    sys::map_region(key).ok().map(|(base, len)| (base as usize, len))
 }
 
 fn notice(out: &mut [u8], level: u8, seq: u64, ts: u64, hz: u64, msg: &[u8]) -> usize {

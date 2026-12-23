@@ -13,8 +13,12 @@ puts every directory of tools/ that holds Python modules on sys.path, ahead of
 the installed packages, so a tool imports another by its file name wherever the
 two live (file names are unique across tools/; the layout lint checks it).
 
-    ROOT    the checkout (absolute, not resolved through symlinks)
-    TOOLS   ROOT/tools
+It also puts the vendored kconfiglib ahead of an installed one, for this process and
+for the `python3 -m olddefconfig` it starts.
+
+    ROOT        the checkout (absolute, not resolved through symlinks)
+    TOOLS       ROOT/tools
+    KCONFIGLIB  ROOT/third_party/kconfiglib
 """
 
 import os
@@ -22,6 +26,7 @@ import sys
 
 TOOLS = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 ROOT = os.path.dirname(TOOLS)
+KCONFIGLIB = os.path.join(ROOT, "third_party", "kconfiglib")
 
 # tools/keys/ holds key files only; __pycache__ is Python's own.
 _SKIP = {"keys", "__pycache__"}
@@ -40,6 +45,11 @@ def module_dirs():
 for _d in reversed(module_dirs()):
     if _d not in sys.path:
         sys.path.insert(0, _d)
+
+if os.path.isdir(KCONFIGLIB):
+    sys.path.insert(0, KCONFIGLIB)
+    _inherited = [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p and p != KCONFIGLIB]
+    os.environ["PYTHONPATH"] = os.pathsep.join([KCONFIGLIB] + _inherited)
 
 
 # Physical sources for file lints. gate_text() follows the dispatch order.

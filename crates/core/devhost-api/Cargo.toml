@@ -31,3 +31,6 @@ reset-refusal-hidden-canary = []
 # Canary (tests/host/devhost-tests): the RTC host serves a time the chip says is
 # lost as the epoch (`a_lost_time_is_refused` goes red).
 rtc-lost-as-zero-canary = []
+
+[lints]
+workspace = true

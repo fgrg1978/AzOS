@@ -25,9 +25,12 @@ RELATIVE = {EM_RISCV: 3, EM_AARCH64: 1027, EM_X86_64: 8}
 NAMES = {EM_RISCV: "R_RISCV", EM_AARCH64: "R_AARCH64", EM_X86_64: "R_X86_64"}
 ET_EXEC, ET_DYN, PT_LOAD, PT_DYNAMIC, PT_INTERP = 2, 3, 1, 2, 3
 DT_RELA, DT_RELASZ, DT_RELAENT, DT_FLAGS, DF_TEXTREL = 7, 8, 9, 30, 4
-# DT_NEEDED, DT_PLTRELSZ, DT_REL, DT_RELSZ, DT_TEXTREL, DT_JMPREL, DT_RELRSZ, DT_RELR.
+DT_RELRSZ, DT_RELR, DT_RELRENT = 35, 36, 37
+# Key of the `DT_RELR` entries in the counts `scan` returns: they all are relative.
+RELR = -1
+# DT_NEEDED, DT_PLTRELSZ, DT_REL, DT_RELSZ, DT_TEXTREL, DT_JMPREL.
 OTHER_FORMS = {1: "DT_NEEDED", 2: "DT_PLTRELSZ", 17: "DT_REL", 18: "DT_RELSZ", 22: "DT_TEXTREL",
-               23: "DT_JMPREL", 35: "DT_RELRSZ", 36: "DT_RELR"}
+               23: "DT_JMPREL"}
 
 
 def headers(data):
@@ -86,23 +89,38 @@ def scan(data, pie=False):
     out += [f"{name}: not a relative relocation" for tag, name in OTHER_FORMS.items() if tag in tags]
     if tags.get(DT_FLAGS, 0) & DF_TEXTREL:
         out.append("DF_TEXTREL: text relocations")
-    size = tags.get(DT_RELASZ, 0)
-    if not size:
-        return out, types, machine
-    table = at_va(data, phs, tags.get(DT_RELA, 0), size)
-    if table is None or tags.get(DT_RELAENT, 24) != 24 or size % 24:
-        out.append("the relocation table does not read")
-        return out, types, machine
     writable = [(va, va + ms) for t, f, _o, va, _fs, ms in phs if t == PT_LOAD and f & 2]
     outside = []
-    for k in range(size // 24):
-        r_offset, r_info, _add = struct.unpack_from("<QQq", table, 24 * k)
-        types[r_info & 0xFFFFFFFF] = types.get(r_info & 0xFFFFFFFF, 0) + 1
-        if not any(lo <= r_offset and r_offset + 8 <= hi for lo, hi in writable):
-            outside.append(r_offset)
+    size = tags.get(DT_RELASZ, 0)
+    if size:
+        table = at_va(data, phs, tags.get(DT_RELA, 0), size)
+        if table is None or tags.get(DT_RELAENT, 24) != 24 or size % 24:
+            out.append("the relocation table does not read")
+            return out, types, machine
+        for k in range(size // 24):
+            r_offset, r_info, _add = struct.unpack_from("<QQq", table, 24 * k)
+            types[r_info & 0xFFFFFFFF] = types.get(r_info & 0xFFFFFFFF, 0) + 1
+            if not any(lo <= r_offset and r_offset + 8 <= hi for lo, hi in writable):
+                outside.append(r_offset)
+    relr_size = tags.get(DT_RELRSZ, 0)
+    if relr_size:
+        words = at_va(data, phs, tags.get(DT_RELR, 0), relr_size)
+        if words is None or tags.get(DT_RELRENT, 8) != 8 or relr_size % 8:
+            out.append("the relocation table does not read")
+            return out, types, machine
+        following = 0
+        for (entry,) in struct.iter_unpack("<Q", words):
+            if entry & 1:
+                targets = [following + 8 * (bit - 1) for bit in range(1, 64) if entry >> bit & 1]
+                following += 63 * 8
+            else:
+                targets = [entry]
+                following = entry + 8
+            types[RELR] = types.get(RELR, 0) + len(targets)
+            outside += [t for t in targets if not any(lo <= t and t + 8 <= hi for lo, hi in writable)]
     rel = RELATIVE.get(machine)
     for ty, n in sorted(types.items()):
-        if ty != rel:
+        if ty not in (rel, RELR):
             out.append(f"{n} relocation(s) of type {ty}, not {NAMES.get(machine, '?')}_RELATIVE")
     if outside:
         out.append(f"{len(outside)} relocation(s) outside a writable segment, first at {outside[0]:#x}")
@@ -113,14 +131,15 @@ def dump_line(types, machine):
     rel = RELATIVE.get(machine)
     if not types:
         return "no dynamic relocations"
-    return ", ".join(f"{n} {NAMES.get(machine, '?') + '_RELATIVE' if ty == rel else f'type {ty}'}"
+    return ", ".join(f"{n} RELR" if ty == RELR else f"{n} {NAMES.get(machine, '?') + '_RELATIVE' if ty == rel else f'type {ty}'}"
                      for ty, n in sorted(types.items()))
 
 
-def crafted(machine, relocs, e_type=ET_DYN, tags=(), interp=False):
+def crafted(machine, relocs, e_type=ET_DYN, tags=(), interp=False, relr=()):
     """A static PIE: rela in an R segment at 0x200000, text RX at 0x201000,
     data RW at 0x202000 with the dynamic table at its start; `relocs`:
-    [(r_offset, type)], `tags`: extra (tag, value) dynamic entries."""
+    [(r_offset, type)], `tags`: extra (tag, value) dynamic entries, `relr`: the
+    words of a `DT_RELR` table at 0x200200."""
     phs = [(PT_LOAD, 4, 0x1000, 0x200000, 0x400, 0x400), (PT_LOAD, 5, 0x2000, 0x201000, 0x100, 0x100),
            (PT_LOAD, 6, 0x3000, 0x202000, 0x200, 0x200), (PT_DYNAMIC, 6, 0x3000, 0x202000, 0x100, 0x100)]
     if interp:
@@ -133,7 +152,12 @@ def crafted(machine, relocs, e_type=ET_DYN, tags=(), interp=False):
         struct.pack_into("<IIQQQQQQ", img, 64 + 56 * i, t, f, off, va, va, fs, ms, 0x1000)
     for i, (off, ty) in enumerate(relocs):
         struct.pack_into("<QQq", img, 0x1000 + 24 * i, off, ty, 0x201010)
-    dyn = [(DT_RELA, 0x200000), (DT_RELASZ, 24 * len(relocs)), (DT_RELAENT, 24)] + list(tags)
+    for i, w in enumerate(relr):
+        struct.pack_into("<Q", img, 0x1200 + 8 * i, w)
+    dyn = [(DT_RELA, 0x200000), (DT_RELASZ, 24 * len(relocs)), (DT_RELAENT, 24)]
+    if relr:
+        dyn += [(DT_RELR, 0x200200), (DT_RELRSZ, 8 * len(relr)), (DT_RELRENT, 8)]
+    dyn += list(tags)
     for i, (tag, val) in enumerate(dyn):
         struct.pack_into("<QQ", img, 0x3000 + 16 * i, tag, val)
     return bytes(img)
@@ -153,7 +177,9 @@ def self_test():
             (crafted(m, [], e_type=1), "not an executable"),
             (crafted(m, [], interp=True), "PT_INTERP"),
             (crafted(m, [], tags=[(23, 0x200000)]), "DT_JMPREL"),
-            (crafted(m, [], tags=[(36, 0x200000)]), "DT_RELR"),
+            (crafted(m, [], relr=[0x201008]), "outside a writable segment"),
+            (crafted(m, [], relr=[word, 1 | 1 << 1 | 1 << 62]), "outside a writable segment"),
+            (crafted(m, [], relr=[word], tags=[(DT_RELRENT, 16)]), "does not read"),
             (crafted(m, [], tags=[(DT_FLAGS, DF_TEXTREL)]), "DF_TEXTREL"),
         ]
         for img, want in cases:
@@ -161,6 +187,10 @@ def self_test():
             if not any(want in f for f in found):
                 print(f"self-test: machine {m:#x}, the image with {want!r} read {found}")
                 return 1
+        found, types, _ = scan(crafted(m, [(word, rel)], relr=[word + 0x10, 1 | 1 << 1 | 1 << 3]))
+        if found or types != {rel: 1, RELR: 3}:
+            print(f"self-test: machine {m:#x}, an image with a RELR table read {found} {types}")
+            return 1
         # A fixed-address image is never relocated: its relocations are not
         # held to the rule, and only --pie refuses it.
         fixed = crafted(m, [(word, absolute)], e_type=ET_EXEC)

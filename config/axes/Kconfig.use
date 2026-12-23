@@ -35,6 +35,10 @@
 #   robot turns them on by default.
 #   The other domains change defaults only, with `imply` or a conditional
 #   default, never `select`.
+#
+# Numeric resource limits vary by USE_* for per-program ceilings, by
+# HWCLASS / RAM for machine capacity, and by RT_* for timing bounds.
+# tools/lint/domain_scope_lint.py checks defaults and ranges in Kconfig.limits.
 
 config USE_GENERIC
     def_bool PRESET_GENERIC
@@ -82,8 +86,8 @@ config USE_GATEWAY
       deployment profile it changes the network defaults (each can be
       set by hand under "Resource Limits" / "Network"):
         TCP_MAX_CONNS 8 -> 64, TCP_BUF_SIZE 131072 -> 16384:
-          64 x 38,936 B = 2,491,904 B of TCP tables, against
-          8 x 268,312 B = 2,146,496 B on Edge (+345,408 B);
+          64 x 38,944 B = 2,492,416 B of TCP tables, against
+          8 x 268,320 B = 2,146,560 B on Edge (+345,856 B);
         MAX_SOCKETS 16 -> 128 (+112 UDP-sized slots);
         ARP_CACHE_SIZE 16 -> 64, ARP_PENDING_SIZE 8 -> 16,
         DNS_CACHE_SIZE 4 -> 16, UDP_RX_SLOTS 4 -> 16.
@@ -112,22 +116,39 @@ config USE_AUTOMOTIVE
       starts off); the CAN driver and the control-loop rollback listed
       under "Industrial" are its existing pieces.
 
+config CONTROL_DOMAIN
+    def_bool PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE
+    help
+      The control domains: the images that drive actuators or a vehicle and
+      answer for a fault afterwards (robot, industrial, automotive). A safety
+      default (the structured log, the sealed security log and its image
+      digests) is written `default y if CONTROL_DOMAIN`, so a domain cannot be
+      left out of it by a list; a default that names one or two of the three
+      presets is refused by tools/lint/domain_scope_lint.py unless
+      tools/lint/domain_scope_safety.tsv gives its reason.
+
 config USE_DESKTOP
     def_bool PRESET_DESKTOP
     help
-      An interactive machine with a display and input. Today it
-      changes no default beyond what PRESET_DESKTOP sets on the other
-      axes.
+      An interactive machine with a display and input. Starts on by
+      default: FS_EXT4_RING3, MM_THP_RESV, compressed reclaim
+      (MM_RECLAIM_COMPRESS) with a swap file, system suspend
+      (SYSTEM_SUSPEND, SUSPEND_FREEZER, SUSPEND_TO_IDLE), CPU hotplug and
+      power-down idle states. The rest comes from what PRESET_DESKTOP
+      sets on the other axes.
 
 config USE_SERVER
     def_bool PRESET_SERVER
     help
-      A machine serving many clients. Today it changes no default
-      beyond what PRESET_SERVER sets on the other axes (the Fleet
-      tables come from HWCLASS_SERVER).
+      A machine serving many clients. Starts on by default: FS_EXT4_RING3,
+      MM_THP_RESV, compressed reclaim with a swap partition, the
+      restart action for a hung task (HUNG_ACTION_RESTART), CPU hotplug and
+      power-down idle states. The Fleet tables come from HWCLASS_SERVER.
 
 config USE_WEARABLE
     def_bool PRESET_WEARABLE
     help
-      An energy-first device (watch, band). Today it changes no
-      default beyond what PRESET_WEARABLE sets on the other axes.
+      An energy-first device (watch, band). Starts on by default:
+      compressed reclaim, BOARD_IO, system suspend, CPU hotplug and
+      power-down idle states. The rest comes from what PRESET_WEARABLE
+      sets on the other axes.

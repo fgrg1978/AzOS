@@ -77,8 +77,10 @@ show() { # show <file> — echo the lines worth seeing
     done < "$f"
 }
 
+QEMU_RV="${QEMU_RV:-$(dirname "$0")/qemu_rv.py}"
+
 boot() { # $1=log  $2=mac-octet  $3=netdev-spec
-    "$QEMU" -machine virt -nographic -bios default \
+    "$QEMU_RV" -machine virt -nographic -bios default \
         -kernel "$KERNEL" \
         -netdev "$3" \
         -device "virtio-net-device,netdev=net0,mac=52:54:00:00:00:0$2" \

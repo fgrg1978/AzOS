@@ -27,3 +27,24 @@ SECURITY.md	tools/keys/prod_pub.bin	the production key is not in the repository
 formal/README.md	formal/kani	the text says that directory does not exist
 Documentation/idl.md	Name*::*	NameClient and NameIdl stand for the types the azos_interface macro generates for an interface called Name
 Documentation/building.md	ALL_CAPS	the lint table names the class of name doc_refs checks, not a name
+Documentation/audio.md	AUDIO_LEASE_MS_MAX	a name the capture contract fixes before the code that declares it; the row goes with that code
+Documentation/audio.md	AUDIO_WAKE_LEASE_MS_MAX	a name the capture contract fixes before the code that declares it; the row goes with that code
+Documentation/audio.md	AUDIO_CAPTURE_ARMED	a name the capture contract fixes before the code that declares it; the row goes with that code
+Documentation/audio.md	AUDIO_MAX_LEASES	a name the capture contract fixes before the code that declares it; the row goes with that code
+Documentation/audio.md	AUDIO_RING_MS	a name the capture contract fixes before the code that declares it; the row goes with that code
+Documentation/audio.md	AUDIO_PREROLL_MS_MAX	a name the capture contract fixes before the code that declares it; the row goes with that code
+Documentation/audio.md	AUDIO_REFERENCE	a name the capture contract fixes before the code that declares it; the row goes with that code
+Documentation/audio.md	MIC_EXPIRED	a name the capture contract fixes before the code that declares it; the row goes with that code
+Documentation/audio.md	MIC_EXIT	a name the capture contract fixes before the code that declares it; the row goes with that code
+Documentation/audio.md	MIC_REVOKED	a name the capture contract fixes before the code that declares it; the row goes with that code
+Documentation/audio.md	MIC_FAULT	a name the capture contract fixes before the code that declares it; the row goes with that code
+Documentation/update.md	NO_DA	the TPM 2.0 NV attribute name (bit 25, TPMA_NV); the driver sets the bit by value
+Documentation/security.md	SAFE_MODE_BREAKGLASS	the break-glass contract, written before its Kconfig symbol lands
+Documentation/update.md	SAFE_MODE_BREAKGLASS	the break-glass contract, written before its Kconfig symbol lands
+Documentation/security.md	TOPOLOGY_BIND_DEVICE	the break-glass contract names the device-binding option it extends
+micro/ESP32-C3-study.md	ATOMICS_*	the study proposes these symbols; none exists yet
+micro/ESP32-C3-study.md	MICRO_CHIP*	the study proposes these symbols; none exists yet
+Documentation/network.md	IPV6_ADDRFORM	a Linux socket option the personality refuses
+Documentation/linux.md	AT_BASE	an auxiliary vector entry of the Linux ELF start, which the loader leaves at 0
+Documentation/time.md	EFI_TIME	the UEFI structure crates/drivers/rtc/src/efi.rs decodes
+Documentation/time.md	SECOND_TO_STS	bit 1 of TCO2_STS, which crates/drivers/wdt/src/wdt_itco.rs lists as SECOND_TO

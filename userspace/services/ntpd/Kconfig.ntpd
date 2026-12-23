@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# userspace/services/ntpd/Kconfig.ntpd — NTP daemon
+
+# ---------------------------------------------------------------------------
+# NTP daemon (userspace/services/ntpd)
+# ---------------------------------------------------------------------------
+config NTPD
+    bool "NTP daemon (NTPD.ELF): several servers, RFC 5905 selection, steering the wall clock"
+    depends on !NTP_CLIENT
+    default n
+    help
+      The built-in topology carries a row for NTPD.ELF and the kernel starts it at
+      boot. The daemon asks every server NTPD_SERVERS names over UDP, from a
+      random source port with a random transmit timestamp, keeps a reply only if
+      it answers that request, and offers the measurement of the servers that
+      agree (the intersection algorithm of RFC 5905 section 11.2.1) to the
+      kernel's Clock interface (source NTP). A server that lies is outvoted, and
+      a kiss-o'-death moves only the server it came from. Its row holds WRITE on
+      the `clock.ntp` endpoint (the right to offer a measurement, which the
+      kernel filters, slews or steps within its own bound) and one UDP port
+      grant; nothing else.
+
+      The kernel's own SNTP client (NTP_CLIENT) offers samples as the same
+      source, so the daemon needs it off.
+
+      Cost when set: one task, the daemon's UDP socket, one 48-byte request per
+      server every NTPD_INTERVAL_S. The same on riscv64, aarch64 and x86_64.
+
+config NTPD_SERVERS
+    string "Time servers: dotted-quad IPv4 addresses separated by commas (empty: the daemon does not run)"
+    default ""
+    help
+      At most 8 addresses. The daemon has no resolver: a name is not accepted.
+      With NTPD_MIN_SOURCES above 1 name at least that many.
+
+config NTPD_INTERVAL_S
+    int "Seconds between rounds once a round gave a measurement"
+    range 64 86400
+    default 1024
+    help
+      RFC 4330 section 10 asks a client not to poll faster than every 15 s and a
+      public server not faster than every 64 s. A round that gave no measurement
+      is retried after 16 s, doubling up to this period.
+
+config NTPD_MIN_SOURCES
+    int "Configured servers that must agree before a measurement is offered"
+    range 1 8
+    default 2 if SECURITY_HARDENED || SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL
+    default 1
+    help
+      The servers that agree are those whose interval lies in the intersection
+      of RFC 5905 section 11.2.1. With 1 a single server that is the only one to
+      answer sets the measurement (the kernel still bounds what it can move); with
+      2 or more, fewer agreeing servers give no measurement at all. A server a
+      lease names is not counted, and the configured servers must be a strict
+      majority of those that agree.

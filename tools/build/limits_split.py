@@ -74,7 +74,7 @@ GROUPS_BESIDE = [
     ("sys", [
         "crates/core/topology/Kconfig.topology", "crates/core/ota/Kconfig.ota", "crates/core/pkg/Kconfig.packages",
         "third_party/ports/Kconfig", "kernel/src/boot/Kconfig.keystore", "kernel/src/boot/Kconfig.secure-boot",
-        "kernel/src/tasks/Kconfig.ntp", "userspace/services/zenohd/Kconfig.zenoh", "userspace/services/ptpd/Kconfig.ptpd",
+        "kernel/src/tasks/Kconfig.ntp", "userspace/services/zenohd/Kconfig.zenoh", "userspace/services/ptpd/Kconfig.ptpd", "userspace/services/ntpd/Kconfig.ntpd",
         "userspace/services/mcpd/Kconfig.mcp", "userspace/services/sshd/Kconfig.sshd",
         "userspace/services/rpcsrv/Kconfig.rpc", "config/Kconfig.userspace",
     ], ["INFSRV_*", "SDK_*"]),

@@ -8,6 +8,7 @@
 use core::cell::UnsafeCell;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicBool, Ordering};
+use azos_sync::lockdep::OrderClass;
 
 /// Upper bound on classes (table sizes; Kconfig picks how many are used).
 pub const MAX_CLASSES: usize = 16;
@@ -247,6 +248,12 @@ struct ClassState {
     mags: usize,
 }
 
+static CLASS_ORDER: OrderClass = OrderClass::raw();
+
+/// Lockdep's key of the class locks.
+#[cfg(feature = "ktest")]
+pub fn class_order_key() -> u32 { CLASS_ORDER.key() }
+
 struct ClassLock {
     locked: AtomicBool,
     st: UnsafeCell<ClassState>,
@@ -267,6 +274,7 @@ impl ClassLock {
     #[inline]
     #[allow(clippy::mut_from_ref, reason = "the class lock stays held until `unlock`, which makes the borrow exclusive")]
     fn lock(&self) -> &mut ClassState {
+        CLASS_ORDER.acquire(&self.locked);
         while self.locked.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
             while self.locked.load(Ordering::Relaxed) { core::hint::spin_loop(); }
         }
@@ -275,7 +283,10 @@ impl ClassLock {
         st
     }
     #[inline]
-    fn unlock(&self) { self.locked.store(false, Ordering::Release); }
+    fn unlock(&self) {
+        CLASS_ORDER.release(&self.locked);
+        self.locked.store(false, Ordering::Release);
+    }
 }
 
 #[repr(C, align(64))]

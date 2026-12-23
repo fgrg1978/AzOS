@@ -10,7 +10,7 @@ description = "Host-side tests for crates/drivers/usb: the xHCI driver, the USB 
 # Canaries: `cargo test --release --target aarch64-apple-darwin --features canary-<name>` must FAIL.
 
 [dependencies]
-azos_usb = { path = "../../../crates/drivers/usb", features = ["inspect", "dwc2"] }
+azos_usb = { path = "../../../crates/drivers/usb", features = ["inspect", "dwc2", "uvc"] }
 # The controller models are kit windows (`azos_drvkit::model32`).
 azos_drvkit = { path = "../../../crates/drivers/kit", features = ["fake"] }
 azos_rings = { path = "../../../crates/core/rings" }
@@ -62,6 +62,8 @@ canary-xhci-no-reset = ["azos_usb/canary-xhci-no-reset"]
 canary-xhci-reset-keeps-devices = ["azos_usb/canary-xhci-reset-keeps-devices"]
 canary-xhci-reset-event-ring = ["azos_usb/canary-xhci-reset-event-ring"]
 canary-xhci-hse-latches = ["azos_usb/canary-xhci-hse-latches"]
+canary-xhci-stray-completes = ["azos_usb/canary-xhci-stray-completes"]
+canary-xhci-window-unbounded = ["azos_usb/canary-xhci-window-unbounded"]
 canary-dwc2-hprt-w1c = ["azos_usb/canary-dwc2-hprt-w1c"]
 canary-dwc2-toggle = ["azos_usb/canary-dwc2-toggle"]
 canary-dwc2-no-bounce = ["azos_usb/canary-dwc2-no-bounce"]

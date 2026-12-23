@@ -32,9 +32,10 @@ config FOREIGN_DRIVERS_LX
       empty server. On its own it fails the build; it builds only with
       LX_SERVER_SKELETON (below), which puts the lx row in
       FOREIGN_DRIVER_ENVS (crates/core/personality/src/driver_env.rs): its
-      module window, token count and list length (the LX_* values below) are
-      what the server places modules by and the kernel's module loader
-      admits; the tools read its host ABI list from it.
+      module window (AZ_MODULE_WINDOW_BASE and _SIZE), token count and list
+      length (the LX_* values below) are what the server places modules by
+      and the kernel's module loader admits; the tools read its host ABI list
+      from it.
 
       Runs validated, unmodified Linux modules in ring-3 server processes,
       one process per driver class, through a compatibility layer (crates/drivers/lx/)
@@ -85,7 +86,7 @@ config LX_MODULE_POSTRELOC_DIGEST
       so a compromised server could write any code into the range between
       relocating and the flip.
 
-      Modules are placed at exact addresses (LX_MODULE_WINDOW_BASE) and the
+      Modules are placed at exact addresses (AZ_MODULE_WINDOW_BASE) and the
       relocation is deterministic, so the build can compute the relocated text
       (tools/build/module_hashes.py, with the lx loader and the server's
       symbol addresses). The cost is one SHA-256 over the module text per
@@ -161,12 +162,12 @@ config LX_SERVER_PER_DEVICE
       peripheral to another, and a device left undriven and recorded is the
       safer failure. Generic default n.
 
-endif # FOREIGN_DRIVERS_LX
-
 config LX_MODULE_TOKENS
     int "Linux driver servers verifying modules at once"
     range 1 MODULE_TOKENS
     default MODULE_TOKENS
+    # What the constant is in a build that hides the option (tools/build/limits_split.py takes a literal).
+    default 4
     help
       The lx environment's share of the module token table (MODULE_TOKENS,
       which it may not exceed): its row's token count, and the number of
@@ -175,7 +176,6 @@ config LX_MODULE_TOKENS
       LX_SERVER_SKELETON).
 
       The static pin table grows with this limit when LX_SERVER_SKELETON is on.
-      Outside the FOREIGN_DRIVERS_LX block so the constant always exists.
 
 config LX_MODULES_PER_SERVER
     int "Modules one Linux class server is handed at most"
@@ -202,33 +202,8 @@ config LX_MODULES_PER_SERVER
       component up to this limit. The kernel's view keeps one string node
       per listed module. Raise it when a class needs
       more modules than this (a media leaf with its V4L2 libraries).
-      Outside the FOREIGN_DRIVERS_LX block so the constant always exists.
 
-config LX_MODULE_WINDOW_BASE
-    hex "Module window of a Linux driver server: base address"
-    default AZ_MODULE_WINDOW_BASE
-    help
-      Deprecated alias of the Linux driver server's own window: lowest user
-      address where it places the text and data of the modules it loads
-      (SYS_MO_MAP with MAP_FIXED_NOREPLACE, honoured only for a task that
-      holds a live module token and only inside the window; DOMAIN_MODULE_MAP_X
-      refuses text outside it). Its reach rules are those of
-      AZ_MODULE_WINDOW_BASE (config/subsys/Kconfig.drivers), which it follows
-      by default. The native .az host does not read it. The name stays so a
-      saved configuration keeps its meaning.
-
-      Outside the FOREIGN_DRIVERS_LX block so the constant always exists.
-
-config LX_MODULE_WINDOW_SIZE
-    hex "Module window of a Linux driver server: size in bytes"
-    default AZ_MODULE_WINDOW_SIZE
-    help
-      Bytes of the Linux driver server's module window (LX_MODULE_WINDOW_BASE),
-      following AZ_MODULE_WINDOW_SIZE by default. Each module takes its text
-      and its data, each rounded up to pages, and one unmapped guard page; the
-      ext4 set (ext4, jbd2, mbcache, crc16) with lxbase.ko takes under 2 MiB.
-      Address space only: nothing is reserved or committed until a module is
-      placed.
+endif # FOREIGN_DRIVERS_LX
 
 endmenu # Foreign driver environments
 
@@ -237,29 +212,18 @@ endmenu # Foreign driver environments
 # (config/Kconfig.userspace, generated), so `make build` builds what it names.
 choice
     prompt "Userland (the programs a user finds in the image)"
-    default USERLAND_BOTH if PRESET_DESKTOP || PRESET_SERVER
     default USERLAND_NATIVE
     help
       Which userland the image carries. The in-kernel recovery console is
       in every choice, so a boot that cannot start the console program, or
       that is in safe mode, ends at the recovery prompt whichever is chosen.
-      The choice sets defaults: a value set by hand (PERSONALITY_LINUX, BUSYBOX,
+      The choice sets defaults: a value set by hand (PERSONALITY_LINUX,
       CONSOLE_PROGRAM) wins over it.
 
-      Defaults per preset, and why:
-        desktop, server   both: people there bring Linux programs (a
-                          container, a script, a tool nobody ported) and
-                          also want the native shell and tools.
-        every other       native: robot, industrial, automotive, firmware,
-                          wearable, IoT/HMI, gateway and microvm images are
-                          appliances. A personality, a GPL program and the
-                          code that serves them add attack surface and
-                          flash for nothing the product runs, and the
-                          small boards cannot hold them (the Linux
-                          members below are not offered on HWCLASS_EMBEDDED).
-      linux is never a preset's default: it is the choice of an image whose
-      whole purpose is a Linux userland (a container host, a comparison
-      against Linux), so it is made by hand.
+      Every preset defaults to native, including desktop and server. The
+      native shell and tools are sufficient for the base image. Linux
+      compatibility is available by choice; it is not offered on
+      HWCLASS_EMBEDDED.
 
       The native programs (SH.ELF, TERMD.ELF, NAMESD.ELF, TOOLBOX.ELF, the
       family tools) are rows of the built-in topology, so they stay on the
@@ -270,92 +234,29 @@ choice
         bool "Native: our shell and tools, no Linux personality"
         help
           The native userland (sh, toolbox, the family tools, built against
-          the SDK) and nothing Linux: PERSONALITY_LINUX, the ring-3 Linux runtime
-          and BusyBox are off by default, so no Linux code is compiled and
-          the system volume carries no BUSYBOX.ELF. The console program is
-          the native shell. The way to bring ported programs in is the
+          the SDK) and nothing Linux: PERSONALITY_LINUX and the ring-3 Linux
+          runtime are off by default, so no Linux code is compiled. The
+          console program is the native shell. The way to bring ported programs in is the
           relibc front; the coreutils tools a port would add (uutils) are
           not in the tree.
 
-    config USERLAND_LINUX
-        bool "Linux: BusyBox through the Linux personality"
-        depends on !HWCLASS_EMBEDDED
-        help
-          BusyBox is the console program: its ash runs as `sh` through the
-          Linux personality (PERSONALITY_LINUX; on x86_64 the ring-3 runtime), and
-          BUSYBOX.ELF is on the system volume. The native shell session is
-          not the console (except on x86_64, below). Choosing it is the by-hand opt-in to GPL-2.0-only
-          code (USERSPACE_GPL turns on with it in any build type; see its
-          licence note). Needs the pinned BusyBox source and zig to build
-          (`make busybox`).
-
-          On x86_64 the ring-3 runtime gives a hosted task no console
-          input, so BusyBox's shell would read end of file and exit and the
-          recovery console would take over: there the console program stays
-          the native shell and BusyBox is reached from it, as with both,
-          until the runtime serves console input.
-
     config USERLAND_BOTH
-        bool "Both: native userland plus a Linux box"
+        bool "Both: native userland plus the Linux personality"
         depends on !HWCLASS_EMBEDDED
         help
           The native userland as the console, and the Linux personality
-          with BusyBox beside it, reached from the native shell as
-          `busybox sh`. In a development build BusyBox is on (USERSPACE_GPL
-          and BUSYBOX default y); in a release build the personality is on
-          and BusyBox stays off until USERSPACE_GPL is turned on by hand, so
-          a release never ships GPL code by default.
+          beside it, so a static Linux program with a row of its own runs
+          from the native shell. No third-party Linux program is in the tree.
 
 endchoice
-
-config USERSPACE_GPL
-    bool "Allow third-party GPL userspace programs (e.g. BusyBox)"
-    default y if PERSONALITY_LINUX && USERLAND_LINUX
-    default y if BUILD_TYPE_DEV && PERSONALITY_LINUX
-    help
-      LICENCE NOTE: with this on, a volume that carries a program below is a
-      distribution of that program, GPL-2.0-only, not of the kernel's
-      Apache-2.0 OR GPL-2.0-only. Whoever ships such a volume owes the
-      written offer of source `make busybox-source-offer` writes (GPL-2.0
-      section 3); the kernel itself still contains no third-party code.
-
-      The switch without which no third-party GPL program is built or put
-      in an image. A development build (BUILD_TYPE_DEV) with the Linux
-      personality turns it on, and so does USERLAND linux, whose only
-      content is BusyBox; a release build otherwise leaves it off until you
-      turn it on by hand, so a product never ships GPL code by default.
-
-config BUSYBOX
-    bool "BusyBox (static, run through the Linux personality)"
-    default y if BUILD_TYPE_DEV || USERLAND_LINUX
-    depends on USERSPACE_GPL && PERSONALITY_LINUX && (!ARCH_X86_64 || PERSONALITY_LINUX_RUNTIME)
-    help
-      BusyBox on the system volume as BUSYBOX.ELF, reachable as `busybox sh`
-      from the native shell. A development build turns it on with the Linux
-      personality; a release build leaves it off (see USERSPACE_GPL for the
-      licence note and the source offer).
-
-      Not where it cannot run: on x86_64 only the ring-3 runtime
-      (PERSONALITY_LINUX_RUNTIME) hosts a Linux program, so without it a Linux row is
-      refused at spawn and BusyBox is unavailable.
-
-      The pinned release is the gitlink third_party/busybox (its upstream
-      tag in .gitmodules), built once for the three ISAs by `make busybox`
-      with `zig cc` (musl and the Linux uapi headers come with zig) into a
-      cache outside the repository (BUSYBOX_WORK). `make build` reuses that
-      cache while the pin, third_party/busybox.fragment and the compiler
-      wrapper are unchanged; it never downloads. It runs under its own
-      topology row with abi = "linux". When the cache is stale or missing,
-      the build stops and names what to run (zig, and
-      tools/build/third_party_fetch.sh busybox for the source tree).
 
 config PERSONALITY_LINUX
     # cargo-feature: personality-linux
     bool "Linux syscall personality (static Linux binaries)"
-    default y if USERLAND_LINUX || USERLAND_BOTH
+    default y if USERLAND_BOTH
     default n
     help
-      On with USERLAND linux or both, off with native (the USERLAND choice
+      On with USERLAND both, off with native (the USERLAND choice
       above says which presets default to which; Linux DRIVERS are
       FOREIGN_DRIVERS_LX and do not need this). The QEMU test defconfigs name
       their USERLAND so the gate keeps testing it.
@@ -415,7 +316,7 @@ config PERSONALITY_LINUX_RUNTIME
     # cargo-feature: personality-linux-runtime
     bool "Host the Linux personality in a ring-3 runtime (trap reflect)"
     default y if ARCH_X86_64
-    depends on PERSONALITY_LINUX && PERSONALITY_FOREIGN && !HWCLASS_EMBEDDED && !AARCH64_PAGE_16K && !AARCH64_PAGE_64K
+    depends on FS_SUBDIR_CAPS && PERSONALITY_LINUX && PERSONALITY_FOREIGN && !HWCLASS_EMBEDDED && !AARCH64_PAGE_16K && !AARCH64_PAGE_64K
     help
       A Linux task is hosted by `userspace/lib/linux_rt`, mapped into its
       own address space at spawn (built into the kernel image, so covered
@@ -462,6 +363,31 @@ config PERSONALITY_LINUX_RUNTIME
       sets up TLS at start (musl's `__init_tls`) cannot run yet; a program
       that needs none (`userspace/tests/lxhello/lxhello_x86_64.c`) can.
 
+config LX_ET_DYN_BASE
+    hex "Linux personality: load address of a static-PIE program"
+    depends on PERSONALITY_LINUX
+    range 0x10000 0x1000000
+    default 0x400000
+    help
+      A static-PIE program (`ET_DYN` with no interpreter: musl's rcrt1, glibc's
+      static-pie, the Rust and Go defaults) is linked from address 0 and
+      relocates itself. The loader maps it at this fixed address instead:
+      every segment, the entry and AT_PHDR shift by it, AT_BASE stays 0. The
+      whole span `[base + lowest p_vaddr, base + highest p_vaddr + p_memsz)`
+      is checked before the first segment is mapped, against the null guard
+      and the lowest of the Linux mmap area, the stack region and the vDSO; a
+      program whose span does not fit is refused, as a program linked at an
+      address outside the user range is. A native image is not placed by it.
+      Must be a multiple of 64 KiB (the largest `p_align` a linker writes for
+      the three ISAs). The image and the break stay below 32 MiB
+      (`USER_LOW_MAX`), so the default 4 MiB leaves 28 MiB for the span and the
+      heap.
+
+      The base is fixed, not random. Costs nothing at run time. The same on
+      every ISA.
+
+if PERSONALITY_LINUX
+
 config LINUX_ROBUST_LIST_LIMIT
     int "Linux personality: robust futex list entries walked at a thread's exit"
     range 1 65536
@@ -481,7 +407,7 @@ config LINUX_ROBUST_LIST_LIMIT
       the bound caps a hostile list's exit at limit times that. The same on
       every ISA. Lower it on an embedded profile where an exit must stay
       short; raise it only for a program that really holds more robust
-      locks at once. Unused without PERSONALITY_LINUX.
+      locks at once.
 
 config LINUX_IO_MAX
     int "Linux personality: bytes one read/write/readv/writev moves at most"
@@ -501,7 +427,7 @@ config LINUX_IO_MAX
       Raising this limit grows the kernel stack buffer used during a call.
       Gathering copies each segment and submits them in one syscall path.
       Lower it if the bounce buffer is too large for the task stack.
-      The same on every ISA. Unused without PERSONALITY_LINUX.
+      The same on every ISA.
 
 config LINUX_PROCS
     int "Linux personality: Linux processes alive at once (in-kernel table)"
@@ -516,9 +442,8 @@ config LINUX_PROCS
 
       The static process table grows with this limit, with signal actions
       taking most of each entry. 8 (default) is a shell, a pipeline and
-      their children. The same on every ISA. Unused without
-      PERSONALITY_LINUX, and by the ring-3 runtime, which keeps its state
-      in the process (PERSONALITY_LINUX_RUNTIME).
+      their children. The same on every ISA. Unused by the ring-3 runtime,
+      which keeps its state in the process (PERSONALITY_LINUX_RUNTIME).
 
 config LINUX_FDS
     int "Linux personality: descriptors per Linux process"
@@ -533,8 +458,8 @@ config LINUX_FDS
       The descriptor table grows in each process. The ring-3 runtime also
       keeps a path per descriptor (bounded by LINUX_KEPT_PATH_MAX) for
       fstat. The in-kernel table reserves that descriptor state in .bss
-      for LINUX_PROCS entries. 16 (default) is what BusyBox's shell and its
-      pipelines need. The same on every ISA. Unused without PERSONALITY_LINUX.
+      for LINUX_PROCS entries. 16 (default) is what a shell and its
+      pipelines need. The same on every ISA.
 
 config LINUX_DIRS
     int "Linux personality: open directories per Linux process"
@@ -547,7 +472,7 @@ config LINUX_DIRS
 
       Costs LINUX_KEPT_PATH_MAX bytes and a cursor per directory in each
       process's state. 4 (default) covers `ls -R` and `find` a few levels
-      deep. The same on every ISA. Unused without PERSONALITY_LINUX.
+      deep. The same on every ISA.
 
 config LINUX_KEPT_PATH_MAX
     int "Linux personality: longest path kept for an open directory or file"
@@ -562,8 +487,7 @@ config LINUX_KEPT_PATH_MAX
       with ENAMETOOLONG. At most 255: the kept length is one byte.
 
       Costs this many bytes per open directory (and per descriptor in the
-      runtime) in each process's state. The same on every ISA. Unused
-      without PERSONALITY_LINUX.
+      runtime) in each process's state. The same on every ISA.
 
 config LINUX_CWD_MAX
     int "Linux personality: longest working directory"
@@ -577,21 +501,7 @@ config LINUX_CWD_MAX
       the build refuses either.
 
       Costs this many bytes in each process's state. The same on every
-      ISA. Unused without PERSONALITY_LINUX.
-
-config LINUX_PATH_MAX
-    int "Linux personality: longest path an open, stat or exec call resolves"
-    range 64 512
-    default 256
-    help
-      crates/core/syscall/src/linux.rs PATH_MAX and userspace/lib/linux_rt
-      PATH_MAX: a path with no NUL within this many bytes fails with
-      EFAULT, as the native string copy refuses it. Linux's is 4096.
-
-      Costs stack only: a call resolving a path holds two or three buffers
-      of this size during the call, on the kernel stack with the in-kernel
-      table (hence the ceiling), on the program's stack with the runtime.
-      The same on every ISA. Unused without PERSONALITY_LINUX.
+      ISA.
 
 config LINUX_EXE_MAX
     int "Linux personality: longest image path /proc/self/exe names"
@@ -599,18 +509,20 @@ config LINUX_EXE_MAX
     default 64
     help
       crates/core/syscall/src/linux.rs EXE_MAX and userspace/lib/linux_rt
-      EXE_MAX: the image path kept per process for /proc/self/exe (BusyBox's
-      applets re-execute it). The in-kernel table refuses to spawn an image
+      EXE_MAX: the image path kept per process for /proc/self/exe (a
+      multi-call program re-executes it). The in-kernel table refuses to spawn an image
       whose path is longer and does not record a longer execve target; the
       runtime keeps the path's first LINUX_EXE_MAX bytes. At most 255 (the
-      length is one byte) and at most LINUX_PATH_MAX: the build refuses
-      either.
+      length is one byte): the build refuses more. The longest path a call
+      may name is not an option: it is the native PATH_MAX_BYTES, Linux's
+      4096.
 
       Costs this many bytes in each process's state. The same on every
-      ISA. Unused without PERSONALITY_LINUX.
+      ISA.
 
 config LINUX_RT_CHILD_HANDLES
     int "Linux runtime: children one process may have unreaped at once"
+    depends on PERSONALITY_LINUX_RUNTIME
     range 2 64
     default 16
     help
@@ -630,4 +542,6 @@ config LINUX_RT_CHILD_HANDLES
       forks a few helpers.
 
       Surfaces as `azos_limits::LINUX_RT_CHILD_HANDLES`. The same on every
-      ISA. Unused without PERSONALITY_LINUX_RUNTIME.
+      ISA.
+
+endif # PERSONALITY_LINUX

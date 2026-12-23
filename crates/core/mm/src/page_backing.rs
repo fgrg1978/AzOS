@@ -15,7 +15,7 @@ pub enum PageIoError {
 }
 
 pub trait PageBacking: Sync {
-    /// Fewer than `dst.len()` means the file ended there.
+    /// Fewer than `dst.len()` means the file ended there, and the rest of the page is zeros. A read that failed is `Err`.
     fn read_page(&self, key: &PageKey, off: u64, dst: &mut [u8]) -> Result<usize, PageIoError>;
 
     /// All of `src`, or an error.
@@ -28,6 +28,10 @@ pub trait PageBacking: Sync {
 
     /// Destroyed: pages are discarded, not written back.
     fn gone(&self, _key: &PageKey) -> bool { false }
+
+    /// `pages` clean pages of the file became dirty by a store the file layer did not see (the kernel writing a futex word of a mapped page): count them as a write's.
+    /// Called with no lock of the region table held, possibly under the futex table: take only your own spinlock.
+    fn note_dirty(&self, _key: &PageKey, _pages: usize) {}
 }
 
 pub const fn valid_len(file_size: u64, off: u64, page_bytes: usize) -> usize {

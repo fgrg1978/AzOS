@@ -39,7 +39,8 @@ file or directory ROLES does not place. The rewrite rules:
 
 The check: every file is where ROLES says; no tracked file names a tool by
 its old path; Python module names are unique across tools/ and shadow no
-standard module; every `$(dirname "$0")` and `__file__` path resolves; no
+standard module; sibling imports have an explicit path bootstrap; every
+`$(dirname "$0")` and `__file__` path resolves; no
 Python tool finds the checkout or a sibling another way; every entry has a
 caller (Makefile, mk/, Kconfig, a build script, a host test, the gate or
 another tool) or is listed in NO_CALLER, which is the owner's list to decide.
@@ -52,6 +53,7 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "."))
 import area_tables
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../.."))
@@ -350,6 +352,41 @@ def code_text(path, text):
     return "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
 
 
+def imported_modules(node):
+    if isinstance(node, ast.Import):
+        return {a.name.split(".")[0] for a in node.names}
+    if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+        return {node.module.split(".")[0]}
+    return set()
+
+
+def sibling_import_errors(path, text, siblings):
+    """With PYTHONSAFEPATH, sibling imports need a preceding path bootstrap."""
+    tree = ast.parse(text, filename=path)
+    here = "os.path.dirname(os.path.abspath(__file__))"
+    setup = "sys.path.insert(0, os.path.join(" + here + ", '.'))"
+    ready = float("inf")
+    here_defined = False
+    lib_path = False
+    for node in tree.body:
+        statement = ast.unparse(node) if isinstance(node, (ast.Assign, ast.Expr)) else ""
+        if statement == "HERE = " + here:
+            here_defined = True
+        if statement == setup or (here_defined and statement == "sys.path.insert(0, HERE)"):
+            ready = node.lineno
+            break
+        if statement.startswith("sys.path.insert(0, ") and any(
+                isinstance(part, ast.Constant) and isinstance(part.value, str)
+                and os.path.basename(part.value) == "lib" for part in ast.walk(node)):
+            lib_path = True
+        if lib_path and "azos_tools" in imported_modules(node) and "azos_tools" not in siblings:
+            ready = node.lineno
+            break
+    return [f"{path}:{node.lineno}: sibling import {name} needs a preceding sys.path bootstrap"
+            for node in ast.walk(tree) if getattr(node, "lineno", 0) <= ready
+            for name in sorted(imported_modules(node) & siblings)]
+
+
 def callers(root=ROOT):
     """{entry new path: sorted caller files}."""
     ents = entries()
@@ -396,11 +433,21 @@ def check(root=ROOT):
             errs.append("%s: still at its old place (tools_layout.py --apply)" % o)
     rx = ref_regex(ents)
     mods = {}
-    for p in tracked(root):
-        if p == SELF or p.startswith(SKIP_TEXT):
+    paths = tracked(root)
+    siblings = {}
+    for p in paths:
+        if p.startswith("tools/") and p.endswith(".py"):
+            siblings.setdefault(os.path.dirname(p), set()).add(os.path.basename(p)[:-3])
+    for p in paths:
+        if p.startswith(SKIP_TEXT):
             continue
         text = read_text(os.path.join(root, p))
         if text is None:
+            continue
+        if p.startswith("tools/") and p.endswith(".py"):
+            errs.extend(sibling_import_errors(p, text,
+                        siblings[os.path.dirname(p)] - {os.path.basename(p)[:-3]}))
+        if p == SELF:
             continue
         for i, line in enumerate(text.splitlines(), 1):
             m = rx.search(line)
@@ -471,6 +518,20 @@ def self_test():
     eq("left alone", rewrite_refs('famtools/a.py azos-tools/a.py "tools/list" tools/a.pyc', ents),
        'famtools/a.py azos-tools/a.py "tools/list" tools/a.pyc')
     eq("idempotent", rewrite_refs(rewrite_refs("tools/a.py", ents), ents), "tools/build/a.py")
+    bootstrap = 'sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "."))\n'
+    eq("sibling import with explicit path", sibling_import_errors("a.py", bootstrap + "import b\n", {"b"}), [])
+    eq("missing sibling path", sibling_import_errors("a.py", "import b\n", {"b"}),
+       ["a.py:1: sibling import b needs a preceding sys.path bootstrap"])
+    eq("late sibling path", sibling_import_errors("a.py", "from b import c\n" + bootstrap, {"b"}),
+       ["a.py:1: sibling import b needs a preceding sys.path bootstrap"])
+    eq("nested sibling import", sibling_import_errors("a.py", "def f():\n    import b\n", {"b"}),
+       ["a.py:2: sibling import b needs a preceding sys.path bootstrap"])
+    eq("conditional path", sibling_import_errors("a.py", "if enabled:\n    " + bootstrap + "import b\n", {"b"}),
+       ["a.py:3: sibling import b needs a preceding sys.path bootstrap"])
+    lib_bootstrap = bootstrap.replace('"."', '"../lib"') + "import azos_tools\n"
+    eq("shared bootstrap", sibling_import_errors("a.py", lib_bootstrap + "from b import c\n", {"b"}), [])
+    eq("missing shared path", sibling_import_errors("a.py", "import azos_tools\nfrom b import c\n", {"b"}),
+       ["a.py:2: sibling import b needs a preceding sys.path bootstrap"])
     eq("gate alias", rewrite_refs('CARGO="$CI_CHECK_DIR/a.py"; ${CI_CHECK_DIR}/a.py', ents),
        'CARGO="$CI_CHECK_DIR/build/a.py"; ${CI_CHECK_DIR}/build/a.py')
     sh = 'cd "$(dirname "$0")/.." && python3 "$(dirname "$0")/out_dir.py"; d="$(cd "$(dirname "$0")" && pwd)"'

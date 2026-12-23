@@ -8,4 +8,5 @@
 # the gate's own relibc volume (mk/images.mk); the others have none. A symbol for
 # /fat/RELIBC.ELF would promise a file no build step puts on the volume.
 images = []
+check_skip = "needs the relibc checkout (tools/build/third_party_fetch.sh relibc); make relibc builds it"
 description = "C programs built against relibc (make relibc); not a volume image yet."

@@ -3,3 +3,4 @@
 mod wq_window;
 mod waitgraph;
 mod kmutex;
+mod lockdep_order;

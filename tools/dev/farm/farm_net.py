@@ -14,10 +14,12 @@ not as a board that never booted.
 
 from __future__ import annotations
 
+import sys
 import os
 import socket
 import struct
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "."))
 from farm_config import Board, ConfigError
 
 TFTP_RRQ, TFTP_DATA, TFTP_ACK, TFTP_ERROR = 1, 3, 4, 5

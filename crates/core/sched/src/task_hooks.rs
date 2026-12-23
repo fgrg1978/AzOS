@@ -10,13 +10,15 @@ pub struct TaskHooks {
     pub exit: fn(u32),
     /// `(tid, old_root)`. `old_root` 0 means none. Before the old space is destroyed.
     pub exec: fn(u32, usize),
-    /// `(from_idx, to_idx, tid)`. Interrupts off, before the TID swap.
-    pub identity: fn(usize, usize, u32),
+    /// `(thread_idx, leader_idx)`: an exec by a thread that is not the leader. What the new image keeps of the thread goes to the leader, which runs it.
+    #[cfg(any(test, feature = "personality-linux"))]
+    pub carried: fn(usize, usize),
     /// Interrupts off, sometimes under the pool lock: takes no lock and does not wait.
     pub view: Option<fn(usize)>,
     /// After the address space is gone, before the exit notice.
     pub exit_late: fn(u32),
     /// `(parent_tid, child_tid)`, before the child can run.
+    #[cfg(any(test, feature = "personality-linux", feature = "personality-foreign"))]
     pub fork: fn(u32, u32),
 }
 
@@ -24,9 +26,11 @@ pub struct TaskHooks {
 struct Slots {
     exit: Hook<fn(u32)>,
     exec: Hook<fn(u32, usize)>,
-    identity: Hook<fn(usize, usize, u32)>,
+    #[cfg(any(test, feature = "personality-linux"))]
+    carried: Hook<fn(usize, usize)>,
     view: Hook<fn(usize)>,
     exit_late: Hook<fn(u32)>,
+    #[cfg(any(test, feature = "personality-linux", feature = "personality-foreign"))]
     fork: Hook<fn(u32, u32)>,
 }
 
@@ -34,9 +38,11 @@ struct Slots {
 static SLOTS: Slots = Slots {
     exit: Hook::new("TaskHooks::exit"),
     exec: Hook::new("TaskHooks::exec"),
-    identity: Hook::new("TaskHooks::identity"),
+    #[cfg(any(test, feature = "personality-linux"))]
+    carried: Hook::new("TaskHooks::carried"),
     view: Hook::new("TaskHooks::view"),
     exit_late: Hook::new("TaskHooks::exit_late"),
+    #[cfg(any(test, feature = "personality-linux", feature = "personality-foreign"))]
     fork: Hook::new("TaskHooks::fork"),
 };
 
@@ -49,11 +55,13 @@ pub const fn view_hook(admin_pages: usize, f: fn(usize)) -> Option<fn(usize)> {
 pub fn install_task_hooks(h: &'static TaskHooks) {
     SLOTS.exit.set(h.exit);
     SLOTS.exec.set(h.exec);
-    SLOTS.identity.set(h.identity);
+    #[cfg(any(test, feature = "personality-linux"))]
+    SLOTS.carried.set(h.carried);
     if let Some(v) = h.view {
         SLOTS.view.set(v);
     }
     SLOTS.exit_late.set(h.exit_late);
+    #[cfg(any(test, feature = "personality-linux", feature = "personality-foreign"))]
     if !cfg!(feature = "task-hook-unset-canary") {
         SLOTS.fork.set(h.fork);
     }
@@ -74,9 +82,10 @@ pub(crate) fn exec(tid: u32, old_root: usize) {
 }
 
 #[inline]
-pub(crate) fn identity(from: usize, to: usize, tid: u32) {
-    if let Some(f) = SLOTS.identity.get() {
-        f(from, to, tid);
+#[cfg(any(test, feature = "personality-linux"))]
+pub(crate) fn carried(thread: usize, leader: usize) {
+    if let Some(f) = SLOTS.carried.get() {
+        f(thread, leader);
     }
 }
 
@@ -94,6 +103,7 @@ pub(crate) fn exit_late(tid: u32) {
     }
 }
 
+#[cfg(any(test, feature = "personality-linux", feature = "personality-foreign"))]
 #[inline]
 pub(crate) fn forked(parent: u32, child: u32) {
     if let Some(f) = SLOTS.fork.get() {

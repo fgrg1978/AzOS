@@ -301,6 +301,8 @@ pub fn tx_look_ticks() -> u64 {
     azos_drv_api::recovery::TX_LOOK_US * azos_time::TIMER_FREQ / 1_000_000
 }
 
+pub use azos_drv_api::net::{kick_worker, set_tx_kick};
+
 /// Reap every NIC's transmit completions. `Some` is the next tick a ring that still holds frames must be looked at.
 pub fn reap_tx() -> Option<u64> {
     let mut due: Option<u64> = None;
@@ -345,6 +347,19 @@ pub fn pci_msi_irq(token: u32) -> bool {
     false
 }
 
+/// The vectors of the e1000e or igc NIC that are unmasked, each passed to `each`: what [`pci_msi_irq`] answers for.
+pub fn pci_msi_tokens(mut each: impl FnMut(u32)) {
+    #[cfg(feature = "e1000e")]
+    if let Some(t) = crate::e1000e::msi_token() {
+        each(t);
+    }
+    #[cfg(feature = "igc")]
+    if let Some(t) = crate::igc::msi_token() {
+        each(t);
+    }
+    let _ = &mut each;
+}
+
 /// Whether an e1000e or igc NIC came up. Read after PCI bring-up binds them.
 #[inline]
 pub fn pci_nic_ready() -> bool {
@@ -386,6 +401,12 @@ pub fn rx_irq_count() -> u32 {
     #[cfg(not(feature = "igc"))]
     let igc = 0;
     azos_drv_virtio::virtio::net::rx_irq_count().wrapping_add(intel).wrapping_add(igc)
+}
+
+/// Interrupt after `frames` received frames on the NICs that count them (the virtio one), 1 for every frame. `false`: none does, and the
+/// caller keeps every frame's interrupt. See `virtio::net::moderate_rx` for what the caller owes.
+pub fn moderate_rx(frames: u16) -> bool {
+    virtio_nic().is_some() && azos_drv_virtio::virtio::net::moderate_rx(frames)
 }
 
 /// Whether a NIC's receive interrupt is an MSI (rather than a wired line).

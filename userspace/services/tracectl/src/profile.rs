@@ -39,7 +39,7 @@ use super::*;
 #[path = "../../../../crates/core/trace/src/prof.rs"]
 mod prof;
 
-use prof::{Assembler, ElfError, Names, Origin, ReadAt, Resolver, SampleLog, StackTable, Stop, MAX_DEPTH};
+use prof::{Assembler, ElfError, Names, Origin, ReadAt, ReadFailed, Resolver, SampleLog, StackTable, Stop, MAX_DEPTH};
 
 /// Distinct stacks kept, and samples logged for the Perfetto export.
 const MAX_STACKS: usize = 128;
@@ -86,18 +86,9 @@ impl prof::Sink for OutSink<'_> {
 
 const WINDOW: usize = 4096;
 
-/// Random-offset reads over a forward-only capability.
-/// A 4 KiB window, refilled by skipping forward, or by opening the file
-/// again when the offset is behind the window. The symbol table is walked
-/// in order, so that reopen happens a few times, not on every read.
+/// Random-offset reads through a 4 KiB window: the symbol table is walked in order, a few bytes at a time.
 struct FileAt {
-    /// `path` is opened beneath this directory.
-    dir: Option<CapRef<'static, Dir>>,
-    /// NUL-terminated, without a leading `/`.
-    path: [u8; 64],
     cap: Option<Cap<File>>,
-    /// File offset of the next read through `cap`. The window has its own cursor.
-    pos: u64,
     win: [u8; WINDOW],
     win_off: u64,
     win_len: usize,
@@ -105,68 +96,44 @@ struct FileAt {
 
 impl FileAt {
     const fn new() -> FileAt {
-        FileAt { dir: None, path: [0; 64], cap: None, pos: 0, win: [0; WINDOW], win_off: 0, win_len: 0 }
+        FileAt { cap: None, win: [0; WINDOW], win_off: 0, win_len: 0 }
     }
 
     /// `path` is not NUL-terminated.
     fn open(&mut self, dir: CapRef<'static, Dir>, path: &[u8]) -> bool {
-        let Some(path) = crate::beneath_own(path) else { return false };
-        if path.len() >= 64 {
-            return false;
-        }
-        self.dir = Some(dir);
-        self.path = [0; 64];
-        self.path[..path.len()].copy_from_slice(path);
-        self.reopen()
+        self.cap = crate::open_beneath(dir, path, sys::OpenFlags::READ).ok();
+        self.win_len = 0;
+        self.cap.is_some()
     }
 
     fn close(&mut self) {
         self.cap = None;
     }
 
-    fn reopen(&mut self) -> bool {
-        self.cap = None;
-        let Some(dir) = self.dir else { return false };
-        let n = self.path.iter().position(|&b| b == 0).unwrap_or(0);
-        let Ok(c) = sys::fs::open_at(dir, &self.path[..n + 1], sys::OpenFlags::READ) else {
-            return false;
-        };
-        self.cap = Some(c);
-        self.pos = 0;
+    /// Load the window at `want`, 4 KiB aligned. `Ok(false)` past the end of the file.
+    fn fill(&mut self, want: u64) -> Result<bool, ReadFailed> {
         self.win_len = 0;
-        true
-    }
-
-    /// `want` is 4 KiB aligned.
-    fn fill(&mut self, want: u64) -> bool {
-        if want < self.pos && !self.reopen() {
-            return false;
-        }
-        let Some(cap) = self.cap.as_ref().map(Cap::as_ref) else { return false };
-        while self.pos < want {
-            let n = ((want - self.pos) as usize).min(WINDOW);
-            let Ok(r @ 1..) = sys::fs::read(cap, &mut self.win[..n]) else { return false };
-            self.pos += r as u64;
-        }
+        let cap = self.cap.as_ref().map(Cap::as_ref).ok_or(ReadFailed)?;
         let mut len = 0;
         while len < WINDOW {
-            let Ok(r @ 1..) = sys::fs::read(cap, &mut self.win[len..]) else { break };
-            len += r;
+            match sys::fs::read_at(cap, want + len as u64, &mut self.win[len..]).map_err(|_| ReadFailed)? {
+                0 => break,
+                r => len += r,
+            }
         }
-        self.pos += len as u64;
         self.win_off = want;
         self.win_len = len;
-        len != 0
+        Ok(len != 0)
     }
 }
 
 impl ReadAt for FileAt {
-    fn read_at(&mut self, off: u64, buf: &mut [u8]) -> usize {
+    fn read_at(&mut self, off: u64, buf: &mut [u8]) -> Result<usize, ReadFailed> {
         let mut done = 0;
         while done < buf.len() {
             let at = off + done as u64;
             if !(at >= self.win_off && at < self.win_off + self.win_len as u64) {
-                if !self.fill(at & !(WINDOW as u64 - 1)) || !(at >= self.win_off && at < self.win_off + self.win_len as u64) {
+                if !self.fill(at & !(WINDOW as u64 - 1))? || !(at >= self.win_off && at < self.win_off + self.win_len as u64) {
                     break;
                 }
             }
@@ -175,7 +142,7 @@ impl ReadAt for FileAt {
             buf[done..done + n].copy_from_slice(&self.win[k..k + n]);
             done += n;
         }
-        done
+        Ok(done)
     }
 }
 
@@ -260,6 +227,7 @@ fn say_symbols(what: &[u8], path: &[u8], res: &Outcome, asked: usize, refused: u
         Outcome::Failed(ElfError::NotElf) => o.s(b": not a 64-bit little-endian ELF file"),
         Outcome::Failed(ElfError::Truncated) => o.s(b": the file is truncated"),
         Outcome::Failed(ElfError::NoSymtab) => o.s(b": no symbol table (stripped?)"),
+        Outcome::Failed(ElfError::Unreadable) => o.s(b": the file could not be read"),
         Outcome::Named(n) => {
             o.s(b": named ");
             o.dec(*n as u64);

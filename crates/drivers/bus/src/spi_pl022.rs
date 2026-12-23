@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! ARM PL022 SSP as a SPI master (`arm,pl022`), the JH7110's `spi0`..`spi6`. Unverified on silicon.
-//! Map, bits, clock and identity from Linux v6.16-rc7 `spi-pl022.c` and u-boot 2025.07 `pl022_spi.c` (DDI 0194 is not in the tree).
+//! Map, bits, clock and identity from Linux v6.16-rc7 `spi-pl022.c` and u-boot 2026.10 `pl022_spi.c` (DDI 0194 is not in the tree).
 //! Polled (`spi_ctl::Policy`). Enabled for one transfer and disabled after, so mode and divider are written to a disabled block and the RX FIFO is drained first.
 //! In-flight bytes never exceed the FIFO (`pl022.c:585-594`), so it cannot overflow. Native `SSPFSSOUT` frames one FIFO. How it behaves between words is not in the tree. `cs-gpios` frames any length.
 

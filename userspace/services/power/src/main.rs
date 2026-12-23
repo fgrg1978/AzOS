@@ -96,7 +96,7 @@ struct Device {
 type Client = sys::dev::power::DevicePowerClient<sys::dev::Ep>;
 
 impl Device {
-    fn new(handle: Option<u32>) -> Self {
+    fn new(handle: Option<sys::HandleWord>) -> Self {
         Device { c: handle.map(|h| sys::dev::power::DevicePowerClient::new(sys::dev::Ep(h))) }
     }
 }
@@ -104,11 +104,8 @@ impl Device {
 /// Resolve endpoints by stamped key once, at startup. Later polls should not walk the capability pool again.
 fn open_devices() -> [Device; MAX_DEVICES] {
     devices::resolve(|i| {
-        let h = sys::cap_lookup(sys::ty::ENDPOINT.raw(), i);
-        if h <= 0 {
-            return None;
-        }
-        sys::cap_info(h as u32).ok().map(|info| (h as u32, info.badge))
+        let h = sys::caps::find::<sys::targets::Endpoint>(i).ok()?;
+        sys::caps::info(h).ok().map(|info| (h.raw(), info.badge))
     })
     .map(Device::new)
 }

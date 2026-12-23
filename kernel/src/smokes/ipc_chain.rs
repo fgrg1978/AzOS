@@ -34,7 +34,7 @@ fn now_ns() -> u64 {
 
 fn client_cap(name: &[u8]) -> Option<u64> {
     let me = azos_sched::current_task_tid();
-    azos_ipc::endpoint::endpoint_named_cap(me, CapPerms::WRITE, name).map(|c| c.raw().0 as u64)
+    azos_ipc::endpoint::endpoint_named_cap(me, CapPerms::WRITE, name).map(|c| azos_syscall::caps::seal_handle(azos_sched::current_task_tid(), c.raw()))
 }
 
 fn serve(name: &[u8]) -> bool {
@@ -198,7 +198,7 @@ fn register_chain_server(role: usize) {
     REG_READY[role].store(true, Ordering::Release);
     let mut out = SyscallOut::new();
     for pass in 0..2 {
-        let mut m = desc(0, 0);
+        let mut m = MsgDesc { version: MSG_VERSION, ..MsgDesc::default() };
         let h = dispatch(SYS_IPC_ACCEPT, [&mut m as *mut _ as u64, 0, 0, 0, 0, 0], &mut out);
         if h < 0 { return; }
         if role == 0 {
@@ -444,7 +444,6 @@ fn bud_server(_: usize) {
         if let Some(sc) = azos_sched::classes::sc_of(idx) {
             sc.set_call_budget(BUD_CALL_US);
         }
-        azos_sched::rt::set_donate_budget(idx, BUD_CALL_US as u32);
     }
     if !serve(BUD_EP) {
         return;
@@ -601,7 +600,6 @@ fn set_budget(us: u64) {
         if let Some(sc) = azos_sched::classes::sc_of(idx) {
             sc.set_call_budget(us);
         }
-        azos_sched::rt::set_donate_budget(idx, us as u32);
     }
 }
 
@@ -831,7 +829,7 @@ fn cn_server(_: usize) {
     let me = azos_sched::current_task_tid();
     let Some(cap) = azos_ipc::endpoint::endpoint_named_cap(me, CapPerms::READ, CN_EP) else { return };
     let Ok(port) = super::ipc_endpoint::new_port() else { return };
-    if super::ipc_endpoint::bind(port, azos_abi::syscall_nr::PORT_SRC_ENDPOINT, cap.raw().0 as u64, CN_KEY) != 0 {
+    if super::ipc_endpoint::bind(port, azos_abi::syscall_nr::PORT_SRC_ENDPOINT, azos_syscall::caps::seal_handle(azos_sched::current_task_tid(), cap.raw()), CN_KEY) != 0 {
         return;
     }
     CN_READY.store(true, Ordering::Release);
@@ -877,11 +875,79 @@ azos_ktest::ktest_late! {
     }
 }
 
+const PROXY_EP: &[u8] = b"ipc.lend.proxy";
+const PROXY_KEY: u64 = 0xC4_0002;
+static PROXY_READY: AtomicBool = AtomicBool::new(false);
+static PROXY_RESULT: AtomicI64 = AtomicI64::new(NOT_YET);
+
+fn untimed_proxy_server(_: usize) {
+    use azos_sched::rt;
+    let Some((idx, tid)) = azos_sched::current_task_slot() else { return };
+    let Some(cap) = azos_ipc::endpoint::endpoint_named_cap(tid, CapPerms::READ, PROXY_EP) else { return };
+    let Ok(port) = super::ipc_endpoint::new_port() else { return };
+    if super::ipc_endpoint::bind(port, azos_abi::syscall_nr::PORT_SRC_ENDPOINT, azos_syscall::caps::seal_handle(tid, cap.raw()), PROXY_KEY) != 0 {
+        return;
+    }
+    PROXY_READY.store(true, Ordering::Release);
+    let mut m = desc(0, 0);
+    let mut out = SyscallOut::new();
+    let h = dispatch(SYS_IPC_ACCEPT, [&mut m as *mut MsgDesc as u64, 0, 0, 0, 0, 0], &mut out);
+    if h < 0 { return; }
+    let holder = azos_ipc::fastcall::warrant_peer(h as u64, tid).and_then(|(c, _)| azos_sched::idx_for_tid(c));
+    let before = holder.and_then(rt::task_reservation);
+    let borrowed = rt::task_reservation(idx).is_none() && rt::running_reservation(idx).is_some_and(|(left, _)| left != 0);
+    spin_us(20_000);
+    let exhausted = before.zip(holder.and_then(rt::task_reservation))
+        .is_some_and(|(old, new)| new.0 > old.0 && new.1);
+    let stopped = rt::running_reservation(idx).is_none_or(|(left, _)| left == 0);
+    let notice = !azos_limits::IPC_PORT_NOTICES || super::ipc_endpoint::wait_event(port, 20)
+        == Some((PROXY_KEY, azos_abi::syscall_nr::PORT_EVENT_CALL_NOTICE, Status::TimedOut as u16));
+    let result = if m.deadline != 0 || !borrowed { 12 } else if !exhausted || !stopped { 13 } else if !notice { 14 } else { 1 };
+    let r = desc(result, 0);
+    dispatch(SYS_IPC_REPLY, [h as u64, &r as *const MsgDesc as u64, 0, 0, 0, 0], &mut out);
+}
+
+fn untimed_proxy_client(_: usize) {
+    use azos_sched::rt::{self, Reservation};
+    let me = azos_sched::current_task_slot().map_or(usize::MAX, |(idx, _)| idx);
+    let r = Reservation { runtime_us: 8_000, period_us: 100_000, deadline_us: 100_000, cpu_mask: 1, band: false, level: PRIO };
+    if rt::reserve(me, r).is_err() {
+        PROXY_RESULT.store(NO_RESERVATION, Ordering::Release);
+        return;
+    }
+    let Some(ep) = client_cap(PROXY_EP) else {
+        PROXY_RESULT.store(UNSET, Ordering::Release);
+        return;
+    };
+    sleep_ms(105);
+    let mut m = desc(1, 0);
+    let rc = dispatch(SYS_IPC_CALL, [ep, &mut m as *mut MsgDesc as u64, 0, 0, 0, 0], &mut SyscallOut::new());
+    PROXY_RESULT.store(if rc == 0 { m.words[0] as i64 } else { rc }, Ordering::Release);
+}
+
+azos_ktest::ktest_late! {
+    fn untimed_proxy_exhausts_reservation() {
+        deterministic_clock()?;
+        azos_sched::task_create_affinity("ipc-proxy-srv", untimed_proxy_server, 0, BUD_SERVER_PRIO, 0);
+        crate::ktest::wait("the server never bound its port", || PROXY_READY.load(Ordering::Acquire))?;
+        azos_sched::task_create_affinity("ipc-proxy-cli", untimed_proxy_client, 0, PRIO, 0);
+        crate::ktest::wait("the client never returned", || PROXY_RESULT.load(Ordering::Acquire) != NOT_YET)?;
+        match PROXY_RESULT.load(Ordering::Acquire) {
+            1 => Ok(()),
+            12 => Err("the passive server did not run on the lent reservation"),
+            13 => Err("the caller's reservation was not exhausted and stopped"),
+            14 => Err("the server did not receive the timeout notice"),
+            _ => Err("the untimed proxy call did not complete"),
+        }
+    }
+}
+
 #[cfg(feature = "effect-gate")]
 mod stop_lands {
     use super::*;
 
     const SL_EP: &[u8] = b"r1.stoplands";
+    const SL_EP_GONE: &[u8] = b"r1.stopgone";
     const MOTOR_ID: u32 = azos_devif::motor::MOTOR_ID;
     /// The IDL request header word: interface, level, op (`azos_idl::header`).
     const fn header(id: u32, level: u16, op: u16) -> u64 {
@@ -896,6 +962,19 @@ mod stop_lands {
     static SL_STATUS: [AtomicU64; 4] = [const { AtomicU64::new(u64::MAX) }; 4];
     static SL_RECORDS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
     static SL_TID: AtomicU64 = AtomicU64::new(0);
+    static SL_BACK: AtomicBool = AtomicBool::new(false);
+
+    fn sl_reset() {
+        for ((rc, status), records) in SL_RC.iter().zip(&SL_STATUS).zip(&SL_RECORDS) {
+            rc.store(NOT_YET, Ordering::Relaxed);
+            status.store(u64::MAX, Ordering::Relaxed);
+            records.store(0, Ordering::Relaxed);
+        }
+        SL_READY.store(false, Ordering::Relaxed);
+        SL_DONE.store(false, Ordering::Relaxed);
+        SL_BACK.store(false, Ordering::Relaxed);
+        SL_STEP.store(0, Ordering::Relaxed);
+    }
 
     fn effect_deadline_records(tid: u32) -> u64 {
         let mut n = 0;
@@ -917,10 +996,11 @@ mod stop_lands {
         (rc, m.words[0])
     }
 
-    fn sl_server(_: usize) {
+    /// `withdrawn`: 1 serves the call until its caller has left at the deadline; 0 spins past the deadline with the caller still waiting.
+    fn sl_server(withdrawn: usize) {
         let me = azos_sched::current_task_tid();
         SL_TID.store(me as u64, Ordering::Release);
-        if !serve(SL_EP) {
+        if !serve(if withdrawn == 1 { SL_EP_GONE } else { SL_EP }) {
             return;
         }
         SL_READY.store(true, Ordering::Release);
@@ -935,10 +1015,16 @@ mod stop_lands {
             SL_DONE.store(true, Ordering::Release);
             return;
         };
-        let ep = cap.raw().0 as u64;
-        // Spin on the caller's hart, above its priority, so its deadline wake cannot withdraw the call and drop this warrant before the calls below.
-        while now_ns() <= m.deadline {
-            core::hint::spin_loop();
+        let ep = azos_syscall::caps::seal_handle(azos_sched::current_task_tid(), cap.raw());
+        if withdrawn == 1 {
+            while !SL_BACK.load(Ordering::Acquire) {
+                sleep_ms(1);
+            }
+        } else {
+            // Spin on the caller's hart, above its priority, so its deadline wake cannot withdraw the call and drop this warrant before the calls below.
+            while now_ns() <= m.deadline {
+                core::hint::spin_loop();
+            }
         }
         // 0: SYS_IPC_CALL stop; 1: SYS_IPC_CALL drive.
         let r0 = effect_deadline_records(me);
@@ -967,7 +1053,7 @@ mod stop_lands {
                     let tail = (*ring).sq_tail.load(Ordering::Acquire);
                     (*ring).sq_entries[tail as usize % azos_ipc::io_ring::RING_SQ_SIZE] = SqEntry {
                         opcode: OP_CALL, flags: 0, param0: ep as u32, param1: (k * 64) as u32,
-                        param2: if k == 0 { 2 } else { 3 }, addr: 0, reg: 0, param3: 0, user_data: k as u64,
+                        param2: if k == 0 { 2 } else { 3 }, addr: 0, reg: 0, param3: (ep >> 32) as u32, user_data: k as u64,
                     };
                     (*ring).sq_tail.store(tail + 1, Ordering::Release);
                     let n = azos_ipc::io_ring::io_ring_submit(id);
@@ -985,11 +1071,41 @@ mod stop_lands {
         SL_DONE.store(true, Ordering::Release);
     }
 
-    fn sl_client(_: usize) {
-        let Some(ep) = client_cap(SL_EP) else { return };
+    fn sl_client(withdrawn: usize) {
+        let Some(ep) = client_cap(if withdrawn == 1 { SL_EP_GONE } else { SL_EP }) else { return };
         let mut m = desc(1, now_ns() + 20_000_000);
         let mut out = SyscallOut::new();
         let _ = dispatch(SYS_IPC_CALL, [ep, &mut m as *mut MsgDesc as u64, 0, 0, 0, 0], &mut out);
+        SL_BACK.store(true, Ordering::Release);
+    }
+
+    fn stop_lands_result() -> Result<(), &'static str> {
+        if SL_STEP.load(Ordering::Acquire) == 1 {
+            return Err("the server got no capability on the motor interface");
+        }
+        for (k, what) in ["SYS_IPC_CALL stop", "SYS_IPC_CALL drive", "ring stop", "ring drive"].iter().enumerate() {
+            azos_records::kprintln!("# r1-stop: {} rc={} status={:#x} effect-deadline records={}", what,
+                SL_RC[k].load(Ordering::Relaxed), SL_STATUS[k].load(Ordering::Relaxed), SL_RECORDS[k].load(Ordering::Relaxed));
+        }
+        for k in [0, 2] {
+            if SL_RC[k].load(Ordering::Relaxed) < 0 || SL_STATUS[k].load(Ordering::Relaxed) >= u64::MAX - 1 {
+                return Err("a stop under an expired ceiling was refused before it reached the interface");
+            }
+            if SL_RECORDS[k].load(Ordering::Relaxed) != 0 {
+                return Err("a stop was refused by the effect gate");
+            }
+        }
+        for k in [1, 3] {
+            if SL_RC[k].load(Ordering::Relaxed) < 0 || SL_STATUS[k].load(Ordering::Relaxed) >= u64::MAX - 1 {
+                return Err("a drive was refused before the effect gate saw it");
+            }
+            if SL_RECORDS[k].load(Ordering::Relaxed) != 1 {
+                #[cfg(feature = "use-robot")]
+                crate::smokes::wheel_guard::wheel_is_free(0)?;
+                return Err("the effect gate did not refuse a drive under an expired ceiling with one Rule::EffectDeadline record");
+            }
+        }
+        Ok(())
     }
 
     azos_ktest::ktest_late! {
@@ -998,30 +1114,18 @@ mod stop_lands {
             crate::ktest::wait("the server never claimed its endpoint", || SL_READY.load(Ordering::Acquire))?;
             azos_sched::task_create_affinity("r1-sl-cli", sl_client, 0, PRIO, 0);
             crate::ktest::wait("the server never finished", || SL_DONE.load(Ordering::Acquire))?;
-            if SL_STEP.load(Ordering::Acquire) == 1 {
-                return Err("the server got no capability on the motor interface");
-            }
-            for (k, what) in ["SYS_IPC_CALL stop", "SYS_IPC_CALL drive", "ring stop", "ring drive"].iter().enumerate() {
-                azos_records::kprintln!("# r1-stop: {} rc={} status={:#x} effect-deadline records={}", what,
-                    SL_RC[k].load(Ordering::Relaxed), SL_STATUS[k].load(Ordering::Relaxed), SL_RECORDS[k].load(Ordering::Relaxed));
-            }
-            for k in [0, 2] {
-                if SL_RC[k].load(Ordering::Relaxed) < 0 || SL_STATUS[k].load(Ordering::Relaxed) >= u64::MAX - 1 {
-                    return Err("a stop under an expired ceiling was refused before it reached the interface");
-                }
-                if SL_RECORDS[k].load(Ordering::Relaxed) != 0 {
-                    return Err("a stop was refused by the effect gate");
-                }
-            }
-            for k in [1, 3] {
-                if SL_RC[k].load(Ordering::Relaxed) < 0 || SL_STATUS[k].load(Ordering::Relaxed) >= u64::MAX - 1 {
-                    return Err("a drive was refused before the effect gate saw it");
-                }
-                if SL_RECORDS[k].load(Ordering::Relaxed) != 1 {
-                    return Err("the effect gate did not refuse a drive under an expired ceiling with one Rule::EffectDeadline record");
-                }
-            }
-            Ok(())
+            stop_lands_result()
+        }
+    }
+
+    azos_ktest::ktest_late! {
+        fn ipc_chain_withdrawn_ceiling_binds() {
+            sl_reset();
+            azos_sched::task_create_affinity("r1-sg-srv", sl_server, 1, BUD_SERVER_PRIO, 0);
+            crate::ktest::wait("the server never claimed its endpoint", || SL_READY.load(Ordering::Acquire))?;
+            azos_sched::task_create_affinity("r1-sg-cli", sl_client, 1, PRIO, 0);
+            crate::ktest::wait("the server never finished", || SL_DONE.load(Ordering::Acquire))?;
+            stop_lands_result()
         }
     }
 }

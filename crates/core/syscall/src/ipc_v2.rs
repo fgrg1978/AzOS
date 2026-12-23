@@ -18,16 +18,19 @@
 //! read and written with the checked user copies; nothing comes back in
 //! registers but `a0`, so libsys uses its plain syscall helpers.
 
-use azos_abi::cap::{CapHandle, CapPerms};
+use azos_abi::cap::CapHandle;
 use azos_abi::error::Status;
 use azos_abi::ipc_msg::{
-    CapDesc, MsgDesc, CAP_MODE_DUP, CAP_MODE_MOVE, LABEL_KNOWN, MSG_BADGED, MSG_KEEP, MSG_LATE, MSG_MAJOR, MSG_MIN_MINOR,
-    MSG_MIN_SIZE, MSG_VERSION,
+    CapDesc, CapDescError, MsgDesc, MSG_BADGED, MSG_KEEP, MSG_LATE, MSG_VERSION,
 };
-use azos_abi::version::{check, Header};
+use azos_abi::version::Header;
 use azos_caps::cap_store::{self, CapXfer};
 use azos_ipc::fastcall::{self, Payload, V2_CAPS, V2_WORDS, WORDS};
+use azos_time::TIMER_FREQ;
 use crate::ipc_deadline::Chain;
+use crate::ipc_fast_gate;
+
+const _: () = assert!(ipc_fast_gate::REG_WORDS == WORDS);
 
 /// One code for every refusal that would otherwise report on a table the
 /// caller does not hold (same rule as the register-form call).
@@ -58,10 +61,7 @@ pub fn canary_desc_as_regs() {
 }
 
 
-/// The descriptor at `ptr`.
-fn read_desc(ptr: u64) -> Option<MsgDesc> {
-    azos_sched::UserPtr::<MsgDesc>::new(ptr).read().ok()
-}
+use crate::ipc_handlers::{label_mask, read_msg_desc as read_desc, sent_desc_ok, take_back, tell};
 
 /// Write `d` at `ptr`, into a descriptor whose header is `declared`: never
 /// past the size its writer declared (`MsgDesc::write_back_len`).
@@ -69,71 +69,53 @@ fn write_desc(ptr: u64, d: &MsgDesc, declared: Header) -> bool {
     azos_sched::UserPtr::<MsgDesc>::new(ptr).write_prefix(d, MsgDesc::write_back_len(declared)).is_ok()
 }
 
-const NO_XFER: CapXfer = CapXfer::new(CapHandle(0), false);
+const NO_XFER: CapXfer = CapXfer::new(azos_abi::cap::CAP_NULL, false);
 
-/// The label bits a descriptor may carry: the kinds the ABI knows, or none
-/// with Kconfig `IPC_LABELS` off (nothing would enforce a label, so one is
-/// refused instead of silently dropped).
-#[inline(always)]
-fn label_mask() -> u32 {
-    if azos_ipc::endpoint::label::ENABLED { LABEL_KNOWN } else { 0 }
+/// Where the capabilities of a message go: an open file goes only where the receiver took files.
+#[derive(Clone, Copy)]
+enum Via {
+    /// A call through this endpoint capability.
+    Call(u64),
+    /// A reply. Its caller took files by declaring a count (`MsgDesc::reply_caps`), which the reply is held to once its
+    /// warrant is checked.
+    Reply,
 }
 
-/// The kernel's checks of a descriptor a task sends: its version header
-/// (`MsgDesc::version_ok`: two compares against constants) and reserved
-/// half-word, counts
-/// within the Kconfig limits, none of the words the kernel writes
-/// (`ipc_handlers::sent_desc_kernel_words_clear`), no reserved label bit, and
-/// each capability entry well formed. The entries go to `xs`; how many.
-fn xfers(d: &MsgDesc, now_ns: u64, sender_tid: u32, xs: &mut [CapXfer; V2_CAPS]) -> Result<usize, i64> {
-    if !d.version_ok()
-        || d.reserved != 0
-        || d.n_words as usize > V2_WORDS
-        || d.n_caps as usize > V2_CAPS
-        || !crate::ipc_handlers::sent_desc_kernel_words_clear(d)
-        || d.label & !label_mask() != 0
-    {
+impl Via {
+    fn takes_files(self, sender_tid: u32) -> bool {
+        match self {
+            Via::Call(ep_raw) => crate::caps::open_handle(sender_tid, ep_raw)
+                .is_ok_and(|ep| cap_store::endpoint_takes_files(sender_tid, ep)),
+            Via::Reply => true,
+        }
+    }
+}
+
+/// The kernel's checks of a descriptor a task sends: its fixed fields
+/// ([`sent_desc_ok`]) and each capability entry its count names, well formed.
+/// The entries go to `xs`; how many.
+fn xfers(d: &MsgDesc, now_ns: u64, sender_tid: u32, via: Via, xs: &mut [CapXfer; V2_CAPS]) -> Result<usize, i64> {
+    if !sent_desc_ok(d, V2_WORDS, V2_CAPS) {
         return Err(einval());
     }
     let n = d.n_caps as usize;
     // A copy born expired is refused before anything moves.
     crate::ipc_deadline::check_caps(d, now_ns, sender_tid)?;
     for (x, c) in xs.iter_mut().zip(d.caps.iter()).take(n) {
-        let dup = match c.mode {
-            CAP_MODE_MOVE => false,
-            CAP_MODE_DUP => true,
-            _ => return Err(einval()),
-        };
-        if c._pad != 0 || c.rights & !(CapPerms::ALL.bits() as u16) != 0 {
-            return Err(einval());
+        let e = c.decode().map_err(|e| match e {
+            CapDescError::Stale => Status::CapStale.to_syscall_ret(),
+            CapDescError::Invalid => einval(),
+        })?;
+        let handle = crate::caps::open_handle(sender_tid, c.handle)?;
+        if e.dup {
+            crate::lazy_call::note_lend(sender_tid, handle.to_word());
         }
-        let rights = (c.rights != 0).then(|| CapPerms::from_bits_truncate(c.rights as u8));
-        if dup {
-            crate::lazy_call::note_lend(sender_tid, c.handle);
-        }
-        *x = CapXfer { rights, expiry_ns: c.expiry_ns, ..CapXfer::new(CapHandle(c.handle), dup) };
+        *x = CapXfer { rights: e.rights, expiry_ns: e.expiry_ns, ..CapXfer::new(handle, e.dup) };
     }
     if n > 0 {
-        cap_store::check_message_caps(sender_tid, &xs[..n]).map_err(crate::invoke::errno_cap)?;
+        cap_store::check_message_caps(sender_tid, &xs[..n], via.takes_files(sender_tid)).map_err(crate::invoke::errno_cap)?;
     }
     Ok(n)
-}
-
-/// The payload of `d` with the receiver's handles `got`, labelled `label`
-/// (the descriptor's own label with the sender's principal added,
-/// `azos_ipc::endpoint::label::outgoing`).
-fn payload_of(d: &MsgDesc, got: &[CapHandle], label: u32) -> Payload {
-    let mut p = Payload::EMPTY;
-    p.label = label;
-    p.n_words = d.n_words;
-    p.n_caps = got.len() as u8;
-    for (w, s) in p.words.iter_mut().zip(d.words.iter()).take(d.n_words as usize) {
-        *w = *s;
-    }
-    for (c, h) in p.caps.iter_mut().zip(got.iter()) {
-        *c = h.0;
-    }
-    p
 }
 
 /// The v1 words of payload `p`: its first four (0 past `n_words`).
@@ -147,13 +129,13 @@ fn first_words(p: &Payload) -> [u64; WORDS] {
 
 /// The descriptor a receiver reads for payload `p`; `badge` `Some` sets
 /// `MSG_BADGED`.
-fn desc_of(p: &Payload, badge: Option<u32>) -> MsgDesc {
+fn desc_of(receiver_tid: u32, p: &Payload, badge: Option<u32>) -> MsgDesc {
     let mut d = MsgDesc { version: MSG_VERSION, n_words: p.n_words, n_caps: p.n_caps, ..MsgDesc::default() };
     for (w, s) in d.words.iter_mut().zip(p.words.iter()).take(p.n_words as usize) {
         *w = *s;
     }
     for (c, h) in d.caps.iter_mut().zip(p.caps.iter()).take(p.n_caps as usize) {
-        *c = CapDesc { handle: *h, mode: CAP_MODE_MOVE, _pad: 0, rights: 0, expiry_ns: 0 };
+        *c = crate::caps::seal_cap_desc(receiver_tid, CapHandle::from_word(*h).unwrap_or(azos_abi::cap::CAP_NULL));
     }
     d.deadline = p.deadline;
     d.clock_id = p.clock_id;
@@ -168,7 +150,7 @@ fn desc_of(p: &Payload, badge: Option<u32>) -> MsgDesc {
 
 /// The descriptor of a v1 message: four words, and the one capability a v1
 /// call moves (`cap`, 0 for none).
-fn desc_of_v1(words: [u64; WORDS], cap: u32) -> MsgDesc {
+fn desc_of_v1(receiver_tid: u32, words: [u64; WORDS], cap: azos_abi::cap::HandleWord) -> MsgDesc {
     let mut p = Payload::EMPTY;
     p.n_words = WORDS.min(V2_WORDS) as u8;
     for (d, s) in p.words.iter_mut().zip(words.iter()) {
@@ -178,35 +160,75 @@ fn desc_of_v1(words: [u64; WORDS], cap: u32) -> MsgDesc {
         p.n_caps = 1;
         p.caps[0] = cap;
     }
-    desc_of(&p, None)
+    desc_of(receiver_tid, &p, None)
 }
 
-/// Undo the transfer of `xs` from `to` to `from` (`hs`: the handles they
-/// took in `from`'s table) after its message went nowhere: a MOVE entry goes
-/// back to `to`, a DUP entry's copy is destroyed (`to` kept its own handle),
-/// and one that cannot go back is destroyed and reported, never left in
-/// `from`'s table (`cap_store::undo_move_caps`).
-fn give_back(from: u32, to: u32, xs: &[CapXfer], hs: &[CapHandle]) {
-    if hs.is_empty() {
-        return;
+/// [`take_back`] for a failed call: `out` tells its caller the new handles.
+fn call_undone(server: u32, caller_tid: u32, xs: &[CapXfer], got: &[CapHandle], d: &MsgDesc, out: &mut MsgDesc) {
+    if let Some(told) = take_back(server, caller_tid, xs, got, d) {
+        *out = told;
     }
-    let lost = cap_store::undo_move_caps(to, from, xs, hs);
-    if lost != 0 {
-        azos_records::kerr!("[SAFETY_CAP_STRANDED] v2: tid={} -> tid={} {} cap(s) not given back, revoked", from, to, lost);
+}
+
+/// Whether the call that ended in `r` left its caller something to read in `out`, which it was given empty: the answer,
+/// the counter-offer of a refused admission, or the capabilities that came back ([`call_undone`]).
+pub(crate) fn writes_back(r: i64, out: &MsgDesc) -> bool {
+    r == 0 || r == ADMISSION || out.n_caps != 0
+}
+
+/// What a call hands to [`Hop::parked`].
+pub(crate) struct HopCall<'a> {
+    pub caller_idx: usize,
+    pub caller_tid: u32,
+    pub dest: azos_ipc::endpoint::Dest,
+    /// The serving task's slot as the resolve cache last saw it (`usize::MAX`: none).
+    pub hint: usize,
+    pub words: [u64; WORDS],
+    /// The request's label as the server will read it, after the sender's principal and any warrant.
+    pub label: u32,
+    pub badge: u32,
+    pub msg: &'a Payload,
+}
+
+/// Delivery of a call that [`ipc_fast_gate::fast_desc_eligible`] accepts, tried before the call is queued. Every check of the call has been made by then.
+pub(crate) trait Hop {
+    /// Whether [`Hop::parked`] is ever tried.
+    const ON: bool;
+    /// The call is in the server's hands and the caller has been resumed with the hand-off made: the call's handle. `None`: nothing was done and the call is queued.
+    fn parked(&mut self, c: &HopCall<'_>) -> Option<u64>;
+}
+
+/// The ordinary path: every call is queued.
+pub(crate) struct NoHop;
+
+impl Hop for NoHop {
+    const ON: bool = false;
+    #[inline(always)]
+    fn parked(&mut self, _: &HopCall<'_>) -> Option<u64> {
+        None
     }
 }
 
 /// `SYS_IPC_CALL` — `a0 = Cap<Endpoint>`, `a1 = *mut MsgDesc`. See the
 /// number's doc in `azos_abi::syscall_nr`.
 pub fn sys_ipc_call_v2(ep_raw: u64, msg_ptr: u64) -> i64 {
-    let Some(d) = read_desc(msg_ptr) else { return efault() };
+    sys_ipc_call_v2_with(ep_raw, msg_ptr, &mut NoHop)
+}
+
+/// [`sys_ipc_call_v2`] with `hop` trying the delivery to a parked server first (`crate::fastpath`).
+pub(crate) fn sys_ipc_call_v2_with<H: Hop>(ep_raw: u64, msg_ptr: u64, hop: &mut H) -> i64 {
+    let d = match read_desc(msg_ptr) {
+        Ok(d) => d,
+        Err(e) => return e,
+    };
     let mut out = MsgDesc::default();
-    match call_v2(ep_raw, &d, &mut out) {
-        0 => if write_desc(msg_ptr, &out, d.version) { 0 } else { efault() },
-        // The counter-offer of a refused admission goes back the same way.
-        e if e == ADMISSION => if write_desc(msg_ptr, &out, d.version) { e } else { efault() },
-        e => e,
+    let r = call_v2_after(ep_raw, &d, &mut out, false, hop);
+    // The caller has a word for each entry of a call that failed, and none for what an answer brought.
+    let known: &[CapDesc] = if r == 0 { &[] } else { &d.caps };
+    if writes_back(r, &out) && !tell(known, &out, |m| write_desc(msg_ptr, m, d.version)) {
+        return efault();
     }
+    r
 }
 
 /// `Admission`: the server cannot meet the call's deadline (`ipc_deadline`
@@ -217,9 +239,8 @@ const ADMISSION: i64 = Status::Admission.to_syscall_ret();
 /// the syscall, which only reads `d` from and writes `out` to the caller's
 /// memory around it (`sys_ipc_call_v2`), and the one body the kernel's own
 /// calls to a task-served endpoint use (`crate::kcall`). 0 when answered, with
-/// the answer in `*out`; else the call's negative code, `*out` untouched
-/// except for `Admission`, where it holds the counter-offer
-/// (`ipc_deadline::refused_desc`).
+/// the answer in `*out`; else the call's negative code. `*out` is given empty;
+/// [`writes_back`] says whether a failed call wrote it.
 ///
 /// The caller is the running task, whatever its ring: it needs a `WRITE`
 /// capability on the endpoint in its own table, blocks until the server
@@ -227,33 +248,33 @@ const ADMISSION: i64 = Status::Admission.to_syscall_ret();
 /// the call is withdrawn unless an answer published first), and must not hold a
 /// spinlock while it does (`crate::kcall::call` checks that before it gets here).
 pub(crate) fn call_v2(ep_raw: u64, d: &MsgDesc, out: &mut MsgDesc) -> i64 {
-    call_v2_after(ep_raw, d, out, false)
+    call_v2_after(ep_raw, d, out, false, &mut NoHop)
 }
 
 /// [`call_v2`]; `waited`: the call already waited for the server of a lazy
 /// row's endpoint, so its clock, checks and chain are read again from the
 /// top and it does not wait a second time.
-fn call_v2_after(ep_raw: u64, d: &MsgDesc, out: &mut MsgDesc, waited: bool) -> i64 {
+fn call_v2_after<H: Hop>(ep_raw: u64, d: &MsgDesc, out: &mut MsgDesc, waited: bool, hop: &mut H) -> i64 {
     let (caller_idx, caller_tid) = azos_sched::current_task_slot().unwrap_or((usize::MAX, 0));
     // A deadline already past (or a clock this kernel does not serve), or a
     // capability entry born expired, is refused before anything moves or is
     // queued: nothing to give back.
-    let now = azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::TIMER_FREQ);
+    let now = azos_abi::time::ticks_to_ns(azos_time::now(), TIMER_FREQ);
     let mut xs = [NO_XFER; V2_CAPS];
-    let nx = match xfers(d, now, caller_tid, &mut xs) {
+    let nx = match xfers(d, now, caller_tid, Via::Call(ep_raw), &mut xs) {
         Ok(n) => n,
         Err(e) => return e,
     };
     if let Err(e) = crate::ipc_deadline::check(d, now, caller_tid) {
         return e;
     }
-    let dest = match crate::dispatch::resolve_endpoint_dest(caller_idx, caller_tid, ep_raw) {
-        Some(d) => d,
+    let (dest, hint) = match crate::dispatch::resolve_endpoint_dest_slot(caller_idx, caller_tid, ep_raw) {
+        Some(r) => r,
         // Unserved: for the endpoint of a lazy row the wake, bounded by the
         // call's deadline (`lazy_call`); for any other, the refusal.
         None if waited => return REFUSED,
         None => match crate::lazy_call::await_server(caller_idx, caller_tid, ep_raw, d.deadline) {
-            Ok(()) => return call_v2_after(ep_raw, d, out, true),
+            Ok(()) => return call_v2_after(ep_raw, d, out, true, hop),
             Err(e) => return e,
         },
     };
@@ -303,7 +324,9 @@ fn call_v2_after(ep_raw: u64, d: &MsgDesc, out: &mut MsgDesc, waited: bool) -> i
         }
     }
     let label = azos_ipc::endpoint::label::outgoing(caller_tid, d.label);
-    let Some((badge, label)) = azos_ipc::endpoint::label::call_metadata(caller_tid, CapHandle(ep_raw as u32), label) else {
+    let Some((badge, label)) = crate::caps::open_handle(caller_tid, ep_raw).ok()
+        .and_then(|ep| azos_ipc::endpoint::label::call_metadata(caller_tid, ep, label))
+    else {
         return REFUSED;
     };
     // An interface the kernel hosts is served here, on the caller's own
@@ -311,7 +334,7 @@ fn call_v2_after(ep_raw: u64, d: &MsgDesc, out: &mut MsgDesc, waited: bool) -> i
     if let Some(key) = azos_ipc::endpoint::host_key(dest.owner) {
         return call_kernel_hosted(key, caller_tid, ep_raw, d, eff, label, nx, out);
     }
-    call_task_served(caller_idx, caller_tid, dest, &xs[..nx], badge, label, d, eff, out)
+    call_task_served(caller_idx, caller_tid, dest, hint, &xs[..nx], badge, label, d, eff, hop, out)
 }
 
 /// The kernel's own call to the task-served endpoint `r` (a packed
@@ -337,7 +360,7 @@ pub(crate) fn call_v2_kernel(r: u32, observe: bool, d: &MsgDesc, out: &mut MsgDe
         return REFUSED;
     }
     let (caller_idx, caller_tid) = azos_sched::current_task_slot().unwrap_or((usize::MAX, 0));
-    let now = azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::TIMER_FREQ);
+    let now = azos_abi::time::ticks_to_ns(azos_time::now(), TIMER_FREQ);
     if let Err(e) = crate::ipc_deadline::check(d, now, caller_tid) {
         return e;
     }
@@ -345,7 +368,7 @@ pub(crate) fn call_v2_kernel(r: u32, observe: bool, d: &MsgDesc, out: &mut MsgDe
         Ok(o) if o != azos_ipc::endpoint::UNCLAIMED && azos_ipc::endpoint::host_key(o).is_none() => o,
         _ => return REFUSED,
     };
-    let dest = azos_ipc::endpoint::Dest { r, owner, charge: 0, badge: 0 };
+    let dest = azos_ipc::endpoint::Dest { r, owner, charge: 0, badge: 0, grouped: false };
     if azos_ipc::endpoint::is_proxy(&dest) {
         return REFUSED;
     }
@@ -366,7 +389,7 @@ pub(crate) fn call_v2_kernel(r: u32, observe: bool, d: &MsgDesc, out: &mut MsgDe
         }
     }
     let label = azos_ipc::endpoint::label::outgoing(caller_tid, d.label);
-    call_task_served(caller_idx, caller_tid, dest, &[], 0, label, d, eff, out)
+    call_task_served(caller_idx, caller_tid, dest, usize::MAX, &[], 0, label, d, eff, &mut NoHop, out)
 }
 
 /// May the kernel make a call by name while containment is `contained`? Only
@@ -399,15 +422,20 @@ pub fn canary_timeout_strands() {
 /// call carries: the caller's own, or the ceiling it inherits
 /// (`ipc_deadline::held_chain`).
 #[allow(clippy::too_many_arguments, reason = "one parameter per field of the call")]
-fn call_task_served(
-    caller_idx: usize, caller_tid: u32, dest: azos_ipc::endpoint::Dest, xs: &[CapXfer], badge: u32, label: u32,
-    d: &MsgDesc, eff: u64, out: &mut MsgDesc,
+fn call_task_served<H: Hop>(
+    caller_idx: usize, caller_tid: u32, dest: azos_ipc::endpoint::Dest, hint: usize, xs: &[CapXfer], badge: u32, label: u32,
+    d: &MsgDesc, eff: u64, hop: &mut H, out: &mut MsgDesc,
 ) -> i64 {
     let nx = xs.len();
     let server = dest.owner;
+    // Refused before the move, so a message the server did not ask for never takes a slot of its table.
+    if nx > usize::from(fastcall::server_takes(server)) {
+        return Status::MsgForm.to_syscall_ret();
+    }
+    fastcall::declare_reply_caps(caller_idx, d.reply_caps);
     // The capabilities move BEFORE the call is published, for the reason the
     // v1 arm gives: a server woken on it may accept at once on another hart.
-    let mut got = [CapHandle(0); V2_CAPS];
+    let mut got = [azos_abi::cap::CAP_NULL; V2_CAPS];
     if nx > 0 {
         // Not folded into one code: `TableFull` (the receiver's table is full) says the
         // sender still holds what it sent, unlike a refusal of its own entries.
@@ -423,10 +451,10 @@ fn call_task_served(
     // The call's `QUOTA` use: the checks that can refuse it are behind us, and
     // the call is given back below when it finds no slot.
     if let Err(e) = azos_ipc::endpoint::charge_dest(caller_tid, &dest) {
-        give_back(server, caller_tid, &xs[..nx], got);
+        call_undone(server, caller_tid, xs, got, d, out);
         return crate::invoke::errno_cap(e);
     }
-    let mut p = payload_of(d, got, label);
+    let mut p = Payload::of(d, got, label);
     // The deadline travels with the message: the server reads it in the
     // descriptor it receives (inheritance).
     p.deadline = eff;
@@ -437,61 +465,77 @@ fn call_task_served(
     // most one capability, no deadline and no label bit of its own (the
     // accept enters the caller's scope, `label::accepted`, which is the rest
     // of the label). Any other call it refuses (N11c).
-    let moved_cap = got.first().map_or(0, |h| h.0);
-    let fits_regs = usize::from(d.n_words) <= WORDS && d.n_caps <= 1 && eff == 0 && d.label & label_mask() == 0;
-    // A call with a deadline lends the caller to its server (the wait-graph
-    // call edge): the server runs at the caller's urgency and, as a passive
-    // server, on the caller's reservation (`azos_sched::rt` proxy execution).
-    // One without a deadline lends nothing, as before.
-    let lend = eff != 0;
-    let handle =
-        match fastcall::call_v2_msg(caller_idx, caller_tid, dest, first_words(&p), moved_cap, lend, badge, &p, fits_regs) {
+    let moved_cap = got.first().map_or(0, |h| h.to_word());
+    let fits_regs = ipc_fast_gate::fits_regs(d, eff, label_mask());
+    // Every call lends the caller to its server (the wait-graph call edge), as
+    // the register form does: the server runs at the caller's urgency and, as a
+    // passive server, on the caller's reservation (`azos_sched::rt` proxy
+    // execution). A caller that waits with no timeout would otherwise be
+    // inverted behind a server below it for as long as the server takes.
+    let lend = !cfg!(feature = "ipc-desc-no-lend-canary") || eff != 0;
+    let v1_words = first_words(&p);
+    // The hand-off to a parked server leaves the caller resumed: its answer is waited for from the collect on.
+    let hopped = if H::ON && ipc_fast_gate::fast_desc_eligible(d, eff, label_mask(), lend) {
+        hop.parked(&HopCall { caller_idx, caller_tid, dest, hint, words: v1_words, label, badge, msg: &p })
+    } else {
+        None
+    };
+    let handle = match hopped {
+        Some(h) => h,
+        None => match fastcall::call_v2_msg(caller_idx, caller_tid, dest, v1_words, moved_cap, lend, badge, &p, fits_regs) {
             Ok(h) => h,
             Err(e) => {
-                azos_ipc::endpoint::refund_dest(caller_tid, &dest);
-                give_back(server, caller_tid, &xs[..nx], got);
+                call_undone(server, caller_tid, xs, got, d, out);
                 return match e {
                     fastcall::NoCall::Deadlock => Status::Deadlock.to_syscall_ret(),
                     fastcall::NoCall::Refused | fastcall::NoCall::Badged => REFUSED,
                 };
             }
-        };
+        },
+    };
 
-    let words = match wait_task_reply(caller_idx, caller_tid, server, handle, eff, d.clock_id, || {
-        give_back(server, caller_tid, xs, got);
+    let words = match wait_task_reply(caller_idx, caller_tid, server, handle, eff, d.clock_id, hopped.is_some(), || {
+        call_undone(server, caller_tid, xs, got, d, out);
     }) {
         Ok(words) => words,
         Err(e) => return e,
     };
     *out = match fastcall::take_reply(caller_idx, handle) {
-        Some(rp) => desc_of(&rp, None),
-        None => desc_of_v1(words, 0),
+        Some(rp) => desc_of(caller_tid, &rp, None),
+        None => desc_of_v1(caller_tid, words, 0),
     };
     0
 }
 
 fn wait_task_reply(
-    _caller_idx: usize, caller_tid: u32, server: u32, handle: u64, deadline: u64, clock_id: u32,
+    caller_idx: usize, caller_tid: u32, server: u32, handle: u64, deadline: u64, clock_id: u32, handed_off: bool,
     return_caps: impl FnOnce(),
 ) -> Result<[u64; WORDS], i64> {
-    let until = match azos_devif::call_slot::call_wait_for(deadline, clock_id, azos_time::TIMER_FREQ) {
+    let until = match azos_devif::call_slot::call_wait_for(deadline, clock_id, TIMER_FREQ) {
         azos_devif::call_slot::CallWait::Timer(t) => Some(t),
         azos_devif::call_slot::CallWait::Handoff => None,
     };
     #[cfg(feature = "ktest")]
-    wait_hit(_caller_idx, until.is_some());
+    wait_hit(caller_idx, until.is_some());
+    if !handed_off {
+        crate::fastpath::slow_call(caller_idx);
+    }
     let result = fastcall::wait_for_reply(handle, caller_tid, |turn| {
         match until {
             // Not the direct hand-off: a timer sleeper is armed by the ordinary block.
             Some(t) => {
                 if turn == 0 {
-                    azos_sched::wait::wake_fast_ipc_server(server);
+                    fastcall::wake_call(server, handle);
                 }
                 if turn == 0 || !timed_expired(t) {
                     azos_sched::task_block_unless_killed(azos_sched::WaitReason::Timer(t));
                 }
             }
-            None if turn == 0 => azos_sched::scheduler::fast_ipc_call_handoff(server, handle),
+            None if turn == 0 => {
+                if !handed_off {
+                    fastcall::call_handoff(server, handle);
+                }
+            }
             None => azos_sched::task_block_unless_killed(azos_sched::WaitReason::FastIpcClient(handle)),
         }
     }, || until.is_some_and(timed_expired));
@@ -520,7 +564,7 @@ pub(crate) fn call_regs_timed(
     slot: usize, tid: u32, dest: azos_ipc::endpoint::Dest, words: [u64; WORDS], ceiling: u64,
     out: &mut crate::dispatch::SyscallOut,
 ) -> i64 {
-    let now = azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::TIMER_FREQ);
+    let now = azos_abi::time::ticks_to_ns(azos_time::now(), TIMER_FREQ);
     let deadline = match crate::ipc_deadline::chain(now, 0, ceiling, tid, dest.owner) {
         Ok(d) => d,
         Err(Chain::Expired) => return Status::Deadline.to_syscall_ret(),
@@ -533,7 +577,6 @@ pub(crate) fn call_regs_timed(
         Ok(h) => h,
         Err(e) => {
             azos_ipc::ep_queue::unstamp_ceiling(slot);
-            azos_ipc::endpoint::refund_dest(tid, &dest);
             return match e {
                 fastcall::NoCall::Deadlock => Status::Deadlock.to_syscall_ret(),
                 fastcall::NoCall::Badged => Status::MsgForm.to_syscall_ret(),
@@ -541,11 +584,8 @@ pub(crate) fn call_regs_timed(
             };
         }
     };
-    match wait_task_reply(slot, tid, dest.owner, handle, deadline, azos_abi::time::ClockId::MONO.0, || {}) {
-        Ok([a, b, c, d]) => {
-            out.set_no_cap([b, c, d, 0, 0]);
-            a as i64
-        }
+    match wait_task_reply(slot, tid, dest.owner, handle, deadline, azos_abi::time::ClockId::MONO.0, false, || {}) {
+        Ok(words) => out.answer(words),
         Err(e) => e,
     }
 }
@@ -602,9 +642,11 @@ pub(crate) fn reg_reply_allowed() -> bool {
 pub fn call_budget_spent(server_slot: usize, spent: u64, limit: u64) {
     let Some((ep, handle, caller)) = fastcall::in_service_of(server_slot) else { return };
     let server = azos_sched::tid_for_idx(server_slot).unwrap_or(0);
-    let us = |t: u64| azos_abi::time::ticks_to_ns(t, azos_time::TIMER_FREQ) / 1_000;
+    let us = |t: u64| azos_abi::time::ticks_to_ns(t, TIMER_FREQ) / 1_000;
     crate::ipc_deadline::budget_record(caller, server, us(limit), us(spent));
-    azos_ipc::endpoint::post_call_notice(ep, handle, azos_abi::syscall_nr::CALL_NOTICE_BUDGET);
+    let urge = azos_sched::idx_for_tid(caller).map_or(azos_ipc::lend::NONE, azos_ipc::lend::urge_of);
+    azos_ipc::endpoint::post_call_notice(
+        ep, handle, azos_abi::syscall_nr::CALL_NOTICE_BUDGET, azos_ipc::lend::Hand::Later(urge));
 }
 
 static CANARY_LATE_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -628,7 +670,7 @@ fn late_on() -> bool {
 #[inline(never)]
 fn admit_call(now: u64, deadline: u64, caller_idx: usize, caller_tid: u32, server: u32) -> Result<(), crate::ipc_deadline::Refused> {
     use crate::ipc_deadline::{Lent, ServerSc};
-    let ns = |t: u64| azos_abi::time::ticks_to_ns(t, azos_time::TIMER_FREQ);
+    let ns = |t: u64| azos_abi::time::ticks_to_ns(t, TIMER_FREQ);
     let us = |u: u64| u.saturating_mul(1_000);
     let sc = match azos_sched::idx_for_tid(server).and_then(azos_sched::classes::sc_of) {
         Some(sc) if sc.class() == azos_sched::sc::Class::Dl => {
@@ -660,7 +702,7 @@ fn call_kernel_hosted(key: u16, caller_tid: u32, ep_raw: u64, d: &MsgDesc, eff: 
         d
     };
     let header = if d.n_words > 0 { d.words[0] } else { 0 };
-    let who = match u32::try_from(ep_raw).map_err(|_| azos_caps::cap::CapError::Stale).and_then(|h| crate::khost::admit(key, caller_tid, h, header)) {
+    let who = match crate::khost::admit_word(key, caller_tid, ep_raw, header) {
         Ok(who) => who,
         Err(e) => return crate::khost::refusal_code(e, REFUSED),
     };
@@ -677,43 +719,46 @@ pub fn sys_ipc_accept_v2(msg_ptr: u64, flags: u64) -> i64 {
     if flags & !IPC_ACCEPT_F_POLL != 0 {
         return einval();
     }
-    // The buffer is checked before a call is taken, so an unwritable one
-    // never strands an accepted call: its header (one 8-byte read) names a
-    // descriptor of this ABI and the bytes the server laid out, and those are
-    // writable.
-    let Ok(declared) = azos_sched::UserPtr::<Header>::new(msg_ptr).read() else { return efault() };
-    if check(declared, MSG_MAJOR, MSG_MIN_MINOR, MSG_MIN_SIZE).is_err() {
-        return einval();
-    }
+    let (declared, takes) = match crate::ipc_handlers::read_accept_desc(msg_ptr) {
+        Ok(asked) => asked,
+        Err(e) => return e,
+    };
+    // Written before a call is taken, so an unwritable buffer never strands an accepted call.
     if !write_desc(msg_ptr, &MsgDesc { version: declared, ..MsgDesc::default() }, declared) {
         return efault();
     }
-    let (idx, tid) = azos_sched::current_task_slot().unwrap_or((usize::MAX, 0));
-    let mut o = crate::dispatch::SyscallOut::new();
-    let h = if flags & IPC_ACCEPT_F_POLL != 0 {
-        crate::dispatch::fast_ipc_accept_poll_v2(&mut o, idx, tid)
-    } else {
-        crate::dispatch::fast_ipc_accept_into_waking_as::<false>(&mut o, idx, tid, None, None)
-    };
-    if h < 0 {
-        return h;
+    if let Some((idx, _)) = azos_sched::current_task_slot() {
+        fastcall::declare_takes(idx, takes);
     }
-    let handle = h as u64;
+    let (idx, tid) = azos_sched::current_task_slot().unwrap_or((usize::MAX, 0));
+    // A server that polls is never parked, so no fast-path deposit can be
+    // waiting for it.
+    let nothing = |otherwise: i64| if fastcall::take_serve_lost(idx, tid) { Status::Revoked.to_syscall_ret() } else { otherwise };
+    let taken = if flags & IPC_ACCEPT_F_POLL != 0 {
+        crate::dispatch::accept_as::<false>(idx, tid).ok_or_else(|| nothing(Status::Again.to_syscall_ret()))
+    } else {
+        crate::dispatch::accept_waking::<false>(idx, tid, None, None).ok_or_else(|| nothing(REFUSED))
+    };
+    let (handle, caller, words, moved, endpoint) = match taken {
+        Ok(req) => req,
+        Err(e) => return e,
+    };
     let v2 = if CANARY_DESC_AS_REGS.load(core::sync::atomic::Ordering::Relaxed) {
         None
     } else {
         fastcall::accept_msg(handle, tid)
     };
     let d = match v2 {
-        Some(p) => desc_of(&p, Some(fastcall::accept_badge(handle, tid).unwrap_or(0))),
-        // A v1 call: `o` holds (caller, four words, moved capability). It has
+        Some(p) => desc_of(tid, &p, Some(fastcall::accept_badge(handle, tid).unwrap_or(0))),
+        // A v1 call: four words and a moved capability. It has
         // no label of its own; the caller's principal is the label it gets.
         None => MsgDesc {
             deadline: fastcall::ceiling_of(handle).filter(|_| !CANARY_DESC_AS_REGS.load(core::sync::atomic::Ordering::Relaxed)).unwrap_or(0),
-            label: azos_ipc::endpoint::label::outgoing(o.regs[0] as u32, 0),
-            ..desc_of_v1([o.regs[1], o.regs[2], o.regs[3], o.regs[4]], o.regs[5] as u32)
+            label: azos_ipc::endpoint::label::outgoing(caller, 0),
+            ..desc_of_v1(tid, words, moved)
         },
     };
+    let d = MsgDesc { endpoint, ..d };
     // A call that carries a deadline: the server works under its warrant until
     // it answers, and a call it makes meanwhile is held to its ceiling.
     if d.deadline != 0 {
@@ -724,21 +769,27 @@ pub fn sys_ipc_accept_v2(msg_ptr: u64, flags: u64) -> i64 {
     let d = if fastcall::more_queued(idx) { MsgDesc { flags: d.flags | azos_abi::ipc_msg::MSG_MORE, ..d } } else { d };
     // The server works on this request's data until it replies.
     azos_ipc::endpoint::label::enter(tid, d.label);
-    if write_desc(msg_ptr, &d, declared) { h } else { efault() }
+    if tell(&[], &d, |m| write_desc(msg_ptr, m, declared)) { handle as i64 } else { efault() }
 }
 
-/// `SYS_IPC_REPLY` — `a0` = call handle, `a1 = *const MsgDesc`. See the
+/// `SYS_IPC_REPLY` — `a0` = call handle, `a1 = *mut MsgDesc`. See the
 /// number's doc.
 pub fn sys_ipc_reply_v2(handle: u64, msg_ptr: u64) -> i64 {
-    let Some(d) = read_desc(msg_ptr) else { return efault() };
+    let d = match read_desc(msg_ptr) {
+        Ok(d) => d,
+        Err(e) => return e,
+    };
     let tid = azos_sched::current_task_tid();
-    let now = azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::TIMER_FREQ);
+    let now = azos_abi::time::ticks_to_ns(azos_time::now(), TIMER_FREQ);
     let mut xs = [NO_XFER; V2_CAPS];
-    let nx = match xfers(&d, now, tid, &mut xs) {
+    let nx = match xfers(&d, now, tid, Via::Reply, &mut xs) {
         Ok(n) => n,
         Err(e) => return e,
     };
-    let Some((caller, v2)) = fastcall::warrant_peer(handle, tid) else { return NOT_HOLDER };
+    let Some((caller, v2)) = fastcall::warrant_peer(handle, tid) else {
+        fastcall::retained_answered(tid, handle);
+        return NOT_HOLDER;
+    };
     // The ceiling of a call that carried a deadline, read before the reply is
     // published: this reply ends the warrant the server worked under, and one
     // given after the ceiling says so (`MSG_LATE`, one record).
@@ -746,10 +797,14 @@ pub fn sys_ipc_reply_v2(handle: u64, msg_ptr: u64) -> i64 {
     let held_to = ceiling.is_some();
     let late = ceiling.filter(|&c| late_on() && crate::ipc_deadline::is_late(now, c));
     // A v1 caller collects four words and no capability.
-    if !v2 && (nx > 0 || d.n_words as usize > WORDS) {
+    if d.reply_caps != 0 || (!v2 && (nx > 0 || d.n_words as usize > WORDS)) {
         return einval();
     }
-    let mut got = [CapHandle(0); V2_CAPS];
+    // Refused before the move, so a server cannot fill the table of a caller that asked for nothing. The call stays open.
+    if !cap_store::reply_fits(fastcall::reply_takes(handle), nx) {
+        return Status::MsgForm.to_syscall_ret();
+    }
+    let mut got = [azos_abi::cap::CAP_NULL; V2_CAPS];
     if nx > 0 {
         // Not folded into one code: `TableFull` (the receiver's table is full) says the
         // sender still holds what it sent, unlike a refusal of its own entries.
@@ -761,8 +816,12 @@ pub fn sys_ipc_reply_v2(handle: u64, msg_ptr: u64) -> i64 {
         crate::ipc_handlers::reap_stale_mappings();
     }
     let got = &got[..nx];
+    #[cfg(feature = "ktest")]
+    while REPLIES_HELD.load(core::sync::atomic::Ordering::Acquire) == tid && fastcall::warrant_peer(handle, tid).is_some() {
+        azos_sched::task_block(azos_sched::WaitReason::Timer(azos_time::now() + TIMER_FREQ / 1000));
+    }
     let reply_label = azos_ipc::endpoint::label::outgoing(tid, d.label);
-    let mut p = payload_of(&d, got, reply_label);
+    let mut p = Payload::of(&d, got, reply_label);
     if late.is_some() {
         p.flags |= MSG_LATE;
     }
@@ -772,35 +831,48 @@ pub fn sys_ipc_reply_v2(handle: u64, msg_ptr: u64) -> i64 {
     // scope before the reply is published. A reply that is then refused
     // leaves the caller holding a label it did not need: the safe side.
     azos_ipc::endpoint::label::absorb(caller, reply_label);
-    if v2 && !fastcall::stage_reply(handle, tid, &p) {
-        give_back(caller, tid, &xs[..nx], got);
-        return NOT_HOLDER;
-    }
-    match fastcall::reply_warrant(handle, tid, first_words(&p)) {
+    let replied = if v2 && !fastcall::stage_reply(handle, tid, &p) {
+        fastcall::retained_answered(tid, handle);
+        azos_ipc::FastIpcReply::Refused
+    } else {
+        fastcall::reply_warrant(handle, tid, first_words(&p))
+    };
+    let refusal = match replied {
         azos_ipc::FastIpcReply::Woke { caller_tid, .. } => {
             azos_ipc::endpoint::label::enter(tid, 0);
-            if held_to {
-                if let Some((idx, _)) = azos_sched::current_task_slot() {
-                    fastcall::unhold(idx);
-                }
-            }
             if let Some(c) = late {
                 crate::ipc_deadline::late(now, c, caller_tid, tid);
             }
             azos_sched::wait::wake_fast_ipc_client_tid(caller_tid, handle);
-            0
+            // After the wake: the release may pass over the call records (bounded by their
+            // number), and the caller does not wait for it. A reader that meets the word
+            // before then finds the answered warrant gone and checks the records itself.
+            if held_to {
+                if let Some((idx, _)) = azos_sched::current_task_slot() {
+                    fastcall::unhold(idx, tid);
+                }
+            }
+            return 0;
         }
-        azos_ipc::FastIpcReply::Stale => {
-            // The server keeps its scope: a reply to an exchange that is gone
-            // answers nothing, and must not be a way to leave the request it
-            // is still working on.
-            give_back(caller, tid, &xs[..nx], got);
-            OVER
-        }
-        azos_ipc::FastIpcReply::Refused => {
-            give_back(caller, tid, &xs[..nx], got);
-            NOT_HOLDER
-        }
+        // The server keeps its scope: a reply to an exchange that is gone
+        // answers nothing, and must not be a way to leave the request it
+        // is still working on.
+        azos_ipc::FastIpcReply::Stale => OVER,
+        azos_ipc::FastIpcReply::Refused => NOT_HOLDER,
+    };
+    match take_back(caller, tid, &xs[..nx], got, &d) {
+        Some(told) if !tell(&d.caps, &told, |m| write_desc(msg_ptr, m, d.version)) => efault(),
+        _ => refusal,
     }
+}
+
+/// The task whose replies wait, their capabilities moved, until their call is over (0: none).
+#[cfg(feature = "ktest")]
+static REPLIES_HELD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Hold the replies of `tid` between their move and their answer, where a caller that gives up finds them; 0 ends it.
+#[cfg(feature = "ktest")]
+pub fn hold_replies_of(tid: u32) {
+    REPLIES_HELD.store(tid, core::sync::atomic::Ordering::Release);
 }
 

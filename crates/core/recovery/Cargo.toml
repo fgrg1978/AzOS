@@ -31,6 +31,7 @@ azos_wdt = { workspace = true }
 azos_wcet = { workspace = true }
 azos_arch = { workspace = true }
 azos_config = { workspace = true }
+azos_sync = { workspace = true }
 azos_common = { workspace = true }
 azos_ota       = { workspace = true }
 azos_caps      = { workspace = true }
@@ -41,3 +42,6 @@ azos_limits    = { package = "azos_limits_sys", path = "../limits/sys" }
 azos_actuation = { workspace = true }
 # `why`: the decision query.
 azos_decision  = { workspace = true }
+
+[lints]
+workspace = true

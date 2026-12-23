@@ -10,8 +10,8 @@ use azos_sync::{IrqSaveGuard, SpinLock};
 
 use crate::addr::KERNEL_PHYS_TO_VIRT_OFFSET;
 use crate::cache::Cache;
-use crate::anon_obj::{self, AnonObj};
-use crate::mapping::{MapSet, Mapping};
+use crate::anon_obj::{self, AnonObj, Owned};
+use crate::mapping::{MapError, MapSet, Mapping, SealSet};
 use crate::pager::MAPPINGS_PER_SPACE;
 
 pub(crate) struct Space {
@@ -22,11 +22,12 @@ pub(crate) struct Space {
     /// A fork waits for these. The reclaimer starts none while a fork walks.
     pub(crate) reclaiming: u32,
     pub(crate) set: MapSet<MAPPINGS_PER_SPACE>,
+    pub(crate) seals: SealSet,
 }
 
 impl Space {
     const fn new() -> Self {
-        Space { recorded: false, committed: 0, forking: 0, reclaiming: 0, set: MapSet::new() }
+        Space { recorded: false, committed: 0, forking: 0, reclaiming: 0, set: MapSet::new(), seals: SealSet::new() }
     }
 
     pub(crate) fn open(&mut self) {
@@ -36,12 +37,65 @@ impl Space {
             self.forking = 0;
             self.reclaiming = 0;
             self.set.clear();
+            self.seals.clear();
         }
     }
 
     pub(crate) fn close(&mut self) {
         self.recorded = false;
         self.set.clear();
+        self.seals.clear();
+    }
+
+    /// A space with no record and no seal has nothing to keep open.
+    pub(crate) fn close_unused(&mut self) {
+        if self.set.is_empty() && self.seals.is_empty() {
+            self.close();
+        }
+    }
+
+    /// Takes the last record out, and the object it alone named with it.
+    pub(crate) fn pop_record(&mut self) -> Option<(Mapping, Option<Owned>)> {
+        let m = self.set.pop_last()?;
+        Some((m, m.anon_obj().and_then(|obj| self.orphan(obj))))
+    }
+
+    /// Takes `[s, e)` out of the set: `piece` sees each part, and `dead` gets the objects no record names any more, each once.
+    /// `Ok(0)`, nothing changed, when no record lies there. A refusal leaves the set untouched.
+    pub(crate) fn cut<const N: usize>(
+        &mut self,
+        s: usize,
+        e: usize,
+        dead: &mut [Option<Owned>; N],
+        mut piece: impl FnMut(usize, usize, &Mapping),
+    ) -> Result<usize, MapError> {
+        let mut named = [0usize; N];
+        let (mut n, mut pieces) = (0, 0);
+        self.set.for_each_overlap(s, e, |a, b, m| {
+            piece(a, b, m);
+            pieces += 1;
+            if let Some(obj) = m.anon_obj().filter(|obj| !named[..n].contains(obj)) {
+                named[n] = obj;
+                n += 1;
+            }
+        });
+        if pieces == 0 {
+            return Ok(0);
+        }
+        self.set.remove_range(s, e)?;
+        for (out, &obj) in dead.iter_mut().zip(&named[..n]) {
+            *out = self.orphan(obj);
+        }
+        Ok(pieces)
+    }
+
+    /// `obj` was named by a record this call chain just took out. Private: asked twice, it would hand the object out twice.
+    fn orphan(&self, obj: usize) -> Option<Owned> {
+        if self.set.naming(obj) != 0 {
+            return None;
+        }
+        // SAFETY: the records of one space name an object, their lock is held, and the last one is out.
+        unsafe { Owned::adopt(obj) }
     }
 
     #[inline]
@@ -61,6 +115,8 @@ pub struct AddressSpace {
     gen: AtomicU32,
     stale_seen: AtomicU64,
     root: AtomicUsize,
+    /// Where the space has the vDSO data page (`azos_abi::vdso::is_vdso_base`).
+    vdso: AtomicUsize,
     st: SpinLock<Space>,
 }
 
@@ -156,6 +212,20 @@ impl SpaceRef {
         self.lock().is_some()
     }
 
+    /// Where this space has the vDSO data page: the fixed base until
+    /// [`Self::set_vdso_base`] moves it.
+    #[inline(always)]
+    pub fn vdso_base(self) -> usize {
+        tag_obj(self.tag).vdso.load(Ordering::Relaxed)
+    }
+
+    /// Before any task runs in the space (exec, spawn, fork). A base that is
+    /// not a vDSO base leaves the fixed one.
+    pub fn set_vdso_base(self, base: usize) {
+        let base = if azos_abi::vdso::is_vdso_base(base) { base } else { azos_abi::vdso::VDSO_USER_BASE };
+        tag_obj(self.tag).vdso.store(base, Ordering::Relaxed);
+    }
+
     #[inline]
     pub(crate) fn lock(self) -> Option<IrqSaveGuard<'static, Space>> {
         let a = tag_obj(self.tag);
@@ -241,25 +311,26 @@ pub fn create(root: usize) -> Option<SpaceRef> {
     if p.is_null() {
         return None;
     }
-    if (p as usize).wrapping_sub(KERNEL_PHYS_TO_VIRT_OFFSET) & !TAG_ADDR_MASK != 0 {
-        // SAFETY: just taken from this cache, unused.
-        unsafe { SPACES.free(p) };
-        return None;
-    }
     // SAFETY: `p` is a whole object of the cache, ours until `destroy`. Its
     // bytes are a block's zeros or what `destroy` left; only `born` is read
     // before it is written.
     let gen = unsafe {
+        if (p as usize).wrapping_sub(KERNEL_PHYS_TO_VIRT_OFFSET) & !TAG_ADDR_MASK != 0 {
+            SPACES.free(p);
+            return None;
+        }
         if !(*p).born.load(Ordering::Acquire) {
             addr_of_mut!((*p).gen).write(AtomicU32::new(0));
             addr_of_mut!((*p).root).write(AtomicUsize::new(0));
             addr_of_mut!((*p).stale_seen).write(AtomicU64::new(0));
+            addr_of_mut!((*p).vdso).write(AtomicUsize::new(azos_abi::vdso::VDSO_USER_BASE));
             addr_of_mut!((*p).st).write(SpinLock::new(Space::new()));
             (*p).born.store(true, Ordering::Release);
         }
         // Under the lock: a stale reader that holds it reads the old answer
         // (0) or this one.
         let _g = (*p).st.lock_irqsave();
+        (*p).vdso.store(azos_abi::vdso::VDSO_USER_BASE, Ordering::Relaxed);
         (*p).root.store(root.get(), Ordering::Relaxed);
         (*p).gen.load(Ordering::Relaxed)
     };
@@ -269,7 +340,7 @@ pub fn create(root: usize) -> Option<SpaceRef> {
 /// Canary `as-stale-root-canary` (host suites), runtime canary `as-stale-root`
 /// ([`CANARY_STALE_ROOT`]): the records are not dropped, so the next space made
 /// from the object starts with them.
-pub fn destroy(r: SpaceRef) -> usize {
+pub fn destroy(r: SpaceRef) -> crate::vmm::CpuMask {
     if !cfg!(feature = "as-stale-root-canary") && !CANARY_STALE_ROOT.load(Ordering::Relaxed) {
         crate::pager::forget(r);
     }

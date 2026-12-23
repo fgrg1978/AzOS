@@ -54,10 +54,10 @@ use super::input_cfg::{read_info, CFG_MAX};
 use azos_drv_input::keymap::{pack, route, route_pointer, Keymap, Route, BTN_MOUSE, EV_ABS, EV_KEY, EV_REL};
 use azos_dma::Direction;
 use super::{
-    Dma, init as virtio_init, mmio_read, mmio_write, probe, virtq_alloc_desc,
+    Dma, init as virtio_init, mmio_ack_irq, mmio_read, mmio_write, probe, virtq_alloc_desc,
     virtq_init, virtq_notify_mmio, virtq_poll_with_len, virtq_publish, VirtioDev, Virtq,
     VIRTIO_DEV_INPUT, VIRTIO_MMIO_BASE, VIRTIO_MMIO_CONFIG, VIRTIO_MMIO_COUNT,
-    VIRTIO_MMIO_INTERRUPT_ACK, VIRTIO_MMIO_INTERRUPT_STATUS, VIRTIO_MMIO_STATUS,
+    VIRTIO_MMIO_STATUS,
     VIRTIO_MMIO_STRIDE, VIRTIO_QUEUE_SIZE, VIRTIO_STATUS_DRIVER_OK,
 };
 use azos_records::kprintln;
@@ -299,8 +299,7 @@ pub fn set_irq_line(i: usize, line: u32) -> bool {
     }
     let base = st.devs[i].vdev.base;
     unsafe {
-        let status = mmio_read(base, VIRTIO_MMIO_INTERRUPT_STATUS);
-        mmio_write(base, VIRTIO_MMIO_INTERRUPT_ACK, status);
+        mmio_ack_irq(base);
     }
     LINES[i].store(line, Ordering::Release);
     true
@@ -338,8 +337,7 @@ pub fn irq(line: u32) -> Option<bool> {
     IRQS.fetch_add(1, Ordering::Relaxed);
     // SAFETY: `vdev.base` is the initialised device's mapped MMIO window.
     unsafe {
-        let status = mmio_read(d.vdev.base, VIRTIO_MMIO_INTERRUPT_STATUS);
-        mmio_write(d.vdev.base, VIRTIO_MMIO_INTERRUPT_ACK, status);
+        mmio_ack_irq(d.vdev.base);
     }
     let mut wake = false;
     let mut recycled = false;

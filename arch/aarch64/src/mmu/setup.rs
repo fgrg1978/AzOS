@@ -70,7 +70,7 @@ const _: () = assert!(WINDOW_BLOCKS >= 1 && WINDOW % L2_BLOCK_SIZE == 0);
 // where the identity-map code below is cfg'd out. An ungated import warns,
 // and that warning fails the build.
 #[cfg(target_arch = "aarch64")]
-use crate::mmu::{MAIR_IDX_DEVICE, MAIR_IDX_NORMAL, MAIR_VALUE};
+use crate::mmu::{MAIR_IDX_DEVICE, MAIR_IDX_NORMAL};
 
 /// `TCR_EL1.AS` (bit 36). 1 selects a 16-bit ASID. With AS clear, ASID 257 is
 /// cached as ASID 1. `ID_AA64MMFR0_EL1.ASIDBits == 0` makes the bit RES0, so
@@ -347,7 +347,7 @@ pub unsafe fn enable_kernel_map(ttbr0_pa: usize) {
             in(reg) (0b11u64 << 20),
             options(nomem, nostack, preserves_flags),
         );
-        sysregs::write_mair_el1(MAIR_VALUE);
+        sysregs::write_mair_el1(crate::mmu::mte::mair());
         sysregs::write_ttbr0_el1(ttbr0_pa, 0);
 
         core::arch::asm!("isb", options(nomem, nostack));
@@ -567,6 +567,27 @@ pub unsafe fn enable_ha() -> bool {
 #[cfg(not(target_arch = "aarch64"))]
 pub unsafe fn enable_ha() -> bool {
     unreachable!("enable_ha() is aarch64-only")
+}
+
+/// Turn `TCR_EL1.HD` on for the boot CPU (Kconfig `A64_HW_DIRTY`) after [`enable_ha`] and publish it the same way. Returns the bit read back.
+///
+/// # Safety
+/// EL1, ID_AA64MMFR1_EL1.HAFDBS >= 2 and no erratum on DBM updates (`cpu::hd_usable_here`): the bit is RES0 or unsafe elsewhere. HA is on and `TCR_BOOT_VALUE` published.
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn enable_hd() -> bool {
+    unsafe {
+        sysregs::write_tcr_el1(crate::mmu::tcr_with_hd(sysregs::read_tcr_el1()));
+        core::arch::asm!("isb", options(nomem, nostack));
+        let live = sysregs::read_tcr_el1();
+        TCR_BOOT_VALUE.store(live, Ordering::Release);
+        crate::mmu::tcr_hd(live)
+    }
+}
+
+/// Host-build stub.
+#[cfg(not(target_arch = "aarch64"))]
+pub unsafe fn enable_hd() -> bool {
+    unreachable!("enable_hd() is aarch64-only")
 }
 
 /// Host-build stub.

@@ -6,8 +6,8 @@
 # goes through azos_drvkit::Mmio instead.
 2	crates/core/syscall/src/module_ops.rs	a module's text word (the tamper test)
 2	crates/core/syscall/src/vm.rs	stage-2 table entries
-6	userspace/tests/abichild/src/main.rs	deliberate faults and statics
-3	userspace/tests/abitest/src/memory.rs	statics, test pages and the vDSO flags word
+7	userspace/tests/abichild/src/main.rs	deliberate faults and statics
+4	userspace/tests/abitest/src/memory.rs	statics, test pages and the vDSO flags word
 1	userspace/tests/abitest/src/syscall_entry.rs	statics, test pages and the vDSO flags word
 3	userspace/tests/abitest/src/threads.rs	statics, test pages and the vDSO flags word
 1	userspace/tests/captest/src/main.rs	the vDSO flags word

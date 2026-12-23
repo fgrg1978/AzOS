@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! One kernel task per polled ring, at the owner's base priority and never for a real-time owner, only when the topology row declares `sqpoll_idle_ms`. It passes while entries arrive. After `idle_ms` of an empty queue it parks until a submit, the earliest parked timer, or one millisecond while a notify wait is parked. The notify wake does not reach it.
+//! One kernel task per polled ring, at the owner's base priority as it is at each pass and never for a real-time owner (one that becomes real-time gets its ring back), only when the topology row declares `sqpoll_idle_ms`. It passes while entries arrive. After `idle_ms` of an empty queue it parks until a submit, the earliest parked timer, or one millisecond while a notify wait is parked. The notify wake does not reach it.
 //! When the ring is destroyed or the owner exits, the pass reads `Gone`. Every entry is decided by `run_pass`, the same as a submitted one.
 
 use azos_records::{kprintln, kwarn};
@@ -62,6 +62,24 @@ fn wake(poller_tid: u32) {
     let _ = azos_sched::scheduler::wake_task_by_tid(poller_tid, &|_| true);
 }
 
+/// Keep the poller at its owner's base priority, read anew at each pass: `SYS_SCHEDCTL` may have moved it. `false` when the owner is real-time now: a fair task would run its entries, so the poller ends, recorded as a refused start is.
+pub(crate) fn follow(owner_tid: u32) -> bool {
+    if cfg!(feature = "sqpoll-owner-unfollowed-canary") {
+        return true;
+    }
+    if azos_sched::thread_is_realtime(owner_tid) {
+        crate::topo_sched::record_refusal(crate::topo_sched::SITE_SQPOLL_RT_OWNER, owner_tid);
+        return false;
+    }
+    if let Some(base) = azos_sched::scheduler::task_base_priority(owner_tid) {
+        let (mine, class) = azos_sched::current_sched_params();
+        if mine != base {
+            azos_sched::set_current_sched_params(base, class);
+        }
+    }
+    true
+}
+
 fn ms_to_ticks(ms: u32) -> u64 {
     azos_abi::time::ns_to_ticks_ceil(ms as u64 * 1_000_000, TIMER_FREQ)
 }
@@ -80,8 +98,14 @@ fn poller(arg: usize) {
         match p {
             SqpollPass::Gone => break,
             SqpollPass::Busy => azos_sched::task_yield(),
-            SqpollPass::Done { ran: n, idle_ms, next_deadline_ns, words } => {
+            SqpollPass::Done { owner, ran: n, idle_ms, next_deadline_ns, words } => {
                 passes += 1;
+                if !follow(owner) {
+                    while !io_ring::io_ring_sqpoll_retire(r) {
+                        azos_sched::task_yield();
+                    }
+                    break;
+                }
                 if n != 0 {
                     ran += n as u64;
                     last_work = now();

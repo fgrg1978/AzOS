@@ -61,6 +61,7 @@ pub extern "C" fn _start(_a0: usize, a1: usize) -> ! {
             sys::sleep(5);
             sys::exit(7)
         }
+        b"thread-refused" => thread_refused(),
         b"store-code" => {
             unsafe { core::ptr::write_volatile(store_code as fn() as usize as *mut u8, 0x00) };
             sys::exit(0x77)
@@ -70,8 +71,24 @@ pub extern "C" fn _start(_a0: usize, a1: usize) -> ! {
             unsafe { core::ptr::write_volatile(ro as *mut u8, 0x00) };
             sys::exit(0x77)
         }
+        b"store-relro" => {
+            let at = core::hint::black_box(&RELRO_WORD as *const u64 as usize);
+            unsafe { core::ptr::write_volatile(at as *mut u64, 0) };
+            sys::exit(0x77)
+        }
         b"read-into-code" => read_into_code(),
         b"call-rodata" => call_rodata(),
+        b"aslr-where" => aslr_where(),
+        b"aslr-stack" => {
+            let local = 0u8;
+            exit_with_bits(core::hint::black_box(&local as *const u8 as usize) >> 12)
+        }
+        b"aslr-mmap" => {
+            use azos_abi::invoke::{DOMAIN_SELF, DOMAIN_VDSO_MAP};
+            let (page, _) = sys::invoke(DOMAIN_SELF.to_word(), DOMAIN_VDSO_MAP, [0; 4]);
+            if page > 0 { exit_with_bits(page as usize >> 12) } else { sys::exit(0x80) }
+        }
+        b"aslr-vdso" => vdso_where(),
         b"mmap-ro" => mmap_store(sys::Prot::READ),
         b"mmap-none" => mmap_store(sys::Prot::NONE),
         b"udp-server" => udp_server(num(2) as u32, num(3) as u16),
@@ -82,9 +99,10 @@ pub extern "C" fn _start(_a0: usize, a1: usize) -> ! {
         }
         b"orphan-leaf" => orphan_leaf(num(2) as u32),
         b"orphan-sentinel" => orphan_sentinel(num(2) as u32),
-        b"subreaper" => subreaper(),
         b"ioport" => ioport(arg(2)),
         b"receipt" => receipt(),
+        b"from-offset" => from_offset(),
+        b"relay" => relay(num(2) as i32),
         b"stream-child" | b"stream-leaf" => stream(mode, arg(2), arg(3)),
         b"stream-rekey" => wait_for_rekey(),
         b"seed" => sys::exit(i32::from(sys::rand::fill_any(&mut [0; 16]).is_err())),
@@ -113,7 +131,7 @@ fn stream(mode: &[u8], parent: &[u8], ancestor: &[u8]) -> ! {
 /// The parent keeps drawing until a reseed invalidates that slot.
 fn wait_for_rekey() -> ! {
     let Some(ep) = sys::dev::lookup(sys::dev::key::ENTROPY, 0) else { sys::exit(1) };
-    if sys::close_typed(ep) != 0 || sys::dev::lookup(sys::dev::key::ENTROPY, 0).is_some() {
+    if sys::call_error::word_of(sys::caps::close(ep)) != 0 || sys::dev::lookup(sys::dev::key::ENTROPY, 0).is_some() {
         sys::exit(2)
     }
     let mut out = [0; 16];
@@ -255,6 +273,53 @@ fn spawn_thread(entry: sys::ThreadEntry, i: usize) {
     }
 }
 
+/// The clear word of the one thread [`thread_refused`] has at a time.
+static ONE: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn t_exit(_z: u64, _stack: u64, _arg: u64) -> ! {
+    sys::thread_exit(0)
+}
+
+fn start_one() -> Result<sys::Cap<sys::targets::Thread>, azos_abi::call_error::ThreadError> {
+    ONE.store(u32::MAX, AO::Release);
+    let top = core::ptr::addr_of_mut!(STACKS) as usize + core::mem::size_of::<Stack>();
+    sys::thread::create(t_exit, top, 0, ONE.as_ptr())
+}
+
+/// Until the kernel cleared the word: the thread has ended, one that never ran a user instruction too.
+fn one_ended() -> bool {
+    let mut deadline = Deadline::in_ms(5_000);
+    while ONE.load(AO::Acquire) != 0 {
+        if deadline.expired() {
+            return false;
+        }
+        let _ = sys::futex::wait(&ONE, u32::MAX, 100_000_000);
+    }
+    true
+}
+
+/// Keeps the handle of each thread it makes until the table is full. The thread refused then ends alone: this process goes on, and
+/// once a slot is free it makes another. Exit 7; else which step failed. Ended by the refused thread, it exits with that thread's code.
+fn thread_refused() -> ! {
+    // No build has more slots.
+    const MOST: usize = 1 << azos_abi::cap::CapHandle::SLOT_BITS;
+    let mut last = 0;
+    for _ in 0..=MOST {
+        match start_one() {
+            Ok(t) if one_ended() => last = t.into_raw(),
+            Ok(_) => sys::exit(4),
+            Err(azos_abi::call_error::ThreadError::Cap(azos_abi::cap::CapError::NoSpace)) if last != 0 => {
+                if !one_ended() { sys::exit(5) }
+                if sys::caps::close(last).is_err() { sys::exit(6) }
+                let again = start_one().is_ok();
+                sys::exit(if again && one_ended() { 7 } else { 8 })
+            }
+            Err(_) => sys::exit(3),
+        }
+    }
+    sys::exit(9)
+}
+
 /// Spins until the process exits. The thread itself never stops.
 extern "C" fn t_spin(_z: u64, _stack: u64, _arg: u64) -> ! {
     loop {
@@ -270,6 +335,10 @@ extern "C" fn t_null_store(_z: u64, _stack: u64, _arg: u64) -> ! {
 
 static RO_WORD: u64 = 0x5752_5f4f_5f4e_4c59; // in .rodata
 
+/// In the RELRO segment: read-only once the loader has sealed it.
+#[link_section = ".data.rel.ro"]
+static RELRO_WORD: u64 = 0x5245_4c52_4f5f_5744;
+
 /// `store-code` overwrites the first byte of this.
 #[inline(never)]
 fn store_code() {}
@@ -280,8 +349,64 @@ fn read_into_code() -> ! {
     let code = store_code as fn() as usize;
     let f = open_root(sys::cstr!(b"/fat/CONFIG.INI"), sys::OpenFlags::READ);
     let code_buf = unsafe { core::slice::from_raw_parts_mut(code as *mut u8, 1) };
-    let r = if f >= 0 { sys::posix::file_read_typed(f as u32, code_buf) } else { -1 };
+    let r = match sys::CapRef::from_raw(f as azos_abi::cap::HandleWord).filter(|_| f >= 0) {
+        Some(file) => sys::fs::read_at(file, 0, code_buf).map_or_else(|e| e.word(), |n| n as isize),
+        None => -1,
+    };
     sys::exit(if f >= 0 && r < 0 { 0 } else { 1 })
+}
+
+/// Reads the file lent as its input. 0: it began at `LENT_FROM`; 2: at the start of the file; 1: elsewhere, or no read.
+fn from_offset() -> ! {
+    let (mut lent, mut there, mut start) = ([0u8; 16], [0u8; 16], [0u8; 16]);
+    let got = sys::roles::read(sys::roles::Role::In, &mut lent);
+    let f = open_root(sys::cstr!(b"/fat/CONFIG.INI"), sys::OpenFlags::READ);
+    let file = sys::CapRef::from_raw(f as azos_abi::cap::HandleWord).filter(|_| f >= 0);
+    let at = |from: u64, buf: &mut [u8]| file.is_some_and(|file| sys::fs::read_at(file, from, buf) == Ok(16));
+    let known = at(LENT_FROM, &mut there) && at(0, &mut start) && there != start;
+    sys::exit(match got {
+        Ok(16) if known && lent == there => 0,
+        Ok(16) if known && lent == start => 2,
+        _ => 1,
+    })
+}
+
+/// Copy `In` to `Out` until its end, then exit with `code`.
+fn relay(code: i32) -> ! {
+    let mut buf = [0u8; 64];
+    loop {
+        match sys::roles::read(sys::roles::Role::In, &mut buf) {
+            Ok(0) => sys::exit(code),
+            Ok(n) if sys::roles::write_all(sys::roles::Role::Out, &buf[..n]).is_ok() => {}
+            _ => sys::exit(98),
+        }
+    }
+}
+
+/// Exit with where this image sits: bit 6 set when it is still at its link address (below 4 MiB), the low bits the
+/// page number of one of its statics.
+fn aslr_where() -> ! {
+    static MARK: u64 = 0x5eed;
+    let at = core::hint::black_box(&MARK as *const u64 as usize);
+    let near = (at < 0x40_0000) as i32;
+    sys::exit((near << 6) | ((at >> 12) & 0x3f) as i32)
+}
+
+/// Exit with the slot of the vDSO window this process's vDSO is in, once its page gave a time that moved over a sleep
+/// (a call taken from its code page): 128 when it did not.
+fn vdso_where() -> ! {
+    use azos_abi::vdso::{VDSO_SLOT_SHIFT, VDSO_WINDOW_BASE};
+    let before = sys::vdso_uptime_ms();
+    sys::sleep(50);
+    if before == 0 || sys::vdso_uptime_ms() < before + 20 {
+        sys::exit(128)
+    }
+    sys::exit(((sys::vdso_user_base() - VDSO_WINDOW_BASE) >> VDSO_SLOT_SHIFT) as i32)
+}
+
+/// The 7 low bits of a page or slot number: what `abitest`'s `aslr_probe` tells places apart by.
+fn exit_with_bits(n: usize) -> ! {
+    sys::exit((n & 0x7f) as i32)
 }
 
 /// Call a `ret` that lives in `.rodata`. Read-only data is never executable, so the process dies on the first fetch.
@@ -313,20 +438,13 @@ fn mmap_store(prot: sys::Prot) -> ! {
 /// Reply "pong" to the first datagram on `ip`:`port`. The sender is whoever wrote it.
 fn udp_server(ip: u32, port: u16) -> ! {
     const REPLY: &[u8] = b"pong";
-    let s = sys::socket_typed(sys::SocketKind::UDP4, None);
-    if s < 0 {
-        sys::exit(1);
-    }
-    if sys::bind_typed(s as u32, &sys::SockAddr::v4(ip.to_be_bytes(), port)) != 0 {
-        sys::exit(1);
-    }
+    let Ok(s) = sys::net::datagram(&sys::SockAddr::v4(ip.to_be_bytes(), port)) else { sys::exit(1) };
     let mut buf = [0u8; 32];
     let mut sender = sys::SockAddr::v4([0; 4], 0);
     let mut deadline = Deadline::in_ms(30_000);
     while !deadline.expired() {
-        let n = sys::recvfrom_typed(s as u32, &mut buf, Some(&mut sender));
-        if n > 0 {
-            let _ = sys::sendto_typed(s as u32, REPLY, Some(&sender));
+        if let Ok(1..) = sys::net::recv_from(&s, &mut buf, Some(&mut sender)) {
+            let _ = sys::net::send_to(&s, REPLY, &sender);
             break;
         }
         sys::yield_now();
@@ -342,7 +460,7 @@ const ORPHAN_CEILING_MS: u64 = 30_000;
 /// (a second child of `want`; see [`release_orphan`]). Exit [`ORPHAN_ADOPTED`],
 /// or [`ORPHAN_NOT_ADOPTED`] if the deadline hits first.
 fn orphan_leaf(want: u32) -> ! {
-    let me = sys::domain::self_id().map_or(0, |t| t.raw());
+    let me = sys::domain::task_id().map_or(0, |t| t.raw());
     let mut deadline = Deadline::in_ms(5_000);
     while !deadline.expired() {
         if parent_of(me) == want {
@@ -370,33 +488,6 @@ fn orphan_sentinel(orphan: u32) -> ! {
     sys::exit(0)
 }
 
-/// Mark this task a subreaper, spawn a child that spawns the orphan and exits,
-/// and check the orphan landed here rather than on init. One bit per failed step. 0 means every check held.
-fn subreaper() -> ! {
-    let sme = sys::domain::self_id().map_or(0, |t| t.raw());
-    let mut bad = 0i32;
-    if sys::domain::subreaper(sys::domain::Subreaper::Set) != Ok(true) { bad |= 1; }
-    let mut sme_dec = [0u8; 20];
-    let want = dec(sme as u64, &mut sme_dec);
-    let mid = spawn_child(&[b"orphan-mid", want]);
-    if mid <= 0 { sys::exit(bad | 2); }
-    let (got, st) = reap_by_tid(mid);
-    if got != mid || st != 0 { bad |= 4; }
-    let orphan = only_child_of(sme);
-    if orphan == 0 { bad |= 8; }
-    if orphan != 0 {
-        // Visible in the list, so start the sentinel.
-        let sentinel = release_orphan(orphan);
-        if sentinel <= 0 { bad |= 128; }
-        let (got, st) = reap_by_tid(orphan as isize);
-        if got != orphan as isize { bad |= 16; }
-        if st != ORPHAN_ADOPTED { bad |= 32; }
-        if sentinel > 0 && reap_by_tid(sentinel) != (sentinel, 0) { bad |= 128; }
-    }
-    if sys::domain::subreaper(sys::domain::Subreaper::Clear) != Ok(false) { bad |= 64; }
-    sys::exit(bad)
-}
-
 // Registers a trap entry, then resumes into a small foreign program (assembly,
 // its own stack) that traps three times. Each trap comes back to the entry
 // with the program's registers in the frame. The entry writes an answer and
@@ -407,11 +498,11 @@ fn subreaper() -> ! {
 // runtime's values, not the RIP and RFLAGS a lean `sysret` leaves behind.
 // Exit 0 when the exchange held. Otherwise exit the number of the step that failed.
 
-type Frame = sys::foreign_abi::ForeignFrame;
-const REG_NUMBER: usize = sys::foreign_abi::REG_NUMBER;
-const REG_RESULT: usize = sys::foreign_abi::REG_RESULT;
-const REG_FIRST_ARG: usize = sys::foreign_abi::REG_FIRST_ARG;
-const REG_SP: usize = sys::foreign_abi::REG_SP;
+type Frame = azos_lx_sys::foreign_abi::ForeignFrame;
+const REG_NUMBER: usize = azos_lx_sys::foreign_abi::REG_NUMBER;
+const REG_RESULT: usize = azos_lx_sys::foreign_abi::REG_RESULT;
+const REG_FIRST_ARG: usize = azos_lx_sys::foreign_abi::REG_FIRST_ARG;
+const REG_SP: usize = azos_lx_sys::foreign_abi::REG_SP;
 
 /// Trap numbers the program raises, the argument it passes, and the value it keeps in a register.
 const FOREIGN_CALL_A: u64 = 0x7001;
@@ -555,7 +646,7 @@ unsafe extern "C" fn foreign_probe_handler(frame: *mut Frame) -> ! {
         _ => sys::exit(13),
     }
     // SAFETY: the frame, with the result in it.
-    unsafe { sys::foreign_resume(frame) };
+    unsafe { azos_lx_sys::foreign_resume(frame) };
     sys::exit(14)
 }
 
@@ -567,16 +658,16 @@ fn foreign() -> ! {
     }
     static mut PROBE_STACK: ProbeStack = ProbeStack { _bytes: [0; 4096] };
 
-    let rc = sys::foreign_entry(foreign_probe_entry as *const () as usize as u64);
+    let rc = azos_lx_sys::foreign_entry(foreign_probe_entry as *const () as usize as u64);
     if rc != 0 {
-        sys::exit(10);
+        sys::exit(if rc as isize == -(sys::Status::Unsupported as isize) { 10 } else { 17 });
     }
     let mut f = Frame::ZERO;
     f.pc = foreign_probe_prog as *const () as usize as u64;
     // A static nothing else uses.
     f.gpr[REG_SP] = core::ptr::addr_of_mut!(PROBE_STACK) as u64 + 4096;
     // SAFETY: a frame that starts the program above on its own stack.
-    let rc = unsafe { sys::foreign_resume(&f) };
+    let rc = unsafe { azos_lx_sys::foreign_resume(&f) };
     sys::exit(if rc < 0 { 15 } else { 16 })
 }
 
@@ -595,18 +686,16 @@ fn map_word(len: u64, prot: sys::Prot) -> isize {
 /// (those number every Domain's decisions together).
 fn receipt() -> ! {
     use azos_abi::invoke::{pledge_class, CLASS_READ, DOMAIN_SELF, DOMAIN_UPTIME, PLEDGE_ALL};
-    if sys::vdso_task_map().is_err() {
-        sys::exit(RECEIPT_NO_PAGE)
-    }
-    let me = sys::vdso_task_counters().map_or(0, |c| c.owner_tid);
+    let Ok(page) = sys::vdso_task_map() else { sys::exit(RECEIPT_NO_PAGE) };
+    let me = page.counters().owner_tid;
     if sys::domain::pledge(PLEDGE_ALL & !pledge_class(CLASS_READ)).is_err() {
         sys::exit(RECEIPT_NO_PLEDGE)
     }
     let mut got = [0u64; 2];
     for g in got.iter_mut() {
-        let _ = sys::invoke(DOMAIN_SELF.as_raw(), DOMAIN_UPTIME, [0; 4]);
-        *g = match sys::vdso_last_decision() {
-            Some((tid, id)) if tid == me => id,
+        let _ = sys::invoke(DOMAIN_SELF.to_word(), DOMAIN_UPTIME, [0; 4]);
+        *g = match page.last_decision() {
+            (tid, id) if tid == me => id,
             _ => u64::MAX,
         };
     }

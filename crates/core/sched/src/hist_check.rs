@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Pulled into `scheduler.rs` with `#[path]`.
 
-use super::{hist_key_of, HIST_KEY, MAX_TASKS, TASKS};
+use super::{hist_key_of, task_ref, HIST_KEY, MAX_TASKS};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 pub static CHECKS: AtomicU32 = AtomicU32::new(0);
 pub static MISMATCH: AtomicU32 = AtomicU32::new(0);
@@ -21,14 +21,14 @@ static SINCE: [AtomicU64; MAX_TASKS] = [const { AtomicU64::new(0) }; MAX_TASKS];
 static PAIR: [AtomicU64; MAX_TASKS] = [const { AtomicU64::new(0) }; MAX_TASKS];
 
 pub(super) fn any_stale_key() -> bool {
-    (0..MAX_TASKS).any(|i| unsafe { HIST_KEY[i].load(Ordering::Relaxed) != hist_key_of(i) })
+    (0..MAX_TASKS).any(|i| HIST_KEY[i].load(Ordering::Relaxed) != hist_key_of(i))
 }
 
 pub(super) fn audit_tick(now: u64) {
     AUDITS.fetch_add(1, Ordering::Relaxed);
     for i in 0..MAX_TASKS {
         let rec = HIST_KEY[i].load(Ordering::Relaxed);
-        let live = unsafe { hist_key_of(i) };
+        let live = hist_key_of(i);
         // A timer wake on another hart sits between its state CAS and its re-account. Every hart programs the same deadline, so ticks land in that window together.
         let waking = super::timer_sleepers::inflight(i);
         if rec == live || waking {
@@ -43,7 +43,7 @@ pub(super) fn audit_tick(now: u64) {
         } else if since != u64::MAX && now.saturating_sub(since) >= CONFIRM_TICKS {
             SINCE[i].store(u64::MAX, Ordering::Relaxed);
             if DRIFT.fetch_add(1, Ordering::Relaxed) < 4 {
-                let t = unsafe { &*core::ptr::addr_of!(TASKS[i]) };
+                let t = task_ref(i);
                 let len = t.name.iter().position(|&x| x == 0).unwrap_or(t.name.len());
                 azos_records::kprintln!(
                     "[SCHED] HIST_DRIFT slot={} name={} recorded={:#x} live={:#x} \

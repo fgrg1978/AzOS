@@ -5,6 +5,10 @@
 #[path = "../../../../../../arch/riscv/src/mmu.rs"]
 pub mod mmu;
 
+/// The real Svnapot encoding, so a run's words are the ones riscv64 writes.
+#[path = "../../../../../../arch/riscv/src/ext/napot.rs"]
+pub mod napot;
+
 /// A first-touch page is zeroed. No Zicboz, so this is the board's scalar branch.
 pub mod cache {
     /// # Safety
@@ -137,7 +141,8 @@ pub static NEEDS_BBM: core::sync::atomic::AtomicBool = core::sync::atomic::Atomi
 /// Pages in one contiguous run the shim writes, 0 (the default) for none, as
 /// an ISA without the feature. A test of a run member's take turns it on: the
 /// members then carry [`CONTIG_HINT`] and each names its own frame, as
-/// aarch64's contiguous hint does.
+/// aarch64's contiguous hint does. With [`napot::select`] on instead, the run
+/// is riscv64's Svnapot: sixteen identical words that name the run's base.
 pub static CONTIG_RUN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 /// The shim's contiguous-run bit: PTE bit 9, the upper RSW bit, which nothing
 /// else in this shim writes.
@@ -148,6 +153,9 @@ pub const CONTIG_HINT: u64 = 1 << 9;
 /// between a walker's load of it and its compare-and-swap. Copied out of the
 /// lock before the call.
 pub static CONTIG_PROBE_HOOK: std::sync::Mutex<Option<fn(u64)>> = std::sync::Mutex::new(None);
+
+/// Called by `pte_make_leaf` with `(pa, level)` when set: lets a test change a page-table word between a rewrite's load of it and its store, the way the MMU or another thread does. Copied out of the lock before the call.
+pub static MAKE_LEAF_HOOK: std::sync::Mutex<Option<fn(usize, usize)>> = std::sync::Mutex::new(None);
 
 /// Called by `tlb_shootdown` with `(root_phys, va, len)` before it counts,
 /// when set: lets a test look at the page table at the instant the real
@@ -192,7 +200,11 @@ impl Mmu for Arch {
         mmu::Pte::new(pa, mmu::PteFlags::VALID).0
     }
 
-    fn pte_make_leaf(&self, pa: usize, perms: PagePerms, _level: usize) -> Result<u64, MmuError> {
+    fn pte_make_leaf(&self, pa: usize, perms: PagePerms, level: usize) -> Result<u64, MmuError> {
+        let probe = *MAKE_LEAF_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(f) = probe {
+            f(pa, level);
+        }
         if pa & (Self::PAGE_SIZE - 1) != 0 { return Err(MmuError::NotAligned); }
         Ok(mmu::Pte::new(pa, leaf_flags(perms)).0)
     }
@@ -222,6 +234,13 @@ impl Mmu for Arch {
         if run_pa & (run * Self::PAGE_SIZE - 1) != 0 {
             return Err(MmuError::NotAligned);
         }
+        if napot::on() {
+            if run != napot::NAPOT_PAGES {
+                return Err(MmuError::UnrepresentablePerms);
+            }
+            self.pte_make_leaf(run_pa, perms, 0)?;
+            return Ok(napot::make_64k(run_pa, leaf_flags(perms)));
+        }
         Ok(self.pte_make_leaf(run_pa + index * Self::PAGE_SIZE, perms, 0)? | CONTIG_HINT)
     }
 
@@ -230,11 +249,18 @@ impl Mmu for Arch {
         if let Some(f) = probe {
             f(word);
         }
-        mmu::Pte(word).is_valid() && word & CONTIG_HINT != 0
+        mmu::Pte(word).is_valid() && (word & CONTIG_HINT != 0 || napot::is_napot(word))
     }
 
-    fn pte_contig_member(&self, word: u64, _index: usize) -> u64 {
+    fn pte_contig_member(&self, word: u64, index: usize) -> u64 {
+        if napot::is_napot(word) {
+            return napot::member(word, index);
+        }
         word & !CONTIG_HINT
+    }
+
+    fn pte_leaf0_span(&self, word: u64) -> usize {
+        if napot::is_napot(word) { napot::NAPOT_SIZE } else { Self::PAGE_SIZE }
     }
 
     fn pte_is_cow(&self, word: u64) -> bool {
@@ -275,9 +301,13 @@ impl Mmu for Arch {
         }
         0
     }
-    fn root_holders(&self, root_phys: usize) -> usize {
+    fn root_holders(&self, root_phys: usize) -> azos_arch_api::CpuMask {
         use core::sync::atomic::Ordering;
-        if root_phys != 0 && LIVE_ROOT.load(Ordering::SeqCst) == root_phys { 1 << 2 } else { 0 }
+        let mut m = azos_arch_api::CpuMask::EMPTY;
+        if root_phys != 0 && LIVE_ROOT.load(Ordering::SeqCst) == root_phys {
+            m.set(2);
+        }
+        m
     }
 }
 
@@ -379,6 +409,7 @@ impl azos_arch_api::ArchPlatform for Arch {
     }
     fn user_root_word(&self, root_phys: usize, asid: u16) -> usize { mmu::make_satp(root_phys, asid) }
     fn install_user_root_local(&self, _word: usize) {}
+    fn leave_user_root_local(&self, _word: usize, _published: usize) {}
     const KERNEL_PHYS_TO_VIRT_OFFSET: usize = 0;
     const KERNEL_IMAGE_OFFSET: usize = 0;
     fn image_is_separate(&self) -> bool { false }
@@ -393,6 +424,7 @@ impl azos_arch_api::ArchPlatform for Arch {
     fn tlb_return(&self, _cpu: usize, _word: usize) {}
     fn cpu_stop_available(&self, _cpu: usize) -> bool { false }
     unsafe fn cpu_stop_current(&self) -> isize { -1 }
+    unsafe fn restart_stack(&self, _top: usize, _f: extern "C" fn() -> !) -> ! { unreachable!("no task has a kernel stack here") }
     fn cpu_stop_resumed(&self, _r: isize) -> bool { false }
     fn cpu_confirm_stopped(&self, _cpu: usize) -> bool { false }
     fn irq_token_enabled(&self, token: u64) -> bool { token != 0 }

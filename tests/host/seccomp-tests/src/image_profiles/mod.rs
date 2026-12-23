@@ -10,7 +10,7 @@
 //! DERIVES each binary's syscall set from the real sources, on every run, and
 //! holds the rows to it:
 //!
-//!  * Rust binaries: every `sys::NAME(..)` / `azos_libsys::NAME(..)` call,
+//!  * Rust binaries: every `sys::NAME(..)` / `azos_libsys::NAME(..)` / `azos_lx_sys::NAME(..)` call,
 //!    followed through libsys's own fn bodies transitively to the `SYS_*`
 //!    constants they issue, plus every raw `asm!` `ecall` the binary writes
 //!    out (`in("a7") <literal | SYS_* | local const | fn parameter>`).

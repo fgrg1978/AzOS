@@ -15,7 +15,7 @@ struct Window {
     rx: Run,
 }
 
-static mut LOADED: Option<Window> = None;
+static LOADED: azos_sync::SpinLock<Option<Window>> = azos_sync::SpinLock::new(None);
 static PUBLISHED: AtomicBool = AtomicBool::new(false);
 static MAPS: AtomicUsize = AtomicUsize::new(0);
 
@@ -30,8 +30,7 @@ pub fn publish(digest: [u8; 32], file: SysImageFile, window: &[u8]) -> bool {
         return false;
     };
     let img = SysImage { digest, base: file.base as u64, len: file.len as u32 };
-    // SAFETY: written once, before the Release store that makes it readable.
-    unsafe { *core::ptr::addr_of_mut!(LOADED) = Some(Window { img, file, ro, rx }) };
+    *LOADED.lock_irqsave() = Some(Window { img, file, ro, rx });
     PUBLISHED.store(true, Ordering::Release);
     true
 }
@@ -51,8 +50,7 @@ fn window() -> Option<Window> {
     if !cfg!(feature = "sysimage") || !PUBLISHED.load(Ordering::Acquire) {
         return None;
     }
-    // SAFETY: read only after the Release store of `publish`, never written again.
-    unsafe { *core::ptr::addr_of!(LOADED) }
+    *LOADED.lock_irqsave()
 }
 
 /// Map the window into `user_pt`, read-only data then text, frames shared.

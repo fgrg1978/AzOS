@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "."))
 import area_tables
 import maintainers_lint
 import unsafe_budget

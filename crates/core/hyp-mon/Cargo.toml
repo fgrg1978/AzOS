@@ -26,6 +26,8 @@ azos_hyp_api = { path = "../hyp-api" }
 azos_crypto = { path = "../crypto" }
 
 [features]
+# Grant allocation tag access to a tagged host kernel on MTE2 processors.
+host-heap-mte = []
 # One variant per gate canary: each removes exactly one mechanism so its row
 # turns red. Built by the monitor's make target (HYP_MON_FEATURES), never named
 # in a kernel cargo build.
@@ -39,6 +41,7 @@ hyp-guard-skip-canary = []
 hyp-pin-off-canary = []
 hyp-kdf-salt-canary = []
 hyp-smmu-window-canary = []
+hyp-seal-stale-dma-canary = []
 hyp-its-window-canary = []
 hyp-rd-open-canary = []
 hyp-its-skip-mapti-canary = []
@@ -48,6 +51,7 @@ hyp-secondary-s2-canary = []
 hyp-cpu-on-leak-canary = []
 hyp-pe-seq-canary = []
 hyp-pe-aff0-canary = []
+hyp-pending-ctx-canary = []
 # A bench instrument, not a canary: counts EL2 entries and reports them in `probe`. The
 # shipped monitor is built without it; the kernel's `hyp-cost-probe` boots the build with it.
 entry-count = []

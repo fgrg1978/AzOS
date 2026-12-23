@@ -5,7 +5,9 @@
 
 use azos_inspect_lib::{str_in, u64_in, Error, NodeId, Reader, Str, Value};
 
-use crate::scratch::{List, Scratch};
+use azos_abi::call_error::FsError;
+
+use crate::scratch::{self, List, Scratch};
 use crate::tree::{ARGS_MAX, MAX_COMPONENTS, MODULES_MAX};
 
 /// One row of the plan, copied out of the tree.
@@ -16,10 +18,13 @@ pub struct PlanRow {
     pub serves: Str,
     pub needs: Str,
     pub dir: Str,
+    pub path: Str,
     pub modules: Args,
     /// Row number in the topology. A wake event names the row by this.
     pub row: u32,
     pub lazy: bool,
+    /// `install = deferred`: its image may arrive later.
+    pub deferred: bool,
     /// The kernel can start it, and the module list fits.
     pub start: bool,
 }
@@ -55,14 +60,20 @@ impl Plan {
     }
 }
 
-/// Read the plan and every row's private scratch. `whole` when every listed
-/// row and scratch was kept. `note` hears of a row kept but not started, or
-/// a scratch not kept, and why.
+/// Read the plan and the scratch of every row this manager starts. `whole`
+/// when every listed row was kept and every listed scratch was whole. `note`
+/// hears of a row kept but not started, or a scratch not kept, and why.
 pub fn read(r: &Reader<'_>, plan: &mut Plan, scratch: &mut List, note: &mut dyn FnMut(&[u8], &[u8])) -> Result<(), Error> {
     (plan.n, plan.whole) = (0, false);
-    scratch.rows.fill(None);
-    let scratch_whole = read_scratch(r, scratch, note)?;
-    let Some(dir) = r.lookup("components")? else { return Ok(()) };
+    *scratch = List::EMPTY;
+    let rows_whole = read_components(r, plan, note)?;
+    plan.whole = read_scratch(r, plan, scratch, note)? && rows_whole;
+    Ok(())
+}
+
+/// Read `components/` into `plan`. Whether every listed row was kept.
+fn read_components(r: &Reader<'_>, plan: &mut Plan, note: &mut dyn FnMut(&[u8], &[u8])) -> Result<bool, Error> {
+    let Some(dir) = r.lookup("components")? else { return Ok(false) };
     let (mut listed, mut over, mut err) = (0u64, false, None);
     r.children(dir, &mut |info, v| {
         if !matches!(v, Value::Dir) || err.is_some() {
@@ -81,8 +92,7 @@ pub fn read(r: &Reader<'_>, plan: &mut Plan, scratch: &mut List, note: &mut dyn 
     if let Some(e) = err {
         return Err(e);
     }
-    plan.whole = scratch_whole && !over && u64_in(r, dir, "rows")? == Some(listed);
-    Ok(())
+    Ok(!over && u64_in(r, dir, "rows")? == Some(listed))
 }
 
 fn read_row(r: &Reader<'_>, id: NodeId, note: &mut dyn FnMut(&[u8], &[u8])) -> Result<PlanRow, Error> {
@@ -98,7 +108,8 @@ fn read_row(r: &Reader<'_>, id: NodeId, note: &mut dyn FnMut(&[u8], &[u8])) -> R
         Args::EMPTY
     });
     let lazy = u64_in(r, id, "lazy")? == Some(1);
-    Ok(PlanRow { image, restart: s("restart")?, serves: s("serves")?, needs: s("needs")?, dir: s("dir")?, modules, row, lazy, start })
+    let deferred = s("install")?.as_bytes() == b"deferred";
+    Ok(PlanRow { image, restart: s("restart")?, serves: s("serves")?, needs: s("needs")?, dir: s("dir")?, path: s("path")?, modules, row, lazy, deferred, start })
 }
 
 /// Module list of the component at `row`, or `None` when it is longer than a
@@ -125,10 +136,13 @@ fn read_modules(r: &Reader<'_>, row: NodeId) -> Result<Option<Args>, Error> {
     Ok(fits.then_some(a))
 }
 
-/// Keep every listed scratch. Returns whether all of them fit.
-fn read_scratch(r: &Reader<'_>, scratch: &mut List, note: &mut dyn FnMut(&[u8], &[u8])) -> Result<bool, Error> {
+/// Each listed scratch: the first of every row of `plan` that the kernel
+/// starts is kept, one that cannot be kept stays as a row to refuse. Returns
+/// whether every entry was whole.
+fn read_scratch(r: &Reader<'_>, plan: &Plan, scratch: &mut List, note: &mut dyn FnMut(&[u8], &[u8])) -> Result<bool, Error> {
     let Some(sd) = r.lookup("scratch")? else { return Ok(true) };
-    let (mut k, mut listed, mut kept_all, mut err) = (0usize, 0u64, true, None);
+    let (mut listed, mut whole, mut err) = (0u64, true, None);
+    let started = |image: &[u8]| plan.rows[..plan.n].iter().flatten().any(|p| p.start && p.image.as_bytes() == image);
     r.children(sd, &mut |info, v| {
         if !matches!(v, Value::Dir) || err.is_some() {
             return;
@@ -141,19 +155,52 @@ fn read_scratch(r: &Reader<'_>, scratch: &mut List, note: &mut dyn FnMut(&[u8], 
                 return;
             }
         };
-        match path.and_then(|p| Scratch::new(image.as_bytes(), p.as_bytes())).filter(|_| k < scratch.rows.len()) {
-            Some(s) => {
-                scratch.rows[k] = Some(s);
-                k += 1;
-            }
-            None => {
-                kept_all = false;
-                note(image.as_bytes(), b"scratch not kept: it is never emptied");
-            }
+        let image = image.as_bytes();
+        let kept = path.and_then(|p| Scratch::new(image, p.as_bytes()));
+        whole &= kept.is_some();
+        if kept.is_none() {
+            note(image, b"scratch not kept: it is never emptied");
+        }
+        if let Some(s) = kept.or_else(|| Scratch::unusable(image)).filter(|_| started(image)) {
+            scratch.keep(s);
         }
     })?;
     if let Some(e) = err {
         return Err(e);
     }
-    Ok(kept_all && u64_in(r, sd, "rows")? == Some(listed))
+    Ok(whole && u64_in(r, sd, "rows")? == Some(listed))
+}
+
+/// Create the directory of every listed scratch, as the view lists them, and
+/// keep none. `done` counts the entries already handled: a read that is
+/// repeated skips them. `refused` hears of each that could not be made.
+pub fn make_scratch(r: &Reader<'_>, done: &mut usize, refused: &mut dyn FnMut(&[u8], FsError)) -> Result<(), Error> {
+    let Some(sd) = r.lookup("scratch")? else { return Ok(()) };
+    let (mut at, mut err) = (0usize, None);
+    r.children(sd, &mut |info, v| {
+        if !matches!(v, Value::Dir) || err.is_some() {
+            return;
+        }
+        at += 1;
+        if at <= *done {
+            return;
+        }
+        match (str_in(r, info.id, "image"), str_in(r, info.id, "path")) {
+            (Ok(i), Ok(Some(p))) => {
+                let image = i.unwrap_or(Str::EMPTY);
+                if let Some(s) = Scratch::new(image.as_bytes(), p.as_bytes()) {
+                    if let Err(e) = scratch::create(&s) {
+                        refused(image.as_bytes(), e);
+                    }
+                }
+            }
+            (Err(e), _) | (_, Err(e)) => {
+                err = Some(e);
+                return;
+            }
+            _ => {}
+        }
+        *done = at;
+    })?;
+    err.map_or(Ok(()), Err)
 }

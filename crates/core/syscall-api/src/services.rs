@@ -71,7 +71,9 @@ pub trait SyscallServices<F> {
     fn dispatch(frame: &mut F, num: u64, entry: Self::Entry) -> i64;
     fn take_exec() -> Option<Self::Exec>;
     fn exec_enter(frame: &mut F, ctx: Self::Exec) -> u64;
-    /// The freezer's safe point: one load when no system suspend is freezing.
+    /// The work word: one load on the return. Zero means no source has work, and the return takes none of the hooks below.
+    fn work_word() -> u32;
+    /// The freezer's safe point.
     fn freeze_point();
     #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
     fn return_work_pending() -> bool;
@@ -87,6 +89,8 @@ pub trait FaultServices<F> {
     fn demand(space: Self::Space, va: u64, access: azos_abi::fault::Access) -> Demand;
     /// After COW and demand declined. `false` when the CPU keeps A in hardware or `va` has no such leaf.
     fn accessed(space: Self::Space, va: u64) -> bool;
+    /// A write fault after COW and demand declined, before [`Self::accessed`]: set the dirty state of the leaf where the CPU keeps none (`Mmu::resolve_dirty_fault`). `false` when no leaf here reads clean, or the CPU keeps the state itself.
+    fn dirty(space: Self::Space, va: u64) -> bool;
     fn cow_oom(va: u64);
     fn mm_quota(va: u64);
     fn in_null_guard(va: u64) -> bool;

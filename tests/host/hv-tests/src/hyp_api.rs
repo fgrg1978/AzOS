@@ -323,8 +323,8 @@ fn a_one_shot_call_is_latched_only_by_a_request_that_passes() {
 
 #[test]
 fn a_confidential_boot_needs_every_lock_in_force() {
-    assert_eq!(missing_invariants(INV_BOOT_LOCKED | INV_GUARDED | INV_HOST_S2), 0);
-    for bit in [INV_IMAGE_RO, INV_EL1_EXEC_TEXT_ONLY, INV_RO_DATA, INV_KERNEL_TABLES, INV_PINNED] {
+    assert_eq!(missing_invariants(INV_BOOT_LOCKED | INV_GUARDED), 0);
+    for bit in [INV_HOST_S2, INV_IMAGE_RO, INV_EL1_EXEC_TEXT_ONLY, INV_RO_DATA, INV_KERNEL_TABLES, INV_PINNED] {
         assert_eq!(missing_invariants(INV_BOOT_LOCKED & !bit), bit, "one lock absent is reported by name");
     }
     assert_eq!(missing_invariants(0), INV_BOOT_LOCKED);
@@ -412,5 +412,15 @@ fn the_vlpi_frame_of_a_gicv4_redistributor_has_no_table_pointer_the_host_may_wri
             assert!(!rd_write_refused(rd, vlpi | off, 1), "the rest of the VLPI frame at {off:#x}");
         }
         assert!(!rd_write_refused(rd, 1 << RD_FRAME_SHIFT | 0x70, 1), "the SGI frame is not the monitor's");
+    }
+}
+
+/// The kernel wipes a page it was refused, and patches text itself while nothing locked it: neither after a stale status.
+/// **Canary** `canary-dma-stale-refused`: it writes a page the monitor took.
+#[test]
+fn stale_dma_status_is_applied() {
+    assert!(applied(OK) && applied(DMA_STALE));
+    for refused in [NOT_SUPPORTED, DENIED, INVALID, EMPTY, RACED] {
+        assert!(!applied(refused), "{refused}");
     }
 }

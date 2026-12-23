@@ -12,7 +12,8 @@ use azos_decision::{Rule, Verdict};
 use std::cell::Cell;
 
 fn soft() -> Soft { Soft { mem_bytes: 1 << 20 } }
-const LIM: Limits = Limits { device_mem_bytes: 64 * 1024, period_us: 1000, domain_mem_bytes: 32 * 1024, domain_slice_us: 600 };
+const LIM: Limits = Limits { device_mem_bytes: 64 * 1024, period_us: 1000, domain_mem_bytes: 32 * 1024, domain_slice_us: 600, max_dim: DIM };
+const DIM: u32 = 64;
 
 fn matmul_job(m: u32, n: u32, k: u32) -> Job {
     let in_bytes = (m * k + k * n) as u64;
@@ -30,6 +31,22 @@ fn slots_round_trip() {
     assert_eq!(Completion::from_slot(&c.to_slot()), Some(c));
 }
 
+/// A flag bit, an eighth job word or a completion word past the fourth is refused, so a field a later version adds to either slot cannot be misread by this one.
+#[test]
+fn unknown_flag_or_word_refused() {
+    let mut j = matmul_job(2, 3, 4);
+    for bit in 0..u32::BITS {
+        j.flags = 1 << bit;
+        assert_eq!(j.check(4096, DIM), Err(JobError::BadArgument), "flag bit {bit}");
+    }
+    let s = Completion { tag: 9, code: 2, latency_us: 5, charged_us: 6 }.to_slot();
+    for word in 4..s.len() {
+        let mut t = s;
+        t[word] = 1;
+        assert_eq!(Completion::from_slot(&t), None, "completion word {word}");
+    }
+}
+
 #[test]
 fn codes_match_devif() {
     use azos_devif::outcome as o;
@@ -42,23 +59,59 @@ fn codes_match_devif() {
 #[test]
 fn job_bounds_checked() {
     let j = matmul_job(2, 2, 2);
-    assert!(j.check(4096).is_ok());
-    assert_eq!(j.check(16), Err(JobError::BadArgument), "output past the end");
+    assert!(j.check(4096, DIM).is_ok());
+    assert_eq!(j.check(16, DIM), Err(JobError::BadArgument), "output past the end");
     let mut o = j;
     o.out_off = 4;
-    assert_eq!(o.check(4096), Err(JobError::BadArgument), "misaligned");
+    assert_eq!(o.check(4096, DIM), Err(JobError::BadArgument), "misaligned");
     let mut v = j;
     v.out_off = 0;
-    assert_eq!(v.check(4096), Err(JobError::BadArgument), "overlap");
+    assert_eq!(v.check(4096, DIM), Err(JobError::BadArgument), "overlap");
     let mut w = j;
     w.in_off = u64::MAX - 7;
-    assert_eq!(w.check(4096), Err(JobError::BadArgument), "offset wraps");
+    assert_eq!(w.check(4096, DIM), Err(JobError::BadArgument), "offset wraps");
     let mut z = j;
     z.k = 0;
-    assert_eq!(z.check(4096), Err(JobError::BadArgument), "empty dimension");
+    assert_eq!(z.check(4096, DIM), Err(JobError::BadArgument), "empty dimension");
     let mut u = j;
     u.op = azos_accel::class::reserved::QPU_OP_BASE;
-    assert_eq!(u.check(4096), Err(JobError::Unsupported), "quantum ops are reserved, not run");
+    assert_eq!(u.check(4096, DIM), Err(JobError::Unsupported), "quantum ops are reserved, not run");
+}
+
+/// The largest dimensions a slot can carry, with no limit on them: each product that leaves 64 bits is refused, not computed.
+#[test]
+fn maximal_sizes_refused() {
+    let top = u32::MAX;
+    let job = |op, m, n, k| Job { op, m, n, k, ..matmul_job(1, 1, 1) };
+    let refused = Err(JobError::BadArgument);
+    assert_eq!(job(op::MATMUL_I8, top, top, top).check(u64::MAX, top), refused, "both extents wrap");
+    assert_eq!(job(op::MATMUL_I8, top, top, 1).check(u64::MAX, top), refused, "only the output wraps");
+    assert_eq!(job(op::MATMUL_I8, 1 << 31, 1 << 31, 1).check(u64::MAX, top), refused, "the output wraps to 0");
+    assert_eq!(job(op::MATMUL_I8, top, 1, top).check(4096, top), refused, "past the arena");
+    assert_eq!(job(op::CONV1D_I8, top, 1, 1).check(4096, top), refused, "past the arena");
+    assert_eq!(job(op::CONV1D_I8, top, top, top).check(u64::MAX, top), refused, "a convolution has n = 1");
+}
+
+/// The limit is the configuration's: at it a job is served, one above it is not, whichever dimension is large.
+#[test]
+fn dimension_limit() {
+    let at = |m, n, k| matmul_job(m, n, k).check(1 << 20, DIM);
+    assert!(at(DIM, DIM, DIM).is_ok());
+    for (m, n, k) in [(DIM + 1, 1, 1), (1, DIM + 1, 1), (1, 1, DIM + 1)] {
+        assert_eq!(at(m, n, k), Err(JobError::BadArgument), "{m} x {n} x {k}");
+    }
+}
+
+/// Bytes past `u64` beside what the Domain holds: refused by its cap.
+#[test]
+fn maximal_reservation_refused() {
+    let mut l: Ledger<2> = Ledger::new(backend_id::SOFT, LIM);
+    let _a = l.admit(&Request { domain: 1, mem_bytes: 1024, slice_us: 1 }).unwrap();
+    let r = l.admit(&Request { domain: 1, mem_bytes: u64::MAX, slice_us: 0 }).unwrap_err();
+    assert_eq!((r.reason, r.free), (reason::DOMAIN_MEMORY, 31 * 1024));
+    let r = l.admit(&Request { domain: 1, mem_bytes: 0, slice_us: u32::MAX }).unwrap_err();
+    assert_eq!((r.reason, r.free), (reason::DOMAIN_TIME, 599));
+    assert_eq!(l.free(), (63 * 1024, 999), "a refusal reserves nothing");
 }
 
 #[test]
@@ -155,7 +208,7 @@ fn matmul_matches_the_reference() {
     let (a, b) = ([1i8, -2, 3, 4, 5, -6], [7i8, 8, -9, 10, 11, 12]);
     let mut arena = arena_with(&j, &a, &b);
     let mut slice = Slice::new(1000, 1000);
-    let c = serve_one(&mut soft(), &mut slice, &mut arena, &j.to_slot(), clock(1000));
+    let c = serve_one(&mut soft(), &mut slice, DIM, &mut arena, &j.to_slot(), clock(1000));
     assert_eq!((c.tag, c.code), (7, code::OK));
     let mut want = Vec::new();
     for i in 0..2 {
@@ -172,7 +225,7 @@ fn matmul_accumulates_wide() {
     let j = matmul_job(1, 1, k);
     let a = vec![127i8; k as usize];
     let mut arena = arena_with(&j, &a, &a);
-    let c = serve_one(&mut soft(), &mut Slice::new(1000, 1000), &mut arena, &j.to_slot(), clock(1000));
+    let c = serve_one(&mut soft(), &mut Slice::new(1000, 1000), DIM, &mut arena, &j.to_slot(), clock(1000));
     assert_eq!(c.code, code::OK);
     assert_eq!(out_i32(&arena, &j, 1), vec![127 * 127 * 64]);
 }
@@ -182,7 +235,7 @@ fn conv1d_matches_the_reference() {
     let j = Job { op: op::CONV1D_I8, m: 6, n: 1, k: 3, out_off: 16, ..matmul_job(1, 1, 1) };
     let (x, w) = ([1i8, 2, 3, 4, 5, 6], [1i8, 0, -1]);
     let mut arena = arena_with(&j, &x, &w);
-    let c = serve_one(&mut soft(), &mut Slice::new(1000, 1000), &mut arena, &j.to_slot(), clock(1000));
+    let c = serve_one(&mut soft(), &mut Slice::new(1000, 1000), DIM, &mut arena, &j.to_slot(), clock(1000));
     assert_eq!(c.code, code::OK);
     assert_eq!(out_i32(&arena, &j, 4), vec![-2, -2, -2, -2]);
 }
@@ -192,11 +245,11 @@ fn refused_before_device_runs() {
     let mut j = matmul_job(2, 2, 2);
     j.deadline_ns = 500_000;
     let mut arena = arena_with(&j, &[1; 4], &[1; 4]);
-    let c = serve_one(&mut soft(), &mut Slice::new(1000, 1000), &mut arena, &j.to_slot(), clock(1000));
+    let c = serve_one(&mut soft(), &mut Slice::new(1000, 1000), DIM, &mut arena, &j.to_slot(), clock(1000));
     assert_eq!(c.code, code::REFUSED);
     j.deadline_ns = 0;
     j.wcet_us = 2000;
-    let c = serve_one(&mut soft(), &mut Slice::new(1000, 1000), &mut arena, &j.to_slot(), clock(1000));
+    let c = serve_one(&mut soft(), &mut Slice::new(1000, 1000), DIM, &mut arena, &j.to_slot(), clock(1000));
     assert_eq!(c.code, code::REFUSED);
     assert!(arena[j.out_off as usize..][..16].iter().all(|&b| b == 0), "nothing ran");
 }
@@ -225,8 +278,28 @@ fn overrun_times_out() {
     let mut arena = arena_with(&j, &[1; 4], &[1; 4]);
     let mut dev = Slow(0);
     let mut slice = Slice::new(1000, 1000);
-    let c = serve_one(&mut dev, &mut slice, &mut arena, &j.to_slot(), clock(500_000));
-    assert_eq!((c.code, dev.0, c.charged_us), (code::TIMEOUT, 1, 100));
+    let c = serve_one(&mut dev, &mut slice, DIM, &mut arena, &j.to_slot(), clock(500_000));
+    assert_eq!((c.code, dev.0, c.charged_us), (code::TIMEOUT, 1, 500));
+}
+
+#[test]
+fn overrun_charged_to_domain() {
+    let j = matmul_job(2, 2, 2);
+    let mut arena = arena_with(&j, &[1; 4], &[1; 4]);
+    let mut slice = Slice::new(1000, 550);
+    let c = serve_one(&mut Slow(0), &mut slice, DIM, &mut arena, &j.to_slot(), clock(500_000));
+    assert_eq!((c.code, c.charged_us), (code::TIMEOUT, 500));
+    let next = serve_one(&mut soft(), &mut slice, DIM, &mut arena, &j.to_slot(), || 1_500_000);
+    assert_eq!(next.code, code::REFUSED, "500 us were spent in this window, 50 left cannot hold another 100");
+}
+
+#[test]
+fn job_without_wcet_refused() {
+    let j = Job { wcet_us: 0, ..matmul_job(2, 2, 2) };
+    let mut arena = arena_with(&j, &[1; 4], &[1; 4]);
+    let mut dev = Slow(0);
+    let c = serve_one(&mut dev, &mut Slice::new(1000, 1000), DIM, &mut arena, &j.to_slot(), clock(500_000));
+    assert_eq!((c.code, dev.0, c.charged_us), (code::BAD_ARGUMENT, 0, 0));
 }
 
 #[test]
@@ -234,11 +307,11 @@ fn unsupported_and_bad_slot() {
     let mut arena = vec![0u8; 4096];
     let mut j = matmul_job(2, 2, 2);
     j.op = 77;
-    let c = serve_one(&mut soft(), &mut Slice::new(1000, 1000), &mut arena, &j.to_slot(), clock(1000));
+    let c = serve_one(&mut soft(), &mut Slice::new(1000, 1000), DIM, &mut arena, &j.to_slot(), clock(1000));
     assert_eq!(c.code, code::UNSUPPORTED);
     let mut s = j.to_slot();
     s[7] = 9;
-    assert_eq!(serve_one(&mut soft(), &mut Slice::new(1000, 1000), &mut arena, &s, clock(1000)).code, code::BAD_ARGUMENT);
+    assert_eq!(serve_one(&mut soft(), &mut Slice::new(1000, 1000), DIM, &mut arena, &s, clock(1000)).code, code::BAD_ARGUMENT);
 }
 
 mod serve_tests {
@@ -306,6 +379,20 @@ mod serve_tests {
         assert_eq!(out_i32(c.arena, &j, 4), vec![1 * 5 + 2 * 7, 1 * 6 + 2 * 8, 3 * 5 + 4 * 7, 3 * 6 + 4 * 8]);
         assert!(reap(&c).is_none());
         s.detach(i, |_| {});
+    }
+
+    #[test]
+    fn oversized_job_answered() {
+        let mut s = server();
+        let c = client(1, 4096, 300);
+        s.attach(c.at, |_| {}).unwrap();
+        let good = matmul_job(2, 2, 2);
+        submit(&c, &Job { tag: 1, m: u32::MAX, n: u32::MAX, k: u32::MAX, ..good });
+        submit(&c, &Job { tag: 2, m: DIM + 1, n: 1, k: 1, out_off: 1024, ..good });
+        submit(&c, &Job { tag: 3, ..good });
+        assert_eq!(s.poll(clock(1000), |_| {}), 3);
+        let got: Vec<_> = std::iter::from_fn(|| reap(&c)).map(|d| (d.tag, d.code)).collect();
+        assert_eq!(got, vec![(1, code::BAD_ARGUMENT), (2, code::BAD_ARGUMENT), (3, code::OK)]);
     }
 
     #[test]

@@ -2,11 +2,17 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Load an ELF and hold its child off the run queues while the caller prepares it.
 
+extern crate alloc;
+
+mod buffer;
+pub use buffer::SpawnBuffer;
+pub(crate) mod stack;
+
 use crate::filter::{SyscallFilter, TaskInit};
 use crate::process::load_elf;
-use crate::process::start_seed::{write_start_seed, START_SEED_VA};
+use crate::process::start_seed::{seed_va, write_start_seed};
 use crate::scheduler::held::HeldChild;
-use azos_mm::vmm;
+use azos_mm::{uaccess, vmm};
 
 /// The creator's one-shot authority to start this image. Dropping it cancels the spawn.
 #[must_use = "release the prepared child to start it"]
@@ -23,13 +29,23 @@ pub struct SpawnPrepared {
     /// Kept with the image's frames for the next spawn of the same bytes.
     brk: u64,
     stack: usize,
+    /// Where the stack ends: the seed slot is just below it.
+    stack_top: usize,
+    relro: (usize, usize),
+    startup_pages: usize,
     linux: bool,
     /// `Some`: the child starts at the ring-3 runtime, with the program entry in its auxiliary vector.
     rt_entry: Option<u64>,
     linux_stack: bool,
+    /// Where the child has the vDSO data page: what its startup block names.
+    vdso_base: usize,
 }
 
 impl SpawnPrepared {
+    pub fn vdso_base(&self) -> usize {
+        self.vdso_base
+    }
+
     #[cfg(feature = "ktest")]
     pub fn ktest_start_args(&self) -> (u64, u64, u64) {
         (self.user_sp, self.startup, self.seed_word)
@@ -45,31 +61,11 @@ impl SpawnPrepared {
         max: usize,
         fill: &mut dyn FnMut(u64, &mut [u8]) -> Option<usize>,
     ) -> bool {
-        // The most `SYS_SPAWN_EX` lays out. On the syscall's kernel stack, under the request's own copies.
-        const MAX: usize = 2304;
-        if max > MAX {
+        let Some(base) = (seed_va(self.stack_top) as u64).checked_sub(max as u64).map(|p| p & !15) else { return false };
+        let Some(mut buf) = SpawnBuffer::new(max) else { return false };
+        let Some(n) = fill(base, &mut buf).filter(|&n| n <= max) else { return false };
+        if !self.make_stack_room(base.saturating_sub(16)) || uaccess::copy_to_unpublished(self.user_pt, base as usize, &buf[..n]).is_none() {
             return false;
-        }
-        let mut buf = [0u8; MAX];
-        let base = (START_SEED_VA as u64 - max as u64) & !15;
-        let Some(n) = fill(base, &mut buf[..max]).filter(|&n| n <= max) else { return false };
-        let mut done = 0usize;
-        while done < n {
-            let va = base as usize + done;
-            let Some(pa) = vmm::translate(self.user_pt, va) else { return false };
-            let in_page = azos_arch::PAGE_SIZE - (va & (azos_arch::PAGE_SIZE - 1));
-            let chunk = in_page.min(n - done);
-            // SAFETY: `pa` is a frame of the child's eagerly mapped stack,
-            // reached through the kernel's own mapping of it; the child has
-            // run no instruction yet, so nothing else writes it.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    buf[done..].as_ptr(),
-                    azos_mm::addr::phys_to_virt(pa) as *mut u8,
-                    chunk,
-                );
-            }
-            done += chunk;
         }
         self.startup = base;
         self.user_sp = (base - 16) & !15;
@@ -78,6 +74,10 @@ impl SpawnPrepared {
 }
 
 impl SpawnPrepared {
+    fn make_stack_room(&mut self, sp: u64) -> bool {
+        stack::make_stack_room(self.tid(), self.user_pt, self.stack_top, self.stack, &mut self.startup_pages, sp)
+    }
+
     pub fn is_linux(&self) -> bool {
         azos_limits::PERSONALITY_LINUX && self.linux
     }
@@ -109,8 +109,12 @@ impl SpawnPrepared {
         envc: usize,
         random: &[u8; 16],
     ) -> bool {
-        // On the syscall's kernel stack. Below a startup block when one was written. `a1` still names that block.
-        let top = if self.startup != 0 { self.user_sp } else { crate::process::USER_STACK_TOP as u64 };
+        // Hosted images keep their native startup block above the Linux stack.
+        let top = if self.startup != 0 { self.user_sp } else { self.stack_top as u64 };
+        let Some(bytes) = argv.len().checked_add(env.len()) else { return false };
+        let Some(size) = azos_image::initial_stack_size(argc, envc, bytes) else { return false };
+        let Some(base) = linux_stack_base(top, size) else { return false };
+        if !self.make_stack_room(base) { return false; }
         let Some(sp) = write_linux_stack_into(self.user_pt, &self.aux, top, argv, argc, env, envc, random) else {
             return false;
         };
@@ -133,29 +137,16 @@ pub fn write_linux_stack_into(
     envc: usize,
     random: &[u8; 16],
 ) -> Option<u64> {
-    // On the calling syscall's kernel stack.
-    const MAX: usize = 2048 + 1024;
-    let mut buf = [0u8; MAX];
-    let base = (top - 16 - MAX as u64) & !15;
+    let size = azos_image::initial_stack_size(argc, envc, argv.len().checked_add(env.len())?)?;
+    let base = linux_stack_base(top, size)?;
+    let mut buf = SpawnBuffer::new(size)?;
     let sp = azos_image::layout_initial_stack(&mut buf, base, argv, argc, env, envc, random, aux)?;
-    let mut done = (sp - base) as usize;
-    while done < MAX {
-        let va = base as usize + done;
-        let pa = vmm::translate(user_pt, va)?;
-        let in_page = azos_arch::PAGE_SIZE - (va & (azos_arch::PAGE_SIZE - 1));
-        let chunk = in_page.min(MAX - done);
-        // SAFETY: a frame of the eagerly mapped stack of an address space no
-        // task runs on yet, reached through the kernel's own mapping of RAM.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                buf[done..].as_ptr(),
-                azos_mm::addr::phys_to_virt(pa) as *mut u8,
-                chunk,
-            );
-        }
-        done += chunk;
-    }
+    uaccess::copy_to_unpublished(user_pt, sp as usize, &buf[(sp - base) as usize..])?;
     Some(sp)
+}
+
+pub(crate) fn linux_stack_base(top: u64, size: usize) -> Option<u64> {
+    Some(top.checked_sub(16)?.checked_sub(size as u64)? & !15)
 }
 
 /// Stop the child before it runs a user instruction. The exit path releases what it was given.
@@ -165,8 +156,8 @@ pub fn spawn_abort(mut child: SpawnPrepared) -> bool {
 
 pub enum ElfImage<'a> {
     Bytes(&'a [u8]),
-    /// `fill` copies the segments and checks they hash to the digest the spawn was planned by.
-    Streamed { hdr: &'a [u8], len: usize, fill: &'a mut dyn FnMut(usize) -> bool },
+    /// `fill(user_pt, aslr_delta)` copies the segments and checks they hash to the digest the spawn was planned by.
+    Streamed { hdr: &'a [u8], len: usize, digest: &'a [u8; 32], fill: &'a mut dyn FnMut(usize, usize) -> bool },
     /// Frames kept from an earlier spawn of the same bytes.
     Cached { pages: &'a azos_mm::image_frames::ImagePages, kept: KeptImage },
 }
@@ -179,17 +170,22 @@ pub(crate) fn kept_aux(kept: &KeptImage) -> azos_image::ImageAux {
 }
 
 /// Before anything writes into the child: the pages are still what the loader made of the verified bytes.
-/// Executable frames by reference, other pages as copies. `None` past `max_frames`.
+/// Executable frames by reference, other pages as copies. `None` past `max_frames`, and under `USER_ASLR`: a kept
+/// image is mapped at its linked address.
 pub fn capture_image(
     child: &SpawnPrepared,
     hdr: &[u8],
     max_frames: u32,
 ) -> Option<(azos_mm::image_frames::ImagePages, KeptImage)> {
-    let (lo, hi) = crate::process::image_page_range(hdr)?;
+    if crate::aslr_draw::STEP_BYTES != 0 {
+        return None;
+    }
+    let (lo, hi) = crate::process::image_page_range(hdr, 0)?;
     let pages = azos_mm::image_frames::capture(child.user_pt, lo, hi, max_frames)?;
     let a = child.aux;
     Some((pages, KeptImage {
-        entry: child.entry, brk: child.brk, stack: child.stack, aux: [a.phdr, a.phent, a.phnum, a.entry, a.pagesz],
+        entry: child.entry, brk: child.brk, stack: child.stack, relro: child.relro,
+        aux: [a.phdr, a.phent, a.phnum, a.entry, a.pagesz],
     }))
 }
 
@@ -198,6 +194,10 @@ pub enum SpawnError {
     BadImage,
     /// Built for an ABI this kernel does not serve.
     Abi,
+    /// A native image asks for a dynamic linker.
+    Interp,
+    /// A foreign image asks for a dynamic linker.
+    ForeignInterp,
     NoTask,
     OverBudget,
     Instances,
@@ -208,6 +208,8 @@ impl From<crate::process::LoadError> for SpawnError {
     fn from(e: crate::process::LoadError) -> Self {
         match e {
             crate::process::LoadError::Abi(_) => SpawnError::Abi,
+            crate::process::LoadError::Interp => SpawnError::Interp,
+            crate::process::LoadError::ForeignInterp => SpawnError::ForeignInterp,
             crate::process::LoadError::Image => SpawnError::BadImage,
         }
     }
@@ -215,7 +217,10 @@ impl From<crate::process::LoadError> for SpawnError {
 
 /// `sched` is `(priority, class_raw)`. `None` is the scheduler default.
 /// `affinity` is the initial pin, or -1. Admission may set the final pin before release.
+/// `startup_block`: the caller writes the child's startup block ([`SpawnPrepared::write_startup`],
+/// naming [`SpawnPrepared::vdso_base`]) before it releases it; only then may a native child's vDSO move.
 /// The ASID `load_elf` took is not returned: `alloc_asid` is a counter with no release.
+#[allow(clippy::too_many_arguments, reason = "one parameter per spawn input")]
 pub fn spawn_prepare(
     elf: ElfImage<'_>,
     filter: SyscallFilter,
@@ -225,14 +230,12 @@ pub fn spawn_prepare(
     personality: azos_abi::personality::PersonalityId,
     hosted: bool,
     affinity: i8,
+    startup_block: bool,
 ) -> Result<SpawnPrepared, SpawnError> {
     let linux = personality == azos_abi::personality::PersonalityId::LINUX;
     // Refused on an ISA whose Linux ABI the in-kernel table cannot translate, unless the ring-3 runtime hosts it.
     #[cfg(feature = "personality-linux")]
-    let (lx_runs, lx_native) = {
-        let n = azos_linux_abi::Arch::native();
-        (azos_linux_abi::linux_task_runs(azos_limits::PERSONALITY_LINUX, azos_limits::PERSONALITY_LINUX_RUNTIME, n), n.is_some())
-    };
+    let crate::linux_hooks::LinuxRuns { runs: lx_runs, in_kernel_table: lx_native } = crate::linux_hooks::runs();
     #[cfg(not(feature = "personality-linux"))]
     let (lx_runs, lx_native) = (false, false);
     if linux && !lx_runs {
@@ -251,32 +254,37 @@ pub fn spawn_prepare(
         return Err(SpawnError::BadImage);
     }
     // Unused unless the row makes the child a Linux task.
-    let aux_of = |hdr: &[u8]| {
+    let aux_of = |hdr: &[u8], delta: usize| {
         if !azos_limits::PERSONALITY_LINUX {
             return Default::default();
         }
-        azos_image::image_aux(hdr, azos_arch::PAGE_SIZE as u64).unwrap_or_default()
+        crate::process::image_aux_of(hdr, delta)
     };
     let (mut ctx, aux) = match elf {
-        ElfImage::Bytes(b) => (load_elf(b).map_err(SpawnError::from)?, aux_of(b)),
-        ElfImage::Streamed { hdr, len, fill } => {
-            let ctx = crate::process::load_elf_hdr(hdr, len).map_err(SpawnError::from)?;
-            if !fill(ctx.user_pt as usize) {
+        ElfImage::Bytes(b) => {
+            let ctx = load_elf(b).map_err(SpawnError::from)?;
+            let aux = aux_of(b, ctx.aslr_delta);
+            (ctx, aux)
+        }
+        ElfImage::Streamed { hdr, len, digest, fill } => {
+            let ctx = crate::process::load_elf_hdr(hdr, len, digest).map_err(SpawnError::from)?;
+            if !fill(ctx.user_pt as usize, ctx.aslr_delta) {
                 vmm::destroy_user_pagetable(ctx.user_pt as usize);
                 return Err(SpawnError::BadImage);
             }
             crate::process::sync_loaded_text(&ctx, hdr);
-            (ctx, aux_of(hdr))
+            let aux = aux_of(hdr, ctx.aslr_delta);
+            (ctx, aux)
         }
         ElfImage::Cached { pages, kept } => (
-            crate::process::load_elf_cached(pages, kept.entry, kept.brk, kept.stack).ok_or(SpawnError::BadImage)?,
+            crate::process::load_elf_cached(pages, kept.entry, kept.brk, kept.stack, kept.relro).ok_or(SpawnError::BadImage)?,
             kept_aux(&kept),
         ),
     };
     let user_pt = ctx.user_pt as usize;
     let seed_word = if linux {
         0
-    } else if let Some(word) = write_start_seed(user_pt) {
+    } else if let Some(word) = write_start_seed(user_pt, ctx.areas.stack_top) {
         word
     } else {
         vmm::destroy_user_pagetable(user_pt);
@@ -310,7 +318,22 @@ pub fn spawn_prepare(
         vmm::destroy_user_pagetable(user_pt);
         return Err(SpawnError::NoMemory);
     };
-    ctx.frames = ctx.frames.saturating_add(crate::process::map_vdso(space));
+    if !crate::process::seal_relro(space, &ctx) {
+        azos_records::kwarn!("[SPAWN] REFUSED: {} -- its RELRO range could not be sealed", name);
+        azos_mm::aspace::destroy(space);
+        return Err(SpawnError::BadImage);
+    }
+    // A native child finds its vDSO through its startup block, so it moves only when the caller writes one.
+    let vdso_base = if startup_block && !linux {
+        crate::aslr_draw::vdso_base_for(user_pt)
+    } else {
+        azos_abi::vdso::VDSO_USER_BASE
+    };
+    let Some(built) = crate::process::map_vdso(space, vdso_base) else {
+        azos_mm::aspace::destroy(space);
+        return Err(SpawnError::BadImage);
+    };
+    ctx.frames = ctx.frames.saturating_add(built);
     let mut aux = aux;
     if linux {
         let (with, built) = crate::linux_vdso::with_vdso(user_pt, &aux);
@@ -368,10 +391,17 @@ pub fn spawn_prepare(
     let idx = held.slot();
 
     // Published on the slot from here: the child's exit owns the teardown.
-    crate::scheduler::set_task_user_info(idx, ctx.satp, Some(space), ctx.brk, 0);
+    crate::scheduler::set_task_user_info(idx, ctx.satp, Some(space), ctx.brk, ctx.areas.mmap_low);
     // PAC keys reach the hart when the child consumes its hand-off.
     crate::pac::draw(idx);
-    let _ = crate::scheduler::set_task_mem(idx, mem.limit, mem.ceiling, mem.locked, ctx.frames);
+    if let Err(why) = crate::scheduler::set_task_mem(idx, mem.limit, mem.ceiling, mem.locked, ctx.frames) {
+        // Dropping `held` cancels the child, whose exit frees the space; the row is not yet on its slot.
+        crate::scheduler::row_release(mem.row);
+        return Err(match why {
+            crate::scheduler::MemRefusal::OverBudget => SpawnError::OverBudget,
+            crate::scheduler::MemRefusal::NoTask => SpawnError::NoTask,
+        });
+    }
     crate::scheduler::set_task_kmem_kib(idx, mem.kmem_kib);
     crate::scheduler::set_task_partition(idx, mem.partition);
     crate::scheduler::set_task_mem_row(idx, mem.row);
@@ -386,10 +416,14 @@ pub fn spawn_prepare(
         seed_word,
         aux,
         brk: ctx.brk,
+        relro: ctx.relro,
         stack: ctx.stack,
+        stack_top: ctx.areas.stack_top,
+        startup_pages: 0,
         linux,
         rt_entry,
         linux_stack: false,
+        vdso_base,
     })
 }
 

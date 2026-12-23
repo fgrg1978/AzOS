@@ -3,3 +3,4 @@
 # Runtime hooks defined in files of this area (tools/lint/hooks_lint.py).
 arch/api/src/lat.rs	NEW_MAX_HOOK	-	const	latency instrumentation, no contract: a debug probe, not a layer seam
 arch/api/src/lat.rs	set_new_max_hook	kernel/src/main.rs	const	latency instrumentation, no contract: a debug probe, not a layer seam
+arch/api/src/power_refused.rs	POWER_OFF_REFUSED	-	const	a power-off the firmware refused: the kernel's watchdog, below the arch contract

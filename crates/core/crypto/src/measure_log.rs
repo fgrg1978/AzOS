@@ -28,6 +28,10 @@ impl<const N: usize> Log<N> {
 
     /// `false` when the log is sealed or full; either way the log stays lost for good.
     pub fn push(&mut self, event: MeasureEvent) -> bool {
+        #[cfg(feature = "measure-dma-skipped-canary")]
+        if event.stage == crate::measure::STAGE_DMA {
+            return true;
+        }
         if self.sealed {
             self.lost = true;
             return false;

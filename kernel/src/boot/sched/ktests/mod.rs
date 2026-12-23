@@ -7,8 +7,27 @@ mod unswitched;
 mod hotplug;
 mod timer_record;
 mod pi_boost;
+mod slot_pool;
+mod stack_restart;
 mod fair_tree;
+mod resv_balance;
+mod fair_wake;
+mod domain_runnable;
+mod cpu_pressure;
+mod async_lend;
+mod port_lend;
+mod slice_timer;
+mod steady;
+mod doorbell;
+mod idle_word;
+mod wake_place;
+mod qos_slice;
+mod domain_share;
+mod domain_cap;
+#[cfg(feature = "energy")]
+mod asym_eas;
 mod percpu_accessor;
+mod wake_counts;
 // arch-only: TPIDR_EL0 is aarch64's EL0-writable thread pointer (see tpidr.rs).
 #[cfg(target_arch = "aarch64")]
 mod tpidr;

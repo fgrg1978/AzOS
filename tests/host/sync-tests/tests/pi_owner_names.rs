@@ -74,17 +74,23 @@ impl PiBucket for Word<'_> {
         }
         Ok(seen)
     }
-    fn owner_task(&self, name: u32) -> Option<TaskId> {
+    fn owner_task(&self, name: PiName) -> Option<TaskId> {
         match self.words {
             Words::Native => self.names.resolve_native(self.me, name),
             Words::Foreign => self.names.resolve_foreign(self.me, name),
         }
     }
-    fn name_of(&self, t: TaskId) -> Option<u32> {
+    fn name_of(&self, t: TaskId) -> Option<PiName> {
         match self.words {
             Words::Native => self.names.native_of(t),
             Words::Foreign => self.names.foreign_of(t),
         }
+    }
+    fn robust(&self) -> bool {
+        matches!(self.words, Words::Native)
+    }
+    fn owner_ended(&self, name: PiName) -> bool {
+        self.robust() && self.names.ended(self.me, name)
     }
     fn no_owner(&self) -> i32 {
         match self.words {
@@ -108,6 +114,11 @@ fn at_base(t: TaskId) -> bool {
 
 fn word(names: &ThreadNames, words: Words, w: u32) -> Word<'_> {
     Word { names, words, me: 0, word: w, slot: 0 }
+}
+
+/// A name as the program writes it.
+fn written(raw: u32) -> PiName {
+    PiName::new(raw).expect("a name fits the owner field")
 }
 
 /// Process A: first thread 1 (urgent), members 2 and 3 in entries 0 and 1.
@@ -138,7 +149,7 @@ fn a_forged_name_of_another_process_boosts_nothing() {
     }
     let _g = setup();
     let n = two_processes();
-    let foreign = n.native_of(7).expect("B's third member has a name");
+    let foreign = n.native_of(7).expect("B's third member has a name").raw();
     let mut w = word(&n, Words::Native, foreign);
     let step = PI_FUTEX.lock_pi_prepare(w.by(URGENT), URGENT, false);
     if let LockPiStep::Block(p) = step {
@@ -152,7 +163,9 @@ fn a_forged_name_of_another_process_boosts_nothing() {
 }
 
 /// A slot whose thread left and that another thread took since: the old name
-/// gives nobody, so the new thread in the slot is not boosted.
+/// gives nobody, so the new thread in the slot is not boosted. The old name
+/// was issued, so its word is an ended owner's ([`ended_owner_word_is_marked`]);
+/// a name never issued is stale.
 ///
 /// **Canary.** `pi-name-no-generation-canary` (the generation not checked):
 /// the slot's new thread is taken as the owner and boosted.
@@ -168,7 +181,10 @@ fn a_stale_slot_boosts_nothing() {
     assert_eq!(n.native_of(2), None, "a member that left writes no name");
     let new = n.join(0, 0, 8).expect("the slot is taken again");
     assert_ne!(old, new, "the same slot, another generation");
-    for name in [old, 0x1F, FIRST + 1, 0x3FFF_FFFF] {
+    let mut w = word(&n, Words::Native, old.raw());
+    assert!(matches!(PI_FUTEX.lock_pi_prepare(w.by(URGENT), URGENT, false), LockPiStep::Acquired));
+    assert!(at_base(8), "the slot's new thread was boosted");
+    for name in [0x1F, 0x3FFF_FFFF] {
         let mut w = word(&n, Words::Native, name);
         let step = PI_FUTEX.lock_pi_prepare(w.by(URGENT), URGENT, false);
         if let LockPiStep::Block(p) = step {
@@ -178,6 +194,151 @@ fn a_stale_slot_boosts_nothing() {
         assert!(matches!(step, LockPiStep::Err(e) if e == -NAME_STALE), "{name:#x}");
         assert!(at_base(8));
         assert_eq!(w.slot, 0);
+    }
+}
+
+/// A name the caller's process never issued is stale, whatever its slot or
+/// generation says: `(gen 2, slot 1)` when slot 1 had one occupant, a slot no
+/// member took, and a live thread of another process. A name it issued whose
+/// thread left is an ended owner's.
+///
+/// **Canary.** `ThreadNames::ended` reading the generation against a counter
+/// of all slots: the first two names read as an ended owner's and the locker
+/// is handed the word with `FUTEX_OWNER_DIED`.
+#[test]
+fn never_issued_name_is_stale() {
+    if !ON {
+        return;
+    }
+    let _g = setup();
+    let n = two_processes();
+    let b_third = n.native_of(7).expect("B's third member");
+    let issued = n.native_of(2).expect("A's first member");
+    n.leave(0, 0);
+    for name in [native_name(1, 2), native_name(2, 2), native_name(3, 1), native_name(15, 1), Some(b_third)] {
+        let name = name.expect("a well-formed name").raw();
+        let mut w = word(&n, Words::Native, name);
+        let step = PI_FUTEX.lock_pi_prepare(w.by(URGENT), URGENT, false);
+        assert!(matches!(step, LockPiStep::Err(e) if e == -NAME_STALE), "{name:#x} was never issued to process A");
+        assert_eq!(w.word, name, "the word is left as it was");
+    }
+    let mut w = word(&n, Words::Native, issued.raw());
+    assert!(matches!(PI_FUTEX.lock_pi_prepare(w.by(URGENT), URGENT, false), LockPiStep::Acquired), "issued, and its thread left");
+    assert_eq!(w.word, FIRST.raw() | FUTEX_OWNER_DIED);
+}
+
+/// What process A learns about a name does not depend on what process B's
+/// threads do: B's thread holding the name, or leaving, changes no answer.
+///
+/// **Canary.** `ThreadNames::ended` walking every process's rows: B's live
+/// thread makes an ended name of A read as held, and B's leaving makes a name
+/// A never issued read as ended.
+#[test]
+fn ended_ignores_other_processes() {
+    if !ON {
+        return;
+    }
+    let n = two_processes();
+    let a_second = n.native_of(3).expect("A's second member");
+    assert_eq!(n.native_of(6), Some(a_second), "B's second member has the same name");
+    let b_third = n.native_of(7).expect("B's third member");
+    n.leave(0, 1);
+    assert!(n.ended(1, a_second), "A's member left and B's thread of the same name is live");
+    assert!(!n.ended(1, b_third), "a name of B's live thread");
+    n.leave(1, 2);
+    assert!(!n.ended(1, b_third), "B's thread left: A still never issued the name");
+    assert!(n.ended(4, b_third), "B issued it and it ended");
+    assert!(!n.ended(2, n.native_of(2).unwrap()), "a live thread of A holds its name");
+}
+
+/// A process that went back to one thread still knows every name it issued,
+/// and a new group of it issues the next generations; the next process in the
+/// task slot knows none.
+///
+/// **Canary.** `ThreadNames::dissolve` clearing the issued generations: the
+/// ended member's word answers stale once its process is alone.
+#[test]
+fn lone_process_keeps_names() {
+    if !ON {
+        return;
+    }
+    let n = ThreadNames::new();
+    n.form(0, 1);
+    let first = n.join(0, 0, 2).expect("a name");
+    n.leave(0, 0);
+    n.dissolve(0);
+    assert!(n.ended(1, first), "the member's word, with its process alone");
+    assert!(!n.ended(1, native_name(1, 2).unwrap()), "a name no thread of the process had");
+    n.form(3, 1);
+    let again = n.join(3, 0, 5).expect("a name");
+    assert_eq!(Some(again), native_name(1, 2), "the slot's next generation");
+    assert!(n.ended(1, first), "the old name is still an ended owner's");
+    assert!(!n.ended(1, again), "a live thread holds it");
+    assert_eq!(n.resolve_native(1, again), Some(5));
+    n.dissolve(3);
+    n.reset(1);
+    assert!(!n.ended(1, first), "a new process in the task slot has no history");
+}
+
+/// A native owner that ended without unlocking: no list was registered, the
+/// name alone says it ended. The next locker takes the word with
+/// `FUTEX_OWNER_DIED` set (`FUTEX_WAITERS` kept), where a Linux word of a plain
+/// task that ended is refused.
+///
+/// **Canary.** `PiBucket::owner_ended` false: the locker gets `CapStale`.
+#[test]
+fn ended_owner_word_is_marked() {
+    if !ON {
+        return;
+    }
+    let _g = setup();
+    let n = two_processes();
+    let mut w = word(&n, Words::Native, 0);
+    assert!(matches!(PI_FUTEX.lock_pi_prepare(w.by(3), 3, false), LockPiStep::Acquired));
+    n.leave(0, 1);
+    let step = PI_FUTEX.lock_pi_prepare(w.by(URGENT), URGENT, true);
+    assert!(matches!(step, LockPiStep::Acquired), "the locker did not get the dead owner's word");
+    assert_eq!(w.word, FIRST.raw() | FUTEX_OWNER_DIED, "the word does not say its owner died");
+    assert_eq!(w.slot, 0);
+    let mut w = word(&n, Words::Native, n.native_of(2).unwrap().raw() | FUTEX_WAITERS);
+    n.leave(0, 0);
+    assert!(matches!(PI_FUTEX.lock_pi_prepare(w.by(URGENT), URGENT, false), LockPiStep::Acquired));
+    assert_eq!(w.word, FIRST.raw() | FUTEX_OWNER_DIED | FUTEX_WAITERS, "the waiters bit is lost");
+    assert_eq!(PI_FUTEX.unlock_pi(w.by(URGENT), URGENT), Ok(None));
+    assert_eq!(w.word, 0, "the new owner's unlock does not clear the mark");
+}
+
+/// The owner exits while a waiter sleeps on its word: the waiter gets the word
+/// with `FUTEX_OWNER_DIED` in native words, plain in Linux ones.
+///
+/// **Canary.** `PiBucket::robust` false: the native heir gets the word unmarked.
+#[test]
+fn ended_owner_heir_is_told() {
+    if !ON {
+        return;
+    }
+    for words in [Words::Native, Words::Foreign] {
+        let _g = setup();
+        let n = two_processes();
+        n.set_foreign(3, PiName::new(502));
+        n.set_foreign(1, PiName::new(500));
+        let (owner_name, heir_name) = match words {
+            Words::Native => (n.native_of(3), n.native_of(1)),
+            Words::Foreign => (PiName::new(502), PiName::new(500)),
+        };
+        let mut w = word(&n, words, owner_name.unwrap().raw());
+        let p = match PI_FUTEX.lock_pi_prepare(w.by(URGENT), URGENT, false) {
+            LockPiStep::Block(p) => p,
+            _ => panic!("the urgent thread did not block on the owner"),
+        };
+        assert!(block_commit(p).is_ok());
+        task_exit(3);
+        n.leave(0, 1);
+        let ps = state_by_id(PiStateId::from_raw(w.slot).expect("a state"));
+        assert_eq!(exit_handover(&mut w, ps.waiters()), Some(URGENT));
+        assert_eq!(PI_FUTEX.lock_pi_finish(w.by(URGENT), URGENT, false), 0);
+        let died = if matches!(words, Words::Native) { FUTEX_OWNER_DIED } else { 0 };
+        assert_eq!(w.word, heir_name.unwrap().raw() | FUTEX_WAITERS | died);
     }
 }
 
@@ -196,7 +357,7 @@ fn a_real_owner_is_boosted_and_unboosted() {
     let n = two_processes();
     let mut w = word(&n, Words::Native, 0);
     assert!(matches!(PI_FUTEX.lock_pi_prepare(w.by(3), 3, false), LockPiStep::Acquired));
-    assert_eq!(Some(w.word), n.native_of(3), "the owner's own name is in the word");
+    assert_eq!(word_owner(w.word), n.native_of(3), "the owner's own name is in the word");
     let p = match PI_FUTEX.lock_pi_prepare(w.by(URGENT), URGENT, false) {
         LockPiStep::Block(p) => p,
         LockPiStep::Err(e) => panic!("the urgent thread did not block on the owner: {e}"),
@@ -206,7 +367,7 @@ fn a_real_owner_is_boosted_and_unboosted() {
     assert_eq!(effective(3), Some(PiAttr::Rt { prio: 4 }), "the owner runs at the waiter's attribute");
     assert_eq!(PI_FUTEX.unlock_pi(w.by(3), 3), Ok(Some(URGENT)), "the word goes to the waiter");
     assert!(at_base(3), "the owner is back at its base");
-    assert_eq!(w.word, FIRST | FUTEX_WAITERS, "the waiter's own name, handed over");
+    assert_eq!(w.word, FIRST.raw() | FUTEX_WAITERS, "the waiter's own name, handed over");
     assert_eq!(PI_FUTEX.lock_pi_finish(w.by(URGENT), URGENT, false), 0);
     assert_eq!(PI_FUTEX.unlock_pi(w.by(URGENT), URGENT), Ok(None));
     assert_eq!((w.word, w.slot), (0, 0));
@@ -227,7 +388,7 @@ fn a_hosted_linux_lock_boosts_the_thread_its_id_names() {
     let _g = setup();
     let n = two_processes();
     for (t, id) in [(1, 500), (2, 501), (3, 502), (4, 600), (5, 502)] {
-        n.set_foreign(t, id);
+        n.set_foreign(t, PiName::new(id));
     }
     let mut w = word(&n, Words::Foreign, 502);
     let p = match PI_FUTEX.lock_pi_prepare(w.by(URGENT), URGENT, false) {
@@ -243,7 +404,7 @@ fn a_hosted_linux_lock_boosts_the_thread_its_id_names() {
     assert!(at_base(3));
     assert_eq!(PI_FUTEX.lock_pi_finish(w.by(URGENT), URGENT, false), 0);
     assert_eq!(PI_FUTEX.unlock_pi(w.by(URGENT), URGENT), Ok(None));
-    assert_eq!(n.resolve_foreign(1, 600), None, "B's first thread is not A's");
+    assert_eq!(n.resolve_foreign(1, written(600)), None, "B's first thread is not A's");
     let mut w = word(&n, Words::Foreign, 600);
     assert!(
         matches!(PI_FUTEX.lock_pi_prepare(w.by(URGENT), URGENT, false), LockPiStep::Err(e) if e == -NO_TASK),
@@ -271,12 +432,12 @@ fn names_fit_the_word() {
     let n = ThreadNames::new();
     assert_eq!(n.native_of(1), Some(FIRST));
     assert_eq!(n.resolve_native(1, FIRST), Some(1), "a process's only thread");
-    assert_eq!(n.resolve_native(1, FIRST | 1), None, "no group: no member slot");
+    assert_eq!(n.resolve_native(1, written(FIRST.raw() | 1)), None, "no group: no member slot");
     n.form(0, 1);
     let m = n.join(0, 0, 2).expect("a name");
     assert_eq!(n.resolve_native(2, FIRST), Some(1), "a member finds its first thread");
     assert_eq!(n.resolve_native(1, m), Some(2));
-    assert!(m != 0 && m <= FUTEX_TID_MASK);
+    assert!(m.raw() <= FUTEX_TID_MASK);
     assert_eq!(native_name(0, 2), None, "slot 0 has one generation");
     assert_eq!(native_name(1, FUTEX_TID_MASK), None, "past the owner field");
     n.dissolve(0);
@@ -295,30 +456,24 @@ fn with_futex_pi_off_no_name_gives_a_thread() {
     let n = ThreadNames::new();
     n.form(0, 1);
     assert_eq!(n.join(0, 0, 2), None);
-    n.set_foreign(1, 500);
+    n.set_foreign(1, PiName::new(500));
     assert_eq!((n.native_of(1), n.foreign_of(1)), (None, None));
-    assert_eq!((n.resolve_native(1, FIRST), n.resolve_foreign(1, 500)), (None, None));
+    assert_eq!((n.resolve_native(1, FIRST), n.resolve_foreign(1, written(500))), (None, None));
     assert_eq!(POOL_LEN, 0);
 }
 
-/// A thread that is not the first one execs: the two swap identities, the old
-/// first thread ends as a member and the group dissolves. The survivor is the
-/// process's only thread, with the first name, and that name gives it.
+/// A thread that is not the first one execs: it ends, and the first thread runs the image, with the name it always had.
 #[test]
-fn an_exec_by_a_member_leaves_it_the_first_thread() {
+fn exec_by_member_keeps_first() {
     if !ON {
         return;
     }
     let n = ThreadNames::new();
     n.form(0, 1);
     let m = n.join(0, 0, 2).expect("a name");
-    n.swap(1, 2);
-    assert_eq!(n.native_of(2), Some(FIRST), "the exec'ing thread holds the first thread's name");
-    assert_eq!(n.native_of(1), Some(m), "the old first thread holds the member's");
-    assert_eq!(n.resolve_native(2, m), Some(1));
     n.leave(0, 0);
     n.dissolve(0);
-    assert_eq!(n.native_of(2), Some(FIRST), "the survivor kept a name");
-    assert_eq!(n.resolve_native(2, FIRST), Some(2));
-    assert_eq!(n.native_of(1), None, "the member that left writes no name");
+    assert_eq!((n.native_of(1), n.resolve_native(1, FIRST)), (Some(FIRST), Some(1)));
+    assert_eq!((n.native_of(2), n.resolve_native(1, m)), (None, None), "the thread that ended has a name");
+    assert!(n.ended(1, m), "the process kept the names it issued");
 }

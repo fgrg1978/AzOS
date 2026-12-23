@@ -222,8 +222,8 @@ struct Kernel {
     coherent: bool,
     cap: usize,
     out: Cell<usize>,
-    live: RefCell<Vec<(u32, usize)>>,
-    next: Cell<u32>,
+    live: RefCell<Vec<(usize, usize)>>,
+    next: Cell<usize>,
 }
 
 impl Kernel {
@@ -253,7 +253,7 @@ impl DmaSys for &Kernel {
             coherent: self.coherent,
         })
     }
-    fn unbind(&self, handle: u32) -> Result<(), DmaError> {
+    fn unbind(&self, handle: usize) -> Result<(), DmaError> {
         let mut live = self.live.borrow_mut();
         let i = live.iter().position(|&(h, _)| h == handle).ok_or(DmaError::Refused)?;
         self.out.set(self.out.get() - live.remove(i).1);

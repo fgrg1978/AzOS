@@ -95,7 +95,7 @@ call. Native file data goes through `SYS_INVOKE` ops, one per transfer;
 | Family | Calls |
 |---|---|
 | Handles | `SYS_CAP_INFO`, `SYS_CAP_CLOSE`, `SYS_CAP_DERIVE`, `SYS_CAP_REVOKE` |
-| Domain and threads | `SYS_SPAWN_EX`, `SYS_THREAD_CREATE`, `SYS_THREAD_EXIT`, `SYS_EXIT`, `SYS_STOP`, `SYS_GETPID` |
+| Domain and threads | `SYS_SPAWN_EX`, `SYS_THREAD_CREATE`, `SYS_THREAD_EXIT`, `SYS_EXIT`, `SYS_STOP` |
 | Time and scheduling | `SYS_YIELD`, `SYS_SLEEP_UNTIL`, `SYS_SCHEDCTL` |
 | Memory objects | `SYS_MO_CREATE`, `SYS_MO_MAP`, `SYS_MO_UNMAP` |
 | IPC | `SYS_IPC_CALL`, `SYS_IPC_ACCEPT`, `SYS_IPC_REPLY`, `SYS_IPC_REPLY_ACCEPT`, `SYS_IPC_REPLY_DELEGATE` |
@@ -122,8 +122,8 @@ Data moves without a trap:
   a property of the type: a second handle cannot be made. The doorbell rings
   only when the other side announced it may be asleep. The io_ring page has one
   layout for both sides (`crates/core/abi/src/io_ring.rs`).
-- **Read-only pages.** The vDSO is one read-only page mapped at a fixed
-  address (`VDSO_USER_BASE`); the kernel writes timing data under a seqlock and
+- **Read-only pages.** The vDSO is one read-only page mapped at the address
+  the startup block names (`vdso_base`); the kernel writes timing data under a seqlock and
   ring 3 reads it without a trap (`crates/core/mm/src/vdso.rs`). The
   introspection tree (`crates/core/inspect`) is a region the kernel alone
   writes; a reader maps it read-only and walks it with loads. The public and
@@ -137,7 +137,7 @@ Next: [abi.md](abi.md), [ipc.md](ipc.md), [observability.md](observability.md).
 ## Every irreversible effect is authorised, bounded and recorded
 
 An effect that cannot be undone (driving an actuator, erasing storage,
-installing a package) passes through code in the kernel that checks the
+switching the boot slot) passes through code in the kernel that checks the
 capability, applies a limit and writes a record.
 
 - **Authority.** `crates/core/actuation` is the authority over irreversible
@@ -272,7 +272,8 @@ Next: [hal.md](hal.md).
 
 In scope: a kernel with capability-based authority, real-time scheduling classes,
 IPC, file systems, a network stack, a driver framework with two placements, a
-signed package and update path, and a Linux-ABI personality for static Linux
+signed update path, a signed package format with its admission (installing a
+package on a device is not available in this release, [update.md](update.md)), and a Linux-ABI personality for static Linux
 binaries. An optional hypervisor core and an optional Linux-driver layer
 exist behind Kconfig options ([virtualization.md](virtualization.md),
 [linux.md](linux.md)).

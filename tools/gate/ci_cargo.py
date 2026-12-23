@@ -26,7 +26,9 @@ robot cell: when `CI_ROBOT_FEATS` (",f1,f2,...,", tools/gate/gate_rows.py
 --robot-features) names one of them and `KCONFIG_CONFIG` is a generic gate
 config listed in `CI_ROBOT_KCONFIG` ("<generic>=<robot>;..."), the call reads
 the robot one instead (tools/gate/ci_check.sh sets both; the gate runs on the
-generic image and a robot row on the robot cell).
+generic image and a robot row on the robot cell). One that closes over the Linux
+personality (`CI_LX_FEATS`, gate_rows.py --linux-features, `CI_LX_KCONFIG`) reads
+the cell with the personality the same way: the gate's cells have none.
 
 The kernel cache (`CI_KCACHE_DIR`; unset means off). A call is cacheable when it
 is `cargo build --release` of the kernel package (no `-p`, or `-p azos_kernel`)
@@ -247,13 +249,15 @@ def take_features(argv):
     return names, out
 
 
-def route_robot(tokens):
-    """KCONFIG_CONFIG -> the robot cell for a kernel that asks for a robot feature."""
-    robot = set(f for f in os.environ.get("CI_ROBOT_FEATS", "").split(",") if f)
-    pairs = dict(p.split("=", 1) for p in os.environ.get("CI_ROBOT_KCONFIG", "").split(";") if "=" in p)
-    cfg = os.environ.get("KCONFIG_CONFIG")
-    if robot and cfg in pairs and robot & set(tokens):
-        os.environ["KCONFIG_CONFIG"] = pairs[cfg]
+def route_cell(tokens):
+    """KCONFIG_CONFIG -> the robot cell for a kernel that asks for a robot feature, then
+    the cell with the Linux personality for one that asks for a Linux feature."""
+    for feats, table in (("CI_ROBOT_FEATS", "CI_ROBOT_KCONFIG"), ("CI_LX_FEATS", "CI_LX_KCONFIG")):
+        wanted = set(f for f in os.environ.get(feats, "").split(",") if f)
+        pairs = dict(p.split("=", 1) for p in os.environ.get(table, "").split(";") if "=" in p)
+        cfg = os.environ.get("KCONFIG_CONFIG")
+        if wanted and cfg in pairs and wanted & set(tokens):
+            os.environ["KCONFIG_CONFIG"] = pairs[cfg]
 
 
 def with_kconfig_features(argv):
@@ -271,7 +275,7 @@ def with_kconfig_features(argv):
             sys.exit(2)
         return argv
     named, argv = take_features(argv)
-    route_robot(toks)
+    route_cell(toks)
     top = git(["rev-parse", "--show-toplevel"], os.getcwd()).decode().strip()
     cfg = os.environ.get("KCONFIG_CONFIG") or os.path.join(top, ".config")
     # A kernel built without its Kconfig features does not compile (or, worse,
@@ -359,7 +363,7 @@ def key_of(argv):
     for k in sorted(os.environ):
         if KEY_ENV_RE.match(k) or k in names:
             parts["env " + k] = hashlib.sha256(os.environ[k].encode()).hexdigest()
-    for var in ("KCONFIG_CONFIG", "TOPOLOGY_PUBKEY_PATH", "PROD_PUBKEY_PATH"):
+    for var in ("KCONFIG_CONFIG", "TOPOLOGY_PUBKEY_PATH", "PROD_PUBKEY_PATH", "ROOT_PUBKEY_PATH"):
         p = os.environ.get(var)
         parts["file $" + var] = sha_file(p).hexdigest() if p else "unset"
     parts["file .config"] = sha_file(os.path.join(top, ".config")).hexdigest()

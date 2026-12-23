@@ -8,6 +8,7 @@
 //! at once and the flusher holds a slot across a device wait. A slot being filled or
 //! written is never touched.
 
+use azos_decision::numbers::CoreWhy;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 
@@ -264,8 +265,7 @@ fn core_decision(tid: u32, verdict: azos_decision::Verdict, written: usize, limi
 
 /// The core file of `task` in a buffer of `limit` bytes, or `None` when none can be made.
 /// Admitted whole, refused cut (what was left out is the record's third number), or refused
-/// outright (1 the budget does not hold the headers, 2 the kernel heap refused the buffer,
-/// 4 too many registers or runs).
+/// outright ([`CoreWhy`]).
 pub(crate) fn make_core(
     tid: u32,
     task: &core_elf::Task,
@@ -276,7 +276,7 @@ pub(crate) fn make_core(
     use azos_decision::Verdict;
     let mut buf = alloc::vec::Vec::new();
     if buf.try_reserve_exact(limit).is_err() {
-        core_decision(tid, Verdict::Refuse, 0, limit, 2);
+        core_decision(tid, Verdict::Refuse, 0, limit, CoreWhy::NoHeap.code());
         return None;
     }
     buf.resize(limit, 0);
@@ -287,7 +287,7 @@ pub(crate) fn make_core(
             Some(buf)
         }
         Err(e) => {
-            core_decision(tid, Verdict::Refuse, 0, limit, if e == core_elf::Refused::Budget { 1 } else { 4 });
+            core_decision(tid, Verdict::Refuse, 0, limit, if e == core_elf::Refused::Budget { CoreWhy::Budget } else { CoreWhy::TooMany }.code());
             None
         }
     }
@@ -328,7 +328,7 @@ fn core_capture<F: ArchFrame>(frame: &F, pt: usize, tid: u32, status: i32, root:
     let mut slots = CORES.lock();
     let Some(slot) = slots.iter_mut().find(|s| s.is_none()) else {
         drop(slots);
-        core_decision(tid, azos_decision::Verdict::Refuse, 0, CORE_BYTES, 3);
+        core_decision(tid, azos_decision::Verdict::Refuse, 0, CORE_BYTES, CoreWhy::RingFull.code());
         return;
     };
     let mut r = [0u8; TREE_PATH_MAX];
@@ -363,6 +363,9 @@ pub(super) fn capture<F: ArchFrame>(frame: &F, status: i32) {
     // Flight-recorder record first (no lock, no I/O): task and status, written down
     // whether or not the dump has a slot or a directory.
     azos_actuation::logger::log_error(LOG_SUBSYSTEM, status as u16, tid);
+    if azos_sched::tid_domain(tid).is_some_and(azos_sched::domain::no_dump) {
+        return;
+    }
     // No write tree, no file, so no dump: nothing reads a dump that is not one.
     let mut root = [0u8; TREE_PATH_MAX];
     let Some(root_len) = write_tree(tid, &mut root) else { return };

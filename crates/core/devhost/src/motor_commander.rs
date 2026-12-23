@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Which ring-3 task last left each wheel turning, so its death can stop it. A duty stays on the channel until something writes another.
+//! Which ring-3 task last left each wheel turning, so its death, or the loss of its authority in an exec, can stop it. A duty stays on the channel until something writes another.
 //! `rt_motor_task` rewrites both wheels only while its command channel is live. In SAFE STOP it writes once and leaves them, so a later ring-3 write persists. A non-zero applied duty names the caller. Zero clears the wheel. [`release`] takes the wheels that task still names and the exit hook stops them (duty 0, coast).
 //! The record is `SAFETY_ESTOP` / `ESTOP_ACTION_COMMANDER_LOST` and does not latch: a restarted commander drives again. Compare-and-swap on release, so a wheel another task has taken over is not stopped.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{fence, AtomicU32, Ordering};
 
 #[cfg(not(feature = "use-robot"))]
 use crate::no_robot::robot as azos_robot;
@@ -72,6 +72,16 @@ pub fn commander(wheel: u32) -> u32 {
     COMMANDERS.commander(wheel)
 }
 
+azos_common::ro_hook! {
+    /// `(tid, taken, stopped)` of every [`exit_stop`] that took a wheel: the kernel writes the safety record.
+    static LOST: fn(u32, u32, u32);
+}
+
+/// Register who records a lost commander. Once, before ring 3.
+pub fn set_on_lost(f: fn(u32, u32, u32)) {
+    LOST.set(f);
+}
+
 /// The last [`exit_stop`] that stopped something: `(tid << 32) | mask` of the wheels confirmed at duty 0.
 static LAST_EXIT_STOP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
@@ -81,11 +91,14 @@ pub fn last_exit_stop() -> (u32, u32) {
     ((v >> 32) as u32, v as u32)
 }
 
-/// `tid` is exiting: coast every wheel it still commands. `(taken, stopped)`, bit `i` = wheel `i`. Nothing is taken with the exit-stop switch off.
+/// `tid` is exiting, or an exec takes its authority: coast every wheel it still commands and report it. `(taken, stopped)`, bit `i` =
+/// wheel `i`. Nothing is taken with the exit-stop switch off.
 pub fn exit_stop(tid: u32) -> (u32, u32) {
     if !azos_limits::MOTOR_COMMANDER_EXIT_STOP {
         return (0, 0);
     }
+    // After the exit's mark (`tid_is_exiting`): a drive that does not see the mark has noted its wheel already.
+    fence(Ordering::SeqCst);
     let taken = COMMANDERS.release(tid);
     if taken == 0 {
         return (0, 0);
@@ -104,5 +117,8 @@ pub fn exit_stop(tid: u32) -> (u32, u32) {
         }
     }
     LAST_EXIT_STOP.store(((tid as u64) << 32) | stopped as u64, Ordering::Release);
+    if let Some(lost) = LOST.get() {
+        lost(tid, taken, stopped);
+    }
     (taken, stopped)
 }

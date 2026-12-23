@@ -9,7 +9,7 @@
 //! `#[path]`-included by the fuzz crate.
 
 use azos_pkg::index::{file_name_ok, slot_name_ok, Version};
-use azos_pkg::meta::image_name_ok;
+use azos_pkg::meta::{image_name_ok, image_name_ok_at, META_FORMAT_MINOR};
 use azos_pkg::{Meta, Package, MAX_API, MAX_IMAGES};
 
 pub fn azpkg(data: &[u8]) {
@@ -38,7 +38,7 @@ fn check_meta(text: &[u8]) {
     assert!(m.api().len() <= MAX_API && m.images().len() <= MAX_IMAGES);
     assert!(!m.images().is_empty(), "a package with no image");
     for (i, img) in m.images().iter().enumerate() {
-        assert!(image_name_ok(img.name.as_bytes()), "image name {:?}", img.name);
+        assert!(image_name_ok_at(META_FORMAT_MINOR, img.name.as_bytes()), "image name {:?}", img.name);
         assert!(m.images()[..i].iter().all(|o| o.name != img.name), "a repeated image name");
     }
     let _ = (m.images_total(), m.runs_on(azos_pkg::HwClass::THIS));
@@ -60,7 +60,7 @@ mod replay {
     /// What each seed is, by what the parsers say of it: the valid ones parse
     /// whole with a manifest, the damaged ones are refused where they are damaged.
     #[test]
-    fn the_seeds_are_what_their_names_say() {
+    fn seeds_match_their_names() {
         use azos_pkg::{MetaError, ParseError};
         let seeds = azos_fuzz_replay::inputs(DIR, "pkg", "azpkg");
         let get = |n: &str| &seeds.iter().find(|(p, _)| p.ends_with(n)).unwrap_or_else(|| panic!("no seed {n}")).1;

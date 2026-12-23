@@ -10,14 +10,6 @@
 # Changing a pin: `git update-index --cacheinfo 160000,<commit>,<path>`, the
 # `tag` below, then the fetch script and the rows the tree feeds.
 
-# BusyBox (GPL-2.0-only): BUSYBOX.ELF, `make busybox`, all three ISAs.
-[submodule "third_party/busybox"]
-	path = third_party/busybox
-	url = https://git.busybox.net/busybox
-	shallow = true
-	update = none
-	tag = 1_38_0
-
 # Limine (BSD-2-Clause), a release's binary branch: BOOTX64.EFI and limine.c
 # for the x86 PC and PXE rows (mk/qemu.mk, tools/gate/netboot/).
 [submodule "third_party/limine"]
@@ -46,7 +38,7 @@
 	url = https://github.com/lvgl/lvgl.git
 	shallow = true
 	update = none
-	tag = v9.6.0
+	tag = v9.6.1
 
 # relibc (Redox's libc, MIT), a commit of `master` (its last tag, 0.6.0, is a
 # 2020 tree unrelated to the current library): `make relibc`, patched by
@@ -65,4 +57,4 @@
 	url = https://github.com/u-boot/u-boot.git
 	shallow = true
 	update = none
-	tag = v2025.07
+	tag = v2026.10

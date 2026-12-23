@@ -14,10 +14,10 @@ pub mod pid;
 pub mod motor_real;
 
 #[cfg(any(test, feature = "test-util"))]
-pub use motor_real::with_motor_table_held_for_test;
+pub use motor_real::{with_motor_table_held_for_test, with_wheel_unwired_for_test};
 
 pub use motor_real::{
-    motor_halted, motor_init, motor_set, motor_set_reporting, motor_state, motor_stop, motor_stop_panic, motor_safe_state, motor_release, motor_stop_reporting,
+    motor_arming, motor_halted, motor_init, motor_set, motor_set_reporting, motor_set_reporting_at, motor_state, motor_stop, motor_stop_wheels, motor_rest_wheels, motor_stop_panic, motor_safe_state, motor_safe_brake, motor_release, motor_stop_reporting,
     MotorDir, MAX_MOTORS, MOTOR_REFUSED_HALTED,
 };
 
@@ -78,6 +78,21 @@ pub fn shim_note_release() {
     RELEASED.store(true, core::sync::atomic::Ordering::SeqCst);
 }
 
+pub fn motor_cmd_publish_at(speed_l: i32, speed_r: i32, _arming: u64) {
+    motor_cmd_publish(speed_l, speed_r);
+}
+
+pub fn motor_cmd_publish_half_at(speed_l: Option<i32>, speed_r: Option<i32>, _arming: u64) {
+    let kept = motor_cmd_read();
+    motor_cmd_publish(speed_l.unwrap_or(kept.speed_l), speed_r.unwrap_or(kept.speed_r));
+}
+
+pub fn motor_cmd_zero_wheel(wheel: u32) {
+    let mut last = LAST_CMD.lock().unwrap_or_else(|e| e.into_inner());
+    let (l, r) = last.unwrap_or((0, 0));
+    *last = Some(if wheel == 0 { (0, r) } else { (l, 0) });
+}
+
 pub fn motor_cmd_publish(speed_l: i32, speed_r: i32) {
     RELEASED.store(false, core::sync::atomic::Ordering::SeqCst);
     LAST_CMD.lock().unwrap_or_else(|e| e.into_inner()).replace((speed_l, speed_r));
@@ -106,7 +121,7 @@ pub fn odom_get_stamped() -> ((i64, i64), u64) {
 pub mod motor {
     use core::sync::atomic::{AtomicU32, Ordering};
 
-    pub use super::motor_real::{motor_recap, set_motor_cap, set_motor_gate, set_motor_halt};
+    pub use super::motor_real::{motor_arming, motor_recap, set_motor_arming, set_motor_hold_owned, set_motor_cap, set_motor_gate, set_motor_halt};
 
     static MOTOR_CHANNELS: AtomicU32 = AtomicU32::new(0);
 

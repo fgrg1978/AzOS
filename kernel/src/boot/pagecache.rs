@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Once, before the first mount, so a filesystem that takes the cache is never also read through the backend.
-//! A Domain with no frame budget takes the watermark's share of the cache, which is at most half the machine's frames.
+//! A Domain with no frame budget takes the watermark's share of the cache (Kconfig `MM_FILE_CACHE_PCT` of RAM at most).
 
+use azos_common::caller_mem::Move;
 use azos_fs::{FileSystem, FsErr, FsPageBacking, InodeKey, PageCacheHooks};
 use azos_syscall::file_map;
 
@@ -12,14 +13,14 @@ fn name(fs: &'static dyn FileSystem, key: &InodeKey) -> Option<(&'static FsPageB
     Some((azos_fs::backing_of(fs)?, FsPageBacking::page_key(key)))
 }
 
-fn read(fs: &'static dyn FileSystem, key: &InodeKey, size: u64, off: u64, dst: &mut [u8]) -> Option<usize> {
+fn read(fs: &'static dyn FileSystem, key: &InodeKey, size: u64, off: u64, len: usize, put: &mut Move<'_>) -> Option<usize> {
     let (b, k) = name(fs, key)?;
-    file_map::cache_read(b, &k, size, off, dst)
+    file_map::cache_read_with(b, &k, size, off, len, put)
 }
 
-fn write(fs: &'static dyn FileSystem, key: &InodeKey, size: u64, off: u64, src: &[u8]) -> Option<(usize, usize)> {
+fn write(fs: &'static dyn FileSystem, key: &InodeKey, size: u64, off: u64, len: usize, take: &mut Move<'_>) -> Option<(usize, usize)> {
     let (b, k) = name(fs, key)?;
-    file_map::cache_write(b, &k, size, off, src)
+    file_map::cache_write_with(b, &k, size, off, len, take)
 }
 
 fn writeback(fs: &'static dyn FileSystem, key: &InodeKey) -> Result<(), FsErr> {
@@ -41,8 +42,31 @@ fn forget(fs: &'static dyn FileSystem, key: Option<&InodeKey>, from: u64) {
     }
 }
 
+fn rekey(fs: &'static dyn FileSystem, to: &dyn Fn(&InodeKey) -> Option<InodeKey>) {
+    let Some(b) = azos_fs::backing_of(fs) else { return };
+    file_map::cache_rekey(b, &|k| to(&InodeKey { bytes: k.0 }).map(|k| FsPageBacking::page_key(&k)));
+}
+
+fn expire(fs: &'static dyn FileSystem, key: Option<&InodeKey>) {
+    let Some(b) = azos_fs::backing_of(fs) else { return };
+    match key {
+        Some(k) => file_map::cache_expire(b, &FsPageBacking::page_key(k)),
+        None => file_map::cache_drop_expired(b),
+    }
+}
+
 fn capacity_pages() -> usize {
-    file_map::CACHE_PAGES.min(azos_mm::pmm::total_pages() / 2)
+    file_map::CACHE_PAGES.min(azos_mm::memobj::cache_limit())
+}
+
+/// The cache's part of RAM, and a Domain's part of the cache.
+fn set_limits() {
+    let all = (azos_mm::pmm::total_pages() / 100).saturating_mul(azos_limits::MM_FILE_CACHE_PCT as usize);
+    let domain = match azos_limits::MM_FILE_CACHE_DOMAIN_PCT as usize {
+        100 => usize::MAX,
+        pct => (all / 100).saturating_mul(pct),
+    };
+    azos_mm::memobj::set_cache_limits(all, domain);
 }
 
 fn domain() -> u32 {
@@ -66,6 +90,8 @@ static HOOKS: PageCacheHooks = PageCacheHooks {
     writeback,
     flush_fs,
     drop: forget,
+    expire,
+    rekey,
     capacity_pages,
     domain,
     domain_budget,
@@ -74,6 +100,7 @@ static HOOKS: PageCacheHooks = PageCacheHooks {
 };
 
 pub(crate) fn install_page_cache() {
+    set_limits();
     azos_fs::vfs_page_cache_hooks(Some(&HOOKS));
     // boot canary: printed only when the hooks stuck, with the kernel Domain's `limit == 0` budget.
     if !azos_fs::page_cache_installed() {
@@ -81,8 +108,8 @@ pub(crate) fn install_page_cache() {
         return;
     }
     kprintln!(
-        "[FS] page cache installed: {} windows of {} pages, {} pages at most, dirty watermark {}%, kernel budget {} pages, write-back {}",
-        azos_ipc::memobj::MAX_MEMOBJS,
+        "[FS] page cache installed: {} objects of {} pages, {} pages at most, dirty watermark {}%, kernel budget {} pages, write-back {}",
+        file_map::CACHE_OBJECTS,
         azos_ipc::memobj::MAX_MEMOBJ_PAGES,
         capacity_pages(),
         azos_limits::FS_WRITEBACK_WATERMARK_PCT,

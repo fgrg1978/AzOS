@@ -123,6 +123,7 @@ config PLIC_MAX_SOURCES
       The size of the PLIC tables of arch/riscv/src/irq/plic.rs and of the
       ring-3 line tables (crates/core/irq/src/user_irq.rs): sources
       1 to this number less one can be enabled, claimed and handed to ring 3.
+      A source at or past IRQ_LINES_MAX is not handed to ring 3.
       Which of them exist is probed at boot (a source whose priority
       register reads back 0 is absent). The window and every
       hart's context come from the device tree; the count of sources a
@@ -138,10 +139,10 @@ config FW_DEVICE_TREE
       U-Boot on riscv64; QEMU virt, U-Boot and the Raspberry Pi firmware
       on aarch64), and the early boot parses it (crates/drivers/dtb) for
       the RAM, the console, the PCI host bridge, the interrupt triggers
-      and the kernel command line. This gates the early boot's reads; the
-      later ones (the SMP topology, the per-CPU registers, the
-      framebuffer, hwbus, the TPM on SPI) are per-ISA code that x86_64
-      does not build. x86_64 boots by PVH or Limine, whose
+      and the kernel command line. This gates the early boot's reads and the
+      hardware bus's; the other later ones (the SMP topology, the per-CPU
+      registers, the framebuffer, the TPM on SPI) are per-ISA code that
+      x86_64 does not build. x86_64 boots by PVH, EFI or Limine, whose
       tables are not a device tree: there the parser is not called and not
       linked (about 14 KiB of text), and the PVH and ACPI readers give
       what a tree would. The crate's types stay: they are the boot
@@ -194,24 +195,41 @@ config RISCV_DRAM_BASE
 
 config RAM_SIZE
     int "RAM size (MiB)"
-    default 1024 if ARCH_X86_64
-    default 256  if BOARD_QEMU
     default 8192 if BOARD_VF2
     default 4096 if BOARD_K1
+    default 2048 if HWCLASS_DESKTOP
+    default 4096 if HWCLASS_SERVER
+    default 1024 if ARCH_X86_64
+    default 256  if BOARD_QEMU
     default 256
-    range 1 65536
+    range 1 16777216
     help
-      RAM in MiB the board is expected to have. It is NOT a ceiling on what
+      RAM in MiB the board is expected to have (up to 16 TiB: a server). It is NOT a ceiling on what
       the kernel uses: at boot the physical memory manager describes and
       manages all the RAM the firmware reports (device tree, E820 map), one
       32-byte frame descriptor per 4 KiB frame, however much that is.  The
       build uses this value to refuse an impossible configuration (a kernel
       heap that is not smaller than the RAM), and the dma-contig gate canary
-      fragments that much RAM.  The embedded defconfig sets 64 for its 16 and
-      64 MiB boards.
+      fragments that much RAM (one bit per frame in a static bitmap, so a
+      canary build with a multi-TiB value carries a bitmap that size).  The
+      embedded defconfig sets 64 for its 16 and 64 MiB boards.
 
       On all three ISAs the memory manager sizes its frame metadata from the
       RAM present and reserves it just above the kernel image at boot.
+
+config QEMU_SMP
+    int "Virtual CPUs of `make qemu`"
+    range 1 NR_CPUS
+    default 8 if HWCLASS_SERVER
+    default 4 if HWCLASS_DESKTOP
+    default 4 if ARCH_RISCV64
+    default 2 if ARCH_AARCH64
+    default 1
+    help
+      The -smp of the QEMU machine `make qemu` boots (mk/vars.mk). The
+      kernel itself reads nothing from it: CPUs come from the firmware's
+      tables, up to NR_CPUS. A server or desktop image gets several CPUs so
+      the scheduler, the shootdown and the per-CPU paths run on more than one.
 
 config PSTORE_SIZE_KB
     int "Panic record region in RAM (KiB, 0 = off)"
@@ -487,8 +505,8 @@ config CPU_HOTPLUG
       starts as at boot. Every change and every refusal is a decision record
       (rule `cpu-hotplug`).
 
-      Refused, with the reason recorded and returned: the boot CPU, the last
-      online CPU, a CPU with real-time state or in `isolcpus`, a CPU that is
+      Refused, with the reason recorded and returned: a CPU with an
+      interrupt that will not move, the boot CPU, the last online CPU, a CPU with real-time state or in `isolcpus`, a CPU that is
       not the highest of the online prefix (the scheduler walks the online
       CPUs as a prefix `0..n`, so the CPU taken off must be the last of it
       and the one brought back the next), a CPU whose firmware has no stop
@@ -563,8 +581,8 @@ choice
     help
       How the first instruction of the kernel is reached, and so which
       entry code, linker script and boot-information reader are built.
-      The two are separate images (`make ARCH=x86_64 x86_64` and
-      `make x86_64-limine`); pick the one that matches the machine.
+      Pick the entry that matches the machine. EFI builds a PE32+ application
+      with the kernel embedded. PVH remains the default direct boot.
 
     config X86_BOOT_PVH
         bool "PVH (QEMU microvm -kernel, Xen PVH)"
@@ -572,6 +590,19 @@ choice
           A 32-bit entry named by an ELF note, loaded at 1 MiB by QEMU's
           `-kernel` (arch/x86_64/boot/linker-x86_64.ld). The boot information is
           the PVH hvm_start_info (memory map, command line, RSDP).
+
+    config X86_BOOT_EFI
+        # cargo-feature: x86-efi
+        bool "UEFI x64 (AzOS EFI application)"
+        imply DRV_PCI if BOARD_QEMU
+        imply DRV_NVME if BOARD_QEMU
+        help
+          BOOTX64.EFI embeds the kernel and obtains the memory map, ACPI
+          RSDP, SMBIOS, GOP and firmware RNG seed before ExitBootServices.
+          It hands over the same PVH-shaped information as the other entries.
+          No external boot loader is required. The EFI kernel is linked at 16 MiB;
+          firmware must be able to reserve that physical extent. QEMU q35
+          uses the existing PCI and NVMe boot-disk drivers.
 
     config X86_BOOT_LIMINE
         # cargo-feature: x86-limine
@@ -594,6 +625,14 @@ choice
           run-x86-pc`).
 
 endchoice
+
+config X86_EFI_CORRUPT_MAP_CANARY
+    bool "Gate canary: truncate the EFI memory map"
+    depends on X86_BOOT_EFI && BUILD_TYPE_DEV && !SECURE_BOOT_ENFORCED
+    default n
+    help
+      Truncate the final descriptor in the stub's copy of the memory map.
+      The EFI stub must print its refusal and never reach the kernel.
 
 config X86_CMDLINE_MAX
     int "Kernel command-line bytes kept from the PVH start_info"

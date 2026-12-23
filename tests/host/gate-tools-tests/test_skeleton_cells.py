@@ -10,7 +10,8 @@ import tempfile
 import unittest
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../.."))
-sys.path.insert(0, os.path.join(ROOT, "tools/gate"))
+sys.path.insert(0, os.path.join(ROOT, "tools/lib"))
+import azos_tools  # noqa: E402,F401  (tools/gate and the vendored kconfiglib)
 import gate_rows  # noqa: E402
 
 ISAS = ("riscv64", "aarch64", "x86_64")
@@ -23,6 +24,8 @@ def expand(name_or_lines, tmp):
     if isinstance(name_or_lines, str):
         lines = subprocess.run([sys.executable, "tools/build/gen_defconfigs.py", "--print", name_or_lines], cwd=ROOT,
                                capture_output=True, text=True, check=True).stdout
+    else:
+        lines = "\n".join(name_or_lines) + "\n"
     cfg = os.path.join(tmp, "cell.config")
     with open(cfg, "w") as fh:
         fh.write(lines)
@@ -34,15 +37,32 @@ def expand(name_or_lines, tmp):
 
 
 class SkeletonCells(unittest.TestCase):
+    def assert_native_shell(self, out):
+        for sym in ("USERLAND_NATIVE", "CONSOLE_PROGRAM_SH", "USERSPACE_SH", "USERSPACE_TERMD",
+                    "USERSPACE_NAMESD", "USERSPACE_TOOLBOX", "CAP_SLOT_EXT"):
+            self.assertIn(f"CONFIG_{sym}=y", out)
+        for sym in ("USERLAND_BOTH", "PERSONALITY_LINUX", "PERSONALITY_LINUX_RUNTIME",
+                    "PERSONALITY_FOREIGN"):
+            self.assertNotIn(f"CONFIG_{sym}=y", out)
+        self.assertIn('CONFIG_CONSOLE_PATH="/fat/TERMD.ELF"', out)
+
     def test_each_cell_expands_to_its_preset_isa_and_shell(self):
         with tempfile.TemporaryDirectory() as tmp:
             for preset in PRESETS:
                 for isa in ISAS:
-                    out = expand(f"{preset}-{preset}-{isa}-dev+qemu+linux+gui", tmp)
-                    for want in (f"CONFIG_PRESET_{preset.upper()}=y", f"CONFIG_ARCH_{isa.upper()}=y"):
-                        self.assertIn(want, out, f"{preset} {isa}")
-                    self.assertTrue(any(l.startswith("CONFIG_CONSOLE_PROGRAM_SH=y") for l in out),
-                                    f"{preset} {isa}: no native shell for the row to answer")
+                    with self.subTest(preset=preset, isa=isa):
+                        axes = (f"CONFIG_PRESET_{preset.upper()}=y", f"CONFIG_ARCH_{isa.upper()}=y")
+                        # Resolve both the bare preset and the menu's QEMU development cell.
+                        bare = expand(axes, tmp)
+                        self.assert_native_shell(bare)
+                        name = subprocess.run(
+                            [sys.executable, "tools/build/defconfig_menu.py", "--arch", isa, "--preset", preset],
+                            cwd=ROOT, capture_output=True, text=True, check=True,
+                        ).stdout.strip()
+                        out = expand(name, tmp)
+                        for want in (*axes, f"CONFIG_HWCLASS_{preset.upper()}=y", "CONFIG_BUILD_TYPE_DEV=y"):
+                            self.assertIn(want, out)
+                        self.assert_native_shell(out)
 
     def test_each_cell_has_its_preset_boot_row_and_a_status_line(self):
         man = gate_rows.read_manifest()

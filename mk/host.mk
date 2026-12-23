@@ -140,8 +140,6 @@ decision-replay:
 #
 #   SIM_DEFCONFIG  the defconfig (default the gate's riscv64 cell, generic-sbc-riscv64-dev+qemu+linux+gui)
 #   SIM_TOPOLOGY   `builtin` (default) or a directory with CAPS.TOM + SCHED.TOM
-#   SIM_ISA        riscv64 (default), aarch64 or x86_64: x86_64 threads no IRQ lines, so
-#                  its admission books no IRQ thread share
 #   SIM_CPUS       the board's CPU count or QEMU's -smp (default NR_CPUS, a ceiling)
 #   SIM_SELECT     the selection the kernel was built with beyond its
 #                  defconfig (tools/build/kconfig_to_cargo.py --select; default none)
@@ -157,12 +155,15 @@ SIM_EXTRA_FEATURES ?=
 SIM_KCONFIG = $(OUT_BUILD)/sim/$(notdir $(SIM_DEFCONFIG))
 SIM_SELECT ?=
 .PHONY: sim
-sim: | $(IMAGE_HASHES)
+sim:
 	@mkdir -p $(OUT_BUILD)/sim
 	@cp "$(SIM_DEFCONFIG)" "$(SIM_KCONFIG)" && KCONFIG_CONFIG="$(SIM_KCONFIG)" python3 -m olddefconfig >/dev/null
 	@isa=$$(sed -nE 's/^CONFIG_ARCH_(RISCV64|AARCH64|X86_64)=y$$/\1/p' "$(SIM_KCONFIG)" | tr A-Z a-z); \
 	test -n "$$isa" || { echo "[SIM] $(SIM_KCONFIG): no CONFIG_ARCH_*"; exit 2; }; \
+	shift=$$(sed -n 's/^CONFIG_PAGE_SHIFT=//p' "$(SIM_KCONFIG)"); \
+	case "$$isa:$$shift" in riscv64:*) table=image_hashes;; aarch64:14) table=image_hashes_aarch64_16k;; aarch64:16) table=image_hashes_aarch64_64k;; *) table=image_hashes_$$isa;; esac; \
+	$(MAKE) --no-print-directory ARCH=$$isa AARCH64_PAGE_SIZE=$$((1 << shift)) KCONFIG_CONFIG="$(SIM_KCONFIG)" "$(OUT_BUILD)/$$table.rs" || exit $$?; \
 	feats="azos_topology/emit-target-$$isa $(call topo_features,$(SIM_KCONFIG),$(SIM_SELECT),$(SIM_KCONFIG:.config=-sel.config)) $(SIM_EXTRA_FEATURES)"; \
 	echo "[SIM] $(SIM_DEFCONFIG) ($$isa), selection '$(SIM_SELECT)'"; \
 	cd tools/gate/azos_sim && KCONFIG_CONFIG="$(abspath $(SIM_KCONFIG))" CARGO_TARGET_DIR="$(OUT_TGT)/tools/gate/azos_sim" \
-		$(CARGO) run -q --release --features "$$feats" -- $(if $(SIM_CPUS),--cpus $(SIM_CPUS)) $(if $(SIM_ISA),--isa $(SIM_ISA)) $(SIM_ARGS) "$(SIM_TOPOLOGY)"
+		$(CARGO) run -q --release --features "$$feats" -- $(if $(SIM_CPUS),--cpus $(SIM_CPUS)) $(SIM_ARGS) "$(SIM_TOPOLOGY)"

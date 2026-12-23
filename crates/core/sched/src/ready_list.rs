@@ -170,3 +170,19 @@ impl ReadyList {
         self.count.store(0, Relaxed);
     }
 }
+
+#[cfg(test)]
+#[test]
+fn audit_walk_at_word_limits() {
+    let links = [const { Link::new() }; 64];
+    let list = EMPTY;
+    list.count.store(u32::MAX, Relaxed);
+    list.head.store(u32::MAX, Relaxed);
+    assert_eq!(list.iter(&links).next(), None);
+
+    list.head.store(63, Relaxed);
+    links[63].set_next(63);
+    assert_eq!(list.iter(&links).take(65).count(), links.len());
+    list.count.store(0, Relaxed);
+    assert_eq!(list.iter(&links).next(), None);
+}

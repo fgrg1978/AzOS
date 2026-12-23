@@ -53,6 +53,7 @@ impl azos_arch_api::ArchPlatform for Arch {
     }
     fn user_root_word(&self, root_phys: usize, asid: u16) -> usize { mmu::make_satp(root_phys, asid) }
     fn install_user_root_local(&self, _word: usize) {}
+    fn leave_user_root_local(&self, _word: usize, _published: usize) {}
     const KERNEL_PHYS_TO_VIRT_OFFSET: usize = 0;
     const KERNEL_IMAGE_OFFSET: usize = 0;
     fn image_is_separate(&self) -> bool { false }
@@ -67,6 +68,7 @@ impl azos_arch_api::ArchPlatform for Arch {
     fn tlb_return(&self, _cpu: usize, _word: usize) {}
     fn cpu_stop_available(&self, _cpu: usize) -> bool { false }
     unsafe fn cpu_stop_current(&self) -> isize { -1 }
+    unsafe fn restart_stack(&self, _top: usize, _f: extern "C" fn() -> !) -> ! { unreachable!("no task has a kernel stack here") }
     fn cpu_stop_resumed(&self, _r: isize) -> bool { false }
     fn cpu_confirm_stopped(&self, _cpu: usize) -> bool { false }
     fn irq_token_enabled(&self, _token: u64) -> bool { true }

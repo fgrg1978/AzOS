@@ -5,11 +5,11 @@ use azos_abi::cap::{CapKind, CapPerms};
 use azos_topology::neverallow::{self, Env, NeverallowRefusal, RULES};
 use azos_topology::{default_minimal, parse_caps, CapSpec, MaybeStr, ParseError, Topology};
 
-const SERVER: Env = Env { desktop: false };
+const SERVER: Env = Env { desktop: false, certifiable: false };
 const VIEW: CapPerms = CapPerms::READ.union(CapPerms::MAP);
 
 fn cap(target: &'static [u8]) -> CapSpec<'static> {
-    CapSpec { kind: CapKind::MemObj, perms: VIEW, target: MaybeStr::from_bytes(target), transfer: false, ops: 0 }
+    CapSpec { kind: CapKind::MemObj, perms: VIEW, target: MaybeStr::from_bytes(target), transfer: false, actuator: false, ops: 0 }
 }
 
 fn row(auditor: bool, caps: &[CapSpec<'static>]) -> Box<Topology<'static>> {

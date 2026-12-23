@@ -1,18 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The vDSO's fixed user-space virtual address — the one constant every
-//! side of the user/kernel boundary that touches the vDSO must read from
-//! here, never restate.
+//! The vDSO's user-space virtual address: the one this kernel maps it at
+//! ([`VDSO_USER_BASE`]) and the one a program finds it at ([`user_base`], what
+//! its startup block says). The constant is the kernel's choice, not a
+//! contract: a program never uses it.
 //!
 //! ## Why this lives in `abi` and not `mm`
 //!
 //! `crates/core/mm::vdso` is RV64/aarch64-only (it allocates the physical page
 //! and owns the seqlock). `crates/core/libsys` (built for the SAME target as
-//! user ELFs, but a separate compilation) needs the identical numeric
-//! value baked into ring-3 code that reads the page directly, without a
-//! syscall. `abi` is the one crate both already depend on, has zero
-//! dependencies of its own, and is `no_std` + pure — exactly the shape a
-//! value that must compile identically on both sides needs. `mm::vdso`
+//! user ELFs, but a separate compilation) needs the same offsets in ring-3
+//! code that reads the page directly, without a syscall. `abi` is the one
+//! crate both already depend on, and has zero dependencies of its own. `mm::vdso`
 //! re-exports this constant so kernel-side callers keep using
 //! `azos_mm::vdso::VDSO_USER_BASE`.
 //!
@@ -44,9 +43,42 @@
 //! `kernel_entry_collision` doc and `crates/core/sched/src/process.rs`'s
 //! `USER_STACK_TOP` doc for why that is a pre-existing, documented, and
 //! (for now) accepted condition, not something this constant can fix.
-/// Fixed user-space virtual address of the vDSO page, on every board. See
-/// the module doc above for why `0x2000_0000` and not `0x5000_0000`.
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+/// Where this kernel maps the vDSO page when it does not move it (Kconfig
+/// `USER_ASLR` off, no seed, a foreign image). See the module doc above for
+/// why `0x2000_0000` and not `0x5000_0000`. A program takes the base from its
+/// startup block ([`user_base`]); a process with no block has the page here.
 pub const VDSO_USER_BASE: usize = 0x2000_0000;
+
+/// Where this process has the vDSO ([`adopt_base`]). One per program image; the kernel has no use for it.
+static BASE: AtomicUsize = AtomicUsize::new(VDSO_USER_BASE);
+
+/// The base the startup block that begins with `prefix` names
+/// (`StartupBlock::vdso_base`). `None` when it is not a block of a version this
+/// program reads.
+pub fn startup_base(prefix: &[u8]) -> Option<usize> {
+    use crate::ushell::{StartupBlock, STARTUP_MAGIC, STARTUP_MAJOR, STARTUP_MIN_MINOR, STARTUP_MIN_SIZE};
+    let b = StartupBlock::from_bytes(prefix)?;
+    let reads = b.magic == STARTUP_MAGIC
+        && crate::version::check(b.version, STARTUP_MAJOR, STARTUP_MIN_MINOR, STARTUP_MIN_SIZE).is_ok();
+    usize::try_from(b.vdso_base).ok().filter(|&base| reads && base != 0)
+}
+
+/// Take the vDSO base from the first bytes of the startup block. An image does it
+/// at its entry, before its first system call and before it has a thread. Bytes
+/// that are no block leave [`VDSO_USER_BASE`], where a refused start can still try to exit.
+pub fn adopt_base(prefix: &[u8]) {
+    if let Some(base) = startup_base(prefix) {
+        BASE.store(base, Ordering::Relaxed);
+    }
+}
+
+/// Where this process has the vDSO data page.
+#[inline(always)]
+pub fn user_base() -> usize {
+    BASE.load(Ordering::Relaxed)
+}
 
 /// The vDSO's extent: the data page and the code page, each up to the
 /// largest granule (64 KiB). Every disjointness check below covers both, so
@@ -67,17 +99,29 @@ const VDSO_GRANULE_MAX: usize = 0x1_0000;
 /// device-backed, and a device whose mapped size crosses a 2 MiB boundary
 /// (this project's PLIC, mapped 4 MiB) claims every window it touches, not
 /// just the one its base address falls in — hence a range, not a point,
-/// on both sides.
+/// on both sides. A zero size or a range that wraps shares by definition
+/// (fail closed): device-tree sizes feed it at run time.
 pub const fn ranges_share_a_2mib_slot(
     a_base: usize, a_size: usize,
     b_base: usize, b_size: usize,
 ) -> bool {
     const SLOT_SHIFT: u32 = 21; // 2 MiB = 1 << 21
-    let a_first = a_base >> SLOT_SHIFT;
-    let a_last = (a_base + a_size - 1) >> SLOT_SHIFT;
-    let b_first = b_base >> SLOT_SHIFT;
-    let b_last = (b_base + b_size - 1) >> SLOT_SHIFT;
+    let (Some(a_last), Some(b_last)) = (last_byte(a_base, a_size), last_byte(b_base, b_size)) else {
+        return true;
+    };
+    let (a_last, b_last) = (a_last >> SLOT_SHIFT, b_last >> SLOT_SHIFT);
+    let (a_first, b_first) = (a_base >> SLOT_SHIFT, b_base >> SLOT_SHIFT);
     a_first <= b_last && b_first <= a_last
+}
+
+/// The last byte of `[base, base + size)`; `None` for an empty range or one
+/// that wraps past the top of the address space. A caller of the check above
+/// asks "may this range be mapped", so a range it cannot place answers "shares".
+const fn last_byte(base: usize, size: usize) -> Option<usize> {
+    match size.checked_sub(1) {
+        Some(last) => base.checked_add(last),
+        None => None,
+    }
 }
 
 /// `ranges_share_a_2mib_slot`, specialised to the vDSO's own page against a
@@ -119,50 +163,173 @@ pub const fn vdso_is_below_ram(ram_base: usize) -> bool {
 /// granule, inside the data page's 2 MiB slot (asserted below), below the
 /// foreign runtime window (`foreign::RUNTIME_BASE`).
 pub const VDSO_CODE_OFFSET: usize = 0x1_0000;
-/// User address of the code page.
+/// Where this kernel maps the code page.
 pub const VDSO_CODE_VA: usize = VDSO_USER_BASE + VDSO_CODE_OFFSET;
 /// Bytes per entry; a power of two, so the entry of `nr` is a shift away.
 pub const VDSO_SYSCALL_STRIDE: usize = 8;
 /// Entries in the page, numbers `0..VDSO_SYSCALL_ENTRIES`. A native number at
-/// or past it has no entry and is refused under SYSCALL_VDSO_ONLY.
+/// or past it has no entry and is refused under SYSCALL_VDSO_ONLY. What the page
+/// holds past the entries is the kernel's and no part of this contract.
 pub const VDSO_SYSCALL_ENTRIES: usize = 64;
-/// Offset in the code page of the riscv64 Linux `rt_sigreturn` trampoline
-/// (the Linux personality's; past every native entry).
-pub const VDSO_SIGTRAMP_OFFSET: usize = 0x800;
 /// Byte offset of the `flags` word (`u32`) in the data page.
 pub const VDSO_FLAGS_OFFSET: usize = 12;
+/// `VdsoData::flags` bit: the counter ring 3 reads (`rdtime`, `cntvct_el0`, `rdtsc`)
+/// is the clock's, and reading it does not trap. The kernel may clear it while
+/// programs run; the multiplier of the counter scale is then 0 too.
+pub const VDSO_FLAG_RDTIME_NATIVE: u32 = 1 << 0;
 /// `VdsoData::flags` bit: this kernel refuses a native trap that is not its
 /// number's vDSO entry (Kconfig SYSCALL_VDSO_ONLY).
 pub const VDSO_FLAG_SYSCALL_VDSO_ONLY: u32 = 1 << 1;
 
-/// The user address of syscall `nr`'s entry.
+/// The address of syscall `nr`'s entry in this process ([`user_base`]).
 #[inline(always)]
-pub const fn syscall_entry(nr: u64) -> usize {
-    VDSO_CODE_VA + (nr as usize) * VDSO_SYSCALL_STRIDE
+pub fn syscall_entry(nr: u64) -> usize {
+    syscall_entry_at(user_base(), nr)
 }
 
-/// Is a trap at `pc` carrying number `nr` the trap of `nr`'s own entry?
+/// The address of syscall `nr`'s entry in a vDSO mapped at `base`. The add wraps:
+/// this is on every system call, and a base the kernel did not write only faults.
+#[inline(always)]
+pub const fn syscall_entry_at(base: usize, nr: u64) -> usize {
+    base.wrapping_add(VDSO_CODE_OFFSET + (nr as usize) * VDSO_SYSCALL_STRIDE)
+}
+
+/// Is a trap at `pc` carrying number `nr` the trap of `nr`'s own entry in a
+/// vDSO whose data page is at `base` (the trapping process's)?
 /// `trap_pc` is how far past the entry's first byte the ISA reports the PC
 /// (`azos_arch_api::VdsoSyscallEntry::trap_pc`: riscv64 `sepc` is the `ecall`
 /// itself, 0; aarch64 `ELR_EL1` and x86_64 `RCX` are past `svc #0` and
 /// `syscall`, 4 and 2). A subtract, a shift and two compares; no load.
 #[inline(always)]
-pub const fn is_syscall_entry_trap(pc: u64, nr: u64, trap_pc: u64) -> bool {
+pub const fn is_syscall_entry_trap(base: u64, pc: u64, nr: u64, trap_pc: u64) -> bool {
+    let code = base.wrapping_add(VDSO_CODE_OFFSET as u64);
     if cfg!(feature = "vdso-entry-range-canary") {
-        return pc.wrapping_sub(VDSO_CODE_VA as u64) < (VDSO_SYSCALL_ENTRIES * VDSO_SYSCALL_STRIDE) as u64;
+        return pc.wrapping_sub(code) < (VDSO_SYSCALL_ENTRIES * VDSO_SYSCALL_STRIDE) as u64;
     }
     nr < VDSO_SYSCALL_ENTRIES as u64
-        && pc.wrapping_sub(VDSO_CODE_VA as u64 + trap_pc) == nr << VDSO_SYSCALL_STRIDE.trailing_zeros()
+        && pc.wrapping_sub(code.wrapping_add(trap_pc)) == nr << VDSO_SYSCALL_STRIDE.trailing_zeros()
+}
+
+// ---------------------------------------------------------------------------
+// Where a moved vDSO may sit (Kconfig USER_ASLR)
+// ---------------------------------------------------------------------------
+//
+// The kernel's identity maps claim user address space a whole 2 MiB slot at a
+// time ([`ranges_share_a_2mib_slot`]), and which slots a board claims is known
+// only once its devices are mapped. A moved vDSO takes one slot of a fixed
+// window; a slot any device window touches is never drawn, and once a vDSO
+// sits in a slot no device window may be mapped over it ([`VdsoSlots`]).
+
+/// log2 of a slot.
+pub const VDSO_SLOT_SHIFT: u32 = 21;
+/// Slots in the window; the highest is [`VDSO_USER_BASE`]'s.
+pub const VDSO_WINDOW_SLOTS: usize = 128;
+/// The first byte of the window's lowest slot.
+pub const VDSO_WINDOW_BASE: usize = VDSO_USER_BASE + (1 << VDSO_SLOT_SHIFT) - (VDSO_WINDOW_SLOTS << VDSO_SLOT_SHIFT);
+const VDSO_WINDOW_END: usize = VDSO_WINDOW_BASE + (VDSO_WINDOW_SLOTS << VDSO_SLOT_SHIFT);
+
+/// The base of window slot `i`, or of the highest slot for an `i` past the window.
+pub const fn window_slot_base(i: usize) -> usize {
+    let i = if i < VDSO_WINDOW_SLOTS { i } else { VDSO_WINDOW_SLOTS - 1 };
+    VDSO_WINDOW_BASE + (i << VDSO_SLOT_SHIFT)
+}
+
+/// Is `base` where a vDSO may be: the fixed base or a slot of the window.
+pub const fn is_vdso_base(base: usize) -> bool {
+    base == VDSO_USER_BASE
+        || (base >= VDSO_WINDOW_BASE && base < VDSO_WINDOW_END && base & ((1 << VDSO_SLOT_SHIFT) - 1) == 0)
+}
+
+/// The window slots `[base, base + size)` touches, bit `i` for slot `i`. Every
+/// slot for an empty range or one that wraps: the caller asks whether it may map it.
+pub const fn window_slots_of(base: usize, size: usize) -> u128 {
+    let Some(last) = last_byte(base, size) else { return u128::MAX };
+    if last < VDSO_WINDOW_BASE || base >= VDSO_WINDOW_END {
+        return 0;
+    }
+    let first = if base < VDSO_WINDOW_BASE { 0 } else { (base - VDSO_WINDOW_BASE) >> VDSO_SLOT_SHIFT };
+    let top = if last >= VDSO_WINDOW_END { VDSO_WINDOW_SLOTS - 1 } else { (last - VDSO_WINDOW_BASE) >> VDSO_SLOT_SHIFT };
+    let n = top - first + 1;
+    let run = if n >= VDSO_WINDOW_SLOTS { u128::MAX } else { (1u128 << n) - 1 };
+    run << first
+}
+
+/// The board's free slots, learnt as its device windows are mapped, and the
+/// slots a vDSO was placed in. One per kernel; both sets only grow.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VdsoSlots {
+    /// A device window touches the slot, or a page table showed it occupied: no vDSO is drawn there.
+    pub taken: u128,
+    /// A vDSO was placed in the slot: no device window may be mapped over it.
+    pub used: u128,
+}
+
+impl VdsoSlots {
+    /// Every slot free, none used.
+    pub const fn new() -> Self {
+        VdsoSlots { taken: 0, used: 0 }
+    }
+
+    /// Before the kernel maps the device window `[base, base + size)`: `false`
+    /// refuses it (a vDSO is in one of its slots); otherwise its slots are taken.
+    pub fn claim_device(&mut self, base: usize, size: usize) -> bool {
+        let slots = window_slots_of(base, size);
+        if slots & self.used != 0 && !cfg!(feature = "vdso-slot-claim-canary") {
+            return false;
+        }
+        self.taken |= slots;
+        true
+    }
+
+    /// Slots a vDSO may be drawn in.
+    pub const fn free(&self) -> u128 {
+        !self.taken
+    }
+
+    /// The slot for the keyed draw `word`: the `k`th free slot with `k` a
+    /// multiply-shift of `word`, so every free slot is as likely. `None` when none is free.
+    pub fn pick(&self, word: u64) -> Option<usize> {
+        let mut free = self.free();
+        let n = free.count_ones();
+        if n == 0 {
+            return None;
+        }
+        if cfg!(feature = "vdso-fixed-canary") {
+            return Some(VDSO_WINDOW_SLOTS - 1);
+        }
+        let k = ((word as u128 * n as u128) >> 64) as u32;
+        for _ in 0..k {
+            free &= free - 1;
+        }
+        Some(free.trailing_zeros() as usize)
+    }
+
+    /// Slot `i` holds a vDSO from now on.
+    pub fn place(&mut self, i: usize) {
+        if i < VDSO_WINDOW_SLOTS {
+            self.used |= 1 << i;
+        }
+    }
+
+    /// Slot `i` was found occupied: it is not drawn again.
+    pub fn refuse(&mut self, i: usize) {
+        if i < VDSO_WINDOW_SLOTS {
+            self.taken |= 1 << i;
+        }
+    }
 }
 
 const _: () = {
     assert!(VDSO_SYSCALL_STRIDE.is_power_of_two());
-    assert!(VDSO_SYSCALL_ENTRIES * VDSO_SYSCALL_STRIDE <= VDSO_SIGTRAMP_OFFSET);
-    assert!(VDSO_SIGTRAMP_OFFSET + 8 <= 0x1000);
+    assert!(VDSO_SYSCALL_ENTRIES * VDSO_SYSCALL_STRIDE <= 0x1000);
     assert!(VDSO_CODE_OFFSET >= VDSO_GRANULE_MAX && VDSO_CODE_OFFSET % VDSO_GRANULE_MAX == 0);
     assert!(crate::syscall_nr::SYS_NR_RESERVED_UPPER <= VDSO_SYSCALL_ENTRIES as u64);
     assert!(VDSO_CODE_VA >> 21 == VDSO_USER_BASE >> 21, "the code page leaves the data page's 2 MiB slot");
     assert!(VDSO_CODE_VA + VDSO_GRANULE_MAX <= crate::foreign::RUNTIME_BASE);
+    assert!(VDSO_WINDOW_SLOTS == u128::BITS as usize);
+    assert!(VDSO_WINDOW_BASE % (1 << VDSO_SLOT_SHIFT) == 0 && VDSO_USER_BASE % (1 << VDSO_SLOT_SHIFT) == 0);
+    assert!(window_slot_base(VDSO_WINDOW_SLOTS - 1) == VDSO_USER_BASE);
+    assert!(VDSO_CODE_OFFSET + VDSO_GRANULE_MAX <= 1 << VDSO_SLOT_SHIFT, "a moved vDSO leaves its slot");
 };
 
 // No `#[cfg(test)]` here: this crate builds under the workspace's `no_std`
@@ -185,7 +352,8 @@ pub const VDSO_TASK_MAGIC: u32 = 0x5654_534B;
 pub const VTP_MAGIC: usize = 0;
 /// `u32`: the page seqlock; odd while the kernel writes.
 pub const VTP_SEQ: usize = 8;
-/// `u32`: the TID the page belongs to.
+/// `u32`: the TID the page belongs to, the key a decision receipt is looked up with. It is reused, and no call takes it
+/// as authority.
 pub const VTP_OWNER_TID: usize = 12;
 /// `u64`: timebase ticks charged to the task, sampled at timer interrupts.
 pub const VTP_CPU_TIME: usize = 16;
@@ -193,7 +361,8 @@ pub const VTP_CPU_TIME: usize = 16;
 pub const VTP_SW_VOLUNTARY: usize = 24;
 /// `u64`: preemptions by the timer.
 pub const VTP_SW_PREEMPTED: usize = 32;
-/// `u32`: the `ready_site` tag of the task's last dispatch.
+/// `u32`: the `ready_site` tag of the task's last dispatch, for a person to read. Its values name places in one
+/// kernel build and have no stable meaning.
 pub const VTP_LAST_READY_SITE: usize = 40;
 /// `u32`: bit `t` set when a sensor endpoint for type `t` was bound.
 pub const VTP_SENSOR_MASK: usize = 44;
@@ -223,9 +392,18 @@ pub const VTP_LAST_DECISION: usize = VTP_SENSORS + VTP_SENSOR_SLOTS * VTP_SENSOR
 /// `u32` at offset 4: the per-task page's layout version, [`VDSO_TASK`] as its
 /// word.
 pub const VTP_VERSION: usize = 4;
+/// Minor 3 of the per-task page: the task's system call count at [`VTP_SYSCALLS`].
+pub const VDSO_TASK_MINOR_SYSCALLS: u16 = 3;
+/// Minor 4 of the per-task page: the Domain's label at [`VTP_DOMAIN_LABEL`]. Minor 2 is not served yet: its words
+/// read 0.
+pub const VDSO_TASK_MINOR_DOMAIN_LABEL: u16 = 4;
 /// The per-task page's layout version ([`crate::version`]): a reader takes any
-/// minor of its major and reads the offsets it knows.
-pub const VDSO_TASK: crate::version::Version = crate::version::Version::new(1, 0);
+/// minor of its major and reads the offsets it knows. A word of a minor this kernel skips reads 0.
+pub const VDSO_TASK: crate::version::Version = crate::version::Version::new(1, VDSO_TASK_MINOR_DOMAIN_LABEL);
+/// `u64`: the label of the owner's Domain, one number for every thread of a process, kept across an exec and never
+/// given to another Domain before a reboot (0: none). It tells processes apart in a log or a file name. It is not
+/// authority and no call takes it: a handle names a Domain.
+pub const VTP_DOMAIN_LABEL: usize = VTP_SENSOR_COUNT + 32;
 /// [`VDSO_TASK`] as the word the kernel writes at [`VTP_VERSION`].
 pub const VDSO_TASK_VERSION: u32 = VDSO_TASK.to_word();
 /// `u64` inside a slot: when the published value was ACQUIRED,
@@ -255,23 +433,25 @@ pub const VTP_SENSOR_ACQ_NS: usize = 48;
 // the layout: a reader that does not know a bit ignores it. When an ISA's
 // first word fills, its next bits go to [`VDSO_HWCAP2_OFFSET`] (AT_HWCAP2).
 
+/// Byte offset of the page's seqlock (`u32`), odd while the kernel writes. It covers the uptime words, the CPU count and
+/// the online mask.
+pub const VDSO_SEQ_OFFSET: usize = 8;
 /// Byte offset of the `hwcap` word in the vDSO page.
 pub const VDSO_HWCAP_OFFSET: usize = 40;
 
 // ── Counter scale (`VdsoData::counter_*`, byte offsets 48..72) ──────────────
 //
-// Where the counter ring 3 reads (`rdtsc` on x86_64) does not run at the
-// kernel clock's rate (TIMER_FREQ), the kernel publishes its own conversion,
-// written once before the first user task:
-//   ticks = ticks_base + ((counter - counter_base) * mult) >> 32
-// (64x64 -> 128-bit product). All three are 0 where the counter IS the clock
-// (riscv64 `rdtime`) or ring 3 does not read it (aarch64 today).
+// How ring 3 turns the counter it reads (`rdtime`, `cntvct_el0`, `rdtsc`) into
+// the kernel clock's ticks, the same on every ISA; [`crate::time::CounterWords`]
+// is the contract and [`crate::time::counter_ticks`] the one reader. A counter
+// that is the clock publishes the multiplier 2^32
+// ([`crate::time::COUNTER_MULT_ONE`]), never 0: 0 is "ask the kernel".
 
 /// Byte offset of the counter value at the conversion's base.
 pub const VDSO_COUNTER_BASE_OFFSET: usize = 48;
 /// Byte offset of the clock tick count at the conversion's base.
 pub const VDSO_TICKS_BASE_OFFSET: usize = 56;
-/// Byte offset of the 32.32 fixed-point counter-to-tick multiplier.
+/// Byte offset of the 32.32 fixed-point counter-to-tick multiplier; 0: ring 3 does not convert.
 pub const VDSO_COUNTER_MULT_OFFSET: usize = 64;
 
 // ── Second hwcap word and layout version (byte offsets 72..84) ──────────────
@@ -285,9 +465,19 @@ pub const VDSO_HWCAP2_OFFSET: usize = 72;
 /// boot, before the first user task, outside the seqlock (like `flags` and
 /// `hwcap`).
 pub const VDSO_LAYOUT_VERSION_OFFSET: usize = 80;
+/// Minor 1 of the page: the generator generation and flags ([`VDSO_RNG_GEN_OFFSET`]). Every
+/// published minor has a constant of this form, unique and in sequence; [`VDSO_LAYOUT`] takes the
+/// last, so two changes cannot claim one minor.
+pub const VDSO_LAYOUT_MINOR_RNG: u16 = 1;
+/// Minor 2 of the page: the kernel page size word at [`VDSO_PAGE_SIZE_OFFSET`].
+pub const VDSO_LAYOUT_MINOR_PAGE_SIZE: u16 = 2;
+/// Minor 3 of the page: the second clock block at [`VDSO_CLOCK2_OFFSET`].
+pub const VDSO_LAYOUT_MINOR_CLOCK: u16 = 3;
+/// Minor 4 of the page: the CPU count and the online-CPU mask at [`VDSO_NCPU_OFFSET`].
+pub const VDSO_LAYOUT_MINOR_NCPU: u16 = 4;
 /// The page's layout version ([`crate::version`]): a reader takes any minor
 /// of its major and reads the offsets it knows.
-pub const VDSO_LAYOUT: crate::version::Version = crate::version::Version::new(1, 1);
+pub const VDSO_LAYOUT: crate::version::Version = crate::version::Version::new(1, VDSO_LAYOUT_MINOR_NCPU);
 /// [`VDSO_LAYOUT`] as the word the kernel writes at
 /// [`VDSO_LAYOUT_VERSION_OFFSET`].
 pub const VDSO_LAYOUT_VERSION: u32 = VDSO_LAYOUT.to_word();
@@ -308,8 +498,97 @@ pub const VDSO_RNG_GEN_OFFSET: usize = 120;
 pub const VDSO_RNG_FLAGS_OFFSET: usize = 128;
 /// Once set, the following generation load sees at least the first credited reseed.
 pub const VDSO_RNG_READY: u32 = 1;
-/// Extent of the published data, including the final alignment padding.
-pub const VDSO_DATA_END: usize = 136;
+/// Byte offset of the kernel's page size (`u32`), in the padding after the generator flags (layout 1.2).
+/// Written once at boot, outside the seqlock; the kernel never reads it back.
+pub const VDSO_PAGE_SIZE_OFFSET: usize = 132;
+/// Largest page size a program accepts from [`VDSO_PAGE_SIZE_OFFSET`].
+pub const VDSO_PAGE_SIZE_MAX: usize = 65536;
+/// Byte offset of the second clock block ([`crate::time::ClockRateWords`], 48 bytes, layout 1.3): the
+/// rate REAL and TAI run at and the instant it holds from. Its own seqlock
+/// generation (`u32` at +0) covers the clock words too.
+pub const VDSO_CLOCK2_OFFSET: usize = 136;
+/// [`VDSO_CLOCK2_OFFSET`] + 8: `u64` monotonic nanoseconds at the base.
+pub const VDSO_CLOCK2_MONO_BASE: usize = VDSO_CLOCK2_OFFSET + 8;
+/// [`VDSO_CLOCK2_OFFSET`] + 16: `u64` real-clock nanoseconds at the base.
+pub const VDSO_CLOCK2_REAL_BASE: usize = VDSO_CLOCK2_OFFSET + 16;
+/// [`VDSO_CLOCK2_OFFSET`] + 24: `i64` rate of the real clock against the
+/// monotonic one, in parts per billion.
+pub const VDSO_CLOCK2_RATE_PPB: usize = VDSO_CLOCK2_OFFSET + 24;
+/// [`VDSO_CLOCK2_OFFSET`] + 32: `u64` count of steps (a jump, not a slew).
+pub const VDSO_CLOCK2_STEP_GEN: usize = VDSO_CLOCK2_OFFSET + 32;
+/// Bytes of the second clock block; the last 8 are reserved, zero.
+pub const VDSO_CLOCK2_SIZE: usize = 48;
+/// `u32`: the CPUs this kernel found and was built for, right behind the second clock block. Fixed before the first
+/// user task.
+pub const VDSO_NCPU_OFFSET: usize = VDSO_CLOCK2_OFFSET + VDSO_CLOCK2_SIZE;
+/// `u32`: the byte offset of the online-CPU mask in the page.
+pub const VDSO_ONLINE_MASK_AT_OFFSET: usize = VDSO_NCPU_OFFSET + 4;
+/// `u32`: the length of the online-CPU mask in bytes, whole `u64` words, at most
+/// [`VDSO_ONLINE_MASK_MAX`].
+pub const VDSO_ONLINE_MASK_LEN_OFFSET: usize = VDSO_NCPU_OFFSET + 8;
+/// Where the mask sits in this minor: the end of the fixed words, so a later
+/// minor adds fixed words before it and moves only the word that names it.
+pub const VDSO_ONLINE_MASK_AT: usize = VDSO_NCPU_OFFSET + 16;
+/// The largest mask: 1024 CPUs.
+pub const VDSO_ONLINE_MASK_MAX: usize = 128;
+/// Extent of the published data, the mask at its largest included.
+pub const VDSO_DATA_END: usize = VDSO_ONLINE_MASK_AT + VDSO_ONLINE_MASK_MAX;
+
+/// Copy the online-CPU mask of a data page into `out`, CPU `i` as bit `i % 64` of word `i / 64`, and
+/// answer how many words the kernel publishes: more than `out` holds means `out` is a prefix. Words of `out` past the
+/// published ones are 0. 0 words: a layout without the mask. `u32_at` loads the page's word at an offset
+/// inside its first 4096 bytes, volatile.
+pub fn online_mask(u32_at: impl Fn(usize) -> u32, out: &mut [u64]) -> usize {
+    use core::sync::atomic::{fence, Ordering};
+    let layout = crate::version::Version::from_word(u32_at(VDSO_LAYOUT_VERSION_OFFSET));
+    if layout.major != VDSO_LAYOUT.major || layout.minor < VDSO_LAYOUT_MINOR_NCPU {
+        out.fill(0);
+        return 0;
+    }
+    loop {
+        let seq = u32_at(VDSO_SEQ_OFFSET);
+        if seq & 1 == 0 {
+            fence(Ordering::Acquire);
+            let (at, len) = (u32_at(VDSO_ONLINE_MASK_AT_OFFSET) as usize, u32_at(VDSO_ONLINE_MASK_LEN_OFFSET) as usize);
+            let sound = at % 8 == 0 && len % 8 == 0 && len <= VDSO_ONLINE_MASK_MAX && at <= 4096 - VDSO_ONLINE_MASK_MAX;
+            let words = if sound { len / 8 } else { 0 };
+            for (i, w) in out.iter_mut().enumerate() {
+                *w = if i < words { u64::from(u32_at(at + i * 8)) | u64::from(u32_at(at + i * 8 + 4)) << 32 } else { 0 };
+            }
+            fence(Ordering::Acquire);
+            if u32_at(VDSO_SEQ_OFFSET) == seq {
+                return words;
+            }
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// The smallest page an image of this build runs on: 4096, or the aarch64 granule `AZOS_PAGE_SIZE`
+/// gives at build time. The running kernel's page (the vDSO word) may be larger, never smaller.
+pub const PAGE_FLOOR: usize = match option_env!("AZOS_PAGE_SIZE") {
+    None => 4096,
+    Some(s) => parse_page_floor(s.as_bytes()),
+};
+
+const fn parse_page_floor(s: &[u8]) -> usize {
+    let mut v = 0usize;
+    let mut i = 0;
+    while i < s.len() {
+        assert!(s[i] >= b'0' && s[i] <= b'9', "AZOS_PAGE_SIZE must be a decimal byte count");
+        v = v * 10 + (s[i] - b'0') as usize;
+        i += 1;
+    }
+    assert!(v == 4096 || v == 16384 || v == 65536, "AZOS_PAGE_SIZE must be 4096, 16384 or 65536");
+    v
+}
+
+/// Is `word` a page size a program built for `floor` can run on: a power of two from `floor` to
+/// [`VDSO_PAGE_SIZE_MAX`]?
+pub const fn page_word_ok(word: u32, floor: usize) -> bool {
+    let w = word as usize;
+    w.is_power_of_two() && w >= floor && w <= VDSO_PAGE_SIZE_MAX
+}
 
 // ── aarch64 (ID registers, `arch/aarch64/src/features.rs`) ──────
 
@@ -371,6 +650,33 @@ pub const HWCAP_RV_PMU_CYCLES: u64 = 1 << 4;
 /// riscv64 `rdinstret` readable from U-mode (`scounteren.IR`), as above.
 pub const HWCAP_RV_PMU_INSTR: u64 = 1 << 5;
 
+// Reserved numbers: the kernel sets none of these yet.
+
+/// riscv64 F and D usable in ring 3.
+pub const HWCAP_RV_FD: u64 = 1 << 6;
+/// riscv64 Zba: address generation (`sh1add`, `add.uw`, ...).
+pub const HWCAP_RV_ZBA: u64 = 1 << 7;
+/// riscv64 Zbs: single-bit operations (`bset`, `bext`, ...).
+pub const HWCAP_RV_ZBS: u64 = 1 << 8;
+/// riscv64 Zicond: `czero.eqz`, `czero.nez`.
+pub const HWCAP_RV_ZICOND: u64 = 1 << 9;
+/// riscv64 Zfa: additional floating-point instructions.
+pub const HWCAP_RV_ZFA: u64 = 1 << 10;
+/// riscv64 Zfh or Zfhmin: half-precision floating point.
+pub const HWCAP_RV_ZFH: u64 = 1 << 11;
+/// riscv64 Zcb: additional compressed instructions.
+pub const HWCAP_RV_ZCB: u64 = 1 << 12;
+/// riscv64 Zicboz: `cbo.zero` in U-mode, only with `senvcfg.CBZE` set.
+pub const HWCAP_RV_ZICBOZ: u64 = 1 << 18;
+/// riscv64 Zicbom: `cbo.clean` and `cbo.flush` in U-mode, only with `senvcfg.CBCFE` set.
+pub const HWCAP_RV_ZICBOM: u64 = 1 << 19;
+/// riscv64 Zawrs: `wrs.nto`, `wrs.sto`.
+pub const HWCAP_RV_ZAWRS: u64 = 1 << 20;
+/// riscv64 Zacas: `amocas.w`, `amocas.d`, `amocas.q`.
+pub const HWCAP_RV_ZACAS: u64 = 1 << 21;
+/// riscv64 Ztso: total store ordering. A property, not an instruction.
+pub const HWCAP_RV_ZTSO: u64 = 1 << 22;
+
 // ── x86_64 (CPUID, `arch/x86_64/src/features.rs`) ───────────────
 //
 // Each under its Kconfig `X86_<NAME>` policy.
@@ -403,8 +709,10 @@ pub const HWCAP_X86_RDSEED: u64 = 1 << 11;
 /// x86_64 ADX (`adcx`, `adox`).
 pub const HWCAP_X86_ADX: u64 = 1 << 12;
 /// x86_64 FSGSBASE (`rdfsbase`, `wrgsbase`, ...), only with CR4.FSGSBASE
-/// set: without it the instructions #UD. Today the kernel does not set it,
-/// so the bit stays 0.
+/// set: without it the instructions #UD. The bit also says the kernel keeps
+/// both bases per thread, whoever wrote them. Today the kernel does not set
+/// it, so the bit stays 0: the FS base is what `SYS_THREAD_CREATE` or
+/// `DOMAIN_SET_THREAD_POINTER` installed, and the GS base is 0.
 pub const HWCAP_X86_FSGSBASE: u64 = 1 << 13;
 /// x86_64 protection keys (`rdpkru`/`wrpkru`), only with CR4.PKE set:
 /// without it they #UD. Today the bit stays 0.
@@ -465,8 +773,10 @@ const A64_BITS: [u64; 12] = [
     HWCAP_A64_PAUTH, HWCAP_A64_BTI, HWCAP_A64_MTE, HWCAP_A64_MTE_SYNC, HWCAP_A64_SVE,
     HWCAP_A64_PMU_CYCLES, HWCAP_A64_PMU_INSTR,
 ];
-const RV_BITS: [u64; 6] = [
+const RV_BITS: [u64; 18] = [
     HWCAP_RV_ZBB, HWCAP_RV_ZBC, HWCAP_RV_V, HWCAP_RV_ZKNH, HWCAP_RV_PMU_CYCLES, HWCAP_RV_PMU_INSTR,
+    HWCAP_RV_FD, HWCAP_RV_ZBA, HWCAP_RV_ZBS, HWCAP_RV_ZICOND, HWCAP_RV_ZFA, HWCAP_RV_ZFH, HWCAP_RV_ZCB,
+    HWCAP_RV_ZICBOZ, HWCAP_RV_ZICBOM, HWCAP_RV_ZAWRS, HWCAP_RV_ZACAS, HWCAP_RV_ZTSO,
 ];
 const X86_BITS: [u64; 21] = [
     HWCAP_X86_SSE4_2, HWCAP_X86_POPCNT, HWCAP_X86_AVX2, HWCAP_X86_BMI1, HWCAP_X86_BMI2,
@@ -491,3 +801,67 @@ const _: () = assert!(
         && HWCAP_RV_ALL.count_ones() as usize == RV_BITS.len()
         && HWCAP_X86_ALL.count_ones() as usize == X86_BITS.len()
 );
+
+// ── The layout series ───────────────────────────────────────────────────────
+//
+// Both pages grow by whole words appended behind what is published, one step
+// per landed card, each with its own minor constant: a word is never grown in
+// place and never moved, so a reader of any minor of the major reads the
+// offsets it knows. A step's offsets are fixed here, before its card lands;
+// until then no kernel writes them. A minor may be skipped (a step the owner
+// declines): the others keep their numbers.
+
+/// Skipped per-task page minor; no words were assigned.
+pub const VDSO_TASK_RESERVED_UNUSED: u16 = 1;
+/// Per-task page minor of the run-time words.
+pub const VDSO_TASK_RESERVED_RUNTIME: u16 = 2;
+/// Per-task page minor of the sensor count word and the slot words.
+pub const VDSO_TASK_RESERVED_SENSORS: u16 = 5;
+
+/// Per-task page minor of the address-space word.
+pub const VDSO_TASK_RESERVED_VA_TOP: u16 = 6;
+
+/// Per-task page, [`VDSO_TASK_RESERVED_RUNTIME`]: `u64` nanoseconds the task has
+/// run, behind [`VTP_LAST_DECISION`] and the sensor count.
+pub const VTP_RUNTIME_NS: usize = VTP_SENSOR_COUNT + 8;
+/// `u64`: the vDSO-clock nanosecond the task last went on a CPU.
+pub const VTP_ON_CPU_SINCE: usize = VTP_SENSOR_COUNT + 16;
+/// Per-task page, [`VDSO_TASK_MINOR_SYSCALLS`]: `u64` system calls the task has made, every number counted once as it
+/// enters the kernel (a call the pledge mask refuses too), from the task's own start and never reset by an exec.
+/// Published with the other counters, so it is as current as the last timer interrupt; 0 when the kernel counts no
+/// entries (`DOMAIN_ENTRY_COUNTERS` off) or for a task with no Domain.
+pub const VTP_SYSCALLS: usize = VTP_SENSOR_COUNT + 24;
+/// Per-task page, [`VDSO_TASK_RESERVED_VA_TOP`]: `u64`, one past the highest
+/// address the kernel maps for the task's Domain, fixed for its life. The build,
+/// the machine and the image decide it, not the ISA: an allocator that keeps
+/// marks in the high bits of a pointer reads it instead of assuming a width.
+pub const VTP_USER_VA_TOP: usize = VTP_SENSOR_COUNT + 40;
+
+/// Per-task page, [`VDSO_TASK_RESERVED_SENSORS`]: `u32`, the number of sensor
+/// slots the kernel publishes for the task (0: none granted; the kernel
+/// writes it from the topology). The reader walks the slots up to it: the
+/// first [`VTP_SENSOR_SLOTS`] at [`VTP_SENSORS`], any more from
+/// [`VTP_SENSORS_EXT`], at most [`VTP_SENSOR_COUNT_MAX`].
+pub const VTP_SENSOR_COUNT: usize = VTP_LAST_DECISION + 8;
+/// Offset of the first slot past [`VTP_SENSOR_SLOTS`]: slot `i` is at
+/// `VTP_SENSORS_EXT + (i - VTP_SENSOR_SLOTS) * VTP_SENSOR_STRIDE`.
+pub const VTP_SENSORS_EXT: usize = 768;
+/// The largest count that fits the smallest page.
+pub const VTP_SENSOR_COUNT_MAX: usize = VTP_SENSOR_SLOTS + (4096 - VTP_SENSORS_EXT) / VTP_SENSOR_STRIDE;
+/// Slot-relative `u32`, [`VDSO_TASK_RESERVED_SENSORS`]: the slot's flags.
+pub const VTP_SENSOR_FLAGS: usize = 56;
+/// Slot-relative `u32`, [`VDSO_TASK_RESERVED_SENSORS`]: which instance of its
+/// type the slot publishes.
+pub const VTP_SENSOR_INSTANCE: usize = 60;
+
+const _: () = {
+    assert!(VDSO_LAYOUT_MINOR_PAGE_SIZE < VDSO_LAYOUT_MINOR_CLOCK && VDSO_LAYOUT_MINOR_CLOCK < VDSO_LAYOUT_MINOR_NCPU);
+    assert!(VDSO_TASK_RESERVED_RUNTIME < VDSO_TASK_MINOR_SYSCALLS && VDSO_TASK_MINOR_SYSCALLS < VDSO_TASK_MINOR_DOMAIN_LABEL);
+    assert!(VDSO_TASK_MINOR_DOMAIN_LABEL < VDSO_TASK_RESERVED_SENSORS && VDSO_TASK_RESERVED_SENSORS < VDSO_TASK_RESERVED_VA_TOP);
+    assert!(VDSO_RNG_FLAGS_OFFSET + 8 <= VDSO_CLOCK2_OFFSET && VDSO_CLOCK2_OFFSET % 8 == 0);
+    assert!(VDSO_CLOCK2_RATE_PPB + 8 <= VDSO_CLOCK2_STEP_GEN && VDSO_CLOCK2_STEP_GEN + 8 <= VDSO_CLOCK2_OFFSET + VDSO_CLOCK2_SIZE);
+    assert!(VDSO_ONLINE_MASK_AT % 8 == 0 && VDSO_ONLINE_MASK_MAX % 8 == 0 && VDSO_DATA_END <= 0x1000);
+    assert!(VTP_SENSOR_COUNT + 4 <= VTP_RUNTIME_NS && VTP_SYSCALLS + 8 <= VTP_DOMAIN_LABEL && VTP_DOMAIN_LABEL + 8 <= VTP_USER_VA_TOP && VTP_USER_VA_TOP + 8 <= VTP_SENSORS_EXT);
+    assert!(VTP_SENSORS_EXT % VTP_SENSOR_STRIDE == 0 && VTP_SENSORS_EXT >= VTP_LAST_DECISION + 8);
+    assert!(VTP_SENSOR_FLAGS == VTP_SENSOR_STRIDE - 8 && VTP_SENSOR_INSTANCE == VTP_SENSOR_FLAGS + 4);
+};

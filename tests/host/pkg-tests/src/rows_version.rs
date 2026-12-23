@@ -32,7 +32,7 @@ fn rows_of_a_newer_major_are_refused_by_name() {
 
 #[test]
 fn rows_of_a_newer_minor_skip_only_opt_keys() {
-    let head = format!("format = {CAPS_FORMAT_MAX}\nformat_minor = {}\n", CAPS_FORMAT_MINOR + 1);
+    let head = format!("format = \"{CAPS_FORMAT_MAX}.{}\"\n", CAPS_FORMAT_MINOR + 1);
     let a = install(&with_rows(&head, "opt_label = \"vision\"\n"), &dev()).expect("an unknown opt_ key is skipped");
     assert_eq!(a.rows, 1);
     for (extra, want) in [
@@ -43,6 +43,6 @@ fn rows_of_a_newer_minor_skip_only_opt_keys() {
         assert_eq!(install(&with_rows(&head, extra), &dev()).err(), Some(Refusal::Rows(want)), "{extra}");
     }
     // The package's own version is read exactly.
-    let own = format!("format = {CAPS_FORMAT_MAX}\nformat_minor = {CAPS_FORMAT_MINOR}\n");
+    let own = format!("format = \"{CAPS_FORMAT_MAX}.{CAPS_FORMAT_MINOR}\"\n");
     assert_eq!(install(&with_rows(&own, "opt_label = \"vision\"\n"), &dev()).err(), Some(Refusal::Rows(ParseError::UnknownField)));
 }

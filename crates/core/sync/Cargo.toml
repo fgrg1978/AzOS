@@ -12,6 +12,7 @@ azos_arch = { workspace = true }
 azos_common = { workspace = true }
 azos_decision = { workspace = true }
 azos_percpu = { workspace = true }
+azos_rings = { workspace = true }
 azos_sched_core = { workspace = true }
 azos_time = { workspace = true }
 
@@ -41,9 +42,15 @@ pi-exited-owner-canary = []
 pi-depth-admit-canary = []
 pi-depth-short-canary = []
 pi-depth-no-record-canary = []
+# CallTask graph edge canaries.
+lend-edge-sticky-canary = []
+lend-edge-no-cycle-canary = []
+calltask-double-edge-canary = []
 # A wait-graph heap loses its leftist shape: `irqoff_wait_graph_user_sized` holds
 # the graph lock past LOCK_MAX_HOLD_US, and the host test's visits grow with the set.
 pi-heap-no-swap-canary = []
+# A slot already in a wait-graph heap is linked a second time.
+pi-heap-twice-canary = []
 # `Graph::set_owner` takes the lazy scan in one hold again: with thousands of lazy
 # waiters `irqoff_wait_graph_user_sized` holds the graph lock past LOCK_MAX_HOLD_US.
 owner-scan-one-hold-canary = []

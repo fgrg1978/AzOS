@@ -8,7 +8,7 @@ aarch64_file_map_canary_group() {
     local log="$CI_LOG_DIR/aarch64-file-map-canary.log" img="$CI_LOG_DIR/kernel-aarch64-file-map-canary.img" disk="$CI_LOG_DIR/disk-aarch64-file-map-canary.img"
     rm -f "$log"
     printf "  %-26s" "aarch64 file mapping canary boot..."
-    if ! a64_kbuild "qemu,captest-row" || ! make $AZOS_OUT/build/disk-aarch64-captest.img >/dev/null 2>&1; then
+    if ! a64_kbuild "qemu,captest-row" || ! logged make $AZOS_OUT/build/disk-aarch64-captest.img; then
         bad; echo "      the aarch64 captest kernel or disk did not build"; return
     fi
     cp "$A64_IMG" "$img"; cp $AZOS_OUT/build/disk-aarch64-captest.img "$disk"

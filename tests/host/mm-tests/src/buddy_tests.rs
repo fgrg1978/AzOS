@@ -20,31 +20,35 @@ use super::buddy::{order_for, Buddy, Pcp, MAX_ORDER};
 
 /// What `pmm::alloc` does on a cache miss: a batch off the lists as a chain,
 /// spliced onto the cache. Returns the frames it got.
-fn refill(pcp: &Pcp, f: &Fx, b: &mut Buddy, n: usize) -> usize {
-    let c = b.take_chain(&f.t, n);
+fn refill(pcp: &Pcp, f: &Fx, b: &Buddy, n: usize) -> usize {
+    let inflight = AtomicUsize::new(0);
+    let c = b.take_chain(&f.t, n, &inflight, 0);
     let got = c.len();
+    assert_eq!(inflight.load(Relaxed), got, "every frame taken is counted in flight");
     pcp.splice(&f.t, c);
     got
 }
 
 /// What `pmm::free` does when the cache is full: the newest `n` frames cut
 /// off as a chain and released to the lists.
-fn drain(pcp: &Pcp, f: &Fx, b: &mut Buddy, n: usize) -> usize {
+fn drain(pcp: &Pcp, f: &Fx, b: &Buddy, n: usize) -> usize {
     let c = pcp.detach(&f.t, n);
     let gave = c.len();
-    b.release_chain(&f.t, c);
+    let inflight = AtomicUsize::new(gave);
+    b.release_chain(&f.t, c, &inflight, gave);
+    assert_eq!(inflight.load(Relaxed), 0, "every frame given back leaves the in-flight count");
     gave
 }
 use super::frame::*;
-use core::sync::atomic::Ordering::Relaxed;
+use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 /// A private descriptor table and the vector it points into.
-struct Fx {
+pub(super) struct Fx {
     _descs: Vec<FrameDesc>,
-    t: FrameTable,
+    pub(super) t: FrameTable,
 }
 
-fn fx(first: usize, n: usize, flags: u32) -> Fx {
+pub(super) fn fx(first: usize, n: usize, flags: u32) -> Fx {
     let descs: Vec<FrameDesc> = (0..n).map(|_| FrameDesc::new(flags)).collect();
     // SAFETY: the vector's buffer is not moved or dropped while `Fx` lives.
     let t = unsafe { FrameTable::new(descs.as_ptr(), Pfn(first), n) };
@@ -55,13 +59,13 @@ fn fx(first: usize, n: usize, flags: u32) -> Fx {
 /// lists as the fewest aligned blocks.
 fn seeded(first: usize, n: usize) -> (Fx, Buddy) {
     let f = fx(first, n, F_FREE);
-    let mut b = Buddy::new();
+    let b = Buddy::new();
     b.release_range(&f.t, Pfn(first), Pfn(first + n));
     (f, b)
 }
 
 /// What `pmm::free` does to a block before it releases it.
-fn give_back(f: &Fx, b: &mut Buddy, pfn: Pfn, order: usize) {
+fn give_back(f: &Fx, b: &Buddy, pfn: Pfn, order: usize) {
     for i in 0..1usize << order {
         f.t.get(Pfn(pfn.0 + i)).unwrap().flags.store(F_FREE, Relaxed);
     }
@@ -160,7 +164,7 @@ fn seeding_makes_the_fewest_aligned_blocks() {
 /// halves); freeing it merges them all back into the one block.
 #[test]
 fn a_split_keeps_every_frame_it_does_not_hand_out() {
-    let (f, mut b) = seeded(0, 64);
+    let (f, b) = seeded(0, 64);
     assert_eq!(b.blocks(6), 1);
     let p = b.alloc(&f.t, 0).expect("a free block");
     assert_eq!(p, Pfn(0), "the lowest frame of the block");
@@ -175,9 +179,9 @@ fn a_split_keeps_every_frame_it_does_not_hand_out() {
 
 #[test]
 fn a_freed_block_merges_back_to_the_block_it_came_from() {
-    let (f, mut b) = seeded(0, 64);
+    let (f, b) = seeded(0, 64);
     let p = b.alloc(&f.t, 0).unwrap();
-    give_back(&f, &mut b, p, 0);
+    give_back(&f, &b, p, 0);
     assert_eq!(b.blocks(6), 1, "the 64-frame block is whole again");
     assert_eq!(b.free_frames(), 64);
     for order in 0..6 {
@@ -191,7 +195,7 @@ fn a_freed_block_merges_back_to_the_block_it_came_from() {
 /// returning them all rebuilds the one big block.
 #[test]
 fn blocks_are_naturally_aligned_disjoint_and_come_back_whole() {
-    let (f, mut b) = seeded(0, 512);
+    let (f, b) = seeded(0, 512);
     let mut taken: Vec<(Pfn, usize)> = Vec::new();
     for order in [3, 0, 5, 1, 2, 4, 0, 6, 1, 3] {
         let p = b.alloc(&f.t, order).expect("room");
@@ -208,7 +212,7 @@ fn blocks_are_naturally_aligned_disjoint_and_come_back_whole() {
     }
     assert_consistent(&f, &b);
     for (p, order) in taken {
-        give_back(&f, &mut b, p, order);
+        give_back(&f, &b, p, order);
     }
     assert_eq!(b.blocks(9), 1, "all 512 frames are one block again");
     assert_eq!(b.free_frames(), 512);
@@ -220,14 +224,14 @@ fn blocks_are_naturally_aligned_disjoint_and_come_back_whole() {
 /// **Canary `buddy-merge-canary`.**
 #[test]
 fn fragmentation_free_frames_merge_only_with_their_buddy() {
-    let (f, mut b) = seeded(0, 64);
+    let (f, b) = seeded(0, 64);
     let all: Vec<Pfn> = (0..64).map(|_| b.alloc(&f.t, 0).unwrap()).collect();
     assert_eq!(b.free_frames(), 0);
     assert!(b.alloc(&f.t, 0).is_none(), "exhausted");
 
     // Every other frame: 32 free frames and not one pair.
     for p in all.iter().filter(|p| p.0 % 2 == 0) {
-        give_back(&f, &mut b, *p, 0);
+        give_back(&f, &b, *p, 0);
     }
     assert_eq!(b.free_frames(), 32);
     assert_eq!(b.blocks(0), 32, "no two free frames are buddies");
@@ -236,7 +240,7 @@ fn fragmentation_free_frames_merge_only_with_their_buddy() {
 
     // Fill the gaps: they pair up, and the pairs pair up, to the whole.
     for p in all.iter().filter(|p| p.0 % 2 == 1) {
-        give_back(&f, &mut b, *p, 0);
+        give_back(&f, &b, *p, 0);
     }
     assert_eq!(b.blocks(6), 1, "fully merged");
     assert_eq!(b.free_frames(), 64);
@@ -244,17 +248,17 @@ fn fragmentation_free_frames_merge_only_with_their_buddy() {
 
 #[test]
 fn four_free_frames_across_an_alignment_boundary_are_not_an_order_two_block() {
-    let (f, mut b) = seeded(0, 64);
+    let (f, b) = seeded(0, 64);
     let all: Vec<Pfn> = (0..64).map(|_| b.alloc(&f.t, 0).unwrap()).collect();
     for p in &all[2..6] {
-        give_back(&f, &mut b, *p, 0);
+        give_back(&f, &b, *p, 0);
     }
     // 2,3 are buddies and 4,5 are buddies; 2..4 and 4..6 are not.
     assert_eq!(b.blocks(1), 2);
     assert_eq!(b.blocks(2), 0, "frames 2..6 straddle the order-2 boundary at 4");
     assert!(b.alloc(&f.t, 2).is_none());
     for p in [&all[0], &all[1], &all[6], &all[7]] {
-        give_back(&f, &mut b, *p, 0);
+        give_back(&f, &b, *p, 0);
     }
     assert_eq!(b.blocks(3), 1, "0..8 is one block once its ends are back");
 }
@@ -263,8 +267,8 @@ fn four_free_frames_across_an_alignment_boundary_are_not_an_order_two_block() {
 /// what is outside stays allocatable, nothing inside is ever handed out.
 #[test]
 fn carving_a_range_out_of_a_free_block_leaves_the_rest_usable() {
-    let (f, mut b) = seeded(0, 64);
-    b.carve(&f.t, Pfn(10), Pfn(20));
+    let (f, b) = seeded(0, 64);
+    b.carve(&f.t, Pfn(10), Pfn(20), |_| {});
     assert_eq!(b.free_frames(), 54);
     for i in 0..64 {
         let st = f.t.get(Pfn(i)).unwrap().state();
@@ -281,18 +285,18 @@ fn carving_a_range_out_of_a_free_block_leaves_the_rest_usable() {
 
 #[test]
 fn carving_leaves_frames_in_use_and_already_reserved_alone() {
-    let (f, mut b) = seeded(0, 64);
+    let (f, b) = seeded(0, 64);
     let used = b.alloc(&f.t, 0).unwrap(); // frame 0
-    b.carve(&f.t, Pfn(0), Pfn(8));
+    b.carve(&f.t, Pfn(0), Pfn(8), |_| {});
     assert_eq!(f.t.get(used).unwrap().state(), F_ALLOCATED, "in use: not reserved");
     for i in 1..8 {
         assert_eq!(f.t.get(Pfn(i)).unwrap().state(), F_RESERVED);
     }
     assert_eq!(b.free_frames(), 56);
     let before = b.free_frames();
-    b.carve(&f.t, Pfn(4), Pfn(12)); // overlaps the reserved ones
+    b.carve(&f.t, Pfn(4), Pfn(12), |_| {}); // overlaps the reserved ones
     assert_eq!(b.free_frames(), before - 4, "only 8..12 were still free");
-    b.carve(&f.t, Pfn(60), Pfn(1000)); // runs past the table
+    b.carve(&f.t, Pfn(60), Pfn(1000), |_| {}); // runs past the table
     assert_eq!(b.free_frames(), before - 8);
     assert_consistent(&f, &b);
 }
@@ -301,8 +305,8 @@ fn carving_leaves_frames_in_use_and_already_reserved_alone() {
 /// at once, so the surplus is neither lost nor left allocated.
 #[test]
 fn a_run_takes_exactly_its_frames_and_returns_the_tail() {
-    let (f, mut b) = seeded(0, 64);
-    let p = b.alloc_run(&f.t, 5, 0).expect("room");
+    let (f, b) = seeded(0, 64);
+    let p = b.alloc_run(&f.t, 5, 0, 0).expect("room");
     assert_eq!(p, Pfn(0));
     assert_eq!(b.free_frames(), 59);
     assert_eq!(count(&f, F_ALLOCATED), 5);
@@ -310,13 +314,13 @@ fn a_run_takes_exactly_its_frames_and_returns_the_tail() {
     assert_eq!((b.blocks(0), b.blocks(1)), (1, 1));
     assert_consistent(&f, &b);
     for i in 0..5 {
-        give_back(&f, &mut b, Pfn(i), 0);
+        give_back(&f, &b, Pfn(i), 0);
     }
     assert_eq!(b.blocks(6), 1, "frame by frame, as the callers free a run");
 
-    let q = b.alloc_run(&f.t, 3, 4).expect("room");
+    let q = b.alloc_run(&f.t, 3, 4, 0).expect("room");
     assert_eq!(q.0 % 16, 0, "min_order 4 starts on a multiple of 16 frames");
-    assert!(b.alloc_run(&f.t, 65, 0).is_none(), "more than the table has");
+    assert!(b.alloc_run(&f.t, 65, 0, 0).is_none(), "more than the table has");
     assert_eq!(b.free_frames(), 61, "a refused run claims nothing");
 }
 
@@ -325,9 +329,9 @@ fn a_run_takes_exactly_its_frames_and_returns_the_tail() {
 /// **Canary `pcp-refill-canary`.**
 #[test]
 fn a_cache_refills_exactly_one_batch() {
-    let (f, mut b) = seeded(0, 64);
+    let (f, b) = seeded(0, 64);
     let pcp = Pcp::new();
-    assert_eq!(refill(&pcp, &f, &mut b, 8), 8);
+    assert_eq!(refill(&pcp, &f, &b, 8), 8);
     assert_eq!(pcp.len(), 8);
     assert_eq!(b.free_frames(), 56, "the batch left the lists");
     assert_eq!(count(&f, F_CACHED), 8, "and is marked cached, not allocated");
@@ -336,9 +340,9 @@ fn a_cache_refills_exactly_one_batch() {
 
 #[test]
 fn a_cache_hands_out_its_newest_frame_and_marks_it_allocated() {
-    let (f, mut b) = seeded(0, 64);
+    let (f, b) = seeded(0, 64);
     let pcp = Pcp::new();
-    refill(&pcp, &f, &mut b, 4);
+    refill(&pcp, &f, &b, 4);
     let a = pcp.pop(&f.t).unwrap();
     let c = pcp.pop(&f.t).unwrap();
     assert_ne!(a, c);
@@ -356,9 +360,9 @@ fn a_cache_hands_out_its_newest_frame_and_marks_it_allocated() {
 
 #[test]
 fn a_cache_refill_stops_where_the_lists_run_dry() {
-    let (f, mut b) = seeded(0, 4);
+    let (f, b) = seeded(0, 4);
     let pcp = Pcp::new();
-    assert_eq!(refill(&pcp, &f, &mut b, 8), 4);
+    assert_eq!(refill(&pcp, &f, &b, 8), 4);
     assert_eq!(b.free_frames(), 0);
 }
 
@@ -366,18 +370,18 @@ fn a_cache_refill_stops_where_the_lists_run_dry() {
 /// lists, merge with their neighbours, and nothing is left behind.
 #[test]
 fn a_cache_drained_gives_everything_back() {
-    let (f, mut b) = seeded(0, 64);
+    let (f, b) = seeded(0, 64);
     let pcp = Pcp::new();
-    refill(&pcp, &f, &mut b, 10);
+    refill(&pcp, &f, &b, 10);
     let out = pcp.pop(&f.t).unwrap(); // one in use
-    assert_eq!(drain(&pcp, &f, &mut b, 4), 4);
+    assert_eq!(drain(&pcp, &f, &b, 4), 4);
     assert_eq!(pcp.len(), 5);
     assert_eq!(b.free_frames(), 54 + 4);
-    assert_eq!(drain(&pcp, &f, &mut b, 100), 5, "asked for more than it holds");
+    assert_eq!(drain(&pcp, &f, &b, 100), 5, "asked for more than it holds");
     assert_eq!(pcp.len(), 0);
     assert_eq!(b.free_frames(), 63);
     assert_consistent(&f, &b);
-    give_back(&f, &mut b, out, 0);
+    give_back(&f, &b, out, 0);
     assert_eq!(b.blocks(6), 1, "every frame came back and merged");
     assert_eq!(count(&f, F_CACHED), 0);
 }
@@ -391,27 +395,28 @@ fn a_cache_drained_gives_everything_back() {
 fn a_cache_driven_like_pmm_never_loses_or_duplicates_a_frame() {
     const BATCH: usize = 4;
     const HIGH: usize = 8;
-    let (f, mut b) = seeded(0, 256);
+    let (f, b) = seeded(0, 256);
     let pcp = Pcp::new();
     let mut held: Vec<Pfn> = Vec::new();
     let mut live = std::collections::HashSet::new();
     let mut s: u64 = 0x9E37_79B9_7F4A_7C15;
-    let free_one = |p: Pfn, pcp: &Pcp, b: &mut Buddy| {
+    let free_one = |p: Pfn, pcp: &Pcp, b: &Buddy| {
         f.t.get(p).unwrap().flags.store(F_CACHED, Relaxed);
         let idx = f.t.index(p).unwrap();
         if pcp.len() < HIGH {
             pcp.push(&f.t, idx);
         } else {
             let mut c = pcp.detach(&f.t, BATCH);
-            c.push_front(&f.t, idx);
-            b.release_chain(&f.t, c);
+            let counted = c.len();
+            c.push_back(&f.t, idx);
+            b.release_chain(&f.t, c, &AtomicUsize::new(counted), counted);
         }
     };
     for step in 0..6000 {
         s ^= s << 13; s ^= s >> 7; s ^= s << 17;
         if s % 5 < 3 || held.is_empty() {
             let p = pcp.pop(&f.t).or_else(|| {
-                refill(&pcp, &f, &mut b, BATCH);
+                refill(&pcp, &f, &b, BATCH);
                 pcp.pop(&f.t)
             });
             if let Some(p) = p {
@@ -422,16 +427,49 @@ fn a_cache_driven_like_pmm_never_loses_or_duplicates_a_frame() {
         } else {
             let p = held.swap_remove((s >> 20) as usize % held.len());
             live.remove(&p.0);
-            free_one(p, &pcp, &mut b);
+            free_one(p, &pcp, &b);
         }
         assert!(pcp.len() <= HIGH, "cache over its ceiling at step {step}");
         assert_eq!(b.free_frames() + pcp.len() + held.len(), 256, "a frame was lost at step {step}");
     }
     for p in held.drain(..) {
-        free_one(p, &pcp, &mut b);
+        free_one(p, &pcp, &b);
     }
-    drain(&pcp, &f, &mut b, HIGH);
+    drain(&pcp, &f, &b, HIGH);
     assert_eq!(b.blocks(8), 1, "everything merged back into the one block");
     assert_eq!(b.free_frames(), 256);
+    assert_consistent(&f, &b);
+}
+
+/// **Canary** `buddy-run-block-only-canary`: a block is picked and not a place inside it, so most starts are unreachable.
+#[test]
+fn placed_run_reaches_every_start() {
+    // Free blocks of 32, 16 and 8 frames; a run of 5 fits 28 + 12 + 4 ways.
+    let mut starts = Vec::new();
+    for w in 0..44u64 {
+        let (f, b) = seeded(32, 56);
+        let free = b.free_frames();
+        let p = b.alloc_run_at(&f.t, 5, w).unwrap();
+        assert_eq!((count(&f, F_ALLOCATED), b.free_frames()), (5, free - 5));
+        assert!((0..5).all(|i| f.t.get(Pfn(p.0 + i)).unwrap().state() == F_ALLOCATED));
+        assert_consistent(&f, &b);
+        for i in 0..5 {
+            give_back(&f, &b, Pfn(p.0 + i), 0);
+        }
+        assert_eq!([3, 4, 5].map(|o| b.blocks(o)), [1, 1, 1], "every piece merges back");
+        starts.push(p.0);
+    }
+    starts.sort_unstable();
+    starts.dedup();
+    assert_eq!(starts.len(), 44, "one word per start: {starts:?}");
+}
+
+#[test]
+fn placed_run_nothing_holds() {
+    let (f, b) = seeded(32, 56);
+    assert_eq!(b.alloc_run_at(&f.t, 33, 7), None);
+    assert_eq!(b.alloc_run_at(&f.t, 0, 7), None);
+    assert_eq!(b.alloc_run_at(&f.t, usize::MAX / 2, 7), None);
+    assert_eq!(b.free_frames(), 56);
     assert_consistent(&f, &b);
 }

@@ -27,6 +27,7 @@ use mount::{AzvolFs, Env, Outcome, Row, Why};
 use probe::{probe_volume, VolumeKind};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 
 const SECTOR: usize = 512;
@@ -295,7 +296,7 @@ fn dump_fs(fs: &AzvolFs<Dev>) -> Tree {
     fn walk(fs: &AzvolFs<Dev>, dir: &str, out: &mut Tree) {
         let mut cookie = 0;
         let mut e = vfs::DirEnt::new();
-        while let Some(next) = fs.readdir(dir.as_bytes(), cookie, &mut e).unwrap() {
+        while let Some(next) = vfs::entry_from(fs, dir.as_bytes(), 0, cookie, &mut e).unwrap() {
             cookie = next;
             let name = String::from_utf8(e.name().to_vec()).unwrap();
             let rel = if dir.is_empty() { name.clone() } else { format!("{dir}/{name}") };
@@ -400,7 +401,7 @@ fn row<'a>(index: u8, partition: u8, mount: &'a [u8]) -> Row<'a> {
     Row { name: NAMES[index as usize], partition, mount, read_only: false, aead: false, verity_root: None }
 }
 
-/// One boot for the binary. The VFS mount table is global and holds four.
+/// One boot for the binary. The VFS mount table is global and holds `VFS_MAX_MOUNTS`.
 struct RowsRun {
     outcomes: BTreeMap<u16, Outcome>,
     dev: Dev,
@@ -579,6 +580,14 @@ fn an_azvol_file_has_no_page_source() {
     assert!(fd >= 0);
     assert!(super::pagecache::page_source(&t, fd).is_none());
     vfs::vfs_close(&mut t, fd);
+}
+
+/// Mutant: `azvol-page-write-lengthens`.
+#[test]
+fn azvol_page_write_stays_inside() {
+    let _g = super::serial();
+    let (fs, _) = fresh_fs(TestEnv::leak(), false);
+    super::gone_name::page_write_contract(fs, b"page.bin");
 }
 
 #[test]
@@ -1181,6 +1190,57 @@ fn one_flipped_superblock_copy_refuses_the_mount_although_the_other_would_do() {
     assert!(!rec.is_empty() && rec.iter().all(|t| t.block == 0 && t.what == Fail::Data), "{rec:?}");
 }
 
+/// Reads work until the budget is spent, then all fail.
+struct Failing {
+    inner: Dev,
+    left: Arc<AtomicU32>,
+}
+
+impl BlkUnit for Failing {
+    type Err = DevError;
+    fn unit_count(&self) -> u64 {
+        self.inner.unit_count()
+    }
+    fn unit_read(&mut self, first: u64, buf: &mut [u8]) -> Result<(), DevError> {
+        self.left.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)).map_err(|_| DevError)?;
+        self.inner.unit_read(first, buf)
+    }
+    fn unit_write(&mut self, first: u64, buf: &[u8]) -> Result<(), DevError> {
+        self.inner.unit_write(first, buf)
+    }
+    fn unit_flush(&mut self) -> Result<(), DevError> {
+        self.inner.unit_flush()
+    }
+}
+
+block_dev_of_units!(Failing);
+
+/// **Canary (by hand).** `AzvolFs::stat` answering `NotFound` for a device error: red.
+#[test]
+fn azvol_device_error_is_io() {
+    let fx = fixture();
+    let want = fx.data("d/inner");
+    let mut failures = 0;
+    for budget in 0..1000 {
+        let left = Arc::new(AtomicU32::new(u32::MAX));
+        let dev = Failing { inner: Dev::from_image(fx.img.clone()), left: left.clone() };
+        let fs = mount::open_verity(dev, &fx.root, TestEnv::leak()).ok().expect("opens");
+        let k = key(&fs, "d/inner");
+        left.store(budget, SeqCst);
+        let mut b = vec![0u8; want.len() + 10];
+        match fs.stat(&k).and_then(|_| fs.read_at(&k, 0, &mut b)) {
+            Ok(n) => {
+                assert_eq!(&b[..n], want, "budget {budget}");
+                assert!(failures > 0, "nothing was read from the device");
+                return;
+            }
+            Err(e) => assert_eq!(e, FsErr::Io, "budget {budget}"),
+        }
+        failures += 1;
+    }
+    panic!("the read never finished");
+}
+
 #[test]
 fn a_flipped_data_block_fails_the_reads_that_include_it_and_only_those() {
     let fx = fixture();
@@ -1562,4 +1622,204 @@ fn the_check_by_hand_is_busy_while_a_transaction_is_open() {
     let c = fs.check(true).expect("after the commit");
     assert_eq!((c.problems, c.items), (0, 2), "{c:?}");
     assert!(c.scrubbed >= 1, "a scrub reads the data blocks: {c:?}");
+}
+
+// Swap by capability: blocks of a served row held in memory only, outside every tree.
+
+const SPB: u64 = (BLOCK_SIZE / SECTOR) as u64;
+
+fn held_runs(x: &mount::SwapExtents) -> Vec<vfs::SectorRun> {
+    let mut out = [vfs::SectorRun::default(); 64];
+    let n = x.runs(&mut out).expect("runs");
+    out[..n].to_vec()
+}
+
+fn used(fs: &AzvolFs<Dev>) -> u64 {
+    let s = fs.statfs().unwrap();
+    s.blocks - s.blocks_free
+}
+
+/// **Canary** `azvol-swap-snapshot-canary`: a snapshot is taken while blocks are held.
+#[test]
+fn snapshot_refused_while_swap() {
+    let (dev, _) = formatted(2048);
+    let mut v = Volume::mount(dev).unwrap();
+    v.swap_hold(64).unwrap();
+    let f = v.create(v.root(), b"f", Kind::File, 0o644).unwrap();
+    v.write(f, 0, b"uncommitted").unwrap();
+    let generation = v.generation();
+    assert_eq!(v.snapshot_create(b"s"), Err(azvol::Error::SwapHeld));
+    assert!(v.snapshots().is_empty());
+    assert_eq!(v.generation(), generation, "a refused snapshot commits nothing, not even the open change");
+    v.swap_release();
+    let id = v.snapshot_create(b"s").expect("a snapshot after the release");
+    assert_eq!(v.snapshots().iter().map(|s| s.id).collect::<Vec<_>>(), vec![id]);
+}
+
+#[test]
+fn check_skips_swap_blocks() {
+    let env = TestEnv::leak();
+    let (fs, dev) = fresh_fs(env, false);
+    as_task(1);
+    let swap = fs.swap_extents(256 * SPB).unwrap();
+    let runs = held_runs(&swap);
+    write_runs(&dev, &runs, &pattern(60, (sectors_of(&runs) as usize) * SECTOR));
+    put(fs, "f", &pattern(61, 40 * BLOCK_SIZE));
+    assert_eq!(fs.sync(), Ok(()));
+    let c = fs.check(true).unwrap();
+    assert_eq!((c.problems, c.leaked), (0, 0), "held blocks are neither damage nor leaked: {c:?}");
+    swap.release().unwrap();
+    assert_eq!(fs.check(true).unwrap().scrubbed, c.scrubbed, "the scrub never read a held block");
+}
+
+#[test]
+fn second_swap_open_is_busy() {
+    let env = TestEnv::leak();
+    let (fs, _) = fresh_fs(env, false);
+    let a = fs.swap_extents(8 * SPB).unwrap();
+    assert_eq!(fs.swap_extents(8 * SPB).err(), Some(FsErr::Busy));
+    a.release().unwrap();
+    let b = fs.swap_extents(16 * SPB).expect("a new object after the release");
+    assert_eq!(a.release(), Ok(()), "a second release does nothing");
+    assert_eq!(a.runs(&mut [vfs::SectorRun::default(); 4]).err(), Some(FsErr::Stale));
+    assert_eq!(sectors_of(&held_runs(&b)), 16 * SPB, "the old object freed none of the new one's blocks");
+    assert_eq!(fs.swap_extents(8 * SPB).err(), Some(FsErr::Busy));
+    drop(b);
+    assert!(fs.swap_extents(8 * SPB).is_ok(), "the drop released");
+}
+
+#[test]
+fn release_frees_swap_blocks() {
+    let env = TestEnv::leak();
+    let (fs, _) = fresh_fs(env, false);
+    let u0 = used(fs);
+    let swap = fs.swap_extents(100 * SPB + 1).unwrap();
+    assert_eq!(used(fs), u0 + 101, "whole blocks, counted as used");
+    assert_eq!(sectors_of(&held_runs(&swap)), 101 * SPB);
+    swap.release().unwrap();
+    assert_eq!(used(fs), u0);
+    let free = fs.statfs().unwrap().blocks_free;
+    assert_eq!(fs.swap_extents(free * SPB).err(), Some(FsErr::NoSpace), "the delete reserve stays free");
+    assert_eq!(used(fs), u0, "a refused hold takes nothing");
+}
+
+#[test]
+fn no_entry_names_swap_object() {
+    let env = TestEnv::leak();
+    let (fs, _) = fresh_fs(env, false);
+    put(fs, "f", b"named");
+    assert_eq!(fs.sync(), Ok(()));
+    let (tree, items) = (dump_fs(fs), fs.check(false).unwrap().items);
+    let _swap = fs.swap_extents(64 * SPB).unwrap();
+    assert_eq!(dump_fs(fs), tree);
+    assert_eq!(fs.check(false).unwrap().items, items, "no inode holds the blocks");
+}
+
+#[test]
+fn swap_runs_inside_partition() {
+    let env = TestEnv::leak();
+    let (fs, dev) = fresh_fs(env, false);
+    let data = pattern(62, 30 * BLOCK_SIZE);
+    put(fs, "f", &data);
+    assert_eq!(fs.sync(), Ok(()));
+    let swap = fs.swap_extents(300 * SPB).unwrap();
+    let runs = held_runs(&swap);
+    let g = azvol::layout::Geometry::new(2048).unwrap();
+    for (i, r) in runs.iter().enumerate() {
+        assert!(r.lba >= g.data_start * SPB && r.lba + r.sectors as u64 <= 2048 * SPB, "{r:?}");
+        assert!(runs[..i].iter().all(|o| o.lba + o.sectors as u64 <= r.lba), "ascending, disjoint: {runs:?}");
+    }
+    assert_eq!(sectors_of(&runs), 300 * SPB);
+    assert_eq!(swap.runs(&mut []).err(), Some(FsErr::NoSpace), "no truncation");
+    write_runs(&dev, &runs, &vec![0xEE; sectors_of(&runs) as usize * SECTOR]);
+    assert_eq!(get(fs, "f"), Some(data), "raw writes miss every file block");
+    assert_eq!(fs.check(true).unwrap().problems, 0, "and every tree block");
+}
+
+#[test]
+fn swap_object_survives_no_remount() {
+    let env = TestEnv::leak();
+    let (fs, dev) = fresh_fs(env, false);
+    as_task(1);
+    let swap = fs.swap_extents(500 * SPB).unwrap();
+    write_runs(&dev, &held_runs(&swap), &pattern(63, 500 * BLOCK_SIZE));
+    put(fs, "f", &pattern(64, 8 * BLOCK_SIZE));
+    assert_eq!(fs.sync(), Ok(()), "a commit while blocks are held");
+    let after_commit = used(fs);
+    let img = dev.image();
+    drop(swap);
+    let mut v = Volume::mount(Dev::from_image(img)).unwrap();
+    assert!(!v.report().bitmap_rebuilt, "the stored map and used_blocks agree without the held blocks");
+    assert_eq!(v.statfs().blocks_used, after_commit - 500, "the next mount finds them free");
+    assert!(v.swap_held().is_empty());
+    let rep = v.check(true).unwrap();
+    assert!(rep.is_clean(), "{:?}", rep.problems);
+}
+
+#[test]
+fn swap_refused_ro_and_sealed() {
+    let env = TestEnv::leak();
+    let (ro, _) = fresh_fs(env, true);
+    assert_eq!(ro.swap_extents(8 * SPB).err(), Some(FsErr::Unsupported));
+    let sealed = Volume::mount_sealed(Dev::from_image(sealed_image(2048, &the_key())), &the_key()).unwrap();
+    let sealed = Box::leak(Box::new(AzvolFs::new(sealed, false, env)));
+    assert_eq!(sealed.swap_extents(8 * SPB).err(), Some(FsErr::Unsupported), "a raw block carries no seal");
+    let (fs, _) = fresh_fs(env, false);
+    assert_eq!(fs.swap_extents(0).err(), Some(FsErr::Invalid));
+}
+
+/// A run the open group freed and the hold then took stays held when the group is discarded.
+#[test]
+fn abort_keeps_swap_blocks() {
+    let (dev, _) = formatted(1024);
+    let mut v = Volume::mount(dev).unwrap();
+    let u0 = v.statfs().blocks_used;
+    v.begin_group().unwrap();
+    let f = v.create(v.root(), b"f", Kind::File, 0o644).unwrap();
+    assert_eq!(v.write(f, 0, &pattern(65, 400 * BLOCK_SIZE)).unwrap(), 400 * BLOCK_SIZE);
+    v.truncate(f, 0).unwrap();
+    let s = v.statfs();
+    let mut want = s.blocks_total - s.blocks_used;
+    while v.swap_hold(want) == Err(azvol::Error::NoSpace) {
+        want -= 1;
+    }
+    assert!(want > 400, "the hold took the freed run too: {want}");
+    let held: u64 = v.swap_held().iter().map(|&(_, n)| n as u64).sum();
+    v.abort_group().unwrap();
+    assert_eq!(v.statfs().blocks_used, u0 + held);
+    let rep = v.check(false).unwrap();
+    assert!(rep.is_clean(), "{:?}", rep.problems);
+}
+
+#[test]
+fn swap_opens_by_row_name() {
+    let _g = super::serial();
+    rows_run();
+    let swap = mount::swap_extents_open(b"0", 16 * SPB).expect("row 0 is served read-write");
+    assert_eq!(sectors_of(&held_runs(&swap)), 16 * SPB);
+    assert_eq!(mount::swap_extents_open(b"0", SPB).err(), Some(FsErr::Busy));
+    swap.release().unwrap();
+    assert_eq!(mount::swap_extents_open(b"7", SPB).err(), Some(FsErr::Unsupported), "sealed");
+    assert_eq!(mount::swap_extents_open(b"6", SPB).err(), Some(FsErr::NotFound), "a row the VFS refused");
+    assert_eq!(mount::swap_extents_open(b"/vol", SPB).err(), Some(FsErr::NotFound), "a path names nothing");
+}
+
+/// **Canary.** Hand on the entry's position in the listing instead of the byte after its record in `readdir_from`: the
+/// deletions shift it and entries are passed over.
+#[test]
+fn azvol_listing_survives_deletions() {
+    let _g = super::serial();
+    let _ = vfs_vol();
+    as_task(1);
+    super::listing::once_each("/vol/lst");
+}
+
+/// **Canary.** Skip `set_parent` in `Volume::exchange`: a swapped directory keeps its old parent and the check finds it.
+#[test]
+fn azvol_rename_modes_and_times() {
+    let _g = super::serial();
+    let _ = vfs_vol();
+    as_task(1);
+    super::entry_ops::renames_as_asked("/vol/ren", true);
+    super::entry_ops::times_as_set("/vol", false);
 }

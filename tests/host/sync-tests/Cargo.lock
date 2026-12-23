@@ -101,6 +101,8 @@ dependencies = [
  "azos_limits",
  "azos_sched_core",
  "sync_test_arch",
+ "sync_test_ipc",
+ "sync_test_sched",
 ]
 
 [[package]]
@@ -180,6 +182,28 @@ version = "0.1.0"
 dependencies = [
  "azos_arch_api",
  "azos_limits",
+]
+
+[[package]]
+name = "sync_test_ipc"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+ "azos_common",
+ "azos_limits_core",
+ "azos_sync_tests",
+ "sync_test_sched",
+]
+
+[[package]]
+name = "sync_test_sched"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+ "azos_common",
+ "azos_limits",
+ "azos_sync_tests",
+ "sync_test_arch",
 ]
 
 [[package]]

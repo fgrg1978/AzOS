@@ -8,8 +8,8 @@
 //
 // Included inside `mod handlers { .. }` like `volume_guards.rs`.
 
-use super::harness::serial;
-use azos_abi::cap::{CapHandle, CapPerms};
+use super::harness::{serial, table_handle, UserHandle};
+use azos_abi::cap::CapPerms;
 use azos_cam_ring::FrameInfo;
 use azos_devif::frame::{self, FrameBuf, Meta};
 use azos_decision::{Rule, Verdict};
@@ -62,27 +62,27 @@ impl Task {
     }
 
     /// A memory object of `bytes` bytes of this task's: its capability handle.
-    fn buffer(&self, bytes: usize, spec: MemSpec) -> u32 {
-        memobj_create_cap(self.tid, bytes.div_ceil(azos_arch::PAGE_SIZE), &spec).expect("a buffer").raw().0
+    fn buffer(&self, bytes: usize, spec: MemSpec) -> azos_abi::cap::HandleWord {
+        memobj_create_cap(self.tid, bytes.div_ceil(azos_arch::PAGE_SIZE), &spec).expect("a buffer").raw().user_word(self.tid) as usize
     }
 
     /// The buffer a reader makes: anonymous, read-write, `BYTES` long.
-    fn frame_buffer(&self) -> u32 {
+    fn frame_buffer(&self) -> azos_abi::cap::HandleWord {
         self.buffer(BYTES, MemSpec::anon(MemPerms::ReadWrite))
     }
 
-    fn next(&self, buf: u32) -> Out<Meta> {
+    fn next(&self, buf: azos_abi::cap::HandleWord) -> Out<Meta> {
         self.reader().next(WireCap::<FrameBuf>::from_raw(buf))
     }
 
-    fn region(&self, cap: u32) -> u32 {
-        azos_caps::cap_store::read_table(self.tid, |t| t.peek_raw(CapHandle(cap))).flatten().expect("in the table").2
+    fn region(&self, cap: azos_abi::cap::HandleWord) -> u32 {
+        azos_caps::cap_store::read_table(self.tid, |t| t.peek_raw(table_handle(self.tid, cap as u64))).flatten().expect("in the table").2
     }
 
     /// The direct-map address and length of each page that holds the first
     /// `len` bytes of the buffer. An anonymous object's frames are not
     /// contiguous, so its bytes are reached page by page.
-    fn pages(&self, cap: u32, len: usize) -> Vec<(usize, usize)> {
+    fn pages(&self, cap: azos_abi::cap::HandleWord, len: usize) -> Vec<(usize, usize)> {
         let page = azos_arch::PAGE_SIZE;
         let r = self.region(cap);
         (0..len.div_ceil(page))
@@ -93,7 +93,7 @@ impl Task {
             .collect()
     }
 
-    fn get(&self, cap: u32, len: usize) -> Vec<u8> {
+    fn get(&self, cap: azos_abi::cap::HandleWord, len: usize) -> Vec<u8> {
         let mut out = Vec::new();
         for (va, n) in self.pages(cap, len) {
             // SAFETY: a page of an object this task holds, in the direct map.
@@ -102,7 +102,7 @@ impl Task {
         out
     }
 
-    fn put(&self, cap: u32, byte: u8) {
+    fn put(&self, cap: azos_abi::cap::HandleWord, byte: u8) {
         for (va, n) in self.pages(cap, BYTES) {
             // SAFETY: as in `get`.
             unsafe { core::ptr::write_bytes(va as *mut u8, byte, n) }
@@ -112,7 +112,7 @@ impl Task {
 
 impl Drop for Task {
     fn drop(&mut self) {
-        crate::frame_host::release_all(self.tid);
+        crate::devices::release_all(self.tid);
         // The exit hook runs while the task is still there (its Domain's objects).
         azos_ipc::memobj::memobj_release_all(self.tid);
         ipc_task_pool::shim_kill(self.tid);

@@ -11,6 +11,15 @@ pub mod eevdf_core;
 #[path = "../../../../crates/core/sched/src/eevdf_tree.rs"]
 pub mod eevdf_tree;
 
+#[path = "../../../../crates/core/sched/src/eevdf_groups.rs"]
+pub mod eevdf_groups;
+#[cfg(test)]
+mod eevdf_groups_tests;
+#[path = "../../../../crates/core/sched/src/domain_cbs.rs"]
+pub mod domain_cbs;
+#[cfg(test)]
+mod domain_cap_tests;
+
 #[cfg(test)]
 mod eevdf_tree_tests;
 
@@ -21,14 +30,52 @@ mod task_hooks;
 #[cfg(test)]
 mod task_hooks_tests;
 
+// The Linux personality's points the scheduler calls: closed until the kernel installs them.
+#[cfg(test)]
+#[path = "../../../../crates/core/sched/src/linux_hooks.rs"]
+mod linux_hooks;
+#[cfg(test)]
+mod linux_hooks_tests;
+
+// Where the Linux vDSO object may map: the check `set_image` and the kernel's build-time assert share.
+#[cfg(test)]
+#[path = "../../../../crates/core/sched/src/vdso_window.rs"]
+mod vdso_window;
+#[cfg(test)]
+mod vdso_window_tests;
+
 #[cfg(test)]
 mod eevdf_tests;
+
+#[path = "../../../../crates/core/sched/src/psi.rs"]
+pub mod psi;
+
+#[cfg(test)]
+mod psi_tests;
+
+#[path = "../../../../crates/core/sched/src/runnable_count.rs"]
+pub mod runnable_count;
+
+#[cfg(test)]
+mod runnable_tests;
 
 #[cfg(test)]
 mod topo;
 
 #[cfg(test)]
 mod balance;
+
+#[cfg(test)]
+mod resv_balance;
+
+#[cfg(test)]
+mod one_graph;
+
+#[cfg(test)]
+mod async_lend;
+
+#[cfg(test)]
+mod irq_time_tests;
 
 #[cfg(test)]
 mod misfit;
@@ -44,6 +91,8 @@ mod cpu_power;
 mod rt_exactness;
 #[cfg(test)]
 mod rt_declared;
+#[cfg(test)]
+mod steady_tests;
 
 pub use azos_sched_core::rt_core;
 #[path = "../../../../crates/core/sched/src/rt_receipt.rs"]
@@ -66,6 +115,8 @@ pub mod freeze_rule;
 mod freeze_rule_tests;
 #[cfg(test)]
 mod row_gate_tests;
+#[cfg(test)]
+mod ignored_results;
 
 /// Fleet `MAX_TASKS` is 4096. Slots sit on both sides of a word boundary. The two-sample filter is `prev & cur`.
 #[cfg(test)]
@@ -75,6 +126,11 @@ mod slot_bitmap_tests {
 
     const FLEET_SLOTS: usize = 4096;
     const W: usize = words_for(FLEET_SLOTS);
+
+    #[test]
+    fn audit_full_bitmap_at_limit() {
+        super::slot_bitmap::check_full_bitmap();
+    }
 
     #[test]
     fn the_bitmap_has_one_word_per_64_slots() {
@@ -205,6 +261,181 @@ mod class_tests {
     }
 }
 
+/// The pool's free-slot set: the lowest free slot out, a freed slot back in.
+#[cfg(test)]
+mod free_pool_tests {
+    use super::slot_bitmap::{words_for, FreePool};
+
+    const FLEET: usize = 4096;
+    const W: usize = words_for(FLEET);
+
+    #[test]
+    fn new_pool_starts_all_free() {
+        for slots in [1, 32, 63, 64, 65, 100, FLEET] {
+            let p = FreePool::<W>::new(slots);
+            assert_eq!(p.count(), slots, "{slots} slots");
+            assert_eq!(p.lowest(), Some(0));
+            assert!(p.is_free(slots - 1));
+            assert!(!p.is_free(slots), "slot {slots} does not exist");
+        }
+    }
+
+    #[test]
+    fn allocation_takes_the_lowest() {
+        let mut p = FreePool::<W>::new(FLEET);
+        for want in 0..200 {
+            assert_eq!(p.lowest(), Some(want));
+            assert!(p.claim(want));
+        }
+    }
+
+    #[test]
+    fn a_freed_slot_is_reused() {
+        let mut p = FreePool::<W>::new(FLEET);
+        for i in 0..130 {
+            p.claim(i);
+        }
+        assert!(!p.give(70), "70 was held");
+        assert_eq!(p.lowest(), Some(70), "the freed slot is not the next one out");
+        p.claim(70);
+        assert_eq!(p.lowest(), Some(130));
+    }
+
+    #[test]
+    fn an_exhausted_pool_refuses() {
+        let mut p = FreePool::<W>::new(100);
+        for i in 0..100 {
+            assert!(p.claim(i));
+        }
+        assert_eq!((p.lowest(), p.count()), (None, 0));
+        assert!(!p.claim(100), "a slot past the end was never free");
+        assert!(!p.claim(FLEET), "past the bitmap");
+        p.give(99);
+        assert_eq!(p.lowest(), Some(99));
+    }
+
+    #[test]
+    fn double_give_is_seen() {
+        let mut p = FreePool::<W>::new(64);
+        p.claim(5);
+        assert!(!p.give(5));
+        assert!(p.give(5), "a second give of one slot goes unseen");
+        assert_eq!(p.count(), 64);
+    }
+
+    #[test]
+    fn the_count_follows_the_walk() {
+        let mut p = FreePool::<W>::new(FLEET);
+        let mut held = Vec::new();
+        for round in 0..3 * FLEET {
+            if round % 3 != 2 {
+                if let Some(i) = p.lowest() {
+                    p.claim(i);
+                    held.push(i);
+                }
+            } else if let Some(i) = held.pop() {
+                p.give(i);
+            }
+            assert_eq!(p.count(), FLEET - held.len(), "round {round}");
+        }
+    }
+}
+
+/// A slot stops being valid in one helper, and a free slot is published only after the claim reset it. Reads the sources of the crate, comments stripped.
+#[cfg(test)]
+mod pool_discipline {
+    use super::tid_lookup::{body, strip};
+    use std::path::Path;
+
+    fn walk(dir: &Path, out: &mut String) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                walk(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push_str(&strip(&std::fs::read_to_string(&p).unwrap()));
+                out.push('\n');
+            }
+        }
+    }
+
+    fn crate_code() -> String {
+        let mut all = String::new();
+        walk(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../crates/core/sched/src"), &mut all);
+        all
+    }
+
+    fn mod_code() -> String {
+        strip(include_str!("../../../../crates/core/sched/src/scheduler/mod.rs"))
+    }
+
+    fn pool_code() -> String {
+        strip(include_str!("../../../../crates/core/sched/src/scheduler/slot_pool.rs"))
+    }
+
+    #[test]
+    fn one_helper_frees_a_slot() {
+        let c = crate_code();
+        let frees: Vec<&str> = c
+            .split(';')
+            .filter(|st| st.contains("TASK_VALID[") && st.contains(".store(false"))
+            .collect();
+        assert_eq!(frees.len(), 1, "`TASK_VALID[..].store(false` outside `slot_free`: {frees:?}");
+        let p = pool_code();
+        assert!(body(&p, "unsafe fn slot_free(").contains("TASK_VALID[idx].store(false"));
+    }
+
+    #[test]
+    fn a_freed_slot_goes_back() {
+        let p = pool_code();
+        let b = body(&p, "unsafe fn slot_free(");
+        let off = b.find("TASK_VALID[idx].store(false").unwrap();
+        let give = b.find(".give(idx)").expect("`slot_free` does not return the slot to the free set");
+        assert!(off < give, "the slot is free to claim while `TASK_VALID` still reads true");
+    }
+
+    #[test]
+    fn a_claim_precedes_the_publish() {
+        let p = pool_code();
+        let b = body(&p, "unsafe fn alloc_slot(");
+        let claim = b.find(".claim(i)").expect("`alloc_slot` does not take the slot out of the free set");
+        let reset = b.find("set_tid(0)").unwrap();
+        let fence = b.find("fence(Ordering::Release)").unwrap();
+        let publish = b.find("TASK_VALID[i].store(true").unwrap();
+        assert!(claim < reset && reset < fence && fence < publish, "claim, reset, Release fence, publish");
+        assert!(!b.contains("0..MAX_TASKS"), "`alloc_slot` walks the pool again");
+    }
+
+    #[test]
+    fn free_set_needs_the_guard() {
+        let c = crate_code();
+        assert_eq!(c.matches("slot_bitmap::FreePool").count(), 3, "the free set is named outside `PoolGuard::slots`");
+        let p = pool_code();
+        assert!(body(&p, "fn slots(&mut self)").contains("static FREE"), "the free set is no longer local to the guard");
+    }
+
+    #[test]
+    fn wake_bit_brackets_the_list() {
+        let m = mod_code();
+        let defer = body(&m, "unsafe fn defer_remote_wake(");
+        let set = defer.find("ON_WAKE_LIST[idx].store(true").expect("a push leaves the bit clear");
+        assert!(set < defer.find("wake_list::push(").unwrap(), "the bit is set after the push");
+        let c = crate_code();
+        assert_eq!(c.matches("off_wake_list(i);").count(), 2, "each drain clears the bit of the slot it takes");
+        let p = pool_code();
+        let free = body(&p, "unsafe fn slot_free(");
+        assert!(free.contains("ON_WAKE_LIST[idx]") && free.contains("SLOT_FREE_ON_WAKE_LIST"));
+    }
+
+    #[test]
+    fn idle_reads_the_count() {
+        let e = strip(include_str!("../../../../crates/core/sched/src/energy.rs"));
+        assert!(!e.contains("0..MAX_TASKS"), "the idle path walks the pool");
+        assert!(e.contains("bound_band_tasks(cpu)"));
+        assert!(!e.contains("cpu < 32"), "parking holds 32 CPUs");
+    }
+}
+
 /// `TID_SLOT` is a hint. Believing it without `TASK_VALID` and `tid` wakes whoever now occupies a recycled slot.
 /// Comments are stripped before the count, so a comment that quotes a pattern is not code.
 #[cfg(test)]
@@ -242,6 +473,22 @@ mod tid_lookup {
     }
 
     #[test]
+    fn handoffs_consume_publication() {
+        let sched = code();
+        for (name, field, entry) in [
+            ("fn take_current_task_fork_ctx(", "fork_ctx_ready", "task.fork_entry"),
+            ("fn take_current_task_exec_slots(", "exec_ctx_ready", "task.exec_entry"),
+        ] {
+            let take = body(&sched, name);
+            let consume = format!("if !task.{field}.swap(false, Ordering::Acquire) {{");
+            let (before, after) = take.split_once(consume.as_str()).expect("take published context once");
+            assert!(after.trim_start().starts_with("return None;"));
+            assert!(after.contains(entry));
+            assert!(!before.contains(entry));
+        }
+    }
+
+    #[test]
     fn lookup_uses_the_confirmed_scan() {
         let c = code();
         let b = body(&c, "pub fn idx_for_tid(");
@@ -263,12 +510,104 @@ mod tid_lookup {
         }
     }
 
+    /// The stops asked of the leader and of the thread are read and written again under both slots' donation locks, over the
+    /// filter the image keeps. A TID is written where a task is created and where its slot is freed, nowhere else.
     #[test]
-    fn exec_swap_uses_the_exchange() {
-        let c = code();
-        let b = body(&c, "unsafe fn exec_take_over(");
-        assert!(b.contains("a.exchange_tid(b)"), "the exec TID swap does not go through `exchange_tid`");
-        assert!(!b.contains("a.tid()"), "a TID is swapped through a temporary");
+    fn exec_carries_under_both_locks() {
+        let e = strip(include_str!("../../../../crates/core/sched/src/scheduler/exec.rs"));
+        let b = body(&e, "fn carry(");
+        let steps = ["TASKS.carry_filter(from, idx)", "first.lock()", "second.lock()", "asked_carry(", "forced_clear(", "record_stop_locked(idx, lead, stop)", "second.unlock()"];
+        let at = steps.map(|s| b.find(s).unwrap_or_else(|| panic!("`{s}` left the exec")));
+        assert!(at.is_sorted(), "the order changed: {steps:?} at {at:?}");
+        assert!(!e.contains("set_tid(") && !e.contains("publish_tid("), "an exec moves a TID");
+        assert!(body(&e, "fn stop_thread(").contains("StopReason::SHUTDOWN }, false)"), "the exec's own stop would follow the process into the new image");
+    }
+
+    #[test]
+    fn group_refusal_keeps_count() {
+        let flat = |s: &str| -> String { s.split_whitespace().collect() };
+        let p = strip(include_str!("../../../../crates/core/sched/src/process.rs"));
+        let t = flat(body(&p, "pub fn thread_create_impl("));
+        let admit = t.find("||!crate::group::admit(leader,leader_idx){returnAGAIN;}").expect("the thread is admitted to its group first");
+        let made = t.find("crate::try_task_create_init(").expect("the thread takes a slot");
+        let joined = t.find("crate::group::join(child_idx,leader)").expect("the thread joins");
+        assert!(admit < made && made < joined, "a slot is taken before the group has room");
+        let after = &t[made..joined];
+        assert_eq!(after.matches("returnAGAIN;").count(), after.matches("crate::group::unadmit(leader,leader_idx);returnAGAIN;").count(),
+                   "a refusal after the admission keeps the group's count");
+        let g = strip(include_str!("../../../../crates/core/sched/src/group.rs"));
+        assert!(flat(body(&g, "pub(crate) fn admit(")).contains("letroom=e.live<GROUP_THREADS_MAX&&!e.exiting&&e.exec_idle();e.live+=roomasu32;room"),
+                "a refused thread is counted in its group");
+    }
+
+    /// A thread its creator refuses ends alone: whatever ends it, the mark is there first, and an exit that finds it does not end
+    /// the process. Mutant `refused-thread-ends-process`.
+    #[test]
+    fn refused_thread_ends_alone() {
+        let p = strip(include_str!("../../../../crates/core/sched/src/process.rs"));
+        let t = body(&p, "pub fn thread_create_impl(");
+        let at = |s: &str| t.find(s).unwrap_or_else(|| panic!("`{s}` left the thread's creation"));
+        let refused = body(&t[at("let refused = ")..], "if refused ");
+        let mark = refused.find("group::mark_thread_only(child_idx)").expect("a refused thread ends its process");
+        assert!(mark < refused.find("task_stop(child").expect("a refused thread runs"), "it can end before it is marked");
+        assert!(at("group::join(") < at("if refused {") && at("if refused {") < at("set_task_fork_ctx("));
+        let l = strip(include_str!("../../../../crates/core/sched/src/scheduler/lifecycle.rs"));
+        assert!(body(&l, "unsafe fn group_exit(").contains("if !crate::group::take_thread_only(idx) && crate::group::begin_exit(lead, code)"));
+    }
+
+    #[test]
+    fn group_end_clears_under_lock() {
+        let g = strip(include_str!("../../../../crates/core/sched/src/group.rs"));
+        let b = body(&g, "fn member_gone(");
+        assert!(b.contains("dissolve_entry(gi, e, leader_idx)"), "the leader's mark is cleared after the lock, over the group it forms next");
+        assert!(body(&g, "fn dissolve_entry(").contains("LEAD[leader_idx].store(0"), "a dissolved group leaves its leader's mark");
+    }
+
+    /// A hart enters a root as of the generation that gave it its ASID. One read later may be the next generation, in which the
+    /// ASID is another space's: the hart then keeps the first one's translations for it. Mutant `asid-entered-as-of-later`.
+    #[test]
+    fn root_entered_in_its_generation() {
+        let a = strip(include_str!("../../../../crates/core/sched/src/asid.rs"));
+        for (f, enter) in [("unsafe fn prepare_switch_slow(", "tlb_gen::enter(h, g)"), ("pub fn install_exec_root(", "tlb_gen::enter_installed(h, g)")] {
+            let b = body(&a, f);
+            assert!(b.contains(", g) = switch_word(word);") && b.contains(enter), "{f}");
+            assert!(!b.contains("generation()") && !b.contains("GEN.load("), "{f} reads the generation apart from the word");
+        }
+        let b = body(&a, "fn alloc(");
+        let ends: Vec<_> = b.match_indices("unlock(irq);").map(|(i, _)| i).collect();
+        assert_eq!(ends.len(), 2);
+        assert!(ends.iter().all(|&i| b[..i].trim_end().ends_with("let g = GEN.load(Ordering::Relaxed);")), "the generation is read outside the lock");
+    }
+
+    /// CPU hotplug: what a moved sleeper sleeps on is read under the lock of the heap it goes to. Mutant `timer-moved-for-old-instant`.
+    #[test]
+    fn moved_sleeper_keeps_its_instant() {
+        let t = strip(include_str!("../../../../crates/core/sched/src/timer_sleepers.rs"));
+        let b = body(&t, "fn migrate_off(");
+        let at = |s: &str| b.find(s).unwrap_or_else(|| panic!("`{s}` left migrate_off"));
+        assert!(at("Guard::take(to, prev)") < at("live_on(to, slot)") && at("live_on(to, slot)") < at("arm_ranked(slot, fire, rank)"));
+    }
+
+    /// A thread admitted before the process began to end or exec, and listed after, is stopped by its creator: nobody looks for
+    /// it again. Mutant `late-thread-runs`. What lowers the count of threads wakes the exec that waits for it.
+    #[test]
+    fn late_thread_is_stopped() {
+        let g = strip(include_str!("../../../../crates/core/sched/src/group.rs"));
+        assert!(body(&g, "fn join(").contains("!e.exiting && e.exec_idle()"), "a thread joins a process that is ending");
+        assert_eq!(g.matches("e.live = e.live.saturating_sub(1)").count(), 2);
+        for f in ["fn unadmit(", "fn member_gone("] {
+            let b = body(&g, f);
+            let at = |s: &str| b.find(s).unwrap_or_else(|| panic!("`{s}` left {f}"));
+            assert!(at("exec_waiter(") < at("dissolve_entry(") && at("e.live = ") < at("look_again("), "{f}");
+        }
+        let p = strip(include_str!("../../../../crates/core/sched/src/process.rs"));
+        assert!(p.contains("let unlisted = !crate::group::join(child_idx, leader);") && p.contains("let refused = !before_release(child) || unlisted;"));
+        let e = strip(include_str!("../../../../crates/core/sched/src/scheduler/exec.rs"));
+        for f in ["pub fn exec_enter<", "fn hand_over("] {
+            let b = body(&e, f);
+            let at = |s: &str| b.find(s).unwrap_or_else(|| panic!("`{s}` left {f}"));
+            assert!(at("group::begin_exec(") < at("stop_others("), "{f}: the list is read before late threads are refused");
+        }
     }
 
     #[test]
@@ -277,9 +616,6 @@ mod tid_lookup {
         for sig in [
             "pub fn wake_task_by_tid(",
             "pub fn wq_wake_by_tid(",
-            // One donation lock for every donor, so the lookup lives here.
-            "pub fn boost_ready_task(",
-            "pub fn restore_ready_task(",
         ] {
             let b = body(&c, sig);
             assert!(b.contains("idx_for_tid(tid)"), "{sig} no longer uses idx_for_tid");
@@ -301,6 +637,13 @@ mod tid_lookup {
                 "the repair writes the scanned slot for the looked-up TID");
     }
 }
+
+#[cfg(test)]
+mod doorbell_wiring;
+#[path = "../../../../crates/core/sched/src/wake_place.rs"]
+pub mod wake_place;
+#[cfg(test)]
+mod wake_place_tests;
 
 /// Under `SCHED_DEFAULT_RT` the label and the priority level disagree; the scheduler cannot run on the host, so the one
 /// rule both the pick and the wake use for the running task is pinned in the source.
@@ -903,7 +1246,7 @@ mod rt_wiring {
     fn the_spawn_creates_its_child_on_the_reserved_hart() {
         let spawn = include_str!("../../../../crates/core/syscall/src/spawn.rs");
         assert!(spawn.contains("sole_hart_pin(r.cpu_mask)"), "the spawn does not derive the child's pin from its reservation");
-        assert!(spawn.contains("hosted, pin)"), "the spawn does not hand the pin to spawn_prepare");
+        assert!(spawn.contains("hosted, pin, true)"), "the spawn does not hand the pin to spawn_prepare");
         let sched_spawn = strip(include_str!("../../../../crates/core/sched/src/spawn.rs"));
         let prepare = body(&sched_spawn, "pub fn spawn_prepare(");
         assert!(prepare.contains("priority, affinity, init"), "spawn_prepare creates the child on a hart of its own choosing");
@@ -1085,6 +1428,25 @@ mod sc_tests {
         }
         assert_eq!(timer_slack_us(Class::Fair, u32::MAX, false, SlackMode::All, &tiers), 20_000);
         assert_eq!(timer_slack_us(Class::Fair, QOS_LATENCY, false, SlackMode::All, &tiers), 0, "latency: exact");
+    }
+
+    /// The server and desktop presets give a task with no hint 50 us (the tier table those presets build); the
+    /// real-time classes keep 0 under the same table.
+    #[test]
+    fn server_default_slack_is_50us() {
+        let kconfig = include_str!("../../../../crates/core/sched/Kconfig.sched");
+        let block = kconfig
+            .split("config QOS_SLACK_DEFAULT_US")
+            .nth(1)
+            .and_then(|b| b.split("\nconfig ").next())
+            .expect("QOS_SLACK_DEFAULT_US is in Kconfig.sched");
+        let line = block.lines().find(|l| l.trim_start().starts_with("default 50 if")).expect("a 50 us default");
+        assert!(line.contains("PRESET_SERVER") && line.contains("PRESET_DESKTOP"), "{line}");
+        let tiers = [50, 0, 2_000, 20_000];
+        assert_eq!(timer_slack_us(Class::Fair, QOS_DEFAULT, false, SlackMode::All, &tiers), 50);
+        for class in [Class::Stop, Class::Dl, Class::Rt, Class::Idle] {
+            assert_eq!(timer_slack_us(class, QOS_DEFAULT, false, SlackMode::All, &tiers), 0, "{class:?}");
+        }
     }
 
     /// The row's `timer_slack` is one bit of `flags`. Setting it leaves the other bits.
@@ -1375,6 +1737,50 @@ mod deny_receipts {
         assert_eq!(held, BURST * 4, "every call past the burst is in a report");
         azos_decision::flush_limited();
         assert_eq!(reports(flood).iter().map(|r| r[1]).sum::<u64>(), held, "reported twice");
+    }
+
+    static MASKED: AtomicU64 = AtomicU64::new(0);
+
+    fn masked(f: &mut dyn FnMut()) {
+        MASKED.fetch_add(1, Ordering::Relaxed);
+        f();
+    }
+
+    /// What a waiter sees while a holder it interrupted keeps the buckets: no look takes them.
+    fn never_free(_: &mut dyn FnMut()) {}
+
+    /// **Canary** `limiter-irqs-on-canary`: the buckets are held with interrupts on.
+    #[test]
+    fn limiter_masks_interrupts() {
+        let _g = scene();
+        azos_decision::set_irqs_off(masked);
+        let before = MASKED.load(Ordering::Relaxed);
+        deny(81);
+        assert_ne!(MASKED.load(Ordering::Relaxed), before);
+        assert_eq!(written(81).len(), 1);
+    }
+
+    /// **Canary** `limiter-spins-canary`: the denial never returns.
+    #[test]
+    fn busy_limiter_counts_and_returns() {
+        let _g = scene();
+        let t0 = azos_decision::deny_dropped_total();
+        azos_decision::set_irqs_off(never_free);
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            deny(82);
+            deny(82);
+            done.send(()).unwrap();
+        });
+        let returned = wait.recv_timeout(std::time::Duration::from_secs(20));
+        assert!(returned.is_ok(), "a refusal waited for a holder that cannot run");
+        assert!(written(82).is_empty(), "no bucket, no durable record");
+        assert_eq!(azos_decision::deny_dropped_total() - t0, 2);
+        azos_decision::set_irqs_off(masked);
+        deny(83);
+        assert_eq!(reports(0), vec![[Rule::CapDenial as u64, 2, 0]], "the drops are reported by rule, under no Domain");
+        deny(83);
+        assert_eq!(reports(0).len(), 1, "reported once");
     }
 
     /// A refusal is not a drop, and it does not owe the next denial anything.
@@ -1680,6 +2086,7 @@ mod percpu_accessor_window {
 
     /// A hart-then-slot read of their own. Interrupts are already masked, or a stale hart only worsens a hint.
     const MASKED: &[(&str, &str)] = &[
+        ("schedule", "called by the timer trap with interrupts masked"),
         ("on_this_hart", "the window itself"),
         ("here", "reads through on_this_hart"),
         ("task_entry_wrapper", "first instructions of a task, entered from the switch with interrupts off"),
@@ -1713,6 +2120,15 @@ mod percpu_accessor_window {
             out.push(name);
         }
         out
+    }
+
+    /// The `schedule` entry of [`MASKED`] is checked where it runs: its first statement asserts interrupts are off.
+    #[test]
+    fn schedule_asserts_its_mask() {
+        let src = include_str!("../../../../crates/core/sched/src/scheduler/lifecycle.rs");
+        let body = &src[src.find("pub fn schedule() {").expect("schedule") + "pub fn schedule() {".len()..];
+        let first = body.trim_start().lines().next().unwrap_or_default();
+        assert!(first.starts_with("debug_assert!(!azos_arch::Interrupts::interrupts_enabled(&azos_arch::ARCH)"), "first statement: {first}");
     }
 
     #[test]
@@ -1939,6 +2355,29 @@ mod call_budget_tests {
         assert!(!call_over(CallMeter::NONE.charge(KEY, 9_999), KEY, 0), "no budget declared: never over");
     }
 
+    /// The number a call is admitted against is the number it is held to: a server that states only its call budget is over it once it has
+    /// spent that much, and the kernel reads the limit from nowhere else. A server with a reservation of its own has no turn.
+    ///
+    /// **Canary** `ipc-budget-canary`: the server is never over. Mutation: read another word than the scheduling context's in `call_limit`.
+    #[test]
+    fn admitted_budget_is_enforced() {
+        use super::rt_core::turn_limit;
+        use super::sc::{Class, SchedContext};
+        const HZ: u64 = 10_000_000;
+        let sc = SchedContext::new(Class::Fair);
+        assert_eq!(turn_limit(sc.call_budget_us(), HZ), 0, "none declared");
+        sc.set_call_budget(200);
+        let limit = turn_limit(sc.call_budget_us(), HZ);
+        assert_eq!(limit, 2_000);
+        assert!(!call_over(CallMeter::NONE.charge(KEY, limit - 1), KEY, limit));
+        assert!(call_over(CallMeter::NONE.charge(KEY, limit), KEY, limit));
+        sc.set_times(500, 1_000, 1_000);
+        assert_eq!(turn_limit(sc.call_budget_us(), HZ), 0, "its own period bounds it");
+        let rt: String = include_str!("../../../../crates/core/sched/src/rt.rs").split_whitespace().collect();
+        let body = &rt[rt.find("fncall_limit(").expect("call_limit")..];
+        assert!(body[..body.find("fncall_key(").expect("the next item")].contains("sc.call_budget_us()"));
+    }
+
     /// The enforcement instant is the sooner of the reservation's and the call's, never 0.
     #[test]
     fn run_bound_takes_sooner_budget() {
@@ -1961,7 +2400,7 @@ mod call_budget_tests {
     }
 }
 
-/// `exec_commit` calls the exec hook before the old space goes, and the kernel registers `memobj_exec` there. A missed call leaves a record naming a destroyed root.
+/// `exec_commit` calls the exec hook before the old space goes, and the kernel's hook runs `memobj_exec` and forgets the handle mask. A missed call leaves a record naming a destroyed root.
 #[cfg(test)]
 mod exec_hook {
     use super::tid_lookup::strip as code;
@@ -1979,11 +2418,81 @@ mod exec_hook {
             "the exec hook must run after the new space is current and before the old one is handed over"
         );
         let boot = code(include_str!("../../../../kernel/src/boot/sched/task.rs"));
+        assert!(boot.contains("carried: azos_ipc::endpoint::label::carry,"), "a thread's exec sheds what the thread had read");
         assert!(
-            boot.contains("exec: azos_ipc::memobj::memobj_exec,") && boot.contains("azos_sched::install_task_hooks(&TASK_HOOKS)"),
-            "the kernel no longer installs memobj_exec as the exec hook"
+            boot.contains("exec: task_execed,") && boot.contains("azos_sched::install_task_hooks(&TASK_HOOKS)"),
+            "the kernel no longer installs its exec hook"
         );
+        let hook = &boot[boot.find("fn task_execed(").expect("task_execed moved")..];
+        let hook = &hook[..hook.find("\n}\n").expect("task_execed has no end")];
+        for call in ["azos_caps::cap_store::forget_handle_mask(tid);", "azos_ipc::task_exec(tid, old_root);", "azos_syscall::file_lease::image_replaced(tid);"] {
+            assert!(hook.contains(call), "the exec hook no longer calls {call}");
+        }
+        let ipc = code(include_str!("../../../../crates/core/ipc/src/lib.rs"));
+        let ipc = &ipc[ipc.find("pub fn task_exec(").expect("task_exec moved")..];
+        let ipc = &ipc[..ipc.find("\n}\n").expect("task_exec has no end")];
+        for call in ["memobj::memobj_exec(tid, old_root);", "fastcall::image_replaced(tid);"] {
+            assert!(ipc.contains(call), "the ipc exec hook no longer calls {call}");
+        }
+    }
+
+    /// The old image's locks are handed over while its words can still be reached. Mutant `exec-locks-kept`.
+    #[test]
+    fn exec_releases_the_locks_first() {
+        let process = code(include_str!("../../../../crates/core/sched/src/process.rs"));
+        let commit = &process[process.find("pub fn exec_commit").expect("exec_commit moved")..];
+        let commit = &commit[..commit.find("\n}\n").expect("exec_commit has no end")];
+        let at = |needle: &str| commit.find(needle).unwrap_or_else(|| panic!("exec_commit no longer calls {needle}"));
+        assert!(at("release_image_locks();") < at("set_current_user_info("), "the robust list is read through the new image's root");
+        assert!(at("release_image_locks();") < at("group::on_exec();"), "the list's head is cleared before it is walked");
+        let life = code(include_str!("../../../../crates/core/sched/src/scheduler/lifecycle.rs"));
+        let locks = &life[life.find("fn release_image_locks(").expect("release_image_locks moved")..];
+        let locks = &locks[..locks.find("\n}\n").expect("release_image_locks has no end")];
+        let (robust, pi) = (locks.find("robust_list_exit(").expect("no robust walk"), locks.find("on_task_exec(").expect("no PI hand-over"));
+        assert!(robust < pi, "the walk marks the word before the graph gives it away");
+    }
+
+    /// A stop that came with a thread's image ends the leader before user mode. Mutant `exec-stop-ignored`.
+    #[test]
+    fn handed_image_checks_for_stop() {
+        let exec = code(include_str!("../../../../crates/core/sched/src/scheduler/exec.rs"));
+        let enter = &exec[exec.find("fn enter_handed(").expect("enter_handed moved")..];
+        let enter = &enter[..enter.find("\n}\n").expect("enter_handed has no end")];
+        let at = |needle: &str| enter.find(needle).unwrap_or_else(|| panic!("enter_handed no longer calls {needle}"));
+        assert!(at("image.enter(ended)") < at("exit_if_forced();") && at("exit_if_forced();") < at("take_current_task_exec_ctx()"));
+    }
+
+    /// Native and Linux forks both end in this hook. Without the call a child's inherited handle words name nothing.
+    #[test]
+    fn fork_hook_gives_the_mask() {
+        let boot = code(include_str!("../../../../kernel/src/boot/sched/task.rs"));
+        assert!(boot.contains("fork: azos_ipc::task_fork_grant,"), "the kernel no longer installs its fork hook");
+        let ipc = code(include_str!("../../../../crates/core/ipc/src/lib.rs"));
+        let hook = &ipc[ipc.find("pub fn task_fork_grant(").expect("task_fork_grant moved")..];
+        let hook = &hook[..hook.find("\n}").expect("task_fork_grant has no end")];
+        assert!(hook.contains("cap_store::inherit_handle_mask(parent_tid, child_tid);"), "a fork child draws its own mask");
+    }
+
+    /// Only a personality forks: every line of the fork hook is compiled out of a native kernel. Mutants
+    /// `fork-hook-native`, `fork-hook-slot-native`.
+    #[test]
+    fn fork_hook_is_personality_only() {
+        let boot = code(include_str!("../../../../kernel/src/boot/sched/task.rs"));
+        let hooks = code(include_str!("../../../../crates/core/sched/src/task_hooks.rs"));
+        for (name, src, uses) in [("boot/sched/task.rs", &boot, 1), ("task_hooks.rs", &hooks, 4)] {
+            let lines: Vec<&str> = src.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+            let at: Vec<usize> = (1..lines.len())
+                .filter(|&i| ["fork:", "pub fork:", "if !cfg!(feature = \"task-hook-unset-canary\")"].iter().any(|p| lines[i].starts_with(p)))
+                .collect();
+            assert_eq!(at.len(), uses, "{name}: the fork hook's lines moved");
+            for i in at {
+                assert!(
+                    lines[i - 1].starts_with("#[cfg(any(") && lines[i - 1].contains("\"personality-linux\", feature = \"personality-foreign\""),
+                    "{name}: {} is in a native kernel", lines[i]
+                );
+            }
+        }
     }
 }
 
-const _: () = assert!(azos_sched_core::API_LEVEL == 3);
+const _: () = assert!(azos_sched_core::API_LEVEL == 4);

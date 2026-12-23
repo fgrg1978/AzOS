@@ -51,6 +51,8 @@ fn loaded() -> (usize, [usize; 4]) {
 fn start() -> super::harness::SerialGuard {
     let g = serial();
     image_cache::shim_forget_frames();
+    azos_mm::scrub::__reset_for_tests();
+    azos_mm::retire::__reset_for_tests();
     g
 }
 
@@ -172,21 +174,93 @@ fn kept_frames_follow_the_write_epoch() {
     assert_eq!(azos_mm::shim_pages_in_use(), before);
 }
 
+/// **An image started from kept frames is sealed over the range its first load sealed.** The range goes in with
+/// the frames and comes back with them; the pages of a space built from them stay read-only once sealed over it. An
+/// empty range there starts the same image with nothing sealed and no record.
+///
+/// Mutant `image-keep-forgets-relro`.
+#[test]
+fn kept_frames_keep_their_seal() {
+    if image_cache::FRAME_BUDGET == 0 { return; }
+    let _g = start();
+    let (pt, _) = loaded();
+    let pages = image_frames::capture(pt, CODE_VA, END_VA, image_cache::FRAME_BUDGET).expect("kept");
+    let range = (DATA_VA, END_VA);
+    image_cache::keep_frames(&stamp(5, 3), &[7u8; 32], pages, KeptImage { relro: range, ..KeptImage::default() });
+    let pin = image_cache::frames_for(&stamp(5, 3)).expect("the same bytes");
+    assert_eq!(pin.kept.relro, range, "the sealed range is kept with the frames");
+    let pt2 = root();
+    assert_eq!(image_frames::map_into(&pin.pages, pt2), Some(4));
+    assert!(azos_mm::vmm::translate_user_writable_nofault(pt2, DATA_VA).is_some(), "writable before the seal");
+    let (start, end) = pin.kept.relro;
+    assert!(start != end && azos_mm::pager::seal_range(azos_sched::shim_space(pt2), start, end).is_ok());
+    assert!(azos_mm::vmm::translate_user_writable_nofault(pt2, DATA_VA).is_none(), "read-only after it");
+    assert!(azos_mm::vmm::translate_user_writable_nofault(pt2, CODE_VA).is_none());
+}
+
 /// **The table is bounded: past its slots the least recently used image
 /// goes, and its frames with it.**
 #[test]
-fn kept_frames_evict_the_least_recently_used() {
-    if image_cache::FRAME_BUDGET < 5 * (image_cache::FRAME_SLOTS as u32 + 1) { return; }
+fn exec_limits_frame_eviction() {
+    let slots = azos_limits::EXEC_FRAME_SLOTS;
+    if image_cache::FRAME_BUDGET < 5 * (slots as u32 + 1) { return; }
     let _g = start();
     let (pt, _) = loaded();
-    for id in 0..=image_cache::FRAME_SLOTS as u64 {
+    for id in 0..=slots as u64 {
         if id == 2 { assert!(image_cache::frames_for(&stamp(9, 0)).is_some()); }
         let pages = image_frames::capture(pt, CODE_VA, END_VA, 64).expect("kept");
         image_cache::keep_frames(&stamp(9, id), &[id as u8; 32], pages, KeptImage::default());
     }
-    assert_eq!(image_cache::frames_held(), (5 * image_cache::FRAME_SLOTS as u32, image_cache::FRAME_SLOTS));
+    assert_eq!(image_cache::frames_held(), (5 * slots as u32, slots));
     assert!(image_cache::frames_for(&stamp(9, 1)).is_none(), "1 was the least recently used");
     assert!(image_cache::frames_for(&stamp(9, 0)).is_some(), "0 was touched");
     image_cache::drop_frames();
     assert_eq!(image_cache::frames_held(), (0, 0));
+}
+
+/// Can this configuration keep the image of `loaded` and watch its four pages?
+fn watches() -> bool {
+    image_cache::FRAME_BUDGET >= 5 && azos_limits::MM_IMMUTABLE_MAX >= 4 && azos_limits::MM_SCRUB_FRAMES > 0 && azos_limits::MM_RETIRE_MAX > 0
+}
+
+/// **A kept page that changed in memory starts no more programs.** The scrub finds the flipped bit, the image is
+/// dropped at the next lookup and the frame never returns to the allocator.
+///
+/// Mutants `kept-image-changed-served`, `kept-image-unwatched`.
+#[test]
+fn changed_kept_frame_drops_image() {
+    if !watches() { return; }
+    let _g = start();
+    let before = azos_mm::shim_pages_in_use();
+    let (pt, f) = loaded();
+    let pages = image_frames::capture(pt, CODE_VA, END_VA, image_cache::FRAME_BUDGET).expect("kept");
+    image_cache::keep_frames(&stamp(5, 3), &[7u8; 32], pages, KeptImage::default());
+    assert_eq!(azos_mm::scrub::check_immutable(16, |_| panic!("nothing changed")), 4);
+    assert!(image_cache::frames_for(&stamp(5, 3)).is_some());
+
+    // SAFETY: the arena frame under the first code page; no reference to it is live.
+    unsafe { *(azos_mm::addr::phys_to_virt(f[0]) as *mut u8) ^= 1 };
+    let mut hit = Vec::new();
+    azos_mm::scrub::check_immutable(16, |p| hit.push(p));
+    assert_eq!(hit, [f[0]]);
+    assert!(image_cache::frames_for(&stamp(5, 3)).is_none(), "the file is read again");
+    assert_eq!(image_cache::frames_held(), (0, 0));
+    azos_mm::vmm::destroy_user_pagetable(pt);
+    assert!(azos_mm::pmm::is_retired(f[0]) && !azos_mm::pmm::is_retired(f[1]));
+    assert_eq!(azos_mm::shim_pages_in_use(), before + 1, "only the retired frame stays out");
+}
+
+/// **The frames of a dropped image are nobody's to watch.** Their next holder writes them freely.
+///
+/// Mutant `kept-image-still-watched`.
+#[test]
+fn dropped_image_is_not_watched() {
+    if !watches() { return; }
+    let _g = start();
+    let (pt, _) = loaded();
+    let pages = image_frames::capture(pt, CODE_VA, END_VA, image_cache::FRAME_BUDGET).expect("kept");
+    image_cache::keep_frames(&stamp(5, 3), &[7u8; 32], pages, KeptImage::default());
+    image_cache::drop_frames();
+    assert_eq!(azos_mm::scrub::check_immutable(16, |_| panic!("not an image's any more")), 0);
+    azos_mm::vmm::destroy_user_pagetable(pt);
 }

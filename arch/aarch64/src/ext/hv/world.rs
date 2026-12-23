@@ -256,6 +256,35 @@ pub mod cptr {
     }
 }
 
+/// Fields of `SPSR` / `PSTATE`.
+mod pstate {
+    /// `M[3:0]`; bit 4 set: AArch32.
+    pub const MODE: u64 = 0xF;
+    pub const AARCH32: u64 = 1 << 4;
+    pub const EL1T: u64 = 0b0100;
+    pub const SSBS: u64 = 1 << 12;
+    pub const PAN: u64 = 1 << 22;
+    pub const DIT: u64 = 1 << 24;
+    pub const NZCV: u64 = 0xF << 28;
+}
+
+/// `SCTLR_EL1.SPAN`: an exception to EL1 leaves `PSTATE.PAN` alone. `DSSBS`: it sets `SSBS`.
+const SCTLR_SPAN: u64 = 1 << 23;
+const SCTLR_DSSBS: u64 = 1 << 44;
+
+/// A trapped instruction this machine does not have, for the guest to take as undefined.
+/// FP, pointer authentication, `LD64B`, SVE and SME (ESR_EL2.EC 0x07, 0x09, 0x0A, 0x19, 0x1D) from any level;
+/// from EL0 also a system register or an AArch32 coprocessor access. EC 0 is the stub's word for an AArch32 trap.
+pub const fn undefined_here(esr: u64, spsr: u64) -> bool {
+    let ec = (esr >> 26) & 0x3F;
+    if esr == RAW_ARM_IRQ || (cfg!(feature = "canary-guest-sve-fatal") && ec == 0x19) {
+        return false;
+    }
+    let aarch32 = spsr & pstate::AARCH32 != 0;
+    let el0 = aarch32 || spsr & pstate::MODE == 0;
+    matches!(ec, 0x07 | 0x09 | 0x0A | 0x19 | 0x1D) || (el0 && matches!(ec, 0x03..=0x06 | 0x08 | 0x0C | 0x18)) || (aarch32 && ec == 0)
+}
+
 /// Every performance-monitor register traps. The cycle counter is the host's. A guest write to `PMCR_EL0` or `PMCNTENCLR_EL0` would stop it.
 pub const MDCR_GUEST: u64 = (1 << 6) | (1 << 5);
 
@@ -344,6 +373,10 @@ impl Block {
                 }
                 Step::Report(exit)
             }
+            _ if pmu_trap(self.esr).is_none() && undefined_here(self.esr, self.pstate) => {
+                self.take_undefined();
+                Step::Resume
+            }
             Exit::SysReg { .. } => match pmu_trap(self.esr) {
                 Some(t) => {
                     if t.read && t.rt < 31 {
@@ -356,6 +389,26 @@ impl Block {
             },
             _ => Step::Report(exit),
         }
+    }
+
+    /// Exception entry to the guest's EL1 for an undefined instruction, as the CPU does it.
+    fn take_undefined(&mut self) {
+        let old = self.pstate;
+        let vector = match (old & pstate::AARCH32 != 0, old & pstate::MODE) {
+            (true, _) => 0x600,
+            (false, 0) => 0x400,
+            (false, pstate::EL1T) => 0x000,
+            (false, _) => 0x200,
+        };
+        // EC 0, and IL as the trap had it (the stub gives no syndrome for an AArch32 trap: a 32-bit instruction).
+        let il = if self.esr == 0 { 1 << 25 } else { self.esr & 1 << 25 };
+        let g = &mut self.guest;
+        (g.elr_el1, g.spsr_el1, g.esr) = (self.pc, old, il);
+        self.pc = g.vbar.wrapping_add(vector);
+        self.pstate = PSTATE_EL1H_MASKED
+            | old & (pstate::NZCV | pstate::DIT | pstate::PAN)
+            | if g.sctlr & SCTLR_SPAN == 0 { pstate::PAN } else { 0 }
+            | if g.sctlr & SCTLR_DSSBS != 0 { pstate::SSBS } else { 0 };
     }
 
     pub fn exit_was_irq(&self) -> bool {

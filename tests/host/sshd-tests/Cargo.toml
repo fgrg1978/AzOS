@@ -35,6 +35,8 @@ sshd-admit-canary = []
 sshd-flush-canary = []
 # `sshd-listen-canary`: the server opens its port with no login row.
 sshd-listen-canary = []
+# `sshd-unseeded-canary`: the host key is made without waiting for the seed.
+sshd-unseeded-canary = []
 
 [dependencies]
 azos_abi = { path = "../../../crates/core/abi" }

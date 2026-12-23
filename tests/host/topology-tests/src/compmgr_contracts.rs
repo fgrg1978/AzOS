@@ -17,7 +17,7 @@ fn every_served_endpoint_is_classified() {
     let mut seen = 0;
     for row in topo.tasks() {
         for c in topo.caps_of(row) {
-            // Task-hosted endpoints only: `pwm.4` and the like are
+            // Task-hosted endpoints only: `pwm.6` and the like are
             // kernel-hosted interfaces, whose `READ` is an op class.
             if c.kind != CapKind::Endpoint
                 || !c.perms.contains(CapPerms::READ)

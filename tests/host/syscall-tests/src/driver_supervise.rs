@@ -284,7 +284,7 @@ fn a_clean_exit_is_not_restarted_and_a_failure_is() {
     assert_eq!(t.next_unrecorded(), None, "a clean exit waits to be recorded as a give-up");
     assert_eq!(t.on_exit(1300, 11, FAILED, POLICY), ExitVerdict::NotSupervised);
 
-    for code in [1, 0xffff, 255, azos_abi::exit_note::code::FAULT_SEGV, azos_abi::exit_note::code::LIMIT_PAGES] {
+    for code in [1, 0xffff, 255, azos_abi::exit_note::code::FAULT_ACCESS, azos_abi::exit_note::code::LIMIT_PAGES] {
         let mut t = SupTable::new();
         let slot = serving(&mut t, 1400);
         assert!(
@@ -740,4 +740,57 @@ fn only_the_manager_that_spawned_a_dead_child_gives_its_row_up() {
     assert_eq!(m.started(3), None, "a start after the give-up is not a restart");
     let r = m.get(3).unwrap();
     assert_eq!((r.deaths, r.restarts, r.held), (2, 1, false));
+}
+
+// The registry uses the real driver.rs, with one entry per test.
+#[test]
+fn driver_spaced_crashes_follow_policy() {
+    use azos_sched::driver::{
+        driver_check_health, driver_info, driver_on_crash_with_time, driver_register,
+        driver_start, DriverState,
+    };
+
+    let _guard = serial();
+    let id = driver_register(b"spaced").unwrap();
+    let interval = azos_limits::SUP_RESTART_INTERVAL_S as u64 * 1000;
+    let per_boot = azos_limits::DRIVER_RESTART_PER_BOOT;
+    for attempt in 0..=DRIVER_MAX_RESTARTS {
+        let tid = 9000 + u32::from(attempt);
+        let now = 1 + u64::from(attempt) * (interval + COOLDOWN);
+        assert!(driver_start(id, tid));
+        driver_on_crash_with_time(tid, now);
+        driver_check_health(now + COOLDOWN - 1);
+        assert!(matches!(driver_info(id).unwrap().state, DriverState::Crashed));
+        driver_check_health(now + COOLDOWN);
+        let entry = driver_info(id).unwrap();
+        assert_eq!(entry.restart_count, attempt + 1);
+        if per_boot && attempt == DRIVER_MAX_RESTARTS {
+            assert!(matches!(entry.state, DriverState::Crashed));
+            assert!(!driver_start(id, tid + 1));
+        } else {
+            assert!(matches!(entry.state, DriverState::Registered));
+        }
+    }
+}
+
+#[test]
+fn driver_burst_stays_down() {
+    use azos_sched::driver::{
+        driver_check_health, driver_info, driver_on_crash_with_time, driver_register,
+        driver_start, DriverState,
+    };
+
+    let _guard = serial();
+    let id = driver_register(b"burst").unwrap();
+    // Even the shortest valid configured interval covers this burst.
+    for attempt in 0..=DRIVER_MAX_RESTARTS {
+        let tid = 9100 + u32::from(attempt);
+        assert!(driver_start(id, tid));
+        driver_on_crash_with_time(tid, 1 + u64::from(attempt));
+    }
+
+    let later = azos_limits::SUP_RESTART_INTERVAL_S as u64 * 1000 + COOLDOWN + 100;
+    driver_check_health(later);
+    assert!(matches!(driver_info(id).unwrap().state, DriverState::Crashed));
+    assert!(!driver_start(id, 9200));
 }

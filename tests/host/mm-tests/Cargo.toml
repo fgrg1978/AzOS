@@ -9,6 +9,7 @@ description = "Host-side tests for the physical page allocator in crates/core/mm
 # Run with:  cd tests/host/mm-tests && cargo test --release
 
 [dependencies]
+azos_dtb = { path = "../../../crates/drivers/dtb" }
 azos_memory_api = { path = "../../../crates/core/memory-api" }
 # Kconfig CHAOS / DECISION_RECORDS_DEV sites in the #[path]-pulled sources
 # (off on the host: the `on` feature is not enabled).
@@ -34,6 +35,8 @@ azos_crypto = { path = "../../../crates/core/crypto" }
 # Real crate: the partition decoder the block crate's `partition.rs` (pulled
 # with `#[path]`) re-exports.
 azos_drv_api = { path = "../../../crates/drivers/api" }
+# Real crate: the io_ring geometry that sizes the zoned runs in zone_tests.
+azos_abi = { path = "../../../crates/core/abi" }
 
 # Reproduce the kernel's release profile. A suite that does not is testing a
 # different program: overflow-checks is what turns a wrapping computation into
@@ -43,7 +46,7 @@ azos_drv_api = { path = "../../../crates/drivers/api" }
 # are failures in this project. Declared rather than silenced so the condition
 # stays visible.
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("swap-plain-canary", "storm-ignore-locked-canary", "restore-flip-canary", "swap-busy-rings-canary", "storm-no-resume-canary", "swap-no-restore-slot-canary", "slab-freelist-canary", "slab-align-canary", "slab-geometry-canary", "buddy-merge-canary", "buddy-split-canary", "buddy-rotate-hot-canary", "pcp-refill-canary", "pcp-drain-canary", "frame-index-canary", "refcount-canary", "budget-racy-charge-canary", "zone-share-canary", "mem-ceiling-skip-canary", "mem-window-skip-canary", "mem-image-skip-canary", "swap-pinned-canary", "swap-verify-canary", "mm-pte-truth-canary", "keep-leaf-first-canary", "ktest"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("swap-plain-canary", "storm-ignore-locked-canary", "restore-flip-canary", "swap-busy-rings-canary", "storm-no-resume-canary", "reclaim-kick-ignored-canary", "storm-own-limit-only-canary", "alloc-no-wait-canary", "rt-alloc-waits-canary", "reclaim-stale-pass-canary", "reclaim-level-judged-canary", "swap-key-reuse-canary", "swap-detach-no-drain-canary", "swap-extent-unchecked-canary", "swap-path-attach-canary", "compact-moves-pinned-canary", "compact-copy-first-canary", "compact-undo-no-shoot-canary", "compact-merge-any-canary", "stall-not-counted-canary", "numa-node-ignored-canary", "numa-node-unchecked-canary", "numa-merge-across-canary", "numa-domain-sparse-canary", "numa-one-lock-canary", "numa-home-ignored-canary", "numa-freeze-ignored-canary", "numa-cpu-id-ignored-canary", "numa-limit-ignored-canary", "stall-old-seat-canary", "stall-average-stalls-canary", "compact-free-giveup-canary", "swap-no-restore-slot-canary", "slab-freelist-canary", "slab-align-canary", "slab-geometry-canary", "buddy-merge-canary", "buddy-split-canary", "buddy-rotate-hot-canary", "pcp-refill-canary", "pcp-drain-canary", "frame-index-canary", "refcount-canary", "budget-racy-charge-canary", "zone-share-canary", "mem-ceiling-skip-canary", "mem-window-skip-canary", "mem-image-skip-canary", "swap-pinned-canary", "swap-verify-canary", "mm-pte-truth-canary", "keep-leaf-first-canary", "ktest", "age-table-fixed-canary"))'] }
 
 # Canaries for the pulled `slab.rs` (see src/slab_tests.rs):
 # a free list that hands an object out twice, objects off their alignment,
@@ -66,10 +69,18 @@ pmm-inflight-canary = []
 # In the pulled-in pmm.rs: `free` takes a reserved frame back; a refused free is not counted.
 pmm-claim-reserved-canary = []
 pmm-bad-free-uncounted-canary = []
+bad-free-unrecorded-canary = []
+# Kconfig `PMM_PAGE_OWNER`: the allocating site and Domain in every frame descriptor (`page_owner.rs`).
+page-owner = []
+page-owner-unrecorded-canary = ["page-owner"]
+page-owner-live-canary = ["page-owner"]
+kheap-refused-give-canary = []
+kheap-ceiling-canary = []
 slab-align-canary = []
 # `cfg(feature = "budget-ceiling-ignored-canary")` in the pulled-in budget.rs: a request grows past the ceiling.
 budget-ceiling-ignored-canary = []
 phys-inherit-ignored-canary = []
+seal-ignored-canary = []
 budget-pool-ignored-canary = []
 budget-exec-zeroes-canary = []
 exec-count-transit-canary = []
@@ -80,6 +91,9 @@ budget-death-keeps-growth-canary = []
 kmem-class-wrap-canary = []
 kmem-racy-charge-canary = []
 pressure-flap-canary = []
+kernel-kills-while-service-alive-canary = []
+last-resort-hold-noop-canary = []
+last-resort-gap-ignored-canary = []
 budget-restore-refused-canary = []
 # L2 (physical memory) canaries for the pulled frame.rs / buddy.rs /
 # cow_table.rs (see src/buddy_tests.rs and src/pmm_tests.rs).
@@ -91,6 +105,8 @@ mem-window-skip-canary = []
 mem-image-skip-canary = []
 buddy-split-canary = []
 buddy-rotate-hot-canary = []
+pmm-counters = []
+pcp-miss-uncounted-canary = ["pmm-counters"]
 pcp-refill-canary = []
 pcp-drain-canary = []
 frame-index-canary = []
@@ -105,6 +121,51 @@ zone-share-canary = []
 swap-pinned-canary = []
 swap-verify-canary = []
 storm-no-resume-canary = []
+reclaim-kick-ignored-canary = []
+storm-own-limit-only-canary = []
+alloc-no-wait-canary = []
+rt-alloc-waits-canary = []
+# `cfg!(feature = ...)` in the pulled-in compact.rs.
+compact-moves-pinned-canary = []
+compact-copy-first-canary = []
+compact-merge-any-canary = []
+stall-not-counted-canary = []
+numa-node-ignored-canary = []
+numa-node-unchecked-canary = []
+numa-merge-across-canary = []
+numa-domain-sparse-canary = []
+# Every node's lists wait behind one lock.
+numa-one-lock-canary = []
+# Refills and runs start at node 0, not at the caller's node.
+numa-home-ignored-canary = []
+numa-cpu-id-ignored-canary = []
+numa-limit-ignored-canary = []
+# The total of free frames is read while allocations run.
+numa-freeze-ignored-canary = []
+stall-old-seat-canary = []
+stall-average-stalls-canary = []
+compact-free-giveup-canary = []
+compact-undo-no-shoot-canary = []
+mte-retag-off-canary = []
+mte-neighbour-canary = []
+reclaim-stale-pass-canary = []
+alloc-full-queue-spins-canary = []
+reclaim-level-judged-canary = []
+swap-key-reuse-canary = []
+swap-detach-no-drain-canary = []
+swap-detach-closes-first-canary = []
+swap-detach-waits-forever-canary = []
+swap-detach-stays-closing-canary = []
+swap-detach-keeps-key-canary = []
+swap-hold-lets-steps-in-canary = []
+swap-hold-no-drain-canary = []
+buddy-run-block-only-canary = []
+cpu-cache-kept-canary = ["pmm-counters"]
+retire-busy-forgotten-canary = ["pmm-counters"]
+swap-extent-unchecked-canary = []
+swap-claim-shared-canary = []
+swap-hold-any-row-canary = []
+swap-path-attach-canary = []
 swap-no-restore-slot-canary = []
 swap-busy-rings-canary = []
 swap-plain-canary = []
@@ -114,6 +175,12 @@ restore-flip-canary = []
 mm-pte-truth-canary = []
 # The reclaimer's put-back writing the leaf before it looks at the slot (`slot.rs`).
 keep-leaf-first-canary = []
+# Frames taken out of service and the immutable-frame scrub (`retire.rs`, `scrub.rs`, `pmm.rs`), checked by `retire_tests`.
+retire-ignored-canary = []
+merge-held-late-store-canary = []
+retire-no-cap-canary = []
+scrub-skip-canary = []
+age-table-fixed-canary = []
 
 [profile.release]
 overflow-checks = true

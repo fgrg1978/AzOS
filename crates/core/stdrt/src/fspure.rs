@@ -6,52 +6,30 @@
 /// Bytes the kernel reads for a path, NUL included.
 pub const PATH_MAX: usize = azos_abi::syscall_nr::PATH_MAX_BYTES;
 
-/// An absolute path, lexically normal, NUL-terminated.
-#[derive(Clone, Copy)]
-pub struct AbsPath {
-    pub buf: [u8; PATH_MAX],
-    /// Bytes before the NUL.
-    pub len: usize,
-}
-
-impl AbsPath {
-    pub const ROOT: AbsPath = {
-        let mut buf = [0u8; PATH_MAX];
-        buf[0] = b'/';
-        AbsPath { buf, len: 1 }
-    };
-
-    /// Path bytes, NUL excluded.
-    pub fn bytes(&self) -> &[u8] {
-        &self.buf[..self.len]
-    }
-
-    /// Path bytes, NUL included.
-    pub fn with_nul(&self) -> &[u8] {
-        &self.buf[..self.len + 1]
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PathError {
     /// An empty path names nothing.
     Empty,
     /// A NUL byte. The kernel would stop the name there.
     Nul,
-    /// Result plus NUL does not fit [`PATH_MAX`].
+    /// Result plus NUL fits neither the buffer nor [`PATH_MAX`].
     TooLong,
 }
 
-/// `path` absolute against `base`, lexically normal: no `.` or doubled `/`, and `..` pops a component, stopping at the root.
+/// `path` absolute against `base`, lexically normal and NUL-terminated in `out`: no `.` or doubled `/`, and `..` pops a component,
+/// stopping at the root. Answers the bytes before the NUL. An `out` of `base.len() + path.len() + 2` bytes is always enough.
 /// `..` is lexical because the volumes have no symbolic links. It cannot climb above `/`, so a path cannot name something outside the root it is opened under.
-pub fn normalize(base: &[u8], path: &[u8]) -> Result<AbsPath, PathError> {
+pub fn normalize(base: &[u8], path: &[u8], out: &mut [u8]) -> Result<usize, PathError> {
     if path.is_empty() {
         return Err(PathError::Empty);
     }
     if path.contains(&0) {
         return Err(PathError::Nul);
     }
-    let mut out = AbsPath { buf: [0; PATH_MAX], len: 0 };
+    let room = out.len().min(PATH_MAX);
+    if room < 2 {
+        return Err(PathError::TooLong);
+    }
     let mut n = 0usize;
     let chunks: [&[u8]; 2] = if path[0] == b'/' { [b"", path] } else { [base, path] };
     for chunk in chunks {
@@ -59,41 +37,28 @@ pub fn normalize(base: &[u8], path: &[u8]) -> Result<AbsPath, PathError> {
             match comp {
                 b"" | b"." => {}
                 b".." => {
-                    while n > 0 && out.buf[n - 1] != b'/' {
+                    while n > 0 && out[n - 1] != b'/' {
                         n -= 1;
                     }
                     n = n.saturating_sub(1);
                 }
                 c => {
-                    if n + 1 + c.len() >= PATH_MAX {
+                    if n + 1 + c.len() >= room {
                         return Err(PathError::TooLong);
                     }
-                    out.buf[n] = b'/';
-                    out.buf[n + 1..n + 1 + c.len()].copy_from_slice(c);
+                    out[n] = b'/';
+                    out[n + 1..n + 1 + c.len()].copy_from_slice(c);
                     n += 1 + c.len();
                 }
             }
         }
     }
     if n == 0 {
-        out.buf[0] = b'/';
+        out[0] = b'/';
         n = 1;
     }
-    out.buf[n] = 0;
-    out.len = n;
-    Ok(out)
-}
-
-/// Directory that holds `abs`. `/` for the root and for a name directly under it.
-pub fn parent_of(abs: &AbsPath) -> AbsPath {
-    let mut p = *abs;
-    let mut n = p.len;
-    while n > 1 && p.buf[n - 1] != b'/' {
-        n -= 1;
-    }
-    p.len = if n > 1 { n - 1 } else { 1 };
-    p.buf[p.len] = 0;
-    p
+    out[n] = 0;
+    Ok(n)
 }
 
 pub use azos_abi::fs::OpenFlags;

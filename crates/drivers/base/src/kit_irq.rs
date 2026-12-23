@@ -28,6 +28,11 @@ impl MsiIrq {
         self.token.store(token, Ordering::Relaxed);
     }
 
+    /// The bound token while the interrupt is unmasked, for the kernel to register its handler under.
+    pub fn bound_token(&self) -> Option<u32> {
+        self.live.load(Ordering::Acquire).then(|| self.token.load(Ordering::Relaxed))
+    }
+
     /// Whether `token` is this interrupt, unmasked. The caller then runs the driver's handler.
     #[inline(always)]
     pub fn claim(&self, token: u32) -> bool {

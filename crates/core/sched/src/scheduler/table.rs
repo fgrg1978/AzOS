@@ -13,11 +13,9 @@ pub(super) static TASKS: TaskTable = TaskTable {
     slots: [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_TASKS],
 };
 
-struct EmptyTask(Task);
 // SAFETY: the unallocated-slot prototype is shared read-only.
-unsafe impl Sync for EmptyTask {}
 // SAFETY: all fields of the read-only prototype admit zero.
-static EMPTY_TASK: EmptyTask = EmptyTask(unsafe { core::mem::zeroed() });
+static EMPTY_TASK: Task = unsafe { core::mem::zeroed() };
 
 impl TaskTable {
     /// Slot `idx`'s task, allocated if this is its first use. `None` if the cache is empty.
@@ -48,9 +46,9 @@ impl TaskTable {
         (!p.is_null()).then_some(p as usize)
     }
 
+    #[inline(always)]
     pub(super) fn valid(&self, idx: usize, order: Ordering) -> bool {
-        // SAFETY: only atomic loads and stores touch the fixed validity array.
-        idx < MAX_TASKS && unsafe { TASK_VALID[idx].load(order) }
+        idx < MAX_TASKS && TASK_VALID[idx].load(order)
     }
 
     /// Full copies share the lock held by spawn and forced stop.
@@ -65,7 +63,17 @@ impl TaskTable {
         result
     }
 
+    /// An exec by the thread in `from` leaves its filter in the leader's slot `to`, whole: a wider one there does not outlive it.
+    /// With no task in `from` the leader keeps what the exec's stop left it.
+    #[cfg(any(test, feature = "personality-linux"))]
+    pub(super) fn carry_filter(&self, from: usize, to: usize) {
+        if let Some(filter) = self.with_filter(from, SlotFilter::snapshot) {
+            self.with_filter(to, |slot| slot.store(&filter));
+        }
+    }
+
     /// A validity snapshot. A slot can acquire a different occupant after this load.
+    #[inline(always)]
     pub(super) fn get(&self, idx: usize, order: Ordering) -> Option<&Task> {
         self.valid(idx, order).then(|| &self[idx])
     }
@@ -77,12 +85,11 @@ impl core::ops::Index<usize> for TaskTable {
     fn index(&self, idx: usize) -> &Task {
         let p = self.slots[idx].load(Ordering::Acquire);
         // SAFETY: a made task is never freed (retained cache, kept per slot).
-        if p.is_null() { &EMPTY_TASK.0 } else { unsafe { &*p } }
+        if p.is_null() { &EMPTY_TASK } else { unsafe { &*p } }
     }
 }
 
-// SAFETY: the records are never replaced and all their fields are atomic.
-pub(super) static CPU_SCHED: &[PerCpuSched; MAX_CPUS] = unsafe { &*(&raw const PER_CPU) };
+pub(super) static CPU_SCHED: &[PerCpuSched; MAX_CPUS] = &PER_CPU;
 
 #[inline(always)]
 pub(super) fn with_current_filter<R>(read: impl FnOnce(Option<&SlotFilter>) -> R) -> R {

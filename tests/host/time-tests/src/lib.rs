@@ -23,11 +23,35 @@ mod tests {
     use super::timer_arm::*;
     use std::cell::Cell;
 
+    /// A CPU that never armed its timer, or whose event is ahead, is not late. Mutant `overdue-unarmed-late`.
+    #[test]
+    fn overdue_counts_from_programmed_event() {
+        assert_eq!([overdue(NOT_ARMED, 900), overdue(1_000, 900), overdue(1_000, 1_000), overdue(1_000, 1_400)], [0, 0, 0, 400]);
+    }
+
     #[test]
     fn an_idle_watchdog_respects_the_console_poll_bound() {
         let keepalive = keepalive_us(4_000);
         assert_eq!(super::nohz::idle_bound(keepalive, true, 100_000), Some(100_000));
         assert_eq!(super::nohz::idle_bound(keepalive, false, 100_000), Some(1_000_000));
+    }
+
+    #[test]
+    fn floor_is_the_hard_value() {
+        assert_eq!(watchdog_floor_ms(100, 100), 100);
+        assert_eq!(watchdog_floor_ms(1000, 100), 100);
+    }
+
+    #[test]
+    fn floor_is_four_slow_ticks() {
+        assert_eq!(watchdog_floor_ms(10, 100), 400);
+        assert_eq!(watchdog_floor_ms(30, 100), 136);
+    }
+
+    #[test]
+    fn floor_survives_odd_rates() {
+        assert_eq!(watchdog_floor_ms(0, 100), 100);
+        assert_eq!(watchdog_floor_ms(1, u32::MAX), u32::MAX);
     }
 
     #[test]

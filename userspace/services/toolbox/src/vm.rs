@@ -51,12 +51,12 @@ use azos_rings::region::SpscStream;
 struct SysCall;
 
 impl Call for SysCall {
-    fn call(&self, handle: u32, msg: &mut MsgDesc) -> isize {
+    fn call(&self, handle: azos_abi::cap::HandleWord, msg: &mut MsgDesc) -> isize {
         sys::ipc::call_word(handle, msg).map_or_else(|e| e.word(), |()| 0)
     }
 
-    fn close(&self, handle: u32) {
-        let _ = sys::close_typed(handle);
+    fn close(&self, handle: azos_abi::cap::HandleWord) {
+        let _ = sys::caps::close(handle);
     }
 }
 
@@ -74,8 +74,7 @@ fn connect() -> Result<Client, &'static [u8]> {
     // The kernel gives that to a row which has `imports`.
     let names = (0..16u32)
         .find_map(|i| {
-            let h = sys::cap_lookup(sys::ty::ENDPOINT.raw(), i);
-            (h > 0).then_some(h as u32)
+            sys::caps::find::<sys::targets::Endpoint>(i).ok().map(|h| h.raw())
         })
         .ok_or(&b"no name server (this row imports no `vmctl`)"[..])?;
     let name = azos_names::pack_name(vmctl::NAME).ok_or(&b"bad name"[..])?;
@@ -326,12 +325,12 @@ fn console(c: &mut Client) -> i32 {
         fail(b"vm", b"the monitor lent no console ring");
         return 1;
     };
-    let va = sys::shm_map_typed(cap.raw());
-    if va <= 0 {
+    // The monitor takes the ring back when the machine ends or its console is lent again.
+    let Some(loan) = sys::CapRef::from_raw(cap.raw()).and_then(|r| sys::mem::borrow(r).ok()) else {
         fail(b"vm", b"the console ring cannot be mapped");
         return 1;
-    }
-    let ring = SpscStream { base: va as usize, cap: vmctl::CONSOLE_RING_CAP };
+    };
+    let ring = SpscStream { base: loan.base(), cap: vmctl::CONSOLE_RING_CAP };
     let mut buf = [0u8; 256];
     let mut empty = 0;
     loop {
@@ -349,7 +348,7 @@ fn console(c: &mut Client) -> i32 {
         }
         // The monitor closes the ring after its last byte. Drain once more:
         // what is still queued was published before the close.
-        if vmctl::ConsoleRing::closed(ring.base) {
+        if vmctl::ConsoleRing::closed(ring.base) || sys::caps::describe(cap.raw()).is_err() {
             loop {
                 let (n, _) = ring.read(&mut buf);
                 if n == 0 || put(Role::Out, &buf[..n]) < 0 {

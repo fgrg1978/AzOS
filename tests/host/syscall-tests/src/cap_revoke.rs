@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// What `SYS_CAP_REVOKE` answers: the replacement handle, with `CAP_REVOKE_PENDING` set while another hart's unmap is unfinished.
+// What `SYS_CAP_REVOKE` answers: the replacement handle, with `CAP_REVOKE_PENDING` beside it while another hart's unmap is unfinished.
 
-use super::harness::serial;
+use super::harness::{serial, table_handle, UserHandle};
 use azos_abi::cap::{CapHandle, CapPerms};
 use azos_abi::syscall_nr::CAP_REVOKE_PENDING;
 use azos_caps::cap::targets::File;
@@ -68,9 +68,11 @@ fn held(tid: u32, h: CapHandle) -> bool {
     cap_store::with_table(tid, |t| t.peek_stored(h).is_some()).unwrap()
 }
 
-fn revoke_as(tid: u32, h: CapHandle) -> i64 {
+/// The two results: the replacement handle and what is still owed.
+fn revoke_as(tid: u32, h: CapHandle) -> (i64, u64) {
     azos_sched::set_current_task_tid(tid);
-    crate::caps::sys_cap_revoke(h.0 as u64)
+    let mut out = crate::dispatch::SyscallOut::new();
+    (crate::caps::sys_cap_revoke(h.user_word(tid), &mut out), out.regs[0])
 }
 
 /// **A confirmed revoke answers the replacement alone**, after the hook ran.
@@ -81,19 +83,19 @@ fn confirmed_revoke_answers_handle() {
     let _g = serial();
     let _scene = Scene::new(recording);
     let f = leased_file(TID_A, 5, 9);
-    let r = revoke_as(TID_A, f);
-    assert!(r > 0 && r as u64 & CAP_REVOKE_PENDING == 0, "the replacement, no pending bit: {r:#x}");
-    assert!(held(TID_A, CapHandle::from_raw(r as u32)), "the replacement is in the table");
+    let (r, owed) = revoke_as(TID_A, f);
+    assert!(r > 0 && owed == 0, "the replacement, nothing owed: {r:#x} {owed}");
+    assert!(held(TID_A, table_handle(TID_A, r as u64)), "the replacement is in the table");
     assert!(!held(TID_A, f), "the old word is stale");
     assert_eq!(RAN.lock().unwrap().as_slice(), [(9, cap_store::domain_key_of(TID_A))]);
 }
 
-/// **A revoke another hart's unmap holds up answers the replacement with the pending bit.** The revoke
+/// **A revoke another hart's unmap holds up answers the replacement and says so.** The revoke
 /// stands: the replacement is held, and asking again once the unmap ends confirms.
 ///
 /// **Canary.** `revoke-pending-drops-handle-canary`: the answer is `Busy` and nothing names the replacement.
 #[test]
-fn pending_revoke_sets_the_bit() {
+fn pending_revoke_says_so() {
     let _g = serial();
     let _scene = Scene::new(blocking);
     let (entered_tx, entered_rx) = mpsc::channel();
@@ -103,13 +105,14 @@ fn pending_revoke_sets_the_bit() {
     let fb = leased_file(TID_B, 6, 2);
     let first = std::thread::spawn(move || cap_store::revoke_confirmed(TID_A, fa));
     entered_rx.recv().unwrap();
-    let pending = revoke_as(TID_B, fb);
-    assert!(pending > 0 && pending as u64 & CAP_REVOKE_PENDING != 0, "the replacement with the bit: {pending:#x}");
-    let new = CapHandle::from_raw(pending as u32);
+    let (r, owed) = revoke_as(TID_B, fb);
+    assert!(r > 0 && owed == CAP_REVOKE_PENDING, "the replacement, unmaps owed: {r:#x} {owed}");
+    // The handle is the answer as it stands: no bit of it says anything else.
+    let new = table_handle(TID_B, r as u64);
     assert!(held(TID_B, new), "the revoke stands: the replacement is in the table");
     assert!(!held(TID_B, fb), "the old word is stale");
     release_tx.send(()).unwrap();
     assert!(first.join().unwrap().is_ok(), "the first sweeper confirms once its hook ends");
-    let again = revoke_as(TID_B, new);
-    assert!(again > 0 && again as u64 & CAP_REVOKE_PENDING == 0, "nothing in flight now: {again:#x}");
+    let (again, owed) = revoke_as(TID_B, new);
+    assert!(again > 0 && owed == 0, "nothing in flight now: {again:#x} {owed}");
 }

@@ -50,8 +50,9 @@ impl<'a> CapTable<'a> {
     pub fn install(&mut self, kind: CapType, perms: CapPerms, resource: u32) -> Option<CapHandle> {
         let idx = self.slots.iter().position(|s| !slot_word::occupied(s.hot))?;
         let generation = slot_word::next_generation(self.slots[idx].hot).unwrap_or(1);
+        let h = CapHandle::pack_checked(kind, u32::from(generation), idx as u32)?;
         self.slots[idx].hot = slot_word::encode(kind, perms, generation, resource);
-        Some(CapHandle::pack(kind, generation, idx as u16))
+        Some(h)
     }
 
     /// Slot `h` names, and its word. `kind` of `None` skips the kind check. `need` is the rights required.
@@ -61,7 +62,7 @@ impl<'a> CapTable<'a> {
         }
         let idx = h.slot() as usize;
         let w = self.slots.get(idx).ok_or(CapError::Stale)?.hot;
-        match slot_word::check(w, h.generation(), kind, need) {
+        match slot_word::check(w, u16::try_from(h.generation()).expect("slot generation fits"), kind, need) {
             Ok(()) => Ok((idx, w)),
             Err(slot_word::Refusal::Stale) => Err(CapError::Stale),
             Err(slot_word::Refusal::WrongKind) => Err(CapError::WrongKind),
@@ -94,9 +95,9 @@ impl<'a> CapTable<'a> {
     pub fn lookup(&self, kind: CapType, resource: u32) -> Option<CapHandle> {
         self.slots.iter().enumerate().find_map(|(i, s)| {
             let w = s.hot;
-            (slot_word::ty_is(w, kind) && slot_word::resource(w) == resource).then(|| {
-                CapHandle::pack(kind, slot_word::generation(w), i as u16)
-            })
+            (slot_word::ty_is(w, kind) && slot_word::resource(w) == resource)
+                .then(|| CapHandle::pack_checked(kind, u32::from(slot_word::generation(w)), i as u32))
+                .flatten()
         })
     }
 

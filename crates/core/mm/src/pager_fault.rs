@@ -7,7 +7,7 @@ fn resolve_file_fault(space: SpaceRef, page: usize, r: &Mapping, obj: u32, share
     let mut _pin = InstallHold(None);
     let mut write = r.write;
     let frame = if shared {
-        let (f, grant) = memobj::memobj_paged_frame_mapped_ref(obj, space.root(), idx, r.write).map_err(file_err)?;
+        let (f, grant) = memobj::memobj_paged_frame_mapped_ref(obj, space.root(), idx, page, r.write).map_err(file_err)?;
         _pin = InstallHold(Some((obj, idx)));
         write = grant;
         PhysAddr::new(f)
@@ -15,18 +15,10 @@ fn resolve_file_fault(space: SpaceRef, page: usize, r: &Mapping, obj: u32, share
         if !lease_alive(r.lease) {
             return Err(KernelError::NotMapped);
         }
-        // SAFETY: filled right below, before the entry that exposes it exists.
-        let f = unsafe { pmm::alloc_page_uninit()? };
-        // SAFETY: a frame this call owns, mapped by the direct map.
-        let bytes = unsafe { core::slice::from_raw_parts_mut(addr::phys_to_virt(f.as_usize()) as *mut u8, PAGE_SIZE) };
-        match memobj::memobj_paged_read_ref(obj, idx * PAGE_SIZE, bytes).map_err(file_err) {
-            Ok(n) => bytes[n.min(PAGE_SIZE)..].fill(0),
-            Err(e) => {
-                pmm::free_page(f);
-                return Err(e);
-            }
-        }
-        f
+        let mut f = NewFrames::one()?;
+        let n = memobj::memobj_paged_read_ref(obj, idx * PAGE_SIZE, f.bytes()).map_err(file_err)?;
+        f.bytes()[n.min(PAGE_SIZE)..].fill(0);
+        f.hand_over()
     };
     // A private mapping was charged when it was made. A shared one is the cache's.
     let kind = if shared { Leaf::Cache { obj, idx } } else { Leaf::Owned };
@@ -50,6 +42,8 @@ enum Leaf {
     Cache { obj: u32, idx: usize },
     /// A shared object's pages are not the space's commitment.
     Shared { obj: u32, idx: usize },
+    /// The page of a loan whose object is gone. The record owns it.
+    Scratch,
 }
 
 fn install_leaf(space: SpaceRef, page: usize, r: &Mapping, frame: PhysAddr, write: bool, kind: Leaf) -> KResult<()> {
@@ -60,7 +54,7 @@ fn install_leaf(space: SpaceRef, page: usize, r: &Mapping, frame: PhysAddr, writ
             pmm::free_page(f);
         }
     };
-    let pte_ptr = match walk_installing(root, page, owned) {
+    let pte_ptr = match walk_installing(root, page, owned || matches!(kind, Leaf::Scratch)) {
         Ok(Some(Leaf0(p))) => p,
         Ok(None) => {
             give_back(frame);
@@ -80,13 +74,7 @@ fn install_leaf(space: SpaceRef, page: usize, r: &Mapping, frame: PhysAddr, writ
         }
     };
 
-    #[cfg(not(target_os = "none"))]
-    {
-        let h = INSTALL_HOOK.lock().take();
-        if let Some(h) = h {
-            h();
-        }
-    }
+    before_install();
     let same = space.lock().filter(|sp| {
         sp.recorded && sp.set.find(page).is_some_and(|now| now.write == r.write && now.backing == r.backing)
     });
@@ -100,21 +88,24 @@ fn install_leaf(space: SpaceRef, page: usize, r: &Mapping, frame: PhysAddr, writ
         give_back(frame);
         return Err(KernelError::NotMapped);
     }
-    // SAFETY: `pte_ptr` is an aligned entry of a live table page (the mapping still exists, so `munmap` has not swept it).
-    let old = unsafe { core::ptr::read_volatile(pte_ptr) };
+    // The same record may be a second one at the address, over a table that a promotion took in between. The access retries.
+    let Some(slot) = vmm::leaf0_again(root, page, pte_ptr) else {
+        drop(t);
+        give_back(frame);
+        return Ok(());
+    };
+    let old = slot.load(Ordering::Acquire);
     if old != ARCH.pte_empty() {
         drop(t);
         give_back(frame);
         return if ARCH.pte_is_valid(old) { Ok(()) } else { Err(KernelError::AlreadyMapped) };
     }
-    // SAFETY: as above.
-    let slot = unsafe { &*(pte_ptr as *const AtomicU64) };
     let cas = || crate::pt::pt_cas(slot, old, new).is_ok();
     // Canary `shm-leaf-unchecked-canary`: a shared object's leaf is published with no look at the holder.
     let published = match kind {
-        Leaf::Cache { obj, idx } => memobj::memobj_publish_leaf_ref(obj, root, idx, frame.as_usize(), r.write, write, cas),
+        Leaf::Cache { obj, idx } => memobj::memobj_publish_leaf_ref(obj, root, idx, page, frame.as_usize(), r.write, write, cas),
         Leaf::Shared { obj, idx } if !cfg!(feature = "shm-leaf-unchecked-canary") => {
-            memobj::memobj_publish_leaf_ref(obj, root, idx, frame.as_usize(), write, write, cas)
+            memobj::memobj_publish_shared_leaf_ref(obj, root, idx, page, frame.as_usize(), write, cas)
         }
         _ => Some(cas()),
     };
@@ -123,7 +114,7 @@ fn install_leaf(space: SpaceRef, page: usize, r: &Mapping, frame: PhysAddr, writ
         give_back(frame);
         return published.map_or(Err(KernelError::NotMapped), |_| Ok(()));
     }
-    if !matches!(kind, Leaf::Shared { .. }) {
+    if !matches!(kind, Leaf::Shared { .. } | Leaf::Scratch) {
         t.committed += 1;
     }
     drop(t);
@@ -229,7 +220,7 @@ pub fn admit_domain_lock(key: u32, tid: u32, lock: &dyn Fn(bool)) -> KResult<()>
     }
     if !cfg!(feature = "domain-lock-unrecorded-canary") {
         let errno = if e == KernelError::OutOfMemory { azos_abi::error::Status::NoMemory } else { azos_abi::error::Status::Busy };
-        azos_decision::record(azos_decision::Rule::PinRestore, azos_decision::Verdict::Refuse, tid, [0, 4, errno.to_syscall_ret().unsigned_abs()]);
+        azos_decision::numbers::record_pin_restore(tid, 0, azos_decision::numbers::PinSite::DomainLock, errno.to_syscall_ret().unsigned_abs());
     }
     Err(e)
 }
@@ -259,9 +250,20 @@ fn restore_each(next: impl Fn(usize) -> Option<(usize, u32, usize)>) -> KResult<
     Ok(())
 }
 
-fn resolve_obj_fault(space: SpaceRef, page: usize, m: &Mapping, obj: u32, seq: u32) -> KResult<Step> {
+/// A loan whose lender took the object back reads its own zeroed page: the holder did nothing wrong and does not die.
+/// So does a page whose copy in the pool or swap is lost: that page of the loan reads zeros until the reclaimer next
+/// takes the object's page, and the object's other holders fault as before. A page with no frame to come back to now is
+/// not lost: the access faults again until there is one.
+/// Canary `loan-lost-kills-canary`: it is a bad address, as for a mapping that is no loan.
+/// Canary `loan-restore-kills-canary`: a page that cannot come back is.
+fn resolve_obj_fault(space: SpaceRef, page: usize, m: &Mapping, (obj, scratch): (u32, usize), seq: u32) -> KResult<Step> {
     let idx = m.page_index(page);
-    match memobj::memobj_fault_look(obj, space.root(), idx) {
+    let from_scratch = || -> KResult<Step> {
+        install_leaf(space, page, m, PhysAddr::new(addr::virt_to_phys(scratch)), true, Leaf::Scratch)?;
+        Ok(Step::Done)
+    };
+    match memobj::memobj_fault_look(obj, space.root(), idx, page) {
+        ObjLook::Gone if scratch != 0 && !cfg!(feature = "loan-lost-kills-canary") => from_scratch(),
         ObjLook::Gone => Err(KernelError::NotMapped),
         ObjLook::Wait => {
             MARKER_WAIT.wait_if_for(azos_sync::waitstat::Site::PagerStore, || MARKER_SEQ.load(Ordering::Acquire) == seq);
@@ -269,13 +271,19 @@ fn resolve_obj_fault(space: SpaceRef, page: usize, m: &Mapping, obj: u32, seq: u
         }
         ObjLook::Frame { frame, write } => {
             let _hold = InstallHold(Some((obj, idx)));
-            install_leaf(space, page, m, PhysAddr::new(frame), write, Leaf::Shared { obj, idx })?;
-            Ok(Step::Done)
+            match install_leaf(space, page, m, PhysAddr::new(frame), write, Leaf::Shared { obj, idx }) {
+                // Taken back between the look and the leaf: the next look finds it gone.
+                // Canary `loan-taken-at-install-kills-canary`: that is a bad address.
+                Err(KernelError::NotMapped) if scratch != 0 && !cfg!(feature = "loan-taken-at-install-kills-canary") => Ok(Step::Again),
+                r => r.map(|()| Step::Done),
+            }
         }
-        ObjLook::Restore => {
-            restore_claimed(obj, idx)?;
-            Ok(Step::Again)
-        }
+        ObjLook::Restore => match restore_claimed(obj, idx) {
+            Ok(()) => Ok(Step::Again),
+            Err(KernelError::OutOfMemory) if scratch != 0 => Ok(Step::Again),
+            Err(_) if scratch != 0 && !cfg!(feature = "loan-restore-kills-canary") => from_scratch(),
+            Err(e) => Err(e),
+        },
     }
 }
 
@@ -284,8 +292,12 @@ pub fn resolve_fault(r: SpaceRef, va: usize) -> KResult<()> {
     let page = va & !(PAGE_SIZE - 1);
     let mut tries = 0;
     let mut first = true;
+    let mut patience = crate::assist::Patience::new();
     while tries < FAULT_TRIES {
-        let step = fault_once(r, page)?;
+        let step = match fault_once(r, page) {
+            Err(KernelError::OutOfMemory) if patience.retry(1) => continue,
+            other => other?,
+        };
         if matches!(step, Step::Mapped) && first {
             return Err(KernelError::AlreadyMapped);
         }
@@ -309,12 +321,9 @@ enum Step {
     Held,
 }
 
+/// The page's word and its level. A parked word is answered as it is: the fault finds it is no page to install, and the access retries.
 fn peek(root: usize, page: usize) -> (u64, usize) {
-    match vmm::walk_level(root, page, false, false) {
-        // SAFETY: `walk_level` answers an aligned entry of a live table page.
-        Ok((p, level)) => (unsafe { core::ptr::read_volatile(p) }, level),
-        Err(_) => (ARCH.pte_empty(), 0),
-    }
+    crate::uaccess::walking(|| vmm::look(root, page)).map_or_else(|w| (w, 0), |l| (l.pte, l.level))
 }
 
 #[derive(Clone, Copy)]
@@ -329,6 +338,114 @@ fn walk_installing(root: usize, page: usize, promised: bool) -> KResult<Option<L
     let promised = promised && !cfg!(feature = "table-refusable-canary");
     let (p, level) = vmm::walk_level(root, page, true, promised)?;
     Ok((level == 0 || !BLOCK_LEAF_CHECKED).then_some(Leaf0(p)))
+}
+
+/// A run is not placed while memory is tight: this many runs must be free.
+const RUN_MIN_FREE: usize = 4;
+
+/// Pages of the run a fault maps whole; 0 when this build or CPU has none.
+fn anon_run_pages() -> usize {
+    if !azos_limits::MM_ANON_RUNS || cfg!(feature = "anon-run-off-canary") {
+        return 0;
+    }
+    ARCH.contig_run_pages()
+}
+
+/// The frames of a run not yet installed go back whole.
+struct RunFrames {
+    base: usize,
+    pages: usize,
+    mapped: bool,
+}
+
+impl Drop for RunFrames {
+    fn drop(&mut self) {
+        if !self.mapped {
+            for i in 0..self.pages {
+                pmm::free_page(PhysAddr::new(self.base + i * PAGE_SIZE));
+            }
+        }
+    }
+}
+
+/// Slot pages a [`Spare`] must bring before the run's words can be written; `None` when a word of the run is not empty or has no place.
+fn run_missing(o: &anon_obj::AnonObj, first: usize, pages: usize) -> Option<usize> {
+    let (_, missing) = o.look(first);
+    if missing != 0 {
+        return Some(missing);
+    }
+    o.run(first, pages)?.iter().all(|s| s.load(Ordering::Relaxed) == slot::EMPTY).then_some(0)
+}
+
+/// A first touch in a region that holds the page's whole aligned run, every page of it untouched, maps the run: one zeroed contiguous block and one translation. `None`: the page goes alone, and nothing is held.
+fn anon_run_fault(space: SpaceRef, page: usize, m: &Mapping) -> KResult<Option<Step>> {
+    let pages = anon_run_pages();
+    if pages == 0 {
+        return Ok(None);
+    }
+    let bytes = pages * PAGE_SIZE;
+    let base = page & !(bytes - 1);
+    if base < m.start || base + bytes > m.end || pmm::free_pages_hint() < RUN_MIN_FREE * pages {
+        return Ok(None);
+    }
+    let root = space.root();
+    let first = m.page_index(base);
+    let missing = {
+        let Some(sp) = space.lock().filter(|sp| sp.recorded && sp.forking == 0) else { return Ok(None) };
+        let Some((_, o)) = sp.anon_at(page).filter(|(n, _)| n.backing == m.backing && n.write == m.write) else {
+            return Ok(None);
+        };
+        let Some(missing) = run_missing(o, first, pages) else { return Ok(None) };
+        missing
+    };
+    // Zeroed by the allocator: no task sees what the frames held.
+    let Ok(run) = pmm::alloc_contiguous_aligned(pages, bytes) else { return Ok(None) };
+    let mut frames = RunFrames { base: run.as_usize(), pages, mapped: false };
+    let mut spare = match missing {
+        0 => None,
+        n => match Spare::take(root, n) {
+            Ok(s) => Some(s),
+            Err(_) => return Ok(None),
+        },
+    };
+    // The leaf table is made outside the lock; the install fills it.
+    if !matches!(walk_installing(root, base, true), Ok(Some(_))) {
+        return Ok(None);
+    }
+    let perms = PagePerms { user: true, read: true, write: m.write, exec: false, accessed: true, dirty: m.write, ..PagePerms::USER_RW };
+
+    before_install();
+    let installed = space.lock().filter(|sp| sp.recorded && sp.forking == 0).is_some_and(|mut t| {
+        let Some((n, o)) = t.anon_at(page) else { return false };
+        if n.backing != m.backing || n.write != m.write || n.start > base || n.end < base + bytes || n.page_index(base) != first {
+            return false;
+        }
+        let slots = match spare.as_mut() {
+            None => o.run(first, pages),
+            Some(sp) => o.slot_fill(first, sp).and_then(|_| o.run(first, pages)),
+        };
+        let Some(slots) = slots else { return false };
+        if slots.iter().any(|s| s.load(Ordering::Relaxed) != slot::EMPTY) {
+            return false;
+        }
+        if !matches!(vmm::map_empty_run(root, base, frames.base, perms), Ok(true)) {
+            return false;
+        }
+        for (k, s) in slots.iter().enumerate() {
+            s.store(slot::frame(frames.base + k * PAGE_SIZE), Ordering::Relaxed);
+        }
+        t.committed += pages;
+        true
+    });
+    drop(spare);
+    if !installed {
+        return Ok(None);
+    }
+    frames.mapped = true;
+    for i in 0..pages {
+        ARCH.flush_tlb_page(base + i * PAGE_SIZE);
+    }
+    Ok(Some(Step::Done))
 }
 
 fn fault_once(space: SpaceRef, page: usize) -> KResult<Step> {
@@ -358,7 +475,7 @@ fn fault_once(space: SpaceRef, page: usize) -> KResult<Step> {
         }
         Backing::Obj { .. } | Backing::Phys { .. } if ARCH.pte_is_valid(seen) => return Ok(Step::Mapped),
         // A missing leaf is a page the reclaimer took or another mapper restored.
-        Backing::Obj { obj } => return resolve_obj_fault(space, page, &m, obj, seq),
+        Backing::Obj { obj, scratch } => return resolve_obj_fault(space, page, &m, (obj, scratch), seq),
         Backing::Phys { .. } => return Err(KernelError::NotMapped),
         Backing::Anon { obj } => obj,
     };
@@ -394,6 +511,11 @@ fn fault_once(space: SpaceRef, page: usize) -> KResult<Step> {
     let mut restored = None;
     // A pool page is not a reservation's to zero.
     let run = if resv::ENABLED && res == Resolve::Supply { run_frame(root, page, &m) } else { None };
+    if run.is_none() && res == Resolve::Supply {
+        if let Some(step) = anon_run_fault(space, page, &m)? {
+            return Ok(step);
+        }
+    }
     let src = match (res, run) {
         (Resolve::Install(f), _) => Source::Held(PhysAddr::new(f)),
         (_, Some(s)) => s,
@@ -456,13 +578,7 @@ fn fault_once(space: SpaceRef, page: usize) -> KResult<Step> {
         }
     };
 
-    #[cfg(not(target_os = "none"))]
-    {
-        let h = INSTALL_HOOK.lock().take();
-        if let Some(h) = h {
-            h();
-        }
-    }
+    before_install();
     let mut held = false;
     let installed = space.lock().filter(|sp| sp.recorded).is_some_and(|mut t| {
         // A fork's clone must see the page out. Canary `fork-install-recheck-canary`.
@@ -488,12 +604,12 @@ fn fault_once(space: SpaceRef, page: usize) -> KResult<Step> {
         let Some(slot) = slot else { return false };
         // A promotion takes the level-0 table, so the level alone does not tell. Canary `fault-entry-rewalk-canary`.
         if !cfg!(feature = "fault-entry-rewalk-canary")
-            && !vmm::walk_level(root, page, false, false).is_ok_and(|(p, level)| p == pte_ptr.0 && level == 0)
+            && vmm::leaf0_again(root, page, pte_ptr.0).is_none()
         {
             return false;
         }
-        // SAFETY: `pte_ptr` is the page's level-0 entry in its live table, found again under the lock every promotion holds.
-        let leaf_word = unsafe { &*(pte_ptr.0 as *const AtomicU64) };
+        // Found again under the lock every promotion holds.
+        let leaf_word = vmm::pt_slot(pte_ptr.0);
         // The leaf is shared with walkers that do not take the space lock (a fork, `munmap`'s sweep).
         if slot.load(Ordering::Relaxed) != word
             || crate::pt::pt_cas(leaf_word, seen, new).is_err()

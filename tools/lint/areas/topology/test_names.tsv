@@ -11,7 +11,7 @@ tests/host/topology-tests/src/block_endpoint_tests.rs	1
 tests/host/topology-tests/src/boot_admission_tests.rs	9
 tests/host/topology-tests/src/builder_tests.rs	9
 tests/host/topology-tests/src/cap_seed_bridge_tests.rs	8
-tests/host/topology-tests/src/caps_tests.rs	8
+tests/host/topology-tests/src/caps_tests.rs	7
 tests/host/topology-tests/src/compmgr_view.rs	3
 tests/host/topology-tests/src/config_sig_tests.rs	8
 tests/host/topology-tests/src/deadline_admission_tests.rs	19
@@ -31,11 +31,11 @@ tests/host/topology-tests/src/login_call_tests.rs	1
 tests/host/topology-tests/src/manager_authority.rs	6
 tests/host/topology-tests/src/mcp_row_tests.rs	15
 tests/host/topology-tests/src/memory_admission_tests.rs	15
-tests/host/topology-tests/src/mmio_cap_tests.rs	12
+tests/host/topology-tests/src/mmio_cap_tests.rs	10
 tests/host/topology-tests/src/msi_slot_tests.rs	5
 tests/host/topology-tests/src/names_tests.rs	2
 tests/host/topology-tests/src/neverallow_tests.rs	11
-tests/host/topology-tests/src/placement_tests.rs	10
+tests/host/topology-tests/src/placement_tests.rs	9
 tests/host/topology-tests/src/pm_endpoint_tests.rs	3
 tests/host/topology-tests/src/principal_session.rs	5
 tests/host/topology-tests/src/proxy_endpoint_tests.rs	2

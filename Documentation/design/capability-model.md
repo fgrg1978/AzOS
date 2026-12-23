@@ -112,8 +112,8 @@ field and a 32-bit resource), an **extension word** (with `CAP_SLOT_EXT`; it
 holds the badge), and a **warrant** record (section 6). A reader that takes no
 lock loads the hot word once and checks one version of the slot. Two flags sit above the six rights in the hot word: one
 marks a warrant that carries a deadline, one marks a weak warrant (section 6).
-The number of slots is a build option per profile (`MAX_CAPS_PER_TASK`: 32 on
-embedded, 256 on edge, 512 on fleet).
+A table starts small and grows by chunks of slots, charged to the domain, up to
+`MAX_CAPS_PER_TASK` ([capabilities.md](../capabilities.md#the-table)).
 
 **Generations restart behind a sweep.** A slot's generation survives a revoke,
 so a re-grant gets a fresh one and the previous holder's handle is detectably
@@ -130,7 +130,7 @@ reuses the same pool index.
 
 Source: `crates/core/caps/src/cap_store.rs` (module documentation),
 `crates/core/caps/src/cap.rs` (`CapTable`, `CapSlot`, `objref`),
-`config/limits/Kconfig.limits` (`MAX_CAPS_PER_TASK`, `CAP_SLOT_EXT`).
+`config/limits/Kconfig.limits` (`MAX_CAPS_PER_TASK`, `CAP_CHUNK_SLOTS`).
 
 ## 4. Dereferencing a handle
 
@@ -157,7 +157,7 @@ The refusals are kept apart on purpose, because they mean different things: `Sta
 `MissingPerms` is the right object with insufficient rights (the escalation
 shape); `Revoked` is a handle that was real and whose warrant ended. They map to
 `CapStale` (stale or revoked), `CapKind` and `CapPerms`; a full receiving
-table is `TableFull`; a contained write is `Again`. The four that are denials
+table is `TableFull`; a contained write is `Contained`. The four that are denials
 are written to the flight recorder with the kind and a reason code; containment
 is not recorded as a denial, because it would bury the real ones during a
 containment episode.
@@ -235,7 +235,9 @@ rest, including the task that would carry an emergency stop: ports, memory
 objects and io_rings are limited to half their pool per task
 (`MAX_PORTS_PER_TASK`, `MAX_MEMOBJS_PER_DOMAIN`, `MAX_IO_RINGS_PER_TASK`); file
 descriptors and sockets likewise (`FDS_PER_TASK`, `MAX_SOCKETS_PER_TASK`);
-endpoints have `IPC_ENDPOINTS_PER_TASK`. If the cap table is full the object
+endpoints have `IPC_ENDPOINTS_PER_TASK`, and minted directories
+`FS_SUBDIR_CAPS_PER_DOMAIN`, both counted per Domain so that threads bring no
+quota of their own. If the cap table is full the object
 just created is released again and the call returns `TableFull`, so a refused
 grant never leaves an object nothing names.
 
@@ -360,7 +362,7 @@ source file says which kind it needs and which class a profile must list.
 | Family | Calls |
 |---|---|
 | handles | `SYS_CAP_INFO`, `SYS_CAP_CLOSE`, `SYS_CAP_DERIVE`, `SYS_CAP_REVOKE` |
-| domain | `SYS_SPAWN_EX`, `SYS_THREAD_CREATE`, `SYS_THREAD_EXIT`, `SYS_EXIT`, `SYS_STOP`, `SYS_GETPID` |
+| domain | `SYS_SPAWN_EX`, `SYS_THREAD_CREATE`, `SYS_THREAD_EXIT`, `SYS_EXIT`, `SYS_STOP` |
 | time and scheduling | `SYS_YIELD`, `SYS_SLEEP_UNTIL`, `SYS_SCHEDCTL` |
 | memory | `SYS_MO_CREATE`, `SYS_MO_MAP`, `SYS_MO_UNMAP` |
 | IPC | the fast call, reply, accept and reply-accept; the v2 call, accept, reply and reply-delegate; `SYS_RING_SETUP`, `SYS_RING_ENTER`, `SYS_PORT_WAIT` |

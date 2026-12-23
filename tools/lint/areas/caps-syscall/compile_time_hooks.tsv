@@ -22,7 +22,6 @@
 # feature<TAB>class<TAB>why
 syscall-unknown-number-canary	host-shared	crates/core/syscall/src/syscall_table.rs (a const): syscall-tests builds the same source with this feature
 personality-refusal-native-word-canary	host-shared	crates/core/syscall/src/trap/syscall.rs (the syscall flow), also built by tests/host/trap-tests with this feature
-exec-row-sched-canary	pending	
 fd-table-pi-canary	pending	
 hosted-startup-canary	pending	
 hwcap-clear-canary	pending	
@@ -32,6 +31,7 @@ lx-verify-canary	pending
 mmap-break-only-canary	hot	crates/core/syscall/src/handlers.rs: mmap_place, on the syscall path, in a crate `canary!` does not reach
 mmap-prot-canary	pending	
 cap-table-cross-type-canary	hot	crates/core/caps/src/cap_store.rs: cell_source, on the first claim of a table slot (task create path)
+handle-mask-not-inherited-canary	host-shared	crates/core/caps/src/handle_mask.rs, also built by tests/host/cap-tests with this feature
 spawn-census	pending	
 thread-tls-zero-canary	pending	
 vdso-entry-check-canary	hot	crates/core/syscall/src/handlers.rs: the syscall entry's call-site check

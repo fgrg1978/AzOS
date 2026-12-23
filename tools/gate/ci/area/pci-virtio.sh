@@ -21,7 +21,10 @@ iommu_net_verdict() { # iommu_net_verdict <log> <flavour> <PASS|CANARY> <trap ER
             || why="canary did not bite: no UnmappedIova fault from the unmapped TX buffers"
         [ -z "$why" ] && grep -aqF '[DHCPSMOKE] PASS' "$log" && why="canary did not bite: a lease came through unmapped buffers"
     elif [ -z "$why" ]; then
-        grep -aqF '[DHCPSMOKE] PASS' "$log" || why="no DHCP lease through the translating domain"
+        # The kernel is a General one: an IOMMU makes every posture fail closed (`canary=iommu-fail-open` on the bail rows undoes it).
+        grep -aqE 'IOMMU\] [0-9a-f:.]+ virtio-net-pci: domain ready, DMA blocked until its driver enables it' "$log" \
+            || why="the NIC did not start blocked: $(grep -aE 'virtio-net-pci: domain ready' "$log" | sed -n 1p)"
+        [ -z "$why" ] && ! grep -aqF '[DHCPSMOKE] PASS' "$log" && why="no DHCP lease through the translating domain"
         [ -z "$why" ] && grep -aqF '[IOMMU] fault' "$log" && why="the unit refused a DMA: $(grep -aF '[IOMMU] fault' "$log" | sed -n 1p)"
     fi
     if [ -z "$why" ]; then ok; rm -f "$log"; return; fi

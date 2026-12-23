@@ -203,6 +203,28 @@ fn the_wrap_sweeps_the_slot() {
     free_all(again);
 }
 
+/// A key comes back after its slot's generation wraps; the label does not.
+///
+/// Mutant: `vdso-domain-label-reused`.
+#[test]
+fn label_survives_a_wrap() {
+    let _s = serial();
+    domain::set_sweep_hook(note_sweep);
+    let probe = domain::create().unwrap();
+    let slot = domain::index(probe);
+    assert!(domain::leave(probe));
+    assert!(domain::seed_gen(slot, 0));
+    let first = domain::create().unwrap();
+    let label = domain::label(first);
+    assert!(domain::leave(first));
+    assert!(domain::seed_gen(slot, domain::LAYOUT.gen_max()));
+    let again = domain::create().unwrap();
+    assert_eq!(again, first, "the key is given a second time");
+    assert_ne!(domain::label(again), label);
+    assert_eq!(domain::label(again) as u32, again, "the low half is the key");
+    free_all(again);
+}
+
 /// Canary: reuse the slot when no sweep is installed (`create_child`); the last key comes back.
 #[test]
 fn unswept_wraps_retire_the_slot() {
@@ -504,6 +526,9 @@ fn a_kmem_charge_past_the_limit_is_refused_and_leaves_a_record() {
     let before = azos_decision::total();
     assert!(kmem_charge(k, KmemClass::EpQueue, 600));
     assert!(kmem_records(k, before).is_empty(), "a granted charge writes no record");
+    assert!(!domain::kmem_try_charge(k, KmemClass::PathSpill, 600));
+    assert!(kmem_records(k, before).is_empty(), "nor does one the caller can do without");
+    assert_eq!(kmem_used_limit(k, KmemClass::PathSpill), (600, 1024, 0));
     assert!(!kmem_charge(k, KmemClass::MemObjMeta, 600), "600 + 600 passes 1 KiB");
     assert_eq!(kmem_used_limit(k, KmemClass::MemObjMeta), (600, 1024, 0), "a refusal charges nothing");
     assert_eq!(
@@ -917,4 +942,69 @@ fn a_row_with_no_kmem_kib_gets_the_preset_default_and_a_declared_one_is_kept() {
     assert_eq!(kmem_limit_kib(unlimited), base, "no frame limit: the base alone");
     free_all(k);
     free_all(unlimited);
+}
+
+/// Leave `a` and take its slot again: the Domain that ends between a claim's
+/// look-up and its lock, and the one that takes its place.
+fn reuse(a: Key) -> Key {
+    assert!(domain::leave(a));
+    let b = domain::create().expect("a free domain");
+    assert_eq!(domain::index(b), domain::index(a), "the freed slot is the first free one");
+    b
+}
+
+/// **A claim through a key whose Domain ends before the claim takes the lock
+/// marks nothing:** the slot's next Domain keeps the one handle it may mint.
+/// **Canary** `domain-claim-unlocked-canary`: the key is not checked again under
+/// the lock, the new Domain is marked, and its own claim is refused.
+#[test]
+fn stale_claim_spares_new_domain() {
+    let _s = serial();
+    let a = domain::create().expect("a free domain");
+    let mut b = NONE;
+    assert!(!domain::claim_handle_in(a, || b = reuse(a)), "a Domain that ended is not claimed");
+    assert!(domain::claim_handle(b), "the slot's new Domain still mints its handle");
+    assert!(!domain::claim_handle(b), "once");
+    free_all(b);
+}
+
+/// **A give-back through a key whose Domain ends before it takes the lock
+/// clears nothing:** the slot's next Domain, already claimed, stays claimed, so
+/// no second handle is minted for it.
+/// **Canary** `domain-claim-unlocked-canary`: the new Domain's claim is cleared.
+#[test]
+fn stale_unclaim_spares_new_domain() {
+    let _s = serial();
+    let a = domain::create().expect("a free domain");
+    assert!(domain::claim_handle(a));
+    let mut b = NONE;
+    domain::unclaim_handle_in(a, || {
+        b = reuse(a);
+        assert!(domain::claim_handle(b), "the new Domain mints its handle");
+    });
+    assert!(!domain::claim_handle(b), "a stale give-back left its claim in place");
+    free_all(b);
+}
+
+/// Interrupt time is the live Domain's; a key that has ended counts nowhere here, and the next Domain of the slot starts from zero.
+///
+/// Mutation: leave `irq_ticks` out of the reset in `create_child`, or count by slot whatever the generation.
+#[test]
+fn irq_ticks_follow_their_domain() {
+    let _s = serial();
+    let k = domain::create().expect("a free domain");
+    assert!(domain::add_irq_ticks(k, 40) && domain::add_irq_ticks(k, 2));
+    assert_eq!(domain::slot_irq_ticks(domain::index(k)), Some((k, [42])));
+    free_all(k);
+    assert!(!domain::add_irq_ticks(k, 1), "it has ended");
+    let mut held = Vec::new();
+    let next = loop {
+        let d = domain::create().expect("a free domain");
+        if domain::index(d) == domain::index(k) {
+            break d;
+        }
+        held.push(d);
+    };
+    assert_eq!(domain::slot_irq_ticks(domain::index(next)), Some((next, [0])));
+    held.into_iter().chain([next]).for_each(free_all);
 }

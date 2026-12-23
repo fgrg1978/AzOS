@@ -63,6 +63,10 @@ struct Fake {
     stall: AtomicBool,
     stuck: Mutex<Vec<(u8, std::time::Instant)>>,
     fail_write: AtomicBool,
+    /// Every write that covers this sector fails.
+    bad_lba: Mutex<Option<u64>>,
+    /// Flushes that still end as `flush_status` says. Later ones fail.
+    flushes_left: AtomicUsize,
     /// The next command ends `HwStatus::Reset`. The device stays alive.
     abandon: AtomicBool,
     /// The next reap that reports a command also reports a tag no command holds.
@@ -98,6 +102,8 @@ impl Fake {
             stall: AtomicBool::new(false),
             stuck: Mutex::new(Vec::new()),
             fail_write: AtomicBool::new(false),
+            bad_lba: Mutex::new(None),
+            flushes_left: AtomicUsize::new(usize::MAX),
             abandon: AtomicBool::new(false),
             ghost: AtomicBool::new(false),
             flush_status: Mutex::new(HwStatus::Ok),
@@ -223,7 +229,8 @@ impl HwQueue for Fake {
         let mut data = Vec::new();
         match cmd.op {
             HwOp::Write => {
-                if self.fail_write.swap(false, Ordering::SeqCst) {
+                let bad = self.bad_lba.lock().unwrap().is_some_and(|b| (cmd.lba..cmd.lba + cmd.sectors as u64).contains(&b));
+                if self.fail_write.swap(false, Ordering::SeqCst) || bad {
                     status = HwStatus::Io;
                 } else {
                     let mut at = lo;
@@ -239,7 +246,8 @@ impl HwQueue for Fake {
             }
             HwOp::Read => data = g.cache[lo..hi].to_vec(),
             HwOp::Flush => {
-                status = *self.flush_status.lock().unwrap();
+                let left = self.flushes_left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+                status = if left.is_ok() { *self.flush_status.lock().unwrap() } else { HwStatus::Io };
                 if status == HwStatus::Ok {
                     let c = g.cache.clone();
                     g.durable = c;
@@ -947,8 +955,26 @@ fn preflush_proceeds_when_the_device_has_nothing_to_flush_and_stops_when_it_fail
     let (q, hw) = (queue(), Fake::new(64, 8, 2));
     *hw.flush_status.lock().unwrap() = HwStatus::Io;
     let e = write(q, &hw, 4, 4, FLAG_PREFLUSH, 1);
-    assert_eq!(e, Err(Failure::Ended(Outcome::Io)));
+    assert_eq!(e, Err(Failure::Ended(Outcome::PreFlush)));
     assert_eq!(hw.count(HwOp::Write), 0, "a failed flush: the write is never started");
+}
+
+/// One request fails to write, and a later one of the same call fails to flush: the flush is what the caller has to know.
+///
+/// Mutant: `queue-first-error-only`.
+#[test]
+fn failed_preflush_outranks_a_write() {
+    let depth = azos_limits::BLK_QUEUE_DEPTH as u32;
+    let (q, hw) = (queue(), Fake::new(256, 1, 4));
+    // A queue full of requests goes behind one flush. The next one needs its own.
+    hw.flushes_left.store(1, Ordering::SeqCst);
+    *hw.bad_lba.lock().unwrap() = Some(1);
+    assert_eq!(write(q, &hw, 0, depth + 1, FLAG_PREFLUSH, 1), Err(Failure::Ended(Outcome::PreFlush)));
+    assert_eq!(hw.count(HwOp::Flush), 2, "premise");
+    // The write alone is an error of its own.
+    let (q, hw) = (queue(), Fake::new(256, 8, 4));
+    *hw.bad_lba.lock().unwrap() = Some(1);
+    assert_eq!(write(q, &hw, 0, 4, FLAG_PREFLUSH, 1), Err(Failure::Ended(Outcome::Io)));
 }
 
 #[test]
@@ -1127,7 +1153,7 @@ fn a_flush_that_times_out_fails_the_write_that_waited_for_it() {
     let (q, hw) = (queue(), Fake::new(1024, 8, 2));
     // PREFLUSH: the first command the layer starts is the flush, sector 0.
     hw.stall.store(true, Ordering::SeqCst);
-    assert_eq!(write(q, &hw, 600, 4, FLAG_PREFLUSH, 1), Err(Failure::Ended(Outcome::Io)));
+    assert_eq!(write(q, &hw, 600, 4, FLAG_PREFLUSH, 1), Err(Failure::Ended(Outcome::PreFlush)));
     let r = reported_for(&[0, 600]);
     assert!(r.iter().any(|&(a, s, _)| a == TimeoutAction::Failed && s == 0), "{r:?}");
     assert_eq!(hw.count(HwOp::Write), 0, "the write never reached a device that could not flush");
@@ -1178,12 +1204,27 @@ fn several_tasks_on_several_harts_each_get_their_own_data() {
     assert!(hw.inner.lock().unwrap().slots.iter().all(|s| s.is_none()));
 }
 
+/// Canary `queue-bind-overwrite-canary`: the second device replaces the first.
+#[test]
+fn second_bind_is_refused() {
+    let first: &'static Fake = Box::leak(Box::new(Fake::new(256, 8, 3)));
+    let second: &'static Fake = Box::leak(Box::new(Fake::new(512, 8, 3)));
+    let slot = azos_sync::SpinLock::new(None);
+    assert_eq!(bind_in(&slot, Bound::Host(first)), Ok(()));
+    assert_eq!(bind_in(&slot, Bound::Host(second)), Err(AlreadyBound));
+    assert_eq!(bind_in(&slot, Bound::Host(first)), Err(AlreadyBound), "the same device is not a rebind either");
+    let held = (*slot.lock()).expect("the first device stays bound");
+    let Bound::Host(h) = held else { panic!("not the host device") };
+    assert!(core::ptr::addr_eq(h, first), "the first device is still the bound one");
+    assert!(!core::ptr::addr_eq(h, second));
+}
+
 /// The only test that binds the global queue. `write_run` puts one flush ahead of the data.
 #[test]
 fn blkdev_over_a_bound_device_is_the_synchronous_facade_of_the_queue() {
     let hw: &'static Fake = Box::leak(Box::new(Fake::new(256, 8, 3)));
     assert!(crate::queue::bound().is_none());
-    crate::queue::bind(crate::queue::Bound::Host(hw));
+    assert_eq!(crate::queue::bind(crate::queue::Bound::Host(hw)), Ok(()));
     // No owner source registered yet: the kernel's.
     assert_eq!(crate::blkdev::init(), Ok(()));
     assert_eq!(crate::blkdev::capacity_sectors(), 256);
@@ -1211,7 +1252,8 @@ fn blkdev_over_a_bound_device_is_the_synchronous_facade_of_the_queue() {
     assert_eq!(crate::blkdev::flush(), Err(azos_drv_api::block::FlushError::Unsupported));
     *hw.flush_status.lock().unwrap() = HwStatus::Io;
     assert_eq!(crate::blkdev::flush(), Err(azos_drv_api::block::FlushError::Io));
-    assert!(crate::blkdev::write_run(100, 8, &pattern(100, 8, 1), true, false).is_err(), "a failed flush: no write");
+    let r = crate::blkdev::write_run(100, 8, &pattern(100, 8, 1), true, false);
+    assert_eq!(r, Err(azos_drv_api::block::BlockError::PreFlush), "a failed flush: no write");
     *hw.flush_status.lock().unwrap() = HwStatus::Ok;
     // PREFLUSH + FUA, durable at once, on a device whose FUA is native (BLK_FUA is on in this configuration).
     assert_eq!(crate::blkdev::fua_commit(), azos_limits::BLK_FUA);
@@ -1283,7 +1325,7 @@ fn blkdev_over_a_bound_device_is_the_synchronous_facade_of_the_queue() {
     assert_eq!(azos_drv_api::block::BlockDev::read(&mut part, 0, &mut [0u8; SECTOR]), Err(azos_drv_api::block::BlockError::Refused));
     let mut raw = [0u8; SECTOR];
     // SAFETY: `raw` is one sector and outlives the ticket, which is collected below.
-    if let Ok(t) = unsafe { crate::blkdev::submit_raw(7, false, 40, 1, raw.as_mut_ptr()) } {
+    if let Ok(t) = unsafe { crate::blkdev::submit_raw(7, false, 40, 1, 0, raw.as_mut_ptr()) } {
         assert!(crate::blkdev::wait_raw(t).is_err(), "the wait of a refused task fails");
         assert_eq!(ASKED.lock().unwrap().last().unwrap().0, crate::blkdev::RT_OP_WAIT);
         REFUSE.store(false, Ordering::SeqCst);

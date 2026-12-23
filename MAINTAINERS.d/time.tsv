@@ -8,7 +8,10 @@ crates/drivers/rtc/**	time
 kernel/src/boot/rtc.rs	time
 kernel/src/boot/rtc/**	time
 userspace/services/ptpd/**	time
-tests/host/{time,ptpd}-tests/**	time
+userspace/services/ntpd/**	time
+tests/host/{time,ptpd,ntpd}-tests/**	time
+tests/host/drivers-tests/src/rtc_alarm.rs	time
 Documentation/time.md	time
 tools/gate/rows/time.{sh,tsv,d/**}	time
 tools/lint/areas/time/**	time
+Documentation/design/time-grant.md	time

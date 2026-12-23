@@ -12,13 +12,18 @@ extern crate alloc;
 
 use alloc::alloc::{alloc, dealloc, Layout};
 use core::ptr;
+use azos_abi::fs::RenameMode;
+use azos_common::caller_mem::{hand_out, take_in, Move};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use azos_sync::SpinLock;
-use crate::vfs::{DirEnt, FileStat, FileSystem, FsErr, InodeKey, StatFs, INODE_KEY_LEN, MAX_PATH};
+use crate::vfs::{DirEach, DirEnt, FileStat, FileSystem, FsErr, InodeKey, StatFs, INODE_KEY_LEN, MAX_PATH};
 
 /// Kconfig `TMPFS_MAX_FILES` (default 64).
 pub const TMPFS_MAX_FILES: usize = azos_limits::TMPFS_MAX_FILES;
 /// Kconfig `TMPFS_MAX_KB` (default 2048, 2 MiB).
 pub const TMPFS_MAX_BYTES: usize = azos_limits::TMPFS_MAX_KB * 1024;
+/// Kconfig `TMPFS_TOTAL_KB`.
+pub const TMPFS_TOTAL_BYTES: usize = azos_limits::TMPFS_TOTAL_KB * 1024;
 /// Longest name including its NUL.
 pub const TMPFS_NAME_LEN: usize = 64;
 pub const FS_TYPE_TMPFS: u32 = 2;
@@ -62,6 +67,43 @@ const EMPTY_ENTRY: Entry = Entry {
     seq: 0, id: 0, refs: 0, parent: MOUNT_DIR, is_dir: false, active: false,
 };
 
+/// One part in this many of the total stays for the instances that keep their files, `/` first: scratch space never takes it.
+const KEPT_SHARE: usize = 8;
+
+/// File data several instances may hold together.
+pub struct Budget {
+    held: AtomicUsize,
+    limit: usize,
+}
+
+impl Budget {
+    pub const fn new(limit: usize) -> Self {
+        Budget { held: AtomicUsize::new(0), limit }
+    }
+
+    /// How far an instance may bring the total; `scratch` is one that evicts.
+    fn ceiling(&self, scratch: bool) -> usize {
+        if scratch { self.limit - self.limit / KEPT_SHARE } else { self.limit }
+    }
+
+    /// Count `more` bytes, or `false` and nothing changes. The heap's own lock orders the memory; this only counts.
+    fn take(&self, more: usize, scratch: bool) -> bool {
+        let fits = |h: usize| h.checked_add(more).filter(|&n| n <= self.ceiling(scratch));
+        more == 0 || self.held.fetch_update(Ordering::Relaxed, Ordering::Relaxed, fits).is_ok()
+    }
+
+    fn give(&self, back: usize) {
+        self.held.fetch_sub(back, Ordering::Relaxed);
+    }
+
+    fn left(&self, scratch: bool) -> usize {
+        self.ceiling(scratch).saturating_sub(self.held.load(Ordering::Relaxed))
+    }
+}
+
+/// What every mounted instance shares.
+static TOTAL: Budget = Budget::new(TMPFS_TOTAL_BYTES);
+
 struct State {
     entries:    [Entry; TMPFS_MAX_FILES],
     used_bytes: usize,
@@ -69,6 +111,7 @@ struct State {
     next_id:    u64,
     /// A write past the byte bound evicts the oldest file first.
     evicts:     bool,
+    total:      &'static Budget,
 }
 
 /// Path components. Empty ones (`a//b`, a trailing `/`) are dropped.
@@ -86,8 +129,8 @@ fn name_of(e: &Entry) -> &[u8] {
 }
 
 impl State {
-    const fn new(evicts: bool) -> Self {
-        State { entries: [EMPTY_ENTRY; TMPFS_MAX_FILES], used_bytes: 0, next_seq: 1, next_id: 1, evicts }
+    const fn new(evicts: bool, total: &'static Budget) -> Self {
+        State { entries: [EMPTY_ENTRY; TMPFS_MAX_FILES], used_bytes: 0, next_seq: 1, next_id: 1, evicts, total }
     }
 
     fn find(&self, parent: u16, name: &[u8]) -> Option<usize> {
@@ -206,6 +249,7 @@ impl State {
     fn cut(&mut self, idx: usize, len: usize) {
         let e = &mut self.entries[idx];
         self.used_bytes -= e.size - len;
+        self.total.give(e.size - len);
         e.size = len;
         if e.data.is_null() || len == e.capacity { return; }
         let fresh = if len == 0 {
@@ -243,6 +287,7 @@ impl State {
             unsafe { dealloc(e.data, Layout::from_size_align_unchecked(e.capacity, 1)); }
         }
         self.used_bytes -= e.size;
+        self.total.give(e.size);
         *e = EMPTY_ENTRY;
     }
 
@@ -260,15 +305,32 @@ impl State {
         }
     }
 
-    /// Write `data` at `offset`, growing the file. A gap reads back as zeros.
-    fn put(&mut self, slot: usize, offset: usize, data: &[u8]) -> Result<(), FsErr> {
-        let end = offset.checked_add(data.len())
+    /// Is directory `dir` the entry `of`, or inside it?
+    fn beneath(&self, dir: u16, of: usize) -> bool {
+        let mut up = dir;
+        while up != MOUNT_DIR {
+            if up as usize == of { return true; }
+            up = self.entries[up as usize].parent;
+        }
+        false
+    }
+
+    /// Write `len` bytes of `take` at `offset`, growing the file. A gap reads back as zeros. The bytes written: a short `take`
+    /// leaves the file ending where they do, with the rest of its room kept for the next write, or as it was.
+    fn put(&mut self, slot: usize, offset: usize, len: usize, take: &mut Move<'_>) -> Result<usize, FsErr> {
+        let end = offset.checked_add(len)
             .filter(|&e| e <= TMPFS_MAX_BYTES)
             .ok_or(FsErr::NoSpace)?;
+        // The first bytes before any file makes room: a write that gets none changes nothing.
+        let mut head = [0u8; 64];
+        let first = len.min(head.len());
+        let got = if len == 0 { 0 } else { take(0, &mut head[..first]).min(first) };
+        if got == 0 && len != 0 { return Ok(0); }
         let existing = Some(slot);
         let old_size = self.entries[slot].size;
         let new_size = end.max(old_size);
-        while self.used_bytes + (new_size - old_size) > TMPFS_MAX_BYTES {
+        let more = new_size - old_size;
+        while self.used_bytes + more > TMPFS_MAX_BYTES || !self.total.take(more, self.evicts) {
             if !self.evicts || !self.evict_oldest(existing) { return Err(FsErr::NoSpace); }
         }
         let capacity = self.entries[slot].capacity;
@@ -277,7 +339,10 @@ impl State {
         if new_size > capacity {
             // SAFETY: `new_size > capacity >= 0`, so it is not zero.
             let fresh = unsafe { alloc(Layout::from_size_align_unchecked(new_size, 1)) };
-            if fresh.is_null() { return Err(FsErr::NoSpace); }
+            if fresh.is_null() {
+                self.total.give(more);
+                return Err(FsErr::NoSpace);
+            }
             // SAFETY: `fresh` holds `new_size` bytes; the old data holds `old_size`.
             unsafe {
                 ptr::write_bytes(fresh, 0, new_size);
@@ -291,7 +356,6 @@ impl State {
         }
 
         let seq = self.bump();
-        self.used_bytes = self.used_bytes - old_size + new_size;
         let e = &mut self.entries[slot];
         e.seq = seq;
         if let Some((fresh, cap)) = grown {
@@ -302,12 +366,19 @@ impl State {
             e.data = fresh;
             e.capacity = cap;
         }
-        if !data.is_empty() {
-            // SAFETY: `end <= new_size <= e.capacity`.
-            unsafe { ptr::copy_nonoverlapping(data.as_ptr(), e.data.add(offset), data.len()); }
+        let mut n = got;
+        if len != 0 {
+            // SAFETY: `end <= new_size <= e.capacity`, and the lock keeps the allocation.
+            let to = unsafe { core::slice::from_raw_parts_mut(e.data.add(offset), len) };
+            to[..got].copy_from_slice(&head[..got]);
+            if got == first && first < len {
+                n += take(first, &mut to[first..]).min(len - first);
+            }
         }
-        e.size = new_size;
-        Ok(())
+        let kept = old_size.max(offset + n);
+        e.size = kept;
+        self.used_bytes = self.used_bytes - old_size + kept;
+        Ok(n)
     }
 }
 
@@ -324,7 +395,12 @@ impl TmpFs {
 
     /// `evicts`: a write past the byte bound frees the oldest file instead of failing.
     pub const fn new(evicts: bool) -> Self {
-        TmpFs { state: SpinLock::new(State::new(evicts)) }
+        Self::sharing(evicts, &TOTAL)
+    }
+
+    /// [`new`](Self::new) under a budget of its own instead of [`TMPFS_TOTAL_BYTES`].
+    pub const fn sharing(evicts: bool, total: &'static Budget) -> Self {
+        TmpFs { state: SpinLock::new(State::new(evicts, total)) }
     }
 }
 
@@ -387,7 +463,7 @@ impl FileSystem for TmpFs {
             }
         };
         st.cut(slot, 0);
-        st.put(slot, 0, src).map_err(|_| FsErr::Io)
+        st.put(slot, 0, src.len(), &mut hand_out(src)).map(|_| ()).map_err(|_| FsErr::Io)
     }
 
     fn unlink(&self, key: &InodeKey) -> Result<(), FsErr> {
@@ -399,26 +475,42 @@ impl FileSystem for TmpFs {
     }
 
     fn read_at(&self, key: &InodeKey, offset: u64, dst: &mut [u8]) -> Result<usize, FsErr> {
-        let Ok(offset) = usize::try_from(offset) else { return Ok(0) };
+        let len = dst.len();
+        self.read_with(key, offset, len, &mut take_in(dst)).unwrap_or(Ok(0))
+    }
+
+    /// The bytes are copied under the instance's lock.
+    fn read_with(&self, key: &InodeKey, offset: u64, len: usize, put: &mut Move<'_>) -> Option<Result<usize, FsErr>> {
+        let Ok(offset) = usize::try_from(offset) else { return Some(Ok(0)) };
         let st = self.state.lock();
-        let Some(i) = st.resolve(key) else { return Ok(0) };
+        let Some(i) = st.resolve(key) else { return Some(Ok(0)) };
         let e = &st.entries[i];
-        if e.is_dir || offset >= e.size { return Ok(0); }
-        let n = dst.len().min(e.size - offset);
-        // SAFETY: `offset + n <= e.size <= e.capacity`.
-        unsafe { ptr::copy_nonoverlapping(e.data.add(offset), dst.as_mut_ptr(), n); }
-        Ok(n)
+        if e.is_dir || offset >= e.size || len == 0 { return Some(Ok(0)); }
+        let n = len.min(e.size - offset);
+        // SAFETY: `offset + n <= e.size <= e.capacity`, and the lock keeps the allocation and every other user out.
+        Some(Ok(put(0, unsafe { core::slice::from_raw_parts_mut(e.data.add(offset), n) }).min(n)))
     }
 
     /// Write the file the key names. A gone file is not created again.
     fn write_at(&self, key: &InodeKey, offset: u64, src: &[u8]) -> Result<usize, FsErr> {
-        let offset = usize::try_from(offset).map_err(|_| FsErr::Io)?;
-        if src.is_empty() { return Ok(0); }
+        self.write_with(key, offset, src.len(), &mut hand_out(src)).unwrap_or(Err(FsErr::Io))
+    }
+
+    fn write_inside(&self, key: &InodeKey, offset: u64, src: &[u8]) -> Result<usize, FsErr> {
         let mut st = self.state.lock();
-        let i = st.resolve(key).ok_or(FsErr::Io)?;
-        if st.entries[i].is_dir { return Err(FsErr::Io); }
-        st.put(i, offset, src).map_err(|_| FsErr::Io)?;
-        Ok(src.len())
+        let i = st.resolve(key).filter(|&i| !st.entries[i].is_dir).ok_or(FsErr::NotFound)?;
+        let fits = src.len().min((st.entries[i].size as u64).saturating_sub(offset) as usize);
+        // Inside the size, so inside `usize`.
+        let n = if fits == 0 { 0 } else { st.put(i, offset as usize, fits, &mut hand_out(&src[..fits]))? };
+        Ok(if n == fits { src.len() } else { n })
+    }
+
+    fn write_with(&self, key: &InodeKey, offset: u64, len: usize, take: &mut Move<'_>) -> Option<Result<usize, FsErr>> {
+        let Ok(offset) = usize::try_from(offset) else { return Some(Err(FsErr::NoSpace)) };
+        if len == 0 { return Some(Ok(0)); }
+        let mut st = self.state.lock();
+        let Some(i) = st.resolve(key).filter(|&i| !st.entries[i].is_dir) else { return Some(Err(FsErr::Io)) };
+        Some(st.put(i, offset, len, take))
     }
 
     fn streaming(&self) -> bool { true }
@@ -464,7 +556,7 @@ impl FileSystem for TmpFs {
         let i = st.resolve(key).ok_or(FsErr::NotFound)?;
         if st.entries[i].is_dir { return Err(FsErr::IsDir); }
         if len > st.entries[i].size {
-            return st.put(i, len - 1, &[0]);
+            return st.put(i, len - 1, 1, &mut hand_out(&[0])).map(|_| ());
         }
         st.cut(i, len);
         Ok(())
@@ -488,19 +580,26 @@ impl FileSystem for TmpFs {
 
     /// A file replaces a file. A directory is never the target and cannot move into itself.
     fn rename(&self, from: &[u8], to: &[u8]) -> Result<(), FsErr> {
+        self.rename_as(from, to, RenameMode::Replace)
+    }
+
+    fn rename_as(&self, from: &[u8], to: &[u8], mode: RenameMode) -> Result<(), FsErr> {
         let mut st = self.state.lock();
         let src = st.existing(from)?;
         let (dir, leaf) = st.split(to)?;
         let dest = st.find(dir, leaf);
+        if mode == RenameMode::NoReplace && dest.is_some() { return Err(FsErr::Exists); }
+        if mode == RenameMode::Exchange && dest.is_none() { return Err(FsErr::NotFound); }
         if dest == Some(src) { return Ok(()); }
-        let src_dir = st.entries[src].is_dir;
-        if src_dir {
-            let mut up = dir;
-            while up != MOUNT_DIR {
-                if up as usize == src { return Err(FsErr::Invalid); }
-                up = st.entries[up as usize].parent;
-            }
+        if st.beneath(dir, src) { return Err(FsErr::Invalid); }
+        if let Some(d) = dest.filter(|_| mode == RenameMode::Exchange) {
+            let (name, parent) = (st.entries[src].name, st.entries[src].parent);
+            if st.beneath(parent, d) { return Err(FsErr::Invalid); }
+            (st.entries[src].name, st.entries[src].parent) = (st.entries[d].name, st.entries[d].parent);
+            (st.entries[d].name, st.entries[d].parent) = (name, parent);
+            return Ok(());
         }
+        let src_dir = st.entries[src].is_dir;
         if let Some(d) = dest {
             if st.entries[d].is_dir && !src_dir { return Err(FsErr::IsDir); }
             if src_dir || st.entries[d].is_dir { return Err(FsErr::Exists); }
@@ -513,13 +612,18 @@ impl FileSystem for TmpFs {
         Ok(())
     }
 
+    /// Keeps no times.
+    fn set_times(&self, key: &InodeKey, _: Option<u64>, _: Option<u64>) -> Result<(), FsErr> {
+        self.stat(key).map(|_| ())
+    }
+
     fn statfs(&self) -> Result<StatFs, FsErr> {
         let st = self.state.lock();
         let active = st.entries.iter().filter(|e| e.active).count();
         Ok(StatFs {
             fs_type: FS_TYPE_TMPFS, block_size: 1,
-            blocks: TMPFS_MAX_BYTES as u64,
-            blocks_free: TMPFS_MAX_BYTES.saturating_sub(st.used_bytes) as u64,
+            blocks: TMPFS_MAX_BYTES.min(st.total.ceiling(st.evicts)) as u64,
+            blocks_free: TMPFS_MAX_BYTES.saturating_sub(st.used_bytes).min(st.total.left(st.evicts)) as u64,
             files: TMPFS_MAX_FILES as u64,
             files_free: (TMPFS_MAX_FILES - active) as u64,
             name_max: (TMPFS_NAME_LEN - 1) as u32,
@@ -527,7 +631,7 @@ impl FileSystem for TmpFs {
     }
 
     /// Cookie is the slot to resume at.
-    fn readdir(&self, dir: &[u8], cookie: u64, out: &mut DirEnt) -> Result<Option<u64>, FsErr> {
+    fn readdir_each(&self, dir: &[u8], cookie: u64, each: DirEach<'_>) -> Result<bool, FsErr> {
         let st = self.state.lock();
         let d = if components(dir).next().is_none() {
             MOUNT_DIR
@@ -537,13 +641,14 @@ impl FileSystem for TmpFs {
             i as u16
         };
         let start = usize::try_from(cookie).unwrap_or(usize::MAX);
+        let mut out = DirEnt::new();
         for i in start..TMPFS_MAX_FILES {
             let e = &st.entries[i];
             if !e.active || e.parent != d { continue; }
             let size = if e.is_dir { st.children(i) } else { e.size as u64 };
             if !out.set(name_of(e), e.is_dir, size) { return Err(FsErr::NameTooLong); }
-            return Ok(Some(i as u64 + 1));
+            if !each(&out, i as u64 + 1) { return Ok(false); }
         }
-        Ok(None)
+        Ok(true)
     }
 }

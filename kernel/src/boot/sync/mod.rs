@@ -82,6 +82,18 @@ pub(super) fn install_waitgraph_hooks() {
     if canary!("kmutex-park-aba") {
         azos_sync::kmutex::canary_park_aba();
     }
+    // Runtime canary: an asynchronous lend is never ended by its bound. Ktest `async_lend_is_bounded_and_capped`.
+    if canary!("async-lend-unbounded") {
+        azos_sync::waitgraph::canary_async_unbounded(true);
+    }
+    // Runtime canary: the port's ceiling does not hold an asynchronous lend back.
+    if canary!("async-lend-above-ceiling") {
+        azos_sync::pi_attr::canary_async_above_ceiling();
+    }
+    // Runtime canary: a server with no declared band is lent a level inside the real-time band.
+    if canary!("async-lend-into-rt-band") {
+        azos_sync::pi_attr::canary_async_into_rt_band();
+    }
     // N7b runtime canary: the exit path keeps the task's wait-graph state. Ktest `waitgraph_exit_clears_state`.
     if canary!("exit-keeps-graph") {
         azos_sched::classes::canary_exit_keeps_graph();
@@ -131,6 +143,9 @@ pub(super) fn install_futex_hooks() {
         }
         if canary!("futex-requeue-pi-no-proxy") {
             azos_sched::futex::canary_requeue_pi_no_proxy();
+        }
+        if canary!("futex-requeue-pi-tid-name") {
+            azos_sched::futex::canary_requeue_pi_tid_name(true);
         }
     }
 }

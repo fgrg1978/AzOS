@@ -9,7 +9,7 @@
 pub mod platform;
 
 /// The hardware bus's static instance and its two lookups, the REAL module
-/// (MMIO region index): `DOMAIN_MMIO_MAP` resolves a device handle through it, and the
+/// (MMIO region index): `DEVICE_MMIO_MAP` finds the device's window in it, and the
 /// capability's minter (`shims/ipc`'s `mmio_cap`) sees the same instance.
 #[path = "../../../../../../crates/drivers/bus/src/hwbus.rs"]
 pub mod hwbus;
@@ -124,6 +124,17 @@ pub mod gpio {
 
     pub fn shim_clear_keys() {
         KEYS.store(0, std::sync::atomic::Ordering::SeqCst);
+        shim_edge_pin(None);
+    }
+
+    static EDGE_PIN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
+    pub fn shim_edge_pin(pin: Option<u32>) {
+        EDGE_PIN.store(pin.unwrap_or(u32::MAX), std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn gpio_edge_pin() -> Option<u32> {
+        Some(EDGE_PIN.load(std::sync::atomic::Ordering::SeqCst)).filter(|&p| p != u32::MAX)
     }
 
     /// The real crate's answer for a described line is its polarity and
@@ -1006,7 +1017,7 @@ pub mod blkdev {
     #[derive(Clone, Copy, Debug)]
     pub struct RawTicket(u32);
 
-    struct RawReq { id: u32, owner: u32, write: bool, sector: u64, count: u32, buf: usize }
+    struct RawReq { id: u32, owner: u32, write: bool, sector: u64, count: u32, within_ns: u64, buf: usize }
     struct RawLayer { max: Option<u32>, full: bool, next: u32, q: Vec<RawReq> }
     static RAW: std::sync::Mutex<RawLayer> = std::sync::Mutex::new(RawLayer { max: None, full: false, next: 1, q: Vec::new() });
 
@@ -1020,19 +1031,23 @@ pub mod blkdev {
     pub fn raw_queued() -> Vec<(u32, bool, u64, u32)> {
         RAW.lock().unwrap_or_else(|e| e.into_inner()).q.iter().map(|r| (r.owner, r.write, r.sector, r.count)).collect()
     }
+    /// The start-by time of every queued, uncollected request.
+    pub fn raw_within() -> Vec<u64> {
+        RAW.lock().unwrap_or_else(|e| e.into_inner()).q.iter().map(|r| r.within_ns).collect()
+    }
     pub fn raw_max_sectors() -> Option<u32> {
         RAW.lock().unwrap_or_else(|e| e.into_inner()).max
     }
     /// # Safety
     /// `buf` stays valid until `wait_raw` returns for the ticket.
-    pub unsafe fn submit_raw(owner: u32, write: bool, sector: u64, count: u32, buf: *mut u8) -> Result<RawTicket, ()> {
+    pub unsafe fn submit_raw(owner: u32, write: bool, sector: u64, count: u32, within_ns: u64, buf: *mut u8) -> Result<RawTicket, ()> {
         let mut l = RAW.lock().unwrap_or_else(|e| e.into_inner());
         if l.max.is_none() || l.full {
             return Err(());
         }
         let id = l.next;
         l.next += 1;
-        l.q.push(RawReq { id, owner, write, sector, count, buf: buf as usize });
+        l.q.push(RawReq { id, owner, write, sector, count, within_ns, buf: buf as usize });
         Ok(RawTicket(id))
     }
     /// The device runs the request now: the probe sees the buffer.

@@ -1,18 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! A futex word is a claim. Every name is resolved in the caller's process only.
-//! A native name is `generation << SLOT_BITS | slot`. Slot 0 is the first thread at generation 1 ([`FIRST`]). Slot `1 + i` is member entry `i`. A generation is one per join. [`LEFT`] writes nothing.
-//! A foreign name is whatever a personality calls the thread. Writers hold the group-table lock. Readers do not, so every field is an atomic and a member entry packs name and thread in one word. `FUTEX_PI` n sizes every table 0.
+//! A native name is `generation << SLOT_BITS | slot`. Slot 0 is the first thread at generation 1 ([`FIRST`]). Slot `1 + i` is member entry `i`. A generation counts the joins of one slot of one process, so a process knows every name it issued and reads a name against its own history only. [`LEFT`] writes nothing.
+//! A foreign name is whatever a personality calls the thread. Writers hold the lock of the thread's group. Readers do not, so every field is an atomic and a member entry packs name and thread in one word. `FUTEX_PI` n sizes every table 0.
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 
+use crate::pi_futex::PiName;
 use crate::waitgraph::TaskId;
 
 const ENABLED: bool = azos_limits::FUTEX_PI;
 const TASKS: usize = if ENABLED { azos_limits::MAX_TASKS } else { 0 };
-const GROUPS: usize = if ENABLED { azos_abi::syscall_nr::GROUPS_MAX as usize } else { 0 };
+const GROUPS: usize = if ENABLED { azos_limits::GROUPS_MAX } else { 0 };
 /// Member entries of one group (`GROUP_THREADS_MAX`): slots 1..=MEMBERS.
-const MEMBERS: usize = azos_abi::syscall_nr::GROUP_THREADS_MAX as usize;
+const MEMBERS: usize = azos_limits::GROUP_THREADS_MAX;
 
 /// Bits of a native name that hold the slot.
 pub const SLOT_BITS: u32 = u32::BITS - (MEMBERS as u32).leading_zeros();
@@ -20,17 +21,20 @@ const SLOT_MASK: u32 = (1 << SLOT_BITS) - 1;
 /// Generations stay below the owner field (`FUTEX_TID_MASK`).
 const GEN_MAX: u32 = crate::pi_futex::FUTEX_TID_MASK >> SLOT_BITS;
 /// The native name of a process's first thread.
-pub const FIRST: u32 = 1 << SLOT_BITS;
+pub const FIRST: PiName = match native_name(0, 1) {
+    Some(n) => n,
+    None => panic!("the first name fits the owner field"),
+};
 /// A member that left its group: no name, so nothing is written for it.
 const LEFT: u32 = u32::MAX;
 
 /// A native name, `None` past the owner field or for slot 0 at a generation
 /// other than 1.
-pub const fn native_name(slot: u32, generation: u32) -> Option<u32> {
+pub const fn native_name(slot: u32, generation: u32) -> Option<PiName> {
     if slot > MEMBERS as u32 || generation == 0 || generation > GEN_MAX || (slot == 0 && generation != 1) {
         return None;
     }
-    Some(generation << SLOT_BITS | slot)
+    PiName::new(generation << SLOT_BITS | slot)
 }
 
 #[inline]
@@ -50,7 +54,8 @@ pub struct ThreadNames {
     leader: [AtomicU32; GROUPS],
     /// Name in the high half, member + 1 in the low half. 0 is free.
     row: [[AtomicU64; MEMBERS]; GROUPS],
-    generation: AtomicU32,
+    /// Last generation issued per member slot, by the process's first thread; outlives the group.
+    issued: [[AtomicU32; MEMBERS]; TASKS],
 }
 
 pub static NAMES: ThreadNames = ThreadNames::new();
@@ -85,7 +90,7 @@ impl ThreadNames {
             foreign: [const { AtomicU32::new(0) }; TASKS],
             leader: [const { AtomicU32::new(0) }; GROUPS],
             row: [const { [const { AtomicU64::new(0) }; MEMBERS] }; GROUPS],
-            generation: AtomicU32::new(0),
+            issued: [const { [const { AtomicU32::new(0) }; MEMBERS] }; TASKS],
         }
     }
 
@@ -103,6 +108,16 @@ impl ThreadNames {
         store(self.group.get(t), 0);
         store(self.native.get(t), 0);
         store(self.foreign.get(t), 0);
+        for g in self.issued.get(t).into_iter().flatten() {
+            g.store(0, Ordering::Release);
+        }
+    }
+
+    fn first_of(&self, t: TaskId) -> TaskId {
+        match (load(self.group.get(t as usize)) as usize).checked_sub(1) {
+            Some(g) => load(self.leader.get(g)).checked_sub(1).unwrap_or(t),
+            None => t,
+        }
     }
 
     pub fn form(&self, g: usize, leader: TaskId) {
@@ -110,18 +125,20 @@ impl ThreadNames {
         store(self.group.get(leader as usize), g as u32 + 1);
     }
 
-    /// Under the group table's lock, as every writer.
-    pub fn join(&self, g: usize, i: usize, t: TaskId) -> Option<u32> {
+    /// Under the group's lock, as every writer.
+    pub fn join(&self, g: usize, i: usize, t: TaskId) -> Option<PiName> {
         let r = self.row(g, i)?;
-        let next = match self.generation.load(Ordering::Relaxed) {
+        let first = load(self.leader.get(g)).checked_sub(1)?;
+        let issued = self.issued.get(first as usize)?.get(i)?;
+        let next = match issued.load(Ordering::Relaxed) {
             n if n >= GEN_MAX => 1,
             n => n + 1,
         };
-        self.generation.store(next, Ordering::Relaxed);
         let name = native_name(i as u32 + 1, next)?;
-        store(self.native.get(t as usize), name);
+        issued.store(next, Ordering::Release);
+        store(self.native.get(t as usize), name.raw());
         store(self.group.get(t as usize), g as u32 + 1);
-        r.store(entry(name, t), Ordering::Release);
+        r.store(entry(name.raw(), t), Ordering::Release);
         Some(name)
     }
 
@@ -144,37 +161,9 @@ impl ThreadNames {
         }
     }
 
-    /// A non-leader exec swaps with the first thread.
-    pub fn swap(&self, a: TaskId, b: TaskId) {
-        let (ai, bi) = (a as usize, b as usize);
-        for v in [&self.group, &self.native, &self.foreign] {
-            if let (Some(x), Some(y)) = (v.get(ai), v.get(bi)) {
-                let t = x.swap(y.load(Ordering::Acquire), Ordering::AcqRel);
-                y.store(t, Ordering::Release);
-            }
-        }
-        let other = |t: u32| if t == a { Some(b) } else if t == b { Some(a) } else { None };
-        let (ga, gb) = (load(self.group.get(ai)), load(self.group.get(bi)));
-        // Once per group: a second pass over the same one swaps back.
-        for g in [ga, if gb == ga { 0 } else { gb }] {
-            let Some(g) = (g as usize).checked_sub(1) else { continue };
-            if let Some(l) = self.leader.get(g) {
-                if let Some(t) = l.load(Ordering::Acquire).checked_sub(1).and_then(other) {
-                    l.store(t + 1, Ordering::Release);
-                }
-            }
-            for e in self.row.get(g).into_iter().flatten() {
-                let v = e.load(Ordering::Acquire);
-                if let Some(t) = entry_task(v).and_then(other) {
-                    e.store(entry((v >> 32) as u32, t), Ordering::Release);
-                }
-            }
-        }
-    }
-
     /// `None` for a member that left, and for every task while `FUTEX_PI` is n.
     #[inline]
-    pub fn native_of(&self, t: TaskId) -> Option<u32> {
+    pub fn native_of(&self, t: TaskId) -> Option<PiName> {
         // Canary `pi-name-first-for-all-canary`: every thread writes the
         // first thread's name.
         if cfg!(feature = "pi-name-first-for-all-canary") {
@@ -183,12 +172,13 @@ impl ThreadNames {
         match self.native.get(t as usize)?.load(Ordering::Relaxed) {
             0 => Some(FIRST),
             LEFT => None,
-            n => Some(n),
+            n => PiName::new(n),
         }
     }
 
     #[inline]
-    pub fn resolve_native(&self, me: TaskId, name: u32) -> Option<TaskId> {
+    pub fn resolve_native(&self, me: TaskId, name: PiName) -> Option<TaskId> {
+        let name = name.raw();
         // Canary `pi-name-any-process-canary`: the name is looked up in
         // every process, the reach the kernel task id gave a word.
         if cfg!(feature = "pi-name-any-process-canary") {
@@ -200,7 +190,7 @@ impl ThreadNames {
         let slot = name & SLOT_MASK;
         let g = (self.group.get(me as usize)?.load(Ordering::Relaxed) as usize).checked_sub(1);
         if slot == 0 {
-            if name != FIRST {
+            if name != FIRST.raw() {
                 return None;
             }
             return match g {
@@ -217,24 +207,37 @@ impl ThreadNames {
         entry_task(e)
     }
 
-    pub fn set_foreign(&self, t: TaskId, name: u32) {
-        store(self.foreign.get(t as usize), name);
+    /// `name` is one the caller's process issued and none of its threads holds now: its owner ended. Reads that process only. Past a wrap of a slot's generations an older name reads as never issued.
+    pub fn ended(&self, me: TaskId, name: PiName) -> bool {
+        let name = name.raw();
+        // The word was read before this: order it against the entries read here.
+        fence(Ordering::Acquire);
+        let (slot, generation) = (name & SLOT_MASK, name >> SLOT_BITS);
+        if native_name(slot, generation).is_none() {
+            return false;
+        }
+        let Some(i) = (slot as usize).checked_sub(1) else { return true };
+        let Some(issued) = self.issued.get(self.first_of(me) as usize).and_then(|r| r.get(i)) else { return false };
+        let held = (load(self.group.get(me as usize)) as usize).checked_sub(1).and_then(|g| self.row(g, i));
+        generation <= issued.load(Ordering::Acquire) && !held.is_some_and(|e| (e.load(Ordering::Acquire) >> 32) as u32 == name)
+    }
+
+    /// `None` drops the name.
+    pub fn set_foreign(&self, t: TaskId, name: Option<PiName>) {
+        store(self.foreign.get(t as usize), name.map_or(0, PiName::raw));
     }
 
     #[inline]
-    pub fn foreign_of(&self, t: TaskId) -> Option<u32> {
-        Some(self.foreign.get(t as usize)?.load(Ordering::Relaxed)).filter(|&n| n != 0)
+    pub fn foreign_of(&self, t: TaskId) -> Option<PiName> {
+        PiName::new(self.foreign.get(t as usize)?.load(Ordering::Relaxed))
     }
 
-    pub fn resolve_foreign(&self, me: TaskId, name: u32) -> Option<TaskId> {
+    pub fn resolve_foreign(&self, me: TaskId, name: PiName) -> Option<TaskId> {
         // Canary `pi-foreign-as-native-canary`: the name is read as a native one.
         if cfg!(feature = "pi-foreign-as-native-canary") {
             return self.resolve_native(me, name);
         }
-        if name == 0 {
-            return None;
-        }
-        let named = |t: TaskId| load(self.foreign.get(t as usize)) == name;
+        let named = |t: TaskId| load(self.foreign.get(t as usize)) == name.raw();
         let Some(g) = (load(self.group.get(me as usize)) as usize).checked_sub(1) else {
             return named(me).then_some(me);
         };

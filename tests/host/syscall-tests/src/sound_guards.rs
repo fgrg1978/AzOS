@@ -12,7 +12,7 @@
 //
 // Included inside `mod handlers { .. }` like `display_guards.rs`.
 
-use super::harness::serial;
+use super::harness::{serial, table_handle, UserHandle};
 use azos_abi::cap::CapPerms;
 use azos_devif::sound::{
     self as snd, Params, Period, DIR_CAPTURE, DIR_PLAYBACK, FMT_S16, FMT_S32, NO_PERIOD, PERIOD_CANCELLED, PERIOD_END,
@@ -54,9 +54,9 @@ const SLOTS: u32 = 64;
 /// queue regions and a one-page arena (the geometry below fills 2 KiB).
 struct Client {
     tid: u32,
-    ready: (u32, u32),
-    done: (u32, u32),
-    arena: (u32, u32),
+    ready: (azos_abi::cap::HandleWord, u32),
+    done: (azos_abi::cap::HandleWord, u32),
+    arena: (azos_abi::cap::HandleWord, u32),
 }
 
 impl Drop for Client {
@@ -72,10 +72,10 @@ impl Drop for Client {
     }
 }
 
-fn region(tid: u32, spec: &MemSpec) -> (u32, u32) {
+fn region(tid: u32, spec: &MemSpec) -> (azos_abi::cap::HandleWord, u32) {
     let cap = memobj_create_cap(tid, 1, spec).expect("a region");
     let r = azos_caps::cap_store::get(tid, cap, CapPerms::READ).expect("the capability resolves");
-    (cap.raw().0, r)
+    (cap.raw().user_word(tid) as usize, r)
 }
 
 fn client_in(slot: usize) -> Client {
@@ -113,7 +113,7 @@ type Handles = (Lent<snd::ReadyQueue>, Lent<snd::DoneQueue>, Lent<snd::Arena>);
 
 /// The task's handle `h`, lent as a client lends it (the kernel host reads the
 /// entry's handle in the caller's table and asks that capability's rights).
-fn lent<T>(h: u32) -> Lent<T> {
+fn lent<T>(h: azos_abi::cap::HandleWord) -> Lent<T> {
     Lent::dup(h, CapPerms::ALL.bits() as u16)
 }
 
@@ -304,7 +304,7 @@ fn open_refuses_before_it_touches_the_device() {
     // The objects.
     let p = params(DIR_PLAYBACK);
     let (r, d, a) = c.handles();
-    let attenuated = |reg: (u32, u32), perms| azos_caps::cap::objref::grant_packed::<azos_caps::cap::targets::Shm>(c.tid, perms, reg.1).expect("a handle").raw().0;
+    let attenuated = |reg: (azos_abi::cap::HandleWord, u32), perms| azos_caps::cap::objref::grant_packed::<azos_caps::cap::targets::Shm>(c.tid, perms, reg.1).expect("a handle").raw().user_word(c.tid) as usize;
     let no_read = lent(attenuated(c.ready, CapPerms::WRITE));
     let no_write = lent(attenuated(c.done, CapPerms::READ));
     let arena_w = lent(attenuated(c.arena, CapPerms::WRITE));
@@ -350,7 +350,7 @@ fn a_task_holds_one_stream_and_the_arena_stays_pinned() {
     assert_eq!(c.open(params(DIR_PLAYBACK)).code, outcome::BUSY, "a second stream on the capability");
     assert_eq!(c.open(params(DIR_CAPTURE)).code, outcome::BUSY, "a task holds one stream, whichever way");
     // The client lets go of the arena's handle: the kernel's pin keeps the frames.
-    azos_caps::cap_store::read_table(c.tid, |t| memobj_release_cap(c.tid, t, azos_caps::cap::Cap::<azos_caps::cap::targets::Shm>::from_raw(azos_abi::cap::CapHandle(c.arena.0))))
+    azos_caps::cap_store::read_table(c.tid, |t| memobj_release_cap(c.tid, t, azos_caps::cap::Cap::<azos_caps::cap::targets::Shm>::from_raw(table_handle(c.tid, c.arena.0 as u64))))
         .expect("a table")
         .expect("released");
     assert!(memobj_describe_ref(c.arena.1).is_ok(), "the pinned arena is still there");
@@ -372,7 +372,7 @@ fn a_device_that_keeps_the_arena_keeps_the_pin() {
     let _g = serial();
     let c = client();
     assert_eq!(c.open(params(DIR_PLAYBACK)).code, outcome::OK);
-    azos_caps::cap_store::read_table(c.tid, |t| memobj_release_cap(c.tid, t, azos_caps::cap::Cap::<azos_caps::cap::targets::Shm>::from_raw(azos_abi::cap::CapHandle(c.arena.0))))
+    azos_caps::cap_store::read_table(c.tid, |t| memobj_release_cap(c.tid, t, azos_caps::cap::Cap::<azos_caps::cap::targets::Shm>::from_raw(table_handle(c.tid, c.arena.0 as u64))))
         .expect("a table")
         .expect("released");
     fake().fail_close = Some(azos_drv_virtio::virtio::snd::Error::ArenaHeld);
@@ -394,7 +394,7 @@ fn a_refusal_by_the_device_leaves_nothing_behind() {
     assert_eq!(c.open(params(DIR_PLAYBACK)).code, outcome::OK, "the direction was never taken");
     // The pin was undone by the failed opens: once the client lets go of its
     // handle, one close frees the region.
-    azos_caps::cap_store::read_table(c.tid, |t| memobj_release_cap(c.tid, t, azos_caps::cap::Cap::<azos_caps::cap::targets::Shm>::from_raw(azos_abi::cap::CapHandle(c.arena.0))))
+    azos_caps::cap_store::read_table(c.tid, |t| memobj_release_cap(c.tid, t, azos_caps::cap::Cap::<azos_caps::cap::targets::Shm>::from_raw(table_handle(c.tid, c.arena.0 as u64))))
         .expect("a table")
         .expect("released");
     assert!(memobj_describe_ref(c.arena.1).is_ok(), "the open stream's pin holds it");
@@ -573,10 +573,8 @@ fn a_capture_stream_is_recorded_and_held_by_one_task() {
     let r = recs.last().unwrap();
     assert_eq!((r.verdict, r.subject, r.n), (azos_decision::Verdict::Admit as u8, a.tid, [0, 48_000, snd::MIC_ADMITTED as u64]));
     let b = client_in(SLOT2);
-    assert_eq!(b.open(params(DIR_CAPTURE)).code, outcome::REFUSED, "another task listens");
-    let r = *capture_records().last().unwrap();
-    assert_eq!((r.verdict, r.subject, r.n[2]), (azos_decision::Verdict::Refuse as u8, b.tid, snd::MIC_HELD as u64));
-    assert_eq!(capture_records().len(), before + 2);
+    assert_eq!(b.open(params(DIR_CAPTURE)).code, outcome::BUSY, "another task listens");
+    assert_eq!(capture_records().len(), before + 1, "busy leaves no refusal");
     drop(b);
     azos_sched::set_current_task_tid(a.tid);
     assert_eq!(a.sv().close().code, outcome::OK);
@@ -632,6 +630,41 @@ fn failed_open_leaves_no_admit() {
     assert_eq!(trail(a.tid), vec![(REFUSE, snd::MIC_OPEN_FAILED as u64); 2]);
     assert_eq!(a.open(params(DIR_CAPTURE)).code, outcome::OK);
     assert_eq!(trail(a.tid).last(), Some(&(ADMIT, snd::MIC_ADMITTED as u64)));
+}
+
+/// A second legitimate capturer is told `BUSY`, and no refusal is recorded
+/// for it; a capturer without the grant is still `REFUSED` first.
+///
+/// **Canary.** Map the held case back to `REFUSED`: the code assert is red.
+#[test]
+fn second_capturer_gets_busy() {
+    let _g = serial();
+    let a = client();
+    assert_eq!(a.open(params(DIR_CAPTURE)).code, outcome::OK);
+    let b = client_in(SLOT2);
+    let n = capture_records().len();
+    assert_eq!(b.open(params(DIR_CAPTURE)).code, outcome::BUSY);
+    assert_eq!(capture_records().len(), n);
+    assert!(trail(b.tid).iter().all(|&(v, _)| v != REFUSE), "no refusal names the second capturer");
+    azos_sched::set_current_task_tid(a.tid);
+    assert_eq!(a.sv().close().code, outcome::OK);
+}
+
+/// The end record carries how long the stream was open.
+///
+/// **Canary.** Write 0 in the first number of the `MIC_ENDED` record: red.
+#[test]
+fn lease_end_record_carries_duration() {
+    let _g = serial();
+    let ticks = |ns: u64| ns / 1_000 * (azos_drv_irqchip::clint::TIMER_FREQ / 1_000_000);
+    azos_drv_irqchip::clint::set_time(ticks(1_000_000));
+    let a = client();
+    assert_eq!(a.open(params(DIR_CAPTURE)).code, outcome::OK);
+    azos_drv_irqchip::clint::set_time(ticks(251_000_000));
+    assert_eq!(a.sv().close().code, outcome::OK);
+    let end = *capture_records().last().unwrap();
+    assert_eq!((end.n[0], end.n[2]), (250_000_000, snd::MIC_ENDED as u64));
+    azos_drv_irqchip::clint::set_time(0);
 }
 
 /// A stream that opened is `Admit` then `End`, whoever closes it: `close`, or
@@ -844,7 +877,7 @@ fn a_stream_whose_queue_is_gone_is_closed() {
     let c = client();
     c.open(params(DIR_PLAYBACK));
     c.post(play(0, 10));
-    azos_caps::cap_store::read_table(c.tid, |t| memobj_release_cap(c.tid, t, azos_caps::cap::Cap::<azos_caps::cap::targets::Shm>::from_raw(azos_abi::cap::CapHandle(c.ready.0))))
+    azos_caps::cap_store::read_table(c.tid, |t| memobj_release_cap(c.tid, t, azos_caps::cap::Cap::<azos_caps::cap::targets::Shm>::from_raw(table_handle(c.tid, c.ready.0 as u64))))
         .expect("a table")
         .expect("released");
     pump();

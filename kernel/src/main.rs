@@ -331,6 +331,8 @@ use azos_arch::ArchEntry as _;
 /// `boot::early_main`'s return.
 pub struct EarlyBoot {
     pub num_cpus: usize,
+    /// Physical firmware-table address after installing the final RAM map.
+    pub dtb_ptr: usize,
     /// The DTB's `pci-host-ecam-generic` node (`azos_dtb::dtb_pci_host`),
     /// read during early boot. `None`: no DTB, or no such node.
     pub pci_host: Option<azos_dtb::PciHost>,
@@ -359,6 +361,7 @@ pub extern "C" fn kernel_main(boot_hw_id: usize, dtb_ptr: usize) -> ! {
     // `/fat`'s device before anything can read the volume: only a pointer.
     boot::install_boot_disk();
     let early = boot::early_main(boot_hw_id, dtb_ptr);
+    let dtb_ptr = early.dtb_ptr;
     // The boot CPU is logical CPU 0 whatever its hardware id (`boot_hw_id`:
     // riscv64's `mhartid` from OpenSBI, 0 on the other ISAs); every hook and
     // table below takes the logical id.
@@ -508,7 +511,7 @@ pub extern "C" fn kernel_main(boot_hw_id: usize, dtb_ptr: usize) -> ! {
     if !canary!("ro-seal-skip") {
         boot::seal_ro_after_init();
         // Runtime gate canary `canary=pt-lock-skip`: the pool stays writable.
-        #[cfg(feature = "pt-protection")]
+        #[cfg(any(feature = "pt-protection", feature = "pt-protection-asked"))]
         if !canary!("pt-lock-skip") {
             boot::lock_pt_pool();
         }

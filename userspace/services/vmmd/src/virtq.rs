@@ -129,7 +129,7 @@ pub struct Virtq {
     pub avail: u64,
     pub used: u64,
     last_avail: u16,
-    used_idx: u16,
+    pub(crate) used_idx: u16,
 }
 
 impl Virtq {
@@ -223,8 +223,9 @@ impl Virtq {
         write_u32(mem, e + VIRTQ_USED_ELEM_LEN_OFF, written)?;
         // The entry is visible before the index that publishes it.
         core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-        self.used_idx = self.used_idx.wrapping_add(1);
-        write_u16(mem, self.used + VIRTQ_USED_IDX_OFF, self.used_idx)?;
+        let next = self.used_idx.wrapping_add(1);
+        write_u16(mem, self.used + VIRTQ_USED_IDX_OFF, next)?;
+        self.used_idx = next;
         Ok(())
     }
 }

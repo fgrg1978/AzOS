@@ -194,3 +194,5 @@ pub const fn pack_size(cols: u16, rows: u16) -> u32 {
 pub const fn unpack_size(v: u32) -> (u16, u16) {
     ((v >> 16) as u16, v as u16)
 }
+
+const _: () = assert!(azos_abi::ushell::TERMINAL_READ_EVENT == azos_idl::header(TerminalIdl::ID, TerminalIdl::LEVEL, TerminalIdl::OP_READ_EVENT));

@@ -41,8 +41,18 @@ dt-bare-token-canary = []
 dt-fallback-canary = []
 # Canary: a window overlapping RAM, the kernel image, an interrupt controller or an IOMMU is still ring 3's.
 window-overlap-canary = []
+# Canary: only a device-tree device's window is compared with RAM.
+window-bus-canary = []
+# Canary: a window may lie over another device's registers.
+window-other-canary = []
 # Canary: a kernel that fails closed on a full protected-range table still hands ring 3 its windows.
 window-unchecked-canary = []
+# Canary: a window shows the MSI-X table and pending bits it holds, and a PCI host bridge's window is no core block.
+window-messages-canary = []
+# Canary: only the first frame of a neighbour is looked at.
+window-frames-canary = []
+# Canary: the core blocks the device tree marks are not kept clear of ring 3's windows.
+window-blocks-canary = []
 # Gate canary only: the set of modules a foreign class may load is every bound
 # foreign module on the bus, not the class's own.
 module-set-canary = ["foreign"]
@@ -62,3 +72,6 @@ linux-class-served-canary = ["foreign"]
 # Gate canary only: a foreign class whose module list the kernel refused keeps its
 # devices shown bound, with nothing recorded. The row that pins the take-back must fail.
 module-list-refusal-canary = ["foreign"]
+
+[lints]
+workspace = true

@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! With rotation off, only the embedded key is trusted; records return `Refusal::Disabled`.
 
-use azos_crypto::keyset::{KeySet, Outcome, Refusal, Replay, Role};
+use azos_crypto::keyset::{KeySet, Op, Outcome, Refusal, Replay, Role};
 
 /// Canary `trust-canary-off-applies` forces rotation on so off-build tests fail.
 pub const ROTATION: bool = cfg!(feature = "key-rotation") || cfg!(feature = "trust-canary-off-applies");
@@ -52,7 +52,7 @@ pub struct Mirrors<const N: usize> {
     pub source: usize,
     /// Good replayed bytes; a partial tail is dropped rather than extended.
     pub good_len: usize,
-    /// The chain is shorter than BOOTMETA's `min_key_seq`.
+    /// The chain is shorter than BOOTMETA's `min_key_seq`, or [`unproven`].
     pub cut: bool,
 }
 
@@ -74,6 +74,15 @@ pub fn replay_mirrors<const N: usize>(
     let good_len = if cfg!(feature = "trust-canary-tail-append") { files[source].len() } else { r.stopped.map_or(files[source].len(), |s| s.0) };
     let cut = ROTATION && !cfg!(feature = "trust-canary-cut-chain") && r.set.seq() < stored_seq;
     Mirrors { replay: r, source, good_len, cut }
+}
+
+/// May records be missing from the replayed chain that no floor tells of? A mirror that could not be read and no record
+/// from the other, or floors nobody could read beside a mirror that failed or stops early.
+/// **Canary:** `trust-canary-unreadable-absent` takes an unreadable mirror for a missing one.
+pub fn unproven<const N: usize>(m: &Mirrors<N>, unreadable: bool, floors_known: bool) -> bool {
+    ROTATION
+        && !cfg!(feature = "trust-canary-unreadable-absent")
+        && ((unreadable && m.replay.set.seq() == 0) || (!floors_known && (unreadable || m.replay.stopped.is_some())))
 }
 
 /// Replay both mirrors against BOOTMETA's floors `stored` and the hardware's `held` (update key epoch, module key
@@ -158,6 +167,74 @@ pub fn persist_plan<const N: usize>(m: &Mirrors<N>, rec_len: usize) -> Option<us
     chain_has_room(m.good_len, rec_len).then(|| if cfg!(feature = "trust-canary-truncating-persist") { m.source } else { 1 - m.source })
 }
 
+/// The two mirrors on the volume, by index.
+pub trait MirrorFiles {
+    /// Replace mirror `i` durably.
+    fn write(&mut self, i: usize, bytes: &[u8]) -> bool;
+    /// Write `rec` durably at byte `at` of mirror `i`, leaving what is before it.
+    fn append(&mut self, i: usize, at: usize, rec: &[u8]) -> bool;
+    /// Fill `out` from mirror `i`: the length read.
+    fn read(&mut self, i: usize, out: &mut [u8]) -> Option<usize>;
+}
+
+/// Does the record only take trust away? Then it is worth having in one mirror when the other cannot be written.
+pub fn takes_trust_away(op: u8) -> bool {
+    matches!(Op::from_u8(op), Some(Op::Revoke | Op::Raise))
+}
+
+/// Extend the chain `m` replayed from `chain` with the record `rec` of operation `op`, in both mirrors one after the other:
+/// first the one not kept, and the kept one only after the first was read back whole, so a cut at any byte leaves one that
+/// verifies. `Ok(false)` when one mirror only holds the record.
+/// When the mirror not kept cannot be written, a record that takes trust away is appended to the kept one: a cut there
+/// leaves a partial tail, which a replay drops. A record that adds trust is refused.
+/// **Canaries:** `trust-canary-one-mirror` stops after the first, `trust-canary-mirror-unread` does not read it back,
+/// `trust-canary-lone-mirror-refuses` appends nothing, `trust-canary-lone-mirror-adds` appends every record.
+pub fn persist_mirrors<const N: usize>(
+    chain: &mut [[u8; CHAIN_MAX]; 2],
+    m: &Mirrors<N>,
+    rec: &[u8],
+    op: u8,
+    files: &mut impl MirrorFiles,
+) -> Result<bool, Refusal> {
+    let first = persist_plan(m, rec.len()).ok_or(Refusal::Storage)?;
+    let (n, len) = (m.good_len, m.good_len + rec.len());
+    if first != m.source {
+        let (a, b) = chain.split_at_mut(1);
+        let (kept, new) = if m.source == 0 { (&a[0], &mut b[0]) } else { (&b[0], &mut a[0]) };
+        new[..n].copy_from_slice(&kept[..n]);
+    }
+    chain[first][n..len].copy_from_slice(rec);
+    let second = 1 - first;
+    if files.write(first, &chain[first][..len])
+        && (reads_back(files, first, chain, second, len) || cfg!(feature = "trust-canary-mirror-unread"))
+    {
+        return Ok(!cfg!(feature = "trust-canary-one-mirror") && files.write(second, &chain[first][..len]));
+    }
+    let alone = takes_trust_away(op) || cfg!(feature = "trust-canary-lone-mirror-adds");
+    if alone && !cfg!(feature = "trust-canary-lone-mirror-refuses") && files.append(second, n, rec)
+        && reads_back(files, second, chain, second, len)
+    {
+        return Ok(false);
+    }
+    Err(Refusal::Storage)
+}
+
+/// Does mirror `i` start with the first `len` bytes both buffers should hold? It is read into `chain[spare]`.
+fn reads_back(files: &mut impl MirrorFiles, i: usize, chain: &mut [[u8; CHAIN_MAX]; 2], spare: usize, len: usize) -> bool {
+    let read = files.read(i, &mut chain[spare]);
+    read.is_some_and(|n| n >= len) && chain[0][..len] == chain[1][..len]
+}
+
+/// The mirror to write again at boot, with the good bytes of the kept one: a cut or a bad sector left it without them.
+/// None while the chain is not whole, or while the other mirror could not be read and may hold more than this one.
+/// **Canary:** `trust-canary-mirror-left-behind` names none.
+pub fn mirror_behind<const N: usize>(m: &Mirrors<N>, files: [&[u8]; 2], unreadable: bool, floors_known: bool) -> Option<usize> {
+    let whole = ROTATION && !m.cut && m.replay.stopped.is_none() && m.replay.set.seq() != 0;
+    let other = 1 - m.source;
+    let behind = !files[other].starts_with(&files[m.source][..m.good_len]);
+    (whole && behind && !unreadable && floors_known && !cfg!(feature = "trust-canary-mirror-left-behind")).then_some(other)
+}
+
 /// Hold raise-only `(min_key_epoch, min_key_seq)` at replay to protect provisioned chains.
 /// Canary: `trust-canary-load-floors` holds nothing.
 pub fn floors_to_hold<const N: usize>(set: &KeySet<N>) -> (u32, u32) {
@@ -177,24 +254,31 @@ pub struct RecoveryRule<'a> {
 
 /// Decision-record bit for a key retirement admitted without a recovery signature.
 pub const RECOVERY_UNCHECKED: u64 = 0x100;
+/// Decision-record bit for a chain that is in one mirror only: with `op` 0 as a boot found it, else after that record.
+pub const ONE_MIRROR: u64 = 0x200;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Judged {
     pub outcome: Outcome,
     /// The record retired a key and was admitted without a verifiable recovery signature.
     pub recovery_unchecked: bool,
+    /// One mirror of the chain is lost or cannot be written.
+    pub one_mirror: bool,
 }
 
 impl Judged {
     pub const fn plain(outcome: Outcome) -> Self {
-        Judged { outcome, recovery_unchecked: false }
+        Judged { outcome, recovery_unchecked: false, one_mirror: false }
     }
 
-    /// The decision record's three numbers, with [`RECOVERY_UNCHECKED`] carried in `op`.
+    /// The decision record's three numbers, with [`RECOVERY_UNCHECKED`] and [`ONE_MIRROR`] carried in `op`.
     pub fn numbers(&self) -> [u64; 3] {
         let mut n = self.outcome.numbers();
         if self.recovery_unchecked {
             n[0] |= RECOVERY_UNCHECKED;
+        }
+        if self.one_mirror {
+            n[0] |= ONE_MIRROR;
         }
         n
     }
@@ -212,7 +296,7 @@ impl<'a> RecoveryRule<'a> {
     /// Canary `trust-canary-unchecked-unrecorded` drops its unchecked mark.
     pub fn judged(&self, o: Outcome) -> Judged {
         let unchecked = self.pending.replace(false) && o.result.is_ok();
-        Judged { outcome: o, recovery_unchecked: unchecked && !cfg!(feature = "trust-canary-unchecked-unrecorded") }
+        Judged { outcome: o, recovery_unchecked: unchecked && !cfg!(feature = "trust-canary-unchecked-unrecorded"), one_mirror: false }
     }
 
     /// True once a retirement was admitted without a verifiable recovery signature.

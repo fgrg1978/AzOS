@@ -67,7 +67,8 @@ impl Stop {
 
 // The count changes only when a word enters or leaves `counted`. Exit seals the word, so a stop recorded after that is not counted. A reused slot replaces a stale word, never stacks it.
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use crate::tally::Tally;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 const ACCT_COUNTED: u64 = 1 << 32;
 const ACCT_SEALED: u64 = 2 << 32;
@@ -87,37 +88,36 @@ const fn is_counted(w: u64) -> bool {
 }
 
 /// Count unless this TID is already counted or sealed. A previous TID's `counted` word is taken over and the count stays. Returns whether `pending` went up.
-pub fn forced_count(word: &AtomicU64, pending: &AtomicU32, tid: u32) -> bool {
+pub fn forced_count(word: &AtomicU64, pending: &impl Tally, tid: u32) -> bool {
     let want = counted(tid);
     let mut cur = word.load(Ordering::Acquire);
-    loop {
+    pending.up();
+    let fresh = loop {
         if cur == want || cur == sealed(tid) {
-            return false;
+            break false;
         }
         match word.compare_exchange_weak(cur, want, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => {
-                if is_counted(cur) {
-                    return false;
-                }
-                pending.fetch_add(1, Ordering::AcqRel);
-                return true;
-            }
+            Ok(_) => break !is_counted(cur),
             Err(now) => cur = now,
         }
+    };
+    if !fresh {
+        pending.down();
     }
+    fresh
 }
 
 /// Returns whether `pending` went down.
-pub fn forced_uncount(word: &AtomicU64, pending: &AtomicU32, tid: u32) -> bool {
+pub fn forced_uncount(word: &AtomicU64, pending: &impl Tally, tid: u32) -> bool {
     if word.compare_exchange(counted(tid), ACCT_NONE, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-        pending.fetch_sub(1, Ordering::AcqRel);
+        pending.down();
         return true;
     }
     false
 }
 
 /// Settle what the slot has counted. No later stop for `tid` is counted.
-pub fn forced_seal(word: &AtomicU64, pending: &AtomicU32, tid: u32) {
+pub fn forced_seal(word: &AtomicU64, pending: &impl Tally, tid: u32) {
     #[cfg(feature = "forced-seal-skip-canary")]
     {
         let _ = forced_uncount(word, pending, tid);
@@ -125,13 +125,36 @@ pub fn forced_seal(word: &AtomicU64, pending: &AtomicU32, tid: u32) {
     }
     #[cfg(not(feature = "forced-seal-skip-canary"))]
     if is_counted(word.swap(sealed(tid), Ordering::AcqRel)) {
-        pending.fetch_sub(1, Ordering::AcqRel);
+        pending.down();
+    }
+}
+
+/// The stops of a slot's task asked by anyone but an exec of its own process: TID high, [`Stop`] word low, 0 none. Written under the slot's donation lock.
+pub fn asked_add(word: &AtomicU64, tid: u32, new: Stop) {
+    let merged = Stop::merge(asked_by(word.load(Ordering::Acquire), tid), new);
+    word.store((tid as u64) << 32 | merged.encode() as u64, Ordering::Release);
+}
+
+fn asked_by(w: u64, tid: u32) -> Option<Stop> {
+    if (w >> 32) as u32 == tid { Stop::decode(w as u32) } else { None }
+}
+
+/// The stop that follows a process when its leader (`lead`) hands it to the exec'ing thread (`by`): what was asked of either. The leader's own stop word also holds the exec's stop of it, which must not end the new image.
+pub fn asked_carry(leader: &AtomicU64, lead: u32, thread: &AtomicU64, by: u32) -> Option<Stop> {
+    let of = |word: &AtomicU64, tid| asked_by(word.swap(0, Ordering::AcqRel), tid);
+    let (a, b) = (of(leader, lead), of(thread, by));
+    if cfg!(feature = "exec-stop-dropped-canary") {
+        return None;
+    }
+    match b {
+        Some(b) => Some(Stop::merge(a, b)),
+        None => a,
     }
 }
 
 /// The slot is going to another task. Settle whatever it holds.
-pub fn forced_clear(word: &AtomicU64, pending: &AtomicU32) {
+pub fn forced_clear(word: &AtomicU64, pending: &impl Tally) {
     if is_counted(word.swap(ACCT_NONE, Ordering::AcqRel)) {
-        pending.fetch_sub(1, Ordering::AcqRel);
+        pending.down();
     }
 }

@@ -3,3 +3,4 @@
 # Paths of the lints of this area (tools/lint/lint_select.py): label, TAB, globs.
 ota sender self-test	crates/core/ota/** tools/image/ota_delta.py tools/sign/sign_ota.py
 ota epoch cap	tools/sign/** crates/drivers/tpm/**
+pkgd recipe	tools/lint/pkgd_recipe_lint.py crates/core/topology/** mk/images.mk mk/userspace.mk userspace/services/pkgd/Cargo.toml tests/host/pkg-tests/Cargo.toml

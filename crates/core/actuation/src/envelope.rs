@@ -19,7 +19,8 @@ const _: () = {
 };
 
 fn level(tid: u32, kind: u8) -> u8 {
-    let Some(topo) = azos_topology::get() else { return ENVELOPE_FULL };
+    // The boot writes and deletes before there is a topology: the kernel's own effects, held to no row.
+    let Some(topo) = azos_topology::peek() else { return ENVELOPE_FULL };
     let Some(row) = azos_sched::seed_row::row_of(azos_sched::group::proc_tid(tid)) else {
         return ENVELOPE_FULL;
     };

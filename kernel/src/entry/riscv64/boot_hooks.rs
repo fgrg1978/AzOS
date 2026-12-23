@@ -9,7 +9,7 @@ use azos_arch::FirmwareMemory;
 use azos_arch_api::isa::riscv64 as policy;
 
 /// The ISA name the scheduler smoke lines print.
-#[cfg(any(feature = "lat-smoke", feature = "sched-rt-smoke", feature = "sched-rt-util"))]
+#[cfg(any(feature = "lat-smoke", feature = "pifast-smoke", feature = "sched-rt-smoke", feature = "sched-rt-util"))]
 pub(crate) const ISA: &str = "riscv64";
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -96,8 +96,27 @@ pub fn kernel_cmdline(dtb_ptr: usize, out: &mut [u8]) -> Option<usize> {
     unsafe { azos_dtb::dtb_bootargs(dtb_ptr as *const u8, out) }
 }
 
+/// Does one hart's device-tree entry declare the baseline level and every `require`d extension? The kernel may be compiled with them,
+/// so a hart without one is never started: it could trap before any check of its own.
+fn has_required(i: &azos_dtb::DtbInfo) -> bool {
+    (!policy::LEVEL_NEEDS_FD || i.isa_f && i.isa_d)
+        && (!policy::LEVEL_NEEDS_V || i.isa_v)
+        && [(V_POLICY, i.isa_v), (policy::ZICBOZ, i.isa_zicboz), (policy::ZICBOM, i.isa_zicbom), (policy::SSTC, i.isa_sstc),
+            (policy::SVPBMT, i.isa_svpbmt), (policy::SVNAPOT, i.isa_svnapot), (policy::SVADU, i.isa_svadu),
+            (policy::ZBA, i.isa_zba), (policy::ZBB, i.isa_zbb), (policy::ZBS, i.isa_zbs), (policy::ZAWRS, i.isa_zawrs),
+            (policy::ZACAS, i.isa_zacas), (policy::ZIHINTPAUSE, i.isa_zihintpause), (policy::ZKR, i.isa_zkr), (policy::H, i.isa_h),
+            (policy::SSQOSID, i.isa_ssqosid), (policy::SSCOFPMF, i.isa_sscofpmf), (policy::ZICFISS, i.isa_zicfiss),
+            (policy::ZICFILP, i.isa_zicfilp)]
+            .iter().all(|&(p, has)| has || p != azos_arch_api::isa::ExtPolicy::Require)
+}
+
 #[inline(always)]
-pub fn firmware_table(hart_id: usize, dtb_ptr: usize, dt: Option<azos_dtb::DtbInfo>) -> Firmware {
+pub fn firmware_table(hart_id: usize, dtb_ptr: usize, mut dt: Option<azos_dtb::DtbInfo>) -> Firmware {
+    let dropped = match &mut dt {
+        // SAFETY: `info` is what `dtb_parse` returned for this tree.
+        Some(info) => unsafe { azos_dtb::dtb_drop_harts(dtb_ptr as *const u8, info, hart_id as u64, has_required) },
+        None => azos_dtb::DroppedHarts::NONE,
+    };
     match &dt {
         Some(info) => {
             let compat = azos_dtb::dtb_compatible_str(info);
@@ -113,7 +132,8 @@ pub fn firmware_table(hart_id: usize, dtb_ptr: usize, dt: Option<azos_dtb::DtbIn
         None if dtb_ptr != 0 => azos_records::kerr!("[DTB] Parse failed (invalid or unsupported FDT)"),
         None => {}
     }
-    let cpus = crate::boot::dtb_cpu_map(if dt.is_some() { dtb_ptr } else { 0 }, hart_id, |reg| reg as usize);
+    crate::entry::riscv64::smp::note_dropped_harts(dropped.regs());
+    let cpus = crate::boot::dtb_cpu_map(if dt.is_some() { dtb_ptr } else { 0 }, hart_id, dropped.regs(), |reg| reg as usize);
     Firmware { info: dt, cpus }
 }
 
@@ -417,6 +437,16 @@ pub fn kernel_line_enable(irq: u32) -> Option<u32> {
     Some(hart)
 }
 
+/// The message that raises identity `token` on `cpu`: its IMSIC file, where the identity is enabled first. The file it leaves keeps it
+/// enabled, for a message already on its way.
+#[cfg(feature = "nvme")]
+pub fn retarget_vector(_route: u32, _vec: u16, token: u32, cpu: u32) -> Option<Option<(u64, u32)>> {
+    if !azos_irq::irqchip::enable_irq(cpu, token) {
+        return None;
+    }
+    azos_irq::irqchip::msi_target_addr(cpu).map(|addr| Some((addr, token)))
+}
+
 pub fn kernel_line_release(irq: u32, hart: u32) {
     azos_irq::irqchip::release_wired(hart, irq);
 }
@@ -431,7 +461,17 @@ pub fn net_mmio_unmask(hart: usize, line: u32) {
 }
 
 #[inline(always)]
+pub fn console_line() -> bool {
+    crate::trap::Kernel::console_rx().1
+}
+
+/// The UART's interrupt: the same handler on every ISA, registered before the line is enabled.
 pub fn console_irq(hart_id: usize, _dtb_ptr: usize) {
+    if !crate::boot::line_handlers::bind(
+        azos_console::uart::console_irq(), crate::boot::line_handlers::console, azos_irq::desc::THREADABLE)
+    {
+        return;
+    }
     if let Some(cfg) = azos_irq::irqchip::wire_aia_source(
         azos_console::uart::console_irq(), hart_id as u32)
     {
@@ -443,7 +483,7 @@ pub fn console_irq(hart_id: usize, _dtb_ptr: usize) {
     azos_console::uart::set_rx_wake_wired();
     kprintln!("[IRQ] UART IRQ enabled (ring buffer RX)");
     azos_console::uart::enable_tx_irq();
-    crate::irq_thread::register(azos_console::uart::console_irq());
+    crate::irq_thread::register(azos_console::uart::console_irq(), azos_topology::IrqLineClass::Console);
 }
 
 /// `scounteren.TM` lets U-mode read the counter. `vdso-force-syscall` keeps the trap.
@@ -452,20 +492,14 @@ pub fn timebase_hz() -> u64 {
     azos_time::TIMER_FREQ
 }
 
-/// An IMSIC file is enabled by CSR, and only from its own hart.
+/// An IMSIC file is enabled by CSR from its own hart: another hart asks through the mailbox and an IPI.
 #[inline(always)]
 pub fn msi_hooks() -> azos_arch_api::MsiHooks {
     azos_arch_api::MsiHooks {
         supported: || azos_irq::irqchip::is_aia() && crate::boot::dma::ring3_msi_allowed(),
         alloc: azos_irq::irqchip::user_msi_alloc,
         free: azos_irq::irqchip::user_msi_free,
-        enable: |id, hart| {
-            if hart as usize != azos_arch::Cpu::hart_id(&azos_arch::ARCH) {
-                return false;
-            }
-            azos_arch::irq::imsic::enable(id);
-            true
-        },
+        enable: azos_irq::irqchip::user_msi_enable,
         message: |id, hart, _rid| {
             azos_irq::irqchip::msi_target_addr(hart).map(|a| (a, id))
         },
@@ -514,6 +548,15 @@ pub fn arch_enter_scheduler(hart_id: usize) -> ! {
 
     azos_sched::start()
 }
+
+/// No legacy port pair: without an ECAM window every function reads as absent.
+#[cfg(feature = "pci")]
+pub fn pci_port_read32(_bus: u8, _device: u8, _function: u8, _offset: u16) -> u32 {
+    u32::MAX
+}
+
+#[cfg(feature = "pci")]
+pub fn pci_port_write32(_bus: u8, _device: u8, _function: u8, _offset: u16, _val: u32) {}
 
 /// Before the `.data.ro_after_init` seal. The hook is a set-once `azos_common::ro_hook!`.
 pub fn install_resume() {

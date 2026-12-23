@@ -27,20 +27,25 @@ cycle, which `Documentation/capabilities.md` states. This model is still per-slo
 `crates/core/caps/src/objref.rs:146-154`) DOES wrap, and its wrap revokes
 every capability of that kind across every task's table at once. That
 pool-wide behaviour has no counterpart here and would need a second
-model. No TLC run against this file is recorded past 2026-05-14 (any
-older recorded result describes the OLD, wrapping version of this spec);
-check the gate row in `tools/gate/ci_check.sh` before trusting any run date.
+model.
+
+Mutant selects one injected defect; every cap_table_mut_*.cfg must be rejected
+for the invariant on its `expect:` line.
 *)
 
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 
 CONSTANTS NumSlots,    \* total slots, e.g. 4 for fast model-check
           MaxGen,      \* maximum representable generation, e.g. 3
-          NumOps       \* bound on operations to explore, e.g. 8
+          NumOps,      \* bound on operations to explore, e.g. 8
+          Mutant
+
+Mutants == {"none", "wrap-at-max", "grant-past-max", "retired-granted", "check-ignores-generation"}
 
 ASSUME /\ NumSlots \in Nat /\ NumSlots > 0
        /\ MaxGen \in Nat /\ MaxGen > 0
        /\ NumOps \in Nat /\ NumOps > 0
+       /\ Mutant \in Mutants
 
 VARIABLES
     slots,             \* function: slot -> [occupied: BOOL, gen: Nat, retired: BOOL]
@@ -72,12 +77,13 @@ Grant ==
     /\ CanGrant
     /\ LET s == PickFree
            prev == slots[s].gen
-       IN IF prev >= MaxGen
-          THEN /\ slots' = [slots EXCEPT ![s] = [occupied |-> FALSE, gen |-> prev, retired |-> TRUE]]
-               /\ handles' = handles
+           granted == Mutant = "retired-granted"
+       IN IF prev >= MaxGen /\ Mutant \notin {"wrap-at-max", "grant-past-max"}
+          THEN /\ slots' = [slots EXCEPT ![s] = [occupied |-> granted, gen |-> prev, retired |-> TRUE]]
+               /\ handles' = IF granted THEN handles \cup {[slot |-> s, gen |-> prev]} ELSE handles
                /\ revoked' = revoked
                /\ opCount' = opCount + 1
-          ELSE LET next == prev + 1
+          ELSE LET next == IF Mutant = "wrap-at-max" /\ prev >= MaxGen THEN 1 ELSE prev + 1
                IN /\ slots' = [slots EXCEPT ![s] = [occupied |-> TRUE, gen |-> next, retired |-> FALSE]]
                   /\ handles' = handles \cup {[slot |-> s, gen |-> next]}
                   /\ revoked' = revoked
@@ -104,13 +110,12 @@ Spec == Init /\ [][Next]_vars
 \* Invariants
 \* ───────────────────────────────────────────────────────────────────────
 
-\* INV-A: A handle is "valid" iff its generation matches the slot's
-\* current generation AND the slot is occupied AND it has not been
-\* explicitly revoked at this generation.
+\* INV-A: a handle is valid iff its slot is occupied at the handle's
+\* generation. The table keeps no list of revoked handles, so the check does
+\* not consult `revoked`: `RevokedNeverValid` would hold by definition.
 ValidHandle(h) ==
     /\ slots[h.slot].occupied
-    /\ slots[h.slot].gen = h.gen
-    /\ h \notin revoked
+    /\ slots[h.slot].gen = h.gen \/ Mutant = "check-ignores-generation"
 
 \* INV-B: At most one valid handle per slot (since granting bumps the gen
 \* and we don't dup in this model).

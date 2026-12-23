@@ -10,6 +10,7 @@ description = "Host-side tests for QUIC in ring 3 (userspace/lib/quic): the cryp
 canary-rsa-keys = ["azos_quic/canary-rsa-keys"]
 canary-flat-space = ["azos_quic/canary-flat-space"]
 canary-nist = ["azos_quic/canary-nist"]
+canary-pq-groups = ["azos_quic/canary-pq-groups"]
 
 # Run with:  cd tests/host/quic-tests && cargo test --release
 # Resolves crates.io through ../../../third_party/vendor (.cargo/config.toml): offline, locked.

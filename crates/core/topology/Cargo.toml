@@ -29,6 +29,11 @@ azos_devif = { workspace = true, optional = true }
 azos-config = { path = "../azos-config" }
 
 [features]
+# The kernel and host tools that construct a topology need the table of linked programs.
+# A program using the signed topology parser is built before that table exists.
+builtin-images = []
+board-image = []
+image-budget-canary = []
 # Canaries of the partition step (tests/host/topology-tests `partition_admit`):
 # a row is recorded isolated whatever the hardware; the refusal under
 # QOS_PARTITION_REFUSE is skipped.
@@ -44,6 +49,22 @@ topo-minor-exact-canary = []
 topo-minor-unmarked-canary = []
 topo-opt-nonscalar-canary = []
 topo-reserved-canary = []
+topo-image-dotdot-canary = []
+issuer-accept-canary = []
+deferred-any-filler-canary = []
+deferred-static-canary = []
+missing-image-silent-canary = []
+deferred-required-canary = []
+rollback-wakes-canary = []
+missing-optional-holds-boot-canary = []
+required-deferred-admitted-canary = []
+fill-envelope-canary = []
+fill-no-undo-canary = []
+# The capDL-shaped view leaves out the last row (topology-tests `capdl_view_lists_every_cap` must FAIL).
+capdl-skip-row-canary = []
+topo-edge-deadline-ignored-canary = []
+# `Minor::read_by` accepts every file: a key of a newer minor is read from an older file.
+topo-minor-registry-canary = []
 # A wake set is only its root's direct calls: the servers of its servers stay
 # frozen (topology-tests `wake_closure_*` must FAIL).
 wake-closure-canary = []
@@ -56,9 +77,15 @@ lx-usb-region-canary = ["foreign-drivers-lx"]
 irq-inline-runs-rt-canary = []
 irq-inline-unrecorded-canary = []
 irq-book-skipped-canary = []
+# Every class of kernel line goes to the shared interrupt thread, whatever its `[irq_thread.CLASS]` row says.
+irq-thread-shared-canary = []
 topo-same-lax-canary = []
 # Host canary (tests/host/topology-tests): `receives_dir` never reaches the row.
 receives-dir-skipped-canary = []
+# Host canary (tests/host/topology-tests): a swap row may name any volume row.
+swap-volume-kind-canary = []
+# Host canary (topology-tests `swap_grants`): a swap grant may name a row that has no volume.
+swap-grant-any-row-canary = []
 # Host canaries (tests/host/topology-tests `lazy_rows`): a row is made lazy without the check; the
 # once-only endpoint list is empty.
 lazy-unchecked-canary = []
@@ -98,6 +125,8 @@ update-canary-release-key = []
 # Gate canary, never in a real build: boot admission ignores `RT_DL_CAP_PCT`
 # and admits a CPU to full density (`boot_admission_stops_at_the_dl_cap`).
 rt-dl-cap-canary = []
+# Host canary: a row without a profile in an EDF class is admitted (`unprofiled_edf_row_is_refused` must go red).
+edf-noprofile-canary = []
 # The lx driver environment's rows (Kconfig FOREIGN_DRIVERS_LX, through the
 # syscall crate's `lx-loader`): the `lx_class` key, the field and the allowlist
 # of what such a row may hold. Off, the key is refused (`ForeignDriversOff`).
@@ -150,7 +179,7 @@ energy-fake-balanced = ["energy-fake-model"]
 # Embed `tools/keys/test_pub.bin` as `TRUSTED_PUBKEY` when
 # `TOPOLOGY_PUBKEY_PATH` is not set (see `build.rs`). Without either, the build
 # fails: a production build names its key, a dev/test build says it is one.
-# `kernel/Cargo.toml` wires it to `qemu` and to nothing else; the host test
+# `kernel/Cargo.toml` wires it to `qemu-dev-keys` and to nothing else; the host test
 # crates and the QEMU build of the ML service turn it on themselves.
 dev-key = []
 # The host emitter (`tests/host/topology-tests/src/bin/topo_emit.rs`) writes,
@@ -180,7 +209,7 @@ usb-port-ignored-canary = []
 # Host canary, never in a real build: the default topology carries no `[usb.*]` row.
 usb-default-rows-canary = []
 # Boot row `compmgr up` (tools/gate/compmgr_up_row.py), never in a real build: the manager's budget is the
-# old fixed 32 pages, which cannot hold its image and the components view.
+# one topology page, too short even for the stack and root table.
 compmgr-budget-canary = []
 # Gate row `usb: unadmitted stick is refused`, never in a real build: the development
 # topology ends its `[usb.*]` rows with a deny-all instead of an allow-all.
@@ -189,15 +218,27 @@ usb-deny-test = []
 # a real build: a row admitting mass-storage interfaces comes before the deny-all.
 usb-listed-test = []
 topo-replay-canary = []
+topo-floor-unreadable-canary = []
+# Host canary, never in a real build: every row started at boot holds its confirmation, not only the required ones.
+boot-required-any-row-canary = []
+# Host canary, never in a real build: a required row counts the moment it runs, a crash loop included.
+boot-steady-canary = []
+# Boot row `topology: floor waits for boot-good`, never in a real build: the counter floor rises at admission.
+topo-floor-early-canary = []
+# A refused boot-good mark raises the admitted floors anyway (`floors::Floors::on_boot_mark`).
+floor-refused-commit-canary = []
 emit-target-riscv64 = []
 emit-target-aarch64 = []
 emit-target-x86_64 = []
+# The rows of an `emit-target-*` for a host tool that judges them and signs nothing (tools/lint/check_neverallow.py): it
+# may stand in for a program that is not built. The emitter refuses it.
+verdict-only = []
 # Declare `pwm.0` and `gpio.0` — motor 0's duty channel and one of its
 # direction pins — in the default topology, so a ring-3 task HOLDS the
 # capability the kernel's actuation guards must refuse. Without the grant a
 # deleted guard is indistinguishable from a missing capability, so the QEMU
 # scenario that asserts the refusal needs this on. Nothing on a robot does:
-# `kernel/Cargo.toml` wires it to `qemu` and to nothing else.
+# `kernel/Cargo.toml` wires it to `qemu-demo-grants` and to nothing else.
 cap-refusal-canary = []
 # Grant the autorun row `block.part.1` read/write. Only the gate
 # row that boots the partitioned image turns it on (`kernel/Cargo.toml`
@@ -215,18 +256,18 @@ disk-part-row = []
 # this on; one that does not never holds the capability, so there is nothing
 # for a bug in the guards to reach.
 #
-# Wired to `qemu` in `kernel/Cargo.toml`, because the gate's scenarios are
+# Wired to `qemu-dev-scenarios` in `kernel/Cargo.toml`, because the gate's scenarios are
 # actuation scenarios. NOT wired to `vf2`/`k1`: those name a BOARD, and a board
 # is not a domain — a VF2 running something that does not move should not boot
 # holding motor capabilities.
 profile-actuation = []
 # The two DEMO endpoints and their server rows. Test scaffolding for
 # And nothing a robot runs — a board topology must declare
-# zero `Endpoint` rows, so they hang off `qemu` exactly as
+# zero `Endpoint` rows, so they hang off `qemu-demo-grants` exactly as
 # `cap-refusal-canary` does. See `builder.rs`.
 ipc-endpoint-canary = []
 # `start = true` on the BUZZDRV.ELF and INADRV.ELF
-# rows, so the component manager starts the two ring-3 drivers at boot. Wired to `qemu`
+# rows, so the component manager starts the two ring-3 drivers at boot. Wired to `qemu-dev-scenarios`
 # only: the images ship only on the QEMU drivers disks (`$AZOS_OUT/build/disk-drv.img`,
 # `$AZOS_OUT/build/disk-aarch64-drv.img`), so a QEMU boot starts them from those disks
 # alone. NOT wired to `vf2`/`k1`: no board starts a driver until the owner
@@ -278,6 +319,12 @@ neverallow-row-canary = []
 # admitted. Exactly the tests that expect a refusal must go red. Never in a
 # shipped build.
 neverallow-canary = []
+# Canary: the row a `[pressure_service]` names needs no reserve of its own.
+pressure-reserve-skipped-canary = []
+# Canary: `pressure-service-holds-only-its-list` finds nothing.
+pressure-grant-any-domain-canary = []
+# Canary: `Topology::pressure_victim` does not ask for the row's `victim.` grant.
+victim-grant-unchecked-canary = []
 # Canary: two rows may hold one msi.<k> slot while driving different devices.
 msi-slot-shared-canary = []
 # Canaries: an msi grant may carry TRANSFER or DUP; the always-on rules find nothing.
@@ -288,6 +335,10 @@ linux-innovation-neverallow-canary = []
 endpoint-transfer-canary = []
 # Host canary, never in a real build: any row may hold the kernel's record objects.
 record-objects-any-row-canary = []
+# Host canary, never in a real build: any row may hold the input regions.
+input-regions-any-row-canary = []
+# Host canary, never in a real build: an agent row needs no egress limit.
+agent-envelope-canary = []
 # Host canary, never in a real build: every row has the auditor role.
 auditor-role-any-row-canary = []
 # Canary: `neverallow_admission` asked for the always-on rules only checks no rule at all.
@@ -325,6 +376,15 @@ coreutil-grant-canary = []
 coreutil-write-canary = []
 # Canary: a `[login.NAME]` wider than the keystore's name field is admitted.
 login-name-width-canary = []
+# Canaries of `accounts.rs`: whoever names a known id gets that account; an erased entry stays; raising the
+# topology counter floor clears the accounts. Never in a real build.
+account-id-reuse-canary = []
+account-erase-skip-canary = []
+account-floor-wipe-canary = []
+# Canary: `get` before the install answers `None` and nobody is told. Never in a real build.
+topology-early-read-canary = []
+# Canary: the emitter does not say that a robot topology names no operator key. Never in a real build.
+topology-no-release-key-canary = []
 # Canary: `SSHD.ELF`'s row holds the right to start `COREUTIL.ELF` although Kconfig
 # SSHD_COREUTIL_EXEC is off, so an SSH login would hold the shell's write tree.
 # Never in a real build.
@@ -332,6 +392,18 @@ sshd-coreutil-canary = []
 # Canary: the rule that keeps the row of `SSHD.ELF` from starting with no
 # `[login.NAME]` row finds nothing. Never in a real build.
 sshd-open-canary = []
+# Canary: `bus-actuator-outside-actuation-row` finds nothing; the topology-tests row must turn red.
+# Never in a real build.
+bus-actuator-ignored-canary = []
+# Host canary, never in a real build: `period_us` is read as the actuator's key only, never as the real-time profile's.
+period-actuator-only-canary = []
+# Host canary, never in a real build: no `[device_allow.NAME]` row matches any function.
+device-allow-ignored-canary = []
+# Host canary, never in a real build: a `[device_allow.NAME]` row with no reason is accepted.
+device-allow-no-reason-canary = []
+# Host canaries, never in a real build: a signed early-floor mark is never honoured / is honoured where the build does not.
+early-floor-ignored-canary = []
+early-floor-always-canary = []
 # Canary: `EXT4D.ELF`'s row also holds the boot volume's partition; the
 # topology-tests authority row must turn red. Never in a real build.
 ext4d-grant-canary = []
@@ -362,13 +434,6 @@ linux-abi-caps-canary = ["linux-abi-test"]
 # Gate only: `abichild`'s row holds `/fat` read-write, so a ring-3 child's fault leaves its core file
 # (Kconfig CRASHDUMP_CORE_*) on the volume the gate reads back (rows `core file: a fault`).
 abichild-fat-row = []
-# The third-party BUSYBOX.ELF row (`make busybox`) and the
-# shell's grant to start it. Gate only.
-linux-busybox-test = ["linux-abi-test"]
-# Gate row: `BUSYBOX.ELF`'s row also holds `/fat` and the grant to
-# `execve` `LXHELLO.ELF` (whose row does not hold `/fat`). Never in a real
-# build.
-linux-exec-row-test = ["linux-busybox-test"]
 # The gate's `LXTHR.ELF` row (`make lxthreads`) and the
 # shell's launch grant for it.
 linux-threads-test = ["linux-abi-test"]

@@ -18,42 +18,75 @@ pub(super) const INVOKE_ABI: &str = include_str!("../../../../../crates/core/abi
 pub(super) const LIBSYS: &[&str] = &[
     include_str!("../../../../../crates/core/libsys/src/lib.rs"),
     include_str!("../../../../../crates/core/libsys/src/pure.rs"),
+    include_str!("../../../../../crates/core/rt-core/src/trap.rs"),
+    include_str!("../../../../../crates/core/libsys/src/task_page.rs"),
+    // The foreign-ABI calls (`azos_lx_sys::NAME(..)`), followed as libsys's own.
+    include_str!("../../../../../userspace/lib/lx-sys/src/lib.rs"),
 ];
 /// The typed calls (`sys::MODULE::NAME(..)`): free functions whose bodies
 /// name their `SYS_*` and op constants, so the scanner follows them as it
 /// follows the root's, keyed `MODULE::NAME`.
 pub(super) const LIBSYS_MODULES: &[(&str, &str)] = &[
+    ("startup", include_str!("../../../../../crates/core/rt-core/src/startup.rs")),
     ("caps", include_str!("../../../../../crates/core/libsys/src/caps.rs")),
     ("device", include_str!("../../../../../crates/core/libsys/src/device.rs")),
     ("domain", include_str!("../../../../../crates/core/libsys/src/domain.rs")),
+    ("futex", include_str!("../../../../../crates/core/rt-core/src/futex.rs")),
     ("ipc", include_str!("../../../../../crates/core/libsys/src/ipc.rs")),
     ("fs", include_str!("../../../../../crates/core/libsys/src/fs.rs")),
     ("mem", include_str!("../../../../../crates/core/libsys/src/mem.rs")),
+    ("net", include_str!("../../../../../crates/core/libsys/src/net.rs")),
     ("pi", include_str!("../../../../../crates/core/libsys/src/pi.rs")),
-    ("posix", include_str!("../../../../../crates/core/libsys/src/posix.rs")),
+    // The POSIX compatibility crate (`azos_posix_compat::NAME(..)`), keyed `posix::NAME`.
+    ("posix", include_str!("../../../../../userspace/lib/posix-compat/src/lib.rs")),
     ("port", include_str!("../../../../../crates/core/libsys/src/port.rs")),
     ("ring", include_str!("../../../../../crates/core/libsys/src/ring.rs")),
     ("roles", include_str!("../../../../../crates/core/libsys/src/roles.rs")),
     ("sched", include_str!("../../../../../crates/core/libsys/src/sched.rs")),
+    ("swap", include_str!("../../../../../crates/core/libsys/src/swap.rs")),
     ("thread", include_str!("../../../../../crates/core/libsys/src/thread.rs")),
     ("time", include_str!("../../../../../crates/core/libsys/src/time.rs")),
 ];
-/// The module prefixes a program calls typed functions under: the ones
-/// above, and the families still to come. A call under one of these whose
-/// function libsys does not define fails the derivation.
-pub(super) const TYPED_MODULES: &[&str] = &["caps", "device", "domain", "ipc", "mem", "pi", "port", "ring", "roles", "sched", "thread", "time", "fs", "net", "posix"];
-/// Module paths a program may name in a `use sys::..` list: the typed
-/// modules (for their types) and the re-exported ABI modules.
+/// Modules with issuing code. Most are followed through LIBSYS_MODULES;
+/// dev, pipe, rand and utest have explicit reach. The private lock and
+/// rv32 modules expose their API at the root.
+pub(super) const TYPED_MODULES: &[&str] = &[
+    "caps", "dev", "device", "domain", "fs", "futex", "ipc", "lock", "mem", "net", "pi", "pipe",
+    "port", "posix", "rand", "ring", "roles", "rv32", "sched", "swap", "thread", "time", "utest",
+];
+pub(super) const NON_ISSUING_MODULES: &[&str] = &[
+    "call_error", "families", "foreign_abi", "hwcap", "invoke_abi", "ipc_msg_abi", "power",
+    "pure", "record", "rights", "spawn", "task_page", "targets", "trace", "trace_abi", "ty",
+];
+// A path can continue through an associated item of a root type.
+pub(super) const ROOT_TYPE_PATHS: &[&str] = &[
+    "BytesProducer", "Cap", "CapPerms", "CapRef", "Claim", "ClockId", "Lock", "MapFlags", "Move", "MsgDesc", "OpenFlags", "NodeKind",
+    "Prot", "Publish", "RingSleep", "RingStats", "Role", "ServedError", "SockAddr", "SocketKind",
+    "SpawnReq", "Status", "StopReason",
+];
 pub(super) fn is_libsys_module(id: &str) -> bool {
-    TYPED_MODULES.contains(&id) || id == "targets" || id == "call_error"
+    (TYPED_MODULES.contains(&id) && id != "posix") || NON_ISSUING_MODULES.contains(&id)
 }
+
+// Draw::rekey looks up the Entropy endpoint and calls entropy_read.
+// init only consumes the startup slot and reads the vDSO.
+pub(super) struct RandReach {
+    pub syscalls: &'static [&'static str],
+    pub ifaces: &'static [u16],
+}
+const REKEY: RandReach = RandReach {
+    syscalls: &["SYS_CAP_INFO", "SYS_IPC_CALL"],
+    ifaces: &[azos_devif::key::ENTROPY],
+};
+pub(super) const RAND_REACH: &[(&str, RandReach)] = &[
+    ("fill", REKEY), ("fill_any", REKEY), ("init", RandReach { syscalls: &[], ifaces: &[] }),
+];
 /// Does the typed function `module::name` hand back a handle (a `Cap<T>`,
 /// or a value that holds one: a `Spawned`, a `Ring`, an `IoPorts`, a
-/// `NicRings`)? Its holder closes it on drop.
-pub(super) fn typed_returns_cap(module: &str, name: &str) -> bool {
-    let ret = typed_return(module, name);
+/// `NicRings`, an `IrqBinding`)? Its holder closes it on drop.
+pub(super) fn typed_returns_cap(ret: &str) -> bool {
     ret.contains("Cap<")
-        || ["Spawned", "Result<Ring,", "Result<IoPorts,", "Result<NicRings,"].iter().any(|h| ret.contains(h))
+        || ["Spawned", "Result<Ring,", "Result<IoPorts,", "Result<NicRings,", "Result<IrqBinding,"].iter().any(|h| ret.contains(h))
 }
 /// The return type of the typed function `module::name`, as written.
 pub(super) fn typed_return(module: &str, name: &str) -> String {
@@ -91,6 +124,8 @@ pub(super) const STDRT: &[&str] = &[
     include_str!("../../../../../crates/core/stdrt/src/sys.rs"),
     include_str!("../../../../../crates/core/stdrt/src/thread.rs"),
     include_str!("../../../../../crates/core/stdrt/src/time.rs"),
+    include_str!("../../../../../crates/core/rt-core/src/futex.rs"),
+    include_str!("../../../../../crates/core/rt-core/src/trap.rs"),
 ];
 /// The std port's socket layer (`crates/core/stdrt/src/net.rs`): reachable
 /// from a std program that names `std::net`, and from no other (a program
@@ -100,6 +135,14 @@ pub(super) const STDRT_NET: &[&str] = &[include_str!("../../../../../crates/core
 /// std program that names `std::fs`, and from no other (a program that
 /// touches no file is not granted the mutating file ops).
 pub(super) const STDRT_FS: &[&str] = &[include_str!("../../../../../crates/core/stdrt/src/fs.rs")];
+/// What `std::process::id` reaches (`crates/core/stdrt/src/identity.rs`): from a std program that names it, and from no
+/// other.
+pub(super) const STDRT_ID: &[&str] = &[include_str!("../../../../../crates/core/stdrt/src/identity.rs")];
+/// What `std::process::Command` and its child reach (`crates/core/stdrt/src/native/process.rs`), through the typed calls it
+/// compiles from libsys: from a std program that names it, and from no other. A child's own directory is `NODE_SUBDIR`.
+pub(super) const STD_PROCESS: &[&str] = &["domain::launch_for", "domain::spawn", "domain::wait", "domain::stop"];
+/// The images a test starts with pipes for streams and the shell does not: they carry `PIPE_STAGE_REACH` like its stages.
+pub(super) const PIPE_CHILDREN: &[&str] = &["ABICHILD.ELF"];
 /// The device-interface clients (`sys::dev::NAME(..)`): methods on the
 /// generated stubs, which this scanner does not follow, so what each
 /// public function issues is written out here and held to the source by
@@ -160,15 +203,14 @@ pub(super) const PIPE_REACH: &[(&str, &[&str])] = &[
     ("create", &["SYS_MO_CREATE", "SYS_MO_MAP", "SYS_MO_UNMAP"]),
     // A region received: its size read, mapped; unmapped when it is no pipe.
     ("adopt", &["MEMOBJ_ACQUIRE", "SYS_MO_MAP", "SYS_MO_UNMAP"]),
-    ("adopt_startup", &["MEMOBJ_ACQUIRE", "SYS_MO_MAP", "SYS_MO_UNMAP"]),
+    ("adopt_role", &["MEMOBJ_ACQUIRE", "SYS_MO_MAP", "SYS_MO_UNMAP"]),
     // Data moves in memory; a side sleeps on the ring's event word and the
-    // other wakes it, and a lock word records the caller's process id.
-    ("read", &["SYS_FUTEX_WAIT", "SYS_FUTEX_WAKE", "SYS_GETPID"]),
-    ("write", &["SYS_FUTEX_WAIT", "SYS_FUTEX_WAKE", "SYS_GETPID"]),
-    ("try_read", &["SYS_FUTEX_WAIT", "SYS_FUTEX_WAKE", "SYS_GETPID"]),
-    ("try_write", &["SYS_FUTEX_WAIT", "SYS_FUTEX_WAKE", "SYS_GETPID"]),
+    // other wakes it, and a lock word records the caller's Domain by its label.
+    ("read", &["SYS_FUTEX_WAIT", "SYS_FUTEX_WAKE", "DOMAIN_LABEL"]),
+    ("write", &["SYS_FUTEX_WAIT", "SYS_FUTEX_WAKE", "DOMAIN_LABEL"]),
+    ("try_read", &["SYS_FUTEX_WAIT", "SYS_FUTEX_WAKE", "DOMAIN_LABEL"]),
+    ("try_write", &["SYS_FUTEX_WAIT", "SYS_FUTEX_WAKE", "DOMAIN_LABEL"]),
     ("ready", &[]),
-    ("end_of", &[]),
     // The last close of an end gives it up to the kernel (which wakes the
     // peer); both closed release the region.
     ("close", &["MEMOBJ_END_DROP", "SYS_MO_UNMAP"]),
@@ -211,7 +253,7 @@ pub(super) fn pipe_stages() -> Vec<String> {
     out
 }
 pub(super) const PIPE_STAGE_REACH: &[&str] = &[
-    "SYS_MO_MAP", "SYS_MO_UNMAP", "SYS_FUTEX_WAIT", "SYS_FUTEX_WAKE", "SYS_GETPID", "MEMOBJ_ACQUIRE",
+    "SYS_MO_MAP", "SYS_MO_UNMAP", "SYS_FUTEX_WAIT", "SYS_FUTEX_WAKE", "DOMAIN_LABEL", "MEMOBJ_ACQUIRE",
     "MEMOBJ_END_DROP",
 ];
 
@@ -264,6 +306,13 @@ pub(super) fn derive_ifaces(image: &str) -> BTreeSet<u16> {
     }
     for &(path, src) in files {
         let code = lex(src, false);
+        for (at, id) in idents(&code) {
+            if libsys_module_before(&code[..at]) == Some("rand") {
+                if let Some(reach) = rand_reach(path, id) {
+                    out.extend(reach.ifaces.iter().copied());
+                }
+            }
+        }
         for (at, _) in code.match_indices("dev::key::") {
             let name: String = code[at + "dev::key::".len()..]
                 .chars()
@@ -278,7 +327,7 @@ pub(super) fn derive_ifaces(image: &str) -> BTreeSet<u16> {
         }
         // A task-served interface has no `dev::key` call: its endpoint is
         // looked up by name.
-        if code.contains("cap_lookup_endpoint(ml::INFER_ENDPOINT") {
+        if code.contains("lookup_endpoint(ml::INFER_ENDPOINT") {
             out.insert(azos_devif::key::INFER);
         }
     }
@@ -362,6 +411,7 @@ pub(super) const SOURCES: &[(&str, Lang, &[(&str, &str)])] = &[
     ("INPUTD.ELF", Lang::Rust, &[
         src!("userspace/services/inputd/src/main.rs"),
         src!("userspace/services/inputd/src/focus.rs"),
+        src!("userspace/services/inputd/src/stream.rs"),
         src!("userspace/lib/srv/src/lib.rs"),
         src!("userspace/lib/srv/src/sys/mod.rs"),
         src!("userspace/lib/srv/src/sys/port.rs"),
@@ -385,6 +435,7 @@ pub(super) const SOURCES: &[(&str, Lang, &[(&str, &str)])] = &[
         src!("userspace/services/logd/src/main.rs"),
         src!("userspace/services/logd/src/batch.rs"),
         src!("userspace/services/logd/src/keep.rs"),
+        src!("userspace/services/logd/src/vol.rs"),
         src!("userspace/lib/logstore/src/lib.rs"),
         src!("userspace/lib/logstore/src/store.rs"),
         src!("userspace/lib/logstore/src/stall.rs"),
@@ -394,11 +445,18 @@ pub(super) const SOURCES: &[(&str, Lang, &[(&str, &str)])] = &[
     ("AUDREF.ELF", Lang::Rust, &[
         src!("userspace/services/audref/src/main.rs"),
         src!("userspace/services/audref/src/sink.rs"),
+        src!("userspace/services/logd/src/vol.rs"),
         src!("userspace/lib/audit/src/lib.rs"),
         src!("userspace/lib/logstore/src/lib.rs"),
         src!("userspace/lib/logstore/src/store.rs"),
         src!("userspace/lib/logstore/src/stall.rs"),
         src!("crates/drivers/console/src/klog/wire.rs"),
+    ]),
+    // The pressure service: the policy, the service around it and the program.
+    ("PRESSD.ELF", Lang::Rust, &[
+        src!("userspace/services/pressd/src/main.rs"),
+        src!("userspace/services/pressd/src/policy.rs"),
+        src!("userspace/services/pressd/src/service.rs"),
     ]),
     ("WHY.ELF", Lang::RustStd, &[
         src!("userspace/services/why/src/main.rs"),
@@ -456,8 +514,8 @@ pub(super) const SOURCES: &[(&str, Lang, &[(&str, &str)])] = &[
     ("EPSRV.ELF", Lang::Rust, &[src!("userspace/tests/epsrv/src/main.rs")]),
     ("ABICHILD.ELF", Lang::Rust, &[
         src!("userspace/tests/abichild/src/main.rs"),
-        src!("crates/core/libsys/src/rand.rs"),
         src!("userspace/tests/abichild/src/shared.rs"),
+        src!("userspace/tests/abichild/src/notes.rs"),
     ]),
     ("VSSRV.ELF", Lang::Rust, &[
         src!("userspace/bench/vssrv/src/main.rs"),
@@ -470,9 +528,13 @@ pub(super) const SOURCES: &[(&str, Lang, &[(&str, &str)])] = &[
         src!("userspace/lib/srv/src/sys/mod.rs"),
         src!("userspace/lib/srv/src/sys/port.rs"),
     ]),
-    ("REFLEX.ELF", Lang::Rust, &[src!("userspace/services/reflex/src/main.rs")]),
+    ("REFLEX.ELF", Lang::Rust, &[
+        src!("userspace/services/reflex/src/main.rs"),
+        src!("userspace/services/companion_client/src/stopask.rs"),
+    ]),
     ("COMPCLI.ELF", Lang::Rust, &[
         src!("userspace/services/companion_client/src/main.rs"),
+        src!("userspace/services/companion_client/src/stopask.rs"),
         // The forward-secret link client session.
         src!("userspace/services/companion_client/src/link.rs"),
         src!("userspace/services/companion_client/src/behave.rs"),
@@ -488,42 +550,70 @@ pub(super) const SOURCES: &[(&str, Lang, &[(&str, &str)])] = &[
         // issue their calls through `main.rs`'s `RingThree`.
         src!("userspace/tests/captest/src/abi_cases.rs"),
         src!("userspace/tests/captest/src/filemap.rs"),
+        src!("userspace/tests/captest/src/no_network.rs"),
     ]),
     ("LATBENCH.ELF", Lang::Rust, &[src!("userspace/bench/latbench/src/main.rs")]),
     ("ABITEST.ELF", Lang::Rust, &[
         src!("userspace/tests/abitest/src/main.rs"),
         src!("userspace/tests/abitest/src/caps.rs"),
+        src!("userspace/tests/abitest/src/file.rs"),
         src!("userspace/tests/abitest/src/fpu.rs"),
         src!("userspace/tests/abitest/src/io.rs"),
+        src!("userspace/tests/abitest/src/lent_wait.rs"),
         src!("userspace/tests/abitest/src/memory.rs"),
         src!("userspace/tests/abitest/src/net.rs"),
         src!("userspace/tests/abitest/src/process.rs"),
         src!("userspace/tests/abitest/src/syscall_entry.rs"),
         src!("userspace/tests/abitest/src/threads.rs"),
         src!("userspace/tests/abitest/src/vdso.rs"),
-        src!("crates/core/libsys/src/rand.rs"),
         // Pulled in with `#[path]` from `abichild`: the process-tree
         // helpers and the child spawner.
         src!("userspace/tests/abichild/src/shared.rs"),
+        src!("userspace/tests/abichild/src/notes.rs"),
+    ]),
+    ("NTEST.ELF", Lang::Rust, &[
+        src!("userspace/tests/ntest/src/main.rs"),
+        src!("userspace/tests/ntest/src/caps.rs"),
+        src!("userspace/tests/ntest/src/exhaust.rs"),
+        src!("userspace/tests/ntest/src/ipc.rs"),
+        src!("userspace/tests/ntest/src/memory.rs"),
+        src!("userspace/tests/ntest/src/sched.rs"),
     ]),
     ("IPCTEST.ELF", Lang::Rust, &[
         src!("userspace/tests/ipctest/src/main.rs"),
+        src!("userspace/tests/ipctest/src/group.rs"),
+        src!("userspace/tests/ipctest/src/revoke.rs"),
         src!("userspace/tests/ipctest/src/runner.rs"),
         src!("userspace/tests/ipctest/src/window.rs"),
     ]),
     ("MEMPRESS.ELF", Lang::Rust, &[src!("userspace/tests/mempress/src/main.rs")]),
+    ("STRESS.ELF", Lang::Rust, &[
+        src!("userspace/tests/stress/src/main.rs"),
+        src!("userspace/tests/stress/src/calls.rs"),
+        src!("userspace/tests/stress/src/filed.rs"),
+        src!("userspace/tests/stress/src/lent.rs"),
+        src!("userspace/tests/stress/src/life.rs"),
+        src!("userspace/tests/stress/src/map.rs"),
+        src!("userspace/tests/stress/src/plan.rs"),
+        src!("userspace/tests/stress/src/ring.rs"),
+    ]),
     // The image carries the `--features azos` build (`Makefile`,
     // `$(VSBENCH_ELF)`), so `abi_linux.rs` is not part of it.
     ("VSBENCH.ELF", Lang::Rust, &[
         src!("userspace/bench/vsbench/src/main.rs"),
         src!("userspace/bench/vsbench/src/abi_azos.rs"),
         src!("userspace/bench/vsbench/src/bench_core.rs"),
+        src!("userspace/bench/vsbench/src/domains.rs"),
         src!("userspace/bench/vsbench/src/ioring.rs"),
         src!("userspace/bench/vsbench/src/ipc.rs"),
         src!("userspace/bench/vsbench/src/mem.rs"),
+        src!("userspace/bench/vsbench/src/idle.rs"),
+        src!("userspace/bench/vsbench/src/periodic.rs"),
         src!("userspace/bench/vsbench/src/net.rs"),
         src!("userspace/bench/vsbench/src/proc.rs"),
         src!("userspace/bench/vsbench/src/scale.rs"),
+        src!("userspace/bench/vsbench/src/sched.rs"),
+        src!("userspace/bench/vsbench/src/sched_stats.rs"),
         src!("userspace/bench/vsbench/src/shell.rs"),
         src!("userspace/bench/vsbench/src/threads.rs"),
         src!("userspace/bench/vsbench/src/vdso.rs"),
@@ -572,6 +662,7 @@ pub(super) const SOURCES: &[(&str, Lang, &[(&str, &str)])] = &[
         src!("userspace/services/sh/src/path.rs"),
         src!("userspace/services/sh/src/req.rs"),
         src!("userspace/services/sh/src/jail.rs"),
+        src!("userspace/services/sh/src/jobs.rs"),
         src!("userspace/services/sh/src/ident.rs"),
     ]),
     // The Terminal object's server: the loop, and the pure modules (the
@@ -640,12 +731,21 @@ pub(super) const SOURCES: &[(&str, Lang, &[(&str, &str)])] = &[
     // issue no call of their own).
     ("PTPD.ELF", Lang::Rust, &[
         src!("userspace/services/ptpd/src/main.rs"),
+        src!("userspace/services/ptpd/src/masters.rs"),
         src!("userspace/services/ptpd/src/queue.rs"),
         src!("userspace/services/ptpd/src/bmc.rs"),
         src!("userspace/services/ptpd/src/l2.rs"),
         src!("userspace/services/ptpd/src/link.rs"),
         src!("userspace/services/ptpd/src/port.rs"),
         src!("userspace/services/ptpd/src/wire.rs"),
+    ]),
+    // The NTP daemon: its loop and the codec, selection and server table beside it (which issue no call of their own).
+    ("NTPD.ELF", Lang::Rust, &[
+        src!("userspace/services/ntpd/src/main.rs"),
+        src!("userspace/services/ntpd/src/pace.rs"),
+        src!("userspace/services/ntpd/src/select.rs"),
+        src!("userspace/services/ntpd/src/servers.rs"),
+        src!("userspace/services/ntpd/src/wire.rs"),
     ]),
     // The MCP bridge: its loop, the engine and the rules it pulls in, and the
     // allocator it links.
@@ -677,13 +777,14 @@ pub(super) const SOURCES: &[(&str, Lang, &[(&str, &str)])] = &[
         src!("userspace/services/sh/src/req.rs"),
         src!("userspace/lib/ualloc/src/native.rs"),
     ]),
-    ("TOOLBOX.ELF", Lang::Rust, &[src!("userspace/services/toolbox/src/main.rs"), src!("userspace/services/toolbox/src/beep.rs"), src!("userspace/services/toolbox/src/fsck.rs"), src!("userspace/services/toolbox/src/host.rs"), src!("userspace/services/toolbox/src/log_view.rs"), src!("userspace/services/toolbox/src/metrics_view.rs"), src!("userspace/services/toolbox/src/ntp.rs"), src!("userspace/services/toolbox/src/ps_view.rs"), src!("userspace/services/toolbox/src/sound.rs"), src!("userspace/services/toolbox/src/vm.rs"), src!("crates/drivers/console/src/klog/wire.rs"), src!("userspace/services/toolbox/src/input.rs"), src!("userspace/services/toolbox/src/window.rs")]),
+    ("TOOLBOX.ELF", Lang::Rust, &[src!("userspace/services/toolbox/src/main.rs"), src!("userspace/services/toolbox/src/beep.rs"), src!("userspace/services/toolbox/src/clock_cmd.rs"), src!("userspace/services/toolbox/src/fsck.rs"), src!("userspace/services/toolbox/src/host.rs"), src!("userspace/services/toolbox/src/log_view.rs"), src!("userspace/services/toolbox/src/metrics_view.rs"), src!("userspace/services/toolbox/src/ntp.rs"), src!("userspace/services/toolbox/src/ps_view.rs"), src!("userspace/services/toolbox/src/sound.rs"), src!("userspace/services/toolbox/src/swap.rs"), src!("userspace/services/toolbox/src/vm.rs"), src!("crates/drivers/console/src/klog/wire.rs"), src!("userspace/services/toolbox/src/input.rs"), src!("userspace/services/toolbox/src/window.rs")]),
     ("COREUTIL.ELF", Lang::Rust, &[
         src!("userspace/services/coreutil/src/main.rs"),
         src!("userspace/services/coreutil/src/native.rs"),
     ]),
     ("EXT4D.ELF", Lang::Rust, &[
         src!("userspace/services/ext4d/src/main.rs"),
+        src!("userspace/services/ext4d/src/lane.rs"),
         src!("userspace/services/ext4d/src/service.rs"),
         src!("userspace/lib/srv/src/lib.rs"),
         src!("userspace/lib/srv/src/sys/mod.rs"),
@@ -799,6 +900,7 @@ pub(super) const AUDITED_LIVE_CALLS: &[(&str, u16, &str)] = &[
 /// records them.
 pub(super) const AUDITED_OPS: &[(&str, u16, &str)] = &[
     ("ABITEST.ELF", azos_abi::invoke::LOG_CONSOLE_WAIT, "the console wait with w3 != 0"),
+    ("CAPTEST.ELF", azos_abi::invoke::DOMAIN_SOCKET, "a socket asked without a grant"),
     // Not audit rows: the std file layer names the mutators, which these read-only tools
     // never call; their rows leave the class out, so a call to one is killed.
     ("RG.ELF", azos_abi::invoke::NODE_MKDIRAT, "the std file layer's mutators, withheld from a read-only tool"),

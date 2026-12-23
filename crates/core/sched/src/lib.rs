@@ -7,7 +7,9 @@ pub mod class;
 pub use azos_sched_core::sc;
 pub mod eevdf_core;
 pub mod eevdf_tree;
+pub mod eevdf_groups;
 pub mod donation;
+pub mod port_lend;
 pub mod filter;
 pub mod task;
 pub mod ready_list;
@@ -15,21 +17,30 @@ pub use azos_sched_core::rt_core;
 pub mod rt_receipt;
 pub mod row_gate;
 pub mod freeze_rule;
+pub mod tally;
 pub mod misfit_rule;
 pub mod seed_row;
 pub mod timer_heap;
 pub mod wake_list;
+pub mod doorbell;
+pub mod idle_word;
+pub mod wake_place;
 pub mod scheduler;
 pub mod tid_scan;
 pub mod place;
 pub mod lockdep_log;
 mod task_hooks;
 pub use task_hooks::{install_task_hooks, view_hook, TaskHooks};
+#[cfg(feature = "personality-linux")]
+pub mod linux_hooks;
 pub mod asid;
+mod root_entry;
 /// Partition tag written on switch (Ssqosid `srmcfg`, MPAM, RDT).
 pub mod qos;
 pub mod timeprot;
 pub mod swcensus;
+pub mod work_word;
+pub mod syscall_work;
 /// ktest only: hart-id-then-table reads of the fixed sites are masked.
 #[cfg(feature = "ktest")]
 pub mod percpu_audit;
@@ -41,12 +52,19 @@ pub mod hung;
 pub mod driver;
 pub mod supervisor;
 pub mod process;
+pub(crate) mod aslr;
+pub mod aslr_draw;
 pub mod prof;
 /// Gate only: `current_cpu_id()` against the hardware id.
 #[cfg(feature = "cpuid-probe")]
 pub mod cpuid_probe;
 pub mod domain;
+#[cfg(feature = "personality-linux")]
+mod exec_turn;
+pub mod psi;
+pub mod runnable_count;
 pub mod group;
+mod group_table;
 pub mod futex;
 pub mod futex_table;
 pub mod spawn;
@@ -58,32 +76,34 @@ pub mod pac;
 #[cfg(feature = "personality-foreign")]
 pub mod foreign;
 pub mod linux_vdso;
+pub mod vdso_window;
 pub mod uptr;
 pub use uptr::{Efault, Pod, UserCStr, UserPtr, UserSlice};
 
 pub use scheduler::{
-    init, start, schedule, task_create, task_create_affinity, try_task_create_affinity, free_task_slots,
+    init, start, schedule, task_create, task_create_affinity, task_create_if_room, try_task_create_affinity, free_task_slots,
     try_task_create_init,
-    task_yield, task_preempt_deferred, task_exit, tid_holds_address_space, task_row, task_row_at, task_switches_at, TaskRow,
+    task_yield, task_preempt_deferred, task_exit, tid_holds_address_space, task_row, task_row_at, task_ended_at, task_switches_at, TaskRow,
     idx_for_tid, live_idx_for_tid, tid_for_idx, tid_is_exiting,
     mm_charge, mm_charge_request, mm_discharge, mm_reset_charge, set_current_user_page_limit,
     mm_discharge_tid, mm_charge_if_current, install_mm_hooks, take_current_pt_build,
     current_mem_policy, current_mem_locked, current_mem_report, mm_install_frames,
-    set_task_mem, note_mm_quota_refusal,
+    set_task_mem, MemRefusal, note_mm_quota_refusal,
     set_current_sched_params, current_sched_params, task_class_raw, thread_is_realtime, thread_has_guarantee, thread_pins_memory, domain_pinning_task,
     task_aspace, mm_charge_request_tid, mm_charge_domain, mm_discharge_domain, mm_charge_restore_domain,
     current_user_pages, mm_quota_refusals, mm_budget_growths, mm_peak_pages, mm_peak_global,
     Current, current_task_name, current_task_tid, current_task_slot, current_task_parent_tid, current_task_stack_top,
     current_task_switches, current_task_hart,
     current_user_pt, current_aspace, task_space_root, tid_domain, kernel_task_satp, current_proc_tid, current_task_satp,
-    task_domain, domain_shared,
-    stack_canary_check, MAX_CPUS, STACK_CANARY,
-    boost_ready_task, lend_ready_task, restore_ready_task, task_priority, unlend_ready_task,
+    task_domain, domain_runnable, domain_shared,
+    stack_canary_check, stack_guard_pages_active, MAX_CPUS, STACK_CANARY,
+    task_priority,
+    lend_edge, unlend_edge, async_lend, async_unlend,
     task_cpu_affinity,
     set_pi_floor_recorder,
     task_running_on_other_hart,
-    task_exit_with_code, current_exit_code, take_exit_note, take_exit_note_for, take_exit_note_of_domain, exit_note_domain, WaitpidMiss,
-    exit_stat,
+    task_exit_with_code, current_exit_code, take_exit_note, take_exit_note_of_domain, WaitpidMiss,
+    exit_counts, ExitCounts,
     task_census, wake_counters, blocked_fastipc_ids, blocked_task_at, BlockedRow, ready_unqueued_ids, unswitched, top_runtime,
     reap_stamped_sleepers, current_snapshot,
     alloc_asid, set_hw_asid_bits, asid_rollovers,
@@ -94,6 +114,10 @@ pub use scheduler::{
     rebalance_from_offline_cpus,
     cpu_is_real_time,
 };
+#[cfg(any(feature = "personality-linux", feature = "ktest", feature = "wait-by-tid-canary"))]
+pub use scheduler::take_exit_note_for;
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign", feature = "domain-child-cap-canary"))]
+pub use scheduler::exit_note_domain;
 #[cfg(feature = "driver-swap")]
 pub use scheduler::task_adopt_domain;
 
@@ -156,16 +180,14 @@ pub use task::{
 pub use driver::{
     driver_register, driver_set_mmio, driver_set_irq,
     driver_start,
-    driver_on_crash, driver_on_crash_with_time, driver_check_health,
+    driver_on_crash_with_time, driver_check_health,
     driver_info, driver_count,
-    driver_add_spawn_descriptor, driver_spawn_count, driver_spawn_descriptor,
     driver_spawn_register,
     DriverState, DriverEntry, DriverDescriptor, MmioRegion,
 };
 
 pub use wait::{
     task_block, task_block_outcome, task_block_killable, task_block_unless_killed, current_task_killed, BlockOutcome,
-    wake_by_ring, wake_by_port,
     wake_expired_timers,
     wake_fast_ipc_server,
 };
@@ -177,12 +199,19 @@ pub fn user_mmap_area() -> (usize, usize) {
     (process::USER_MMAP_FLOOR, process::USER_MMAP_CEILING)
 }
 
+/// Where the current task's address space has the vDSO data page; the fixed base without one.
+#[inline(always)]
+pub fn current_vdso_base() -> usize {
+    current_aspace().filter(|s| s.key() != 0).map_or(azos_abi::vdso::VDSO_USER_BASE, |s| s.vdso_base())
+}
+
 pub use process::{
     exec_user, exec_user_mem, MemSpec, take_current_task_exec_ctx, sret_to_user, ExecHandoff,
     copy_from_user, copy_from_user_resident, copy_to_user, copy_cstr_from_user, user_range_writable,
-    user_range_prepare_write,
-    note_clone_invariant,
+    user_range_prepare_write, user_copy_resident,
 };
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
+pub use process::note_clone_invariant;
 
 /// Per-CPU vars for `setup_per_cpu_areas`. Attach every one for every CPU before the first task.
 pub fn for_each_percpu_var(f: &mut dyn FnMut(&'static dyn azos_percpu::PerCpuVar)) {

@@ -33,7 +33,7 @@ pub const WINDOWS: usize = 8;
 /// Of [`WINDOWS`], only [`SAFETY_BADGE`] can take these slots, so a plain client cannot crowd out a safety display.
 pub const WINDOWS_SAFETY_RESERVED: usize = 2;
 const _: () = assert!(WINDOWS_SAFETY_RESERVED < WINDOWS);
-/// Pages of a window's memory object at most (`MAX_MEMOBJ_PAGES`).
+/// Pages of a window's memory object at most (64, which every kernel makes).
 pub const MAX_PAGES: u64 = 64;
 /// Size of the control area at the start of the object. The pixels begin immediately after it.
 pub const CONTROL_BYTES: usize = 4096;
